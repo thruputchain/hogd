@@ -256,7 +256,8 @@ HogDbSchedRpc::dbsched_commit_snapshot(BlockID id, ConsensusValue value)
 {
   if constexpr (is_debug_build()) {
     block_id_state_manager_.log_block_commit(id);
-    ctx_.get_db().enable_debug_invariants(ctx_.get_cost_model());
+    ctx_.get_db().enable_debug_invariants(ctx_.get_cost_model(),
+                                          ctx_.get_shard_identity());
   }
   x23::Defer _d([&] { ctx_.get_db().clear_invariants(); });
 
