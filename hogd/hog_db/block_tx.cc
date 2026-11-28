@@ -58,7 +58,7 @@ BlockTX::do_unlock_item(ItemLock &lock, const ItemChange &change,
   CHECK(r.has_value());
 }
 
-void
+HogDbStatus<void>
 BlockTX::release_balance(const Address &addr, int128_t delta)
 {
   CHECK_GT(delta, 0);
@@ -82,10 +82,17 @@ BlockTX::release_balance(const Address &addr, int128_t delta)
     ItemChange change = ItemChange(Balance(delta));
     LockContext ctx(&db_, block_height_, key, &cost_model_);
     auto r = do_lock(*lock, change, ctx);
+    if (!r && is_invalidated()) [[unlikely]] {
+      // A sibling that invalidated us after commit_change's stale check may
+      // already have published the same refund to the live balance, so this
+      // duplicate credit can overflow (#4899).
+      return HogDbError(HogDbCode::kStaleBlock);
+    }
     CHECK(r.has_value());
     auto cr = lock->commit_change(std::move(change), ctx);
     CHECK(cr.has_value());
   }
+  return {};
 }
 
 HogDbStatus<std::pair<int128_t, ItemLockCacheData>>
