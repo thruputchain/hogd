@@ -83,9 +83,8 @@ BlockTX::release_balance(const Address &addr, int128_t delta)
     LockContext ctx(&db_, block_height_, key, &cost_model_);
     auto r = do_lock(*lock, change, ctx);
     if (!r && is_invalidated()) [[unlikely]] {
-      // A sibling that invalidated us after commit_change's stale check may
-      // already have published the same refund to the live balance, so this
-      // duplicate credit can overflow (#4899).
+      // A sibling may have already published this refund, so the duplicate
+      // credit can overflow (#4899).
       return HogDbError(HogDbCode::kStaleBlock);
     }
     CHECK(r.has_value());

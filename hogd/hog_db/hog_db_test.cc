@@ -4919,13 +4919,11 @@ TEST_F(HogDbTest, InvalidatedBlockTXLockReturnsStaleBlock)
   EXPECT_EQ(result.error().code(), HogDbCode::kStaleBlock);
 }
 
-// #4899: a stale block's storage refund can find the live balance already
-// credited by a sibling's identical refund. The duplicate credit must report
-// kStaleBlock rather than CHECK-fail on overflow.
+// #4899: an overflowing refund on an invalidated block reports kStaleBlock.
 TEST_F(HogDbTest, InvalidatedBlockTXReleaseBalanceOverflowReturnsStaleBlock)
 {
-  constexpr uint64_t kInvalidAddr = 0xABCD0004;
-  Address addr = make_address(kInvalidAddr);
+  constexpr uint64_t kOverflowAddr = 0xABCD0004;
+  Address addr = make_address(kOverflowAddr);
   setup_contract_address(addr);
   ASSERT_TRUE(
       db_.write_address_balance(addr, std::numeric_limits<int128_t>::max()));
