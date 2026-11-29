@@ -2888,6 +2888,7 @@ public:
   struct Unbounded {
     Trap trap;
     uint64_t charge; // gas consumed
+    uint32_t pc;     // the trapping instruction's pc on a memory fault
   };
   [[nodiscard]] Unbounded unbounded() const
   {
@@ -2895,7 +2896,8 @@ public:
     RecordingHost host(program_.on_ecall);
     (void)machine.run(host);
     return Unbounded{.trap = machine.trap(),
-                     .charge = kAmpleGas - machine.gas_remaining()};
+                     .charge = kAmpleGas - machine.gas_remaining(),
+                     .pc = machine.pc()};
   }
 
   // The gas charged through the fault of a program whose unbounded run ends
@@ -3338,6 +3340,393 @@ TEST(Rv32ThreadedMemoryRunGas, randomLoadStoreRunsMatchCanonicalAtEveryBudget)
     harness.expect_sweep(harness.unbounded().charge + 3);
     if (HasFailure()) {
       return;
+    }
+  }
+}
+
+// --- Wide load runs: shapes from compiled contracts
+// ---------------------------
+//
+// Runs of eight or more lw transcribed from contracts built with thruput
+// 0.48.0. One base can only fault at the ends of its offset range, so sweeping
+// each base across both ends of memory reaches every fault a group can take.
+
+// RV32 ABI register numbers, so the transcribed runs read like disassembly.
+enum AbiReg : uint8_t {
+  kRa = 1,
+  kSp = 2,
+  kT0 = 5,
+  kT1 = 6,
+  kT2 = 7,
+  kS0 = 8,
+  kS1 = 9,
+  kA0 = 10,
+  kA1 = 11,
+  kA2 = 12,
+  kA3 = 13,
+  kA4 = 14,
+  kA5 = 15,
+  kA6 = 16,
+  kA7 = 17,
+  kS2 = 18,
+  kS3 = 19,
+  kS4 = 20,
+  kS5 = 21,
+  kS6 = 22,
+  kS7 = 23,
+  kS8 = 24,
+  kS9 = 25,
+  kS10 = 26,
+  kS11 = 27,
+  kT3 = 28,
+  kT4 = 29,
+  kT5 = 30,
+  kT6 = 31,
+};
+
+uint32_t
+lw(uint8_t rd, int32_t offset, uint8_t base)
+{
+  return test_program::load(rd, kFunct3Lw, base, offset);
+}
+
+uint32_t
+sw(uint8_t rs2, int32_t offset, uint8_t base)
+{
+  return test_program::store(base, rs2, offset, kFunct3Sw);
+}
+
+struct WideRun {
+  const char *source; // contract@slot it was transcribed from
+  std::vector<uint32_t> words;
+};
+
+std::vector<WideRun>
+real_wide_runs()
+{
+  return {
+      {.source = "erc165_probe@51: halves; the last load rewrites its base",
+       .words = {lw(kA5, 16, kA0), lw(kA6, 20, kA0), lw(kA7, 24, kA0),
+                 lw(kT0, 28, kA0), lw(kA3, 0, kA0), lw(kA2, 4, kA0),
+                 lw(kA1, 8, kA0), lw(kA0, 12, kA0)}},
+      {.source = "itc_erc20@1004: two bases; member 5 rewrites the first",
+       .words = {lw(kA1, 0, kT1), lw(kA6, 4, kT1), lw(kA3, 8, kT1),
+                 lw(kA4, 12, kT1), lw(kA0, 40, kSp), lw(kT1, 44, kSp),
+                 lw(kA7, 48, kSp), lw(kA2, 52, kSp)}},
+      {.source = "math_syscall_test@1940: twelve loads from two bases",
+       .words = {lw(kS0, 8, kSp), lw(kS1, 12, kSp), lw(kS2, 16, kSp),
+                 lw(kS3, 20, kSp), lw(kA2, 16, kT0), lw(kA3, 20, kT0),
+                 lw(kA4, 24, kT0), lw(kA5, 28, kT0), lw(kA6, 0, kT0),
+                 lw(kA7, 4, kT0), lw(kT1, 8, kT0), lw(kT0, 12, kT0)}},
+      {.source = "math_syscall_test@3648: sixteen loads from three bases",
+       .words = {lw(kA0, 0, kA0), lw(kA1, 4, kS2), lw(kA2, 8, kS2),
+                 lw(kA3, 12, kS2), lw(kA4, 16, kS2), lw(kA5, 20, kS2),
+                 lw(kA6, 24, kS2), lw(kA7, 28, kS2), lw(kT0, 0, kS1),
+                 lw(kT1, 4, kS1), lw(kT2, 8, kS1), lw(kT3, 12, kS1),
+                 lw(kT4, 16, kS1), lw(kT5, 20, kS1), lw(kT6, 24, kS1),
+                 lw(kS4, 28, kS1)}},
+      {.source = "default_wallet@739: thirteen-load epilogue",
+       .words = {lw(kRa, 204, kSp), lw(kS0, 200, kSp), lw(kS1, 196, kSp),
+                 lw(kS2, 192, kSp), lw(kS3, 188, kSp), lw(kS4, 184, kSp),
+                 lw(kS5, 180, kSp), lw(kS6, 176, kSp), lw(kS7, 172, kSp),
+                 lw(kS8, 168, kSp), lw(kS9, 164, kSp), lw(kS10, 160, kSp),
+                 lw(kS11, 156, kSp)}},
+      {.source = "airdrop_faucet@234: unaligned halves",
+       .words = {lw(kA1, 17, kS5), lw(kA3, 21, kS5), lw(kT1, 25, kS5),
+                 lw(kT2, 29, kS5), lw(kT3, 1, kS5), lw(kT4, 5, kS5),
+                 lw(kT5, 9, kS5), lw(kT6, 13, kS5)}},
+      {.source = "default_wallet@2068: seven interleaved lw;sw pairs",
+       .words = {lw(kA4, 0, kA3), sw(kA4, 0, kS6), lw(kA4, 4, kA3),
+                 sw(kA4, 4, kS6), lw(kA4, 8, kA3), sw(kA4, 8, kS6),
+                 lw(kA4, 12, kA3), sw(kA4, 12, kS6), lw(kA4, 16, kA3),
+                 sw(kA4, 16, kS6), lw(kA4, 20, kA3), sw(kA4, 20, kS6),
+                 lw(kA4, 24, kA3), sw(kA4, 24, kS6)}},
+  };
+}
+
+struct MemberAccess {
+  uint8_t base;
+  int32_t offset;
+  uint32_t width;
+};
+
+MemberAccess
+member_access(uint32_t word)
+{
+  const DecodedInstruction d = decode_instruction(word).instruction;
+  uint32_t width = 4;
+  if (d.op == Op::kLb || d.op == Op::kLbu || d.op == Op::kSb) {
+    width = 1;
+  }
+  else if (d.op == Op::kLh || d.op == Op::kLhu || d.op == Op::kSh) {
+    width = 2;
+  }
+  return MemberAccess{.base = d.rs1, .offset = d.immediate, .width = width};
+}
+
+// The first member of `run` that leaves [0, memory_bytes) with each base
+// register at its value in `regs`, by plain arithmetic. Valid for runs that,
+// like the compiled ones, never read a base after a member rewrites it.
+std::optional<size_t>
+first_out_of_bounds(std::span<const uint32_t> run,
+                    const std::array<int32_t, kRegisterCount> &regs,
+                    uint32_t memory_bytes)
+{
+  for (size_t i = 0; i < run.size(); ++i) {
+    const MemberAccess a = member_access(run[i]);
+    const auto address = static_cast<uint32_t>(regs[a.base] + a.offset);
+    if (uint64_t{address} + a.width > memory_bytes) {
+      return i;
+    }
+  }
+  return std::nullopt;
+}
+
+// `run` with each of its base registers set first, then an ecall to halt.
+MemoryRunProgram
+wide_run_program(std::span<const uint32_t> run,
+                 const std::array<int32_t, kRegisterCount> &regs,
+                 std::span<const uint8_t> bases)
+{
+  MemoryRunProgram program{.image = patterned_image(256)};
+  for (const uint8_t base : bases) {
+    program.words.push_back(addi(base, 0, regs[base]));
+  }
+  program.words.insert(program.words.end(), run.begin(), run.end());
+  program.words.push_back(kEcallWord);
+  return program;
+}
+
+// Base registers of `run` in order of first use.
+std::vector<uint8_t>
+bases_of(std::span<const uint32_t> run)
+{
+  std::vector<uint8_t> bases;
+  for (const uint32_t word : run) {
+    const uint8_t base = member_access(word).base;
+    if (std::ranges::find(bases, base) == bases.end()) {
+      bases.push_back(base);
+    }
+  }
+  return bases;
+}
+
+// In-bounds starting values: each base gets its own 80-byte region.
+std::array<int32_t, kRegisterCount>
+default_bases(std::span<const uint8_t> bases)
+{
+  std::array<int32_t, kRegisterCount> regs = {};
+  for (size_t k = 0; k < bases.size(); ++k) {
+    regs[bases[k]] = static_cast<int32_t>(80 * k);
+  }
+  return regs;
+}
+
+// Every value of `base` that puts the end of memory, or address zero, inside
+// or next to the range of offsets the run reads or writes through it.
+std::vector<int32_t>
+boundary_values(std::span<const uint32_t> run, uint8_t base,
+                uint32_t memory_bytes)
+{
+  int32_t lo = std::numeric_limits<int32_t>::max();
+  int32_t hi = std::numeric_limits<int32_t>::min();
+  for (const uint32_t word : run) {
+    const MemberAccess a = member_access(word);
+    if (a.base == base) {
+      lo = std::min(lo, a.offset);
+      hi = std::max(hi, a.offset + static_cast<int32_t>(a.width));
+    }
+  }
+  const auto top = static_cast<int32_t>(memory_bytes);
+  std::vector<int32_t> values;
+  for (int32_t v = top - hi - 1; v <= top - lo + 1; ++v) {
+    values.push_back(v);
+  }
+  for (int32_t v = -hi - 1; v <= -lo + 1; ++v) {
+    values.push_back(v);
+  }
+  return values;
+}
+
+TEST(Rv32ThreadedMemoryRunGas, realWideLoadRunsFaultWhereverTheirBasesReach)
+{
+  // Each base, swept alone, takes every fault its group can reach. Canonical's
+  // trap pc must name the member the arithmetic picks, and every lowering must
+  // match canonical at every budget. Untraced only, for time; the
+  // data-dependency test runs traced lowerings through wide-group faults.
+  constexpr uint32_t kMemory = 256;
+  constexpr std::array<uint32_t, 2> kCaps = {kMaxRunGas, 13};
+  for (const WideRun &run : real_wide_runs()) {
+    SCOPED_TRACE(run.source);
+    const std::vector<uint8_t> bases = bases_of(run.words);
+    for (const uint8_t swept : bases) {
+      for (const int32_t value : boundary_values(run.words, swept, kMemory)) {
+        SCOPED_TRACE("x" + std::to_string(swept) + " = " +
+                     std::to_string(value));
+        std::array<int32_t, kRegisterCount> regs = default_bases(bases);
+        regs[swept] = value;
+        const MemoryRunProgram program =
+            wide_run_program(run.words, regs, bases);
+        const MemoryRunHarness harness(program, kCaps, /*traced=*/false);
+        ASSERT_TRUE(harness.ok());
+        const MemoryRunHarness::Unbounded unbounded = harness.unbounded();
+        const std::optional<size_t> faulting =
+            first_out_of_bounds(run.words, regs, kMemory);
+        if (faulting.has_value()) {
+          EXPECT_EQ(unbounded.trap, Trap::kBadMemory);
+          EXPECT_EQ(unbounded.pc,
+                    (bases.size() + *faulting) * kInstructionBytes);
+          harness.expect_sweep(static_gas(program.words) + 3, unbounded.charge);
+        }
+        else {
+          EXPECT_EQ(unbounded.trap, Trap::kNone);
+          harness.expect_sweep(unbounded.charge + 3);
+        }
+        if (HasFailure()) {
+          return;
+        }
+      }
+    }
+  }
+}
+
+TEST(Rv32ThreadedMemoryRunGas, wideLoadRunDataDependencies)
+{
+  // Dependencies compiled code avoids but an eight-load matcher could accept:
+  // a member rewriting the base later members use, repeated and x0
+  // destinations, and copies whose source and destination overlap.
+  constexpr int32_t kSrc = 64;
+  std::vector<MemoryRunProgram> programs;
+  for (int32_t j = 0; j < 7; ++j) {
+    for (const uint32_t loaded : {128U, 0x1000U}) {
+      MemoryRunProgram program{.image = patterned_image(256)};
+      // Member j loads the base the members after it use.
+      store_u32_le(program.image,
+                   static_cast<size_t>(kSrc) + (4 * static_cast<size_t>(j)),
+                   loaded);
+      program.words = {addi(kA0, 0, kSrc)};
+      for (int32_t i = 0; i < 8; ++i) {
+        const auto rd = static_cast<uint8_t>(i == j ? kA0 : kA1 + i);
+        program.words.push_back(lw(rd, 4 * i, kA0));
+      }
+      program.words.push_back(kEcallWord);
+      programs.push_back(std::move(program));
+    }
+  }
+  {
+    MemoryRunProgram program{.image = patterned_image(256)};
+    program.words = {addi(kA0, 0, kSrc), lw(kA1, 0, kA0), lw(kA2, 4, kA0),
+                     lw(kA1, 8, kA0),    lw(0, 12, kA0),  lw(kA3, 16, kA0),
+                     lw(kA2, 20, kA0),   lw(0, 24, kA0),  lw(kA1, 28, kA0),
+                     kEcallWord};
+    programs.push_back(std::move(program));
+  }
+  for (const int32_t delta : {-8, -4, -1, 1, 4, 8}) {
+    // Interleaved pairs: each store can feed a later load.
+    MemoryRunProgram pairs{.image = patterned_image(256)};
+    pairs.words = {addi(kA3, 0, kSrc), addi(kS6, 0, kSrc + delta)};
+    for (int32_t i = 0; i < 8; ++i) {
+      pairs.words.push_back(lw(kA4, 4 * i, kA3));
+      pairs.words.push_back(sw(kA4, 4 * i, kS6));
+    }
+    pairs.words.push_back(kEcallWord);
+    programs.push_back(std::move(pairs));
+    // The erc165_probe loads, then a store of each register back to its
+    // offset: every load precedes every store.
+    MemoryRunProgram split{.image = patterned_image(256)};
+    split.words = {addi(kA0, 0, kSrc), addi(kS6, 0, kSrc + delta)};
+    const std::vector<uint32_t> loads = real_wide_runs()[0].words;
+    split.words.insert(split.words.end(), loads.begin(), loads.end());
+    for (const uint32_t load : loads) {
+      const DecodedInstruction d = decode_instruction(load).instruction;
+      split.words.push_back(sw(d.rd, d.immediate, kS6));
+    }
+    split.words.push_back(kEcallWord);
+    programs.push_back(std::move(split));
+  }
+  for (size_t p = 0; p < programs.size(); ++p) {
+    SCOPED_TRACE("program " + std::to_string(p));
+    const MemoryRunHarness harness(programs[p]);
+    ASSERT_TRUE(harness.ok());
+    const MemoryRunHarness::Unbounded unbounded = harness.unbounded();
+    if (unbounded.trap == Trap::kBadMemory) {
+      harness.expect_sweep(static_gas(programs[p].words) + 3, unbounded.charge);
+    }
+    else {
+      harness.expect_sweep(unbounded.charge + 3);
+    }
+    if (HasFailure()) {
+      return;
+    }
+  }
+}
+
+TEST(Rv32ThreadedMemoryRunGas, wideLoadRunSplitBeforeEachMemberAtProductionCap)
+{
+  // The erc165_probe run with the production chunk split placed before each
+  // member in turn and after the last, clean and faulting at every reachable
+  // member. A trailing run of addi sets where the split falls.
+  constexpr uint32_t kMemory = 256;
+  const std::vector<uint32_t> group = real_wide_runs()[0].words;
+  const std::vector<uint8_t> bases = {kA0};
+  for (size_t j = 0; j <= group.size(); ++j) {
+    SCOPED_TRACE("split before member " + std::to_string(j));
+    const uint64_t tail_after_split =
+        static_gas(std::span(group).subspan(j)) + 1; // + the ecall
+    const size_t padding = kMaxRunGas - tail_after_split;
+    // Reachable faults: one base value for each member that can fault first.
+    std::vector<std::array<int32_t, kRegisterCount>> cases = {
+        default_bases(bases)};
+    std::vector<size_t> covered;
+    for (const int32_t value : boundary_values(group, kA0, kMemory)) {
+      std::array<int32_t, kRegisterCount> regs = default_bases(bases);
+      regs[kA0] = value;
+      const std::optional<size_t> m = first_out_of_bounds(group, regs, kMemory);
+      if (m.has_value() && std::ranges::find(covered, *m) == covered.end()) {
+        covered.push_back(*m);
+        cases.push_back(regs);
+      }
+    }
+    EXPECT_EQ(covered.size(), 5U); // members 0-4 of the halves layout
+    for (const auto &regs : cases) {
+      MemoryRunProgram program = wide_run_program(group, regs, bases);
+      program.words.insert(program.words.end() - 1, padding,
+                           addi(kT3, kT3, 1)); // before the ecall
+      const std::span<const uint32_t> words(program.words);
+      // Lowering splits greedily from the tail; check the split landed.
+      size_t seam = words.size();
+      uint64_t tail = 0;
+      while (seam > 0 &&
+             tail + static_gas(words.subspan(seam - 1, 1)) <= kMaxRunGas) {
+        tail += static_gas(words.subspan(seam - 1, 1));
+        --seam;
+      }
+      ASSERT_EQ(seam, bases.size() + j);
+      const uint64_t head_gas = static_gas(words.first(seam));
+      const uint64_t total_gas = head_gas + tail;
+      const MemoryRunHarness harness(program, kProductionCapOnly,
+                                     /*traced=*/false);
+      ASSERT_TRUE(harness.ok());
+      const MemoryRunHarness::Unbounded unbounded = harness.unbounded();
+      if (unbounded.trap == Trap::kBadMemory) {
+        const uint64_t charge = unbounded.charge;
+        for (const uint64_t budget :
+             {uint64_t{0}, uint64_t{1}, head_gas - 1, head_gas, head_gas + 1,
+              (head_gas + charge) / 2, charge - 1, charge, charge + 1,
+              charge + 2}) {
+          harness.expect_at(budget, charge);
+        }
+      }
+      else {
+        for (const uint64_t budget :
+             {head_gas - 1, head_gas, head_gas + 1, total_gas - 1, total_gas,
+              total_gas + 1}) {
+          harness.expect_at(budget);
+        }
+      }
+      if (HasFailure()) {
+        return;
+      }
     }
   }
 }
