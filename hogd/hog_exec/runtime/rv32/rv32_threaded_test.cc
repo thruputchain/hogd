@@ -2769,29 +2769,9 @@ TEST(Rv32ThreadedTrapGas, addressWraparoundTrapsLikeCanonical)
 
 // --- Load/store runs: invariants for wider memory fusion ---------------------
 //
-// Only lw;sw and the ALU-adjacent load/store pairs fuse today. These tests use
-// long runs made almost entirely of loads and stores to pin what a wider
-// memory fusion (lw;lw, sw;sw, longer groups) must preserve:
-//
-//  - A fault charges every member through the faulting one and refunds the
-//    rest of the chunk, so the trap must name the faulting member, not the
-//    group head.
-//  - In a run entered in deficit, the fault is kBadMemory exactly when the
-//    prefix through the faulting member is affordable, and (kOutOfGas, 0)
-//    otherwise.
-//  - Members before the faulting one retire and members after it do not. On
-//    every non-OOG outcome, pc, halt state, registers, and memory match
-//    canonical, the same line fuzz_engine_diff.cc holds.
-//  - Bounds checks use run-time bases, including a value an earlier member of
-//    the same run loaded.
-//  - A branch can enter any member, and the charge starts there.
-//  - No group crosses a chunk break.
-//
-// Fault-terminated programs are also held to a closed form that depends on
-// neither engine: with P the gas charged through the fault, a budget of at
-// least P ends (kBadMemory, budget - P) and a smaller one ends
-// (kOutOfGas, 0). No assertion names a fused handler, so adding a fusion rule
-// should not require editing these tests.
+// Long load/store runs, held to canonical at every budget under every lowering.
+// A fault charges through the faulting member and refunds the rest of its
+// chunk, so a fused group must trap at that member, not at its head.
 
 // Caps each memory-run program is lowered with: the production cap, and small
 // caps that move break carriers through the run.
@@ -2836,6 +2816,22 @@ struct MemOp {
   uint8_t funct3; // one of the kFunct3* values below
   uint8_t reg;    // load destination or store source
   int16_t offset;
+
+  static constexpr MemOp load(uint8_t f3, uint8_t rd, int16_t imm)
+  {
+    return MemOp{.is_store = false, .funct3 = f3, .reg = rd, .offset = imm};
+  }
+
+  static constexpr MemOp store(uint8_t f3, uint8_t rs2, int16_t imm)
+  {
+    return MemOp{.is_store = true, .funct3 = f3, .reg = rs2, .offset = imm};
+  }
+
+  [[nodiscard]] uint32_t encode(uint8_t base) const
+  {
+    return is_store ? test_program::store(base, reg, offset, funct3)
+                    : test_program::load(reg, funct3, base, offset);
+  }
 };
 
 constexpr uint8_t kFunct3Lb = 0;
@@ -2846,31 +2842,6 @@ constexpr uint8_t kFunct3Lhu = 5;
 constexpr uint8_t kFunct3Sb = 0;
 constexpr uint8_t kFunct3Sh = 1;
 constexpr uint8_t kFunct3Sw = 2;
-
-constexpr MemOp
-mem_load(uint8_t funct3, uint8_t rd, int16_t offset)
-{
-  return MemOp{.is_store = false,
-               .funct3 = funct3,
-               .reg = rd,
-               .offset = offset};
-}
-
-constexpr MemOp
-mem_store(uint8_t funct3, uint8_t rs2, int16_t offset)
-{
-  return MemOp{.is_store = true,
-               .funct3 = funct3,
-               .reg = rs2,
-               .offset = offset};
-}
-
-uint32_t
-encode_mem_op(const MemOp &m, uint8_t base)
-{
-  return m.is_store ? test_program::store(base, m.reg, m.offset, m.funct3)
-                    : test_program::load(m.reg, m.funct3, base, m.offset);
-}
 
 // One program, its canonical Machine, and every threaded lowering of it: each
 // cap, fused and unfused, untraced (the production handlers) and, unless
@@ -2936,8 +2907,9 @@ public:
     return run.charge;
   }
 
-  // Hold every lowering to canonical at `budget`. Given `fault_charge`, the
-  // program is fault-terminated and canonical must also match the closed form.
+  // Hold every lowering to canonical at `budget`. Given `fault_charge` P,
+  // canonical must also end (kBadMemory, budget - P) if budget >= P, else
+  // (kOutOfGas, 0).
   void expect_at(uint64_t budget,
                  std::optional<uint64_t> fault_charge = std::nullopt) const
   {
@@ -3042,47 +3014,42 @@ private:
 
 TEST(Rv32ThreadedMemoryRunGas, faultAtEveryPositionOfLoadStoreRunEveryBudget)
 {
-  // 24 loads and stores in one run, arranged so every adjacent grouping a
-  // memory fusion might take appears: lw;lw, sw;sw, lw;sw (fused today),
-  // three loads and three stores in a row, halfword and byte pairs, mixed
-  // store widths, and a load that reads an earlier store in the run. Each op
-  // in turn is sent out of bounds, and the program is swept over every budget
-  // up to past its whole cost under every lowering.
+  // One run holding every adjacent load/store grouping a fusion might take;
+  // each op in turn goes out of bounds, swept over every budget.
   constexpr uint8_t kBase = 1;    // x1 = 64: every access in bounds
   constexpr uint8_t kOobBase = 9; // x9 = 1024: every access out of bounds
   const std::array<MemOp, 24> body = {
-      mem_load(kFunct3Lw, 3, 0),   // lw x3, 0(b)
-      mem_load(kFunct3Lw, 4, 4),   // lw x4, 4(b)
-      mem_store(kFunct3Sw, 3, 32), // sw x3, 32(b)
-      mem_store(kFunct3Sw, 4, 36), // sw x4, 36(b)
-      mem_load(kFunct3Lw, 5, 8),   // lw x5, 8(b)
-      mem_store(kFunct3Sw, 5, 40), // sw x5, 40(b)
-      mem_load(kFunct3Lh, 6, 12),  // lh x6, 12(b)
-      mem_load(kFunct3Lhu, 7, 14), // lhu x7, 14(b)
-      mem_store(kFunct3Sh, 6, 44), // sh x6, 44(b)
-      mem_store(kFunct3Sh, 7, 46), // sh x7, 46(b)
-      mem_load(kFunct3Lb, 3, 16),  // lb x3, 16(b)
-      mem_load(kFunct3Lbu, 4, 17), // lbu x4, 17(b)
-      mem_store(kFunct3Sb, 3, 48), // sb x3, 48(b)
-      mem_store(kFunct3Sb, 4, 49), // sb x4, 49(b)
-      mem_load(kFunct3Lw, 5, 20),  // lw x5, 20(b)
-      mem_load(kFunct3Lw, 6, 24),  // lw x6, 24(b)
-      mem_load(kFunct3Lw, 7, 28),  // lw x7, 28(b)
-      mem_store(kFunct3Sw, 5, 52), // sw x5, 52(b)
-      mem_store(kFunct3Sw, 6, 56), // sw x6, 56(b)
-      mem_store(kFunct3Sw, 7, 60), // sw x7, 60(b)
-      mem_load(kFunct3Lw, 8, 32),  // lw x8, 32(b): reads the sw x3 above
-      mem_store(kFunct3Sw, 8, 64), // sw x8, 64(b)
-      mem_store(kFunct3Sh, 8, 68), // sh x8, 68(b)
-      mem_load(kFunct3Lw, 3, 36),  // lw x3, 36(b)
+      MemOp::load(kFunct3Lw, 3, 0),   // lw x3, 0(b)
+      MemOp::load(kFunct3Lw, 4, 4),   // lw x4, 4(b)
+      MemOp::store(kFunct3Sw, 3, 32), // sw x3, 32(b)
+      MemOp::store(kFunct3Sw, 4, 36), // sw x4, 36(b)
+      MemOp::load(kFunct3Lw, 5, 8),   // lw x5, 8(b)
+      MemOp::store(kFunct3Sw, 5, 40), // sw x5, 40(b)
+      MemOp::load(kFunct3Lh, 6, 12),  // lh x6, 12(b)
+      MemOp::load(kFunct3Lhu, 7, 14), // lhu x7, 14(b)
+      MemOp::store(kFunct3Sh, 6, 44), // sh x6, 44(b)
+      MemOp::store(kFunct3Sh, 7, 46), // sh x7, 46(b)
+      MemOp::load(kFunct3Lb, 3, 16),  // lb x3, 16(b)
+      MemOp::load(kFunct3Lbu, 4, 17), // lbu x4, 17(b)
+      MemOp::store(kFunct3Sb, 3, 48), // sb x3, 48(b)
+      MemOp::store(kFunct3Sb, 4, 49), // sb x4, 49(b)
+      MemOp::load(kFunct3Lw, 5, 20),  // lw x5, 20(b)
+      MemOp::load(kFunct3Lw, 6, 24),  // lw x6, 24(b)
+      MemOp::load(kFunct3Lw, 7, 28),  // lw x7, 28(b)
+      MemOp::store(kFunct3Sw, 5, 52), // sw x5, 52(b)
+      MemOp::store(kFunct3Sw, 6, 56), // sw x6, 56(b)
+      MemOp::store(kFunct3Sw, 7, 60), // sw x7, 60(b)
+      MemOp::load(kFunct3Lw, 8, 32),  // lw x8, 32(b): reads the sw x3 above
+      MemOp::store(kFunct3Sw, 8, 64), // sw x8, 64(b)
+      MemOp::store(kFunct3Sh, 8, 68), // sh x8, 68(b)
+      MemOp::load(kFunct3Lw, 3, 36),  // lw x3, 36(b)
   };
   constexpr size_t kSetup = 2;
   const auto build = [&](std::optional<size_t> fault_at) {
     MemoryRunProgram program{.image = patterned_image(256)};
     program.words = {addi(kBase, 0, 64), addi(kOobBase, 0, 1024)};
     for (size_t i = 0; i < body.size(); ++i) {
-      program.words.push_back(
-          encode_mem_op(body[i], i == fault_at ? kOobBase : kBase));
+      program.words.push_back(body[i].encode(i == fault_at ? kOobBase : kBase));
     }
     program.words.push_back(addi(10, 0, 0));
     program.words.push_back(kEcallWord);
@@ -3117,25 +3084,19 @@ TEST(Rv32ThreadedMemoryRunGas, faultAtEveryPositionOfLoadStoreRunEveryBudget)
 
 TEST(Rv32ThreadedMemoryRunGas, faultsAroundProductionChunkSeamOfLongCopyRun)
 {
-  // 900 blocks of lw;lw;sw;sw;lw;sw (12 gas each) form one straight-line run
-  // of about 10.8k gas, which production lowering splits into two chunks.
-  // Faults go in a window around the seam (the break carrier, the chunk head
-  // after it, and ops on both sides) and on the run's last ops, where a budget
-  // just past the first chunk enters the second in a deficit near kMaxRunGas
-  // and the fault refunds almost nothing. Only the production (untraced)
-  // handlers run: a traced step copies all of memory, which is slow over runs
-  // this long, and the shorter tests cover traced break carriers at small caps.
+  // A ~10.8k-gas copy run split into two production chunks, faulting near the
+  // seam and at the tail. Untraced only: a traced step copies all of memory.
   constexpr uint8_t kSrc = 1; // x1 = 0
   constexpr uint8_t kDst = 2; // x2 = 128
   constexpr uint8_t kOob = 9; // x9 = 1024
   constexpr size_t kBlocks = 900;
   const std::array<MemOp, 6> block = {
-      mem_load(kFunct3Lw, 3, 0),  // lw x3, 0(src)
-      mem_load(kFunct3Lw, 4, 4),  // lw x4, 4(src)
-      mem_store(kFunct3Sw, 3, 0), // sw x3, 0(dst)
-      mem_store(kFunct3Sw, 4, 4), // sw x4, 4(dst)
-      mem_load(kFunct3Lw, 5, 8),  // lw x5, 8(src)
-      mem_store(kFunct3Sw, 5, 8), // sw x5, 8(dst)
+      MemOp::load(kFunct3Lw, 3, 0),  // lw x3, 0(src)
+      MemOp::load(kFunct3Lw, 4, 4),  // lw x4, 4(src)
+      MemOp::store(kFunct3Sw, 3, 0), // sw x3, 0(dst)
+      MemOp::store(kFunct3Sw, 4, 4), // sw x4, 4(dst)
+      MemOp::load(kFunct3Lw, 5, 8),  // lw x5, 8(src)
+      MemOp::store(kFunct3Sw, 5, 8), // sw x5, 8(dst)
   };
   const auto build = [&](std::optional<size_t> fault_at) {
     MemoryRunProgram program{.image = patterned_image(256)};
@@ -3146,7 +3107,7 @@ TEST(Rv32ThreadedMemoryRunGas, faultsAroundProductionChunkSeamOfLongCopyRun)
         if (program.words.size() == fault_at) {
           base = kOob;
         }
-        program.words.push_back(encode_mem_op(m, base));
+        program.words.push_back(m.encode(base));
       }
     }
     program.words.push_back(addi(10, 0, 0));
@@ -3196,11 +3157,8 @@ TEST(Rv32ThreadedMemoryRunGas, faultsAroundProductionChunkSeamOfLongCopyRun)
     ASSERT_TRUE(harness.ok());
     const uint64_t charge = harness.fault_charge();
     EXPECT_EQ(charge, static_gas(words.first(k + 1)));
-    // Budgets that run out in the first chunk, enter the second with the
-    // largest deficit or a middling one, and straddle the fault. Near the
-    // seam a run executes few ops, so sweep a dense window below the fault;
-    // deep in the run each budget re-executes thousands, so take only the
-    // boundary.
+    // A dense window below the fault near the seam; deeper in, only boundary
+    // budgets, since each one re-executes thousands of ops.
     std::vector<uint64_t> budgets = {
         0, 1, head_gas - 1, head_gas, head_gas + 1, (head_gas + charge) / 2};
     const uint64_t window = k <= seam + 8 ? 40 : 2;
@@ -3221,12 +3179,8 @@ TEST(Rv32ThreadedMemoryRunGas, faultOnAddressLoadedEarlierInTheSameRun)
 {
   using test_program::load;
   using test_program::store;
-  // Memory holds the pointer chain 0 -> 16 -> 32 -> ... -> 112 -> 0x1000.
-  // Each program follows it with x5 = load(x5) inside one run, so the
-  // faulting address exists only after an earlier member of the run loaded
-  // it. A group that checked bounds against the base it saw on entry would
-  // miss the fault or take it early. Once x5 holds 0x1000, the next member
-  // that uses it as a base faults.
+  // Follows the chain 0 -> 16 -> ... -> 112 -> 0x1000 with x5 = load(x5), so
+  // the faulting address comes from an earlier member of the same run.
   std::vector<uint8_t> image(256, 0);
   for (uint32_t node = 0; node < 8; ++node) {
     store_u32_le(image, node * 16U, node < 7 ? (node + 1) * 16U : 0x1000U);
@@ -3265,12 +3219,8 @@ TEST(Rv32ThreadedMemoryRunGas, copyLoopOverrunAfterEnteringMidGroup)
   using test_program::j_type;
   using test_program::load;
   using test_program::store;
-  // A copy loop: lw;lw;sw;sw, two pointer bumps, and a jal back. Each pass is
-  // one run entered at the loop head, a branch target. The first pass is
-  // entered by a jal into each of the first four members in turn, so some
-  // pass starts partway into a group whatever pairs fusion takes. The loop
-  // runs until a pointer leaves memory: the destination (the first sw
-  // faults) or the source (the second lw faults, the first is in bounds).
+  // A copy loop that overruns its destination or source on a later pass; the
+  // first pass enters at each of the first four members in turn.
   struct Overrun {
     const char *pointer;
     int32_t src;
@@ -3317,12 +3267,8 @@ TEST(Rv32ThreadedMemoryRunGas, randomLoadStoreRunsMatchCanonicalAtEveryBudget)
   using test_program::branch;
   using test_program::load;
   using test_program::store;
-  // Seeded programs that are mostly loads and stores. Bases are in bounds,
-  // straddle the end of memory, are far out of bounds, or hold values loaded
-  // earlier (small for byte loads, mostly out of bounds for wider ones).
-  // Programs halt, hit ebreak, fall off the end, or pass an ecall that
-  // resumes into more memory ops. Every lowering must match canonical at
-  // every budget up to past the unbounded run.
+  // Seeded programs, mostly loads and stores, with in-bounds, straddling,
+  // far-out-of-bounds, and loaded bases, and varied terminators.
   std::mt19937_64 rng(0x6d656d72756eULL); // "memrun"
   const auto pick = [&](uint32_t n) {
     return static_cast<uint32_t>(rng() % n);
