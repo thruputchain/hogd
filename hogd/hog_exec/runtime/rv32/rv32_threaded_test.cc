@@ -2800,8 +2800,8 @@ constexpr std::array<uint32_t, 6> kMemoryRunCaps = {kMinRunGasCap, 4, 5, 7, 11,
 constexpr std::array<uint32_t, 1> kProductionCapOnly = {kMaxRunGas};
 
 struct MemoryRunProgram {
-  std::vector<uint32_t> words = {};
-  std::vector<uint8_t> image = {}; // initial data memory, placed at address 0
+  std::vector<uint32_t> words;
+  std::vector<uint8_t> image; // initial data memory, placed at address 0
   uint32_t memory_bytes = 256;
   RecordingHost::OnEcall on_ecall = RecordingHost::OnEcall::kHaltWithA0;
 };
@@ -2833,11 +2833,37 @@ patterned_image(uint32_t bytes)
 // one member of a run out of bounds without changing its cost.
 struct MemOp {
   bool is_store;
-  uint8_t funct3; // loads: 0 lb, 1 lh, 2 lw, 4 lbu, 5 lhu; stores: 0 sb,
-                  // 1 sh, 2 sw
+  uint8_t funct3; // one of the kFunct3* values below
   uint8_t reg;    // load destination or store source
   int16_t offset;
 };
+
+constexpr uint8_t kFunct3Lb = 0;
+constexpr uint8_t kFunct3Lh = 1;
+constexpr uint8_t kFunct3Lw = 2;
+constexpr uint8_t kFunct3Lbu = 4;
+constexpr uint8_t kFunct3Lhu = 5;
+constexpr uint8_t kFunct3Sb = 0;
+constexpr uint8_t kFunct3Sh = 1;
+constexpr uint8_t kFunct3Sw = 2;
+
+constexpr MemOp
+mem_load(uint8_t funct3, uint8_t rd, int16_t offset)
+{
+  return MemOp{.is_store = false,
+               .funct3 = funct3,
+               .reg = rd,
+               .offset = offset};
+}
+
+constexpr MemOp
+mem_store(uint8_t funct3, uint8_t rs2, int16_t offset)
+{
+  return MemOp{.is_store = true,
+               .funct3 = funct3,
+               .reg = rs2,
+               .offset = offset};
+}
 
 uint32_t
 encode_mem_op(const MemOp &m, uint8_t base)
@@ -3024,32 +3050,32 @@ TEST(Rv32ThreadedMemoryRunGas, faultAtEveryPositionOfLoadStoreRunEveryBudget)
   // up to past its whole cost under every lowering.
   constexpr uint8_t kBase = 1;    // x1 = 64: every access in bounds
   constexpr uint8_t kOobBase = 9; // x9 = 1024: every access out of bounds
-  const std::array<MemOp, 24> body = {{
-      {false, 2, 3, 0},  // lw x3, 0(b)
-      {false, 2, 4, 4},  // lw x4, 4(b)
-      {true, 2, 3, 32},  // sw x3, 32(b)
-      {true, 2, 4, 36},  // sw x4, 36(b)
-      {false, 2, 5, 8},  // lw x5, 8(b)
-      {true, 2, 5, 40},  // sw x5, 40(b)
-      {false, 1, 6, 12}, // lh x6, 12(b)
-      {false, 5, 7, 14}, // lhu x7, 14(b)
-      {true, 1, 6, 44},  // sh x6, 44(b)
-      {true, 1, 7, 46},  // sh x7, 46(b)
-      {false, 0, 3, 16}, // lb x3, 16(b)
-      {false, 4, 4, 17}, // lbu x4, 17(b)
-      {true, 0, 3, 48},  // sb x3, 48(b)
-      {true, 0, 4, 49},  // sb x4, 49(b)
-      {false, 2, 5, 20}, // lw x5, 20(b)
-      {false, 2, 6, 24}, // lw x6, 24(b)
-      {false, 2, 7, 28}, // lw x7, 28(b)
-      {true, 2, 5, 52},  // sw x5, 52(b)
-      {true, 2, 6, 56},  // sw x6, 56(b)
-      {true, 2, 7, 60},  // sw x7, 60(b)
-      {false, 2, 8, 32}, // lw x8, 32(b): reads the sw x3 above
-      {true, 2, 8, 64},  // sw x8, 64(b)
-      {true, 1, 8, 68},  // sh x8, 68(b)
-      {false, 2, 3, 36}, // lw x3, 36(b)
-  }};
+  const std::array<MemOp, 24> body = {
+      mem_load(kFunct3Lw, 3, 0),   // lw x3, 0(b)
+      mem_load(kFunct3Lw, 4, 4),   // lw x4, 4(b)
+      mem_store(kFunct3Sw, 3, 32), // sw x3, 32(b)
+      mem_store(kFunct3Sw, 4, 36), // sw x4, 36(b)
+      mem_load(kFunct3Lw, 5, 8),   // lw x5, 8(b)
+      mem_store(kFunct3Sw, 5, 40), // sw x5, 40(b)
+      mem_load(kFunct3Lh, 6, 12),  // lh x6, 12(b)
+      mem_load(kFunct3Lhu, 7, 14), // lhu x7, 14(b)
+      mem_store(kFunct3Sh, 6, 44), // sh x6, 44(b)
+      mem_store(kFunct3Sh, 7, 46), // sh x7, 46(b)
+      mem_load(kFunct3Lb, 3, 16),  // lb x3, 16(b)
+      mem_load(kFunct3Lbu, 4, 17), // lbu x4, 17(b)
+      mem_store(kFunct3Sb, 3, 48), // sb x3, 48(b)
+      mem_store(kFunct3Sb, 4, 49), // sb x4, 49(b)
+      mem_load(kFunct3Lw, 5, 20),  // lw x5, 20(b)
+      mem_load(kFunct3Lw, 6, 24),  // lw x6, 24(b)
+      mem_load(kFunct3Lw, 7, 28),  // lw x7, 28(b)
+      mem_store(kFunct3Sw, 5, 52), // sw x5, 52(b)
+      mem_store(kFunct3Sw, 6, 56), // sw x6, 56(b)
+      mem_store(kFunct3Sw, 7, 60), // sw x7, 60(b)
+      mem_load(kFunct3Lw, 8, 32),  // lw x8, 32(b): reads the sw x3 above
+      mem_store(kFunct3Sw, 8, 64), // sw x8, 64(b)
+      mem_store(kFunct3Sh, 8, 68), // sh x8, 68(b)
+      mem_load(kFunct3Lw, 3, 36),  // lw x3, 36(b)
+  };
   constexpr size_t kSetup = 2;
   const auto build = [&](std::optional<size_t> fault_at) {
     MemoryRunProgram program{.image = patterned_image(256)};
@@ -3103,22 +3129,24 @@ TEST(Rv32ThreadedMemoryRunGas, faultsAroundProductionChunkSeamOfLongCopyRun)
   constexpr uint8_t kDst = 2; // x2 = 128
   constexpr uint8_t kOob = 9; // x9 = 1024
   constexpr size_t kBlocks = 900;
-  const std::array<MemOp, 6> block = {{
-      {false, 2, 3, 0}, // lw x3, 0(src)
-      {false, 2, 4, 4}, // lw x4, 4(src)
-      {true, 2, 3, 0},  // sw x3, 0(dst)
-      {true, 2, 4, 4},  // sw x4, 4(dst)
-      {false, 2, 5, 8}, // lw x5, 8(src)
-      {true, 2, 5, 8},  // sw x5, 8(dst)
-  }};
+  const std::array<MemOp, 6> block = {
+      mem_load(kFunct3Lw, 3, 0),  // lw x3, 0(src)
+      mem_load(kFunct3Lw, 4, 4),  // lw x4, 4(src)
+      mem_store(kFunct3Sw, 3, 0), // sw x3, 0(dst)
+      mem_store(kFunct3Sw, 4, 4), // sw x4, 4(dst)
+      mem_load(kFunct3Lw, 5, 8),  // lw x5, 8(src)
+      mem_store(kFunct3Sw, 5, 8), // sw x5, 8(dst)
+  };
   const auto build = [&](std::optional<size_t> fault_at) {
     MemoryRunProgram program{.image = patterned_image(256)};
     program.words = {addi(kSrc, 0, 0), addi(kDst, 0, 128), addi(kOob, 0, 1024)};
     for (size_t b = 0; b < kBlocks; ++b) {
       for (const MemOp &m : block) {
-        const bool faults = program.words.size() == fault_at;
-        program.words.push_back(
-            encode_mem_op(m, faults ? kOob : (m.is_store ? kDst : kSrc)));
+        uint8_t base = m.is_store ? kDst : kSrc;
+        if (program.words.size() == fault_at) {
+          base = kOob;
+        }
+        program.words.push_back(encode_mem_op(m, base));
       }
     }
     program.words.push_back(addi(10, 0, 0));
@@ -3249,8 +3277,10 @@ TEST(Rv32ThreadedMemoryRunGas, copyLoopOverrunAfterEnteringMidGroup)
     int32_t dst;
   };
   const std::array<Overrun, 2> overruns = {{
-      {"destination", 0, 200}, // eighth pass: sw x3, 0(x2) at x2 = 256
-      {"source", 220, 0},      // fifth pass: lw x4, 4(x1) at x1 = 252
+      // Eighth pass: sw x3, 0(x2) at x2 = 256.
+      {.pointer = "destination", .src = 0, .dst = 200},
+      // Fifth pass: lw x4, 4(x1) at x1 = 252.
+      {.pointer = "source", .src = 220, .dst = 0},
   }};
   for (const Overrun &overrun : overruns) {
     for (int32_t entry = 0; entry < 4; ++entry) {
@@ -3302,8 +3332,10 @@ TEST(Rv32ThreadedMemoryRunGas, randomLoadStoreRunsMatchCanonicalAtEveryBudget)
   };
   const auto mem_op = [&] {
     constexpr std::array<uint8_t, 9> kBases = {1, 1, 1, 2, 9, 3, 4, 5, 6};
-    constexpr std::array<uint8_t, 5> kLoads = {0, 1, 2, 4, 5};
-    constexpr std::array<uint8_t, 3> kStores = {0, 1, 2};
+    constexpr std::array<uint8_t, 5> kLoads = {kFunct3Lb, kFunct3Lh, kFunct3Lw,
+                                               kFunct3Lbu, kFunct3Lhu};
+    constexpr std::array<uint8_t, 3> kStores = {kFunct3Sb, kFunct3Sh,
+                                                kFunct3Sw};
     const uint8_t base = kBases[pick(kBases.size())];
     const auto offset = static_cast<int32_t>(pick(16));
     return pick(2) == 0
