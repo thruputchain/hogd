@@ -1781,12 +1781,12 @@ load_run_handler(uint32_t n, bool descending, bool trace)
 }
 
 // lw-run state for create()'s backward pass. Call lower() once per slot, last
-// to first, then note_pair() if the slot heads a fused pair.
+// to first.
 class LoadRunLowering {
 public:
   LoadRunLowering(size_t n, uint32_t total_memory_size, bool trace)
-    : heads_load_use_(n, false),
-      max_run_(std::min(kMaxLoadRun, total_memory_size / 4)), trace_(trace)
+    : n_(n), max_run_(std::min(kMaxLoadRun, total_memory_size / 4)),
+      trace_(trace)
   {}
 
   // The op_load_run handler for the run starting at slot i (instruction d,
@@ -1801,8 +1801,8 @@ public:
     if (joinable && d.op == Op::kLw) {
       // d continues into next: same base, which d does not overwrite (the
       // handler reads it once; the last load may overwrite it).
-      const bool links = i + 1 < heads_load_use_.size() && d.rd != d.rs1 &&
-                         next.op == Op::kLw && next.rs1 == d.rs1;
+      const bool links = i + 1 < n_ && d.rd != d.rs1 && next.op == Op::kLw &&
+                         next.rs1 == d.rs1;
       ascending = 1 + ((links && next.imm == d.imm + 4) ? next_ascending_ : 0);
       descending =
           1 + ((links && next.imm == d.imm - 4) ? next_descending_ : 0);
@@ -1811,25 +1811,13 @@ public:
     next_descending_ = descending;
 
     const bool is_descending = descending > ascending;
-    uint32_t run = std::min(is_descending ? descending : ascending, max_run_);
-    // Leave out a last load that heads a load-use pair (fuse_load_use). The
-    // pair hands the loaded value to its consumer in a host register; after a
-    // run the consumer would reload it from regs_ behind a dispatch, which
-    // slows a dependency chain through it. Dispatch counts are equal either
-    // way. Only the last member can head a pair: the others head runs.
-    if (run >= 2 && heads_load_use_[i + run - 1]) {
-      --run;
-    }
+    const uint32_t run =
+        std::min(is_descending ? descending : ascending, max_run_);
     return run >= 2 ? load_run_handler(run, is_descending, trace_) : nullptr;
   }
 
-  void note_pair(size_t i, FusionRule rule)
-  {
-    heads_load_use_[i] = rule == &fuse_load_use;
-  }
-
 private:
-  std::vector<bool> heads_load_use_;
+  size_t n_;
   // Lengths of the ascending and descending chains starting at the slot
   // after the one being lowered (0 if it cannot be part of one).
   uint32_t next_ascending_ = 0;
@@ -1996,7 +1984,6 @@ ThreadedMachinePreInstantiation::create(std::span<const uint8_t> code,
       for (const FusionRule rule : kFusionRules) {
         if (rule(fctx, exec[i])) {
           fused_here = true;
-          load_runs.note_pair(i, rule);
           break;
         }
       }

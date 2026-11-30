@@ -116,13 +116,7 @@ run's whole byte range once, loads the words in program order, and dispatches
 once. A run that fails the check executes its first `lw` as a plain load and
 continues with the next slot's handler, so a fault traps at the same
 instruction, with the same gas, as per-instruction execution. Every member slot
-heads the run starting at it, so a branch into a run still runs fused. A run
-stops short of a last load that heads a load-use pair (an `lw` whose next
-instruction reads the loaded register). The pair hands the value to its
-consumer in a host register; after a run, the consumer would reload it from
-the register file behind a dispatch, which slowed a loop-carried chain
-through that load by 11%. Dispatch counts are the same either way, and the
-choice does not affect results.
+heads the run starting at it, so a branch into a run still runs fused.
 
 Dispatch requires the `musttail` attribute. [musttail.h](musttail.h) rejects
 unsupported compilers because ordinary recursive calls would grow the host

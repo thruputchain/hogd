@@ -3961,22 +3961,19 @@ TEST(Rv32ThreadedLoadRun, preparationSelectsTheRunStartingAtEachSlot)
   }
 }
 
-TEST(Rv32ThreadedLoadRun, runLeavesItsLastLoadToALoadUsePair)
+TEST(Rv32ThreadedLoadRun, runTakesALastLoadThatHeadsALoadUsePair)
 {
   using test_program::load;
-  // lw x8 feeds the add right after it, a load-use pair; the run takes only
-  // the two loads before it, so the pair still forwards x8 to the add.
+  // lw x8 and the add reading it form a load-use pair. The run still takes
+  // all three loads; the pair stays installed for entries at lw x8.
   const std::vector<uint32_t> words = {load(6, 2, 5, 0), load(7, 2, 5, 4),
                                        load(8, 2, 5, 8), op(9, 8, 6, 0, 0),
                                        kEcallWord};
   const auto h = handlers_of(words);
-  EXPECT_EQ(h[0], run_of(2));
+  EXPECT_EQ(h[0], run_of(3));
+  EXPECT_EQ(h[1], run_of(2));
   EXPECT_EQ(h[2], (fused_load_handler<false>(Op::kLw, Op::kAdd, true)));
   EXPECT_EQ(expect_matches_canonical(words, 256, 100), Trap::kNone);
-  // Two loads ending in a load-use pair leave no run at all.
-  const std::vector<uint32_t> pair = {load(7, 2, 5, 4), load(8, 2, 5, 8),
-                                      op(9, 8, 6, 0, 0), kEcallWord};
-  EXPECT_EQ(handlers_of(pair)[0], (&op_load<false, 4, false>));
 }
 
 // x5 = 64; distinct words over [64, 128); then x5 = base.
