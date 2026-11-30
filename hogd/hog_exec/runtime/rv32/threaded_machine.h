@@ -1780,33 +1780,35 @@ load_run_handler(uint32_t n, bool descending, bool trace)
                     : kLoadRunHandlers<false, false>[i];
 }
 
-// lw-run state for create()'s backward pass. Call lower() once per slot, last
-// to first.
+// lw-run state for create()'s backward pass, which calls lower() last slot to
+// first. A run only extends into the slot lowered just before, so a slot that
+// lower() did not see ends every run in front of it.
 class LoadRunLowering {
 public:
-  LoadRunLowering(size_t n, uint32_t total_memory_size, bool trace)
-    : n_(n), max_run_(std::min(kMaxLoadRun, total_memory_size / 4)),
-      trace_(trace)
+  LoadRunLowering(uint32_t total_memory_size, bool trace)
+    : max_run_(std::min(kMaxLoadRun, total_memory_size / 4)), trace_(trace)
   {}
 
-  // The op_load_run handler for the run starting at slot i (instruction d,
-  // followed by next), or nullptr. `joinable` is false where no run may
-  // include the slot: fusion off, or a break carrier, which must charge the
-  // next chunk itself. Every slot heads the longest run starting at it, so a
-  // branch into a run still runs fused.
-  Handler lower(size_t i, const Instr &d, const Instr &next, bool joinable)
+  // The op_load_run handler for the run starting at slot i (instruction d),
+  // or nullptr. `joinable` is false for a break carrier, which must charge
+  // the next chunk itself. Every slot heads the longest run starting at it,
+  // so a branch into a run still runs fused.
+  Handler lower(size_t i, const Instr &d, bool joinable)
   {
     uint32_t ascending = 0;
     uint32_t descending = 0;
     if (joinable && d.op == Op::kLw) {
-      // d continues into next: same base, which d does not overwrite (the
-      // handler reads it once; the last load may overwrite it).
-      const bool links = i + 1 < n_ && d.rd != d.rs1 && next.op == Op::kLw &&
-                         next.rs1 == d.rs1;
-      ascending = 1 + ((links && next.imm == d.imm + 4) ? next_ascending_ : 0);
+      // d continues into the next slot: lowered just before, same base,
+      // which d does not overwrite (the handler reads it once; the last load
+      // may overwrite it).
+      const bool links = next_slot_ == i + 1 && d.rd != d.rs1 &&
+                         next_.op == Op::kLw && next_.rs1 == d.rs1;
+      ascending = 1 + ((links && next_.imm == d.imm + 4) ? next_ascending_ : 0);
       descending =
-          1 + ((links && next.imm == d.imm - 4) ? next_descending_ : 0);
+          1 + ((links && next_.imm == d.imm - 4) ? next_descending_ : 0);
     }
+    next_slot_ = i;
+    next_ = d;
     next_ascending_ = ascending;
     next_descending_ = descending;
 
@@ -1817,9 +1819,10 @@ public:
   }
 
 private:
-  size_t n_;
-  // Lengths of the ascending and descending chains starting at the slot
-  // after the one being lowered (0 if it cannot be part of one).
+  // The slot lowered last, its instruction, and the lengths of the ascending
+  // and descending chains starting there (0 if it cannot be part of one).
+  size_t next_slot_ = std::numeric_limits<size_t>::max();
+  Instr next_ = {};
   uint32_t next_ascending_ = 0;
   uint32_t next_descending_ = 0;
   uint32_t max_run_;
@@ -1876,7 +1879,7 @@ ThreadedMachinePreInstantiation::create(std::span<const uint8_t> code,
   Instr next_op = {};
   bool next_fused = false;
   bool next_is_break = false;
-  LoadRunLowering load_runs(n, total_memory_size, trace);
+  LoadRunLowering load_runs(total_memory_size, trace);
 
   for (size_t i = n; i-- > 0;) {
     const auto instruction = program->instruction_at(i);
@@ -1960,20 +1963,24 @@ ThreadedMachinePreInstantiation::create(std::span<const uint8_t> code,
       }
     }
 
+    // The rest of the loop only fuses. Calibration disables fusion when
+    // measuring individual opcode costs.
+    if (!fuse) {
+      continue;
+    }
+
     // lw runs (op_load_run) take precedence over pairs.
     bool fused_here = false;
-    if (const Handler run =
-            load_runs.lower(i, d, next_op, fuse && !is_break_here)) {
+    if (const Handler run = load_runs.lower(i, d, !is_break_here)) {
       slot.handler = run;
       fused_here = true;
     }
 
     // Fuse disjoint adjacent pairs. The tail retains its standalone handler
-    // and suffix gas so branches can still enter it. Calibration disables
-    // fusion when measuring individual opcode costs.
+    // and suffix gas so branches can still enter it.
     // A fused handler skips the intervening dispatch, so neither member may
     // be a break carrier: that would skip charging the next chunk.
-    if (fuse && !fused_here && i + 1 < n && !next_fused && !is_break_here &&
+    if (!fused_here && i + 1 < n && !next_fused && !is_break_here &&
         !next_is_break) {
       const FusionCtx fctx{.head = d,
                            .tail = next_op,

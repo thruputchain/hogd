@@ -3961,6 +3961,43 @@ TEST(Rv32ThreadedLoadRun, preparationSelectsTheRunStartingAtEachSlot)
   }
 }
 
+TEST(Rv32ThreadedLoadRun, loweringEndsRunsAtASlotItDidNotSee)
+{
+  using test_program::load;
+  // Slots 1 and 3 load consecutive words; slot 2 is not a load.
+  const std::vector<uint32_t> words = {load(6, 2, 5, 0), load(7, 2, 5, 4),
+                                       op(9, 9, 9, 0, 0), load(8, 2, 5, 8)};
+  const std::vector<uint8_t> code = words_to_bytes(words);
+  const auto program = ThreadedProgram::create(code);
+  ASSERT_TRUE(program.has_value());
+  std::vector<Instr> d;
+  d.reserve(words.size());
+  for (size_t i = 0; i < words.size(); ++i) {
+    d.push_back(program->instruction_at(i).value());
+  }
+  {
+    LoadRunLowering runs(256, /*trace=*/false);
+    EXPECT_EQ(runs.lower(3, d[3], true), nullptr);
+    EXPECT_EQ(runs.lower(2, d[2], true), nullptr);
+    EXPECT_EQ(runs.lower(1, d[1], true), nullptr);
+    EXPECT_EQ(runs.lower(0, d[0], true), run_of(2));
+  }
+  {
+    // Slot 2 skipped, as if another rule had taken it. Slot 1 must not link
+    // to slot 3: that run would execute slot 2 as a load.
+    LoadRunLowering runs(256, /*trace=*/false);
+    EXPECT_EQ(runs.lower(3, d[3], true), nullptr);
+    EXPECT_EQ(runs.lower(1, d[1], true), nullptr);
+    EXPECT_EQ(runs.lower(0, d[0], true), run_of(2));
+  }
+  {
+    // A slot that may not join (a break carrier) ends runs before it.
+    LoadRunLowering runs(256, /*trace=*/false);
+    EXPECT_EQ(runs.lower(1, d[1], false), nullptr);
+    EXPECT_EQ(runs.lower(0, d[0], true), nullptr);
+  }
+}
+
 TEST(Rv32ThreadedLoadRun, runTakesALastLoadThatHeadsALoadUsePair)
 {
   using test_program::load;
