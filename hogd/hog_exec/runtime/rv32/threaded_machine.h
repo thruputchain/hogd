@@ -1780,6 +1780,64 @@ load_run_handler(uint32_t n, bool descending, bool trace)
                     : kLoadRunHandlers<false, false>[i];
 }
 
+// lw-run state for create()'s backward pass. Call lower() once per slot, last
+// to first, then note_pair() if the slot heads a fused pair.
+class LoadRunLowering {
+public:
+  LoadRunLowering(size_t n, uint32_t total_memory_size, bool trace)
+    : heads_load_use_(n, false),
+      max_run_(std::min(kMaxLoadRun, total_memory_size / 4)), trace_(trace)
+  {}
+
+  // The op_load_run handler for the run starting at slot i (instruction d,
+  // followed by next), or nullptr. `joinable` is false where no run may
+  // include the slot: fusion off, or a break carrier, which must charge the
+  // next chunk itself. Every slot heads the longest run starting at it, so a
+  // branch into a run still runs fused.
+  Handler lower(size_t i, const Instr &d, const Instr &next, bool joinable)
+  {
+    uint32_t ascending = 0;
+    uint32_t descending = 0;
+    if (joinable && d.op == Op::kLw) {
+      // d continues into next: same base, which d does not overwrite (the
+      // handler reads it once; the last load may overwrite it).
+      const bool links = i + 1 < heads_load_use_.size() && d.rd != d.rs1 &&
+                         next.op == Op::kLw && next.rs1 == d.rs1;
+      ascending = 1 + ((links && next.imm == d.imm + 4) ? next_ascending_ : 0);
+      descending =
+          1 + ((links && next.imm == d.imm - 4) ? next_descending_ : 0);
+    }
+    next_ascending_ = ascending;
+    next_descending_ = descending;
+
+    const bool is_descending = descending > ascending;
+    uint32_t run = std::min(is_descending ? descending : ascending, max_run_);
+    // Leave out a last load that heads a load-use pair (fuse_load_use). The
+    // pair hands the loaded value to its consumer in a host register; after a
+    // run the consumer would reload it from regs_ behind a dispatch, which
+    // slows a dependency chain through it. Dispatch counts are equal either
+    // way. Only the last member can head a pair: the others head runs.
+    if (run >= 2 && heads_load_use_[i + run - 1]) {
+      --run;
+    }
+    return run >= 2 ? load_run_handler(run, is_descending, trace_) : nullptr;
+  }
+
+  void note_pair(size_t i, FusionRule rule)
+  {
+    heads_load_use_[i] = rule == &fuse_load_use;
+  }
+
+private:
+  std::vector<bool> heads_load_use_;
+  // Lengths of the ascending and descending chains starting at the slot
+  // after the one being lowered (0 if it cannot be part of one).
+  uint32_t next_ascending_ = 0;
+  uint32_t next_descending_ = 0;
+  uint32_t max_run_;
+  bool trace_;
+};
+
 // Rules are tried in order, first match wins. The head ops are disjoint per
 // rule (lui / auipc / lw / ...), or the rules differ on the tail, so the order
 // needs no priority tuning.
@@ -1827,16 +1885,10 @@ ThreadedMachinePreInstantiation::create(std::span<const uint8_t> code,
   // Decode, price, and fuse in one backward pass. Carry the successor's
   // decoded instruction, whether it heads a fused pair, and whether it ends
   // a chunk. These guards prevent overlapping pairs and skipped chunk charges.
-  // Also carry the length of the ascending and descending lw chains starting
-  // at the successor (0 when it cannot be part of one).
   Instr next_op = {};
   bool next_fused = false;
   bool next_is_break = false;
-  uint32_t next_ascending_chain = 0;
-  uint32_t next_descending_chain = 0;
-  // Slots heading a load-use pair (fuse_load_use), which forwards the loaded
-  // value straight into its consumer.
-  std::vector<bool> heads_load_use(n, false);
+  LoadRunLowering load_runs(n, total_memory_size, trace);
 
   for (size_t i = n; i-- > 0;) {
     const auto instruction = program->instruction_at(i);
@@ -1920,34 +1972,17 @@ ThreadedMachinePreInstantiation::create(std::span<const uint8_t> code,
       }
     }
 
+    // lw runs (op_load_run) take precedence over pairs.
+    bool fused_here = false;
+    if (const Handler run =
+            load_runs.lower(i, d, next_op, fuse && !is_break_here)) {
+      slot.handler = run;
+      fused_here = true;
+    }
+
     // Fuse disjoint adjacent pairs. The tail retains its standalone handler
     // and suffix gas so branches can still enter it. Calibration disables
     // fusion when measuring individual opcode costs.
-    bool fused_here = false;
-
-    // lw runs. Every slot heads the longest run starting at it, so a branch
-    // into a run still runs fused (op_load_run, DESIGN.md).
-    uint32_t ascending_chain = 0;
-    uint32_t descending_chain = 0;
-    if (fuse && d.op == Op::kLw && !is_break_here) {
-      const bool links = i + 1 < n && d.rd != d.rs1 && next_op.op == Op::kLw &&
-                         next_op.rs1 == d.rs1;
-      ascending_chain =
-          1 + ((links && next_op.imm == d.imm + 4) ? next_ascending_chain : 0);
-      descending_chain =
-          1 + ((links && next_op.imm == d.imm - 4) ? next_descending_chain : 0);
-      const bool descending = descending_chain > ascending_chain;
-      uint32_t run = std::min({descending ? descending_chain : ascending_chain,
-                               kMaxLoadRun, total_memory_size / 4});
-      if (run >= 2 && heads_load_use[i + run - 1]) {
-        --run;
-      }
-      if (run >= 2) {
-        slot.handler = load_run_handler(run, descending, trace);
-        fused_here = true;
-      }
-    }
-
     // A fused handler skips the intervening dispatch, so neither member may
     // be a break carrier: that would skip charging the next chunk.
     if (fuse && !fused_here && i + 1 < n && !next_fused && !is_break_here &&
@@ -1961,7 +1996,7 @@ ThreadedMachinePreInstantiation::create(std::span<const uint8_t> code,
       for (const FusionRule rule : kFusionRules) {
         if (rule(fctx, exec[i])) {
           fused_here = true;
-          heads_load_use[i] = rule == &fuse_load_use;
+          load_runs.note_pair(i, rule);
           break;
         }
       }
@@ -1969,8 +2004,6 @@ ThreadedMachinePreInstantiation::create(std::span<const uint8_t> code,
     next_op = d;
     next_fused = fused_here;
     next_is_break = is_break_here;
-    next_ascending_chain = ascending_chain;
-    next_descending_chain = descending_chain;
   }
 
   return ThreadedMachinePreInstantiation(std::move(exec),
