@@ -1153,8 +1153,9 @@ bm_syscall_entry(benchmark::State &state, SyscallCall call)
 // The frame-payload copies, swept on length. GetCalldata runs in a child
 // frame pushed with that much calldata and discarded afterwards. For
 // GetReturnedBuffer a child returns that many bytes and commits, leaving its
-// output in the fixture's inner frame, where the row then reads it; the next
-// row's child replaces it.
+// output in the fixture's inner frame, where the row then reads it; a failed
+// child then clears it, so the inner frame holds no saved output between
+// rows or repetitions.
 void
 bm_frame_payload_copy(benchmark::State &state, SyscallCall call)
 {
@@ -1193,6 +1194,26 @@ bm_frame_payload_copy(benchmark::State &state, SyscallCall call)
     if (!popped.empty()) {
       state.SkipWithError(popped);
     }
+    return;
+  }
+  // Free the saved output now that the row has read it. Left in place, it is
+  // still alive when the next repetition allocates its replacement, so
+  // successive repetitions alternate between two heap blocks, each at its own
+  // offset from the guest buffer the copy writes into. At 16 KiB one offset
+  // copied ~40% slower than the other, and a 5/4 split of nine repetitions put
+  // the row's CV at 19%, past GUARD_MAX_CV, which drops its guard and fails
+  // the reference check. A failed child leaves a Fault output with no buffer,
+  // so every repetition then allocates against the same heap.
+  auto discard = fixture.push_frame(SyscallBenchFixture::copy_address());
+  if (!discard.has_value()) {
+    state.SkipWithError(
+        SyscallBenchFixture::frame_push_error("copy", discard.error()));
+    return;
+  }
+  const std::string popped =
+      fixture.pop_frame(std::move(discard).value(), false);
+  if (!popped.empty()) {
+    state.SkipWithError(popped);
   }
 }
 
