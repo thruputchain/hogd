@@ -90,7 +90,9 @@ public:
   HogDbStatus<int128_t> commit_change(ItemLock &lock, const ItemKey &key,
                                       ItemChange change);
 
-  void release_balance(const Address &addr, int128_t delta);
+  // Returns kStaleBlock if the credit cannot be admitted because a sibling
+  // invalidated this block and published to the live balance.
+  HogDbStatus<void> release_balance(const Address &addr, int128_t delta);
 
   HogDbStatus<int128_t> read_nnint128_base(const ItemKey &key);
   HogDbStatus<int128_t> read_balance_base(const Address &addr);

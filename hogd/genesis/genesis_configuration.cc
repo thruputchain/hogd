@@ -125,9 +125,7 @@ load_stock_genesis_root_contract()
 NetworkConfig
 stock_network_config()
 {
-  // This repository's dev and test chains run at the protocol defaults from
-  // network_config_params.h. Every parameter is stated outright rather than
-  // left to a node's default, so a change to any of them is visible in the
+  // Stating every parameter keeps any later default change visible in the
   // config hash.
   return NetworkConfigParams::stated_defaults();
 }

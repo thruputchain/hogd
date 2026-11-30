@@ -4919,6 +4919,27 @@ TEST_F(HogDbTest, InvalidatedBlockTXLockReturnsStaleBlock)
   EXPECT_EQ(result.error().code(), HogDbCode::kStaleBlock);
 }
 
+// #4899: an overflowing refund on an invalidated block reports kStaleBlock.
+TEST_F(HogDbTest, InvalidatedBlockTXReleaseBalanceOverflowReturnsStaleBlock)
+{
+  constexpr uint64_t kOverflowAddr = 0xABCD0004;
+  Address addr = make_address(kOverflowAddr);
+  setup_contract_address(addr);
+  ASSERT_TRUE(
+      db_.write_address_balance(addr, std::numeric_limits<int128_t>::max()));
+
+  PerThreadARC<BlockTX> block_tx(
+      db_, cost_model_, background_commit_worker_, 1,
+      BlockExecutionMode::kBlockExecutionModeProposal,
+      static_cast<uint32_t>(kMaxSavepointDepth));
+
+  block_tx.get().invalidate();
+
+  auto result = block_tx.get().release_balance(addr, 1);
+  ASSERT_FALSE(result.has_value());
+  EXPECT_EQ(result.error().code(), HogDbCode::kStaleBlock);
+}
+
 TEST_F(HogDbTest, ViewingBlockTXLockRejectsWrite)
 {
   constexpr uint64_t kViewingAddr = 0xABCD0010;
