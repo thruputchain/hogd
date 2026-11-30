@@ -1106,12 +1106,35 @@ op_load_store(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize,
 // run that fails the check executes its loads one at a time instead.
 inline constexpr uint32_t kMaxLoadRun = 16;
 
+// Debug check of what lowering guarantees for the N slots of a run at ip.
+template<uint32_t N, bool Descending>
+inline void
+assert_load_run_slots([[maybe_unused]] const Slot *ip)
+{
+#ifndef NDEBUG
+  constexpr int32_t kStride = Descending ? -4 : 4;
+  for (uint32_t k = 0; k < N; ++k) {
+    const Slot &member = ip[k];
+    assert(member.rs1 == ip->rs1 && "lw run: one base register");
+    assert(member.imm == ip->imm + (kStride * static_cast<int32_t>(k)) &&
+           "lw run: consecutive words");
+    assert((k + 1 == N || member.rd != ip->rs1) &&
+           "lw run: only the last load may overwrite the base");
+    // No member is a break carrier, so the run needs no gas of its own.
+    assert(member.gas_to_run ==
+               ip[k + 1].gas_to_run + gas_cost_for_op(Op::kLw) &&
+           "lw run: inside one charged chunk");
+  }
+#endif
+}
+
 template<bool Trace, uint32_t N, bool Descending>
 StepResult
 op_load_run(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize, uint64_t gas)
 {
   static_assert(N >= 2 && N <= kMaxLoadRun);
   assert(memsize >= N * 4);
+  assert_load_run_slots<N, Descending>(ip);
   const uint32_t head = c.m->regs_[ip->rs1] + bits_from_i32(ip->imm);
   const uint32_t lowest = Descending ? head - ((N - 1) * 4) : head;
   // In bounds iff lowest + 4N <= memsize. memsize >= 4N, so the limit does not
