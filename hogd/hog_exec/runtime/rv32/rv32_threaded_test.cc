@@ -6,6 +6,7 @@
 #include <memory>
 #include <optional>
 #include <random>
+#include <set>
 #include <span>
 #include <string>
 #include <utility>
@@ -127,6 +128,17 @@ struct ThreadedMachinePreInstantiationTestPeer {
                             size_t i)
   {
     return program.exec_[i].handler;
+  }
+
+  // Every installed handler, including the bad-pc sentinel slot.
+  static std::vector<Handler>
+  handlers(const ThreadedMachinePreInstantiation &program)
+  {
+    std::vector<Handler> out;
+    for (const Slot &slot : program.exec_) {
+      out.push_back(slot.handler);
+    }
+    return out;
   }
 };
 
@@ -315,6 +327,62 @@ TEST(Rv32Threaded, createSplitsRunExceedingGasCapInsteadOfRejecting)
     }
   }
   EXPECT_EQ(break_carriers, 1U);
+}
+
+bool
+handler_aligned(Handler h)
+{
+  return reinterpret_cast<uintptr_t>(h) % kHandlerAlignment == 0;
+}
+
+// Every handler starts on a kHandlerAlignment boundary (HOGD_HANDLER_ALIGN), so
+// adding or removing a handler cannot move a hot one across a cache line. A
+// handler defined without the attribute fails here once a corpus program
+// installs it.
+TEST(Rv32Threaded, everyHandlerIsAligned)
+{
+  std::vector<std::vector<uint32_t>> programs;
+  for (uint64_t seed = 0; seed < 32; ++seed) {
+    programs.push_back(test_corpus::generate_register_only_program(seed, 96));
+    programs.push_back(test_corpus::generate_memory_program(seed, 96));
+    programs.push_back(test_corpus::generate_engine_only_program(seed));
+  }
+  // Out-of-range jal and branch targets install the bad-target handlers.
+  programs.push_back({test_program::j_type(0, 4096),
+                      test_program::b_type(0, 0, 0, 4096), 0x00000073U});
+
+  std::set<uintptr_t> checked;
+  for (const std::vector<uint32_t> &words : programs) {
+    for (const bool trace : {false, true}) {
+      for (const bool fuse : {false, true}) {
+        // A small cap installs the Brk (run-split) variants.
+        for (const uint32_t max_run_gas : {kMaxRunGas, 3U}) {
+          auto program = ThreadedMachinePreInstantiation::create(
+              words_to_bytes(words), /*memory=*/{}, /*memory_start=*/0,
+              test_corpus::kCorpusMemoryBytes, trace, max_run_gas, fuse);
+          ASSERT_TRUE(program.has_value());
+          for (const Handler h :
+               ThreadedMachinePreInstantiationTestPeer::handlers(*program)) {
+            if (checked.insert(reinterpret_cast<uintptr_t>(h)).second) {
+              EXPECT_TRUE(handler_aligned(h))
+                  << "handler at " << reinterpret_cast<const void *>(h);
+            }
+          }
+        }
+      }
+    }
+  }
+  EXPECT_GT(checked.size(), 100U);
+
+  // Tail-call targets that no slot holds.
+  EXPECT_TRUE(handler_aligned(&enter_run<false>));
+  EXPECT_TRUE(handler_aligned(&enter_run<true>));
+  EXPECT_TRUE(handler_aligned(&enter_run_deficit<false>));
+  EXPECT_TRUE(handler_aligned(&enter_run_deficit<true>));
+  EXPECT_TRUE(handler_aligned(&trap_bad_memory<false>));
+  EXPECT_TRUE(handler_aligned(&trap_bad_memory<true>));
+  EXPECT_TRUE(handler_aligned(&trap_at<false, Trap::kOutOfGas>));
+  EXPECT_TRUE(handler_aligned(&trap_at<true, Trap::kOutOfGas>));
 }
 
 TEST(Rv32Threaded, breakVariantHandlersAreDistinctAndSelectable)
