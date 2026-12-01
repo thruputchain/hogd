@@ -150,10 +150,14 @@ else
   cargo install --locked --force --version "${CBINDGEN_VERSION}" cbindgen
 fi
 
-# Install bindgen CLI for test_ffi Rust bindings generation
-if ! command -v bindgen &>/dev/null; then
-  echo "Installing bindgen-cli..."
-  cargo install bindgen-cli
+# Install bindgen CLI for test_ffi Rust bindings generation. Keep the version
+# in sync with BINDGEN_CLI_VERSION in .github/workflows/release_test_ffi.yml.
+BINDGEN_CLI_VERSION=0.73.2
+if command -v bindgen >/dev/null 2>&1 && bindgen --version | grep -qx "bindgen ${BINDGEN_CLI_VERSION}"; then
+  echo "bindgen-cli ${BINDGEN_CLI_VERSION} already installed"
+else
+  echo "Installing bindgen-cli ${BINDGEN_CLI_VERSION}..."
+  cargo install --locked --force --version "${BINDGEN_CLI_VERSION}" bindgen-cli
 fi
 
 # Install clippy for required toolchains

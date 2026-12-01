@@ -43,6 +43,18 @@ struct Slot;
 using Handler = StepResult (*)(Ctx, const Slot *, uint8_t *, uint32_t,
                                uint64_t);
 
+// Every handler starts on a 64-byte boundary (kHandlerAlignment), so its
+// placement in the binary is the same whatever else the translation unit
+// defines. Unaligned, adding or removing any handler shifts its neighbours, and
+// a hot handler that happens to straddle a cache line costs a second fetch on
+// every dispatch: adding two unrelated handlers once made op_rr<add> straddle a
+// line and a page and slowed an ALU loop by 13%. Aligned, a handler touches the
+// fewest lines its size allows; the cost is at most 63 bytes of padding each.
+// Apply HOGD_HANDLER_ALIGN to every function a Slot can point at or a handler
+// tail-calls; rv32_threaded_test checks the handlers of a lowered corpus.
+inline constexpr uintptr_t kHandlerAlignment = 64;
+#define HOGD_HANDLER_ALIGN [[gnu::aligned(kHandlerAlignment)]]
+
 // Chunk limit: bounds gas_to_run's uint16 value and the speculative deficit.
 // Lowering splits longer runs; every individual instruction must fit.
 inline constexpr uint32_t kMaxRunGas = 10000;
@@ -517,7 +529,7 @@ is_barrier(Op op)
 // so an affordable memory fault retains kBadMemory.
 // Keep terminal state materialization out of the hot handlers.
 template<bool Trace, Trap T>
-[[gnu::noinline, gnu::cold]] StepResult
+HOGD_HANDLER_ALIGN [[gnu::noinline, gnu::cold]] StepResult
 trap_at(Ctx c, const Slot *ip, [[maybe_unused]] uint8_t *mem,
         [[maybe_unused]] uint32_t memsize, uint64_t gas)
 {
@@ -543,7 +555,7 @@ trap_at(Ctx c, const Slot *ip, [[maybe_unused]] uint8_t *mem,
 // kBadMemory with that prefix charged. Otherwise report kOutOfGas with zero.
 // A break carrier has no charged suffix: ip+1 belongs to the next chunk.
 template<bool Trace, bool Brk = false>
-StepResult
+HOGD_HANDLER_ALIGN StepResult
 trap_bad_memory(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize,
                 uint64_t gas)
 {
@@ -567,7 +579,7 @@ trap_bad_memory(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize,
 // settle it separately. Tracking the shortfall outside the balance preserves
 // the full uint64 budget range; kMaxRunGas bounds the shortfall.
 template<bool Trace>
-[[gnu::noinline, gnu::cold]] StepResult
+HOGD_HANDLER_ALIGN [[gnu::noinline, gnu::cold]] StepResult
 enter_run_deficit(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize,
                   uint64_t gas)
 {
@@ -583,7 +595,7 @@ enter_run_deficit(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize,
 // control-flow targets, and after barriers and chunk breaks. An unaffordable
 // run takes the speculative path above.
 template<bool Trace>
-StepResult
+HOGD_HANDLER_ALIGN StepResult
 enter_run(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize, uint64_t gas)
 {
   const uint32_t run_gas = ip->gas_to_run;
@@ -648,7 +660,7 @@ sltu_op(uint32_t a, uint32_t b)
 // --- Non-barrier handlers: no gas work (the run was pre-charged) ------------
 
 template<bool Trace, uint32_t (*Fn)(uint32_t, uint32_t), bool Brk = false>
-StepResult
+HOGD_HANDLER_ALIGN StepResult
 op_rr(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize, uint64_t gas)
 {
   write_rd(c, ip->rd, Fn(c.m->regs_[ip->rs1], c.m->regs_[ip->rb.rs2]));
@@ -656,7 +668,7 @@ op_rr(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize, uint64_t gas)
 }
 
 template<bool Trace, uint32_t (*Fn)(uint32_t, uint32_t), bool Brk = false>
-StepResult
+HOGD_HANDLER_ALIGN StepResult
 op_ri(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize, uint64_t gas)
 {
   write_rd(c, ip->rd, Fn(c.m->regs_[ip->rs1], bits_from_i32(ip->imm)));
@@ -664,7 +676,7 @@ op_ri(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize, uint64_t gas)
 }
 
 template<bool Trace, bool Brk = false>
-StepResult
+HOGD_HANDLER_ALIGN StepResult
 op_lui(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize, uint64_t gas)
 {
   write_rd(c, ip->rd, bits_from_i32(ip->imm));
@@ -672,7 +684,7 @@ op_lui(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize, uint64_t gas)
 }
 
 template<bool Trace, bool Brk = false>
-StepResult
+HOGD_HANDLER_ALIGN StepResult
 op_auipc(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize, uint64_t gas)
 {
   write_rd(c, ip->rd, pc_of(c, ip) + bits_from_i32(ip->imm));
@@ -680,7 +692,7 @@ op_auipc(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize, uint64_t gas)
 }
 
 template<bool Trace, bool Brk = false>
-StepResult
+HOGD_HANDLER_ALIGN StepResult
 op_fence(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize, uint64_t gas)
 {
   HOGD_STEP_NEXT(c, ip + 1);
@@ -738,7 +750,7 @@ bgeu_cmp(uint32_t a, uint32_t b)
 // Cmp is the comparison, fixed per branch kind at decode (handler_for), so the
 // hot path is charge -> one compare -> dispatch, with no op-kind switch.
 template<bool Trace, bool (*Cmp)(uint32_t, uint32_t)>
-StepResult
+HOGD_HANDLER_ALIGN StepResult
 op_branch(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize, uint64_t gas)
 {
   if (!Cmp(c.m->regs_[ip->rs1], c.m->regs_[ip->rb.rs2])) {
@@ -754,7 +766,7 @@ op_branch(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize, uint64_t gas)
 // at the branch's own pc. Cmp is baked per branch kind at decode, exactly as in
 // op_branch, so the comparison is one direct call, not a runtime switch on op.
 template<bool Trace, bool (*Cmp)(uint32_t, uint32_t)>
-StepResult
+HOGD_HANDLER_ALIGN StepResult
 op_branch_bad_target(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize,
                      uint64_t gas)
 {
@@ -771,7 +783,7 @@ op_branch_bad_target(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize,
 // out-of-range target instead bakes trap_at<kBadPc> directly
 // (PreInstantiation::create), so this fast path has no validity check.
 template<bool Trace>
-StepResult
+HOGD_HANDLER_ALIGN StepResult
 op_jal(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize, uint64_t gas)
 {
   write_rd(c, ip->rd, pc_of(c, ip) + kInstructionBytes);
@@ -780,7 +792,7 @@ op_jal(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize, uint64_t gas)
 }
 
 template<bool Trace>
-StepResult
+HOGD_HANDLER_ALIGN StepResult
 op_jalr(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize, uint64_t gas)
 {
   const uint32_t pc = pc_of(c, ip);
@@ -862,7 +874,7 @@ try_store(uint8_t *mem, uint32_t memsize, uint32_t base, int32_t imm,
 }
 
 template<bool Trace, uint32_t Width, bool SignExtend, bool Brk = false>
-StepResult
+HOGD_HANDLER_ALIGN StepResult
 op_load(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize, uint64_t gas)
 {
   uint32_t v;
@@ -875,7 +887,7 @@ op_load(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize, uint64_t gas)
 }
 
 template<bool Trace, uint32_t Width, bool Brk = false>
-StepResult
+HOGD_HANDLER_ALIGN StepResult
 op_store(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize, uint64_t gas)
 {
   if (!try_store<Width>(mem, memsize, c.m->regs_[ip->rs1], ip->rb.imm16,
@@ -899,7 +911,7 @@ op_store(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize, uint64_t gas)
 // fault traps before the ALU executes; the load destination remains observable.
 template<bool Trace, uint32_t Width, bool SignExtend, bool LoadedIsRs1,
          uint32_t (*Fn)(uint32_t, uint32_t)>
-StepResult
+HOGD_HANDLER_ALIGN StepResult
 op_load_rr(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize, uint64_t gas)
 {
   uint32_t v;
@@ -924,7 +936,7 @@ op_load_rr(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize, uint64_t gas)
 // Load followed by an I-type consumer; rs1 receives the loaded value.
 template<bool Trace, uint32_t Width, bool SignExtend,
          uint32_t (*Fn)(uint32_t, uint32_t)>
-StepResult
+HOGD_HANDLER_ALIGN StepResult
 op_load_ri(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize, uint64_t gas)
 {
   uint32_t v;
@@ -944,7 +956,7 @@ op_load_ri(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize, uint64_t gas)
 // lui/addi materializes a constant. The head slot holds the combined value;
 // the preserved tail immediate reconstructs the intermediate lui for tracing.
 template<bool Trace>
-StepResult
+HOGD_HANDLER_ALIGN StepResult
 op_lui_addi(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize, uint64_t gas)
 {
   if constexpr (Trace) {
@@ -962,7 +974,7 @@ op_lui_addi(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize, uint64_t gas)
 // stores the auipc result in imm, its destination in rs1, and the link register
 // in rd. The tail retains jalr's immediate and standalone branch-in handler.
 template<bool Trace>
-StepResult
+HOGD_HANDLER_ALIGN StepResult
 op_auipc_jalr(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize,
               uint64_t gas)
 {
@@ -996,7 +1008,7 @@ op_auipc_jalr(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize,
 // alu ; alu  (e.g. sll;or, addi;addi, addi;sll, srl;addi)
 template<bool Trace, uint32_t (*Fn1)(uint32_t, uint32_t), bool Imm1,
          uint32_t (*Fn2)(uint32_t, uint32_t), bool Imm2>
-StepResult
+HOGD_HANDLER_ALIGN StepResult
 op_alu_alu(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize, uint64_t gas)
 {
   const uint32_t b1 = Imm1 ? bits_from_i32(ip->imm) : c.m->regs_[ip->rb.rs2];
@@ -1014,7 +1026,7 @@ op_alu_alu(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize, uint64_t gas)
 // store can fault, terminal at its own pc (ip+1), after op1 has retired.
 template<bool Trace, uint32_t (*Fn1)(uint32_t, uint32_t), bool Imm1,
          uint32_t Width>
-StepResult
+HOGD_HANDLER_ALIGN StepResult
 op_alu_store(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize,
              uint64_t gas)
 {
@@ -1035,7 +1047,7 @@ op_alu_store(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize,
 // fault, terminal at its own pc (ip+1), after op1 has retired.
 template<bool Trace, uint32_t (*Fn1)(uint32_t, uint32_t), bool Imm1,
          uint32_t Width, bool SignExtend>
-StepResult
+HOGD_HANDLER_ALIGN StepResult
 op_alu_load(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize, uint64_t gas)
 {
   const uint32_t b1 = Imm1 ? bits_from_i32(ip->imm) : c.m->regs_[ip->rb.rs2];
@@ -1057,7 +1069,7 @@ op_alu_load(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize, uint64_t gas)
 // (op1) faults at its own pc (ip) before retiring; op2 is a plain ALU.
 template<bool Trace, uint32_t Width, uint32_t (*Fn2)(uint32_t, uint32_t),
          bool Imm2>
-StepResult
+HOGD_HANDLER_ALIGN StepResult
 op_store_alu(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize,
              uint64_t gas)
 {
@@ -1078,7 +1090,7 @@ op_store_alu(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize,
 // terminal at its own pc: the load at ip (before it retires), the store at
 // ip+1 (after).
 template<bool Trace, uint32_t LWidth, bool LSignExtend, uint32_t SWidth>
-StepResult
+HOGD_HANDLER_ALIGN StepResult
 op_load_store(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize,
               uint64_t gas)
 {
@@ -1129,7 +1141,7 @@ assert_load_run_slots([[maybe_unused]] const Slot *ip)
 }
 
 template<bool Trace, uint32_t N, bool Descending>
-StepResult
+HOGD_HANDLER_ALIGN StepResult
 op_load_run(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize, uint64_t gas)
 {
   static_assert(N >= 2 && N <= kMaxLoadRun);
@@ -1188,7 +1200,7 @@ assert_store_run_slots([[maybe_unused]] const Slot *ip)
 }
 
 template<bool Trace, uint32_t N, bool Descending>
-StepResult
+HOGD_HANDLER_ALIGN StepResult
 op_store_run(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize,
              uint64_t gas)
 {
@@ -1224,7 +1236,7 @@ op_store_run(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize,
 // br->rb.imm16 is the resolved slot delta (as for op_branch).
 template<bool Trace, uint32_t (*Fn1)(uint32_t, uint32_t), bool Imm1,
          bool (*Cmp)(uint32_t, uint32_t)>
-StepResult
+HOGD_HANDLER_ALIGN StepResult
 op_alu_branch(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize,
               uint64_t gas)
 {
@@ -1298,7 +1310,7 @@ op_addi_jalr(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize,
 // apply_ecall<Trace> (the complete half), so the threaded machine is drivable
 // from an external scheduler with no Host in the dispatch loop.
 template<bool Trace>
-StepResult
+HOGD_HANDLER_ALIGN StepResult
 op_ecall(Ctx c, const Slot *ip, [[maybe_unused]] uint8_t *mem,
          [[maybe_unused]] uint32_t memsize, uint64_t gas)
 {

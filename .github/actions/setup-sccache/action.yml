@@ -5,7 +5,7 @@ runs:
   steps:
     - name: Install and configure sccache
       shell: bash
-      run: |
+      run: | # zizmor: ignore[github-env] exporting the cache settings is this action's job
         source ./scripts/ci/setup_sccache.sh
         dirname "$(command -v sccache)" >> "$GITHUB_PATH"
         ./scripts/sccache-env.sh --print-env >> "$GITHUB_ENV"
