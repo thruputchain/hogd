@@ -8,7 +8,7 @@ rust-version = "1.81"
 ed25519-zebra = { workspace = true }
 rand = "0.10"
 # Shared curve arithmetic with ed25519-zebra; MSM uses Ristretto decoding.
-curve25519-dalek = { version = "=5.0.0", default-features = false, features = ["alloc"] }
+curve25519-dalek = { version = "=5.1.0", default-features = false, features = ["alloc"] }
 siphasher = { workspace = true }
 
 [lib]
