@@ -136,6 +136,21 @@ constexpr static uint64_t kBytestringBlockBytes = 512;
 constexpr static uint64_t kBytestringWriteBlockCost = 13;
 constexpr static uint64_t kBytestringReadBlockCost = 7;
 
+// What one pass of a stored bytestring through the state hash costs, per block.
+// Block close BLAKE3-hashes every byte of a committed value into the LtHash,
+// and every byte of the old value back out when a later delete or overwrite
+// removes it. Neither of those knows the value's length: a delete loads
+// nothing, and pricing the old length there would cost a kDBRPCCost load. So
+// the write that stores the value prepays both passes (#4913).
+//
+// Hashing key || type || value plus the 2 KiB LtHash expansion measured ~300 ns
+// at 0-64 bytes, ~638 ns at 512 and ~1010 ns at 1024 (standalone BLAKE3,
+// 2.3 GHz Xeon with AVX-512). The dearest band, 512-1024, is ~373 ns per block,
+// 230 gas at hog10's 1.623 ns unit. Past one 1 KiB BLAKE3 chunk the SIMD path
+// hashes chunks in parallel (~1133 ns at 4096), so longer values are
+// overcharged. Not yet measured by the calibration workflow.
+constexpr static uint64_t kStateHashBlockCost = 230;
+
 // Per-block cost of copying a frame payload (GetCalldata, GetReturnedBuffer)
 // into a guest buffer; the bytestring read rate with no storage access.
 constexpr static uint64_t kGuestBufferCopyBlockCost = 7;
@@ -259,10 +274,13 @@ struct GasCost {
 
   // Charged on the bytes copied: the value handed to a write, and for a read
   // the bytes that reach the guest rather than the buffer it offered.
+  // The write also prepays the value's two passes through the state hash; see
+  // kStateHashBlockCost.
   static constexpr uint64_t bytestring_set(uint64_t bytes_len)
   {
     return kStorageAccessCost +
-           (kBytestringWriteBlockCost * bytestring_blocks(bytes_len));
+           ((kBytestringWriteBlockCost + (2 * kStateHashBlockCost)) *
+            bytestring_blocks(bytes_len));
   }
 
   static constexpr uint64_t bytestring_get(uint64_t bytes_len)
@@ -303,7 +321,7 @@ struct SyscallGasCostEntry {
 
 // Every constant the cost functions above read. Syscalls not named here charge
 // kSyscallBaseCost and nothing more.
-constexpr std::array<SyscallGasCostEntry, 22> kSyscallGasCostSchedule = {{
+constexpr std::array<SyscallGasCostEntry, 23> kSyscallGasCostSchedule = {{
     {.name = u8"SyscallBase", .cost = kSyscallBaseCost},
     {.name = u8"SHA256HashBlock", .cost = kSHA256HashBlockCost},
     {.name = u8"SHA256Stream", .cost = kSHA256StreamCost},
@@ -328,6 +346,7 @@ constexpr std::array<SyscallGasCostEntry, 22> kSyscallGasCostSchedule = {{
     {.name = u8"U256Sqrt", .cost = kU256SqrtCost},
     {.name = u8"U256MulDivRem", .cost = kU256MulDivRemCost},
     {.name = u8"U128MulDivRem", .cost = kU128MulDivRemCost},
+    {.name = u8"StateHashBlock", .cost = kStateHashBlockCost},
 }};
 
 } // namespace hogd

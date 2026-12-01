@@ -863,6 +863,19 @@ TEST(Sha256GasModelTest, IncrementalHashingIsNeverCheaperThanOneShot)
   }
 }
 
+// A delete loads nothing and so pays a flat access whatever it removes, but
+// block close still hashes the old value out of the LtHash. The write that
+// stored the value prepays that pass along with its own (#4913).
+TEST(BytestringGasModelTest, WritePrepaysBothStateHashPasses)
+{
+  constexpr uint64_t kPerBlock =
+      kBytestringWriteBlockCost + (2 * kStateHashBlockCost);
+  EXPECT_EQ(GasCost::bytestring_set(0), kStorageAccessCost);
+  EXPECT_EQ(GasCost::bytestring_set(1), kStorageAccessCost + kPerBlock);
+  EXPECT_EQ(GasCost::bytestring_set(kBytestringBlockBytes + 1),
+            kStorageAccessCost + (2 * kPerBlock));
+}
+
 TEST_F(SyscallOutputTraceTest, AuthClaimAndAuthTokenTracesAreExact)
 {
   const auto executing_height = static_cast<BlockHeight>(get_block_number());
