@@ -25,7 +25,7 @@ jobs:
           - workspace: x23/tests/rust_check
     permissions:
       contents: read
-    uses: thruputchain/actions/.github/workflows/rust-dependency-policy.yml@94d08f0e235e636aa4df071cd27a80a1528f38ee
+    uses: thruputchain/actions/.github/workflows/rust-dependency-policy.yml@1d443428ad57d036a8b8287c90b842ed212768c6
     with:
       working-directory: ${{ matrix.workspace }}
       toolchain: ${{ matrix.toolchain || 'stable' }}
