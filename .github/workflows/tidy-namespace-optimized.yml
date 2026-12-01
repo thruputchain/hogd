@@ -21,7 +21,14 @@ env:
   CARGO_BUILD_JOBS: "6"
 
 jobs:
+  # Checks every Rust workspace's dependencies before this workflow builds any.
+  rust-dependencies:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/rust-dependencies.yml
+
   tidy-partition:
+    needs: rust-dependencies
     name: tidy-${{ matrix.partition }}
     runs-on: namespace-profile-hogd-linux-2604 # Must have custom base image configured
     permissions:

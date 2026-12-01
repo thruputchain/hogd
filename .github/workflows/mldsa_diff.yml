@@ -29,7 +29,14 @@ env:
   CARGO_NET_GIT_FETCH_WITH_CLI: "true"
 
 jobs:
+  # Checks every Rust workspace's dependencies before this workflow builds any.
+  rust-dependencies:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/rust-dependencies.yml
+
   diff:
+    needs: rust-dependencies
     # Own cache volume, as for the build jobs in cpp-namespace-optimized.yml.
     runs-on: namespace-profile-hogd-linux-2604;overrides.cache-tag=hogd-mldsa-diff
     permissions:
