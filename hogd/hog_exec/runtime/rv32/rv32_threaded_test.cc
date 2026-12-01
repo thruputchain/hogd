@@ -3747,15 +3747,16 @@ TEST(Rv32ThreadedMemoryRunGas, wideLoadRunSplitBeforeEachMemberAtProductionCap)
 
 // --- lw runs ----------------------------------------------------------------
 
+// `words` lowered over patterned_image(memory_bytes).
 std::shared_ptr<const ThreadedMachinePreInstantiation>
-lowered_without_fusion(std::span<const uint32_t> words, uint32_t memory_bytes,
-                       bool trace, uint32_t max_run_gas)
+lowered_over_pattern(std::span<const uint32_t> words, uint32_t memory_bytes,
+                     bool trace, uint32_t max_run_gas, bool fuse)
 {
   auto pre_instantiation =
       ThreadedMachinePreInstantiation::create(words_to_bytes(words),
-                                              /*memory=*/{}, /*memory_start=*/0,
-                                              memory_bytes, trace, max_run_gas,
-                                              /*fuse=*/false);
+                                              patterned_image(memory_bytes),
+                                              /*memory_start=*/0, memory_bytes,
+                                              trace, max_run_gas, fuse);
   EXPECT_TRUE(pre_instantiation.has_value());
   return std::make_shared<const ThreadedMachinePreInstantiation>(
       std::move(pre_instantiation.value()));
@@ -3802,7 +3803,8 @@ run_of(uint32_t n, bool descending = false)
 }
 
 // Runs `words` on the canonical Machine and on all four lowerings, which must
-// match it exactly. Returns the canonical trap.
+// match it exactly, all starting from patterned_image(memory_bytes) so that
+// loading the wrong word shows. Returns the canonical trap.
 Trap
 expect_matches_canonical(std::span<const uint32_t> words, uint32_t memory_bytes,
                          uint64_t gas, uint32_t max_run_gas = kMaxRunGas)
@@ -3813,6 +3815,7 @@ expect_matches_canonical(std::span<const uint32_t> words, uint32_t memory_bytes,
     return Trap::kNone;
   }
   Machine canonical(program, memory_bytes, gas);
+  std::ranges::copy(patterned_image(memory_bytes), canonical.memory().begin());
   RecordingHost canonical_host;
   const ExecTrace canonical_trace = trace_execution(canonical, canonical_host);
   for (const bool fuse : {true, false}) {
@@ -3820,9 +3823,7 @@ expect_matches_canonical(std::span<const uint32_t> words, uint32_t memory_bytes,
       SCOPED_TRACE(::testing::Message() << (fuse ? "fused" : "unfused")
                                         << (trace ? ", traced" : ""));
       const auto lowered =
-          fuse
-              ? threaded_from_words(words, memory_bytes, trace, max_run_gas)
-              : lowered_without_fusion(words, memory_bytes, trace, max_run_gas);
+          lowered_over_pattern(words, memory_bytes, trace, max_run_gas, fuse);
       ThreadedMachine machine(*lowered, gas);
       RecordingHost host;
       TraceObserver observer;
@@ -4250,10 +4251,10 @@ TEST(Rv32ThreadedLoadRun, breakCarrierSplitBudgetSweep)
   }
 }
 
-// Random programs dense in same-base lw runs: random directions, lengths,
-// direction changes, unaligned and wrapping bases, destinations that repeat or
-// overwrite the base, stores and forward branches between runs, small
-// memories, and budgets small enough to stop mid-run.
+// Random programs dense in same-base lw runs, over patterned memory: random
+// directions, lengths, direction changes, unaligned and wrapping bases,
+// destinations that repeat or overwrite the base, stores and forward branches
+// between runs, small memories, and budgets small enough to stop mid-run.
 TEST(Rv32ThreadedLoadRun, randomProgramsMatchCanonical)
 {
   using test_program::branch;
