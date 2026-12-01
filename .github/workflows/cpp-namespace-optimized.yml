@@ -26,10 +26,7 @@ env:
   HOGD_RV32_TARGET_DIR: ${{ github.workspace }}/target/rv32
 
 jobs:
-  # cargo-deny against hogd/rust/deny.toml: advisories, licenses, sources,
-  # bans. Runs before anything builds dependency code, which could run a
-  # build script or proc macro from a bad release. audit.yml repeats the
-  # advisory check daily, for advisories filed after the lockfile froze.
+  # Runs before any job builds dependency code (build scripts, proc macros).
   dependency-policy:
     permissions:
       contents: read
@@ -37,8 +34,7 @@ jobs:
     with:
       working-directory: hogd/rust
 
-  # Fails if hogd/rust/Cargo.lock takes a crate release younger than the
-  # cooldown in hogd/rust/.cargo/cooldown.toml, again before anything builds.
+  # Policy in hogd/rust/.cargo/cooldown.toml.
   cooldown:
     runs-on: namespace-profile-hogd-linux-2604;overrides.cache-tag=hogd-cooldown
     permissions:

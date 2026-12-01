@@ -1,11 +1,7 @@
 name: cooldown check
 description: >-
-  Installs the pinned cargo-cooldown-check and fails if a lockfile takes a
-  crate release newer than the cooldown policy in its workspace's
-  .cargo/cooldown.toml allows. It builds no workspace code, so run it before
-  anything that does. The caller caches ~/.cargo/cooldown-check; with the
-  pinned commit already there, the install skips the build. Copied from
-  thruputchain/thruput-sdk-rs.
+  Fails if a lockfile takes a crate release younger than its workspace's
+  .cargo/cooldown.toml allows. Copied from thruputchain/thruput-sdk-rs.
 
 inputs:
   directories:

@@ -19,9 +19,7 @@ on:
 env:
   RUSTC_WRAPPER: ""
   CARGO_NET_GIT_FETCH_WITH_CLI: "true"
-  # Generates the released bindings.rs. --locked installs it with its
-  # published Cargo.lock, so the release doesn't take whatever dependency
-  # versions resolve that day. Keep in sync with scripts/macos-setup.sh.
+  # Pinned so the released bindings.rs is reproducible; keep in sync with scripts/macos-setup.sh.
   BINDGEN_CLI_VERSION: "0.73.2"
   
 jobs:

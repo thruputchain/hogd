@@ -1,8 +1,6 @@
 name: Publish test_ffi to public S3
 
-# workflow_run is safe here: publish runs only on main's reviewed code, only
-# after a successful tag push in this repository (see its `if:`), and the
-# triggering run's tag reaches its scripts through env.
+# workflow_run is gated by the publish job's `if:`.
 on: # zizmor: ignore[dangerous-triggers]
   pull_request:
     paths:

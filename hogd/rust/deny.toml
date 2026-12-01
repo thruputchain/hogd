@@ -1,14 +1,5 @@
-# cargo-deny configuration: advisory, license, source, and duplicate-version
-# policy for the hogd/rust workspace.
-# https://embarkstudios.github.io/cargo-deny/
-#
-# Advisories are checked both per pull request (dependency-policy.yml) and
-# daily (audit.yml). Gating at PR time blocks a change that *introduces* a
-# vulnerable dependency; the daily run catches a new advisory filed against an
-# already-frozen Cargo.lock, which a push-triggered job never sees.
-#
-# Every exception added to this file gets a comment naming the dependency
-# that needs it and why.
+# cargo-deny policy for hogd/rust: https://embarkstudios.github.io/cargo-deny/
+# Every exception gets a comment naming the dependency that needs it and why.
 
 [graph]
 all-features = true
