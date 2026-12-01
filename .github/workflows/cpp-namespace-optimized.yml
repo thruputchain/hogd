@@ -3,8 +3,8 @@ name: C++ CI (Namespace)
 # This workflow uses a custom base image with pre-installed toolchain.
 # Requires: Configure namespace-profile-hogd-linux-2604 with .devcontainer/Dockerfile as custom base image.
 #
-# Jobs run in parallel where possible:
-#   format (fast) -> gcc-debug + llvm-debug (parallel) -> gcc-release (after gcc-debug)
+# dependency-policy and cooldown check hogd/rust's dependencies first; then
+# format, gcc-debug, llvm-debug and gcc-release run in parallel.
 
 on:
   workflow_dispatch:
@@ -26,8 +26,49 @@ env:
   HOGD_RV32_TARGET_DIR: ${{ github.workspace }}/target/rv32
 
 jobs:
-  # Fast format check - gates all other jobs
+  # cargo-deny against hogd/rust/deny.toml: advisories, licenses, sources,
+  # bans. Runs before anything builds dependency code, which could run a
+  # build script or proc macro from a bad release. audit.yml repeats the
+  # advisory check daily, for advisories filed after the lockfile froze.
+  dependency-policy:
+    permissions:
+      contents: read
+    uses: thruputchain/actions/.github/workflows/rust-dependency-policy.yml@5bf0239b666f287392fdbd2b9b49dd223a4f70f2
+    with:
+      working-directory: hogd/rust
+
+  # Fails if hogd/rust/Cargo.lock takes a crate release younger than the
+  # cooldown in hogd/rust/.cargo/cooldown.toml, again before anything builds.
+  cooldown:
+    runs-on: namespace-profile-hogd-linux-2604;overrides.cache-tag=hogd-cooldown
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: namespacelabs/nscloud-checkout-action@v8
+        with:
+          persist-credentials: false
+          submodules: false
+
+      - name: Configure Namespace Cache
+        uses: namespacelabs/nscloud-cache-action@v1
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/.cargo/cooldown-check
+            ~/.cache/rustup
+
+      - name: Use Cached rustup Home
+        uses: ./.github/actions/cached-rustup-home
+
+      - uses: ./.github/actions/cooldown-check
+        with:
+          directories: hogd/rust
+
+  # Fast format check
   format:
+    needs: [dependency-policy, cooldown] # check dependencies before building them
     runs-on: namespace-profile-hogd-linux-2604
     permissions:
       contents: read
@@ -89,6 +130,7 @@ jobs:
     # When all jobs shared the profile's volume, each run kept only the cache
     # of whichever job finished last, so the other configurations kept losing
     # their ccache entries.
+    needs: [dependency-policy, cooldown]
     runs-on: namespace-profile-hogd-linux-2604;overrides.cache-tag=hogd-gcc-debug
     permissions:
       contents: read
@@ -225,6 +267,7 @@ jobs:
 
   # LLVM/Clang Debug build + tests (runs parallel with gcc-debug)
   llvm-debug:
+    needs: [dependency-policy, cooldown]
     runs-on: namespace-profile-hogd-linux-2604;overrides.cache-tag=hogd-llvm-debug
     permissions:
       contents: read
@@ -332,6 +375,7 @@ jobs:
 
   # GCC Release build (parallel with debug builds)
   gcc-release:
+    needs: [dependency-policy, cooldown]
     runs-on: namespace-profile-hogd-linux-2604;overrides.cache-tag=hogd-gcc-release
     permissions:
       contents: read

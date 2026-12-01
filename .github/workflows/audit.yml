@@ -1,0 +1,33 @@
+# Catches advisories filed against hogd/rust/Cargo.lock since it last changed,
+# which the per-PR dependency-policy job in cpp-namespace-optimized.yml never
+# sees. A failure files (or comments on) a tracking issue.
+name: Rust dependency audit
+
+on:
+  schedule:
+    - cron: '50 8 * * *' # daily at 08:50 UTC
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+jobs:
+  scan:
+    name: Check advisories
+    permissions:
+      contents: read
+    uses: thruputchain/actions/.github/workflows/rust-dependency-policy.yml@5bf0239b666f287392fdbd2b9b49dd223a4f70f2
+    with:
+      working-directory: hogd/rust
+      checks: advisories
+
+  notify:
+    name: Report advisory
+    needs: scan
+    if: failure()
+    permissions:
+      contents: read
+      issues: write # files the advisory issue
+    uses: thruputchain/actions/.github/workflows/rust-advisory-issue.yml@5bf0239b666f287392fdbd2b9b49dd223a4f70f2
+    with:
+      working-directory: hogd/rust
