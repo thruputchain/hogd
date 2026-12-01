@@ -45,13 +45,13 @@ jobs:
       contents: read
     steps:
       - name: Checkout
-        uses: namespacelabs/nscloud-checkout-action@v8
+        uses: namespacelabs/nscloud-checkout-action@def520b6c21233362f09c9ceda4352c51cceca26 # v8.2.2
         with:
           persist-credentials: false
           submodules: false
 
       - name: Configure Namespace Cache
-        uses: namespacelabs/nscloud-cache-action@v1
+        uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1.7.0
         with:
           path: |
             ~/.cargo/registry
@@ -75,13 +75,13 @@ jobs:
       actions: read
     steps:
       - name: Checkout
-        uses: namespacelabs/nscloud-checkout-action@v8
+        uses: namespacelabs/nscloud-checkout-action@def520b6c21233362f09c9ceda4352c51cceca26 # v8.2.2
         with:
           persist-credentials: false
           submodules: false
 
       - name: Configure Namespace Cache
-        uses: namespacelabs/nscloud-cache-action@v1
+        uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1.7.0
         with:
           cache: rust
           # ~/.cache/rustup holds the toolchains (1.93.0, 1.96.0, the contracts
@@ -99,10 +99,12 @@ jobs:
       - name: Configure Environment
         run: |
           echo 'GCC_CC=gcc-15' > ./scripts/conf.sh
-          echo 'GCC_CXX=g++-15' >> ./scripts/conf.sh
-          echo 'CLANG_CC=/usr/bin/clang-21' >> ./scripts/conf.sh
-          echo 'CLANG_CXX=/usr/bin/clang++-21' >> ./scripts/conf.sh
-          echo 'CLANG_FORMAT=clang-format-21' >> ./scripts/conf.sh
+          {
+            echo 'GCC_CXX=g++-15'
+            echo 'CLANG_CC=/usr/bin/clang-21'
+            echo 'CLANG_CXX=/usr/bin/clang++-21'
+            echo 'CLANG_FORMAT=clang-format-21'
+          } >> ./scripts/conf.sh
           chmod u+x ./scripts/conf.sh
 
       - name: Cargo Fetch
@@ -137,13 +139,13 @@ jobs:
       actions: read
     steps:
       - name: Checkout
-        uses: namespacelabs/nscloud-checkout-action@v8
+        uses: namespacelabs/nscloud-checkout-action@def520b6c21233362f09c9ceda4352c51cceca26 # v8.2.2
         with:
           persist-credentials: false
           submodules: false
 
       - name: Configure Namespace Cache
-        uses: namespacelabs/nscloud-cache-action@v1
+        uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1.7.0
         with:
           cache: rust
           path: |
@@ -169,12 +171,12 @@ jobs:
             if [[ ! -d "$cache_dir" ]]; then
               echo "HOGCACHE: Cloning fresh mirror for $repo_path"
               mkdir -p "$(dirname "$cache_dir")"
-              git clone --mirror --quiet https://github.com/$repo_path.git "$cache_dir"
+              git clone --mirror --quiet "https://github.com/$repo_path.git" "$cache_dir"
             else
               echo "HOGCACHE: Using cached mirror for $repo_path"
               git -C "$cache_dir" fetch --prune origin 2>/dev/null || true
             fi
-            git config --global url."file://$cache_dir".insteadOf https://github.com/$repo_path.git
+            git config --global url."file://$cache_dir".insteadOf "https://github.com/$repo_path.git"
           }
 
           cache_repo facebook/rocksdb
@@ -194,10 +196,12 @@ jobs:
       - name: Configure Environment
         run: |
           echo 'GCC_CC=gcc-15' > ./scripts/conf.sh
-          echo 'GCC_CXX=g++-15' >> ./scripts/conf.sh
-          echo 'CLANG_CC=/usr/bin/clang-21' >> ./scripts/conf.sh
-          echo 'CLANG_CXX=/usr/bin/clang++-21' >> ./scripts/conf.sh
-          echo 'CLANG_FORMAT=clang-format-21' >> ./scripts/conf.sh
+          {
+            echo 'GCC_CXX=g++-15'
+            echo 'CLANG_CC=/usr/bin/clang-21'
+            echo 'CLANG_CXX=/usr/bin/clang++-21'
+            echo 'CLANG_FORMAT=clang-format-21'
+          } >> ./scripts/conf.sh
           # Limit parallelism for Debug builds - they use more memory per compile
           echo 'NPROC=20' >> ./scripts/conf.sh
           chmod u+x ./scripts/conf.sh
@@ -205,9 +209,11 @@ jobs:
           # This job has its own cache volume (see runs-on). One full build
           # is 1-2 GB of ccache (gcc-debug 2.2 GB, llvm-debug 1.0 GB), so
           # 10G keeps several generations of main and open PRs.
-          echo "CCACHE_DIR=$HOME/.cache/ccache" >> $GITHUB_ENV
-          echo "CCACHE_NAMESPACE=gcc-debug" >> $GITHUB_ENV
-          echo "CCACHE_MAXSIZE=10G" >> $GITHUB_ENV
+          {
+            echo "CCACHE_DIR=$HOME/.cache/ccache"
+            echo "CCACHE_NAMESPACE=gcc-debug"
+            echo "CCACHE_MAXSIZE=10G"
+          } >> "$GITHUB_ENV"
           # Zero the persisted counters so "Show ccache stats" reports this
           # run, not totals accumulated over every run on the volume.
           CCACHE_DIR="$HOME/.cache/ccache" ccache -z
@@ -233,7 +239,7 @@ jobs:
       - name: Run Tests
         run: |
           cd build/gcc
-          ctest --output-on-failure --parallel $(nproc) --timeout 120
+          ctest --output-on-failure --parallel "$(nproc)" --timeout 120
 
       - name: Print backtraces from timed-out tests
         if: failure()
@@ -274,13 +280,13 @@ jobs:
       actions: read
     steps:
       - name: Checkout
-        uses: namespacelabs/nscloud-checkout-action@v8
+        uses: namespacelabs/nscloud-checkout-action@def520b6c21233362f09c9ceda4352c51cceca26 # v8.2.2
         with:
           persist-credentials: false
           submodules: false
 
       - name: Configure Namespace Cache
-        uses: namespacelabs/nscloud-cache-action@v1
+        uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1.7.0
         with:
           cache: rust
           path: |
@@ -306,12 +312,12 @@ jobs:
             if [[ ! -d "$cache_dir" ]]; then
               echo "HOGCACHE: Cloning fresh mirror for $repo_path"
               mkdir -p "$(dirname "$cache_dir")"
-              git clone --mirror --quiet https://github.com/$repo_path.git "$cache_dir"
+              git clone --mirror --quiet "https://github.com/$repo_path.git" "$cache_dir"
             else
               echo "HOGCACHE: Using cached mirror for $repo_path"
               git -C "$cache_dir" fetch --prune origin 2>/dev/null || true
             fi
-            git config --global url."file://$cache_dir".insteadOf https://github.com/$repo_path.git
+            git config --global url."file://$cache_dir".insteadOf "https://github.com/$repo_path.git"
           }
 
           cache_repo facebook/rocksdb
@@ -331,10 +337,12 @@ jobs:
       - name: Configure Environment
         run: |
           echo 'GCC_CC=gcc-15' > ./scripts/conf.sh
-          echo 'GCC_CXX=g++-15' >> ./scripts/conf.sh
-          echo 'CLANG_CC=/usr/bin/clang-21' >> ./scripts/conf.sh
-          echo 'CLANG_CXX=/usr/bin/clang++-21' >> ./scripts/conf.sh
-          echo 'CLANG_FORMAT=clang-format-21' >> ./scripts/conf.sh
+          {
+            echo 'GCC_CXX=g++-15'
+            echo 'CLANG_CC=/usr/bin/clang-21'
+            echo 'CLANG_CXX=/usr/bin/clang++-21'
+            echo 'CLANG_FORMAT=clang-format-21'
+          } >> ./scripts/conf.sh
           # Limit parallelism for Debug builds - they use more memory per compile
           echo 'NPROC=28' >> ./scripts/conf.sh
           chmod u+x ./scripts/conf.sh
@@ -342,9 +350,11 @@ jobs:
           # This job has its own cache volume (see runs-on). One full build
           # is 1-2 GB of ccache (gcc-debug 2.2 GB, llvm-debug 1.0 GB), so
           # 10G keeps several generations of main and open PRs.
-          echo "CCACHE_DIR=$HOME/.cache/ccache" >> $GITHUB_ENV
-          echo "CCACHE_NAMESPACE=llvm-debug" >> $GITHUB_ENV
-          echo "CCACHE_MAXSIZE=10G" >> $GITHUB_ENV
+          {
+            echo "CCACHE_DIR=$HOME/.cache/ccache"
+            echo "CCACHE_NAMESPACE=llvm-debug"
+            echo "CCACHE_MAXSIZE=10G"
+          } >> "$GITHUB_ENV"
           # Zero the persisted counters so "Show ccache stats" reports this
           # run, not totals accumulated over every run on the volume.
           CCACHE_DIR="$HOME/.cache/ccache" ccache -z
@@ -358,7 +368,7 @@ jobs:
       - name: Run Tests
         run: |
           cd build/llvm
-          ctest --output-on-failure --parallel $(nproc) --timeout 100
+          ctest --output-on-failure --parallel "$(nproc)" --timeout 100
 
       - name: Show ccache stats
         if: always()
@@ -382,13 +392,13 @@ jobs:
       actions: read
     steps:
       - name: Checkout
-        uses: namespacelabs/nscloud-checkout-action@v8
+        uses: namespacelabs/nscloud-checkout-action@def520b6c21233362f09c9ceda4352c51cceca26 # v8.2.2
         with:
           persist-credentials: false
           submodules: false
 
       - name: Configure Namespace Cache
-        uses: namespacelabs/nscloud-cache-action@v1
+        uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1.7.0
         with:
           cache: rust
           path: |
@@ -414,12 +424,12 @@ jobs:
             if [[ ! -d "$cache_dir" ]]; then
               echo "HOGCACHE: Cloning fresh mirror for $repo_path"
               mkdir -p "$(dirname "$cache_dir")"
-              git clone --mirror --quiet https://github.com/$repo_path.git "$cache_dir"
+              git clone --mirror --quiet "https://github.com/$repo_path.git" "$cache_dir"
             else
               echo "HOGCACHE: Using cached mirror for $repo_path"
               git -C "$cache_dir" fetch --prune origin 2>/dev/null || true
             fi
-            git config --global url."file://$cache_dir".insteadOf https://github.com/$repo_path.git
+            git config --global url."file://$cache_dir".insteadOf "https://github.com/$repo_path.git"
           }
 
           cache_repo facebook/rocksdb
@@ -439,10 +449,12 @@ jobs:
       - name: Configure Environment
         run: |
           echo 'GCC_CC=gcc-15' > ./scripts/conf.sh
-          echo 'GCC_CXX=g++-15' >> ./scripts/conf.sh
-          echo 'CLANG_CC=/usr/bin/clang-21' >> ./scripts/conf.sh
-          echo 'CLANG_CXX=/usr/bin/clang++-21' >> ./scripts/conf.sh
-          echo 'CLANG_FORMAT=clang-format-21' >> ./scripts/conf.sh
+          {
+            echo 'GCC_CXX=g++-15'
+            echo 'CLANG_CC=/usr/bin/clang-21'
+            echo 'CLANG_CXX=/usr/bin/clang++-21'
+            echo 'CLANG_FORMAT=clang-format-21'
+          } >> ./scripts/conf.sh
           # Limit parallelism for Release builds - they use more memory per compile
           echo 'NPROC=18' >> ./scripts/conf.sh
           chmod u+x ./scripts/conf.sh
@@ -450,9 +462,11 @@ jobs:
           # This job has its own cache volume (see runs-on). One full build
           # is 1-2 GB of ccache (gcc-debug 2.2 GB, llvm-debug 1.0 GB), so
           # 10G keeps several generations of main and open PRs.
-          echo "CCACHE_DIR=$HOME/.cache/ccache" >> $GITHUB_ENV
-          echo "CCACHE_NAMESPACE=gcc-release" >> $GITHUB_ENV
-          echo "CCACHE_MAXSIZE=10G" >> $GITHUB_ENV
+          {
+            echo "CCACHE_DIR=$HOME/.cache/ccache"
+            echo "CCACHE_NAMESPACE=gcc-release"
+            echo "CCACHE_MAXSIZE=10G"
+          } >> "$GITHUB_ENV"
           # Zero the persisted counters so "Show ccache stats" reports this
           # run, not totals accumulated over every run on the volume.
           CCACHE_DIR="$HOME/.cache/ccache" ccache -z

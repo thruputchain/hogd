@@ -27,13 +27,13 @@ jobs:
       actions: read
     steps:
       - name: Checkout
-        uses: namespacelabs/nscloud-checkout-action@v8
+        uses: namespacelabs/nscloud-checkout-action@def520b6c21233362f09c9ceda4352c51cceca26 # v8.2.2
         with:
           persist-credentials: false
           submodules: false
 
       - name: Configure Namespace Cache
-        uses: namespacelabs/nscloud-cache-action@v1
+        uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1.7.0
         with:
           cache: rust
           path: |
@@ -45,19 +45,22 @@ jobs:
 
       - name: Configure Build Caches
         run: |
-          # ccache on macOS defaults to ~/Library/Caches/ccache, which is not on
-          # the cache volume, so every run started cold (933 of 1010 compiles
-          # missed). Point it at the cached path, as the Linux workflows do.
-          echo "CCACHE_DIR=$HOME/.cache/ccache" >> "$GITHUB_ENV"
-          # 10G was full and evicting on every run (a recent PR run: 57% hits,
-          # 56 cleanups). The profile's cache volume is ~53G.
-          echo "CCACHE_MAXSIZE=20G" >> "$GITHUB_ENV"
+          {
+            # ccache on macOS defaults to ~/Library/Caches/ccache, which is not
+            # on the cache volume, so every run started cold (933 of 1010
+            # compiles missed). Point it at the cached path, as the Linux
+            # workflows do.
+            echo "CCACHE_DIR=$HOME/.cache/ccache"
+            # 10G was full and evicting on every run (a recent PR run: 57%
+            # hits, 56 cleanups). The profile's cache volume is ~53G.
+            echo "CCACHE_MAXSIZE=20G"
 
-          # cargo install writes to ~/.cargo/bin, which the cache volume does not
-          # cover, so the thruput CLI was compiled from source on every run.
-          # Install into a cached root instead. ~/.cargo/bin itself is left
-          # alone because rustup's proxies live there.
-          echo "CARGO_INSTALL_ROOT=$HOME/.cache/cargo-install" >> "$GITHUB_ENV"
+            # cargo install writes to ~/.cargo/bin, which the cache volume does
+            # not cover, so the thruput CLI was compiled from source on every
+            # run. Install into a cached root instead. ~/.cargo/bin itself is
+            # left alone because rustup's proxies live there.
+            echo "CARGO_INSTALL_ROOT=$HOME/.cache/cargo-install"
+          } >> "$GITHUB_ENV"
           echo "$HOME/.cache/cargo-install/bin" >> "$GITHUB_PATH"
           mkdir -p "$HOME/.cache/cargo-install/bin"
           echo "Cached cargo-install binaries:"
@@ -79,12 +82,12 @@ jobs:
             if [[ ! -d "$cache_dir" ]]; then
               echo "HOGCACHE: Cloning fresh mirror for $repo_path"
               mkdir -p "$(dirname "$cache_dir")"
-              git clone --mirror --quiet https://github.com/$repo_path.git "$cache_dir"
+              git clone --mirror --quiet "https://github.com/$repo_path.git" "$cache_dir"
             else
               echo "HOGCACHE: Using cached mirror for $repo_path"
               git -C "$cache_dir" fetch --prune origin 2>/dev/null || true
             fi
-            git config --global url."file://$cache_dir".insteadOf https://github.com/$repo_path.git
+            git config --global url."file://$cache_dir".insteadOf "https://github.com/$repo_path.git"
           }
 
           cache_repo facebook/rocksdb
@@ -158,7 +161,7 @@ jobs:
           defaults write com.apple.CrashReporter DialogType none
           
           cd build/clang
-          ctest --output-on-failure --parallel $(sysctl -n hw.logicalcpu) --timeout 100
+          ctest --output-on-failure --parallel "$(sysctl -n hw.logicalcpu)" --timeout 100
 
       - name: Show ccache stats
         if: always()

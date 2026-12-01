@@ -11,7 +11,7 @@ runs:
       run: clang --version
       shell: bash
     - name: Add Cargo to PATH
-      run: echo "$HOME/.cargo/bin" >> $GITHUB_PATH
+      run: echo "$HOME/.cargo/bin" >> "$GITHUB_PATH" # zizmor: ignore[github-env]
       shell: bash
     - name: path check
       run: echo $PATH

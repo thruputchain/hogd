@@ -1,0 +1,9 @@
+# actionlint configuration.
+# https://github.com/rhysd/actionlint/blob/main/docs/config.md
+#
+# Namespace Cloud runner labels, some with ";overrides..." suffixes.
+# actionlint only knows GitHub-hosted labels, so every custom label has to be
+# declared here or it reports runner-label errors on every job.
+self-hosted-runner:
+  labels:
+    - namespace-profile-*

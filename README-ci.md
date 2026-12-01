@@ -75,6 +75,29 @@ The metrics scripts in `scripts/` still clone `groundhogchain/metrics_history`;
 they run only from `thruputchain/benchmarks`, which supplies its own
 credentials.
 
+## Dependency and workflow checks
+
+Before any C++ CI build job runs, `cpp-namespace-optimized.yml` checks
+`hogd/rust` the way thruput-sdk-rs and thruput-protocol-rs check theirs:
+
+- `dependency-policy` runs cargo-deny against `hogd/rust/deny.toml`
+  (advisories, licenses, sources, bans). `audit.yml` repeats the advisory
+  check daily and files a tracking issue when it fails.
+- `cooldown` fails when `hogd/rust/Cargo.lock` takes a crate release younger
+  than the 8 days in `hogd/rust/.cargo/cooldown.toml`. To take a release
+  sooner (a security fix), add an `[[allow.exact]]` entry with a removal date
+  to `hogd/rust/.cargo/cooldown-allowlist.toml`. Reproduce locally with
+  `cargo install --locked --git https://github.com/NomicFoundation/cargo-cooldown-check --rev <rev in .github/actions/cooldown-check>`
+  and `cargo cooldown-check` in `hogd/rust`.
+
+Dependabot proposes grouped weekly updates for `hogd/rust` and the Actions
+used here, after the same cooldown.
+
+`workflow-lint.yml` runs actionlint (with shellcheck), pyflakes and zizmor.
+Every external action is pinned to a commit SHA. Exceptions go in
+`.github/actionlint.yaml`, `.github/zizmor.yml`, or an inline
+`# zizmor: ignore[<audit>]` comment that says why.
+
 ## Cluster workflows
 
 Nothing in this repository runs on the self-hosted hog runners. Everything
