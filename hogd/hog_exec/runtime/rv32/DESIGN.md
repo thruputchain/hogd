@@ -118,6 +118,15 @@ continues with the next slot's handler, so a fault traps at the same
 instruction, with the same gas, as per-instruction execution. Every member slot
 heads the run starting at it, so a branch into a run still runs fused.
 
+`sw` runs work the same way through `op_store_run`: up to 16 consecutive `sw`
+on one base register at consecutive words, stored in program order. A store
+writes no register, so any store may name the base as its value. Compilers emit
+these to save registers in prologues and to write multi-word values. A failing
+run executes its stores one at a time, so the stores before a fault land
+exactly as they would per instruction. The lowering never mixes `lw` and `sw` in
+one run, and it extends a run only into the slot it lowered just before, so a
+slot that another rule took first ends every run in front of it.
+
 Dispatch requires the `musttail` attribute. [musttail.h](musttail.h) rejects
 unsupported compilers because ordinary recursive calls would grow the host
 stack with guest execution. The `rv32_isa_core` target has no artifact, crypto,

@@ -46,6 +46,8 @@ struct FusionCoverage {
   size_t alu_branch = 0;
   size_t load_run_ascending = 0;
   size_t load_run_descending = 0;
+  size_t store_run_ascending = 0;
+  size_t store_run_descending = 0;
 };
 
 struct ThreadedMachinePreInstantiationTestPeer {
@@ -105,6 +107,14 @@ struct ThreadedMachinePreInstantiationTestPeer {
         if (handler ==
             load_run_handler(n, /*descending=*/true, /*trace=*/true)) {
           ++coverage.load_run_descending;
+        }
+        if (handler ==
+            store_run_handler(n, /*descending=*/false, /*trace=*/true)) {
+          ++coverage.store_run_ascending;
+        }
+        if (handler ==
+            store_run_handler(n, /*descending=*/true, /*trace=*/true)) {
+          ++coverage.store_run_descending;
         }
       }
     }
@@ -408,6 +418,8 @@ expect_engine_only_fusion_coverage(
   EXPECT_GE(coverage.alu_branch, 1U) << "engine seed " << seed;
   EXPECT_GE(coverage.load_run_ascending, 1U) << "engine seed " << seed;
   EXPECT_GE(coverage.load_run_descending, 1U) << "engine seed " << seed;
+  EXPECT_GE(coverage.store_run_ascending, 1U) << "engine seed " << seed;
+  EXPECT_GE(coverage.store_run_descending, 1U) << "engine seed " << seed;
 }
 
 TEST(Rv32Threaded, runsBasicArithmetic)
@@ -3977,7 +3989,7 @@ TEST(Rv32ThreadedLoadRun, loweringEndsRunsAtASlotItDidNotSee)
     d.push_back(program->instruction_at(i).value());
   }
   {
-    LoadRunLowering runs(256, /*trace=*/false);
+    MemoryRunLowering runs(256, /*trace=*/false);
     EXPECT_EQ(runs.lower(3, d[3], true), nullptr);
     EXPECT_EQ(runs.lower(2, d[2], true), nullptr);
     EXPECT_EQ(runs.lower(1, d[1], true), nullptr);
@@ -3986,14 +3998,14 @@ TEST(Rv32ThreadedLoadRun, loweringEndsRunsAtASlotItDidNotSee)
   {
     // Slot 2 skipped, as if another rule had taken it. Slot 1 must not link
     // to slot 3: that run would execute slot 2 as a load.
-    LoadRunLowering runs(256, /*trace=*/false);
+    MemoryRunLowering runs(256, /*trace=*/false);
     EXPECT_EQ(runs.lower(3, d[3], true), nullptr);
     EXPECT_EQ(runs.lower(1, d[1], true), nullptr);
     EXPECT_EQ(runs.lower(0, d[0], true), run_of(2));
   }
   {
     // A slot that may not join (a break carrier) ends runs before it.
-    LoadRunLowering runs(256, /*trace=*/false);
+    MemoryRunLowering runs(256, /*trace=*/false);
     EXPECT_EQ(runs.lower(1, d[1], false), nullptr);
     EXPECT_EQ(runs.lower(0, d[0], true), nullptr);
   }
@@ -4330,6 +4342,379 @@ TEST(Rv32ThreadedLoadRun, randomProgramsMatchCanonical)
     }
   }
   // Failing runs must actually be exercised, not just in-bounds ones.
+  EXPECT_GE(faulted, 40U);
+}
+
+// --- sw runs ----------------------------------------------------------------
+
+// The untraced sw-run handler.
+Handler
+store_run_of(uint32_t n, bool descending = false)
+{
+  return store_run_handler(n, descending, /*trace=*/false);
+}
+
+// x6..x21 = distinct values to store; then x5 = base.
+std::vector<uint32_t>
+store_run_prelude(int32_t base)
+{
+  std::vector<uint32_t> words;
+  words.reserve(17);
+  for (int32_t k = 0; k < 16; ++k) {
+    words.push_back(addi(static_cast<uint8_t>(6 + k), 0, 0x101 + (k * 0x23)));
+  }
+  words.push_back(addi(5, 0, base));
+  return words;
+}
+
+TEST(Rv32ThreadedStoreRun, preparationSelectsTheRunStartingAtEachSlot)
+{
+  using test_program::load;
+  using test_program::store;
+  const Handler plain = &op_store<false, 4>;
+  {
+    // Four ascending words: each slot heads the run of its suffix.
+    const std::vector<uint32_t> words = {store(5, 6, 0, 2), store(5, 7, 4, 2),
+                                         store(5, 8, 8, 2), store(5, 9, 12, 2),
+                                         kEcallWord};
+    const auto h = handlers_of(words);
+    EXPECT_EQ(h[0], store_run_of(4));
+    EXPECT_EQ(h[1], store_run_of(3));
+    EXPECT_EQ(h[2], store_run_of(2));
+    EXPECT_EQ(h[3], plain);
+  }
+  {
+    // Descending, as a prologue saving ra, s0, s1 to sp.
+    const std::vector<uint32_t> words = {store(2, 1, 28, 2), store(2, 8, 24, 2),
+                                         store(2, 9, 20, 2), kEcallWord};
+    const auto h = handlers_of(words);
+    EXPECT_EQ(h[0], store_run_of(3, /*descending=*/true));
+    EXPECT_EQ(h[1], store_run_of(2, /*descending=*/true));
+    EXPECT_EQ(h[2], plain);
+  }
+  {
+    // Twenty words: a head covers at most kMaxStoreRun stores, and the next
+    // dispatched head continues the run.
+    std::vector<uint32_t> words;
+    words.reserve(21);
+    for (int32_t k = 0; k < 20; ++k) {
+      words.push_back(store(5, static_cast<uint8_t>(6 + (k % 16)), 4 * k, 2));
+    }
+    words.push_back(kEcallWord);
+    const auto h = handlers_of(words);
+    EXPECT_EQ(h[0], store_run_of(16));
+    EXPECT_EQ(h[4], store_run_of(16));
+    EXPECT_EQ(h[16], store_run_of(4));
+    EXPECT_EQ(h[19], plain);
+  }
+  {
+    // Stores write no register: storing the base itself, or x0, or through
+    // an x0 base, keeps the run going.
+    const std::vector<uint32_t> words = {store(5, 6, 0, 2), store(5, 5, 4, 2),
+                                         store(5, 0, 8, 2), kEcallWord};
+    EXPECT_EQ(handlers_of(words)[0], store_run_of(3));
+    const std::vector<uint32_t> x0_base = {store(0, 6, 0, 2), store(0, 7, 4, 2),
+                                           kEcallWord};
+    EXPECT_EQ(handlers_of(x0_base)[0], store_run_of(2));
+  }
+  {
+    // Not runs: stride 8, a different base, the same word twice, a narrower
+    // store in between, and an lw at the next word.
+    const std::vector<uint32_t> words = {
+        store(5, 6, 0, 2),   store(5, 7, 8, 2),   store(6, 8, 12, 2),
+        store(5, 9, 12, 2),  store(5, 10, 12, 2), store(5, 11, 16, 1),
+        store(5, 12, 20, 2), load(13, 2, 5, 24),  kEcallWord};
+    const auto h = handlers_of(words);
+    for (size_t i = 0; i < 8; ++i) {
+      for (uint32_t n = 2; n <= kMaxStoreRun; ++n) {
+        EXPECT_NE(h[i], store_run_of(n)) << "slot " << i;
+        EXPECT_NE(h[i], store_run_of(n, /*descending=*/true)) << "slot " << i;
+        EXPECT_NE(h[i], run_of(n)) << "slot " << i;
+        EXPECT_NE(h[i], run_of(n, /*descending=*/true)) << "slot " << i;
+      }
+    }
+  }
+  {
+    // A memory too small to hold two words, and calibration's unfused
+    // lowering, form no runs.
+    const std::vector<uint32_t> words = {store(5, 6, 0, 2), store(5, 7, 4, 2),
+                                         kEcallWord};
+    EXPECT_EQ(handlers_of(words, /*memory_bytes=*/7)[0], plain);
+    EXPECT_EQ(handlers_of(words, 256, kMaxRunGas, /*fuse=*/false)[0], plain);
+    EXPECT_EQ(handlers_of(words, /*memory_bytes=*/8)[0], store_run_of(2));
+  }
+  {
+    // Under a 3-gas cap, chunks split this run after slot 2, which becomes a
+    // break carrier; no run includes it.
+    std::vector<uint32_t> words;
+    words.reserve(6);
+    for (int32_t k = 0; k < 5; ++k) {
+      words.push_back(store(5, static_cast<uint8_t>(6 + k), 4 * k, 2));
+    }
+    words.push_back(kEcallWord);
+    const auto h = handlers_of(words, 256, 3 * kBaseInstructionGas);
+    EXPECT_EQ(h[0], store_run_of(2));
+    EXPECT_EQ(h[1], plain);
+    EXPECT_EQ(h[2], (&op_store<false, 4, true>));
+    EXPECT_EQ(h[3], store_run_of(2));
+    EXPECT_EQ(h[4], plain);
+  }
+}
+
+TEST(Rv32ThreadedStoreRun, loweringNeverMixesLoadsAndStores)
+{
+  using test_program::load;
+  using test_program::store;
+  // sw and lw at consecutive words off one base, each followed by the other.
+  const std::vector<uint32_t> words = {store(5, 6, 0, 2), load(7, 2, 5, 4),
+                                       store(5, 8, 8, 2), kEcallWord};
+  const auto h = handlers_of(words);
+  EXPECT_EQ(h[0], (&op_store<false, 4>));
+  EXPECT_EQ(h[2], (&op_store<false, 4>));
+  // And the lowering ends a store run at a slot it did not see.
+  const std::vector<uint32_t> skip = {store(5, 6, 0, 2), store(5, 7, 4, 2),
+                                      op(9, 9, 9, 0, 0), store(5, 8, 8, 2)};
+  const std::vector<uint8_t> code = words_to_bytes(skip);
+  const auto program = ThreadedProgram::create(code);
+  ASSERT_TRUE(program.has_value());
+  std::vector<Instr> d;
+  d.reserve(skip.size());
+  for (size_t i = 0; i < skip.size(); ++i) {
+    d.push_back(program->instruction_at(i).value());
+  }
+  MemoryRunLowering runs(256, /*trace=*/false);
+  EXPECT_EQ(runs.lower(3, d[3], true), nullptr);
+  EXPECT_EQ(runs.lower(1, d[1], true), nullptr); // slot 2 skipped
+  EXPECT_EQ(runs.lower(0, d[0], true), store_run_of(2));
+}
+
+TEST(Rv32ThreadedStoreRun, inBoundsRunsMatchCanonical)
+{
+  using test_program::store;
+  std::vector<uint32_t> words = store_run_prelude(64);
+  // Ascending, then descending, runs of every length 2..16, each ended by a
+  // separator add.
+  for (const bool descending : {false, true}) {
+    for (int32_t n = 2; n <= 16; ++n) {
+      for (int32_t k = 0; k < n; ++k) {
+        const int32_t offset = descending ? 60 - (4 * k) : 4 * k;
+        words.push_back(
+            store(5, static_cast<uint8_t>(6 + ((k + n) % 16)), offset, 2));
+      }
+      words.push_back(op(3, 0, 0, 0, 0));
+    }
+  }
+  // The base and x0 as values, unaligned words, and words a later run
+  // overwrites.
+  words.push_back(store(5, 5, 64, 2));
+  words.push_back(store(5, 0, 68, 2));
+  words.push_back(op(3, 0, 0, 0, 0));
+  words.push_back(store(5, 9, 73, 2));
+  words.push_back(store(5, 10, 77, 2));
+  words.push_back(store(5, 11, 81, 2));
+  words.push_back(kEcallWord);
+  EXPECT_EQ(expect_matches_canonical(words, 256, 10'000), Trap::kNone);
+}
+
+TEST(Rv32ThreadedStoreRun, failingRunTrapsAtItsFirstOutOfBoundsStore)
+{
+  using test_program::store;
+  // Values, the base, the run, and two adds (unexecuted suffix to refund).
+  // The run stores every in-bounds word before the first out-of-bounds one,
+  // then traps there, having charged every instruction up to it.
+  struct Case {
+    int32_t base;
+    std::vector<int32_t> offsets;
+    uint32_t memory_bytes;
+    uint32_t faulting_store;
+  };
+  const std::vector<Case> cases = {
+      {244, {0, 4, 8, 12}, 256, 3},  // last store straddles the end
+      {256, {0, 4, 8}, 256, 0},      // first store past the end
+      {250, {0, 4}, 256, 1},         // unaligned: [254, 258) straddles
+      {0, {8, 4, 0, -4}, 256, 3},    // descending into 0xfffffffc
+      {-8, {0, 4, 8}, 256, 0},       // starts at 0xfffffff8
+      {-4, {0, 4}, 256, 0},          // 0xfffffffc, then wraps to 0
+      {0, {0, -4}, 256, 1},          // descending wraps after 0
+      {252, {4, 0, -4, -8}, 256, 0}, // descending, head past the end
+      {4, {0, 4}, 8, 1},             // memory holds only the first word
+  };
+  constexpr uint32_t kPrefix = 5; // four values and the base
+  for (const Case &c : cases) {
+    SCOPED_TRACE(::testing::Message()
+                 << "base " << c.base << " head offset " << c.offsets[0]);
+    std::vector<uint32_t> words = {addi(6, 0, 0x111), addi(7, 0, 0x222),
+                                   addi(8, 0, 0x333), addi(9, 0, 0x444),
+                                   addi(5, 0, c.base)};
+    for (size_t k = 0; k < c.offsets.size(); ++k) {
+      words.push_back(store(5, static_cast<uint8_t>(6 + k), c.offsets[k], 2));
+    }
+    words.push_back(op(20, 0, 0, 0, 0));
+    words.push_back(op(21, 0, 0, 0, 0));
+    EXPECT_EQ(handlers_of(words, c.memory_bytes)[kPrefix],
+              store_run_of(static_cast<uint32_t>(c.offsets.size()),
+                           c.offsets[1] < c.offsets[0]))
+        << "the run did not fuse";
+    for (const bool trace : {false, true}) {
+      auto threaded = threaded_from_words(words, c.memory_bytes, trace);
+      ThreadedMachine machine(*threaded, 100);
+      RecordingHost host;
+      TraceObserver observer;
+      EXPECT_EQ(trace ? machine.run(host, observer) : machine.run(host),
+                StepResult::kTrap);
+      EXPECT_EQ(machine.trap(), Trap::kBadMemory);
+      EXPECT_EQ(machine.pc(), (kPrefix + c.faulting_store) * kInstructionBytes);
+      EXPECT_EQ(machine.gas_remaining(),
+                100 - ((kPrefix + c.faulting_store + 1) * kBaseInstructionGas));
+    }
+    // Registers, pc, gas and memory (the stores before the fault) as canonical.
+    EXPECT_EQ(expect_matches_canonical(words, c.memory_bytes, 100),
+              Trap::kBadMemory);
+    for (uint64_t gas = 0; gas <= 14; ++gas) {
+      SCOPED_TRACE(gas);
+      expect_matches_canonical(words, c.memory_bytes, gas);
+    }
+  }
+}
+
+TEST(Rv32ThreadedStoreRun, outOfGasInsideARunMatchesCanonical)
+{
+  using test_program::store;
+  // Every budget from zero to past the program's cost, so execution runs out
+  // before, inside and after an in-bounds run of eight, in both directions.
+  for (const bool descending : {false, true}) {
+    SCOPED_TRACE(descending ? "descending" : "ascending");
+    std::vector<uint32_t> words = store_run_prelude(64);
+    const size_t head = words.size();
+    for (int32_t k = 0; k < 8; ++k) {
+      words.push_back(store(5, static_cast<uint8_t>(6 + k),
+                            descending ? 28 - (4 * k) : 4 * k, 2));
+    }
+    words.push_back(op(20, 6, 7, 0, 0));
+    words.push_back(kEcallWord);
+    EXPECT_EQ(handlers_of(words)[head], store_run_of(8, descending));
+    const uint64_t cost = words.size() * kBaseInstructionGas;
+    for (uint64_t gas = 0; gas <= cost + 2; ++gas) {
+      SCOPED_TRACE(gas);
+      EXPECT_EQ(expect_matches_canonical(words, 256, gas),
+                gas < cost ? Trap::kOutOfGas : Trap::kNone);
+    }
+  }
+}
+
+TEST(Rv32ThreadedStoreRun, storeAndLoadRunsTogether)
+{
+  using test_program::load;
+  using test_program::store;
+  // A u256 copy (an lw run, then an sw run), a run that stores the words a
+  // following lw run reads back, and a branch into the middle of a store run.
+  std::vector<uint32_t> words = store_run_prelude(64);
+  words.push_back(addi(4, 0, 160));
+  for (int32_t k = 0; k < 8; ++k) {
+    words.push_back(load(static_cast<uint8_t>(6 + k), 2, 5, 4 * k));
+  }
+  for (int32_t k = 0; k < 8; ++k) {
+    words.push_back(store(4, static_cast<uint8_t>(6 + k), 4 * k, 2));
+  }
+  for (int32_t k = 0; k < 4; ++k) {
+    words.push_back(store(5, static_cast<uint8_t>(13 - k), 32 + (4 * k), 2));
+  }
+  for (int32_t k = 0; k < 4; ++k) {
+    words.push_back(load(static_cast<uint8_t>(16 + k), 2, 5, 32 + (4 * k)));
+  }
+  words.push_back(test_program::branch(0, 0, 0, 12));
+  for (int32_t k = 0; k < 4; ++k) {
+    words.push_back(store(4, static_cast<uint8_t>(16 + k), 32 + (4 * k), 2));
+  }
+  words.push_back(kEcallWord);
+  EXPECT_EQ(expect_matches_canonical(words, 256, 10'000), Trap::kNone);
+}
+
+// Random programs of same-base lw and sw runs over patterned memory, with
+// distinct register values to store: random directions, lengths, direction
+// changes, unaligned and wrapping bases, loads into the base, branches into
+// runs, small memories, and budgets small enough to stop mid-run.
+TEST(Rv32ThreadedStoreRun, randomProgramsMatchCanonical)
+{
+  using test_program::branch;
+  using test_program::load;
+  using test_program::store;
+  using test_program::u_type;
+  constexpr std::array<uint32_t, 8> kMemorySizes = {0,   7,   16,   64,
+                                                    255, 256, 1024, 4096};
+  size_t faulted = 0;
+  size_t store_runs = 0;
+  for (uint64_t seed = 0; seed < 400; ++seed) {
+    std::mt19937_64 rng((seed * 0x9e3779b97f4a7c15ULL) + 11);
+    const uint32_t memory_bytes = kMemorySizes[rng() % kMemorySizes.size()];
+    auto base_value = [&]() -> uint32_t {
+      switch (rng() % 4) {
+      case 0: // near the end of memory
+        return memory_bytes - 32 + static_cast<uint32_t>(rng() % 48);
+      case 1: // near zero, either side
+        return static_cast<uint32_t>(static_cast<int32_t>(rng() % 64) - 32);
+      default:
+        return static_cast<uint32_t>(rng() % (memory_bytes + 16));
+      }
+    };
+    std::vector<uint32_t> words;
+    for (uint8_t r = 8; r < 28; ++r) {
+      words.push_back(addi(r, 0, static_cast<int32_t>(rng() % 2048) - 1024));
+    }
+    for (uint8_t base = 5; base <= 7; ++base) {
+      const uint32_t v = base_value();
+      const uint32_t hi = (v + 0x800U) & 0xfffff000U;
+      words.push_back(u_type(0x37, base, hi));
+      words.push_back(addi(base, base, static_cast<int32_t>(v - hi)));
+    }
+    const size_t groups = 4 + (rng() % 8);
+    for (size_t g = 0; g < groups; ++g) {
+      const auto base = static_cast<uint8_t>(5 + (rng() % 3));
+      const bool stores = rng() % 2 == 0;
+      int32_t step = (rng() % 3 == 0) ? -4 : 4;
+      const size_t length = 1 + (rng() % 18);
+      int32_t offset = static_cast<int32_t>(rng() % 64) - 24;
+      for (size_t k = 0; k < length; ++k) {
+        auto r = static_cast<uint8_t>(8 + ((k + g) % 20));
+        if (rng() % 10 == 0) {
+          r = base; // a load into the base, or a store of it
+        }
+        words.push_back(stores ? store(base, r, offset, 2)
+                               : load(r, 2, base, offset));
+        if (rng() % 12 == 0) {
+          step = -step; // turn around mid-run
+        }
+        offset += step;
+      }
+      switch (rng() % 3) {
+      case 0:
+        // Forward skip of one or two instructions, possibly into a run.
+        words.push_back(
+            branch(0, 0, 0, static_cast<int32_t>(4 * (2 + (rng() % 2)))));
+        break;
+      default:
+        words.push_back(op(3, 0, 0, 0, 0));
+        break;
+      }
+    }
+    words.insert(words.end(), 3, kEcallWord);
+    for (const Handler h : handlers_of(words, memory_bytes)) {
+      for (uint32_t n = 2; n <= kMaxStoreRun; ++n) {
+        if (h == store_run_of(n) || h == store_run_of(n, true)) {
+          ++store_runs;
+        }
+      }
+    }
+    const uint64_t gas = (rng() % 4 == 0) ? rng() % 60 : 10'000;
+    SCOPED_TRACE(::testing::Message() << "seed " << seed << " memory "
+                                      << memory_bytes << " gas " << gas);
+    if (expect_matches_canonical(words, memory_bytes, gas) ==
+        Trap::kBadMemory) {
+      ++faulted;
+    }
+  }
+  // Store runs and failing runs must actually be exercised.
+  EXPECT_GE(store_runs, 400U);
   EXPECT_GE(faulted, 40U);
 }
 

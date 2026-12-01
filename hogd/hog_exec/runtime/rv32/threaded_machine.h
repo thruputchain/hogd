@@ -1159,6 +1159,65 @@ op_load_run(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize, uint64_t gas)
   HOGD_THREAD_NEXT(c, ip + N);
 }
 
+// --- sw runs
+// ------------------------------------------------------------------
+//
+// N same-base sw at consecutive words behind one range check (DESIGN.md). A
+// run that fails the check executes its stores one at a time instead.
+inline constexpr uint32_t kMaxStoreRun = 16;
+
+// Debug check of what lowering guarantees for the N slots of a run at ip.
+template<uint32_t N, bool Descending>
+inline void
+assert_store_run_slots([[maybe_unused]] const Slot *ip)
+{
+#ifndef NDEBUG
+  constexpr int32_t kStride = Descending ? -4 : 4;
+  for (uint32_t k = 0; k < N; ++k) {
+    const Slot &member = ip[k];
+    assert(member.rs1 == ip->rs1 && "sw run: one base register");
+    assert(member.rb.imm16 ==
+               ip->rb.imm16 + (kStride * static_cast<int32_t>(k)) &&
+           "sw run: consecutive words");
+    // No member is a break carrier, so the run needs no gas of its own.
+    assert(member.gas_to_run ==
+               ip[k + 1].gas_to_run + gas_cost_for_op(Op::kSw) &&
+           "sw run: inside one charged chunk");
+  }
+#endif
+}
+
+template<bool Trace, uint32_t N, bool Descending>
+StepResult
+op_store_run(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize,
+             uint64_t gas)
+{
+  static_assert(N >= 2 && N <= kMaxStoreRun);
+  assert(memsize >= N * 4);
+  assert_store_run_slots<N, Descending>(ip);
+  const uint32_t head = c.m->regs_[ip->rs1] + bits_from_i32(ip->rb.imm16);
+  const uint32_t lowest = Descending ? head - ((N - 1) * 4) : head;
+  // In bounds iff lowest + 4N <= memsize; see op_load_run.
+  if (lowest > memsize - (N * 4)) [[unlikely]] {
+    // The head as a plain sw, then its successor's own handler: exactly
+    // per-instruction execution, including the stores done before a fault.
+    HOGD_MUSTTAIL return op_store<Trace, 4>(c, ip, mem, memsize, gas);
+  }
+  // Program order. A store writes no register, so the base and the stored
+  // values stay as read.
+  uint8_t *words = mem + lowest;
+  for (uint32_t k = 0; k < N; ++k) {
+    const uint32_t offset = 4 * (Descending ? N - 1 - k : k);
+    le_store<4>(words, offset, c.m->regs_[ip[k].rb.rs2]);
+    if constexpr (Trace) {
+      if (k + 1 < N) {
+        HOGD_RETIRE_OP1(c, ip + k);
+      }
+    }
+  }
+  HOGD_THREAD_NEXT(c, ip + N);
+}
+
 // alu ; conditional branch  (e.g. addi;bltu -- loop induction + bound check).
 // op2 is a barrier: it ends the run, entering the taken target or the
 // fall-through. create() only fuses when the branch target is in range, so
@@ -1780,29 +1839,59 @@ load_run_handler(uint32_t n, bool descending, bool trace)
                     : kLoadRunHandlers<false, false>[i];
 }
 
-// lw-run state for create()'s backward pass, which calls lower() last slot to
-// first. A run only extends into the slot lowered just before, so a slot that
-// lower() did not see ends every run in front of it.
-class LoadRunLowering {
-public:
-  LoadRunLowering(uint32_t total_memory_size, bool trace)
-    : max_run_(std::min(kMaxLoadRun, total_memory_size / 4)), trace_(trace)
-  {}
+// op_store_run handlers by run length, from 2.
+template<bool Trace, bool Descending, uint32_t... Ns>
+constexpr std::array<Handler, sizeof...(Ns)>
+make_store_run_handlers(std::integer_sequence<uint32_t, Ns...> /*lengths*/)
+{
+  return {&op_store_run<Trace, Ns + 2, Descending>...};
+}
 
-  // The op_load_run handler for the run starting at slot i (instruction d),
-  // or nullptr. `joinable` is false for a break carrier, which must charge
-  // the next chunk itself. Every slot heads the longest run starting at it,
-  // so a branch into a run still runs fused.
+template<bool Trace, bool Descending>
+inline constexpr std::array<Handler, kMaxStoreRun - 1> kStoreRunHandlers =
+    make_store_run_handlers<Trace, Descending>(
+        std::make_integer_sequence<uint32_t, kMaxStoreRun - 1>{});
+
+// The op_store_run handler for a run of n (2..kMaxStoreRun) stores.
+inline Handler
+store_run_handler(uint32_t n, bool descending, bool trace)
+{
+  assert(n >= 2 && n <= kMaxStoreRun);
+  const size_t i = n - 2;
+  if (trace) {
+    return descending ? kStoreRunHandlers<true, true>[i]
+                      : kStoreRunHandlers<true, false>[i];
+  }
+  return descending ? kStoreRunHandlers<false, true>[i]
+                    : kStoreRunHandlers<false, false>[i];
+}
+
+// lw- and sw-run state for create()'s backward pass, which calls lower() last
+// slot to first. A run only extends into the slot lowered just before, so a
+// slot that lower() did not see ends every run in front of it.
+class MemoryRunLowering {
+public:
+  MemoryRunLowering(uint32_t total_memory_size, bool trace)
+    : max_run_(std::min(kMaxLoadRun, total_memory_size / 4)), trace_(trace)
+  {
+    static_assert(kMaxLoadRun == kMaxStoreRun);
+  }
+
+  // The op_load_run or op_store_run handler for the run starting at slot i
+  // (instruction d), or nullptr. `joinable` is false for a break carrier,
+  // which must charge the next chunk itself. Every slot heads the longest
+  // run starting at it, so a branch into a run still runs fused.
   Handler lower(size_t i, const Instr &d, bool joinable)
   {
+    const bool is_load = d.op == Op::kLw;
     uint32_t ascending = 0;
     uint32_t descending = 0;
-    if (joinable && d.op == Op::kLw) {
-      // d continues into the next slot: lowered just before, same base,
-      // which d does not overwrite (the handler reads it once; the last load
-      // may overwrite it).
-      const bool links = next_slot_ == i + 1 && d.rd != d.rs1 &&
-                         next_.op == Op::kLw && next_.rs1 == d.rs1;
+    if (joinable && (is_load || d.op == Op::kSw)) {
+      // d continues into the next slot: lowered just before, the same op on
+      // the same base. A load must not overwrite that base (the handler reads
+      // it once; the last load may overwrite it). A store writes no register.
+      const bool links = next_slot_ == i + 1 && next_.op == d.op &&
+                         next_.rs1 == d.rs1 && (!is_load || d.rd != d.rs1);
       ascending = 1 + ((links && next_.imm == d.imm + 4) ? next_ascending_ : 0);
       descending =
           1 + ((links && next_.imm == d.imm - 4) ? next_descending_ : 0);
@@ -1815,7 +1904,11 @@ public:
     const bool is_descending = descending > ascending;
     const uint32_t run =
         std::min(is_descending ? descending : ascending, max_run_);
-    return run >= 2 ? load_run_handler(run, is_descending, trace_) : nullptr;
+    if (run < 2) {
+      return nullptr;
+    }
+    return is_load ? load_run_handler(run, is_descending, trace_)
+                   : store_run_handler(run, is_descending, trace_);
   }
 
 private:
@@ -1879,7 +1972,7 @@ ThreadedMachinePreInstantiation::create(std::span<const uint8_t> code,
   Instr next_op = {};
   bool next_fused = false;
   bool next_is_break = false;
-  LoadRunLowering load_runs(total_memory_size, trace);
+  MemoryRunLowering memory_runs(total_memory_size, trace);
 
   for (size_t i = n; i-- > 0;) {
     const auto instruction = program->instruction_at(i);
@@ -1969,9 +2062,9 @@ ThreadedMachinePreInstantiation::create(std::span<const uint8_t> code,
       continue;
     }
 
-    // lw runs (op_load_run) take precedence over pairs.
+    // lw and sw runs (op_load_run, op_store_run) take precedence over pairs.
     bool fused_here = false;
-    if (const Handler run = load_runs.lower(i, d, !is_break_here)) {
+    if (const Handler run = memory_runs.lower(i, d, !is_break_here)) {
       slot.handler = run;
       fused_here = true;
     }
