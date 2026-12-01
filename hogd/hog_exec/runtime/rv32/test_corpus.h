@@ -291,6 +291,22 @@ generate_engine_only_program(uint64_t seed)
     code.push_back(test_program::store(12, 22, 0, 2)); // descending sw run
   }
 
+  // load+branch: a loaded word decides a forward branch over one slot.
+  code.push_back(test_program::load(27, 2, 12, 0));
+  code.push_back(test_program::branch(1, 27, 0, 8)); // bne x27, x0, +8
+  code.push_back(test_program::addi(24, 0, 3));      // skipped if taken
+  code.push_back(test_program::addi(24, 24, 1));
+
+  // addi+jalr: the addi moves the jalr's base past one skipped slot; the
+  // link register is nonzero to cover link visibility.
+  {
+    code.push_back(test_program::u_type(0x17U, 25, 0)); // auipc x25,0
+    code.push_back(test_program::addi(25, 25, 16));
+    code.push_back(test_program::jalr(26, 25, 0));
+    code.push_back(test_program::addi(24, 0, 99)); // skipped
+    code.push_back(test_program::addi(24, 0, 2));  // target
+  }
+
   // auipc+jalr fused head path: target is the instruction after one skipped
   // slot. The jalr link register is nonzero to cover link visibility.
   {

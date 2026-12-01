@@ -1241,6 +1241,54 @@ op_alu_branch(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize,
   HOGD_ENTER_RUN(c, next);
 }
 
+// load ; conditional branch (e.g. lw;bnez -- test a loaded tag or flag). The
+// load faults at its own pc before retiring. The branch is a barrier and
+// compares whatever registers it names, after the load; create() only fuses
+// an in-range target, so br->rb.imm16 is the resolved slot delta.
+template<bool Trace, uint32_t Width, bool SignExtend,
+         bool (*Cmp)(uint32_t, uint32_t)>
+StepResult
+op_load_branch(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize,
+               uint64_t gas)
+{
+  uint32_t v;
+  if (!try_load<Width, SignExtend>(mem, memsize, c.m->regs_[ip->rs1], ip->imm,
+                                   v)) {
+    HOGD_MUSTTAIL return trap_bad_memory<Trace>(c, ip, mem, memsize, gas);
+  }
+  write_rd(c, ip->rd, v);
+  if constexpr (Trace) {
+    HOGD_RETIRE_OP1(c, ip);
+  }
+  const Slot *br = ip + 1;
+  if (!Cmp(c.m->regs_[br->rs1], c.m->regs_[br->rb.rs2])) {
+    HOGD_ENTER_RUN(c, ip + 2); // not taken: past the branch
+  }
+  HOGD_ENTER_RUN(c, br + br->rb.imm16);
+}
+
+// addi ; jalr (e.g. addi sp,sp,N; jalr x0,0(ra) -- a function epilogue). The
+// jalr reads its base after the addi and checks its target as op_jalr does,
+// trapping at its own pc.
+template<bool Trace>
+StepResult
+op_addi_jalr(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize,
+             uint64_t gas)
+{
+  write_rd(c, ip->rd, c.m->regs_[ip->rs1] + bits_from_i32(ip->imm));
+  if constexpr (Trace) {
+    HOGD_RETIRE_OP1(c, ip);
+  }
+  const Slot *jr = ip + 1;
+  const uint32_t target =
+      (c.m->regs_[jr->rs1] + bits_from_i32(jr->imm)) & ~uint32_t{1};
+  if (!valid_target(c, target)) {
+    HOGD_MUSTTAIL return trap_at<Trace, Trap::kBadPc>(c, jr, mem, memsize, gas);
+  }
+  write_rd(c, jr->rd, pc_of(c, jr) + kInstructionBytes);
+  HOGD_ENTER_RUN(c, c.base + (target / kInstructionBytes));
+}
+
 // op_ecall suspends: it advances pc, stashes the args, and yields
 // StepResult::kEcall. The ecall's instruction gas was charged at the run head
 // (enter_run); on resume, execution re-enters at the post-ecall instruction --
@@ -1812,6 +1860,77 @@ fuse_alu_branch(const FusionCtx &f, Slot &s)
   return true;
 }
 
+template<bool Trace, uint32_t Width, bool SignExtend>
+Handler
+load_branch_handler_for(Op branch)
+{
+  switch (branch) {
+  case Op::kBeq:
+    return &op_load_branch<Trace, Width, SignExtend, beq_cmp>;
+  case Op::kBne:
+    return &op_load_branch<Trace, Width, SignExtend, bne_cmp>;
+  case Op::kBlt:
+    return &op_load_branch<Trace, Width, SignExtend, blt_cmp>;
+  case Op::kBge:
+    return &op_load_branch<Trace, Width, SignExtend, bge_cmp>;
+  case Op::kBltu:
+    return &op_load_branch<Trace, Width, SignExtend, bltu_cmp>;
+  case Op::kBgeu:
+    return &op_load_branch<Trace, Width, SignExtend, bgeu_cmp>;
+  default:
+    return nullptr;
+  }
+}
+
+// Any load followed by any conditional branch.
+template<bool Trace>
+Handler
+load_branch_handler(Op load, Op branch)
+{
+  switch (load) {
+  case Op::kLb:
+    return load_branch_handler_for<Trace, 1, true>(branch);
+  case Op::kLh:
+    return load_branch_handler_for<Trace, 2, true>(branch);
+  case Op::kLw:
+    return load_branch_handler_for<Trace, 4, false>(branch);
+  case Op::kLbu:
+    return load_branch_handler_for<Trace, 1, false>(branch);
+  case Op::kLhu:
+    return load_branch_handler_for<Trace, 2, false>(branch);
+  default:
+    return nullptr;
+  }
+}
+
+inline bool
+fuse_load_branch(const FusionCtx &f, Slot &s)
+{
+  // As for fuse_alu_branch, only fuse an in-range target.
+  const uint32_t branch_pc = f.head_pc + kInstructionBytes;
+  const uint32_t target = branch_pc + bits_from_i32(f.tail.imm);
+  if (!is_conditional_branch(f.tail.op) || !f.program.contains_pc(target)) {
+    return false;
+  }
+  const Handler h = f.trace ? load_branch_handler<true>(f.head.op, f.tail.op)
+                            : load_branch_handler<false>(f.head.op, f.tail.op);
+  if (h == nullptr) {
+    return false;
+  }
+  s.handler = h;
+  return true;
+}
+
+inline bool
+fuse_addi_jalr(const FusionCtx &f, Slot &s)
+{
+  if (f.head.op != Op::kAddi || f.tail.op != Op::kJalr) {
+    return false;
+  }
+  s.handler = f.trace ? &op_addi_jalr<true> : &op_addi_jalr<false>;
+  return true;
+}
+
 // op_load_run handlers by run length, from 2.
 template<bool Trace, bool Descending, uint32_t... Ns>
 constexpr std::array<Handler, sizeof...(Ns)>
@@ -1940,10 +2059,10 @@ private:
 // Rules are tried in order, first match wins. The head ops are disjoint per
 // rule (lui / auipc / lw / ...), or the rules differ on the tail, so the order
 // needs no priority tuning.
-inline constexpr std::array<FusionRule, 9> kFusionRules = {
-    &fuse_lui_addi,  &fuse_auipc_jalr, &fuse_load_use,
-    &fuse_alu_alu,   &fuse_alu_store,  &fuse_alu_load,
-    &fuse_store_alu, &fuse_load_store, &fuse_alu_branch};
+inline constexpr std::array<FusionRule, 11> kFusionRules = {
+    &fuse_lui_addi,   &fuse_auipc_jalr,  &fuse_load_use,  &fuse_alu_alu,
+    &fuse_alu_store,  &fuse_alu_load,    &fuse_store_alu, &fuse_load_store,
+    &fuse_alu_branch, &fuse_load_branch, &fuse_addi_jalr};
 
 inline std::expected<ThreadedMachinePreInstantiation, ProgramError>
 ThreadedMachinePreInstantiation::create(std::span<const uint8_t> code,

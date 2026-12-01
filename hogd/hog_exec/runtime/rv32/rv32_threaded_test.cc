@@ -48,6 +48,8 @@ struct FusionCoverage {
   size_t load_run_descending = 0;
   size_t store_run_ascending = 0;
   size_t store_run_descending = 0;
+  size_t load_branch = 0;
+  size_t addi_jalr = 0;
 };
 
 struct ThreadedMachinePreInstantiationTestPeer {
@@ -98,6 +100,12 @@ struct ThreadedMachinePreInstantiationTestPeer {
       }
       if (handler == alu_branch_handler<true>(Op::kAddi, Op::kBne)) {
         ++coverage.alu_branch;
+      }
+      if (handler == load_branch_handler<true>(Op::kLw, Op::kBne)) {
+        ++coverage.load_branch;
+      }
+      if (handler == &op_addi_jalr<true>) {
+        ++coverage.addi_jalr;
       }
       for (uint32_t n = 2; n <= kMaxLoadRun; ++n) {
         if (handler ==
@@ -420,6 +428,8 @@ expect_engine_only_fusion_coverage(
   EXPECT_GE(coverage.load_run_descending, 1U) << "engine seed " << seed;
   EXPECT_GE(coverage.store_run_ascending, 1U) << "engine seed " << seed;
   EXPECT_GE(coverage.store_run_descending, 1U) << "engine seed " << seed;
+  EXPECT_GE(coverage.load_branch, 1U) << "engine seed " << seed;
+  EXPECT_GE(coverage.addi_jalr, 1U) << "engine seed " << seed;
 }
 
 TEST(Rv32Threaded, runsBasicArithmetic)
@@ -4716,6 +4726,240 @@ TEST(Rv32ThreadedStoreRun, randomProgramsMatchCanonical)
   // Store runs and failing runs must actually be exercised.
   EXPECT_GE(store_runs, 400U);
   EXPECT_GE(faulted, 40U);
+}
+
+// --- load;branch and addi;jalr pairs -----------------------------------------
+
+TEST(Rv32ThreadedPairFusion, preparationFusesLoadBranchAndAddiJalr)
+{
+  using test_program::branch;
+  using test_program::jalr;
+  using test_program::load;
+  struct LoadKind {
+    uint8_t funct3;
+    Op op;
+  };
+  struct BranchKind {
+    uint8_t funct3;
+    Op op;
+  };
+  constexpr std::array<LoadKind, 5> kLoads = {{
+      {.funct3 = 0, .op = Op::kLb},
+      {.funct3 = 1, .op = Op::kLh},
+      {.funct3 = 2, .op = Op::kLw},
+      {.funct3 = 4, .op = Op::kLbu},
+      {.funct3 = 5, .op = Op::kLhu},
+  }};
+  constexpr std::array<BranchKind, 6> kBranches = {{
+      {.funct3 = 0, .op = Op::kBeq},
+      {.funct3 = 1, .op = Op::kBne},
+      {.funct3 = 4, .op = Op::kBlt},
+      {.funct3 = 5, .op = Op::kBge},
+      {.funct3 = 6, .op = Op::kBltu},
+      {.funct3 = 7, .op = Op::kBgeu},
+  }};
+  // Every load followed by every conditional branch, whatever the branch
+  // compares.
+  for (const LoadKind &l : kLoads) {
+    for (const BranchKind &b : kBranches) {
+      const std::vector<uint32_t> words = {load(6, l.funct3, 5, 0),
+                                           branch(b.funct3, 7, 8, 8),
+                                           addi(9, 0, 1), kEcallWord};
+      EXPECT_EQ(handlers_of(words)[0], (load_branch_handler<false>(l.op, b.op)))
+          << "load funct3 " << int{l.funct3} << " branch funct3 "
+          << int{b.funct3};
+    }
+  }
+  {
+    // A branch whose target is out of range stays unfused.
+    const std::vector<uint32_t> words = {load(6, 2, 5, 0),
+                                         branch(1, 6, 0, 2048), kEcallWord};
+    EXPECT_EQ(handlers_of(words)[0], (&op_load<false, 4, false>));
+  }
+  {
+    // An lw run takes precedence; its last load still pairs with the branch
+    // for entries there.
+    const std::vector<uint32_t> words = {load(6, 2, 5, 0), load(7, 2, 5, 4),
+                                         branch(1, 7, 0, 8), addi(9, 0, 1),
+                                         kEcallWord};
+    const auto h = handlers_of(words);
+    EXPECT_EQ(h[0], run_of(2));
+    EXPECT_EQ(h[1], (load_branch_handler<false>(Op::kLw, Op::kBne)));
+  }
+  {
+    // addi;jalr, as an epilogue and with any registers.
+    const std::vector<uint32_t> ret = {addi(2, 2, 16), jalr(0, 1, 0)};
+    EXPECT_EQ(handlers_of(ret)[0], (&op_addi_jalr<false>));
+    const std::vector<uint32_t> any = {addi(6, 6, 8), jalr(6, 6, 4)};
+    EXPECT_EQ(handlers_of(any)[0], (&op_addi_jalr<false>));
+  }
+}
+
+TEST(Rv32ThreadedPairFusion, loadBranchMatchesCanonical)
+{
+  using test_program::branch;
+  using test_program::load;
+  // Over patterned memory, every load kind decides every branch kind,
+  // comparing the loaded value against a fixed register in either operand,
+  // or comparing two other registers. Each pair either skips or runs a
+  // marker addi. Offsets step by 5, so loaded bytes and halfwords take both
+  // signs.
+  std::vector<uint32_t> words = {addi(5, 0, 64), addi(8, 0, 0x55),
+                                 addi(9, 0, -3)};
+  constexpr std::array<uint8_t, 5> kLoadFunct3 = {0, 1, 2, 4, 5};
+  constexpr std::array<uint8_t, 6> kBranchFunct3 = {0, 1, 4, 5, 6, 7};
+  // The branch's operands: the loaded x6 first or second, or neither.
+  struct Operands {
+    uint8_t rs1;
+    uint8_t rs2;
+  };
+  constexpr std::array<Operands, 3> kOperands = {{
+      {.rs1 = 6, .rs2 = 8},
+      {.rs1 = 8, .rs2 = 6},
+      {.rs1 = 9, .rs2 = 8},
+  }};
+  int32_t offset = 0;
+  for (const uint8_t l : kLoadFunct3) {
+    for (const uint8_t b : kBranchFunct3) {
+      for (const Operands &o : kOperands) {
+        words.push_back(load(6, l, 5, offset));
+        words.push_back(branch(b, o.rs1, o.rs2, 8));
+        words.push_back(addi(10, 10, 1)); // runs only if not taken
+        offset = (offset + 5) % 120;
+      }
+    }
+  }
+  // Sign extension alone decides these: lb and lh of -100 against zero.
+  words.push_back(addi(13, 0, -100));
+  words.push_back(test_program::store(5, 13, 0, 2));
+  words.push_back(load(6, 0, 5, 0));   // lb
+  words.push_back(branch(4, 6, 0, 8)); // blt x6, x0: taken
+  words.push_back(addi(10, 10, 1));
+  words.push_back(load(6, 1, 5, 0));   // lh
+  words.push_back(branch(5, 6, 0, 8)); // bge x6, x0: not taken
+  words.push_back(addi(10, 10, 1));
+  // A loop whose exit is decided by a loaded word: walk words until one
+  // equals the value stored at the end.
+  words.push_back(addi(11, 0, 77));
+  words.push_back(test_program::store(5, 11, 40, 2));
+  words.push_back(load(12, 2, 5, 0));     // loop head
+  words.push_back(branch(0, 12, 11, 12)); // beq: found -> exit
+  words.push_back(addi(5, 5, 4));
+  words.push_back(test_program::j_type(0, -12));
+  words.push_back(kEcallWord); // exit
+  EXPECT_EQ(expect_matches_canonical(words, 256, 10'000), Trap::kNone);
+}
+
+TEST(Rv32ThreadedPairFusion, loadBranchFaultTrapsAtTheLoad)
+{
+  using test_program::branch;
+  using test_program::load;
+  // The load faults before the branch runs: the trap is at the load, and the
+  // branch's gas is refunded, whatever the budget.
+  for (const int32_t base : {256, 254, -4}) {
+    SCOPED_TRACE(base);
+    const std::vector<uint32_t> words = {addi(5, 0, base), load(6, 2, 5, 0),
+                                         branch(1, 6, 0, 8), addi(7, 0, 1),
+                                         kEcallWord};
+    EXPECT_EQ(handlers_of(words)[1],
+              (load_branch_handler<false>(Op::kLw, Op::kBne)));
+    auto threaded = threaded_from_words(words, 256);
+    ThreadedMachine machine(*threaded, 100);
+    RecordingHost host;
+    EXPECT_EQ(machine.run(host), StepResult::kTrap);
+    EXPECT_EQ(machine.trap(), Trap::kBadMemory);
+    EXPECT_EQ(machine.pc(), kInstructionBytes);
+    EXPECT_EQ(machine.gas_remaining(),
+              100 - (kBaseInstructionGas + kWideLoadGas));
+    for (uint64_t gas = 0; gas <= 8; ++gas) {
+      SCOPED_TRACE(gas);
+      expect_matches_canonical(words, 256, gas);
+    }
+  }
+}
+
+TEST(Rv32ThreadedPairFusion, addiJalrMatchesCanonical)
+{
+  using test_program::j_type;
+  using test_program::jalr;
+  using test_program::load;
+  using test_program::store;
+  using test_program::u_type;
+  {
+    // A call whose callee saves and restores ra and returns through a fused
+    // addi sp;ret epilogue, twice.
+    const std::vector<uint32_t> words = {
+        addi(2, 0, 128), // 0: sp
+        j_type(1, 16),   // 1: call f (slot 5)
+        j_type(1, 12),   // 2: call f again
+        addi(8, 8, 100), // 3
+        kEcallWord,      // 4
+        addi(2, 2, -16), // 5: f
+        store(2, 1, 12, 2), addi(8, 8, 1),
+        load(1, 2, 2, 12),  addi(2, 2, 16), // fused head
+        jalr(0, 1, 0),                      // ret
+    };
+    EXPECT_EQ(handlers_of(words)[9], (&op_addi_jalr<false>));
+    EXPECT_EQ(expect_matches_canonical(words, 256, 1000), Trap::kNone);
+    for (uint64_t gas = 0; gas <= 40; ++gas) {
+      SCOPED_TRACE(gas);
+      expect_matches_canonical(words, 256, gas);
+    }
+  }
+  {
+    // The addi moves the jalr's own base and the jalr links into that same
+    // register: the target uses the moved base, the link lands after.
+    const std::vector<uint32_t> words = {
+        u_type(0x17U, 6, 0), // auipc x6, 0
+        addi(6, 6, 16),      // fused head
+        jalr(6, 6, 0),       // -> slot 4, x6 = 12
+        addi(9, 0, 99),      // skipped
+        kEcallWord,
+    };
+    EXPECT_EQ(handlers_of(words)[1], (&op_addi_jalr<false>));
+    EXPECT_EQ(expect_matches_canonical(words, 256, 100), Trap::kNone);
+  }
+  {
+    // An odd sum: jalr clears bit 0, so the target is the aligned slot 4.
+    const std::vector<uint32_t> words = {
+        u_type(0x17U, 6, 0), // auipc x6, 0
+        addi(6, 6, 17),      // fused head
+        jalr(0, 6, 0),       // -> 17 & ~1 = 16, slot 4
+        addi(9, 0, 99),      // skipped
+        kEcallWord,
+    };
+    EXPECT_EQ(expect_matches_canonical(words, 256, 100), Trap::kNone);
+  }
+}
+
+TEST(Rv32ThreadedPairFusion, addiJalrBadTargetTrapsAtTheJalr)
+{
+  using test_program::jalr;
+  // A misaligned target (bit 1 set after jalr clears bit 0) and one past the
+  // end of the program: kBadPc at the jalr, with the addi and the jalr
+  // charged, whatever the budget.
+  for (const int32_t base : {2, 3, 2000}) {
+    SCOPED_TRACE(base);
+    const std::vector<uint32_t> words = {addi(5, 0, base), addi(5, 5, 4),
+                                         jalr(1, 5, 0), addi(7, 0, 1),
+                                         kEcallWord};
+    EXPECT_EQ(handlers_of(words)[1], (&op_addi_jalr<false>));
+    for (const bool trace : {false, true}) {
+      auto threaded = threaded_from_words(words, 256, trace);
+      ThreadedMachine machine(*threaded, 100);
+      RecordingHost host;
+      TraceObserver observer;
+      EXPECT_EQ(trace ? machine.run(host, observer) : machine.run(host),
+                StepResult::kTrap);
+      EXPECT_EQ(machine.trap(), Trap::kBadPc);
+      EXPECT_EQ(machine.pc(), 2 * kInstructionBytes);
+    }
+    EXPECT_EQ(expect_matches_canonical(words, 256, 100), Trap::kBadPc);
+    for (uint64_t gas = 0; gas <= 5; ++gas) {
+      SCOPED_TRACE(gas);
+      expect_matches_canonical(words, 256, gas);
+    }
+  }
 }
 
 #if HOGD_RV32_STACK_USAGE_ENABLED
