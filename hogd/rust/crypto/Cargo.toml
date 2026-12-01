@@ -18,4 +18,4 @@ crate-type = ["rlib"]
 # Optimization profiles are inherited from workspace
 
 [dev-dependencies]
-sha2 = "0.10"
+sha2 = "0.11"
