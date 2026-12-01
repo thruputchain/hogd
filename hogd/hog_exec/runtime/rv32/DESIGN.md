@@ -119,7 +119,9 @@ instruction, with the same gas, as per-instruction execution. Every member slot
 heads the run starting at it, so a branch into a run still runs fused.
 
 `sw` runs work the same way through `op_store_run`: up to 16 consecutive `sw`
-on one base register at consecutive words, stored in program order. A store
+on one base register at consecutive words, stored in program order. `sb` runs
+use the same handler with a width of one byte, at consecutive bytes; compilers
+emit these when they serialize a value byte by byte. A store
 writes no register, so any store may name the base as its value. Compilers emit
 these to save registers in prologues and to write multi-word values. A failing
 run executes its stores one at a time, so the stores before a fault land

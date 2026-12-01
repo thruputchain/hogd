@@ -1171,56 +1171,63 @@ op_load_run(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize, uint64_t gas)
   HOGD_THREAD_NEXT(c, ip + N);
 }
 
-// --- sw runs
+// --- sw and sb runs
 // ------------------------------------------------------------------
 //
-// N same-base sw at consecutive words behind one range check (DESIGN.md). A
-// run that fails the check executes its stores one at a time instead.
+// N same-base stores of Width bytes (sw: 4, sb: 1) at consecutive addresses
+// behind one range check (DESIGN.md). A run that fails the check executes its
+// stores one at a time instead.
 inline constexpr uint32_t kMaxStoreRun = 16;
 
+// The store op whose runs op_store_run<..., Width> executes.
+template<uint32_t Width>
+inline constexpr Op kStoreRunOp = Width == 4 ? Op::kSw : Op::kSb;
+
 // Debug check of what lowering guarantees for the N slots of a run at ip.
-template<uint32_t N, bool Descending>
+template<uint32_t N, bool Descending, uint32_t Width>
 inline void
 assert_store_run_slots([[maybe_unused]] const Slot *ip)
 {
 #ifndef NDEBUG
-  constexpr int32_t kStride = Descending ? -4 : 4;
+  constexpr int32_t kStride =
+      Descending ? -static_cast<int32_t>(Width) : static_cast<int32_t>(Width);
   for (uint32_t k = 0; k < N; ++k) {
     const Slot &member = ip[k];
-    assert(member.rs1 == ip->rs1 && "sw run: one base register");
+    assert(member.rs1 == ip->rs1 && "store run: one base register");
     assert(member.rb.imm16 ==
                ip->rb.imm16 + (kStride * static_cast<int32_t>(k)) &&
-           "sw run: consecutive words");
+           "store run: consecutive addresses");
     // No member is a break carrier, so the run needs no gas of its own.
     assert(member.gas_to_run ==
-               ip[k + 1].gas_to_run + gas_cost_for_op(Op::kSw) &&
-           "sw run: inside one charged chunk");
+               ip[k + 1].gas_to_run + gas_cost_for_op(kStoreRunOp<Width>) &&
+           "store run: inside one charged chunk");
   }
 #endif
 }
 
-template<bool Trace, uint32_t N, bool Descending>
+template<bool Trace, uint32_t N, bool Descending, uint32_t Width>
 HOGD_HANDLER_ALIGN StepResult
 op_store_run(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize,
              uint64_t gas)
 {
   static_assert(N >= 2 && N <= kMaxStoreRun);
-  assert(memsize >= N * 4);
-  assert_store_run_slots<N, Descending>(ip);
+  static_assert(Width == 4 || Width == 1);
+  assert(memsize >= N * Width);
+  assert_store_run_slots<N, Descending, Width>(ip);
   const uint32_t head = c.m->regs_[ip->rs1] + bits_from_i32(ip->rb.imm16);
-  const uint32_t lowest = Descending ? head - ((N - 1) * 4) : head;
-  // In bounds iff lowest + 4N <= memsize; see op_load_run.
-  if (lowest > memsize - (N * 4)) [[unlikely]] {
-    // The head as a plain sw, then its successor's own handler: exactly
+  const uint32_t lowest = Descending ? head - ((N - 1) * Width) : head;
+  // In bounds iff lowest + N * Width <= memsize; see op_load_run.
+  if (lowest > memsize - (N * Width)) [[unlikely]] {
+    // The head as a plain store, then its successor's own handler: exactly
     // per-instruction execution, including the stores done before a fault.
-    HOGD_MUSTTAIL return op_store<Trace, 4>(c, ip, mem, memsize, gas);
+    HOGD_MUSTTAIL return op_store<Trace, Width>(c, ip, mem, memsize, gas);
   }
   // Program order. A store writes no register, so the base and the stored
   // values stay as read.
-  uint8_t *words = mem + lowest;
+  uint8_t *bytes = mem + lowest;
   for (uint32_t k = 0; k < N; ++k) {
-    const uint32_t offset = 4 * (Descending ? N - 1 - k : k);
-    le_store<4>(words, offset, c.m->regs_[ip[k].rb.rs2]);
+    const uint32_t offset = Width * (Descending ? N - 1 - k : k);
+    le_store<Width>(bytes, offset, c.m->regs_[ip[k].rb.rs2]);
     if constexpr (Trace) {
       if (k + 1 < N) {
         HOGD_RETIRE_OP1(c, ip + k);
@@ -1852,55 +1859,75 @@ load_run_handler(uint32_t n, bool descending, bool trace)
 }
 
 // op_store_run handlers by run length, from 2.
-template<bool Trace, bool Descending, uint32_t... Ns>
+template<bool Trace, bool Descending, uint32_t Width, uint32_t... Ns>
 constexpr std::array<Handler, sizeof...(Ns)>
 make_store_run_handlers(std::integer_sequence<uint32_t, Ns...> /*lengths*/)
 {
-  return {&op_store_run<Trace, Ns + 2, Descending>...};
+  return {&op_store_run<Trace, Ns + 2, Descending, Width>...};
 }
 
-template<bool Trace, bool Descending>
+template<bool Trace, bool Descending, uint32_t Width>
 inline constexpr std::array<Handler, kMaxStoreRun - 1> kStoreRunHandlers =
-    make_store_run_handlers<Trace, Descending>(
+    make_store_run_handlers<Trace, Descending, Width>(
         std::make_integer_sequence<uint32_t, kMaxStoreRun - 1>{});
 
-// The op_store_run handler for a run of n (2..kMaxStoreRun) stores.
+// The op_store_run handler for a run of n (2..kMaxStoreRun) stores of Width.
+template<uint32_t Width>
 inline Handler
-store_run_handler(uint32_t n, bool descending, bool trace)
+store_run_handler_of(uint32_t n, bool descending, bool trace)
 {
   assert(n >= 2 && n <= kMaxStoreRun);
   const size_t i = n - 2;
   if (trace) {
-    return descending ? kStoreRunHandlers<true, true>[i]
-                      : kStoreRunHandlers<true, false>[i];
+    return descending ? kStoreRunHandlers<true, true, Width>[i]
+                      : kStoreRunHandlers<true, false, Width>[i];
   }
-  return descending ? kStoreRunHandlers<false, true>[i]
-                    : kStoreRunHandlers<false, false>[i];
+  return descending ? kStoreRunHandlers<false, true, Width>[i]
+                    : kStoreRunHandlers<false, false, Width>[i];
 }
 
-// The run-handler lookup for op (load_run_handler or store_run_handler), or
-// nullptr if op does not form runs.
-using RunHandlerLookup = Handler (*)(uint32_t n, bool descending, bool trace);
-inline RunHandlerLookup
-run_handler_lookup(Op op)
+// The op_store_run handler for a run of n sw.
+inline Handler
+store_run_handler(uint32_t n, bool descending, bool trace)
+{
+  return store_run_handler_of<4>(n, descending, trace);
+}
+
+// The op_store_run handler for a run of n sb.
+inline Handler
+byte_store_run_handler(uint32_t n, bool descending, bool trace)
+{
+  return store_run_handler_of<1>(n, descending, trace);
+}
+
+// How op forms runs: the run-handler lookup and the byte distance between
+// consecutive members (its width), or {nullptr, 0} if op does not form runs.
+struct RunKind {
+  Handler (*lookup)(uint32_t n, bool descending, bool trace) = nullptr;
+  int32_t stride = 0;
+};
+inline RunKind
+run_kind(Op op)
 {
   switch (op) {
   case Op::kLw:
-    return &load_run_handler;
+    return {.lookup = &load_run_handler, .stride = 4};
   case Op::kSw:
-    return &store_run_handler;
+    return {.lookup = &store_run_handler, .stride = 4};
+  case Op::kSb:
+    return {.lookup = &byte_store_run_handler, .stride = 1};
   default:
-    return nullptr;
+    return {};
   }
 }
 
-// lw- and sw-run state for create()'s backward pass, which calls lower() last
-// slot to first. A run only extends into the slot lowered just before, so a
-// slot that lower() did not see ends every run in front of it.
+// lw-, sw- and sb-run state for create()'s backward pass, which calls lower()
+// last slot to first. A run only extends into the slot lowered just before, so
+// a slot that lower() did not see ends every run in front of it.
 class MemoryRunLowering {
 public:
   MemoryRunLowering(uint32_t total_memory_size, bool trace)
-    : max_run_(std::min(kMaxLoadRun, total_memory_size / 4)), trace_(trace)
+    : memory_size_(total_memory_size), trace_(trace)
   {
     static_assert(kMaxLoadRun == kMaxStoreRun);
   }
@@ -1911,11 +1938,10 @@ public:
   // branch into a run still runs fused.
   Handler lower(size_t i, const Instr &d, bool joinable)
   {
-    const RunHandlerLookup lookup =
-        joinable ? run_handler_lookup(d.op) : nullptr;
+    const RunKind kind = joinable ? run_kind(d.op) : RunKind{};
     uint32_t ascending = 0;
     uint32_t descending = 0;
-    if (lookup != nullptr) {
+    if (kind.lookup != nullptr) {
       // A load into its own base can only end a run: the handler reads the
       // base once. Stores write no register (their rd field holds offset bits).
       const bool writes_base = d.op == Op::kLw && d.rd == d.rs1;
@@ -1923,19 +1949,27 @@ public:
       // the same base.
       const bool links = next_slot_ == i + 1 && next_.op == d.op &&
                          next_.rs1 == d.rs1 && !writes_base;
-      ascending = 1 + ((links && next_.imm == d.imm + 4) ? next_ascending_ : 0);
+      ascending =
+          1 +
+          ((links && next_.imm == d.imm + kind.stride) ? next_ascending_ : 0);
       descending =
-          1 + ((links && next_.imm == d.imm - 4) ? next_descending_ : 0);
+          1 +
+          ((links && next_.imm == d.imm - kind.stride) ? next_descending_ : 0);
     }
     next_slot_ = i;
     next_ = d;
     next_ascending_ = ascending;
     next_descending_ = descending;
 
+    if (kind.lookup == nullptr) {
+      return nullptr;
+    }
+    // At most 16 members, and no more than memory holds.
     const bool is_descending = descending > ascending;
     const uint32_t run =
-        std::min(is_descending ? descending : ascending, max_run_);
-    return run >= 2 ? lookup(run, is_descending, trace_) : nullptr;
+        std::min({is_descending ? descending : ascending, kMaxLoadRun,
+                  memory_size_ / static_cast<uint32_t>(kind.stride)});
+    return run >= 2 ? kind.lookup(run, is_descending, trace_) : nullptr;
   }
 
 private:
@@ -1945,7 +1979,7 @@ private:
   Instr next_ = {};
   uint32_t next_ascending_ = 0;
   uint32_t next_descending_ = 0;
-  uint32_t max_run_;
+  uint32_t memory_size_;
   bool trace_;
 };
 

@@ -290,6 +290,18 @@ generate_engine_only_program(uint64_t seed)
     code.push_back(test_program::store(12, 21, 4, 2));
     code.push_back(test_program::store(12, 22, 0, 2)); // descending sw run
   }
+  // sb runs over the same bytes: ascending of random length 2..5, a
+  // separator, then a descending pair.
+  {
+    const auto ascending = static_cast<int32_t>(2 + (rng() % 4));
+    for (int32_t k = 0; k < ascending; ++k) {
+      code.push_back(
+          test_program::store(12, static_cast<uint8_t>(23 + k), 1 + k, 0));
+    }
+    code.push_back(test_program::op(3, 1, 2, 0, 0x00)); // separator add
+    code.push_back(test_program::store(12, 24, 9, 0));
+    code.push_back(test_program::store(12, 25, 8, 0)); // descending sb run
+  }
 
   // auipc+jalr fused head path: target is the instruction after one skipped
   // slot. The jalr link register is nonzero to cover link visibility.
