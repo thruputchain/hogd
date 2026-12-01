@@ -1,0 +1,67 @@
+# cargo-deny and the release cooldown for every Rust workspace hogd builds.
+# Each workflow that builds Rust calls this and makes its build jobs wait for
+# it, so no dependency's build script or proc macro runs before both pass.
+name: Rust dependencies
+
+on:
+  workflow_call: {}
+
+permissions:
+  contents: read
+
+jobs:
+  dependency-policy:
+    name: dependency-policy (${{ matrix.workspace }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - workspace: hogd/rust
+          - workspace: built_contracts
+            # Its manifest uses cargo-features, so cargo must be nightly. Keep
+            # in sync with built_contracts/rust-toolchain.toml and audit.yml.
+            toolchain: nightly-2026-05-01
+            submodules: built_contracts/integration_test_contracts
+          - workspace: x23/tests/rust_check
+    permissions:
+      contents: read
+    uses: thruputchain/actions/.github/workflows/rust-dependency-policy.yml@94d08f0e235e636aa4df071cd27a80a1528f38ee
+    with:
+      working-directory: ${{ matrix.workspace }}
+      toolchain: ${{ matrix.toolchain || 'stable' }}
+      submodules: ${{ matrix.submodules || '' }}
+
+  # Policy in each workspace's .cargo/cooldown.toml.
+  cooldown:
+    runs-on: namespace-profile-hogd-linux-2604;overrides.cache-tag=hogd-cooldown
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: namespacelabs/nscloud-checkout-action@def520b6c21233362f09c9ceda4352c51cceca26 # v8.2.2
+        with:
+          persist-credentials: false
+          submodules: false
+
+      # built_contracts has workspace members in this submodule.
+      - name: Initialize submodules
+        run: git submodule update --init --depth 1 -- built_contracts/integration_test_contracts
+
+      - name: Configure Namespace Cache
+        uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1.7.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/.cargo/cooldown-check
+            ~/.cache/rustup
+
+      - name: Use Cached rustup Home
+        uses: ./.github/actions/cached-rustup-home
+
+      - uses: ./.github/actions/cooldown-check
+        with:
+          directories: |
+            hogd/rust
+            built_contracts
+            x23/tests/rust_check

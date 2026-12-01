@@ -77,21 +77,31 @@ credentials.
 
 ## Dependency and workflow checks
 
-Before any C++ CI build job runs, `cpp-namespace-optimized.yml` checks
-`hogd/rust` the way thruput-sdk-rs and thruput-protocol-rs check theirs:
+hogd builds three Rust workspaces with their own lockfiles: `hogd/rust`,
+`built_contracts` and `x23/tests/rust_check`. `rust-dependencies.yml` checks
+all three, and every workflow that builds Rust (the C++ CI, macOS, tidy,
+test_bindings, mldsa_diff, x23c_rust_check) calls it and waits for it before
+building anything:
 
-- `dependency-policy` runs cargo-deny against `hogd/rust/deny.toml`
+- `dependency-policy` runs cargo-deny against each workspace's `deny.toml`
   (advisories, licenses, sources, bans). `audit.yml` repeats the advisory
   check daily and files a tracking issue when it fails.
-- `cooldown` fails when `hogd/rust/Cargo.lock` takes a crate release younger
-  than the 8 days in `hogd/rust/.cargo/cooldown.toml`. To take a release
-  sooner (a security fix), add an `[[allow.exact]]` entry with a removal date
-  to `hogd/rust/.cargo/cooldown-allowlist.toml`. Reproduce locally with
+- `cooldown` fails when a lockfile takes a crate release younger than the 8
+  days in the workspace's `.cargo/cooldown.toml`. To take a release sooner (a
+  security fix), add an `[[allow.exact]]` entry with a removal date to its
+  `.cargo/cooldown-allowlist.toml`. First-party `thruput-*` crates are exempt,
+  as in thruput-sdk-rs; a new one the SDK starts depending on needs an
+  `[[allow.package]]` entry. Reproduce locally with
   `cargo install --locked --git https://github.com/NomicFoundation/cargo-cooldown-check --rev <rev in .github/actions/cooldown-check>`
-  and `cargo cooldown-check` in `hogd/rust`.
+  and `cargo cooldown-check` in the workspace.
+
+`built_contracts` needs its `integration_test_contracts` submodule and its
+nightly toolchain for either check.
 
 Dependabot proposes grouped weekly updates for `hogd/rust` and the Actions
-used here, after the same cooldown.
+used here, after the same cooldown. `built_contracts` and
+`x23/tests/rust_check` follow the SDK and x23c versions, so they are updated
+with those, not by Dependabot.
 
 `workflow-lint.yml` runs actionlint (with shellcheck), pyflakes and zizmor.
 Every external action is pinned to a commit SHA. Exceptions go in

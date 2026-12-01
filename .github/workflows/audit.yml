@@ -1,6 +1,7 @@
-# Catches advisories filed against hogd/rust/Cargo.lock since it last changed,
-# which the per-PR dependency-policy job in cpp-namespace-optimized.yml never
-# sees. A failure files (or comments on) a tracking issue.
+# Catches advisories filed against a Cargo.lock since it last changed, which
+# the per-PR checks in rust-dependencies.yml never see. Each workspace has its
+# own scan, so a failure files (or comments on) the tracking issue with that
+# workspace's reproduction command.
 name: Rust dependency audit
 
 on:
@@ -12,22 +13,65 @@ permissions:
   contents: read
 
 jobs:
-  scan:
-    name: Check advisories
+  scan-hogd-rust:
+    name: Check advisories (hogd/rust)
     permissions:
       contents: read
-    uses: thruputchain/actions/.github/workflows/rust-dependency-policy.yml@5bee66c0b1c67af61650916a946266b2b70a40eb
+    uses: thruputchain/actions/.github/workflows/rust-dependency-policy.yml@94d08f0e235e636aa4df071cd27a80a1528f38ee
     with:
       working-directory: hogd/rust
       checks: advisories
 
-  notify:
-    name: Report advisory
-    needs: scan
+  notify-hogd-rust:
+    name: Report advisory (hogd/rust)
+    needs: scan-hogd-rust
     if: failure()
     permissions:
       contents: read
       issues: write # files the advisory issue
-    uses: thruputchain/actions/.github/workflows/rust-advisory-issue.yml@5bee66c0b1c67af61650916a946266b2b70a40eb
+    uses: thruputchain/actions/.github/workflows/rust-advisory-issue.yml@94d08f0e235e636aa4df071cd27a80a1528f38ee
     with:
       working-directory: hogd/rust
+
+  scan-built-contracts:
+    name: Check advisories (built_contracts)
+    permissions:
+      contents: read
+    uses: thruputchain/actions/.github/workflows/rust-dependency-policy.yml@94d08f0e235e636aa4df071cd27a80a1528f38ee
+    with:
+      working-directory: built_contracts
+      checks: advisories
+      # As in rust-dependencies.yml.
+      toolchain: nightly-2026-05-01
+      submodules: built_contracts/integration_test_contracts
+
+  notify-built-contracts:
+    name: Report advisory (built_contracts)
+    needs: scan-built-contracts
+    if: failure()
+    permissions:
+      contents: read
+      issues: write # files the advisory issue
+    uses: thruputchain/actions/.github/workflows/rust-advisory-issue.yml@94d08f0e235e636aa4df071cd27a80a1528f38ee
+    with:
+      working-directory: built_contracts
+
+  scan-x23-rust-check:
+    name: Check advisories (x23/tests/rust_check)
+    permissions:
+      contents: read
+    uses: thruputchain/actions/.github/workflows/rust-dependency-policy.yml@94d08f0e235e636aa4df071cd27a80a1528f38ee
+    with:
+      working-directory: x23/tests/rust_check
+      checks: advisories
+
+  notify-x23-rust-check:
+    name: Report advisory (x23/tests/rust_check)
+    needs: scan-x23-rust-check
+    if: failure()
+    permissions:
+      contents: read
+      issues: write # files the advisory issue
+    uses: thruputchain/actions/.github/workflows/rust-advisory-issue.yml@94d08f0e235e636aa4df071cd27a80a1528f38ee
+    with:
+      working-directory: x23/tests/rust_check

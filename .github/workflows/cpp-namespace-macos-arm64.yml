@@ -19,8 +19,15 @@ env:
   HOGD_RV32_TARGET_DIR: ${{ github.workspace }}/target/rv32
 
 jobs:
+  # Checks every Rust workspace's dependencies before this workflow builds any.
+  rust-dependencies:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/rust-dependencies.yml
+
   # Clang Debug build + tests
   clang-debug:
+    needs: rust-dependencies
     runs-on: namespace-profile-hogd-arm64-macos
     permissions:
       contents: read
