@@ -1099,6 +1099,66 @@ op_load_store(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize,
   HOGD_THREAD_NEXT(c, ip + 2);
 }
 
+// --- lw runs
+// ------------------------------------------------------------------
+//
+// N same-base lw at consecutive words behind one range check (DESIGN.md). A
+// run that fails the check executes its loads one at a time instead.
+inline constexpr uint32_t kMaxLoadRun = 16;
+
+// Debug check of what lowering guarantees for the N slots of a run at ip.
+template<uint32_t N, bool Descending>
+inline void
+assert_load_run_slots([[maybe_unused]] const Slot *ip)
+{
+#ifndef NDEBUG
+  constexpr int32_t kStride = Descending ? -4 : 4;
+  for (uint32_t k = 0; k < N; ++k) {
+    const Slot &member = ip[k];
+    assert(member.rs1 == ip->rs1 && "lw run: one base register");
+    assert(member.imm == ip->imm + (kStride * static_cast<int32_t>(k)) &&
+           "lw run: consecutive words");
+    assert((k + 1 == N || member.rd != ip->rs1) &&
+           "lw run: only the last load may overwrite the base");
+    // No member is a break carrier, so the run needs no gas of its own.
+    assert(member.gas_to_run ==
+               ip[k + 1].gas_to_run + gas_cost_for_op(Op::kLw) &&
+           "lw run: inside one charged chunk");
+  }
+#endif
+}
+
+template<bool Trace, uint32_t N, bool Descending>
+StepResult
+op_load_run(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize, uint64_t gas)
+{
+  static_assert(N >= 2 && N <= kMaxLoadRun);
+  assert(memsize >= N * 4);
+  assert_load_run_slots<N, Descending>(ip);
+  const uint32_t head = c.m->regs_[ip->rs1] + bits_from_i32(ip->imm);
+  const uint32_t lowest = Descending ? head - ((N - 1) * 4) : head;
+  // In bounds iff lowest + 4N <= memsize. memsize >= 4N, so the limit does not
+  // wrap, and passing it means no address in the run wrapped either.
+  if (lowest > memsize - (N * 4)) [[unlikely]] {
+    // The head as a plain lw, then its successor's own handler: exactly
+    // per-instruction execution, including where and with what gas it traps.
+    HOGD_MUSTTAIL return op_load<Trace, 4, false>(c, ip, mem, memsize, gas);
+  }
+  // Program order. Only the last load may overwrite the base, so reading it
+  // once is exact.
+  const uint8_t *words = mem + lowest;
+  for (uint32_t k = 0; k < N; ++k) {
+    const uint32_t offset = 4 * (Descending ? N - 1 - k : k);
+    write_rd(c, ip[k].rd, le_load<4>(words, offset));
+    if constexpr (Trace) {
+      if (k + 1 < N) {
+        HOGD_RETIRE_OP1(c, ip + k);
+      }
+    }
+  }
+  HOGD_THREAD_NEXT(c, ip + N);
+}
+
 // alu ; conditional branch  (e.g. addi;bltu -- loop induction + bound check).
 // op2 is a barrier: it ends the run, entering the taken target or the
 // fall-through. create() only fuses when the branch target is in range, so
@@ -1693,6 +1753,82 @@ fuse_alu_branch(const FusionCtx &f, Slot &s)
   return true;
 }
 
+// op_load_run handlers by run length, from 2.
+template<bool Trace, bool Descending, uint32_t... Ns>
+constexpr std::array<Handler, sizeof...(Ns)>
+make_load_run_handlers(std::integer_sequence<uint32_t, Ns...> /*lengths*/)
+{
+  return {&op_load_run<Trace, Ns + 2, Descending>...};
+}
+
+template<bool Trace, bool Descending>
+inline constexpr std::array<Handler, kMaxLoadRun - 1> kLoadRunHandlers =
+    make_load_run_handlers<Trace, Descending>(
+        std::make_integer_sequence<uint32_t, kMaxLoadRun - 1>{});
+
+// The op_load_run handler for a run of n (2..kMaxLoadRun) loads.
+inline Handler
+load_run_handler(uint32_t n, bool descending, bool trace)
+{
+  assert(n >= 2 && n <= kMaxLoadRun);
+  const size_t i = n - 2;
+  if (trace) {
+    return descending ? kLoadRunHandlers<true, true>[i]
+                      : kLoadRunHandlers<true, false>[i];
+  }
+  return descending ? kLoadRunHandlers<false, true>[i]
+                    : kLoadRunHandlers<false, false>[i];
+}
+
+// lw-run state for create()'s backward pass, which calls lower() last slot to
+// first. A run only extends into the slot lowered just before, so a slot that
+// lower() did not see ends every run in front of it.
+class LoadRunLowering {
+public:
+  LoadRunLowering(uint32_t total_memory_size, bool trace)
+    : max_run_(std::min(kMaxLoadRun, total_memory_size / 4)), trace_(trace)
+  {}
+
+  // The op_load_run handler for the run starting at slot i (instruction d),
+  // or nullptr. `joinable` is false for a break carrier, which must charge
+  // the next chunk itself. Every slot heads the longest run starting at it,
+  // so a branch into a run still runs fused.
+  Handler lower(size_t i, const Instr &d, bool joinable)
+  {
+    uint32_t ascending = 0;
+    uint32_t descending = 0;
+    if (joinable && d.op == Op::kLw) {
+      // d continues into the next slot: lowered just before, same base,
+      // which d does not overwrite (the handler reads it once; the last load
+      // may overwrite it).
+      const bool links = next_slot_ == i + 1 && d.rd != d.rs1 &&
+                         next_.op == Op::kLw && next_.rs1 == d.rs1;
+      ascending = 1 + ((links && next_.imm == d.imm + 4) ? next_ascending_ : 0);
+      descending =
+          1 + ((links && next_.imm == d.imm - 4) ? next_descending_ : 0);
+    }
+    next_slot_ = i;
+    next_ = d;
+    next_ascending_ = ascending;
+    next_descending_ = descending;
+
+    const bool is_descending = descending > ascending;
+    const uint32_t run =
+        std::min(is_descending ? descending : ascending, max_run_);
+    return run >= 2 ? load_run_handler(run, is_descending, trace_) : nullptr;
+  }
+
+private:
+  // The slot lowered last, its instruction, and the lengths of the ascending
+  // and descending chains starting there (0 if it cannot be part of one).
+  size_t next_slot_ = std::numeric_limits<size_t>::max();
+  Instr next_ = {};
+  uint32_t next_ascending_ = 0;
+  uint32_t next_descending_ = 0;
+  uint32_t max_run_;
+  bool trace_;
+};
+
 // Rules are tried in order, first match wins. The head ops are disjoint per
 // rule (lui / auipc / lw / ...), or the rules differ on the tail, so the order
 // needs no priority tuning.
@@ -1743,6 +1879,7 @@ ThreadedMachinePreInstantiation::create(std::span<const uint8_t> code,
   Instr next_op = {};
   bool next_fused = false;
   bool next_is_break = false;
+  LoadRunLowering load_runs(total_memory_size, trace);
 
   for (size_t i = n; i-- > 0;) {
     const auto instruction = program->instruction_at(i);
@@ -1826,13 +1963,25 @@ ThreadedMachinePreInstantiation::create(std::span<const uint8_t> code,
       }
     }
 
-    // Fuse disjoint adjacent pairs. The tail retains its standalone handler
-    // and suffix gas so branches can still enter it. Calibration disables
-    // fusion when measuring individual opcode costs.
+    // The rest of the loop only fuses. Calibration disables fusion when
+    // measuring individual opcode costs.
+    if (!fuse) {
+      continue;
+    }
+
+    // lw runs (op_load_run) take precedence over pairs.
     bool fused_here = false;
+    if (const Handler run = load_runs.lower(i, d, !is_break_here)) {
+      slot.handler = run;
+      fused_here = true;
+    }
+
+    // Fuse disjoint adjacent pairs. The tail retains its standalone handler
+    // and suffix gas so branches can still enter it.
     // A fused handler skips the intervening dispatch, so neither member may
     // be a break carrier: that would skip charging the next chunk.
-    if (fuse && i + 1 < n && !next_fused && !is_break_here && !next_is_break) {
+    if (!fused_here && i + 1 < n && !next_fused && !is_break_here &&
+        !next_is_break) {
       const FusionCtx fctx{.head = d,
                            .tail = next_op,
                            .head_pc =
