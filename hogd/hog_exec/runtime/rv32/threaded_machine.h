@@ -1866,6 +1866,22 @@ store_run_handler(uint32_t n, bool descending, bool trace)
                     : kStoreRunHandlers<false, false>[i];
 }
 
+// The run-handler lookup for op (load_run_handler or store_run_handler), or
+// nullptr if op does not form runs.
+using RunHandlerLookup = Handler (*)(uint32_t n, bool descending, bool trace);
+inline RunHandlerLookup
+run_handler_lookup(Op op)
+{
+  switch (op) {
+  case Op::kLw:
+    return &load_run_handler;
+  case Op::kSw:
+    return &store_run_handler;
+  default:
+    return nullptr;
+  }
+}
+
 // lw- and sw-run state for create()'s backward pass, which calls lower() last
 // slot to first. A run only extends into the slot lowered just before, so a
 // slot that lower() did not see ends every run in front of it.
@@ -1877,21 +1893,24 @@ public:
     static_assert(kMaxLoadRun == kMaxStoreRun);
   }
 
-  // The op_load_run or op_store_run handler for the run starting at slot i
-  // (instruction d), or nullptr. `joinable` is false for a break carrier,
-  // which must charge the next chunk itself. Every slot heads the longest
-  // run starting at it, so a branch into a run still runs fused.
+  // The run handler for the run starting at slot i (instruction d), or
+  // nullptr. `joinable` is false for a break carrier, which must charge the
+  // next chunk itself. Every slot heads the longest run starting at it, so a
+  // branch into a run still runs fused.
   Handler lower(size_t i, const Instr &d, bool joinable)
   {
-    const bool is_load = d.op == Op::kLw;
+    const RunHandlerLookup lookup =
+        joinable ? run_handler_lookup(d.op) : nullptr;
     uint32_t ascending = 0;
     uint32_t descending = 0;
-    if (joinable && (is_load || d.op == Op::kSw)) {
+    if (lookup != nullptr) {
+      // A load into its own base can only end a run: the handler reads the
+      // base once. Stores write no register (their rd field holds offset bits).
+      const bool writes_base = d.op == Op::kLw && d.rd == d.rs1;
       // d continues into the next slot: lowered just before, the same op on
-      // the same base. A load must not overwrite that base (the handler reads
-      // it once; the last load may overwrite it). A store writes no register.
+      // the same base.
       const bool links = next_slot_ == i + 1 && next_.op == d.op &&
-                         next_.rs1 == d.rs1 && (!is_load || d.rd != d.rs1);
+                         next_.rs1 == d.rs1 && !writes_base;
       ascending = 1 + ((links && next_.imm == d.imm + 4) ? next_ascending_ : 0);
       descending =
           1 + ((links && next_.imm == d.imm - 4) ? next_descending_ : 0);
@@ -1904,11 +1923,7 @@ public:
     const bool is_descending = descending > ascending;
     const uint32_t run =
         std::min(is_descending ? descending : ascending, max_run_);
-    if (run < 2) {
-      return nullptr;
-    }
-    return is_load ? load_run_handler(run, is_descending, trace_)
-                   : store_run_handler(run, is_descending, trace_);
+    return run >= 2 ? lookup(run, is_descending, trace_) : nullptr;
   }
 
 private:
