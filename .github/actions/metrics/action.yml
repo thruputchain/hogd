@@ -8,21 +8,33 @@ inputs:
 runs:
   using: "composite"
   steps:
-    - name: set port env vars
+    # Inputs and ports reach the scripts through env, not ${{ }} expansion,
+    # so their values are never parsed as shell.
+    - name: look up control server port
+      id: ports
+      env:
+        BUILD_DIR: ${{ inputs.build-dir }}
       run: |
-        echo "CI_CONTROL_PORT=$(./${{ inputs.build-dir }}/hogd/utils/get_port kCIControlServerPort)" >> $GITHUB_ENV
+        echo "control=$("./$BUILD_DIR/hogd/utils/get_port" kCIControlServerPort)" >> "$GITHUB_OUTPUT"
       shell: bash
     - name: make sure bench servers are running
+      env:
+        CI_CONTROL_PORT: ${{ steps.ports.outputs.control }}
       run: |
-        ./scripts/wait-port.sh hog11 ${{ env.CI_CONTROL_PORT }}
+        ./scripts/wait-port.sh hog11 "$CI_CONTROL_PORT"
       shell: bash
     - name: clone metrics history # This is idempotent
       run: ./scripts/clone_metrics_history.sh
       shell: bash
     - name: run metrics
-      run: ./scripts/metrics.sh ${{ inputs.build-dir }}
+      env:
+        BUILD_DIR: ${{ inputs.build-dir }}
+      run: ./scripts/metrics.sh "$BUILD_DIR"
       shell: bash
     - name: stop any running processes
+      env:
+        BUILD_DIR: ${{ inputs.build-dir }}
+        CI_CONTROL_PORT: ${{ steps.ports.outputs.control }}
       run: |
-        ./${{ inputs.build-dir }}/hogd/hog_exec/bench/control_cli hog11 ${{ env.CI_CONTROL_PORT }} stop
+        "./$BUILD_DIR/hogd/hog_exec/bench/control_cli" hog11 "$CI_CONTROL_PORT" stop
       shell: bash
