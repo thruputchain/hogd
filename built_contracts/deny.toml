@@ -1,0 +1,34 @@
+# cargo-deny policy for built_contracts: https://embarkstudios.github.io/cargo-deny/
+# Every exception gets a comment naming the dependency that needs it and why.
+
+[graph]
+all-features = true
+
+[advisories]
+ignore = []
+unsound = "all"
+unmaintained = "all"
+
+[licenses]
+# Workspace crates are publish = false and carry no license field.
+private = { ignore = true }
+allow = [
+    "Apache-2.0",
+    "MIT",
+    # encoding_rs is (Apache-2.0 OR MIT) AND BSD-3-Clause
+    "BSD-3-Clause",
+    # unicode-ident is (MIT OR Apache-2.0) AND Unicode-3.0
+    "Unicode-3.0",
+]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = [
+    "https://github.com/rust-lang/crates.io-index",
+]
