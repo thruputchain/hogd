@@ -1259,7 +1259,7 @@ op_alu_branch(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize,
 // an in-range target, so br->rb.imm16 is the resolved slot delta.
 template<bool Trace, uint32_t Width, bool SignExtend,
          bool (*Cmp)(uint32_t, uint32_t)>
-StepResult
+HOGD_HANDLER_ALIGN StepResult
 op_load_branch(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize,
                uint64_t gas)
 {
@@ -1283,7 +1283,7 @@ op_load_branch(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize,
 // jalr reads its base after the addi and checks its target as op_jalr does,
 // trapping at its own pc.
 template<bool Trace>
-StepResult
+HOGD_HANDLER_ALIGN StepResult
 op_addi_jalr(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize,
              uint64_t gas)
 {
