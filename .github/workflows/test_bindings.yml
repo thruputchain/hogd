@@ -97,7 +97,7 @@ jobs:
         run: CARGO_NET_GIT_FETCH_WITH_CLI=true ./scripts/fetch.sh
 
       - name: Check Rust bindgen bindings compile
-        run: cargo check --manifest-path hogd/rust/Cargo.toml -p test_ffi_bindings
+        run: cargo check --locked --manifest-path hogd/rust/Cargo.toml -p test_ffi_bindings
 
       - name: Configure Environment
         run: |

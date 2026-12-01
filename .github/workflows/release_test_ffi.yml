@@ -19,6 +19,10 @@ on:
 env:
   RUSTC_WRAPPER: ""
   CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+  # Generates the released bindings.rs. --locked installs it with its
+  # published Cargo.lock, so the release doesn't take whatever dependency
+  # versions resolve that day. Keep in sync with scripts/macos-setup.sh.
+  BINDGEN_CLI_VERSION: "0.73.2"
   
 jobs:
   build-linux-x86_64:
@@ -70,7 +74,7 @@ jobs:
 
       - name: Generate Rust Bindings
         run: |
-          cargo install bindgen-cli
+          cargo install --locked --version "$BINDGEN_CLI_VERSION" bindgen-cli
           mkdir -p release_artifacts
           hogd/test_ffi/run_bindgen.sh release_artifacts/bindings.rs
           echo "Generated bindings.rs:"
@@ -148,7 +152,7 @@ jobs:
 
       - name: Generate Rust Bindings
         run: |
-          cargo install bindgen-cli
+          cargo install --locked --version "$BINDGEN_CLI_VERSION" bindgen-cli
           mkdir -p release_artifacts
           hogd/test_ffi/run_bindgen.sh release_artifacts/bindings.rs
           echo "Generated bindings.rs:"
@@ -232,7 +236,7 @@ jobs:
 
       - name: Generate Rust Bindings
         run: |
-          cargo install bindgen-cli
+          cargo install --locked --version "$BINDGEN_CLI_VERSION" bindgen-cli
           mkdir -p release_artifacts
           hogd/test_ffi/run_bindgen.sh release_artifacts/bindings.rs
           echo "Generated bindings.rs:"
