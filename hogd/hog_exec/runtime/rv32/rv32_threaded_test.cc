@@ -9,6 +9,7 @@
 #include <set>
 #include <span>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -135,6 +136,7 @@ struct ThreadedMachinePreInstantiationTestPeer {
   handlers(const ThreadedMachinePreInstantiation &program)
   {
     std::vector<Handler> out;
+    out.reserve(program.exec_.size());
     for (const Slot &slot : program.exec_) {
       out.push_back(slot.handler);
     }
@@ -347,9 +349,14 @@ TEST(Rv32Threaded, everyHandlerIsAligned)
     programs.push_back(test_corpus::generate_memory_program(seed, 96));
     programs.push_back(test_corpus::generate_engine_only_program(seed));
   }
-  // Out-of-range jal and branch targets install the bad-target handlers.
+  // Out-of-range jal and branch targets install the bad-target handlers;
+  // fence and ebreak install op_fence and trap_at<kBreakpoint>, which no
+  // corpus program contains.
+  constexpr uint32_t kFence = 0x0ff0000fU;  // fence iorw, iorw
+  constexpr uint32_t kEbreak = 0x00100073U; // ebreak
   programs.push_back({test_program::j_type(0, 4096),
-                      test_program::b_type(0, 0, 0, 4096), 0x00000073U});
+                      test_program::b_type(0, 0, 0, 4096), kFence, kEbreak,
+                      0x00000073U});
 
   std::set<uintptr_t> checked;
   for (const std::vector<uint32_t> &words : programs) {
@@ -374,15 +381,23 @@ TEST(Rv32Threaded, everyHandlerIsAligned)
   }
   EXPECT_GT(checked.size(), 100U);
 
-  // Tail-call targets that no slot holds.
-  EXPECT_TRUE(handler_aligned(&enter_run<false>));
-  EXPECT_TRUE(handler_aligned(&enter_run<true>));
-  EXPECT_TRUE(handler_aligned(&enter_run_deficit<false>));
-  EXPECT_TRUE(handler_aligned(&enter_run_deficit<true>));
-  EXPECT_TRUE(handler_aligned(&trap_bad_memory<false>));
-  EXPECT_TRUE(handler_aligned(&trap_bad_memory<true>));
-  EXPECT_TRUE(handler_aligned(&trap_at<false, Trap::kOutOfGas>));
-  EXPECT_TRUE(handler_aligned(&trap_at<true, Trap::kOutOfGas>));
+  // Tail-call targets: lowering never installs most of these in a slot, so
+  // check every instantiation the interpreter tail-calls.
+  const auto expect_tail_targets_aligned = [](auto trace) {
+    constexpr bool kTrace = decltype(trace)::value;
+    EXPECT_TRUE(handler_aligned(&enter_run<kTrace>)) << kTrace;
+    EXPECT_TRUE(handler_aligned(&enter_run_deficit<kTrace>)) << kTrace;
+    EXPECT_TRUE(handler_aligned(&trap_bad_memory<kTrace, false>)) << kTrace;
+    EXPECT_TRUE(handler_aligned(&trap_bad_memory<kTrace, true>)) << kTrace;
+    EXPECT_TRUE(handler_aligned(&trap_at<kTrace, Trap::kInvalidInstruction>))
+        << kTrace;
+    EXPECT_TRUE(handler_aligned(&trap_at<kTrace, Trap::kBadPc>)) << kTrace;
+    EXPECT_TRUE(handler_aligned(&trap_at<kTrace, Trap::kBadMemory>)) << kTrace;
+    EXPECT_TRUE(handler_aligned(&trap_at<kTrace, Trap::kBreakpoint>)) << kTrace;
+    EXPECT_TRUE(handler_aligned(&trap_at<kTrace, Trap::kOutOfGas>)) << kTrace;
+  };
+  expect_tail_targets_aligned(std::false_type{});
+  expect_tail_targets_aligned(std::true_type{});
 }
 
 TEST(Rv32Threaded, breakVariantHandlersAreDistinctAndSelectable)
