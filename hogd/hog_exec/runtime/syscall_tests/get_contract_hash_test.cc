@@ -54,10 +54,21 @@ public:
 
 namespace {
 
-// What one GetContractHash call reports.
+// What the caller's output holds before the call, so a test sees whether the
+// syscall wrote it.
+constexpr SHA256Hash kGarbageHash = []() {
+  SHA256Hash out{};
+  for (auto &byte : out) {
+    byte = 0xAB;
+  }
+  return out;
+}();
+
+// What one GetContractHash call reports: its error code, and what its output
+// holds afterwards.
 struct HashLookup {
+  SyscallErrorCode error = SyscallErrorCode::kSyscallErrorCodeNone;
   SHA256Hash contract_hash{};
-  bool deployed = false;
 
   bool operator==(HashLookup const &) const = default;
 };
@@ -65,43 +76,37 @@ struct HashLookup {
 void
 PrintTo(HashLookup const &lookup, std::ostream *os)
 {
-  *os << "{deployed=" << lookup.deployed
+  *os << "{error=" << std::to_underlying(lookup.error)
       << ", contract_hash[0]=" << static_cast<int>(lookup.contract_hash[0])
       << "}";
 }
 
-constexpr HashLookup kNothingDeployed{};
-
-// Fills an output with a value the syscall must overwrite, so a test sees
-// that a miss writes zeros rather than leaving the caller's bytes.
-SHA256Hash
-garbage_hash()
+HashLookup
+found(SHA256Hash const &contract_hash)
 {
-  SHA256Hash out{};
-  out.fill(0xAB);
-  return out;
+  return HashLookup{.contract_hash = contract_hash};
 }
 
+// The syscall fails and leaves the output as the caller had it.
+constexpr HashLookup kNothingDeployed{
+    .error = SyscallErrorCode::kSyscallErrorCodeContractNotDeployed,
+    .contract_hash = kGarbageHash};
+
 // Calls GetContractHash from a native contract body. nullopt, after recording
-// a failure, if the syscall did not succeed.
+// a failure, on a host error.
 x23::Async<std::optional<HashLookup>>
 get_contract_hash(NativeSyscallContext &ctx, ContractAddress const *address)
 {
-  HashLookup out{.contract_hash = garbage_hash(), .deployed = true};
+  HashLookup out{.contract_hash = kGarbageHash};
   auto status =
       co_await ctx.syscall<SyscallNo::kGetContractHash>(address,
-                                                        out.contract_hash,
-                                                        out.deployed);
+                                                        out.contract_hash);
   if (!status.has_value()) {
     ADD_FAILURE() << "GetContractHash host error: "
                   << status.error().error_code().message();
     co_return std::nullopt;
   }
-  if (*status != SyscallErrorCode::kSyscallErrorCodeNone) {
-    ADD_FAILURE() << "GetContractHash syscall error "
-                  << std::to_underlying(*status);
-    co_return std::nullopt;
-  }
+  out.error = *status;
   co_return out;
 }
 
@@ -110,13 +115,12 @@ HashLookup
 get_contract_hash_direct(SystemCallHandler &handler,
                          ContractAddress const *address)
 {
-  HashLookup out{.contract_hash = garbage_hash(), .deployed = true};
+  HashLookup out{.contract_hash = kGarbageHash};
   auto [status, gas] =
-      syscall_GetContractHash_inner(handler, address, out.contract_hash,
-                                    out.deployed)();
+      syscall_GetContractHash_inner(handler, address, out.contract_hash)();
   EXPECT_TRUE(status.has_value());
   if (status.has_value()) {
-    EXPECT_EQ(*status, SyscallErrorCode::kSyscallErrorCodeNone);
+    out.error = *status;
   }
   return out;
 }
@@ -181,9 +185,9 @@ make_tx(ContractAddress const &address, Runtime::MethodID method,
 
 // NOLINTBEGIN(bugprone-unchecked-optional-access)
 
-// With an address, the syscall reports the deployment there, or that nothing
-// is deployed. Without one, it reports the code the current frame runs, which
-// for an ordinary deployment is what its own address reports.
+// With an address, the syscall reports the deployment there, or fails when
+// nothing is deployed. Without one, it reports the code the current frame runs,
+// which for an ordinary deployment is what its own address reports.
 TEST_F(GetContractHashTest, ReportsSnapshotDeploymentsAndRunningCode)
 {
   auto prober_addr = make_contract_address(1);
@@ -191,10 +195,8 @@ TEST_F(GetContractHashTest, ReportsSnapshotDeploymentsAndRunningCode)
   auto empty_addr = make_contract_address(9);
   auto prober_contract = make_native_contract(0);
   auto other_contract = make_native_contract(1);
-  const HashLookup prober{.contract_hash = sha256(*prober_contract),
-                          .deployed = true};
-  const HashLookup other{.contract_hash = sha256(*other_contract),
-                         .deployed = true};
+  const HashLookup prober = found(sha256(*prober_contract));
+  const HashLookup other = found(sha256(*other_contract));
   ASSERT_NE(prober.contract_hash, other.contract_hash);
 
   std::unordered_map<Runtime::MethodID, NativeContract::function_t> fns;
@@ -236,8 +238,7 @@ TEST_F(GetContractHashTest, SeesDeploymentLikeAStorageWrite)
   auto deployer_addr = make_contract_address(1);
   auto deployer_contract = make_native_contract(0);
   auto rv32 = make_rv32_contract();
-  const HashLookup deployed_lookup{.contract_hash = sha256(rv32),
-                                   .deployed = true};
+  const HashLookup deployed_lookup = found(sha256(rv32));
   auto deployed_addr = SystemCallHandler::static_get_deploy_address(
       deployer_addr, kDeployNonce, deployed_lookup.contract_hash);
 
@@ -349,7 +350,7 @@ TEST_F(GetContractHashTest, DiscardsDeploymentOfRevertedFrame)
         EXPECT_TRUE(deploy.has_value() &&
                     *deploy == SyscallErrorCode::kSyscallErrorCodeNone);
         EXPECT_EQ(co_await get_contract_hash(ctx, &deployed_addr),
-                  (HashLookup{.contract_hash = rv32_hash, .deployed = true}));
+                  found(rv32_hash));
         ctx.handler().set_return_buffer(ReturnBuffer{}, true, {});
         co_return InvokeStatus<void>{};
       });
@@ -388,9 +389,8 @@ TEST_F(GetContractHashTest, OmittedAddressReportsTheFrameRecordedHash)
   auto deployed_contract = make_native_contract(0);
   write_contract(deployed_contract);
   write_deployment(addr, deployed_contract);
-  const HashLookup deployed{.contract_hash = sha256(*deployed_contract),
-                            .deployed = true};
-  HashLookup running{.contract_hash = {}, .deployed = true};
+  const HashLookup deployed = found(sha256(*deployed_contract));
+  HashLookup running = found({});
   running.contract_hash.fill(0x5C);
   ASSERT_NE(running, deployed);
 
@@ -414,7 +414,7 @@ TEST_F(GetContractHashTest, OmittedAddressReportsTheFrameRecordedHash)
 }
 
 // A frame a test opens with no code behind it reports its address's
-// deployment, or nothing.
+// deployment, or fails as if given an address with nothing deployed.
 TEST_F(GetContractHashTest, FrameWithoutCodeReportsItsDeployment)
 {
   auto deployed_addr = make_contract_address(1);
@@ -422,8 +422,7 @@ TEST_F(GetContractHashTest, FrameWithoutCodeReportsItsDeployment)
   auto deployed_contract = make_native_contract(0);
   write_contract(deployed_contract);
   write_deployment(deployed_addr, deployed_contract);
-  const HashLookup deployed{.contract_hash = sha256(*deployed_contract),
-                            .deployed = true};
+  const HashLookup deployed = found(sha256(*deployed_contract));
 
   NativeContext context(
       std::unordered_map<int32_t, std::unique_ptr<NativeContract>>{});

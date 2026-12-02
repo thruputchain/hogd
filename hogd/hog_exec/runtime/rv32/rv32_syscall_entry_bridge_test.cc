@@ -957,13 +957,12 @@ TEST_F(Rv32SyscallEntryBridgeTest, MachineRunCompletesRealReturnSyscall)
   EXPECT_EQ(machine.halt_code(), 0U);
 }
 
-// GetContractHash writes the 32-byte hash and a one-byte bool, all zeros and
-// false when nothing is deployed, and charges only the crossing. UINT32_MAX in
-// the address slot omits the address, asking for the code the frame runs.
-TEST_F(Rv32SyscallEntryBridgeTest, GetContractHashWritesHashAndDeployedFlag)
+// GetContractHash writes the 32-byte hash, or fails with
+// ContractNotDeployed and leaves the output untouched when nothing is
+// deployed, and charges only the crossing either way. UINT32_MAX in the
+// address slot omits the address, asking for the code the frame runs.
+TEST_F(Rv32SyscallEntryBridgeTest, GetContractHashWritesHashOrFails)
 {
-  constexpr uint32_t kHashOutput = kOutputAddress;
-  constexpr uint32_t kDeployedOutput = kOutputAddress + sizeof(SHA256Hash);
   constexpr uint32_t kOmitted = std::numeric_limits<uint32_t>::max();
 
   const ContractAddress deployed_addr = make_contract_address(1);
@@ -978,22 +977,23 @@ TEST_F(Rv32SyscallEntryBridgeTest, GetContractHashWritesHashAndDeployedFlag)
   struct Case {
     const char *name;
     std::optional<ContractAddress> address;
-    SHA256Hash hash;
-    bool deployed;
+    SyscallErrorCode error;
+    // What the output holds afterwards; nullopt if left untouched.
+    std::optional<SHA256Hash> hash;
   };
   const std::array<Case, 3> cases = {{
       {.name = "deployed address",
        .address = deployed_addr,
-       .hash = deployed_hash,
-       .deployed = true},
+       .error = SyscallErrorCode::kSyscallErrorCodeNone,
+       .hash = deployed_hash},
       {.name = "empty address",
        .address = empty_addr,
-       .hash = SHA256Hash{},
-       .deployed = false},
+       .error = SyscallErrorCode::kSyscallErrorCodeContractNotDeployed,
+       .hash = std::nullopt},
       {.name = "omitted address",
        .address = std::nullopt,
-       .hash = running_hash,
-       .deployed = true},
+       .error = SyscallErrorCode::kSyscallErrorCodeNone,
+       .hash = running_hash},
   }};
   for (const Case &c : cases) {
     SCOPED_TRACE(c.name);
@@ -1002,8 +1002,9 @@ TEST_F(Rv32SyscallEntryBridgeTest, GetContractHashWritesHashAndDeployedFlag)
       std::ranges::copy(*c.address, memory.begin() + kInputAddress);
     }
     auto expected = memory;
-    std::ranges::copy(c.hash, expected.begin() + kHashOutput);
-    expected[kDeployedOutput] = c.deployed ? 1 : 0;
+    if (c.hash) {
+      std::ranges::copy(*c.hash, expected.begin() + kOutputAddress);
+    }
 
     auto handler = make_handler();
     auto stashed_trace = handler.start_frame(
@@ -1016,19 +1017,17 @@ TEST_F(Rv32SyscallEntryBridgeTest, GetContractHashWritesHashAndDeployedFlag)
         std::to_underlying(InvokeFlag::None), ValidatedAuthTokens{},
         running_hash);
     ASSERT_TRUE(stashed_trace.has_value());
-    const std::array<uint32_t, 4> words = {
+    const std::array<uint32_t, 3> words = {
         static_cast<uint32_t>(SyscallNo::kGetContractHash),
         c.address ? kInputAddress : kOmitted,
-        kHashOutput,
-        kDeployedOutput,
+        kOutputAddress,
     };
     const auto result =
         call_bridge(memory, handler, kPlentyOfGas, make_ecall_args(words));
     finish_frame(handler, std::move(stashed_trace).value());
 
     ASSERT_EQ(result.status, rv32::HostStatus::kContinue);
-    EXPECT_EQ(result.continue_value(),
-              static_cast<uint32_t>(SyscallErrorCode::kSyscallErrorCodeNone));
+    EXPECT_EQ(result.continue_value(), static_cast<uint32_t>(c.error));
     EXPECT_EQ(result.gas_consumed, kSyscallBaseCost);
     EXPECT_EQ(memory, expected);
   }

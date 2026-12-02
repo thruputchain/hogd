@@ -71,8 +71,7 @@ syscall_DeployContract_inner(SystemCallHandler &syscall_handler,
 MaybeAsyncSyscallInnerResult
 syscall_GetContractHash_inner(SystemCallHandler &syscall_handler,
                               const ContractAddress *optional_input_address,
-                              SHA256Hash &output_contract_hash,
-                              bool &output_deployed)
+                              SHA256Hash &output_contract_hash)
 {
   // With an address, what an Invoke of it would run. Without one, what the
   // current frame runs, which differs only in a root frame running the
@@ -85,18 +84,18 @@ syscall_GetContractHash_inner(SystemCallHandler &syscall_handler,
     co_return SyscallInnerResult{status.error().to_host_fn_error(),
                                  WrappedGasAmount{0}};
   }
-  // All zeros when nothing is deployed. A native caller's output is its own
-  // variable, not one staged at zero, so write it either way.
-  output_contract_hash = status->value_or(SHA256Hash{});
-  output_deployed = status->has_value();
+  if (!status->has_value()) {
+    co_return SyscallInnerResult{
+        SyscallErrorCode::kSyscallErrorCodeContractNotDeployed,
+        WrappedGasAmount{0}};
+  }
+  output_contract_hash = **status;
 
   if (auto *trace_data =
           syscall_handler
               .get_syscall_trace_data<SyscallNo::kGetContractHash>()) {
-    trace_data->outputs.emplace(SyscallGetContractHashOutputs());
-    if (output_deployed) {
-      trace_data->outputs->contract_hash = output_contract_hash;
-    }
+    trace_data->outputs.emplace(
+        SyscallGetContractHashOutputs{.contract_hash = output_contract_hash});
   }
   co_return SyscallInnerResult{SyscallErrorCode::kSyscallErrorCodeNone,
                                WrappedGasAmount{0}};

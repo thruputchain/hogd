@@ -1340,7 +1340,7 @@ TEST_F(SyscallOutputTraceTest, DeployAddressTracesAreExact)
 }
 
 // GetContractHash records the address it was given, if any, and the hash it
-// reported, absent when nothing is deployed there.
+// reported. A miss records no outputs, only its error.
 TEST_F(SyscallOutputTraceTest, GetContractHashTracesAreExact)
 {
   static constexpr ContractAddress kEmptyAddr = make_contract_address(9);
@@ -1349,20 +1349,19 @@ TEST_F(SyscallOutputTraceTest, GetContractHashTracesAreExact)
   auto context = make_single_contract_context(
       [own_hash](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
         SHA256Hash hash{};
-        bool deployed = true;
         auto miss =
-            co_await ctx.syscall<SyscallNo::kGetContractHash>(&kEmptyAddr, hash,
-                                                              deployed);
+            co_await ctx.syscall<SyscallNo::kGetContractHash>(&kEmptyAddr,
+                                                              hash);
         if (!miss.has_value() ||
-            miss.value() != SyscallErrorCode::kSyscallErrorCodeNone ||
-            deployed) {
+            miss.value() !=
+                SyscallErrorCode::kSyscallErrorCodeContractNotDeployed) {
           co_return InvokeError{InvokeErrorCode::Deterministic};
         }
         auto own = co_await ctx.syscall<SyscallNo::kGetContractHash>(
-            static_cast<const ContractAddress *>(nullptr), hash, deployed);
+            static_cast<const ContractAddress *>(nullptr), hash);
         if (!own.has_value() ||
             own.value() != SyscallErrorCode::kSyscallErrorCodeNone ||
-            !deployed || hash != own_hash) {
+            hash != own_hash) {
           co_return InvokeError{InvokeErrorCode::Deterministic};
         }
         co_return InvokeStatus<void>{};
@@ -1375,17 +1374,16 @@ TEST_F(SyscallOutputTraceTest, GetContractHashTracesAreExact)
   GasCursor gas{kGasLimit};
   SyscallTraceVec expected;
   {
-    // A miss records outputs with contract_hash omitted, not zeroed.
     SyscallTraceBody body(SyscallNo::kGetContractHash);
     body.get_contract_hash().inputs.address = kEmptyAddr;
-    body.get_contract_hash().outputs = SyscallGetContractHashOutputs{};
-    expected.push_back(step_entry(gas, 0, std::move(body), ok_status()));
+    expected.push_back(step_entry(
+        gas, 0, std::move(body),
+        error_status(SyscallErrorCode::kSyscallErrorCodeContractNotDeployed)));
   }
   {
     SyscallTraceBody body(SyscallNo::kGetContractHash);
-    SyscallGetContractHashOutputs outputs;
-    outputs.contract_hash = own_hash;
-    body.get_contract_hash().outputs = std::move(outputs);
+    body.get_contract_hash().outputs =
+        SyscallGetContractHashOutputs{.contract_hash = own_hash};
     expected.push_back(step_entry(gas, 0, std::move(body), ok_status()));
   }
 
