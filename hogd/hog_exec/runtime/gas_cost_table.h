@@ -176,6 +176,11 @@ constexpr uint64_t kU256SqrtCost = 60;
 constexpr uint64_t kU256MulDivRemCost = 110;
 constexpr uint64_t kU128MulDivRemCost = 70;
 
+// ChangePublicKeyRegistration's ML-DSA-65 key copy and boxing, priced from
+// RV32 Gas Calibration run 46907514725 on hog10 (gas unit 1.3587 ns): 80 over
+// the syscall base, 88 with a 5% margin. See MEASUREMENTS.md.
+constexpr uint64_t kChangePublicKeyRegistrationMlDsa65Cost = 90;
+
 // Block geometry, fixed by the hash functions rather than chosen, so
 // static_asserted rather than hashed into the schedule. Padding is a 0x80 byte
 // plus a length field: 9 bytes for SHA-256, 17 for SHA-512.
@@ -308,7 +313,7 @@ struct SyscallGasCostEntry {
 
 // Every constant the cost functions above read. Syscalls not named here charge
 // kSyscallBaseCost and nothing more.
-constexpr std::array<SyscallGasCostEntry, 23> kSyscallGasCostSchedule = {{
+constexpr std::array<SyscallGasCostEntry, 24> kSyscallGasCostSchedule = {{
     {.name = u8"SyscallBase", .cost = kSyscallBaseCost},
     {.name = u8"SHA256HashBlock", .cost = kSHA256HashBlockCost},
     {.name = u8"SHA256Stream", .cost = kSHA256StreamCost},
@@ -333,6 +338,8 @@ constexpr std::array<SyscallGasCostEntry, 23> kSyscallGasCostSchedule = {{
     {.name = u8"U256Sqrt", .cost = kU256SqrtCost},
     {.name = u8"U256MulDivRem", .cost = kU256MulDivRemCost},
     {.name = u8"U128MulDivRem", .cost = kU128MulDivRemCost},
+    {.name = u8"ChangePublicKeyRegistrationMlDsa65",
+     .cost = kChangePublicKeyRegistrationMlDsa65Cost},
     {.name = u8"CommitKey", .cost = kCommitKeyCost},
 }};
 

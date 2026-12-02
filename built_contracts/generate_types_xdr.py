@@ -204,10 +204,10 @@ def generate_xdr(type_defs: list[dict[str, Any]], namespace: str) -> str:
         if result:
             body_parts.append(result)
 
-    out = f"%#include \"types.hh\"\n\n"
+    out = "%#include \"types.hh\"\n\n"
     out += f"namespace {namespace} {{\n\n"
     out += "\n\n".join(body_parts)
-    out += f"\n\n\n}} // namespace\n"
+    out += "\n\n\n} // namespace\n"
     return out
 
 

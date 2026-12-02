@@ -1,0 +1,117 @@
+# Allowlist for `cargo cooldown-check`. Every entry names why it is needed and
+# when it can go.
+
+# Security fix for RUSTSEC-2026-0620 (curve25519-dalek AVX-512 backend scalar
+# multiplication, fixed in 5.1.0); here only a dev-dependency, via
+# ed25519-dalek. (remove this after 2026 Dec 7)
+[[allow.exact]]
+crate = "curve25519-dalek"
+version = "5.1.0"
+
+# First-party crates (thruputchain/thruput-sdk-rs, thruput-protocol-rs, xdrs),
+# exempt as in thruput-sdk-rs: hogd takes each SDK release as it ships, and
+# scripts/thruput-tools-version pins the matching CLI.
+
+[[allow.package]]
+crate = "thruput-contract-spec"
+minutes = 0
+
+[[allow.package]]
+crate = "thruput-contract-util"
+minutes = 0
+
+[[allow.package]]
+crate = "thruput-domain-separator"
+minutes = 0
+
+[[allow.package]]
+crate = "thruput-erc165-if"
+minutes = 0
+
+[[allow.package]]
+crate = "thruput-erc20-if"
+minutes = 0
+
+[[allow.package]]
+crate = "thruput-erc20-native-test"
+minutes = 0
+
+[[allow.package]]
+crate = "thruput-erc20-permit-if"
+minutes = 0
+
+[[allow.package]]
+crate = "thruput-erc20-test"
+minutes = 0
+
+[[allow.package]]
+crate = "thruput-event"
+minutes = 0
+
+[[allow.package]]
+crate = "thruput-exn"
+minutes = 0
+
+[[allow.package]]
+crate = "thruput-macros"
+minutes = 0
+
+[[allow.package]]
+crate = "thruput-native-exec"
+minutes = 0
+
+[[allow.package]]
+crate = "thruput-rv32-runtime"
+minutes = 0
+
+[[allow.package]]
+crate = "thruput-sdk"
+minutes = 0
+
+[[allow.package]]
+crate = "thruput-spec"
+minutes = 0
+
+[[allow.package]]
+crate = "thruput-storage-cost"
+minutes = 0
+
+[[allow.package]]
+crate = "thruput-sys"
+minutes = 0
+
+[[allow.package]]
+crate = "thruput-syscall"
+minutes = 0
+
+[[allow.package]]
+crate = "thruput-trace"
+minutes = 0
+
+[[allow.package]]
+crate = "thruput-u256"
+minutes = 0
+
+[[allow.package]]
+crate = "thruput-xdr"
+minutes = 0
+
+[[allow.package]]
+crate = "thruput-xdr-common"
+minutes = 0
+
+[[allow.package]]
+crate = "thruput-xdr-derive"
+minutes = 0
+
+[[allow.package]]
+crate = "thruput-xdr-macros"
+minutes = 0
+
+[[allow.package]]
+crate = "thruput-xdr-repr"
+minutes = 0
+
+[[allow.package]]
+crate = "thruput-xdrs"
+minutes = 0

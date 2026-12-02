@@ -39,6 +39,7 @@
 #include "hogd/base/perthread_arc.h"
 #include "hogd/base/xdr_util.h" // IWYU pragma: keep
 #include "hogd/crypto/lthash16.h"
+#include "hogd/db_shard_routing/shard_routing.h"
 #include "hogd/genesis/genesis_constants.h"
 #include "hogd/hog_db/auth_change_subscription_manager.h"
 #include "hogd/hog_db/background_commit_worker.h"
@@ -1713,7 +1714,7 @@ TEST_F(HogDbTest, InvariantsAcceptCanonicalBalanceBytes)
   ItemKey key = make_item_key(contract_addr, 11);
   StorageLongHash base_hash = db_.compute_full_db_hash();
 
-  db_.enable_debug_invariants(cost_model_);
+  db_.enable_debug_invariants(cost_model_, kSingleShardIdentity);
 
   PerThreadARC<BlockTX> block_tx(
       db_, cost_model_, background_commit_worker_, 1,
@@ -1757,7 +1758,7 @@ TEST_F(HogDbTest, ApplyFeedsDebugInvariants)
     GTEST_SKIP() << "debug invariants are only fed in debug builds";
   }
 
-  db_.enable_debug_invariants(cost_model_);
+  db_.enable_debug_invariants(cost_model_, kSingleShardIdentity);
 
   Address addr = make_address(kAddress + 71);
   auto balance_key = make_address_key(addr, Prefix::kBalance);
@@ -1853,7 +1854,7 @@ TEST_F(HogDbTest, InvariantAccumulatorSurvivesMaxSupplyPartialSum)
   seed.put(victim_db_key, kBytes, victim_value);
   ASSERT_TRUE(db_.apply(seed));
 
-  db_.enable_debug_invariants(cost_model);
+  db_.enable_debug_invariants(cost_model, kSingleShardIdentity);
 
   auto supply_db_key = make_contract_data_key(
       ItemKey(kNativeTokenContractAddress, kNativeTokenTotalSupplyKey));
@@ -4915,6 +4916,27 @@ TEST_F(HogDbTest, InvalidatedBlockTXLockReturnsStaleBlock)
   ItemKey key = make_item_key(addr, 0);
   ItemChange change = ItemChange(NNInt128(0, 10));
   auto result = block_tx.get().lock(key, change);
+  ASSERT_FALSE(result.has_value());
+  EXPECT_EQ(result.error().code(), HogDbCode::kStaleBlock);
+}
+
+// #4899: an overflowing refund on an invalidated block reports kStaleBlock.
+TEST_F(HogDbTest, InvalidatedBlockTXReleaseBalanceOverflowReturnsStaleBlock)
+{
+  constexpr uint64_t kOverflowAddr = 0xABCD0004;
+  Address addr = make_address(kOverflowAddr);
+  setup_contract_address(addr);
+  ASSERT_TRUE(
+      db_.write_address_balance(addr, std::numeric_limits<int128_t>::max()));
+
+  PerThreadARC<BlockTX> block_tx(
+      db_, cost_model_, background_commit_worker_, 1,
+      BlockExecutionMode::kBlockExecutionModeProposal,
+      static_cast<uint32_t>(kMaxSavepointDepth));
+
+  block_tx.get().invalidate();
+
+  auto result = block_tx.get().release_balance(addr, 1);
   ASSERT_FALSE(result.has_value());
   EXPECT_EQ(result.error().code(), HogDbCode::kStaleBlock);
 }

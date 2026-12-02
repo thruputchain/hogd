@@ -26,6 +26,7 @@
 #include "db_sched.hh"
 #include "retrocausal_queue.hh"
 #include "rpc_types.hh"
+#include "sched_db.hh"
 #include "storage_item.hh"
 #include "types.hh"
 
@@ -35,10 +36,12 @@
 #include "hogd/base/span.h"
 #include "hogd/base/types.h"
 #include "hogd/base/worker_pool.h"
+#include "hogd/db_shard_routing/shard_routing.h"
 #include "hogd/hog_db/hog_types.h"
 #include "hogd/hog_db/invariant.h"
 #include "hogd/hog_db/invariant_native_token_age.h"
 #include "hogd/hog_db/invariant_native_token_conservation.h"
+#include "hogd/hog_db/invariant_shard_ownership.h"
 #include "hogd/hog_db/status.h"
 #include "hogd/ramdb/db.h"
 #include "hogd/ramdb/db_status.h"
@@ -202,6 +205,39 @@ is_state_item(std::span<const std::byte> key)
     error("unknown prefix: {}", std::to_underlying(prefix));
     return false;
   }
+}
+
+// owning_shard returns the shard that holds `key`. Every shard has its own
+// copy of the global metadata keys, so for those keys owning_shard returns
+// std::nullopt. hogdb writes every key, so an empty key or an unknown prefix is
+// a bug in hogdb, and owning_shard panics.
+//
+// The switch has no default case. If you add a value to Prefix, the compiler
+// reports that this switch does not handle it.
+inline std::optional<size_t>
+owning_shard(std::span<const std::byte> key, size_t total_shards)
+{
+  CHECK(!key.empty());
+  auto prefix = static_cast<Prefix>(key[0]);
+  switch (prefix) {
+  case Prefix::kNativeTokenAge:
+  case Prefix::kBalance:
+  case Prefix::kAddressAuthData:
+  case Prefix::kAddressMetadata:
+  case Prefix::kContractDataKey:
+  case Prefix::kReplayCache:
+  case Prefix::kRetrocausalQueueBlock:
+    // The address is the 32 bytes after the prefix.
+    CHECK_GE(key.size(), 1 + kAddressSize);
+    return shard_of_address(key.subspan<1, kAddressSize>(), total_shards);
+  case Prefix::kContractCode:
+  case Prefix::kContractRefcount:
+    // The bytes after the prefix are the hash of the code.
+    return kContractCodeShard;
+  case Prefix::kGlobalMetadata:
+    return std::nullopt;
+  }
+  panic("owning_shard: unknown key prefix {}", std::to_underlying(prefix));
 }
 
 constexpr auto
@@ -489,11 +525,23 @@ public:
   // the last database recovery.
   size_t disk_bytes_written() const { return db_.disk_bytes_written(); }
 
-  void enable_debug_invariants(StorageCostModel const &cost_model)
+  // enable_debug_invariants turns on the checks for the next block commit.
+  //
+  // The native-token conservation check needs all balances. A shard has only
+  // some of them, so the check runs only when there is one shard. When there
+  // are more shards, a check runs that this shard writes only its own keys.
+  void enable_debug_invariants(StorageCostModel const &cost_model,
+                               ShardIdentity const &identity)
   {
     assert(invariants_.empty());
-    invariants_.push_back(
-        std::make_unique<NativeTokenConservationInvariant>(cost_model));
+    if (identity.total_shards == 1) {
+      invariants_.push_back(
+          std::make_unique<NativeTokenConservationInvariant>(cost_model));
+    }
+    else {
+      invariants_.push_back(
+          std::make_unique<ShardOwnershipInvariant>(identity));
+    }
     invariants_.push_back(std::make_unique<NativeTokenAgeInvariant>());
   }
 
