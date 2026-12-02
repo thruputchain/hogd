@@ -85,8 +85,10 @@ syscall_GetContractHash_inner(SystemCallHandler &syscall_handler,
                                  WrappedGasAmount{0}};
   }
   if (!status->has_value()) {
+    // A deployment is the item at the address's Metadata key, so a miss is
+    // that key not existing.
     co_return SyscallInnerResult{
-        SyscallErrorCode::kSyscallErrorCodeContractNotDeployed,
+        SyscallErrorCode::kSyscallErrorCodeStorageKeyNotExist,
         WrappedGasAmount{0}};
   }
   output_contract_hash = **status;

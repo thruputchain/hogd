@@ -1354,7 +1354,7 @@ TEST_F(SyscallOutputTraceTest, GetContractHashTracesAreExact)
                                                               hash);
         if (!miss.has_value() ||
             miss.value() !=
-                SyscallErrorCode::kSyscallErrorCodeContractNotDeployed) {
+                SyscallErrorCode::kSyscallErrorCodeStorageKeyNotExist) {
           co_return InvokeError{InvokeErrorCode::Deterministic};
         }
         auto own = co_await ctx.syscall<SyscallNo::kGetContractHash>(
@@ -1378,7 +1378,7 @@ TEST_F(SyscallOutputTraceTest, GetContractHashTracesAreExact)
     body.get_contract_hash().inputs.address = kEmptyAddr;
     expected.push_back(step_entry(
         gas, 0, std::move(body),
-        error_status(SyscallErrorCode::kSyscallErrorCodeContractNotDeployed)));
+        error_status(SyscallErrorCode::kSyscallErrorCodeStorageKeyNotExist)));
   }
   {
     SyscallTraceBody body(SyscallNo::kGetContractHash);

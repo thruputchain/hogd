@@ -958,7 +958,7 @@ TEST_F(Rv32SyscallEntryBridgeTest, MachineRunCompletesRealReturnSyscall)
 }
 
 // GetContractHash writes the 32-byte hash, or fails with
-// ContractNotDeployed and leaves the output untouched when nothing is
+// StorageKeyNotExist and leaves the output untouched when nothing is
 // deployed, and charges only the crossing either way. UINT32_MAX in the
 // address slot omits the address, asking for the code the frame runs.
 TEST_F(Rv32SyscallEntryBridgeTest, GetContractHashWritesHashOrFails)
@@ -988,7 +988,7 @@ TEST_F(Rv32SyscallEntryBridgeTest, GetContractHashWritesHashOrFails)
        .hash = deployed_hash},
       {.name = "empty address",
        .address = empty_addr,
-       .error = SyscallErrorCode::kSyscallErrorCodeContractNotDeployed,
+       .error = SyscallErrorCode::kSyscallErrorCodeStorageKeyNotExist,
        .hash = std::nullopt},
       {.name = "omitted address",
        .address = std::nullopt,

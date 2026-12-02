@@ -89,7 +89,7 @@ found(SHA256Hash const &contract_hash)
 
 // The syscall fails and leaves the output as the caller had it.
 constexpr HashLookup kNothingDeployed{
-    .error = SyscallErrorCode::kSyscallErrorCodeContractNotDeployed,
+    .error = SyscallErrorCode::kSyscallErrorCodeStorageKeyNotExist,
     .contract_hash = kGarbageHash};
 
 // Calls GetContractHash from a native contract body. nullopt, after recording
