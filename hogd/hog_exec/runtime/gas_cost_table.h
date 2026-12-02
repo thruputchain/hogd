@@ -171,13 +171,8 @@ constexpr uint64_t kU256SqrtCost = 60;
 constexpr uint64_t kU256MulDivRemCost = 110;
 constexpr uint64_t kU128MulDivRemCost = 70;
 
-// ChangePublicKeyRegistration with an ML-DSA-65 key: copying the 1952-byte key
-// out of the guest and allocating the boxed key and its config, on top of the
-// crossing. Ed25519's 32-byte key is within the crossing's margin and pays
-// nothing more. Not yet calibrated on hog10: issue #4936 measured 181.0 ns a
-// call through the VM against 56.8-59.3 ns for the cheapest rows on its host,
-// ~123 ns more, which is 76 gas at hog10's ~1.62 ns unit. 100 leaves ~30% to
-// spare until a calibration run prices it.
+// ChangePublicKeyRegistration's ML-DSA-65 key copy and boxing: ~76 gas over the
+// crossing as measured in #4936, with margin until calibrated.
 constexpr uint64_t kChangePublicKeyRegistrationMlDsa65Cost = 100;
 
 // Block geometry, fixed by the hash functions rather than chosen, so

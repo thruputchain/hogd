@@ -379,9 +379,7 @@ TEST_F(Rv32SyscallEntryBridgeTest, U256SqrtExactBudgetFaults)
   }
 }
 
-// Registering an ML-DSA-65 key pays for copying and boxing it on top of the
-// crossing, whether or not the registration is then accepted (issue #4936).
-// Ed25519's key is small enough that the crossing covers it.
+// ML-DSA-65 registration pays its key-copy price on every path (#4936).
 TEST_F(Rv32SyscallEntryBridgeTest, ChangePublicKeyRegistrationChargesMlDsa65)
 {
   constexpr uint32_t kSchemeAddress = 64;
