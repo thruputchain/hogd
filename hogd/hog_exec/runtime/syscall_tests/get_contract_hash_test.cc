@@ -10,12 +10,12 @@
 #include <utility>
 
 #include "contract.hh"
+#include "db_conflict.hh"
 #include "exec_result.hh"
 #include "ffi_enums.hh"
 #include "hogd/base/network_config_params.h"
 #include "hogd/base/types.h"
 #include "hogd/crypto/crypto.h"
-#include "hogd/hog_exec/common/limits.h"
 #include "hogd/hog_exec/common/status.h"
 #include "hogd/hog_exec/components/contract_trait.h"
 #include "hogd/hog_exec/runtime/item/deployed_contract.h"
@@ -25,6 +25,7 @@
 #include "hogd/hog_exec/runtime/native_syscall_context.h"
 #include "hogd/hog_exec/runtime/prepared_contract.h"
 #include "hogd/hog_exec/runtime/runtime.h"
+#include "hogd/hog_exec/runtime/rv32/program.h"
 #include "hogd/hog_exec/runtime/rv32/rv32_contract.h"
 #include "hogd/hog_exec/runtime/rv32/test_artifact_builder.h"
 #include "hogd/hog_exec/runtime/rv32/test_program_builder.h"
@@ -38,6 +39,7 @@
 #include "transaction.hh"
 #include "types.hh"
 #include "x23/async.h"
+#include "x23/vec.h"
 
 namespace hogd {
 // NOLINTBEGIN(bugprone-exception-escape)
@@ -73,7 +75,9 @@ struct HashLookup {
   bool operator==(HashLookup const &) const = default;
 };
 
+// gtest finds a printer by this name.
 void
+// NOLINTNEXTLINE(readability-identifier-naming)
 PrintTo(HashLookup const &lookup, std::ostream *os)
 {
   *os << "{error=" << std::to_underlying(lookup.error)
@@ -296,7 +300,7 @@ TEST_F(GetContractHashTest, SeesDeploymentLikeAStorageWrite)
   }
 
   advance_block();
-  saw_deployment->reset();
+  *saw_deployment = std::nullopt;
   {
     auto handler = make_new_system_call_handler(make_tx(deployer_addr, 1,
                                                         make_new_uniquifier()),
