@@ -189,6 +189,17 @@ GUARD_BASE_SPREAD = 1.5
 # would gate on the noise in that subtraction rather than on the touch.
 GUARD_MIN_SIGNAL_SHARE = 0.10
 
+# The floor a cell already in the reference is held to when it is checked.
+# Admission and checking are separate decisions: a cell admitted at 10.1% will,
+# on some later run, measure 9.9% -- the depth-16 K=1 first touch sits right
+# on the line -- and dropping it then reports a guard that measured cleanly as
+# "not measured". Half the admission floor is still far from the regime the
+# floor exists for: with every row under GUARD_MAX_CV, the subtraction's error
+# at a 5% share is a fraction of GUARD_TOLERANCE, so it cannot fire the alarm
+# on noise. A cell that falls below this has moved by 2x relative to its
+# frames, which is worth a reference regeneration in itself.
+GUARD_KEEP_SIGNAL_SHARE = GUARD_MIN_SIGNAL_SHARE / 2
+
 STORAGE_COLD_NOTE = (
     "cold/ rows miss the snapshot cache on every call and read through the "
     "database named above: the proxy, the RPC, its own lookup, the cache "
@@ -1954,8 +1965,13 @@ def guard_cv(name, measured, sd):
     return dev.get("real_time", 0.0) / row["real_time"]
 
 
-def guardable(measured, sd):
+def guardable(measured, sd, referenced=()):
     """Every quantity worth gating, as {key: ratio-to-baseline}.
+
+    `referenced` is the set of guard keys a committed reference already
+    carries. A storage cell in it is held to GUARD_KEEP_SIGNAL_SHARE rather
+    than GUARD_MIN_SIGNAL_SHARE, so a cell admitted just above the floor is
+    not dropped -- and failed as unmeasured -- by a run that lands just below.
 
     Four families. `syscall/<name>` is an entry row: the production path for
     one call, which is what a contract pays. `storage/<family>/<depth>/<keys>`
@@ -2000,10 +2016,13 @@ def guardable(measured, sd):
                 cv = guard_cv(row_name, measured, sd)
                 if cv is None or cv > GUARD_MAX_CV:
                     continue
+                key = f"storage/{family}/{depth}/{keys}"
+                floor = (GUARD_KEEP_SIGNAL_SHARE if key in referenced
+                         else GUARD_MIN_SIGNAL_SHARE)
                 iteration = measured[row_name]["real_time"]
-                if (per_key * keys) / iteration < GUARD_MIN_SIGNAL_SHARE:
+                if (per_key * keys) / iteration < floor:
                     continue
-                guards[f"storage/{family}/{depth}/{keys}"] = per_key / baseline
+                guards[key] = per_key / baseline
     for family, entry in sorted(bytestring_summary(measured, sd).items()):
         for size, ns in entry["points"]:
             row_name = f"entry/{family}/{size}"
@@ -2129,7 +2148,7 @@ def check_against_reference(data, reference_path):
             "  costs have been read and the schedule changed to follow them "
             "if it needs to.")
 
-    baseline, current = guardable(measured, sd)
+    baseline, current = guardable(measured, sd, reference["guards"])
     if not baseline:
         failures.append(
             "no crossing baseline in this run, so nothing could be checked.\n"
