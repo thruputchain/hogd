@@ -296,26 +296,6 @@ TEST(ParallelBatchToTTest, RejectsTokenCountExceedingPayloadBytes)
   EXPECT_FALSE(parallel_batch_to_t(batch, parsed, kNoBatchSizeLimit)());
 }
 
-// Empty segments decode to nothing but still cost a hash each when the batch
-// is committed to, so a peer must not be able to pad a batch with them.
-// Regression test for thruputchain/hogd#4921.
-TEST(ParallelBatchToTTest, RejectsEmptySegments)
-{
-  ParallelBatch empty_only{
-      .segment_tokens = {0},
-      .segment_bytes = {0},
-      .xdr = {},
-  };
-  SignedTransactionBatch parsed;
-  EXPECT_FALSE(parallel_batch_to_t(empty_only, parsed, kNoBatchSizeLimit)());
-
-  ParallelSignedTransactionBatch padded = t_to_parallel_batch(
-      SignedTransactionBatch{make_minimal_signed_transaction()})();
-  padded.segment_tokens.push_back(0);
-  padded.segment_bytes.push_back(0);
-  EXPECT_FALSE(parallel_batch_to_t(padded, parsed, kNoBatchSizeLimit)());
-}
-
 TEST(ParallelBatchToTTest, RejectsBoundedVectorLengthError)
 {
   using BoundedUint32Vec = x23::Vec<std::uint32_t, 1>;

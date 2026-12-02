@@ -33,6 +33,7 @@
 #include "hogd/base/chunked_vector.h"
 #include "hogd/base/coropoll.h"
 #include "hogd/base/log.h"
+#include "hogd/base/network_config_params.h"
 #include "hogd/base/os.h"
 #include "hogd/base/time.h"
 #include "hogd/base/types.h"
@@ -2478,6 +2479,23 @@ MempoolCoordinatorRpc::schedulercoord_validate_block(BlockID parent_id,
           committed_timepoint);
     co_return SchedulerValidationResult(
         SchedulerValidationOutcome::SchedulerValidationInvalid);
+  }
+
+  // Hashing a batch costs a SHA-256 per segment, even an empty one (#4921).
+  const uint32_t max_batch_segments =
+      NetworkConfigParams(last_committed_block_.network_config.v0())
+          .max_batch_segments;
+  if (proposal.transactions.signed_hash.segment_tokens.size() >
+          max_batch_segments ||
+      proposal.transactions.nondeterministic_data.segment_tokens.size() >
+          max_batch_segments) {
+    co_await decrement_num_validations_in_progress();
+    validation_outcome =
+        SchedulerValidationOutcome::SchedulerValidationMalformed;
+    info("Rejecting block at height {}: a batch exceeds {} segments",
+         proposal.header.block_height, max_batch_segments);
+    co_return SchedulerValidationResult(
+        SchedulerValidationOutcome::SchedulerValidationMalformed);
   }
 
   // TODO(jhumphri): Need to ensure that the node that proposed the block is

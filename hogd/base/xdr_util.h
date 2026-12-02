@@ -204,8 +204,7 @@ static_assert(sizeof(size_t) >= sizeof(uint64_t),
 
 // Decodes a ParallelBatch, returning false for any malformed input: metadata
 // mismatches (segment_tokens/segment_bytes size, total segment bytes vs
-// xdr.size(), empty segments) as well as per-object XDR deserialization
-// failures.
+// xdr.size()) as well as per-object XDR deserialization failures.
 // [max_objects] caps what the batch may claim, rejected before anything is
 // allocated for it.  Use [kNoBatchSizeLimit] only for locally produced input.
 template<typename T>
@@ -255,13 +254,6 @@ parallel_batch_to_t(const ParallelBatch &parallel, x23::XdrVec<T> &objs,
   obj_offsets.reserve(parallel.segment_tokens.size());
   size_t total_segment_tokens = 0;
   for (unsigned int segment_tokens : parallel.segment_tokens) {
-    // No encoder emits an empty segment, and rejecting them bounds the segment
-    // count (and the per-segment work of hashing a batch) by the decoded
-    // object count (#4921).
-    if (segment_tokens == 0) {
-      info("failed to deserialize: empty segment");
-      co_return false;
-    }
     obj_offsets.push_back(total_segment_tokens);
     total_segment_tokens += segment_tokens;
   }
