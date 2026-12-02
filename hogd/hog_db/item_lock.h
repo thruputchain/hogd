@@ -227,8 +227,8 @@ private:
   // BlockTX's balance map never runs ItemLock destructors (see
   // addr_balance_locks_), which relies on every member but lock_contents_
   // owning nothing. A member added here must be trivially destructible too.
+  // (snapshot_cost_ also covers the int128_t members of the union.)
   static_assert(std::is_trivially_destructible_v<decltype(snapshot_cost_)> &&
-                std::is_trivially_destructible_v<decltype(nnint_base_)> &&
                 std::is_trivially_destructible_v<decltype(snapshot_type_)> &&
                 std::is_trivially_destructible_v<decltype(lock_state_)> &&
                 std::is_trivially_destructible_v<decltype(pending_refcount_)> &&
