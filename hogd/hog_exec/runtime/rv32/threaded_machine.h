@@ -1906,6 +1906,7 @@ struct RunKind {
   Handler (*lookup)(uint32_t n, bool descending, bool trace) = nullptr;
   int32_t stride = 0;
 };
+
 inline RunKind
 run_kind(Op op)
 {
