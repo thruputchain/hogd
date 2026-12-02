@@ -99,17 +99,14 @@ public:
   // prepare_expand prepares to grow the map. Call it from a single thread; it
   // locks all buckets across the realloc so concurrent accessors (the
   // compactor) stay safe. do_expand performs the expansion if it returns true.
-  // Neither excludes for_each; use try_expand when one may be running.
   bool prepare_expand();
 
   // do_expand is concurrent and does not pause operations on the map. It should
   // be called after prepare_expand to finish expanding.
   void do_expand();
 
-  // try_expand runs prepare_expand and do_expand unless a for_each is running,
-  // and keeps for_each out until it finishes. A for_each that overlapped could
-  // visit moved items twice, or hold a bucket mutex do_expand needs while its
-  // callback waits on the compactor. It returns true if the map was expanded.
+  // try_expand runs prepare_expand and do_expand, excluding for_each
+  // throughout; it returns false without waiting if one is running.
   bool try_expand();
 
   // modify_locked finds an item for a given key, and runs fn on it with

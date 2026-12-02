@@ -257,11 +257,7 @@ Database::background_worker(const std::stop_token &stoken)
       loglet_allocator_->low_mem_done(not_oom);
     }
 
-    // expand the buckets if needed. This must also run while active, or rows
-    // added after recovery lengthen fixed bucket chains. Recovery expands on
-    // its own thread, so wait until open finishes. Run outside lock_: it waits
-    // for bucket mutexes, whose holders can call notify_low_mem() (which takes
-    // lock_) from a snapshot callback.
+    // Expand outside lock_: bucket mutex holders may call notify_low_mem().
     bool expand = can_expand && map_.try_expand();
 
     // return idle memory to the OS.
