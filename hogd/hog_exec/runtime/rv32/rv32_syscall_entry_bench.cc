@@ -2068,6 +2068,11 @@ register_benchmarks()
                                bm_syscall_vm,
                                bytestring_get_len_call(vm_bytes));
 
+  for (const uint32_t bytes : {0U, 32U, 32768U, kDefaultMaxCalldataLen}) {
+    benchmark::RegisterBenchmark(std::format("invoke/Calldata/{}", bytes),
+                                 bm_invoke_calldata, bytes);
+  }
+
   // The frame-payload copies, over the same lengths: max_calldata_len and
   // max_return_buffer_len are configurable, so a copy is not bounded by the
   // stock limits.
@@ -2079,11 +2084,6 @@ register_benchmarks()
                                              bytes),
                                  bm_frame_payload_copy,
                                  get_returned_buffer_call(bytes));
-  }
-
-  for (const uint32_t bytes : {0U, 32U, 32768U, kDefaultMaxCalldataLen}) {
-    benchmark::RegisterBenchmark(std::format("invoke/Calldata/{}", bytes),
-                                 bm_invoke_calldata, bytes);
   }
 
   // Depth counts frames above the fixture's two. The floor's depth is always
