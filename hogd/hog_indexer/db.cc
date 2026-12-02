@@ -2699,14 +2699,10 @@ IndexDB::get_transactions_by_address(AddressTransactionQuery const &query) const
   Position last_emitted{};
   bool any_emitted = false;
   while (page.refs.size() < limit && iter.has_current()) {
+    // Refs come straight from the ROOT_TX key. Only the resume cursor is
+    // hydrated above; hydrating every row would read and hash a full body
+    // per lightweight ref.
     Position const pos = iter.current();
-    auto record = get_tx_record(pos.tx);
-    if (!record || !valid_root_position(*record, pos, query.address)) {
-      error("get_transactions_by_address: inconsistent root projection for {} "
-            "at block {}",
-            HexArray(pos.tx).str(), static_cast<int64_t>(pos.block));
-      return IndexerError(IndexerErrorCode::kInternal);
-    }
     TransactionRef ref;
     ref.tx_hash = pos.tx;
     ref.height = pos.block;

@@ -1445,10 +1445,18 @@ TEST_F(StrictIndexerTest, HistoryPagesFailClosedOnStoredRecordCorruption)
           damage == Damage::kBodyHash || damage == Damage::kHeight ||
           damage == Damage::kNegativeHeight;
       if (common_damage) {
+        // Address refs come from ROOT_TX keys alone, so a page does not read
+        // the damaged row. Resuming from it hydrates and rejects it.
         AddressTransactionQuery root{};
         root.address = address;
         root.order = order;
         root.anchor = anchor;
+        root.limit = 2;
+        const auto first = rpc.get_transactions_by_address(root)();
+        ASSERT_EQ(first.outcome(), IndexerQueryOutcome::IndexerQueryOk);
+        ASSERT_EQ(first.page().refs.size(), 2);
+        EXPECT_EQ(first.page().refs[1].tx_hash, hash);
+        root.cursor = first.page().cursor;
         EXPECT_EQ(rpc.get_transactions_by_address(root)().outcome(),
                   IndexerQueryOutcome::IndexerQueryInternalFailure);
       }
@@ -1546,8 +1554,11 @@ TEST_F(StrictIndexerTest, HistoryContractKeysMustBeWellFormedAndMatchRootBody)
       root.order = order;
       root.anchor = anchor;
       root.limit = 1;
+      // A well-formed ROOT_TX key is served without reading its body; only
+      // a resume cursor is checked against the root body.
       EXPECT_EQ(rpc.get_transactions_by_address(root)().outcome(),
-                IndexerQueryOutcome::IndexerQueryInternalFailure);
+                damage == 0 ? IndexerQueryOutcome::IndexerQueryOk
+                            : IndexerQueryOutcome::IndexerQueryInternalFailure);
       if (malformed || damage == 3) {
         EventQuery events{};
         events.order = order;
