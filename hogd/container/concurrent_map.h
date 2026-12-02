@@ -186,25 +186,13 @@ public:
 
 } // namespace detail
 
-// How a ConcurrentMap disposes of the values it holds once it is cleared or
-// destroyed.
+// How a ConcurrentMap disposes of its values once it is cleared or destroyed.
 enum class ValueDisposal {
-  // Destroy every value. Clearing walks every bucket head (1M by default) and
-  // every chain behind it.
+  // Destroy every value.
   kDestroy,
-  // Never run the destructor of a value in the map. Disposal only has to
-  // leave every head nullptr: destructive iteration nulls each non-empty head
-  // with a plain store after visiting it, and a map dropped without one has
-  // its head array zeroed (as fast as a memset). Neither follows a chain or
-  // executes a locked exchange() per head as kDestroy does.
-  //
-  // The owner guarantees that no value the map holds, at any point in its
-  // life, owns anything outside the map's own storage or has a destructor
-  // with an effect anything relies on: skipping it must leak nothing. A
-  // trivially destructible Value always qualifies; any other Value (e.g. a
-  // variant that could hold a heap-owning alternative) qualifies only while
-  // its owner keeps such states out of the map. Keys are checked: they must be
-  // trivially destructible.
+  // Never destroy values; disposal only leaves every head nullptr. The owner
+  // guarantees no value in the map owns anything outside the map's storage.
+  // Keys must be trivially destructible.
   kSkipDestructors,
 };
 
@@ -240,15 +228,13 @@ public:
   ~ConcurrentMap()
   {
     Storage storage{std::move(buckets_), std::move(value_allocator_)};
-    // Clearing (or destructive iteration) already left every head nullptr.
     if (cleared_) {
       recycle(std::move(storage));
       return;
     }
-    // Disposal touches the whole head array (8MB by default): kDestroy walks
-    // every head and chain, kSkipDestructors zeroes the array. A pool worker
-    // hands it to another worker via spawn() rather than stalling; any other
-    // thread disposes inline, which keeps static teardown synchronous.
+    // Clearing walks every bucket head (1M by default), so a pool worker hands
+    // it to another worker via spawn() rather than stalling; any other thread
+    // clears inline, which keeps static teardown synchronous.
     if (x23::ThreadPool::get_thread_pool() == nullptr) {
       dispose_heads(storage.buckets);
       recycle(std::move(storage));
@@ -336,8 +322,7 @@ public:
           size_t end = std::min<size_t>(start + width, buckets_.size());
           for (size_t i = start; i < end; i++) {
             if constexpr (kSkipsDestructors) {
-              // Nothing inserts concurrently, so a plain load and store do
-              // what exchange() does below, and an empty head is only read.
+              // No concurrent inserts, so a load and store replace exchange().
               auto &head = buckets_[i];
               if (head.load(std::memory_order_relaxed) != nullptr) {
                 value_bucket_t::for_each(&head, f);
@@ -383,8 +368,7 @@ public:
     for_each_parallel_destructive(std::move(f), worker_width(pool), pool);
   }
 
-  // With kSkipDestructors there is nothing to destroy: this only zeroes the
-  // head array, on the calling thread.
+  // With kSkipDestructors this only zeroes the heads, on the calling thread.
   void clear(WorkerPool &pool = WorkerPool::get_default_pool(),
              size_t width = 1024)
   {
@@ -490,8 +474,7 @@ private:
     release_storage(std::move(storage));
   }
 
-  // Leaves every head nullptr, destroying the values behind them unless the
-  // map skips destructors.
+  // Leaves every head nullptr, destroying values unless kSkipDestructors.
   static void dispose_heads(bucket_array_t &buckets) noexcept
   {
     if constexpr (kSkipsDestructors) {
@@ -512,11 +495,8 @@ private:
     }
   }
 
-  // Nulls every head without following it. A relaxed store is a plain store
-  // with no read or locked instruction, so this streams through the array as
-  // fast as a memset (measured within ~3%), unlike clear_heads()'s exchange()
-  // and chain walk. The storage pool's mutex publishes the stores to the next
-  // map that takes the array.
+  // Nulls every head without following it; the storage pool's mutex publishes
+  // the stores.
   static void zero_heads(bucket_array_t &buckets) noexcept
   {
     for (auto &bucket : buckets) {

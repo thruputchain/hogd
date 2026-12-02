@@ -143,10 +143,8 @@ private:
 
   HogDbDAO &db_;
   StorageCostModel cost_model_;
-  // Skips ItemLock destructors. Only balance changes reach this map, so every
-  // lock in it holds no state, a BalanceLock or an ExclusiveLock, none of
-  // which owns anything (see the static_asserts below). See
-  // ValueDisposal::kSkipDestructors.
+  // Skips ItemLock destructors: only balance locks, which own nothing, reach
+  // this map (see the static_asserts below).
   ConcurrentMap<Address, ItemLock, SipHash24Hasher,
                 ValueDisposal::kSkipDestructors>
       addr_balance_locks_;
@@ -174,9 +172,7 @@ private:
 static_assert(sizeof(ConcurrentMap<Address, ItemLock>::value_bucket_t) <= 256);
 static_assert(sizeof(ConcurrentMap<ItemKey, ItemLock>::value_bucket_t) <= 256);
 
-// addr_balance_locks_ never destroys its locks, so the lock states a balance
-// change can install must own nothing. ItemLock's own members are checked in
-// item_lock.h.
+// addr_balance_locks_ never destroys the states a balance change installs.
 static_assert(std::is_trivially_destructible_v<BalanceLock>);
 static_assert(std::is_trivially_destructible_v<ExclusiveLock>);
 
