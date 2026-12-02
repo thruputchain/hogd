@@ -59,7 +59,7 @@ using Handler = StepResult (*)(Ctx, const Slot *, uint8_t *, uint32_t,
 // a correctly typed Handler, so opt them out of that check to keep the entry
 // point itself aligned in UBSan builds too.
 inline constexpr uintptr_t kHandlerAlignment = 64;
-#if defined(__clang__)
+#ifdef __clang__
 #define HOGD_HANDLER_ALIGN                                                     \
   [[gnu::aligned(kHandlerAlignment), clang::no_sanitize("function")]]
 #else
