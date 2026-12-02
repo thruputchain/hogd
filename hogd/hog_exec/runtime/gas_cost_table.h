@@ -140,6 +140,13 @@ constexpr static uint64_t kBytestringReadBlockCost = 7;
 // into a guest buffer; the bytestring read rate with no storage access.
 constexpr static uint64_t kGuestBufferCopyBlockCost = 7;
 
+// Prepays the block-close removal of the replay-cache height row a
+// transaction's nonce may create: a RAMDB read and an LtHash pass over a small
+// row. A nonce creates at most one row, and its expiry prune is otherwise
+// unbilled (#4917). The LtHash pass is ~300 ns for a short value (#4913), 185
+// gas at hog10's 1.623 ns unit; the read is priced as kStorageAccessCost.
+constexpr static uint64_t kReplayNonceCost = 335;
+
 constexpr static uint64_t kNoSyscallCost = 10;
 constexpr static uint64_t kGenericBadSyscallCost = 10;
 
@@ -303,7 +310,7 @@ struct SyscallGasCostEntry {
 
 // Every constant the cost functions above read. Syscalls not named here charge
 // kSyscallBaseCost and nothing more.
-constexpr std::array<SyscallGasCostEntry, 22> kSyscallGasCostSchedule = {{
+constexpr std::array<SyscallGasCostEntry, 23> kSyscallGasCostSchedule = {{
     {.name = u8"SyscallBase", .cost = kSyscallBaseCost},
     {.name = u8"SHA256HashBlock", .cost = kSHA256HashBlockCost},
     {.name = u8"SHA256Stream", .cost = kSHA256StreamCost},
@@ -328,6 +335,7 @@ constexpr std::array<SyscallGasCostEntry, 22> kSyscallGasCostSchedule = {{
     {.name = u8"U256Sqrt", .cost = kU256SqrtCost},
     {.name = u8"U256MulDivRem", .cost = kU256MulDivRemCost},
     {.name = u8"U128MulDivRem", .cost = kU128MulDivRemCost},
+    {.name = u8"ReplayNonce", .cost = kReplayNonceCost},
 }};
 
 } // namespace hogd

@@ -327,6 +327,11 @@ SystemCallHandler::perform_initial_validation()
     }
     newly_created_contracts_ = std::move(*res);
 
+    // Every admitted transaction consumes its nonce, even if its body fails,
+    // so it prepays that nonce's eventual replay-cache prune here.
+    if (tx_uniquifier_.has_value()) {
+      gas_consumed += kReplayNonceCost;
+    }
     return {InvokeStatus<void>{}, gas_consumed};
   } catch (std::bad_alloc const &) {
     return {InvokeError{InvokeErrorCode::Unrecoverable}, 0};
@@ -350,7 +355,7 @@ SystemCallHandler::root_invoke()
   // check) is surfaced as the corresponding invoke error rather than dropped.
   //
   // TODO(geoff): gas cost calibration -- verification gas is hardwired to 0
-  // today. Both paths already record it: the failure branch reports it
+  // today (the success path charges only kReplayNonceCost). Both paths already record it: the failure branch reports it
   // directly, and the success path deducts it from the frame's available gas
   // and adds it back into the final gas_consumed_.
   auto [initial_validation_res, initial_validation_gas_consumed] =
