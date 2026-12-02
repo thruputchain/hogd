@@ -1661,23 +1661,26 @@ TEST(Loglet, CloneZeroesNextSlot)
   }));
 }
 
-// Snapshot copies allocate under a map bucket lock, so they must fail rather
-// than wait for compaction, which may need that lock (#4929).
-TEST(Loglet, NonBlockingAllocFailsAtReserve)
+// Snapshot copies write under a map bucket lock, so a non-blocking writer must
+// fail rather than wait for compaction, which may need that lock (#4929).
+TEST(Loglet, NonBlockingDiskWriterFailsAtReserve)
 {
   auto allocator = LogletAllocator::create(2 * kLogletRegionSize, 1, [] {});
   ASSERT_NE(allocator, nullptr);
-  UniqueLoglet held = make_unique_loglet(*allocator, LogletMode::kDiskBuffer);
-  ASSERT_TRUE(held);
+  ErrnoStatus<Directory> dir = Directory::open_temporary();
+  ASSERT_TRUE(static_cast<bool>(dir));
+  DiskWriter writer(*allocator, *dir, 0, nullptr, /*may_block=*/false);
+  writer.init(0, "{}.log", kDiskLogFileThreshold);
+  ItemHeader item(ItemStorage::kNormal, /*type=*/0, /*key_len=*/0,
+                  /*value_len=*/0);
 
   // Only the compaction reserve is left.
-  EXPECT_FALSE(make_unique_loglet(*allocator, LogletMode::kDiskBuffer,
-                                  /*use_reserved=*/false,
-                                  /*may_block=*/false));
+  UniqueLoglet held = make_unique_loglet(*allocator, LogletMode::kDiskBuffer);
+  ASSERT_TRUE(held);
+  EXPECT_FALSE(writer.write_record(0).modify(&item));
 
   held.reset();
-  EXPECT_TRUE(make_unique_loglet(*allocator, LogletMode::kDiskBuffer,
-                                 /*use_reserved=*/false, /*may_block=*/false));
+  EXPECT_TRUE(writer.write_record(0).modify(&item));
 }
 
 // Recovery must reject a snapshot commit LSN outside the filename range
