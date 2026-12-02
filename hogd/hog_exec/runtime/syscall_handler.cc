@@ -355,9 +355,10 @@ SystemCallHandler::root_invoke()
   // check) is surfaced as the corresponding invoke error rather than dropped.
   //
   // TODO(geoff): gas cost calibration -- verification gas is hardwired to 0
-  // today (the success path charges only kReplayNonceCost). Both paths already record it: the failure branch reports it
-  // directly, and the success path deducts it from the frame's available gas
-  // and adds it back into the final gas_consumed_.
+  // today; the success path charges only kReplayNonceCost. Both paths already
+  // record it: the failure branch reports it directly, and the success path
+  // deducts it from the frame's available gas and adds it back into the final
+  // gas_consumed_.
   auto [initial_validation_res, initial_validation_gas_consumed] =
       perform_initial_validation();
   if (!initial_validation_res.has_value()) {
