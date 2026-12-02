@@ -863,9 +863,8 @@ TEST(Sha256GasModelTest, IncrementalHashingIsNeverCheaperThanOneShot)
   }
 }
 
-// A delete loads nothing and so pays a flat access whatever it removes, but
-// block close still hashes the old value out of the LtHash. The write that
-// stored the value prepays that pass along with its own (#4913).
+// A write prepays both state-hash passes, since a delete cannot price the old
+// value (#4913).
 TEST(BytestringGasModelTest, WritePrepaysBothStateHashPasses)
 {
   constexpr uint64_t kPerBlock =
