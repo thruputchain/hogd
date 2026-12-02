@@ -52,8 +52,19 @@ using Handler = StepResult (*)(Ctx, const Slot *, uint8_t *, uint32_t,
 // fewest lines its size allows; the cost is at most 63 bytes of padding each.
 // Apply HOGD_HANDLER_ALIGN to every function a Slot can point at or a handler
 // tail-calls; rv32_threaded_test checks the handlers of a lowered corpus.
+//
+// Clang's -fsanitize=function (part of -fsanitize=undefined) emits 8 bytes of
+// signature data in front of every function's entry point, after the alignment
+// padding, so the entry would land at +8. Handlers are only ever called through
+// a correctly typed Handler, so opt them out of that check to keep the entry
+// point itself aligned in UBSan builds too.
 inline constexpr uintptr_t kHandlerAlignment = 64;
+#if defined(__clang__)
+#define HOGD_HANDLER_ALIGN                                                     \
+  [[gnu::aligned(kHandlerAlignment), clang::no_sanitize("function")]]
+#else
 #define HOGD_HANDLER_ALIGN [[gnu::aligned(kHandlerAlignment)]]
+#endif
 
 // Chunk limit: bounds gas_to_run's uint16 value and the speculative deficit.
 // Lowering splits longer runs; every individual instruction must fit.
