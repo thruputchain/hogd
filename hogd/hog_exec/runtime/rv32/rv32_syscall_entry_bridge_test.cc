@@ -14,7 +14,7 @@
 #include <utility>
 #include <vector>
 
-#include "address_auth.hh"
+#include "auth_claim.hh"
 #include "contract.hh"
 #include "ffi_enums.hh"
 #include "hogd/base/types.h"
