@@ -4,6 +4,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <expected>
 #include <initializer_list>
 #include <memory>
@@ -13,6 +14,7 @@
 #include <utility>
 #include <vector>
 
+#include "address_auth.hh"
 #include "contract.hh"
 #include "ffi_enums.hh"
 #include "hogd/base/types.h"
@@ -375,6 +377,52 @@ TEST_F(Rv32SyscallEntryBridgeTest, U256SqrtExactBudgetFaults)
     EXPECT_EQ(result.gas_consumed, cost);
     EXPECT_NE(memory, untouched);
   }
+}
+
+// Registering an ML-DSA-65 key pays for copying and boxing it on top of the
+// crossing, whether or not the registration is then accepted (issue #4936).
+// Ed25519's key is small enough that the crossing covers it.
+TEST_F(Rv32SyscallEntryBridgeTest, ChangePublicKeyRegistrationChargesMlDsa65)
+{
+  constexpr uint32_t kSchemeAddress = 64;
+  constexpr uint32_t kWeightAddress = 68;
+  constexpr uint32_t kKeyAddress = 128;
+  auto charge = [&](CryptographicScheme scheme, uint32_t key_len,
+                    uint32_t index, SyscallErrorCode expected_code) {
+    std::vector<uint8_t> memory(kKeyAddress + key_len, 0x5A);
+    const int32_t scheme_value = std::to_underlying(scheme);
+    const uint32_t weight = 1;
+    std::memcpy(memory.data() + kSchemeAddress, &scheme_value,
+                sizeof(scheme_value));
+    std::memcpy(memory.data() + kWeightAddress, &weight, sizeof(weight));
+    const std::array<uint32_t, 6> words = {
+        static_cast<uint32_t>(SyscallNo::kChangePublicKeyRegistration),
+        index,
+        kSchemeAddress,
+        kKeyAddress,
+        key_len,
+        kWeightAddress};
+    auto handler = make_handler();
+    auto stashed_trace = start_frame(handler);
+    const auto result =
+        call_bridge(memory, handler, kPlentyOfGas, make_ecall_args(words));
+    finish_frame(handler, std::move(stashed_trace));
+    EXPECT_EQ(result.status, rv32::HostStatus::kContinue);
+    EXPECT_EQ(result.continue_value(), static_cast<uint32_t>(expected_code));
+    return result.gas_consumed;
+  };
+  constexpr auto kOk = SyscallErrorCode::kSyscallErrorCodeNone;
+
+  EXPECT_EQ(charge(CryptographicScheme::MlDsa65, sizeof(MlDsa65PublicKey), 0,
+                   kOk),
+            kSyscallBaseCost + kChangePublicKeyRegistrationMlDsa65Cost);
+  EXPECT_EQ(charge(CryptographicScheme::MlDsa65, sizeof(MlDsa65PublicKey),
+                   kMaxSigners,
+                   SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput),
+            kSyscallBaseCost + kChangePublicKeyRegistrationMlDsa65Cost);
+  EXPECT_EQ(charge(CryptographicScheme::Ed25519, sizeof(Ed25519PublicKey), 0,
+                   kOk),
+            kSyscallBaseCost);
 }
 
 // The two MulDivRem calls, on one example at each width, W bits in `width`
