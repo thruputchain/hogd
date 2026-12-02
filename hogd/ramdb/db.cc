@@ -227,7 +227,6 @@ Database::background_worker(const std::stop_token &stoken)
   // prepare_expand() cannot be called while compaction is active.
 
   while (true) {
-    bool expand = false;
     bool compact, disk_cleanup;
     {
       // wait for change in status or timeout.
@@ -241,11 +240,6 @@ Database::background_worker(const std::stop_token &stoken)
 
       compact = std::exchange(run_compact_, false);
       run_expand_ = false;
-
-      // check if the buckets need to be expanded. This must also run while
-      // active, or rows added after recovery lengthen fixed bucket chains.
-      if (map_.prepare_expand())
-        expand = true;
 
       disk_cleanup = std::exchange(run_disk_cleanup_, false);
     }
@@ -262,7 +256,11 @@ Database::background_worker(const std::stop_token &stoken)
       loglet_allocator_->low_mem_done(not_oom);
     }
 
-    // run bucket expansion if needed.
+    // check if the buckets need to be expanded. This must also run while
+    // active, or rows added after recovery lengthen fixed bucket chains. Call
+    // it outside lock_: it waits for bucket mutexes, whose holders can call
+    // notify_low_mem() (which takes lock_) from a snapshot callback.
+    bool expand = map_.prepare_expand();
     if (expand)
       map_.do_expand();
 

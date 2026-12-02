@@ -181,6 +181,8 @@ private:
   size_t old_size_;
   // the buckets expanded so far during resizing.
   std::atomic<size_t> expanded_idx_;
+  // set by prepare_expand and cleared when do_expand fully returns.
+  std::atomic<bool> expanding_{false};
   // held shared by for_each*; prepare_expand try-locks it exclusively.
   std::shared_mutex iter_mu_;
   // locks to protect the buckets (not 1:1 with buckets_).
