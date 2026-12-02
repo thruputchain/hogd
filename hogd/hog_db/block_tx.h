@@ -143,12 +143,10 @@ private:
 
   HogDbDAO &db_;
   StorageCostModel cost_model_;
-  // Skips ItemLock destructors. Only balance changes reach this map (lock(),
-  // modify_lock() and commit_change() CHECK it), so every lock in it holds no
-  // state, a BalanceLock or an ExclusiveLock, none of which owns anything (see
-  // the static_asserts below). Disposing of the map is then a plain zeroing
-  // of its head array instead of an exchange() and chain walk at every head;
-  // see ValueDisposal::kSkipDestructors.
+  // Skips ItemLock destructors. Only balance changes reach this map, so every
+  // lock in it holds no state, a BalanceLock or an ExclusiveLock, none of
+  // which owns anything (see the static_asserts below). See
+  // ValueDisposal::kSkipDestructors.
   ConcurrentMap<Address, ItemLock, SipHash24Hasher,
                 ValueDisposal::kSkipDestructors>
       addr_balance_locks_;

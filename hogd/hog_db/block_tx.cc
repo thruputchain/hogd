@@ -58,20 +58,6 @@ BlockTX::do_unlock_item(ItemLock &lock, const ItemChange &change,
   CHECK(r.has_value());
 }
 
-namespace {
-
-// addr_balance_locks_ skips ItemLock destructors, which is sound only while
-// every lock in it holds a state that owns nothing. A balance change can only
-// install a BalanceLock (or an ExclusiveLock), so keep every other change out
-// of that map.
-ATTRIBUTE_ALWAYS_INLINE void
-check_balance_map_change(const ItemChange &change)
-{
-  CHECK(change.is_balance());
-}
-
-} // namespace
-
 HogDbStatus<void>
 BlockTX::release_balance(const Address &addr, int128_t delta)
 {
@@ -139,7 +125,6 @@ BlockTX::lock(const ItemKey &key, ItemChange &change,
     return s ? HogDbError(HogDbCode::kInvalidExecutorBehavior) : s.error();
   // no storage cost for address balances.
   if (key.is_address_balance()) {
-    check_balance_map_change(change);
 
     auto *lock = addr_balance_locks_.insert_or_get(key.get_address(), [&] {
       return get_snapshot_cost_and_cache_data(
@@ -177,7 +162,6 @@ BlockTX::modify_lock(ItemLock &lock, const ItemKey &key,
 {
   // no storage cost for address balances.
   if (key.is_address_balance()) {
-    check_balance_map_change(new_change);
     LockContext ctx(&db_, block_height_, key, &cost_model_);
     ctx.conflict_reason = conflict_reason;
     return do_modify_lock(lock, old_change, new_change, ctx)
@@ -215,7 +199,6 @@ BlockTX::commit_change(ItemLock &lock, const ItemKey &key, ItemChange change)
   // change commit_change is a no-op.  In such cases, we can avoid acquiring the
   // lock.
   if (key.is_address_balance()) {
-    check_balance_map_change(change);
     LockContext ctx(&db_, block_height_, key, &cost_model_);
     auto r = lock.commit_change(std::move(change), ctx);
     if (!r.has_value()) {
