@@ -331,6 +331,19 @@ TEST(Rv32Threaded, createSplitsRunExceedingGasCapInsteadOfRejecting)
   EXPECT_EQ(break_carriers, 1U);
 }
 
+// Clang's -fsanitize=function (enabled by -fsanitize=undefined) emits 8 bytes
+// of signature data between a function's alignment padding and its entry
+// point, so under it every handler's entry sits at 8 mod kHandlerAlignment.
+#ifdef __has_feature
+#if __has_feature(function_sanitizer)
+#define HOGD_FUNCTION_SANITIZER 1
+#endif
+#endif
+#ifndef HOGD_FUNCTION_SANITIZER
+#define HOGD_FUNCTION_SANITIZER 0
+#endif
+constexpr bool kFunctionSanitizer = HOGD_FUNCTION_SANITIZER != 0;
+
 bool
 handler_aligned(Handler h)
 {
@@ -343,6 +356,11 @@ handler_aligned(Handler h)
 // installs it.
 TEST(Rv32Threaded, everyHandlerIsAligned)
 {
+  if (kFunctionSanitizer) {
+    GTEST_SKIP() << "-fsanitize=function prefixes every function with 8 bytes "
+                    "of signature data, offsetting each entry point from its "
+                    "alignment boundary";
+  }
   std::vector<std::vector<uint32_t>> programs;
   for (uint64_t seed = 0; seed < 32; ++seed) {
     programs.push_back(test_corpus::generate_register_only_program(seed, 96));
