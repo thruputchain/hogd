@@ -162,6 +162,15 @@ HogDbSchedRpc::commit_block(BlockID id, ConsensusValue value,
   // scope: commit_block must stay synchronous.
   std::scoped_lock write_pass(ctx_.ramdb_write_pass_lock());
 
+  // Debug invariants live entirely inside the write pass: other write passes
+  // (the native-token-age batch) read invariants_, so installing or clearing
+  // it outside the lock races them.
+  if constexpr (is_debug_build()) {
+    ctx_.get_db().enable_debug_invariants(ctx_.get_cost_model(),
+                                          ctx_.get_shard_identity());
+  }
+  x23::Defer clear_invariants([&] { ctx_.get_db().clear_invariants(); });
+
   // check if already committed.
   if (ctx_.get_tip().id == id) {
     error("tried to commit the same block '{}' more than once", id);
@@ -256,10 +265,7 @@ HogDbSchedRpc::dbsched_commit_snapshot(BlockID id, ConsensusValue value)
 {
   if constexpr (is_debug_build()) {
     block_id_state_manager_.log_block_commit(id);
-    ctx_.get_db().enable_debug_invariants(ctx_.get_cost_model(),
-                                          ctx_.get_shard_identity());
   }
-  x23::Defer _d([&] { ctx_.get_db().clear_invariants(); });
 
   auto *btx = ctx_.get_block_tx(id, false);
   if (btx == nullptr) [[unlikely]]
