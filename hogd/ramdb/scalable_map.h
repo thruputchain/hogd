@@ -12,6 +12,7 @@
 #include <limits>
 #include <mutex>
 #include <ranges>
+#include <shared_mutex>
 #include <span>
 #include <tuple>
 #include <vector>
@@ -95,9 +96,11 @@ public:
   // under the per-bucket lock so it is safe alongside the background compactor.
   DBStatus<void> apply_change(ItemHeader *hdr);
 
-  // prepare_expand prepares to grow the map. Call it from a single thread; it
-  // locks all buckets across the realloc so concurrent accessors (the
-  // compactor) stay safe. do_expand performs the expansion if it returns true.
+  // prepare_expand prepares to grow the map. It locks all buckets across the
+  // realloc so concurrent accessors (the compactor) stay safe. It returns false
+  // without expanding while a for_each is running (it may already have passed
+  // buckets whose items would move) or a previous expansion is unfinished. If
+  // it returns true, the caller must call do_expand.
   bool prepare_expand();
 
   // do_expand is concurrent and does not pause operations on the map. It should
@@ -128,6 +131,7 @@ public:
   // for_each executes func on each element.
   void for_each(std::invocable<ItemHeader *> auto func)
   {
+    std::shared_lock iter_guard(iter_mu_);
     for (size_t i = 0; i < buckets_.size(); ++i) {
       // wait for expansion of this bucket to finish.
       while (i < old_size_ &&
@@ -148,6 +152,7 @@ public:
   void for_each_parallel(std::invocable<ItemHeader *> auto func, size_t width,
                          WorkerPool &pool)
   {
+    std::shared_lock iter_guard(iter_mu_);
     pool.for_each_parallel(
         std::ranges::iota_view{0UL, buckets_.size()} |
             std::views::transform([this](size_t i) {
@@ -176,6 +181,8 @@ private:
   size_t old_size_;
   // the buckets expanded so far during resizing.
   std::atomic<size_t> expanded_idx_;
+  // held shared by for_each*; prepare_expand try-locks it exclusively.
+  std::shared_mutex iter_mu_;
   // locks to protect the buckets (not 1:1 with buckets_).
   std::vector<std::mutex> mutexes_;
   // the number of items per lock. used to calculate the load factor.

@@ -242,8 +242,9 @@ Database::background_worker(const std::stop_token &stoken)
       compact = std::exchange(run_compact_, false);
       run_expand_ = false;
 
-      // check if the buckets need to be expanded.
-      if (!active_ && map_.prepare_expand())
+      // check if the buckets need to be expanded. This must also run while
+      // active, or rows added after recovery lengthen fixed bucket chains.
+      if (map_.prepare_expand())
         expand = true;
 
       disk_cleanup = std::exchange(run_disk_cleanup_, false);

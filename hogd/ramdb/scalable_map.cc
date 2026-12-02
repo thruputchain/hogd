@@ -13,6 +13,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <span>
 #include <tuple>
 #include <utility>
@@ -340,6 +341,12 @@ ScalableMap::apply_change(ItemHeader *hdr)
 bool
 ScalableMap::prepare_expand()
 {
+  // don't resize under a running for_each or an unfinished do_expand (recovery
+  // and the background worker can both expand); the caller retries later.
+  std::unique_lock iter_guard(iter_mu_, std::try_to_lock);
+  if (!iter_guard || expanded_idx_.load(std::memory_order_relaxed) < old_size_)
+    return false;
+
   // calculate ideal size.
   int new_bucket_order = std::countr_zero(std::bit_floor(size()));
   if (new_bucket_order == 64) {

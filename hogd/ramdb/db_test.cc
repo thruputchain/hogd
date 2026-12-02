@@ -1637,6 +1637,41 @@ TEST(ScalableMapRecoveryConcurrency, PrepareExpandWaitsForBucketHolders)
   resizer.join();
 }
 
+// #4919: the active database now expands buckets while running, so a
+// for_each (e.g. a snapshot) can overlap prepare_expand(). The resize must wait
+// until the iteration ends, or items moved from already-visited buckets would
+// be visited twice.
+TEST(ScalableMapRecoveryConcurrency, PrepareExpandDefersDuringForEach)
+{
+  constexpr int kMapOrder = 2; // 4 buckets / 4 mutexes
+  ErrnoStatus<Directory> dir = Directory::open_temporary();
+  ASSERT_TRUE(static_cast<bool>(dir));
+  MapStack s(*dir, 16 * kLogletRegionSize, kMapOrder, kMapOrder);
+  s.dw.init(0, "{}.log", kDiskLogFileThreshold);
+
+  constexpr int kItems = 32;
+  for (int i = 0; i < kItems; ++i) {
+    const std::string key = std::format("k-{:04}", i);
+    ASSERT_TRUE(
+        static_cast<bool>(s.map.put(std::as_bytes(std::span(key)), 0, {})));
+  }
+
+  int visited = 0;
+  s.map.for_each([&](ItemHeader *) {
+    if (visited++ == 0)
+      EXPECT_FALSE(std::async(std::launch::async, [&] {
+                     return s.map.prepare_expand();
+                   }).get());
+  });
+  EXPECT_EQ(visited, kItems);
+
+  ASSERT_TRUE(s.map.prepare_expand());
+  s.map.do_expand();
+  visited = 0;
+  s.map.for_each([&](ItemHeader *) { ++visited; });
+  EXPECT_EQ(visited, kItems);
+}
+
 TEST(Loglet, CloneZeroesNextSlot)
 {
   auto allocator = LogletAllocator::create(2 * kLogletRegionSize, 1, [] {});
