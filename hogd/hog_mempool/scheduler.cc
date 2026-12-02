@@ -564,7 +564,7 @@ Scheduler::prune_transaction_outcomes_locked(TransactionOutcomeShard &shard,
   }
 }
 
-x23::Async<void>
+void
 Scheduler::record_transaction_outcome(
     const TransactionHash &tx_hash, SchedulerTransactionStatus status,
     BlockHeight height, SchedulerTransactionErrorSource error_source,
@@ -583,7 +583,6 @@ Scheduler::record_transaction_outcome(
                                   .error_code = error_code,
                                   .height = height},
       processed_height);
-  co_return;
 }
 
 x23::Async<void>
@@ -915,7 +914,7 @@ Scheduler::add_txs(const x23::XdrVec<SignedTransaction> &txs,
                show_byte_array(txs[tx_idx].tx.invocation.invoked_address));
           outcomes[tx_idx] =
               SchedGatewaySubmitOutcome::SchedGatewaySubmitInternalError;
-          co_await scheduler.record_transaction_outcome(
+          scheduler.record_transaction_outcome(
               tx_hashes[tx_idx],
               /*status=*/SchedulerTransactionStatus::SchedulerTransactionRetry,
               scheduler.current_block(),
@@ -1369,7 +1368,7 @@ Scheduler::account_is_ready(const ContractAddress &account,
   if (remove_expired_txs) {
     for (auto it = txs.begin(); it != lower_it; it++) {
       const TransactionHash &tx_hash = it->first.tx_hash;
-      co_await record_transaction_outcome(
+      record_transaction_outcome(
           tx_hash, SchedulerTransactionStatus::SchedulerTransactionDropped,
           current_block(),
           SchedulerTransactionErrorSource::SchedulerTransactionErrorScheduler,
@@ -1464,7 +1463,7 @@ Scheduler::schedule(size_t num_txs, x23::XdrVec<TransactionHash> &tx_hashes,
         for (auto it_remove = txs_to_schedule.begin(); it_remove != it;
              it_remove++) {
           const TransactionHash &tx_hash = it_remove->first.tx_hash;
-          co_await record_transaction_outcome(
+          record_transaction_outcome(
               tx_hash,
               /*status=*/
               SchedulerTransactionStatus::SchedulerTransactionDropped,
@@ -1545,7 +1544,7 @@ Scheduler::schedule(size_t num_txs, x23::XdrVec<TransactionHash> &tx_hashes,
           // concurrent resubmit cannot restore only the runqueue entry. The
           // runqueue's shared_ptr keeps [tx] alive while the cache entry is
           // removed.
-          co_await record_transaction_outcome(
+          record_transaction_outcome(
               tx_hash,
               /*status=*/
               SchedulerTransactionStatus::SchedulerTransactionDropped,

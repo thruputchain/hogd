@@ -182,7 +182,7 @@ bm_scheduler_record_transaction_outcomes(benchmark::State &state)
       }
       else {
         for (const TransactionHash &hash : hashes) {
-          co_await scheduler.record_transaction_outcome(
+          scheduler.record_transaction_outcome(
               hash, SchedulerTransactionStatus::SchedulerTransactionSucceeded,
               height);
         }

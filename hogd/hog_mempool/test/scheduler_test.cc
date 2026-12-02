@@ -640,7 +640,7 @@ TEST(Scheduler, LatestFailedTransactionOutcomeWins)
       scheduler->current_block(),
       SchedulerTransactionErrorSource::SchedulerTransactionErrorScheduler,
       static_cast<int32_t>(
-          SchedulerErrorCode::SchedulerErrorNativeTokenAgeUnavailable))();
+          SchedulerErrorCode::SchedulerErrorNativeTokenAgeUnavailable));
 
   EXPECT_EQ(scheduler->lookup_transaction_outcome(tx_hash)().height, 0);
 
@@ -666,7 +666,7 @@ TEST(Scheduler, LatestFailedTransactionOutcomeWins)
       tx_hash, SchedulerTransactionStatus::SchedulerTransactionDropped,
       scheduler->current_block(),
       SchedulerTransactionErrorSource::SchedulerTransactionErrorScheduler,
-      static_cast<int32_t>(SchedulerErrorCode::SchedulerErrorExpired))();
+      static_cast<int32_t>(SchedulerErrorCode::SchedulerErrorExpired));
 
   const SchedulerTransactionOutcome outcome =
       scheduler->lookup_transaction_outcome(tx_hash)();
@@ -692,7 +692,7 @@ TEST(Scheduler, CommittedTransactionOutcomeIsNeverOverwritten)
   scheduler->record_transaction_outcome(
       tx_hash, SchedulerTransactionStatus::SchedulerTransactionSucceeded,
       /*height=*/42,
-      SchedulerTransactionErrorSource::SchedulerTransactionErrorNone, 0)();
+      SchedulerTransactionErrorSource::SchedulerTransactionErrorNone, 0);
   const SchedGatewaySubmitOutcomeBatch outcomes =
       scheduler->add_txs({tx}, {tx_hash})();
   ASSERT_EQ(outcomes.size(), 1UL);
@@ -701,7 +701,7 @@ TEST(Scheduler, CommittedTransactionOutcomeIsNeverOverwritten)
       tx_hash, SchedulerTransactionStatus::SchedulerTransactionDropped,
       scheduler->current_block(),
       SchedulerTransactionErrorSource::SchedulerTransactionErrorScheduler,
-      static_cast<int32_t>(SchedulerErrorCode::SchedulerErrorExpired))();
+      static_cast<int32_t>(SchedulerErrorCode::SchedulerErrorExpired));
 
   const SchedulerTransactionOutcome outcome =
       scheduler->lookup_transaction_outcome(tx_hash)();
@@ -721,12 +721,12 @@ TEST(Scheduler, BatchCommittedOutcomesPreserveSuccessAndReplaceFailure)
   const TransactionHashBatch hashes{first, second, first};
   scheduler.record_transaction_outcome(
       first, SchedulerTransactionStatus::SchedulerTransactionSucceeded,
-      /*height=*/7)();
+      /*height=*/7);
   scheduler.record_transaction_outcome(
       second, SchedulerTransactionStatus::SchedulerTransactionRetry,
       /*height=*/9,
       SchedulerTransactionErrorSource::SchedulerTransactionErrorExecutor,
-      /*error_code=*/123)();
+      /*error_code=*/123);
 
   scheduler.record_committed_transaction_outcomes(
       x23::span<const TransactionHash>(hashes), /*height=*/10)();
@@ -805,7 +805,7 @@ TEST(Scheduler, BatchCommitWinsOverConcurrentRetryOutcomes)
           hash, SchedulerTransactionStatus::SchedulerTransactionRetry,
           /*height=*/9,
           SchedulerTransactionErrorSource::SchedulerTransactionErrorExecutor,
-          /*error_code=*/123)();
+          /*error_code=*/123);
     }
   });
   scheduler.record_committed_transaction_outcomes(
@@ -842,7 +842,7 @@ TEST(Scheduler, BatchCommittedOutcomesCrossChunks)
         hash, SchedulerTransactionStatus::SchedulerTransactionRetry,
         /*height=*/9,
         SchedulerTransactionErrorSource::SchedulerTransactionErrorExecutor,
-        /*error_code=*/123)();
+        /*error_code=*/123);
   }
 
   const std::array<size_t, 5> probes{0, kChunkSize - 1, kChunkSize,
@@ -912,7 +912,7 @@ TEST(Scheduler, ClearFailureAfterOutcomeReplacementAndExpiry)
         hash, SchedulerTransactionStatus::SchedulerTransactionRetry,
         scheduler.current_block(),
         SchedulerTransactionErrorSource::SchedulerTransactionErrorExecutor,
-        /*error_code=*/123)();
+        /*error_code=*/123);
   };
   const auto clear_failure = [&] {
     scheduler.clear_transaction_outcome_if_not_already_committed(hash)();
@@ -926,7 +926,7 @@ TEST(Scheduler, ClearFailureAfterOutcomeReplacementAndExpiry)
   record_failure();
   scheduler.record_transaction_outcome(
       hash, SchedulerTransactionStatus::SchedulerTransactionSucceeded,
-      /*height=*/0)();
+      /*height=*/0);
   scheduler.clear_transaction_outcome_if_not_already_committed(hash)();
   EXPECT_EQ(scheduler.lookup_transaction_outcome(hash)().status,
             SchedulerTransactionStatus::SchedulerTransactionSucceeded);

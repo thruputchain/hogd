@@ -172,7 +172,7 @@ public:
   x23::Async<SchedulerTransactionOutcome>
   lookup_transaction_outcome(const TransactionHash &tx_hash);
 
-  x23::Async<void> record_transaction_outcome(
+  void record_transaction_outcome(
       const TransactionHash &tx_hash, SchedulerTransactionStatus status,
       BlockHeight height,
       SchedulerTransactionErrorSource error_source =
