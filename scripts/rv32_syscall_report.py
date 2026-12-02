@@ -189,15 +189,10 @@ GUARD_BASE_SPREAD = 1.5
 # would gate on the noise in that subtraction rather than on the touch.
 GUARD_MIN_SIGNAL_SHARE = 0.10
 
-# The floor a cell already in the reference is held to when it is checked.
-# Admission and checking are separate decisions: a cell admitted at 10.1% will,
-# on some later run, measure 9.9% -- the depth-16 K=1 first touch sits right
-# on the line -- and dropping it then reports a guard that measured cleanly as
-# "not measured". Half the admission floor is still far from the regime the
-# floor exists for: with every row under GUARD_MAX_CV, the subtraction's error
-# at a 5% share is a fraction of GUARD_TOLERANCE, so it cannot fire the alarm
-# on noise. A cell that falls below this has moved by 2x relative to its
-# frames, which is worth a reference regeneration in itself.
+# Cells already in the reference are held to half the admission floor, so a
+# cell admitted just above it is not dropped by a run that lands just below.
+# This relies on the bench pool's CVs (around 0.1%), not on GUARD_MAX_CV: at a
+# 5% share and 5% CV the subtraction's error exceeds GUARD_TOLERANCE.
 GUARD_KEEP_SIGNAL_SHARE = GUARD_MIN_SIGNAL_SHARE / 2
 
 STORAGE_COLD_NOTE = (
@@ -1970,8 +1965,8 @@ def guardable(measured, sd, referenced=()):
 
     `referenced` is the set of guard keys a committed reference already
     carries. A storage cell in it is held to GUARD_KEEP_SIGNAL_SHARE rather
-    than GUARD_MIN_SIGNAL_SHARE, so a cell admitted just above the floor is
-    not dropped -- and failed as unmeasured -- by a run that lands just below.
+    than GUARD_MIN_SIGNAL_SHARE. A cell admitted just above the floor is then
+    not reported as unmeasured by a run that lands just below.
 
     Four families. `syscall/<name>` is an entry row: the production path for
     one call, which is what a contract pays. `storage/<family>/<depth>/<keys>`

@@ -838,13 +838,7 @@ class GateTests(unittest.TestCase):
         return run
 
     def test_a_referenced_cell_just_under_the_floor_is_still_checked(self):
-        """Admission is not re-litigated on every run.
-
-        The depth-16 K=1 first touch was admitted a hair over
-        GUARD_MIN_SIGNAL_SHARE and a later run measured it a hair under, with
-        a CV of 0.07%. That is the same cell measured equally well, so the
-        gate checks it rather than failing it as unmeasured.
-        """
+        """A referenced cell a hair under the admission floor is still checked."""
         key = "storage/NNIntGetFirstTouch/16/1"
         admitted = self.share_run(report.GUARD_MIN_SIGNAL_SHARE + 0.005)
         text = reference_text(admitted)
