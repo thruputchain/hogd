@@ -162,9 +162,7 @@ HogDbSchedRpc::commit_block(BlockID id, ConsensusValue value,
   // scope: commit_block must stay synchronous.
   std::scoped_lock write_pass(ctx_.ramdb_write_pass_lock());
 
-  // Debug invariants live entirely inside the write pass: other write passes
-  // (the native-token-age batch) read invariants_, so installing or clearing
-  // it outside the lock races them.
+  // Install/clear inside the write pass: other write passes read invariants_.
   if constexpr (is_debug_build()) {
     ctx_.get_db().enable_debug_invariants(ctx_.get_cost_model(),
                                           ctx_.get_shard_identity());
