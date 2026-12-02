@@ -44,6 +44,7 @@
 #include "hogd/xdr/protocol_token.h"
 #include "indexer.hh"
 #include "network.hh"
+#include "operator.hh"
 #include "proposal.hh"
 #include "proposal_hash.h"
 #include "rpc_types.hh"
@@ -240,33 +241,42 @@ wait_for_condition(Predicate &&predicate, std::chrono::milliseconds timeout)
   return true;
 }
 
+// An outbox origin and its first, empty block.
+std::pair<IndexerOutboxOrigin, IndexerCommittedBlock>
+make_first_outbox_block()
+{
+  IndexerOutboxOrigin origin{};
+  origin.protocol = version::kHogdProtocol();
+  origin.first_height = IndexDB::kFirstOutboxBlockHeight;
+  std::ranges::fill(origin.first_prev_hash, 0x42);
+  ProposalTxs proposal{};
+  ConsensusValue value{};
+  value.prev_hash = origin.first_prev_hash;
+  value.proposal_header.block_height = origin.first_height;
+  value.proposal_header.block_timepoint = 1000;
+  value.proposal_header.events_hash = compute_indexer_outbox_event_root({}, {});
+  auto txs_root = compute_indexer_txs_root(/*tx_bodies=*/{});
+  CHECK(txs_root.has_value());
+  value.proposal_header.txs_hash = *txs_root;
+  value.proposal_txs_hash = proposal_txs_compatibility_hash(proposal);
+  IndexerCommittedBlockPayload payload{
+      .format_version = kIndexerOutboxFormatVersion,
+      .consensus_value = std::move(value),
+  };
+  auto block = make_indexer_committed_block(payload)();
+  CHECK(block.has_value());
+  return {std::move(origin), std::move(*block)};
+}
+
 class CaughtUpPullRpc {
 public:
   using rpc_service = EventIndexer1;
 
   CaughtUpPullRpc()
   {
-    origin_.protocol = version::kHogdProtocol();
-    origin_.first_height = IndexDB::kFirstOutboxBlockHeight;
-    std::ranges::fill(origin_.first_prev_hash, 0x42);
-    ProposalTxs proposal{};
-    ConsensusValue value{};
-    value.prev_hash = origin_.first_prev_hash;
-    value.proposal_header.block_height = origin_.first_height;
-    value.proposal_header.block_timepoint = 1000;
-    value.proposal_header.events_hash =
-        compute_indexer_outbox_event_root({}, {});
-    auto txs_root = compute_indexer_txs_root(/*tx_bodies=*/{});
-    CHECK(txs_root.has_value());
-    value.proposal_header.txs_hash = *txs_root;
-    value.proposal_txs_hash = proposal_txs_compatibility_hash(proposal);
-    IndexerCommittedBlockPayload payload{
-        .format_version = kIndexerOutboxFormatVersion,
-        .consensus_value = std::move(value),
-    };
-    auto block = make_indexer_committed_block(payload)();
-    CHECK(block.has_value());
-    block_ = std::move(*block);
+    auto [origin, block] = make_first_outbox_block();
+    origin_ = std::move(origin);
+    block_ = std::move(block);
     std::ranges::fill(notice_.tx_hash, 0x51);
     notice_.diagnostic.attempt_height = 0;
     notice_.diagnostic.cause.conflict().code = DbConflictCode::ValueMismatch;
@@ -390,6 +400,77 @@ private:
 };
 
 static_assert(is_EventIndexer1<BlockingPullRpc *, x23::MaybeAsync>);
+
+// Answers caught up twice, then not ready, then one block, then holds every
+// later pull until released. The held pull shows the state the indexer is in
+// after the first block it pulls on recovery, while it is still behind.
+class RecoveringPullRpc {
+public:
+  using rpc_service = EventIndexer1;
+
+  RecoveringPullRpc()
+  {
+    auto [origin, block] = make_first_outbox_block();
+    origin_ = std::move(origin);
+    block_ = std::move(block);
+  }
+
+  x23::Async<EventIndexerPullResult>
+  event_indexer_pull_next(EventIndexerPullRequest /*unused*/)
+  {
+    std::size_t call = 0;
+    {
+      std::lock_guard lock(mutex_);
+      call = calls_++;
+    }
+    calls_wake_.notify_all();
+    if (call == 2) {
+      co_return EventIndexerPullResult(
+          EventIndexerPullOutcome::EventIndexerPullNotReady);
+    }
+    if (call == 3) {
+      EventIndexerPullResult result(
+          EventIndexerPullOutcome::EventIndexerPullBlock);
+      result.pulled_block().origin = origin_;
+      result.pulled_block().block = block_;
+      co_return result;
+    }
+    while (call > 3 && !released_.load()) {
+      co_await released_.wait(false);
+    }
+    EventIndexerPullResult result(
+        EventIndexerPullOutcome::EventIndexerPullCaughtUp);
+    result.origin() = origin_;
+    co_return result;
+  }
+
+  static IndexerTxFailureNoticeBatch event_indexer_pull_tx_failures()
+  {
+    return {};
+  }
+
+  bool wait_for_calls(std::size_t count, std::chrono::milliseconds timeout)
+  {
+    std::unique_lock lock(mutex_);
+    return calls_wake_.wait_for(lock, timeout, [&] { return calls_ >= count; });
+  }
+
+  void release(x23::ThreadPool *pool)
+  {
+    released_.store(true);
+    released_.broadcast(pool);
+  }
+
+private:
+  IndexerOutboxOrigin origin_{};
+  IndexerCommittedBlock block_{};
+  std::mutex mutex_;
+  std::condition_variable calls_wake_;
+  std::size_t calls_ = 0;
+  x23::CoroFutex<bool> released_ = false;
+};
+
+static_assert(is_EventIndexer1<RecoveringPullRpc *, x23::MaybeAsync>);
 
 TEST(IndexerPullController, RetriesAppliesBlockAndConfirmsCurrentProgress)
 {
@@ -631,10 +712,13 @@ TEST(IndexerPullController, ReconnectsAfterEventServerTransportLoss)
             std::chrono::milliseconds(0));
       },
       std::chrono::seconds(5)));
+  // Readiness and its reason come from one snapshot.
   ASSERT_TRUE(wait_for_condition(
       [&] {
-        return Health::instance().dump_to_string()().find(
-                   "\"status\":\"error\"") != std::string::npos;
+        const OperatorStatus status = Health::instance().operator_status()();
+        return status.readiness == OperatorReadiness::OPERATOR_NOT_READY &&
+               std::string_view(status.readiness_detail) ==
+                   "lost the event server connection";
       },
       std::chrono::seconds(5)))
       << Health::instance().dump_to_string()();
@@ -651,6 +735,87 @@ TEST(IndexerPullController, ReconnectsAfterEventServerTransportLoss)
   EXPECT_TRUE(controller.wait_until_caught_up_for(std::chrono::seconds(5)));
   EXPECT_NE(Health::instance().dump_to_string()().find("\"status\":\"ok\""),
             std::string::npos);
+}
+
+// A following indexer pulls each new block before it is caught up again. It
+// stays ready through that; only losing the event server makes it not ready.
+TEST(IndexerPullController, StaysReadyWhileFollowing)
+{
+  TmpDir event_dir;
+  TmpDir indexer_dir;
+  ConsensusValue genesis{};
+  genesis.proposal_header.block_height = 0;
+  EventRPCContext event(event_dir.directory());
+  ASSERT_TRUE(event.reconcile_outbox_tip(0, genesis)().has_value());
+  ConsensusValue tip = commit_block(event, 1, 1, sha256(genesis));
+  EventIndexerServer event_server(event);
+  const std::uint16_t event_port =
+      event_server.start_server(x23::HostPort{"127.0.0.1", 0});
+  auto db = IndexDB::make_new(std::filesystem::path(indexer_dir.directory()) /
+                              "indexer-db");
+  ASSERT_TRUE(db.has_value()) << db.error();
+  RecentTxFailureCache failures;
+  IndexerPullControllerOptions options;
+  options.caught_up_poll_delay = std::chrono::milliseconds(1);
+  IndexerPullController controller(
+      std::string(x23::HostPort{"127.0.0.1", event_port}.show()), *db, failures,
+      options);
+  controller.wait_until_caught_up();
+  // mark_caught_up publishes kOk just after it wakes the waiter.
+  ASSERT_TRUE(wait_for_condition(
+      [] { return Health::instance().status()() == Health::Status::kOk; },
+      std::chrono::seconds(5)));
+
+  std::atomic<bool> left_ready = false;
+  std::jthread watcher([&](const std::stop_token &stop) {
+    while (!stop.stop_requested()) {
+      if (Health::instance().status()() != Health::Status::kOk) {
+        left_ready = true;
+      }
+    }
+  });
+  for (BlockHeight height = 2; height <= 5; ++height) {
+    tip = commit_block(event, height, height, sha256(tip));
+    ASSERT_TRUE(
+        wait_for_condition([&] { return *db->latest_block() == height; },
+                           std::chrono::seconds(5)));
+  }
+  watcher.request_stop();
+  watcher.join();
+  EXPECT_FALSE(left_ready);
+}
+
+// After it has caught up once, the first block the indexer pulls on recovery
+// makes it ready again, while it is still behind: lag is not a readiness
+// condition (protocol/docs/rpc-conventions.md).
+TEST(IndexerPullController, ReadyAgainOnFirstBlockAfterRecovery)
+{
+  TmpDir indexer_dir;
+  auto db = IndexDB::make_new(std::filesystem::path(indexer_dir.directory()) /
+                              "indexer-db");
+  ASSERT_TRUE(db.has_value()) << db.error();
+  RecentTxFailureCache failures;
+  RpcServer<RecoveringPullRpc> event_server;
+  const std::uint16_t event_port =
+      event_server.start_server(x23::HostPort{"127.0.0.1", 0});
+  x23::Defer release_server_calls(
+      [&] { event_server.impl()->release(&event_server.cp_.pool_); });
+  IndexerPullControllerOptions options;
+  options.retry_delay = std::chrono::milliseconds(1);
+  options.caught_up_poll_delay = std::chrono::milliseconds(1);
+  IndexerPullController controller(
+      std::string(x23::HostPort{"127.0.0.1", event_port}.show()), *db, failures,
+      options);
+
+  // Pull 4 is held, so the indexer has applied the block from pull 3 and
+  // nothing has changed its status since.
+  ASSERT_TRUE(event_server.impl()->wait_for_calls(5, std::chrono::seconds(5)));
+  EXPECT_EQ(*db->latest_block(), IndexDB::kFirstOutboxBlockHeight);
+  EXPECT_FALSE(
+      controller.wait_until_caught_up_for(std::chrono::milliseconds(0)));
+  const OperatorStatus status = Health::instance().operator_status()();
+  EXPECT_EQ(status.readiness, OperatorReadiness::OPERATOR_READY);
+  EXPECT_EQ(std::string_view(status.readiness_detail), "");
 }
 
 TEST(IndexerPullController, DestructionCancelsBlockedPull)

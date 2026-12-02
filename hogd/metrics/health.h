@@ -10,6 +10,7 @@
 #include "hogd/base/os.h"
 #include "hogd/base/time.h"
 #include "hogd/base/types.h"
+#include "operator.hh"
 #include "types.hh"
 #include "x23/async.h"
 #include "x23/corosync.h"
@@ -17,31 +18,35 @@
 
 namespace hogd {
 
-// Writes the current health status of the process to a file of disk on a
-// periodic basis (default = 1 second). This file is hosted with a web service
-// at the [/health] URL.
+// The process's operator status: role, build, readiness, and its main
+// position. The HTTP /health JSON (protocol/schemas/health-v1.json) and the
+// operator program (protocol/operator.x) both render this one state, so they
+// cannot disagree.
 //
 // Example:
-// Health::instance().set_status(Health::Status::kOk);
-// Health::instance().set_current_block_height(11);
-// ...
-//
-// The health status is hosted via the http service in [hogd/http/], which calls
-// [dump_to_string()] in this class.
+// Health::instance().set_role("indexer", "indexed")();
+// Health::instance().set_status(Health::Status::kOk)();
+// Health::instance().set_current_block_height(11)();
 class Health {
 public:
   enum class Status {
     kStarting,
     kOk,
-    kError,
+    kError, // was ready and is not
   };
 
   // Returns the [Health] singleton instance.
   static Health &instance();
 
   x23::Async<std::string> dump_to_string();
+  x23::Async<OperatorStatus> operator_status();
+  x23::Async<Status> status();
 
-  x23::Async<void> set_status(Status status);
+  // Names what this process does and, when it has one, the position that
+  // current_block_height reports. Call once at startup.
+  x23::Async<void> set_role(std::string role, std::string main_position = {});
+  // [detail] says why the process is not ready; it is cleared on every call.
+  x23::Async<void> set_status(Status status, std::string detail = {});
   x23::Async<void> set_current_block_height(BlockHeight current_block_height);
 
   // Disable copy and move.
@@ -58,17 +63,11 @@ private:
     std::string format() const { return UtcTime(timestamp).iso8601(); }
   };
 
-  static constexpr std::chrono::seconds kDefaultWritePeriod =
-      std::chrono::seconds(1);
-
   // [Health] should only be used via the singleton instance.
-  Health()
-  {
-    process_name_ = read_process_name();
-    pid_ = getpid();
-    executable_path_ = x23::getprogpath();
-    last_updated_timestamp_.timestamp = std::chrono::system_clock::now();
-  }
+  Health();
+
+  // The operator status; /health renders this same value. Caller holds lock_.
+  OperatorStatus status_locked() const;
 
   void update_timestamp()
   {
@@ -81,7 +80,10 @@ private:
   std::string process_name_;
   pid_t pid_;
   std::string executable_path_;
+  std::string role_;
+  std::string main_position_;
   Status status_ = Status::kStarting;
+  std::string status_detail_;
   Timestamp last_updated_timestamp_;
   BlockHeight current_block_height_ = -1;
 };

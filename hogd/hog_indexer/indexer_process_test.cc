@@ -5,6 +5,8 @@
 #include <format>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <thread>
 // NOLINTNEXTLINE(modernize-deprecated-headers)
 #include <signal.h>
 #include <tuple>
@@ -14,6 +16,7 @@
 #include "consensus.hh"
 #include "event_rpc.hh"
 #include "hogd/base/daemon_process_test.h"
+#include "hogd/base/json.h"
 #include "hogd/base/log.h"
 #include "hogd/base/rpc_client.h"
 #include "hogd/base/test.h"
@@ -24,8 +27,10 @@
 #include "hogd/hog_event/rpc_from_sched.h"
 #include "hogd/hog_indexer/db.h"
 #include "hogd/hog_indexer/status.h"
+#include "hogd/http/http_test.h"
 #include "hogd/xdr/indexer_payload_validation.h"
 #include "indexer.hh"
+#include "operator.hh"
 #include "pagination.hh"
 #include "proposal.hh"
 #include "proposal_hash.h"
@@ -105,6 +110,53 @@ query_latest_block(std::uint16_t port)
                     static_cast<int>(result.outcome())));
   }
   return result.page().latest_block;
+}
+
+OperatorStatus
+query_operator_status(std::uint16_t port)
+{
+  // No retry: the listener is bound before its port is logged.
+  auto client = make_rpc_client<Operator1>(x23::HostPort{"127.0.0.1", port})();
+  if (!client.has_value()) {
+    throw std::runtime_error(
+        std::format("indexer operator connect failed: {}",
+                    client.error().error_code().message()));
+  }
+  return client->operator_status()();
+}
+
+// Returns the whole HTTP response: status line, headers, and body.
+std::string
+http_get(std::uint16_t port, std::string_view path)
+{
+  return request(port, std::format("GET {} HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                                   path));
+}
+
+json::Value
+health_json(std::uint16_t port)
+{
+  const std::string response = http_get(port, "/health");
+  const std::size_t body = response.find("\r\n\r\n");
+  CHECK(body != std::string::npos);
+  auto parsed = json::parse(response.substr(body + 4));
+  CHECK(parsed.has_value());
+  return std::move(*parsed);
+}
+
+template<typename Predicate>
+bool
+eventually(Predicate &&predicate)
+{
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  while (!predicate()) {
+    if (std::chrono::steady_clock::now() >= deadline) {
+      return false;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  return true;
 }
 
 TEST(HogIndexerProcess, BlockLookupNotReadyIsATransportError)
@@ -228,6 +280,95 @@ TEST(HogIndexerProcess, RecoversAfterUncleanKillAndResumesPull)
   EXPECT_EQ(refs.page().latest_block, 2);
 
   EXPECT_EQ(restarted.kill_unclean(), SIGKILL);
+}
+
+// The operator listener opens before startup replay, so a replay that cannot
+// finish reads as STARTING, not as a refused connection.
+TEST(HogIndexerProcess, OperatorStatusIsStartingBeforeCatchUp)
+{
+  TmpDir indexer_dir;
+  // Nothing listens on port 1, so the indexer never finishes replay.
+  auto indexer = DaemonProcess::start(
+      HOG_INDEXER_BINARY,
+      {"--event-addr", "127.0.0.1:1", "--db-path",
+       (std::filesystem::path(indexer_dir.directory()) / "indexer-db").string(),
+       "--bind-ip", "127.0.0.1", "--block-explorer-port", "0", "--metrics-port",
+       "0", "--operator-port", "0"});
+  indexer.wait_until_log_contains("PORT indexer.operator=");
+  const std::uint16_t operator_port = indexer.require_port("indexer.operator");
+  const std::uint16_t metrics_port = indexer.require_port("indexer.metrics");
+
+  // The listener opens before the DB and the pull controller, so wait for the
+  // controller to set its reason.
+  OperatorStatus status;
+  ASSERT_TRUE(eventually([&] {
+    status = query_operator_status(operator_port);
+    return !status.readiness_detail.empty();
+  }));
+  EXPECT_EQ(std::string_view(status.role), "indexer");
+  EXPECT_EQ(status.readiness, OperatorReadiness::OPERATOR_STARTING);
+  EXPECT_EQ(std::string_view(status.readiness_detail),
+            "connecting to the event server");
+
+  const json::Value health = health_json(metrics_port);
+  // NOLINTBEGIN(bugprone-unchecked-optional-access)
+  EXPECT_EQ(*health.find("readiness")->as_string(), "starting");
+  EXPECT_EQ(*health.find("role")->as_string(), "indexer");
+  // NOLINTEND(bugprone-unchecked-optional-access)
+  EXPECT_NE(http_get(metrics_port, "/readyz")
+                .find("HTTP/1.1 503 Service Unavailable\r\n"),
+            std::string::npos);
+  EXPECT_THROW(indexer.require_port("indexer.block_explorer"),
+               std::runtime_error);
+}
+
+// The x23 reply, /health, and the metrics gauge report one height.
+TEST(HogIndexerProcess, OperatorStatusHealthAndMetricsAgree)
+{
+  TmpDir event_dir;
+  TmpDir indexer_dir;
+  ConsensusValue genesis{};
+  genesis.proposal_header.block_height = 0;
+  EventRPCContext event(event_dir.directory());
+  ASSERT_TRUE(event.reconcile_outbox_tip(0, genesis)().has_value());
+  EventIndexerServer event_server(event);
+  const std::uint16_t event_port =
+      event_server.start_server(x23::HostPort{"127.0.0.1", 0});
+  ConsensusValue block_one = commit_empty_block(event, 1, 1, sha256(genesis));
+  std::ignore = commit_empty_block(event, 2, 2, sha256(block_one));
+
+  auto indexer = DaemonProcess::start(
+      HOG_INDEXER_BINARY,
+      {"--event-addr",
+       std::string(x23::HostPort{"127.0.0.1", event_port}.show()), "--db-path",
+       (std::filesystem::path(indexer_dir.directory()) / "indexer-db").string(),
+       "--bind-ip", "127.0.0.1", "--block-explorer-port", "0", "--metrics-port",
+       "0", "--operator-port", "0"});
+  indexer.wait_until_log_contains("indexer initialization complete.");
+  const std::uint16_t operator_port = indexer.require_port("indexer.operator");
+  const std::uint16_t metrics_port = indexer.require_port("indexer.metrics");
+
+  const OperatorStatus status = query_operator_status(operator_port);
+  EXPECT_EQ(status.readiness, OperatorReadiness::OPERATOR_READY);
+  EXPECT_TRUE(status.readiness_detail.empty());
+  ASSERT_EQ(status.positions.size(), 1U);
+  EXPECT_EQ(std::string_view(status.positions[0].name), "indexed");
+  EXPECT_EQ(status.positions[0].height, 2);
+
+  const json::Value health = health_json(metrics_port);
+  // NOLINTBEGIN(bugprone-unchecked-optional-access)
+  EXPECT_EQ(*health.find("readiness")->as_string(), "ready");
+  EXPECT_EQ(*health.find("current_block_height")->as_integer(), 2);
+  const json::Value &position = health.find("positions")->as_array()[0];
+  EXPECT_EQ(*position.find("name")->as_string(), "indexed");
+  EXPECT_EQ(*position.find("height")->as_integer(), 2);
+  // NOLINTEND(bugprone-unchecked-optional-access)
+
+  EXPECT_NE(http_get(metrics_port, "/metrics")
+                .find("\nindexer_contiguous_height 2\n"),
+            std::string::npos);
+  EXPECT_NE(http_get(metrics_port, "/readyz").find("HTTP/1.1 200 OK\r\n"),
+            std::string::npos);
 }
 
 } // namespace

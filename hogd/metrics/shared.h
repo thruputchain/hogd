@@ -50,6 +50,25 @@ add_health_metrics_routes(HttpServer &server)
         .body = co_await Health::instance().dump_to_string(),
     };
   });
+  server.add_route("/livez", [] {
+    return HttpResponse{.status = 200,
+                        .content_type = "text/plain",
+                        .body = "ok\n"};
+  });
+  server.add_route("/readyz", []() -> x23::Async<HttpResponse> {
+    const Health::Status status = co_await Health::instance().status();
+    if (status == Health::Status::kOk) {
+      co_return HttpResponse{.status = 200,
+                             .content_type = "text/plain",
+                             .body = "ready\n"};
+    }
+    co_return HttpResponse{
+        .status = 503,
+        .content_type = "text/plain",
+        .body =
+            status == Health::Status::kStarting ? "starting\n" : "not_ready\n",
+    };
+  });
   server.add_route("/metrics", [] {
     sample_resident_bytes();
     return HttpResponse{
