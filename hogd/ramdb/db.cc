@@ -461,7 +461,11 @@ Database::write_snapshot(const std::string &path, uint64_t begin_lsn,
   // only allocate one head for this writer since snapshotting is
   // single-threaded anyway.
   std::string tmp_path = std::format("__{}.tmp", path);
-  DiskWriter snap_writer{*loglet_allocator_, dir_, 0};
+  // Snapshot copies run under a map bucket lock, so a blocking buffer
+  // allocation could deadlock with compaction (#4929); fail the snapshot with
+  // kNoMemory instead.
+  DiskWriter snap_writer{*loglet_allocator_, dir_, 0, nullptr,
+                         /*may_block=*/false};
   // start snap writer bg thread; this also configures writer so that
   // sync() at end of snapshotting writes a commit record for end_lsn - 1.
   snap_writer.init(end_lsn - 1, tmp_path, kMaxFileSize);

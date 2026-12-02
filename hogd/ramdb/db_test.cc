@@ -1661,6 +1661,25 @@ TEST(Loglet, CloneZeroesNextSlot)
   }));
 }
 
+// Snapshot copies allocate under a map bucket lock, so they must fail rather
+// than wait for compaction, which may need that lock (#4929).
+TEST(Loglet, NonBlockingAllocFailsAtReserve)
+{
+  auto allocator = LogletAllocator::create(2 * kLogletRegionSize, 1, [] {});
+  ASSERT_NE(allocator, nullptr);
+  UniqueLoglet held = make_unique_loglet(*allocator, LogletMode::kDiskBuffer);
+  ASSERT_TRUE(held);
+
+  // Only the compaction reserve is left.
+  EXPECT_FALSE(make_unique_loglet(*allocator, LogletMode::kDiskBuffer,
+                                  /*use_reserved=*/false,
+                                  /*may_block=*/false));
+
+  held.reset();
+  EXPECT_TRUE(make_unique_loglet(*allocator, LogletMode::kDiskBuffer,
+                                 /*use_reserved=*/false, /*may_block=*/false));
+}
+
 // Recovery must reject a snapshot commit LSN outside the filename range
 // (#4229).
 TEST_F(DatabaseTest, RecoveryRejectsSnapshotCommitLsnWrap)
