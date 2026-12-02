@@ -1638,10 +1638,10 @@ TEST(ScalableMapRecoveryConcurrency, PrepareExpandWaitsForBucketHolders)
 }
 
 // #4919: the active database now expands buckets while running, so a
-// for_each (e.g. a snapshot) can overlap prepare_expand(). The resize must wait
+// for_each (e.g. a snapshot) can overlap try_expand(). The resize must wait
 // until the iteration ends, or items moved from already-visited buckets would
 // be visited twice.
-TEST(ScalableMapRecoveryConcurrency, PrepareExpandDefersDuringForEach)
+TEST(ScalableMapRecoveryConcurrency, TryExpandDefersDuringForEach)
 {
   constexpr int kMapOrder = 2; // 4 buckets / 4 mutexes
   ErrnoStatus<Directory> dir = Directory::open_temporary();
@@ -1661,15 +1661,14 @@ TEST(ScalableMapRecoveryConcurrency, PrepareExpandDefersDuringForEach)
   s.map.for_each([&](ItemHeader *) {
     if (visited++ == 0) {
       expanded_during_iteration = std::async(std::launch::async, [&] {
-                                    return s.map.prepare_expand();
+                                    return s.map.try_expand();
                                   }).get();
     }
   });
   EXPECT_FALSE(expanded_during_iteration);
   EXPECT_EQ(visited, kItems);
 
-  ASSERT_TRUE(s.map.prepare_expand());
-  s.map.do_expand();
+  ASSERT_TRUE(s.map.try_expand());
   visited = 0;
   s.map.for_each([&](ItemHeader *) { ++visited; });
   EXPECT_EQ(visited, kItems);

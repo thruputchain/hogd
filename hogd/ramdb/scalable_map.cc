@@ -338,14 +338,18 @@ ScalableMap::apply_change(ItemHeader *hdr)
 }
 
 bool
+ScalableMap::try_expand()
+{
+  std::unique_lock iter_guard(iter_mu_, std::try_to_lock);
+  if (!iter_guard || !prepare_expand())
+    return false;
+  do_expand();
+  return true;
+}
+
+bool
 ScalableMap::prepare_expand()
 {
-  // don't resize under a running for_each or an unfinished do_expand (recovery
-  // and the background worker can both expand); the caller retries later.
-  std::unique_lock iter_guard(iter_mu_, std::try_to_lock);
-  if (!iter_guard || expanding_.load(std::memory_order_acquire))
-    return false;
-
   // calculate ideal size.
   int new_bucket_order = std::countr_zero(std::bit_floor(size()));
   if (new_bucket_order == 64) {
@@ -383,7 +387,6 @@ ScalableMap::prepare_expand()
 
   // setup resizing.
   expanded_idx_.store(0, std::memory_order_relaxed);
-  expanding_.store(true, std::memory_order_relaxed);
   return true;
 }
 
@@ -420,7 +423,6 @@ ScalableMap::do_expand()
 
   assert(expanded_idx_.load() == old_size_);
   info("finished expanding in {:.3f} seconds", time.elapsed());
-  expanding_.store(false, std::memory_order_release);
 }
 
 bool

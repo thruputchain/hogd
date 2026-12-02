@@ -96,16 +96,21 @@ public:
   // under the per-bucket lock so it is safe alongside the background compactor.
   DBStatus<void> apply_change(ItemHeader *hdr);
 
-  // prepare_expand prepares to grow the map. It locks all buckets across the
-  // realloc so concurrent accessors (the compactor) stay safe. It returns false
-  // without expanding while a for_each is running (it may already have passed
-  // buckets whose items would move) or a previous expansion is unfinished. If
-  // it returns true, the caller must call do_expand.
+  // prepare_expand prepares to grow the map. Call it from a single thread; it
+  // locks all buckets across the realloc so concurrent accessors (the
+  // compactor) stay safe. do_expand performs the expansion if it returns true.
+  // Neither excludes for_each; use try_expand when one may be running.
   bool prepare_expand();
 
   // do_expand is concurrent and does not pause operations on the map. It should
   // be called after prepare_expand to finish expanding.
   void do_expand();
+
+  // try_expand runs prepare_expand and do_expand unless a for_each is running,
+  // and keeps for_each out until it finishes. A for_each that overlapped could
+  // visit moved items twice, or hold a bucket mutex do_expand needs while its
+  // callback waits on the compactor. It returns true if the map was expanded.
+  bool try_expand();
 
   // modify_locked finds an item for a given key, and runs fn on it with
   // the bucket lock held. It returns true if the item was found.
@@ -181,9 +186,7 @@ private:
   size_t old_size_;
   // the buckets expanded so far during resizing.
   std::atomic<size_t> expanded_idx_;
-  // set by prepare_expand and cleared when do_expand fully returns.
-  std::atomic<bool> expanding_{false};
-  // held shared by for_each*; prepare_expand try-locks it exclusively.
+  // held shared by for_each*; try_expand try-locks it exclusively.
   std::shared_mutex iter_mu_;
   // locks to protect the buckets (not 1:1 with buckets_).
   std::vector<std::mutex> mutexes_;
