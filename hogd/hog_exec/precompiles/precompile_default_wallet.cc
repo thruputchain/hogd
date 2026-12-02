@@ -178,7 +178,10 @@ invoke_child(NativeSyscallContext &ctx, ContractAddress const &target,
         WalletException{WalletError::CallFaulted});
   }
 
-  // Fetch the child's return or abort payload as the SDK does.
+  // Fetch the child's return or abort payload as the SDK does. Allocating
+  // before GetReturnedBuffer's gas check is fine: the length is capped by
+  // max_return_buffer_len, and the child's Return already made an unmetered
+  // host copy of the same size (#4925).
   std::vector<uint8_t> return_buf(outputs.return_buffer_len);
   RuntimeMemoryLength return_written = 0;
   uint32_t returned_auth_token_start = 0;
