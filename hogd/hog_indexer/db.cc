@@ -2699,9 +2699,7 @@ IndexDB::get_transactions_by_address(AddressTransactionQuery const &query) const
   Position last_emitted{};
   bool any_emitted = false;
   while (page.refs.size() < limit && iter.has_current()) {
-    // Refs come straight from the ROOT_TX key. Only the resume cursor is
-    // hydrated above; hydrating every row would read and hash a full body
-    // per lightweight ref.
+    // Refs come from the ROOT_TX key; only the resume cursor is hydrated above.
     Position const pos = iter.current();
     TransactionRef ref;
     ref.tx_hash = pos.tx;
