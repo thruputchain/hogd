@@ -5,15 +5,19 @@
 #include <format>
 #include <string>
 #include <string_view>
+#include <unistd.h>
 #include <utility>
 
 #include "hogd/base/json.h"
+#include "hogd/base/log.h"
+#include "hogd/base/os.h"
 #include "hogd/version.h"
 #include "hogd/xdr/protocol_token.h"
 #include "operator.hh"
 #include "types.hh"
 #include "x23/async.h"
 #include "x23/corosync.h"
+#include "x23/progname.h"
 
 namespace hogd {
 namespace {

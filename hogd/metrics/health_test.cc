@@ -158,12 +158,15 @@ TEST_F(HealthTest, ReadinessFollowsStatus)
     std::string_view readiness;
     OperatorReadiness wire;
   };
-  for (const Case &c :
-       {Case{Health::Status::kStarting, "starting",
-             OperatorReadiness::OPERATOR_STARTING},
-        Case{Health::Status::kOk, "ready", OperatorReadiness::OPERATOR_READY},
-        Case{Health::Status::kError, "not_ready",
-             OperatorReadiness::OPERATOR_NOT_READY}}) {
+  for (const Case &c : {Case{.status = Health::Status::kStarting,
+                             .readiness = "starting",
+                             .wire = OperatorReadiness::OPERATOR_STARTING},
+                        Case{.status = Health::Status::kOk,
+                             .readiness = "ready",
+                             .wire = OperatorReadiness::OPERATOR_READY},
+                        Case{.status = Health::Status::kError,
+                             .readiness = "not_ready",
+                             .wire = OperatorReadiness::OPERATOR_NOT_READY}}) {
     Health::instance().set_status(c.status, "why")();
     auto parsed = json::parse(Health::instance().dump_to_string()());
     ASSERT_TRUE(parsed.has_value()) << parsed.error().message;
