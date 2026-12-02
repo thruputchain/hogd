@@ -1339,6 +1339,63 @@ TEST_F(SyscallOutputTraceTest, DeployAddressTracesAreExact)
   ASSERT_EQ(handler.try_commit_transaction()(), ExecResult::ExecResultOK);
 }
 
+// GetContractHash records the address it was given, if any, and the hash it
+// reported, absent when nothing is deployed there.
+TEST_F(SyscallOutputTraceTest, GetContractHashTracesAreExact)
+{
+  static constexpr ContractAddress kEmptyAddr = make_contract_address(9);
+  const SHA256Hash own_hash = sha256(*make_native_contract(0));
+
+  auto context = make_single_contract_context(
+      [own_hash](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
+        SHA256Hash hash{};
+        bool deployed = true;
+        auto miss =
+            co_await ctx.syscall<SyscallNo::kGetContractHash>(&kEmptyAddr, hash,
+                                                              deployed);
+        if (!miss.has_value() ||
+            miss.value() != SyscallErrorCode::kSyscallErrorCodeNone ||
+            deployed) {
+          co_return InvokeError{InvokeErrorCode::Deterministic};
+        }
+        auto own = co_await ctx.syscall<SyscallNo::kGetContractHash>(
+            static_cast<const ContractAddress *>(nullptr), hash, deployed);
+        if (!own.has_value() ||
+            own.value() != SyscallErrorCode::kSyscallErrorCodeNone ||
+            !deployed || hash != own_hash) {
+          co_return InvokeError{InvokeErrorCode::Deterministic};
+        }
+        co_return InvokeStatus<void>{};
+      });
+
+  auto handler = make_new_system_call_handler(make_tx(), *context);
+  handler.enable_tracing();
+  ASSERT_TRUE(handler.root_invoke()().is_root_success());
+
+  GasCursor gas{kGasLimit};
+  SyscallTraceVec expected;
+  {
+    // A miss records outputs with contract_hash omitted, not zeroed.
+    SyscallTraceBody body(SyscallNo::kGetContractHash);
+    body.get_contract_hash().inputs.address = kEmptyAddr;
+    body.get_contract_hash().outputs = SyscallGetContractHashOutputs{};
+    expected.push_back(step_entry(gas, 0, std::move(body), ok_status()));
+  }
+  {
+    SyscallTraceBody body(SyscallNo::kGetContractHash);
+    SyscallGetContractHashOutputs outputs;
+    outputs.contract_hash = own_hash;
+    body.get_contract_hash().outputs = std::move(outputs);
+    expected.push_back(step_entry(gas, 0, std::move(body), ok_status()));
+  }
+
+  ASSERT_NE(handler.get_trace(), nullptr);
+  ASSERT_EQ(handler.get_trace()->system_calls, expected)
+      << x23::show(handler.get_trace()->system_calls);
+
+  ASSERT_EQ(handler.try_commit_transaction()(), ExecResult::ExecResultOK);
+}
+
 // BytestringGet follows the same truncation convention as ConsumeAuthToken
 // and RetrocausalQueueConsume: the trace records the FULL stored value while
 // the caller's undersized buffer receives the prefix and written_len reports

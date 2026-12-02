@@ -56,7 +56,8 @@ public:
                   InvokeFlagSet flags, size_t event_count,
                   std::vector<RegisteredAuthToken> &&forwarded_auth_tokens,
                   uint32_t inherited_try_invoke_depth,
-                  NetworkConfigParams const &params);
+                  NetworkConfigParams const &params,
+                  std::optional<SHA256Hash> code_hash);
 
   // Disable copy construction/assignment but allow move ctor
   InvocationFrame(InvocationFrame const &) = delete;
@@ -67,6 +68,10 @@ public:
 
   ContractAddress const &address() const { return address_; }
   Calldata const &calldata() const { return calldata_; }
+  // The hash of the code this frame runs, fixed when the frame starts. Every
+  // frame SystemCallHandler::invoke() starts has one; a frame a test opens
+  // with no code behind it has none.
+  std::optional<SHA256Hash> const &code_hash() const { return code_hash_; }
 
   // The value of the last _child_ call frame's return value.
   // Set to nullopt before any child call happens.
@@ -291,6 +296,7 @@ public:
 private:
   ContractAddress address_;
   Calldata calldata_;
+  std::optional<SHA256Hash> code_hash_;
 
   // buffer to return to parent
   InvocationFrameOutput to_return_output_ =
@@ -346,6 +352,12 @@ public:
     return frame_stack_.back().address();
   }
 
+  std::optional<SHA256Hash> const &get_current_code_hash() const
+  {
+    assert(!frame_stack_.empty());
+    return frame_stack_.back().code_hash();
+  }
+
   void
   set_active_frame_return(InvocationFrameOutput &&return_output,
                           std::vector<uint32_t> &&returned_auth_token_ids = {})
@@ -365,9 +377,12 @@ public:
   // The tokens MUST be owned by the parent frame; the caller checks. Consumes
   // the list; the parent's owned set is untouched until the child commits.
   // Admission failure is a clean no-op that returns Unrecoverable (#3058).
+  //
+  // code_hash is the hash of the code the frame runs, if it runs any.
   [[nodiscard]] SystemStatus<void>
   start_frame(ContractAddress const &address, Calldata &&calldata,
-              InvokeFlagSet flags, ValidatedAuthTokens &&owned_auth_tokens);
+              InvokeFlagSet flags, ValidatedAuthTokens &&owned_auth_tokens,
+              std::optional<SHA256Hash> code_hash = std::nullopt);
   // Returns a pair of the InvokeResult and a bool indicating whether the frame
   // was manually reverted.
   // If try_invoke_conflict_out is non-null and this frame is a proposal-mode

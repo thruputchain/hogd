@@ -907,8 +907,11 @@ SystemCallHandler::invoke(ContractAddress const &address,
   // a catch handler, so the arms below only log and leave this value in place.
   SystemStatus<std::unique_ptr<Runtime>> runtime =
       SystemError{SystemErrorCode::Unrecoverable};
+  // Set whenever the runtime is non-null; the frame records it for
+  // GetContractHash.
+  SHA256Hash code_hash{};
   try {
-    runtime = co_await resolve_runtime(address);
+    runtime = co_await resolve_runtime(address, code_hash);
   } catch (std::exception const &e) {
     report_dropped_log(e.what());
   } catch (...) {
@@ -950,8 +953,8 @@ SystemCallHandler::invoke(ContractAddress const &address,
   // protected body runs, so a copy could throw std::bad_alloc across that
   // noexcept boundary and terminate the executor. The move is allocation-free
   // and invocation is unused afterward (#3058).
-  auto start_status =
-      start_frame(std::move(invocation), flags, std::move(owned_auth_tokens));
+  auto start_status = start_frame(std::move(invocation), flags,
+                                  std::move(owned_auth_tokens), code_hash);
   if (!start_status.has_value()) {
     // Child frame admission failed under memory pressure. start_frame() rolled
     // back the invocation stack, so no child frame is present and
@@ -996,7 +999,8 @@ SystemCallHandler::invoke(ContractAddress const &address,
 
 SystemStatus<std::unique_ptr<InvocationFrameTrace>>
 SystemCallHandler::start_frame(Invocation invocation, InvokeFlagSet flags,
-                               ValidatedAuthTokens owned_auth_tokens) noexcept
+                               ValidatedAuthTokens owned_auth_tokens,
+                               std::optional<SHA256Hash> code_hash) noexcept
 {
   assert(!last_frame_finished_);
   std::unique_ptr<InvocationFrameTrace> stashed_parent_trace = nullptr;
@@ -1040,7 +1044,8 @@ SystemCallHandler::start_frame(Invocation invocation, InvokeFlagSet flags,
       return invocation_frame_stack_.start_frame(invocation.invoked_address,
                                                  std::move(invocation.calldata),
                                                  flags,
-                                                 std::move(owned_auth_tokens));
+                                                 std::move(owned_auth_tokens),
+                                                 code_hash);
     } catch (std::exception const &e) {
       guarded_log("frame-admission failure diagnostic", [&] {
         error("unrecoverable: frame admission threw: {}", e.what());
@@ -1465,7 +1470,8 @@ SystemCallHandler::resolve_contract(SHA256Hash const &hash) const
 }
 
 x23::Async<SystemStatus<std::unique_ptr<Runtime>>>
-SystemCallHandler::resolve_runtime(ContractAddress const &addr)
+SystemCallHandler::resolve_runtime(ContractAddress const &addr,
+                                   SHA256Hash &code_hash_out)
 {
   // Check the snapshot for a deployed contract; on a hit, the returned entry
   // carries the back-pointer to its (eagerly translated) code.
@@ -1476,6 +1482,7 @@ SystemCallHandler::resolve_runtime(ContractAddress const &addr)
   }
   const DeployedContract *deployed = *deployed_expect;
   if (deployed != nullptr) {
+    code_hash_out = deployed->hash.hash;
     co_return co_await runtime_context_.make_new_runtime(*deployed, this);
   }
 
@@ -1496,10 +1503,52 @@ SystemCallHandler::resolve_runtime(ContractAddress const &addr)
   if (!local_hash) {
     co_return nullptr;
   }
+  code_hash_out = local_hash->hash;
   // Tx-local deployment or root default-wallet fallback: no cache entry
   // (entry stays null; the engine falls back to resolve_contract).
   co_return co_await runtime_context_.make_new_runtime(
       DeployedContract{*local_hash}, this);
+}
+
+x23::Async<SystemStatus<std::optional<SHA256Hash>>>
+SystemCallHandler::get_deployed_code_hash(ContractAddress const &addr)
+{
+  // The lookups resolve_runtime() makes, in its order, without its root
+  // default-wallet fallback.
+  //
+  // A miss inserts into the block-scoped deployment cache, which can throw
+  // std::bad_alloc. This runs in a syscall body, so translate that into an
+  // unrecoverable error as invoke() does (issue #3363).
+  SystemStatus<const DeployedContract *> deployed_expect =
+      SystemError{SystemErrorCode::Unrecoverable};
+  try {
+    deployed_expect = co_await snapshot_cache_.try_get_deployed_contract(addr);
+  } catch (std::exception const &e) {
+    report_dropped_log(e.what());
+  } catch (...) {
+    report_dropped_log("unknown exception");
+  }
+  if (!deployed_expect) {
+    co_return deployed_expect.error();
+  }
+  if (const DeployedContract *deployed = *deployed_expect) {
+    co_return deployed->hash.hash;
+  }
+  if (auto local =
+          invocation_frame_stack_.lookup_locally_deployed_contract(addr)) {
+    co_return local->hash;
+  }
+  co_return std::nullopt;
+}
+
+x23::Async<SystemStatus<std::optional<SHA256Hash>>>
+SystemCallHandler::get_current_code_hash()
+{
+  assert(!invocation_frame_stack_.empty());
+  if (auto const &running = invocation_frame_stack_.get_current_code_hash()) {
+    co_return *running;
+  }
+  co_return co_await get_deployed_code_hash(get_current_address());
 }
 
 Calldata const &

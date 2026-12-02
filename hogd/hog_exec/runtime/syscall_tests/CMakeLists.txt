@@ -2,6 +2,7 @@
 # parsing and aliasing, faults, gas, and the error each syscall reports.
 add_library(syscall_test_objects OBJECT
   bytestring_limit_test.cc
+  get_contract_hash_test.cc
   input_alias_test_rv32_test.cc
   math_syscall_test_rv32_test.cc
   nnint_add_test.cc

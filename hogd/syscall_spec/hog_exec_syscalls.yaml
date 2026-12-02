@@ -61,3 +61,6 @@ syscalls:
     async: true
   DeployContract:
     async: true
+  # Reads an address's deployment, which may not be loaded yet.
+  GetContractHash:
+    async: true
