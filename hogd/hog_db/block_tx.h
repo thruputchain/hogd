@@ -4,6 +4,7 @@
 
 #include <atomic>
 #include <optional>
+#include <type_traits>
 #include <utility>
 
 #include "db_conflict.hh"
@@ -142,7 +143,15 @@ private:
 
   HogDbDAO &db_;
   StorageCostModel cost_model_;
-  ConcurrentMap<Address, ItemLock, SipHash24Hasher> addr_balance_locks_;
+  // Skips ItemLock destructors. Only balance changes reach this map (lock(),
+  // modify_lock() and commit_change() CHECK it), so every lock in it holds no
+  // state, a BalanceLock or an ExclusiveLock, none of which owns anything (see
+  // the static_asserts below). Disposing of the map is then a plain zeroing
+  // of its head array instead of an exchange() and chain walk at every head;
+  // see ValueDisposal::kSkipDestructors.
+  ConcurrentMap<Address, ItemLock, SipHash24Hasher,
+                ValueDisposal::kSkipDestructors>
+      addr_balance_locks_;
   ConcurrentMap<ItemKey, ItemLock, SipHash24Hasher> item_locks_;
   BackgroundCommitWorker &background_commit_worker_;
   BlockHeight block_height_;
@@ -166,5 +175,11 @@ private:
 // 192 on x86 (kCacheLineSize=64), 256 on aarch64 (kCacheLineSize=256).
 static_assert(sizeof(ConcurrentMap<Address, ItemLock>::value_bucket_t) <= 256);
 static_assert(sizeof(ConcurrentMap<ItemKey, ItemLock>::value_bucket_t) <= 256);
+
+// addr_balance_locks_ never destroys its locks, so the lock states a balance
+// change can install must own nothing. ItemLock's own members are checked in
+// item_lock.h.
+static_assert(std::is_trivially_destructible_v<BalanceLock>);
+static_assert(std::is_trivially_destructible_v<ExclusiveLock>);
 
 } // namespace hogd

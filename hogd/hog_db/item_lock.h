@@ -223,6 +223,16 @@ private:
   std::atomic<uint32_t> lock_state_ = kUncommitted;
   uint32_t pending_refcount_ = 0;
   x23::TestLock lock_;
+
+  // BlockTX's balance map never runs ItemLock destructors (see
+  // addr_balance_locks_), which relies on every member but lock_contents_
+  // owning nothing. A member added here must be trivially destructible too.
+  static_assert(std::is_trivially_destructible_v<decltype(snapshot_cost_)> &&
+                std::is_trivially_destructible_v<decltype(nnint_base_)> &&
+                std::is_trivially_destructible_v<decltype(snapshot_type_)> &&
+                std::is_trivially_destructible_v<decltype(lock_state_)> &&
+                std::is_trivially_destructible_v<decltype(pending_refcount_)> &&
+                std::is_trivially_destructible_v<decltype(lock_)>);
 };
 
 // should be less than two cache lines.
