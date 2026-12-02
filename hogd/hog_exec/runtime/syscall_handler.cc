@@ -274,6 +274,11 @@ SystemCallHandler::perform_initial_validation()
            permitted);
       return {InvokeError{InvokeErrorCode::ValidationFailure}, 0};
     }
+    // Nor may it budget less than the replay-nonce charge charged below.
+    if (tx_uniquifier_.has_value() &&
+        root_invocation_->gas_limit < kReplayNonceCost) {
+      return {InvokeError{InvokeErrorCode::ValidationFailure}, 0};
+    }
   }
 
   // Without this gate an oversized attachment set fails only at commit, where
