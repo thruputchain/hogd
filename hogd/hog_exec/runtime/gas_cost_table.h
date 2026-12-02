@@ -171,9 +171,10 @@ constexpr uint64_t kU256SqrtCost = 60;
 constexpr uint64_t kU256MulDivRemCost = 110;
 constexpr uint64_t kU128MulDivRemCost = 70;
 
-// ChangePublicKeyRegistration's ML-DSA-65 key copy and boxing: ~76 gas over the
-// crossing as measured in #4936, with margin until calibrated.
-constexpr uint64_t kChangePublicKeyRegistrationMlDsa65Cost = 100;
+// ChangePublicKeyRegistration's ML-DSA-65 key copy and boxing, priced from
+// RV32 Gas Calibration run 46907514725 on hog10 (gas unit 1.3587 ns): 80 over
+// the syscall base, 88 with a 5% margin. See MEASUREMENTS.md.
+constexpr uint64_t kChangePublicKeyRegistrationMlDsa65Cost = 90;
 
 // Block geometry, fixed by the hash functions rather than chosen, so
 // static_asserted rather than hashed into the schedule. Padding is a 0x80 byte
