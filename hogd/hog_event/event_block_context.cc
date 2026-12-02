@@ -232,7 +232,8 @@ EventBlockContext::flush_buffer_async(std::vector<uint8_t> buf)
       // nothing to do, just decrement the pending writes count
       if (--pending_write_count_ == 0) {
         all_writes_done_.store(true);
-        all_writes_done_.broadcast();
+        // lock_ may hand this coroutine to a non-pool thread (see below).
+        all_writes_done_.broadcast(&get_threadpool());
       }
       co_return;
     }
@@ -304,7 +305,10 @@ EventBlockContext::flush_buffer_async(std::vector<uint8_t> buf)
 #endif
     if (--pending_write_count_ == 0 && state_ != BlockState::kActive) {
       all_writes_done_.store(true);
-      all_writes_done_.broadcast();
+      // Re-acquiring lock_ above can resume this coroutine inline on the
+      // thread that released it, e.g. a non-pool caller of
+      // await_pending_writes_done(), where get_thread_pool() is null.
+      all_writes_done_.broadcast(&get_threadpool());
     }
   }
   // buf clear is out of the critical section holding the lock
