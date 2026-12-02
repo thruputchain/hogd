@@ -1445,20 +1445,15 @@ TEST_F(StrictIndexerTest, HistoryPagesFailClosedOnStoredRecordCorruption)
           damage == Damage::kBodyHash || damage == Damage::kHeight ||
           damage == Damage::kNegativeHeight;
       if (common_damage) {
-        // Address refs come from ROOT_TX keys alone, so a page does not read
-        // the damaged row. Resuming from it hydrates and rejects it.
+        // Address refs come from ROOT_TX keys alone and never read tx_index.
         AddressTransactionQuery root{};
         root.address = address;
         root.order = order;
         root.anchor = anchor;
-        root.limit = 2;
-        const auto first = rpc.get_transactions_by_address(root)();
-        ASSERT_EQ(first.outcome(), IndexerQueryOutcome::IndexerQueryOk);
-        ASSERT_EQ(first.page().refs.size(), 2);
-        EXPECT_EQ(first.page().refs[1].tx_hash, hash);
-        root.cursor = first.page().cursor;
-        EXPECT_EQ(rpc.get_transactions_by_address(root)().outcome(),
-                  IndexerQueryOutcome::IndexerQueryInternalFailure);
+        const auto page = rpc.get_transactions_by_address(root)();
+        ASSERT_EQ(page.outcome(), IndexerQueryOutcome::IndexerQueryOk);
+        ASSERT_EQ(page.page().refs.size(), 3);
+        EXPECT_EQ(page.page().refs[1].tx_hash, hash);
       }
       // The full-chain scan has no secondary reference for a deleted row or
       // another authoritative height. Those guarantees need a projection join.
@@ -1554,8 +1549,7 @@ TEST_F(StrictIndexerTest, HistoryContractKeysMustBeWellFormedAndMatchRootBody)
       root.order = order;
       root.anchor = anchor;
       root.limit = 1;
-      // A well-formed ROOT_TX key is served without reading its body; only
-      // a resume cursor is checked against the root body.
+      // A well-formed ROOT_TX key is served without reading its body.
       EXPECT_EQ(rpc.get_transactions_by_address(root)().outcome(),
                 damage == 0 ? IndexerQueryOutcome::IndexerQueryOk
                             : IndexerQueryOutcome::IndexerQueryInternalFailure);
@@ -1715,8 +1709,9 @@ TEST_F(StrictIndexerTest,
                 IndexerQueryOutcome::IndexerQueryInternalFailure);
       EXPECT_EQ(rpc.get_transactions(transactions)().outcome(),
                 IndexerQueryOutcome::IndexerQueryInternalFailure);
+      // Address refs never read tx_index rows.
       EXPECT_EQ(rpc.get_transactions_by_address(root)().outcome(),
-                IndexerQueryOutcome::IndexerQueryInternalFailure);
+                IndexerQueryOutcome::IndexerQueryOk);
     }
     db_.reset();
     overwrite_column_family(test_path, IndexerKeyFormat::kTxIndexColumnFamily,
@@ -1725,11 +1720,11 @@ TEST_F(StrictIndexerTest,
     ASSERT_TRUE(opened);
     db_ = std::make_unique<IndexDB>(std::move(*opened));
     IndexerBlockExplorerRpc rpc(*db_, failures);
-    // Event/root references still prove that their hydration row is missing.
+    // Event references still prove that their hydration row is missing.
     EXPECT_EQ(rpc.get_events(events)().outcome(),
               IndexerQueryOutcome::IndexerQueryInternalFailure);
     EXPECT_EQ(rpc.get_transactions_by_address(root)().outcome(),
-              IndexerQueryOutcome::IndexerQueryInternalFailure);
+              IndexerQueryOutcome::IndexerQueryOk);
     EXPECT_EQ(rpc.get_transactions(transactions)().outcome(),
               IndexerQueryOutcome::IndexerQueryInvalidCursor);
   }

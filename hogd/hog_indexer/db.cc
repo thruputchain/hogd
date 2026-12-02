@@ -2122,15 +2122,6 @@ valid_event_position(const IndexDB::TxRecord &record, const Position &position,
          valid_event(record.events.events[position.seq]);
 }
 
-bool
-valid_root_position(const IndexDB::TxRecord &record, const Position &position,
-                    const ContractAddress &address)
-{
-  return position.seq == 0 && record.height == position.block &&
-         valid_tx_record(record, position.tx, true) &&
-         record.tx.signed_tx.tx.invocation.invoked_address == address;
-}
-
 // Resolves a query's anchor to the block height a scan starts from, or
 // nullopt when the anchor/order combination selects nothing and the
 // caller returns an empty page.  A height below the retained range
@@ -2683,10 +2674,6 @@ IndexDB::get_transactions_by_address(AddressTransactionQuery const &query) const
     if (!*exists) {
       return IndexerError(IndexerErrorCode::kInvalidCursor);
     }
-    auto record = get_tx_record(cursor_pos.tx);
-    if (!record || !valid_root_position(*record, cursor_pos, query.address)) {
-      return IndexerError(IndexerErrorCode::kInternal);
-    }
   }
 
   ContractIter iter(db_.get(), contract_cf_handle_, query.address, order,
@@ -2699,7 +2686,7 @@ IndexDB::get_transactions_by_address(AddressTransactionQuery const &query) const
   Position last_emitted{};
   bool any_emitted = false;
   while (page.refs.size() < limit && iter.has_current()) {
-    // Refs come from the ROOT_TX key; only the resume cursor is hydrated above.
+    // Refs come from the ROOT_TX key; tx_index rows are never read here.
     Position const pos = iter.current();
     TransactionRef ref;
     ref.tx_hash = pos.tx;
