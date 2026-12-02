@@ -1657,12 +1657,15 @@ TEST(ScalableMapRecoveryConcurrency, PrepareExpandDefersDuringForEach)
   }
 
   int visited = 0;
+  bool expanded_during_iteration = false;
   s.map.for_each([&](ItemHeader *) {
-    if (visited++ == 0)
-      EXPECT_FALSE(std::async(std::launch::async, [&] {
-                     return s.map.prepare_expand();
-                   }).get());
+    if (visited++ == 0) {
+      expanded_during_iteration = std::async(std::launch::async, [&] {
+                                    return s.map.prepare_expand();
+                                  }).get();
+    }
   });
+  EXPECT_FALSE(expanded_during_iteration);
   EXPECT_EQ(visited, kItems);
 
   ASSERT_TRUE(s.map.prepare_expand());
