@@ -544,8 +544,7 @@ Scheduler::prune_transaction_outcomes()
     handles.push_back([](Scheduler &scheduler,
                          TransactionOutcomeShard &shard) -> x23::Async<void> {
       co_await default_coropoll().pool_.bg();
-      x23::CoroGuard cg;
-      co_await cg(shard.lock);
+      std::lock_guard lock(shard.lock);
       prune_transaction_outcomes_locked(shard, scheduler.current_block());
     }(*this, shard));
   }
@@ -574,8 +573,7 @@ Scheduler::record_transaction_outcome(
   const TransactionOutcomeKey key(tx_hash);
   auto &shard =
       transaction_outcome_shards_[transaction_outcome_shard_index(key)];
-  x23::CoroGuard cg;
-  co_await cg(shard.lock);
+  std::lock_guard lock(shard.lock);
   const BlockHeight processed_height = current_block();
   prune_transaction_outcomes_locked(shard, processed_height);
   record_transaction_outcome_locked(
@@ -585,6 +583,7 @@ Scheduler::record_transaction_outcome(
                                   .error_code = error_code,
                                   .height = height},
       processed_height);
+  co_return;
 }
 
 x23::Async<void>
@@ -627,8 +626,7 @@ Scheduler::record_committed_transaction_outcomes(
           // admission make progress during a large commit.
           for (size_t start = 0; start < batch.size();
                start += kTransactionOutcomeChunkSize) {
-            x23::CoroGuard cg;
-            co_await cg(shard.lock);
+            std::lock_guard lock(shard.lock);
             const BlockHeight processed_height = scheduler.current_block();
             prune_transaction_outcomes_locked(shard, processed_height);
             const size_t end =
@@ -706,8 +704,7 @@ Scheduler::clear_transaction_outcome_if_not_already_committed(
   if (shard.failed_outcomes.load(std::memory_order_acquire) == 0) {
     co_return;
   }
-  x23::CoroGuard cg;
-  co_await cg(shard.lock);
+  std::lock_guard lock(shard.lock);
 
   if (auto it = shard.outcomes.find(key);
       it != shard.outcomes.end() &&
@@ -728,14 +725,13 @@ Scheduler::lookup_transaction_outcome(const TransactionHash &tx_hash)
   const TransactionOutcomeKey key(tx_hash);
   auto &shard =
       transaction_outcome_shards_[transaction_outcome_shard_index(key)];
-  x23::CoroGuard cg;
-  co_await cg(shard.lock);
-  prune_transaction_outcomes_locked(shard, current_block());
-
-  if (auto it = shard.outcomes.find(key); it != shard.outcomes.end()) {
-    co_return it->second->outcome;
+  {
+    std::lock_guard lock(shard.lock);
+    prune_transaction_outcomes_locked(shard, current_block());
+    if (auto it = shard.outcomes.find(key); it != shard.outcomes.end()) {
+      co_return it->second->outcome;
+    }
   }
-  cg.reset();
 
   // We checked above that there is no existing recorded outcome for [tx_hash],
   // so now we check if [tx_hash] is for a tx pending in the scheduler.

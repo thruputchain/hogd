@@ -379,7 +379,11 @@ private:
       kMaxTransactionOutcomes / kTransactionOutcomeShards;
   static constexpr size_t kTransactionOutcomeChunkSize = 4096;
   struct TransactionOutcomeShard {
-    x23::CoroLock lock;
+    // A plain mutex rather than a [CoroLock]: callers record outcomes while
+    // holding an account [std::mutex], so acquiring this lock must not suspend
+    // and resume the caller on another thread. Never hold it across a
+    // [co_await].
+    std::mutex lock;
     std::list<TransactionOutcomeEntry> order;
     std::unordered_map<TransactionOutcomeKey,
                        std::list<TransactionOutcomeEntry>::iterator,
