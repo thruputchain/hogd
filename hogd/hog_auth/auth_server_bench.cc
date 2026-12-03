@@ -1,8 +1,9 @@
 // Auth server throughput benchmarks.
 //
-// Every benchmark verifies single-signature Ed25519 transactions against a
-// mock DB, so the numbers cover the auth server alone: cache lookups, DB
-// fetches on a miss, and signature checks. The sweep is set by the
+// Every benchmark verifies single-signature transactions (Ed25519, or
+// ML-DSA-65 with --auth_bench_scheme=mldsa65) against a mock DB, so the
+// numbers cover the auth server alone: cache lookups, DB fetches on a miss,
+// and signature checks. The sweep is set by the
 // --auth_bench_* flags below; the --benchmark_* flags work as usual.
 //
 //   --auth_bench_batch_sizes=64,512,4096   transactions per verify call
@@ -21,6 +22,8 @@
 //   --auth_bench_saturated_in_flight=1024  concurrent AuthMempool1 calls in
 //                                          the saturated benchmarks
 //   --auth_bench_saturated_connections=1   connections those calls share
+//   --auth_bench_scheme=ed25519            the corpus's signature scheme:
+//                                          ed25519 or mldsa65
 //
 // verify_warm and verify_saturated also report this process's CPU cost;
 // verify_saturated runs its client in a child process to keep it out.
@@ -79,6 +82,7 @@
 #include "hogd/base/rpc_server.h"
 #include "hogd/base/types.h"
 #include "hogd/crypto/crypto.h"
+#include "hogd/crypto/mldsa_signer.h"
 #include "hogd/hog_auth/auth_server.h"
 #include "hogd/hog_auth/dbauth_client.h"
 #include "hogd/hog_auth/mock_dbauth_rpc.h"
@@ -112,8 +116,8 @@ constexpr int kColdCacheBuckets = 4096;
 constexpr size_t kCallsPerWorker = 4;
 
 // Selects the load client mode (see LoadClient); its value is the port of the
-// AuthMempool1 server to load and the number of connections to open, as
-// "port,connections".
+// AuthMempool1 server to load, the number of connections to open and the
+// signature scheme, as "port,connections,scheme".
 constexpr std::string_view kLoadClientFlag = "--auth_bench_load_client=";
 
 struct Params {
@@ -127,6 +131,7 @@ struct Params {
   std::vector<int64_t> saturated_batch_sizes{64, 512};
   std::vector<int64_t> saturated_in_flight{1024};
   int64_t saturated_connections = 1;
+  CryptographicScheme scheme = CryptographicScheme::Ed25519;
 };
 
 ContractAddress
@@ -138,9 +143,10 @@ account_address(size_t account)
   return address;
 }
 
-// One Ed25519 key per account, at public key id 0, deterministic so every run
-// signs the same transactions.
+// One key per account, at public key id 0, of the corpus's scheme (Ed25519
+// or ML-DSA-65), deterministic so every run signs the same transactions.
 struct Corpus {
+  CryptographicScheme scheme = CryptographicScheme::Ed25519;
   std::vector<AddressAuthData> auth_data;
   // txs[copy * kAccounts + account] is [account]'s [copy]th transaction.
   std::vector<SignedTransaction> txs;
@@ -151,19 +157,98 @@ struct Corpus {
   }
 };
 
+// scheme_name is the --auth_bench_scheme name of a scheme the bench signs
+// with, or "" for any other value.
+std::string_view
+scheme_name(CryptographicScheme scheme)
+{
+  switch (scheme) {
+  case CryptographicScheme::Ed25519:
+    return "ed25519";
+  case CryptographicScheme::MlDsa65:
+    return "mldsa65";
+  }
+  return "";
+}
+
+std::optional<CryptographicScheme>
+parse_scheme(std::string_view name)
+{
+  for (auto scheme :
+       {CryptographicScheme::Ed25519, CryptographicScheme::MlDsa65}) {
+    if (name == scheme_name(scheme)) {
+      return scheme;
+    }
+  }
+  return std::nullopt;
+}
+
+// AccountKey is the account's seed-derived key in one scheme. ML-DSA signs
+// with zero rnd (the deterministic variant of FIPS 204), so every run and
+// every load client verifies the same bytes.
+class AccountKey {
+public:
+  AccountKey(CryptographicScheme scheme, size_t account)
+  {
+    if (scheme == CryptographicScheme::MlDsa65) {
+      MlDsaSeed seed{};
+      std::memcpy(seed.data(), &account, sizeof(account));
+      mldsa_.emplace(MlDsa65SigningKey::from_seed(seed));
+    }
+    else {
+      std::array<std::byte, 32> seed{};
+      std::memcpy(seed.data(), &account, sizeof(account));
+      ed25519_ = ed25519_keygen_from_seed(seed);
+    }
+  }
+
+  PublicKey public_key() const
+  {
+    PublicKey key(mldsa_ ? CryptographicScheme::MlDsa65
+                         : CryptographicScheme::Ed25519);
+    if (mldsa_) {
+      key.mldsa65() = mldsa_->public_key();
+    }
+    else {
+      key.ed25519() = ed25519_.first;
+    }
+    return key;
+  }
+
+  Signature sign(const Transaction &tx) const
+  {
+    const auto preimage = transaction_signature_preimage(kNetworkHash, tx);
+    if (mldsa_) {
+      auto sig = mldsa_->sign_with_rnd(preimage, {}, MlDsaRnd{});
+      if (!sig) {
+        panic("auth bench: signing failed");
+      }
+      Signature signature(CryptographicScheme::MlDsa65);
+      signature.mldsa65() = std::move(*sig);
+      return signature;
+    }
+    auto sig = ed25519_sign(ed25519_.second, preimage);
+    if (!sig) {
+      panic("auth bench: signing failed");
+    }
+    Signature signature(CryptographicScheme::Ed25519);
+    signature.ed25519() = *sig;
+    return signature;
+  }
+
+private:
+  std::optional<MlDsa65SigningKey> mldsa_;
+  std::pair<Ed25519PublicKey, Ed25519SecretKey> ed25519_{};
+};
+
 void
 sign_accounts(Corpus &corpus, size_t begin, size_t end)
 {
   for (size_t account = begin; account < end; ++account) {
-    std::array<std::byte, 32> seed{};
-    std::memcpy(seed.data(), &account, sizeof(account));
-    auto [pk, sk] = ed25519_keygen_from_seed(seed);
-
-    PublicKey key(CryptographicScheme::Ed25519);
-    key.ed25519() = pk;
+    const AccountKey key(corpus.scheme, account);
     AddressAuthData &auth_data = corpus.auth_data[account];
     auth_data.public_keys[0] = x23::Ptr<PublicKeyConfig>(
-        new PublicKeyConfig{.key = key, .max_weight = 100});
+        new PublicKeyConfig{.key = key.public_key(), .max_weight = 100});
     auth_data.required_weight = 1;
 
     for (size_t copy = 0; copy < kTxsPerAccount; ++copy) {
@@ -178,13 +263,7 @@ sign_accounts(Corpus &corpus, size_t begin, size_t end)
 
       DecoratedSignature signature;
       signature.public_key_id = 0;
-      signature.signature = Signature(CryptographicScheme::Ed25519);
-      std::optional<Ed25519Signature> sig =
-          ed25519_sign(sk, transaction_signature_preimage(kNetworkHash, tx));
-      if (!sig) {
-        panic("auth bench: signing failed");
-      }
-      signature.signature.ed25519() = *sig;
+      signature.signature = key.sign(tx);
 
       SignedTransaction &stx = corpus.txs[(copy * kAccounts) + account];
       stx.tx = std::move(tx);
@@ -194,9 +273,10 @@ sign_accounts(Corpus &corpus, size_t begin, size_t end)
 }
 
 Corpus
-make_corpus()
+make_corpus(CryptographicScheme scheme)
 {
   Corpus corpus;
+  corpus.scheme = scheme;
   corpus.auth_data.resize(kAccounts);
   corpus.txs.resize(kAccounts * kTxsPerAccount);
   const size_t threads = std::max<size_t>(1, available_parallelism());
@@ -303,7 +383,7 @@ read_line(FILE *file)
 // It answers "ready" once connected, and exits at EOF.
 class LoadClient {
 public:
-  LoadClient(uint16_t port, size_t connections)
+  LoadClient(uint16_t port, size_t connections, CryptographicScheme scheme)
   {
     std::array<int, 2> to_child{};
     std::array<int, 2> from_child{};
@@ -319,8 +399,8 @@ public:
 
     const std::string &exe = x23::getprogpath();
     std::string exe_arg = exe;
-    std::string flag =
-        std::format("{}{},{}", kLoadClientFlag, port, connections);
+    std::string flag = std::format("{}{},{},{}", kLoadClientFlag, port,
+                                   connections, std::to_underlying(scheme));
     std::array<char *, 3> argv{exe_arg.data(), flag.data(), nullptr};
     posix_spawn_file_actions_t actions;
     posix_spawn_file_actions_init(&actions);
@@ -478,7 +558,8 @@ public:
   {
     if (!load_client_) {
       load_client_ =
-          std::make_unique<LoadClient>(mempool_port_, load_connections_);
+          std::make_unique<LoadClient>(mempool_port_, load_connections_,
+                                       corpus_.scheme);
     }
     return *load_client_;
   }
@@ -834,19 +915,22 @@ bm_verify_saturated(benchmark::State &state, size_t batch_size,
   state.counters["call_p99_us"] = p99_us;
 }
 
-// The child side of LoadClient. [config] is "port,connections".
+// The child side of LoadClient. [config] is "port,connections,scheme", the
+// scheme as its CryptographicScheme value.
 int
 run_load_client(const char *argv0, std::string_view config)
 {
   const auto values = parse_list(config);
-  if (!values || values->size() != 2 || (*values)[0] == 0 ||
+  if (!values || values->size() != 3 || (*values)[0] == 0 ||
       (*values)[0] > std::numeric_limits<uint16_t>::max() ||
-      (*values)[1] == 0) {
+      (*values)[1] == 0 || (*values)[2] > std::numeric_limits<int32_t>::max() ||
+      scheme_name(static_cast<CryptographicScheme>((*values)[2])).empty()) {
     std::println(stderr, "invalid value in {}{}", kLoadClientFlag, config);
     return EXIT_FAILURE;
   }
   const auto port = static_cast<uint16_t>((*values)[0]);
   const auto connections = static_cast<size_t>((*values)[1]);
+  const auto scheme = static_cast<CryptographicScheme>((*values)[2]);
 
   std::string argv0_copy = argv0;
   std::array<char *, 2> init_argv{argv0_copy.data(), nullptr};
@@ -855,7 +939,7 @@ run_load_client(const char *argv0, std::string_view config)
     return EXIT_FAILURE;
   }
 
-  const Corpus corpus = make_corpus();
+  const Corpus corpus = make_corpus(scheme);
   x23::HostPort host_port;
   CHECK(host_port.parse(std::format("localhost:{}", port)));
   std::vector<std::unique_ptr<AuthMempoolClient>> clients;
@@ -969,6 +1053,7 @@ parse_params(int &argc, char *argv[], Params &params)
   constexpr std::string_view kBucketsFlag = "--auth_bench_cache_buckets=";
   constexpr std::string_view kConnectionsFlag =
       "--auth_bench_saturated_connections=";
+  constexpr std::string_view kSchemeFlag = "--auth_bench_scheme=";
 
   int kept = 1;
   for (int i = 1; i < argc; ++i) {
@@ -1007,6 +1092,15 @@ parse_params(int &argc, char *argv[], Params &params)
         return false;
       }
       params.saturated_connections = values->front();
+      matched = true;
+    }
+    if (arg.starts_with(kSchemeFlag)) {
+      const auto scheme = parse_scheme(arg.substr(kSchemeFlag.size()));
+      if (!scheme) {
+        std::println(stderr, "invalid value in {}", arg);
+        return false;
+      }
+      params.scheme = *scheme;
       matched = true;
     }
     if (!matched) {
@@ -1123,7 +1217,7 @@ main(int argc, char *argv[]) // NOLINT(bugprone-exception-escape)
     return EXIT_FAILURE;
   }
 
-  const hogd::Corpus corpus = hogd::make_corpus();
+  const hogd::Corpus corpus = hogd::make_corpus(params.scheme);
   auto env = std::make_unique<hogd::BenchEnv>(
       corpus, static_cast<int>(params.cache_buckets),
       static_cast<size_t>(params.saturated_connections));
@@ -1131,6 +1225,8 @@ main(int argc, char *argv[]) // NOLINT(bugprone-exception-escape)
   hogd::register_benchmarks(params);
   benchmark::AddCustomContext("auth_bench_cores",
                               std::to_string(hogd::available_parallelism()));
+  benchmark::AddCustomContext("auth_bench_scheme",
+                              std::string(hogd::scheme_name(params.scheme)));
   benchmark::RunSpecifiedBenchmarks();
   benchmark::Shutdown();
   hogd::g_env = nullptr;

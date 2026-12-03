@@ -125,6 +125,19 @@ class PackageValidatorTest(unittest.TestCase):
             self.assertIn(b"missing or invalid GNU build-id", result.stderr)
             self.assertEqual(list(output.iterdir()), [])
 
+    def test_native_mldsa_build_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            build, env = self.fixtures(root)
+            (build / "CMakeCache.txt").write_text("HOGD_MLDSA_NATIVE:BOOL=ON\n")
+            output = root / "assets"
+            result = subprocess.run(["bash", str(SCRIPT), str(build), str(output)], capture_output=True, env=env)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(b"HOGD_MLDSA_NATIVE=ON", result.stderr)
+            self.assertFalse(output.exists() and any(output.iterdir()))
+            (build / "CMakeCache.txt").write_text("HOGD_MLDSA_NATIVE:BOOL=OFF\n")
+            subprocess.run(["bash", str(SCRIPT), str(build), str(output)], check=True, env=env)
+
     def test_unsupported_profiles_fail_before_packaging(self):
         for flavor, architecture, cpu in (("release", "arm64", "znver5"),
                                           ("debug", "x86_64", "znver5"),

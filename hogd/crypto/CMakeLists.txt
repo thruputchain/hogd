@@ -24,9 +24,9 @@ add_dependencies(
 # ML-DSA (FIPS 204) comes from mldsa-native, the external/mldsa-native
 # submodule. Upstream ships no build for consumers, so hogd compiles its
 # single-file build, mldsa_native.c, configured by MLD_CONFIG_* definitions:
-# once for production and once for tests. Only the portable C code is built;
-# the assembly backends stay off, so every validator runs the same code
-# whatever its -march.
+# once for production and once for tests. Only the portable C code is built
+# (unless the benchmark-only HOGD_MLDSA_NATIVE below is on), so every validator
+# runs the same code whatever its -march.
 set(MLDSA_NATIVE_DIR ${CMAKE_SOURCE_DIR}/external/mldsa-native/mldsa)
 
 # ML-DSA-65 verification, linked into crypto (mldsa.h). Key generation and
@@ -38,11 +38,38 @@ set(MLDSA_NATIVE_VERIFY_CONFIG
   MLD_CONFIG_NO_SIGN_API
   MLD_CONFIG_NO_RANDOMIZED_API
 )
-add_library(mldsa_native_verify STATIC ${MLDSA_NATIVE_DIR}/mldsa_native.c)
+# HOGD_MLDSA_NATIVE=ON builds verification with mldsa-native's x86_64 AVX2
+# arithmetic and FIPS 202 backends instead. It is for benchmarks that measure
+# what those backends would buy (Whitney). It changes every target that links
+# crypto, hog-exec and hog-auth included, so a build with it must never ship:
+# validators run the portable code above (hogd#4443), and
+# scripts/package_hogd_validator_release.sh refuses such a build. The C file
+# selects the backends only when __AVX2__ is defined, so the whole library
+# gets -mavx2, whatever BUILD_ARCHITECTURE is.
+option(HOGD_MLDSA_NATIVE
+  "Benchmarks only, never ship: verify ML-DSA with mldsa-native's x86_64 AVX2 backends in every target" OFF)
+set(MLDSA_NATIVE_VERIFY_SOURCES ${MLDSA_NATIVE_DIR}/mldsa_native.c)
+if(HOGD_MLDSA_NATIVE)
+  if(NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
+    message(FATAL_ERROR "HOGD_MLDSA_NATIVE needs x86_64, not ${CMAKE_SYSTEM_PROCESSOR}")
+  endif()
+  message(WARNING "HOGD_MLDSA_NATIVE is ON: every target verifies ML-DSA with "
+    "AVX2 code. This build is for benchmarks only.")
+  enable_language(ASM)
+  list(APPEND MLDSA_NATIVE_VERIFY_CONFIG
+    MLD_CONFIG_USE_NATIVE_BACKEND_ARITH
+    MLD_CONFIG_USE_NATIVE_BACKEND_FIPS202
+  )
+  list(APPEND MLDSA_NATIVE_VERIFY_SOURCES ${MLDSA_NATIVE_DIR}/mldsa_native_asm.S)
+endif()
+add_library(mldsa_native_verify STATIC ${MLDSA_NATIVE_VERIFY_SOURCES})
 target_include_directories(mldsa_native_verify PRIVATE ${MLDSA_NATIVE_DIR})
 target_compile_definitions(mldsa_native_verify
   PRIVATE ${MLDSA_NATIVE_VERIFY_CONFIG}
 )
+if(HOGD_MLDSA_NATIVE)
+  target_compile_options(mldsa_native_verify PRIVATE -mavx2)
+endif()
 
 # ML-DSA-65 key generation and signing from caller-supplied randomness, for
 # tests and benchmarks only (mldsa_signer.h). Production targets must not link
