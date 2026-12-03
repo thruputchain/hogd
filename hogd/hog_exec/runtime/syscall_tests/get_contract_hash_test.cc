@@ -13,7 +13,6 @@
 #include "hogd/base/network_config_params.h"
 #include "hogd/base/types.h"
 #include "hogd/crypto/crypto.h"
-#include "hogd/genesis/genesis_configuration.h"
 #include "hogd/hog_exec/common/status.h"
 #include "hogd/hog_exec/components/contract_trait.h"
 #include "hogd/hog_exec/runtime/native_contract_test_framework.h"
@@ -145,9 +144,9 @@ protected:
   SHA256Hash rv32_hash_ = sha256(*rv32_);
 };
 
-// With an address, the deployment there, native or rv32, or StorageKeyNotExist.
-// Without one, the code the current frame runs.
-TEST_F(GetContractHashTest, ReportsDeploymentsAndRunningCode)
+// The deployment at the address, native or rv32, or StorageKeyNotExist. Without
+// an address, the deployment at the current one.
+TEST_F(GetContractHashTest, ReportsDeployments)
 {
   Methods methods;
   methods.emplace(
@@ -165,21 +164,21 @@ TEST_F(GetContractHashTest, ReportsDeploymentsAndRunningCode)
   run(std::move(methods), kCallerAddress, 0);
 }
 
-// A root invocation of an address with nothing deployed runs the default
-// wallet, so that is the code the address-less form reports there. Given
-// explicitly, the address still has nothing deployed, as an Invoke of it would
-// find.
-TEST_F(GetContractHashTest, DefaultWalletReportsItselfAtEmptyAddress)
+// Omitting the address is passing the current one, even in a root invocation
+// of an address with nothing deployed. The default wallet runs there, but an
+// Invoke of the address would fail, so both forms report nothing deployed.
+TEST_F(GetContractHashTest, DefaultWalletAtEmptyAddressSeesNothingDeployed)
 {
   Methods methods;
   methods.emplace(
       0, [](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
-        EXPECT_EQ(co_await get_contract_hash(ctx, nullptr),
-                  found(native_default_wallet_hash().hash));
+        EXPECT_EQ(co_await get_contract_hash(ctx, nullptr), kNothingDeployed);
         EXPECT_EQ(co_await get_contract_hash(ctx, &kEmptyAddress),
                   kNothingDeployed);
         co_return InvokeStatus<void>{};
       });
+  // The test's methods stand in for the default wallet, which a root
+  // invocation of an address with nothing deployed runs.
   run(std::move(methods), kEmptyAddress, 0,
       std::to_underlying(
           HogexecPrecompiledNativeContracts::kNativeContractDefaultWallet));

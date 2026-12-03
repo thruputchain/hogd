@@ -1534,22 +1534,11 @@ SystemCallHandler::get_contract_hash(ContractAddress const *addr)
     co_return local->hash;
   }
 
-  if (addr) {
-    // An invoke() of the address would fail; it does not take the root
-    // default-wallet fallback. A deployment is the item at the address's
-    // Metadata key, so a miss is that key not existing.
-    co_return SyscallError{
-        SyscallErrorCode::kSyscallErrorCodeStorageKeyNotExist};
-  }
-  // Nothing is deployed at the active frame's address, so this must be a root
-  // frame that resolve_runtime() ran the default wallet in. Below the root, a
-  // frame only starts at an address with a deployment, and its deployment
-  // cannot be rolled back while it runs.
-  if (invocation_frame_stack_.size() != 1) {
-    assert(false && "non-root frame at an address with nothing deployed");
-    co_return SystemError{SystemErrorCode::Unrecoverable};
-  }
-  co_return snapshot_cache_.get_db_tip().default_wallet.hash;
+  // A deployment is the item at the address's Metadata key, so a miss is that
+  // key not existing. That holds for the current address too, even in a root
+  // frame that resolve_runtime() ran the default wallet in: an invoke() of
+  // the address would fail.
+  co_return SyscallError{SyscallErrorCode::kSyscallErrorCodeStorageKeyNotExist};
 }
 
 Calldata const &

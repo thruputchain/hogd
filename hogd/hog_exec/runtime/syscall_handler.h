@@ -393,12 +393,12 @@ public:
   [[nodiscard]] x23::Async<SystemStatus<SyscallStatus<ContractAddress>>>
   deploy_contract(SHA256Hash const &nonce, SHA256Hash const &contract_hash);
 
-  // GetContractHash. With addr, the hash of the code an invoke() of it from
-  // the active frame would run: the deployment in the snapshot, else one made
-  // earlier in this transaction by a frame that has not rolled back, else
-  // StorageKeyNotExist. Without addr, the hash of the code the active frame
-  // runs: the same lookup on its address, or, in a root frame with nothing
-  // deployed there, the default wallet that resolve_runtime() ran.
+  // GetContractHash: the hash of the code an invoke() of addr, or of the
+  // active frame's address when addr is null, from the active frame would
+  // run. That is the deployment in the snapshot, else one made earlier in this
+  // transaction by a frame that has not rolled back, else StorageKeyNotExist.
+  // Never resolve_runtime()'s root default-wallet fallback, which an invoke()
+  // from a frame does not take.
   [[nodiscard]] x23::Async<SystemStatus<SyscallStatus<SHA256Hash>>>
   get_contract_hash(ContractAddress const *addr);
 
