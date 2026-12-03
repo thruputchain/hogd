@@ -80,7 +80,7 @@
 #include "hogd/hog_db/status.h"
 #include "hogd/hog_event/event_block_context.h"
 #include "hogd/hog_event/indexer_outbox.h"
-#include "hogd/hog_exec/runtime/contract_trait.h"
+#include "hogd/hog_exec/components/contract_trait.h"
 #include "hogd/hog_exec/runtime/rv32/artifact.h"
 #include "hogd/hog_exec/runtime/rv32/program.h"
 #include "hogd/hog_exec/runtime/rv32/test_artifact_builder.h"
@@ -2128,8 +2128,8 @@ TEST(HogDevnode, NamedNetworkConfigOverridesAreCanonical)
   EXPECT_EQ(local_network_config({}), stock_network_config());
 }
 
-// The stock config takes its values from the protocol defaults rather than
-// restating them, so a default change reaches dev and test chains.
+// The stock config is the protocol defaults, so a default change reaches dev
+// and test chains.
 TEST(HogDevnode, StockNetworkConfigIsTheProtocolDefaults)
 {
   EXPECT_EQ(stock_network_config(), NetworkConfigParams::stated_defaults());

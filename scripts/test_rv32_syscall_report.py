@@ -10,7 +10,6 @@ what went in -- and that the rows the schedule must not price stay out of it.
 import io
 import tempfile
 import os
-import json
 import unittest
 from contextlib import redirect_stdout
 
@@ -821,6 +820,47 @@ class GateTests(unittest.TestCase):
         text = reference_text(guardable_run())
         self.assertNotIn("guard storage/NNIntGetFirstTouch/254/1 ", text)
         self.assertIn("guard storage/NNIntGetFirstTouch/254/4096 ", text)
+
+    def share_run(self, share, cell="frame/NNIntGetFirstTouch/16/1"):
+        """guardable_run() with one sweep cell set to a given signal share:
+        the keys' part of the iteration, over and above its frames."""
+        run = guardable_run()
+        depth = int(cell.split("/")[2])
+        push = next(e["real_time"] for e in run["benchmarks"]
+                    if e["name"] == f"frame/Push/{depth}"
+                    and e.get("aggregate_name") == "median")
+        for entry in run["benchmarks"]:
+            if entry["name"] != cell:
+                continue
+            iteration = push / (1.0 - share)
+            entry["real_time"] = (iteration if entry.get("aggregate_name")
+                                  == "median" else iteration * 0.002)
+        return run
+
+    def test_a_referenced_cell_just_under_the_floor_is_still_checked(self):
+        """A referenced cell a hair under the admission floor is still checked."""
+        key = "storage/NNIntGetFirstTouch/16/1"
+        admitted = self.share_run(report.GUARD_MIN_SIGNAL_SHARE + 0.005)
+        text = reference_text(admitted)
+        self.assertIn(f"guard {key} ", text)
+        path = write_reference(self, text)
+        status, out = self.check(
+            self.share_run(report.GUARD_MIN_SIGNAL_SHARE - 0.001), path)
+        self.assertEqual(status, 0, out)
+
+    def test_an_unreferenced_cell_under_the_floor_is_not_admitted(self):
+        run = self.share_run(report.GUARD_MIN_SIGNAL_SHARE - 0.001)
+        self.assertNotIn("guard storage/NNIntGetFirstTouch/16/1 ",
+                         reference_text(run))
+
+    def test_a_referenced_cell_that_collapses_still_fails(self):
+        """The keep floor is looser, not absent."""
+        path = write_reference(self, reference_text(
+            self.share_run(report.GUARD_MIN_SIGNAL_SHARE + 0.005)))
+        status, out = self.check(
+            self.share_run(report.GUARD_KEEP_SIGNAL_SHARE / 2), path)
+        self.assertEqual(status, 1)
+        self.assertIn("storage/NNIntGetFirstTouch/16/1: not measured", out)
 
     def test_a_moved_engine_fingerprint_fails(self):
         path = write_reference(self, reference_text(guardable_run()))

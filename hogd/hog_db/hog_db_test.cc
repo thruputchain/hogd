@@ -39,6 +39,7 @@
 #include "hogd/base/perthread_arc.h"
 #include "hogd/base/xdr_util.h" // IWYU pragma: keep
 #include "hogd/crypto/lthash16.h"
+#include "hogd/db_shard_routing/shard_routing.h"
 #include "hogd/genesis/genesis_constants.h"
 #include "hogd/hog_db/auth_change_subscription_manager.h"
 #include "hogd/hog_db/background_commit_worker.h"
@@ -1069,7 +1070,12 @@ TEST_F(HogDbTest, NewDeploymentLockStagesNoNativeTokenAge)
   EXPECT_EQ(age.error(), HogDbCode::kNotFound);
 }
 
-TEST_F(HogDbTest, StartupNativeTokenAgeReconciliationAddsDeficitToToSchedule)
+// The height of the committed tip a reconciliation test recovers at. Every
+// age the tests persist is at or before it, as on a real chain.
+constexpr BlockHeight kRecoveredHeight = 51;
+
+TEST_F(HogDbTest,
+       StartupNativeTokenAgeReconciliationCreditsDeficitAsReceivedAtTip)
 {
   Address account = make_address(kAddress);
   ASSERT_TRUE(db_.write_address_balance(account, 15));
@@ -1081,20 +1087,82 @@ TEST_F(HogDbTest, StartupNativeTokenAgeReconciliationAddsDeficitToToSchedule)
                             /*already_scheduled_age=*/20,
                             /*received_age=*/30)));
 
-  ASSERT_TRUE(reconcile_startup_native_token_ages(db_));
+  ASSERT_TRUE(reconcile_startup_native_token_ages(db_, kRecoveredHeight));
+
+  // The 6 missing tokens join the received group as if they arrived at the
+  // recovered height: (2 * 30 + 6 * 51) / 8 = 45.75, rounded up to 46 as the
+  // scheduler rounds. The other groups are untouched.
+  HogDbStatus<NativeTokenAge> age =
+      db_.read_address_average_native_token_age(account);
+  ASSERT_TRUE(age);
+  EXPECT_EQ(from_xdr(age->num_native_tokens[kNativeTokenAgeGroupToSchedule]),
+            4U);
+  EXPECT_EQ(from_xdr(
+                age->num_native_tokens[kNativeTokenAgeGroupAlreadyScheduled]),
+            3U);
+  EXPECT_EQ(from_xdr(age->num_native_tokens[kNativeTokenAgeGroupReceived]), 8U);
+  EXPECT_EQ(age->average_ages[kNativeTokenAgeGroupToSchedule], 10);
+  EXPECT_EQ(age->average_ages[kNativeTokenAgeGroupAlreadyScheduled], 20);
+  EXPECT_EQ(age->average_ages[kNativeTokenAgeGroupReceived], 46);
+}
+
+// A newly funded account recovering an all-zero row must not inherit the
+// genesis to-schedule age.
+TEST_F(HogDbTest,
+       StartupNativeTokenAgeReconciliationGivesNewlyFundedAccountTipAge)
+{
+  Address account = make_address(kAddress);
+  ASSERT_TRUE(db_.write_address_balance(account, 100));
+  ASSERT_TRUE(db_.write_address_average_native_token_age(
+      make_native_token_age(account, /*to_schedule=*/0,
+                            /*already_scheduled=*/0,
+                            /*received=*/0,
+                            /*to_schedule_age=*/0,
+                            /*already_scheduled_age=*/0,
+                            /*received_age=*/0)));
+
+  ASSERT_TRUE(reconcile_startup_native_token_ages(db_, kRecoveredHeight));
 
   HogDbStatus<NativeTokenAge> age =
       db_.read_address_average_native_token_age(account);
   ASSERT_TRUE(age);
   EXPECT_EQ(from_xdr(age->num_native_tokens[kNativeTokenAgeGroupToSchedule]),
-            10U);
+            0U);
   EXPECT_EQ(from_xdr(
                 age->num_native_tokens[kNativeTokenAgeGroupAlreadyScheduled]),
-            3U);
-  EXPECT_EQ(from_xdr(age->num_native_tokens[kNativeTokenAgeGroupReceived]), 2U);
-  EXPECT_EQ(age->average_ages[kNativeTokenAgeGroupToSchedule], 10);
-  EXPECT_EQ(age->average_ages[kNativeTokenAgeGroupAlreadyScheduled], 20);
-  EXPECT_EQ(age->average_ages[kNativeTokenAgeGroupReceived], 30);
+            0U);
+  EXPECT_EQ(from_xdr(age->num_native_tokens[kNativeTokenAgeGroupReceived]),
+            100U);
+  EXPECT_EQ(age->average_ages[kNativeTokenAgeGroupReceived], kRecoveredHeight);
+}
+
+TEST_F(HogDbTest,
+       StartupNativeTokenAgeReconciliationBlendsHugeReceivedGroupExactly)
+{
+  // 2^125 received tokens at age 1024 weigh 2^135, past uint128_t, yet the
+  // blend with 2^125 missing tokens at the recovered height stays exact.
+  constexpr uint128_t kReceived = uint128_t{1} << 125;
+  constexpr BlockHeight kTip = kRecoveredHeight + 2000;
+  Address account = make_address(kAddress);
+  ASSERT_TRUE(
+      db_.write_address_balance(account, static_cast<int128_t>(2 * kReceived)));
+  ASSERT_TRUE(db_.write_address_average_native_token_age(
+      make_native_token_age(account, /*to_schedule=*/0,
+                            /*already_scheduled=*/0,
+                            /*received=*/kReceived,
+                            /*to_schedule_age=*/0,
+                            /*already_scheduled_age=*/0,
+                            /*received_age=*/1024)));
+
+  ASSERT_TRUE(reconcile_startup_native_token_ages(db_, kTip));
+
+  // Equal halves at 1024 and 2051 average to 1537.5, rounded up.
+  HogDbStatus<NativeTokenAge> age =
+      db_.read_address_average_native_token_age(account);
+  ASSERT_TRUE(age);
+  EXPECT_EQ(from_xdr(age->num_native_tokens[kNativeTokenAgeGroupReceived]),
+            2 * kReceived);
+  EXPECT_EQ(age->average_ages[kNativeTokenAgeGroupReceived], 1538);
 }
 
 TEST_F(HogDbTest,
@@ -1110,7 +1178,7 @@ TEST_F(HogDbTest,
                             /*already_scheduled_age=*/20,
                             /*received_age=*/30)));
 
-  ASSERT_TRUE(reconcile_startup_native_token_ages(db_));
+  ASSERT_TRUE(reconcile_startup_native_token_ages(db_, kRecoveredHeight));
 
   HogDbStatus<NativeTokenAge> age =
       db_.read_address_average_native_token_age(account);
@@ -1139,7 +1207,7 @@ TEST_F(HogDbTest,
                             /*already_scheduled_age=*/20,
                             /*received_age=*/30)));
 
-  ASSERT_TRUE(reconcile_startup_native_token_ages(db_));
+  ASSERT_TRUE(reconcile_startup_native_token_ages(db_, kRecoveredHeight));
 
   HogDbStatus<NativeTokenAge> age =
       db_.read_address_average_native_token_age(account);
@@ -1162,7 +1230,8 @@ TEST_F(
   Address account = make_address(kAddress);
   ASSERT_TRUE(db_.write_address_balance(account, 10));
 
-  HogDbStatus<void> status = reconcile_startup_native_token_ages(db_);
+  HogDbStatus<void> status =
+      reconcile_startup_native_token_ages(db_, kRecoveredHeight);
   ASSERT_FALSE(status.has_value());
   EXPECT_EQ(status.error(), HogDbCode::kNotFound);
 }
@@ -1180,7 +1249,8 @@ TEST_F(
                             /*already_scheduled_age=*/20,
                             /*received_age=*/30)));
 
-  HogDbStatus<void> status = reconcile_startup_native_token_ages(db_);
+  HogDbStatus<void> status =
+      reconcile_startup_native_token_ages(db_, kRecoveredHeight);
   ASSERT_FALSE(status.has_value());
   EXPECT_EQ(status.error(), HogDbCode::kNotFound);
 }
@@ -1197,7 +1267,8 @@ TEST_F(HogDbTest, StartupNativeTokenAgeReconciliationFailsWhenBalanceIsNegative)
                             /*already_scheduled_age=*/20,
                             /*received_age=*/30)));
 
-  HogDbStatus<void> status = reconcile_startup_native_token_ages(db_);
+  HogDbStatus<void> status =
+      reconcile_startup_native_token_ages(db_, kRecoveredHeight);
   ASSERT_FALSE(status.has_value());
   EXPECT_EQ(status.error(), HogDbCode::kInternal);
 }
@@ -1220,7 +1291,8 @@ TEST_F(HogDbTest,
                             /*already_scheduled_age=*/20,
                             /*received_age=*/30)));
 
-  HogDbStatus<void> status = reconcile_startup_native_token_ages(db_);
+  HogDbStatus<void> status =
+      reconcile_startup_native_token_ages(db_, kRecoveredHeight);
   ASSERT_FALSE(status.has_value());
   EXPECT_EQ(status.error(), HogDbCode::kInternal);
 }
@@ -1243,7 +1315,8 @@ TEST_F(HogDbTest,
                             /*already_scheduled_age=*/20,
                             /*received_age=*/30)));
 
-  HogDbStatus<void> status = reconcile_startup_native_token_ages(db_);
+  HogDbStatus<void> status =
+      reconcile_startup_native_token_ages(db_, kRecoveredHeight);
   ASSERT_FALSE(status.has_value());
   EXPECT_EQ(status.error(), HogDbCode::kInternal);
 }
@@ -1641,7 +1714,7 @@ TEST_F(HogDbTest, InvariantsAcceptCanonicalBalanceBytes)
   ItemKey key = make_item_key(contract_addr, 11);
   StorageLongHash base_hash = db_.compute_full_db_hash();
 
-  db_.enable_debug_invariants(cost_model_);
+  db_.enable_debug_invariants(cost_model_, kSingleShardIdentity);
 
   PerThreadARC<BlockTX> block_tx(
       db_, cost_model_, background_commit_worker_, 1,
@@ -1685,7 +1758,7 @@ TEST_F(HogDbTest, ApplyFeedsDebugInvariants)
     GTEST_SKIP() << "debug invariants are only fed in debug builds";
   }
 
-  db_.enable_debug_invariants(cost_model_);
+  db_.enable_debug_invariants(cost_model_, kSingleShardIdentity);
 
   Address addr = make_address(kAddress + 71);
   auto balance_key = make_address_key(addr, Prefix::kBalance);
@@ -1781,7 +1854,7 @@ TEST_F(HogDbTest, InvariantAccumulatorSurvivesMaxSupplyPartialSum)
   seed.put(victim_db_key, kBytes, victim_value);
   ASSERT_TRUE(db_.apply(seed));
 
-  db_.enable_debug_invariants(cost_model);
+  db_.enable_debug_invariants(cost_model, kSingleShardIdentity);
 
   auto supply_db_key = make_contract_data_key(
       ItemKey(kNativeTokenContractAddress, kNativeTokenTotalSupplyKey));
@@ -4843,6 +4916,27 @@ TEST_F(HogDbTest, InvalidatedBlockTXLockReturnsStaleBlock)
   ItemKey key = make_item_key(addr, 0);
   ItemChange change = ItemChange(NNInt128(0, 10));
   auto result = block_tx.get().lock(key, change);
+  ASSERT_FALSE(result.has_value());
+  EXPECT_EQ(result.error().code(), HogDbCode::kStaleBlock);
+}
+
+// #4899: an overflowing refund on an invalidated block reports kStaleBlock.
+TEST_F(HogDbTest, InvalidatedBlockTXReleaseBalanceOverflowReturnsStaleBlock)
+{
+  constexpr uint64_t kOverflowAddr = 0xABCD0004;
+  Address addr = make_address(kOverflowAddr);
+  setup_contract_address(addr);
+  ASSERT_TRUE(
+      db_.write_address_balance(addr, std::numeric_limits<int128_t>::max()));
+
+  PerThreadARC<BlockTX> block_tx(
+      db_, cost_model_, background_commit_worker_, 1,
+      BlockExecutionMode::kBlockExecutionModeProposal,
+      static_cast<uint32_t>(kMaxSavepointDepth));
+
+  block_tx.get().invalidate();
+
+  auto result = block_tx.get().release_balance(addr, 1);
   ASSERT_FALSE(result.has_value());
   EXPECT_EQ(result.error().code(), HogDbCode::kStaleBlock);
 }

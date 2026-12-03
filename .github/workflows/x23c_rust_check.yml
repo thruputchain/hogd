@@ -56,9 +56,17 @@ jobs:
             echo "No x23c inputs changed; skipping the build."
           fi
 
+  # Checks every Rust workspace's dependencies before the check builds any.
+  rust-dependencies:
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.x23c == 'true') }}
+    permissions:
+      contents: read
+    uses: ./.github/workflows/rust-dependencies.yml
+
   check:
     name: x23c-rust-check
-    needs: changes
+    needs: [changes, rust-dependencies]
     # !cancelled() so a failed changes job fails this check rather than skipping it, since a skipped
     # required check counts as passing.
     if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.x23c == 'true') }}
@@ -68,6 +76,12 @@ jobs:
         if: needs.changes.result != 'success'
         run: |
           echo "::error::The changes job did not succeed; refusing to report this check as passed."
+          exit 1
+
+      - name: Require dependency checks
+        if: needs.rust-dependencies.result != 'success'
+        run: |
+          echo "::error::rust-dependencies did not succeed; refusing to build its dependencies."
           exit 1
 
       - name: Checkout

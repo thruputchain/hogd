@@ -15,7 +15,7 @@ env:
   # Reuse RV32 intermediates across builds within this job.
   HOGD_RV32_TARGET_DIR: ${{ github.workspace }}/target/rv32
   # Version embedded in binaries assembled by this component release.
-  HOGD_DISTRIBUTION_VERSION: "0.1.36"
+  HOGD_DISTRIBUTION_VERSION: "0.1.37"
 
 permissions:
   contents: write
@@ -65,13 +65,17 @@ jobs:
       - name: Configure Environment
         run: |
           echo 'GCC_CC=gcc-15' > ./scripts/conf.sh
-          echo 'GCC_CXX=g++-15' >> ./scripts/conf.sh
-          echo 'NPROC=${{ matrix.nproc }}' >> ./scripts/conf.sh
+          {
+            echo 'GCC_CXX=g++-15'
+            echo 'NPROC=${{ matrix.nproc }}'
+          } >> ./scripts/conf.sh
           chmod u+x ./scripts/conf.sh
 
-          echo "CCACHE_DIR=$HOME/.cache/ccache" >> $GITHUB_ENV
-          echo "CCACHE_NAMESPACE=gcc-release-${{ matrix.architecture }}" >> $GITHUB_ENV
-          echo "CCACHE_MAXSIZE=10G" >> $GITHUB_ENV
+          {
+            echo "CCACHE_DIR=$HOME/.cache/ccache"
+            echo "CCACHE_NAMESPACE=gcc-release-${{ matrix.architecture }}"
+            echo "CCACHE_MAXSIZE=10G"
+          } >> "$GITHUB_ENV"
 
       - name: Cargo Fetch
         run: ./scripts/fetch.sh
@@ -191,7 +195,7 @@ jobs:
 
       - name: Upload Linux artifacts
         if: github.event_name == 'push'
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
           if-no-files-found: error
           name: hogd-linux-${{ matrix.architecture }}-release-artifacts
@@ -445,7 +449,7 @@ jobs:
 
       - name: Upload Artifact
         if: github.event_name == 'push'
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
           if-no-files-found: error
           name: hog-devnode-macos-arm64

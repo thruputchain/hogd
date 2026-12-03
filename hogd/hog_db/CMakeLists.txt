@@ -19,6 +19,7 @@ add_library(hog_db_objects OBJECT
   item_lock.cc
   invariant_native_token_age.cc
   invariant_native_token_conservation.cc
+  invariant_shard_ownership.cc
   invoke_tx.cc
   item_change.cc
   hog_db_dao.cc
@@ -98,6 +99,7 @@ add_executable(
   rpc_context_lifetime_test.cc
   rpc_from_exec_test.cc
   rpc_from_gateway_test.cc
+  shard_ownership_test.cc
   startup_validation_test.cc
 )
 target_link_libraries(

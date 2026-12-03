@@ -43,6 +43,18 @@ struct Slot;
 using Handler = StepResult (*)(Ctx, const Slot *, uint8_t *, uint32_t,
                                uint64_t);
 
+// Every handler starts on a 64-byte boundary (kHandlerAlignment), so its
+// placement in the binary is the same whatever else the translation unit
+// defines. Unaligned, adding or removing any handler shifts its neighbours, and
+// a hot handler that happens to straddle a cache line costs a second fetch on
+// every dispatch: adding two unrelated handlers once made op_rr<add> straddle a
+// line and a page and slowed an ALU loop by 13%. Aligned, a handler touches the
+// fewest lines its size allows; the cost is at most 63 bytes of padding each.
+// Apply HOGD_HANDLER_ALIGN to every function a Slot can point at or a handler
+// tail-calls; rv32_threaded_test checks the handlers of a lowered corpus.
+inline constexpr uintptr_t kHandlerAlignment = 64;
+#define HOGD_HANDLER_ALIGN [[gnu::aligned(kHandlerAlignment)]]
+
 // Chunk limit: bounds gas_to_run's uint16 value and the speculative deficit.
 // Lowering splits longer runs; every individual instruction must fit.
 inline constexpr uint32_t kMaxRunGas = 10000;
@@ -517,7 +529,7 @@ is_barrier(Op op)
 // so an affordable memory fault retains kBadMemory.
 // Keep terminal state materialization out of the hot handlers.
 template<bool Trace, Trap T>
-[[gnu::noinline, gnu::cold]] StepResult
+HOGD_HANDLER_ALIGN [[gnu::noinline, gnu::cold]] StepResult
 trap_at(Ctx c, const Slot *ip, [[maybe_unused]] uint8_t *mem,
         [[maybe_unused]] uint32_t memsize, uint64_t gas)
 {
@@ -543,7 +555,7 @@ trap_at(Ctx c, const Slot *ip, [[maybe_unused]] uint8_t *mem,
 // kBadMemory with that prefix charged. Otherwise report kOutOfGas with zero.
 // A break carrier has no charged suffix: ip+1 belongs to the next chunk.
 template<bool Trace, bool Brk = false>
-StepResult
+HOGD_HANDLER_ALIGN StepResult
 trap_bad_memory(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize,
                 uint64_t gas)
 {
@@ -567,7 +579,7 @@ trap_bad_memory(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize,
 // settle it separately. Tracking the shortfall outside the balance preserves
 // the full uint64 budget range; kMaxRunGas bounds the shortfall.
 template<bool Trace>
-[[gnu::noinline, gnu::cold]] StepResult
+HOGD_HANDLER_ALIGN [[gnu::noinline, gnu::cold]] StepResult
 enter_run_deficit(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize,
                   uint64_t gas)
 {
@@ -583,7 +595,7 @@ enter_run_deficit(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize,
 // control-flow targets, and after barriers and chunk breaks. An unaffordable
 // run takes the speculative path above.
 template<bool Trace>
-StepResult
+HOGD_HANDLER_ALIGN StepResult
 enter_run(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize, uint64_t gas)
 {
   const uint32_t run_gas = ip->gas_to_run;
@@ -648,7 +660,7 @@ sltu_op(uint32_t a, uint32_t b)
 // --- Non-barrier handlers: no gas work (the run was pre-charged) ------------
 
 template<bool Trace, uint32_t (*Fn)(uint32_t, uint32_t), bool Brk = false>
-StepResult
+HOGD_HANDLER_ALIGN StepResult
 op_rr(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize, uint64_t gas)
 {
   write_rd(c, ip->rd, Fn(c.m->regs_[ip->rs1], c.m->regs_[ip->rb.rs2]));
@@ -656,7 +668,7 @@ op_rr(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize, uint64_t gas)
 }
 
 template<bool Trace, uint32_t (*Fn)(uint32_t, uint32_t), bool Brk = false>
-StepResult
+HOGD_HANDLER_ALIGN StepResult
 op_ri(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize, uint64_t gas)
 {
   write_rd(c, ip->rd, Fn(c.m->regs_[ip->rs1], bits_from_i32(ip->imm)));
@@ -664,7 +676,7 @@ op_ri(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize, uint64_t gas)
 }
 
 template<bool Trace, bool Brk = false>
-StepResult
+HOGD_HANDLER_ALIGN StepResult
 op_lui(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize, uint64_t gas)
 {
   write_rd(c, ip->rd, bits_from_i32(ip->imm));
@@ -672,7 +684,7 @@ op_lui(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize, uint64_t gas)
 }
 
 template<bool Trace, bool Brk = false>
-StepResult
+HOGD_HANDLER_ALIGN StepResult
 op_auipc(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize, uint64_t gas)
 {
   write_rd(c, ip->rd, pc_of(c, ip) + bits_from_i32(ip->imm));
@@ -680,7 +692,7 @@ op_auipc(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize, uint64_t gas)
 }
 
 template<bool Trace, bool Brk = false>
-StepResult
+HOGD_HANDLER_ALIGN StepResult
 op_fence(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize, uint64_t gas)
 {
   HOGD_STEP_NEXT(c, ip + 1);
@@ -738,7 +750,7 @@ bgeu_cmp(uint32_t a, uint32_t b)
 // Cmp is the comparison, fixed per branch kind at decode (handler_for), so the
 // hot path is charge -> one compare -> dispatch, with no op-kind switch.
 template<bool Trace, bool (*Cmp)(uint32_t, uint32_t)>
-StepResult
+HOGD_HANDLER_ALIGN StepResult
 op_branch(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize, uint64_t gas)
 {
   if (!Cmp(c.m->regs_[ip->rs1], c.m->regs_[ip->rb.rs2])) {
@@ -754,7 +766,7 @@ op_branch(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize, uint64_t gas)
 // at the branch's own pc. Cmp is baked per branch kind at decode, exactly as in
 // op_branch, so the comparison is one direct call, not a runtime switch on op.
 template<bool Trace, bool (*Cmp)(uint32_t, uint32_t)>
-StepResult
+HOGD_HANDLER_ALIGN StepResult
 op_branch_bad_target(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize,
                      uint64_t gas)
 {
@@ -771,7 +783,7 @@ op_branch_bad_target(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize,
 // out-of-range target instead bakes trap_at<kBadPc> directly
 // (PreInstantiation::create), so this fast path has no validity check.
 template<bool Trace>
-StepResult
+HOGD_HANDLER_ALIGN StepResult
 op_jal(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize, uint64_t gas)
 {
   write_rd(c, ip->rd, pc_of(c, ip) + kInstructionBytes);
@@ -780,7 +792,7 @@ op_jal(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize, uint64_t gas)
 }
 
 template<bool Trace>
-StepResult
+HOGD_HANDLER_ALIGN StepResult
 op_jalr(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize, uint64_t gas)
 {
   const uint32_t pc = pc_of(c, ip);
@@ -862,7 +874,7 @@ try_store(uint8_t *mem, uint32_t memsize, uint32_t base, int32_t imm,
 }
 
 template<bool Trace, uint32_t Width, bool SignExtend, bool Brk = false>
-StepResult
+HOGD_HANDLER_ALIGN StepResult
 op_load(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize, uint64_t gas)
 {
   uint32_t v;
@@ -875,7 +887,7 @@ op_load(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize, uint64_t gas)
 }
 
 template<bool Trace, uint32_t Width, bool Brk = false>
-StepResult
+HOGD_HANDLER_ALIGN StepResult
 op_store(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize, uint64_t gas)
 {
   if (!try_store<Width>(mem, memsize, c.m->regs_[ip->rs1], ip->rb.imm16,
@@ -899,7 +911,7 @@ op_store(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize, uint64_t gas)
 // fault traps before the ALU executes; the load destination remains observable.
 template<bool Trace, uint32_t Width, bool SignExtend, bool LoadedIsRs1,
          uint32_t (*Fn)(uint32_t, uint32_t)>
-StepResult
+HOGD_HANDLER_ALIGN StepResult
 op_load_rr(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize, uint64_t gas)
 {
   uint32_t v;
@@ -924,7 +936,7 @@ op_load_rr(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize, uint64_t gas)
 // Load followed by an I-type consumer; rs1 receives the loaded value.
 template<bool Trace, uint32_t Width, bool SignExtend,
          uint32_t (*Fn)(uint32_t, uint32_t)>
-StepResult
+HOGD_HANDLER_ALIGN StepResult
 op_load_ri(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize, uint64_t gas)
 {
   uint32_t v;
@@ -944,7 +956,7 @@ op_load_ri(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize, uint64_t gas)
 // lui/addi materializes a constant. The head slot holds the combined value;
 // the preserved tail immediate reconstructs the intermediate lui for tracing.
 template<bool Trace>
-StepResult
+HOGD_HANDLER_ALIGN StepResult
 op_lui_addi(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize, uint64_t gas)
 {
   if constexpr (Trace) {
@@ -962,7 +974,7 @@ op_lui_addi(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize, uint64_t gas)
 // stores the auipc result in imm, its destination in rs1, and the link register
 // in rd. The tail retains jalr's immediate and standalone branch-in handler.
 template<bool Trace>
-StepResult
+HOGD_HANDLER_ALIGN StepResult
 op_auipc_jalr(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize,
               uint64_t gas)
 {
@@ -996,7 +1008,7 @@ op_auipc_jalr(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize,
 // alu ; alu  (e.g. sll;or, addi;addi, addi;sll, srl;addi)
 template<bool Trace, uint32_t (*Fn1)(uint32_t, uint32_t), bool Imm1,
          uint32_t (*Fn2)(uint32_t, uint32_t), bool Imm2>
-StepResult
+HOGD_HANDLER_ALIGN StepResult
 op_alu_alu(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize, uint64_t gas)
 {
   const uint32_t b1 = Imm1 ? bits_from_i32(ip->imm) : c.m->regs_[ip->rb.rs2];
@@ -1014,7 +1026,7 @@ op_alu_alu(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize, uint64_t gas)
 // store can fault, terminal at its own pc (ip+1), after op1 has retired.
 template<bool Trace, uint32_t (*Fn1)(uint32_t, uint32_t), bool Imm1,
          uint32_t Width>
-StepResult
+HOGD_HANDLER_ALIGN StepResult
 op_alu_store(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize,
              uint64_t gas)
 {
@@ -1035,7 +1047,7 @@ op_alu_store(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize,
 // fault, terminal at its own pc (ip+1), after op1 has retired.
 template<bool Trace, uint32_t (*Fn1)(uint32_t, uint32_t), bool Imm1,
          uint32_t Width, bool SignExtend>
-StepResult
+HOGD_HANDLER_ALIGN StepResult
 op_alu_load(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize, uint64_t gas)
 {
   const uint32_t b1 = Imm1 ? bits_from_i32(ip->imm) : c.m->regs_[ip->rb.rs2];
@@ -1057,7 +1069,7 @@ op_alu_load(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize, uint64_t gas)
 // (op1) faults at its own pc (ip) before retiring; op2 is a plain ALU.
 template<bool Trace, uint32_t Width, uint32_t (*Fn2)(uint32_t, uint32_t),
          bool Imm2>
-StepResult
+HOGD_HANDLER_ALIGN StepResult
 op_store_alu(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize,
              uint64_t gas)
 {
@@ -1078,7 +1090,7 @@ op_store_alu(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize,
 // terminal at its own pc: the load at ip (before it retires), the store at
 // ip+1 (after).
 template<bool Trace, uint32_t LWidth, bool LSignExtend, uint32_t SWidth>
-StepResult
+HOGD_HANDLER_ALIGN StepResult
 op_load_store(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize,
               uint64_t gas)
 {
@@ -1099,13 +1111,139 @@ op_load_store(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize,
   HOGD_THREAD_NEXT(c, ip + 2);
 }
 
+// --- lw runs
+// ------------------------------------------------------------------
+//
+// N same-base lw at consecutive words behind one range check (DESIGN.md). A
+// run that fails the check executes its loads one at a time instead.
+inline constexpr uint32_t kMaxLoadRun = 16;
+
+// Debug check of what lowering guarantees for the N slots of a run at ip.
+template<uint32_t N, bool Descending>
+inline void
+assert_load_run_slots([[maybe_unused]] const Slot *ip)
+{
+#ifndef NDEBUG
+  constexpr int32_t kStride = Descending ? -4 : 4;
+  for (uint32_t k = 0; k < N; ++k) {
+    const Slot &member = ip[k];
+    assert(member.rs1 == ip->rs1 && "lw run: one base register");
+    assert(member.imm == ip->imm + (kStride * static_cast<int32_t>(k)) &&
+           "lw run: consecutive words");
+    assert((k + 1 == N || member.rd != ip->rs1) &&
+           "lw run: only the last load may overwrite the base");
+    // No member is a break carrier, so the run needs no gas of its own.
+    assert(member.gas_to_run ==
+               ip[k + 1].gas_to_run + gas_cost_for_op(Op::kLw) &&
+           "lw run: inside one charged chunk");
+  }
+#endif
+}
+
+template<bool Trace, uint32_t N, bool Descending>
+HOGD_HANDLER_ALIGN StepResult
+op_load_run(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize, uint64_t gas)
+{
+  static_assert(N >= 2 && N <= kMaxLoadRun);
+  assert(memsize >= N * 4);
+  assert_load_run_slots<N, Descending>(ip);
+  const uint32_t head = c.m->regs_[ip->rs1] + bits_from_i32(ip->imm);
+  const uint32_t lowest = Descending ? head - ((N - 1) * 4) : head;
+  // In bounds iff lowest + 4N <= memsize. memsize >= 4N, so the limit does not
+  // wrap, and passing it means no address in the run wrapped either.
+  if (lowest > memsize - (N * 4)) [[unlikely]] {
+    // The head as a plain lw, then its successor's own handler: exactly
+    // per-instruction execution, including where and with what gas it traps.
+    HOGD_MUSTTAIL return op_load<Trace, 4, false>(c, ip, mem, memsize, gas);
+  }
+  // Program order. Only the last load may overwrite the base, so reading it
+  // once is exact.
+  const uint8_t *words = mem + lowest;
+  for (uint32_t k = 0; k < N; ++k) {
+    const uint32_t offset = 4 * (Descending ? N - 1 - k : k);
+    write_rd(c, ip[k].rd, le_load<4>(words, offset));
+    if constexpr (Trace) {
+      if (k + 1 < N) {
+        HOGD_RETIRE_OP1(c, ip + k);
+      }
+    }
+  }
+  HOGD_THREAD_NEXT(c, ip + N);
+}
+
+// --- sw and sb runs
+// ------------------------------------------------------------------
+//
+// N same-base stores of Width bytes (sw: 4, sb: 1) at consecutive addresses
+// behind one range check (DESIGN.md). A run that fails the check executes its
+// stores one at a time instead.
+inline constexpr uint32_t kMaxStoreRun = 16;
+
+// The store op whose runs op_store_run<..., Width> executes.
+template<uint32_t Width>
+inline constexpr Op kStoreRunOp = Width == 4 ? Op::kSw : Op::kSb;
+
+// Debug check of what lowering guarantees for the N slots of a run at ip.
+template<uint32_t N, bool Descending, uint32_t Width>
+inline void
+assert_store_run_slots([[maybe_unused]] const Slot *ip)
+{
+#ifndef NDEBUG
+  constexpr int32_t kStride =
+      Descending ? -static_cast<int32_t>(Width) : static_cast<int32_t>(Width);
+  for (uint32_t k = 0; k < N; ++k) {
+    const Slot &member = ip[k];
+    assert(member.rs1 == ip->rs1 && "store run: one base register");
+    assert(member.rb.imm16 ==
+               ip->rb.imm16 + (kStride * static_cast<int32_t>(k)) &&
+           "store run: consecutive addresses");
+    // No member is a break carrier, so the run needs no gas of its own.
+    assert(member.gas_to_run ==
+               ip[k + 1].gas_to_run + gas_cost_for_op(kStoreRunOp<Width>) &&
+           "store run: inside one charged chunk");
+  }
+#endif
+}
+
+template<bool Trace, uint32_t N, bool Descending, uint32_t Width>
+HOGD_HANDLER_ALIGN StepResult
+op_store_run(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize,
+             uint64_t gas)
+{
+  static_assert(N >= 2 && N <= kMaxStoreRun);
+  static_assert(Width == 4 || Width == 1);
+  assert(memsize >= N * Width);
+  assert_store_run_slots<N, Descending, Width>(ip);
+  const uint32_t head = c.m->regs_[ip->rs1] + bits_from_i32(ip->rb.imm16);
+  const uint32_t lowest = Descending ? head - ((N - 1) * Width) : head;
+  // In bounds iff lowest + N * Width <= memsize; see op_load_run.
+  if (lowest > memsize - (N * Width)) [[unlikely]] {
+    // The head as a plain store, then its successor's own handler: exactly
+    // per-instruction execution, including the stores done before a fault.
+    HOGD_MUSTTAIL return op_store<Trace, Width>(c, ip, mem, memsize, gas);
+  }
+  // Program order. A store writes no register, so the base and the stored
+  // values stay as read.
+  uint8_t *bytes = mem + lowest;
+  for (uint32_t k = 0; k < N; ++k) {
+    const uint32_t offset = Width * (Descending ? N - 1 - k : k);
+    le_store<Width>(bytes, offset, c.m->regs_[ip[k].rb.rs2]);
+    if constexpr (Trace) {
+      if (k + 1 < N) {
+        HOGD_RETIRE_OP1(c, ip + k);
+      }
+    }
+  }
+  HOGD_THREAD_NEXT(c, ip + N);
+}
+
 // alu ; conditional branch  (e.g. addi;bltu -- loop induction + bound check).
 // op2 is a barrier: it ends the run, entering the taken target or the
 // fall-through. create() only fuses when the branch target is in range, so
 // br->rb.imm16 is the resolved slot delta (as for op_branch).
 template<bool Trace, uint32_t (*Fn1)(uint32_t, uint32_t), bool Imm1,
          bool (*Cmp)(uint32_t, uint32_t)>
-StepResult
+HOGD_HANDLER_ALIGN StepResult
 op_alu_branch(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize,
               uint64_t gas)
 {
@@ -1131,7 +1269,7 @@ op_alu_branch(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize,
 // apply_ecall<Trace> (the complete half), so the threaded machine is drivable
 // from an external scheduler with no Host in the dispatch loop.
 template<bool Trace>
-StepResult
+HOGD_HANDLER_ALIGN StepResult
 op_ecall(Ctx c, const Slot *ip, [[maybe_unused]] uint8_t *mem,
          [[maybe_unused]] uint32_t memsize, uint64_t gas)
 {
@@ -1693,6 +1831,159 @@ fuse_alu_branch(const FusionCtx &f, Slot &s)
   return true;
 }
 
+// op_load_run handlers by run length, from 2.
+template<bool Trace, bool Descending, uint32_t... Ns>
+constexpr std::array<Handler, sizeof...(Ns)>
+make_load_run_handlers(std::integer_sequence<uint32_t, Ns...> /*lengths*/)
+{
+  return {&op_load_run<Trace, Ns + 2, Descending>...};
+}
+
+template<bool Trace, bool Descending>
+inline constexpr std::array<Handler, kMaxLoadRun - 1> kLoadRunHandlers =
+    make_load_run_handlers<Trace, Descending>(
+        std::make_integer_sequence<uint32_t, kMaxLoadRun - 1>{});
+
+// The op_load_run handler for a run of n (2..kMaxLoadRun) loads.
+inline Handler
+load_run_handler(uint32_t n, bool descending, bool trace)
+{
+  assert(n >= 2 && n <= kMaxLoadRun);
+  const size_t i = n - 2;
+  if (trace) {
+    return descending ? kLoadRunHandlers<true, true>[i]
+                      : kLoadRunHandlers<true, false>[i];
+  }
+  return descending ? kLoadRunHandlers<false, true>[i]
+                    : kLoadRunHandlers<false, false>[i];
+}
+
+// op_store_run handlers by run length, from 2.
+template<bool Trace, bool Descending, uint32_t Width, uint32_t... Ns>
+constexpr std::array<Handler, sizeof...(Ns)>
+make_store_run_handlers(std::integer_sequence<uint32_t, Ns...> /*lengths*/)
+{
+  return {&op_store_run<Trace, Ns + 2, Descending, Width>...};
+}
+
+template<bool Trace, bool Descending, uint32_t Width>
+inline constexpr std::array<Handler, kMaxStoreRun - 1> kStoreRunHandlers =
+    make_store_run_handlers<Trace, Descending, Width>(
+        std::make_integer_sequence<uint32_t, kMaxStoreRun - 1>{});
+
+// The op_store_run handler for a run of n (2..kMaxStoreRun) stores of Width.
+template<uint32_t Width>
+inline Handler
+store_run_handler_of(uint32_t n, bool descending, bool trace)
+{
+  assert(n >= 2 && n <= kMaxStoreRun);
+  const size_t i = n - 2;
+  if (trace) {
+    return descending ? kStoreRunHandlers<true, true, Width>[i]
+                      : kStoreRunHandlers<true, false, Width>[i];
+  }
+  return descending ? kStoreRunHandlers<false, true, Width>[i]
+                    : kStoreRunHandlers<false, false, Width>[i];
+}
+
+// The op_store_run handler for a run of n sw.
+inline Handler
+store_run_handler(uint32_t n, bool descending, bool trace)
+{
+  return store_run_handler_of<4>(n, descending, trace);
+}
+
+// The op_store_run handler for a run of n sb.
+inline Handler
+byte_store_run_handler(uint32_t n, bool descending, bool trace)
+{
+  return store_run_handler_of<1>(n, descending, trace);
+}
+
+// How op forms runs: the run-handler lookup and the byte distance between
+// consecutive members (its width), or {nullptr, 0} if op does not form runs.
+struct RunKind {
+  Handler (*lookup)(uint32_t n, bool descending, bool trace) = nullptr;
+  int32_t stride = 0;
+};
+
+inline RunKind
+run_kind(Op op)
+{
+  switch (op) {
+  case Op::kLw:
+    return {.lookup = &load_run_handler, .stride = 4};
+  case Op::kSw:
+    return {.lookup = &store_run_handler, .stride = 4};
+  case Op::kSb:
+    return {.lookup = &byte_store_run_handler, .stride = 1};
+  default:
+    return {};
+  }
+}
+
+// lw-, sw- and sb-run state for create()'s backward pass, which calls lower()
+// last slot to first. A run only extends into the slot lowered just before, so
+// a slot that lower() did not see ends every run in front of it.
+class MemoryRunLowering {
+public:
+  MemoryRunLowering(uint32_t total_memory_size, bool trace)
+    : memory_size_(total_memory_size), trace_(trace)
+  {
+    static_assert(kMaxLoadRun == kMaxStoreRun);
+  }
+
+  // The run handler for the run starting at slot i (instruction d), or
+  // nullptr. `joinable` is false for a break carrier, which must charge the
+  // next chunk itself. Every slot heads the longest run starting at it, so a
+  // branch into a run still runs fused.
+  Handler lower(size_t i, const Instr &d, bool joinable)
+  {
+    const RunKind kind = joinable ? run_kind(d.op) : RunKind{};
+    uint32_t ascending = 0;
+    uint32_t descending = 0;
+    if (kind.lookup != nullptr) {
+      // A load into its own base can only end a run: the handler reads the
+      // base once. Stores write no register (their rd field holds offset bits).
+      const bool writes_base = d.op == Op::kLw && d.rd == d.rs1;
+      // d continues into the next slot: lowered just before, the same op on
+      // the same base.
+      const bool links = next_slot_ == i + 1 && next_.op == d.op &&
+                         next_.rs1 == d.rs1 && !writes_base;
+      ascending =
+          1 +
+          ((links && next_.imm == d.imm + kind.stride) ? next_ascending_ : 0);
+      descending =
+          1 +
+          ((links && next_.imm == d.imm - kind.stride) ? next_descending_ : 0);
+    }
+    next_slot_ = i;
+    next_ = d;
+    next_ascending_ = ascending;
+    next_descending_ = descending;
+
+    if (kind.lookup == nullptr) {
+      return nullptr;
+    }
+    // At most 16 members, and no more than memory holds.
+    const bool is_descending = descending > ascending;
+    const uint32_t run =
+        std::min({is_descending ? descending : ascending, kMaxLoadRun,
+                  memory_size_ / static_cast<uint32_t>(kind.stride)});
+    return run >= 2 ? kind.lookup(run, is_descending, trace_) : nullptr;
+  }
+
+private:
+  // The slot lowered last, its instruction, and the lengths of the ascending
+  // and descending chains starting there (0 if it cannot be part of one).
+  size_t next_slot_ = std::numeric_limits<size_t>::max();
+  Instr next_ = {};
+  uint32_t next_ascending_ = 0;
+  uint32_t next_descending_ = 0;
+  uint32_t memory_size_;
+  bool trace_;
+};
+
 // Rules are tried in order, first match wins. The head ops are disjoint per
 // rule (lui / auipc / lw / ...), or the rules differ on the tail, so the order
 // needs no priority tuning.
@@ -1743,6 +2034,7 @@ ThreadedMachinePreInstantiation::create(std::span<const uint8_t> code,
   Instr next_op = {};
   bool next_fused = false;
   bool next_is_break = false;
+  MemoryRunLowering memory_runs(total_memory_size, trace);
 
   for (size_t i = n; i-- > 0;) {
     const auto instruction = program->instruction_at(i);
@@ -1826,13 +2118,25 @@ ThreadedMachinePreInstantiation::create(std::span<const uint8_t> code,
       }
     }
 
-    // Fuse disjoint adjacent pairs. The tail retains its standalone handler
-    // and suffix gas so branches can still enter it. Calibration disables
-    // fusion when measuring individual opcode costs.
+    // The rest of the loop only fuses. Calibration disables fusion when
+    // measuring individual opcode costs.
+    if (!fuse) {
+      continue;
+    }
+
+    // lw and sw runs (op_load_run, op_store_run) take precedence over pairs.
     bool fused_here = false;
+    if (const Handler run = memory_runs.lower(i, d, !is_break_here)) {
+      slot.handler = run;
+      fused_here = true;
+    }
+
+    // Fuse disjoint adjacent pairs. The tail retains its standalone handler
+    // and suffix gas so branches can still enter it.
     // A fused handler skips the intervening dispatch, so neither member may
     // be a break carrier: that would skip charging the next chunk.
-    if (fuse && i + 1 < n && !next_fused && !is_break_here && !next_is_break) {
+    if (!fused_here && i + 1 < n && !next_fused && !is_break_here &&
+        !next_is_break) {
       const FusionCtx fctx{.head = d,
                            .tail = next_op,
                            .head_pc =
