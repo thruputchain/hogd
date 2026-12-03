@@ -2439,11 +2439,9 @@ auth_data_addrkey(ContractAddress const &address)
 // is tx-local state, so no snapshot read is needed. The mutation runs exactly
 // once per call.
 //
-// Returns the write's gas. Every write pays the access. The commit reads each
-// written row back from the database (InvokeTX::request_auth_data), so the
-// write that creates the item in the frame stack also pays kDBRPCCost; later
-// writes find the item. A frame that rolls back drops the item, and with it
-// the row's read, so a retry pays again.
+// Returns the write's gas: the access, plus kDBRPCCost on the write that
+// creates the item, since the commit reads that row back. A rolled-back frame
+// drops the item, so a retry pays again.
 SystemStatus<SyscallStatus<GasAmount>>
 modify_auth_data(InvocationFrameStack &invocation_frame_stack,
                  ContractAddress const &address, auto mutate)

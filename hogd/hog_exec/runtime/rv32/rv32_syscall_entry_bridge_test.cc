@@ -424,9 +424,7 @@ TEST_F(Rv32SyscallEntryBridgeTest, ChangePublicKeyRegistrationChargesMlDsa65)
             kSyscallBaseCost + kStorageAccessCost + kDBRPCCost);
 }
 
-// An auth write pays the access, and the write that creates the row's item
-// pays the database read the commit makes of it (#4966). A child that rolls
-// back drops its write, so a retry pays the read again.
+// The write that creates the auth row also pays the commit's read (#4966).
 TEST_F(Rv32SyscallEntryBridgeTest, WriteAddressRequiredWeightChargesCommitRead)
 {
   constexpr uint32_t kRequiredWeight = 2;
