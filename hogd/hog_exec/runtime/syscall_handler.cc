@@ -2487,6 +2487,13 @@ SystemCallHandler::set_address_required_weight(Weight required_weight)
                           });
 }
 
+GasAmount
+SystemCallHandler::note_auth_data_write()
+{
+  return note_item_load(
+      FrameItemKey::from(auth_data_addrkey(get_current_address())));
+}
+
 const AuthClaim &
 SystemCallHandler::get_auth_claim() const
 {

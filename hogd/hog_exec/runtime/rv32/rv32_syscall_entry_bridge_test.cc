@@ -413,14 +413,36 @@ TEST_F(Rv32SyscallEntryBridgeTest, ChangePublicKeyRegistrationChargesMlDsa65)
 
   EXPECT_EQ(charge(CryptographicScheme::MlDsa65, sizeof(MlDsa65PublicKey), 0,
                    kOk),
-            kSyscallBaseCost + kChangePublicKeyRegistrationMlDsa65Cost);
+            kSyscallBaseCost + kChangePublicKeyRegistrationMlDsa65Cost +
+                kStorageAccessCost + kDBRPCCost);
   EXPECT_EQ(charge(CryptographicScheme::MlDsa65, sizeof(MlDsa65PublicKey),
                    kMaxSigners,
                    SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput),
             kSyscallBaseCost + kChangePublicKeyRegistrationMlDsa65Cost);
   EXPECT_EQ(charge(CryptographicScheme::Ed25519, sizeof(Ed25519PublicKey), 0,
                    kOk),
-            kSyscallBaseCost);
+            kSyscallBaseCost + kStorageAccessCost + kDBRPCCost);
+}
+
+// An auth write pays the access, and its transaction's first write to the row
+// pays the database read the commit makes of it (#4966).
+TEST_F(Rv32SyscallEntryBridgeTest, WriteAddressRequiredWeightChargesCommitRead)
+{
+  const std::array<uint32_t, 2> words = {
+      static_cast<uint32_t>(SyscallNo::kWriteAddressRequiredWeight), 2};
+  std::vector<uint8_t> memory(64, 0);
+  auto handler = make_handler();
+  auto stashed_trace = start_frame(handler);
+  const auto first =
+      call_bridge(memory, handler, kPlentyOfGas, make_ecall_args(words));
+  const auto second =
+      call_bridge(memory, handler, kPlentyOfGas, make_ecall_args(words));
+  finish_frame(handler, std::move(stashed_trace));
+  EXPECT_EQ(first.continue_value(),
+            static_cast<uint32_t>(SyscallErrorCode::kSyscallErrorCodeNone));
+  EXPECT_EQ(first.gas_consumed,
+            kSyscallBaseCost + kStorageAccessCost + kDBRPCCost);
+  EXPECT_EQ(second.gas_consumed, kSyscallBaseCost + kStorageAccessCost);
 }
 
 // The two MulDivRem calls, on one example at each width, W bits in `width`
