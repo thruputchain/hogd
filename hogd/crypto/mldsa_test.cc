@@ -21,6 +21,7 @@
 #include "hogd/base/string.h"
 #include "hogd/base/types.h"
 #include "hogd/crypto/mldsa.h"
+#include "hogd/crypto/mldsa_portable.h"
 #include "hogd/crypto/mldsa_signer.h"
 
 namespace hogd {
@@ -224,12 +225,16 @@ has_flag(const json::Value &test, std::string_view flag)
   });
 }
 
+using VerifyFn = bool (*)(const MlDsa65PublicKey &, const MlDsa65Signature &,
+                         x23::BufView, x23::BufView);
+
 // Wycheproof's ML-DSA-65 verification vectors: valid signatures, including
 // ones at the edges of the norm and hint bounds, and invalid ones, including
 // malformed hint encodings, out-of-bound responses, over-long contexts, and
 // keys and signatures of the wrong length. Every vector must verify or fail
 // exactly as labeled.
-TEST(MlDsa65, WycheproofVerify)
+void
+check_wycheproof(VerifyFn verify)
 {
   std::string path =
       std::string(HOGD_WYCHEPROOF_DIR) + "/mldsa_65_verify_test.json";
@@ -274,10 +279,84 @@ TEST(MlDsa65, WycheproofVerify)
       if (test.find("ctx") != nullptr) {
         ctx = decode_hex(string_field(test, "ctx"));
       }
-      EXPECT_EQ(mldsa65_verify(*public_key, *sig, msg, ctx), result == "valid");
+      EXPECT_EQ(verify(*public_key, *sig, msg, ctx), result == "valid");
     }
   }
   EXPECT_EQ(count, number_of_tests->as_integer().value_or(-1));
+}
+
+TEST(MlDsa65, WycheproofVerify)
+{
+  check_wycheproof(mldsa65_verify);
+}
+
+TEST(MlDsa65, WycheproofVerifyPortable)
+{
+  check_wycheproof(mldsa65_verify_portable);
+}
+
+// mldsa65_verify, which uses the AVX2 backends on an x86_64 build for an AVX2
+// CPU, and the portable code must agree on every input: valid signatures, and
+// signatures, keys, messages and contexts with one bit flipped. Validators on
+// builds for different CPUs run different code, and must accept the same
+// blocks.
+TEST(MlDsa65, PortableAgrees)
+{
+  constexpr size_t kKeys = 50;
+  size_t valid = 0;
+  size_t checks = 0;
+  for (size_t k = 0; k < kKeys; k++) {
+    MlDsaSeed seed{};
+    seed[0] = static_cast<uint8_t>(k);
+    auto key = MlDsa65SigningKey::from_seed(seed);
+    std::vector<uint8_t> msg(k * 37 % 300, static_cast<uint8_t>(k));
+    std::vector<uint8_t> ctx(k % 4 == 0 ? 0 : k * 5 % 256,
+                             static_cast<uint8_t>(k + 1));
+    MlDsaRnd rnd{};
+    rnd[0] = static_cast<uint8_t>(k);
+    auto sig = key.sign_with_rnd(msg, ctx, rnd);
+    ASSERT_TRUE(sig.has_value());
+    MlDsa65PublicKey pk = key.public_key();
+
+    auto agree = [&](const MlDsa65PublicKey &p, const MlDsa65Signature &s,
+                     std::span<const uint8_t> m, std::span<const uint8_t> c) {
+      bool fast = mldsa65_verify(p, s, m, c);
+      EXPECT_EQ(fast, mldsa65_verify_portable(p, s, m, c))
+          << "key " << k << ", check " << checks;
+      checks++;
+      return fast;
+    };
+    valid += agree(pk, *sig, msg, ctx) ? 1 : 0;
+    // One bit in each region of the signature (commitment hash, response,
+    // hints) and of the key.
+    for (size_t i = k % 13; i < sig->size(); i += 211) {
+      auto s = *sig;
+      s[i] ^= uint8_t{1} << (i % 8);
+      agree(pk, s, msg, ctx);
+    }
+    // The hint encoding is the last omega + k = 61 bytes; the loop above
+    // stops short of it.
+    for (size_t i = sig->size() - 61 + (k % 7); i < sig->size(); i += 9) {
+      auto s = *sig;
+      s[i] ^= uint8_t{1} << (k % 8);
+      agree(pk, s, msg, ctx);
+    }
+    for (size_t i = k % 17; i < pk.size(); i += 233) {
+      auto p = pk;
+      p[i] ^= uint8_t{1} << (i % 8);
+      agree(p, *sig, msg, ctx);
+    }
+    if (!msg.empty()) {
+      auto m = msg;
+      m[k % m.size()] ^= 1;
+      agree(pk, *sig, m, ctx);
+    }
+    auto c = ctx;
+    c.push_back(0);
+    agree(pk, *sig, msg, c);
+  }
+  EXPECT_EQ(valid, kKeys);
+  EXPECT_GT(checks, kKeys * 20);
 }
 
 // A SHAKE128 instance (FIPS 202).

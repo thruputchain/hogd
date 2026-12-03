@@ -81,7 +81,10 @@ constexpr static uint64_t kVerifySignatureBlockCost = 131;
 // 46802 against a measured 46802 and 46734, and 1024 bytes (9 blocks) billed
 // 48082 against 48071. The syscall base is now 60, which adds 10 to each. The
 // block term covers hashing the message into mu, which the syscall does not
-// bound; the lattice arithmetic is the rest.
+// bound; the lattice arithmetic is the rest. The run measured mldsa-native's
+// portable C code. Price from that code, the slowest verifier hogd ships, not
+// from the AVX2 code of an AVX2 build (scripts/rv32_*.sh build with
+// HOGD_MLDSA_NATIVE=OFF).
 constexpr static uint64_t kVerifySignatureMlDsa65BaseCost = 46592;
 constexpr static uint64_t kVerifySignatureMlDsa65BlockCost = 160;
 

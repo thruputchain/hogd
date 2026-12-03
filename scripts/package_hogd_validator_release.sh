@@ -50,13 +50,6 @@ if [[ "$cpu_profile" != portable ]]; then
   validator_package="$validator_package-$cpu_profile"
 fi
 
-# HOGD_MLDSA_NATIVE builds AVX2 ML-DSA verification into every daemon. It is
-# for benchmarks only: every validator must run the portable code.
-if grep -qx 'HOGD_MLDSA_NATIVE:BOOL=ON' "$build_dir/CMakeCache.txt" 2>/dev/null; then
-  echo "error: $build_dir is configured with HOGD_MLDSA_NATIVE=ON (benchmarks only)" >&2
-  exit 1
-fi
-
 copy_exec() {
   local src=$1
   local dest=$2
