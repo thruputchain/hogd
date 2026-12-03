@@ -28,6 +28,7 @@
 #include "hogd/hog_db/item_lock/pointer_lock.h"
 #include "hogd/hog_db/item_lock/replay_cache_lock.h"
 #include "hogd/hog_db/status.h"
+#include "storage_item.hh"
 #include "x23/testlock.h"
 #include "x23/vec.h"
 
@@ -475,6 +476,8 @@ ItemLock::prepare_lock_contents(const ItemChange *after, const LockContext &ctx,
     auto const *bytes = after->get_inner<Bytes>();
     CHECK_PTR(bytes);
     CHECK_PTR(ctx.arena);
+    static_assert(kBytestringCeilingLen <= ValueArena::kPerThreadAllocLength,
+                  "a bytestring must fit in one arena chunk");
     lock_contents_.emplace<BytestringLock>(
         ctx.arena->alloc_copy(bytes->value_view()));
     return;
