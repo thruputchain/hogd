@@ -1502,6 +1502,39 @@ SystemCallHandler::resolve_runtime(ContractAddress const &addr)
       DeployedContract{*local_hash}, this);
 }
 
+x23::Async<SystemStatus<SyscallStatus<SHA256Hash>>>
+SystemCallHandler::get_contract_hash(ContractAddress const *addr)
+{
+  assert(!invocation_frame_stack_.empty());
+  const ContractAddress lookup_addr = addr ? *addr : get_current_address();
+
+  // resolve_runtime()'s lookups. Inserting into the block-scoped deployment
+  // cache can throw; treat that as Unrecoverable (#3363).
+  SystemStatus<const DeployedContract *> deployed_expect =
+      SystemError{SystemErrorCode::Unrecoverable};
+  try {
+    deployed_expect =
+        co_await snapshot_cache_.try_get_deployed_contract(lookup_addr);
+  } catch (std::exception const &e) {
+    report_dropped_log(e.what());
+  } catch (...) {
+    report_dropped_log("unknown exception");
+  }
+  if (!deployed_expect) {
+    co_return deployed_expect.error();
+  }
+  if (const DeployedContract *deployed = *deployed_expect) {
+    co_return deployed->hash.hash;
+  }
+  if (auto local = invocation_frame_stack_.lookup_locally_deployed_contract(
+          lookup_addr)) {
+    co_return local->hash;
+  }
+
+  // No Metadata key, so an invoke() of the address would fail too.
+  co_return SyscallError{SyscallErrorCode::kSyscallErrorCodeStorageKeyNotExist};
+}
+
 Calldata const &
 SystemCallHandler::get_calldata() const
 {

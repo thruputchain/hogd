@@ -26,6 +26,7 @@
 #include "hogd/base/cleanup.h"
 #include "hogd/base/coropoll.h"
 #include "hogd/base/io.h"
+#include "hogd/base/key_change_chunk_view.h"
 #include "hogd/base/perthread.h"
 #include "hogd/base/perthread_arc.h"
 #include "hogd/base/rpc_client.h"
@@ -54,6 +55,8 @@
 #include "storage_item.hh"
 #include "types.hh"
 #include "x23/async.h"
+#include "x23/rpc_common.h"
+#include "x23/serialize.h"
 #include "x23/sockio.h"
 #include "x23/x23.h"
 
@@ -319,6 +322,25 @@ TEST_F(AuthSubscriptionTest, AuthChangesOverTheChunkBoundArriveWhole)
     arrived.insert(change.address);
   }
   EXPECT_EQ(arrived, published);
+}
+
+TEST(KeyChangeChunkTest, FullChunkOfLargestChangesFitsTheDefaultRecordCap)
+{
+  // Every signer slot holds an ML-DSA-65 key: the largest KeyChange (#4951).
+  AddressAuthData auth_data{};
+  for (auto &slot : auth_data.public_keys) {
+    slot = x23::Ptr<PublicKeyConfig>(
+        new PublicKeyConfig{.key = PublicKey(CryptographicScheme::MlDsa65),
+                            .max_weight = 1});
+  }
+  const KeyChange change{.address = {},
+                         .auth_data = x23::Ptr<AddressAuthData>(auth_data)};
+  const size_t change_bytes = x23::xdr_size(change);
+  EXPECT_EQ(change_bytes, x23::detail::xdr_size_bounds<KeyChange>().max_);
+
+  const size_t chunk_bytes =
+      x23::xdr_size(KeyChangeChunk{}) + (kMaxKeyChangesPerChunk * change_bytes);
+  EXPECT_LT(chunk_bytes, x23::default_max_message_size);
 }
 
 TEST_F(AuthSubscriptionTest, AuthDeletionsAreForwardedToSubscriber)
