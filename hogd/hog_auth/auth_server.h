@@ -16,6 +16,7 @@
 #include "hogd/base/chunk_run_assembler.h"
 #include "hogd/base/chunk_run_sender.h"
 #include "hogd/base/chunked_vector.h"
+#include "hogd/base/key_change_chunk_view.h"
 #include "hogd/base/log.h"
 #include "hogd/base/os.h"
 #include "hogd/base/types.h"
@@ -40,11 +41,6 @@ using AuthCacheEntry =
 class AuthServer {
 public:
   static constexpr size_t kMaxLookupBatchesInFlight = 4;
-
-  // The most key changes one KeyChangeChunk forwarded to the mempool carries.
-  // A KeyChange is 1.1 KB on the wire at most (21 signer slots), so a chunk
-  // stays under 9 MiB, below x23's 16 MiB default record cap.
-  static constexpr size_t kMaxKeyChangesPerChunk = size_t{1} << 13;
 
   // [max_key_changes_per_chunk] is a test seam; production uses the default.
   explicit AuthServer(dbauth_client_t &&dbauth_client, NetworkHash network_hash,
