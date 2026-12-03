@@ -468,18 +468,13 @@ public:
                               int128_t transfer_amount);
 
   // == Authentication syscalls ==
-  [[nodiscard]] SystemStatus<SyscallStatus<void>>
+  // Both return the write's gas beyond the crossing; see modify_auth_data().
+  [[nodiscard]] SystemStatus<SyscallStatus<GasAmount>>
   change_public_key_registration(uint32_t key_index,
                                  PublicKeyConfigOpt new_key);
 
-  [[nodiscard]] SystemStatus<SyscallStatus<void>>
+  [[nodiscard]] SystemStatus<SyscallStatus<GasAmount>>
   set_address_required_weight(Weight required_weight);
-
-  // What a successful auth write costs beyond the access: the commit reads
-  // the written row back from the database (InvokeTX::request_auth_data),
-  // once per address however many writes the transaction makes, so the
-  // first write to the current address's row pays kDBRPCCost.
-  [[nodiscard]] GasAmount note_auth_data_write();
 
   // Auth token syscalls
   [[nodiscard]] SyscallStatus<uint32_t>

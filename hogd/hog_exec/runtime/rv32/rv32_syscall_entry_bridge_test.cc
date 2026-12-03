@@ -424,25 +424,39 @@ TEST_F(Rv32SyscallEntryBridgeTest, ChangePublicKeyRegistrationChargesMlDsa65)
             kSyscallBaseCost + kStorageAccessCost + kDBRPCCost);
 }
 
-// An auth write pays the access, and its transaction's first write to the row
-// pays the database read the commit makes of it (#4966).
+// An auth write pays the access, and the write that creates the row's item
+// pays the database read the commit makes of it (#4966). A child that rolls
+// back drops its write, so a retry pays the read again.
 TEST_F(Rv32SyscallEntryBridgeTest, WriteAddressRequiredWeightChargesCommitRead)
 {
+  constexpr uint32_t kRequiredWeight = 2;
   const std::array<uint32_t, 2> words = {
-      static_cast<uint32_t>(SyscallNo::kWriteAddressRequiredWeight), 2};
+      static_cast<uint32_t>(SyscallNo::kWriteAddressRequiredWeight),
+      kRequiredWeight};
   std::vector<uint8_t> memory(64, 0);
   auto handler = make_handler();
-  auto stashed_trace = start_frame(handler);
-  const auto first =
-      call_bridge(memory, handler, kPlentyOfGas, make_ecall_args(words));
-  const auto second =
-      call_bridge(memory, handler, kPlentyOfGas, make_ecall_args(words));
-  finish_frame(handler, std::move(stashed_trace));
-  EXPECT_EQ(first.continue_value(),
-            static_cast<uint32_t>(SyscallErrorCode::kSyscallErrorCodeNone));
-  EXPECT_EQ(first.gas_consumed,
-            kSyscallBaseCost + kStorageAccessCost + kDBRPCCost);
-  EXPECT_EQ(second.gas_consumed, kSyscallBaseCost + kStorageAccessCost);
+  auto write = [&] {
+    const auto result =
+        call_bridge(memory, handler, kPlentyOfGas, make_ecall_args(words));
+    EXPECT_EQ(result.continue_value(),
+              static_cast<uint32_t>(SyscallErrorCode::kSyscallErrorCodeNone));
+    return result.gas_consumed;
+  };
+  constexpr GasAmount kFirstWrite =
+      kSyscallBaseCost + kStorageAccessCost + kDBRPCCost;
+  constexpr GasAmount kRepeatWrite = kSyscallBaseCost + kStorageAccessCost;
+
+  auto root_trace = start_frame(handler);
+  auto failed_child_trace = start_frame(handler);
+  EXPECT_EQ(write(), kFirstWrite);
+  finish_frame(handler, std::move(failed_child_trace),
+               std::unexpected{InvokeError{InvokeErrorCode::Deterministic}});
+  auto child_trace = start_frame(handler);
+  EXPECT_EQ(write(), kFirstWrite);
+  EXPECT_EQ(write(), kRepeatWrite);
+  finish_frame(handler, std::move(child_trace));
+  EXPECT_EQ(write(), kRepeatWrite);
+  finish_frame(handler, std::move(root_trace));
 }
 
 // The two MulDivRem calls, on one example at each width, W bits in `width`

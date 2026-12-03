@@ -126,9 +126,7 @@ syscall_ChangePublicKeyRegistration_inner(
   }
 
   return SyscallInnerResult{SyscallErrorCode::kSyscallErrorCodeNone,
-                            WrappedGasAmount{
-                                gas.get() + kStorageAccessCost +
-                                syscall_handler.note_auth_data_write()}};
+                            WrappedGasAmount{gas.get() + *registration_status}};
 }
 
 std::pair<HostFnStatus<SyscallErrorCode>, WrappedGasAmount>
@@ -147,9 +145,7 @@ syscall_WriteAddressRequiredWeight_inner(SystemCallHandler &syscall_handler,
                               WrappedGasAmount{0}};
   }
   return SyscallInnerResult{SyscallErrorCode::kSyscallErrorCodeNone,
-                            WrappedGasAmount{
-                                kStorageAccessCost +
-                                syscall_handler.note_auth_data_write()}};
+                            WrappedGasAmount{*weight_status}};
 }
 
 std::pair<HostFnStatus<SyscallErrorCode>, WrappedGasAmount>

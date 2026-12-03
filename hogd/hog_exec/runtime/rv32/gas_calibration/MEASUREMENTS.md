@@ -231,9 +231,11 @@ ChangePublicKeyRegistration with an ML-DSA-65 key costs 90 gas on top of the
 shared syscall base (#4936). It copies the 1952-byte key out of the guest and
 allocates the boxed key and its config. An Ed25519 key is 32 bytes, and the base
 covers it. Like WriteAddressRequiredWeight, a successful registration also pays
-kStorageAccessCost, and kDBRPCCost on the transaction's first write to the
-address's auth row, for the read the commit makes of that row (#4966). Run `46907514725` (hog10, AMD EPYC 9554, gas unit 1.3587 ns, hogd
-`656790e`, mode=reference, nine repetitions) measured:
+kStorageAccessCost, and kDBRPCCost if no live frame has written the address's
+auth row yet, for the read the commit makes of that row (#4966).
+
+Run `46907514725` (hog10, AMD EPYC 9554, gas unit 1.3587 ns, hogd `656790e`,
+mode=reference, nine repetitions) measured:
 
 | Case | Entry ns | VM ns per call | Measured gas | Billed gas |
 |---|---:|---:|---:|---:|
