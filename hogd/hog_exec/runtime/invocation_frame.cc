@@ -42,11 +42,10 @@ InvocationFrame::InvocationFrame(
     ContractAddress const &address, Calldata &&calldata, InvokeFlagSet flags,
     size_t event_count,
     std::vector<RegisteredAuthToken> &&forwarded_auth_tokens,
-    uint32_t inherited_try_invoke_depth, NetworkConfigParams const &params,
-    std::optional<SHA256Hash> code_hash)
+    uint32_t inherited_try_invoke_depth, NetworkConfigParams const &params)
   : hash_buffers_(params.max_sha256_buffers), address_(address),
-    calldata_(std::forward<Calldata>(calldata)), code_hash_(code_hash),
-    flags_(flags), event_count_(event_count),
+    calldata_(std::forward<Calldata>(calldata)), flags_(flags),
+    event_count_(event_count),
     total_try_invoke_depth_(inherited_try_invoke_depth),
     auth_tokens_(std::move(forwarded_auth_tokens)),
     forwarded_auth_token_count_(static_cast<uint32_t>(auth_tokens_.size()))
@@ -275,8 +274,7 @@ InvocationFrame::collect_storage_deltas(
 SystemStatus<void>
 InvocationFrameStack::start_frame(ContractAddress const &address,
                                   Calldata &&calldata, InvokeFlagSet flags,
-                                  ValidatedAuthTokens &&owned_auth_tokens,
-                                  std::optional<SHA256Hash> code_hash)
+                                  ValidatedAuthTokens &&owned_auth_tokens)
 {
   assert(frame_stack_.empty() ||
          check_auth_tokens_owned(owned_auth_tokens.ids()));
@@ -305,7 +303,7 @@ InvocationFrameStack::start_frame(ContractAddress const &address,
     }
     frame_stack_.emplace_back(address, std::forward<Calldata>(calldata), flags,
                               event_count, std::move(forwarded_tokens),
-                              parent_depth, config_params_, code_hash);
+                              parent_depth, config_params_);
   } catch (...) {
     return SystemError{SystemErrorCode::Unrecoverable};
   }

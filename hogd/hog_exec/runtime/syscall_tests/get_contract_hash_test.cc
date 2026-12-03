@@ -16,6 +16,7 @@
 #include "hogd/base/network_config_params.h"
 #include "hogd/base/types.h"
 #include "hogd/crypto/crypto.h"
+#include "hogd/genesis/genesis_configuration.h"
 #include "hogd/hog_exec/common/status.h"
 #include "hogd/hog_exec/components/contract_trait.h"
 #include "hogd/hog_exec/runtime/item/deployed_contract.h"
@@ -383,43 +384,11 @@ TEST_F(GetContractHashTest, DiscardsDeploymentOfRevertedFrame)
   ASSERT_TRUE(handler.root_invoke()().is_root_success());
 }
 
-// The address-less form reports the hash the frame recorded when it started,
-// not the address's deployment. invoke() records the code it resolved; here
-// the frame is opened by hand with a hash that differs from the deployment, to
-// tell the two apart.
-TEST_F(GetContractHashTest, OmittedAddressReportsTheFrameRecordedHash)
-{
-  auto addr = make_contract_address(1);
-  auto deployed_contract = make_native_contract(0);
-  write_contract(deployed_contract);
-  write_deployment(addr, deployed_contract);
-  const HashLookup deployed = found(sha256(*deployed_contract));
-  HashLookup running = found({});
-  running.contract_hash.fill(0x5C);
-  ASSERT_NE(running, deployed);
-
-  NativeContext context(
-      std::unordered_map<int32_t, std::unique_ptr<NativeContract>>{});
-  auto handler = make_new_system_call_handler(Transaction{}, context);
-  auto frame =
-      handler.start_frame(Invocation{.invoked_address = addr,
-                                     .entrypoint = {},
-                                     .gas_limit = kDefaultMaxTxGas,
-                                     .calldata = {}},
-                          std::to_underlying(InvokeFlag::None),
-                          ValidatedAuthTokens{}, running.contract_hash);
-  ASSERT_TRUE(frame.has_value());
-
-  EXPECT_EQ(get_contract_hash_direct(handler, nullptr), running);
-  EXPECT_EQ(get_contract_hash_direct(handler, &addr), deployed);
-
-  ASSERT_TRUE(
-      handler.finish_frame(InvokeStatus<void>{}, nullptr)().has_value());
-}
-
-// A frame a test opens with no code behind it reports its address's
-// deployment, or fails as if given an address with nothing deployed.
-TEST_F(GetContractHashTest, FrameWithoutCodeReportsItsDeployment)
+// In a root frame, the address-less form reports what resolve_runtime() runs
+// there: the address's deployment, or the default wallet where nothing is
+// deployed. Given explicitly, an address with nothing deployed still fails,
+// because an Invoke of it would.
+TEST_F(GetContractHashTest, OmittedAddressInRootFrameReportsDefaultWallet)
 {
   auto deployed_addr = make_contract_address(1);
   auto empty_addr = make_contract_address(9);
@@ -427,20 +396,28 @@ TEST_F(GetContractHashTest, FrameWithoutCodeReportsItsDeployment)
   write_contract(deployed_contract);
   write_deployment(deployed_addr, deployed_contract);
   const HashLookup deployed = found(sha256(*deployed_contract));
+  const HashLookup wallet = found(native_default_wallet_hash().hash);
+  ASSERT_NE(deployed, wallet);
 
   NativeContext context(
       std::unordered_map<int32_t, std::unique_ptr<NativeContract>>{});
-  for (auto [addr, expected] : {std::pair{deployed_addr, deployed},
-                                std::pair{empty_addr, kNothingDeployed}}) {
+  struct Case {
+    ContractAddress address;
+    HashLookup omitted;
+    HashLookup explicit_self;
+  };
+  for (Case const &c : {Case{deployed_addr, deployed, deployed},
+                        Case{empty_addr, wallet, kNothingDeployed}}) {
     auto handler = make_new_system_call_handler(Transaction{}, context);
-    auto frame = handler.start_frame(Invocation{.invoked_address = addr,
+    auto frame = handler.start_frame(Invocation{.invoked_address = c.address,
                                                 .entrypoint = {},
                                                 .gas_limit = kDefaultMaxTxGas,
                                                 .calldata = {}},
                                      std::to_underlying(InvokeFlag::None),
                                      ValidatedAuthTokens{});
     ASSERT_TRUE(frame.has_value());
-    EXPECT_EQ(get_contract_hash_direct(handler, nullptr), expected);
+    EXPECT_EQ(get_contract_hash_direct(handler, nullptr), c.omitted);
+    EXPECT_EQ(get_contract_hash_direct(handler, &c.address), c.explicit_self);
     ASSERT_TRUE(
         handler.finish_frame(InvokeStatus<void>{}, nullptr)().has_value());
   }

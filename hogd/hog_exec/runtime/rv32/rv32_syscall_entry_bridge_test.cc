@@ -21,6 +21,7 @@
 #include "ffi_enums.hh"
 #include "hogd/base/types.h"
 #include "hogd/crypto/crypto.h"
+#include "hogd/genesis/genesis_configuration.h"
 #include "hogd/hog_exec/common/status.h"
 #include "hogd/hog_exec/precompiles/context.h"
 #include "hogd/hog_exec/runtime/gas_cost_table.h"
@@ -971,8 +972,9 @@ TEST_F(Rv32SyscallEntryBridgeTest, GetContractHashWritesHashOrFails)
   write_contract(deployed_contract);
   write_deployment(deployed_addr, deployed_contract);
   const SHA256Hash deployed_hash = sha256(*deployed_contract);
-  SHA256Hash running_hash{};
-  running_hash.fill(0x5C);
+  // The frame below runs at an address with nothing deployed, so it is a root
+  // frame running the default wallet.
+  const SHA256Hash wallet_hash = native_default_wallet_hash().hash;
 
   struct Case {
     const char *name;
@@ -993,7 +995,7 @@ TEST_F(Rv32SyscallEntryBridgeTest, GetContractHashWritesHashOrFails)
       {.name = "omitted address",
        .address = std::nullopt,
        .error = SyscallErrorCode::kSyscallErrorCodeNone,
-       .hash = running_hash},
+       .hash = wallet_hash},
   }};
   for (const Case &c : cases) {
     SCOPED_TRACE(c.name);
@@ -1014,8 +1016,7 @@ TEST_F(Rv32SyscallEntryBridgeTest, GetContractHashWritesHashOrFails)
             .gas_limit = kPlentyOfGas,
             .calldata = Calldata{},
         },
-        std::to_underlying(InvokeFlag::None), ValidatedAuthTokens{},
-        running_hash);
+        std::to_underlying(InvokeFlag::None), ValidatedAuthTokens{});
     ASSERT_TRUE(stashed_trace.has_value());
     const std::array<uint32_t, 3> words = {
         static_cast<uint32_t>(SyscallNo::kGetContractHash),

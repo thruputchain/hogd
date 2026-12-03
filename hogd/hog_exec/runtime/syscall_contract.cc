@@ -73,25 +73,32 @@ syscall_GetContractHash_inner(SystemCallHandler &syscall_handler,
                               const ContractAddress *optional_input_address,
                               SHA256Hash &output_contract_hash)
 {
-  // With an address, what an Invoke of it would run. Without one, what the
-  // current frame runs, which differs only in a root frame running the
-  // default wallet at an address with no deployment.
-  auto status = optional_input_address
-                    ? co_await syscall_handler.get_deployed_code_hash(
-                          *optional_input_address)
-                    : co_await syscall_handler.get_current_code_hash();
-  if (!status) {
-    co_return SyscallInnerResult{status.error().to_host_fn_error(),
-                                 WrappedGasAmount{0}};
+  if (optional_input_address) {
+    // What an Invoke of the address would run.
+    auto status = co_await syscall_handler.get_deployed_code_hash(
+        *optional_input_address);
+    if (!status) {
+      co_return SyscallInnerResult{status.error().to_host_fn_error(),
+                                   WrappedGasAmount{0}};
+    }
+    if (!*status) {
+      // A deployment is the item at the address's Metadata key, so a miss is
+      // that key not existing.
+      co_return SyscallInnerResult{
+          SyscallErrorCode::kSyscallErrorCodeStorageKeyNotExist,
+          WrappedGasAmount{0}};
+    }
+    output_contract_hash = **status;
   }
-  if (!status->has_value()) {
-    // A deployment is the item at the address's Metadata key, so a miss is
-    // that key not existing.
-    co_return SyscallInnerResult{
-        SyscallErrorCode::kSyscallErrorCodeStorageKeyNotExist,
-        WrappedGasAmount{0}};
+  else {
+    // What the current frame runs.
+    auto status = co_await syscall_handler.get_current_code_hash();
+    if (!status) {
+      co_return SyscallInnerResult{status.error().to_host_fn_error(),
+                                   WrappedGasAmount{0}};
+    }
+    output_contract_hash = *status;
   }
-  output_contract_hash = **status;
 
   if (auto *trace_data =
           syscall_handler

@@ -154,13 +154,9 @@ public:
   //
   // The frame's limits come from config_params(), held by the frame stack, so
   // this stays a noexcept non-coroutine boundary the FFI mock path enters.
-  //
-  // code_hash is the hash of the code the frame runs. invoke() always passes
-  // it; a test frame with no code behind it leaves it out.
   [[nodiscard]] SystemStatus<std::unique_ptr<InvocationFrameTrace>>
   start_frame(Invocation invocation, InvokeFlagSet flags,
-              ValidatedAuthTokens owned_auth_tokens,
-              std::optional<SHA256Hash> code_hash = std::nullopt) noexcept;
+              ValidatedAuthTokens owned_auth_tokens) noexcept;
   [[nodiscard]] x23::MaybeAsync<SystemStatus<std::pair<InvokeResult, bool>>>
   finish_frame(
       InvokeStatus<void> result,
@@ -405,12 +401,10 @@ public:
   [[nodiscard]] x23::Async<SystemStatus<std::optional<SHA256Hash>>>
   get_deployed_code_hash(ContractAddress const &addr);
 
-  // The hash of the code the active frame runs. Every frame invoke() starts
-  // records it. A frame a test opened with start_frame() and no code_hash
-  // reports its address's deployment instead, so nullopt only if nothing is
-  // deployed there.
-  [[nodiscard]] x23::Async<SystemStatus<std::optional<SHA256Hash>>>
-  get_current_code_hash();
+  // The hash of the code the active frame runs: its address's deployment, as
+  // get_deployed_code_hash() finds it, or, in a root frame at an address with
+  // nothing deployed, the default wallet that resolve_runtime() ran there.
+  [[nodiscard]] x23::Async<SystemStatus<SHA256Hash>> get_current_code_hash();
 
   bool is_read_only() const
   {
@@ -659,11 +653,8 @@ private:
   // that address in the current context (i.e. if a contract is deployed there
   // in the snapshot, or by a prior action of the current transaction that was
   // not rolled back by a revert).
-  //
-  // code_hash_out is set to the hash of the code the runtime runs whenever the
-  // returned runtime is non-null.
   [[nodiscard]] x23::Async<SystemStatus<std::unique_ptr<Runtime>>>
-  resolve_runtime(ContractAddress const &addr, SHA256Hash &code_hash_out);
+  resolve_runtime(ContractAddress const &addr);
 
   // Commit the last call frame, if the last call frame succeeds.
   // Extracts relevant data structures, to prepare for committing the
