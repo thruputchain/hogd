@@ -2,6 +2,7 @@
 
 #include <sys/mman.h>
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -889,6 +890,65 @@ TEST_F(InvokeErrorHandlingTest, SelfInvokeRejectedBeforeCalldataCopy)
       SignedTransaction{
           .tx = Transaction{.invocation =
                                 Invocation{.invoked_address = kSelfAddress,
+                                           .entrypoint =
+                                               entrypoint_from_method_id(0),
+                                           .gas_limit = kDefaultMaxTxGas,
+                                           .calldata = {}},
+                            .uniquifier = make_new_uniquifier()}},
+      *runtime_context);
+  auto res = handler.root_invoke()();
+  ASSERT_TRUE(res.is_root_success());
+  ASSERT_EQ(handler.try_commit_transaction()(), ExecResult::ExecResultOK);
+}
+
+// #4949: Invoke pays for the calldata it copies, even when invoke() then
+// rejects the call. An undeployed target is rejected only after the copy, so it
+// is the case that used to be free (#4793).
+TEST_F(InvokeErrorHandlingTest, InvokeChargesForCalldataCopied)
+{
+  constexpr ContractAddress kCallerAddress = make_contract_address(0);
+  constexpr ContractAddress kMissingAddress = make_contract_address(1);
+  constexpr size_t kCalldataLen = 1024;
+
+  std::unordered_map<Runtime::MethodID, NativeContract::function_t> fns;
+  fns.emplace(
+      0,
+      [kMissingAddress](
+          NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
+        const std::array<std::byte, kCalldataLen> calldata{};
+        CopyableInvokeInputs inputs{
+            .entrypoint_id = 0, .gas_limit = UINT64_MAX, .flags = 0};
+        CopyableInvokeOutputs outputs{};
+
+        auto const gas_before = ctx.total_gas_consumed();
+        auto r = co_await ctx.syscall<SyscallNo::kInvoke>(
+            kMissingAddress, std::span<const std::byte>(calldata),
+            std::span<uint32_t>{}, inputs, outputs);
+        EXPECT_TRUE(r.has_value());
+        if (r.has_value()) {
+          EXPECT_EQ(r.value(),
+                    SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput);
+        }
+        EXPECT_EQ(ctx.total_gas_consumed(),
+                  gas_before + kSyscallBaseCost +
+                      GasCost::guest_buffer_copy(kCalldataLen));
+        co_return InvokeStatus<void>{};
+      });
+
+  std::unordered_map<int32_t, std::unique_ptr<NativeContract>> contract_map;
+  contract_map.emplace(0, std::make_unique<NativeContract>(std::move(fns)));
+  auto runtime_context =
+      std::make_unique<NativeContext>(std::move(contract_map));
+
+  auto caller_xdr = make_native_contract(0);
+  write_contract(caller_xdr);
+  write_deployment(kCallerAddress, caller_xdr);
+  setup_grant_storage_token(kCallerAddress, replay_cache_cost_charged(1));
+
+  auto handler = make_new_system_call_handler(
+      SignedTransaction{
+          .tx = Transaction{.invocation =
+                                Invocation{.invoked_address = kCallerAddress,
                                            .entrypoint =
                                                entrypoint_from_method_id(0),
                                            .gas_limit = kDefaultMaxTxGas,
