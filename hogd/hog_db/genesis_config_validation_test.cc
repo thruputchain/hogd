@@ -3,6 +3,7 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <span>
 #include <utility>
 
 #include "built_contracts/contract_loader.h"
@@ -31,6 +32,7 @@
 #include "network_config.hh"
 #include "storage_item.hh"
 #include "syscall.hh"
+#include "transaction.hh"
 #include "types.hh"
 
 namespace hogd {
