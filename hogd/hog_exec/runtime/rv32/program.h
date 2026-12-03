@@ -53,6 +53,22 @@ struct Rv32Limits {
                       .max_memory_bytes = kMemoryCeilingBytes};
   }
 };
+
+// An artifact's sections and declarations, as parse_threaded_artifact (in
+// artifact.h) finds them; ThreadedMachinePreInstantiation prepares it whole.
+// Plain data, so the core can take it without depending on the artifact
+// format. It must not outlive the bytes it was parsed from.
+struct ThreadedArtifactImage {
+  std::span<const uint8_t> code;
+  std::span<const uint8_t> initial_memory;
+  // Data-space VA where initial_memory is placed; [0, start) zero-fills.
+  uint32_t initial_memory_start = 0;
+  uint32_t memory_bytes = kDefaultMaxMemoryBytes;
+  // The syscall API minor the guest was built against: declared by v7,
+  // kArtifactV5V6SyscallApiMinor for v5 and v6. It bounds which syscalls the
+  // guest may call.
+  uint32_t syscall_api_minor = 0;
+};
 // Gas tiers measured on hog10, normalized to baseline dispatch cost. Pricing
 // uses the worst reachable measured context; see gas_calibration/README.md.
 constexpr uint64_t kBaseInstructionGas = 1;

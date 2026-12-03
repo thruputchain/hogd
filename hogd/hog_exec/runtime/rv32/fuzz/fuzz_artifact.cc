@@ -592,9 +592,8 @@ parse_fixed_up(std::span<const uint8_t> bytes)
   if (!threaded.has_value()) {
     return;
   }
-  auto pre = rv32::ThreadedMachinePreInstantiation::create(
-      threaded->code, threaded->initial_memory, threaded->initial_memory_start,
-      threaded->memory_bytes, /*trace=*/false);
+  auto pre =
+      rv32::ThreadedMachinePreInstantiation::create(*threaded, /*trace=*/false);
   if (!pre.has_value()) {
     return;
   }

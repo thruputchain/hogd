@@ -117,6 +117,19 @@ public:
          uint32_t memory_start, uint32_t total_memory_size, bool trace,
          uint32_t max_run_gas = kMaxRunGas, bool fuse = true);
 
+  // Prepares a parsed artifact, keeping the syscall API minor it declares.
+  [[nodiscard]] static std::expected<ThreadedMachinePreInstantiation,
+                                     ProgramError>
+  create(ThreadedArtifactImage const &artifact, bool trace);
+
+  // The syscall API minor the guest was built against, for the host to bound
+  // its syscalls by; the machine never reads it. 0 when not prepared from an
+  // artifact.
+  [[nodiscard]] uint32_t syscall_api_minor() const
+  {
+    return syscall_api_minor_;
+  }
+
   ThreadedMachinePreInstantiation(ThreadedMachinePreInstantiation &&) noexcept =
       default;
   ThreadedMachinePreInstantiation &
@@ -137,6 +150,7 @@ private:
   std::vector<Slot> exec_;
   std::vector<uint8_t> initial_memory_image_;
   bool trace_ = false;
+  uint32_t syscall_api_minor_ = 0;
 
   friend struct ThreadedMachinePreInstantiationTestPeer;
   friend class ThreadedMachine;
@@ -2158,6 +2172,19 @@ ThreadedMachinePreInstantiation::create(std::span<const uint8_t> code,
   return ThreadedMachinePreInstantiation(std::move(exec),
                                          std::move(initial_memory_image),
                                          trace);
+}
+
+inline std::expected<ThreadedMachinePreInstantiation, ProgramError>
+ThreadedMachinePreInstantiation::create(ThreadedArtifactImage const &artifact,
+                                        bool trace)
+{
+  auto prepared =
+      create(artifact.code, artifact.initial_memory,
+             artifact.initial_memory_start, artifact.memory_bytes, trace);
+  if (prepared.has_value()) {
+    prepared->syscall_api_minor_ = artifact.syscall_api_minor;
+  }
+  return prepared;
 }
 
 inline MachineView

@@ -57,22 +57,18 @@ Rv32Contract::create(ContractBlob const &contract_blob, rv32::Rv32Limits limits)
     return std::unexpected(artifact.error());
   }
 
-  auto pre_instantiation = rv32::ThreadedMachinePreInstantiation::create(
-      artifact->code, artifact->initial_memory, artifact->initial_memory_start,
-      artifact->memory_bytes, false);
+  auto pre_instantiation =
+      rv32::ThreadedMachinePreInstantiation::create(*artifact, false);
   if (!pre_instantiation.has_value()) {
     return std::unexpected(rv32::ArtifactError::kInvalidProgram);
   }
 
-  return Rv32Contract(std::move(*pre_instantiation),
-                      artifact->syscall_api_minor);
+  return Rv32Contract(std::move(*pre_instantiation));
 }
 
 Rv32Contract::Rv32Contract(
-    rv32::ThreadedMachinePreInstantiation pre_instantiation,
-    uint32_t syscall_api_minor)
-  : pre_instantiation_(std::move(pre_instantiation)),
-    syscall_api_minor_(syscall_api_minor)
+    rv32::ThreadedMachinePreInstantiation pre_instantiation)
+  : pre_instantiation_(std::move(pre_instantiation))
 {}
 
 rv32::ThreadedMachine

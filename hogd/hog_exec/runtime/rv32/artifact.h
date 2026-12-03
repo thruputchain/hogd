@@ -314,21 +314,7 @@ struct ArtifactImage {
   // writing it at data address 0.
   std::vector<uint8_t> initial_memory;
   uint32_t memory_bytes = kDefaultMaxMemoryBytes;
-  // The syscall API minor the guest was built against: declared by v7,
-  // kArtifactV5V6SyscallApiMinor for v5 and v6. It bounds which syscalls the
-  // guest may call.
-  uint32_t syscall_api_minor = 0;
-};
-
-// The ThreadedArtifactImage output from parse_threaded_artifact must not
-// outlive the input span.
-struct ThreadedArtifactImage {
-  std::span<const uint8_t> code;
-  std::span<const uint8_t> initial_memory;
-  // Data-space VA where initial_memory is placed; [0, start) zero-fills.
-  uint32_t initial_memory_start = 0;
-  uint32_t memory_bytes = kDefaultMaxMemoryBytes;
-  // As in ArtifactImage.
+  // As in ThreadedArtifactImage (program.h).
   uint32_t syscall_api_minor = 0;
 };
 
