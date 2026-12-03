@@ -1,6 +1,5 @@
 #include "hogd/hog_exec/precompiles/precompile_default_wallet.h"
 
-#include <algorithm>
 #include <cassert>
 #include <cstddef>
 #include <expected>
@@ -8,6 +7,7 @@
 #include <optional>
 #include <span>
 #include <tuple>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -249,10 +249,9 @@ public:
     if (!token_id) {
       return std::unexpected{WalletError::InvalidTokenRef};
     }
-    if (std::ranges::contains(forwarded_, *token_id)) {
+    if (!forwarded_.insert(*token_id).second) {
       return std::unexpected{WalletError::TokenAlreadyForwarded};
     }
-    forwarded_.push_back(*token_id);
     return *token_id;
   }
 
@@ -262,7 +261,9 @@ private:
   std::vector<AuthTokenIdRange> returned_;
   // Every id forwarded so far. A successful call takes the tokens it was
   // forwarded and a failed one ends the batch, so none can go out twice.
-  std::vector<uint32_t> forwarded_;
+  // A set, not a vector: a batch can forward ~1k ids, and a linear scan per
+  // take would be unmetered quadratic work.
+  std::unordered_set<uint32_t> forwarded_;
 };
 
 // Mirrors thruput_sdk::block::get_block_height(): the height, or the syscall
