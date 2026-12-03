@@ -855,8 +855,9 @@ return_trace_entry(GasAmount gas, std::span<const uint8_t> buffer,
   SyscallTraceBody body(SyscallNo::kReturn);
   body.return_trace().inputs.buffer.append_range(buffer);
   body.return_trace().inputs.revert_frame = revert_frame;
-  return make_trace_entry(gas, gas - kSyscallBaseCost, std::move(body),
-                          HostFunctionStatusXdr(HostFnErrorCode::Return));
+  return make_trace_entry(
+      gas, gas - kSyscallBaseCost - GasCost::guest_buffer_copy(buffer.size()),
+      std::move(body), HostFunctionStatusXdr(HostFnErrorCode::Return));
 }
 
 SyscallTrace
@@ -1157,8 +1158,11 @@ TEST_F(Rv32RuntimeContextTest, Sha256ThenReturnTraceIsExact)
   ASSERT_EQ(handler.get_trace()->system_calls, expected)
       << x23::show(handler.get_trace()->system_calls);
   // return_gas is where the Return syscall starts; the frame ends one
-  // crossing below that, which is what the Return itself costs.
-  EXPECT_EQ(result.gas_consumed_, kParityGas - (return_gas - kSyscallBaseCost));
+  // crossing and the copy of the hash below that, which is what the Return
+  // itself costs.
+  EXPECT_EQ(result.gas_consumed_,
+            kParityGas - (return_gas - kSyscallBaseCost -
+                          GasCost::guest_buffer_copy(expected_hash.size())));
 
   ASSERT_NE(handler.get_transaction_stats(), nullptr);
   EXPECT_EQ(handler.get_transaction_stats()->invalid_syscall_count, 0);
@@ -1204,8 +1208,11 @@ TEST_F(Rv32RuntimeContextTest, CompiledSha256ReturnTraceIsExact)
   ASSERT_EQ(handler.get_trace()->system_calls, expected)
       << x23::show(handler.get_trace()->system_calls);
   // return_gas is where the Return syscall starts; the frame ends one
-  // crossing below that, which is what the Return itself costs.
-  EXPECT_EQ(result.gas_consumed_, kParityGas - (return_gas - kSyscallBaseCost));
+  // crossing and the copy of the hash below that, which is what the Return
+  // itself costs.
+  EXPECT_EQ(result.gas_consumed_,
+            kParityGas - (return_gas - kSyscallBaseCost -
+                          GasCost::guest_buffer_copy(expected_hash.size())));
 
   ASSERT_NE(handler.get_transaction_stats(), nullptr);
   EXPECT_EQ(handler.get_transaction_stats()->invalid_syscall_count, 0);
@@ -1390,9 +1397,10 @@ TEST_F(Rv32RuntimeContextTest, RootInvokeReturnsBufferThroughSystemCallHandler)
   auto result = handler.root_invoke()();
 
   ASSERT_TRUE(result.is_root_success());
-  // Three argument loads (a0..a2) plus the ecall instruction.
+  // Three argument loads (a0..a2) plus the ecall instruction, and the copy.
   EXPECT_EQ(result.gas_consumed_,
-            (4U * rv32::kBaseInstructionGas) + kSyscallBaseCost);
+            (4U * rv32::kBaseInstructionGas) + kSyscallBaseCost +
+                GasCost::guest_buffer_copy(payload.size()));
   auto output = handler.get_most_recent_frame_output();
   ASSERT_EQ(output.status_code(), InvocationFrameStatusCode::Return);
   ASSERT_EQ(output.return_buffer().size(), payload.size());
