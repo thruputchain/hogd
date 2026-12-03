@@ -326,8 +326,9 @@ TEST(KeyChangeChunkTest, FullChunkOfLargestChangesFitsTheDefaultRecordCap)
   // Every signer slot holds an ML-DSA-65 key: the largest KeyChange (#4951).
   AddressAuthData auth_data{};
   for (auto &slot : auth_data.public_keys) {
-    slot = x23::Ptr<PublicKeyConfig>(new PublicKeyConfig{
-        .key = PublicKey(CryptographicScheme::MlDsa65), .max_weight = 1});
+    slot = x23::Ptr<PublicKeyConfig>(
+        new PublicKeyConfig{.key = PublicKey(CryptographicScheme::MlDsa65),
+                            .max_weight = 1});
   }
   const KeyChange change{.address = {},
                          .auth_data = x23::Ptr<AddressAuthData>(auth_data)};
