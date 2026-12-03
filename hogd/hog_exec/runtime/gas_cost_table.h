@@ -136,9 +136,8 @@ constexpr static uint64_t kBytestringBlockBytes = 512;
 constexpr static uint64_t kBytestringWriteBlockCost = 13;
 constexpr static uint64_t kBytestringReadBlockCost = 7;
 
-// Per-block cost of copying a frame payload: into a guest buffer (GetCalldata,
-// GetReturnedBuffer) or out of one into the host (Invoke's calldata, Return's
-// buffer); the bytestring read rate with no storage access.
+// Per-block cost of copying a frame payload between guest and host; the
+// bytestring read rate with no storage access.
 constexpr static uint64_t kGuestBufferCopyBlockCost = 7;
 
 constexpr static uint64_t kNoSyscallCost = 10;

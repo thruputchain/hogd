@@ -901,9 +901,8 @@ TEST_F(InvokeErrorHandlingTest, SelfInvokeRejectedBeforeCalldataCopy)
   ASSERT_EQ(handler.try_commit_transaction()(), ExecResult::ExecResultOK);
 }
 
-// #4949: Invoke pays for the calldata it copies, even when invoke() then
-// rejects the call. An undeployed target is rejected only after the copy, so it
-// is the case that used to be free (#4793).
+// Invoke pays for the calldata it copies even when the target is undeployed
+// (#4949).
 TEST_F(InvokeErrorHandlingTest, InvokeChargesForCalldataCopied)
 {
   constexpr ContractAddress kCallerAddress = make_contract_address(0);

@@ -288,9 +288,8 @@ syscall_Return_inner(SystemCallHandler &syscall_handler,
   }
 
   // Checked before the copy, as on Invoke (#4949).
-  const WrappedGasAmount copy_gas{
-      GasCost::guest_buffer_copy(input_buffer.size())};
-  if (remaining_gas.get() <= copy_gas.get()) {
+  const GasAmount copy_gas = GasCost::guest_buffer_copy(input_buffer.size());
+  if (remaining_gas.get() <= copy_gas) {
     return {HostFnError{HostFnErrorCode::OutOfGas}, remaining_gas};
   }
 
@@ -307,7 +306,7 @@ syscall_Return_inner(SystemCallHandler &syscall_handler,
   syscall_handler.set_return_buffer(std::move(buffer), input_revert_frame,
                                     std::move(*returned_auth_tokens).release());
 
-  return {HostFnError{HostFnErrorCode::Return}, copy_gas};
+  return {HostFnError{HostFnErrorCode::Return}, WrappedGasAmount{copy_gas}};
 }
 
 std::pair<HostFnStatus<SyscallErrorCode>, WrappedGasAmount>

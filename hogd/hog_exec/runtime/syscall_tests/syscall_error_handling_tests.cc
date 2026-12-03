@@ -396,6 +396,10 @@ static_assert(!std::is_convertible_v<int32_t, WrappedGasAmount>);
 static_assert(!std::is_convertible_v<uint64_t, WrappedGasAmount>);
 static_assert(!std::is_convertible_v<GasAmount, WrappedGasAmount>);
 
+namespace {
+const WrappedGasAmount kAmpleGas{1'000'000};
+} // namespace
+
 // Regression test for the bug in syscall_Return_inner where
 // the gas amount field was accidentally set to a cast of a (negative)
 // SyscallErrorCode instead of 0.
@@ -414,7 +418,7 @@ TEST_F(SyscallErrorHandlingTest, ReturnOversizedBufferGasIsZero)
   std::array<std::byte, 1025> oversized_buffer{};
 
   auto [status, gas] =
-      syscall_Return_inner(handler, WrappedGasAmount{1'000'000},
+      syscall_Return_inner(handler, kAmpleGas,
                            std::span<const std::byte>(oversized_buffer), false,
                            {});
 
@@ -443,7 +447,7 @@ TEST_F(SyscallErrorHandlingTest, ReturnValidBufferChargesForBytesCopied)
   std::array<std::byte, 10> valid_buffer{};
 
   auto [status, gas] =
-      syscall_Return_inner(handler, WrappedGasAmount{1'000'000},
+      syscall_Return_inner(handler, kAmpleGas,
                            std::span<const std::byte>(valid_buffer), false, {});
 
   // The syscall should succeed with Return
