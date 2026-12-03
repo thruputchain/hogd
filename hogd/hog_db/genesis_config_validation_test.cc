@@ -15,6 +15,7 @@
 #include "hogd/base/network_config_params.h"
 #include "hogd/base/rpc_message_size.h"
 #include "hogd/base/status.h"
+#include "hogd/base/string.h"
 #include "hogd/base/types.h"
 #include "hogd/crypto/crypto.h"
 #include "hogd/genesis/genesis_configuration.h"
@@ -408,6 +409,109 @@ TEST(GenesisCeremonyBuilder,
   auto excessive = builder.try_make_genesis_ceremony_transactions(cost_model);
   ASSERT_FALSE(excessive.has_value());
   EXPECT_EQ(excessive.error(), GenesisCeremonyError::kSupplyExceeded);
+}
+
+// Initializers with large calldata, such as wallets that take an ML-DSA-65
+// public key, split the ceremony by calldata bytes before the per-transaction
+// count does: the distributor contract has a 64 KiB address space.
+TEST(GenesisCeremonyBuilder, LargeInitializerCalldataSplitsByBytes)
+{
+  const auto cost_model = StorageCostModel::default_cost_model();
+  auto contract = std::make_shared<Contract>(ContractType::kRv32);
+  contract->rv32_contract() = load_contract_blob("fibonacci.rv32a");
+
+  // 2,000 + 2,000 bytes fit one transaction's 4,096-byte budget; the third
+  // entry starts a second transaction.
+  GenesisConfigurationBuilder builder;
+  for (uint64_t index = 0; index < 3; ++index) {
+    builder.add_distribution(contract, sha256(index), {},
+                             Calldata(2'000, uint8_t{0}), 0);
+  }
+  auto result = builder.try_make_genesis_ceremony_transactions(cost_model);
+  ASSERT_TRUE(result.has_value());
+  ASSERT_EQ(result->size(), 2);
+  EXPECT_EQ((*result)[0].tx.uniquifier.nonce, 0);
+  EXPECT_EQ((*result)[1].tx.uniquifier.nonce, 1);
+
+  // An initializer of exactly the budget fills a transaction: a 1-byte one
+  // after it starts the next. One byte more is an error at build time.
+  GenesisConfigurationBuilder at_budget;
+  at_budget.add_distribution(contract, sha256(uint64_t{10}), {},
+                             Calldata(4'096, uint8_t{0}), 0);
+  at_budget.add_distribution(contract, sha256(uint64_t{11}), {},
+                             Calldata(1, uint8_t{0}), 0);
+  auto at_budget_result =
+      at_budget.try_make_genesis_ceremony_transactions(cost_model);
+  ASSERT_TRUE(at_budget_result.has_value());
+  EXPECT_EQ(at_budget_result->size(), 2);
+
+  GenesisConfigurationBuilder oversized;
+  oversized.add_distribution(contract, sha256(uint64_t{12}), {},
+                             Calldata(4'097, uint8_t{0}), 0);
+  auto oversized_result =
+      oversized.try_make_genesis_ceremony_transactions(cost_model);
+  ASSERT_FALSE(oversized_result.has_value());
+  EXPECT_EQ(oversized_result.error(),
+            GenesisCeremonyError::kInitializerTooLarge);
+
+  // Initializers up to 256 bytes still pack 16 to a transaction.
+  GenesisConfigurationBuilder small;
+  for (uint64_t index = 0; index < 17; ++index) {
+    small.add_distribution(contract, sha256(index + 100), {},
+                           Calldata(256, uint8_t{0}), 0);
+  }
+  auto small_result = small.try_make_genesis_ceremony_transactions(cost_model);
+  ASSERT_TRUE(small_result.has_value());
+  EXPECT_EQ(small_result->size(), 2);
+}
+
+// Every ceremony transaction invokes the root, so past
+// kReplayCacheNoncesMaxLen of them the uniquifiers move to the next expiry
+// height down. Smaller ceremonies keep the maximum height.
+TEST(GenesisCeremonyBuilder, LargeCeremoniesSpreadOverExpiryHeights)
+{
+  const auto cost_model = StorageCostModel::default_cost_model();
+  GenesisConfigurationBuilder builder;
+  const uint64_t txs = kReplayCacheNoncesMaxLen + 1;
+  for (uint64_t index = 0; index < txs * 16; ++index) {
+    builder.add_account_allocation(sha256(index), 0);
+  }
+  auto result = builder.try_make_genesis_ceremony_transactions(cost_model);
+  ASSERT_TRUE(result.has_value());
+  ASSERT_EQ(result->size(), txs);
+  constexpr BlockHeight kMax = std::numeric_limits<BlockHeight>::max();
+  EXPECT_EQ((*result)[0].tx.uniquifier.block_expiry_height, kMax);
+  EXPECT_EQ((*result)[txs - 2].tx.uniquifier.block_expiry_height, kMax);
+  EXPECT_EQ((*result)[txs - 1].tx.uniquifier.block_expiry_height, kMax - 1);
+  EXPECT_EQ((*result)[txs - 1].tx.uniquifier.nonce, txs - 1);
+}
+
+// Ceremonies within the old limits (16 entries per transaction, initializers
+// far under the byte budget) keep the exact bytes the builder made before the
+// budget. The digest was taken from that builder.
+TEST(GenesisCeremonyBuilder, SmallCeremoniesKeepTheirBytes)
+{
+  const auto cost_model = StorageCostModel::default_cost_model();
+  auto contract = std::make_shared<Contract>(ContractType::kRv32);
+  contract->rv32_contract() = load_contract_blob("fibonacci.rv32a");
+
+  GenesisConfigurationBuilder builder;
+  for (uint64_t index = 0; index < 40; ++index) {
+    builder.add_account_allocation(sha256(index), 1'000 + index);
+  }
+  for (uint64_t index = 0; index < 20; ++index) {
+    builder.add_distribution(contract, sha256(index + 1'000), {},
+                             Calldata(index * 12, static_cast<uint8_t>(index)),
+                             5 + index);
+  }
+  auto result = builder.try_make_genesis_ceremony_transactions(cost_model);
+  ASSERT_TRUE(result.has_value());
+  EXPECT_EQ(result->size(), 4);
+  SignedTransactionBatch batch;
+  batch.append(result->begin(), result->end());
+  const SHA256Hash digest = sha256(batch);
+  EXPECT_EQ(encode_hex(std::as_bytes(std::span(digest))),
+            "7e1f27d5e190eb3abba24e2c3779e35b11847e8f4115a8d1989cae31e2c76dd7");
 }
 
 // NOLINTEND(bugprone-unchecked-optional-access)
