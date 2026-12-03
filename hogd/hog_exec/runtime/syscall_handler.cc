@@ -1502,11 +1502,13 @@ SystemCallHandler::resolve_runtime(ContractAddress const &addr)
       DeployedContract{*local_hash}, this);
 }
 
-x23::Async<SystemStatus<std::optional<SHA256Hash>>>
-SystemCallHandler::get_deployed_code_hash(ContractAddress const &addr)
+x23::Async<SystemStatus<SyscallStatus<SHA256Hash>>>
+SystemCallHandler::get_contract_hash(ContractAddress const *addr)
 {
-  // The lookups resolve_runtime() makes, in its order, without its root
-  // default-wallet fallback.
+  assert(!invocation_frame_stack_.empty());
+  const ContractAddress lookup_addr = addr ? *addr : get_current_address();
+
+  // The lookups resolve_runtime() makes, in its order.
   //
   // A miss inserts into the block-scoped deployment cache, which can throw
   // std::bad_alloc. This runs in a syscall body, so translate that into an
@@ -1514,7 +1516,8 @@ SystemCallHandler::get_deployed_code_hash(ContractAddress const &addr)
   SystemStatus<const DeployedContract *> deployed_expect =
       SystemError{SystemErrorCode::Unrecoverable};
   try {
-    deployed_expect = co_await snapshot_cache_.try_get_deployed_contract(addr);
+    deployed_expect =
+        co_await snapshot_cache_.try_get_deployed_contract(lookup_addr);
   } catch (std::exception const &e) {
     report_dropped_log(e.what());
   } catch (...) {
@@ -1526,28 +1529,22 @@ SystemCallHandler::get_deployed_code_hash(ContractAddress const &addr)
   if (const DeployedContract *deployed = *deployed_expect) {
     co_return deployed->hash.hash;
   }
-  if (auto local =
-          invocation_frame_stack_.lookup_locally_deployed_contract(addr)) {
+  if (auto local = invocation_frame_stack_.lookup_locally_deployed_contract(
+          lookup_addr)) {
     co_return local->hash;
   }
-  co_return std::nullopt;
-}
 
-x23::Async<SystemStatus<SHA256Hash>>
-SystemCallHandler::get_current_code_hash()
-{
-  assert(!invocation_frame_stack_.empty());
-  auto deployed = co_await get_deployed_code_hash(get_current_address());
-  if (!deployed) {
-    co_return deployed.error();
+  if (addr) {
+    // An invoke() of the address would fail; it does not take the root
+    // default-wallet fallback. A deployment is the item at the address's
+    // Metadata key, so a miss is that key not existing.
+    co_return SyscallError{
+        SyscallErrorCode::kSyscallErrorCodeStorageKeyNotExist};
   }
-  if (*deployed) {
-    co_return **deployed;
-  }
-  // Nothing is deployed at the address, so this must be a root frame that
-  // resolve_runtime() ran the default wallet in. Below the root, a frame only
-  // starts at an address with a deployment, and its deployment cannot be
-  // rolled back while it runs.
+  // Nothing is deployed at the active frame's address, so this must be a root
+  // frame that resolve_runtime() ran the default wallet in. Below the root, a
+  // frame only starts at an address with a deployment, and its deployment
+  // cannot be rolled back while it runs.
   if (invocation_frame_stack_.size() != 1) {
     assert(false && "non-root frame at an address with nothing deployed");
     co_return SystemError{SystemErrorCode::Unrecoverable};

@@ -73,32 +73,18 @@ syscall_GetContractHash_inner(SystemCallHandler &syscall_handler,
                               const ContractAddress *optional_input_address,
                               SHA256Hash &output_contract_hash)
 {
-  if (optional_input_address) {
-    // What an Invoke of the address would run.
-    auto status = co_await syscall_handler.get_deployed_code_hash(
-        *optional_input_address);
-    if (!status) {
-      co_return SyscallInnerResult{status.error().to_host_fn_error(),
-                                   WrappedGasAmount{0}};
-    }
-    if (!*status) {
-      // A deployment is the item at the address's Metadata key, so a miss is
-      // that key not existing.
-      co_return SyscallInnerResult{
-          SyscallErrorCode::kSyscallErrorCodeStorageKeyNotExist,
-          WrappedGasAmount{0}};
-    }
-    output_contract_hash = **status;
+  auto status =
+      co_await syscall_handler.get_contract_hash(optional_input_address);
+  if (!status) {
+    co_return SyscallInnerResult{status.error().to_host_fn_error(),
+                                 WrappedGasAmount{0}};
   }
-  else {
-    // What the current frame runs.
-    auto status = co_await syscall_handler.get_current_code_hash();
-    if (!status) {
-      co_return SyscallInnerResult{status.error().to_host_fn_error(),
-                                   WrappedGasAmount{0}};
-    }
-    output_contract_hash = *status;
+  auto &hash_status = *status;
+  if (!hash_status) {
+    co_return SyscallInnerResult{hash_status.error().code(),
+                                 WrappedGasAmount{0}};
   }
+  output_contract_hash = *hash_status;
 
   if (auto *trace_data =
           syscall_handler

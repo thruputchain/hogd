@@ -393,18 +393,14 @@ public:
   [[nodiscard]] x23::Async<SystemStatus<SyscallStatus<ContractAddress>>>
   deploy_contract(SHA256Hash const &nonce, SHA256Hash const &contract_hash);
 
-  // The hash of the code an invoke() of addr from the active frame would run:
-  // the deployment in the snapshot, else one made earlier in this transaction
-  // by a frame that has not rolled back. nullopt if neither exists. Unlike
-  // resolve_runtime(), never the root default-wallet fallback, which an
-  // invoke() from a frame does not take.
-  [[nodiscard]] x23::Async<SystemStatus<std::optional<SHA256Hash>>>
-  get_deployed_code_hash(ContractAddress const &addr);
-
-  // The hash of the code the active frame runs: its address's deployment, as
-  // get_deployed_code_hash() finds it, or, in a root frame at an address with
-  // nothing deployed, the default wallet that resolve_runtime() ran there.
-  [[nodiscard]] x23::Async<SystemStatus<SHA256Hash>> get_current_code_hash();
+  // GetContractHash. With addr, the hash of the code an invoke() of it from
+  // the active frame would run: the deployment in the snapshot, else one made
+  // earlier in this transaction by a frame that has not rolled back, else
+  // StorageKeyNotExist. Without addr, the hash of the code the active frame
+  // runs: the same lookup on its address, or, in a root frame with nothing
+  // deployed there, the default wallet that resolve_runtime() ran.
+  [[nodiscard]] x23::Async<SystemStatus<SyscallStatus<SHA256Hash>>>
+  get_contract_hash(ContractAddress const *addr);
 
   bool is_read_only() const
   {
