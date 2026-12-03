@@ -1,27 +1,35 @@
 #include <gtest/gtest.h>
 
+#include <cstddef>
+#include <cstdint>
 #include <memory>
+#include <span>
+#include <unordered_map>
 #include <utility>
 
 #include "built_contracts/no_syscall_test.h"
+#include "contract.hh"
 #include "exec_result.hh"
-#include "ffi_enums.hh"
 #include "hogd/base/network_config_params.h"
 #include "hogd/base/types.h"
 #include "hogd/crypto/crypto.h"
 #include "hogd/genesis/genesis_configuration.h"
 #include "hogd/hog_exec/common/status.h"
 #include "hogd/hog_exec/components/contract_trait.h"
-#include "hogd/hog_exec/precompiles/context.h"
 #include "hogd/hog_exec/runtime/native_contract_test_framework.h"
+#include "hogd/hog_exec/runtime/native_runtime.h"
+#include "hogd/hog_exec/runtime/native_syscall_context.h"
 #include "hogd/hog_exec/runtime/runtime.h"
 #include "hogd/hog_exec/runtime/syscall_handler.h"
-#include "hogd/hog_exec/runtime/syscall_inner.h"
+#include "invoke_args.hh"
 #include "invoke_flag.hh"
+#include "precompiles.hh"
 #include "rpc_types.hh"
+#include "syscall.hh"
 #include "syscall_error.hh"
 #include "transaction.hh"
 #include "types.hh"
+#include "x23/async.h"
 
 namespace hogd {
 
@@ -35,6 +43,9 @@ public:
   {}
 
 protected:
+  using Methods =
+      std::unordered_map<Runtime::MethodID, NativeContract::function_t>;
+
   // What GetContractHash returned, and what its output holds afterwards.
   using Lookup = std::pair<SyscallErrorCode, SHA256Hash>;
 
@@ -51,161 +62,199 @@ protected:
     return {SyscallErrorCode::kSyscallErrorCodeNone, hash};
   }
 
-  static constexpr ContractAddress kContractAddress = make_contract_address(1);
+  // The native contract each test gives methods to, deployed at two addresses.
+  static constexpr int32_t kNativeId = 0;
+  static constexpr ContractAddress kCallerAddress = make_contract_address(1);
+  static constexpr ContractAddress kDeployerAddress = make_contract_address(2);
+  // The built no_syscall_test contract.
+  static constexpr ContractAddress kRv32Address = make_contract_address(3);
   static constexpr ContractAddress kEmptyAddress = make_contract_address(9);
   static constexpr SHA256Hash kDeployNonce{7};
 
   void SetUp() override
   {
-    contract_ = ContractTraitMeta<no_syscall_test::NoSyscallTest>::load_rv32();
-    contract_hash_ = sha256(*contract_);
-    write_contract(contract_);
-    write_deployment(kContractAddress, contract_);
-    deployed_address_ =
-        SystemCallHandler::static_get_deploy_address(kContractAddress,
-                                                     kDeployNonce,
-                                                     contract_hash_);
-    setup_grant_storage_token(kContractAddress, 1'000'000'000);
-    setup_grant_storage_token(deployed_address_, 1'000'000'000);
-    runtime_context_ = make_hog_exec_context();
-  }
-
-  static Invocation invocation(ContractAddress const &address)
-  {
-    return Invocation{.invoked_address = address,
-                      .entrypoint = {},
-                      .gas_limit = kDefaultMaxTxGas,
-                      .calldata = {}};
-  }
-
-  // A transaction whose root invocation is of address.
-  SystemCallHandler make_handler(ContractAddress const &address)
-  {
-    return make_new_system_call_handler(Transaction{.invocation =
-                                                        invocation(address),
-                                                    .uniquifier =
-                                                        make_new_uniquifier()},
-                                        *runtime_context_);
-  }
-
-  // Opens a frame at address, the root frame if none is open yet.
-  static std::unique_ptr<InvocationFrameTrace>
-  open_frame(SystemCallHandler &handler, ContractAddress const &address)
-  {
-    return handler
-        .start_frame(invocation(address), std::to_underlying(InvokeFlag::None),
-                     ValidatedAuthTokens{})
-        .value();
-  }
-
-  static void close_frame(SystemCallHandler &handler,
-                          std::unique_ptr<InvocationFrameTrace> parent_trace,
-                          InvokeStatus<void> result = {})
-  {
-    auto finished =
-        handler.finish_frame(std::move(result), std::move(parent_trace))();
-    ASSERT_TRUE(finished.has_value());
-    if (handler.last_frame_finished()) {
-      // What root_invoke() does after the root frame, so the transaction can
-      // commit.
-      EXPECT_TRUE(handler.finalize_after_root_frame(std::move(finished->first))
-                      .is_root_success());
+    write_contract(native_);
+    write_deployment(kCallerAddress, native_);
+    write_deployment(kDeployerAddress, native_);
+    write_contract(rv32_);
+    write_deployment(kRv32Address, rv32_);
+    for (auto const &address : {kCallerAddress, kDeployerAddress, kEmptyAddress,
+                                deployed_address()}) {
+      setup_grant_storage_token(address, 1'000'000'000);
     }
   }
 
-  // From a frame at kContractAddress, deploys the contract at
-  // deployed_address_.
-  void deploy(SystemCallHandler &handler) const
+  // Where kDeployerAddress deploys the rv32 contract.
+  ContractAddress deployed_address() const
   {
-    auto status = handler.deploy_contract(kDeployNonce, contract_hash_)();
-    ASSERT_TRUE(status.has_value() && status->has_value());
-    EXPECT_EQ(**status, deployed_address_);
+    return SystemCallHandler::static_get_deploy_address(kDeployerAddress,
+                                                        kDeployNonce,
+                                                        rv32_hash_);
   }
 
-  static Lookup get_contract_hash(SystemCallHandler &handler,
-                                  ContractAddress const *address)
+  // Runs a method at address as a transaction of its own, and commits it.
+  // methods are native contract native_id's: the deployed native contract's,
+  // or the default wallet's.
+  void run(Methods methods, ContractAddress const &address,
+           Runtime::MethodID method, int32_t native_id = kNativeId)
+  {
+    std::unordered_map<int32_t, std::unique_ptr<NativeContract>> contracts;
+    contracts.emplace(native_id,
+                      std::make_unique<NativeContract>(std::move(methods)));
+    NativeContext context(std::move(contracts));
+    auto handler = make_new_system_call_handler(
+        Transaction{.invocation =
+                        Invocation{.invoked_address = address,
+                                   .entrypoint =
+                                       entrypoint_from_method_id(method),
+                                   .gas_limit = kDefaultMaxTxGas,
+                                   .calldata = {}},
+                    .uniquifier = make_new_uniquifier()},
+        context);
+    ASSERT_TRUE(handler.root_invoke()().is_root_success());
+    ASSERT_EQ(handler.try_commit_transaction()(), ExecResult::ExecResultOK);
+  }
+
+  static x23::Async<Lookup> get_contract_hash(NativeSyscallContext &ctx,
+                                              ContractAddress const *address)
   {
     SHA256Hash out = kUntouched;
-    auto status = syscall_GetContractHash_inner(handler, address, out)().first;
+    auto status =
+        co_await ctx.syscall<SyscallNo::kGetContractHash>(address, out);
     EXPECT_TRUE(status.has_value());
-    return {status.value_or(SyscallErrorCode::kSyscallErrorCodeNone), out};
+    co_return Lookup{status.value_or(SyscallErrorCode::kSyscallErrorCodeNone),
+                     out};
   }
 
-  std::shared_ptr<const Contract> contract_;
-  SHA256Hash contract_hash_{};
-  ContractAddress deployed_address_{};
-  std::unique_ptr<RuntimeContext> runtime_context_;
+  // From a method at kDeployerAddress, deploys the rv32 contract.
+  x23::Async<void> deploy(NativeSyscallContext &ctx) const
+  {
+    ContractAddress out{};
+    auto status =
+        co_await ctx.syscall<SyscallNo::kDeployContract>(kDeployNonce,
+                                                         rv32_hash_, out);
+    EXPECT_TRUE(status.has_value() &&
+                *status == SyscallErrorCode::kSyscallErrorCodeNone);
+    EXPECT_EQ(out, deployed_address());
+  }
+
+  std::shared_ptr<const Contract> native_ = make_native_contract(kNativeId);
+  std::shared_ptr<const Contract> rv32_ =
+      ContractTraitMeta<no_syscall_test::NoSyscallTest>::load_rv32();
+  SHA256Hash native_hash_ = sha256(*native_);
+  SHA256Hash rv32_hash_ = sha256(*rv32_);
 };
 
-// With an address, the deployment there, or StorageKeyNotExist. Without one,
-// the code the current frame runs.
+// With an address, the deployment there, native or rv32, or StorageKeyNotExist.
+// Without one, the code the current frame runs.
 TEST_F(GetContractHashTest, ReportsDeploymentsAndRunningCode)
 {
-  auto handler = make_handler(kContractAddress);
-  auto root = open_frame(handler, kContractAddress);
-  EXPECT_EQ(get_contract_hash(handler, nullptr), found(contract_hash_));
-  EXPECT_EQ(get_contract_hash(handler, &kContractAddress),
-            found(contract_hash_));
-  EXPECT_EQ(get_contract_hash(handler, &kEmptyAddress), kNothingDeployed);
-  close_frame(handler, std::move(root));
+  Methods methods;
+  methods.emplace(
+      0, [this](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
+        EXPECT_EQ(co_await get_contract_hash(ctx, nullptr),
+                  found(native_hash_));
+        EXPECT_EQ(co_await get_contract_hash(ctx, &kCallerAddress),
+                  found(native_hash_));
+        EXPECT_EQ(co_await get_contract_hash(ctx, &kRv32Address),
+                  found(rv32_hash_));
+        EXPECT_EQ(co_await get_contract_hash(ctx, &kEmptyAddress),
+                  kNothingDeployed);
+        co_return InvokeStatus<void>{};
+      });
+  run(std::move(methods), kCallerAddress, 0);
 }
 
-// A root frame at an address with nothing deployed runs the default wallet, so
-// that is the code it reports. Given explicitly, the address still has nothing
-// deployed, as an Invoke of it would find.
-TEST_F(GetContractHashTest, RootFrameWithNothingDeployedReportsDefaultWallet)
+// A root invocation of an address with nothing deployed runs the default
+// wallet, so that is the code the address-less form reports there. Given
+// explicitly, the address still has nothing deployed, as an Invoke of it would
+// find.
+TEST_F(GetContractHashTest, DefaultWalletReportsItselfAtEmptyAddress)
 {
-  auto handler = make_handler(kEmptyAddress);
-  auto root = open_frame(handler, kEmptyAddress);
-  EXPECT_EQ(get_contract_hash(handler, nullptr),
-            found(native_default_wallet_hash().hash));
-  EXPECT_EQ(get_contract_hash(handler, &kEmptyAddress), kNothingDeployed);
-  close_frame(handler, std::move(root));
+  Methods methods;
+  methods.emplace(
+      0, [](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
+        EXPECT_EQ(co_await get_contract_hash(ctx, nullptr),
+                  found(native_default_wallet_hash().hash));
+        EXPECT_EQ(co_await get_contract_hash(ctx, &kEmptyAddress),
+                  kNothingDeployed);
+        co_return InvokeStatus<void>{};
+      });
+  run(std::move(methods), kEmptyAddress, 0,
+      std::to_underlying(
+          HogexecPrecompiledNativeContracts::kNativeContractDefaultWallet));
 }
 
 // A deployment is visible to the rest of its transaction once made, and is
 // discarded with a frame that rolls back.
 TEST_F(GetContractHashTest, SeesDeploymentsOfItsTransaction)
 {
-  auto handler = make_handler(kContractAddress);
-  auto root = open_frame(handler, kContractAddress);
-
-  auto child = open_frame(handler, kContractAddress);
-  EXPECT_EQ(get_contract_hash(handler, &deployed_address_), kNothingDeployed);
-  deploy(handler);
-  EXPECT_EQ(get_contract_hash(handler, &deployed_address_),
-            found(contract_hash_));
-  close_frame(handler, std::move(child),
-              InvokeError{InvokeErrorCode::Deterministic});
-  EXPECT_EQ(get_contract_hash(handler, &deployed_address_), kNothingDeployed);
-
-  deploy(handler);
-  EXPECT_EQ(get_contract_hash(handler, &deployed_address_),
-            found(contract_hash_));
-  close_frame(handler, std::move(root));
+  const ContractAddress deployed = deployed_address();
+  Methods methods;
+  // At kCallerAddress: calls method 1 at kDeployerAddress, which rolls back.
+  methods.emplace(
+      0,
+      [deployed](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
+        CopyableInvokeInputs inputs{
+            .entrypoint_id = 1,
+            .gas_limit = UINT64_MAX,
+            .flags = std::to_underlying(InvokeFlag::None),
+        };
+        CopyableInvokeOutputs outputs{};
+        auto status = co_await ctx.syscall<SyscallNo::kInvoke>(
+            kDeployerAddress, std::span<const std::byte>{},
+            std::span<uint32_t>{}, inputs, outputs);
+        EXPECT_TRUE(status.has_value() &&
+                    *status == SyscallErrorCode::kSyscallErrorCodeNone);
+        EXPECT_EQ(outputs.frame_status, InvocationFrameStatusCode::Abort);
+        EXPECT_EQ(co_await get_contract_hash(ctx, &deployed), kNothingDeployed);
+        co_return InvokeStatus<void>{};
+      });
+  // At kDeployerAddress: deploys, then rolls back.
+  methods.emplace(1,
+                  [this, deployed](NativeSyscallContext &ctx)
+                      -> x23::Async<InvokeStatus<void>> {
+                    EXPECT_EQ(co_await get_contract_hash(ctx, &deployed),
+                              kNothingDeployed);
+                    co_await deploy(ctx);
+                    EXPECT_EQ(co_await get_contract_hash(ctx, &deployed),
+                              found(rv32_hash_));
+                    ctx.handler().set_return_buffer(ReturnBuffer{}, true, {});
+                    co_return InvokeStatus<void>{};
+                  });
+  run(std::move(methods), kCallerAddress, 0);
 }
 
 // A committed deployment is not visible to another transaction of its block,
 // which runs against the block's snapshot, and is from the next block.
 TEST_F(GetContractHashTest, SeesCommittedDeploymentFromTheNextBlock)
 {
-  {
-    auto handler = make_handler(kContractAddress);
-    auto root = open_frame(handler, kContractAddress);
-    deploy(handler);
-    close_frame(handler, std::move(root));
-    ASSERT_EQ(handler.try_commit_transaction()(), ExecResult::ExecResultOK);
-  }
-  auto look = [this]() {
-    auto handler = make_handler(kContractAddress);
-    auto root = open_frame(handler, kContractAddress);
-    auto lookup = get_contract_hash(handler, &deployed_address_);
-    close_frame(handler, std::move(root));
-    return lookup;
+  const ContractAddress deployed = deployed_address();
+  Lookup expected = kNothingDeployed;
+  auto methods = [&]() {
+    Methods methods;
+    // Deploys.
+    methods.emplace(
+        0, [this](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
+          co_await deploy(ctx);
+          co_return InvokeStatus<void>{};
+        });
+    // Looks.
+    methods.emplace(1,
+                    [&expected, deployed](NativeSyscallContext &ctx)
+                        -> x23::Async<InvokeStatus<void>> {
+                      EXPECT_EQ(co_await get_contract_hash(ctx, &deployed),
+                                expected);
+                      co_return InvokeStatus<void>{};
+                    });
+    return methods;
   };
-  EXPECT_EQ(look(), kNothingDeployed);
+
+  run(methods(), kDeployerAddress, 0);
+  run(methods(), kDeployerAddress, 1);
   advance_block();
-  EXPECT_EQ(look(), found(contract_hash_));
+  expected = found(rv32_hash_);
+  run(methods(), kDeployerAddress, 1);
 }
 
 } // namespace hogd
