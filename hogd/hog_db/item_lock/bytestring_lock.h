@@ -1,7 +1,7 @@
 #pragma once
 
 #include <cstddef>
-#include <utility>
+#include <span>
 
 #include "hogd/base/span.h"
 #include "hogd/base/types.h"
@@ -14,9 +14,13 @@ namespace hogd {
 
 class BytestringLock {
 public:
-  BytestringLock(OwningSpan<const std::byte> bytestring)
-    : bytestring_(std::move(bytestring))
+  // The bytes must outlive the lock: BlockTX keeps them in the lock map's
+  // value arena, so the lock owns nothing.
+  explicit BytestringLock(std::span<const std::byte> bytestring)
+    : bytestring_(bytestring)
   {}
+  // A temporary's bytes would not outlive the lock.
+  BytestringLock(OwningSpan<const std::byte> &&) = delete;
 
   using change_type = Bytes;
 
@@ -47,7 +51,7 @@ public:
                                             ChangeSet &changes) const;
 
 private:
-  const OwningSpan<const std::byte> bytestring_;
+  const std::span<const std::byte> bytestring_;
 };
 
 static_assert(item_lock<BytestringLock>);

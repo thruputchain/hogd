@@ -80,6 +80,7 @@
 #include "hogd/base/perthread_arc.h"
 #include "hogd/base/status.h"
 #include "hogd/base/types.h"
+#include "hogd/container/value_arena.h"
 #include "hogd/crypto/crypto.h"
 #include "hogd/hog_db/auth_change_subscription_manager.h"
 #include "hogd/hog_db/background_commit_worker.h"
@@ -111,7 +112,11 @@ make_dummy_context()
 {
   static HogDbDAO *dummy_dao = nullptr;
   static ItemKey dummy_key = make_item_key(make_address(0), 0);
-  return LockContext(dummy_dao, 0, dummy_key, &kTestCostModel);
+  // Stands in for BlockTX's lock-map arena; never reset.
+  static ValueArena arena;
+  LockContext ctx(dummy_dao, 0, dummy_key, &kTestCostModel);
+  ctx.arena = &arena;
+  return ctx;
 }
 
 ItemChange

@@ -41,7 +41,8 @@ make_dummy_context()
 
 TEST(BytestringLockTest, BasicUsage)
 {
-  BytestringLock lock(make_owning_span({0, 1, 2, 3}));
+  std::vector<uint8_t> value = {0, 1, 2, 3};
+  BytestringLock lock(std::as_bytes(std::span(value)));
 
   Bytes match(make_owning_span({0, 1, 2, 3}));
   Bytes nomatch(make_owning_span({4, 5, 6, 7}));
@@ -63,7 +64,8 @@ TEST(BytestringLockTest, BasicUsage)
 
 TEST(BytestringLockTest, CommitCost)
 {
-  BytestringLock lock(make_owning_span({0, 1, 2, 3}));
+  std::vector<uint8_t> value = {0, 1, 2, 3};
+  BytestringLock lock(std::as_bytes(std::span(value)));
 
   Bytes item1(make_owning_span({0, 1, 2, 3}));
 

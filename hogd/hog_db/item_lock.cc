@@ -15,6 +15,7 @@
 #include "hogd/base/compiler.h"
 #include "hogd/base/log.h"
 #include "hogd/base/types.h"
+#include "hogd/container/value_arena.h"
 #include "hogd/hog_db/item_change.h"
 #include "hogd/hog_db/item_lock/balance_lock.h"
 #include "hogd/hog_db/item_lock/bytestring_lock.h"
@@ -459,8 +460,7 @@ ItemLock::set_exclusive_lock(std::unique_lock<x23::TestLock> const &ul)
 }
 
 void
-ItemLock::prepare_lock_contents(const ItemChange *after,
-                                const LockContext & /*ctx*/,
+ItemLock::prepare_lock_contents(const ItemChange *after, const LockContext &ctx,
                                 std::unique_lock<x23::TestLock> const &ul)
 {
   CHECK((pending_refcount_ == 0 &&
@@ -472,7 +472,11 @@ ItemLock::prepare_lock_contents(const ItemChange *after,
   CHECK(ul.owns_lock());
 
   if (after->is_bytes()) {
-    lock_contents_.emplace<BytestringLock>(after->to_bytes());
+    auto const *bytes = after->get_inner<Bytes>();
+    CHECK_PTR(bytes);
+    CHECK_PTR(ctx.arena);
+    lock_contents_.emplace<BytestringLock>(
+        ctx.arena->copy(bytes->value_view()));
     return;
   }
 

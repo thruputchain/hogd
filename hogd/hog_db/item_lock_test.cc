@@ -22,6 +22,7 @@
 #include "hogd/base/log.h"
 #include "hogd/base/test_support/alloc_fault.h"
 #include "hogd/base/types.h"
+#include "hogd/container/value_arena.h"
 #include "hogd/hog_db/hog_db_dao.h"
 #include "hogd/hog_db/hog_types.h"
 #include "hogd/hog_db/item_change.h"
@@ -130,7 +131,11 @@ make_dummy_context()
   // These are never dereferenced in most lock implementations
   static HogDbDAO *dummy_dao = nullptr;
   static ItemKey dummy_key = make_item_key(make_address(0), 0);
-  return LockContext(dummy_dao, 0, dummy_key, &kTestCostModel);
+  // Stands in for BlockTX's lock-map arena; never reset.
+  static ValueArena arena;
+  LockContext ctx(dummy_dao, 0, dummy_key, &kTestCostModel);
+  ctx.arena = &arena;
+  return ctx;
 }
 
 inline LockContext

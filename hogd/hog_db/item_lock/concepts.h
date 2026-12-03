@@ -20,6 +20,8 @@ class ChangeSet;
 // Used by some lock types to access the DAO, block height, and/or item key.
 // e.g. ReplayCacheLock uses this is access the block height to determine if
 // a uniquifier is expired and to lazily load chunks of replay caches.
+class ValueArena;
+
 struct LockContext {
   LockContext(HogDbDAO *dao, BlockHeight block_height, const ItemKey &key,
               const StorageCostModel *cost_model)
@@ -40,6 +42,10 @@ struct LockContext {
   // here before returning kConflict (#2759). Wired from InvokeTX through
   // BlockTX::lock/modify_lock.
   std::optional<DbConflictCode> *conflict_reason = nullptr;
+
+  // Where lock state keeps memory that must live as long as the block's lock
+  // map (see ConcurrentMap::value_arena()). BlockTX sets it for item_locks_.
+  ValueArena *arena = nullptr;
 
   // Records the conflict reason (if a sink is attached) and returns the
   // generic conflict error, so leaf sites stay one-liners:
