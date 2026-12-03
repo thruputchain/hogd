@@ -1508,11 +1508,8 @@ SystemCallHandler::get_contract_hash(ContractAddress const *addr)
   assert(!invocation_frame_stack_.empty());
   const ContractAddress lookup_addr = addr ? *addr : get_current_address();
 
-  // The lookups resolve_runtime() makes, in its order.
-  //
-  // A miss inserts into the block-scoped deployment cache, which can throw
-  // std::bad_alloc. This runs in a syscall body, so translate that into an
-  // unrecoverable error as invoke() does (issue #3363).
+  // resolve_runtime()'s lookups. Inserting into the block-scoped deployment
+  // cache can throw; treat that as Unrecoverable (#3363).
   SystemStatus<const DeployedContract *> deployed_expect =
       SystemError{SystemErrorCode::Unrecoverable};
   try {
@@ -1534,10 +1531,7 @@ SystemCallHandler::get_contract_hash(ContractAddress const *addr)
     co_return local->hash;
   }
 
-  // A deployment is the item at the address's Metadata key, so a miss is that
-  // key not existing. That holds for the current address too, even in a root
-  // frame that resolve_runtime() ran the default wallet in: an invoke() of
-  // the address would fail.
+  // No Metadata key, so an invoke() of the address would fail too.
   co_return SyscallError{SyscallErrorCode::kSyscallErrorCodeStorageKeyNotExist};
 }
 

@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <span>
 #include <unordered_map>
@@ -164,9 +165,8 @@ TEST_F(GetContractHashTest, ReportsDeployments)
   run(std::move(methods), kCallerAddress, 0);
 }
 
-// Omitting the address is passing the current one, even in a root invocation
-// of an address with nothing deployed. The default wallet runs there, but an
-// Invoke of the address would fail, so both forms report nothing deployed.
+// Omitting the address is passing the current one, even where the default
+// wallet runs.
 TEST_F(GetContractHashTest, DefaultWalletAtEmptyAddressSeesNothingDeployed)
 {
   Methods methods;
@@ -177,8 +177,7 @@ TEST_F(GetContractHashTest, DefaultWalletAtEmptyAddressSeesNothingDeployed)
                   kNothingDeployed);
         co_return InvokeStatus<void>{};
       });
-  // The test's methods stand in for the default wallet, which a root
-  // invocation of an address with nothing deployed runs.
+  // Run as the default wallet.
   run(std::move(methods), kEmptyAddress, 0,
       std::to_underlying(
           HogexecPrecompiledNativeContracts::kNativeContractDefaultWallet));
@@ -196,7 +195,7 @@ TEST_F(GetContractHashTest, SeesDeploymentsOfItsTransaction)
       [deployed](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
         CopyableInvokeInputs inputs{
             .entrypoint_id = 1,
-            .gas_limit = UINT64_MAX,
+            .gas_limit = std::numeric_limits<uint64_t>::max(),
             .flags = std::to_underlying(InvokeFlag::None),
         };
         CopyableInvokeOutputs outputs{};
