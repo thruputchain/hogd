@@ -303,8 +303,9 @@ protected:
   deploy_words(std::vector<uint32_t> const &words, uint64_t addr_seed,
                std::vector<uint8_t> initial_memory = std::vector<uint8_t>(256))
   {
-    return deploy_artifact(
-        rv32::test_artifact::build_artifact(words, initial_memory), addr_seed);
+    return deploy_artifact(rv32::test_artifact::build_artifact(words,
+                                                               initial_memory),
+                           addr_seed);
   }
 
   ContractAddress deploy_artifact(std::vector<uint8_t> const &artifact,
@@ -484,7 +485,8 @@ TEST_F(Rv32ProductionMappingTest, SyscallsAreBoundedByDeclaredApiMinor)
   uint64_t seed = 0;
   for (const auto &[name, artifact, succeeds] : cases) {
     SCOPED_TRACE(name);
-    const auto result = invoke_deployed(deploy_artifact(artifact, seed++), kGas);
+    const auto result =
+        invoke_deployed(deploy_artifact(artifact, seed++), kGas);
     EXPECT_EQ(result.is_root_success(), succeeds);
     if (!succeeds && !result.is_root_success()) {
       EXPECT_EQ(result.result_.error().code(), InvokeErrorCode::Deterministic);

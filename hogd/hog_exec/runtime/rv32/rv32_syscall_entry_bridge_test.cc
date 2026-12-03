@@ -177,8 +177,7 @@ protected:
               uint64_t gas_remaining, const rv32::EcallArgs &args,
               uint32_t syscall_api_minor = kSyscallApiMinor)
   {
-    rv32::SyscallBridgeHost bridge(&handler, &syscall_entry,
-                                   syscall_api_minor);
+    rv32::SyscallBridgeHost bridge(&handler, &syscall_entry, syscall_api_minor);
     std::array<uint32_t, rv32::kRegisterCount> registers{};
     rv32::MachineView view(0, gas_remaining, registers, memory);
     return bridge.ecall(view, args);
@@ -743,7 +742,8 @@ TEST_F(Rv32SyscallEntryBridgeTest, SyscallNewerThanGuestMinorIsNoSyscall)
     return Outcome{
         .result = result,
         .memory = std::move(memory),
-        .invalid_syscalls = stats == nullptr ? -1 : stats->invalid_syscall_count,
+        .invalid_syscalls =
+            stats == nullptr ? -1 : stats->invalid_syscall_count,
         .syscall_count =
             stats == nullptr
                 ? -1
@@ -769,9 +769,9 @@ TEST_F(Rv32SyscallEntryBridgeTest, SyscallNewerThanGuestMinorIsNoSyscall)
             static_cast<uint32_t>(SyscallErrorCode::kSyscallErrorCodeNone));
   EXPECT_EQ(current.result.gas_consumed,
             kSyscallBaseCost + GasCost::ristretto255_msm(0));
-  EXPECT_TRUE(std::ranges::all_of(
-      std::span(current.memory).subspan(kOutputAddress, 32),
-      [](uint8_t b) { return b == 0; }));
+  EXPECT_TRUE(
+      std::ranges::all_of(std::span(current.memory).subspan(kOutputAddress, 32),
+                          [](uint8_t b) { return b == 0; }));
   EXPECT_EQ(current.invalid_syscalls, 0);
   EXPECT_EQ(current.syscall_count, 1);
 }
