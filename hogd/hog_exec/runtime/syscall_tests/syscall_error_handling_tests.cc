@@ -397,7 +397,7 @@ static_assert(!std::is_convertible_v<uint64_t, WrappedGasAmount>);
 static_assert(!std::is_convertible_v<GasAmount, WrappedGasAmount>);
 
 namespace {
-const WrappedGasAmount kAmpleGas{1'000'000};
+constexpr WrappedGasAmount kAmpleGas{1'000'000};
 } // namespace
 
 // Regression test for the bug in syscall_Return_inner where
