@@ -86,3 +86,8 @@ directories.
   invokes `impl_erc165!()` (`thruput-erc165-if`), so it is the reference for
   the native token's `supports_interface` / `supports_interfaces` answers.
   Driven by `hogd/hog_exec/runtime/erc20_permit_parity_test.cc`.
+- `simple_wallet_mldsa` — `simple_wallet` (in `integration_test_contracts/`)
+  with an ML-DSA-65 owner key: `do_action(signature, invocation_bytes)`
+  checks the signature in the contract through VerifySignature, then makes
+  the call. The ERC20 load generator drives it when asked for ML-DSA-65
+  signatures (`hogd/loadgen/erc20_experiment.h`).

@@ -2,8 +2,10 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cstring>
 #include <future>
 #include <limits>
+#include <memory>
 #include <random>
 #include <span>
 #include <tuple>
@@ -12,11 +14,13 @@
 
 #include "built_contracts/itc_erc20.h"
 #include "built_contracts/simple_wallet.h"
+#include "built_contracts/simple_wallet_mldsa.h"
 #include "hogd/base/cleanup.h"
 #include "hogd/base/types.h"
 #include "hogd/base/worker_pool.h"
 #include "hogd/base/xdr_util.h"
 #include "hogd/crypto/crypto.h"
+#include "hogd/crypto/mldsa_signer.h"
 #include "hogd/genesis/genesis_configuration.h"
 #include "hogd/hog_exec/components/contract_trait.h"
 #include "hogd/loadgen/status.h"
@@ -56,28 +60,79 @@ make_amount(int128_t amount)
   return std::make_tuple(amount >> 64, amount & 0xffffffffffffffffULL);
 }
 
-std::pair<Ed25519PublicKey, Ed25519SecretKey>
-make_wallet_keypair(SHA256Hash const &wallet_contract_hash, size_t wallet_index)
+SHA256Hash
+make_wallet_seed(SHA256Hash const &wallet_contract_hash, size_t wallet_index)
 {
-  SHA256Hash seed = sha256(x23::serialize(wallet_contract_hash,
-                                          static_cast<uint64_t>(wallet_index)));
-  return ed25519_keygen_from_seed(std::as_bytes(std::span(seed)));
+  return sha256(x23::serialize(wallet_contract_hash,
+                               static_cast<uint64_t>(wallet_index)));
 }
+
+using simple_wallet_meta = ContractTraitMeta<simple_wallet::SimpleWallet>;
+using mldsa_wallet_meta =
+    ContractTraitMeta<simple_wallet_mldsa::SimpleWalletMlDsa>;
 } // namespace
+
+bool
+ERC20ExperimentState::uses_mldsa_wallet(CryptographicScheme scheme)
+{
+  switch (scheme) {
+  case CryptographicScheme::Ed25519:
+    return false;
+  case CryptographicScheme::MlDsa65:
+    return true;
+  }
+  panic("ERC20ExperimentState: no wallet for scheme {}",
+        std::to_underlying(scheme));
+}
+
+Calldata
+ERC20ExperimentState::wallet_initialize_calldata(const WalletInfo &wallet) const
+{
+  if (mldsa_) {
+    return mldsa_wallet_meta::make_calldata<u8"initialize">(
+        wallet.mldsa_key->public_key());
+  }
+  return simple_wallet_meta::make_calldata<u8"initialize">(wallet.public_key);
+}
+
+Calldata
+ERC20ExperimentState::wallet_do_action_calldata(
+    const WalletInfo &wallet, const Calldata &internal_calldata) const
+{
+  // NOLINTBEGIN(bugprone-unchecked-optional-access)
+  if (mldsa_) {
+    return mldsa_wallet_meta::make_calldata<u8"do_action">(
+        wallet.mldsa_key->sign(internal_calldata).value(), internal_calldata);
+  }
+  return simple_wallet_meta::make_calldata<u8"do_action">(
+      ed25519_sign(wallet.secret_key, internal_calldata).value(),
+      internal_calldata);
+  // NOLINTEND(bugprone-unchecked-optional-access)
+}
 
 void
 ERC20ExperimentState::initialize_wallets(SHA256Hash const &wallet_contract_hash)
 {
   wallets_.reserve(config_.num_addresses + 1);
   for (size_t i = 0; i < config_.num_addresses + 1; ++i) {
-    auto keys = make_wallet_keypair(wallet_contract_hash, i);
-    wallets_.push_back(WalletInfo{
-        .public_key = keys.first,
-        .secret_key = keys.second,
+    const SHA256Hash seed = make_wallet_seed(wallet_contract_hash, i);
+    WalletInfo wallet{
         .address = calculate_genesis_deployment_address(wallet_contract_hash,
                                                         make_nonce(i)),
         .initial_nonce = make_nonce(i),
-    });
+    };
+    if (mldsa_) {
+      MlDsaSeed mldsa_seed{};
+      static_assert(sizeof(mldsa_seed) == sizeof(seed));
+      std::memcpy(mldsa_seed.data(), seed.data(), sizeof(mldsa_seed));
+      wallet.mldsa_key = std::make_unique<const MlDsa65SigningKey>(
+          MlDsa65SigningKey::from_seed(mldsa_seed));
+    }
+    else {
+      std::tie(wallet.public_key, wallet.secret_key) =
+          ed25519_keygen_from_seed(std::as_bytes(std::span(seed)));
+    }
+    wallets_.push_back(std::move(wallet));
   }
 }
 
@@ -85,18 +140,24 @@ x23::Async<LoadgenStatus<LoadgenSuccessResult>>
 ERC20ExperimentState::generate_experiment()
 {
   using erc20_meta = ContractTraitMeta<itc_erc20::ERC20>;
-  using wallet_meta = ContractTraitMeta<simple_wallet::SimpleWallet>;
-
-  auto erc20_contract = erc20_meta::load_rv32();
-  auto wallet_contract = wallet_meta::load_rv32();
-  assert(erc20_contract);
-  assert(wallet_contract);
-
-  initialize_wallets(sha256(*wallet_contract));
 
   if (!check_config_valid()) {
     co_return LoadgenError{LoadgenRPCError::kLoadgenRPCErrorInvalidConfig};
   }
+
+  auto erc20_contract = erc20_meta::load_rv32();
+  auto wallet_contract =
+      mldsa_ ? mldsa_wallet_meta::load_rv32() : simple_wallet_meta::load_rv32();
+  assert(erc20_contract);
+  assert(wallet_contract);
+  const ContractEntrypointID wallet_initialize =
+      mldsa_ ? mldsa_wallet_meta::entrypoint<u8"initialize">()
+             : simple_wallet_meta::entrypoint<u8"initialize">();
+  do_action_entrypoint_ = mldsa_
+                              ? mldsa_wallet_meta::entrypoint<u8"do_action">()
+                              : simple_wallet_meta::entrypoint<u8"do_action">();
+
+  initialize_wallets(sha256(*wallet_contract));
 
   const ContractAddress owner_address = get_owner_address();
 
@@ -122,9 +183,8 @@ ERC20ExperimentState::generate_experiment()
     // in the future, with whatever initialization procedures we use, but it
     // works for now.
     builder.add_distribution(wallet_contract, wallet.initial_nonce,
-                             wallet_meta::entrypoint<u8"initialize">(),
-                             wallet_meta::make_calldata<u8"initialize">(
-                                 wallet.public_key),
+                             wallet_initialize,
+                             wallet_initialize_calldata(wallet),
                              wallet_initial_native_tokens);
   }
 
@@ -141,11 +201,7 @@ ERC20ExperimentState::generate_experiment()
                            wallets_[i].address,
                            make_amount(int128_t{1'000'000'000})));
 
-    // NOLINTBEGIN(bugprone-unchecked-optional-access)
-    auto calldata = wallet_meta::make_calldata<u8"do_action">(
-        ed25519_sign(wallets_[0].secret_key, internal_calldata).value(),
-        internal_calldata);
-    // NOLINTEND(bugprone-unchecked-optional-access)
+    auto calldata = wallet_do_action_calldata(wallets_[0], internal_calldata);
 
     auto tx = SignedTransaction{
         .tx =
@@ -153,7 +209,7 @@ ERC20ExperimentState::generate_experiment()
                 .invocation =
                     Invocation{
                         .invoked_address = owner_address,
-                        .entrypoint = wallet_meta::entrypoint<u8"do_action">(),
+                        .entrypoint = do_action_entrypoint_,
                         .gas_limit = work_gas_limit(),
                         .calldata = std::move(calldata),
                     },
@@ -242,7 +298,6 @@ ERC20ExperimentState::extend_experiment(uint64_t num_txs,
           };
 
           using erc20_meta = ContractTraitMeta<itc_erc20::ERC20>;
-          using wallet_meta = ContractTraitMeta<simple_wallet::SimpleWallet>;
 
           for (size_t j = start; j < end; ++j) {
             auto [sender, receiver] = make_account_pair();
@@ -258,19 +313,13 @@ ERC20ExperimentState::extend_experiment(uint64_t num_txs,
                                    wallets_[receiver].address,
                                    make_amount(amount)));
 
-            static auto entrypoint_do_action =
-                wallet_meta::entrypoint<u8"do_action">();
-            // NOLINTBEGIN(bugprone-unchecked-optional-access)
             Invocation invocation = {
                 .invoked_address = wallets_[sender].address,
-                .entrypoint = entrypoint_do_action,
+                .entrypoint = do_action_entrypoint_,
                 .gas_limit = work_gas_limit(),
-                .calldata = wallet_meta::make_calldata<u8"do_action">(
-                    ed25519_sign(wallets_[sender].secret_key, internal_calldata)
-                        .value(),
-                    internal_calldata),
+                .calldata = wallet_do_action_calldata(wallets_[sender],
+                                                      internal_calldata),
             };
-            // NOLINTEND(bugprone-unchecked-optional-access)
 
             work_txs[j] = SignedTransaction{
                 .tx =
