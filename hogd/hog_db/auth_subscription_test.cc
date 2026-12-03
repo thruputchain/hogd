@@ -26,6 +26,7 @@
 #include "hogd/base/cleanup.h"
 #include "hogd/base/coropoll.h"
 #include "hogd/base/io.h"
+#include "hogd/base/key_change_chunk_view.h"
 #include "hogd/base/perthread.h"
 #include "hogd/base/perthread_arc.h"
 #include "hogd/base/rpc_client.h"
@@ -54,6 +55,8 @@
 #include "storage_item.hh"
 #include "types.hh"
 #include "x23/async.h"
+#include "x23/rpc_common.h"
+#include "x23/serialize.h"
 #include "x23/sockio.h"
 #include "x23/x23.h"
 
@@ -336,7 +339,7 @@ TEST(KeyChangeChunkTest, FullChunkOfLargestChangesFitsTheDefaultRecordCap)
   EXPECT_EQ(change_bytes, x23::detail::xdr_size_bounds<KeyChange>().max_);
 
   const size_t chunk_bytes =
-      x23::xdr_size(KeyChangeChunk{}) + kMaxKeyChangesPerChunk * change_bytes;
+      x23::xdr_size(KeyChangeChunk{}) + (kMaxKeyChangesPerChunk * change_bytes);
   EXPECT_LT(chunk_bytes, x23::default_max_message_size);
 }
 
