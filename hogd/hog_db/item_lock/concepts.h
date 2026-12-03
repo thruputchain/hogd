@@ -6,6 +6,7 @@
 
 #include "db_conflict.hh"
 #include "hogd/base/types.h"
+#include "hogd/container/merkle/allocator.h"
 #include "hogd/hog_db/hog_db_dao.h"
 #include "hogd/hog_db/hog_types.h"
 #include "hogd/hog_db/status.h"
@@ -20,8 +21,6 @@ class ChangeSet;
 // Used by some lock types to access the DAO, block height, and/or item key.
 // e.g. ReplayCacheLock uses this is access the block height to determine if
 // a uniquifier is expired and to lazily load chunks of replay caches.
-class ValueArena;
-
 struct LockContext {
   LockContext(HogDbDAO *dao, BlockHeight block_height, const ItemKey &key,
               const StorageCostModel *cost_model)

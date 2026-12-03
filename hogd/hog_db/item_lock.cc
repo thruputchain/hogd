@@ -15,7 +15,7 @@
 #include "hogd/base/compiler.h"
 #include "hogd/base/log.h"
 #include "hogd/base/types.h"
-#include "hogd/container/value_arena.h"
+#include "hogd/container/merkle/allocator.h"
 #include "hogd/hog_db/item_change.h"
 #include "hogd/hog_db/item_lock/balance_lock.h"
 #include "hogd/hog_db/item_lock/bytestring_lock.h"
@@ -476,7 +476,7 @@ ItemLock::prepare_lock_contents(const ItemChange *after, const LockContext &ctx,
     CHECK_PTR(bytes);
     CHECK_PTR(ctx.arena);
     lock_contents_.emplace<BytestringLock>(
-        ctx.arena->copy(bytes->value_view()));
+        ctx.arena->alloc_copy(bytes->value_view()));
     return;
   }
 

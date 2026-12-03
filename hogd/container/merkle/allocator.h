@@ -1,11 +1,15 @@
 #pragma once
 
 #include <atomic>
+#include <cstddef>
+#include <cstring>
 #include <memory>
 #include <mutex>
 #include <new>
 #include <optional>
+#include <span>
 #include <sys/mman.h>
+#include <utility>
 #include <vector>
 
 #include "hogd/base/compiler.h"
@@ -39,7 +43,7 @@ public:
   {
     PrivateRegion &region = *private_region_;
     if (region.num_elements_ == 0) {
-      region.region_ = alloc_from_pool();
+      region.region_ = alloc_from_pool(kPerThreadAllocLength);
       CHECK_PTR(region.region_);
       region.num_elements_ = PerThreadNumElementsPerChunk;
     }
@@ -48,6 +52,41 @@ public:
     T *ret = reinterpret_cast<T *>(region.region_);
     region.region_ += sizeof(T);
     return ret;
+  }
+
+  // Returns n bytes aligned to align, a power of two at most kPageSize, for a
+  // byte allocator backing state of varying size (see ValueArena). They come
+  // from the calling thread's chunk like alloc()'s elements; a request too big
+  // for a chunk is carved from a region, or mapped on its own if it is too
+  // big for a region.
+  void *alloc_bytes(size_t n, size_t align) requires (sizeof(T) == 1)
+  {
+    PrivateRegion &region = *private_region_;
+    void *p = region.region_;
+    size_t space = region.num_elements_;
+    if (p == nullptr || std::align(align, n, p, space) == nullptr) {
+      if (n + align - 1 > kPerThreadAllocLength) {
+        return alloc_large(n, align);
+      }
+      region.region_ = alloc_from_pool(kPerThreadAllocLength);
+      p = region.region_;
+      space = PerThreadNumElementsPerChunk;
+      CHECK_PTR(std::align(align, n, p, space));
+    }
+    region.region_ = static_cast<unsigned char *>(p) + n;
+    region.num_elements_ = space - n;
+    return p;
+  }
+
+  std::span<const std::byte> alloc_copy(std::span<const std::byte> bytes)
+      requires (sizeof(T) == 1)
+  {
+    if (bytes.empty()) {
+      return {};
+    }
+    auto *dest = static_cast<std::byte *>(alloc_bytes(bytes.size(), 1));
+    std::memcpy(dest, bytes.data(), bytes.size());
+    return {dest, bytes.size()};
   }
 
   void reset_all_regions()
@@ -59,6 +98,7 @@ public:
     });
 
     rw_lock_.lock_writer();
+    unmap_large_mappings();
     CHECK(!allocated_regions_.empty());
     CHECK_GE(current_region_idx_, 0L);
     current_region_idx_ = 0;
@@ -73,7 +113,7 @@ private:
     size_t num_elements_{0};
   };
 
-  unsigned char *alloc_from_pool()
+  unsigned char *alloc_from_pool(size_t len)
   {
     while (true) {
       rw_lock_.lock_reader();
@@ -88,7 +128,7 @@ private:
       auto remaining = static_cast<size_t>(
           (allocated_regions_[current_region_idx_] + kMmapLength) -
           current_region_offset);
-      if (kPerThreadAllocLength > remaining) {
+      if (len > remaining) {
 
         // We may need to allocate a new region. Only one thread should should
         // do this while the others wait.
@@ -127,7 +167,7 @@ private:
 
       if (current_region_offset_.compare_exchange_weak(
               /*expected=*/current_region_offset,
-              /*desired=*/current_region_offset + kPerThreadAllocLength,
+              /*desired=*/current_region_offset + len,
               /*order=*/std::memory_order_relaxed)) {
         return current_region_offset;
       }
@@ -171,14 +211,49 @@ private:
     for (unsigned char *region : allocated_regions_) {
       CHECK_EQ(munmap(region, kMmapLength), 0);
     }
+    unmap_large_mappings();
+  }
+
+  // For alloc_bytes(): carves a request too big for a chunk from a region, or
+  // maps it on its own if it is too big for a region.
+  void *alloc_large(size_t n, size_t align)
+  {
+    CHECK_LE(align, kPageSize);
+    if (n + align - 1 <= kMmapLength) {
+      size_t space = n + align - 1;
+      void *p = alloc_from_pool(space);
+      return std::align(align, n, p, space);
+    }
+    void *addr = mmap(/*addr=*/nullptr, n, /*prot=*/PROT_READ | PROT_WRITE,
+                      /*flags=*/MAP_PRIVATE | MAP_ANONYMOUS, /*fildes=*/-1,
+                      /*off=*/0);
+    CHECK_NE(addr, MAP_FAILED);
+    rw_lock_.lock_writer();
+    large_mappings_.emplace_back(addr, n);
+    rw_lock_.unlock();
+    return addr;
+  }
+
+  void unmap_large_mappings()
+  {
+    for (auto [addr, n] : large_mappings_) {
+      CHECK_EQ(munmap(addr, n), 0);
+    }
+    large_mappings_.clear();
   }
 
   RwLock rw_lock_;
   std::atomic<unsigned char *> current_region_offset_ = nullptr;
   ssize_t current_region_idx_ = -1;
   std::vector<unsigned char *> allocated_regions_;
+  // alloc_large()'s mappings, released by reset_all_regions().
+  std::vector<std::pair<void *, size_t>> large_mappings_;
   PerThread<PrivateRegion> private_region_;
 };
+
+// Memory for state a ConcurrentMap's values own; see
+// ConcurrentMap::value_arena().
+using ValueArena = BumpAllocator<std::byte, 64 * 1024>;
 
 template<typename T> class Allocator {
 public:

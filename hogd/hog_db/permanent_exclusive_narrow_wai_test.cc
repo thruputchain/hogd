@@ -80,7 +80,7 @@
 #include "hogd/base/perthread_arc.h"
 #include "hogd/base/status.h"
 #include "hogd/base/types.h"
-#include "hogd/container/value_arena.h"
+#include "hogd/container/merkle/allocator.h"
 #include "hogd/crypto/crypto.h"
 #include "hogd/hog_db/auth_change_subscription_manager.h"
 #include "hogd/hog_db/background_commit_worker.h"

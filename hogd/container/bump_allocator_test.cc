@@ -12,7 +12,7 @@
 #include "hogd/base/types.h"
 #include "hogd/base/worker_pool.h"
 #include "hogd/container/concurrent_map.h"
-#include "hogd/container/value_arena.h"
+#include "hogd/container/merkle/allocator.h"
 
 namespace hogd {
 
@@ -24,8 +24,8 @@ is_aligned(const void *p, size_t align)
   return reinterpret_cast<uintptr_t>(p) % align == 0;
 }
 
-// Fills [p, p + n) with a pattern derived from tag, so overlapping
-// allocations show up as a mismatch.
+// Fills [p, p + n) with tag, so overlapping allocations show up as a
+// mismatch.
 void
 fill(void *p, size_t n, uint8_t tag)
 {
@@ -46,7 +46,7 @@ holds(const void *p, size_t n, uint8_t tag)
 
 } // namespace
 
-TEST(ValueArena, AllocationsAreAlignedAndDisjoint)
+TEST(BumpAllocator, ByteAllocationsAreAlignedAndDisjoint)
 {
   ValueArena arena;
   struct Allocation {
@@ -56,12 +56,13 @@ TEST(ValueArena, AllocationsAreAlignedAndDisjoint)
   };
   std::vector<Allocation> allocations;
   uint8_t tag = 1;
-  // Small, chunk-sized, large and over-aligned requests.
+  // Within a chunk, larger than a chunk (carved from a region), and
+  // over-aligned.
   for (size_t n : {size_t{1}, size_t{3}, size_t{64}, size_t{1000},
-                   ValueArena::kMaxChunkedSize, ValueArena::kMaxChunkedSize + 1,
-                   ValueArena::kChunkSize * 3}) {
+                   ValueArena::kPerThreadAllocLength - 1,
+                   ValueArena::kPerThreadAllocLength * 3}) {
     for (size_t align : {size_t{1}, size_t{8}, size_t{64}, size_t{256}}) {
-      void *p = arena.allocate(n, align);
+      void *p = arena.alloc_bytes(n, align);
       ASSERT_NE(p, nullptr);
       EXPECT_TRUE(is_aligned(p, align)) << n << " " << align;
       fill(p, n, tag);
@@ -73,36 +74,53 @@ TEST(ValueArena, AllocationsAreAlignedAndDisjoint)
   }
 }
 
-TEST(ValueArena, CopyRoundTrips)
+// A request larger than a region gets a mapping of its own.
+TEST(BumpAllocator, ByteAllocationLargerThanARegion)
 {
   ValueArena arena;
-  EXPECT_TRUE(arena.copy({}).empty());
+  const size_t n = ValueArena::kMmapLength + 1;
+  auto *p = static_cast<std::byte *>(arena.alloc_bytes(n, 64));
+  ASSERT_NE(p, nullptr);
+  // Touch only the ends, so the test does not fault in 64MB.
+  p[0] = std::byte{1};
+  p[n - 1] = std::byte{2};
+  auto *small = static_cast<std::byte *>(arena.alloc_bytes(16, 8));
+  EXPECT_TRUE(small + 16 <= p || small >= p + n);
+  EXPECT_EQ(p[0], std::byte{1});
+  EXPECT_EQ(p[n - 1], std::byte{2});
+  arena.reset_all_regions();
+}
 
-  std::vector<std::byte> big(ValueArena::kChunkSize * 2);
+TEST(BumpAllocator, AllocCopyRoundTrips)
+{
+  ValueArena arena;
+  EXPECT_TRUE(arena.alloc_copy({}).empty());
+
+  std::vector<std::byte> big(ValueArena::kPerThreadAllocLength * 2);
   for (size_t i = 0; i < big.size(); i++) {
     big[i] = static_cast<std::byte>(i * 7);
   }
   std::vector<std::byte> small = {std::byte{1}, std::byte{2}, std::byte{3}};
   for (const auto &src : {small, big}) {
-    auto copy = arena.copy(src);
+    auto copy = arena.alloc_copy(src);
     ASSERT_EQ(copy.size(), src.size());
     EXPECT_NE(copy.data(), src.data());
     EXPECT_EQ(std::memcmp(copy.data(), src.data(), src.size()), 0);
   }
 }
 
-// Memory belongs to the arena, not to the thread that allocated it.
-TEST(ValueArena, MemoryOutlivesTheAllocatingThread)
+// Memory belongs to the allocator, not to the thread that allocated it.
+TEST(BumpAllocator, MemoryOutlivesTheAllocatingThread)
 {
   ValueArena arena;
   std::span<const std::byte> copy;
   std::vector<std::byte> src(100, std::byte{42});
-  std::thread([&] { copy = arena.copy(src); }).join();
+  std::thread([&] { copy = arena.alloc_copy(src); }).join();
   ASSERT_EQ(copy.size(), src.size());
   EXPECT_EQ(std::memcmp(copy.data(), src.data(), src.size()), 0);
 }
 
-TEST(ValueArena, ConcurrentAllocationsAreDisjoint)
+TEST(BumpAllocator, ConcurrentByteAllocationsAreDisjoint)
 {
   ValueArena arena;
   constexpr int kAllocations = 20'000;
@@ -110,10 +128,10 @@ TEST(ValueArena, ConcurrentAllocationsAreDisjoint)
   WorkerPool::get_default_pool().for_each_parallel(
       std::ranges::iota_view{0, kAllocations},
       [&](int i) {
-        // Mostly small, with an occasional large one.
-        size_t n = (i % 97 == 0) ? ValueArena::kMaxChunkedSize * 2
+        // Mostly small, with an occasional one larger than a chunk.
+        size_t n = (i % 97 == 0) ? ValueArena::kPerThreadAllocLength * 2
                                  : 1 + static_cast<size_t>(i % 200);
-        void *p = arena.allocate(n, 8);
+        void *p = arena.alloc_bytes(n, 8);
         fill(p, n, static_cast<uint8_t>(i));
         allocations[i] = {p, n};
       },
@@ -124,16 +142,16 @@ TEST(ValueArena, ConcurrentAllocationsAreDisjoint)
   }
 }
 
-// clear() hands the same chunks out again instead of allocating new ones.
-TEST(ValueArena, ClearReusesChunks)
+// reset_all_regions() hands the same memory out again.
+TEST(BumpAllocator, ResetReusesByteMemory)
 {
   ValueArena arena;
-  void *first = arena.allocate(16, 8);
+  void *first = arena.alloc_bytes(16, 8);
   for (int i = 0; i < 10; i++) {
-    arena.allocate(ValueArena::kMaxChunkedSize, 8);
+    arena.alloc_bytes(ValueArena::kPerThreadAllocLength, 8);
   }
-  arena.clear();
-  EXPECT_EQ(arena.allocate(16, 8), first);
+  arena.reset_all_regions();
+  EXPECT_EQ(arena.alloc_bytes(16, 8), first);
 }
 
 namespace {
@@ -154,25 +172,25 @@ struct ArenaKeyHasher {
 } // namespace
 
 // Values can keep state in the map's arena for as long as the map lives, and
-// a map that reuses the storage starts from a cleared arena.
-TEST(ValueArena, MapValuesKeepStateInTheMapsArena)
+// a map that reuses the storage starts from a reset arena.
+TEST(BumpAllocator, MapValuesKeepStateInTheMapsArena)
 {
   using map_t = ConcurrentMap<uint64_t, ArenaOwningValue, ArenaKeyHasher,
                               ValueDisposal::kSkipDestructors>;
   constexpr uint64_t kEntries = 1000;
-  void *first_allocation = nullptr;
+  const std::byte *first_allocation = nullptr;
   for (int round = 0; round < 2; round++) {
     map_t map(1024);
     for (uint64_t i = 0; i < kEntries; i++) {
       std::vector<std::byte> src(1 + (i % 50),
                                  static_cast<std::byte>(i + round));
-      auto bytes = map.value_arena().copy(src);
+      auto bytes = map.value_arena().alloc_copy(src);
       if (i == 0) {
         if (round == 0) {
-          first_allocation = const_cast<std::byte *>(bytes.data());
+          first_allocation = bytes.data();
         }
         else {
-          // The recycled arena was cleared, so it starts over.
+          // The recycled arena was reset, so it starts over.
           EXPECT_EQ(bytes.data(), first_allocation);
         }
       }

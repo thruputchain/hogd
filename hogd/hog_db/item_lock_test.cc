@@ -22,7 +22,7 @@
 #include "hogd/base/log.h"
 #include "hogd/base/test_support/alloc_fault.h"
 #include "hogd/base/types.h"
-#include "hogd/container/value_arena.h"
+#include "hogd/container/merkle/allocator.h"
 #include "hogd/hog_db/hog_db_dao.h"
 #include "hogd/hog_db/hog_types.h"
 #include "hogd/hog_db/item_change.h"

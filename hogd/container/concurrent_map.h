@@ -25,7 +25,6 @@
 #include "hogd/base/types.h"
 #include "hogd/base/worker_pool.h"
 #include "hogd/container/merkle/allocator.h"
-#include "hogd/container/value_arena.h"
 
 namespace hogd {
 
@@ -480,7 +479,7 @@ private:
   static void recycle(Storage storage) noexcept
   {
     storage.value_allocator->reset_all_regions();
-    storage.value_arena->clear();
+    storage.value_arena->reset_all_regions();
     release_storage(std::move(storage));
   }
 
