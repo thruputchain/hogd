@@ -148,7 +148,6 @@ BlockTX::lock(const ItemKey &key, ItemChange &change,
 
   LockContext ctx(&db_, block_height_, key, &cost_model_);
   ctx.conflict_reason = conflict_reason;
-  ctx.arena = &item_locks_.value_arena();
   auto storage_cost = do_lock(*item, change, ctx);
   if (!storage_cost) {
     return storage_cost.error();
@@ -171,7 +170,6 @@ BlockTX::modify_lock(ItemLock &lock, const ItemKey &key,
 
   LockContext ctx(&db_, block_height_, key, &cost_model_);
   ctx.conflict_reason = conflict_reason;
-  ctx.arena = &item_locks_.value_arena();
   auto r = do_modify_lock(lock, old_change, new_change, ctx);
   if (!r && is_invalidated()) [[unlikely]] {
     // Catches the narrow race where a sibling invalidated us *during*
@@ -208,8 +206,8 @@ BlockTX::commit_change(ItemLock &lock, const ItemKey &key, ItemChange change)
     }
     return 0;
   }
-  LockContext ctx(&db_, block_height_, key, &cost_model_);
-  ctx.arena = &item_locks_.value_arena();
+  LockContext ctx(&db_, block_height_, key, &cost_model_,
+                  &item_locks_.value_arena());
   auto r = lock.commit_change(std::move(change), ctx);
 
   // Reject the commit if a sibling invalidated this block. An exclusive RCQ

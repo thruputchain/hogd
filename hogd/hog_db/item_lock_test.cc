@@ -126,16 +126,15 @@ constexpr StorageCostModel kTestCostModel =
 
 // Helper to create a dummy LockContext for testing
 inline LockContext
-make_dummy_context()
+make_dummy_context(ValueArena *arena = nullptr)
 {
   // These are never dereferenced in most lock implementations
   static HogDbDAO *dummy_dao = nullptr;
   static ItemKey dummy_key = make_item_key(make_address(0), 0);
   // Stands in for BlockTX's lock-map arena; never reset.
-  static ValueArena arena;
-  LockContext ctx(dummy_dao, 0, dummy_key, &kTestCostModel);
-  ctx.arena = &arena;
-  return ctx;
+  static ValueArena shared_arena;
+  return LockContext(dummy_dao, 0, dummy_key, &kTestCostModel,
+                     arena != nullptr ? arena : &shared_arena);
 }
 
 inline LockContext
@@ -986,8 +985,7 @@ TEST(ItemLockTest, ConcurrentNonexclusiveCommitSingleFinalizer)
 TEST(ItemLockTest, BytestringRollbackAllocatesNothingInTheArena)
 {
   ValueArena arena;
-  auto ctx = make_dummy_context();
-  ctx.arena = &arena;
+  auto ctx = make_dummy_context(&arena);
   ItemLock lock(0);
   auto change = make_bytestring_change(std::vector<uint8_t>(1000, 7));
 
@@ -1004,8 +1002,7 @@ TEST(ItemLockTest, BytestringRollbackAllocatesNothingInTheArena)
 TEST(ItemLockTest, BytestringCommitCopiesTheBytesIntoTheArenaOnce)
 {
   ValueArena arena;
-  auto ctx = make_dummy_context();
-  ctx.arena = &arena;
+  auto ctx = make_dummy_context(&arena);
   ItemLock lock(0);
   auto change = make_bytestring_change(std::vector<uint8_t>(1000, 7));
   ASSERT_TRUE(lock.try_atomic_change_lock(nullptr, &change, ctx).has_value());
@@ -1033,8 +1030,7 @@ TEST(ItemLockTest, ConcurrentBytestringCommitSingleFinalizer)
 
   for (size_t attempt = 0; attempt < kAttempts; ++attempt) {
     ValueArena arena;
-    auto ctx = make_dummy_context();
-    ctx.arena = &arena;
+    auto ctx = make_dummy_context(&arena);
     ItemLock lock(0);
 
     auto change = make_bytestring_change(value);

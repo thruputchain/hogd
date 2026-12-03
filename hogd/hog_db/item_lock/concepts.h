@@ -23,8 +23,9 @@ class ChangeSet;
 // a uniquifier is expired and to lazily load chunks of replay caches.
 struct LockContext {
   LockContext(HogDbDAO *dao, BlockHeight block_height, const ItemKey &key,
-              const StorageCostModel *cost_model)
-    : dao(dao), block_height(block_height), key(key), cost_model(cost_model)
+              const StorageCostModel *cost_model, ValueArena *arena = nullptr)
+    : dao(dao), block_height(block_height), key(key), cost_model(cost_model),
+      arena(arena)
   {}
 
   HogDbDAO *dao;
@@ -42,9 +43,10 @@ struct LockContext {
   // BlockTX::lock/modify_lock.
   std::optional<DbConflictCode> *conflict_reason = nullptr;
 
-  // Where lock state keeps memory that must live as long as the block's lock
-  // map (see ConcurrentMap::value_arena()). BlockTX sets it for item_locks_.
-  ValueArena *arena = nullptr;
+  // Where committed lock state keeps memory that must live as long as the
+  // block's lock map (see ConcurrentMap::value_arena()). BlockTX passes it
+  // when committing a change to item_locks_.
+  ValueArena *arena;
 
   // Records the conflict reason (if a sink is attached) and returns the
   // generic conflict error, so leaf sites stay one-liners:
