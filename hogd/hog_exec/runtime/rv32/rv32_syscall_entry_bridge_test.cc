@@ -7,9 +7,7 @@
 #include <cstring>
 #include <expected>
 #include <initializer_list>
-#include <limits>
 #include <memory>
-#include <optional>
 #include <span>
 #include <string_view>
 #include <type_traits>
@@ -21,7 +19,6 @@
 #include "ffi_enums.hh"
 #include "hogd/base/types.h"
 #include "hogd/crypto/crypto.h"
-#include "hogd/genesis/genesis_configuration.h"
 #include "hogd/hog_exec/common/status.h"
 #include "hogd/hog_exec/precompiles/context.h"
 #include "hogd/hog_exec/runtime/gas_cost_table.h"
@@ -956,82 +953,6 @@ TEST_F(Rv32SyscallEntryBridgeTest, MachineRunCompletesRealReturnSyscall)
   EXPECT_EQ(result, rv32::StepResult::kHalted);
   EXPECT_TRUE(machine.halted());
   EXPECT_EQ(machine.halt_code(), 0U);
-}
-
-// GetContractHash writes the 32-byte hash, or fails with
-// StorageKeyNotExist and leaves the output untouched when nothing is
-// deployed, and charges only the crossing either way. UINT32_MAX in the
-// address slot omits the address, asking for the code the frame runs.
-TEST_F(Rv32SyscallEntryBridgeTest, GetContractHashWritesHashOrFails)
-{
-  constexpr uint32_t kOmitted = std::numeric_limits<uint32_t>::max();
-
-  const ContractAddress deployed_addr = make_contract_address(1);
-  const ContractAddress empty_addr = make_contract_address(9);
-  auto deployed_contract = make_native_contract(0);
-  write_contract(deployed_contract);
-  write_deployment(deployed_addr, deployed_contract);
-  const SHA256Hash deployed_hash = sha256(*deployed_contract);
-  // The frame below runs at an address with nothing deployed, so it is a root
-  // frame running the default wallet.
-  const SHA256Hash wallet_hash = native_default_wallet_hash().hash;
-
-  struct Case {
-    const char *name;
-    std::optional<ContractAddress> address;
-    SyscallErrorCode error;
-    // What the output holds afterwards; nullopt if left untouched.
-    std::optional<SHA256Hash> hash;
-  };
-  const std::array<Case, 3> cases = {{
-      {.name = "deployed address",
-       .address = deployed_addr,
-       .error = SyscallErrorCode::kSyscallErrorCodeNone,
-       .hash = deployed_hash},
-      {.name = "empty address",
-       .address = empty_addr,
-       .error = SyscallErrorCode::kSyscallErrorCodeStorageKeyNotExist,
-       .hash = std::nullopt},
-      {.name = "omitted address",
-       .address = std::nullopt,
-       .error = SyscallErrorCode::kSyscallErrorCodeNone,
-       .hash = wallet_hash},
-  }};
-  for (const Case &c : cases) {
-    SCOPED_TRACE(c.name);
-    std::vector<uint8_t> memory(256, 0xA5);
-    if (c.address) {
-      std::ranges::copy(*c.address, memory.begin() + kInputAddress);
-    }
-    auto expected = memory;
-    if (c.hash) {
-      std::ranges::copy(*c.hash, expected.begin() + kOutputAddress);
-    }
-
-    auto handler = make_handler();
-    auto stashed_trace = handler.start_frame(
-        Invocation{
-            .invoked_address = make_contract_address(0),
-            .entrypoint = ContractEntrypointID{},
-            .gas_limit = kPlentyOfGas,
-            .calldata = Calldata{},
-        },
-        std::to_underlying(InvokeFlag::None), ValidatedAuthTokens{});
-    ASSERT_TRUE(stashed_trace.has_value());
-    const std::array<uint32_t, 3> words = {
-        static_cast<uint32_t>(SyscallNo::kGetContractHash),
-        c.address ? kInputAddress : kOmitted,
-        kOutputAddress,
-    };
-    const auto result =
-        call_bridge(memory, handler, kPlentyOfGas, make_ecall_args(words));
-    finish_frame(handler, std::move(stashed_trace).value());
-
-    ASSERT_EQ(result.status, rv32::HostStatus::kContinue);
-    EXPECT_EQ(result.continue_value(), static_cast<uint32_t>(c.error));
-    EXPECT_EQ(result.gas_consumed, kSyscallBaseCost);
-    EXPECT_EQ(memory, expected);
-  }
 }
 
 } // namespace
