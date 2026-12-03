@@ -223,6 +223,16 @@ private:
   std::atomic<uint32_t> lock_state_ = kUncommitted;
   uint32_t pending_refcount_ = 0;
   x23::TestLock lock_;
+
+  // New members must be trivially destructible (snapshot_cost_ also covers
+  // the union's int128_t members).
+  static_assert(
+      std::is_trivially_destructible_v<decltype(snapshot_cost_)> &&
+          std::is_trivially_destructible_v<decltype(snapshot_type_)> &&
+          std::is_trivially_destructible_v<decltype(lock_state_)> &&
+          std::is_trivially_destructible_v<decltype(pending_refcount_)> &&
+          std::is_trivially_destructible_v<decltype(lock_)>,
+      "BlockTX::addr_balance_locks_ never destroys its ItemLocks");
 };
 
 // should be less than two cache lines.
