@@ -472,8 +472,9 @@ TEST_F(SyscallErrorHandlingTest, ReturnOutOfGasBeforeCopy)
   const WrappedGasAmount remaining{
       GasCost::guest_buffer_copy(valid_buffer.size())};
 
-  auto [status, gas] = syscall_Return_inner(
-      handler, remaining, std::span<const std::byte>(valid_buffer), false, {});
+  auto [status, gas] =
+      syscall_Return_inner(handler, remaining,
+                           std::span<const std::byte>(valid_buffer), false, {});
 
   ASSERT_FALSE(status.has_value());
   ASSERT_EQ(status.error().code(), HostFnErrorCode::OutOfGas);

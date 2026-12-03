@@ -208,8 +208,7 @@ syscall_Invoke_inner(SystemCallHandler &syscall_handler,
   // other syscall) and report the error code.
   SyscallStatus<InvocationFrameStatusCode> const &frame = *invoke_res;
   if (!frame.has_value()) {
-    co_return SyscallInnerResult{frame.error().code(),
-                                 gas_amount};
+    co_return SyscallInnerResult{frame.error().code(), gas_amount};
   }
 
   // A child frame ran. Report its outcome (Return / Abort / Fault) via

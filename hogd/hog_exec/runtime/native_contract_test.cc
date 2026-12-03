@@ -387,9 +387,8 @@ TEST_F(NativeContractTest, GasCostsAccumulate)
         if (!invoke_status.has_value()) {
           co_return InvokeError{InvokeErrorCode::Deterministic};
         }
-        if (g != 100 + 200 + 150 + (4 * kSyscallBaseCost) +
-                     (3 * kU32CopyGas) + (3 * kDecodeU32Gas) +
-                     kDecodeNoArgsGas) {
+        if (g != 100 + 200 + 150 + (4 * kSyscallBaseCost) + (3 * kU32CopyGas) +
+                     (3 * kDecodeU32Gas) + kDecodeNoArgsGas) {
           co_return InvokeError{InvokeErrorCode::Deterministic};
         }
 

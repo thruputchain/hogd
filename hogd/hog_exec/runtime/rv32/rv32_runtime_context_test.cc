@@ -855,9 +855,11 @@ return_trace_entry(GasAmount gas, std::span<const uint8_t> buffer,
   SyscallTraceBody body(SyscallNo::kReturn);
   body.return_trace().inputs.buffer.append_range(buffer);
   body.return_trace().inputs.revert_frame = revert_frame;
-  return make_trace_entry(
-      gas, gas - kSyscallBaseCost - GasCost::guest_buffer_copy(buffer.size()),
-      std::move(body), HostFunctionStatusXdr(HostFnErrorCode::Return));
+  return make_trace_entry(gas,
+                          gas - kSyscallBaseCost -
+                              GasCost::guest_buffer_copy(buffer.size()),
+                          std::move(body),
+                          HostFunctionStatusXdr(HostFnErrorCode::Return));
 }
 
 SyscallTrace
