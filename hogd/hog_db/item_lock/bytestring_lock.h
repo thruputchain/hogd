@@ -1,9 +1,11 @@
 #pragma once
 
 #include <cstddef>
+#include <cstring>
+#include <memory>
 #include <span>
+#include <utility>
 
-#include "hogd/base/span.h"
 #include "hogd/base/types.h"
 #include "hogd/hog_db/item_change.h"
 #include "hogd/hog_db/item_lock/concepts.h"
@@ -14,13 +16,25 @@ namespace hogd {
 
 class BytestringLock {
 public:
-  // The bytes must outlive the lock: BlockTX keeps them in the lock map's
-  // value arena, so the lock owns nothing.
+  // Until a change commits, the lock keeps its own heap copy of the bytes,
+  // freed with the lock if every holder rolls back.
   explicit BytestringLock(std::span<const std::byte> bytestring)
-    : bytestring_(bytestring)
-  {}
-  // A temporary's bytes would not outlive the lock.
-  BytestringLock(OwningSpan<const std::byte> &&) = delete;
+    : pending_(std::make_unique_for_overwrite<std::byte[]>(bytestring.size())),
+      bytestring_(pending_.get(), bytestring.size())
+  {
+    if (!bytestring.empty()) {
+      std::memcpy(pending_.get(), bytestring.data(), bytestring.size());
+    }
+  }
+
+  // For the first commit, under ItemLock's mutex: points the lock at the same
+  // bytes in the block's arena and returns the heap copy, for the caller to
+  // free after releasing the mutex. Afterwards the lock owns nothing.
+  std::unique_ptr<std::byte[]> publish(std::span<const std::byte> committed)
+  {
+    bytestring_ = committed;
+    return std::move(pending_);
+  }
 
   using change_type = Bytes;
 
@@ -51,7 +65,8 @@ public:
                                             ChangeSet &changes) const;
 
 private:
-  const std::span<const std::byte> bytestring_;
+  std::unique_ptr<std::byte[]> pending_;
+  std::span<const std::byte> bytestring_;
 };
 
 static_assert(item_lock<BytestringLock>);

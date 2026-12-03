@@ -27,13 +27,13 @@ is_aligned(const void *p, size_t align)
 // Fills [p, p + n) with tag, so overlapping allocations show up as a
 // mismatch.
 void
-fill(void *p, size_t n, uint8_t tag)
+fill_tag(void *p, size_t n, uint8_t tag)
 {
   std::memset(p, tag, n);
 }
 
 bool
-holds(const void *p, size_t n, uint8_t tag)
+holds_tag(const void *p, size_t n, uint8_t tag)
 {
   const auto *bytes = static_cast<const uint8_t *>(p);
   for (size_t i = 0; i < n; i++) {
@@ -64,12 +64,12 @@ TEST(BumpAllocator, ByteAllocationsAreAlignedAndDisjoint)
       void *p = arena.alloc_bytes(n, align);
       ASSERT_NE(p, nullptr);
       EXPECT_TRUE(is_aligned(p, align)) << n << " " << align;
-      fill(p, n, tag);
+      fill_tag(p, n, tag);
       allocations.push_back({p, n, tag++});
     }
   }
   for (const auto &a : allocations) {
-    EXPECT_TRUE(holds(a.p, a.n, a.tag)) << a.n;
+    EXPECT_TRUE(holds_tag(a.p, a.n, a.tag)) << a.n;
   }
 }
 
@@ -114,13 +114,13 @@ TEST(BumpAllocator, ConcurrentByteAllocationsAreDisjoint)
         size_t n = (i % 97 == 0) ? ValueArena::kPerThreadAllocLength - 7
                                  : 1 + static_cast<size_t>(i % 200);
         void *p = arena.alloc_bytes(n, 8);
-        fill(p, n, static_cast<uint8_t>(i));
+        fill_tag(p, n, static_cast<uint8_t>(i));
         allocations[i] = {p, n};
       },
       64);
   for (int i = 0; i < kAllocations; i++) {
     auto [p, n] = allocations[i];
-    ASSERT_TRUE(holds(p, n, static_cast<uint8_t>(i))) << i;
+    ASSERT_TRUE(holds_tag(p, n, static_cast<uint8_t>(i))) << i;
   }
 }
 

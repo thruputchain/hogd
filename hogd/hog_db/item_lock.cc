@@ -2,11 +2,14 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstddef>
 #include <exception>
 #include <format>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <type_traits>
 #include <variant>
 
@@ -44,6 +47,19 @@ snapshot_cost_transform(int128_t local_cost, int128_t snapshot_cost,
     return local_cost - snapshot_cost;
   }
   return std::max<int128_t>(local_cost - snapshot_cost, 0);
+}
+
+// The committed copy of a bytestring change's bytes, in the block's arena.
+// Copied from the committing transaction's own change, so outside lock_.
+std::span<const std::byte>
+committed_bytes(const ItemChange &change, const LockContext &ctx)
+{
+  static_assert(kBytestringCeilingLen <= ValueArena::kPerThreadAllocLength,
+                "a bytestring must fit in one arena chunk");
+  auto const *bytes = change.get_inner<Bytes>();
+  CHECK_PTR(bytes);
+  CHECK_PTR(ctx.arena);
+  return ctx.arena->alloc_copy(bytes->value_view());
 }
 
 } // namespace
@@ -113,6 +129,12 @@ try {
   bool did_finalize = false;
 
   if (change.is_exclusive()) {
+    std::span<const std::byte> bytes;
+    if (change.is_bytes()) {
+      bytes = committed_bytes(change, ctx);
+    }
+    // Freed after lock_ is released.
+    std::unique_ptr<std::byte[]> released_bytes;
     std::unique_lock<x23::TestLock> lock(lock_);
     CHECK_EQ(pending_refcount_, 1U);
 
@@ -138,6 +160,9 @@ try {
       return admission_result.error();
     }
 
+    if (auto *bytestring = std::get_if<BytestringLock>(&lock_contents_)) {
+      released_bytes = bytestring->publish(bytes);
+    }
     auto target_state = change.is_permanent_exclusive()
                             ? kFinalizedPermamentExclusiveLock
                             : kFinalized;
@@ -147,6 +172,21 @@ try {
     did_finalize = true;
   }
   else {
+    // A bytestring's bytes move into the block's arena before the lock is
+    // finalized: holders of the uncommitted lock read them under lock_, and
+    // readers of a finalized one without it. lock_ covers only the swap; the
+    // copy is made before taking it and the heap copy freed after.
+    std::unique_ptr<std::byte[]> released_bytes;
+    std::unique_lock<x23::TestLock> lock(lock_, std::defer_lock);
+    if (std::holds_alternative<BytestringLock>(lock_contents_) &&
+        lock_state_.load(std::memory_order_acquire) == kUncommitted) {
+      auto bytes = committed_bytes(change, ctx);
+      lock.lock();
+      if (lock_state_.load(std::memory_order_relaxed) == kUncommitted) {
+        released_bytes =
+            std::get<BytestringLock>(lock_contents_).publish(bytes);
+      }
+    }
     auto old_state =
         lock_state_.exchange(kFinalized, std::memory_order_acq_rel);
     CHECK_NE(old_state, kFinalizedPermamentExclusiveLock);
@@ -461,7 +501,8 @@ ItemLock::set_exclusive_lock(std::unique_lock<x23::TestLock> const &ul)
 }
 
 void
-ItemLock::prepare_lock_contents(const ItemChange *after, const LockContext &ctx,
+ItemLock::prepare_lock_contents(const ItemChange *after,
+                                const LockContext & /*ctx*/,
                                 std::unique_lock<x23::TestLock> const &ul)
 {
   CHECK((pending_refcount_ == 0 &&
@@ -475,11 +516,7 @@ ItemLock::prepare_lock_contents(const ItemChange *after, const LockContext &ctx,
   if (after->is_bytes()) {
     auto const *bytes = after->get_inner<Bytes>();
     CHECK_PTR(bytes);
-    CHECK_PTR(ctx.arena);
-    static_assert(kBytestringCeilingLen <= ValueArena::kPerThreadAllocLength,
-                  "a bytestring must fit in one arena chunk");
-    lock_contents_.emplace<BytestringLock>(
-        ctx.arena->alloc_copy(bytes->value_view()));
+    lock_contents_.emplace<BytestringLock>(bytes->value_view());
     return;
   }
 
