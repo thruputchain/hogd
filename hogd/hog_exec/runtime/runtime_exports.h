@@ -14,10 +14,8 @@ class SystemCallHandler;
 struct ExecutionContext {
   std::span<std::byte> memory;
   uint64_t gas_remaining;
-  // The syscall API minor the calling guest was built against. syscall_entry
-  // answers a syscall introduced after it as it does an unknown number, so a
-  // guest reaches only the syscalls of the API it declared. Unstated, it is
-  // 0: the syscalls every guest of this major may call.
+  // The syscall API minor the calling guest was built against; syscalls
+  // introduced later are refused. Unstated, it is 0.
   uint32_t syscall_api_minor = 0;
 };
 

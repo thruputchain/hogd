@@ -61,10 +61,8 @@ syscall_entry_inner(SystemCallHandler *syscall_handler,
 {
   SyscallFunc syscall_fn = nullptr;
   assert(syscall_handler);
-  // A syscall introduced after the minor the guest was built against does not
-  // exist for it: it gets exactly what a number this host does not implement
-  // gets, so whether a call succeeds depends on the guest's declared API and
-  // not on which build runs it.
+  // A syscall newer than the guest's declared minor is treated exactly like an
+  // unimplemented number, so no build changes what an older guest's call does.
   bool valid_syscall_no =
       syscall_no < kSyscallTable.size() &&
       kSyscallTable[syscall_no].since_minor <= context.syscall_api_minor;

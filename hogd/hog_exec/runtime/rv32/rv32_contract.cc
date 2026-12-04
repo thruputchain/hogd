@@ -58,7 +58,8 @@ Rv32Contract::create(ContractBlob const &contract_blob, rv32::Rv32Limits limits)
   }
 
   auto pre_instantiation =
-      rv32::ThreadedMachinePreInstantiation::create(*artifact, false);
+      rv32::ThreadedMachinePreInstantiation::create(*artifact,
+                                                    /*trace=*/false);
   if (!pre_instantiation.has_value()) {
     return std::unexpected(rv32::ArtifactError::kInvalidProgram);
   }

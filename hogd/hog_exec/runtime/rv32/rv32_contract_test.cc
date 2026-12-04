@@ -488,7 +488,7 @@ TEST_F(Rv32ProductionMappingTest, SyscallsAreBoundedByDeclaredApiMinor)
     const auto result =
         invoke_deployed(deploy_artifact(artifact, seed++), kGas);
     EXPECT_EQ(result.is_root_success(), succeeds);
-    if (!succeeds && !result.is_root_success()) {
+    if (!result.is_root_success()) {
       EXPECT_EQ(result.result_.error().code(), InvokeErrorCode::Deterministic);
     }
   }
