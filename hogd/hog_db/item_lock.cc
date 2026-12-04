@@ -2,13 +2,11 @@
 
 #include <algorithm>
 #include <atomic>
-#include <cstddef>
 #include <exception>
 #include <format>
 #include <limits>
 #include <mutex>
 #include <optional>
-#include <span>
 #include <type_traits>
 #include <variant>
 
@@ -16,9 +14,7 @@
 #include "hogd/base/cleanup.h"
 #include "hogd/base/compiler.h"
 #include "hogd/base/log.h"
-#include "hogd/base/span.h"
 #include "hogd/base/types.h"
-#include "hogd/container/merkle/allocator.h"
 #include "hogd/hog_db/item_change.h"
 #include "hogd/hog_db/item_lock/balance_lock.h"
 #include "hogd/hog_db/item_lock/bytestring_lock.h"
@@ -31,7 +27,6 @@
 #include "hogd/hog_db/item_lock/pointer_lock.h"
 #include "hogd/hog_db/item_lock/replay_cache_lock.h"
 #include "hogd/hog_db/status.h"
-#include "storage_item.hh"
 #include "x23/testlock.h"
 #include "x23/vec.h"
 
@@ -49,18 +44,17 @@ snapshot_cost_transform(int128_t local_cost, int128_t snapshot_cost,
   return std::max<int128_t>(local_cost - snapshot_cost, 0);
 }
 
-// The committed copy of a bytestring change's bytes, in the block's arena.
-// Copied from the committing transaction's own change, so outside lock_.
-std::span<const std::byte>
-committed_bytes(const ItemChange &change, const LockContext &ctx)
-{
-  static_assert(kBytestringCeilingLen <= ValueArena::kPerThreadAllocLength,
-                "a bytestring must fit in one arena chunk");
-  auto const *bytes = change.get_inner<Bytes>();
-  CHECK_PTR(bytes);
-  CHECK_PTR(ctx.arena);
-  return ctx.arena->alloc_copy(bytes->value_view());
-}
+// Lock contents that own memory until the lock's first commit and then move it
+// into the block's arena (e.g. BytestringLock): copy_for_publication() makes
+// the arena copy without lock_ held, and publish() switches to it under lock_,
+// before the lock is published to readers that do not take lock_, returning
+// what the contents owned for the caller to free.
+template<typename Contents>
+concept publishes_on_commit =
+    requires(Contents &contents, const typename Contents::change_type &change,
+             const LockContext &ctx) {
+      contents.publish(Contents::copy_for_publication(change, ctx));
+    };
 
 } // namespace
 
@@ -129,8 +123,6 @@ try {
   bool did_finalize = false;
 
   if (change.is_exclusive()) {
-    // Dropped after lock_ is released.
-    OwningSpan<const std::byte> released_bytes;
     std::unique_lock<x23::TestLock> lock(lock_);
     CHECK_EQ(pending_refcount_, 1U);
 
@@ -156,11 +148,19 @@ try {
       return admission_result.error();
     }
 
-    // This transaction is the only holder, so copying under lock_ makes no
-    // one wait, and only an admitted change is copied.
-    if (auto *bytestring = std::get_if<BytestringLock>(&lock_contents_)) {
-      released_bytes = bytestring->publish(committed_bytes(change, ctx));
-    }
+    // The committing transaction is the only holder, so nobody waits on the
+    // copy made here under lock_.
+    std::visit(
+        [&](auto &contents) {
+          using contents_t = std::decay_t<decltype(contents)>;
+          if constexpr (publishes_on_commit<contents_t>) {
+            auto const *inner =
+                change.get_inner<typename contents_t::change_type>();
+            CHECK_PTR(inner);
+            contents.publish(contents_t::copy_for_publication(*inner, ctx));
+          }
+        },
+        lock_contents_);
     auto target_state = change.is_permanent_exclusive()
                             ? kFinalizedPermamentExclusiveLock
                             : kFinalized;
@@ -170,23 +170,28 @@ try {
     did_finalize = true;
   }
   else {
-    // A bytestring's bytes move into the block's arena before the lock is
-    // finalized: holders of the uncommitted lock read them under lock_, and
-    // readers of a finalized one without it. lock_ covers only the swap; the
-    // copy is made before taking it and the owning copy dropped after.
-    OwningSpan<const std::byte> released_bytes;
-    std::unique_lock<x23::TestLock> lock(lock_, std::defer_lock);
-    if (std::holds_alternative<BytestringLock>(lock_contents_) &&
-        lock_state_.load(std::memory_order_acquire) == kUncommitted) {
-      auto bytes = committed_bytes(change, ctx);
-      lock.lock();
-      if (lock_state_.load(std::memory_order_relaxed) == kUncommitted) {
-        released_bytes =
-            std::get<BytestringLock>(lock_contents_).publish(bytes);
-      }
-    }
-    auto old_state =
-        lock_state_.exchange(kFinalized, std::memory_order_acq_rel);
+    auto old_state = std::visit(
+        [&](auto &contents) -> uint32_t {
+          using contents_t = std::decay_t<decltype(contents)>;
+          if constexpr (publishes_on_commit<contents_t>) {
+            if (lock_state_.load(std::memory_order_acquire) == kUncommitted) {
+              auto const *inner =
+                  change.get_inner<typename contents_t::change_type>();
+              CHECK_PTR(inner);
+              auto committed = contents_t::copy_for_publication(*inner, ctx);
+              // Freed after lock_ is released.
+              decltype(contents.publish(committed)) released;
+              std::unique_lock<x23::TestLock> lock(lock_);
+              if (lock_state_.load(std::memory_order_relaxed) == kUncommitted) {
+                released = contents.publish(committed);
+              }
+              return lock_state_.exchange(kFinalized,
+                                          std::memory_order_acq_rel);
+            }
+          }
+          return lock_state_.exchange(kFinalized, std::memory_order_acq_rel);
+        },
+        lock_contents_);
     CHECK_NE(old_state, kFinalizedPermamentExclusiveLock);
     did_finalize = (old_state == kUncommitted);
   }
@@ -512,7 +517,9 @@ ItemLock::prepare_lock_contents(const ItemChange *after,
   CHECK(ul.owns_lock());
 
   if (after->is_bytes()) {
-    lock_contents_.emplace<BytestringLock>(after->to_bytes());
+    auto const *bytes = after->get_inner<Bytes>();
+    CHECK_PTR(bytes);
+    lock_contents_.emplace<BytestringLock>(bytes->value_view());
     return;
   }
 
