@@ -3,8 +3,8 @@
 // Every benchmark verifies single-signature transactions (Ed25519, or
 // ML-DSA-65 with --auth_bench_scheme=mldsa65) against a mock DB, so the
 // numbers cover the auth server alone: cache lookups, DB fetches on a miss,
-// and signature checks. The sweep is set by the
-// --auth_bench_* flags below; the --benchmark_* flags work as usual.
+// and signature checks. The sweep is set by the --auth_bench_* flags below;
+// the --benchmark_* flags work as usual.
 //
 //   --auth_bench_batch_sizes=64,512,4096   transactions per verify call
 //   --auth_bench_parallelism=1,2,0         max_parallelism of in-process
@@ -117,7 +117,7 @@ constexpr size_t kCallsPerWorker = 4;
 
 // Selects the load client mode (see LoadClient); its value is the port of the
 // AuthMempool1 server to load, the number of connections to open and the
-// signature scheme, as "port,connections,scheme".
+// signature scheme's --auth_bench_scheme name, as "port,connections,scheme".
 constexpr std::string_view kLoadClientFlag = "--auth_bench_load_client=";
 
 struct Params {
@@ -157,37 +157,36 @@ struct Corpus {
   }
 };
 
-// scheme_name is the --auth_bench_scheme name of a scheme the bench signs
-// with, or "" for any other value.
-std::string_view
-scheme_name(CryptographicScheme scheme)
-{
-  switch (scheme) {
-  case CryptographicScheme::Ed25519:
-    return "ed25519";
-  case CryptographicScheme::MlDsa65:
-    return "mldsa65";
-  }
-  return "";
-}
-
-std::optional<CryptographicScheme>
-parse_scheme(std::string_view name)
-{
-  for (auto scheme :
-       {CryptographicScheme::Ed25519, CryptographicScheme::MlDsa65}) {
-    if (name == scheme_name(scheme)) {
-      return scheme;
-    }
-  }
-  return std::nullopt;
-}
-
 // AccountKey is the account's seed-derived key in one scheme. ML-DSA signs
 // with zero rnd (the deterministic variant of FIPS 204), so every run and
 // every load client verifies the same bytes.
 class AccountKey {
 public:
+  // scheme_name is the --auth_bench_scheme name of a scheme the bench signs
+  // with, or "" for any other value.
+  static std::string_view scheme_name(CryptographicScheme scheme)
+  {
+    switch (scheme) {
+    case CryptographicScheme::Ed25519:
+      return "ed25519";
+    case CryptographicScheme::MlDsa65:
+      return "mldsa65";
+    }
+    return "";
+  }
+
+  // parse_scheme is the scheme named name by scheme_name, if any.
+  static std::optional<CryptographicScheme> parse_scheme(std::string_view name)
+  {
+    for (auto scheme :
+         {CryptographicScheme::Ed25519, CryptographicScheme::MlDsa65}) {
+      if (name == scheme_name(scheme)) {
+        return scheme;
+      }
+    }
+    return std::nullopt;
+  }
+
   AccountKey(CryptographicScheme scheme, size_t account)
   {
     if (scheme == CryptographicScheme::MlDsa65) {
@@ -399,8 +398,9 @@ public:
 
     const std::string &exe = x23::getprogpath();
     std::string exe_arg = exe;
-    std::string flag = std::format("{}{},{},{}", kLoadClientFlag, port,
-                                   connections, std::to_underlying(scheme));
+    std::string flag =
+        std::format("{}{},{},{}", kLoadClientFlag, port, connections,
+                    AccountKey::scheme_name(scheme));
     std::array<char *, 3> argv{exe_arg.data(), flag.data(), nullptr};
     posix_spawn_file_actions_t actions;
     posix_spawn_file_actions_init(&actions);
@@ -915,22 +915,25 @@ bm_verify_saturated(benchmark::State &state, size_t batch_size,
   state.counters["call_p99_us"] = p99_us;
 }
 
-// The child side of LoadClient. [config] is "port,connections,scheme", the
-// scheme as its CryptographicScheme value.
+// The child side of LoadClient. [config] is "port,connections,scheme".
 int
 run_load_client(const char *argv0, std::string_view config)
 {
-  const auto values = parse_list(config);
-  if (!values || values->size() != 3 || (*values)[0] == 0 ||
+  const size_t comma = config.rfind(',');
+  const auto values = comma == std::string_view::npos
+                          ? std::nullopt
+                          : parse_list(config.substr(0, comma));
+  const auto scheme = comma == std::string_view::npos
+                          ? std::nullopt
+                          : AccountKey::parse_scheme(config.substr(comma + 1));
+  if (!values || !scheme || values->size() != 2 || (*values)[0] == 0 ||
       (*values)[0] > std::numeric_limits<uint16_t>::max() ||
-      (*values)[1] == 0 || (*values)[2] > std::numeric_limits<int32_t>::max() ||
-      scheme_name(static_cast<CryptographicScheme>((*values)[2])).empty()) {
+      (*values)[1] == 0) {
     std::println(stderr, "invalid value in {}{}", kLoadClientFlag, config);
     return EXIT_FAILURE;
   }
   const auto port = static_cast<uint16_t>((*values)[0]);
   const auto connections = static_cast<size_t>((*values)[1]);
-  const auto scheme = static_cast<CryptographicScheme>((*values)[2]);
 
   std::string argv0_copy = argv0;
   std::array<char *, 2> init_argv{argv0_copy.data(), nullptr};
@@ -939,7 +942,7 @@ run_load_client(const char *argv0, std::string_view config)
     return EXIT_FAILURE;
   }
 
-  const Corpus corpus = make_corpus(scheme);
+  const Corpus corpus = make_corpus(*scheme);
   x23::HostPort host_port;
   CHECK(host_port.parse(std::format("localhost:{}", port)));
   std::vector<std::unique_ptr<AuthMempoolClient>> clients;
@@ -1095,7 +1098,8 @@ parse_params(int &argc, char *argv[], Params &params)
       matched = true;
     }
     if (arg.starts_with(kSchemeFlag)) {
-      const auto scheme = parse_scheme(arg.substr(kSchemeFlag.size()));
+      const auto scheme =
+          AccountKey::parse_scheme(arg.substr(kSchemeFlag.size()));
       if (!scheme) {
         std::println(stderr, "invalid value in {}", arg);
         return false;
@@ -1226,7 +1230,8 @@ main(int argc, char *argv[]) // NOLINT(bugprone-exception-escape)
   benchmark::AddCustomContext("auth_bench_cores",
                               std::to_string(hogd::available_parallelism()));
   benchmark::AddCustomContext("auth_bench_scheme",
-                              std::string(hogd::scheme_name(params.scheme)));
+                              std::string(hogd::AccountKey::scheme_name(
+                                  params.scheme)));
   benchmark::RunSpecifiedBenchmarks();
   benchmark::Shutdown();
   hogd::g_env = nullptr;
