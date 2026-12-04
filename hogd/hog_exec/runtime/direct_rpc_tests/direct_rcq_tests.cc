@@ -1575,13 +1575,8 @@ TEST_F(DirectRCQTests, StressValidationPartialConsumeDecrement)
 
 // StressConsumeInsertNoOpConsumeFollowedByInsertOnly
 //
-// In a single TX: subtransaction 1 does a consume_insert with a no-op consume
-// (max_fully_consumed=0, partial=0, current_block_consumed={}), then
-// subtransaction 2 does an insert-only delta. The executor sends this when a
-// TryInvoke frame's consume removed nothing and the transaction then deleted
-// the queue and inserted into it again (RetrocausalQueueIt::narrow), so the
-// push is accepted and the transaction commits. It commits without a consume,
-// so another transaction of the block may then consume the queue.
+// A no-op consume followed by an insert-only push is accepted, commits
+// without a consume, and frees the consumer slot for the next transaction.
 TEST_F(DirectRCQTests, StressConsumeInsertNoOpConsumeFollowedByInsertOnly)
 {
   setup_grant_storage_token(kContractAddress, 1'000'000'000);
