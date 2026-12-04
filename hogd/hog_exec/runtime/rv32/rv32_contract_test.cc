@@ -606,16 +606,19 @@ TEST_F(Rv32ProductionMappingTest, FailedChildFramesDoNotPoisonLaterInvokes)
                  {kReturnSyscallNo, /*buffer=*/96, /*len=*/24, 0, 0, 0});
   auto addr = deploy_words(program, 0, std::move(initial_memory));
 
+  // The caller and the trapping child each load once; the second try-invoke
+  // finds the child loaded.
   auto handler = make_new_system_call_handler(
       SignedTransaction{
-          .tx = Transaction{.invocation =
-                                Invocation{
-                                    .invoked_address = addr,
-                                    .entrypoint = entrypoint_from_method_id(0),
-                                    .gas_limit = 100'000,
-                                    .calldata = Calldata{},
-                                },
-                            .uniquifier = make_new_uniquifier()}},
+          .tx =
+              Transaction{.invocation =
+                              Invocation{
+                                  .invoked_address = addr,
+                                  .entrypoint = entrypoint_from_method_id(0),
+                                  .gas_limit = (2 * kContractLoadGas) + 100'000,
+                                  .calldata = Calldata{},
+                              },
+                          .uniquifier = make_new_uniquifier()}},
       runtime_context_);
   ASSERT_TRUE(handler.root_invoke()().is_root_success());
 

@@ -85,6 +85,9 @@ TEST_F(FibonacciTest, FibonacciCalls)
 
 TEST_F(FibonacciTest, FibonacciGasLimit)
 {
+  // The contract loads, then 2000 for slow_fibonacci(20) to run out of.
+  constexpr GasAmount kGasLimit = kContractLoadGas + 2000;
+
   auto contract = hogd::load_rv32_contract("fibonacci.rv32a");
   auto contract_addr = make_contract_address(0);
   write_contract(contract);
@@ -96,15 +99,14 @@ TEST_F(FibonacciTest, FibonacciGasLimit)
   {
     auto handler = make_new_system_call_handler(
         SignedTransaction{
-            .tx =
-                Transaction{.invocation =
-                                client.make_invocation<u8"slow_fibonacci">(2000,
-                                                                           20U),
-                            .uniquifier = make_new_uniquifier()}},
+            .tx = Transaction{.invocation =
+                                  client.make_invocation<u8"slow_fibonacci">(
+                                      kGasLimit, 20U),
+                              .uniquifier = make_new_uniquifier()}},
         *runtime_context_);
     auto res = handler.root_invoke()();
     ASSERT_FALSE(res.is_root_success());
-    ASSERT_EQ(res.gas_consumed_, 2000);
+    ASSERT_EQ(res.gas_consumed_, kGasLimit);
   }
 }
 

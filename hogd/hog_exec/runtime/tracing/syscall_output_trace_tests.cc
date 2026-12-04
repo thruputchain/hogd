@@ -120,9 +120,9 @@ private:
 };
 
 // One traced syscall, advancing the cursor past it. `body_cost` is what the
-// body bills: zero for a syscall the schedule does not price, and zero again
-// on an error path, since a body that fails bills nothing and only the
-// crossing is charged.
+// body bills: zero for a syscall the schedule does not price, and on an error
+// path only what the body paid for before failing (a lookup that finds nothing
+// has still paid for its load); otherwise only the crossing is charged.
 SyscallTrace
 step_entry(GasCursor &gas, GasAmount body_cost, SyscallTraceBody body,
            HostFunctionStatusXdr status)
@@ -1331,7 +1331,10 @@ TEST_F(SyscallOutputTraceTest, DeployAddressTracesAreExact)
     body.deploy_contract().inputs.contract_hash = blob_hash;
     body.deploy_contract().outputs =
         SyscallDeployContractOutputs{.deployed_address = expected_addr};
-    expected.push_back(step_entry(gas, 0, std::move(body), ok_status()));
+    // Loading the deployment at the computed address. The code is attached to
+    // the transaction, so it costs no load.
+    expected.push_back(
+        step_entry(gas, kDBRPCCost, std::move(body), ok_status()));
   }
 
   ASSERT_NE(handler.get_trace(), nullptr);
@@ -1378,14 +1381,16 @@ TEST_F(SyscallOutputTraceTest, GetContractHashTracesAreExact)
   {
     SyscallTraceBody body(SyscallNo::kGetContractHash);
     body.get_contract_hash().inputs.address = kEmptyAddr;
+    // Finding nothing still loaded the address's deployment.
     expected.push_back(step_entry(
-        gas, 0, std::move(body),
+        gas, kDBRPCCost, std::move(body),
         error_status(SyscallErrorCode::kSyscallErrorCodeStorageKeyNotExist)));
   }
   {
     SyscallTraceBody body(SyscallNo::kGetContractHash);
     body.get_contract_hash().outputs =
         SyscallGetContractHashOutputs{.contract_hash = own_hash};
+    // The root invocation already loaded its own deployment.
     expected.push_back(step_entry(gas, 0, std::move(body), ok_status()));
   }
 

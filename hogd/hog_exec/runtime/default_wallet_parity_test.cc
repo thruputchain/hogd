@@ -2206,9 +2206,12 @@ TEST_F(DefaultWalletParityTest, DecodeErrorUnderSmallGasLimitRunsOutOfGas)
   std::vector<uint8_t> raw(encoded.begin(), encoded.end());
   raw.pop_back();
 
-  for (GasAmount gas_limit : {GasAmount{0}, GasAmount{1},
+  // What the frame is left once the wallet is loaded. With none left the frame
+  // never starts, which reports the same out-of-gas fault.
+  for (GasAmount frame_gas : {GasAmount{0}, GasAmount{1},
                               NativeContractBuilder::decode_gas(raw.size())}) {
-    SCOPED_TRACE(testing::Message() << "gas_limit=" << gas_limit);
+    const GasAmount gas_limit = kContractLoadGas + frame_gas;
+    SCOPED_TRACE(testing::Message() << "frame_gas=" << frame_gas);
     Invocation invocation{.invoked_address = native_wallet_,
                           .entrypoint = entrypoint_from_method_id(
                               wallet_meta::method_id<u8"execute">()),

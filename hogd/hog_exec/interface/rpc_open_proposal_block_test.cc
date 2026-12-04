@@ -190,17 +190,21 @@ TEST_F(RpcOpenProposalBlockTest, TestOpenProposalBlockMultipleCalls)
             ExecResult::ExecResultOK);
 
   // A transaction rooted at the undeployed zero address is never included:
-  //   - with a non-expired uniquifier the body faults (no contract at the zero
-  //     address) and is recorded as a deterministic fault;
+  //   - with a non-expired uniquifier, and gas to look the address up, the
+  //     body faults (no contract at the zero address) and is recorded as a
+  //     deterministic fault;
   EXPECT_EQ(
       client_
           .executorsched_propose_transaction(
               test_block_id,
               SignedTransaction{
-                  .tx = Transaction{.uniquifier = {.block_expiry_height =
-                                                       std::numeric_limits<
-                                                           BlockHeight>::max(),
-                                                   .nonce = 1}}})
+                  .tx =
+                      Transaction{.invocation =
+                                      Invocation{.gas_limit = kDefaultMaxTxGas},
+                                  .uniquifier = {.block_expiry_height =
+                                                     std::numeric_limits<
+                                                         BlockHeight>::max(),
+                                                 .nonce = 1}}})
           .result(),
       ExecResult::ExecResultTxDeterministicError);
 
