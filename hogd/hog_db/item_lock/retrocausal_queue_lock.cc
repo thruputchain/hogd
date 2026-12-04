@@ -373,8 +373,9 @@ RetrocausalQueueLock::try_atomic_change_lock(const change_type *before,
 }
 
 int128_t
-RetrocausalQueueLock::commit_change(bool did_finalize, int128_t snapshot_cost,
-                                    change_type &change, const LockContext &ctx)
+RetrocausalQueueLock::commit_change(bool /*did_finalize*/,
+                                    int128_t snapshot_cost, change_type &change,
+                                    const LockContext &ctx)
 {
   // Per-TX demand: observations plus current-block consumes.  A destructive
   // consume uses up one inserted entry, so the same insert cannot also cover
@@ -428,7 +429,8 @@ RetrocausalQueueLock::commit_change(bool did_finalize, int128_t snapshot_cost,
   // The first commit on this lock replaces the snapshot item, so its cost
   // starts from the snapshot cost.  Later commits start from the current RCQ
   // cost, even if earlier commits only recorded observations (#4977).
-  const int128_t cost_before = did_finalize ? snapshot_cost : calculate_cost();
+  const int128_t cost_before =
+      std::exchange(has_committed_, true) ? calculate_cost() : snapshot_cost;
 
   auto &delta = change.delta_;
 
