@@ -93,6 +93,7 @@ add_executable(
   item_lock/bytestring_lock_test.cc
   item_lock/nnint128_lock_test.cc
   item_lock/replay_cache_lock_test.cc
+  item_lock/retrocausal_queue_lock_test.cc
   mock_authdb_rpc.cc
   permanent_exclusive_narrow_wai_test.cc
   recovery_tests.cc
@@ -101,6 +102,7 @@ add_executable(
   rpc_from_gateway_test.cc
   shard_ownership_test.cc
   startup_validation_test.cc
+  storage_cost_accounting_test.cc
 )
 target_link_libraries(
   hog_db_test
