@@ -708,10 +708,8 @@ TEST_F(Rv32SyscallEntryBridgeTest, InvalidSyscallUsesNoSyscallFallback)
   EXPECT_EQ(handler.get_transaction_stats()->invalid_syscall_count, 1);
 }
 
-// A syscall introduced after the minor a guest was built against does not
-// exist for that guest: the call is indistinguishable from one to a number
-// this host does not implement, in status, gas, output and stats, and the
-// same call from a guest built against the introducing minor runs it.
+// A syscall newer than the guest's minor behaves exactly like an unknown
+// number.
 TEST_F(Rv32SyscallEntryBridgeTest, SyscallNewerThanGuestMinorIsNoSyscall)
 {
   constexpr auto kSyscall = SyscallNo::kRistretto255Msm;
