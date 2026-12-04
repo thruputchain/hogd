@@ -147,6 +147,15 @@ View::run_view_transaction(StorageSnapshotCache &snapshot_cache,
   // frame that ran carries its outcome (Return / Abort / Fault) via the frame
   // output below.
   SyscallStatus<InvocationFrameStatusCode> const &frame = *res;
+  if (!frame.has_value() && gas_consumed == query.invocation.gas_limit) {
+    // Loading the contract took the whole limit, so the view ran out of gas
+    // before its frame started: report it like any other out-of-gas fault.
+    ExpectedViewResult result(TransactionViewStatus::Ok);
+    result.result().output =
+        InvocationFrameOutput(InvocationFrameStatusCode::Fault);
+    result.result().gas_consumed = gas_consumed;
+    co_return result;
+  }
   if (!frame.has_value()) {
     info("view transaction failed with SyscallErrorCode::{}",
          frame.error().code());

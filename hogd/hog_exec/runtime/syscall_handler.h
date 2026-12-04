@@ -337,7 +337,9 @@ public:
   // before the child starts. The child then gets [gas_limit] or what is left,
   // the lesser. Loads that take all of [gas_available] leave nothing to run
   // the child with: it never starts, and the invoke reports [gas_available]
-  // spent and rejected, which in a syscall runs the caller out of gas. The
+  // spent and rejected, which in a syscall runs the caller out of gas. Every
+  // other rejection spends less than [gas_available], so a caller with no
+  // frame of its own (a view) tells this out-of-gas case apart by the gas. The
   // returned gas is the loads' plus the child's, whether or not a child ran.
   //
   // The result layers the two failure channels:

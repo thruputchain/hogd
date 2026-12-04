@@ -221,7 +221,9 @@ TEST_F(ViewTest, ViewGasExhaustion)
   EXPECT_EQ(result.status(), TransactionViewStatus::Ok);
   EXPECT_EQ(result.result().output.status_code(),
             InvocationFrameStatusCode::Fault);
-  // An out-of-gas fault charges the whole limit.
+  // A limit of 1 cannot even pay to load the contract, which reports as the
+  // same out-of-gas fault as running out in the frame. Either charges the
+  // whole limit.
   EXPECT_EQ(result.result().gas_consumed, 1U);
 }
 

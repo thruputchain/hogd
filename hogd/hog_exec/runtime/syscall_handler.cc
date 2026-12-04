@@ -933,7 +933,8 @@ SystemCallHandler::invoke(ContractAddress const &address,
 
   // The loads are paid for first. If they take everything the caller has, no
   // child can start: report it all spent, which runs a syscall's caller out of
-  // gas and fails a root invocation, and is deterministic either way.
+  // gas, fails a root invocation and faults a view, deterministically. No
+  // other rejection spends all of gas_available, which is how a view tells.
   if (load_gas >= gas_available) {
     co_return invoke_result_t{
         SyscallError{SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput},
