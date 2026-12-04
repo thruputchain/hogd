@@ -10,8 +10,8 @@ namespace hogd {
 struct ContractCacheEntry;
 
 // A deployed contract: its on-ledger hash metadata plus a borrowed pointer to
-// the cached contract entry (code + translation). `entry` is null for
-// transaction-local deployments, which are not in the snapshot cache.
+// the cached contract entry (code + translation). `entry` is null for code the
+// transaction attached, which is not in the snapshot cache.
 struct DeployedContract {
   DeployedContractHash hash;
   const ContractCacheEntry *entry = nullptr;

@@ -182,10 +182,14 @@ syscall_Invoke_inner(SystemCallHandler &syscall_handler,
                 input_calldata.size());
   }
 
-  auto [invoke_res, gas_amount] = co_await syscall_handler.invoke(
-      input_address, input_inputs.entrypoint_id,
-      std::min<GasAmount>(input_inputs.gas_limit, remaining_gas.get()),
-      std::move(calldata), input_inputs.flags, std::move(*owned_auth_tokens));
+  // The child's limit is the one asked for, capped by what the caller has
+  // left once invoke() has paid for loading what the child runs.
+  auto [invoke_res, gas_amount] =
+      co_await syscall_handler.invoke(input_address, input_inputs.entrypoint_id,
+                                      input_inputs.gas_limit,
+                                      remaining_gas.get(), std::move(calldata),
+                                      input_inputs.flags,
+                                      std::move(*owned_auth_tokens));
 
   // A SystemError ends execution of the whole block.
   if (!invoke_res.has_value()) {

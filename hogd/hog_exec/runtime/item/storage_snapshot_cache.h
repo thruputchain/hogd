@@ -14,7 +14,6 @@
 #include "hogd/container/synchronized_map.h"
 #include "hogd/crypto/crypto.h"
 #include "hogd/hog_exec/common/status.h"
-#include "hogd/hog_exec/runtime/item/deployed_contract.h"
 #include "hogd/hog_exec/runtime/item/frame_item_key.h"
 #include "hogd/hog_exec/runtime/item/snapshot_storage_item.h"
 #include "hogd/hog_exec/runtime/prepared_contract.h"
@@ -77,8 +76,13 @@ public:
   // negative lookup.
   [[nodiscard]] x23::MaybeAsync<SystemStatus<const ContractCacheEntry *>>
   try_get_contract_entry(SHA256Hash const &hash);
-  [[nodiscard]] x23::MaybeAsync<SystemStatus<const DeployedContract *>>
-  try_get_deployed_contract(ContractAddress const &addr);
+  // The deployment at `addr`: the hash, size and type of the code deployed
+  // there, or nullptr (wrapped) if nothing is. Loads no code: a caller that
+  // needs it takes the hash to try_get_contract_entry(). Many addresses run
+  // the same code, and some callers (GetContractHash, DeployContract's
+  // already-deployed check) need only the hash.
+  [[nodiscard]] x23::MaybeAsync<SystemStatus<const DeployedContractHash *>>
+  try_get_deployment(ContractAddress const &addr);
   // The snapshot item under `key`, probed with the hash the key already
   // carries. The syscall path hands over the FrameItemKey it built for its
   // frame probe, so a first touch lays out and hashes the key once for the
@@ -164,8 +168,8 @@ private:
   // read.
   [[nodiscard]] x23::Async<SystemStatus<const ContractCacheEntry *>>
   load_contract_entry(SHA256Hash hash);
-  [[nodiscard]] x23::Async<SystemStatus<const DeployedContract *>>
-  load_deployed_contract(ContractAddress addr);
+  [[nodiscard]] x23::Async<SystemStatus<const DeployedContractHash *>>
+  load_deployment(ContractAddress addr);
   [[nodiscard]] x23::Async<SystemStatus<const SnapshotStorageItem *>>
   load_snapshot_item(FrameItemKey key);
 
@@ -178,11 +182,12 @@ private:
                   std::shared_mutex>
       contract_cache_;
   // Neither does the deployment cache
-  SynchronizedMap<ContractAddress, std::optional<DeployedContract>,
-                  SipHash24Hasher, std::equal_to<>,
-                  std::allocator<std::pair<const ContractAddress,
-                                           std::optional<DeployedContract>>>,
-                  std::shared_mutex>
+  SynchronizedMap<
+      ContractAddress, std::optional<DeployedContractHash>, SipHash24Hasher,
+      std::equal_to<>,
+      std::allocator<std::pair<const ContractAddress,
+                               std::optional<DeployedContractHash>>>,
+      std::shared_mutex>
       deployment_cache_;
 
   // Keyed by the frame key rather than the XDR AddressAndKey: the hasher

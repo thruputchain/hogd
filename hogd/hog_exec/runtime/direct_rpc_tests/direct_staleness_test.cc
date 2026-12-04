@@ -438,7 +438,7 @@ TEST_F(DirectStalenessTest, FreshViewingSnapshotSeesNewlyDeployedContract)
   EXPECT_EQ(warm.value(), nullptr);
 
   // Warm negative deployment lookup.
-  auto warm_deploy = cache1.try_get_deployed_contract(contract_addr)();
+  auto warm_deploy = cache1.try_get_deployment(contract_addr)();
   ASSERT_TRUE(warm_deploy.has_value());
   EXPECT_EQ(warm_deploy.value(), nullptr);
 
@@ -454,7 +454,7 @@ TEST_F(DirectStalenessTest, FreshViewingSnapshotSeesNewlyDeployedContract)
   ASSERT_TRUE(stale_contract.has_value());
   EXPECT_EQ(stale_contract.value(), nullptr);
 
-  auto stale_deploy = cache1.try_get_deployed_contract(contract_addr)();
+  auto stale_deploy = cache1.try_get_deployment(contract_addr)();
   ASSERT_TRUE(stale_deploy.has_value());
   EXPECT_EQ(stale_deploy.value(), nullptr);
 
@@ -464,7 +464,7 @@ TEST_F(DirectStalenessTest, FreshViewingSnapshotSeesNewlyDeployedContract)
   StorageSnapshotCache cache2(snap2->viewing_block_id,
                               get_block_execution_context(), get_db_proxy());
 
-  auto fresh_deploy = cache2.try_get_deployed_contract(contract_addr)();
+  auto fresh_deploy = cache2.try_get_deployment(contract_addr)();
   ASSERT_TRUE(fresh_deploy.has_value());
   EXPECT_NE(fresh_deploy.value(), nullptr);
 
@@ -473,13 +473,10 @@ TEST_F(DirectStalenessTest, FreshViewingSnapshotSeesNewlyDeployedContract)
   ASSERT_TRUE(fresh_contract.has_value());
   EXPECT_NE(fresh_contract.value(), nullptr);
 
-  // The deployment entry back-points at the same cached contract entry the
-  // direct hash lookup returns, and a native contract has no translation.
-  auto fresh_deploy_ptr = cache2.try_get_deployed_contract(contract_addr)();
-  ASSERT_TRUE(fresh_deploy_ptr.has_value());
-  ASSERT_NE(fresh_deploy_ptr.value(), nullptr);
-  EXPECT_EQ(fresh_deploy_ptr.value()->entry, fresh_contract.value());
-  EXPECT_FALSE(fresh_deploy_ptr.value()->entry->prepared.rv32.has_value());
+  // The deployment names the contract the hash lookup found, and a native
+  // contract has no translation.
+  EXPECT_EQ(fresh_deploy.value()->hash, deployed_hash);
+  EXPECT_FALSE(fresh_contract.value()->prepared.rv32.has_value());
 
   EXPECT_TRUE(get_db_proxy()
                   .close_viewing_snapshot(snap2->viewing_block_id)()

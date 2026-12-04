@@ -99,7 +99,8 @@ constexpr static uint64_t kVerifySignatureMlDsa65BlockCost = 160;
 // limits; reachability of these occupancies is not established.
 constexpr static uint64_t kStorageAccessCost = 150;
 
-// One read from hog_db, charged wherever an item view loads.
+// One read from hog_db, charged wherever an item view loads, and for each
+// contract deployment and contract code a transaction looks up.
 //
 // A load is the transaction's first touch of that key: the view is created
 // from the frame walk and populated once, and every later touch in the same
@@ -109,6 +110,13 @@ constexpr static uint64_t kStorageAccessCost = 150;
 // does NOT, since that turns on which transactions the validator scheduled
 // first, so the charge is the worst case: every load pays as though it went to
 // the database.
+//
+// The same holds for contracts: an Invoke, the root invocation's included,
+// loads the address's deployment and then the code it names, two reads, as
+// DeployContract loads the code it is given and the deployment at the address
+// it computes; GetContractHash loads the deployment alone. Each pays once per
+// transaction. Code the transaction attached is in hand and loads nothing.
+// What a large contract costs to move and translate is not priced here.
 //
 // 55.2 us measured on hog10, +/- 5.4. This is the dear end of that rather than
 // the mean, because the spread is ~10% where a warm row's is 0.2% -- a wall

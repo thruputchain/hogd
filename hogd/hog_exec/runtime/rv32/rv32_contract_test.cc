@@ -98,23 +98,22 @@ TEST_F(Rv32FibonacciTest, FibonacciCalls)
   ASSERT_EQ(commit_res, ExecResult::ExecResultOK);
 }
 
-// The deployment back-pointer exposes the eagerly-built rv32 translation,
-// so the engine reaches a ready-to-instantiate image with no extra lookup.
-TEST_F(Rv32FibonacciTest, DeploymentBackPointerCarriesEagerTranslation)
+// A deployment lookup reads the deployment alone. Loading the code it names
+// builds the rv32 translation, so the engine reaches a ready-to-instantiate
+// image with no further work.
+TEST_F(Rv32FibonacciTest, CodeLookupCarriesEagerTranslation)
 {
   auto contract_addr = deploy_rv32("fibonacci.rv32a", 0);
 
   auto cache = get_storage_snapshot_cache();
-  auto deployed = cache->try_get_deployed_contract(contract_addr)();
+  auto deployed = cache->try_get_deployment(contract_addr)();
   ASSERT_TRUE(deployed.has_value());
   ASSERT_NE(deployed.value(), nullptr);
-  ASSERT_NE(deployed.value()->entry, nullptr);
-  EXPECT_EQ(deployed.value()->hash.contract_type, ContractType::kRv32);
-  EXPECT_TRUE(deployed.value()->entry->prepared.rv32.has_value());
-  // Back-pointer aliases the contract-cache entry the hash lookup returns.
-  auto by_hash = cache->try_get_contract_entry(deployed.value()->hash.hash)();
-  ASSERT_TRUE(by_hash.has_value());
-  EXPECT_EQ(deployed.value()->entry, by_hash.value());
+  EXPECT_EQ(deployed.value()->contract_type, ContractType::kRv32);
+  auto entry = cache->try_get_contract_entry(deployed.value()->hash)();
+  ASSERT_TRUE(entry.has_value());
+  ASSERT_NE(entry.value(), nullptr);
+  EXPECT_TRUE(entry.value()->prepared.rv32.has_value());
 }
 
 // Verifies the actual returned value: fibonacci(10) == 55, decoded from the
@@ -654,12 +653,15 @@ TEST_F(Rv32ProductionMappingTest, UntranslatableDeployedBlobFailsUnrecoverable)
   write_deployment(addr, contract);
 
   // Every stored contract passed attachment verification, so one that no
-  // longer translates is a node fault: the lookup itself fails rather than
-  // reading as a present deployment.
-  auto deployed =
-      get_storage_snapshot_cache()->try_get_deployed_contract(addr)();
-  ASSERT_FALSE(deployed.has_value());
-  EXPECT_EQ(deployed.error().code(), SystemErrorCode::Unrecoverable);
+  // longer translates is a node fault: loading its code fails rather than
+  // reading as present. The deployment, which names the code, still reads.
+  auto cache = get_storage_snapshot_cache();
+  auto deployed = cache->try_get_deployment(addr)();
+  ASSERT_TRUE(deployed.has_value());
+  ASSERT_NE(deployed.value(), nullptr);
+  auto entry = cache->try_get_contract_entry(deployed.value()->hash)();
+  ASSERT_FALSE(entry.has_value());
+  EXPECT_EQ(entry.error().code(), SystemErrorCode::Unrecoverable);
 
   auto result = invoke_deployed(addr, 10'000);
   ASSERT_FALSE(result.is_root_success());

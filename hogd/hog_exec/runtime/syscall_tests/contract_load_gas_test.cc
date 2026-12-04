@@ -18,10 +18,12 @@
 #include "hogd/hog_exec/common/status.h"
 #include "hogd/hog_exec/components/contract_trait.h"
 #include "hogd/hog_exec/runtime/gas_cost_table.h"
+#include "hogd/hog_exec/runtime/multiplexed_context.h"
 #include "hogd/hog_exec/runtime/native_contract_test_framework.h"
 #include "hogd/hog_exec/runtime/native_runtime.h"
 #include "hogd/hog_exec/runtime/native_syscall_context.h"
 #include "hogd/hog_exec/runtime/runtime.h"
+#include "hogd/hog_exec/runtime/rv32/rv32_contract.h"
 #include "hogd/hog_exec/runtime/syscall_handler.h"
 #include "invoke_args.hh"
 #include "invoke_flag.hh"
@@ -87,10 +89,10 @@ protected:
 
   static Methods with_noop(Methods methods)
   {
-    methods.emplace(kNoop,
-                    [](NativeSyscallContext &) -> x23::Async<InvokeStatus<void>> {
-                      co_return InvokeStatus<void>{};
-                    });
+    methods.emplace(
+        kNoop, [](NativeSyscallContext &) -> x23::Async<InvokeStatus<void>> {
+          co_return InvokeStatus<void>{};
+        });
     return methods;
   }
 
@@ -105,7 +107,14 @@ protected:
                                     with_noop(std::move(a_methods))));
     contracts.emplace(kNativeB, std::make_unique<NativeContract>(
                                     with_noop(std::move(b_methods))));
-    NativeContext context(std::move(contracts));
+    NativeContext native(std::move(contracts));
+    // RV32 too, to verify an attached RV32 contract.
+    MultiplexedContext context(
+        std::unordered_map<ContractType,
+                           std::pair<RuntimeContext const *, bool>>{
+            {ContractType::kNative, {&native, false}},
+            {ContractType::kRv32, {new Rv32Context(), true}},
+        });
     Transaction tx{.invocation =
                        Invocation{.invoked_address = kCaller,
                                   .entrypoint = entrypoint_from_method_id(0),
@@ -165,15 +174,17 @@ protected:
   {
     const GasAmount before = ctx.total_gas_consumed();
     ContractAddress out{};
-    auto status = co_await ctx.syscall<SyscallNo::kDeployContract>(
-        SHA256Hash{nonce}, rv32_hash_, out);
+    auto status =
+        co_await ctx.syscall<SyscallNo::kDeployContract>(SHA256Hash{nonce},
+                                                         rv32_hash_, out);
     co_return charge(status, before, ctx);
   }
 
   ContractAddress deployed_address(uint8_t nonce) const
   {
-    return SystemCallHandler::static_get_deploy_address(
-        kCaller, SHA256Hash{nonce}, rv32_hash_);
+    return SystemCallHandler::static_get_deploy_address(kCaller,
+                                                        SHA256Hash{nonce},
+                                                        rv32_hash_);
   }
 
   std::shared_ptr<const Contract> code_a_ = make_native_contract(kNativeA);
@@ -193,7 +204,8 @@ TEST_F(ContractLoadGasTest, GetContractHashPaysOneLoadPerAddress)
     // Code B is not loaded: kOtherB pays for its deployment alone.
     EXPECT_EQ(co_await get_contract_hash(ctx, &kOtherB),
               Charge(kOk, kBase + kLoad));
-    constexpr auto kMiss = SyscallErrorCode::kSyscallErrorCodeStorageKeyNotExist;
+    constexpr auto kMiss =
+        SyscallErrorCode::kSyscallErrorCodeStorageKeyNotExist;
     EXPECT_EQ(co_await get_contract_hash(ctx, &kEmpty),
               Charge(kMiss, kBase + kLoad));
     EXPECT_EQ(co_await get_contract_hash(ctx, &kEmpty), Charge(kMiss, kBase));
@@ -317,11 +329,10 @@ TEST_F(ContractLoadGasTest, CallerThatCannotPayForTheLoadsRunsOutOfGas)
 {
   bool child_ran = false;
   Methods b;
-  b.emplace(2,
-            [&](NativeSyscallContext &) -> x23::Async<InvokeStatus<void>> {
-              child_ran = true;
-              co_return InvokeStatus<void>{};
-            });
+  b.emplace(2, [&](NativeSyscallContext &) -> x23::Async<InvokeStatus<void>> {
+    child_ran = true;
+    co_return InvokeStatus<void>{};
+  });
   Methods a;
   a.emplace(0, [](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
     auto status = co_await invoke_status(ctx, kB, 2,
@@ -371,10 +382,11 @@ TEST_F(ContractLoadGasTest, LoadsOfARolledBackFrameAreNotChargedAgain)
 // The root invocation pays for the deployment and code it runs, as any Invoke.
 TEST_F(ContractLoadGasTest, RootInvocationPaysForItsLoads)
 {
-  InvokeResult result = run({{0, [](NativeSyscallContext &)
-                                     -> x23::Async<InvokeStatus<void>> {
-                                co_return InvokeStatus<void>{};
-                              }}});
+  Methods a;
+  a.emplace(0, [](NativeSyscallContext &) -> x23::Async<InvokeStatus<void>> {
+    co_return InvokeStatus<void>{};
+  });
+  InvokeResult result = run(std::move(a));
   EXPECT_TRUE(result.is_root_success());
   EXPECT_EQ(result.gas_consumed_, 2 * kLoad);
 }
@@ -400,16 +412,16 @@ TEST_F(ContractLoadGasTest, RootThatCannotPayForItsLoadsDoesNotRun)
 TEST_F(ContractLoadGasTest, DeployContractPaysForCodeAndAddress)
 {
   Methods a;
-  a.emplace(0,
-            [this](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
-              EXPECT_EQ(co_await deploy(ctx, 1), Charge(kOk, kBase + 2 * kLoad));
-              EXPECT_EQ(co_await deploy(ctx, 2), Charge(kOk, kBase + kLoad));
-              // Checking the address loaded its deployment.
-              const ContractAddress deployed = deployed_address(1);
-              EXPECT_EQ(co_await get_contract_hash(ctx, &deployed),
-                        Charge(kOk, kBase));
-              co_return InvokeStatus<void>{};
-            });
+  a.emplace(
+      0, [this](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
+        EXPECT_EQ(co_await deploy(ctx, 1), Charge(kOk, kBase + 2 * kLoad));
+        EXPECT_EQ(co_await deploy(ctx, 2), Charge(kOk, kBase + kLoad));
+        // Checking the address loaded its deployment.
+        const ContractAddress deployed = deployed_address(1);
+        EXPECT_EQ(co_await get_contract_hash(ctx, &deployed),
+                  Charge(kOk, kBase));
+        co_return InvokeStatus<void>{};
+      });
   EXPECT_TRUE(run(std::move(a)).is_root_success());
 }
 
@@ -417,15 +429,15 @@ TEST_F(ContractLoadGasTest, DeployingAnAttachedContractPaysOnlyForTheAddress)
 {
   Methods a;
   a.emplace(0,
-            [this](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
+            [this](
+                NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
               EXPECT_EQ(co_await deploy(ctx, 1), Charge(kOk, kBase + kLoad));
               co_return InvokeStatus<void>{};
             });
   x23::Vec<Contract> attachments;
   attachments.push_back(*rv32_);
-  EXPECT_TRUE(
-      run(std::move(a), {}, kDefaultMaxTxGas, std::move(attachments))
-          .is_root_success());
+  EXPECT_TRUE(run(std::move(a), {}, kDefaultMaxTxGas, std::move(attachments))
+                  .is_root_success());
 }
 
 } // namespace hogd

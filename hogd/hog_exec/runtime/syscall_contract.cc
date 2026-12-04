@@ -50,10 +50,12 @@ syscall_DeployContract_inner(SystemCallHandler &syscall_handler,
     co_return SyscallInnerResult{status.error().to_host_fn_error(),
                                  WrappedGasAmount{0}};
   }
-  auto &deploy_status = *status;
+  // The loads are charged whether or not the deploy succeeds: each has gone
+  // to the database by the time it can tell.
+  auto const &[deploy_status, load_gas] = *status;
   if (!deploy_status) {
     co_return SyscallInnerResult{deploy_status.error().code(),
-                                 WrappedGasAmount{0}};
+                                 WrappedGasAmount{load_gas}};
   }
   output_deployed_address = *deploy_status;
 
@@ -65,7 +67,7 @@ syscall_DeployContract_inner(SystemCallHandler &syscall_handler,
   }
 
   co_return SyscallInnerResult{SyscallErrorCode::kSyscallErrorCodeNone,
-                               WrappedGasAmount{0}};
+                               WrappedGasAmount{load_gas}};
 }
 
 MaybeAsyncSyscallInnerResult
@@ -79,10 +81,11 @@ syscall_GetContractHash_inner(SystemCallHandler &syscall_handler,
     co_return SyscallInnerResult{status.error().to_host_fn_error(),
                                  WrappedGasAmount{0}};
   }
-  auto &hash_status = *status;
+  // A miss pays for its load too.
+  auto const &[hash_status, load_gas] = *status;
   if (!hash_status) {
     co_return SyscallInnerResult{hash_status.error().code(),
-                                 WrappedGasAmount{0}};
+                                 WrappedGasAmount{load_gas}};
   }
   output_contract_hash = *hash_status;
 
@@ -93,7 +96,7 @@ syscall_GetContractHash_inner(SystemCallHandler &syscall_handler,
         SyscallGetContractHashOutputs{.contract_hash = output_contract_hash});
   }
   co_return SyscallInnerResult{SyscallErrorCode::kSyscallErrorCodeNone,
-                               WrappedGasAmount{0}};
+                               WrappedGasAmount{load_gas}};
 }
 
 } // namespace hogd
