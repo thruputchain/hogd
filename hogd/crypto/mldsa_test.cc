@@ -23,6 +23,7 @@
 #include "hogd/crypto/mldsa.h"
 #include "hogd/crypto/mldsa_portable.h"
 #include "hogd/crypto/mldsa_signer.h"
+#include "types.hh"
 
 namespace hogd {
 
