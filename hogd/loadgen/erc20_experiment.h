@@ -42,12 +42,12 @@ private:
   // ~2.4x what the former wasm build did (measured ~29k for a transfer vs
   // ~12k on wasm).
   //
-  // The envelope is dominated by database loads, each priced at kDBRPCCost: a
-  // transfer measures 284,149, of which three cold storage keys are ~112k and
-  // the deployment and code of the wallet and the token another 149,200. Sized
-  // with room above the mint path (284,416) rather than trimmed to it. The
-  // ML-DSA-65 wallet's transfer measures 320,876 (mint 321,143): its signature
-  // check costs about 37k more.
+  // The envelope is dominated by storage now that kDBRPCCost prices the load
+  // from the database: a transfer measures 284,149, of which three cold keys
+  // are ~112k and loading the wallet and token contracts 149,200. Sized with
+  // room for the mint path's extra touch rather than trimmed to the
+  // measurement. The ML-DSA-65 wallet's transfer measures 320,876: its
+  // signature check costs about 37k more.
   static GasAmount work_gas_limit() { return GasAmount{400'000}; }
 
   void initialize_wallets(SHA256Hash const &wallet_contract_hash);

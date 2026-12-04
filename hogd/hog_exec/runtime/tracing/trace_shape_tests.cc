@@ -260,9 +260,7 @@ public:
 protected:
   Rv32Context runtime_context_;
 
-  // The root's frame is left 100'000 once its contract is loaded.
   constexpr static GasAmount kGasLimit = kContractLoadGas + 100'000;
-  // A caller that cross-calls another contract also pays to load it.
   constexpr static GasAmount kCallerGasLimit = kGasLimit + kContractLoadGas;
 
   template<typename Trait>
@@ -533,8 +531,6 @@ TEST_F(TraceShapeTest, CrossCallFibonacciTraceIsExact)
   const Calldata &inner_calldata = inner.calldata;
 
   SyscallTraceVec expected;
-  // Up to the cross-call the frame holds kContractLoadGas more than its own
-  // work needs; the invoke spends it loading the fibonacci contract.
   expected.push_back(
       get_calldata_entry(kContractLoadGas + 99'904, tx.tx.invocation.calldata));
   {
@@ -576,8 +572,7 @@ TEST_F(TraceShapeTest, CrossCallFibonacciTraceIsExact)
     child.status.return_buffer().append_range(inner_calldata);
     body.invoke().outputs =
         SyscallInvokeOutputs{.child_trace = std::move(child)};
-    // The kInvoke entry's gas delta is loading the child plus the child
-    // frame's total consumption.
+    // The kInvoke entry's gas delta is the child frame's total consumption.
     expected.push_back(make_entry(kContractLoadGas + 61'129, 60'432,
                                   std::move(body), ok_status()));
   }
@@ -636,8 +631,6 @@ TEST_F(TraceShapeTest, CrossCallOutOfGasChildTraceIsExact)
   const Calldata &inner_calldata = inner.calldata;
 
   SyscallTraceVec expected;
-  // Up to the cross-call the frame holds kContractLoadGas more than its own
-  // work needs; the invoke spends it loading the fibonacci contract.
   expected.push_back(
       get_calldata_entry(kContractLoadGas + 99'872, tx.tx.invocation.calldata));
   {
@@ -677,8 +670,7 @@ TEST_F(TraceShapeTest, CrossCallOutOfGasChildTraceIsExact)
     child.status = InvocationFrameOutput(InvocationFrameStatusCode::Fault);
     body.invoke().outputs =
         SyscallInvokeOutputs{.child_trace = std::move(child)};
-    // Loading the child, then the out-of-gas child consumes its entire
-    // 1000-gas limit.
+    // The out-of-gas child consumes its entire 1000-gas limit.
     expected.push_back(make_entry(kContractLoadGas + 61'101, 60'041,
                                   std::move(body), ok_status()));
   }

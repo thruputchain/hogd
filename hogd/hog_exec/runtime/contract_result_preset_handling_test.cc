@@ -120,8 +120,6 @@ public:
   {}
 
 protected:
-  // The caller and the contract it calls each load their deployment and code,
-  // then 10'000 for the calls themselves.
   constexpr static GasAmount kGasLimit = (2 * kContractLoadGas) + 10'000;
 
   void SetUp() override { initialize(); }

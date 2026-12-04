@@ -88,7 +88,6 @@ public:
 protected:
   Rv32Context runtime_context_;
 
-  // The root's frame is left 100'000 once its contract is loaded.
   constexpr static GasAmount kGasLimit = kContractLoadGas + 100'000;
 
   ContractAddress deploy_misc_contract()

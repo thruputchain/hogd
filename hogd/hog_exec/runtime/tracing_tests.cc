@@ -57,8 +57,6 @@ public:
 protected:
   std::unique_ptr<RuntimeContext> runtime_context_;
 
-  // A root invocation's limit, of which its frame is left kFrameGas once its
-  // contract is loaded.
   constexpr static GasAmount kFrameGas = 10'000;
   constexpr static GasAmount kGasLimit = kContractLoadGas + kFrameGas;
 
@@ -93,7 +91,6 @@ TEST_F(TracingTest, Sha256Repeated)
 
   auto const *trace = handler.get_trace();
 
-  // The trace records the frame's limit: what loading the contract left.
   ASSERT_EQ(trace->invocation.gas_limit, kFrameGas);
   // +3: get_calldata_len, get_calldata, and return. The SDK reads the calldata
   // length before fetching the calldata itself, so the prologue is two
@@ -218,7 +215,7 @@ TEST_F(TracingTest, FibonacciNestedInvocation)
             SyscallNo::kReturn);
 
   // This contract delegates its full remaining budget, after the parent
-  // reserves the invoke crossing charge and pays to load the child.
+  // reserves the invoke crossing charge.
   ASSERT_EQ(child_trace.invocation.gas_limit,
             invoke_syscall->gas_remaining_at_start - kSyscallBaseCost -
                 kContractLoadGas);

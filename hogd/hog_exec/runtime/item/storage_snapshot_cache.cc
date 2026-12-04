@@ -109,7 +109,7 @@ StorageSnapshotCache::load_contract_entry(SHA256Hash hash)
 }
 
 x23::MaybeAsync<SystemStatus<const DeployedContractHash *>>
-StorageSnapshotCache::try_get_deployment(ContractAddress const &addr)
+StorageSnapshotCache::try_get_deployed_contract(ContractAddress const &addr)
 {
   {
     // Use shared lock for read-only cache lookup
@@ -119,11 +119,11 @@ StorageSnapshotCache::try_get_deployment(ContractAddress const &addr)
           obj->has_value() ? &**obj : nullptr};
     }
   }
-  return load_deployment(addr);
+  return load_deployed_contract(addr);
 }
 
 x23::Async<SystemStatus<const DeployedContractHash *>>
-StorageSnapshotCache::load_deployment(ContractAddress addr)
+StorageSnapshotCache::load_deployed_contract(ContractAddress addr)
 {
   auto db_res = co_await db_proxy_.get_deployment(block_id_, addr);
   if (!db_res) {

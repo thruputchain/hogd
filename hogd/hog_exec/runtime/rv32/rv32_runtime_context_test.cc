@@ -776,8 +776,6 @@ make_non_mock_contract_xdr()
   return contract;
 }
 
-// A root transaction whose frame is left [frame_gas] once the contract's
-// deployment and code are loaded.
 Transaction
 make_root_transaction(GasAmount frame_gas, Runtime::MethodID method_id = 0,
                       Calldata calldata = Calldata{}, uint64_t nonce = 1)
@@ -1160,8 +1158,7 @@ TEST_F(Rv32RuntimeContextTest, Sha256ThenReturnTraceIsExact)
   ASSERT_EQ(handler.get_trace()->system_calls, expected)
       << x23::show(handler.get_trace()->system_calls);
   // return_gas is where the Return syscall starts; the frame ends one
-  // crossing below that, which is what the Return itself costs. The loads
-  // were paid before the frame started.
+  // crossing below that, which is what the Return itself costs.
   EXPECT_EQ(result.gas_consumed_,
             kContractLoadGas + kParityGas - (return_gas - kSyscallBaseCost));
 
@@ -1209,8 +1206,7 @@ TEST_F(Rv32RuntimeContextTest, CompiledSha256ReturnTraceIsExact)
   ASSERT_EQ(handler.get_trace()->system_calls, expected)
       << x23::show(handler.get_trace()->system_calls);
   // return_gas is where the Return syscall starts; the frame ends one
-  // crossing below that, which is what the Return itself costs. The loads
-  // were paid before the frame started.
+  // crossing below that, which is what the Return itself costs.
   EXPECT_EQ(result.gas_consumed_,
             kContractLoadGas + kParityGas - (return_gas - kSyscallBaseCost));
 
@@ -1259,8 +1255,7 @@ TEST_F(Rv32RuntimeContextTest, CompiledMultiMethodDispatchTraceIsExact)
   ASSERT_EQ(handler.get_trace()->system_calls, expected)
       << x23::show(handler.get_trace()->system_calls);
   // return_gas is where the Return syscall starts; the frame ends one
-  // crossing below that, which is what the Return itself costs. The loads
-  // were paid before the frame started.
+  // crossing below that, which is what the Return itself costs.
   EXPECT_EQ(result.gas_consumed_,
             kContractLoadGas + kParityGas - (return_gas - kSyscallBaseCost));
 
@@ -1399,8 +1394,7 @@ TEST_F(Rv32RuntimeContextTest, RootInvokeReturnsBufferThroughSystemCallHandler)
   auto result = handler.root_invoke()();
 
   ASSERT_TRUE(result.is_root_success());
-  // Loading the contract, then three argument loads (a0..a2) plus the ecall
-  // instruction.
+  // Three argument loads (a0..a2) plus the ecall instruction.
   EXPECT_EQ(result.gas_consumed_, kContractLoadGas +
                                       (4U * rv32::kBaseInstructionGas) +
                                       kSyscallBaseCost);

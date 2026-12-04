@@ -10,13 +10,10 @@
 #include "hogd/base/types.h"
 #include "hogd/hog_exec/precompiles/context.h"
 #include "hogd/hog_exec/runtime/contract_trait_client.h"
-#include "hogd/hog_exec/runtime/gas_cost_table.h"
 #include "hogd/hog_exec/runtime/native_contract_test_framework.h"
 #include "hogd/hog_exec/runtime/runtime.h"
 #include "rpc_types.hh"
-#include "syscall.hh"
 #include "transaction.hh"
-#include "transaction_trace.hh"
 #include "types.hh"
 
 namespace hogd {
@@ -141,43 +138,19 @@ TEST_F(CrossCallTests, LowOverallGasPropagates)
 {
   initialize_fibonacci_caller();
 
-  // Enough to load both contracts and for the caller to reach its cross-call
-  // (under 40'000, mostly the cold read of the fibonacci address), leaving
-  // the child a few thousand of the UINT64_MAX it asks for: too little for
-  // fibonacci(20).
-  constexpr GasAmount kGasLimit = (2 * kContractLoadGas) + 40'000 + 1000;
   {
     auto handler = make_new_system_call_handler(
         SignedTransaction{
             .tx = Transaction{.invocation =
                                   fibonacci_caller_client_
                                       .make_invocation<u8"call_fibonacci">(
-                                          kGasLimit, uint32_t{20}, UINT64_MAX),
+                                          kContractLoadGas + 1000, uint32_t{20},
+                                          UINT64_MAX),
                               .uniquifier = make_new_uniquifier()}},
         *runtime_context_);
-    handler.enable_tracing();
     auto res = handler.root_invoke()();
     ASSERT_FALSE(res.is_root_success());
-    ASSERT_EQ(res.gas_consumed_, kGasLimit);
-
-    // The child ran on what the caller had left, not the UINT64_MAX it asked
-    // for, and ran out.
-    auto const *trace = handler.get_trace();
-    ASSERT_NE(trace, nullptr);
-    SyscallTrace const *invoke = nullptr;
-    for (auto const &sc : trace->system_calls) {
-      if (sc.body.syscall_number() == SyscallNo::kInvoke) {
-        invoke = &sc;
-      }
-    }
-    ASSERT_NE(invoke, nullptr);
-    ASSERT_NE(invoke->body.invoke().outputs, nullptr);
-    ASSERT_NE(invoke->body.invoke().outputs->child_trace, nullptr);
-    auto const &child = *invoke->body.invoke().outputs->child_trace;
-    EXPECT_EQ(child.invocation.gas_limit, invoke->gas_remaining_at_start -
-                                              kSyscallBaseCost -
-                                              kContractLoadGas);
-    EXPECT_EQ(child.status.status_code(), InvocationFrameStatusCode::Fault);
+    ASSERT_EQ(res.gas_consumed_, kContractLoadGas + 1000);
   }
 }
 

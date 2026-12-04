@@ -474,10 +474,7 @@ public:
   void write_deployment(ContractAddress const &addr,
                         std::shared_ptr<const Contract> const &contract);
 
-  // What a transaction pays the first time it invokes a deployed contract
-  // (e.g. one written with write_deployment()): one database load for the
-  // deployment and one for its code, kDBRPCCost each. A root invocation pays
-  // it out of its gas limit before its frame starts.
+  // A transaction's first invoke of a contract loads its deployment and code.
   static constexpr GasAmount kContractLoadGas = 2 * kDBRPCCost;
 
   static const StorageCostModel *get_default_cost_model()

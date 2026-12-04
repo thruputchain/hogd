@@ -120,9 +120,9 @@ private:
 };
 
 // One traced syscall, advancing the cursor past it. `body_cost` is what the
-// body bills: zero for a syscall the schedule does not price, and on an error
-// path only what the body paid for before failing (a lookup that finds nothing
-// has still paid for its load); otherwise only the crossing is charged.
+// body bills: zero for a syscall the schedule does not price, and zero again
+// on an error path, since a body that fails bills nothing and only the
+// crossing is charged.
 SyscallTrace
 step_entry(GasCursor &gas, GasAmount body_cost, SyscallTraceBody body,
            HostFunctionStatusXdr status)
@@ -186,9 +186,7 @@ public:
   {}
 
 protected:
-  // The root's frame is left kFrameGas once its contract is loaded.
-  constexpr static GasAmount kFrameGas = 100'000;
-  constexpr static GasAmount kGasLimit = kContractLoadGas + kFrameGas;
+  constexpr static GasAmount kGasLimit = 100'000;
   constexpr static ContractAddress kAddr = make_contract_address(0);
 
   std::unique_ptr<NativeContext>
@@ -210,13 +208,12 @@ protected:
   SignedTransaction make_tx()
   {
     return SignedTransaction{
-        .tx = Transaction{.invocation =
-                              Invocation{.invoked_address = kAddr,
-                                         .entrypoint =
-                                             entrypoint_from_method_id(0),
-                                         .gas_limit = kGasLimit,
-                                         .calldata = {}},
-                          .uniquifier = make_new_uniquifier()}};
+        .tx = Transaction{
+            .invocation = Invocation{.invoked_address = kAddr,
+                                     .entrypoint = entrypoint_from_method_id(0),
+                                     .gas_limit = kContractLoadGas + kGasLimit,
+                                     .calldata = {}},
+            .uniquifier = make_new_uniquifier()}};
   }
 };
 
@@ -254,7 +251,7 @@ TEST_F(SyscallOutputTraceTest, BlockHeightStatsAndMsgSenderTracesAreExact)
   handler.enable_tracing();
   ASSERT_TRUE(handler.root_invoke()().is_root_success());
 
-  GasCursor gas{kFrameGas};
+  GasCursor gas{kGasLimit};
   SyscallTraceVec expected;
   {
     SyscallTraceBody body(SyscallNo::kGetBlockHeight);
@@ -270,7 +267,7 @@ TEST_F(SyscallOutputTraceTest, BlockHeightStatsAndMsgSenderTracesAreExact)
     // the crossing reserved for GetTransactionStatistics itself.
     body.get_transaction_statistics().outputs =
         SyscallGetTransactionStatisticsOutputs{
-            .result = kFrameGas - (2 * kSyscallBaseCost)};
+            .result = kGasLimit - (2 * kSyscallBaseCost)};
     expected.push_back(step_entry(gas, 0, std::move(body), ok_status()));
   }
   {
@@ -331,7 +328,7 @@ TEST_F(SyscallOutputTraceTest, NnintGetTraceConditionalPresenceIsExact)
   handler.enable_tracing();
   ASSERT_TRUE(handler.root_invoke()().is_root_success());
 
-  GasCursor gas{kFrameGas};
+  GasCursor gas{kGasLimit};
   SyscallTraceVec expected;
   {
     SyscallTraceBody body(SyscallNo::kNonnegativeIntSetAdd);
@@ -408,7 +405,7 @@ TEST_F(SyscallOutputTraceTest, Sha256IncrementalFinalizeTraceIsExact)
   handler.enable_tracing();
   ASSERT_TRUE(handler.root_invoke()().is_root_success());
 
-  GasCursor gas{kFrameGas};
+  GasCursor gas{kGasLimit};
   SyscallTraceVec expected;
   {
     SyscallTraceBody body(SyscallNo::kSHA256Update);
@@ -525,7 +522,7 @@ TEST_F(SyscallOutputTraceTest, Sha256IncrementalLifecycleTraceIsExact)
   handler.enable_transaction_stats();
   ASSERT_TRUE(handler.root_invoke()().is_root_success());
 
-  GasCursor gas{kFrameGas};
+  GasCursor gas{kGasLimit};
   auto update_entry = [&gas](uint32_t index, std::span<const uint8_t> buffer,
                              bool reset, HostFunctionStatusXdr status) {
     SyscallTraceBody body(SyscallNo::kSHA256Update);
@@ -650,7 +647,7 @@ TEST_F(SyscallOutputTraceTest, Sha256CopyForkTraceIsExact)
   handler.enable_transaction_stats();
   ASSERT_TRUE(handler.root_invoke()().is_root_success());
 
-  GasCursor gas{kFrameGas};
+  GasCursor gas{kGasLimit};
   auto update_entry = [&gas](uint32_t index, std::span<const uint8_t> buffer,
                              bool reset, HostFunctionStatusXdr status) {
     SyscallTraceBody body(SyscallNo::kSHA256Update);
@@ -763,7 +760,7 @@ TEST_F(SyscallOutputTraceTest, CryptoSyscallPricesAreLockedIn)
   handler.enable_tracing();
   ASSERT_TRUE(handler.root_invoke()().is_root_success());
 
-  GasAmount gas = kFrameGas;
+  GasAmount gas = kGasLimit;
   auto charge = [&gas](GasAmount total) {
     const GasAmount start = gas;
     gas -= total;
@@ -931,7 +928,7 @@ TEST_F(SyscallOutputTraceTest, AuthClaimAndAuthTokenTracesAreExact)
   handler.enable_tracing();
   ASSERT_TRUE(handler.root_invoke()().is_root_success());
 
-  GasCursor gas{kFrameGas};
+  GasCursor gas{kGasLimit};
   SyscallTraceVec expected;
   {
     SyscallTraceBody body(SyscallNo::kGetAuthClaim);
@@ -1017,7 +1014,7 @@ TEST_F(SyscallOutputTraceTest, RcqTracesRecordFullEntryAndPeekLen)
   QueueEntry full_entry;
   full_entry.append_range(entry_bytes);
 
-  GasCursor gas{kFrameGas};
+  GasCursor gas{kGasLimit};
   SyscallTraceVec expected;
   {
     SyscallTraceBody body(SyscallNo::kRetrocausalQueueInsert);
@@ -1074,7 +1071,7 @@ TEST_F(SyscallOutputTraceTest, U256SqrtTraceIsExact)
   handler.enable_tracing();
   ASSERT_TRUE(handler.root_invoke()().is_root_success());
 
-  GasCursor gas{kFrameGas};
+  GasCursor gas{kGasLimit};
   SyscallTraceVec expected;
   {
     SyscallTraceBody body(SyscallNo::kU256Sqrt);
@@ -1145,7 +1142,7 @@ TEST_F(SyscallOutputTraceTest, U256MulDivRemTracesAreExact)
   handler.enable_tracing();
   ASSERT_TRUE(handler.root_invoke()().is_root_success());
 
-  GasCursor gas{kFrameGas};
+  GasCursor gas{kGasLimit};
   SyscallTraceVec expected;
   {
     SyscallTraceBody body(SyscallNo::kU256MulDivRem);
@@ -1216,7 +1213,7 @@ TEST_F(SyscallOutputTraceTest, U128MulDivRemTracesAreExact)
   handler.enable_tracing();
   ASSERT_TRUE(handler.root_invoke()().is_root_success());
 
-  GasCursor gas{kFrameGas};
+  GasCursor gas{kGasLimit};
   SyscallTraceVec expected;
   {
     SyscallTraceBody body(SyscallNo::kU128MulDivRem);
@@ -1313,7 +1310,7 @@ TEST_F(SyscallOutputTraceTest, DeployAddressTracesAreExact)
   handler.enable_tracing();
   ASSERT_TRUE(handler.root_invoke()().is_root_success());
 
-  GasCursor gas{kFrameGas};
+  GasCursor gas{kGasLimit};
   SyscallTraceVec expected;
   {
     SyscallTraceBody body(SyscallNo::kGetDeployAddress);
@@ -1331,8 +1328,6 @@ TEST_F(SyscallOutputTraceTest, DeployAddressTracesAreExact)
     body.deploy_contract().inputs.contract_hash = blob_hash;
     body.deploy_contract().outputs =
         SyscallDeployContractOutputs{.deployed_address = expected_addr};
-    // Loading the deployment at the computed address. The code is attached to
-    // the transaction, so it costs no load.
     expected.push_back(
         step_entry(gas, kDBRPCCost, std::move(body), ok_status()));
   }
@@ -1376,12 +1371,11 @@ TEST_F(SyscallOutputTraceTest, GetContractHashTracesAreExact)
   handler.enable_tracing();
   ASSERT_TRUE(handler.root_invoke()().is_root_success());
 
-  GasCursor gas{kFrameGas};
+  GasCursor gas{kGasLimit};
   SyscallTraceVec expected;
   {
     SyscallTraceBody body(SyscallNo::kGetContractHash);
     body.get_contract_hash().inputs.address = kEmptyAddr;
-    // Finding nothing still loaded the address's deployment.
     expected.push_back(step_entry(
         gas, kDBRPCCost, std::move(body),
         error_status(SyscallErrorCode::kSyscallErrorCodeStorageKeyNotExist)));
@@ -1390,7 +1384,6 @@ TEST_F(SyscallOutputTraceTest, GetContractHashTracesAreExact)
     SyscallTraceBody body(SyscallNo::kGetContractHash);
     body.get_contract_hash().outputs =
         SyscallGetContractHashOutputs{.contract_hash = own_hash};
-    // The root invocation already loaded its own deployment.
     expected.push_back(step_entry(gas, 0, std::move(body), ok_status()));
   }
 
@@ -1442,7 +1435,7 @@ TEST_F(SyscallOutputTraceTest, BytestringGetTraceRecordsFullValueWhenTruncated)
   handler.enable_tracing();
   ASSERT_TRUE(handler.root_invoke()().is_root_success());
 
-  GasCursor gas{kFrameGas};
+  GasCursor gas{kGasLimit};
   SyscallTraceVec expected;
   {
     SyscallTraceBody body(SyscallNo::kBytestringSet);

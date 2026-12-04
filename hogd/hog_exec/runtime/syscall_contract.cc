@@ -44,15 +44,15 @@ syscall_DeployContract_inner(SystemCallHandler &syscall_handler,
                              const SHA256Hash &input_contract_hash,
                              ContractAddress &output_deployed_address)
 {
-  auto status = co_await syscall_handler.deploy_contract(input_nonce,
-                                                         input_contract_hash);
+  GasAmount load_gas = 0;
+  auto status =
+      co_await syscall_handler.deploy_contract(input_nonce, input_contract_hash,
+                                               load_gas);
   if (!status) {
     co_return SyscallInnerResult{status.error().to_host_fn_error(),
                                  WrappedGasAmount{0}};
   }
-  // The loads are charged whether or not the deploy succeeds: each has gone
-  // to the database by the time it can tell.
-  auto const &[deploy_status, load_gas] = *status;
+  auto &deploy_status = *status;
   if (!deploy_status) {
     co_return SyscallInnerResult{deploy_status.error().code(),
                                  WrappedGasAmount{load_gas}};
@@ -75,14 +75,15 @@ syscall_GetContractHash_inner(SystemCallHandler &syscall_handler,
                               const ContractAddress *optional_input_address,
                               SHA256Hash &output_contract_hash)
 {
+  GasAmount load_gas = 0;
   auto status =
-      co_await syscall_handler.get_contract_hash(optional_input_address);
+      co_await syscall_handler.get_contract_hash(optional_input_address,
+                                                 load_gas);
   if (!status) {
     co_return SyscallInnerResult{status.error().to_host_fn_error(),
                                  WrappedGasAmount{0}};
   }
-  // A miss pays for its load too.
-  auto const &[hash_status, load_gas] = *status;
+  auto &hash_status = *status;
   if (!hash_status) {
     co_return SyscallInnerResult{hash_status.error().code(),
                                  WrappedGasAmount{load_gas}};

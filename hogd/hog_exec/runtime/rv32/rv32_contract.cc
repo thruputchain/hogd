@@ -354,8 +354,8 @@ Rv32Context::make_new_runtime(DeployedContract const &deployed_contract,
   }
   assert(syscall_handler != nullptr);
 
-  // Committed code: the cache translated the entry eagerly and never holds an
-  // rv32 entry without a translation, so this check is a guard.
+  // Snapshot deployment: the cache translated the entry eagerly and never
+  // holds an rv32 entry without a translation, so this check is a guard.
   if (deployed_contract.entry != nullptr) {
     if (!deployed_contract.entry->prepared.rv32.has_value()) [[unlikely]] {
       error("Unrecoverable: rv32 contract is not translatable: {}",
@@ -366,10 +366,10 @@ Rv32Context::make_new_runtime(DeployedContract const &deployed_contract,
         &*deployed_contract.entry->prepared.rv32, syscall_handler);
   }
 
-  // Code the transaction attached is not in the block-scoped contract cache,
-  // so there is no back-pointer. Check the code against the hash metadata,
-  // then borrow the image the handler resolves for it -- from initial
-  // validation for an attachment, from the snapshot cache for an
+  // Transaction-local deployment: the address is not in the block-scoped
+  // deployment cache, so there is no back-pointer. Check the code against the
+  // hash metadata, then borrow the image the handler resolves for it -- from
+  // initial validation for an attachment, from the snapshot cache for an
   // already-committed contract. Nothing is translated here; the runtime never
   // owns its Rv32Contract.
   auto contract =

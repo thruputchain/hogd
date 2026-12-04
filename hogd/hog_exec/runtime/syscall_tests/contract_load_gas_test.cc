@@ -32,7 +32,6 @@
 #include "transaction.hh"
 #include "types.hh"
 #include "x23/async.h"
-#include "x23/vec.h"
 
 namespace hogd {
 
@@ -98,8 +97,7 @@ protected:
   // Runs method 0 at kCaller as a transaction of its own and finishes it.
   // a_methods and b_methods are codes A's and B's, each given a no-op method 1.
   InvokeResult run(Methods a_methods, Methods b_methods = {},
-                   GasAmount gas_limit = kDefaultMaxTxGas,
-                   x23::Vec<Contract> attachments = {})
+                   GasAmount gas_limit = kDefaultMaxTxGas)
   {
     std::unordered_map<int32_t, std::unique_ptr<NativeContract>> contracts;
     contracts.emplace(kNativeA, std::make_unique<NativeContract>(
@@ -107,7 +105,7 @@ protected:
     contracts.emplace(kNativeB, std::make_unique<NativeContract>(
                                     with_noop(std::move(b_methods))));
     NativeContext native(std::move(contracts));
-    // RV32 too, to verify an attached RV32 contract.
+    // RV32 too, for the contract DeployContract deploys.
     MultiplexedContext context(
         std::unordered_map<ContractType,
                            std::pair<RuntimeContext const *, bool>>{
@@ -120,7 +118,6 @@ protected:
                                   .gas_limit = gas_limit,
                                   .calldata = {}},
                    .uniquifier = make_new_uniquifier()};
-    tx.contracts_to_deploy = std::move(attachments);
     auto handler = make_new_system_call_handler(std::move(tx), context);
     InvokeResult result = handler.root_invoke()();
     std::ignore = handler.try_commit_transaction()();
@@ -208,19 +205,6 @@ TEST_F(ContractLoadGasTest, GetContractHashPaysOneLoadPerAddress)
     EXPECT_EQ(co_await get_contract_hash(ctx, &kEmpty),
               Charge(kMiss, kBase + kLoad));
     EXPECT_EQ(co_await get_contract_hash(ctx, &kEmpty), Charge(kMiss, kBase));
-    co_return InvokeStatus<void>{};
-  });
-  EXPECT_TRUE(run(std::move(a)).is_root_success());
-}
-
-// The root invocation loaded the deployment it runs, so the frame's own address
-// is already paid for, named or omitted.
-TEST_F(ContractLoadGasTest, GetContractHashOfTheRunningAddressIsLoaded)
-{
-  Methods a;
-  a.emplace(0, [](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
-    EXPECT_EQ(co_await get_contract_hash(ctx, nullptr), Charge(kOk, kBase));
-    EXPECT_EQ(co_await get_contract_hash(ctx, &kCaller), Charge(kOk, kBase));
     co_return InvokeStatus<void>{};
   });
   EXPECT_TRUE(run(std::move(a)).is_root_success());
@@ -351,63 +335,8 @@ TEST_F(ContractLoadGasTest, CallerThatCannotPayForTheLoadsRunsOutOfGas)
   EXPECT_FALSE(child_ran);
 }
 
-// A frame that rolls back keeps nothing it wrote, but the transaction did load
-// what it loaded, and does not pay for it again.
-TEST_F(ContractLoadGasTest, LoadsOfARolledBackFrameAreNotChargedAgain)
-{
-  Methods b;
-  b.emplace(2, [](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
-    EXPECT_EQ(co_await get_contract_hash(ctx, &kOtherB),
-              Charge(kOk, kBase + kLoad));
-    ctx.handler().set_return_buffer(ReturnBuffer{}, true, {});
-    co_return InvokeStatus<void>{};
-  });
-  Methods a;
-  a.emplace(0, [](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
-    // kB's deployment and code B, then the child's kOtherB.
-    const GasAmount before = ctx.total_gas_consumed();
-    auto status = co_await invoke_status(ctx, kB, 2,
-                                         std::numeric_limits<GasAmount>::max());
-    EXPECT_TRUE(status.has_value() && *status == kOk);
-    EXPECT_EQ(ctx.total_gas_consumed() - before,
-              kBase + (2 * kLoad) + kBase + kLoad);
-    EXPECT_EQ(co_await get_contract_hash(ctx, &kOtherB), Charge(kOk, kBase));
-    EXPECT_EQ(co_await invoke(ctx, kB), Charge(kOk, kBase));
-    co_return InvokeStatus<void>{};
-  });
-  EXPECT_TRUE(run(std::move(a), std::move(b)).is_root_success());
-}
-
-// The root invocation pays for the deployment and code it runs, as any Invoke.
-TEST_F(ContractLoadGasTest, RootInvocationPaysForItsLoads)
-{
-  Methods a;
-  a.emplace(0, [](NativeSyscallContext &) -> x23::Async<InvokeStatus<void>> {
-    co_return InvokeStatus<void>{};
-  });
-  InvokeResult result = run(std::move(a));
-  EXPECT_TRUE(result.is_root_success());
-  EXPECT_EQ(result.gas_consumed_, 2 * kLoad);
-}
-
-// A root that cannot pay for its loads does not run, and spends its limit.
-TEST_F(ContractLoadGasTest, RootThatCannotPayForItsLoadsDoesNotRun)
-{
-  bool ran = false;
-  Methods a;
-  a.emplace(0, [&](NativeSyscallContext &) -> x23::Async<InvokeStatus<void>> {
-    ran = true;
-    co_return InvokeStatus<void>{};
-  });
-  const GasAmount gas_limit = (2 * kLoad) - 1;
-  InvokeResult result = run(std::move(a), {}, gas_limit);
-  EXPECT_FALSE(result.is_root_success());
-  EXPECT_EQ(result.gas_consumed_, gas_limit);
-  EXPECT_FALSE(ran);
-}
-
-// DeployContract loads the code it is given, unless the transaction attached
-// it, and the deployment at the address it computes.
+// DeployContract loads the code it is given and the deployment at the address
+// it computes.
 TEST_F(ContractLoadGasTest, DeployContractPaysForCodeAndAddress)
 {
   Methods a;
@@ -422,21 +351,6 @@ TEST_F(ContractLoadGasTest, DeployContractPaysForCodeAndAddress)
         co_return InvokeStatus<void>{};
       });
   EXPECT_TRUE(run(std::move(a)).is_root_success());
-}
-
-TEST_F(ContractLoadGasTest, DeployingAnAttachedContractPaysOnlyForTheAddress)
-{
-  Methods a;
-  a.emplace(0,
-            [this](
-                NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
-              EXPECT_EQ(co_await deploy(ctx, 1), Charge(kOk, kBase + kLoad));
-              co_return InvokeStatus<void>{};
-            });
-  x23::Vec<Contract> attachments;
-  attachments.push_back(*rv32_);
-  EXPECT_TRUE(run(std::move(a), {}, kDefaultMaxTxGas, std::move(attachments))
-                  .is_root_success());
 }
 
 } // namespace hogd

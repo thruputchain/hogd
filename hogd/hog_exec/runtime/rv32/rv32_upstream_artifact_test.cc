@@ -183,8 +183,6 @@ make_rv32_contract_xdr()
   return contract;
 }
 
-// A root transaction whose frame is left [frame_gas] once the contract's
-// deployment and code are loaded.
 Transaction
 make_root_transaction(GasAmount frame_gas)
 {

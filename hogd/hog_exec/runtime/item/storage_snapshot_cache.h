@@ -76,13 +76,8 @@ public:
   // negative lookup.
   [[nodiscard]] x23::MaybeAsync<SystemStatus<const ContractCacheEntry *>>
   try_get_contract_entry(SHA256Hash const &hash);
-  // The deployment at `addr`: the hash, size and type of the code deployed
-  // there, or nullptr (wrapped) if nothing is. Loads no code: a caller that
-  // needs it takes the hash to try_get_contract_entry(). Many addresses run
-  // the same code, and some callers (GetContractHash, DeployContract's
-  // already-deployed check) need only the hash.
   [[nodiscard]] x23::MaybeAsync<SystemStatus<const DeployedContractHash *>>
-  try_get_deployment(ContractAddress const &addr);
+  try_get_deployed_contract(ContractAddress const &addr);
   // The snapshot item under `key`, probed with the hash the key already
   // carries. The syscall path hands over the FrameItemKey it built for its
   // frame probe, so a first touch lays out and hashes the key once for the
@@ -169,7 +164,7 @@ private:
   [[nodiscard]] x23::Async<SystemStatus<const ContractCacheEntry *>>
   load_contract_entry(SHA256Hash hash);
   [[nodiscard]] x23::Async<SystemStatus<const DeployedContractHash *>>
-  load_deployment(ContractAddress addr);
+  load_deployed_contract(ContractAddress addr);
   [[nodiscard]] x23::Async<SystemStatus<const SnapshotStorageItem *>>
   load_snapshot_item(FrameItemKey key);
 

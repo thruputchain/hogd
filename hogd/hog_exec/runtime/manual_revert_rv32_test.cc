@@ -67,8 +67,6 @@ protected:
   }
   ContractAddress contract_addr_;
 
-  // The native root and the rv32 contract it calls each load their deployment
-  // and code first.
   constexpr static GasAmount kSufficientGas = (2 * kContractLoadGas) + 100'000;
 
   template<typename T>
