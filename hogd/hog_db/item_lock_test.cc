@@ -62,6 +62,15 @@ make_rcq_insert_change(uint8_t value)
   return ItemChange(RetrocausalQueueIt(std::move(delta)));
 }
 
+// The observation-only delta a validator pushes to replay a concurrent read.
+ItemChange
+make_rcq_observation_change(uint8_t value)
+{
+  RetrocausalQueueDelta delta;
+  delta.observed_concurrent_entries.push_back(QueueEntry{value});
+  return ItemChange(RetrocausalQueueIt(std::move(delta)));
+}
+
 ItemChange
 make_deletion_change()
 {
@@ -772,6 +781,58 @@ TEST(ItemLockTest, ConcurrentRCQReadReturnsNulloptUntilCommit)
   auto entry1 = lock.get_concurrent_entry(1);
   ASSERT_TRUE(entry1.has_value());
   EXPECT_EQ(as_entry(*entry1), QueueEntry{0x02});
+}
+
+// A permanently exclusive commit refuses every later lock request on the item
+// for the rest of the block, including the observation-only delta a validator
+// pushes to replay a concurrent read. Its inserts must therefore be invisible
+// to that read: the proposer would otherwise commit a transaction that observed
+// an entry, and every validator would reject the same transaction because it
+// cannot lock the queue to record the observation.
+TEST(ItemLockTest, ConcurrentRCQReadHidesPermanentExclusiveInsert)
+{
+  auto ctx = make_rcq_context();
+  ItemLock lock(0);
+  auto insert = make_rcq_insert_change(0x01);
+  insert.set_permanent_exclusive();
+
+  ASSERT_TRUE(lock.try_atomic_change_lock(nullptr, &insert, ctx).has_value());
+  ASSERT_TRUE(lock.commit_change(insert, ctx).has_value());
+
+  EXPECT_EQ(lock.get_concurrent_entry(0), std::nullopt)
+      << "no later transaction in the block can observe this entry";
+
+  auto observation = make_rcq_observation_change(0x01);
+  EXPECT_FALSE(
+      lock.try_atomic_change_lock(nullptr, &observation, ctx).has_value());
+}
+
+// Control: an exclusive commit that did not keep the block-long freeze (the
+// flagged reservation was narrowed by an unflagged one) finalizes an ordinary
+// lock, so its inserts stay readable and an observation of them is admitted.
+TEST(ItemLockTest, ConcurrentRCQReadShowsOrdinaryExclusiveInsert)
+{
+  auto ctx = make_rcq_context();
+  ItemLock lock(0);
+  auto flagged = make_rcq_insert_change(0x01);
+  flagged.set_permanent_exclusive();
+  auto narrowed = make_rcq_insert_change(0x01);
+  ASSERT_TRUE(narrowed.narrow(flagged).has_value());
+  ASSERT_TRUE(narrowed.is_exclusive());
+  ASSERT_FALSE(narrowed.is_permanent_exclusive());
+
+  ASSERT_TRUE(lock.try_atomic_change_lock(nullptr, &flagged, ctx).has_value());
+  ASSERT_TRUE(
+      lock.try_atomic_change_lock(&flagged, &narrowed, ctx).has_value());
+  ASSERT_TRUE(lock.commit_change(narrowed, ctx).has_value());
+
+  auto entry0 = lock.get_concurrent_entry(0);
+  ASSERT_TRUE(entry0.has_value());
+  EXPECT_EQ(as_entry(*entry0), QueueEntry{0x01});
+
+  auto observation = make_rcq_observation_change(0x01);
+  EXPECT_TRUE(
+      lock.try_atomic_change_lock(nullptr, &observation, ctx).has_value());
 }
 
 TEST(ItemLockTest, ConcurrentRCQReadDoesNotTouchUncommittedVariant)
