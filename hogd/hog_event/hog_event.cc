@@ -48,6 +48,7 @@ event_init(const std::string &mempool_address, const std::string &bind_ip,
 {
   init_event_metrics();
 
+  Health::instance().set_role("event")();
   HttpServer metrics_server;
   add_health_metrics_routes(metrics_server);
   const uint16_t actual_metrics_port =

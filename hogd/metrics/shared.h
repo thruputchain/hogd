@@ -15,6 +15,7 @@
 #include "hogd/http/http.h"
 #include "hogd/metrics/health.h"
 #include "hogd/metrics/metrics.h"
+#include "operator.hh"
 #include "types.hh"
 #include "x23/async.h"
 #include "x23/corosync.h"
@@ -48,6 +49,20 @@ add_health_metrics_routes(HttpServer &server)
         .status = 200,
         .content_type = "application/json",
         .body = co_await Health::instance().dump_to_string(),
+    };
+  });
+  server.add_route("/livez", [] {
+    return HttpResponse{.status = 200,
+                        .content_type = "text/plain",
+                        .body = "ok\n"};
+  });
+  server.add_route("/readyz", []() -> x23::Async<HttpResponse> {
+    const OperatorReadiness readiness =
+        operator_readiness(co_await Health::instance().status());
+    co_return HttpResponse{
+        .status = readiness == OperatorReadiness::OPERATOR_READY ? 200 : 503,
+        .content_type = "text/plain",
+        .body = std::format("{}\n", readiness_name(readiness)),
     };
   });
   server.add_route("/metrics", [] {
