@@ -429,8 +429,9 @@ RetrocausalQueueLock::commit_change(bool /*did_finalize*/,
   // The first commit on this lock replaces the snapshot item, so its cost
   // starts from the snapshot cost.  Later commits start from the current RCQ
   // cost, even if earlier commits only recorded observations (#4977).
-  const int128_t cost_before =
-      std::exchange(has_committed_, true) ? calculate_cost() : snapshot_cost;
+  const bool first_commit = !has_committed_;
+  has_committed_ = true;
+  const int128_t cost_before = first_commit ? snapshot_cost : calculate_cost();
 
   auto &delta = change.delta_;
 
