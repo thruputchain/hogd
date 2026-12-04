@@ -226,7 +226,7 @@ has_flag(const json::Value &test, std::string_view flag)
 }
 
 using VerifyFn = bool (*)(const MlDsa65PublicKey &, const MlDsa65Signature &,
-                         x23::BufView, x23::BufView);
+                          x23::BufView, x23::BufView);
 
 // Wycheproof's ML-DSA-65 verification vectors: valid signatures, including
 // ones at the edges of the norm and hint bounds, and invalid ones, including
