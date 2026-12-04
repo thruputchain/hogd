@@ -86,8 +86,9 @@ public:
                                             ChangeSet &changes) const;
 
   // A view of the concurrently-inserted entry at [index], or nullopt if this
-  // lock is unfinalized or holds no RCQ.  See
-  // RetrocausalQueueLock::get_concurrent_entry.
+  // lock is unfinalized, holds no RCQ, or was committed permanently exclusive
+  // (no later transaction in the block can lock the queue to observe the
+  // entry).  See RetrocausalQueueLock::get_concurrent_entry.
   std::optional<x23::BufView> get_concurrent_entry(uint32_t index) const;
 
   bool is_finalized() const
@@ -217,7 +218,9 @@ private:
   // This version of the implementation uses the mutex up until the first
   // transaction commits. Concurrent-entry readers must treat kUncommitted as
   // not yet published and return std::nullopt without inspecting
-  // lock_contents_. After publication, lock_contents_ no longer changes
+  // lock_contents_; they also return std::nullopt for
+  // kFinalizedPermamentExclusiveLock (see get_concurrent_entry). After
+  // publication, lock_contents_ no longer changes
   // between variants, and the contents of the variant can be operated on
   // directly.
   std::atomic<uint32_t> lock_state_ = kUncommitted;

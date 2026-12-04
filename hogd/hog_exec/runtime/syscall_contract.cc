@@ -68,4 +68,32 @@ syscall_DeployContract_inner(SystemCallHandler &syscall_handler,
                                WrappedGasAmount{0}};
 }
 
+MaybeAsyncSyscallInnerResult
+syscall_GetContractHash_inner(SystemCallHandler &syscall_handler,
+                              const ContractAddress *optional_input_address,
+                              SHA256Hash &output_contract_hash)
+{
+  auto status =
+      co_await syscall_handler.get_contract_hash(optional_input_address);
+  if (!status) {
+    co_return SyscallInnerResult{status.error().to_host_fn_error(),
+                                 WrappedGasAmount{0}};
+  }
+  auto &hash_status = *status;
+  if (!hash_status) {
+    co_return SyscallInnerResult{hash_status.error().code(),
+                                 WrappedGasAmount{0}};
+  }
+  output_contract_hash = *hash_status;
+
+  if (auto *trace_data =
+          syscall_handler
+              .get_syscall_trace_data<SyscallNo::kGetContractHash>()) {
+    trace_data->outputs.emplace(
+        SyscallGetContractHashOutputs{.contract_hash = output_contract_hash});
+  }
+  co_return SyscallInnerResult{SyscallErrorCode::kSyscallErrorCodeNone,
+                               WrappedGasAmount{0}};
+}
+
 } // namespace hogd

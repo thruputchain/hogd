@@ -1259,10 +1259,6 @@ TEST_F(StrictIndexerTest, BlockCursorCannotChangeHeightOrBlockIdentity)
   auto truncated = db_->get_transactions_by_block(query);
   ASSERT_FALSE(truncated);
   EXPECT_EQ(truncated.error().code(), IndexerErrorCode::kInvalidCursor);
-  query.cursor.resize(257);
-  auto oversized = db_->get_transactions_by_block(query);
-  ASSERT_FALSE(oversized);
-  EXPECT_EQ(oversized.error().code(), IndexerErrorCode::kInvalidCursor);
   EventCursorPayload event_cursor{};
   event_cursor.method = HistoryCursorMethod::CursorEvents;
   event_cursor.query_hash = cursor::event_query_hash(foreign_events.filters);

@@ -6,9 +6,12 @@ add_library(
   status.cc
 )
 
+# mldsa_signer: the load generator signs ML-DSA-65 payments on request. No
+# validator daemon links loadgen.
 target_link_libraries(loadgen
   hogd
   genesis
+  mldsa_signer
 )
 
 add_dependencies(
