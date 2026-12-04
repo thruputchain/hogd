@@ -316,3 +316,11 @@ billing the SDK's reusable scratch capacity when it reads a small item. The
 historical billed-to-measured ratios, including each call's measured VM crossing,
 were 1.18x–1.87x for Set, 1.34x–1.82x for Get, and approximately 2.2x for GetLen.
 These are observations over the measured lengths, not a bound for all inputs.
+
+### WAL commit
+
+`kWalBlockCost` is not yet measured by the calibration workflow. A standalone
+run (2.1 GHz Xeon, 8 MiB of 512- and 4096-byte values) of the commit's two
+copies, CRC32C, `write` and `fdatasync` measured ~75, ~160-245 and ~540-670 ns
+per 512-byte block. The dearest, ~990 ns, is 610 gas at hog10's 1.623 ns unit.
+The fsync bandwidth depends on the validator's disk.

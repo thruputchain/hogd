@@ -139,6 +139,11 @@ constexpr static uint64_t kBytestringBlockBytes = 512;
 constexpr static uint64_t kBytestringWriteBlockCost = 13;
 constexpr static uint64_t kBytestringReadBlockCost = 7;
 
+// Committing a stored bytestring to the RAMDB write-ahead log, per block: the
+// copies into the item and the WAL record, the CRC32C, the write and the fsync
+// (#4989). See MEASUREMENTS.md.
+constexpr static uint64_t kWalBlockCost = 610;
+
 // Per-block cost of copying a frame payload (GetCalldata, GetReturnedBuffer)
 // into a guest buffer; the bytestring read rate with no storage access.
 constexpr static uint64_t kGuestBufferCopyBlockCost = 7;
@@ -265,11 +270,12 @@ struct GasCost {
   }
 
   // Charged on the bytes copied: the value handed to a write, and for a read
-  // the bytes that reach the guest rather than the buffer it offered.
+  // the bytes that reach the guest rather than the buffer it offered. A write
+  // also prepays committing the value to the WAL; see kWalBlockCost.
   static constexpr uint64_t bytestring_set(uint64_t bytes_len)
   {
-    return kStorageAccessCost +
-           (kBytestringWriteBlockCost * bytestring_blocks(bytes_len));
+    return kStorageAccessCost + ((kBytestringWriteBlockCost + kWalBlockCost) *
+                                 bytestring_blocks(bytes_len));
   }
 
   static constexpr uint64_t bytestring_get(uint64_t bytes_len)
@@ -310,7 +316,7 @@ struct SyscallGasCostEntry {
 
 // Every constant the cost functions above read. Syscalls not named here charge
 // kSyscallBaseCost and nothing more.
-constexpr std::array<SyscallGasCostEntry, 23> kSyscallGasCostSchedule = {{
+constexpr std::array<SyscallGasCostEntry, 24> kSyscallGasCostSchedule = {{
     {.name = u8"SyscallBase", .cost = kSyscallBaseCost},
     {.name = u8"SHA256HashBlock", .cost = kSHA256HashBlockCost},
     {.name = u8"SHA256Stream", .cost = kSHA256StreamCost},
@@ -337,6 +343,7 @@ constexpr std::array<SyscallGasCostEntry, 23> kSyscallGasCostSchedule = {{
     {.name = u8"U128MulDivRem", .cost = kU128MulDivRemCost},
     {.name = u8"ChangePublicKeyRegistrationMlDsa65",
      .cost = kChangePublicKeyRegistrationMlDsa65Cost},
+    {.name = u8"WalBlock", .cost = kWalBlockCost},
 }};
 
 } // namespace hogd
