@@ -173,15 +173,8 @@ consume_stored_and_insert(uint32_t stored_entries,
   return ItemChange(RetrocausalQueueIt(std::move(delta)));
 }
 
-// How a queue change comes to be exclusive without asking for it. A
-// transaction pushes its changes to the database more than once (in proposal
-// mode, once per TryInvoke child frame that succeeds and once more at the root
-// commit), and InvokeTX::request_change narrows each later change of a key
-// against the one before it. ItemChange::narrow marks the later change
-// exclusive when the two differ in type or when the earlier one was exclusive.
-// Its third reason, a typed narrow that reports the two changes cannot share,
-// does not arise for a queue: RetrocausalQueueIt::narrow returns true or an
-// error.
+// What an earlier push of the same transaction left at the key, making a
+// later queue change exclusive (see ItemChange::narrow).
 enum class NarrowedAgainst : uint8_t {
   // An earlier change of another type.
   kDeletion,
@@ -431,11 +424,9 @@ protected:
         << testing::PrintToString(over_reservation);
   }
 
-  // Locks key_ for one transaction the way its pushes would: the earlier
-  // changes that [narrowing] stands for, each narrowed against its
-  // predecessor as InvokeTX::request_change narrows them, and then [change].
-  // Returns what [change] reserved; with [permanent], [change] also carries
-  // the ExclusiveLock flag.
+  // Reserves the earlier pushes [narrowing] stands for and then [change],
+  // narrowed as InvokeTX::request_change narrows it. Returns what [change]
+  // reserved; with [permanent] it also carries the ExclusiveLock flag.
   int64_t reserve_narrowed(ItemLock &lock, NarrowedAgainst narrowing,
                            ItemChange &change, bool permanent = false)
   {
@@ -502,10 +493,8 @@ protected:
   }
 
   // Expects every queue change over the item seeded at key_ to reserve the
-  // same amount when narrowing made it exclusive as on a lock it shares, and
-  // its commit to stay within that reservation (InvokeTX::commit CHECKs that).
-  // [one_insert_price] is that amount for a change that inserts one entry,
-  // written out by the caller.
+  // same when narrowing made it exclusive as on a shared lock (for one
+  // insert, [one_insert_price]), and its commit to stay within that.
   void expect_narrowed_reserves_what_shared_reserves(uint32_t stored_entries,
                                                      int64_t one_insert_price)
   {
@@ -726,19 +715,8 @@ TEST_F(RetrocausalQueueLockTest, ExclusiveEmptyQueueCommittedBeforeInsert)
   EXPECT_EQ(commit(lock, inserted), 12008);
 }
 
-// A queue change that narrowing made exclusive is exclusive only until its
-// transaction commits: the lock then finalizes as an ordinary one, and other
-// transactions of the block lock the key. The same transaction also reaches a
-// validator as one push whose queue change is not exclusive at all, since
-// only a proposer pushes once per TryInvoke child frame. So the change has to
-// reserve what a shared lock reserves for it, the standalone price of a queue
-// holding the entries it adds, whatever the key held at block start. The
-// tight price of an exclusive lock, which credits the replaced item, let a
-// proposer commit a transaction that a validator then refused for lack of
-// balance.
-//
-// The issue's numbers: the key holds a 40-byte bytestring (12400). A TryInvoke
-// child deletes it, and the transaction then inserts one queue entry (12008).
+// A queue change that is exclusive by narrowing reserves the shared price,
+// as a validator's single push of it does. The key held a 40-byte bytestring.
 TEST_F(RetrocausalQueueLockTest, QueueInsertNarrowedAfterDeletionOverBytestring)
 {
   seed_bytestring(40);

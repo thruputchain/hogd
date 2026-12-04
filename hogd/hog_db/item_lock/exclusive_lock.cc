@@ -68,26 +68,7 @@ ExclusiveLock::try_atomic_change_lock(const ItemChange * /*unused*/,
     return ctx.cost_model->get_auth_data_cost(item.count_active_keys());
   }
   if (after->is_retrocausal_queue()) {
-    // Delegate validation and consume-counting to RetrocausalQueueLock, and
-    // keep the cost it reserves: the standalone price of a queue holding the
-    // entries this change adds, whatever the key holds now.
-    //
-    // A permanently exclusive change (StorageDeltaFlags::ExclusiveLock) does
-    // not reserve that. No other transaction of the block can lock the key, in
-    // proposal or in validation mode, so there is no concurrency concern and
-    // it reserves the tight cost computed below, which accounts for consumes
-    // and for the live entries immediately.
-    //
-    // A change that is exclusive only because ItemChange::narrow() made it so
-    // must not: it is exclusive just until its transaction commits, and it is
-    // exclusive here only because this transaction pushed the key more than
-    // once. A proposer does that (one push per successful TryInvoke child
-    // frame, one more at the root commit); a validator pushes the same
-    // transaction once, where this same queue change takes a shared
-    // RetrocausalQueueLock in an arbitrary commit order. The transaction has
-    // to afford that lock's reservation there, so it has to afford it here.
-    // Reserving less lets a proposer commit a transaction that validators then
-    // reject for lack of balance.
+    // Delegate validation and consume-counting to RetrocausalQueueLock.
     // Read the change in place rather than via to_retrocausal_queue(), which
     // would deep-copy the entire typed cumulative delta (nested QueueEntry
     // buffers and payloads) into an optional just to validate it. Mirrors the
@@ -98,6 +79,14 @@ ExclusiveLock::try_atomic_change_lock(const ItemChange * /*unused*/,
     RetrocausalQueueLock lock;
     auto cost = lock.try_atomic_change_lock(nullptr, inner, ctx);
     if (!cost) {
+      return cost;
+    }
+
+    // A change that is exclusive only by ItemChange::narrow() reserves the
+    // shared-lock price: a validator takes a shared lock for the same change
+    // and has to afford it. Only a permanently exclusive change, which no
+    // other transaction can join, gets the tight price computed below.
+    if (!after->is_permanent_exclusive()) {
       return cost;
     }
 
@@ -134,12 +123,6 @@ ExclusiveLock::try_atomic_change_lock(const ItemChange * /*unused*/,
 
     if (consumed > live + added) {
       return HogDbError{HogDbCode::kInvalidExecutorBehavior};
-    }
-    if (!after->is_permanent_exclusive()) {
-      // What RetrocausalQueueLock reserves. It includes
-      // ctx.item_lock_snapshot_cost, which ItemLock's snapshot_cost_transform
-      // subtracts again, as for a shared lock.
-      return cost;
     }
     uint64_t total = live + added - consumed;
     if (total == 0) {
