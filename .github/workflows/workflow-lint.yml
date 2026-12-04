@@ -18,4 +18,4 @@ jobs:
   workflow-lint:
     permissions:
       contents: read
-    uses: thruputchain/actions/.github/workflows/workflow-lint.yml@1d443428ad57d036a8b8287c90b842ed212768c6
+    uses: thruputchain/actions/.github/workflows/workflow-lint.yml@58ac5d5c8e8197e387644447e36e7709b4ad7ebe
