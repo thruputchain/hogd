@@ -564,8 +564,25 @@ ItemLock::reset_lock_contents(std::unique_lock<x23::TestLock> const &ul)
 std::optional<x23::BufView>
 ItemLock::get_concurrent_entry(uint32_t index) const
 {
+  // Only an ordinary finalized lock publishes its entries to later readers.
+  //
+  // kUncommitted: nothing is published yet, and lock_contents_ may still be
+  // changing under mtx_.
+  //
+  // kFinalizedPermamentExclusiveLock: the committer's inserts are in
+  // lock_contents_, but this lock refuses every later lock request in the
+  // block. That includes the observation-only delta a validator pushes to
+  // replay a read of the entry, so an entry served here would let the proposer
+  // commit a transaction (a peek, or an observation kept after a TryInvoke
+  // child's push conflicts and is rolled back) that every validator rejects
+  // with ExecResultTxNonDeterministicError. No later transaction in the block
+  // can consume or observe these entries, so the read reports none.
+  //
+  // The check is stable: a lock leaves kUncommitted at most once, and never
+  // moves between kFinalized and kFinalizedPermamentExclusiveLock, so an entry
+  // served from kFinalized stays observable for the rest of the block.
   auto lock_state = lock_state_.load(std::memory_order_acquire);
-  if (lock_state == kUncommitted) {
+  if (lock_state != kFinalized) {
     return std::nullopt;
   }
 
