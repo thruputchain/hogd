@@ -1,12 +1,17 @@
 #include <gtest/gtest.h>
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
+#include <format>
 #include <initializer_list>
 #include <memory>
+#include <optional>
+#include <ostream>
 #include <span>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -17,6 +22,7 @@
 #include "hog_exec_constants.hh"
 #include "hogd/base/network_config_params.h"
 #include "hogd/base/types.h"
+#include "hogd/base/xdr_util.h"
 #include "hogd/genesis/genesis_configuration.h"
 #include "hogd/hog_exec/common/status.h"
 #include "hogd/hog_exec/components/contract_trait.h"
@@ -31,11 +37,13 @@
 #include "precompiles.hh"
 #include "retrocausal_queue.hh"
 #include "rpc_types.hh"
+#include "storage_item.hh"
 #include "syscall.hh"
 #include "syscall_error.hh"
 #include "transaction.hh"
 #include "types.hh"
 #include "x23/async.h"
+#include "x23/format.h"
 
 namespace hogd {
 // NOLINTBEGIN(bugprone-exception-escape)
@@ -3095,6 +3103,356 @@ TEST_F(ProposeValidateRoundtripTest,
       << "Block close must reject the fabricated peek observation, which no "
          "insert in the block matches";
 }
+
+// --- Storage reservation of a queue change that narrowing made exclusive ---
+//
+// In proposal mode a transaction pushes its deltas to HogDb once per TryInvoke
+// child frame that succeeds and once more at the root commit; in validation
+// mode it pushes them once. When a later push changes a key an earlier push
+// of the same transaction changed to another type, HogDb holds the key
+// exclusively for that transaction until it commits. Only a proposer ever
+// reaches that state for these transactions: the validator's single push of
+// the same queue change takes an ordinary lock, which reserves the standalone
+// price of the queue the change creates, whatever the key held before.
+//
+// The exclusive lock used to reserve less, crediting the item the queue
+// replaces. An owner whose balance lay between the two reservations then got a
+// transaction through the proposer that every validator rejected with
+// ExecResultTxNonDeterministicError.
+//
+// The block below starts with kNarrowOwner holding a 40-byte bytestring at K
+// (12400) and a balance given by the test. One transaction rooted at kAddrA
+// replaces the bytestring with a queue of one entry (12008) in two calls to
+// kNarrowOwner. Which of the calls are TryInvoke children decides whether the
+// proposer's queue change is exclusive, and why.
+
+namespace {
+
+constexpr ContractAddress kNarrowOwner =
+    NativeContractTestFramework::make_contract_address(2);
+constexpr std::string_view kNarrowKeyName = "narrowq";
+constexpr StorageKeyContractData kNarrowKey =
+    NativeContractTestFramework::make_storage_key(kNarrowKeyName);
+
+// What the shared lock reserves for the queue change, and what the bytestring
+// it replaces cost: the exclusive lock used to reserve max(12008 - 12400, 0).
+constexpr int64_t kNarrowQueuePrice = 12008;
+constexpr int64_t kNarrowBytestringPrice = 12400;
+
+// kNarrowOwner methods. All of them act on K.
+enum NarrowOwnerMethod : Runtime::MethodID {
+  kNarrowDelete = 0,
+  kNarrowInsert = 1,
+  kNarrowWriteBytestring = 2,
+  kNarrowDeleteAndSetNNInt = 3,
+  kNarrowDeleteAndInsert = 4,
+};
+
+struct NarrowStep {
+  Runtime::MethodID owner_method;
+  bool try_invoke;
+};
+
+// The two calls the root frame makes, in order.
+struct NarrowRoute {
+  std::string_view name;
+  std::array<NarrowStep, 2> steps;
+  // Whether the queue insert itself runs in a TryInvoke child. If it does, a
+  // push the owner cannot pay for rolls that child back and the transaction
+  // goes on without the queue; otherwise it fails the root commit.
+  bool insert_in_try_invoke;
+};
+
+// Lets gtest name the route in a failure.
+void
+PrintTo(NarrowRoute const &route, std::ostream *os) // NOLINT
+{
+  *os << route.name;
+}
+
+constexpr std::array kNarrowRoutes = {
+    // The proposer's root push narrows the queue change against a Deletion.
+    NarrowRoute{.name = "DeletionInTryInvoke",
+                .steps = {{{.owner_method = kNarrowDelete, .try_invoke = true},
+                           {.owner_method = kNarrowInsert,
+                            .try_invoke = false}}},
+                .insert_in_try_invoke = false},
+    // ... against a bytestring write.
+    NarrowRoute{.name = "BytestringInTryInvoke",
+                .steps = {{{.owner_method = kNarrowWriteBytestring,
+                            .try_invoke = true},
+                           {.owner_method = kNarrowDeleteAndInsert,
+                            .try_invoke = false}}},
+                .insert_in_try_invoke = false},
+    // ... against an nnint128 write.
+    NarrowRoute{.name = "NNIntInTryInvoke",
+                .steps = {{{.owner_method = kNarrowDeleteAndSetNNInt,
+                            .try_invoke = true},
+                           {.owner_method = kNarrowDeleteAndInsert,
+                            .try_invoke = false}}},
+                .insert_in_try_invoke = false},
+    // The second child's push narrows the queue change against a Deletion,
+    // and the root push narrows it again against that exclusive queue change.
+    NarrowRoute{.name = "DeletionThenInsertInTryInvoke",
+                .steps = {{{.owner_method = kNarrowDelete, .try_invoke = true},
+                           {.owner_method = kNarrowInsert,
+                            .try_invoke = true}}},
+                .insert_in_try_invoke = true},
+    // Control: without TryInvoke the proposer pushes once, like a validator.
+    NarrowRoute{.name = "NoTryInvoke",
+                .steps = {{{.owner_method = kNarrowDelete, .try_invoke = false},
+                           {.owner_method = kNarrowInsert,
+                            .try_invoke = false}}},
+                .insert_in_try_invoke = false},
+};
+
+} // namespace
+
+// Parameterized by the route and by the owner's balance at block start.
+// NOLINTNEXTLINE(misc-use-internal-linkage)
+class NarrowedQueueReservationTest
+  : public ProposeValidateRoundtripTest,
+    public ::testing::WithParamInterface<std::tuple<NarrowRoute, int64_t>> {
+protected:
+  void SetUp() override
+  {
+    ProposeValidateRoundtripTest::SetUp();
+    auto owner_xdr = make_native_contract(2);
+    write_contract(owner_xdr);
+    write_deployment(kNarrowOwner, owner_xdr);
+
+    WireStorageItem stored(StorageItemType::kItemTypeBytestring);
+    stored.bytestring() = make_bytestring(std::string(40, 'b'));
+    write_item(make_contract_data_addrkey(kNarrowOwner, kNarrowKeyName),
+               stored);
+    setup_grant_storage_token(kNarrowOwner, std::get<int64_t>(GetParam()));
+  }
+
+  static bool ok(HostFnStatus<SyscallErrorCode> const &res)
+  {
+    return res.has_value() &&
+           res.value() == SyscallErrorCode::kSyscallErrorCodeNone;
+  }
+
+  static x23::Async<bool> delete_key(NativeSyscallContext &ctx)
+  {
+    co_return ok(co_await ctx.syscall<SyscallNo::kDeleteObject>(kNarrowKey));
+  }
+
+  static x23::Async<bool> insert_entry(NativeSyscallContext &ctx)
+  {
+    uint8_t entry = 0x51;
+    co_return ok(co_await ctx.syscall<SyscallNo::kRetrocausalQueueInsert>(
+        kNarrowKey, std::as_bytes(std::span(&entry, 1))));
+  }
+
+  static InvokeStatus<void> status_of(bool succeeded)
+  {
+    if (!succeeded) {
+      return InvokeError{InvokeErrorCode::Deterministic};
+    }
+    return {};
+  }
+
+  static std::unique_ptr<NativeContract> make_owner_contract()
+  {
+    std::unordered_map<Runtime::MethodID, NativeContract::function_t> owner;
+    owner.emplace(kNarrowDelete,
+                  [](NativeSyscallContext &ctx)
+                      -> x23::Async<InvokeStatus<void>> {
+                    co_return status_of(co_await delete_key(ctx));
+                  });
+    owner.emplace(kNarrowInsert,
+                  [](NativeSyscallContext &ctx)
+                      -> x23::Async<InvokeStatus<void>> {
+                    co_return status_of(co_await insert_entry(ctx));
+                  });
+    owner.emplace(kNarrowWriteBytestring,
+                  [](NativeSyscallContext &ctx)
+                      -> x23::Async<InvokeStatus<void>> {
+                    co_return status_of(
+                        ok(co_await ctx.syscall<SyscallNo::kBytestringSet>(
+                            kNarrowKey,
+                            std::as_bytes(std::span(std::string_view("x"))))));
+                  });
+    owner.emplace(
+        kNarrowDeleteAndSetNNInt,
+        [](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
+          if (!co_await delete_key(ctx)) {
+            co_return status_of(false);
+          }
+          int128_t set_value = 7;
+          co_return status_of(
+              ok(co_await ctx.syscall<SyscallNo::kNonnegativeIntSetAdd>(
+                  kNarrowKey, &set_value, 0)));
+        });
+    owner.emplace(kNarrowDeleteAndInsert,
+                  [](NativeSyscallContext &ctx)
+                      -> x23::Async<InvokeStatus<void>> {
+                    if (!co_await delete_key(ctx)) {
+                      co_return status_of(false);
+                    }
+                    co_return status_of(co_await insert_entry(ctx));
+                  });
+    return std::make_unique<NativeContract>(std::move(owner));
+  }
+
+  // kAddrA's only method makes the route's two calls and records, per call,
+  // whether the child frame returned (a TryInvoke child whose push conflicts
+  // is rolled back and reports otherwise).
+  std::unique_ptr<NativeContext> make_context(NarrowRoute const &route)
+  {
+    auto driver = make_contract([this,
+                                 steps = route.steps](NativeSyscallContext &ctx)
+                                    -> x23::Async<InvokeStatus<void>> {
+      for (auto const &step : steps) {
+        CopyableInvokeInputs inputs{
+            .entrypoint_id = step.owner_method,
+            .gas_limit = UINT64_MAX,
+            .flags = static_cast<InvokeFlagSet>(std::to_underlying(
+                step.try_invoke ? InvokeFlag::TryInvoke : InvokeFlag::None)),
+        };
+        CopyableInvokeOutputs outputs{};
+        auto res = co_await ctx.syscall<SyscallNo::kInvoke>(
+            kNarrowOwner, std::span<const std::byte>{}, std::span<uint32_t>{},
+            inputs, outputs);
+        if (!ok(res)) {
+          co_return InvokeError{InvokeErrorCode::Deterministic};
+        }
+        children_returned_.push_back(outputs.frame_status ==
+                                     InvocationFrameStatusCode::Return);
+      }
+      co_return InvokeStatus<void>{};
+    });
+    std::unordered_map<int32_t, std::unique_ptr<NativeContract>> contract_map;
+    contract_map.emplace(0, std::move(driver));
+    contract_map.emplace(2, make_owner_contract());
+    return std::make_unique<NativeContext>(std::move(contract_map));
+  }
+
+  int64_t owner_balance()
+  {
+    auto balance = lookup_storage_item_from_db(
+        make_free_native_token_balance_addrkey(kNarrowOwner));
+    if (!balance.has_value()) {
+      ADD_FAILURE() << "the owner has no balance item";
+      return -1;
+    }
+    return static_cast<int64_t>(from_xdr(balance->nnint()));
+  }
+
+  std::optional<StorageItemType> stored_type()
+  {
+    auto item = lookup_storage_item_from_db(
+        make_contract_data_addrkey(kNarrowOwner, kNarrowKeyName));
+    if (!item.has_value()) {
+      return std::nullopt;
+    }
+    return item->type();
+  }
+
+  // Per call of the most recent run of the transaction, whether the child
+  // frame returned.
+  std::vector<bool> children_returned_;
+};
+
+// The proposer runs the transaction and the validator replays whatever the
+// proposer committed, with the proposal data the proposer produced. They have
+// to agree: a transaction the proposer commits must commit on the validator
+// and leave the same state. That requires the proposer to reserve the shared
+// price for the queue change, so an owner that cannot pay it does not get the
+// queue, and an owner that can pay it is charged the difference between the
+// two items exactly as before.
+TEST_P(NarrowedQueueReservationTest, ProposerCommitsOnlyWhatValidatorsAccept)
+{
+  auto const &[route, balance_at_start] = GetParam();
+  const bool can_pay = balance_at_start >= kNarrowQueuePrice;
+  auto ctx = make_context(route);
+  auto tx = make_invoke_a_tx(0);
+
+  // === Proposal ===
+  ExecResult proposed = ExecResult::ExecResultUnrecoverable;
+  NondeterministicProposalData proposal_data;
+  {
+    auto handler = make_new_system_call_handler(tx, *ctx);
+    ASSERT_TRUE(handler.root_invoke()().is_root_success());
+    proposal_data = handler.extract_proposal_data();
+    proposed = handler.try_commit_transaction()();
+  }
+  const std::vector<bool> proposed_children = children_returned_;
+  ASSERT_EQ(proposed_children.size(), route.steps.size());
+
+  // Whether the proposer's block gives the owner the queue.
+  const bool queue_proposed =
+      proposed == ExecResult::ExecResultOK && proposed_children[1];
+  EXPECT_EQ(queue_proposed, can_pay)
+      << "the proposer must hand the queue to exactly the owners that can "
+         "pay the reservation a validator requires for it; it returned "
+      << x23::show(proposed);
+
+  if (can_pay) {
+    EXPECT_EQ(proposed, ExecResult::ExecResultOK);
+    EXPECT_TRUE(proposed_children[0]);
+  }
+  else if (route.insert_in_try_invoke) {
+    // Only the child that inserts is rolled back.
+    EXPECT_EQ(proposed, ExecResult::ExecResultOK);
+    EXPECT_TRUE(proposed_children[0]);
+  }
+  else {
+    EXPECT_EQ(proposed, ExecResult::ExecResultTxNonDeterministicError);
+  }
+
+  StorageShortHash proposal_hash =
+      discard_block(BlockExecutionMode::kBlockExecutionModeValidation);
+
+  // === Validation: replay what the proposer committed ===
+  if (proposed == ExecResult::ExecResultOK) {
+    children_returned_.clear();
+    auto handler =
+        make_new_system_call_handler_validation(tx, *ctx, proposal_data);
+    ASSERT_TRUE(handler.root_invoke()().is_root_success());
+    EXPECT_EQ(handler.try_commit_transaction()(), ExecResult::ExecResultOK)
+        << "the validator refuses a transaction the proposer committed";
+    EXPECT_EQ(children_returned_, proposed_children);
+  }
+
+  // Commit the validation block, so that the state it leaves can be read.
+  StorageShortHash validation_hash =
+      advance_block(BlockExecutionMode::kBlockExecutionModeProposal);
+  EXPECT_TRUE(proposal_hash == validation_hash)
+      << "proposal and validation must commit identical state";
+
+  if (can_pay) {
+    // The queue (12008) replaced the bytestring (12400).
+    EXPECT_EQ(stored_type(), StorageItemType::kItemTypeRetrocausalQueue);
+    EXPECT_EQ(owner_balance(),
+              balance_at_start + kNarrowBytestringPrice - kNarrowQueuePrice);
+  }
+  else if (route.insert_in_try_invoke) {
+    // The deletion committed without the insert.
+    EXPECT_EQ(stored_type(), std::nullopt);
+    EXPECT_EQ(owner_balance(), balance_at_start + kNarrowBytestringPrice);
+  }
+  else {
+    // Nothing committed.
+    EXPECT_EQ(stored_type(), StorageItemType::kItemTypeBytestring);
+    EXPECT_EQ(owner_balance(), balance_at_start);
+  }
+}
+
+// 5000 is the balance of the report; 12007 and 12008 sit on either side of the
+// shared reservation.
+INSTANTIATE_TEST_SUITE_P(
+    NarrowedQueueReservation, NarrowedQueueReservationTest,
+    ::testing::Combine(::testing::ValuesIn(kNarrowRoutes),
+                       ::testing::Values(int64_t{5000}, int64_t{12007},
+                                         int64_t{12008}, int64_t{1'000'000})),
+    [](testing::TestParamInfo<std::tuple<NarrowRoute, int64_t>> const &info) {
+      return std::format("{}_OwnerHolds{}",
+                         std::get<NarrowRoute>(info.param).name,
+                         std::get<int64_t>(info.param));
+    });
 
 // NOLINTEND(bugprone-exception-escape)
 } // namespace hogd
