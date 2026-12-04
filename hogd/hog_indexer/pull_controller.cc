@@ -10,6 +10,7 @@
 #include <optional>
 #include <stop_token>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 
@@ -33,6 +34,9 @@
 namespace hogd {
 
 namespace {
+
+constexpr std::string_view kLostEventServer =
+    "lost the event server connection";
 
 template<typename T>
 bool
@@ -319,7 +323,7 @@ IndexerPullController::run(const std::stop_token &stop)
       }
 
       if (!pull_tx_failures(*client)) {
-        mark_not_ready("lost the event server connection");
+        mark_not_ready(std::string(kLostEventServer));
         reset_event_client();
         retry_delay = true;
       }
@@ -337,7 +341,7 @@ IndexerPullController::run(const std::stop_token &stop)
         return;
       }
       warn("indexer pull transport failed: {}", e.what());
-      mark_not_ready("lost the event server connection");
+      mark_not_ready(std::string(kLostEventServer));
       reset_event_client();
       retry_delay = true;
     } catch (const std::exception &e) {

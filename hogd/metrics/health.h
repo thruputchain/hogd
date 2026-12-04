@@ -3,6 +3,7 @@
 #include <chrono>
 #include <format>
 #include <string>
+#include <string_view>
 #include <thread>
 
 #include "hogd/base/coropoll.h"
@@ -87,6 +88,11 @@ private:
   Timestamp last_updated_timestamp_;
   BlockHeight current_block_height_ = -1;
 };
+
+// The operator program's readiness for [status].
+OperatorReadiness operator_readiness(Health::Status status);
+// The readiness name that /health and /readyz show.
+std::string_view readiness_name(OperatorReadiness readiness);
 
 } // namespace hogd
 

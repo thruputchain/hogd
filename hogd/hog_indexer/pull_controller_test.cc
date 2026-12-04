@@ -228,20 +228,6 @@ write_epoch_origin(std::string_view directory, std::string_view protocol,
   ASSERT_TRUE(file->close().has_value());
 }
 
-template<typename Predicate>
-bool
-wait_for_condition(Predicate &&predicate, std::chrono::milliseconds timeout)
-{
-  const auto deadline = std::chrono::steady_clock::now() + timeout;
-  while (!predicate()) {
-    if (std::chrono::steady_clock::now() >= deadline) {
-      return false;
-    }
-    std::this_thread::sleep_for(std::chrono::milliseconds(1));
-  }
-  return true;
-}
-
 // An outbox origin and its first, empty block.
 std::pair<IndexerOutboxOrigin, IndexerCommittedBlock>
 make_first_outbox_block()
@@ -402,12 +388,17 @@ private:
 
 static_assert(is_EventIndexer1<BlockingPullRpc *, x23::MaybeAsync>);
 
-// Answers caught up twice, then not ready, then one block, then holds every
-// later pull until released. The held pull shows the state the indexer is in
-// after the first block it pulls on recovery, while it is still behind.
+// Answers caught up until kNotReadyCall, then one block, then holds every
+// later pull until released, so the test sees the indexer's state just after
+// that block.
 class RecoveringPullRpc {
 public:
   using rpc_service = EventIndexer1;
+
+  // Calls 0 and 1 answer caught up: the indexer initializes and catches up.
+  static constexpr std::size_t kNotReadyCall = 2;
+  static constexpr std::size_t kBlockCall = 3;
+  static constexpr std::size_t kHeldCall = 4;
 
   RecoveringPullRpc()
   {
@@ -425,18 +416,18 @@ public:
       call = calls_++;
     }
     calls_wake_.notify_all();
-    if (call == 2) {
+    if (call == kNotReadyCall) {
       co_return EventIndexerPullResult(
           EventIndexerPullOutcome::EventIndexerPullNotReady);
     }
-    if (call == 3) {
+    if (call == kBlockCall) {
       EventIndexerPullResult result(
           EventIndexerPullOutcome::EventIndexerPullBlock);
       result.pulled_block().origin = origin_;
       result.pulled_block().block = block_;
       co_return result;
     }
-    while (call > 3 && !released_.load()) {
+    while (call >= kHeldCall && !released_.load()) {
       co_await released_.wait(false);
     }
     EventIndexerPullResult result(
@@ -768,6 +759,7 @@ TEST(IndexerPullController, StaysReadyWhileFollowing)
       std::chrono::seconds(5)));
 
   std::atomic<bool> left_ready = false;
+  // No sleep between checks: the old per-block flip lasted microseconds.
   std::jthread watcher([&](const std::stop_token &stop) {
     while (!stop.stop_requested()) {
       if (Health::instance().status()() != Health::Status::kOk) {
@@ -786,9 +778,7 @@ TEST(IndexerPullController, StaysReadyWhileFollowing)
   EXPECT_FALSE(left_ready);
 }
 
-// After it has caught up once, the first block the indexer pulls on recovery
-// makes it ready again, while it is still behind: lag is not a readiness
-// condition (protocol/docs/rpc-conventions.md).
+// See mark_behind().
 TEST(IndexerPullController, ReadyAgainOnFirstBlockAfterRecovery)
 {
   TmpDir indexer_dir;
@@ -808,9 +798,11 @@ TEST(IndexerPullController, ReadyAgainOnFirstBlockAfterRecovery)
       std::string(x23::HostPort{"127.0.0.1", event_port}.show()), *db, failures,
       options);
 
-  // Pull 4 is held, so the indexer has applied the block from pull 3 and
+  // The held pull has started, so the indexer has applied the block and
   // nothing has changed its status since.
-  ASSERT_TRUE(event_server.impl()->wait_for_calls(5, std::chrono::seconds(5)));
+  ASSERT_TRUE(
+      event_server.impl()->wait_for_calls(RecoveringPullRpc::kHeldCall + 1,
+                                          std::chrono::seconds(5)));
   EXPECT_EQ(*db->latest_block(), IndexDB::kFirstOutboxBlockHeight);
   EXPECT_FALSE(
       controller.wait_until_caught_up_for(std::chrono::milliseconds(0)));

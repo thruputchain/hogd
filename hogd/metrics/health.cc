@@ -27,8 +27,10 @@ constexpr std::size_t kShortTextMax = 32;
 constexpr std::size_t kTextMax = 64;
 constexpr std::size_t kDetailMax = 256;
 
+} // namespace
+
 OperatorReadiness
-readiness(Health::Status status)
+operator_readiness(Health::Status status)
 {
   switch (status) {
   case Health::Status::kStarting:
@@ -54,8 +56,6 @@ readiness_name(OperatorReadiness readiness)
   }
   __builtin_unreachable();
 }
-
-} // namespace
 
 Health &
 Health::instance()
@@ -134,7 +134,7 @@ Health::status_locked() const
   reply.build_commit = version::kHogdGitHash;
   const std::string_view token = protocol_text(version::kHogdProtocol());
   reply.protocol_token = OperatorShortText(token.data(), token.size());
-  reply.readiness = readiness(status_);
+  reply.readiness = operator_readiness(status_);
   reply.readiness_detail = status_detail_.c_str();
   if (!main_position_.empty() && current_block_height_ >= 0) {
     reply.positions.push_back(OperatorPosition{

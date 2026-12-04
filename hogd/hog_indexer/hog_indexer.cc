@@ -33,7 +33,7 @@ indexer_init(const std::string &path, const std::string &event_server_addr,
 {
   init_indexer_metrics();
 
-  Health::instance().set_role("indexer", "indexed")();
+  Health::instance().set_role("indexer", /*main_position=*/"indexed")();
   HttpServer metrics_server;
   add_health_metrics_routes(metrics_server);
   const uint16_t actual_metrics_port =

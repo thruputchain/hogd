@@ -8,7 +8,6 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <thread>
 // NOLINTNEXTLINE(modernize-deprecated-headers)
 #include <signal.h>
 #include <tuple>
@@ -144,21 +143,6 @@ health_json(std::uint16_t port)
   auto parsed = json::parse(response.substr(body + 4));
   CHECK(parsed.has_value());
   return std::move(*parsed);
-}
-
-template<typename Predicate>
-bool
-eventually(Predicate &&predicate)
-{
-  const auto deadline =
-      std::chrono::steady_clock::now() + std::chrono::seconds(10);
-  while (!predicate()) {
-    if (std::chrono::steady_clock::now() >= deadline) {
-      return false;
-    }
-    std::this_thread::sleep_for(std::chrono::milliseconds(10));
-  }
-  return true;
 }
 
 TEST(HogIndexerProcess, BlockLookupNotReadyIsATransportError)
@@ -303,10 +287,12 @@ TEST(HogIndexerProcess, OperatorStatusIsStartingBeforeCatchUp)
   // The listener opens before the DB and the pull controller, so wait for the
   // controller to set its reason.
   OperatorStatus status;
-  ASSERT_TRUE(eventually([&] {
-    status = query_operator_status(operator_port);
-    return !status.readiness_detail.empty();
-  }));
+  ASSERT_TRUE(wait_for_condition(
+      [&] {
+        status = query_operator_status(operator_port);
+        return !status.readiness_detail.empty();
+      },
+      std::chrono::seconds(10)));
   EXPECT_EQ(std::string_view(status.role), "indexer");
   EXPECT_EQ(status.readiness, OperatorReadiness::OPERATOR_STARTING);
   EXPECT_EQ(std::string_view(status.readiness_detail),
