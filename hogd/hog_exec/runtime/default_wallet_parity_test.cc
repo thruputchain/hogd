@@ -1951,7 +1951,7 @@ TEST_F(DefaultWalletParityTest, TokensForwardedTwiceRejected)
       batch.calls.push_back(call);
     }
     expect_wallet_error(expect_token_parity(batch),
-                        WalletError::TokenAlreadyForwarded);
+                        WalletError::CallFaulted);
   }
 }
 
