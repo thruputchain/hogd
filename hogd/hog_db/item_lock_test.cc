@@ -3,11 +3,14 @@
 #include <algorithm>
 #include <atomic>
 #include <barrier>
+#include <chrono>
 #include <cstddef>
+#include <format>
 #include <limits>
 #include <new>
 #include <optional>
 #include <span>
+#include <string>
 #include <thread>
 #include <unordered_map>
 #include <utility>
@@ -1659,6 +1662,120 @@ TEST(ItemLockTest, RCQConsumeAllocationFailureWithSiblingLeavesConsumerFree)
         << "retry after faulting allocation " << nth;
   }
 #endif
+}
+
+// A change that became exclusive by narrowing publishes kFinalized when it
+// commits, and from then on other transactions reach the typed lock without
+// taking the ItemLock's mutex. The exclusive transaction's own commit on the
+// typed lock must come before that: it reserved as the only holder of the
+// item, and a retrocausal queue lock books the snapshot price against
+// whichever commit reaches it first.
+//
+// Here the item is a 40-byte bytestring at block start (12000 + 40 * 10 =
+// 12400). The exclusive transaction deletes it and then inserts one queue
+// entry; the other transaction inserts one queue entry as soon as it sees the
+// lock finalized. The exclusive commit replaces the bytestring with a
+// one-entry queue (12008 - 12400 = -392) and the other commit adds an entry to
+// that queue (8). If the other commit could reach the queue lock first, the
+// two amounts would swap, and the exclusive transaction would be charged 8
+// against a reservation of max(12008 - 12400, 0) = 0, which InvokeTX::commit
+// CHECKs.
+//
+// Only a thread held up between publishing the state and committing on the
+// typed lock would open that window, so the test can only try: it races the
+// two commits over and over, bounded in attempts and in time. A run that
+// finds nothing does not prove the window is closed.
+TEST(ItemLockTest, ExclusiveCommitIsFirstOnTheTypedLock)
+{
+  if (std::thread::hardware_concurrency() < 2) {
+    GTEST_SKIP() << "needs two threads that run at the same time";
+  }
+
+  static constexpr StorageCostModel kCostModel =
+      StorageCostModel(12000, 10, 8, 7, 1234);
+  constexpr int128_t kSnapshotCost = 12400;
+  constexpr int128_t kExclusiveCharge = 12008 - 12400;
+  constexpr int128_t kSharedCharge = 8;
+  ASSERT_TRUE(kCostModel.get_bytestring_cost(40) == kSnapshotCost);
+
+  static const ItemKey key = make_item_key(make_address(4983), 0);
+  auto *dao = test_dao();
+  auto make_context = [dao] { return LockContext(dao, 0, key, &kCostModel); };
+
+  // The other transaction: waits for each lock to be finalized, then takes it
+  // and commits at once.
+  std::atomic<ItemLock *> target{nullptr};
+  std::atomic<bool> waiting{false};
+  std::atomic<bool> stop{false};
+  std::atomic<int64_t> shared_charged{0};
+  std::thread other([&] {
+    auto ctx = make_context();
+    for (;;) {
+      ItemLock *lock = nullptr;
+      while ((lock = target.load(std::memory_order_acquire)) == nullptr) {
+        if (stop.load(std::memory_order_acquire)) {
+          return;
+        }
+      }
+      waiting.store(true, std::memory_order_release);
+      while (!lock->is_finalized()) {
+      }
+      auto shared = make_rcq_insert_change(0xb2);
+      auto reserved = lock->try_atomic_change_lock(nullptr, &shared, ctx);
+      CHECK(reserved.has_value());
+      auto charged = lock->commit_change(std::move(shared), ctx);
+      CHECK(charged.has_value());
+      shared_charged.store(static_cast<int64_t>(*charged),
+                           std::memory_order_relaxed);
+      waiting.store(false, std::memory_order_release);
+      target.store(nullptr, std::memory_order_release);
+    }
+  });
+
+  // Each attempt hands over between two spinning threads, which is slow on a
+  // machine with every core busy, so the attempts are also bounded in time.
+  constexpr size_t kAttempts = 200'000;
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  auto ctx = make_context();
+  std::string overtaken;
+  for (size_t i = 0; i < kAttempts && overtaken.empty() &&
+                     std::chrono::steady_clock::now() < deadline;
+       ++i) {
+    ItemLock lock(kSnapshotCost);
+    auto deletion = make_deletion_change();
+    CHECK(lock.try_atomic_change_lock(nullptr, &deletion, ctx).has_value());
+    auto inserted = make_rcq_insert_change(0xa1);
+    CHECK(inserted.narrow(deletion).has_value());
+    CHECK(inserted.is_exclusive());
+    CHECK(!inserted.is_permanent_exclusive());
+    auto reserved = lock.try_atomic_change_lock(&deletion, &inserted, ctx);
+    CHECK(reserved.has_value());
+
+    target.store(&lock, std::memory_order_release);
+    while (!waiting.load(std::memory_order_acquire)) {
+    }
+    auto charged = lock.commit_change(inserted, ctx);
+    CHECK(charged.has_value());
+    while (target.load(std::memory_order_acquire) != nullptr) {
+    }
+
+    const auto exclusive_charged = static_cast<int64_t>(*charged);
+    const auto other_charged = shared_charged.load(std::memory_order_relaxed);
+    if (exclusive_charged != kExclusiveCharge ||
+        other_charged != kSharedCharge) {
+      overtaken = std::format(
+          "attempt {}: the exclusive commit returned {} (expected {}) against "
+          "a reservation of {}; the other commit returned {} (expected {})",
+          i, exclusive_charged, static_cast<int64_t>(kExclusiveCharge),
+          static_cast<int64_t>(*reserved), other_charged,
+          static_cast<int64_t>(kSharedCharge));
+    }
+  }
+  stop.store(true, std::memory_order_release);
+  other.join();
+
+  EXPECT_TRUE(overtaken.empty()) << overtaken;
 }
 
 } // namespace hogd

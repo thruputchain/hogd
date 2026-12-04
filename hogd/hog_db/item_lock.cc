@@ -109,9 +109,10 @@ HogDbStatus<int128_t>
 ItemLock::commit_change(ItemChange change, const LockContext &ctx) noexcept
 try {
   bool did_finalize = false;
+  std::unique_lock<x23::TestLock> lock(lock_, std::defer_lock);
 
   if (change.is_exclusive()) {
-    std::unique_lock<x23::TestLock> lock(lock_);
+    lock.lock();
     CHECK_EQ(pending_refcount_, 1U);
 
     prepare_lock_contents(&change, ctx, lock);
@@ -136,12 +137,12 @@ try {
       return admission_result.error();
     }
 
-    auto target_state = change.is_permanent_exclusive()
-                            ? kFinalizedPermamentExclusiveLock
-                            : kFinalized;
-    auto old_state =
-        lock_state_.exchange(target_state, std::memory_order_acq_rel);
-    CHECK_EQ(old_state, kUncommitted);
+    // The finalized state is published below, after this change has committed
+    // on the typed lock and with lock_ still held.  Once it is visible, other
+    // transactions commit on the typed lock without taking lock_, and the
+    // exclusive change must be the typed lock's first commit: it reserved as
+    // the only holder of the item, and an RCQ lock settles the snapshot cost
+    // on whichever commit reaches it first (#4977).
     did_finalize = true;
   }
   else {
@@ -151,8 +152,7 @@ try {
     did_finalize = (old_state == kUncommitted);
   }
 
-  // Now we are in kFinalized state or kFinalizedPermamentExclusiveLock state.
-  return std::visit(
+  auto cost = std::visit(
       [&](auto &lock) -> int128_t {
         using lock_t = std::decay_t<decltype(lock)>;
         if constexpr (std::is_same_v<lock_t, std::monostate> ||
@@ -166,6 +166,17 @@ try {
         }
       },
       lock_contents_);
+
+  if (lock.owns_lock()) {
+    CHECK(change.is_exclusive() || change.is_permanent_exclusive());
+    auto target_state = change.is_permanent_exclusive()
+                            ? kFinalizedPermamentExclusiveLock
+                            : kFinalized;
+    auto old_state =
+        lock_state_.exchange(target_state, std::memory_order_acq_rel);
+    CHECK_EQ(old_state, kUncommitted);
+  }
+  return cost;
 } catch (const std::exception &e) {
   // An allocation failure (bad_alloc / length_error / bad_array_new_length,
   // all derived from std::exception) can throw partway through commit, leaving
