@@ -1,7 +1,6 @@
 #include <gtest/gtest.h>
 
 #include <cstddef>
-#include <cstdint>
 #include <limits>
 #include <memory>
 #include <span>
@@ -11,7 +10,7 @@
 
 #include "built_contracts/no_syscall_test.h"
 #include "contract.hh"
-#include "exec_result.hh"
+#include "ffi_enums.hh"
 #include "hogd/base/network_config_params.h"
 #include "hogd/base/types.h"
 #include "hogd/crypto/crypto.h"
@@ -276,7 +275,7 @@ TEST_F(ContractLoadGasTest, InvokePaysForDeploymentAndCodeOnFirstTouch)
 {
   Methods a;
   a.emplace(0, [](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
-    EXPECT_EQ(co_await invoke(ctx, kB), Charge(kOk, kBase + 2 * kLoad));
+    EXPECT_EQ(co_await invoke(ctx, kB), Charge(kOk, kBase + (2 * kLoad)));
     EXPECT_EQ(co_await invoke(ctx, kB), Charge(kOk, kBase));
     // Code B is loaded; kOtherB's deployment is not.
     EXPECT_EQ(co_await invoke(ctx, kOtherB), Charge(kOk, kBase + kLoad));
@@ -316,7 +315,7 @@ TEST_F(ContractLoadGasTest, LoadsAreNotTakenFromTheChildsLimit)
   Methods a;
   a.emplace(0, [](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
     EXPECT_EQ(co_await invoke(ctx, kB, 2, 1000),
-              Charge(kOk, kBase + 2 * kLoad));
+              Charge(kOk, kBase + (2 * kLoad)));
     co_return InvokeStatus<void>{};
   });
   EXPECT_TRUE(run(std::move(a), std::move(b)).is_root_success());
@@ -345,7 +344,7 @@ TEST_F(ContractLoadGasTest, CallerThatCannotPayForTheLoadsRunsOutOfGas)
   });
   // The root pays for its own two loads, then has one load and a crossing
   // left: one load short of what the Invoke needs.
-  const GasAmount gas_limit = 2 * kLoad + kBase + kLoad;
+  const GasAmount gas_limit = (2 * kLoad) + kBase + kLoad;
   InvokeResult result = run(std::move(a), std::move(b), gas_limit);
   EXPECT_FALSE(result.is_root_success());
   EXPECT_EQ(result.gas_consumed_, gas_limit);
@@ -371,7 +370,7 @@ TEST_F(ContractLoadGasTest, LoadsOfARolledBackFrameAreNotChargedAgain)
                                          std::numeric_limits<GasAmount>::max());
     EXPECT_TRUE(status.has_value() && *status == kOk);
     EXPECT_EQ(ctx.total_gas_consumed() - before,
-              kBase + 2 * kLoad + kBase + kLoad);
+              kBase + (2 * kLoad) + kBase + kLoad);
     EXPECT_EQ(co_await get_contract_hash(ctx, &kOtherB), Charge(kOk, kBase));
     EXPECT_EQ(co_await invoke(ctx, kB), Charge(kOk, kBase));
     co_return InvokeStatus<void>{};
@@ -400,7 +399,7 @@ TEST_F(ContractLoadGasTest, RootThatCannotPayForItsLoadsDoesNotRun)
     ran = true;
     co_return InvokeStatus<void>{};
   });
-  const GasAmount gas_limit = 2 * kLoad - 1;
+  const GasAmount gas_limit = (2 * kLoad) - 1;
   InvokeResult result = run(std::move(a), {}, gas_limit);
   EXPECT_FALSE(result.is_root_success());
   EXPECT_EQ(result.gas_consumed_, gas_limit);
@@ -414,7 +413,7 @@ TEST_F(ContractLoadGasTest, DeployContractPaysForCodeAndAddress)
   Methods a;
   a.emplace(
       0, [this](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
-        EXPECT_EQ(co_await deploy(ctx, 1), Charge(kOk, kBase + 2 * kLoad));
+        EXPECT_EQ(co_await deploy(ctx, 1), Charge(kOk, kBase + (2 * kLoad)));
         EXPECT_EQ(co_await deploy(ctx, 2), Charge(kOk, kBase + kLoad));
         // Checking the address loaded its deployment.
         const ContractAddress deployed = deployed_address(1);
