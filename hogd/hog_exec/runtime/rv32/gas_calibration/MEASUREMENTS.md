@@ -6,9 +6,10 @@ for the documentation cleanup. Run IDs identify the recorded bench jobs; the
 source record did not provide a revision or raw JSON for every table. Use fresh
 JSON with full provenance for a new pricing decision.
 
-For those historical runs the bench host was `hog10`, an AMD EPYC 9554, using Release builds. Nanoseconds
-and relative costs are specific to those builds and that host. The committed
-constants remain defined in [`program.h`](../program.h) and
+For those historical runs the bench host was `hog10`, an AMD EPYC 9554, using
+Release builds. Nanoseconds and relative costs are specific to those builds and
+that host. The committed constants remain defined in
+[`program.h`](../program.h) and
 [`gas_cost_table.h`](../../gas_cost_table.h).
 
 ## Instructions
