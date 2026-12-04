@@ -317,10 +317,23 @@ historical billed-to-measured ratios, including each call's measured VM crossing
 were 1.18x–1.87x for Set, 1.34x–1.82x for Get, and approximately 2.2x for GetLen.
 These are observations over the measured lengths, not a bound for all inputs.
 
-### WAL commit
+### WAL commit (provisional)
 
-`kWalBlockCost` is not yet measured by the calibration workflow. A standalone
-run (2.1 GHz Xeon, 8 MiB of 512- and 4096-byte values) of the commit's two
-copies, CRC32C, `write` and `fdatasync` measured ~75, ~160-245 and ~540-670 ns
-per 512-byte block. The dearest, ~990 ns, is 610 gas at hog10's 1.623 ns unit.
-The fsync bandwidth depends on the validator's disk.
+`kWalBlockCost` is provisional: the calibration workflow has not measured it,
+and its largest term, fsync bandwidth, depends on the validator's disk. It was
+priced from a standalone C loop (gcc -O2 -msse4.2, 2.1 GHz Xeon, at `8820c18`)
+that mirrors `ScalableMap::put` and `DiskWriter`. For each of 8 MiB of values:
+malloc and copy the value into an item, then copy the item into a log buffer.
+Then CRC32C the buffer with `_mm_crc32_u64`, `write` it to a file in 1 MiB
+chunks, and `fdatasync`. Five repetitions each at 512 and 4096 bytes. Once the
+allocator was warm, these measured per 512-byte block:
+
+| Step | ns |
+|---|---:|
+| Two copies | 69-92 |
+| CRC32C and `write` | 161-246 |
+| `fdatasync` | 538-671 |
+
+The dearest sum, ~990 ns, is 610 gas at hog10's 1.623 ns unit. The PoC in
+#4989, which runs `HogDbDAO::apply` and `commit` on 2048 4096-byte overwrites,
+measured ~850 ns per block across apply and sync.

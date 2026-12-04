@@ -141,7 +141,8 @@ constexpr static uint64_t kBytestringReadBlockCost = 7;
 
 // Committing a stored bytestring to the RAMDB write-ahead log, per block: the
 // copies into the item and the WAL record, the CRC32C, the write and the fsync
-// (#4989). See MEASUREMENTS.md.
+// (#4989). Provisional: a standalone run, not the calibration workflow; see
+// MEASUREMENTS.md.
 constexpr static uint64_t kWalBlockCost = 610;
 
 // Per-block cost of copying a frame payload (GetCalldata, GetReturnedBuffer)
