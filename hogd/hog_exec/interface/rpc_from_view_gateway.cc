@@ -561,9 +561,11 @@ ViewGatewayRpc::run_view_attempt(TransactionViewQuery const &query,
 {
   // A public caller's gas is a claim on this server's workers, so it is capped
   // by the chain's per-transaction maximum. Refused rather than clamped, as a
-  // transaction is.
-  if (query.invocation.gas_limit >
-      view_state.snapshot_cache.get_network_config_params().max_tx_gas) {
+  // transaction is. Calldata meets the same limit a nested Invoke does, before
+  // the executor copies it.
+  auto const &params = view_state.snapshot_cache.get_network_config_params();
+  if (query.invocation.gas_limit > params.max_tx_gas ||
+      query.invocation.calldata.size() > params.max_calldata_len) {
     ViewGatewayResult result(ViewGatewayOutcome::ViewGatewayInvalidInput);
     result.error_code() =
         SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput;
@@ -585,10 +587,9 @@ ViewGatewayRpc::run_view_attempt(TransactionViewQuery const &query,
   // ViewingModeData::view_try_invoke_bit() in execution_mode.h.
   ExpectedViewResult raw = co_await View::run_view_transaction(
       view_state.snapshot_cache,
-      PerTransactionDatabaseProxy(
-          db_proxy_, view_state.block_id,
-          std::numeric_limits<TransactionID>::max(),
-          view_state.snapshot_cache.get_network_config_params()),
+      PerTransactionDatabaseProxy(db_proxy_, view_state.block_id,
+                                  std::numeric_limits<TransactionID>::max(),
+                                  params),
       PerTransactionEventServerProxy(event_server_proxy_, view_state.block_id,
                                      std::numeric_limits<TransactionID>::max()),
       query, *context, {});
