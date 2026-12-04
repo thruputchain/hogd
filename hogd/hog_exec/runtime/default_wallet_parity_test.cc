@@ -2076,7 +2076,10 @@ TEST_F(DefaultWalletParityTest, DecodeChargeCoversRv32Reference)
     stx.tx.uniquifier = make_new_uniquifier();
     auto handler = make_new_system_call_handler(stx, *ctx_, &last_tx_id_);
     auto res = handler.root_invoke()();
-    Measured m{.gas = res.gas_consumed_, .abort_bytes = {}};
+    // Each run is its own transaction, which first loads the wallet's
+    // deployment and code; what is compared is the work after that.
+    EXPECT_GE(res.gas_consumed_, kContractLoadGas);
+    Measured m{.gas = res.gas_consumed_ - kContractLoadGas, .abort_bytes = {}};
     auto frame_output = handler.get_most_recent_frame_output();
     if (frame_output.status_code() == InvocationFrameStatusCode::Abort) {
       auto const &buf = frame_output.abort_buffer();

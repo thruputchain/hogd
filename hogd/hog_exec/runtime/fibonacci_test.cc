@@ -50,8 +50,9 @@ protected:
 
   // An amount of gas that suffices for correct tests, but means that if there's
   // another calldata parsing error, we'll run out of gas and error out quickly
-  // instead of trying to compute an absurdly high fibonacci.
-  constexpr static GasAmount kSufficientGas = 10000;
+  // instead of trying to compute an absurdly high fibonacci. The root first
+  // loads the contract's deployment and code.
+  constexpr static GasAmount kSufficientGas = kContractLoadGas + 10'000;
 
   void SetUp() override { runtime_context_ = make_context(); }
 };

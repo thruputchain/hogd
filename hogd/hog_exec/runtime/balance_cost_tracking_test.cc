@@ -1774,10 +1774,12 @@ TEST_F(BalanceCostTrackingTest, UnderfundedBalanceReadFaultsWithoutLoading)
   auto handler = make_new_system_call_handler(tx, *runtime_context);
   ASSERT_TRUE(handler.root_invoke()().is_root_success());
 
-  // The starved read faulted, paying only the capped child allowance.
+  // The starved read faulted, paying only the capped child allowance and,
+  // being the token contract's first invoke, its loads, which come out of the
+  // caller's gas whatever the child's limit: nothing for the balance key.
   EXPECT_EQ(statuses[0], InvocationFrameStatusCode::Fault);
-  EXPECT_EQ(charges[0], kCappedCharge);
-  EXPECT_LT(charges[0], kDBRPCCost);
+  EXPECT_EQ(charges[0], kContractLoadGas + kCappedCharge);
+  EXPECT_LT(charges[0] - kContractLoadGas, kDBRPCCost);
 
   // The funded read of the same address still pays the cold-load price, proving
   // the starved read did not load the key for free.

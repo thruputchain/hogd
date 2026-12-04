@@ -325,15 +325,16 @@ SyscallHandlerContext::start_mock_invocation_frame(Invocation const &invocation,
   }
 
   // Clamp the child's budget to what the parent still has, mirroring
-  // production kInvoke: syscall_Invoke_inner()() hands
-  // SystemCallHandler::invoke() min(requested gas_limit, remaining_gas), so a
-  // child frame can never be admitted with a larger budget than its caller can
-  // pay for. Without the clamp a mock child could spend past the parent's
-  // budget and the parent's debit in finish_mock_invocation_frame() would then
-  // fail (issue #2725). current_gas is GasAmount max on the root frame (no
-  // parent mock runtime), where the clamp is a no-op. The syscall trace inputs
-  // above deliberately keep the *requested* limit: production records the raw
-  // syscall arguments there, before this clamp.
+  // production kInvoke: SystemCallHandler::invoke() gives the child
+  // min(requested gas_limit, remaining_gas less the contract loads it charged
+  // the parent), so a child frame can never be admitted with a larger budget
+  // than its caller can pay for. Mock frames load nothing, so there is nothing
+  // to deduct here. Without the clamp a mock child could spend past the
+  // parent's budget and the parent's debit in finish_mock_invocation_frame()
+  // would then fail (issue #2725). current_gas is GasAmount max on the root
+  // frame (no parent mock runtime), where the clamp is a no-op. The syscall
+  // trace inputs above deliberately keep the *requested* limit: production
+  // records the raw syscall arguments there, before this clamp.
   Invocation frame_invocation = invocation;
   frame_invocation.gas_limit =
       std::min<GasAmount>(invocation.gas_limit, current_gas);

@@ -67,7 +67,9 @@ protected:
   }
   ContractAddress contract_addr_;
 
-  constexpr static GasAmount kSufficientGas = 100000;
+  // The native root and the rv32 contract it calls each load their deployment
+  // and code first.
+  constexpr static GasAmount kSufficientGas = (2 * kContractLoadGas) + 100'000;
 
   template<typename T>
   T check_result(HostFnStatus<SyscallStatus<std::optional<T>>> res)

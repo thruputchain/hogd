@@ -35,6 +35,7 @@
 #include "hogd/hog_db/hog_db_dao.h"
 #include "hogd/hog_exec/components/execution_mode.h"
 #include "hogd/hog_exec/runtime/event_server_proxy.h"
+#include "hogd/hog_exec/runtime/gas_cost_table.h"
 #include "hogd/hog_exec/runtime/item/database_proxy.h"
 #include "hogd/hog_exec/runtime/item/storage_snapshot_cache.h"
 #include "hogd/hog_exec/runtime/metrics.h"
@@ -472,6 +473,12 @@ public:
 
   void write_deployment(ContractAddress const &addr,
                         std::shared_ptr<const Contract> const &contract);
+
+  // What a transaction pays the first time it invokes a deployed contract
+  // (e.g. one written with write_deployment()): one database load for the
+  // deployment and one for its code, kDBRPCCost each. A root invocation pays
+  // it out of its gas limit before its frame starts.
+  static constexpr GasAmount kContractLoadGas = 2 * kDBRPCCost;
 
   static const StorageCostModel *get_default_cost_model()
   {
