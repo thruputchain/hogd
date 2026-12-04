@@ -165,6 +165,7 @@ struct BufVec {
   VecQ<Storage> storage_;
   VecQ<iovec> data_;
   size_t nconsumed_{}; // number of iovecs consumed
+  size_t nbytes_{};    // sum of iov_len over data_
 
   BufVec() noexcept = default;
   BufVec(BufVec &&other) noexcept { swap(other); }
@@ -182,6 +183,7 @@ struct BufVec {
     data_.clear();
     storage_.clear();
     nconsumed_ = 0;
+    nbytes_ = 0;
   }
 
   bool empty() const noexcept { return data_.empty(); }
@@ -192,15 +194,10 @@ struct BufVec {
     swap(storage_, other.storage_);
     swap(data_, other.data_);
     swap(nconsumed_, other.nconsumed_);
+    swap(nbytes_, other.nbytes_);
   }
 
-  size_t nbytes() const noexcept
-  {
-    size_t ret = 0;
-    for (const auto &v : data_)
-      ret += v.iov_len;
-    return ret;
-  }
+  size_t nbytes() const noexcept { return nbytes_; }
 
   void append(BufView b, size_t offset = 0)
   {
@@ -218,6 +215,7 @@ struct BufVec {
                                     2 * storage_.back().bytes_.capacity())));
     Storage &back = storage_.back();
     auto *p = back.copy(b.data() + offset, nbytes);
+    nbytes_ += nbytes;
     // Note p and the last iov_base could technically be part of
     // different allocations.  Since the kernel implementation of
     // writev is outside the C++ memory model, it's okay to coalesce
@@ -249,6 +247,7 @@ struct BufVec {
     size_t backroom = 0;
     if (!storage_.empty())
       backroom = storage_.back().room();
+    nbytes_ += b.size() - offset;
     Storage *newback = &storage_.emplace_back(std::move(b), iovnum());
     data_.emplace_back(iovec{
         .iov_base = newback->bytes_.data() + offset,
@@ -265,6 +264,7 @@ struct BufVec {
 
   void trim(size_t n)
   {
+    nbytes_ -= n;
     while (n > 0) {
       auto &v = data_.front();
       if (n < v.iov_len) {

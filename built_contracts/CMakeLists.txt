@@ -243,6 +243,7 @@ add_riscv_builds(
     local_test_contracts/invoke_malformed_tokens_test
     local_test_contracts/itc_erc20_permit
     local_test_contracts/math_syscall_test
+    local_test_contracts/simple_wallet_mldsa
     local_test_contracts/storage_reads
     local_test_contracts/tx_context_test
   RAW_CONTRACTS
@@ -319,6 +320,7 @@ add_contract_header(calldata_wrapper)
 add_contract_header(view_gateway_test)
 add_contract_header(airdrop_faucet)
 add_contract_header(auth_weight_test)
+add_contract_header(simple_wallet_mldsa)
 add_contract_header(drip_faucet "${CURRENT_RELATIVE_SOURCE_DIR}/drip_faucet.hh")
 add_contract_header(erc165_probe)
 add_contract_header(faucet_caller)
