@@ -67,6 +67,7 @@ namespace hogd {
 namespace {
 
 constexpr uint64_t kPlentyOfGas = 1'000'000'000;
+constexpr uint64_t kInvokeChildGasLimit = 1'000'000;
 constexpr uint32_t kGuestMemoryBytes = rv32::kDefaultMaxMemoryBytes;
 // Output pointers the guest hands the syscall. Two, because GetCalldataLen
 // writes through two.
@@ -514,19 +515,19 @@ public:
     // GetCalldataLen writes the length at 0 and the token count at 4.
     // Return only the length so the child's work stays fixed across sizes.
     using rv32::test_program::addi;
-    constexpr uint32_t ecall = 0x73;
+    constexpr uint32_t kEcall = 0x73;
     const std::array words{addi(10, 0,
                                 std::to_underlying(SyscallNo::kGetCalldataLen)),
                            addi(11, 0, 0),
                            addi(12, 0, 4),
-                           ecall,
+                           kEcall,
                            addi(10, 0, std::to_underlying(SyscallNo::kReturn)),
                            addi(11, 0, 0),
                            addi(12, 0, 4),
                            addi(13, 0, 0),
                            addi(14, 0, 0),
                            addi(15, 0, 0),
-                           ecall};
+                           kEcall};
     auto contract = std::make_shared<Contract>(ContractType::kRv32);
     contract->rv32_contract().data.append_range(
         rv32::test_artifact::build_artifact(words, std::array<uint8_t, 1>{0},
@@ -1196,7 +1197,8 @@ bm_invoke_calldata(benchmark::State &state, uint32_t bytes)
   static const ContractAddress child = fixture->deploy_calldata_length_child();
   std::vector<uint8_t> memory(kInputAddress + kDefaultMaxCalldataLen, 0xab);
   std::ranges::copy(child, memory.begin());
-  const CopyableInvokeInputs inputs{.entrypoint_id = 0, .gas_limit = 1'000'000};
+  const CopyableInvokeInputs inputs{.entrypoint_id = 0,
+                                    .gas_limit = kInvokeChildGasLimit};
   std::memcpy(memory.data() + kOutputAddressA, &inputs, sizeof(inputs));
   auto call = make_call("Invoke", SyscallNo::kInvoke,
                         {0, kInputAddress, bytes, 0, 0, kOutputAddressA,
