@@ -1,11 +1,9 @@
 #pragma once
 
 #include <cassert>
-#include <memory>
 #include <vector>
 
 #include "hogd/base/types.h"
-#include "hogd/crypto/mldsa_signer.h"
 #include "hogd/loadgen/experiment_state.h"
 #include "hogd/loadgen/status.h"
 #include "loadgen.hh"
@@ -22,7 +20,7 @@ public:
   explicit ERC20ExperimentState(
       const ERC20PaymentsConfig &config,
       CryptographicScheme scheme = CryptographicScheme::Ed25519)
-    : config_(config), mldsa_(uses_mldsa_wallet(scheme))
+    : config_(config), scheme_(scheme)
   {}
 
   x23::Async<LoadgenStatus<LoadgenSuccessResult>> generate_experiment();
@@ -34,12 +32,8 @@ public:
 
 private:
   ERC20PaymentsConfig config_;
-  // simple_wallet_mldsa with ML-DSA-65 keys, else simple_wallet with Ed25519.
-  const bool mldsa_;
-
-  // Whether [scheme] signs through simple_wallet_mldsa. Panics on a scheme
-  // with no wallet here, a caller bug.
-  static bool uses_mldsa_wallet(CryptographicScheme scheme);
+  // The wallets' signature scheme, which also picks the wallet contract.
+  const CryptographicScheme scheme_;
 
   bool check_config_valid() const { return config_.num_addresses >= 2; }
 
@@ -65,17 +59,15 @@ private:
   }
 
   struct WalletInfo {
-    // Set for Ed25519 only.
-    Ed25519PublicKey public_key;
-    Ed25519SecretKey secret_key;
-    // Set for MlDsa65 only. On the heap, so the 6 KiB key does not grow
-    // every Ed25519 wallet.
-    std::unique_ptr<const MlDsa65SigningKey> mldsa_key;
+    // The owner's key pair, in scheme_. The unions keep ML-DSA-65 keys on the
+    // heap, so Ed25519 wallets stay small.
+    PublicKey public_key;
+    SecretKey secret_key;
     ContractAddress address;
     SHA256Hash initial_nonce;
   };
 
-  // simple_wallet's or simple_wallet_mldsa's do_action, per [mldsa_].
+  // The wallet contract's do_action, per scheme_.
   ContractEntrypointID do_action_entrypoint_{};
 
   // The wallet contract's initialize calldata for [wallet]: its owner key.

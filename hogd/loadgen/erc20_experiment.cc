@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <cassert>
-#include <cstring>
 #include <future>
 #include <limits>
 #include <memory>
@@ -15,6 +14,7 @@
 #include "built_contracts/itc_erc20.h"
 #include "built_contracts/simple_wallet.h"
 #include "built_contracts/simple_wallet_mldsa.h"
+#include "contract.hh"
 #include "hogd/base/cleanup.h"
 #include "hogd/base/types.h"
 #include "hogd/base/worker_pool.h"
@@ -72,27 +72,19 @@ using mldsa_wallet_meta =
     ContractTraitMeta<simple_wallet_mldsa::SimpleWalletMlDsa>;
 } // namespace
 
-bool
-ERC20ExperimentState::uses_mldsa_wallet(CryptographicScheme scheme)
-{
-  switch (scheme) {
-  case CryptographicScheme::Ed25519:
-    return false;
-  case CryptographicScheme::MlDsa65:
-    return true;
-  }
-  panic("ERC20ExperimentState: no wallet for scheme {}",
-        std::to_underlying(scheme));
-}
-
 Calldata
 ERC20ExperimentState::wallet_initialize_calldata(const WalletInfo &wallet) const
 {
-  if (mldsa_) {
+  switch (scheme_) {
+  case CryptographicScheme::Ed25519:
+    return simple_wallet_meta::make_calldata<u8"initialize">(
+        wallet.public_key.ed25519());
+  case CryptographicScheme::MlDsa65:
     return mldsa_wallet_meta::make_calldata<u8"initialize">(
-        wallet.mldsa_key->public_key());
+        *wallet.public_key.mldsa65());
   }
-  return simple_wallet_meta::make_calldata<u8"initialize">(wallet.public_key);
+  panic("ERC20ExperimentState: no wallet for scheme {}",
+        std::to_underlying(scheme_));
 }
 
 Calldata
@@ -100,14 +92,23 @@ ERC20ExperimentState::wallet_do_action_calldata(
     const WalletInfo &wallet, const Calldata &internal_calldata) const
 {
   // NOLINTBEGIN(bugprone-unchecked-optional-access)
-  if (mldsa_) {
+  switch (scheme_) {
+  case CryptographicScheme::Ed25519:
+    return simple_wallet_meta::make_calldata<u8"do_action">(
+        ed25519_sign(wallet.secret_key.ed25519(), internal_calldata).value(),
+        internal_calldata);
+  case CryptographicScheme::MlDsa65:
+    // Deterministic ML-DSA (zero rnd): the same experiment signs the same
+    // bytes.
     return mldsa_wallet_meta::make_calldata<u8"do_action">(
-        wallet.mldsa_key->sign(internal_calldata).value(), internal_calldata);
+        mldsa65_sign_with_rnd(*wallet.secret_key.mldsa65(), internal_calldata,
+                              {}, MlDsaRnd{})
+            .value(),
+        internal_calldata);
   }
-  return simple_wallet_meta::make_calldata<u8"do_action">(
-      ed25519_sign(wallet.secret_key, internal_calldata).value(),
-      internal_calldata);
   // NOLINTEND(bugprone-unchecked-optional-access)
+  panic("ERC20ExperimentState: no wallet for scheme {}",
+        std::to_underlying(scheme_));
 }
 
 void
@@ -121,16 +122,20 @@ ERC20ExperimentState::initialize_wallets(SHA256Hash const &wallet_contract_hash)
                                                         make_nonce(i)),
         .initial_nonce = make_nonce(i),
     };
-    if (mldsa_) {
-      MlDsaSeed mldsa_seed{};
-      static_assert(sizeof(mldsa_seed) == sizeof(seed));
-      std::memcpy(mldsa_seed.data(), seed.data(), sizeof(mldsa_seed));
-      wallet.mldsa_key = std::make_unique<const MlDsa65SigningKey>(
-          MlDsa65SigningKey::from_seed(mldsa_seed));
-    }
-    else {
-      std::tie(wallet.public_key, wallet.secret_key) =
+    wallet.public_key = PublicKey(scheme_);
+    wallet.secret_key = SecretKey(scheme_);
+    switch (scheme_) {
+    case CryptographicScheme::Ed25519:
+      std::tie(wallet.public_key.ed25519(), wallet.secret_key.ed25519()) =
           ed25519_keygen_from_seed(std::as_bytes(std::span(seed)));
+      break;
+    case CryptographicScheme::MlDsa65:
+    {
+      const auto key = MlDsa65SigningKey::from_seed(seed);
+      wallet.public_key.mldsa65() = key.public_key();
+      wallet.secret_key.mldsa65() = key.secret_key();
+      break;
+    }
     }
     wallets_.push_back(std::move(wallet));
   }
@@ -146,16 +151,25 @@ ERC20ExperimentState::generate_experiment()
   }
 
   auto erc20_contract = erc20_meta::load_rv32();
-  auto wallet_contract =
-      mldsa_ ? mldsa_wallet_meta::load_rv32() : simple_wallet_meta::load_rv32();
+  std::shared_ptr<Contract> wallet_contract;
+  ContractEntrypointID wallet_initialize{};
+  switch (scheme_) {
+  case CryptographicScheme::Ed25519:
+    wallet_contract = simple_wallet_meta::load_rv32();
+    wallet_initialize = simple_wallet_meta::entrypoint<u8"initialize">();
+    do_action_entrypoint_ = simple_wallet_meta::entrypoint<u8"do_action">();
+    break;
+  case CryptographicScheme::MlDsa65:
+    wallet_contract = mldsa_wallet_meta::load_rv32();
+    wallet_initialize = mldsa_wallet_meta::entrypoint<u8"initialize">();
+    do_action_entrypoint_ = mldsa_wallet_meta::entrypoint<u8"do_action">();
+    break;
+  }
+  if (!wallet_contract) {
+    panic("ERC20ExperimentState: no wallet contract for scheme {}",
+          std::to_underlying(scheme_));
+  }
   assert(erc20_contract);
-  assert(wallet_contract);
-  const ContractEntrypointID wallet_initialize =
-      mldsa_ ? mldsa_wallet_meta::entrypoint<u8"initialize">()
-             : simple_wallet_meta::entrypoint<u8"initialize">();
-  do_action_entrypoint_ = mldsa_
-                              ? mldsa_wallet_meta::entrypoint<u8"do_action">()
-                              : simple_wallet_meta::entrypoint<u8"do_action">();
 
   initialize_wallets(sha256(*wallet_contract));
 
