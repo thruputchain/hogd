@@ -641,6 +641,45 @@ TEST_F(ViewGatewayGasCapTest, BatchGasIsCappedInAggregate)
             ViewGatewayBatchOutcome::ViewGatewayBatchInvalidRequest);
 }
 
+// Root calldata meets the chain's max_calldata_len, as a nested Invoke does.
+TEST_F(ViewGatewayRefreshTest, ViewCalldataIsCappedAtTheChainsMaxCalldataLen)
+{
+  commit_bytestring("value");
+  framework_.advance_block();
+  ViewGatewayRpc gateway(std::format("localhost:{}",
+                                     framework_.get_db_exec_port()),
+                         "localhost", framework_.get_event_exec_port());
+  x23::Defer cleanup([&] { gateway.shut_down(); });
+
+  auto query_with_calldata_len = [](size_t len) {
+    auto query = make_read_query();
+    query.invocation.calldata.resize(len, 0x42);
+    return query;
+  };
+
+  EXPECT_EQ(gateway
+                .viewgateway_view(
+                    query_with_calldata_len(kDefaultMaxCalldataLen))()
+                .outcome(),
+            ViewGatewayOutcome::ViewGatewayOk);
+
+  ViewGatewayResult refused = gateway.viewgateway_view(
+      query_with_calldata_len(kDefaultMaxCalldataLen + 1))();
+  ASSERT_EQ(refused.outcome(), ViewGatewayOutcome::ViewGatewayInvalidInput);
+  EXPECT_EQ(refused.error_code(),
+            SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput);
+
+  // One oversized call refuses the whole batch.
+  auto batch = ViewGatewayBatchQuery{.calls = {make_read_query(),
+                                               query_with_calldata_len(
+                                                   kDefaultMaxCalldataLen + 1)},
+                                     .min_height = {},
+                                     .budget_millis = 30'000,
+                                     .max_response_bytes = 1'048'576};
+  EXPECT_EQ(gateway.viewgateway_view_batch(std::move(batch))().outcome(),
+            ViewGatewayBatchOutcome::ViewGatewayBatchInvalidRequest);
+}
+
 } // namespace
 
 // Interpose on real database reads without adding callbacks to the executor.
