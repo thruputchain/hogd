@@ -165,7 +165,7 @@ public:
     CopyableInvokeInputs inputs{
         .entrypoint_id = method,
         .gas_limit = UINT64_MAX,
-        .flags = std::to_underlying(flag),
+        .flags = static_cast<InvokeFlagSet>(std::to_underlying(flag)),
     };
     CopyableInvokeOutputs outputs{};
     auto r = check(co_await ctx.syscall<SyscallNo::kInvoke>(
