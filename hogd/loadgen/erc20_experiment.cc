@@ -16,6 +16,7 @@
 #include "built_contracts/simple_wallet_mldsa.h"
 #include "contract.hh"
 #include "hogd/base/cleanup.h"
+#include "hogd/base/log.h"
 #include "hogd/base/types.h"
 #include "hogd/base/worker_pool.h"
 #include "hogd/base/xdr_util.h"

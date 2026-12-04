@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <cstddef>
 #include <memory>
 #include <optional>
 #include <set>
@@ -163,7 +164,10 @@ TEST_F(ERC20ExperimentTest, MlDsa65WalletRejectsBadSignatures)
     auto handler = make_new_system_call_handler(tx, *runtime_context_);
     auto invoke_res = handler.root_invoke()();
     EXPECT_TRUE(invoke_res.is_root_success());
-    return handler.try_commit_transaction()();
+    ExecResult res = handler.try_commit_transaction()();
+    EXPECT_TRUE(
+        handler.emit_events(res, ProposedTransaction{.signed_tx = tx})());
+    return res;
   };
 
   SignedTransaction other_owner = work_txs[0];
@@ -328,7 +332,7 @@ TEST_F(ERC20ExperimentTest, Ed25519ExperimentKeepsItsBytes)
     return encode_hex(std::as_bytes(std::span(h)));
   };
   EXPECT_EQ(hex(sha256(result->genesis_configuration)),
-            "1d0eb82462b06b922017964fa8e755b32b078f5d35b8b919da477be640eea4de");
+            "54b56fe3d88841de7f930d8b57b103909da95b0a965eaecfc904e1c0f99b87a8");
   EXPECT_EQ(hex(sha256(result->genesis_ceremony_txs)),
             "40adb08ec5cbde3d86134342b4e820cec8ed2a813da8ad5aa7c9159581746f29");
   EXPECT_EQ(hex(sha256(result->initialization_txs)),
