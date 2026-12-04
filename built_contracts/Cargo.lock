@@ -884,6 +884,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "simple_wallet_mldsa"
+version = "0.1.0"
+dependencies = [
+ "thruput-sdk",
+]
+
+[[package]]
 name = "smallvec"
 version = "1.16.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
