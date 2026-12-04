@@ -148,26 +148,18 @@ RetrocausalQueueLock::try_atomic_change_lock(const change_type *before,
   ScopedUndo undo;
   auto const &delta = after->delta();
 
-  // Check strict single-consumer constraint. Ownership of the slot follows
-  // holds_consumer_slot(), not delta.consume: a later push of the same
-  // transaction may drop its consume (RetrocausalQueueIt::narrow) yet keep
-  // the slot, so that rolling back to the push that consumed cannot fail.
+  // Single-consumer slot ownership follows holds_consumer_slot(), not
+  // delta.consume.
   const bool this_tx_holds_slot =
       before != nullptr && before->holds_consumer_slot();
   if (after->holds_consumer_slot() && !this_tx_holds_slot) {
-    // We must abort to maintain MPSC semantics: if this tx does not hold the
-    // slot, another transaction consumes in this block, and there would be
-    // two consumers for the block.
     bool expected = false;
     if (!consumed_.compare_exchange_strong(expected, true)) {
       return ctx.conflict(DbConflictCode::QueueConsumer);
     }
     undo.push([this] { consumed_.store(false, std::memory_order_relaxed); });
   }
-  // Only rollback_to_savepoint gives up the slot: holds_consumer_slot() never
-  // turns off across a narrowed push. Release it only after every fallible
-  // step below, since another transaction may claim it as soon as it is
-  // released and it could not be taken back.
+  // Released only after the last fallible step: the slot cannot be reclaimed.
   const bool release_slot = this_tx_holds_slot && !after->holds_consumer_slot();
 
   auto r = get_meta(&ctx);
@@ -436,9 +428,7 @@ RetrocausalQueueLock::commit_change(bool /*did_finalize*/,
     reserved_entry_count_.fetch_sub(excess_reserved, std::memory_order_relaxed);
   }
 
-  // Likewise release a consumer slot the transaction kept only so it could
-  // roll back to a push that consumed (RetrocausalQueueIt::narrow): it
-  // commits without consuming, so another transaction may consume.
+  // Likewise release a consumer slot kept only for rollback.
   if (change.holds_consumer_slot() && !has_consume) {
     consumed_.store(false, std::memory_order_relaxed);
   }

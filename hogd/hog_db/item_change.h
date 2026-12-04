@@ -492,11 +492,8 @@ public:
 
   uint16_t max_insert_count() const { return max_insert_count_; }
 
-  // True if this change, or any earlier change of the same transaction it was
-  // narrowed from, consumes. RetrocausalQueueLock keeps the queue's single
-  // consumer slot while this is set, even if a later push dropped the
-  // consume (see narrow()), so rolling back to an earlier push never has to
-  // reclaim a slot another transaction may have taken.
+  // True once this change or an earlier narrowed one consumed; the lock keeps
+  // the single consumer slot while set, so a rollback never has to reclaim it.
   bool holds_consumer_slot() const { return holds_consumer_slot_; }
 
 private:

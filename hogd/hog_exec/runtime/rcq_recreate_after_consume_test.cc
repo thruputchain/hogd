@@ -1,22 +1,7 @@
-// A transaction may recreate a queue whose consume an earlier push recorded.
-//
-// The proposer pushes a subtransaction for every TryInvoke child that
-// succeeds, then once more for the root frame. Here a TryInvoke child inserts
-// an entry into queue K and consumes it again, so its push on K carries a
-// consume. The root frame then deletes K and inserts into it again, which
-// builds a fresh queue (RetrocausalQueueItem::make_fully_consumed_item). When
-// K held nothing at block start, that queue has consumed nothing and the root
-// push carries an insert and no consume.
-//
-// HogDb used to refuse that push as kInvalidExecutorBehavior, which the
-// executor reports as ExecResultUnrecoverable and the mempool turns into a
-// CHECK failure. A validator pushes once, at the root, so it never saw the
-// earlier consume and committed the transaction.
-//
-// The proposer must commit what the validator commits, reach the same state,
-// and leave K's consumer slot to the next transaction of the block. The
-// control starts with a live entry in K: the child consumes that entry, and
-// the recreated queue keeps a consume of every past block.
+// A TryInvoke child inserts into queue K and consumes it; the root then
+// deletes K and inserts again, so the root push drops the child's consume.
+// The proposer must commit what the validator commits, and leave K's
+// consumer slot to the next transaction of the block.
 
 #include <gtest/gtest.h>
 
