@@ -3106,25 +3106,11 @@ TEST_F(ProposeValidateRoundtripTest,
 
 // --- Storage reservation of a queue change that narrowing made exclusive ---
 //
-// In proposal mode a transaction pushes its deltas to HogDb once per TryInvoke
-// child frame that succeeds and once more at the root commit; in validation
-// mode it pushes them once. When a later push changes a key an earlier push
-// of the same transaction changed to another type, HogDb holds the key
-// exclusively for that transaction until it commits. Only a proposer ever
-// reaches that state for these transactions: the validator's single push of
-// the same queue change takes an ordinary lock, which reserves the standalone
-// price of the queue the change creates, whatever the key held before.
-//
-// The exclusive lock used to reserve less, crediting the item the queue
-// replaces. An owner whose balance lay between the two reservations then got a
-// transaction through the proposer that every validator rejected with
-// ExecResultTxNonDeterministicError.
-//
-// The block below starts with kNarrowOwner holding a 40-byte bytestring at K
-// (12400) and a balance given by the test. One transaction rooted at kAddrA
-// replaces the bytestring with a queue of one entry (12008) in two calls to
-// kNarrowOwner. Which of the calls are TryInvoke children decides whether the
-// proposer's queue change is exclusive, and why.
+// kNarrowOwner holds a 40-byte bytestring at K (12400). One transaction rooted
+// at kAddrA replaces it with a one-entry queue (12008) in two calls; which of
+// them are TryInvoke children decides whether the proposer's queue change is
+// exclusive. The proposer has to reserve for it what a validator's single,
+// shared push reserves.
 
 namespace {
 
