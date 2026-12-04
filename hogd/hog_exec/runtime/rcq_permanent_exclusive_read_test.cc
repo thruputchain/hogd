@@ -205,22 +205,17 @@ public:
               .gas_limit = UINT64_MAX,
               .flags = std::to_underlying(InvokeFlag::TryInvoke),
           };
-          CopyableInvokeOutputs outputs{};
           auto res = co_await ctx.syscall<SyscallNo::kInvoke>(
               kQueueOwner, std::span<const std::byte>{}, std::span<uint32_t>{},
-              inputs, outputs);
+              inputs, CopyableInvokeOutputs{});
           if (!res.has_value()) {
             co_return NativeContractBuilder::host_fn_error_conversion(
                 res.error());
           }
-          if (res.value() != SyscallErrorCode::kSyscallErrorCodeNone) {
-            co_return InvokeError{InvokeErrorCode::Deterministic};
-          }
           // The driver commits whether or not the child did: the child's
-          // outcome, which TryInvoke reports in frame_status, is what the
-          // test inspects.
+          // outcome is what the test inspects.
           try_consume_ok_ =
-              outputs.frame_status == InvocationFrameStatusCode::Return;
+              res.value() == SyscallErrorCode::kSyscallErrorCodeNone;
           co_return InvokeStatus<void>{};
         });
 

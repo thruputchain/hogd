@@ -124,7 +124,6 @@ RetrocausalQueueLock::try_atomic_change_lock(const change_type *before,
   if (!after) {
     // Undo the changes from before.
     CHECK(before != nullptr);
-
     if (before->holds_consumer_slot()) {
       consumed_.store(false, std::memory_order_relaxed);
     }
@@ -148,19 +147,39 @@ RetrocausalQueueLock::try_atomic_change_lock(const change_type *before,
   ScopedUndo undo;
   auto const &delta = after->delta();
 
-  // Single-consumer slot ownership follows holds_consumer_slot(), not
-  // delta.consume.
-  const bool this_tx_holds_slot =
-      before != nullptr && before->holds_consumer_slot();
-  if (after->holds_consumer_slot() && !this_tx_holds_slot) {
-    bool expected = false;
-    if (!consumed_.compare_exchange_strong(expected, true)) {
+  // Check strict single-consumer constraint
+  const bool this_tx_already_consumed =
+      (before != nullptr && before->holds_consumer_slot());
+  if (after->holds_consumer_slot()) {
+    if (consumed_.load(std::memory_order_relaxed) &&
+        !this_tx_already_consumed) {
+      // We must abort to maintain MPSC semantics. If this tx has not consumed
+      // any entries before, then some other transaction set delta.consume.
+      // Hence, there would be two consumers for the block, which is a
+      // conflict.
       return ctx.conflict(DbConflictCode::QueueConsumer);
     }
-    undo.push([this] { consumed_.store(false, std::memory_order_relaxed); });
+
+    if (!this_tx_already_consumed) {
+      bool expected = false;
+      if (!consumed_.compare_exchange_strong(expected, true)) {
+        return ctx.conflict(DbConflictCode::QueueConsumer);
+      }
+      undo.push([this] { consumed_.store(false, std::memory_order_relaxed); });
+    }
   }
-  // Released only after the last fallible step: the slot cannot be reclaimed.
-  const bool release_slot = this_tx_holds_slot && !after->holds_consumer_slot();
+  else if (this_tx_already_consumed) {
+    // Update removed the consume.
+    consumed_.store(false, std::memory_order_relaxed);
+    // NOTE: this undo is defensive. Today this branch is only reachable via
+    // pop_subtransactions, whose lock call has new_entries <=
+    // previous_entries (shrink) and thus never hits the overflow check -
+    // no failure path exists downstream. RetrocausalQueueIt::narrow() keeps
+    // holds_consumer_slot() set across forward pushes. The undo preserves the
+    // "ScopedUndo owns rollback" invariant so any future edit that adds a
+    // fallible step after this point stays correct automatically.
+    undo.push([this] { consumed_.store(true, std::memory_order_relaxed); });
+  }
 
   auto r = get_meta(&ctx);
   if (!r.has_value()) {
@@ -348,9 +367,6 @@ RetrocausalQueueLock::try_atomic_change_lock(const change_type *before,
   int128_t standalone_cost =
       ctx.cost_model->get_retrocausal_queue_cost(net_entries);
   undo.disarm();
-  if (release_slot) {
-    consumed_.store(false, std::memory_order_relaxed);
-  }
   return standalone_cost + ctx.item_lock_snapshot_cost;
 }
 

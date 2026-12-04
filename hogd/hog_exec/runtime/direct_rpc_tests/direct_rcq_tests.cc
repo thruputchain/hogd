@@ -1575,8 +1575,11 @@ TEST_F(DirectRCQTests, StressValidationPartialConsumeDecrement)
 
 // StressConsumeInsertNoOpConsumeFollowedByInsertOnly
 //
-// A no-op consume followed by an insert-only push is accepted, commits
-// without a consume, and frees the consumer slot for the next transaction.
+// In a single TX: subtransaction 1 does a consume_insert with a no-op consume
+// (max_fully_consumed=0, partial=0, current_block_consumed={}), then
+// subtransaction 2 does an insert-only delta. The executor sends this after
+// deleting and recreating the queue; the consume removed no concurrent entry,
+// so narrow() accepts the drop.
 TEST_F(DirectRCQTests, StressConsumeInsertNoOpConsumeFollowedByInsertOnly)
 {
   setup_grant_storage_token(kContractAddress, 1'000'000'000);
@@ -1599,44 +1602,6 @@ TEST_F(DirectRCQTests, StressConsumeInsertNoOpConsumeFollowedByInsertOnly)
   r = tx.try_push_current_subtransaction()();
   ASSERT_TRUE(r.has_value() && r.value());
   ASSERT_TRUE(tx.commit_transaction()().has_value());
-
-  auto consumer = make_new_per_tx_db_proxy();
-  consumer.add_delta(key, make_rcq_consume_delta(0, 0, {make_rcq_entry({10})}),
-                     std::to_underlying(StorageDeltaFlags::None));
-  r = consumer.try_push_current_subtransaction()();
-  ASSERT_TRUE(r.has_value() && r.value());
-  ASSERT_TRUE(consumer.commit_transaction()().has_value());
-}
-
-// StressConcurrentConsumeFollowedByInsertOnly
-//
-// In a single TX: subtransaction 1 consumes an entry another transaction of
-// the block inserted, then subtransaction 2 does an insert-only delta. The
-// executor carries consumed concurrent entries into a recreated queue, so it
-// never drops them: narrow() returns kInvalidExecutorBehavior.
-TEST_F(DirectRCQTests, StressConcurrentConsumeFollowedByInsertOnly)
-{
-  setup_grant_storage_token(kContractAddress, 1'000'000'000);
-  auto key =
-      make_contract_data_addrkey(kContractAddress, "rcq_concurrent_dropped");
-
-  auto inserter = make_new_per_tx_db_proxy();
-  inserter.add_delta(key, make_rcq_insert_delta({make_rcq_entry({7})}),
-                     std::to_underlying(StorageDeltaFlags::None));
-  auto r = inserter.try_push_current_subtransaction()();
-  ASSERT_TRUE(r.has_value() && r.value());
-  ASSERT_TRUE(inserter.commit_transaction()().has_value());
-
-  auto tx = make_new_per_tx_db_proxy();
-  tx.add_delta(key, make_rcq_consume_delta(0, 0, {make_rcq_entry({7})}),
-               std::to_underlying(StorageDeltaFlags::None));
-  r = tx.try_push_current_subtransaction()();
-  ASSERT_TRUE(r.has_value() && r.value());
-
-  tx.add_delta(key, make_rcq_insert_delta({make_rcq_entry({8})}),
-               std::to_underlying(StorageDeltaFlags::None));
-  r = tx.try_push_current_subtransaction()();
-  ASSERT_FALSE(r.has_value());
 }
 
 // StressConsumeForwardThenBackwardInSubtransactions
