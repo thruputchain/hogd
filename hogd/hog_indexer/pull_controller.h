@@ -40,6 +40,10 @@ public:
 
   void wait_until_caught_up();
   bool wait_until_caught_up_for(std::chrono::milliseconds timeout);
+  // The indexer serves queries. It is ready only after this and its first
+  // catch-up: protocol/operator.x defines STARTING as "not yet able to serve
+  // its role".
+  void mark_serving();
 
 private:
   void run(const std::stop_token &stop);
@@ -49,13 +53,17 @@ private:
   bool wait(std::stop_token stop, std::chrono::milliseconds delay);
   void fail_event_client();
   void mark_caught_up();
-  // A pull succeeded but is behind the event server. The indexer is starting
-  // until its first catch-up and ready after it: lag is not a readiness
-  // condition (protocol/docs/rpc-conventions.md).
+  // A pull succeeded but is behind the event server. Lag is not a readiness
+  // condition (protocol/docs/rpc-conventions.md), so this does not make a
+  // ready indexer not ready.
   void mark_behind();
   // The indexer cannot follow the event server; [detail] says why. The reason
   // stays until a pull succeeds again.
   void mark_not_ready(std::string detail);
+  // Publishes the readiness that the state below implies. Caller holds
+  // wait_mutex_, so publications from the pull thread and mark_serving() are
+  // in state order.
+  void publish_readiness_locked();
   // True once this connection has been answered caught up and nothing has
   // since marked it behind or not ready. Such a pull sends its cursor in the
   // CaughtUp state so the server holds it until the next publication.
@@ -72,6 +80,9 @@ private:
   std::condition_variable_any wake_;
   bool caught_up_ = false;
   bool ever_caught_up_ = false;
+  bool serving_ = false;
+  // Why the last pull failed; empty after a successful pull.
+  std::string not_ready_detail_;
   std::atomic<bool> stopping_ = false;
   std::jthread thread_;
 };

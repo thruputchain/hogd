@@ -363,9 +363,18 @@ IndexerPullController::mark_caught_up()
     std::lock_guard lock(wait_mutex_);
     caught_up_ = true;
     ever_caught_up_ = true;
+    not_ready_detail_.clear();
+    publish_readiness_locked();
   }
-  Health::instance().set_status(Health::Status::kOk)();
   wake_.notify_all();
+}
+
+void
+IndexerPullController::mark_serving()
+{
+  std::lock_guard lock(wait_mutex_);
+  serving_ = true;
+  publish_readiness_locked();
 }
 
 bool
@@ -378,32 +387,42 @@ IndexerPullController::caught_up_now()
 void
 IndexerPullController::mark_behind()
 {
-  bool replaying = false;
-  {
-    std::lock_guard lock(wait_mutex_);
-    caught_up_ = false;
-    replaying = !ever_caught_up_;
-  }
-  if (replaying) {
-    Health::instance().set_status(Health::Status::kStarting,
-                                  "replaying from the event server")();
-  }
-  else {
-    Health::instance().set_status(Health::Status::kOk)();
-  }
+  std::lock_guard lock(wait_mutex_);
+  caught_up_ = false;
+  not_ready_detail_.clear();
+  publish_readiness_locked();
 }
 
 void
 IndexerPullController::mark_not_ready(std::string detail)
 {
-  Health::Status status;
-  {
-    std::lock_guard lock(wait_mutex_);
-    caught_up_ = false;
-    status =
-        ever_caught_up_ ? Health::Status::kError : Health::Status::kStarting;
+  CHECK(!detail.empty());
+  std::lock_guard lock(wait_mutex_);
+  caught_up_ = false;
+  not_ready_detail_ = std::move(detail);
+  publish_readiness_locked();
+}
+
+void
+IndexerPullController::publish_readiness_locked()
+{
+  const bool was_ready = ever_caught_up_ && serving_;
+  if (!not_ready_detail_.empty()) {
+    Health::instance().set_status(was_ready ? Health::Status::kError
+                                            : Health::Status::kStarting,
+                                  not_ready_detail_)();
   }
-  Health::instance().set_status(status, std::move(detail))();
+  else if (!ever_caught_up_) {
+    Health::instance().set_status(Health::Status::kStarting,
+                                  "replaying from the event server")();
+  }
+  else if (!serving_) {
+    Health::instance().set_status(Health::Status::kStarting,
+                                  "not serving queries yet")();
+  }
+  else {
+    Health::instance().set_status(Health::Status::kOk)();
+  }
 }
 
 void

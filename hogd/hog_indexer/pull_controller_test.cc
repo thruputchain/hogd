@@ -694,6 +694,7 @@ TEST(IndexerPullController, ReconnectsAfterEventServerTransportLoss)
   options.caught_up_poll_delay = std::chrono::milliseconds(1);
   IndexerPullController controller(event_addr, *db, failures, options);
   controller.wait_until_caught_up();
+  controller.mark_serving();
   EXPECT_NE(Health::instance().dump_to_string()().find("\"status\":\"ok\""),
             std::string::npos);
 
@@ -753,10 +754,13 @@ TEST(IndexerPullController, StaysReadyWhileFollowing)
       std::string(x23::HostPort{"127.0.0.1", event_port}.show()), *db, failures,
       options);
   controller.wait_until_caught_up();
-  // mark_caught_up publishes kOk just after it wakes the waiter.
-  ASSERT_TRUE(wait_for_condition(
-      [] { return Health::instance().status()() == Health::Status::kOk; },
-      std::chrono::seconds(5)));
+  // Caught up but not serving queries: still starting.
+  const OperatorStatus before_serving = Health::instance().operator_status()();
+  EXPECT_EQ(before_serving.readiness, OperatorReadiness::OPERATOR_STARTING);
+  EXPECT_EQ(std::string_view(before_serving.readiness_detail),
+            "not serving queries yet");
+  controller.mark_serving();
+  ASSERT_EQ(Health::instance().status()(), Health::Status::kOk);
 
   std::atomic<bool> left_ready = false;
   // No sleep between checks: the old per-block flip lasted microseconds.
@@ -797,6 +801,7 @@ TEST(IndexerPullController, ReadyAgainOnFirstBlockAfterRecovery)
   IndexerPullController controller(
       std::string(x23::HostPort{"127.0.0.1", event_port}.show()), *db, failures,
       options);
+  controller.mark_serving();
 
   // The held pull has started, so the indexer has applied the block and
   // nothing has changed its status since.

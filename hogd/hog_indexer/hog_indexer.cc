@@ -70,6 +70,7 @@ indexer_init(const std::string &path, const std::string &event_server_addr,
       make_bind_host_port(bind_ip, block_explorer_port));
   CHECK(actual_block_explorer_port == block_explorer_port ||
         block_explorer_port == 0);
+  pull_controller.mark_serving();
   info("PORT indexer.block_explorer={}", actual_block_explorer_port);
 
   // The indexer is initialized. Now block forever.

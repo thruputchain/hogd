@@ -20,15 +20,6 @@
 #include "x23/progname.h"
 
 namespace hogd {
-namespace {
-
-// Bounds of the operator program's text fields (protocol/operator.x).
-constexpr std::size_t kShortTextMax = 32;
-constexpr std::size_t kTextMax = 64;
-constexpr std::size_t kDetailMax = 256;
-
-} // namespace
-
 OperatorReadiness
 operator_readiness(Health::Status status)
 {
@@ -69,10 +60,10 @@ Health::Health()
     executable_path_(x23::getprogpath())
 {
   // Checked once here so that operator_status() always fits the wire.
-  CHECK_LE(process_name_.size(), kTextMax);
-  CHECK_LE(std::strlen(version::kHogdVersion), kTextMax);
-  CHECK_LE(std::strlen(version::kHogdGitHash), kTextMax);
-  static_assert(version::kHogdProtocolLen <= kShortTextMax);
+  CHECK_LE(process_name_.size(), OperatorText::kMaxSize);
+  CHECK_LE(std::strlen(version::kHogdVersion), OperatorText::kMaxSize);
+  CHECK_LE(std::strlen(version::kHogdGitHash), OperatorText::kMaxSize);
+  static_assert(version::kHogdProtocolLen <= OperatorShortText::kMaxSize);
 }
 
 x23::Async<std::string>
@@ -157,8 +148,8 @@ Health::status()
 x23::Async<void>
 Health::set_role(std::string role, std::string main_position)
 {
-  CHECK_LE(role.size(), kShortTextMax);
-  CHECK_LE(main_position.size(), kTextMax);
+  CHECK_LE(role.size(), OperatorShortText::kMaxSize);
+  CHECK_LE(main_position.size(), OperatorText::kMaxSize);
 
   x23::CoroGuard g;
   co_await g(lock_);
@@ -172,7 +163,7 @@ Health::set_role(std::string role, std::string main_position)
 x23::Async<void>
 Health::set_status(Status status, std::string detail)
 {
-  CHECK_LE(detail.size(), kDetailMax);
+  CHECK_LE(detail.size(), OperatorDetail::kMaxSize);
 
   x23::CoroGuard g;
   co_await g(lock_);
