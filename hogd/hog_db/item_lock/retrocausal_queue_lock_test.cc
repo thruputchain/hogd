@@ -410,6 +410,22 @@ TEST_F(RetrocausalQueueLockTest, ConsumeCommittedBeforeInsertOverBytestring)
                 {.reserved = {0, 12008}, .charged = {-12030, 0}});
 }
 
+// The one delta without contents that the executor sends on its own: a
+// transaction that inserts an entry and consumes it again submits a consume
+// that consumed nothing and no insert, because
+// RetrocausalQueueItem::get_delta leaves self-consumed entries out. The lock
+// keeps that consume, so the insert that follows is priced from the empty
+// queue.
+TEST_F(RetrocausalQueueLockTest,
+       SelfConsumedInsertCommittedBeforeInsertOverBytestring)
+{
+  seed_bytestring(3);
+  ASSERT_EQ(snapshot_price(), 12030);
+
+  expect_booked({consume(0, {}), insert({0xa1})},
+                {.reserved = {0, 12008}, .charged = {-12030, 12008}});
+}
+
 // The same as the first test over the other non-queue type a contract data
 // key can hold: the observer is refunded the nnint (12000) and the insert
 // pays for a one-entry queue (12008).

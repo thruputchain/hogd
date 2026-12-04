@@ -712,6 +712,30 @@ TEST_F(StorageCostAccountingTest, ConsumerAndInserterOverBytestring)
                                    .owner_storage = 0});
 }
 
+// The first committer carries a consume, though one that consumed nothing.
+// The executor submits that, and no insert, for a transaction that inserted
+// an entry and consumed it again: the only delta without contents it sends on
+// its own. The queue ends with the other transaction's entry (12008).
+TEST_F(StorageCostAccountingTest,
+       SelfConsumingInserterAndInserterOverBytestring)
+{
+  expect_every_schedule_ends_with({.at_start = bytestring(3),
+                                   .txs = {consume(0, {}), insert({0xa1})}},
+                                  {.owner_balance = 10'000'022,
+                                   .owner_storage = 12008});
+}
+
+// The same transaction with the block to itself: the bytestring (12030) is
+// replaced by an empty queue and the owner gets its price back once. Two such
+// transactions cannot share a block, since a queue admits one consumer.
+TEST_F(StorageCostAccountingTest, SelfConsumingInserterAloneOverBytestring)
+{
+  expect_schedules_end_with({.at_start = bytestring(3),
+                             .txs = {consume(0, {})}},
+                            {Schedule{0, 0}},
+                            {.owner_balance = 10'012'030, .owner_storage = 0});
+}
+
 // The key already holds a queue: two entries (12016) become three (12024).
 TEST_F(StorageCostAccountingTest, ObserverAndInserterOverQueue)
 {
