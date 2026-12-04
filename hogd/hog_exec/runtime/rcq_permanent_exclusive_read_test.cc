@@ -99,6 +99,8 @@ public:
     write_contract(driver_xdr);
     write_deployment(kDriver, driver_xdr);
     setup_grant_storage_token(kQueueOwner, 1'000'000'000);
+    // Pays for the replay-nonce record of the transactions it roots.
+    setup_grant_storage_token(kDriver, 1'000'000'000);
   }
 
   // What the most recent kPeek / kConsume read returned: the entry's single
