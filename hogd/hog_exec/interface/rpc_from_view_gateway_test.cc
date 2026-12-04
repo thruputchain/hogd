@@ -669,14 +669,27 @@ TEST_F(ViewGatewayRefreshTest, ViewCalldataIsCappedAtTheChainsMaxCalldataLen)
   EXPECT_EQ(refused.error_code(),
             SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput);
 
-  // One oversized call refuses the whole batch.
-  auto batch = ViewGatewayBatchQuery{.calls = {make_read_query(),
-                                               query_with_calldata_len(
-                                                   kDefaultMaxCalldataLen + 1)},
-                                     .min_height = {},
-                                     .budget_millis = 30'000,
-                                     .max_response_bytes = 1'048'576};
-  EXPECT_EQ(gateway.viewgateway_view_batch(std::move(batch))().outcome(),
+  // One oversized call refuses the whole batch. Each call takes half the gas
+  // cap, so only calldata separates the two batches.
+  auto batch_with_calldata_len = [&](size_t len) {
+    auto second = query_with_calldata_len(len);
+    second.invocation.gas_limit = kDefaultMaxTxGas / 2;
+    auto first = make_read_query();
+    first.invocation.gas_limit = kDefaultMaxTxGas / 2;
+    return ViewGatewayBatchQuery{.calls = {first, second},
+                                 .min_height = {},
+                                 .budget_millis = 30'000,
+                                 .max_response_bytes = 1'048'576};
+  };
+  EXPECT_EQ(gateway
+                .viewgateway_view_batch(
+                    batch_with_calldata_len(kDefaultMaxCalldataLen))()
+                .outcome(),
+            ViewGatewayBatchOutcome::ViewGatewayBatchOk);
+  EXPECT_EQ(gateway
+                .viewgateway_view_batch(
+                    batch_with_calldata_len(kDefaultMaxCalldataLen + 1))()
+                .outcome(),
             ViewGatewayBatchOutcome::ViewGatewayBatchInvalidRequest);
 }
 
