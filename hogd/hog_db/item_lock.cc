@@ -168,6 +168,7 @@ try {
       lock_contents_);
 
   if (lock.owns_lock()) {
+    CHECK(change.is_exclusive() || change.is_permanent_exclusive());
     auto target_state = change.is_permanent_exclusive()
                             ? kFinalizedPermamentExclusiveLock
                             : kFinalized;
