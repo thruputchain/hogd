@@ -2,7 +2,6 @@
 
 #pragma once
 
-#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -10,7 +9,6 @@
 
 #include "event_cursor_internal.hh"
 #include "indexer.hh"
-#include "pagination.hh"
 #include "types.hh"
 
 namespace hogd::cursor {
@@ -18,13 +16,6 @@ namespace hogd::cursor {
 // Bumped any time `EventCursorPayload`'s wire shape changes.
 // Cursors with a different schema version are rejected.
 inline constexpr std::uint32_t kCursorVersion = 3;
-
-// Hard cap on accepted cursor bytes.  The encoded form is well
-// below this.  Defined by the protocol, which also bounds
-// PaginationCursor by it at the wire, so oversized client input is
-// rejected during XDR deserialization.
-inline constexpr std::size_t kMaxCursorBytes =
-    static_cast<std::size_t>(kMaxPaginationCursorBytes);
 
 // Hash the event predicate after sorting/deduplicating OR sets and filters.
 // Topic positions and filter grouping retain their meaning.

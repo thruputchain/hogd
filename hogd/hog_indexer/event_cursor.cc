@@ -58,7 +58,7 @@ encode(EventCursorPayload payload)
 std::optional<EventCursorPayload>
 decode(std::string_view bytes)
 {
-  if (bytes.empty() || bytes.size() > kMaxCursorBytes) {
+  if (bytes.empty() || bytes.size() > kMaxPaginationCursorBytes) {
     return std::nullopt;
   }
   EventCursorPayload payload;
