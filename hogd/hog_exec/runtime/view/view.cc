@@ -126,7 +126,7 @@ View::run_view_transaction(StorageSnapshotCache &snapshot_cache,
   auto [res, gas_consumed] = co_await syscall_handler.invoke(
       query.invocation.invoked_address,
       sdk_method_id(query.invocation.entrypoint), query.invocation.gas_limit,
-      query.invocation.calldata, query.invoke_flags,
+      query.invocation.gas_limit, query.invocation.calldata, query.invoke_flags,
       std::move(*forwarded_auth_tokens));
 
   if (!res.has_value()) {
@@ -147,6 +147,14 @@ View::run_view_transaction(StorageSnapshotCache &snapshot_cache,
   // frame that ran carries its outcome (Return / Abort / Fault) via the frame
   // output below.
   SyscallStatus<InvocationFrameStatusCode> const &frame = *res;
+  if (!frame.has_value() && gas_consumed == query.invocation.gas_limit) {
+    // Loading the contract took the whole limit: an out-of-gas fault.
+    ExpectedViewResult result(TransactionViewStatus::Ok);
+    result.result().output =
+        InvocationFrameOutput(InvocationFrameStatusCode::Fault);
+    result.result().gas_consumed = gas_consumed;
+    co_return result;
+  }
   if (!frame.has_value()) {
     info("view transaction failed with SyscallErrorCode::{}",
          frame.error().code());

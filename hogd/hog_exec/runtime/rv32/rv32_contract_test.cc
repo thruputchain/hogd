@@ -98,25 +98,6 @@ TEST_F(Rv32FibonacciTest, FibonacciCalls)
   ASSERT_EQ(commit_res, ExecResult::ExecResultOK);
 }
 
-// The deployment back-pointer exposes the eagerly-built rv32 translation,
-// so the engine reaches a ready-to-instantiate image with no extra lookup.
-TEST_F(Rv32FibonacciTest, DeploymentBackPointerCarriesEagerTranslation)
-{
-  auto contract_addr = deploy_rv32("fibonacci.rv32a", 0);
-
-  auto cache = get_storage_snapshot_cache();
-  auto deployed = cache->try_get_deployed_contract(contract_addr)();
-  ASSERT_TRUE(deployed.has_value());
-  ASSERT_NE(deployed.value(), nullptr);
-  ASSERT_NE(deployed.value()->entry, nullptr);
-  EXPECT_EQ(deployed.value()->hash.contract_type, ContractType::kRv32);
-  EXPECT_TRUE(deployed.value()->entry->prepared.rv32.has_value());
-  // Back-pointer aliases the contract-cache entry the hash lookup returns.
-  auto by_hash = cache->try_get_contract_entry(deployed.value()->hash.hash)();
-  ASSERT_TRUE(by_hash.has_value());
-  EXPECT_EQ(deployed.value()->entry, by_hash.value());
-}
-
 // Verifies the actual returned value: fibonacci(10) == 55, decoded from the
 // root frame's return buffer (CXS-serialized u32).
 TEST_F(Rv32FibonacciTest, FibonacciReturnsCorrectValue)
@@ -148,7 +129,7 @@ TEST_F(Rv32FibonacciTest, SlowFibonacciOutOfGas)
   auto contract_addr = deploy_rv32("fibonacci.rv32a", 0);
   fib_client_t client(contract_addr);
 
-  constexpr GasAmount kGasLimit = 2000;
+  constexpr GasAmount kGasLimit = kContractLoadGas + 2000;
   auto handler = make_new_system_call_handler(
       SignedTransaction{
           .tx = Transaction{.invocation =
@@ -344,7 +325,7 @@ protected:
 
 TEST_F(Rv32ProductionMappingTest, GuestTrapsMapToDeterministic)
 {
-  constexpr GasAmount kGas = 10'000;
+  constexpr GasAmount kGas = kContractLoadGas + 10'000;
   uint64_t seed = 0;
   auto expect_deterministic = [&](std::vector<uint32_t> const &words) {
     auto addr = deploy_words(words, seed++);
@@ -367,11 +348,12 @@ TEST_F(Rv32ProductionMappingTest, ExitSyscallIsDeterministicFault)
   append_syscall(program, {kExitSyscallNo});
   auto addr = deploy_words(program, 0);
 
-  auto result = invoke_deployed(addr, 10'000);
+  constexpr GasAmount kGas = kContractLoadGas + 10'000;
+  auto result = invoke_deployed(addr, kGas);
 
   ASSERT_FALSE(result.is_root_success());
   EXPECT_EQ(result.result_.error().code(), InvokeErrorCode::Deterministic);
-  EXPECT_LT(result.gas_consumed_, 10'000U);
+  EXPECT_LT(result.gas_consumed_, kGas);
 }
 
 TEST_F(Rv32ProductionMappingTest, ZeroMemoryContractVerifiesAndExecutes)
@@ -398,7 +380,7 @@ TEST_F(Rv32ProductionMappingTest, ZeroMemoryContractVerifiesAndExecutes)
   write_deployment(addr, contract);
   setup_grant_storage_token(addr, 1'000'000'000);
 
-  auto result = invoke_deployed(addr, 10'000);
+  auto result = invoke_deployed(addr, kContractLoadGas + 10'000);
   ASSERT_TRUE(result.is_root_success());
 }
 
@@ -408,7 +390,7 @@ TEST_F(Rv32ProductionMappingTest, EmptyReturnSyscallIsSuccess)
   append_syscall(program, {kReturnSyscallNo, 0, 0, 0, 0, 0});
   auto addr = deploy_words(program, 0);
 
-  auto result = invoke_deployed(addr, 10'000);
+  auto result = invoke_deployed(addr, kContractLoadGas + 10'000);
 
   ASSERT_TRUE(result.is_root_success());
 }
@@ -423,7 +405,7 @@ TEST_F(Rv32ProductionMappingTest, HostSyscallOutOfGasConsumesWholeLimit)
   append_syscall(program, {kSha256SyscallNo, 0, 64, 128});
   auto addr = deploy_words(program, 0);
 
-  constexpr GasAmount kGasLimit = 50;
+  constexpr GasAmount kGasLimit = kContractLoadGas + 50;
   auto result = invoke_deployed(addr, kGasLimit);
 
   ASSERT_FALSE(result.is_root_success());
@@ -524,7 +506,7 @@ TEST_F(Rv32ProductionMappingTest, UnboundedLoopIsTerminatedByGasMeter)
   // only the meter can end it.
   auto addr = deploy_words({rv32::test_program::j_type(0, 0)}, 0);
 
-  constexpr GasAmount kGasLimit = 10'000;
+  constexpr GasAmount kGasLimit = kContractLoadGas + 10'000;
   auto result = invoke_deployed(addr, kGasLimit);
 
   ASSERT_FALSE(result.is_root_success());
@@ -604,13 +586,14 @@ TEST_F(Rv32ProductionMappingTest, FailedChildFramesDoNotPoisonLaterInvokes)
                  {kReturnSyscallNo, /*buffer=*/96, /*len=*/24, 0, 0, 0});
   auto addr = deploy_words(program, 0, std::move(initial_memory));
 
+  constexpr GasAmount kGasLimit = (2 * kContractLoadGas) + 100'000;
   auto handler = make_new_system_call_handler(
       SignedTransaction{
           .tx = Transaction{.invocation =
                                 Invocation{
                                     .invoked_address = addr,
                                     .entrypoint = entrypoint_from_method_id(0),
-                                    .gas_limit = 100'000,
+                                    .gas_limit = kGasLimit,
                                     .calldata = Calldata{},
                                 },
                             .uniquifier = make_new_uniquifier()}},
@@ -654,12 +637,15 @@ TEST_F(Rv32ProductionMappingTest, UntranslatableDeployedBlobFailsUnrecoverable)
   write_deployment(addr, contract);
 
   // Every stored contract passed attachment verification, so one that no
-  // longer translates is a node fault: the lookup itself fails rather than
-  // reading as a present deployment.
-  auto deployed =
-      get_storage_snapshot_cache()->try_get_deployed_contract(addr)();
-  ASSERT_FALSE(deployed.has_value());
-  EXPECT_EQ(deployed.error().code(), SystemErrorCode::Unrecoverable);
+  // longer translates is a node fault: loading its code fails rather than
+  // reading as present.
+  auto cache = get_storage_snapshot_cache();
+  auto deployed = cache->try_get_deployed_contract(addr)();
+  ASSERT_TRUE(deployed.has_value());
+  ASSERT_NE(deployed.value(), nullptr);
+  auto entry = cache->try_get_contract_entry(deployed.value()->hash)();
+  ASSERT_FALSE(entry.has_value());
+  EXPECT_EQ(entry.error().code(), SystemErrorCode::Unrecoverable);
 
   auto result = invoke_deployed(addr, 10'000);
   ASSERT_FALSE(result.is_root_success());

@@ -260,7 +260,8 @@ public:
 protected:
   Rv32Context runtime_context_;
 
-  constexpr static GasAmount kGasLimit = 100'000;
+  constexpr static GasAmount kGasLimit = kContractLoadGas + 100'000;
+  constexpr static GasAmount kCallerGasLimit = kGasLimit + kContractLoadGas;
 
   template<typename Trait>
   ContractAddress deploy_sdk_contract(uint64_t addr_seed = 0)
@@ -503,7 +504,7 @@ TEST_F(TraceShapeTest, CrossCallFibonacciTraceIsExact)
   const SignedTransaction tx{
       .tx =
           Transaction{.invocation = caller.make_invocation<u8"call_fibonacci">(
-                          kGasLimit, uint32_t{5}, uint64_t{50'000}),
+                          kCallerGasLimit, uint32_t{5}, uint64_t{50'000}),
                       .uniquifier = make_new_uniquifier()}};
   auto handler = make_new_system_call_handler(tx, runtime_context_);
   handler.enable_tracing();
@@ -530,16 +531,22 @@ TEST_F(TraceShapeTest, CrossCallFibonacciTraceIsExact)
   const Calldata &inner_calldata = inner.calldata;
 
   SyscallTraceVec expected;
-  expected.push_back(get_calldata_entry(99'904, tx.tx.invocation.calldata));
+  expected.push_back(
+      get_calldata_entry(kContractLoadGas + 99'904, tx.tx.invocation.calldata));
   {
-    constexpr std::array<GasAmount, 6> kKeyGas = {99'798, 99'701, 99'599,
-                                                  99'502, 99'405, 99'279};
+    constexpr std::array<GasAmount, 6> kKeyGas = {kContractLoadGas + 99'798,
+                                                  kContractLoadGas + 99'701,
+                                                  kContractLoadGas + 99'599,
+                                                  kContractLoadGas + 99'502,
+                                                  kContractLoadGas + 99'405,
+                                                  kContractLoadGas + 99'279};
     push_static_key_entries(expected, key_name, key_field_tag, storage_key,
                             kKeyGas);
   }
-  expected.push_back(bytestring_get_len_entry(99'003, storage_key, 32, true));
+  expected.push_back(bytestring_get_len_entry(kContractLoadGas + 99'003,
+                                              storage_key, 32, true));
   expected.push_back(
-      bytestring_get_entry(61'476, storage_key,
+      bytestring_get_entry(kContractLoadGas + 61'476, storage_key,
                            std::span<const uint8_t>(fibonacci_addr.begin(),
                                                     fibonacci_addr.end())));
   {
@@ -566,8 +573,8 @@ TEST_F(TraceShapeTest, CrossCallFibonacciTraceIsExact)
     body.invoke().outputs =
         SyscallInvokeOutputs{.child_trace = std::move(child)};
     // The kInvoke entry's gas delta is the child frame's total consumption.
-    expected.push_back(
-        make_entry(61'129, 60'432, std::move(body), ok_status()));
+    expected.push_back(make_entry(kContractLoadGas + 61'129, 60'432,
+                                  std::move(body), ok_status()));
   }
   expected.push_back(get_returned_buffer_entry(60'405, inner_calldata));
   expected.push_back(return_entry(60'166, {}));
@@ -600,7 +607,7 @@ TEST_F(TraceShapeTest, CrossCallOutOfGasChildTraceIsExact)
       .tx = Transaction{
           .invocation =
               caller.make_invocation<u8"call_fibonacci_expect_out_of_gas">(
-                  kGasLimit, uint32_t{20}, uint64_t{1000}),
+                  kCallerGasLimit, uint32_t{20}, uint64_t{1000}),
           .uniquifier = make_new_uniquifier()}};
   auto handler = make_new_system_call_handler(tx, runtime_context_);
   handler.enable_tracing();
@@ -624,16 +631,22 @@ TEST_F(TraceShapeTest, CrossCallOutOfGasChildTraceIsExact)
   const Calldata &inner_calldata = inner.calldata;
 
   SyscallTraceVec expected;
-  expected.push_back(get_calldata_entry(99'872, tx.tx.invocation.calldata));
+  expected.push_back(
+      get_calldata_entry(kContractLoadGas + 99'872, tx.tx.invocation.calldata));
   {
-    constexpr std::array<GasAmount, 6> kKeyGas = {99'766, 99'669, 99'567,
-                                                  99'470, 99'373, 99'247};
+    constexpr std::array<GasAmount, 6> kKeyGas = {kContractLoadGas + 99'766,
+                                                  kContractLoadGas + 99'669,
+                                                  kContractLoadGas + 99'567,
+                                                  kContractLoadGas + 99'470,
+                                                  kContractLoadGas + 99'373,
+                                                  kContractLoadGas + 99'247};
     push_static_key_entries(expected, key_name, key_field_tag, storage_key,
                             kKeyGas);
   }
-  expected.push_back(bytestring_get_len_entry(98'973, storage_key, 32, true));
+  expected.push_back(bytestring_get_len_entry(kContractLoadGas + 98'973,
+                                              storage_key, 32, true));
   expected.push_back(
-      bytestring_get_entry(61'446, storage_key,
+      bytestring_get_entry(kContractLoadGas + 61'446, storage_key,
                            std::span<const uint8_t>(fibonacci_addr.begin(),
                                                     fibonacci_addr.end())));
   {
@@ -658,8 +671,8 @@ TEST_F(TraceShapeTest, CrossCallOutOfGasChildTraceIsExact)
     body.invoke().outputs =
         SyscallInvokeOutputs{.child_trace = std::move(child)};
     // The out-of-gas child consumes its entire 1000-gas limit.
-    expected.push_back(
-        make_entry(61'101, 60'041, std::move(body), ok_status()));
+    expected.push_back(make_entry(kContractLoadGas + 61'101, 60'041,
+                                  std::move(body), ok_status()));
   }
   expected.push_back(return_entry(59'943, {}));
 

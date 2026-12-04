@@ -257,6 +257,7 @@ static_assert(
 // body runs: the consumers here take a 4-byte u32, the callers no arguments.
 constexpr GasAmount kDecodeU32Gas = NativeContractBuilder::decode_gas(4);
 constexpr GasAmount kDecodeNoArgsGas = NativeContractBuilder::decode_gas(0);
+constexpr GasAmount kContractLoadGas = 2 * kDBRPCCost;
 
 TEST_F(NativeContractTest, GasCostsAccumulate)
 {
@@ -307,7 +308,7 @@ TEST_F(NativeContractTest, GasCostsAccumulate)
         if (!r1_status.has_value()) {
           co_return InvokeError{InvokeErrorCode::Deterministic};
         }
-        if (g1 != 100 + kSyscallBaseCost + kDecodeU32Gas) {
+        if (g1 != kContractLoadGas + 100 + kSyscallBaseCost + kDecodeU32Gas) {
           co_return InvokeError{InvokeErrorCode::Deterministic};
         }
 
@@ -385,8 +386,9 @@ TEST_F(NativeContractTest, GasCostsAccumulate)
         if (!invoke_status.has_value()) {
           co_return InvokeError{InvokeErrorCode::Deterministic};
         }
-        if (g != 100 + 200 + 150 + (4 * kSyscallBaseCost) +
-                     (3 * kDecodeU32Gas) + kDecodeNoArgsGas) {
+        if (g != (2 * kContractLoadGas) + 100 + 200 + 150 +
+                     (4 * kSyscallBaseCost) + (3 * kDecodeU32Gas) +
+                     kDecodeNoArgsGas) {
           co_return InvokeError{InvokeErrorCode::Deterministic};
         }
 
@@ -432,9 +434,9 @@ TEST_F(NativeContractTest, GasCostsAccumulate)
 
   auto res = handler.root_invoke()();
   ASSERT_TRUE(res.result_);
-  ASSERT_EQ(res.gas_consumed_, 100 + 200 + 150 + (4 * kSyscallBaseCost) +
-                                   (3 * kDecodeU32Gas) +
-                                   (2 * kDecodeNoArgsGas));
+  ASSERT_EQ(res.gas_consumed_,
+            (3 * kContractLoadGas) + 100 + 200 + 150 + (4 * kSyscallBaseCost) +
+                (3 * kDecodeU32Gas) + (2 * kDecodeNoArgsGas));
 }
 
 TEST_F(NativeContractTest, GasCostsAtBoundary)
@@ -530,7 +532,8 @@ TEST_F(NativeContractTest, GasCostsAtBoundary)
   ASSERT_TRUE(res.result_);
   // Each child's decode plus 255, each invoke's crossing, and the entry's own
   // decode.
-  ASSERT_EQ(res.gas_consumed_, (2 * (kDecodeU32Gas + 255)) +
+  ASSERT_EQ(res.gas_consumed_, (2 * kContractLoadGas) +
+                                   (2 * (kDecodeU32Gas + 255)) +
                                    (2 * kSyscallBaseCost) + kDecodeNoArgsGas);
 }
 

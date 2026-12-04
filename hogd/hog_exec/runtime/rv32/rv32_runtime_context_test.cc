@@ -777,7 +777,7 @@ make_non_mock_contract_xdr()
 }
 
 Transaction
-make_root_transaction(GasAmount gas_limit, Runtime::MethodID method_id = 0,
+make_root_transaction(GasAmount frame_gas, Runtime::MethodID method_id = 0,
                       Calldata calldata = Calldata{}, uint64_t nonce = 1)
 {
   return Transaction{
@@ -785,7 +785,8 @@ make_root_transaction(GasAmount gas_limit, Runtime::MethodID method_id = 0,
           Invocation{
               .invoked_address = kRv32ContractAddress,
               .entrypoint = entrypoint_from_method_id(method_id),
-              .gas_limit = gas_limit,
+              .gas_limit =
+                  NativeContractTestFramework::kContractLoadGas + frame_gas,
               .calldata = std::move(calldata),
           },
       .uniquifier =
@@ -1158,7 +1159,8 @@ TEST_F(Rv32RuntimeContextTest, Sha256ThenReturnTraceIsExact)
       << x23::show(handler.get_trace()->system_calls);
   // return_gas is where the Return syscall starts; the frame ends one
   // crossing below that, which is what the Return itself costs.
-  EXPECT_EQ(result.gas_consumed_, kParityGas - (return_gas - kSyscallBaseCost));
+  EXPECT_EQ(result.gas_consumed_,
+            kContractLoadGas + kParityGas - (return_gas - kSyscallBaseCost));
 
   ASSERT_NE(handler.get_transaction_stats(), nullptr);
   EXPECT_EQ(handler.get_transaction_stats()->invalid_syscall_count, 0);
@@ -1205,7 +1207,8 @@ TEST_F(Rv32RuntimeContextTest, CompiledSha256ReturnTraceIsExact)
       << x23::show(handler.get_trace()->system_calls);
   // return_gas is where the Return syscall starts; the frame ends one
   // crossing below that, which is what the Return itself costs.
-  EXPECT_EQ(result.gas_consumed_, kParityGas - (return_gas - kSyscallBaseCost));
+  EXPECT_EQ(result.gas_consumed_,
+            kContractLoadGas + kParityGas - (return_gas - kSyscallBaseCost));
 
   ASSERT_NE(handler.get_transaction_stats(), nullptr);
   EXPECT_EQ(handler.get_transaction_stats()->invalid_syscall_count, 0);
@@ -1253,7 +1256,8 @@ TEST_F(Rv32RuntimeContextTest, CompiledMultiMethodDispatchTraceIsExact)
       << x23::show(handler.get_trace()->system_calls);
   // return_gas is where the Return syscall starts; the frame ends one
   // crossing below that, which is what the Return itself costs.
-  EXPECT_EQ(result.gas_consumed_, kParityGas - (return_gas - kSyscallBaseCost));
+  EXPECT_EQ(result.gas_consumed_,
+            kContractLoadGas + kParityGas - (return_gas - kSyscallBaseCost));
 
   ASSERT_NE(handler.get_transaction_stats(), nullptr);
   EXPECT_EQ(handler.get_transaction_stats()->invalid_syscall_count, 0);
@@ -1391,8 +1395,9 @@ TEST_F(Rv32RuntimeContextTest, RootInvokeReturnsBufferThroughSystemCallHandler)
 
   ASSERT_TRUE(result.is_root_success());
   // Three argument loads (a0..a2) plus the ecall instruction.
-  EXPECT_EQ(result.gas_consumed_,
-            (4U * rv32::kBaseInstructionGas) + kSyscallBaseCost);
+  EXPECT_EQ(result.gas_consumed_, kContractLoadGas +
+                                      (4U * rv32::kBaseInstructionGas) +
+                                      kSyscallBaseCost);
   auto output = handler.get_most_recent_frame_output();
   ASSERT_EQ(output.status_code(), InvocationFrameStatusCode::Return);
   ASSERT_EQ(output.return_buffer().size(), payload.size());

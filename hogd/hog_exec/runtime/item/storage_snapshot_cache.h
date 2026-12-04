@@ -14,7 +14,6 @@
 #include "hogd/container/synchronized_map.h"
 #include "hogd/crypto/crypto.h"
 #include "hogd/hog_exec/common/status.h"
-#include "hogd/hog_exec/runtime/item/deployed_contract.h"
 #include "hogd/hog_exec/runtime/item/frame_item_key.h"
 #include "hogd/hog_exec/runtime/item/snapshot_storage_item.h"
 #include "hogd/hog_exec/runtime/prepared_contract.h"
@@ -77,7 +76,7 @@ public:
   // negative lookup.
   [[nodiscard]] x23::MaybeAsync<SystemStatus<const ContractCacheEntry *>>
   try_get_contract_entry(SHA256Hash const &hash);
-  [[nodiscard]] x23::MaybeAsync<SystemStatus<const DeployedContract *>>
+  [[nodiscard]] x23::MaybeAsync<SystemStatus<const DeployedContractHash *>>
   try_get_deployed_contract(ContractAddress const &addr);
   // The snapshot item under `key`, probed with the hash the key already
   // carries. The syscall path hands over the FrameItemKey it built for its
@@ -164,7 +163,7 @@ private:
   // read.
   [[nodiscard]] x23::Async<SystemStatus<const ContractCacheEntry *>>
   load_contract_entry(SHA256Hash hash);
-  [[nodiscard]] x23::Async<SystemStatus<const DeployedContract *>>
+  [[nodiscard]] x23::Async<SystemStatus<const DeployedContractHash *>>
   load_deployed_contract(ContractAddress addr);
   [[nodiscard]] x23::Async<SystemStatus<const SnapshotStorageItem *>>
   load_snapshot_item(FrameItemKey key);
@@ -178,11 +177,12 @@ private:
                   std::shared_mutex>
       contract_cache_;
   // Neither does the deployment cache
-  SynchronizedMap<ContractAddress, std::optional<DeployedContract>,
-                  SipHash24Hasher, std::equal_to<>,
-                  std::allocator<std::pair<const ContractAddress,
-                                           std::optional<DeployedContract>>>,
-                  std::shared_mutex>
+  SynchronizedMap<
+      ContractAddress, std::optional<DeployedContractHash>, SipHash24Hasher,
+      std::equal_to<>,
+      std::allocator<std::pair<const ContractAddress,
+                               std::optional<DeployedContractHash>>>,
+      std::shared_mutex>
       deployment_cache_;
 
   // Keyed by the frame key rather than the XDR AddressAndKey: the hasher

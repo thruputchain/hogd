@@ -7,6 +7,7 @@
 #include <optional>
 #include <span>
 #include <type_traits>
+#include <unordered_set>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -23,6 +24,7 @@
 #include "hogd/base/network_config_params.h"
 #include "hogd/base/types.h"
 #include "hogd/container/flat_key_set.h"
+#include "hogd/crypto/crypto.h"
 #include "hogd/hog_exec/common/status.h"
 #include "hogd/hog_exec/components/auth_subtoken.h"
 #include "hogd/hog_exec/components/execution_mode.h"
@@ -329,6 +331,10 @@ public:
   // Should be called from within a syscall, after validate_new_invocation()
   // has admitted the call; invoke() does not repeat those checks.
   //
+  // The caller pays for loading the contract out of [gas_available]; the child
+  // gets [gas_limit], capped by what is left. If the loads take all of
+  // [gas_available], no child runs and all of it is reported spent.
+  //
   // The result layers the two failure channels:
   //  - outer SystemError: a block-ending error (Unrecoverable / Abandon /
   //    ValidationFailure).
@@ -341,8 +347,8 @@ public:
   x23::Async<std::pair<SystemStatus<SyscallStatus<InvocationFrameStatusCode>>,
                        GasAmount>>
   invoke(ContractAddress const &address, Runtime::MethodID method,
-         GasAmount gas_limit, Calldata calldata, InvokeFlagSet flags,
-         ValidatedAuthTokens owned_auth_tokens);
+         GasAmount gas_limit, GasAmount gas_available, Calldata calldata,
+         InvokeFlagSet flags, ValidatedAuthTokens owned_auth_tokens);
 
   // syscall methods: can only be called when call_frame_stack_ is nonempty
   // (i.e. while at least one invoke() is running)
@@ -391,12 +397,13 @@ public:
                             SHA256Hash const &contract_hash);
 
   [[nodiscard]] x23::Async<SystemStatus<SyscallStatus<ContractAddress>>>
-  deploy_contract(SHA256Hash const &nonce, SHA256Hash const &contract_hash);
+  deploy_contract(SHA256Hash const &nonce, SHA256Hash const &contract_hash,
+                  GasAmount &load_gas);
 
   // GetContractHash: the hash of the code an invoke() of addr (the active
   // frame's address if null) would run, else StorageKeyNotExist.
   [[nodiscard]] x23::Async<SystemStatus<SyscallStatus<SHA256Hash>>>
-  get_contract_hash(ContractAddress const *addr);
+  get_contract_hash(ContractAddress const *addr, GasAmount &load_gas);
 
   bool is_read_only() const
   {
@@ -582,6 +589,9 @@ private:
   // Keys this transaction has loaded, rolled-back frames included. See
   // note_item_load().
   FlatKeySet<FrameItemKey> loaded_keys_;
+  // Likewise the deployments and contract code it has loaded.
+  std::unordered_set<ContractAddress, SipHash24Hasher> loaded_deployments_;
+  std::unordered_set<SHA256Hash, SipHash24Hasher> loaded_contracts_;
 
   inline static bool debug_force_commit_abort_{false};
 
@@ -595,6 +605,9 @@ private:
   // block's snapshot cache is not rolled back and serves it, so that is not a
   // second database read and must not be charged as one.
   [[nodiscard]] GasAmount note_item_load(FrameItemKey const &key);
+  [[nodiscard]] GasAmount note_deployment_load(ContractAddress const &addr);
+  // Code this transaction attached is not loaded.
+  [[nodiscard]] GasAmount note_contract_load(SHA256Hash const &hash);
 
   // True if the given replay uniquifier has already expired at the executing
   // block height -- i.e. the HogDb replay cache would reject it as a conflict.
@@ -644,9 +657,9 @@ private:
   // Creates a new runtime if contract is deployed at
   // that address in the current context (i.e. if a contract is deployed there
   // in the snapshot, or by a prior action of the current transaction that was
-  // not rolled back by a revert).
+  // not rolled back by a revert). Adds what its loads cost to [load_gas].
   [[nodiscard]] x23::Async<SystemStatus<std::unique_ptr<Runtime>>>
-  resolve_runtime(ContractAddress const &addr);
+  resolve_runtime(ContractAddress const &addr, GasAmount &load_gas);
 
   // Commit the last call frame, if the last call frame succeeds.
   // Extracts relevant data structures, to prepare for committing the
