@@ -482,7 +482,8 @@ class RetrocausalQueueIt {
 public:
   RetrocausalQueueIt(RetrocausalQueueDelta delta)
     : delta_(std::move(delta)), max_insert_count_(static_cast<uint16_t>(
-                                    delta_.insert.added_entries.size()))
+                                    delta_.insert.added_entries.size())),
+      holds_consumer_slot_(delta_.consume != nullptr)
   {}
 
   HogDbStatus<bool> narrow(const RetrocausalQueueIt &earlier);
@@ -491,11 +492,19 @@ public:
 
   uint16_t max_insert_count() const { return max_insert_count_; }
 
+  // True if this change, or any earlier change of the same transaction it was
+  // narrowed from, consumes. RetrocausalQueueLock keeps the queue's single
+  // consumer slot while this is set, even if a later push dropped the
+  // consume (see narrow()), so rolling back to an earlier push never has to
+  // reclaim a slot another transaction may have taken.
+  bool holds_consumer_slot() const { return holds_consumer_slot_; }
+
 private:
   RetrocausalQueueDelta delta_;
   static_assert(std::numeric_limits<uint16_t>::max() >=
                 kRetrocausalQueueBlockEntriesMaxLen);
   uint16_t max_insert_count_ = 0;
+  bool holds_consumer_slot_ = false;
   // Number of entries consumed from past blocks. Calculated during
   // try_atomic_change_lock and used in commit_change.
   mutable uint64_t consumed_past_entries_{0};

@@ -124,9 +124,8 @@ RetrocausalQueueLock::try_atomic_change_lock(const change_type *before,
   if (!after) {
     // Undo the changes from before.
     CHECK(before != nullptr);
-    auto const &delta = before->delta();
 
-    if (delta.consume) {
+    if (before->holds_consumer_slot()) {
       consumed_.store(false, std::memory_order_relaxed);
     }
 
@@ -149,39 +148,27 @@ RetrocausalQueueLock::try_atomic_change_lock(const change_type *before,
   ScopedUndo undo;
   auto const &delta = after->delta();
 
-  // Check strict single-consumer constraint
-  const bool this_tx_already_consumed =
-      (before != nullptr && before->delta().consume != nullptr);
-  if (delta.consume) {
-    if (consumed_.load(std::memory_order_relaxed) &&
-        !this_tx_already_consumed) {
-      // We must abort to maintain MPSC semantics. If this tx has not consumed
-      // any entries before, then some other transaction set delta.consume.
-      // Hence, there would be two consumers for the block, which is a
-      // conflict.
+  // Check strict single-consumer constraint. Ownership of the slot follows
+  // holds_consumer_slot(), not delta.consume: a later push of the same
+  // transaction may drop its consume (RetrocausalQueueIt::narrow) yet keep
+  // the slot, so that rolling back to the push that consumed cannot fail.
+  const bool this_tx_holds_slot =
+      before != nullptr && before->holds_consumer_slot();
+  if (after->holds_consumer_slot() && !this_tx_holds_slot) {
+    // We must abort to maintain MPSC semantics: if this tx does not hold the
+    // slot, another transaction consumes in this block, and there would be
+    // two consumers for the block.
+    bool expected = false;
+    if (!consumed_.compare_exchange_strong(expected, true)) {
       return ctx.conflict(DbConflictCode::QueueConsumer);
     }
-
-    if (!this_tx_already_consumed) {
-      bool expected = false;
-      if (!consumed_.compare_exchange_strong(expected, true)) {
-        return ctx.conflict(DbConflictCode::QueueConsumer);
-      }
-      undo.push([this] { consumed_.store(false, std::memory_order_relaxed); });
-    }
+    undo.push([this] { consumed_.store(false, std::memory_order_relaxed); });
   }
-  else if (this_tx_already_consumed) {
-    // Update removed the consume.
-    consumed_.store(false, std::memory_order_relaxed);
-    // NOTE: this undo is defensive. Today this branch is only reachable via
-    // pop_subtransactions, whose lock call has new_entries <=
-    // previous_entries (shrink) and thus never hits the overflow check -
-    // no failure path exists downstream. RetrocausalQueueIt::narrow() in
-    // item_change.cc blocks forward drops. The undo preserves the
-    // "ScopedUndo owns rollback" invariant so any future edit that adds a
-    // fallible step after this point stays correct automatically.
-    undo.push([this] { consumed_.store(true, std::memory_order_relaxed); });
-  }
+  // Only rollback_to_savepoint gives up the slot: holds_consumer_slot() never
+  // turns off across a narrowed push. Release it only after every fallible
+  // step below, since another transaction may claim it as soon as it is
+  // released and it could not be taken back.
+  const bool release_slot = this_tx_holds_slot && !after->holds_consumer_slot();
 
   auto r = get_meta(&ctx);
   if (!r.has_value()) {
@@ -369,6 +356,9 @@ RetrocausalQueueLock::try_atomic_change_lock(const change_type *before,
   int128_t standalone_cost =
       ctx.cost_model->get_retrocausal_queue_cost(net_entries);
   undo.disarm();
+  if (release_slot) {
+    consumed_.store(false, std::memory_order_relaxed);
+  }
   return standalone_cost + ctx.item_lock_snapshot_cost;
 }
 
@@ -444,6 +434,13 @@ RetrocausalQueueLock::commit_change(bool /*did_finalize*/,
   size_t excess_reserved = change.max_insert_count() - elements_added;
   if (excess_reserved > 0) {
     reserved_entry_count_.fetch_sub(excess_reserved, std::memory_order_relaxed);
+  }
+
+  // Likewise release a consumer slot the transaction kept only so it could
+  // roll back to a push that consumed (RetrocausalQueueIt::narrow): it
+  // commits without consuming, so another transaction may consume.
+  if (change.holds_consumer_slot() && !has_consume) {
+    consumed_.store(false, std::memory_order_relaxed);
   }
 
   // Track per-entry accounting while entries are still readable.

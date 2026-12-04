@@ -110,6 +110,7 @@ add_library(runtime_test_objects OBJECT
   rcq_interleaving_tests.cc
   rcq_peek_test.cc
   rcq_permanent_exclusive_read_test.cc
+  rcq_recreate_after_consume_test.cc
   rcq_read_test.cc
   rcq_test.cc
   read_only_test.cc

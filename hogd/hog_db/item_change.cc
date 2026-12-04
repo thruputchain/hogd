@@ -160,13 +160,27 @@ RetrocausalQueueIt::narrow(RetrocausalQueueIt const &earlier)
   // of the insert list, so the raw size can shrink. The max preserves the
   // peak for reservation accounting in RetrocausalQueueLock.
   max_insert_count_ = std::max(max_insert_count_, earlier.max_insert_count_);
+  // Likewise the consumer slot: once claimed it is kept until the push that
+  // claimed it is rolled back or the transaction ends.
+  holds_consumer_slot_ = holds_consumer_slot_ || earlier.holds_consumer_slot_;
 
-  // The cumulative delta's consume can only grow within a transaction:
-  // each frame inherits the prior frame's ItemView state (including consume),
-  // and the single-consumer constraint means only one tx per block can consume.
-  // An honest executor never drops or reduces consumes.
+  // Within a transaction each frame inherits the prior frame's ItemView state
+  // (including consume), so the cumulative consume only grows, with one
+  // exception: deleting the queue and inserting into it again builds a fresh
+  // queue (RetrocausalQueueItem::make_fully_consumed_item). That queue keeps a
+  // consume only if the transaction had consumed concurrent entries (carried
+  // in current_block_consumed) or the block-start queue had live entries.
+  // Otherwise the earlier consume removed nothing -- e.g. a TryInvoke child
+  // that consumed only its own insert -- and the later push legitimately
+  // drops it.
+  //
+  // Dropping a consume that removed concurrent entries is never honest: the
+  // replacement queue would still carry them.
   if (earlier.delta_.consume && !delta_.consume) {
-    return std::unexpected(HogDbError{HogDbCode::kInvalidExecutorBehavior});
+    if (!earlier.delta_.consume->current_block_consumed.empty()) {
+      return std::unexpected(HogDbError{HogDbCode::kInvalidExecutorBehavior});
+    }
+    return true;
   }
 
   if (earlier.delta_.consume && delta_.consume) {
