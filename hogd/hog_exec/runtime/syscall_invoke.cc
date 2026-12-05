@@ -172,6 +172,14 @@ syscall_Invoke_inner(SystemCallHandler &syscall_handler,
         WrappedGasAmount{0}};
   }
 
+  // Debited before the copy and kept whatever invoke() decides, so a rejected
+  // or repeated invoke still pays for the bytes it copied (#4609, #4949).
+  const GasAmount copy_gas = GasCost::guest_buffer_copy(input_calldata.size());
+  if (remaining_gas.get() <= copy_gas) {
+    co_return SyscallInnerResult{HostFnError{HostFnErrorCode::OutOfGas},
+                                 remaining_gas};
+  }
+
   Calldata calldata;
   calldata.resize_uninitialized(input_calldata.size());
   if (!input_calldata.empty()) {
@@ -182,15 +190,17 @@ syscall_Invoke_inner(SystemCallHandler &syscall_handler,
                 input_calldata.size());
   }
 
-  auto [invoke_res, gas_amount] = co_await syscall_handler.invoke(
+  auto [invoke_res, child_gas] = co_await syscall_handler.invoke(
       input_address, input_inputs.entrypoint_id,
-      std::min<GasAmount>(input_inputs.gas_limit, remaining_gas.get()),
+      std::min<GasAmount>(input_inputs.gas_limit,
+                          remaining_gas.get() - copy_gas),
       std::move(calldata), input_inputs.flags, std::move(*owned_auth_tokens));
+  const WrappedGasAmount gas_amount{copy_gas + child_gas};
 
   // A SystemError ends execution of the whole block.
   if (!invoke_res.has_value()) {
     co_return SyscallInnerResult{invoke_res.error().to_host_fn_error(),
-                                 WrappedGasAmount{gas_amount}};
+                                 gas_amount};
   }
 
   // A SyscallError means the invoke was rejected before a child frame ran: a
@@ -198,8 +208,7 @@ syscall_Invoke_inner(SystemCallHandler &syscall_handler,
   // other syscall) and report the error code.
   SyscallStatus<InvocationFrameStatusCode> const &frame = *invoke_res;
   if (!frame.has_value()) {
-    co_return SyscallInnerResult{frame.error().code(),
-                                 WrappedGasAmount{gas_amount}};
+    co_return SyscallInnerResult{frame.error().code(), gas_amount};
   }
 
   // A child frame ran. Report its outcome (Return / Abort / Fault) via
@@ -209,7 +218,7 @@ syscall_Invoke_inner(SystemCallHandler &syscall_handler,
   if (!return_buffer_host.has_value()) {
     // Handle the SystemError case
     co_return SyscallInnerResult{return_buffer_host.error().to_host_fn_error(),
-                                 WrappedGasAmount{gas_amount}};
+                                 gas_amount};
   }
 
   SyscallStatus<const ReturnBuffer *> return_buffer = *return_buffer_host;
@@ -225,11 +234,12 @@ syscall_Invoke_inner(SystemCallHandler &syscall_handler,
   // above, so the dereference is safe.
   output_outputs.frame_status = *frame;
   co_return SyscallInnerResult{SyscallErrorCode::kSyscallErrorCodeNone,
-                               WrappedGasAmount{gas_amount}};
+                               gas_amount};
 }
 
 std::pair<HostFnStatus<SyscallErrorCode>, WrappedGasAmount>
 syscall_Return_inner(SystemCallHandler &syscall_handler,
+                     WrappedGasAmount remaining_gas,
                      std::span<const std::byte> input_buffer,
                      bool input_revert_frame,
                      std::span<const std::byte> input_returned_auth_token_ids)
@@ -277,6 +287,12 @@ syscall_Return_inner(SystemCallHandler &syscall_handler,
     return {HostFnError{HostFnErrorCode::Exit}, WrappedGasAmount{0}};
   }
 
+  // Checked before the copy, as on Invoke (#4949).
+  const GasAmount copy_gas = GasCost::guest_buffer_copy(input_buffer.size());
+  if (remaining_gas.get() <= copy_gas) {
+    return {HostFnError{HostFnErrorCode::OutOfGas}, remaining_gas};
+  }
+
   ReturnBuffer buffer;
   buffer.resize_uninitialized(input_buffer.size());
   if (!input_buffer.empty()) {
@@ -290,7 +306,7 @@ syscall_Return_inner(SystemCallHandler &syscall_handler,
   syscall_handler.set_return_buffer(std::move(buffer), input_revert_frame,
                                     std::move(*returned_auth_tokens).release());
 
-  return {HostFnError{HostFnErrorCode::Return}, WrappedGasAmount{0}};
+  return {HostFnError{HostFnErrorCode::Return}, WrappedGasAmount{copy_gas}};
 }
 
 std::pair<HostFnStatus<SyscallErrorCode>, WrappedGasAmount>

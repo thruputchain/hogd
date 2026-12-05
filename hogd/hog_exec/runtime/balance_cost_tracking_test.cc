@@ -1707,12 +1707,12 @@ TEST_F(BalanceCostTrackingTest, UnderfundedBalanceReadFaultsWithoutLoading)
   constexpr static ContractAddress kCallerAddr = make_contract_address(214);
   constexpr static ContractAddress kFreshAddr = make_contract_address(215);
   constexpr static GasAmount kTwoGas = 2;
-  constexpr static GasAmount kCappedCharge = kSyscallBaseCost + kTwoGas;
   // The two reads of kFreshAddr, in order: starved then funded.
   constexpr static std::array<GasAmount, 2> kGasLimits{kTwoGas, UINT64_MAX};
 
   std::array<GasAmount, kGasLimits.size()> charges{};
   std::array<InvocationFrameStatusCode, kGasLimits.size()> statuses{};
+  GasAmount capped_charge = 0;
 
   std::unordered_map<Runtime::MethodID, NativeContract::function_t> fns;
   fns.emplace(
@@ -1721,6 +1721,8 @@ TEST_F(BalanceCostTrackingTest, UnderfundedBalanceReadFaultsWithoutLoading)
 
         auto calldata =
             erc20_meta::make_calldata<u8"get_balance_of">(kFreshAddr);
+        capped_charge = kSyscallBaseCost +
+                        GasCost::guest_buffer_copy(calldata.size()) + kTwoGas;
         for (size_t i = 0; i < kGasLimits.size(); ++i) {
           CopyableInvokeInputs inputs{
               .entrypoint_id =
@@ -1776,7 +1778,7 @@ TEST_F(BalanceCostTrackingTest, UnderfundedBalanceReadFaultsWithoutLoading)
 
   // The starved read faulted, paying only the capped child allowance.
   EXPECT_EQ(statuses[0], InvocationFrameStatusCode::Fault);
-  EXPECT_EQ(charges[0], kCappedCharge);
+  EXPECT_EQ(charges[0], capped_charge);
   EXPECT_LT(charges[0], kDBRPCCost);
 
   // The funded read of the same address still pays the cold-load price, proving
@@ -1940,11 +1942,11 @@ TEST_F(BalanceCostTrackingTest, WarmBalanceReadsChargeStorageAccess)
           }
         }
 
-        // A warm read pays exactly the Invoke crossing, the calldata decode,
-        // the method's one gas unit, and a single flat access charge (no
-        // load_gas once warm).
+        // A warm read pays exactly the Invoke crossing and calldata copy, the
+        // calldata decode, the method's one gas unit, and a single flat access
+        // charge (no load_gas once warm).
         GasAmount const kWarmReadCost =
-            kSyscallBaseCost +
+            kSyscallBaseCost + GasCost::guest_buffer_copy(calldata.size()) +
             NativeContractBuilder::decode_gas(calldata.size()) + 1 +
             kStorageAccessCost;
         EXPECT_EQ(read_costs[1], kWarmReadCost)
