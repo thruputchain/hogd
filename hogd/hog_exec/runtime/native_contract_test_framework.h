@@ -248,7 +248,10 @@ public:
   discard_block(BlockExecutionMode mode =
                     BlockExecutionMode::kBlockExecutionModeProposal);
 
-  [[deprecated("use the Transaction version instead")]] SystemCallHandler
+  // Prefer the Transaction version in new code. This overload is not marked
+  // [[deprecated]]: over 800 test call sites use it, and the attribute never
+  // fired while crypto.h leaked a -Wdeprecated-declarations suppression.
+  SystemCallHandler
   make_new_system_call_handler(SignedTransaction const &tx,
                                RuntimeContext &runtime_context,
                                EphemeralTxIdentifier *identifier = nullptr)
