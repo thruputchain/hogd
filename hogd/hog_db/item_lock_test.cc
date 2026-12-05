@@ -1773,9 +1773,8 @@ TEST(ItemLockTest, RCQConsumeAllocationFailureWithSiblingLeavesConsumerFree)
 // lock finalized. The exclusive commit replaces the bytestring with a
 // one-entry queue (12008 - 12400 = -392) and the other commit adds an entry to
 // that queue (8). If the other commit could reach the queue lock first, the
-// two amounts would swap, and the exclusive transaction would be charged 8
-// against a reservation of max(12008 - 12400, 0) = 0, which InvokeTX::commit
-// CHECKs.
+// two amounts would swap: the other transaction would be booked the type
+// change, and the exclusive one an entry added to a queue that already exists.
 //
 // Only a thread held up between publishing the state and committing on the
 // typed lock would open that window, so the test can only try: it races the
@@ -1872,6 +1871,62 @@ TEST(ItemLockTest, ExclusiveCommitIsFirstOnTheTypedLock)
   other.join();
 
   EXPECT_TRUE(overtaken.empty()) << overtaken;
+}
+
+// The order that ExclusiveCommitIsFirstOnTheTypedLock races for, checked on
+// one thread: an exclusive commit publishes kFinalized, which lets other
+// transactions onto the typed lock, only after it has committed there.
+//
+// Each round fails one more allocation of the commit and requires the lock to
+// be unpublished afterwards. The queue lock allocates to store the inserted
+// entry, so a commit that publishes first fails here in every run.
+TEST(ItemLockTest, ExclusiveCommitAllocationFailureLeavesLockUnpublished)
+{
+#if HOGD_SANITIZER_OWNS_OPERATOR_NEW
+  GTEST_SKIP() << "faulting an allocation means replacing the global operator "
+                  "new, which the sanitizer runtime already defines";
+#else
+  static constexpr StorageCostModel kCostModel =
+      StorageCostModel(12000, 10, 8, 7, 1234);
+  constexpr int128_t kSnapshotCost = 12400;
+  constexpr int128_t kExclusiveCharge = 12008 - 12400;
+
+  static const ItemKey key = make_item_key(make_address(4987), 0);
+  const LockContext ctx(test_dao(), 0, key, &kCostModel);
+
+  int faulted = 0;
+  for (int nth = 0;; nth++) {
+    ItemLock lock(kSnapshotCost);
+    auto deletion = make_deletion_change();
+    ASSERT_TRUE(
+        lock.try_atomic_change_lock(nullptr, &deletion, ctx).has_value());
+    auto inserted = make_rcq_insert_change(0xa1);
+    ASSERT_TRUE(inserted.narrow(deletion).has_value());
+    ASSERT_TRUE(inserted.is_exclusive());
+    ASSERT_FALSE(inserted.is_permanent_exclusive());
+    ASSERT_TRUE(
+        lock.try_atomic_change_lock(&deletion, &inserted, ctx).has_value());
+
+    HogDbStatus<int128_t> charged = HogDbError{HogDbCode::kInternal};
+    {
+      test::ScopedAllocationFailure fail_nth_allocation(nth);
+      charged = lock.commit_change(std::move(inserted), ctx);
+    }
+    if (charged.has_value()) {
+      // The commit made fewer than nth+1 allocations: each has now failed
+      // once.
+      EXPECT_TRUE(lock.is_finalized());
+      EXPECT_EQ(charged.value(), kExclusiveCharge);
+      break;
+    }
+    faulted++;
+    EXPECT_TRUE(charged.error() == HogDbError{HogDbCode::kInternal})
+        << "allocation " << nth << ": " << charged.error();
+    ASSERT_FALSE(lock.is_finalized()) << "the commit failed at allocation "
+                                      << nth << " and left the lock published";
+  }
+  EXPECT_GT(faulted, 0);
+#endif
 }
 
 } // namespace hogd
