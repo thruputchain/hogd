@@ -4,8 +4,11 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <unordered_map>
 #include <utility>
+#include <vector>
 
+#include "address_auth.hh"
 #include "built_contracts/contract_loader.h"
 #include "consensus.hh"
 #include "contract.hh"
@@ -323,6 +326,51 @@ TEST_F(GenesisConfigValidationTest, AcceptsOnlyTheOldestRv32ArtifactVersion)
       config, ConfigParamID::kConfigParamMaxRv32ArtifactVersion,
       kMinRv32ArtifactVersion);
   EXPECT_EQ(load(config, std::nullopt), DbSchedResult::DbSchedResultOK);
+}
+
+// Genesis writes its deployments outside any block, so it writes their
+// refcount rows itself: each code hash the prerequisites deploy is counted once
+// per address. The default wallet's code is written but deployed to no
+// address (an address with no metadata row runs it implicitly), so it has no
+// refcount row.
+TEST_F(GenesisConfigValidationTest, WritesRefcountsForGenesisDeployments)
+{
+  ASSERT_EQ(load(stock_network_config(), std::nullopt),
+            DbSchedResult::DbSchedResultOK);
+
+  GenesisConfiguration genesis = GenesisConfigurationBuilder().build(
+      NetworkHash{}, StorageCostModel::default_cost_model(),
+      *load_stock_genesis_root_contract(), stock_network_config());
+  std::unordered_map<SHA256Hash, uint64_t, SipHash24Hasher> deployed;
+  std::vector<SHA256Hash> written;
+  visit_genesis_execution_prerequisites(
+      genesis,
+      [&written](std::shared_ptr<const Contract> const &contract) {
+        written.push_back(sha256(*contract));
+      },
+      [&deployed](ContractAddress const & /*address*/,
+                  DeployedContractHash const &hash) { ++deployed[hash.hash]; },
+      [](ContractAddress const & /*address*/,
+         AddressAuthData const & /*auth*/) {});
+  ASSERT_FALSE(deployed.empty());
+
+  HogDbDAO &db = ctx_opt_->get_db();
+  for (auto const &[hash, count] : deployed) {
+    auto stored = db.read_contract_refcount(hash);
+    ASSERT_TRUE(stored);
+    EXPECT_EQ(*stored, count);
+  }
+  for (auto const &hash : written) {
+    if (deployed.contains(hash)) {
+      continue;
+    }
+    auto stored = db.read_contract_refcount(hash);
+    ASSERT_TRUE(stored);
+    EXPECT_EQ(*stored, 0U);
+  }
+  auto wallet = db.read_contract_refcount(native_default_wallet_hash().hash);
+  ASSERT_TRUE(wallet);
+  EXPECT_EQ(*wallet, 0U);
 }
 
 // The stock wallet is written among the genesis prerequisites, so a genesis

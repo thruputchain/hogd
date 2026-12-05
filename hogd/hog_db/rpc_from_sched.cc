@@ -497,6 +497,21 @@ HogDbSchedRpc::dbsched_load_genesis_configuration(
         if (auto r = ctx_.get_db().write_address_metadata(address, hash); !r) {
           error("failed to write genesis deployment: {}", r.error());
           failure = true;
+          return;
+        }
+        // These deployments are written outside any block, so count them here
+        // the way BlockTX counts a block's deployments.
+        auto count = ctx_.get_db().read_contract_refcount(hash.hash);
+        if (!count) {
+          error("failed to read genesis contract refcount: {}", count.error());
+          failure = true;
+          return;
+        }
+        if (auto r =
+                ctx_.get_db().write_contract_refcount(hash.hash, *count + 1);
+            !r) {
+          error("failed to write genesis contract refcount: {}", r.error());
+          failure = true;
         }
       },
       [&](ContractAddress const &address, AddressAuthData const &auth) {
