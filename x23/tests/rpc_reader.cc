@@ -500,14 +500,22 @@ TEST_F(ReaderTest, BoundsReadAheadAfterLargeRecord)
 
   Pair p;
   OrderingServer server;
+  // The socket must hold both later calls while the reader is held,
+  // which is more than its default buffers do on macOS.
+  constexpr int kSockBuf = 1 << 19;
+  for (int fd : {p.stream_fd, p.peer.get()})
+    for (int opt : {SO_SNDBUF, SO_RCVBUF})
+      setsockopt(fd, SOL_SOCKET, opt, &kSockBuf, sizeof(kSockBuf));
   rpc_stream(cp_, p.stream_fd)->server(&server);
 
   ASSERT_TRUE(fullwrite(p.peer, echo_call(1, pattern(kGrow, 1))));
   server.grown_.acquire();
   Buf both = echo_call(2, pattern(8, 2));
   append(&both, echo_call(3, pattern(kLarge, 3)));
-  ASSERT_TRUE(fullwrite(p.peer, both));
+  // Fail rather than hang if they do not fit.
+  const ssize_t n = send(p.peer.get(), both.data(), both.size(), MSG_DONTWAIT);
   server.queued_.release();
+  ASSERT_EQ(n, ssize_t(both.size()));
 
   EXPECT_EQ(read_echo_reply(p.peer).first, 1U);
   EXPECT_EQ(read_echo_reply(p.peer).first, 2U);
