@@ -24,6 +24,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -33,7 +34,9 @@
 #include <map>
 #include <numeric>
 #include <ostream>
+#include <span>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -141,6 +144,103 @@ ItemChange
 empty_delta()
 {
   return ItemChange(RetrocausalQueueIt(RetrocausalQueueDelta{}));
+}
+
+// A transaction that appends one entry per tag in [inserted] and consumes the
+// entries tagged [consumed_again] back out of its own inserts.
+// [stored_blocks_drained] is as for consume().
+ItemChange
+insert_and_consume(uint64_t stored_blocks_drained,
+                   std::initializer_list<uint8_t> inserted,
+                   std::initializer_list<uint8_t> consumed_again)
+{
+  RetrocausalQueueDelta delta = delta_with_inserts(inserted);
+  delta.consume.emplace();
+  delta.consume->past_block_consume.max_fully_consumed_block_number =
+      stored_blocks_drained;
+  for (uint8_t tag : consumed_again) {
+    delta.consume->current_block_consumed.push_back(QueueEntry{tag});
+  }
+  return ItemChange(RetrocausalQueueIt(std::move(delta)));
+}
+
+// A transaction that consumes the first [stored_entries] entries of stored
+// block 1 and appends one entry per tag.
+ItemChange
+consume_stored_and_insert(uint32_t stored_entries,
+                          std::initializer_list<uint8_t> tags)
+{
+  RetrocausalQueueDelta delta = delta_with_inserts(tags);
+  delta.consume.emplace();
+  delta.consume->past_block_consume.partial_consumed_number = stored_entries;
+  return ItemChange(RetrocausalQueueIt(std::move(delta)));
+}
+
+// What an earlier push of the same transaction left at the key, making a
+// later queue change exclusive (see ItemChange::narrow).
+enum class NarrowedAgainst : uint8_t {
+  // An earlier change of another type.
+  kDeletion,
+  kBytestring,
+  kNNInt,
+  // An earlier queue change that was itself exclusive by narrowing.
+  kNarrowedQueue,
+  // An earlier queue change that carried StorageDeltaFlags::ExclusiveLock,
+  // which the later one does not inherit.
+  kPermanentQueue,
+};
+
+constexpr std::array kEveryNarrowing = {
+    NarrowedAgainst::kDeletion,       NarrowedAgainst::kBytestring,
+    NarrowedAgainst::kNNInt,          NarrowedAgainst::kNarrowedQueue,
+    NarrowedAgainst::kPermanentQueue,
+};
+
+std::string_view
+name_of(NarrowedAgainst narrowing)
+{
+  switch (narrowing) {
+  case NarrowedAgainst::kDeletion:
+    return "after a deletion";
+  case NarrowedAgainst::kBytestring:
+    return "after a bytestring write";
+  case NarrowedAgainst::kNNInt:
+    return "after an nnint128 write";
+  case NarrowedAgainst::kNarrowedQueue:
+    return "after a deletion and a queue change";
+  case NarrowedAgainst::kPermanentQueue:
+    return "after a queue change with the ExclusiveLock flag";
+  }
+  return "?";
+}
+
+// The changes one transaction pushed for the key before the queue change
+// under test, oldest first.
+std::vector<ItemChange>
+earlier_pushes(NarrowedAgainst narrowing)
+{
+  std::vector<ItemChange> pushes;
+  switch (narrowing) {
+  case NarrowedAgainst::kDeletion:
+    pushes.emplace_back(Deletion{});
+    break;
+  case NarrowedAgainst::kBytestring:
+    pushes.emplace_back(
+        Bytes(std::as_bytes(std::span(std::string_view("earlier")))));
+    break;
+  case NarrowedAgainst::kNNInt:
+    pushes.emplace_back(NNInt128(0, 5));
+    break;
+  case NarrowedAgainst::kNarrowedQueue:
+    pushes.emplace_back(Deletion{});
+    pushes.push_back(empty_delta());
+    break;
+  case NarrowedAgainst::kPermanentQueue:
+    pushes.push_back(empty_delta());
+    pushes.back().set_permanent_exclusive();
+    break;
+  }
+  return pushes;
 }
 
 // Whether every transaction reserves before any commits, or each reserves
@@ -325,6 +425,98 @@ protected:
         << testing::PrintToString(wrong_totals);
     EXPECT_TRUE(over_reservation.empty())
         << testing::PrintToString(over_reservation);
+  }
+
+  // Reserves the earlier pushes [narrowing] stands for and then [change],
+  // narrowed as InvokeTX::request_change narrows it. Returns what [change]
+  // reserved; with [permanent] it also carries the ExclusiveLock flag.
+  int64_t reserve_narrowed(ItemLock &lock, NarrowedAgainst narrowing,
+                           ItemChange &change, bool permanent = false)
+  {
+    std::vector<ItemChange> pushes = earlier_pushes(narrowing);
+    int64_t reserved = reserve(lock, pushes.front());
+    for (size_t i = 1; i <= pushes.size(); ++i) {
+      ItemChange &next = i < pushes.size() ? pushes[i] : change;
+      if (&next == &change && permanent) {
+        next.set_permanent_exclusive();
+      }
+      if (!next.narrow(pushes[i - 1]).has_value()) {
+        ADD_FAILURE() << "push " << i << " does not narrow";
+        return kRefused;
+      }
+      auto modified =
+          lock.try_atomic_change_lock(&pushes[i - 1], &next, context());
+      if (!modified.has_value()) {
+        ADD_FAILURE() << "lock refused push " << i << ": "
+                      << std::format("{}", modified.error());
+        return kRefused;
+      }
+      reserved = narrow(*modified);
+    }
+    EXPECT_TRUE(change.is_exclusive());
+    EXPECT_EQ(change.is_permanent_exclusive(), permanent);
+    return reserved;
+  }
+
+  // What [change] reserves as the first change on a lock for key_ that other
+  // transactions can share.
+  int64_t reserve_shared(const ItemChange &change)
+  {
+    EXPECT_FALSE(change.is_exclusive());
+    ItemLock lock(snapshot());
+    return reserve(lock, change);
+  }
+
+  // The queue changes a transaction can make over the item seeded at key_,
+  // each with a description. [stored_entries] is the length of the queue
+  // seeded there (in stored block 1), or 0 if the key holds something else or
+  // nothing.
+  static std::vector<std::pair<std::string, ItemChange>>
+  queue_changes(uint32_t stored_entries)
+  {
+    const uint64_t stored_blocks = stored_entries > 0 ? 1 : 0;
+    std::vector<std::pair<std::string, ItemChange>> changes;
+    changes.emplace_back("one insert", insert({0xa1}));
+    changes.emplace_back("three inserts", insert({0xa1, 0xa2, 0xa3}));
+    changes.emplace_back("two inserts, one consumed again",
+                         insert_and_consume(stored_blocks, {0xa1, 0xa2},
+                                            {0xa1}));
+    changes.emplace_back("one insert, consumed again",
+                         insert_and_consume(stored_blocks, {0xa1}, {0xa1}));
+    changes.emplace_back("no insert", empty_delta());
+    if (stored_entries > 0) {
+      // What the executor pushes for a transaction that deletes the queue
+      // and then inserts into the key again.
+      changes.emplace_back("stored queue drained, one insert",
+                           insert_and_consume(stored_blocks, {0xa1}, {}));
+      changes.emplace_back("one stored entry consumed, one insert",
+                           consume_stored_and_insert(1, {0xa1}));
+    }
+    return changes;
+  }
+
+  // Expects every queue change over the item seeded at key_ to reserve the
+  // same when narrowing made it exclusive as on a shared lock (for one
+  // insert, [one_insert_price]), and its commit to stay within that.
+  void expect_narrowed_reserves_what_shared_reserves(uint32_t stored_entries,
+                                                     int64_t one_insert_price)
+  {
+    EXPECT_EQ(reserve_shared(insert({0xa1})), one_insert_price);
+
+    for (auto narrowing : kEveryNarrowing) {
+      for (auto const &[what, change] : queue_changes(stored_entries)) {
+        SCOPED_TRACE(std::format("{}, {}", what, name_of(narrowing)));
+        const int64_t shared = reserve_shared(change);
+
+        ItemLock lock(snapshot());
+        ItemChange narrowed = change;
+        const int64_t reserved = reserve_narrowed(lock, narrowing, narrowed);
+        EXPECT_EQ(reserved, shared)
+            << "a validator pushes this change once, not exclusive, and has "
+               "to reserve the shared amount for it";
+        EXPECT_LE(commit(lock, narrowed), reserved);
+      }
+    }
   }
 
   // Four transactions whose commits may arrive in any order: 0 only observes
@@ -524,6 +716,113 @@ TEST_F(RetrocausalQueueLockTest, ExclusiveEmptyQueueCommittedBeforeInsert)
   ItemChange inserted = insert({0xa1});
   EXPECT_EQ(reserve(lock, inserted), 12008);
   EXPECT_EQ(commit(lock, inserted), 12008);
+}
+
+// A queue change that is exclusive by narrowing reserves the shared price,
+// as a validator's single push of it does. The key held a 40-byte bytestring.
+TEST_F(RetrocausalQueueLockTest, QueueInsertNarrowedAfterDeletionOverBytestring)
+{
+  seed_bytestring(40);
+  ASSERT_EQ(snapshot_price(), 12400);
+  ItemLock lock(snapshot());
+
+  ItemChange inserted = insert({0xa1});
+  EXPECT_EQ(reserve_narrowed(lock, NarrowedAgainst::kDeletion, inserted), 12008)
+      << "the validator's single push reserves 12008";
+  // The commit still charges the difference between the two items.
+  EXPECT_EQ(commit(lock, inserted), 12008 - 12400);
+
+  // The lock is an ordinary finalized one: a second transaction inserts.
+  ItemChange second = insert({0xb2});
+  EXPECT_EQ(reserve(lock, second), 12008);
+  EXPECT_EQ(commit(lock, second), 8);
+}
+
+TEST_F(RetrocausalQueueLockTest,
+       NarrowedQueueChangeReservesSharedPriceOverBytestring)
+{
+  seed_bytestring(40);
+  ASSERT_EQ(snapshot_price(), 12400);
+  expect_narrowed_reserves_what_shared_reserves(0, 12008);
+}
+
+TEST_F(RetrocausalQueueLockTest,
+       NarrowedQueueChangeReservesSharedPriceOverNNInt)
+{
+  seed_nnint(7);
+  ASSERT_EQ(snapshot_price(), 12000);
+  expect_narrowed_reserves_what_shared_reserves(0, 12008);
+}
+
+TEST_F(RetrocausalQueueLockTest,
+       NarrowedQueueChangeReservesSharedPriceOverQueue)
+{
+  seed_queue({0x01, 0x02});
+  ASSERT_EQ(snapshot_price(), 12016);
+  expect_narrowed_reserves_what_shared_reserves(2, 12008);
+}
+
+// Over a key that holds nothing the two prices agree whenever the change
+// leaves a queue behind, so this passed before the fix as well.
+TEST_F(RetrocausalQueueLockTest,
+       NarrowedQueueChangeReservesSharedPriceOverAbsentKey)
+{
+  ASSERT_EQ(snapshot_price(), 0);
+  expect_narrowed_reserves_what_shared_reserves(0, 12008);
+}
+
+// A queue change that carries the ExclusiveLock flag keeps the key to itself
+// for the rest of the block, in proposal and in validation mode alike, so it
+// keeps the tight price: the queue it leaves behind less the item it replaces,
+// which may be a refund.
+TEST_F(RetrocausalQueueLockTest, PermanentExclusiveQueueChangeKeepsTightPrice)
+{
+  seed_bytestring(40);
+  ASSERT_EQ(snapshot_price(), 12400);
+
+  // As the transaction's only change of the key.
+  {
+    ItemLock lock(snapshot());
+    ItemChange inserted = insert({0xa1});
+    inserted.set_permanent_exclusive();
+    EXPECT_EQ(reserve(lock, inserted), 12008 - 12400);
+    EXPECT_EQ(commit(lock, inserted), 12008 - 12400);
+  }
+
+  // After earlier pushes of the same transaction, whatever they were.
+  for (auto narrowing : kEveryNarrowing) {
+    SCOPED_TRACE(name_of(narrowing));
+    ItemLock lock(snapshot());
+    ItemChange inserted = insert({0xa1, 0xa2});
+    EXPECT_EQ(reserve_narrowed(lock, narrowing, inserted, /*permanent=*/true),
+              12016 - 12400);
+    EXPECT_EQ(commit(lock, inserted), 12016 - 12400);
+  }
+}
+
+TEST_F(RetrocausalQueueLockTest,
+       PermanentExclusiveQueueChangeKeepsTightPriceOverQueue)
+{
+  seed_queue({0x01, 0x02});
+  ASSERT_EQ(snapshot_price(), 12016);
+
+  // One more entry in a queue of two: 12024 - 12016.
+  for (auto narrowing : kEveryNarrowing) {
+    SCOPED_TRACE(name_of(narrowing));
+    ItemLock lock(snapshot());
+    ItemChange inserted = insert({0xa1});
+    EXPECT_EQ(reserve_narrowed(lock, narrowing, inserted, /*permanent=*/true),
+              8);
+    EXPECT_EQ(commit(lock, inserted), 8);
+  }
+
+  // The queue deleted and started again with one entry: 12008 - 12016.
+  ItemLock lock(snapshot());
+  ItemChange restarted = insert_and_consume(1, {0xa1}, {});
+  EXPECT_EQ(reserve_narrowed(lock, NarrowedAgainst::kDeletion, restarted,
+                             /*permanent=*/true),
+            -8);
+  EXPECT_EQ(commit(lock, restarted), -8);
 }
 
 // ItemLock::commit_change promises to return no more than
