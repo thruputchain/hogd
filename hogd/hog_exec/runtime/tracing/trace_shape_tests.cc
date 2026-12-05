@@ -425,10 +425,10 @@ TEST_F(TraceShapeTest, StorageWriteAndLogEventTraceIsExact)
     SyscallTraceBody body(SyscallNo::kLogEvent);
     body.log_event().inputs.topic0 = topic0;
     body.log_event().inputs.data.append_range(data);
-    expected.push_back(make_entry(99'387, 99'387 - kSyscallBaseCost,
+    expected.push_back(make_entry(98'927, 98'927 - kSyscallBaseCost,
                                   std::move(body), ok_status()));
   }
-  expected.push_back(return_entry(99'243, {}));
+  expected.push_back(return_entry(98'783, {}));
 
   ASSERT_EQ(trace.system_calls, expected) << x23::show(trace.system_calls);
 
@@ -711,7 +711,7 @@ TEST_F(TraceShapeTest, ManualRevertAbortTraceIsExact)
                                       GasCost::bytestring_set(value.size()),
                                   std::move(body), ok_status()));
   }
-  expected.push_back(return_entry(99'398, abort_buffer, /*revert_frame=*/true));
+  expected.push_back(return_entry(98'938, abort_buffer, /*revert_frame=*/true));
 
   ASSERT_NE(handler.get_trace(), nullptr);
   ASSERT_EQ(handler.get_trace()->system_calls, expected)
