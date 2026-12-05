@@ -41,6 +41,7 @@
 #include "hogd/base/chunked_vector.h"
 #include "hogd/base/coropoll.h"
 #include "hogd/base/log.h"
+#include "hogd/base/network_config_params.h"
 #include "hogd/base/rpc_server.h"
 #include "hogd/base/test.h"
 #include "hogd/base/types.h"
@@ -2636,6 +2637,37 @@ TEST(Mempool, ValidateMalformedProposalDecodeReturnsInvalid)
                                                                proposal)();
   EXPECT_EQ(res_validate.outcome(),
             SchedulerValidationResult::SchedulerValidationMalformed);
+}
+
+// Empty segments are legal, but each costs a SHA-256 when the batch is hashed,
+// so the network config bounds how many a proposal batch may have (#4921).
+TEST(Mempool, ValidateRejectsBatchOverSegmentLimit)
+{
+  MempoolTestInfra server;
+  const SchedulerGetTipResult tip =
+      server.mempool_coord_rpc().schedcoord_get_tip()();
+  ASSERT_EQ(tip.outcome(), SchedulerGetTipOutcome::SchedulerGetTipOK);
+  const DbTip parent = tip.db_tip();
+  const SchedulerProposalResult nomination = propose_block(server, parent);
+  ASSERT_EQ(nomination.outcome(),
+            SchedulerProposalOutcome::SchedulerProposalOK);
+
+  Proposal proposal = nomination.proposed_block().proposal;
+  ParallelBatch &batch = proposal.transactions.signed_hash;
+  ASSERT_TRUE(batch.segment_tokens.empty());
+  batch.segment_tokens.resize(kDefaultMaxBatchSegments + 1, 0);
+  batch.segment_bytes.resize(kDefaultMaxBatchSegments + 1, 0);
+  EXPECT_EQ(server.mempool_coord_rpc()
+                .schedulercoord_validate_block(parent.id, proposal)()
+                .outcome(),
+            SchedulerValidationOutcome::SchedulerValidationMalformed);
+
+  batch.segment_tokens.pop_back();
+  batch.segment_bytes.pop_back();
+  EXPECT_EQ(server.mempool_coord_rpc()
+                .schedulercoord_validate_block(parent.id, proposal)()
+                .outcome(),
+            SchedulerValidationOutcome::SchedulerValidationOK);
 }
 
 TEST(Mempool, ValidateMismatchedProposalCountsReturnsInvalid)
