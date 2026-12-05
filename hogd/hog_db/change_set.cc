@@ -1,15 +1,20 @@
 #include "hogd/hog_db/change_set.h"
 
 #include <cstddef>
+#include <limits>
 #include <span>
 #include <vector>
 
+#include "types.hh"
+
 #include "hogd/base/log.h"
+#include "hogd/base/string.h"
 #include "hogd/base/types.h"
 #include "hogd/crypto/lthash16.h"
 #include "hogd/hog_db/byte_arena.h"
 #include "hogd/hog_db/hog_db_dao.h"
 #include "hogd/hog_db/materialized_change.h"
+#include "hogd/hog_db/status.h"
 #include "hogd/ramdb/db_status.h"
 
 namespace hogd {
@@ -73,6 +78,57 @@ void // NOLINTNEXTLINE(misc-include-cleaner)
 ChangeSet::reserve(size_t n)
 {
   changes_->reserve(n);
+}
+
+void
+ChangeSet::add_contract_refcount_delta(const SHA256Hash &hash, int64_t delta)
+{
+  refcount_deltas_->with(
+      [&](RefcountDeltas &deltas) { deltas[hash] += delta; });
+}
+
+HogDbStatus<void>
+ChangeSet::stage_contract_refcounts()
+{
+  // Every lock has staged, so take the summed deltas and stage each hash once.
+  const RefcountDeltas deltas = refcount_deltas_->exchange({});
+  for (auto const &[hash, delta] : deltas) {
+    if (delta == 0) {
+      continue;
+    }
+    // The parent state's count. Nothing has applied this block's changes yet,
+    // and this is the only place a refcount row is staged.
+    auto base = dao_->read_contract_refcount(hash);
+    if (!base) {
+      return base.error();
+    }
+    const int128_t count = int128_t{*base} + delta;
+    // A count below zero means a release without a matching reference, and
+    // one above UINT64_MAX cannot happen (it counts addresses). Either is a
+    // bug in hog_db, not something a transaction can cause.
+    if (count < 0 || count > int128_t{std::numeric_limits<uint64_t>::max()}) {
+      error("contract refcount out of range: hash {} count {} delta {}",
+            encode_hex(std::as_bytes(std::span(hash))), *base, delta);
+      return HogDbError(HogDbCode::kInternal);
+    }
+
+    auto key = make_contract_refcount_key(hash);
+    if (count == 0) {
+      remove(key);
+    }
+    else {
+      put(key, kNNInt128,
+          contract_refcount_to_xdr_bytes(static_cast<uint64_t>(count)));
+    }
+  }
+  return {};
+}
+
+bool
+ChangeSet::has_unstaged_contract_refcounts()
+{
+  return !refcount_deltas_->with(
+      [](const RefcountDeltas &deltas) { return deltas.empty(); });
 }
 
 LtHash16

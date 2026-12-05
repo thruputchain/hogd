@@ -104,7 +104,8 @@ enum class ItemKeyType {
   kItemKeyTypeAddressAuthData = 2,
   kItemKeyTypeAddressMetadata = 3,
   kItemKeyTypeContractCode = 4,
-  kItemKeyTypeContractRefcount = 5,
+  // 5 was kItemKeyTypeContractRefcount. Contract refcounts are not item
+  // locks; ChangeSet derives them from deployments as a block stages.
   kItemKeyTypeReplayCache = 6,
 };
 
@@ -126,8 +127,6 @@ template<> struct std::formatter<hogd::ItemKeyType> {
       return format_to(ctx.out(), "kItemKeyTypeAddressMetadata");
     case hogd::ItemKeyType::kItemKeyTypeContractCode:
       return format_to(ctx.out(), "kItemKeyTypeContractCode");
-    case hogd::ItemKeyType::kItemKeyTypeContractRefcount:
-      return format_to(ctx.out(), "kItemKeyTypeContractRefcount");
     case hogd::ItemKeyType::kItemKeyTypeReplayCache:
       return format_to(ctx.out(), "kItemKeyTypeReplayCache");
     }
@@ -158,7 +157,6 @@ public:
     // These ItemKeyTypes use the .addr field, but as a SHA256Hash,
     // not an Address.
     case ItemKeyType::kItemKeyTypeContractCode:
-    case ItemKeyType::kItemKeyTypeContractRefcount:
     case ItemKeyType::kItemKeyTypeReplayCache:
       return item_key_.addr.as_bytes();
     case ItemKeyType::kItemKeyTypeContractData:
@@ -178,7 +176,6 @@ public:
     // These ItemKeyTypes use the .addr field, but as a SHA256Hash,
     // not an Address.
     case ItemKeyType::kItemKeyTypeContractCode:
-    case ItemKeyType::kItemKeyTypeContractRefcount:
     case ItemKeyType::kItemKeyTypeReplayCache:
       return item_key_.addr == key.item_key_.addr;
     case ItemKeyType::kItemKeyTypeContractData:
@@ -208,10 +205,6 @@ public:
   {
     return key_type_ == ItemKeyType::kItemKeyTypeContractCode;
   }
-  constexpr bool is_contract_refcount() const
-  {
-    return key_type_ == ItemKeyType::kItemKeyTypeContractRefcount;
-  }
   constexpr bool is_replay_cache() const
   {
     return key_type_ == ItemKeyType::kItemKeyTypeReplayCache;
@@ -225,7 +218,7 @@ public:
 
   [[nodiscard]] constexpr SHA256Hash get_contract_code_hash() const
   {
-    assert(is_contract_code() || is_contract_refcount());
+    assert(is_contract_code());
     return item_key_.addr.get_raw();
   }
   [[nodiscard]] constexpr Address get_key() const { return item_key_.key; }
@@ -285,13 +278,6 @@ make_contract_code_item_key(SHA256Hash const &hash)
 {
   RawKey buf{};
   return ItemKey(hash, buf, ItemKeyType::kItemKeyTypeContractCode);
-}
-
-[[nodiscard]] constexpr ItemKey
-make_contract_refcount_item_key(SHA256Hash const &hash)
-{
-  RawKey buf{};
-  return ItemKey(hash, buf, ItemKeyType::kItemKeyTypeContractRefcount);
 }
 
 [[nodiscard]] constexpr ItemKey

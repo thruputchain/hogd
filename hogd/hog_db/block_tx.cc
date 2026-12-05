@@ -473,7 +473,13 @@ BlockTX::stage_locks(ChangeSet &changes, WorkerPool &pool)
       },
       pool);
 
-  return status;
+  if (!status) {
+    return status;
+  }
+
+  // Locks add contract refcount deltas as they stage; turn them into rows
+  // only once every lock has staged.
+  return changes.stage_contract_refcounts();
 }
 
 } // namespace hogd

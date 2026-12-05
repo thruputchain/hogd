@@ -50,6 +50,25 @@ NewDeploymentLock::stage_committed_changes(const LockContext &ctx,
 {
   CHECK(ctx.key.is_address_metadata());
 
+  // A code hash's refcount is the number of metadata rows that name it, so it
+  // moves only when this row changes from what the parent state holds. The
+  // lock admits every transaction in the block that deploys this same hash to
+  // this address, and stages once for all of them, so the count is taken here
+  // rather than per transaction.
+  auto parent = ctx.dao->read_address_metadata(ctx.key.get_address());
+  if (!parent) {
+    if (parent.error() != HogDbCode::kNotFound) {
+      return parent.error();
+    }
+    changes.add_contract_refcount_delta(deployed_contract_hash_.hash, 1);
+  }
+  else if (parent->hash != deployed_contract_hash_.hash) {
+    // The executor never redeploys an address, but if a row is overwritten
+    // the counts must still follow it.
+    changes.add_contract_refcount_delta(parent->hash, -1);
+    changes.add_contract_refcount_delta(deployed_contract_hash_.hash, 1);
+  }
+
   // Write deployed contract metadata (part of blockchain state).
   auto key = make_address_key(ctx.key.get_address(), Prefix::kAddressMetadata);
   auto serialized = x23::serialize(deployed_contract_hash_);
