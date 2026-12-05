@@ -37,7 +37,6 @@ BREW_PACKAGES=(
   "bison"     # Parser generator (macOS version is outdated)
   "python"    # Python for venv-backed build tools
   "jemalloc"  # Memory allocator
-  "openssl@3" # TLS
   "zlib"      # Compression
   "bzip2"     # Compression
   "lz4"       # Compression
@@ -243,7 +242,7 @@ export LDFLAGS="-L/opt/homebrew/opt/llvm/lib/c++ -L/opt/homebrew/opt/llvm/lib"
 export CPPFLAGS="-I/opt/homebrew/opt/llvm/include"
 
 # For cmake to find packages
-export CMAKE_PREFIX_PATH="/opt/homebrew/opt/llvm:/opt/homebrew/opt/openssl@3:/opt/homebrew/opt/zlib:/opt/homebrew/opt/bzip2:/opt/homebrew/opt/lz4:/opt/homebrew/opt/zstd:/opt/homebrew/opt/snappy:/opt/homebrew/opt/jemalloc"
+export CMAKE_PREFIX_PATH="/opt/homebrew/opt/llvm:/opt/homebrew/opt/zlib:/opt/homebrew/opt/bzip2:/opt/homebrew/opt/lz4:/opt/homebrew/opt/zstd:/opt/homebrew/opt/snappy:/opt/homebrew/opt/jemalloc"
 
 # Default build parallelism, derived from performance cores and RAM. Raw core
 # count oversubscribes Apple silicon (efficiency cores) and RAM (~0.9 GB per

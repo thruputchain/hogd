@@ -1,7 +1,5 @@
 #include "hogd/crypto/mldsa_signer.h"
 
-#include <openssl/crypto.h>
-
 #include <algorithm>
 #include <array>
 #include <cstddef>
@@ -26,11 +24,16 @@ static_assert(std::tuple_size_v<MlDsaRnd> == MLDSA_RNDBYTES);
 
 namespace {
 
+// cleanse zeroes buf. The writes go through a volatile pointer so the
+// compiler cannot drop them as dead stores before buf is freed.
 template<size_t N>
 void
 cleanse(std::array<uint8_t, N> &buf)
 {
-  OPENSSL_cleanse(buf.data(), buf.size());
+  volatile uint8_t *p = buf.data();
+  for (size_t i = 0; i < N; i++) {
+    p[i] = 0;
+  }
 }
 
 } // namespace

@@ -11,6 +11,9 @@ rand = "0.10"
 # Shared curve arithmetic with ed25519-zebra; MSM uses Ristretto decoding.
 curve25519-dalek = { version = "=5.1.0", default-features = false, features = ["alloc"] }
 siphasher = { workspace = true }
+# SHA-256 compression for hogd/crypto/sha256.h. No default features: the
+# Digest API, OIDs and alloc are unused.
+sha2 = { version = "0.11", default-features = false }
 
 [lib]
 crate-type = ["rlib"]

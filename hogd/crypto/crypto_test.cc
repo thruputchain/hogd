@@ -1,15 +1,20 @@
+#include <algorithm>
 #include <array>
 #include <cstddef>
+#include <cstdint>
 #include <gtest/gtest.h>
+#include <string>
 
 #include <span>
 #include <string_view>
 #include <vector>
 
+#include "hogd/base/string.h"
 #include "hogd/base/types.h"
 #include "hogd/crypto/crypto.h"
 #include "hogd/crypto/domain_separators.h"
 #include "hogd/crypto/lthash16.h"
+#include "hogd/crypto/sha256.h"
 #include "hogd/init.h"
 #include "types.hh"
 
@@ -104,6 +109,132 @@ TEST(SHA256, IncrementalConcatEquivalence)
   with_middle_empty.update(std::span<const std::byte>{});
   with_middle_empty.update(b_bytes);
   EXPECT_EQ(with_middle_empty.finalize(), sha256(ab_bytes));
+}
+
+namespace {
+
+std::string
+digest_hex(const SHA256Hash &digest)
+{
+  return encode_hex(std::as_bytes(std::span(digest)));
+}
+
+std::string
+sha256_hex(std::string_view msg)
+{
+  return digest_hex(sha256(std::as_bytes(std::span(msg))));
+}
+
+// test_message returns n bytes of a fixed, non-repeating-looking pattern.
+std::vector<uint8_t>
+test_message(size_t n)
+{
+  std::vector<uint8_t> msg(n);
+  for (size_t i = 0; i < n; i++) {
+    msg[i] = static_cast<uint8_t>((i * 131) + 7);
+  }
+  return msg;
+}
+
+} // namespace
+
+// FIPS 180-4 example vectors (NIST CSRC "SHA256.pdf", "SHA256 2-block") and
+// the million-'a' message.
+TEST(SHA256, KnownAnswers)
+{
+  EXPECT_EQ(sha256_hex(""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+  EXPECT_EQ(sha256_hex("abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+  EXPECT_EQ(sha256_hex(
+                "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1");
+  EXPECT_EQ(sha256_hex("abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklm"
+                       "nhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrs"
+                       "tu"),
+            "cf5b16a778af8380036ce59e7b0492370b249b11e8f07a51afac45037afee9d1");
+  EXPECT_EQ(sha256_hex(std::string(1'000'000, 'a')),
+            "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0");
+}
+
+// Every length from 0 to 300 bytes, which covers each padding case (the
+// length field fitting in the last block or spilling into another) several
+// blocks over. The expected value is the SHA-256 of the 301 digests
+// concatenated, from Python's hashlib.
+TEST(SHA256, EveryLengthUpTo300)
+{
+  SHA256Hasher outer;
+  for (size_t n = 0; n <= 300; n++) {
+    outer.update(sha256(test_message(n)));
+  }
+  EXPECT_EQ(digest_hex(outer.finalize()),
+            "7722024365d27836079cbf29de35d060b9383d7c713083199661392f983216d4");
+}
+
+// Splitting the input at any point, or into byte-sized pieces, gives the
+// one-shot digest.
+TEST(SHA256, EverySplitMatchesOneShot)
+{
+  for (size_t n : {0, 1, 55, 56, 63, 64, 65, 119, 120, 128, 200}) {
+    const std::vector<uint8_t> msg = test_message(n);
+    const std::span<const std::byte> bytes = std::as_bytes(std::span(msg));
+    const SHA256Hash expected = sha256(bytes);
+    for (size_t split = 0; split <= n; split++) {
+      SHA256Hasher hasher;
+      hasher.update(bytes.first(split));
+      hasher.update(bytes.subspan(split));
+      EXPECT_EQ(hasher.finalize(), expected) << n << " split at " << split;
+    }
+    SHA256Hasher bytewise;
+    for (size_t i = 0; i < n; i++) {
+      bytewise.update(bytes.subspan(i, 1));
+    }
+    EXPECT_EQ(bytewise.finalize(), expected) << n;
+  }
+}
+
+// Copying a hasher forks it: the copy and the original continue
+// independently. The SHA-256 syscall's copy and signed_transaction_hash.h
+// rely on this.
+TEST(SHA256, CopyForks)
+{
+  const std::vector<uint8_t> msg = test_message(150);
+  const std::span<const std::byte> bytes = std::as_bytes(std::span(msg));
+  SHA256Hasher original;
+  original.update(bytes.first(70));
+  SHA256Hasher copy = original;
+  copy.update(bytes.subspan(70));
+  EXPECT_EQ(copy.finalize(), sha256(bytes));
+  EXPECT_EQ(original.finalize(), sha256(bytes.first(70)));
+}
+
+// Sha256, the dependency-free class under SHA256Hasher, gives the same
+// digests.
+TEST(SHA256, StandaloneMatchesHasher)
+{
+  for (size_t n : {0, 3, 64, 1000}) {
+    const std::vector<uint8_t> msg = test_message(n);
+    Sha256 standalone;
+    standalone.update(std::span<const uint8_t>(msg));
+    const Sha256::Digest digest = standalone.finalize();
+    const SHA256Hash expected = sha256(msg);
+    EXPECT_TRUE(std::ranges::equal(digest, expected)) << n;
+  }
+}
+
+// read_random fills buffers larger than getentropy's 256-byte limit.
+TEST(ReadRandom, FillsLargeBuffers)
+{
+  std::vector<std::byte> buf(1000, std::byte{0});
+  read_random(buf);
+  // Each 256-byte chunk being all zeros has probability 2^-2048.
+  for (size_t start = 0; start < buf.size(); start += 256) {
+    const auto chunk = std::span(buf).subspan(start).first(
+        std::min<size_t>(256, buf.size() - start));
+    EXPECT_TRUE(std::ranges::any_of(chunk, [](std::byte b) {
+      return b != std::byte{0};
+    })) << start;
+  }
 }
 
 TEST(Blake3, BasicUsage)
