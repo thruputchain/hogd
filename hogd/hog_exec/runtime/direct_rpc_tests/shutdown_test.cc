@@ -96,7 +96,9 @@ TEST_F(ShutdownTest, RejectedBlockUAF)
   ASSERT_TRUE(r1.has_value());
   ASSERT_TRUE(r1.value());
 
-  discard_block();
+  // hogdb refuses to close a block while the pushed subtransaction is open, so
+  // the block is abandoned without a close that succeeded.
+  reject_block();
 }
 
 } // namespace hogd

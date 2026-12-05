@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstring>
@@ -4046,6 +4047,454 @@ TEST_F(HogDbTest, ReleaseBalanceRefundOnFreshAddressSameTx)
     ASSERT_TRUE(itx.sync_balance_locks());
 
     ASSERT_TRUE(itx.commit());
+  }
+}
+
+// A block is closed once every transaction in it has committed or aborted.
+// BlockTX::close stages what the block's locks hold, and a balance or
+// replay-cache lock counts a change from the moment a transaction reserves it,
+// not from its commit. Closing over a transaction that still holds an
+// uncommitted lock would stage that reservation whatever the transaction then
+// does, and a transaction that took its first lock after the close would
+// commit into a block whose changes are already staged. hogdb refuses both.
+// NOLINTNEXTLINE(misc-use-internal-linkage)
+class BlockCloseTest : public HogDbTest {
+protected:
+  static constexpr int128_t kStartingBalance = 1'000'000;
+  static constexpr StorageDeltaFlagSet kNoFlags =
+      std::to_underlying(StorageDeltaFlags::None);
+
+  // One open block.
+  struct Block {
+    explicit Block(BlockCloseTest &test, BlockHeight height = 1)
+      : arc(test.db_, test.cost_model_, test.background_commit_worker_, height,
+            BlockExecutionMode::kBlockExecutionModeProposal,
+            static_cast<uint32_t>(kMaxSavepointDepth))
+    {}
+
+    InvokeTX begin()
+    {
+      CHECK(arc.try_acquire_reference());
+      return InvokeTX(arc);
+    }
+
+    BlockTX &get() { return arc.get(); }
+
+    PerThreadARC<BlockTX> arc;
+  };
+
+  void SetUp() override
+  {
+    HogDbTest::SetUp();
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(db_.write_address_balance(alice_, kStartingBalance));
+    ASSERT_TRUE(db_.write_address_balance(bob_, kStartingBalance));
+    base_hash_ = db_.compute_full_db_hash();
+  }
+
+  // Requests a transfer from alice_ to bob_. It takes no lock: an InvokeTX
+  // locks balances when it syncs them.
+  void request_transfer(InvokeTX &tx, int128_t amount) const
+  {
+    CHECK(tx.request_nnint128(make_address_balance_item_key(alice_), -amount,
+                              kNoFlags)
+              .has_value());
+    CHECK(tx.request_nnint128(make_address_balance_item_key(bob_), amount,
+                              kNoFlags)
+              .has_value());
+  }
+
+  // Reserves a transfer from alice_ to bob_, as a pushed subtransaction does:
+  // the balance locks count it from here on, before any commit.
+  void reserve_transfer(InvokeTX &tx, int128_t amount) const
+  {
+    request_transfer(tx, amount);
+    CHECK(tx.sync_balance_locks().has_value());
+  }
+
+  // Requests a write of [value] to alice_'s item [item] and nothing else: the
+  // item's lock, without the balance lock that pays for it. Transactions that
+  // write different values to an item conflict.
+  HogDbStatus<void> request_item(InvokeTX &tx, size_t item,
+                                 uint8_t value = 0) const
+  {
+    std::array<std::byte, 8> bytes{};
+    bytes.fill(std::byte{value});
+    return tx.request_bytes(make_item_key(alice_, item), bytes, kNoFlags);
+  }
+
+  // A pushed write of the item: its lock and the balance lock that pays.
+  void write_item(InvokeTX &tx, size_t item) const
+  {
+    CHECK(request_item(tx, item).has_value());
+    CHECK(tx.sync_balance_locks().has_value());
+  }
+
+  // The price of one item that request_item() writes.
+  int128_t item_price() const { return cost_model_.get_bytestring_cost(8); }
+
+  bool has_item(size_t item)
+  {
+    return db_.read_bytes(make_item_key(alice_, item)).has_value();
+  }
+
+  int128_t balance_of(const Address &addr)
+  {
+    auto balance = db_.read_address_balance(addr);
+    CHECK(balance.has_value());
+    return *balance;
+  }
+
+  // Expects close() to have refused because a transaction is writing. Fatal,
+  // so that no test goes on with a block that closed after all.
+  static void expect_refused(const HogDbStatus<StorageLongHash> &closed)
+  {
+    ASSERT_FALSE(closed.has_value());
+    ASSERT_EQ(closed.error(), HogDbError{HogDbCode::kBusy});
+  }
+
+  // Whether a lock request got the answer of a block that admits no more
+  // writing transactions: the one a stale block gives, so that the executor
+  // abandons the transaction.
+  static bool refused_as_closed(const HogDbStatus<void> &requested)
+  {
+    return !requested.has_value() &&
+           requested.error() == HogDbError{HogDbCode::kStaleBlock};
+  }
+
+  // Expects that nothing of the block has reached the database.
+  void expect_database_untouched()
+  {
+    EXPECT_EQ(db_.compute_full_db_hash(), base_hash_);
+    EXPECT_EQ(balance_of(alice_), kStartingBalance);
+    EXPECT_EQ(balance_of(bob_), kStartingBalance);
+  }
+
+  const Address alice_ = make_address(kAddress + 200);
+  const Address bob_ = make_address(kAddress + 201);
+  StorageLongHash base_hash_{};
+};
+
+TEST_F(BlockCloseTest, RefusedWhileATransactionHoldsAReservedBalanceChange)
+{
+  Block block(*this);
+  {
+    InvokeTX first = block.begin();
+    reserve_transfer(first, 2000);
+    ASSERT_TRUE(first.commit());
+  }
+  // The first commit finalized both balance locks, so a close stages them, and
+  // they already count what the second transaction reserves here.
+  InvokeTX second = block.begin();
+  reserve_transfer(second, 700);
+
+  ASSERT_NO_FATAL_FAILURE(expect_refused(block.get().close(base_hash_)));
+  // The refused close staged nothing, so the block has nothing to commit.
+  EXPECT_FALSE(block.get().commit());
+  expect_database_untouched();
+}
+
+TEST_F(BlockCloseTest, ARefusedCloseIsFinal)
+{
+  Block block(*this);
+  {
+    InvokeTX first = block.begin();
+    reserve_transfer(first, 2000);
+    ASSERT_TRUE(first.commit());
+  }
+  InvokeTX second = block.begin();
+  request_transfer(second, 700);
+  ASSERT_TRUE(request_item(second, 1));
+  ASSERT_TRUE(second.sync_balance_locks());
+
+  ASSERT_NO_FATAL_FAILURE(expect_refused(block.get().close(base_hash_)));
+
+  // The transaction the close found is not disturbed: it can lock more, and
+  // commit.
+  second.create_savepoint();
+  write_item(second, 2);
+  ASSERT_TRUE(second.commit());
+
+  // The block does not close for that. The close took the block for complete
+  // while a transaction in it was not, so hogdb cannot tell which transactions
+  // the block is meant to contain: it can only be abandoned.
+  ASSERT_NO_FATAL_FAILURE(expect_refused(block.get().close(base_hash_)));
+  EXPECT_FALSE(block.get().commit());
+  expect_database_untouched();
+  EXPECT_FALSE(has_item(1));
+  EXPECT_FALSE(has_item(2));
+}
+
+TEST_F(BlockCloseTest, RefusedWhileATransactionHoldsOnlyAnItemLock)
+{
+  Block block(*this);
+  InvokeTX tx = block.begin();
+  // The item's lock is the only one [tx] holds: it has not synced its balance
+  // locks yet.
+  ASSERT_TRUE(request_item(tx, 1));
+
+  auto closed = block.get().close(base_hash_);
+  // An InvokeTX has to have synced its balance locks by the time it ends.
+  ASSERT_TRUE(tx.sync_balance_locks());
+  ASSERT_NO_FATAL_FAILURE(expect_refused(closed));
+}
+
+TEST_F(BlockCloseTest, SkipHashCloseIsRefusedToo)
+{
+  Block block(*this);
+  InvokeTX tx = block.begin();
+  reserve_transfer(tx, 700);
+
+  auto closed = block.get().close_skip_hash_for_testing();
+  ASSERT_FALSE(closed.has_value());
+  EXPECT_EQ(closed.error(), HogDbError{HogDbCode::kBusy});
+}
+
+TEST_F(BlockCloseTest, RefusedWhileATransactionKeepsALockAfterARefusedOne)
+{
+  Block block(*this);
+  InvokeTX holder = block.begin();
+  write_item(holder, 2);
+
+  InvokeTX tx = block.begin();
+  write_item(tx, 1);
+  auto conflict = request_item(tx, 2, /*value=*/1);
+  ASSERT_FALSE(conflict.has_value());
+  ASSERT_EQ(conflict.error(), HogDbError{HogDbCode::kConflict});
+  holder.abort();
+
+  // [tx] still holds item 1.
+  ASSERT_NO_FATAL_FAILURE(expect_refused(block.get().close(base_hash_)));
+}
+
+TEST_F(BlockCloseTest, RefusedWhileATransactionKeepsALockAfterARollback)
+{
+  Block block(*this);
+  InvokeTX tx = block.begin();
+  write_item(tx, 1);
+  const int depth = tx.create_savepoint();
+  write_item(tx, 2);
+  tx.rollback_to_savepoint(depth - 1);
+
+  // The rollback released item 2; [tx] still holds item 1.
+  ASSERT_NO_FATAL_FAILURE(expect_refused(block.get().close(base_hash_)));
+}
+
+TEST_F(BlockCloseTest, RefusedWhileATransactionLockedOnAnotherThread)
+{
+  Block block(*this);
+  InvokeTX tx = block.begin();
+  // The executor's requests arrive on whichever thread serves the RPC.
+  std::thread([&] { reserve_transfer(tx, 700); }).join();
+
+  // That thread has exited, and the close still finds the transaction.
+  ASSERT_NO_FATAL_FAILURE(expect_refused(block.get().close(base_hash_)));
+}
+
+TEST_F(BlockCloseTest, ALockRequestedAfterTheCloseIsRefused)
+{
+  Block block(*this);
+  {
+    InvokeTX first = block.begin();
+    reserve_transfer(first, 2000);
+    ASSERT_TRUE(first.commit());
+  }
+  // Holds nothing when the block closes, so the close goes through.
+  InvokeTX late = block.begin();
+  auto closed = block.get().close(base_hash_);
+  ASSERT_TRUE(closed.has_value());
+
+  // Neither an item nor a balance can be locked any more. The requests are
+  // those of a push, which rolls back what it was refused.
+  const int depth = late.create_savepoint();
+  EXPECT_TRUE(refused_as_closed(request_item(late, 1)));
+  request_transfer(late, 700);
+  EXPECT_TRUE(refused_as_closed(late.sync_balance_locks()));
+  late.rollback_to_savepoint(depth - 1);
+  late.abort();
+
+  // The same goes for a transaction that begins after the close.
+  {
+    InvokeTX later = block.begin();
+    const int later_depth = later.create_savepoint();
+    EXPECT_TRUE(refused_as_closed(request_item(later, 2)));
+    later.rollback_to_savepoint(later_depth - 1);
+  }
+
+  // The block commits what the close staged, which names its state.
+  ASSERT_TRUE(block.get().commit());
+  EXPECT_EQ(*closed, db_.compute_full_db_hash());
+  EXPECT_EQ(balance_of(alice_), kStartingBalance - 2000);
+  EXPECT_EQ(balance_of(bob_), kStartingBalance + 2000);
+  EXPECT_FALSE(has_item(1));
+  EXPECT_FALSE(has_item(2));
+}
+
+TEST_F(BlockCloseTest, NoTransactionBeginsWritingAfterARefusedClose)
+{
+  Block block(*this);
+  InvokeTX open = block.begin();
+  const int depth = open.create_savepoint();
+  write_item(open, 1);
+
+  ASSERT_NO_FATAL_FAILURE(expect_refused(block.get().close(base_hash_)));
+
+  // Not a transaction that holds nothing,
+  {
+    InvokeTX other = block.begin();
+    const int other_depth = other.create_savepoint();
+    EXPECT_TRUE(refused_as_closed(request_item(other, 2)));
+    other.rollback_to_savepoint(other_depth - 1);
+  }
+  // and not the one the close found, once it has given up all it held.
+  open.rollback_to_savepoint(depth - 1);
+  const int again = open.create_savepoint();
+  EXPECT_TRUE(refused_as_closed(request_item(open, 1)));
+  open.rollback_to_savepoint(again - 1);
+}
+
+TEST_F(BlockCloseTest, ClosesOnceEveryTransactionHasSettled)
+{
+  Block block(*this);
+
+  // Committed. Its InvokeTX outlives the close, as the one of the genesis
+  // load does (HogDbSchedRpc::dbsched_load_genesis_configuration).
+  InvokeTX committed = block.begin();
+  request_transfer(committed, 2000);
+  ASSERT_TRUE(request_item(committed, 3));
+  ASSERT_TRUE(committed.sync_balance_locks());
+
+  // Its only push was refused everything it asked for, an item [committed]
+  // holds and a debit of more than alice_ has, and was rolled back.
+  InvokeTX refused = block.begin();
+  const int refused_depth = refused.create_savepoint();
+  ASSERT_FALSE(request_item(refused, 3, /*value=*/1));
+  ASSERT_TRUE(refused.request_nnint128(make_address_balance_item_key(alice_),
+                                       -2 * kStartingBalance, kNoFlags));
+  ASSERT_FALSE(refused.sync_balance_locks());
+  refused.rollback_to_savepoint(refused_depth - 1);
+
+  ASSERT_TRUE(committed.commit());
+
+  // Aborted after reserving.
+  InvokeTX aborted = block.begin();
+  request_transfer(aborted, 700);
+  ASSERT_TRUE(request_item(aborted, 1));
+  ASSERT_TRUE(aborted.sync_balance_locks());
+  aborted.abort();
+
+  // Its only push was accepted and then rolled back.
+  InvokeTX rolled_back = block.begin();
+  const int depth = rolled_back.create_savepoint();
+  request_transfer(rolled_back, 300);
+  ASSERT_TRUE(request_item(rolled_back, 2));
+  ASSERT_TRUE(rolled_back.sync_balance_locks());
+  rolled_back.rollback_to_savepoint(depth - 1);
+
+  // Locked on one thread and committed on another.
+  InvokeTX handed_over = block.begin();
+  std::thread([&] { reserve_transfer(handed_over, 50); }).join();
+  std::thread([&] { CHECK(handed_over.commit().has_value()); }).join();
+
+  // Only read.
+  InvokeTX reader = block.begin();
+  ASSERT_TRUE(reader.read_nnint128(make_address_balance_item_key(alice_)));
+
+  auto closed = block.get().close(base_hash_);
+  ASSERT_TRUE(closed.has_value());
+  // A block can be closed again: nothing can have locked since.
+  auto again = block.get().close(base_hash_);
+  ASSERT_TRUE(again.has_value());
+  EXPECT_EQ(*again, *closed);
+
+  // Transactions that hold nothing can still end after the close.
+  refused.abort();
+  rolled_back.abort();
+  ASSERT_TRUE(reader.commit());
+
+  ASSERT_TRUE(block.get().commit());
+  EXPECT_EQ(*closed, db_.compute_full_db_hash());
+  EXPECT_EQ(balance_of(alice_), kStartingBalance - 2050 - item_price());
+  EXPECT_EQ(balance_of(bob_), kStartingBalance + 2050);
+  EXPECT_TRUE(has_item(3));
+  EXPECT_FALSE(has_item(1));
+  EXPECT_FALSE(has_item(2));
+}
+
+// Transactions run on other threads while the block is closed. However the
+// close and a transaction's first lock interleave, either the close finds the
+// transaction, and is refused, or the transaction finds the block closed, and
+// is refused its lock. So a block that closes holds exactly the transactions
+// that committed in it.
+TEST_F(BlockCloseTest, ConcurrentTransactionsAreInTheClosedBlockOrRefused)
+{
+  constexpr BlockHeight kBlocks = 24;
+  constexpr int kThreads = 3;
+  // The block is closed once this many transactions have ended in it.
+  constexpr int kEndedBeforeClose = 64;
+
+  // What the blocks that closed have moved from alice_ to bob_.
+  int128_t transferred = 0;
+  for (BlockHeight height = 1; height <= kBlocks; ++height) {
+    const StorageLongHash base_hash = db_.compute_full_db_hash();
+    Block block(*this, height);
+    std::atomic<int> ended{0};
+    std::atomic<int> committed{0};
+    std::atomic<bool> stop{false};
+
+    std::vector<std::thread> threads;
+    threads.reserve(kThreads);
+    for (int thread = 0; thread < kThreads; ++thread) {
+      threads.emplace_back([&, thread] {
+        for (int i = 0; !stop.load(std::memory_order_acquire); ++i) {
+          InvokeTX tx = block.begin();
+          const int depth = tx.create_savepoint();
+          request_transfer(tx, 1);
+          if (auto reserved = tx.sync_balance_locks(); !reserved) {
+            // The block was closed first: this transaction is not part of it.
+            CHECK(refused_as_closed(reserved));
+            tx.rollback_to_savepoint(depth - 1);
+            return;
+          }
+          // Every other transaction aborts what it reserved.
+          if ((i + thread) % 2 == 0) {
+            CHECK(tx.commit().has_value());
+            committed.fetch_add(1, std::memory_order_relaxed);
+          }
+          else {
+            tx.abort();
+          }
+          ended.fetch_add(1, std::memory_order_release);
+        }
+      });
+    }
+    while (ended.load(std::memory_order_acquire) < kEndedBeforeClose) {
+      std::this_thread::yield();
+    }
+    auto closed = block.get().close(base_hash);
+    // No transaction begins to write after a close, so the threads stop by
+    // themselves. [stop] bounds the test should a transaction ever be let in.
+    stop.store(true, std::memory_order_release);
+    for (std::thread &thread : threads) {
+      thread.join();
+    }
+
+    if (closed.has_value()) {
+      // No transaction was writing. Every one that committed did so before
+      // the close staged the block, and no other reserved anything in it.
+      ASSERT_TRUE(block.get().commit());
+      EXPECT_EQ(*closed, db_.compute_full_db_hash());
+      transferred += committed.load();
+    }
+    else {
+      // A transaction was writing. The block is not closed, whatever its
+      // transactions went on to do.
+      ASSERT_EQ(closed.error(), HogDbError{HogDbCode::kBusy});
+      EXPECT_FALSE(block.get().commit());
+      EXPECT_EQ(db_.compute_full_db_hash(), base_hash);
+    }
+    ASSERT_EQ(balance_of(alice_), kStartingBalance - transferred);
+    ASSERT_EQ(balance_of(bob_), kStartingBalance + transferred);
   }
 }
 

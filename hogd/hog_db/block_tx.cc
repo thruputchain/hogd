@@ -1,5 +1,6 @@
 #include "hogd/hog_db/block_tx.h"
 
+#include <atomic>
 #include <cassert>
 #include <exception>
 #include <mutex>
@@ -56,6 +57,41 @@ BlockTX::do_unlock_item(ItemLock &lock, const ItemChange &change,
 {
   auto r = lock.try_atomic_change_lock(&change, nullptr, ctx);
   CHECK(r.has_value());
+}
+
+bool
+BlockTX::try_begin_writing()
+{
+  return writers_.try_acquire_reference();
+}
+
+void
+BlockTX::end_writing() noexcept
+{
+  // True only for the last of the writers that a close found. That close
+  // failed, and the block stays unclosed.
+  [[maybe_unused]]
+  const bool last_of_refused_close = writers_.release_reference();
+}
+
+HogDbStatus<void>
+BlockTX::close_to_writers()
+{
+  if (closed_to_writers_.load(std::memory_order_acquire)) {
+    // A block can be closed again: no transaction has been able to begin
+    // writing since the close that found none.
+    return {};
+  }
+  // False if a transaction is writing, and from then on: the shutdown is not
+  // undone, so a block that was closed over a writer stays unclosed.
+  if (!writers_.initiate_shutdown()) [[unlikely]] {
+    error("refusing to close the block at height {}: a transaction in it held "
+          "uncommitted locks when it was first closed",
+          block_height_);
+    return HogDbError(HogDbCode::kBusy);
+  }
+  closed_to_writers_.store(true, std::memory_order_release);
+  return {};
 }
 
 HogDbStatus<void>
@@ -439,6 +475,12 @@ BlockTX::close(const StorageLongHash &base_hash, WorkerPool &pool)
 HogDbStatus<void>
 BlockTX::stage_locks(ChangeSet &changes, WorkerPool &pool)
 {
+  // What a lock holds is what the block commits only once every transaction
+  // that reserved in it has committed or aborted.
+  if (auto r = close_to_writers(); !r) {
+    return r;
+  }
+
   std::mutex err_lock;
   HogDbStatus<void> status;
 

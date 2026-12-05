@@ -6,8 +6,10 @@
 #include <optional>
 #include <type_traits>
 #include <utility>
+#include <variant>
 
 #include "db_conflict.hh"
+#include "hogd/base/perthread_arc.h"
 #include "hogd/base/types.h"
 #include "hogd/base/worker_pool.h"
 #include "hogd/container/concurrent_map.h"
@@ -61,6 +63,22 @@ public:
   void poison() { poisoned_.store(true, std::memory_order_release); }
   bool is_poisoned() const { return poisoned_.load(std::memory_order_acquire); }
 
+  // A transaction calls try_begin_writing() before it requests its first lock
+  // in this block, and end_writing() once it holds none again: after it has
+  // committed or aborted, or has rolled back or been refused everything it
+  // requested. InvokeTX does both (see BlockTXRef).
+  //
+  // close() stages what the locks hold, and a lock counts what a transaction
+  // has reserved from the moment it is reserved (a balance or replay-cache
+  // lock has nothing left to do at commit). A block closed over a writer, or
+  // written to after its close, would therefore commit state that no set of
+  // committed transactions produces. So close() fails if a transaction is
+  // writing, and from the first close() on, whether it failed or not,
+  // try_begin_writing() returns false: the transaction must not request the
+  // lock.
+  [[nodiscard]] bool try_begin_writing();
+  void end_writing() noexcept;
+
   // commit applies the staged ChangeSet to the database.
   // Requires close() to have been called first.
   HogDbStatus<void> commit(WorkerPool &pool = WorkerPool::get_default_pool());
@@ -105,6 +123,10 @@ public:
 
   // Stage all finalized lock changes into a ChangeSet and compute the hash
   // delta. Returns the final db hash. Must be called before commit().
+  // Every transaction in the block must have committed or aborted. If one
+  // still holds uncommitted locks, close() fails with kBusy and stages
+  // nothing, and so does every later close() of this block: it can only be
+  // abandoned (see try_begin_writing()).
   // |pool| runs the lock-map scans, mirroring commit()'s pool parameter so a
   // caller that owns a pool can drive the whole close/commit path on it
   // instead of silently splitting the block across two pools.
@@ -156,6 +178,20 @@ private:
   std::atomic<bool> poisoned_{false};
   const BlockExecutionMode mode_;
   uint32_t max_savepoint_depth_;
+
+  // One reference per transaction that is writing (see try_begin_writing()),
+  // counted per thread so that transactions on different threads do not
+  // contend on it. Its shutdown is the first close: it reports whether a
+  // reference is outstanding and refuses every later one, and no interleaving
+  // of a try_begin_writing() with it gets past both.
+  PerThreadARC<std::monostate> writers_;
+  // Set by the close that found no transaction writing. None can have begun
+  // to since, so the block can be closed again.
+  std::atomic<bool> closed_to_writers_{false};
+
+  // Ends the admission of writing transactions. Fails if one is writing, or
+  // was when the block was first closed.
+  HogDbStatus<void> close_to_writers();
 
   HogDbStatus<void> stage_locks(ChangeSet &changes, WorkerPool &pool);
 

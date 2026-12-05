@@ -40,6 +40,8 @@ namespace hogd {
 
 BlockTXRef::~BlockTXRef()
 {
+  // ~InvokeTX() aborts, which ends the writing.
+  assert(!writing_);
   if (!active_) {
     return;
   }
@@ -101,6 +103,14 @@ InvokeTX::get_storage_balance_change(Address const &addr) const
   return Balance(delta);
 }
 
+HogDbError
+InvokeTX::closed_block_error() const
+{
+  error("refusing a lock in the block at height {}: the block has been closed",
+        block_.get().get_height());
+  return HogDbError(HogDbCode::kStaleBlock);
+}
+
 // Is only responsible for updating the lock on the balance item;
 // not for updating anything else
 HogDbStatus<void>
@@ -118,6 +128,10 @@ InvokeTX::update_balance_lock(Address const &addr)
   auto new_item = ItemChange(std::move(storage_change));
 
   auto key = make_address_balance_item_key(addr);
+  // Before this transaction may request a lock it does not hold yet.
+  if (!block_.try_begin_writing()) [[unlikely]] {
+    return closed_block_error();
+  }
   auto it = changes_.try_emplace(key).first;
   auto &change = it->second;
   if (change.empty()) {
@@ -137,6 +151,7 @@ InvokeTX::update_balance_lock(Address const &addr)
       // an empty one behind for the rest of the root transaction (#3090).
       // [change] dangles past this point.
       changes_.erase(it);
+      end_writing_if_idle();
       return status.error();
     }
 
@@ -274,9 +289,15 @@ InvokeTX::commit()
   balance_deltas_.clear();
 
   if (failed) {
+    // The locks this commit did not reach keep what the transaction reserved,
+    // and only the poison keeps the block from committing them. Set it before
+    // the transaction stops counting as a writer, so that a close which no
+    // longer sees the writer is of a block that is already poisoned.
     block_.get().poison();
+    block_.end_writing();
     return commit_error;
   }
+  block_.end_writing();
   return {};
 }
 
@@ -292,6 +313,7 @@ InvokeTX::abort()
   }
   changes_.clear();
   balance_deltas_.clear();
+  block_.end_writing();
 }
 
 void
@@ -354,6 +376,7 @@ InvokeTX::rollback_to_savepoint(int depth)
               vec.end());
     it = vec.empty() ? balance_deltas_.erase(it) : std::next(it);
   }
+  end_writing_if_idle();
   assert_is_valid();
 }
 
@@ -415,6 +438,10 @@ InvokeTX::request_change(const ItemKey &key, ItemChange &&change)
   last_conflict_reason_.reset();
 
   assert(!key.is_address_balance());
+  // Before this transaction may request a lock it does not hold yet.
+  if (!block_.try_begin_writing()) [[unlikely]] {
+    return closed_block_error();
+  }
   auto it = changes_.try_emplace(key).first;
   std::vector<ItemVersion> &v = it->second;
 
@@ -427,6 +454,7 @@ InvokeTX::request_change(const ItemKey &key, ItemChange &&change)
       // prune it (#3111). Erase through the iterator we already hold -- no
       // extra hash lookup -- so the hot path stays a single map operation.
       changes_.erase(it);
+      end_writing_if_idle();
       return ret.error();
     }
 

@@ -13,8 +13,10 @@
 #include <utility>
 #include <vector>
 
+#include "consensus.hh"
 #include "contract.hh"
 #include "db_conflict.hh"
+#include "db_sched.hh"
 #include "executor_to_db_rpc.hh"
 #include "precompiles.hh"
 #include "retrocausal_queue.hh"
@@ -37,6 +39,7 @@
 #include "hogd/hog_db/preserialized_reply.h"
 #include "hogd/hog_db/rpc_context.h"
 #include "hogd/hog_db/rpc_from_exec.h"
+#include "hogd/hog_db/rpc_from_sched.h"
 #include "hogd/hog_db/storage_item_reply.h"
 #include "hogd/ramdb/db.h"
 #include "hogd/ramdb/db_status.h"
@@ -348,6 +351,61 @@ TEST_F(RpcFromExecDiagnosticsTest, FailedDataPushRetainsNoEntries)
   ASSERT_EQ(r.error(), RPCError::kRPCStorageWriteFailed);
 
   InvokeTX *itx = ctx_->get_invoke_tx(BlockID{1}, TransactionID{3});
+  ASSERT_NE(itx, nullptr);
+  EXPECT_EQ(itx->get_savepoint_head(), 0U);
+  EXPECT_EQ(itx->change_entry_count_for_testing(), 0U);
+  EXPECT_EQ(itx->balance_entry_count_for_testing(), 0U);
+}
+
+// The scheduler closes a block once the executor has committed or aborted
+// every transaction in it, and the executor requests nothing in the block
+// afterwards (see BlockTX::try_begin_writing). The two tests below run the two
+// violations through the handlers the scheduler and the executor call: hogdb
+// refuses both rather than commit a block that counts a reservation no
+// committed transaction made.
+TEST_F(RpcFromExecDiagnosticsTest, CloseSnapshotOverAPushedSubtransactionFails)
+{
+  HogDbSchedRpc sched(*ctx_);
+
+  // A pushed subtransaction holds its locks until its transaction commits or
+  // aborts.
+  StorageDeltaBatch batch;
+  batch.push_back(make_bytes_delta(make_data_key(addr_, 1), 0xAA));
+  auto pushed =
+      rpc_->try_push_new_subtransaction(BlockID{1}, TransactionID{1}, batch);
+  ASSERT_EQ(pushed.error(), RPCError::kRPCNone);
+
+  ASSERT_EQ(sched.dbsched_close_snapshot(BlockID{1})().result(),
+            DbSchedResult::DbSchedResultError);
+
+  // The executor can still end the transaction. The block stays unclosed for
+  // that, so it cannot be committed: only abandoned.
+  ASSERT_EQ(rpc_->abort_transaction(BlockID{1}, TransactionID{1}),
+            RPCError::kRPCNone);
+  ASSERT_EQ(sched.dbsched_close_snapshot(BlockID{1})().result(),
+            DbSchedResult::DbSchedResultError);
+  EXPECT_EQ(
+      sched.dbsched_commit_snapshot(BlockID{1}, ConsensusValue{})().result(),
+      DbSchedResult::DbSchedResultError);
+  EXPECT_EQ(sched.dbsched_abandon_snapshot(BlockID{1})(),
+            DbSchedResult::DbSchedResultOK);
+}
+
+TEST_F(RpcFromExecDiagnosticsTest, PushAfterCloseSnapshotIsRefused)
+{
+  HogDbSchedRpc sched(*ctx_);
+  ASSERT_EQ(sched.dbsched_close_snapshot(BlockID{1})().result(),
+            DbSchedResult::DbSchedResultOK);
+
+  // The executor is told to abandon the transaction, as it is when the block
+  // has gone stale, and the transaction holds nothing.
+  StorageDeltaBatch batch;
+  batch.push_back(make_bytes_delta(make_data_key(addr_, 1), 0xAA));
+  auto pushed =
+      rpc_->try_push_new_subtransaction(BlockID{1}, TransactionID{1}, batch);
+  EXPECT_EQ(pushed.error(), RPCError::kRPCBadBlockID);
+
+  InvokeTX *itx = ctx_->get_invoke_tx(BlockID{1}, TransactionID{1});
   ASSERT_NE(itx, nullptr);
   EXPECT_EQ(itx->get_savepoint_head(), 0U);
   EXPECT_EQ(itx->change_entry_count_for_testing(), 0U);

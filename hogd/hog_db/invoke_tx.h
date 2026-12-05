@@ -39,6 +39,10 @@ class RPCContext;
 // InvokeTX that uses it is still alive (#2959). If the released reference is
 // the last one on a shutdown block and a gc context was provided, the block
 // is garbage collected via RPCContext::remove_shutdown_block_tx().
+//
+// It also records whether the InvokeTX is registered with the block as a
+// writer (BlockTX::try_begin_writing), so that the registration moves with the
+// InvokeTX and is given back exactly once.
 class BlockTXRef {
 public:
   explicit BlockTXRef(PerThreadARC<BlockTX> &block) : arc_(&block) {}
@@ -50,7 +54,8 @@ public:
   BlockTXRef &operator=(const BlockTXRef &) = delete;
   BlockTXRef(BlockTXRef &&other) noexcept
     : arc_(other.arc_), gc_ctx_(other.gc_ctx_), bid_(other.bid_),
-      active_(std::exchange(other.active_, false))
+      active_(std::exchange(other.active_, false)),
+      writing_(std::exchange(other.writing_, false))
   {}
   BlockTXRef &operator=(BlockTXRef &&) = delete;
 
@@ -60,11 +65,36 @@ public:
 
   BlockTX &get() const { return arc_->get(); }
 
+  // try_begin_writing registers the transaction with the block as a writer
+  // unless it already is one. The transaction calls it before every request
+  // that may take a lock it does not hold yet. Returns false if the block has
+  // been closed and admits no more writers: the transaction must not request
+  // the lock.
+  [[nodiscard]] bool try_begin_writing()
+  {
+    if (!writing_) {
+      if (!arc_->get().try_begin_writing()) [[unlikely]] {
+        return false;
+      }
+      writing_ = true;
+    }
+    return true;
+  }
+  // end_writing gives the registration back, if there is one. The transaction
+  // calls it whenever it holds no lock.
+  void end_writing() noexcept
+  {
+    if (std::exchange(writing_, false)) {
+      arc_->get().end_writing();
+    }
+  }
+
 private:
   PerThreadARC<BlockTX> *arc_;
   RPCContext *gc_ctx_ = nullptr;
   BlockTXID bid_ = 0;
   bool active_ = true;
+  bool writing_ = false;
 };
 
 // InvokeTX represents a transaction for a root contract invocation and its
@@ -293,6 +323,20 @@ private:
   void lock_storage(Address const &addr, int128_t cost);
 
   HogDbStatus<void> update_balance_lock(Address const &addr);
+
+  // Tells the block that this transaction is no longer writing if it holds no
+  // lock. changes_ has an entry for every lock it holds.
+  void end_writing_if_idle() noexcept
+  {
+    if (changes_.empty()) {
+      block_.end_writing();
+    }
+  }
+
+  // The answer to a lock request that try_begin_writing() refused: the block
+  // has been closed. It is the answer of a stale block, to which the executor
+  // abandons the transaction.
+  HogDbError closed_block_error() const;
 
   // get_storage_balance_change returns the storage balance change for the given
   // address.
