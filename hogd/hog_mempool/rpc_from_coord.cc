@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <exception>
 #include <filesystem>
+#include <format>
 #include <fstream>
 #include <functional>
 #include <ios>
@@ -32,8 +33,10 @@
 #include "hogd/base/block_id.h"
 #include "hogd/base/chunked_vector.h"
 #include "hogd/base/coropoll.h"
+#include "hogd/base/dag_progress.h"
 #include "hogd/base/log.h"
 #include "hogd/base/os.h"
+#include "hogd/base/stall_watchdog.h"
 #include "hogd/base/time.h"
 #include "hogd/base/types.h"
 #include "hogd/base/worker_pool.h"
@@ -438,7 +441,8 @@ MempoolCoordinatorRpc::submit_unvetted(ParallelSignedTransactionBatch batch,
   auto signed_tx_hashes = std::make_shared<SignedTransactionHashBatch>();
   auto commit_guard = std::make_shared<InstrumentedCoroGuard>(
       MempoolMetrics::instance().ingestion_commit_lock_wait_seconds,
-      MempoolMetrics::instance().ingestion_commit_lock_hold_seconds);
+      MempoolMetrics::instance().ingestion_commit_lock_hold_seconds,
+      &commit_lock_trace_, "submission auth");
   x23::Dag submit_dag("schedulercoord_submit_unvetted", default_threadpool());
 
   auto decode_node =
@@ -731,7 +735,8 @@ MempoolCoordinatorRpc::schedulercoord_submit_vetted(
   auto signed_tx_hashes = std::make_shared<SignedTransactionHashBatch>();
   auto commit_guard = std::make_shared<InstrumentedCoroGuard>(
       MempoolMetrics::instance().ingestion_commit_lock_wait_seconds,
-      MempoolMetrics::instance().ingestion_commit_lock_hold_seconds);
+      MempoolMetrics::instance().ingestion_commit_lock_hold_seconds,
+      &commit_lock_trace_, "submission auth");
   x23::Dag submit_dag("schedulercoord_submit_vetted", default_threadpool());
 
   auto decode_node =
@@ -1268,9 +1273,8 @@ MempoolCoordinatorRpc::add_schedule_nodes(x23::Dag &dag, PendingBlock &cache,
         scheduler_->reenqueue_txs(cache.tx_hashes.begin(),
                                   cache.tx_hashes.end());
         {
-          InstrumentedCoroGuard scheduler_guard(
-              MempoolMetrics::instance().scheduler_global_lock_wait_seconds,
-              MempoolMetrics::instance().scheduler_global_lock_hold_seconds);
+          InstrumentedCoroGuard scheduler_guard =
+              scheduler_->global_lock_guard("rollback scheduler nomination");
           co_await scheduler_guard(scheduler_->global_lock_);
           co_await scheduler_->abandon_pending_nomination(cache.block_id);
         }
@@ -1279,17 +1283,17 @@ MempoolCoordinatorRpc::add_schedule_nodes(x23::Dag &dag, PendingBlock &cache,
       });
   const x23::DagCleanup nomination_cleanup = nodes.nomination_cleanup;
 
-  nodes.start_nomination = dag.async<void>(
-      "start scheduler nomination", std::move(scheduling_deps),
-      [&, nomination_cleanup]() -> x23::Async<void> {
-        InstrumentedCoroGuard scheduler_guard(
-            MempoolMetrics::instance().scheduler_global_lock_wait_seconds,
-            MempoolMetrics::instance().scheduler_global_lock_hold_seconds);
-        co_await scheduler_guard(scheduler_->global_lock_);
-        scheduler_->start_pending_nomination(cache.block_id);
-        nomination_cleanup.arm();
-        co_return;
-      });
+  nodes.start_nomination =
+      dag.async<void>("start scheduler nomination", std::move(scheduling_deps),
+                      [&, nomination_cleanup]() -> x23::Async<void> {
+                        InstrumentedCoroGuard scheduler_guard =
+                            scheduler_->global_lock_guard(
+                                "start scheduler nomination");
+                        co_await scheduler_guard(scheduler_->global_lock_);
+                        scheduler_->start_pending_nomination(cache.block_id);
+                        nomination_cleanup.arm();
+                        co_return;
+                      });
 
   x23::DagNode<void> previous_schedule_node;
   for (size_t i = 0; i < kNumSchedulerIterations; i++) {
@@ -1302,9 +1306,8 @@ MempoolCoordinatorRpc::add_schedule_nodes(x23::Dag &dag, PendingBlock &cache,
             co_return;
           }
           {
-            InstrumentedCoroGuard scheduler_guard(
-                MempoolMetrics::instance().scheduler_global_lock_wait_seconds,
-                MempoolMetrics::instance().scheduler_global_lock_hold_seconds);
+            InstrumentedCoroGuard scheduler_guard =
+                scheduler_->global_lock_guard("schedule nomination chunk");
             co_await scheduler_guard(scheduler_->global_lock_);
             co_await scheduler_->schedule(kMaxBlockSize /
                                               kNumSchedulerIterations,
@@ -1677,8 +1680,15 @@ MempoolCoordinatorRpc::schedulercoord_propose_block(BlockID parent_id,
     record_metric_cleanup(
         [&] { record_nomination_attempt(nomination_telemetry); });
   });
-  x23::CoroGuard cg;
-  co_await cg(nominated_block_cache_lock_);
+  TracedCoroGuard cg(nominated_block_cache_lock_trace_, "propose");
+  {
+    StallWatchdog lock_watchdog(
+        "propose waiting for nominated_block_cache_lock_", [this] {
+          return std::format("nominated_block_cache_lock_ {}",
+                             nominated_block_cache_lock_trace_.describe());
+        });
+    co_await cg(nominated_block_cache_lock_);
+  }
 
   if (last_committed_block_.id != parent_id) {
     debug("schedulercoord_nominate ret");
@@ -1714,6 +1724,11 @@ MempoolCoordinatorRpc::schedulercoord_propose_block(BlockID parent_id,
 
   std::atomic<BlockID> proposal_block_id{0};
   x23::Dag nomination_dag("schedulercoord_nominate", default_threadpool());
+  // Declared after the DAG, so it unregisters before the DAG is destroyed.
+  StallWatchdog nomination_watchdog(
+      std::format("propose for height {}",
+                  last_committed_block_.value.proposal_header.block_height + 1),
+      [&nomination_dag] { return describe_dag_progress(nomination_dag); });
   x23::DagCleanup cache_cleanup =
       nomination_dag.cleanup("clear proposal cache", [&]() -> x23::Async<void> {
         nominated_block_cache_.block_id = 0;
@@ -1748,13 +1763,15 @@ MempoolCoordinatorRpc::schedulercoord_propose_block(BlockID parent_id,
   auto transfer_data_node = nomination_dag.async<void>(
       "wait transfer data", [&]() -> x23::Async<void> {
         co_await wait_for_transfer_data(
-            last_committed_block_.value.proposal_header.block_height);
+            last_committed_block_.value.proposal_header.block_height,
+            "propose");
         co_return;
       });
   auto auth_data_node =
       nomination_dag.async<void>("wait auth data", [&]() -> x23::Async<void> {
         co_await wait_for_auth_data(
-            last_committed_block_.value.proposal_header.block_height);
+            last_committed_block_.value.proposal_header.block_height,
+            "propose");
         co_return;
       });
 
@@ -1942,7 +1959,8 @@ MempoolCoordinatorRpc::schedulercoord_commit_genesis_ceremony(
   // the nomination lock below so a concurrent ceremony cannot make this stale
   // verification usable.
   {
-    x23::CoroGuard cache_guard;
+    TracedCoroGuard cache_guard(nominated_block_cache_lock_trace_,
+                                "genesis ceremony parent check");
     co_await cache_guard(nominated_block_cache_lock_);
     const ConsensusValueHash parent_hash = sha256(last_committed_block_.value);
     if (last_committed_block_.value.proposal_header.block_height != 0 ||
@@ -1969,7 +1987,8 @@ MempoolCoordinatorRpc::schedulercoord_commit_genesis_ceremony(
   ProposalTxs committed_proposal_txs;
   ConsensusValue value;
   {
-    x23::CoroGuard cache_guard;
+    TracedCoroGuard cache_guard(nominated_block_cache_lock_trace_,
+                                "genesis ceremony");
     co_await cache_guard(nominated_block_cache_lock_);
 
     // Ordinary commits hold the nomination-cache lock while updating
@@ -1992,9 +2011,8 @@ MempoolCoordinatorRpc::schedulercoord_commit_genesis_ceremony(
 
     block_id = BlockIdGenerator::generate(BlockIdLane::kMempool);
     {
-      InstrumentedCoroGuard scheduler_guard(
-          MempoolMetrics::instance().scheduler_global_lock_wait_seconds,
-          MempoolMetrics::instance().scheduler_global_lock_hold_seconds);
+      InstrumentedCoroGuard scheduler_guard =
+          scheduler_->global_lock_guard("genesis ceremony start nomination");
       co_await scheduler_guard(scheduler_->global_lock_);
       scheduler_->start_pending_nomination(block_id);
     }
@@ -2015,9 +2033,8 @@ MempoolCoordinatorRpc::schedulercoord_commit_genesis_ceremony(
                  DbSchedResult::DbSchedResultOK);
       }
       {
-        InstrumentedCoroGuard scheduler_guard(
-            MempoolMetrics::instance().scheduler_global_lock_wait_seconds,
-            MempoolMetrics::instance().scheduler_global_lock_hold_seconds);
+        InstrumentedCoroGuard scheduler_guard = scheduler_->global_lock_guard(
+            "genesis ceremony abandon nomination");
         co_await scheduler_guard(scheduler_->global_lock_);
         co_await scheduler_->abandon_pending_nomination(block_id);
       }
@@ -2411,8 +2428,14 @@ MempoolCoordinatorRpc::schedulercoord_validate_block(BlockID parent_id,
   });
   // The open validation gate keeps commits, and so [last_committed_block_],
   // still from here on.
-  while (!(co_await increment_num_validations_in_progress())) {
-    co_await wait_for_validation_gate_open();
+  if (!(co_await increment_num_validations_in_progress())) {
+    StallWatchdog gate_watchdog(
+        std::format("validate for height {} waiting for the validation gate",
+                    proposal.header.block_height),
+        [this] { return describe_validation_gate(); });
+    do {
+      co_await wait_for_validation_gate_open();
+    } while (!(co_await increment_num_validations_in_progress()));
   }
   const BlockHeight committed_height =
       last_committed_block_.value.proposal_header.block_height;
@@ -2495,6 +2518,10 @@ MempoolCoordinatorRpc::schedulercoord_validate_block(BlockID parent_id,
   BlockID validation_block_id{};
   std::atomic_bool validation_block_transferred{false};
   x23::Dag validation_dag("schedulercoord_validate", default_threadpool());
+  // Declared after the DAG, so it unregisters before the DAG is destroyed.
+  StallWatchdog validation_watchdog(
+      std::format("validate for height {}", proposal.header.block_height),
+      [&validation_dag] { return describe_dag_progress(validation_dag); });
 
   x23::DagCleanup snapshot_cleanup = validation_dag.cleanup(
       "abandon validation snapshot", [&]() -> x23::Async<void> {
@@ -2617,22 +2644,20 @@ MempoolCoordinatorRpc::schedulercoord_validate_block(BlockID parent_id,
         co_return;
       });
 
-  auto transfer_data_node =
-      validation_dag.async<void>("wait transfer data",
-                                 validation_dag.after(decode_node),
-                                 [&]() -> x23::Async<void> {
-                                   co_await wait_for_transfer_data(
-                                       proposal.header.block_height - 1);
-                                   co_return;
-                                 });
-  auto auth_data_node =
-      validation_dag.async<void>("wait auth data",
-                                 validation_dag.after(decode_node),
-                                 [&]() -> x23::Async<void> {
-                                   co_await wait_for_auth_data(
-                                       proposal.header.block_height - 1);
-                                   co_return;
-                                 });
+  auto transfer_data_node = validation_dag.async<void>(
+      "wait transfer data", validation_dag.after(decode_node),
+      [&]() -> x23::Async<void> {
+        co_await wait_for_transfer_data(proposal.header.block_height - 1,
+                                        "validate");
+        co_return;
+      });
+  auto auth_data_node = validation_dag.async<void>(
+      "wait auth data", validation_dag.after(decode_node),
+      [&]() -> x23::Async<void> {
+        co_await wait_for_auth_data(proposal.header.block_height - 1,
+                                    "validate");
+        co_return;
+      });
 
   auto create_snapshot_node = validation_dag.async<void>(
       "create validation snapshot",
@@ -2905,7 +2930,8 @@ MempoolCoordinatorRpc::schedulercoord_validate_block(BlockID parent_id,
 
         const BlockID block_id = validation_block_id;
         {
-          x23::CoroGuard cache_cg;
+          TracedCoroGuard cache_cg(validated_block_cache_lock_trace_,
+                                   "validate");
           co_await cache_cg(validated_block_cache_lock_);
           CHECK(!validated_block_cache_.contains(block_id));
           validated_block_cache_[block_id] = std::move(cache);
@@ -2996,7 +3022,15 @@ MempoolCoordinatorRpc::schedulercoord_commit_block_impl(
         remove_from_scheduler_size);
   };
 
-  if (!(co_await close_validation_gate())) {
+  bool closed_validation_gate = false;
+  {
+    StallWatchdog gate_watchdog(
+        std::format("commit of height {} closing the validation gate",
+                    expected_value.proposal_header.block_height),
+        [this] { return describe_validation_gate(); });
+    closed_validation_gate = co_await close_validation_gate();
+  }
+  if (!closed_validation_gate) {
     // This is a concurrent call to [close_validation_gate()], so there must be
     // another RPC that is already trying to commit the block.
     emit_commit_stats(CommitMetricsOutcome::kConcurrent,
@@ -3035,13 +3069,24 @@ MempoolCoordinatorRpc::schedulercoord_commit_block_impl(
   size_t reenqueue_size = 0;
   size_t remove_from_scheduler_size = 0;
 
-  auto nominated_guard = std::make_shared<x23::CoroGuard>();
-  auto validated_guard = std::make_shared<x23::CoroGuard>();
+  auto nominated_guard =
+      std::make_shared<TracedCoroGuard>(nominated_block_cache_lock_trace_,
+                                        "commit");
+  auto validated_guard =
+      std::make_shared<TracedCoroGuard>(validated_block_cache_lock_trace_,
+                                        "commit");
   auto commit_guard = std::make_shared<InstrumentedCoroGuard>(
       MempoolMetrics::instance().block_commit_lock_wait_seconds,
-      MempoolMetrics::instance().block_commit_lock_hold_seconds);
-  auto native_token_age_guard = std::make_shared<x23::CoroGuard>();
+      MempoolMetrics::instance().block_commit_lock_hold_seconds,
+      &commit_lock_trace_, "commit");
+  auto native_token_age_guard = std::make_shared<TracedCoroGuard>(
+      scheduler_->native_token_age_lock_trace_, "commit");
   x23::Dag commit_dag("schedulercoord_commit_block", default_threadpool());
+  // Declared after the DAG, so it unregisters before the DAG is destroyed.
+  StallWatchdog commit_watchdog(
+      std::format("commit of height {}",
+                  expected_value.proposal_header.block_height),
+      [&commit_dag] { return describe_dag_progress(commit_dag); });
   x23::DagCleanup fatal_commit_cleanup = commit_dag.cleanup(
       "fail internal commit error", [&]() -> x23::Async<void> {
         const x23::DagFailure failure = commit_dag.failure();
@@ -3360,17 +3405,15 @@ MempoolCoordinatorRpc::schedulercoord_commit_block_impl(
         co_await scheduler_->remove_from_scheduler(
             x23::span<const TransactionHash>(*remove_from_scheduler));
         if (commit_plan.committed_nominated) {
-          InstrumentedCoroGuard cg(
-              MempoolMetrics::instance().scheduler_global_lock_wait_seconds,
-              MempoolMetrics::instance().scheduler_global_lock_hold_seconds);
+          InstrumentedCoroGuard cg =
+              scheduler_->global_lock_guard("commit pending nomination");
           co_await cg(scheduler_->global_lock_);
           co_await scheduler_->commit_pending_nomination(block_id);
         }
         else {
           if (nominated_block_cache_.block_id) {
-            InstrumentedCoroGuard cg(
-                MempoolMetrics::instance().scheduler_global_lock_wait_seconds,
-                MempoolMetrics::instance().scheduler_global_lock_hold_seconds);
+            InstrumentedCoroGuard cg = scheduler_->global_lock_guard(
+                "abandon pending nomination on commit");
             co_await cg(scheduler_->global_lock_);
             co_await scheduler_->abandon_pending_nomination(
                 nominated_block_cache_.block_id);
@@ -3518,6 +3561,20 @@ MempoolCoordinatorRpc::auth_data_changed(
   });
 
   CHECK(initialized_.load(std::memory_order_acquire));
+  BlockHeight received =
+      auth_callback_received_height_.load(std::memory_order_relaxed);
+  while (received < height &&
+         !auth_callback_received_height_.compare_exchange_weak(
+             received, height, std::memory_order_relaxed)) {
+  }
+  ElapsedTimer total_timer;
+  StallWatchdog watchdog(std::format("applying the auth data of height {}",
+                                     height),
+                         [this, height] {
+                           return describe_auth_progress(height);
+                         });
+  watchdog.stage("wait for the previous height's auth data");
+
   // The auth server forwards heights concurrently, so a height can arrive
   // while an earlier height's callback is still re-verifying. Wait for the
   // earlier height to be applied first. Once [disconnect_auth_callback] stops
@@ -3546,8 +3603,12 @@ MempoolCoordinatorRpc::auth_data_changed(
     co_return;
   }
 
-  x23::CoroGuard cg;
+  const double previous_height_wait_seconds = total_timer.elapsed();
+  watchdog.stage("wait for commit_lock_");
+  ElapsedTimer stage_timer;
+  TracedCoroGuard cg(commit_lock_trace_, "auth_data_changed");
   co_await cg(commit_lock_);
+  const double commit_lock_wait_seconds = stage_timer.elapsed();
 
   std::erase_if(submission_auth_,
                 [](const std::weak_ptr<SubmissionAuth> &entry) {
@@ -3579,9 +3640,13 @@ MempoolCoordinatorRpc::auth_data_changed(
     tx_hashes += change_tx_hashes;
     txs += change_txs;
   }
+  // [commit_lock_] stays held across this call to the auth server.
+  watchdog.stage("authmempool_verify_transactions, holding commit_lock_");
+  stage_timer = ElapsedTimer();
   AuthErrorCodeBatch auth_ret =
       co_await auth_client_->authmempool_verify_transactions(
           scheduler_->current_block(), txs);
+  const double verify_seconds = stage_timer.elapsed();
   CHECK_EQ(auth_ret.size(), tx_hashes.size());
   x23::Vec<TransactionHash> to_remove;
   for (size_t i = 0; i < auth_ret.size(); i++) {
@@ -3590,9 +3655,26 @@ MempoolCoordinatorRpc::auth_data_changed(
       to_remove.push_back(tx_hashes[i]);
     }
   }
+  watchdog.stage("remove_from_scheduler, holding commit_lock_");
   co_await scheduler_->remove_from_scheduler(to_remove);
   auth_data_height_.store(height);
   auth_data_height_.broadcast(&default_threadpool());
+  info("applied auth data for height {}: {} key changes, re-verified {} "
+       "pending txs, removed {}, {:.1f} ms (waits: previous height {:.1f} ms, "
+       "commit_lock_ {:.1f} ms; authmempool_verify_transactions {:.1f} ms)",
+       height, key_changes.size(), txs.size(), to_remove.size(),
+       total_timer.elapsed() * 1e3, previous_height_wait_seconds * 1e3,
+       commit_lock_wait_seconds * 1e3, verify_seconds * 1e3);
+}
+
+std::string
+MempoolCoordinatorRpc::describe_transfer_progress(BlockHeight expected_height)
+{
+  return std::format("transfer watermark at {}, waiting for {}; {}; {}",
+                     scheduler_->transfer_finished_.load(), expected_height,
+                     db_rpc_ != nullptr ? db_rpc_->describe_transfer_receipt()
+                                        : std::string("no hog_db link"),
+                     scheduler_->describe_transfer_locks());
 }
 
 } // namespace hogd

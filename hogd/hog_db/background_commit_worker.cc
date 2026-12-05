@@ -1,8 +1,10 @@
 #include "background_commit_worker.h"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <format>
 #include <memory>
 #include <mutex>
 #include <stop_token>
@@ -17,6 +19,8 @@
 #include "hogd/base/chunk_run_sender.h"
 #include "hogd/base/log.h"
 #include "hogd/base/perthread.h"
+#include "hogd/base/stall_watchdog.h"
+#include "hogd/base/time.h"
 #include "hogd/base/types.h"
 #include "hogd/hog_db/auth_change_subscription_manager.h"
 #include "sched_db.hh"
@@ -75,18 +79,20 @@ struct x23::serialize_equiv<hogd::NativeTokensTransferredChunk,
 
 namespace hogd {
 namespace {
-// Issues one chunk of [block_height]'s run. The record is serialized from
-// [deltas] in place, before the call first suspends.
+// Issues one chunk of [block_height]'s run and counts it in [acknowledged]
+// once the mempool replies. The record is serialized from [deltas] in place,
+// before the call first suspends.
 x23::Async<void>
 send_transfer_chunk(BackgroundCommitWorker::sched_db_client_t *sched_db_client,
                     BlockHeight block_height, ChunkPosition position,
-                    ChunkItems<Delta> deltas)
+                    ChunkItems<Delta> deltas, std::atomic<size_t> *acknowledged)
 {
   const TransferChunkView view{.block = block_height,
                                .chunk_index = position.index,
                                .chunk_count = position.count,
                                .deltas = deltas};
   co_await sched_db_client->scheddb_native_tokens_transferred_chunk(view);
+  acknowledged->fetch_add(1, std::memory_order_relaxed);
 }
 
 // Sends a committed block's balance deltas to the scheduler as a run of
@@ -100,22 +106,45 @@ dispatch_balance_deltas(
     BackgroundCommitWorker::sched_db_client_t &sched_db_client)
 {
   std::vector<std::vector<Delta>> parts;
+  size_t delta_count = 0;
   // Release ul before calling the rpc client
   {
     auto ul = balance_deltas.lock_threads();
-    balance_deltas.for_each(ul, [&parts](std::vector<Delta> &thread_deltas) {
+    balance_deltas.for_each(ul, [&parts, &delta_count](
+                                    std::vector<Delta> &thread_deltas) {
+      delta_count += thread_deltas.size();
       parts.push_back(std::move(thread_deltas));
     });
   }
+  std::atomic<size_t> acknowledged{0};
   ChunkRunSender sender(parts, max_deltas_per_chunk,
-                        [&sched_db_client,
-                         block_height](ChunkPosition position,
-                                       ChunkItems<Delta> deltas) {
+                        [&sched_db_client, block_height,
+                         &acknowledged](ChunkPosition position,
+                                        ChunkItems<Delta> deltas) {
                           return send_transfer_chunk(&sched_db_client,
                                                      block_height, position,
-                                                     deltas);
+                                                     deltas, &acknowledged);
                         });
-  sender.send()();
+  const size_t chunk_count = sender.chunk_count();
+  ElapsedTimer timer;
+  {
+    // The commit thread blocks here, so a mempool that stops acknowledging
+    // also holds back every later block's auth and transfer updates.
+    StallWatchdog watchdog(
+        std::format("sending the transfers of block {} to the mempool",
+                    block_height),
+        [&acknowledged, chunk_count] {
+          return std::format("{} of {} chunks acknowledged",
+                             acknowledged.load(std::memory_order_relaxed),
+                             chunk_count);
+        });
+    sender.send()();
+  }
+  // The mempool acknowledges a block's last chunk before it applies the
+  // block, so this says hog_db's part is done, not that the mempool's is.
+  info("mempool acknowledged the transfers of block {}: {} deltas in {} "
+       "chunks, {:.1f} ms",
+       block_height, delta_count, chunk_count, timer.elapsed() * 1e3);
 }
 } // namespace
 

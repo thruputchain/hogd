@@ -66,6 +66,9 @@ public:
   ChunkRunSender(const Parts &&parts, size_t max_items_per_chunk,
                  Call call) = delete;
 
+  // The number of chunks in the run.
+  size_t chunk_count() const { return chunk_count_; }
+
   // Issues every chunk's call from coroutines on the thread pool, at most
   // [max_in_flight] at once. Resolves once every call has replied, or fails
   // with a call's exception once the other calls in flight have settled. A

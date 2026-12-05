@@ -4,12 +4,14 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <format>
 #include <list>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <set>
 #include <stop_token>
+#include <string>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
@@ -18,11 +20,13 @@
 
 #include "db_sched.hh"
 #include "hogd/base/log.h"
+#include "hogd/base/stall_watchdog.h"
 #include "hogd/base/types.h"
 #include "hogd/container/synchronized_map.h"
 #include "hogd/crypto/crypto.h"
 #include "hogd/hog_mempool/block_transfers.h"
 #include "hogd/hog_mempool/shared.h"
+#include "hogd/loadgen/ingestion_diagnostics.h"
 #include "hogd/xdr/signed_transaction_hash.h"
 #include "sched_db.hh"
 #include "sched_gateway.hh"
@@ -118,7 +122,23 @@ public:
   add_txs(const x23::XdrVec<SignedTransaction> &txs,
           const x23::XdrVec<TransactionHash> &tx_hashes);
 
-  x23::Async<void> process_transfers(const BlockTransfers &transfer);
+  // Where [process_transfers()] spent its time, for the per-block transfer
+  // log.
+  struct ProcessTransfersTimings {
+    // Waiting for [pending_native_token_age_update_lock_].
+    double age_lock_wait_seconds = 0;
+    // [read_average_native_token_ages()]: reading uncached ages from hog_db.
+    double read_ages_seconds = 0;
+    // Waiting for [global_lock_] to apply the deltas.
+    double global_lock_wait_seconds = 0;
+    double apply_seconds = 0;
+  };
+  // [watchdog], if given, is told which stage the call is in, and [timings],
+  // if given, receives where it spent its time.
+  x23::Async<void>
+  process_transfers(const BlockTransfers &transfer,
+                    StallWatchdog *watchdog = nullptr,
+                    ProcessTransfersTimings *timings = nullptr);
 
   // Chooses txs to schedule in the next block. [block_height] is the height of
   // the block that is being scheduled. [block_size] is the maximum number of
@@ -336,9 +356,33 @@ public:
   // Used by [MempoolCoordinatorRpc] and [MempoolDbRpc] to synchronize
   // native-token age updates.
   x23::CoroLock pending_native_token_age_update_lock_;
+  // Who holds [pending_native_token_age_update_lock_], for stall reports.
+  LockOwnerTrace native_token_age_lock_trace_;
   x23::CoroFutex<int64_t> transfer_finished_{-1};
 
   x23::CoroLock global_lock_;
+  // Who holds [global_lock_], for stall reports. Every acquisition goes
+  // through [global_lock_guard()], so this always names the holder.
+  LockOwnerTrace global_lock_trace_;
+
+  // A guard for [global_lock_] that records [holder], a string literal naming
+  // the acquiring code, as the lock's holder while it holds the lock.
+  InstrumentedCoroGuard global_lock_guard(const char *holder)
+  {
+    return InstrumentedCoroGuard(
+        MempoolMetrics::instance().scheduler_global_lock_wait_seconds,
+        MempoolMetrics::instance().scheduler_global_lock_hold_seconds,
+        &global_lock_trace_, holder);
+  }
+
+  // The holders of the locks [process_transfers()] needs, for stall reports.
+  std::string describe_transfer_locks() const
+  {
+    return std::format("pending_native_token_age_update_lock_ {}; "
+                       "global_lock_ {}",
+                       native_token_age_lock_trace_.describe(),
+                       global_lock_trace_.describe());
+  }
 
 private:
   friend class Scheduler_BatchCommittedOutcomesCrossChunks_Test;
