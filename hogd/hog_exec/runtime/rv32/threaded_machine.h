@@ -38,10 +38,20 @@
 // retired instruction, including both instructions of a fused pair.
 namespace hogd::rv32 {
 
-struct Ctx;
+class ThreadedMachine;
 struct Slot;
-using Handler = StepResult (*)(Ctx, const Slot *, uint8_t *, uint32_t,
-                               uint64_t);
+// Arguments: machine, slot base, slot, guest memory, memory size, gas. The
+// machine and slot base are separate parameters rather than one by-value
+// struct: GCC 15 scalarizes such a struct and then reassembles it for the tail
+// call in the swapped register pair, so op_jal, op_jalr and op_auipc_jalr
+// exchanged rdi and rsi and back on every call and return (op_auipc_jalr also
+// pushed and popped rbx to do it). The memory size is
+// 64-bit so the bounds check (memory_range_in_bounds<Width>) compares it
+// directly. Passed as uint32_t, its upper register half is unspecified, so
+// every load/store handler had to zero-extend it into another scratch register;
+// the store handlers had none left and pushed and popped rbx on every store.
+using Handler = StepResult (*)(ThreadedMachine *, const Slot *, const Slot *,
+                               uint8_t *, uint64_t, uint64_t);
 
 // Every handler starts on a 64-byte boundary (kHandlerAlignment), so its
 // placement in the binary is the same whatever else the translation unit
@@ -392,18 +402,12 @@ static_assert(sizeof(ThreadedMachine) == 256,
               "ThreadedMachine size changed -- check the cache-line layout");
 #endif
 
-// Passed by value: both pointers fit in argument registers on AArch64.
-struct Ctx {
-  ThreadedMachine *m = nullptr;
-  const Slot *base = nullptr; // exec_.data(); pc = (ip - base) * 4
-};
-
 // pc of the instruction at `ip`. Cheap (a multiply); called only by the
 // control-flow handlers and when materializing observable state.
 inline uint32_t
-pc_of(const Ctx c, const Slot *ip)
+pc_of(const Slot *base, const Slot *ip)
 {
-  return static_cast<uint32_t>(ip - c.base) * kInstructionBytes;
+  return static_cast<uint32_t>(ip - base) * kInstructionBytes;
 }
 
 // Every guest-visible register write in the handlers goes through here, with
@@ -412,31 +416,31 @@ pc_of(const Ctx c, const Slot *ip)
 // also records writes to sp; always_inline keeps the store in the handler
 // body either way, so the musttail chain is unaffected.
 [[gnu::always_inline]] inline void
-write_rd(const Ctx c, uint8_t rd, uint32_t value)
+write_rd(ThreadedMachine *m, uint8_t rd, uint32_t value)
 {
-  c.m->regs_[rd] = value;
+  m->regs_[rd] = value;
 #if HOGD_RV32_STACK_USAGE_ENABLED
   if (rd == kStackPointerReg) {
-    if (c.m->sp_initial_ == kSpUnwritten) {
-      c.m->sp_initial_ = value;
+    if (m->sp_initial_ == kSpUnwritten) {
+      m->sp_initial_ = value;
     }
-    c.m->sp_min_ = std::min(c.m->sp_min_, value);
+    m->sp_min_ = std::min(m->sp_min_, value);
   }
 #endif
 }
 
 inline ArchState
-capture(const Ctx c)
+capture(const ThreadedMachine *m)
 {
   ArchState s;
-  s.pc = c.m->pc_;
-  std::copy_n(c.m->regs_.begin(), kRegisterCount, s.regs.begin());
+  s.pc = m->pc_;
+  std::copy_n(m->regs_.begin(), kRegisterCount, s.regs.begin());
   s.regs[0] = 0; // regs_[0] is the trash sink; architectural x0 is 0
-  s.memory.assign(c.m->memory_.bytes().begin(), c.m->memory_.bytes().end());
-  s.gas_remaining = c.m->gas_remaining_;
-  s.trap = c.m->trap_;
-  s.halted = c.m->halted_;
-  s.halt_code = c.m->halt_code_;
+  s.memory.assign(m->memory_.bytes().begin(), m->memory_.bytes().end());
+  s.gas_remaining = m->gas_remaining_;
+  s.trap = m->trap_;
+  s.halted = m->halted_;
+  s.halt_code = m->halt_code_;
   return s;
 }
 
@@ -483,27 +487,28 @@ is_barrier(Op op)
 // Tail-dispatch to the next instruction in the *same* run (no gas work; the run
 // was pre-charged by enter_run). On the traced path, materialize pc_ and record
 // the retired step first. `Trace` is the enclosing handler's template
-// parameter.
-#define HOGD_THREAD_NEXT(c, next)                                              \
+// parameter; m, base, mem, memsize and gas are its arguments (as in every
+// dispatch macro below).
+#define HOGD_THREAD_NEXT(next)                                                 \
   do {                                                                         \
     if constexpr (Trace) {                                                     \
-      (c).m->gas_remaining_ = gas;                                             \
-      (c).m->pc_ = pc_of((c), (next));                                         \
-      (c).m->obs_->on_retire(capture(c), StepResult::kContinue);               \
+      m->gas_remaining_ = gas;                                                 \
+      m->pc_ = pc_of(base, (next));                                            \
+      m->obs_->on_retire(capture(m), StepResult::kContinue);                   \
     }                                                                          \
-    HOGD_MUSTTAIL return (next)->handler((c), (next), mem, memsize, gas);      \
+    HOGD_MUSTTAIL return (next)->handler(m, base, (next), mem, memsize, gas);  \
   } while (false)
 
 // Tail-dispatch that *starts a new run* at `next` (after a barrier): record the
 // retired step (traced), then enter_run charges the new run's gas.
-#define HOGD_ENTER_RUN(c, next)                                                \
+#define HOGD_ENTER_RUN(next)                                                   \
   do {                                                                         \
     if constexpr (Trace) {                                                     \
-      (c).m->gas_remaining_ = gas;                                             \
-      (c).m->pc_ = pc_of((c), (next));                                         \
-      (c).m->obs_->on_retire(capture(c), StepResult::kContinue);               \
+      m->gas_remaining_ = gas;                                                 \
+      m->pc_ = pc_of(base, (next));                                            \
+      m->obs_->on_retire(capture(m), StepResult::kContinue);                   \
     }                                                                          \
-    HOGD_MUSTTAIL return enter_run<Trace>((c), (next), mem, memsize, gas);     \
+    HOGD_MUSTTAIL return enter_run<Trace>(m, base, (next), mem, memsize, gas); \
   } while (false)
 
 // Continue after a non-barrier instruction. `Brk` (the enclosing handler's
@@ -514,13 +519,13 @@ is_barrier(Op op)
 // chunk. `if constexpr` keeps Brk==false byte-identical to a bare
 // HOGD_THREAD_NEXT (zero hot-path cost); the Brk==true instantiations are cold,
 // baked only into the rare split slots.
-#define HOGD_STEP_NEXT(c, next)                                                \
+#define HOGD_STEP_NEXT(next)                                                   \
   do {                                                                         \
     if constexpr (Brk) {                                                       \
-      HOGD_ENTER_RUN((c), (next));                                             \
+      HOGD_ENTER_RUN(next);                                                    \
     }                                                                          \
     else {                                                                     \
-      HOGD_THREAD_NEXT((c), (next));                                           \
+      HOGD_THREAD_NEXT(next);                                                  \
     }                                                                          \
   } while (false)
 
@@ -530,22 +535,23 @@ is_barrier(Op op)
 // Keep terminal state materialization out of the hot handlers.
 template<bool Trace, Trap T>
 HOGD_HANDLER_ALIGN [[gnu::noinline, gnu::cold]] StepResult
-trap_at(Ctx c, const Slot *ip, [[maybe_unused]] uint8_t *mem,
-        [[maybe_unused]] uint32_t memsize, uint64_t gas)
+trap_at(ThreadedMachine *m, const Slot *base, const Slot *ip,
+        [[maybe_unused]] uint8_t *mem, [[maybe_unused]] uint64_t memsize,
+        uint64_t gas)
 {
-  if (c.m->gas_deficit_ != 0) {
-    c.m->gas_deficit_ = 0;
-    c.m->gas_remaining_ = 0;
-    c.m->trap_ = Trap::kOutOfGas;
+  if (m->gas_deficit_ != 0) {
+    m->gas_deficit_ = 0;
+    m->gas_remaining_ = 0;
+    m->trap_ = Trap::kOutOfGas;
   }
   else {
-    c.m->gas_remaining_ = gas;
-    c.m->trap_ = T;
+    m->gas_remaining_ = gas;
+    m->trap_ = T;
   }
-  c.m->pc_ = pc_of(c, ip);
-  c.m->halted_ = true;
+  m->pc_ = pc_of(base, ip);
+  m->halted_ = true;
   if constexpr (Trace) {
-    c.m->obs_->on_retire(capture(c), StepResult::kTrap);
+    m->obs_->on_retire(capture(m), StepResult::kTrap);
   }
   return StepResult::kTrap;
 }
@@ -556,21 +562,23 @@ trap_at(Ctx c, const Slot *ip, [[maybe_unused]] uint8_t *mem,
 // A break carrier has no charged suffix: ip+1 belongs to the next chunk.
 template<bool Trace, bool Brk = false>
 HOGD_HANDLER_ALIGN StepResult
-trap_bad_memory(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize,
-                uint64_t gas)
+trap_bad_memory(ThreadedMachine *m, const Slot *base, const Slot *ip,
+                uint8_t *mem, uint64_t memsize, uint64_t gas)
 {
   // No overflow: a paid suffix refund cannot exceed the entry balance;
   // in a deficit run, gas is zero and the suffix is bounded by kMaxRunGas.
   const uint64_t suffix = Brk ? uint64_t{0} : uint64_t{(ip + 1)->gas_to_run};
   const uint64_t balance = gas + suffix;
-  const uint32_t deficit = c.m->gas_deficit_;
+  const uint32_t deficit = m->gas_deficit_;
   if (balance < deficit) {
     // trap_at's deficit branch settles this as (kOutOfGas, 0).
-    HOGD_MUSTTAIL return trap_at<Trace, Trap::kOutOfGas>(c, ip, mem, memsize,
+    HOGD_MUSTTAIL return trap_at<Trace, Trap::kOutOfGas>(m, base, ip, mem,
+                                                         memsize,
                                                          /*gas=*/0);
   }
-  c.m->gas_deficit_ = 0;
-  HOGD_MUSTTAIL return trap_at<Trace, Trap::kBadMemory>(c, ip, mem, memsize,
+  m->gas_deficit_ = 0;
+  HOGD_MUSTTAIL return trap_at<Trace, Trap::kBadMemory>(m, base, ip, mem,
+                                                        memsize,
                                                         balance - deficit);
 }
 
@@ -580,15 +588,16 @@ trap_bad_memory(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize,
 // the full uint64 budget range; kMaxRunGas bounds the shortfall.
 template<bool Trace>
 HOGD_HANDLER_ALIGN [[gnu::noinline, gnu::cold]] StepResult
-enter_run_deficit(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize,
-                  uint64_t gas)
+enter_run_deficit(ThreadedMachine *m, const Slot *base, const Slot *ip,
+                  uint8_t *mem, uint64_t memsize, uint64_t gas)
 {
-  if (c.m->gas_deficit_ != 0) {
-    HOGD_MUSTTAIL return trap_at<Trace, Trap::kOutOfGas>(c, ip, mem, memsize,
+  if (m->gas_deficit_ != 0) {
+    HOGD_MUSTTAIL return trap_at<Trace, Trap::kOutOfGas>(m, base, ip, mem,
+                                                         memsize,
                                                          /*gas=*/0);
   }
-  c.m->gas_deficit_ = ip->gas_to_run - static_cast<uint32_t>(gas);
-  HOGD_MUSTTAIL return ip->handler(c, ip, mem, memsize, /*gas=*/0);
+  m->gas_deficit_ = ip->gas_to_run - static_cast<uint32_t>(gas);
+  HOGD_MUSTTAIL return ip->handler(m, base, ip, mem, memsize, /*gas=*/0);
 }
 
 // Charge through the terminating barrier or chunk break. Called at entry,
@@ -596,14 +605,16 @@ enter_run_deficit(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize,
 // run takes the speculative path above.
 template<bool Trace>
 HOGD_HANDLER_ALIGN StepResult
-enter_run(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize, uint64_t gas)
+enter_run(ThreadedMachine *m, const Slot *base, const Slot *ip, uint8_t *mem,
+          uint64_t memsize, uint64_t gas)
 {
   const uint32_t run_gas = ip->gas_to_run;
   if (gas < run_gas) [[unlikely]] {
-    HOGD_MUSTTAIL return enter_run_deficit<Trace>(c, ip, mem, memsize, gas);
+    HOGD_MUSTTAIL return enter_run_deficit<Trace>(m, base, ip, mem, memsize,
+                                                  gas);
   }
   gas -= run_gas;
-  HOGD_MUSTTAIL return ip->handler(c, ip, mem, memsize, gas);
+  HOGD_MUSTTAIL return ip->handler(m, base, ip, mem, memsize, gas);
 }
 
 // Pure ALU operations, shared by R-type and I-type handlers.
@@ -661,41 +672,46 @@ sltu_op(uint32_t a, uint32_t b)
 
 template<bool Trace, uint32_t (*Fn)(uint32_t, uint32_t), bool Brk = false>
 HOGD_HANDLER_ALIGN StepResult
-op_rr(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize, uint64_t gas)
+op_rr(ThreadedMachine *m, const Slot *base, const Slot *ip, uint8_t *mem,
+      uint64_t memsize, uint64_t gas)
 {
-  write_rd(c, ip->rd, Fn(c.m->regs_[ip->rs1], c.m->regs_[ip->rb.rs2]));
-  HOGD_STEP_NEXT(c, ip + 1);
+  write_rd(m, ip->rd, Fn(m->regs_[ip->rs1], m->regs_[ip->rb.rs2]));
+  HOGD_STEP_NEXT(ip + 1);
 }
 
 template<bool Trace, uint32_t (*Fn)(uint32_t, uint32_t), bool Brk = false>
 HOGD_HANDLER_ALIGN StepResult
-op_ri(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize, uint64_t gas)
+op_ri(ThreadedMachine *m, const Slot *base, const Slot *ip, uint8_t *mem,
+      uint64_t memsize, uint64_t gas)
 {
-  write_rd(c, ip->rd, Fn(c.m->regs_[ip->rs1], bits_from_i32(ip->imm)));
-  HOGD_STEP_NEXT(c, ip + 1);
+  write_rd(m, ip->rd, Fn(m->regs_[ip->rs1], bits_from_i32(ip->imm)));
+  HOGD_STEP_NEXT(ip + 1);
 }
 
 template<bool Trace, bool Brk = false>
 HOGD_HANDLER_ALIGN StepResult
-op_lui(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize, uint64_t gas)
+op_lui(ThreadedMachine *m, const Slot *base, const Slot *ip, uint8_t *mem,
+       uint64_t memsize, uint64_t gas)
 {
-  write_rd(c, ip->rd, bits_from_i32(ip->imm));
-  HOGD_STEP_NEXT(c, ip + 1);
+  write_rd(m, ip->rd, bits_from_i32(ip->imm));
+  HOGD_STEP_NEXT(ip + 1);
 }
 
 template<bool Trace, bool Brk = false>
 HOGD_HANDLER_ALIGN StepResult
-op_auipc(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize, uint64_t gas)
+op_auipc(ThreadedMachine *m, const Slot *base, const Slot *ip, uint8_t *mem,
+         uint64_t memsize, uint64_t gas)
 {
-  write_rd(c, ip->rd, pc_of(c, ip) + bits_from_i32(ip->imm));
-  HOGD_STEP_NEXT(c, ip + 1);
+  write_rd(m, ip->rd, pc_of(base, ip) + bits_from_i32(ip->imm));
+  HOGD_STEP_NEXT(ip + 1);
 }
 
 template<bool Trace, bool Brk = false>
 HOGD_HANDLER_ALIGN StepResult
-op_fence(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize, uint64_t gas)
+op_fence(ThreadedMachine *m, const Slot *base, const Slot *ip, uint8_t *mem,
+         uint64_t memsize, uint64_t gas)
 {
-  HOGD_STEP_NEXT(c, ip + 1);
+  HOGD_STEP_NEXT(ip + 1);
 }
 
 // Barrier handlers end the current run; its gas was charged at entry.
@@ -704,9 +720,9 @@ op_fence(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize, uint64_t gas)
 // Machine::validate_control_target via ThreadedProgram::contains_pc, which
 // already checks 4-byte alignment and in-range.
 inline bool
-valid_target(Ctx c, uint32_t target)
+valid_target(const ThreadedMachine *m, uint32_t target)
 {
-  return (target % kInstructionBytes) == 0 && target < c.m->max_pc_;
+  return (target % kInstructionBytes) == 0 && target < m->max_pc_;
 }
 
 // Branch comparison predicates. Baked into op_branch as a template parameter so
@@ -751,14 +767,15 @@ bgeu_cmp(uint32_t a, uint32_t b)
 // hot path is charge -> one compare -> dispatch, with no op-kind switch.
 template<bool Trace, bool (*Cmp)(uint32_t, uint32_t)>
 HOGD_HANDLER_ALIGN StepResult
-op_branch(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize, uint64_t gas)
+op_branch(ThreadedMachine *m, const Slot *base, const Slot *ip, uint8_t *mem,
+          uint64_t memsize, uint64_t gas)
 {
-  if (!Cmp(c.m->regs_[ip->rs1], c.m->regs_[ip->rb.rs2])) {
-    HOGD_ENTER_RUN(c, ip + 1);
+  if (!Cmp(m->regs_[ip->rs1], m->regs_[ip->rb.rs2])) {
+    HOGD_ENTER_RUN(ip + 1);
   }
   const Slot *next =
       ip + ip->rb.imm16; // imm16 == precomputed target slot delta
-  HOGD_ENTER_RUN(c, next);
+  HOGD_ENTER_RUN(next);
 }
 
 // Baked in place of op_branch when the (static) taken target is out of range. A
@@ -767,13 +784,14 @@ op_branch(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize, uint64_t gas)
 // op_branch, so the comparison is one direct call, not a runtime switch on op.
 template<bool Trace, bool (*Cmp)(uint32_t, uint32_t)>
 HOGD_HANDLER_ALIGN StepResult
-op_branch_bad_target(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize,
-                     uint64_t gas)
+op_branch_bad_target(ThreadedMachine *m, const Slot *base, const Slot *ip,
+                     uint8_t *mem, uint64_t memsize, uint64_t gas)
 {
-  if (!Cmp(c.m->regs_[ip->rs1], c.m->regs_[ip->rb.rs2])) {
-    HOGD_ENTER_RUN(c, ip + 1);
+  if (!Cmp(m->regs_[ip->rs1], m->regs_[ip->rb.rs2])) {
+    HOGD_ENTER_RUN(ip + 1);
   }
-  HOGD_MUSTTAIL return trap_at<Trace, Trap::kBadPc>(c, ip, mem, memsize, gas);
+  HOGD_MUSTTAIL return trap_at<Trace, Trap::kBadPc>(m, base, ip, mem, memsize,
+                                                    gas);
 }
 
 // jal's target is PC-relative and known at decode time, so
@@ -784,26 +802,29 @@ op_branch_bad_target(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize,
 // (PreInstantiation::create), so this fast path has no validity check.
 template<bool Trace>
 HOGD_HANDLER_ALIGN StepResult
-op_jal(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize, uint64_t gas)
+op_jal(ThreadedMachine *m, const Slot *base, const Slot *ip, uint8_t *mem,
+       uint64_t memsize, uint64_t gas)
 {
-  write_rd(c, ip->rd, pc_of(c, ip) + kInstructionBytes);
+  write_rd(m, ip->rd, pc_of(base, ip) + kInstructionBytes);
   const Slot *next = ip + ip->imm; // imm == precomputed target slot delta
-  HOGD_ENTER_RUN(c, next);
+  HOGD_ENTER_RUN(next);
 }
 
 template<bool Trace>
 HOGD_HANDLER_ALIGN StepResult
-op_jalr(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize, uint64_t gas)
+op_jalr(ThreadedMachine *m, const Slot *base, const Slot *ip, uint8_t *mem,
+        uint64_t memsize, uint64_t gas)
 {
-  const uint32_t pc = pc_of(c, ip);
+  const uint32_t pc = pc_of(base, ip);
   const uint32_t target =
-      (c.m->regs_[ip->rs1] + bits_from_i32(ip->imm)) & ~uint32_t{1};
-  if (!valid_target(c, target)) {
-    HOGD_MUSTTAIL return trap_at<Trace, Trap::kBadPc>(c, ip, mem, memsize, gas);
+      (m->regs_[ip->rs1] + bits_from_i32(ip->imm)) & ~uint32_t{1};
+  if (!valid_target(m, target)) {
+    HOGD_MUSTTAIL return trap_at<Trace, Trap::kBadPc>(m, base, ip, mem, memsize,
+                                                      gas);
   }
-  write_rd(c, ip->rd, pc + kInstructionBytes);
-  const Slot *next = c.base + (target / kInstructionBytes);
-  HOGD_ENTER_RUN(c, next);
+  write_rd(m, ip->rd, pc + kInstructionBytes);
+  const Slot *next = base + (target / kInstructionBytes);
+  HOGD_ENTER_RUN(next);
 }
 
 // Width-parameterized little-endian memory helpers. Not shared with
@@ -845,7 +866,7 @@ le_store(uint8_t *mem, uint32_t addr, uint32_t v)
 // without a regs_ round trip; the plain handlers write regs_[rd] = out.
 template<uint32_t Width, bool SignExtend>
 [[gnu::always_inline]] inline bool
-try_load(const uint8_t *mem, uint32_t memsize, uint32_t base, int32_t imm,
+try_load(const uint8_t *mem, uint64_t memsize, uint32_t base, int32_t imm,
          uint32_t &out)
 {
   const uint32_t addr = base + bits_from_i32(imm);
@@ -862,7 +883,7 @@ try_load(const uint8_t *mem, uint32_t memsize, uint32_t base, int32_t imm,
 
 template<uint32_t Width>
 [[gnu::always_inline]] inline bool
-try_store(uint8_t *mem, uint32_t memsize, uint32_t base, int32_t imm,
+try_store(uint8_t *mem, uint64_t memsize, uint32_t base, int32_t imm,
           uint32_t value)
 {
   const uint32_t addr = base + bits_from_i32(imm);
@@ -875,36 +896,40 @@ try_store(uint8_t *mem, uint32_t memsize, uint32_t base, int32_t imm,
 
 template<bool Trace, uint32_t Width, bool SignExtend, bool Brk = false>
 HOGD_HANDLER_ALIGN StepResult
-op_load(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize, uint64_t gas)
+op_load(ThreadedMachine *m, const Slot *base, const Slot *ip, uint8_t *mem,
+        uint64_t memsize, uint64_t gas)
 {
   uint32_t v;
-  if (!try_load<Width, SignExtend>(mem, memsize, c.m->regs_[ip->rs1], ip->imm,
+  if (!try_load<Width, SignExtend>(mem, memsize, m->regs_[ip->rs1], ip->imm,
                                    v)) {
-    HOGD_MUSTTAIL return trap_bad_memory<Trace, Brk>(c, ip, mem, memsize, gas);
+    HOGD_MUSTTAIL return trap_bad_memory<Trace, Brk>(m, base, ip, mem, memsize,
+                                                     gas);
   }
-  write_rd(c, ip->rd, v);
-  HOGD_STEP_NEXT(c, ip + 1);
+  write_rd(m, ip->rd, v);
+  HOGD_STEP_NEXT(ip + 1);
 }
 
 template<bool Trace, uint32_t Width, bool Brk = false>
 HOGD_HANDLER_ALIGN StepResult
-op_store(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize, uint64_t gas)
+op_store(ThreadedMachine *m, const Slot *base, const Slot *ip, uint8_t *mem,
+         uint64_t memsize, uint64_t gas)
 {
-  if (!try_store<Width>(mem, memsize, c.m->regs_[ip->rs1], ip->rb.imm16,
-                        c.m->regs_[ip->rb.rs2])) {
-    HOGD_MUSTTAIL return trap_bad_memory<Trace, Brk>(c, ip, mem, memsize, gas);
+  if (!try_store<Width>(mem, memsize, m->regs_[ip->rs1], ip->rb.imm16,
+                        m->regs_[ip->rb.rs2])) {
+    HOGD_MUSTTAIL return trap_bad_memory<Trace, Brk>(m, base, ip, mem, memsize,
+                                                     gas);
   }
-  HOGD_STEP_NEXT(c, ip + 1);
+  HOGD_STEP_NEXT(ip + 1);
 }
 
 // Fused handlers retain both architectural retirement steps when tracing.
 // The tail slot remains executable as a branch target; normal fused execution
 // skips it. Both instructions are covered by the run's charge.
-#define HOGD_RETIRE_OP1(c, ip)                                                 \
+#define HOGD_RETIRE_OP1(ip)                                                    \
   do {                                                                         \
-    (c).m->gas_remaining_ = gas;                                               \
-    (c).m->pc_ = pc_of((c), (ip) + 1);                                         \
-    (c).m->obs_->on_retire(capture(c), StepResult::kContinue);                 \
+    m->gas_remaining_ = gas;                                                   \
+    m->pc_ = pc_of(base, (ip) + 1);                                            \
+    m->obs_->on_retire(capture(m), StepResult::kContinue);                     \
   } while (0)
 
 // Forward the loaded value directly to the consuming ALU operand. A load
@@ -912,62 +937,65 @@ op_store(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize, uint64_t gas)
 template<bool Trace, uint32_t Width, bool SignExtend, bool LoadedIsRs1,
          uint32_t (*Fn)(uint32_t, uint32_t)>
 HOGD_HANDLER_ALIGN StepResult
-op_load_rr(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize, uint64_t gas)
+op_load_rr(ThreadedMachine *m, const Slot *base, const Slot *ip, uint8_t *mem,
+           uint64_t memsize, uint64_t gas)
 {
   uint32_t v;
-  if (!try_load<Width, SignExtend>(mem, memsize, c.m->regs_[ip->rs1], ip->imm,
+  if (!try_load<Width, SignExtend>(mem, memsize, m->regs_[ip->rs1], ip->imm,
                                    v)) {
-    HOGD_MUSTTAIL return trap_bad_memory<Trace>(c, ip, mem, memsize, gas);
+    HOGD_MUSTTAIL return trap_bad_memory<Trace>(m, base, ip, mem, memsize, gas);
   }
-  write_rd(c, ip->rd, v);
+  write_rd(m, ip->rd, v);
   if constexpr (Trace) {
-    HOGD_RETIRE_OP1(c, ip);
+    HOGD_RETIRE_OP1(ip);
   }
   const Slot *rr = ip + 1;
   if constexpr (LoadedIsRs1) {
-    write_rd(c, rr->rd, Fn(v, c.m->regs_[rr->rb.rs2]));
+    write_rd(m, rr->rd, Fn(v, m->regs_[rr->rb.rs2]));
   }
   else {
-    write_rd(c, rr->rd, Fn(c.m->regs_[rr->rs1], v));
+    write_rd(m, rr->rd, Fn(m->regs_[rr->rs1], v));
   }
-  HOGD_THREAD_NEXT(c, ip + 2);
+  HOGD_THREAD_NEXT(ip + 2);
 }
 
 // Load followed by an I-type consumer; rs1 receives the loaded value.
 template<bool Trace, uint32_t Width, bool SignExtend,
          uint32_t (*Fn)(uint32_t, uint32_t)>
 HOGD_HANDLER_ALIGN StepResult
-op_load_ri(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize, uint64_t gas)
+op_load_ri(ThreadedMachine *m, const Slot *base, const Slot *ip, uint8_t *mem,
+           uint64_t memsize, uint64_t gas)
 {
   uint32_t v;
-  if (!try_load<Width, SignExtend>(mem, memsize, c.m->regs_[ip->rs1], ip->imm,
+  if (!try_load<Width, SignExtend>(mem, memsize, m->regs_[ip->rs1], ip->imm,
                                    v)) {
-    HOGD_MUSTTAIL return trap_bad_memory<Trace>(c, ip, mem, memsize, gas);
+    HOGD_MUSTTAIL return trap_bad_memory<Trace>(m, base, ip, mem, memsize, gas);
   }
-  write_rd(c, ip->rd, v);
+  write_rd(m, ip->rd, v);
   if constexpr (Trace) {
-    HOGD_RETIRE_OP1(c, ip);
+    HOGD_RETIRE_OP1(ip);
   }
   const Slot *ri = ip + 1;
-  write_rd(c, ri->rd, Fn(v, bits_from_i32(ri->imm)));
-  HOGD_THREAD_NEXT(c, ip + 2);
+  write_rd(m, ri->rd, Fn(v, bits_from_i32(ri->imm)));
+  HOGD_THREAD_NEXT(ip + 2);
 }
 
 // lui/addi materializes a constant. The head slot holds the combined value;
 // the preserved tail immediate reconstructs the intermediate lui for tracing.
 template<bool Trace>
 HOGD_HANDLER_ALIGN StepResult
-op_lui_addi(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize, uint64_t gas)
+op_lui_addi(ThreadedMachine *m, const Slot *base, const Slot *ip, uint8_t *mem,
+            uint64_t memsize, uint64_t gas)
 {
   if constexpr (Trace) {
     // Retire the lui as its own step so the trace is byte-identical to the
     // unfused pair: lui writes the upper immediate (the full constant minus the
     // addi's, recovered from the preserved addi slot at ip+1).
-    write_rd(c, ip->rd, bits_from_i32(ip->imm) - bits_from_i32((ip + 1)->imm));
-    HOGD_RETIRE_OP1(c, ip);
+    write_rd(m, ip->rd, bits_from_i32(ip->imm) - bits_from_i32((ip + 1)->imm));
+    HOGD_RETIRE_OP1(ip);
   }
-  write_rd(c, ip->rd, bits_from_i32(ip->imm)); // full 32-bit constant
-  HOGD_THREAD_NEXT(c, ip + 2);
+  write_rd(m, ip->rd, bits_from_i32(ip->imm)); // full 32-bit constant
+  HOGD_THREAD_NEXT(ip + 2);
 }
 
 // auipc/jalr has a static target checked during preparation. The head slot
@@ -975,21 +1003,21 @@ op_lui_addi(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize, uint64_t gas)
 // in rd. The tail retains jalr's immediate and standalone branch-in handler.
 template<bool Trace>
 HOGD_HANDLER_ALIGN StepResult
-op_auipc_jalr(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize,
-              uint64_t gas)
+op_auipc_jalr(ThreadedMachine *m, const Slot *base, const Slot *ip,
+              uint8_t *mem, uint64_t memsize, uint64_t gas)
 {
   const uint32_t auipc_val = bits_from_i32(ip->imm); // head_pc + %hi, static
   // auipc dest == jalr base; visible to the callee, so write it.
-  write_rd(c, ip->rs1, auipc_val);
+  write_rd(m, ip->rs1, auipc_val);
   if constexpr (Trace) {
-    HOGD_RETIRE_OP1(c, ip);
+    HOGD_RETIRE_OP1(ip);
   }
   const uint32_t target =
       (auipc_val + bits_from_i32((ip + 1)->imm)) & ~uint32_t{1};
-  write_rd(c, ip->rd,
-           pc_of(c, ip) + (2 * kInstructionBytes)); // link == pc_jalr + 4
-  const Slot *next = c.base + (target / kInstructionBytes);
-  HOGD_ENTER_RUN(c, next);
+  write_rd(m, ip->rd,
+           pc_of(base, ip) + (2 * kInstructionBytes)); // link == pc_jalr + 4
+  const Slot *next = base + (target / kInstructionBytes);
+  HOGD_ENTER_RUN(next);
 }
 
 // --- Generic two-op fused handlers
@@ -1009,17 +1037,18 @@ op_auipc_jalr(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize,
 template<bool Trace, uint32_t (*Fn1)(uint32_t, uint32_t), bool Imm1,
          uint32_t (*Fn2)(uint32_t, uint32_t), bool Imm2>
 HOGD_HANDLER_ALIGN StepResult
-op_alu_alu(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize, uint64_t gas)
+op_alu_alu(ThreadedMachine *m, const Slot *base, const Slot *ip, uint8_t *mem,
+           uint64_t memsize, uint64_t gas)
 {
-  const uint32_t b1 = Imm1 ? bits_from_i32(ip->imm) : c.m->regs_[ip->rb.rs2];
-  write_rd(c, ip->rd, Fn1(c.m->regs_[ip->rs1], b1));
+  const uint32_t b1 = Imm1 ? bits_from_i32(ip->imm) : m->regs_[ip->rb.rs2];
+  write_rd(m, ip->rd, Fn1(m->regs_[ip->rs1], b1));
   if constexpr (Trace) {
-    HOGD_RETIRE_OP1(c, ip);
+    HOGD_RETIRE_OP1(ip);
   }
   const Slot *op2 = ip + 1;
-  const uint32_t b2 = Imm2 ? bits_from_i32(op2->imm) : c.m->regs_[op2->rb.rs2];
-  write_rd(c, op2->rd, Fn2(c.m->regs_[op2->rs1], b2));
-  HOGD_THREAD_NEXT(c, ip + 2);
+  const uint32_t b2 = Imm2 ? bits_from_i32(op2->imm) : m->regs_[op2->rb.rs2];
+  write_rd(m, op2->rd, Fn2(m->regs_[op2->rs1], b2));
+  HOGD_THREAD_NEXT(ip + 2);
 }
 
 // alu ; store  (e.g. addi;sw -- compute an address/value, then store). The
@@ -1027,20 +1056,20 @@ op_alu_alu(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize, uint64_t gas)
 template<bool Trace, uint32_t (*Fn1)(uint32_t, uint32_t), bool Imm1,
          uint32_t Width>
 HOGD_HANDLER_ALIGN StepResult
-op_alu_store(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize,
-             uint64_t gas)
+op_alu_store(ThreadedMachine *m, const Slot *base, const Slot *ip, uint8_t *mem,
+             uint64_t memsize, uint64_t gas)
 {
-  const uint32_t b1 = Imm1 ? bits_from_i32(ip->imm) : c.m->regs_[ip->rb.rs2];
-  write_rd(c, ip->rd, Fn1(c.m->regs_[ip->rs1], b1));
+  const uint32_t b1 = Imm1 ? bits_from_i32(ip->imm) : m->regs_[ip->rb.rs2];
+  write_rd(m, ip->rd, Fn1(m->regs_[ip->rs1], b1));
   if constexpr (Trace) {
-    HOGD_RETIRE_OP1(c, ip);
+    HOGD_RETIRE_OP1(ip);
   }
   const Slot *st = ip + 1;
-  if (!try_store<Width>(mem, memsize, c.m->regs_[st->rs1], st->rb.imm16,
-                        c.m->regs_[st->rb.rs2])) {
-    HOGD_MUSTTAIL return trap_bad_memory<Trace>(c, st, mem, memsize, gas);
+  if (!try_store<Width>(mem, memsize, m->regs_[st->rs1], st->rb.imm16,
+                        m->regs_[st->rb.rs2])) {
+    HOGD_MUSTTAIL return trap_bad_memory<Trace>(m, base, st, mem, memsize, gas);
   }
-  HOGD_THREAD_NEXT(c, ip + 2);
+  HOGD_THREAD_NEXT(ip + 2);
 }
 
 // alu ; load  (e.g. addi;lw -- compute an address, then load). The load can
@@ -1048,21 +1077,22 @@ op_alu_store(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize,
 template<bool Trace, uint32_t (*Fn1)(uint32_t, uint32_t), bool Imm1,
          uint32_t Width, bool SignExtend>
 HOGD_HANDLER_ALIGN StepResult
-op_alu_load(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize, uint64_t gas)
+op_alu_load(ThreadedMachine *m, const Slot *base, const Slot *ip, uint8_t *mem,
+            uint64_t memsize, uint64_t gas)
 {
-  const uint32_t b1 = Imm1 ? bits_from_i32(ip->imm) : c.m->regs_[ip->rb.rs2];
-  write_rd(c, ip->rd, Fn1(c.m->regs_[ip->rs1], b1));
+  const uint32_t b1 = Imm1 ? bits_from_i32(ip->imm) : m->regs_[ip->rb.rs2];
+  write_rd(m, ip->rd, Fn1(m->regs_[ip->rs1], b1));
   if constexpr (Trace) {
-    HOGD_RETIRE_OP1(c, ip);
+    HOGD_RETIRE_OP1(ip);
   }
   const Slot *ld = ip + 1;
   uint32_t v;
-  if (!try_load<Width, SignExtend>(mem, memsize, c.m->regs_[ld->rs1], ld->imm,
+  if (!try_load<Width, SignExtend>(mem, memsize, m->regs_[ld->rs1], ld->imm,
                                    v)) {
-    HOGD_MUSTTAIL return trap_bad_memory<Trace>(c, ld, mem, memsize, gas);
+    HOGD_MUSTTAIL return trap_bad_memory<Trace>(m, base, ld, mem, memsize, gas);
   }
-  write_rd(c, ld->rd, v);
-  HOGD_THREAD_NEXT(c, ip + 2);
+  write_rd(m, ld->rd, v);
+  HOGD_THREAD_NEXT(ip + 2);
 }
 
 // store ; alu  (e.g. sw;addi -- store, then advance the pointer). The store
@@ -1070,20 +1100,20 @@ op_alu_load(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize, uint64_t gas)
 template<bool Trace, uint32_t Width, uint32_t (*Fn2)(uint32_t, uint32_t),
          bool Imm2>
 HOGD_HANDLER_ALIGN StepResult
-op_store_alu(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize,
-             uint64_t gas)
+op_store_alu(ThreadedMachine *m, const Slot *base, const Slot *ip, uint8_t *mem,
+             uint64_t memsize, uint64_t gas)
 {
-  if (!try_store<Width>(mem, memsize, c.m->regs_[ip->rs1], ip->rb.imm16,
-                        c.m->regs_[ip->rb.rs2])) {
-    HOGD_MUSTTAIL return trap_bad_memory<Trace>(c, ip, mem, memsize, gas);
+  if (!try_store<Width>(mem, memsize, m->regs_[ip->rs1], ip->rb.imm16,
+                        m->regs_[ip->rb.rs2])) {
+    HOGD_MUSTTAIL return trap_bad_memory<Trace>(m, base, ip, mem, memsize, gas);
   }
   if constexpr (Trace) {
-    HOGD_RETIRE_OP1(c, ip);
+    HOGD_RETIRE_OP1(ip);
   }
   const Slot *op2 = ip + 1;
-  const uint32_t b2 = Imm2 ? bits_from_i32(op2->imm) : c.m->regs_[op2->rb.rs2];
-  write_rd(c, op2->rd, Fn2(c.m->regs_[op2->rs1], b2));
-  HOGD_THREAD_NEXT(c, ip + 2);
+  const uint32_t b2 = Imm2 ? bits_from_i32(op2->imm) : m->regs_[op2->rb.rs2];
+  write_rd(m, op2->rd, Fn2(m->regs_[op2->rs1], b2));
+  HOGD_THREAD_NEXT(ip + 2);
 }
 
 // load ; store  (e.g. lw;sw -- word copy / memcpy body). Either can fault,
@@ -1091,24 +1121,24 @@ op_store_alu(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize,
 // ip+1 (after).
 template<bool Trace, uint32_t LWidth, bool LSignExtend, uint32_t SWidth>
 HOGD_HANDLER_ALIGN StepResult
-op_load_store(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize,
-              uint64_t gas)
+op_load_store(ThreadedMachine *m, const Slot *base, const Slot *ip,
+              uint8_t *mem, uint64_t memsize, uint64_t gas)
 {
   uint32_t v;
-  if (!try_load<LWidth, LSignExtend>(mem, memsize, c.m->regs_[ip->rs1], ip->imm,
+  if (!try_load<LWidth, LSignExtend>(mem, memsize, m->regs_[ip->rs1], ip->imm,
                                      v)) {
-    HOGD_MUSTTAIL return trap_bad_memory<Trace>(c, ip, mem, memsize, gas);
+    HOGD_MUSTTAIL return trap_bad_memory<Trace>(m, base, ip, mem, memsize, gas);
   }
-  write_rd(c, ip->rd, v);
+  write_rd(m, ip->rd, v);
   if constexpr (Trace) {
-    HOGD_RETIRE_OP1(c, ip);
+    HOGD_RETIRE_OP1(ip);
   }
   const Slot *st = ip + 1;
-  if (!try_store<SWidth>(mem, memsize, c.m->regs_[st->rs1], st->rb.imm16,
-                         c.m->regs_[st->rb.rs2])) {
-    HOGD_MUSTTAIL return trap_bad_memory<Trace>(c, st, mem, memsize, gas);
+  if (!try_store<SWidth>(mem, memsize, m->regs_[st->rs1], st->rb.imm16,
+                         m->regs_[st->rb.rs2])) {
+    HOGD_MUSTTAIL return trap_bad_memory<Trace>(m, base, st, mem, memsize, gas);
   }
-  HOGD_THREAD_NEXT(c, ip + 2);
+  HOGD_THREAD_NEXT(ip + 2);
 }
 
 // --- lw runs
@@ -1142,92 +1172,101 @@ assert_load_run_slots([[maybe_unused]] const Slot *ip)
 
 template<bool Trace, uint32_t N, bool Descending>
 HOGD_HANDLER_ALIGN StepResult
-op_load_run(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize, uint64_t gas)
+op_load_run(ThreadedMachine *m, const Slot *base, const Slot *ip, uint8_t *mem,
+            uint64_t memsize, uint64_t gas)
 {
   static_assert(N >= 2 && N <= kMaxLoadRun);
   assert(memsize >= N * 4);
   assert_load_run_slots<N, Descending>(ip);
-  const uint32_t head = c.m->regs_[ip->rs1] + bits_from_i32(ip->imm);
+  const uint32_t head = m->regs_[ip->rs1] + bits_from_i32(ip->imm);
   const uint32_t lowest = Descending ? head - ((N - 1) * 4) : head;
   // In bounds iff lowest + 4N <= memsize. memsize >= 4N, so the limit does not
   // wrap, and passing it means no address in the run wrapped either.
   if (lowest > memsize - (N * 4)) [[unlikely]] {
     // The head as a plain lw, then its successor's own handler: exactly
     // per-instruction execution, including where and with what gas it traps.
-    HOGD_MUSTTAIL return op_load<Trace, 4, false>(c, ip, mem, memsize, gas);
+    HOGD_MUSTTAIL return op_load<Trace, 4, false>(m, base, ip, mem, memsize,
+                                                  gas);
   }
   // Program order. Only the last load may overwrite the base, so reading it
   // once is exact.
   const uint8_t *words = mem + lowest;
   for (uint32_t k = 0; k < N; ++k) {
     const uint32_t offset = 4 * (Descending ? N - 1 - k : k);
-    write_rd(c, ip[k].rd, le_load<4>(words, offset));
+    write_rd(m, ip[k].rd, le_load<4>(words, offset));
     if constexpr (Trace) {
       if (k + 1 < N) {
-        HOGD_RETIRE_OP1(c, ip + k);
+        HOGD_RETIRE_OP1(ip + k);
       }
     }
   }
-  HOGD_THREAD_NEXT(c, ip + N);
+  HOGD_THREAD_NEXT(ip + N);
 }
 
-// --- sw runs
+// --- sw and sb runs
 // ------------------------------------------------------------------
 //
-// N same-base sw at consecutive words behind one range check (DESIGN.md). A
-// run that fails the check executes its stores one at a time instead.
+// N same-base stores of Width bytes (sw: 4, sb: 1) at consecutive addresses
+// behind one range check (DESIGN.md). A run that fails the check executes its
+// stores one at a time instead.
 inline constexpr uint32_t kMaxStoreRun = 16;
 
+// The store op whose runs op_store_run<..., Width> executes.
+template<uint32_t Width>
+inline constexpr Op kStoreRunOp = Width == 4 ? Op::kSw : Op::kSb;
+
 // Debug check of what lowering guarantees for the N slots of a run at ip.
-template<uint32_t N, bool Descending>
+template<uint32_t N, bool Descending, uint32_t Width>
 inline void
 assert_store_run_slots([[maybe_unused]] const Slot *ip)
 {
 #ifndef NDEBUG
-  constexpr int32_t kStride = Descending ? -4 : 4;
+  constexpr int32_t kStride =
+      Descending ? -static_cast<int32_t>(Width) : static_cast<int32_t>(Width);
   for (uint32_t k = 0; k < N; ++k) {
     const Slot &member = ip[k];
-    assert(member.rs1 == ip->rs1 && "sw run: one base register");
+    assert(member.rs1 == ip->rs1 && "store run: one base register");
     assert(member.rb.imm16 ==
                ip->rb.imm16 + (kStride * static_cast<int32_t>(k)) &&
-           "sw run: consecutive words");
+           "store run: consecutive addresses");
     // No member is a break carrier, so the run needs no gas of its own.
     assert(member.gas_to_run ==
-               ip[k + 1].gas_to_run + gas_cost_for_op(Op::kSw) &&
-           "sw run: inside one charged chunk");
+               ip[k + 1].gas_to_run + gas_cost_for_op(kStoreRunOp<Width>) &&
+           "store run: inside one charged chunk");
   }
 #endif
 }
 
-template<bool Trace, uint32_t N, bool Descending>
+template<bool Trace, uint32_t N, bool Descending, uint32_t Width>
 HOGD_HANDLER_ALIGN StepResult
-op_store_run(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize,
-             uint64_t gas)
+op_store_run(ThreadedMachine *m, const Slot *base, const Slot *ip, uint8_t *mem,
+             uint64_t memsize, uint64_t gas)
 {
   static_assert(N >= 2 && N <= kMaxStoreRun);
-  assert(memsize >= N * 4);
-  assert_store_run_slots<N, Descending>(ip);
-  const uint32_t head = c.m->regs_[ip->rs1] + bits_from_i32(ip->rb.imm16);
-  const uint32_t lowest = Descending ? head - ((N - 1) * 4) : head;
-  // In bounds iff lowest + 4N <= memsize; see op_load_run.
-  if (lowest > memsize - (N * 4)) [[unlikely]] {
-    // The head as a plain sw, then its successor's own handler: exactly
+  static_assert(Width == 4 || Width == 1);
+  assert(memsize >= N * Width);
+  assert_store_run_slots<N, Descending, Width>(ip);
+  const uint32_t head = m->regs_[ip->rs1] + bits_from_i32(ip->rb.imm16);
+  const uint32_t lowest = Descending ? head - ((N - 1) * Width) : head;
+  // In bounds iff lowest + N * Width <= memsize; see op_load_run.
+  if (lowest > memsize - (N * Width)) [[unlikely]] {
+    // The head as a plain store, then its successor's own handler: exactly
     // per-instruction execution, including the stores done before a fault.
-    HOGD_MUSTTAIL return op_store<Trace, 4>(c, ip, mem, memsize, gas);
+    HOGD_MUSTTAIL return op_store<Trace, Width>(m, base, ip, mem, memsize, gas);
   }
   // Program order. A store writes no register, so the base and the stored
   // values stay as read.
-  uint8_t *words = mem + lowest;
+  uint8_t *bytes = mem + lowest;
   for (uint32_t k = 0; k < N; ++k) {
-    const uint32_t offset = 4 * (Descending ? N - 1 - k : k);
-    le_store<4>(words, offset, c.m->regs_[ip[k].rb.rs2]);
+    const uint32_t offset = Width * (Descending ? N - 1 - k : k);
+    le_store<Width>(bytes, offset, m->regs_[ip[k].rb.rs2]);
     if constexpr (Trace) {
       if (k + 1 < N) {
-        HOGD_RETIRE_OP1(c, ip + k);
+        HOGD_RETIRE_OP1(ip + k);
       }
     }
   }
-  HOGD_THREAD_NEXT(c, ip + N);
+  HOGD_THREAD_NEXT(ip + N);
 }
 
 // alu ; conditional branch  (e.g. addi;bltu -- loop induction + bound check).
@@ -1237,20 +1276,20 @@ op_store_run(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize,
 template<bool Trace, uint32_t (*Fn1)(uint32_t, uint32_t), bool Imm1,
          bool (*Cmp)(uint32_t, uint32_t)>
 HOGD_HANDLER_ALIGN StepResult
-op_alu_branch(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize,
-              uint64_t gas)
+op_alu_branch(ThreadedMachine *m, const Slot *base, const Slot *ip,
+              uint8_t *mem, uint64_t memsize, uint64_t gas)
 {
-  const uint32_t b1 = Imm1 ? bits_from_i32(ip->imm) : c.m->regs_[ip->rb.rs2];
-  write_rd(c, ip->rd, Fn1(c.m->regs_[ip->rs1], b1));
+  const uint32_t b1 = Imm1 ? bits_from_i32(ip->imm) : m->regs_[ip->rb.rs2];
+  write_rd(m, ip->rd, Fn1(m->regs_[ip->rs1], b1));
   if constexpr (Trace) {
-    HOGD_RETIRE_OP1(c, ip);
+    HOGD_RETIRE_OP1(ip);
   }
   const Slot *br = ip + 1;
-  if (!Cmp(c.m->regs_[br->rs1], c.m->regs_[br->rb.rs2])) {
-    HOGD_ENTER_RUN(c, ip + 2); // not taken: past the branch
+  if (!Cmp(m->regs_[br->rs1], m->regs_[br->rb.rs2])) {
+    HOGD_ENTER_RUN(ip + 2); // not taken: past the branch
   }
   const Slot *next = br + br->rb.imm16; // taken: resolved target delta from br
-  HOGD_ENTER_RUN(c, next);
+  HOGD_ENTER_RUN(next);
 }
 
 // op_ecall suspends: it advances pc, stashes the args, and yields
@@ -1263,32 +1302,34 @@ op_alu_branch(Ctx c, const Slot *ip, uint8_t *mem, uint32_t memsize,
 // from an external scheduler with no Host in the dispatch loop.
 template<bool Trace>
 HOGD_HANDLER_ALIGN StepResult
-op_ecall(Ctx c, const Slot *ip, [[maybe_unused]] uint8_t *mem,
-         [[maybe_unused]] uint32_t memsize, uint64_t gas)
+op_ecall(ThreadedMachine *m, const Slot *base, const Slot *ip,
+         [[maybe_unused]] uint8_t *mem, [[maybe_unused]] uint64_t memsize,
+         uint64_t gas)
 {
   // A deficit (speculative) run must settle before the host boundary: a
   // syscall has effects outside the frame that canonical -- which stopped at
   // the run's first unpayable instruction -- never performs. Every other run
   // exit funnels through enter_run or trap_at, which carry the same check.
-  if (c.m->gas_deficit_ != 0) [[unlikely]] {
-    HOGD_MUSTTAIL return trap_at<Trace, Trap::kOutOfGas>(c, ip, mem, memsize,
+  if (m->gas_deficit_ != 0) [[unlikely]] {
+    HOGD_MUSTTAIL return trap_at<Trace, Trap::kOutOfGas>(m, base, ip, mem,
+                                                         memsize,
                                                          /*gas=*/0);
   }
   // Spill the register-carried gas back to the struct: the host sees it via
   // view(), and apply_ecall debits host gas from gas_remaining_. On resume,
   // drive() reloads it into the register.
-  c.m->gas_remaining_ = gas;
+  m->gas_remaining_ = gas;
   // pc advances past the ecall before the host call (canonical ordering).
   const Slot *next = ip + 1;
-  c.m->pc_ = pc_of(c, next);
-  c.m->pending_ecall_ = EcallArgs{.a0 = c.m->regs_[10],
-                                  .a1 = c.m->regs_[11],
-                                  .a2 = c.m->regs_[12],
-                                  .a3 = c.m->regs_[13],
-                                  .a4 = c.m->regs_[14],
-                                  .a5 = c.m->regs_[15],
-                                  .a6 = c.m->regs_[16],
-                                  .a7 = c.m->regs_[17]};
+  m->pc_ = pc_of(base, next);
+  m->pending_ecall_ = EcallArgs{.a0 = m->regs_[10],
+                                .a1 = m->regs_[11],
+                                .a2 = m->regs_[12],
+                                .a3 = m->regs_[13],
+                                .a4 = m->regs_[14],
+                                .a5 = m->regs_[15],
+                                .a6 = m->regs_[16],
+                                .a7 = m->regs_[17]};
   return StepResult::kEcall;
 }
 
@@ -1852,55 +1893,76 @@ load_run_handler(uint32_t n, bool descending, bool trace)
 }
 
 // op_store_run handlers by run length, from 2.
-template<bool Trace, bool Descending, uint32_t... Ns>
+template<bool Trace, bool Descending, uint32_t Width, uint32_t... Ns>
 constexpr std::array<Handler, sizeof...(Ns)>
 make_store_run_handlers(std::integer_sequence<uint32_t, Ns...> /*lengths*/)
 {
-  return {&op_store_run<Trace, Ns + 2, Descending>...};
+  return {&op_store_run<Trace, Ns + 2, Descending, Width>...};
 }
 
-template<bool Trace, bool Descending>
+template<bool Trace, bool Descending, uint32_t Width>
 inline constexpr std::array<Handler, kMaxStoreRun - 1> kStoreRunHandlers =
-    make_store_run_handlers<Trace, Descending>(
+    make_store_run_handlers<Trace, Descending, Width>(
         std::make_integer_sequence<uint32_t, kMaxStoreRun - 1>{});
 
-// The op_store_run handler for a run of n (2..kMaxStoreRun) stores.
+// The op_store_run handler for a run of n (2..kMaxStoreRun) stores of Width.
+template<uint32_t Width>
 inline Handler
-store_run_handler(uint32_t n, bool descending, bool trace)
+store_run_handler_of(uint32_t n, bool descending, bool trace)
 {
   assert(n >= 2 && n <= kMaxStoreRun);
   const size_t i = n - 2;
   if (trace) {
-    return descending ? kStoreRunHandlers<true, true>[i]
-                      : kStoreRunHandlers<true, false>[i];
+    return descending ? kStoreRunHandlers<true, true, Width>[i]
+                      : kStoreRunHandlers<true, false, Width>[i];
   }
-  return descending ? kStoreRunHandlers<false, true>[i]
-                    : kStoreRunHandlers<false, false>[i];
+  return descending ? kStoreRunHandlers<false, true, Width>[i]
+                    : kStoreRunHandlers<false, false, Width>[i];
 }
 
-// The run-handler lookup for op (load_run_handler or store_run_handler), or
-// nullptr if op does not form runs.
-using RunHandlerLookup = Handler (*)(uint32_t n, bool descending, bool trace);
-inline RunHandlerLookup
-run_handler_lookup(Op op)
+// The op_store_run handler for a run of n sw.
+inline Handler
+store_run_handler(uint32_t n, bool descending, bool trace)
+{
+  return store_run_handler_of<4>(n, descending, trace);
+}
+
+// The op_store_run handler for a run of n sb.
+inline Handler
+byte_store_run_handler(uint32_t n, bool descending, bool trace)
+{
+  return store_run_handler_of<1>(n, descending, trace);
+}
+
+// How op forms runs: the run-handler lookup and the byte distance between
+// consecutive members (its width), or {nullptr, 0} if op does not form runs.
+struct RunKind {
+  Handler (*lookup)(uint32_t n, bool descending, bool trace) = nullptr;
+  int32_t stride = 0;
+};
+
+inline RunKind
+run_kind(Op op)
 {
   switch (op) {
   case Op::kLw:
-    return &load_run_handler;
+    return {.lookup = &load_run_handler, .stride = 4};
   case Op::kSw:
-    return &store_run_handler;
+    return {.lookup = &store_run_handler, .stride = 4};
+  case Op::kSb:
+    return {.lookup = &byte_store_run_handler, .stride = 1};
   default:
-    return nullptr;
+    return {};
   }
 }
 
-// lw- and sw-run state for create()'s backward pass, which calls lower() last
-// slot to first. A run only extends into the slot lowered just before, so a
-// slot that lower() did not see ends every run in front of it.
+// lw-, sw- and sb-run state for create()'s backward pass, which calls lower()
+// last slot to first. A run only extends into the slot lowered just before, so
+// a slot that lower() did not see ends every run in front of it.
 class MemoryRunLowering {
 public:
   MemoryRunLowering(uint32_t total_memory_size, bool trace)
-    : max_run_(std::min(kMaxLoadRun, total_memory_size / 4)), trace_(trace)
+    : memory_size_(total_memory_size), trace_(trace)
   {
     static_assert(kMaxLoadRun == kMaxStoreRun);
   }
@@ -1911,11 +1973,10 @@ public:
   // branch into a run still runs fused.
   Handler lower(size_t i, const Instr &d, bool joinable)
   {
-    const RunHandlerLookup lookup =
-        joinable ? run_handler_lookup(d.op) : nullptr;
+    const RunKind kind = joinable ? run_kind(d.op) : RunKind{};
     uint32_t ascending = 0;
     uint32_t descending = 0;
-    if (lookup != nullptr) {
+    if (kind.lookup != nullptr) {
       // A load into its own base can only end a run: the handler reads the
       // base once. Stores write no register (their rd field holds offset bits).
       const bool writes_base = d.op == Op::kLw && d.rd == d.rs1;
@@ -1923,19 +1984,27 @@ public:
       // the same base.
       const bool links = next_slot_ == i + 1 && next_.op == d.op &&
                          next_.rs1 == d.rs1 && !writes_base;
-      ascending = 1 + ((links && next_.imm == d.imm + 4) ? next_ascending_ : 0);
+      ascending =
+          1 +
+          ((links && next_.imm == d.imm + kind.stride) ? next_ascending_ : 0);
       descending =
-          1 + ((links && next_.imm == d.imm - 4) ? next_descending_ : 0);
+          1 +
+          ((links && next_.imm == d.imm - kind.stride) ? next_descending_ : 0);
     }
     next_slot_ = i;
     next_ = d;
     next_ascending_ = ascending;
     next_descending_ = descending;
 
+    if (kind.lookup == nullptr) {
+      return nullptr;
+    }
+    // At most 16 members, and no more than memory holds.
     const bool is_descending = descending > ascending;
     const uint32_t run =
-        std::min(is_descending ? descending : ascending, max_run_);
-    return run >= 2 ? lookup(run, is_descending, trace_) : nullptr;
+        std::min({is_descending ? descending : ascending, kMaxLoadRun,
+                  memory_size_ / static_cast<uint32_t>(kind.stride)});
+    return run >= 2 ? kind.lookup(run, is_descending, trace_) : nullptr;
   }
 
 private:
@@ -1945,7 +2014,7 @@ private:
   Instr next_ = {};
   uint32_t next_ascending_ = 0;
   uint32_t next_descending_ = 0;
-  uint32_t max_run_;
+  uint32_t memory_size_;
   bool trace_;
 };
 
@@ -2139,17 +2208,17 @@ template<bool Trace>
 StepResult
 ThreadedMachine::drive()
 {
-  Ctx c{.m = this, .base = exec_.data()};
-  const Slot *ip = c.base + (pc_ / kInstructionBytes);
+  const Slot *base = exec_.data();
+  const Slot *ip = base + (pc_ / kInstructionBytes);
   uint8_t *mem = memory_.bytes().data();
-  const auto memsize = static_cast<uint32_t>(memory_.bytes().size());
+  const uint64_t memsize = memory_.bytes().size();
   // Plain call+return, not a musttail: a non-static member function cannot
   // tail-call the free function enter_run (musttail needs matching signatures,
   // and the implicit `this` differs). enter_run begins the musttail chain,
   // which runs in O(1) stack; this is the single non-recursive bridge frame
   // into it. Seed the register-carried gas from the struct; the dispatch chain
   // carries it onward and spills it back at terminal/observe/ecall points.
-  return enter_run<Trace>(c, ip, mem, memsize, gas_remaining_);
+  return enter_run<Trace>(this, base, ip, mem, memsize, gas_remaining_);
 }
 
 // Apply the host result and retire the ecall; drive() resumes execution.
@@ -2169,18 +2238,18 @@ ThreadedMachine::apply_ecall(const HostResult &result)
     std::abort();
   }
 
-  // pc_ is already pc_after (set in op_ecall); rebuild Ctx/next for trap_at and
-  // capture(). next's pc == pc_after, matching the inline trap_at(..., next).
-  Ctx c{.m = this, .base = exec_.data()};
-  const Slot *next = c.base + (pc_ / kInstructionBytes);
+  // pc_ is already pc_after (set in op_ecall); rebuild base/next for trap_at.
+  // next's pc == pc_after, matching the inline trap_at(..., next).
+  const Slot *base = exec_.data();
+  const Slot *next = base + (pc_ / kInstructionBytes);
   uint8_t *mem = memory_.bytes().data();
-  const auto memsize = static_cast<uint32_t>(memory_.bytes().size());
+  const uint64_t memsize = memory_.bytes().size();
 
   // Debit gas before applying the register result. Host memory writes have
   // already occurred and persist on OOG; there is no per-ecall rollback.
   if (gas_remaining_ < result.gas_consumed) {
     gas_remaining_ = 0;
-    return trap_at<Trace, Trap::kOutOfGas>(c, next, mem, memsize,
+    return trap_at<Trace, Trap::kOutOfGas>(this, base, next, mem, memsize,
                                            gas_remaining_);
   }
   gas_remaining_ -= result.gas_consumed;
@@ -2190,19 +2259,19 @@ ThreadedMachine::apply_ecall(const HostResult &result)
     regs_[10] = result.continue_value();
     if constexpr (Trace) {
       // The ecall's retirement (inline path records it via HOGD_ENTER_RUN).
-      obs_->on_retire(capture(c), StepResult::kContinue);
+      obs_->on_retire(capture(this), StepResult::kContinue);
     }
     return StepResult::kContinue;
   case HostStatus::kHalt:
     halt_code_ = result.halt_code();
     halted_ = true;
     if constexpr (Trace) {
-      obs_->on_retire(capture(c), StepResult::kHalted);
+      obs_->on_retire(capture(this), StepResult::kHalted);
     }
     return StepResult::kHalted;
   case HostStatus::kOutOfGas:
     gas_remaining_ = 0;
-    return trap_at<Trace, Trap::kOutOfGas>(c, next, mem, memsize,
+    return trap_at<Trace, Trap::kOutOfGas>(this, base, next, mem, memsize,
                                            gas_remaining_);
   case HostStatus::kTrap:
   default:
@@ -2261,7 +2330,7 @@ ThreadedMachine::run(Host &host, TraceObserver &obs)
   assert(!pending_ecall_.has_value());
   assert(exec_traced_);
   obs_ = &obs;
-  obs.on_initial(capture(Ctx{.m = this, .base = exec_.data()}));
+  obs.on_initial(capture(this));
   StepResult result = drive<true>();
   while (result == StepResult::kEcall) {
     // NOLINTBEGIN(bugprone-unchecked-optional-access)

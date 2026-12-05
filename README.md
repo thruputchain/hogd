@@ -103,6 +103,8 @@ See `docker/README.md` for detailed usage, including tidy checks and image build
     * clippy (for rust)
     * flake8 (for python)
     * shfmt
+    * thruput-xdr-fmt (for the protocol's `.x` files; `cargo install --locked
+      thruput-xdr-codegen`, which needs Rust 1.96 or later)
 
 ## Building `hog-devnode` for contract development
 

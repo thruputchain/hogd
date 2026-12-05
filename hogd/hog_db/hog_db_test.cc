@@ -5402,6 +5402,51 @@ TEST_F(HogDbTest, ExclusiveRCQCommitStaleBlockExceedsReservedStorageCost)
   EXPECT_FALSE(stale_block_tx.get().close(parent_hash).has_value());
 }
 
+// #4977: an observation-only RCQ commit over a bytestring snapshot refunds
+// the bytestring's cost.  A later insert must not refund it again.
+TEST_F(HogDbTest, ObservationOnlyRCQCommitRefundsSnapshotOnce)
+{
+  constexpr int128_t kInitialBalance = 10'000'000;
+  constexpr auto kNoFlags = std::to_underlying(StorageDeltaFlags::None);
+  Address owner = make_address(kAddress + 400);
+  ItemKey key = make_item_key(owner, 1);
+  std::array<std::byte, 1> bytes{std::byte{0x42}};
+  QueueEntry entry{0x7a};
+
+  ASSERT_TRUE(db_.write_address_balance(owner, kInitialBalance));
+  ASSERT_TRUE(db_.write_bytes(key, bytes));
+  StorageLongHash base_hash = db_.compute_full_db_hash();
+
+  PerThreadARC<BlockTX> block(db_, cost_model_, background_commit_worker_, 1,
+                              BlockExecutionMode::kBlockExecutionModeValidation,
+                              static_cast<uint32_t>(kMaxSavepointDepth));
+  for (bool observe : {true, false}) {
+    ASSERT_TRUE(block.try_acquire_reference());
+    InvokeTX tx(block);
+    RetrocausalQueueDelta delta;
+    if (observe) {
+      delta.observed_concurrent_entries.push_back(entry);
+    }
+    else {
+      delta.insert.added_entries.push_back(entry);
+    }
+    ASSERT_TRUE(tx.request_retrocausal_queue(key, std::move(delta), kNoFlags));
+    ASSERT_TRUE(tx.sync_balance_locks());
+    ASSERT_TRUE(tx.commit());
+  }
+
+  auto hash = block.get().close(base_hash);
+  ASSERT_TRUE(hash.has_value());
+  ASSERT_TRUE(block.get().commit());
+  EXPECT_EQ(*hash, db_.compute_full_db_hash());
+
+  auto balance = db_.read_address_balance(owner);
+  ASSERT_TRUE(balance.has_value());
+  EXPECT_EQ(*balance, kInitialBalance +
+                          cost_model_.get_bytestring_cost(bytes.size()) -
+                          cost_model_.get_retrocausal_queue_cost(1));
+}
+
 } // namespace hogd
 
 int

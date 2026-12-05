@@ -17,6 +17,7 @@
 #include "hogd/hog_exec/components/auth_subtoken.h"
 #include "hogd/hog_exec/components/ffi_helpers.h"
 #include "hogd/hog_exec/components/ffi_types.h"
+#include "hogd/hog_exec/runtime/gas_cost_table.h"
 #include "hogd/hog_exec/runtime/syscall_buffer.h"
 #include "hogd/hog_exec/runtime/syscall_handler.h"
 #include "hogd/hog_exec/runtime/syscall_types.h"
@@ -44,6 +45,8 @@ syscall_ChangePublicKeyRegistration_inner(
     std::span<const std::byte> input_key_bytes,
     const uint32_t *optional_input_key_weight)
 {
+  // Set once the key is built, so every later path pays for building it.
+  WrappedGasAmount gas{0};
   SyscallStatus<PublicKeyConfigOpt> new_key =
       [&] -> SyscallStatus<PublicKeyConfigOpt> {
     // Either all of the args are empty (deleting the key) or they're all
@@ -92,6 +95,7 @@ syscall_ChangePublicKeyRegistration_inner(
       }
       std::memcpy(mldsa65.data(), input_key_bytes.data(),
                   sizeof(MlDsa65PublicKey));
+      gas = WrappedGasAmount{kChangePublicKeyRegistrationMlDsa65Cost};
 
       return {x23::Ptr<PublicKeyConfig>{
           new PublicKeyConfig{.key = std::move(key),
@@ -107,24 +111,21 @@ syscall_ChangePublicKeyRegistration_inner(
   }();
 
   if (!new_key) {
-    return SyscallInnerResult{new_key.error().code(), WrappedGasAmount{0}};
+    return SyscallInnerResult{new_key.error().code(), gas};
   }
 
   auto status =
       syscall_handler.change_public_key_registration(input_key_index,
                                                      std::move(*new_key));
   if (!status) {
-    return SyscallInnerResult{status.error().to_host_fn_error(),
-                              WrappedGasAmount{0}};
+    return SyscallInnerResult{status.error().to_host_fn_error(), gas};
   }
   auto &registration_status = *status;
   if (!registration_status) {
-    return SyscallInnerResult{registration_status.error().code(),
-                              WrappedGasAmount{0}};
+    return SyscallInnerResult{registration_status.error().code(), gas};
   }
 
-  return SyscallInnerResult{SyscallErrorCode::kSyscallErrorCodeNone,
-                            WrappedGasAmount{0}};
+  return SyscallInnerResult{SyscallErrorCode::kSyscallErrorCodeNone, gas};
 }
 
 std::pair<HostFnStatus<SyscallErrorCode>, WrappedGasAmount>

@@ -426,10 +426,12 @@ RetrocausalQueueLock::commit_change(bool /*did_finalize*/,
         static_cast<uint64_t>(live_entries));
   };
 
-  // If no delta has been applied to this lock, use the snapshot cost.
-  const int128_t cost_before = (added_entries_.empty() && !consume_delta_)
-                                   ? snapshot_cost
-                                   : calculate_cost();
+  // The first commit on this lock replaces the snapshot item, so its cost
+  // starts from the snapshot cost.  Later commits start from the current RCQ
+  // cost, even if earlier commits only recorded observations (#4977).
+  const bool first_commit = !has_committed_;
+  has_committed_ = true;
+  const int128_t cost_before = first_commit ? snapshot_cost : calculate_cost();
 
   auto &delta = change.delta_;
 
