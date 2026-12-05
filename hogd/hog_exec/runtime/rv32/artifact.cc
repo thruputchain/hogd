@@ -5,10 +5,10 @@
 #include <expected>
 #include <memory>
 #include <span>
+#include <tuple>
 #include <utility>
 #include <vector>
 
-#include "hogd/base/log.h"
 #include "hogd/base/types.h"
 #include "hogd/crypto/sha256.h"
 #include "hogd/hog_exec/runtime/rv32/encoding.h"
