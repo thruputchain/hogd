@@ -191,6 +191,9 @@ CoroPoll::ReadSome::attempt()
     // not to delay.
     return Errno{EAGAIN};
   const Errno err{}; // before flush() can change errno
+  // Trace read errors, as ReadBuffer does for read().
+  if (debug && n == -1)
+    debug("read(fd {}): {}", fd_.get(), err);
   w_->flush(cp_, fd_);
   if (n < 0)
     return err;
