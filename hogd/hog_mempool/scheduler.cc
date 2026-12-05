@@ -393,7 +393,7 @@ Scheduler::read_average_native_token_ages(
   for (const SignedTransaction &tx : txs) {
     accounts.insert(tx.tx.invocation.invoked_address);
   }
-  co_return co_await read_uncached_native_token_ages(accounts);
+  return read_uncached_native_token_ages(std::move(accounts));
 }
 
 x23::Async<Scheduler::ReadAverageNativeTokenAgesResult>
@@ -403,12 +403,12 @@ Scheduler::read_average_native_token_ages(const BlockTransfers &transfers)
   for (const Delta &delta : transfers.deltas) {
     accounts.insert(delta.address);
   }
-  co_return co_await read_uncached_native_token_ages(accounts);
+  return read_uncached_native_token_ages(std::move(accounts));
 }
 
 x23::Async<Scheduler::ReadAverageNativeTokenAgesResult>
 Scheduler::read_uncached_native_token_ages(
-    const std::unordered_set<ContractAddress, SipHash24Hasher> &accounts)
+    std::unordered_set<ContractAddress, SipHash24Hasher> accounts)
 {
   // [global_lock_] is intentionally not held: nomination needs it and these
   // database reads are slow.
