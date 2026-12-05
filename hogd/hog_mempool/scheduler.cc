@@ -378,9 +378,7 @@ Scheduler::read_average_native_token_ages(
       const NativeTokenAge &age = res.native_token_age();
       CHECK_EQ(age.address, batch[i]);
       ret.found.insert(age.address);
-      // No scheduler lock is held across the read, so another path may have
-      // cached the account meanwhile. Keep that age: hog_db can lag the
-      // cache, never lead it.
+      // hog_db can lag the cache, never lead it; keep an age cached meanwhile.
       accounts_.insert(age.address, AccountState{.native_token_age = age});
     }
   }
@@ -412,13 +410,17 @@ x23::Async<Scheduler::ReadAverageNativeTokenAgesResult>
 Scheduler::read_uncached_native_token_ages(
     const std::unordered_set<ContractAddress, SipHash24Hasher> &accounts)
 {
-  // [global_lock_] is not taken: nomination needs it, and the database reads
-  // for many uncached accounts can take long. An account cached after this
-  // check keeps its cached age (see the read above).
+  // [global_lock_] is intentionally not held: nomination needs it and these
+  // database reads are slow.
   x23::XdrVec<ContractAddress> uncached;
   std::unordered_set<ContractAddress, SipHash24Hasher> cached;
   for (const ContractAddress &account : accounts) {
-    if (accounts_.find(account).first != nullptr) {
+    bool contains = false;
+    {
+      auto [value_ptr, lock] = accounts_.find(account);
+      contains = (value_ptr != nullptr);
+    }
+    if (contains) {
       cached.insert(account);
     }
     else {
