@@ -1579,9 +1579,9 @@ TEST_F(DirectRCQTests, StressValidationPartialConsumeDecrement)
 //
 // In a single TX: subtransaction 1 does a consume_insert with a no-op consume
 // (max_fully_consumed=0, partial=0, current_block_consumed={}), then
-// subtransaction 2 does an insert-only delta. An honest executor's cumulative
-// delta never drops a consume, so narrow() returns kInvalidExecutorBehavior.
-// This test verifies the error is detected and propagated.
+// subtransaction 2 does an insert-only delta. The executor sends this after
+// deleting and recreating the queue; the consume removed no concurrent entry,
+// so narrow() accepts the drop.
 TEST_F(DirectRCQTests, StressConsumeInsertNoOpConsumeFollowedByInsertOnly)
 {
   setup_grant_storage_token(kContractAddress, 1'000'000'000);
@@ -1596,15 +1596,14 @@ TEST_F(DirectRCQTests, StressConsumeInsertNoOpConsumeFollowedByInsertOnly)
   auto r = tx.try_push_current_subtransaction()();
   ASSERT_TRUE(r.has_value() && r.value());
 
-  // Sub2: insert-only delta (no consume). An honest executor never drops a
-  // consume from its cumulative delta, so narrow() returns
-  // kInvalidExecutorBehavior.
+  // Sub2: insert-only delta (no consume).
   tx.add_delta(key,
                make_rcq_insert_delta(
                    {make_rcq_entry({10}), make_rcq_entry({20})}),
                std::to_underlying(StorageDeltaFlags::None));
   r = tx.try_push_current_subtransaction()();
-  ASSERT_FALSE(r.has_value());
+  ASSERT_TRUE(r.has_value() && r.value());
+  ASSERT_TRUE(tx.commit_transaction()().has_value());
 }
 
 // StressConsumeForwardThenBackwardInSubtransactions
