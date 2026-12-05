@@ -248,9 +248,7 @@ public:
   discard_block(BlockExecutionMode mode =
                     BlockExecutionMode::kBlockExecutionModeProposal);
 
-  // Prefer the Transaction version in new code. This overload is not marked
-  // [[deprecated]]: over 800 test call sites use it, and the attribute never
-  // fired while crypto.h leaked a -Wdeprecated-declarations suppression.
+  // Prefer the Transaction overload in new code.
   SystemCallHandler
   make_new_system_call_handler(SignedTransaction const &tx,
                                RuntimeContext &runtime_context,

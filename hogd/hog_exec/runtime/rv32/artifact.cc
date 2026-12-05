@@ -234,9 +234,7 @@ artifact_image_checks(std::span<const uint8_t> bytes, Rv32Limits limits)
 ArtifactDigest
 artifact_digest(std::span<const uint8_t> bytes)
 {
-  // Sha256 rather than SHA256Hasher, which would pull in the rest of
-  // hogd/crypto. Unlike OpenSSL 3's one-shot SHA256() (hogd #2696), it cannot
-  // fail and leave the digest uncomputed.
+  // Sha256 avoids pulling in the rest of hogd/crypto.
   static_assert(std::tuple_size_v<ArtifactDigest> == Sha256::kDigestBytes);
   Sha256 sha256;
   sha256.update(bytes);

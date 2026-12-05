@@ -358,10 +358,7 @@ TEST(MlDsa65, PortableAgrees)
   EXPECT_GT(checks, kKeys * 20);
 }
 
-// A SHAKE128 instance (FIPS 202), absorbing then squeezing once. Production
-// code has no SHAKE outside mldsa-native, whose Keccak is internal to its
-// single-file build, so this test carries its own. The CCTV digest below
-// checks it along with the signer.
+// Test-local SHAKE128 (FIPS 202); mldsa-native keeps its Keccak private.
 class Shake128 {
 public:
   void absorb(std::span<const uint8_t> data)

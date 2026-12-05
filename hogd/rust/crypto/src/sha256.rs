@@ -9,12 +9,12 @@ use sha2::block_api::compress256;
 /// falling back to portable code.
 ///
 /// # Safety
-/// - `state` must point to 8 writable `u32`s.
+/// - `state` must point to 8 writable, aligned `u32`s.
 /// - If `nblocks > 0`, `blocks` must point to `nblocks * 64` readable bytes.
 ///   If `nblocks == 0`, `blocks` may be null.
 #[no_mangle]
 pub unsafe extern "C" fn sha256_compress_blocks(
-    state: *mut [u32; 8],
+    state: *mut u32,
     blocks: *const u8,
     nblocks: usize,
 ) {
@@ -26,5 +26,5 @@ pub unsafe extern "C" fn sha256_compress_blocks(
     // [u8; 64] has alignment 1, so any byte pointer is suitably aligned.
     let blocks =
         core::slice::from_raw_parts(blocks.cast::<[u8; 64]>(), nblocks);
-    compress256(&mut *state, blocks);
+    compress256(&mut *state.cast::<[u32; 8]>(), blocks);
 }
