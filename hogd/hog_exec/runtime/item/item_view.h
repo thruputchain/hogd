@@ -119,6 +119,9 @@ public:
 
   [[nodiscard]] SyscallStatus<void> insert_entry(QueueEntry const &entry);
 
+  // Bytes of queue entries get_delta() would copy, with no observations.
+  size_t delta_payload_bytes() const;
+
   uint32_t get_retrocausally_consumed_count() const
   {
     return locally_consumed_index_;
@@ -379,6 +382,10 @@ public:
 
   std::pair<std::optional<StorageDelta>, StorageDeltaFlagSet>
   get_delta(std::span<QueueEntry const> observed_entries = {}) const;
+
+  // Bytes of variable-length payload (bytestring value, queue entries) that
+  // get_delta() would copy, without building the delta.
+  size_t delta_payload_bytes() const;
 
   void sync_retrocausally_consumed(RetrocausalQueueItem const &item)
   {

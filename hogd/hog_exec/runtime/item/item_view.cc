@@ -6,6 +6,7 @@
 #include <optional>
 #include <random>
 #include <span>
+#include <type_traits>
 #include <utility>
 #include <variant>
 
@@ -87,6 +88,25 @@ ItemView::get_delta(std::span<QueueEntry const> observed_entries) const
       delta_args_);
 
   return {std::move(delta), flags_};
+}
+
+size_t
+ItemView::delta_payload_bytes() const
+{
+  return std::visit(
+      [](auto const &v) -> size_t {
+        using T = std::decay_t<decltype(v)>;
+        if constexpr (std::is_same_v<T, BytestringItem>) {
+          return v.bytes().size();
+        }
+        else if constexpr (std::is_same_v<T, RetrocausalQueueItem>) {
+          return v.delta_payload_bytes();
+        }
+        else {
+          return 0;
+        }
+      },
+      delta_args_);
 }
 
 StorageDelta
@@ -401,6 +421,22 @@ RetrocausalQueueItem::get_delta(
     // have logic conditioned on the order of concurrent inserts.
   }
   return delta;
+}
+
+size_t
+RetrocausalQueueItem::delta_payload_bytes() const
+{
+  size_t bytes = 0;
+  if (queue_delta_.consume) {
+    for (auto const &entry : queue_delta_.consume->current_block_consumed) {
+      bytes += entry.size();
+    }
+  }
+  for (auto const &entry : std::span(queue_delta_.insert.added_entries)
+                               .subspan(self_consumed_index_)) {
+    bytes += entry.size();
+  }
+  return bytes;
 }
 
 SyscallStatus<void>

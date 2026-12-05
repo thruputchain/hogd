@@ -3920,5 +3920,121 @@ TEST_F(TryInvokeTest, RootCommitSucceedsAfterMaxChildTryInvokeDepth)
   EXPECT_EQ(commit_res, ExecResult::ExecResultOK);
 }
 
+// A successful TryInvoke child pushes the whole delta of every key it touches,
+// including bytes its parent wrote, so it pays for those bytes even when it
+// only sets a flag on the key (#4998).
+TEST_F(TryInvokeTest, TryInvokeChargesForInheritedPushBytes)
+{
+  struct FlagChild {
+    GasAmount gas;
+    InvocationFrameStatusCode status;
+  };
+  // Runs a TryInvoke child, with the given gas limit, that only flags a key the
+  // parent already holds with a value_len-byte bytestring. Returns the gas the
+  // parent pays for it and its frame status.
+  auto flag_child = [this](size_t value_len, uint32_t seed,
+                           GasAmount flag_gas_limit) {
+    const ContractAddress addr_storage = make_contract_address(seed);
+    const ContractAddress addr_caller = make_contract_address(seed + 1);
+    FlagChild flag{};
+
+    std::unordered_map<Runtime::MethodID, NativeContract::function_t>
+        fns_storage;
+    fns_storage.emplace(
+        0,
+        [value_len](
+            NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
+          std::vector<std::byte> value(value_len, std::byte{0xab});
+          auto res = co_await ctx.syscall<SyscallNo::kBytestringSet>(
+              make_storage_key("big"), std::span<const std::byte>(value));
+          if (!res.has_value() ||
+              res.value() != SyscallErrorCode::kSyscallErrorCodeNone) {
+            co_return InvokeError{InvokeErrorCode::Deterministic};
+          }
+          co_return InvokeStatus<void>{};
+        });
+    fns_storage.emplace(
+        1, [](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
+          auto res = co_await ctx.syscall<SyscallNo::kSetStorageFlags>(
+              make_storage_key("big"), StorageDeltaFlagSet{std::to_underlying(
+                                           StorageDeltaFlags::ExclusiveLock)});
+          if (!res.has_value() ||
+              res.value() != SyscallErrorCode::kSyscallErrorCodeNone) {
+            co_return InvokeError{InvokeErrorCode::Deterministic};
+          }
+          co_return InvokeStatus<void>{};
+        });
+
+    std::unordered_map<Runtime::MethodID, NativeContract::function_t>
+        fns_caller;
+    fns_caller.emplace(
+        0,
+        [addr_storage, flag_gas_limit,
+         &flag](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
+          for (Runtime::MethodID method : {0, 1}) {
+            auto gas_before = ctx.total_gas_consumed();
+            CopyableInvokeInputs inputs{
+                .entrypoint_id = method,
+                .gas_limit = method == 0 ? 1'000'000 : flag_gas_limit,
+                .flags = std::to_underlying(InvokeFlag::TryInvoke),
+            };
+            CopyableInvokeOutputs outputs{};
+            auto res = co_await ctx.syscall<SyscallNo::kInvoke>(
+                addr_storage, std::span<const std::byte>{},
+                std::span<uint32_t>{}, inputs, outputs);
+            if (!res.has_value() ||
+                res.value() != SyscallErrorCode::kSyscallErrorCodeNone) {
+              co_return InvokeError{InvokeErrorCode::Deterministic};
+            }
+            flag = {.gas = ctx.total_gas_consumed() - gas_before,
+                    .status = outputs.frame_status};
+          }
+          co_return InvokeStatus<void>{};
+        });
+
+    std::unordered_map<int32_t, std::unique_ptr<NativeContract>> contract_map;
+    contract_map.emplace(seed, std::make_unique<NativeContract>(
+                                   std::move(fns_storage)));
+    contract_map.emplace(seed + 1, std::make_unique<NativeContract>(
+                                       std::move(fns_caller)));
+    NativeContext context(std::move(contract_map));
+
+    for (uint32_t i : {seed, seed + 1}) {
+      auto c = make_native_contract(i);
+      write_contract(c);
+      write_deployment(make_contract_address(i), c);
+      setup_grant_storage_token(make_contract_address(i), 1'000'000'000);
+    }
+
+    auto handler = make_new_system_call_handler(
+        SignedTransaction{
+            .tx = Transaction{.invocation =
+                                  Invocation{.invoked_address = addr_caller,
+                                             .entrypoint =
+                                                 entrypoint_from_method_id(0),
+                                             .gas_limit = kDefaultMaxTxGas,
+                                             .calldata = {}},
+                              .uniquifier = make_new_uniquifier()}},
+        context);
+    EXPECT_TRUE(handler.root_invoke()().is_root_success());
+    return flag;
+  };
+
+  const FlagChild small = flag_child(1, 0, 1'000'000);
+  const FlagChild large = flag_child(kDefaultMaxBytestringLen, 2, 1'000'000);
+  EXPECT_EQ(small.status, InvocationFrameStatusCode::Return);
+  EXPECT_EQ(large.status, InvocationFrameStatusCode::Return);
+  EXPECT_GE(large.gas - small.gas,
+            kBytestringWriteBlockCost *
+                (GasCost::bytestring_blocks(kDefaultMaxBytestringLen) - 1));
+
+  // A limit that covers all of the small child's cost but not the large
+  // child's push: the large child runs out of gas, spending exactly its limit.
+  const GasAmount tight_limit = small.gas - kSyscallBaseCost;
+  const FlagChild tight = flag_child(kDefaultMaxBytestringLen, 4, tight_limit);
+  EXPECT_EQ(tight.status, InvocationFrameStatusCode::Fault);
+  EXPECT_EQ(tight.gas, tight_limit + kSyscallBaseCost);
+}
+
 // NOLINTEND(bugprone-exception-escape)
 } // namespace hogd
