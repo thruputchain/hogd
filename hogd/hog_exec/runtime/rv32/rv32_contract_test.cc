@@ -418,12 +418,13 @@ TEST_F(Rv32ProductionMappingTest, HostSyscallOutOfGasConsumesWholeLimit)
   // GasCost::sha256_hash(64) far exceeds the limit, so the syscall host charge
   // exhausts the budget after the setup instructions execute. Out-of-gas is
   // consensus-distinguishable from other faults only by the gas signature:
-  // the whole limit is consumed.
+  // the whole limit is consumed. The limit covers the replay-nonce charge and
+  // leaves the frame 50 gas.
   std::vector<uint32_t> program;
   append_syscall(program, {kSha256SyscallNo, 0, 64, 128});
   auto addr = deploy_words(program, 0);
 
-  constexpr GasAmount kGasLimit = 50;
+  constexpr GasAmount kGasLimit = kReplayNonceCost + 50;
   auto result = invoke_deployed(addr, kGasLimit);
 
   ASSERT_FALSE(result.is_root_success());

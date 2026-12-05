@@ -88,7 +88,8 @@ public:
 protected:
   Rv32Context runtime_context_;
 
-  constexpr static GasAmount kGasLimit = 100'000;
+  // Leaves the root frame 100'000 after the replay-nonce charge.
+  constexpr static GasAmount kGasLimit = kReplayNonceCost + 100'000;
 
   ContractAddress deploy_misc_contract()
   {

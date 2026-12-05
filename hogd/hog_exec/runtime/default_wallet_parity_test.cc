@@ -47,6 +47,7 @@
 #include "hogd/hog_exec/precompiles/precompile_default_wallet.h"
 #include "hogd/hog_exec/precompiles/precompile_native_token.h"
 #include "hogd/hog_exec/runtime/contract_trait_client.h"
+#include "hogd/hog_exec/runtime/gas_cost_table.h"
 #include "hogd/hog_exec/runtime/multiplexed_context.h"
 #include "hogd/hog_exec/runtime/native_contract_test_framework.h"
 #include "hogd/hog_exec/runtime/native_runtime.h"
@@ -2076,7 +2077,8 @@ TEST_F(DefaultWalletParityTest, DecodeChargeCoversRv32Reference)
     stx.tx.uniquifier = make_new_uniquifier();
     auto handler = make_new_system_call_handler(stx, *ctx_, &last_tx_id_);
     auto res = handler.root_invoke()();
-    Measured m{.gas = res.gas_consumed_, .abort_bytes = {}};
+    // The frame's gas: both wallets pay the same replay-nonce charge.
+    Measured m{.gas = res.gas_consumed_ - kReplayNonceCost, .abort_bytes = {}};
     auto frame_output = handler.get_most_recent_frame_output();
     if (frame_output.status_code() == InvocationFrameStatusCode::Abort) {
       auto const &buf = frame_output.abort_buffer();
@@ -2188,9 +2190,10 @@ TEST_F(DefaultWalletParityTest, DecodeChargeCoversRv32Reference)
   }
 }
 
-// #4236's reproduction: execute calldata under a gas limit at or below its
+// #4236's reproduction: execute calldata under a frame budget at or below its
 // decode price runs the frame out of gas before decoding, charging the whole
-// limit rather than reporting a zero-gas abort.
+// limit rather than reporting a zero-gas abort. The limit also covers the
+// replay-nonce charge, which leaves the frame its budget.
 TEST_F(DefaultWalletParityTest, DecodeErrorUnderSmallGasLimitRunsOutOfGas)
 {
   setup_wallets_and_targets();
@@ -2203,8 +2206,9 @@ TEST_F(DefaultWalletParityTest, DecodeErrorUnderSmallGasLimitRunsOutOfGas)
   std::vector<uint8_t> raw(encoded.begin(), encoded.end());
   raw.pop_back();
 
-  for (GasAmount gas_limit : {GasAmount{0}, GasAmount{1},
+  for (GasAmount frame_gas : {GasAmount{0}, GasAmount{1},
                               NativeContractBuilder::decode_gas(raw.size())}) {
+    const GasAmount gas_limit = kReplayNonceCost + frame_gas;
     SCOPED_TRACE(testing::Message() << "gas_limit=" << gas_limit);
     Invocation invocation{.invoked_address = native_wallet_,
                           .entrypoint = entrypoint_from_method_id(
@@ -2230,6 +2234,30 @@ TEST_F(DefaultWalletParityTest, DecodeErrorUnderSmallGasLimitRunsOutOfGas)
         handler.emit_events(commit, ProposedTransaction{.signed_tx = stx})());
     advance_block();
   }
+}
+
+// A limit below the replay-nonce charge cannot pay for the nonce it would
+// consume, so it is refused before any frame runs and consumes nothing (#4917).
+TEST_F(DefaultWalletParityTest, GasLimitBelowReplayNonceCostIsRefused)
+{
+  setup_wallets_and_targets();
+  make_ctx();
+
+  SignedTransaction stx;
+  stx.tx.invocation = Invocation{.invoked_address = native_wallet_,
+                                 .entrypoint = entrypoint_from_method_id(
+                                     wallet_meta::method_id<u8"execute">()),
+                                 .gas_limit = kReplayNonceCost - 1,
+                                 .calldata = {}};
+  stx.tx.auth_claim = make_pubkey_claim(native_preimage_);
+  stx.tx.uniquifier = make_new_uniquifier();
+  auto handler = make_new_system_call_handler(stx, *ctx_, &last_tx_id_);
+  auto res = handler.root_invoke()();
+  EXPECT_EQ(res.gas_consumed_, 0U);
+  ASSERT_FALSE(res.result_.has_value());
+  EXPECT_EQ(res.result_.error().code(), InvokeErrorCode::ValidationFailure);
+  EXPECT_EQ(handler.try_commit_transaction()(),
+            ExecResult::ExecResultTxValidationFailure);
 }
 
 // NOLINTEND(bugprone-exception-escape)

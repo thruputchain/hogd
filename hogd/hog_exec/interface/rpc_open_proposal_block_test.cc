@@ -16,6 +16,7 @@
 #include "hogd/base/types.h"
 #include "hogd/genesis/genesis_configuration.h"
 #include "hogd/hog_exec/interface/rpc_from_coord.h"
+#include "hogd/hog_exec/runtime/gas_cost_table.h"
 #include "hogd/hog_exec/runtime/native_contract_test_framework.h"
 #include "hogd/hog_exec/runtime/syscall_handler.h"
 #include "hogd/hog_exec/runtime/test_util/hog_db_wrapper.h"
@@ -190,17 +191,20 @@ TEST_F(RpcOpenProposalBlockTest, TestOpenProposalBlockMultipleCalls)
             ExecResult::ExecResultOK);
 
   // A transaction rooted at the undeployed zero address is never included:
-  //   - with a non-expired uniquifier the body faults (no contract at the zero
-  //     address) and is recorded as a deterministic fault;
+  //   - with a non-expired uniquifier and a limit covering the replay-nonce
+  //     charge, the body faults (no contract at the zero address) and is
+  //     recorded as a deterministic fault;
   EXPECT_EQ(
       client_
           .executorsched_propose_transaction(
               test_block_id,
               SignedTransaction{
-                  .tx = Transaction{.uniquifier = {.block_expiry_height =
-                                                       std::numeric_limits<
-                                                           BlockHeight>::max(),
-                                                   .nonce = 1}}})
+                  .tx =
+                      Transaction{.invocation = {.gas_limit = kReplayNonceCost},
+                                  .uniquifier = {.block_expiry_height =
+                                                     std::numeric_limits<
+                                                         BlockHeight>::max(),
+                                                 .nonce = 1}}})
           .result(),
       ExecResult::ExecResultTxDeterministicError);
 

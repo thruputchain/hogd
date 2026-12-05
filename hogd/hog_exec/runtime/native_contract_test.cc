@@ -432,9 +432,9 @@ TEST_F(NativeContractTest, GasCostsAccumulate)
 
   auto res = handler.root_invoke()();
   ASSERT_TRUE(res.result_);
-  ASSERT_EQ(res.gas_consumed_, 100 + 200 + 150 + (4 * kSyscallBaseCost) +
-                                   (3 * kDecodeU32Gas) +
-                                   (2 * kDecodeNoArgsGas));
+  ASSERT_EQ(res.gas_consumed_,
+            kReplayNonceCost + 100 + 200 + 150 + (4 * kSyscallBaseCost) +
+                (3 * kDecodeU32Gas) + (2 * kDecodeNoArgsGas));
 }
 
 TEST_F(NativeContractTest, GasCostsAtBoundary)
@@ -528,9 +528,9 @@ TEST_F(NativeContractTest, GasCostsAtBoundary)
 
   auto res = handler.root_invoke()();
   ASSERT_TRUE(res.result_);
-  // Each child's decode plus 255, each invoke's crossing, and the entry's own
-  // decode.
-  ASSERT_EQ(res.gas_consumed_, (2 * (kDecodeU32Gas + 255)) +
+  // The replay-nonce charge, each child's decode plus 255, each invoke's
+  // crossing, and the entry's own decode.
+  ASSERT_EQ(res.gas_consumed_, kReplayNonceCost + (2 * (kDecodeU32Gas + 255)) +
                                    (2 * kSyscallBaseCost) + kDecodeNoArgsGas);
 }
 
