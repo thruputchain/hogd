@@ -9,6 +9,7 @@
 #include <mutex>
 #include <optional>
 #include <stdexcept>
+#include <string>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
@@ -28,6 +29,7 @@
 #include "hogd/base/network_hash.h"
 #include "hogd/base/rpc_message_size.h"
 #include "hogd/base/rpc_server.h"
+#include "hogd/base/stall_watchdog.h"
 #include "hogd/base/types.h"
 #include "hogd/base/xdr_util.h" // IWYU pragma: keep
 #include "hogd/container/merkle/merkle_trie.h"
@@ -232,7 +234,7 @@ public:
 
     // [last_committed_block_] is updated by [schedulercoord_commit_block()]
     // under the [commit_lock_] lock.
-    x23::CoroGuard cg;
+    TracedCoroGuard cg(commit_lock_trace_, "schedcoord_get_tip");
     co_await cg(commit_lock_);
 
     if (last_committed_block_.value.proposal_header.block_height == -1) {
@@ -264,7 +266,8 @@ public:
 
     DbSchedResult ret;
     {
-      x23::CoroGuard commit_cg;
+      TracedCoroGuard commit_cg(commit_lock_trace_,
+                                "schedcoord_load_genesis_configuration");
       co_await commit_cg(commit_lock_);
 
       if (last_committed_block_.value.proposal_header.block_height != -1 ||
@@ -431,9 +434,21 @@ public:
   // commits the next height, so that height's auth data cannot arrive while
   // they wait. The genesis ceremony waits without the nomination lock; that
   // relies on there being a single ceremony.
-  x23::Async<void> wait_for_auth_data(BlockHeight expected_height)
+  //
+  // [waiter] names the caller in a stall report if the wait runs long.
+  x23::Async<void> wait_for_auth_data(BlockHeight expected_height,
+                                      const char *waiter = "a caller")
   {
-    int64_t current_height;
+    int64_t current_height = auth_data_height_.load();
+    if (current_height == static_cast<int64_t>(expected_height)) {
+      co_return;
+    }
+    StallWatchdog watchdog(
+        std::format("{} waiting for the auth data of height {}", waiter,
+                    expected_height),
+        [this, expected_height] {
+          return describe_auth_progress(expected_height);
+        });
     while ((current_height = auth_data_height_.load()) !=
            static_cast<int64_t>(expected_height)) {
       CHECK_EQ(current_height + 1, expected_height);
@@ -442,15 +457,51 @@ public:
     co_return;
   }
 
-  x23::Async<void> wait_for_transfer_data(BlockHeight expected_height)
+  // Waits until hog_db's native-token transfers for [expected_height] have
+  // been applied to the scheduler. [waiter] names the caller in a stall
+  // report if the wait runs long.
+  x23::Async<void> wait_for_transfer_data(BlockHeight expected_height,
+                                          const char *waiter = "a caller")
   {
-    int64_t current_height;
+    int64_t current_height = scheduler_->transfer_finished_.load();
+    if (current_height == static_cast<int64_t>(expected_height)) {
+      co_return;
+    }
+    StallWatchdog watchdog(
+        std::format("{} waiting for the transfers of block {}", waiter,
+                    expected_height),
+        [this, expected_height] {
+          return describe_transfer_progress(expected_height);
+        });
     while ((current_height = scheduler_->transfer_finished_.load()) !=
            static_cast<int64_t>(expected_height)) {
       CHECK_EQ(current_height + 1, expected_height);
       co_await scheduler_->transfer_finished_.wait(current_height);
     }
     co_return;
+  }
+
+  // For stall reports: where the auth-data pipeline has got to.
+  std::string describe_auth_progress(BlockHeight expected_height)
+  {
+    return std::format(
+        "auth watermark at {}, waiting for {}; latest auth callback received "
+        "for height {}; commit_lock_ {}",
+        auth_data_height_.load(), expected_height,
+        auth_callback_received_height_.load(std::memory_order_relaxed),
+        commit_lock_trace_.describe());
+  }
+
+  // For stall reports: where the native-token transfer pipeline has got to.
+  std::string describe_transfer_progress(BlockHeight expected_height);
+
+  // For stall reports: the validation gate and who holds commit_lock_.
+  std::string describe_validation_gate()
+  {
+    return std::format("validations in progress {} (-1: a commit has closed "
+                       "the gate); commit_lock_ {}",
+                       num_validations_in_progress_.load(),
+                       commit_lock_trace_.describe());
   }
 
   void set_finish_executor_started_test_hook(
@@ -862,12 +913,22 @@ private:
 
   // Ensures only one block is nominated at a time.
   x23::CoroLock nominated_block_cache_lock_;
+  // Who holds [nominated_block_cache_lock_], for stall reports.
+  LockOwnerTrace nominated_block_cache_lock_trace_;
   // Protects accesses to [validated_block_cache_]. If multiple blocks are
   // validated concurrently, [validated_block_cache_] could be accessed in
   // parallel without this lock.
   x23::CoroLock validated_block_cache_lock_;
+  // Who holds [validated_block_cache_lock_], for stall reports.
+  LockOwnerTrace validated_block_cache_lock_trace_;
   // Serializes commits, auth-data updates, and final submission admission.
   x23::CoroLock commit_lock_;
+  // Who holds [commit_lock_], for stall reports.
+  LockOwnerTrace commit_lock_trace_;
+  // The highest height [auth_data_changed()] has been called for, for stall
+  // reports: it tells an auth update that never arrived from one that arrived
+  // and is still being applied.
+  std::atomic<BlockHeight> auth_callback_received_height_{-1};
   // Protected by [commit_lock_]. Weak pointers also handle failed or canceled
   // authentication without requiring asynchronous cleanup.
   std::vector<std::weak_ptr<SubmissionAuth>> submission_auth_;

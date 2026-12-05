@@ -7,6 +7,7 @@
 #include <latch>
 #include <limits>
 #include <memory>
+#include <string>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
@@ -97,6 +98,24 @@ TEST(Scheduler, ReadAge)
             // TODO(jhumphri): Update this, too.
             to_xdr(static_cast<uint128_t>(5'000'000'000 * 10)));
   EXPECT_EQ(ret->average_ages[kNativeTokenAgeGroupToSchedule], 0);
+}
+
+// A stall report on the transfer watermark says how far hog_db's transfers
+// got: the genesis ceremony's transfers arrive as block 1.
+TEST(Scheduler, TransferProgressReportNamesTheLatestChunk)
+{
+  MempoolTestInfra server;
+  server.mempool_coord_rpc().wait_for_transfer_data(/*expected_height=*/1)();
+  const std::string report =
+      server.mempool_coord_rpc().describe_transfer_progress(
+          /*expected_height=*/2);
+  EXPECT_NE(report.find("transfer watermark at 1, waiting for 2"),
+            std::string::npos)
+      << report;
+  EXPECT_NE(report.find("for block 1; latest complete block: 1"),
+            std::string::npos)
+      << report;
+  EXPECT_NE(report.find("scheduler_lock_ free"), std::string::npos) << report;
 }
 
 // Native-token ages travel to and from the database in records under the bound,

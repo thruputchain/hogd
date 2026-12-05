@@ -5,6 +5,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <format>
 #include <iterator>
 #include <limits>
 #include <list>
@@ -29,6 +30,7 @@
 #include "hogd/base/log.h"
 #include "hogd/base/os.h"
 #include "hogd/base/perthread.h"
+#include "hogd/base/stall_watchdog.h"
 #include "hogd/base/time.h"
 #include "hogd/base/types.h"
 #include "hogd/base/xdr_util.h"
@@ -267,9 +269,8 @@ Scheduler::apply_committed_block_native_token_ages(
   ReadAverageNativeTokenAgesResult read_result =
       co_await read_average_native_token_ages(txs);
 
-  InstrumentedCoroGuard cg(
-      MempoolMetrics::instance().scheduler_global_lock_wait_seconds,
-      MempoolMetrics::instance().scheduler_global_lock_hold_seconds);
+  InstrumentedCoroGuard cg =
+      global_lock_guard("apply_committed_block_native_token_ages");
   co_await cg(global_lock_);
 
   std::unordered_map<ContractAddress, NativeTokenAge, SipHash24Hasher>
@@ -362,6 +363,14 @@ Scheduler::read_average_native_token_ages(
         all.subspan(begin, std::min(max_native_token_ages_per_record_,
                                     all.size() - begin));
     const std::array<std::span<const ContractAddress>, 1> pieces{batch};
+    // Callers hold [global_lock_] across this read, so a slow reply stalls
+    // every coroutine that wants the lock: name the holder if it stalls.
+    StallWatchdog read_watchdog(
+        std::format("dbsched_get_native_token_ages for {} addresses",
+                    batch.size()),
+        [this] {
+          return std::format("global_lock_ {}", global_lock_trace_.describe());
+        });
     NativeTokenAgeResults results =
         co_await db_sched_client_->dbsched_get_native_token_ages(
             ChunkItems<ContractAddress>(pieces));
@@ -398,9 +407,8 @@ Scheduler::read_average_native_token_ages(
   std::unordered_set<ContractAddress, SipHash24Hasher> already_found;
   already_found.reserve(accounts.size());
 
-  InstrumentedCoroGuard cg(
-      MempoolMetrics::instance().scheduler_global_lock_wait_seconds,
-      MempoolMetrics::instance().scheduler_global_lock_hold_seconds);
+  InstrumentedCoroGuard cg =
+      global_lock_guard("read_average_native_token_ages(txs)");
   co_await cg(global_lock_);
   for (const ContractAddress &account : accounts) {
     bool contains = false;
@@ -439,9 +447,8 @@ Scheduler::read_average_native_token_ages(const BlockTransfers &transfers)
   std::unordered_set<ContractAddress, SipHash24Hasher> already_found;
   already_found.reserve(accounts.size());
 
-  InstrumentedCoroGuard cg(
-      MempoolMetrics::instance().scheduler_global_lock_wait_seconds,
-      MempoolMetrics::instance().scheduler_global_lock_hold_seconds);
+  InstrumentedCoroGuard cg =
+      global_lock_guard("read_average_native_token_ages(transfers)");
   co_await cg(global_lock_);
   for (const ContractAddress &account : accounts) {
     bool contains = false;
@@ -959,9 +966,7 @@ Scheduler::add_txs(const x23::XdrVec<SignedTransaction> &txs,
   account_keys.reserve(found.size());
   // [get_account_key()] accesses [ready_accounts_], so we need to protect it
   // with the lock.
-  InstrumentedCoroGuard cg(
-      MempoolMetrics::instance().scheduler_global_lock_wait_seconds,
-      MempoolMetrics::instance().scheduler_global_lock_hold_seconds);
+  InstrumentedCoroGuard cg = global_lock_guard("add_txs");
   co_await cg(global_lock_);
   for (const ContractAddress &account : found) {
     if (account_excluded_from_block(account)) {
@@ -1225,8 +1230,20 @@ Scheduler::apply_committed_tx_native_token_age(
 }
 
 x23::Async<void>
-Scheduler::process_transfers(const BlockTransfers &transfers)
+Scheduler::process_transfers(const BlockTransfers &transfers,
+                             StallWatchdog *watchdog,
+                             ProcessTransfersTimings *timings)
 {
+  ProcessTransfersTimings local_timings;
+  if (timings == nullptr) {
+    timings = &local_timings;
+  }
+  auto enter = [watchdog](const char *stage) {
+    if (watchdog != nullptr) {
+      watchdog->stage(stage);
+    }
+  };
+
   // We use [scheduler_->pending_native_token_age_update_lock_] to synchronize
   // native-token age updates with [MempoolDbRpc], which calls
   // [scheduler_->process_transfers()]. We want to ensure that on a block
@@ -1237,14 +1254,21 @@ Scheduler::process_transfers(const BlockTransfers &transfers)
   // the pending native-token ages after, we may try to move native tokens
   // between scheduler groups for an account that no longer has any native
   // tokens.
-  x23::CoroGuard native_token_age_cg;
+  enter("wait for pending_native_token_age_update_lock_");
+  ElapsedTimer stage_timer;
+  TracedCoroGuard native_token_age_cg(native_token_age_lock_trace_,
+                                      "process_transfers");
   co_await native_token_age_cg(pending_native_token_age_update_lock_);
+  timings->age_lock_wait_seconds = stage_timer.elapsed();
 
   // Careful! [read_average_native_token_ages] itself calls [co_await], so we
   // cannot hide its overhead by removing the [co_await] below, doing other
   // work, and then calling [co_await] on the handle. We instead need to execute
   // [read_average_native_token_ages] on a separate thread.
+  enter("read native-token ages (global_lock_ held across hog_db reads)");
+  stage_timer = ElapsedTimer();
   const auto &[_, missing] = co_await read_average_native_token_ages(transfers);
+  timings->read_ages_seconds = stage_timer.elapsed();
 
   // A balance can be created without a pre-existing NativeTokenAge row. This is
   // most visible during the genesis ceremony, where mint creates the first
@@ -1274,10 +1298,13 @@ Scheduler::process_transfers(const BlockTransfers &transfers)
 
   const std::vector<ChunkRange> chunks =
       make_chunks(transfers.deltas.size(), available_parallelism());
-  InstrumentedCoroGuard cg(
-      MempoolMetrics::instance().scheduler_global_lock_wait_seconds,
-      MempoolMetrics::instance().scheduler_global_lock_hold_seconds);
+  enter("wait for global_lock_ to apply deltas");
+  stage_timer = ElapsedTimer();
+  InstrumentedCoroGuard cg = global_lock_guard("process_transfers");
   co_await cg(global_lock_);
+  timings->global_lock_wait_seconds = stage_timer.elapsed();
+  enter("apply deltas");
+  stage_timer = ElapsedTimer();
   std::vector<x23::Async<void>> handles;
   handles.reserve(chunks.size());
   for (const ChunkRange &chunk : chunks) {
@@ -1294,6 +1321,7 @@ Scheduler::process_transfers(const BlockTransfers &transfers)
   for (x23::Async<void> &handle : handles) {
     co_await handle;
   }
+  timings->apply_seconds = stage_timer.elapsed();
 }
 
 void
@@ -1627,9 +1655,7 @@ Scheduler::remove_from_scheduler(x23::span<const TransactionHash> tx_hashes)
   std::vector<x23::Async<size_t>> handles;
   handles.reserve(chunks.size());
 
-  InstrumentedCoroGuard cg(
-      MempoolMetrics::instance().scheduler_global_lock_wait_seconds,
-      MempoolMetrics::instance().scheduler_global_lock_hold_seconds);
+  InstrumentedCoroGuard cg = global_lock_guard("remove_from_scheduler");
   co_await cg(global_lock_);
   // [accounts] is static and therefore used by multiple threads, so we wait to
   // call [clear()] on it until after we have acquired the lock.
