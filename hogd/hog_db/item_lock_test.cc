@@ -25,6 +25,7 @@
 #include "hogd/base/log.h"
 #include "hogd/base/test_support/alloc_fault.h"
 #include "hogd/base/types.h"
+#include "hogd/container/merkle/allocator.h"
 #include "hogd/hog_db/hog_db_dao.h"
 #include "hogd/hog_db/hog_types.h"
 #include "hogd/hog_db/item_change.h"
@@ -137,12 +138,15 @@ constexpr StorageCostModel kTestCostModel =
 
 // Helper to create a dummy LockContext for testing
 inline LockContext
-make_dummy_context()
+make_dummy_context(ValueArena *arena = nullptr)
 {
   // These are never dereferenced in most lock implementations
   static HogDbDAO *dummy_dao = nullptr;
   static ItemKey dummy_key = make_item_key(make_address(0), 0);
-  return LockContext(dummy_dao, 0, dummy_key, &kTestCostModel);
+  // Stands in for BlockTX's lock-map arena; never reset.
+  static ValueArena shared_arena;
+  return LockContext(dummy_dao, 0, dummy_key, &kTestCostModel,
+                     arena != nullptr ? arena : &shared_arena);
 }
 
 inline LockContext
@@ -1129,6 +1133,100 @@ TEST(ItemLockTest, ConcurrentNonexclusiveCommitSingleFinalizer)
       }
     }
     EXPECT_EQ(finalizer_count, 1) << "attempt=" << attempt;
+  }
+}
+
+// An uncommitted bytestring lock keeps its bytes on the heap, so rolling a
+// write back frees them instead of leaving them in the block's arena: a
+// write/revert loop must not grow the arena.
+TEST(ItemLockTest, BytestringRollbackAllocatesNothingInTheArena)
+{
+  ValueArena arena;
+  auto ctx = make_dummy_context(&arena);
+  ItemLock lock(0);
+  auto change = make_bytestring_change(std::vector<uint8_t>(1000, 7));
+
+  auto *probe = static_cast<std::byte *>(arena.alloc_bytes(1, 1));
+  for (int i = 0; i < 100; i++) {
+    ASSERT_TRUE(lock.try_atomic_change_lock(nullptr, &change, ctx).has_value());
+    ASSERT_TRUE(lock.try_atomic_change_lock(&change, nullptr, ctx).has_value());
+  }
+  // The next allocation directly follows the probe: nothing was allocated.
+  EXPECT_EQ(arena.alloc_bytes(1, 1), probe + 1);
+}
+
+// The first commit copies the bytes into the arena, once.
+TEST(ItemLockTest, BytestringCommitCopiesTheBytesIntoTheArenaOnce)
+{
+  ValueArena arena;
+  auto ctx = make_dummy_context(&arena);
+  ItemLock lock(0);
+  auto change = make_bytestring_change(std::vector<uint8_t>(1000, 7));
+  ASSERT_TRUE(lock.try_atomic_change_lock(nullptr, &change, ctx).has_value());
+  ASSERT_TRUE(lock.try_atomic_change_lock(nullptr, &change, ctx).has_value());
+
+  auto *probe = static_cast<std::byte *>(arena.alloc_bytes(1, 1));
+  ASSERT_TRUE(lock.commit_change(change, ctx).has_value());
+  ASSERT_TRUE(lock.commit_change(change, ctx).has_value());
+  EXPECT_EQ(arena.alloc_bytes(1, 1), probe + 1 + 1000);
+
+  // The committed bytes are what later changes are checked against.
+  auto same = make_bytestring_change(std::vector<uint8_t>(1000, 7));
+  EXPECT_TRUE(lock.try_atomic_change_lock(nullptr, &same, ctx).has_value());
+  auto other = make_bytestring_change(std::vector<uint8_t>(1000, 8));
+  EXPECT_FALSE(lock.try_atomic_change_lock(nullptr, &other, ctx).has_value());
+}
+
+// Concurrent committers of the same bytestring: exactly one finalizes and
+// moves the bytes into the arena, while the others read them.
+TEST(ItemLockTest, ConcurrentBytestringCommitSingleFinalizer)
+{
+  constexpr size_t kThreads = 16;
+  constexpr size_t kAttempts = 100;
+  const std::vector<uint8_t> value(300, 9);
+
+  for (size_t attempt = 0; attempt < kAttempts; ++attempt) {
+    ValueArena arena;
+    auto ctx = make_dummy_context(&arena);
+    ItemLock lock(0);
+
+    auto change = make_bytestring_change(value);
+    for (size_t i = 0; i < kThreads; ++i) {
+      ASSERT_TRUE(
+          lock.try_atomic_change_lock(nullptr, &change, ctx).has_value());
+    }
+
+    std::barrier sync(static_cast<std::ptrdiff_t>(kThreads));
+    std::vector<int128_t> costs(kThreads);
+    // Not std::vector<bool>: threads write their own elements.
+    std::vector<uint8_t> matched(kThreads);
+    std::vector<std::thread> threads;
+    threads.reserve(kThreads);
+    for (size_t i = 0; i < kThreads; ++i) {
+      threads.emplace_back([&, i]() {
+        sync.arrive_and_wait();
+        auto r = lock.commit_change(change, ctx);
+        ASSERT_TRUE(r.has_value());
+        costs[i] = *r;
+        // A new holder compares against the (possibly just published) bytes.
+        auto same = make_bytestring_change(value);
+        matched[i] =
+            lock.try_atomic_change_lock(nullptr, &same, ctx).has_value();
+      });
+    }
+    for (auto &t : threads) {
+      t.join();
+    }
+
+    int finalizers = 0;
+    for (size_t i = 0; i < kThreads; ++i) {
+      EXPECT_TRUE(matched[i]) << "attempt=" << attempt << " thread=" << i;
+      if (costs[i] != 0) {
+        EXPECT_EQ(costs[i], kTestCostModel.get_bytestring_cost(value.size()));
+        ++finalizers;
+      }
+    }
+    EXPECT_EQ(finalizers, 1) << "attempt=" << attempt;
   }
 }
 

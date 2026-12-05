@@ -206,7 +206,8 @@ BlockTX::commit_change(ItemLock &lock, const ItemKey &key, ItemChange change)
     }
     return 0;
   }
-  LockContext ctx(&db_, block_height_, key, &cost_model_);
+  LockContext ctx(&db_, block_height_, key, &cost_model_,
+                  &item_locks_.value_arena());
   auto r = lock.commit_change(std::move(change), ctx);
 
   // Reject the commit if a sibling invalidated this block. An exclusive RCQ
