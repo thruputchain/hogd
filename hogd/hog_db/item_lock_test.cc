@@ -1271,8 +1271,10 @@ TEST(ItemLockTest, FailedRCQExclusiveUpgradeIsFailureAtomic)
   ASSERT_TRUE(lock.try_atomic_change_lock(nullptr, &deletion, ctx).has_value());
 
   // Build a recreated-RCQ change whose current-block consume references a
-  // reloaded snapshot entry that this delta does not add. Narrowing over the
-  // pending deletion makes the change exclusive (a type change).
+  // reloaded snapshot entry that this delta does not add. The change is
+  // permanently exclusive: only such a queue change gets the exclusive
+  // validation (one that is exclusive by narrowing alone is validated and
+  // priced as on a shared lock).
   RetrocausalQueueDelta delta;
   delta.insert.added_entries.push_back(inserted_entry);
   delta.consume =
@@ -1282,8 +1284,9 @@ TEST(ItemLockTest, FailedRCQExclusiveUpgradeIsFailureAtomic)
           .current_block_consumed = {consumed_entry}});
 
   ItemChange recreated_rcq(RetrocausalQueueIt(std::move(delta)));
+  recreated_rcq.set_permanent_exclusive();
   ASSERT_TRUE(recreated_rcq.narrow(deletion).has_value());
-  ASSERT_TRUE(recreated_rcq.is_exclusive());
+  ASSERT_TRUE(recreated_rcq.is_permanent_exclusive());
 
   // The exclusive upgrade is rejected by RCQ exclusive validation (a
   // current-block consumed entry that this delta does not add).
