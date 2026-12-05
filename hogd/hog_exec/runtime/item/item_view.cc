@@ -6,6 +6,7 @@
 #include <optional>
 #include <random>
 #include <span>
+#include <type_traits>
 #include <utility>
 #include <variant>
 
@@ -92,13 +93,20 @@ ItemView::get_delta(std::span<QueueEntry const> observed_entries) const
 size_t
 ItemView::delta_payload_bytes() const
 {
-  if (auto const *bytestring = std::get_if<BytestringItem>(&delta_args_)) {
-    return bytestring->bytes().size();
-  }
-  if (auto const *queue = std::get_if<RetrocausalQueueItem>(&delta_args_)) {
-    return queue->delta_payload_bytes();
-  }
-  return 0;
+  return std::visit(
+      [](auto const &v) -> size_t {
+        using T = std::decay_t<decltype(v)>;
+        if constexpr (std::is_same_v<T, BytestringItem>) {
+          return v.bytes().size();
+        }
+        else if constexpr (std::is_same_v<T, RetrocausalQueueItem>) {
+          return v.delta_payload_bytes();
+        }
+        else {
+          return 0;
+        }
+      },
+      delta_args_);
 }
 
 StorageDelta

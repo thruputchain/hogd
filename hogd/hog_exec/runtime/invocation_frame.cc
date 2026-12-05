@@ -354,9 +354,9 @@ InvocationFrameStack::finish_frame(InvokeStatus<void> result,
     // result.
     if (frame_result.is_frame_success() && !manually_reverted) {
       bool acq_success = false;
-      // Charged in every mode, whatever the lock outcome (#4998).
       const bool depth_capped =
           frame_stack_.back().depth_cap_reached(config_params_);
+      // Charged in every mode, whatever the lock outcome (#4998).
       const GasAmount push_gas =
           depth_capped ? 0 : frame_stack_.back().push_gas();
       const bool push_unaffordable = push_gas > gas_remaining;
