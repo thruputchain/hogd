@@ -4,14 +4,22 @@
 #include <array>
 #include <cstddef>
 #include <cstdlib>
+#include <memory>
 #include <optional>
 #include <span>
 #include <tuple>
+#include <vector>
 
 #include "hogd/base/types.h"
 #include "hogd/crypto/crypto.h"
 #include "hogd/crypto/mldsa.h"
 #include "mldsa_native.h"
+
+extern "C" {
+#include "src/ct.h"
+#include "src/fips202/fips202.h"
+#include "src/params.h"
+}
 #include "types.hh"
 #include "x23/vec.h"
 
@@ -24,16 +32,13 @@ static_assert(std::tuple_size_v<MlDsaRnd> == MLDSA_RNDBYTES);
 
 namespace {
 
-// cleanse zeroes buf. The writes go through a volatile pointer so the
-// compiler cannot drop them as dead stores before buf is freed.
+// cleanse zeroes buf with mldsa-native's mld_zeroize, which the compiler
+// cannot drop as a dead store.
 template<size_t N>
 void
 cleanse(std::array<uint8_t, N> &buf)
 {
-  volatile uint8_t *p = buf.data();
-  for (size_t i = 0; i < N; i++) {
-    p[i] = 0;
-  }
+  mld_zeroize(buf.data(), buf.size());
 }
 
 } // namespace
@@ -117,6 +122,35 @@ mldsa65_sign_with_rnd(const MlDsa65SecretKey &secret_key, x23::BufView msg,
     return std::nullopt;
   }
   return sig;
+}
+
+struct Shake128::State {
+  mld_shake128ctx ctx;
+};
+
+Shake128::Shake128() : state_(std::make_unique<State>())
+{
+  mld_shake128_init(&state_->ctx);
+}
+
+Shake128::~Shake128()
+{
+  mld_shake128_release(&state_->ctx);
+}
+
+void
+Shake128::absorb(std::span<const uint8_t> data)
+{
+  mld_shake128_absorb(&state_->ctx, data.data(), data.size());
+}
+
+std::vector<uint8_t>
+Shake128::squeeze(size_t len)
+{
+  std::vector<uint8_t> out(len);
+  mld_shake128_finalize(&state_->ctx);
+  mld_shake128_squeeze(out.data(), out.size(), &state_->ctx);
+  return out;
 }
 
 } // namespace hogd

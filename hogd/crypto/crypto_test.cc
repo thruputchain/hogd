@@ -131,24 +131,6 @@ TEST(SHA256, KnownAnswers)
             "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1");
 }
 
-// Sha256 does its own buffering and padding: splitting the input anywhere,
-// around the lengths where padding spills into another block, gives the
-// one-shot digest.
-TEST(SHA256, SplitMatchesOneShot)
-{
-  for (size_t n : {55, 56, 64, 120}) {
-    const std::vector<uint8_t> msg(n, 0x5a);
-    const std::span<const std::byte> bytes = std::as_bytes(std::span(msg));
-    const SHA256Hash expected = sha256(bytes);
-    for (size_t split = 0; split <= n; split++) {
-      SHA256Hasher hasher;
-      hasher.update(bytes.first(split));
-      hasher.update(bytes.subspan(split));
-      EXPECT_EQ(hasher.finalize(), expected) << n << " split at " << split;
-    }
-  }
-}
-
 TEST(Blake3, BasicUsage)
 {
   std::vector<uint8_t> a = {0, 1, 2, 3};

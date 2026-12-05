@@ -9,7 +9,10 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
+#include <span>
+#include <vector>
 
 #include "hogd/crypto/mldsa.h"
 #include "types.hh"
@@ -71,6 +74,25 @@ private:
 
   MlDsa65PublicKey public_key_{};
   MlDsa65SecretKey secret_key_{};
+};
+
+// Shake128 is mldsa-native's SHAKE128 (FIPS 202), for tests that need an
+// extendable-output function: absorb, then squeeze once.
+class Shake128 {
+public:
+  Shake128();
+  Shake128(const Shake128 &) = delete;
+  Shake128 &operator=(const Shake128 &) = delete;
+  ~Shake128();
+
+  void absorb(std::span<const uint8_t> data);
+
+  // squeeze finalizes the instance and returns its first len output bytes.
+  std::vector<uint8_t> squeeze(size_t len);
+
+private:
+  struct State;
+  std::unique_ptr<State> state_;
 };
 
 // mldsa65_sign_with_rnd is MlDsa65SigningKey::sign_with_rnd for the key pair

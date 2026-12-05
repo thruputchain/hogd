@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <array>
-#include <bit>
 #include <cstddef>
 #include <cstring>
 #include <fstream>
@@ -357,98 +356,6 @@ TEST(MlDsa65, PortableAgrees)
   EXPECT_EQ(valid, kKeys);
   EXPECT_GT(checks, kKeys * 20);
 }
-
-// Test-local SHAKE128 (FIPS 202); mldsa-native keeps its Keccak private.
-class Shake128 {
-public:
-  void absorb(std::span<const uint8_t> data)
-  {
-    for (uint8_t byte : data) {
-      xor_byte(offset_++, byte);
-      if (offset_ == kRate) {
-        keccak_f1600();
-        offset_ = 0;
-      }
-    }
-  }
-
-  // squeeze finalizes the instance and returns its first len output bytes.
-  std::vector<uint8_t> squeeze(size_t len)
-  {
-    xor_byte(offset_, 0x1f);
-    xor_byte(kRate - 1, 0x80);
-    keccak_f1600();
-    std::vector<uint8_t> out(len);
-    for (size_t i = 0, offset = 0; i < len; i++, offset++) {
-      if (offset == kRate) {
-        keccak_f1600();
-        offset = 0;
-      }
-      out[i] = static_cast<uint8_t>(state_[offset / 8] >> (8 * (offset % 8)));
-    }
-    return out;
-  }
-
-private:
-  static constexpr size_t kRate = 168;
-
-  void xor_byte(size_t offset, uint8_t byte)
-  {
-    state_[offset / 8] ^= uint64_t{byte} << (8 * (offset % 8));
-  }
-
-  void keccak_f1600()
-  {
-    static constexpr std::array<uint64_t, 24> kRoundConstants = {
-        0x0000000000000001, 0x0000000000008082, 0x800000000000808a,
-        0x8000000080008000, 0x000000000000808b, 0x0000000080000001,
-        0x8000000080008081, 0x8000000000008009, 0x000000000000008a,
-        0x0000000000000088, 0x0000000080008009, 0x000000008000000a,
-        0x000000008000808b, 0x800000000000008b, 0x8000000000008089,
-        0x8000000000008003, 0x8000000000008002, 0x8000000000000080,
-        0x000000000000800a, 0x800000008000000a, 0x8000000080008081,
-        0x8000000000008080, 0x0000000080000001, 0x8000000080008008};
-    // Rotation offsets and lane order for the combined rho and pi steps.
-    static constexpr std::array<int, 24> kRho = {1,  3,  6,  10, 15, 21,
-                                                 28, 36, 45, 55, 2,  14,
-                                                 27, 41, 56, 8,  25, 43,
-                                                 62, 18, 39, 61, 20, 44};
-    static constexpr std::array<size_t, 24> kPi = {10, 7,  11, 17, 18, 3,
-                                                   5,  16, 8,  21, 24, 4,
-                                                   15, 23, 19, 13, 12, 2,
-                                                   20, 14, 22, 9,  6,  1};
-    auto &a = state_;
-    for (uint64_t rc : kRoundConstants) {
-      std::array<uint64_t, 5> c{};
-      for (size_t x = 0; x < 5; x++) {
-        c[x] = a[x] ^ a[x + 5] ^ a[x + 10] ^ a[x + 15] ^ a[x + 20];
-      }
-      for (size_t x = 0; x < 5; x++) {
-        const uint64_t d = c[(x + 4) % 5] ^ std::rotl(c[(x + 1) % 5], 1);
-        for (size_t y = 0; y < 25; y += 5) {
-          a[y + x] ^= d;
-        }
-      }
-      uint64_t lane = a[1];
-      for (size_t i = 0; i < 24; i++) {
-        const uint64_t next = a[kPi[i]];
-        a[kPi[i]] = std::rotl(lane, kRho[i]);
-        lane = next;
-      }
-      for (size_t y = 0; y < 25; y += 5) {
-        std::array<uint64_t, 5> row{};
-        std::copy_n(a.begin() + y, 5, row.begin());
-        for (size_t x = 0; x < 5; x++) {
-          a[y + x] = row[x] ^ (~row[(x + 1) % 5] & row[(x + 2) % 5]);
-        }
-      }
-      a[0] ^= rc;
-    }
-  }
-
-  std::array<uint64_t, 25> state_{};
-  size_t offset_ = 0;
-};
 
 // CCTV's accumulated ML-DSA test
 // (https://github.com/C2SP/CCTV/tree/main/ML-DSA/accumulated): derive key
