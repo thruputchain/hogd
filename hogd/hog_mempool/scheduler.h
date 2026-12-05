@@ -586,6 +586,10 @@ private:
   void native_token_age_writer_loop(const std::stop_token &stop,
                                     std::chrono::milliseconds interval);
 
+  // Reads hog_db's ages for those of [accounts] not yet cached.
+  x23::Async<ReadAverageNativeTokenAgesResult> read_uncached_native_token_ages(
+      const std::unordered_set<ContractAddress, SipHash24Hasher> &accounts);
+
   // Wakes every write interval to send changed ages to hog_db, off every
   // scheduling path. Declared last so that it stops before any member it uses
   // is destroyed.
