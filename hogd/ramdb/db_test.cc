@@ -1724,6 +1724,40 @@ TEST(ScalableMapRecoveryConcurrency, PrepareExpandWaitsForBucketHolders)
   resizer.join();
 }
 
+// #4919: try_expand() must defer while a for_each is iterating.
+TEST(ScalableMapRecoveryConcurrency, TryExpandDefersDuringForEach)
+{
+  constexpr int kMapOrder = 2; // 4 buckets / 4 mutexes
+  ErrnoStatus<Directory> dir = Directory::open_temporary();
+  ASSERT_TRUE(static_cast<bool>(dir));
+  MapStack s(*dir, 16 * kLogletRegionSize, kMapOrder, kMapOrder);
+  s.dw.init(0, "{}.log", kDiskLogFileThreshold);
+
+  constexpr int kItems = 32;
+  for (int i = 0; i < kItems; ++i) {
+    const std::string key = std::format("k-{:04}", i);
+    ASSERT_TRUE(
+        static_cast<bool>(s.map.put(std::as_bytes(std::span(key)), 0, {})));
+  }
+
+  int visited = 0;
+  bool expanded_during_iteration = false;
+  s.map.for_each([&](ItemHeader *) {
+    if (visited++ == 0) {
+      expanded_during_iteration = std::async(std::launch::async, [&] {
+                                    return s.map.try_expand();
+                                  }).get();
+    }
+  });
+  EXPECT_FALSE(expanded_during_iteration);
+  EXPECT_EQ(visited, kItems);
+
+  ASSERT_TRUE(s.map.try_expand());
+  visited = 0;
+  s.map.for_each([&](ItemHeader *) { ++visited; });
+  EXPECT_EQ(visited, kItems);
+}
+
 TEST(Loglet, CloneZeroesNextSlot)
 {
   auto allocator = LogletAllocator::create(2 * kLogletRegionSize, 1, [] {});

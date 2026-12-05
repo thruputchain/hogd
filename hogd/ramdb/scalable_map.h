@@ -12,6 +12,7 @@
 #include <limits>
 #include <mutex>
 #include <ranges>
+#include <shared_mutex>
 #include <span>
 #include <tuple>
 #include <vector>
@@ -104,6 +105,10 @@ public:
   // be called after prepare_expand to finish expanding.
   void do_expand();
 
+  // try_expand runs prepare_expand and do_expand, excluding for_each
+  // throughout; it returns false without waiting if one is running.
+  bool try_expand();
+
   // modify_locked finds an item for a given key, and runs fn on it with
   // the bucket lock held. It returns true if the item was found.
   // hash is passed the hash of the key associated with the item.
@@ -128,6 +133,7 @@ public:
   // for_each executes func on each element.
   void for_each(std::invocable<ItemHeader *> auto func)
   {
+    std::shared_lock iter_guard(iter_mu_);
     for (size_t i = 0; i < buckets_.size(); ++i) {
       // wait for expansion of this bucket to finish.
       while (i < old_size_ &&
@@ -148,6 +154,7 @@ public:
   void for_each_parallel(std::invocable<ItemHeader *> auto func, size_t width,
                          WorkerPool &pool)
   {
+    std::shared_lock iter_guard(iter_mu_);
     pool.for_each_parallel(
         std::ranges::iota_view{0UL, buckets_.size()} |
             std::views::transform([this](size_t i) {
@@ -176,6 +183,8 @@ private:
   size_t old_size_;
   // the buckets expanded so far during resizing.
   std::atomic<size_t> expanded_idx_;
+  // held shared by for_each*; try_expand try-locks it exclusively.
+  std::shared_mutex iter_mu_;
   // locks to protect the buckets (not 1:1 with buckets_).
   std::vector<std::mutex> mutexes_;
   // the number of items per lock. used to calculate the load factor.
