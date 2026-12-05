@@ -102,6 +102,7 @@ add_executable(
   rpc_from_gateway_test.cc
   shard_ownership_test.cc
   startup_validation_test.cc
+  block_replay_test.cc
   storage_cost_accounting_test.cc
 )
 target_link_libraries(

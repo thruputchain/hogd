@@ -130,8 +130,8 @@ public:
     scheduler_->transfer_finished_.broadcast(&default_threadpool());
     info("applied the transfers of block {}: {} deltas, {:.1f} ms (waits: "
          "pending_native_token_age_update_lock_ {:.1f} ms, global_lock_ "
-         "{:.1f} ms; native-token age reads {:.1f} ms, with global_lock_ held "
-         "across the hog_db reads; apply {:.1f} ms)",
+         "{:.1f} ms; native-token age reads from hog_db {:.1f} ms; apply "
+         "{:.1f} ms)",
          transfers.block, transfers.deltas.size(), timer.elapsed() * 1e3,
          timings.age_lock_wait_seconds * 1e3,
          timings.global_lock_wait_seconds * 1e3,

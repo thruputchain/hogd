@@ -4,6 +4,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstring>
+#include <future>
 #include <latch>
 #include <limits>
 #include <memory>
@@ -34,6 +35,7 @@
 #include "transaction.hh"
 #include "types.hh"
 #include "x23/async.h"
+#include "x23/corosync.h"
 #include "x23/vec.h"
 #include "x23/x23.h"
 
@@ -155,15 +157,70 @@ TEST(Scheduler, NativeTokenAgesOverTheRecordBoundRoundTrip)
   }
   scheduler->write_dirty_native_token_ages_to_db()();
 
-  // Reading again replaces the cached ages with what the database holds.
-  const Scheduler::ReadAverageNativeTokenAgesResult reread =
-      scheduler->read_average_native_token_ages(accounts)();
-  EXPECT_EQ(reread.found.size(), accounts.size());
   for (size_t i = 0; i < accounts.size(); i++) {
-    const auto [age, lock] =
-        scheduler->get_cached_native_token_age(accounts[i]);
-    EXPECT_EQ(*age, written[i]);
+    HogDbStatus<NativeTokenAge> row =
+        server.read_address_average_native_token_age(accounts[i]);
+    ASSERT_TRUE(row.has_value());
+    EXPECT_EQ(*row, written[i]);
   }
+}
+
+// hog_db can lag the cache, so a read of an account that is already cached
+// keeps the cached age.
+TEST(Scheduler, NativeTokenAgeReadKeepsCachedAge)
+{
+  const ContractAddress &account = MempoolTestInfra::kAccountAddresses[0];
+
+  MempoolTestInfra server;
+  server.mempool_coord_rpc().wait_for_transfer_data(/*expected_height=*/1)();
+  std::shared_ptr<Scheduler> scheduler = server.mempool_coord_rpc().scheduler();
+  scheduler->stop_native_token_age_writer();
+
+  scheduler->process_transfers(one_chunk_transfer(
+      /*block=*/7,
+      {Delta{.address = account,
+             .native_token_delta = to_xdr(static_cast<int128_t>(1000))}}))();
+  NativeTokenAge cached;
+  {
+    const auto [age, lock] = scheduler->get_cached_native_token_age(account);
+    cached = *age;
+  }
+  HogDbStatus<NativeTokenAge> row =
+      server.read_address_average_native_token_age(account);
+  ASSERT_TRUE(row.has_value());
+  ASSERT_NE(*row, cached);
+
+  const Scheduler::ReadAverageNativeTokenAgesResult read =
+      scheduler->read_average_native_token_ages({account})();
+  EXPECT_TRUE(read.found.contains(account));
+  const auto [age, lock] = scheduler->get_cached_native_token_age(account);
+  EXPECT_EQ(*age, cached);
+}
+
+// Reading uncached accounts' ages from hog_db does not wait for the scheduler
+// lock, which nomination needs (#4992).
+TEST(Scheduler, NativeTokenAgeReadDoesNotTakeSchedulerLock)
+{
+  const ContractAddress account = make_account_address(100);
+  fib_client_t fib_client(account);
+  const SignedTransactionBatch txs = generate_unsigned_txs(fib_client, 1);
+
+  MempoolTestInfra server;
+  std::shared_ptr<Scheduler> scheduler = server.mempool_coord_rpc().scheduler();
+  server.set_native_tokens(account, kNativeTokenAgeGroupToSchedule, /*age=*/0,
+                           /*num_native_tokens=*/1000);
+
+  x23::CoroGuard guard;
+  [&]() -> x23::Async<void> { co_await guard(scheduler->global_lock_); }()();
+  std::future<Scheduler::ReadAverageNativeTokenAgesResult> read =
+      std::async(std::launch::async, [&] {
+        return scheduler->read_average_native_token_ages(txs)();
+      });
+  const std::future_status status = read.wait_for(std::chrono::seconds(20));
+  guard.reset();
+
+  EXPECT_EQ(status, std::future_status::ready);
+  EXPECT_TRUE(read.get().found.contains(account));
 }
 
 TEST(Scheduler, AddVettedTx)

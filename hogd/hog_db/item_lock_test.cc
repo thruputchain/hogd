@@ -990,6 +990,99 @@ TEST(ItemLockTest, RCQNarrowMaxInsertCountTracksAcrossMultipleNarrows)
   ASSERT_TRUE(r2.has_value());
 }
 
+// A TryInvoke frame inserts an entry, consumes it again, and is pushed; the
+// transaction then deletes the queue and inserts into it again, so the root's
+// push describes a new queue with no consume. The earlier consume removed no
+// current-block entry, so narrow() must accept the later push as the executor
+// sends it rather than report executor misbehaviour.
+TEST(ItemLockTest, RCQNarrowAcceptsDroppingAConsumeOfNoCurrentBlockEntries)
+{
+  RetrocausalQueueDelta d1;
+  d1.consume.emplace(RetrocausalQueueConsumeDelta{
+      .past_block_consume = {.max_fully_consumed_block_number = 0,
+                             .partial_consumed_number = 0},
+      .current_block_consumed = {},
+  });
+  auto first = ItemChange(RetrocausalQueueIt(std::move(d1)));
+
+  RetrocausalQueueDelta d2;
+  d2.insert.added_entries.push_back(QueueEntry{0x0B});
+  auto second = ItemChange(RetrocausalQueueIt(std::move(d2)));
+
+  auto result = second.narrow(first);
+  ASSERT_TRUE(result.has_value());
+  EXPECT_FALSE(second.is_exclusive());
+}
+
+// The executor carries concurrent entries it consumed across a delete and
+// recreate (ItemView::retrocausally_consumed_count_), so a later push that
+// drops them is still executor misbehaviour.
+TEST(ItemLockTest, RCQNarrowRejectsDroppingCurrentBlockConsumes)
+{
+  RetrocausalQueueDelta d1;
+  d1.consume.emplace(RetrocausalQueueConsumeDelta{
+      .past_block_consume = {.max_fully_consumed_block_number = 0,
+                             .partial_consumed_number = 0},
+      .current_block_consumed = {},
+  });
+  d1.consume->current_block_consumed.push_back(QueueEntry{0x0A});
+  auto first = ItemChange(RetrocausalQueueIt(std::move(d1)));
+
+  RetrocausalQueueDelta d2;
+  d2.insert.added_entries.push_back(QueueEntry{0x0B});
+  auto second = ItemChange(RetrocausalQueueIt(std::move(d2)));
+
+  auto result = second.narrow(first);
+  ASSERT_FALSE(result.has_value());
+  EXPECT_EQ(result.error(), HogDbError{HogDbCode::kInvalidExecutorBehavior});
+}
+
+// A push that drops the consume keeps the consumer slot, so rolling back to
+// the push that consumed cannot lose it to another transaction. Committing
+// without a consume then frees the slot.
+TEST(ItemLockTest, RCQDroppedConsumeKeepsConsumerSlotUntilCommit)
+{
+  auto make_consume = [] {
+    RetrocausalQueueDelta delta;
+    delta.consume = x23::Ptr<RetrocausalQueueConsumeDelta>(
+        new RetrocausalQueueConsumeDelta{});
+    return ItemChange(RetrocausalQueueIt(std::move(delta)));
+  };
+  auto make_dropped = [](ItemChange const &earlier) {
+    ItemChange later = make_rcq_insert_change(0x02);
+    auto narrowed = later.narrow(earlier);
+    EXPECT_TRUE(narrowed.has_value());
+    return later;
+  };
+
+  ItemLock lock(0);
+  auto ctx = make_rcq_context();
+
+  // The TryInvoke child's push: a consume that removed only its own insert.
+  ItemChange child = make_consume();
+  ASSERT_TRUE(lock.try_atomic_change_lock(nullptr, &child, ctx).has_value());
+
+  // The root's push after deleting and recreating the queue.
+  ItemChange root = make_dropped(child);
+  ASSERT_TRUE(lock.try_atomic_change_lock(&child, &root, ctx).has_value());
+
+  ItemChange other = make_consume();
+  EXPECT_FALSE(lock.try_atomic_change_lock(nullptr, &other, ctx).has_value())
+      << "the slot was released while a savepoint still consumes";
+
+  // Rolling the root's push back restores the child's consume.
+  ASSERT_TRUE(lock.try_atomic_change_lock(&root, &child, ctx).has_value());
+  EXPECT_FALSE(lock.try_atomic_change_lock(nullptr, &other, ctx).has_value());
+
+  ItemChange root_again = make_dropped(child);
+  ASSERT_TRUE(
+      lock.try_atomic_change_lock(&child, &root_again, ctx).has_value());
+  ASSERT_TRUE(lock.commit_change(root_again, ctx).has_value());
+
+  EXPECT_TRUE(lock.try_atomic_change_lock(nullptr, &other, ctx).has_value())
+      << "a transaction that committed without consuming kept the slot";
+}
+
 TEST(ItemLockTest, ConcurrentNonexclusiveCommitSingleFinalizer)
 {
   constexpr size_t kThreads = 64;
@@ -1271,8 +1364,10 @@ TEST(ItemLockTest, FailedRCQExclusiveUpgradeIsFailureAtomic)
   ASSERT_TRUE(lock.try_atomic_change_lock(nullptr, &deletion, ctx).has_value());
 
   // Build a recreated-RCQ change whose current-block consume references a
-  // reloaded snapshot entry that this delta does not add. Narrowing over the
-  // pending deletion makes the change exclusive (a type change).
+  // reloaded snapshot entry that this delta does not add. The change is
+  // permanently exclusive: only such a queue change gets the exclusive
+  // validation (one that is exclusive by narrowing alone is validated and
+  // priced as on a shared lock).
   RetrocausalQueueDelta delta;
   delta.insert.added_entries.push_back(inserted_entry);
   delta.consume =
@@ -1282,8 +1377,9 @@ TEST(ItemLockTest, FailedRCQExclusiveUpgradeIsFailureAtomic)
           .current_block_consumed = {consumed_entry}});
 
   ItemChange recreated_rcq(RetrocausalQueueIt(std::move(delta)));
+  recreated_rcq.set_permanent_exclusive();
   ASSERT_TRUE(recreated_rcq.narrow(deletion).has_value());
-  ASSERT_TRUE(recreated_rcq.is_exclusive());
+  ASSERT_TRUE(recreated_rcq.is_permanent_exclusive());
 
   // The exclusive upgrade is rejected by RCQ exclusive validation (a
   // current-block consumed entry that this delta does not add).

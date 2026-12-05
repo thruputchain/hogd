@@ -363,14 +363,13 @@ Scheduler::read_average_native_token_ages(
         all.subspan(begin, std::min(max_native_token_ages_per_record_,
                                     all.size() - begin));
     const std::array<std::span<const ContractAddress>, 1> pieces{batch};
-    // Callers hold [global_lock_] across this read, so a slow reply stalls
-    // every coroutine that wants the lock: name the holder if it stalls.
+    // A reply that never comes stalls the caller: [process_transfers()]
+    // holds [pending_native_token_age_update_lock_] here, and through
+    // [MempoolDbRpc::handle_transfer()] the transfer watermark waits on it.
     StallWatchdog read_watchdog(
         std::format("dbsched_get_native_token_ages for {} addresses",
                     batch.size()),
-        [this] {
-          return std::format("global_lock_ {}", global_lock_trace_.describe());
-        });
+        [this] { return describe_transfer_locks(); });
     NativeTokenAgeResults results =
         co_await db_sched_client_->dbsched_get_native_token_ages(
             ChunkItems<ContractAddress>(pieces));
@@ -387,8 +386,8 @@ Scheduler::read_average_native_token_ages(
       const NativeTokenAge &age = res.native_token_age();
       CHECK_EQ(age.address, batch[i]);
       ret.found.insert(age.address);
-      auto [account_state, lock] = accounts_[age.address];
-      account_state.native_token_age = age;
+      // hog_db can lag the cache, never lead it; keep an age cached meanwhile.
+      accounts_.insert(age.address, AccountState{.native_token_age = age});
     }
   }
   co_return ret;
@@ -402,35 +401,7 @@ Scheduler::read_average_native_token_ages(
   for (const SignedTransaction &tx : txs) {
     accounts.insert(tx.tx.invocation.invoked_address);
   }
-  x23::XdrVec<ContractAddress> accounts_vec;
-  accounts_vec.reserve(accounts.size());
-  std::unordered_set<ContractAddress, SipHash24Hasher> already_found;
-  already_found.reserve(accounts.size());
-
-  InstrumentedCoroGuard cg =
-      global_lock_guard("read_average_native_token_ages(txs)");
-  co_await cg(global_lock_);
-  for (const ContractAddress &account : accounts) {
-    bool contains = false;
-    {
-      auto [value_ptr, lock] = accounts_.find(account);
-      contains = (value_ptr != nullptr);
-    }
-    if (contains) {
-      already_found.insert(account);
-    }
-    else {
-      accounts_vec.push_back(account);
-    }
-  }
-  if (accounts_vec.empty()) {
-    co_return ReadAverageNativeTokenAgesResult{.found = already_found,
-                                               .missing = {}};
-  }
-  ReadAverageNativeTokenAgesResult ret =
-      co_await read_average_native_token_ages(accounts_vec);
-  ret.found.merge(already_found);
-  co_return ret;
+  return read_uncached_native_token_ages(std::move(accounts));
 }
 
 x23::Async<Scheduler::ReadAverageNativeTokenAgesResult>
@@ -440,16 +411,17 @@ Scheduler::read_average_native_token_ages(const BlockTransfers &transfers)
   for (const Delta &delta : transfers.deltas) {
     accounts.insert(delta.address);
   }
+  return read_uncached_native_token_ages(std::move(accounts));
+}
 
-  // TODO(jhumphri): This is the same as the code above.
-  x23::XdrVec<ContractAddress> accounts_vec;
-  accounts_vec.reserve(accounts.size());
-  std::unordered_set<ContractAddress, SipHash24Hasher> already_found;
-  already_found.reserve(accounts.size());
-
-  InstrumentedCoroGuard cg =
-      global_lock_guard("read_average_native_token_ages(transfers)");
-  co_await cg(global_lock_);
+x23::Async<Scheduler::ReadAverageNativeTokenAgesResult>
+Scheduler::read_uncached_native_token_ages(
+    std::unordered_set<ContractAddress, SipHash24Hasher> accounts)
+{
+  // [global_lock_] is intentionally not held: nomination needs it and these
+  // database reads are slow.
+  x23::XdrVec<ContractAddress> uncached;
+  std::unordered_set<ContractAddress, SipHash24Hasher> cached;
   for (const ContractAddress &account : accounts) {
     bool contains = false;
     {
@@ -457,19 +429,17 @@ Scheduler::read_average_native_token_ages(const BlockTransfers &transfers)
       contains = (value_ptr != nullptr);
     }
     if (contains) {
-      already_found.insert(account);
+      cached.insert(account);
     }
     else {
-      accounts_vec.push_back(account);
+      uncached.push_back(account);
     }
   }
-  if (accounts_vec.empty()) {
-    co_return ReadAverageNativeTokenAgesResult{.found = already_found,
-                                               .missing = {}};
+  ReadAverageNativeTokenAgesResult ret;
+  if (!uncached.empty()) {
+    ret = co_await read_average_native_token_ages(uncached);
   }
-  ReadAverageNativeTokenAgesResult ret =
-      co_await read_average_native_token_ages(accounts_vec);
-  ret.found.merge(already_found);
+  ret.found.merge(cached);
   co_return ret;
 }
 
@@ -1265,7 +1235,7 @@ Scheduler::process_transfers(const BlockTransfers &transfers,
   // cannot hide its overhead by removing the [co_await] below, doing other
   // work, and then calling [co_await] on the handle. We instead need to execute
   // [read_average_native_token_ages] on a separate thread.
-  enter("read native-token ages (global_lock_ held across hog_db reads)");
+  enter("read native-token ages from hog_db");
   stage_timer = ElapsedTimer();
   const auto &[_, missing] = co_await read_average_native_token_ages(transfers);
   timings->read_ages_seconds = stage_timer.elapsed();

@@ -127,8 +127,7 @@ public:
   struct ProcessTransfersTimings {
     // Waiting for [pending_native_token_age_update_lock_].
     double age_lock_wait_seconds = 0;
-    // [read_average_native_token_ages()]: waiting for [global_lock_], then
-    // holding it across the reads from hog_db.
+    // [read_average_native_token_ages()]: reading uncached ages from hog_db.
     double read_ages_seconds = 0;
     // Waiting for [global_lock_] to apply the deltas.
     double global_lock_wait_seconds = 0;
@@ -630,6 +629,11 @@ private:
 
   void native_token_age_writer_loop(const std::stop_token &stop,
                                     std::chrono::milliseconds interval);
+
+  // Reads hog_db's ages for those of [accounts] not yet cached. Takes
+  // [accounts] by value so that callers can return the coroutine directly.
+  x23::Async<ReadAverageNativeTokenAgesResult> read_uncached_native_token_ages(
+      std::unordered_set<ContractAddress, SipHash24Hasher> accounts);
 
   // Wakes every write interval to send changed ages to hog_db, off every
   // scheduling path. Declared last so that it stops before any member it uses
