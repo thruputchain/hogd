@@ -6,9 +6,10 @@ for the documentation cleanup. Run IDs identify the recorded bench jobs; the
 source record did not provide a revision or raw JSON for every table. Use fresh
 JSON with full provenance for a new pricing decision.
 
-The bench host was `hog10`, an AMD EPYC 9554, using Release builds. Nanoseconds
-and relative costs are specific to those builds and that host. The committed
-constants remain defined in [`program.h`](../program.h) and
+For those historical runs the bench host was `hog10`, an AMD EPYC 9554, using
+Release builds. Nanoseconds and relative costs are specific to those builds and
+that host. The committed constants remain defined in
+[`program.h`](../program.h) and
 [`gas_cost_table.h`](../../gas_cost_table.h).
 
 ## Instructions
@@ -316,3 +317,27 @@ billing the SDK's reusable scratch capacity when it reads a small item. The
 historical billed-to-measured ratios, including each call's measured VM crossing,
 were 1.18x–1.87x for Set, 1.34x–1.82x for Get, and approximately 2.2x for GetLen.
 These are observations over the measured lengths, not a bound for all inputs.
+
+## GetCalldata at the 64 KiB calldata limit
+
+On 2026-12-02 the reference EPYC cluster (AMD EPYC 9554, Linux x86-64,
+GCC 16.2.1, Release) ran the production syscall entry benchmark on CPU 0
+with ASLR disabled. The build used hogd `4bb75cc57` plus the 64 KiB benchmark
+row, with engine fingerprint `df7566033138ebd2`. Each length ran nine times
+with a 0.5 s minimum per repetition.
+
+| Calldata copied | Median thread CPU ns/call | Min–max ns/call | Host gas/call |
+|---:|---:|---:|---:|
+| 0 B | 52.56 | 52.53–52.63 | 60 |
+| 32 KiB | 632.90 | 632.83–633.12 | 508 |
+| 64 KiB | 1200.05 | 1200.01–1201.01 | 956 |
+
+The extra 32 KiB took 567.15 ns at the median and added 448 gas. Each timed
+call reads the same child frame into a warm guest buffer. Frame setup, host
+payload allocation and guest instruction execution are outside the timing.
+The 64 KiB row uses a 68 KiB synthetic address space so the full destination
+at offset 4 KiB fits alongside the output words. Futurenet v0.1.38 admitted
+64 KiB of calldata and 64 KiB of total guest memory.
+
+To repeat the three rows on a reference host with a Release build, run
+`scripts/rv32_syscall_bench.sh BUILD_DIR --out calldata.json -- --benchmark_filter='^entry/GetCalldata/(0|32768|65536)$' --benchmark_report_aggregates_only=false`.
