@@ -87,10 +87,14 @@ class DiskWriter {
 public:
   friend ScopedDiskWrite;
 
+  // If may_block is false, writes fail with kNoMemory instead of waiting for
+  // a buffer loglet. Callers that write while holding a map bucket lock need
+  // this: the compactor that would free loglets may wait on that lock.
   DiskWriter(LogletAllocator &allocator, Directory &dir, int write_head_order,
-             std::function<void()> wal_grew_observer = nullptr)
+             std::function<void()> wal_grew_observer = nullptr,
+             bool may_block = true)
     : allocator_(allocator), dir_(dir),
-      wal_grew_observer_{std::move(wal_grew_observer)},
+      wal_grew_observer_{std::move(wal_grew_observer)}, may_block_(may_block),
       heads_(1UL << write_head_order)
   {}
   ~DiskWriter() { writer_th_.request_stop(); }
@@ -170,6 +174,8 @@ private:
   size_t file_size_threshold_;
   // called when writer creates a new log file.
   std::function<void()> wal_grew_observer_;
+  // whether buffer loglet allocation may wait for free loglets.
+  const bool may_block_;
   // Set by init() before starting the writer thread.
   bool collect_sync_stats_{false};
 
