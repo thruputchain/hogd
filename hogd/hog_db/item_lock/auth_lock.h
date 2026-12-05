@@ -55,6 +55,11 @@ public:
   // threshold; until then the lock is held, but nothing is written or charged.
   bool writes_row() const;
 
+  // Whether auth must hear about the committed changes: a new row, or keys or
+  // a threshold that differ from the committed row. Rewriting an existing row
+  // with what it already holds only restamps its height (issue #4956).
+  bool changes_auth_data() const;
+
 private:
   size_t count_active_keys() const;
   int128_t committed_cost(const StorageCostModel &cost_model) const;
