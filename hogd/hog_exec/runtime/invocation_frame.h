@@ -153,9 +153,7 @@ public:
   // returns pointer to the newly created view
   ItemView *add_item_view(FrameItemKey const &key, ItemView new_view);
 
-  // Gas for the delta bytes this frame's subtransaction push carries. It
-  // depends only on the frame's own writes, so every execution mode computes
-  // the same charge, whether or not it actually pushes (#4998).
+  // Gas for the payload bytes this frame's subtransaction push carries.
   GasAmount push_gas() const;
 
   [[nodiscard]] x23::Async<SystemStatus<bool>> try_acquire_frame_locks(
@@ -378,6 +376,8 @@ public:
   // If try_invoke_conflict_out is non-null and this frame is a proposal-mode
   // try_invoke, it is set to the frame's post-acquire two-phase-commit conflict
   // (kDbDiagnosticNone on a successful acquire).
+  // gas_remaining is what the frame has left of its gas limit; a TryInvoke
+  // child whose push costs more runs out of gas instead of pushing.
   //
   // On allocation failure while committing the child into its parent, the child
   // is still popped and an Unrecoverable SystemError is returned, so the
@@ -386,7 +386,8 @@ public:
   [[nodiscard]] x23::Async<SystemStatus<std::pair<InvokeResult, bool>>>
   finish_frame(InvokeStatus<void> result,
                ExecutionModeData &execution_mode_data,
-               DbConflictResult *try_invoke_conflict_out = nullptr);
+               DbConflictResult *try_invoke_conflict_out = nullptr,
+               GasAmount gas_remaining = std::numeric_limits<GasAmount>::max());
 
   void log_trace_finish(InvocationFrameTrace &trace);
 

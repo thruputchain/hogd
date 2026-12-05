@@ -3925,12 +3925,18 @@ TEST_F(TryInvokeTest, RootCommitSucceedsAfterMaxChildTryInvokeDepth)
 // only sets a flag on the key (#4998).
 TEST_F(TryInvokeTest, TryInvokeChargesForInheritedPushBytes)
 {
-  // Returns the gas the parent pays for a TryInvoke child that only flags a
-  // key the parent already holds with a value_len-byte bytestring.
-  auto flag_child_gas = [this](size_t value_len, uint32_t seed) {
+  struct FlagChild {
+    GasAmount gas;
+    InvocationFrameStatusCode status;
+  };
+  // Runs a TryInvoke child, with the given gas limit, that only flags a key the
+  // parent already holds with a value_len-byte bytestring. Returns the gas the
+  // parent pays for it and its frame status.
+  auto flag_child = [this](size_t value_len, uint32_t seed,
+                           GasAmount flag_gas_limit) {
     const ContractAddress addr_storage = make_contract_address(seed);
     const ContractAddress addr_caller = make_contract_address(seed + 1);
-    GasAmount flag_gas = 0;
+    FlagChild flag{};
 
     std::unordered_map<Runtime::MethodID, NativeContract::function_t>
         fns_storage;
@@ -3963,13 +3969,13 @@ TEST_F(TryInvokeTest, TryInvokeChargesForInheritedPushBytes)
         fns_caller;
     fns_caller.emplace(
         0,
-        [addr_storage, &flag_gas](
-            NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
+        [addr_storage, flag_gas_limit,
+         &flag](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
           for (Runtime::MethodID method : {0, 1}) {
             auto gas_before = ctx.total_gas_consumed();
             CopyableInvokeInputs inputs{
                 .entrypoint_id = method,
-                .gas_limit = 1'000'000,
+                .gas_limit = method == 0 ? 1'000'000 : flag_gas_limit,
                 .flags = std::to_underlying(InvokeFlag::TryInvoke),
             };
             CopyableInvokeOutputs outputs{};
@@ -3977,11 +3983,11 @@ TEST_F(TryInvokeTest, TryInvokeChargesForInheritedPushBytes)
                 addr_storage, std::span<const std::byte>{},
                 std::span<uint32_t>{}, inputs, outputs);
             if (!res.has_value() ||
-                res.value() != SyscallErrorCode::kSyscallErrorCodeNone ||
-                outputs.frame_status != InvocationFrameStatusCode::Return) {
+                res.value() != SyscallErrorCode::kSyscallErrorCodeNone) {
               co_return InvokeError{InvokeErrorCode::Deterministic};
             }
-            flag_gas = ctx.total_gas_consumed() - gas_before;
+            flag = {.gas = ctx.total_gas_consumed() - gas_before,
+                    .status = outputs.frame_status};
           }
           co_return InvokeStatus<void>{};
         });
@@ -4011,14 +4017,23 @@ TEST_F(TryInvokeTest, TryInvokeChargesForInheritedPushBytes)
                               .uniquifier = make_new_uniquifier()}},
         context);
     EXPECT_TRUE(handler.root_invoke()().is_root_success());
-    return flag_gas;
+    return flag;
   };
 
-  const GasAmount small = flag_child_gas(1, 0);
-  const GasAmount large = flag_child_gas(kDefaultMaxBytestringLen, 2);
-  EXPECT_GE(large - small,
+  const FlagChild small = flag_child(1, 0, 1'000'000);
+  const FlagChild large = flag_child(kDefaultMaxBytestringLen, 2, 1'000'000);
+  EXPECT_EQ(small.status, InvocationFrameStatusCode::Return);
+  EXPECT_EQ(large.status, InvocationFrameStatusCode::Return);
+  EXPECT_GE(large.gas - small.gas,
             kBytestringWriteBlockCost *
                 (GasCost::bytestring_blocks(kDefaultMaxBytestringLen) - 1));
+
+  // A limit that covers all of the small child's cost but not the large
+  // child's push: the large child runs out of gas, spending exactly its limit.
+  const GasAmount tight_limit = small.gas - kSyscallBaseCost;
+  const FlagChild tight = flag_child(kDefaultMaxBytestringLen, 4, tight_limit);
+  EXPECT_EQ(tight.status, InvocationFrameStatusCode::Fault);
+  EXPECT_EQ(tight.gas, tight_limit + kSyscallBaseCost);
 }
 
 // NOLINTEND(bugprone-exception-escape)

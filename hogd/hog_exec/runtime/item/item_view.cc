@@ -89,6 +89,18 @@ ItemView::get_delta(std::span<QueueEntry const> observed_entries) const
   return {std::move(delta), flags_};
 }
 
+size_t
+ItemView::delta_payload_bytes() const
+{
+  if (auto const *bytestring = std::get_if<BytestringItem>(&delta_args_)) {
+    return bytestring->bytes().size();
+  }
+  if (auto const *queue = std::get_if<RetrocausalQueueItem>(&delta_args_)) {
+    return queue->delta_payload_bytes();
+  }
+  return 0;
+}
+
 StorageDelta
 BytestringItem::get_delta() const
 {
@@ -401,6 +413,22 @@ RetrocausalQueueItem::get_delta(
     // have logic conditioned on the order of concurrent inserts.
   }
   return delta;
+}
+
+size_t
+RetrocausalQueueItem::delta_payload_bytes() const
+{
+  size_t bytes = 0;
+  if (queue_delta_.consume) {
+    for (auto const &entry : queue_delta_.consume->current_block_consumed) {
+      bytes += entry.size();
+    }
+  }
+  for (auto const &entry : std::span(queue_delta_.insert.added_entries)
+                               .subspan(self_consumed_index_)) {
+    bytes += entry.size();
+  }
+  return bytes;
 }
 
 SyscallStatus<void>

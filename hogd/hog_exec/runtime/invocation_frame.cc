@@ -35,7 +35,6 @@
 #include "transaction_trace.hh"
 #include "types.hh"
 #include "x23/async.h"
-#include "x23/serialize.h"
 #include "x23/vec.h"
 
 namespace hogd {
@@ -181,9 +180,7 @@ InvocationFrame::push_gas() const
 {
   uint64_t bytes = 0;
   for (auto const &item_view : modified_items_ | std::views::values) {
-    if (auto delta = item_view.get_delta().first) {
-      bytes += x23::xdr_size(*delta);
-    }
+    bytes += item_view.delta_payload_bytes();
   }
   return kBytestringWriteBlockCost * GasCost::bytestring_blocks(bytes);
 }
@@ -334,7 +331,8 @@ InvocationFrameStack::start_frame(ContractAddress const &address,
 x23::Async<SystemStatus<std::pair<InvokeResult, bool>>>
 InvocationFrameStack::finish_frame(InvokeStatus<void> result,
                                    ExecutionModeData &execution_mode_data,
-                                   DbConflictResult *try_invoke_conflict_out)
+                                   DbConflictResult *try_invoke_conflict_out,
+                                   GasAmount gas_remaining)
 {
   InvokeResult frame_result = {
       .result_ = result,
@@ -356,16 +354,14 @@ InvocationFrameStack::finish_frame(InvokeStatus<void> result,
     // result.
     if (frame_result.is_frame_success() && !manually_reverted) {
       bool acq_success = false;
-      // A child under the depth cap pushes its whole delta in proposal mode,
-      // keys it inherited from its parent included. It pays for those bytes in
-      // every mode, whatever the lock outcome, so the charge is deterministic
-      // (#4998).
+      // Charged in every mode, whatever the lock outcome (#4998).
       const bool depth_capped =
           frame_stack_.back().depth_cap_reached(config_params_);
       const GasAmount push_gas =
           depth_capped ? 0 : frame_stack_.back().push_gas();
+      const bool push_unaffordable = push_gas > gas_remaining;
 
-      if (depth_capped) {
+      if (depth_capped || push_unaffordable) {
         // Deterministic failure across both proposal and validation modes.
         // No nondeterministic bit is logged or consumed here, so the bit
         // stream represents only lock-acquisition outcomes.
@@ -444,7 +440,17 @@ InvocationFrameStack::finish_frame(InvokeStatus<void> result,
             .gas_consumed_ = 0,
         };
       }
-      frame_result.gas_consumed_ = push_gas;
+      // A child that cannot afford its push runs out of gas, spending the rest
+      // of its limit, and pushes nothing.
+      if (push_unaffordable) {
+        frame_result = InvokeResult{
+            .result_ = InvokeError{InvokeErrorCode::OutOfGas},
+            .gas_consumed_ = gas_remaining,
+        };
+      }
+      else {
+        frame_result.gas_consumed_ = push_gas;
+      }
     }
     // otherwise nothing to do here with try_invoke
   }
