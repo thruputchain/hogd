@@ -23,6 +23,7 @@
 #include "hogd/hog_exec/components/auth_subtoken.h"
 #include "hogd/hog_exec/components/execution_mode.h"
 #include "hogd/hog_exec/components/validated_auth_tokens.h"
+#include "hogd/hog_exec/runtime/gas_cost_table.h"
 #include "hogd/hog_exec/runtime/item/database_proxy.h"
 #include "hogd/hog_exec/runtime/item/frame_item_key.h"
 #include "hogd/hog_exec/runtime/item/item_view.h"
@@ -34,6 +35,7 @@
 #include "transaction_trace.hh"
 #include "types.hh"
 #include "x23/async.h"
+#include "x23/serialize.h"
 #include "x23/vec.h"
 
 namespace hogd {
@@ -172,6 +174,18 @@ InvocationFrame::note_try_invoke_success(NetworkConfigParams const &params)
 {
   assert(!depth_cap_reached(params));
   total_try_invoke_depth_++;
+}
+
+GasAmount
+InvocationFrame::push_gas() const
+{
+  uint64_t bytes = 0;
+  for (auto const &item_view : modified_items_ | std::views::values) {
+    if (auto delta = item_view.get_delta().first) {
+      bytes += x23::xdr_size(*delta);
+    }
+  }
+  return kBytestringWriteBlockCost * GasCost::bytestring_blocks(bytes);
 }
 
 x23::Async<SystemStatus<bool>>
@@ -342,8 +356,16 @@ InvocationFrameStack::finish_frame(InvokeStatus<void> result,
     // result.
     if (frame_result.is_frame_success() && !manually_reverted) {
       bool acq_success = false;
+      // A child under the depth cap pushes its whole delta in proposal mode,
+      // keys it inherited from its parent included. It pays for those bytes in
+      // every mode, whatever the lock outcome, so the charge is deterministic
+      // (#4998).
+      const bool depth_capped =
+          frame_stack_.back().depth_cap_reached(config_params_);
+      const GasAmount push_gas =
+          depth_capped ? 0 : frame_stack_.back().push_gas();
 
-      if (frame_stack_.back().depth_cap_reached(config_params_)) {
+      if (depth_capped) {
         // Deterministic failure across both proposal and validation modes.
         // No nondeterministic bit is logged or consumed here, so the bit
         // stream represents only lock-acquisition outcomes.
@@ -422,6 +444,7 @@ InvocationFrameStack::finish_frame(InvokeStatus<void> result,
             .gas_consumed_ = 0,
         };
       }
+      frame_result.gas_consumed_ = push_gas;
     }
     // otherwise nothing to do here with try_invoke
   }

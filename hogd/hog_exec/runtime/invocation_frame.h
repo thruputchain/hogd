@@ -153,6 +153,11 @@ public:
   // returns pointer to the newly created view
   ItemView *add_item_view(FrameItemKey const &key, ItemView new_view);
 
+  // Gas for the delta bytes this frame's subtransaction push carries. It
+  // depends only on the frame's own writes, so every execution mode computes
+  // the same charge, whether or not it actually pushes (#4998).
+  GasAmount push_gas() const;
+
   [[nodiscard]] x23::Async<SystemStatus<bool>> try_acquire_frame_locks(
       PerTransactionDatabaseProxy &db_proxy,
       std::map<AddressAndKey, std::vector<QueueEntry>> const &observations);
