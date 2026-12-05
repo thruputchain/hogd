@@ -13,6 +13,7 @@
 #include <cassert>
 #include <cstddef>
 #include <iterator>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
@@ -36,6 +37,7 @@
 #include "hogd/base/span.h"
 #include "hogd/base/types.h"
 #include "hogd/base/worker_pool.h"
+#include "hogd/base/xdr_util.h"
 #include "hogd/db_shard_routing/shard_routing.h"
 #include "hogd/hog_db/hog_types.h"
 #include "hogd/hog_db/invariant.h"
@@ -47,6 +49,7 @@
 #include "hogd/ramdb/db_status.h"
 #include "hogd/storage_cost/storage_cost_model.h"
 #include "x23/serialize.h"
+#include "x23/vec.h"
 
 namespace hogd {
 
@@ -146,8 +149,8 @@ private:
 
 // Prefix is a prefix appended to each key to form an overall key that
 // indicates the category of data being stored. The rest of the key is normally
-// a contract address, except for kContractCode, which uses the hash of the
-// contract code blob as the rest of its key.
+// a contract address, except for kContractCode and kContractRefcount, which use
+// the hash of the contract code blob as the rest of their key.
 //
 // Warning: These key prefixes are persisted on disk so they cannot be changed
 // without migrating existing data.
@@ -345,6 +348,49 @@ for_each_contract_code_item(const SHA256Hash &hash,
   auto total_len = x23::serialize(static_cast<uint32_t>(buf.size()));
   put(head_key_span, kContractCodeChunkedHead,
       std::as_bytes(std::span(total_len)));
+}
+
+// A contract code row's refcount is the number of addresses whose
+// kAddressMetadata row names that code hash. It lives in its own kNNInt128 row
+// at (kContractRefcount || code hash) rather than in the code row, so a deploy
+// rewrites a 16-byte count instead of the whole serialized Contract.
+//
+// The row is internal to hog_db: it is not a StorageKeyType, contracts cannot
+// read it, and it is not charged for storage. It is a state item, so it feeds
+// the db_hash. Because of that it has exactly one encoding per count: a count
+// of zero is stored as no row, and a row holding zero, a negative value, or a
+// value above UINT64_MAX is corruption.
+constexpr auto
+make_contract_refcount_key(const SHA256Hash &hash)
+{
+  std::array<std::byte, hash.size() + 1> ret;
+  std::ranges::copy(std::as_bytes(std::span(hash)),
+                    std::begin(std::span(ret)) + 1);
+  ret[0] = static_cast<std::byte>(Prefix::kContractRefcount);
+  return ret;
+}
+
+// The value bytes of a refcount row holding [count]. [count] must be nonzero;
+// see make_contract_refcount_key.
+inline std::array<std::byte, sizeof(int128_xdr)>
+contract_refcount_to_xdr_bytes(uint64_t count)
+{
+  CHECK_GT(count, 0U);
+  return int128_to_xdr_bytes(int128_t{count});
+}
+
+// The count a stored refcount row holds, or kCorruption for a row that is not
+// the canonical encoding of a nonzero count.
+inline HogDbStatus<uint64_t>
+contract_refcount_from_item(uint8_t type, std::span<const std::byte> value)
+{
+  if (type != kNNInt128 || value.size() != sizeof(int128_xdr))
+    return HogDbError(HogDbCode::kCorruption);
+  const int128_t count =
+      int128_from_xdr_bytes(value.first<sizeof(int128_xdr)>());
+  if (count <= 0 || count > int128_t{std::numeric_limits<uint64_t>::max()})
+    return HogDbError(HogDbCode::kCorruption);
+  return static_cast<uint64_t>(count);
 }
 
 constexpr auto
@@ -631,6 +677,15 @@ public:
   read_contract_code(const SHA256Hash &hash);
   HogDbStatus<void> write_contract_code(const SHA256Hash &hash,
                                         std::span<const std::byte> buf);
+
+  // read_contract_refcount returns the number of addresses deployed with the
+  // code [hash]: 0 when there is no refcount row, and kCorruption for a row
+  // that is not a canonical count (see make_contract_refcount_key).
+  HogDbStatus<uint64_t> read_contract_refcount(const SHA256Hash &hash);
+  // write_contract_refcount stores [count] for [hash]. A count of 0 removes the
+  // row.
+  HogDbStatus<void> write_contract_refcount(const SHA256Hash &hash,
+                                            uint64_t count);
 
   //
   // ItemKey Operations

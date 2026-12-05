@@ -626,6 +626,40 @@ HogDbDAO::write_contract_code(const SHA256Hash &hash,
   return ret;
 }
 
+HogDbStatus<uint64_t>
+HogDbDAO::read_contract_refcount(const SHA256Hash &hash)
+{
+  auto key = make_contract_refcount_key(hash);
+  auto item = db_.get(std::as_bytes(std::span(key)));
+  if (!item) {
+    if (item.error() == HogDbCode::kNotFound)
+      return uint64_t{0};
+    return item.error();
+  }
+  // Only hog_db writes refcount rows, so a row of another type or width is
+  // corruption rather than a caller error.
+  return contract_refcount_from_item(item->type, item->value);
+}
+
+HogDbStatus<void>
+HogDbDAO::write_contract_refcount(const SHA256Hash &hash, uint64_t count)
+{
+  auto key = make_contract_refcount_key(hash);
+  auto key_span = std::as_bytes(std::span(key));
+
+  auto before_item = get_before_item(key_span);
+  HogDbStatus<void> ret;
+  if (count == 0) {
+    ret = db_.remove(key_span);
+  }
+  else {
+    auto encoded = contract_refcount_to_xdr_bytes(count);
+    ret = db_.put(key_span, kNNInt128, encoded);
+  }
+  update_invariants_post(key_span, before_item);
+  return ret;
+}
+
 HogDbStatus<void>
 HogDbDAO::write_nnint128(const ItemKey &key, int128_t val)
 {

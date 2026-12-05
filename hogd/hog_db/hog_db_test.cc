@@ -404,6 +404,111 @@ TEST_F(HogDbTest, ContractCodeChunkedItemsEmitHeadLast)
   EXPECT_EQ(emitted.back().second, kContractCodeChunkedHead);
 }
 
+TEST_F(HogDbTest, ContractRefcountMissingRowReadsZero)
+{
+  SHA256Hash hash{};
+  hash[0] = 0xD0;
+  auto count = db_.read_contract_refcount(hash);
+  ASSERT_TRUE(count);
+  EXPECT_EQ(*count, 0U);
+}
+
+TEST_F(HogDbTest, ContractRefcountRoundtrip)
+{
+  SHA256Hash hash{};
+  hash[0] = 0xD1;
+  for (uint64_t count : {uint64_t{1}, uint64_t{3}, uint64_t{1} << 40,
+                         std::numeric_limits<uint64_t>::max()}) {
+    ASSERT_TRUE(db_.write_contract_refcount(hash, count)) << count;
+    auto read = db_.read_contract_refcount(hash);
+    ASSERT_TRUE(read) << count;
+    EXPECT_EQ(*read, count);
+  }
+
+  // Refcounts are keyed by code hash alone.
+  SHA256Hash other = hash;
+  other[1] = 1;
+  auto read_other = db_.read_contract_refcount(other);
+  ASSERT_TRUE(read_other);
+  EXPECT_EQ(*read_other, 0U);
+}
+
+// The row feeds the db_hash, so its bytes are fixed: a kNNInt128 row with the
+// canonical big-endian XDR int128 at (kContractRefcount || hash).
+TEST_F(HogDbTest, ContractRefcountRowIsCanonicalNNInt128)
+{
+  SHA256Hash hash{};
+  hash[0] = 0xD2;
+  constexpr uint64_t kCount = 0x0102030405060708ULL;
+  ASSERT_TRUE(db_.write_contract_refcount(hash, kCount));
+
+  auto key = make_contract_refcount_key(hash);
+  ASSERT_EQ(key.size(), sizeof(SHA256Hash) + 1);
+  EXPECT_EQ(static_cast<Prefix>(key[0]), Prefix::kContractRefcount);
+  EXPECT_TRUE(std::ranges::equal(std::span(key).subspan(1),
+                                 std::as_bytes(std::span(hash))));
+
+  auto raw = db_.get_ramdb().get(std::as_bytes(std::span(key)));
+  ASSERT_TRUE(raw);
+  EXPECT_EQ(raw->type, kNNInt128);
+  auto canonical = int128_to_xdr_bytes(int128_t{kCount});
+  EXPECT_TRUE(std::ranges::equal(raw->value, canonical));
+}
+
+// A count of zero has one encoding, no row, so a refcount that returns to
+// zero leaves the db_hash where it would be had the row never existed.
+TEST_F(HogDbTest, ContractRefcountZeroRemovesRow)
+{
+  SHA256Hash hash{};
+  hash[0] = 0xD3;
+  const StorageLongHash empty_hash = db_.compute_full_db_hash();
+
+  ASSERT_TRUE(db_.write_contract_refcount(hash, 5));
+  EXPECT_NE(db_.compute_full_db_hash(), empty_hash);
+
+  ASSERT_TRUE(db_.write_contract_refcount(hash, 0));
+  auto key = make_contract_refcount_key(hash);
+  auto raw = db_.get_ramdb().get(std::as_bytes(std::span(key)));
+  ASSERT_FALSE(raw);
+  EXPECT_EQ(raw.error(), HogDbCode::kNotFound);
+  auto count = db_.read_contract_refcount(hash);
+  ASSERT_TRUE(count);
+  EXPECT_EQ(*count, 0U);
+  EXPECT_EQ(db_.compute_full_db_hash(), empty_hash);
+
+  // Zeroing a missing row is a no-op.
+  ASSERT_TRUE(db_.write_contract_refcount(hash, 0));
+  EXPECT_EQ(db_.compute_full_db_hash(), empty_hash);
+}
+
+TEST_F(HogDbTest, ContractRefcountNonCanonicalRowIsCorruption)
+{
+  SHA256Hash hash{};
+  hash[0] = 0xD4;
+  auto key = make_contract_refcount_key(hash);
+  auto key_span = std::as_bytes(std::span(key));
+
+  auto expect_corrupt = [&](uint8_t type, std::span<const std::byte> value) {
+    ASSERT_TRUE(db_.get_ramdb().put(key_span, type, value));
+    auto count = db_.read_contract_refcount(hash);
+    ASSERT_FALSE(count);
+    EXPECT_EQ(count.error(), HogDbCode::kCorruption);
+  };
+
+  // Zero is stored as no row.
+  expect_corrupt(kNNInt128, int128_to_xdr_bytes(0));
+  expect_corrupt(kNNInt128, int128_to_xdr_bytes(-1));
+  expect_corrupt(kNNInt128,
+                 int128_to_xdr_bytes(
+                     int128_t{std::numeric_limits<uint64_t>::max()} + 1));
+  // Right width, wrong type.
+  expect_corrupt(kBytes, int128_to_xdr_bytes(1));
+  // Right type, wrong width.
+  std::array<std::byte, sizeof(uint64_t)> narrow{};
+  narrow.back() = std::byte{1};
+  expect_corrupt(kNNInt128, narrow);
+}
+
 TEST_F(HogDbTest, DataAccessObject)
 {
   //
