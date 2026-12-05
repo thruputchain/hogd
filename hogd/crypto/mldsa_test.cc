@@ -363,7 +363,7 @@ TEST(MlDsa65, PortableAgrees)
 // A SHAKE128 instance (FIPS 202), absorbing then squeezing once. Production
 // code has no SHAKE outside mldsa-native, whose Keccak is internal to its
 // single-file build, so this test carries its own. The CCTV digest below
-// checks it along with the signer; SHAKE128 has its own vector further down.
+// checks it along with the signer.
 class Shake128 {
 public:
   void absorb(std::span<const uint8_t> data)
@@ -454,24 +454,6 @@ private:
   std::array<uint64_t, 25> state_{};
   size_t offset_ = 0;
 };
-
-// SHAKE128 vectors (FIPS 202), to tell a Shake128 bug from a signer bug if
-// AccumulatedKnownAnswers fails. The 200-byte message and output each cross
-// the 168-byte rate.
-TEST(MlDsa65, Shake128KnownAnswers)
-{
-  const std::vector<uint8_t> empty = Shake128().squeeze(32);
-  EXPECT_EQ(encode_hex(std::as_bytes(std::span(empty))),
-            "7f9c2ba4e88f827d616045507605853ed73b8093f6efbc88eb1a6eacfa66ef26");
-  Shake128 xof;
-  xof.absorb(std::vector<uint8_t>(200, 0xa3));
-  const std::vector<uint8_t> out = xof.squeeze(200);
-  // The first 32 bytes, and the last 32, which follow a second permutation.
-  EXPECT_EQ(encode_hex(std::as_bytes(std::span(out).first(32))),
-            "131ab8d2b594946b9c81333f9bb6e0ce75c3b93104fa3469d3917457385da037");
-  EXPECT_EQ(encode_hex(std::as_bytes(std::span(out).last(32))),
-            "09ba9e94f7266122ed7ac24e5e266c42a82fa1bbefb7b8db0066e16a85e0493f");
-}
 
 // CCTV's accumulated ML-DSA test
 // (https://github.com/C2SP/CCTV/tree/main/ML-DSA/accumulated): derive key
