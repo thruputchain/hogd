@@ -81,6 +81,24 @@ BalanceLock::try_atomic_change_lock(const Balance *before, const Balance *after,
   return 0;
 }
 
+HogDbStatus<void>
+BalanceLock::admit_first_committed_credit(int128_t delta,
+                                          const LockContext &ctx) const
+{
+  CHECK_GT(delta, 0);
+  auto snapshot_value = snapshot_balance_.snapshot_value();
+  // As for a reservation in try_atomic_change_lock: no change that pays for
+  // the row has committed, and those that hold the lock may still roll back.
+  if (!snapshot_value.has_value() &&
+      delta < get_storage_cost_of_committed_value(ctx.cost_model)) {
+    return ctx.conflict(DbConflictCode::InsufficientFunds);
+  }
+  if (overflowing_add(snapshot_value.value_or(0), delta).second) {
+    return ctx.conflict(DbConflictCode::Overflow);
+  }
+  return {};
+}
+
 void
 BalanceLock::add_committed_credit(int128_t delta)
 {

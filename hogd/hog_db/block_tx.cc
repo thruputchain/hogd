@@ -69,28 +69,31 @@ BlockTX::release_balance(const Address &addr, int128_t delta)
   });
   CHECK_PTR(lock);
 
-  if (lock->is_finalized()) {
-    lock->add_committed_balance_credit(delta);
+  // A refund is credited to the committed balance. It is not a reservation
+  // (#4095), so it is not admitted against what other transactions have
+  // reserved on this lock, also when it is the first change to commit on it:
+  // a lock nothing has committed on can carry reservations (#3014), such as
+  // the credit of a push whose debit was refused and that has not rolled back
+  // yet.
+  //
+  // What is left to refuse the first commit on the lock is decided by the
+  // block's snapshot alone:
+  //
+  // - The owner has no balance row, and the refund does not cover the price
+  //   of one. An owner pays for its storage from a balance row, and nothing
+  //   deletes a balance row (see the TODO in InvokeTX::commit). Only the rows
+  //   that the genesis load writes directly are stored without one.
+  // - The snapshot balance and the refund exceed INT128_MAX. Supply, which
+  //   includes what is locked in storage, does not. A block that a sibling
+  //   invalidated can read a balance the sibling has already refunded.
+  LockContext ctx(&db_, block_height_, key, &cost_model_);
+  auto r = lock->commit_balance_credit(delta, ctx);
+  if (!r && is_invalidated()) [[unlikely]] {
+    // A sibling may have already published this refund, so the duplicate
+    // credit can overflow (#4899).
+    return HogDbError(HogDbCode::kStaleBlock);
   }
-  else {
-    // No prior balance lock exists in this block. This happens when
-    // lock_storage was never called for the address (marginal cost was 0)
-    // but commit_change returned a negative cost (e.g., consuming or
-    // deleting snapshot entries). Such an address must have a snapshot
-    // balance — you can't have snapshot storage items without one — so
-    // the fresh-balance guard in try_atomic_change_lock passes.
-    ItemChange change = ItemChange(Balance(delta));
-    LockContext ctx(&db_, block_height_, key, &cost_model_);
-    auto r = do_lock(*lock, change, ctx);
-    if (!r && is_invalidated()) [[unlikely]] {
-      // A sibling may have already published this refund, so the duplicate
-      // credit can overflow (#4899).
-      return HogDbError(HogDbCode::kStaleBlock);
-    }
-    CHECK(r.has_value());
-    auto cr = lock->commit_change(std::move(change), ctx);
-    CHECK(cr.has_value());
-  }
+  CHECK(r.has_value());
   return {};
 }
 
