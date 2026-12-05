@@ -25,6 +25,8 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <format>
 #include <initializer_list>
@@ -35,6 +37,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -820,6 +823,111 @@ TEST_F(RetrocausalQueueLockTest,
                              /*permanent=*/true),
             -8);
   EXPECT_EQ(commit(lock, restarted), -8);
+}
+
+// ItemLock::commit_change promises to return no more than
+// try_atomic_change_lock reserved for the change, and InvokeTX::commit CHECKs
+// that it did.
+//
+// A change that became exclusive by narrowing (here: an insert by a
+// transaction that deleted the bytestring at the key in an earlier push)
+// commits in two steps. Under the ItemLock's mutex it swaps the exclusive lock
+// for a queue lock, admits itself and publishes kFinalized. Then, outside that
+// mutex, it runs the queue lock's commit. From the moment kFinalized is
+// published, other transactions can take the queue lock and commit, and the
+// queue lock books the snapshot price against whichever commit reaches it
+// first.
+//
+// The exclusive transaction reserved on the understanding that it is that
+// first commit: the queue's price net of the bytestring it replaces,
+// max(12008 - 12400, 0) = 0. If another transaction's commit gets in between
+// the two steps, that one is booked the type change (12008 - 12400 = -392)
+// and the exclusive one is charged for an entry added to a queue that already
+// exists: 8, against a reservation of 0.
+//
+// Only a thread held up between the two steps opens that window, so the test
+// can only try: it runs the two commits on two threads, over and over, until
+// the second overtakes the first or it runs out of attempts or of time. A run
+// that finds nothing proves nothing.
+TEST_F(RetrocausalQueueLockTest, SharedCommitRacingAnExclusiveCommit)
+{
+  if (std::thread::hardware_concurrency() < 2) {
+    GTEST_SKIP() << "needs two threads that run at the same time";
+  }
+  seed_bytestring(40);
+  ASSERT_EQ(snapshot_price(), 12400);
+  const auto block_start = snapshot();
+  const ItemChange shared = insert({0xb2});
+
+  // The other transaction: waits for each lock to be finalized, then takes it
+  // and commits at once.
+  std::atomic<ItemLock *> target{nullptr};
+  std::atomic<bool> waiting{false};
+  std::atomic<bool> stop{false};
+  std::atomic<int64_t> shared_charged{0};
+  std::thread other([&] {
+    for (;;) {
+      ItemLock *lock = nullptr;
+      while ((lock = target.load(std::memory_order_acquire)) == nullptr) {
+        if (stop.load(std::memory_order_acquire)) {
+          return;
+        }
+      }
+      waiting.store(true, std::memory_order_release);
+      while (!lock->is_finalized()) {
+      }
+      auto reserved = lock->try_atomic_change_lock(nullptr, &shared, context());
+      CHECK(reserved.has_value());
+      auto charged = lock->commit_change(shared, context());
+      CHECK(charged.has_value());
+      shared_charged.store(narrow(*charged), std::memory_order_relaxed);
+      waiting.store(false, std::memory_order_release);
+      target.store(nullptr, std::memory_order_release);
+    }
+  });
+
+  // Each attempt hands over between two spinning threads, which is slow on a
+  // machine with every core busy, so the attempts are also bounded in time.
+  const size_t attempts = 200'000;
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  std::string overcharged;
+  for (size_t i = 0; i < attempts && overcharged.empty() &&
+                     std::chrono::steady_clock::now() < deadline;
+       ++i) {
+    ItemLock lock(block_start);
+    ItemChange deletion{Deletion{}};
+    CHECK(
+        lock.try_atomic_change_lock(nullptr, &deletion, context()).has_value());
+    ItemChange inserted = insert({0xa1});
+    CHECK(inserted.narrow(deletion).has_value());
+    CHECK(inserted.is_exclusive());
+    auto reserved =
+        lock.try_atomic_change_lock(&deletion, &inserted, context());
+    CHECK(reserved.has_value());
+
+    target.store(&lock, std::memory_order_release);
+    while (!waiting.load(std::memory_order_acquire)) {
+    }
+    auto charged = lock.commit_change(inserted, context());
+    CHECK(charged.has_value());
+    while (target.load(std::memory_order_acquire) != nullptr) {
+    }
+
+    // Whoever commits first, the block pays for a queue of two entries in
+    // place of the bytestring.
+    CHECK_EQ(narrow(*charged) + shared_charged.load(), 12016 - 12400);
+    if (*charged > *reserved) {
+      overcharged = std::format(
+          "attempt {}: the exclusive transaction reserved {} and its commit "
+          "returned {}; the other transaction's commit returned {}",
+          i, narrow(*reserved), narrow(*charged), shared_charged.load());
+    }
+  }
+  stop.store(true, std::memory_order_release);
+  other.join();
+
+  EXPECT_TRUE(overcharged.empty()) << overcharged;
 }
 
 } // namespace hogd

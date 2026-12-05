@@ -105,6 +105,7 @@ add_library(runtime_test_objects OBJECT
   native_token_allowance_test.cc
   tx_failure_report_test.cc
   propose_validate_roundtrip_test.cc
+  propose_validate_agreement_test.cc
   rcq_delete_test.cc
   rcq_doctored_proposal_data_test.cc
   rcq_interleaving_tests.cc
