@@ -124,10 +124,31 @@ struct RpcService {
   virtual std::uint32_t program() const = 0;
   virtual std::uint32_t version() const = 0;
   virtual MaybeAsync<Buf> serve(const rpc_msg &msg, BufViewEnd args) = 0;
+  // True if the stream may decode and dispatch this service's calls in
+  // its thread pool instead of in the connection's reader.  See
+  // rpc_decodes_in_pool.
+  virtual bool decode_in_pool() const { return false; }
   ProgVers getpv() const
   {
     return ProgVers{.prog = program(), .vers = version()};
   }
+};
+
+// By default a connection's reader decodes each call's arguments and
+// starts its handler before it reads the next record, so one
+// connection's handlers start in wire order, and decoding all of a
+// connection's calls costs the one reader thread.  A server type that
+// does not depend on that order can declare
+//
+//     static constexpr bool rpc_decode_in_pool = true;
+//
+// The reader then only frames each call and parses its header, and
+// argument decoding and dispatch run in the stream's thread pool, so
+// calls on one connection may start in any order and in parallel.
+template<typename Impl>
+inline constexpr bool rpc_decodes_in_pool = requires {
+  requires std::remove_cvref_t<
+      decltype(*std::declval<Impl &>())>::rpc_decode_in_pool;
 };
 
 template<typename VersMeta, typename Impl, typename Logger = RpcNoLogger,
@@ -144,6 +165,7 @@ struct RpcDispatcher : RpcService {
 
   std::uint32_t program() const final { return version_meta::program; }
   std::uint32_t version() const final { return version_meta::version; }
+  bool decode_in_pool() const final { return rpc_decodes_in_pool<Impl>; }
 
   MaybeAsync<Buf> serve(const rpc_msg &msg, BufViewEnd argdata) override
   {
@@ -431,6 +453,8 @@ protected:
   virtual ~RpcStreamImpl();
   [[nodiscard]] std::uint32_t gen_call_xid(Awaitable<RecordRef> &);
   Detached reader(SLOC_DECL0);
+  Detached serve_in_pool(RpcService &s, rpc_msg msg, RecordRef rec,
+                         size_t hdrbytes);
   virtual void log_message(std::string msg) = 0;
 
 private:

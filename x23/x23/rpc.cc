@@ -214,6 +214,11 @@ RpcStreamImpl::reader(SLOC_ARG0)
     else if (msg.body.mtype() == CALL) {
       rpc_msg res;
       if (RpcService *s = srvmap_.lookup(msg, &res)) {
+        if (s->decode_in_pool()) {
+          serve_in_pool(*s, std::move(msg),
+                        RecordRef{whole ? whole : in.chunk(), b}, hdrbytes);
+          continue;
+        }
         auto awaitable = s->serve(msg, {b.subspan(hdrbytes), bufend});
         // Only spawn another coroutine if result not already available
         decltype(auto) awaiter = detail::get_awaiter(awaitable);
@@ -228,6 +233,27 @@ RpcStreamImpl::reader(SLOC_ARG0)
         send_msg(res);
     }
   }
+}
+
+// Decode and dispatch one call in the thread pool.  rec keeps the
+// record's chunk alive until the reply is written, because decoded
+// arguments may point into it.  The stream reference keeps s alive:
+// the stream owns its services.
+Detached
+RpcStreamImpl::serve_in_pool(RpcService &s, rpc_msg msg, RecordRef rec,
+                             size_t hdrbytes)
+{
+  RefPtr<RpcStreamImpl> self = *this;
+  co_await cp_->pool_.bg();
+  // Do not start calls once the stream has failed or the server has
+  // poisoned it.  The reply could not be sent, and a server waiting
+  // to shut down should not wait for new handlers.
+  if (ss_.stop_requested() || cp_->poisoned(fd_))
+    co_return;
+  // The reader may be filling the rest of the chunk from another
+  // thread, so decoding must not read past the record.
+  auto awaitable = s.serve(msg, BufViewEnd{rec.bytes().subspan(hdrbytes)});
+  cp_->dwrite(fd_, co_await awaitable);
 }
 
 } // namespace x23::detail

@@ -219,6 +219,11 @@ static_assert(is_AuthDB1<AuthDBRpc *, x23::Async>);
 class AuthMempoolRpc {
 public:
   using rpc_service = AuthMempool1;
+  // Each verify call stands alone, so calls on one mempool connection
+  // need not start in wire order.  Decoding them in the stream's pool,
+  // not in the connection's reader, keeps decoding from capping what
+  // one connection can deliver.
+  static constexpr bool rpc_decode_in_pool = true;
 
   AuthMempoolRpc() = default;
 
