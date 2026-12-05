@@ -30,20 +30,20 @@ echo "Checking Homebrew dependencies..."
 
 # Required Homebrew packages
 BREW_PACKAGES=(
-  "llvm"      # clang-21, libc++
-  "lld"       # LLVM linker (separate from llvm package on Homebrew)
-  "cmake"     # Build system generator
-  "ninja"     # Default CMake build system
-  "bison"     # Parser generator (macOS version is outdated)
-  "python"    # Python for venv-backed build tools
-  "jemalloc"  # Memory allocator
-  "zlib"      # Compression
-  "bzip2"     # Compression
-  "lz4"       # Compression
-  "zstd"      # Compression
-  "snappy"    # Compression (for RocksDB)
-  "ccache"    # CCache (for faster builds)
-  "sccache"   # Native Rust compiler cache
+  "llvm"     # clang-21, libc++
+  "lld"      # LLVM linker (separate from llvm package on Homebrew)
+  "cmake"    # Build system generator
+  "ninja"    # Default CMake build system
+  "bison"    # Parser generator (macOS version is outdated)
+  "python"   # Python for venv-backed build tools
+  "jemalloc" # Memory allocator
+  "zlib"     # Compression
+  "bzip2"    # Compression
+  "lz4"      # Compression
+  "zstd"     # Compression
+  "snappy"   # Compression (for RocksDB)
+  "ccache"   # CCache (for faster builds)
+  "sccache"  # Native Rust compiler cache
 )
 
 MISSING_PACKAGES=()
