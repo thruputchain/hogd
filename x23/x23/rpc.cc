@@ -132,7 +132,12 @@ RpcStreamImpl::reader(SLOC_ARG0)
     }
     if (have < need) {
       in.make_room(need - have);
-      auto res = co_await cp_->read_some(fd_, in.wptr(), in.space());
+      // Delayed replies are flushed only when we go to the kernel for
+      // input, so do not read far beyond this record just because a
+      // large record once grew the chunk.
+      const size_t want =
+          std::min(in.space(), need - have + RecvBuf::kChunkSize);
+      auto res = co_await cp_->read_some(fd_, in.wptr(), want);
       if (!res) {
         // read_some reports a spurious wakeup instead of waiting again.
         if (res.error() == EAGAIN)

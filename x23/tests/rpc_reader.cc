@@ -5,8 +5,10 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <semaphore>
 #include <string_view>
 #include <thread>
 #include <utility>
@@ -465,6 +467,53 @@ TEST_F(ReaderTest, PoisonStopsBufferedCalls)
   ASSERT_TRUE(fullwrite(p.peer, both));
   EXPECT_TRUE(closed_by_stream(p.peer));
   EXPECT_EQ(server.calls_, 1U);
+}
+
+// Replies are only flushed when the reader goes back to the kernel for
+// input.  Once a large record has grown the reader's chunk, a single
+// read must still not take in so much that the reply to a small call
+// waits for the handler of a large call queued right behind it.
+TEST_F(ReaderTest, BoundsReadAheadAfterLargeRecord)
+{
+  constexpr size_t kGrow = 160'000;
+  constexpr size_t kLarge = 80'000;
+  struct OrderingServer {
+    using rpc_service = blank_rpc_v1;
+    std::binary_semaphore grown_{0};
+    std::binary_semaphore queued_{0};
+    std::binary_semaphore replied_{0};
+    bool replied_first_ = false;
+
+    void null() {}
+    Data echo(Data arg)
+    {
+      if (arg.size() == kGrow) {
+        // Hold the reader until both later calls are in the socket.
+        grown_.release();
+        queued_.acquire();
+      }
+      else if (arg.size() == kLarge)
+        replied_first_ = replied_.try_acquire_for(std::chrono::seconds{5});
+      return arg;
+    }
+  };
+
+  Pair p;
+  OrderingServer server;
+  rpc_stream(cp_, p.stream_fd)->server(&server);
+
+  ASSERT_TRUE(fullwrite(p.peer, echo_call(1, pattern(kGrow, 1))));
+  server.grown_.acquire();
+  Buf both = echo_call(2, pattern(8, 2));
+  append(&both, echo_call(3, pattern(kLarge, 3)));
+  ASSERT_TRUE(fullwrite(p.peer, both));
+  server.queued_.release();
+
+  EXPECT_EQ(read_echo_reply(p.peer).first, 1U);
+  EXPECT_EQ(read_echo_reply(p.peer).first, 2U);
+  server.replied_.release();
+  EXPECT_EQ(read_echo_reply(p.peer).second, pattern(kLarge, 3));
+  EXPECT_TRUE(server.replied_first_);
 }
 
 // A stream must not lose bytes that an earlier CoroPoll::read() on the
