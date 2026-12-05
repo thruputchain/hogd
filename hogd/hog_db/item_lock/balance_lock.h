@@ -78,9 +78,8 @@ public:
 
   // Whether [delta] can be the first change to commit on this balance, as a
   // credit that reserved nothing (see add_committed_credit). Decided by the
-  // snapshot alone, not by what transactions hold on the lock: the change that
-  // creates a balance row pays for the row by itself, and the snapshot balance
-  // with the credit stays within INT128_MAX.
+  // snapshot alone, not by what transactions hold on the lock: the snapshot
+  // balance with the credit stays within INT128_MAX.
   HogDbStatus<void> admit_first_committed_credit(int128_t delta,
                                                  const LockContext &ctx) const;
 

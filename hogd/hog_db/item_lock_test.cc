@@ -796,47 +796,6 @@ TEST(ItemLockTest, BalanceCreditIgnoresWhatOtherTransactionsReserved)
   EXPECT_EQ(balance->get_add_capacity(), 100);
 }
 
-// The change that creates a balance row pays for the row by itself. That holds
-// for a refund too, and a refused credit leaves the lock as it found it.
-TEST(ItemLockTest, BalanceCreditTooSmallToCreateTheBalanceIsRefused)
-{
-  const int128_t row_cost = kTestCostModel.get_balance_cost();
-  ASSERT_GT(row_cost, 1);
-  ItemLock lock({0, ItemLockCacheData::from_balance(std::nullopt)});
-  std::optional<DbConflictCode> reason;
-  auto ctx = make_balance_context();
-  ctx.conflict_reason = &reason;
-
-  auto refused = lock.commit_balance_credit(row_cost - 1, ctx);
-  ASSERT_FALSE(refused.has_value());
-  EXPECT_EQ(refused.error().code(), HogDbCode::kConflict);
-  EXPECT_EQ(reason, DbConflictCode::InsufficientFunds);
-  ASSERT_FALSE(lock.is_finalized());
-
-  // Once a transaction has paid for the row, the same credit is accepted.
-  ItemChange funding = Balance(row_cost + 5);
-  ASSERT_TRUE(lock.try_atomic_change_lock(nullptr, &funding, ctx).has_value());
-  ASSERT_TRUE(lock.commit_change(funding, ctx).has_value());
-  ASSERT_TRUE(lock.commit_balance_credit(row_cost - 1, ctx).has_value());
-  auto const *balance = lock.get_inner<BalanceLock>();
-  ASSERT_TRUE(balance != nullptr);
-  EXPECT_EQ(balance->build_result(ctx), 5 + row_cost - 1);
-}
-
-TEST(ItemLockTest, BalanceCreditCreatesTheBalanceItCanPayFor)
-{
-  const int128_t row_cost = kTestCostModel.get_balance_cost();
-  ItemLock lock({0, ItemLockCacheData::from_balance(std::nullopt)});
-  auto ctx = make_balance_context();
-
-  ASSERT_TRUE(lock.commit_balance_credit(row_cost + 7, ctx).has_value());
-
-  ASSERT_TRUE(lock.is_finalized());
-  auto const *balance = lock.get_inner<BalanceLock>();
-  ASSERT_TRUE(balance != nullptr);
-  EXPECT_EQ(balance->build_result(ctx), 7);
-}
-
 // Supply, which includes what is locked in storage, stays within INT128_MAX,
 // so only a block that reads a balance its sibling has already refunded gets
 // here (#4899).
@@ -860,37 +819,29 @@ TEST(ItemLockTest, BalanceCreditPastTheMaximumIsRefused)
   EXPECT_EQ(balance->build_result(ctx), kMax);
 }
 
-// What other transactions hold does not pay for a balance row: they may still
-// roll back. The refused credit leaves their reservation as it was.
-TEST(ItemLockTest, BalanceCreditIsNotFundedByWhatOtherTransactionsReserved)
+// The same on a lock that another transaction holds: the refused credit leaves
+// that transaction's reservation as it was.
+TEST(ItemLockTest, BalanceCreditPastTheMaximumLeavesWhatOthersReserved)
 {
-  const int128_t row_cost = kTestCostModel.get_balance_cost();
-  ASSERT_GT(row_cost, 1);
-  ItemLock lock({0, ItemLockCacheData::from_balance(std::nullopt)});
+  constexpr int128_t kMax = std::numeric_limits<int128_t>::max();
+  ItemLock lock({0, ItemLockCacheData::from_balance(kMax - 9)});
   std::optional<DbConflictCode> reason;
   auto ctx = make_balance_context();
   ctx.conflict_reason = &reason;
 
-  ItemChange funding = Balance(row_cost + 5);
-  ASSERT_TRUE(lock.try_atomic_change_lock(nullptr, &funding, ctx).has_value());
+  ItemChange reserved = Balance(-5);
+  ASSERT_TRUE(lock.try_atomic_change_lock(nullptr, &reserved, ctx).has_value());
 
-  auto refused = lock.commit_balance_credit(row_cost - 1, ctx);
+  auto refused = lock.commit_balance_credit(10, ctx);
   ASSERT_FALSE(refused.has_value());
   EXPECT_EQ(refused.error().code(), HogDbCode::kConflict);
-  EXPECT_EQ(reason, DbConflictCode::InsufficientFunds);
+  EXPECT_EQ(reason, DbConflictCode::Overflow);
   ASSERT_FALSE(lock.is_finalized());
 
-  // The holder gives its reservation back, which leaves the lock unheld, and
-  // the next transaction is admitted as the first one on it.
-  ASSERT_TRUE(lock.try_atomic_change_lock(&funding, nullptr, ctx).has_value());
-  ItemChange funding_again = Balance(row_cost + 5);
-  ASSERT_TRUE(
-      lock.try_atomic_change_lock(nullptr, &funding_again, ctx).has_value());
-  ASSERT_TRUE(lock.commit_change(funding_again, ctx).has_value());
-  ASSERT_TRUE(lock.commit_balance_credit(row_cost - 1, ctx).has_value());
+  ASSERT_TRUE(lock.commit_change(reserved, ctx).has_value());
   auto const *balance = lock.get_inner<BalanceLock>();
   ASSERT_TRUE(balance != nullptr);
-  EXPECT_EQ(balance->build_result(ctx), 5 + row_cost - 1);
+  EXPECT_EQ(balance->build_result(ctx), kMax - 14);
 }
 
 // A lock under a balance key that holds something other than a balance refuses

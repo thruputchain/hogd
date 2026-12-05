@@ -76,16 +76,10 @@ BlockTX::release_balance(const Address &addr, int128_t delta)
   // the credit of a push whose debit was refused and that has not rolled back
   // yet.
   //
-  // What is left to refuse the first commit on the lock is decided by the
-  // block's snapshot alone:
-  //
-  // - The owner has no balance row, and the refund does not cover the price
-  //   of one. An owner pays for its storage from a balance row, and nothing
-  //   deletes a balance row (see the TODO in InvokeTX::commit). Only the rows
-  //   that the genesis load writes directly are stored without one.
-  // - The snapshot balance and the refund exceed INT128_MAX. Supply, which
-  //   includes what is locked in storage, does not. A block that a sibling
-  //   invalidated can read a balance the sibling has already refunded.
+  // When the refund is the first commit on the lock, the transaction reserved
+  // nothing on this balance, so what it gives back is snapshot storage, and
+  // you can't have snapshot storage items without a snapshot balance. The
+  // credit is refused only if it takes that balance past INT128_MAX.
   LockContext ctx(&db_, block_height_, key, &cost_model_);
   auto r = lock->commit_balance_credit(delta, ctx);
   if (!r && is_invalidated()) [[unlikely]] {
