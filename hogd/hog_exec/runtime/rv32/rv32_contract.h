@@ -30,6 +30,13 @@ public:
 
   rv32::ThreadedMachine instantiate(uint64_t gas) const;
 
+  // The syscall API minor the guest was built against. syscall_entry refuses
+  // it any syscall introduced later.
+  [[nodiscard]] uint32_t syscall_api_minor() const
+  {
+    return pre_instantiation_.syscall_api_minor();
+  }
+
 private:
   rv32::ThreadedMachinePreInstantiation pre_instantiation_;
 };

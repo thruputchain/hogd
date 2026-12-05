@@ -7,6 +7,7 @@
 #include <initializer_list>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <random>
 #include <span>
 #include <string>
@@ -561,6 +562,37 @@ TEST(Rv32ArtifactTest, admitsSyscallApiMinorsUpToTheCallersBound)
   EXPECT_TRUE(parse_artifact(artifact, Rv32Limits::ceiling()).has_value());
 }
 
+TEST(Rv32ArtifactTest, preparationKeepsTheDeclaredSyscallApiMinor)
+{
+  // The host bounds a guest's syscalls by the minor its artifact declares, so
+  // the prepared program carries it.
+  const auto prepared_minor =
+      [](std::vector<uint8_t> const &artifact) -> std::optional<uint32_t> {
+    const auto threaded =
+        parse_threaded_artifact(artifact, Rv32Limits::defaults());
+    if (!threaded.has_value()) {
+      return std::nullopt;
+    }
+    const auto pre =
+        ThreadedMachinePreInstantiation::create(*threaded, /*trace=*/false);
+    if (!pre.has_value()) {
+      return std::nullopt;
+    }
+    return pre->syscall_api_minor();
+  };
+  for (const uint32_t minor : {0U, 1U, 3U}) {
+    auto artifact = valid_artifact_bytes();
+    store_u32_at(artifact, kArtifactSyscallApiMinorOffset, minor);
+    EXPECT_EQ(prepared_minor(artifact), minor);
+  }
+  auto v5 = valid_artifact_bytes();
+  test_artifact::rewrite_as_v5(v5);
+  EXPECT_EQ(prepared_minor(v5), kArtifactV5V6SyscallApiMinor);
+  auto v6 = valid_artifact_bytes();
+  test_artifact::rewrite_as_v6(v6);
+  EXPECT_EQ(prepared_minor(v6), kArtifactV5V6SyscallApiMinor);
+}
+
 TEST(Rv32ArtifactTest, v5AndV6AcceptOnlyRegisteredGasSchedulePairs)
 {
   // v5 and v6 artifacts carry a gas schedule version and digest where v7
@@ -778,11 +810,7 @@ TEST(Rv32ArtifactTest, defersMisalignedCodeOnlyOnThreadedParsePath)
         parse_threaded_artifact(artifact, Rv32Limits::defaults());
     ASSERT_TRUE(threaded.has_value());
     const auto pre =
-        ThreadedMachinePreInstantiation::create(threaded->code,
-                                                threaded->initial_memory,
-                                                threaded->initial_memory_start,
-                                                threaded->memory_bytes,
-                                                /*trace=*/false);
+        ThreadedMachinePreInstantiation::create(*threaded, /*trace=*/false);
     ASSERT_FALSE(pre.has_value());
     EXPECT_EQ(pre.error(), ProgramError::kCodeSizeNotAligned);
   }

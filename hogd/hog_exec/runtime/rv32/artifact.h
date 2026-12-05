@@ -55,6 +55,10 @@ inline constexpr size_t kArtifactSyscallAbiOffset = 32;
 // requires it to be one the chain implements; what a syscall costs is the
 // chain's, not the artifact's.
 inline constexpr size_t kArtifactSyscallApiMinorOffset = 36;
+// v5 and v6 declare no minor. They predate the syscall API's versioning and
+// execute as guests built against minor 0 of kArtifactSyscallAbiVersion: a
+// syscall introduced since is not theirs to call.
+inline constexpr uint32_t kArtifactV5V6SyscallApiMinor = 0;
 // v5 and v6: a gas schedule version where the minor is, then its digest. The
 // offsets below are for v7, and kArtifactGasDigestBytes higher in v5 and v6.
 inline constexpr size_t kArtifactGasVersionOffset = 36;
@@ -310,16 +314,8 @@ struct ArtifactImage {
   // writing it at data address 0.
   std::vector<uint8_t> initial_memory;
   uint32_t memory_bytes = kDefaultMaxMemoryBytes;
-};
-
-// The ThreadedArtifactImage output from parse_threaded_artifact must not
-// outlive the input span.
-struct ThreadedArtifactImage {
-  std::span<const uint8_t> code;
-  std::span<const uint8_t> initial_memory;
-  // Data-space VA where initial_memory is placed; [0, start) zero-fills.
-  uint32_t initial_memory_start = 0;
-  uint32_t memory_bytes = kDefaultMaxMemoryBytes;
+  // As in ThreadedArtifactImage (program.h).
+  uint32_t syscall_api_minor = 0;
 };
 
 // Canonical SHA-256 over one artifact section. Infallible by construction:
