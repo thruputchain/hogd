@@ -29,6 +29,7 @@
 #include "hogd/hog_db/hog_types.h"
 #include "hogd/hog_db/item_change.h"
 #include "hogd/hog_db/item_lock.h"
+#include "hogd/hog_db/item_lock/balance_lock.h"
 #include "hogd/hog_db/item_lock/concepts.h"
 #include "hogd/hog_db/item_lock/new_deployment_lock.h"
 #include "hogd/hog_db/item_lock/nnint128_lock.h"
@@ -741,6 +742,136 @@ TEST(ItemLockTest, MissingBalanceSnapshotIsFresh)
   EXPECT_FALSE(lock.try_atomic_change_lock(nullptr, &extra_credit,
                                            make_balance_context())
                    .has_value());
+}
+
+// ItemLock::commit_balance_credit credits a storage refund to a balance. A
+// refund is not a reservation (#4095): it is the first change to commit on a
+// lock that no transaction has committed on, whatever others hold there.
+TEST(ItemLockTest, BalanceCreditIsTheFirstCommitOnALockNobodyHolds)
+{
+  constexpr int128_t kMax = std::numeric_limits<int128_t>::max();
+  ItemLock lock({0, ItemLockCacheData::from_balance(1000)});
+  auto ctx = make_balance_context();
+  ASSERT_FALSE(lock.is_finalized());
+
+  ASSERT_TRUE(lock.commit_balance_credit(50, ctx).has_value());
+
+  ASSERT_TRUE(lock.is_finalized());
+  auto const *balance = lock.get_inner<BalanceLock>();
+  ASSERT_TRUE(balance != nullptr);
+  EXPECT_EQ(balance->build_result(ctx), 1050);
+  // It reserved nothing: everything up to INT128_MAX is left for transfers.
+  EXPECT_EQ(balance->get_add_capacity(), kMax - 1000);
+
+  // Later transactions take the lock as after any other first commit.
+  ItemChange debit = Balance(-1000);
+  ASSERT_TRUE(lock.try_atomic_change_lock(nullptr, &debit, ctx).has_value());
+  ASSERT_TRUE(lock.commit_change(debit, ctx).has_value());
+  EXPECT_EQ(balance->build_result(ctx), 50);
+}
+
+// The reported case of #3014: another transaction's credit has taken all the
+// room under INT128_MAX, and nothing has committed on the lock.
+TEST(ItemLockTest, BalanceCreditIgnoresWhatOtherTransactionsReserved)
+{
+  constexpr int128_t kMax = std::numeric_limits<int128_t>::max();
+  ItemLock lock({0, ItemLockCacheData::from_balance(kMax - 100)});
+  auto ctx = make_balance_context();
+
+  ItemChange reserved = Balance(100);
+  ASSERT_TRUE(lock.try_atomic_change_lock(nullptr, &reserved, ctx).has_value());
+  ItemChange as_reservation = Balance(60);
+  ASSERT_FALSE(
+      lock.try_atomic_change_lock(nullptr, &as_reservation, ctx).has_value());
+  ASSERT_FALSE(lock.is_finalized());
+
+  ASSERT_TRUE(lock.commit_balance_credit(60, ctx).has_value());
+  ASSERT_TRUE(lock.is_finalized());
+
+  // The other transaction gives its reservation back, as a rollback does.
+  ASSERT_TRUE(lock.try_atomic_change_lock(&reserved, nullptr, ctx).has_value());
+  auto const *balance = lock.get_inner<BalanceLock>();
+  ASSERT_TRUE(balance != nullptr);
+  EXPECT_EQ(balance->build_result(ctx), kMax - 40);
+  EXPECT_EQ(balance->get_add_capacity(), 100);
+}
+
+// Supply, which includes what is locked in storage, stays within INT128_MAX,
+// so only a block that reads a balance its sibling has already refunded gets
+// here (#4899).
+TEST(ItemLockTest, BalanceCreditPastTheMaximumIsRefused)
+{
+  constexpr int128_t kMax = std::numeric_limits<int128_t>::max();
+  ItemLock lock({0, ItemLockCacheData::from_balance(kMax - 9)});
+  std::optional<DbConflictCode> reason;
+  auto ctx = make_balance_context();
+  ctx.conflict_reason = &reason;
+
+  auto refused = lock.commit_balance_credit(10, ctx);
+  ASSERT_FALSE(refused.has_value());
+  EXPECT_EQ(refused.error().code(), HogDbCode::kConflict);
+  EXPECT_EQ(reason, DbConflictCode::Overflow);
+  ASSERT_FALSE(lock.is_finalized());
+
+  ASSERT_TRUE(lock.commit_balance_credit(9, ctx).has_value());
+  auto const *balance = lock.get_inner<BalanceLock>();
+  ASSERT_TRUE(balance != nullptr);
+  EXPECT_EQ(balance->build_result(ctx), kMax);
+}
+
+// The same on a lock that another transaction holds: the refused credit leaves
+// that transaction's reservation as it was.
+TEST(ItemLockTest, BalanceCreditPastTheMaximumLeavesWhatOthersReserved)
+{
+  constexpr int128_t kMax = std::numeric_limits<int128_t>::max();
+  ItemLock lock({0, ItemLockCacheData::from_balance(kMax - 9)});
+  std::optional<DbConflictCode> reason;
+  auto ctx = make_balance_context();
+  ctx.conflict_reason = &reason;
+
+  ItemChange reserved = Balance(-5);
+  ASSERT_TRUE(lock.try_atomic_change_lock(nullptr, &reserved, ctx).has_value());
+
+  auto refused = lock.commit_balance_credit(10, ctx);
+  ASSERT_FALSE(refused.has_value());
+  EXPECT_EQ(refused.error().code(), HogDbCode::kConflict);
+  EXPECT_EQ(reason, DbConflictCode::Overflow);
+  ASSERT_FALSE(lock.is_finalized());
+
+  ASSERT_TRUE(lock.commit_change(reserved, ctx).has_value());
+  auto const *balance = lock.get_inner<BalanceLock>();
+  ASSERT_TRUE(balance != nullptr);
+  EXPECT_EQ(balance->build_result(ctx), kMax - 14);
+}
+
+// A lock under a balance key that holds something other than a balance refuses
+// the credit, before and after a change has committed on it (#3079).
+TEST(ItemLockTest, BalanceCreditOnALockOfAnotherTypeIsRefused)
+{
+  ItemLock lock({0, ItemLockCacheData::from_balance(1000)});
+  std::optional<DbConflictCode> reason;
+  auto ctx = make_balance_context();
+  ctx.conflict_reason = &reason;
+
+  // Requested with the context of another key: with the balance key, a debug
+  // build stops at the request.
+  auto bytes = make_bytestring_change({1, 2, 3});
+  ASSERT_TRUE(lock.try_atomic_change_lock(nullptr, &bytes, make_dummy_context())
+                  .has_value());
+
+  auto held = lock.commit_balance_credit(50, ctx);
+  ASSERT_FALSE(held.has_value());
+  EXPECT_EQ(held.error().code(), HogDbCode::kConflict);
+  EXPECT_EQ(reason, DbConflictCode::TypeMismatch);
+  ASSERT_FALSE(lock.is_finalized());
+
+  ASSERT_TRUE(lock.commit_change(bytes, make_dummy_context()).has_value());
+  ASSERT_TRUE(lock.is_finalized());
+  reason.reset();
+  auto committed = lock.commit_balance_credit(50, ctx);
+  ASSERT_FALSE(committed.has_value());
+  EXPECT_EQ(committed.error().code(), HogDbCode::kConflict);
+  EXPECT_EQ(reason, DbConflictCode::TypeMismatch);
 }
 
 namespace {
