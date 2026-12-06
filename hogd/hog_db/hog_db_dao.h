@@ -350,16 +350,9 @@ for_each_contract_code_item(const SHA256Hash &hash,
       std::as_bytes(std::span(total_len)));
 }
 
-// A contract code row's refcount is the number of addresses whose
-// kAddressMetadata row names that code hash. It lives in its own kNNInt128 row
-// at (kContractRefcount || code hash) rather than in the code row, so a deploy
-// rewrites a 16-byte count instead of the whole serialized Contract.
-//
-// The row is internal to hog_db: it is not a StorageKeyType, contracts cannot
-// read it, and it is not charged for storage. It is a state item, so it feeds
-// the db_hash. Because of that it has exactly one encoding per count: a count
-// of zero is stored as no row, and a row holding zero, a negative value, or a
-// value above UINT64_MAX is corruption.
+// The number of addresses whose kAddressMetadata row names a code hash. It is
+// hashed state, so each count has one encoding: a nonzero kNNInt128 row, and no
+// row for zero.
 constexpr auto
 make_contract_refcount_key(const SHA256Hash &hash)
 {
