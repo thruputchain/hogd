@@ -38,6 +38,7 @@
 #include "hogd/ramdb/constants.h"
 #include "hogd/ramdb/db.h"
 #include "hogd/ramdb/db_status.h"
+#include "hogd/ramdb/disk_reader.h"
 #include "hogd/ramdb/disk_writer.h"
 #include "hogd/ramdb/item_allocator.h"
 #include "hogd/ramdb/loglet.h"
@@ -1776,6 +1777,32 @@ TEST_F(DatabaseTest, RecoveryRejectsSnapshotCommitLsnWrap)
   DBStatus<uint64_t> checked = Database::check(dir_.get_path(), heap_size);
   ASSERT_FALSE(static_cast<bool>(checked));
   EXPECT_EQ(checked.error(), DBCode::kCorruption);
+}
+
+// Expansion is checked once per bucket_count() records, so the final check
+// after the last commit must still size the map (#5002). With a leading 3-key
+// commit, the last amortized check here falls at 513 keys.
+TEST_F(DatabaseTest, RecoveryExpandsMapAfterLastCommit)
+{
+  constexpr size_t kKeys = 1024;
+  for (size_t i = 0; i < kKeys; ++i) {
+    const std::string key = std::format("key-{:04}", i);
+    ASSERT_TRUE(db_->put(std::as_bytes(std::span(key)), 0,
+                         std::as_bytes(std::span(key))));
+    if (i >= 2) {
+      ASSERT_TRUE(static_cast<bool>(db_->sync()));
+    }
+  }
+  db_.reset();
+
+  ErrnoStatus<Directory> scratch = Directory::open_temporary();
+  ASSERT_TRUE(static_cast<bool>(scratch));
+  MapStack s(*scratch, 16 * kLogletRegionSize, /*mutex_order=*/0,
+             /*bucket_order=*/0);
+  DiskReader reader(*s.la, s.map);
+  ASSERT_TRUE(static_cast<bool>(reader.load(dir_)));
+  EXPECT_EQ(s.map.size(), kKeys);
+  EXPECT_EQ(s.map.bucket_count(), kKeys);
 }
 
 // A canonical "0-0.snap" wraps its cursor to zero, so recovery must reject it
