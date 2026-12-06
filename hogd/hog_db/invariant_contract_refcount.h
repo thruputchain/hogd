@@ -18,8 +18,7 @@ namespace hogd {
 
 // ContractRefcountInvariant checks that a block moves each code hash's
 // refcount row by exactly as much as it moves the number of address metadata
-// rows that name that hash. It sees only the block's own changes, so it holds
-// whatever the parent state was.
+// rows that name that hash.
 class ContractRefcountInvariant : public HogdbInvariant {
 public:
   bool check() override;

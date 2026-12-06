@@ -5432,9 +5432,7 @@ TEST_F(HogDbTest, ApplyRefusesUnstagedContractRefcounts)
 }
 
 // ContractRefcountInvariant compares, per code hash, how a block moved the
-// number of metadata rows naming it with how it moved its refcount row. These
-// feed it real before/after rows directly, so they isolate it from the other
-// invariants.
+// number of metadata rows naming it with how it moved its refcount row.
 namespace {
 
 HogDbStatus<DBItem>
