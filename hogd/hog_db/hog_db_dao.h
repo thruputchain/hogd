@@ -41,6 +41,7 @@
 #include "hogd/db_shard_routing/shard_routing.h"
 #include "hogd/hog_db/hog_types.h"
 #include "hogd/hog_db/invariant.h"
+#include "hogd/hog_db/invariant_contract_refcount.h"
 #include "hogd/hog_db/invariant_native_token_age.h"
 #include "hogd/hog_db/invariant_native_token_conservation.h"
 #include "hogd/hog_db/invariant_shard_ownership.h"
@@ -589,6 +590,11 @@ public:
           std::make_unique<ShardOwnershipInvariant>(identity));
     }
     invariants_.push_back(std::make_unique<NativeTokenAgeInvariant>());
+    // Refcount and metadata rows for one hash can be on different shards, so
+    // a shard checks its own rows only when it is the only shard.
+    if (identity.total_shards == 1) {
+      invariants_.push_back(std::make_unique<ContractRefcountInvariant>());
+    }
   }
 
   void clear_invariants() { invariants_.clear(); }
