@@ -559,11 +559,18 @@ serialize_to(Buf *bufp, const is_xdr_serializable auto &x)
 Buf
 serialize(const is_xdr_serializable auto &...x)
 {
-  // One allocation for all the arguments rather than one for each.
   Buf ret;
-  ret.resize_uninitialized((0UZ + ... + xdr_size(x)));
-  detail::Serializer s{ret.data()};
-  (s(x), ...);
+  if constexpr (sizeof...(x) == 1)
+    // Keep the single-argument case on the serialize_to path: the
+    // variadic body below is big enough that GCC stops inlining it
+    // for unions, which made serialize_xdr<u_4_12> ~25-55% slower.
+    (serialize_to(&ret, x), ...);
+  else {
+    // One allocation for all the arguments rather than one for each.
+    ret.resize_uninitialized((0UZ + ... + xdr_size(x)));
+    detail::Serializer s{ret.data()};
+    (s(x), ...);
+  }
   return ret;
 }
 
