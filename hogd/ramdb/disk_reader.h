@@ -49,6 +49,10 @@ private:
   LogletAllocator &allocator_;
   // the map to insert items into.
   ScalableMap &map_;
+  // records applied since the last expansion check. prepare_expand() scans
+  // every bucket counter, so apply_changes only calls it once this reaches
+  // the bucket count, amortizing the scan to O(1) per record (#5002).
+  size_t applied_since_expand_check_ = 0;
 
   // load_database calls func with a buffer of changes for each commit record
   // in an entire database.  It extracts these changes from the log files in

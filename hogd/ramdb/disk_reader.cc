@@ -604,6 +604,9 @@ DiskReader::load(Directory &dir, std::optional<uint64_t> target_lsn,
   // the last commit are truncated by load_log_file, not reported here.
   if (!ret)
     return ret.error();
+  // apply_changes may have skipped the check after the last records.
+  if (map_.prepare_expand())
+    map_.do_expand();
   assert(!target_lsn || *target_lsn == lsn);
   return lsn;
 }
@@ -778,13 +781,17 @@ DiskReader::apply_changes(std::vector<UniqueLoglet> &&log)
         error("couldn't apply change: {}", ret.error());
         return ret.error();
       }
+      ++applied_since_expand_check_;
     }
     ll.reset(); // eagerly release memory.
   }
 
   // expand the map size if needed.
-  if (map_.prepare_expand())
-    map_.do_expand();
+  if (applied_since_expand_check_ >= map_.bucket_count()) {
+    applied_since_expand_check_ = 0;
+    if (map_.prepare_expand())
+      map_.do_expand();
+  }
 
   return {};
 }
