@@ -328,11 +328,8 @@ TEST_F(GenesisConfigValidationTest, AcceptsOnlyTheOldestRv32ArtifactVersion)
   EXPECT_EQ(load(config, std::nullopt), DbSchedResult::DbSchedResultOK);
 }
 
-// Genesis writes its deployments outside any block, so it writes their
-// refcount rows itself: each code hash the prerequisites deploy is counted once
-// per address. The default wallet's code is written but deployed to no
-// address (an address with no metadata row runs it implicitly), so it has no
-// refcount row.
+// Genesis writes its deployments' refcounts itself. The default wallet's code
+// is written but deployed to no address, so it stays at zero.
 TEST_F(GenesisConfigValidationTest, WritesRefcountsForGenesisDeployments)
 {
   ASSERT_EQ(load(stock_network_config(), std::nullopt),
