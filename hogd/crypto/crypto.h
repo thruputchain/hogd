@@ -7,16 +7,17 @@ extern "C" {
 #include "blake3.h"
 }
 
-#include <openssl/rand.h> // NOLINT(misc-include-cleaner)
-#include <openssl/sha.h>  // NOLINT(misc-include-cleaner)
-
 #include <crc32c/crc32c.h>
+#include <sys/random.h>
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cassert>
 #include <cstddef>
+#include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <optional>
 #include <span>
 #include <utility>
@@ -29,6 +30,7 @@ extern "C" {
 
 #include "hogd/base/compiler.h"
 #include "hogd/base/types.h"
+#include "hogd/crypto/sha256.h"
 #include "hogd/rust/crypto/bindings.h"
 #include "types.hh"
 
@@ -36,50 +38,43 @@ namespace hogd {
 
 class SHA256Hasher {
 public:
-  SHA256Hasher()
-  {
-#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
-    SHA256_Init(&ctx_);
-  }
-
-  void update(std::span<const std::byte> buf)
-  {
-    if (buf.empty()) {
-      return;
-    }
-#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
-    SHA256_Update(&ctx_, buf.data(), buf.size());
-  }
+  void update(std::span<const std::byte> buf) { sha256_.update(buf); }
 
   void update(x23::BufView buf)
   {
-    if (buf.empty()) {
-      return;
-    }
-#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
-    SHA256_Update(&ctx_, buf.data(), buf.size());
+    sha256_.update(
+        std::span<const uint8_t>(reinterpret_cast<const uint8_t *>(buf.data()),
+                                 buf.size()));
   }
 
   SHA256Hash finalize()
   {
-#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+    const Sha256::Digest digest = sha256_.finalize();
     SHA256Hash out;
-    SHA256_Final(out.data(), &ctx_);
+    static_assert(sizeof(out) == digest.size());
+    std::memcpy(out.data(), digest.data(), digest.size());
     return out;
   }
 
 private:
-  SHA256_CTX ctx_;
+  Sha256 sha256_;
 };
 
-// read_random fills buf with high-quality random bytes (e.g., /dev/urandom)
-// suitable for creating secret keys.
+// read_random fills buf with high-quality random bytes from the operating
+// system's CSPRNG, suitable for creating secret keys. It exits the process if
+// the kernel cannot supply them.
 inline void
 read_random(std::span<std::byte> buf)
 {
-  if (RAND_bytes(reinterpret_cast<uint8_t *>(buf.data()), buf.size()) != 1) {
-    perror("Failed to read random bytes");
-    exit(EXIT_FAILURE);
+  // getentropy returns at most 256 bytes per call.
+  constexpr size_t kMaxChunk = 256;
+  while (!buf.empty()) {
+    const size_t chunk = std::min(buf.size(), kMaxChunk);
+    if (getentropy(buf.data(), chunk) != 0) {
+      perror("Failed to read random bytes");
+      exit(EXIT_FAILURE);
+    }
+    buf = buf.subspan(chunk);
   }
 }
 

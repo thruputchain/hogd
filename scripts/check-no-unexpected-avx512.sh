@@ -15,18 +15,11 @@ for binary in "$@"; do
     continue
   fi
 
-  # BLAKE3 and static OpenSSL ship hand-written AVX-512 behind a runtime CPU
-  # check. Those symbols are allowed; generic dependency or application code is not.
+  # BLAKE3 ships hand-written AVX-512 behind a runtime CPU check. Those
+  # symbols are allowed; generic dependency or application code is not.
   if objdump -d --demangle "$binary" | awk -v binary="$binary" '
     function runtime_dispatched(name) {
-      return name ~ /^_?blake3_.*_avx512$/ ||
-        name ~ /^aesni_xts_(128|256)_(en|de)crypt_avx512$/ ||
-        name ~ /^ossl_(aes_gcm_[a-z_]+|gcm_gmult)_avx512$/ ||
-        name ~ /^(skip_)?iv_len_12_init_IV$/ ||
-        name ~ /^ChaCha20_(16x|8xvl|avx512|avx512vl)$/ ||
-        name ~ /^poly1305_blocks_(avx512|vpmadd52(_4x|_8x)?)$/ ||
-        name ~ /^ossl_rsaz_amm52x[0-9]+_x[12]_ifma256$/ ||
-        name ~ /^ossl_extract_multiplier_2x[0-9]+_win5$/
+      return name ~ /^_?blake3_.*_avx512$/
     }
     {
       delete fields
