@@ -117,8 +117,8 @@ ChangeSet::stage_contract_refcounts()
       remove(key);
     }
     else {
-      put(key, kNNInt128,
-          contract_refcount_to_xdr_bytes(static_cast<uint64_t>(count)));
+      put(key, kContractRefcount,
+          contract_refcount_to_bytes(static_cast<uint64_t>(count)));
     }
   }
   return {};
