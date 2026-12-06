@@ -210,8 +210,12 @@ BlockTX::commit_change(ItemLock &lock, const ItemKey &key, ItemChange change)
   DeploymentRefcounts refcounts;
   if (auto const *deployment = change.get_inner<DeployedContractData>();
       deployment != nullptr && !lock.is_finalized()) {
-    refcounts = deployment_refcounts(key.get_address(),
-                                     deployment->deployed_contract_hash().hash);
+    auto r = deployment_refcounts(key.get_address(),
+                                  deployment->deployed_contract_hash().hash);
+    if (!r) {
+      return r.error();
+    }
+    refcounts = *r;
     ctx.deployment_refcounts = &refcounts;
   }
   auto r = lock.commit_change(std::move(change), ctx);
@@ -232,9 +236,10 @@ BlockTX::commit_change(ItemLock &lock, const ItemKey &key, ItemChange change)
   return r;
 }
 
-DeploymentRefcounts
-BlockTX::deployment_refcounts(const Address &addr, const SHA256Hash &hash)
-{
+HogDbStatus<DeploymentRefcounts>
+BlockTX::deployment_refcounts(const Address &addr,
+                              const SHA256Hash &hash) noexcept
+try {
   auto parent = db_.read_address_metadata(addr);
   if (!parent) {
     if (parent.error() != HogDbCode::kNotFound) {
@@ -242,13 +247,25 @@ BlockTX::deployment_refcounts(const Address &addr, const SHA256Hash &hash)
       // corrupt row fails here.
       panic("failed to reread deployment at {}: {}", addr, parent.error());
     }
-    return {.added = &contract_refcount_lock(hash)};
+    return DeploymentRefcounts{.added = &contract_refcount_lock(hash)};
   }
   if (parent->hash == hash) {
-    return {};
+    return DeploymentRefcounts{};
   }
-  return {.added = &contract_refcount_lock(hash),
-          .removed = &contract_refcount_lock(parent->hash)};
+  return DeploymentRefcounts{.added = &contract_refcount_lock(hash),
+                             .removed = &contract_refcount_lock(parent->hash)};
+} catch (const std::exception &e) {
+  // Setting up a refcount lock can allocate. Report a failure the way
+  // ItemLock::commit_change does (#2266), and if logging throws too, noexcept
+  // terminates.
+  try {
+    error("BlockTX::deployment_refcounts: allocation/internal failure: {}",
+          e.what());
+  } catch (...) {
+    error("BlockTX::deployment_refcounts: allocation/internal failure "
+          "(detail unavailable under memory pressure)");
+  }
+  return HogDbError{HogDbCode::kInternal};
 }
 
 ContractRefcountLock &

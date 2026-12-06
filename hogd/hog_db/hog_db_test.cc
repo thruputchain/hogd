@@ -12,6 +12,7 @@
 #include <latch>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <set>
 #include <span>
 #include <string>
@@ -60,6 +61,7 @@
 #include "hogd/base/io.h"
 #include "hogd/base/span.h"
 #include "hogd/base/status.h"
+#include "hogd/base/test_support/alloc_fault.h"
 #include "hogd/base/types.h"
 #include "hogd/container/synchronized_map.h"
 #include "hogd/crypto/crypto.h"
@@ -5382,6 +5384,61 @@ TEST_F(HogDbTest, ContractRefcountFollowsOverwrittenDeployment)
   });
   EXPECT_EQ(contract_refcount(old_hash.hash), 1U);
   EXPECT_EQ(contract_refcount(new_hash.hash), 1U);
+}
+
+// A deployment's first commit sets up its hash's refcount lock, which can
+// allocate: in production the commit can run on a thread that has not yet
+// touched the block's lock map. A transaction's balance keys commit before its
+// other keys, so a failed allocation must come back as kInternal, which
+// InvokeTX::commit turns into a poisoned block, and never throw out of the
+// commit with the transaction half applied.
+TEST_F(HogDbTest, ContractRefcountSetupAllocationFailureIsInternal)
+{
+#if HOGD_SANITIZER_OWNS_OPERATOR_NEW
+  GTEST_SKIP() << "faulting an allocation means replacing the global operator "
+                  "new, which the sanitizer runtime already defines";
+#else
+  auto hash = make_test_deployed_hash("refcount allocation fault", 32);
+  const ItemKey key = make_address_metadata_item_key(make_address(kAddress));
+
+  int failed_commits = 0;
+  for (int nth = 0;; ++nth) {
+    PerThreadARC<BlockTX> block_tx(
+        db_, cost_model_, background_commit_worker_, 1,
+        BlockExecutionMode::kBlockExecutionModeProposal,
+        static_cast<uint32_t>(kMaxSavepointDepth));
+    ItemChange change(DeployedContractData{hash});
+    auto locked = block_tx.get().lock(key, change);
+    ASSERT_TRUE(locked);
+
+    std::optional<HogDbStatus<int128_t>> committed;
+    bool threw = false;
+    std::thread([&] {
+      ItemChange to_commit = change;
+      try {
+        test::ScopedAllocationFailure fail_nth_allocation(nth);
+        committed = block_tx.get().commit_change(*locked->lock, key,
+                                                 std::move(to_commit));
+      } catch (...) {
+        threw = true;
+      }
+    }).join();
+    ASSERT_FALSE(threw) << "allocation " << nth << " escaped the commit";
+    if (!committed.has_value()) {
+      FAIL() << "allocation " << nth << ": the commit did not return";
+    }
+    const HogDbStatus<int128_t> &result = *committed;
+    if (result) {
+      // The commit made fewer than nth+1 allocations: every one has now been
+      // faulted once.
+      break;
+    }
+    EXPECT_EQ(result.error().code(), HogDbCode::kInternal)
+        << "allocation " << nth;
+    ++failed_commits;
+  }
+  EXPECT_GE(failed_commits, 1);
+#endif
 }
 
 // Transactions on many threads deploy one hash to distinct addresses, so the
