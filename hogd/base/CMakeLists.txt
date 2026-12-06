@@ -64,6 +64,7 @@ target_link_libraries(
 add_executable(
   base_test
   $<TARGET_OBJECTS:base_test_objects>
+  $<TARGET_OBJECTS:alloc_fault_test_support>
 )
 
 target_link_libraries(
