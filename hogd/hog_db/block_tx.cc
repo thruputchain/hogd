@@ -25,6 +25,7 @@
 #include "hogd/hog_db/item_lock/auth_lock.h"
 #include "hogd/hog_db/item_lock/balance_lock.h"
 #include "hogd/hog_db/item_lock/concepts.h"
+#include "hogd/hog_db/item_lock/contract_refcount_lock.h"
 #include "hogd/hog_db/item_lock/deletion_lock.h"
 #include "hogd/hog_db/item_lock/pointer_lock.h"
 #include "hogd/hog_db/status.h"
@@ -204,6 +205,15 @@ BlockTX::commit_change(ItemLock &lock, const ItemKey &key, ItemChange change)
     return 0;
   }
   LockContext ctx(&db_, block_height_, key, &cost_model_);
+  // Only a deployment's first commit at its address moves refcounts, and once
+  // the lock is finalized no later commit can be that one.
+  DeploymentRefcounts refcounts;
+  if (auto const *deployment = change.get_inner<DeployedContractData>();
+      deployment != nullptr && !lock.is_finalized()) {
+    refcounts = deployment_refcounts(key.get_address(),
+                                     deployment->deployed_contract_hash().hash);
+    ctx.deployment_refcounts = &refcounts;
+  }
   auto r = lock.commit_change(std::move(change), ctx);
 
   // Reject the commit if a sibling invalidated this block. An exclusive RCQ
@@ -220,6 +230,37 @@ BlockTX::commit_change(ItemLock &lock, const ItemKey &key, ItemChange change)
     return HogDbError(HogDbCode::kStaleBlock);
   }
   return r;
+}
+
+DeploymentRefcounts
+BlockTX::deployment_refcounts(const Address &addr, const SHA256Hash &hash)
+{
+  auto parent = db_.read_address_metadata(addr);
+  if (!parent) {
+    if (parent.error() != HogDbCode::kNotFound) {
+      // The address's lock read this row when it was created, so only a
+      // corrupt row fails here.
+      panic("failed to reread deployment at {}: {}", addr, parent.error());
+    }
+    return {.added = &contract_refcount_lock(hash)};
+  }
+  if (parent->hash == hash) {
+    return {};
+  }
+  return {.added = &contract_refcount_lock(hash),
+          .removed = &contract_refcount_lock(parent->hash)};
+}
+
+ContractRefcountLock &
+BlockTX::contract_refcount_lock(const SHA256Hash &hash)
+{
+  const ItemKey key = make_contract_refcount_item_key(hash);
+  auto *item = item_locks_.insert_or_get(key, [&] {
+    return get_snapshot_cost_and_cache_data(key);
+  });
+  CHECK_PTR(item);
+  return item->contract_refcount(
+      LockContext(&db_, block_height_, key, &cost_model_));
 }
 
 HogDbStatus<std::optional<x23::BufView>>
@@ -473,13 +514,7 @@ BlockTX::stage_locks(ChangeSet &changes, WorkerPool &pool)
       },
       pool);
 
-  if (!status) {
-    return status;
-  }
-
-  // Locks add contract refcount deltas as they stage; turn them into rows
-  // only once every lock has staged.
-  return changes.stage_contract_refcounts();
+  return status;
 }
 
 } // namespace hogd

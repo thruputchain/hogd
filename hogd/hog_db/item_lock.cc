@@ -15,10 +15,12 @@
 #include "hogd/base/compiler.h"
 #include "hogd/base/log.h"
 #include "hogd/base/types.h"
+#include "hogd/hog_db/hog_db_dao.h"
 #include "hogd/hog_db/item_change.h"
 #include "hogd/hog_db/item_lock/balance_lock.h"
 #include "hogd/hog_db/item_lock/bytestring_lock.h"
 #include "hogd/hog_db/item_lock/concepts.h"
+#include "hogd/hog_db/item_lock/contract_refcount_lock.h"
 #include "hogd/hog_db/item_lock/deletion_lock.h"
 #include "hogd/hog_db/item_lock/exclusive_lock.h"
 #include "hogd/hog_db/item_lock/new_contract_lock.h"
@@ -121,7 +123,8 @@ try {
         [&](auto &lock) -> HogDbStatus<int128_t> {
           using lock_t = std::decay_t<decltype(lock)>;
           if constexpr (std::is_same_v<lock_t, std::monostate> ||
-                        std::is_same_v<lock_t, ExclusiveLock>) {
+                        std::is_same_v<lock_t, ExclusiveLock> ||
+                        std::is_same_v<lock_t, ContractRefcountLock>) {
             panic("bad exclusive state");
           }
           else {
@@ -156,7 +159,8 @@ try {
       [&](auto &lock) -> int128_t {
         using lock_t = std::decay_t<decltype(lock)>;
         if constexpr (std::is_same_v<lock_t, std::monostate> ||
-                      std::is_same_v<lock_t, ExclusiveLock>) {
+                      std::is_same_v<lock_t, ExclusiveLock> ||
+                      std::is_same_v<lock_t, ContractRefcountLock>) {
           panic("bad finalized state");
         }
         else {
@@ -268,7 +272,8 @@ ItemLock::handle_try_atomic_from_finalized(const ItemChange *before,
         using lock_t = std::decay_t<decltype(lock)>;
 
         if constexpr (std::is_same_v<lock_t, std::monostate> ||
-                      std::is_same_v<lock_t, ExclusiveLock>) {
+                      std::is_same_v<lock_t, ExclusiveLock> ||
+                      std::is_same_v<lock_t, ContractRefcountLock>) {
           panic("finalized bad state");
         }
         else {
@@ -342,7 +347,8 @@ ItemLock::handle_try_atomic_from_pending(
         [&](auto &lock) -> HogDbStatus<int128_t> {
           using lock_t = std::decay_t<decltype(lock)>;
           if constexpr (std::is_same_v<lock_t, std::monostate> ||
-                        std::is_same_v<lock_t, ExclusiveLock>) {
+                        std::is_same_v<lock_t, ExclusiveLock> ||
+                        std::is_same_v<lock_t, ContractRefcountLock>) {
             panic("bad pending state");
           }
           else {
@@ -412,7 +418,8 @@ ItemLock::handle_try_atomic_from_pending(
       [&](auto &lock) -> HogDbStatus<int128_t> {
         using lock_t = std::decay_t<decltype(lock)>;
 
-        if constexpr (std::is_same_v<lock_t, std::monostate>) {
+        if constexpr (std::is_same_v<lock_t, std::monostate> ||
+                      std::is_same_v<lock_t, ContractRefcountLock>) {
           panic("bad pendingstate");
         }
         else if constexpr (std::is_same_v<lock_t, ExclusiveLock>) {
@@ -606,6 +613,34 @@ ItemLock::reset_lock_contents(std::unique_lock<x23::TestLock> const &ul)
   CHECK_EQ(pending_refcount_, 0U);
 
   lock_contents_ = std::monostate{};
+}
+
+ContractRefcountLock &
+ItemLock::contract_refcount(const LockContext &ctx)
+{
+  CHECK(ctx.key.is_contract_refcount());
+
+  // Set up once, under lock_. The lock is then finalized and its contents never
+  // change, so later callers skip lock_.
+  if (lock_state_.load(std::memory_order_acquire) == kUncommitted) {
+    std::unique_lock<x23::TestLock> ul(lock_);
+    if (lock_state_.load(std::memory_order_relaxed) == kUncommitted) {
+      auto base =
+          ctx.dao->read_contract_refcount(ctx.key.get_contract_code_hash());
+      if (!base) {
+        // Only hog_db writes refcount rows. Fail-stop, as on any corrupt
+        // snapshot read (BlockTX::get_snapshot_cost_and_cache_data).
+        panic("corrupt contract refcount under key {}: {}", ctx.key,
+              base.error());
+      }
+      lock_contents_.emplace<ContractRefcountLock>(*base);
+      lock_state_.store(kFinalized, std::memory_order_release);
+    }
+  }
+
+  auto *refcount = std::get_if<ContractRefcountLock>(&lock_contents_);
+  CHECK_PTR(refcount);
+  return *refcount;
 }
 
 std::optional<x23::BufView>

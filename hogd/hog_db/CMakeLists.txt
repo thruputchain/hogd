@@ -9,6 +9,7 @@ add_library(hog_db_objects OBJECT
   item_lock/auth_lock.cc
   item_lock/balance_lock.cc
   item_lock/bytestring_lock.cc
+  item_lock/contract_refcount_lock.cc
   item_lock/deletion_lock.cc
   item_lock/exclusive_lock.cc
   item_lock/new_contract_lock.cc

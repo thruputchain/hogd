@@ -808,6 +808,7 @@ HogDbDAO::get_charged_storage_cost_and_cache_data(
     }
   }
   case ItemKeyType::kItemKeyTypeContractCode:
+  case ItemKeyType::kItemKeyTypeContractRefcount:
     // these keys are not charged: storage costs for contracts are charged on
     // the deployment entries
     return HogDbError(HogDbCode::kNotFound);
@@ -867,10 +868,6 @@ HogDbDAO::create_changeset(bool compute_hash)
 HogDbStatus<void>
 HogDbDAO::apply(ChangeSet &changes, WorkerPool &pool)
 {
-  // A refcount delta that never became a row would drop a reference from
-  // state that every validator hashes.
-  CHECK(!changes.has_unstaged_contract_refcounts());
-
   // Move per-thread change vectors out of PerThread storage so we own the data.
   // We must not hold raw pointers into PerThread's internal std::vector<T>
   // (TLStorage::items_) after releasing the lock, because a concurrent
