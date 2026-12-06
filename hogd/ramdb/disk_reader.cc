@@ -786,7 +786,8 @@ DiskReader::apply_changes(std::vector<UniqueLoglet> &&log)
     ll.reset(); // eagerly release memory.
   }
 
-  // expand the map size if needed.
+  // expand the map size if needed. prepare_expand() scans every bucket
+  // counter, so check once per bucket_count() records, not per commit (#5002).
   if (applied_since_expand_check_ >= map_.bucket_count()) {
     applied_since_expand_check_ = 0;
     if (map_.prepare_expand())

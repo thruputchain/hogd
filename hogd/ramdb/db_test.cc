@@ -1779,11 +1779,9 @@ TEST_F(DatabaseTest, RecoveryRejectsSnapshotCommitLsnWrap)
   EXPECT_EQ(checked.error(), DBCode::kCorruption);
 }
 
-// Recovery checks for expansion only once per bucket_count() records, so its
-// bucket-counter scan is not repeated for every small WAL commit (#5002). The
-// check after the last commit still sizes the map as the old per-commit check
-// did: one 3-key commit followed by single-key commits up to 1024 keys leaves
-// the last amortized check at 513 keys, so only the final check reaches 1024.
+// Expansion is checked once per bucket_count() records, so the final check
+// after the last commit must still size the map (#5002). With a leading 3-key
+// commit, the last amortized check here falls at 513 keys.
 TEST_F(DatabaseTest, RecoveryExpandsMapAfterLastCommit)
 {
   constexpr size_t kKeys = 1024;
