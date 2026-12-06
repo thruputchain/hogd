@@ -31,6 +31,7 @@
 #include "hogd/hog_db/item_lock.h"
 #include "hogd/hog_db/item_lock/balance_lock.h"
 #include "hogd/hog_db/item_lock/concepts.h"
+#include "hogd/hog_db/item_lock/contract_refcount_lock.h"
 #include "hogd/hog_db/item_lock/new_deployment_lock.h"
 #include "hogd/hog_db/item_lock/nnint128_lock.h"
 #include "hogd/hog_db/status.h"
@@ -188,6 +189,16 @@ make_replay_cache_context()
 {
   static ItemKey replay_key = make_replay_cache_item_key(make_address(0));
   return LockContext(test_dao(), 0, replay_key, &kTestCostModel);
+}
+
+// A deployment's first commit moves the refcounts BlockTX::commit_change
+// works out for it.
+inline LockContext
+make_deploy_context(DeploymentRefcounts const &refcounts)
+{
+  auto ctx = make_dummy_context();
+  ctx.deployment_refcounts = &refcounts;
+  return ctx;
 }
 
 } // namespace
@@ -1706,7 +1717,10 @@ TEST(ItemLockTest, ExclusiveDeployContractIsPricedAndBlocksPeers)
   }
 
   // Committing installs a real NewDeploymentLock and finalizes permanently.
-  auto committed = lock.commit_change(exclusive, make_dummy_context());
+  ContractRefcountLock refcount(0);
+  DeploymentRefcounts refcounts{.added = &refcount};
+  auto committed =
+      lock.commit_change(exclusive, make_deploy_context(refcounts));
   ASSERT_TRUE(committed.has_value());
   EXPECT_EQ(committed.value(), kDeployCost);
   EXPECT_TRUE(lock.is_finalized());
@@ -1745,7 +1759,9 @@ TEST(ItemLockTest, ExclusiveDeployContractBlockedByExistingHolder)
   EXPECT_EQ(reason, DbConflictCode::ExclusiveLockDenied);
 
   // The refusal is a no-op: the original holder still commits normally.
-  auto committed = lock.commit_change(held, make_dummy_context());
+  ContractRefcountLock refcount(0);
+  DeploymentRefcounts refcounts{.added = &refcount};
+  auto committed = lock.commit_change(held, make_deploy_context(refcounts));
   ASSERT_TRUE(committed.has_value());
   EXPECT_TRUE(lock.is_finalized());
 }
@@ -1770,7 +1786,10 @@ TEST(ItemLockTest, ExclusiveDeployContractReportsRefundAgainstSnapshotCost)
   ASSERT_TRUE(acquired.has_value());
   EXPECT_EQ(acquired.value(), -5000);
 
-  auto committed = lock.commit_change(exclusive, make_dummy_context());
+  ContractRefcountLock refcount(0);
+  DeploymentRefcounts refcounts{.added = &refcount};
+  auto committed =
+      lock.commit_change(exclusive, make_deploy_context(refcounts));
   ASSERT_TRUE(committed.has_value());
   EXPECT_EQ(committed.value(), -5000);
 }

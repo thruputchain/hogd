@@ -10,6 +10,7 @@
 #include "hogd/hog_db/hog_types.h"
 #include "hogd/hog_db/item_change.h"
 #include "hogd/hog_db/item_lock/concepts.h"
+#include "hogd/hog_db/item_lock/contract_refcount_lock.h"
 #include "hogd/hog_db/status.h"
 #include "hogd/storage_cost/storage_cost_model.h"
 #include "x23/serialize.h"
@@ -37,11 +38,22 @@ NewDeploymentLock::commit_change(bool did_finalize, int128_t snapshot_cost,
                                  DeployedContractData & /*unused*/,
                                  const LockContext &ctx) const
 {
-  if (did_finalize) {
-    return ctx.cost_model->get_deployment_cost(deployed_contract_hash_) -
-           snapshot_cost;
+  if (!did_finalize) {
+    return 0;
   }
-  return 0;
+
+  // The address's first commit in the block moves the refcounts, so they
+  // move once however many transactions deploy here.
+  CHECK_PTR(ctx.deployment_refcounts);
+  if (auto *added = ctx.deployment_refcounts->added) {
+    added->add(1);
+  }
+  if (auto *removed = ctx.deployment_refcounts->removed) {
+    removed->add(-1);
+  }
+
+  return ctx.cost_model->get_deployment_cost(deployed_contract_hash_) -
+         snapshot_cost;
 }
 
 HogDbStatus<void>
@@ -49,25 +61,6 @@ NewDeploymentLock::stage_committed_changes(const LockContext &ctx,
                                            ChangeSet &changes) const
 {
   CHECK(ctx.key.is_address_metadata());
-
-  // A code hash's refcount is the number of metadata rows that name it, so it
-  // moves only when this row changes from what the parent state holds. The
-  // lock admits every transaction in the block that deploys this same hash to
-  // this address, and stages once for all of them, so the count is taken here
-  // rather than per transaction.
-  auto parent = ctx.dao->read_address_metadata(ctx.key.get_address());
-  if (!parent) {
-    if (parent.error() != HogDbCode::kNotFound) {
-      return parent.error();
-    }
-    changes.add_contract_refcount_delta(deployed_contract_hash_.hash, 1);
-  }
-  else if (parent->hash != deployed_contract_hash_.hash) {
-    // The executor never redeploys an address, but if a row is overwritten
-    // the counts must still follow it.
-    changes.add_contract_refcount_delta(parent->hash, -1);
-    changes.add_contract_refcount_delta(deployed_contract_hash_.hash, 1);
-  }
 
   // Write deployed contract metadata (part of blockchain state).
   auto key = make_address_key(ctx.key.get_address(), Prefix::kAddressMetadata);
