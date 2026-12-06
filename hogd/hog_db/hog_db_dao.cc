@@ -653,8 +653,8 @@ HogDbDAO::write_contract_refcount(const SHA256Hash &hash, uint64_t count)
     ret = db_.remove(key_span);
   }
   else {
-    auto encoded = contract_refcount_to_xdr_bytes(count);
-    ret = db_.put(key_span, kNNInt128, encoded);
+    auto encoded = contract_refcount_to_bytes(count);
+    ret = db_.put(key_span, kContractRefcount, encoded);
   }
   update_invariants_post(key_span, before_item);
   return ret;

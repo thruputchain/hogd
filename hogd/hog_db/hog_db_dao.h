@@ -10,10 +10,11 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cassert>
 #include <cstddef>
+#include <cstring>
 #include <iterator>
-#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
@@ -37,7 +38,6 @@
 #include "hogd/base/span.h"
 #include "hogd/base/types.h"
 #include "hogd/base/worker_pool.h"
-#include "hogd/base/xdr_util.h"
 #include "hogd/db_shard_routing/shard_routing.h"
 #include "hogd/hog_db/hog_types.h"
 #include "hogd/hog_db/invariant.h"
@@ -292,6 +292,9 @@ enum : uint8_t {
   // Chunked contract code rows (#2569).
   kContractCodeChunkedHead = 4,
   kContractCodeChunk = 5,
+  // Prefix::kContractRefcount rows: the count as a little-endian uint64, never
+  // zero.
+  kContractRefcount = 6,
 };
 
 // Payload bytes per chunk item, sized so every chunk satisfies item_fits for
@@ -351,8 +354,8 @@ for_each_contract_code_item(const SHA256Hash &hash,
 }
 
 // The number of addresses whose kAddressMetadata row names a code hash. It is
-// hashed state, so each count has one encoding: a nonzero kNNInt128 row, and no
-// row for zero.
+// hashed state, so each count has one encoding: a kContractRefcount row for a
+// nonzero count, and no row for zero.
 constexpr auto
 make_contract_refcount_key(const SHA256Hash &hash)
 {
@@ -364,12 +367,14 @@ make_contract_refcount_key(const SHA256Hash &hash)
 }
 
 // The value bytes of a refcount row holding [count]. [count] must be nonzero;
-// see make_contract_refcount_key.
-inline std::array<std::byte, sizeof(int128_xdr)>
-contract_refcount_to_xdr_bytes(uint64_t count)
+// see make_contract_refcount_key. Little-endian, so reading a row back is a
+// plain 8-byte load on the hosts hogd runs on.
+inline std::array<std::byte, sizeof(uint64_t)>
+contract_refcount_to_bytes(uint64_t count)
 {
   CHECK_GT(count, 0U);
-  return int128_to_xdr_bytes(int128_t{count});
+  return std::bit_cast<std::array<std::byte, sizeof(uint64_t)>>(
+      cpu_to_le(count));
 }
 
 // The count a stored refcount row holds, or kCorruption for a row that is not
@@ -377,13 +382,15 @@ contract_refcount_to_xdr_bytes(uint64_t count)
 inline HogDbStatus<uint64_t>
 contract_refcount_from_item(uint8_t type, std::span<const std::byte> value)
 {
-  if (type != kNNInt128 || value.size() != sizeof(int128_xdr))
+  if (type != kContractRefcount || value.size() != sizeof(uint64_t))
     return HogDbError(HogDbCode::kCorruption);
-  const int128_t count =
-      int128_from_xdr_bytes(value.first<sizeof(int128_xdr)>());
-  if (count <= 0 || count > int128_t{std::numeric_limits<uint64_t>::max()})
+  // memcpy, not a cast: item values are not 8-byte aligned.
+  uint64_t count = 0;
+  std::memcpy(&count, value.data(), sizeof(count));
+  count = le_to_cpu(count);
+  if (count == 0)
     return HogDbError(HogDbCode::kCorruption);
-  return static_cast<uint64_t>(count);
+  return count;
 }
 
 constexpr auto

@@ -433,9 +433,9 @@ TEST_F(HogDbTest, ContractRefcountRoundtrip)
   EXPECT_EQ(*read_other, 0U);
 }
 
-// The row feeds the db_hash, so its bytes are fixed: a kNNInt128 row with the
-// canonical big-endian XDR int128 at (kContractRefcount || hash).
-TEST_F(HogDbTest, ContractRefcountRowIsCanonicalNNInt128)
+// The row feeds the db_hash, so its bytes are fixed: a kContractRefcount row
+// holding the count as a little-endian uint64 at (kContractRefcount || hash).
+TEST_F(HogDbTest, ContractRefcountRowIsLittleEndianUint64)
 {
   SHA256Hash hash{};
   hash[0] = 0xD2;
@@ -450,9 +450,12 @@ TEST_F(HogDbTest, ContractRefcountRowIsCanonicalNNInt128)
 
   auto raw = db_.get_ramdb().get(std::as_bytes(std::span(key)));
   ASSERT_TRUE(raw);
-  EXPECT_EQ(raw->type, kNNInt128);
-  auto canonical = int128_to_xdr_bytes(int128_t{kCount});
-  EXPECT_TRUE(std::ranges::equal(raw->value, canonical));
+  EXPECT_EQ(raw->type, kContractRefcount);
+  const std::array<std::byte, 8> expected{std::byte{8}, std::byte{7},
+                                          std::byte{6}, std::byte{5},
+                                          std::byte{4}, std::byte{3},
+                                          std::byte{2}, std::byte{1}};
+  EXPECT_TRUE(std::ranges::equal(raw->value, expected));
 }
 
 // A count of zero has one encoding, no row, so a refcount that returns to
@@ -496,17 +499,13 @@ TEST_F(HogDbTest, ContractRefcountNonCanonicalRowIsCorruption)
   };
 
   // Zero is stored as no row.
-  expect_corrupt(kNNInt128, int128_to_xdr_bytes(0));
-  expect_corrupt(kNNInt128, int128_to_xdr_bytes(-1));
-  expect_corrupt(kNNInt128,
-                 int128_to_xdr_bytes(
-                     int128_t{std::numeric_limits<uint64_t>::max()} + 1));
+  expect_corrupt(kContractRefcount, std::array<std::byte, sizeof(uint64_t)>{});
   // Right width, wrong type.
-  expect_corrupt(kBytes, int128_to_xdr_bytes(1));
-  // Right type, wrong width.
-  std::array<std::byte, sizeof(uint64_t)> narrow{};
-  narrow.back() = std::byte{1};
-  expect_corrupt(kNNInt128, narrow);
+  std::array<std::byte, sizeof(uint64_t)> one{};
+  one.front() = std::byte{1};
+  expect_corrupt(kNNInt128, one);
+  // Right type, wrong width: the 16-byte int128 encoding of 1.
+  expect_corrupt(kContractRefcount, int128_to_xdr_bytes(1));
 }
 
 TEST_F(HogDbTest, DataAccessObject)
