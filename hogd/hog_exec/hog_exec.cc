@@ -57,6 +57,7 @@ hog_exec_init(const std::string &coordinator_addr, const std::string &bind_ip,
 {
   init_hog_exec_metrics();
 
+  Health::instance().set_role("executor")();
   HttpServer metrics_server;
   add_health_metrics_routes(metrics_server);
   const uint16_t actual_metrics_port =
