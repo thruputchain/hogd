@@ -5423,13 +5423,16 @@ TEST_F(HogDbTest, ContractRefcountSetupAllocationFailureIsInternal)
       }
     }).join();
     ASSERT_FALSE(threw) << "allocation " << nth << " escaped the commit";
-    ASSERT_TRUE(committed.has_value());
-    if (committed->has_value()) {
+    if (!committed.has_value()) {
+      FAIL() << "allocation " << nth << ": the commit did not return";
+    }
+    const HogDbStatus<int128_t> &result = *committed;
+    if (result) {
       // The commit made fewer than nth+1 allocations: every one has now been
       // faulted once.
       break;
     }
-    EXPECT_EQ(committed->error().code(), HogDbCode::kInternal)
+    EXPECT_EQ(result.error().code(), HogDbCode::kInternal)
         << "allocation " << nth;
     ++failed_commits;
   }
