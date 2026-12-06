@@ -2,8 +2,9 @@
 //!
 //! C++ holds the hasher inline as a `Sha256State`, an opaque block of storage
 //! the size of `sha2::Sha256`, so hashing needs no allocation. These
-//! functions only construct, update, clone, finalize and drop the
-//! `sha2::Sha256` in that storage.
+//! functions only construct, update, clone and finalize the `sha2::Sha256` in
+//! that storage. Nothing drops it: its `Drop` only zeroizes, under sha2's
+//! `zeroize` feature, which hogd does not enable, and leaking is safe anyway.
 
 use core::mem::{align_of, size_of};
 use core::ptr;
@@ -32,7 +33,8 @@ unsafe fn hasher<'a>(state: *mut Sha256State) -> &'a mut Sha256 {
 /// Constructs a new hasher in `state`.
 ///
 /// # Safety
-/// `state` must point to writable storage that holds no live hasher.
+/// `state` must point to writable storage. Any hasher already there is
+/// overwritten without being dropped.
 #[no_mangle]
 pub unsafe extern "C" fn sha256_state_init(state: *mut Sha256State) {
     ptr::write(state.cast::<Sha256>(), Sha256::new());
@@ -42,7 +44,8 @@ pub unsafe extern "C" fn sha256_state_init(state: *mut Sha256State) {
 ///
 /// # Safety
 /// `src` must hold a live hasher; `dst` must point to writable storage that
-/// holds no live hasher and does not overlap `src`.
+/// does not overlap `src`. Any hasher already in `dst` is overwritten without
+/// being dropped.
 #[no_mangle]
 pub unsafe extern "C" fn sha256_state_clone(
     dst: *mut Sha256State,
@@ -76,13 +79,4 @@ pub unsafe extern "C" fn sha256_state_finalize(
     out: *mut [u8; 32],
 ) {
     *out = hasher(state).finalize_reset().into();
-}
-
-/// Drops the hasher in `state`.
-///
-/// # Safety
-/// `state` must hold a live hasher, which must not be used afterwards.
-#[no_mangle]
-pub unsafe extern "C" fn sha256_state_drop(state: *mut Sha256State) {
-    ptr::drop_in_place(state.cast::<Sha256>());
 }

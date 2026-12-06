@@ -24,12 +24,10 @@ public:
   Sha256 &operator=(const Sha256 &other)
   {
     if (this != &other) {
-      sha256_state_drop(&state_);
       sha256_state_clone(&state_, &other.state_);
     }
     return *this;
   }
-  ~Sha256() { sha256_state_drop(&state_); }
 
   void update(std::span<const uint8_t> data)
   {
