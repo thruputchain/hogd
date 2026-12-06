@@ -50,11 +50,8 @@ NewDeploymentLock::stage_committed_changes(const LockContext &ctx,
 {
   CHECK(ctx.key.is_address_metadata());
 
-  // A code hash's refcount is the number of metadata rows that name it, so it
-  // moves only when this row changes from what the parent state holds. The
-  // lock admits every transaction in the block that deploys this same hash to
-  // this address, and stages once for all of them, so the count is taken here
-  // rather than per transaction.
+  // A hash's refcount moves only when this row differs from the parent's. This
+  // runs once per address per block, however many transactions deployed here.
   auto parent = ctx.dao->read_address_metadata(ctx.key.get_address());
   if (!parent) {
     if (parent.error() != HogDbCode::kNotFound) {

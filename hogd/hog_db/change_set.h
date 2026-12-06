@@ -61,16 +61,12 @@ public:
   // Reserve capacity in the calling thread's change vector.
   void reserve(size_t n);
 
-  // Called by locks during block close, from any worker thread: adds [delta]
-  // to the refcount of the contract code [hash]. Many locks can touch one
-  // hash, but a key may be staged only once, so the deltas are summed here and
+  // Adds [delta] to the refcount of contract code [hash]. Deltas are summed and
   // staged as one row per hash by stage_contract_refcounts().
   void add_contract_refcount_delta(const SHA256Hash &hash, int64_t delta);
 
-  // Stages one refcount row for each hash add_contract_refcount_delta()
-  // touched: the parent state's count plus the summed delta, or a removal when
-  // that is zero. Call once, after every lock has staged and before close();
-  // apply() refuses a ChangeSet that has deltas this has not staged.
+  // Stages one refcount row per hash touched. Call once, after every lock has
+  // staged and before close().
   HogDbStatus<void> stage_contract_refcounts();
 
   // Finalize the ChangeSet and return the hash delta.
@@ -79,6 +75,8 @@ public:
   LtHash16 close();
 
 private:
+  bool has_unstaged_contract_refcounts() const;
+
   HogDbDAO *dao_;
   bool compute_hash_;
   PerThread<ByteArena> alloc_;
@@ -87,13 +85,10 @@ private:
 
   using RefcountDeltas =
       std::unordered_map<SHA256Hash, int64_t, SipHash24Hasher>;
-  // Deltas not yet staged; stage_contract_refcounts() empties them. Only
-  // deploys add to it, which are rare, so one lock is enough. On the heap
-  // because ChangeSet is moved and a mutex cannot be.
+  // Unstaged deltas. Deploys are rare, so one lock is enough; on the heap so
+  // ChangeSet stays movable.
   std::unique_ptr<x23::MVar<RefcountDeltas>> refcount_deltas_ =
       std::make_unique<x23::MVar<RefcountDeltas>>();
-
-  bool has_unstaged_contract_refcounts();
 };
 
 } // namespace hogd

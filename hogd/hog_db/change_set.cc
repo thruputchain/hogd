@@ -103,9 +103,7 @@ ChangeSet::stage_contract_refcounts()
       return base.error();
     }
     const int128_t count = int128_t{*base} + delta;
-    // A count below zero means a release without a matching reference, and
-    // one above UINT64_MAX cannot happen (it counts addresses). Either is a
-    // bug in hog_db, not something a transaction can cause.
+    // Out of range is a hog_db bug; no transaction can cause it.
     if (count < 0 || count > int128_t{std::numeric_limits<uint64_t>::max()}) {
       error("contract refcount out of range: hash {} count {} delta {}",
             encode_hex(std::as_bytes(std::span(hash))), *base, delta);
@@ -125,7 +123,7 @@ ChangeSet::stage_contract_refcounts()
 }
 
 bool
-ChangeSet::has_unstaged_contract_refcounts()
+ChangeSet::has_unstaged_contract_refcounts() const
 {
   return !refcount_deltas_->with(
       [](const RefcountDeltas &deltas) { return deltas.empty(); });
