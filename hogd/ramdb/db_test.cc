@@ -1791,8 +1791,9 @@ TEST_F(DatabaseTest, RecoveryExpandsMapAfterLastCommit)
     const std::string key = std::format("key-{:04}", i);
     ASSERT_TRUE(db_->put(std::as_bytes(std::span(key)), 0,
                          std::as_bytes(std::span(key))));
-    if (i >= 2)
+    if (i >= 2) {
       ASSERT_TRUE(static_cast<bool>(db_->sync()));
+    }
   }
   db_.reset();
 
