@@ -19,6 +19,7 @@
 #include "hogd/hog_db/item_lock/balance_lock.h"
 #include "hogd/hog_db/item_lock/bytestring_lock.h"
 #include "hogd/hog_db/item_lock/concepts.h"
+#include "hogd/hog_db/item_lock/contract_refcount_lock.h"
 #include "hogd/hog_db/item_lock/deletion_lock.h"
 #include "hogd/hog_db/item_lock/exclusive_lock.h"
 #include "hogd/hog_db/item_lock/new_contract_lock.h"
@@ -94,6 +95,11 @@ public:
 
   HogDbStatus<void> stage_committed_changes(const LockContext &ctx,
                                             ChangeSet &changes) const;
+
+  // The contract refcount this lock holds, set up from the parent count on
+  // first use. Only for locks at contract refcount keys, which no transaction
+  // locks: deployments reach them through BlockTX::commit_change.
+  ContractRefcountLock &contract_refcount(const LockContext &ctx);
 
   // A view of the concurrently-inserted entry at [index], or nullopt if this
   // lock is unfinalized, holds no RCQ, or was committed permanently exclusive
@@ -189,7 +195,7 @@ private:
   std::variant<std::monostate, ExclusiveLock, BytestringLock, NNInt128Lock,
                BalanceLock, DeletionLock, NewContractLock, NewDeploymentLock,
                PointerLock<AuthLock>, PointerLock<ReplayCacheLock>,
-               PointerLock<RetrocausalQueueLock>>
+               PointerLock<RetrocausalQueueLock>, ContractRefcountLock>
       lock_contents_ = std::monostate{};
   // Returns true if the snapshot type has auxiliary keys that need cleanup
   // when the committed type differs. Currently only RCQ qualifies (it has

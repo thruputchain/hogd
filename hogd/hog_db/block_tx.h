@@ -19,6 +19,7 @@
 #include "hogd/hog_db/item_change.h"
 #include "hogd/hog_db/item_lock.h"
 #include "hogd/hog_db/item_lock/concepts.h"
+#include "hogd/hog_db/item_lock/contract_refcount_lock.h"
 #include "hogd/hog_db/status.h"
 #include "hogd/storage_cost/storage_cost_model.h"
 #include "types.hh"
@@ -120,6 +121,13 @@ public:
 private:
   HogDbStatus<std::pair<int128_t, ItemLockCacheData>>
   get_snapshot_cost_and_cache_data(const ItemKey &key);
+
+  // The refcounts that deploying [hash] at [addr] moves, from the parent
+  // state's row there.
+  DeploymentRefcounts deployment_refcounts(const Address &addr,
+                                           const SHA256Hash &hash);
+  // The block's refcount for contract code [hash], set up on first use.
+  ContractRefcountLock &contract_refcount_lock(const SHA256Hash &hash);
 
   HogDbStatus<void> check_stale() const
   {
