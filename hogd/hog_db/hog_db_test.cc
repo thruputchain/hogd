@@ -5188,10 +5188,10 @@ TEST_F(HogDbTest, DbHashDeltaExclusiveDeploymentMatchesFullStateHash)
 }
 
 // A code hash's refcount row counts the addresses whose metadata row names it.
-// Each address's first deployment commit in a block works out its moves from
-// the parent row and adds them to the hashes' ContractRefcountLocks, which
-// stage with the block's other locks. The tests below check the count and that
-// the incremental db_hash still matches a full recomputation.
+// Each address's first deployment commit in a block adds one to its hash's
+// ContractRefcountLock, which stages with the block's other locks. The tests
+// below check the count and that the incremental db_hash still matches a full
+// recomputation.
 
 TEST_F(HogDbTest, ContractRefcountCountsEachDeployedAddress)
 {
@@ -5334,64 +5334,12 @@ TEST_F(HogDbTest, ContractRefcountIgnoresAbortedDeployment)
   EXPECT_EQ(*incremental_hash, db_.compute_full_db_hash());
 }
 
-// The executor never redeploys an address, but hog_db stages whatever the
-// lock holds, so the count follows the row relative to the parent state.
-TEST_F(HogDbTest, ContractRefcountUnchangedWhenParentHasSameDeployment)
-{
-  auto hash = make_test_deployed_hash("refcount parent same", 32);
-  Address addr = make_address(kAddress + 411);
-  ASSERT_TRUE(db_.write_address_balance(addr, 10'000'000));
-  ASSERT_TRUE(db_.write_address_metadata(addr, hash));
-  ASSERT_TRUE(db_.write_contract_refcount(hash.hash, 1));
-
-  commit_block_expect_db_hash_matches_full(1, [&](InvokeTX &invoke_tx) {
-    ASSERT_TRUE(invoke_tx.request_deploy_contract(
-        addr, hash, std::to_underlying(StorageDeltaFlags::None)));
-  });
-  EXPECT_EQ(contract_refcount(hash.hash), 1U);
-}
-
-// The executor never deploys over an occupied address, but hog_db accepts it,
-// so the reference follows the row: the old hash loses one and its row goes
-// at zero.
-TEST_F(HogDbTest, ContractRefcountFollowsOverwrittenDeployment)
-{
-  auto old_hash = make_test_deployed_hash("refcount overwritten", 32);
-  auto new_hash = make_test_deployed_hash("refcount overwriting", 32);
-  Address addr = make_address(kAddress + 412);
-  Address other = make_address(kAddress + 413);
-  ASSERT_TRUE(db_.write_address_balance(addr, 10'000'000));
-  ASSERT_TRUE(db_.write_address_balance(other, 10'000'000));
-  ASSERT_TRUE(db_.write_address_metadata(addr, old_hash));
-  ASSERT_TRUE(db_.write_contract_refcount(old_hash.hash, 1));
-
-  commit_block_expect_db_hash_matches_full(1, [&](InvokeTX &invoke_tx) {
-    ASSERT_TRUE(invoke_tx.request_deploy_contract(
-        addr, new_hash, std::to_underlying(StorageDeltaFlags::None)));
-  });
-  EXPECT_EQ(contract_refcount(new_hash.hash), 1U);
-  EXPECT_EQ(contract_refcount(old_hash.hash), 0U);
-  auto old_key = make_contract_refcount_key(old_hash.hash);
-  EXPECT_FALSE(db_.get_ramdb().get(std::as_bytes(std::span(old_key))));
-
-  // In one block, the old hash gains a reference at another address while it
-  // loses this one back: the two moves net out on its single row.
-  commit_block_expect_db_hash_matches_full(2, [&](InvokeTX &invoke_tx) {
-    ASSERT_TRUE(invoke_tx.request_deploy_contract(
-        addr, old_hash, std::to_underlying(StorageDeltaFlags::None)));
-    ASSERT_TRUE(invoke_tx.request_deploy_contract(
-        other, new_hash, std::to_underlying(StorageDeltaFlags::None)));
-  });
-  EXPECT_EQ(contract_refcount(old_hash.hash), 1U);
-  EXPECT_EQ(contract_refcount(new_hash.hash), 1U);
-}
-
-// Applying a deployment's moves sets up its hash's refcount lock, which can
-// allocate: in production the commit can run on a thread that has not yet
-// touched the block's lock map. A transaction's balance keys commit before its
-// other keys, so a failed allocation must come back as kInternal, which
-// InvokeTX::commit turns into a poisoned block, and never throw out of the
-// commit with the transaction half applied.
+// A deployment's commit sets up its hash's refcount lock, which can allocate:
+// in production the commit can run on a thread that has not yet touched the
+// block's lock map. A transaction's balance keys commit before its other keys,
+// so a failed allocation must come back as kInternal, which InvokeTX::commit
+// turns into a poisoned block, and never throw out of the commit with the
+// transaction half applied.
 TEST_F(HogDbTest, ContractRefcountSetupAllocationFailureIsInternal)
 {
 #if HOGD_SANITIZER_OWNS_OPERATOR_NEW

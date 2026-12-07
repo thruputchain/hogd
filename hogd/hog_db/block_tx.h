@@ -122,20 +122,13 @@ private:
   HogDbStatus<std::pair<int128_t, ItemLockCacheData>>
   get_snapshot_cost_and_cache_data(const ItemKey &key);
 
-  // The refcounts that deploying [hash] at [addr] moves, from the parent
-  // state's row there.
-  HogDbStatus<ContractRefcountMoves>
-  contract_refcount_moves(const Address &addr, const SHA256Hash &hash);
-  // Adds a deployment's moves to the block's refcounts. This is the half of
-  // refcounting that belongs to the shard holding the code; a validator with
-  // one shard runs both halves here. noexcept, failing with kInternal: it runs
-  // inside InvokeTX::commit after the transaction's balance keys have
-  // committed, so a throw would leave the transaction half applied in a block
-  // that is still in use. A returned error poisons the block instead.
-  HogDbStatus<void>
-  apply_contract_refcount_moves(const ContractRefcountMoves &moves) noexcept;
   // The block's refcount for contract code [hash], set up on first use.
-  ContractRefcountLock &contract_refcount_lock(const SHA256Hash &hash);
+  // noexcept, failing with kInternal: it runs inside InvokeTX::commit after the
+  // transaction's balance keys have committed, so a throw would leave the
+  // transaction half applied in a block that is still in use. A returned error
+  // poisons the block instead.
+  HogDbStatus<ContractRefcountLock *>
+  contract_refcount_lock(const SHA256Hash &hash) noexcept;
 
   HogDbStatus<void> check_stale() const
   {
