@@ -6,10 +6,10 @@
 #include <expected>
 #include <functional>
 #include <iterator>
-#include <map>
 #include <mutex>
 #include <optional>
 #include <ranges>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -375,28 +375,6 @@ RetrocausalQueueLock::commit_change(bool /*did_finalize*/,
                                     int128_t snapshot_cost, change_type &change,
                                     const LockContext &ctx)
 {
-  // Per-TX demand: observations plus current-block consumes.  A destructive
-  // consume uses up one inserted entry, so the same insert cannot also cover
-  // an observation within the same TX.  Adding both into one map and taking
-  // the max across TXs lets has_unmatched_entries() reject doctored proposals
-  // where a single insert is reused for both a consume and a later peek.
-  //
-  // Keys point into change.delta_, which outlives this map: the map is folded
-  // into entry_tracking_ below before any part of the delta is moved out.
-  auto entry_ptr_less = [](const QueueEntry *a, const QueueEntry *b) {
-    return *a < *b;
-  };
-  std::map<const QueueEntry *, uint32_t, decltype(entry_ptr_less)>
-      per_tx_demand(entry_ptr_less);
-  for (auto const &entry : change.delta_.observed_concurrent_entries) {
-    ++per_tx_demand[&entry];
-  }
-  if (change.delta_.consume) {
-    for (auto const &entry : change.delta_.consume->current_block_consumed) {
-      ++per_tx_demand[&entry];
-    }
-  }
-
   std::unique_lock<std::mutex> lock(mtx_);
 
   auto r = get_meta(nullptr);
@@ -453,14 +431,29 @@ RetrocausalQueueLock::commit_change(bool /*did_finalize*/,
   for (auto const &entry : delta.insert.added_entries) {
     ++entry_tracking_[entry].insert_count;
   }
+
+  // Per-TX demand: observations plus current-block consumes.  A destructive
+  // consume uses up one inserted entry, so the same insert cannot also cover
+  // an observation within the same TX.  Adding both into one map and taking
+  // the max across TXs lets has_unmatched_entries() reject doctored proposals
+  // where a single insert is reused for both a consume and a later peek.
+  //
+  // Keyed by tracking record, which unordered_map keeps at a stable address,
+  // so each entry is hashed once.  An ordered map keyed by entry value made
+  // the cost depend on how long a prefix entries share (#5013).
+  std::unordered_map<EntryTracking *, uint32_t> per_tx_demand;
+  for (auto const &entry : delta.observed_concurrent_entries) {
+    ++per_tx_demand[&entry_tracking_[entry]];
+  }
   if (has_consume) {
     for (auto const &entry : delta.consume->current_block_consumed) {
-      ++entry_tracking_[entry].consume_count;
+      auto &t = entry_tracking_[entry];
+      ++t.consume_count;
+      ++per_tx_demand[&t];
     }
   }
-  for (auto const &[entry, count] : per_tx_demand) {
-    auto &t = entry_tracking_[*entry];
-    t.observe_count = std::max(t.observe_count, count);
+  for (auto const &[t, count] : per_tx_demand) {
+    t->observe_count = std::max(t->observe_count, count);
   }
 
   // Move inserts into lock-owned state.

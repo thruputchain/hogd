@@ -5784,6 +5784,58 @@ TEST_F(HogDbTest, ObservationOnlyRCQCommitRefundsSnapshotOnce)
                           cost_model_.get_retrocausal_queue_cost(1));
 }
 
+// #5013: per-TX observation demand is counted per entry value, also for
+// maximum-length entries that differ only in their last byte.
+TEST_F(HogDbTest, RCQObservationDemandIsCountedPerEntry)
+{
+  constexpr auto kNoFlags = std::to_underlying(StorageDeltaFlags::None);
+  Address owner = make_address(kAddress + 401);
+  setup_contract_address(owner);
+  ItemKey key = make_item_key(owner, 1);
+  QueueEntry a;
+  for (size_t i = 0; i < kQueueEntryMaxLen; ++i) {
+    a.push_back(0x5a);
+  }
+  QueueEntry b = a;
+  b[kQueueEntryMaxLen - 1] = 0x5b;
+
+  for (bool observe_a_twice : {false, true}) {
+    PerThreadARC<BlockTX> block(
+        db_, cost_model_, background_commit_worker_, 1,
+        BlockExecutionMode::kBlockExecutionModeValidation,
+        static_cast<uint32_t>(kMaxSavepointDepth));
+    for (bool observe : {false, true}) {
+      ASSERT_TRUE(block.try_acquire_reference());
+      InvokeTX tx(block);
+      RetrocausalQueueDelta delta;
+      if (observe) {
+        delta.observed_concurrent_entries.push_back(a);
+        delta.observed_concurrent_entries.push_back(b);
+        if (observe_a_twice) {
+          delta.observed_concurrent_entries.push_back(a);
+        }
+      }
+      else {
+        delta.insert.added_entries.push_back(a);
+        delta.insert.added_entries.push_back(b);
+      }
+      ASSERT_TRUE(
+          tx.request_retrocausal_queue(key, std::move(delta), kNoFlags));
+      ASSERT_TRUE(tx.sync_balance_locks());
+      ASSERT_TRUE(tx.commit());
+    }
+
+    auto hash = block.get().close(StorageLongHash{});
+    if (observe_a_twice) {
+      ASSERT_FALSE(hash.has_value());
+      EXPECT_EQ(hash.error().code(), HogDbCode::kInvalidExecutorBehavior);
+    }
+    else {
+      EXPECT_TRUE(hash.has_value());
+    }
+  }
+}
+
 } // namespace hogd
 
 int
