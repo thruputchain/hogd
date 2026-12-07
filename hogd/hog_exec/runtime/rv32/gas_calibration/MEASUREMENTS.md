@@ -225,6 +225,39 @@ crossing (see "Shared syscall base") predates these rows, so they are not gated
 until the file is regenerated from a run that measures them: their old ratios
 would fail against the new crossing without either syscall getting dearer.
 
+## Warm Invoke calldata
+
+On 2026-12-02 the reference EPYC cluster (AMD EPYC 9554, GCC 16.2.1,
+Linux x86-64) ran the syscall benchmark and the opcode calibration sequentially
+from Release build `4797e3f41`, on CPU 0 with ASLR disabled. The benchmark
+interleaved nine repetitions of each size with a 0.5 s minimum. Each call used
+a 68 KiB synthetic caller buffer and the same deployed 64 KiB RV32 child. The
+child read its calldata length and returned that length in four bytes. Timings
+include the warm nested call and its return.
+
+| Calldata | Median thread CPU ns/call | Min–max | Parent gas/call | Extra time vs. empty, in calibrated gas units |
+|---:|---:|---:|---:|---:|
+| 0 B | 1858.1 | 1856.7–1859.5 | 191 | 0 |
+| 32 B | 1873.6 | 1872.5–1876.1 | 191 | 11.3 |
+| 32 KiB | 2549.6 | 2545.6–2553.4 | 191 | 503.8 |
+| 64 KiB | 3087.8 | 3082.2–3100.5 | 191 | 895.8 |
+
+The gas unit was 1.372612 ns, the median across 98 usable saturated single-opcode
+cells (`rv32_gas_units.baseline_ns`). Both runs recorded engine fingerprint
+`df7566033138ebd2` and source digest `f928f86d22675ecd`. The 64 KiB increment
+was 1.230 µs, equivalent to about 7 gas per 512 bytes averaged from empty.
+The corresponding average to 32 KiB was 7.87. A pricing decision should account
+for the short-input cost and variation across lengths and hosts.
+
+To repeat with the same Release build directory:
+
+```sh
+scripts/rv32_syscall_bench.sh "$B" --out invoke.json -- \
+  --benchmark_filter='^invoke/Calldata/' --benchmark_enable_random_interleaving=true \
+  --benchmark_report_aggregates_only=false
+scripts/rv32_gas_calibrate.sh "$B" --out opcodes.json -- --no-syscalls
+```
+
 ## Public-key registration
 
 ChangePublicKeyRegistration with an ML-DSA-65 key costs 90 gas on top of the

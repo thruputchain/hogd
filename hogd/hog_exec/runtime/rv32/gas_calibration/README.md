@@ -126,6 +126,7 @@ and gas are checked before reporting a timing.
 | `entry/` | Direct `syscall_entry` call, argument checks, coroutine, and handler |
 | `vm/` | Guest argument setup, ECALL, entry path, and resume |
 | `buffers/` | Hash-stream creation across table occupancies, without syscall entry |
+| `invoke/Calldata/<bytes>` | Warm nested Invoke through syscall entry, including child execution and return |
 | `frame/` | Frame setup/teardown, first touches, parent walks, and child commit/discard |
 | `cold/` | Snapshot-cache misses through the local socket to the fixture's database server |
 
