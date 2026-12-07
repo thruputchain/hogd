@@ -1274,6 +1274,13 @@ private:
     if (view.deployment[a]) {
       return;
     }
+    // Like the executor, which refuses with ContractAlreadyDeployed, deploy
+    // only where the parent state holds no deployment.
+    auto parent = chain_.dao().read_address_metadata(address(a));
+    if (parent) {
+      return;
+    }
+    CHECK(parent.error() == HogDbCode::kNotFound);
     view.deployment[a] =
         std::pair{rng_.pick<size_t>({15, 15, 30}), rng_.pick<uint8_t>({1, 2})};
     touched.insert(Slot{.kind = Slot::Kind::kDeployment, .address = a});
