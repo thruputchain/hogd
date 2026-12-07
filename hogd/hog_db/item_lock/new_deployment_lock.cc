@@ -10,7 +10,6 @@
 #include "hogd/hog_db/hog_types.h"
 #include "hogd/hog_db/item_change.h"
 #include "hogd/hog_db/item_lock/concepts.h"
-#include "hogd/hog_db/item_lock/contract_refcount_lock.h"
 #include "hogd/hog_db/status.h"
 #include "hogd/storage_cost/storage_cost_model.h"
 #include "x23/serialize.h"
@@ -42,12 +41,10 @@ NewDeploymentLock::commit_change(bool did_finalize, int128_t snapshot_cost,
     return 0;
   }
 
-  // The address's first commit in the block references the code, so the count
-  // moves once however many transactions deploy here. The executor never
-  // deploys over an occupied address, so no older reference goes away.
-  if (ctx.contract_refcount != nullptr) {
-    ctx.contract_refcount->add(1);
-  }
+  // The address's first commit in the block references the code, so it is
+  // counted once however many transactions deploy here.
+  CHECK_PTR(ctx.refcount_bumps);
+  ctx.refcount_bumps->push_back(deployed_contract_hash_.hash);
   return ctx.cost_model->get_deployment_cost(deployed_contract_hash_) -
          snapshot_cost;
 }
