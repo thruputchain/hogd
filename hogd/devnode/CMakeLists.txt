@@ -64,6 +64,7 @@ target_compile_definitions(
   hog_devnode_test
   PRIVATE
   HOG_DEVNODE_BINARY="$<TARGET_FILE:hog-devnode>"
+  HOGD_PROGRAM_DIGESTS_JSON="${HOGD_PROGRAM_DIGESTS_JSON}"
 )
 target_include_directories(
   hog_devnode_test

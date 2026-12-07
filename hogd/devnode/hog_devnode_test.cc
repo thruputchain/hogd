@@ -87,7 +87,6 @@
 #include "hogd/hog_exec/runtime/rv32/test_program_builder.h"
 #include "hogd/hog_mempool/shared.h"
 #include "hogd/init.h"
-#include "hogd/program_digests.h"
 #include "hogd/ramdb/db.h"
 #include "hogd/ramdb/db_status.h"
 #include "hogd/version.h"
@@ -2508,18 +2507,36 @@ TEST(HogDevnode, GatewayProgramsAnswerIntroShapes)
   HogDevnodeProcess process = HogDevnodeProcess::start();
   Readiness readiness = process.wait_for_readiness();
 
-  const auto served_shapes = [](std::uint32_t program, std::uint32_t version,
-                                std::uint32_t last_procedure) {
+  const auto manifest = json::parse(read_file(HOGD_PROGRAM_DIGESTS_JSON));
+  ASSERT_TRUE(manifest.has_value()) << manifest.error().message;
+  const auto *procedures = manifest->find("procedures");
+  ASSERT_NE(procedures, nullptr);
+  const auto entries = procedures->as_array();
+  const auto served_shapes = [&](std::uint32_t program, std::uint32_t version,
+                                 std::uint32_t last_procedure) {
     ProcedureShapeList shapes;
     for (std::uint32_t procedure = 0; procedure <= last_procedure;
          ++procedure) {
-      const ProcedureDigest *digest =
-          find_procedure_digest(program, version, procedure);
-      EXPECT_NE(digest, nullptr) << program << "/" << procedure;
-      if (digest != nullptr) {
-        shapes.push_back(
-            ProcedureShape{.procedure = procedure, .digest = digest->digest});
-      }
+      const auto entry = std::ranges::find_if(entries, [&](const auto &row) {
+        return require_integer_field(row, "program",
+                                     HOGD_PROGRAM_DIGESTS_JSON) == program &&
+               require_integer_field(row, "version",
+                                     HOGD_PROGRAM_DIGESTS_JSON) == version &&
+               require_integer_field(row, "procedure",
+                                     HOGD_PROGRAM_DIGESTS_JSON) == procedure;
+      });
+      if (entry == entries.end())
+        throw std::runtime_error(std::format("Missing digest for {}/{}/{}",
+                                             program, version, procedure));
+      const auto bytes = decode_hex(
+          require_string_field(*entry, "digest", HOGD_PROGRAM_DIGESTS_JSON));
+      ProcedureShape shape{.procedure = procedure, .digest = {}};
+      if (bytes.size() != shape.digest.size())
+        throw std::runtime_error("Invalid procedure digest size");
+      std::ranges::transform(bytes, shape.digest.begin(), [](std::byte byte) {
+        return std::to_integer<std::uint8_t>(byte);
+      });
+      shapes.push_back(shape);
     }
     return shapes;
   };

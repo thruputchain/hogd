@@ -32,6 +32,7 @@
 #include "rpc_types.hh"
 #include "sched_db.hh"
 #include "sched_exec.hh"
+#include "shape_intro.hh"
 #include "syscall_error.hh"
 #include "transaction.hh"
 #include "types.hh"

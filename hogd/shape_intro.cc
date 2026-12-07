@@ -5,6 +5,7 @@
 
 #include "hogd/program_digests.h"
 #include "shape_intro.hh"
+#include "x23/x23.h"
 
 namespace hogd {
 

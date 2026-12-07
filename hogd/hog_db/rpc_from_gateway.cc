@@ -11,6 +11,7 @@
 #include "db_gateway.hh"
 #include "network.hh"
 #include "rpc_types.hh"
+#include "shape_intro.hh"
 #include "storage_item.hh"
 #include "types.hh"
 
