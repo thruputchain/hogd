@@ -1,0 +1,32 @@
+// Auto-generated from protocol/program-digests.json by
+// cmake/write_program_digests_cc.cmake - do not edit.
+
+#include "hogd/program_digests.h"
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+
+namespace hogd {
+
+namespace {
+
+constexpr std::array<ProcedureDigest, @PROGRAM_DIGEST_COUNT@> kProcedureDigests{{
+@PROGRAM_DIGEST_ENTRIES@}};
+
+} // namespace
+
+const ProcedureDigest *
+find_procedure_digest(std::uint32_t program, std::uint32_t version,
+                      std::uint32_t procedure)
+{
+  for (const ProcedureDigest &entry : kProcedureDigests) {
+    if (entry.program == program && entry.version == version &&
+        entry.procedure == procedure) {
+      return &entry;
+    }
+  }
+  return nullptr;
+}
+
+} // namespace hogd

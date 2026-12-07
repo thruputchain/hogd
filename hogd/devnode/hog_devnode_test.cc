@@ -100,6 +100,7 @@
 #include "rpc_types.hh"
 #include "sched_coord.hh"
 #include "sched_gateway.hh"
+#include "shape_intro.hh"
 #include "transaction.hh"
 #include "types.hh"
 #include "view.hh"
@@ -2493,6 +2494,108 @@ TEST(HogDevnode, GatewayEndpointAnswersIntroAndGetItems)
     ASSERT_EQ(result.payload().items.size(), 2U);
     EXPECT_EQ(result.payload().items[0].error(), RPCError::kRPCNone);
     EXPECT_EQ(result.payload().items[1].error(), RPCError::kRPCNotFound);
+  }
+
+  expect_clean_exit(process);
+}
+
+// Each gateway program answers *_intro_shapes over the wire with the digests
+// hogd was built from: accepted when the client sends those digests, and a
+// named mismatch for a procedure hogd does not serve.
+TEST(HogDevnode, GatewayProgramsAnswerIntroShapes)
+{
+  HogDevnodeProcess process = HogDevnodeProcess::start();
+  Readiness readiness = process.wait_for_readiness();
+
+  const auto manifest = json::parse(read_file(HOGD_PROGRAM_DIGESTS_JSON));
+  ASSERT_TRUE(manifest.has_value()) << manifest.error().message;
+  const auto *procedures = manifest->find("procedures");
+  ASSERT_NE(procedures, nullptr);
+  const auto entries = procedures->as_array();
+  const auto served_shapes = [&](std::uint32_t program, std::uint32_t version,
+                                 std::uint32_t last_procedure) {
+    ProcedureShapeList shapes;
+    for (std::uint32_t procedure = 0; procedure <= last_procedure;
+         ++procedure) {
+      const auto entry = std::ranges::find_if(entries, [&](const auto &row) {
+        return require_integer_field(row, "program",
+                                     HOGD_PROGRAM_DIGESTS_JSON) == program &&
+               require_integer_field(row, "version",
+                                     HOGD_PROGRAM_DIGESTS_JSON) == version &&
+               require_integer_field(row, "procedure",
+                                     HOGD_PROGRAM_DIGESTS_JSON) == procedure;
+      });
+      if (entry == entries.end())
+        throw std::runtime_error(std::format("Missing digest for {}/{}/{}",
+                                             program, version, procedure));
+      const auto bytes = decode_hex(
+          require_string_field(*entry, "digest", HOGD_PROGRAM_DIGESTS_JSON));
+      ProcedureShape shape{.procedure = procedure, .digest = {}};
+      if (bytes.size() != shape.digest.size())
+        throw std::runtime_error("Invalid procedure digest size");
+      std::ranges::transform(bytes, shape.digest.begin(), [](std::byte byte) {
+        return std::to_integer<std::uint8_t>(byte);
+      });
+      shapes.push_back(shape);
+    }
+    return shapes;
+  };
+
+  {
+    auto client = create_client<SchedGateway1>(readiness.scheduler_gateway.host,
+                                               readiness.scheduler_gateway.port,
+                                               /*retry=*/true)()
+                      .value();
+    EXPECT_EQ(client
+                  .schedgateway_intro_shapes(
+                      served_shapes(SchedGateway1::program,
+                                    SchedGateway1::version, 6))()
+                  .outcome(),
+              ShapeIntroOutcome::SHAPE_INTRO_ACCEPTED);
+
+    ProcedureShapeList unknown;
+    unknown.push_back(ProcedureShape{.procedure = 99, .digest = {}});
+    ShapeIntroResult result = client.schedgateway_intro_shapes(unknown)();
+    ASSERT_EQ(result.outcome(), ShapeIntroOutcome::SHAPE_INTRO_MISMATCHED);
+    ASSERT_EQ(result.mismatches().size(), 1U);
+    EXPECT_EQ(result.mismatches()[0].procedure, 99U);
+    EXPECT_FALSE(result.mismatches()[0].server_digest);
+  }
+  {
+    auto client = create_client<DbGateway1>(readiness.db_gateway.host,
+                                            readiness.db_gateway.port,
+                                            /*retry=*/true)()
+                      .value();
+    EXPECT_EQ(client
+                  .dbgateway_intro_shapes(served_shapes(DbGateway1::program,
+                                                        DbGateway1::version,
+                                                        4))()
+                  .outcome(),
+              ShapeIntroOutcome::SHAPE_INTRO_ACCEPTED);
+  }
+  {
+    auto client = create_client<ViewGateway1>(readiness.view_gateway.host,
+                                              readiness.view_gateway.port,
+                                              /*retry=*/true)()
+                      .value();
+    EXPECT_EQ(client
+                  .viewgateway_intro_shapes(served_shapes(ViewGateway1::program,
+                                                          ViewGateway1::version,
+                                                          3))()
+                  .outcome(),
+              ShapeIntroOutcome::SHAPE_INTRO_ACCEPTED);
+  }
+  {
+    auto client = create_client<IndexerBlockExplorer1>(readiness.indexer.host,
+                                                       readiness.indexer.port,
+                                                       /*retry=*/true)()
+                      .value();
+    EXPECT_EQ(client
+                  .indexer_block_explorer_intro_shapes(
+                      served_shapes(IndexerBlockExplorer1::program,
+                                    IndexerBlockExplorer1::version, 7))()
+                  .outcome(),
+              ShapeIntroOutcome::SHAPE_INTRO_ACCEPTED);
   }
 
   expect_clean_exit(process);

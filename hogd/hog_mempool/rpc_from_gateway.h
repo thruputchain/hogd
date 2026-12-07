@@ -13,12 +13,14 @@
 #include "hogd/base/xdr_util.h"
 #include "hogd/hog_mempool/rpc_from_coord.h"
 #include "hogd/hog_mempool/scheduler.h"
+#include "hogd/shape_intro.h"
 #include "hogd/version.h"
 #include "network.hh"
 #include "parallel.hh"
 #include "rpc_types.hh"
 #include "sched_coord.hh"
 #include "sched_gateway.hh"
+#include "shape_intro.hh"
 #include "transaction.hh"
 #include "types.hh"
 #include "x23/async.h"
@@ -48,6 +50,13 @@ public:
       co_return SchedGatewayIntroOutcome::SchedGatewayIntroMismatchedProtocol;
     }
     co_return SchedGatewayIntroOutcome::SchedGatewayIntroSuccess;
+  }
+
+  static x23::Async<ShapeIntroResult>
+  schedgateway_intro_shapes(ProcedureShapeList shapes)
+  {
+    co_return check_procedure_shapes(SchedGateway1::program,
+                                     SchedGateway1::version, shapes);
   }
 
   x23::Async<SchedGatewaySubmitOutcomeBatch>

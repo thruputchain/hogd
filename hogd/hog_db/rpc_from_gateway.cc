@@ -11,6 +11,7 @@
 #include "db_gateway.hh"
 #include "network.hh"
 #include "rpc_types.hh"
+#include "shape_intro.hh"
 #include "storage_item.hh"
 #include "types.hh"
 
@@ -25,6 +26,7 @@
 #include "hogd/hog_db/status.h"
 #include "hogd/hog_db/storage_item_reply.h"
 #include "hogd/ramdb/db_status.h"
+#include "hogd/shape_intro.h"
 #include "hogd/version.h"
 #include "x23/async.h"
 #include "x23/serialize.h"
@@ -166,6 +168,13 @@ HogDbGatewayRpc::dbgateway_intro(ProtocolCommit const &protocol)
     return DbGatewayIntroOutcome::DbGatewayIntroMismatchedProtocol;
   }
   return DbGatewayIntroOutcome::DbGatewayIntroSuccess;
+}
+
+ShapeIntroResult
+HogDbGatewayRpc::dbgateway_intro_shapes(ProcedureShapeList const &shapes)
+{
+  return check_procedure_shapes(DbGateway1::program, DbGateway1::version,
+                                shapes);
 }
 
 x23::Async<DbGatewayConfigResult>

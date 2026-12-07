@@ -8,9 +8,11 @@
 #include "hogd/hog_indexer/db.h"
 #include "hogd/hog_indexer/recent_tx_failure_cache.h"
 #include "hogd/hog_indexer/status.h"
+#include "hogd/shape_intro.h"
 #include "hogd/version.h"
 #include "indexer.hh"
 #include "network.hh"
+#include "shape_intro.hh"
 #include "transaction.hh"
 #include "x23/async.h"
 
@@ -31,6 +33,13 @@ public:
       co_return IndexerBlockExplorerIntroOutcome::IntroMismatchedProtocol;
     }
     co_return IndexerBlockExplorerIntroOutcome::IntroSuccess;
+  }
+
+  static x23::Async<ShapeIntroResult>
+  indexer_block_explorer_intro_shapes(ProcedureShapeList shapes)
+  {
+    co_return check_procedure_shapes(IndexerBlockExplorer1::program,
+                                     IndexerBlockExplorer1::version, shapes);
   }
 
   x23::Async<TxInfoResult> get_transaction_info(const TransactionHash &tx_hash)
