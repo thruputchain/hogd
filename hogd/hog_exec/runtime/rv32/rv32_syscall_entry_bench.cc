@@ -73,6 +73,10 @@ constexpr uint32_t kOutputAddressA = 0x0400;
 constexpr uint32_t kOutputAddressB = 0x0800;
 // Input buffer for the hashing syscalls, past both output pointers.
 constexpr uint32_t kInputAddress = 0x1000;
+// The registration row reuses one signer slot and a full ML-DSA key.
+constexpr uint32_t kRegistrationSchemeAddress = 0x0100;
+constexpr uint32_t kRegistrationWeightAddress = 0x0104;
+constexpr uint32_t kRegistrationKeyAddress = kInputAddress;
 // Place each signature and its public key/message below the hashing input.
 // Derive addresses from the swept lengths to prevent overlap.
 constexpr uint32_t kSignatureAddress = 0x0900;
@@ -846,6 +850,19 @@ verify_signature_mldsa65_call(size_t index)
   return call;
 }
 
+SyscallCall
+change_public_key_registration_mldsa65_call()
+{
+  SyscallCall call =
+      make_call("ChangePublicKeyRegistrationMlDsa65",
+                SyscallNo::kChangePublicKeyRegistration,
+                {1, kRegistrationSchemeAddress, kRegistrationKeyAddress,
+                 static_cast<uint32_t>(sizeof(MlDsa65PublicKey)),
+                 kRegistrationWeightAddress});
+  call.payload_bytes = sizeof(MlDsa65PublicKey);
+  return call;
+}
+
 // force_load distinguishes a snapshot-backed read from a frame-only read.
 // These match the SDK's get_values_force and get_values paths.
 SyscallCall
@@ -1002,6 +1019,14 @@ make_guest_memory()
   std::ranges::copy(mldsa_key.public_key(),
                     memory.begin() + kMlDsaPublicKeyAddress);
 
+  const int32_t registration_scheme =
+      std::to_underlying(CryptographicScheme::MlDsa65);
+  const uint32_t registration_weight = 3;
+  std::memcpy(memory.data() + kRegistrationSchemeAddress, &registration_scheme,
+              sizeof(registration_scheme));
+  std::memcpy(memory.data() + kRegistrationWeightAddress, &registration_weight,
+              sizeof(registration_weight));
+
   // The NNInt block: the warm keys, and SetAdd's two operands. The sweep rows
   // overwrite the key per call; the operands stay.
   write_item_key(memory, kNNIntGetKeyAddress, KeySpace::kWarm, 0);
@@ -1153,8 +1178,9 @@ bm_syscall_entry(benchmark::State &state, SyscallCall call)
 // The frame-payload copies, swept on length. GetCalldata runs in a child
 // frame pushed with that much calldata and discarded afterwards. For
 // GetReturnedBuffer a child returns that many bytes and commits, leaving its
-// output in the fixture's inner frame, where the row then reads it; the next
-// row's child replaces it.
+// output in the fixture's inner frame, where the row then reads it; a failed
+// child then clears it, so the inner frame holds no saved output between
+// rows or repetitions.
 void
 bm_frame_payload_copy(benchmark::State &state, SyscallCall call)
 {
@@ -1193,6 +1219,26 @@ bm_frame_payload_copy(benchmark::State &state, SyscallCall call)
     if (!popped.empty()) {
       state.SkipWithError(popped);
     }
+    return;
+  }
+  // Free the saved output now that the row has read it. Left in place, it is
+  // still alive when the next repetition allocates its replacement, so
+  // successive repetitions alternate between two heap blocks, each at its own
+  // offset from the guest buffer the copy writes into. At 16 KiB one offset
+  // copied ~40% slower than the other, and a 5/4 split of nine repetitions put
+  // the row's CV at 19%, past GUARD_MAX_CV, which drops its guard and fails
+  // the reference check. A failed child leaves a Fault output with no buffer,
+  // so every repetition then allocates against the same heap.
+  auto discard = fixture.push_frame(SyscallBenchFixture::copy_address());
+  if (!discard.has_value()) {
+    state.SkipWithError(
+        SyscallBenchFixture::frame_push_error("copy", discard.error()));
+    return;
+  }
+  const std::string popped =
+      fixture.pop_frame(std::move(discard).value(), false);
+  if (!popped.empty()) {
+    state.SkipWithError(popped);
   }
 }
 
@@ -1908,6 +1954,13 @@ register_benchmarks()
                                    .c_str(),
                                bm_syscall_vm,
                                verify_signature_mldsa65_call(kVerifyVmRow));
+
+  const SyscallCall registration =
+      change_public_key_registration_mldsa65_call();
+  benchmark::RegisterBenchmark("entry/ChangePublicKeyRegistrationMlDsa65",
+                               bm_syscall_entry, registration);
+  benchmark::RegisterBenchmark("vm/ChangePublicKeyRegistrationMlDsa65",
+                               bm_syscall_vm, registration);
 
   // NNInt, warm: the key's view is already in the active frame. The Get rows
   // read a view loaded from the snapshot; SetAdd overwrites a staged write.

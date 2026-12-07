@@ -1,7 +1,6 @@
 #include "hogd/genesis/genesis_configuration.h"
 #include "hogd/genesis/genesis_constants.h"
 
-#include <algorithm>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
@@ -31,6 +30,7 @@
 #include "hogd/storage_cost/storage_cost_model.h"
 #include "network_config.hh"
 #include "precompiles.hh"
+#include "storage_item.hh"
 #include "transaction.hh"
 #include "types.hh"
 #include "x23/vec.h"
@@ -166,6 +166,47 @@ GenesisConfigurationBuilder::try_make_genesis_ceremony_transactions(
   // stack space. A ceremony is one atomic height-1 block, but it may contain
   // several root transactions.
   constexpr static std::size_t kDistributionsPerTransaction = 16;
+  // The same limit in bytes, for initializers with large calldata: the stock
+  // distributor holds several copies of each initializer's calldata, and
+  // fails at about 10 KiB of it (five ML-DSA-65 public keys pass, six fail).
+  // A single initializer over the budget is an error here, not a height-1
+  // block that cannot execute.
+  constexpr static std::size_t kInitializerCalldataBytesPerTransaction = 4096;
+  // Full transactions of initializers up to 256 bytes split only by count, as
+  // they did before the byte budget, so those ceremonies do not change.
+  static_assert(kDistributionsPerTransaction * 256 <=
+                kInitializerCalldataBytesPerTransaction);
+
+  auto initializer_bytes = [](Entry const &entry) -> std::size_t {
+    auto const *deployment = std::get_if<Deployment>(&entry.target);
+    return deployment != nullptr ? deployment->calldata.size() : 0;
+  };
+  for (Entry const &entry : entries_) {
+    if (initializer_bytes(entry) > kInitializerCalldataBytesPerTransaction) {
+      return std::unexpected(GenesisCeremonyError::kInitializerTooLarge);
+    }
+  }
+
+  // [begin, end) of each ceremony transaction's entries. Every entry fits a
+  // transaction on its own, so each chunk takes at least one.
+  std::vector<std::pair<std::size_t, std::size_t>> chunks;
+  for (std::size_t begin = 0; begin < entries_.size();) {
+    std::size_t end = begin;
+    std::size_t calldata_bytes = 0;
+    while (end < entries_.size() &&
+           end - begin < kDistributionsPerTransaction &&
+           calldata_bytes + initializer_bytes(entries_[end]) <=
+               kInitializerCalldataBytesPerTransaction) {
+      calldata_bytes += initializer_bytes(entries_[end]);
+      ++end;
+    }
+    chunks.emplace_back(begin, end);
+    begin = end;
+  }
+  // No entries still make one (empty) ceremony transaction.
+  if (chunks.empty()) {
+    chunks.emplace_back(0, 0);
+  }
 
   // Every transaction executes independently against the height-0 snapshot,
   // so make each one self-funding. The minted funding is consumed by the rows
@@ -184,10 +225,7 @@ GenesisConfigurationBuilder::try_make_genesis_ceremony_transactions(
   // past INT128_MAX.
   auto remaining_supply =
       static_cast<uint128_t>(std::numeric_limits<int128_t>::max());
-  const std::size_t transaction_count =
-      std::max<std::size_t>(1, (entries_.size() + kDistributionsPerTransaction -
-                                1) /
-                                   kDistributionsPerTransaction);
+  const std::size_t transaction_count = chunks.size();
   for (std::size_t i = 0; i < transaction_count; ++i) {
     if (root_funding > remaining_supply) {
       return std::unexpected(GenesisCeremonyError::kSupplyExceeded);
@@ -212,10 +250,7 @@ GenesisConfigurationBuilder::try_make_genesis_ceremony_transactions(
   std::vector<SignedTransaction> transactions;
   transactions.reserve(transaction_count);
 
-  for (std::size_t begin = 0; begin < std::max<std::size_t>(1, entries_.size());
-       begin += kDistributionsPerTransaction) {
-    const std::size_t end =
-        std::min(entries_.size(), begin + kDistributionsPerTransaction);
+  for (auto const &[begin, end] : chunks) {
     x23::Vec<genesis_root::Distribution, UINT32_MAX> distributions;
     x23::Vec<genesis_root::AccountAllocation, UINT32_MAX> account_allocations;
     decltype(Transaction{}.contracts_to_deploy) contracts_to_deploy;
@@ -259,10 +294,15 @@ GenesisConfigurationBuilder::try_make_genesis_ceremony_transactions(
                 account_allocations,
                 make_contract_i128(static_cast<int128_t>(root_funding)),
                 make_contract_i128(static_cast<int128_t>(token_funding))),
+            // Every ceremony transaction invokes the root, and hog-db keeps
+            // at most kReplayCacheNoncesMaxLen nonces per address and expiry
+            // height, so each run of that many moves one height down.
             .uniquifier =
                 {
                     .block_expiry_height =
-                        std::numeric_limits<BlockHeight>::max(),
+                        std::numeric_limits<BlockHeight>::max() -
+                        static_cast<BlockHeight>(transactions.size() /
+                                                 kReplayCacheNoncesMaxLen),
                     .nonce = transactions.size(),
                 },
             .contracts_to_deploy = std::move(contracts_to_deploy),

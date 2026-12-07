@@ -81,7 +81,10 @@ constexpr static uint64_t kVerifySignatureBlockCost = 131;
 // 46802 against a measured 46802 and 46734, and 1024 bytes (9 blocks) billed
 // 48082 against 48071. The syscall base is now 60, which adds 10 to each. The
 // block term covers hashing the message into mu, which the syscall does not
-// bound; the lattice arithmetic is the rest.
+// bound; the lattice arithmetic is the rest. The run measured mldsa-native's
+// portable C code. Price from that code, the slowest verifier hogd ships, not
+// from the AVX2 code of an AVX2 build (scripts/rv32_*.sh build with
+// HOGD_MLDSA_NATIVE=OFF).
 constexpr static uint64_t kVerifySignatureMlDsa65BaseCost = 46592;
 constexpr static uint64_t kVerifySignatureMlDsa65BlockCost = 160;
 
@@ -149,27 +152,31 @@ constexpr static uint64_t kGenericBadSyscallCost = 10;
 constexpr uint64_t kRistretto255MsmBaseCost = 30'000;
 constexpr uint64_t kRistretto255MsmTermCost = 13'000;
 
-// U256Sqrt, experimental, priced from RV32 Gas Calibration run 44953108898 on
-// hog10 (gas unit 1.6234 ns). Through the VM its three rows took 139.5, 130.1
-// and 142.8 ns a call: 85, 80 and 87 gas once the ecall is taken off, of
-// which the syscall base was then 50. That leaves 37 for the dearest. Each row
-// repeats one value, which the branch predictor learns: with values that vary
-// the arithmetic alone took 14 to 23 ns longer on a development machine, up to
-// 15 gas at this unit. That is 52, and 60 leaves 8 over to be safe.
+// U256Sqrt, priced from RV32 Gas Calibration run 44953108898 on hog10 (gas unit
+// 1.6234 ns). Through the VM its three rows took 139.5, 130.1 and 142.8 ns a
+// call: 85, 80 and 87 gas once the ecall is taken off, of which the syscall
+// base was then 50. That leaves 37 for the dearest. Each row repeats one value,
+// which the branch predictor learns: with values that vary the arithmetic alone
+// took 14 to 23 ns longer on a development machine, up to 15 gas at this unit.
+// That is 52, and 60 leaves 8 over to be safe.
 constexpr uint64_t kU256SqrtCost = 60;
 
-// U256MulDivRem and U128MulDivRem, experimental, priced from RV32 Gas
-// Calibration run 45028088333 on hog10 (gas unit 1.6228 ns). Each has a row
-// for every divisor length, some on operands found by search that take the
-// division's rare paths for most digits. Through the VM the dearest took 236.7
-// and 178.9 ns a call: 145 and 110 gas once the ecall is taken off, of which
-// the syscall base was then 50. That leaves 95 and 60. Each row repeats one
-// set of operands. With operands that vary, the 256-bit arithmetic alone took
-// up to 6 ns longer on a development machine, 4 gas at this unit, and the
-// 128-bit no longer. That is 99 and 60, and 110 and 70 leave 11 and 10 over
-// to be safe.
+// U256MulDivRem and U128MulDivRem, priced from RV32 Gas Calibration run
+// 45028088333 on hog10 (gas unit 1.6228 ns). Each has a row for every divisor
+// length, some on operands found by search that take the division's rare paths
+// for most digits. Through the VM the dearest took 236.7 and 178.9 ns a call:
+// 145 and 110 gas once the ecall is taken off, of which the syscall base was
+// then 50. That leaves 95 and 60. Each row repeats one set of operands. With
+// operands that vary, the 256-bit arithmetic alone took up to 6 ns longer on a
+// development machine, 4 gas at this unit, and the 128-bit no longer. That is
+// 99 and 60, and 110 and 70 leave 11 and 10 over to be safe.
 constexpr uint64_t kU256MulDivRemCost = 110;
 constexpr uint64_t kU128MulDivRemCost = 70;
+
+// ChangePublicKeyRegistration's ML-DSA-65 key copy and boxing, priced from
+// RV32 Gas Calibration run 46907514725 on hog10 (gas unit 1.3587 ns): 80 over
+// the syscall base, 88 with a 5% margin. See MEASUREMENTS.md.
+constexpr uint64_t kChangePublicKeyRegistrationMlDsa65Cost = 90;
 
 // Block geometry, fixed by the hash functions rather than chosen, so
 // static_asserted rather than hashed into the schedule. Padding is a 0x80 byte
@@ -303,7 +310,7 @@ struct SyscallGasCostEntry {
 
 // Every constant the cost functions above read. Syscalls not named here charge
 // kSyscallBaseCost and nothing more.
-constexpr std::array<SyscallGasCostEntry, 22> kSyscallGasCostSchedule = {{
+constexpr std::array<SyscallGasCostEntry, 23> kSyscallGasCostSchedule = {{
     {.name = u8"SyscallBase", .cost = kSyscallBaseCost},
     {.name = u8"SHA256HashBlock", .cost = kSHA256HashBlockCost},
     {.name = u8"SHA256Stream", .cost = kSHA256StreamCost},
@@ -328,6 +335,8 @@ constexpr std::array<SyscallGasCostEntry, 22> kSyscallGasCostSchedule = {{
     {.name = u8"U256Sqrt", .cost = kU256SqrtCost},
     {.name = u8"U256MulDivRem", .cost = kU256MulDivRemCost},
     {.name = u8"U128MulDivRem", .cost = kU128MulDivRemCost},
+    {.name = u8"ChangePublicKeyRegistrationMlDsa65",
+     .cost = kChangePublicKeyRegistrationMlDsa65Cost},
 }};
 
 } // namespace hogd

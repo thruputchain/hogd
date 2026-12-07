@@ -1,0 +1,32 @@
+# cargo-deny policy for x23/tests/rust_check: https://embarkstudios.github.io/cargo-deny/
+# Every exception gets a comment naming the dependency that needs it and why.
+
+[graph]
+all-features = true
+
+[advisories]
+ignore = []
+unsound = "all"
+unmaintained = "all"
+
+[licenses]
+# Workspace crates are publish = false and carry no license field.
+private = { ignore = true }
+allow = [
+    "Apache-2.0",
+    "MIT",
+    # unicode-ident is (MIT OR Apache-2.0) AND Unicode-3.0
+    "Unicode-3.0",
+]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = [
+    "https://github.com/rust-lang/crates.io-index",
+]

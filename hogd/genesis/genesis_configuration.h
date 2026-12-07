@@ -27,6 +27,9 @@ enum class GenesisCeremonyError {
   kSupplyExceeded,
   // Too many distinct wallet artifacts among the accounts funded together.
   kTooManyDistinctContracts,
+  // One deployment's initializer calldata is over a ceremony transaction's
+  // calldata budget.
+  kInitializerTooLarge,
 };
 
 constexpr static ContractAddress

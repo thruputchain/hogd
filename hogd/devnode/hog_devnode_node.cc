@@ -1170,6 +1170,7 @@ HogDevnodeNode::register_db_with_mempool()
                             BlockHeight{0});
   client.scheddb_intro_shard({.protocol = version::kHogdProtocol(),
                               .block_height = block_height,
+                              .identity = ctx_->get_shard_identity(),
                               .address_for_exec = exec_address.c_str(),
                               .address_for_sched = sched_address.c_str(),
                               .address_for_auth = auth_address.c_str()})();

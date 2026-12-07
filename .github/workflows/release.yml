@@ -15,7 +15,7 @@ env:
   # Reuse RV32 intermediates across builds within this job.
   HOGD_RV32_TARGET_DIR: ${{ github.workspace }}/target/rv32
   # Version embedded in binaries assembled by this component release.
-  HOGD_DISTRIBUTION_VERSION: "0.1.37"
+  HOGD_DISTRIBUTION_VERSION: "0.1.38-rc.2"
 
 permissions:
   contents: write
@@ -65,13 +65,17 @@ jobs:
       - name: Configure Environment
         run: |
           echo 'GCC_CC=gcc-15' > ./scripts/conf.sh
-          echo 'GCC_CXX=g++-15' >> ./scripts/conf.sh
-          echo 'NPROC=${{ matrix.nproc }}' >> ./scripts/conf.sh
+          {
+            echo 'GCC_CXX=g++-15'
+            echo 'NPROC=${{ matrix.nproc }}'
+          } >> ./scripts/conf.sh
           chmod u+x ./scripts/conf.sh
 
-          echo "CCACHE_DIR=$HOME/.cache/ccache" >> $GITHUB_ENV
-          echo "CCACHE_NAMESPACE=gcc-release-${{ matrix.architecture }}" >> $GITHUB_ENV
-          echo "CCACHE_MAXSIZE=10G" >> $GITHUB_ENV
+          {
+            echo "CCACHE_DIR=$HOME/.cache/ccache"
+            echo "CCACHE_NAMESPACE=gcc-release-${{ matrix.architecture }}"
+            echo "CCACHE_MAXSIZE=10G"
+          } >> "$GITHUB_ENV"
 
       - name: Cargo Fetch
         run: ./scripts/fetch.sh
@@ -186,12 +190,15 @@ jobs:
             hog-db hog-exec hog-mempool hog-auth hog-event hog-indexer hog-devnode hog-hosted-bootstrap
           binaries=(hog_db/hog-db hog_exec/hog-exec hog_mempool/hog-mempool hog_auth/hog-auth hog_event/hog-event hog_indexer/hog-indexer devnode/hog-devnode devnode/hog-hosted-bootstrap)
           ./scripts/check-linux-runtime-deps.sh 2.38 "${binaries[@]/#/build/znver5/hogd/}"
+          # ML-DSA verification must use mldsa-native's AVX2 backends here
+          # (hogd/crypto/CMakeLists.txt).
+          nm build/znver5/hogd/hog_exec/hog-exec | grep ' T hogd_mldsa65_ntt_avx2_asm$' >/dev/null
           ./scripts/package_hogd_validator_release.sh \
             build/znver5 artifacts release x86_64 znver5
 
       - name: Upload Linux artifacts
         if: github.event_name == 'push'
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
           if-no-files-found: error
           name: hogd-linux-${{ matrix.architecture }}-release-artifacts
@@ -445,7 +452,7 @@ jobs:
 
       - name: Upload Artifact
         if: github.event_name == 'push'
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
           if-no-files-found: error
           name: hog-devnode-macos-arm64

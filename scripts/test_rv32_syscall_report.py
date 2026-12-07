@@ -10,7 +10,6 @@ what went in -- and that the rows the schedule must not price stay out of it.
 import io
 import tempfile
 import os
-import json
 import unittest
 from contextlib import redirect_stdout
 
@@ -810,6 +809,70 @@ class GateTests(unittest.TestCase):
                 entry["real_time"] *= 100
         self.assertNotIn("guard syscall/NNIntGet ", reference_text(run))
 
+    def noisy(self, run, name, cv):
+        """Set one row's stddev so its CV is `cv`, as one stalled repetition
+        does without moving the median."""
+        median = next(e["real_time"] for e in run["benchmarks"]
+                      if e["name"] == name
+                      and e.get("aggregate_name") == "median")
+        for entry in run["benchmarks"]:
+            if (entry["name"] == name
+                    and entry.get("aggregate_name") == "stddev"):
+                entry["real_time"] = median * cv
+        return run
+
+    def bytestring_run(self):
+        run = guardable_run()
+        for entry in stepped_bytestring_run()["benchmarks"]:
+            if entry["name"].startswith("entry/Bytestring"):
+                run["benchmarks"].append(entry)
+                run["benchmarks"].append(
+                    row(entry["name"], entry["real_time"] * 0.002,
+                        aggregate="stddev"))
+        return run
+
+    def test_a_referenced_row_with_one_bad_repetition_is_still_checked(self):
+        """hog10's BytestringGetLen/16384: median 136.5 ns, stddev 20.8 ns.
+
+        A 15% CV from one outlier is too noisy to admit a new guard, but the
+        median a committed guard checks did not move.
+        """
+        name = "entry/BytestringSet/16384"
+        path = write_reference(self, reference_text(self.bytestring_run()))
+        run = self.noisy(self.bytestring_run(), name, 0.15)
+        self.assertNotIn("guard bytestring/BytestringSet/16384 ",
+                         reference_text(run))
+        status, out = self.check(run, path)
+        self.assertEqual(status, 0, out)
+
+    def test_a_referenced_syscall_with_one_bad_repetition_is_still_checked(
+            self):
+        path = write_reference(self, reference_text(guardable_run()))
+        run = self.noisy(guardable_run(), "entry/NNIntGet", 0.15)
+        status, out = self.check(run, path)
+        self.assertEqual(status, 0, out)
+
+    def test_a_referenced_row_past_the_keep_cv_still_fails(self):
+        """The keep CV is looser, not absent."""
+        path = write_reference(self, reference_text(guardable_run()))
+        run = self.noisy(guardable_run(), "entry/NNIntGet",
+                         report.GUARD_KEEP_MAX_CV * 2)
+        status, out = self.check(run, path)
+        self.assertEqual(status, 1)
+        self.assertIn("syscall/NNIntGet: not measured", out)
+
+    def test_a_noisy_referenced_row_that_regressed_still_fails(self):
+        """Keeping a noisy row checked is what lets a regression in it show."""
+        path = write_reference(self, reference_text(guardable_run()))
+        run = self.noisy(guardable_run(), "entry/NNIntGet", 0.15)
+        for entry in run["benchmarks"]:
+            if entry["name"] == "entry/NNIntGet":
+                entry["real_time"] *= 3
+        status, out = self.check(run, path)
+        self.assertEqual(status, 1)
+        self.assertIn("syscall/NNIntGet: ", out)
+        self.assertNotIn("syscall/NNIntGet: not measured", out)
+
     def test_an_ill_conditioned_cell_is_not_guarded(self):
         """A cell whose frames dominate its own measurement.
 
@@ -821,6 +884,47 @@ class GateTests(unittest.TestCase):
         text = reference_text(guardable_run())
         self.assertNotIn("guard storage/NNIntGetFirstTouch/254/1 ", text)
         self.assertIn("guard storage/NNIntGetFirstTouch/254/4096 ", text)
+
+    def share_run(self, share, cell="frame/NNIntGetFirstTouch/16/1"):
+        """guardable_run() with one sweep cell set to a given signal share:
+        the keys' part of the iteration, over and above its frames."""
+        run = guardable_run()
+        depth = int(cell.split("/")[2])
+        push = next(e["real_time"] for e in run["benchmarks"]
+                    if e["name"] == f"frame/Push/{depth}"
+                    and e.get("aggregate_name") == "median")
+        for entry in run["benchmarks"]:
+            if entry["name"] != cell:
+                continue
+            iteration = push / (1.0 - share)
+            entry["real_time"] = (iteration if entry.get("aggregate_name")
+                                  == "median" else iteration * 0.002)
+        return run
+
+    def test_a_referenced_cell_just_under_the_floor_is_still_checked(self):
+        """A referenced cell a hair under the admission floor is still checked."""
+        key = "storage/NNIntGetFirstTouch/16/1"
+        admitted = self.share_run(report.GUARD_MIN_SIGNAL_SHARE + 0.005)
+        text = reference_text(admitted)
+        self.assertIn(f"guard {key} ", text)
+        path = write_reference(self, text)
+        status, out = self.check(
+            self.share_run(report.GUARD_MIN_SIGNAL_SHARE - 0.001), path)
+        self.assertEqual(status, 0, out)
+
+    def test_an_unreferenced_cell_under_the_floor_is_not_admitted(self):
+        run = self.share_run(report.GUARD_MIN_SIGNAL_SHARE - 0.001)
+        self.assertNotIn("guard storage/NNIntGetFirstTouch/16/1 ",
+                         reference_text(run))
+
+    def test_a_referenced_cell_that_collapses_still_fails(self):
+        """The keep floor is looser, not absent."""
+        path = write_reference(self, reference_text(
+            self.share_run(report.GUARD_MIN_SIGNAL_SHARE + 0.005)))
+        status, out = self.check(
+            self.share_run(report.GUARD_KEEP_SIGNAL_SHARE / 2), path)
+        self.assertEqual(status, 1)
+        self.assertIn("storage/NNIntGetFirstTouch/16/1: not measured", out)
 
     def test_a_moved_engine_fingerprint_fails(self):
         path = write_reference(self, reference_text(guardable_run()))

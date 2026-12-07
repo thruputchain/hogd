@@ -393,6 +393,11 @@ public:
   [[nodiscard]] x23::Async<SystemStatus<SyscallStatus<ContractAddress>>>
   deploy_contract(SHA256Hash const &nonce, SHA256Hash const &contract_hash);
 
+  // GetContractHash: the hash of the code an invoke() of addr (the active
+  // frame's address if null) would run, else StorageKeyNotExist.
+  [[nodiscard]] x23::Async<SystemStatus<SyscallStatus<SHA256Hash>>>
+  get_contract_hash(ContractAddress const *addr);
+
   bool is_read_only() const
   {
     return invocation_frame_stack_.is_active_frame_read_only();

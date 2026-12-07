@@ -125,6 +125,9 @@ public:
         });
   }
 
+  // bucket_count returns the current number of buckets.
+  size_t bucket_count() const { return buckets_.size(); }
+
   // for_each executes func on each element.
   void for_each(std::invocable<ItemHeader *> auto func)
   {

@@ -4,10 +4,12 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstring>
 #include <functional>
+#include <latch>
 #include <limits>
 #include <memory>
 #include <set>
@@ -39,6 +41,7 @@
 #include "hogd/base/perthread_arc.h"
 #include "hogd/base/xdr_util.h" // IWYU pragma: keep
 #include "hogd/crypto/lthash16.h"
+#include "hogd/db_shard_routing/shard_routing.h"
 #include "hogd/genesis/genesis_constants.h"
 #include "hogd/hog_db/auth_change_subscription_manager.h"
 #include "hogd/hog_db/background_commit_worker.h"
@@ -399,6 +402,110 @@ TEST_F(HogDbTest, ContractCodeChunkedItemsEmitHeadLast)
   }
   EXPECT_EQ(emitted.back().first, sizeof(SHA256Hash) + 1);
   EXPECT_EQ(emitted.back().second, kContractCodeChunkedHead);
+}
+
+TEST_F(HogDbTest, ContractRefcountMissingRowReadsZero)
+{
+  SHA256Hash hash{};
+  hash[0] = 0xD0;
+  auto count = db_.read_contract_refcount(hash);
+  ASSERT_TRUE(count);
+  EXPECT_EQ(*count, 0U);
+}
+
+TEST_F(HogDbTest, ContractRefcountRoundtrip)
+{
+  SHA256Hash hash{};
+  hash[0] = 0xD1;
+  for (uint64_t count : {uint64_t{1}, uint64_t{3}, uint64_t{1} << 40,
+                         std::numeric_limits<uint64_t>::max()}) {
+    ASSERT_TRUE(db_.write_contract_refcount(hash, count)) << count;
+    auto read = db_.read_contract_refcount(hash);
+    ASSERT_TRUE(read) << count;
+    EXPECT_EQ(*read, count);
+  }
+
+  // Refcounts are keyed by code hash alone.
+  SHA256Hash other = hash;
+  other[1] = 1;
+  auto read_other = db_.read_contract_refcount(other);
+  ASSERT_TRUE(read_other);
+  EXPECT_EQ(*read_other, 0U);
+}
+
+// The row feeds the db_hash, so its bytes are fixed: a kContractRefcount row
+// holding the count as a little-endian uint64 at (kContractRefcount || hash).
+TEST_F(HogDbTest, ContractRefcountRowIsLittleEndianUint64)
+{
+  SHA256Hash hash{};
+  hash[0] = 0xD2;
+  constexpr uint64_t kCount = 0x0102030405060708ULL;
+  ASSERT_TRUE(db_.write_contract_refcount(hash, kCount));
+
+  auto key = make_contract_refcount_key(hash);
+  ASSERT_EQ(key.size(), sizeof(SHA256Hash) + 1);
+  EXPECT_EQ(static_cast<Prefix>(key[0]), Prefix::kContractRefcount);
+  EXPECT_TRUE(std::ranges::equal(std::span(key).subspan(1),
+                                 std::as_bytes(std::span(hash))));
+
+  auto raw = db_.get_ramdb().get(std::as_bytes(std::span(key)));
+  ASSERT_TRUE(raw);
+  EXPECT_EQ(raw->type, kContractRefcount);
+  const std::array<std::byte, 8> expected{std::byte{8}, std::byte{7},
+                                          std::byte{6}, std::byte{5},
+                                          std::byte{4}, std::byte{3},
+                                          std::byte{2}, std::byte{1}};
+  EXPECT_TRUE(std::ranges::equal(raw->value, expected));
+}
+
+// A count of zero has one encoding, no row, so a refcount that returns to
+// zero leaves the db_hash where it would be had the row never existed.
+TEST_F(HogDbTest, ContractRefcountZeroRemovesRow)
+{
+  SHA256Hash hash{};
+  hash[0] = 0xD3;
+  const StorageLongHash empty_hash = db_.compute_full_db_hash();
+
+  ASSERT_TRUE(db_.write_contract_refcount(hash, 5));
+  EXPECT_NE(db_.compute_full_db_hash(), empty_hash);
+
+  ASSERT_TRUE(db_.write_contract_refcount(hash, 0));
+  auto key = make_contract_refcount_key(hash);
+  auto raw = db_.get_ramdb().get(std::as_bytes(std::span(key)));
+  ASSERT_FALSE(raw);
+  EXPECT_EQ(raw.error(), HogDbCode::kNotFound);
+  auto count = db_.read_contract_refcount(hash);
+  ASSERT_TRUE(count);
+  EXPECT_EQ(*count, 0U);
+  EXPECT_EQ(db_.compute_full_db_hash(), empty_hash);
+
+  // Zeroing a missing row is a no-op.
+  ASSERT_TRUE(db_.write_contract_refcount(hash, 0));
+  EXPECT_EQ(db_.compute_full_db_hash(), empty_hash);
+}
+
+TEST_F(HogDbTest, ContractRefcountNonCanonicalRowIsCorruption)
+{
+  SHA256Hash hash{};
+  hash[0] = 0xD4;
+  auto key = make_contract_refcount_key(hash);
+  auto key_span = std::as_bytes(std::span(key));
+
+  auto expect_corrupt = [&](uint8_t type, std::span<const std::byte> value) {
+    ASSERT_TRUE(db_.get_ramdb().put(key_span, type, value));
+    auto count = db_.read_contract_refcount(hash);
+    ASSERT_FALSE(count);
+    EXPECT_EQ(count.error(), HogDbCode::kCorruption);
+  };
+
+  // Zero is stored as no row.
+  expect_corrupt(kContractRefcount, std::array<std::byte, sizeof(uint64_t)>{});
+  // Right width, wrong type.
+  std::array<std::byte, sizeof(uint64_t)> one{};
+  one.front() = std::byte{1};
+  expect_corrupt(kNNInt128, one);
+  // Right type, wrong width: the 16-byte int128 encoding of 1.
+  expect_corrupt(kContractRefcount, int128_to_xdr_bytes(1));
 }
 
 TEST_F(HogDbTest, DataAccessObject)
@@ -996,6 +1103,237 @@ TEST_F(HogDbTest, DuplicateBytestringRefundLeavesAddCapacityForLaterTransfer)
   auto stored = db_.read_bytes(key);
   ASSERT_TRUE(stored);
   EXPECT_TRUE(std::ranges::equal(*stored, kValue));
+}
+
+// A storage refund is not a reservation (#4095), also when it is the first
+// change to commit on the owner's balance lock. Such a lock can already carry
+// what other transactions reserved (#3014), and a push that is granted its
+// credit and refused its debit holds the credit until the push is rolled back.
+//
+// The owner holds all of an INT128_MAX supply except the price of the item it
+// stores and what the payer holds. Two transactions each send the owner
+// everything the payer has. The first is granted both legs. The second is
+// granted the credit and refused the debit, and here it has not rolled back
+// yet. Their credits leave no room on the owner's balance lock for the price
+// of the item, which a third transaction deletes and commits.
+TEST_F(HogDbTest, StorageRefundIgnoresCreditsReservedOnAnUncommittedBalanceLock)
+{
+  constexpr auto kNoFlags = std::to_underlying(StorageDeltaFlags::None);
+  constexpr std::array<std::byte, 40> kValue{};
+  constexpr int128_t kSupply = std::numeric_limits<int128_t>::max();
+
+  Address owner = make_address(kAddress + 3014001);
+  Address payer = make_address(kAddress + 3014002);
+  ItemKey key = make_item_key(owner, 1);
+  const int128_t item_cost = cost_model_.get_bytestring_cost(kValue.size());
+  // No more than the item's price, so that both credits fit under INT128_MAX.
+  const int128_t payer_balance = item_cost;
+  const int128_t owner_balance = kSupply - item_cost - payer_balance;
+
+  // Block 1: the owner stores the item and pays for it.
+  ASSERT_TRUE(db_.write_address_balance(owner, item_cost));
+  commit_block_expect_db_hash_matches_full(1, [&](InvokeTX &itx) {
+    ASSERT_TRUE(itx.request_bytes(key, std::span(kValue), kNoFlags));
+  });
+  ASSERT_FALSE(HasFatalFailure());
+  ASSERT_TRUE(db_.write_address_balance(owner, owner_balance));
+  ASSERT_TRUE(db_.write_address_balance(payer, payer_balance));
+  const StorageLongHash parent_hash = db_.compute_full_db_hash();
+
+  PerThreadARC<BlockTX> block_tx(
+      db_, cost_model_, background_commit_worker_, 2,
+      BlockExecutionMode::kBlockExecutionModeProposal,
+      static_cast<uint32_t>(kMaxSavepointDepth));
+  auto send_all_to_owner = [&](InvokeTX &itx) {
+    ASSERT_TRUE(itx.request_nnint128(make_address_balance_item_key(payer),
+                                     -payer_balance, kNoFlags));
+    ASSERT_TRUE(itx.request_nnint128(make_address_balance_item_key(owner),
+                                     payer_balance, kNoFlags));
+  };
+
+  ASSERT_TRUE(block_tx.try_acquire_reference());
+  InvokeTX granted(block_tx);
+  send_all_to_owner(granted);
+  ASSERT_FALSE(HasFatalFailure());
+  ASSERT_TRUE(granted.sync_balance_locks());
+
+  // As HogDbExecutorRpc::try_push_new_subtransaction pushes it: every balance
+  // is requested (the handler stops at the first refusal outside debug
+  // proposal builds, so there it depends on which address comes first), and
+  // the refused push is rolled back before the handler returns.
+  ASSERT_TRUE(block_tx.try_acquire_reference());
+  InvokeTX refused(block_tx);
+  const int depth = refused.create_savepoint();
+  send_all_to_owner(refused);
+  ASSERT_FALSE(HasFatalFailure());
+  std::vector<InvokeTX::BalanceConflict> conflicts;
+  ASSERT_FALSE(refused.sync_balance_locks(nullptr, &conflicts));
+  ASSERT_EQ(conflicts.size(), 1U);
+  EXPECT_TRUE(conflicts[0].addr == payer.get_raw());
+  EXPECT_EQ(conflicts[0].reason, DbConflictCode::InsufficientFunds);
+
+  // Between that refusal and the rollback, another transaction commits the
+  // deletion of the owner's item. It reserved nothing for the key, so it holds
+  // no lock on the owner's balance, and no transaction has committed on that
+  // lock.
+  ASSERT_TRUE(block_tx.try_acquire_reference());
+  InvokeTX deleting(block_tx);
+  ASSERT_TRUE(deleting.request_deletion(key, kNoFlags));
+  ASSERT_TRUE(deleting.sync_balance_locks());
+  ASSERT_TRUE(deleting.commit())
+      << "the refund for the deleted item was not credited";
+
+  refused.rollback_to_savepoint(depth - 1);
+  refused.abort();
+  ASSERT_TRUE(granted.commit());
+
+  auto closed = block_tx.get().close(parent_hash);
+  ASSERT_TRUE(closed.has_value());
+  ASSERT_TRUE(block_tx.get().commit());
+  EXPECT_EQ(*closed, db_.compute_full_db_hash());
+
+  // The owner has the transfer and the price of the item it no longer stores.
+  auto owner_after = db_.read_address_balance(owner);
+  ASSERT_TRUE(owner_after);
+  EXPECT_EQ(*owner_after, kSupply);
+  auto payer_after = db_.read_address_balance(payer);
+  ASSERT_TRUE(payer_after);
+  EXPECT_EQ(*payer_after, 0);
+  auto stored = db_.read_bytes(key);
+  ASSERT_FALSE(stored);
+  EXPECT_EQ(stored.error().code(), HogDbCode::kNotFound);
+}
+
+// Refunds to the owner race transfers to it for the first commit on the
+// owner's balance lock. A transfer that reserved on the lock before that
+// commit goes on to commit, or gives its reservation back. Whatever the order,
+// the owner ends each block with the refunds and the transfers that committed.
+TEST_F(HogDbTest, StorageRefundsRacingTransfersOnOneBalanceAddUp)
+{
+  constexpr auto kNoFlags = std::to_underlying(StorageDeltaFlags::None);
+  constexpr std::array<std::byte, 1> kValue{std::byte{0x5a}};
+  constexpr size_t kBlocks = 40;
+  constexpr size_t kRefunders = 2;
+  constexpr size_t kSenders = 2;
+  constexpr size_t kTransfersPerSender = 6;
+  // A sender commits every other transfer and gives the reservations of the
+  // rest back. The senders differ in which they start with, so that of the
+  // first reservations on the owner's lock one commits and one is given back.
+  static_assert(kTransfersPerSender % 2 == 0);
+  constexpr size_t kCommittedPerSender = kTransfersPerSender / 2;
+  constexpr int128_t kAmount = 3;
+  constexpr int128_t kPayerBalance = 1'000'000;
+
+  Address owner = make_address(kAddress + 3014010);
+  const int128_t item_cost = cost_model_.get_bytestring_cost(kValue.size());
+  auto item_key = [&](size_t block, size_t refunder) {
+    return make_item_key(owner, 1 + (block * kRefunders) + refunder);
+  };
+  auto payer = [](size_t sender) {
+    return make_address(kAddress + 3014020 + sender);
+  };
+
+  // Block 1: the owner stores one item for every refund.
+  ASSERT_TRUE(db_.write_address_balance(
+      owner, static_cast<int128_t>(2 * kBlocks * kRefunders) * item_cost));
+  for (size_t sender = 0; sender < kSenders; ++sender) {
+    ASSERT_TRUE(db_.write_address_balance(payer(sender), kPayerBalance));
+  }
+  commit_block_expect_db_hash_matches_full(1, [&](InvokeTX &itx) {
+    for (size_t block = 0; block < kBlocks; ++block) {
+      for (size_t refunder = 0; refunder < kRefunders; ++refunder) {
+        ASSERT_TRUE(itx.request_bytes(item_key(block, refunder),
+                                      std::span(kValue), kNoFlags));
+      }
+    }
+  });
+  ASSERT_FALSE(HasFatalFailure());
+  auto owner_balance = db_.read_address_balance(owner);
+  ASSERT_TRUE(owner_balance);
+  int128_t expected = *owner_balance;
+
+  for (size_t block = 0; block < kBlocks; ++block) {
+    const StorageLongHash parent_hash = db_.compute_full_db_hash();
+    PerThreadARC<BlockTX> block_tx(
+        db_, cost_model_, background_commit_worker_, block + 2,
+        BlockExecutionMode::kBlockExecutionModeProposal,
+        static_cast<uint32_t>(kMaxSavepointDepth));
+
+    std::latch start{1};
+    std::atomic<size_t> failures{0};
+    std::atomic<size_t> committed_transfers{0};
+    std::vector<std::thread> threads;
+    threads.reserve(kRefunders + kSenders);
+    for (size_t refunder = 0; refunder < kRefunders; ++refunder) {
+      threads.emplace_back([&, refunder] {
+        start.wait();
+        if (!block_tx.try_acquire_reference()) {
+          ++failures;
+          return;
+        }
+        InvokeTX itx(block_tx);
+        if (!itx.request_deletion(item_key(block, refunder), kNoFlags) ||
+            !itx.sync_balance_locks() || !itx.commit()) {
+          ++failures;
+        }
+      });
+    }
+    for (size_t sender = 0; sender < kSenders; ++sender) {
+      threads.emplace_back([&, sender] {
+        const ItemKey payer_key = make_address_balance_item_key(payer(sender));
+        const ItemKey owner_key = make_address_balance_item_key(owner);
+        start.wait();
+        for (size_t i = 0; i < kTransfersPerSender; ++i) {
+          if (!block_tx.try_acquire_reference()) {
+            ++failures;
+            return;
+          }
+          InvokeTX itx(block_tx);
+          if (!itx.request_nnint128(payer_key, -kAmount, kNoFlags) ||
+              !itx.request_nnint128(owner_key, kAmount, kNoFlags) ||
+              !itx.sync_balance_locks()) {
+            ++failures;
+            itx.abort();
+            continue;
+          }
+          if ((i + sender) % 2 == 0) {
+            itx.abort();
+          }
+          else if (itx.commit()) {
+            ++committed_transfers;
+          }
+          else {
+            ++failures;
+          }
+        }
+      });
+    }
+    start.count_down();
+    for (auto &thread : threads) {
+      thread.join();
+    }
+    ASSERT_EQ(failures.load(), 0U) << "block " << block;
+    ASSERT_EQ(committed_transfers.load(), kSenders * kCommittedPerSender);
+
+    auto closed = block_tx.get().close(parent_hash);
+    ASSERT_TRUE(closed.has_value()) << "block " << block;
+    ASSERT_TRUE(block_tx.get().commit());
+    ASSERT_EQ(*closed, db_.compute_full_db_hash()) << "block " << block;
+
+    expected += (static_cast<int128_t>(kRefunders) * item_cost) +
+                (static_cast<int128_t>(committed_transfers.load()) * kAmount);
+    owner_balance = db_.read_address_balance(owner);
+    ASSERT_TRUE(owner_balance);
+    ASSERT_EQ(*owner_balance, expected) << "block " << block;
+  }
+
+  for (size_t sender = 0; sender < kSenders; ++sender) {
+    auto payer_balance = db_.read_address_balance(payer(sender));
+    ASSERT_TRUE(payer_balance);
+    const int128_t sent =
+        static_cast<int128_t>(kBlocks * kCommittedPerSender) * kAmount;
+    EXPECT_EQ(*payer_balance, kPayerBalance - sent);
+  }
 }
 
 TEST_F(HogDbTest, NewBalanceNativeTokenAgeIsAllZeroes)
@@ -1713,7 +2051,7 @@ TEST_F(HogDbTest, InvariantsAcceptCanonicalBalanceBytes)
   ItemKey key = make_item_key(contract_addr, 11);
   StorageLongHash base_hash = db_.compute_full_db_hash();
 
-  db_.enable_debug_invariants(cost_model_);
+  db_.enable_debug_invariants(cost_model_, kSingleShardIdentity);
 
   PerThreadARC<BlockTX> block_tx(
       db_, cost_model_, background_commit_worker_, 1,
@@ -1757,7 +2095,7 @@ TEST_F(HogDbTest, ApplyFeedsDebugInvariants)
     GTEST_SKIP() << "debug invariants are only fed in debug builds";
   }
 
-  db_.enable_debug_invariants(cost_model_);
+  db_.enable_debug_invariants(cost_model_, kSingleShardIdentity);
 
   Address addr = make_address(kAddress + 71);
   auto balance_key = make_address_key(addr, Prefix::kBalance);
@@ -1853,7 +2191,7 @@ TEST_F(HogDbTest, InvariantAccumulatorSurvivesMaxSupplyPartialSum)
   seed.put(victim_db_key, kBytes, victim_value);
   ASSERT_TRUE(db_.apply(seed));
 
-  db_.enable_debug_invariants(cost_model);
+  db_.enable_debug_invariants(cost_model, kSingleShardIdentity);
 
   auto supply_db_key = make_contract_data_key(
       ItemKey(kNativeTokenContractAddress, kNativeTokenTotalSupplyKey));
@@ -4919,6 +5257,27 @@ TEST_F(HogDbTest, InvalidatedBlockTXLockReturnsStaleBlock)
   EXPECT_EQ(result.error().code(), HogDbCode::kStaleBlock);
 }
 
+// #4899: an overflowing refund on an invalidated block reports kStaleBlock.
+TEST_F(HogDbTest, InvalidatedBlockTXReleaseBalanceOverflowReturnsStaleBlock)
+{
+  constexpr uint64_t kOverflowAddr = 0xABCD0004;
+  Address addr = make_address(kOverflowAddr);
+  setup_contract_address(addr);
+  ASSERT_TRUE(
+      db_.write_address_balance(addr, std::numeric_limits<int128_t>::max()));
+
+  PerThreadARC<BlockTX> block_tx(
+      db_, cost_model_, background_commit_worker_, 1,
+      BlockExecutionMode::kBlockExecutionModeProposal,
+      static_cast<uint32_t>(kMaxSavepointDepth));
+
+  block_tx.get().invalidate();
+
+  auto result = block_tx.get().release_balance(addr, 1);
+  ASSERT_FALSE(result.has_value());
+  EXPECT_EQ(result.error().code(), HogDbCode::kStaleBlock);
+}
+
 TEST_F(HogDbTest, ViewingBlockTXLockRejectsWrite)
 {
   constexpr uint64_t kViewingAddr = 0xABCD0010;
@@ -5378,6 +5737,51 @@ TEST_F(HogDbTest, ExclusiveRCQCommitStaleBlockExceedsReservedStorageCost)
   // The failed commit poisons the BlockTX, which then refuses to close.
   EXPECT_TRUE(stale_block_tx.get().is_poisoned());
   EXPECT_FALSE(stale_block_tx.get().close(parent_hash).has_value());
+}
+
+// #4977: an observation-only RCQ commit over a bytestring snapshot refunds
+// the bytestring's cost.  A later insert must not refund it again.
+TEST_F(HogDbTest, ObservationOnlyRCQCommitRefundsSnapshotOnce)
+{
+  constexpr int128_t kInitialBalance = 10'000'000;
+  constexpr auto kNoFlags = std::to_underlying(StorageDeltaFlags::None);
+  Address owner = make_address(kAddress + 400);
+  ItemKey key = make_item_key(owner, 1);
+  std::array<std::byte, 1> bytes{std::byte{0x42}};
+  QueueEntry entry{0x7a};
+
+  ASSERT_TRUE(db_.write_address_balance(owner, kInitialBalance));
+  ASSERT_TRUE(db_.write_bytes(key, bytes));
+  StorageLongHash base_hash = db_.compute_full_db_hash();
+
+  PerThreadARC<BlockTX> block(db_, cost_model_, background_commit_worker_, 1,
+                              BlockExecutionMode::kBlockExecutionModeValidation,
+                              static_cast<uint32_t>(kMaxSavepointDepth));
+  for (bool observe : {true, false}) {
+    ASSERT_TRUE(block.try_acquire_reference());
+    InvokeTX tx(block);
+    RetrocausalQueueDelta delta;
+    if (observe) {
+      delta.observed_concurrent_entries.push_back(entry);
+    }
+    else {
+      delta.insert.added_entries.push_back(entry);
+    }
+    ASSERT_TRUE(tx.request_retrocausal_queue(key, std::move(delta), kNoFlags));
+    ASSERT_TRUE(tx.sync_balance_locks());
+    ASSERT_TRUE(tx.commit());
+  }
+
+  auto hash = block.get().close(base_hash);
+  ASSERT_TRUE(hash.has_value());
+  ASSERT_TRUE(block.get().commit());
+  EXPECT_EQ(*hash, db_.compute_full_db_hash());
+
+  auto balance = db_.read_address_balance(owner);
+  ASSERT_TRUE(balance.has_value());
+  EXPECT_EQ(*balance, kInitialBalance +
+                          cost_model_.get_bytestring_cost(bytes.size()) -
+                          cost_model_.get_retrocausal_queue_cost(1));
 }
 
 } // namespace hogd
