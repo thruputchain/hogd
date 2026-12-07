@@ -25,6 +25,7 @@
 #include "hogd/hog_exec/runtime/item/database_proxy.h"
 #include "hogd/hog_exec/runtime/item/storage_snapshot_cache.h"
 #include "hogd/hog_exec/runtime/view/view.h"
+#include "hogd/shape_intro.h"
 #include "hogd/version.h"
 #include "invoke_flag.hh"
 #include "network.hh"
@@ -88,6 +89,13 @@ ViewGatewayRpc::viewgateway_intro(ProtocolCommit const &protocol)
     return ViewGatewayIntroOutcome::ViewGatewayIntroMismatchedProtocol;
   }
   return ViewGatewayIntroOutcome::ViewGatewayIntroSuccess;
+}
+
+ShapeIntroResult
+ViewGatewayRpc::viewgateway_intro_shapes(ProcedureShapeList const &shapes)
+{
+  return check_procedure_shapes(ViewGateway1::program, ViewGateway1::version,
+                                shapes);
 }
 
 x23::Async<ViewGatewayResult>

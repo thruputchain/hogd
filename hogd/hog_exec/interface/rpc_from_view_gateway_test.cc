@@ -36,11 +36,13 @@
 #include "hogd/hog_exec/runtime/contract_trait_client.h"
 #include "hogd/hog_exec/runtime/native_contract_test_framework.h"
 #include "hogd/hog_exec/runtime/syscall_handler.h"
+#include "hogd/program_digests.h"
 #include "hogd/version.h"
 #include "hogd/xdr/protocol_token.h"
 #include "invoke_flag.hh"
 #include "network_config.hh"
 #include "rpc_types.hh"
+#include "shape_intro.hh"
 #include "storage_item.hh"
 #include "syscall_error.hh"
 #include "transaction.hh"
@@ -396,6 +398,39 @@ TEST_F(ViewGatewayRefreshTest, IntroMismatchAndViewAfterShutdown)
 
   ViewGatewayResult after = gateway.viewgateway_view(make_read_query())();
   EXPECT_EQ(after.outcome(), ViewGatewayOutcome::ViewGatewayInternalError);
+}
+
+// viewgateway_intro_shapes: the digests hogd was built with are accepted;
+// a changed digest is named with the server's digest.
+TEST_F(ViewGatewayRefreshTest, IntroShapesAccepted)
+{
+  std::string db_addr =
+      std::format("localhost:{}", framework_.get_db_exec_port());
+  ViewGatewayRpc gateway(db_addr, "localhost",
+                         framework_.get_event_exec_port());
+
+  ProcedureShapeList shapes;
+  for (std::uint32_t procedure = 0; procedure <= 3; ++procedure) {
+    const ProcedureDigest *digest =
+        find_procedure_digest(ViewGateway1::program, ViewGateway1::version,
+                              procedure);
+    ASSERT_NE(digest, nullptr) << "procedure " << procedure;
+    shapes.push_back(
+        ProcedureShape{.procedure = procedure, .digest = digest->digest});
+  }
+  EXPECT_EQ(gateway.viewgateway_intro_shapes(shapes).outcome(),
+            ShapeIntroOutcome::SHAPE_INTRO_ACCEPTED);
+
+  const ShapeDigest served = shapes[1].digest;
+  shapes[1].digest[0] ^= 0xff;
+  ShapeIntroResult mismatched = gateway.viewgateway_intro_shapes(shapes);
+  ASSERT_EQ(mismatched.outcome(), ShapeIntroOutcome::SHAPE_INTRO_MISMATCHED);
+  ASSERT_EQ(mismatched.mismatches().size(), 1U);
+  EXPECT_EQ(mismatched.mismatches()[0].procedure, 1U);
+  ASSERT_TRUE(mismatched.mismatches()[0].server_digest);
+  EXPECT_EQ(*mismatched.mismatches()[0].server_digest, served);
+
+  gateway.shut_down();
 }
 
 // The abandon-rotate-retry machine, driven deterministically: a committed
