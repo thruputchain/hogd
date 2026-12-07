@@ -180,9 +180,6 @@ try {
         lock_state_.exchange(target_state, std::memory_order_acq_rel);
     CHECK_EQ(old_state, kUncommitted);
   }
-  if (ctx.did_finalize != nullptr) {
-    *ctx.did_finalize = did_finalize;
-  }
   return cost;
 } catch (const std::exception &e) {
   // An allocation failure (bad_alloc / length_error / bad_array_new_length,
