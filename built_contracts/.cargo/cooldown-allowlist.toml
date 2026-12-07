@@ -1,12 +1,9 @@
 # Allowlist for `cargo cooldown-check`. Every entry names why it is needed and
 # when it can go.
 
-# Security fix for RUSTSEC-2026-0649 (RawValue deserialized from a Map skips
-# validation) and RUSTSEC-2026-0650 (stack overflow via a nested RawValue key),
-# both fixed in 1.0.157. Here only via schemars and the thruput-xdr-macros proc
-# macro; neither vulnerable path is compiled in, since nothing enables
-# serde_json's raw_value feature, but cargo-deny fails on the version. (remove
-# this after 2026 Dec 15)
+# Security fix for RUSTSEC-2026-0649/0650, fixed in 1.0.157; nothing here
+# enables serde_json's raw_value feature, but cargo-deny fails on the version.
+# (remove this after 2026 Dec 15)
 [[allow.exact]]
 crate = "serde_json"
 version = "1.0.157"
