@@ -5187,8 +5187,9 @@ TEST_F(HogDbTest, DbHashDeltaExclusiveDeploymentMatchesFullStateHash)
 }
 
 // A code hash's refcount row counts the addresses whose metadata row names it.
-// Each address's first deployment commit in a block adds one to its hash's
-// ContractRefcountLock, which stages with the block's other locks. The tests
+// Each address's first deployment commit in a block has its transaction's
+// commit bump its hash's ContractRefcountLock, which stages with the block's
+// other locks. The tests
 // below check the count and that the incremental db_hash still matches a full
 // recomputation.
 
@@ -5333,12 +5334,12 @@ TEST_F(HogDbTest, ContractRefcountIgnoresAbortedDeployment)
   EXPECT_EQ(*incremental_hash, db_.compute_full_db_hash());
 }
 
-// A deployment's commit sets up its hash's refcount lock, which can allocate:
-// in production the commit can run on a thread that has not yet touched the
-// block's lock map. A transaction's balance keys commit before its other keys,
-// so a failed allocation must come back as kInternal, which InvokeTX::commit
-// turns into a poisoned block, and never throw out of the commit with the
-// transaction half applied.
+// Bumping a refcount sets up its hash's lock, which can allocate: in production
+// the commit can run on a thread that has not yet touched the block's lock map.
+// InvokeTX::commit bumps after the transaction's other keys have committed, so
+// a failed allocation must come back as kInternal, which InvokeTX::commit turns
+// into a poisoned block, and never throw out of the commit with the transaction
+// half applied.
 TEST_F(HogDbTest, ContractRefcountSetupAllocationFailureIsInternal)
 {
 #if HOGD_SANITIZER_OWNS_OPERATOR_NEW
@@ -5346,45 +5347,39 @@ TEST_F(HogDbTest, ContractRefcountSetupAllocationFailureIsInternal)
                   "new, which the sanitizer runtime already defines";
 #else
   auto hash = make_test_deployed_hash("refcount allocation fault", 32);
-  const ItemKey key = make_address_metadata_item_key(make_address(kAddress));
 
-  int failed_commits = 0;
+  int failed_bumps = 0;
   for (int nth = 0;; ++nth) {
     PerThreadARC<BlockTX> block_tx(
         db_, cost_model_, background_commit_worker_, 1,
         BlockExecutionMode::kBlockExecutionModeProposal,
         static_cast<uint32_t>(kMaxSavepointDepth));
-    ItemChange change(DeployedContractData{hash});
-    auto locked = block_tx.get().lock(key, change);
-    ASSERT_TRUE(locked);
 
-    std::optional<HogDbStatus<int128_t>> committed;
+    std::optional<HogDbStatus<void>> bumped;
     bool threw = false;
     std::thread([&] {
-      ItemChange to_commit = change;
       try {
         test::ScopedAllocationFailure fail_nth_allocation(nth);
-        committed = block_tx.get().commit_change(*locked->lock, key,
-                                                 std::move(to_commit));
+        bumped = block_tx.get().bump_contract_refcount(hash.hash);
       } catch (...) {
         threw = true;
       }
     }).join();
-    ASSERT_FALSE(threw) << "allocation " << nth << " escaped the commit";
-    if (!committed.has_value()) {
-      FAIL() << "allocation " << nth << ": the commit did not return";
+    ASSERT_FALSE(threw) << "allocation " << nth << " escaped the bump";
+    if (!bumped.has_value()) {
+      FAIL() << "allocation " << nth << ": the bump did not return";
     }
-    const HogDbStatus<int128_t> &result = *committed;
+    const HogDbStatus<void> &result = *bumped;
     if (result) {
-      // The commit made fewer than nth+1 allocations: every one has now been
+      // The bump made fewer than nth+1 allocations: every one has now been
       // faulted once.
       break;
     }
     EXPECT_EQ(result.error().code(), HogDbCode::kInternal)
         << "allocation " << nth;
-    ++failed_commits;
+    ++failed_bumps;
   }
-  EXPECT_GE(failed_commits, 1);
+  EXPECT_GE(failed_bumps, 1);
 #endif
 }
 

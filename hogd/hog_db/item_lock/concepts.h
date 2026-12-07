@@ -3,6 +3,7 @@
 #include <concepts>
 #include <optional>
 #include <utility>
+#include <vector>
 
 #include "db_conflict.hh"
 #include "hogd/base/types.h"
@@ -15,7 +16,6 @@
 namespace hogd {
 
 class ChangeSet;
-class ContractRefcountLock;
 
 // Passed to item_lock::try_atomic_change_lock and item_lock::commit_change.
 // Used by some lock types to access the DAO, block height, and/or item key.
@@ -42,10 +42,10 @@ struct LockContext {
   // BlockTX::lock/modify_lock.
   std::optional<DbConflictCode> *conflict_reason = nullptr;
 
-  // When non-null, a deployment's first commit at its address in the block
-  // adds its reference here: the block's refcount for the deployed code. Wired
-  // from BlockTX::commit_change.
-  ContractRefcountLock *contract_refcount = nullptr;
+  // The code hashes whose refcounts the transaction's commit bumps. A
+  // deployment's first commit at its address in the block appends its hash.
+  // Wired from InvokeTX::commit through BlockTX::commit_change.
+  std::vector<SHA256Hash> *refcount_bumps = nullptr;
 
   // Records the conflict reason (if a sink is attached) and returns the
   // generic conflict error, so leaf sites stay one-liners:

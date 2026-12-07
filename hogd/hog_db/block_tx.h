@@ -89,8 +89,18 @@ public:
   // returns the increase in committed storage cost.
   // Returns an error if the exclusive commit path reads a live DAO that was
   // mutated by a sibling block commit (stale block).
+  // A deployment's first commit at its address appends its code hash to
+  // [refcount_bumps], which must then be non-null.
   HogDbStatus<int128_t> commit_change(ItemLock &lock, const ItemKey &key,
-                                      ItemChange change);
+                                      ItemChange change,
+                                      std::vector<SHA256Hash> *refcount_bumps);
+
+  // Adds one to the block's refcount for contract code [hash], setting it up
+  // on first use. noexcept, failing with kInternal: InvokeTX::commit bumps
+  // after the transaction's other keys have committed, so a throw would leave
+  // the transaction half applied in a block that is still in use. A returned
+  // error poisons the block instead.
+  HogDbStatus<void> bump_contract_refcount(const SHA256Hash &hash) noexcept;
 
   // Returns kStaleBlock if the credit cannot be admitted because a sibling
   // invalidated this block and published to the live balance.
@@ -121,14 +131,6 @@ public:
 private:
   HogDbStatus<std::pair<int128_t, ItemLockCacheData>>
   get_snapshot_cost_and_cache_data(const ItemKey &key);
-
-  // The block's refcount for contract code [hash], set up on first use.
-  // noexcept, failing with kInternal: it runs inside InvokeTX::commit after the
-  // transaction's balance keys have committed, so a throw would leave the
-  // transaction half applied in a block that is still in use. A returned error
-  // poisons the block instead.
-  HogDbStatus<ContractRefcountLock *>
-  contract_refcount_lock(const SHA256Hash &hash) noexcept;
 
   HogDbStatus<void> check_stale() const
   {
