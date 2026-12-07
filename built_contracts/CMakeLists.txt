@@ -45,7 +45,7 @@ function(add_xdr_rs target_name output_folder)
       COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/gen_xdr_rs.sh ${output_file} ${xdr_file_}
       DEPENDS ${xdr_file_}
               ${CMAKE_CURRENT_SOURCE_DIR}/gen_xdr_rs.sh
-              ${CMAKE_SOURCE_DIR}/scripts/xdr-codegen-rev
+              ${CMAKE_SOURCE_DIR}/scripts/xdr-codegen-version
       COMMENT "Generating ${output_file} from ${xdr_file_}"
     )
     list(APPEND xdr_outputs ${output_file})

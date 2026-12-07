@@ -2,7 +2,8 @@
 
 if [[ "${HOGD_CI_OFFLINE:-0}" == 1 ]]; then
   # Cargo build reports missing staged dependencies without attempting a fetch.
-  command -v thruput >/dev/null && command -v cbindgen >/dev/null
+  command -v thruput >/dev/null && command -v thruput-xdr-codegen >/dev/null &&
+    command -v cbindgen >/dev/null
   exit $?
 fi
 
@@ -38,15 +39,15 @@ if [ "$("$RV32_LOWER_BIN" --version 2>/dev/null | awk '{print $2}')" != "${THRUP
   cargo "+${TOOL_RUST}" install --locked --force "thruput-rv32-lower@${THRUPUT_CLI_VERSION}"
 fi
 
-# thruput-xdr-codegen, the XDR-to-Rust compiler, generates the Rust side of
-# the roundtrip contracts from their .x file (built_contracts/gen_xdr_rs.sh).
-# It is built from the commit of thruputchain/xdrs pinned in xdr-codegen-rev;
-# `thruput-xdr-codegen --version` names the commit it was built from.
-XDR_CODEGEN_REV="$(cat "${SCRIPT_DIR}/xdr-codegen-rev")"
+# The XDR-to-Rust compiler generates the Rust side of the roundtrip contracts
+# from their .x file (built_contracts/gen_xdr_rs.sh). Keep its version at
+# built_contracts' thruput-xdrs: the generated code is written against the
+# xdrs API of the same release. The crate also has a formatter, thruput-xdr-fmt,
+# which nothing here uses.
+XDR_CODEGEN_VERSION="$(cat "${SCRIPT_DIR}/xdr-codegen-version")"
 XDR_CODEGEN_BIN="${CARGO_INSTALL_ROOT:-${CARGO_HOME:-$HOME/.cargo}}/bin/thruput-xdr-codegen"
-if ! "$XDR_CODEGEN_BIN" --version 2>/dev/null | grep -Fq "(xdrs ${XDR_CODEGEN_REV})"; then
+if [ "$("$XDR_CODEGEN_BIN" --version 2>/dev/null | awk '{print $2}')" != "${XDR_CODEGEN_VERSION}" ]; then
   echo "Installing thruput-xdr-codegen..."
   cargo "+${TOOL_RUST}" install --locked --force \
-    --git https://github.com/thruputchain/xdrs --rev "${XDR_CODEGEN_REV}" \
-    thruput-xdr-codegen
+    "thruput-xdr-codegen@${XDR_CODEGEN_VERSION}" --bin thruput-xdr-codegen
 fi
