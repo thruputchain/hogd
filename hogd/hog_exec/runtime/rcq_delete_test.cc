@@ -8,6 +8,7 @@
 #include <memory>
 #include <span>
 #include <thread>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -2224,6 +2225,48 @@ protected:
           co_return InvokeStatus<void>{};
         });
 
+    // Method 73: insert(value) -> co_await consume(value).
+    builder.add<SerializationFormat::kTxs>(
+        73,
+        [](NativeSyscallContext &ctx,
+           uint32_t value) -> x23::Async<InvokeStatus<void>> {
+          if (!co_await rcq_insert(ctx, value) ||
+              !co_await rcq_consume_expect(ctx, value)) {
+            ADD_FAILURE() << "Failed to insert and consume " << value;
+            co_return InvokeError{InvokeErrorCode::Deterministic};
+          }
+          co_return InvokeStatus<void>{};
+        });
+
+    // Method 74: orchestrator. TryInvokes 73(self_val) at kContractAddress,
+    // then invokes 30(val_a, val_b) there (delete, insert, insert).
+    builder.add<SerializationFormat::kTxs>(
+        74,
+        [](NativeSyscallContext &ctx, uint32_t self_val, uint32_t val_a,
+           uint32_t val_b) -> x23::Async<InvokeStatus<void>> {
+          for (auto [method, calldata, flag] :
+               {std::tuple{73U, x23::serialize(self_val),
+                           InvokeFlag::TryInvoke},
+                std::tuple{30U, x23::serialize(val_a, val_b),
+                           InvokeFlag::None}}) {
+            CopyableInvokeOutputs outs{};
+            CopyableInvokeInputs in{
+                .entrypoint_id = method,
+                .gas_limit = std::numeric_limits<GasAmount>::max(),
+                .flags = static_cast<InvokeFlagSet>(std::to_underlying(flag)),
+            };
+            auto r = co_await ctx.syscall<SyscallNo::kInvoke>(
+                kContractAddress, calldata, std::span<uint32_t>{}, in, outs);
+            if (!r.has_value() ||
+                r.value() != SyscallErrorCode::kSyscallErrorCodeNone ||
+                outs.frame_status != InvocationFrameStatusCode::Return) {
+              ADD_FAILURE() << "child entrypoint " << method << " failed";
+              co_return InvokeError{InvokeErrorCode::Deterministic};
+            }
+          }
+          co_return InvokeStatus<void>{};
+        });
+
     std::unordered_map<int32_t, std::unique_ptr<NativeContract>> contract_map;
     contract_map.emplace(0, builder.build());
     return std::make_unique<NativeContext>(std::move(contract_map));
@@ -4219,6 +4262,52 @@ TEST_F(RCQDeleteTest, ProposalValidationTryInvokeConsumeCommitMatch)
     ASSERT_TRUE(handler.root_invoke()().is_root_success());
     ASSERT_EQ(handler.try_commit_transaction()(), ExecResult::ExecResultOK);
   }
+}
+
+// A TryInvoke child inserts 10 and consumes it, so its push carries a consume;
+// the root then deletes and recreates the queue, so the root push drops it.
+// The proposer used to refuse that push as invalid executor behaviour
+// (ExecResultUnrecoverable) while the validator, pushing once, accepted it.
+// The transaction commits without a consume, so a later one may consume.
+TEST_F(RCQDeleteTest, TryInvokedSelfConsumeThenRecreate)
+{
+  auto tx_orch =
+      make_tx(kContractAddress2, 74, uint32_t{10}, uint32_t{20}, uint32_t{30});
+  auto tx_consume = make_tx(kContractAddress, 1, uint32_t{20});
+
+  NondeterministicProposalData orch_pd;
+  NondeterministicProposalData consume_pd;
+  {
+    auto handler = make_new_system_call_handler(tx_orch, *context_);
+    ASSERT_TRUE(handler.root_invoke()().is_root_success());
+    orch_pd = handler.extract_proposal_data();
+    ASSERT_EQ(handler.try_commit_transaction()(), ExecResult::ExecResultOK);
+  }
+  {
+    auto handler = make_new_system_call_handler(tx_consume, *context_);
+    ASSERT_TRUE(handler.root_invoke()().is_root_success());
+    consume_pd = handler.extract_proposal_data();
+    ASSERT_EQ(handler.try_commit_transaction()(), ExecResult::ExecResultOK);
+  }
+
+  auto proposal_hash =
+      discard_block(BlockExecutionMode::kBlockExecutionModeValidation);
+
+  {
+    auto handler =
+        make_new_system_call_handler_validation(tx_orch, *context_, orch_pd);
+    ASSERT_TRUE(handler.root_invoke()().is_root_success());
+    ASSERT_EQ(handler.try_commit_transaction()(), ExecResult::ExecResultOK);
+  }
+  {
+    auto handler =
+        make_new_system_call_handler_validation(tx_consume, *context_,
+                                                consume_pd);
+    ASSERT_TRUE(handler.root_invoke()().is_root_success());
+    ASSERT_EQ(handler.try_commit_transaction()(), ExecResult::ExecResultOK);
+  }
+  EXPECT_TRUE(proposal_hash ==
+              discard_block(BlockExecutionMode::kBlockExecutionModeValidation));
 }
 
 // Issue #3152 reachability probe (multi-frame). A prior tx commits entry 77,
