@@ -58,7 +58,7 @@ BlockTX::do_unlock_item(ItemLock &lock, const ItemChange &change,
   CHECK(r.has_value());
 }
 
-void
+HogDbStatus<void>
 BlockTX::release_balance(const Address &addr, int128_t delta)
 {
   CHECK_GT(delta, 0);
@@ -69,23 +69,26 @@ BlockTX::release_balance(const Address &addr, int128_t delta)
   });
   CHECK_PTR(lock);
 
-  if (lock->is_finalized()) {
-    lock->add_committed_balance_credit(delta);
+  // A refund is credited to the committed balance. It is not a reservation
+  // (#4095), so it is not admitted against what other transactions have
+  // reserved on this lock, also when it is the first change to commit on it:
+  // a lock nothing has committed on can carry reservations (#3014), such as
+  // the credit of a push whose debit was refused and that has not rolled back
+  // yet.
+  //
+  // When the refund is the first commit on the lock, the transaction reserved
+  // nothing on this balance, so what it gives back is snapshot storage, and
+  // you can't have snapshot storage items without a snapshot balance. The
+  // credit is refused only if it takes that balance past INT128_MAX.
+  LockContext ctx(&db_, block_height_, key, &cost_model_);
+  auto r = lock->commit_balance_credit(delta, ctx);
+  if (!r && is_invalidated()) [[unlikely]] {
+    // A sibling may have already published this refund, so the duplicate
+    // credit can overflow (#4899).
+    return HogDbError(HogDbCode::kStaleBlock);
   }
-  else {
-    // No prior balance lock exists in this block. This happens when
-    // lock_storage was never called for the address (marginal cost was 0)
-    // but commit_change returned a negative cost (e.g., consuming or
-    // deleting snapshot entries). Such an address must have a snapshot
-    // balance — you can't have snapshot storage items without one — so
-    // the fresh-balance guard in try_atomic_change_lock passes.
-    ItemChange change = ItemChange(Balance(delta));
-    LockContext ctx(&db_, block_height_, key, &cost_model_);
-    auto r = do_lock(*lock, change, ctx);
-    CHECK(r.has_value());
-    auto cr = lock->commit_change(std::move(change), ctx);
-    CHECK(cr.has_value());
-  }
+  CHECK(r.has_value());
+  return {};
 }
 
 HogDbStatus<std::pair<int128_t, ItemLockCacheData>>

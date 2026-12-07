@@ -81,6 +81,18 @@ BalanceLock::try_atomic_change_lock(const Balance *before, const Balance *after,
   return 0;
 }
 
+HogDbStatus<void>
+BalanceLock::admit_first_committed_credit(int128_t delta,
+                                          const LockContext &ctx) const
+{
+  CHECK_GT(delta, 0);
+  auto snapshot_value = snapshot_balance_.snapshot_value();
+  if (overflowing_add(snapshot_value.value_or(0), delta).second) {
+    return ctx.conflict(DbConflictCode::Overflow);
+  }
+  return {};
+}
+
 void
 BalanceLock::add_committed_credit(int128_t delta)
 {

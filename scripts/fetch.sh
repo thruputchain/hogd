@@ -1,11 +1,17 @@
 #!/bin/bash
 
+if [[ "${HOGD_CI_OFFLINE:-0}" == 1 ]]; then
+  # Cargo build reports missing staged dependencies without attempting a fetch.
+  command -v thruput >/dev/null && command -v cbindgen >/dev/null
+  exit $?
+fi
+
 SCRIPT_DIR="$(dirname "$(realpath "${BASH_SOURCE[0]}")")"
 ROOT_DIR="$(realpath "${SCRIPT_DIR}/..")"
 
-cd "${ROOT_DIR}/built_contracts" && cargo fetch -Zbuild-std
-cd "${ROOT_DIR}/built_contracts" && cargo fetch -Zbuild-std --target riscv32im-unknown-none-elf
-cd "${ROOT_DIR}/hogd/rust" && cargo fetch
+cd "${ROOT_DIR}/built_contracts" && cargo fetch --locked -Zbuild-std
+cd "${ROOT_DIR}/built_contracts" && cargo fetch --locked -Zbuild-std --target riscv32im-unknown-none-elf
+cd "${ROOT_DIR}/hogd/rust" && cargo fetch --locked
 
 set -ex
 
