@@ -180,6 +180,9 @@ try {
         lock_state_.exchange(target_state, std::memory_order_acq_rel);
     CHECK_EQ(old_state, kUncommitted);
   }
+  if (ctx.did_finalize != nullptr) {
+    *ctx.did_finalize = did_finalize;
+  }
   return cost;
 } catch (const std::exception &e) {
   // An allocation failure (bad_alloc / length_error / bad_array_new_length,
@@ -618,8 +621,6 @@ ItemLock::reset_lock_contents(std::unique_lock<x23::TestLock> const &ul)
 ContractRefcountLock &
 ItemLock::contract_refcount(const LockContext &ctx)
 {
-  CHECK(ctx.key.is_contract_refcount());
-
   // Set up once, under lock_. The lock is then finalized and its contents never
   // change, so later callers skip lock_.
   if (lock_state_.load(std::memory_order_acquire) == kUncommitted) {
@@ -638,9 +639,7 @@ ItemLock::contract_refcount(const LockContext &ctx)
     }
   }
 
-  auto *refcount = std::get_if<ContractRefcountLock>(&lock_contents_);
-  CHECK_PTR(refcount);
-  return *refcount;
+  return std::get<ContractRefcountLock>(lock_contents_);
 }
 
 std::optional<x23::BufView>

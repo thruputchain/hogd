@@ -2,19 +2,20 @@
 
 #include <atomic>
 #include <cstdint>
+#include <optional>
 
 #include "hogd/hog_db/item_lock/concepts.h"
 #include "hogd/hog_db/status.h"
+#include "types.hh"
 
 namespace hogd {
 
 class ChangeSet;
 
 // A block's change to the refcount of one contract code hash: the
-// Prefix::kContractRefcount row. No transaction locks it. A deployment adds to
-// it, or to the hash it replaces, when its address first commits
-// (NewDeploymentLock::commit_change), and the lock stages the parent count
-// plus the sum.
+// Prefix::kContractRefcount row. No transaction locks it: BlockTX adds each
+// deployment's ContractRefcountMoves to it, and the lock stages the parent
+// count plus the sum.
 class ContractRefcountLock {
 public:
   explicit ContractRefcountLock(uint64_t base) : base_(base) {}
@@ -34,13 +35,14 @@ private:
   std::atomic<int64_t> delta_ = 0;
 };
 
-// The refcounts a deployment moves on its first commit at its address, worked
-// out by BlockTX::commit_change from the parent state's row there.
-struct DeploymentRefcounts {
-  // The deployed hash's, unless the parent row already names that hash.
-  ContractRefcountLock *added = nullptr;
+// The refcounts a deployment moves on its first commit at its address. The
+// address's shard works them out from its parent row; they apply on the shard
+// that holds the code (BlockTX::apply_contract_refcount_moves).
+struct ContractRefcountMoves {
+  // The deployed hash, unless the parent row already names it.
+  std::optional<SHA256Hash> added;
   // The hash the parent row names, if it is another one.
-  ContractRefcountLock *removed = nullptr;
+  std::optional<SHA256Hash> removed;
 };
 
 } // namespace hogd
