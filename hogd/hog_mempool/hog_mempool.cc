@@ -104,7 +104,7 @@ mempool_init(size_t num_db_shards, size_t num_exec_shards,
   RpcServer<MempoolCoordinatorRpc> coord(
       db->impl(), auth->impl(), std::move(network_hash),
       MempoolCoordinatorRpc::kDefaultMempoolTxSizeLimit, num_exec_shards);
-  coord->max_message_size_ = kBulkRpcMaxMessageSize;
+  coord->max_message_size_ = kMempoolSubmitRpcMaxMessageSize;
   uint16_t actual_coordinator_port =
       coord.start_server(make_bind_host_port(bind_ip, coordinator_port));
   CHECK(actual_coordinator_port == coordinator_port || coordinator_port == 0);
@@ -121,7 +121,7 @@ mempool_init(size_t num_db_shards, size_t num_exec_shards,
   // (SchedGateway1) on a separate port.  Chuckd remains on the
   // coordinator port; the public RPC gateway binds to this one.
   MempoolGatewayServer gateway(coord->impl());
-  gateway->max_message_size_ = kBulkRpcMaxMessageSize;
+  gateway->max_message_size_ = kMempoolSubmitRpcMaxMessageSize;
   uint16_t actual_gateway_port =
       gateway.start_server(make_bind_host_port(bind_ip, gateway_port));
   CHECK(actual_gateway_port == gateway_port || gateway_port == 0);

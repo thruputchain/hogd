@@ -1072,6 +1072,29 @@ TEST(Mempool, SubmitUnvetted)
   EXPECT_EQ(server.mempool_coord_rpc().scheduler()->size(), 1UL);
 }
 
+// #5015: a one-segment submission grows when [submit_unvetted()] re-encodes it
+// for [coordscheduler_notify_vetted()], so the submit servers' inbound cap must
+// leave exactly that much room under the coordinator client's cap.
+TEST(Mempool, SubmitRpcCapLeavesRoomForResegmentedNotify)
+{
+  fib_client_t fib_client(MempoolTestInfra::kAccountAddresses[0]);
+  const SignedTransaction tx = generate_unsigned_txs(fib_client, 1)[0];
+  SignedTransactionBatch txs;
+  ParallelSignedTransactionBatch one_segment;
+  for (size_t i = 0; i < kNumThreadsForParallelBatch; i++) {
+    txs.push_back(tx);
+    one_segment.xdr += x23::serialize(tx);
+  }
+  one_segment.segment_bytes = {static_cast<uint32_t>(one_segment.xdr.size())};
+  one_segment.segment_tokens = {static_cast<uint32_t>(txs.size())};
+
+  const ParallelSignedTransactionBatch notify = t_to_parallel_batch(txs)();
+  ASSERT_EQ(notify.segment_tokens.size(), kNumThreadsForParallelBatch);
+  ASSERT_EQ(notify.xdr, one_segment.xdr);
+  EXPECT_EQ(x23::serialize(notify).size() - x23::serialize(one_segment).size(),
+            kBulkRpcMaxMessageSize - kMempoolSubmitRpcMaxMessageSize);
+}
+
 // This submits duplicate txs at the same block height, which tests that the
 // mempool scheduler can detect and discard duplicate txs. This does *not* test
 // that hog_db detects duplicate uniquifiers.

@@ -532,8 +532,9 @@ HogDevnodeNode::HogDevnodeNode(
     opened_db_.reset();
 
     // Genesis bootstrap payloads can be larger than the transport default.
-    mempool_coord_server_->max_message_size_ = kDevRpcMaxMessageSize;
-    mempool_gateway_server_->max_message_size_ = kDevRpcMaxMessageSize;
+    mempool_coord_server_->max_message_size_ = kMempoolSubmitRpcMaxMessageSize;
+    mempool_gateway_server_->max_message_size_ =
+        kMempoolSubmitRpcMaxMessageSize;
     mempool_auth_server_->max_message_size_ = kDevRpcMaxMessageSize;
 
     // Start the mempool RPC servers. All of the subsystems register with the
