@@ -17,6 +17,7 @@
 #include "hogd/hog_exec/runtime/event_server_proxy.h"
 #include "hogd/hog_exec/runtime/item/database_proxy.h"
 #include "hogd/hog_exec/runtime/item/storage_snapshot_cache.h"
+#include "shape_intro.hh"
 #include "view.hh"
 #include "view_gateway.hh"
 #include "x23/async.h"
@@ -45,6 +46,9 @@ public:
 
   static ViewGatewayIntroOutcome
   viewgateway_intro(ProtocolCommit const &protocol);
+
+  static ShapeIntroResult
+  viewgateway_intro_shapes(ProcedureShapeList const &shapes);
 
   x23::Async<ViewGatewayResult> viewgateway_view(TransactionViewQuery query);
   // The budget includes queue time and is checked between calls and retries.

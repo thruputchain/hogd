@@ -14,6 +14,7 @@
 #include "db_gateway.hh"
 #include "network.hh"
 #include "rpc_types.hh"
+#include "shape_intro.hh"
 #include "storage_item.hh"
 #include "types.hh"
 
@@ -158,6 +159,9 @@ public:
   static constexpr std::size_t kMaxResponseBytes = 15UL * 1024 * 1024;
 
   static DbGatewayIntroOutcome dbgateway_intro(ProtocolCommit const &protocol);
+
+  static ShapeIntroResult
+  dbgateway_intro_shapes(ProcedureShapeList const &shapes);
 
   // A coroutine: it may suspend to wait out a commit publication, and the
   // rpc server runs handlers on ThreadPool workers, which must not park.

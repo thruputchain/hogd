@@ -39,11 +39,33 @@ add_custom_target(
   VERBATIM)
 set_source_files_properties(${HOGD_VERSION_C} PROPERTIES GENERATED TRUE)
 
+# Compile protocol/program-digests.json into a lookup table at build time, so
+# moving the protocol submodule regenerates it without a fresh configure.
+# Defined in this directory scope for the same reason as version.c above.
+set(HOGD_PROGRAM_DIGESTS_JSON "${CMAKE_SOURCE_DIR}/protocol/program-digests.json")
+set(HOGD_PROGRAM_DIGESTS_CC "${CMAKE_BINARY_DIR}/hogd/program_digests.cc")
+add_custom_command(
+  OUTPUT ${HOGD_PROGRAM_DIGESTS_CC}
+  COMMAND
+    ${CMAKE_COMMAND}
+    -DDIGESTS_JSON=${HOGD_PROGRAM_DIGESTS_JSON}
+    -DDIGESTS_TEMPLATE=${CMAKE_SOURCE_DIR}/cmake/program_digests.cc.in
+    -DDIGESTS_OUTPUT=${HOGD_PROGRAM_DIGESTS_CC}
+    -P ${CMAKE_SOURCE_DIR}/cmake/write_program_digests_cc.cmake
+  DEPENDS
+    ${HOGD_PROGRAM_DIGESTS_JSON}
+    ${CMAKE_SOURCE_DIR}/cmake/write_program_digests_cc.cmake
+    ${CMAKE_SOURCE_DIR}/cmake/program_digests.cc.in
+  COMMENT "Generating program_digests.cc from protocol/program-digests.json"
+  VERBATIM)
+
 # Then combine them into the hogd library (used by all executables below)
 add_library(
   hogd
   init.cc
+  shape_intro.cc
   ${HOGD_VERSION_C}
+  ${HOGD_PROGRAM_DIGESTS_CC}
 )
 add_dependencies(hogd hogd_version_c)
 add_library(hogd_interface INTERFACE)
@@ -60,6 +82,17 @@ target_link_libraries(
   crypto
   hogd_interface
 )
+
+add_executable(
+  shape_intro_test
+  shape_intro_test.cc
+)
+target_link_libraries(
+  shape_intro_test
+  hogd
+  GTest::gtest_main
+)
+hogd_discover_tests(shape_intro_test)
 
 # Additional libraries that are not included by default (i.e., in hogd library)
 add_subdirectory(ramdb)
