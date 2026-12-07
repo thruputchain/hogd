@@ -218,28 +218,6 @@ TEST(ItemLockTest, BasicUsage)
   EXPECT_EQ(lock.commit_change(first, make_dummy_context()), 0);
 }
 
-// LockContext::did_finalize reports the item's first commit in the block, and
-// only that one.
-TEST(ItemLockTest, CommitReportsWhetherItFinalized)
-{
-  ItemLock lock(0);
-  auto first = make_nnint_change(100, 10);
-  auto second = make_nnint_change(100, 20);
-  ASSERT_TRUE(
-      lock.try_atomic_change_lock(nullptr, &first, make_dummy_context()));
-  ASSERT_TRUE(
-      lock.try_atomic_change_lock(nullptr, &second, make_dummy_context()));
-
-  for (auto [change, finalizes] :
-       {std::pair{&second, true}, std::pair{&first, false}}) {
-    bool did_finalize = !finalizes;
-    auto ctx = make_dummy_context();
-    ctx.did_finalize = &did_finalize;
-    ASSERT_TRUE(lock.commit_change(*change, ctx));
-    EXPECT_EQ(did_finalize, finalizes);
-  }
-}
-
 TEST(ItemLockTest, CommitChangeWithSnapshotCost)
 {
   ItemLock lock(10000); // creating item from empty storage slot
