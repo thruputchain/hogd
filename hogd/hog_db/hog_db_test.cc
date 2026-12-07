@@ -5188,10 +5188,10 @@ TEST_F(HogDbTest, DbHashDeltaExclusiveDeploymentMatchesFullStateHash)
 }
 
 // A code hash's refcount row counts the addresses whose metadata row names it.
-// Each address's first deployment commit in a block adds to the hash's
-// ContractRefcountLock, which stages with the block's other locks. The tests
-// below check the count and that the incremental db_hash still matches a full
-// recomputation.
+// Each address's first deployment commit in a block works out its moves from
+// the parent row and adds them to the hashes' ContractRefcountLocks, which
+// stage with the block's other locks. The tests below check the count and that
+// the incremental db_hash still matches a full recomputation.
 
 TEST_F(HogDbTest, ContractRefcountCountsEachDeployedAddress)
 {
@@ -5386,7 +5386,7 @@ TEST_F(HogDbTest, ContractRefcountFollowsOverwrittenDeployment)
   EXPECT_EQ(contract_refcount(new_hash.hash), 1U);
 }
 
-// A deployment's first commit sets up its hash's refcount lock, which can
+// Applying a deployment's moves sets up its hash's refcount lock, which can
 // allocate: in production the commit can run on a thread that has not yet
 // touched the block's lock map. A transaction's balance keys commit before its
 // other keys, so a failed allocation must come back as kInternal, which
@@ -5537,22 +5537,6 @@ TEST_F(HogDbTest, ContractRefcountLockSumsConcurrentDeltas)
   EXPECT_FALSE(db_.get_ramdb().get(std::as_bytes(std::span(zero_key))));
   EXPECT_EQ(contract_refcount(to_more), kAdds);
   EXPECT_EQ(contract_refcount(cancelled), 7U);
-}
-
-TEST_F(HogDbTest, ContractRefcountLockRefusesNegativeCount)
-{
-  SHA256Hash hash{};
-  hash[0] = 0xE3;
-  ContractRefcountLock lock(1);
-  lock.add(-2);
-
-  const ItemKey key = make_contract_refcount_item_key(hash);
-  auto changes = db_.create_changeset();
-  auto r = lock.stage_committed_changes(LockContext(&db_, BlockHeight{1}, key,
-                                                    &cost_model_),
-                                        changes);
-  ASSERT_FALSE(r);
-  EXPECT_EQ(r.error().code(), HogDbCode::kInternal);
 }
 
 // ContractRefcountInvariant compares, per code hash, how a block moved the

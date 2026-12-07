@@ -15,7 +15,6 @@
 namespace hogd {
 
 class ChangeSet;
-struct DeploymentRefcounts;
 
 // Passed to item_lock::try_atomic_change_lock and item_lock::commit_change.
 // Used by some lock types to access the DAO, block height, and/or item key.
@@ -42,9 +41,9 @@ struct LockContext {
   // BlockTX::lock/modify_lock.
   std::optional<DbConflictCode> *conflict_reason = nullptr;
 
-  // Set by BlockTX::commit_change for a deployment's commit that may be the
-  // first at its address: the refcounts NewDeploymentLock::commit_change moves.
-  const DeploymentRefcounts *deployment_refcounts = nullptr;
+  // If set, ItemLock::commit_change stores whether the commit finalized the
+  // lock: true only for the item's first commit in the block.
+  bool *did_finalize = nullptr;
 
   // Records the conflict reason (if a sink is attached) and returns the
   // generic conflict error, so leaf sites stay one-liners:
