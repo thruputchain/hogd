@@ -31,7 +31,6 @@
 #include "hogd/hog_db/item_lock.h"
 #include "hogd/hog_db/item_lock/balance_lock.h"
 #include "hogd/hog_db/item_lock/concepts.h"
-#include "hogd/hog_db/item_lock/contract_refcount_lock.h"
 #include "hogd/hog_db/item_lock/new_deployment_lock.h"
 #include "hogd/hog_db/item_lock/nnint128_lock.h"
 #include "hogd/hog_db/status.h"
@@ -191,16 +190,6 @@ make_replay_cache_context()
   return LockContext(test_dao(), 0, replay_key, &kTestCostModel);
 }
 
-// A deployment's first commit moves the refcounts BlockTX::commit_change
-// works out for it.
-inline LockContext
-make_deploy_context(DeploymentRefcounts const &refcounts)
-{
-  auto ctx = make_dummy_context();
-  ctx.deployment_refcounts = &refcounts;
-  return ctx;
-}
-
 } // namespace
 
 TEST(ItemLockTest, BasicUsage)
@@ -227,6 +216,28 @@ TEST(ItemLockTest, BasicUsage)
   EXPECT_EQ(lock.commit_change(second, make_dummy_context()),
             kTestCostModel.kBaseItemCost);
   EXPECT_EQ(lock.commit_change(first, make_dummy_context()), 0);
+}
+
+// LockContext::did_finalize reports the item's first commit in the block, and
+// only that one.
+TEST(ItemLockTest, CommitReportsWhetherItFinalized)
+{
+  ItemLock lock(0);
+  auto first = make_nnint_change(100, 10);
+  auto second = make_nnint_change(100, 20);
+  ASSERT_TRUE(
+      lock.try_atomic_change_lock(nullptr, &first, make_dummy_context()));
+  ASSERT_TRUE(
+      lock.try_atomic_change_lock(nullptr, &second, make_dummy_context()));
+
+  for (auto [change, finalizes] :
+       {std::pair{&second, true}, std::pair{&first, false}}) {
+    bool did_finalize = !finalizes;
+    auto ctx = make_dummy_context();
+    ctx.did_finalize = &did_finalize;
+    ASSERT_TRUE(lock.commit_change(*change, ctx));
+    EXPECT_EQ(did_finalize, finalizes);
+  }
 }
 
 TEST(ItemLockTest, CommitChangeWithSnapshotCost)
@@ -1717,10 +1728,7 @@ TEST(ItemLockTest, ExclusiveDeployContractIsPricedAndBlocksPeers)
   }
 
   // Committing installs a real NewDeploymentLock and finalizes permanently.
-  ContractRefcountLock refcount(0);
-  DeploymentRefcounts refcounts{.added = &refcount};
-  auto committed =
-      lock.commit_change(exclusive, make_deploy_context(refcounts));
+  auto committed = lock.commit_change(exclusive, make_dummy_context());
   ASSERT_TRUE(committed.has_value());
   EXPECT_EQ(committed.value(), kDeployCost);
   EXPECT_TRUE(lock.is_finalized());
@@ -1759,9 +1767,7 @@ TEST(ItemLockTest, ExclusiveDeployContractBlockedByExistingHolder)
   EXPECT_EQ(reason, DbConflictCode::ExclusiveLockDenied);
 
   // The refusal is a no-op: the original holder still commits normally.
-  ContractRefcountLock refcount(0);
-  DeploymentRefcounts refcounts{.added = &refcount};
-  auto committed = lock.commit_change(held, make_deploy_context(refcounts));
+  auto committed = lock.commit_change(held, make_dummy_context());
   ASSERT_TRUE(committed.has_value());
   EXPECT_TRUE(lock.is_finalized());
 }
@@ -1786,10 +1792,7 @@ TEST(ItemLockTest, ExclusiveDeployContractReportsRefundAgainstSnapshotCost)
   ASSERT_TRUE(acquired.has_value());
   EXPECT_EQ(acquired.value(), -5000);
 
-  ContractRefcountLock refcount(0);
-  DeploymentRefcounts refcounts{.added = &refcount};
-  auto committed =
-      lock.commit_change(exclusive, make_deploy_context(refcounts));
+  auto committed = lock.commit_change(exclusive, make_dummy_context());
   ASSERT_TRUE(committed.has_value());
   EXPECT_EQ(committed.value(), -5000);
 }

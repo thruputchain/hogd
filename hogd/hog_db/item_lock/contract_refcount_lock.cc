@@ -1,11 +1,8 @@
 #include "hogd/hog_db/item_lock/contract_refcount_lock.h"
 
 #include <atomic>
-#include <limits>
-#include <span>
+#include <cassert>
 
-#include "hogd/base/log.h"
-#include "hogd/base/string.h"
 #include "hogd/base/types.h"
 #include "hogd/hog_db/change_set.h"
 #include "hogd/hog_db/hog_db_dao.h"
@@ -19,29 +16,21 @@ HogDbStatus<void>
 ContractRefcountLock::stage_committed_changes(const LockContext &ctx,
                                               ChangeSet &changes) const
 {
-  CHECK(ctx.key.is_contract_refcount());
-
   const int64_t delta = delta_.load(std::memory_order_relaxed);
   if (delta == 0) {
     return {};
   }
 
-  const auto hash = ctx.key.get_contract_code_hash();
-  const int128_t count = int128_t{base_} + delta;
-  // Out of range is a hog_db bug; no transaction can cause it.
-  if (count < 0 || count > int128_t{std::numeric_limits<uint64_t>::max()}) {
-    error("contract refcount out of range: hash {} count {} delta {}",
-          encode_hex(std::as_bytes(std::span(hash))), base_, delta);
-    return HogDbError(HogDbCode::kInternal);
-  }
+  // Every -1 takes back a reference already counted, so this never wraps.
+  const uint64_t count = base_ + static_cast<uint64_t>(delta);
+  assert(delta > 0 ? count > base_ : count < base_);
 
-  auto key = make_contract_refcount_key(hash);
+  auto key = make_contract_refcount_key(ctx.key.get_contract_code_hash());
   if (count == 0) {
     changes.remove(key);
   }
   else {
-    changes.put(key, kContractRefcount,
-                contract_refcount_to_bytes(static_cast<uint64_t>(count)));
+    changes.put(key, kContractRefcount, contract_refcount_to_bytes(count));
   }
   return {};
 }

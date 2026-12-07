@@ -205,20 +205,27 @@ BlockTX::commit_change(ItemLock &lock, const ItemKey &key, ItemChange change)
     return 0;
   }
   LockContext ctx(&db_, block_height_, key, &cost_model_);
-  // Only a deployment's first commit at its address moves refcounts, and once
-  // the lock is finalized no later commit can be that one.
-  DeploymentRefcounts refcounts;
+  // Only a deployment's first commit at its address moves refcounts. Work out
+  // the moves while this commit may still be that one: once the lock is
+  // finalized, it is not.
+  ContractRefcountMoves moves;
+  bool did_finalize = false;
   if (auto const *deployment = change.get_inner<DeployedContractData>();
       deployment != nullptr && !lock.is_finalized()) {
-    auto r = deployment_refcounts(key.get_address(),
-                                  deployment->deployed_contract_hash().hash);
-    if (!r) {
-      return r.error();
+    auto m = contract_refcount_moves(key.get_address(),
+                                     deployment->deployed_contract_hash().hash);
+    if (!m) {
+      return m.error();
     }
-    refcounts = *r;
-    ctx.deployment_refcounts = &refcounts;
+    moves = *m;
+    ctx.did_finalize = &did_finalize;
   }
   auto r = lock.commit_change(std::move(change), ctx);
+  if (r && did_finalize) {
+    if (auto applied = apply_contract_refcount_moves(moves); !applied) {
+      return applied.error();
+    }
+  }
 
   // Reject the commit if a sibling invalidated this block. An exclusive RCQ
   // commit revalidates against the live DAO and computes its committed cost
@@ -236,34 +243,44 @@ BlockTX::commit_change(ItemLock &lock, const ItemKey &key, ItemChange change)
   return r;
 }
 
-HogDbStatus<DeploymentRefcounts>
-BlockTX::deployment_refcounts(const Address &addr,
-                              const SHA256Hash &hash) noexcept
-try {
+HogDbStatus<ContractRefcountMoves>
+BlockTX::contract_refcount_moves(const Address &addr, const SHA256Hash &hash)
+{
   auto parent = db_.read_address_metadata(addr);
   if (!parent) {
     if (parent.error() != HogDbCode::kNotFound) {
-      // The address's lock read this row when it was created, so only a
-      // corrupt row fails here.
-      panic("failed to reread deployment at {}: {}", addr, parent.error());
+      return parent.error();
     }
-    return DeploymentRefcounts{.added = &contract_refcount_lock(hash)};
+    return ContractRefcountMoves{.added = hash};
   }
   if (parent->hash == hash) {
-    return DeploymentRefcounts{};
+    return ContractRefcountMoves{};
   }
-  return DeploymentRefcounts{.added = &contract_refcount_lock(hash),
-                             .removed = &contract_refcount_lock(parent->hash)};
+  return ContractRefcountMoves{.added = hash, .removed = parent->hash};
+}
+
+HogDbStatus<void>
+BlockTX::apply_contract_refcount_moves(
+    const ContractRefcountMoves &moves) noexcept
+try {
+  if (moves.added) {
+    contract_refcount_lock(*moves.added).add(1);
+  }
+  if (moves.removed) {
+    contract_refcount_lock(*moves.removed).add(-1);
+  }
+  return {};
 } catch (const std::exception &e) {
   // Setting up a refcount lock can allocate. Report a failure the way
   // ItemLock::commit_change does (#2266), and if logging throws too, noexcept
   // terminates.
   try {
-    error("BlockTX::deployment_refcounts: allocation/internal failure: {}",
+    error("BlockTX::apply_contract_refcount_moves: allocation/internal "
+          "failure: {}",
           e.what());
   } catch (...) {
-    error("BlockTX::deployment_refcounts: allocation/internal failure "
-          "(detail unavailable under memory pressure)");
+    error("BlockTX::apply_contract_refcount_moves: allocation/internal "
+          "failure (detail unavailable under memory pressure)");
   }
   return HogDbError{HogDbCode::kInternal};
 }

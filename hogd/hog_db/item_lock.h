@@ -98,7 +98,7 @@ public:
 
   // The contract refcount this lock holds, set up from the parent count on
   // first use. Only for locks at contract refcount keys, which no transaction
-  // locks: deployments reach them through BlockTX::commit_change.
+  // locks: BlockTX::apply_contract_refcount_moves reaches them.
   ContractRefcountLock &contract_refcount(const LockContext &ctx);
 
   // A view of the concurrently-inserted entry at [index], or nullopt if this
