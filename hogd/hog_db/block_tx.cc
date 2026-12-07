@@ -191,7 +191,8 @@ BlockTX::unlock(ItemLock &lock, const ItemKey &key, ItemChange &change)
 }
 
 HogDbStatus<int128_t>
-BlockTX::commit_change(ItemLock &lock, const ItemKey &key, ItemChange change)
+BlockTX::commit_change(ItemLock &lock, const ItemKey &key, ItemChange change,
+                       std::vector<SHA256Hash> *refcount_bumps)
 {
   // TODO(geoff): In many cases we can evaluate here whether or not the item
   // change commit_change is a no-op.  In such cases, we can avoid acquiring the
@@ -205,14 +206,7 @@ BlockTX::commit_change(ItemLock &lock, const ItemKey &key, ItemChange change)
     return 0;
   }
   LockContext ctx(&db_, block_height_, key, &cost_model_);
-  if (auto const *deployment = change.get_inner<DeployedContractData>()) {
-    auto refcount =
-        contract_refcount_lock(deployment->deployed_contract_hash().hash);
-    if (!refcount) {
-      return refcount.error();
-    }
-    ctx.contract_refcount = *refcount;
-  }
+  ctx.refcount_bumps = refcount_bumps;
   auto r = lock.commit_change(std::move(change), ctx);
 
   // Reject the commit if a sibling invalidated this block. An exclusive RCQ
@@ -231,25 +225,26 @@ BlockTX::commit_change(ItemLock &lock, const ItemKey &key, ItemChange change)
   return r;
 }
 
-HogDbStatus<ContractRefcountLock *>
-BlockTX::contract_refcount_lock(const SHA256Hash &hash) noexcept
+HogDbStatus<void>
+BlockTX::bump_contract_refcount(const SHA256Hash &hash) noexcept
 try {
   const ItemKey key = make_contract_refcount_item_key(hash);
   auto *item = item_locks_.insert_or_get(key, [&] {
     return get_snapshot_cost_and_cache_data(key);
   });
   CHECK_PTR(item);
-  return &item->contract_refcount(
-      LockContext(&db_, block_height_, key, &cost_model_));
+  item->contract_refcount(LockContext(&db_, block_height_, key, &cost_model_))
+      .add(1);
+  return {};
 } catch (const std::exception &e) {
   // Setting up a refcount lock can allocate. Report a failure the way
   // ItemLock::commit_change does (#2266), and if logging throws too, noexcept
   // terminates.
   try {
-    error("BlockTX::contract_refcount_lock: allocation/internal failure: {}",
+    error("BlockTX::bump_contract_refcount: allocation/internal failure: {}",
           e.what());
   } catch (...) {
-    error("BlockTX::contract_refcount_lock: allocation/internal failure "
+    error("BlockTX::bump_contract_refcount: allocation/internal failure "
           "(detail unavailable under memory pressure)");
   }
   return HogDbError{HogDbCode::kInternal};

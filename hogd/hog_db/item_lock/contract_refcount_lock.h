@@ -11,8 +11,8 @@ namespace hogd {
 class ChangeSet;
 
 // A block's change to the refcount of one contract code hash: the
-// Prefix::kContractRefcount row. No transaction locks it: a deployment's first
-// commit at its address adds to it through LockContext::contract_refcount, and
+// Prefix::kContractRefcount row. No transaction locks it: InvokeTX::commit
+// bumps it for each address whose deployment first commits in the block, and
 // the lock stages the parent count plus the sum.
 class ContractRefcountLock {
 public:
