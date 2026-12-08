@@ -10,8 +10,8 @@
 
 namespace hogd {
 
-// Not implemented yet: accepts any message and records nothing, so every
-// block's outbound trie is empty and its root is empty_outbound_hash().
+// Not implemented yet: accepts any message and records nothing.
+// ProposalHeader::outbound_hash is left zero.
 std::pair<HostFnStatus<SyscallErrorCode>, WrappedGasAmount>
 syscall_OutboundQueueInsert_inner(std::span<const std::byte> /*message*/)
 {

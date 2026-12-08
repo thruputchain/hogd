@@ -53,8 +53,7 @@ inline constexpr GasAmount kDefaultMaxTxGas = 1'000'000'000;
 inline constexpr uint32_t kDefaultMaxSubtransactionOutputBytes =
     64U * 1024 * 1024;
 
-// The value protocol/network_config.x gives. Nothing enforces it yet:
-// OutboundQueueInsert records no messages.
+// Nothing enforces it yet: OutboundQueueInsert records no messages.
 inline constexpr uint32_t kDefaultMaxOutboundQueueBlockEntries = 256;
 
 // The parameters in force, flattened from the list that states them.
