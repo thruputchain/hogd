@@ -591,7 +591,7 @@ MempoolCoordinatorRpc::submit_unvetted(ParallelSignedTransactionBatch batch,
             (*outcomes)[(*original_indices)[i]] =
                 SchedGatewaySubmitOutcome::SchedGatewaySubmitRetryable;
 
-            co_await scheduler_->record_transaction_outcome(
+            scheduler_->record_transaction_outcome(
                 tx_hash,
                 /*status=*/
                 SchedulerTransactionStatus::SchedulerTransactionRetry,
@@ -3341,7 +3341,7 @@ MempoolCoordinatorRpc::schedulercoord_commit_block_impl(
                i++) {
             const ExecResult result =
                 nominated_block_cache_.failed_tx_results[i];
-            co_await scheduler_->record_transaction_outcome(
+            scheduler_->record_transaction_outcome(
                 /*tx_hash=*/nominated_block_cache_.failed_tx_hashes[i],
                 /*status=*/transaction_status_for_exec(result),
                 /*height=*/expected_value.proposal_header.block_height,
