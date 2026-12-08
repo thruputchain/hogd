@@ -1604,7 +1604,8 @@ MempoolCoordinatorRpc::add_finish_nominating_block_nodes(
             .block_height = db_tip.value.proposal_header.block_height + 1,
             .txs_hash = txset_hash.get(),
             .storage_hash = cache.db_tip.value.proposal_header.storage_hash,
-            .events_hash = cache.db_tip.value.proposal_header.events_hash};
+            .events_hash = cache.db_tip.value.proposal_header.events_hash,
+            .outbound_hash = {}};
         co_return;
       });
   return nodes;
@@ -2123,6 +2124,7 @@ MempoolCoordinatorRpc::schedulercoord_commit_genesis_ceremony(
         .txs_hash = get_txset_hash(cache.result_tx_hashes),
         .storage_hash = db_close.block().storage_hash,
         .events_hash = event_close.root_hash(),
+        .outbound_hash = {},
     };
     committed_proposal_txs = proposed.proposal.transactions;
     value = ConsensusValue{

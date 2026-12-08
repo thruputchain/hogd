@@ -213,6 +213,7 @@ make_committed_payload_golden_fixture()
   value.proposal_header.storage_hash.fill(0);
   value.proposal_header.storage_hash[0] = 0x90;
   value.proposal_header.storage_hash[31] = 0xaf;
+  value.proposal_header.outbound_hash.fill(0);
   value.upgrades = {{0xde, 0xad, 0xbe, 0xef}, {1, 2, 3}};
 
   TxEventLog event{};
