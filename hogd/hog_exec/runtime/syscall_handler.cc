@@ -51,6 +51,9 @@
 #include "hogd/hog_exec/runtime/rv32/stack_usage.h"
 #include "invoke_flag.hh"
 #include "precompiles.hh"
+#ifdef HOGD_PRIVATE_INFERENCE_DEVNET
+#include "experiments/private_inference/native_network.h"
+#endif
 #include "retrocausal_queue.hh"
 #include "rpc_types.hh"
 #include "storage_item.hh"
@@ -1668,6 +1671,11 @@ constexpr bool
 is_banned_redeploy_native_contract(
     HogexecPrecompiledNativeContracts native_contract_id)
 {
+#ifdef HOGD_PRIVATE_INFERENCE_DEVNET
+  if (std::to_underlying(native_contract_id) == private_inference::kNativeId) {
+    return true;
+  }
+#endif
   switch (native_contract_id) {
   case HogexecPrecompiledNativeContracts::kNativeContractNativeToken:
   case HogexecPrecompiledNativeContracts::kNativeContractDefaultWallet:

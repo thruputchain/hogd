@@ -1,0 +1,23 @@
+[package]
+name = "private_inference"
+version = "0.1.0"
+publish = false
+edition = "2021"
+
+[dependencies]
+thruput-sdk = { workspace = true }
+aes = "=0.8.4"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+doctest = false
+
+[features]
+entrypoints = []
+dev = ["thruput-sdk/dev"]
+logging = ["thruput-sdk/logging"]
+
+[[bin]]
+name = "private_inference"
+path = "src/main.rs"
+required-features = ["entrypoints"]

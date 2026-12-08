@@ -20,3 +20,7 @@ target_include_directories(genesis PRIVATE
   ${CMAKE_BINARY_DIR}
   ${CMAKE_BINARY_DIR}/hogd/xdr
 )
+
+if(HOGD_PRIVATE_INFERENCE_DEVNET)
+  target_compile_definitions(genesis PRIVATE HOGD_PRIVATE_INFERENCE_DEVNET=1)
+endif()

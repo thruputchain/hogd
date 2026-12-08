@@ -1,0 +1,347 @@
+// Clear-bit execution and exact gate census of the private inference circuit.
+// Keep secret values inside EMP integers, including LUT addresses and tokens.
+#include "backend.h"
+#include "emp-tool/circuits/signed_int.h"
+#include <algorithm>
+#include <bit>
+#include <cstdint>
+#include <fstream>
+#include <iostream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace {
+using inference::Context;
+Context ctx;
+
+template<int N> using Int = emp::Int_T<Context, N>;
+using Wide = Int<64>;
+using Word = Int<16>;
+using Vector = std::vector<Word>;
+template<int N>
+Int<N>
+constant(int64_t v)
+{
+  return Int<N>::constant(ctx, v);
+}
+
+// Input contains only the pinned, public, integer model representation.
+struct Reader {
+  std::ifstream in;
+  explicit Reader(const char *path) : in(path, std::ios::binary)
+  {
+    char magic[8];
+    if (!in.read(magic, 8) || std::string_view(magic, 8) != "GH2PC001")
+      throw std::runtime_error("invalid integer model");
+  }
+  int32_t number()
+  {
+    unsigned char b[4];
+    if (!in.read(reinterpret_cast<char *>(b), 4))
+      throw std::runtime_error("short model");
+    uint32_t n = uint32_t(b[0]) | (uint32_t(b[1]) << 8) |
+                 (uint32_t(b[2]) << 16) | (uint32_t(b[3]) << 24);
+    return std::bit_cast<int32_t>(n);
+  }
+  std::vector<int32_t> numbers(size_t n)
+  {
+    std::vector<int32_t> result(n);
+    for (auto &v : result)
+      v = number();
+    return result;
+  }
+};
+
+template<int N>
+Int<N>
+scaled(const Int<N> &x, int coefficient)
+{
+  auto sum = constant<N>(0);
+  for (unsigned bits = std::abs(coefficient); bits; bits &= bits - 1)
+    sum = sum + (x << std::countr_zero(bits));
+  return coefficient < 0 ? -sum : sum;
+}
+
+template<int N>
+Int<N>
+rounded_shift(Int<N> x, int bits)
+{
+  return bits ? (x + constant<N>(int64_t(1) << (bits - 1))) >> bits : x;
+}
+
+template<int N>
+Int<N>
+clamp(Int<N> x, int lo, int hi)
+{
+  auto low = constant<N>(lo), high = constant<N>(hi);
+  return x.select(x < low, low).select(x > high, high);
+}
+template<int N>
+Word
+narrow(Int<N> x)
+{
+  return clamp(x, -32768, 32767).template trunc<16>();
+}
+
+struct Matrix {
+  int rows, cols, shift;
+  std::vector<int32_t> weights;
+  Matrix(Reader &r, int rows, int cols)
+    : rows(rows), cols(cols), shift(r.number()), weights(r.numbers(rows * cols))
+  {
+    if (shift < 0 || shift > 22 ||
+        !std::all_of(weights.begin(), weights.end(),
+                     [](int w) { return w >= -127 && w <= 127; }))
+      throw std::runtime_error("invalid quantization");
+  }
+  Vector apply(const Vector &xs) const
+  {
+    Vector result(rows);
+    for (int row = 0; row < rows; ++row) {
+      auto sum = constant<32>(0);
+      for (int col = 0; col < cols; ++col) {
+        int coeff = weights[row * cols + col];
+        if (coeff)
+          sum = sum + scaled(xs[col].sext<32>(), coeff);
+      }
+      result[row] = narrow(rounded_shift(sum, shift));
+    }
+    return result;
+  }
+};
+
+// Restoring, fixed-iteration square root for positive inputs below 2^52.
+Wide
+isqrt(Wide value)
+{
+  auto root = constant<64>(0);
+  for (int i = 50; i >= 0; i -= 2) {
+    auto bit = constant<64>(int64_t(1) << i);
+    auto trial = root + bit;
+    auto take = value >= trial;
+    value = value.select(take, value - trial);
+    root = (root >> 1).select(take, (root >> 1) + bit);
+  }
+  return root;
+}
+
+// Convert EMP's signed truncating quotient into round-to-nearest, ties up.
+// For a negative numerator use -(((-n) + (d-1)/2) / d).
+Wide
+divide_round(Wide n, Wide d)
+{
+  const auto neg = n[63];
+  auto magnitude = n.select(neg, -n);
+  auto bias = (d >> 1).select(neg, (d - constant<64>(1)) >> 1);
+  auto q = (magnitude + bias) / d;
+  return q.select(neg, -q);
+}
+
+Vector
+rms(const Vector &x, const std::vector<int32_t> &weights)
+{
+  auto sum = constant<64>(0);
+  for (auto v : x) {
+    auto e = v.sext<32>();
+    sum = sum + (e * e).sext<64>();
+  }
+  auto root = isqrt(((sum >> 6) + constant<64>(10)) << 20);
+  Vector result;
+  for (size_t i = 0; i < x.size(); ++i)
+    result.push_back(
+        narrow(divide_round(scaled(x[i].sext<64>(), weights[i]) << 10, root)));
+  return result;
+}
+
+template<int N, int M>
+Int<N>
+lookup(const Int<M> &index, const std::vector<int32_t> &table, int offset = 0,
+       int stride = 1, int count = 0)
+{
+  if (!count)
+    count = table.size();
+  const auto size = std::bit_ceil(unsigned(count));
+  std::vector<Int<N>> tree(size);
+  for (unsigned i = 0; i < size; ++i)
+    tree[i] = constant<N>(
+        table.at(offset + stride * std::min(i, unsigned(count - 1))));
+  for (unsigned width = size, bit = 0; width > 1; width >>= 1, ++bit)
+    for (unsigned i = 0; i < width / 2; ++i)
+      tree[i] = tree[2 * i].select(index[bit], tree[2 * i + 1]);
+  return tree[0];
+}
+
+void
+rotate(Vector &v, int pos, const std::vector<int32_t> &cos,
+       const std::vector<int32_t> &sin)
+{
+  for (size_t i = 0; i < v.size(); i += 2) {
+    const int j = 4 * pos + (i % 8) / 2;
+    auto a = v[i].sext<32>(), b = v[i + 1].sext<32>();
+    v[i] = narrow(rounded_shift(scaled(a, cos[j]) - scaled(b, sin[j]), 10));
+    v[i + 1] = narrow(rounded_shift(scaled(a, sin[j]) + scaled(b, cos[j]), 10));
+  }
+}
+
+struct Layer {
+  std::vector<int32_t> att_norm;
+  Matrix q, k, v, o;
+  std::vector<int32_t> ff_norm;
+  Matrix w1, w2, w3;
+  std::vector<Vector> keys, values;
+  explicit Layer(Reader &r)
+    : att_norm(r.numbers(64)), q(r, 64, 64), k(r, 32, 64), v(r, 32, 64),
+      o(r, 64, 64), ff_norm(r.numbers(64)), w1(r, 172, 64), w2(r, 64, 172),
+      w3(r, 172, 64)
+  {}
+};
+
+Vector
+attention(const Vector &q, const Layer &l, const std::vector<int32_t> &exp)
+{
+  Vector out;
+  for (int head = 0; head < 8; ++head) {
+    const int start = (head / 2) * 8;
+    std::vector<Wide> dots;
+    for (const auto &keys : l.keys) {
+      auto sum = constant<64>(0);
+      for (int j = 0; j < 8; ++j)
+        sum = sum + (q[head * 8 + j].sext<32>() * keys[start + j].sext<32>())
+                        .sext<64>();
+      dots.push_back(sum);
+    }
+    auto maximum = dots.front();
+    for (size_t t = 1; t < dots.size(); ++t)
+      maximum = maximum.select(dots[t] > maximum, dots[t]);
+    std::vector<Int<32>> probabilities;
+    auto total = constant<64>(0);
+    for (auto dot : dots) {
+      auto i = clamp(rounded_shift(scaled(maximum - dot, 370728), 34), 0, 1024);
+      auto p = lookup<32>(i, exp);
+      probabilities.push_back(p);
+      total = total + p.sext<64>();
+    }
+    for (int j = 0; j < 8; ++j) {
+      auto sum = constant<64>(0);
+      for (size_t t = 0; t < dots.size(); ++t)
+        sum = sum +
+              probabilities[t].sext<64>() * l.values[t][start + j].sext<64>();
+      out.push_back(narrow(divide_round(sum, total)));
+    }
+  }
+  return out;
+}
+
+void
+residual(Vector &x, const Vector &y)
+{
+  for (size_t i = 0; i < x.size(); ++i)
+    x[i] = narrow(x[i].sext<32>() + y[i].sext<32>());
+}
+
+int
+clear_id(Word id)
+{
+  int n = 0;
+  for (int i = 0; i < 9; ++i)
+    n |= int(ctx.decode(id.w[i])) << i;
+  return n;
+}
+
+void
+generate(Reader &r, char **ids)
+{
+  auto embedding = r.numbers(512 * 64), cos = r.numbers(32),
+       sin = r.numbers(32);
+  std::vector<Layer> layers;
+  for (int i = 0; i < 5; ++i)
+    layers.emplace_back(r);
+  auto final_norm = r.numbers(64);
+  Matrix output(r, 512, 64);
+  auto exp = r.numbers(1025), silu = r.numbers(4097);
+  if (r.in.peek() != std::ifstream::traits_type::eof())
+    throw std::runtime_error("trailing data");
+
+  std::vector<Word> tokens{constant<16>(1)};
+  for (int i = 0; i < 4; ++i) {
+    const auto num = std::stoi(ids[i]);
+    if (num < 0 || num >= 512)
+      throw std::runtime_error("invalid token ID");
+    auto token = constant<16>(num);
+    for (int bit = 0; bit < 9; ++bit)
+      token.w[bit] = ctx.input((num >> bit) & 1); // private input wires
+    tokens.push_back(token);
+  }
+  for (int pos = 0; pos < 8; ++pos) {
+    Vector x;
+    for (int i = 0; i < 64; ++i)
+      x.push_back(lookup<16>(tokens[pos], embedding, i, 64, 512));
+    for (auto &l : layers) {
+      auto a = rms(x, l.att_norm), q = l.q.apply(a), k = l.k.apply(a);
+      rotate(q, pos, cos, sin);
+      rotate(k, pos, cos, sin);
+      l.keys.push_back(k);
+      l.values.push_back(l.v.apply(a));
+      residual(x, l.o.apply(attention(q, l, exp)));
+      auto f = rms(x, l.ff_norm), gate = l.w1.apply(f), value = l.w3.apply(f);
+      for (int i = 0; i < 172; ++i) {
+        auto index = clamp(rounded_shift(gate[i].sext<32>(), 4), -2048, 2048) +
+                     constant<32>(2048);
+        auto act = lookup<16>(index, silu);
+        value[i] =
+            narrow(rounded_shift(act.sext<32>() * value[i].sext<32>(), 10));
+      }
+      residual(x, l.w2.apply(value));
+    }
+    if (pos >= 4) {
+      auto scores = output.apply(rms(x, final_norm));
+      auto best = scores[0], id = constant<16>(0);
+      for (int i = 1; i < 512; ++i) {
+        auto take = scores[i] > best;
+        id = id.select(take, constant<16>(i));
+        best = best.select(take, scores[i]);
+      }
+      tokens.push_back(id);
+    }
+  }
+  for (size_t i = 5; i < tokens.size(); ++i) {
+    int id = clear_id(tokens[i]);
+    if (!ctx.packet)
+      std::cout << id << " ";
+  }
+  std::cout << "\nAND " << ctx.ands << " XOR " << ctx.xors << " table_bytes "
+            << ctx.ands * 32 << " peak_live_labels " << inference::arena.peak
+            << "\n";
+}
+} // namespace
+
+int
+main(int argc, char **argv)
+{
+  if (argc == 4 && std::string_view(argv[2]) == "--export") {
+    std::array<std::string, 4> input;
+    std::array<char *, 4> ids;
+    for (size_t i = 0; i < ids.size(); ++i) {
+      if (!(std::cin >> input[i]))
+        return 2;
+      ids[i] = input[i].data();
+    }
+    inference::Transcript packet(argv[3]);
+    ctx.packet = &packet;
+    ctx.start(true);
+    Reader r(argv[1]);
+    generate(r, ids.data());
+    packet.finish();
+    return 0;
+  }
+  if (argc != 6 && !(argc == 7 && std::string_view(argv[6]) == "--garble")) {
+    std::cerr << "usage: inference_circuit MODEL t0 t1 t2 t3 [--garble]\n"
+                 "       inference_circuit MODEL --export NEW_DIRECTORY "
+                 "(reads four token IDs from stdin)\n";
+    return 2;
+  }
+  ctx.start(argc == 7);
+  Reader r(argv[1]);
+  generate(r, argv + 2);
+}

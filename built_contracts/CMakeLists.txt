@@ -266,6 +266,7 @@ add_riscv_builds(
     local_test_contracts/itc_erc20_permit
     local_test_contracts/math_syscall_test
     local_test_contracts/simple_wallet_mldsa
+    local_test_contracts/private_inference
     local_test_contracts/storage_reads
     local_test_contracts/tx_context_test
   RAW_CONTRACTS

@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <memory>
+#include <optional>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -98,8 +99,9 @@ private:
 class NativeContext : public RuntimeContext {
 public:
   NativeContext(std::unordered_map<int32_t, std::unique_ptr<NativeContract>>
-                    native_contracts)
-    : contracts_(std::move(native_contracts))
+                    native_contracts,
+                std::optional<int32_t> genesis_only_id = {})
+    : contracts_(std::move(native_contracts)), genesis_only_id_(genesis_only_id)
   {}
 
   ~NativeContext() override = default;
@@ -117,8 +119,8 @@ public:
                   std::optional<ContractRejectCode> &rejection) const override
   {
     CHECK(contract.contract_type() == ContractType::kNative);
-    if (contracts_.contains(
-            std::to_underlying(contract.native_contract_id()))) {
+    const auto id = std::to_underlying(contract.native_contract_id());
+    if (genesis_only_id_ != id && contracts_.contains(id)) {
       return InvokeErrorCode::None;
     }
     rejection = ContractRejectCode::ContractRejectNotDeployable;
@@ -128,6 +130,7 @@ public:
 
 private:
   const std::unordered_map<int32_t, std::unique_ptr<NativeContract>> contracts_;
+  const std::optional<int32_t> genesis_only_id_;
 };
 
 // Wrapper around one instantiation of a native contract.

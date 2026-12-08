@@ -15,6 +15,10 @@
 #include <variant>
 #include <vector>
 
+#ifdef HOGD_PRIVATE_INFERENCE_DEVNET
+#include "experiments/private_inference/native_network.h"
+#endif
+
 #include "address_auth.hh"
 #include "built_contracts/contract_loader.h"
 #include "built_contracts/genesis_root.h"
@@ -103,6 +107,16 @@ visit_genesis_execution_prerequisites(
   root_auth.last_written_height = 0;
   visit_auth_data(kGenesisRootContractAddress, root_auth);
 
+#ifdef HOGD_PRIVATE_INFERENCE_DEVNET
+  if (config.network_hash == private_inference::kNetwork) {
+    auto evaluator =
+        make_native_contract(static_cast<HogexecPrecompiledNativeContracts>(
+            private_inference::kNativeId));
+    visit_contract(evaluator);
+    visit_deployment(private_inference::kAddress,
+                     make_deployed_contract_hash(evaluator));
+  }
+#endif
   auto token = make_native_contract(
       HogexecPrecompiledNativeContracts::kNativeContractNativeToken);
   visit_contract(token);

@@ -111,6 +111,10 @@
 #error "HOG_DEVNODE_BINARY must be defined by CMake"
 #endif
 
+#ifdef HOGD_PRIVATE_INFERENCE_DEVNET
+#include "experiments/private_inference/native_network.h"
+#endif
+
 namespace hogd {
 
 namespace {
@@ -5081,6 +5085,10 @@ TEST(HogDevnode, DataDirRejectsPreparedOriginWithoutCanonicalTipRecord)
        "1000000000"},
       "recovered event outbox is missing canonical HogDB tip height 1");
 }
+
+#ifdef HOGD_PRIVATE_INFERENCE_DEVNET
+#include "experiments/private_inference/devnode_run.inc"
+#endif
 
 } // namespace
 
