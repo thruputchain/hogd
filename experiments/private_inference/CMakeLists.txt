@@ -1,0 +1,16 @@
+cmake_minimum_required(VERSION 3.25)
+project(private_inference_client LANGUAGES C CXX)
+include(FetchContent)
+set(EMP_TOOL_BUILD_TESTS OFF CACHE BOOL "")
+set(EMP_TOOL_BUILD_BENCHMARKS OFF CACHE BOOL "")
+set(EMP_TOOL_BUILD_TOOLS OFF CACHE BOOL "")
+set(EMP_TOOL_INSTALL OFF CACHE BOOL "")
+FetchContent_Declare(emp_tool
+    GIT_REPOSITORY https://github.com/emp-toolkit/emp-tool.git
+    GIT_TAG a86af26cce26081565f66f76508a75358c6d54ba)
+FetchContent_MakeAvailable(emp_tool)
+add_executable(garble_tile garble_tile.cc)
+add_executable(inference_circuit circuit.cc)
+foreach(target garble_tile inference_circuit)
+    target_link_libraries(${target} PRIVATE emp-tool::emp-tool)
+endforeach()
