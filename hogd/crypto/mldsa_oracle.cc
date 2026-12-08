@@ -16,6 +16,8 @@
 //       (MlDsa65SigningKey::sign_with_rnd).
 //   'V' public_key[1952] sig[3309] ctx_len ctx msg_len msg
 //       -> 1 if mldsa65_verify accepts sig, else 0
+//       It also verifies with the portable code (mldsa_portable.h), which
+//       other builds run, and fails if the two disagree.
 //
 // The program exits with status 0 at the end of its input, and with status 2
 // after printing an error for a malformed request.
@@ -30,6 +32,7 @@
 
 #include "hogd/base/types.h"
 #include "hogd/crypto/mldsa.h"
+#include "hogd/crypto/mldsa_portable.h"
 #include "hogd/crypto/mldsa_signer.h"
 #include "types.hh"
 
@@ -127,7 +130,11 @@ serve()
       read_exact(sig);
       const auto ctx = read_field();
       const auto msg = read_field();
-      write_flag(mldsa65_verify(public_key, sig, msg, ctx));
+      const bool ok = mldsa65_verify(public_key, sig, msg, ctx);
+      if (ok != mldsa65_verify_portable(public_key, sig, msg, ctx)) {
+        fail("mldsa65_verify and mldsa65_verify_portable disagree");
+      }
+      write_flag(ok);
       break;
     }
     default:

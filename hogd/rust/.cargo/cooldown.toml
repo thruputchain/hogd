@@ -1,0 +1,5 @@
+# Config for `cargo cooldown-check`, which fails CI when Cargo.lock takes a
+# crate release younger than this. Keep in sync with the cargo cooldown in
+# .github/dependabot.yml.
+
+cooldown_minutes = 11520 # 8 days

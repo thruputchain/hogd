@@ -124,9 +124,7 @@ RetrocausalQueueLock::try_atomic_change_lock(const change_type *before,
   if (!after) {
     // Undo the changes from before.
     CHECK(before != nullptr);
-    auto const &delta = before->delta();
-
-    if (delta.consume) {
+    if (before->holds_consumer_slot()) {
       consumed_.store(false, std::memory_order_relaxed);
     }
 
@@ -151,8 +149,8 @@ RetrocausalQueueLock::try_atomic_change_lock(const change_type *before,
 
   // Check strict single-consumer constraint
   const bool this_tx_already_consumed =
-      (before != nullptr && before->delta().consume != nullptr);
-  if (delta.consume) {
+      (before != nullptr && before->holds_consumer_slot());
+  if (after->holds_consumer_slot()) {
     if (consumed_.load(std::memory_order_relaxed) &&
         !this_tx_already_consumed) {
       // We must abort to maintain MPSC semantics. If this tx has not consumed
@@ -176,8 +174,8 @@ RetrocausalQueueLock::try_atomic_change_lock(const change_type *before,
     // NOTE: this undo is defensive. Today this branch is only reachable via
     // pop_subtransactions, whose lock call has new_entries <=
     // previous_entries (shrink) and thus never hits the overflow check -
-    // no failure path exists downstream. RetrocausalQueueIt::narrow() in
-    // item_change.cc blocks forward drops. The undo preserves the
+    // no failure path exists downstream. RetrocausalQueueIt::narrow() keeps
+    // holds_consumer_slot() set across forward pushes. The undo preserves the
     // "ScopedUndo owns rollback" invariant so any future edit that adds a
     // fallible step after this point stays correct automatically.
     undo.push([this] { consumed_.store(true, std::memory_order_relaxed); });
@@ -382,14 +380,20 @@ RetrocausalQueueLock::commit_change(bool /*did_finalize*/,
   // an observation within the same TX.  Adding both into one map and taking
   // the max across TXs lets has_unmatched_entries() reject doctored proposals
   // where a single insert is reused for both a consume and a later peek.
-  // TODO(geoff): reduce copies by using non-owning span keys.
-  std::map<QueueEntry, uint32_t> per_tx_demand;
+  //
+  // Keys point into change.delta_, which outlives this map: the map is folded
+  // into entry_tracking_ below before any part of the delta is moved out.
+  auto entry_ptr_less = [](const QueueEntry *a, const QueueEntry *b) {
+    return *a < *b;
+  };
+  std::map<const QueueEntry *, uint32_t, decltype(entry_ptr_less)>
+      per_tx_demand(entry_ptr_less);
   for (auto const &entry : change.delta_.observed_concurrent_entries) {
-    ++per_tx_demand[entry];
+    ++per_tx_demand[&entry];
   }
   if (change.delta_.consume) {
     for (auto const &entry : change.delta_.consume->current_block_consumed) {
-      ++per_tx_demand[entry];
+      ++per_tx_demand[&entry];
     }
   }
 
@@ -420,10 +424,12 @@ RetrocausalQueueLock::commit_change(bool /*did_finalize*/,
         static_cast<uint64_t>(live_entries));
   };
 
-  // If no delta has been applied to this lock, use the snapshot cost.
-  const int128_t cost_before = (added_entries_.empty() && !consume_delta_)
-                                   ? snapshot_cost
-                                   : calculate_cost();
+  // The first commit on this lock replaces the snapshot item, so its cost
+  // starts from the snapshot cost.  Later commits start from the current RCQ
+  // cost, even if earlier commits only recorded observations (#4977).
+  const bool first_commit = !has_committed_;
+  has_committed_ = true;
+  const int128_t cost_before = first_commit ? snapshot_cost : calculate_cost();
 
   auto &delta = change.delta_;
 
@@ -438,6 +444,11 @@ RetrocausalQueueLock::commit_change(bool /*did_finalize*/,
     reserved_entry_count_.fetch_sub(excess_reserved, std::memory_order_relaxed);
   }
 
+  // Likewise release a consumer slot kept only for rollback.
+  if (change.holds_consumer_slot() && !has_consume) {
+    consumed_.store(false, std::memory_order_relaxed);
+  }
+
   // Track per-entry accounting while entries are still readable.
   for (auto const &entry : delta.insert.added_entries) {
     ++entry_tracking_[entry].insert_count;
@@ -448,7 +459,7 @@ RetrocausalQueueLock::commit_change(bool /*did_finalize*/,
     }
   }
   for (auto const &[entry, count] : per_tx_demand) {
-    auto &t = entry_tracking_[entry];
+    auto &t = entry_tracking_[*entry];
     t.observe_count = std::max(t.observe_count, count);
   }
 

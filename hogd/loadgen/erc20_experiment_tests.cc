@@ -1,17 +1,23 @@
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <memory>
 #include <optional>
 #include <set>
+#include <span>
 
 #include "exec_result.hh"
+#include "hogd/base/string.h"
+#include "hogd/base/types.h"
 #include "hogd/base/xdr_util.h"
+#include "hogd/crypto/crypto.h"
 #include "hogd/hog_exec/precompiles/context.h"
 #include "hogd/hog_exec/runtime/native_contract_test_framework.h"
 #include "hogd/hog_exec/runtime/runtime.h"
 #include "hogd/hog_exec/test_main.h"
 #include "hogd/loadgen/erc20_basic_auth_experiment.h"
 #include "hogd/loadgen/erc20_experiment.h"
+#include "hogd/loadgen/loadgen_server.h"
 #include "hogd/loadgen/status.h"
 #include "loadgen.hh"
 #include "rpc_types.hh"
@@ -67,33 +73,56 @@ protected:
 
   void SetUp() override { runtime_context_ = make_hog_exec_context(); }
 
-  // Runs the full erc20 payments experiment in-process: genesis deploy, the
-  // initialization/mint blocks, then 100 wallet-authorized transfer work txs.
-  void run_payments_experiment()
+  // Runs the erc20 payments experiment's genesis and initialization/mint
+  // blocks in-process, then returns 100 wallet-authorized transfer work txs.
+  SignedTransactionBatch make_payments_work_txs(CryptographicScheme scheme)
   {
-    auto state = std::make_shared<ERC20ExperimentState>(ERC20PaymentsConfig{
-        .num_addresses = 10,
-    });
+    auto state = std::make_shared<ERC20ExperimentState>(
+        ERC20PaymentsConfig{
+            .num_addresses = 10,
+        },
+        scheme);
     auto result = state->generate_experiment()();
-    ASSERT_TRUE(result.has_value());
-
+    EXPECT_TRUE(result.has_value());
+    if (!result.has_value()) {
+      return {};
+    }
     run_initialization(result.value());
-
-    std::optional<GasAmount> gas_used;
 
     LoadgenStatus<LoadgenExtension> work_txs_raw =
         state->extend_experiment(100, 10)();
-    ASSERT_TRUE(work_txs_raw.has_value());
-
+    EXPECT_TRUE(work_txs_raw.has_value());
+    if (!work_txs_raw.has_value()) {
+      return {};
+    }
     SignedTransactionBatch work_txs;
     parallel_batch_to_t(work_txs_raw.value().work_txs, work_txs,
                         kNoBatchSizeLimit)();
+    EXPECT_EQ(work_txs.size(), 100);
+    return work_txs;
+  }
+
+  // Runs the full erc20 payments experiment in-process: genesis deploy, the
+  // initialization/mint blocks, then 100 wallet-authorized transfer work txs.
+  void run_payments_experiment(
+      CryptographicScheme scheme = CryptographicScheme::Ed25519)
+  {
+    SignedTransactionBatch work_txs = make_payments_work_txs(scheme);
     ASSERT_EQ(work_txs.size(), 100);
+
+    std::optional<GasAmount> gas_used;
+
     for (auto &tx : work_txs) {
       check_uniquifier(tx.tx.uniquifier);
       auto handler = make_new_system_call_handler(tx, *runtime_context_);
       auto invoke_res = handler.root_invoke()();
       ASSERT_TRUE(invoke_res.is_root_success());
+      // The wallet ignores how its inner call ends, so check that the ERC20
+      // transfer ran: it, not the wallet, emits the root frame's events.
+      auto events = handler.copy_last_frame_events();
+      ASSERT_TRUE(std::ranges::any_of(events, [&](const auto &event) {
+        return event.contract_address != tx.tx.invocation.invoked_address;
+      }));
       auto res = handler.try_commit_transaction()();
       ASSERT_TRUE(res == ExecResult::ExecResultOK);
       if (!gas_used) {
@@ -112,6 +141,87 @@ protected:
 TEST_F(ERC20ExperimentTest, BasicRv32)
 {
   run_payments_experiment();
+}
+
+// The same payments workload with ML-DSA-65 wallets: simple_wallet_mldsa
+// checks each payment's ML-DSA-65 signature in the contract.
+TEST_F(ERC20ExperimentTest, MlDsa65Rv32)
+{
+  run_payments_experiment(CryptographicScheme::MlDsa65);
+}
+
+// simple_wallet_mldsa checks the signature, not just its shape: a payment
+// sent to a wallet whose owner did not sign it, or with a corrupted
+// signature, reverts the root frame (a contract throw is an Abort, which
+// root_invoke still reports as root success).
+TEST_F(ERC20ExperimentTest, MlDsa65WalletRejectsBadSignatures)
+{
+  SignedTransactionBatch work_txs =
+      make_payments_work_txs(CryptographicScheme::MlDsa65);
+  ASSERT_EQ(work_txs.size(), 100);
+
+  auto commit_result = [&](SignedTransaction const &tx) {
+    auto handler = make_new_system_call_handler(tx, *runtime_context_);
+    auto invoke_res = handler.root_invoke()();
+    EXPECT_TRUE(invoke_res.is_root_success());
+    ExecResult res = handler.try_commit_transaction()();
+    EXPECT_TRUE(
+        handler.emit_events(res, ProposedTransaction{.signed_tx = tx})());
+    return res;
+  };
+
+  SignedTransaction other_owner = work_txs[0];
+  auto other = std::ranges::find_if(work_txs, [&](const auto &t) {
+    return t.tx.invocation.invoked_address !=
+           other_owner.tx.invocation.invoked_address;
+  });
+  ASSERT_NE(other, work_txs.end());
+  other_owner.tx.invocation.invoked_address =
+      other->tx.invocation.invoked_address;
+  EXPECT_EQ(commit_result(other_owner),
+            ExecResult::ExecResultTxRootFrameReverted);
+
+  // The do_action calldata leads with the 3,309-byte signature.
+  SignedTransaction corrupted = work_txs[0];
+  ASSERT_GT(corrupted.tx.invocation.calldata.size(), 3'309U);
+  corrupted.tx.invocation.calldata[1'000] ^= 0x01;
+  EXPECT_EQ(commit_result(corrupted),
+            ExecResult::ExecResultTxRootFrameReverted);
+
+  // An untouched payment still goes through. (work_txs[0]'s uniquifier is
+  // spent: a reverted transaction still consumes it.)
+  EXPECT_EQ(commit_result(work_txs.back()), ExecResult::ExecResultOK);
+}
+
+// The in-process LoadgenRpc entry point signs in the scheme it is given, and
+// the RPC one keeps Ed25519.
+TEST_F(ERC20ExperimentTest, LoadgenRpcSignsPaymentsInTheGivenScheme)
+{
+  const ERC20PaymentsConfig config{.num_addresses = 10, .network_hash = {}};
+  auto do_action_signature_bytes = [](LoadgenRpc &loadgen,
+                                      const LoadgenResult &generated) {
+    EXPECT_EQ(generated.error(), LoadgenRPCError::kLoadgenRPCErrorOK);
+    LoadgenExtensionResult extended =
+        loadgen.extend_experiment(generated.success().context_id, 1, 10)();
+    EXPECT_EQ(extended.error(), LoadgenRPCError::kLoadgenRPCErrorOK);
+    SignedTransactionBatch txs;
+    parallel_batch_to_t(extended.success().work_txs, txs, kNoBatchSizeLimit)();
+    EXPECT_EQ(txs.size(), 1);
+    return txs.empty() ? 0 : txs[0].tx.invocation.calldata.size();
+  };
+
+  LoadgenRpc loadgen;
+  ExperimentConfig rpc_config(ExperimentType::kExperimentTypeERC20Payments);
+  rpc_config.erc20_payments() = config;
+  const size_t ed25519_bytes =
+      do_action_signature_bytes(loadgen,
+                                loadgen.generate_experiment(rpc_config)());
+  const size_t mldsa_bytes =
+      do_action_signature_bytes(loadgen,
+                                loadgen.generate_erc20_payments_experiment(
+                                    config, CryptographicScheme::MlDsa65)());
+  // The same payment, with a 3,309-byte signature in place of a 64-byte one.
+  EXPECT_EQ(mldsa_bytes - ed25519_bytes, 3'309U - 64U);
 }
 
 TEST_F(ERC20ExperimentTest, BasicAuth)
@@ -206,6 +316,28 @@ TEST_F(ERC20ExperimentTest, DISABLED_ManyAccounts)
     ASSERT_TRUE(handler.emit_events(ExecResult::ExecResultOK,
                                     ProposedTransaction{.signed_tx = tx})());
   }
+}
+
+// The Ed25519 erc20_payments experiment, which the long-running loadgen
+// benchmarks use, keeps the genesis and initialization bytes it had before
+// the ML-DSA-65 wallet. The digests were taken from that code, and move
+// only when the built contracts do (last: SDK 0.67.1).
+TEST_F(ERC20ExperimentTest, Ed25519ExperimentKeepsItsBytes)
+{
+  auto state = std::make_shared<ERC20ExperimentState>(ERC20PaymentsConfig{
+      .num_addresses = 10,
+  });
+  auto result = state->generate_experiment()();
+  ASSERT_TRUE(result.has_value());
+  auto hex = [](const SHA256Hash &h) {
+    return encode_hex(std::as_bytes(std::span(h)));
+  };
+  EXPECT_EQ(hex(sha256(result->genesis_configuration)),
+            "cac4725232cf1471fda4617c8217c204405ff9cb0ed4a5170ac607c7cb3f8957");
+  EXPECT_EQ(hex(sha256(result->genesis_ceremony_txs)),
+            "78b73938744d982a23ef65f016f812fe84259e0d2cf9ebd840569194dbb4b7d9");
+  EXPECT_EQ(hex(sha256(result->initialization_txs)),
+            "05f39d0af45819b9cee4f7422fc25a304912ef403a7b19282f8b7256cc4f0a1f");
 }
 
 } // namespace hogd

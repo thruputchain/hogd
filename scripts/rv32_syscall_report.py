@@ -105,6 +105,12 @@ BYTESTRING_ROW = re.compile(
     r"^(entry|vm)/(BytestringSet|BytestringGet|BytestringGetLen)/(\d+)$")
 BYTESTRING_FAMILIES = ("BytestringSet", "BytestringGet", "BytestringGetLen")
 
+# The frame-payload copies, swept on length: GetCalldata and GetReturnedBuffer
+# copy a frame's calldata or saved child output into the guest, charged
+# GasCost::guest_buffer_copy. Kept out of the syscall table for the bytestring
+# rows' reason, and gated per length like them.
+FRAME_COPY_ROW = re.compile(r"^(entry|vm)/(GetCalldata|GetReturnedBuffer)/(\d+)$")
+
 # ML-DSA-65 VerifySignature, swept on message length. Kept out of the syscall
 # table and out of every shared number -- the crossing group, the seam median
 # that prices the SHA256 sweep, the guard baseline -- for two reasons. It is a
@@ -164,6 +170,15 @@ GUARD_TOLERANCE = 1.0
 # pool sits near 1% and the development container near 12%.
 GUARD_MAX_CV = 0.05
 
+# A row already in the reference is held to this looser CV, so one noisy run
+# reports the row's median rather than "not measured". The CV is stddev over
+# median, and stddev is not robust: one stalled repetition in nine can push a
+# row with a 0.2% CV to 14% while its median does not move. The median is what
+# is gated, and at this CV its error is a small fraction of GUARD_TOLERANCE.
+# Not applied to storage sweep cells. Those are subtractions, whose error
+# GUARD_KEEP_SIGNAL_SHARE already budgets against GUARD_MAX_CV.
+GUARD_KEEP_MAX_CV = 0.25
+
 # The baseline every ratio is relative to: the median of the syscalls that do
 # nothing but cross the boundary. A median over several rather than one chosen
 # syscall, for the reason the opcode reference gives -- one row carrying every
@@ -182,6 +197,12 @@ GUARD_BASE_SPREAD = 1.5
 # 30 microsecond baseline, which is 4% of what was actually timed. Guarding it
 # would gate on the noise in that subtraction rather than on the touch.
 GUARD_MIN_SIGNAL_SHARE = 0.10
+
+# Cells already in the reference are held to half the admission floor, so a
+# cell admitted just above it is not dropped by a run that lands just below.
+# This relies on the bench pool's CVs (around 0.1%), not on GUARD_MAX_CV: at a
+# 5% share and 5% CV the subtraction's error exceeds GUARD_TOLERANCE.
+GUARD_KEEP_SIGNAL_SHARE = GUARD_MIN_SIGNAL_SHARE / 2
 
 STORAGE_COLD_NOTE = (
     "cold/ rows miss the snapshot cache on every call and read through the "
@@ -293,8 +314,12 @@ def syscall_names(measured):
     for name in measured:
         if not name.startswith("entry/"):
             continue
+        # Experimental MSM sweeps are calibrated separately. In particular,
+        # their cheap structural rejects must not set the shared crossing price.
         if (SHA256_ROW.match(name) or BYTESTRING_ROW.match(name) or
-                MLDSA_VERIFY_ROW.match(name)):
+                FRAME_COPY_ROW.match(name) or
+                MLDSA_VERIFY_ROW.match(name) or
+                name.startswith("entry/Ristretto255Msm/")):
             continue
         names.append(name[len("entry/"):])
     return sorted(names)
@@ -1350,7 +1375,7 @@ def print_table(data):
 # is why they are named once rather than spelled inline at each use.
 SHA256_BLOCK_BYTES = 64
 SHA256_PAD_BYTES = 9          # 0x80 plus an 8-byte big-endian bit length
-COMMITTED_SYSCALL_BASE_GAS = 50
+COMMITTED_SYSCALL_BASE_GAS = 60
 COMMITTED_SHA256_BLOCK_GAS = 22
 COMMITTED_SHA256_STREAM_GAS = 26
 COMMITTED_MLDSA_VERIFY_BASE_GAS = 46592
@@ -1384,7 +1409,7 @@ def fit_sha256_blocks(points):
     Fitting the block is also what removes the need for a rate denominator: a
     per-byte price is a fraction no integer can express, and the divisor that
     would fix it is exactly the sort of billing-relevant constant that is easy
-    to leave out of the gas-schedule digest.
+    to leave out of the gas schedule.
     """
     if len(points) < MIN_SWEEP_POINTS:
         return None
@@ -1550,11 +1575,11 @@ def build_schedule(bench, calibration, resolution, margin=0.0):
         # The parent walk is measured and reported, never proposed. Since
         # #3771 it is a fraction of a nanosecond per frame, which rounds to
         # 1 gas -- below what this benchmark resolves, and a constant in this
-        # table is not free: every one is hashed into
-        # rv32::kGasScheduleDigest, so adding one buys a coordinated
-        # gas-schedule update for a term that is noise. What is left unpriced
-        # is bounded by what it costs to get deep in the first place: reaching
-        # depth D means D nested invokes, each dearer than the walk it adds.
+        # table is not free: every one is a consensus price that the schedule
+        # pins, so adding one buys a consensus change for a term that is
+        # noise. What is left unpriced is bounded by what it costs to get deep
+        # in the first place: reaching depth D means D nested invokes, each
+        # dearer than the walk it adds.
         # The number is printed so a regression -- or a chain setting
         # max_cross_invoke_depth far higher -- is visible in the sweep.
         walk = parent_walk_ns(storage)
@@ -1839,10 +1864,10 @@ def print_schedule(bench, calibration, resolution, margin=0.0):
         print("  avoids a per-byte rate, which is a fraction no integer can")
         print("  express -- and the divisor that would fix that is exactly the")
         print("  kind of billing-relevant constant that is easy to leave out")
-        print("  of the digest. gas_schedule_digest() in artifact.h hashes")
-        print("  kSyscallGasCostSchedule's names and costs, not the formula,")
-        print("  so any constant the formula reads has to be an")
-        print("  entry in kSyscallGasCostSchedule to be hashed.")
+        print("  of the schedule. rv32_vm_test pins kSyscallGasCostSchedule's")
+        print("  names and costs, not the formula, so any constant the formula")
+        print("  reads has to be an entry in kSyscallGasCostSchedule to be")
+        print("  pinned.")
     blocks = proposal.get("bytestring_blocks")
     if blocks:
         print()
@@ -1887,7 +1912,7 @@ def print_schedule(bench, calibration, resolution, margin=0.0):
                   "frame rounds to 1 gas,")
             print("  which is under what this benchmark resolves, and every "
                   "constant here is")
-            print("  hashed into the gas-schedule digest. At the deepest "
+            print("  a consensus price in the gas schedule. At the deepest "
                   "depth swept that")
             print(f"  leaves ~"
                   f"{proposal['storage_parent_frame_unpriced_gas']:.0f} gas "
@@ -1904,11 +1929,9 @@ def print_schedule(bench, calibration, resolution, margin=0.0):
                             width=78, initial_indent="  ",
                             subsequent_indent="  "))
     print()
-    print("Changing any of these is a coordinated gas-schedule update: each")
-    print("is an entry in kSyscallGasCostSchedule, which is folded into")
-    print("rv32::kGasScheduleDigest -- so the pinned digest in artifact.h, the")
-    print("artifact format fingerprint derived from it, and any artifact")
-    print("stamped with the current schedule all move in the same change.")
+    print("Changing any of these is a consensus change: each is an entry in")
+    print("kSyscallGasCostSchedule, which rv32_vm_test pins. No artifact or")
+    print("lowerer changes: artifacts do not declare prices.")
     return 0
 
 
@@ -1946,10 +1969,17 @@ def guard_cv(name, measured, sd):
     return dev.get("real_time", 0.0) / row["real_time"]
 
 
-def guardable(measured, sd):
+def guardable(measured, sd, referenced=()):
     """Every quantity worth gating, as {key: ratio-to-baseline}.
 
-    Three families. `syscall/<name>` is an entry row: the production path for
+    `referenced` is the set of guard keys a committed reference already
+    carries. A storage cell in it is held to GUARD_KEEP_SIGNAL_SHARE rather
+    than GUARD_MIN_SIGNAL_SHARE. A cell admitted just above the floor is then
+    not reported as unmeasured by a run that lands just below. Any other row
+    in it is held to GUARD_KEEP_MAX_CV rather than GUARD_MAX_CV, so a single
+    stalled repetition does not drop it.
+
+    Four families. `syscall/<name>` is an entry row: the production path for
     one call, which is what a contract pays. `storage/<family>/<depth>/<keys>`
     is a per-key cost from a sweep, which is what it pays per key it has not
     touched -- the term the syscall rows cannot see.
@@ -1957,6 +1987,8 @@ def guardable(measured, sd):
     every length because the per-byte cost is not constant across it: a
     regression confined to the long end is invisible in the short rows, and it
     is the long end the block term is priced from.
+    `copy/<family>/<bytes>` is the same for GetCalldata and GetReturnedBuffer,
+    whose copies are priced per block by GasCost::guest_buffer_copy.
 
     The bytestring rows are gated here rather than through syscall_names, which
     they stay out of -- that set also drives the syscall table's layout and
@@ -1972,12 +2004,17 @@ def guardable(measured, sd):
     baseline = guard_baseline(measured, sd)
     if not baseline:
         return None, {}
+
+    def reproduces(row_name, key):
+        cv = guard_cv(row_name, measured, sd)
+        limit = GUARD_KEEP_MAX_CV if key in referenced else GUARD_MAX_CV
+        return cv is not None and cv <= limit
+
     guards = {}
     for name in syscall_names(measured):
         row_name = "entry/" + name
         row = measured.get(row_name)
-        cv = guard_cv(row_name, measured, sd)
-        if not row or cv is None or cv > GUARD_MAX_CV:
+        if not row or not reproduces(row_name, f"syscall/{name}"):
             continue
         guards[f"syscall/{name}"] = row["real_time"] / baseline
     summary = storage_summary(measured, sd)
@@ -1990,17 +2027,28 @@ def guardable(measured, sd):
                 cv = guard_cv(row_name, measured, sd)
                 if cv is None or cv > GUARD_MAX_CV:
                     continue
+                key = f"storage/{family}/{depth}/{keys}"
+                floor = (GUARD_KEEP_SIGNAL_SHARE if key in referenced
+                         else GUARD_MIN_SIGNAL_SHARE)
                 iteration = measured[row_name]["real_time"]
-                if (per_key * keys) / iteration < GUARD_MIN_SIGNAL_SHARE:
+                if (per_key * keys) / iteration < floor:
                     continue
-                guards[f"storage/{family}/{depth}/{keys}"] = per_key / baseline
+                guards[key] = per_key / baseline
     for family, entry in sorted(bytestring_summary(measured, sd).items()):
         for size, ns in entry["points"]:
             row_name = f"entry/{family}/{size}"
-            cv = guard_cv(row_name, measured, sd)
-            if cv is None or cv > GUARD_MAX_CV:
+            key = f"bytestring/{family}/{size}"
+            if not reproduces(row_name, key):
                 continue
-            guards[f"bytestring/{family}/{size}"] = ns / baseline
+            guards[key] = ns / baseline
+    for name, row in measured.items():
+        match = FRAME_COPY_ROW.match(name)
+        if not match or match.group(1) != "entry":
+            continue
+        key = f"copy/{match.group(2)}/{match.group(3)}"
+        if not reproduces(name, key):
+            continue
+        guards[key] = row["real_time"] / baseline
     # ML-DSA-65 verify, at every length. Unlike a cold read it IS priced: a
     # contract can call it and pays GasCost::verify_signature_mldsa65. An
     # engine regression would open a gap between that price and the cost with
@@ -2012,11 +2060,10 @@ def guardable(measured, sd):
     # times the crossing anyway.
     for point in mldsa_verify_summary(measured, sd):
         row_name = f"entry/{MLDSA_VERIFY_FAMILY}/{point['bytes']}"
-        cv = guard_cv(row_name, measured, sd)
-        if cv is None or cv > GUARD_MAX_CV:
+        key = f"syscall/{MLDSA_VERIFY_FAMILY}/{point['bytes']}"
+        if not reproduces(row_name, key):
             continue
-        guards[f"syscall/{MLDSA_VERIFY_FAMILY}/{point['bytes']}"] = (
-            point["entry_ns"] / baseline)
+        guards[key] = point["entry_ns"] / baseline
     return baseline, guards
 
 
@@ -2110,7 +2157,7 @@ def check_against_reference(data, reference_path):
             "  costs have been read and the schedule changed to follow them "
             "if it needs to.")
 
-    baseline, current = guardable(measured, sd)
+    baseline, current = guardable(measured, sd, reference["guards"])
     if not baseline:
         failures.append(
             "no crossing baseline in this run, so nothing could be checked.\n"
@@ -2141,19 +2188,21 @@ def check_against_reference(data, reference_path):
     print(f"checked {data.get('_path', '<run>')} against {reference_path}")
     # The converse of "a guard not measured was not checked": a row measured
     # with no guard is not checked either, and that is not a failure -- the
-    # reference simply predates it. Said out loud for ML-DSA, whose rows are
-    # newer than the committed reference, so a green gate is not read as
-    # covering them. They are gated from the next mode=reference run on.
-    unguarded = sorted(
-        key for key in current
-        if key.startswith(f"syscall/{MLDSA_VERIFY_FAMILY}/")
-        and key not in reference["guards"])
-    if unguarded:
-        print(f"note: {len(unguarded)} ML-DSA-65 row(s) measured but absent "
-              "from the reference, so not gated:")
-        print("  " + ", ".join(unguarded))
-        print("  Regenerating the reference (mode=reference) adds their "
-              "guards.")
+    # reference simply predates it. Said out loud for the ML-DSA and
+    # frame-copy rows, which are newer than the committed reference, so a
+    # green gate is not read as covering them. They are gated from the next
+    # mode=reference run on.
+    for prefix, label in ((f"syscall/{MLDSA_VERIFY_FAMILY}/", "ML-DSA-65"),
+                          ("copy/", "frame-copy")):
+        unguarded = sorted(key for key in current
+                           if key.startswith(prefix)
+                           and key not in reference["guards"])
+        if unguarded:
+            print(f"note: {len(unguarded)} {label} row(s) measured but absent "
+                  "from the reference, so not gated:")
+            print("  " + ", ".join(unguarded))
+            print("  Regenerating the reference (mode=reference) adds their "
+                  "guards.")
     if not failures:
         print(f"{len(reference['guards'])} guard(s) hold.")
         return 0
