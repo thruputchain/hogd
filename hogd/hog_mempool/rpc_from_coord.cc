@@ -591,7 +591,7 @@ MempoolCoordinatorRpc::submit_unvetted(ParallelSignedTransactionBatch batch,
             (*outcomes)[(*original_indices)[i]] =
                 SchedGatewaySubmitOutcome::SchedGatewaySubmitRetryable;
 
-            co_await scheduler_->record_transaction_outcome(
+            scheduler_->record_transaction_outcome(
                 tx_hash,
                 /*status=*/
                 SchedulerTransactionStatus::SchedulerTransactionRetry,
@@ -1604,7 +1604,8 @@ MempoolCoordinatorRpc::add_finish_nominating_block_nodes(
             .block_height = db_tip.value.proposal_header.block_height + 1,
             .txs_hash = txset_hash.get(),
             .storage_hash = cache.db_tip.value.proposal_header.storage_hash,
-            .events_hash = cache.db_tip.value.proposal_header.events_hash};
+            .events_hash = cache.db_tip.value.proposal_header.events_hash,
+            .outbound_hash = {}};
         co_return;
       });
   return nodes;
@@ -1681,14 +1682,14 @@ MempoolCoordinatorRpc::schedulercoord_propose_block(BlockID parent_id,
   co_await cg(nominated_block_cache_lock_);
 
   if (last_committed_block_.id != parent_id) {
-    info("schedulercoord_nominate ret");
+    debug("schedulercoord_nominate ret");
     co_return SchedulerProposalResult(
         SchedulerProposalOutcome::SchedulerProposalError);
   }
   if (last_committed_block_.value.proposal_header.block_height < 1) {
     // Heights 0 and 1 are reserved for genesis initialization and the genesis
     // ceremony. Ordinary nomination starts at height 2.
-    info("schedulercoord_nominate ret");
+    debug("schedulercoord_nominate ret");
     co_return SchedulerProposalResult(
         SchedulerProposalOutcome::SchedulerProposalError);
   }
@@ -1707,7 +1708,7 @@ MempoolCoordinatorRpc::schedulercoord_propose_block(BlockID parent_id,
     // A block was nominated by this node and not yet committed or abandoned.
     // [schedulercoord_commit_block()] needs to be called before this node can
     // nominate another block.
-    info("schedulercoord_nominate ret");
+    debug("schedulercoord_nominate ret");
     co_return SchedulerProposalResult(
         SchedulerProposalOutcome::SchedulerProposalError);
   }
@@ -1865,7 +1866,7 @@ MempoolCoordinatorRpc::schedulercoord_propose_block(BlockID parent_id,
 
   const bool initialized_block = initialize_block_nodes.initialized.get();
   if (!initialized_block) {
-    info("schedulercoord_nominate ret");
+    debug("schedulercoord_nominate ret");
     co_return SchedulerProposalResult(
         SchedulerProposalOutcome::SchedulerProposalError);
   }
@@ -1900,8 +1901,10 @@ MempoolCoordinatorRpc::schedulercoord_propose_block(BlockID parent_id,
       .value = std::move(value),
       .default_wallet = last_committed_block_.default_wallet,
       .network_config = last_committed_block_.network_config};
-  info("schedulercoord_nominate ret");
-  co_return nominated_block_cache_.proposal_result;
+  debug("schedulercoord_nominate ret");
+  // The reply owns its encoded batches. Commit retains its own transactions
+  // and DB tip, and the next nomination reconstructs the cached reply.
+  co_return std::move(nominated_block_cache_.proposal_result);
 }
 
 x23::Async<GenesisCeremonyResult>
@@ -2121,6 +2124,7 @@ MempoolCoordinatorRpc::schedulercoord_commit_genesis_ceremony(
         .txs_hash = get_txset_hash(cache.result_tx_hashes),
         .storage_hash = db_close.block().storage_hash,
         .events_hash = event_close.root_hash(),
+        .outbound_hash = {},
     };
     committed_proposal_txs = proposed.proposal.transactions;
     value = ConsensusValue{
@@ -2419,7 +2423,7 @@ MempoolCoordinatorRpc::schedulercoord_validate_block(BlockID parent_id,
     co_await decrement_num_validations_in_progress();
     validation_outcome =
         SchedulerValidationOutcome::SchedulerValidationTooLateToValidate;
-    info("schedulercoord_validate ret");
+    debug("schedulercoord_validate ret");
     co_return SchedulerValidationResult(
         SchedulerValidationOutcome::SchedulerValidationTooLateToValidate);
   }
@@ -2427,7 +2431,7 @@ MempoolCoordinatorRpc::schedulercoord_validate_block(BlockID parent_id,
     // Heights 0 and 1 are established outside ordinary validation.
     co_await decrement_num_validations_in_progress();
     validation_outcome = SchedulerValidationOutcome::SchedulerValidationInvalid;
-    info("schedulercoord_validate ret");
+    debug("schedulercoord_validate ret");
     co_return SchedulerValidationResult(
         SchedulerValidationOutcome::SchedulerValidationInvalid);
   }
@@ -2437,7 +2441,7 @@ MempoolCoordinatorRpc::schedulercoord_validate_block(BlockID parent_id,
     co_await decrement_num_validations_in_progress();
     validation_outcome =
         SchedulerValidationOutcome::SchedulerValidationUnknownParentBlock;
-    info("schedulercoord_validate ret");
+    debug("schedulercoord_validate ret");
     co_return SchedulerValidationResult(
         SchedulerValidationOutcome::SchedulerValidationUnknownParentBlock);
   }
@@ -2452,14 +2456,14 @@ MempoolCoordinatorRpc::schedulercoord_validate_block(BlockID parent_id,
     co_await decrement_num_validations_in_progress();
     validation_outcome =
         SchedulerValidationOutcome::SchedulerValidationUnknownParentBlock;
-    info("schedulercoord_validate ret");
+    debug("schedulercoord_validate ret");
     co_return SchedulerValidationResult(
         SchedulerValidationOutcome::SchedulerValidationUnknownParentBlock);
   }
   if (proposal.header.network_hash != network_hash_) {
     co_await decrement_num_validations_in_progress();
     validation_outcome = SchedulerValidationOutcome::SchedulerValidationInvalid;
-    info("schedulercoord_validate ret");
+    debug("schedulercoord_validate ret");
     co_return SchedulerValidationResult(
         SchedulerValidationOutcome::SchedulerValidationInvalid);
   }
@@ -2931,7 +2935,7 @@ MempoolCoordinatorRpc::schedulercoord_validate_block(BlockID parent_id,
     graph_dot << validation_dag.dot();
   }
   if (log_validation_return) {
-    info("schedulercoord_validate ret");
+    debug("schedulercoord_validate ret");
   }
   co_return result;
 }
@@ -3089,7 +3093,7 @@ MempoolCoordinatorRpc::schedulercoord_commit_block_impl(
                             /*remove_from_scheduler_size=*/0);
           // A block with ID [block_id] was neither nominated nor validated, so
           // it cannot be committed.
-          info("schedulercoord_commit_block ret");
+          debug("schedulercoord_commit_block ret");
           // This is a failure caused by an external user, not an internal
           // commit failure.
           fatal_commit_cleanup.disarm();
@@ -3155,7 +3159,7 @@ MempoolCoordinatorRpc::schedulercoord_commit_block_impl(
         }
         CHECK_PTR(commit_plan.committed_cache);
         if (commit_plan.committed_cache->db_tip.value != expected_value) {
-          info("schedulercoord_commit_block ret");
+          debug("schedulercoord_commit_block ret");
           invalid_consensus_value = true;
           commit_outcome =
               SchedulerCommitOutcome::SchedulerCommitInvalidConsensusValue;
@@ -3339,7 +3343,7 @@ MempoolCoordinatorRpc::schedulercoord_commit_block_impl(
                i++) {
             const ExecResult result =
                 nominated_block_cache_.failed_tx_results[i];
-            co_await scheduler_->record_transaction_outcome(
+            scheduler_->record_transaction_outcome(
                 /*tx_hash=*/nominated_block_cache_.failed_tx_hashes[i],
                 /*status=*/transaction_status_for_exec(result),
                 /*height=*/expected_value.proposal_header.block_height,
@@ -3435,7 +3439,7 @@ MempoolCoordinatorRpc::schedulercoord_commit_block_impl(
                               .consensus_value = last_committed_block_.value});
         emit_commit_stats(CommitMetricsOutcome::kOk, reenqueue_size,
                           remove_from_scheduler_size);
-        info("schedulercoord_commit_block ret");
+        debug("schedulercoord_commit_block ret");
         MempoolMetrics::instance().block_transactions.record(
             static_cast<double>(committed_tx_count));
         MempoolMetrics::instance().block_transaction_bytes.record(

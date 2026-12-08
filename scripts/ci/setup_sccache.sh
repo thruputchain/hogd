@@ -33,7 +33,9 @@ hogd_install_sccache() {
     mkdir -p "$install_dir" || return
     temporary="$(mktemp -d "$install_dir/.install.XXXXXX")" || return
     archive="sccache-v$version-$target"
-    if ! curl --fail --location --retry 3 --silent --show-error \
+    # --retry alone retries only timeouts, 408, 429 and 5xx; GitHub's release
+    # downloads have also failed jobs with a bare HTTP 618.
+    if ! curl --fail --location --retry 3 --retry-all-errors --silent --show-error \
       "https://github.com/mozilla/sccache/releases/download/v$version/$archive.tar.gz" \
       --output "$temporary/archive.tar.gz" ||
       ! python3 -c '

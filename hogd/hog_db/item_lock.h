@@ -80,14 +80,25 @@ public:
   HogDbStatus<int128_t> commit_change(ItemChange change,
                                       const LockContext &ctx) noexcept;
 
-  void add_committed_balance_credit(int128_t delta);
+  // Credits [delta] to the committed value of a balance: a storage refund.
+  //
+  // A refund is not a reservation (#4095). It is not admitted against what
+  // other transactions hold on this lock, and it takes no add-capacity from
+  // them. If no change has committed on the lock yet, the credit is its first
+  // commit, whether or not other transactions hold the lock, and it is refused
+  // only if it would take the snapshot balance past INT128_MAX. A lock that
+  // holds something other than a balance refuses the credit in any state. A
+  // refused credit changes nothing.
+  HogDbStatus<void> commit_balance_credit(int128_t delta,
+                                          const LockContext &ctx);
 
   HogDbStatus<void> stage_committed_changes(const LockContext &ctx,
                                             ChangeSet &changes) const;
 
   // A view of the concurrently-inserted entry at [index], or nullopt if this
-  // lock is unfinalized or holds no RCQ.  See
-  // RetrocausalQueueLock::get_concurrent_entry.
+  // lock is unfinalized, holds no RCQ, or was committed permanently exclusive
+  // (no later transaction in the block can lock the queue to observe the
+  // entry).  See RetrocausalQueueLock::get_concurrent_entry.
   std::optional<x23::BufView> get_concurrent_entry(uint32_t index) const;
 
   bool is_finalized() const
@@ -217,12 +228,24 @@ private:
   // This version of the implementation uses the mutex up until the first
   // transaction commits. Concurrent-entry readers must treat kUncommitted as
   // not yet published and return std::nullopt without inspecting
-  // lock_contents_. After publication, lock_contents_ no longer changes
+  // lock_contents_; they also return std::nullopt for
+  // kFinalizedPermamentExclusiveLock (see get_concurrent_entry). After
+  // publication, lock_contents_ no longer changes
   // between variants, and the contents of the variant can be operated on
   // directly.
   std::atomic<uint32_t> lock_state_ = kUncommitted;
   uint32_t pending_refcount_ = 0;
   x23::TestLock lock_;
+
+  // New members must be trivially destructible (snapshot_cost_ also covers
+  // the union's int128_t members).
+  static_assert(
+      std::is_trivially_destructible_v<decltype(snapshot_cost_)> &&
+          std::is_trivially_destructible_v<decltype(snapshot_type_)> &&
+          std::is_trivially_destructible_v<decltype(lock_state_)> &&
+          std::is_trivially_destructible_v<decltype(pending_refcount_)> &&
+          std::is_trivially_destructible_v<decltype(lock_)>,
+      "BlockTX::addr_balance_locks_ never destroys its ItemLocks");
 };
 
 // should be less than two cache lines.

@@ -2,10 +2,12 @@
 
 #include <latch>
 #include <mutex>
+#include <new>
 #include <thread>
 #include <vector>
 
 #include "hogd/base/perthread.h"
+#include "hogd/base/test_support/alloc_fault.h"
 
 namespace hogd {
 
@@ -89,6 +91,59 @@ TEST(PerThreadTest, CounterResize)
 
   EXPECT_EQ(cnt.get(), 1);
   EXPECT_EQ(cnt2.get(), 1);
+}
+
+// A value type no other test uses, so only this test's threads hold one.
+struct FaultedValue {
+  int value = 0;
+};
+
+// A thread whose first touch fails to allocate holds no values, so it must not
+// stay registered: it would be registered again on its next touch, and if it
+// exited instead, for_each would visit its thread-local storage after the
+// thread had gone.
+TEST(PerThreadTest, FailedFirstTouchLeavesNoRegistration)
+{
+#if HOGD_SANITIZER_OWNS_OPERATOR_NEW
+  GTEST_SKIP() << "faulting an allocation means replacing the global operator "
+                  "new, which the sanitizer runtime already defines";
+#else
+  PerThread<FaultedValue> values;
+
+  // Fault the first allocation of each thread's first touch. That is the resize
+  // of the thread's values, unless the list of registered threads is full and
+  // has to grow first. The first thread's successful retouch leaves room in it,
+  // so the second thread's fault always lands on the resize.
+  for (int round = 0; round < 2; ++round) {
+    bool faulted = false;
+    std::latch touched(1);
+    std::latch exit(1);
+    std::jthread thread([&] {
+      {
+        test::ScopedAllocationFailure fail_first_allocation(0);
+        try {
+          values.populate();
+        } catch (const std::bad_alloc &) {
+          faulted = true;
+        }
+      }
+      values.populate();
+      touched.count_down();
+      exit.wait();
+    });
+
+    touched.wait();
+    int visited = 0;
+    {
+      std::unique_lock ul = values.lock_threads();
+      values.for_each(ul, [&visited](const FaultedValue &) { ++visited; });
+    }
+    exit.count_down();
+    thread.join();
+    EXPECT_TRUE(faulted) << "round " << round;
+    EXPECT_EQ(visited, 1) << "round " << round;
+  }
+#endif
 }
 
 } // namespace hogd
