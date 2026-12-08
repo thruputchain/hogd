@@ -21,6 +21,7 @@
 #include "hogd/hog_db/hog_types.h"
 #include "hogd/hog_db/item_change.h"
 #include "hogd/hog_db/status.h"
+#include "outbound_queue.hh"
 #include "retrocausal_queue.hh"
 #include "rpc_types.hh"
 #include "storage_item.hh"
@@ -176,13 +177,19 @@ public:
                                               RetrocausalQueueDelta &&delta,
                                               StorageDeltaFlagSet flags);
 
-  // request_outbox requests to append [messages] to the outbox of the
-  // contract at [addr]. [messages] is every message this transaction appends
-  // to that outbox, including those of earlier requests. Fails with kConflict
+  // request_outbox requests to insert [payloads] into the outbound queue of
+  // the contract at [addr], as the messages of transaction [tx_hash].
+  // [payloads] is every payload this transaction inserts there and has not
+  // discarded, in insert order, including those of earlier requests.
+  //
+  // OutboundMessagePayload holds at most kMaxOutboundMessageLen bytes, so no
+  // payload is too long. When proposing, fails with kConflict
   // (CapacityExceeded) if the outbox would hold more messages in this block
-  // than BlockTX::max_outbox_block_messages().
-  HogDbStatus<void> request_outbox(Address const &addr,
-                                   std::vector<OutboxMessage> messages);
+  // than BlockTX::max_outbox_block_messages(); a validator checks the limit
+  // when the block closes instead.
+  HogDbStatus<void>
+  request_outbox(Address const &addr, TransactionHash const &tx_hash,
+                 std::vector<OutboundMessagePayload> payloads);
 
   void assert_is_valid() const noexcept;
 

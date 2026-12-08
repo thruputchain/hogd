@@ -41,6 +41,7 @@
 #include "hogd/hog_db/hog_types.h"
 #include "hogd/hog_db/status.h"
 #include "hogd/storage_cost/storage_cost_model.h"
+#include "outbound_queue.hh"
 #include "retrocausal_queue.hh"
 #include "storage_item.hh"
 #include "transaction.hh"
@@ -529,33 +530,50 @@ namespace hogd {
 
 static_assert(hogd::is_item<hogd::RetrocausalQueueIt>);
 
-// One message appended to an outbox.
-using OutboxMessage = std::vector<std::byte>;
-
-// OutboxIt is the set of messages a transaction appends to an outbox: every
-// message the transaction has appended so far, not just the latest. Appends
-// from different transactions commute, so they never conflict on their
-// contents; they compete only for the outbox's per-block message limit, which
-// OutboxLock enforces. An outbox change is never exclusive.
+// OutboxIt is what one transaction inserts into one contract's outbound queue
+// (protocol outbound_queue.x): the payloads of every OutboundQueueInsert the
+// transaction has made there and not discarded, in insert order, so that a
+// payload's index is its OutboundMessage::nonce. Each request carries all of
+// them, not just the latest.
+//
+// Inserts from different transactions commute, so they never conflict on their
+// contents; they compete only for the sender's per-block message limit,
+// max_outbound_queue_block_entries, which OutboxLock enforces. An outbox change
+// is never exclusive.
 //
 // Outboxes are never written to the DB and have no storage cost. At block
-// close the committed messages go into the outbox merkle trie instead.
+// close the committed messages go into the block's trie of outbound messages
+// instead.
 class OutboxIt {
 public:
-  OutboxIt(std::vector<OutboxMessage> messages) : messages_(std::move(messages))
+  OutboxIt(TransactionHash const &tx_hash,
+           std::vector<OutboundMessagePayload> payloads)
+    : tx_hash_(tx_hash), payloads_(std::move(payloads))
   {}
 
-  // Appends always commute. The narrowed change carries its own message set,
-  // which replaces the earlier one; OutboxLock reserves capacity for exactly
-  // that set, and rolling back to an earlier (smaller) set only gives
-  // capacity back, so no high-water mark is needed.
-  static HogDbStatus<bool> narrow(const OutboxIt & /*earlier*/) { return true; }
+  // Inserts always commute. The narrowed change carries its own payloads,
+  // which replace the earlier ones; OutboxLock reserves capacity for exactly
+  // those, and rolling back to an earlier (shorter) list only gives capacity
+  // back, so no high-water mark is needed. Both changes come from one
+  // transaction, so they must name the same one.
+  HogDbStatus<bool> narrow(const OutboxIt &earlier) const
+  {
+    if (tx_hash_ != earlier.tx_hash_) {
+      return HogDbError(HogDbCode::kInvalidExecutorBehavior);
+    }
+    return true;
+  }
 
-  std::vector<OutboxMessage> const &messages() const { return messages_; }
-  uint64_t message_count() const { return messages_.size(); }
+  TransactionHash const &tx_hash() const { return tx_hash_; }
+  std::vector<OutboundMessagePayload> const &payloads() const
+  {
+    return payloads_;
+  }
+  uint64_t message_count() const { return payloads_.size(); }
 
 private:
-  std::vector<OutboxMessage> messages_;
+  TransactionHash tx_hash_;
+  std::vector<OutboundMessagePayload> payloads_;
 
   friend class OutboxLock;
 };
@@ -567,8 +585,8 @@ template<> struct std::formatter<hogd::OutboxIt> {
 
   static auto format(const hogd::OutboxIt &outbox, auto &ctx)
   {
-    return format_to(ctx.out(), "OutboxIt{{messages: {}}}",
-                     outbox.message_count());
+    return format_to(ctx.out(), "OutboxIt{{tx_hash: {}, messages: {}}}",
+                     x23::show(outbox.tx_hash()), outbox.message_count());
   }
 };
 
