@@ -1,4 +1,0 @@
-# Config for `cargo cooldown-check`: the same 8 days as
-# hogd/rust/.cargo/cooldown.toml.
-
-cooldown_minutes = 11520 # 8 days
