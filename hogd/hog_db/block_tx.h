@@ -14,12 +14,12 @@
 #include "hogd/crypto/crypto.h"
 #include "hogd/hog_db/background_commit_worker.h"
 #include "hogd/hog_db/change_set.h"
+#include "hogd/hog_db/contract_refcount.h"
 #include "hogd/hog_db/hog_db_dao.h"
 #include "hogd/hog_db/hog_types.h"
 #include "hogd/hog_db/item_change.h"
 #include "hogd/hog_db/item_lock.h"
 #include "hogd/hog_db/item_lock/concepts.h"
-#include "hogd/hog_db/item_lock/contract_refcount_lock.h"
 #include "hogd/hog_db/status.h"
 #include "hogd/storage_cost/storage_cost_model.h"
 #include "types.hh"
@@ -95,11 +95,11 @@ public:
                                       ItemChange change,
                                       std::vector<SHA256Hash> *refcount_bumps);
 
-  // Adds one to the block's refcount for contract code [hash], setting it up
-  // on first use. noexcept, failing with kInternal: InvokeTX::commit bumps
-  // after the transaction's other keys have committed, so a throw would leave
-  // the transaction half applied in a block that is still in use. A returned
-  // error poisons the block instead.
+  // Adds one to the block's refcount for contract code [hash], reading the
+  // parent count on first use. noexcept, failing with kInternal:
+  // InvokeTX::commit bumps after the transaction's other keys have committed,
+  // so a throw would leave the transaction half applied in a block that is
+  // still in use. A returned error poisons the block instead.
   HogDbStatus<void> bump_contract_refcount(const SHA256Hash &hash) noexcept;
 
   // Returns kStaleBlock if the credit cannot be admitted because a sibling
@@ -150,6 +150,11 @@ private:
     {
       return std::hash<ItemKey>{}(key);
     }
+    size_t operator()(const SHA256Hash &key) const
+    {
+      static SipHash24 hasher;
+      return hasher(std::as_bytes(std::span(key)));
+    }
   };
 
   HogDbDAO &db_;
@@ -160,6 +165,10 @@ private:
                 ValueDisposal::kSkipDestructors>
       addr_balance_locks_;
   ConcurrentMap<ItemKey, ItemLock, SipHash24Hasher> item_locks_;
+  // The refcounts that bump_contract_refcount moves, by code hash. Deploys are
+  // rare, so a small table.
+  ConcurrentMap<SHA256Hash, ContractRefcount, SipHash24Hasher>
+      contract_refcounts_{1024};
   BackgroundCommitWorker &background_commit_worker_;
   BlockHeight block_height_;
   std::optional<ChangeSet> changeset_;
