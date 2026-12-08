@@ -251,6 +251,9 @@ generate_engine_only_program(uint64_t seed)
   code.push_back(
       test_program::addi(13, 0, 40 + static_cast<int32_t>(rng() % 40)));
   code.push_back(test_program::store(12, 13, 0, 2)); // addi+sw
+  // Separator: keeps the two stores from forming an sw run, which would take
+  // the first store from the addi+sw pair.
+  code.push_back(test_program::op(3, 1, 2, 0, 0x00));
   code.push_back(test_program::store(12, 13, 4, 2)); // sw+addi
   code.push_back(test_program::addi(12, 12, 4));
   code.push_back(test_program::addi(14, 12, -4));
@@ -263,6 +266,42 @@ generate_engine_only_program(uint64_t seed)
   code.push_back(test_program::op(20, 15, 19, 0, 0x00)); // lw feeds rs2
   code.push_back(test_program::load(18, 2, 12, -4));
   code.push_back(test_program::store(12, 18, 8, 2)); // lw+sw
+  // lw runs: ascending words off x12 of random length 2..5, a separator, then
+  // a descending pair. Both stay inside the region written above.
+  {
+    const auto ascending = static_cast<int32_t>(2 + (rng() % 4));
+    for (int32_t k = 0; k < ascending; ++k) {
+      code.push_back(test_program::load(static_cast<uint8_t>(21 + k), 2, 12,
+                                        -4 + (4 * k)));
+    }
+    code.push_back(test_program::op(3, 1, 2, 0, 0x00)); // separator add
+    code.push_back(test_program::load(26, 2, 12, 4));
+    code.push_back(test_program::load(27, 2, 12, 0)); // descending lw run
+  }
+  // sw runs over the same words: ascending of random length 2..5, a
+  // separator, then a descending pair.
+  {
+    const auto ascending = static_cast<int32_t>(2 + (rng() % 4));
+    for (int32_t k = 0; k < ascending; ++k) {
+      code.push_back(test_program::store(12, static_cast<uint8_t>(27 - k),
+                                         -4 + (4 * k), 2));
+    }
+    code.push_back(test_program::op(3, 1, 2, 0, 0x00)); // separator add
+    code.push_back(test_program::store(12, 21, 4, 2));
+    code.push_back(test_program::store(12, 22, 0, 2)); // descending sw run
+  }
+  // sb runs over the same bytes: ascending of random length 2..5, a
+  // separator, then a descending pair.
+  {
+    const auto ascending = static_cast<int32_t>(2 + (rng() % 4));
+    for (int32_t k = 0; k < ascending; ++k) {
+      code.push_back(
+          test_program::store(12, static_cast<uint8_t>(23 + k), 1 + k, 0));
+    }
+    code.push_back(test_program::op(3, 1, 2, 0, 0x00)); // separator add
+    code.push_back(test_program::store(12, 24, 9, 0));
+    code.push_back(test_program::store(12, 25, 8, 0)); // descending sb run
+  }
 
   // auipc+jalr fused head path: target is the instruction after one skipped
   // slot. The jalr link register is nonzero to cover link visibility.

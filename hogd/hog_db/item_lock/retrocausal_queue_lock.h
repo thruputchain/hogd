@@ -119,6 +119,8 @@ private:
   // This is used when calculating marginal storage costs for a committing delta
   // in commit_change.
   ssize_t committed_element_count_delta_{0};
+  // Set by the first commit_change on this lock, under mtx_.
+  bool has_committed_{false};
 
   struct EntryTracking {
     uint32_t insert_count = 0;

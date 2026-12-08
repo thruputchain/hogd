@@ -30,6 +30,17 @@ directories.
 
 ## Current contracts
 
+- `input_alias_test` — which memory arguments of a syscall may overlap:
+  inputs may share bytes with each other, an output may share bytes with
+  nothing, and a zero-length span overlaps only a range it lies strictly
+  inside. Each method places its arguments with raw argument words and asserts
+  on the results itself. Driven by
+  `hogd/hog_exec/runtime/input_alias_test_rv32_test.cc`.
+- `math_syscall_test`: U256Sqrt, U256MulDivRem and U128MulDivRem. The host
+  test picks operands and checks the results; the guest checks each syscall
+  against the SDK's software arithmetic, a zero divisor, and which arguments
+  may overlap. Driven by
+  `hogd/hog_exec/runtime/syscall_tests/math_syscall_test_rv32_test.cc`.
 - `tx_context_test` — transaction-context syscalls: GetSourceTransactionHash,
   GetBlockHeight, and the valid-statistic side of GetTransactionStatistics.
   Driven by `hogd/hog_exec/runtime/tx_context_tests.cc`.
@@ -75,3 +86,8 @@ directories.
   invokes `impl_erc165!()` (`thruput-erc165-if`), so it is the reference for
   the native token's `supports_interface` / `supports_interfaces` answers.
   Driven by `hogd/hog_exec/runtime/erc20_permit_parity_test.cc`.
+- `simple_wallet_mldsa` — `simple_wallet` (in `integration_test_contracts/`)
+  with an ML-DSA-65 owner key: `do_action(signature, invocation_bytes)`
+  checks the signature in the contract through VerifySignature, then makes
+  the call. The ERC20 load generator drives it when asked for ML-DSA-65
+  signatures (`hogd/loadgen/erc20_experiment.h`).
