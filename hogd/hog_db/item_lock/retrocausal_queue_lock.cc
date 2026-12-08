@@ -124,9 +124,7 @@ RetrocausalQueueLock::try_atomic_change_lock(const change_type *before,
   if (!after) {
     // Undo the changes from before.
     CHECK(before != nullptr);
-    auto const &delta = before->delta();
-
-    if (delta.consume) {
+    if (before->holds_consumer_slot()) {
       consumed_.store(false, std::memory_order_relaxed);
     }
 
@@ -151,8 +149,8 @@ RetrocausalQueueLock::try_atomic_change_lock(const change_type *before,
 
   // Check strict single-consumer constraint
   const bool this_tx_already_consumed =
-      (before != nullptr && before->delta().consume != nullptr);
-  if (delta.consume) {
+      (before != nullptr && before->holds_consumer_slot());
+  if (after->holds_consumer_slot()) {
     if (consumed_.load(std::memory_order_relaxed) &&
         !this_tx_already_consumed) {
       // We must abort to maintain MPSC semantics. If this tx has not consumed
@@ -176,8 +174,8 @@ RetrocausalQueueLock::try_atomic_change_lock(const change_type *before,
     // NOTE: this undo is defensive. Today this branch is only reachable via
     // pop_subtransactions, whose lock call has new_entries <=
     // previous_entries (shrink) and thus never hits the overflow check -
-    // no failure path exists downstream. RetrocausalQueueIt::narrow() in
-    // item_change.cc blocks forward drops. The undo preserves the
+    // no failure path exists downstream. RetrocausalQueueIt::narrow() keeps
+    // holds_consumer_slot() set across forward pushes. The undo preserves the
     // "ScopedUndo owns rollback" invariant so any future edit that adds a
     // fallible step after this point stays correct automatically.
     undo.push([this] { consumed_.store(true, std::memory_order_relaxed); });
@@ -426,10 +424,12 @@ RetrocausalQueueLock::commit_change(bool /*did_finalize*/,
         static_cast<uint64_t>(live_entries));
   };
 
-  // If no delta has been applied to this lock, use the snapshot cost.
-  const int128_t cost_before = (added_entries_.empty() && !consume_delta_)
-                                   ? snapshot_cost
-                                   : calculate_cost();
+  // The first commit on this lock replaces the snapshot item, so its cost
+  // starts from the snapshot cost.  Later commits start from the current RCQ
+  // cost, even if earlier commits only recorded observations (#4977).
+  const bool first_commit = !has_committed_;
+  has_committed_ = true;
+  const int128_t cost_before = first_commit ? snapshot_cost : calculate_cost();
 
   auto &delta = change.delta_;
 
@@ -442,6 +442,11 @@ RetrocausalQueueLock::commit_change(bool /*did_finalize*/,
   size_t excess_reserved = change.max_insert_count() - elements_added;
   if (excess_reserved > 0) {
     reserved_entry_count_.fetch_sub(excess_reserved, std::memory_order_relaxed);
+  }
+
+  // Likewise release a consumer slot kept only for rollback.
+  if (change.holds_consumer_slot() && !has_consume) {
+    consumed_.store(false, std::memory_order_relaxed);
   }
 
   // Track per-entry accounting while entries are still readable.

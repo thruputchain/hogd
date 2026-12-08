@@ -27,6 +27,7 @@
 #include "hogd/hog_exec/components/auth_subtoken.h"
 #include "hogd/hog_exec/components/execution_mode.h"
 #include "hogd/hog_exec/components/new_contract_set.h"
+#include "hogd/hog_exec/components/transaction_stats.h"
 #include "hogd/hog_exec/runtime/event_server_proxy.h"
 #include "hogd/hog_exec/runtime/invocation_frame.h"
 #include "hogd/hog_exec/runtime/item/database_proxy.h"
@@ -35,7 +36,6 @@
 #include "hogd/hog_exec/runtime/runtime.h"
 #include "hogd/hog_exec/runtime/rv32/stack_usage.h"
 #include "hogd/hog_exec/runtime/syscall_meta_concept.h"
-#include "hogd/hog_exec/runtime/transaction_stats.h"
 #include "invoke_flag.hh"
 #include "retrocausal_queue.hh"
 #include "rpc_types.hh"
@@ -113,13 +113,15 @@ public:
                     ExecutionModeCtor execution_mode_ctor,
                     RuntimeContext &runtime_context) = delete;
 
-  // Constructor for test harness, mock infrastructure
+  // Constructor for views, test harness, mock infrastructure.
+  // `block_timepoint` is what GetBlockTimepoint reports: there is no
+  // transaction's block to take it from, so the caller states it.
   SystemCallHandler(StorageSnapshotCache &snapshot_cache,
                     PerTransactionDatabaseProxy db_proxy,
                     PerTransactionEventServerProxy event_server_proxy,
                     ExecutionModeCtor execution_mode_ctor,
                     RuntimeContext &runtime_context, AuthClaim auth_claim,
-                    SHA256Hash source_tx_hash);
+                    SHA256Hash source_tx_hash, TimePoint block_timepoint);
 
   // Disable move and copy.
   SystemCallHandler(SystemCallHandler &&ll) = delete;
@@ -391,6 +393,11 @@ public:
   [[nodiscard]] x23::Async<SystemStatus<SyscallStatus<ContractAddress>>>
   deploy_contract(SHA256Hash const &nonce, SHA256Hash const &contract_hash);
 
+  // GetContractHash: the hash of the code an invoke() of addr (the active
+  // frame's address if null) would run, else StorageKeyNotExist.
+  [[nodiscard]] x23::Async<SystemStatus<SyscallStatus<SHA256Hash>>>
+  get_contract_hash(ContractAddress const *addr);
+
   bool is_read_only() const
   {
     return invocation_frame_stack_.is_active_frame_read_only();
@@ -408,7 +415,7 @@ public:
   // The returned span is only valid until another storage item is accessed.
   [[nodiscard]] x23::Async<SystemStatus<StorageRead<std::span<const uint8_t>>>>
   get_bytestring(StorageKeyContractData const &storage_key);
-  [[nodiscard]] x23::Async<SystemStatus<SyscallStatus<void>>>
+  [[nodiscard]] SystemStatus<SyscallStatus<void>>
   set_bytestring(StorageKeyContractData const &storage_key,
                  std::span<const std::byte> input_bytestring);
 
@@ -421,12 +428,12 @@ public:
       SystemStatus<StorageRead<std::pair<std::optional<int128_t>, int128_t>>>>
   get_nnint(StorageKeyContractData const &storage_key, bool load_from_snapshot);
 
-  [[nodiscard]] x23::Async<SystemStatus<SyscallStatus<void>>>
+  [[nodiscard]] SystemStatus<SyscallStatus<void>>
   set_nnint(StorageKeyContractData const &storage_key,
             std::optional<int128_t> set_value, const int128_t &add_value);
 
   // === Delete syscall ===
-  [[nodiscard]] x23::Async<SystemStatus<SyscallStatus<void>>>
+  [[nodiscard]] SystemStatus<SyscallStatus<void>>
   delete_object(StorageKeyContractData const &storage_key);
 
   // === Storage flags syscalls ===
@@ -456,16 +463,16 @@ public:
   peek_native_token_balance_load_gas(ContractAddress const &contract_address);
   [[nodiscard]] x23::Async<SystemStatus<StorageRead<int128_t>>>
   get_native_token_balance(ContractAddress const &contract_address);
-  [[nodiscard]] x23::Async<SystemStatus<SyscallStatus<void>>>
+  [[nodiscard]] SystemStatus<SyscallStatus<void>>
   modify_native_token_balance(ContractAddress const &contract_address,
                               int128_t transfer_amount);
 
   // == Authentication syscalls ==
-  [[nodiscard]] x23::Async<SystemStatus<SyscallStatus<void>>>
+  [[nodiscard]] SystemStatus<SyscallStatus<void>>
   change_public_key_registration(uint32_t key_index,
                                  PublicKeyConfigOpt new_key);
 
-  [[nodiscard]] x23::Async<SystemStatus<SyscallStatus<void>>>
+  [[nodiscard]] SystemStatus<SyscallStatus<void>>
   set_address_required_weight(Weight required_weight);
 
   // Auth token syscalls
@@ -480,9 +487,9 @@ public:
   BlockHeight get_block_height() const;
   NetworkHash const &get_network_hash() const;
 
-  // Served from the BlockExecutionContext the block was opened with: for an
-  // open block the tip is the parent, whose timepoint is the previous block's.
-  TimePoint get_block_timepoint() const;
+  // Fixed at construction: proposal and validation take it from the block's
+  // BlockExecutionContext, a view from its query.
+  TimePoint get_block_timepoint() const { return block_timepoint_; }
 
   // == General access methods ==
   //
@@ -567,6 +574,10 @@ private:
   bool two_phase_commit_failed_{false};
 
   StorageSnapshotCache &snapshot_cache_;
+
+  // What GetBlockTimepoint reports. Per handler rather than read through
+  // snapshot_cache_, so views sharing one snapshot can each run at their own.
+  const TimePoint block_timepoint_;
 
   // Keys this transaction has loaded, rolled-back frames included. See
   // note_item_load().

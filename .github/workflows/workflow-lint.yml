@@ -1,0 +1,21 @@
+# actionlint (with shellcheck and pyflakes on run: blocks), pyflakes on every
+# tracked .py file, and zizmor on the workflows and composite actions.
+# Exceptions live in .github/actionlint.yaml, .github/zizmor.yml and inline
+# `# zizmor: ignore[...]` comments.
+name: Workflow lint
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+jobs:
+  workflow-lint:
+    permissions:
+      contents: read
+    uses: thruputchain/actions/.github/workflows/workflow-lint.yml@1d443428ad57d036a8b8287c90b842ed212768c6

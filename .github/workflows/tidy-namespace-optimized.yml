@@ -21,7 +21,14 @@ env:
   CARGO_BUILD_JOBS: "6"
 
 jobs:
+  # Checks every Rust workspace's dependencies before this workflow builds any.
+  rust-dependencies:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/rust-dependencies.yml
+
   tidy-partition:
+    needs: rust-dependencies
     name: tidy-${{ matrix.partition }}
     runs-on: namespace-profile-hogd-linux-2604 # Must have custom base image configured
     permissions:
@@ -34,13 +41,13 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: namespacelabs/nscloud-checkout-action@v8
+        uses: namespacelabs/nscloud-checkout-action@def520b6c21233362f09c9ceda4352c51cceca26 # v8.2.2
         with:
           persist-credentials: false
           submodules: false # We handle submodules manually for selective init
 
       - name: Configure Namespace Cache
-        uses: namespacelabs/nscloud-cache-action@v1
+        uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1.7.0
         with:
           cache: rust
           path: |
@@ -58,14 +65,18 @@ jobs:
       - name: Configure Tidy Scope
         run: |
           if [ "${{ github.event_name }}" = "pull_request" ]; then
-            echo "TIDY_SCOPE=changed" >> "$GITHUB_ENV"
-            echo "TIDY_BASE_SHA=${{ github.event.pull_request.base.sha }}" >> "$GITHUB_ENV"
-            echo "TIDY_HEAD_SHA=${{ github.event.pull_request.head.sha }}" >> "$GITHUB_ENV"
+            {
+              echo "TIDY_SCOPE=changed"
+              echo "TIDY_BASE_SHA=${{ github.event.pull_request.base.sha }}"
+              echo "TIDY_HEAD_SHA=${{ github.event.pull_request.head.sha }}"
+            } >> "$GITHUB_ENV"
           elif [ "${{ github.event_name }}" = "push" ] &&
             [ "${{ github.event.before }}" != "0000000000000000000000000000000000000000" ]; then
-            echo "TIDY_SCOPE=changed" >> "$GITHUB_ENV"
-            echo "TIDY_BASE_SHA=${{ github.event.before }}" >> "$GITHUB_ENV"
-            echo "TIDY_HEAD_SHA=${{ github.sha }}" >> "$GITHUB_ENV"
+            {
+              echo "TIDY_SCOPE=changed"
+              echo "TIDY_BASE_SHA=${{ github.event.before }}"
+              echo "TIDY_HEAD_SHA=${{ github.sha }}"
+            } >> "$GITHUB_ENV"
           else
             echo "TIDY_SCOPE=full" >> "$GITHUB_ENV"
           fi
@@ -106,12 +117,12 @@ jobs:
             local cache_dir="$HOME/.cache/hogcache/$repo_path"
             if [[ ! -d "$cache_dir" ]]; then
               mkdir -p "$(dirname "$cache_dir")"
-              git clone --mirror --quiet https://github.com/$repo_path.git "$cache_dir"
+              git clone --mirror --quiet "https://github.com/$repo_path.git" "$cache_dir"
             else
               # Update existing mirror
               git -C "$cache_dir" fetch --prune origin 2>/dev/null || true
             fi
-            git config --global url."file://$cache_dir".insteadOf https://github.com/$repo_path.git
+            git config --global url."file://$cache_dir".insteadOf "https://github.com/$repo_path.git"
           }
 
           # Cache the repos we need
@@ -149,15 +160,19 @@ jobs:
         run: |
           # Create conf.sh for scripts/env.sh to pick up gcc-15 and clang-21
           echo 'GCC_CC=gcc-15' > ./scripts/conf.sh
-          echo 'GCC_CXX=g++-15' >> ./scripts/conf.sh
-          echo 'CLANG_CC=/usr/bin/clang-21' >> ./scripts/conf.sh
-          echo 'CLANG_CXX=/usr/bin/clang++-21' >> ./scripts/conf.sh
-          echo 'NPROC=29' >> ./scripts/conf.sh
+          {
+            echo 'GCC_CXX=g++-15'
+            echo 'CLANG_CC=/usr/bin/clang-21'
+            echo 'CLANG_CXX=/usr/bin/clang++-21'
+            echo 'NPROC=29'
+          } >> ./scripts/conf.sh
           chmod u+x ./scripts/conf.sh
 
           # Configure ccache with proper path expansion
-          echo "CCACHE_DIR=$HOME/.cache/ccache" >> $GITHUB_ENV
-          echo "CCACHE_MAXSIZE=10G" >> $GITHUB_ENV
+          {
+            echo "CCACHE_DIR=$HOME/.cache/ccache"
+            echo "CCACHE_MAXSIZE=10G"
+          } >> "$GITHUB_ENV"
 
           # Verify the compilers (should be pre-installed)
           clang-21 --version

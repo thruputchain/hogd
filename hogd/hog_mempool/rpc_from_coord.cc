@@ -591,7 +591,7 @@ MempoolCoordinatorRpc::submit_unvetted(ParallelSignedTransactionBatch batch,
             (*outcomes)[(*original_indices)[i]] =
                 SchedGatewaySubmitOutcome::SchedGatewaySubmitRetryable;
 
-            co_await scheduler_->record_transaction_outcome(
+            scheduler_->record_transaction_outcome(
                 tx_hash,
                 /*status=*/
                 SchedulerTransactionStatus::SchedulerTransactionRetry,
@@ -1901,7 +1901,9 @@ MempoolCoordinatorRpc::schedulercoord_propose_block(BlockID parent_id,
       .default_wallet = last_committed_block_.default_wallet,
       .network_config = last_committed_block_.network_config};
   debug("schedulercoord_nominate ret");
-  co_return nominated_block_cache_.proposal_result;
+  // The reply owns its encoded batches. Commit retains its own transactions
+  // and DB tip, and the next nomination reconstructs the cached reply.
+  co_return std::move(nominated_block_cache_.proposal_result);
 }
 
 x23::Async<GenesisCeremonyResult>
@@ -3339,7 +3341,7 @@ MempoolCoordinatorRpc::schedulercoord_commit_block_impl(
                i++) {
             const ExecResult result =
                 nominated_block_cache_.failed_tx_results[i];
-            co_await scheduler_->record_transaction_outcome(
+            scheduler_->record_transaction_outcome(
                 /*tx_hash=*/nominated_block_cache_.failed_tx_hashes[i],
                 /*status=*/transaction_status_for_exec(result),
                 /*height=*/expected_value.proposal_header.block_height,
