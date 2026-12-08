@@ -305,8 +305,11 @@ generate(Reader &r, char **ids)
       tokens.push_back(id);
     }
   }
-  for (size_t i = 5; i < tokens.size(); ++i)
-    std::cout << clear_id(tokens[i]) << " ";
+  for (size_t i = 5; i < tokens.size(); ++i) {
+    int id = clear_id(tokens[i]);
+    if (!ctx.packet)
+      std::cout << id << " ";
+  }
   std::cout << "\nAND " << ctx.ands << " XOR " << ctx.xors << " table_bytes "
             << ctx.ands * 32 << " peak_live_labels " << inference::arena.peak
             << "\n";
@@ -316,6 +319,22 @@ generate(Reader &r, char **ids)
 int
 main(int argc, char **argv)
 {
+  if (argc == 4 && std::string_view(argv[2]) == "--export") {
+    std::array<std::string, 4> input;
+    std::array<char *, 4> ids;
+    for (size_t i = 0; i < ids.size(); ++i) {
+      if (!(std::cin >> input[i]))
+        return 2;
+      ids[i] = input[i].data();
+    }
+    inference::Transcript packet(argv[3]);
+    ctx.packet = &packet;
+    ctx.start(true);
+    Reader r(argv[1]);
+    generate(r, ids.data());
+    packet.finish();
+    return 0;
+  }
   if (argc != 6 && !(argc == 7 && std::string_view(argv[6]) == "--garble")) {
     std::cerr << "usage: census integer-model token0 token1 token2 token3 "
                  "[--garble]\n";

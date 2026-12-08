@@ -11,6 +11,7 @@ FetchContent_Declare(emp_tool
 FetchContent_MakeAvailable(emp_tool)
 add_executable(garble_tile garble_tile.cc)
 add_executable(inference_circuit circuit.cc)
-foreach(target garble_tile inference_circuit)
+add_executable(tiny_attention tiny_attention.cc)
+foreach(target garble_tile inference_circuit tiny_attention)
     target_link_libraries(${target} PRIVATE emp-tool::emp-tool)
 endforeach()

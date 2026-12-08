@@ -1,0 +1,86 @@
+// Files are created exclusively in a fresh client-only directory. Each frame
+// ends with its own size to permit reverse streaming the hash chain.
+#pragma once
+#include "emp-tool/runtime/core/utils.h"
+#include <array>
+#include <cstdio>
+#include <filesystem>
+#include <stdexcept>
+#include <sys/stat.h>
+#include <vector>
+
+namespace inference {
+class Transcript {
+  std::filesystem::path dir;
+  FILE *program{}, *inputs{}, *outputs{};
+  std::vector<unsigned char> frame;
+  size_t input_count{};
+  static void write(FILE *file, const void *data, size_t n)
+  {
+    if (std::fwrite(data, 1, n, file) != n)
+      throw std::runtime_error("transcript write failed");
+  }
+  void flush()
+  {
+    if (frame.empty())
+      return;
+    unsigned char size[]{(unsigned char)frame.size(),
+                         (unsigned char)(frame.size() >> 8)};
+    write(program, size, 2);
+    write(program, frame.data(), frame.size());
+    write(program, size, 2);
+    frame.clear();
+  }
+
+public:
+  explicit Transcript(const char *path) : dir(path)
+  {
+    if (::mkdir(path, 0700) != 0)
+      throw std::runtime_error("expected a fresh session directory");
+    program = std::fopen((dir / "program").c_str(), "wbx");
+    inputs = std::fopen((dir / "inputs").c_str(), "wbx");
+    outputs = std::fopen((dir / "decoder.private").c_str(), "wbx");
+    if (!program || !inputs || !outputs)
+      throw std::runtime_error("cannot create session files");
+  }
+  void seed(emp::block s) { write(inputs, &s, 16); }
+  void input(unsigned id, emp::block active)
+  {
+    if (id != input_count++ || id >= 64)
+      throw std::runtime_error("unexpected input slot");
+    write(inputs, &active, 16);
+  }
+  void gate(unsigned a, unsigned b, unsigned dst, const emp::block *tables)
+  {
+    if (std::max({a, b, dst}) > UINT16_MAX)
+      throw std::runtime_error("register limit");
+    if (frame.size() + (tables ? 39 : 7) > 2048)
+      flush();
+    frame.push_back(tables != nullptr);
+    for (auto reg : {a, b, dst}) {
+      frame.push_back(reg & 255);
+      frame.push_back(reg >> 8);
+    }
+    if (tables) {
+      auto p = reinterpret_cast<const unsigned char *>(tables);
+      frame.insert(frame.end(), p, p + 32);
+    }
+  }
+  void output(unsigned reg, emp::block zero, emp::block one)
+  {
+    unsigned char id[]{(unsigned char)reg, (unsigned char)(reg >> 8)};
+    write(outputs, id, 2);
+    write(outputs, &zero, 16);
+    write(outputs, &one, 16);
+  }
+  void finish()
+  {
+    flush();
+    for (auto file : {inputs, outputs, program})
+      if (std::fclose(file))
+        throw std::runtime_error("transcript finalization failed");
+    // Presence signals that all three files are complete.
+    std::filesystem::rename(dir / "program", dir / "program.ready");
+  }
+};
+} // namespace inference

@@ -1,4 +1,4 @@
-use crate::{gates, PrivateInference};
+use crate::{gates, pages, PrivateInference};
 use thruput_sdk::*;
 
 pub struct Evaluator;
@@ -60,6 +60,66 @@ impl PrivateInference for Evaluator {
         bytestring_set_exclusive(&header, &state);
     }
 
+    fn evaluate_wide(nonce: u64, cursor: u32, next: &[u8; 32], code: &[u8]) {
+        let (header, wires) = keys(nonce);
+        let mut state = bytestring_get_sized::<60>(&header);
+        assert_eq!(
+            cursor,
+            u32::from_le_bytes(state[48..52].try_into().unwrap())
+        );
+        assert!(state[16..48] != [0; 32] && !code.is_empty());
+        let digest = (b"2pc-wide", next, code).hash();
+        assert_eq!(&state[16..48], digest.as_ref());
+        let mut gate = u64::from_le_bytes(state[52..].try_into().unwrap());
+        pages::run(&wires, gates::label(&state[..16]), &mut gate, code);
+        state[16..48].copy_from_slice(next);
+        state[48..52]
+            .copy_from_slice(&cursor.checked_add(1).unwrap().to_le_bytes());
+        state[52..].copy_from_slice(&gate.to_le_bytes());
+        bytestring_set_exclusive(&header, &state);
+    }
+
+    fn wide_result(nonce: u64, register: u32) -> [u8; 16] {
+        assert!(register <= u32::from(u16::MAX));
+        let (header, wires) = keys(nonce);
+        let state = bytestring_get_sized::<60>(&header);
+        assert_eq!(state[16..48], [0; 32]);
+        assert_ne!(state[52..], u64::MAX.to_le_bytes());
+        let page =
+            bytestring_get_sized::<1024>(&pages::key(&wires, register / 64));
+        let offset = (register % 64) as usize * 16;
+        page[offset..offset + 16].try_into().unwrap()
+    }
+
+    fn page_count(nonce: u64) -> u32 {
+        let (header, wires) = keys(nonce);
+        assert!(bytestring_exists(&header));
+        pages::count(&wires)
+    }
+
+    fn clear_pages(nonce: u64, count: u32) {
+        assert!(count > 0 && count <= 16);
+        let (header, wires) = keys(nonce);
+        assert!(bytestring_exists(&header));
+        // Invalidate continuation before discarding any intermediate labels.
+        let mut state = bytestring_get_sized::<60>(&header);
+        state[16..48].fill(0);
+        state[52..].copy_from_slice(&u64::MAX.to_le_bytes());
+        bytestring_set_exclusive(&header, &state);
+        let end = pages::count(&wires);
+        let start = end.saturating_sub(count).max(1);
+        for page in start..end {
+            let k = pages::key(&wires, page);
+            if bytestring_exists(&k) {
+                delete(&k, true);
+            }
+        }
+        bytestring_set_exclusive(
+            &pages::watermark(&wires),
+            &start.to_le_bytes(),
+        );
+    }
+
     fn status(nonce: u64) -> u32 {
         let state = bytestring_get_sized::<60>(&keys(nonce).0);
         u32::from_le_bytes(state[48..52].try_into().unwrap())
@@ -68,7 +128,9 @@ impl PrivateInference for Evaluator {
     fn result(nonce: u64, register: u32) -> [u8; 16] {
         assert!(register < 64);
         let (header, wires) = keys(nonce);
-        assert_eq!(bytestring_get_sized::<60>(&header)[16..48], [0; 32]);
+        let state = bytestring_get_sized::<60>(&header);
+        assert_eq!(state[16..48], [0; 32]);
+        assert_ne!(state[52..], u64::MAX.to_le_bytes());
         let page = bytestring_get_sized::<1024>(&wires);
         let start = register as usize * 16;
         page[start..start + 16].try_into().unwrap()
@@ -76,6 +138,11 @@ impl PrivateInference for Evaluator {
 
     fn close_session(nonce: u64) {
         let (header, wires) = keys(nonce);
+        assert_eq!(pages::count(&wires), 1);
+        let count_key = pages::watermark(&wires);
+        if bytestring_exists(&count_key) {
+            delete(&count_key, true);
+        }
         delete(&header, true);
         delete(&wires, true);
     }

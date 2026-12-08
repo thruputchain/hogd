@@ -10,6 +10,8 @@
 #include <utility>
 #include <vector>
 
+#include "transcript.h"
+
 namespace inference {
 struct Slot {
   size_t references = 0;
@@ -83,6 +85,7 @@ struct Context {
   using Wire = inference::Wire;
   uint64_t ands{}, xors{};
   bool garble = false;
+  Transcript *packet = nullptr;
   emp::PRG random;
   emp::block delta{};
   emp::MITCCRH<1> sender, receiver;
@@ -94,6 +97,8 @@ struct Context {
     random.random_block(&seed, 1);
     random.random_block(&delta, 1);
     delta |= emp::makeBlock(0, 1);
+    if (packet)
+      packet->seed(seed);
     sender.setS(seed);
     receiver.setS(seed);
     sender.set_delta(delta);
@@ -117,6 +122,10 @@ struct Context {
       Slot &slot = arena.slots[w.id];
       random.random_block(&slot.zero, 1);
       slot.active = bit ? slot.zero ^ delta : slot.zero;
+      if (packet) {
+        packet->input(w.id, slot.active);
+        w.bit = false; // No clear inference or evaluator role in export mode.
+      }
     }
     return w;
   }
@@ -136,8 +145,11 @@ struct Context {
     auto c = secret(a.bit ^ b.bit);
     if (garble) {
       arena.slots[c.id].zero = zero(a) ^ zero(b);
-      arena.slots[c.id].active =
-          arena.slots[a.id].active ^ arena.slots[b.id].active;
+      if (packet)
+        packet->gate(a.id, b.id, c.id, nullptr);
+      else
+        arena.slots[c.id].active =
+            arena.slots[a.id].active ^ arena.slots[b.id].active;
     }
     return c;
   }
@@ -153,9 +165,12 @@ struct Context {
       emp::block tables[2];
       arena.slots[c.id].zero =
           emp::halfgates_garble(zero(a), zero(b), tables, &sender);
-      arena.slots[c.id].active =
-          emp::halfgates_eval(arena.slots[a.id].active,
-                              arena.slots[b.id].active, tables, &receiver);
+      if (packet)
+        packet->gate(a.id, b.id, c.id, tables);
+      else
+        arena.slots[c.id].active =
+            emp::halfgates_eval(arena.slots[a.id].active,
+                                arena.slots[b.id].active, tables, &receiver);
     }
     return c;
   }
@@ -165,6 +180,10 @@ struct Context {
       return w.bit;
     const auto zero_label = zero(w);
     const auto one_label = zero_label ^ delta;
+    if (packet) {
+      packet->output(w.id, zero_label, one_label);
+      return false;
+    }
     const auto &returned = arena.slots[w.id].active;
     bool decoded;
     if (emp::cmpBlock(&zero_label, &returned, 1))

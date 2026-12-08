@@ -1,6 +1,7 @@
 #![no_std]
 
 mod gates;
+mod pages;
 mod implementation;
 pub mod interface;
 
