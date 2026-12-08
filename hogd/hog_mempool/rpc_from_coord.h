@@ -403,6 +403,11 @@ public:
   static std::optional<SHA256Hash>
   try_get_txset_hash(const x23::XdrVec<TransactionHash> &hashes);
 
+  // The outbound_hash of a block with no outbound messages: the root of an
+  // empty trie. OutboundQueueInsert records nothing yet, so this is every
+  // block's.
+  static OutboundHash empty_outbound_hash();
+
   bool ready() const { return ready_.load(std::memory_order_acquire); }
 
   BlockHeight auth_data_height() { return auth_data_height_.load(); }

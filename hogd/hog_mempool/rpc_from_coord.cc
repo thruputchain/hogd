@@ -991,6 +991,17 @@ MempoolCoordinatorRpc::get_txset_hash(
   return *txset_hash;
 }
 
+OutboundHash
+MempoolCoordinatorRpc::empty_outbound_hash()
+{
+  static const OutboundHash hash = [] {
+    MerkleTrie trie;
+    trie.generate_all_hashes(/*num_threads=*/1);
+    return trie.get_root_hash();
+  }();
+  return hash;
+}
+
 x23::Async<void>
 MempoolCoordinatorRpc::propose_batch(
     BlockID block_id, x23::span<const SignedTransaction> txs,
@@ -1604,7 +1615,8 @@ MempoolCoordinatorRpc::add_finish_nominating_block_nodes(
             .block_height = db_tip.value.proposal_header.block_height + 1,
             .txs_hash = txset_hash.get(),
             .storage_hash = cache.db_tip.value.proposal_header.storage_hash,
-            .events_hash = cache.db_tip.value.proposal_header.events_hash};
+            .events_hash = cache.db_tip.value.proposal_header.events_hash,
+            .outbound_hash = empty_outbound_hash()};
         co_return;
       });
   return nodes;
@@ -2123,6 +2135,7 @@ MempoolCoordinatorRpc::schedulercoord_commit_genesis_ceremony(
         .txs_hash = get_txset_hash(cache.result_tx_hashes),
         .storage_hash = db_close.block().storage_hash,
         .events_hash = event_close.root_hash(),
+        .outbound_hash = empty_outbound_hash(),
     };
     committed_proposal_txs = proposed.proposal.transactions;
     value = ConsensusValue{
@@ -2863,7 +2876,8 @@ MempoolCoordinatorRpc::schedulercoord_validate_block(BlockID parent_id,
             cache.db_tip.value.proposal_header.config_hash !=
                 proposal.header.config_hash ||
             cache.db_tip.value.proposal_header.events_hash !=
-                proposal.header.events_hash) {
+                proposal.header.events_hash ||
+            proposal.header.outbound_hash != empty_outbound_hash()) {
           // The event block and DB snapshot were closed above, but a hash
           // mismatch means this block is never added to
           // [validated_block_cache_], so [schedulercoord_commit_block] will

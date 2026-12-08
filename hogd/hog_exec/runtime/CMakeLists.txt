@@ -35,6 +35,7 @@ add_library(runtime_objects OBJECT
   syscall_log.cc
   syscall_math.cc
   syscall_nnint.cc
+  syscall_outbound.cc
   syscall_rcq.cc
   syscall_stats.cc
   syscall_storage_flags.cc
