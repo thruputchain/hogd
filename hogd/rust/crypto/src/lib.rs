@@ -1,5 +1,6 @@
 pub mod ed25519;
 pub mod ristretto255;
+pub mod sha256;
 pub mod siphash24;
 
 #[repr(C)]
