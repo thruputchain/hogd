@@ -47,11 +47,11 @@
 #include "hogd/hog_db/auth_change_subscription_manager.h"
 #include "hogd/hog_db/background_commit_worker.h"
 #include "hogd/hog_db/block_tx.h"
+#include "hogd/hog_db/contract_refcount.h"
 #include "hogd/hog_db/invoke_tx.h"
 #include "hogd/hog_db/item_change.h"
 #include "hogd/hog_db/item_lock.h"
 #include "hogd/hog_db/item_lock/concepts.h"
-#include "hogd/hog_db/item_lock/contract_refcount_lock.h"
 #include "hogd/hog_db/item_lock/new_deployment_lock.h"
 #include "hogd/hog_db/item_lock/nnint128_lock.h"
 #include "hogd/storage_cost/storage_cost_model.h"
@@ -5189,8 +5189,8 @@ TEST_F(HogDbTest, DbHashDeltaExclusiveDeploymentMatchesFullStateHash)
 
 // A code hash's refcount row counts the addresses whose metadata row names it.
 // Each address's first deployment commit in a block has its transaction's
-// commit bump its hash's ContractRefcountLock, which stages with the block's
-// other locks. The tests
+// commit bump its hash's ContractRefcount, which the block stages with its
+// locks. The tests
 // below check the count and that the incremental db_hash still matches a full
 // recomputation.
 
@@ -5436,9 +5436,9 @@ TEST_F(HogDbTest, ContractRefcountCountsConcurrentDeployments)
   EXPECT_EQ(*incremental_hash, db_.compute_full_db_hash());
 }
 
-// The lock stages the parent count plus every delta added to it, from any
-// thread, and a sum that leaves the count unchanged stages nothing.
-TEST_F(HogDbTest, ContractRefcountLockSumsConcurrentDeltas)
+// A ContractRefcount stages the parent count plus every delta added to it,
+// from any thread, and a sum that leaves the count unchanged stages nothing.
+TEST_F(HogDbTest, ContractRefcountSumsConcurrentDeltas)
 {
   SHA256Hash to_zero{};
   to_zero[0] = 0xE0;
@@ -5449,29 +5449,26 @@ TEST_F(HogDbTest, ContractRefcountLockSumsConcurrentDeltas)
   ASSERT_TRUE(db_.write_contract_refcount(to_zero, 2));
   ASSERT_TRUE(db_.write_contract_refcount(cancelled, 7));
 
-  ContractRefcountLock zero_lock(2);
-  ContractRefcountLock more_lock(0);
-  ContractRefcountLock cancelled_lock(7);
+  ContractRefcount zero_count(2);
+  ContractRefcount more_count(0);
+  ContractRefcount cancelled_count(7);
   constexpr size_t kAdds = 64;
   std::vector<int> work(kAdds);
   WorkerPool::get_default_pool().for_each_parallel(
       work,
-      [&more_lock, &cancelled_lock](int & /*unused*/) {
-        more_lock.add(1);
-        cancelled_lock.add(1);
-        cancelled_lock.add(-1);
+      [&more_count, &cancelled_count](int & /*unused*/) {
+        more_count.add(1);
+        cancelled_count.add(1);
+        cancelled_count.add(-1);
       },
       1);
-  zero_lock.add(-2);
+  zero_count.add(-2);
 
   auto changes = db_.create_changeset();
-  for (auto [hash, lock] :
-       {std::pair{to_zero, &zero_lock}, std::pair{to_more, &more_lock},
-        std::pair{cancelled, &cancelled_lock}}) {
-    const ItemKey key = make_contract_refcount_item_key(hash);
-    ASSERT_TRUE(lock->stage_committed_changes(LockContext(&db_, BlockHeight{1},
-                                                          key, &cost_model_),
-                                              changes));
+  for (auto [hash, count] :
+       {std::pair{to_zero, &zero_count}, std::pair{to_more, &more_count},
+        std::pair{cancelled, &cancelled_count}}) {
+    count->stage(hash, changes);
   }
   ASSERT_TRUE(db_.apply(changes));
 
