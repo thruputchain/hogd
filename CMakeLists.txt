@@ -17,6 +17,7 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 set(THREADS_PREFER_PTHREAD_FLAG ON)
 
 # Configuration options
+option(HOGD_PRIVATE_INFERENCE_DEVNET "Build the experimental CPU inference devnet" OFF)
 option(BUILD_FUZZERS "Build fuzz targets" OFF)
 # Enable building test ffi (default: OFF)
 # Turning test ffi on requires building with fPIC

@@ -205,3 +205,7 @@ set_tests_properties(
     COST ${HOG_DEVNODE_TEST_COST}
     PROCESSORS ${HOG_DEVNODE_TEST_PROCESSORS}
 )
+
+if(HOGD_PRIVATE_INFERENCE_DEVNET)
+  target_compile_definitions(hog_devnode_test PRIVATE HOGD_PRIVATE_INFERENCE_DEVNET=1)
+endif()

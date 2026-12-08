@@ -30,3 +30,9 @@ target_link_libraries(
   precompiles
   runtime
 )
+
+if(HOGD_PRIVATE_INFERENCE_DEVNET)
+  target_sources(precompiles_objects PRIVATE
+    ${PROJECT_SOURCE_DIR}/experiments/private_inference/native_contract.cc)
+  target_compile_definitions(precompiles_objects PRIVATE HOGD_PRIVATE_INFERENCE_DEVNET=1)
+endif()

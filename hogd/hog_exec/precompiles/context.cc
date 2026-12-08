@@ -14,6 +14,13 @@
 #include "hogd/hog_exec/runtime/rv32/rv32_contract.h"
 #include "precompiles.hh"
 
+#ifdef HOGD_PRIVATE_INFERENCE_DEVNET
+#include "experiments/private_inference/native_network.h"
+namespace hogd::private_inference {
+std::unique_ptr<NativeContract> make_bulk_evaluator();
+} // namespace hogd::private_inference
+#endif
+
 namespace hogd {
 
 std::unique_ptr<RuntimeContext>
@@ -28,6 +35,10 @@ make_hog_exec_precompiles_context()
       std::to_underlying(
           HogexecPrecompiledNativeContracts::kNativeContractDefaultWallet),
       make_native_default_wallet_contract());
+#ifdef HOGD_PRIVATE_INFERENCE_DEVNET
+  contract_map.emplace(private_inference::kNativeId,
+                       private_inference::make_bulk_evaluator());
+#endif
   return std::make_unique<NativeContext>(std::move(contract_map));
 }
 
