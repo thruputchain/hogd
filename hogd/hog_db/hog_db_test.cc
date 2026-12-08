@@ -5601,12 +5601,10 @@ TEST_F(HogDbTest, DebugInvariantsCheckBlockContractRefcounts)
   EXPECT_TRUE(db_.check_invariants());
 
   db_.enable_debug_invariants(cost_model_, kSingleShardIdentity);
-  ContractRefcountLock refcount(2);
+  ContractRefcount refcount(2);
   refcount.add(1);
-  const ItemKey refcount_key = make_contract_refcount_item_key(hash.hash);
   auto changes = db_.create_changeset();
-  ASSERT_TRUE(refcount.stage_committed_changes(
-      LockContext(&db_, BlockHeight{2}, refcount_key, &cost_model_), changes));
+  refcount.stage(hash.hash, changes);
   ASSERT_TRUE(db_.apply(changes));
   EXPECT_FALSE(db_.check_invariants());
 }
