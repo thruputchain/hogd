@@ -112,6 +112,15 @@ invoke(NativeSyscallContext &ctx, Op op)
       co_await read(ctx, header_key, std::as_writable_bytes(std::span(header)));
   if (!found)
     co_return found.error();
+  if (op == Op::Status) {
+    if (!data.empty())
+      co_return InvokeError{kInvalid};
+    ReturnBuffer commitment;
+    if (*found)
+      commitment.append_range(std::span(header).subspan<16, 32>());
+    ctx.handler().set_return_buffer(std::move(commitment), false);
+    co_return InvokeStatus<void>{};
+  }
   if (*found == (op == Op::Open))
     co_return InvokeError{kInvalid};
   if (op == Op::Open) {
@@ -128,14 +137,6 @@ invoke(NativeSyscallContext &ctx, Op op)
     if (!r)
       co_return r.error();
     header[56] = 1;
-  }
-  else if (op == Op::Status) {
-    if (!data.empty())
-      co_return InvokeError{kInvalid};
-    ctx.handler().set_return_buffer(ReturnBuffer(header.begin() + 16,
-                                                 header.begin() + 48),
-                                    false);
-    co_return InvokeStatus<void>{};
   }
   else if (op == Op::Close) {
     if (!data.empty())

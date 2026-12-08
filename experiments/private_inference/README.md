@@ -1,9 +1,17 @@
 # CPU private inference on Groundhog
 
-The full-model CPU test jointly garbles and evaluates a quantized TinyStories
-transformer in one process. The deployed RV32 benchmark runs a smaller
-garbled projection and clamp with every protocol message passing through the
-contract. The full-model chain run is pending.
+A Groundhog validator evaluates a client-garbled language model on its CPU.
+The client holds the prompt, generates the circuit and half-gate tables, and
+keeps the output decoding labels locally. The validator gets a public AES
+seed, one active label per input bit, and the garbled program in signed wallet
+calls. Each call advances a hash commitment and checkpoints active labels in
+contract storage. The final call returns opaque labels to the wallet. Only the
+client converts them back to tokens.
+
+The experiment has a deployable RV32 evaluator and an optional native
+Groundhog smart contract for the larger TinyStories run. Both execute each
+gate of their input program. The native version batches more gates in one
+transaction and uses the validator CPU's OpenSSL implementation of AES.
 
 ## Reproduce the four-token model
 
@@ -46,6 +54,111 @@ raise the real cost. One full native garble-and-evaluate run took about 25
 seconds on the test host. The in-process run streams tables directly to the
 native evaluator without writing a multi-gigabyte transcript.
 
+## Run full TinyStories on a local validator
+
+Use the repository's normal hogd build dependencies and pinned tools. These
+commands start a separate validator process with an isolated genesis, submit
+each batch as a signed wallet call, check its committed receipt, fetch the
+output labels through the contract, and close the session. Allow about 29 GB
+for the two client-side public transcript formats plus space for the build
+and validator history. The example prompt is public.
+
+```sh
+scripts/build.sh -d /tmp/2pc-node -x -DHOGD_PRIVATE_INFERENCE_DEVNET=ON hog_devnode_test
+python3 experiments/private_inference/export_model.py stories260K.bin /tmp/stories.i32
+printf '%s\n' 'Once upon a time' | python3 experiments/private_inference/prompt.py encode tok512.bin | /tmp/2pc-client/inference_circuit /tmp/stories.i32 --export /tmp/stories-session
+python3 experiments/private_inference/bulk_packet.py /tmp/stories-session
+(cd /tmp/2pc-node && PRIVATE_INFERENCE_SESSION=/tmp/stories-session PRIVATE_INFERENCE_EXPECTED='432 383 286 261' ./hogd/devnode/hog_devnode_test --gtest_filter=HogDevnode.PrivateInferenceBulk)
+```
+
+The client can decode the returned IDs into text with the same tokenizer:
+
+```sh
+printf '%s\n' '432 383 286 261' | python3 experiments/private_inference/prompt.py decode tok512.bin
+```
+
+The export creates a fresh client-only directory. Use a new directory and
+fresh garbling for each request. The files `inputs`, `program.ready`,
+`bulk.open` and `bulk.calls` contain public protocol messages.
+`decoder.private` contains *both* choices for each output label and must
+stay on the client. Send only active output labels back from the validator.
+The two processes share a host for this benchmark. A deployment with an
+untrusted provider needs a separate client trust boundary for the private
+files and process memory.
+
+The dedicated genesis installs the evaluator at
+`4PQNPbaCmF65q138e5Ug33obiEjiX546ZyF8ofRcfv9V` on network
+`4PQNPYwVG8GJ78NWTACDWfgenjeySk65vu2duRK39WKy`. The full-model driver
+sets the calldata limit to 1,600,000 bytes and uses 4,096-byte storage pages.
+Each session belongs to the calling wallet. The native contract ABI prefixes
+all calls with the same eight-byte little-endian session nonce.
+
+| Method ID | Payload after the nonce | Return |
+| --- | --- | --- |
+| 1, open | 16-byte EMP seed, 32-byte first commitment, active input labels | Empty |
+| 2, evaluate | 32-byte successor commitment followed by whole gate instructions | Empty |
+| 3, result | Little-endian 16-bit register IDs | One 16-byte label per register |
+| 4, close or cancel | Empty | Empty, deletes the header and allocated pages |
+| 5, status | Empty | Current commitment, or empty for an absent session |
+
+The commitment is SHA-256 of the complete evaluation payload. A zero
+successor ends the program. Each instruction gives a one-byte opcode and
+three little-endian 16-bit register IDs for the operands and destination.
+XOR is opcode 0. AND is opcode 1 followed by two 16-byte garbled table
+entries. The evaluator carries the AND counter across transactions.
+
+## Try the smaller model through JSON-RPC
+
+This example fits a four-token causal hard-attention model on a small public
+corpus with an eight-word vocabulary. The client and validator together
+generate four new tokens. The independent Python reference trains the score
+table and categorical readout and prints its prediction. For the example
+below the continuation is `home . the dog`.
+
+```sh
+python3 experiments/private_inference/tiny_attention.py /tmp/attention.model the dog sat at
+printf '%s\n' '0 2 4 5' | /tmp/2pc-client/tiny_attention /tmp/attention.model /tmp/attention-session
+```
+
+For a stock devnode, deploy the paged RV32 evaluator as described below and
+run the model with its address.
+
+```sh
+python3 experiments/private_inference/run_session.py "$contract_address" /tmp/attention-session --token-bits 3
+```
+
+For the native contract, start the opt-in devnode on a fresh local chain.
+The wallet client uses the CLI's saved signing profile. The default CLI
+calldata limit accommodates the 60,000-byte batches used here.
+
+```sh
+thruput node --hog-devnode-binary /tmp/2pc-node/hogd/devnode/hog-devnode \
+  --contract-artifacts-dir /tmp/2pc-node/built_contracts \
+  --init-network-hash 4PQNPYwVG8GJ78NWTACDWfgenjeySk65vu2duRK39WKy \
+  --network-config max_bytestring_len=4096 --initial-account-tokens 100000
+```
+
+From another terminal, fund storage on this local chain and run a fresh
+garbled session. Rerunning the same command recovers progress from the
+wallet's on-chain commitment and the local session file.
+
+```sh
+thruput transfer 4PQNPbaCmF65q138e5Ug33obiEjiX546ZyF8ofRcfv9V 1000 --yes
+printf '%s\n' '0 2 4 5' | /tmp/2pc-client/tiny_attention /tmp/attention.model /tmp/attention-native
+python3 experiments/private_inference/bulk_packet.py /tmp/attention-native --limit 60000
+python3 experiments/private_inference/run_bulk.py /tmp/attention-native
+```
+
+## Security and cost
+
+This is a semi-honest, public-model two-party computation. A fresh garbler
+knows the model, performs cryptographic work proportional to the circuit,
+and supplies the gate schedule. Validators learn the wallet identity,
+model dimensions, traffic volume and timing. The fixed-length schedule
+covers embedding selection, attention, normalization, argmax and feedback.
+Model attestation and malicious-garbler security are outside the experiment.
+There is no provider-owned secret input requiring oblivious transfer.
+
 ## Run the contract benchmark
 
 Build the RV32 contract with the version of `thruput` pinned in
@@ -75,8 +188,5 @@ and the rest of the tile (including 14 ANDs) cost 316,213 gas. Each
 transaction that returned a label cost 80,115 gas, and closing cost 3,573
 gas. An independent second devnode reproduced all eight output labels and the same gas charges. The two storage items retain 1,084 bytes of session payload between calls.
 
-The feasibility contract has 64 local wire registers. A full-model deployment
-requires persistence for the larger live wire set and distribution of the
-full public schedule and session tables. The test assumes honest garbling,
-fresh independent labels and per-session hash seeds, and protocol-following
-validators. Session progress and wallet identity are public.
+The original tile entry point uses 64 registers. The paged RV32 entry point
+and the native devnet contract support 65,536 addressable registers.

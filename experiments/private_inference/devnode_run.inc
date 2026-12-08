@@ -15,7 +15,9 @@ TEST(HogDevnode, PrivateInferenceBulk)
   auto process =
       HogDevnodeProcess::start({"--bootstrap-manifest", manifest.string(),
                                 "--network-config", "max_calldata_len=1600000",
-                                "--network-config", "max_bytestring_len=4096"});
+                                "--network-config", "max_bytestring_len=4096"},
+                               {{"PRIVATE_INFERENCE_SESSION", ""},
+                                {"PRIVATE_INFERENCE_EXPECTED", ""}});
   auto ready = process.wait_for_readiness();
   ASSERT_EQ(readiness_network_hash(ready), private_inference::kNetwork);
   auto scheduler = create_client<SchedulerCoord1>(ready.scheduler.host,
@@ -31,8 +33,10 @@ TEST(HogDevnode, PrivateInferenceBulk)
                     .accounts[1]
                     .address;
   uint64_t txnonce = 0, gas = 0;
+  BlockHeight committed_height =
+      1; // the fixture starts immediately after genesis
   auto send = [&](ContractAddress target, ContractEntrypointID method,
-                  Calldata data) {
+                  Calldata data, bool expect_abort = false) {
     SCOPED_TRACE(std::format("signed transaction {}", txnonce));
     auto calldata = Wallet::make_calldata<u8"execute">(
         x23::Vec<x23::Vec<uint8_t, UINT32_MAX>, 16>{},
@@ -48,10 +52,9 @@ TEST(HogDevnode, PrivateInferenceBulk)
                                        Wallet::entrypoint<u8"execute">(),
                                    .gas_limit = 900'000'000,
                                    .calldata = std::move(calldata)},
-                    .uniquifier =
-                        Uniquifier{.block_expiry_height =
-                                       std::numeric_limits<BlockHeight>::max(),
-                                   .nonce = txnonce++},
+                    .uniquifier = Uniquifier{.block_expiry_height =
+                                                 committed_height + 100,
+                                             .nonce = txnonce++},
                     .auth_claim = native_account_auth_claim()},
         signing, private_inference::kNetwork);
     auto hash = sha256(signed_tx.tx);
@@ -64,7 +67,13 @@ TEST(HogDevnode, PrivateInferenceBulk)
     do {
       auto result = reader.get_transaction_info(hash)();
       if (result.outcome() == TxInfoOutcome::TxInfoFound) {
+        committed_height = result.info().height;
         auto const &e = result.info().events;
+        if (expect_abort) {
+          if (e.root_output.status_code() != InvocationFrameStatusCode::Abort)
+            throw std::runtime_error("expected a rejected wallet call");
+          return Wallet::return_t<u8"execute">::ok_type::value_type{};
+        }
         if (e.exec_result != ExecResult::ExecResultOK ||
             e.root_output.status_code() != InvocationFrameStatusCode::Return)
           throw std::runtime_error(std::format("transaction {} failed: {}",
@@ -85,11 +94,11 @@ TEST(HogDevnode, PrivateInferenceBulk)
   send(kNativeTokenContractAddress, Token::entrypoint<u8"transfer">(),
        Token::make_calldata<u8"transfer">(private_inference::kAddress,
                                           make_erc20_amount(100'000'000'000)));
-  auto call = [&](uint64_t op, auto const &payload) {
+  auto call = [&](uint64_t op, auto const &payload, bool expect_abort = false) {
     Calldata bytes(8, 0); // session zero on a fresh test chain
     bytes.append_range(payload);
     return send(private_inference::kAddress, entrypoint_from_method_id(op),
-                std::move(bytes));
+                std::move(bytes), expect_abort);
   };
   call(1, read_file(dir / "bulk.open"));
   std::ifstream input(dir / "bulk.calls", std::ios::binary);
@@ -104,7 +113,15 @@ TEST(HogDevnode, PrivateInferenceBulk)
     std::vector<uint8_t> frame(n);
     if (!input.read(reinterpret_cast<char *>(frame.data()), n))
       throw std::runtime_error("short bulk frame");
+    if (frames == 0) {
+      call(3, Calldata{0, 0}, true); // withhold output until the final frame
+      frame.back() ^= 1;
+      call(2, frame, true);
+      frame.back() ^= 1;
+    }
     call(2, frame);
+    if (frames == 0)
+      call(2, frame, true); // reject replay after commit
     ++frames;
     if (frames % 256 == 0)
       std::cerr << "committed " << frames << " bulk evaluations\n";
@@ -133,5 +150,10 @@ TEST(HogDevnode, PrivateInferenceBulk)
   std::cerr << std::format(
       "decoded {} {} {} {} from {} committed bulk evaluations, {} gas\n",
       tokens[0], tokens[1], tokens[2], tokens[3], frames, gas);
+  if (const char *expected = std::getenv("PRIVATE_INFERENCE_EXPECTED")) {
+    EXPECT_EQ(std::format("{} {} {} {}", tokens[0], tokens[1], tokens[2],
+                          tokens[3]),
+              std::string(expected));
+  }
   expect_clean_exit(process);
 }

@@ -138,6 +138,9 @@ impl PrivateInference for Evaluator {
 
     fn close_session(nonce: u64) {
         let (header, wires) = keys(nonce);
+        if !bytestring_exists(&header) {
+            return;
+        }
         assert_eq!(pages::count(&wires), 1);
         let count_key = pages::watermark(&wires);
         if bytestring_exists(&count_key) {

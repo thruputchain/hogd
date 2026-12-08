@@ -336,8 +336,9 @@ main(int argc, char **argv)
     return 0;
   }
   if (argc != 6 && !(argc == 7 && std::string_view(argv[6]) == "--garble")) {
-    std::cerr << "usage: census integer-model token0 token1 token2 token3 "
-                 "[--garble]\n";
+    std::cerr << "usage: inference_circuit MODEL t0 t1 t2 t3 [--garble]\n"
+                 "       inference_circuit MODEL --export NEW_DIRECTORY "
+                 "(reads four token IDs from stdin)\n";
     return 2;
   }
   ctx.start(argc == 7);

@@ -443,3 +443,7 @@ add_dependencies(
   runtime_test
   all_riscvs_built
 )
+
+if(HOGD_PRIVATE_INFERENCE_DEVNET)
+  target_compile_definitions(runtime_objects PRIVATE HOGD_PRIVATE_INFERENCE_DEVNET=1)
+endif()

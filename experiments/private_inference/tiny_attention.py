@@ -1,7 +1,6 @@
 """Fit a toy four-word-context hard-attention LM and run its clear reference."""
 import argparse
 from collections import Counter, defaultdict
-import json
 from pathlib import Path
 import random
 

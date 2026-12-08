@@ -38,8 +38,11 @@ make_hog_exec_precompiles_context()
 #ifdef HOGD_PRIVATE_INFERENCE_DEVNET
   contract_map.emplace(private_inference::kNativeId,
                        private_inference::make_bulk_evaluator());
-#endif
+  return std::make_unique<NativeContext>(std::move(contract_map),
+                                         private_inference::kNativeId);
+#else
   return std::make_unique<NativeContext>(std::move(contract_map));
+#endif
 }
 
 std::unique_ptr<RuntimeContext>
