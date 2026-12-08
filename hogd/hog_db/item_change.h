@@ -535,15 +535,14 @@ using OutboxMessage = std::vector<std::byte>;
 // OutboxIt is the set of messages a transaction appends to an outbox: every
 // message the transaction has appended so far, not just the latest. Appends
 // from different transactions commute, so they never conflict on their
-// contents; they compete only for the outbox's per-block capacity, which
-// OutboxLock enforces.
+// contents; they compete only for the outbox's per-block message limit, which
+// OutboxLock enforces. An outbox change is never exclusive.
 //
 // Outboxes are never written to the DB and have no storage cost. At block
 // close the committed messages go into the outbox merkle trie instead.
 class OutboxIt {
 public:
-  OutboxIt(std::vector<OutboxMessage> messages)
-    : messages_(std::move(messages)), total_bytes_(sum_sizes(messages_))
+  OutboxIt(std::vector<OutboxMessage> messages) : messages_(std::move(messages))
   {}
 
   // Appends always commute. The narrowed change carries its own message set,
@@ -554,20 +553,9 @@ public:
 
   std::vector<OutboxMessage> const &messages() const { return messages_; }
   uint64_t message_count() const { return messages_.size(); }
-  uint64_t total_bytes() const { return total_bytes_; }
 
 private:
-  static uint64_t sum_sizes(std::vector<OutboxMessage> const &messages)
-  {
-    uint64_t total = 0;
-    for (auto const &m : messages) {
-      total += m.size();
-    }
-    return total;
-  }
-
   std::vector<OutboxMessage> messages_;
-  uint64_t total_bytes_;
 
   friend class OutboxLock;
 };
@@ -579,8 +567,8 @@ template<> struct std::formatter<hogd::OutboxIt> {
 
   static auto format(const hogd::OutboxIt &outbox, auto &ctx)
   {
-    return format_to(ctx.out(), "OutboxIt{{messages: {}, bytes: {}}}",
-                     outbox.message_count(), outbox.total_bytes());
+    return format_to(ctx.out(), "OutboxIt{{messages: {}}}",
+                     outbox.message_count());
   }
 };
 

@@ -10,12 +10,14 @@
 #include <optional>
 #include <span>
 #include <system_error>
+#include <tuple>
 #include <utility>
 #include <vector>
 
 #include "db_conflict.hh"
 #include "hog_exec_constants.hh"
 #include "hogd/base/io.h"
+#include "hogd/base/network_config_params.h"
 #include "hogd/base/perthread_arc.h"
 #include "hogd/base/types.h"
 #include "hogd/hog_db/auth_change_subscription_manager.h"
@@ -33,6 +35,7 @@
 #include "hogd/storage_cost/storage_cost_model.h"
 #include "rpc_types.hh"
 #include "types.hh"
+#include "x23/tests/death_test.h"
 
 namespace hogd {
 
@@ -40,6 +43,8 @@ namespace {
 
 constexpr StorageCostModel kCostModel = StorageCostModel(12000, 10, 8, 7, 1234);
 constexpr BlockHeight kHeight = 2;
+// The per-block message limit the lock-level tests run under.
+constexpr uint32_t kLimit = 8;
 
 Address
 owner()
@@ -55,10 +60,12 @@ outbox_key()
 }
 
 LockContext
-make_context(std::optional<DbConflictCode> *conflict_reason = nullptr)
+make_context(std::optional<DbConflictCode> *conflict_reason = nullptr,
+             uint32_t limit = kLimit)
 {
   LockContext ctx(nullptr, kHeight, outbox_key(), &kCostModel);
   ctx.conflict_reason = conflict_reason;
+  ctx.max_outbox_block_messages = limit;
   return ctx;
 }
 
@@ -70,12 +77,6 @@ message(std::initializer_list<uint8_t> bytes)
     out.push_back(std::byte{b});
   }
   return out;
-}
-
-OutboxMessage
-message_of_size(size_t size, uint8_t fill = 0x5a)
-{
-  return OutboxMessage(size, std::byte{fill});
 }
 
 OutboxIt
@@ -117,7 +118,6 @@ TEST(OutboxKeyTest, DistinctFromOtherKeysOfTheSameAddress)
 TEST(OutboxItTest, NarrowAlwaysCommutes)
 {
   auto earlier = messages({message({1})});
-  auto later = messages({message({1}), message({2, 3})});
   auto narrowed = OutboxIt::narrow(earlier);
   ASSERT_TRUE(narrowed.has_value());
   EXPECT_TRUE(*narrowed);
@@ -127,8 +127,6 @@ TEST(OutboxItTest, NarrowAlwaysCommutes)
   ASSERT_TRUE(later_change.narrow(earlier_change).has_value());
   EXPECT_FALSE(later_change.is_exclusive());
   EXPECT_TRUE(later_change.is_outbox());
-  EXPECT_EQ(later.message_count(), 2U);
-  EXPECT_EQ(later.total_bytes(), 3U);
 }
 
 TEST(OutboxLockTest, ReservesAndReleasesWithoutStorageCost)
@@ -144,16 +142,13 @@ TEST(OutboxLockTest, ReservesAndReleasesWithoutStorageCost)
   EXPECT_EQ(*r, 0);
   ASSERT_TRUE(lock.try_atomic_change_lock(nullptr, &b, ctx).has_value());
   EXPECT_EQ(lock.reserved_message_count(), 3U);
-  EXPECT_EQ(lock.reserved_bytes(), 6U);
 
   // Grow a, then release it.
   auto a2 = messages({message({1, 2}), message({3}), message({7})});
   ASSERT_TRUE(lock.try_atomic_change_lock(&a, &a2, ctx).has_value());
   EXPECT_EQ(lock.reserved_message_count(), 4U);
-  EXPECT_EQ(lock.reserved_bytes(), 7U);
   ASSERT_TRUE(lock.try_atomic_change_lock(&a2, nullptr, ctx).has_value());
   EXPECT_EQ(lock.reserved_message_count(), 1U);
-  EXPECT_EQ(lock.reserved_bytes(), 3U);
 }
 
 TEST(OutboxLockTest, RefusesMessagesPastTheBlockLimit)
@@ -162,7 +157,7 @@ TEST(OutboxLockTest, RefusesMessagesPastTheBlockLimit)
   std::optional<DbConflictCode> reason;
   auto ctx = make_context(&reason);
 
-  auto most = n_messages(kOutboxBlockMaxMessages - 1);
+  auto most = n_messages(kLimit - 1);
   ASSERT_TRUE(lock.try_atomic_change_lock(nullptr, &most, ctx).has_value());
 
   auto two = n_messages(2);
@@ -171,16 +166,16 @@ TEST(OutboxLockTest, RefusesMessagesPastTheBlockLimit)
   EXPECT_EQ(refused.error().code(), HogDbCode::kConflict);
   EXPECT_EQ(reason, DbConflictCode::CapacityExceeded);
   // A refusal changes nothing.
-  EXPECT_EQ(lock.reserved_message_count(), kOutboxBlockMaxMessages - 1);
+  EXPECT_EQ(lock.reserved_message_count(), kLimit - 1);
 
   auto one = n_messages(1);
   EXPECT_TRUE(lock.try_atomic_change_lock(nullptr, &one, ctx).has_value());
-  EXPECT_EQ(lock.reserved_message_count(), kOutboxBlockMaxMessages);
+  EXPECT_EQ(lock.reserved_message_count(), kLimit);
 
   // Growing an existing reservation past the limit is refused too.
   auto one_more = n_messages(2);
   EXPECT_FALSE(lock.try_atomic_change_lock(&one, &one_more, ctx).has_value());
-  EXPECT_EQ(lock.reserved_message_count(), kOutboxBlockMaxMessages);
+  EXPECT_EQ(lock.reserved_message_count(), kLimit);
 
   // Shrinking is always admitted.
   auto none = n_messages(0);
@@ -188,27 +183,46 @@ TEST(OutboxLockTest, RefusesMessagesPastTheBlockLimit)
   EXPECT_EQ(lock.reserved_message_count(), 1U);
 }
 
-TEST(OutboxLockTest, RefusesBytesPastTheBlockLimit)
+TEST(OutboxLockTest, MessageSizeIsNotLimited)
+{
+  OutboxLock lock;
+  auto ctx = make_context();
+
+  auto big = OutboxIt({OutboxMessage(size_t{4} << 20, std::byte{0x5a})});
+  EXPECT_TRUE(lock.try_atomic_change_lock(nullptr, &big, ctx).has_value());
+  EXPECT_TRUE(lock.try_atomic_change_lock(nullptr, &big, ctx).has_value());
+  EXPECT_EQ(lock.reserved_message_count(), 2U);
+}
+
+TEST(OutboxLockTest, ZeroLimitAdmitsNoMessage)
 {
   OutboxLock lock;
   std::optional<DbConflictCode> reason;
-  auto ctx = make_context(&reason);
+  auto ctx = make_context(&reason, /*limit=*/0);
 
-  auto half = OutboxIt({message_of_size(kOutboxBlockMaxBytes / 2)});
-  ASSERT_TRUE(lock.try_atomic_change_lock(nullptr, &half, ctx).has_value());
-  ASSERT_TRUE(lock.try_atomic_change_lock(nullptr, &half, ctx).has_value());
-  EXPECT_EQ(lock.reserved_bytes(), kOutboxBlockMaxBytes);
-
-  auto one_byte = messages({message({9})});
-  EXPECT_FALSE(lock.try_atomic_change_lock(nullptr, &one_byte, ctx));
+  auto one = n_messages(1);
+  EXPECT_FALSE(lock.try_atomic_change_lock(nullptr, &one, ctx).has_value());
   EXPECT_EQ(reason, DbConflictCode::CapacityExceeded);
+  auto none = n_messages(0);
+  EXPECT_TRUE(lock.try_atomic_change_lock(nullptr, &none, ctx).has_value());
+}
 
-  // A change that no outbox could ever hold is refused even by an empty one.
-  OutboxLock empty;
-  auto too_big = OutboxIt({message_of_size(kOutboxBlockMaxBytes + 1)});
-  EXPECT_TRUE(OutboxLock::exceeds_block_capacity(too_big));
-  EXPECT_FALSE(empty.try_atomic_change_lock(nullptr, &too_big, ctx));
-  EXPECT_EQ(empty.reserved_bytes(), 0U);
+TEST(OutboxLockTest, ShrinkNeverChecksTheLimit)
+{
+  OutboxLock lock;
+  auto ctx = make_context();
+  auto a = n_messages(3);
+  auto b = n_messages(2);
+  ASSERT_TRUE(lock.try_atomic_change_lock(nullptr, &a, ctx).has_value());
+  ASSERT_TRUE(lock.try_atomic_change_lock(nullptr, &b, ctx).has_value());
+
+  // BlockTX::unlock carries no limit: a release still succeeds while other
+  // transactions hold messages.
+  auto no_limit = make_context(nullptr, /*limit=*/0);
+  EXPECT_TRUE(lock.try_atomic_change_lock(&b, nullptr, no_limit).has_value());
+  auto smaller = n_messages(1);
+  EXPECT_TRUE(lock.try_atomic_change_lock(&a, &smaller, no_limit).has_value());
+  EXPECT_EQ(lock.reserved_message_count(), 1U);
 }
 
 TEST(OutboxLockTest, TrieOrderDoesNotDependOnCommitOrder)
@@ -277,7 +291,7 @@ TEST(OutboxItemLockTest, AppendAfterFinalizeStillEnforcesTheLimit)
   std::optional<DbConflictCode> reason;
   auto ctx = make_context(&reason);
 
-  ItemChange first(n_messages(kOutboxBlockMaxMessages));
+  ItemChange first(n_messages(kLimit));
   ASSERT_TRUE(lock.try_atomic_change_lock(nullptr, &first, ctx).has_value());
   ASSERT_TRUE(lock.commit_change(std::move(first), ctx).has_value());
   ASSERT_TRUE(lock.is_finalized());
@@ -285,26 +299,6 @@ TEST(OutboxItemLockTest, AppendAfterFinalizeStillEnforcesTheLimit)
   ItemChange second(n_messages(1));
   EXPECT_FALSE(lock.try_atomic_change_lock(nullptr, &second, ctx).has_value());
   EXPECT_EQ(reason, DbConflictCode::CapacityExceeded);
-}
-
-TEST(OutboxItemLockTest, ExclusiveOutboxChangeCommits)
-{
-  ItemLock lock(0);
-  auto ctx = make_context();
-
-  ItemChange change(messages({message({4, 2})}));
-  change.set_permanent_exclusive();
-  auto reserved = lock.try_atomic_change_lock(nullptr, &change, ctx);
-  ASSERT_TRUE(reserved.has_value());
-  EXPECT_EQ(*reserved, 0);
-  auto committed = lock.commit_change(std::move(change), ctx);
-  ASSERT_TRUE(committed.has_value());
-  EXPECT_EQ(*committed, 0);
-
-  auto const *outbox = lock.get_inner<PointerLock<OutboxLock>>();
-  ASSERT_NE(outbox, nullptr);
-  EXPECT_EQ(to_vectors(outbox->get()->committed_messages_in_trie_order()),
-            std::vector<OutboxMessage>{message({4, 2})});
 }
 
 // NOLINTNEXTLINE(misc-use-internal-linkage)
@@ -329,12 +323,13 @@ protected:
     std::filesystem::remove_all(dir_path_, ignored);
   }
 
-  std::unique_ptr<PerThreadARC<BlockTX>> open_block()
+  std::unique_ptr<PerThreadARC<BlockTX>> open_block(
+      uint32_t max_outbox_block_messages = kDefaultMaxOutboundQueueBlockEntries)
   {
     return std::make_unique<PerThreadARC<BlockTX>>(
         *dao_, kCostModel, background_commit_worker_, kHeight,
         BlockExecutionMode::kBlockExecutionModeValidation,
-        static_cast<uint32_t>(kMaxSavepointDepth));
+        static_cast<uint32_t>(kMaxSavepointDepth), max_outbox_block_messages);
   }
 
   static constexpr int128_t kBalance = 1'000'000;
@@ -377,20 +372,39 @@ TEST_F(OutboxBlockTest, BlockWritesNothingAndChargesNothing)
   EXPECT_TRUE(*balance == kBalance);
 }
 
-TEST_F(OutboxBlockTest, RollbackReturnsCapacity)
+TEST_F(OutboxBlockTest, BlockLimitComesFromTheBlock)
 {
-  auto block = open_block();
+  auto block = open_block(/*max_outbox_block_messages=*/2);
+  EXPECT_EQ(block->get().max_outbox_block_messages(), 2U);
 
   ASSERT_TRUE(block->try_acquire_reference());
   auto tx1 = std::make_unique<InvokeTX>(*block);
   ASSERT_TRUE(block->try_acquire_reference());
   auto tx2 = std::make_unique<InvokeTX>(*block);
 
-  std::vector<OutboxMessage> half(kOutboxBlockMaxMessages / 2, message({1}));
+  ASSERT_TRUE(
+      tx1->request_outbox(owner(), {message({1}), message({2})}).has_value());
+  auto refused = tx2->request_outbox(owner(), {message({3})});
+  ASSERT_FALSE(refused.has_value());
+  EXPECT_EQ(tx2->conflict_reason_for(refused.error().code()),
+            DbConflictCode::CapacityExceeded);
+}
+
+TEST_F(OutboxBlockTest, RollbackReturnsCapacity)
+{
+  constexpr uint32_t kBlockLimit = 4;
+  auto block = open_block(kBlockLimit);
+
+  ASSERT_TRUE(block->try_acquire_reference());
+  auto tx1 = std::make_unique<InvokeTX>(*block);
+  ASSERT_TRUE(block->try_acquire_reference());
+  auto tx2 = std::make_unique<InvokeTX>(*block);
+
+  std::vector<OutboxMessage> half(kBlockLimit / 2, message({1}));
   ASSERT_TRUE(tx1->request_outbox(owner(), half).has_value());
 
   int depth = tx1->create_savepoint();
-  std::vector<OutboxMessage> all(kOutboxBlockMaxMessages, message({1}));
+  std::vector<OutboxMessage> all(kBlockLimit, message({1}));
   ASSERT_TRUE(tx1->request_outbox(owner(), all).has_value());
 
   // tx1 now holds the whole outbox.
@@ -403,6 +417,17 @@ TEST_F(OutboxBlockTest, RollbackReturnsCapacity)
   // Discard what tx1 did since the savepoint.
   tx1->rollback_to_savepoint(depth - 1);
   EXPECT_TRUE(tx2->request_outbox(owner(), {message({2})}).has_value());
+}
+
+TEST_F(OutboxBlockTest, OutboxChangeIsNeverExclusive)
+{
+  GTEST_FLAG_SET(death_test_style, "threadsafe");
+  auto block = open_block();
+
+  ItemChange change(messages({message({4, 2})}));
+  change.set_permanent_exclusive();
+  X23_EXPECT_DEATH(std::ignore = block->get().lock(outbox_key(), change),
+                   "CHECK");
 }
 
 } // namespace hogd

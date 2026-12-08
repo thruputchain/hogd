@@ -8,7 +8,6 @@
 #include "hogd/base/types.h"
 #include "hogd/hog_db/item_change.h"
 #include "hogd/hog_db/item_lock/concepts.h"
-#include "hogd/hog_db/item_lock/outbox_lock.h"
 #include "hogd/hog_db/item_lock/retrocausal_queue_lock.h"
 #include "hogd/hog_db/status.h"
 #include "hogd/storage_cost/storage_cost_model.h"
@@ -130,16 +129,6 @@ ExclusiveLock::try_atomic_change_lock(const ItemChange * /*unused*/,
       return int128_t{0};
     }
     return ctx.cost_model->get_retrocausal_queue_cost(total);
-  }
-  if (after->is_outbox()) {
-    // Outboxes have no storage cost. Refuse here a change that no outbox can
-    // hold, as OutboxLock's admission would when the change commits.
-    auto const *inner = after->get_inner<OutboxIt>();
-    CHECK_PTR(inner);
-    if (OutboxLock::exceeds_block_capacity(*inner)) {
-      return ctx.conflict(DbConflictCode::CapacityExceeded);
-    }
-    return 0;
   }
   panic("unimplemented");
 }

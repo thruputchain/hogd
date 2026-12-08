@@ -53,6 +53,10 @@ inline constexpr GasAmount kDefaultMaxTxGas = 1'000'000'000;
 inline constexpr uint32_t kDefaultMaxSubtransactionOutputBytes =
     64U * 1024 * 1024;
 
+// Outbound messages one sender may insert in one block, when the chain does not
+// state kConfigParamMaxOutboundQueueBlockEntries.
+inline constexpr uint32_t kDefaultMaxOutboundQueueBlockEntries = 256;
+
 // The parameters in force, flattened from the list that states them.
 // Resolve once where a tip is pinned; the invoke path reads these per frame.
 struct NetworkConfigParams {
@@ -84,6 +88,11 @@ struct NetworkConfigParams {
   // nodes on different builds to agree states the maximum.
   uint32_t min_syscall_api_minor = 0;
   uint32_t max_syscall_api_minor = static_cast<uint32_t>(kSyscallApiMinor);
+  // TODO(geoff): read kConfigParamMaxOutboundQueueBlockEntries into this once
+  // the protocol submodule has it (protocol #284). Until then every chain runs
+  // at the default.
+  uint32_t max_outbound_queue_block_entries =
+      kDefaultMaxOutboundQueueBlockEntries;
 
   // The defaults in force: what an empty parameter list resolves to.
   NetworkConfigParams() = default;

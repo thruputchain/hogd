@@ -40,9 +40,11 @@ RPCContext::open_block_tx_locked(BlockTXID bid, BlockExecutionMode mode)
   // BlockTX (issue #3955).
   BlockHeight parent_height = -1;
   uint32_t max_savepoint_depth = 0;
+  uint32_t max_outbox_block_messages = 0;
   tip_.with([&](TipState const &state) {
     parent_height = state.tip.value.proposal_header.block_height;
     max_savepoint_depth = state.params.max_savepoint_depth;
+    max_outbox_block_messages = state.params.max_outbound_queue_block_entries;
   });
   if (parent_height == std::numeric_limits<BlockHeight>::max()) [[unlikely]] {
     error("Refusing to open block {}: tip height {} is the maximum "
@@ -52,12 +54,11 @@ RPCContext::open_block_tx_locked(BlockTXID bid, BlockExecutionMode mode)
   }
 
   // create the block tx.
-  auto [it, inserted] =
-      block_txes_.emplace(std::piecewise_construct, std::forward_as_tuple(bid),
-                          std::forward_as_tuple(get_db(), get_cost_model(),
-                                                background_commit_worker_,
-                                                parent_height + 1, mode,
-                                                max_savepoint_depth));
+  auto [it, inserted] = block_txes_.emplace(
+      std::piecewise_construct, std::forward_as_tuple(bid),
+      std::forward_as_tuple(get_db(), get_cost_model(),
+                            background_commit_worker_, parent_height + 1, mode,
+                            max_savepoint_depth, max_outbox_block_messages));
   if (!inserted) {
     warn("Attempt to open block tx {} that already exists", bid);
     return HogDbError(HogDbCode::kExists);

@@ -122,8 +122,11 @@ BlockTX::lock(const ItemKey &key, ItemChange &change,
     return s ? HogDbError(HogDbCode::kInvalidExecutorBehavior) : s.error();
   // Outbox keys hold only outbox changes, and outbox changes go only to outbox
   // keys: any other change would be staged into the DB at a key that has no
-  // DB row, and an outbox change elsewhere would never be staged at all.
+  // DB row, and an outbox change elsewhere would never be staged at all. And
+  // no outbox change is exclusive: appends commute, and an exclusive lock
+  // would shut every other transaction out of the outbox.
   CHECK_EQ(key.is_outbox(), change.is_outbox());
+  CHECK(!change.is_outbox() || !change.is_exclusive());
 
   // no storage cost for address balances.
   if (key.is_address_balance()) {
@@ -150,6 +153,7 @@ BlockTX::lock(const ItemKey &key, ItemChange &change,
 
   LockContext ctx(&db_, block_height_, key, &cost_model_);
   ctx.conflict_reason = conflict_reason;
+  ctx.max_outbox_block_messages = max_outbox_block_messages_;
   auto storage_cost = do_lock(*item, change, ctx);
   if (!storage_cost) {
     return storage_cost.error();
@@ -163,6 +167,7 @@ BlockTX::modify_lock(ItemLock &lock, const ItemKey &key,
                      std::optional<DbConflictCode> *conflict_reason)
 {
   CHECK_EQ(key.is_outbox(), new_change.is_outbox());
+  CHECK(!new_change.is_outbox() || !new_change.is_exclusive());
 
   // no storage cost for address balances.
   if (key.is_address_balance()) {
@@ -174,6 +179,7 @@ BlockTX::modify_lock(ItemLock &lock, const ItemKey &key,
 
   LockContext ctx(&db_, block_height_, key, &cost_model_);
   ctx.conflict_reason = conflict_reason;
+  ctx.max_outbox_block_messages = max_outbox_block_messages_;
   auto r = do_modify_lock(lock, old_change, new_change, ctx);
   if (!r && is_invalidated()) [[unlikely]] {
     // Catches the narrow race where a sibling invalidated us *during*

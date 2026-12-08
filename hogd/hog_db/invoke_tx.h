@@ -179,7 +179,8 @@ public:
   // request_outbox requests to append [messages] to the outbox of the
   // contract at [addr]. [messages] is every message this transaction appends
   // to that outbox, including those of earlier requests. Fails with kConflict
-  // (CapacityExceeded) if the outbox cannot take them in this block.
+  // (CapacityExceeded) if the outbox would hold more messages in this block
+  // than BlockTX::max_outbox_block_messages().
   HogDbStatus<void> request_outbox(Address const &addr,
                                    std::vector<OutboxMessage> messages);
 

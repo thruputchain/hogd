@@ -8,6 +8,7 @@
 #include <utility>
 
 #include "db_conflict.hh"
+#include "hogd/base/network_config_params.h"
 #include "hogd/base/types.h"
 #include "hogd/base/worker_pool.h"
 #include "hogd/container/concurrent_map.h"
@@ -35,14 +36,17 @@ public:
     int128_t storage_cost;
   };
 
-  BlockTX(HogDbDAO &db, const StorageCostModel &cost_model,
-          BackgroundCommitWorker &background_commit_worker,
-          BlockHeight block_height, BlockExecutionMode mode,
-          uint32_t max_savepoint_depth)
+  BlockTX(
+      HogDbDAO &db, const StorageCostModel &cost_model,
+      BackgroundCommitWorker &background_commit_worker,
+      BlockHeight block_height, BlockExecutionMode mode,
+      uint32_t max_savepoint_depth,
+      uint32_t max_outbox_block_messages = kDefaultMaxOutboundQueueBlockEntries)
     : db_(db), cost_model_(cost_model),
       background_commit_worker_(background_commit_worker),
       block_height_(block_height), mode_(mode),
-      max_savepoint_depth_(max_savepoint_depth)
+      max_savepoint_depth_(max_savepoint_depth),
+      max_outbox_block_messages_(max_outbox_block_messages)
   {}
   ~BlockTX() = default;
 
@@ -51,6 +55,10 @@ public:
   BlockHeight get_height() const { return block_height_; }
   BlockExecutionMode mode() const { return mode_; }
   uint32_t max_savepoint_depth() const { return max_savepoint_depth_; }
+  uint32_t max_outbox_block_messages() const
+  {
+    return max_outbox_block_messages_;
+  }
 
   void invalidate() { invalidated_.store(true, std::memory_order_release); }
   bool is_invalidated() const
@@ -156,6 +164,7 @@ private:
   std::atomic<bool> poisoned_{false};
   const BlockExecutionMode mode_;
   uint32_t max_savepoint_depth_;
+  uint32_t max_outbox_block_messages_;
 
   HogDbStatus<void> stage_locks(ChangeSet &changes, WorkerPool &pool);
 

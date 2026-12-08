@@ -36,6 +36,11 @@ struct LockContext {
   // snapshot_cost_transform subtraction in ItemLock.
   int128_t item_lock_snapshot_cost = 0;
 
+  // The most messages one outbox may take in this block (the network's
+  // max_outbound_queue_block_entries). Read by OutboxLock; BlockTX sets it
+  // wherever an outbox change can be locked, and 0 admits no message.
+  uint32_t max_outbox_block_messages = 0;
+
   // When non-null, conflict leaf sites record the DbConflictCode reason
   // here before returning kConflict (#2759). Wired from InvokeTX through
   // BlockTX::lock/modify_lock.

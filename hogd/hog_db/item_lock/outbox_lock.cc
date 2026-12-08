@@ -21,34 +21,28 @@ OutboxLock::try_atomic_change_lock(const OutboxIt *before,
                                    const OutboxIt *after,
                                    const LockContext &ctx)
 {
+  const uint64_t limit = ctx.max_outbox_block_messages;
   const uint64_t before_count = before ? before->message_count() : 0;
-  const uint64_t before_bytes = before ? before->total_bytes() : 0;
+  const uint64_t after_count = after ? after->message_count() : 0;
 
-  if (after != nullptr && exceeds_block_capacity(*after)) {
+  if (after_count > before_count && after_count > limit) {
     return ctx.conflict(DbConflictCode::CapacityExceeded);
   }
 
   std::scoped_lock lock(mtx_);
   CHECK_LE(before_count, reserved_count_);
-  CHECK_LE(before_bytes, reserved_bytes_);
 
-  // Both terms are at most the per-block limits (the reservation by the
-  // invariant below, [after] by the check above), so neither sum overflows.
-  uint64_t count = reserved_count_ - before_count;
-  uint64_t bytes = reserved_bytes_ - before_bytes;
-  if (after != nullptr) {
-    count += after->message_count();
-    bytes += after->total_bytes();
-  }
-
-  // A shrink (a release or a rollback to a savepoint) can never fail here:
-  // the reservation was within the limits before and only gets smaller.
-  if (count > kOutboxBlockMaxMessages || bytes > kOutboxBlockMaxBytes) {
+  // Only growth is checked against the limit. A shrink (a release, or a
+  // rollback to a savepoint) gives capacity back and never fails, whatever
+  // limit its context carries: BlockTX::unlock passes none. No sum here
+  // overflows: the reservation and every message count are bounded by what
+  // fits in memory, far below 2^64.
+  const uint64_t count = reserved_count_ - before_count + after_count;
+  if (count > reserved_count_ && count > limit) {
     return ctx.conflict(DbConflictCode::CapacityExceeded);
   }
 
   reserved_count_ = count;
-  reserved_bytes_ = bytes;
   return 0;
 }
 
@@ -61,17 +55,14 @@ OutboxLock::commit_change(bool /*did_finalize*/, int128_t snapshot_cost,
 
   std::scoped_lock lock(mtx_);
 
-  committed_bytes_ += change.total_bytes();
   committed_messages_.insert(committed_messages_.end(),
                              std::make_move_iterator(change.messages_.begin()),
                              std::make_move_iterator(change.messages_.end()));
   change.messages_.clear();
-  change.total_bytes_ = 0;
 
   // Every committed message is still covered by its transaction's
   // reservation, which stays held for the rest of the block.
   CHECK_LE(committed_messages_.size(), reserved_count_);
-  CHECK_LE(committed_bytes_, reserved_bytes_);
   return 0;
 }
 
@@ -114,13 +105,6 @@ OutboxLock::reserved_message_count() const
 {
   std::scoped_lock lock(mtx_);
   return reserved_count_;
-}
-
-uint64_t
-OutboxLock::reserved_bytes() const
-{
-  std::scoped_lock lock(mtx_);
-  return reserved_bytes_;
 }
 
 } // namespace hogd
