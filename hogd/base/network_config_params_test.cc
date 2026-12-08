@@ -17,7 +17,7 @@
 namespace hogd {
 
 // Wire names, spelled out so a rename has to be made here too.
-constexpr std::array<std::pair<ConfigParamID, std::string_view>, 20> kNames{{
+constexpr std::array<std::pair<ConfigParamID, std::string_view>, 21> kNames{{
     {ConfigParamID::kConfigParamMaxSHA256Buffers, "max_sha256_buffers"},
     {ConfigParamID::kConfigParamMaxCrossInvokeDepth, "max_cross_invoke_depth"},
     {ConfigParamID::kConfigParamMaxNewContractsPerTx,
@@ -43,6 +43,8 @@ constexpr std::array<std::pair<ConfigParamID, std::string_view>, 20> kNames{{
      "max_subtransaction_output_bytes"},
     {ConfigParamID::kConfigParamMinSyscallApiMinor, "min_syscall_api_minor"},
     {ConfigParamID::kConfigParamMaxSyscallApiMinor, "max_syscall_api_minor"},
+    {ConfigParamID::kConfigParamMaxOutboundQueueBlockEntries,
+     "max_outbound_queue_block_entries"},
     {ConfigParamID::kConfigParamMaxBatchSegments, "max_batch_segments"},
 }};
 
@@ -223,8 +225,8 @@ TEST(NetworkConfigParamsTest, ReportsAdmissionRangesTheBuildCannotServe)
   EXPECT_EQ(reason([&](NetworkConfigParams &p) {
               p.max_syscall_api_minor = newest_minor + 1;
             }),
-            "max_syscall_api_minor 4 admits syscall API 1.4, newer than the "
-            "1.3 this build implements; run a build that implements it");
+            "max_syscall_api_minor 5 admits syscall API 1.5, newer than the "
+            "1.4 this build implements; run a build that implements it");
   EXPECT_EQ(reason([](NetworkConfigParams &p) {
               p.min_syscall_api_minor = 1;
               p.max_syscall_api_minor = 0;
