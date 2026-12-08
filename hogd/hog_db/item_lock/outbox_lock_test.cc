@@ -400,7 +400,8 @@ TEST_F(OutboxBlockTest, RollbackReturnsCapacity)
   EXPECT_EQ(tx2->conflict_reason_for(HogDbCode::kConflict),
             DbConflictCode::CapacityExceeded);
 
-  tx1->rollback_to_savepoint(depth);
+  // Discard what tx1 did since the savepoint.
+  tx1->rollback_to_savepoint(depth - 1);
   EXPECT_TRUE(tx2->request_outbox(owner(), {message({2})}).has_value());
 }
 
