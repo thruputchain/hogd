@@ -61,7 +61,8 @@ commands start a separate validator process with an isolated genesis, submit
 each batch as a signed wallet call, check its committed receipt, fetch the
 output labels through the contract, and close the session. Allow about 29 GB
 for the two client-side public transcript formats plus space for the build
-and validator history. The example prompt is public.
+and validator history. A local run can use over 70 GB of temporary space in
+total. The example prompt is public.
 
 ```sh
 scripts/build.sh -d /tmp/2pc-node -x -DHOGD_PRIVATE_INFERENCE_DEVNET=ON hog_devnode_test
@@ -70,6 +71,14 @@ printf '%s\n' 'Once upon a time' | python3 experiments/private_inference/prompt.
 python3 experiments/private_inference/bulk_packet.py /tmp/stories-session
 (cd /tmp/2pc-node && PRIVATE_INFERENCE_SESSION=/tmp/stories-session PRIVATE_INFERENCE_EXPECTED='432 383 286 261' ./hogd/devnode/hog_devnode_test --gtest_filter=HogDevnode.PrivateInferenceBulk)
 ```
+
+On the local CPU devnet, the full five-layer run returned IDs
+`432 383 286 261`, the continuation `, there was a` for `Once upon a time`.
+All four matched the independent quantized reference and the FP32 reference
+for this prompt. The signed-call test took 739.6 seconds, including block
+commits, receipt checks and node shutdown. Successful transactions consumed
+414,985,165,714 gas under the experimental native metering schedule. Packet
+generation and packing occurred before this timer.
 
 The client can decode the returned IDs into text with the same tokenizer:
 
@@ -89,7 +98,10 @@ files and process memory.
 The dedicated genesis installs the evaluator at
 `4PQNPbaCmF65q138e5Ug33obiEjiX546ZyF8ofRcfv9V` on network
 `4PQNPYwVG8GJ78NWTACDWfgenjeySk65vu2duRK39WKy`. The full-model driver
-sets the calldata limit to 1,600,000 bytes and uses 4,096-byte storage pages.
+sets the calldata limit to 1,600,000 bytes and uses 4,096-byte storage pages. The four-token example encodes
+14,294,369,720 gate-program bytes. The standard bulk packet splits them
+across 10,220 evaluations. The same program requires 7,029,268 frames
+at the RV32 exporter's 2,048-byte frame budget.
 Each session belongs to the calling wallet. The native contract ABI prefixes
 all calls with the same eight-byte little-endian session nonce.
 

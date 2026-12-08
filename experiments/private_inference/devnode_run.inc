@@ -12,11 +12,21 @@ TEST(HogDevnode, PrivateInferenceBulk)
                               false,
                               encode_base58(private_inference::kNetwork)));
   Defer cleanup([&] { std::filesystem::remove(manifest); });
+  // The process fixture can kill the child on an assertion failure; own its
+  // temporary subtree here so failed large runs also release their history.
+  const auto scratch = make_test_data_dir();
+  ASSERT_TRUE(std::filesystem::create_directory(scratch));
+  Defer cleanup_scratch([&] {
+    std::error_code error;
+    std::filesystem::remove_all(scratch, error);
+    EXPECT_FALSE(error) << error.message();
+  });
   auto process =
       HogDevnodeProcess::start({"--bootstrap-manifest", manifest.string(),
                                 "--network-config", "max_calldata_len=1600000",
                                 "--network-config", "max_bytestring_len=4096"},
-                               {{"PRIVATE_INFERENCE_SESSION", ""},
+                               {{"TMPDIR", scratch.string()},
+                                {"PRIVATE_INFERENCE_SESSION", ""},
                                 {"PRIVATE_INFERENCE_EXPECTED", ""}});
   auto ready = process.wait_for_readiness();
   ASSERT_EQ(readiness_network_hash(ready), private_inference::kNetwork);

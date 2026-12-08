@@ -75,3 +75,60 @@ fn evaluate_emp_projection_and_clamp() {
     })
     .assert_success();
 }
+
+#[test]
+fn wide_labels_survive_page_eviction_and_committed_blocks() {
+    let path = std::env::var("PRIVATE_INFERENCE_RV32").unwrap_or_else(|_| {
+        "../../../target/thruput/private_inference.rv32a".to_owned()
+    });
+    let env = TestEnvironment::no_cost();
+    let hash = env.setup_create_contract(&load_rv32_contract(&path));
+    let owner = ContractAddress::named("paged evaluator owner");
+    let opened = env.transact(|tx| {
+        tx.call(&owner).run(|| {
+            let addr =
+                deploy_contract(&sha256_static!("paged evaluator"), &hash);
+            let mut inputs = [0x3cu8; 32];
+            inputs[16..].fill(0x5a);
+            // Page two receives A XOR B. Page one then receives B.
+            let first = [0u8, 0, 0, 1, 0, 190, 0, 0, 190, 0, 0, 0, 64, 0];
+            let second = [0u8, 190, 0, 64, 0, 129, 0]; // recovers A
+            let tail =
+                (b"2pc-wide", &[0u8; 32], &second[..]).hash().into_inner();
+            let root = (b"2pc-wide", &tail, &first[..]).hash().into_inner();
+            let client = Client::new(&addr);
+            client.open_session(8, &[1; 16], &root, &inputs);
+            client.evaluate_wide(8, 0, &tail, &first);
+            addr
+        })
+    });
+    opened.assert_success();
+    let addr: ContractAddress = opened.assert_return_as();
+    env.advance_block();
+    let second = [0u8, 190, 0, 64, 0, 129, 0];
+    let finish = |caller: &ContractAddress| {
+        env.transact(|tx| {
+            tx.call(caller).run(|| {
+                Client::new(&addr).evaluate_wide(8, 1, &[0; 32], &second);
+            })
+        })
+    };
+    assert!(!finish(&ContractAddress::named("other wallet")).is_success());
+    finish(&owner).assert_success();
+    env.advance_block();
+    assert!(!finish(&owner).is_success());
+    env.transact(|tx| {
+        tx.call(&owner).run(|| {
+            let client = Client::new(&addr);
+            assert_eq!(client.page_count(8), 3);
+            assert_eq!(client.wide_result(8, 129), [0x3c; 16]);
+            assert_eq!(client.wide_result(8, 64), [0x5a; 16]);
+            client.clear_pages(8, 1);
+            assert_eq!(client.page_count(8), 2);
+            client.clear_pages(8, 16);
+            client.close_session(8);
+            client.close_session(8); // recover from a lost close receipt
+        })
+    })
+    .assert_success();
+}
