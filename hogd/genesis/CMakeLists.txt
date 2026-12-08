@@ -4,7 +4,7 @@ add_library(genesis
 
 add_dependencies(
   genesis
-  all_contract_headers
+  core_contract_headers
 )
 
 target_link_libraries(genesis
