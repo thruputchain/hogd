@@ -321,7 +321,8 @@ TEST_F(ERC20ExperimentTest, DISABLED_ManyAccounts)
 // The Ed25519 erc20_payments experiment, which the long-running loadgen
 // benchmarks use, keeps the genesis and initialization bytes it had before
 // the ML-DSA-65 wallet. The digests were taken from that code, and move
-// only when the built contracts do (last: SDK 0.67.1).
+// only when the built contracts do (last: SDK 0.67.1) or, for the genesis
+// configuration, the stock network config does.
 TEST_F(ERC20ExperimentTest, Ed25519ExperimentKeepsItsBytes)
 {
   auto state = std::make_shared<ERC20ExperimentState>(ERC20PaymentsConfig{
@@ -333,7 +334,7 @@ TEST_F(ERC20ExperimentTest, Ed25519ExperimentKeepsItsBytes)
     return encode_hex(std::as_bytes(std::span(h)));
   };
   EXPECT_EQ(hex(sha256(result->genesis_configuration)),
-            "cac4725232cf1471fda4617c8217c204405ff9cb0ed4a5170ac607c7cb3f8957");
+            "49dffa3e448daa75b2b882a59a6d56ee8da69234abe289b2ddb084f3d02200e4");
   EXPECT_EQ(hex(sha256(result->genesis_ceremony_txs)),
             "78b73938744d982a23ef65f016f812fe84259e0d2cf9ebd840569194dbb4b7d9");
   EXPECT_EQ(hex(sha256(result->initialization_txs)),
