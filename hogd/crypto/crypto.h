@@ -36,6 +36,15 @@ extern "C" {
 
 namespace hogd {
 
+inline SHA256Hash
+to_sha256_hash(const Sha256::Digest &digest)
+{
+  SHA256Hash out;
+  static_assert(sizeof(out) == Sha256::kDigestBytes);
+  std::memcpy(out.data(), digest.data(), digest.size());
+  return out;
+}
+
 class SHA256Hasher {
 public:
   void update(std::span<const std::byte> buf) { sha256_.update(buf); }
@@ -47,14 +56,7 @@ public:
                                  buf.size()));
   }
 
-  SHA256Hash finalize()
-  {
-    const Sha256::Digest digest = sha256_.finalize();
-    SHA256Hash out;
-    static_assert(sizeof(out) == digest.size());
-    std::memcpy(out.data(), digest.data(), digest.size());
-    return out;
-  }
+  SHA256Hash finalize() { return to_sha256_hash(sha256_.finalize()); }
 
 private:
   Sha256 sha256_;
@@ -82,9 +84,7 @@ read_random(std::span<std::byte> buf)
 inline SHA256Hash
 sha256(x23::BufView buf)
 {
-  SHA256Hasher hasher;
-  hasher.update(buf);
-  return hasher.finalize();
+  return to_sha256_hash(Sha256::digest(buf));
 }
 
 template<x23::is_xdr_type T> requires (!x23::is_bytespan<T>)

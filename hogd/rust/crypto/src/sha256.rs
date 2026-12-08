@@ -1,10 +1,12 @@
 //! SHA-256 for C++ (hogd/crypto/sha256.h), backed entirely by the sha2 crate.
 //!
-//! C++ holds the hasher inline as a `Sha256State`, an opaque block of storage
-//! the size of `sha2::Sha256`, so hashing needs no allocation. These
-//! functions only construct, update, clone and finalize the `sha2::Sha256` in
-//! that storage. Nothing drops it: its `Drop` only zeroizes, under sha2's
-//! `zeroize` feature, which hogd does not enable, and leaking is safe anyway.
+//! `sha256_digest` hashes a whole message in one call. For streaming, C++
+//! holds the hasher inline as a `Sha256State`, an opaque block of storage the
+//! size of `sha2::Sha256`, so hashing needs no allocation. The
+//! `sha256_state_*` functions only construct, update, clone and finalize the
+//! `sha2::Sha256` in that storage. Nothing drops it: its `Drop` only zeroizes,
+//! under sha2's `zeroize` feature, which hogd does not enable, and leaking is
+//! safe anyway.
 
 use core::mem::{align_of, size_of};
 use core::ptr;
@@ -79,4 +81,14 @@ pub unsafe extern "C" fn sha256_state_finalize(
     out: *mut [u8; 32],
 ) {
     *out = hasher(state).finalize_reset().into();
+}
+
+/// Writes the digest of `data` to `out`.
+///
+/// # Safety
+/// `data` must satisfy `MessageSpan::to_slice`; `out` must point to 32
+/// writable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn sha256_digest(data: MessageSpan, out: *mut [u8; 32]) {
+    *out = Sha256::digest(data.to_slice()).into();
 }

@@ -236,9 +236,7 @@ artifact_digest(std::span<const uint8_t> bytes)
 {
   // Sha256 avoids pulling in the rest of hogd/crypto.
   static_assert(std::tuple_size_v<ArtifactDigest> == Sha256::kDigestBytes);
-  Sha256 sha256;
-  sha256.update(bytes);
-  return sha256.finalize();
+  return Sha256::digest(bytes);
 }
 
 std::expected<ArtifactImage, ArtifactError>
