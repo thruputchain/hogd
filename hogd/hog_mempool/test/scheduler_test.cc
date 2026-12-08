@@ -757,7 +757,7 @@ TEST(Scheduler, StaleFailureDoesNotMaskPendingTx)
       scheduler->current_block(),
       SchedulerTransactionErrorSource::SchedulerTransactionErrorScheduler,
       static_cast<int32_t>(
-          SchedulerErrorCode::SchedulerErrorInsufficientNativeTokens))();
+          SchedulerErrorCode::SchedulerErrorInsufficientNativeTokens));
   EXPECT_EQ(scheduler->lookup_transaction_outcome(tx_hash)().status,
             SchedulerTransactionStatus::SchedulerTransactionPending);
 
