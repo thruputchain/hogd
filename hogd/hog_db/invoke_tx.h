@@ -176,6 +176,13 @@ public:
                                               RetrocausalQueueDelta &&delta,
                                               StorageDeltaFlagSet flags);
 
+  // request_outbox requests to append [messages] to the outbox of the
+  // contract at [addr]. [messages] is every message this transaction appends
+  // to that outbox, including those of earlier requests. Fails with kConflict
+  // (CapacityExceeded) if the outbox cannot take them in this block.
+  HogDbStatus<void> request_outbox(Address const &addr,
+                                   std::vector<OutboxMessage> messages);
+
   void assert_is_valid() const noexcept;
 
   // Execution mode of the block this transaction runs in.

@@ -24,6 +24,7 @@
 #include "hogd/hog_db/item_lock/new_contract_lock.h"
 #include "hogd/hog_db/item_lock/new_deployment_lock.h"
 #include "hogd/hog_db/item_lock/nnint128_lock.h"
+#include "hogd/hog_db/item_lock/outbox_lock.h"
 #include "hogd/hog_db/item_lock/pointer_lock.h"
 #include "hogd/hog_db/item_lock/replay_cache_lock.h"
 #include "hogd/hog_db/status.h"
@@ -593,6 +594,12 @@ ItemLock::prepare_lock_contents(const ItemChange *after,
 
   if (after->is_retrocausal_queue()) {
     lock_contents_.emplace<PointerLock<RetrocausalQueueLock>>();
+    return;
+  }
+
+  if (after->is_outbox()) {
+    // Outboxes have no snapshot: every block starts from an empty outbox.
+    lock_contents_.emplace<PointerLock<OutboxLock>>();
     return;
   }
 

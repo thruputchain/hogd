@@ -812,6 +812,10 @@ HogDbDAO::get_charged_storage_cost_and_cache_data(
     // these keys are not charged: storage costs for contracts are charged on
     // the deployment entries
     return HogDbError(HogDbCode::kNotFound);
+  case ItemKeyType::kItemKeyTypeOutbox:
+    // Outboxes are never written to the DB and carry no storage cost: every
+    // block starts from an empty outbox.
+    return HogDbError(HogDbCode::kNotFound);
   }
   error("unknown item key type: {}", std::to_underlying(key.key_type()));
   return HogDbError(HogDbCode::kInternal);

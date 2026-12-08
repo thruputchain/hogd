@@ -529,6 +529,65 @@ namespace hogd {
 
 static_assert(hogd::is_item<hogd::RetrocausalQueueIt>);
 
+// One message appended to an outbox.
+using OutboxMessage = std::vector<std::byte>;
+
+// OutboxIt is the set of messages a transaction appends to an outbox: every
+// message the transaction has appended so far, not just the latest. Appends
+// from different transactions commute, so they never conflict on their
+// contents; they compete only for the outbox's per-block capacity, which
+// OutboxLock enforces.
+//
+// Outboxes are never written to the DB and have no storage cost. At block
+// close the committed messages go into the outbox merkle trie instead.
+class OutboxIt {
+public:
+  OutboxIt(std::vector<OutboxMessage> messages)
+    : messages_(std::move(messages)), total_bytes_(sum_sizes(messages_))
+  {}
+
+  // Appends always commute. The narrowed change carries its own message set,
+  // which replaces the earlier one; OutboxLock reserves capacity for exactly
+  // that set, and rolling back to an earlier (smaller) set only gives
+  // capacity back, so no high-water mark is needed.
+  static HogDbStatus<bool> narrow(const OutboxIt & /*earlier*/) { return true; }
+
+  std::vector<OutboxMessage> const &messages() const { return messages_; }
+  uint64_t message_count() const { return messages_.size(); }
+  uint64_t total_bytes() const { return total_bytes_; }
+
+private:
+  static uint64_t sum_sizes(std::vector<OutboxMessage> const &messages)
+  {
+    uint64_t total = 0;
+    for (auto const &m : messages) {
+      total += m.size();
+    }
+    return total;
+  }
+
+  std::vector<OutboxMessage> messages_;
+  uint64_t total_bytes_;
+
+  friend class OutboxLock;
+};
+
+} // namespace hogd
+
+template<> struct std::formatter<hogd::OutboxIt> {
+  static constexpr auto parse(format_parse_context &ctx) { return ctx.begin(); }
+
+  static auto format(const hogd::OutboxIt &outbox, auto &ctx)
+  {
+    return format_to(ctx.out(), "OutboxIt{{messages: {}, bytes: {}}}",
+                     outbox.message_count(), outbox.total_bytes());
+  }
+};
+
+namespace hogd {
+
+static_assert(hogd::is_item<hogd::OutboxIt>);
+
 // ItemChange represents a pending modification to an item.
 class ItemChange {
 public:
@@ -549,6 +608,7 @@ public:
     : type_(PointerItem<ReplayCacheIt>(std::move(replay_cache)))
   {}
   ItemChange(RetrocausalQueueIt &&rcq) : type_(std::move(rcq)) {}
+  ItemChange(OutboxIt &&outbox) : type_(std::move(outbox)) {}
   ItemChange(Balance &&balance) : type_(std::move(balance)) {}
   ItemChange(const ItemChange &) = default;
   ItemChange(ItemChange &&) noexcept = default;
@@ -600,6 +660,7 @@ public:
   }
 
   bool is_balance() const { return std::holds_alternative<Balance>(type_); }
+  bool is_outbox() const { return std::holds_alternative<OutboxIt>(type_); }
 
   template<typename T> auto const *get_inner() const
   {
@@ -615,7 +676,7 @@ public:
 private:
   std::variant<std::monostate, NNInt128, Balance, Bytes, Deletion,
                DeployedContractData, NewContractData, PointerItem<AuthDataItem>,
-               PointerItem<ReplayCacheIt>, RetrocausalQueueIt>
+               PointerItem<ReplayCacheIt>, RetrocausalQueueIt, OutboxIt>
       type_;
   bool exclusive_{false};
   bool permanent_exclusive_{false};

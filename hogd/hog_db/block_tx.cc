@@ -120,6 +120,11 @@ BlockTX::lock(const ItemKey &key, ItemChange &change,
       !s || mode_ == BlockExecutionMode::kBlockExecutionModeViewing)
       [[unlikely]]
     return s ? HogDbError(HogDbCode::kInvalidExecutorBehavior) : s.error();
+  // Outbox keys hold only outbox changes, and outbox changes go only to outbox
+  // keys: any other change would be staged into the DB at a key that has no
+  // DB row, and an outbox change elsewhere would never be staged at all.
+  CHECK_EQ(key.is_outbox(), change.is_outbox());
+
   // no storage cost for address balances.
   if (key.is_address_balance()) {
 
@@ -157,6 +162,8 @@ BlockTX::modify_lock(ItemLock &lock, const ItemKey &key,
                      const ItemChange &old_change, const ItemChange &new_change,
                      std::optional<DbConflictCode> *conflict_reason)
 {
+  CHECK_EQ(key.is_outbox(), new_change.is_outbox());
+
   // no storage cost for address balances.
   if (key.is_address_balance()) {
     LockContext ctx(&db_, block_height_, key, &cost_model_);

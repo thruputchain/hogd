@@ -106,6 +106,8 @@ enum class ItemKeyType {
   kItemKeyTypeContractCode = 4,
   kItemKeyTypeContractRefcount = 5,
   kItemKeyTypeReplayCache = 6,
+  // A contract's outbox. Never stored in the DB; see OutboxLock.
+  kItemKeyTypeOutbox = 7,
 };
 
 } // namespace hogd
@@ -130,6 +132,8 @@ template<> struct std::formatter<hogd::ItemKeyType> {
       return format_to(ctx.out(), "kItemKeyTypeContractRefcount");
     case hogd::ItemKeyType::kItemKeyTypeReplayCache:
       return format_to(ctx.out(), "kItemKeyTypeReplayCache");
+    case hogd::ItemKeyType::kItemKeyTypeOutbox:
+      return format_to(ctx.out(), "kItemKeyTypeOutbox");
     }
     return format_to(ctx.out(), "Unknown");
   }
@@ -155,6 +159,7 @@ public:
     case ItemKeyType::kItemKeyTypeFreeNativeTokenBalance:
     case ItemKeyType::kItemKeyTypeAddressAuthData:
     case ItemKeyType::kItemKeyTypeAddressMetadata:
+    case ItemKeyType::kItemKeyTypeOutbox:
     // These ItemKeyTypes use the .addr field, but as a SHA256Hash,
     // not an Address.
     case ItemKeyType::kItemKeyTypeContractCode:
@@ -175,6 +180,7 @@ public:
     case ItemKeyType::kItemKeyTypeFreeNativeTokenBalance:
     case ItemKeyType::kItemKeyTypeAddressAuthData:
     case ItemKeyType::kItemKeyTypeAddressMetadata:
+    case ItemKeyType::kItemKeyTypeOutbox:
     // These ItemKeyTypes use the .addr field, but as a SHA256Hash,
     // not an Address.
     case ItemKeyType::kItemKeyTypeContractCode:
@@ -215,6 +221,10 @@ public:
   constexpr bool is_replay_cache() const
   {
     return key_type_ == ItemKeyType::kItemKeyTypeReplayCache;
+  }
+  constexpr bool is_outbox() const
+  {
+    return key_type_ == ItemKeyType::kItemKeyTypeOutbox;
   }
   [[nodiscard]] constexpr Address get_address() const { return item_key_.addr; }
 
@@ -301,6 +311,15 @@ make_replay_cache_item_key(const Address &addr)
   return ItemKey(addr, buf, ItemKeyType::kItemKeyTypeReplayCache);
 }
 
+// The outbox of the contract at [addr]. Outbox items have no DB row and no
+// storage cost; see OutboxLock.
+[[nodiscard]] constexpr ItemKey
+make_outbox_item_key(const Address &addr)
+{
+  RawKey buf{};
+  return ItemKey(addr, buf, ItemKeyType::kItemKeyTypeOutbox);
+}
+
 [[nodiscard]] constexpr ItemKey
 make_item_key(const AddressAndKey &addrkey)
 {
@@ -351,6 +370,8 @@ template<> struct std::formatter<hogd::ItemKey> {
   {
     if (key.is_address_balance())
       return std::format_to(ctx.out(), "{}:balance", key.item_key_.addr);
+    if (key.is_outbox())
+      return std::format_to(ctx.out(), "{}:outbox", key.item_key_.addr);
     return std::format_to(ctx.out(), "{}:{}", key.item_key_.addr,
                           hogd::encode_base64_url_safe(
                               std::as_bytes(std::span(key.item_key_.key))));

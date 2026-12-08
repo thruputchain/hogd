@@ -603,6 +603,16 @@ InvokeTX::request_retrocausal_queue(const ItemKey &key,
   return request_change(key, std::move(change));
 }
 
+HogDbStatus<void>
+InvokeTX::request_outbox(Address const &addr,
+                         std::vector<OutboxMessage> messages)
+{
+  // Appends always commute, so an outbox change never needs an exclusive
+  // lock, and none is offered.
+  return request_change(make_outbox_item_key(addr),
+                        ItemChange(OutboxIt(std::move(messages))));
+}
+
 DbConflictCode
 InvokeTX::conflict_reason_for(HogDbCode code) const
 {
