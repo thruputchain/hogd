@@ -13,7 +13,7 @@
 
 namespace hogd {
 
-constexpr std::pair<HostFnStatus<SyscallErrorCode>, WrappedGasAmount>
+constexpr SyscallInnerResult
 no_syscall_func_inner()
 {
   return {SyscallErrorCode::kSyscallErrorCodeNoSyscall,

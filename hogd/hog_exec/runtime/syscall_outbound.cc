@@ -12,7 +12,7 @@ namespace hogd {
 
 // Not implemented yet: accepts any message and records nothing.
 // ProposalHeader::outbound_hash is left zero.
-std::pair<HostFnStatus<SyscallErrorCode>, WrappedGasAmount>
+SyscallInnerResult
 syscall_OutboundQueueInsert_inner(std::span<const std::byte> /*message*/)
 {
   return {SyscallErrorCode::kSyscallErrorCodeNone, WrappedGasAmount{0}};

@@ -14,7 +14,7 @@
 
 namespace hogd {
 
-std::pair<HostFnStatus<SyscallErrorCode>, WrappedGasAmount>
+SyscallInnerResult
 syscall_GetTransactionStatistics_inner(SystemCallHandler &syscall_handler,
                                        WrappedGasAmount remaining_gas,
                                        TransactionStatistic input_statistic,

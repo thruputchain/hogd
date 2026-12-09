@@ -103,7 +103,7 @@ syscall_BytestringGetLen_inner(SystemCallHandler &syscall_handler,
                                WrappedGasAmount{kStorageAccessCost + load_gas}};
 };
 
-std::pair<HostFnStatus<SyscallErrorCode>, WrappedGasAmount>
+SyscallInnerResult
 syscall_BytestringSet_inner(SystemCallHandler &syscall_handler,
                             WrappedGasAmount remaining_gas,
                             const StorageKeyContractData &input_key,

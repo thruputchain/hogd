@@ -18,7 +18,7 @@ namespace hogd {
 // write does, and pays the same access cost. None of them reaches the
 // database: flags travel with the key's next push.
 
-std::pair<HostFnStatus<SyscallErrorCode>, WrappedGasAmount>
+SyscallInnerResult
 syscall_SetStorageFlags_inner(SystemCallHandler &syscall_handler,
                               const StorageKeyContractData &input_key,
                               StorageDeltaFlagSet input_flags)
@@ -31,7 +31,7 @@ syscall_SetStorageFlags_inner(SystemCallHandler &syscall_handler,
           WrappedGasAmount{kStorageAccessCost}};
 }
 
-std::pair<HostFnStatus<SyscallErrorCode>, WrappedGasAmount>
+SyscallInnerResult
 syscall_GetStorageFlags_inner(SystemCallHandler &syscall_handler,
                               const StorageKeyContractData &input_key,
                               StorageDeltaFlagSet &output_flags)
@@ -47,7 +47,7 @@ syscall_GetStorageFlags_inner(SystemCallHandler &syscall_handler,
           WrappedGasAmount{kStorageAccessCost}};
 }
 
-std::pair<HostFnStatus<SyscallErrorCode>, WrappedGasAmount>
+SyscallInnerResult
 syscall_ClearStorageFlags_inner(SystemCallHandler &syscall_handler,
                                 const StorageKeyContractData &input_key)
 {

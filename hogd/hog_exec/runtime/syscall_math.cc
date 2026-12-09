@@ -17,7 +17,7 @@
 
 namespace hogd {
 
-std::pair<HostFnStatus<SyscallErrorCode>, WrappedGasAmount>
+SyscallInnerResult
 syscall_U256Sqrt_inner(SystemCallHandler &syscall_handler,
                        WrappedGasAmount remaining_gas,
                        const U256Le &input_value, uint128_t &output_root)
@@ -44,7 +44,7 @@ syscall_U256Sqrt_inner(SystemCallHandler &syscall_handler,
 // that returns an error. Any other call has one price, reserved before the
 // arithmetic as U256Sqrt's is.
 
-std::pair<HostFnStatus<SyscallErrorCode>, WrappedGasAmount>
+SyscallInnerResult
 syscall_U256MulDivRem_inner(SystemCallHandler &syscall_handler,
                             WrappedGasAmount remaining_gas,
                             const U256Le &input_a, const U256Le &input_b,
@@ -80,7 +80,7 @@ syscall_U256MulDivRem_inner(SystemCallHandler &syscall_handler,
   return {SyscallErrorCode::kSyscallErrorCodeNone, gas};
 }
 
-std::pair<HostFnStatus<SyscallErrorCode>, WrappedGasAmount>
+SyscallInnerResult
 syscall_U128MulDivRem_inner(SystemCallHandler &syscall_handler,
                             WrappedGasAmount remaining_gas,
                             const uint128_t &input_a, const uint128_t &input_b,
