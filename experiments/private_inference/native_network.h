@@ -13,7 +13,18 @@ inline constexpr NetworkHash kSharedNetwork{0x10, 0x44, 0x6b, 0xb5, 0x9c, 0x48,
                                             0x16, 0x5,  0xf7, 0xde, 0xc,  0xd0,
                                             0x32, 0x6c, 0xc8, 0x85, 0x79, 0x3c,
                                             0xd7, 0xa};
-std::span<const uint8_t> installed_schedule();
+inline constexpr NetworkHash kReducedNetwork{0x87, 0x68, 0xba, 0x18, 0x5d, 0xbe,
+                                             0x96, 0x1f, 0x63, 0x1c, 0x67, 0x79,
+                                             0x26, 0x88, 0x75, 0xb5, 0xb4, 0xd8,
+                                             0x45, 0xd2, 0x54, 0xc5, 0x78, 0xe5,
+                                             0x88, 0x40, 0x7c, 0x7f, 0xd9, 0xda,
+                                             0xfd, 0x78};
+inline bool
+is_shared_network(NetworkHash const &network)
+{
+  return network == kSharedNetwork || network == kReducedNetwork;
+}
+std::span<const uint8_t> installed_schedule(NetworkHash const &network);
 inline constexpr ContractAddress kAddress{0x32, 0x50, 0x43, 0x02};
 inline constexpr int32_t kNativeId = 0x32504301;
 } // namespace hogd::private_inference

@@ -570,8 +570,9 @@ main(int argc, char *argv[]) // NOLINT(bugprone-exception-escape)
 
   try {
 #ifdef HOGD_PRIVATE_INFERENCE_DEVNET
-    if (options.runtime_network_hash == hogd::private_inference::kSharedNetwork)
-      hogd::private_inference::installed_schedule();
+    if (hogd::private_inference::is_shared_network(
+            options.runtime_network_hash))
+      hogd::private_inference::installed_schedule(options.runtime_network_hash);
 #endif
     DataDirLock data_dir_lock(options.data_dir);
     return hogd::hog_devnode_init(std::move(options.listen_host),

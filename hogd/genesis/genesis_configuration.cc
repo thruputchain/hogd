@@ -109,7 +109,7 @@ visit_genesis_execution_prerequisites(
 
 #ifdef HOGD_PRIVATE_INFERENCE_DEVNET
   if (config.network_hash == private_inference::kNetwork ||
-      config.network_hash == private_inference::kSharedNetwork) {
+      private_inference::is_shared_network(config.network_hash)) {
     auto evaluator =
         make_native_contract(static_cast<HogexecPrecompiledNativeContracts>(
             private_inference::kNativeId));

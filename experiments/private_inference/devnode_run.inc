@@ -11,8 +11,13 @@ TEST(HogDevnode, PrivateInferenceBulk)
   const std::filesystem::path packet =
       packet_env ? std::filesystem::path(packet_env) : dir;
   const bool shared = std::filesystem::exists(dir / "tables.ready");
-  const auto network =
-      shared ? private_inference::kSharedNetwork : private_inference::kNetwork;
+  auto opening = read_file(packet / "bulk.open");
+  auto network = private_inference::kNetwork;
+  if (shared) {
+    ASSERT_EQ(opening.size(), 656u);
+    std::copy_n(opening.begin() + 48, network.size(), network.begin());
+    ASSERT_TRUE(private_inference::is_shared_network(network));
+  }
   const char *window_arg = std::getenv("PRIVATE_INFERENCE_WINDOW");
   unsigned window = window_arg ? std::stoul(window_arg) : (shared ? 4 : 1);
   ASSERT_GE(window, 1u);
@@ -139,7 +144,6 @@ TEST(HogDevnode, PrivateInferenceBulk)
     return send(private_inference::kAddress, entrypoint_from_method_id(op),
                 std::move(bytes), expect_abort);
   };
-  auto opening = read_file(packet / "bulk.open");
   if (shared && std::getenv("PRIVATE_INFERENCE_CHECK_INVALID")) {
     auto wrong_schedule = opening;
     wrong_schedule.at(48) ^= 1;

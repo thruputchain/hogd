@@ -39,12 +39,12 @@ vectors.
 
 | Full circuit, four-token continuation | Measured or calculated value |
 | --- | ---: |
-| AND gates | 173,195,012 |
-| XOR gates after folding public constants | 526,676,304 |
-| Half-gate table bytes per prompt | 5,542,240,384 |
+| AND gates | 139,242,163 |
+| XOR gates after folding public constants | 457,988,091 |
+| Half-gate table bytes per prompt | 4,455,749,216 |
 | Peak simultaneously live private labels | 62,604 |
 | Corresponding evaluator label bytes | 1,001,664 |
-| Table-only minimum transactions at 65,536 bytes each | 84,568 |
+| Table-only minimum transactions at 65,536 bytes each | 67,990 |
 | Clear reference / garbled output agreement, three prompts | 12 / 12 positions |
 | FP32 / quantized agreement on the same prompts | 10 / 12 positions |
 
@@ -78,11 +78,20 @@ The model repeatedly multiplies the same activation by the same small integer.
 The circuit now computes each distinct magnitude once per input column and
 reuses the result. This saves 60,054,510 AND gates per prompt.
 
+The current circuit also shares identical decisions within each public
+lookup table. For example, two output bits that select the same pair of
+values can use the same wire. The client builds this graph once from the
+public table. Each lookup runs the entire graph regardless of its secret
+address. For the positions before the first prediction, the final transformer
+layer computes only the keys and values consumed by later positions.
+Together these changes remove 33,952,849 AND gates from the previous circuit,
+saving 1,086,491,168 fresh table bytes per request.
+
 The opt-in shared-schedule network also lets the validator install the public
 wiring once. Generate it using the public model and dummy inputs. The resulting
-4,899,099,212-byte file describes which gate to evaluate and which registers to
+4,180,611,778-byte file describes which gate to evaluate and which registers to
 read and write. Each validator verifies its SHA-256 digest against the network
-ID and holds an immutable copy in memory. Budget an extra 4.9 GB of validator
+ID and holds an immutable copy in memory. Budget an extra 4.2 GB of validator
 RAM. Each client still creates fresh labels and tables for each session and
 keeps its decoder private. All session messages travel through contract calls.
 
@@ -103,7 +112,7 @@ inside the native contract, including storage syscalls. The client reports
 submission through commitment and subsequent indexer receipt lookup. The
 contract timings overlap the submission/commitment measurement.
 
-The shared-schedule CPU run decoded `432 383 286 261` in 365.0 seconds
+The previous shared-schedule CPU run (before lookup sharing) decoded `432 383 286 261` in 365.0 seconds
 on a single local validator. The 15,959 evaluation calls fit in 3,998 signed
 transactions including setup, rejection checks, result and cleanup. The
 packed evaluation file was 5,542,878,744 bytes. Client preparation preceded
@@ -141,7 +150,7 @@ PRIVATE_INFERENCE_WINDOW=4 ./hogd/devnode/hog_devnode_test --gtest_filter=HogDev
 PRIVATE_INFERENCE_PACKET_DIR=/tmp/stories-combined PRIVATE_INFERENCE_WINDOW=1 ./hogd/devnode/hog_devnode_test --gtest_filter=HogDevnode.PrivateInferenceBulk
 ```
 
-Both runs used 3,998 signed transactions, evaluated 699,871,316 gates, and
+The following comparison used the previous schedule. Both runs used 3,998 signed transactions, evaluated 699,871,316 gates, and
 carried exactly 5,542,240,384 table bytes. Each decoded the same four expected
 tokens. The four-call version used 15,959 evaluator invocations and the
 combined version used 3,991. The final group was partial. The full runs were
@@ -228,14 +237,16 @@ all calls with the same eight-byte little-endian session nonce.
 | 4, close or cancel | Empty | Empty, deletes the header and allocated pages |
 | 5, status | Empty | Current commitment, or empty for an absent session |
 
-On the shared-schedule network `26W327Wk7oshffpLxrPtsuMhSK9da6jBeAUGQPELpRgm`, open inserts the
+Use network `A7afJ1fwgKA5PkC3tYG3Zy7yxLUifcJoS2M5M3Uemxmu` for the current circuit. The previous public schedule
+remains available on `26W327Wk7oshffpLxrPtsuMhSK9da6jBeAUGQPELpRgm`.
+On either network, open inserts the
 32-byte schedule digest between the commitment and the 36 input labels.
 Evaluate takes the successor, a four-byte little-endian gate count and the
 fresh 32-byte table for each AND in that slice of the installed schedule.
 The contract checks the exact table length and accepts a zero successor only
 when the schedule is complete. The other method payloads are the same.
 For a persistent devnode, set `HOGD_INFERENCE_SCHEDULE` in the node
-environment, use this network ID at genesis, and pack the client session with
+environment, use the matching network ID at genesis, and pack the client session with
 `--limit 60000` for the CLI wallet.
 
 The commitment is SHA-256 of the complete evaluation payload. A zero

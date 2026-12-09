@@ -16,23 +16,34 @@
 #include <vector>
 
 namespace hogd::private_inference {
+namespace {
+template<size_t Bytes>
 std::span<const uint8_t>
-installed_schedule()
+load_schedule(NetworkHash const &expected)
 {
-  constexpr size_t bytes = 4'899'099'212;
-  static const auto program = [] {
+  static const auto program = [&expected] {
     auto path = std::getenv("HOGD_INFERENCE_SCHEDULE");
     std::ifstream file(path ? path : "", std::ios::binary | std::ios::ate);
-    if (file.tellg() != static_cast<std::streamoff>(bytes))
+    if (file.tellg() != static_cast<std::streamoff>(Bytes))
       throw std::runtime_error("missing or incorrect inference schedule size");
-    auto buf = std::make_unique_for_overwrite<uint8_t[]>(bytes);
+    auto buf = std::make_unique_for_overwrite<uint8_t[]>(Bytes);
     file.seekg(0);
-    if (!file.read(reinterpret_cast<char *>(buf.get()), bytes) ||
-        sha256(std::span<const uint8_t>(buf.get(), bytes)) != kSharedNetwork)
+    if (!file.read(reinterpret_cast<char *>(buf.get()), Bytes) ||
+        sha256(std::span<const uint8_t>(buf.get(), Bytes)) != expected)
       throw std::runtime_error("invalid inference schedule digest");
     return buf;
   }();
-  return {program.get(), bytes};
+  return {program.get(), Bytes};
+}
+} // namespace
+std::span<const uint8_t>
+installed_schedule(NetworkHash const &network)
+{
+  if (network == kSharedNetwork)
+    return load_schedule<4'899'099'212>(kSharedNetwork);
+  if (network == kReducedNetwork)
+    return load_schedule<4'180'611'778>(kReducedNetwork);
+  throw std::runtime_error("unknown inference schedule");
 }
 namespace {
 // Optional process-wide profiling on the isolated devnet. Timers never feed
@@ -133,7 +144,8 @@ invoke(NativeSyscallContext &ctx, Op op)
   Bytes data(ctx.handler().get_calldata());
   static const bool profile = std::getenv("HOGD_INFERENCE_PROFILE") != nullptr;
   static Profile times;
-  const bool shared = ctx.handler().get_network_hash() == kSharedNetwork;
+  const auto &network = ctx.handler().get_network_hash();
+  const bool shared = is_shared_network(network);
   if ((!shared && ctx.handler().get_network_hash() != kNetwork) ||
       ctx.handler().get_current_address() != kAddress || data.size() < 8 ||
       data.size() > kMaxCode + 40)
@@ -167,7 +179,7 @@ invoke(NativeSyscallContext &ctx, Op op)
   if (op == Op::Open) {
     size_t prefix = shared ? 80 : 48;
     if (shared && (data.size() != 80 + 36 * 16 ||
-                   !std::ranges::equal(data.subspan(48, 32), kSharedNetwork)))
+                   !std::ranges::equal(data.subspan(48, 32), network)))
       co_return InvokeError{kInvalid};
     if (data.size() <= 48 || data.size() > 48 + sizeof(Page) ||
         (data.size() - 48) % 16)
@@ -229,7 +241,7 @@ invoke(NativeSyscallContext &ctx, Op op)
           co_return InvokeError{kInvalid};
         auto count = load<uint32_t>(data.data());
         auto cursor = load<uint64_t>(header.data() + kHeader);
-        auto program = installed_schedule();
+        auto program = installed_schedule(network);
         if (!count || count > 400000 || cursor > program.size() / 7 ||
             count > program.size() / 7 - cursor ||
             (cursor + count == program.size() / 7) !=

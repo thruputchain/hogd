@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <fstream>
 #include <iostream>
+#include <map>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -166,23 +167,70 @@ rms(const Vector &x, const std::vector<int32_t> &weights)
   return result;
 }
 
-template<int N, int M>
-Int<N>
-lookup(const Int<M> &index, const std::vector<int32_t> &table, int offset = 0,
-       int stride = 1, int count = 0)
-{
-  if (!count)
-    count = table.size();
-  const auto size = std::bit_ceil(unsigned(count));
-  std::vector<Int<N>> tree(size);
-  for (unsigned i = 0; i < size; ++i)
-    tree[i] = constant<N>(
-        table.at(offset + stride * std::min(i, unsigned(count - 1))));
-  for (unsigned width = size, bit = 0; width > 1; width >>= 1, ++bit)
-    for (unsigned i = 0; i < width / 2; ++i)
-      tree[i] = tree[2 * i].select(index[bit], tree[2 * i + 1]);
-  return tree[0];
-}
+// A reduced binary decision diagram for a public lookup table. An edge's
+// low bit complements the selected value. Only public table entries determine
+// the graph. Every invocation evaluates all its nodes in the same order.
+template<int N> class Lookup {
+  struct Node {
+    unsigned bit, low, high;
+  };
+  std::vector<Node> nodes;
+  std::array<unsigned, N> outputs{};
+
+public:
+  Lookup(const std::vector<int32_t> &table, unsigned count, unsigned offset = 0,
+         unsigned stride = 1)
+  {
+    unsigned size = std::bit_ceil(count);
+    std::vector<unsigned> edges(size * N);
+    for (unsigned i = 0; i < size; ++i) {
+      auto value = static_cast<uint32_t>(
+          table.at(offset + stride * std::min(i, count - 1)));
+      for (int j = 0; j < N; ++j)
+        edges[i * N + j] = (value >> j) & 1U;
+    }
+    for (unsigned bit = 0; size > 1; ++bit, size /= 2) {
+      std::map<std::pair<unsigned, unsigned>, unsigned> ids;
+      for (unsigned i = 0; i < size / 2; ++i)
+        for (int j = 0; j < N; ++j) {
+          auto low = edges[2 * i * N + j], high = edges[(2 * i + 1) * N + j];
+          unsigned sign = low & 1U;
+          if (low != high) {
+            auto [it, added] = ids.try_emplace({low ^ sign, high ^ sign},
+                                               2 * (nodes.size() + 1));
+            if (added)
+              nodes.push_back({bit, low ^ sign, high ^ sign});
+            low = it->second ^ sign;
+          }
+          edges[i * N + j] = low;
+        }
+    }
+    std::copy_n(edges.begin(), N, outputs.begin());
+  }
+  template<int M> Int<N> operator()(const Int<M> &index) const
+  {
+    std::vector<inference::Wire> values;
+    values.reserve(nodes.size() + 1);
+    values.emplace_back(false);
+    auto value = [&](unsigned edge) {
+      return edge & 1U ? ctx.not_gate(values[edge / 2]) : values[edge / 2];
+    };
+    for (auto node : nodes) {
+      auto low = value(node.low);
+      auto const &select = index.w[node.bit];
+      if (node.high == (node.low ^ 1U))
+        values.push_back(ctx.xor_gate(low, select));
+      else {
+        auto diff = ctx.xor_gate(low, value(node.high));
+        values.push_back(ctx.xor_gate(low, ctx.and_gate(select, diff)));
+      }
+    }
+    auto out = constant<N>(0);
+    for (int j = 0; j < N; ++j)
+      out.w[j] = value(outputs[j]);
+    return out;
+  }
+};
 
 void
 rotate(Vector &v, int pos, const std::vector<int32_t> &cos,
@@ -210,7 +258,7 @@ struct Layer {
 };
 
 Vector
-attention(const Vector &q, const Layer &l, const std::vector<int32_t> &exp)
+attention(const Vector &q, const Layer &l, const Lookup<32> &exp)
 {
   Vector out;
   for (int head = 0; head < 8; ++head) {
@@ -230,7 +278,7 @@ attention(const Vector &q, const Layer &l, const std::vector<int32_t> &exp)
     auto total = constant<64>(0);
     for (auto dot : dots) {
       auto i = clamp(rounded_shift(scaled(maximum - dot, 370728), 34), 0, 1024);
-      auto p = lookup<32>(i, exp);
+      auto p = exp(i);
       probabilities.push_back(p);
       total = total + p.sext<64>();
     }
@@ -271,7 +319,11 @@ generate(Reader &r, char **ids)
     layers.emplace_back(r);
   auto final_norm = r.numbers(64);
   Matrix output(r, 512, 64);
-  auto exp = r.numbers(1025), silu = r.numbers(4097);
+  const Lookup<32> exp(r.numbers(1025), 1025);
+  const Lookup<16> silu(r.numbers(4097), 4097);
+  std::vector<Lookup<16>> embeddings;
+  for (int i = 0; i < 64; ++i)
+    embeddings.emplace_back(embedding, 512, i, 64);
   if (r.in.peek() != std::ifstream::traits_type::eof())
     throw std::runtime_error("trailing data");
 
@@ -288,19 +340,24 @@ generate(Reader &r, char **ids)
   for (int pos = 0; pos < 8; ++pos) {
     Vector x;
     for (int i = 0; i < 64; ++i)
-      x.push_back(lookup<16>(tokens[pos], embedding, i, 64, 512));
+      x.push_back(embeddings[i](tokens[pos]));
     for (auto &l : layers) {
-      auto a = rms(x, l.att_norm), q = l.q.apply(a), k = l.k.apply(a);
-      rotate(q, pos, cos, sin);
+      auto a = rms(x, l.att_norm), k = l.k.apply(a);
       rotate(k, pos, cos, sin);
       l.keys.push_back(k);
       l.values.push_back(l.v.apply(a));
+      // Before the first prediction, later positions consume only the final
+      // layer's cached keys and values for this position.
+      if (pos < 4 && &l == &layers.back())
+        continue;
+      auto q = l.q.apply(a);
+      rotate(q, pos, cos, sin);
       residual(x, l.o.apply(attention(q, l, exp)));
       auto f = rms(x, l.ff_norm), gate = l.w1.apply(f), value = l.w3.apply(f);
       for (int i = 0; i < 172; ++i) {
         auto index = clamp(rounded_shift(gate[i].sext<32>(), 4), -2048, 2048) +
                      constant<32>(2048);
-        auto act = lookup<16>(index, silu);
+        auto act = silu(index);
         value[i] =
             narrow(rounded_shift(act.sext<32>() * value[i].sext<32>(), 10));
       }
