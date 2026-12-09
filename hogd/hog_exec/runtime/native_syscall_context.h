@@ -1,9 +1,9 @@
 #pragma once
 
+#include <algorithm>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
-#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
@@ -34,7 +34,7 @@ namespace hogd {
 class NativeSyscallContext {
 public:
   NativeSyscallContext(SystemCallHandler &h, GasAmount gas_limit)
-    : handler_(h), initial_gas_amount_(gas_limit)
+    : handler_(h), initial_gas_amount_(gas_limit), gas_remaining_(gas_limit)
   {}
 
   // For a native contract body to co_await. A syscall whose body never waits
@@ -102,39 +102,25 @@ public:
   [[nodiscard]] SystemStatus<SyscallStatus<void>>
   modify_native_token_balance(ContractAddress const &address, int128_t amount);
 
-  GasAmount gas_remaining() const
-  {
-    if (gas_consumed_ > initial_gas_amount_) {
-      return 0;
-    }
-    return initial_gas_amount_ - gas_consumed_;
-  }
+  GasAmount gas_remaining() const { return gas_remaining_; }
 
   GasAmount total_gas_consumed() const
   {
-    return initial_gas_amount_ - gas_remaining();
+    return initial_gas_amount_ - gas_remaining_;
   }
 
   // Debits [amount], saturating at the limit. False once nothing is left: a
   // caller that goes on to do more work must stop there.
   [[nodiscard]] bool consume_gas(GasAmount amount)
   {
-    auto [sum, of] = overflowing_add(amount, gas_consumed_);
-
-    if (of) {
-      gas_consumed_ = std::numeric_limits<GasAmount>::max();
-    }
-    else {
-      gas_consumed_ = sum;
-    }
-
-    return initial_gas_amount_ > gas_consumed_;
+    gas_remaining_ -= std::min(amount, gas_remaining_);
+    return gas_remaining_ > 0;
   }
 
 private:
   SystemCallHandler &handler_;
   const GasAmount initial_gas_amount_;
-  GasAmount gas_consumed_ = 0;
+  GasAmount gas_remaining_;
 
   // Awaits a syscall that might wait, then charges what it consumed. Out of
   // line for the reason native_token_balance is.
