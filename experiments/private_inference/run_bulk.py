@@ -42,6 +42,7 @@ def main():
     parser.add_argument("--wallet", help="saved wallet (defaults to the active profile)")
     args = parser.parse_args()
     packet = (args.session / "bulk.open").read_bytes()
+    network = base58(packet[48:80]) if (args.session / "tables.ready").exists() else NETWORK
     decoder = (args.session / "decoder.private").read_bytes()
     bits = {408: 3, 1224: 9}[len(decoder)]
     path = args.session / "bulk.calls"
@@ -84,7 +85,7 @@ def main():
         data=json.dumps(dict(jsonrpc="2.0", id=1, method="getNetworkInfo", params={})).encode(),
         headers={"Content-Type": "application/json"})
     with urllib.request.urlopen(request, timeout=15) as response:
-        if json.load(response)["result"]["networkHash"] != NETWORK:
+        if json.load(response)["result"]["networkHash"] != network:
             raise ValueError("endpoint is on a different network")
     if not state.get("closed"):
         remaining = call(5)

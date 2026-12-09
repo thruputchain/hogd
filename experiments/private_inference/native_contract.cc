@@ -5,13 +5,49 @@
 #include "hogd/crypto/crypto.h"
 #include "hogd/hog_exec/precompiles/native_contract_builder.h"
 #include <array>
+#include <atomic>
 #include <bitset>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <openssl/aes.h>
 #include <vector>
 
 namespace hogd::private_inference {
+std::span<const uint8_t>
+installed_schedule()
+{
+  constexpr size_t bytes = 4'899'099'212;
+  static const auto program = [] {
+    auto path = std::getenv("HOGD_INFERENCE_SCHEDULE");
+    std::ifstream file(path ? path : "", std::ios::binary | std::ios::ate);
+    if (file.tellg() != static_cast<std::streamoff>(bytes))
+      throw std::runtime_error("missing or incorrect inference schedule size");
+    auto buf = std::make_unique_for_overwrite<uint8_t[]>(bytes);
+    file.seekg(0);
+    if (!file.read(reinterpret_cast<char *>(buf.get()), bytes) ||
+        sha256(std::span<const uint8_t>(buf.get(), bytes)) != kSharedNetwork)
+      throw std::runtime_error("invalid inference schedule digest");
+    return buf;
+  }();
+  return {program.get(), bytes};
+}
 namespace {
+// Optional process-wide profiling on the isolated devnet. Timers never feed
+// contract state, return values, or metering.
+using Timer = std::chrono::steady_clock;
+struct Profile {
+  std::atomic<int64_t> fetch_ns{}, evaluate_ns{}, store_ns{};
+  static void record(std::atomic<int64_t> &total, Timer::time_point start)
+  {
+    total.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        Timer::now() - start)
+                        .count(),
+                    std::memory_order_relaxed);
+  }
+};
 using Bytes = std::span<const uint8_t>;
 using Label = unsigned __int128;
 using Page = std::array<Label, 256>;
@@ -94,7 +130,10 @@ x23::Async<InvokeStatus<void>>
 invoke(NativeSyscallContext &ctx, Op op)
 {
   Bytes data(ctx.handler().get_calldata());
-  if (ctx.handler().get_network_hash() != kNetwork ||
+  static const bool profile = std::getenv("HOGD_INFERENCE_PROFILE") != nullptr;
+  static Profile times;
+  const bool shared = ctx.handler().get_network_hash() == kSharedNetwork;
+  if ((!shared && ctx.handler().get_network_hash() != kNetwork) ||
       ctx.handler().get_current_address() != kAddress || data.size() < 8 ||
       data.size() > kMaxCode + 40)
     co_return InvokeError{kInvalid};
@@ -107,7 +146,8 @@ invoke(NativeSyscallContext &ctx, Op op)
   auto page_key = [&](uint16_t p) { return key(*sender, nonce, p); };
   auto header_key = page_key(kPages);
   data = data.subspan(8);
-  std::array<uint8_t, kHeader> header{};
+  std::array<uint8_t, kHeader + 8> storage{};
+  auto header = std::span(storage).first(shared ? kHeader + 8 : kHeader);
   auto found =
       co_await read(ctx, header_key, std::as_writable_bytes(std::span(header)));
   if (!found)
@@ -124,6 +164,10 @@ invoke(NativeSyscallContext &ctx, Op op)
   if (*found == (op == Op::Open))
     co_return InvokeError{kInvalid};
   if (op == Op::Open) {
+    size_t prefix = shared ? 80 : 48;
+    if (shared && (data.size() != 80 + 36 * 16 ||
+                   !std::ranges::equal(data.subspan(48, 32), kSharedNetwork)))
+      co_return InvokeError{kInvalid};
     if (data.size() <= 48 || data.size() > 48 + sizeof(Page) ||
         (data.size() - 48) % 16)
       co_return InvokeError{kInvalid};
@@ -132,13 +176,20 @@ invoke(NativeSyscallContext &ctx, Op op)
                     [](auto b) { return b == 0; }))
       co_return InvokeError{kInvalid};
     Page first{};
-    std::memcpy(first.data(), data.data() + 48, data.size() - 48);
+    std::memcpy(first.data(), data.data() + prefix, data.size() - prefix);
     auto r = co_await write(ctx, page_key(0), std::as_bytes(std::span(first)));
     if (!r)
       co_return r.error();
     header[56] = 1;
   }
   else if (op == Op::Close) {
+    if (profile)
+      std::fprintf(stderr,
+                   "inference CPU profile: page reads %.3fs gate evaluation "
+                   "%.3fs page writes %.3fs\n",
+                   times.fetch_ns.load() * 1e-9,
+                   times.evaluate_ns.load() * 1e-9,
+                   times.store_ns.load() * 1e-9);
     if (!data.empty())
       co_return InvokeError{kInvalid};
     for (unsigned i = 0; i <= kPages; ++i) {
@@ -159,12 +210,45 @@ invoke(NativeSyscallContext &ctx, Op op)
     std::bitset<kPages> used, dirty;
     auto reg = [&](uint16_t i) -> Label & { return pages[i / 256][i % 256]; };
     auto root = std::span(header).subspan<16, 32>();
+    std::vector<uint8_t> interleaved;
     if (op == Op::Step) {
       if (data.size() <= 32 ||
           !std::ranges::equal(sha256(std::span(data)), root))
         co_return InvokeError{kInvalid};
       std::copy_n(data.begin(), 32, root.begin());
       data = data.subspan(32);
+      if (shared) {
+        if (data.size() < 4)
+          co_return InvokeError{kInvalid};
+        auto count = load<uint32_t>(data.data());
+        auto cursor = load<uint64_t>(header.data() + kHeader);
+        auto program = installed_schedule();
+        if (!count || count > 400000 || cursor > program.size() / 7 ||
+            count > program.size() / 7 - cursor ||
+            (cursor + count == program.size() / 7) !=
+                std::ranges::all_of(root, [](auto b) { return b == 0; }))
+          co_return InvokeError{kInvalid};
+        if (!ctx.consume_gas(112ULL * count))
+          co_return InvokeError{InvokeErrorCode::OutOfGas};
+        data = data.subspan(4);
+        interleaved.reserve(count * 7 + data.size());
+        for (uint32_t i = 0; i < count; ++i) {
+          auto gate = program.subspan((cursor + i) * 7, 7);
+          interleaved.insert(interleaved.end(), gate.begin(), gate.end());
+          if (gate[0]) {
+            if (data.size() < 32)
+              co_return InvokeError{kInvalid};
+            interleaved.insert(interleaved.end(), data.begin(),
+                               data.begin() + 32);
+            data = data.subspan(32);
+          }
+        }
+        if (!data.empty())
+          co_return InvokeError{kInvalid};
+        cursor += count;
+        std::memcpy(header.data() + kHeader, &cursor, 8);
+        data = interleaved;
+      }
       for (size_t pos = 0; pos < data.size();) {
         size_t n = data[pos] == 0 ? 7 : 39;
         if (data[pos] > 1 || data.size() - pos < n)
@@ -181,6 +265,7 @@ invoke(NativeSyscallContext &ctx, Op op)
       for (size_t pos = 0; pos < data.size(); pos += 2)
         used.set(load<uint16_t>(&data[pos]) / 256);
     }
+    auto start = profile ? Timer::now() : Timer::time_point{};
     for (unsigned p = 0; p < kPages; ++p) {
       if (!used[p] || !(header[56 + p / 8] & (1u << (p % 8))))
         continue;
@@ -191,6 +276,8 @@ invoke(NativeSyscallContext &ctx, Op op)
       if (!*r)
         co_return InvokeError{kInvalid};
     }
+    if (profile)
+      Profile::record(times.fetch_ns, start);
     if (op == Op::Result) {
       ReturnBuffer out;
       out.resize(data.size() * 8);
@@ -200,6 +287,8 @@ invoke(NativeSyscallContext &ctx, Op op)
       co_return InvokeStatus<void>{};
     }
     uint64_t gid = load<uint64_t>(header.data() + 48);
+    if (profile)
+      start = Timer::now();
     Label seed = load<Label>(header.data());
     for (size_t pos = 0; pos < data.size();) {
       auto a = reg(load<uint16_t>(&data[pos + 1])),
@@ -217,6 +306,10 @@ invoke(NativeSyscallContext &ctx, Op op)
         pos += 39;
       }
     }
+    if (profile) {
+      Profile::record(times.evaluate_ns, start);
+      start = Timer::now();
+    }
     for (unsigned p = 0; p < kPages; ++p) {
       if (!dirty[p])
         continue;
@@ -226,6 +319,8 @@ invoke(NativeSyscallContext &ctx, Op op)
         co_return r.error();
       header[56 + p / 8] |= 1u << (p % 8);
     }
+    if (profile)
+      Profile::record(times.store_ns, start);
     std::memcpy(header.data() + 48, &gid, 8);
   }
   co_return co_await write(ctx, header_key, std::as_bytes(std::span(header)));

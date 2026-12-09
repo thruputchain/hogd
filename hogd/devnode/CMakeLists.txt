@@ -207,5 +207,6 @@ set_tests_properties(
 )
 
 if(HOGD_PRIVATE_INFERENCE_DEVNET)
+  target_compile_definitions(hog-devnode PRIVATE HOGD_PRIVATE_INFERENCE_DEVNET=1)
   target_compile_definitions(hog_devnode_test PRIVATE HOGD_PRIVATE_INFERENCE_DEVNET=1)
 endif()

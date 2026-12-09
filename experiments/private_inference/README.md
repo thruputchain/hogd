@@ -39,18 +39,18 @@ vectors.
 
 | Full circuit, four-token continuation | Measured or calculated value |
 | --- | ---: |
-| AND gates | 233,249,522 |
-| XOR gates after folding public constants | 742,519,766 |
-| Half-gate table bytes per prompt | 7,463,984,704 |
-| Peak simultaneously live private labels | 47,794 |
-| Corresponding evaluator label bytes | 764,704 |
-| Table-only minimum transactions at 65,536 bytes each | 113,892 |
+| AND gates | 173,195,012 |
+| XOR gates after folding public constants | 526,676,304 |
+| Half-gate table bytes per prompt | 5,542,240,384 |
+| Peak simultaneously live private labels | 62,604 |
+| Corresponding evaluator label bytes | 1,001,664 |
+| Table-only minimum transactions at 65,536 bytes each | 84,568 |
 | Clear reference / garbled output agreement, three prompts | 12 / 12 positions |
 | FP32 / quantized agreement on the same prompts | 10 / 12 positions |
 
 The transaction figure assumes every byte of calldata can carry tables.
 Signatures, wallet framing, instructions, live-state paging, and gas limits
-raise the real cost. One full native garble-and-evaluate run took about 25
+raise the real cost. Before multiplication reuse, one full native garble-and-evaluate run took about 25
 seconds on the test host. The in-process run streams tables directly to the
 native evaluator without writing a multi-gigabyte transcript.
 
@@ -71,6 +71,37 @@ printf '%s\n' 'Once upon a time' | python3 experiments/private_inference/prompt.
 python3 experiments/private_inference/bulk_packet.py /tmp/stories-session
 (cd /tmp/2pc-node && PRIVATE_INFERENCE_SESSION=/tmp/stories-session PRIVATE_INFERENCE_EXPECTED='432 383 286 261' ./hogd/devnode/hog_devnode_test --gtest_filter=HogDevnode.PrivateInferenceBulk)
 ```
+
+### Reuse the public wiring across prompts
+
+The model repeatedly multiplies the same activation by the same small integer.
+The circuit now computes each distinct magnitude once per input column and
+reuses the result. This saves 60,054,510 AND gates per prompt.
+
+The opt-in shared-schedule network also lets the validator install the public
+wiring once. Generate it using the public model and dummy inputs. The resulting
+4,899,099,212-byte file describes which gate to evaluate and which registers to
+read and write. Each validator verifies its SHA-256 digest against the network
+ID and holds an immutable copy in memory. Budget an extra 4.9 GB of validator
+RAM. Each client still creates fresh labels and tables for each session and
+keeps its decoder private. All session messages travel through contract calls.
+
+```sh
+/tmp/2pc-client/inference_circuit /tmp/stories.i32 --build-schedule /tmp/stories.wiring
+printf '%s\n' 'Once upon a time' | python3 experiments/private_inference/prompt.py encode tok512.bin | /tmp/2pc-client/inference_circuit /tmp/stories.i32 --export-shared /tmp/stories-shared
+python3 experiments/private_inference/bulk_packet.py /tmp/stories-shared --limit 350000
+(cd /tmp/2pc-node && HOGD_INFERENCE_SCHEDULE=/tmp/stories.wiring HOGD_INFERENCE_PROFILE=1 PRIVATE_INFERENCE_SESSION=/tmp/stories-shared PRIVATE_INFERENCE_EXPECTED='432 383 286 261' ./hogd/devnode/hog_devnode_test --gtest_filter=HogDevnode.PrivateInferenceBulk)
+```
+
+The signed wallet executes up to four calls in order before the client waits
+for the receipt. Set `PRIVATE_INFERENCE_WINDOW=1` for one receipt per call.
+Set `PRIVATE_INFERENCE_BENCH_FRAMES=256` to time a prefix and check the
+contract's commitment at that boundary. The profile reports cumulative times
+inside the native contract, including storage syscalls. The client reports
+submission through commitment and subsequent indexer receipt lookup. The
+contract timings overlap the submission/commitment measurement.
+
+### Original benchmark
 
 On the local CPU devnet, the full five-layer run returned IDs
 `432 383 286 261`, the continuation `, there was a` for `Once upon a time`.
@@ -98,7 +129,7 @@ files and process memory.
 The dedicated genesis installs the evaluator at
 `4PQNPbaCmF65q138e5Ug33obiEjiX546ZyF8ofRcfv9V` on network
 `4PQNPYwVG8GJ78NWTACDWfgenjeySk65vu2duRK39WKy`. The full-model driver
-sets the calldata limit to 1,600,000 bytes and uses 4,096-byte storage pages. The four-token example encodes
+sets the calldata limit to 1,600,000 bytes and uses 4,096-byte storage pages. The original four-token benchmark encoded
 14,294,369,720 gate-program bytes. The standard bulk packet splits them
 across 10,220 evaluations. The same program requires 7,029,268 frames
 at the RV32 exporter's 2,048-byte frame budget.
@@ -112,6 +143,16 @@ all calls with the same eight-byte little-endian session nonce.
 | 3, result | Little-endian 16-bit register IDs | One 16-byte label per register |
 | 4, close or cancel | Empty | Empty, deletes the header and allocated pages |
 | 5, status | Empty | Current commitment, or empty for an absent session |
+
+On the shared-schedule network `26W327Wk7oshffpLxrPtsuMhSK9da6jBeAUGQPELpRgm`, open inserts the
+32-byte schedule digest between the commitment and the 36 input labels.
+Evaluate takes the successor, a four-byte little-endian gate count and the
+fresh 32-byte table for each AND in that slice of the installed schedule.
+The contract checks the exact table length and accepts a zero successor only
+when the schedule is complete. The other method payloads are the same.
+For a persistent devnode, set `HOGD_INFERENCE_SCHEDULE` in the node
+environment, use this network ID at genesis, and pack the client session with
+`--limit 60000` for the CLI wallet.
 
 The commitment is SHA-256 of the complete evaluation payload. A zero
 successor ends the program. Each instruction gives a one-byte opcode and

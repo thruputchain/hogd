@@ -108,7 +108,8 @@ visit_genesis_execution_prerequisites(
   visit_auth_data(kGenesisRootContractAddress, root_auth);
 
 #ifdef HOGD_PRIVATE_INFERENCE_DEVNET
-  if (config.network_hash == private_inference::kNetwork) {
+  if (config.network_hash == private_inference::kNetwork ||
+      config.network_hash == private_inference::kSharedNetwork) {
     auto evaluator =
         make_native_contract(static_cast<HogexecPrecompiledNativeContracts>(
             private_inference::kNativeId));

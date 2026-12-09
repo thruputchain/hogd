@@ -7,10 +7,16 @@ TEST(HogDevnode, PrivateInferenceBulk)
   if (!session)
     GTEST_SKIP() << "set PRIVATE_INFERENCE_SESSION to a packed session";
   const std::filesystem::path dir(session);
+  const bool shared = std::filesystem::exists(dir / "tables.ready");
+  const auto network =
+      shared ? private_inference::kSharedNetwork : private_inference::kNetwork;
+  const char *window_arg = std::getenv("PRIVATE_INFERENCE_WINDOW");
+  unsigned window = window_arg ? std::stoul(window_arg) : (shared ? 4 : 1);
+  ASSERT_GE(window, 1u);
+  ASSERT_LE(window, 16u);
   auto manifest = write_test_bootstrap_manifest(
       bootstrap_manifest_json(1, "thruput-dev-accounts", "1000000000000000",
-                              false,
-                              encode_base58(private_inference::kNetwork)));
+                              false, encode_base58(network)));
   Defer cleanup([&] { std::filesystem::remove(manifest); });
   // The process fixture can kill the child on an assertion failure; own its
   // temporary subtree here so failed large runs also release their history.
@@ -29,7 +35,7 @@ TEST(HogDevnode, PrivateInferenceBulk)
                                 {"PRIVATE_INFERENCE_SESSION", ""},
                                 {"PRIVATE_INFERENCE_EXPECTED", ""}});
   auto ready = process.wait_for_readiness();
-  ASSERT_EQ(readiness_network_hash(ready), private_inference::kNetwork);
+  ASSERT_EQ(readiness_network_hash(ready), network);
   auto scheduler = create_client<SchedulerCoord1>(ready.scheduler.host,
                                                   ready.scheduler.port, true)()
                        .value();
@@ -45,16 +51,14 @@ TEST(HogDevnode, PrivateInferenceBulk)
   uint64_t txnonce = 0, gas = 0;
   BlockHeight committed_height =
       1; // the fixture starts immediately after genesis
-  auto send = [&](ContractAddress target, ContractEntrypointID method,
-                  Calldata data, bool expect_abort = false) {
+  using Calls = x23::Vec<default_wallet::WalletCall, UINT32_MAX>;
+  using Clock = std::chrono::steady_clock;
+  Clock::duration commit_time{}, receipt_time{};
+  auto send_calls = [&](Calls calls, bool expect_abort) {
+    auto count = calls.size();
     SCOPED_TRACE(std::format("signed transaction {}", txnonce));
     auto calldata = Wallet::make_calldata<u8"execute">(
-        x23::Vec<x23::Vec<uint8_t, UINT32_MAX>, 16>{},
-        x23::Vec<default_wallet::WalletCall, UINT32_MAX>{
-            default_wallet::WalletCall{.target = target,
-                                       .entrypoint = method,
-                                       .gas_limit = 500'000'000,
-                                       .calldata = std::move(data)}});
+        x23::Vec<x23::Vec<uint8_t, UINT32_MAX>, 16>{}, std::move(calls));
     auto signed_tx = sign_transaction(
         Transaction{.invocation =
                         Invocation{.invoked_address = wallet,
@@ -66,17 +70,21 @@ TEST(HogDevnode, PrivateInferenceBulk)
                                                  committed_height + 100,
                                              .nonce = txnonce++},
                     .auth_claim = native_account_auth_claim()},
-        signing, private_inference::kNetwork);
+        signing, network);
     auto hash = sha256(signed_tx.tx);
+    auto start = Clock::now();
     if (submit_and_commit(scheduler,
                           SignedTransactionBatch{std::move(signed_tx)}) !=
         TransactionHashBatch{hash})
       throw std::runtime_error(
           std::format("submission failed at transaction {}", txnonce));
+    auto committed = Clock::now();
+    commit_time += committed - start;
     const auto deadline = std::chrono::steady_clock::now() + kIndexPollTimeout;
     do {
       auto result = reader.get_transaction_info(hash)();
       if (result.outcome() == TxInfoOutcome::TxInfoFound) {
+        receipt_time += Clock::now() - committed;
         committed_height = result.info().height;
         auto const &e = result.info().events;
         if (expect_abort) {
@@ -93,13 +101,27 @@ TEST(HogDevnode, PrivateInferenceBulk)
         using Outputs = Wallet::return_t<u8"execute">::ok_type;
         Outputs outputs;
         if (!x23::deserialize_cxs(&outputs, e.root_output.return_buffer()) ||
-            outputs.size() != 1)
+            outputs.size() != count ||
+            (count > 1 && !std::ranges::all_of(outputs, [](auto const &r) {
+               return r.empty();
+             })))
           throw std::runtime_error("invalid wallet output");
         return std::move(outputs.front());
       }
       std::this_thread::sleep_for(std::chrono::milliseconds(1));
     } while (std::chrono::steady_clock::now() < deadline);
     throw std::runtime_error("receipt timeout");
+  };
+  auto make_call = [](ContractAddress target, ContractEntrypointID method,
+                      Calldata data) {
+    return default_wallet::WalletCall{.target = target,
+                                      .entrypoint = method,
+                                      .gas_limit = 500'000'000,
+                                      .calldata = std::move(data)};
+  };
+  auto send = [&](ContractAddress target, ContractEntrypointID method,
+                  Calldata data, bool abort = false) {
+    return send_calls(Calls{make_call(target, method, std::move(data))}, abort);
   };
   send(kNativeTokenContractAddress, Token::entrypoint<u8"transfer">(),
        Token::make_calldata<u8"transfer">(private_inference::kAddress,
@@ -114,6 +136,27 @@ TEST(HogDevnode, PrivateInferenceBulk)
   std::ifstream input(dir / "bulk.calls", std::ios::binary);
   if (!input)
     throw std::runtime_error("bulk packet missing");
+  Calls pending;
+  size_t pending_bytes = 0;
+  auto flush = [&] {
+    if (!pending.empty()) {
+      send_calls(std::move(pending), false);
+      pending = {};
+      pending_bytes = 0;
+    }
+  };
+  const char *prefix_arg = std::getenv("PRIVATE_INFERENCE_BENCH_FRAMES");
+  const unsigned prefix = prefix_arg ? std::stoul(prefix_arg) : 0;
+  auto report = [&] {
+    auto logs = process.read_remaining_stderr();
+    auto pos = logs.rfind("inference CPU profile:");
+    if (pos != std::string::npos)
+      std::cerr << logs.substr(pos, logs.find('\n', pos) - pos) << '\n';
+    std::cerr << std::format(
+        "window {} transactions {} submit/commit {:.3f}s receipt {:.3f}s\n",
+        window, txnonce, std::chrono::duration<double>(commit_time).count(),
+        std::chrono::duration<double>(receipt_time).count());
+  };
   uint32_t frames = 0;
   while (input.peek() != EOF) {
     uint32_t n{};
@@ -129,13 +172,34 @@ TEST(HogDevnode, PrivateInferenceBulk)
       call(2, frame, true);
       frame.back() ^= 1;
     }
-    call(2, frame);
-    if (frames == 0)
-      call(2, frame, true); // reject replay after commit
+    if (frames == 0) {
+      call(2, frame);
+      call(2, frame, true);
+    }
+    else {
+      if (pending.size() == window || pending_bytes + n + 64 > 1'500'100)
+        flush();
+      Calldata payload(8, 0);
+      payload.append_range(frame);
+      pending.push_back(make_call(private_inference::kAddress,
+                                  entrypoint_from_method_id(2),
+                                  std::move(payload)));
+      pending_bytes += n + 64;
+    } // reject replay after commit
     ++frames;
+    if (prefix && frames == prefix) {
+      flush();
+      EXPECT_EQ(call(5, Calldata{}),
+                Calldata(frame.begin(), frame.begin() + 32));
+      call(4, Calldata{});
+      report();
+      expect_clean_exit(process);
+      return;
+    }
     if (frames % 256 == 0)
       std::cerr << "committed " << frames << " bulk evaluations\n";
   }
+  flush();
   auto decoder = read_file(dir / "decoder.private");
   ASSERT_TRUE(decoder.size() == 34 * 12 || decoder.size() == 34 * 36);
   Calldata registers;
@@ -160,6 +224,7 @@ TEST(HogDevnode, PrivateInferenceBulk)
   std::cerr << std::format(
       "decoded {} {} {} {} from {} committed bulk evaluations, {} gas\n",
       tokens[0], tokens[1], tokens[2], tokens[3], frames, gas);
+  report();
   if (const char *expected = std::getenv("PRIVATE_INFERENCE_EXPECTED")) {
     EXPECT_EQ(std::format("{} {} {} {}", tokens[0], tokens[1], tokens[2],
                           tokens[3]),

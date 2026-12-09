@@ -1,3 +1,6 @@
+#ifdef HOGD_PRIVATE_INFERENCE_DEVNET
+#include "experiments/private_inference/native_network.h"
+#endif
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <netinet/in.h>
@@ -566,6 +569,10 @@ main(int argc, char *argv[]) // NOLINT(bugprone-exception-escape)
   hogd::info("starting hog-devnode!");
 
   try {
+#ifdef HOGD_PRIVATE_INFERENCE_DEVNET
+    if (options.runtime_network_hash == hogd::private_inference::kSharedNetwork)
+      hogd::private_inference::installed_schedule();
+#endif
     DataDirLock data_dir_lock(options.data_dir);
     return hogd::hog_devnode_init(std::move(options.listen_host),
                                   options.scheduler_port,
