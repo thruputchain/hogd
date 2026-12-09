@@ -18,6 +18,7 @@ TEST(HogDevnode, PrivateInferenceBulk)
     std::copy_n(opening.begin() + 48, network.size(), network.begin());
     ASSERT_TRUE(private_inference::is_shared_network(network));
   }
+  const bool wide = network == private_inference::kLongNetwork;
   const char *window_arg = std::getenv("PRIVATE_INFERENCE_WINDOW");
   unsigned window = window_arg ? std::stoul(window_arg) : (shared ? 4 : 1);
   ASSERT_GE(window, 1u);
@@ -208,7 +209,8 @@ TEST(HogDevnode, PrivateInferenceBulk)
     if (!input.read(reinterpret_cast<char *>(frame.data()), n))
       throw std::runtime_error("short bulk frame");
     if (frames == 0) {
-      call(3, Calldata{0, 0}, true); // withhold output until the final frame
+      call(3, Calldata(wide ? 3 : 2, 0),
+           true); // withhold output until the final frame
       frame.back() ^= 1;
       call(2, frame, true);
       frame.back() ^= 1;
@@ -240,34 +242,43 @@ TEST(HogDevnode, PrivateInferenceBulk)
   }
   flush();
   auto decoder = read_file(dir / "decoder.private");
-  ASSERT_TRUE(decoder.size() == 34 * 12 || decoder.size() == 34 * 36);
-  Calldata registers;
-  for (size_t i = 0; i < decoder.size(); i += 34) {
-    registers.push_back(static_cast<uint8_t>(decoder[i]));
-    registers.push_back(static_cast<uint8_t>(decoder[i + 1]));
-  }
-  auto labels = call(3, registers);
-  ASSERT_EQ(labels.size(), registers.size() * 8);
-  const size_t width = decoder.size() / (34 * 4);
-  std::array<unsigned, 4> tokens{};
-  for (size_t bit = 0; bit < 4 * width; ++bit) {
-    auto label = labels.data() + 16 * bit;
-    auto choices = decoder.data() + 34 * bit + 2;
-    if (std::memcmp(label, choices + 16, 16) == 0)
-      tokens[bit / width] |= 1u << (bit % width);
-    else
-      ASSERT_EQ(std::memcmp(label, choices, 16), 0)
-          << "invalid label for output bit " << bit;
+  const size_t reg_bytes = wide ? 3 : 2;
+  const size_t record = reg_bytes + 32;
+  const size_t output_tokens = wide ? 100 : 4;
+  const size_t width = decoder.size() == 34 * 12 && !wide ? 3 : 9;
+  ASSERT_EQ(decoder.size(), record * output_tokens * width);
+  std::vector<unsigned> tokens(output_tokens);
+  for (size_t start = 0; start < tokens.size() * width; start += 64) {
+    const size_t count = std::min<size_t>(64, tokens.size() * width - start);
+    Calldata registers;
+    for (size_t bit = start; bit < start + count; ++bit)
+      for (size_t j = 0; j < reg_bytes; ++j)
+        registers.push_back(decoder[bit * record + j]);
+    auto labels = call(3, registers);
+    ASSERT_EQ(labels.size(), count * 16);
+    for (size_t i = 0; i < count; ++i) {
+      const auto bit = start + i;
+      const auto *choices = decoder.data() + bit * record + reg_bytes;
+      const auto *active = labels.data() + 16 * i;
+      if (std::memcmp(active, choices + 16, 16) == 0)
+        tokens[bit / width] |= 1u << (bit % width);
+      else
+        ASSERT_EQ(std::memcmp(active, choices, 16), 0)
+            << "invalid output label at bit " << bit;
+    }
   }
   call(4, Calldata{});
-  std::cerr << std::format(
-      "decoded {} {} {} {} from {} committed bulk evaluations, {} gas\n",
-      tokens[0], tokens[1], tokens[2], tokens[3], frames, gas);
-  report();
-  if (const char *expected = std::getenv("PRIVATE_INFERENCE_EXPECTED")) {
-    EXPECT_EQ(std::format("{} {} {} {}", tokens[0], tokens[1], tokens[2],
-                          tokens[3]),
-              std::string(expected));
+  std::string decoded;
+  for (auto token : tokens) {
+    if (!decoded.empty())
+      decoded += ' ';
+    decoded += std::to_string(token);
   }
+  std::cerr << std::format(
+      "decoded {} from {} committed bulk evaluations, {} gas\n", decoded,
+      frames, gas);
+  report();
+  if (const char *expected = std::getenv("PRIVATE_INFERENCE_EXPECTED"))
+    EXPECT_EQ(decoded, std::string(expected));
   expect_clean_exit(process);
 }

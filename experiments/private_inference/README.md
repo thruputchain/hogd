@@ -128,6 +128,38 @@ garbling, then 5.5 seconds for packing.
 | Gate evaluation within execution | 86.9 s | 70.8 s |
 | Register-page reads within execution | 48.3 s | 38.4 s |
 
+### Generate 100 tokens with full attention history
+
+Use the same pinned checkpoint, tokenizer, four-token prompt, and four-call
+wallet window. The integer model file for this run contains rotary coefficients
+for 104 positions. The circuit includes the start token, keeps the keys and
+values from every prior position, and feeds each prediction back into the
+model. The validator uses three-byte register IDs. It authenticates each
+chunk of the public wiring against a SHA-256 manifest pinned by this devnet.
+The result takes 15 contract reads, each returning at most 64 opaque labels.
+
+The complete circuit contains 7,554,845,011 AND gates and 19,279,759,035
+XOR gates. Its 241,755,040,352 fresh table bytes are 54.3 times the four-token
+payload. Attention visits the growing history at each generated position.
+The public wiring occupies 268,346,040,460 bytes. The raw and packed client
+files each need about 242 GB. Allow at least 753 GB for those inputs plus
+additional capacity for validator block history. A native in-process CPU
+run took 512.5 seconds and matched all 100 quantized reference tokens.
+
+Set `RUN_DIR` to an empty, private directory on a large local disk. The
+validator also uses it for temporary block history. With the client and
+validator built as above, run from the repository root:
+
+```sh
+python3 experiments/private_inference/export_model.py stories260K.bin "$RUN_DIR/model.i32" --output-tokens 100
+/tmp/2pc-client/inference_circuit "$RUN_DIR/model.i32" --build-schedule "$RUN_DIR/wiring"
+printf '%s\n' 'Once upon a time' | python3 experiments/private_inference/prompt.py encode tok512.bin | /tmp/2pc-client/inference_circuit "$RUN_DIR/model.i32" --export-shared "$RUN_DIR/session"
+python3 experiments/private_inference/bulk_packet.py "$RUN_DIR/session" --limit 350000
+python3 experiments/private_inference/model.py stories260K.bin tok512.bin 'Once upon a time' --output-tokens 100 > "$RUN_DIR/reference.json"
+expected_tokens=$(python3 -c 'import json,sys;print(*json.load(open(sys.argv[1]))["quantized"])' "$RUN_DIR/reference.json")
+(cd /tmp/2pc-node && TMPDIR="$RUN_DIR" HOGD_INFERENCE_SCHEDULE="$RUN_DIR/wiring" PRIVATE_INFERENCE_SESSION="$RUN_DIR/session" PRIVATE_INFERENCE_EXPECTED="$expected_tokens" PRIVATE_INFERENCE_WINDOW=4 HOGD_INFERENCE_PROFILE=1 ./hogd/devnode/hog_devnode_test --gtest_filter=HogDevnode.PrivateInferenceBulk)
+```
+
 ### Earlier shared-schedule measurements
 
 The previous shared-schedule CPU run (before lookup sharing) decoded `432 383 286 261` in 365.0 seconds
