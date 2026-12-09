@@ -138,17 +138,10 @@ public:
 
   template<StringLiteral Name> static ContractEntrypointID entrypoint()
   {
-    // The generated kEntrypoints constants are the source of truth: the SDK
-    // derives them from the UTF-8 method-name preimages. Convert the
-    // canonical MethodID back to a ContractEntrypointID and return
-    // that; the re-derivation below is retained only as a debug cross-check.
-    // See hogd issue #2678.
+    // kEntrypoints is the source of truth; the assert re-derives the id from
+    // the charset-independent u8"" metadata as a cross-check (#2678, #2898).
     auto canonical = entrypoint_from_method_id(
         ContractTrait::kEntrypoints[kLookupIndex<Name>]);
-    // Debug cross-check: the host independently re-derives from the trait's
-    // u8"" metadata and must match the generated kEntrypoints. Both hash the
-    // same UTF-8 bytes (kTraitName/kVersion/kExportNames are u8""), so this
-    // holds regardless of -fexec-charset. See hogd issue #2678, #2898.
     x23assert(canonical ==
               sdk_entrypoint_derivation(
                   ContractTrait::kTraitName, ContractTrait::kVersion,
@@ -156,10 +149,7 @@ public:
     return canonical;
   }
 
-  // Canonical MethodID for the named entrypoint: the generated `kEntrypoints`
-  // constant, which the SDK derives from the UTF-8 method-name preimages.
-  // Returning the constant directly avoids re-hashing at every call. See hogd
-  // issue #2579.
+  // The named entrypoint's canonical MethodID, from kEntrypoints (#2579).
   template<StringLiteral Name> static MethodID method_id()
   {
     return ContractTrait::kEntrypoints[kLookupIndex<Name>];
