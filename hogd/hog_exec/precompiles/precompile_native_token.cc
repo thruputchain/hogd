@@ -547,8 +547,12 @@ adjust_allowance_impl(NativeSyscallContext &ctx, ContractAddress spender,
   co_return Result<void, ERC20Exception>::make_ok();
 }
 
+// Reads the NonnegativeInt under [key] (an allowance or the total supply) as
+// base + delta. An absent key reads as 0; a failed read, a missing base, an
+// overflowing or negative sum is Deterministic.
 x23::Async<InvokeStatus<int128_t>>
-read_allowance(NativeSyscallContext &ctx, StorageKeyContractData const &key)
+read_nonnegative_int(NativeSyscallContext &ctx,
+                     StorageKeyContractData const &key)
 {
   int128_t base{};
   bool base_present{};
@@ -580,7 +584,7 @@ get_allowance_impl(NativeSyscallContext &ctx, ContractAddress owner,
   if (!key) {
     co_return key.error();
   }
-  auto remaining = co_await read_allowance(ctx, *key);
+  auto remaining = co_await read_nonnegative_int(ctx, *key);
   if (!remaining) {
     co_return remaining.error();
   }
@@ -597,7 +601,7 @@ delete_allowance(NativeSyscallContext &ctx, ContractAddress const &owner,
   if (!key) {
     co_return key.error();
   }
-  auto remaining = co_await read_allowance(ctx, *key);
+  auto remaining = co_await read_nonnegative_int(ctx, *key);
   if (!remaining) {
     co_return remaining.error();
   }
@@ -1047,31 +1051,13 @@ make_native_token_contract()
         if (!runtime.consume_gas(1)) {
           co_return InvokeError{InvokeErrorCode::OutOfGas};
         }
-        int128_t supply_base{};
-        bool supply_base_present{};
-        int128_t supply_add{};
-        auto get = co_await runtime.syscall<SyscallNo::kNonnegativeIntGet>(
-            kNativeTokenTotalSupplyKey, true, supply_base, supply_base_present,
-            supply_add);
-        if (!get.has_value()) {
-          co_return NativeContractBuilder::host_fn_error_conversion(
-              get.error());
-        }
-        int128_t total_supply;
-        if (*get == SyscallErrorCode::kSyscallErrorCodeStorageKeyNotExist) {
-          total_supply = 0;
-        }
-        else if (*get != SyscallErrorCode::kSyscallErrorCodeNone ||
-                 !supply_base_present ||
-                 integer_add_overflow(supply_base, supply_add) ||
-                 supply_base + supply_add < 0) {
-          co_return InvokeError{InvokeErrorCode::Deterministic};
-        }
-        else {
-          total_supply = supply_base + supply_add;
+        auto total_supply =
+            co_await read_nonnegative_int(runtime, kNativeTokenTotalSupplyKey);
+        if (!total_supply) {
+          co_return total_supply.error();
         }
         co_return Result<amount_t, ERC20Exception>::make_ok(
-            to_amount(total_supply));
+            to_amount(*total_supply));
       });
 
   // ERC20Permit
