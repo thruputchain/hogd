@@ -280,8 +280,7 @@ def gen_inner(syscall: dict, syscall_input_count: int) -> str:
     if name in ASYNC_SYSCALLS:
         result_type = "MaybeAsyncSyscallInnerResult"
     else:
-        result_type = ("std::pair<HostFnStatus<SyscallErrorCode>, "
-                       "WrappedGasAmount>")
+        result_type = "SyscallInnerResult"
 
     return f"""{result_type}
 syscall_{name}_inner({inner_arg_decls});

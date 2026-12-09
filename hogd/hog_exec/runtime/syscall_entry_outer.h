@@ -224,9 +224,9 @@ parse_mock(AliasGuard &guard, Inputs const &tuple_args)
   }(std::make_index_sequence<arg_params::kNumInputs>{});
 }
 
-constexpr static std::pair<HostFnStatus<SyscallErrorCode>, WrappedGasAmount>
-    kFaultResult = {SyscallErrorCode::kSyscallErrorCodeFault,
-                    WrappedGasAmount{kGenericBadSyscallCost}};
+constexpr static SyscallInnerResult kFaultResult = {
+    SyscallErrorCode::kSyscallErrorCodeFault,
+    WrappedGasAmount{kGenericBadSyscallCost}};
 
 template<typename T>
 concept is_std_optional = requires {
