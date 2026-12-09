@@ -22,7 +22,6 @@ jobs:
             # in sync with built_contracts/rust-toolchain.toml and audit.yml.
             toolchain: nightly-2026-05-01
             submodules: built_contracts/integration_test_contracts
-          - workspace: x23/tests/rust_check
     permissions:
       contents: read
     uses: thruputchain/actions/.github/workflows/rust-dependency-policy.yml@1d443428ad57d036a8b8287c90b842ed212768c6
@@ -64,4 +63,3 @@ jobs:
           directories: |
             hogd/rust
             built_contracts
-            x23/tests/rust_check

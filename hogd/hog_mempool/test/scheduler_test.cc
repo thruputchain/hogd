@@ -4,6 +4,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstring>
+#include <future>
 #include <latch>
 #include <limits>
 #include <memory>
@@ -33,6 +34,7 @@
 #include "transaction.hh"
 #include "types.hh"
 #include "x23/async.h"
+#include "x23/corosync.h"
 #include "x23/vec.h"
 #include "x23/x23.h"
 
@@ -136,15 +138,70 @@ TEST(Scheduler, NativeTokenAgesOverTheRecordBoundRoundTrip)
   }
   scheduler->write_dirty_native_token_ages_to_db()();
 
-  // Reading again replaces the cached ages with what the database holds.
-  const Scheduler::ReadAverageNativeTokenAgesResult reread =
-      scheduler->read_average_native_token_ages(accounts)();
-  EXPECT_EQ(reread.found.size(), accounts.size());
   for (size_t i = 0; i < accounts.size(); i++) {
-    const auto [age, lock] =
-        scheduler->get_cached_native_token_age(accounts[i]);
-    EXPECT_EQ(*age, written[i]);
+    HogDbStatus<NativeTokenAge> row =
+        server.read_address_average_native_token_age(accounts[i]);
+    ASSERT_TRUE(row.has_value());
+    EXPECT_EQ(*row, written[i]);
   }
+}
+
+// hog_db can lag the cache, so a read of an account that is already cached
+// keeps the cached age.
+TEST(Scheduler, NativeTokenAgeReadKeepsCachedAge)
+{
+  const ContractAddress &account = MempoolTestInfra::kAccountAddresses[0];
+
+  MempoolTestInfra server;
+  server.mempool_coord_rpc().wait_for_transfer_data(/*expected_height=*/1)();
+  std::shared_ptr<Scheduler> scheduler = server.mempool_coord_rpc().scheduler();
+  scheduler->stop_native_token_age_writer();
+
+  scheduler->process_transfers(one_chunk_transfer(
+      /*block=*/7,
+      {Delta{.address = account,
+             .native_token_delta = to_xdr(static_cast<int128_t>(1000))}}))();
+  NativeTokenAge cached;
+  {
+    const auto [age, lock] = scheduler->get_cached_native_token_age(account);
+    cached = *age;
+  }
+  HogDbStatus<NativeTokenAge> row =
+      server.read_address_average_native_token_age(account);
+  ASSERT_TRUE(row.has_value());
+  ASSERT_NE(*row, cached);
+
+  const Scheduler::ReadAverageNativeTokenAgesResult read =
+      scheduler->read_average_native_token_ages({account})();
+  EXPECT_TRUE(read.found.contains(account));
+  const auto [age, lock] = scheduler->get_cached_native_token_age(account);
+  EXPECT_EQ(*age, cached);
+}
+
+// Reading uncached accounts' ages from hog_db does not wait for the scheduler
+// lock, which nomination needs (#4992).
+TEST(Scheduler, NativeTokenAgeReadDoesNotTakeSchedulerLock)
+{
+  const ContractAddress account = make_account_address(100);
+  fib_client_t fib_client(account);
+  const SignedTransactionBatch txs = generate_unsigned_txs(fib_client, 1);
+
+  MempoolTestInfra server;
+  std::shared_ptr<Scheduler> scheduler = server.mempool_coord_rpc().scheduler();
+  server.set_native_tokens(account, kNativeTokenAgeGroupToSchedule, /*age=*/0,
+                           /*num_native_tokens=*/1000);
+
+  x23::CoroGuard guard;
+  [&]() -> x23::Async<void> { co_await guard(scheduler->global_lock_); }()();
+  std::future<Scheduler::ReadAverageNativeTokenAgesResult> read =
+      std::async(std::launch::async, [&] {
+        return scheduler->read_average_native_token_ages(txs)();
+      });
+  const std::future_status status = read.wait_for(std::chrono::seconds(20));
+  guard.reset();
+
+  EXPECT_EQ(status, std::future_status::ready);
+  EXPECT_TRUE(read.get().found.contains(account));
 }
 
 TEST(Scheduler, AddVettedTx)
@@ -640,7 +697,7 @@ TEST(Scheduler, LatestFailedTransactionOutcomeWins)
       scheduler->current_block(),
       SchedulerTransactionErrorSource::SchedulerTransactionErrorScheduler,
       static_cast<int32_t>(
-          SchedulerErrorCode::SchedulerErrorNativeTokenAgeUnavailable))();
+          SchedulerErrorCode::SchedulerErrorNativeTokenAgeUnavailable));
 
   EXPECT_EQ(scheduler->lookup_transaction_outcome(tx_hash)().height, 0);
 
@@ -666,7 +723,7 @@ TEST(Scheduler, LatestFailedTransactionOutcomeWins)
       tx_hash, SchedulerTransactionStatus::SchedulerTransactionDropped,
       scheduler->current_block(),
       SchedulerTransactionErrorSource::SchedulerTransactionErrorScheduler,
-      static_cast<int32_t>(SchedulerErrorCode::SchedulerErrorExpired))();
+      static_cast<int32_t>(SchedulerErrorCode::SchedulerErrorExpired));
 
   const SchedulerTransactionOutcome outcome =
       scheduler->lookup_transaction_outcome(tx_hash)();
@@ -692,7 +749,7 @@ TEST(Scheduler, CommittedTransactionOutcomeIsNeverOverwritten)
   scheduler->record_transaction_outcome(
       tx_hash, SchedulerTransactionStatus::SchedulerTransactionSucceeded,
       /*height=*/42,
-      SchedulerTransactionErrorSource::SchedulerTransactionErrorNone, 0)();
+      SchedulerTransactionErrorSource::SchedulerTransactionErrorNone, 0);
   const SchedGatewaySubmitOutcomeBatch outcomes =
       scheduler->add_txs({tx}, {tx_hash})();
   ASSERT_EQ(outcomes.size(), 1UL);
@@ -701,7 +758,7 @@ TEST(Scheduler, CommittedTransactionOutcomeIsNeverOverwritten)
       tx_hash, SchedulerTransactionStatus::SchedulerTransactionDropped,
       scheduler->current_block(),
       SchedulerTransactionErrorSource::SchedulerTransactionErrorScheduler,
-      static_cast<int32_t>(SchedulerErrorCode::SchedulerErrorExpired))();
+      static_cast<int32_t>(SchedulerErrorCode::SchedulerErrorExpired));
 
   const SchedulerTransactionOutcome outcome =
       scheduler->lookup_transaction_outcome(tx_hash)();
@@ -721,12 +778,12 @@ TEST(Scheduler, BatchCommittedOutcomesPreserveSuccessAndReplaceFailure)
   const TransactionHashBatch hashes{first, second, first};
   scheduler.record_transaction_outcome(
       first, SchedulerTransactionStatus::SchedulerTransactionSucceeded,
-      /*height=*/7)();
+      /*height=*/7);
   scheduler.record_transaction_outcome(
       second, SchedulerTransactionStatus::SchedulerTransactionRetry,
       /*height=*/9,
       SchedulerTransactionErrorSource::SchedulerTransactionErrorExecutor,
-      /*error_code=*/123)();
+      /*error_code=*/123);
 
   scheduler.record_committed_transaction_outcomes(
       x23::span<const TransactionHash>(hashes), /*height=*/10)();
@@ -805,7 +862,7 @@ TEST(Scheduler, BatchCommitWinsOverConcurrentRetryOutcomes)
           hash, SchedulerTransactionStatus::SchedulerTransactionRetry,
           /*height=*/9,
           SchedulerTransactionErrorSource::SchedulerTransactionErrorExecutor,
-          /*error_code=*/123)();
+          /*error_code=*/123);
     }
   });
   scheduler.record_committed_transaction_outcomes(
@@ -842,7 +899,7 @@ TEST(Scheduler, BatchCommittedOutcomesCrossChunks)
         hash, SchedulerTransactionStatus::SchedulerTransactionRetry,
         /*height=*/9,
         SchedulerTransactionErrorSource::SchedulerTransactionErrorExecutor,
-        /*error_code=*/123)();
+        /*error_code=*/123);
   }
 
   const std::array<size_t, 5> probes{0, kChunkSize - 1, kChunkSize,
@@ -912,7 +969,7 @@ TEST(Scheduler, ClearFailureAfterOutcomeReplacementAndExpiry)
         hash, SchedulerTransactionStatus::SchedulerTransactionRetry,
         scheduler.current_block(),
         SchedulerTransactionErrorSource::SchedulerTransactionErrorExecutor,
-        /*error_code=*/123)();
+        /*error_code=*/123);
   };
   const auto clear_failure = [&] {
     scheduler.clear_transaction_outcome_if_not_already_committed(hash)();
@@ -926,7 +983,7 @@ TEST(Scheduler, ClearFailureAfterOutcomeReplacementAndExpiry)
   record_failure();
   scheduler.record_transaction_outcome(
       hash, SchedulerTransactionStatus::SchedulerTransactionSucceeded,
-      /*height=*/0)();
+      /*height=*/0);
   scheduler.clear_transaction_outcome_if_not_already_committed(hash)();
   EXPECT_EQ(scheduler.lookup_transaction_outcome(hash)().status,
             SchedulerTransactionStatus::SchedulerTransactionSucceeded);

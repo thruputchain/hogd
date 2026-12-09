@@ -77,11 +77,10 @@ credentials.
 
 ## Dependency and workflow checks
 
-hogd builds three Rust workspaces with their own lockfiles: `hogd/rust`,
-`built_contracts` and `x23/tests/rust_check`. `rust-dependencies.yml` checks
-all three, and every workflow that builds Rust (the C++ CI, macOS, tidy,
-test_bindings, mldsa_diff, x23c_rust_check) calls it and waits for it before
-building anything:
+hogd builds two Rust workspaces with their own lockfiles: `hogd/rust` and
+`built_contracts`. `rust-dependencies.yml` checks both, and every workflow
+that builds Rust (the C++ CI, macOS, tidy, test_bindings, mldsa_diff) calls
+it and waits for it before building anything:
 
 - `dependency-policy` runs cargo-deny against each workspace's `deny.toml`
   (advisories, licenses, sources, bans). `audit.yml` repeats the advisory
@@ -99,9 +98,8 @@ building anything:
 nightly toolchain for either check.
 
 Dependabot proposes grouped weekly updates for `hogd/rust` and the Actions
-used here, after the same cooldown. `built_contracts` and
-`x23/tests/rust_check` follow the SDK and x23c versions, so they are updated
-with those, not by Dependabot.
+used here, after the same cooldown. `built_contracts` follows the SDK
+version, so it is updated with the SDK, not by Dependabot.
 
 `workflow-lint.yml` runs actionlint (with shellcheck), pyflakes and zizmor.
 Every external action is pinned to a commit SHA. Exceptions go in

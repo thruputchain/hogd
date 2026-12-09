@@ -42,7 +42,6 @@
 #include "hogd/hog_exec/runtime/rv32/runtime_context.h"
 #include "hogd/hog_exec/runtime/rv32/test_artifact_builder.h"
 #include "hogd/hog_exec/runtime/rv32/test_program_builder.h"
-#include "rpc_types.hh"
 #include "storage_item.hh"
 #include "syscall.hh"
 #include "syscall_error.hh"
@@ -751,6 +750,8 @@ direct_invoke(std::shared_ptr<const Contract> const &contract,
 {
   const DeployedContractHash deployed =
       NativeContractTestFramework::make_deployed_contract_hash(contract);
+  // Built directly, not through an invoke, so record the load it makes.
+  handler.note_code_load(deployed.hash);
   auto runtime = rv32_context.make_new_runtime(deployed, &handler)();
   EXPECT_TRUE(runtime.has_value());
   EXPECT_NE(runtime.value(), nullptr);
@@ -798,12 +799,6 @@ make_root_transaction(GasAmount gas_limit, Runtime::MethodID method_id = 0,
 
 class Rv32RuntimeContextTest : public ::testing::Test,
                                public NativeContractTestFramework {
-public:
-  Rv32RuntimeContextTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
 protected:
   void install_contract(std::shared_ptr<const Contract> const &contract)
   {

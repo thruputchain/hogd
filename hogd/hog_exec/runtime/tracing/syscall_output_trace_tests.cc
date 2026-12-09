@@ -38,7 +38,6 @@
 #include "hogd/hog_exec/runtime/rv32/test_program_builder.h"
 #include "hogd/hog_exec/runtime/syscall_handler.h"
 #include "retrocausal_queue.hh"
-#include "rpc_types.hh"
 #include "storage_item.hh"
 #include "syscall.hh"
 #include "syscall_error.hh"
@@ -179,12 +178,6 @@ public:
 // NOLINTNEXTLINE(misc-use-internal-linkage)
 class SyscallOutputTraceTest : public ::testing::Test,
                                public NativeContractTestFramework {
-public:
-  SyscallOutputTraceTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
 protected:
   constexpr static GasAmount kGasLimit = 100'000;
   constexpr static ContractAddress kAddr = make_contract_address(0);
@@ -1329,6 +1322,61 @@ TEST_F(SyscallOutputTraceTest, DeployAddressTracesAreExact)
     body.deploy_contract().inputs.contract_hash = blob_hash;
     body.deploy_contract().outputs =
         SyscallDeployContractOutputs{.deployed_address = expected_addr};
+    expected.push_back(step_entry(gas, 0, std::move(body), ok_status()));
+  }
+
+  ASSERT_NE(handler.get_trace(), nullptr);
+  ASSERT_EQ(handler.get_trace()->system_calls, expected)
+      << x23::show(handler.get_trace()->system_calls);
+
+  ASSERT_EQ(handler.try_commit_transaction()(), ExecResult::ExecResultOK);
+}
+
+// GetContractHash records the address it was given, if any, and the hash it
+// reported. A miss records no outputs, only its error.
+TEST_F(SyscallOutputTraceTest, GetContractHashTracesAreExact)
+{
+  static constexpr ContractAddress kEmptyAddr = make_contract_address(9);
+  const SHA256Hash own_hash = sha256(*make_native_contract(0));
+
+  auto context = make_single_contract_context(
+      [own_hash](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
+        SHA256Hash hash{};
+        auto miss =
+            co_await ctx.syscall<SyscallNo::kGetContractHash>(&kEmptyAddr,
+                                                              hash);
+        if (!miss.has_value() ||
+            miss.value() !=
+                SyscallErrorCode::kSyscallErrorCodeStorageKeyNotExist) {
+          co_return InvokeError{InvokeErrorCode::Deterministic};
+        }
+        auto own = co_await ctx.syscall<SyscallNo::kGetContractHash>(
+            static_cast<const ContractAddress *>(nullptr), hash);
+        if (!own.has_value() ||
+            own.value() != SyscallErrorCode::kSyscallErrorCodeNone ||
+            hash != own_hash) {
+          co_return InvokeError{InvokeErrorCode::Deterministic};
+        }
+        co_return InvokeStatus<void>{};
+      });
+
+  auto handler = make_new_system_call_handler(make_tx(), *context);
+  handler.enable_tracing();
+  ASSERT_TRUE(handler.root_invoke()().is_root_success());
+
+  GasCursor gas{kGasLimit};
+  SyscallTraceVec expected;
+  {
+    SyscallTraceBody body(SyscallNo::kGetContractHash);
+    body.get_contract_hash().inputs.address = kEmptyAddr;
+    expected.push_back(step_entry(
+        gas, 0, std::move(body),
+        error_status(SyscallErrorCode::kSyscallErrorCodeStorageKeyNotExist)));
+  }
+  {
+    SyscallTraceBody body(SyscallNo::kGetContractHash);
+    body.get_contract_hash().outputs =
+        SyscallGetContractHashOutputs{.contract_hash = own_hash};
     expected.push_back(step_entry(gas, 0, std::move(body), ok_status()));
   }
 

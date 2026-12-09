@@ -55,13 +55,7 @@ namespace hogd {
 
 // NOLINTNEXTLINE(misc-use-internal-linkage)
 class SelectiveDeploymentTest : public ::testing::Test,
-                                public NativeContractTestFramework {
-public:
-  SelectiveDeploymentTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-};
+                                public NativeContractTestFramework {};
 
 namespace {
 

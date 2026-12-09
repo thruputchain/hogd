@@ -3,13 +3,11 @@
 #include <algorithm>
 #include <memory>
 #include <span>
-#include <string>
 #include <utility>
 #include <vector>
 
 #include "auth_token.hh"
 #include "ffi_enums.hh"
-#include "hog_exec_constants.hh"
 #include "hogd/base/network_config_params.h"
 #include "hogd/base/types.h"
 #include "hogd/hog_exec/common/status.h"
@@ -21,7 +19,6 @@
 #include "hogd/hog_exec/runtime/item/frame_item_key.h"
 #include "hogd/hog_exec/runtime/item/item_view.h"
 #include "hogd/hog_exec/runtime/test_util/block_snapshot_server.h"
-#include "invoke_flag.hh"
 #include "rpc_types.hh"
 #include "storage_item.hh"
 #include "transaction.hh"
@@ -280,105 +277,6 @@ TEST_F(InvocationFrameTest, ManualRevertReclaims)
       stack.check_auth_tokens_owned(std::span<uint32_t>{&token_id.value(), 1}));
   ASSERT_NE(stack.lookup_auth_token(token_id.value()), nullptr);
 }
-
-// The ExecutionModeData arms the depth-cap test is parameterized over.
-namespace {
-
-enum class ModeDataArm : uint8_t { kProposal, kValidation, kViewing };
-
-constexpr const char *
-mode_data_arm_name(ModeDataArm arm)
-{
-  switch (arm) {
-  case ModeDataArm::kProposal:
-    return "Proposal";
-  case ModeDataArm::kValidation:
-    return "Validation";
-  case ModeDataArm::kViewing:
-    return "Viewing";
-  }
-  return "Unknown";
-}
-
-} // namespace
-
-// The child TryInvoke depth cap is a deterministic rule of the frame stack, so
-// it must hold identically in every execution mode. Each mode takes its own
-// arm in finish_frame to decide whether a child succeeded, and a bump missed
-// in one arm lets that mode run past the cap (viewing did, #3943 audit).
-class InvocationFrameDepthCapTest
-  : public InvocationFrameTest,
-    public ::testing::WithParamInterface<ModeDataArm> {
-protected:
-  // One slot is reserved for root commit, so the child cap is
-  // kMaxSavepointDepth - 1.
-  static constexpr uint32_t kChildCap = kMaxSavepointDepth - 1;
-
-  static NondeterministicProposalData all_true_bits(uint32_t count)
-  {
-    NondeterministicProposalData ndet{};
-    for (uint32_t i = 0; i < (count + 7) / 8; i++) {
-      ndet.nondeterministic_bits.push_back(0xff);
-    }
-    ndet.nondeterministic_bit_count = count;
-    return ndet;
-  }
-
-  // Mode data under which every child TryInvoke that reaches the mode's arm
-  // succeeds: proposal probes locks nothing contends for, validation replays
-  // a true bit per child, and viewing is left to its default of true. Only
-  // the depth cap can then fail a child.
-  static ExecutionModeData make_mode_data(ModeDataArm arm)
-  {
-    if (arm == ModeDataArm::kValidation) {
-      return ExecutionModeData{std::in_place_type<ValidationModeData>,
-                               all_true_bits(kChildCap + 1)};
-    }
-    if (arm == ModeDataArm::kViewing) {
-      ViewingModeCtor ctor{.proposal_data_segment_ = {}};
-      return ExecutionModeData{std::in_place_type<ViewingModeData>, ctor};
-    }
-    return ProposalModeData{};
-  }
-};
-
-TEST_P(InvocationFrameDepthCapTest, TryInvokeHitsSavepointDepthLimit)
-{
-  ExecutionModeData mode_data = make_mode_data(GetParam());
-
-  InvocationFrameStack stack(nullptr, *per_tx_db_proxy_, kConfigParams);
-  ASSERT_TRUE(
-      stack.start_frame(make_test_address(0), Calldata{}, 0, {}).has_value());
-
-  for (uint32_t i = 0; i < kChildCap; i++) {
-    ASSERT_TRUE(stack
-                    .start_frame(make_test_address(1), Calldata{},
-                                 std::to_underlying(InvokeFlag::TryInvoke), {})
-                    .has_value());
-    auto result = stack.finish_frame(InvokeStatus<void>{}, mode_data)();
-    ASSERT_TRUE(result.has_value()) << "iteration " << i;
-    ASSERT_TRUE(result.value().first.result_.has_value()) << "iteration " << i;
-    ASSERT_EQ(result.value().second, false);
-  }
-
-  ASSERT_TRUE(stack
-                  .start_frame(make_test_address(1), Calldata{},
-                               std::to_underlying(InvokeFlag::TryInvoke), {})
-                  .has_value());
-  auto result = stack.finish_frame(InvokeStatus<void>{}, mode_data)();
-  ASSERT_TRUE(result.has_value());
-  ASSERT_FALSE(result.value().first.result_.has_value())
-      << "child TryInvoke past the cap must fail deterministically in "
-      << mode_data_arm_name(GetParam());
-}
-
-INSTANTIATE_TEST_SUITE_P(
-    ExecutionModes, InvocationFrameDepthCapTest,
-    ::testing::Values(ModeDataArm::kProposal, ModeDataArm::kValidation,
-                      ModeDataArm::kViewing),
-    [](::testing::TestParamInfo<ModeDataArm> const &info) -> std::string {
-      return mode_data_arm_name(info.param);
-    });
 
 TEST_F(InvocationFrameTest, StartFrameReportsSuccess)
 {

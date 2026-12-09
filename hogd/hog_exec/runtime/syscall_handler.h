@@ -30,6 +30,7 @@
 #include "hogd/hog_exec/components/transaction_stats.h"
 #include "hogd/hog_exec/runtime/event_server_proxy.h"
 #include "hogd/hog_exec/runtime/invocation_frame.h"
+#include "hogd/hog_exec/runtime/item/contract_load_key.h"
 #include "hogd/hog_exec/runtime/item/database_proxy.h"
 #include "hogd/hog_exec/runtime/item/frame_item_key.h"
 #include "hogd/hog_exec/runtime/prepared_contract.h"
@@ -393,6 +394,11 @@ public:
   [[nodiscard]] x23::Async<SystemStatus<SyscallStatus<ContractAddress>>>
   deploy_contract(SHA256Hash const &nonce, SHA256Hash const &contract_hash);
 
+  // GetContractHash: the hash of the code an invoke() of addr (the active
+  // frame's address if null) would run, else StorageKeyNotExist.
+  [[nodiscard]] x23::Async<SystemStatus<SyscallStatus<SHA256Hash>>>
+  get_contract_hash(ContractAddress const *addr);
+
   bool is_read_only() const
   {
     return invocation_frame_stack_.is_active_frame_read_only();
@@ -495,9 +501,14 @@ public:
 
   // == General access methods ==
   //
-  // returns nullptr if the contract does not exist
+  // returns nullptr if the contract does not exist. The load must have been
+  // recorded with note_code_load() first.
   [[nodiscard]] x23::Async<SystemStatus<const Contract *>>
   resolve_contract(SHA256Hash const &hash) const;
+
+  // Record that this transaction is loading the code whose hash is [hash], as
+  // note_item_load() records an item. Nothing is charged for these loads.
+  void note_code_load(SHA256Hash const &hash);
 
   // Returns the image already built for `hash`: by perform_initial_validation
   // for an attachment, or by the block-scoped snapshot cache when it loaded an
@@ -584,6 +595,9 @@ private:
   // Keys this transaction has loaded, rolled-back frames included. See
   // note_item_load().
   FlatKeySet<FrameItemKey> loaded_keys_;
+  // Likewise the contract deployments and code it has loaded. See
+  // note_deployment_load().
+  FlatKeySet<ContractLoadKey> loaded_contracts_;
 
   inline static bool debug_force_commit_abort_{false};
 
@@ -597,6 +611,10 @@ private:
   // block's snapshot cache is not rolled back and serves it, so that is not a
   // second database read and must not be charged as one.
   [[nodiscard]] GasAmount note_item_load(FrameItemKey const &key);
+
+  // Record that this transaction is loading the deployment at [addr], as
+  // note_code_load() records code.
+  void note_deployment_load(ContractAddress const &addr);
 
   // True if the given replay uniquifier has already expired at the executing
   // block height -- i.e. the HogDb replay cache would reject it as a conflict.

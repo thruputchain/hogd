@@ -378,8 +378,8 @@ Scheduler::read_average_native_token_ages(
       const NativeTokenAge &age = res.native_token_age();
       CHECK_EQ(age.address, batch[i]);
       ret.found.insert(age.address);
-      auto [account_state, lock] = accounts_[age.address];
-      account_state.native_token_age = age;
+      // hog_db can lag the cache, never lead it; keep an age cached meanwhile.
+      accounts_.insert(age.address, AccountState{.native_token_age = age});
     }
   }
   co_return ret;
@@ -393,36 +393,7 @@ Scheduler::read_average_native_token_ages(
   for (const SignedTransaction &tx : txs) {
     accounts.insert(tx.tx.invocation.invoked_address);
   }
-  x23::XdrVec<ContractAddress> accounts_vec;
-  accounts_vec.reserve(accounts.size());
-  std::unordered_set<ContractAddress, SipHash24Hasher> already_found;
-  already_found.reserve(accounts.size());
-
-  InstrumentedCoroGuard cg(
-      MempoolMetrics::instance().scheduler_global_lock_wait_seconds,
-      MempoolMetrics::instance().scheduler_global_lock_hold_seconds);
-  co_await cg(global_lock_);
-  for (const ContractAddress &account : accounts) {
-    bool contains = false;
-    {
-      auto [value_ptr, lock] = accounts_.find(account);
-      contains = (value_ptr != nullptr);
-    }
-    if (contains) {
-      already_found.insert(account);
-    }
-    else {
-      accounts_vec.push_back(account);
-    }
-  }
-  if (accounts_vec.empty()) {
-    co_return ReadAverageNativeTokenAgesResult{.found = already_found,
-                                               .missing = {}};
-  }
-  ReadAverageNativeTokenAgesResult ret =
-      co_await read_average_native_token_ages(accounts_vec);
-  ret.found.merge(already_found);
-  co_return ret;
+  return read_uncached_native_token_ages(std::move(accounts));
 }
 
 x23::Async<Scheduler::ReadAverageNativeTokenAgesResult>
@@ -432,17 +403,17 @@ Scheduler::read_average_native_token_ages(const BlockTransfers &transfers)
   for (const Delta &delta : transfers.deltas) {
     accounts.insert(delta.address);
   }
+  return read_uncached_native_token_ages(std::move(accounts));
+}
 
-  // TODO(jhumphri): This is the same as the code above.
-  x23::XdrVec<ContractAddress> accounts_vec;
-  accounts_vec.reserve(accounts.size());
-  std::unordered_set<ContractAddress, SipHash24Hasher> already_found;
-  already_found.reserve(accounts.size());
-
-  InstrumentedCoroGuard cg(
-      MempoolMetrics::instance().scheduler_global_lock_wait_seconds,
-      MempoolMetrics::instance().scheduler_global_lock_hold_seconds);
-  co_await cg(global_lock_);
+x23::Async<Scheduler::ReadAverageNativeTokenAgesResult>
+Scheduler::read_uncached_native_token_ages(
+    std::unordered_set<ContractAddress, SipHash24Hasher> accounts)
+{
+  // [global_lock_] is intentionally not held: nomination needs it and these
+  // database reads are slow.
+  x23::XdrVec<ContractAddress> uncached;
+  std::unordered_set<ContractAddress, SipHash24Hasher> cached;
   for (const ContractAddress &account : accounts) {
     bool contains = false;
     {
@@ -450,19 +421,17 @@ Scheduler::read_average_native_token_ages(const BlockTransfers &transfers)
       contains = (value_ptr != nullptr);
     }
     if (contains) {
-      already_found.insert(account);
+      cached.insert(account);
     }
     else {
-      accounts_vec.push_back(account);
+      uncached.push_back(account);
     }
   }
-  if (accounts_vec.empty()) {
-    co_return ReadAverageNativeTokenAgesResult{.found = already_found,
-                                               .missing = {}};
+  ReadAverageNativeTokenAgesResult ret;
+  if (!uncached.empty()) {
+    ret = co_await read_average_native_token_ages(uncached);
   }
-  ReadAverageNativeTokenAgesResult ret =
-      co_await read_average_native_token_ages(accounts_vec);
-  ret.found.merge(already_found);
+  ret.found.merge(cached);
   co_return ret;
 }
 
@@ -544,8 +513,7 @@ Scheduler::prune_transaction_outcomes()
     handles.push_back([](Scheduler &scheduler,
                          TransactionOutcomeShard &shard) -> x23::Async<void> {
       co_await default_coropoll().pool_.bg();
-      x23::CoroGuard cg;
-      co_await cg(shard.lock);
+      std::lock_guard lock(shard.lock);
       prune_transaction_outcomes_locked(shard, scheduler.current_block());
     }(*this, shard));
   }
@@ -565,7 +533,7 @@ Scheduler::prune_transaction_outcomes_locked(TransactionOutcomeShard &shard,
   }
 }
 
-x23::Async<void>
+void
 Scheduler::record_transaction_outcome(
     const TransactionHash &tx_hash, SchedulerTransactionStatus status,
     BlockHeight height, SchedulerTransactionErrorSource error_source,
@@ -574,8 +542,7 @@ Scheduler::record_transaction_outcome(
   const TransactionOutcomeKey key(tx_hash);
   auto &shard =
       transaction_outcome_shards_[transaction_outcome_shard_index(key)];
-  x23::CoroGuard cg;
-  co_await cg(shard.lock);
+  std::lock_guard lock(shard.lock);
   const BlockHeight processed_height = current_block();
   prune_transaction_outcomes_locked(shard, processed_height);
   record_transaction_outcome_locked(
@@ -627,8 +594,7 @@ Scheduler::record_committed_transaction_outcomes(
           // admission make progress during a large commit.
           for (size_t start = 0; start < batch.size();
                start += kTransactionOutcomeChunkSize) {
-            x23::CoroGuard cg;
-            co_await cg(shard.lock);
+            std::lock_guard lock(shard.lock);
             const BlockHeight processed_height = scheduler.current_block();
             prune_transaction_outcomes_locked(shard, processed_height);
             const size_t end =
@@ -706,8 +672,7 @@ Scheduler::clear_transaction_outcome_if_not_already_committed(
   if (shard.failed_outcomes.load(std::memory_order_acquire) == 0) {
     co_return;
   }
-  x23::CoroGuard cg;
-  co_await cg(shard.lock);
+  std::lock_guard lock(shard.lock);
 
   if (auto it = shard.outcomes.find(key);
       it != shard.outcomes.end() &&
@@ -728,14 +693,13 @@ Scheduler::lookup_transaction_outcome(const TransactionHash &tx_hash)
   const TransactionOutcomeKey key(tx_hash);
   auto &shard =
       transaction_outcome_shards_[transaction_outcome_shard_index(key)];
-  x23::CoroGuard cg;
-  co_await cg(shard.lock);
-  prune_transaction_outcomes_locked(shard, current_block());
-
-  if (auto it = shard.outcomes.find(key); it != shard.outcomes.end()) {
-    co_return it->second->outcome;
+  {
+    std::lock_guard lock(shard.lock);
+    prune_transaction_outcomes_locked(shard, current_block());
+    if (auto it = shard.outcomes.find(key); it != shard.outcomes.end()) {
+      co_return it->second->outcome;
+    }
   }
-  cg.reset();
 
   // We checked above that there is no existing recorded outcome for [tx_hash],
   // so now we check if [tx_hash] is for a tx pending in the scheduler.
@@ -919,7 +883,7 @@ Scheduler::add_txs(const x23::XdrVec<SignedTransaction> &txs,
                show_byte_array(txs[tx_idx].tx.invocation.invoked_address));
           outcomes[tx_idx] =
               SchedGatewaySubmitOutcome::SchedGatewaySubmitInternalError;
-          co_await scheduler.record_transaction_outcome(
+          scheduler.record_transaction_outcome(
               tx_hashes[tx_idx],
               /*status=*/SchedulerTransactionStatus::SchedulerTransactionRetry,
               scheduler.current_block(),
@@ -1373,7 +1337,7 @@ Scheduler::account_is_ready(const ContractAddress &account,
   if (remove_expired_txs) {
     for (auto it = txs.begin(); it != lower_it; it++) {
       const TransactionHash &tx_hash = it->first.tx_hash;
-      co_await record_transaction_outcome(
+      record_transaction_outcome(
           tx_hash, SchedulerTransactionStatus::SchedulerTransactionDropped,
           current_block(),
           SchedulerTransactionErrorSource::SchedulerTransactionErrorScheduler,
@@ -1468,7 +1432,7 @@ Scheduler::schedule(size_t num_txs, x23::XdrVec<TransactionHash> &tx_hashes,
         for (auto it_remove = txs_to_schedule.begin(); it_remove != it;
              it_remove++) {
           const TransactionHash &tx_hash = it_remove->first.tx_hash;
-          co_await record_transaction_outcome(
+          record_transaction_outcome(
               tx_hash,
               /*status=*/
               SchedulerTransactionStatus::SchedulerTransactionDropped,
@@ -1549,7 +1513,7 @@ Scheduler::schedule(size_t num_txs, x23::XdrVec<TransactionHash> &tx_hashes,
           // concurrent resubmit cannot restore only the runqueue entry. The
           // runqueue's shared_ptr keeps [tx] alive while the cache entry is
           // removed.
-          co_await record_transaction_outcome(
+          record_transaction_outcome(
               tx_hash,
               /*status=*/
               SchedulerTransactionStatus::SchedulerTransactionDropped,

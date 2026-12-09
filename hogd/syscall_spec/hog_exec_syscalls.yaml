@@ -25,6 +25,9 @@ syscalls:
     needs_context: false
   Exit:
     needs_context: false
+  # A no-op until outbound messages are recorded.
+  OutboundQueueInsert:
+    needs_context: false
   SHA256Update:
     needs_gas: true
   GetTransactionStatistics:
@@ -60,4 +63,7 @@ syscalls:
   RetrocausalQueuePeekLen:
     async: true
   DeployContract:
+    async: true
+  # Reads an address's deployment, which may not be loaded yet.
+  GetContractHash:
     async: true
