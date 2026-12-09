@@ -85,8 +85,8 @@ policies with an explicit encoding. A compile-time assertion pins the C++
 value; `LoweredSdkArtifactFormatFingerprintMatchesRuntime` checks generated
 lowerer metadata against `kAcceptedFormatFingerprints`. The fingerprint is a
 compatibility check, not a substitute for parsing or instruction validation.
-Format, entry ABI, syscall ABI, and gas schedule are separate versioned
-contracts; update the relevant producer, consumer, fixtures, and checks together.
+Format, entry ABI, and syscall API are separate versioned contracts; update the
+relevant producer, consumer, fixtures, and checks together.
 
 ## Execution engines
 
@@ -108,6 +108,27 @@ runs, and fuses selected instruction pairs. A fused pair retains the tail's
 standalone handler so a branch can enter it directly. Traced handlers preserve
 individual instruction observations for differential tests.
 
+It also fuses lw runs: up to 16 consecutive `lw` on one base register at
+consecutive words, ascending or descending, inside one charged chunk, with
+only the last load allowed to overwrite the base. Compilers emit these to copy
+multi-word values and to restore saved registers. `op_load_run` checks the
+run's whole byte range once, loads the words in program order, and dispatches
+once. A run that fails the check executes its first `lw` as a plain load and
+continues with the next slot's handler, so a fault traps at the same
+instruction, with the same gas, as per-instruction execution. Every member slot
+heads the run starting at it, so a branch into a run still runs fused.
+
+`sw` runs work the same way through `op_store_run`: up to 16 consecutive `sw`
+on one base register at consecutive words, stored in program order. Compilers
+emit these to save registers in prologues and to write multi-word values. `sb`
+runs use the same handler one byte wide, at consecutive bytes; compilers emit
+these to serialize a value byte by byte. A store writes no register, so any
+store may name the base as its value. A failing run executes its stores one at
+a time, so the stores before a fault land exactly as they would per
+instruction. The lowering never mixes `lw`, `sw` and `sb` in one run, and it
+extends a run only into the slot it lowered just before, so a slot that another
+rule took first ends every run in front of it.
+
 Dispatch requires the `musttail` attribute. [musttail.h](musttail.h) rejects
 unsupported compilers because ordinary recursive calls would grow the host
 stack with guest execution. The `rv32_isa_core` target has no artifact, crypto,
@@ -118,14 +139,21 @@ boundary. [CMakeLists.txt](CMakeLists.txt) defines these targets, while
 ## Gas and traps
 
 Instruction costs are in [program.h](program.h); host costs are in
-[gas_cost_table.h](../gas_cost_table.h). The artifact gas digest covers both.
-`kAcceptedGasSchedules` accepts explicit `(version, digest)` pairs, including
-transitional declarations. **Every accepted artifact executes at this build's
-current prices**, regardless of the declaration it carries. Validators must
-agree on both prices and accepted declarations. Removing an accepted entry
-requires accounting for stored artifacts as well as the producing toolchain.
-The [calibration guide](gas_calibration/README.md) describes measurement and
+[gas_cost_table.h](../gas_cost_table.h). **Every artifact executes at this
+build's current prices.** Prices are consensus, so validators must agree on
+them, but they are not part of an artifact: changing one, or adding a syscall,
+changes no artifact, lowerer, or admission rule. `rv32_vm_test` spells the
+schedule out so a price change is deliberate. The
+[calibration guide](gas_calibration/README.md) describes measurement and
 schedule changes.
+
+A v7 artifact instead declares the syscall API version it was built against
+(`syscall_api_version` in the protocol's `syscalls.yaml`, which states the
+versioning rules). It is admitted when its major matches and its minor is no
+later than `kSyscallApiMinor`, so adding a syscall is a minor bump in
+`syscalls.yaml` and nothing here. v5 and v6 artifacts carry a gas schedule
+version and digest instead; `kV5V6GasSchedules` is the frozen list of pairs
+they may carry.
 
 `Machine` charges each instruction before executing it. `ThreadedMachine`
 charges a run at entry, including its terminating control-flow or host-boundary

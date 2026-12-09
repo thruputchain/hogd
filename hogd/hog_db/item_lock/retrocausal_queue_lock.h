@@ -74,20 +74,17 @@ public:
   HogDbStatus<RetrocausalQueueMetadata *>
   get_meta(const LockContext *ctx) const;
 
-  // Whether [change] makes its transaction the block's consumer. A replace
-  // consumes the committed queue described by [meta], so even a kRcqReplace
-  // is one whenever that queue still has live entries.
+  // Whether [change] makes its transaction the block's consumer: it holds the
+  // slot once it has consumed, and a replace consumes the committed queue
+  // described by [meta], so even a kRcqReplace takes the slot whenever that
+  // queue still has live entries.
   static bool claims_consumer(const change_type &change,
                               const RetrocausalQueueMetadata &meta)
   {
-    switch (change.delta().consume.status()) {
-    case RetrocausalQueueConsume::kRcqNoConsume:
-      return false;
-    case RetrocausalQueueConsume::kRcqReplace:
-      return meta.live_entries > 0;
-    default:
-      return true;
-    }
+    return change.holds_consumer_slot() ||
+           (change.delta().consume.status() ==
+                RetrocausalQueueConsume::kRcqReplace &&
+            meta.live_entries > 0);
   }
 
   static uint64_t live_block_count(const RetrocausalQueueMetadata &meta)
@@ -135,6 +132,8 @@ private:
   // This is used when calculating marginal storage costs for a committing delta
   // in commit_change.
   ssize_t committed_element_count_delta_{0};
+  // Set by the first commit_change on this lock, under mtx_.
+  bool has_committed_{false};
 
   struct EntryTracking {
     uint32_t insert_count = 0;

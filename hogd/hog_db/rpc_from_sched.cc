@@ -22,6 +22,7 @@
 #include "hogd/base/compiler.h"
 #include "hogd/base/network_config_params.h"
 #include "hogd/base/perthread_arc.h"
+#include "hogd/base/rpc_message_size.h"
 #include "hogd/base/string.h"
 #include "hogd/hog_exec/common/limits.h"
 #include "hogd/hog_exec/runtime/rv32/program.h"
@@ -161,6 +162,13 @@ HogDbSchedRpc::commit_block(BlockID id, ConsensusValue value,
   // scope: commit_block must stay synchronous.
   std::scoped_lock write_pass(ctx_.ramdb_write_pass_lock());
 
+  // Install/clear inside the write pass: other write passes read invariants_.
+  if constexpr (is_debug_build()) {
+    ctx_.get_db().enable_debug_invariants(ctx_.get_cost_model(),
+                                          ctx_.get_shard_identity());
+  }
+  x23::Defer clear_invariants([&] { ctx_.get_db().clear_invariants(); });
+
   // check if already committed.
   if (ctx_.get_tip().id == id) {
     error("tried to commit the same block '{}' more than once", id);
@@ -255,9 +263,7 @@ HogDbSchedRpc::dbsched_commit_snapshot(BlockID id, ConsensusValue value)
 {
   if constexpr (is_debug_build()) {
     block_id_state_manager_.log_block_commit(id);
-    ctx_.get_db().enable_debug_invariants(ctx_.get_cost_model());
   }
-  x23::Defer _d([&] { ctx_.get_db().clear_invariants(); });
 
   auto *btx = ctx_.get_block_tx(id, false);
   if (btx == nullptr) [[unlikely]]
@@ -418,6 +424,14 @@ HogDbSchedRpc::dbsched_load_genesis_configuration(
           stated, rv32::kMemoryCeilingBytes);
     co_return DbSchedResult::DbSchedResultError;
   }
+  // Admitting a format this build cannot read, or a syscall API minor it
+  // does not implement, would let a node on a build that can attach a
+  // contract this one refuses or cannot run.
+  if (const auto unsupported = unsupported_admission_range(config_params)) {
+    error("genesis network config is not one this build can serve: {}",
+          *unsupported);
+    co_return DbSchedResult::DbSchedResultError;
+  }
   // Every root commit pushes a savepoint, even without child TryInvokes.
   if (config_params.max_savepoint_depth == 0) {
     error("genesis max_savepoint_depth must be at least 1 for root commits");
@@ -436,6 +450,15 @@ HogDbSchedRpc::dbsched_load_genesis_configuration(
       stated > static_cast<uint32_t>(kBytestringCeilingLen)) {
     error("genesis max_bytestring_len {} exceeds the protocol ceiling of {}",
           stated, kBytestringCeilingLen);
+    co_return DbSchedResult::DbSchedResultError;
+  }
+  // A subtransaction push is one message on the executor->HogDb link, so a
+  // genesis naming more than the link carries could never be honored.
+  if (const uint32_t stated = config_params.max_subtransaction_output_bytes;
+      stated > kBulkRpcMaxMessageSize) {
+    error("genesis max_subtransaction_output_bytes {} exceeds the {} one "
+          "executor->HogDb message carries",
+          stated, kBulkRpcMaxMessageSize);
     co_return DbSchedResult::DbSchedResultError;
   }
   ctx_.set_default_wallet(genesis_configuration.default_wallet);

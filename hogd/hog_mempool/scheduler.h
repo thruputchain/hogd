@@ -2,14 +2,19 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <list>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <set>
+#include <stop_token>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
+#include <vector>
 
 #include "db_sched.hh"
 #include "hogd/base/log.h"
@@ -37,14 +42,33 @@ public:
   // written. A NativeTokenAge is 104 bytes on the wire, so a record stays near
   // 7 MiB, under x23's 16 MiB default record cap, whichever way it travels.
   static constexpr size_t kMaxNativeTokenAgesPerRecord = size_t{1} << 16;
+  // How often the background writer sends changed native-token ages to
+  // hog_db. Each write carries only the accounts whose cached [NativeTokenAge]
+  // changed since the last one, so repeated updates to a busy account coalesce
+  // into one row write. The rows are not consensus state and hog_db reconciles
+  // them against balances at startup, so a row may lag the cache (#4384).
+  static constexpr std::chrono::milliseconds
+      kDefaultNativeTokenAgeWriteInterval{1000};
 
   Scheduler(BlockHeight current_block,
-            std::shared_ptr<db_sched_client_t> db_sched_client)
+            std::shared_ptr<db_sched_client_t> db_sched_client,
+            std::chrono::milliseconds native_token_age_write_interval =
+                kDefaultNativeTokenAgeWriteInterval)
     : current_block_(current_block),
       db_sched_client_(std::move(db_sched_client))
-  {}
+  {
+    CHECK_GT(native_token_age_write_interval.count(), 0);
+    native_token_age_writer_ = std::jthread(
+        [this, native_token_age_write_interval](const std::stop_token &stop) {
+          native_token_age_writer_loop(stop, native_token_age_write_interval);
+        });
+  }
 
-  ~Scheduler() { wait_for_pending_detached_coroutines(); }
+  ~Scheduler()
+  {
+    stop_native_token_age_writer();
+    wait_for_pending_detached_coroutines();
+  }
 
   // Which submission path a batch for [add_txs()] came from, which decides
   // what happens to a submission whose body is already cached under a
@@ -61,6 +85,8 @@ public:
 
   x23::Async<void> shut_down()
   {
+    // The writer sends RPCs to hog_db, so stop it before hog_db goes away.
+    stop_native_token_age_writer();
     wait_for_pending_detached_coroutines();
     co_return;
   }
@@ -125,7 +151,8 @@ public:
   }
 
   // The cached tx with this exact signed encoding, or null if its body is not
-  // cached or is cached under a different encoding. When the tx is found and
+  // cached or is cached under a different encoding. Encodings that vetted
+  // submissions displaced are still found. When the tx is found and
   // [tx_hash] is non-null, sets [*tx_hash] to the tx's [TransactionHash].
   std::shared_ptr<const SignedTransaction>
   find_signed_tx(const SignedTransactionHash &signed_tx_hash,
@@ -145,7 +172,7 @@ public:
   x23::Async<SchedulerTransactionOutcome>
   lookup_transaction_outcome(const TransactionHash &tx_hash);
 
-  x23::Async<void> record_transaction_outcome(
+  void record_transaction_outcome(
       const TransactionHash &tx_hash, SchedulerTransactionStatus status,
       BlockHeight height,
       SchedulerTransactionErrorSource error_source =
@@ -227,7 +254,22 @@ public:
   std::pair<NativeTokenAge *, std::unique_lock<std::mutex>>
   get_cached_native_token_age(const ContractAddress &address);
 
-  x23::Async<void> write_all_average_native_token_ages_to_db();
+  // Writes the native-token ages of the accounts marked dirty since the last
+  // write and clears those marks. Sends nothing when no account is dirty. The
+  // background writer calls this; tests may call it directly.
+  x23::Async<void> write_dirty_native_token_ages_to_db();
+
+  // Stops the background writer and waits for a write in progress to finish.
+  // Idempotent. Tests call it to drive writes themselves.
+  void stop_native_token_age_writer()
+  {
+    if (native_token_age_writer_.joinable()) {
+      native_token_age_writer_.request_stop();
+      native_token_age_writer_.join();
+    }
+  }
+
+  size_t num_dirty_native_token_ages();
 
   // Bounds the native-token ages per DbSched1 record read or written;
   // production keeps the default.
@@ -300,6 +342,7 @@ public:
 
 private:
   friend class Scheduler_BatchCommittedOutcomesCrossChunks_Test;
+  friend class Scheduler_SignedVariantsShareHashSetLifetime_Test;
 
   // Reuse the keyed hash calculated for shard selection during map probes
   // and eviction. The cached value is internal; transaction identity remains
@@ -336,7 +379,9 @@ private:
       kMaxTransactionOutcomes / kTransactionOutcomeShards;
   static constexpr size_t kTransactionOutcomeChunkSize = 4096;
   struct TransactionOutcomeShard {
-    x23::CoroLock lock;
+    // Not a [CoroLock]: callers hold an account mutex, so this must not
+    // suspend. Never hold it across a [co_await].
+    std::mutex lock;
     std::list<TransactionOutcomeEntry> order;
     std::unordered_map<TransactionOutcomeKey,
                        std::list<TransactionOutcomeEntry>::iterator,
@@ -379,10 +424,19 @@ private:
     TransactionHash tx_hash;
     // The hash of [tx]'s exact signed encoding, its key in [txs_].
     SignedTransactionHash signed_tx_hash;
+    // Shared by all signed versions of this body. This is an [std::shared_ptr],
+    // so it is automatically freed when the last [TxValue] for this tx body is
+    // freed.
+    std::shared_ptr<std::unordered_set<SignedTransactionHash, SipHash24Hasher>>
+        signed_tx_hashes = std::make_shared<
+            std::unordered_set<SignedTransactionHash, SipHash24Hasher>>();
   };
 
   struct AccountState {
     NativeTokenAge native_token_age{};
+    // Set, under the account lock, whenever [native_token_age] changes; the
+    // background writer clears it when it copies the age out for hog_db.
+    bool native_token_age_dirty = false;
     std::map<TxKey, std::shared_ptr<TxValue>> txs;
   };
 
@@ -429,8 +483,9 @@ private:
                       const SignedTransactionHash &signed_tx_hash,
                       CachedVariant on_variant);
   // Removes the cached tx whose body hash is [tx_hash] from [txs_by_body_] and
-  // [txs_]. The caller holds the lock of the tx's account, as every cache
-  // writer does, so the entry read here is current.
+  // [txs_], along with every other encoding of it. The caller holds the lock of
+  // the tx's account, as every cache writer does, so the entry read here is
+  // current.
   void erase_cached_tx(const TransactionHash &tx_hash);
   // TODO(jhumphri): Give this a better name.
   x23::Async<void> cycle_accounts_during_schedule_helper(
@@ -485,8 +540,10 @@ private:
   std::set<AccountKey> ready_accounts_;
   PendingNominationState pending_nomination_;
 
-  // Tx cache, keyed by each tx's exact signed encoding. It holds at most one
-  // encoding per body: [txs_by_body_] indexes the same entries by body hash.
+  // Tx cache, keyed by each tx's exact signed encoding. It holds one live
+  // encoding per body, which [txs_by_body_] indexes by body hash, plus the
+  // encodings vetted submissions displaced (see
+  // [TxValue::signed_tx_hashes]).
   // Entries are removed when transactions expire, are discarded, or appear in
   // a committed/validated block. Shared ownership keeps an entry's
   // transaction alive for in-flight lookups after it is removed from here.
@@ -527,6 +584,21 @@ private:
   size_t max_native_token_ages_per_record_ = kMaxNativeTokenAgesPerRecord;
 
   std::atomic<ssize_t> pending_detached_coroutines_ = 0;
+
+  void native_token_age_writer_loop(const std::stop_token &stop,
+                                    std::chrono::milliseconds interval);
+
+  // Reads hog_db's ages for those of [accounts] not yet cached. Takes
+  // [accounts] by value so that callers can return the coroutine directly.
+  x23::Async<ReadAverageNativeTokenAgesResult> read_uncached_native_token_ages(
+      std::unordered_set<ContractAddress, SipHash24Hasher> accounts);
+
+  // Wakes every write interval to send changed ages to hog_db, off every
+  // scheduling path. Declared last so that it stops before any member it uses
+  // is destroyed.
+  std::mutex native_token_age_writer_mutex_;
+  std::condition_variable_any native_token_age_writer_cv_;
+  std::jthread native_token_age_writer_;
 };
 
 } // namespace hogd

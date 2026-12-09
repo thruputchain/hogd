@@ -69,9 +69,6 @@ ExclusiveLock::try_atomic_change_lock(const ItemChange * /*unused*/,
   }
   if (after->is_retrocausal_queue()) {
     // Delegate validation and consume-counting to RetrocausalQueueLock.
-    // We intentionally discard its returned cost and compute our own tight
-    // cost that accounts for consumes immediately, since there is no
-    // concurrency concern under an exclusive lock.
     // Read the change in place rather than via to_retrocausal_queue(), which
     // would deep-copy the entire typed cumulative delta (nested QueueEntry
     // buffers and payloads) into an optional just to validate it. Mirrors the
@@ -82,6 +79,14 @@ ExclusiveLock::try_atomic_change_lock(const ItemChange * /*unused*/,
     RetrocausalQueueLock lock;
     auto cost = lock.try_atomic_change_lock(nullptr, inner, ctx);
     if (!cost) {
+      return cost;
+    }
+
+    // A change that is exclusive only by ItemChange::narrow() reserves the
+    // shared-lock price: a validator takes a shared lock for the same change
+    // and has to afford it. Only a permanently exclusive change, which no
+    // other transaction can join, gets the tight price computed below.
+    if (!after->is_permanent_exclusive()) {
       return cost;
     }
 

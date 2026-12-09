@@ -8,6 +8,7 @@
 #include <memory>
 #include <span>
 #include <thread>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -19,13 +20,13 @@
 #include "hogd/base/types.h"
 #include "hogd/hog_db/hog_types.h"
 #include "hogd/hog_exec/common/status.h"
+#include "hogd/hog_exec/components/contract_trait.h"
+#include "hogd/hog_exec/components/serialize_calldata.h"
 #include "hogd/hog_exec/precompiles/native_contract_builder.h"
-#include "hogd/hog_exec/runtime/contract_trait.h"
 #include "hogd/hog_exec/runtime/native_contract_test_framework.h"
 #include "hogd/hog_exec/runtime/native_runtime.h"
 #include "hogd/hog_exec/runtime/native_syscall_context.h"
 #include "hogd/hog_exec/runtime/runtime.h"
-#include "hogd/hog_exec/runtime/serialize_calldata.h"
 #include "hogd/hog_exec/runtime/syscall_handler.h"
 #include "invoke_args.hh"
 #include "invoke_flag.hh"
@@ -2224,10 +2225,52 @@ protected:
           co_return InvokeStatus<void>{};
         });
 
+    // Method 73: insert(value) -> co_await consume(value).
+    builder.add<SerializationFormat::kTxs>(
+        73,
+        [](NativeSyscallContext &ctx,
+           uint32_t value) -> x23::Async<InvokeStatus<void>> {
+          if (!co_await rcq_insert(ctx, value) ||
+              !co_await rcq_consume_expect(ctx, value)) {
+            ADD_FAILURE() << "Failed to insert and consume " << value;
+            co_return InvokeError{InvokeErrorCode::Deterministic};
+          }
+          co_return InvokeStatus<void>{};
+        });
+
+    // Method 74: orchestrator. TryInvokes 73(self_val) at kContractAddress,
+    // then invokes 30(val_a, val_b) there (delete, insert, insert).
+    builder.add<SerializationFormat::kTxs>(
+        74,
+        [](NativeSyscallContext &ctx, uint32_t self_val, uint32_t val_a,
+           uint32_t val_b) -> x23::Async<InvokeStatus<void>> {
+          for (auto [method, calldata, flag] :
+               {std::tuple{73U, x23::serialize(self_val),
+                           InvokeFlag::TryInvoke},
+                std::tuple{30U, x23::serialize(val_a, val_b),
+                           InvokeFlag::None}}) {
+            CopyableInvokeOutputs outs{};
+            CopyableInvokeInputs in{
+                .entrypoint_id = method,
+                .gas_limit = std::numeric_limits<GasAmount>::max(),
+                .flags = static_cast<InvokeFlagSet>(std::to_underlying(flag)),
+            };
+            auto r = co_await ctx.syscall<SyscallNo::kInvoke>(
+                kContractAddress, calldata, std::span<uint32_t>{}, in, outs);
+            if (!r.has_value() ||
+                r.value() != SyscallErrorCode::kSyscallErrorCodeNone ||
+                outs.frame_status != InvocationFrameStatusCode::Return) {
+              ADD_FAILURE() << "child entrypoint " << method << " failed";
+              co_return InvokeError{InvokeErrorCode::Deterministic};
+            }
+          }
+          co_return InvokeStatus<void>{};
+        });
+
     // delete -> insert(a) -> consume self(a) -> delete -> insert(b). The
     // second replacement has no consume of its own, only the one HogDb adds.
     builder.add<SerializationFormat::kTxs>(
-        73,
+        75,
         [](NativeSyscallContext &ctx, uint32_t insert_a,
            uint32_t insert_b) -> x23::Async<InvokeStatus<void>> {
           if (!co_await rcq_delete(ctx)) {
@@ -2968,7 +3011,7 @@ TEST_F(RCQDeleteTest, ReplaceTwiceStillConsumesNonEmptyQueue)
   insert(42);
 
   advance_block();
-  invoke_method(73, uint32_t{10}, uint32_t{20});
+  invoke_method(75, uint32_t{10}, uint32_t{20});
 
   // The committed entry was consumed by the replacement.
   invoke_method_fail_commit(1, uint32_t{42});
@@ -4272,6 +4315,52 @@ TEST_F(RCQDeleteTest, ProposalValidationTryInvokeConsumeCommitMatch)
     ASSERT_TRUE(handler.root_invoke()().is_root_success());
     ASSERT_EQ(handler.try_commit_transaction()(), ExecResult::ExecResultOK);
   }
+}
+
+// A TryInvoke child inserts 10 and consumes it, so its push carries a consume;
+// the root then deletes and recreates the queue, so the root push drops it.
+// The proposer used to refuse that push as invalid executor behaviour
+// (ExecResultUnrecoverable) while the validator, pushing once, accepted it.
+// The transaction commits without a consume, so a later one may consume.
+TEST_F(RCQDeleteTest, TryInvokedSelfConsumeThenRecreate)
+{
+  auto tx_orch =
+      make_tx(kContractAddress2, 74, uint32_t{10}, uint32_t{20}, uint32_t{30});
+  auto tx_consume = make_tx(kContractAddress, 1, uint32_t{20});
+
+  NondeterministicProposalData orch_pd;
+  NondeterministicProposalData consume_pd;
+  {
+    auto handler = make_new_system_call_handler(tx_orch, *context_);
+    ASSERT_TRUE(handler.root_invoke()().is_root_success());
+    orch_pd = handler.extract_proposal_data();
+    ASSERT_EQ(handler.try_commit_transaction()(), ExecResult::ExecResultOK);
+  }
+  {
+    auto handler = make_new_system_call_handler(tx_consume, *context_);
+    ASSERT_TRUE(handler.root_invoke()().is_root_success());
+    consume_pd = handler.extract_proposal_data();
+    ASSERT_EQ(handler.try_commit_transaction()(), ExecResult::ExecResultOK);
+  }
+
+  auto proposal_hash =
+      discard_block(BlockExecutionMode::kBlockExecutionModeValidation);
+
+  {
+    auto handler =
+        make_new_system_call_handler_validation(tx_orch, *context_, orch_pd);
+    ASSERT_TRUE(handler.root_invoke()().is_root_success());
+    ASSERT_EQ(handler.try_commit_transaction()(), ExecResult::ExecResultOK);
+  }
+  {
+    auto handler =
+        make_new_system_call_handler_validation(tx_consume, *context_,
+                                                consume_pd);
+    ASSERT_TRUE(handler.root_invoke()().is_root_success());
+    ASSERT_EQ(handler.try_commit_transaction()(), ExecResult::ExecResultOK);
+  }
+  EXPECT_TRUE(proposal_hash ==
+              discard_block(BlockExecutionMode::kBlockExecutionModeValidation));
 }
 
 // Issue #3152 reachability probe (multi-frame). A prior tx commits entry 77,

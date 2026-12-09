@@ -3,11 +3,14 @@
 #include <algorithm>
 #include <atomic>
 #include <barrier>
+#include <chrono>
 #include <cstddef>
+#include <format>
 #include <limits>
 #include <new>
 #include <optional>
 #include <span>
+#include <string>
 #include <thread>
 #include <unordered_map>
 #include <utility>
@@ -26,6 +29,7 @@
 #include "hogd/hog_db/hog_types.h"
 #include "hogd/hog_db/item_change.h"
 #include "hogd/hog_db/item_lock.h"
+#include "hogd/hog_db/item_lock/balance_lock.h"
 #include "hogd/hog_db/item_lock/concepts.h"
 #include "hogd/hog_db/item_lock/new_deployment_lock.h"
 #include "hogd/hog_db/item_lock/nnint128_lock.h"
@@ -59,6 +63,15 @@ make_rcq_insert_change(uint8_t value)
 {
   RetrocausalQueueDelta delta;
   delta.insert.added_entries.push_back(QueueEntry{value});
+  return ItemChange(RetrocausalQueueIt(std::move(delta)));
+}
+
+// The observation-only delta a validator pushes to replay a concurrent read.
+ItemChange
+make_rcq_observation_change(uint8_t value)
+{
+  RetrocausalQueueDelta delta;
+  delta.observed_concurrent_entries.push_back(QueueEntry{value});
   return ItemChange(RetrocausalQueueIt(std::move(delta)));
 }
 
@@ -731,6 +744,136 @@ TEST(ItemLockTest, MissingBalanceSnapshotIsFresh)
                    .has_value());
 }
 
+// ItemLock::commit_balance_credit credits a storage refund to a balance. A
+// refund is not a reservation (#4095): it is the first change to commit on a
+// lock that no transaction has committed on, whatever others hold there.
+TEST(ItemLockTest, BalanceCreditIsTheFirstCommitOnALockNobodyHolds)
+{
+  constexpr int128_t kMax = std::numeric_limits<int128_t>::max();
+  ItemLock lock({0, ItemLockCacheData::from_balance(1000)});
+  auto ctx = make_balance_context();
+  ASSERT_FALSE(lock.is_finalized());
+
+  ASSERT_TRUE(lock.commit_balance_credit(50, ctx).has_value());
+
+  ASSERT_TRUE(lock.is_finalized());
+  auto const *balance = lock.get_inner<BalanceLock>();
+  ASSERT_TRUE(balance != nullptr);
+  EXPECT_EQ(balance->build_result(ctx), 1050);
+  // It reserved nothing: everything up to INT128_MAX is left for transfers.
+  EXPECT_EQ(balance->get_add_capacity(), kMax - 1000);
+
+  // Later transactions take the lock as after any other first commit.
+  ItemChange debit = Balance(-1000);
+  ASSERT_TRUE(lock.try_atomic_change_lock(nullptr, &debit, ctx).has_value());
+  ASSERT_TRUE(lock.commit_change(debit, ctx).has_value());
+  EXPECT_EQ(balance->build_result(ctx), 50);
+}
+
+// The reported case of #3014: another transaction's credit has taken all the
+// room under INT128_MAX, and nothing has committed on the lock.
+TEST(ItemLockTest, BalanceCreditIgnoresWhatOtherTransactionsReserved)
+{
+  constexpr int128_t kMax = std::numeric_limits<int128_t>::max();
+  ItemLock lock({0, ItemLockCacheData::from_balance(kMax - 100)});
+  auto ctx = make_balance_context();
+
+  ItemChange reserved = Balance(100);
+  ASSERT_TRUE(lock.try_atomic_change_lock(nullptr, &reserved, ctx).has_value());
+  ItemChange as_reservation = Balance(60);
+  ASSERT_FALSE(
+      lock.try_atomic_change_lock(nullptr, &as_reservation, ctx).has_value());
+  ASSERT_FALSE(lock.is_finalized());
+
+  ASSERT_TRUE(lock.commit_balance_credit(60, ctx).has_value());
+  ASSERT_TRUE(lock.is_finalized());
+
+  // The other transaction gives its reservation back, as a rollback does.
+  ASSERT_TRUE(lock.try_atomic_change_lock(&reserved, nullptr, ctx).has_value());
+  auto const *balance = lock.get_inner<BalanceLock>();
+  ASSERT_TRUE(balance != nullptr);
+  EXPECT_EQ(balance->build_result(ctx), kMax - 40);
+  EXPECT_EQ(balance->get_add_capacity(), 100);
+}
+
+// Supply, which includes what is locked in storage, stays within INT128_MAX,
+// so only a block that reads a balance its sibling has already refunded gets
+// here (#4899).
+TEST(ItemLockTest, BalanceCreditPastTheMaximumIsRefused)
+{
+  constexpr int128_t kMax = std::numeric_limits<int128_t>::max();
+  ItemLock lock({0, ItemLockCacheData::from_balance(kMax - 9)});
+  std::optional<DbConflictCode> reason;
+  auto ctx = make_balance_context();
+  ctx.conflict_reason = &reason;
+
+  auto refused = lock.commit_balance_credit(10, ctx);
+  ASSERT_FALSE(refused.has_value());
+  EXPECT_EQ(refused.error().code(), HogDbCode::kConflict);
+  EXPECT_EQ(reason, DbConflictCode::Overflow);
+  ASSERT_FALSE(lock.is_finalized());
+
+  ASSERT_TRUE(lock.commit_balance_credit(9, ctx).has_value());
+  auto const *balance = lock.get_inner<BalanceLock>();
+  ASSERT_TRUE(balance != nullptr);
+  EXPECT_EQ(balance->build_result(ctx), kMax);
+}
+
+// The same on a lock that another transaction holds: the refused credit leaves
+// that transaction's reservation as it was.
+TEST(ItemLockTest, BalanceCreditPastTheMaximumLeavesWhatOthersReserved)
+{
+  constexpr int128_t kMax = std::numeric_limits<int128_t>::max();
+  ItemLock lock({0, ItemLockCacheData::from_balance(kMax - 9)});
+  std::optional<DbConflictCode> reason;
+  auto ctx = make_balance_context();
+  ctx.conflict_reason = &reason;
+
+  ItemChange reserved = Balance(-5);
+  ASSERT_TRUE(lock.try_atomic_change_lock(nullptr, &reserved, ctx).has_value());
+
+  auto refused = lock.commit_balance_credit(10, ctx);
+  ASSERT_FALSE(refused.has_value());
+  EXPECT_EQ(refused.error().code(), HogDbCode::kConflict);
+  EXPECT_EQ(reason, DbConflictCode::Overflow);
+  ASSERT_FALSE(lock.is_finalized());
+
+  ASSERT_TRUE(lock.commit_change(reserved, ctx).has_value());
+  auto const *balance = lock.get_inner<BalanceLock>();
+  ASSERT_TRUE(balance != nullptr);
+  EXPECT_EQ(balance->build_result(ctx), kMax - 14);
+}
+
+// A lock under a balance key that holds something other than a balance refuses
+// the credit, before and after a change has committed on it (#3079).
+TEST(ItemLockTest, BalanceCreditOnALockOfAnotherTypeIsRefused)
+{
+  ItemLock lock({0, ItemLockCacheData::from_balance(1000)});
+  std::optional<DbConflictCode> reason;
+  auto ctx = make_balance_context();
+  ctx.conflict_reason = &reason;
+
+  // Requested with the context of another key: with the balance key, a debug
+  // build stops at the request.
+  auto bytes = make_bytestring_change({1, 2, 3});
+  ASSERT_TRUE(lock.try_atomic_change_lock(nullptr, &bytes, make_dummy_context())
+                  .has_value());
+
+  auto held = lock.commit_balance_credit(50, ctx);
+  ASSERT_FALSE(held.has_value());
+  EXPECT_EQ(held.error().code(), HogDbCode::kConflict);
+  EXPECT_EQ(reason, DbConflictCode::TypeMismatch);
+  ASSERT_FALSE(lock.is_finalized());
+
+  ASSERT_TRUE(lock.commit_change(bytes, make_dummy_context()).has_value());
+  ASSERT_TRUE(lock.is_finalized());
+  reason.reset();
+  auto committed = lock.commit_balance_credit(50, ctx);
+  ASSERT_FALSE(committed.has_value());
+  EXPECT_EQ(committed.error().code(), HogDbCode::kConflict);
+  EXPECT_EQ(reason, DbConflictCode::TypeMismatch);
+}
+
 namespace {
 // get_concurrent_entry hands back a view; own the bytes to compare.
 QueueEntry
@@ -772,6 +915,58 @@ TEST(ItemLockTest, ConcurrentRCQReadReturnsNulloptUntilCommit)
   auto entry1 = lock.get_concurrent_entry(1);
   ASSERT_TRUE(entry1.has_value());
   EXPECT_EQ(as_entry(*entry1), QueueEntry{0x02});
+}
+
+// A permanently exclusive commit refuses every later lock request on the item
+// for the rest of the block, including the observation-only delta a validator
+// pushes to replay a concurrent read. Its inserts must therefore be invisible
+// to that read: the proposer would otherwise commit a transaction that observed
+// an entry, and every validator would reject the same transaction because it
+// cannot lock the queue to record the observation.
+TEST(ItemLockTest, ConcurrentRCQReadHidesPermanentExclusiveInsert)
+{
+  auto ctx = make_rcq_context();
+  ItemLock lock(0);
+  auto insert = make_rcq_insert_change(0x01);
+  insert.set_permanent_exclusive();
+
+  ASSERT_TRUE(lock.try_atomic_change_lock(nullptr, &insert, ctx).has_value());
+  ASSERT_TRUE(lock.commit_change(insert, ctx).has_value());
+
+  EXPECT_EQ(lock.get_concurrent_entry(0), std::nullopt)
+      << "no later transaction in the block can observe this entry";
+
+  auto observation = make_rcq_observation_change(0x01);
+  EXPECT_FALSE(
+      lock.try_atomic_change_lock(nullptr, &observation, ctx).has_value());
+}
+
+// Control: an exclusive commit that did not keep the block-long freeze (the
+// flagged reservation was narrowed by an unflagged one) finalizes an ordinary
+// lock, so its inserts stay readable and an observation of them is admitted.
+TEST(ItemLockTest, ConcurrentRCQReadShowsOrdinaryExclusiveInsert)
+{
+  auto ctx = make_rcq_context();
+  ItemLock lock(0);
+  auto flagged = make_rcq_insert_change(0x01);
+  flagged.set_permanent_exclusive();
+  auto narrowed = make_rcq_insert_change(0x01);
+  ASSERT_TRUE(narrowed.narrow(flagged).has_value());
+  ASSERT_TRUE(narrowed.is_exclusive());
+  ASSERT_FALSE(narrowed.is_permanent_exclusive());
+
+  ASSERT_TRUE(lock.try_atomic_change_lock(nullptr, &flagged, ctx).has_value());
+  ASSERT_TRUE(
+      lock.try_atomic_change_lock(&flagged, &narrowed, ctx).has_value());
+  ASSERT_TRUE(lock.commit_change(narrowed, ctx).has_value());
+
+  auto entry0 = lock.get_concurrent_entry(0);
+  ASSERT_TRUE(entry0.has_value());
+  EXPECT_EQ(as_entry(*entry0), QueueEntry{0x01});
+
+  auto observation = make_rcq_observation_change(0x01);
+  EXPECT_TRUE(
+      lock.try_atomic_change_lock(nullptr, &observation, ctx).has_value());
 }
 
 TEST(ItemLockTest, ConcurrentRCQReadDoesNotTouchUncommittedVariant)
@@ -991,6 +1186,98 @@ TEST(ItemLockTest, RCQNarrowMaxInsertCountTracksAcrossMultipleNarrows)
 
   auto r2 = c3.narrow(c2);
   ASSERT_TRUE(r2.has_value());
+}
+
+// A TryInvoke frame inserts an entry, consumes it again, and is pushed; the
+// transaction then deletes the queue and inserts into it again, so the root's
+// push describes a new queue with no consume. The earlier consume removed no
+// current-block entry, so narrow() must accept the later push as the executor
+// sends it rather than report executor misbehaviour.
+TEST(ItemLockTest, RCQNarrowAcceptsDroppingAConsumeOfNoCurrentBlockEntries)
+{
+  RetrocausalQueueDelta d1;
+  d1.consume.status(RetrocausalQueueConsume::kRcqConsume).delta() = RetrocausalQueueConsumeDelta{
+      .past_block_consume = {.max_fully_consumed_block_number = 0,
+                             .partial_consumed_number = 0},
+      .current_block_consumed = {},
+  };
+  auto first = ItemChange(RetrocausalQueueIt(std::move(d1)));
+
+  RetrocausalQueueDelta d2;
+  d2.insert.added_entries.push_back(QueueEntry{0x0B});
+  auto second = ItemChange(RetrocausalQueueIt(std::move(d2)));
+
+  auto result = second.narrow(first);
+  ASSERT_TRUE(result.has_value());
+  EXPECT_FALSE(second.is_exclusive());
+}
+
+// The executor carries concurrent entries it consumed across a delete and
+// recreate (ItemView::retrocausally_consumed_count_), so a later push that
+// drops them is still executor misbehaviour.
+TEST(ItemLockTest, RCQNarrowRejectsDroppingCurrentBlockConsumes)
+{
+  RetrocausalQueueDelta d1;
+  d1.consume.status(RetrocausalQueueConsume::kRcqConsume).delta() = RetrocausalQueueConsumeDelta{
+      .past_block_consume = {.max_fully_consumed_block_number = 0,
+                             .partial_consumed_number = 0},
+      .current_block_consumed = {},
+  };
+  d1.consume.delta()->current_block_consumed.push_back(QueueEntry{0x0A});
+  auto first = ItemChange(RetrocausalQueueIt(std::move(d1)));
+
+  RetrocausalQueueDelta d2;
+  d2.insert.added_entries.push_back(QueueEntry{0x0B});
+  auto second = ItemChange(RetrocausalQueueIt(std::move(d2)));
+
+  auto result = second.narrow(first);
+  ASSERT_FALSE(result.has_value());
+  EXPECT_EQ(result.error(), HogDbError{HogDbCode::kInvalidExecutorBehavior});
+}
+
+// A push that drops the consume keeps the consumer slot, so rolling back to
+// the push that consumed cannot lose it to another transaction. Committing
+// without a consume then frees the slot.
+TEST(ItemLockTest, RCQDroppedConsumeKeepsConsumerSlotUntilCommit)
+{
+  auto make_consume = [] {
+    RetrocausalQueueDelta delta;
+    delta.consume.status(RetrocausalQueueConsume::kRcqConsume).delta() = RetrocausalQueueConsumeDelta{};
+    return ItemChange(RetrocausalQueueIt(std::move(delta)));
+  };
+  auto make_dropped = [](ItemChange const &earlier) {
+    ItemChange later = make_rcq_insert_change(0x02);
+    auto narrowed = later.narrow(earlier);
+    EXPECT_TRUE(narrowed.has_value());
+    return later;
+  };
+
+  ItemLock lock(0);
+  auto ctx = make_rcq_context();
+
+  // The TryInvoke child's push: a consume that removed only its own insert.
+  ItemChange child = make_consume();
+  ASSERT_TRUE(lock.try_atomic_change_lock(nullptr, &child, ctx).has_value());
+
+  // The root's push after deleting and recreating the queue.
+  ItemChange root = make_dropped(child);
+  ASSERT_TRUE(lock.try_atomic_change_lock(&child, &root, ctx).has_value());
+
+  ItemChange other = make_consume();
+  EXPECT_FALSE(lock.try_atomic_change_lock(nullptr, &other, ctx).has_value())
+      << "the slot was released while a savepoint still consumes";
+
+  // Rolling the root's push back restores the child's consume.
+  ASSERT_TRUE(lock.try_atomic_change_lock(&root, &child, ctx).has_value());
+  EXPECT_FALSE(lock.try_atomic_change_lock(nullptr, &other, ctx).has_value());
+
+  ItemChange root_again = make_dropped(child);
+  ASSERT_TRUE(
+      lock.try_atomic_change_lock(&child, &root_again, ctx).has_value());
+  ASSERT_TRUE(lock.commit_change(root_again, ctx).has_value());
+
+  EXPECT_TRUE(lock.try_atomic_change_lock(nullptr, &other, ctx).has_value())
+      << "a transaction that committed without consuming kept the slot";
 }
 
 TEST(ItemLockTest, ConcurrentNonexclusiveCommitSingleFinalizer)
@@ -1274,8 +1561,10 @@ TEST(ItemLockTest, FailedRCQExclusiveUpgradeIsFailureAtomic)
   ASSERT_TRUE(lock.try_atomic_change_lock(nullptr, &deletion, ctx).has_value());
 
   // Build a recreated-RCQ change whose current-block consume references a
-  // reloaded snapshot entry that this delta does not add. Narrowing over the
-  // pending deletion makes the change exclusive (a type change).
+  // reloaded snapshot entry that this delta does not add. The change is
+  // permanently exclusive: only such a queue change gets the exclusive
+  // validation (one that is exclusive by narrowing alone is validated and
+  // priced as on a shared lock).
   RetrocausalQueueDelta delta;
   delta.insert.added_entries.push_back(inserted_entry);
   delta.consume.status(RetrocausalQueueConsume::kRcqConsume).delta() =
@@ -1285,8 +1574,9 @@ TEST(ItemLockTest, FailedRCQExclusiveUpgradeIsFailureAtomic)
           .current_block_consumed = {consumed_entry}};
 
   ItemChange recreated_rcq(RetrocausalQueueIt(std::move(delta)));
+  recreated_rcq.set_permanent_exclusive();
   ASSERT_TRUE(recreated_rcq.narrow(deletion).has_value());
-  ASSERT_TRUE(recreated_rcq.is_exclusive());
+  ASSERT_TRUE(recreated_rcq.is_permanent_exclusive());
 
   // The exclusive upgrade is rejected by RCQ exclusive validation (a
   // current-block consumed entry that this delta does not add).
@@ -1664,6 +1954,175 @@ TEST(ItemLockTest, RCQConsumeAllocationFailureWithSiblingLeavesConsumerFree)
     EXPECT_TRUE(lock.try_atomic_change_lock(nullptr, &retry, ctx).has_value())
         << "retry after faulting allocation " << nth;
   }
+#endif
+}
+
+// A change that became exclusive by narrowing publishes kFinalized when it
+// commits, and from then on other transactions reach the typed lock without
+// taking the ItemLock's mutex. The exclusive transaction's own commit on the
+// typed lock must come before that: it reserved as the only holder of the
+// item, and a retrocausal queue lock books the snapshot price against
+// whichever commit reaches it first.
+//
+// Here the item is a 40-byte bytestring at block start (12000 + 40 * 10 =
+// 12400). The exclusive transaction deletes it and then inserts one queue
+// entry; the other transaction inserts one queue entry as soon as it sees the
+// lock finalized. The exclusive commit replaces the bytestring with a
+// one-entry queue (12008 - 12400 = -392) and the other commit adds an entry to
+// that queue (8). If the other commit could reach the queue lock first, the
+// two amounts would swap: the other transaction would be booked the type
+// change, and the exclusive one an entry added to a queue that already exists.
+//
+// Only a thread held up between publishing the state and committing on the
+// typed lock would open that window, so the test can only try: it races the
+// two commits over and over, bounded in attempts and in time. A run that
+// finds nothing does not prove the window is closed.
+TEST(ItemLockTest, ExclusiveCommitIsFirstOnTheTypedLock)
+{
+  if (std::thread::hardware_concurrency() < 2) {
+    GTEST_SKIP() << "needs two threads that run at the same time";
+  }
+
+  static constexpr StorageCostModel kCostModel =
+      StorageCostModel(12000, 10, 8, 7, 1234);
+  constexpr int128_t kSnapshotCost = 12400;
+  constexpr int128_t kExclusiveCharge = 12008 - 12400;
+  constexpr int128_t kSharedCharge = 8;
+  ASSERT_TRUE(kCostModel.get_bytestring_cost(40) == kSnapshotCost);
+
+  static const ItemKey key = make_item_key(make_address(4983), 0);
+  auto *dao = test_dao();
+  auto make_context = [dao] { return LockContext(dao, 0, key, &kCostModel); };
+
+  // The other transaction: waits for each lock to be finalized, then takes it
+  // and commits at once.
+  std::atomic<ItemLock *> target{nullptr};
+  std::atomic<bool> waiting{false};
+  std::atomic<bool> stop{false};
+  std::atomic<int64_t> shared_charged{0};
+  std::thread other([&] {
+    auto ctx = make_context();
+    for (;;) {
+      ItemLock *lock = nullptr;
+      while ((lock = target.load(std::memory_order_acquire)) == nullptr) {
+        if (stop.load(std::memory_order_acquire)) {
+          return;
+        }
+      }
+      waiting.store(true, std::memory_order_release);
+      while (!lock->is_finalized()) {
+      }
+      auto shared = make_rcq_insert_change(0xb2);
+      auto reserved = lock->try_atomic_change_lock(nullptr, &shared, ctx);
+      CHECK(reserved.has_value());
+      auto charged = lock->commit_change(std::move(shared), ctx);
+      CHECK(charged.has_value());
+      shared_charged.store(static_cast<int64_t>(*charged),
+                           std::memory_order_relaxed);
+      waiting.store(false, std::memory_order_release);
+      target.store(nullptr, std::memory_order_release);
+    }
+  });
+
+  // Each attempt hands over between two spinning threads, which is slow on a
+  // machine with every core busy, so the attempts are also bounded in time.
+  constexpr size_t kAttempts = 200'000;
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  auto ctx = make_context();
+  std::string overtaken;
+  for (size_t i = 0; i < kAttempts && overtaken.empty() &&
+                     std::chrono::steady_clock::now() < deadline;
+       ++i) {
+    ItemLock lock(kSnapshotCost);
+    auto deletion = make_deletion_change();
+    CHECK(lock.try_atomic_change_lock(nullptr, &deletion, ctx).has_value());
+    auto inserted = make_rcq_insert_change(0xa1);
+    CHECK(inserted.narrow(deletion).has_value());
+    CHECK(inserted.is_exclusive());
+    CHECK(!inserted.is_permanent_exclusive());
+    auto reserved = lock.try_atomic_change_lock(&deletion, &inserted, ctx);
+    CHECK(reserved.has_value());
+
+    target.store(&lock, std::memory_order_release);
+    while (!waiting.load(std::memory_order_acquire)) {
+    }
+    auto charged = lock.commit_change(inserted, ctx);
+    CHECK(charged.has_value());
+    while (target.load(std::memory_order_acquire) != nullptr) {
+    }
+
+    const auto exclusive_charged = static_cast<int64_t>(*charged);
+    const auto other_charged = shared_charged.load(std::memory_order_relaxed);
+    if (exclusive_charged != kExclusiveCharge ||
+        other_charged != kSharedCharge) {
+      overtaken = std::format(
+          "attempt {}: the exclusive commit returned {} (expected {}) against "
+          "a reservation of {}; the other commit returned {} (expected {})",
+          i, exclusive_charged, static_cast<int64_t>(kExclusiveCharge),
+          static_cast<int64_t>(*reserved), other_charged,
+          static_cast<int64_t>(kSharedCharge));
+    }
+  }
+  stop.store(true, std::memory_order_release);
+  other.join();
+
+  EXPECT_TRUE(overtaken.empty()) << overtaken;
+}
+
+// The order that ExclusiveCommitIsFirstOnTheTypedLock races for, checked on
+// one thread: an exclusive commit publishes kFinalized, which lets other
+// transactions onto the typed lock, only after it has committed there.
+//
+// Each round fails one more allocation of the commit and requires the lock to
+// be unpublished afterwards. The queue lock allocates to store the inserted
+// entry, so a commit that publishes first fails here in every run.
+TEST(ItemLockTest, ExclusiveCommitAllocationFailureLeavesLockUnpublished)
+{
+#if HOGD_SANITIZER_OWNS_OPERATOR_NEW
+  GTEST_SKIP() << "faulting an allocation means replacing the global operator "
+                  "new, which the sanitizer runtime already defines";
+#else
+  static constexpr StorageCostModel kCostModel =
+      StorageCostModel(12000, 10, 8, 7, 1234);
+  constexpr int128_t kSnapshotCost = 12400;
+  constexpr int128_t kExclusiveCharge = 12008 - 12400;
+
+  static const ItemKey key = make_item_key(make_address(4987), 0);
+  const LockContext ctx(test_dao(), 0, key, &kCostModel);
+
+  int faulted = 0;
+  for (int nth = 0;; nth++) {
+    ItemLock lock(kSnapshotCost);
+    auto deletion = make_deletion_change();
+    ASSERT_TRUE(
+        lock.try_atomic_change_lock(nullptr, &deletion, ctx).has_value());
+    auto inserted = make_rcq_insert_change(0xa1);
+    ASSERT_TRUE(inserted.narrow(deletion).has_value());
+    ASSERT_TRUE(inserted.is_exclusive());
+    ASSERT_FALSE(inserted.is_permanent_exclusive());
+    ASSERT_TRUE(
+        lock.try_atomic_change_lock(&deletion, &inserted, ctx).has_value());
+
+    HogDbStatus<int128_t> charged = HogDbError{HogDbCode::kInternal};
+    {
+      test::ScopedAllocationFailure fail_nth_allocation(nth);
+      charged = lock.commit_change(std::move(inserted), ctx);
+    }
+    if (charged.has_value()) {
+      // The commit made fewer than nth+1 allocations: each has now failed
+      // once.
+      EXPECT_TRUE(lock.is_finalized());
+      EXPECT_EQ(charged.value(), kExclusiveCharge);
+      break;
+    }
+    faulted++;
+    EXPECT_TRUE(charged.error() == HogDbError{HogDbCode::kInternal})
+        << "allocation " << nth << ": " << charged.error();
+    ASSERT_FALSE(lock.is_finalized()) << "the commit failed at allocation "
+                                      << nth << " and left the lock published";
+  }
+  EXPECT_GT(faulted, 0);
 #endif
 }
 

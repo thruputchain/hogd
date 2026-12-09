@@ -12,16 +12,20 @@
 #include <format>
 #include <future>
 #include <memory>
+#include <numeric>
 #include <optional>
 #include <rocksdb/version.h>
 #include <span>
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <tuple>
 #include <utility>
 #include <vector>
 
+#include <rocksdb/cache.h>
 #include <rocksdb/compression_type.h>
+#include <rocksdb/filter_policy.h>
 // NOLINTNEXTLINE(misc-header-include-cycle)
 #include <rocksdb/db.h>
 #include <rocksdb/env.h>
@@ -30,6 +34,7 @@
 #include <rocksdb/slice.h>
 #include <rocksdb/sst_file_writer.h>
 #include <rocksdb/status.h>
+#include <rocksdb/table.h>
 #include <rocksdb/write_batch.h>
 
 #include <chrono>
@@ -65,6 +70,32 @@
 namespace hogd {
 
 namespace {
+
+rocksdb::Options
+indexer_options(rocksdb::CompressionType compression_algorithm)
+{
+  rocksdb::Options options;
+  options.compression = compression_algorithm;
+
+  // Duplicate transaction checks usually miss, so keep whole-key filters
+  // at every level. Index and filter blocks stay resident with each open
+  // table rather than in the block cache: on a large database they would not
+  // fit, and an evicted filter turns every miss back into disk reads. The
+  // shared cache holds data blocks only.
+  rocksdb::BlockBasedTableOptions table_options;
+  table_options.filter_policy.reset(rocksdb::NewBloomFilterPolicy(10));
+  table_options.whole_key_filtering = true;
+  table_options.block_cache = rocksdb::NewLRUCache(256_MiB);
+  table_options.cache_index_and_filter_blocks = false;
+  options.table_factory.reset(
+      rocksdb::NewBlockBasedTableFactory(table_options));
+
+  // One large block is a single huge WriteBatch; create and reopen share these.
+  options.write_buffer_size = 256_MiB;
+  options.max_write_buffer_number = 6;
+  options.target_file_size_base = 256_MiB;
+  return options;
+}
 
 // What ingest checks about a pulled block before applying it. The event
 // server established both consensus roots over the block's bodies when it
@@ -509,17 +540,8 @@ IndexDB::make_new(const std::filesystem::path &path,
     return IndexerError(IndexerErrorCode::kInternal);
   }
 
-  rocksdb::Options options;
+  auto options = indexer_options(compression_algorithm);
   options.create_if_missing = true;
-  options.compression = compression_algorithm;
-
-  // Performance optimizations for bulk loading
-  // Increase write buffer size for better SST file writing performance
-  options.write_buffer_size = 256_MiB; // 256 MB (default is 64 MB)
-  // Increase target file size for larger SST files (better for bulk loading)
-  options.target_file_size_base = 256_MiB; // 256 MB (default is 64 MB)
-  // Allow more write buffers in memory
-  options.max_write_buffer_number = 6; // default is 2
 
   rocksdb::DB *db_ptr = nullptr;
 
@@ -572,9 +594,8 @@ IndexDB::open(const std::filesystem::path &path,
     return IndexerError(IndexerErrorCode::kUnsupportedCompressionAlgorithm);
   }
 
-  rocksdb::Options options;
+  auto options = indexer_options(compression_algorithm);
   options.create_if_missing = false; // Don't create if it doesn't exist
-  options.compression = compression_algorithm;
 
   // List existing column families
   std::vector<std::string> column_family_names;
@@ -1391,42 +1412,98 @@ IndexDB::apply_validated_committed_block(const IndexerOutboxOrigin &origin,
 
     const auto &events = block.payload.event_logs;
     const auto &bodies = block.payload.tx_bodies;
+    // Keep small batches in input order. On large blocks, increasing keys
+    // let RocksDB's skiplist reuse its previous insertion position.
+    constexpr size_t kMinOrderedTransactions = 128;
+    const bool order_puts = events.size() >= kMinOrderedTransactions;
     rocksdb::WriteBatch batch;
     std::string key;
-    for (size_t i = 0; i < events.size(); ++i) {
-      const TxEventLog &event_log = events[i];
-      const ProposedTransaction &body = bodies[i];
-      IndexerKeyFormat::make_tx_key(key, event_log.tx_hash);
+    struct ContractRow {
+      const ContractAddress *address;
+      const TransactionHash *hash;
+      IndexerKeyFormat::RecordKind kind;
+      uint32_t sequence;
+    };
+    const auto put_contract = [&](const ContractRow &row) {
+      IndexerKeyFormat::make_contract_key(key, *row.address, row.kind, height,
+                                          *row.hash, row.sequence);
+      batch.Put(contract_cf_handle_, key, rocksdb::Slice());
+    };
+    const auto visit_contract_rows = [&](size_t i, const auto &visit) {
+      const auto &event_log = events[i];
+      uint32_t sequence = 0;
+      for (const auto &event : event_log.events) {
+        visit(ContractRow{.address = &event.contract_address,
+                          .hash = &event_log.tx_hash,
+                          .kind = IndexerKeyFormat::kEvent,
+                          .sequence = sequence++});
+      }
+      visit(ContractRow{.address =
+                            &bodies[i].signed_tx.tx.invocation.invoked_address,
+                        .hash = &event_log.tx_hash,
+                        .kind = IndexerKeyFormat::kRootTx,
+                        .sequence = 0});
+    };
+    // Committed tx hashes are unique: hog-db's replay cache consumes each
+    // uniquifier, and the block identity check above catches replayed heights.
+    if (!order_puts) {
+      for (size_t i = 0; i < events.size(); ++i) {
+        IndexerKeyFormat::make_tx_key(key, events[i].tx_hash);
+        batch.Put(tx_cf_handle_, key,
+                  make_tx_value(height, bodies[i], events[i]));
+        visit_contract_rows(i, put_contract);
+      }
+    }
 
-      std::string existing;
-      const rocksdb::Status existing_status =
-          db_->Get(rocksdb::ReadOptions(), tx_cf_handle_, key, &existing);
-      if (!existing_status.IsNotFound()) {
-        if (!existing_status.ok()) {
-          error("failed to check existing transaction row: {}",
-                existing_status.ToString());
+    std::vector<size_t> ordered_txs(events.size());
+    std::ranges::iota(ordered_txs, size_t{0});
+    const auto tx_hash = [&](size_t i) -> const TransactionHash & {
+      return events[i].tx_hash;
+    };
+    std::ranges::sort(ordered_txs, {}, tx_hash);
+    if (std::ranges::adjacent_find(ordered_txs, {}, tx_hash) !=
+        ordered_txs.end()) {
+      return apply_failure(
+          IndexerBlockApplyOutcome::IndexerBlockContentConflict,
+          "committed block repeats a transaction hash");
+    }
+
+    if (order_puts) {
+      // These rows use distinct keys. Only their order inside the same
+      // atomic batch changes; per-transaction event sequence is preserved.
+      std::vector<ContractRow> contract_rows;
+      size_t row_count = events.size(); // One root record per transaction.
+      if (row_count > contract_rows.max_size()) {
+        return apply_failure(
+            IndexerBlockApplyOutcome::IndexerBlockInternalFailure,
+            "committed block has too many index rows");
+      }
+      for (const auto &event_log : events) {
+        if (event_log.events.size() > contract_rows.max_size() - row_count) {
           return apply_failure(
               IndexerBlockApplyOutcome::IndexerBlockInternalFailure,
-              "failed to inspect transaction index");
+              "committed block has too many index rows");
         }
-        return apply_failure(
-            IndexerBlockApplyOutcome::IndexerBlockContentConflict,
-            "committed transaction hash already exists at another height");
+        row_count += event_log.events.size();
       }
-
-      batch.Put(tx_cf_handle_, key, make_tx_value(height, body, event_log));
-      uint32_t sequence_number = 0;
-      for (const TxEmittedEvent &emitted_event : event_log.events) {
-        IndexerKeyFormat::make_contract_key(key, emitted_event.contract_address,
-                                            IndexerKeyFormat::kEvent, height,
-                                            event_log.tx_hash,
-                                            sequence_number++);
-        batch.Put(contract_cf_handle_, key, rocksdb::Slice());
+      contract_rows.reserve(row_count);
+      for (size_t i : ordered_txs) {
+        const auto &event_log = events[i];
+        IndexerKeyFormat::make_tx_key(key, event_log.tx_hash);
+        batch.Put(tx_cf_handle_, key,
+                  make_tx_value(height, bodies[i], event_log));
+        visit_contract_rows(i, [&](ContractRow row) {
+          contract_rows.push_back(row);
+        });
       }
-      IndexerKeyFormat::make_contract_key(
-          key, body.signed_tx.tx.invocation.invoked_address,
-          IndexerKeyFormat::kRootTx, height, event_log.tx_hash, 0);
-      batch.Put(contract_cf_handle_, key, rocksdb::Slice());
+      // Address, kind, constant height, hash, and big-endian sequence are
+      // precisely the bytewise components of make_contract_key.
+      std::ranges::sort(contract_rows, {}, [](const ContractRow &row) {
+        return std::tie(*row.address, row.kind, *row.hash, row.sequence);
+      });
+      for (const auto &row : contract_rows) {
+        put_contract(row);
+      }
     }
 
     // The query projection is committed with rows and progress. It copies
@@ -1440,21 +1517,11 @@ IndexDB::apply_validated_committed_block(const IndexerOutboxOrigin &origin,
               rocksdb::Slice(reinterpret_cast<const char *>(
                                  record_bytes.data()),
                              record_bytes.size()));
-    std::vector<TransactionHash> hashes;
-    hashes.reserve(events.size());
-    for (const auto &event : events) {
-      hashes.push_back(event.tx_hash);
-    }
-    std::ranges::sort(hashes);
-    if (std::ranges::adjacent_find(hashes) != hashes.end()) {
-      return apply_failure(
-          IndexerBlockApplyOutcome::IndexerBlockContentConflict,
-          "committed block repeats a transaction hash");
-    }
-    for (size_t i = 0; i < hashes.size(); ++i) {
+    for (size_t i = 0; i < ordered_txs.size(); ++i) {
       const uint64_t ordinal = std::byteswap(static_cast<uint64_t>(i));
       batch.Put(db_->DefaultColumnFamily(),
-                IndexerKeyFormat::make_block_ref_key(height, hashes[i]),
+                IndexerKeyFormat::make_block_ref_key(height,
+                                                     tx_hash(ordered_txs[i])),
                 rocksdb::Slice(reinterpret_cast<const char *>(&ordinal),
                                sizeof(ordinal)));
     }
@@ -2055,15 +2122,6 @@ valid_event_position(const IndexDB::TxRecord &record, const Position &position,
          valid_event(record.events.events[position.seq]);
 }
 
-bool
-valid_root_position(const IndexDB::TxRecord &record, const Position &position,
-                    const ContractAddress &address)
-{
-  return position.seq == 0 && record.height == position.block &&
-         valid_tx_record(record, position.tx, true) &&
-         record.tx.signed_tx.tx.invocation.invoked_address == address;
-}
-
 // Resolves a query's anchor to the block height a scan starts from, or
 // nullopt when the anchor/order combination selects nothing and the
 // caller returns an empty page.  A height below the retained range
@@ -2616,10 +2674,6 @@ IndexDB::get_transactions_by_address(AddressTransactionQuery const &query) const
     if (!*exists) {
       return IndexerError(IndexerErrorCode::kInvalidCursor);
     }
-    auto record = get_tx_record(cursor_pos.tx);
-    if (!record || !valid_root_position(*record, cursor_pos, query.address)) {
-      return IndexerError(IndexerErrorCode::kInternal);
-    }
   }
 
   ContractIter iter(db_.get(), contract_cf_handle_, query.address, order,
@@ -2632,14 +2686,8 @@ IndexDB::get_transactions_by_address(AddressTransactionQuery const &query) const
   Position last_emitted{};
   bool any_emitted = false;
   while (page.refs.size() < limit && iter.has_current()) {
+    // Refs come from the ROOT_TX key; tx_index rows are never read here.
     Position const pos = iter.current();
-    auto record = get_tx_record(pos.tx);
-    if (!record || !valid_root_position(*record, pos, query.address)) {
-      error("get_transactions_by_address: inconsistent root projection for {} "
-            "at block {}",
-            HexArray(pos.tx).str(), static_cast<int64_t>(pos.block));
-      return IndexerError(IndexerErrorCode::kInternal);
-    }
     TransactionRef ref;
     ref.tx_hash = pos.tx;
     ref.height = pos.block;

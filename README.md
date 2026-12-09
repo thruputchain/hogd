@@ -1,6 +1,14 @@
-Build Status : ![build status](https://github.com/thruputchain/hogd/actions/workflows/cpp.yml/badge.svg)
+Build Status : ![build status](https://github.com/thruputchain/hogd/actions/workflows/cpp-namespace-optimized.yml/badge.svg)
 
-# Installation Instructions
+# hogd
+
+Thruput's core execution engine and node runtime.
+
+[Website](https://www.thruput.network/) ·
+[Developer docs](https://www.thruput.network/docs/) ·
+[Community discussions](https://github.com/thruputchain/thruput-docs/discussions) ·
+[Discord: #thruput](https://discord.com/channels/897514728459468821/1564948118162898954)
+([join server](https://discord.gg/stellardev))
 
 ## macOS Quick Start
 
@@ -67,8 +75,8 @@ See `docker/README.md` for detailed usage, including tidy checks and image build
     cargo install --force cbindgen
     ~~~~
 
-1. Fetch rust crate dependencies. They all come from crates.io, so this needs
-   no registry credentials.
+1. Fetch rust crate dependencies and install the pinned contract tools. They
+   all come from crates.io, so this needs no registry credentials.
     ~~~~ .sh
     ./scripts/fetch.sh
     ~~~~
@@ -95,6 +103,8 @@ See `docker/README.md` for detailed usage, including tidy checks and image build
     * clippy (for rust)
     * flake8 (for python)
     * shfmt
+    * thruput-xdr-fmt (for the protocol's `.x` files; `cargo install --locked
+      thruput-xdr-codegen`, which needs Rust 1.96 or later)
 
 ## Building `hog-devnode` for contract development
 

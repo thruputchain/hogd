@@ -4,6 +4,7 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <chrono>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -16,6 +17,9 @@
 #include <utility>
 #include <vector>
 
+#include <x23/threadpool.h>
+
+#include "hogd/base/coropoll.h"
 #include "hogd/base/types.h"
 #include "hogd/base/worker_pool.h"
 #include "hogd/container/concurrent_map.h"
@@ -383,9 +387,9 @@ template<typename T> struct CountingBucketAllocator {
   }
 };
 
-template<typename V>
+template<typename V, ValueDisposal Disposal = ValueDisposal::kDestroy>
 using counting_map_t =
-    ConcurrentMap<int, V, IntHasher,
+    ConcurrentMap<int, V, IntHasher, Disposal,
                   CountingBucketAllocator<std::atomic<typename ConcurrentMap<
                       int, V, IntHasher>::value_bucket_t *>>>;
 
@@ -466,8 +470,8 @@ TEST(ConcurrentMap, RecycledBucketArrayIsEmptyAfterSlowClear)
   BucketArrayCounts counts;
 
   {
-    // Destroyed without clear(): the destructor's slow path must both destroy
-    // every value and leave the array in a recyclable (all-null) state.
+    // Destroyed without clear(): the deferred clear on the pool must both
+    // destroy every value and leave the array in a recyclable (all-null) state.
     map_t map(kBuckets);
     for (int i = 0; i < kNumEntries; i++) {
       ASSERT_NE(map.insert_or_get(i, i), nullptr);
@@ -520,6 +524,51 @@ TEST(ConcurrentMap, RecyclingPastThePoolBound)
   EXPECT_EQ(counts.frees_since(), 2 * kExcess);
 }
 
+namespace {
+// Set after the map destructor returns; values wait on it, so an inline clear
+// is reported as a failure instead of hanging.
+std::atomic<bool> map_destructor_returned{false};
+std::atomic<int> values_destroyed_after_return{0};
+struct WaitsForMapDestructor {
+  int v;
+  explicit WaitsForMapDestructor(int i) : v(i) {}
+  ~WaitsForMapDestructor()
+  {
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!map_destructor_returned.load(std::memory_order_acquire) &&
+           std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::yield();
+    }
+    if (map_destructor_returned.load(std::memory_order_acquire)) {
+      values_destroyed_after_return.fetch_add(1, std::memory_order_relaxed);
+    }
+  }
+};
+} // namespace
+
+// A pool worker dropping an uncleared map must not clear its bucket array
+// inline: that walk is what made e.g. closing a viewing snapshot cost ~16ms.
+TEST(ConcurrentMap, WorkerDroppingUnclearedMapDefersTheClear)
+{
+  using map_t = ConcurrentMap<int, WaitsForMapDestructor, IntHasher>;
+  ASSERT_EQ(x23::ThreadPool::get_thread_pool(), nullptr);
+  map_destructor_returned.store(false, std::memory_order_relaxed);
+  values_destroyed_after_return.store(0, std::memory_order_relaxed);
+  default_threadpool().spawn([] {
+    {
+      map_t map(16);
+      ASSERT_NE(map.insert_or_get(1, 1), nullptr);
+    }
+    map_destructor_returned.store(true, std::memory_order_release);
+  });
+  // The first drain finishes the job above, whose map destructor queues the
+  // clear; the second drain finishes that clear.
+  map_t::wait_for_background_recycling();
+  map_t::wait_for_background_recycling();
+  EXPECT_EQ(values_destroyed_after_return.load(std::memory_order_relaxed), 1);
+}
+
 // Fills more than one 64MB allocator region, recycles the storage, and fills
 // it again: reset_all_regions() must hand the retained regions out again in
 // order and every old value must be destroyed exactly once.
@@ -568,6 +617,219 @@ TEST(ConcurrentMap, BucketArrayPoolOutlivesStaticOwners)
   ASSERT_EQ(owner, nullptr);
   owner = std::make_unique<map_t>(16);
   ASSERT_NE(owner->insert_or_get(1, 1), nullptr);
+}
+
+namespace {
+
+// Counts destructor runs of values held by kSkipDestructors maps, which must
+// stay zero. (A value that loses an insert race is never published and is
+// still destroyed; these tests insert each key once.)
+std::atomic<int> skipped_destroy_count{0};
+
+// Distinct tags give each test its own storage pool.
+template<int Tag> struct SkippedValue {
+  int v;
+  explicit SkippedValue(int i) : v(i) {}
+  ~SkippedValue()
+  {
+    skipped_destroy_count.fetch_add(1, std::memory_order_relaxed);
+  }
+};
+
+template<int Tag>
+using skip_map_t =
+    counting_map_t<SkippedValue<Tag>, ValueDisposal::kSkipDestructors>;
+
+} // namespace
+
+TEST(ConcurrentMap, SkipDestructorsNeverDestroysValues)
+{
+  using map_t = skip_map_t<0>;
+  constexpr size_t kBuckets = 64;
+  constexpr int kNumEntries = 200; // more entries than buckets: chains
+
+  skipped_destroy_count.store(0, std::memory_order_relaxed);
+  // Dropped after destructive iteration, after clear(), and uncleared.
+  for (int mode = 0; mode < 3; mode++) {
+    map_t map(kBuckets);
+    for (int i = 0; i < kNumEntries; i++) {
+      ASSERT_NE(map.insert_or_get(i, i), nullptr);
+    }
+    if (mode == 0) {
+      std::atomic<int> visited{0};
+      map.for_each_parallel_destructive(
+          [&](std::pair<const int &, SkippedValue<0> &> kv) {
+            EXPECT_EQ(kv.first, kv.second.v);
+            visited.fetch_add(1, std::memory_order_relaxed);
+          });
+      EXPECT_EQ(visited.load(), kNumEntries);
+    }
+    else if (mode == 1) {
+      map.clear();
+    }
+  }
+  EXPECT_EQ(skipped_destroy_count.load(std::memory_order_relaxed), 0);
+}
+
+// The head array is zeroed rather than walked, so a map that reuses it must
+// find no trace of the previous map's entries, however that map was disposed
+// of.
+TEST(ConcurrentMap, SkipDestructorsRecyclesAnEmptyBucketArray)
+{
+  using map_t = skip_map_t<1>;
+  constexpr size_t kBuckets = 64;
+  constexpr int kNumEntries = 200;
+
+  skipped_destroy_count.store(0, std::memory_order_relaxed);
+  BucketArrayCounts counts;
+  for (int round = 0; round < 6; round++) {
+    BucketArrayCounts before_map;
+    map_t map(kBuckets);
+    // Every round after the first reuses the array the last one released.
+    if (round > 0) {
+      EXPECT_EQ(before_map.allocs_since(), 0U) << round;
+    }
+    for (int i = 0; i < kNumEntries; i++) {
+      EXPECT_EQ(map.get(i), nullptr) << round;
+    }
+    const int base = 1000 * round;
+    for (int i = 0; i < kNumEntries; i++) {
+      auto *value = map.insert_or_get(i, base + i);
+      ASSERT_NE(value, nullptr);
+      EXPECT_EQ(value->v, base + i);
+    }
+    switch (round % 3) {
+    case 0:
+    {
+      std::atomic<int> visited{0};
+      map.for_each_parallel_destructive(
+          [&](std::pair<const int &, SkippedValue<1> &> kv) {
+            EXPECT_EQ(kv.second.v, base + kv.first);
+            visited.fetch_add(1, std::memory_order_relaxed);
+          });
+      EXPECT_EQ(visited.load(), kNumEntries);
+      break;
+    }
+    case 1:
+      map.clear();
+      break;
+    default:
+      break;
+    }
+  }
+  EXPECT_EQ(counts.frees_since(), 0U);
+  EXPECT_EQ(skipped_destroy_count.load(std::memory_order_relaxed), 0);
+}
+
+TEST(ConcurrentMap, SkipDestructorsRecyclesAfterAThrowingIteration)
+{
+  using map_t = skip_map_t<2>;
+  constexpr size_t kBuckets = 16;
+  constexpr int kNumEntries = 50;
+  constexpr int kThrowAfter = 2;
+
+  skipped_destroy_count.store(0, std::memory_order_relaxed);
+  {
+    map_t map(kBuckets);
+    for (int i = 0; i < kNumEntries; i++) {
+      ASSERT_NE(map.insert_or_get(i, i), nullptr);
+    }
+    std::atomic<int> callback_count{0};
+    EXPECT_THROW(map.for_each_parallel_destructive(
+                     [&](std::pair<const int &, SkippedValue<2> &>) {
+                       if (callback_count.fetch_add(
+                               1, std::memory_order_relaxed) >= kThrowAfter) {
+                         throw std::runtime_error(
+                             "simulated exception in destructive callback");
+                       }
+                     }),
+                 std::runtime_error);
+  }
+  {
+    BucketArrayCounts before_map;
+    map_t map(kBuckets);
+    EXPECT_EQ(before_map.allocs_since(), 0U); // reused
+    for (int i = 0; i < kNumEntries; i++) {
+      EXPECT_EQ(map.get(i), nullptr);
+    }
+  }
+  EXPECT_EQ(skipped_destroy_count.load(std::memory_order_relaxed), 0);
+}
+
+// A pool worker dropping the map hands the zeroing to another worker, like
+// the walk of a kDestroy map; the array must still come back empty.
+TEST(ConcurrentMap, WorkerDroppingSkipDestructorsMapZeroesInBackground)
+{
+  using map_t = skip_map_t<3>;
+  constexpr size_t kBuckets = 16;
+  constexpr int kNumEntries = 50;
+
+  ASSERT_EQ(x23::ThreadPool::get_thread_pool(), nullptr);
+  skipped_destroy_count.store(0, std::memory_order_relaxed);
+  default_threadpool().spawn([] {
+    map_t map(kBuckets);
+    for (int i = 0; i < kNumEntries; i++) {
+      ASSERT_NE(map.insert_or_get(i, i), nullptr);
+    }
+  });
+  // The first drain finishes the job above, whose map destructor queues the
+  // zeroing; the second drain finishes that.
+  map_t::wait_for_background_recycling();
+  map_t::wait_for_background_recycling();
+
+  BucketArrayCounts before_map;
+  map_t map(kBuckets);
+  EXPECT_EQ(before_map.allocs_since(), 0U); // reused
+  for (int i = 0; i < kNumEntries; i++) {
+    EXPECT_EQ(map.get(i), nullptr);
+  }
+  EXPECT_EQ(skipped_destroy_count.load(std::memory_order_relaxed), 0);
+}
+
+// Values are constructed over memory that held the previous map's values,
+// across more than one 64MB allocator region, with no destructor in between.
+TEST(ConcurrentMap, SkipDestructorsReusesMultipleAllocatorRegions)
+{
+  using map_t = skip_map_t<4>;
+  constexpr size_t kBuckets = 1 << 16;
+  constexpr int kNumEntries = 600'000;
+  static_assert(static_cast<size_t>(kNumEntries) *
+                    sizeof(map_t::value_bucket_t) >
+                map_t::value_allocator_t::kMmapLength);
+
+  skipped_destroy_count.store(0, std::memory_order_relaxed);
+  for (int round = 0; round < 3; round++) {
+    {
+      BucketArrayCounts before_map;
+      map_t map(kBuckets);
+      // One bucket array for all rounds: each round reuses the last one's.
+      if (round > 0) {
+        EXPECT_EQ(before_map.allocs_since(), 0U) << round;
+      }
+      const int base = round * kNumEntries;
+      WorkerPool::get_default_pool().for_each_parallel(
+          std::ranges::iota_view{0, kNumEntries},
+          [&map, base](int i) {
+            ASSERT_NE(map.insert_or_get(i, base + i), nullptr);
+          },
+          4096);
+      for (int i = 0; i < kNumEntries; i += 997) {
+        auto *value = map.get(i);
+        ASSERT_NE(value, nullptr);
+        EXPECT_EQ(value->v, base + i);
+      }
+      std::atomic<int> visited{0};
+      map.for_each_parallel_destructive_among_workers(
+          [&](std::pair<const int &, SkippedValue<4> &> kv) {
+            if (kv.second.v != base + kv.first) {
+              ADD_FAILURE() << "stale value for key " << kv.first;
+            }
+            visited.fetch_add(1, std::memory_order_relaxed);
+          });
+      EXPECT_EQ(visited.load(), kNumEntries);
+    }
+  }
+  EXPECT_EQ(skipped_destroy_count.load(std::memory_order_relaxed), 0);
 }
 
 } // namespace hogd

@@ -2,7 +2,6 @@
 
 #pragma once
 
-#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -17,11 +16,6 @@ namespace hogd::cursor {
 // Bumped any time `EventCursorPayload`'s wire shape changes.
 // Cursors with a different schema version are rejected.
 inline constexpr std::uint32_t kCursorVersion = 3;
-
-// Hard cap on accepted cursor bytes.  The encoded form is well
-// below this; the cap is a defensive guard against arbitrarily
-// large client input.
-inline constexpr std::size_t kMaxCursorBytes = 256;
 
 // Hash the event predicate after sorting/deduplicating OR sets and filters.
 // Topic positions and filter grouping retain their meaning.

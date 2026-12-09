@@ -11,6 +11,7 @@
 #include <cstring>
 #include <format>
 #include <future>
+#include <latch>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -33,9 +34,11 @@
 #include "hogd/base/worker_pool.h"
 #include "hogd/crypto/crypto.h"
 #include "hogd/init.h"
+#include "hogd/metrics/metrics.h"
 #include "hogd/ramdb/constants.h"
 #include "hogd/ramdb/db.h"
 #include "hogd/ramdb/db_status.h"
+#include "hogd/ramdb/disk_reader.h"
 #include "hogd/ramdb/disk_writer.h"
 #include "hogd/ramdb/item_allocator.h"
 #include "hogd/ramdb/loglet.h"
@@ -157,7 +160,8 @@ protected:
 
   DBStatus<void>
   open_db(uint64_t target_lsn = std::numeric_limits<uint64_t>::max(),
-          size_t log_file_size_threshold = kDiskLogFileThreshold);
+          size_t log_file_size_threshold = kDiskLogFileThreshold,
+          SyncStatsMode sync_stats = SyncStatsMode::kDisabled);
   void insert_n(size_t count);
   DBError insert_until_failure();
   void remove_every_n(int n);
@@ -173,14 +177,15 @@ protected:
 };
 
 DBStatus<void>
-DatabaseTest::open_db(uint64_t target_lsn, size_t log_file_size_threshold)
+DatabaseTest::open_db(uint64_t target_lsn, size_t log_file_size_threshold,
+                      SyncStatsMode sync_stats)
 {
   size_t heap_size =
       Database::estimate_heap_size(kInsertions * 2, kKeySize, kValueSize);
   DBStatus<std::unique_ptr<Database>> ret =
       target_lsn == std::numeric_limits<uint64_t>::max()
           ? Database::open(dir_.get_path(), heap_size, kBucketOrder,
-                           log_file_size_threshold)
+                           log_file_size_threshold, sync_stats)
           : Database::open_lsn(dir_.get_path(), target_lsn, heap_size,
                                kBucketOrder, log_file_size_threshold);
   if (!ret)
@@ -367,6 +372,90 @@ TEST_F(DatabaseTest, InsertionsAndRemovals)
   check_integrity();
 }
 
+// A small batch stays in the heads until sync() drains and writes it.
+TEST_F(DatabaseTest, SyncStats)
+{
+  db_.reset();
+  ASSERT_TRUE(open_db(std::numeric_limits<uint64_t>::max(),
+                      kDiskLogFileThreshold, SyncStatsMode::kEnabled));
+  EXPECT_FALSE(db_->last_sync_stats().has_value());
+
+  size_t out = db_->disk_bytes_written();
+  insert_n(64);
+  DBStatus<uint64_t> lsn = db_->sync();
+  ASSERT_TRUE(lsn);
+  auto stats = db_->last_sync_stats();
+  if (!stats)
+    FAIL() << "missing WAL sync stats";
+  const SyncStats &st = *stats;
+  EXPECT_EQ(st.lsn, *lsn);
+  EXPECT_GT(st.dirty_heads, 0U);
+  EXPECT_LE(st.dirty_heads, 64U);
+  EXPECT_EQ(st.loglets_synced, st.dirty_heads);
+  EXPECT_GT(st.bytes_drained, 0U);
+  EXPECT_EQ(st.bytes_synced, st.bytes_drained);
+  EXPECT_EQ(st.bytes_early, 0U);
+  EXPECT_EQ(db_->disk_bytes_written() - out, st.bytes_synced);
+  // A fast phase may complete within one tick of the steady clock.
+  EXPECT_LE(st.inflight + st.crc + st.write + st.flush + st.fdatasync,
+            st.total);
+  EXPECT_LE(st.drain, st.total);
+}
+
+// Full loglets the writer wrote before sync() count as early; sync() writes
+// only the partial loglet left in the head.
+TEST(DiskWriterTest, SyncStatsEarlyLoglets)
+{
+  ErrnoStatus<Directory> dir = Directory::open_temporary();
+  ASSERT_TRUE(static_cast<bool>(dir));
+  std::unique_ptr<LogletAllocator> la =
+      LogletAllocator::create(16 * kLogletRegionSize, kCompactionThreads,
+                              [] {});
+  DiskWriter dw(*la, *dir, 0, [] {}); // one head
+  dw.init(0, "{}.log", std::numeric_limits<size_t>::max(),
+          SyncStatsMode::kEnabled);
+
+  // ~1,000 of these tombstones fill a loglet, so this queues two full
+  // loglets and leaves a partial one in the head.
+  std::vector<std::byte> key(2048);
+  for (int i = 0; i < 2'500; ++i) {
+    std::ranges::copy(byte_view(static_cast<uint64_t>(i)), key.begin());
+    ASSERT_TRUE(static_cast<bool>(dw.write_record(0).remove(key)));
+  }
+  for (int i = 0; i < 10'000 && dw.bytes_buffered() > 0; ++i)
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  ASSERT_EQ(dw.bytes_buffered(), 0U);
+  size_t early = dw.get_bytes_out();
+  ASSERT_GE(early, (2 * kLogletRegionSize) - (2 * (sizeof(ItemHeader) + 2048)));
+
+  DBStatus<uint64_t> lsn = dw.sync();
+  ASSERT_TRUE(lsn);
+  auto stats = dw.last_sync_stats();
+  if (!stats)
+    FAIL() << "missing WAL sync stats";
+  SyncStats st = *stats;
+  EXPECT_EQ(st.lsn, *lsn);
+  EXPECT_EQ(st.bytes_early, early);
+  EXPECT_EQ(st.dirty_heads, 1U);
+  EXPECT_EQ(st.loglets_synced, 1U);
+  EXPECT_GT(st.bytes_drained, 0U);
+  EXPECT_EQ(st.bytes_synced, st.bytes_drained);
+  EXPECT_EQ(st.bytes_early + st.bytes_synced, dw.get_bytes_out());
+  EXPECT_EQ(st.inflight.count(), 0);
+
+  // A sync with nothing written reports no bytes.
+  lsn = dw.sync();
+  ASSERT_TRUE(lsn);
+  stats = dw.last_sync_stats();
+  if (!stats)
+    FAIL() << "missing WAL sync stats for empty sync";
+  st = *stats;
+  EXPECT_EQ(st.lsn, *lsn);
+  EXPECT_EQ(st.dirty_heads, 0U);
+  EXPECT_EQ(st.bytes_early + st.bytes_synced, 0U);
+  EXPECT_EQ(st.loglets_synced, 0U);
+}
+
 TEST_F(DatabaseTest, SyncAndLoad)
 {
   // make changes to items.
@@ -378,6 +467,7 @@ TEST_F(DatabaseTest, SyncAndLoad)
   // sync to disk.
   DBStatus<uint64_t> lsn = db_->sync();
   EXPECT_TRUE(lsn);
+  EXPECT_FALSE(db_->last_sync_stats().has_value());
   if (lsn.has_value()) {
     EXPECT_EQ(*lsn, 1);
   }
@@ -405,6 +495,79 @@ TEST_F(DatabaseTest, SyncAndLoad)
   if (!ret) {
     EXPECT_EQ(ret.error(), DBCode::kCorruption);
   }
+}
+
+// Readers check every item while sync() writes. Counts get() calls that ran
+// inside sync(), so a run with no overlap fails.
+TEST_F(DatabaseTest, ReadsDuringSync)
+{
+  constexpr int kRounds = 4;
+  constexpr size_t kReaders = 4;
+  size_t overlapped = 0;
+
+  for (int round = 0; round < kRounds; ++round) {
+    // every put() returns before sync() starts.
+    insert_n(kInsertions / kRounds);
+
+    std::atomic<bool> syncing{false};
+    std::atomic<bool> done{false};
+    std::atomic<size_t> overlap{0};
+    std::atomic<size_t> errors{0};
+    std::latch ready(kReaders + 1);
+    {
+      std::vector<std::jthread> readers;
+      readers.reserve(kReaders);
+      for (size_t r = 0; r < kReaders; ++r) {
+        readers.emplace_back([&, r] {
+          ready.arrive_and_wait();
+          while (!done.load()) {
+            if (r == 0) {
+              // one reader walks the whole map.
+              size_t n = 0;
+              db_->get_each([&](std::span<const std::byte> key, int,
+                                std::span<const std::byte> val) {
+                auto it = oracle_.find(to_string(key));
+                if (it == oracle_.end() || it->second != to_string(val))
+                  errors.fetch_add(1);
+                ++n;
+              });
+              if (n != oracle_.size())
+                errors.fetch_add(1);
+              continue;
+            }
+            for (const auto &[key, value] : oracle_) {
+              bool before = syncing.load();
+              DBStatus<DBItem> got = db_->get(std::as_bytes(std::span(key)));
+              if (before && syncing.load())
+                overlap.fetch_add(1);
+              if (!got || to_string(got->value) != value)
+                errors.fetch_add(1);
+              if (done.load())
+                break;
+            }
+          }
+        });
+      }
+      ready.arrive_and_wait();
+      syncing.store(true);
+      DBStatus<uint64_t> lsn = db_->sync();
+      syncing.store(false);
+      done.store(true);
+      readers.clear(); // joins
+      ASSERT_TRUE(lsn);
+      EXPECT_EQ(*lsn, static_cast<uint64_t>(round + 1));
+    }
+    EXPECT_EQ(errors.load(), 0U) << "round " << round;
+    overlapped += overlap.load();
+  }
+
+  EXPECT_GT(overlapped, 0U) << "no get() ran inside sync()";
+  info("ReadsDuringSync: {} get() calls inside sync()", overlapped);
+
+  // the synced state recovers.
+  db_.reset();
+  ASSERT_TRUE(static_cast<bool>(open_db()));
+  check_integrity();
 }
 
 // A crash mid-append can leave zeros past the last commit. Recovery treats a
@@ -625,6 +788,32 @@ TEST_F(DatabaseTest, RestoreToLsnInsideSnapshotRange)
   ASSERT_TRUE(got_a);
   EXPECT_EQ(to_string(got_a->value), value_a);
   EXPECT_FALSE(static_cast<bool>(db_->get(std::as_bytes(std::span(key_b)))));
+}
+
+// The log writer's backlog is published as a gauge and drains to zero once
+// sync() returns.
+TEST_F(DatabaseTest, MetricsTrackLogQueuedBytes)
+{
+  Metrics::instance().clear();
+  db_->register_metrics();
+
+  auto value = [](std::string_view name) -> int64_t {
+    const std::string dump = Metrics::instance().dump_to_prometheus_string();
+    // Match the sample line, not the "# TYPE <name> ..." line above it.
+    const std::string line = "\n" + std::string(name) + " ";
+    const size_t pos = dump.find(line);
+    EXPECT_NE(pos, std::string::npos) << "missing metric " << name;
+    if (pos == std::string::npos)
+      return -1;
+    return static_cast<int64_t>(std::stoll(dump.substr(pos + line.size())));
+  };
+
+  insert_n(kInsertions);
+  ASSERT_TRUE(db_->sync());
+  db_->record_metrics();
+  // sync() returns once everything handed to the log writer is on disk.
+  EXPECT_EQ(value("db_ramdb_log_queued_bytes"), 0);
+  EXPECT_GT(value("db_ramdb_disk_writer_bytes_out"), 0);
 }
 
 TEST_F(DatabaseTest, Compact)
@@ -1588,6 +1777,32 @@ TEST_F(DatabaseTest, RecoveryRejectsSnapshotCommitLsnWrap)
   DBStatus<uint64_t> checked = Database::check(dir_.get_path(), heap_size);
   ASSERT_FALSE(static_cast<bool>(checked));
   EXPECT_EQ(checked.error(), DBCode::kCorruption);
+}
+
+// Expansion is checked once per bucket_count() records, so the final check
+// after the last commit must still size the map (#5002). With a leading 3-key
+// commit, the last amortized check here falls at 513 keys.
+TEST_F(DatabaseTest, RecoveryExpandsMapAfterLastCommit)
+{
+  constexpr size_t kKeys = 1024;
+  for (size_t i = 0; i < kKeys; ++i) {
+    const std::string key = std::format("key-{:04}", i);
+    ASSERT_TRUE(db_->put(std::as_bytes(std::span(key)), 0,
+                         std::as_bytes(std::span(key))));
+    if (i >= 2) {
+      ASSERT_TRUE(static_cast<bool>(db_->sync()));
+    }
+  }
+  db_.reset();
+
+  ErrnoStatus<Directory> scratch = Directory::open_temporary();
+  ASSERT_TRUE(static_cast<bool>(scratch));
+  MapStack s(*scratch, 16 * kLogletRegionSize, /*mutex_order=*/0,
+             /*bucket_order=*/0);
+  DiskReader reader(*s.la, s.map);
+  ASSERT_TRUE(static_cast<bool>(reader.load(dir_)));
+  EXPECT_EQ(s.map.size(), kKeys);
+  EXPECT_EQ(s.map.bucket_count(), kKeys);
 }
 
 // A canonical "0-0.snap" wraps its cursor to zero, so recovery must reject it

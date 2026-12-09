@@ -1,5 +1,8 @@
 #include "hogd/hog_auth/auth_server.h"
 
+#include <algorithm>
+#include <array>
+#include <exception>
 #include <memory>
 #include <optional>
 #include <span>
@@ -21,9 +24,11 @@
 #include "hogd/base/log.h"
 #include "hogd/base/types.h"
 #include "hogd/crypto/crypto.h"
+#include "hogd/hog_auth/dbauth_client.h"
 #include "hogd/hog_auth/status.h"
 #include "hogd/metrics/health.h"
 #include "integration.hh"
+#include "rpc_types.hh"
 #include "transaction.hh"
 #include "types.hh"
 #include "x23/async.h"
@@ -32,8 +37,36 @@
 
 namespace hogd {
 
-x23::Async<AuthStatus<AuthCacheEntry>>
-AuthServer::lookup_auth_data(BlockHeight height, ContractAddress address)
+AuthCacheEntry
+AuthServer::cached_entry_at(BlockHeight height, const ContractAddress &address)
+{
+  AuthCacheEntry auth_data = auth_data_cache_.get(address);
+  // Updates replace an account's cache entry before [current_height_futex_]
+  // advances. An entry no newer than the requested height is therefore still
+  // valid even when the auth server has since processed newer blocks.
+  if (auth_data != nullptr && auth_data->first <= height) {
+    return auth_data;
+  }
+  return nullptr;
+}
+
+AuthCacheEntry
+AuthServer::try_cached_auth_data(BlockHeight height,
+                                 const ContractAddress &address)
+{
+  CHECK_NE(height, kUninitializedHeight);
+  CHECK_NE(height, kInitializing);
+  // The checks lookup_auth_data() waits on, without waiting.
+  const BlockHeight current_height = current_height_futex_.load();
+  if (current_height == kUninitializedHeight ||
+      current_height == kInitializing || current_height < height) {
+    return nullptr;
+  }
+  return cached_entry_at(height, address);
+}
+
+x23::Async<BlockHeight>
+AuthServer::wait_for_height(BlockHeight height)
 {
   CHECK_NE(height, kUninitializedHeight);
   CHECK_NE(height, kInitializing);
@@ -54,22 +87,33 @@ AuthServer::lookup_auth_data(BlockHeight height, ContractAddress address)
   CHECK_GE(current_height, height);
   CHECK_NE(current_height, kUninitializedHeight);
   CHECK_NE(current_height, kInitializing);
+  co_return current_height;
+}
 
-  auto auth_data = auth_data_cache_.get(address);
-  if (auth_data != nullptr) {
-    // Updates replace an account's cache entry before [current_height_futex_]
-    // advances. An entry no newer than the requested height is therefore still
-    // valid even when the auth server has since processed newer blocks.
-    if (auth_data->first <= height) {
-      co_return auth_data;
-    }
+AuthStatus<AuthCacheEntry>
+AuthServer::check_auth_cache(BlockHeight height, BlockHeight current_height,
+                             const ContractAddress &address)
+{
+  CHECK_GE(current_height, height);
+  if (AuthCacheEntry entry = cached_entry_at(height, address)) {
+    return entry;
   }
 
   if (current_height > height) {
     // [height] is too old for us to look up this particular wallet's auth data.
-    co_return AuthError(AuthErrorCode::kAuthStaleBlockHeight);
+    return AuthError(AuthErrorCode::kAuthStaleBlockHeight);
   }
-  CHECK_EQ(current_height, height);
+  return AuthCacheEntry{};
+}
+
+x23::Async<AuthStatus<AuthCacheEntry>>
+AuthServer::lookup_auth_data(BlockHeight height, ContractAddress address)
+{
+  const BlockHeight current_height = co_await wait_for_height(height);
+  auto cached = check_auth_cache(height, current_height, address);
+  if (!cached.has_value() || *cached != nullptr) {
+    co_return cached;
+  }
 
   auto db_auth_data = co_await dbauth_client_.lookup_auth_data(height, address);
   if (!db_auth_data.has_value()) {
@@ -221,23 +265,6 @@ AuthServer::subscribe_and_register(AuthCard card)
   co_return co_await mempool_client.mempoolauth_intro_auth(std::move(card));
 }
 
-x23::Async<AuthStatus<AuthCacheEntry>>
-AuthServer::populate_auth_data(BlockHeight height,
-                               ContractAddress const &address)
-{
-  auto entry = co_await lookup_auth_data(height, address);
-  if (!entry.has_value()) {
-    co_return entry.error();
-  }
-
-  CHECK_PTR(entry->get());
-
-  // A missing auth entry (nullopt) is returned as-is: whether that is
-  // acceptable depends on the transaction's claim type (pubkey claims
-  // require it), so the policy lives in verify_auth.
-  co_return std::move(*entry);
-}
-
 namespace {
 
 // Auth is the one place the whole SignedTransaction is measured; the executor
@@ -254,7 +281,179 @@ wrapper_over_cap(const SignedTransaction &tx)
   return true;
 }
 
+using AuthDataByAccount =
+    std::unordered_map<ContractAddress, AuthCacheEntry, SipHash24Hasher>;
+
+// Verifies each of [txs] against its account's entry in [auth_data], writing
+// kAuthFailed to the matching element of [results] for each that fails. Skips
+// transactions the lookup pass already failed (over the size cap, or no auth
+// data); they have no entry in [auth_data].
+void
+verify_chunk(std::span<const SignedTransaction> txs,
+             std::span<AuthErrorCode> results,
+             const AuthDataByAccount &auth_data,
+             const NetworkHash &network_hash)
+{
+  x23::Buf signature_preimage;
+  for (size_t i = 0; i < txs.size(); i++) {
+    const SignedTransaction &tx = txs[i];
+    if (results[i] != AuthErrorCode::kAuthSuccess) {
+      continue;
+    }
+
+    const auto account_it = auth_data.find(tx.tx.invocation.invoked_address);
+    CHECK(account_it != auth_data.end());
+    const std::optional<AddressAuthData> &source_auth_data =
+        account_it->second->second;
+
+    AuthVerifyStatus<void> verify_result =
+        verify_auth(tx, source_auth_data ? &*source_auth_data : nullptr,
+                    network_hash, signature_preimage);
+    if (!verify_result.has_value()) {
+      results[i] = AuthErrorCode::kAuthFailed;
+    }
+    // [results] starts as all kAuthSuccess, so a pass needs no write.
+  }
+}
+
+// verify_chunk() on the pool, for one chunk of a call split over several.
+x23::Async<void>
+verify_chunk_on_pool(std::span<const SignedTransaction> txs,
+                     std::span<AuthErrorCode> results,
+                     const AuthDataByAccount &auth_data,
+                     NetworkHash network_hash)
+{
+  co_await default_coropoll().pool_.bg();
+  verify_chunk(txs, results, auth_data, network_hash);
+}
+
 } // namespace
+
+x23::Async<void>
+AuthServer::gather_missing_auth_data(BlockHeight height,
+                                     std::span<const SignedTransaction> txs,
+                                     size_t first_missing,
+                                     AuthDataByAccount &auth_data,
+                                     AuthErrorCodeBatch &results)
+{
+  std::unordered_map<ContractAddress, AuthStatus<AuthCacheEntry>,
+                     SipHash24Hasher>
+      missing_auth_data;
+  ContractAddressBatch missing_addresses;
+  std::vector<AuthStatus<AuthCacheEntry> *> missing_entries;
+  // Reuse a fixed set of slots to bound outstanding RPCs without allocating
+  // a queue on the warm-cache path.
+  std::array<std::optional<x23::Async<void>>, kMaxLookupBatchesInFlight>
+      pending_lookups;
+  size_t next_lookup = 0;
+
+  // Each coroutine owns its arguments and writes only its own missing
+  // entries, whose addresses stay valid across rehashes.
+  auto fetch_missing = [&](ContractAddressBatch addresses,
+                           std::vector<AuthStatus<AuthCacheEntry> *> entries)
+      -> x23::Async<void> {
+    std::vector<AuthStatus<std::optional<AddressAuthData>>> replies;
+    try {
+      replies =
+          co_await dbauth_client_.lookup_auth_data_batch(height, addresses);
+    } catch (const std::exception &e) {
+      // Convert a failed RPC to per-address outcomes so the other in-flight
+      // lookups are still joined before their destination entries are freed.
+      warn("DB auth lookup batch failed: {}", e.what());
+      for (auto *entry : entries) {
+        *entry = AuthError(AuthErrorCode::kAuthInternal);
+      }
+      co_return;
+    }
+    for (size_t i = 0; i < replies.size(); ++i) {
+      if (!replies[i].has_value()) {
+        *entries[i] = replies[i].error();
+        continue;
+      }
+      auto entry = std::make_shared<
+          std::pair<BlockHeight, std::optional<AddressAuthData>>>(
+          height, std::move(*replies[i]));
+      // put() rejects older replies if an update arrived while the RPC ran.
+      // This request still owns its snapshot even if the cache rejects it.
+      auth_data_cache_.put(addresses[i], entry);
+      *entries[i] = std::move(entry);
+    }
+  };
+
+  auto launch_lookup = [&]() -> x23::Async<void> {
+    if (missing_addresses.empty()) {
+      co_return;
+    }
+    auto &slot = pending_lookups[next_lookup];
+    if (slot.has_value()) {
+      co_await *slot;
+      slot.reset();
+    }
+    slot.emplace(fetch_missing(std::exchange(missing_addresses, {}),
+                               std::exchange(missing_entries, {})));
+    next_lookup = (next_lookup + 1) % pending_lookups.size();
+  };
+
+  for (size_t i = first_missing; i < txs.size(); i++) {
+    const SignedTransaction &tx = txs[i];
+    if (wrapper_over_cap(tx)) {
+      results[i] = AuthErrorCode::kAuthFailed;
+      continue;
+    }
+    const ContractAddress &account = tx.tx.invocation.invoked_address;
+    if (auth_data.contains(account)) {
+      continue;
+    }
+    if (!missing_auth_data.empty() && missing_auth_data.contains(account)) {
+      continue;
+    }
+    if (AuthCacheEntry entry = try_cached_auth_data(height, account)) {
+      auth_data.emplace(account, std::move(entry));
+      continue;
+    }
+    auto [it, inserted] = missing_auth_data.try_emplace(account);
+    CHECK(inserted);
+    const BlockHeight current_height = co_await wait_for_height(height);
+    it->second = check_auth_cache(height, current_height, account);
+    if (it->second.has_value() && *it->second == nullptr) {
+      missing_addresses.push_back(account);
+      missing_entries.push_back(&it->second);
+      if (missing_addresses.size() == dbauth_client_.max_lookup_batch_size()) {
+        co_await launch_lookup();
+      }
+    }
+  }
+  if (!missing_addresses.empty()) {
+    co_await launch_lookup();
+  }
+  for (auto &lookup : pending_lookups) {
+    if (lookup.has_value()) {
+      co_await *lookup;
+    }
+  }
+
+  if (!missing_auth_data.empty()) {
+    // Only successful snapshots are published; errors stay request-local.
+    for (auto &[account, outcome] : missing_auth_data) {
+      if (outcome.has_value()) {
+        CHECK_PTR(outcome->get());
+        auth_data.emplace(account, std::move(*outcome));
+      }
+    }
+    for (size_t i = first_missing; i < txs.size(); ++i) {
+      if (results[i] != AuthErrorCode::kAuthSuccess) {
+        continue;
+      }
+      const auto miss =
+          missing_auth_data.find(txs[i].tx.invocation.invoked_address);
+      if (miss != missing_auth_data.end() && !miss->second.has_value()) {
+        trace("Populate auth data error: {}",
+              std::to_underlying(miss->second.error().code()));
+        results[i] = miss->second.error().code();
+      }
+    }
+  }
+}
 
 x23::Async<AuthErrorCodeBatch>
 AuthServer::verify_transactions(BlockHeight height,
@@ -262,71 +461,60 @@ AuthServer::verify_transactions(BlockHeight height,
                                 size_t max_parallelism)
 {
   CHECK_GT(max_parallelism, 0UL);
+  if (txs.empty()) {
+    co_return AuthErrorCodeBatch{};
+  }
   co_await default_coropoll().pool_.bg();
 
   AuthErrorCodeBatch results;
   results.resize(txs.size(), AuthErrorCode::kAuthSuccess);
 
-  std::unordered_map<ContractAddress, AuthCacheEntry, SipHash24Hasher>
-      auth_data;
+  AuthDataByAccount auth_data;
+  bool had_misses = false;
   for (size_t i = 0; i < txs.size(); i++) {
     const SignedTransaction &tx = txs[i];
     if (wrapper_over_cap(tx)) {
       results[i] = AuthErrorCode::kAuthFailed;
       continue;
     }
-    if (!auth_data.contains(tx.tx.invocation.invoked_address)) {
-      auto entry =
-          co_await populate_auth_data(height, tx.tx.invocation.invoked_address);
-      if (!entry.has_value()) {
-        trace("Populate auth data error: {}",
-              std::to_underlying(entry.error().code()));
-        results[i] = entry.error().code();
-        continue;
-      }
-      auth_data[tx.tx.invocation.invoked_address] = std::move(*entry);
+    const ContractAddress &account = tx.tx.invocation.invoked_address;
+    if (auth_data.contains(account)) {
+      continue;
     }
+    AuthCacheEntry entry = try_cached_auth_data(height, account);
+    if (entry == nullptr) {
+      // Hand off to the batching helper so the warm path keeps a small frame.
+      had_misses = true;
+      co_await gather_missing_auth_data(height, txs, i, auth_data, results);
+      break;
+    }
+    CHECK_PTR(entry.get());
+    auth_data.emplace(account, std::move(entry));
   }
 
+  // Each chunk costs a hop to the pool and a wakeup, so only split calls big
+  // enough to pay for them; many calls in flight keep the pool busy anyway.
   const std::vector<ChunkRange> chunks =
-      make_chunks(txs.size(), max_parallelism);
+      make_chunks(txs.size(),
+                  std::clamp<size_t>(txs.size() / kMinTxsPerVerifyChunk, 1,
+                                     max_parallelism));
+  const std::span<AuthErrorCode> result_span(results.data(), results.size());
+  if (chunks.size() == 1) {
+    // DB replies can resume on the reader. Do not hold it for signatures.
+    if (had_misses) {
+      co_await default_coropoll().pool_.bg();
+    }
+    verify_chunk(txs, result_span, auth_data, network_hash_);
+    co_return results;
+  }
   std::vector<x23::Async<void>> handles;
   handles.reserve(chunks.size());
   for (const ChunkRange &chunk : chunks) {
+    const size_t count = chunk.end - chunk.start;
     handles.push_back(
-        [](ChunkRange chunk, x23::span<const SignedTransaction> txs,
-           const std::unordered_map<ContractAddress, AuthCacheEntry,
-                                    SipHash24Hasher> &auth_data,
-           NetworkHash network_hash,
-           AuthErrorCodeBatch &results) noexcept -> x23::Async<void> {
-          co_await default_coropoll().pool_.bg();
-
-          x23::Buf signature_preimage;
-          for (size_t i = chunk.start; i < chunk.end; i++) {
-            const SignedTransaction &tx = txs[i];
-            if (results[i] != AuthErrorCode::kAuthSuccess) {
-              continue;
-            }
-
-            const ContractAddress &account = tx.tx.invocation.invoked_address;
-            const auto account_it = auth_data.find(account);
-            CHECK(account_it != auth_data.end());
-            const std::optional<AddressAuthData> &source_auth_data =
-                account_it->second->second;
-
-            AuthVerifyStatus<void> verify_result =
-                verify_auth(tx, source_auth_data ? &*source_auth_data : nullptr,
-                            network_hash, signature_preimage);
-            if (!verify_result.has_value()) {
-              results[i] = AuthErrorCode::kAuthFailed;
-              continue;
-            }
-            // [results] is initialized with all of its members as
-            // [AuthErrorCode::kAuthSuccess], so there is no need for us to
-            // write this result to [results] again.
-          }
-          co_return;
-        }(chunk, txs, auth_data, network_hash_, results));
+        verify_chunk_on_pool(txs.subspan(chunk.start, count),
+                             result_span.subspan(chunk.start, count), auth_data,
+                             network_hash_));
   }
   for (x23::Async<void> &handle : handles) {
     co_await handle;
@@ -343,14 +531,19 @@ AuthServer::verify_batch(BlockHeight height, SignedTransactionBatch txs)
     if (wrapper_over_cap(tx)) {
       co_return AuthErrorCode::kAuthFailed;
     }
-    auto source_addr =
-        co_await lookup_auth_data(height, tx.tx.invocation.invoked_address);
-    if (!source_addr.has_value()) {
-      co_return source_addr.error().code();
+    AuthCacheEntry source_addr =
+        try_cached_auth_data(height, tx.tx.invocation.invoked_address);
+    if (source_addr == nullptr) {
+      auto looked_up =
+          co_await lookup_auth_data(height, tx.tx.invocation.invoked_address);
+      if (!looked_up.has_value()) {
+        co_return looked_up.error().code();
+      }
+      source_addr = std::move(*looked_up);
     }
-    CHECK_PTR(source_addr->get());
+    CHECK_PTR(source_addr.get());
     const std::optional<AddressAuthData> &source_auth_data =
-        (*source_addr)->second;
+        source_addr->second;
 
     auto verify_result =
         verify_auth(tx, source_auth_data ? &*source_auth_data : nullptr,

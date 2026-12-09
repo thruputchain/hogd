@@ -10,8 +10,10 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cassert>
 #include <cstddef>
+#include <cstring>
 #include <iterator>
 #include <memory>
 #include <optional>
@@ -26,6 +28,7 @@
 #include "db_sched.hh"
 #include "retrocausal_queue.hh"
 #include "rpc_types.hh"
+#include "sched_db.hh"
 #include "storage_item.hh"
 #include "types.hh"
 
@@ -35,15 +38,18 @@
 #include "hogd/base/span.h"
 #include "hogd/base/types.h"
 #include "hogd/base/worker_pool.h"
+#include "hogd/db_shard_routing/shard_routing.h"
 #include "hogd/hog_db/hog_types.h"
 #include "hogd/hog_db/invariant.h"
 #include "hogd/hog_db/invariant_native_token_age.h"
 #include "hogd/hog_db/invariant_native_token_conservation.h"
+#include "hogd/hog_db/invariant_shard_ownership.h"
 #include "hogd/hog_db/status.h"
 #include "hogd/ramdb/db.h"
 #include "hogd/ramdb/db_status.h"
 #include "hogd/storage_cost/storage_cost_model.h"
 #include "x23/serialize.h"
+#include "x23/vec.h"
 
 namespace hogd {
 
@@ -143,8 +149,8 @@ private:
 
 // Prefix is a prefix appended to each key to form an overall key that
 // indicates the category of data being stored. The rest of the key is normally
-// a contract address, except for kContractCode, which uses the hash of the
-// contract code blob as the rest of its key.
+// a contract address, except for kContractCode and kContractRefcount, which use
+// the hash of the contract code blob as the rest of their key.
 //
 // Warning: These key prefixes are persisted on disk so they cannot be changed
 // without migrating existing data.
@@ -204,6 +210,39 @@ is_state_item(std::span<const std::byte> key)
   }
 }
 
+// owning_shard returns the shard that holds `key`. Every shard has its own
+// copy of the global metadata keys, so for those keys owning_shard returns
+// std::nullopt. hogdb writes every key, so an empty key or an unknown prefix is
+// a bug in hogdb, and owning_shard panics.
+//
+// The switch has no default case. If you add a value to Prefix, the compiler
+// reports that this switch does not handle it.
+inline std::optional<size_t>
+owning_shard(std::span<const std::byte> key, size_t total_shards)
+{
+  CHECK(!key.empty());
+  auto prefix = static_cast<Prefix>(key[0]);
+  switch (prefix) {
+  case Prefix::kNativeTokenAge:
+  case Prefix::kBalance:
+  case Prefix::kAddressAuthData:
+  case Prefix::kAddressMetadata:
+  case Prefix::kContractDataKey:
+  case Prefix::kReplayCache:
+  case Prefix::kRetrocausalQueueBlock:
+    // The address is the 32 bytes after the prefix.
+    CHECK_GE(key.size(), 1 + kAddressSize);
+    return shard_of_address(key.subspan<1, kAddressSize>(), total_shards);
+  case Prefix::kContractCode:
+  case Prefix::kContractRefcount:
+    // The bytes after the prefix are the hash of the code.
+    return kContractCodeShard;
+  case Prefix::kGlobalMetadata:
+    return std::nullopt;
+  }
+  panic("owning_shard: unknown key prefix {}", std::to_underlying(prefix));
+}
+
 constexpr auto
 make_address_key(const Address &addr, Prefix p)
 {
@@ -253,6 +292,9 @@ enum : uint8_t {
   // Chunked contract code rows (#2569).
   kContractCodeChunkedHead = 4,
   kContractCodeChunk = 5,
+  // Prefix::kContractRefcount rows: the count as a little-endian uint64, never
+  // zero.
+  kContractRefcount = 6,
 };
 
 // Payload bytes per chunk item, sized so every chunk satisfies item_fits for
@@ -309,6 +351,46 @@ for_each_contract_code_item(const SHA256Hash &hash,
   auto total_len = x23::serialize(static_cast<uint32_t>(buf.size()));
   put(head_key_span, kContractCodeChunkedHead,
       std::as_bytes(std::span(total_len)));
+}
+
+// The number of addresses whose kAddressMetadata row names a code hash. It is
+// hashed state, so each count has one encoding: a kContractRefcount row for a
+// nonzero count, and no row for zero.
+constexpr auto
+make_contract_refcount_key(const SHA256Hash &hash)
+{
+  std::array<std::byte, hash.size() + 1> ret;
+  std::ranges::copy(std::as_bytes(std::span(hash)),
+                    std::begin(std::span(ret)) + 1);
+  ret[0] = static_cast<std::byte>(Prefix::kContractRefcount);
+  return ret;
+}
+
+// The value bytes of a refcount row holding [count]. [count] must be nonzero;
+// see make_contract_refcount_key. Little-endian, so reading a row back is a
+// plain 8-byte load on the hosts hogd runs on.
+inline std::array<std::byte, sizeof(uint64_t)>
+contract_refcount_to_bytes(uint64_t count)
+{
+  CHECK_GT(count, 0U);
+  return std::bit_cast<std::array<std::byte, sizeof(uint64_t)>>(
+      cpu_to_le(count));
+}
+
+// The count a stored refcount row holds, or kCorruption for a row that is not
+// the canonical encoding of a nonzero count.
+inline HogDbStatus<uint64_t>
+contract_refcount_from_item(uint8_t type, std::span<const std::byte> value)
+{
+  if (type != kContractRefcount || value.size() != sizeof(uint64_t))
+    return HogDbError(HogDbCode::kCorruption);
+  // memcpy, not a cast: item values are not 8-byte aligned.
+  uint64_t count = 0;
+  std::memcpy(&count, value.data(), sizeof(count));
+  count = le_to_cpu(count);
+  if (count == 0)
+    return HogDbError(HogDbCode::kCorruption);
+  return count;
 }
 
 constexpr auto
@@ -489,11 +571,23 @@ public:
   // the last database recovery.
   size_t disk_bytes_written() const { return db_.disk_bytes_written(); }
 
-  void enable_debug_invariants(StorageCostModel const &cost_model)
+  // enable_debug_invariants turns on the checks for the next block commit.
+  //
+  // The native-token conservation check needs all balances. A shard has only
+  // some of them, so the check runs only when there is one shard. When there
+  // are more shards, a check runs that this shard writes only its own keys.
+  void enable_debug_invariants(StorageCostModel const &cost_model,
+                               ShardIdentity const &identity)
   {
     assert(invariants_.empty());
-    invariants_.push_back(
-        std::make_unique<NativeTokenConservationInvariant>(cost_model));
+    if (identity.total_shards == 1) {
+      invariants_.push_back(
+          std::make_unique<NativeTokenConservationInvariant>(cost_model));
+    }
+    else {
+      invariants_.push_back(
+          std::make_unique<ShardOwnershipInvariant>(identity));
+    }
     invariants_.push_back(std::make_unique<NativeTokenAgeInvariant>());
   }
 
@@ -583,6 +677,15 @@ public:
   read_contract_code(const SHA256Hash &hash);
   HogDbStatus<void> write_contract_code(const SHA256Hash &hash,
                                         std::span<const std::byte> buf);
+
+  // read_contract_refcount returns the number of addresses deployed with the
+  // code [hash]: 0 when there is no refcount row, and kCorruption for a row
+  // that is not a canonical count (see make_contract_refcount_key).
+  HogDbStatus<uint64_t> read_contract_refcount(const SHA256Hash &hash);
+  // write_contract_refcount stores [count] for [hash]. A count of 0 removes the
+  // row.
+  HogDbStatus<void> write_contract_refcount(const SHA256Hash &hash,
+                                            uint64_t count);
 
   //
   // ItemKey Operations
