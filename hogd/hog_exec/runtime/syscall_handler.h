@@ -494,9 +494,15 @@ public:
 
   // == General access methods ==
   //
-  // returns nullptr if the contract does not exist
+  // returns nullptr if the contract does not exist. Code the transaction did
+  // not attach must have been recorded with note_code_load() first.
   [[nodiscard]] x23::Async<SystemStatus<const Contract *>>
   resolve_contract(SHA256Hash const &hash) const;
+
+  // Record that this transaction is loading the code whose hash is [hash], as
+  // note_item_load() records an item. Code the transaction attached is not
+  // loaded. Nothing is charged for these loads.
+  void note_code_load(SHA256Hash const &hash);
 
   // Returns the image already built for `hash`: by perform_initial_validation
   // for an attachment, or by the block-scoped snapshot cache when it loaded an
@@ -600,11 +606,9 @@ private:
   // second database read and must not be charged as one.
   [[nodiscard]] GasAmount note_item_load(FrameItemKey const &key);
 
-  // Record that this transaction is loading the deployment at [addr], or the
-  // code whose hash is [hash], as note_item_load() records an item. Code the
-  // transaction attached is not loaded. Nothing is charged for these loads.
+  // Record that this transaction is loading the deployment at [addr], as
+  // note_code_load() records code.
   void note_deployment_load(ContractAddress const &addr);
-  void note_code_load(SHA256Hash const &hash);
 
   // True if the given replay uniquifier has already expired at the executing
   // block height -- i.e. the HogDb replay cache would reject it as a conflict.

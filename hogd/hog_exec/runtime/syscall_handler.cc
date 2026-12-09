@@ -1458,6 +1458,7 @@ SystemCallHandler::resolve_contract(SHA256Hash const &hash) const
   if (local != nullptr) {
     co_return local;
   }
+  CHECK(loaded_contracts_.contains(ContractLoadKey::code(hash)));
 
   auto entry = co_await snapshot_cache_.try_get_contract_entry(hash);
   if (!entry.has_value()) {
