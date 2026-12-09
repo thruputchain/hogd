@@ -860,13 +860,13 @@ TEST(Rv32ContractTest, VerifyRejectsNonRv32ContractType)
             ContractRejectCode::ContractRejectNotDeployable);
 }
 
-// NewContractSet::make names the first refused attachment in attachment
-// order. Its hash map's order is random per process, so with eight refused
-// attachments a map-order scan would name attachment 0 only 1 time in 8.
+// A rejection names the first attachment in attachment order, not hash-map
+// order.
 TEST(Rv32ContractTest, NewContractSetNamesFirstRefusedAttachment)
 {
+  constexpr uint8_t kRefusedAttachments = 8;
   NewContractBatch batch;
-  for (uint8_t i = 0; i < 8; ++i) {
+  for (uint8_t i = 0; i < kRefusedAttachments; ++i) {
     Contract contract(ContractType::kRv32);
     contract.rv32_contract().data.push_back(i);
     batch.push_back(std::move(contract));
