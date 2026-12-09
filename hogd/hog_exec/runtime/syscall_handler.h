@@ -614,7 +614,7 @@ private:
   // Returns the appropriate error on a deterministic validation failure;
   // a system error (e.g. an unreadable db tip) comes back through the
   // SystemStatus so the caller can surface it rather than drop it.
-  std::pair<InvokeStatus<void>, GasAmount> perform_initial_validation();
+  InvokeStatus<void> perform_initial_validation();
 
   // check the validation data at the end of a transaction, if in validation
   // mode

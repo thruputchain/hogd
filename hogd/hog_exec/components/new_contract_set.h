@@ -31,7 +31,8 @@ public:
   // vector are fine; destroying the elements is not).
   // A refused attachment fails with ValidationFailure and names the first
   // offender in `rejection`; the caller logs and reports it.
-  static std::pair<InvokeStatus<NewContractSet>, GasAmount>
+  // TODO(geoff): gas cost calibration -- verification is not charged.
+  static InvokeStatus<NewContractSet>
   make(NewContractBatch const &contracts, RuntimeContext &runtime_context,
        NetworkConfigParams const &params,
        std::optional<ContractRejectDiagnostic> &rejection);
@@ -39,7 +40,7 @@ public:
   // A temporary batch would leave the returned set holding dangling element
   // pointers before its first use. Deleted to make that a compile error at
   // the call site (same guard as SystemCallHandler's Transaction&& ctor).
-  static std::pair<InvokeStatus<NewContractSet>, GasAmount>
+  static InvokeStatus<NewContractSet>
   make(NewContractBatch &&contracts, RuntimeContext &runtime_context,
        NetworkConfigParams const &params,
        std::optional<ContractRejectDiagnostic> &rejection) = delete;

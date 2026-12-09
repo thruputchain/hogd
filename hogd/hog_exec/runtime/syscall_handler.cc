@@ -236,7 +236,7 @@ SystemCallHandler::SystemCallHandler(
     block_timepoint_(block_timepoint)
 {}
 
-std::pair<InvokeStatus<void>, GasAmount>
+InvokeStatus<void>
 SystemCallHandler::perform_initial_validation()
 {
   // Reject a transaction whose replay uniquifier has already expired before any
@@ -250,7 +250,7 @@ SystemCallHandler::perform_initial_validation()
     // scheduler tried to propose a transaction it should have already dropped
     // -- try_commit_transaction() asserts (debug only) that any proposal-mode
     // ValidationFailure came from this initial validation.
-    return {InvokeError{InvokeErrorCode::ValidationFailure}, 0};
+    return InvokeError{InvokeErrorCode::ValidationFailure};
   }
 
   // Validate the proposal data structure before execution begins.
@@ -259,7 +259,7 @@ SystemCallHandler::perform_initial_validation()
   if (std::holds_alternative<ValidationModeData>(execution_mode_data_)) {
     auto &validation_data = std::get<ValidationModeData>(execution_mode_data_);
     if (!validation_data.validate()) {
-      return {InvokeError{InvokeErrorCode::ValidationFailure}, 0};
+      return InvokeError{InvokeErrorCode::ValidationFailure};
     }
   }
 
@@ -272,7 +272,7 @@ SystemCallHandler::perform_initial_validation()
       warn("tx {}: budgets {} gas; chain permits {}",
            show_byte_array(get_source_tx_hash()), root_invocation_->gas_limit,
            permitted);
-      return {InvokeError{InvokeErrorCode::ValidationFailure}, 0};
+      return InvokeError{InvokeErrorCode::ValidationFailure};
     }
   }
 
@@ -286,7 +286,7 @@ SystemCallHandler::perform_initial_validation()
     report_contract_rejection(ContractRejectDiagnostic{
         .contract_index = permitted,
         .code = ContractRejectCode::ContractRejectTooMany});
-    return {InvokeError{InvokeErrorCode::ValidationFailure}, 0};
+    return InvokeError{InvokeErrorCode::ValidationFailure};
   }
 
   // The blob bound is the chain's (#2569): a configuration may raise it past
@@ -300,7 +300,7 @@ SystemCallHandler::perform_initial_validation()
       report_contract_rejection(ContractRejectDiagnostic{
           .contract_index = static_cast<uint32_t>(i),
           .code = ContractRejectCode::ContractRejectBlobTooLarge});
-      return {InvokeError{InvokeErrorCode::ValidationFailure}, 0};
+      return InvokeError{InvokeErrorCode::ValidationFailure};
     }
   }
 
@@ -313,9 +313,8 @@ SystemCallHandler::perform_initial_validation()
   // since it is a genuine bug.
   try {
     std::optional<ContractRejectDiagnostic> rejection;
-    auto [res, gas_consumed] =
-        NewContractSet::make(contracts_to_deploy_, runtime_context_,
-                             config_params(), rejection);
+    auto res = NewContractSet::make(contracts_to_deploy_, runtime_context_,
+                                    config_params(), rejection);
     if (!res.has_value()) {
       if (rejection.has_value()) {
         warn("tx {}: refusing attached contract {}: {}",
@@ -323,13 +322,12 @@ SystemCallHandler::perform_initial_validation()
              x23::show(rejection->code));
         report_contract_rejection(*rejection);
       }
-      return {res.error(), gas_consumed};
+      return res.error();
     }
     newly_created_contracts_ = std::move(*res);
-
-    return {InvokeStatus<void>{}, gas_consumed};
+    return {};
   } catch (std::bad_alloc const &) {
-    return {InvokeError{InvokeErrorCode::Unrecoverable}, 0};
+    return InvokeError{InvokeErrorCode::Unrecoverable};
   }
 }
 
@@ -348,13 +346,7 @@ SystemCallHandler::root_invoke()
 {
   // A system error here (e.g. an unreadable db tip during the replay-expiry
   // check) is surfaced as the corresponding invoke error rather than dropped.
-  //
-  // TODO(geoff): gas cost calibration -- verification gas is hardwired to 0
-  // today. Both paths already record it: the failure branch reports it
-  // directly, and the success path deducts it from the frame's available gas
-  // and adds it back into the final gas_consumed_.
-  auto [initial_validation_res, initial_validation_gas_consumed] =
-      perform_initial_validation();
+  auto initial_validation_res = perform_initial_validation();
   if (!initial_validation_res.has_value()) {
     // The root invocation is terminally rejected before any frame ran (e.g. an
     // expired uniquifier or a failed contract verification).
@@ -364,7 +356,7 @@ SystemCallHandler::root_invoke()
     initial_validation_rejected_ = true;
     co_return finalize_after_root_frame(
         InvokeResult{.result_ = initial_validation_res.error(),
-                     .gas_consumed_ = initial_validation_gas_consumed});
+                     .gas_consumed_ = 0});
   }
 
   // root_invocation_ is nullopt only in the test harness
@@ -372,18 +364,6 @@ SystemCallHandler::root_invoke()
   // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
   Invocation root_invocation = std::move(root_invocation_.value());
   root_invocation_.reset();
-
-  // The frame's gas is bounded by available_gas (runtime.cc checks
-  // gas_consumed <= gas_limit), so the reported total below stays within
-  // gas_limit -- except when initial_validation_gas_consumed alone reaches
-  // gas_limit, where the total is the unclamped validation gas.
-  // TODO(geoff): when gas calibration lands, bound the work done in initial
-  // validation so its gas cannot exceed gas_limit (or reject/clamp when it
-  // does), restoring gas_consumed_ <= gas_limit unconditionally.
-  GasAmount available_gas =
-      initial_validation_gas_consumed < root_invocation.gas_limit
-          ? root_invocation.gas_limit - initial_validation_gas_consumed
-          : 0;
 
   // Root frame: only the depth bound can refuse here. Rejected before any
   // frame ran, so deterministic, as handle_root_host_fn_status() reports it.
@@ -393,19 +373,19 @@ SystemCallHandler::root_invoke()
   if (!admitted.has_value()) {
     co_return finalize_after_root_frame(
         InvokeResult{.result_ = InvokeError{InvokeErrorCode::Deterministic},
-                     .gas_consumed_ = initial_validation_gas_consumed});
+                     .gas_consumed_ = 0});
   }
 
   auto [res, gas_consumed] =
       co_await invoke(root_invocation.invoked_address,
-                      sdk_method_id(root_invocation.entrypoint), available_gas,
+                      sdk_method_id(root_invocation.entrypoint),
+                      root_invocation.gas_limit,
                       std::move(root_invocation.calldata),
                       std::to_underlying(InvokeFlag::None), {});
 
   co_return finalize_after_root_frame(
       InvokeResult{.result_ = handle_root_host_fn_status(res),
-                   .gas_consumed_ =
-                       gas_consumed + initial_validation_gas_consumed});
+                   .gas_consumed_ = gas_consumed});
 }
 
 InvokeResult

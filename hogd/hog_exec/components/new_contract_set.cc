@@ -18,19 +18,19 @@
 
 namespace hogd {
 
-// TODO(geoff): gas cost calibration
-std::pair<InvokeStatus<NewContractSet>, GasAmount>
+InvokeStatus<NewContractSet>
 NewContractSet::make(NewContractBatch const &contracts,
                      RuntimeContext &runtime_context,
                      NetworkConfigParams const &params,
                      std::optional<ContractRejectDiagnostic> &rejection)
 {
-  using result_t = std::pair<InvokeStatus<NewContractSet>, GasAmount>;
-  auto reject = [&rejection](size_t index, ContractRejectCode code) {
+  auto reject =
+      [&rejection](size_t index,
+                   ContractRejectCode code) -> InvokeStatus<NewContractSet> {
     rejection =
         ContractRejectDiagnostic{.contract_index = static_cast<uint32_t>(index),
                                  .code = code};
-    return result_t{InvokeError{InvokeErrorCode::ValidationFailure}, 0};
+    return InvokeError{InvokeErrorCode::ValidationFailure};
   };
 
   NewContractSet new_contract_set;
@@ -38,7 +38,7 @@ NewContractSet::make(NewContractBatch const &contracts,
   new_contract_set.new_contract_preparations_.reserve(contracts.size());
 
   // Cheap structural gates first, so a malformed attachment set is rejected
-  // before any (uncharged, see the TODO above) verification work runs.
+  // before any (uncharged, see the TODO in the header) verification work runs.
   for (size_t i = 0; i < contracts.size(); ++i) {
     auto const &contract = contracts[i];
     // Native contracts are registered at genesis, never deployed by a
@@ -71,7 +71,7 @@ NewContractSet::make(NewContractBatch const &contracts,
     }
     // Anything else is a node fault, not the contract's: pass it through.
     if (res != InvokeErrorCode::None) {
-      return {InvokeError{res}, 0};
+      return InvokeError{res};
     }
     // rv32 is the only type that reaches here, and for rv32 verifying an
     // attachment *is* translating it, so a successful verification always
@@ -83,7 +83,7 @@ NewContractSet::make(NewContractBatch const &contracts,
                                                         std::move(
                                                             prepared_contract));
   }
-  return {std::move(new_contract_set), 0};
+  return new_contract_set;
 }
 
 } // namespace hogd
