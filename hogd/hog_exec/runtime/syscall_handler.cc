@@ -1452,13 +1452,14 @@ SystemCallHandler::config_params() const
 x23::Async<SystemStatus<const Contract *>>
 SystemCallHandler::resolve_contract(SHA256Hash const &hash) const
 {
+  CHECK(loaded_contracts_.contains(ContractLoadKey::code(hash)));
+
   // Check cheap in-memory map first before hitting the snapshot cache
   // (which involves a shared_mutex and potentially a database round-trip).
   auto const *local = newly_created_contracts_.get_contract_code(hash);
   if (local != nullptr) {
     co_return local;
   }
-  CHECK(loaded_contracts_.contains(ContractLoadKey::code(hash)));
 
   auto entry = co_await snapshot_cache_.try_get_contract_entry(hash);
   if (!entry.has_value()) {
@@ -1834,9 +1835,7 @@ SystemCallHandler::note_deployment_load(ContractAddress const &addr)
 void
 SystemCallHandler::note_code_load(SHA256Hash const &hash)
 {
-  if (newly_created_contracts_.get_contract_code(hash) == nullptr) {
-    loaded_contracts_.insert(ContractLoadKey::code(hash));
-  }
+  loaded_contracts_.insert(ContractLoadKey::code(hash));
 }
 
 x23::Async<
