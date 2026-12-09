@@ -25,6 +25,7 @@ class OfflineTests(unittest.TestCase):
             'g++-15',
             'clang',
             'thruput',
+            'thruput-xdr-codegen',
             'git',
         ):
             script = self.bin_dir / tool

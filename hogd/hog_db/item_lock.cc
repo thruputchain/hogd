@@ -205,13 +205,49 @@ try {
   return HogDbError{HogDbCode::kInternal};
 }
 
-void
-ItemLock::add_committed_balance_credit(int128_t delta)
+HogDbStatus<void>
+ItemLock::commit_balance_credit(int128_t delta, const LockContext &ctx)
 {
+  if (lock_state_.load(std::memory_order_acquire) == kUncommitted) {
+    std::unique_lock<x23::TestLock> lock(lock_);
+
+    // Recheck after acquiring the mutex. A transaction that holds the lock
+    // finalizes it when it commits, and does not take the mutex for that, so
+    // the state can also change below. The credit is then still admitted as a
+    // first commit, which is the stricter of the two, and the lock ends up
+    // finalized with the BalanceLock that transaction installed.
+    if (lock_state_.load(std::memory_order_acquire) == kUncommitted) {
+      const bool unheld = pending_refcount_ == 0;
+      if (unheld) {
+        const ItemChange credit{Balance(delta)};
+        prepare_lock_contents(&credit, ctx, lock);
+      }
+      auto *balance = std::get_if<BalanceLock>(&lock_contents_);
+      if (balance == nullptr) {
+        return ctx.conflict(DbConflictCode::TypeMismatch);
+      }
+      if (auto admitted = balance->admit_first_committed_credit(delta, ctx);
+          !admitted) {
+        if (unheld) {
+          reset_lock_contents(lock);
+        }
+        return admitted;
+      }
+      // With the mutex held, so that a transaction waiting for it finds the
+      // lock finalized and its contents installed.
+      auto old_state =
+          lock_state_.exchange(kFinalized, std::memory_order_acq_rel);
+      CHECK_NE(old_state, kFinalizedPermamentExclusiveLock);
+    }
+  }
+
   CHECK_EQ(lock_state_.load(std::memory_order_acquire), kFinalized);
-  auto *inner = std::get_if<BalanceLock>(&lock_contents_);
-  CHECK(inner != nullptr);
-  inner->add_committed_credit(delta);
+  auto *balance = std::get_if<BalanceLock>(&lock_contents_);
+  if (balance == nullptr) {
+    return ctx.conflict(DbConflictCode::TypeMismatch);
+  }
+  balance->add_committed_credit(delta);
+  return {};
 }
 
 HogDbStatus<int128_t>
