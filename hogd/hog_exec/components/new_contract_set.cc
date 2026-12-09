@@ -1,8 +1,10 @@
 #include "new_contract_set.h"
 #include "hogd/base/network_config_params.h"
 
+#include <cstddef>
 #include <optional>
 #include <utility>
+#include <vector>
 
 #include "contract.hh"
 #include "db_conflict.hh"
@@ -36,6 +38,8 @@ NewContractSet::make(NewContractBatch const &contracts,
   NewContractSet new_contract_set;
   new_contract_set.new_contracts_.reserve(contracts.size());
   new_contract_set.new_contract_preparations_.reserve(contracts.size());
+  std::vector<SHA256Hash> hashes;
+  hashes.reserve(contracts.size());
 
   // Cheap structural gates first, so a malformed attachment set is rejected
   // before any (uncharged, see the TODO above) verification work runs.
@@ -48,26 +52,27 @@ NewContractSet::make(NewContractBatch const &contracts,
     }
     // Rejected rather than deduplicated: two different transaction encodings
     // would otherwise have identical effect.
-    if (!new_contract_set.new_contracts_.emplace(sha256(contract), &contract)
-             .second) {
+    auto const &hash = hashes.emplace_back(sha256(contract));
+    if (!new_contract_set.new_contracts_.emplace(hash, &contract).second) {
       return reject(i, ContractRejectCode::ContractRejectDuplicate);
     }
   }
 
-  for (auto const &[hash, contract] : new_contract_set.new_contracts_) {
+  // In attachment order, not new_contracts_ order: SipHash24Hasher's key is
+  // random per process, so map order differs between nodes.
+  for (size_t i = 0; i < contracts.size(); ++i) {
     PreparedContract prepared_contract;
     std::optional<ContractRejectCode> reason;
-    auto res = runtime_context.verify_contract(*contract, params,
+    auto res = runtime_context.verify_contract(contracts[i], params,
                                                prepared_contract, reason);
     // An invalid attachment makes the transaction malformed: reject it as a
     // ValidationFailure so it is dropped, never included in a block as a
-    // deterministic failure. The map holds pointers into [contracts], so the
-    // offset is the attachment's index.
+    // deterministic failure.
     if (res == InvokeErrorCode::Deterministic) {
       // Every context names the reason for a Deterministic rejection.
       CHECK(reason.has_value());
       // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
-      return reject(static_cast<size_t>(contract - contracts.data()), *reason);
+      return reject(i, *reason);
     }
     // Anything else is a node fault, not the contract's: pass it through.
     if (res != InvokeErrorCode::None) {
@@ -79,7 +84,7 @@ NewContractSet::make(NewContractBatch const &contracts,
     // same-transaction invocation from lowering the identical bytes again,
     // both passes outside transaction gas (#3536).
     CHECK(prepared_contract.rv32.has_value());
-    new_contract_set.new_contract_preparations_.emplace(hash,
+    new_contract_set.new_contract_preparations_.emplace(hashes[i],
                                                         std::move(
                                                             prepared_contract));
   }

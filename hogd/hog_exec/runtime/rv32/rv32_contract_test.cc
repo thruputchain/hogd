@@ -17,11 +17,13 @@
 #include "contract.hh"
 #include "db_conflict.hh"
 #include "exec_result.hh"
+#include "executor_to_db_rpc.hh"
 #include "ffi_enums.hh"
 #include "hogd/base/network_config_params.h"
 #include "hogd/base/types.h"
 #include "hogd/crypto/crypto.h"
 #include "hogd/hog_exec/components/contract_trait.h"
+#include "hogd/hog_exec/components/new_contract_set.h"
 #include "hogd/hog_exec/components/serialize_calldata.h"
 #include "hogd/hog_exec/runtime/contract_trait_client.h"
 #include "hogd/hog_exec/runtime/gas_cost_table.h"
@@ -856,6 +858,30 @@ TEST(Rv32ContractTest, VerifyRejectsNonRv32ContractType)
 {
   EXPECT_EQ(verify_rejection(Contract(ContractType::kNative)),
             ContractRejectCode::ContractRejectNotDeployable);
+}
+
+// NewContractSet::make names the first refused attachment in attachment
+// order. Its hash map's order is random per process, so with eight refused
+// attachments a map-order scan would name attachment 0 only 1 time in 8.
+TEST(Rv32ContractTest, NewContractSetNamesFirstRefusedAttachment)
+{
+  NewContractBatch batch;
+  for (uint8_t i = 0; i < 8; ++i) {
+    Contract contract(ContractType::kRv32);
+    contract.rv32_contract().data.push_back(i);
+    batch.push_back(std::move(contract));
+  }
+  Rv32Context context;
+  std::optional<ContractRejectDiagnostic> rejection;
+  auto [status, gas] =
+      NewContractSet::make(batch, context, NetworkConfigParams{}, rejection);
+  ASSERT_FALSE(status.has_value());
+  EXPECT_EQ(status.error(), InvokeErrorCode::ValidationFailure);
+  EXPECT_EQ(gas, 0);
+  ASSERT_TRUE(rejection.has_value());
+  EXPECT_EQ(rejection->contract_index, 0);
+  EXPECT_EQ(rejection->code,
+            ContractRejectCode::ContractRejectMalformedArtifact);
 }
 
 // NOLINTEND(bugprone-unchecked-optional-access)
