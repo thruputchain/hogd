@@ -211,19 +211,10 @@ NativeContractTestFramework::write_contract(
 }
 void
 NativeContractTestFramework::write_deployment(
-    ContractAddress const &addr, DeployedContractHash const &deployment,
-    StorageCostModel const *cost_model)
-{
-  db_wrapper_.write_deployment(addr, deployment, cost_model);
-}
-
-void
-NativeContractTestFramework::write_deployment(
     ContractAddress const &addr,
     std::shared_ptr<const Contract> const &contract)
 {
-  write_deployment(addr, make_deployed_contract_hash(contract),
-                   get_default_cost_model());
+  db_wrapper_.write_deployment(addr, make_deployed_contract_hash(contract));
 }
 
 void

@@ -74,8 +74,7 @@ HogdbWrapper::write_contract(ContractAddress const &addr,
 
 void
 HogdbWrapper::write_deployment(ContractAddress const &addr,
-                               DeployedContractHash const &deployment,
-                               StorageCostModel const * /*unused*/)
+                               DeployedContractHash const &deployment)
 {
   auto ret = ctx_.get_db().write_address_metadata(addr, deployment);
   CHECK(ret.has_value());

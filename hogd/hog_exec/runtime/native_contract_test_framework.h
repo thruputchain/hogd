@@ -602,10 +602,6 @@ public:
   HogDbDAO &get_hog_db_dao() { return db_wrapper_.get_db(); }
 
 private:
-  void write_deployment(ContractAddress const &addr,
-                        DeployedContractHash const &deployment,
-                        StorageCostModel const *cost_model);
-
   void open_block(BlockExecutionMode mode)
   {
     block_number_++;
