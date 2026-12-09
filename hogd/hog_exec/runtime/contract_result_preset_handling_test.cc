@@ -11,6 +11,8 @@
 #include "ffi_enums.hh"
 #include "hogd/base/types.h"
 #include "hogd/hog_exec/common/status.h"
+#include "hogd/hog_exec/components/method_id.h"
+#include "hogd/hog_exec/components/serialize_calldata.h"
 #include "hogd/hog_exec/precompiles/native_contract_builder.h"
 #include "hogd/hog_exec/runtime/contract_trait_client.h"
 #include "hogd/hog_exec/runtime/native_contract_test_framework.h"
@@ -36,6 +38,11 @@ struct TestContract {
 
   constexpr static auto kExportNames =
       std::array<std::u8string_view, 2>{u8"return_ok_void", u8"return_ok_int"};
+  // sha256("TestContract::0.0.0::<name>")[:8], as the SDK derives them.
+  constexpr static auto kEntrypoints =
+      std::array<MethodID, 2>{0x5ebdd25e09569c41ULL, 0x570a2ac7d3490512ULL};
+  constexpr static SerializationFormat kSerializationFormat =
+      SerializationFormat::kTxs;
 
   using export_types = std::tuple<void (*)(), int32_t (*)()>;
 };
@@ -50,6 +57,11 @@ struct CallerContract {
   constexpr static auto kExportNames =
       std::array<std::u8string_view, 2>{u8"call_return_ok_void",
                                         u8"call_return_ok_int"};
+  // sha256("CallerContract::0.0.0::<name>")[:8], as the SDK derives them.
+  constexpr static auto kEntrypoints =
+      std::array<MethodID, 2>{0x4f917d97b0c7e3f3ULL, 0x34f4de19e2c7f42eULL};
+  constexpr static SerializationFormat kSerializationFormat =
+      SerializationFormat::kTxs;
 
   using export_types = std::tuple<void (*)(), void (*)()>;
 };
