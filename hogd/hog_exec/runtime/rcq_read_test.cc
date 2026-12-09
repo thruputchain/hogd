@@ -14,11 +14,6 @@ namespace hogd {
 
 class RCQReadTest : public ::testing::Test, public NativeContractTestFramework {
 public:
-  auto make_new_per_tx_db_proxy()
-  {
-    return NativeContractTestFramework::make_new_per_tx_db_proxy(UINT64_MAX);
-  }
-
   static constexpr ContractAddress kContractAddress = make_contract_address(0);
 
   static constexpr QueueEntry make_rcq_entry(uint8_t value)

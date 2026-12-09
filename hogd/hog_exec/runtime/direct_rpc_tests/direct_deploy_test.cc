@@ -16,11 +16,6 @@ namespace hogd {
 class DirectDeployTest : public ::testing::Test,
                          public NativeContractTestFramework {
 public:
-  auto make_new_per_tx_db_proxy()
-  {
-    return NativeContractTestFramework::make_new_per_tx_db_proxy(UINT64_MAX);
-  }
-
   static AddressAndKey metadata_key(ContractAddress const &addr)
   {
     return AddressAndKey{.address = addr,

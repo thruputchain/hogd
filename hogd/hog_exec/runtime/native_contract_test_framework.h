@@ -496,7 +496,9 @@ public:
     };
   }
 
-  PerTransactionDatabaseProxy make_new_per_tx_db_proxy(TransactionID tx_id)
+  // The default (and any max value) allocates a fresh tx id.
+  PerTransactionDatabaseProxy make_new_per_tx_db_proxy(
+      TransactionID tx_id = std::numeric_limits<TransactionID>::max())
   {
     assert(db_proxy_);
     if (tx_id == std::numeric_limits<TransactionID>::max()) {

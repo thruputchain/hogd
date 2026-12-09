@@ -87,11 +87,6 @@ public:
         ConsumeUniquifierArgs{.uniquifier = nonce};
     return delta;
   }
-
-  auto make_new_per_tx_db_proxy()
-  {
-    return NativeContractTestFramework::make_new_per_tx_db_proxy(UINT64_MAX);
-  }
 };
 
 // Test RCQ reference leak: when try_reserve_consume() fails,

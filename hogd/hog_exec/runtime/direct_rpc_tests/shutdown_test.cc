@@ -14,14 +14,7 @@ namespace hogd {
 // pending transactions are closed.
 // NOLINTNEXTLINE(misc-multiple-inheritance,misc-use-internal-linkage)
 class ShutdownTest : public ::testing::Test,
-                     public NativeContractTestFramework {
-public:
-  PerTransactionDatabaseProxy make_new_per_tx_db_proxy()
-  {
-    return NativeContractTestFramework::make_new_per_tx_db_proxy(
-        std::numeric_limits<TransactionID>::max());
-  }
-};
+                     public NativeContractTestFramework {};
 
 TEST_F(ShutdownTest, AcceptedBlockUAF)
 {

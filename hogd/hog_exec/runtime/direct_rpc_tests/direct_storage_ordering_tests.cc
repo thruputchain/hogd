@@ -33,11 +33,6 @@ public:
 
   const StorageCostModel *cost_model_;
 
-  PerTransactionDatabaseProxy make_new_per_tx_db_proxy()
-  {
-    return NativeContractTestFramework::make_new_per_tx_db_proxy(UINT64_MAX);
-  }
-
   constexpr static BorrowedContractBatch empty_contract_batch()
   {
     static const BorrowedContractBatch::hash_set_t kEmptyHashes;

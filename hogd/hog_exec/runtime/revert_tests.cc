@@ -599,7 +599,7 @@ TEST_F(RevertTest, ManualRevertTryInvokeWithConflictPreservesAbortBuffer)
   // Create a conflicting reservation on kConflictKey from another transaction.
   auto conflict_addrkey =
       make_contract_data_addrkey(kAddrChild, "conflict_key");
-  auto locker_tx = make_new_per_tx_db_proxy(UINT64_MAX);
+  auto locker_tx = make_new_per_tx_db_proxy();
   locker_tx.add_delta(conflict_addrkey, make_bytestring_delta("locker"),
                       std::to_underlying(StorageDeltaFlags::None));
   auto lock_res = locker_tx.try_push_current_subtransaction()();
