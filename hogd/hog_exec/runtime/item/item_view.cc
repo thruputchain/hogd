@@ -305,7 +305,6 @@ RetrocausalQueueItem::get_next_item(ExecutionModeData &execution_mode_data,
             .max_fully_consumed_block_number = next_block->block_number;
         queue_delta_.consume->past_block_consume.partial_consumed_number = 0;
       }
-      past_block_consumed_count_++;
     }
 
     // Pointer into the snapshot block, which outlives the transaction.
@@ -541,15 +540,6 @@ RetrocausalQueueItem::get_next_self_entry(uint32_t index) const
 }
 
 StorageDelta
-ReplayCacheItem::get_delta() const
-{
-  auto delta = StorageDelta(StorageDeltaType::kDeltaTypeConsumeUniquifier);
-  delta.consume_uniquifier_args() =
-      ConsumeUniquifierArgs{.uniquifier = consumed_uniquifier_};
-  return delta;
-}
-
-StorageDelta
 AddressAuthDataItem::get_delta() const
 {
   auto delta = StorageDelta(StorageDeltaType::kDeltaTypeAuthDataChange);
@@ -583,16 +573,6 @@ AddressAuthDataItem::operator=(AddressAuthDataItem const &other)
   internal_auth_data_ =
       std::make_unique<InternalAuthData>(*other.internal_auth_data_);
   return *this;
-}
-
-std::optional<ItemViewType>
-UnmodifiedItem::get_item_type() const
-{
-  assert(base_item_.has_value());
-  assert(base_item_.value());
-  return base_item_ // NOLINT(bugprone-unchecked-optional-access)
-      .value()
-      ->type();
 }
 
 x23::MaybeAsync<SystemStatus<void>>

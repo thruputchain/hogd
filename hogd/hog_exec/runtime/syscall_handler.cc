@@ -749,11 +749,14 @@ SystemCallHandler::add_replay_nonce_delta()
   // Transaction constructor; a uniquifier without a root address would make the
   // access below undefined. Make that invariant explicit.
   assert(root_invoked_address_.has_value());
+  StorageDelta delta(StorageDeltaType::kDeltaTypeConsumeUniquifier);
+  delta.consume_uniquifier_args() =
+      ConsumeUniquifierArgs{.uniquifier = tx_uniquifier_.value()};
   // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
   db_proxy_.add_delta(AddressAndKey{.address = root_invoked_address_.value(),
                                     .key = StorageKey(
                                         StorageKeyType::ReplayCache)},
-                      ReplayCacheItem{tx_uniquifier_.value()}.get_delta(),
+                      std::move(delta),
                       std::to_underlying(StorageDeltaFlags::None));
 }
 

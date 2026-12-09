@@ -17,7 +17,6 @@ enum class ItemViewType {
   kNNInt,
   kRetrocausalQueue,
   kNativeTokenBalance,
-  kReplayCache,
   kAddressAuthData,
 };
 

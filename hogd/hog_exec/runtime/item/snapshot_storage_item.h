@@ -203,14 +203,9 @@ private:
     RetrocausalQueueMetadata metadata_;
   };
 
-  struct ReplayCacheEntry {
-    constexpr static ItemViewType kItemType = ItemViewType::kReplayCache;
-  };
-
   using variant_type =
       std::variant<BytestringEntry, NNIntEntry, RetrocausalQueueEntry,
-                   DeletedEntry, NativeTokenBalanceEntry, ReplayCacheEntry,
-                   AddressAuthDataEntry>;
+                   DeletedEntry, NativeTokenBalanceEntry, AddressAuthDataEntry>;
 
 public:
   // Map what the database returned for a key to its entry variant: the wire

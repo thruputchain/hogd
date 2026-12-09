@@ -45,8 +45,6 @@ SnapshotStorageItem::make_contract_key_variant(WireStorageItem item)
   case StorageItemType::kItemTypeRetrocausalQueue:
     return variant_type{std::in_place_type<RetrocausalQueueEntry>,
                         std::move(item.metadata())};
-  case StorageItemType::kItemTypeReplayCacheData:
-    return variant_type{std::in_place_type<ReplayCacheEntry>};
   default:
     error("Unrecoverable: unsupported wire item type {} for ContractData key",
           static_cast<int>(item.type()));

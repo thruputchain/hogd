@@ -154,30 +154,7 @@ private:
   // count of retrocausally consumed entries from other transactions
   uint16_t locally_consumed_index_ = 0;
 
-  // For (in future PR) tracking storage costs
-  uint32_t past_block_consumed_count_ = 0;
-
   const SnapshotStorageItem *base_item_;
-};
-
-class ReplayCacheItem {
-public:
-  ReplayCacheItem(Uniquifier consumed_uniquifier)
-    : consumed_uniquifier_(consumed_uniquifier)
-  {}
-
-  ReplayCacheItem(ReplayCacheItem &&other) noexcept = default;
-  ReplayCacheItem &operator=(ReplayCacheItem &&other) noexcept = default;
-  ReplayCacheItem(ReplayCacheItem const &other) = default;
-  ReplayCacheItem &operator=(ReplayCacheItem const &other) = default;
-
-  StorageDelta get_delta() const;
-  [[nodiscard]] constexpr static SyscallStatus<void> validate() { return {}; }
-
-  constexpr static ItemViewType kItemType = ItemViewType::kReplayCache;
-
-private:
-  Uniquifier consumed_uniquifier_;
 };
 
 class AddressAuthDataItem {
@@ -244,8 +221,6 @@ public:
     }
     return std::nullopt;
   }
-
-  std::optional<ItemViewType> get_item_type() const;
 
   // Populates base_item_ from the snapshot cache.  Answers with no coroutine
   // frame on a cache hit; only a miss allocates and suspends on the database.
@@ -392,7 +367,7 @@ public:
 
 private:
   std::variant<UnmodifiedItem, DeletedItem, BytestringItem, NNIntItem,
-               NativeTokenBalanceItem, RetrocausalQueueItem, ReplayCacheItem,
+               NativeTokenBalanceItem, RetrocausalQueueItem,
                AddressAuthDataItem>
       delta_args_;
   StorageDeltaFlagSet flags_ = std::to_underlying(StorageDeltaFlags::None);

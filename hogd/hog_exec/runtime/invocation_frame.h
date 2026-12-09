@@ -264,12 +264,6 @@ public:
     child_forwarded_auth_tokens_ = std::move(token_ids);
   }
 
-  void
-  set_returned_auth_token_ids(std::vector<uint32_t> &&returned_auth_token_ids)
-  {
-    returned_auth_token_ids_ = std::move(returned_auth_token_ids);
-  }
-
 private:
   ContractAddress address_;
   Calldata calldata_;
