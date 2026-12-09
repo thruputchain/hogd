@@ -5,7 +5,6 @@
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
-#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
@@ -73,12 +72,6 @@ template<typename R, typename... Args> struct CalldataArgs<R (*&&)(Args...)> {
   using return_t = std::conditional_t<std::is_same_v<R, void>, std::tuple<>, R>;
 };
 
-constexpr static std::array<std::pair<std::string_view, SerializationFormat>, 2>
-    kSerializationFormatLookup = {
-        std::pair{"txs", SerializationFormat::kTxs},
-        std::pair{"cxs", SerializationFormat::kCxs},
-};
-
 } // namespace detail
 
 template<typename T>
@@ -94,40 +87,16 @@ concept is_contract_trait = requires {
   {
     std::tuple_size_v<typename T::export_types>
   } -> std::convertible_to<size_t>;
+  { T::kSerializationFormat } -> std::convertible_to<SerializationFormat>;
+  // The SDK's entrypoint ids, one per export name, in kExportNames order.
+  {
+    T::kEntrypoints
+  } -> std::convertible_to<std::array<MethodID, T::kExportNames.size()>>;
 } && requires {
   std::tuple_size_v<typename T::export_types> == T::kExportNames.size();
 };
 
 template<is_contract_trait ContractTrait> class ContractTraitMeta {
-
-  constexpr static size_t
-  get_serialization_format_index(std::string_view format)
-  {
-    for (size_t i = 0; i < detail::kSerializationFormatLookup.size(); ++i) {
-      if (detail::kSerializationFormatLookup[i].first == format) {
-        return i;
-      }
-    }
-    return std::numeric_limits<size_t>::max();
-  }
-
-  constexpr static SerializationFormat get_format_or_default()
-  {
-    if constexpr (requires {
-                    {
-                      ContractTrait::kSerializationFormat
-                    } -> std::convertible_to<std::string_view>;
-                  }) {
-      constexpr auto kIndex =
-          get_serialization_format_index(ContractTrait::kSerializationFormat);
-      static_assert(kIndex != std::numeric_limits<size_t>::max(),
-                    "Invalid serialization format");
-      return detail::kSerializationFormatLookup[kIndex].second;
-    }
-    else {
-      return SerializationFormat::kTxs;
-    }
-  }
 
   // the type of the i'th exported function,
   // (ordered by their listing in ContractTrait::kExportNames)
@@ -152,7 +121,7 @@ template<is_contract_trait ContractTrait> class ContractTraitMeta {
 
 public:
   constexpr static SerializationFormat kSerializationFormat =
-      get_format_or_default();
+      ContractTrait::kSerializationFormat;
 
   // Loads the contract's compiled RV32 artifact (<name>.rv32a, derived from
   // kRv32File) as a kRv32 contract.
@@ -169,45 +138,31 @@ public:
 
   template<StringLiteral Name> static ContractEntrypointID entrypoint()
   {
-    if constexpr (requires { ContractTrait::kEntrypoints; }) {
-      // The generated kEntrypoints constants are the source of truth: the SDK
-      // derives them from the UTF-8 method-name preimages. Convert the
-      // canonical MethodID back to a ContractEntrypointID and return
-      // that; the re-derivation below is retained only as a debug cross-check.
-      // See hogd issue #2678.
-      auto canonical = entrypoint_from_method_id(
-          ContractTrait::kEntrypoints[kLookupIndex<Name>]);
-      // Debug cross-check: the host independently re-derives from the trait's
-      // u8"" metadata and must match the generated kEntrypoints. Both hash the
-      // same UTF-8 bytes (kTraitName/kVersion/kExportNames are u8""), so this
-      // holds regardless of -fexec-charset. See hogd issue #2678, #2898.
-      x23assert(canonical ==
-                sdk_entrypoint_derivation(
-                    ContractTrait::kTraitName, ContractTrait::kVersion,
-                    ContractTrait::kExportNames[kLookupIndex<Name>]));
-      return canonical;
-    }
-    else {
-      return sdk_entrypoint_derivation(
-          ContractTrait::kTraitName, ContractTrait::kVersion,
-          ContractTrait::kExportNames[kLookupIndex<Name>]);
-    }
+    // The generated kEntrypoints constants are the source of truth: the SDK
+    // derives them from the UTF-8 method-name preimages. Convert the
+    // canonical MethodID back to a ContractEntrypointID and return
+    // that; the re-derivation below is retained only as a debug cross-check.
+    // See hogd issue #2678.
+    auto canonical = entrypoint_from_method_id(
+        ContractTrait::kEntrypoints[kLookupIndex<Name>]);
+    // Debug cross-check: the host independently re-derives from the trait's
+    // u8"" metadata and must match the generated kEntrypoints. Both hash the
+    // same UTF-8 bytes (kTraitName/kVersion/kExportNames are u8""), so this
+    // holds regardless of -fexec-charset. See hogd issue #2678, #2898.
+    x23assert(canonical ==
+              sdk_entrypoint_derivation(
+                  ContractTrait::kTraitName, ContractTrait::kVersion,
+                  ContractTrait::kExportNames[kLookupIndex<Name>]));
+    return canonical;
   }
 
-  // Canonical MethodID for the named entrypoint.
-  //
-  // When the generated trait exposes numeric `kEntrypoints` constants, those
-  // are the source of truth: the SDK derives them from the UTF-8 method-name
-  // preimages. Returning the constant directly avoids re-hashing at every call.
-  // See hogd issue #2579.
+  // Canonical MethodID for the named entrypoint: the generated `kEntrypoints`
+  // constant, which the SDK derives from the UTF-8 method-name preimages.
+  // Returning the constant directly avoids re-hashing at every call. See hogd
+  // issue #2579.
   template<StringLiteral Name> static MethodID method_id()
   {
-    if constexpr (requires { ContractTrait::kEntrypoints; }) {
-      return ContractTrait::kEntrypoints[kLookupIndex<Name>];
-    }
-    else {
-      return sdk_method_id(entrypoint<Name>());
-    }
+    return ContractTrait::kEntrypoints[kLookupIndex<Name>];
   }
 
   template<StringLiteral Name, typename... Args>
