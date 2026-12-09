@@ -462,13 +462,12 @@ footprint_bound(FlaggedStorageDelta const &fd)
 
 // Bytes of the try_push_new_subtransaction request that count against the cap
 // but are NOT per-delta: the rpc_msg header, the BlockID and TransactionID
-// args, the StorageDeltaBatch Vec length prefix, the root flag, the
-// SubtransactionID, and the SubtransactionMerges Vec length prefix.
-// footprint_bound accounts for the FlaggedStorageDeltas themselves, and
-// merges_bound for the merges.
-constexpr size_t kMessageOverhead =
-    kXdrMax<x23::rpc_msg> + kXdrMax<BlockID> + kXdrMax<TransactionID> +
-    kXdrWord + kXdrMax<bool> + kXdrMax<SubtransactionID> + kXdrWord;
+// args, the StorageDeltaBatch Vec length prefix, the SubtransactionID, and the
+// SubtransactionMerges Vec length prefix. footprint_bound accounts for the
+// FlaggedStorageDeltas themselves; each merge costs one more word.
+constexpr size_t kMessageOverhead = kXdrMax<x23::rpc_msg> + kXdrMax<BlockID> +
+                                    kXdrMax<TransactionID> + kXdrWord +
+                                    kXdrMax<SubtransactionID> + kXdrWord;
 static_assert(kMessageOverhead < kExecToDbMessageCap);
 constexpr size_t kMaxSubtransactionPushFootprint =
     kExecToDbMessageCap - kMessageOverhead;
@@ -482,16 +481,6 @@ constexpr size_t kMaxSubtransactionPushFootprint =
 // footprint_bound over the WHOLE batch, whose key count is unbounded.)
 static_assert(kXdrMax<FlaggedStorageDelta> <= kMaxSubtransactionPushFootprint,
               "the largest possible single delta must fit one push");
-
-// The merges themselves, one word each, charged as sent: the list has no
-// maximum, and only a proposal-mode TryInvoke push sends any, about one per
-// open frame. The root commit sends none in any mode, so validation never
-// refuses a push the proposer's message fit.
-size_t
-merges_bound(SubtransactionMerges const &merges)
-{
-  return kXdrWord * merges.size();
-}
 
 } // namespace
 
@@ -518,8 +507,7 @@ DatabaseProxy::try_push_new_subtransaction(
            "footprint_bound overload for the changed delta layout");
     footprint += bound;
   }
-  assert(merges_bound(merges) + kXdrWord == x23::xdr_size(merges));
-  const size_t overhead = kMessageOverhead + merges_bound(merges);
+  const size_t overhead = kMessageOverhead + (kXdrWord * merges.size());
   if (footprint + overhead > max_message_bytes) {
     debug("rejecting subtransaction push as a conflict: delta-batch footprint "
           "{} + message overhead {} exceeds max_subtransaction_output_bytes {}",

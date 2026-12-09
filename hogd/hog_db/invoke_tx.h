@@ -95,6 +95,10 @@ public:
   int create_savepoint(uint32_t id);
   // rollback_to_savepoint restores the transaction state to a savepoint.
   void rollback_to_savepoint(int depth);
+  // release_savepoint removes a savepoint and frees its associated resources.
+  // If other savepoints were made after this savepoint, they will be removed
+  // as well.
+  void release_savepoint(int depth);
   // merge_savepoints merges each savepoint named in [ids] into the one
   // directly below it, which keeps its own id and then holds the latest
   // version of every change made in either. Rolling back past the merged
