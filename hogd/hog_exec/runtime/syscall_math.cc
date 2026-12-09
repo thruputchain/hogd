@@ -1,7 +1,5 @@
 #include "hogd/hog_exec/runtime/syscall_inner.h"
 
-#include <utility>
-
 #include "ffi_enums.hh"
 #include "hogd/base/types.h"
 #include "hogd/base/wide_math.h"

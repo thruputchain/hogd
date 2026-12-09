@@ -5,7 +5,6 @@
 #include <cstring>
 #include <span>
 #include <type_traits>
-#include <utility>
 
 #include "ffi_enums.hh"
 #include "hogd/base/log.h"
