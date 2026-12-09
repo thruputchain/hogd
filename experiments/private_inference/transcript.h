@@ -18,6 +18,7 @@ class Transcript {
   std::vector<unsigned char> frame;
   size_t input_count{};
   std::optional<Wiring> wiring;
+  bool wide;
   uint32_t gates_in_frame{};
   static void write(FILE *file, const void *data, size_t n)
   {
@@ -50,12 +51,16 @@ class Transcript {
   }
 
 public:
-  explicit Transcript(const char *path, bool shared = false) : dir(path)
+  explicit Transcript(const char *path, bool shared = false,
+                      bool extended = false)
+    : dir(path), wide(extended)
   {
+    if (wide && !shared)
+      throw std::runtime_error("extended sessions require --export-shared");
     if (::mkdir(path, 0700) != 0)
       throw std::runtime_error("expected a fresh session directory");
     if (shared)
-      wiring.emplace();
+      wiring.emplace(nullptr, wide);
     program = std::fopen((dir / "program").c_str(), "wbx");
     inputs = std::fopen((dir / "inputs").c_str(), "wbx");
     outputs = std::fopen((dir / "decoder.private").c_str(), "wbx");
@@ -100,6 +105,10 @@ public:
   {
     unsigned char id[]{(unsigned char)reg, (unsigned char)(reg >> 8)};
     write(outputs, id, 2);
+    if (wide) {
+      unsigned char high = reg >> 16;
+      write(outputs, &high, 1);
+    }
     write(outputs, &zero, 16);
     write(outputs, &one, 16);
   }

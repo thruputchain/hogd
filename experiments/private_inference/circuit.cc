@@ -30,10 +30,18 @@ constant(int64_t v)
 // Input contains only the pinned, public, integer model representation.
 struct Reader {
   std::ifstream in;
+  int positions = 8;
   explicit Reader(const char *path) : in(path, std::ios::binary)
   {
     char magic[8];
-    if (!in.read(magic, 8) || std::string_view(magic, 8) != "GH2PC001")
+    if (!in.read(magic, 8))
+      throw std::runtime_error("short integer model");
+    if (std::string_view(magic, 8) == "GH2PC002") {
+      positions = number();
+      if (positions < 5 || positions > 512)
+        throw std::runtime_error("invalid model context length");
+    }
+    else if (std::string_view(magic, 8) != "GH2PC001")
       throw std::runtime_error("invalid integer model");
   }
   int32_t number()
@@ -312,8 +320,8 @@ clear_id(Word id)
 void
 generate(Reader &r, char **ids)
 {
-  auto embedding = r.numbers(512 * 64), cos = r.numbers(32),
-       sin = r.numbers(32);
+  auto embedding = r.numbers(512 * 64), cos = r.numbers(4 * r.positions),
+       sin = r.numbers(4 * r.positions);
   std::vector<Layer> layers;
   for (int i = 0; i < 5; ++i)
     layers.emplace_back(r);
@@ -337,7 +345,7 @@ generate(Reader &r, char **ids)
       token.w[bit] = ctx.input((num >> bit) & 1); // private input wires
     tokens.push_back(token);
   }
-  for (int pos = 0; pos < 8; ++pos) {
+  for (int pos = 0; pos < r.positions; ++pos) {
     Vector x;
     for (int i = 0; i < 64; ++i)
       x.push_back(embeddings[i](tokens[pos]));
@@ -389,10 +397,10 @@ int
 main(int argc, char **argv)
 {
   if (argc == 4 && std::string_view(argv[2]) == "--build-schedule") {
-    inference::Wiring wiring(argv[3]);
+    Reader r(argv[1]);
+    inference::Wiring wiring(argv[3], r.positions > 8);
     ctx.wiring = &wiring;
     ctx.start(false);
-    Reader r(argv[1]);
     char dummy[] = "0";
     std::array<char *, 4> ids{dummy, dummy, dummy, dummy};
     generate(r, ids.data());
@@ -408,11 +416,12 @@ main(int argc, char **argv)
         return 2;
       ids[i] = input[i].data();
     }
-    inference::Transcript packet(argv[3], std::string_view(argv[2]) ==
-                                              "--export-shared");
+    Reader r(argv[1]);
+    inference::Transcript packet(argv[3],
+                                 std::string_view(argv[2]) == "--export-shared",
+                                 r.positions > 8);
     ctx.packet = &packet;
     ctx.start(true);
-    Reader r(argv[1]);
     generate(r, ids.data());
     packet.finish();
     return 0;

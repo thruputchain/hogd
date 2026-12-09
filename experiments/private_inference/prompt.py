@@ -21,9 +21,9 @@ def main():
     try:
         ids = [int(word) for word in text.split()]
     except ValueError:
-        parser.error("expected four decimal token IDs")
-    if len(ids) != 4 or any(i < 0 or i >= len(tokenizer.pieces) for i in ids):
-        parser.error("expected four IDs in the range 0 through 511")
+        parser.error("expected decimal token IDs")
+    if not ids or any(i < 0 or i >= len(tokenizer.pieces) for i in ids):
+        parser.error("expected IDs in the range 0 through 511")
     # IDs 3..258 are the checkpoint tokenizer's raw byte fallback tokens.
     pieces = [bytes([i-3]) if 3 <= i < 259 else tokenizer.pieces[i] for i in ids]
     sys.stdout.buffer.write(b"".join(pieces) + b"\n")

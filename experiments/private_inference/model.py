@@ -176,15 +176,17 @@ class Model:
             return int(np.argmax(scores))
 
 
-def generate(model, prompt):
+def generate(model, prompt, output_tokens=4):
+    if not 1 <= output_tokens <= CONTEXT - 4:
+        raise ValueError("generation exceeds model context")
     if len(prompt) != 4 or any(i < 0 or i >= VOCAB for i in prompt):
         raise ValueError("the demo requires exactly four token IDs in [0, 512)")
     tokens = [1, *prompt]
-    for pos in range(8):
+    for pos in range(4 + output_tokens):
         nxt = model.step(tokens[pos], pos, pos >= 4)
         if nxt is not None:
             tokens.append(nxt)
-    return tokens[-4:]
+    return tokens[5:]
 
 
 def main():
@@ -192,17 +194,18 @@ def main():
     p.add_argument("checkpoint")
     p.add_argument("tokenizer")
     p.add_argument("prompt")
+    p.add_argument("--output-tokens", type=int, default=4)
     args = p.parse_args()
     tokenizer = Tokenizer(args.tokenizer)
     prompt = tokenizer.encode(args.prompt)
     weights = load_weights(args.checkpoint)
     model = Model(weights, True)
-    result = generate(model, prompt)
+    result = generate(model, prompt, args.output_tokens)
     # One AND per carry via majority(a,b,c) = a XOR ((a XOR b) AND (a XOR c)).
     # The high carry is discarded in a 32-bit sum.
     gates = 31 * model.accum_adds
     print(json.dumps(dict(prompt_ids=prompt, quantized=result,
-                          fp32=generate(Model(weights, False), prompt),
+                          fp32=generate(Model(weights, False), prompt, args.output_tokens),
                           accumulation_and_gates=gates, accumulation_table_bytes=gates * 32,
                           minimum_64k_calls=math.ceil(gates * 32 / 65536)), indent=2))
 
