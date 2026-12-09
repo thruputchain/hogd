@@ -13,7 +13,6 @@
 #include "hogd/hog_exec/runtime/native_contract_test_framework.h"
 #include "hogd/hog_exec/runtime/rv32/rv32_contract.h"
 #include "invoke_args.hh"
-#include "rpc_types.hh"
 #include "syscall.hh"
 #include "syscall_error.hh"
 #include "transaction.hh"
@@ -79,12 +78,6 @@ empty_return_entry(GasAmount gas)
 // NOLINTNEXTLINE(misc-use-internal-linkage)
 class ErrorTraceTest : public ::testing::Test,
                        public NativeContractTestFramework {
-public:
-  ErrorTraceTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
 protected:
   Rv32Context runtime_context_;
 
@@ -124,11 +117,11 @@ TEST_F(ErrorTraceTest, GetReturnedBufferPrecedenceTraceIsExact)
     // written.
     SyscallTraceBody body(SyscallNo::kGetReturnedBuffer);
     expected.push_back(make_entry(
-        98'781, 98'781 - kSyscallBaseCost, std::move(body),
+        98'790, 98'790 - kSyscallBaseCost, std::move(body),
         status_with(
             SyscallErrorCode::kSyscallErrorCodeNoReturnBufferAvailable)));
   }
-  expected.push_back(empty_return_entry(98'684));
+  expected.push_back(empty_return_entry(98'683));
 
   ASSERT_NE(handler.get_trace(), nullptr);
   ASSERT_EQ(handler.get_trace()->system_calls, expected)
@@ -166,7 +159,7 @@ TEST_F(ErrorTraceTest, UnownedTokenLosesToReentranceTraceIsExact)
     body.get_current_address().outputs =
         SyscallGetCurrentAddressOutputs{.address = addr};
     expected.push_back(
-        make_entry(98'907, 98'907 - kSyscallBaseCost, std::move(body),
+        make_entry(98'897, 98'897 - kSyscallBaseCost, std::move(body),
                    status_with(SyscallErrorCode::kSyscallErrorCodeNone)));
   }
   {
@@ -183,10 +176,10 @@ TEST_F(ErrorTraceTest, UnownedTokenLosesToReentranceTraceIsExact)
         .flags = 0,
     };
     expected.push_back(
-        make_entry(98'806, 98'806 - kSyscallBaseCost, std::move(body),
+        make_entry(98'786, 98'786 - kSyscallBaseCost, std::move(body),
                    status_with(SyscallErrorCode::kSyscallErrorCodeReentrance)));
   }
-  expected.push_back(empty_return_entry(98'696));
+  expected.push_back(empty_return_entry(98'666));
 
   ASSERT_NE(handler.get_trace(), nullptr);
   ASSERT_EQ(handler.get_trace()->system_calls, expected)

@@ -4,6 +4,7 @@
 
 #include <atomic>
 #include <optional>
+#include <type_traits>
 #include <utility>
 
 #include "db_conflict.hh"
@@ -90,7 +91,9 @@ public:
   HogDbStatus<int128_t> commit_change(ItemLock &lock, const ItemKey &key,
                                       ItemChange change);
 
-  void release_balance(const Address &addr, int128_t delta);
+  // Returns kStaleBlock if the credit cannot be admitted because a sibling
+  // invalidated this block and published to the live balance.
+  HogDbStatus<void> release_balance(const Address &addr, int128_t delta);
 
   HogDbStatus<int128_t> read_nnint128_base(const ItemKey &key);
   HogDbStatus<int128_t> read_balance_base(const Address &addr);
@@ -140,7 +143,11 @@ private:
 
   HogDbDAO &db_;
   StorageCostModel cost_model_;
-  ConcurrentMap<Address, ItemLock, SipHash24Hasher> addr_balance_locks_;
+  // Skips ItemLock destructors: only balance locks, which own nothing, reach
+  // this map (see the static_asserts below).
+  ConcurrentMap<Address, ItemLock, SipHash24Hasher,
+                ValueDisposal::kSkipDestructors>
+      addr_balance_locks_;
   ConcurrentMap<ItemKey, ItemLock, SipHash24Hasher> item_locks_;
   BackgroundCommitWorker &background_commit_worker_;
   BlockHeight block_height_;
@@ -164,5 +171,9 @@ private:
 // 192 on x86 (kCacheLineSize=64), 256 on aarch64 (kCacheLineSize=256).
 static_assert(sizeof(ConcurrentMap<Address, ItemLock>::value_bucket_t) <= 256);
 static_assert(sizeof(ConcurrentMap<ItemKey, ItemLock>::value_bucket_t) <= 256);
+
+// addr_balance_locks_ never destroys the states a balance change installs.
+static_assert(std::is_trivially_destructible_v<BalanceLock>);
+static_assert(std::is_trivially_destructible_v<ExclusiveLock>);
 
 } // namespace hogd

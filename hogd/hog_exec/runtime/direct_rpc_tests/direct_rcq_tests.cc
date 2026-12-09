@@ -24,11 +24,6 @@ namespace hogd {
 class DirectRCQTests : public ::testing::Test,
                        public NativeContractTestFramework {
 public:
-  DirectRCQTests()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
   void SetUp() override { cost_model_ = get_default_cost_model(); }
 
   StorageCostModel const *cost_model_;
@@ -1173,12 +1168,14 @@ TEST_F(DirectRCQTests, StressTypeTransitionDeleteRCQDeleteSameTx)
 
   // Step 4: Consume entries but drop Step 3's inserts from the cumulative
   // delta. This is invalid executor behavior (violates prefix property).
-  // ExclusiveLock now validates RCQ deltas via RetrocausalQueueLock delegation,
-  // so the invalid input is caught at lock time (consumed > live + added).
+  // The delta carries the ExclusiveLock flag: a permanently exclusive RCQ
+  // change is isolated, so ExclusiveLock checks at lock time that it consumes
+  // only what it inserted. (A change that is exclusive by narrowing alone is
+  // validated as on a shared lock, where the mismatch surfaces at block close.)
   tx.add_delta(key,
                make_rcq_consume_insert_delta(
                    0, 0, {make_rcq_entry({10}), make_rcq_entry({20})}, {}),
-               std::to_underlying(StorageDeltaFlags::None));
+               std::to_underlying(StorageDeltaFlags::ExclusiveLock));
   r = tx.try_push_current_subtransaction()();
   ASSERT_FALSE(r.has_value());
 }
@@ -1215,13 +1212,13 @@ TEST_F(DirectRCQTests, FailedRCQExclusiveUpgradeDoesNotPoisonPendingDeletion)
   ASSERT_TRUE(r.has_value() && r.value());
 
   // Recreate as an RCQ whose current-block consume references an entry that
-  // this delta does not add. The deletion->RCQ type change makes this a
-  // non-exclusive -> exclusive upgrade, and the RCQ exclusive validator
-  // rejects the mismatch as kInvalidExecutorBehavior.
+  // this delta does not add. The delta carries the ExclusiveLock flag, so
+  // this is a non-exclusive -> permanently exclusive upgrade, and the RCQ
+  // exclusive validator rejects the mismatch as kInvalidExecutorBehavior.
   tx.add_delta(key,
                make_rcq_consume_insert_delta(0, 0, {make_rcq_entry({0x99})},
                                              {make_rcq_entry({0x22})}),
-               std::to_underlying(StorageDeltaFlags::None));
+               std::to_underlying(StorageDeltaFlags::ExclusiveLock));
   r = tx.try_push_current_subtransaction()();
   ASSERT_FALSE(r.has_value());
 
@@ -1577,9 +1574,9 @@ TEST_F(DirectRCQTests, StressValidationPartialConsumeDecrement)
 //
 // In a single TX: subtransaction 1 does a consume_insert with a no-op consume
 // (max_fully_consumed=0, partial=0, current_block_consumed={}), then
-// subtransaction 2 does an insert-only delta. An honest executor's cumulative
-// delta never drops a consume, so narrow() returns kInvalidExecutorBehavior.
-// This test verifies the error is detected and propagated.
+// subtransaction 2 does an insert-only delta. The executor sends this after
+// deleting and recreating the queue; the consume removed no concurrent entry,
+// so narrow() accepts the drop.
 TEST_F(DirectRCQTests, StressConsumeInsertNoOpConsumeFollowedByInsertOnly)
 {
   setup_grant_storage_token(kContractAddress, 1'000'000'000);
@@ -1594,15 +1591,14 @@ TEST_F(DirectRCQTests, StressConsumeInsertNoOpConsumeFollowedByInsertOnly)
   auto r = tx.try_push_current_subtransaction()();
   ASSERT_TRUE(r.has_value() && r.value());
 
-  // Sub2: insert-only delta (no consume). An honest executor never drops a
-  // consume from its cumulative delta, so narrow() returns
-  // kInvalidExecutorBehavior.
+  // Sub2: insert-only delta (no consume).
   tx.add_delta(key,
                make_rcq_insert_delta(
                    {make_rcq_entry({10}), make_rcq_entry({20})}),
                std::to_underlying(StorageDeltaFlags::None));
   r = tx.try_push_current_subtransaction()();
-  ASSERT_FALSE(r.has_value());
+  ASSERT_TRUE(r.has_value() && r.value());
+  ASSERT_TRUE(tx.commit_transaction()().has_value());
 }
 
 // StressConsumeForwardThenBackwardInSubtransactions

@@ -1,0 +1,19 @@
+#include "hogd/hog_exec/runtime/syscall_inner.h"
+
+#include <cstddef>
+#include <span>
+
+#include "hogd/hog_exec/runtime/syscall_types.h"
+#include "syscall_error.hh"
+
+namespace hogd {
+
+// Not implemented yet: accepts any message and records nothing.
+// ProposalHeader::outbound_hash is left zero.
+SyscallInnerResult
+syscall_OutboundQueueInsert_inner(std::span<const std::byte> /*message*/)
+{
+  return {SyscallErrorCode::kSyscallErrorCodeNone, WrappedGasAmount{0}};
+}
+
+} // namespace hogd

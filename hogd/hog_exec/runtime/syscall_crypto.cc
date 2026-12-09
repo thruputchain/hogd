@@ -5,7 +5,6 @@
 #include <cstring>
 #include <span>
 #include <type_traits>
-#include <utility>
 
 #include "ffi_enums.hh"
 #include "hogd/base/log.h"
@@ -26,7 +25,7 @@ namespace hogd {
 
 // Computes the SHA256 hash of the input buffer and returns the gas cost
 // Returns: Status code and gas cost for the operation
-std::pair<HostFnStatus<SyscallErrorCode>, WrappedGasAmount>
+SyscallInnerResult
 syscall_SHA256_inner(SystemCallHandler &handler, WrappedGasAmount remaining_gas,
                      std::span<const std::byte> input_buffer,
                      SHA256Hash &output_hash)
@@ -48,7 +47,7 @@ syscall_SHA256_inner(SystemCallHandler &handler, WrappedGasAmount remaining_gas,
 };
 
 // Experimental API; encoding and pricing may change before stabilization.
-std::pair<HostFnStatus<SyscallErrorCode>, WrappedGasAmount>
+SyscallInnerResult
 syscall_Ristretto255Msm_inner(SystemCallHandler &handler,
                               WrappedGasAmount remaining_gas,
                               std::span<const std::byte> input_terms,
@@ -86,7 +85,7 @@ syscall_Ristretto255Msm_inner(SystemCallHandler &handler,
   return {SyscallErrorCode::kSyscallErrorCodeNone, gas};
 }
 
-std::pair<HostFnStatus<SyscallErrorCode>, WrappedGasAmount>
+SyscallInnerResult
 syscall_SHA256Update_inner(SystemCallHandler &handler,
                            WrappedGasAmount remaining_gas, uint32_t input_index,
                            std::span<const std::byte> input_buffer,
@@ -122,7 +121,7 @@ syscall_SHA256Update_inner(SystemCallHandler &handler,
   return {SyscallErrorCode::kSyscallErrorCodeNone, required_gas};
 }
 
-std::pair<HostFnStatus<SyscallErrorCode>, WrappedGasAmount>
+SyscallInnerResult
 syscall_SHA256Copy_inner(SystemCallHandler &handler, uint32_t input_src_index,
                          uint32_t input_dst_index)
 {
@@ -138,7 +137,7 @@ syscall_SHA256Copy_inner(SystemCallHandler &handler, uint32_t input_src_index,
           WrappedGasAmount{kSHA256StreamCost}};
 }
 
-std::pair<HostFnStatus<SyscallErrorCode>, WrappedGasAmount>
+SyscallInnerResult
 syscall_SHA256Finalize_inner(SystemCallHandler &handler, uint32_t input_index,
                              SHA256Hash &output_output)
 {
@@ -163,7 +162,7 @@ syscall_SHA256Finalize_inner(SystemCallHandler &handler, uint32_t input_index,
 // Verifies a cryptographic signature against a message using the provided
 // public key
 // Returns: Status code indicating if verification succeeded and gas cost
-std::pair<HostFnStatus<SyscallErrorCode>, WrappedGasAmount>
+SyscallInnerResult
 syscall_VerifySignature_inner(WrappedGasAmount remaining_gas,
                               int32_t input_scheme,
                               std::span<const std::byte> input_signature,

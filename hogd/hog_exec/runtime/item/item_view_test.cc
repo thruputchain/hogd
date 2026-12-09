@@ -45,22 +45,7 @@ protected:
   {
     assert(db_proxy_);
     AddressAndKey addrkey{};
-    auto entry = SnapshotStorageItem::make_variant(
-        WireStorageItem(StorageItemType::kItemTypeDeleted), addrkey.key);
-    CHECK(entry.has_value());
-    return std::make_unique<SnapshotStorageItem>(std::move(entry).value(),
-                                                 std::move(addrkey), BlockID{1},
-                                                 *db_proxy_);
-  }
-
-  std::unique_ptr<SnapshotStorageItem> make_empty_native_token_balance_item()
-  {
-    assert(db_proxy_);
-    AddressAndKey addrkey{.address = ContractAddress{},
-                          .key = StorageKey(
-                              StorageKeyType::FreeNativeTokenBalance)};
-    auto entry = SnapshotStorageItem::make_variant(
-        WireStorageItem(StorageItemType::kItemTypeDeleted), addrkey.key);
+    auto entry = SnapshotStorageItem::make_variant(std::nullopt, addrkey.key);
     CHECK(entry.has_value());
     return std::make_unique<SnapshotStorageItem>(std::move(entry).value(),
                                                  std::move(addrkey), BlockID{1},

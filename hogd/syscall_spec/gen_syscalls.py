@@ -137,7 +137,8 @@ errors:
   type: list of {code, description}
   required: no
   description: The error codes the syscall may return, beyond those any
-  syscall may (see is_allowed_error_code in syscall_entry_outer.h).
+  syscall may (see SyscallAllowedErrors::is_allowed_error_code
+  in syscall_meta_concept.h).
 
 inputs and outputs are lists of parameters, of the following yaml type. The
 logic is largely the same, except that inputs are const and outputs are not,
@@ -279,8 +280,7 @@ def gen_inner(syscall: dict, syscall_input_count: int) -> str:
     if name in ASYNC_SYSCALLS:
         result_type = "MaybeAsyncSyscallInnerResult"
     else:
-        result_type = ("std::pair<HostFnStatus<SyscallErrorCode>, "
-                       "WrappedGasAmount>")
+        result_type = "SyscallInnerResult"
 
     return f"""{result_type}
 syscall_{name}_inner({inner_arg_decls});

@@ -649,7 +649,7 @@ SystemCallHandler::try_commit_transaction()
   }
 
   // Root commit: push the accumulated delta batch in one HogDb subtransaction.
-  // The child TryInvoke depth cap reserves one slot for this push.
+  // HogDb leaves the last savepoint for this push.
   //
   // Validation mode pushes no per-frame subtransactions, so the root frame's
   // try_invoke_frame_count_ must still be 0 here. This is load-bearing: if a
@@ -670,7 +670,8 @@ SystemCallHandler::try_commit_transaction()
   // nonce makes try_acquire_frame_locks fail, rejecting the tx as a replay.
   add_replay_nonce_delta();
 
-  auto r = co_await last_frame.try_acquire_frame_locks(db_proxy_, observations);
+  auto r = co_await last_frame.try_acquire_frame_locks(db_proxy_, observations,
+                                                       /*root_commit=*/true);
   if (!r.has_value()) {
     co_return co_await abort_after_commit_failure(to_exec_result(
                                                       r.error().code()),
@@ -784,7 +785,7 @@ SystemCallHandler::commit_body_discarded(ExecResult success_result)
   // the transaction is not included.
   add_replay_nonce_delta();
 
-  auto push_res = co_await db_proxy_.try_push_current_subtransaction();
+  auto push_res = co_await db_proxy_.try_push_root_subtransaction();
   if (!push_res.has_value()) {
     // A system error (e.g. a stale block) leaves the HogDb InvokeTX open; abort
     // it before returning, mirroring the root-success lock-push failure path.
@@ -1502,6 +1503,39 @@ SystemCallHandler::resolve_runtime(ContractAddress const &addr)
       DeployedContract{*local_hash}, this);
 }
 
+x23::Async<SystemStatus<SyscallStatus<SHA256Hash>>>
+SystemCallHandler::get_contract_hash(ContractAddress const *addr)
+{
+  assert(!invocation_frame_stack_.empty());
+  const ContractAddress lookup_addr = addr ? *addr : get_current_address();
+
+  // resolve_runtime()'s lookups. Inserting into the block-scoped deployment
+  // cache can throw; treat that as Unrecoverable (#3363).
+  SystemStatus<const DeployedContractHash *> deployed_expect =
+      SystemError{SystemErrorCode::Unrecoverable};
+  try {
+    deployed_expect =
+        co_await snapshot_cache_.try_get_deployed_contract_hash(lookup_addr);
+  } catch (std::exception const &e) {
+    report_dropped_log(e.what());
+  } catch (...) {
+    report_dropped_log("unknown exception");
+  }
+  if (!deployed_expect) {
+    co_return deployed_expect.error();
+  }
+  if (const DeployedContractHash *deployed = *deployed_expect) {
+    co_return deployed->hash;
+  }
+  if (auto local = invocation_frame_stack_.lookup_locally_deployed_contract(
+          lookup_addr)) {
+    co_return local->hash;
+  }
+
+  // No Metadata key, so an invoke() of the address would fail too.
+  co_return SyscallError{SyscallErrorCode::kSyscallErrorCodeStorageKeyNotExist};
+}
+
 Calldata const &
 SystemCallHandler::get_calldata() const
 {
@@ -1678,7 +1712,7 @@ SystemCallHandler::deploy_contract(SHA256Hash const &nonce,
       static_get_deploy_address(get_current_address(), nonce, contract_hash);
 
   auto deploy_check_status =
-      co_await snapshot_cache_.try_get_deployed_contract(deploy_addr);
+      co_await snapshot_cache_.try_get_deployed_contract_hash(deploy_addr);
   if (!deploy_check_status) {
     co_return deploy_check_status.error();
   }
@@ -1759,21 +1793,20 @@ SystemCallHandler::get_bytestring(StorageKeyContractData const &storage_key)
                  0};
 }
 
-x23::Async<SystemStatus<SyscallStatus<void>>>
+SystemStatus<SyscallStatus<void>>
 SystemCallHandler::set_bytestring(StorageKeyContractData const &storage_key,
                                   std::span<const std::byte> input_bytestring)
 {
   CHECK(!is_read_only());
 
   if (input_bytestring.size() > config_params().max_bytestring_len) {
-    co_return SyscallError{
-        SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput};
+    return SyscallError{SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput};
   }
 
   auto *item_view = invocation_frame_stack_.get_item_view(storage_key);
   assert(item_view);
 
-  co_return item_view->set(BytestringItem(
+  return item_view->set(BytestringItem(
       {reinterpret_cast<const uint8_t *>(input_bytestring.data()),
        input_bytestring.size()}));
 }
@@ -1888,7 +1921,7 @@ SystemCallHandler::get_nnint(StorageKeyContractData const &storage_key,
                  0};
 }
 
-x23::Async<SystemStatus<SyscallStatus<void>>>
+SystemStatus<SyscallStatus<void>>
 SystemCallHandler::set_nnint(StorageKeyContractData const &storage_key,
                              std::optional<int128_t> set_value,
                              const int128_t &add_value)
@@ -1902,7 +1935,7 @@ SystemCallHandler::set_nnint(StorageKeyContractData const &storage_key,
   // is defined as equivalent to outputting set_add with set equal to
   // whatever the current database snapshot value is.  As such, it is correct to
   // overwrite the set value here with nullopt, in such a case.
-  co_return item_view->set(
+  return item_view->set(
       NNIntItem{.base_value_ =
                     set_value.has_value()
                         ? std::optional<int128_xdr>(to_xdr(*set_value))
@@ -1910,14 +1943,14 @@ SystemCallHandler::set_nnint(StorageKeyContractData const &storage_key,
                 .add_value_ = to_xdr(add_value)});
 }
 
-x23::Async<SystemStatus<SyscallStatus<void>>>
+SystemStatus<SyscallStatus<void>>
 SystemCallHandler::delete_object(StorageKeyContractData const &storage_key)
 {
   CHECK(!is_read_only());
 
   auto *item_view = invocation_frame_stack_.get_item_view(storage_key);
   assert(item_view);
-  co_return item_view->set(DeletedItem{});
+  return item_view->set(DeletedItem{});
 }
 
 SyscallStatus<void>
@@ -2113,55 +2146,6 @@ committed_value_is_not_a_queue(UnmodifiedItem const &unmodified_item)
   return type.has_value() && *type != ItemViewType::kRetrocausalQueue;
 }
 
-x23::Async<SystemStatus<StorageRead<QueueEntry>>>
-retrocausal_queue_peek_from_view(ItemView *item_view,
-                                 FrameItemKey const &item_key,
-                                 AddressAndKey const &addrkey,
-                                 StorageSnapshotCache &snapshot_cache,
-                                 RcqBlockLookupSet &block_lookups,
-                                 ExecutionModeData &execution_mode_data)
-{
-  using Read = StorageRead<QueueEntry>;
-
-  if (auto *queue_item = item_view->get<RetrocausalQueueItem>()) {
-    co_return co_await load_next_queue_entry(*queue_item, item_key,
-                                             block_lookups, execution_mode_data,
-                                             /*advance_cursor=*/false);
-  }
-
-  if (auto const *unmodified_item = item_view->get<UnmodifiedItem>()) {
-    if (auto loaded =
-            co_await ensure_loaded(*unmodified_item, snapshot_cache, item_key);
-        !loaded.has_value()) {
-      co_return loaded.error();
-    }
-    if (committed_value_is_not_a_queue(*unmodified_item)) {
-      co_return Read{
-          SyscallError{SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput},
-          0};
-    }
-    RetrocausalQueueItem queue_item(unmodified_item->base_item());
-    co_return co_await load_next_queue_entry(queue_item, item_key,
-                                             block_lookups, execution_mode_data,
-                                             /*advance_cursor=*/false);
-  }
-
-  if (item_view->get<DeletedItem>()) {
-    auto queue_item = co_await make_replaced_key_queue_item(
-        item_key, addrkey, item_view->get_retrocausally_consumed_count(),
-        snapshot_cache, execution_mode_data);
-    if (!queue_item.has_value()) {
-      co_return queue_item.error();
-    }
-    co_return co_await load_next_queue_entry(queue_item.value(), item_key,
-                                             block_lookups, execution_mode_data,
-                                             /*advance_cursor=*/false);
-  }
-
-  co_return Read{SyscallError{
-                     SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput},
-                 0};
-}
 } // namespace
 
 x23::Async<SystemStatus<SyscallStatus<void>>>
@@ -2204,18 +2188,22 @@ SystemCallHandler::retrocausal_queue_consume(StorageKeyContractData const &key,
   auto addrkey = invocation_frame_stack_.get_addrkey(key);
   auto *item_view = invocation_frame_stack_.get_item_view(item_key);
   assert(item_view);
+  const bool advance_cursor = !peek;
 
-  if (peek) {
-    co_return co_await retrocausal_queue_peek_from_view(item_view, item_key,
-                                                        addrkey,
-                                                        snapshot_cache_,
-                                                        rcq_block_lookups_,
-                                                        execution_mode_data_);
+  if (auto *queue_item = item_view->get<RetrocausalQueueItem>()) {
+    auto entry =
+        co_await load_next_queue_entry(*queue_item, item_key,
+                                       rcq_block_lookups_, execution_mode_data_,
+                                       advance_cursor);
+    if (advance_cursor) {
+      item_view->sync_retrocausally_consumed(*queue_item);
+    }
+    co_return entry;
   }
 
-  // For unmodified keys, probe with a local item first. Only persist
-  // into the view if an entry is found, so that a no-op consume on an
-  // absent key does not pin the storage type.
+  // Unmodified and deleted keys go through a local item, put in the view only
+  // when a consume finds an entry, so peeks and empty consumes change nothing.
+  std::optional<RetrocausalQueueItem> local_item;
   if (auto const *unmodified_item = item_view->get<UnmodifiedItem>()) {
     if (auto loaded =
             co_await ensure_loaded(*unmodified_item, snapshot_cache_, item_key);
@@ -2227,57 +2215,34 @@ SystemCallHandler::retrocausal_queue_consume(StorageKeyContractData const &key,
           SyscallError{SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput},
           0};
     }
-    RetrocausalQueueItem queue_item(unmodified_item->base_item());
-    auto entry =
-        co_await load_next_queue_entry(queue_item, item_key, rcq_block_lookups_,
-                                       execution_mode_data_,
-                                       /*advance_cursor=*/true);
-    if (entry.has_value() && entry.value().result.has_value()) {
-      auto set_status = item_view->set(queue_item);
-      if (!set_status.has_value()) {
-        co_return Read{set_status.error(), entry.value().load_gas};
-      }
-      item_view->sync_retrocausally_consumed(queue_item);
-    }
-    co_return entry;
+    local_item.emplace(unmodified_item->base_item());
   }
-
-  if (auto *queue_item = item_view->get<RetrocausalQueueItem>()) {
-    auto entry =
-        co_await load_next_queue_entry(*queue_item, item_key,
-                                       rcq_block_lookups_, execution_mode_data_,
-                                       /*advance_cursor=*/true);
-    item_view->sync_retrocausally_consumed(*queue_item);
-    co_return entry;
-  }
-
-  // Same treatment for deleted keys: a no-op consume should leave the
-  // key deleted rather than converting it to an empty RCQ.
-  if (item_view->get<DeletedItem>()) {
-    auto queue_item_res = co_await make_replaced_key_queue_item(
+  else if (item_view->get<DeletedItem>()) {
+    auto replaced = co_await make_replaced_key_queue_item(
         item_key, addrkey, item_view->get_retrocausally_consumed_count(),
         snapshot_cache_, execution_mode_data_);
-    if (!queue_item_res.has_value()) {
-      co_return queue_item_res.error();
+    if (!replaced.has_value()) {
+      co_return replaced.error();
     }
-    auto &queue_item = queue_item_res.value();
-    auto entry =
-        co_await load_next_queue_entry(queue_item, item_key, rcq_block_lookups_,
-                                       execution_mode_data_,
-                                       /*advance_cursor=*/true);
-    if (entry.has_value() && entry.value().result.has_value()) {
-      auto set_status = item_view->set(queue_item);
-      if (!set_status.has_value()) {
-        co_return Read{set_status.error(), entry.value().load_gas};
-      }
-      item_view->sync_retrocausally_consumed(queue_item);
-    }
-    co_return entry;
+    local_item.emplace(std::move(replaced.value()));
+  }
+  else {
+    co_return Read{SyscallError{
+                       SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput},
+                   0};
   }
 
-  co_return Read{SyscallError{
-                     SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput},
-                 0};
+  auto entry =
+      co_await load_next_queue_entry(*local_item, item_key, rcq_block_lookups_,
+                                     execution_mode_data_, advance_cursor);
+  if (advance_cursor && entry.has_value() && entry.value().result.has_value()) {
+    auto set_status = item_view->set(*local_item);
+    if (!set_status.has_value()) {
+      co_return Read{set_status.error(), entry.value().load_gas};
+    }
+    item_view->sync_retrocausally_consumed(*local_item);
+  }
+  co_return entry;
 }
 
 // == Native token syscalls ==
@@ -2390,14 +2355,13 @@ SystemCallHandler::get_native_token_balance(
   co_return Read{balance, load_gas};
 }
 
-x23::Async<SystemStatus<SyscallStatus<void>>>
+SystemStatus<SyscallStatus<void>>
 SystemCallHandler::modify_native_token_balance(
     ContractAddress const &contract_address, int128_t transfer_amount)
 {
   assert(!invocation_frame_stack_.empty());
   if (is_read_only()) {
-    co_return SyscallError{
-        SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput};
+    return SyscallError{SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput};
   }
 
   AddressAndKey addrkey{.address = contract_address,
@@ -2410,17 +2374,17 @@ SystemCallHandler::modify_native_token_balance(
   if (auto const *balance_item = item_view->get<NativeTokenBalanceItem>()) {
     auto current_add = from_xdr(balance_item->add_value_);
     if (integer_add_overflow(current_add, transfer_amount)) {
-      co_return SyscallError{
+      return SyscallError{
           SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput};
     }
     auto new_add = current_add + transfer_amount;
-    co_return item_view->set(NativeTokenBalanceItem(
+    return item_view->set(NativeTokenBalanceItem(
         NNIntItem{.base_value_ = balance_item->base_value_,
                   .add_value_ = to_xdr(new_add)}));
   }
 
   assert(item_view->get<UnmodifiedItem>());
-  co_return item_view->set(
+  return item_view->set(
       NativeTokenBalanceItem(NNIntItem{.base_value_ = std::nullopt,
                                        .add_value_ = to_xdr(transfer_amount)}));
 }
@@ -2463,30 +2427,29 @@ modify_auth_data(InvocationFrameStack &invocation_frame_stack,
 }
 } // namespace
 
-x23::Async<SystemStatus<SyscallStatus<void>>>
+SystemStatus<SyscallStatus<void>>
 SystemCallHandler::change_public_key_registration(uint32_t key_index,
                                                   PublicKeyConfigOpt new_key)
 {
   if (key_index >= kMaxSigners) {
-    co_return SyscallError{
-        SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput};
+    return SyscallError{SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput};
   }
 
   assert(!invocation_frame_stack_.empty());
-  co_return modify_auth_data(invocation_frame_stack_, get_current_address(),
-                             [&](AddressAuthDataItem &item) {
-                               item.change_public_key(key_index,
-                                                      std::move(new_key));
-                             });
+  return modify_auth_data(invocation_frame_stack_, get_current_address(),
+                          [&](AddressAuthDataItem &item) {
+                            item.change_public_key(key_index,
+                                                   std::move(new_key));
+                          });
 }
 
-x23::Async<SystemStatus<SyscallStatus<void>>>
+SystemStatus<SyscallStatus<void>>
 SystemCallHandler::set_address_required_weight(Weight required_weight)
 {
-  co_return modify_auth_data(invocation_frame_stack_, get_current_address(),
-                             [&](AddressAuthDataItem &item) {
-                               item.set_required_weight(required_weight);
-                             });
+  return modify_auth_data(invocation_frame_stack_, get_current_address(),
+                          [&](AddressAuthDataItem &item) {
+                            item.set_required_weight(required_weight);
+                          });
 }
 
 const AuthClaim &

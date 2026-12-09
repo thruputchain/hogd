@@ -33,7 +33,6 @@
 #include "invoke_args.hh"
 #include "invoke_flag.hh"
 #include "precompiles.hh"
-#include "rpc_types.hh"
 #include "syscall.hh"
 #include "syscall_error.hh"
 #include "transaction.hh"
@@ -45,12 +44,6 @@ namespace hogd {
 
 class ReadOnlyTest : public ::testing::Test,
                      public NativeContractTestFramework {
-public:
-  ReadOnlyTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
 protected:
   void SetUp() override
   {
