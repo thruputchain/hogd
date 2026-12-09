@@ -229,21 +229,8 @@ HogDbExecutorRpc::abort_transaction(BlockID block, TransactionID tx)
 
 TryPushSubtransactionResult
 HogDbExecutorRpc::try_push_new_subtransaction(BlockID block, TransactionID tx,
-                                              StorageDeltaBatch batch)
-{
-  return push_subtransaction(block, tx, std::move(batch), /*root=*/false);
-}
-
-TryPushSubtransactionResult
-HogDbExecutorRpc::try_push_root_subtransaction(BlockID block, TransactionID tx,
-                                               StorageDeltaBatch batch)
-{
-  return push_subtransaction(block, tx, std::move(batch), /*root=*/true);
-}
-
-TryPushSubtransactionResult
-HogDbExecutorRpc::push_subtransaction(BlockID block, TransactionID tx,
-                                      StorageDeltaBatch batch, bool root)
+                                              StorageDeltaBatch batch,
+                                              bool root)
 {
   if constexpr (is_debug_build()) {
     trace("Trying to push new subtransaction for block {} and transaction {}",

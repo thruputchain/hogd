@@ -483,30 +483,9 @@ static_assert(kXdrMax<FlaggedStorageDelta> <= kMaxSubtransactionPushFootprint,
 } // namespace
 
 x23::Async<SystemStatus<bool>>
-DatabaseProxy::try_push_new_subtransaction(BlockID block_id,
-                                           TransactionID tx_id,
-                                           StorageDeltaBatch const &delta_batch,
-                                           DbConflictResult *conflict_out,
-                                           size_t max_message_bytes)
-{
-  return push_subtransaction(block_id, tx_id, delta_batch, conflict_out,
-                             max_message_bytes, /*root=*/false);
-}
-
-x23::Async<SystemStatus<bool>>
-DatabaseProxy::try_push_root_subtransaction(
+DatabaseProxy::try_push_new_subtransaction(
     BlockID block_id, TransactionID tx_id, StorageDeltaBatch const &delta_batch,
-    DbConflictResult *conflict_out, size_t max_message_bytes)
-{
-  return push_subtransaction(block_id, tx_id, delta_batch, conflict_out,
-                             max_message_bytes, /*root=*/true);
-}
-
-x23::Async<SystemStatus<bool>>
-DatabaseProxy::push_subtransaction(BlockID block_id, TransactionID tx_id,
-                                   StorageDeltaBatch const &delta_batch,
-                                   DbConflictResult *conflict_out,
-                                   size_t max_message_bytes, bool root)
+    bool root, DbConflictResult *conflict_out, size_t max_message_bytes)
 {
   // Reject (as a concurrency-control conflict -- the existing `false`
   // lock-acquisition signal, surfaced as a nondeterministic-tx abort) any batch
@@ -538,11 +517,8 @@ DatabaseProxy::push_subtransaction(BlockID block_id, TransactionID tx_id,
     }
   }
   try {
-    auto res =
-        root ? co_await client_.try_push_root_subtransaction(block_id, tx_id,
-                                                             delta_batch)
-             : co_await client_.try_push_new_subtransaction(block_id, tx_id,
-                                                            delta_batch);
+    auto res = co_await client_.try_push_new_subtransaction(block_id, tx_id,
+                                                            delta_batch, root);
     co_await default_threadpool().bg();
     switch (res.error()) {
     case RPCError::kRPCNone:
@@ -663,12 +639,9 @@ PerTransactionDatabaseProxy::push_current_subtransaction(bool root)
   }
 
   last_push_conflict_ = DbConflictResult(DbDiagnosticLevel::kDbDiagnosticNone);
-  auto r = root ? co_await db_proxy_.try_push_root_subtransaction(
-                      block_id_, tx_id_, current_subtransaction_batch_,
-                      &last_push_conflict_, max_subtransaction_output_bytes_)
-                : co_await db_proxy_.try_push_new_subtransaction(
-                      block_id_, tx_id_, current_subtransaction_batch_,
-                      &last_push_conflict_, max_subtransaction_output_bytes_);
+  auto r = co_await db_proxy_.try_push_new_subtransaction(
+      block_id_, tx_id_, current_subtransaction_batch_, root,
+      &last_push_conflict_, max_subtransaction_output_bytes_);
   current_subtransaction_batch_.clear();
   co_return r;
 }

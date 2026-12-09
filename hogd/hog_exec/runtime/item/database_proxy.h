@@ -107,19 +107,14 @@ public:
   //
   // A batch whose request would exceed [max_message_bytes] is rejected as a
   // conflict without being sent.
+  //
+  // [root] marks the root commit's push, the only one hog_db lets take the
+  // last savepoint.
   [[nodiscard]] x23::Async<SystemStatus<bool>> try_push_new_subtransaction(
       BlockID block_id, TransactionID tx_id,
-      StorageDeltaBatch const &delta_batch,
+      StorageDeltaBatch const &delta_batch, bool root,
       DbConflictResult *conflict_out = nullptr,
       size_t max_message_bytes = kDefaultMaxSubtransactionOutputBytes);
-
-  // As try_push_new_subtransaction, for the root commit's push, which may
-  // take the last savepoint try_push_new_subtransaction leaves free.
-  [[nodiscard]] x23::Async<SystemStatus<bool>>
-  try_push_root_subtransaction(BlockID block_id, TransactionID tx_id,
-                               StorageDeltaBatch const &delta_batch,
-                               DbConflictResult *conflict_out,
-                               size_t max_message_bytes);
 
   // [new_contracts] is borrowed across the suspension; see above.
   [[nodiscard]] x23::Async<SystemStatus<void>>
@@ -144,12 +139,6 @@ public:
   close_viewing_snapshot(BlockID block_id);
 
 private:
-  [[nodiscard]] x23::Async<SystemStatus<bool>>
-  push_subtransaction(BlockID block_id, TransactionID tx_id,
-                      StorageDeltaBatch const &delta_batch,
-                      DbConflictResult *conflict_out, size_t max_message_bytes,
-                      bool root);
-
   // The async multiclient: a DB read suspends the calling coroutine instead of
   // parking its thread, which is what lets contract execution share the x23
   // ThreadPool rather than needing a DispatchPool of its own.  Still a
@@ -208,8 +197,8 @@ public:
     return push_current_subtransaction(/*root=*/false);
   }
 
-  // As above, for the root commit; see
-  // DatabaseProxy::try_push_root_subtransaction.
+  // As above, for the root commit's push, the only one hog_db lets take the
+  // last savepoint.
   [[nodiscard]] x23::Async<SystemStatus<bool>> try_push_root_subtransaction()
   {
     return push_current_subtransaction(/*root=*/true);
