@@ -146,8 +146,7 @@ private:
   template<SyscallNo Syscall, typename... Args>
   static auto parse_args(AliasGuard &guard, Args &&...args)
   {
-    using syscall_t = SyscallTypes<
-        std::remove_const_t<decltype(SyscallMeta<Syscall>::kInnerFunc)>>;
+    using syscall_t = SyscallTypesOf<SyscallMeta<Syscall>>;
     static_assert(sizeof...(Args) == syscall_t::kNumArgs);
     return [&]<size_t... Is>(std::index_sequence<Is...>) {
       // Braced so the arguments register with the guard left to right, as
