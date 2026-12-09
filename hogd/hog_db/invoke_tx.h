@@ -105,13 +105,10 @@ public:
   // directly below it, which keeps its own id and then holds the latest
   // version of every change made in either. Rolling back past the merged
   // savepoint still restores the state from before it, but the state between
-  // the two is discarded. Every id must be on the stack, none may be the
-  // bottom savepoint, and none may repeat; see can_merge_savepoints().
-  void merge_savepoints(std::span<const uint32_t> ids);
-  // Whether merge_savepoints() accepts [ids], with [pushed_id] counted as the
-  // next savepoint's.
-  bool can_merge_savepoints(std::span<const uint32_t> ids,
-                            uint32_t pushed_id) const;
+  // the two is discarded. Fails with kInvalidExecutorBehavior, changing
+  // nothing, if an id is not on the stack, is the bottom savepoint's, or
+  // repeats.
+  HogDbStatus<void> merge_savepoints(std::span<const uint32_t> ids);
 
   // The ids of the savepoints on the stack, from the bottom; increasing.
   std::span<const uint32_t> savepoint_ids() const { return savepoint_ids_; }

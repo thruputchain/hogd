@@ -5778,7 +5778,7 @@ TEST_F(HogDbTest, MergeSavepointsKeepsNewestAndRollsBackPastThem)
   ASSERT_TRUE(itx.sync_balance_locks());
 
   const std::array<uint32_t, 2> kMerges{2, 3};
-  itx.merge_savepoints(kMerges);
+  ASSERT_TRUE(itx.merge_savepoints(kMerges));
   EXPECT_EQ(itx.get_savepoint_head(), 1U);
   EXPECT_TRUE(std::ranges::equal(itx.savepoint_ids(), std::array{1U}));
   {
@@ -5837,7 +5837,7 @@ TEST_F(HogDbTest, MergeSavepointsKeepsUnlistedStarts)
     ASSERT_TRUE(itx.sync_balance_locks());
   }
   const std::array<uint32_t, 2> kMerges{5, 2};
-  itx.merge_savepoints(kMerges);
+  ASSERT_TRUE(itx.merge_savepoints(kMerges));
   EXPECT_EQ(itx.get_savepoint_head(), 3U);
   EXPECT_TRUE(std::ranges::equal(itx.savepoint_ids(), std::array{1U, 3U, 4U}));
 
@@ -5853,6 +5853,47 @@ TEST_F(HogDbTest, MergeSavepointsKeepsUnlistedStarts)
   expect_value(2);
   itx.rollback_to_savepoint(0);
   EXPECT_EQ(itx.read_bytes(key).error().code(), HogDbCode::kNotFound);
+}
+
+// A merge list naming a savepoint not on the stack, the bottom one, or one
+// twice is refused, and changes nothing.
+TEST_F(HogDbTest, MergeSavepointsRefusesBadIds)
+{
+  constexpr auto kNoFlags = std::to_underlying(StorageDeltaFlags::None);
+  auto value = [](uint8_t v) { return std::array<std::byte, 1>{std::byte{v}}; };
+
+  Address addr = make_address(kAddress + 80'005);
+  ItemKey key = make_item_key(addr, 1);
+  ASSERT_TRUE(db_.write_address_balance(addr, 10'000'000));
+
+  PerThreadARC<BlockTX> block_tx(
+      db_, cost_model_, background_commit_worker_, 1,
+      BlockExecutionMode::kBlockExecutionModeProposal,
+      static_cast<uint32_t>(kMaxSavepointDepth));
+  ASSERT_TRUE(block_tx.try_acquire_reference());
+  InvokeTX itx(block_tx);
+
+  for (uint8_t i = 1; i <= 3; ++i) {
+    ASSERT_EQ(itx.create_savepoint(), i);
+    auto v = value(i);
+    ASSERT_TRUE(itx.request_bytes(key, std::span(v), kNoFlags));
+    ASSERT_TRUE(itx.sync_balance_locks());
+  }
+  // Each list is refused even though its first id alone would merge.
+  for (auto const &bad :
+       {std::array<uint32_t, 2>{3, 7}, std::array<uint32_t, 2>{2, 1},
+        std::array<uint32_t, 2>{3, 3}}) {
+    auto res = itx.merge_savepoints(bad);
+    ASSERT_FALSE(res);
+    EXPECT_EQ(res.error().code(), HogDbCode::kInvalidExecutorBehavior);
+    EXPECT_EQ(itx.get_savepoint_head(), 3U);
+    EXPECT_TRUE(
+        std::ranges::equal(itx.savepoint_ids(), std::array{1U, 2U, 3U}));
+  }
+  itx.rollback_to_savepoint(2);
+  auto stored = itx.read_bytes(key);
+  ASSERT_TRUE(stored);
+  EXPECT_TRUE(std::ranges::equal(*stored, value(2)));
 }
 
 // A merged transaction commits its newest writes and the storage they cost.
@@ -5882,7 +5923,7 @@ TEST_F(HogDbTest, MergeSavepointsThenCommit)
     ASSERT_TRUE(itx.request_bytes(key, std::span(kLarge), kNoFlags));
     ASSERT_TRUE(itx.sync_balance_locks());
     const std::array<uint32_t, 1> kMerges{2};
-    itx.merge_savepoints(kMerges);
+    ASSERT_TRUE(itx.merge_savepoints(kMerges));
     ASSERT_TRUE(itx.commit());
   }
   ASSERT_TRUE(block_tx.get().close(StorageLongHash{}));

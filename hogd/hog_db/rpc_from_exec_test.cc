@@ -699,8 +699,8 @@ TEST_F(RpcFromExecDiagnosticsTest, MergedPushIsPoppedAsOne)
 }
 
 // A reused id, or a merge naming the bottom subtransaction, one not on the
-// stack, or one twice, is executor misbehavior, refused before anything is
-// pushed.
+// stack, or one twice, is executor misbehavior: the push is refused and
+// leaves nothing behind.
 TEST_F(RpcFromExecDiagnosticsTest, BadSubtransactionIdsAreRejected)
 {
   auto key = make_data_key(addr_, 1);

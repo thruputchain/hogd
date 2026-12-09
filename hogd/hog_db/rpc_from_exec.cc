@@ -245,11 +245,10 @@ HogDbExecutorRpc::try_push_new_subtransaction(
   if (itx->get_savepoint_head() >= itx->max_savepoint_depth()) [[unlikely]] {
     return TryPushSubtransactionResult(RPCError::kRPCUnrecoverable);
   }
-  // A reused id, or a merge naming a savepoint not on the stack, the bottom
-  // one, or one twice, is misbehavior too.
-  auto ids = itx->savepoint_ids();
-  if ((!ids.empty() && id <= ids.back()) ||
-      !itx->can_merge_savepoints(merges, id)) [[unlikely]] {
+  // A reused id is misbehavior too; so is a bad merge list, which
+  // merge_savepoints() refuses below.
+  if (auto ids = itx->savepoint_ids(); !ids.empty() && id <= ids.back())
+      [[unlikely]] {
     return TryPushSubtransactionResult(RPCError::kRPCUnrecoverable);
   }
   int depth = itx->create_savepoint(id);
@@ -358,7 +357,11 @@ HogDbExecutorRpc::try_push_new_subtransaction(
   // Merge only once every lock, balance locks included, is held:
   // sync_balance_locks() reads the versions at the new depth, and a failed
   // push must leave the savepoints below it intact for the executor to pop.
-  itx->merge_savepoints(merges);
+  // A bad merge list changes nothing, so the push is undone like any other
+  // failure.
+  if (!itx->merge_savepoints(merges)) [[unlikely]] {
+    return fail(RPCError::kRPCUnrecoverable);
+  }
   itx->assert_is_valid();
   return TryPushSubtransactionResult(RPCError::kRPCNone);
 }

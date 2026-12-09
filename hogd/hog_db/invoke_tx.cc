@@ -360,46 +360,30 @@ InvokeTX::rollback_to_savepoint(int depth)
   assert_is_valid();
 }
 
-bool
-InvokeTX::can_merge_savepoints(std::span<const uint32_t> ids,
-                               uint32_t pushed_id) const
-{
-  // named[d]: savepoint d is listed. The pushed one would be tx_depth_ + 1,
-  // and depth 0 stands for an id on neither.
-  std::vector<bool> named(tx_depth_ + 2);
-  for (uint32_t id : ids) {
-    size_t depth = 0;
-    if (auto it = std::ranges::lower_bound(savepoint_ids_, id);
-        it != savepoint_ids_.end() && *it == id) {
-      depth = static_cast<size_t>(it - savepoint_ids_.begin()) + 1;
-    }
-    else if (id == pushed_id) {
-      depth = tx_depth_ + 1;
-    }
-    if (depth <= 1 || named[depth]) {
-      return false;
-    }
-    named[depth] = true;
-  }
-  return true;
-}
-
-void
+HogDbStatus<void>
 InvokeTX::merge_savepoints(std::span<const uint32_t> ids)
 {
   if (ids.empty()) {
-    return;
+    return {};
   }
   // new_depth[d] is the depth savepoint d ends up at: a merged one takes the
   // depth of the one below it, and every other one moves down by the number
-  // of merged ones beneath it.
+  // of merged ones beneath it. It starts as 1 for each savepoint and 0 for
+  // each merged one, and the running sum below turns that into depths.
   std::vector<unsigned int> new_depth(tx_depth_ + 1, 1);
   new_depth[0] = 0;
   for (uint32_t id : ids) {
     auto it = std::ranges::lower_bound(savepoint_ids_, id);
-    assert(it != savepoint_ids_.end() && *it == id &&
-           it != savepoint_ids_.begin());
-    new_depth[static_cast<size_t>(it - savepoint_ids_.begin()) + 1] = 0;
+    if (it == savepoint_ids_.end() || *it != id ||
+        it == savepoint_ids_.begin()) {
+      return HogDbError(HogDbCode::kInvalidExecutorBehavior);
+    }
+    auto &start =
+        new_depth[static_cast<size_t>(it - savepoint_ids_.begin()) + 1];
+    if (start == 0) {
+      return HogDbError(HogDbCode::kInvalidExecutorBehavior);
+    }
+    start = 0;
   }
   std::partial_sum(new_depth.begin(), new_depth.end(), new_depth.begin());
 
@@ -447,6 +431,7 @@ InvokeTX::merge_savepoints(std::span<const uint32_t> ids)
     });
   }
   assert_is_valid();
+  return {};
 }
 
 void
