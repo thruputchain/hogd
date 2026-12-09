@@ -69,6 +69,13 @@ public:
   TryPushSubtransactionResult
   try_push_new_subtransaction(BlockID block, TransactionID tx,
                               StorageDeltaBatch const &batch);
+  // The same; savepoints are not modeled here, so there is no slot to leave.
+  TryPushSubtransactionResult
+  try_push_root_subtransaction(BlockID block, TransactionID tx,
+                               StorageDeltaBatch const &batch)
+  {
+    return try_push_new_subtransaction(block, tx, batch);
+  }
 
   // Revert one or more subtransactions.
   static RPCError pop_subtransactions(BlockID block, TransactionID tx,

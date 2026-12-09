@@ -231,6 +231,20 @@ TryPushSubtransactionResult
 HogDbExecutorRpc::try_push_new_subtransaction(BlockID block, TransactionID tx,
                                               StorageDeltaBatch batch)
 {
+  return push_subtransaction(block, tx, std::move(batch), /*root=*/false);
+}
+
+TryPushSubtransactionResult
+HogDbExecutorRpc::try_push_root_subtransaction(BlockID block, TransactionID tx,
+                                               StorageDeltaBatch batch)
+{
+  return push_subtransaction(block, tx, std::move(batch), /*root=*/true);
+}
+
+TryPushSubtransactionResult
+HogDbExecutorRpc::push_subtransaction(BlockID block, TransactionID tx,
+                                      StorageDeltaBatch batch, bool root)
+{
   if constexpr (is_debug_build()) {
     trace("Trying to push new subtransaction for block {} and transaction {}",
           block, tx);
@@ -240,9 +254,15 @@ HogDbExecutorRpc::try_push_new_subtransaction(BlockID block, TransactionID tx,
   if (!itx)
     return TryPushSubtransactionResult(RPCError::kRPCBadBlockID);
   const DbDiagnosticLevel level = diagnostic_level_for(itx->execution_mode());
-  // hog_exec enforces the depth cap first, so a push past it is misbehavior.
+  // Only the root push may take the last savepoint, so a push past the
+  // limit is misbehavior.
   if (itx->get_savepoint_head() >= itx->max_savepoint_depth()) [[unlikely]] {
     return TryPushSubtransactionResult(RPCError::kRPCUnrecoverable);
+  }
+  // Any other push that would take it fails like a lost lock conflict, with
+  // no diagnostic: the proposer's TryInvoke fails and validators replay that.
+  if (!root && itx->get_savepoint_head() + 1 >= itx->max_savepoint_depth()) {
+    return TryPushSubtransactionResult(RPCError::kRPCStorageWriteFailed);
   }
   int depth = itx->create_savepoint();
   itx->reserve_changes(batch.size());

@@ -167,7 +167,8 @@ make_deployed_contract_delta(DeployedContractHash const &hash)
 x23::Async<SystemStatus<bool>>
 InvocationFrame::try_acquire_frame_locks(
     PerTransactionDatabaseProxy &db_proxy,
-    std::map<AddressAndKey, std::vector<QueueEntry>> const &observations)
+    std::map<AddressAndKey, std::vector<QueueEntry>> const &observations,
+    bool root_commit)
 {
   // Pushes the accumulated delta batch as a HogDb subtransaction. Returns
   // true on a successful lock acquisition, false on contention failure.
@@ -175,10 +176,9 @@ InvocationFrame::try_acquire_frame_locks(
   // commit caller (SystemCallHandler::try_commit_transaction) ignores that
   // count, since the root frame is discarded immediately after commit.
   //
-  // The TryInvoke depth cap (max_savepoint_depth) is NOT enforced here;
-  // InvocationFrameStack::finish_frame checks it before calling this for a
-  // child TryInvoke frame. The child cap reserves one slot for the root
-  // commit's subtransaction push.
+  // HogDb enforces the TryInvoke depth limit (max_savepoint_depth): a push
+  // other than the root commit's that would take the last savepoint fails as
+  // a lost lock conflict does.
 
   db_proxy.reserve(modified_items_.size() + new_contract_deployments_.size() +
                    observations.size());
@@ -221,7 +221,8 @@ InvocationFrame::try_acquire_frame_locks(
                        std::to_underlying(StorageDeltaFlags::None));
   }
 
-  auto res = co_await db_proxy.try_push_current_subtransaction();
+  auto res = root_commit ? co_await db_proxy.try_push_root_subtransaction()
+                         : co_await db_proxy.try_push_current_subtransaction();
   if (!res.has_value()) {
     co_return res.error();
   }
@@ -329,20 +330,10 @@ InvocationFrameStack::finish_frame(InvokeStatus<void> result,
     if (frame_result.is_frame_success() && !manually_reverted) {
       bool acq_success = false;
 
-      if (std::holds_alternative<ProposalModeData>(execution_mode_data) &&
-          depth_cap_reached()) {
-        // The push would take HogDb past max_savepoint_depth, so the child
-        // fails as one that loses a lock conflict does, and the bit records
-        // it: validation replays the bit rather than enforce the cap.
-        acq_success = false;
-        std::get<ProposalModeData>(execution_mode_data)
-            .log_nondeterministic_bit(acq_success);
-      }
-      else if (std::holds_alternative<ProposalModeData>(execution_mode_data)) {
+      if (std::holds_alternative<ProposalModeData>(execution_mode_data)) {
         static const std::map<AddressAndKey, std::vector<QueueEntry>> no_obs;
-        auto acq_res =
-            co_await frame_stack_.back().try_acquire_frame_locks(db_proxy_,
-                                                                 no_obs);
+        auto acq_res = co_await frame_stack_.back().try_acquire_frame_locks(
+            db_proxy_, no_obs, /*root_commit=*/false);
         if (!acq_res.has_value()) {
           frame_stack_.pop_back();
           co_return acq_res.error();
@@ -470,19 +461,6 @@ InvocationFrameStack::finish_frame(InvokeStatus<void> result,
 
   co_return SystemStatus<std::pair<InvokeResult, bool>>{
       std::pair{frame_result, manually_reverted}};
-}
-
-bool
-InvocationFrameStack::depth_cap_reached() const
-{
-  uint64_t held = 0;
-  for (auto const &frame : frame_stack_) {
-    held += frame.get_try_invoke_frame_count();
-  }
-  // One slot is reserved for the root commit's subtransaction push; a depth
-  // of 0 leaves none for a TryInvoke.
-  return config_params_.max_savepoint_depth == 0 ||
-         held >= config_params_.max_savepoint_depth - 1;
 }
 
 void

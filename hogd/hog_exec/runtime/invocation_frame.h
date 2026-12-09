@@ -139,9 +139,12 @@ public:
   // returns pointer to the newly created view
   ItemView *add_item_view(FrameItemKey const &key, ItemView new_view);
 
+  // [root_commit] pushes with try_push_root_subtransaction, which may take
+  // the last savepoint.
   [[nodiscard]] x23::Async<SystemStatus<bool>> try_acquire_frame_locks(
       PerTransactionDatabaseProxy &db_proxy,
-      std::map<AddressAndKey, std::vector<QueueEntry>> const &observations);
+      std::map<AddressAndKey, std::vector<QueueEntry>> const &observations,
+      bool root_commit);
 
   void
   collect_storage_deltas(x23::Vec<FlaggedStorageDelta, 0xffffffff> &out) const;
@@ -362,12 +365,6 @@ public:
                DbConflictResult *try_invoke_conflict_out = nullptr);
 
   void log_trace_finish(InvocationFrameTrace &trace);
-
-  // Whether a TryInvoke push by the active frame would take HogDb past
-  // max_savepoint_depth for this transaction, one slot being reserved for the
-  // root commit's push. Only proposal mode pushes per frame, so only it checks
-  // this; validation replays the bit the proposer recorded.
-  bool depth_cap_reached() const;
 
   std::optional<ContractAddress> get_msg_sender() const;
 

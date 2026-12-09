@@ -1172,8 +1172,8 @@ TEST_F(ProposeValidateRoundtripTest, TryInvokeAtCapMinusOneSucceedsRoundtrip)
 // (kMaxSavepointDepth - 1) successful TryInvokes of C; C is a no-op.
 // After B's loop, B's frame holds kMaxSavepointDepth - 1 subtransactions.
 // When B's own frame finishes -- i.e., A's TryInvoke of B reaches
-// finish_frame -- depth_cap_reached() fires in proposal, which records a
-// false bit for B; validation replays it. A sees the TryInvoke of B as a
+// finish_frame -- HogDb refuses B's push in proposal, which records a false
+// bit for B; validation replays it. A sees the TryInvoke of B as a
 // deterministic failure.
 //
 // This exercises depth accumulation through a parent-child boundary

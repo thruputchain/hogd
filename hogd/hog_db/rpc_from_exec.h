@@ -138,6 +138,11 @@ public:
   TryPushSubtransactionResult
   try_push_new_subtransaction(BlockID block, TransactionID tx,
                               StorageDeltaBatch batch);
+  // As try_push_new_subtransaction, but for the root commit, which may take
+  // the last savepoint that try_push_new_subtransaction refuses.
+  TryPushSubtransactionResult
+  try_push_root_subtransaction(BlockID block, TransactionID tx,
+                               StorageDeltaBatch batch);
   RPCError pop_subtransactions(BlockID block, TransactionID tx,
                                uint32_t popcount);
 
@@ -173,6 +178,11 @@ public:
   void await_shutdown_request() { shutdown_flag_.wait(false); }
 
 private:
+  TryPushSubtransactionResult push_subtransaction(BlockID block,
+                                                  TransactionID tx,
+                                                  StorageDeltaBatch batch,
+                                                  bool root);
+
   std::atomic<bool> shutdown_flag_ = false;
   RPCContext &ctx_;
 

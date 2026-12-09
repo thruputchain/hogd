@@ -184,6 +184,38 @@ TEST_F(RpcFromExecDiagnosticsTest, ValidationModeReturnsNoDiagnostics)
   EXPECT_EQ(r.conflict().level(), DbDiagnosticLevel::kDbDiagnosticNone);
 }
 
+// A subtransaction push may not take the last savepoint the chain allows: it
+// fails as a storage write failure with no diagnostic, and only the root push
+// takes that savepoint.
+TEST_F(RpcFromExecDiagnosticsTest, LastSavepointIsLeftForTheRootPush)
+{
+  StorageDeltaBatch const empty;
+  ASSERT_EQ(rpc_->try_push_new_subtransaction(BlockID{1}, TransactionID{1},
+                                              empty)
+                .error(),
+            RPCError::kRPCNone);
+  InvokeTX *itx = ctx_->get_invoke_tx(BlockID{1}, TransactionID{1});
+  ASSERT_NE(itx, nullptr);
+  while (itx->get_savepoint_head() + 1 < itx->max_savepoint_depth()) {
+    ASSERT_EQ(rpc_->try_push_new_subtransaction(BlockID{1}, TransactionID{1},
+                                                empty)
+                  .error(),
+              RPCError::kRPCNone);
+  }
+
+  auto refused =
+      rpc_->try_push_new_subtransaction(BlockID{1}, TransactionID{1}, empty);
+  ASSERT_EQ(refused.error(), RPCError::kRPCStorageWriteFailed);
+  EXPECT_EQ(refused.conflict().level(), DbDiagnosticLevel::kDbDiagnosticNone);
+  EXPECT_EQ(itx->get_savepoint_head() + 1, itx->max_savepoint_depth());
+
+  EXPECT_EQ(rpc_->try_push_root_subtransaction(BlockID{1}, TransactionID{1},
+                                               empty)
+                .error(),
+            RPCError::kRPCNone);
+  EXPECT_EQ(itx->get_savepoint_head(), itx->max_savepoint_depth());
+}
+
 TEST_F(RpcFromExecDiagnosticsTest, ProposalModeReportsConflicts)
 {
   auto key_a = make_data_key(addr_, 1);
