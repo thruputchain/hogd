@@ -344,8 +344,8 @@ public:
          GasAmount gas_limit, Calldata calldata, InvokeFlagSet flags,
          ValidatedAuthTokens owned_auth_tokens);
 
-  // syscall methods: can only be called when call_frame_stack_ is nonempty
-  // (i.e. while at least one invoke() is running)
+  // syscall methods: can only be called when invocation_frame_stack_ is
+  // nonempty (i.e. while at least one invoke() is running)
   const ContractAddress &get_current_address() const;
 
   [[nodiscard]] SyscallStatus<ContractAddress> get_msg_sender() const;
@@ -358,7 +358,6 @@ public:
 
   // Get the auth tokens supplied by the parent frame.
   // Incorrect to call method when no invocation is running.
-  // Span invalidated when call frame changes.
   // The active frame's forwarded tokens are its ids 0..N-1.
   uint32_t get_parent_supplied_auth_token_count() const;
 
@@ -571,7 +570,6 @@ private:
   bool finalized_{false};
   bool last_frame_finished_{false};
   bool transaction_committed_or_aborted_{false};
-  bool two_phase_commit_failed_{false};
 
   StorageSnapshotCache &snapshot_cache_;
 
@@ -611,9 +609,9 @@ private:
   // Validate that the transaction can be run safely.
   // Ensures, for example, that the contracts are valid, and that the replay
   // uniquifier has not already expired.
-  // Returns the appropriate error on a deterministic validation failure;
-  // a system error (e.g. an unreadable db tip) comes back through the
-  // SystemStatus so the caller can surface it rather than drop it.
+  // Returns ValidationFailure for a deterministic rejection, the node's own
+  // error (e.g. Unrecoverable) on a node fault, and the gas verification
+  // consumed.
   std::pair<InvokeStatus<void>, GasAmount> perform_initial_validation();
 
   // check the validation data at the end of a transaction, if in validation
@@ -667,8 +665,8 @@ private:
   // indexers so clients can learn why the tx was excluded.
   // A no-op when hog_db captured no diagnostics (kDbDiagnosticNone, e.g.
   // validation/viewing blocks) -- hog_db selects the level from the block's
-  // execution mode, so there is no seam to configure here. Called right
-  // after each 2pc push failure site sets two_phase_commit_failed_. Never
+  // execution mode, so there is no seam to configure here. Called from
+  // abort_after_commit_failure() on a 2pc push failure. Never
   // fails and never suspends: the attempt height is a plain read off the
   // pinned tip, and the send runs in its own detached coroutine.
   void report_db_conflict_diagnostic() const;
