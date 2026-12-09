@@ -25,12 +25,12 @@ add_dependencies(
 
 add_executable(
   tracing_tests
-  tracing_test_main.cc
   $<TARGET_OBJECTS:tracing_test_objects>
 )
 
 target_link_libraries(
   tracing_tests
+  hog_exec_test_main
   precompiles
   runtime_test_lib
   contract_loader

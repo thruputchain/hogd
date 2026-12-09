@@ -16,11 +16,6 @@ namespace hogd {
 class ShutdownTest : public ::testing::Test,
                      public NativeContractTestFramework {
 public:
-  ShutdownTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
   PerTransactionDatabaseProxy make_new_per_tx_db_proxy()
   {
     return NativeContractTestFramework::make_new_per_tx_db_proxy(

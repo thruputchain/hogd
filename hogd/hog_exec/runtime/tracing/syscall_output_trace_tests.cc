@@ -38,7 +38,6 @@
 #include "hogd/hog_exec/runtime/rv32/test_program_builder.h"
 #include "hogd/hog_exec/runtime/syscall_handler.h"
 #include "retrocausal_queue.hh"
-#include "rpc_types.hh"
 #include "storage_item.hh"
 #include "syscall.hh"
 #include "syscall_error.hh"
@@ -179,12 +178,6 @@ public:
 // NOLINTNEXTLINE(misc-use-internal-linkage)
 class SyscallOutputTraceTest : public ::testing::Test,
                                public NativeContractTestFramework {
-public:
-  SyscallOutputTraceTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
 protected:
   constexpr static GasAmount kGasLimit = 100'000;
   constexpr static ContractAddress kAddr = make_contract_address(0);

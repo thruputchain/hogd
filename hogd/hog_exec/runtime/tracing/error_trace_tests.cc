@@ -13,7 +13,6 @@
 #include "hogd/hog_exec/runtime/native_contract_test_framework.h"
 #include "hogd/hog_exec/runtime/rv32/rv32_contract.h"
 #include "invoke_args.hh"
-#include "rpc_types.hh"
 #include "syscall.hh"
 #include "syscall_error.hh"
 #include "transaction.hh"
@@ -79,12 +78,6 @@ empty_return_entry(GasAmount gas)
 // NOLINTNEXTLINE(misc-use-internal-linkage)
 class ErrorTraceTest : public ::testing::Test,
                        public NativeContractTestFramework {
-public:
-  ErrorTraceTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
 protected:
   Rv32Context runtime_context_;
 

@@ -1,3 +1,8 @@
+# main() for hog_exec's test binaries: hogd_init, the hog_exec metrics, then
+# RUN_ALL_TESTS. Link it into a test executable like a library.
+add_library(hog_exec_test_main OBJECT test_main.cc)
+target_link_libraries(hog_exec_test_main PRIVATE GTest::gtest hogd_interface)
+
 # Build hog_exec modules
 add_subdirectory(common)
 add_subdirectory(components)

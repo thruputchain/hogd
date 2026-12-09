@@ -38,13 +38,8 @@ namespace hogd {
 // NOLINTBEGIN(bugprone-exception-escape)
 
 // NOLINTNEXTLINE(misc-use-internal-linkage)
-class RevertTest : public ::testing::Test, public NativeContractTestFramework {
-public:
-  RevertTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-};
+class RevertTest : public ::testing::Test,
+                   public NativeContractTestFramework {};
 
 // NOLINTBEGIN(bugprone-unchecked-optional-access)
 

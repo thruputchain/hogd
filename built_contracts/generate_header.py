@@ -168,7 +168,7 @@ struct {interface_name} {{
     constexpr static std::u8string_view kVersion = u8"{version}";
     {rv32_file_str}
 
-    constexpr static std::string_view kSerializationFormat = "cxs";
+    constexpr static SerializationFormat kSerializationFormat = SerializationFormat::kCxs;
 
     // These will be sorted before being passed as indices to method id derivation.
     constexpr static auto kExportNames = std::array<std::u8string_view, {len(export_names)}>{{
@@ -219,6 +219,7 @@ def generate_header(
 #include "x23/x23.h"
 #include "types.hh"
 #include "hogd/hog_exec/components/contract_result.h"
+#include "hogd/hog_exec/components/serialize_calldata.h"
 
 // Auto-generated from contract spec
 // DO NOT EDIT
