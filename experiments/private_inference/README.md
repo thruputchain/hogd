@@ -103,6 +103,25 @@ inside the native contract, including storage syscalls. The client reports
 submission through commitment and subsequent indexer receipt lookup. The
 contract timings overlap the submission/commitment measurement.
 
+The shared-schedule CPU run decoded `432 383 286 261` in 365.0 seconds
+on a single local validator. The 15,959 evaluation calls fit in 3,998 signed
+transactions including setup, rejection checks, result and cleanup. The
+packed evaluation file was 5,542,878,744 bytes. Client preparation preceded
+the timer. These are single runs, including node startup and shutdown.
+
+| Time in the optimized run | Seconds |
+| --- | ---: |
+| Submit through block commitment | 295.1 |
+| Subsequent receipt lookups | 8.9 |
+| Gate evaluation loop within execution | 87.1 |
+| Register page reads within execution | 47.1 |
+| Register page writes within execution | 2.5 |
+
+On the same 256-frame prefix, using one call per wallet transaction took
+7.82 seconds in submit/commit and four calls took 4.17 seconds. Both runs
+reached the expected commitment. Overall prefix test times, including
+startup, schedule verification and shutdown, were 12.72 and 9.05 seconds.
+
 ### Original benchmark
 
 On the local CPU devnet, the full five-layer run returned IDs
