@@ -56,7 +56,8 @@ public:
   InvocationFrame(ContractAddress const &address, Calldata &&calldata,
                   InvokeFlagSet flags, size_t event_count,
                   std::vector<RegisteredAuthToken> &&forwarded_auth_tokens,
-                  NetworkConfigParams const &params);
+                  NetworkConfigParams const &params,
+                  SubtransactionID savepoint_floor);
 
   // Disable copy construction/assignment but allow move ctor
   InvocationFrame(InvocationFrame const &) = delete;
@@ -84,11 +85,6 @@ public:
   // Does not clean up the child frame, but is responsible for handling the
   // parent frame's response to the child frame's failure.
   void commit_failed_child_frame();
-
-  // Mark the current frame as failed.
-  // Used to clean up failed try_invoke frames.
-  [[nodiscard]] x23::Async<SystemStatus<void>>
-  mark_frame_as_failed(PerTransactionDatabaseProxy &db_proxy) const;
 
   // set the value returned from the current call frame.
   void set_frame_return(InvocationFrameOutput &&return_output,
@@ -118,48 +114,10 @@ public:
     return (flags_ & std::to_underlying(InvokeFlag::ReadOnly)) != 0;
   }
 
-  // Number of HogDb subtransactions this frame's call tree holds, which
-  // mark_frame_as_failed() pops. Validation mode never pushes per-frame
-  // subtransactions, so this stays 0 on every frame in validation; useful
-  // for asserting that invariant at the root commit site.
-  uint32_t get_try_invoke_frame_count() const
-  {
-    return static_cast<uint32_t>(held_subtransactions_.size());
-  }
-
-  // The ids of those subtransactions, oldest first.
-  std::span<const SubtransactionID> held_subtransactions() const
-  {
-    return held_subtransactions_;
-  }
-
-  // The subtransactions this frame's call tree would hold in proposal mode,
-  // counted the same way in every execution mode so that the savepoint cap
-  // (InvocationFrameStack::savepoint_cap_reached) decides the same everywhere.
-  // Equal to get_try_invoke_frame_count() in proposal mode.
-  uint32_t get_savepoint_count() const { return savepoint_count_; }
-
-  // After a push merged [child]'s subtransactions into this frame's (see
-  // InvocationFrameStack::merges_for_push): takes them over, leaving this
-  // frame holding at most one. Does not allocate.
-  void absorb_merged_savepoints(InvocationFrame &child) noexcept
-  {
-    if (held_subtransactions_.empty()) {
-      held_subtransactions_ = std::move(child.held_subtransactions_);
-    }
-    child.held_subtransactions_.clear();
-    savepoint_count_ += std::exchange(child.savepoint_count_, 0);
-    merge_savepoints();
-  }
-
-  // After a push merged this frame's subtransactions into its oldest.
-  void merge_savepoints() noexcept
-  {
-    while (held_subtransactions_.size() > 1) {
-      held_subtransactions_.pop_back();
-    }
-    savepoint_count_ = std::min(savepoint_count_, 1U);
-  }
+  // The newest subtransaction the transaction held when this frame started,
+  // or 0 if none: every subtransaction pushed since, by this frame's call
+  // tree, has a greater id (see InvocationFrameStack::savepoints()).
+  SubtransactionID savepoint_floor() const { return savepoint_floor_; }
 
   // returned pointer is invalidated by any call to add_item_view
   // Does not create a new view if it does not exist
@@ -176,18 +134,12 @@ public:
 
   // Pushes as subtransaction [id]; once the push succeeds hog_db merges each
   // of [merges] into the subtransaction below it. The caller owns [merges]
-  // across the suspension.
+  // across the suspension, and records the push in
+  // InvocationFrameStack::savepoints() itself.
   [[nodiscard]] x23::Async<SystemStatus<bool>> try_acquire_frame_locks(
       PerTransactionDatabaseProxy &db_proxy,
       std::map<AddressAndKey, std::vector<QueueEntry>> const &observations,
       SubtransactionID id, SubtransactionMerges const &merges);
-
-  // Counts the subtransaction a successful TryInvoke of this frame took.
-  // finish_frame calls this once the frame's success is settled in any
-  // execution mode, so the savepoint cap counts the same subtransactions
-  // whether the mode probed locks (proposal), replayed a bit (validation), or
-  // defaulted one (viewing).
-  void note_try_invoke_success() { ++savepoint_count_; }
 
   void
   collect_storage_deltas(x23::Vec<FlaggedStorageDelta, 0xffffffff> &out) const;
@@ -329,9 +281,8 @@ private:
   x23::Vec<TxEmittedEvent> events_;
   size_t event_count_ = 0;
 
-  // See held_subtransactions() and get_savepoint_count().
-  std::vector<SubtransactionID> held_subtransactions_;
-  uint32_t savepoint_count_ = 0;
+  // See savepoint_floor().
+  const SubtransactionID savepoint_floor_;
 
   // elements modified during the current call frame (and child frames)
   // Keyed by the flat, pre-hashed form: a first touch probes every open frame
@@ -413,8 +364,14 @@ public:
 
   // Whether a TryInvoke push by the active frame would take the transaction
   // past max_savepoint_depth: the push needs one subtransaction on top of
-  // those the open frames hold, and one is reserved for the root commit.
+  // those the transaction holds, and one is reserved for the root commit.
   bool savepoint_cap_reached() const;
+
+  // The subtransactions the transaction holds, oldest first: in proposal mode,
+  // the ones hog_db holds for it. Tracked the same way in every execution
+  // mode, with ids that only proposal mode sends, so that the savepoint cap
+  // decides the same everywhere.
+  std::span<const SubtransactionID> savepoints() const { return savepoints_; }
 
   std::optional<ContractAddress> get_msg_sender() const;
 
@@ -550,17 +507,25 @@ public:
 
 private:
   // The subtransactions whose start a TryInvoke push by the active frame, as
-  // [id], stops needing as a rollback point: of each open frame's, all but
-  // the oldest, with the active frame's and [id] counted as its parent's. An
-  // open frame that fails pops all of its subtransactions at once, so it is
-  // only ever reverted to its oldest one's start.
+  // [id], stops needing as a rollback point, oldest first. Each open frame
+  // holds the subtransactions pushed between its start and its open child's;
+  // a frame that fails pops all of them at once, so it is only ever reverted
+  // to its oldest one's start, and the rest are merged. The active frame
+  // counts as closed: its subtransactions, and [id], are its parent's.
   SubtransactionMerges merges_for_push(SubtransactionID id) const;
 
-  // Mirrors those merges in every open frame's holdings, after the active
-  // frame's TryInvoke success is settled in any execution mode.
-  void merge_open_frame_savepoints() noexcept;
+  // Records a successful push of [id] that sent [merges] in savepoints_, in
+  // every execution mode. Does not allocate if a slot was reserved for [id].
+  void record_savepoint_push(SubtransactionID id,
+                             SubtransactionMerges const &merges);
+
+  // Drops the subtransactions the active frame's call tree holds from
+  // savepoints_ and, if [pushed] (they were sent to hog_db), pops them there.
+  [[nodiscard]] x23::Async<SystemStatus<void>>
+  revert_active_frame_savepoints(bool pushed);
 
   std::vector<InvocationFrame> frame_stack_;
+  std::vector<SubtransactionID> savepoints_;
   std::function<void(InvocationFrame &&)> last_frame_action_;
   PerTransactionDatabaseProxy &db_proxy_;
   NetworkConfigParams const &config_params_;
