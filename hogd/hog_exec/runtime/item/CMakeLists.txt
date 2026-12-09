@@ -20,10 +20,10 @@ target_link_libraries(item_test_objects GTest::gtest hogd_interface)
 target_include_directories(item_test_objects PRIVATE ${CMAKE_BINARY_DIR})
 
 add_executable(item_test
-  item_test_main.cc
   $<TARGET_OBJECTS:item_test_objects>
 )
 target_link_libraries(item_test
+  hog_exec_test_main
   runtime
   runtime_test_util
   hog_exec_common
