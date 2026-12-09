@@ -945,9 +945,10 @@ SystemCallHandler::invoke(ContractAddress const &address,
         load_gas};
   }
 
+  // The frame runs on what its loads left of gas_limit.
   Invocation invocation = {.invoked_address = address,
                            .entrypoint = entrypoint_from_method_id(method),
-                           .gas_limit = gas_limit,
+                           .gas_limit = gas_limit - load_gas,
                            .calldata = std::move(calldata)};
 
   // Move (never copy) the Invocation into start_frame: copying its Calldata

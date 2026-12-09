@@ -563,7 +563,7 @@ TEST_F(TraceShapeTest, CrossCallFibonacciTraceIsExact)
     child.invocation = Invocation{
         .invoked_address = fibonacci_addr,
         .entrypoint = fib_entrypoint,
-        .gas_limit = kContractLoadGas + 50'000,
+        .gas_limit = 50'000,
         .calldata = {},
     };
     child.invocation.calldata = inner_calldata;
@@ -664,7 +664,7 @@ TEST_F(TraceShapeTest, CrossCallOutOfGasChildTraceIsExact)
     child.invocation = Invocation{
         .invoked_address = fibonacci_addr,
         .entrypoint = fib_entrypoint,
-        .gas_limit = kContractLoadGas + 1000,
+        .gas_limit = 1000,
         .calldata = {},
     };
     child.invocation.calldata = inner_calldata;
