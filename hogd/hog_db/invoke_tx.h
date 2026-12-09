@@ -93,12 +93,6 @@ public:
   // named [id], which must exceed every id on the stack. It returns a depth
   // that can be used to restore to this state later.
   int create_savepoint(uint32_t id);
-  // As above, named one past the head's id.
-  int create_savepoint()
-  {
-    return create_savepoint(savepoint_ids_.empty() ? 1
-                                                   : savepoint_ids_.back() + 1);
-  }
   // rollback_to_savepoint restores the transaction state to a savepoint.
   void rollback_to_savepoint(int depth);
   // merge_savepoints merges each savepoint named in [ids] into the one

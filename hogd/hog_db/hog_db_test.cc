@@ -1163,7 +1163,7 @@ TEST_F(HogDbTest, StorageRefundIgnoresCreditsReservedOnAnUncommittedBalanceLock)
   // the refused push is rolled back before the handler returns.
   ASSERT_TRUE(block_tx.try_acquire_reference());
   InvokeTX refused(block_tx);
-  const int depth = refused.create_savepoint();
+  const int depth = refused.create_savepoint(1);
   send_all_to_owner(refused);
   ASSERT_FALSE(HasFatalFailure());
   std::vector<InvokeTX::BalanceConflict> conflicts;
@@ -3185,7 +3185,7 @@ TEST_F(HogDbTest, ReplayCacheGCRefundsCommittedNetStorageDecrease)
         static_cast<uint32_t>(kMaxSavepointDepth));
     ASSERT_TRUE(block_tx.try_acquire_reference());
     InvokeTX invoke_tx(block_tx);
-    invoke_tx.create_savepoint();
+    invoke_tx.create_savepoint(1);
 
     ASSERT_TRUE(invoke_tx.request_consume_uniquifier(
         conflict_addr, Uniquifier(7, 300),
@@ -3252,7 +3252,7 @@ TEST_F(HogDbTest, SyncBalanceLocksReportsAllBalanceConflicts)
       static_cast<uint32_t>(kMaxSavepointDepth));
   ASSERT_TRUE(block_tx.try_acquire_reference());
   InvokeTX invoke_tx(block_tx);
-  invoke_tx.create_savepoint();
+  invoke_tx.create_savepoint(1);
 
   ASSERT_TRUE(invoke_tx.request_consume_uniquifier(
       addr_a, Uniquifier(7, 100), std::to_underlying(StorageDeltaFlags::None)));
@@ -3645,7 +3645,7 @@ TEST_F(HogDbTest, CachedItemLocksSurviveSavepointsAndReuse)
     // Grow both item and balance version vectors, carrying their handles
     // through reallocations. Each child also introduces a new item lock.
     for (unsigned int depth = 1; depth <= kDepth; ++depth) {
-      tx.create_savepoint();
+      tx.create_savepoint(depth);
       ASSERT_TRUE(tx.request_nnint128(key, 0, 10 + depth, kNoFlags));
       ASSERT_TRUE(
           tx.request_nnint128(make_item_key(addr, depth), 0, depth, kNoFlags));
@@ -4366,7 +4366,7 @@ TEST_F(HogDbTest, ReleaseBalanceRefundOnFreshAddressSameTx)
 
     // Child frame: cumulative delta keeps all inserts and adds a consume.
     // narrow() requires the new delta to be a superset of the earlier one.
-    [[maybe_unused]] int sp = itx.create_savepoint();
+    [[maybe_unused]] int sp = itx.create_savepoint(1);
 
     RetrocausalQueueDelta cumulative_delta;
     for (uint8_t i = 0; i < 10; ++i) {
@@ -4505,7 +4505,7 @@ TEST_F(HogDbTest, FreshBalanceGuardRejectsUnderfundedTxRegardlessOfPeerState)
   {
     InvokeTX itx(block_tx);
     int depth = itx.get_savepoint_head();
-    itx.create_savepoint();
+    itx.create_savepoint(depth + 1);
     ASSERT_TRUE(
         itx.request_nnint128(make_address_balance_item_key(addr), 1,
                              std::to_underlying(StorageDeltaFlags::None)));
@@ -4538,7 +4538,7 @@ TEST_F(HogDbTest, FreshBalanceGuardAbortDoesNotInvalidatePeerLock)
   {
     InvokeTX itx2(block_tx);
     int depth = itx2.get_savepoint_head();
-    itx2.create_savepoint();
+    itx2.create_savepoint(depth + 1);
     ASSERT_TRUE(
         itx2.request_nnint128(make_address_balance_item_key(addr), 1,
                               std::to_underlying(StorageDeltaFlags::None)));
@@ -4583,7 +4583,7 @@ TEST_F(HogDbTest, FreshBalanceGuardDeterministicAcrossCommitOrder)
       ASSERT_TRUE(itx1.commit());
 
       int depth = itx2.get_savepoint_head();
-      itx2.create_savepoint();
+      itx2.create_savepoint(depth + 1);
       ASSERT_TRUE(
           itx2.request_nnint128(make_address_balance_item_key(addr), 1,
                                 std::to_underlying(StorageDeltaFlags::None)));
@@ -4594,7 +4594,7 @@ TEST_F(HogDbTest, FreshBalanceGuardDeterministicAcrossCommitOrder)
     else {
       // T2 tries to lock balance before T1 commits
       int depth = itx2.get_savepoint_head();
-      itx2.create_savepoint();
+      itx2.create_savepoint(depth + 1);
       ASSERT_TRUE(
           itx2.request_nnint128(make_address_balance_item_key(addr), 1,
                                 std::to_underlying(StorageDeltaFlags::None)));
@@ -5583,7 +5583,7 @@ TEST_F(HogDbTest, RollbackToSavepointStaleRCQConsumeReturnsStaleBlock)
   ASSERT_TRUE(stale_tx.request_retrocausal_queue(queue_key, std::move(depth0),
                                                  kNoFlags));
 
-  int savepoint = stale_tx.create_savepoint();
+  int savepoint = stale_tx.create_savepoint(1);
   auto depth1 = make_consume_insert_delta(/*partial=*/1, {0xAA, 0xBB});
   ASSERT_TRUE(stale_tx.request_retrocausal_queue(queue_key, std::move(depth1),
                                                  kNoFlags));
@@ -5766,14 +5766,14 @@ TEST_F(HogDbTest, MergeSavepointsKeepsNewestAndRollsBackPastThem)
 
   // Each savepoint rewrites [rewritten] at a different size, so each version
   // locks a different storage cost.
-  ASSERT_EQ(itx.create_savepoint(), 1);
+  ASSERT_EQ(itx.create_savepoint(1), 1);
   ASSERT_TRUE(itx.request_bytes(rewritten, std::span(kSmall), kNoFlags));
   ASSERT_TRUE(itx.sync_balance_locks());
-  ASSERT_EQ(itx.create_savepoint(), 2);
+  ASSERT_EQ(itx.create_savepoint(2), 2);
   ASSERT_TRUE(itx.request_bytes(rewritten, std::span(kMedium), kNoFlags));
   ASSERT_TRUE(itx.request_bytes(written_once, std::span(kSmall), kNoFlags));
   ASSERT_TRUE(itx.sync_balance_locks());
-  ASSERT_EQ(itx.create_savepoint(), 3);
+  ASSERT_EQ(itx.create_savepoint(3), 3);
   ASSERT_TRUE(itx.request_bytes(rewritten, std::span(kLarge), kNoFlags));
   ASSERT_TRUE(itx.sync_balance_locks());
 
@@ -5793,7 +5793,7 @@ TEST_F(HogDbTest, MergeSavepointsKeepsNewestAndRollsBackPastThem)
   }
 
   // A savepoint pushed on the merged one stacks on it as on any other.
-  ASSERT_EQ(itx.create_savepoint(), 2);
+  ASSERT_EQ(itx.create_savepoint(2), 2);
   ASSERT_TRUE(itx.request_bytes(written_once, std::span(kMedium), kNoFlags));
   ASSERT_TRUE(itx.sync_balance_locks());
   itx.rollback_to_savepoint(1);
@@ -5831,7 +5831,7 @@ TEST_F(HogDbTest, MergeSavepointsKeepsUnlistedStarts)
   // Savepoints 1..5 write 1..5. Merging 2 and 5 leaves 1 (holding 1-2), 3,
   // and 4 (holding 4-5).
   for (uint8_t i = 1; i <= 5; ++i) {
-    ASSERT_EQ(itx.create_savepoint(), i);
+    ASSERT_EQ(itx.create_savepoint(i), i);
     auto v = value(i);
     ASSERT_TRUE(itx.request_bytes(key, std::span(v), kNoFlags));
     ASSERT_TRUE(itx.sync_balance_locks());
@@ -5874,7 +5874,7 @@ TEST_F(HogDbTest, MergeSavepointsRefusesBadIds)
   InvokeTX itx(block_tx);
 
   for (uint8_t i = 1; i <= 3; ++i) {
-    ASSERT_EQ(itx.create_savepoint(), i);
+    ASSERT_EQ(itx.create_savepoint(i), i);
     auto v = value(i);
     ASSERT_TRUE(itx.request_bytes(key, std::span(v), kNoFlags));
     ASSERT_TRUE(itx.sync_balance_locks());
@@ -5916,10 +5916,10 @@ TEST_F(HogDbTest, MergeSavepointsThenCommit)
   ASSERT_TRUE(block_tx.try_acquire_reference());
   {
     InvokeTX itx(block_tx);
-    itx.create_savepoint();
+    itx.create_savepoint(1);
     ASSERT_TRUE(itx.request_bytes(key, std::span(kSmall), kNoFlags));
     ASSERT_TRUE(itx.sync_balance_locks());
-    itx.create_savepoint();
+    itx.create_savepoint(2);
     ASSERT_TRUE(itx.request_bytes(key, std::span(kLarge), kNoFlags));
     ASSERT_TRUE(itx.sync_balance_locks());
     const std::array<uint32_t, 1> kMerges{2};

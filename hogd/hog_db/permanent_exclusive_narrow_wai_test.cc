@@ -588,12 +588,12 @@ TEST_F(PermanentExclusiveNarrowWaiDbTest,
 
     // Each subtransaction is a savepoint that ends in sync_balance_locks(),
     // mirroring HogDbExecutorRpc::try_push_new_subtransaction().
-    invoke_tx.create_savepoint();
+    invoke_tx.create_savepoint(1);
     ASSERT_TRUE(invoke_tx.request_nnint128(data_key, /*base=*/0, /*delta=*/100,
                                            kExclusiveFlags));
     ASSERT_TRUE(invoke_tx.sync_balance_locks());
 
-    int second = invoke_tx.create_savepoint();
+    int second = invoke_tx.create_savepoint(2);
     ASSERT_TRUE(invoke_tx.request_nnint128(data_key, /*base=*/0, /*delta=*/200,
                                            kNoFlags));
     ASSERT_TRUE(invoke_tx.sync_balance_locks());
