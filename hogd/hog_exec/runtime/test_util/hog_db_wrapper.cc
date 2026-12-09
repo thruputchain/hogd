@@ -14,7 +14,6 @@
 #include "hogd/hog_db/hog_db_dao.h"
 #include "hogd/hog_db/hog_types.h"
 #include "hogd/ramdb/db.h"
-#include "hogd/storage_cost/storage_cost_model.h"
 #include "sched_db.hh"
 #include "storage_item.hh"
 #include "types.hh"
