@@ -112,6 +112,24 @@ inside the native contract, including storage syscalls. The client reports
 submission through commitment and subsequent indexer receipt lookup. The
 contract timings overlap the submission/commitment measurement.
 
+The current circuit decoded `432 383 286 261` (“, there was a” for “Once
+upon a time”) in 301.8 seconds. The previous four-call run on the same CPU
+host took 374.3 seconds. Both used the 350,000-byte packet limit, four-call
+wallet window and profiling. These are single devnode runs. Preparing the
+new client session took an additional 18.7 seconds for prompt encoding and
+garbling, then 5.5 seconds for packing.
+
+| Four-token run | Previous circuit | Current circuit |
+| --- | ---: | ---: |
+| Fresh table bytes | 5,542,240,384 | 4,455,749,216 |
+| Evaluator calls | 15,959 | 12,824 |
+| Signed transactions including checks | 3,998 | 3,214 |
+| Submit through commitment | 303.9 s | 244.9 s |
+| Gate evaluation within execution | 86.9 s | 70.8 s |
+| Register-page reads within execution | 48.3 s | 38.4 s |
+
+### Earlier shared-schedule measurements
+
 The previous shared-schedule CPU run (before lookup sharing) decoded `432 383 286 261` in 365.0 seconds
 on a single local validator. The 15,959 evaluation calls fit in 3,998 signed
 transactions including setup, rejection checks, result and cleanup. The
