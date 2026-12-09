@@ -33,6 +33,10 @@
 namespace hogd {
 
 namespace {
+// Outer gas limit for a wallet do_action tx: the wallet's and token's
+// deployments and code are four database loads, ~149k, of it.
+constexpr GasAmount kDoActionGasLimit{300'000};
+
 SHA256Hash
 make_nonce(uint64_t value)
 {
@@ -180,7 +184,7 @@ ERC20BasicAuthExperimentState::generate_experiment()
                     Invocation{
                         .invoked_address = owner_address,
                         .entrypoint = wallet_meta::entrypoint<u8"do_action">(),
-                        .gas_limit = GasAmount{100'000},
+                        .gas_limit = kDoActionGasLimit,
                         .calldata = std::move(calldata),
                     },
                 .uniquifier =
@@ -291,7 +295,7 @@ ERC20BasicAuthExperimentState::extend_experiment(
             Invocation invocation = {
                 .invoked_address = wallets_[sender].address,
                 .entrypoint = entrypoint_do_action,
-                .gas_limit = GasAmount{100'000},
+                .gas_limit = kDoActionGasLimit,
                 .calldata = wallet_meta::make_calldata<u8"do_action">(
                     internal_calldata),
             };

@@ -1776,8 +1776,8 @@ TEST_F(BalanceCostTrackingTest, UnderfundedBalanceReadFaultsWithoutLoading)
 
   // The starved read faulted, paying only the capped child allowance.
   EXPECT_EQ(statuses[0], InvocationFrameStatusCode::Fault);
-  EXPECT_EQ(charges[0], kCappedCharge);
-  EXPECT_LT(charges[0], kDBRPCCost);
+  EXPECT_EQ(charges[0], kContractLoadGas + kCappedCharge);
+  EXPECT_LT(charges[0] - kContractLoadGas, kDBRPCCost);
 
   // The funded read of the same address still pays the cold-load price, proving
   // the starved read did not load the key for free.
