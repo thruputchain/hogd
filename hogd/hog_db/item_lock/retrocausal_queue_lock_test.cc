@@ -172,7 +172,8 @@ consume_stored_and_insert(uint32_t stored_entries,
 {
   RetrocausalQueueDelta delta = delta_with_inserts(tags);
   delta.consume.status(RetrocausalQueueConsume::kRcqConsume);
-  delta.consume.delta()->past_block_consume.partial_consumed_number = stored_entries;
+  delta.consume.delta()->past_block_consume.partial_consumed_number =
+      stored_entries;
   return ItemChange(RetrocausalQueueIt(std::move(delta)));
 }
 

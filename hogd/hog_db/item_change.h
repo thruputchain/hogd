@@ -483,10 +483,10 @@ public:
   RetrocausalQueueIt(RetrocausalQueueDelta delta)
     : delta_(std::move(delta)), max_insert_count_(static_cast<uint16_t>(
                                     delta_.insert.added_entries.size())),
-      holds_consumer_slot_(
-          delta_.consume.status() == RetrocausalQueueConsume::kRcqConsume ||
-          delta_.consume.status() ==
-              RetrocausalQueueConsume::kRcqReplaceConsume)
+      holds_consumer_slot_(delta_.consume.status() ==
+                               RetrocausalQueueConsume::kRcqConsume ||
+                           delta_.consume.status() ==
+                               RetrocausalQueueConsume::kRcqReplaceConsume)
   {}
 
   HogDbStatus<bool> narrow(const RetrocausalQueueIt &earlier);

@@ -231,8 +231,7 @@ describe(const KeyDelta &delta)
   case KeyDelta::Kind::kQueue:
   {
     std::string out = std::format("data {} queue", where);
-    if (delta.queue.consume.status() ==
-        RetrocausalQueueConsume::kRcqConsume) {
+    if (delta.queue.consume.status() == RetrocausalQueueConsume::kRcqConsume) {
       auto const &consume = *delta.queue.consume.delta();
       out += std::format(
           " consume(past {}+{}, current {})",
@@ -1511,8 +1510,8 @@ validate(Chain &chain, BackgroundCommitWorker &worker, BlockHeight height,
               delta.queue.consume.delta()->current_block_consumed.begin(),
               delta.queue.consume.delta()->current_block_consumed.end());
           rng.shuffle(consumed);
-          delta.queue.consume.delta()->current_block_consumed = {consumed.begin(),
-                                                         consumed.end()};
+          delta.queue.consume.delta()->current_block_consumed = {
+              consumed.begin(), consumed.end()};
         }
       }
       std::string why;
