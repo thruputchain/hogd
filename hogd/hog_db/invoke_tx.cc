@@ -465,13 +465,18 @@ InvokeTX::merge_savepoints(SavepointMerge const &new_depth)
     }
   }
 
-  // The index entries move with their versions.
+  // The index entries move with their versions. ItemKey and Address are not
+  // assignable, so they are appended one by one.
+  auto move_entries = [](auto &from, auto &to) {
+    for (auto const &entry : from) {
+      to.push_back(entry);
+    }
+    from.clear();
+  };
   for (unsigned int d = lowest; d <= tx_depth_; ++d) {
     if (unsigned int const to = new_depth[d]; to != d) {
-      item_keys_at_depth_[to].append_range(
-          std::exchange(item_keys_at_depth_[d], {}));
-      balance_addrs_at_depth_[to].append_range(
-          std::exchange(balance_addrs_at_depth_[d], {}));
+      move_entries(item_keys_at_depth_[d], item_keys_at_depth_[to]);
+      move_entries(balance_addrs_at_depth_[d], balance_addrs_at_depth_[to]);
     }
   }
   tx_depth_ = new_depth.back();

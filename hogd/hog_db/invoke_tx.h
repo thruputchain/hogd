@@ -109,7 +109,7 @@ public:
   // version of every change made in either. Rolling back past the merged
   // savepoint still restores the state from before it, but the state between
   // the two is discarded.
-  void merge_savepoints(SavepointMerge const &merge);
+  void merge_savepoints(SavepointMerge const &new_depth);
 
   // Whether the block was invalidated, after which a rollback may have
   // stopped partway.
