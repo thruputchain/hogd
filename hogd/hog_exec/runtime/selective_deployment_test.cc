@@ -1008,7 +1008,7 @@ TEST_F(SelectiveDeploymentTest, ChildFrameFailureRollsBackDeployment)
 
 // Deployments staged inside a TryInvoke child follow the enclosing frames'
 // outcomes: they commit with the transaction when every enclosing frame
-// succeeds, and are popped by mark_frame_as_failed when a LATER fault of the
+// succeeds, and are popped by finish_frame when a LATER fault of the
 // try-invoking frame is caught by its parent (the root still commits).
 TEST_F(SelectiveDeploymentTest, TryInvokeDeploymentFollowsFrameOutcome)
 {

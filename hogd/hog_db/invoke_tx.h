@@ -316,13 +316,6 @@ private:
   // get_storage_balance_change returns the storage balance change for the given
   // address.
   HogDbStatus<Balance> get_storage_balance_change(Address const &addr) const;
-
-  // fold_savepoints folds runs of savepoints counted down the stack from the
-  // head: the [runs[0]] savepoints ending at the head become one, the
-  // [runs[1]] below those become one, and so on. A run of 0 or 1 changes
-  // nothing; the runs' sum must not exceed the head. savepoint_ids_ is left to
-  // the caller.
-  void fold_savepoints(std::span<const uint32_t> runs);
 };
 
 inline int

@@ -9,7 +9,6 @@
 #include <numeric>
 #include <optional>
 #include <random>
-#include <ranges>
 #include <span>
 #include <unordered_map>
 #include <utility>
@@ -365,19 +364,22 @@ bool
 InvokeTX::can_merge_savepoints(std::span<const uint32_t> ids,
                                uint32_t pushed_id) const
 {
-  std::vector<uint32_t> stack(savepoint_ids_.begin(), savepoint_ids_.end());
-  stack.push_back(pushed_id);
-  std::vector<bool> named(stack.size());
+  // named[d]: savepoint d is listed. The pushed one would be tx_depth_ + 1,
+  // and depth 0 stands for an id on neither.
+  std::vector<bool> named(tx_depth_ + 2);
   for (uint32_t id : ids) {
-    auto it = std::ranges::lower_bound(stack, id);
-    if (it == stack.end() || *it != id || it == stack.begin()) {
+    size_t depth = 0;
+    if (auto it = std::ranges::lower_bound(savepoint_ids_, id);
+        it != savepoint_ids_.end() && *it == id) {
+      depth = static_cast<size_t>(it - savepoint_ids_.begin()) + 1;
+    }
+    else if (id == pushed_id) {
+      depth = tx_depth_ + 1;
+    }
+    if (depth <= 1 || named[depth]) {
       return false;
     }
-    auto pos = static_cast<size_t>(it - stack.begin());
-    if (named[pos]) {
-      return false;
-    }
-    named[pos] = true;
+    named[depth] = true;
   }
   return true;
 }
@@ -388,101 +390,61 @@ InvokeTX::merge_savepoints(std::span<const uint32_t> ids)
   if (ids.empty()) {
     return;
   }
-  // merged[i]: savepoint i + 1 joins the one below it.
-  std::vector<bool> merged(savepoint_ids_.size());
+  // new_depth[d] is the depth savepoint d ends up at: a merged one takes the
+  // depth of the one below it, and every other one moves down by the number
+  // of merged ones beneath it.
+  std::vector<unsigned int> new_depth(tx_depth_ + 1, 1);
+  new_depth[0] = 0;
   for (uint32_t id : ids) {
     auto it = std::ranges::lower_bound(savepoint_ids_, id);
     assert(it != savepoint_ids_.end() && *it == id &&
            it != savepoint_ids_.begin());
-    merged[static_cast<size_t>(it - savepoint_ids_.begin())] = true;
+    new_depth[static_cast<size_t>(it - savepoint_ids_.begin()) + 1] = 0;
   }
-  // A run is a savepoint that keeps its start together with the merged ones
-  // above it; counted down from the head, as fold_savepoints() takes them.
-  std::vector<uint32_t> runs;
-  uint32_t run = 0;
-  for (size_t i = merged.size(); i-- > 0;) {
-    ++run;
-    if (!merged[i]) {
-      runs.push_back(run);
-      run = 0;
-    }
-  }
-  assert(run == 0);
-  // The ids go first: fold_savepoints() checks them against the new head.
-  size_t out = 0;
-  for (size_t i = 0; i < merged.size(); ++i) {
-    if (!merged[i]) {
-      savepoint_ids_[out++] = savepoint_ids_[i];
-    }
-  }
-  savepoint_ids_.resize(out);
-  fold_savepoints(runs);
-  assert(savepoint_ids_.size() == tx_depth_);
-}
+  std::partial_sum(new_depth.begin(), new_depth.end(), new_depth.begin());
 
-void
-InvokeTX::fold_savepoints(std::span<const uint32_t> runs)
-{
-  if (std::ranges::all_of(runs, [](uint32_t run) { return run <= 1; })) {
-    return;
-  }
-  unsigned int folded = 0;
-  for (uint32_t run : runs) {
-    folded += run;
-  }
-  assert(folded <= tx_depth_);
-
-  // remap[d] is the depth savepoint d moves to. Depths below [lowest] belong
-  // to no run and keep theirs.
-  const unsigned int lowest = tx_depth_ - folded + 1;
-  std::vector<unsigned int> remap(tx_depth_ + 1);
-  std::iota(remap.begin(), remap.begin() + lowest, 0U);
-  unsigned int old_depth = lowest;
-  unsigned int new_depth = lowest;
-  for (uint32_t run : std::ranges::reverse_view(runs)) {
-    if (run == 0) {
-      continue;
+  size_t kept = 0;
+  for (unsigned int d = 1; d <= tx_depth_; ++d) {
+    if (new_depth[d] != new_depth[d - 1]) {
+      savepoint_ids_[kept++] = savepoint_ids_[d - 1];
     }
-    std::fill_n(remap.begin() + old_depth, run, new_depth);
-    old_depth += run;
-    ++new_depth;
   }
-  assert(old_depth == tx_depth_ + 1);
-  tx_depth_ = new_depth - 1;
+  savepoint_ids_.resize(kept);
+  tx_depth_ = new_depth.back();
 
   // Every version records the item's whole value at its depth, and the item's
-  // lock already holds the newest one, so folding needs no lock calls: each
-  // version moves to its run's depth and, of the versions that land on the
-  // same depth, only the newest stays. locked_storage_cost moves with it, so
-  // the per-address storage totals that assert_is_valid() checks are
-  // unchanged.
-  auto fold = [&remap, lowest](auto &vec, auto depth_of) {
-    if (vec.empty() || depth_of(vec.back()) < lowest) {
+  // lock already holds the newest one, so merging needs no lock calls: each
+  // version moves to its new depth and, of the versions that land on the same
+  // depth, only the newest stays. locked_storage_cost moves with it, so the
+  // per-address storage totals that assert_is_valid() checks are unchanged.
+  auto merge = [&new_depth](auto &vec, auto depth_of) {
+    // Depths only move down past a merged savepoint, so if the newest version
+    // keeps its depth, every version does.
+    if (vec.empty() ||
+        new_depth[depth_of(vec.back())] == depth_of(vec.back())) {
       return;
     }
-    auto first = std::ranges::lower_bound(vec, lowest, {}, depth_of);
-    auto out = first;
-    for (auto in = first; in != vec.end(); ++in) {
-      unsigned int depth = remap[depth_of(*in)];
+    auto out = vec.begin();
+    for (auto &version : vec) {
+      unsigned int depth = new_depth[depth_of(version)];
       if (out != vec.begin() && depth_of(*std::prev(out)) == depth) {
-        *std::prev(out) = std::move(*in);
+        --out;
       }
-      else {
-        if (out != in) {
-          *out = std::move(*in);
-        }
-        ++out;
+      if (&*out != &version) {
+        *out = std::move(version);
       }
-      depth_of(*std::prev(out)) = depth;
+      depth_of(*out) = depth;
+      ++out;
     }
     vec.erase(out, vec.end());
   };
   for (auto &[key, vec] : changes_) {
-    fold(vec, [](ItemVersion &v) -> unsigned int & { return v.tx_depth; });
+    merge(vec, [](ItemVersion &v) -> unsigned int & { return v.tx_depth; });
   }
   for (auto &[addr, vec] : balance_deltas_) {
-    fold(vec,
-         [](StorageBalanceVersion &v) -> unsigned int & { return v.tx_depth; });
+    merge(vec, [](StorageBalanceVersion &v) -> unsigned int & {
+      return v.tx_depth;
+    });
   }
   assert_is_valid();
 }

@@ -17,7 +17,6 @@
 #include "event.hh"
 #include "executor_to_db_rpc.hh"
 #include "ffi_enums.hh"
-#include "hogd/base/compiler.h"
 #include "hogd/base/log.h"
 #include "hogd/base/network_config_params.h"
 #include "hogd/base/types.h"
@@ -44,10 +43,11 @@ InvocationFrame::InvocationFrame(
     ContractAddress const &address, Calldata &&calldata, InvokeFlagSet flags,
     size_t event_count,
     std::vector<RegisteredAuthToken> &&forwarded_auth_tokens,
-    NetworkConfigParams const &params)
+    NetworkConfigParams const &params, SubtransactionID savepoint_floor)
   : hash_buffers_(params.max_sha256_buffers), address_(address),
     calldata_(std::forward<Calldata>(calldata)), flags_(flags),
-    event_count_(event_count), auth_tokens_(std::move(forwarded_auth_tokens)),
+    event_count_(event_count), savepoint_floor_(savepoint_floor),
+    auth_tokens_(std::move(forwarded_auth_tokens)),
     forwarded_auth_token_count_(static_cast<uint32_t>(auth_tokens_.size()))
 {}
 
@@ -89,11 +89,6 @@ InvocationFrame::commit_successful_child_frame(InvocationFrame &&frame)
     modified_items_.insert_or_assign(key, std::move(item));
   }
 
-  // A child whose own TryInvoke succeeded already handed its subtransactions
-  // over (absorb_merged_savepoints), so this adds none for it.
-  held_subtransactions_.append_range(frame.held_subtransactions_);
-  savepoint_count_ += frame.savepoint_count_;
-
   // The tokens forwarded to the child leave this frame now that the child has
   // committed. The tokens it returned join this frame under consecutive new
   // ids, in order.
@@ -112,20 +107,6 @@ InvocationFrame::commit_successful_child_frame(InvocationFrame &&frame)
                             child_returned_auth_tokens_.count);
     ++child_returned_auth_tokens_.count;
   }
-}
-
-x23::Async<SystemStatus<void>>
-InvocationFrame::mark_frame_as_failed(
-    PerTransactionDatabaseProxy &db_proxy) const
-{
-  if (!held_subtransactions_.empty()) {
-    auto st =
-        co_await db_proxy.pop_subtransactions(get_try_invoke_frame_count());
-    if (!st.has_value()) {
-      co_return st.error();
-    }
-  }
-  co_return SystemStatus<void>{};
 }
 
 void
@@ -178,17 +159,14 @@ InvocationFrame::try_acquire_frame_locks(
 {
   // Pushes the accumulated delta batch as HogDb subtransaction [id], after
   // which hog_db merges [merges] into the subtransactions below them. Returns
-  // true on a successful lock acquisition, false on contention failure. On
-  // success, counts the pushed subtransaction against this frame; the root
-  // commit caller (SystemCallHandler::try_commit_transaction) ignores that
-  // count, since the root frame is discarded immediately after commit.
+  // true on a successful lock acquisition, false on contention failure.
   //
-  // The deterministic savepoint cap (max_savepoint_depth) is NOT enforced or
-  // advanced here, and neither are the merges mirrored in the frames';
+  // The deterministic savepoint cap (max_savepoint_depth) is NOT enforced
+  // here, and the push is not recorded in InvocationFrameStack::savepoints();
   // InvocationFrameStack::finish_frame checks the cap before calling this for
-  // a child TryInvoke frame and does both afterwards, in the one place shared
-  // by every execution mode. The cap reserves one slot for the root commit's
-  // subtransaction push.
+  // a child TryInvoke frame and records the push afterwards, in the one place
+  // shared by every execution mode. The cap reserves one slot for the root
+  // commit's subtransaction push.
 
   db_proxy.reserve(modified_items_.size() + new_contract_deployments_.size() +
                    observations.size());
@@ -231,14 +209,7 @@ InvocationFrame::try_acquire_frame_locks(
                        std::to_underlying(StorageDeltaFlags::None));
   }
 
-  auto res = co_await db_proxy.try_push_current_subtransaction(id, merges);
-  if (!res.has_value()) {
-    co_return res.error();
-  }
-  if (res.value()) {
-    held_subtransactions_.push_back(id);
-  }
-  co_return res.value();
+  co_return co_await db_proxy.try_push_current_subtransaction(id, merges);
 }
 
 void
@@ -299,7 +270,9 @@ InvocationFrameStack::start_frame(ContractAddress const &address,
     }
     frame_stack_.emplace_back(address, std::forward<Calldata>(calldata), flags,
                               event_count, std::move(forwarded_tokens),
-                              config_params_);
+                              config_params_,
+                              savepoints_.empty() ? SubtransactionID{0}
+                                                  : savepoints_.back());
   } catch (...) {
     return SystemError{SystemErrorCode::Unrecoverable};
   }
@@ -339,17 +312,30 @@ InvocationFrameStack::finish_frame(InvokeStatus<void> result,
     if (frame_result.is_frame_success() && !manually_reverted) {
       bool acq_success = false;
 
-      if constexpr (is_debug_build()) {
-        // The counts the cap reads must match the subtransactions proposal
-        // mode actually holds.
-        if (std::holds_alternative<ProposalModeData>(execution_mode_data)) {
-          for (auto const &frame : frame_stack_) {
-            assert(frame.get_savepoint_count() ==
-                   frame.get_try_invoke_frame_count());
-          }
+      // The push a success takes, as subtransaction [id], prepared the same
+      // way in every execution mode; only proposal mode sends it. [merges] is
+      // owned by this coroutine frame across the push's suspension. The
+      // allocations are contained at the noexcept boundary (#3378); the pop
+      // and co_return stay outside the handler.
+      bool const cap_reached = savepoint_cap_reached();
+      SubtransactionID id = 0;
+      SubtransactionMerges merges;
+      if (!cap_reached) {
+        id = db_proxy_.next_subtransaction_id();
+        bool prepared = true;
+        try {
+          merges = merges_for_push(id);
+          savepoints_.reserve(savepoints_.size() + 1);
+        } catch (...) {
+          prepared = false;
+        }
+        if (!prepared) {
+          frame_stack_.pop_back();
+          co_return SystemError{SystemErrorCode::Unrecoverable};
         }
       }
-      if (savepoint_cap_reached()) {
+
+      if (cap_reached) {
         // Deterministic failure across both proposal and validation modes.
         // No nondeterministic bit is logged or consumed here, so the bit
         // stream represents only lock-acquisition outcomes.
@@ -357,21 +343,6 @@ InvocationFrameStack::finish_frame(InvokeStatus<void> result,
       }
       else if (std::holds_alternative<ProposalModeData>(execution_mode_data)) {
         static const std::map<AddressAndKey, std::vector<QueueEntry>> no_obs;
-        // Owned by this coroutine frame across the push's suspension. Its
-        // allocation is contained at the noexcept boundary (#3378); the pop
-        // and co_return stay outside the handler.
-        SubtransactionID const id = db_proxy_.next_subtransaction_id();
-        SubtransactionMerges merges;
-        bool merges_built = true;
-        try {
-          merges = merges_for_push(id);
-        } catch (...) {
-          merges_built = false;
-        }
-        if (!merges_built) {
-          frame_stack_.pop_back();
-          co_return SystemError{SystemErrorCode::Unrecoverable};
-        }
         auto acq_res =
             co_await frame_stack_.back().try_acquire_frame_locks(db_proxy_,
                                                                  no_obs, id,
@@ -427,13 +398,11 @@ InvocationFrameStack::finish_frame(InvokeStatus<void> result,
         }
       }
 
-      // Each mode above only decides whether the child succeeded; the
-      // savepoint counts are advanced and merged here so that no mode can
-      // settle a success without counting it. A mode-specific bump was how
-      // viewing came to skip the cap.
+      // Each mode above only decides whether the child succeeded; the push is
+      // recorded here so that no mode can settle a success without counting
+      // it. A mode-specific bump was how viewing came to skip the cap.
       if (acq_success) {
-        frame_stack_.back().note_try_invoke_success();
-        merge_open_frame_savepoints();
+        record_savepoint_push(id, merges);
       }
       else {
         // If the frame locks were not acquired successfully, then we mark
@@ -450,7 +419,8 @@ InvocationFrameStack::finish_frame(InvokeStatus<void> result,
   }
 
   if (frame_result.should_frame_revert() || manually_reverted) {
-    auto st = co_await frame_stack_.back().mark_frame_as_failed(db_proxy_);
+    auto st = co_await revert_active_frame_savepoints(
+        std::holds_alternative<ProposalModeData>(execution_mode_data));
     if (!st.has_value()) {
       frame_stack_.pop_back();
       co_return st.error();
@@ -516,59 +486,83 @@ InvocationFrameStack::finish_frame(InvokeStatus<void> result,
 bool
 InvocationFrameStack::savepoint_cap_reached() const
 {
-  uint64_t held = 0;
-  for (auto const &frame : frame_stack_) {
-    held += frame.get_savepoint_count();
-  }
   // One slot is reserved for the root commit's subtransaction push; a depth
   // of 0 leaves none for a TryInvoke.
   return config_params_.max_savepoint_depth == 0 ||
-         held >= config_params_.max_savepoint_depth - 1;
+         savepoints_.size() >= config_params_.max_savepoint_depth - 1;
 }
 
 SubtransactionMerges
 InvocationFrameStack::merges_for_push(SubtransactionID id) const
 {
   assert(!frame_stack_.empty());
+  assert(savepoints_.empty() || id > savepoints_.back());
   SubtransactionMerges merges;
-  // Lists all of a frame's subtransactions but the oldest; [keep_oldest]
-  // carries across the pushing frame's run, which spans its parent's
-  // subtransactions, its own, and [id].
-  bool keep_oldest = true;
-  auto merge_all_but_oldest = [&](std::span<const SubtransactionID> ids) {
-    for (SubtransactionID held : ids) {
-      if (std::exchange(keep_oldest, false)) {
-        continue;
-      }
-      merges.push_back(held);
+  // Open frame [owner] holds the ids above its savepoint_floor() up to its
+  // child's. The active frame starts no range of its own, so its ids, and
+  // [id], stay with its parent's.
+  size_t const active = frame_stack_.size() - 1;
+  size_t owner = 0;
+  bool owner_has_oldest = false;
+  auto visit = [&](SubtransactionID sid) {
+    while (owner + 1 < active &&
+           sid > frame_stack_[owner + 1].savepoint_floor()) {
+      ++owner;
+      owner_has_oldest = false;
+    }
+    if (std::exchange(owner_has_oldest, true)) {
+      merges.push_back(sid);
     }
   };
-  auto frame = frame_stack_.rbegin();
-  auto const &pusher = *frame;
-  if (++frame != frame_stack_.rend()) {
-    merge_all_but_oldest(frame->held_subtransactions());
-    ++frame;
+  for (SubtransactionID sid : savepoints_) {
+    visit(sid);
   }
-  merge_all_but_oldest(pusher.held_subtransactions());
-  merge_all_but_oldest(std::span(&id, 1));
-  for (; frame != frame_stack_.rend(); ++frame) {
-    keep_oldest = true;
-    merge_all_but_oldest(frame->held_subtransactions());
-  }
+  visit(id);
   return merges;
 }
 
 void
-InvocationFrameStack::merge_open_frame_savepoints() noexcept
+InvocationFrameStack::record_savepoint_push(SubtransactionID id,
+                                            SubtransactionMerges const &merges)
+{
+  // Both lists are oldest first, and [merges] may end with [id].
+  size_t kept = 0;
+  auto merged = merges.begin();
+  for (size_t i = 0; i < savepoints_.size(); ++i) {
+    if (merged != merges.end() && *merged == savepoints_[i]) {
+      ++merged;
+      continue;
+    }
+    savepoints_[kept++] = savepoints_[i];
+  }
+  while (savepoints_.size() > kept) {
+    savepoints_.pop_back();
+  }
+  if (merged == merges.end()) {
+    savepoints_.push_back(id);
+  }
+  else {
+    assert(*merged == id && merged + 1 == merges.end());
+  }
+}
+
+x23::Async<SystemStatus<void>>
+InvocationFrameStack::revert_active_frame_savepoints(bool pushed)
 {
   assert(!frame_stack_.empty());
-  if (frame_stack_.size() >= 2) {
-    frame_stack_[frame_stack_.size() - 2].absorb_merged_savepoints(
-        frame_stack_.back());
+  SubtransactionID const floor_id = frame_stack_.back().savepoint_floor();
+  uint32_t count = 0;
+  while (!savepoints_.empty() && savepoints_.back() > floor_id) {
+    savepoints_.pop_back();
+    ++count;
   }
-  for (auto &frame : frame_stack_) {
-    frame.merge_savepoints();
+  if (pushed && count > 0) {
+    auto st = co_await db_proxy_.pop_subtransactions(count);
+    if (!st.has_value()) {
+      co_return st.error();
+    }
   }
+  co_return SystemStatus<void>{};
 }
 
 void

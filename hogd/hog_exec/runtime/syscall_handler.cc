@@ -601,8 +601,8 @@ SystemCallHandler::try_commit_transaction()
     // commit its per-tx side-records: RCQ observations (so block-close matching
     // can reject forged observations on a faulting tx) and the replay nonce (so
     // the transaction cannot be replayed). The body savepoints were already
-    // popped by mark_frame_as_failed during frame unwinding, so this commits a
-    // clean transaction containing only those side-records.
+    // popped by InvocationFrameStack::finish_frame during frame unwinding, so
+    // this commits a clean transaction containing only those side-records.
     if (error_code == InvokeErrorCode::Deterministic ||
         error_code == InvokeErrorCode::OutOfGas) {
       co_return co_await commit_body_discarded(to_exec_result(error_code));
@@ -650,13 +650,6 @@ SystemCallHandler::try_commit_transaction()
 
   // Root commit: push the accumulated delta batch in one HogDb subtransaction.
   // The savepoint cap reserves one slot for this push.
-  //
-  // Validation mode pushes no per-frame subtransactions, so the root frame's
-  // try_invoke_frame_count_ must still be 0 here. This is load-bearing: if a
-  // future refactor bumps it in validation, mark_frame_as_failed on a later
-  // failure path would pop_subtransactions a savepoint that was never pushed.
-  assert(!std::holds_alternative<ValidationModeData>(execution_mode_data_) ||
-         last_frame.get_try_invoke_frame_count() == 0);
 
   auto const &observations = std::visit(
       [](auto const &mode)
@@ -672,11 +665,13 @@ SystemCallHandler::try_commit_transaction()
 
   // The root commit merges every subtransaction the transaction holds, and
   // the one it pushes, into the oldest: nothing is popped after a successful
-  // commit push. With none held, the pushed one is the bottom and stays.
+  // commit push. With none held, the pushed one is the bottom and stays. Only
+  // proposal mode pushed the ones the transaction holds.
   SubtransactionID const id = db_proxy_.next_subtransaction_id();
   SubtransactionMerges merges;
-  auto held = last_frame.held_subtransactions();
-  if (!held.empty()) {
+  auto held = invocation_frame_stack_.savepoints();
+  if (std::holds_alternative<ProposalModeData>(execution_mode_data_) &&
+      !held.empty()) {
     merges.append_range(held.subspan(1));
     merges.push_back(id);
   }
