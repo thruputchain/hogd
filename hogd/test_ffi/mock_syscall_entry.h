@@ -16,15 +16,12 @@ using MockSyscallFunc = ForeignHostFnResult (*)(SyscallNo, uint64_t, uint64_t,
                                                 uint64_t, uint64_t, uint64_t,
                                                 uint64_t, uint64_t);
 
-template<size_t... Is>
-constexpr std::array<MockSyscallFunc, sizeof...(Is)>
-make_mock_syscall_array(std::index_sequence<Is...> /*unused*/)
-{
-  return {&mock_syscall_parser<SyscallMeta<static_cast<SyscallNo>(Is)>>...};
-}
-
+// kMockSyscallTable[n] parses SyscallNo n.
 constexpr auto kMockSyscallTable =
-    make_mock_syscall_array(std::make_index_sequence<kSyscallCount>{});
+    []<size_t... Is>(std::index_sequence<Is...>) {
+      return std::array<MockSyscallFunc, sizeof...(Is)>{
+          &mock_syscall_parser<SyscallMeta<static_cast<SyscallNo>(Is)>>...};
+    }(std::make_index_sequence<kSyscallCount>{});
 
 // Best-effort diagnostic for an exception escaping the noexcept mock syscall
 // boundary. The logger formats into a std::string and so can itself allocate;

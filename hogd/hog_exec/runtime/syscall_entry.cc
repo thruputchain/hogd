@@ -27,58 +27,17 @@ using SyscallFunc = MaybeAsyncSyscallResult (*)(SystemCallHandler &,
                                                 uint32_t, uint32_t, uint32_t,
                                                 uint32_t) noexcept;
 
-template<size_t... Is>
-constexpr std::array<std::pair<SyscallNo, SyscallFunc>, sizeof...(Is)>
-make_syscall_array(std::index_sequence<Is...> /*unused*/)
-{
-  return {std::pair<SyscallNo, SyscallFunc>{
-      static_cast<SyscallNo>(Is),
-      &wrap_outer<SyscallMeta<static_cast<SyscallNo>(Is)>>}...};
-}
-
 static_assert(
     std::same_as<decltype(&wrap_outer<NoSyscallFuncMeta>), SyscallFunc>,
     "wrap_outer<NoSyscallFuncMeta> is not a SyscallFunc");
 
-constexpr auto kSyscallTable =
-    make_syscall_array(std::make_index_sequence<kSyscallCount>{});
+// kSyscallTable[n] handles SyscallNo n.
+constexpr auto kSyscallTable = []<size_t... Is>(std::index_sequence<Is...>) {
+  return std::array<SyscallFunc, sizeof...(Is)>{
+      &wrap_outer<SyscallMeta<static_cast<SyscallNo>(Is)>>...};
+}(std::make_index_sequence<kSyscallCount>{});
 
-// returns gas_consumed, syscall error>
-template<std::same_as<uint32_t>... Args>
-MaybeAsyncSyscallResult
-syscall_entry_inner(SystemCallHandler *syscall_handler,
-                    ExecutionContext context, uint32_t syscall_no,
-                    Args... args) noexcept
-{
-  SyscallFunc syscall_fn = nullptr;
-  assert(syscall_handler);
-  bool valid_syscall_no = syscall_no < kSyscallTable.size();
-  if (!valid_syscall_no) {
-    // invalid syscall
-    if (auto *stats = syscall_handler->get_transaction_stats()) {
-      stats->invalid_syscall_count++;
-    }
-    syscall_fn = &wrap_outer<NoSyscallFuncMeta>;
-  }
-  else {
-    auto [syscall_expect, syscall_fn_outer] = kSyscallTable[syscall_no];
-    assert(syscall_expect == static_cast<SyscallNo>(syscall_no));
-    syscall_fn = syscall_fn_outer;
-  }
-  assert(syscall_fn);
-
-  static_assert(kSyscallTable.size() < INT32_MAX,
-                "xdr enum overflow otherwise");
-
-  if (auto *stats = syscall_handler->get_transaction_stats()) {
-    if (valid_syscall_no) {
-      stats->syscall_counts[syscall_no]++;
-    }
-  }
-
-  return syscall_fn(*syscall_handler, context,
-                    static_cast<SyscallNo>(syscall_no), args...);
-}
+static_assert(kSyscallTable.size() < INT32_MAX, "xdr enum overflow otherwise");
 
 } // namespace
 
@@ -90,9 +49,25 @@ syscall_entry(ExternHostCallContext call_context, ExecutionContext context,
   static_assert(std::same_as<std::underlying_type_t<SyscallErrorCode>, int32_t>,
                 "type mismatch");
 
-  return syscall_entry_inner(static_cast<SystemCallHandler *>(call_context),
-                             context, arg0, arg1, arg2, arg3, arg4, arg5, arg6,
-                             arg7);
+  auto *syscall_handler = static_cast<SystemCallHandler *>(call_context);
+  assert(syscall_handler);
+  auto *stats = syscall_handler->get_transaction_stats();
+  const uint32_t syscall_no = arg0;
+
+  SyscallFunc syscall_fn = &wrap_outer<NoSyscallFuncMeta>;
+  if (syscall_no < kSyscallTable.size()) {
+    syscall_fn = kSyscallTable[syscall_no];
+    if (stats != nullptr) {
+      stats->syscall_counts[syscall_no]++;
+    }
+  }
+  else if (stats != nullptr) {
+    stats->invalid_syscall_count++;
+  }
+
+  return syscall_fn(*syscall_handler, context,
+                    static_cast<SyscallNo>(syscall_no), arg1, arg2, arg3, arg4,
+                    arg5, arg6, arg7);
 }
 
 } // namespace hogd
