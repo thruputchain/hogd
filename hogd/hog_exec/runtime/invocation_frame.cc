@@ -356,21 +356,17 @@ InvocationFrameStack::finish_frame(InvokeStatus<void> result,
         acq_success = bit.get();
       }
       else {
-        auto res = std::get<ValidationModeData>(execution_mode_data)
-                       .consume_nondeterministic_bit();
+        auto &validation_data =
+            std::get<ValidationModeData>(execution_mode_data);
+        auto res = validation_data.consume_nondeterministic_bit();
         if (!res.has_value()) {
           frame_stack_.pop_back();
           co_return SystemError{SystemErrorCode::ValidationFailure};
         }
         acq_success = res.value().get();
         if (acq_success) {
-          auto const &obs = std::visit(
-              [](auto const &mode)
-                  -> std::map<AddressAndKey, std::vector<QueueEntry>> const & {
-                return mode.observations_to_validate();
-              },
-              execution_mode_data);
-          for (auto const &[addrkey, entries] : obs) {
+          for (auto const &[addrkey, entries] :
+               validation_data.observations_to_validate()) {
             if (entries.empty()) {
               continue;
             }
