@@ -3747,10 +3747,11 @@ TEST_F(TryInvokeTest, RCQMultipleSelfConsumeAndReinsert)
       << "insert-consume-insert via TryInvoke must succeed";
 }
 
-TEST_F(TryInvokeTest, TryInvokeHitsSavepointDepthLimit)
+TEST_F(TryInvokeTest, SequentialTryInvokesPastSavepointDepthCommit)
 {
-  // One savepoint slot is reserved for the root commit frame, so the
-  // effective child TryInvoke cap is kMaxSavepointDepth - 1.
+  // Each successful TryInvoke folds its caller's savepoints into one, so all
+  // kChildCap + 1 sequential children commit, though kChildCap is as many as
+  // the savepoint depth could hold at once.
   static constexpr int kChildCap = kMaxSavepointDepth - 1;
 
   static constexpr ContractAddress kAddressNoop = make_contract_address(0);
@@ -3782,16 +3783,13 @@ TEST_F(TryInvokeTest, TryInvokeHitsSavepointDepthLimit)
             if (!r.has_value()) {
               co_return InvokeError{InvokeErrorCode::Deterministic};
             }
-            // Every child runs (the depth-cap overflow is converted to a
-            // deterministic failure, so the syscall still returns
-            // kSyscallErrorCodeNone); a child committed only when its
-            // frame_status is Return.
+            // A child committed only when its frame_status is Return.
             if (r.value() == SyscallErrorCode::kSyscallErrorCodeNone &&
                 outputs.frame_status == InvocationFrameStatusCode::Return) {
               successes++;
             }
           }
-          if (successes != kChildCap) {
+          if (successes != kChildCap + 1) {
             co_return InvokeError{InvokeErrorCode::Deterministic};
           }
           co_return InvokeStatus<void>{};
@@ -3828,10 +3826,10 @@ TEST_F(TryInvokeTest, TryInvokeHitsSavepointDepthLimit)
   ASSERT_TRUE(res.is_root_success());
 }
 
-TEST_F(TryInvokeTest, RootCommitSucceedsAfterMaxChildTryInvokeDepth)
+TEST_F(TryInvokeTest, RootCommitSucceedsAfterSequentialTryInvokes)
 {
-  // Regression test: after exhausting the child TryInvoke cap, root commit
-  // must still succeed because one savepoint slot is reserved for it.
+  // Regression test: after more sequential TryInvokes than the savepoint
+  // depth could hold at once, the root commit still has its slot.
 
   static constexpr int kChildCap = kMaxSavepointDepth - 1;
 
@@ -3864,16 +3862,13 @@ TEST_F(TryInvokeTest, RootCommitSucceedsAfterMaxChildTryInvokeDepth)
             if (!r.has_value()) {
               co_return InvokeError{InvokeErrorCode::Deterministic};
             }
-            // Every child runs (the depth-cap overflow is converted to a
-            // deterministic failure, so the syscall still returns
-            // kSyscallErrorCodeNone); a child committed only when its
-            // frame_status is Return.
+            // A child committed only when its frame_status is Return.
             if (r.value() == SyscallErrorCode::kSyscallErrorCodeNone &&
                 outputs.frame_status == InvocationFrameStatusCode::Return) {
               successes++;
             }
           }
-          if (successes != kChildCap) {
+          if (successes != kChildCap + 1) {
             co_return InvokeError{InvokeErrorCode::Deterministic};
           }
           co_return InvokeStatus<void>{};

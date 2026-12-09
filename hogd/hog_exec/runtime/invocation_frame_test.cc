@@ -18,6 +18,7 @@
 #include "hogd/hog_exec/runtime/item/database_proxy.h"
 #include "hogd/hog_exec/runtime/item/item_view.h"
 #include "hogd/hog_exec/runtime/test_util/block_snapshot_server.h"
+#include "invoke_flag.hh"
 #include "rpc_types.hh"
 #include "storage_item.hh"
 #include "transaction.hh"
@@ -275,6 +276,46 @@ TEST_F(InvocationFrameTest, ManualRevertReclaims)
   ASSERT_TRUE(
       stack.check_auth_tokens_owned(std::span<uint32_t>{&token_id.value(), 1}));
   ASSERT_NE(stack.lookup_auth_token(token_id.value()), nullptr);
+}
+
+// The savepoints a TryInvoke push asks hog_db to merge: of each open frame's,
+// all but the oldest, with the pushing frame's and the new one counted as its
+// parent's.
+TEST_F(InvocationFrameTest, TryInvokePushMergesOpenFrameSavepoints)
+{
+  auto try_invoke = [&](InvocationFrameStack &stack) {
+    ASSERT_TRUE(stack
+                    .start_frame(make_test_address(1), Calldata{},
+                                 std::to_underlying(InvokeFlag::TryInvoke), {})
+                    .has_value());
+    finish_child(stack);
+  };
+  auto plain_call_with_try_invoke = [&](InvocationFrameStack &stack) {
+    ASSERT_TRUE(
+        stack.start_frame(make_test_address(2), Calldata{}, 0, {}).has_value());
+    try_invoke(stack);
+    finish_child(stack);
+  };
+
+  InvocationFrameStack stack(nullptr, *per_tx_db_proxy_, kConfigParams);
+  ASSERT_TRUE(
+      stack.start_frame(make_test_address(0), Calldata{}, 0, {}).has_value());
+
+  // Savepoint 1; nothing to merge, and the root holds 1 after this.
+  try_invoke(stack);
+  // Savepoint 2 goes to the plain child, which hands it to the root when it
+  // commits: the root holds 1 and 2 after this.
+  plain_call_with_try_invoke(stack);
+  // Savepoint 3: merges the root's 2 into its 1, and the root holds 1 and 3.
+  plain_call_with_try_invoke(stack);
+  // Savepoint 4 joins the root's, so 3 and 4 merge into 1.
+  try_invoke(stack);
+
+  std::vector<std::pair<uint32_t, std::vector<uint32_t>>> expected{{1, {}},
+                                                                   {2, {}},
+                                                                   {3, {2}},
+                                                                   {4, {3, 4}}};
+  EXPECT_EQ(server_.impl()->take_pushed_merges(), expected);
 }
 
 TEST_F(InvocationFrameTest, StartFrameReportsSuccess)

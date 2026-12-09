@@ -670,8 +670,11 @@ SystemCallHandler::try_commit_transaction()
   // nonce makes try_acquire_frame_locks fail, rejecting the tx as a replay.
   add_replay_nonce_delta();
 
-  auto r = co_await last_frame.try_acquire_frame_locks(db_proxy_, observations,
-                                                       /*root_commit=*/true);
+  // Nothing to merge: the transaction commits or aborts right after this.
+  SubtransactionMerges const no_merges;
+  auto r = co_await last_frame.try_acquire_frame_locks(
+      db_proxy_, observations, /*root_commit=*/true,
+      db_proxy_.next_subtransaction_id(), no_merges);
   if (!r.has_value()) {
     co_return co_await abort_after_commit_failure(to_exec_result(
                                                       r.error().code()),

@@ -52,7 +52,7 @@ constexpr ContractAddress kAddressDriver =
     NativeContractTestFramework::make_contract_address(1);
 
 // One savepoint slot is reserved for the root commit, so the configured depth
-// admits exactly this many child TryInvokes.
+// holds this many TryInvoke savepoints at once.
 constexpr uint32_t kChildCap = kSavepointDepth - 1;
 
 // A chain of `depth` nested AuthTokenNodes.
@@ -156,10 +156,10 @@ private:
   }
 };
 
-// One savepoint slot is reserved for the root commit, so the configured
-// depth admits exactly depth - 1 child TryInvokes; the one after fails
-// deterministically without the syscall itself erroring.
-TEST_F(ExecutionLimitsTest, TryInvokeStopsAtConfiguredSavepointDepth)
+// Each successful TryInvoke folds its caller's savepoints into one, so one
+// frame's sequential TryInvokes all commit, past what the configured depth
+// holds at once.
+TEST_F(ExecutionLimitsTest, SequentialTryInvokesPassConfiguredSavepointDepth)
 {
   const bool ok = run_driver(
       [](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
@@ -182,8 +182,8 @@ TEST_F(ExecutionLimitsTest, TryInvokeStopsAtConfiguredSavepointDepth)
             successes++;
           }
         }
-        if (successes != kChildCap) {
-          ADD_FAILURE() << "expected " << kChildCap
+        if (successes != kChildCap + 1) {
+          ADD_FAILURE() << "expected " << kChildCap + 1
                         << " committed TryInvokes, got " << successes;
           co_return InvokeError{InvokeErrorCode::Deterministic};
         }

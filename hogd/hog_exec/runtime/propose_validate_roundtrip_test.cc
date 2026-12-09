@@ -973,11 +973,10 @@ TEST_F(ProposeValidateRoundtripTest,
          "insert";
 }
 
-// The depth cap is the proposer's own limit, not a validation rule: an honest
-// proposer records a false bit for each TryInvoke past it, and validation
-// replays whatever bits the proposal carries, so it also accepts true bits
-// past the cap.
-TEST_F(ProposeValidateRoundtripTest, ValidationReplaysTryInvokeTrueBitsPastCap)
+// Each successful TryInvoke folds its caller's savepoints into one, so
+// sequential TryInvokes never reach the savepoint depth limit: all
+// kMaxSavepointDepth + 1 commit in proposal, and validation replays them.
+TEST_F(ProposeValidateRoundtripTest, SequentialTryInvokesPastDepthRoundtrip)
 {
   auto make_depth_poc_key = [](uint32_t index) {
     StorageKeyContractData key{};
@@ -1039,9 +1038,8 @@ TEST_F(ProposeValidateRoundtripTest, ValidationReplaysTryInvokeTrueBitsPastCap)
             co_return InvokeError{InvokeErrorCode::Deterministic};
           }
           // Count only try_invokes that actually committed. A child frame
-          // that ran but rolled back (e.g. the depth-cap rejection on the
-          // final attempt) also returns kSyscallErrorCodeNone, so commit is
-          // identified by frame_status == Return.
+          // that ran but rolled back also returns kSyscallErrorCodeNone, so
+          // commit is identified by frame_status == Return.
           if (r.value() == SyscallErrorCode::kSyscallErrorCodeNone &&
               outputs.frame_status == InvocationFrameStatusCode::Return) {
             successes++;
@@ -1075,22 +1073,15 @@ TEST_F(ProposeValidateRoundtripTest, ValidationReplaysTryInvokeTrueBitsPastCap)
       make_ab_context(std::move(contract_a), std::move(contract_b));
   auto tx = make_invoke_a_tx(0);
 
-  // Honest proposal cannot produce kMaxSavepointDepth+1 successes.
-  // The child TryInvoke cap is kMaxSavepointDepth - 1 (one slot reserved
-  // for root commit); each TryInvoke past it records a false bit.
-  static constexpr uint32_t kChildCap = kMaxSavepointDepth - 1;
   {
     auto proposal_handler = make_new_system_call_handler(tx, *native_context);
-    auto proposal_res = proposal_handler.root_invoke()();
-    ASSERT_FALSE(proposal_res.is_root_success());
-    ASSERT_EQ(proposal_res.result_.error().code(),
-              InvokeErrorCode::Deterministic);
+    ASSERT_TRUE(proposal_handler.root_invoke()().is_root_success());
 
     auto honest_proposal = proposal_handler.extract_proposal_data();
-    // kChildCap true bits, then false for the two attempts past the cap.
-    ASSERT_EQ(honest_proposal.nondeterministic_bit_count, kChildCap + 2);
-    for (uint32_t i = 0; i < kChildCap + 2; ++i) {
-      EXPECT_EQ(proposal_bit(honest_proposal, i), i < kChildCap);
+    ASSERT_EQ(honest_proposal.nondeterministic_bit_count,
+              static_cast<uint32_t>(kMaxSavepointDepth + 1));
+    for (uint32_t i = 0; i < kMaxSavepointDepth + 1; ++i) {
+      EXPECT_TRUE(proposal_bit(honest_proposal, i));
     }
     ASSERT_TRUE(proposal_handler.abort_transaction()().has_value());
   }
@@ -1101,8 +1092,7 @@ TEST_F(ProposeValidateRoundtripTest, ValidationReplaysTryInvokeTrueBitsPastCap)
   auto validation_handler =
       make_new_system_call_handler_validation(tx, *native_context,
                                               make_all_true_proposal_data());
-  ASSERT_TRUE(validation_handler.root_invoke()().is_root_success())
-      << "Validation replays true bits past the savepoint cap";
+  ASSERT_TRUE(validation_handler.root_invoke()().is_root_success());
   ASSERT_EQ(validation_handler.try_commit_transaction()(),
             ExecResult::ExecResultOK);
 
@@ -1113,7 +1103,7 @@ TEST_F(ProposeValidateRoundtripTest, ValidationReplaysTryInvokeTrueBitsPastCap)
   auto cap_crossing_item = lookup_storage_item_from_db(
       AddressAndKey{.address = kAddrB, .key = std::move(cap_crossing_key)});
   EXPECT_TRUE(cap_crossing_item.has_value())
-      << "Past-cap child storage is persisted";
+      << "The last TryInvoke's storage is persisted";
 }
 
 TEST_F(ProposeValidateRoundtripTest, TryInvokeAtCapMinusOneSucceedsRoundtrip)
@@ -1162,17 +1152,12 @@ TEST_F(ProposeValidateRoundtripTest, TryInvokeAtCapMinusOneSucceedsRoundtrip)
             ExecResult::ExecResultOK);
 }
 
-// Nested-chain depth propagation: A -> TryInvoke(B); B ->
-// (kMaxSavepointDepth - 1) successful TryInvokes of C; C is a no-op.
-// After B's loop, B's frame holds kMaxSavepointDepth - 1 subtransactions.
-// When B's own frame finishes -- i.e., A's TryInvoke of B reaches
-// finish_frame -- HogDb refuses B's push in proposal, which records a false
-// bit for B; validation replays it. A sees the TryInvoke of B as a
-// deterministic failure.
-//
-// This exercises depth accumulation through a parent-child boundary
-// (B inherits depth from C), distinct from sequential siblings at one level.
-TEST_F(ProposeValidateRoundtripTest, NestedTryInvokeChainHitsCapAtParentFrame)
+// Nested chain: A -> TryInvoke(B); B -> (kMaxSavepointDepth - 1) successful
+// TryInvokes of C; C is a no-op. Each of C's pushes folds B's savepoints into
+// one, so when A's TryInvoke of B reaches finish_frame, B's push still fits
+// under the savepoint depth limit, and the whole chain commits in proposal and
+// validation alike.
+TEST_F(ProposeValidateRoundtripTest, NestedTryInvokeChainFoldsSavepoints)
 {
   static constexpr ContractAddress kAddrC = make_contract_address(2);
   static constexpr uint32_t kChildCap = kMaxSavepointDepth - 1;
@@ -1197,10 +1182,9 @@ TEST_F(ProposeValidateRoundtripTest, NestedTryInvokeChainHitsCapAtParentFrame)
         if (!r.has_value()) {
           co_return InvokeError{InvokeErrorCode::Deterministic};
         }
-        // B's frame hits the depth cap and rolls back. The child frame still
-        // ran, so the Invoke syscall returns kSyscallErrorCodeNone; the
-        // rollback shows up as frame_status != Return. Propagate it as a
-        // deterministic failure.
+        // A child frame that ran but rolled back still returns
+        // kSyscallErrorCodeNone; the rollback shows up as frame_status !=
+        // Return. Propagate it as a deterministic failure.
         if (r.value() == SyscallErrorCode::kSyscallErrorCodeNone &&
             outputs.frame_status != InvocationFrameStatusCode::Return) {
           co_return InvokeError{InvokeErrorCode::Deterministic};
@@ -1245,30 +1229,19 @@ TEST_F(ProposeValidateRoundtripTest, NestedTryInvokeChainHitsCapAtParentFrame)
 
   auto tx = make_invoke_a_tx(0);
 
-  // Proposal: B's frame hits the cap, B's TryInvoke from A is deterministic
-  // failure, A propagates. Proposal logs kChildCap true bits (one per C
-  // success), then a false one for B's own try_invoke.
+  // Proposal logs a true bit per C success, then one for B's own try_invoke.
   auto proposal_handler = make_new_system_call_handler(tx, *ctx);
-  auto proposal_res = proposal_handler.root_invoke()();
-  ASSERT_FALSE(proposal_res.is_root_success());
-  EXPECT_EQ(proposal_res.result_.error().code(),
-            InvokeErrorCode::Deterministic);
+  ASSERT_TRUE(proposal_handler.root_invoke()().is_root_success());
   auto proposal_data = proposal_handler.extract_proposal_data();
   EXPECT_EQ(proposal_data.nondeterministic_bit_count,
             static_cast<uint32_t>(kChildCap + 1));
   ASSERT_TRUE(proposal_handler.abort_transaction()().has_value());
 
-  // Validation round-trips: A -> B -> kChildCap successful C invocations
-  // (each consuming a true bit); B's own TryInvoke consumes the false bit and
-  // fails; A propagates.
+  // Validation round-trips, consuming every bit.
   discard_block(BlockExecutionMode::kBlockExecutionModeValidation);
   auto validation_handler =
       make_new_system_call_handler_validation(tx, *ctx, proposal_data);
-  auto validation_res = validation_handler.root_invoke()();
-  ASSERT_FALSE(validation_res.is_root_success())
-      << "Validation must reach the same deterministic failure as proposal";
-  EXPECT_EQ(validation_res.result_.error().code(),
-            InvokeErrorCode::Deterministic);
+  ASSERT_TRUE(validation_handler.root_invoke()().is_root_success());
   ASSERT_TRUE(validation_handler.abort_transaction()().has_value());
 }
 

@@ -711,8 +711,8 @@ TEST_F(ViewTest, ViewTryInvokeFailsWhenSuppliedFalse)
 
 // The child TryInvoke depth cap bounds what proposal pushes to HogDb, and a
 // view pushes nothing: with every TryInvoke bit defaulting to true, a view
-// admits a child past the cap that proposal would fail. The same looper runs
-// under proposal in TryInvokeTest.TryInvokeHitsSavepointDepthLimit.
+// admits every child. The same looper runs under proposal in
+// TryInvokeTest.SequentialTryInvokesPastSavepointDepthCommit.
 TEST_F(ViewTest, ViewTryInvokeIgnoresSavepointDepthLimit)
 {
   static constexpr uint32_t kChildCap = kMaxSavepointDepth - 1;

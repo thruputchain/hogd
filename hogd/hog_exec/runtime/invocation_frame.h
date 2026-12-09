@@ -18,6 +18,7 @@
 #include "contract.hh"
 #include "db_conflict.hh"
 #include "event.hh"
+#include "executor_to_db_rpc.hh"
 #include "hogd/base/log.h"
 #include "hogd/base/network_config_params.h"
 #include "hogd/base/types.h"
@@ -117,13 +118,40 @@ public:
     return (flags_ & std::to_underlying(InvokeFlag::ReadOnly)) != 0;
   }
 
-  // Number of HogDb subtransactions this frame has pushed for its own
-  // successful TryInvoke children. Validation mode never pushes per-frame
+  // Number of HogDb subtransactions this frame's call tree holds, which
+  // mark_frame_as_failed() pops. Validation mode never pushes per-frame
   // subtransactions, so this stays 0 on every frame in validation; useful
   // for asserting that invariant at the root commit site.
   uint32_t get_try_invoke_frame_count() const
   {
-    return try_invoke_frame_count_;
+    return static_cast<uint32_t>(held_subtransactions_.size());
+  }
+
+  // The ids of those subtransactions, oldest first.
+  std::span<const SubtransactionID> held_subtransactions() const
+  {
+    return held_subtransactions_;
+  }
+
+  // After a push merged [child]'s subtransactions into this frame's (see
+  // InvocationFrameStack::merges_for_push): takes them over, leaving this
+  // frame holding at most one.
+  void absorb_merged_savepoints(InvocationFrame &child)
+  {
+    if (held_subtransactions_.empty()) {
+      held_subtransactions_ = std::move(child.held_subtransactions_);
+    }
+    child.held_subtransactions_.clear();
+    keep_oldest_savepoint();
+  }
+
+  // HogDb merged all but this frame's oldest subtransaction into it; forget
+  // the rest. Reuses the vector's storage, so it does not allocate.
+  void keep_oldest_savepoint()
+  {
+    if (!held_subtransactions_.empty()) {
+      held_subtransactions_ = {held_subtransactions_.front()};
+    }
   }
 
   // returned pointer is invalidated by any call to add_item_view
@@ -139,12 +167,15 @@ public:
   // returns pointer to the newly created view
   ItemView *add_item_view(FrameItemKey const &key, ItemView new_view);
 
-  // [root_commit] pushes with try_push_root_subtransaction, which may take
-  // the last savepoint.
+  // Pushes as subtransaction [id], the root commit's push if [root_commit],
+  // which may take the last savepoint; once the push succeeds hog_db merges
+  // each of [merges] into the subtransaction below it. The caller owns
+  // [merges] across the suspension.
   [[nodiscard]] x23::Async<SystemStatus<bool>> try_acquire_frame_locks(
       PerTransactionDatabaseProxy &db_proxy,
       std::map<AddressAndKey, std::vector<QueueEntry>> const &observations,
-      bool root_commit);
+      bool root_commit, SubtransactionID id,
+      SubtransactionMerges const &merges);
 
   void
   collect_storage_deltas(x23::Vec<FlaggedStorageDelta, 0xffffffff> &out) const;
@@ -286,7 +317,8 @@ private:
   x23::Vec<TxEmittedEvent> events_;
   size_t event_count_ = 0;
 
-  uint32_t try_invoke_frame_count_ = 0;
+  // See held_subtransactions().
+  std::vector<SubtransactionID> held_subtransactions_;
 
   // elements modified during the current call frame (and child frames)
   // Keyed by the flat, pre-hashed form: a first touch probes every open frame
@@ -499,6 +531,17 @@ public:
   size_t size() const { return frame_stack_.size(); }
 
 private:
+  // The subtransactions whose start a TryInvoke push by the active frame, as
+  // [id], stops needing as a rollback point: of each open frame's, all but
+  // the oldest, with the active frame's and [id] counted as its parent's. An
+  // open frame that fails pops all of its subtransactions at once, so it is
+  // only ever reverted to its oldest one's start.
+  SubtransactionMerges merges_for_push(SubtransactionID id) const;
+
+  // Mirrors those merges in every open frame's holdings, after the active
+  // frame's TryInvoke push succeeds.
+  void merge_open_frame_savepoints();
+
   std::vector<InvocationFrame> frame_stack_;
   std::function<void(InvocationFrame &&)> last_frame_action_;
   PerTransactionDatabaseProxy &db_proxy_;

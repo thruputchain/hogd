@@ -888,7 +888,7 @@ Pushed
 push(InvokeTX &tx, const std::vector<KeyDelta> &batch, bool evaluate_all,
      std::string *why)
 {
-  const int depth = tx.create_savepoint();
+  const int depth = tx.create_savepoint(tx.get_savepoint_head() + 1);
   bool conflicted = false;
   for (auto const &delta : batch) {
     auto requested = request(tx, delta);

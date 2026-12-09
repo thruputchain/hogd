@@ -231,7 +231,7 @@ TEST(RecoveryTests, RecoveryVaryingItems)
     auto *itx = ctx.get_invoke_tx(1, 1);
 
     ASSERT_TRUE(itx);
-    auto sp = itx->create_savepoint();
+    auto sp = itx->create_savepoint(1);
     auto cleanup =
         x23::Defer([itx, sp]() { itx->rollback_to_savepoint(sp - 1); });
 
@@ -369,7 +369,7 @@ insert_into_recovered_rcq(uint64_t live_entries)
       static_cast<uint32_t>(kMaxSavepointDepth));
   EXPECT_TRUE(block_tx.try_acquire_reference());
   InvokeTX invoke_tx(block_tx);
-  invoke_tx.create_savepoint();
+  invoke_tx.create_savepoint(1);
 
   RetrocausalQueueDelta delta;
   delta.insert.added_entries.push_back(QueueEntry{1});
@@ -698,7 +698,7 @@ TEST(RecoveryTests, RecoveredCorruptRCQMetadataDiesOnFirstTouch)
       static_cast<uint32_t>(kMaxSavepointDepth));
   ASSERT_TRUE(block_tx.try_acquire_reference());
   InvokeTX invoke_tx(block_tx);
-  invoke_tx.create_savepoint();
+  invoke_tx.create_savepoint(1);
 
   X23_EXPECT_DEATH(
       {

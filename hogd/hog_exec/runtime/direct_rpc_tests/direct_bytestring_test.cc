@@ -1880,8 +1880,9 @@ TEST_F(DirectBytestringTest, ConfiguredOutputLimitBoundsPush)
 }
 
 // Pins the push gate's boundary under the protocol default: exactly the budget
-// is pushed, one XDR word more is rejected. An off-by-one would abort
-// transactions other validators accept.
+// is pushed, one XDR word more is rejected. Beside the batch's length prefix
+// the push sends its SubtransactionID and an empty SubtransactionMerges. An
+// off-by-one would abort transactions other validators accept.
 TEST_F(DirectBytestringTest, DeltaBatchFootprintCapExactBoundary)
 {
   constexpr size_t kWord = 4;
@@ -1892,7 +1893,7 @@ TEST_F(DirectBytestringTest, DeltaBatchFootprintCapExactBoundary)
   constexpr size_t kOverhead = kXdrMaxOf(std::type_identity<x23::rpc_msg>{}) +
                                kXdrMaxOf(std::type_identity<BlockID>{}) +
                                kXdrMaxOf(std::type_identity<TransactionID>{}) +
-                               kWord;
+                               (3 * kWord);
   constexpr size_t kBudget = kCap - kOverhead;
   constexpr size_t kFraming =
       kXdrMaxOf(std::type_identity<AddressAndKey>{}) +

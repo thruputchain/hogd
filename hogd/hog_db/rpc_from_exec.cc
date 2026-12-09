@@ -228,9 +228,9 @@ HogDbExecutorRpc::abort_transaction(BlockID block, TransactionID tx)
 }
 
 TryPushSubtransactionResult
-HogDbExecutorRpc::try_push_new_subtransaction(BlockID block, TransactionID tx,
-                                              StorageDeltaBatch batch,
-                                              bool root)
+HogDbExecutorRpc::try_push_new_subtransaction(
+    BlockID block, TransactionID tx, StorageDeltaBatch batch, bool root,
+    SubtransactionID id, SubtransactionMerges const &merges)
 {
   if constexpr (is_debug_build()) {
     trace("Trying to push new subtransaction for block {} and transaction {}",
@@ -251,7 +251,13 @@ HogDbExecutorRpc::try_push_new_subtransaction(BlockID block, TransactionID tx,
   if (!root && itx->get_savepoint_head() + 1 >= itx->max_savepoint_depth()) {
     return TryPushSubtransactionResult(RPCError::kRPCStorageWriteFailed);
   }
-  int depth = itx->create_savepoint();
+  // A reused id is misbehavior too; so is a bad merge list, which
+  // merge_savepoints() refuses below.
+  if (auto ids = itx->savepoint_ids(); !ids.empty() && id <= ids.back())
+      [[unlikely]] {
+    return TryPushSubtransactionResult(RPCError::kRPCUnrecoverable);
+  }
+  int depth = itx->create_savepoint(id);
   itx->reserve_changes(batch.size());
 
   if constexpr (is_debug_build()) {
@@ -353,6 +359,14 @@ HogDbExecutorRpc::try_push_new_subtransaction(BlockID block, TransactionID tx,
   }
   if (first_err != RPCError::kRPCNone) {
     return fail(first_err);
+  }
+  // Merge only once every lock, balance locks included, is held:
+  // sync_balance_locks() reads the versions at the new depth, and a failed
+  // push must leave the savepoints below it intact for the executor to pop.
+  // A bad merge list changes nothing, so the push is undone like any other
+  // failure.
+  if (!itx->merge_savepoints(merges)) [[unlikely]] {
+    return fail(RPCError::kRPCUnrecoverable);
   }
   itx->assert_is_valid();
   return TryPushSubtransactionResult(RPCError::kRPCNone);

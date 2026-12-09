@@ -6,8 +6,10 @@
 #include <exception>
 #include <expected>
 #include <iterator>
+#include <numeric>
 #include <optional>
 #include <random>
+#include <span>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -298,6 +300,7 @@ void
 InvokeTX::rollback_to_savepoint(int depth)
 {
   tx_depth_ = depth;
+  savepoint_ids_.resize(tx_depth_);
   // Entries emptied by this rollback are erased, not just cleared. An empty
   // vector holds no lock and is invisible to commit/abort/sync_balance_locks,
   // but the skip below means no later rollback would ever prune it -- so a
@@ -382,6 +385,80 @@ InvokeTX::release_savepoint(int depth)
   }
 
   panic("not implemented releasing balance versions");
+}
+
+HogDbStatus<void>
+InvokeTX::merge_savepoints(std::span<const uint32_t> ids)
+{
+  if (ids.empty()) {
+    return {};
+  }
+  // new_depth[d] is the depth savepoint d ends up at: a merged one takes the
+  // depth of the one below it, and every other one moves down by the number
+  // of merged ones beneath it. It starts as 1 for each savepoint and 0 for
+  // each merged one, and the running sum below turns that into depths.
+  std::vector<unsigned int> new_depth(tx_depth_ + 1, 1);
+  new_depth[0] = 0;
+  for (uint32_t id : ids) {
+    auto it = std::ranges::lower_bound(savepoint_ids_, id);
+    if (it == savepoint_ids_.end() || *it != id ||
+        it == savepoint_ids_.begin()) {
+      return HogDbError(HogDbCode::kInvalidExecutorBehavior);
+    }
+    auto &start =
+        new_depth[static_cast<size_t>(it - savepoint_ids_.begin()) + 1];
+    if (start == 0) {
+      return HogDbError(HogDbCode::kInvalidExecutorBehavior);
+    }
+    start = 0;
+  }
+  std::partial_sum(new_depth.begin(), new_depth.end(), new_depth.begin());
+
+  size_t kept = 0;
+  for (unsigned int d = 1; d <= tx_depth_; ++d) {
+    if (new_depth[d] != new_depth[d - 1]) {
+      savepoint_ids_[kept++] = savepoint_ids_[d - 1];
+    }
+  }
+  savepoint_ids_.resize(kept);
+  tx_depth_ = new_depth.back();
+
+  // Every version records the item's whole value at its depth, and the item's
+  // lock already holds the newest one, so merging needs no lock calls: each
+  // version moves to its new depth and, of the versions that land on the same
+  // depth, only the newest stays. locked_storage_cost moves with it, so the
+  // per-address storage totals that assert_is_valid() checks are unchanged.
+  auto merge = [&new_depth](auto &vec, auto depth_of) {
+    // Depths only move down past a merged savepoint, so if the newest version
+    // keeps its depth, every version does.
+    if (vec.empty() ||
+        new_depth[depth_of(vec.back())] == depth_of(vec.back())) {
+      return;
+    }
+    auto out = vec.begin();
+    for (auto &version : vec) {
+      unsigned int depth = new_depth[depth_of(version)];
+      if (out != vec.begin() && depth_of(*std::prev(out)) == depth) {
+        --out;
+      }
+      if (&*out != &version) {
+        *out = std::move(version);
+      }
+      depth_of(*out) = depth;
+      ++out;
+    }
+    vec.erase(out, vec.end());
+  };
+  for (auto &[key, vec] : changes_) {
+    merge(vec, [](ItemVersion &v) -> unsigned int & { return v.tx_depth; });
+  }
+  for (auto &[addr, vec] : balance_deltas_) {
+    merge(vec, [](StorageBalanceVersion &v) -> unsigned int & {
+      return v.tx_depth;
+    });
+  }
+  assert_is_valid();
+  return {};
 }
 
 void

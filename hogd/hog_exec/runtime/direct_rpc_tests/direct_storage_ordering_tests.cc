@@ -75,7 +75,7 @@ TEST_F(DirectStorageOrderingTest, TransferOrdering)
       .flags = std::to_underlying(StorageDeltaFlags::None)});
 
   auto r = db_proxy.try_push_new_subtransaction(get_block_number(), 1, deltas,
-                                                /*root=*/false)();
+                                                /*root=*/false, 1, {})();
   ASSERT_TRUE(r.has_value());
   ASSERT_TRUE(r.value());
   ASSERT_TRUE(
@@ -189,7 +189,7 @@ TEST_F(DirectStorageOrderingTest, TransferOrderingWithNewBalanceKey)
       .flags = std::to_underlying(StorageDeltaFlags::None)});
 
   auto r = db_proxy.try_push_new_subtransaction(get_block_number(), 1, deltas,
-                                                /*root=*/false)();
+                                                /*root=*/false, 1, {})();
   ASSERT_TRUE(r.has_value());
   ASSERT_TRUE(r.value());
   ASSERT_TRUE(
@@ -229,7 +229,7 @@ TEST_F(DirectStorageOrderingTest, DiagnosticOnConflict)
                                        .flags = std::to_underlying(
                                            StorageDeltaFlags::None)});
   auto r1 = db_proxy.try_push_new_subtransaction(get_block_number(), 1, winner,
-                                                 /*root=*/false)();
+                                                 /*root=*/false, 1, {})();
   ASSERT_TRUE(r1.has_value());
   ASSERT_TRUE(r1.value());
 
@@ -240,8 +240,9 @@ TEST_F(DirectStorageOrderingTest, DiagnosticOnConflict)
                                       .flags = std::to_underlying(
                                           StorageDeltaFlags::None)});
   DbConflictResult conflict(DbDiagnosticLevel::kDbDiagnosticNone);
-  auto r2 = db_proxy.try_push_new_subtransaction(get_block_number(), 2, loser,
-                                                 /*root=*/false, &conflict)();
+  auto r2 =
+      db_proxy.try_push_new_subtransaction(get_block_number(), 2, loser,
+                                           /*root=*/false, 1, {}, &conflict)();
   ASSERT_TRUE(r2.has_value());
   ASSERT_FALSE(r2.value());
   // The fixture runs Proposal mode: hog_db selects All in debug builds,
