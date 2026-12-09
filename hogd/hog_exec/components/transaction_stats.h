@@ -20,6 +20,8 @@ struct TransactionStats {
   TransactionStats &operator=(TransactionStats &&) = delete;
   TransactionStats &operator=(TransactionStats const &) = delete;
 
+  void print_stats() const;
+
   std::array<uint16_t, kSyscallCount> syscall_counts = {};
   uint16_t syscall_fault_count = 0;
   uint16_t invalid_syscall_count = 0;

@@ -9,6 +9,7 @@ add_library(components_objects OBJECT
   execution_mode.cc
   hash_buffers.cc
   new_contract_set.cc
+  transaction_stats.cc
 )
 target_link_libraries(
   components_objects
