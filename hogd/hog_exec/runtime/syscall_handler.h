@@ -30,6 +30,7 @@
 #include "hogd/hog_exec/components/transaction_stats.h"
 #include "hogd/hog_exec/runtime/event_server_proxy.h"
 #include "hogd/hog_exec/runtime/invocation_frame.h"
+#include "hogd/hog_exec/runtime/item/contract_load_key.h"
 #include "hogd/hog_exec/runtime/item/database_proxy.h"
 #include "hogd/hog_exec/runtime/item/frame_item_key.h"
 #include "hogd/hog_exec/runtime/prepared_contract.h"
@@ -582,6 +583,9 @@ private:
   // Keys this transaction has loaded, rolled-back frames included. See
   // note_item_load().
   FlatKeySet<FrameItemKey> loaded_keys_;
+  // Likewise the contract deployments and code it has loaded. See
+  // note_deployment_load().
+  FlatKeySet<ContractLoadKey> loaded_contracts_;
 
   inline static bool debug_force_commit_abort_{false};
 
@@ -595,6 +599,12 @@ private:
   // block's snapshot cache is not rolled back and serves it, so that is not a
   // second database read and must not be charged as one.
   [[nodiscard]] GasAmount note_item_load(FrameItemKey const &key);
+
+  // Record that this transaction is loading the deployment at [addr], or the
+  // code whose hash is [hash], as note_item_load() records an item. Code the
+  // transaction attached is not loaded. Nothing is charged for these loads.
+  void note_deployment_load(ContractAddress const &addr);
+  void note_code_load(SHA256Hash const &hash);
 
   // True if the given replay uniquifier has already expired at the executing
   // block height -- i.e. the HogDb replay cache would reject it as a conflict.
