@@ -633,7 +633,6 @@ private:
         scheduler_->tx_cache_size());
     scheduler_->transfer_finished_.store(
         last_committed_block_.value.proposal_header.block_height);
-    auth_clients_.clear();
     for (size_t i = 0; i < kAuthConnections; i++) {
       auth_clients_.push_back(std::make_unique<auth_sched_client_t>(
           co_await MempoolAuthRpc::get_client()));
@@ -865,7 +864,8 @@ private:
       submission_auth_test_hook_;
   std::function<void(BlockHeight)> auth_data_wait_test_hook_;
   // Batches go to auth as many small calls, so its reads, decodes and
-  // verifies overlap.
+  // verifies overlap. Matches AuthServer::kMinTxsPerVerifyChunk, so auth
+  // verifies each call as one chunk on the calling coroutine.
   static constexpr size_t kAuthRpcTxs = 256;
   // Connections to auth, so that calls are read and answered in parallel.
   static constexpr size_t kAuthConnections = 16;

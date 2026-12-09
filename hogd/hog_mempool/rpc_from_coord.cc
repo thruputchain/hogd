@@ -363,8 +363,9 @@ x23::Async<AuthErrorCodeBatch>
 MempoolCoordinatorRpc::verify_in_auth_rpcs(BlockHeight height,
                                            const SignedTransactionBatch &txs)
 {
+  // Every call writes its slots; a slot left unwritten fails closed.
   AuthErrorCodeBatch results;
-  results.resize(txs.size(), AuthErrorCode::kAuthSuccess);
+  results.resize(txs.size(), AuthErrorCode::kAuthInternal);
   const size_t rpcs = (txs.size() + kAuthRpcTxs - 1) / kAuthRpcTxs;
   std::vector<x23::Async<void>> calls;
   calls.reserve(rpcs);
@@ -377,8 +378,20 @@ MempoolCoordinatorRpc::verify_in_auth_rpcs(BlockHeight height,
                                                            end - start),
                         results, start));
   }
+  // Wait for every call before rethrowing. Unwinding early would destroy
+  // calls whose RPCs are still pending and that write into [results].
+  std::exception_ptr first_exception;
   for (x23::Async<void> &call : calls) {
-    co_await call;
+    try {
+      co_await call;
+    } catch (...) {
+      if (!first_exception) {
+        first_exception = std::current_exception();
+      }
+    }
+  }
+  if (first_exception) {
+    std::rethrow_exception(first_exception);
   }
   co_return results;
 }
@@ -458,7 +471,6 @@ MempoolCoordinatorRpc::verify_submission(const SignedTransactionBatch &txs,
       co_await submission_auth_test_hook_(verify_height, retry_txs,
                                           /*after_auth=*/true);
     }
-    CHECK_EQ(verified.size(), indices.size());
     for (size_t i = 0; i < indices.size(); i++) {
       results[indices[i]] = verified[i];
     }
@@ -1998,8 +2010,7 @@ MempoolCoordinatorRpc::schedulercoord_commit_genesis_ceremony(
   co_await wait_for_auth_data(/*expected_height=*/0);
 
   AuthErrorCodeBatch auth_results = co_await verify_in_auth_rpcs(0, txs);
-  if (auth_results.size() != txs.size() ||
-      std::ranges::any_of(auth_results, [](AuthErrorCode auth_result) {
+  if (std::ranges::any_of(auth_results, [](AuthErrorCode auth_result) {
         return auth_result != AuthErrorCode::kAuthSuccess;
       })) {
     co_return result(GenesisCeremonyOutcome::GenesisCeremonyInvalidTransaction);
@@ -3587,7 +3598,10 @@ MempoolCoordinatorRpc::auth_data_changed(
     co_return;
   }
 
-  x23::CoroGuard cg;
+  // Held through re-verification; block production waits on the same lock.
+  InstrumentedCoroGuard cg(
+      MempoolMetrics::instance().auth_changed_commit_lock_wait_seconds,
+      MempoolMetrics::instance().auth_changed_commit_lock_hold_seconds);
   co_await cg(commit_lock_);
 
   std::erase_if(submission_auth_,

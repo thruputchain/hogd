@@ -124,6 +124,8 @@ public:
   Metrics::Histogram ingestion_commit_lock_hold_seconds;
   Metrics::Histogram block_commit_lock_wait_seconds;
   Metrics::Histogram block_commit_lock_hold_seconds;
+  Metrics::Histogram auth_changed_commit_lock_wait_seconds;
+  Metrics::Histogram auth_changed_commit_lock_hold_seconds;
   Metrics::Histogram scheduler_global_lock_wait_seconds;
   Metrics::Histogram scheduler_global_lock_hold_seconds;
   Metrics::Histogram ingestion_auth_rpc_seconds;
@@ -384,6 +386,16 @@ MempoolMetrics::init()
                         "Ingestion diagnostics: block commit lock hold "
                         "seconds. Aggregate across callers.",
                         histogram_bounds(kMempoolWorkLatencyBounds));
+  auth_changed_commit_lock_wait_seconds = metrics.histogram(
+      kComponent, "auth_changed_commit_lock_wait_seconds",
+      "Ingestion diagnostics: seconds an auth data change waits for the "
+      "commit lock before re-verifying pending transactions.",
+      histogram_bounds(kMempoolWorkLatencyBounds));
+  auth_changed_commit_lock_hold_seconds = metrics.histogram(
+      kComponent, "auth_changed_commit_lock_hold_seconds",
+      "Ingestion diagnostics: seconds an auth data change holds the commit "
+      "lock, including its re-verification of pending transactions.",
+      histogram_bounds(kMempoolWorkLatencyBounds));
   scheduler_global_lock_wait_seconds =
       metrics.histogram(kComponent, "scheduler_global_lock_wait_seconds",
                         "Ingestion diagnostics: scheduler global lock "
