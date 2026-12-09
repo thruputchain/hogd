@@ -39,6 +39,7 @@
 #include "hogd/hog_exec/components/validated_auth_tokens.h"
 #include "hogd/hog_exec/runtime/event_server_proxy.h"
 #include "hogd/hog_exec/runtime/invocation_frame.h"
+#include "hogd/hog_exec/runtime/item/contract_load_key.h"
 #include "hogd/hog_exec/runtime/item/database_proxy.h"
 #include "hogd/hog_exec/runtime/item/frame_item_key.h"
 #include "hogd/hog_exec/runtime/item/item_view.h"
@@ -1451,6 +1452,8 @@ SystemCallHandler::config_params() const
 x23::Async<SystemStatus<const Contract *>>
 SystemCallHandler::resolve_contract(SHA256Hash const &hash) const
 {
+  CHECK(loaded_contracts_.contains(ContractLoadKey::code(hash)));
+
   // Check cheap in-memory map first before hitting the snapshot cache
   // (which involves a shared_mutex and potentially a database round-trip).
   auto const *local = newly_created_contracts_.get_contract_code(hash);
@@ -1470,6 +1473,7 @@ SystemCallHandler::resolve_runtime(ContractAddress const &addr)
 {
   // Check the snapshot for a deployed contract; on a hit, the returned entry
   // carries the back-pointer to its (eagerly translated) code.
+  note_deployment_load(addr);
   auto deployed_expect =
       co_await snapshot_cache_.try_get_deployed_contract(addr);
   if (!deployed_expect) {
@@ -1477,6 +1481,7 @@ SystemCallHandler::resolve_runtime(ContractAddress const &addr)
   }
   const DeployedContract *deployed = *deployed_expect;
   if (deployed != nullptr) {
+    note_code_load(deployed->hash.hash);
     co_return co_await runtime_context_.make_new_runtime(*deployed, this);
   }
 
@@ -1497,6 +1502,7 @@ SystemCallHandler::resolve_runtime(ContractAddress const &addr)
   if (!local_hash) {
     co_return nullptr;
   }
+  note_code_load(local_hash->hash);
   // Tx-local deployment or root default-wallet fallback: no cache entry
   // (entry stays null; the engine falls back to resolve_contract).
   co_return co_await runtime_context_.make_new_runtime(
@@ -1508,6 +1514,7 @@ SystemCallHandler::get_contract_hash(ContractAddress const *addr)
 {
   assert(!invocation_frame_stack_.empty());
   const ContractAddress lookup_addr = addr ? *addr : get_current_address();
+  note_deployment_load(lookup_addr);
 
   // resolve_runtime()'s lookups. Inserting into the block-scoped deployment
   // cache can throw; treat that as Unrecoverable (#3363).
@@ -1689,6 +1696,7 @@ SystemCallHandler::deploy_contract(SHA256Hash const &nonce,
   // This causes a load of the contract to the cache,
   // but this is in most cases no-cost, as a deployed contract will _probably_
   // be immediately invoked with e.g. a constructor
+  note_code_load(contract_hash);
   auto contract_res = co_await resolve_contract(contract_hash);
   if (!contract_res.has_value()) {
     co_return contract_res.error();
@@ -1711,6 +1719,7 @@ SystemCallHandler::deploy_contract(SHA256Hash const &nonce,
   auto deploy_addr =
       static_get_deploy_address(get_current_address(), nonce, contract_hash);
 
+  note_deployment_load(deploy_addr);
   auto deploy_check_status =
       co_await snapshot_cache_.try_get_deployed_contract_hash(deploy_addr);
   if (!deploy_check_status) {
@@ -1815,6 +1824,18 @@ GasAmount
 SystemCallHandler::note_item_load(FrameItemKey const &key)
 {
   return loaded_keys_.insert(key) ? kDBRPCCost : 0;
+}
+
+void
+SystemCallHandler::note_deployment_load(ContractAddress const &addr)
+{
+  loaded_contracts_.insert(ContractLoadKey::deployment(addr));
+}
+
+void
+SystemCallHandler::note_code_load(SHA256Hash const &hash)
+{
+  loaded_contracts_.insert(ContractLoadKey::code(hash));
 }
 
 x23::Async<
