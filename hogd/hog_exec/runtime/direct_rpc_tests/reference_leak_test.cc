@@ -31,13 +31,6 @@ public:
     return make_contract_data_addrkey(contract_addr, key);
   }
 
-  static auto make_bytestring_delta(std::string_view bstring)
-  {
-    StorageDelta delta(StorageDeltaType::kDeltaTypeBytestringSet);
-    delta.bytestring() = make_bytestring(bstring);
-    return delta;
-  }
-
   static auto make_nnint_delta(int128_t set, int128_t add)
   {
     StorageDelta d(StorageDeltaType::kDeltaTypeNonnegativeIntSetAdd);
