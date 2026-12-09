@@ -382,10 +382,11 @@ footprint_bound(FlaggedStorageDelta const &fd)
 
 // Bytes of the try_push_new_subtransaction request that count against the cap
 // but are NOT per-delta: the rpc_msg header, the BlockID and TransactionID
-// args, and the StorageDeltaBatch Vec length prefix. footprint_bound accounts
-// for the FlaggedStorageDeltas themselves.
+// args, the StorageDeltaBatch Vec length prefix, and the root flag.
+// footprint_bound accounts for the FlaggedStorageDeltas themselves.
 constexpr size_t kMessageOverhead = kXdrMax<x23::rpc_msg> + kXdrMax<BlockID> +
-                                    kXdrMax<TransactionID> + kXdrWord;
+                                    kXdrMax<TransactionID> + kXdrWord +
+                                    kXdrMax<bool>;
 static_assert(kMessageOverhead < kExecToDbMessageCap);
 constexpr size_t kMaxSubtransactionPushFootprint =
     kExecToDbMessageCap - kMessageOverhead;
