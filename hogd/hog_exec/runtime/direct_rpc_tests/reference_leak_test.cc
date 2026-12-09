@@ -80,14 +80,6 @@ public:
     return delta;
   }
 
-  static auto make_rcq_insert_only_delta()
-  {
-    StorageDelta delta(StorageDeltaType::kDeltaTypeRetrocausalQueue);
-    delta.retrocausal_queue().insert = RetrocausalQueueInsertDelta{};
-    // No consume - this delta only inserts
-    return delta;
-  }
-
   static auto make_replay_cache_delta(Uniquifier nonce)
   {
     StorageDelta delta(StorageDeltaType::kDeltaTypeConsumeUniquifier);

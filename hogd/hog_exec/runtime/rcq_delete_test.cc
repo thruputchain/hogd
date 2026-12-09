@@ -2416,15 +2416,6 @@ protected:
     invoke_method(3, bytestring);
   }
 
-  testing::AssertionResult check_rcq_empty_for(ContractAddress const &addr)
-  {
-    auto queue = lookup_storage_item_from_db(get_queue_addrkey_for(addr));
-    if (queue.has_value()) {
-      return testing::AssertionFailure() << "Queue has live entries";
-    }
-    return testing::AssertionSuccess();
-  }
-
   testing::AssertionResult check_rcq_empty()
   {
     // The orchestrated tests depend on kContractAddress2 doing no storage work
