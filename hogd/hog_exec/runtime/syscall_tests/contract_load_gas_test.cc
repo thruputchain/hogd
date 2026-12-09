@@ -96,7 +96,7 @@ protected:
   // a_methods and b_methods are codes A's and B's, each given a no-op method 1.
   InvokeResult run(Methods a_methods, Methods b_methods = {},
                    GasAmount gas_limit = kDefaultMaxTxGas,
-                   xdr::xvector<Contract> attached = {})
+                   decltype(Transaction::contracts_to_deploy) attached = {})
   {
     std::unordered_map<int32_t, std::unique_ptr<NativeContract>> contracts;
     contracts.emplace(kNativeA, std::make_unique<NativeContract>(
