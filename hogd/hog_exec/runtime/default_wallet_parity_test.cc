@@ -57,7 +57,6 @@
 #include "invoke_args.hh"
 #include "invoke_flag.hh"
 #include "precompiles.hh"
-#include "rpc_types.hh"
 #include "standard_asset_events.hh"
 #include "syscall.hh"
 #include "syscall_error.hh"
@@ -115,12 +114,6 @@ TEST(DefaultWalletPrecompile, ConstructsAndCoversAllEntrypoints)
 // NOLINTNEXTLINE(misc-use-internal-linkage)
 class DefaultWalletParityTest : public ::testing::Test,
                                 public NativeContractTestFramework {
-public:
-  DefaultWalletParityTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
 protected:
   static constexpr int32_t kNativeWalletId = 60;
   static constexpr int32_t kDriverBaseId = 61;

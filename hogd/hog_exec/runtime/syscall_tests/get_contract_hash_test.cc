@@ -24,7 +24,6 @@
 #include "invoke_args.hh"
 #include "invoke_flag.hh"
 #include "precompiles.hh"
-#include "rpc_types.hh"
 #include "syscall.hh"
 #include "syscall_error.hh"
 #include "transaction.hh"
@@ -36,12 +35,6 @@ namespace hogd {
 // NOLINTNEXTLINE(misc-use-internal-linkage)
 class GetContractHashTest : public ::testing::Test,
                             public NativeContractTestFramework {
-public:
-  GetContractHashTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
 protected:
   using Methods =
       std::unordered_map<Runtime::MethodID, NativeContract::function_t>;

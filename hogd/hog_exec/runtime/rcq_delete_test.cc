@@ -46,11 +46,6 @@ namespace hogd {
 class RCQDeleteTest : public ::testing::Test,
                       public NativeContractTestFramework {
 protected:
-  RCQDeleteTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
   std::vector<uint8_t> last_consumed_values_;
 
   inline static std::atomic<bool> wait_flag_1_ = false;

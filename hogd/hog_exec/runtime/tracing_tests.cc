@@ -32,7 +32,6 @@
 #include "invoke_args.hh"
 #include "invoke_flag.hh"
 #include "retrocausal_queue.hh"
-#include "rpc_types.hh"
 #include "storage_item.hh"
 #include "syscall.hh"
 #include "syscall_error.hh"
@@ -48,12 +47,6 @@ namespace hogd {
 
 // NOLINTNEXTLINE(misc-use-internal-linkage)
 class TracingTest : public ::testing::Test, public NativeContractTestFramework {
-public:
-  TracingTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
 protected:
   std::unique_ptr<RuntimeContext> runtime_context_;
 

@@ -24,7 +24,6 @@
 #include "hogd/hog_exec/runtime/native_syscall_context.h"
 #include "hogd/hog_exec/runtime/runtime.h"
 #include "hogd/hog_exec/runtime/rv32/rv32_contract.h"
-#include "rpc_types.hh"
 #include "transaction.hh"
 #include "types.hh"
 #include "x23/async.h"
@@ -45,11 +44,6 @@ namespace hogd {
 class TupleReturnRv32Test : public ::testing::Test,
                             public NativeContractTestFramework {
 public:
-  TupleReturnRv32Test()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
   template<StringLiteral MethodName, typename Expect, typename... Args>
   static x23::Async<InvokeStatus<void>>
   check_result(NativeSyscallContext &ctx, Expect const &expected, Args... args)

@@ -28,7 +28,6 @@
 #include "hogd/hog_exec/runtime/syscall_meta_concept.h"
 #include "hogd/hog_exec/runtime/syscall_types.h"
 #include "invoke_flag.hh"
-#include "rpc_types.hh"
 #include "syscall.hh"
 #include "syscall_error.hh"
 #include "transaction.hh"
@@ -73,11 +72,6 @@ static_assert(
 class SyscallErrorHandlingTest : public ::testing::Test,
                                  public NativeContractTestFramework {
 public:
-  SyscallErrorHandlingTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
   constexpr static Invocation kPlaceholderInvocation = {
       .invoked_address = make_contract_address(0),
       .entrypoint = ContractEntrypointID{},

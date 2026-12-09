@@ -24,11 +24,6 @@ namespace hogd {
 class DirectRCQTests : public ::testing::Test,
                        public NativeContractTestFramework {
 public:
-  DirectRCQTests()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
   void SetUp() override { cost_model_ = get_default_cost_model(); }
 
   StorageCostModel const *cost_model_;

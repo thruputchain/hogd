@@ -12,7 +12,6 @@
 #include "hogd/crypto/crypto.h"
 #include "hogd/hog_exec/runtime/native_contract_test_framework.h"
 #include "retrocausal_queue.hh"
-#include "rpc_types.hh"
 #include "storage_item.hh"
 #include "transaction.hh"
 #include "types.hh"
@@ -26,11 +25,6 @@ namespace hogd {
 class ReferenceLeakTest : public ::testing::Test,
                           public NativeContractTestFramework {
 public:
-  ReferenceLeakTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
   constexpr static auto make_addrkey(ContractAddress contract_addr,
                                      std::string_view key)
   {
