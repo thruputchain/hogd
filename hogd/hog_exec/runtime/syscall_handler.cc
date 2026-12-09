@@ -2,7 +2,6 @@
 #include "hogd/hog_exec/runtime/gas_cost_table.h"
 #include "hogd/hog_exec/runtime/item/deployed_contract.h"
 
-#include <algorithm>
 #include <cassert>
 #include <cstddef>
 #include <cstring>
