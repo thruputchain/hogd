@@ -47,10 +47,8 @@ ExecutorContext::propose_transaction(SignedTransaction signed_tx,
                                      TransactionID tx_id)
 {
   assert(mode_ == ExecutionMode::kProposing);
-  // Get off the RPC reader before executing.  x23's reader coroutine calls
-  // serve() inline, so without this hop the body runs on the reader up to its
-  // first database read and every other request on that connection waits
-  // behind it -- and a connection serves many transactions at once.
+  // Get off the RPC reader: it calls serve() inline, so otherwise every other
+  // request on this connection waits behind us until our first database read.
   co_await default_threadpool().bg();
   co_return co_await run_propose_transaction(std::move(signed_tx), tx_id);
 }
