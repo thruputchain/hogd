@@ -7,7 +7,6 @@
 #include <optional>
 #include <span>
 #include <type_traits>
-#include <unordered_set>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -592,10 +591,29 @@ private:
   // Keys this transaction has loaded, rolled-back frames included. See
   // note_item_load().
   FlatKeySet<FrameItemKey> loaded_keys_;
+  // A deployment's address or a contract's code hash, as the sets below hold
+  // it: the bytes, and their hash computed once. Contracts choose both, so the
+  // hash is keyed, as FrameItemKey's is.
+  class ContractLoadKey {
+  public:
+    using Bytes = ContractAddress;
+    static_assert(std::is_same_v<Bytes, SHA256Hash>);
+
+    explicit ContractLoadKey(Bytes const &bytes)
+      : bytes_(bytes), hash_(SipHash24Hasher{}(bytes))
+    {}
+
+    size_t hash() const noexcept { return hash_; }
+    Bytes const &bytes() const noexcept { return bytes_; }
+
+  private:
+    Bytes bytes_;
+    size_t hash_;
+  };
   // Likewise the deployments and contract code it has loaded. See
   // pay_for_deployment_load().
-  std::unordered_set<ContractAddress, SipHash24Hasher> loaded_deployments_;
-  std::unordered_set<SHA256Hash, SipHash24Hasher> loaded_contracts_;
+  FlatKeySet<ContractLoadKey> loaded_deployments_;
+  FlatKeySet<ContractLoadKey> loaded_contracts_;
 
   inline static bool debug_force_commit_abort_{false};
 
@@ -610,20 +628,18 @@ private:
   // second database read and must not be charged as one.
   [[nodiscard]] GasAmount note_item_load(FrameItemKey const &key);
 
-  // Pay out of [gas_available] for loading a deployment or contract code,
-  // adding its cost to [load_gas] as note_item_load() prices an item. Code the
+  // Pay out of [gas_available] for loading a deployment or contract code, and
+  // return what that cost, as note_item_load() prices an item. Code the
   // transaction attached is not loaded.
   //
   // A load that would leave nothing of [gas_available] is not paid for, and
-  // must not be made: false is returned and [load_gas] becomes all of
-  // [gas_available], which runs the payer out of gas. A frame with too little
-  // gas for a load therefore cannot leave it marked paid for its parent.
-  [[nodiscard]] bool pay_for_deployment_load(ContractAddress const &addr,
-                                             GasAmount gas_available,
-                                             GasAmount &load_gas);
-  [[nodiscard]] bool pay_for_code_load(SHA256Hash const &hash,
-                                       GasAmount gas_available,
-                                       GasAmount &load_gas);
+  // must not be made: nullopt is returned, and the payer runs out of gas,
+  // spending all of [gas_available]. A frame with too little gas for a load
+  // therefore cannot leave it marked paid for its parent.
+  [[nodiscard]] std::optional<GasAmount>
+  pay_for_deployment_load(ContractAddress const &addr, GasAmount gas_available);
+  [[nodiscard]] std::optional<GasAmount>
+  pay_for_code_load(SHA256Hash const &hash, GasAmount gas_available);
 
   // True if the given replay uniquifier has already expired at the executing
   // block height -- i.e. the HogDb replay cache would reject it as a conflict.
@@ -669,16 +685,22 @@ private:
   finish_frame_impl(InvokeStatus<void> result,
                     std::unique_ptr<InvocationFrameTrace> stashed_parent_trace);
 
+  // What resolve_runtime() found, and the gas it paid to load it.
+  struct ResolvedRuntime {
+    // Null if nothing is deployed at the address, or if out_of_gas.
+    std::unique_ptr<Runtime> runtime;
+    GasAmount load_gas = 0;
+    // The gas limit could not pay for a load, so load_gas is all of it.
+    bool out_of_gas = false;
+  };
+
   // Resolve the Runtime associated with the queried address.
   // Creates a new runtime if contract is deployed at
   // that address in the current context (i.e. if a contract is deployed there
   // in the snapshot, or by a prior action of the current transaction that was
-  // not rolled back by a revert). Pays for what it loads out of [gas_limit],
-  // into [load_gas]; if it cannot pay for a load, it sets [out_of_gas] and
-  // returns no runtime.
-  [[nodiscard]] x23::Async<SystemStatus<std::unique_ptr<Runtime>>>
-  resolve_runtime(ContractAddress const &addr, GasAmount gas_limit,
-                  GasAmount &load_gas, bool &out_of_gas);
+  // not rolled back by a revert). Pays for what it loads out of [gas_limit].
+  [[nodiscard]] x23::Async<SystemStatus<ResolvedRuntime>>
+  resolve_runtime(ContractAddress const &addr, GasAmount gas_limit);
 
   // Commit the last call frame, if the last call frame succeeds.
   // Extracts relevant data structures, to prepare for committing the

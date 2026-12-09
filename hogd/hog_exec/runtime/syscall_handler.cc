@@ -12,7 +12,6 @@
 #include <new>
 #include <optional>
 #include <span>
-#include <unordered_set>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -907,32 +906,30 @@ SystemCallHandler::invoke(ContractAddress const &address,
   //
   // Seeded with the result the handlers used to return: co_await is illegal in
   // a catch handler, so the arms below only log and leave this value in place.
-  SystemStatus<std::unique_ptr<Runtime>> runtime =
+  SystemStatus<ResolvedRuntime> resolved =
       SystemError{SystemErrorCode::Unrecoverable};
-  GasAmount load_gas = 0;
-  bool out_of_gas = false;
   try {
-    runtime =
-        co_await resolve_runtime(address, gas_limit, load_gas, out_of_gas);
+    resolved = co_await resolve_runtime(address, gas_limit);
   } catch (std::exception const &e) {
     report_dropped_log(e.what());
   } catch (...) {
     report_dropped_log("unknown exception");
   }
-  if (!runtime) {
+  if (!resolved) {
     // invoke() is reached from the noexcept syscall_Invoke_inner() body. A
     // logger allocation/sink failure (typically std::bad_alloc out of memory)
     // must not throw across the noexcept boundary and terminate the caller;
     // fail the invocation as unrecoverable instead (issue #2714).
     if (!guarded_log("runtime-resolution failure diagnostic", [&] {
           trace("SystemError: resolving runtime for address: {}, error {}",
-                x23::show(address), runtime.error());
+                x23::show(address), resolved.error());
         })) {
       co_return invoke_result_t{SystemError{SystemErrorCode::Unrecoverable}, 0};
     }
-    co_return invoke_result_t{runtime.error(), 0};
+    co_return invoke_result_t{resolved.error(), 0};
   }
-  if (!runtime.value() && !out_of_gas) {
+  auto const &[runtime, load_gas, out_of_gas] = *resolved;
+  if (!runtime && !out_of_gas) {
     if (!guarded_log("runtime-instantiation failure diagnostic", [&] {
           trace("Failed to instantiate runtime for address: {}",
                 x23::show(address));
@@ -972,7 +969,7 @@ SystemCallHandler::invoke(ContractAddress const &address,
       out_of_gas
           ? InvokeResult{.result_ = InvokeError{InvokeErrorCode::OutOfGas},
                          .gas_consumed_ = 0}
-          : co_await runtime.value()->invoke(method, gas_limit - load_gas);
+          : co_await runtime->invoke(method, gas_limit - load_gas);
 
   auto finish_status = co_await finish_frame(cumulative_result.result_,
                                              std::move(stashed_parent_trace));
@@ -1474,16 +1471,15 @@ SystemCallHandler::resolve_contract(SHA256Hash const &hash) const
   co_return entry.value() != nullptr ? &entry.value()->contract : nullptr;
 }
 
-x23::Async<SystemStatus<std::unique_ptr<Runtime>>>
+x23::Async<SystemStatus<SystemCallHandler::ResolvedRuntime>>
 SystemCallHandler::resolve_runtime(ContractAddress const &addr,
-                                   GasAmount gas_limit, GasAmount &load_gas,
-                                   bool &out_of_gas)
+                                   GasAmount gas_limit)
 {
   // Check the snapshot for a deployed contract, then fetch the code it names
   // into the same entry, each once it is paid for.
-  if (!pay_for_deployment_load(addr, gas_limit, load_gas)) {
-    out_of_gas = true;
-    co_return nullptr;
+  auto const deployment_gas = pay_for_deployment_load(addr, gas_limit);
+  if (!deployment_gas) {
+    co_return ResolvedRuntime{.load_gas = gas_limit, .out_of_gas = true};
   }
   auto deployed_hash =
       co_await snapshot_cache_.try_get_deployed_contract_hash(addr);
@@ -1491,16 +1487,22 @@ SystemCallHandler::resolve_runtime(ContractAddress const &addr,
     co_return deployed_hash.error();
   }
   if (*deployed_hash != nullptr) {
-    if (!pay_for_code_load((*deployed_hash)->hash, gas_limit, load_gas)) {
-      out_of_gas = true;
-      co_return nullptr;
+    auto const code_gas =
+        pay_for_code_load((*deployed_hash)->hash, gas_limit - *deployment_gas);
+    if (!code_gas) {
+      co_return ResolvedRuntime{.load_gas = gas_limit, .out_of_gas = true};
     }
     auto deployed = co_await snapshot_cache_.try_get_deployed_contract(addr);
     if (!deployed) {
       co_return deployed.error();
     }
     CHECK_PTR(*deployed);
-    co_return co_await runtime_context_.make_new_runtime(**deployed, this);
+    auto runtime = co_await runtime_context_.make_new_runtime(**deployed, this);
+    if (!runtime) {
+      co_return runtime.error();
+    }
+    co_return ResolvedRuntime{.runtime = std::move(*runtime),
+                              .load_gas = *deployment_gas + *code_gas};
   }
 
   // Not in the snapshot; check the transaction's local context.
@@ -1518,16 +1520,23 @@ SystemCallHandler::resolve_runtime(ContractAddress const &addr,
   }
 
   if (!local_hash) {
-    co_return nullptr;
+    co_return ResolvedRuntime{.load_gas = *deployment_gas};
   }
-  if (!pay_for_code_load(local_hash->hash, gas_limit, load_gas)) {
-    out_of_gas = true;
-    co_return nullptr;
+  auto const code_gas =
+      pay_for_code_load(local_hash->hash, gas_limit - *deployment_gas);
+  if (!code_gas) {
+    co_return ResolvedRuntime{.load_gas = gas_limit, .out_of_gas = true};
   }
   // Tx-local deployment or root default-wallet fallback: no cache entry
   // (entry stays null; the engine falls back to resolve_contract).
-  co_return co_await runtime_context_.make_new_runtime(
-      DeployedContract{*local_hash}, this);
+  auto runtime =
+      co_await runtime_context_.make_new_runtime(DeployedContract{*local_hash},
+                                                 this);
+  if (!runtime) {
+    co_return runtime.error();
+  }
+  co_return ResolvedRuntime{.runtime = std::move(*runtime),
+                            .load_gas = *deployment_gas + *code_gas};
 }
 
 x23::Async<SystemStatus<StorageRead<SHA256Hash>>>
@@ -1541,10 +1550,10 @@ SystemCallHandler::get_contract_hash(ContractAddress const *addr,
   assert(!invocation_frame_stack_.empty());
   const ContractAddress lookup_addr = addr ? *addr : get_current_address();
 
-  GasAmount load_gas = 0;
-  if (!pay_for_deployment_load(lookup_addr, gas_available, load_gas)) {
+  auto const load_gas = pay_for_deployment_load(lookup_addr, gas_available);
+  if (!load_gas) {
     // Never seen: the frame is out of gas.
-    co_return Read{kNotDeployed, load_gas};
+    co_return Read{kNotDeployed, gas_available};
   }
 
   // resolve_runtime()'s lookup. Inserting into the block-scoped deployment
@@ -1563,15 +1572,15 @@ SystemCallHandler::get_contract_hash(ContractAddress const *addr,
     co_return deployed_expect.error();
   }
   if (const DeployedContractHash *deployed = *deployed_expect) {
-    co_return Read{deployed->hash, load_gas};
+    co_return Read{deployed->hash, *load_gas};
   }
   if (auto local = invocation_frame_stack_.lookup_locally_deployed_contract(
           lookup_addr)) {
-    co_return Read{local->hash, load_gas};
+    co_return Read{local->hash, *load_gas};
   }
 
   // No Metadata key, so an invoke() of the address would fail too.
-  co_return Read{kNotDeployed, load_gas};
+  co_return Read{kNotDeployed, *load_gas};
 }
 
 Calldata const &
@@ -1734,16 +1743,16 @@ SystemCallHandler::deploy_contract(SHA256Hash const &nonce,
 
   // Check that contract_hash actually exists. This loads the code, so the
   // constructor Invoke that usually follows finds it paid for.
-  GasAmount load_gas = 0;
-  if (!pay_for_code_load(contract_hash, gas_available, load_gas)) {
-    co_return Read{kInvalid, load_gas};
+  auto const code_gas = pay_for_code_load(contract_hash, gas_available);
+  if (!code_gas) {
+    co_return Read{kInvalid, gas_available};
   }
   auto contract_res = co_await resolve_contract(contract_hash);
   if (!contract_res.has_value()) {
     co_return contract_res.error();
   }
   if (contract_res.value() == nullptr) {
-    co_return Read{kInvalid, load_gas};
+    co_return Read{kInvalid, *code_gas};
   }
   assert(contract_res.value() != nullptr);
   auto const &contract = *contract_res.value();
@@ -1752,15 +1761,18 @@ SystemCallHandler::deploy_contract(SHA256Hash const &nonce,
   // genesis and should not be redeployed by user transactions
   if (contract.contract_type() == ContractType::kNative &&
       is_banned_redeploy_native_contract(contract.native_contract_id())) {
-    co_return Read{kInvalid, load_gas};
+    co_return Read{kInvalid, *code_gas};
   }
 
   auto deploy_addr =
       static_get_deploy_address(get_current_address(), nonce, contract_hash);
 
-  if (!pay_for_deployment_load(deploy_addr, gas_available, load_gas)) {
-    co_return Read{kInvalid, load_gas};
+  auto const deployment_gas =
+      pay_for_deployment_load(deploy_addr, gas_available - *code_gas);
+  if (!deployment_gas) {
+    co_return Read{kInvalid, gas_available};
   }
+  const GasAmount load_gas = *code_gas + *deployment_gas;
   auto deploy_check_status =
       co_await snapshot_cache_.try_get_deployed_contract_hash(deploy_addr);
   if (!deploy_check_status) {
@@ -1868,39 +1880,38 @@ SystemCallHandler::note_item_load(FrameItemKey const &key)
 namespace {
 // See SystemCallHandler::pay_for_deployment_load().
 template<typename Key>
-bool
-pay_for_first_load(std::unordered_set<Key, SipHash24Hasher> &loaded,
-                   Key const &key, GasAmount gas_available, GasAmount &load_gas)
+std::optional<GasAmount>
+pay_for_first_load(FlatKeySet<Key> &loaded, Key const &key,
+                   GasAmount gas_available)
 {
-  assert(load_gas <= gas_available);
+  if (gas_available > kDBRPCCost) {
+    return loaded.insert(key) ? kDBRPCCost : 0;
+  }
+  // Too little to pay for a load, which is fine if there is none to pay for.
   if (loaded.contains(key)) {
-    return true;
+    return 0;
   }
-  if (gas_available - load_gas <= kDBRPCCost) {
-    load_gas = gas_available;
-    return false;
-  }
-  loaded.insert(key);
-  load_gas += kDBRPCCost;
-  return true;
+  return std::nullopt;
 }
 } // namespace
 
-bool
+std::optional<GasAmount>
 SystemCallHandler::pay_for_deployment_load(ContractAddress const &addr,
-                                           GasAmount gas_available,
-                                           GasAmount &load_gas)
+                                           GasAmount gas_available)
 {
-  return pay_for_first_load(loaded_deployments_, addr, gas_available, load_gas);
+  return pay_for_first_load(loaded_deployments_, ContractLoadKey(addr),
+                            gas_available);
 }
 
-bool
+std::optional<GasAmount>
 SystemCallHandler::pay_for_code_load(SHA256Hash const &hash,
-                                     GasAmount gas_available,
-                                     GasAmount &load_gas)
+                                     GasAmount gas_available)
 {
-  return newly_created_contracts_.get_contract_code(hash) != nullptr ||
-         pay_for_first_load(loaded_contracts_, hash, gas_available, load_gas);
+  if (newly_created_contracts_.get_contract_code(hash) != nullptr) {
+    return 0;
+  }
+  return pay_for_first_load(loaded_contracts_, ContractLoadKey(hash),
+                            gas_available);
 }
 
 x23::Async<
