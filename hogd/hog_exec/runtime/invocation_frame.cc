@@ -176,13 +176,26 @@ InvocationFrame::try_acquire_frame_locks(
 {
   // Pushes the accumulated delta batch as a HogDb subtransaction. Returns
   // true on a successful lock acquisition, false on contention failure.
-  // On success, counts the pushed subtransaction against this frame; the root
-  // commit caller (SystemCallHandler::try_commit_transaction) ignores that
-  // count, since the root frame is discarded immediately after commit.
+  // On success, a child push's id is kept on this frame; the root commit's
+  // is not, since the root frame is discarded right after commit. Room for
+  // the id is made before the push, so keeping it cannot fail once HogDb has
+  // taken the push.
   //
   // HogDb enforces the TryInvoke depth limit (max_savepoint_depth): a push
   // other than the root commit's that would take the last savepoint fails as
   // a lost lock conflict does.
+
+  if (!root_commit) {
+    bool reserved = true;
+    try {
+      held_subtransactions_.reserve(held_subtransactions_.size() + 1);
+    } catch (...) {
+      reserved = false;
+    }
+    if (!reserved) {
+      co_return SystemError{SystemErrorCode::Unrecoverable};
+    }
+  }
 
   db_proxy.reserve(modified_items_.size() + new_contract_deployments_.size() +
                    observations.size());
@@ -230,7 +243,7 @@ InvocationFrame::try_acquire_frame_locks(
   if (!res.has_value()) {
     co_return res.error();
   }
-  if (res.value()) {
+  if (res.value() && !root_commit) {
     held_subtransactions_.push_back(id);
   }
   co_return res.value();

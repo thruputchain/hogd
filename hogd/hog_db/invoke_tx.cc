@@ -143,6 +143,7 @@ InvokeTX::update_balance_lock(Address const &addr)
     }
 
     change.emplace_back(std::move(new_item), tx_depth_, status->lock);
+    item_keys_at_depth_[tx_depth_].push_back(key);
     return {};
   }
 
@@ -183,6 +184,7 @@ InvokeTX::update_balance_lock(Address const &addr)
   }
   assert(last.tx_depth < tx_depth_);
   change.emplace_back(std::move(new_item), tx_depth_, last.lock);
+  item_keys_at_depth_[tx_depth_].push_back(key);
   return {};
 }
 
@@ -195,6 +197,7 @@ InvokeTX::lock_storage(Address const &addr, int128_t cost)
         StorageBalanceVersion{.manual_transfer_amount = 0,
                               .total_locked_storage_amount = 0,
                               .tx_depth = tx_depth_});
+    balance_addrs_at_depth_[tx_depth_].push_back(addr);
   }
   else if (bal_stats.back().tx_depth < tx_depth_) {
     // setup the back with a copy of the current state
@@ -203,6 +206,7 @@ InvokeTX::lock_storage(Address const &addr, int128_t cost)
         .manual_transfer_amount = back.manual_transfer_amount,
         .total_locked_storage_amount = back.total_locked_storage_amount,
         .tx_depth = tx_depth_});
+    balance_addrs_at_depth_[tx_depth_].push_back(addr);
   }
   assert(!bal_stats.empty());
   assert(bal_stats.back().tx_depth == tx_depth_);
@@ -274,6 +278,12 @@ InvokeTX::commit()
 
   changes_.clear();
   balance_deltas_.clear();
+  for (auto &keys : item_keys_at_depth_) {
+    keys.clear();
+  }
+  for (auto &addrs : balance_addrs_at_depth_) {
+    addrs.clear();
+  }
 
   if (failed) {
     block_.get().poison();
@@ -294,6 +304,12 @@ InvokeTX::abort()
   }
   changes_.clear();
   balance_deltas_.clear();
+  for (auto &keys : item_keys_at_depth_) {
+    keys.clear();
+  }
+  for (auto &addrs : balance_addrs_at_depth_) {
+    addrs.clear();
+  }
 }
 
 void
@@ -301,6 +317,8 @@ InvokeTX::rollback_to_savepoint(int depth)
 {
   tx_depth_ = depth;
   savepoint_ids_.resize(tx_depth_);
+  item_keys_at_depth_.resize(tx_depth_ + 1);
+  balance_addrs_at_depth_.resize(tx_depth_ + 1);
   // Entries emptied by this rollback are erased, not just cleared. An empty
   // vector holds no lock and is invisible to commit/abort/sync_balance_locks,
   // but the skip below means no later rollback would ever prune it -- so a
@@ -360,17 +378,23 @@ InvokeTX::rollback_to_savepoint(int depth)
   assert_is_valid();
 }
 
-HogDbStatus<void>
-InvokeTX::merge_savepoints(std::span<const uint32_t> ids)
+HogDbStatus<InvokeTX::SavepointMerge>
+InvokeTX::prepare_savepoint_merge(std::span<const uint32_t> ids) const
 {
+  SavepointMerge new_depth;
   if (ids.empty()) {
-    return {};
+    return new_depth;
+  }
+  // A rollback on an invalidated block may have stopped partway, leaving
+  // versions deeper than the stack.
+  if (block_.get().is_invalidated()) [[unlikely]] {
+    return HogDbError(HogDbCode::kStaleBlock);
   }
   // new_depth[d] is the depth savepoint d ends up at: a merged one takes the
   // depth of the one below it, and every other one moves down by the number
   // of merged ones beneath it. It starts as 1 for each savepoint and 0 for
   // each merged one, and the running sum below turns that into depths.
-  std::vector<unsigned int> new_depth(tx_depth_ + 1, 1);
+  new_depth.assign(tx_depth_ + 1, 1);
   new_depth[0] = 0;
   for (uint32_t id : ids) {
     auto it = std::ranges::lower_bound(savepoint_ids_, id);
@@ -386,52 +410,75 @@ InvokeTX::merge_savepoints(std::span<const uint32_t> ids)
     start = 0;
   }
   std::partial_sum(new_depth.begin(), new_depth.end(), new_depth.begin());
+  return new_depth;
+}
+
+void
+InvokeTX::merge_savepoints(SavepointMerge const &new_depth)
+{
+  if (new_depth.empty()) {
+    return;
+  }
+  assert(new_depth.size() == tx_depth_ + 1);
 
   size_t kept = 0;
+  unsigned int lowest = 0;
   for (unsigned int d = 1; d <= tx_depth_; ++d) {
     if (new_depth[d] != new_depth[d - 1]) {
       savepoint_ids_[kept++] = savepoint_ids_[d - 1];
     }
+    if (lowest == 0 && new_depth[d] != d) {
+      lowest = d;
+    }
   }
   savepoint_ids_.resize(kept);
-  tx_depth_ = new_depth.back();
+  assert(lowest != 0);
 
   // Every version records the item's whole value at its depth, and the item's
   // lock already holds the newest one, so merging needs no lock calls: each
-  // version moves to its new depth and, of the versions that land on the same
-  // depth, only the newest stays. locked_storage_cost moves with it, so the
-  // per-address storage totals that assert_is_valid() checks are unchanged.
-  auto merge = [&new_depth](auto &vec, auto depth_of) {
-    // Depths only move down past a merged savepoint, so if the newest version
-    // keeps its depth, every version does.
-    if (vec.empty() ||
-        new_depth[depth_of(vec.back())] == depth_of(vec.back())) {
+  // version at or above the lowest merged depth moves to its new depth and,
+  // of the versions that land on the same depth, only the newest stays.
+  // locked_storage_cost moves with it, so the per-address storage totals that
+  // assert_is_valid() checks are unchanged. Depths are visited bottom up, so
+  // a key's versions below [d] have already moved, and none above it has.
+  auto move_version = [&new_depth](auto &vec, unsigned int d, auto depth) {
+    auto it = std::ranges::lower_bound(vec, d, {}, depth);
+    if (it == vec.end() || (*it).*depth != d) {
       return;
     }
-    auto out = vec.begin();
-    for (auto &version : vec) {
-      unsigned int depth = new_depth[depth_of(version)];
-      if (out != vec.begin() && depth_of(*std::prev(out)) == depth) {
-        --out;
-      }
-      if (&*out != &version) {
-        *out = std::move(version);
-      }
-      depth_of(*out) = depth;
-      ++out;
+    unsigned int const to = new_depth[d];
+    if (it != vec.begin() && (*std::prev(it)).*depth == to) {
+      it = vec.erase(std::prev(it));
     }
-    vec.erase(out, vec.end());
+    (*it).*depth = to;
   };
-  for (auto &[key, vec] : changes_) {
-    merge(vec, [](ItemVersion &v) -> unsigned int & { return v.tx_depth; });
+  for (unsigned int d = lowest; d <= tx_depth_; ++d) {
+    for (ItemKey const &key : item_keys_at_depth_[d]) {
+      if (auto it = changes_.find(key); it != changes_.end()) {
+        move_version(it->second, d, &ItemVersion::tx_depth);
+      }
+    }
+    for (Address const &addr : balance_addrs_at_depth_[d]) {
+      if (auto it = balance_deltas_.find(addr); it != balance_deltas_.end()) {
+        move_version(it->second, d, &StorageBalanceVersion::tx_depth);
+      }
+    }
   }
-  for (auto &[addr, vec] : balance_deltas_) {
-    merge(vec, [](StorageBalanceVersion &v) -> unsigned int & {
-      return v.tx_depth;
-    });
+
+  // The index entries move with their versions.
+  for (unsigned int d = lowest; d <= tx_depth_; ++d) {
+    if (unsigned int const to = new_depth[d]; to != d) {
+      item_keys_at_depth_[to].append_range(
+          std::exchange(item_keys_at_depth_[d], {}));
+      balance_addrs_at_depth_[to].append_range(
+          std::exchange(balance_addrs_at_depth_[d], {}));
+    }
   }
+  tx_depth_ = new_depth.back();
+  item_keys_at_depth_.resize(tx_depth_ + 1);
+  balance_addrs_at_depth_.resize(tx_depth_ + 1);
+  assert(savepoint_ids_.size() == tx_depth_);
   assert_is_valid();
-  return {};
 }
 
 void
@@ -442,6 +489,7 @@ InvokeTX::request_balance_change(Address const &addr, int128_t delta)
     bal.emplace_back(StorageBalanceVersion{.manual_transfer_amount = delta,
                                            .total_locked_storage_amount = 0,
                                            .tx_depth = tx_depth_});
+    balance_addrs_at_depth_[tx_depth_].push_back(addr);
   }
   else if (bal.back().tx_depth < tx_depth_) {
     bal.emplace_back(
@@ -449,6 +497,7 @@ InvokeTX::request_balance_change(Address const &addr, int128_t delta)
                               .total_locked_storage_amount =
                                   bal.back().total_locked_storage_amount,
                               .tx_depth = tx_depth_});
+    balance_addrs_at_depth_[tx_depth_].push_back(addr);
   }
   else {
     assert(bal.back().tx_depth == tx_depth_);
@@ -484,6 +533,7 @@ InvokeTX::request_change(const ItemKey &key, ItemChange &&change)
     int128_t marginal_storage = ret->storage_cost;
 
     v.emplace_back(std::move(change), tx_depth_, ret->lock);
+    item_keys_at_depth_[tx_depth_].push_back(key);
     // now lock the storage
     if (marginal_storage != 0) {
       lock_storage(key.get_address(), marginal_storage);
@@ -516,6 +566,7 @@ InvokeTX::request_change(const ItemKey &key, ItemChange &&change)
     assert(item.tx_depth < tx_depth_);
     v.emplace_back(std::move(change), tx_depth_, item.lock,
                    previous_locked_storage);
+    item_keys_at_depth_[tx_depth_].push_back(key);
   }
 
   // It's ok if marginal storage is negative;

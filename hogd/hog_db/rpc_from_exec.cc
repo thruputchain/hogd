@@ -251,13 +251,22 @@ HogDbExecutorRpc::try_push_new_subtransaction(
   if (!root && itx->get_savepoint_head() + 1 >= itx->max_savepoint_depth()) {
     return TryPushSubtransactionResult(RPCError::kRPCStorageWriteFailed);
   }
-  // A reused id is misbehavior too; so is a bad merge list, which
-  // merge_savepoints() refuses below.
+  // A reused id is misbehavior too, and so is a bad merge list.
   if (auto ids = itx->savepoint_ids(); !ids.empty() && id <= ids.back())
       [[unlikely]] {
     return TryPushSubtransactionResult(RPCError::kRPCUnrecoverable);
   }
   int depth = itx->create_savepoint(id);
+  // Check the merge list before taking any lock, so a lock conflict cannot
+  // hide a bad one; the merge applies only once every lock is held.
+  auto merge = itx->prepare_savepoint_merge(merges);
+  if (!merge) [[unlikely]] {
+    itx->rollback_to_savepoint(depth - 1);
+    return TryPushSubtransactionResult(merge.error().code() ==
+                                               HogDbCode::kStaleBlock
+                                           ? RPCError::kRPCBadBlockID
+                                           : RPCError::kRPCUnrecoverable);
+  }
   itx->reserve_changes(batch.size());
 
   if constexpr (is_debug_build()) {
@@ -363,11 +372,7 @@ HogDbExecutorRpc::try_push_new_subtransaction(
   // Merge only once every lock, balance locks included, is held:
   // sync_balance_locks() reads the versions at the new depth, and a failed
   // push must leave the savepoints below it intact for the executor to pop.
-  // A bad merge list changes nothing, so the push is undone like any other
-  // failure.
-  if (!itx->merge_savepoints(merges)) [[unlikely]] {
-    return fail(RPCError::kRPCUnrecoverable);
-  }
+  itx->merge_savepoints(*merge);
   itx->assert_is_valid();
   return TryPushSubtransactionResult(RPCError::kRPCNone);
 }
@@ -387,7 +392,10 @@ HogDbExecutorRpc::pop_subtransactions(BlockID block, TransactionID tx,
   }
 
   itx->rollback_to_savepoint(head - popcount);
-
+  // On an invalidated block the rollback may have stopped partway.
+  if (itx->is_invalidated()) [[unlikely]] {
+    return RPCError::kRPCBadBlockID;
+  }
   return RPCError::kRPCNone;
 }
 

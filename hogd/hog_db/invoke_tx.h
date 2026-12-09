@@ -95,14 +95,25 @@ public:
   int create_savepoint(uint32_t id);
   // rollback_to_savepoint restores the transaction state to a savepoint.
   void rollback_to_savepoint(int depth);
-  // merge_savepoints merges each savepoint named in [ids] into the one
-  // directly below it, which keeps its own id and then holds the latest
+  // The depth each savepoint ends up at under a planned merge; empty when
+  // nothing merges.
+  using SavepointMerge = std::vector<unsigned int>;
+  // Plans a merge of each savepoint named in [ids] into the one directly
+  // below it, changing nothing. Fails with kInvalidExecutorBehavior if an id
+  // is not on the stack, is the bottom savepoint's, or repeats, and with
+  // kStaleBlock if the block was invalidated.
+  HogDbStatus<SavepointMerge>
+  prepare_savepoint_merge(std::span<const uint32_t> ids) const;
+  // Applies a merge planned at the current depth: each named savepoint joins
+  // the one below it, which keeps its own id and then holds the latest
   // version of every change made in either. Rolling back past the merged
   // savepoint still restores the state from before it, but the state between
-  // the two is discarded. Fails with kInvalidExecutorBehavior, changing
-  // nothing, if an id is not on the stack, is the bottom savepoint's, or
-  // repeats.
-  HogDbStatus<void> merge_savepoints(std::span<const uint32_t> ids);
+  // the two is discarded.
+  void merge_savepoints(SavepointMerge const &merge);
+
+  // Whether the block was invalidated, after which a rollback may have
+  // stopped partway.
+  bool is_invalidated() const { return block_.get().is_invalidated(); }
 
   // The ids of the savepoints on the stack, from the bottom; increasing.
   std::span<const uint32_t> savepoint_ids() const { return savepoint_ids_; }
@@ -280,6 +291,13 @@ private:
   unsigned int tx_depth_{0};
   // savepoint_ids_[d - 1] names savepoint d.
   std::vector<uint32_t> savepoint_ids_;
+  // The keys and addresses given a version at each depth, so a merge visits
+  // only the versions it moves. An entry may repeat, or name a version since
+  // rolled back or folded; a merge skips those.
+  std::vector<std::vector<ItemKey>> item_keys_at_depth_ =
+      std::vector<std::vector<ItemKey>>(1);
+  std::vector<std::vector<Address>> balance_addrs_at_depth_ =
+      std::vector<std::vector<Address>>(1);
   std::optional<DbConflictCode> last_conflict_reason_;
   std::unordered_map<ItemKey, std::vector<ItemVersion>> changes_;
   // Whenever you request a balance change (from a user action),
@@ -315,6 +333,8 @@ InvokeTX::create_savepoint(uint32_t id)
   CHECK(tx_depth_ < max_savepoint_depth());
   assert(savepoint_ids_.empty() || id > savepoint_ids_.back());
   savepoint_ids_.push_back(id);
+  item_keys_at_depth_.emplace_back();
+  balance_addrs_at_depth_.emplace_back();
   return ++tx_depth_;
 }
 
