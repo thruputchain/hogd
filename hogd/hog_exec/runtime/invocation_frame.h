@@ -55,7 +55,6 @@ public:
   InvocationFrame(ContractAddress const &address, Calldata &&calldata,
                   InvokeFlagSet flags, size_t event_count,
                   std::vector<RegisteredAuthToken> &&forwarded_auth_tokens,
-                  uint32_t inherited_try_invoke_depth,
                   NetworkConfigParams const &params);
 
   // Disable copy construction/assignment but allow move ctor
@@ -118,11 +117,6 @@ public:
     return (flags_ & std::to_underlying(InvokeFlag::ReadOnly)) != 0;
   }
 
-  uint32_t get_total_try_invoke_depth() const
-  {
-    return total_try_invoke_depth_;
-  }
-
   // Number of HogDb subtransactions this frame has pushed for its own
   // successful TryInvoke children. Validation mode never pushes per-frame
   // subtransactions, so this stays 0 on every frame in validation; useful
@@ -130,14 +124,6 @@ public:
   uint32_t get_try_invoke_frame_count() const
   {
     return try_invoke_frame_count_;
-  }
-
-  bool depth_cap_reached(NetworkConfigParams const &params) const
-  {
-    // One slot is reserved for the root commit's subtransaction push; a depth
-    // of 0 leaves none for a TryInvoke.
-    return params.max_savepoint_depth == 0 ||
-           total_try_invoke_depth_ >= params.max_savepoint_depth - 1;
   }
 
   // returned pointer is invalidated by any call to add_item_view
@@ -156,13 +142,6 @@ public:
   [[nodiscard]] x23::Async<SystemStatus<bool>> try_acquire_frame_locks(
       PerTransactionDatabaseProxy &db_proxy,
       std::map<AddressAndKey, std::vector<QueueEntry>> const &observations);
-
-  // Records a successful child TryInvoke against the depth cap. finish_frame
-  // calls this once a child's success is settled in any execution mode, so
-  // the cap counts the same frames whether the mode probed locks (proposal),
-  // replayed a bit (validation), or defaulted one (viewing). Precondition:
-  // !depth_cap_reached(params).
-  void note_try_invoke_success(NetworkConfigParams const &params);
 
   void
   collect_storage_deltas(x23::Vec<FlaggedStorageDelta, 0xffffffff> &out) const;
@@ -305,7 +284,6 @@ private:
   size_t event_count_ = 0;
 
   uint32_t try_invoke_frame_count_ = 0;
-  uint32_t total_try_invoke_depth_;
 
   // elements modified during the current call frame (and child frames)
   // Keyed by the flat, pre-hashed form: a first touch probes every open frame
@@ -384,6 +362,12 @@ public:
                DbConflictResult *try_invoke_conflict_out = nullptr);
 
   void log_trace_finish(InvocationFrameTrace &trace);
+
+  // Whether a TryInvoke push by the active frame would take HogDb past
+  // max_savepoint_depth for this transaction, one slot being reserved for the
+  // root commit's push. Only proposal mode pushes per frame, so only it checks
+  // this; validation replays the bit the proposer recorded.
+  bool depth_cap_reached() const;
 
   std::optional<ContractAddress> get_msg_sender() const;
 

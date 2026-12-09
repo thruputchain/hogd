@@ -42,12 +42,10 @@ InvocationFrame::InvocationFrame(
     ContractAddress const &address, Calldata &&calldata, InvokeFlagSet flags,
     size_t event_count,
     std::vector<RegisteredAuthToken> &&forwarded_auth_tokens,
-    uint32_t inherited_try_invoke_depth, NetworkConfigParams const &params)
+    NetworkConfigParams const &params)
   : hash_buffers_(params.max_sha256_buffers), address_(address),
     calldata_(std::forward<Calldata>(calldata)), flags_(flags),
-    event_count_(event_count),
-    total_try_invoke_depth_(inherited_try_invoke_depth),
-    auth_tokens_(std::move(forwarded_auth_tokens)),
+    event_count_(event_count), auth_tokens_(std::move(forwarded_auth_tokens)),
     forwarded_auth_token_count_(static_cast<uint32_t>(auth_tokens_.size()))
 {}
 
@@ -90,7 +88,6 @@ InvocationFrame::commit_successful_child_frame(InvocationFrame &&frame)
   }
 
   try_invoke_frame_count_ += frame.try_invoke_frame_count_;
-  total_try_invoke_depth_ = frame.total_try_invoke_depth_;
 
   // The tokens forwarded to the child leave this frame now that the child has
   // committed. The tokens it returned join this frame under consecutive new
@@ -167,13 +164,6 @@ make_deployed_contract_delta(DeployedContractHash const &hash)
 
 } // namespace
 
-void
-InvocationFrame::note_try_invoke_success(NetworkConfigParams const &params)
-{
-  assert(!depth_cap_reached(params));
-  total_try_invoke_depth_++;
-}
-
 x23::Async<SystemStatus<bool>>
 InvocationFrame::try_acquire_frame_locks(
     PerTransactionDatabaseProxy &db_proxy,
@@ -185,11 +175,10 @@ InvocationFrame::try_acquire_frame_locks(
   // commit caller (SystemCallHandler::try_commit_transaction) ignores that
   // count, since the root frame is discarded immediately after commit.
   //
-  // The deterministic TryInvoke depth cap (max_savepoint_depth) is NOT enforced
-  // or advanced here; InvocationFrameStack::finish_frame checks it before
-  // calling this for a child TryInvoke frame and bumps the depth afterwards,
-  // in the one place shared by every execution mode. The child cap reserves
-  // one slot for the root commit's subtransaction push.
+  // The TryInvoke depth cap (max_savepoint_depth) is NOT enforced here;
+  // InvocationFrameStack::finish_frame checks it before calling this for a
+  // child TryInvoke frame. The child cap reserves one slot for the root
+  // commit's subtransaction push.
 
   db_proxy.reserve(modified_items_.size() + new_contract_deployments_.size() +
                    observations.size());
@@ -281,9 +270,6 @@ InvocationFrameStack::start_frame(ContractAddress const &address,
 
   size_t event_count =
       frame_stack_.empty() ? 0 : frame_stack_.back().event_count();
-  uint32_t parent_depth =
-      frame_stack_.empty() ? 0
-                           : frame_stack_.back().get_total_try_invoke_depth();
 
   auto forwarded_ids = std::move(owned_auth_tokens).release();
   // A root frame has no parent to forward it tokens.
@@ -303,7 +289,7 @@ InvocationFrameStack::start_frame(ContractAddress const &address,
     }
     frame_stack_.emplace_back(address, std::forward<Calldata>(calldata), flags,
                               event_count, std::move(forwarded_tokens),
-                              parent_depth, config_params_);
+                              config_params_);
   } catch (...) {
     return SystemError{SystemErrorCode::Unrecoverable};
   }
@@ -343,11 +329,14 @@ InvocationFrameStack::finish_frame(InvokeStatus<void> result,
     if (frame_result.is_frame_success() && !manually_reverted) {
       bool acq_success = false;
 
-      if (frame_stack_.back().depth_cap_reached(config_params_)) {
-        // Deterministic failure across both proposal and validation modes.
-        // No nondeterministic bit is logged or consumed here, so the bit
-        // stream represents only lock-acquisition outcomes.
+      if (std::holds_alternative<ProposalModeData>(execution_mode_data) &&
+          depth_cap_reached()) {
+        // The push would take HogDb past max_savepoint_depth, so the child
+        // fails as one that loses a lock conflict does, and the bit records
+        // it: validation replays the bit rather than enforce the cap.
         acq_success = false;
+        std::get<ProposalModeData>(execution_mode_data)
+            .log_nondeterministic_bit(acq_success);
       }
       else if (std::holds_alternative<ProposalModeData>(execution_mode_data)) {
         static const std::map<AddressAndKey, std::vector<QueueEntry>> no_obs;
@@ -405,14 +394,7 @@ InvocationFrameStack::finish_frame(InvokeStatus<void> result,
         }
       }
 
-      // Each mode above only decides whether the child succeeded; the depth
-      // cap is advanced here so that no mode can settle a success without
-      // counting it. A mode-specific bump was how viewing came to skip the
-      // cap.
-      if (acq_success) {
-        frame_stack_.back().note_try_invoke_success(config_params_);
-      }
-      else {
+      if (!acq_success) {
         // If the frame locks were not acquired successfully, then we mark
         // the entire frame as failing.
         try_invoke_failed = true;
@@ -488,6 +470,19 @@ InvocationFrameStack::finish_frame(InvokeStatus<void> result,
 
   co_return SystemStatus<std::pair<InvokeResult, bool>>{
       std::pair{frame_result, manually_reverted}};
+}
+
+bool
+InvocationFrameStack::depth_cap_reached() const
+{
+  uint64_t held = 0;
+  for (auto const &frame : frame_stack_) {
+    held += frame.get_try_invoke_frame_count();
+  }
+  // One slot is reserved for the root commit's subtransaction push; a depth
+  // of 0 leaves none for a TryInvoke.
+  return config_params_.max_savepoint_depth == 0 ||
+         held >= config_params_.max_savepoint_depth - 1;
 }
 
 void

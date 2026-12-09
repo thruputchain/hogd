@@ -301,10 +301,10 @@ mode_data_arm_name(ModeDataArm arm)
 
 } // namespace
 
-// The child TryInvoke depth cap is a deterministic rule of the frame stack, so
-// it must hold identically in every execution mode. Each mode takes its own
-// arm in finish_frame to decide whether a child succeeded, and a bump missed
-// in one arm lets that mode run past the cap (viewing did, #3943 audit).
+// The child TryInvoke depth cap bounds the subtransactions proposal pushes to
+// HogDb, so only proposal enforces it, recording a false bit for a child past
+// it. Validation replays whatever bit the proposal carries, and viewing,
+// which pushes nothing either, defaults the bit to true.
 class InvocationFrameDepthCapTest
   : public InvocationFrameTest,
     public ::testing::WithParamInterface<ModeDataArm> {
@@ -366,9 +366,10 @@ TEST_P(InvocationFrameDepthCapTest, TryInvokeHitsSavepointDepthLimit)
                   .has_value());
   auto result = stack.finish_frame(InvokeStatus<void>{}, mode_data)();
   ASSERT_TRUE(result.has_value());
-  ASSERT_FALSE(result.value().first.result_.has_value())
-      << "child TryInvoke past the cap must fail deterministically in "
-      << mode_data_arm_name(GetParam());
+  EXPECT_EQ(result.value().first.result_.has_value(),
+            GetParam() != ModeDataArm::kProposal)
+      << "only proposal fails a child TryInvoke past the cap; "
+      << mode_data_arm_name(GetParam()) << " follows the bit";
 }
 
 INSTANTIATE_TEST_SUITE_P(
