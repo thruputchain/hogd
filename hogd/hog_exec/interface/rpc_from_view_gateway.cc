@@ -247,7 +247,6 @@ void
 ViewGatewayRpc::shut_down()
 {
   shutdown_flag_ = true;
-  shutdown_flag_.notify_all();
   refresh_thread_.request_stop();
 
   // Called from the node's control path on its own thread, never an x23

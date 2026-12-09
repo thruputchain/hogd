@@ -359,33 +359,6 @@ InvokeTX::rollback_to_savepoint(int depth)
 }
 
 void
-InvokeTX::release_savepoint(int depth)
-{
-  assert_is_valid();
-
-  tx_depth_ = std::max(depth - 1, 0);
-  for (auto &[key, vec] : changes_) {
-    // skip if no changes made after savepoint.
-    if (vec.empty() || vec.back().tx_depth <= tx_depth_)
-      continue;
-
-    // retain latest change but erase any history after savepoint.
-    ItemVersion tmp(std::move(vec.back().change), tx_depth_, vec.back().lock);
-    vec.erase(std::ranges::upper_bound(vec, tx_depth_, {},
-                                       &ItemVersion::tx_depth),
-              vec.end());
-    if (!vec.empty() && vec.back().tx_depth == tx_depth_) {
-      vec.back().change = std::move(tmp.change);
-      // TODO(geoff): abelay had left this as return; that seems incorrect.
-      continue;
-    }
-    vec.push_back(std::move(tmp));
-  }
-
-  panic("not implemented releasing balance versions");
-}
-
-void
 InvokeTX::request_balance_change(Address const &addr, int128_t delta)
 {
   auto &bal = balance_deltas_[addr];

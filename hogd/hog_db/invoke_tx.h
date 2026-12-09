@@ -95,10 +95,6 @@ public:
   int create_savepoint();
   // rollback_to_savepoint restores the transaction state to a savepoint.
   void rollback_to_savepoint(int depth);
-  // release_savepoint removes a savepoint and frees its associated resources.
-  // If other savepoints were made after this savepoint, they will be removed
-  // as well.
-  void release_savepoint(int depth);
 
   // get_savepoint_head returns the depth of the most recent savepoint.
   unsigned int get_savepoint_head() const { return tx_depth_; }

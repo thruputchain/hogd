@@ -697,8 +697,10 @@ x23::Async<void>
 MempoolCoordinatorRpc::schedulercoord_submit_vetted(
     ValidatorID validator_id, ParallelSignedTransactionBatch batch)
 {
-  if (!ready()) {
-    co_return;
+  // Catch-up submits before the runtime is ready; dropping the batch would
+  // fail its validation on missing transactions, so wait as proposal does.
+  while (!ready()) {
+    co_await ready_waiters_.wait(false);
   }
   ElapsedTimer timer;
   x23::Defer record_duration([&] {
@@ -2396,9 +2398,10 @@ MempoolCoordinatorRpc::schedulercoord_validate_block(BlockID parent_id,
                                                      Proposal proposal)
 {
   IngestionInterval ingestion_interval("validate", false);
-  if (!ready()) {
-    co_return SchedulerValidationResult(
-        SchedulerValidationOutcome::SchedulerValidationTooLateToValidate);
+  // "Too late" is reserved for committed heights, so wait for the runtime as
+  // proposal does rather than answer early.
+  while (!ready()) {
+    co_await ready_waiters_.wait(false);
   }
 
   ElapsedTimer timer;

@@ -63,9 +63,6 @@ public:
 
   bool has_value() const noexcept { return value_.has_value(); }
 
-  const void *target_ptr() const noexcept { return original_pointer_; }
-  static constexpr size_t kWriteSize = sizeof(T);
-
   void disarm() noexcept
   {
     value_ = std::nullopt;

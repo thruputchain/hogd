@@ -46,11 +46,6 @@ namespace hogd {
 class RCQDeleteTest : public ::testing::Test,
                       public NativeContractTestFramework {
 protected:
-  RCQDeleteTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
   std::vector<uint8_t> last_consumed_values_;
 
   inline static std::atomic<bool> wait_flag_1_ = false;
@@ -2421,15 +2416,6 @@ protected:
     invoke_method(3, bytestring);
   }
 
-  testing::AssertionResult check_rcq_empty_for(ContractAddress const &addr)
-  {
-    auto queue = lookup_storage_item_from_db(get_queue_addrkey_for(addr));
-    if (queue.has_value()) {
-      return testing::AssertionFailure() << "Queue has live entries";
-    }
-    return testing::AssertionSuccess();
-  }
-
   testing::AssertionResult check_rcq_empty()
   {
     // The orchestrated tests depend on kContractAddress2 doing no storage work
@@ -4217,10 +4203,9 @@ TEST_F(RCQDeleteTest, ProposalValidationTryInvokeDeleteConflictMatch)
 
 // A successful TryInvoke under validation mode. The proposal's probe succeeds
 // and logs a true bit; validation consumes it, checks the child's queue
-// observations against its item views, and bumps the frame's TryInvoke depth
-// (note_try_invoke_success) instead of pushing a subtransaction. As in
-// TryInvokeConsumeCommits, the proposal-phase commit re-pushes the consume
-// delta the probe already pushed.
+// observations against its item views, and commits the child without
+// pushing a subtransaction. As in TryInvokeConsumeCommits, the proposal-phase
+// commit re-pushes the consume delta the probe already pushed.
 TEST_F(RCQDeleteTest, ProposalValidationTryInvokeConsumeCommitMatch)
 {
   auto tx_insert = make_tx(kContractAddress, 0, uint32_t{42});

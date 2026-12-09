@@ -68,7 +68,7 @@ syscall_NonnegativeIntGet_inner(SystemCallHandler &syscall_handler,
                                WrappedGasAmount{kStorageAccessCost + load_gas}};
 }
 
-std::pair<HostFnStatus<SyscallErrorCode>, WrappedGasAmount>
+SyscallInnerResult
 syscall_NonnegativeIntSetAdd_inner(SystemCallHandler &syscall_handler,
                                    const StorageKeyContractData &input_key,
                                    const int128_t *optional_input_set_value,
