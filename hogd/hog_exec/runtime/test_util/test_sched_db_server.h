@@ -43,11 +43,9 @@ public:
   // access methods
 
   void wait_for_native_token_transferred_height(BlockHeight height);
-  void wait_for_changed_accounts_height(BlockHeight height);
 
   std::map<ContractAddress, int128_t>
   get_native_tokens_transferred(BlockHeight height);
-  ContractAddressBatch get_changed_accounts(BlockHeight height);
 
 private:
   std::mutex mtx_;
@@ -59,7 +57,6 @@ private:
     uint32_t received_chunks = 0;
   };
   std::map<BlockHeight, PendingRun> pending_native_tokens_transferred_;
-  std::map<BlockHeight, ContractAddressBatch> changed_accounts_;
 };
 
 static_assert(is_SchedDb1<TestSchedDBServer *, std::type_identity_t>);

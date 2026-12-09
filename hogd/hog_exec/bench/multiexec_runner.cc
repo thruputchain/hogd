@@ -46,8 +46,6 @@ struct BlockValidationQueue {
     : txs_(txs->data(), txs->size()), batch_size(batch_size)
   {}
 
-  void reset_offset() { offset.store(0); }
-
   const std::span<const SignedTransaction> txs_;
   const size_t batch_size;
   std::atomic<uint64_t> offset{0};
