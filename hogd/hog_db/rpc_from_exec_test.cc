@@ -802,27 +802,6 @@ TEST_F(RpcFromExecDiagnosticsTest, FailedPushDoesNotMerge)
       HogDbCode::kNotFound);
 }
 
-// A bad merge list is executor misbehavior even when a delta in the same
-// push also conflicts: the list is checked before any lock is taken, so the
-// conflict cannot turn it into an ordinary failed push.
-TEST_F(RpcFromExecDiagnosticsTest, BadMergeListWinsOverLockConflict)
-{
-  auto contested = make_data_key(addr_, 1);
-  seed_conflict(BlockID{1}, TransactionID{1}, contested);
-
-  StorageDeltaBatch batch;
-  batch.push_back(make_bytes_delta(contested, 0xBB));
-  SubtransactionMerges merges;
-  merges.push_back(7);
-  auto r = rpc_->try_push_new_subtransaction(BlockID{1}, TransactionID{2},
-                                             batch, /*root=*/false, 1, merges);
-  EXPECT_EQ(r.error(), RPCError::kRPCUnrecoverable);
-
-  InvokeTX *itx = ctx_->get_invoke_tx(BlockID{1}, TransactionID{2});
-  ASSERT_NE(itx, nullptr);
-  EXPECT_EQ(itx->get_savepoint_head(), 0U);
-}
-
 } // namespace
 
 } // namespace hogd

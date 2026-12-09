@@ -5778,9 +5778,7 @@ TEST_F(HogDbTest, MergeSavepointsKeepsNewestAndRollsBackPastThem)
   ASSERT_TRUE(itx.sync_balance_locks());
 
   const std::array<uint32_t, 2> kMerges{2, 3};
-  auto merge = itx.prepare_savepoint_merge(kMerges);
-  ASSERT_TRUE(merge);
-  itx.merge_savepoints(*merge);
+  ASSERT_TRUE(itx.merge_savepoints(kMerges));
   EXPECT_EQ(itx.get_savepoint_head(), 1U);
   EXPECT_TRUE(std::ranges::equal(itx.savepoint_ids(), std::array{1U}));
   {
@@ -5839,9 +5837,7 @@ TEST_F(HogDbTest, MergeSavepointsKeepsUnlistedStarts)
     ASSERT_TRUE(itx.sync_balance_locks());
   }
   const std::array<uint32_t, 2> kMerges{5, 2};
-  auto merge = itx.prepare_savepoint_merge(kMerges);
-  ASSERT_TRUE(merge);
-  itx.merge_savepoints(*merge);
+  ASSERT_TRUE(itx.merge_savepoints(kMerges));
   EXPECT_EQ(itx.get_savepoint_head(), 3U);
   EXPECT_TRUE(std::ranges::equal(itx.savepoint_ids(), std::array{1U, 3U, 4U}));
 
@@ -5887,7 +5883,7 @@ TEST_F(HogDbTest, MergeSavepointsRefusesBadIds)
   for (auto const &bad :
        {std::array<uint32_t, 2>{3, 7}, std::array<uint32_t, 2>{2, 1},
         std::array<uint32_t, 2>{3, 3}}) {
-    auto res = itx.prepare_savepoint_merge(bad);
+    auto res = itx.merge_savepoints(bad);
     ASSERT_FALSE(res);
     EXPECT_EQ(res.error().code(), HogDbCode::kInvalidExecutorBehavior);
     EXPECT_EQ(itx.get_savepoint_head(), 3U);
@@ -5927,9 +5923,7 @@ TEST_F(HogDbTest, MergeSavepointsThenCommit)
     ASSERT_TRUE(itx.request_bytes(key, std::span(kLarge), kNoFlags));
     ASSERT_TRUE(itx.sync_balance_locks());
     const std::array<uint32_t, 1> kMerges{2};
-    auto merge = itx.prepare_savepoint_merge(kMerges);
-    ASSERT_TRUE(merge);
-    itx.merge_savepoints(*merge);
+    ASSERT_TRUE(itx.merge_savepoints(kMerges));
     ASSERT_TRUE(itx.commit());
   }
   ASSERT_TRUE(block_tx.get().close(StorageLongHash{}));
