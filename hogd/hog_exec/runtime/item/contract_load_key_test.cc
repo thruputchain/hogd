@@ -1,7 +1,6 @@
 #include <gtest/gtest.h>
 
 #include <cstddef>
-#include <cstdint>
 
 #include "hogd/base/types.h"
 #include "hogd/container/flat_key_set.h"
