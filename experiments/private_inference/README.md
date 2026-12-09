@@ -141,6 +141,50 @@ PRIVATE_INFERENCE_WINDOW=4 ./hogd/devnode/hog_devnode_test --gtest_filter=HogDev
 PRIVATE_INFERENCE_PACKET_DIR=/tmp/stories-combined PRIVATE_INFERENCE_WINDOW=1 ./hogd/devnode/hog_devnode_test --gtest_filter=HogDevnode.PrivateInferenceBulk
 ```
 
+Both runs used 3,998 signed transactions, evaluated 699,871,316 gates, and
+carried exactly 5,542,240,384 table bytes. Each decoded the same four expected
+tokens. The four-call version used 15,959 evaluator invocations and the
+combined version used 3,991. The final group was partial. The full runs were
+sequential on one local CPU devnode host, one observation per configuration,
+with the one-call full run first. Client garbling and packet construction
+preceded the timers.
+
+| Elapsed seconds | Four calls | One call |
+| --- | ---: | ---: |
+| Full test | 374.3 | 373.3 |
+| Submit through commitment | 303.9 | 302.6 |
+| Submit transaction batch | 40.9 | 41.6 |
+| Fetch tip | 1.1 | 1.1 |
+| Propose block | 213.6 | 212.7 |
+| Decode proposal and prepare commit | 9.1 | 9.0 |
+| Commit block RPC | 38.8 | 37.8 |
+| Look up receipt | 9.4 | 9.7 |
+| Client wallet encoding, signing and transaction hashing | 53.8 | 53.7 |
+| Register page reads | 48.3 | 47.1 |
+| Gate evaluation | 86.9 | 88.1 |
+| Register page writes | 2.7 | 0.8 |
+| Verify frame hash | 6.8 | 7.0 |
+| Combine wiring and tables | 13.0 | 13.6 |
+| Scan instructions for register pages | 8.4 | 8.7 |
+
+The five phases from submission to the commit RPC partition the submit-through-
+commitment interval. The six native evaluator rows overlap that interval.
+Wallet preparation and receipt lookup are outside it. On the four-call run,
+166.1 seconds remained after subtracting gate evaluation and page access
+from submit-through-commitment. Submission, tip lookup, preparing the commit
+and the commit RPC account for 89.9 seconds. The three newly timed
+evaluator phases account for 28.3 seconds. About 47.9 seconds remain
+outside those named phases, including proposal processing and harness overhead.
+
+Walking the verified schedule gives 2,236,795 logical register-page reads
+and 2,142,177 writes with four calls, versus 581,547 reads and 557,397 writes
+with one. These counts cover evaluator calls and exclude session headers.
+The register-page read timer fell by 1.2 seconds and writes by 1.9 seconds.
+The full-run difference of 1.1 seconds (0.3%) does not establish a
+repeatable latency advantage. A matched short run also reached its expected
+commitment in both configurations (4.26 versus 4.30 seconds to submit and
+commit across 72 transactions).
+
 ### Original benchmark
 
 On the local CPU devnet, the full five-layer run returned IDs
