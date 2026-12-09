@@ -2342,17 +2342,7 @@ protected:
                           Runtime::MethodID method, Args const &...args)
   {
     auto handler = make_new_system_call_handler(
-        SignedTransaction{
-            .tx =
-                Transaction{
-                    .invocation =
-                        Invocation{.invoked_address = root_address,
-                                   .entrypoint =
-                                       entrypoint_from_method_id(method),
-                                   .gas_limit = kDefaultMaxTxGas,
-                                   .calldata = x23::serialize(args...)},
-                    .uniquifier = make_new_uniquifier(),
-                }},
+        SignedTransaction{.tx = make_tx(root_address, method, args...)},
         *context_);
 
     auto r = handler.root_invoke()();
@@ -2373,17 +2363,7 @@ protected:
                                       Args const &...args)
   {
     auto handler = make_new_system_call_handler(
-        SignedTransaction{
-            .tx =
-                Transaction{
-                    .invocation =
-                        Invocation{.invoked_address = root_address,
-                                   .entrypoint =
-                                       entrypoint_from_method_id(method),
-                                   .gas_limit = kDefaultMaxTxGas,
-                                   .calldata = x23::serialize(args...)},
-                    .uniquifier = make_new_uniquifier(),
-                }},
+        SignedTransaction{.tx = make_tx(root_address, method, args...)},
         *context_);
 
     auto r = handler.root_invoke()();
@@ -2392,10 +2372,8 @@ protected:
     ASSERT_NE(res, ExecResult::ExecResultOK);
   }
 
-  // Transaction builder for tests that drive SystemCallHandler directly
-  // (the ProposalValidation tests) instead of going through
-  // invoke_method_impl. Several older tests still carry a local lambda with
-  // this exact shape; new tests should use this member.
+  // Transaction builder for invoke_method_impl and for tests that drive
+  // SystemCallHandler directly (the ProposalValidation tests).
   template<x23::is_xdr_type... Args>
   Transaction make_tx(ContractAddress const &addr, Runtime::MethodID method,
                       Args const &...args)
@@ -2476,6 +2454,8 @@ TEST_F(RCQDeleteTest, NoDeleteUnobservedEntries)
   ASSERT_TRUE(check_rcq_empty());
 }
 
+// Insert a self entry, delete, then consume a concurrent entry.
+// Verifies self insert is gone, concurrent is consumed.
 TEST_F(RCQDeleteTest, DeleteSelfInsertedEntry)
 {
   insert(42);
@@ -2617,18 +2597,6 @@ TEST_F(RCQDeleteTest, ConsumePastBlockDeleteConsumeConcurrent)
 TEST_F(RCQDeleteTest, InsertSelfConsumeSelfDeleteInsertConsume)
 {
   invoke_method(15, uint32_t{42}, uint32_t{99});
-
-  advance_block();
-
-  ASSERT_TRUE(check_rcq_empty());
-}
-
-// Insert a self entry, delete, then consume a concurrent entry.
-// Verifies self insert is gone, concurrent is consumed.
-TEST_F(RCQDeleteTest, InsertSelfDeleteConsumeConcurrent)
-{
-  insert(42);
-  invoke_method(12, uint32_t{99}, uint32_t{42});
 
   advance_block();
 
@@ -3641,19 +3609,9 @@ TEST_F(RCQDeleteTest, DeleteAcrossBlocksCleansOldBlocks)
 
 TEST_F(RCQDeleteTest, ValidationDeleteRecreateAfterConcurrentConsume)
 {
-  auto make_tx = [this](Runtime::MethodID method,
-                        auto const &...args) -> Transaction {
-    return Transaction{.invocation =
-                           Invocation{.invoked_address = kContractAddress,
-                                      .entrypoint =
-                                          entrypoint_from_method_id(method),
-                                      .gas_limit = kDefaultMaxTxGas,
-                                      .calldata = x23::serialize(args...)},
-                       .uniquifier = make_new_uniquifier()};
-  };
-
-  auto tx_insert = make_tx(0, uint32_t{42});
-  auto tx_delete_recreate = make_tx(28, uint32_t{42}, uint32_t{99});
+  auto tx_insert = make_tx(kContractAddress, 0, uint32_t{42});
+  auto tx_delete_recreate =
+      make_tx(kContractAddress, 28, uint32_t{42}, uint32_t{99});
 
   NondeterministicProposalData insert_proposal_data;
   NondeterministicProposalData delete_recreate_proposal_data;
@@ -3693,17 +3651,6 @@ TEST_F(RCQDeleteTest, ValidationDeleteRecreateAfterConcurrentConsume)
 
 TEST_F(RCQDeleteTest, ProposalValidationDeleteRecreateMatch)
 {
-  auto make_tx = [this](ContractAddress const &addr, Runtime::MethodID method,
-                        auto const &...args) -> Transaction {
-    return Transaction{.invocation =
-                           Invocation{.invoked_address = addr,
-                                      .entrypoint =
-                                          entrypoint_from_method_id(method),
-                                      .gas_limit = kDefaultMaxTxGas,
-                                      .calldata = x23::serialize(args...)},
-                       .uniquifier = make_new_uniquifier()};
-  };
-
   auto tx_insert_a = make_tx(kContractAddress, 0, uint32_t{42});
   auto tx_insert_b = make_tx(kContractAddress2, 0, uint32_t{42});
   auto tx_a = make_tx(kContractAddress, 60, uint32_t{42}, uint32_t{99});
@@ -3749,17 +3696,6 @@ TEST_F(RCQDeleteTest, ProposalValidationDeleteRecreateMatch)
 
 TEST_F(RCQDeleteTest, ProposalValidationConsumeDeleteConsumeMatch)
 {
-  auto make_tx = [this](ContractAddress const &addr, Runtime::MethodID method,
-                        auto const &...args) -> Transaction {
-    return Transaction{.invocation =
-                           Invocation{.invoked_address = addr,
-                                      .entrypoint =
-                                          entrypoint_from_method_id(method),
-                                      .gas_limit = kDefaultMaxTxGas,
-                                      .calldata = x23::serialize(args...)},
-                       .uniquifier = make_new_uniquifier()};
-  };
-
   // Insert two concurrent entries on each address.
   for (auto const &addr : {kContractAddress, kContractAddress2}) {
     for (uint32_t v : {uint32_t{42}, uint32_t{99}}) {
@@ -3805,17 +3741,6 @@ TEST_F(RCQDeleteTest, ProposalValidationConsumeDeleteConsumeMatch)
 
 TEST_F(RCQDeleteTest, ProposalValidationMultiConsumeDeleteMatch)
 {
-  auto make_tx = [this](ContractAddress const &addr, Runtime::MethodID method,
-                        auto const &...args) -> Transaction {
-    return Transaction{.invocation =
-                           Invocation{.invoked_address = addr,
-                                      .entrypoint =
-                                          entrypoint_from_method_id(method),
-                                      .gas_limit = kDefaultMaxTxGas,
-                                      .calldata = x23::serialize(args...)},
-                       .uniquifier = make_new_uniquifier()};
-  };
-
   // Insert two concurrent entries on each address.
   for (auto const &addr : {kContractAddress, kContractAddress2}) {
     for (uint32_t v : {uint32_t{42}, uint32_t{99}}) {
@@ -3863,17 +3788,6 @@ TEST_F(RCQDeleteTest, ProposalValidationMultiConsumeDeleteMatch)
 
 TEST_F(RCQDeleteTest, ProposalValidationMultiCycleDeleteRecreateMatch)
 {
-  auto make_tx = [this](ContractAddress const &addr, Runtime::MethodID method,
-                        auto const &...args) -> Transaction {
-    return Transaction{.invocation =
-                           Invocation{.invoked_address = addr,
-                                      .entrypoint =
-                                          entrypoint_from_method_id(method),
-                                      .gas_limit = kDefaultMaxTxGas,
-                                      .calldata = x23::serialize(args...)},
-                       .uniquifier = make_new_uniquifier()};
-  };
-
   // Insert two concurrent entries on each address.
   for (auto const &addr : {kContractAddress, kContractAddress2}) {
     for (uint32_t v : {uint32_t{42}, uint32_t{99}}) {
@@ -3921,17 +3835,6 @@ TEST_F(RCQDeleteTest, ProposalValidationMultiCycleDeleteRecreateMatch)
 
 TEST_F(RCQDeleteTest, ProposalValidationPastBlockConsumeDeleteMatch)
 {
-  auto make_tx = [this](ContractAddress const &addr, Runtime::MethodID method,
-                        auto const &...args) -> Transaction {
-    return Transaction{.invocation =
-                           Invocation{.invoked_address = addr,
-                                      .entrypoint =
-                                          entrypoint_from_method_id(method),
-                                      .gas_limit = kDefaultMaxTxGas,
-                                      .calldata = x23::serialize(args...)},
-                       .uniquifier = make_new_uniquifier()};
-  };
-
   // Block 1: insert past-block entries on both addresses.
   for (auto const &addr : {kContractAddress, kContractAddress2}) {
     auto tx = make_tx(addr, 0, uint32_t{42});
@@ -3987,17 +3890,6 @@ TEST_F(RCQDeleteTest, ProposalValidationPastBlockConsumeDeleteMatch)
 
 TEST_F(RCQDeleteTest, ProposalValidationPeekDeleteConsumeMatch)
 {
-  auto make_tx = [this](ContractAddress const &addr, Runtime::MethodID method,
-                        auto const &...args) -> Transaction {
-    return Transaction{.invocation =
-                           Invocation{.invoked_address = addr,
-                                      .entrypoint =
-                                          entrypoint_from_method_id(method),
-                                      .gas_limit = kDefaultMaxTxGas,
-                                      .calldata = x23::serialize(args...)},
-                       .uniquifier = make_new_uniquifier()};
-  };
-
   for (auto const &addr : {kContractAddress, kContractAddress2}) {
     auto tx = make_tx(addr, 0, uint32_t{42});
     auto handler = make_new_system_call_handler(tx, *context_);
@@ -4040,17 +3932,6 @@ TEST_F(RCQDeleteTest, ProposalValidationPeekDeleteConsumeMatch)
 
 TEST_F(RCQDeleteTest, ProposalValidationPeekOnlyDeleteInsertMatch)
 {
-  auto make_tx = [this](ContractAddress const &addr, Runtime::MethodID method,
-                        auto const &...args) -> Transaction {
-    return Transaction{.invocation =
-                           Invocation{.invoked_address = addr,
-                                      .entrypoint =
-                                          entrypoint_from_method_id(method),
-                                      .gas_limit = kDefaultMaxTxGas,
-                                      .calldata = x23::serialize(args...)},
-                       .uniquifier = make_new_uniquifier()};
-  };
-
   for (auto const &addr : {kContractAddress, kContractAddress2}) {
     auto tx = make_tx(addr, 0, uint32_t{42});
     auto handler = make_new_system_call_handler(tx, *context_);
@@ -4106,17 +3987,6 @@ TEST_F(RCQDeleteTest, ProposalValidationPeekOnlyDeleteInsertMatch)
 
 TEST_F(RCQDeleteTest, ProposalValidationSelfConsumeDeleteConcurrentConsumeMatch)
 {
-  auto make_tx = [this](ContractAddress const &addr, Runtime::MethodID method,
-                        auto const &...args) -> Transaction {
-    return Transaction{.invocation =
-                           Invocation{.invoked_address = addr,
-                                      .entrypoint =
-                                          entrypoint_from_method_id(method),
-                                      .gas_limit = kDefaultMaxTxGas,
-                                      .calldata = x23::serialize(args...)},
-                       .uniquifier = make_new_uniquifier()};
-  };
-
   for (auto const &addr : {kContractAddress, kContractAddress2}) {
     auto tx = make_tx(addr, 0, uint32_t{77});
     auto handler = make_new_system_call_handler(tx, *context_);
