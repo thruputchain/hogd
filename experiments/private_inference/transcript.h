@@ -2,9 +2,11 @@
 // ends with its own size to permit reverse streaming the hash chain.
 #pragma once
 #include "emp-tool/runtime/core/utils.h"
+#include "wiring.h"
 #include <array>
 #include <cstdio>
 #include <filesystem>
+#include <optional>
 #include <stdexcept>
 #include <sys/stat.h>
 #include <vector>
@@ -15,6 +17,8 @@ class Transcript {
   FILE *program{}, *inputs{}, *outputs{};
   std::vector<unsigned char> frame;
   size_t input_count{};
+  std::optional<Wiring> wiring;
+  uint32_t gates_in_frame{};
   static void write(FILE *file, const void *data, size_t n)
   {
     if (std::fwrite(data, 1, n, file) != n)
@@ -32,11 +36,26 @@ class Transcript {
     frame.clear();
   }
 
+  void flush_tables()
+  {
+    if (!gates_in_frame)
+      return;
+    uint32_t size = frame.size();
+    write(program, &gates_in_frame, 4);
+    write(program, &size, 4);
+    if (size)
+      write(program, frame.data(), size);
+    gates_in_frame = 0;
+    frame.clear();
+  }
+
 public:
-  explicit Transcript(const char *path) : dir(path)
+  explicit Transcript(const char *path, bool shared = false) : dir(path)
   {
     if (::mkdir(path, 0700) != 0)
       throw std::runtime_error("expected a fresh session directory");
+    if (shared)
+      wiring.emplace();
     program = std::fopen((dir / "program").c_str(), "wbx");
     inputs = std::fopen((dir / "inputs").c_str(), "wbx");
     outputs = std::fopen((dir / "decoder.private").c_str(), "wbx");
@@ -52,6 +71,17 @@ public:
   }
   void gate(unsigned a, unsigned b, unsigned dst, const emp::block *tables)
   {
+    if (wiring) {
+      wiring->gate(a, b, dst, tables != nullptr);
+      if (tables) {
+        auto p = reinterpret_cast<const unsigned char *>(tables);
+        frame.insert(frame.end(), p, p + 32);
+      }
+      ++gates_in_frame;
+      if (gates_in_frame == 1024)
+        flush_tables();
+      return;
+    }
     if (std::max({a, b, dst}) > UINT16_MAX)
       throw std::runtime_error("register limit");
     if (frame.size() + (tables ? 39 : 7) > 2048)
@@ -75,12 +105,19 @@ public:
   }
   void finish()
   {
-    flush();
+    if (wiring) {
+      flush_tables();
+      auto digest = wiring->finish();
+      write(inputs, digest.data(), digest.size());
+    }
+    else
+      flush();
     for (auto file : {inputs, outputs, program})
       if (std::fclose(file))
         throw std::runtime_error("transcript finalization failed");
     // Presence signals that all three files are complete.
-    std::filesystem::rename(dir / "program", dir / "program.ready");
+    std::filesystem::rename(dir / "program",
+                            dir / (wiring ? "tables.ready" : "program.ready"));
   }
 };
 } // namespace inference

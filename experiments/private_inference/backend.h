@@ -86,6 +86,7 @@ struct Context {
   uint64_t ands{}, xors{};
   bool garble = false;
   Transcript *packet = nullptr;
+  Wiring *wiring = nullptr;
   emp::PRG random;
   emp::block delta{};
   emp::MITCCRH<1> sender, receiver;
@@ -143,6 +144,8 @@ struct Context {
       return b.bit ? not_gate(a) : a;
     ++xors;
     auto c = secret(a.bit ^ b.bit);
+    if (wiring)
+      wiring->gate(a.id, b.id, c.id, false);
     if (garble) {
       arena.slots[c.id].zero = zero(a) ^ zero(b);
       if (packet)
@@ -161,6 +164,8 @@ struct Context {
       return b.bit ? a : Wire(false);
     ++ands;
     auto c = secret(a.bit & b.bit);
+    if (wiring)
+      wiring->gate(a.id, b.id, c.id, true);
     if (garble) {
       emp::block tables[2];
       arena.slots[c.id].zero =

@@ -98,15 +98,27 @@ struct Matrix {
   Vector apply(const Vector &xs) const
   {
     Vector result(rows);
-    for (int row = 0; row < rows; ++row) {
-      auto sum = constant<32>(0);
-      for (int col = 0; col < cols; ++col) {
-        int coeff = weights[row * cols + col];
-        if (coeff)
-          sum = sum + scaled(xs[col].sext<32>(), coeff);
+    // A column uses one private activation with many public weights. Compute
+    // each magnitude once; accumulate negative weights by subtraction.
+    std::vector<Int<32>> sums(rows, constant<32>(0));
+    for (int col = 0; col < cols; ++col) {
+      std::array<Int<32>, 128> products;
+      std::array<bool, 128> computed{};
+      for (int row = 0; row < rows; ++row) {
+        const int weight = weights[row * cols + col];
+        if (!weight)
+          continue;
+        const int magnitude = std::abs(weight);
+        if (!computed[magnitude]) {
+          products[magnitude] = scaled(xs[col].sext<32>(), magnitude);
+          computed[magnitude] = true;
+        }
+        sums[row] = weight > 0 ? sums[row] + products[magnitude]
+                               : sums[row] - products[magnitude];
       }
-      result[row] = narrow(rounded_shift(sum, shift));
     }
+    for (int row = 0; row < rows; ++row)
+      result[row] = narrow(rounded_shift(sums[row], shift));
     return result;
   }
 };
@@ -319,7 +331,19 @@ generate(Reader &r, char **ids)
 int
 main(int argc, char **argv)
 {
-  if (argc == 4 && std::string_view(argv[2]) == "--export") {
+  if (argc == 4 && std::string_view(argv[2]) == "--build-schedule") {
+    inference::Wiring wiring(argv[3]);
+    ctx.wiring = &wiring;
+    ctx.start(false);
+    Reader r(argv[1]);
+    char dummy[] = "0";
+    std::array<char *, 4> ids{dummy, dummy, dummy, dummy};
+    generate(r, ids.data());
+    wiring.finish();
+    return 0;
+  }
+  if (argc == 4 && (std::string_view(argv[2]) == "--export" ||
+                    std::string_view(argv[2]) == "--export-shared")) {
     std::array<std::string, 4> input;
     std::array<char *, 4> ids;
     for (size_t i = 0; i < ids.size(); ++i) {
@@ -327,7 +351,8 @@ main(int argc, char **argv)
         return 2;
       ids[i] = input[i].data();
     }
-    inference::Transcript packet(argv[3]);
+    inference::Transcript packet(argv[3], std::string_view(argv[2]) ==
+                                              "--export-shared");
     ctx.packet = &packet;
     ctx.start(true);
     Reader r(argv[1]);
