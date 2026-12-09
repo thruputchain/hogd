@@ -142,10 +142,15 @@ StorageSnapshotCache::load_deployed_contract(ContractAddress addr)
   }
   auto [obj, lock] = deployment_cache_.find(addr);
   CHECK_PTR(obj);
-  if (*entry != nullptr && (*obj)->entry == nullptr) {
-    (*obj)->entry = *entry;
+  if (!obj->has_value()) [[unlikely]] {
+    // try_get_deployed_contract_hash() found a deployment here.
+    co_return SystemError{SystemErrorCode::Unrecoverable};
   }
-  co_return &**obj;
+  DeployedContract &cached = **obj;
+  if (*entry != nullptr && cached.entry == nullptr) {
+    cached.entry = *entry;
+  }
+  co_return &cached;
 }
 
 x23::MaybeAsync<SystemStatus<const DeployedContractHash *>>
