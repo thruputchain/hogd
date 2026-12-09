@@ -375,16 +375,15 @@ TEST_F(ContractLoadGasTest, DeployContractPaysForCodeAndAddress)
   EXPECT_TRUE(run(std::move(a)).is_root_success());
 }
 
-// Code the transaction attached is not loaded from hog_db.
-TEST_F(ContractLoadGasTest, DeployingAttachedCodeLoadsOnlyTheAddress)
+// Code the transaction attached costs what any other code does.
+TEST_F(ContractLoadGasTest, DeployingAttachedCodePaysForCodeAndAddress)
 {
   Methods a;
-  a.emplace(0,
-            [this](
-                NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
-              EXPECT_EQ(co_await deploy(ctx, 1), Charge(kOk, kBase + kLoad));
-              co_return InvokeStatus<void>{};
-            });
+  a.emplace(
+      0, [this](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
+        EXPECT_EQ(co_await deploy(ctx, 1), Charge(kOk, kBase + (2 * kLoad)));
+        co_return InvokeStatus<void>{};
+      });
   EXPECT_TRUE(
       run(std::move(a), {}, kDefaultMaxTxGas, {*rv32_}).is_root_success());
 }

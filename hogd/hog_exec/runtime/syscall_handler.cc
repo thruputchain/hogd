@@ -1459,6 +1459,8 @@ SystemCallHandler::config_params() const
 x23::Async<SystemStatus<const Contract *>>
 SystemCallHandler::resolve_contract(SHA256Hash const &hash) const
 {
+  CHECK(loaded_contracts_.contains(ContractLoadKey::code(hash)));
+
   // Check cheap in-memory map first before hitting the snapshot cache
   // (which involves a shared_mutex and potentially a database round-trip).
   auto const *local = newly_created_contracts_.get_contract_code(hash);
@@ -1908,9 +1910,6 @@ std::optional<GasAmount>
 SystemCallHandler::pay_for_code_load(SHA256Hash const &hash,
                                      GasAmount gas_available)
 {
-  if (newly_created_contracts_.get_contract_code(hash) != nullptr) {
-    return 0;
-  }
   return pay_for_first_load(loaded_contracts_, ContractLoadKey::code(hash),
                             gas_available);
 }

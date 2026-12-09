@@ -750,6 +750,11 @@ direct_invoke(std::shared_ptr<const Contract> const &contract,
 {
   const DeployedContractHash deployed =
       NativeContractTestFramework::make_deployed_contract_hash(contract);
+  // Built directly, not through an invoke, so pay for the load it makes.
+  EXPECT_TRUE(handler
+                  .pay_for_code_load(deployed.hash,
+                                     std::numeric_limits<GasAmount>::max())
+                  .has_value());
   auto runtime = rv32_context.make_new_runtime(deployed, &handler)();
   EXPECT_TRUE(runtime.has_value());
   EXPECT_NE(runtime.value(), nullptr);

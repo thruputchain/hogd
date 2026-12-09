@@ -502,9 +502,15 @@ public:
 
   // == General access methods ==
   //
-  // returns nullptr if the contract does not exist
+  // returns nullptr if the contract does not exist. The load must have been
+  // paid for with pay_for_code_load() first.
   [[nodiscard]] x23::Async<SystemStatus<const Contract *>>
   resolve_contract(SHA256Hash const &hash) const;
+
+  // Pay out of [gas_available] for loading the code whose hash is [hash], and
+  // return what that cost. See pay_for_deployment_load().
+  [[nodiscard]] std::optional<GasAmount>
+  pay_for_code_load(SHA256Hash const &hash, GasAmount gas_available);
 
   // Returns the image already built for `hash`: by perform_initial_validation
   // for an attachment, or by the block-scoped snapshot cache when it loaded an
@@ -609,8 +615,7 @@ private:
   [[nodiscard]] GasAmount note_item_load(FrameItemKey const &key);
 
   // Pay out of [gas_available] for loading a deployment or contract code, and
-  // return what that cost, as note_item_load() prices an item. Code the
-  // transaction attached is not loaded.
+  // return what that cost, as note_item_load() prices an item.
   //
   // A load that would leave nothing of [gas_available] is not paid for, and
   // must not be made: nullopt is returned, and the payer runs out of gas,
@@ -618,8 +623,6 @@ private:
   // therefore cannot leave it marked paid for its parent.
   [[nodiscard]] std::optional<GasAmount>
   pay_for_deployment_load(ContractAddress const &addr, GasAmount gas_available);
-  [[nodiscard]] std::optional<GasAmount>
-  pay_for_code_load(SHA256Hash const &hash, GasAmount gas_available);
 
   // True if the given replay uniquifier has already expired at the executing
   // block height -- i.e. the HogDb replay cache would reject it as a conflict.
