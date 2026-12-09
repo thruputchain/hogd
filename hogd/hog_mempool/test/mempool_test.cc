@@ -4282,6 +4282,123 @@ TEST(Mempool, AuthChangedEvictsInvalidTxs)
                                      /*nominated=*/0));
 }
 
+namespace {
+
+// Transactions that fail authentication at the first and last index of each
+// 256-transaction auth call, including the partial last call, in a batch of
+// 600: two full calls and a partial third.
+constexpr size_t kMultiCallTxs = 600;
+constexpr std::array<size_t, 6> kMultiCallFailures = {0,   255, 256,
+                                                      511, 512, 599};
+
+bool
+is_multi_call_failure(size_t i)
+{
+  return std::ranges::contains(kMultiCallFailures, i);
+}
+
+} // namespace
+
+// A submission larger than one auth call goes to auth as several calls over
+// several connections. Each verdict must come back to its own transaction.
+TEST(Mempool, SubmissionAcrossSeveralAuthCallsKeepsEachVerdict)
+{
+  fib_client_t fib_client(MempoolTestInfra::kAccountAddresses[0]);
+  SignedTransactionBatch txs = generate_unsigned_txs(fib_client, kMultiCallTxs);
+
+  MempoolTestInfra server;
+
+  AddressAuthData auth_data = get_default_account();
+  const Ed25519SecretKey private_key =
+      create_key_pair(auth_data, /*idx=*/0, /*weight=*/1);
+  auth_data.last_written_height = 1;
+  auth_data.required_weight = 1;
+  server.set_address_auth_data(MempoolTestInfra::kAccountAddresses[0],
+                               auth_data);
+
+  SecretKey sk(CryptographicScheme::Ed25519);
+  sk.ed25519() = private_key;
+  for (size_t i = 0; i < txs.size(); i++) {
+    txs[i].tx.auth_claim = make_sign_claim(0);
+    DecoratedSignature signature =
+        make_signature(sk, txs[i].tx, /*public_key_id=*/0,
+                       MempoolTestInfra::kNetworkHash);
+    if (is_multi_call_failure(i)) {
+      signature.signature.ed25519()[0] ^= 0xff;
+    }
+    txs[i].signatures.push_back(signature);
+  }
+
+  MempoolGatewayRpc gateway(&server.mempool_coord_rpc());
+  const SchedGatewaySubmitOutcomeBatch outcomes =
+      gateway.schedgateway_submit_tx_batch(t_to_parallel_batch(txs)())();
+  ASSERT_EQ(outcomes.size(), kMultiCallTxs);
+  for (size_t i = 0; i < kMultiCallTxs; i++) {
+    EXPECT_EQ(outcomes[i],
+              is_multi_call_failure(i)
+                  ? SchedGatewaySubmitOutcome::
+                        SchedGatewaySubmitAuthenticationRejected
+                  : SchedGatewaySubmitOutcome::SchedGatewaySubmitAdmitted)
+        << "tx " << i;
+  }
+  EXPECT_EQ(server.mempool_coord_rpc().scheduler()->size(),
+            kMultiCallTxs - kMultiCallFailures.size());
+}
+
+// [auth_data_changed()] re-verifies an account's pending transactions in the
+// same calls. Replacing one key evicts exactly the transactions it signed.
+TEST(Mempool, AuthChangedReverifiesAcrossSeveralAuthCalls)
+{
+  fib_client_t fib_client(MempoolTestInfra::kAccountAddresses[0]);
+  SignedTransactionBatch txs = generate_unsigned_txs(fib_client, kMultiCallTxs);
+
+  MempoolTestInfra server;
+  // The fixture commits genesis and the ceremony; wait for the height-1
+  // [auth_data_changed()] callback before injecting height 2.
+  server.mempool_coord_rpc().wait_for_block_commit(/*expected_height=*/1)();
+
+  AddressAuthData auth_data = get_default_account();
+  SecretKey kept(CryptographicScheme::Ed25519);
+  kept.ed25519() = create_key_pair(auth_data, /*idx=*/0, /*weight=*/1);
+  SecretKey replaced(CryptographicScheme::Ed25519);
+  replaced.ed25519() = create_key_pair(auth_data, /*idx=*/1, /*weight=*/1);
+  auth_data.last_written_height = 1;
+  auth_data.required_weight = 1;
+  server.set_address_auth_data(MempoolTestInfra::kAccountAddresses[0],
+                               auth_data);
+
+  for (size_t i = 0; i < txs.size(); i++) {
+    const uint32_t key = is_multi_call_failure(i) ? 1 : 0;
+    txs[i].tx.auth_claim = make_sign_claim(key);
+    txs[i].signatures.push_back(
+        make_signature(key == 1 ? replaced : kept, txs[i].tx,
+                       /*public_key_id=*/key, MempoolTestInfra::kNetworkHash));
+  }
+  server.mempool_coord_rpc().schedulercoord_submit_unvetted(
+      t_to_parallel_batch(txs)())();
+  ASSERT_EQ(server.mempool_coord_rpc().scheduler()->size(), kMultiCallTxs);
+
+  // A new key at index 1 invalidates every signature by the old one.
+  create_key_pair(auth_data, /*idx=*/1, /*weight=*/1);
+  auth_data.last_written_height = 2;
+  server.set_address_auth_data(MempoolTestInfra::kAccountAddresses[0],
+                               auth_data);
+  server.register_auth_data_updates(
+      2, KeyChangeBatch{{.address = MempoolTestInfra::kAccountAddresses[0],
+                         .auth_data = x23::Ptr<AddressAuthData>(auth_data)}})();
+
+  EXPECT_EQ(server.mempool_coord_rpc().scheduler()->size(),
+            kMultiCallTxs - kMultiCallFailures.size());
+  for (size_t i = 0; i < kMultiCallTxs; i++) {
+    EXPECT_EQ(server.mempool_coord_rpc().scheduler()->is_pending(
+                  txs[i], sha256(txs[i].tx)),
+              !is_multi_call_failure(i))
+        << "tx " << i;
+  }
+  EXPECT_TRUE(cache_matches_runqueue(*server.mempool_coord_rpc().scheduler(),
+                                     /*nominated=*/0));
+}
+
 TEST(Mempool, FailedAuthenticationDoesNotInvalidateBlocks)
 {
   fib_client_t fib_client(MempoolTestInfra::kAccountAddresses[0]);
