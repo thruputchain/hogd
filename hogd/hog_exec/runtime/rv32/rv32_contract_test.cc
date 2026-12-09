@@ -641,7 +641,7 @@ TEST_F(Rv32ProductionMappingTest,
   auto addr = make_contract_address(0);
   write_deployment(addr, contract);
 
-  auto result = invoke_deployed(addr, 10'000);
+  auto result = invoke_deployed(addr, kContractLoadGas + 10'000);
   ASSERT_FALSE(result.is_root_success());
   EXPECT_EQ(result.result_.error().code(), InvokeErrorCode::Unrecoverable);
 }
@@ -663,7 +663,7 @@ TEST_F(Rv32ProductionMappingTest, UntranslatableDeployedBlobFailsUnrecoverable)
   ASSERT_FALSE(deployed.has_value());
   EXPECT_EQ(deployed.error().code(), SystemErrorCode::Unrecoverable);
 
-  auto result = invoke_deployed(addr, 10'000);
+  auto result = invoke_deployed(addr, kContractLoadGas + 10'000);
   ASSERT_FALSE(result.is_root_success());
   EXPECT_EQ(result.result_.error().code(), InvokeErrorCode::Unrecoverable);
 }

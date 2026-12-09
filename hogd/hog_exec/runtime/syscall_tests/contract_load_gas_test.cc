@@ -106,11 +106,12 @@ protected:
                                     with_noop(std::move(b_methods))));
     NativeContext native(std::move(contracts));
     // RV32 too, for the contract DeployContract deploys.
+    auto rv32_context = std::make_unique<Rv32Context>();
     MultiplexedContext context(
         std::unordered_map<ContractType,
                            std::pair<RuntimeContext const *, bool>>{
             {ContractType::kNative, {&native, false}},
-            {ContractType::kRv32, {new Rv32Context(), true}},
+            {ContractType::kRv32, {rv32_context.release(), true}},
         });
     Transaction tx{.invocation =
                        Invocation{.invoked_address = kCaller,
@@ -166,21 +167,39 @@ protected:
     co_return charge(status, before, ctx);
   }
 
+  x23::Async<HostFnStatus<SyscallErrorCode>>
+  deploy_status(NativeSyscallContext &ctx, uint8_t nonce) const
+  {
+    ContractAddress out{};
+    co_return co_await ctx.syscall<SyscallNo::kDeployContract>(
+        SHA256Hash{nonce}, rv32_hash_, out);
+  }
+
   x23::Async<Charge> deploy(NativeSyscallContext &ctx, uint8_t nonce) const
   {
     const GasAmount before = ctx.total_gas_consumed();
-    ContractAddress out{};
-    auto status =
-        co_await ctx.syscall<SyscallNo::kDeployContract>(SHA256Hash{nonce},
-                                                         rv32_hash_, out);
+    auto status = co_await deploy_status(ctx, nonce);
     co_return charge(status, before, ctx);
   }
 
-  ContractAddress deployed_address(uint8_t nonce) const
+  ContractAddress
+  deployed_address(uint8_t nonce,
+                   ContractAddress const &deployer = kCaller) const
   {
-    return SystemCallHandler::static_get_deploy_address(kCaller,
+    return SystemCallHandler::static_get_deploy_address(deployer,
                                                         SHA256Hash{nonce},
                                                         rv32_hash_);
+  }
+
+  // Checks that a syscall ran out of gas, and fails the frame for it.
+  static InvokeStatus<void>
+  out_of_gas(HostFnStatus<SyscallErrorCode> const &status)
+  {
+    EXPECT_FALSE(status.has_value());
+    if (!status.has_value()) {
+      EXPECT_EQ(status.error().code(), HostFnErrorCode::OutOfGas);
+    }
+    return InvokeError{InvokeErrorCode::OutOfGas};
   }
 
   std::shared_ptr<const Contract> code_a_ = make_native_contract(kNativeA);
@@ -318,13 +337,9 @@ TEST_F(ContractLoadGasTest, CallerThatCannotPayForTheLoadsRunsOutOfGas)
   });
   Methods a;
   a.emplace(0, [](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
-    auto status = co_await invoke_status(ctx, kB, 2,
-                                         std::numeric_limits<GasAmount>::max());
-    EXPECT_FALSE(status.has_value());
-    if (!status.has_value()) {
-      EXPECT_EQ(status.error().code(), HostFnErrorCode::OutOfGas);
-    }
-    co_return InvokeError{InvokeErrorCode::OutOfGas};
+    co_return out_of_gas(
+        co_await invoke_status(ctx, kB, 2,
+                               std::numeric_limits<GasAmount>::max()));
   });
   // The root pays for its own two loads, then has one load and a crossing
   // left: one load short of what the Invoke needs.
@@ -348,6 +363,74 @@ TEST_F(ContractLoadGasTest, DeployContractPaysForCodeAndAddress)
         const ContractAddress deployed = deployed_address(1);
         EXPECT_EQ(co_await get_contract_hash(ctx, &deployed),
                   Charge(kOk, kBase));
+        co_return InvokeStatus<void>{};
+      });
+  EXPECT_TRUE(run(std::move(a)).is_root_success());
+}
+
+// A frame that cannot pay for a load runs out of gas without making it, so the
+// load is still there for the next to pay for. Each test runs the underfunded
+// frame as method 2 of code A at kOtherA, whose code the root loaded.
+
+TEST_F(ContractLoadGasTest, UnderfundedGetContractHashLoadsNothing)
+{
+  Methods a;
+  a.emplace(2, [](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
+    SHA256Hash out{};
+    co_return out_of_gas(
+        co_await ctx.syscall<SyscallNo::kGetContractHash>(&kB, out));
+  });
+  a.emplace(0, [](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
+    // Room for the crossing, not the load.
+    constexpr GasAmount kChildLimit = kBase + kLoad;
+    EXPECT_EQ(co_await invoke(ctx, kOtherA, 2, kChildLimit),
+              Charge(kOk, kBase + kLoad + kChildLimit));
+    EXPECT_EQ(co_await get_contract_hash(ctx, &kB), Charge(kOk, kBase + kLoad));
+    co_return InvokeStatus<void>{};
+  });
+  EXPECT_TRUE(run(std::move(a)).is_root_success());
+}
+
+// An Invoke checks each load before it makes it: this child pays for kB's
+// deployment and then cannot pay for code B.
+TEST_F(ContractLoadGasTest, UnderfundedInvokeLoadsWhatItPaysFor)
+{
+  Methods a;
+  a.emplace(2, [](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
+    co_return out_of_gas(
+        co_await invoke_status(ctx, kB, kNoop,
+                               std::numeric_limits<GasAmount>::max()));
+  });
+  a.emplace(0, [](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
+    constexpr GasAmount kChildLimit = kBase + kLoad + 1;
+    EXPECT_EQ(co_await invoke(ctx, kOtherA, 2, kChildLimit),
+              Charge(kOk, kBase + kLoad + kChildLimit));
+    EXPECT_EQ(co_await invoke(ctx, kB), Charge(kOk, kBase + kLoad));
+    co_return InvokeStatus<void>{};
+  });
+  EXPECT_TRUE(run(std::move(a)).is_root_success());
+}
+
+// Likewise DeployContract: this child pays for the code and then cannot pay to
+// check the address.
+TEST_F(ContractLoadGasTest, UnderfundedDeployContractLoadsWhatItPaysFor)
+{
+  Methods a;
+  a.emplace(2,
+            [this](
+                NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
+              co_return out_of_gas(co_await deploy_status(ctx, 1));
+            });
+  a.emplace(
+      0, [this](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
+        constexpr GasAmount kChildLimit = kBase + kLoad + 1;
+        EXPECT_EQ(co_await invoke(ctx, kOtherA, 2, kChildLimit),
+                  Charge(kOk, kBase + kLoad + kChildLimit));
+        const ContractAddress unchecked = deployed_address(1, kOtherA);
+        EXPECT_EQ(co_await get_contract_hash(ctx, &unchecked),
+                  Charge(SyscallErrorCode::kSyscallErrorCodeStorageKeyNotExist,
+                         kBase + kLoad));
+        EXPECT_EQ(co_await deploy(ctx, 1), Charge(kOk, kBase + kLoad));
         co_return InvokeStatus<void>{};
       });
   EXPECT_TRUE(run(std::move(a)).is_root_success());

@@ -30,6 +30,7 @@
 #include "hogd/hog_exec/runtime/gas_cost_table.h"
 #include "hogd/hog_exec/runtime/item/database_proxy.h"
 #include "hogd/hog_exec/runtime/item/storage_snapshot_cache.h"
+#include "hogd/hog_exec/runtime/native_contract_test_framework.h"
 #include "hogd/hog_exec/runtime/native_runtime.h"
 #include "hogd/hog_exec/runtime/native_syscall_context.h"
 #include "hogd/hog_exec/runtime/runtime.h"
@@ -257,7 +258,8 @@ static_assert(
 // body runs: the consumers here take a 4-byte u32, the callers no arguments.
 constexpr GasAmount kDecodeU32Gas = NativeContractBuilder::decode_gas(4);
 constexpr GasAmount kDecodeNoArgsGas = NativeContractBuilder::decode_gas(0);
-constexpr GasAmount kContractLoadGas = 2 * kDBRPCCost;
+constexpr GasAmount kContractLoadGas =
+    NativeContractTestFramework::kContractLoadGas;
 
 TEST_F(NativeContractTest, GasCostsAccumulate)
 {

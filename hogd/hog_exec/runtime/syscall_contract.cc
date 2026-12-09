@@ -2,6 +2,7 @@
 
 #include <utility>
 
+#include "ffi_enums.hh"
 #include "hogd/hog_exec/common/status.h"
 #include "hogd/hog_exec/runtime/syscall_handler.h"
 #include "hogd/hog_exec/runtime/syscall_types.h"
@@ -40,17 +41,22 @@ syscall_GetDeployAddress_inner(
 
 MaybeAsyncSyscallInnerResult
 syscall_DeployContract_inner(SystemCallHandler &syscall_handler,
+                             WrappedGasAmount remaining_gas,
                              const SHA256Hash &input_nonce,
                              const SHA256Hash &input_contract_hash,
                              ContractAddress &output_deployed_address)
 {
-  GasAmount load_gas = 0;
-  auto status =
+  auto [status, load_gas] =
       co_await syscall_handler.deploy_contract(input_nonce, input_contract_hash,
-                                               load_gas);
+                                               remaining_gas.get());
   if (!status) {
     co_return SyscallInnerResult{status.error().to_host_fn_error(),
                                  WrappedGasAmount{0}};
+  }
+  if (load_gas >= remaining_gas.get()) {
+    // A load it could not pay for was not made.
+    co_return SyscallInnerResult{HostFnError{HostFnErrorCode::OutOfGas},
+                                 remaining_gas};
   }
   auto &deploy_status = *status;
   if (!deploy_status) {
@@ -72,16 +78,21 @@ syscall_DeployContract_inner(SystemCallHandler &syscall_handler,
 
 MaybeAsyncSyscallInnerResult
 syscall_GetContractHash_inner(SystemCallHandler &syscall_handler,
+                              WrappedGasAmount remaining_gas,
                               const ContractAddress *optional_input_address,
                               SHA256Hash &output_contract_hash)
 {
-  GasAmount load_gas = 0;
-  auto status =
+  auto [status, load_gas] =
       co_await syscall_handler.get_contract_hash(optional_input_address,
-                                                 load_gas);
+                                                 remaining_gas.get());
   if (!status) {
     co_return SyscallInnerResult{status.error().to_host_fn_error(),
                                  WrappedGasAmount{0}};
+  }
+  if (load_gas >= remaining_gas.get()) {
+    // A load it could not pay for was not made.
+    co_return SyscallInnerResult{HostFnError{HostFnErrorCode::OutOfGas},
+                                 remaining_gas};
   }
   auto &hash_status = *status;
   if (!hash_status) {
