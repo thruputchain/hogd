@@ -224,19 +224,6 @@ gas_schedule_shape_is_valid()
 
 static_assert(gas_schedule_shape_is_valid());
 
-constexpr std::array<uint64_t, kOpCount>
-make_instruction_gas_costs()
-{
-  std::array<uint64_t, kOpCount> costs = {};
-  for (const auto &entry : kInstructionGasSchedule) {
-    costs[static_cast<size_t>(entry.op)] = entry.cost;
-  }
-  return costs;
-}
-
-constexpr std::array<uint64_t, kOpCount> kInstructionGasCosts =
-    make_instruction_gas_costs();
-
 constexpr uint64_t
 max_instruction_gas()
 {
@@ -256,7 +243,8 @@ constexpr uint64_t kMaxInstructionGas = max_instruction_gas();
 constexpr uint64_t
 gas_cost_for_op(Op op)
 {
-  return kInstructionGasCosts[static_cast<size_t>(op)];
+  // gas_schedule_shape_is_valid() pins each entry's index to its op.
+  return kInstructionGasSchedule[static_cast<size_t>(op)].cost;
 }
 
 struct DecodedInstruction {

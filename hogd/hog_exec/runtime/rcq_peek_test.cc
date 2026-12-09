@@ -12,12 +12,12 @@
 #include "hogd/base/network_config_params.h"
 #include "hogd/base/types.h"
 #include "hogd/hog_exec/common/status.h"
+#include "hogd/hog_exec/components/contract_trait.h"
+#include "hogd/hog_exec/components/serialize_calldata.h"
 #include "hogd/hog_exec/precompiles/native_contract_builder.h"
-#include "hogd/hog_exec/runtime/contract_trait.h"
 #include "hogd/hog_exec/runtime/native_contract_test_framework.h"
 #include "hogd/hog_exec/runtime/native_runtime.h"
 #include "hogd/hog_exec/runtime/native_syscall_context.h"
-#include "hogd/hog_exec/runtime/serialize_calldata.h"
 #include "retrocausal_queue.hh"
 #include "rpc_types.hh"
 #include "storage_item.hh"
@@ -34,11 +34,6 @@ namespace hogd {
 class SyscallRcqPeekTest : public ::testing::Test,
                            public NativeContractTestFramework {
 public:
-  SyscallRcqPeekTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
   static constexpr StorageKeyContractData kStorageKey =
       NativeContractTestFramework::make_storage_key("rcq_peek");
 

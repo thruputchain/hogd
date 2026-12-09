@@ -33,9 +33,10 @@
 #include "hogd/hog_event/utilities.h"
 #include "hogd/hog_exec/common/status.h"
 #include "hogd/hog_exec/components/auth_subtoken.h"
+#include "hogd/hog_exec/components/contract_trait.h"
 #include "hogd/hog_exec/components/execution_mode.h"
 #include "hogd/hog_exec/components/new_contract_set.h"
-#include "hogd/hog_exec/runtime/contract_trait.h"
+#include "hogd/hog_exec/components/validated_auth_tokens.h"
 #include "hogd/hog_exec/runtime/event_server_proxy.h"
 #include "hogd/hog_exec/runtime/invocation_frame.h"
 #include "hogd/hog_exec/runtime/item/database_proxy.h"
@@ -48,7 +49,6 @@
 #include "hogd/hog_exec/runtime/prepared_contract.h"
 #include "hogd/hog_exec/runtime/runtime.h"
 #include "hogd/hog_exec/runtime/rv32/stack_usage.h"
-#include "hogd/hog_exec/runtime/validated_auth_tokens.h"
 #include "invoke_flag.hh"
 #include "precompiles.hh"
 #include "retrocausal_queue.hh"
@@ -649,7 +649,7 @@ SystemCallHandler::try_commit_transaction()
   }
 
   // Root commit: push the accumulated delta batch in one HogDb subtransaction.
-  // The child TryInvoke depth cap reserves one slot for this push.
+  // HogDb leaves the last savepoint for this push.
   //
   // Validation mode pushes no per-frame subtransactions, so the root frame's
   // try_invoke_frame_count_ must still be 0 here. This is load-bearing: if a
@@ -670,7 +670,8 @@ SystemCallHandler::try_commit_transaction()
   // nonce makes try_acquire_frame_locks fail, rejecting the tx as a replay.
   add_replay_nonce_delta();
 
-  auto r = co_await last_frame.try_acquire_frame_locks(db_proxy_, observations);
+  auto r = co_await last_frame.try_acquire_frame_locks(db_proxy_, observations,
+                                                       /*root_commit=*/true);
   if (!r.has_value()) {
     co_return co_await abort_after_commit_failure(to_exec_result(
                                                       r.error().code()),
@@ -784,7 +785,7 @@ SystemCallHandler::commit_body_discarded(ExecResult success_result)
   // the transaction is not included.
   add_replay_nonce_delta();
 
-  auto push_res = co_await db_proxy_.try_push_current_subtransaction();
+  auto push_res = co_await db_proxy_.try_push_root_subtransaction();
   if (!push_res.has_value()) {
     // A system error (e.g. a stale block) leaves the HogDb InvokeTX open; abort
     // it before returning, mirroring the root-success lock-push failure path.
@@ -1502,6 +1503,39 @@ SystemCallHandler::resolve_runtime(ContractAddress const &addr)
       DeployedContract{*local_hash}, this);
 }
 
+x23::Async<SystemStatus<SyscallStatus<SHA256Hash>>>
+SystemCallHandler::get_contract_hash(ContractAddress const *addr)
+{
+  assert(!invocation_frame_stack_.empty());
+  const ContractAddress lookup_addr = addr ? *addr : get_current_address();
+
+  // resolve_runtime()'s lookups. Inserting into the block-scoped deployment
+  // cache can throw; treat that as Unrecoverable (#3363).
+  SystemStatus<const DeployedContractHash *> deployed_expect =
+      SystemError{SystemErrorCode::Unrecoverable};
+  try {
+    deployed_expect =
+        co_await snapshot_cache_.try_get_deployed_contract_hash(lookup_addr);
+  } catch (std::exception const &e) {
+    report_dropped_log(e.what());
+  } catch (...) {
+    report_dropped_log("unknown exception");
+  }
+  if (!deployed_expect) {
+    co_return deployed_expect.error();
+  }
+  if (const DeployedContractHash *deployed = *deployed_expect) {
+    co_return deployed->hash;
+  }
+  if (auto local = invocation_frame_stack_.lookup_locally_deployed_contract(
+          lookup_addr)) {
+    co_return local->hash;
+  }
+
+  // No Metadata key, so an invoke() of the address would fail too.
+  co_return SyscallError{SyscallErrorCode::kSyscallErrorCodeStorageKeyNotExist};
+}
+
 Calldata const &
 SystemCallHandler::get_calldata() const
 {
@@ -1678,7 +1712,7 @@ SystemCallHandler::deploy_contract(SHA256Hash const &nonce,
       static_get_deploy_address(get_current_address(), nonce, contract_hash);
 
   auto deploy_check_status =
-      co_await snapshot_cache_.try_get_deployed_contract(deploy_addr);
+      co_await snapshot_cache_.try_get_deployed_contract_hash(deploy_addr);
   if (!deploy_check_status) {
     co_return deploy_check_status.error();
   }
@@ -1759,21 +1793,20 @@ SystemCallHandler::get_bytestring(StorageKeyContractData const &storage_key)
                  0};
 }
 
-x23::Async<SystemStatus<SyscallStatus<void>>>
+SystemStatus<SyscallStatus<void>>
 SystemCallHandler::set_bytestring(StorageKeyContractData const &storage_key,
                                   std::span<const std::byte> input_bytestring)
 {
   CHECK(!is_read_only());
 
   if (input_bytestring.size() > config_params().max_bytestring_len) {
-    co_return SyscallError{
-        SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput};
+    return SyscallError{SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput};
   }
 
   auto *item_view = invocation_frame_stack_.get_item_view(storage_key);
   assert(item_view);
 
-  co_return item_view->set(BytestringItem(
+  return item_view->set(BytestringItem(
       {reinterpret_cast<const uint8_t *>(input_bytestring.data()),
        input_bytestring.size()}));
 }
@@ -1888,7 +1921,7 @@ SystemCallHandler::get_nnint(StorageKeyContractData const &storage_key,
                  0};
 }
 
-x23::Async<SystemStatus<SyscallStatus<void>>>
+SystemStatus<SyscallStatus<void>>
 SystemCallHandler::set_nnint(StorageKeyContractData const &storage_key,
                              std::optional<int128_t> set_value,
                              const int128_t &add_value)
@@ -1902,7 +1935,7 @@ SystemCallHandler::set_nnint(StorageKeyContractData const &storage_key,
   // is defined as equivalent to outputting set_add with set equal to
   // whatever the current database snapshot value is.  As such, it is correct to
   // overwrite the set value here with nullopt, in such a case.
-  co_return item_view->set(
+  return item_view->set(
       NNIntItem{.base_value_ =
                     set_value.has_value()
                         ? std::optional<int128_xdr>(to_xdr(*set_value))
@@ -1910,14 +1943,14 @@ SystemCallHandler::set_nnint(StorageKeyContractData const &storage_key,
                 .add_value_ = to_xdr(add_value)});
 }
 
-x23::Async<SystemStatus<SyscallStatus<void>>>
+SystemStatus<SyscallStatus<void>>
 SystemCallHandler::delete_object(StorageKeyContractData const &storage_key)
 {
   CHECK(!is_read_only());
 
   auto *item_view = invocation_frame_stack_.get_item_view(storage_key);
   assert(item_view);
-  co_return item_view->set(DeletedItem{});
+  return item_view->set(DeletedItem{});
 }
 
 SyscallStatus<void>
@@ -2358,14 +2391,13 @@ SystemCallHandler::get_native_token_balance(
   co_return Read{balance, load_gas};
 }
 
-x23::Async<SystemStatus<SyscallStatus<void>>>
+SystemStatus<SyscallStatus<void>>
 SystemCallHandler::modify_native_token_balance(
     ContractAddress const &contract_address, int128_t transfer_amount)
 {
   assert(!invocation_frame_stack_.empty());
   if (is_read_only()) {
-    co_return SyscallError{
-        SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput};
+    return SyscallError{SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput};
   }
 
   AddressAndKey addrkey{.address = contract_address,
@@ -2378,17 +2410,17 @@ SystemCallHandler::modify_native_token_balance(
   if (auto const *balance_item = item_view->get<NativeTokenBalanceItem>()) {
     auto current_add = from_xdr(balance_item->add_value_);
     if (integer_add_overflow(current_add, transfer_amount)) {
-      co_return SyscallError{
+      return SyscallError{
           SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput};
     }
     auto new_add = current_add + transfer_amount;
-    co_return item_view->set(NativeTokenBalanceItem(
+    return item_view->set(NativeTokenBalanceItem(
         NNIntItem{.base_value_ = balance_item->base_value_,
                   .add_value_ = to_xdr(new_add)}));
   }
 
   assert(item_view->get<UnmodifiedItem>());
-  co_return item_view->set(
+  return item_view->set(
       NativeTokenBalanceItem(NNIntItem{.base_value_ = std::nullopt,
                                        .add_value_ = to_xdr(transfer_amount)}));
 }
@@ -2431,30 +2463,29 @@ modify_auth_data(InvocationFrameStack &invocation_frame_stack,
 }
 } // namespace
 
-x23::Async<SystemStatus<SyscallStatus<void>>>
+SystemStatus<SyscallStatus<void>>
 SystemCallHandler::change_public_key_registration(uint32_t key_index,
                                                   PublicKeyConfigOpt new_key)
 {
   if (key_index >= kMaxSigners) {
-    co_return SyscallError{
-        SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput};
+    return SyscallError{SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput};
   }
 
   assert(!invocation_frame_stack_.empty());
-  co_return modify_auth_data(invocation_frame_stack_, get_current_address(),
-                             [&](AddressAuthDataItem &item) {
-                               item.change_public_key(key_index,
-                                                      std::move(new_key));
-                             });
+  return modify_auth_data(invocation_frame_stack_, get_current_address(),
+                          [&](AddressAuthDataItem &item) {
+                            item.change_public_key(key_index,
+                                                   std::move(new_key));
+                          });
 }
 
-x23::Async<SystemStatus<SyscallStatus<void>>>
+SystemStatus<SyscallStatus<void>>
 SystemCallHandler::set_address_required_weight(Weight required_weight)
 {
-  co_return modify_auth_data(invocation_frame_stack_, get_current_address(),
-                             [&](AddressAuthDataItem &item) {
-                               item.set_required_weight(required_weight);
-                             });
+  return modify_auth_data(invocation_frame_stack_, get_current_address(),
+                          [&](AddressAuthDataItem &item) {
+                            item.set_required_weight(required_weight);
+                          });
 }
 
 const AuthClaim &

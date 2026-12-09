@@ -29,10 +29,10 @@
 #include "hogd/hog_event/utilities.h"
 #include "hogd/hog_exec/common/status.h"
 #include "hogd/hog_exec/components/contract_result.h"
+#include "hogd/hog_exec/components/contract_trait.h"
 #include "hogd/hog_exec/components/library_exception.hh"
 #include "hogd/hog_exec/precompiles/precompile_default_wallet.h"
 #include "hogd/hog_exec/precompiles/precompile_native_token.h"
-#include "hogd/hog_exec/runtime/contract_trait.h"
 #include "hogd/hog_exec/runtime/contract_trait_client.h"
 #include "hogd/hog_exec/runtime/multiplexed_context.h"
 #include "hogd/hog_exec/runtime/native_contract_test_framework.h"
@@ -69,12 +69,6 @@ using wallet_calls_t = x23::Vec<WalletCall, 4294967295>;
 // NOLINTNEXTLINE(misc-use-internal-linkage)
 class DefaultWalletFallbackTest : public ::testing::Test,
                                   public NativeContractTestFramework {
-public:
-  DefaultWalletFallbackTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
 protected:
   // Production native contract id — the key genesis writes and the key
   // resolve_runtime's root fallback resolves against in NativeContext.
@@ -194,9 +188,12 @@ protected:
                  std::optional<AuthClaim> claim_override = std::nullopt)
   {
     ContractTraitClient<default_wallet::DefaultWallet> client(wallet_);
-    return run_wallet_root_tx(
-        client.make_invocation<u8"execute">(kDefaultMaxTxGas, calls),
-        claim_override ? *claim_override : make_pubkey_claim(preimage_));
+    return run_wallet_root_tx(client.make_invocation<u8"execute">(
+                                  kDefaultMaxTxGas,
+                                  x23::Vec<x23::Vec<uint8_t, 4294967295>, 16>{},
+                                  calls),
+                              claim_override ? *claim_override
+                                             : make_pubkey_claim(preimage_));
   }
 
   CapturedRecord run_deploy_tx(
@@ -705,9 +702,12 @@ protected:
                  std::optional<AuthClaim> claim_override = std::nullopt)
   {
     ContractTraitClient<default_wallet::DefaultWallet> client(wallet_);
-    return run_wallet_root_tx(
-        client.make_invocation<u8"execute">(kDefaultMaxTxGas, calls),
-        claim_override ? *claim_override : make_pubkey_claim(preimage_));
+    return run_wallet_root_tx(client.make_invocation<u8"execute">(
+                                  kDefaultMaxTxGas,
+                                  x23::Vec<x23::Vec<uint8_t, 4294967295>, 16>{},
+                                  calls),
+                              claim_override ? *claim_override
+                                             : make_pubkey_claim(preimage_));
   }
 };
 

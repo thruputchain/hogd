@@ -14,8 +14,8 @@
 #include "hogd/base/types.h"
 #include "hogd/base/xdr_util.h"
 #include "hogd/hog_exec/common/status.h"
+#include "hogd/hog_exec/components/contract_trait.h"
 #include "hogd/hog_exec/precompiles/native_contract_builder.h"
-#include "hogd/hog_exec/runtime/contract_trait.h"
 #include "hogd/hog_exec/runtime/native_contract_test_framework.h"
 #include "hogd/hog_exec/runtime/native_runtime.h"
 #include "hogd/hog_exec/runtime/native_syscall_context.h"
@@ -23,7 +23,6 @@
 #include "hogd/hog_exec/runtime/syscall_handler.h"
 #include "hogd/storage_cost/storage_cost_model.h"
 #include "retrocausal_queue.hh"
-#include "rpc_types.hh"
 #include "storage_item.hh"
 #include "syscall.hh"
 #include "syscall_error.hh"
@@ -39,11 +38,6 @@ namespace hogd {
 // NOLINTNEXTLINE(misc-use-internal-linkage)
 class RCQTest : public ::testing::Test, public NativeContractTestFramework {
 protected:
-  RCQTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
   std::vector<uint8_t> last_consumed_values_;
 
   std::unique_ptr<RuntimeContext> make_context()

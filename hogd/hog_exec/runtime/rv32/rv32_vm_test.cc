@@ -1516,7 +1516,7 @@ TEST(Rv32GasTest, version_pins_full_cost_table)
           // Literals, not the constants the schedule is built from: this is
           // the independent statement of each price, so a changed constant
           // fails here until it is restated.
-          {u8"SyscallBase", 50},
+          {u8"SyscallBase", 60},
           {u8"SHA256HashBlock", 22},
           {u8"SHA256Stream", 26},
           {u8"VerifySignatureBase", 17'750},
@@ -1535,6 +1535,10 @@ TEST(Rv32GasTest, version_pins_full_cost_table)
           {u8"Ristretto255MsmTermBytes", 64},
           {u8"Ristretto255MsmMaxTerms", 256},
           {u8"GuestBufferCopyBlock", 7},
+          {u8"U256Sqrt", 60},
+          {u8"U256MulDivRem", 110},
+          {u8"U128MulDivRem", 70},
+          {u8"ChangePublicKeyRegistrationMlDsa65", 90},
       }};
 
   EXPECT_EQ(kOpCount, 49U);
@@ -1547,7 +1551,7 @@ TEST(Rv32GasTest, version_pins_full_cost_table)
                      kInstructionGasSchedule[i].name),
                  reinterpret_cast<const char *>(expected[i].name));
     EXPECT_EQ(kInstructionGasSchedule[i].cost, expected[i].cost);
-    EXPECT_EQ(kInstructionGasCosts[i], expected[i].cost);
+    EXPECT_EQ(gas_cost_for_op(expected[i].op), expected[i].cost);
   }
   ASSERT_EQ(hogd::kSyscallGasCostSchedule.size(), expected_syscalls.size());
   for (size_t i = 0; i < expected_syscalls.size(); ++i) {

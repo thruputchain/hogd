@@ -19,8 +19,8 @@
 #include "hogd/hog_exec/common/limits.h"
 #include "hogd/hog_exec/common/status.h"
 #include "hogd/hog_exec/components/borrowed_contract_batch.h"
+#include "hogd/hog_exec/components/contract_trait.h"
 #include "hogd/hog_exec/precompiles/native_contract_builder.h"
-#include "hogd/hog_exec/runtime/contract_trait.h"
 #include "hogd/hog_exec/runtime/event_server_proxy.h"
 #include "hogd/hog_exec/runtime/item/storage_snapshot_cache.h"
 #include "hogd/hog_exec/runtime/native_contract_test_framework.h"
@@ -45,11 +45,6 @@ namespace hogd {
 class DirectStalenessTest : public ::testing::Test,
                             public NativeContractTestFramework {
 public:
-  DirectStalenessTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
   struct SiblingBlocks {
     BlockID block_a;
     BlockID block_b;

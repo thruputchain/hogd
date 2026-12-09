@@ -19,9 +19,9 @@
 #include "hogd/genesis/genesis_constants.h"
 #include "hogd/hog_event/utilities.h"
 #include "hogd/hog_exec/common/status.h"
+#include "hogd/hog_exec/components/contract_trait.h"
 #include "hogd/hog_exec/precompiles/native_contract_builder.h"
 #include "hogd/hog_exec/precompiles/precompile_native_token.h"
-#include "hogd/hog_exec/runtime/contract_trait.h"
 #include "hogd/hog_exec/runtime/contract_trait_client.h"
 #include "hogd/hog_exec/runtime/gas_cost_table.h"
 #include "hogd/hog_exec/runtime/native_contract_test_framework.h"
@@ -31,7 +31,6 @@
 #include "invoke_args.hh"
 #include "invoke_flag.hh"
 #include "precompiles.hh"
-#include "rpc_types.hh"
 #include "standard_asset_events.hh"
 #include "syscall.hh"
 #include "syscall_error.hh"
@@ -45,12 +44,6 @@ namespace hogd {
 // NOLINTNEXTLINE(misc-use-internal-linkage)
 class BalanceCostTrackingTest : public ::testing::Test,
                                 public NativeContractTestFramework {
-public:
-  BalanceCostTrackingTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
 protected:
   void SetUp() override
   {
@@ -498,15 +491,15 @@ TEST_F(BalanceCostTrackingTest, NegativeBalanceReadbackReturnsDeterministic)
         // The public transfer path is strict now; stage the deferred negative
         // delta directly at the handler layer (the surface #1503 guards) to
         // keep the read-side fault and commit-time rejection covered.
-        auto r_debit = co_await ctx.handler().modify_native_token_balance(
+        auto r_debit = ctx.handler().modify_native_token_balance(
             ctx.handler().get_current_address(), -kTransferAmount);
         if (!r_debit.has_value() || !r_debit.value().has_value()) {
           ADD_FAILURE() << "staging the direct overspend debit failed";
           co_return InvokeError{InvokeErrorCode::Deterministic};
         }
         auto r_credit =
-            co_await ctx.handler().modify_native_token_balance(kReceiverAddr,
-                                                               kTransferAmount);
+            ctx.handler().modify_native_token_balance(kReceiverAddr,
+                                                      kTransferAmount);
         if (!r_credit.has_value() || !r_credit.value().has_value()) {
           ADD_FAILURE() << "staging the direct overspend credit failed";
           co_return InvokeError{InvokeErrorCode::Deterministic};
@@ -602,15 +595,15 @@ TEST_F(BalanceCostTrackingTest,
         // The public transfer path is strict now; stage the deferred negative
         // delta directly at the handler layer (the surface #1503 guards) to
         // keep the read-side fault and commit-time rejection covered.
-        auto r_debit = co_await ctx.handler().modify_native_token_balance(
+        auto r_debit = ctx.handler().modify_native_token_balance(
             ctx.handler().get_current_address(), -kTransferAmount);
         if (!r_debit.has_value() || !r_debit.value().has_value()) {
           ADD_FAILURE() << "staging the direct overspend debit failed";
           co_return InvokeError{InvokeErrorCode::Deterministic};
         }
         auto r_credit =
-            co_await ctx.handler().modify_native_token_balance(kReceiverAddr,
-                                                               kTransferAmount);
+            ctx.handler().modify_native_token_balance(kReceiverAddr,
+                                                      kTransferAmount);
         if (!r_credit.has_value() || !r_credit.value().has_value()) {
           ADD_FAILURE() << "staging the direct overspend credit failed";
           co_return InvokeError{InvokeErrorCode::Deterministic};

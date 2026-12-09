@@ -32,7 +32,7 @@
 #include "hogd/base/types.h"
 #include "hogd/crypto/domain_separators.h"
 #include "hogd/genesis/genesis_configuration.h"
-#include "hogd/hog_exec/runtime/contract_trait.h"
+#include "hogd/hog_exec/components/contract_trait.h"
 #include "hogd/hog_exec/runtime/contract_trait_client.h"
 #include "hogd/hog_exec/runtime/native_contract_test_framework.h"
 #include "hogd/hog_exec/runtime/syscall_handler.h"
@@ -641,6 +641,58 @@ TEST_F(ViewGatewayGasCapTest, BatchGasIsCappedInAggregate)
             ViewGatewayBatchOutcome::ViewGatewayBatchInvalidRequest);
 }
 
+// Root calldata meets the chain's max_calldata_len, as a nested Invoke does.
+TEST_F(ViewGatewayRefreshTest, ViewCalldataIsCappedAtTheChainsMaxCalldataLen)
+{
+  commit_bytestring("value");
+  framework_.advance_block();
+  ViewGatewayRpc gateway(std::format("localhost:{}",
+                                     framework_.get_db_exec_port()),
+                         "localhost", framework_.get_event_exec_port());
+  x23::Defer cleanup([&] { gateway.shut_down(); });
+
+  auto query_with_calldata_len = [](size_t len) {
+    auto query = make_read_query();
+    query.invocation.calldata.resize(len, 0x42);
+    return query;
+  };
+
+  EXPECT_EQ(gateway
+                .viewgateway_view(
+                    query_with_calldata_len(kDefaultMaxCalldataLen))()
+                .outcome(),
+            ViewGatewayOutcome::ViewGatewayOk);
+
+  ViewGatewayResult refused = gateway.viewgateway_view(
+      query_with_calldata_len(kDefaultMaxCalldataLen + 1))();
+  ASSERT_EQ(refused.outcome(), ViewGatewayOutcome::ViewGatewayInvalidInput);
+  EXPECT_EQ(refused.error_code(),
+            SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput);
+
+  // One oversized call refuses the whole batch. Each call takes half the gas
+  // cap, so only calldata separates the two batches.
+  auto batch_with_calldata_len = [&](size_t len) {
+    auto second = query_with_calldata_len(len);
+    second.invocation.gas_limit = kDefaultMaxTxGas / 2;
+    auto first = make_read_query();
+    first.invocation.gas_limit = kDefaultMaxTxGas / 2;
+    return ViewGatewayBatchQuery{.calls = {first, second},
+                                 .min_height = {},
+                                 .budget_millis = 30'000,
+                                 .max_response_bytes = 1'048'576};
+  };
+  EXPECT_EQ(gateway
+                .viewgateway_view_batch(
+                    batch_with_calldata_len(kDefaultMaxCalldataLen))()
+                .outcome(),
+            ViewGatewayBatchOutcome::ViewGatewayBatchOk);
+  EXPECT_EQ(gateway
+                .viewgateway_view_batch(
+                    batch_with_calldata_len(kDefaultMaxCalldataLen + 1))()
+                .outcome(),
+            ViewGatewayBatchOutcome::ViewGatewayBatchInvalidRequest);
+}
+
 } // namespace
 
 // Interpose on real database reads without adding callbacks to the executor.
@@ -831,8 +883,8 @@ TEST_F(ViewGatewayBatchTest, PreservesClaimsForOrdinaryAndWalletInvocations)
        .entrypoint = inner.entrypoint,
        .gas_limit = 1'000'000,
        .calldata = inner.calldata}};
-  wallet_query.invocation =
-      wallet.make_invocation<u8"execute">(10'000'000, calls);
+  wallet_query.invocation = wallet.make_invocation<u8"execute">(
+      10'000'000, x23::Vec<x23::Vec<uint8_t, 4294967295>, 16>{}, calls);
   EXPECT_EQ(
       gateway.viewgateway_view(wallet_query)().payload().output.status_code(),
       InvocationFrameStatusCode::Return);
@@ -852,7 +904,8 @@ TEST_F(ViewGatewayBatchTest, PreservesClaimsForOrdinaryAndWalletInvocations)
   calls[0].target = address;
   calls[0].entrypoint = default_claim.invocation.entrypoint;
   calls[0].calldata = default_claim.invocation.calldata;
-  nested.invocation = wallet.make_invocation<u8"execute">(10'000'000, calls);
+  nested.invocation = wallet.make_invocation<u8"execute">(
+      10'000'000, x23::Vec<x23::Vec<uint8_t, 4294967295>, 16>{}, calls);
   const auto nested_result = gateway.viewgateway_view(nested)();
   ASSERT_EQ(nested_result.payload().output.status_code(),
             InvocationFrameStatusCode::Abort);

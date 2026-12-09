@@ -23,8 +23,8 @@
 #include "hogd/base/network_config_params.h"
 #include "hogd/base/types.h"
 #include "hogd/hog_exec/common/status.h"
+#include "hogd/hog_exec/components/contract_trait.h"
 #include "hogd/hog_exec/precompiles/context.h"
-#include "hogd/hog_exec/runtime/contract_trait.h"
 #include "hogd/hog_exec/runtime/contract_trait_client.h"
 #include "hogd/hog_exec/runtime/multiplexed_context.h"
 #include "hogd/hog_exec/runtime/native_contract_test_framework.h"
@@ -709,12 +709,11 @@ TEST_F(ViewTest, ViewTryInvokeFailsWhenSuppliedFalse)
             InvocationFrameStatusCode::Return);
 }
 
-// The child TryInvoke depth cap holds in a view exactly as it does in
-// proposal and validation: with every TryInvoke bit defaulting to true, a
-// view still admits only kMaxSavepointDepth - 1 successful children, and the
-// next one fails deterministically. The same looper runs under proposal in
-// TryInvokeTest.TryInvokeHitsSavepointDepthLimit.
-TEST_F(ViewTest, ViewTryInvokeHitsSavepointDepthLimit)
+// The child TryInvoke depth cap bounds what proposal pushes to HogDb, and a
+// view pushes nothing: with every TryInvoke bit defaulting to true, a view
+// admits a child past the cap that proposal would fail. The same looper runs
+// under proposal in TryInvokeTest.TryInvokeHitsSavepointDepthLimit.
+TEST_F(ViewTest, ViewTryInvokeIgnoresSavepointDepthLimit)
 {
   static constexpr uint32_t kChildCap = kMaxSavepointDepth - 1;
   static constexpr ContractAddress kCallerAddr =
@@ -744,10 +743,7 @@ TEST_F(ViewTest, ViewTryInvokeHitsSavepointDepthLimit)
           if (!r.has_value()) {
             co_return InvokeError{InvokeErrorCode::Deterministic};
           }
-          // Every child runs (the depth-cap overflow is converted to a
-          // deterministic failure, so the syscall still returns
-          // kSyscallErrorCodeNone); a child committed only when its
-          // frame_status is Return.
+          // A child committed only when its frame_status is Return.
           if (r.value() == SyscallErrorCode::kSyscallErrorCodeNone &&
               outputs.frame_status == InvocationFrameStatusCode::Return) {
             successes++;
@@ -780,8 +776,8 @@ TEST_F(ViewTest, ViewTryInvokeHitsSavepointDepthLimit)
   ASSERT_EQ(buf.size(), sizeof(uint32_t));
   uint32_t successes = 0;
   std::memcpy(&successes, buf.data(), sizeof(successes));
-  EXPECT_EQ(successes, kChildCap)
-      << "a view must admit exactly kMaxSavepointDepth - 1 child TryInvokes";
+  EXPECT_EQ(successes, kChildCap + 1)
+      << "a view must admit every child TryInvoke its bits allow";
 }
 
 // WAI: view mode defaults missing TryInvoke bits to true, so a caller that

@@ -12,6 +12,7 @@
 #include <optional>
 
 #include "hogd/crypto/mldsa.h"
+#include "types.hh"
 #include "x23/vec.h"
 
 namespace hogd {
@@ -46,6 +47,11 @@ public:
 
   const MlDsa65PublicKey &public_key() const { return public_key_; }
 
+  // secret_key is the encoded secret key (sk in FIPS 204), for code that keeps
+  // keys of any scheme in a SecretKey (types.x). mldsa65_sign_with_rnd signs
+  // with it.
+  const MlDsa65SecretKey &secret_key() const { return secret_key_; }
+
   // sign signs msg with the context string ctx as ML-DSA.Sign (FIPS 204,
   // Algorithm 2) does, hedged with fresh randomness: signing the same message
   // twice gives two different valid signatures. Returns std::nullopt if ctx
@@ -64,7 +70,13 @@ private:
   MlDsa65SigningKey() = default;
 
   MlDsa65PublicKey public_key_{};
-  std::array<uint8_t, kMlDsa65SecretKeyBytes> secret_key_{};
+  MlDsa65SecretKey secret_key_{};
 };
+
+// mldsa65_sign_with_rnd is MlDsa65SigningKey::sign_with_rnd for the key pair
+// whose encoded secret key is secret_key.
+std::optional<MlDsa65Signature>
+mldsa65_sign_with_rnd(const MlDsa65SecretKey &secret_key, x23::BufView msg,
+                      x23::BufView ctx, const MlDsaRnd &rnd);
 
 } // namespace hogd

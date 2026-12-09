@@ -8,9 +8,13 @@ resolver = "2"
 
 [workspace.dependencies]
 # Common dependencies that crates can inherit
-ed25519-zebra = { version = "5.0" }
+# Default features add serde support for keys and signatures, which
+# crypto_lib never serializes.
+ed25519-zebra = { version = "5.0", default-features = false, features = ["std"] }
 lru = "0.14.0"
-bindgen = "0.71"
+# Default features also include `logging` (the log crate), which only matters
+# with a logger installed; test_ffi_bindings' build script installs none.
+bindgen = { version = "0.73", default-features = false, features = ["prettyplease", "runtime"] }
 siphasher = { version = "1.0.1", default-features = false }
 
 # Shared optimization profiles

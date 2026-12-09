@@ -5,6 +5,7 @@
 #include <optional>
 #include <span>
 #include <unistd.h>
+#include <unordered_map>
 #include <utility>
 
 #include "address_auth.hh"
@@ -15,9 +16,11 @@
 #include "hogd/base/chunk_run_assembler.h"
 #include "hogd/base/chunk_run_sender.h"
 #include "hogd/base/chunked_vector.h"
+#include "hogd/base/key_change_chunk_view.h"
 #include "hogd/base/log.h"
 #include "hogd/base/os.h"
 #include "hogd/base/types.h"
+#include "hogd/crypto/crypto.h"
 #include "hogd/hog_auth/auth_data_cache.h"
 #include "hogd/hog_auth/dbauth_client.h"
 #include "hogd/hog_auth/status.h"
@@ -37,10 +40,7 @@ using AuthCacheEntry =
 
 class AuthServer {
 public:
-  // The most key changes one KeyChangeChunk forwarded to the mempool carries.
-  // A KeyChange is 1.1 KB on the wire at most (21 signer slots), so a chunk
-  // stays under 9 MiB, below x23's 16 MiB default record cap.
-  static constexpr size_t kMaxKeyChangesPerChunk = size_t{1} << 13;
+  static constexpr size_t kMaxLookupBatchesInFlight = 4;
 
   // [max_key_changes_per_chunk] is a test seam; production uses the default.
   explicit AuthServer(dbauth_client_t &&dbauth_client, NetworkHash network_hash,
@@ -52,6 +52,10 @@ public:
   {}
 
   NetworkHash const &network_hash() const { return network_hash_; }
+
+  // Fewest transactions in a verify_transactions() chunk; a call that fits in
+  // one chunk is verified on the calling coroutine, without a hop.
+  static constexpr size_t kMinTxsPerVerifyChunk = 256;
 
   // The height supplied here should be the height returned by
   // DB::get_dbtip().height. That height is the count of the number of blocks
@@ -65,6 +69,14 @@ public:
 
   x23::Async<AuthStatus<AuthCacheEntry>>
   lookup_auth_data(BlockHeight height, ContractAddress address);
+
+  // lookup_auth_data()'s answer when it is a cache hit that needs no wait:
+  // [address]'s cached entry if this server has reached [height] and the entry
+  // is valid there, else nullptr. Callers fall back to lookup_auth_data(),
+  // which waits for [height], reads the db, or reports a stale height, so a
+  // batch of cache hits costs no coroutine per account.
+  AuthCacheEntry try_cached_auth_data(BlockHeight height,
+                                      const ContractAddress &address);
 
   // Applies a committed block's key changes to the cache, then forwards them
   // to the mempool as a run of KeyChangeChunk records. Forwards of consecutive
@@ -97,6 +109,29 @@ public:
   }
 
 private:
+  using AuthDataByAccount =
+      std::unordered_map<ContractAddress, AuthCacheEntry, SipHash24Hasher>;
+
+  // Collect the remaining cache misses, retaining preceding cache snapshots.
+  x23::Async<void>
+  gather_missing_auth_data(BlockHeight height,
+                           std::span<const SignedTransaction> txs,
+                           size_t first_missing, AuthDataByAccount &auth_data,
+                           AuthErrorCodeBatch &results);
+
+  x23::Async<BlockHeight> wait_for_height(BlockHeight height);
+
+  // A successful null pointer means the DB must be queried. A non-null entry
+  // (including a cached missing account) or an error is already conclusive.
+  AuthStatus<AuthCacheEntry> check_auth_cache(BlockHeight height,
+                                              BlockHeight current_height,
+                                              const ContractAddress &address);
+
+  // [address]'s cached entry if it is valid at [height], else nullptr. The
+  // caller must have seen this server reach [height].
+  AuthCacheEntry cached_entry_at(BlockHeight height,
+                                 const ContractAddress &address);
+
   // Issues one chunk of [height]'s run to the mempool.
   struct ForwardKeyChangeChunk {
     sched_auth_client_t client;
