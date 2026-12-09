@@ -547,7 +547,7 @@ InvocationFrameStack::merges_for_push(SubtransactionID id) const
 }
 
 void
-InvocationFrameStack::merge_open_frame_savepoints() noexcept
+InvocationFrameStack::merge_open_frame_savepoints()
 {
   assert(!frame_stack_.empty());
   if (frame_stack_.size() >= 2) {
@@ -555,7 +555,7 @@ InvocationFrameStack::merge_open_frame_savepoints() noexcept
         frame_stack_.back());
   }
   for (auto &frame : frame_stack_) {
-    frame.merge_savepoints();
+    frame.keep_oldest_savepoint();
   }
 }
 

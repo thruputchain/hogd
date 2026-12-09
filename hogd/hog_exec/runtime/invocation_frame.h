@@ -140,22 +140,23 @@ public:
 
   // After a push merged [child]'s subtransactions into this frame's (see
   // InvocationFrameStack::merges_for_push): takes them over, leaving this
-  // frame holding at most one. Does not allocate.
-  void absorb_merged_savepoints(InvocationFrame &child) noexcept
+  // frame holding at most one.
+  void absorb_merged_savepoints(InvocationFrame &child)
   {
     if (held_subtransactions_.empty()) {
       held_subtransactions_ = std::move(child.held_subtransactions_);
     }
     child.held_subtransactions_.clear();
     savepoint_count_ += std::exchange(child.savepoint_count_, 0);
-    merge_savepoints();
+    keep_oldest_savepoint();
   }
 
-  // After a push merged this frame's subtransactions into its oldest.
-  void merge_savepoints() noexcept
+  // HogDb merged all but this frame's oldest subtransaction into it; forget
+  // the rest. Reuses the vector's storage, so it does not allocate.
+  void keep_oldest_savepoint()
   {
-    while (held_subtransactions_.size() > 1) {
-      held_subtransactions_.pop_back();
+    if (!held_subtransactions_.empty()) {
+      held_subtransactions_ = {held_subtransactions_.front()};
     }
     savepoint_count_ = std::min(savepoint_count_, 1U);
   }
@@ -556,7 +557,7 @@ private:
 
   // Mirrors those merges in every open frame's holdings, after the active
   // frame's TryInvoke success is settled in any execution mode.
-  void merge_open_frame_savepoints() noexcept;
+  void merge_open_frame_savepoints();
 
   std::vector<InvocationFrame> frame_stack_;
   std::function<void(InvocationFrame &&)> last_frame_action_;
