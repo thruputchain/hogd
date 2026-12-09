@@ -392,7 +392,7 @@ protected:
             calldata = std::move(calldata)](
                NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
       // Optionally mint an auth token and forward its handle: execute takes
-      // no Signer args, so the wallet must reject the unconsumed handle.
+      // no SignedToken args, so the wallet must reject the unconsumed handle.
       uint32_t token_id = 0;
       std::span<uint32_t> forwarded{};
       if (mint_and_forward_token) {
@@ -1666,7 +1666,7 @@ TEST_F(DefaultWalletParityTest, MalformedCalldataDeploy)
 }
 
 // The sdk rejects auth handles left unconsumed by argument decoding
-// (execute takes no Signer args), folding them into the same DecodingArgs
+// (execute takes no SignedToken args), folding them into the same DecodingArgs
 // abort. A driver mints a real token and forwards its handle to each
 // wallet; both backends must reject identically, before the method runs.
 TEST_F(DefaultWalletParityTest, ForwardedAuthHandleRejected)
