@@ -1,11 +1,13 @@
 #include <gtest/gtest.h>
 
 #include <cstddef>
+#include <cstdint>
 #include <limits>
 #include <memory>
 #include <span>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 #include "built_contracts/no_syscall_test.h"
 #include "contract.hh"
@@ -143,6 +145,28 @@ protected:
   SHA256Hash native_hash_ = sha256(*native_);
   SHA256Hash rv32_hash_ = sha256(*rv32_);
 };
+
+// GetContractHash reads the deployment, not the code it names: a deployment
+// whose code no longer translates still has its hash to report.
+TEST_F(GetContractHashTest, DoesNotLoadTheCode)
+{
+  auto bad = std::make_shared<Contract>(ContractType::kRv32);
+  bad->rv32_contract().data.append_range(
+      std::vector<uint8_t>{0xde, 0xad, 0xbe, 0xef});
+  constexpr ContractAddress kBadAddress = make_contract_address(5);
+  write_contract(bad);
+  write_deployment(kBadAddress, bad);
+  const SHA256Hash bad_hash = sha256(*bad);
+
+  Methods methods;
+  methods.emplace(
+      0, [&](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
+        EXPECT_EQ(co_await get_contract_hash(ctx, &kBadAddress),
+                  found(bad_hash));
+        co_return InvokeStatus<void>{};
+      });
+  run(std::move(methods), kCallerAddress, 0);
+}
 
 // The deployment at the address, native or rv32, or StorageKeyNotExist. Without
 // an address, the deployment at the current one.
