@@ -11,6 +11,8 @@ def pack(session, limit):
     pos = 0
     offsets = []
     shared = (session / "tables.ready").exists()
+    if shared and len(inputs) != 16 + 36 * 16 + 32:
+        raise ValueError("expected the seed, 36 input labels and schedule digest")
     source = "tables.ready" if shared else "program.ready"
     gates = 0
     with (session / source).open("rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as program, (session / "bulk.tmp").open("w+b") as out:
@@ -29,12 +31,16 @@ def pack(session, limit):
             if shared:
                 count, size = struct.unpack_from("<II", program, pos)
                 pos += 8
-                if not 0 < count <= 1024 or size % 32 or size > 32*count or pos+size > len(program) or size+4 > limit:
-                    raise ValueError("invalid table group or batch limit too small")
-                if gates+count > 400000 or len(chunk)+size+4 > limit:
+                if not 0 < count <= 1024 or size % 32 or size > 32 * count:
+                    raise ValueError("invalid table group")
+                if pos + size > len(program):
+                    raise ValueError("truncated table group")
+                if size + 4 > limit:
+                    raise ValueError("batch limit too small for one table group")
+                if gates + count > 400_000 or len(chunk) + size + 4 > limit:
                     flush()
                 gates += count
-                chunk.extend(program[pos:pos+size])
+                chunk.extend(program[pos:pos + size])
                 pos += size
                 continue
             n, = struct.unpack_from("<H", program, pos)
@@ -50,7 +56,12 @@ def pack(session, limit):
             out.seek(offset+4)
             out.write(successor)
             successor = hashlib.sha256(successor+out.read(n)).digest()
-    (session / "bulk.open").write_bytes(inputs[:16]+successor+(inputs[-32:]+inputs[16:-32] if shared else inputs[16:]))
+    open_payload = inputs[:16] + successor
+    if shared:
+        open_payload += inputs[-32:] + inputs[16:-32]
+    else:
+        open_payload += inputs[16:]
+    (session / "bulk.open").write_bytes(open_payload)
     (session / "bulk.tmp").replace(session / "bulk.calls")
     print(len(offsets), "bulk evaluation calls", flush=True)
 

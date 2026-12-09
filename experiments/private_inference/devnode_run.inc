@@ -1,6 +1,6 @@
 // Uses the devnode process fixture so the wallet/garbler and the validator
 // have separate address spaces. Every transition is signed, committed and
-// checked against the indexer receipt before the next call is submitted.
+// checked against the indexer receipt before the next transaction is submitted.
 TEST(HogDevnode, PrivateInferenceBulk)
 {
   const char *session = std::getenv("PRIVATE_INFERENCE_SESSION");
@@ -132,7 +132,29 @@ TEST(HogDevnode, PrivateInferenceBulk)
     return send(private_inference::kAddress, entrypoint_from_method_id(op),
                 std::move(bytes), expect_abort);
   };
-  call(1, read_file(dir / "bulk.open"));
+  auto opening = read_file(dir / "bulk.open");
+  if (shared && std::getenv("PRIVATE_INFERENCE_CHECK_INVALID")) {
+    auto wrong_schedule = opening;
+    wrong_schedule.at(48) ^= 1;
+    call(1, wrong_schedule, true);
+    // Commit to deliberately malformed batches so they get past the hash check.
+    auto reject = [&](Calldata frame) {
+      auto digest = sha256(std::span(frame));
+      auto invalid = opening;
+      std::copy(digest.begin(), digest.end(), invalid.begin() + 16);
+      call(1, invalid);
+      call(2, frame, true);
+      EXPECT_EQ(call(5, Calldata{}), Calldata(digest.begin(), digest.end()));
+      call(4, Calldata{});
+    };
+    Calldata frame(36, 0);
+    frame[32] = 1;
+    reject(frame); // terminating the schedule after just one gate
+    frame[0] = 1;
+    frame.resize(36 + 64, 0);
+    reject(frame); // even an AND can consume only 32 bytes
+  }
+  call(1, opening);
   std::ifstream input(dir / "bulk.calls", std::ios::binary);
   if (!input)
     throw std::runtime_error("bulk packet missing");
@@ -171,10 +193,8 @@ TEST(HogDevnode, PrivateInferenceBulk)
       frame.back() ^= 1;
       call(2, frame, true);
       frame.back() ^= 1;
-    }
-    if (frames == 0) {
       call(2, frame);
-      call(2, frame, true);
+      call(2, frame, true); // reject replay after commit
     }
     else {
       if (pending.size() == window || pending_bytes + n + 64 > 1'500'100)
@@ -185,7 +205,7 @@ TEST(HogDevnode, PrivateInferenceBulk)
                                   entrypoint_from_method_id(2),
                                   std::move(payload)));
       pending_bytes += n + 64;
-    } // reject replay after commit
+    }
     ++frames;
     if (prefix && frames == prefix) {
       flush();
@@ -197,7 +217,7 @@ TEST(HogDevnode, PrivateInferenceBulk)
       return;
     }
     if (frames % 256 == 0)
-      std::cerr << "committed " << frames << " bulk evaluations\n";
+      std::cerr << "processed " << frames << " bulk evaluations\n";
   }
   flush();
   auto decoder = read_file(dir / "decoder.private");

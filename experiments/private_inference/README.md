@@ -96,7 +96,9 @@ python3 experiments/private_inference/bulk_packet.py /tmp/stories-shared --limit
 The signed wallet executes up to four calls in order before the client waits
 for the receipt. Set `PRIVATE_INFERENCE_WINDOW=1` for one receipt per call.
 Set `PRIVATE_INFERENCE_BENCH_FRAMES=256` to time a prefix and check the
-contract's commitment at that boundary. The profile reports cumulative times
+contract's commitment at that boundary. Set `PRIVATE_INFERENCE_CHECK_INVALID=1`
+to also test a wrong schedule digest, premature termination, and surplus table
+bytes against the validator. The profile reports cumulative times
 inside the native contract, including storage syscalls. The client reports
 submission through commitment and subsequent indexer receipt lookup. The
 contract timings overlap the submission/commitment measurement.
