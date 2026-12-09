@@ -744,10 +744,26 @@ sign_transaction(Transaction tx, MlDsa65SigningKey const &key,
   };
 }
 
+struct BlockRpcProfile {
+  using Clock = std::chrono::steady_clock;
+  Clock::duration submit{}, tip{}, propose{}, prepare_commit{}, commit{};
+  void record(Clock::duration &total, Clock::time_point &start)
+  {
+    auto now = Clock::now();
+    total += now - start;
+    start = now;
+  }
+};
+
 TransactionHashBatch
-propose_and_commit(sched_coord_client_t &scheduler)
+propose_and_commit(sched_coord_client_t &scheduler,
+                   BlockRpcProfile *profile = nullptr)
 {
+  auto start = profile ? BlockRpcProfile::Clock::now()
+                       : BlockRpcProfile::Clock::time_point{};
   SchedulerGetTipResult tip = scheduler.schedcoord_get_tip()();
+  if (profile)
+    profile->record(profile->tip, start);
   if (tip.outcome() != SchedulerGetTipOutcome::SchedulerGetTipOK) {
     ADD_FAILURE() << "schedcoord_get_tip did not return OK";
     return {};
@@ -755,6 +771,8 @@ propose_and_commit(sched_coord_client_t &scheduler)
   SchedulerProposalResult proposal =
       scheduler.schedulercoord_propose_block(tip.db_tip().id,
                                              ProposalContext{})();
+  if (profile)
+    profile->record(profile->propose, start);
   if (proposal.outcome() != SchedulerProposalOutcome::SchedulerProposalOK) {
     ADD_FAILURE() << "schedulercoord_propose_block did not return OK";
     return {};
@@ -773,20 +791,29 @@ propose_and_commit(sched_coord_client_t &scheduler)
   value.proposal_header = proposed.proposal.header;
   value.proposal_txs_hash =
       proposal_txs_compatibility_hash(proposed.proposal.transactions);
+  if (profile)
+    profile->record(profile->prepare_commit, start);
   if (scheduler.schedulercoord_commit_block(proposed.block_id, value)() !=
       SchedulerCommitOutcome::SchedulerCommitOK) {
     ADD_FAILURE() << "schedulercoord_commit_block did not return OK";
     return {};
   }
+  if (profile)
+    profile->record(profile->commit, start);
   return tx_hashes;
 }
 
 TransactionHashBatch
 submit_and_commit(sched_coord_client_t &scheduler,
-                  SignedTransactionBatch const &txs)
+                  SignedTransactionBatch const &txs,
+                  BlockRpcProfile *profile = nullptr)
 {
+  auto start = profile ? BlockRpcProfile::Clock::now()
+                       : BlockRpcProfile::Clock::time_point{};
   scheduler.schedulercoord_submit_unvetted(t_to_parallel_batch(txs)())();
-  return propose_and_commit(scheduler);
+  if (profile)
+    profile->record(profile->submit, start);
+  return propose_and_commit(scheduler, profile);
 }
 
 // Deterministic keys are owned by this harness. Only their public allocations

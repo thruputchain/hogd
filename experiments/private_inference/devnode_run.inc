@@ -7,6 +7,9 @@ TEST(HogDevnode, PrivateInferenceBulk)
   if (!session)
     GTEST_SKIP() << "set PRIVATE_INFERENCE_SESSION to a packed session";
   const std::filesystem::path dir(session);
+  const auto packet_env = std::getenv("PRIVATE_INFERENCE_PACKET_DIR");
+  const std::filesystem::path packet =
+      packet_env ? std::filesystem::path(packet_env) : dir;
   const bool shared = std::filesystem::exists(dir / "tables.ready");
   const auto network =
       shared ? private_inference::kSharedNetwork : private_inference::kNetwork;
@@ -33,6 +36,7 @@ TEST(HogDevnode, PrivateInferenceBulk)
                                 "--network-config", "max_bytestring_len=4096"},
                                {{"TMPDIR", scratch.string()},
                                 {"PRIVATE_INFERENCE_SESSION", ""},
+                                {"PRIVATE_INFERENCE_PACKET_DIR", ""},
                                 {"PRIVATE_INFERENCE_EXPECTED", ""}});
   auto ready = process.wait_for_readiness();
   ASSERT_EQ(readiness_network_hash(ready), network);
@@ -53,8 +57,10 @@ TEST(HogDevnode, PrivateInferenceBulk)
       1; // the fixture starts immediately after genesis
   using Calls = x23::Vec<default_wallet::WalletCall, UINT32_MAX>;
   using Clock = std::chrono::steady_clock;
-  Clock::duration commit_time{}, receipt_time{};
+  BlockRpcProfile rpc;
+  Clock::duration commit_time{}, receipt_time{}, wallet_time{};
   auto send_calls = [&](Calls calls, bool expect_abort) {
+    auto prepare_start = Clock::now();
     auto count = calls.size();
     SCOPED_TRACE(std::format("signed transaction {}", txnonce));
     auto calldata = Wallet::make_calldata<u8"execute">(
@@ -73,9 +79,10 @@ TEST(HogDevnode, PrivateInferenceBulk)
         signing, network);
     auto hash = sha256(signed_tx.tx);
     auto start = Clock::now();
+    wallet_time += start - prepare_start;
     if (submit_and_commit(scheduler,
-                          SignedTransactionBatch{std::move(signed_tx)}) !=
-        TransactionHashBatch{hash})
+                          SignedTransactionBatch{std::move(signed_tx)},
+                          &rpc) != TransactionHashBatch{hash})
       throw std::runtime_error(
           std::format("submission failed at transaction {}", txnonce));
     auto committed = Clock::now();
@@ -132,7 +139,7 @@ TEST(HogDevnode, PrivateInferenceBulk)
     return send(private_inference::kAddress, entrypoint_from_method_id(op),
                 std::move(bytes), expect_abort);
   };
-  auto opening = read_file(dir / "bulk.open");
+  auto opening = read_file(packet / "bulk.open");
   if (shared && std::getenv("PRIVATE_INFERENCE_CHECK_INVALID")) {
     auto wrong_schedule = opening;
     wrong_schedule.at(48) ^= 1;
@@ -155,7 +162,7 @@ TEST(HogDevnode, PrivateInferenceBulk)
     reject(frame); // even an AND can consume only 32 bytes
   }
   call(1, opening);
-  std::ifstream input(dir / "bulk.calls", std::ios::binary);
+  std::ifstream input(packet / "bulk.calls", std::ios::binary);
   if (!input)
     throw std::runtime_error("bulk packet missing");
   Calls pending;
@@ -170,6 +177,14 @@ TEST(HogDevnode, PrivateInferenceBulk)
   const char *prefix_arg = std::getenv("PRIVATE_INFERENCE_BENCH_FRAMES");
   const unsigned prefix = prefix_arg ? std::stoul(prefix_arg) : 0;
   auto report = [&] {
+    auto seconds = [](Clock::duration t) {
+      return std::chrono::duration<double>(t).count();
+    };
+    std::cerr << std::format(
+        "wallet encode/sign/hash {:.3f}s submit {:.3f}s tip {:.3f}s propose "
+        "{:.3f}s prepare commit {:.3f}s commit RPC {:.3f}s\n",
+        seconds(wallet_time), seconds(rpc.submit), seconds(rpc.tip),
+        seconds(rpc.propose), seconds(rpc.prepare_commit), seconds(rpc.commit));
     auto logs = process.read_remaining_stderr();
     auto pos = logs.rfind("inference CPU profile:");
     if (pos != std::string::npos)

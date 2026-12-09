@@ -122,6 +122,25 @@ On the same 256-frame prefix, using one call per wallet transaction took
 reached the expected commitment. Overall prefix test times, including
 startup, schedule verification and shutdown, were 12.72 and 9.05 seconds.
 
+### Compare one large evaluator call with four small calls
+
+Use one freshly exported shared session packed with `--limit 350000`.
+The following creates a second public packet for the **same local benchmark**.
+Its first call is identical so the replay check exercises the same payload.
+Each subsequent group of up to four calls becomes one call. Every transaction
+covers the same gates and carries the same fresh table bytes in both runs.
+Only framing, commitments and wallet call metadata change. Use a fresh
+garbling for each independent inference request.
+
+```sh
+python3 experiments/private_inference/coalesce_frames.py /tmp/stories-shared /tmp/stories-combined
+cd /tmp/2pc-node
+export PRIVATE_INFERENCE_SESSION=/tmp/stories-shared HOGD_INFERENCE_SCHEDULE=/tmp/stories.wiring
+export PRIVATE_INFERENCE_EXPECTED='432 383 286 261' HOGD_INFERENCE_PROFILE=1
+PRIVATE_INFERENCE_WINDOW=4 ./hogd/devnode/hog_devnode_test --gtest_filter=HogDevnode.PrivateInferenceBulk
+PRIVATE_INFERENCE_PACKET_DIR=/tmp/stories-combined PRIVATE_INFERENCE_WINDOW=1 ./hogd/devnode/hog_devnode_test --gtest_filter=HogDevnode.PrivateInferenceBulk
+```
+
 ### Original benchmark
 
 On the local CPU devnet, the full five-layer run returned IDs

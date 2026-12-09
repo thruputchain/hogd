@@ -40,6 +40,7 @@ namespace {
 using Timer = std::chrono::steady_clock;
 struct Profile {
   std::atomic<int64_t> fetch_ns{}, evaluate_ns{}, store_ns{};
+  std::atomic<int64_t> hash_ns{}, wire_ns{}, scan_ns{};
   static void record(std::atomic<int64_t> &total, Timer::time_point start)
   {
     total.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -184,12 +185,13 @@ invoke(NativeSyscallContext &ctx, Op op)
   }
   else if (op == Op::Close) {
     if (profile)
-      std::fprintf(stderr,
-                   "inference CPU profile: page reads %.3fs gate evaluation "
-                   "%.3fs page writes %.3fs\n",
-                   times.fetch_ns.load() * 1e-9,
-                   times.evaluate_ns.load() * 1e-9,
-                   times.store_ns.load() * 1e-9);
+      std::fprintf(
+          stderr,
+          "inference CPU profile: page reads %.3fs gate evaluation "
+          "%.3fs page writes %.3fs frame hash %.3fs wiring %.3fs scan %.3fs\n",
+          times.fetch_ns.load() * 1e-9, times.evaluate_ns.load() * 1e-9,
+          times.store_ns.load() * 1e-9, times.hash_ns.load() * 1e-9,
+          times.wire_ns.load() * 1e-9, times.scan_ns.load() * 1e-9);
     if (!data.empty())
       co_return InvokeError{kInvalid};
     for (unsigned i = 0; i <= kPages; ++i) {
@@ -212,9 +214,14 @@ invoke(NativeSyscallContext &ctx, Op op)
     auto root = std::span(header).subspan<16, 32>();
     std::vector<uint8_t> interleaved;
     if (op == Op::Step) {
+      auto phase = profile ? Timer::now() : Timer::time_point{};
       if (data.size() <= 32 ||
           !std::ranges::equal(sha256(std::span(data)), root))
         co_return InvokeError{kInvalid};
+      if (profile) {
+        Profile::record(times.hash_ns, phase);
+        phase = Timer::now();
+      }
       std::copy_n(data.begin(), 32, root.begin());
       data = data.subspan(32);
       if (shared) {
@@ -249,6 +256,10 @@ invoke(NativeSyscallContext &ctx, Op op)
         std::memcpy(header.data() + kHeader, &cursor, 8);
         data = interleaved;
       }
+      if (profile) {
+        Profile::record(times.wire_ns, phase);
+        phase = Timer::now();
+      }
       for (size_t pos = 0; pos < data.size();) {
         size_t n = data[pos] == 0 ? 7 : 39;
         if (data[pos] > 1 || data.size() - pos < n)
@@ -257,6 +268,8 @@ invoke(NativeSyscallContext &ctx, Op op)
           used.set(load<uint16_t>(&data[pos + j]) / 256);
         pos += n;
       }
+      if (profile)
+        Profile::record(times.scan_ns, phase);
     }
     else {
       if (!std::ranges::all_of(root, [](auto b) { return b == 0; }) ||

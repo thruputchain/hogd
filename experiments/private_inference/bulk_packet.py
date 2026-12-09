@@ -6,6 +6,15 @@ from pathlib import Path
 import struct
 
 
+def link_frames(out, offsets):
+    successor = bytes(32)
+    for offset, n in reversed(offsets):
+        out.seek(offset+4)
+        out.write(successor)
+        successor = hashlib.sha256(successor+out.read(n)).digest()
+    return successor
+
+
 def pack(session, limit):
     inputs = (session / "inputs").read_bytes()
     pos = 0
@@ -51,11 +60,7 @@ def pack(session, limit):
             chunk.extend(program[pos+2:pos+2+n])
             pos += n+4
         flush()
-        successor = bytes(32)
-        for offset, n in reversed(offsets):
-            out.seek(offset+4)
-            out.write(successor)
-            successor = hashlib.sha256(successor+out.read(n)).digest()
+        successor = link_frames(out, offsets)
     open_payload = inputs[:16] + successor
     if shared:
         open_payload += inputs[-32:] + inputs[16:-32]
