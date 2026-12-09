@@ -112,38 +112,49 @@ StorageSnapshotCache::load_contract_entry(SHA256Hash hash)
 x23::MaybeAsync<SystemStatus<const DeployedContract *>>
 StorageSnapshotCache::try_get_deployed_contract(ContractAddress const &addr)
 {
+  std::optional<SHA256Hash> code_hash;
   {
     // Use shared lock for read-only cache lookup
     auto [obj, sl] = deployment_cache_.find_shared(addr);
-    if (obj && (!obj->has_value() || (*obj)->entry != nullptr)) {
-      return SystemStatus<const DeployedContract *>{obj->has_value() ? &**obj
-                                                                     : nullptr};
+    if (obj) {
+      if (!obj->has_value()) {
+        return SystemStatus<const DeployedContract *>{nullptr};
+      }
+      if ((*obj)->entry != nullptr) {
+        return SystemStatus<const DeployedContract *>{&**obj};
+      }
+      // Cached by try_get_deployed_contract_hash(), without its code.
+      code_hash = (*obj)->hash.hash;
     }
   }
-  return load_deployed_contract(addr);
+  return load_deployed_contract(addr, code_hash);
 }
 
 x23::Async<SystemStatus<const DeployedContract *>>
-StorageSnapshotCache::load_deployed_contract(ContractAddress addr)
+StorageSnapshotCache::load_deployed_contract(
+    ContractAddress addr, std::optional<SHA256Hash> code_hash)
 {
-  auto deployed = co_await try_get_deployed_contract_hash(addr);
-  if (!deployed) {
-    co_return deployed.error();
-  }
-  if (*deployed == nullptr) {
-    co_return nullptr;
+  if (!code_hash) {
+    auto deployed = co_await load_deployed_contract_hash(addr);
+    if (!deployed) {
+      co_return deployed.error();
+    }
+    if (*deployed == nullptr) {
+      co_return nullptr;
+    }
+    code_hash = (*deployed)->hash;
   }
 
   // Warm + translate the contract code, then back-point at its entry in
   // place, unless a concurrent load already did (it names the same entry).
-  auto entry = co_await try_get_contract_entry((*deployed)->hash);
+  auto entry = co_await try_get_contract_entry(*code_hash);
   if (!entry) {
     co_return entry.error();
   }
   auto [obj, lock] = deployment_cache_.find(addr);
   CHECK_PTR(obj);
   if (!obj->has_value()) [[unlikely]] {
-    // try_get_deployed_contract_hash() found a deployment here.
+    // A deployment was found here.
     co_return SystemError{SystemErrorCode::Unrecoverable};
   }
   DeployedContract &cached = **obj;
