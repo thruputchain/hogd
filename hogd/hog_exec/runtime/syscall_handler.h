@@ -609,9 +609,9 @@ private:
   // Validate that the transaction can be run safely.
   // Ensures, for example, that the contracts are valid, and that the replay
   // uniquifier has not already expired.
-  // Returns ValidationFailure for a deterministic rejection, the node's own
-  // error (e.g. Unrecoverable) on a node fault, and the gas verification
-  // consumed.
+  // The status is ValidationFailure for a deterministic rejection, or the
+  // node's own error (e.g. Unrecoverable) on a node fault. The gas is what
+  // verification consumed.
   std::pair<InvokeStatus<void>, GasAmount> perform_initial_validation();
 
   // check the validation data at the end of a transaction, if in validation
@@ -659,16 +659,9 @@ private:
   x23::Async<ExecResult> abort_after_commit_failure(ExecResult failure_result,
                                                     bool report_diagnostic);
 
-  // On a failed 2pc push: trace-logs db_proxy_'s last_push_conflict() and
-  // fire-and-forgets a best-effort TxFailureDiagnostic (first conflict +
-  // executing block height) to the event server, which relays it to the
-  // indexers so clients can learn why the tx was excluded.
-  // A no-op when hog_db captured no diagnostics (kDbDiagnosticNone, e.g.
-  // validation/viewing blocks) -- hog_db selects the level from the block's
-  // execution mode, so there is no seam to configure here. Called from
-  // abort_after_commit_failure() on a 2pc push failure. Never
-  // fails and never suspends: the attempt height is a plain read off the
-  // pinned tip, and the send runs in its own detached coroutine.
+  // On a failed 2pc push, sends db_proxy_'s last_push_conflict() to the event
+  // server as a best-effort TxFailureDiagnostic (a no-op when hog_db captured
+  // none). Never fails and never suspends.
   void report_db_conflict_diagnostic() const;
 
   // Proposal mode only: fire-and-forgets `rejection` as this transaction's
