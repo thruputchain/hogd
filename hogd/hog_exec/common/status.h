@@ -81,21 +81,6 @@ public:
 struct SystemError : public EnumError<SystemErrorCode, SystemErrorCategory> {
   constexpr explicit SystemError(SystemErrorCode err) : EnumError(err) {}
 
-  static SystemError from_raw_error_code(int32_t raw_error_code)
-  {
-    switch (raw_error_code) {
-    case std::to_underlying(SystemErrorCode::Unrecoverable):
-      return SystemError{SystemErrorCode::Unrecoverable};
-    case std::to_underlying(SystemErrorCode::Abandon):
-      return SystemError{SystemErrorCode::Abandon};
-    case std::to_underlying(SystemErrorCode::ValidationFailure):
-      return SystemError{SystemErrorCode::ValidationFailure};
-    default:
-      error("Unrecoverable: Unknown system error code: {}", raw_error_code);
-      return SystemError{SystemErrorCode::Unrecoverable};
-    }
-  }
-
   HostFnError to_host_fn_error() const
   {
     switch (code()) {

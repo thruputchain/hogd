@@ -51,43 +51,6 @@ using InterfaceId = std::array<uint8_t, 8>;
 InterfaceId sdk_interface_id_derivation(std::u8string_view identifier_name,
                                         std::u8string_view identifier_version);
 
-// `T` is a compile-time tag. XDR/TXS/CXS: 0 bytes (same as void / empty struct
-// / `x23::span<std::uint8_t, 0>`). `std::tuple_size` + 0-field `xdr_meta` make
-// `std::tuple<Signer, ...>` a valid `x23::is_xdr_type` struct for calldata.
-//
-// `token_id` is C++ / host state only; it is not an XDR field (never
-// marshaled).
-template<typename T> struct Signer {
-
-  uint32_t token_id_{};
-};
-
-} // namespace hogd
-
-namespace std {
-template<typename T>
-struct tuple_size<hogd::Signer<T>> : std::integral_constant<std::size_t, 0> {};
-} // namespace std
-
-namespace x23 {
-// Same wire format as XDR void; see `serialize_equiv<void, …>` in x23.h.
-template<typename T>
-struct serialize_equiv<void, hogd::Signer<T>> : std::true_type {};
-template<typename T>
-struct serialize_equiv<span<std::uint8_t, 0>, hogd::Signer<T>>
-  : std::true_type {};
-
-// NOLINTBEGIN(readability-identifier-naming)
-template<typename T> struct xdr_meta<hogd::Signer<T>> {
-  static constexpr x23::XdrCategory category = x23::XdrCategory::kStruct;
-  static constexpr const char *type_name = "Signer";
-  static constexpr std::array<std::string_view, 0> field_names{};
-};
-// NOLINTEND(readability-identifier-naming)
-} // namespace x23
-
-namespace hogd {
-
 // Get the method ID for a given method,
 // at which contracts using the SDK will expect to find it.
 inline MethodID
@@ -187,21 +150,6 @@ template<is_contract_trait ContractTrait> class ContractTraitMeta {
     std::unreachable();
   }();
 
-  // map the i'th function name to the sorted index that it's actually exported
-  // at (i.e. the index of the function in the sorted list of exported
-  // functions)
-  template<size_t I> requires (I < ContractTrait::kExportNames.size())
-  constexpr static size_t kExportIndex = [] {
-    size_t out = 0;
-    auto name = ContractTrait::kExportNames[I];
-    for (size_t i = 0; i < ContractTrait::kExportNames.size(); ++i) {
-      if (ContractTrait::kExportNames[i] < name) {
-        ++out;
-      }
-    }
-    return out;
-  }();
-
 public:
   constexpr static SerializationFormat kSerializationFormat =
       get_format_or_default();
@@ -284,14 +232,6 @@ public:
                       .entrypoint = entrypoint<Name>(),
                       .gas_limit = gas_amount,
                       .calldata = calldata};
-  }
-
-  template<StringLiteral Name, typename ReturnType>
-  static Calldata make_return(ReturnType return_value) requires (
-      std::same_as<ReturnType, typename detail::CalldataArgs<
-                                   signature<kLookupIndex<Name>>>::return_t>)
-  {
-    return make_encoding(return_value);
   }
 
   // Returns nullopt if decoding fails.
