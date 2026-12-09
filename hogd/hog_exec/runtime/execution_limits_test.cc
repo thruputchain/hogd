@@ -9,6 +9,7 @@
 #include <utility>
 
 #include "auth_token.hh"
+#include "exec_result.hh"
 #include "ffi_enums.hh"
 #include "hog_exec_constants.hh"
 #include "hogd/base/network_config_params.h"
@@ -190,6 +191,109 @@ TEST_F(ExecutionLimitsTest, SequentialTryInvokesPassConfiguredSavepointDepth)
         co_return InvokeStatus<void>{};
       });
   EXPECT_TRUE(ok);
+}
+
+// The configured depth is reached by open frames that each hold a savepoint:
+// in a chain where every frame makes one TryInvoke and then calls the next,
+// each frame keeps its own. With one slot reserved for the root commit, the
+// TryInvoke of the frame kChildCap levels down is refused, and the root still
+// commits.
+TEST_F(ExecutionLimitsTest, TryInvokeChainStopsAtConfiguredSavepointDepth)
+{
+  static constexpr uint32_t kLevels = kChildCap + 1;
+  // Level 0 is the root; reentrance is refused, so each level is its own
+  // contract.
+  auto level_address = [](uint32_t level) {
+    return NativeContractTestFramework::make_contract_address(
+        static_cast<uint8_t>(1 + level));
+  };
+  auto level_fn = [level_address](uint32_t level) {
+    return [level, level_address](
+               NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
+      CopyableInvokeInputs try_inputs{
+          .entrypoint_id = 0,
+          .gas_limit = UINT64_MAX,
+          .flags = std::to_underlying(InvokeFlag::TryInvoke),
+      };
+      CopyableInvokeOutputs try_outputs{};
+      auto r =
+          co_await ctx.syscall<SyscallNo::kInvoke>(kAddressNoop,
+                                                   std::span<const std::byte>{},
+                                                   std::span<uint32_t>{},
+                                                   try_inputs, try_outputs);
+      if (!r.has_value() ||
+          r.value() != SyscallErrorCode::kSyscallErrorCodeNone) {
+        co_return InvokeError{InvokeErrorCode::Deterministic};
+      }
+      bool const committed =
+          try_outputs.frame_status == InvocationFrameStatusCode::Return;
+      if (committed != (level < kChildCap)) {
+        ADD_FAILURE() << "TryInvoke at level " << level
+                      << (committed ? " committed" : " failed");
+        co_return InvokeError{InvokeErrorCode::Deterministic};
+      }
+      if (level + 1 == kLevels) {
+        co_return InvokeStatus<void>{};
+      }
+      CopyableInvokeInputs call_inputs{
+          .entrypoint_id = 0,
+          .gas_limit = UINT64_MAX,
+          .flags = std::to_underlying(InvokeFlag::None),
+      };
+      CopyableInvokeOutputs call_outputs{};
+      auto c =
+          co_await ctx.syscall<SyscallNo::kInvoke>(level_address(level + 1),
+                                                   std::span<const std::byte>{},
+                                                   std::span<uint32_t>{},
+                                                   call_inputs, call_outputs);
+      if (!c.has_value() ||
+          c.value() != SyscallErrorCode::kSyscallErrorCodeNone ||
+          call_outputs.frame_status != InvocationFrameStatusCode::Return) {
+        co_return InvokeError{InvokeErrorCode::Deterministic};
+      }
+      co_return InvokeStatus<void>{};
+    };
+  };
+
+  // Contract 0 is the no-op the levels TryInvoke; contract 1 + k is level k.
+  std::unordered_map<int32_t, std::unique_ptr<NativeContract>> contract_map;
+  {
+    std::unordered_map<Runtime::MethodID, NativeContract::function_t> fns;
+    fns.emplace(0,
+                [](NativeSyscallContext &) -> x23::Async<InvokeStatus<void>> {
+                  co_return InvokeStatus<void>{};
+                });
+    contract_map.emplace(0, std::make_unique<NativeContract>(std::move(fns)));
+    auto c = make_native_contract(0);
+    write_contract(c);
+    write_deployment(kAddressNoop, c);
+  }
+  for (uint32_t level = 0; level < kLevels; ++level) {
+    std::unordered_map<Runtime::MethodID, NativeContract::function_t> fns;
+    fns.emplace(0, level_fn(level));
+    auto const index = static_cast<int32_t>(1 + level);
+    contract_map.emplace(index,
+                         std::make_unique<NativeContract>(std::move(fns)));
+    auto c = make_native_contract(index);
+    write_contract(c);
+    write_deployment(level_address(level), c);
+    setup_grant_storage_token(level_address(level), 1'000'000'000);
+  }
+  auto context = std::make_unique<NativeContext>(std::move(contract_map));
+
+  auto handler = make_new_system_call_handler(
+      SignedTransaction{
+          .tx = Transaction{.invocation =
+                                Invocation{.invoked_address = level_address(0),
+                                           .entrypoint =
+                                               entrypoint_from_method_id(0),
+                                           .gas_limit = kTxGas,
+                                           .calldata = {}},
+                            .uniquifier = make_new_uniquifier()}},
+      *context);
+  auto result = handler.root_invoke()();
+  ASSERT_TRUE(result.is_root_success());
+  EXPECT_EQ(handler.try_commit_transaction()(), ExecResult::ExecResultOK);
 }
 
 // A token at the configured depth mints; one level deeper is refused as
