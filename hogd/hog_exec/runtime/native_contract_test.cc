@@ -444,7 +444,8 @@ TEST_F(NativeContractTest, GasCostsAccumulate)
 TEST_F(NativeContractTest, GasCostsAtBoundary)
 {
   // A child that pays its decode then consumes 255 fits a limit one above that;
-  // a limit of exactly that runs out of gas and is charged in full.
+  // a limit of exactly that runs out of gas and is charged in full. The first
+  // child also pays out of its limit for loading the consumer's contract.
 
   constexpr static ContractAddress kAddressConsumer = test_contract_address(0);
   constexpr static ContractAddress kAddressEntry = test_contract_address(1);
@@ -465,7 +466,7 @@ TEST_F(NativeContractTest, GasCostsAtBoundary)
       0, [](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<int32_t>> {
         CopyableInvokeInputs inputs{
             .entrypoint_id = 0,
-            .gas_limit = kDecodeU32Gas + 256,
+            .gas_limit = kContractLoadGas + kDecodeU32Gas + 256,
             .flags = std::to_underlying(InvokeFlag::None),
         };
         auto invoke_status = co_await ctx.syscall<SyscallNo::kInvoke>(
@@ -532,8 +533,8 @@ TEST_F(NativeContractTest, GasCostsAtBoundary)
 
   auto res = handler.root_invoke()();
   ASSERT_TRUE(res.result_);
-  // Each child's decode plus 255, each invoke's crossing, and the entry's own
-  // decode.
+  // Both contracts' loads, each child's decode plus 255, each invoke's
+  // crossing, and the entry's own decode.
   ASSERT_EQ(res.gas_consumed_, (2 * kContractLoadGas) +
                                    (2 * (kDecodeU32Gas + 255)) +
                                    (2 * kSyscallBaseCost) + kDecodeNoArgsGas);
@@ -587,12 +588,14 @@ TEST_F(NativeContractTest, ExactGasExhaustionErrorPrecedence)
   NativeContractBuilder builder_entry;
   builder_entry.add<NativeContractBuilder::kDefaultSerializationFormat>(
       0, [](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<int32_t>> {
+        // The first child also pays for loading the consumer's contract.
+        GasAmount load_gas = kContractLoadGas;
         auto invoke_consumer = [&](Runtime::MethodID method,
                                    CopyableInvokeOutputs &outputs)
             -> x23::Async<HostFnStatus<SyscallErrorCode>> {
           CopyableInvokeInputs inputs{
               .entrypoint_id = method,
-              .gas_limit = kChildGas,
+              .gas_limit = std::exchange(load_gas, 0) + kChildGas,
               .flags = std::to_underlying(InvokeFlag::None),
           };
           co_return co_await ctx.syscall<SyscallNo::kInvoke>(

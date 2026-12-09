@@ -401,7 +401,7 @@ SystemCallHandler::root_invoke()
   auto [res, gas_consumed] =
       co_await invoke(root_invocation.invoked_address,
                       sdk_method_id(root_invocation.entrypoint), available_gas,
-                      available_gas, std::move(root_invocation.calldata),
+                      std::move(root_invocation.calldata),
                       std::to_underlying(InvokeFlag::None), {});
 
   co_return finalize_after_root_frame(
@@ -884,8 +884,7 @@ x23::Async<std::pair<SystemStatus<SyscallStatus<InvocationFrameStatusCode>>,
                      GasAmount>>
 SystemCallHandler::invoke(ContractAddress const &address,
                           Runtime::MethodID method, GasAmount gas_limit,
-                          GasAmount gas_available, Calldata calldata,
-                          InvokeFlagSet flags,
+                          Calldata calldata, InvokeFlagSet flags,
                           ValidatedAuthTokens owned_auth_tokens)
 {
   using invoke_result_t =
@@ -912,8 +911,10 @@ SystemCallHandler::invoke(ContractAddress const &address,
   SystemStatus<std::unique_ptr<Runtime>> runtime =
       SystemError{SystemErrorCode::Unrecoverable};
   GasAmount load_gas = 0;
+  bool out_of_gas = false;
   try {
-    runtime = co_await resolve_runtime(address, gas_available, load_gas);
+    runtime =
+        co_await resolve_runtime(address, gas_limit, load_gas, out_of_gas);
   } catch (std::exception const &e) {
     report_dropped_log(e.what());
   } catch (...) {
@@ -932,7 +933,7 @@ SystemCallHandler::invoke(ContractAddress const &address,
     }
     co_return invoke_result_t{runtime.error(), 0};
   }
-  if (!runtime.value()) {
+  if (!runtime.value() && !out_of_gas) {
     if (!guarded_log("runtime-instantiation failure diagnostic", [&] {
           trace("Failed to instantiate runtime for address: {}",
                 x23::show(address));
@@ -943,7 +944,6 @@ SystemCallHandler::invoke(ContractAddress const &address,
         SyscallError{SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput},
         load_gas};
   }
-  gas_limit = std::min(gas_limit, gas_available - load_gas);
 
   Invocation invocation = {.invoked_address = address,
                            .entrypoint = entrypoint_from_method_id(method),
@@ -967,8 +967,12 @@ SystemCallHandler::invoke(ContractAddress const &address,
   }
   auto stashed_parent_trace = std::move(start_status.value());
 
+  // A child that could not pay for loading its contract has none to run.
   InvokeResult cumulative_result =
-      co_await runtime.value()->invoke(method, gas_limit);
+      out_of_gas
+          ? InvokeResult{.result_ = InvokeError{InvokeErrorCode::OutOfGas},
+                         .gas_consumed_ = 0}
+          : co_await runtime.value()->invoke(method, gas_limit - load_gas);
 
   auto finish_status = co_await finish_frame(cumulative_result.result_,
                                              std::move(stashed_parent_trace));
@@ -1472,11 +1476,13 @@ SystemCallHandler::resolve_contract(SHA256Hash const &hash) const
 
 x23::Async<SystemStatus<std::unique_ptr<Runtime>>>
 SystemCallHandler::resolve_runtime(ContractAddress const &addr,
-                                   GasAmount gas_available, GasAmount &load_gas)
+                                   GasAmount gas_limit, GasAmount &load_gas,
+                                   bool &out_of_gas)
 {
   // Check the snapshot for a deployed contract, then fetch the code it names
   // into the same entry, each once it is paid for.
-  if (!pay_for_deployment_load(addr, gas_available, load_gas)) {
+  if (!pay_for_deployment_load(addr, gas_limit, load_gas)) {
+    out_of_gas = true;
     co_return nullptr;
   }
   auto deployed_hash =
@@ -1485,7 +1491,8 @@ SystemCallHandler::resolve_runtime(ContractAddress const &addr,
     co_return deployed_hash.error();
   }
   if (*deployed_hash != nullptr) {
-    if (!pay_for_code_load((*deployed_hash)->hash, gas_available, load_gas)) {
+    if (!pay_for_code_load((*deployed_hash)->hash, gas_limit, load_gas)) {
+      out_of_gas = true;
       co_return nullptr;
     }
     auto deployed = co_await snapshot_cache_.try_get_deployed_contract(addr);
@@ -1510,8 +1517,11 @@ SystemCallHandler::resolve_runtime(ContractAddress const &addr,
     local_hash = snapshot_cache_.get_db_tip().default_wallet;
   }
 
-  if (!local_hash ||
-      !pay_for_code_load(local_hash->hash, gas_available, load_gas)) {
+  if (!local_hash) {
+    co_return nullptr;
+  }
+  if (!pay_for_code_load(local_hash->hash, gas_limit, load_gas)) {
+    out_of_gas = true;
     co_return nullptr;
   }
   // Tx-local deployment or root default-wallet fallback: no cache entry
@@ -1533,7 +1543,7 @@ SystemCallHandler::get_contract_hash(ContractAddress const *addr,
 
   GasAmount load_gas = 0;
   if (!pay_for_deployment_load(lookup_addr, gas_available, load_gas)) {
-    // Never seen: the caller is out of gas.
+    // Never seen: the frame is out of gas.
     co_return Read{kNotDeployed, load_gas};
   }
 
@@ -1712,8 +1722,8 @@ SystemCallHandler::deploy_contract(SHA256Hash const &nonce,
                                    GasAmount gas_available)
 {
   using Read = StorageRead<ContractAddress>;
-  // Also what a load the caller cannot pay for reports, which it never sees:
-  // the caller is out of gas.
+  // Also what a load the frame cannot pay for reports, which it never sees:
+  // it is out of gas.
   constexpr SyscallError kInvalid{
       SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput};
   constexpr SyscallError kAlreadyDeployed{
@@ -1881,8 +1891,7 @@ SystemCallHandler::pay_for_deployment_load(ContractAddress const &addr,
                                            GasAmount gas_available,
                                            GasAmount &load_gas)
 {
-  return pay_for_first_load(loaded_deployments_, addr, gas_available,
-                            load_gas);
+  return pay_for_first_load(loaded_deployments_, addr, gas_available, load_gas);
 }
 
 bool

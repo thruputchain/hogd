@@ -504,7 +504,8 @@ TEST_F(TraceShapeTest, CrossCallFibonacciTraceIsExact)
   const SignedTransaction tx{
       .tx =
           Transaction{.invocation = caller.make_invocation<u8"call_fibonacci">(
-                          kCallerGasLimit, uint32_t{5}, uint64_t{50'000}),
+                          kCallerGasLimit, uint32_t{5},
+                          uint64_t{kContractLoadGas + 50'000}),
                       .uniquifier = make_new_uniquifier()}};
   auto handler = make_new_system_call_handler(tx, runtime_context_);
   handler.enable_tracing();
@@ -555,14 +556,14 @@ TEST_F(TraceShapeTest, CrossCallFibonacciTraceIsExact)
     body.invoke().inputs.calldata.append_range(inner_calldata);
     body.invoke().inputs.inputs = CopyableInvokeInputs{
         .entrypoint_id = sdk_method_id(fib_entrypoint),
-        .gas_limit = 50'000,
+        .gas_limit = kContractLoadGas + 50'000,
         .flags = std::to_underlying(InvokeFlag::None),
     };
     InvocationFrameTrace child;
     child.invocation = Invocation{
         .invoked_address = fibonacci_addr,
         .entrypoint = fib_entrypoint,
-        .gas_limit = 50'000,
+        .gas_limit = kContractLoadGas + 50'000,
         .calldata = {},
     };
     child.invocation.calldata = inner_calldata;
@@ -607,7 +608,8 @@ TEST_F(TraceShapeTest, CrossCallOutOfGasChildTraceIsExact)
       .tx = Transaction{
           .invocation =
               caller.make_invocation<u8"call_fibonacci_expect_out_of_gas">(
-                  kCallerGasLimit, uint32_t{20}, uint64_t{1000}),
+                  kCallerGasLimit, uint32_t{20},
+                  uint64_t{kContractLoadGas + 1000}),
           .uniquifier = make_new_uniquifier()}};
   auto handler = make_new_system_call_handler(tx, runtime_context_);
   handler.enable_tracing();
@@ -655,14 +657,14 @@ TEST_F(TraceShapeTest, CrossCallOutOfGasChildTraceIsExact)
     body.invoke().inputs.calldata.append_range(inner_calldata);
     body.invoke().inputs.inputs = CopyableInvokeInputs{
         .entrypoint_id = sdk_method_id(fib_entrypoint),
-        .gas_limit = 1000,
+        .gas_limit = kContractLoadGas + 1000,
         .flags = std::to_underlying(InvokeFlag::None),
     };
     InvocationFrameTrace child;
     child.invocation = Invocation{
         .invoked_address = fibonacci_addr,
         .entrypoint = fib_entrypoint,
-        .gas_limit = 1000,
+        .gas_limit = kContractLoadGas + 1000,
         .calldata = {},
     };
     child.invocation.calldata = inner_calldata;
@@ -670,7 +672,8 @@ TEST_F(TraceShapeTest, CrossCallOutOfGasChildTraceIsExact)
     child.status = InvocationFrameOutput(InvocationFrameStatusCode::Fault);
     body.invoke().outputs =
         SyscallInvokeOutputs{.child_trace = std::move(child)};
-    // The out-of-gas child consumes its entire 1000-gas limit.
+    // The out-of-gas child pays for its loads, then consumes the 1000 gas
+    // left of its limit.
     expected.push_back(make_entry(kContractLoadGas + 61'101, 60'041,
                                   std::move(body), ok_status()));
   }

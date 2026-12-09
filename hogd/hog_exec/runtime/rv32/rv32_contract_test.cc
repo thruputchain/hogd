@@ -504,7 +504,8 @@ TEST_F(Rv32ProductionMappingTest,
   }
   const CopyableInvokeInputs inputs{
       .entrypoint_id = 0,
-      .gas_limit = 1000,
+      // The child pays for loading its contract, then runs on the rest.
+      .gas_limit = kContractLoadGas + 1000,
       .flags = std::to_underlying(InvokeFlag::TryInvoke),
   };
   std::memcpy(&initial_memory[32], &inputs, sizeof(inputs));
@@ -609,7 +610,8 @@ TEST_F(Rv32ProductionMappingTest, FailedChildFramesDoNotPoisonLaterInvokes)
   }
   const CopyableInvokeInputs inputs{
       .entrypoint_id = 0,
-      .gas_limit = 1000,
+      // The child pays for loading its contract, then runs on the rest.
+      .gas_limit = kContractLoadGas + 1000,
       .flags = std::to_underlying(InvokeFlag::TryInvoke),
   };
   std::memcpy(&initial_memory[64], &inputs, sizeof(inputs));

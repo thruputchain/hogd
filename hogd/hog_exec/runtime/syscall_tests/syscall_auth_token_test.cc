@@ -3167,11 +3167,30 @@ TEST_F(SyscallAuthTokenTest, OutOfGasChildCannotReturnMintedAuthToken)
 
         co_return InvokeError{InvokeErrorCode::OutOfGas};
       });
+  fns_child.emplace(
+      1, [](NativeSyscallContext &) -> x23::Async<InvokeStatus<void>> {
+        co_return InvokeStatus<void>{};
+      });
   auto child_contract = std::make_unique<NativeContract>(std::move(fns_child));
 
   std::unordered_map<Runtime::MethodID, NativeContract::function_t> fns_caller;
   fns_caller.emplace(
       0, [&](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
+        // Load the child's contract first, so the child below owes nothing for
+        // loading it and runs.
+        CopyableInvokeInputs load_inputs{
+            .entrypoint_id = 1,
+            .gas_limit = UINT64_MAX,
+            .flags = 0,
+        };
+        auto load_res = co_await ctx.syscall<SyscallNo::kInvoke>(
+            kChildAddress, std::span<const std::byte>{},
+            std::span<uint32_t const>{}, load_inputs, CopyableInvokeOutputs{});
+        if (!load_res.has_value() ||
+            load_res.value() != SyscallErrorCode::kSyscallErrorCodeNone) {
+          co_return InvokeError{InvokeErrorCode::Deterministic};
+        }
+
         CopyableInvokeInputs inputs{
             .entrypoint_id = 0,
             // The child frame starts with nothing to spend, so its first
@@ -3239,13 +3258,12 @@ TEST_F(SyscallAuthTokenTest, OutOfGasChildCannotReturnMintedAuthToken)
   auto res = handler.root_invoke()();
   ASSERT_TRUE(res.is_root_success());
 
-  // If the child ran at all, neither zero-cost syscall may have succeeded.
-  if (child_obs.ran) {
-    EXPECT_FALSE(child_obs.mint_succeeded)
-        << "MintAuthToken succeeded in a frame with no gas";
-    EXPECT_FALSE(child_obs.return_succeeded)
-        << "Return succeeded in a frame with no gas";
-  }
+  // The child ran, and neither zero-cost syscall succeeded.
+  ASSERT_TRUE(child_obs.ran);
+  EXPECT_FALSE(child_obs.mint_succeeded)
+      << "MintAuthToken succeeded in a frame with no gas";
+  EXPECT_FALSE(child_obs.return_succeeded)
+      << "Return succeeded in a frame with no gas";
 }
 
 // Ids are frame-local, so list order determines which token is which; distinct

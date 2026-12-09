@@ -45,8 +45,9 @@ syscall_DeployContract_inner(SystemCallHandler &syscall_handler,
                              const SHA256Hash &input_contract_hash,
                              ContractAddress &output_deployed_address)
 {
-  auto status = co_await syscall_handler.deploy_contract(
-      input_nonce, input_contract_hash, remaining_gas.get());
+  auto status =
+      co_await syscall_handler.deploy_contract(input_nonce, input_contract_hash,
+                                               remaining_gas.get());
   if (!status) {
     co_return SyscallInnerResult{status.error().to_host_fn_error(),
                                  WrappedGasAmount{0}};
@@ -75,8 +76,9 @@ syscall_GetContractHash_inner(SystemCallHandler &syscall_handler,
                               const ContractAddress *optional_input_address,
                               SHA256Hash &output_contract_hash)
 {
-  auto status = co_await syscall_handler.get_contract_hash(
-      optional_input_address, remaining_gas.get());
+  auto status =
+      co_await syscall_handler.get_contract_hash(optional_input_address,
+                                                 remaining_gas.get());
   if (!status) {
     co_return SyscallInnerResult{status.error().to_host_fn_error(),
                                  WrappedGasAmount{0}};

@@ -1707,9 +1707,12 @@ TEST_F(BalanceCostTrackingTest, UnderfundedBalanceReadFaultsWithoutLoading)
   constexpr static ContractAddress kCallerAddr = make_contract_address(214);
   constexpr static ContractAddress kFreshAddr = make_contract_address(215);
   constexpr static GasAmount kTwoGas = 2;
-  constexpr static GasAmount kCappedCharge = kSyscallBaseCost + kTwoGas;
+  // The starved child can load the token contract, then has two gas left.
+  constexpr static GasAmount kStarvedLimit = kContractLoadGas + kTwoGas;
+  constexpr static GasAmount kCappedCharge = kSyscallBaseCost + kStarvedLimit;
   // The two reads of kFreshAddr, in order: starved then funded.
-  constexpr static std::array<GasAmount, 2> kGasLimits{kTwoGas, UINT64_MAX};
+  constexpr static std::array<GasAmount, 2> kGasLimits{kStarvedLimit,
+                                                       UINT64_MAX};
 
   std::array<GasAmount, kGasLimits.size()> charges{};
   std::array<InvocationFrameStatusCode, kGasLimits.size()> statuses{};
@@ -1776,7 +1779,7 @@ TEST_F(BalanceCostTrackingTest, UnderfundedBalanceReadFaultsWithoutLoading)
 
   // The starved read faulted, paying only the capped child allowance.
   EXPECT_EQ(statuses[0], InvocationFrameStatusCode::Fault);
-  EXPECT_EQ(charges[0], kContractLoadGas + kCappedCharge);
+  EXPECT_EQ(charges[0], kCappedCharge);
   EXPECT_LT(charges[0] - kContractLoadGas, kDBRPCCost);
 
   // The funded read of the same address still pays the cold-load price, proving

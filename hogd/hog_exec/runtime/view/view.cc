@@ -126,7 +126,7 @@ View::run_view_transaction(StorageSnapshotCache &snapshot_cache,
   auto [res, gas_consumed] = co_await syscall_handler.invoke(
       query.invocation.invoked_address,
       sdk_method_id(query.invocation.entrypoint), query.invocation.gas_limit,
-      query.invocation.gas_limit, query.invocation.calldata, query.invoke_flags,
+      query.invocation.calldata, query.invoke_flags,
       std::move(*forwarded_auth_tokens));
 
   if (!res.has_value()) {
