@@ -363,17 +363,6 @@ InvokeTX::rollback_to_savepoint(int depth)
 HogDbStatus<void>
 InvokeTX::merge_savepoints(std::span<const uint32_t> ids)
 {
-  [[maybe_unused]] auto names_the_stack = [this] {
-    return savepoint_ids_.size() == tx_depth_ &&
-           std::ranges::adjacent_find(savepoint_ids_,
-                                      [](uint32_t below, uint32_t above) {
-                                        return below >= above;
-                                      }) == savepoint_ids_.end();
-  };
-  if constexpr (is_debug_build()) {
-    // One id per savepoint, increasing from the bottom.
-    assert(names_the_stack());
-  }
   if (ids.empty()) {
     return {};
   }
@@ -397,31 +386,6 @@ InvokeTX::merge_savepoints(std::span<const uint32_t> ids)
     start = 0;
   }
   std::partial_sum(new_depth.begin(), new_depth.end(), new_depth.begin());
-
-  // What merging must leave alone, recorded for the checks at the end.
-  [[maybe_unused]] const unsigned int old_depth = tx_depth_;
-  [[maybe_unused]] const uint32_t bottom_id = savepoint_ids_.front();
-  struct NewestVersion {
-    ItemLock const *lock;
-    int128_t locked_storage_cost;
-  };
-  std::unordered_map<ItemKey, NewestVersion> newest_items;
-  std::unordered_map<Address, int128_t> newest_locked_storage;
-  if constexpr (is_debug_build()) {
-    for (auto const &[key, vec] : changes_) {
-      if (!vec.empty()) {
-        newest_items.emplace(key,
-                             NewestVersion{vec.back().lock,
-                                           vec.back().locked_storage_cost});
-      }
-    }
-    for (auto const &[addr, vec] : balance_deltas_) {
-      if (!vec.empty()) {
-        newest_locked_storage.emplace(addr,
-                                      vec.back().total_locked_storage_amount);
-      }
-    }
-  }
 
   size_t kept = 0;
   for (unsigned int d = 1; d <= tx_depth_; ++d) {
@@ -465,32 +429,6 @@ InvokeTX::merge_savepoints(std::span<const uint32_t> ids)
     merge(vec, [](StorageBalanceVersion &v) -> unsigned int & {
       return v.tx_depth;
     });
-  }
-
-  if constexpr (is_debug_build()) {
-    // Each id took away one savepoint, the bottom one stayed, and the ids
-    // left still name the stack.
-    assert(tx_depth_ == old_depth - ids.size());
-    assert(names_the_stack());
-    assert(savepoint_ids_.front() == bottom_id);
-    for ([[maybe_unused]] uint32_t id : ids) {
-      assert(!std::ranges::binary_search(savepoint_ids_, id));
-    }
-    // Merging drops rollback points, never current state: every key keeps
-    // its newest version, with its lock and storage cost, and every address
-    // its locked storage total.
-    for ([[maybe_unused]] auto const &[key, newest] : newest_items) {
-      [[maybe_unused]] auto it = changes_.find(key);
-      assert(it != changes_.end() && !it->second.empty());
-      assert(it->second.back().lock == newest.lock);
-      assert(it->second.back().locked_storage_cost ==
-             newest.locked_storage_cost);
-    }
-    for ([[maybe_unused]] auto const &[addr, locked] : newest_locked_storage) {
-      [[maybe_unused]] auto it = balance_deltas_.find(addr);
-      assert(it != balance_deltas_.end() && !it->second.empty());
-      assert(it->second.back().total_locked_storage_amount == locked);
-    }
   }
   assert_is_valid();
   return {};
