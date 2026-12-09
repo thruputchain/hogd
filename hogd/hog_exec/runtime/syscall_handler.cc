@@ -196,11 +196,8 @@ SystemCallHandler::SystemCallHandler(
     ExecutionModeCtor execution_mode_ctor, RuntimeContext &runtime_context)
   : runtime_context_(runtime_context), db_proxy_(std::move(db_proxy)),
     event_server_proxy_(std::move(event_server_proxy)),
-    invocation_frame_stack_(
-        [this](InvocationFrame &&last_frame) {
-          commit_last_call_frame_success(std::move(last_frame));
-        },
-        db_proxy_, snapshot_cache.get_network_config_params()),
+    invocation_frame_stack_(&last_frame_, db_proxy_,
+                            snapshot_cache.get_network_config_params()),
     source_tx_hash_(sha256(tx)), auth_claim_(tx.auth_claim),
     root_invocation_(tx.invocation), tx_uniquifier_(tx.uniquifier),
     root_invoked_address_(tx.invocation.invoked_address),
@@ -224,11 +221,8 @@ SystemCallHandler::SystemCallHandler(
     AuthClaim auth_claim, SHA256Hash source_tx_hash, TimePoint block_timepoint)
   : runtime_context_(runtime_context), db_proxy_(std::move(db_proxy)),
     event_server_proxy_(std::move(event_server_proxy)),
-    invocation_frame_stack_(
-        [this](InvocationFrame &&last_frame) {
-          commit_last_call_frame_success(std::move(last_frame));
-        },
-        db_proxy_, snapshot_cache.get_network_config_params()),
+    invocation_frame_stack_(&last_frame_, db_proxy_,
+                            snapshot_cache.get_network_config_params()),
     source_tx_hash_(source_tx_hash), auth_claim_(std::move(auth_claim)),
     execution_mode_data_(
         make_execution_mode_data(std::move(execution_mode_ctor))),
@@ -1332,12 +1326,6 @@ SystemCallHandler::report_tx_failure(TxFailureCause cause) const
       get_source_tx_hash(),
       TxFailureDiagnostic{.attempt_height = get_block_height(),
                           .cause = std::move(cause)});
-}
-
-void
-SystemCallHandler::commit_last_call_frame_success(InvocationFrame &&frame)
-{
-  last_frame_.emplace(std::move(frame));
 }
 
 SystemStatus<SyscallStatus<const ReturnBuffer *>>

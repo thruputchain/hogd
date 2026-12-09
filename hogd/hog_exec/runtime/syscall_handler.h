@@ -648,11 +648,6 @@ private:
   [[nodiscard]] x23::Async<SystemStatus<std::unique_ptr<Runtime>>>
   resolve_runtime(ContractAddress const &addr);
 
-  // Commit the last call frame, if the last call frame succeeds.
-  // Extracts relevant data structures, to prepare for committing the
-  // transaction.
-  void commit_last_call_frame_success(InvocationFrame &&frame);
-
   // Shared failure epilogue for the two-phase-commit push/commit sites in
   // try_commit_transaction() and commit_body_discarded(): records the 2pc
   // failure, optionally reports the conflict diagnostic (only push sites that

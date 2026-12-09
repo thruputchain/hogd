@@ -452,9 +452,9 @@ InvocationFrameStack::finish_frame(InvokeStatus<void> result,
   }
   else {
     assert(stack_size == 1);
-    // last frame -- push frame contents to external caller
-    // (SystemCallHandler), via the supplied lambda
-    last_frame_action_(std::move(frame_stack_.back()));
+    // Root frame: hand it to the SystemCallHandler.
+    CHECK_PTR(last_frame_out_);
+    last_frame_out_->emplace(std::move(frame_stack_.back()));
   }
 
   frame_stack_.pop_back();

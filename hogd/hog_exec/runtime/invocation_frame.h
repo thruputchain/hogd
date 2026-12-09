@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <cassert>
 #include <cstddef>
-#include <functional>
 #include <limits>
 #include <map>
 #include <optional>
@@ -313,11 +312,11 @@ static_assert(std::is_nothrow_move_constructible_v<InvocationFrame>);
 class InvocationFrameStack {
 public:
   // `config_params` are the pinned tip's; one reference serves every frame.
-  InvocationFrameStack(
-      std::function<void(InvocationFrame &&)> last_frame_action,
-      PerTransactionDatabaseProxy &db_proxy,
-      NetworkConfigParams const &config_params)
-    : last_frame_action_(std::move(last_frame_action)), db_proxy_(db_proxy),
+  // The root frame, once finished, is moved into `*last_frame_out`.
+  InvocationFrameStack(std::optional<InvocationFrame> *last_frame_out,
+                       PerTransactionDatabaseProxy &db_proxy,
+                       NetworkConfigParams const &config_params)
+    : last_frame_out_(last_frame_out), db_proxy_(db_proxy),
       config_params_(config_params)
   {}
 
@@ -500,7 +499,7 @@ public:
 
 private:
   std::vector<InvocationFrame> frame_stack_;
-  std::function<void(InvocationFrame &&)> last_frame_action_;
+  std::optional<InvocationFrame> *last_frame_out_;
   PerTransactionDatabaseProxy &db_proxy_;
   NetworkConfigParams const &config_params_;
 };
