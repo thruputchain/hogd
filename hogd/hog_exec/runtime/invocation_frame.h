@@ -133,11 +133,6 @@ public:
     return held_subtransactions_;
   }
 
-  // The subtransactions this frame's call tree would hold in proposal mode,
-  // counted the same way in every execution mode so that the depth cap
-  // decides the same everywhere.
-  uint32_t get_savepoint_count() const { return savepoint_count_; }
-
   // After a push merged [child]'s subtransactions into this frame's (see
   // InvocationFrameStack::merges_for_push): takes them over, leaving this
   // frame holding at most one.
@@ -147,7 +142,6 @@ public:
       held_subtransactions_ = std::move(child.held_subtransactions_);
     }
     child.held_subtransactions_.clear();
-    savepoint_count_ += std::exchange(child.savepoint_count_, 0);
     keep_oldest_savepoint();
   }
 
@@ -158,7 +152,6 @@ public:
     if (!held_subtransactions_.empty()) {
       held_subtransactions_ = {held_subtransactions_.front()};
     }
-    savepoint_count_ = std::min(savepoint_count_, 1U);
   }
 
   // returned pointer is invalidated by any call to add_item_view
@@ -174,19 +167,15 @@ public:
   // returns pointer to the newly created view
   ItemView *add_item_view(FrameItemKey const &key, ItemView new_view);
 
-  // Pushes as subtransaction [id]; once the push succeeds hog_db merges each
-  // of [merges] into the subtransaction below it. The caller owns [merges]
-  // across the suspension.
+  // Pushes as subtransaction [id], the root commit's push if [root_commit],
+  // which may take the last savepoint; once the push succeeds hog_db merges
+  // each of [merges] into the subtransaction below it. The caller owns
+  // [merges] across the suspension.
   [[nodiscard]] x23::Async<SystemStatus<bool>> try_acquire_frame_locks(
       PerTransactionDatabaseProxy &db_proxy,
       std::map<AddressAndKey, std::vector<QueueEntry>> const &observations,
-      SubtransactionID id, SubtransactionMerges const &merges);
-
-  // Records a successful child TryInvoke against the depth cap. finish_frame
-  // calls this once a child's success is settled in any execution mode, so
-  // the cap counts the same frames whether the mode probed locks (proposal),
-  // replayed a bit (validation), or defaulted one (viewing).
-  void note_try_invoke_success() { ++savepoint_count_; }
+      bool root_commit, SubtransactionID id,
+      SubtransactionMerges const &merges);
 
   void
   collect_storage_deltas(x23::Vec<FlaggedStorageDelta, 0xffffffff> &out) const;
@@ -328,9 +317,8 @@ private:
   x23::Vec<TxEmittedEvent> events_;
   size_t event_count_ = 0;
 
-  // See held_subtransactions() and get_savepoint_count().
+  // See held_subtransactions().
   std::vector<SubtransactionID> held_subtransactions_;
-  uint32_t savepoint_count_ = 0;
 
   // elements modified during the current call frame (and child frames)
   // Keyed by the flat, pre-hashed form: a first touch probes every open frame
@@ -409,11 +397,6 @@ public:
                DbConflictResult *try_invoke_conflict_out = nullptr);
 
   void log_trace_finish(InvocationFrameTrace &trace);
-
-  // Whether a TryInvoke push by the active frame would take the transaction
-  // past max_savepoint_depth: the push needs one subtransaction on top of
-  // those the open frames hold, and one is reserved for the root commit.
-  bool depth_cap_reached() const;
 
   std::optional<ContractAddress> get_msg_sender() const;
 
@@ -556,7 +539,7 @@ private:
   SubtransactionMerges merges_for_push(SubtransactionID id) const;
 
   // Mirrors those merges in every open frame's holdings, after the active
-  // frame's TryInvoke success is settled in any execution mode.
+  // frame's TryInvoke push succeeds.
   void merge_open_frame_savepoints();
 
   std::vector<InvocationFrame> frame_stack_;

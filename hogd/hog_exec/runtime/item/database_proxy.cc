@@ -462,12 +462,13 @@ footprint_bound(FlaggedStorageDelta const &fd)
 
 // Bytes of the try_push_new_subtransaction request that count against the cap
 // but are NOT per-delta: the rpc_msg header, the BlockID and TransactionID
-// args, the StorageDeltaBatch Vec length prefix, the SubtransactionID, and the
-// SubtransactionMerges Vec length prefix. footprint_bound accounts for the
-// FlaggedStorageDeltas themselves, and merges_bound for the merges.
-constexpr size_t kMessageOverhead = kXdrMax<x23::rpc_msg> + kXdrMax<BlockID> +
-                                    kXdrMax<TransactionID> + kXdrWord +
-                                    kXdrMax<SubtransactionID> + kXdrWord;
+// args, the StorageDeltaBatch Vec length prefix, the root flag, the
+// SubtransactionID, and the SubtransactionMerges Vec length prefix.
+// footprint_bound accounts for the FlaggedStorageDeltas themselves, and
+// merges_bound for the merges.
+constexpr size_t kMessageOverhead =
+    kXdrMax<x23::rpc_msg> + kXdrMax<BlockID> + kXdrMax<TransactionID> +
+    kXdrWord + kXdrMax<bool> + kXdrMax<SubtransactionID> + kXdrWord;
 static_assert(kMessageOverhead < kExecToDbMessageCap);
 constexpr size_t kMaxSubtransactionPushFootprint =
     kExecToDbMessageCap - kMessageOverhead;
@@ -497,7 +498,7 @@ merges_bound(SubtransactionMerges const &merges)
 x23::Async<SystemStatus<bool>>
 DatabaseProxy::try_push_new_subtransaction(
     BlockID block_id, TransactionID tx_id, StorageDeltaBatch const &delta_batch,
-    SubtransactionID id, SubtransactionMerges const &merges,
+    bool root, SubtransactionID id, SubtransactionMerges const &merges,
     DbConflictResult *conflict_out, size_t max_message_bytes)
 {
   // Reject (as a concurrency-control conflict -- the existing `false`
@@ -532,9 +533,9 @@ DatabaseProxy::try_push_new_subtransaction(
     }
   }
   try {
-    auto res =
-        co_await client_.try_push_new_subtransaction(block_id, tx_id,
-                                                     delta_batch, id, merges);
+    auto res = co_await client_.try_push_new_subtransaction(block_id, tx_id,
+                                                            delta_batch, root,
+                                                            id, merges);
     co_await default_threadpool().bg();
     switch (res.error()) {
     case RPCError::kRPCNone:
@@ -636,7 +637,7 @@ DatabaseProxy::close_viewing_snapshot(BlockID block_id)
 
 x23::Async<SystemStatus<bool>>
 PerTransactionDatabaseProxy::try_push_current_subtransaction(
-    SubtransactionID id, SubtransactionMerges const &merges)
+    bool root, SubtransactionID id, SubtransactionMerges const &merges)
 {
   if constexpr (is_debug_build()) {
     // Invariant: hog_exec sends at most one delta per key per subtransaction.
@@ -657,7 +658,7 @@ PerTransactionDatabaseProxy::try_push_current_subtransaction(
 
   last_push_conflict_ = DbConflictResult(DbDiagnosticLevel::kDbDiagnosticNone);
   auto r = co_await db_proxy_.try_push_new_subtransaction(
-      block_id_, tx_id_, current_subtransaction_batch_, id, merges,
+      block_id_, tx_id_, current_subtransaction_batch_, root, id, merges,
       &last_push_conflict_, max_subtransaction_output_bytes_);
   current_subtransaction_batch_.clear();
   co_return r;

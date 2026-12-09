@@ -649,7 +649,7 @@ SystemCallHandler::try_commit_transaction()
   }
 
   // Root commit: push the accumulated delta batch in one HogDb subtransaction.
-  // The child TryInvoke depth cap reserves one slot for this push.
+  // HogDb leaves the last savepoint for this push.
   //
   // Validation mode pushes no per-frame subtransactions, so the root frame's
   // try_invoke_frame_count_ must still be 0 here. This is load-bearing: if a
@@ -673,7 +673,8 @@ SystemCallHandler::try_commit_transaction()
   // Nothing to merge: the transaction commits or aborts right after this.
   SubtransactionMerges const no_merges;
   auto r = co_await last_frame.try_acquire_frame_locks(
-      db_proxy_, observations, db_proxy_.next_subtransaction_id(), no_merges);
+      db_proxy_, observations, /*root_commit=*/true,
+      db_proxy_.next_subtransaction_id(), no_merges);
   if (!r.has_value()) {
     co_return co_await abort_after_commit_failure(to_exec_result(
                                                       r.error().code()),
@@ -787,7 +788,7 @@ SystemCallHandler::commit_body_discarded(ExecResult success_result)
   // the transaction is not included.
   add_replay_nonce_delta();
 
-  auto push_res = co_await db_proxy_.try_push_current_subtransaction();
+  auto push_res = co_await db_proxy_.try_push_root_subtransaction();
   if (!push_res.has_value()) {
     // A system error (e.g. a stale block) leaves the HogDb InvokeTX open; abort
     // it before returning, mirroring the root-success lock-push failure path.

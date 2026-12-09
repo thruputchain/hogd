@@ -3,13 +3,11 @@
 #include <algorithm>
 #include <memory>
 #include <span>
-#include <string>
 #include <utility>
 #include <vector>
 
 #include "auth_token.hh"
 #include "ffi_enums.hh"
-#include "hog_exec_constants.hh"
 #include "hogd/base/network_config_params.h"
 #include "hogd/base/types.h"
 #include "hogd/hog_exec/common/status.h"
@@ -279,128 +277,6 @@ TEST_F(InvocationFrameTest, ManualRevertReclaims)
       stack.check_auth_tokens_owned(std::span<uint32_t>{&token_id.value(), 1}));
   ASSERT_NE(stack.lookup_auth_token(token_id.value()), nullptr);
 }
-
-// The ExecutionModeData arms the depth-cap test is parameterized over.
-namespace {
-
-enum class ModeDataArm : uint8_t { kProposal, kValidation, kViewing };
-
-constexpr const char *
-mode_data_arm_name(ModeDataArm arm)
-{
-  switch (arm) {
-  case ModeDataArm::kProposal:
-    return "Proposal";
-  case ModeDataArm::kValidation:
-    return "Validation";
-  case ModeDataArm::kViewing:
-    return "Viewing";
-  }
-  return "Unknown";
-}
-
-} // namespace
-
-// The savepoint cap is a deterministic rule of the frame stack, so it must
-// hold identically in every execution mode. Each mode takes its own arm in
-// finish_frame to decide whether a child succeeded, and a bump missed in one
-// arm lets that mode run past the cap (viewing did, #3943 audit).
-class InvocationFrameDepthCapTest
-  : public InvocationFrameTest,
-    public ::testing::WithParamInterface<ModeDataArm> {
-protected:
-  static NondeterministicProposalData all_true_bits(uint32_t count)
-  {
-    NondeterministicProposalData ndet{};
-    for (uint32_t i = 0; i < (count + 7) / 8; i++) {
-      ndet.nondeterministic_bits.push_back(0xff);
-    }
-    ndet.nondeterministic_bit_count = count;
-    return ndet;
-  }
-
-  // Mode data under which every child TryInvoke that reaches the mode's arm
-  // succeeds: proposal probes locks nothing contends for, validation replays
-  // a true bit per child, and viewing is left to its default of true. Only
-  // the savepoint cap can then fail a child.
-  static ExecutionModeData make_mode_data(ModeDataArm arm, uint32_t try_invokes)
-  {
-    if (arm == ModeDataArm::kValidation) {
-      return ExecutionModeData{std::in_place_type<ValidationModeData>,
-                               all_true_bits(try_invokes)};
-    }
-    if (arm == ModeDataArm::kViewing) {
-      ViewingModeCtor ctor{.proposal_data_segment_ = {}};
-      return ExecutionModeData{std::in_place_type<ViewingModeData>, ctor};
-    }
-    return ProposalModeData{};
-  }
-
-  static void start(InvocationFrameStack &stack, InvokeFlagSet flags)
-  {
-    ASSERT_TRUE(stack.start_frame(make_test_address(1), Calldata{}, flags, {})
-                    .has_value());
-  }
-
-  // Starts and finishes a child TryInvoke of the active frame; returns
-  // whether it committed.
-  static bool try_invoke(InvocationFrameStack &stack,
-                         ExecutionModeData &mode_data)
-  {
-    EXPECT_TRUE(stack
-                    .start_frame(make_test_address(1), Calldata{},
-                                 std::to_underlying(InvokeFlag::TryInvoke), {})
-                    .has_value());
-    auto result = stack.finish_frame(InvokeStatus<void>{}, mode_data)();
-    EXPECT_TRUE(result.has_value());
-    return result.has_value() && result.value().first.result_.has_value();
-  }
-};
-
-// Each successful TryInvoke folds its caller's savepoints into one, so
-// sequential TryInvokes from one frame never approach the cap, however many
-// there are.
-TEST_P(InvocationFrameDepthCapTest, SequentialTryInvokesDoNotAccumulate)
-{
-  static constexpr uint32_t kTryInvokes = kMaxSavepointDepth + 1;
-  ExecutionModeData mode_data = make_mode_data(GetParam(), kTryInvokes);
-
-  InvocationFrameStack stack(nullptr, *per_tx_db_proxy_, kConfigParams);
-  start(stack, 0);
-  for (uint32_t i = 0; i < kTryInvokes; i++) {
-    ASSERT_TRUE(try_invoke(stack, mode_data)) << "iteration " << i;
-  }
-}
-
-// What the cap does bound is savepoints held by open frames at once: one per
-// open frame whose call tree committed a TryInvoke. With a configured depth of
-// 4, one slot reserved for the root commit, the root and two nested frames can
-// hold one each, and a TryInvoke from a third fails.
-TEST_P(InvocationFrameDepthCapTest, TryInvokeFailsOnceOpenFramesHoldTheCap)
-{
-  static constexpr uint32_t kDepth = 4;
-  NetworkConfigParams params{};
-  params.max_savepoint_depth = kDepth;
-  ExecutionModeData mode_data = make_mode_data(GetParam(), kDepth);
-
-  InvocationFrameStack stack(nullptr, *per_tx_db_proxy_, params);
-  start(stack, 0);
-  for (uint32_t open = 0; open < kDepth - 1; open++) {
-    ASSERT_TRUE(try_invoke(stack, mode_data)) << "open frame " << open;
-    start(stack, std::to_underlying(InvokeFlag::TryInvoke));
-  }
-  EXPECT_FALSE(try_invoke(stack, mode_data))
-      << "TryInvoke past the cap must fail deterministically in "
-      << mode_data_arm_name(GetParam());
-}
-
-INSTANTIATE_TEST_SUITE_P(
-    ExecutionModes, InvocationFrameDepthCapTest,
-    ::testing::Values(ModeDataArm::kProposal, ModeDataArm::kValidation,
-                      ModeDataArm::kViewing),
-    [](::testing::TestParamInfo<ModeDataArm> const &info) -> std::string {
-      return mode_data_arm_name(info.param);
-    });
 
 // The savepoints a TryInvoke push asks hog_db to merge: of each open frame's,
 // all but the oldest, with the pushing frame's and the new one counted as its

@@ -66,9 +66,10 @@ public:
   static RPCError abort_transaction(BlockID block, TransactionID tx);
 
   // Create a new subtransaction on top of the current (sub)transaction.
+  // Savepoints are not modeled here, so [root] changes nothing.
   TryPushSubtransactionResult try_push_new_subtransaction(
       BlockID block, TransactionID tx, StorageDeltaBatch const &batch,
-      SubtransactionID id, SubtransactionMerges const &merges);
+      bool root, SubtransactionID id, SubtransactionMerges const &merges);
 
   // Revert one or more subtransactions.
   static RPCError pop_subtransactions(BlockID block, TransactionID tx,

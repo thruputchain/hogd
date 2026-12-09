@@ -135,13 +135,13 @@ public:
   RPCError commit_transaction(BlockID block, TransactionID tx,
                               NewContractBatch new_contracts);
   RPCError abort_transaction(BlockID block, TransactionID tx);
-  // Pushes subtransaction [id]; on success, merges each of [merges] into the
-  // subtransaction below it (see SubtransactionMerges in
+  // [root] marks the root commit's push, the only one that may take the
+  // last savepoint. Pushes subtransaction [id]; on success, merges each of
+  // [merges] into the subtransaction below it (see SubtransactionMerges in
   // executor_to_db_rpc.x).
-  TryPushSubtransactionResult
-  try_push_new_subtransaction(BlockID block, TransactionID tx,
-                              StorageDeltaBatch batch, SubtransactionID id,
-                              SubtransactionMerges const &merges);
+  TryPushSubtransactionResult try_push_new_subtransaction(
+      BlockID block, TransactionID tx, StorageDeltaBatch batch, bool root,
+      SubtransactionID id, SubtransactionMerges const &merges);
   RPCError pop_subtransactions(BlockID block, TransactionID tx,
                                uint32_t popcount);
 

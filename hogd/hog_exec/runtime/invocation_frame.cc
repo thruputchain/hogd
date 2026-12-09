@@ -91,7 +91,6 @@ InvocationFrame::commit_successful_child_frame(InvocationFrame &&frame)
   // A child whose own TryInvoke succeeded already handed its subtransactions
   // over (absorb_merged_savepoints), so this adds none for it.
   held_subtransactions_.append_range(frame.held_subtransactions_);
-  savepoint_count_ += frame.savepoint_count_;
 
   // The tokens forwarded to the child leave this frame now that the child has
   // committed. The tokens it returned join this frame under consecutive new
@@ -173,20 +172,17 @@ x23::Async<SystemStatus<bool>>
 InvocationFrame::try_acquire_frame_locks(
     PerTransactionDatabaseProxy &db_proxy,
     std::map<AddressAndKey, std::vector<QueueEntry>> const &observations,
-    SubtransactionID id, SubtransactionMerges const &merges)
+    bool root_commit, SubtransactionID id, SubtransactionMerges const &merges)
 {
-  // Pushes the accumulated delta batch as HogDb subtransaction [id], after
-  // which hog_db merges [merges] into the subtransactions below them. Returns
+  // Pushes the accumulated delta batch as a HogDb subtransaction. Returns
   // true on a successful lock acquisition, false on contention failure.
   // On success, counts the pushed subtransaction against this frame; the root
   // commit caller (SystemCallHandler::try_commit_transaction) ignores that
   // count, since the root frame is discarded immediately after commit.
   //
-  // The deterministic TryInvoke depth cap (max_savepoint_depth) is NOT enforced
-  // or advanced here; InvocationFrameStack::finish_frame checks it before
-  // calling this for a child TryInvoke frame and bumps the depth afterwards,
-  // in the one place shared by every execution mode. The child cap reserves
-  // one slot for the root commit's subtransaction push.
+  // HogDb enforces the TryInvoke depth limit (max_savepoint_depth): a push
+  // other than the root commit's that would take the last savepoint fails as
+  // a lost lock conflict does.
 
   db_proxy.reserve(modified_items_.size() + new_contract_deployments_.size() +
                    observations.size());
@@ -229,7 +225,8 @@ InvocationFrame::try_acquire_frame_locks(
                        std::to_underlying(StorageDeltaFlags::None));
   }
 
-  auto res = co_await db_proxy.try_push_current_subtransaction(id, merges);
+  auto res = co_await db_proxy.try_push_current_subtransaction(root_commit, id,
+                                                               merges);
   if (!res.has_value()) {
     co_return res.error();
   }
@@ -337,13 +334,7 @@ InvocationFrameStack::finish_frame(InvokeStatus<void> result,
     if (frame_result.is_frame_success() && !manually_reverted) {
       bool acq_success = false;
 
-      if (depth_cap_reached()) {
-        // Deterministic failure across both proposal and validation modes.
-        // No nondeterministic bit is logged or consumed here, so the bit
-        // stream represents only lock-acquisition outcomes.
-        acq_success = false;
-      }
-      else if (std::holds_alternative<ProposalModeData>(execution_mode_data)) {
+      if (std::holds_alternative<ProposalModeData>(execution_mode_data)) {
         static const std::map<AddressAndKey, std::vector<QueueEntry>> no_obs;
         // Owned by this coroutine frame across the push's suspension. Its
         // allocation is contained at the noexcept boundary (#3378); the pop
@@ -360,15 +351,16 @@ InvocationFrameStack::finish_frame(InvokeStatus<void> result,
           frame_stack_.pop_back();
           co_return SystemError{SystemErrorCode::Unrecoverable};
         }
-        auto acq_res =
-            co_await frame_stack_.back().try_acquire_frame_locks(db_proxy_,
-                                                                 no_obs, id,
-                                                                 merges);
+        auto acq_res = co_await frame_stack_.back().try_acquire_frame_locks(
+            db_proxy_, no_obs, /*root_commit=*/false, id, merges);
         if (!acq_res.has_value()) {
           frame_stack_.pop_back();
           co_return acq_res.error();
         }
         acq_success = acq_res.value();
+        if (acq_success) {
+          merge_open_frame_savepoints();
+        }
 
         // Hand the just-attempted push's conflict diagnostic back to the caller
         // so it can be recorded on this frame's trace. None on a successful
@@ -415,15 +407,7 @@ InvocationFrameStack::finish_frame(InvokeStatus<void> result,
         }
       }
 
-      // Each mode above only decides whether the child succeeded; the depth
-      // cap is advanced here so that no mode can settle a success without
-      // counting it. A mode-specific bump was how viewing came to skip the
-      // cap.
-      if (acq_success) {
-        frame_stack_.back().note_try_invoke_success();
-        merge_open_frame_savepoints();
-      }
-      else {
+      if (!acq_success) {
         // If the frame locks were not acquired successfully, then we mark
         // the entire frame as failing.
         try_invoke_failed = true;
@@ -499,19 +483,6 @@ InvocationFrameStack::finish_frame(InvokeStatus<void> result,
 
   co_return SystemStatus<std::pair<InvokeResult, bool>>{
       std::pair{frame_result, manually_reverted}};
-}
-
-bool
-InvocationFrameStack::depth_cap_reached() const
-{
-  uint64_t held = 0;
-  for (auto const &frame : frame_stack_) {
-    held += frame.get_savepoint_count();
-  }
-  // One slot is reserved for the root commit's subtransaction push; a depth
-  // of 0 leaves none for a TryInvoke.
-  return config_params_.max_savepoint_depth == 0 ||
-         held >= config_params_.max_savepoint_depth - 1;
 }
 
 SubtransactionMerges

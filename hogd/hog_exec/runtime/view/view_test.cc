@@ -709,15 +709,13 @@ TEST_F(ViewTest, ViewTryInvokeFailsWhenSuppliedFalse)
             InvocationFrameStatusCode::Return);
 }
 
-// The savepoint cap counts savepoints in a view exactly as it does in proposal
-// and validation: each successful TryInvoke folds its caller's into one, so
-// with every TryInvoke bit defaulting to true a view admits more sequential
-// children than the savepoint depth. The same looper runs under proposal in
-// TryInvokeTest.SequentialTryInvokesPastSavepointDepthCommit, and
-// InvocationFrameDepthCapTest pins where a view does reach the cap.
-TEST_F(ViewTest, ViewSequentialTryInvokesPastSavepointDepth)
+// The child TryInvoke depth cap bounds what proposal pushes to HogDb, and a
+// view pushes nothing: with every TryInvoke bit defaulting to true, a view
+// admits every child. The same looper runs under proposal in
+// TryInvokeTest.SequentialTryInvokesPastSavepointDepthCommit.
+TEST_F(ViewTest, ViewTryInvokeIgnoresSavepointDepthLimit)
 {
-  static constexpr uint32_t kTryInvokes = kMaxSavepointDepth + 1;
+  static constexpr uint32_t kChildCap = kMaxSavepointDepth - 1;
   static constexpr ContractAddress kCallerAddr =
       NativeContractTestFramework::make_contract_address(10);
   static constexpr ContractAddress kCalleeAddr =
@@ -732,7 +730,7 @@ TEST_F(ViewTest, ViewSequentialTryInvokesPastSavepointDepth)
   fns_setup.emplace(
       1, [](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
         uint32_t successes = 0;
-        for (uint32_t i = 0; i < kTryInvokes; i++) {
+        for (uint32_t i = 0; i < kChildCap + 1; i++) {
           CopyableInvokeInputs inputs{
               .entrypoint_id = 0,
               .gas_limit = UINT64_MAX,
@@ -778,8 +776,8 @@ TEST_F(ViewTest, ViewSequentialTryInvokesPastSavepointDepth)
   ASSERT_EQ(buf.size(), sizeof(uint32_t));
   uint32_t successes = 0;
   std::memcpy(&successes, buf.data(), sizeof(successes));
-  EXPECT_EQ(successes, kTryInvokes)
-      << "a view must admit every sequential child TryInvoke";
+  EXPECT_EQ(successes, kChildCap + 1)
+      << "a view must admit every child TryInvoke its bits allow";
 }
 
 // WAI: view mode defaults missing TryInvoke bits to true, so a caller that
