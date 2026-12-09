@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <cassert>
-#include <concepts>
 #include <exception>
 #include <format>
 #include <optional>
@@ -77,110 +76,56 @@ report_rpc_failure(const char *method, std::exception const &e) noexcept
   }
 }
 
-struct VoidMarker {};
-struct NotFoundIsUnrecoverableError {};
-
-constexpr auto
-return_type(auto &&f, auto &&err)
+// The reply codes no RPC expects: kRPCBadBlockID means the chain has moved past
+// the block, which abandons it; anything else is a fault.
+SystemError
+unexpected_rpc_error(RPCError err)
 {
-  if constexpr (requires { f(std::move(get<1>(err))); }) {
-    return f(std::move(get<1>(err)));
+  if (err == RPCError::kRPCBadBlockID) {
+    return SystemError{SystemErrorCode::Abandon};
   }
-  else if constexpr (std::same_as<decltype(f()), void>) {
-    return;
+  error("Unrecoverable: Received unhandled error type from RPC: {}", err);
+  return SystemError{SystemErrorCode::Unrecoverable};
+}
+
+// The reply of an RPC that returns nothing.
+SystemStatus<void>
+void_reply(RPCError err)
+{
+  if (err == RPCError::kRPCNone) {
+    return {};
   }
-  else {
-    return f();
+  return unexpected_rpc_error(err);
+}
+
+// The reply of a lookup, where kRPCNotFound and kRPCStorageWriteFailed mean
+// nothing is stored there.
+template<typename Reply>
+auto
+optional_reply(Reply &res)
+    -> SystemStatus<std::optional<std::remove_cvref_t<decltype(get<1>(res))>>>
+{
+  switch (res.error()) {
+  case RPCError::kRPCNone:
+    return std::make_optional(std::move(get<1>(res)));
+  case RPCError::kRPCNotFound:
+  case RPCError::kRPCStorageWriteFailed:
+    return std::nullopt;
+  default:
+    return unexpected_rpc_error(res.error());
   }
 }
 
-template<typename T>
-concept is_expected_type = requires { typename T::value_type; } &&
-                           requires { typename T::error_type; };
-
-template<typename T>
-constexpr auto
-get_inner_return_type()
+// The reply of an RPC that always answers with a value.
+template<typename Reply>
+auto
+required_reply(Reply &res)
+    -> SystemStatus<std::remove_cvref_t<decltype(get<1>(res))>>
 {
-  if constexpr (is_expected_type<T>) {
-    return typename T::value_type{};
+  if (res.error() == RPCError::kRPCNone) {
+    return std::move(get<1>(res));
   }
-  else if constexpr (std::same_as<T, void>) {
-    return;
-  }
-  else {
-    return T{};
-  }
-}
-
-template<auto NullValue>
-constexpr auto
-to_system_error_code(auto err, auto &&f)
-{
-  constexpr bool kHasReturnType = requires { f(std::move(get<1>(err))); };
-  using return_type = decltype(return_type(f, err));
-  using inner_return_type = decltype(get_inner_return_type<return_type>());
-
-  return [&] -> SystemStatus<inner_return_type> {
-    RPCError err_code;
-    if constexpr (kHasReturnType) {
-      err_code = err.error();
-    }
-    else {
-      err_code = err;
-    }
-
-    switch (err_code) {
-    case RPCError::kRPCNone:
-      if constexpr (kHasReturnType) {
-        return SystemStatus<inner_return_type>{f(std::move(get<1>(err)))};
-      }
-      else {
-        static_assert(std::is_same_v<decltype(err), RPCError>);
-        if constexpr (std::same_as<decltype(f()), void>) {
-          return SystemStatus<void>{};
-        }
-        else {
-          return f();
-        }
-      }
-    case RPCError::kRPCStorageWriteFailed:
-    case RPCError::kRPCNotFound:
-      // can't directly combine these branches; f() isn't a valid expression in
-      // the first case
-      //
-      // NOLINTBEGIN(bugprone-branch-clone)
-      if constexpr (std::same_as<decltype(NullValue),
-                                 NotFoundIsUnrecoverableError>) {
-        error("Unrecoverable: Received RPCNotFound or RPCStorageWriteFailed on "
-              "unexpected rpc: {}",
-              err_code);
-        return SystemError{SystemErrorCode::Unrecoverable};
-      }
-      else if constexpr (kHasReturnType) {
-        return SystemStatus<return_type>{NullValue};
-      }
-      else if constexpr (!std::same_as<decltype(f()), void>) {
-        return SystemStatus<return_type>{NullValue};
-      }
-      // NOLINTEND(bugprone-branch-clone)
-      else {
-        // This should never happen -- none of the rpc errors that have a return
-        // type of void should return this kind of error code.
-        assert(false);
-        error("Unrecoverable: Received RPCNotFound or RPCStorageWriteFailed on "
-              "unexpected rpc: {}",
-              err_code);
-        return SystemError{SystemErrorCode::Unrecoverable};
-      }
-    case RPCError::kRPCBadBlockID:
-      return SystemError{SystemErrorCode::Abandon};
-    default:
-      error("Unrecoverable: Received unhandled error type from RPC: {}",
-            err_code);
-      return SystemError{SystemErrorCode::Unrecoverable};
-    }
-  }();
+  return unexpected_rpc_error(res.error());
 }
 
 } // namespace
@@ -227,10 +172,7 @@ DatabaseProxy::get_snapshot_item(BlockID block_id, AddressAndKey addrkey)
   try {
     auto res = co_await client_.get_snapshot_item(block_id, addrkey);
     co_await default_threadpool().bg();
-    co_return to_system_error_code<std::nullopt>(
-        res, [](WireStorageItem &&x) -> std::optional<WireStorageItem> {
-          return std::make_optional<WireStorageItem>(std::move(x));
-        });
+    co_return optional_reply(res);
   } catch (std::exception const &e) {
     report_rpc_failure("get_snapshot_item", e);
     co_return SystemError{SystemErrorCode::Unrecoverable};
@@ -243,9 +185,7 @@ DatabaseProxy::get_contract(BlockID block_id, SHA256Hash const &contract_hash)
   try {
     auto res = co_await client_.get_contract(block_id, contract_hash);
     co_await default_threadpool().bg();
-    co_return to_system_error_code<std::nullopt>(res, [](Contract &&x) {
-      return std::make_optional<Contract>(std::move(x));
-    });
+    co_return optional_reply(res);
   } catch (std::exception const &e) {
     report_rpc_failure("get_contract", e);
     co_return SystemError{SystemErrorCode::Unrecoverable};
@@ -258,10 +198,7 @@ DatabaseProxy::get_deployment(BlockID block_id, ContractAddress const &addr)
   try {
     auto res = co_await client_.get_deployment(block_id, addr);
     co_await default_threadpool().bg();
-    co_return to_system_error_code<std::nullopt>(
-        res, [](DeployedContractHash &&x) {
-          return std::make_optional<DeployedContractHash>(std::move(x));
-        });
+    co_return optional_reply(res);
   } catch (std::exception const &e) {
     report_rpc_failure("get_deployment", e);
     co_return SystemError{SystemErrorCode::Unrecoverable};
@@ -278,10 +215,7 @@ DatabaseProxy::get_next_retrocausal_queue_block(BlockID block_id,
         co_await client_.get_next_retrocausal_queue_block(block_id, addrkey,
                                                           search_start_number);
     co_await default_threadpool().bg();
-    co_return to_system_error_code<std::nullopt>(
-        res, [](RetrocausalQueueBlock &&x) {
-          return std::make_optional<RetrocausalQueueBlock>(std::move(x));
-        });
+    co_return optional_reply(res);
   } catch (std::exception const &e) {
     report_rpc_failure("get_next_retrocausal_queue_block", e);
     co_return SystemError{SystemErrorCode::Unrecoverable};
@@ -298,9 +232,7 @@ DatabaseProxy::get_concurrent_retrocausal_queue_entry(BlockID block_id,
         co_await client_.get_concurrent_retrocausal_queue_entry(block_id,
                                                                 addrkey, index);
     co_await default_threadpool().bg();
-    co_return to_system_error_code<std::nullopt>(res, [](QueueEntry &&x) {
-      return std::make_optional<QueueEntry>(std::move(x));
-    });
+    co_return optional_reply(res);
   } catch (std::exception const &e) {
     report_rpc_failure("get_concurrent_retrocausal_queue_entry", e);
     co_return SystemError{SystemErrorCode::Unrecoverable};
@@ -315,26 +247,12 @@ DatabaseProxy::commit_transaction(BlockID block_id, TransactionID tx_id,
     auto res =
         co_await client_.commit_transaction(block_id, tx_id, new_contracts);
     co_await default_threadpool().bg();
-    co_return to_system_error_code<VoidMarker{}>(res, [] {});
+    co_return void_reply(res);
   } catch (std::exception const &e) {
-    // commit_transaction runs on a detached executor worker; any escaping
-    // exception terminates hog_exec. Contain every failure here and return a
-    // structured Unrecoverable result instead. This covers:
-    //   - x23::XdrBadInput   -- client-side, oversized new contract batch
-    //   - x23::XdrCallFailed -- server-side SYSTEM_ERR (e.g. HogDb's contract
-    //                           rehash throwing while re-serializing a
-    //                           Contract)
-    //   - std::bad_alloc     -- local OOM, e.g. while serializing the request
-    // The diagnostic itself allocates while formatting and can throw again
-    // under the same memory pressure, so guard it and fall back to the
-    // no-allocation reporter before returning (cf. syscall_invoke.cc, #2719).
-    try {
-      error("Unrecoverable: commit_transaction failed "
-            "(transport/serialization/allocation failure): {}",
-            e.what());
-    } catch (...) {
-      report_dropped_log("commit_transaction failure diagnostic");
-    }
+    // Runs on a detached executor worker, where an escaping exception
+    // terminates hog_exec. XdrBadInput here is an oversized new contract
+    // batch; XdrCallFailed can be HogDb's contract rehash throwing.
+    report_rpc_failure("commit_transaction", e);
     co_return SystemError{SystemErrorCode::Unrecoverable};
   }
 }
@@ -345,7 +263,7 @@ DatabaseProxy::abort_transaction(BlockID block_id, TransactionID tx_id)
   try {
     auto res = co_await client_.abort_transaction(block_id, tx_id);
     co_await default_threadpool().bg();
-    co_return to_system_error_code<VoidMarker{}>(res, [] {});
+    co_return void_reply(res);
   } catch (std::exception const &e) {
     report_rpc_failure("abort_transaction", e);
     co_return SystemError{SystemErrorCode::Unrecoverable};
@@ -528,27 +446,13 @@ DatabaseProxy::try_push_new_subtransaction(
         *conflict_out = std::move(res.conflict());
       }
       co_return false;
-    case RPCError::kRPCBadBlockID:
-      co_return SystemError{SystemErrorCode::Abandon};
     default:
-      error("Unrecoverable: Received unhandled error type from RPC: {}",
-            res.error());
-      co_return SystemError{SystemErrorCode::Unrecoverable};
+      co_return unexpected_rpc_error(res.error());
     }
   } catch (std::exception const &e) {
-    // Same containment as commit_transaction: this runs on a detached executor
-    // worker, so contain every failure -- XdrBadInput (oversized delta batch),
-    // XdrCallFailed (server-side SYSTEM_ERR), and std::bad_alloc (local OOM) --
-    // and return a structured result. The diagnostic allocates and can throw
-    // again under memory pressure, so guard it with the no-allocation reporter
-    // before returning (cf. syscall_invoke.cc, #2719).
-    try {
-      error("Unrecoverable: try_push_new_subtransaction failed "
-            "(transport/serialization/allocation failure): {}",
-            e.what());
-    } catch (...) {
-      report_dropped_log("try_push_new_subtransaction failure diagnostic");
-    }
+    // Runs on a detached executor worker, as commit_transaction does.
+    // XdrBadInput here is an oversized delta batch.
+    report_rpc_failure("try_push_new_subtransaction", e);
     co_return SystemError{SystemErrorCode::Unrecoverable};
   }
 }
@@ -560,7 +464,7 @@ DatabaseProxy::pop_subtransactions(BlockID block_id, TransactionID tx_id,
   try {
     auto res = co_await client_.pop_subtransactions(block_id, tx_id, count);
     co_await default_threadpool().bg();
-    co_return to_system_error_code<VoidMarker{}>(res, [] {});
+    co_return void_reply(res);
   } catch (std::exception const &e) {
     report_rpc_failure("pop_subtransactions", e);
     co_return SystemError{SystemErrorCode::Unrecoverable};
@@ -573,17 +477,14 @@ DatabaseProxy::get_db_tip(BlockID block_id, BlockHeight block_height)
   try {
     auto res = co_await client_.get_db_tip(block_id, block_height);
     co_await default_threadpool().bg();
-    co_return to_system_error_code<NotFoundIsUnrecoverableError{}>(
-        res, [block_id](DbTip &&x) -> SystemStatus<DbTip> {
-          if (x.id == block_id) {
-            error(
-                "Unrecoverable: Received DbTip with block id equal to current "
-                "block id: {} (should be parent ID)",
-                x.id);
-            return SystemError{SystemErrorCode::Unrecoverable};
-          }
-          return x;
-        });
+    auto tip = required_reply(res);
+    if (tip.has_value() && tip->id == block_id) {
+      error("Unrecoverable: Received DbTip with block id equal to current "
+            "block id: {} (should be parent ID)",
+            tip->id);
+      co_return SystemError{SystemErrorCode::Unrecoverable};
+    }
+    co_return tip;
   } catch (std::exception const &e) {
     report_rpc_failure("get_db_tip", e);
     co_return SystemError{SystemErrorCode::Unrecoverable};
@@ -596,9 +497,7 @@ DatabaseProxy::open_viewing_snapshot()
   try {
     auto res = co_await client_.open_viewing_snapshot();
     co_await default_threadpool().bg();
-    co_return to_system_error_code<NotFoundIsUnrecoverableError{}>(
-        res,
-        [](ViewingSnapshot &&x) -> SystemStatus<ViewingSnapshot> { return x; });
+    co_return required_reply(res);
   } catch (std::exception const &e) {
     report_rpc_failure("open_viewing_snapshot", e);
     co_return SystemError{SystemErrorCode::Unrecoverable};
@@ -611,7 +510,7 @@ DatabaseProxy::close_viewing_snapshot(BlockID block_id)
   try {
     auto res = co_await client_.close_viewing_snapshot(block_id);
     co_await default_threadpool().bg();
-    co_return to_system_error_code<VoidMarker{}>(res, [] {});
+    co_return void_reply(res);
   } catch (std::exception const &e) {
     report_rpc_failure("close_viewing_snapshot", e);
     co_return SystemError{SystemErrorCode::Unrecoverable};
