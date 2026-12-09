@@ -118,22 +118,7 @@ NativeContractTestFramework::reject_block(BlockExecutionMode mode)
 
   close_event_block(block_number_);
   // dbtip_block_id_ unchanged — block was not committed.
-  block_number_++;
-
-  {
-    auto r =
-        coord_wrapper_->client().dbsched_create_snapshot(dbtip_block_id_,
-                                                         block_number_, mode);
-    if (r != DbSchedResult::DbSchedResultOK) {
-      panic("reject_block: dbsched_create_snapshot failed: {}", r);
-    }
-  }
-  open_event_block(block_number_);
-
-  storage_snapshot_cache_ =
-      std::make_shared<StorageSnapshotCache>(block_number_,
-                                             get_block_execution_context(),
-                                             *db_proxy_);
+  open_block(mode);
 }
 
 StorageShortHash
@@ -160,22 +145,7 @@ NativeContractTestFramework::discard_block(BlockExecutionMode mode)
   }
 
   close_event_block(block_number_);
-  block_number_++;
-
-  {
-    auto r =
-        coord_wrapper_->client().dbsched_create_snapshot(dbtip_block_id_,
-                                                         block_number_, mode);
-    if (r != DbSchedResult::DbSchedResultOK) {
-      panic("discard_block: dbsched_create_snapshot failed: {}", r);
-    }
-  }
-  open_event_block(block_number_);
-
-  storage_snapshot_cache_ =
-      std::make_unique<StorageSnapshotCache>(block_number_,
-                                             get_block_execution_context(),
-                                             *db_proxy_);
+  open_block(mode);
 
   return closed_hash;
 }
