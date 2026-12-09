@@ -79,12 +79,6 @@ empty_return_entry(GasAmount gas)
 // NOLINTNEXTLINE(misc-use-internal-linkage)
 class ErrorTraceTest : public ::testing::Test,
                        public NativeContractTestFramework {
-public:
-  ErrorTraceTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
 protected:
   Rv32Context runtime_context_;
 

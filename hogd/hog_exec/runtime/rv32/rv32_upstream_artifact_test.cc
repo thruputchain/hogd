@@ -205,12 +205,6 @@ make_root_transaction(GasAmount gas_limit)
 class Rv32UpstreamArtifactTest
   : public ::testing::TestWithParam<UpstreamArtifactCase>,
     public NativeContractTestFramework {
-public:
-  Rv32UpstreamArtifactTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
 protected:
   void install_contract(std::shared_ptr<const Contract> const &contract)
   {

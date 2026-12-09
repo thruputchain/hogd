@@ -32,13 +32,7 @@ namespace hogd {
 // no report may be sent.
 // NOLINTNEXTLINE(misc-use-internal-linkage)
 class TxFailureReportTest : public ::testing::Test,
-                            public NativeContractTestFramework {
-public:
-  TxFailureReportTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-};
+                            public NativeContractTestFramework {};
 
 TEST_F(TxFailureReportTest, NonDeterministicFailureForwardsOneReport)
 {

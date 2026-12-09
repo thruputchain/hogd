@@ -45,12 +45,6 @@ namespace hogd {
 
 class ReadOnlyTest : public ::testing::Test,
                      public NativeContractTestFramework {
-public:
-  ReadOnlyTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
 protected:
   void SetUp() override
   {

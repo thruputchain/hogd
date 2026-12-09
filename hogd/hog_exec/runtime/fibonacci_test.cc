@@ -32,12 +32,6 @@ namespace hogd {
 
 class FibonacciTest : public ::testing::Test,
                       public NativeContractTestFramework {
-public:
-  FibonacciTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
 protected:
   static std::unique_ptr<RuntimeContext> make_context()
   {

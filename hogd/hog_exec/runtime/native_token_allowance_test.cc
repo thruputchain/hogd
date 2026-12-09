@@ -52,12 +52,6 @@ namespace hogd {
 
 class NativeTokenAllowanceTest : public ::testing::Test,
                                  public NativeContractTestFramework {
-public:
-  NativeTokenAllowanceTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
 protected:
   void SetUp() override
   {

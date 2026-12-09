@@ -22,12 +22,6 @@ namespace hogd {
 // NOLINTNEXTLINE(misc-use-internal-linkage)
 class AuthClaimTestFixture : public ::testing::Test,
                              public NativeContractTestFramework {
-public:
-  AuthClaimTestFixture()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
 protected:
   static std::unique_ptr<RuntimeContext> make_context()
   {

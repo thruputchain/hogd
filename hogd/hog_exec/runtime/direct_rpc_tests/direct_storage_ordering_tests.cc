@@ -29,11 +29,6 @@ namespace hogd {
 class DirectStorageOrderingTest : public ::testing::Test,
                                   public NativeContractTestFramework {
 public:
-  DirectStorageOrderingTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
   void SetUp() override { cost_model_ = get_default_cost_model(); }
 
   const StorageCostModel *cost_model_;

@@ -798,12 +798,6 @@ make_root_transaction(GasAmount gas_limit, Runtime::MethodID method_id = 0,
 
 class Rv32RuntimeContextTest : public ::testing::Test,
                                public NativeContractTestFramework {
-public:
-  Rv32RuntimeContextTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
 protected:
   void install_contract(std::shared_ptr<const Contract> const &contract)
   {

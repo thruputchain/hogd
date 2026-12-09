@@ -54,12 +54,6 @@ namespace hogd {
 // NOLINTNEXTLINE(misc-use-internal-linkage)
 class TryInvokeTest : public ::testing::Test,
                       public NativeContractTestFramework {
-public:
-  TryInvokeTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
 protected:
   void SetUp() override {}
 

@@ -39,12 +39,6 @@ namespace hogd {
 // NOLINTNEXTLINE(misc-use-internal-linkage)
 class InvokeErrorHandlingTest : public ::testing::Test,
                                 public NativeContractTestFramework {
-public:
-  InvokeErrorHandlingTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
 protected:
   void SetUp() override {}
 };

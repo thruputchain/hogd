@@ -26,11 +26,6 @@ namespace hogd {
 class ReferenceLeakTest : public ::testing::Test,
                           public NativeContractTestFramework {
 public:
-  ReferenceLeakTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
   constexpr static auto make_addrkey(ContractAddress contract_addr,
                                      std::string_view key)
   {

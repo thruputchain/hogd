@@ -28,12 +28,6 @@ namespace hogd {
 // NOLINTNEXTLINE(misc-use-internal-linkage)
 class AuthWeightTests : public ::testing::Test,
                         public NativeContractTestFramework {
-public:
-  AuthWeightTests()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
 protected:
   using auth_weight_test_meta =
       ContractTraitMeta<auth_weight_test::AuthWeightTest>;

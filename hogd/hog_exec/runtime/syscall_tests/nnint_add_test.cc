@@ -35,12 +35,6 @@ namespace hogd {
 // NOLINTNEXTLINE(misc-use-internal-linkage)
 class NNIntAddTest : public ::testing::Test,
                      public NativeContractTestFramework {
-public:
-  NNIntAddTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
 protected:
   void SetUp() override {}
 

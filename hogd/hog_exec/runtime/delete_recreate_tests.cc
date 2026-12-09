@@ -42,12 +42,6 @@ namespace hogd {
 // NOLINTNEXTLINE(misc-use-internal-linkage)
 class DeleteRecreateTest : public ::testing::Test,
                            public NativeContractTestFramework {
-public:
-  DeleteRecreateTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
 protected:
   void SetUp() override {}
 };

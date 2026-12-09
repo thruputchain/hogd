@@ -442,12 +442,6 @@ private:
 
 class Rv32PairHistogramTest : public ::testing::Test,
                               public NativeContractTestFramework {
-public:
-  Rv32PairHistogramTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
 protected:
   TracingRv32Context runtime_context_;
   std::map<std::string, PairHistogram> histograms_;

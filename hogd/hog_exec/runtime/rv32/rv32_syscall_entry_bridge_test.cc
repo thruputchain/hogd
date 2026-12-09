@@ -132,12 +132,6 @@ make_syscall_program(std::initializer_list<int32_t> arg_regs)
 // NOLINTNEXTLINE(misc-multiple-inheritance)
 class Rv32SyscallEntryBridgeTest : public ::testing::Test,
                                    public NativeContractTestFramework {
-public:
-  Rv32SyscallEntryBridgeTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
 protected:
   void SetUp() override { runtime_context_ = make_hog_exec_context(); }
 

@@ -107,12 +107,6 @@ expect_rejected_before_child_frame(SyscallTrace const &record,
 // NOLINTNEXTLINE(misc-use-internal-linkage)
 class InvokeMalformedTokensRv32Test : public ::testing::Test,
                                       public NativeContractTestFramework {
-public:
-  InvokeMalformedTokensRv32Test()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
 protected:
   using contract_meta = ContractTraitMeta<
       invoke_malformed_tokens_test::InvokeMalformedTokensTest>;

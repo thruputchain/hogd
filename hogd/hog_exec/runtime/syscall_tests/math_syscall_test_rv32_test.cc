@@ -89,12 +89,6 @@ u128_le(uint128_t value)
 // NOLINTNEXTLINE(misc-use-internal-linkage)
 class MathSyscallTestRv32Test : public ::testing::Test,
                                 public NativeContractTestFramework {
-public:
-  MathSyscallTestRv32Test()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
 protected:
   using math_syscall_test_meta =
       ContractTraitMeta<math_syscall_test::MathSyscallTest>;

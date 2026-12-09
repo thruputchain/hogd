@@ -28,11 +28,6 @@ using namespace std::string_literals;
 class DirectBytestringTest : public ::testing::Test,
                              public NativeContractTestFramework {
 public:
-  DirectBytestringTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
   void SetUp() override { cost_model_ = get_default_cost_model(); }
 
   static auto make_addrkey(ContractAddress contract_addr, std::string_view key)

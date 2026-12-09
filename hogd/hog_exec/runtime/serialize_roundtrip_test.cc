@@ -42,12 +42,6 @@ namespace hogd {
 // NOLINTNEXTLINE(misc-multiple-inheritance,misc-use-internal-linkage)
 class SerializeRoundtripTest : public ::testing::Test,
                                public NativeContractTestFramework {
-public:
-  SerializeRoundtripTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
 protected:
   void SetUp() override
   {

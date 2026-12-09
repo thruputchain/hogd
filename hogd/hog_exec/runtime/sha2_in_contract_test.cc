@@ -23,12 +23,6 @@ namespace hogd {
 // NOLINTNEXTLINE(misc-use-internal-linkage)
 class Sha2InContractTest : public ::testing::Test,
                            public NativeContractTestFramework {
-public:
-  Sha2InContractTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
 protected:
   void SetUp() override
   {

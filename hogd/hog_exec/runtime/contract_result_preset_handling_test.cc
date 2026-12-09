@@ -113,12 +113,6 @@ make_caller_contract()
 // NOLINTNEXTLINE(misc-use-internal-linkage)
 class ContractResultPresetHandlingTest : public ::testing::Test,
                                          public NativeContractTestFramework {
-public:
-  ContractResultPresetHandlingTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
 protected:
   void SetUp() override { initialize(); }
 

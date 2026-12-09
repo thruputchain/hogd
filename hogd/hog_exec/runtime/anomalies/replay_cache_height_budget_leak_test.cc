@@ -42,11 +42,6 @@ namespace hogd {
 class ReplayCacheHeightBudgetLeakTest : public ::testing::Test,
                                         public NativeContractTestFramework {
 public:
-  ReplayCacheHeightBudgetLeakTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
   auto make_new_per_tx_db_proxy()
   {
     return NativeContractTestFramework::make_new_per_tx_db_proxy(UINT64_MAX);

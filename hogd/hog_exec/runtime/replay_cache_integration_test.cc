@@ -40,11 +40,6 @@ namespace hogd {
 class ReplayCacheIntegrationTest : public ::testing::Test,
                                    public NativeContractTestFramework {
 public:
-  ReplayCacheIntegrationTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
   // method 0: success (no-op)
   // method 1: manual revert
   // method 2: deterministic fault

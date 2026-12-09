@@ -38,13 +38,7 @@ namespace hogd {
 
 // NOLINTNEXTLINE(misc-use-internal-linkage)
 class SyscallAuthConfigTest : public ::testing::Test,
-                              public NativeContractTestFramework {
-public:
-  SyscallAuthConfigTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-};
+                              public NativeContractTestFramework {};
 
 // Test WriteAddressRequiredWeight with a valid weight value
 TEST_F(SyscallAuthConfigTest, WriteAddressRequiredWeightSuccess)

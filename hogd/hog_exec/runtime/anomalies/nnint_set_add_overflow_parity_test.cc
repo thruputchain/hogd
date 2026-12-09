@@ -47,11 +47,6 @@ namespace hogd {
 class NNIntSetAddOverflowParityTest : public ::testing::Test,
                                       public NativeContractTestFramework {
 public:
-  NNIntSetAddOverflowParityTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
   void SetUp() override
   {
     auto contract_xdr = make_native_contract(0);

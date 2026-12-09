@@ -48,12 +48,6 @@ namespace hogd {
 
 // NOLINTNEXTLINE(misc-use-internal-linkage)
 class TracingTest : public ::testing::Test, public NativeContractTestFramework {
-public:
-  TracingTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
 protected:
   std::unique_ptr<RuntimeContext> runtime_context_;
 

@@ -27,11 +27,6 @@ namespace hogd {
 class DirectAuthDataTest : public ::testing::Test,
                            public NativeContractTestFramework {
 public:
-  DirectAuthDataTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
   void SetUp() override { cost_model_ = get_default_cost_model(); }
 
   static auto make_pk_config(Weight w)

@@ -179,12 +179,6 @@ public:
 // NOLINTNEXTLINE(misc-use-internal-linkage)
 class SyscallOutputTraceTest : public ::testing::Test,
                                public NativeContractTestFramework {
-public:
-  SyscallOutputTraceTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
 protected:
   constexpr static GasAmount kGasLimit = 100'000;
   constexpr static ContractAddress kAddr = make_contract_address(0);

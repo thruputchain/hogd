@@ -52,13 +52,7 @@ namespace hogd {
 
 // NOLINTNEXTLINE(misc-use-internal-linkage)
 class ManualRevertTest : public ::testing::Test,
-                         public NativeContractTestFramework {
-public:
-  ManualRevertTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-};
+                         public NativeContractTestFramework {};
 
 // NOLINTBEGIN(bugprone-unchecked-optional-access)
 

@@ -251,12 +251,6 @@ from_hex(std::string_view hex)
 // NOLINTNEXTLINE(misc-use-internal-linkage)
 class TraceShapeTest : public ::testing::Test,
                        public NativeContractTestFramework {
-public:
-  TraceShapeTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
 protected:
   Rv32Context runtime_context_;
 

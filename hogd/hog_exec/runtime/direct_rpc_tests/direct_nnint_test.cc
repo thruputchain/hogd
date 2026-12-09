@@ -17,11 +17,6 @@ namespace hogd {
 class DirectNNIntTest : public ::testing::Test,
                         public NativeContractTestFramework {
 public:
-  DirectNNIntTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
   static auto make_addrkey(ContractAddress contract_addr, std::string_view key)
   {
     return make_contract_data_addrkey(contract_addr, key);

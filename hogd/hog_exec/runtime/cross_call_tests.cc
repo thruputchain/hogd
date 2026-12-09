@@ -20,12 +20,6 @@ namespace hogd {
 
 class CrossCallTests : public ::testing::Test,
                        public NativeContractTestFramework {
-public:
-  CrossCallTests()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
 protected:
   void SetUp() override
   {

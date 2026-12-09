@@ -60,11 +60,6 @@ namespace hogd {
 class NativeRv32TokenEventParityTest : public ::testing::Test,
                                        public NativeContractTestFramework {
 public:
-  NativeRv32TokenEventParityTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
   // Actor addresses, shared identically across both the rv32 and native runs so
   // that the only legitimate difference between emitted events is the emitting
   // contract address.

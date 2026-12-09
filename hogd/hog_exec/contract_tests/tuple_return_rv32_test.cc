@@ -45,11 +45,6 @@ namespace hogd {
 class TupleReturnRv32Test : public ::testing::Test,
                             public NativeContractTestFramework {
 public:
-  TupleReturnRv32Test()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
   template<StringLiteral MethodName, typename Expect, typename... Args>
   static x23::Async<InvokeStatus<void>>
   check_result(NativeSyscallContext &ctx, Expect const &expected, Args... args)

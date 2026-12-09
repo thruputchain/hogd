@@ -36,12 +36,6 @@ namespace hogd {
 
 class NNIntGetTest : public ::testing::Test,
                      public NativeContractTestFramework {
-public:
-  NNIntGetTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
 protected:
   static InvokeStatus<void>
   check_nnint_get_result(std::optional<int128_t> res_base, int128_t res_add,

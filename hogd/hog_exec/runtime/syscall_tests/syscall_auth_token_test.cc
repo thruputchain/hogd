@@ -38,12 +38,6 @@ namespace hogd {
 
 class SyscallAuthTokenTest : public ::testing::Test,
                              public NativeContractTestFramework {
-public:
-  SyscallAuthTokenTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
 protected:
   void SetUp() override
   {
@@ -402,12 +396,6 @@ TEST_F(SyscallAuthTokenTest, ConsumeNestedAuthTokens)
 
 class SyscallAuthTokenExpiryTest : public ::testing::Test,
                                    public NativeContractTestFramework {
-public:
-  SyscallAuthTokenExpiryTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
 protected:
   void SetUp() override
   {

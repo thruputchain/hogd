@@ -36,12 +36,6 @@ namespace hogd {
 // NOLINTNEXTLINE(misc-use-internal-linkage)
 class GetContractHashTest : public ::testing::Test,
                             public NativeContractTestFramework {
-public:
-  GetContractHashTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
 protected:
   using Methods =
       std::unordered_map<Runtime::MethodID, NativeContract::function_t>;

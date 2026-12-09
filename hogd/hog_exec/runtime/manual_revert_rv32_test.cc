@@ -40,12 +40,6 @@ namespace hogd {
 
 class ManualRevertRv32Test : public ::testing::Test,
                              public NativeContractTestFramework {
-public:
-  ManualRevertRv32Test()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
 protected:
   void SetUp() override
   {

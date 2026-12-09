@@ -23,12 +23,6 @@ namespace hogd {
 
 class SyscallParseHardeningRv32Test : public ::testing::Test,
                                       public NativeContractTestFramework {
-public:
-  SyscallParseHardeningRv32Test()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
 protected:
   void SetUp() override
   {

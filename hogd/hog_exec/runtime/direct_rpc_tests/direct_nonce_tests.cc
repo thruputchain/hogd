@@ -19,11 +19,6 @@ namespace hogd {
 class DirectNonceTests : public ::testing::Test,
                          public NativeContractTestFramework {
 public:
-  DirectNonceTests()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
   void SetUp() override { cost_model_ = get_default_cost_model(); }
 
   StorageCostModel const *cost_model_;

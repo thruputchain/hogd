@@ -73,11 +73,6 @@ static_assert(
 class SyscallErrorHandlingTest : public ::testing::Test,
                                  public NativeContractTestFramework {
 public:
-  SyscallErrorHandlingTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
   constexpr static Invocation kPlaceholderInvocation = {
       .invoked_address = make_contract_address(0),
       .entrypoint = ContractEntrypointID{},

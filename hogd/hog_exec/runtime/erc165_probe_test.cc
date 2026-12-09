@@ -48,12 +48,6 @@ interface_id_of()
 // NOLINTNEXTLINE(misc-use-internal-linkage)
 class Erc165ProbeTest : public ::testing::Test,
                         public NativeContractTestFramework {
-public:
-  Erc165ProbeTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
 protected:
   using probe_meta = ContractTraitMeta<erc165_probe::Erc165Probe>;
 

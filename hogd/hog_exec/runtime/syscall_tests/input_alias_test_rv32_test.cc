@@ -26,12 +26,6 @@ namespace hogd {
 // NOLINTNEXTLINE(misc-use-internal-linkage)
 class InputAliasTestRv32Test : public ::testing::Test,
                                public NativeContractTestFramework {
-public:
-  InputAliasTestRv32Test()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
 protected:
   using input_alias_test_meta =
       ContractTraitMeta<input_alias_test::InputAliasTest>;

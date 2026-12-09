@@ -37,11 +37,6 @@ namespace hogd {
 class BlockCancelTest : public ::testing::Test,
                         public NativeContractTestFramework {
 public:
-  BlockCancelTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
   constexpr static ContractAddress kContractAddress = make_contract_address(0);
 
   auto make_new_per_tx_db_proxy()

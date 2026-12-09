@@ -410,12 +410,6 @@ run_step(NativeSyscallContext &ctx, Step const &step)
 // NOLINTNEXTLINE(misc-use-internal-linkage)
 class StorageFlagsTest : public ::testing::Test,
                          public NativeContractTestFramework {
-public:
-  StorageFlagsTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
 protected:
   void SetUp() override
   {
