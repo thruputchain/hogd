@@ -473,10 +473,13 @@ TEST_F(DirectStalenessTest, FreshViewingSnapshotSeesNewlyDeployedContract)
   ASSERT_TRUE(fresh_contract.has_value());
   EXPECT_NE(fresh_contract.value(), nullptr);
 
-  // The deployment names the contract the hash lookup found, and a native
-  // contract has no translation.
-  EXPECT_EQ(fresh_deploy.value()->hash, deployed_hash);
-  EXPECT_FALSE(fresh_contract.value()->prepared.rv32.has_value());
+  // The deployment entry back-points at the same cached contract entry the
+  // direct hash lookup returns, and a native contract has no translation.
+  auto fresh_deploy_ptr = cache2.try_get_deployed_contract(contract_addr)();
+  ASSERT_TRUE(fresh_deploy_ptr.has_value());
+  ASSERT_NE(fresh_deploy_ptr.value(), nullptr);
+  EXPECT_EQ(fresh_deploy_ptr.value()->entry, fresh_contract.value());
+  EXPECT_FALSE(fresh_deploy_ptr.value()->entry->prepared.rv32.has_value());
 
   EXPECT_TRUE(get_db_proxy()
                   .close_viewing_snapshot(snap2->viewing_block_id)()

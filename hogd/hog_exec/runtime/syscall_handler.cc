@@ -1477,24 +1477,18 @@ x23::Async<SystemStatus<std::unique_ptr<Runtime>>>
 SystemCallHandler::resolve_runtime(ContractAddress const &addr,
                                    GasAmount &load_gas)
 {
-  // Check the snapshot for a deployed contract; on a hit, load its (eagerly
-  // translated) code.
+  // Check the snapshot for a deployed contract; on a hit, the returned entry
+  // carries the back-pointer to its (eagerly translated) code.
   load_gas += note_deployment_load(addr);
   auto deployed_expect =
       co_await snapshot_cache_.try_get_deployed_contract(addr);
   if (!deployed_expect) {
     co_return deployed_expect.error();
   }
-  const DeployedContractHash *deployed = *deployed_expect;
+  const DeployedContract *deployed = *deployed_expect;
   if (deployed != nullptr) {
-    load_gas += note_contract_load(deployed->hash);
-    auto entry =
-        co_await snapshot_cache_.try_get_contract_entry(deployed->hash);
-    if (!entry) {
-      co_return entry.error();
-    }
-    co_return co_await runtime_context_.make_new_runtime(
-        DeployedContract{*deployed, *entry}, this);
+    load_gas += note_contract_load(deployed->hash.hash);
+    co_return co_await runtime_context_.make_new_runtime(*deployed, this);
   }
 
   // Not in the snapshot; check the transaction's local context.
@@ -1535,7 +1529,7 @@ SystemCallHandler::get_contract_hash(ContractAddress const *addr,
   try {
     load_gas += note_deployment_load(lookup_addr);
     deployed_expect =
-        co_await snapshot_cache_.try_get_deployed_contract(lookup_addr);
+        co_await snapshot_cache_.try_get_deployed_contract_hash(lookup_addr);
   } catch (std::exception const &e) {
     report_dropped_log(e.what());
   } catch (...) {
@@ -1735,7 +1729,7 @@ SystemCallHandler::deploy_contract(SHA256Hash const &nonce,
 
   load_gas += note_deployment_load(deploy_addr);
   auto deploy_check_status =
-      co_await snapshot_cache_.try_get_deployed_contract(deploy_addr);
+      co_await snapshot_cache_.try_get_deployed_contract_hash(deploy_addr);
   if (!deploy_check_status) {
     co_return deploy_check_status.error();
   }

@@ -1,4 +1,5 @@
 #include "hogd/hog_exec/runtime/item/storage_snapshot_cache.h"
+#include "hogd/hog_exec/runtime/item/deployed_contract.h"
 #include "hogd/hog_exec/runtime/rv32/program.h"
 
 #include <cassert>
@@ -108,37 +109,83 @@ StorageSnapshotCache::load_contract_entry(SHA256Hash hash)
   co_return obj2->has_value() ? &**obj2 : nullptr;
 }
 
-x23::MaybeAsync<SystemStatus<const DeployedContractHash *>>
+x23::MaybeAsync<SystemStatus<const DeployedContract *>>
 StorageSnapshotCache::try_get_deployed_contract(ContractAddress const &addr)
+{
+  {
+    // Use shared lock for read-only cache lookup
+    auto [obj, sl] = deployment_cache_.find_shared(addr);
+    if (obj && (!obj->has_value() || (*obj)->entry != nullptr)) {
+      return SystemStatus<const DeployedContract *>{obj->has_value() ? &**obj
+                                                                     : nullptr};
+    }
+  }
+  return load_deployed_contract(addr);
+}
+
+x23::Async<SystemStatus<const DeployedContract *>>
+StorageSnapshotCache::load_deployed_contract(ContractAddress addr)
+{
+  auto deployed = co_await try_get_deployed_contract_hash(addr);
+  if (!deployed) {
+    co_return deployed.error();
+  }
+  if (*deployed == nullptr) {
+    co_return nullptr;
+  }
+
+  // Warm + translate the contract code, then back-point at its entry in
+  // place, unless a concurrent load already did (it names the same entry).
+  auto entry = co_await try_get_contract_entry((*deployed)->hash);
+  if (!entry) {
+    co_return entry.error();
+  }
+  auto [obj, lock] = deployment_cache_.find(addr);
+  CHECK_PTR(obj);
+  if (*entry != nullptr && (*obj)->entry == nullptr) {
+    (*obj)->entry = *entry;
+  }
+  co_return &**obj;
+}
+
+x23::MaybeAsync<SystemStatus<const DeployedContractHash *>>
+StorageSnapshotCache::try_get_deployed_contract_hash(
+    ContractAddress const &addr)
 {
   {
     // Use shared lock for read-only cache lookup
     auto [obj, sl] = deployment_cache_.find_shared(addr);
     if (obj) {
       return SystemStatus<const DeployedContractHash *>{
-          obj->has_value() ? &**obj : nullptr};
+          obj->has_value() ? &(*obj)->hash : nullptr};
     }
   }
-  return load_deployed_contract(addr);
+  return load_deployed_contract_hash(addr);
 }
 
 x23::Async<SystemStatus<const DeployedContractHash *>>
-StorageSnapshotCache::load_deployed_contract(ContractAddress addr)
+StorageSnapshotCache::load_deployed_contract_hash(ContractAddress addr)
 {
   auto db_res = co_await db_proxy_.get_deployment(block_id_, addr);
   if (!db_res) {
     co_return db_res.error();
   }
 
-  auto [obj, lock] = deployment_cache_.insert(addr, std::move(*db_res));
+  // Cached without its code; try_get_deployed_contract() fills it in.
+  std::optional<DeployedContract> deployed;
+  if (db_res.value()) {
+    deployed.emplace(db_res.value().value());
+  }
+
+  auto [obj, lock] = deployment_cache_.insert(addr, std::move(deployed));
   if (obj != nullptr) {
-    co_return obj->has_value() ? &**obj : nullptr;
+    co_return obj->has_value() ? &(*obj)->hash : nullptr;
   }
   CHECK(lock.owns_lock());
   // concurrent insert happened: fetch the result from the cache again
   auto *obj2 = deployment_cache_.find(addr, lock);
   CHECK_PTR(obj2);
-  co_return obj2->has_value() ? &**obj2 : nullptr;
+  co_return obj2->has_value() ? &(*obj2)->hash : nullptr;
 }
 
 x23::MaybeAsync<SystemStatus<const SnapshotStorageItem *>>
