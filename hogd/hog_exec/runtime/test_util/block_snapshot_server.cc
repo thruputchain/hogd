@@ -103,7 +103,8 @@ BlockSnapshotRpc::get_deployment(BlockID block,
 TryPushSubtransactionResult
 BlockSnapshotRpc::try_push_new_subtransaction(BlockID /*unused*/,
                                               TransactionID /*unused*/,
-                                              StorageDeltaBatch const &batch)
+                                              StorageDeltaBatch const &batch,
+                                              bool /*unused*/)
 {
   // test double: produces no diagnostics
   {
