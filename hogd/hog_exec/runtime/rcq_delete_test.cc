@@ -4217,10 +4217,10 @@ TEST_F(RCQDeleteTest, ProposalValidationTryInvokeDeleteConflictMatch)
 
 // A successful TryInvoke under validation mode. The proposal's probe succeeds
 // and logs a true bit; validation consumes it, checks the child's queue
-// observations against its item views, and records the push in the frame
-// stack's savepoints() instead of sending it. As in TryInvokeConsumeCommits,
-// the proposal-phase commit re-pushes the consume delta the probe already
-// pushed.
+// observations against its item views, and bumps the frame's TryInvoke depth
+// (note_try_invoke_success) instead of pushing a subtransaction. As in
+// TryInvokeConsumeCommits, the proposal-phase commit re-pushes the consume
+// delta the probe already pushed.
 TEST_F(RCQDeleteTest, ProposalValidationTryInvokeConsumeCommitMatch)
 {
   auto tx_insert = make_tx(kContractAddress, 0, uint32_t{42});
