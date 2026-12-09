@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <span>
 #include <utility>
 
@@ -13,6 +14,9 @@ class SystemCallHandler;
 struct ExecutionContext {
   std::span<std::byte> memory;
   uint64_t gas_remaining;
+  // The syscall API minor the calling guest was built against; syscalls
+  // introduced later are refused. Unstated, it is 0.
+  uint32_t syscall_api_minor = 0;
 };
 
 using ExternHostCallContext = void *;

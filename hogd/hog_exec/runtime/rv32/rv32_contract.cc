@@ -57,9 +57,9 @@ Rv32Contract::create(ContractBlob const &contract_blob, rv32::Rv32Limits limits)
     return std::unexpected(artifact.error());
   }
 
-  auto pre_instantiation = rv32::ThreadedMachinePreInstantiation::create(
-      artifact->code, artifact->initial_memory, artifact->initial_memory_start,
-      artifact->memory_bytes, false);
+  auto pre_instantiation =
+      rv32::ThreadedMachinePreInstantiation::create(*artifact,
+                                                    /*trace=*/false);
   if (!pre_instantiation.has_value()) {
     return std::unexpected(rv32::ArtifactError::kInvalidProgram);
   }
@@ -184,6 +184,7 @@ Rv32Runtime::run_ecall_loop(rv32::ThreadedMachine machine,
     ExecutionContext context = {
         .memory = std::as_writable_bytes(machine.memory()),
         .gas_remaining = machine.gas_remaining(),
+        .syscall_api_minor = contract_->syscall_api_minor(),
     };
 
     auto [host_result, gas_consumed] =
