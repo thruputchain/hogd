@@ -2181,10 +2181,8 @@ SystemCallHandler::retrocausal_queue_consume(StorageKeyContractData const &key,
     co_return entry;
   }
 
-  // An unmodified or deleted key is read through a local queue item, which
-  // goes into the view only when a consume finds an entry. A peek or a no-op
-  // consume therefore neither pins the storage type of an absent key nor
-  // turns a deleted key into an empty RCQ.
+  // Unmodified and deleted keys go through a local item, put in the view only
+  // when a consume finds an entry, so peeks and empty consumes change nothing.
   std::optional<RetrocausalQueueItem> local_item;
   if (auto const *unmodified_item = item_view->get<UnmodifiedItem>()) {
     if (auto loaded =
