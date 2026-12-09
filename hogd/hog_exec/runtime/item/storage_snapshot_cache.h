@@ -168,10 +168,10 @@ private:
   // read.
   [[nodiscard]] x23::Async<SystemStatus<const ContractCacheEntry *>>
   load_contract_entry(SHA256Hash hash);
-  // Fetches the deployment too unless [code_hash] already names its code.
+  // Fetches the deployment too unless [code_hash], its hash in the cache entry,
+  // is given.
   [[nodiscard]] x23::Async<SystemStatus<const DeployedContract *>>
-  load_deployed_contract(ContractAddress addr,
-                         std::optional<SHA256Hash> code_hash);
+  load_deployed_contract(ContractAddress addr, const SHA256Hash *code_hash);
   [[nodiscard]] x23::Async<SystemStatus<const DeployedContractHash *>>
   load_deployed_contract_hash(ContractAddress addr);
   [[nodiscard]] x23::Async<SystemStatus<const SnapshotStorageItem *>>

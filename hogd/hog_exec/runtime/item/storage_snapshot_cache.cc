@@ -112,7 +112,7 @@ StorageSnapshotCache::load_contract_entry(SHA256Hash hash)
 x23::MaybeAsync<SystemStatus<const DeployedContract *>>
 StorageSnapshotCache::try_get_deployed_contract(ContractAddress const &addr)
 {
-  std::optional<SHA256Hash> code_hash;
+  const SHA256Hash *code_hash = nullptr;
   {
     // Use shared lock for read-only cache lookup
     auto [obj, sl] = deployment_cache_.find_shared(addr);
@@ -124,17 +124,17 @@ StorageSnapshotCache::try_get_deployed_contract(ContractAddress const &addr)
         return SystemStatus<const DeployedContract *>{&**obj};
       }
       // Cached by try_get_deployed_contract_hash(), without its code.
-      code_hash = (*obj)->hash.hash;
+      code_hash = &(*obj)->hash.hash;
     }
   }
   return load_deployed_contract(addr, code_hash);
 }
 
 x23::Async<SystemStatus<const DeployedContract *>>
-StorageSnapshotCache::load_deployed_contract(
-    ContractAddress addr, std::optional<SHA256Hash> code_hash)
+StorageSnapshotCache::load_deployed_contract(ContractAddress addr,
+                                             const SHA256Hash *code_hash)
 {
-  if (!code_hash) {
+  if (code_hash == nullptr) {
     auto deployed = co_await load_deployed_contract_hash(addr);
     if (!deployed) {
       co_return deployed.error();
@@ -142,7 +142,7 @@ StorageSnapshotCache::load_deployed_contract(
     if (*deployed == nullptr) {
       co_return nullptr;
     }
-    code_hash = (*deployed)->hash;
+    code_hash = &(*deployed)->hash;
   }
 
   // Warm + translate the contract code, then back-point at its entry in
