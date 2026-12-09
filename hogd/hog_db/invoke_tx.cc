@@ -578,13 +578,13 @@ InvokeTX::request_retrocausal_queue(const ItemKey &key,
 }
 
 HogDbStatus<void>
-InvokeTX::request_outbox(Address const &addr, TransactionHash const &tx_hash,
-                         std::vector<OutboundMessagePayload> payloads)
+InvokeTX::request_outbox(Address const &addr,
+                         std::vector<OutboundMessageId> message_ids)
 {
   // Inserts always commute, so an outbox change never needs an exclusive
   // lock, and none is offered.
   return request_change(make_outbox_item_key(addr),
-                        ItemChange(OutboxIt(tx_hash, std::move(payloads))));
+                        ItemChange(OutboxIt(std::move(message_ids))));
 }
 
 DbConflictCode

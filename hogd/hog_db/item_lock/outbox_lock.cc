@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <mutex>
-#include <utility>
 #include <vector>
 
 #include "db_conflict.hh"
@@ -58,15 +57,12 @@ OutboxLock::commit_change(bool /*did_finalize*/, int128_t snapshot_cost,
   std::scoped_lock lock(mtx_);
 
   committed_messages_.reserve(committed_messages_.size() +
-                              change.payloads_.size());
-  for (uint32_t nonce = 0; auto &payload : change.payloads_) {
+                              change.message_ids_.size());
+  for (auto const &message_id : change.message_ids_) {
     committed_messages_.push_back(
-        OutboundMessage{.sender = sender,
-                        .tx_hash = change.tx_hash_,
-                        .nonce = nonce++,
-                        .payload = std::move(payload)});
+        OutboundMessage{.sender = sender, .message_id = message_id});
   }
-  change.payloads_.clear();
+  change.message_ids_.clear();
 
   // Every committed message is still counted in held_count_, which keeps it
   // for the rest of the block.
@@ -86,30 +82,19 @@ OutboxLock::stage_committed_changes(const LockContext &ctx,
     return HogDbError(HogDbCode::kInvalidExecutorBehavior);
   }
 
-  // Each message's trie key, (sender, tx_hash, nonce), is unique unless one
-  // transaction committed twice.
-  auto ordered = committed_messages_in_trie_order();
-  auto same_key = [](OutboundMessage const *a, OutboundMessage const *b) {
-    return a->sender == b->sender && a->tx_hash == b->tx_hash &&
-           a->nonce == b->nonce;
-  };
-  if (std::ranges::adjacent_find(ordered, same_key) != ordered.end()) {
-    return HogDbError(HogDbCode::kInvalidExecutorBehavior);
-  }
-
   // Nothing goes into the ChangeSet: outboxes are never written to the DB and
   // do not enter the DB hash.
   //
-  // TODO(geoff): insert [ordered] into the block's trie of outbound messages,
-  // whose root is ProposalHeader::outbound_hash. BlockTX::close() stages locks
-  // in parallel across workers, so the insert must be safe to call
-  // concurrently for different outboxes (or be collected here and built after
-  // staging).
+  // TODO(geoff): add committed_messages_in_tree_order() as leaves of the
+  // block's tree of outbound messages, whose root is
+  // ProposalHeader::outbound_hash. BlockTX::close() stages locks in parallel
+  // across workers, so either collect each outbox's leaves here and build the
+  // tree after staging, or make the insert safe to call concurrently.
   return {};
 }
 
 std::vector<OutboundMessage const *>
-OutboxLock::committed_messages_in_trie_order() const
+OutboxLock::committed_messages_in_tree_order() const
 {
   std::scoped_lock lock(mtx_);
 
@@ -119,7 +104,7 @@ OutboxLock::committed_messages_in_trie_order() const
     out.push_back(&message);
   }
   // OutboundMessage orders by its fields in declaration order: sender, then
-  // tx_hash, then nonce, the trie key.
+  // message_id. Every message here has the same sender.
   std::ranges::sort(out, [](OutboundMessage const *a,
                             OutboundMessage const *b) { return *a < *b; });
   return out;

@@ -531,10 +531,10 @@ namespace hogd {
 static_assert(hogd::is_item<hogd::RetrocausalQueueIt>);
 
 // OutboxIt is what one transaction inserts into one contract's outbound queue
-// (protocol outbound_queue.x): the payloads of every OutboundQueueInsert the
-// transaction has made there and not discarded, in insert order, so that a
-// payload's index is its OutboundMessage::nonce. Each request carries all of
-// them, not just the latest.
+// (protocol outbound_queue.x): the OutboundMessageIds of every
+// OutboundQueueInsert the transaction has made there and not discarded. Each
+// request carries all of them, not just the latest. The same id may appear
+// more than once; each insert is its own message.
 //
 // Inserts from different transactions commute, so they never conflict on their
 // contents; they compete only for the sender's per-block message limit,
@@ -542,38 +542,28 @@ static_assert(hogd::is_item<hogd::RetrocausalQueueIt>);
 // is never exclusive.
 //
 // Outboxes are never written to the DB and have no storage cost. At block
-// close the committed messages go into the block's trie of outbound messages
+// close the committed messages go into the block's tree of outbound messages
 // instead.
 class OutboxIt {
 public:
-  OutboxIt(TransactionHash const &tx_hash,
-           std::vector<OutboundMessagePayload> payloads)
-    : tx_hash_(tx_hash), payloads_(std::move(payloads))
+  explicit OutboxIt(std::vector<OutboundMessageId> message_ids)
+    : message_ids_(std::move(message_ids))
   {}
 
-  // Inserts always commute. The narrowed change carries its own payloads,
-  // which replace the earlier ones; OutboxLock reserves capacity for exactly
-  // those, and rolling back to an earlier (shorter) list only gives capacity
-  // back, so no high-water mark is needed. Both changes come from one
-  // transaction, so they must name the same one.
-  HogDbStatus<bool> narrow(const OutboxIt &earlier) const
-  {
-    if (tx_hash_ != earlier.tx_hash_) {
-      return HogDbError(HogDbCode::kInvalidExecutorBehavior);
-    }
-    return true;
-  }
+  // Inserts always commute. The narrowed change carries its own ids, which
+  // replace the earlier ones; OutboxLock reserves capacity for exactly those,
+  // and rolling back to an earlier (shorter) list only gives capacity back, so
+  // no high-water mark is needed.
+  HogDbStatus<bool> narrow(const OutboxIt & /*earlier*/) const { return true; }
 
-  TransactionHash const &tx_hash() const { return tx_hash_; }
-  std::vector<OutboundMessagePayload> const &payloads() const
+  std::vector<OutboundMessageId> const &message_ids() const
   {
-    return payloads_;
+    return message_ids_;
   }
-  uint64_t message_count() const { return payloads_.size(); }
+  uint64_t message_count() const { return message_ids_.size(); }
 
 private:
-  TransactionHash tx_hash_;
-  std::vector<OutboundMessagePayload> payloads_;
+  std::vector<OutboundMessageId> message_ids_;
 
   friend class OutboxLock;
 };
@@ -585,8 +575,8 @@ template<> struct std::formatter<hogd::OutboxIt> {
 
   static auto format(const hogd::OutboxIt &outbox, auto &ctx)
   {
-    return format_to(ctx.out(), "OutboxIt{{tx_hash: {}, messages: {}}}",
-                     x23::show(outbox.tx_hash()), outbox.message_count());
+    return format_to(ctx.out(), "OutboxIt{{messages: {}}}",
+                     outbox.message_count());
   }
 };
 
