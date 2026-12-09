@@ -14,7 +14,6 @@
 #include "hogd/hog_exec/precompiles/context.h"
 #include "hogd/hog_exec/runtime/native_contract_test_framework.h"
 #include "hogd/hog_exec/runtime/runtime.h"
-#include "rpc_types.hh"
 #include "transaction.hh"
 #include "types.hh"
 

@@ -35,7 +35,6 @@
 #include "hogd/hog_exec/runtime/rv32/rv32_contract.h"
 #include "hogd/hog_exec/runtime/syscall_entry.h"
 #include "hogd/hog_exec/runtime/syscall_handler.h"
-#include "rpc_types.hh"
 #include "syscall_error.hh"
 #include "transaction.hh"
 #include "types.hh"

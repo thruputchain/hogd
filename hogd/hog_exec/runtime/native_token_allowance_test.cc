@@ -37,7 +37,6 @@
 #include "invoke_args.hh"
 #include "invoke_flag.hh"
 #include "precompiles.hh"
-#include "rpc_types.hh"
 #include "standard_asset_events.hh"
 #include "storage_item.hh"
 #include "syscall.hh"

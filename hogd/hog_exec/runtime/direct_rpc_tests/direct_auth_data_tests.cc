@@ -15,7 +15,6 @@
 #include "hogd/storage_cost/storage_cost_model.h"
 #include "model_checker/async.h"
 #include "model_checker/work_queue.h"
-#include "rpc_types.hh"
 #include "storage_item.hh"
 #include "types.hh"
 #include "x23/x23.h"

@@ -7,7 +7,6 @@
 #include "hogd/base/types.h"
 #include "hogd/base/xdr_util.h"
 #include "hogd/hog_exec/runtime/native_contract_test_framework.h"
-#include "rpc_types.hh"
 #include "storage_item.hh"
 #include "types.hh"
 
