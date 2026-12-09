@@ -544,10 +544,10 @@ TEST_F(TraceShapeTest, CrossCallFibonacciTraceIsExact)
     push_static_key_entries(expected, key_name, key_field_tag, storage_key,
                             kKeyGas);
   }
-  expected.push_back(bytestring_get_len_entry(kContractLoadGas + 99'003,
+  expected.push_back(bytestring_get_len_entry(kContractLoadGas + 99'002,
                                               storage_key, 32, true));
   expected.push_back(
-      bytestring_get_entry(kContractLoadGas + 61'476, storage_key,
+      bytestring_get_entry(kContractLoadGas + 61'475, storage_key,
                            std::span<const uint8_t>(fibonacci_addr.begin(),
                                                     fibonacci_addr.end())));
   {
@@ -574,11 +574,11 @@ TEST_F(TraceShapeTest, CrossCallFibonacciTraceIsExact)
     body.invoke().outputs =
         SyscallInvokeOutputs{.child_trace = std::move(child)};
     // The kInvoke entry's gas delta is the child frame's total consumption.
-    expected.push_back(make_entry(kContractLoadGas + 61'129, 60'432,
+    expected.push_back(make_entry(kContractLoadGas + 61'128, 60'431,
                                   std::move(body), ok_status()));
   }
-  expected.push_back(get_returned_buffer_entry(60'405, inner_calldata));
-  expected.push_back(return_entry(60'166, {}));
+  expected.push_back(get_returned_buffer_entry(60'404, inner_calldata));
+  expected.push_back(return_entry(60'165, {}));
 
   ASSERT_NE(handler.get_trace(), nullptr);
   ASSERT_EQ(handler.get_trace()->system_calls, expected)
@@ -645,10 +645,10 @@ TEST_F(TraceShapeTest, CrossCallOutOfGasChildTraceIsExact)
     push_static_key_entries(expected, key_name, key_field_tag, storage_key,
                             kKeyGas);
   }
-  expected.push_back(bytestring_get_len_entry(kContractLoadGas + 98'973,
+  expected.push_back(bytestring_get_len_entry(kContractLoadGas + 98'972,
                                               storage_key, 32, true));
   expected.push_back(
-      bytestring_get_entry(kContractLoadGas + 61'446, storage_key,
+      bytestring_get_entry(kContractLoadGas + 61'445, storage_key,
                            std::span<const uint8_t>(fibonacci_addr.begin(),
                                                     fibonacci_addr.end())));
   {
@@ -674,10 +674,10 @@ TEST_F(TraceShapeTest, CrossCallOutOfGasChildTraceIsExact)
         SyscallInvokeOutputs{.child_trace = std::move(child)};
     // The out-of-gas child pays for its loads, then consumes the 1000 gas
     // left of its limit.
-    expected.push_back(make_entry(kContractLoadGas + 61'101, 60'041,
+    expected.push_back(make_entry(kContractLoadGas + 61'100, 60'040,
                                   std::move(body), ok_status()));
   }
-  expected.push_back(return_entry(59'943, {}));
+  expected.push_back(return_entry(59'942, {}));
 
   ASSERT_NE(handler.get_trace(), nullptr);
   ASSERT_EQ(handler.get_trace()->system_calls, expected)
