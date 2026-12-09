@@ -93,7 +93,7 @@ struct RbOperands {
 struct alignas(16) Slot {
   Handler handler = nullptr; // offset 0
   uint16_t gas_to_run = 0;   // offset 8
-  uint8_t rd = 0;            // offset 10: dest reg index (0 -> kTrashReg)
+  uint8_t rd = 0;            // offset 10: dest reg (x0 -> regs_[0] trash)
   uint8_t rs1 = 0;           // offset 11
   union {                    // offset 12
     int32_t imm = 0; //   lui/auipc/jal (wide) + I-type/load/jalr (12-bit)
@@ -353,7 +353,6 @@ public:
       {}; // offset 0: register base
   // Group read-mostly fields separately from the gas balance below.
   uint32_t max_pc_ = 0; // program size in bytes; op_jalr bounds-check
-                        // (PreInstantiation::create)
   MemorySlot memory_; // owns this machine's guest-memory pool slot (see above)
   std::span<const Slot> exec_;   // size n+1; [n] is the bad-pc sentinel
   TraceObserver *obs_ = nullptr; // set on the traced run(); cold
@@ -716,9 +715,9 @@ op_fence(ThreadedMachine *m, const Slot *base, const Slot *ip, uint8_t *mem,
 
 // Barrier handlers end the current run; its gas was charged at entry.
 
-// Validate a byte target against the program image. Mirrors
-// Machine::validate_control_target via ThreadedProgram::contains_pc, which
-// already checks 4-byte alignment and in-range.
+// Validate a byte target against the program image: 4-byte aligned and in
+// range, the same check Machine::validate_control_target makes through
+// Program::contains_pc.
 inline bool
 valid_target(const ThreadedMachine *m, uint32_t target)
 {
