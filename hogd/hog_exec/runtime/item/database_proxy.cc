@@ -483,9 +483,9 @@ static_assert(kXdrMax<FlaggedStorageDelta> <= kMaxSubtransactionPushFootprint,
               "the largest possible single delta must fit one push");
 
 // The merges themselves, one word each, charged as sent: the list has no
-// maximum, and only proposal mode sends any, about one per open frame.
-// Validation sends none at the root commit, so it never refuses a push the
-// proposer's larger message fit.
+// maximum, and only a proposal-mode TryInvoke push sends any, about one per
+// open frame. The root commit sends none in any mode, so validation never
+// refuses a push the proposer's message fit.
 size_t
 merges_bound(SubtransactionMerges const &merges)
 {
