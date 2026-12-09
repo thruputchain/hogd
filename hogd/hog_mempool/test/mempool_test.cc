@@ -5224,10 +5224,7 @@ TEST(Mempool, RuntimeReadinessWaitsForEventAndAllExecutors)
             std::future_status::ready);
   EXPECT_EQ(pending_proposal.wait_for(std::chrono::milliseconds(100)),
             std::future_status::timeout);
-  // Validation and vetted submission wait for the runtime too: a coordinator
-  // replaying above the tip must not be told "too late", and catch-up's
-  // transactions must not be dropped. Height 2 is above the tip, so the
-  // answer once ready is not "too late" either.
+  // Validation and vetted submission also wait; height 2 is above the tip.
   auto pending_validation = std::async(std::launch::async, [&] {
     Proposal proposal{};
     proposal.header.network_hash = MempoolTestInfra::kNetworkHash;

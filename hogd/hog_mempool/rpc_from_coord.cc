@@ -697,11 +697,8 @@ x23::Async<void>
 MempoolCoordinatorRpc::schedulercoord_submit_vetted(
     ValidatorID validator_id, ParallelSignedTransactionBatch batch)
 {
-  // The coordinator registers once the database tip is loaded, before the
-  // executors and the event service have registered, and catch-up submits the
-  // transactions of the blocks it then validates. Dropping the batch here
-  // would fail that validation on missing transactions, so wait for the
-  // runtime as proposal does.
+  // Catch-up submits before the runtime is ready; dropping the batch would
+  // fail its validation on missing transactions, so wait as proposal does.
   while (!ready()) {
     co_await ready_waiters_.wait(false);
   }
@@ -2401,11 +2398,8 @@ MempoolCoordinatorRpc::schedulercoord_validate_block(BlockID parent_id,
                                                      Proposal proposal)
 {
   IngestionInterval ingestion_interval("validate", false);
-  // The coordinator may replay blocks above the committed tip as soon as it
-  // has registered, before the executors and the event service have. "Too
-  // late" is reserved for committed heights, and the coordinator treats it as
-  // final, so wait for the runtime as proposal does rather than answer early.
-  // The wait comes before the validation gate is taken.
+  // "Too late" is reserved for committed heights, so wait for the runtime as
+  // proposal does rather than answer early.
   while (!ready()) {
     co_await ready_waiters_.wait(false);
   }
