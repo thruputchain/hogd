@@ -547,9 +547,8 @@ adjust_allowance_impl(NativeSyscallContext &ctx, ContractAddress spender,
   co_return Result<void, ERC20Exception>::make_ok();
 }
 
-// Reads the NonnegativeInt under [key] (an allowance or the total supply) as
-// base + delta. An absent key reads as 0; a failed read, a missing base, an
-// overflowing or negative sum is Deterministic.
+// Reads key as base + delta. An absent key is 0; a failed read, a missing base,
+// or an overflowing or negative sum is Deterministic.
 x23::Async<InvokeStatus<int128_t>>
 read_nonnegative_int(NativeSyscallContext &ctx,
                      StorageKeyContractData const &key)
