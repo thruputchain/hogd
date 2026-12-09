@@ -10,7 +10,6 @@
 
 #include "hogd/base/types.h"
 #include "hogd/base/xdr_util.h"
-#include "rpc_types.hh"
 #include "sched_db.hh"
 #include "types.hh"
 
