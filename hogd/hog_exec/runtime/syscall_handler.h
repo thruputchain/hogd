@@ -23,7 +23,6 @@
 #include "hogd/base/network_config_params.h"
 #include "hogd/base/types.h"
 #include "hogd/container/flat_key_set.h"
-#include "hogd/crypto/crypto.h"
 #include "hogd/hog_exec/common/status.h"
 #include "hogd/hog_exec/components/auth_subtoken.h"
 #include "hogd/hog_exec/components/execution_mode.h"
@@ -31,6 +30,7 @@
 #include "hogd/hog_exec/components/transaction_stats.h"
 #include "hogd/hog_exec/runtime/event_server_proxy.h"
 #include "hogd/hog_exec/runtime/invocation_frame.h"
+#include "hogd/hog_exec/runtime/item/contract_load_key.h"
 #include "hogd/hog_exec/runtime/item/database_proxy.h"
 #include "hogd/hog_exec/runtime/item/frame_item_key.h"
 #include "hogd/hog_exec/runtime/prepared_contract.h"
@@ -591,28 +591,8 @@ private:
   // Keys this transaction has loaded, rolled-back frames included. See
   // note_item_load().
   FlatKeySet<FrameItemKey> loaded_keys_;
-  // A deployment's address or a contract's code hash, as the sets below hold
-  // it: the bytes, and their hash computed once. Contracts choose both, so the
-  // hash is keyed, as FrameItemKey's is.
-  class ContractLoadKey {
-  public:
-    using Bytes = ContractAddress;
-    static_assert(std::is_same_v<Bytes, SHA256Hash>);
-
-    explicit ContractLoadKey(Bytes const &bytes)
-      : bytes_(bytes), hash_(SipHash24Hasher{}(bytes))
-    {}
-
-    size_t hash() const noexcept { return hash_; }
-    Bytes const &bytes() const noexcept { return bytes_; }
-
-  private:
-    Bytes bytes_;
-    size_t hash_;
-  };
-  // Likewise the deployments and contract code it has loaded. See
+  // Likewise the contract deployments and code it has loaded. See
   // pay_for_deployment_load().
-  FlatKeySet<ContractLoadKey> loaded_deployments_;
   FlatKeySet<ContractLoadKey> loaded_contracts_;
 
   inline static bool debug_force_commit_abort_{false};

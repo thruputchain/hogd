@@ -39,6 +39,7 @@
 #include "hogd/hog_exec/components/validated_auth_tokens.h"
 #include "hogd/hog_exec/runtime/event_server_proxy.h"
 #include "hogd/hog_exec/runtime/invocation_frame.h"
+#include "hogd/hog_exec/runtime/item/contract_load_key.h"
 #include "hogd/hog_exec/runtime/item/database_proxy.h"
 #include "hogd/hog_exec/runtime/item/frame_item_key.h"
 #include "hogd/hog_exec/runtime/item/item_view.h"
@@ -1879,10 +1880,9 @@ SystemCallHandler::note_item_load(FrameItemKey const &key)
 
 namespace {
 // See SystemCallHandler::pay_for_deployment_load().
-template<typename Key>
 std::optional<GasAmount>
-pay_for_first_load(FlatKeySet<Key> &loaded, Key const &key,
-                   GasAmount gas_available)
+pay_for_first_load(FlatKeySet<ContractLoadKey> &loaded,
+                   ContractLoadKey const &key, GasAmount gas_available)
 {
   if (gas_available > kDBRPCCost) {
     return loaded.insert(key) ? kDBRPCCost : 0;
@@ -1899,8 +1899,8 @@ std::optional<GasAmount>
 SystemCallHandler::pay_for_deployment_load(ContractAddress const &addr,
                                            GasAmount gas_available)
 {
-  return pay_for_first_load(loaded_deployments_, ContractLoadKey(addr),
-                            gas_available);
+  return pay_for_first_load(loaded_contracts_,
+                            ContractLoadKey::deployment(addr), gas_available);
 }
 
 std::optional<GasAmount>
@@ -1910,7 +1910,7 @@ SystemCallHandler::pay_for_code_load(SHA256Hash const &hash,
   if (newly_created_contracts_.get_contract_code(hash) != nullptr) {
     return 0;
   }
-  return pay_for_first_load(loaded_contracts_, ContractLoadKey(hash),
+  return pay_for_first_load(loaded_contracts_, ContractLoadKey::code(hash),
                             gas_available);
 }
 
@@ -2226,48 +2226,6 @@ committed_value_is_not_a_queue(UnmodifiedItem const &unmodified_item)
   return type.has_value() && *type != ItemViewType::kRetrocausalQueue;
 }
 
-x23::Async<SystemStatus<SyscallStatus<QueueEntry>>>
-retrocausal_queue_peek_from_view(ItemView *item_view,
-                                 FrameItemKey const &item_key,
-                                 AddressAndKey const &addrkey,
-                                 StorageSnapshotCache &snapshot_cache,
-                                 ExecutionModeData &execution_mode_data)
-{
-  if (auto *queue_item = item_view->get<RetrocausalQueueItem>()) {
-    co_return co_await load_next_queue_entry(*queue_item, execution_mode_data,
-                                             /*advance_cursor=*/false);
-  }
-
-  if (auto const *unmodified_item = item_view->get<UnmodifiedItem>()) {
-    if (auto loaded =
-            co_await ensure_loaded(*unmodified_item, snapshot_cache, item_key);
-        !loaded.has_value()) {
-      co_return loaded.error();
-    }
-    if (committed_value_is_not_a_queue(*unmodified_item)) {
-      co_return SyscallError{
-          SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput};
-    }
-    RetrocausalQueueItem queue_item(unmodified_item->base_item());
-    co_return co_await load_next_queue_entry(queue_item, execution_mode_data,
-                                             /*advance_cursor=*/false);
-  }
-
-  if (item_view->get<DeletedItem>()) {
-    auto queue_item = co_await make_replaced_key_queue_item(
-        item_key, addrkey, item_view->get_retrocausally_consumed_count(),
-        snapshot_cache, execution_mode_data);
-    if (!queue_item.has_value()) {
-      co_return queue_item.error();
-    }
-    co_return co_await load_next_queue_entry(queue_item.value(),
-                                             execution_mode_data,
-                                             /*advance_cursor=*/false);
-  }
-
-  co_return SyscallError{
-      SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput};
-}
 } // namespace
 
 x23::Async<SystemStatus<SyscallStatus<void>>>
@@ -2308,17 +2266,21 @@ SystemCallHandler::retrocausal_queue_consume(StorageKeyContractData const &key,
   auto addrkey = invocation_frame_stack_.get_addrkey(key);
   auto *item_view = invocation_frame_stack_.get_item_view(item_key);
   assert(item_view);
+  const bool advance_cursor = !peek;
 
-  if (peek) {
-    co_return co_await retrocausal_queue_peek_from_view(item_view, item_key,
-                                                        addrkey,
-                                                        snapshot_cache_,
-                                                        execution_mode_data_);
+  if (auto *queue_item = item_view->get<RetrocausalQueueItem>()) {
+    auto entry =
+        co_await load_next_queue_entry(*queue_item, execution_mode_data_,
+                                       advance_cursor);
+    if (advance_cursor) {
+      item_view->sync_retrocausally_consumed(*queue_item);
+    }
+    co_return entry;
   }
 
-  // For unmodified keys, probe with a local item first. Only persist
-  // into the view if an entry is found, so that a no-op consume on an
-  // absent key does not pin the storage type.
+  // Unmodified and deleted keys go through a local item, put in the view only
+  // when a consume finds an entry, so peeks and empty consumes change nothing.
+  std::optional<RetrocausalQueueItem> local_item;
   if (auto const *unmodified_item = item_view->get<UnmodifiedItem>()) {
     if (auto loaded =
             co_await ensure_loaded(*unmodified_item, snapshot_cache_, item_key);
@@ -2329,53 +2291,32 @@ SystemCallHandler::retrocausal_queue_consume(StorageKeyContractData const &key,
       co_return SyscallError{
           SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput};
     }
-    RetrocausalQueueItem queue_item(unmodified_item->base_item());
-    auto entry =
-        co_await load_next_queue_entry(queue_item, execution_mode_data_,
-                                       /*advance_cursor=*/true);
-    if (entry.has_value() && entry.value().has_value()) {
-      auto set_status = item_view->set(queue_item);
-      if (!set_status.has_value()) {
-        co_return set_status.error();
-      }
-      item_view->sync_retrocausally_consumed(queue_item);
-    }
-    co_return entry;
+    local_item.emplace(unmodified_item->base_item());
   }
-
-  if (auto *queue_item = item_view->get<RetrocausalQueueItem>()) {
-    auto entry =
-        co_await load_next_queue_entry(*queue_item, execution_mode_data_,
-                                       /*advance_cursor=*/true);
-    item_view->sync_retrocausally_consumed(*queue_item);
-    co_return entry;
-  }
-
-  // Same treatment for deleted keys: a no-op consume should leave the
-  // key deleted rather than converting it to an empty RCQ.
-  if (item_view->get<DeletedItem>()) {
-    auto queue_item_res = co_await make_replaced_key_queue_item(
+  else if (item_view->get<DeletedItem>()) {
+    auto replaced = co_await make_replaced_key_queue_item(
         item_key, addrkey, item_view->get_retrocausally_consumed_count(),
         snapshot_cache_, execution_mode_data_);
-    if (!queue_item_res.has_value()) {
-      co_return queue_item_res.error();
+    if (!replaced.has_value()) {
+      co_return replaced.error();
     }
-    auto &queue_item = queue_item_res.value();
-    auto entry =
-        co_await load_next_queue_entry(queue_item, execution_mode_data_,
-                                       /*advance_cursor=*/true);
-    if (entry.has_value() && entry.value().has_value()) {
-      auto set_status = item_view->set(queue_item);
-      if (!set_status.has_value()) {
-        co_return set_status.error();
-      }
-      item_view->sync_retrocausally_consumed(queue_item);
-    }
-    co_return entry;
+    local_item.emplace(std::move(replaced.value()));
+  }
+  else {
+    co_return SyscallError{
+        SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput};
   }
 
-  co_return SyscallError{
-      SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput};
+  auto entry = co_await load_next_queue_entry(*local_item, execution_mode_data_,
+                                              advance_cursor);
+  if (advance_cursor && entry.has_value() && entry.value().has_value()) {
+    auto set_status = item_view->set(*local_item);
+    if (!set_status.has_value()) {
+      co_return set_status.error();
+    }
+    item_view->sync_retrocausally_consumed(*local_item);
+  }
+  co_return entry;
 }
 
 // == Native token syscalls ==

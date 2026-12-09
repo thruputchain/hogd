@@ -17,7 +17,6 @@
 #include "hogd/hog_exec/runtime/contract_trait_client.h"
 #include "hogd/hog_exec/runtime/native_contract_test_framework.h"
 #include "hogd/hog_exec/runtime/runtime.h"
-#include "rpc_types.hh"
 #include "transaction.hh"
 #include "types.hh"
 
@@ -26,12 +25,6 @@ namespace hogd {
 // NOLINTNEXTLINE(misc-use-internal-linkage)
 class InputAliasTestRv32Test : public ::testing::Test,
                                public NativeContractTestFramework {
-public:
-  InputAliasTestRv32Test()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
 protected:
   using input_alias_test_meta =
       ContractTraitMeta<input_alias_test::InputAliasTest>;

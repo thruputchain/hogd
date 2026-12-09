@@ -15,7 +15,6 @@
 #include "hogd/hog_exec/runtime/native_contract_test_framework.h"
 #include "hogd/hog_exec/runtime/native_runtime.h"
 #include "hogd/hog_exec/runtime/runtime.h"
-#include "rpc_types.hh"
 #include "transaction.hh"
 #include "types.hh"
 #include "x23/vec.h"
@@ -27,12 +26,6 @@ namespace hogd {
 //
 class ManualRevertCallerRv32Test : public ::testing::Test,
                                    public NativeContractTestFramework {
-public:
-  ManualRevertCallerRv32Test()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
 protected:
   void SetUp() override
   {

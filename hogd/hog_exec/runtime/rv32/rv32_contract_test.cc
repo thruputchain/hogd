@@ -49,12 +49,6 @@ namespace hogd {
 // NOLINTNEXTLINE(misc-use-internal-linkage)
 class Rv32FibonacciTest : public ::testing::Test,
                           public NativeContractTestFramework {
-public:
-  Rv32FibonacciTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
 protected:
   Rv32Context runtime_context_;
 
@@ -298,12 +292,6 @@ TEST_F(Rv32FibonacciTest, CrossCallFibonacci)
 // NOLINTNEXTLINE(misc-use-internal-linkage)
 class Rv32ProductionMappingTest : public ::testing::Test,
                                   public NativeContractTestFramework {
-public:
-  Rv32ProductionMappingTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
 protected:
   Rv32Context runtime_context_;
 

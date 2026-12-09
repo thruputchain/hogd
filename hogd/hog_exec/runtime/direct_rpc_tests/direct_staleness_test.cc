@@ -45,11 +45,6 @@ namespace hogd {
 class DirectStalenessTest : public ::testing::Test,
                             public NativeContractTestFramework {
 public:
-  DirectStalenessTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
   struct SiblingBlocks {
     BlockID block_a;
     BlockID block_b;

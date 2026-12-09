@@ -7,7 +7,6 @@
 #include "hogd/base/types.h"
 #include "hogd/hog_exec/runtime/native_contract_test_framework.h"
 #include "retrocausal_queue.hh"
-#include "rpc_types.hh"
 #include "storage_item.hh"
 #include "types.hh"
 
@@ -15,11 +14,6 @@ namespace hogd {
 
 class RCQReadTest : public ::testing::Test, public NativeContractTestFramework {
 public:
-  RCQReadTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
   auto make_new_per_tx_db_proxy()
   {
     return NativeContractTestFramework::make_new_per_tx_db_proxy(UINT64_MAX);

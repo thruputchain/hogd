@@ -31,7 +31,6 @@
 #include "invoke_args.hh"
 #include "invoke_flag.hh"
 #include "precompiles.hh"
-#include "rpc_types.hh"
 #include "standard_asset_events.hh"
 #include "syscall.hh"
 #include "syscall_error.hh"
@@ -45,12 +44,6 @@ namespace hogd {
 // NOLINTNEXTLINE(misc-use-internal-linkage)
 class BalanceCostTrackingTest : public ::testing::Test,
                                 public NativeContractTestFramework {
-public:
-  BalanceCostTrackingTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
 protected:
   void SetUp() override
   {

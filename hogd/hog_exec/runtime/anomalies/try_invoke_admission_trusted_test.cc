@@ -93,12 +93,6 @@ namespace hogd {
 // NOLINTNEXTLINE(misc-use-internal-linkage)
 class TryInvokeAdmissionTrustedTest : public ::testing::Test,
                                       public NativeContractTestFramework {
-public:
-  TryInvokeAdmissionTrustedTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
 protected:
   // Parent (root invoked address), unfundable child, native token precompile.
   static constexpr int32_t kRootNativeId = 0;
