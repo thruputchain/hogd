@@ -2,7 +2,6 @@
 
 #include <gtest/gtest.h>
 
-#include <algorithm>
 #include <filesystem>
 #include <format>
 #include <initializer_list>
@@ -20,7 +19,6 @@
 #include "hogd/base/network_config_params.h"
 #include "hogd/base/perthread_arc.h"
 #include "hogd/base/types.h"
-#include "hogd/crypto/crypto.h"
 #include "hogd/hog_db/auth_change_subscription_manager.h"
 #include "hogd/hog_db/background_commit_worker.h"
 #include "hogd/hog_db/block_tx.h"
@@ -37,7 +35,6 @@
 #include "hogd/storage_cost/storage_cost_model.h"
 #include "outbound_queue.hh"
 #include "rpc_types.hh"
-#include "transaction.hh"
 #include "types.hh"
 #include "x23/tests/death_test.h"
 
