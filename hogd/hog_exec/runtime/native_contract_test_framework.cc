@@ -15,7 +15,6 @@
 #include "hogd/hog_exec/runtime/item/storage_snapshot_cache.h"
 #include "hogd/hog_exec/runtime/test_util/hog_db_wrapper.h"
 #include "hogd/hog_mempool/config_hash.h"
-#include "hogd/storage_cost/storage_cost_model.h"
 #include "rpc_types.hh"
 #include "storage_item.hh"
 #include "types.hh"
@@ -181,19 +180,10 @@ NativeContractTestFramework::write_contract(
 }
 void
 NativeContractTestFramework::write_deployment(
-    ContractAddress const &addr, DeployedContractHash const &deployment,
-    StorageCostModel const *cost_model)
-{
-  db_wrapper_.write_deployment(addr, deployment, cost_model);
-}
-
-void
-NativeContractTestFramework::write_deployment(
     ContractAddress const &addr,
     std::shared_ptr<const Contract> const &contract)
 {
-  write_deployment(addr, make_deployed_contract_hash(contract),
-                   get_default_cost_model());
+  db_wrapper_.write_deployment(addr, make_deployed_contract_hash(contract));
 }
 
 void
