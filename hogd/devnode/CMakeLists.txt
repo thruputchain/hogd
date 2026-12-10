@@ -210,3 +210,8 @@ if(HOGD_PRIVATE_INFERENCE_DEVNET)
   target_compile_definitions(hog-devnode PRIVATE HOGD_PRIVATE_INFERENCE_DEVNET=1)
   target_compile_definitions(hog_devnode_test PRIVATE HOGD_PRIVATE_INFERENCE_DEVNET=1)
 endif()
+
+if(HOGD_SHIELDED_POOL_DEVNET)
+  target_compile_definitions(hog_devnode_test PRIVATE HOGD_SHIELDED_POOL_DEVNET=1)
+  target_link_libraries(hog_devnode_test shielded_crypto)
+endif()

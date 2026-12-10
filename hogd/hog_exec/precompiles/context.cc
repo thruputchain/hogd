@@ -14,6 +14,13 @@
 #include "hogd/hog_exec/runtime/rv32/rv32_contract.h"
 #include "precompiles.hh"
 
+#ifdef HOGD_SHIELDED_POOL_DEVNET
+#include "experiments/shielded_pool/devnet.h"
+namespace hogd::shielded_pool {
+std::unique_ptr<NativeContract> make_contract();
+} // namespace hogd::shielded_pool
+#endif
+
 #ifdef HOGD_PRIVATE_INFERENCE_DEVNET
 #include "experiments/private_inference/native_network.h"
 namespace hogd::private_inference {
@@ -35,14 +42,19 @@ make_hog_exec_precompiles_context()
       std::to_underlying(
           HogexecPrecompiledNativeContracts::kNativeContractDefaultWallet),
       make_native_default_wallet_contract());
+  std::vector<int32_t> genesis_only;
 #ifdef HOGD_PRIVATE_INFERENCE_DEVNET
   contract_map.emplace(private_inference::kNativeId,
                        private_inference::make_bulk_evaluator());
-  return std::make_unique<NativeContext>(std::move(contract_map),
-                                         private_inference::kNativeId);
-#else
-  return std::make_unique<NativeContext>(std::move(contract_map));
+  genesis_only.push_back(private_inference::kNativeId);
 #endif
+#ifdef HOGD_SHIELDED_POOL_DEVNET
+  contract_map.emplace(shielded_pool::kNativeId,
+                       shielded_pool::make_contract());
+  genesis_only.push_back(shielded_pool::kNativeId);
+#endif
+  return std::make_unique<NativeContext>(std::move(contract_map),
+                                         std::move(genesis_only));
 }
 
 std::unique_ptr<RuntimeContext>

@@ -51,6 +51,10 @@
 #include "hogd/hog_exec/runtime/rv32/stack_usage.h"
 #include "invoke_flag.hh"
 #include "precompiles.hh"
+#ifdef HOGD_SHIELDED_POOL_DEVNET
+#include "experiments/shielded_pool/devnet.h"
+#endif
+
 #ifdef HOGD_PRIVATE_INFERENCE_DEVNET
 #include "experiments/private_inference/native_network.h"
 #endif
@@ -1675,6 +1679,10 @@ is_banned_redeploy_native_contract(
   if (std::to_underlying(native_contract_id) == private_inference::kNativeId) {
     return true;
   }
+#endif
+#ifdef HOGD_SHIELDED_POOL_DEVNET
+  if (std::to_underlying(native_contract_id) == shielded_pool::kNativeId)
+    return true;
 #endif
   switch (native_contract_id) {
   case HogexecPrecompiledNativeContracts::kNativeContractNativeToken:

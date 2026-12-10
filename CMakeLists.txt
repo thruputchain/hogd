@@ -451,6 +451,10 @@ if(CRASHDUMP_ON_TIMEOUT)
   set(CMAKE_CROSSCOMPILING_EMULATOR "${CRASHDUMP_WRAPPER}")
 endif()
 
+option(HOGD_SHIELDED_POOL_DEVNET "Build the shielded token pool demo" OFF)
+if(HOGD_SHIELDED_POOL_DEVNET)
+  add_subdirectory(experiments/shielded_pool)
+endif()
 add_subdirectory(hogd)
 
 if(BUILD_BENCHMARKS)
