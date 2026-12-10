@@ -2251,6 +2251,8 @@ SystemCallHandler::retrocausal_queue_consume(StorageKeyContractData const &key,
     local_item.emplace(unmodified_item->base_item());
   }
   else {
+    // The check above leaves only a deleted key here.
+    assert(item_view->get<DeletedItem>());
     auto replaced = co_await make_replaced_key_queue_item(
         item_key, addrkey, item_view->get_retrocausally_consumed_count(),
         snapshot_cache_, execution_mode_data_);
