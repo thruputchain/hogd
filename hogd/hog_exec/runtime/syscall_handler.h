@@ -382,8 +382,6 @@ public:
                                               Topic const *topic1,
                                               Topic const *topic2,
                                               std::span<const std::byte> data);
-  [[nodiscard]] SyscallStatus<void> log_event(uint32_t num_topics,
-                                              std::span<const std::byte> data);
 
   static ContractAddress
   static_get_deploy_address(ContractAddress const &sender,
@@ -481,7 +479,7 @@ public:
   [[nodiscard]] SyscallStatus<uint32_t>
   mint_auth_token(RegisteredAuthToken token);
   [[nodiscard]] SyscallStatus<InvocationFrameStack::ConsumeAuthTokenResult>
-  consume_auth_token(uint32_t token_id, BlockHeight current_height);
+  consume_auth_token(uint32_t token_id);
 
   // == Block statistics syscalls ==
   // Served off the tip the snapshot cache loaded when the block was opened,
@@ -616,10 +614,6 @@ private:
   // note_code_load() records code.
   void note_deployment_load(ContractAddress const &addr);
 
-  // True if the given replay uniquifier has already expired at the executing
-  // block height -- i.e. the HogDb replay cache would reject it as a conflict.
-  static bool replay_uniquifier_expired(Uniquifier const &uniquifier,
-                                        BlockHeight executing_height);
   // Whether this handler's transaction has an already-expired replay uniquifier
   // (reads the executing height off the pinned tip). Returns false for the
   // test-harness constructor (no uniquifier). Used by

@@ -167,15 +167,6 @@ SystemCallHandler::to_exec_result(SystemErrorCode error_code)
 }
 
 bool
-SystemCallHandler::replay_uniquifier_expired(Uniquifier const &uniquifier,
-                                             BlockHeight executing_height)
-{
-  // ReplayCacheLock rejects a uniquifier whose block_expiry_height is strictly
-  // less than the executing block's height.
-  return uniquifier.block_expiry_height < executing_height;
-}
-
-bool
 SystemCallHandler::replay_uniquifier_expired() const
 {
   // Only real transactions carry a uniquifier (the test-harness constructor
@@ -183,9 +174,10 @@ SystemCallHandler::replay_uniquifier_expired() const
   if (!tx_uniquifier_.has_value()) {
     return false;
   }
-  // get_block_height() returns the executing block height (parent tip + 1),
-  // which is exactly the height ReplayCacheLock validates expiry against.
-  return replay_uniquifier_expired(*tx_uniquifier_, get_block_height());
+  // get_block_height() returns the executing block height (parent tip + 1).
+  // ReplayCacheLock rejects a uniquifier whose block_expiry_height is strictly
+  // less than that height.
+  return tx_uniquifier_->block_expiry_height < get_block_height();
 }
 
 // TODO(geoff): Setup configuration parameters for alternative contract
@@ -1635,25 +1627,9 @@ SystemCallHandler::log_event(Topic const *topic0, Topic const *topic1,
       std::span<const uint8_t>(reinterpret_cast<const uint8_t *>(data.data()),
                                data.size()));
 
-  return log_event(num_topics, std::as_bytes(std::span(buf)));
-}
-
-SyscallStatus<void>
-SystemCallHandler::log_event(uint32_t num_topics,
-                             std::span<const std::byte> data)
-{
-  assert(!invocation_frame_stack_.empty());
-  CHECK(!is_read_only());
-  // The topic-pointer overload, the only caller, passes at most kMaxTopics
-  // topics and has already rejected oversized and over-cap events before
-  // building the buffer it passes in.
-  CHECK_LE(num_topics, uint32_t{kMaxTopics});
-  CHECK_LE(data.size(), size_t{kMaxEventLength});
-  CHECK_LT(invocation_frame_stack_.event_count(),
-           size_t{kMaxEventsPerTransaction});
-
-  auto message = make_tx_emitted_event(get_current_address(), num_topics, data);
-  invocation_frame_stack_.log_event(std::move(message));
+  invocation_frame_stack_.log_event(
+      make_tx_emitted_event(get_current_address(), num_topics,
+                            std::as_bytes(std::span(buf))));
   return {};
 }
 
@@ -2545,15 +2521,14 @@ SystemCallHandler::mint_auth_token(RegisteredAuthToken token)
 }
 
 SyscallStatus<InvocationFrameStack::ConsumeAuthTokenResult>
-SystemCallHandler::consume_auth_token(uint32_t token_id,
-                                      BlockHeight current_height)
+SystemCallHandler::consume_auth_token(uint32_t token_id)
 {
   auto const *token = invocation_frame_stack_.lookup_auth_token(token_id);
   if (token == nullptr) {
     return SyscallError{SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput};
   }
 
-  if (token->expiry_height < current_height) {
+  if (token->expiry_height < get_block_height()) {
     return SyscallError{SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput};
   }
 
