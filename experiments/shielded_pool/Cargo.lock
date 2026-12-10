@@ -476,12 +476,14 @@ dependencies = [
 name = "groundhog-shielded-demo"
 version = "0.1.0"
 dependencies = [
+ "hex",
  "incrementalmerkletree",
  "orchard",
  "rand 0.10.4",
  "sha2 0.10.9",
  "zcash_primitives",
  "zcash_protocol",
+ "zip32",
 ]
 
 [[package]]

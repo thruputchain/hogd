@@ -93,7 +93,7 @@ run_shielded_pool(unsigned batch_size)
                                                  .to_address = to,
                                                  .amount = {0, value}});
     ASSERT_TRUE(expected);
-    ASSERT_EQ(log.events.size(), 1u);
+    ASSERT_GT(log.events.size(), 1u);
     auto const &event = log.events[0];
     EXPECT_EQ(event.contract_address, kNativeTokenContractAddress);
     EXPECT_EQ(event.num_topics, 3u);
@@ -187,7 +187,9 @@ run_shielded_pool(unsigned batch_size)
   invalid[invalid.size() - 200] ^= 1;
   submit(1, std::move(invalid), false);
   auto paid = submit(1, split);
-  EXPECT_TRUE(paid.events.events.empty());
+  ASSERT_FALSE(paid.events.events.empty());
+  EXPECT_EQ(paid.events.events.back().contract_address,
+            shielded_pool::kAddress);
   observe(paid);
   submit(1, split, false);
   finalize({split});
@@ -208,7 +210,9 @@ run_shielded_pool(unsigned batch_size)
   for (const auto *info : {&ia, &ib}) {
     ASSERT_EQ(info->events.root_output.status_code(),
               InvocationFrameStatusCode::Return);
-    EXPECT_TRUE(info->events.events.empty());
+    ASSERT_FALSE(info->events.events.empty());
+    EXPECT_EQ(info->events.events.back().contract_address,
+              shielded_pool::kAddress);
   }
   std::cout << "Independent shielded payments committed at height " << ia.height
             << '\n';

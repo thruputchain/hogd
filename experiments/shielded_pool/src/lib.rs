@@ -178,3 +178,10 @@ pub unsafe extern "C" fn shielded_append(
     .unwrap_or(0)
 }
 mod wallet;
+
+pub mod account;
+
+/// Only fully authorized, value-neutral packets qualify for sponsored relay.
+pub fn relayable(packet: &[u8]) -> bool {
+    validate(packet).is_some_and(|effects| effects.balance == 0)
+}

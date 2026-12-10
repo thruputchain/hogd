@@ -28,9 +28,38 @@ fn make_packet(
     outputs: &[(&FullViewingKey, u64)],
     endpoint: [u8; 32],
 ) -> Vec<u8> {
+    let outputs: Vec<_> = outputs
+        .iter()
+        .map(|(fvk, v)| (fvk.address_at(0u32, Scope::External), *v))
+        .collect();
+    let inputs: Vec<_> = spend.iter().map(|(_, pos, n)| (*pos, *n)).collect();
     let start = Instant::now();
-    let (anchor, path) =
-        root_and_path(leaves.to_vec(), spend.map_or(0, |(_, pos, _)| pos));
+    let packet = prove(
+        pk,
+        leaves,
+        spend.map(|(key, _, _)| key),
+        &inputs,
+        &outputs,
+        endpoint,
+    )
+    .unwrap();
+    println!(
+        "Two-action wallet bundle: {} bytes, {:.2?} to build and prove",
+        packet.len(),
+        start.elapsed()
+    );
+    packet
+}
+
+pub(crate) fn prove(
+    pk: &ProvingKey,
+    leaves: &[Node],
+    key: Option<&SpendingKey>,
+    spends: &[(usize, Note)],
+    outputs: &[(orchard::Address, u64)],
+    endpoint: [u8; 32],
+) -> Result<Vec<u8>, String> {
+    let (anchor, _) = root_and_path(leaves.to_vec(), 0);
     let version = BundleVersion::orchard_v2();
     let mut builder = Builder::new(
         BundleType::DEFAULT,
@@ -39,39 +68,42 @@ fn make_packet(
         anchor,
     )
     .unwrap();
-    let mut signing_keys = vec![];
-    if let Some((key, _, note)) = spend {
-        builder
-            .add_spend(FullViewingKey::from(key), note, path)
-            .unwrap();
-        signing_keys.push(SpendAuthorizingKey::from(key));
+    if let Some(key) = key {
+        for (pos, note) in spends {
+            let (_, path) = root_and_path(leaves.to_vec(), *pos);
+            builder
+                .add_spend(FullViewingKey::from(key), *note, path)
+                .map_err(|e| format!("invalid spend: {e:?}"))?;
+        }
     }
-    for (key, value) in outputs {
+    let signing_keys: Vec<_> =
+        key.into_iter().map(SpendAuthorizingKey::from).collect();
+    let ovk = key.map(|sk| FullViewingKey::from(sk).to_ovk(Scope::External));
+    for (address, value) in outputs {
         builder
             .add_output(
-                None,
-                key.address_at(0u32, Scope::External),
+                ovk.clone(),
+                *address,
                 NoteValue::from_raw(*value),
                 [0; 512],
             )
-            .unwrap();
+            .map_err(|e| format!("invalid output: {e:?}"))?;
     }
     let rng = || UnwrapErr(SysRng);
-    let bundle = builder.build::<ZatBalance>(rng()).unwrap().unwrap().0;
+    let bundle = builder
+        .build::<ZatBalance>(rng())
+        .map_err(|e| format!("build: {e:?}"))?
+        .ok_or("empty payment")?
+        .0;
     let digest = sighash(&bundle, &endpoint);
     let bundle = bundle
         .create_proof(pk, rng())
-        .unwrap()
+        .map_err(|e| format!("proof: {e:?}"))?
         .apply_signatures(rng(), digest, &signing_keys)
-        .unwrap();
+        .map_err(|e| format!("signature: {e:?}"))?;
     let mut packet = endpoint.to_vec();
     write_v5_bundle(Some(&bundle), &mut packet).unwrap();
-    println!(
-        "Two-action wallet bundle: {} bytes, {:.2?} to build and prove",
-        packet.len(),
-        start.elapsed()
-    );
-    packet
+    Ok(packet)
 }
 
 // Restore only from the viewing key and the public stream of action ciphertexts.

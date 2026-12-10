@@ -63,6 +63,30 @@ is_demo_pool(NativeSyscallContext &ctx)
   return ctx.handler().get_network_hash() == kNetwork &&
          ctx.handler().get_current_address() == kAddress;
 }
+// A logical record is contiguous within its transaction. The final chunk
+// carries a completion flag so a reader can cross indexer page boundaries.
+InvokeStatus<void>
+log_record(NativeSyscallContext &ctx, uint8_t method,
+           std::span<const uint8_t> bytes)
+{
+  while (!bytes.empty()) {
+    Topic topic{};
+    topic[0] = method;
+    auto chunk =
+        bytes.first(std::min<size_t>(bytes.size(), kMaxEventLength - 32));
+    bytes = bytes.subspan(chunk.size());
+    topic[1] = bytes.empty();
+    const Topic *unused = nullptr;
+    auto logged =
+        ctx.direct_syscall<SyscallNo::kLogEvent>(&topic, unused, unused,
+                                                 std::as_bytes(chunk));
+    if (!logged)
+      return NativeContractBuilder::host_fn_error_conversion(logged.error());
+    if (*logged != ok)
+      return InvokeError{invalid};
+  }
+  return {};
+}
 x23::Async<InvokeStatus<void>>
 transact(NativeSyscallContext &ctx)
 {
@@ -121,8 +145,11 @@ transact(NativeSyscallContext &ctx)
         !moved->value()->is_ok())
       co_return InvokeError{invalid};
   }
-  co_return co_await write(ctx, key(Row::Pending, sha256(packet)),
-                           std::as_bytes(std::span(effects.commitments)));
+  auto pending = co_await write(ctx, key(Row::Pending, sha256(packet)),
+                                std::as_bytes(std::span(effects.commitments)));
+  if (!pending)
+    co_return pending.error();
+  co_return log_record(ctx, 1, packet);
 }
 
 // Anyone can publish the next tree root. Every leaf comes from a previously
@@ -184,8 +211,11 @@ finalize(NativeSyscallContext &ctx)
                      std::as_bytes(std::span(frontier).first(tag_size + len)));
   if (!set)
     co_return set.error();
-  co_return co_await write(ctx, key(Row::Anchor, root),
-                           std::as_bytes(std::span(root)));
+  auto anchored = co_await write(ctx, key(Row::Anchor, root),
+                                 std::as_bytes(std::span(root)));
+  if (!anchored)
+    co_return anchored.error();
+  co_return log_record(ctx, 2, ctx.handler().get_calldata());
 }
 } // namespace
 std::unique_ptr<NativeContract>

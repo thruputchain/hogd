@@ -3,8 +3,7 @@
 This experiment moves native test HOG into a pool, pays a shielded recipient,
 and withdraws to a public Groundhog account. Each amount is in native token
 base units. The client uses the Orchard v2 action circuit, Halo 2, note
-encryption and RedPallas signatures from the pinned Orchard crate. Keys are
-fresh on each run. The dedicated local network installs the pool at genesis
+encryption and RedPallas signatures from the pinned Orchard crate. The regression fixture generates fresh keys on each run. The dedicated local network installs the pool at genesis
 when the build option below is enabled.
 
 ## Run
@@ -34,9 +33,96 @@ The run prints the wallet build/prove time, native proof and signature
 verification time in the client, and the height of the two independent
 payments. The first verification includes building the verification key.
 
+## Wallet and optional relayer
+
+Alice keeps a 32-byte seed backup. Her wallet derives the Orchard spending key
+with ZIP 32 (test coin type 1, account 0). Bob gives Alice his shielded receiving
+address. Alice's wallet chooses up to two published inputs, creates any change
+at her internal address, and signs the payment locally. A full viewing key
+allows its holder to recover incoming notes, spends, change, and outgoing
+outputs produced by this wallet. It carries no spend authority.
+
+The relayer has a funded public wallet. It accepts signed, value-neutral
+payments over loopback HTTP and verifies each packet before submitting it.
+It also watches committed pool events, including payments submitted directly
+or by another relayer. It publishes the oldest 32 packets when the batch fills,
+or a smaller batch when the oldest has waited 15 seconds since first observed
+(configurable with `--max-wait`). Any funded wallet can publish. Restarting or
+replacing the relayer rebuilds its pending queue from the chain and starts a
+new wait interval. The relayer sees the request's connection and timing. The
+chain sees the wallet that submitted the outer transaction.
+
+### Try the two-note payment
+
+Build the native demo using the command under **Run**. From the repository root,
+start a fresh demo chain with Thruput CLI 0.49 and a local signing key:
+
+```sh
+build=/tmp/hog-shielded-build
+pool=75UJNo6nZMUqip9QgrL2pERKRM3V1c3sGVhhoMpAcD51
+thruput node --hog-devnode-binary "$build/hogd/devnode/hog-devnode" \
+  --contract-artifacts-dir "$build/built_contracts" \
+  --hogd-protocol "hogp/$(git rev-parse HEAD:protocol | cut -c1-15)" \
+  --init-network-hash "$pool" --initial-account-tokens 900000 \
+  --network-config max_bytestring_len=4096
+```
+
+In a second shell, use a private working directory for the key files. The
+first two transfers fund storage on this disposable devnet. The allowance
+authorizes exactly seven base units of deposits.
+
+```sh
+demo=$(pwd)/experiments/shielded_pool
+wallet=/tmp/hog-shielded-build/experiments/shielded_pool/cargo/release/groundhog-shielded-demo
+work=$(mktemp -d)
+cd "$work"
+export RAYON_NUM_THREADS=4
+pool=75UJNo6nZMUqip9QgrL2pERKRM3V1c3sGVhhoMpAcD51
+rpc=http://127.0.0.1:9545
+token=11111111111111111111111111111112
+thruput transfer --yes "$pool" 10000
+thruput transfer --yes "$token" 10000
+thruput call --yes "$token" 0xd5acf88949a80342 \
+  0x5a4b5002000000000000000000000000000000000000000000000000000000000007
+"$wallet" init alice.seed
+"$wallet" init bob.seed
+"$wallet" export-view alice.seed alice.view
+for value in 3 4; do
+  "$wallet" deposit alice.seed "$value" "deposit-$value"
+  thruput call --yes --gas-limit 50000000 "$pool" 0x0000000000000001 \
+    "0x$(xxd -p -c 65536 "deposit-$value")"
+done
+history() { python3 "$demo/pool.py" --rpc "$rpc" history; }
+history | "$wallet" balance alice.view   # ready=0 unpublished=7
+python3 "$demo/pool.py" --rpc "$rpc" relay --client "$wallet" &
+relay_pid=$!
+```
+
+Once publication appears (`ready=7 unpublished=0`), pay Bob five units:
+
+```sh
+history | "$wallet" pay alice.seed "$("$wallet" address bob.seed)" 5 payment
+curl --fail --data-binary @payment http://127.0.0.1:8765/payments
+history | "$wallet" activity alice.view
+history | "$wallet" balance alice.view
+history | "$wallet" balance bob.seed
+```
+
+After the next publication Alice has two ready units and Bob has five. Stop
+the relayer with `kill "$relay_pid"`. Direct submission uses the same pool
+call as the deposits with the signed payment as calldata. To use a separate
+funded relayer account, pass `--wallet ALIAS` to `relay`.
+
+Recovery needs the seed (or the exported viewing key for read-only access)
+and an indexer with complete pool event history from genesis. Each scan
+replays that history. Method 1 events carry the encrypted payment packet,
+method 2 events the sorted publication IDs. Each event topic starts with
+the method and a final-chunk flag, followed by 30 zero bytes. Chunk data
+is contiguous within the transaction. All amounts are integer base units.
+
 ## Batch benchmark
 
-Each sweep starts a fresh loopback devnode for every size. Reproduce the three trials with
+The recorded benchmark results predate pool event emission. Each sweep starts a fresh loopback devnode for every size. Reproduce the three trials with
 
 ```sh
 RAYON_NUM_THREADS=4 /tmp/hog-shielded-build/hogd/devnode/hog_devnode_test --gtest_also_run_disabled_tests --gtest_filter=HogDevnode.DISABLED_OrchardBatchBenchmark --gtest_repeat=3
@@ -117,7 +203,7 @@ payment path. Concurrent finalizers still contend on the frontier.
 The sender's root wallet, time of submission, deposits, withdrawals, and
 public withdrawal destinations are visible. Each shielded payment carries
 two padded Orchard actions, encrypted outputs, nullifiers, signatures and a
-proof. Alice submits the payment from her public Groundhog wallet. The
+proof. In the regression fixture Alice submits the payment from her public Groundhog wallet. The
 client holds the spending keys. The payment amount and shielded recipients
 are private, although a short history and public boundary transfers allow
 inference about this particular example.
@@ -129,8 +215,7 @@ links its verifier into an experimental native contract. The fixed gas charge
 is a demo setting. RV32 gas and production throughput require separate
 measurements.
 
-This is a settlement experiment. The test client publishes each batch and
-uses fresh keys. Continuous batch submission and long-term storage funding
-for roots and nullifiers are outside the demo. The experiment uses a new
+The demo uses a full history scan and an in-memory note tree. Long-term storage
+funding for roots and nullifiers remains an operator responsibility. The experiment uses a new
 development network identifier and signing domain for its changed state
 format.

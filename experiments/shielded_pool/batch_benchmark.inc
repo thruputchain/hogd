@@ -59,7 +59,9 @@ while (!payments.empty()) {
     auto info = receipt(hash);
     ASSERT_EQ(info.events.root_output.status_code(),
               InvocationFrameStatusCode::Return);
-    ASSERT_TRUE(info.events.events.empty());
+    ASSERT_FALSE(info.events.events.empty());
+    ASSERT_EQ(info.events.events.back().contract_address,
+              shielded_pool::kAddress);
     ASSERT_TRUE(indexed.emplace(hash, std::move(info)).second);
   }
   SignedTransactionBatch remaining;
