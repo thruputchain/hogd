@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <unordered_map>
 #include <utility>
@@ -975,6 +976,110 @@ TEST_F(RevertTest, DeleteMasksLoadUntilFrameReverts)
 
   ASSERT_TRUE(handler.root_invoke()().is_root_success());
   ASSERT_EQ(handler.try_commit_transaction()(), ExecResult::ExecResultOK);
+}
+
+// The queue syscalls charge the first-touch load of a key's committed item, as
+// the bytestring reads do: once per transaction, and only for a read that
+// reaches the database.
+//
+//   K1 (absent): insert loads it; a second insert finds the in-frame queue.
+//   K2 (absent): a peek loads it; a consume after that loads nothing.
+//   K3 (absent): delete, then insert: the replacement queue is built over the
+//                committed item, which is this transaction's first load of K3.
+//   K4: a bytestring written in this frame is not a queue: no load.
+TEST_F(RevertTest, QueueSyscallsChargeFirstTouchLoad)
+{
+  ContractAddress addr_0 = make_contract_address(0);
+  auto k1 = make_storage_key("q1");
+  auto k2 = make_storage_key("q2");
+  auto k3 = make_storage_key("q3");
+  auto k4 = make_storage_key("q4");
+
+  std::unordered_map<Runtime::MethodID, NativeContract::function_t> fns_0;
+  fns_0.emplace(
+      0,
+      [k1, k2, k3,
+       k4](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
+        auto &handler = ctx.handler();
+        const std::array<std::byte, 1> entry{std::byte{7}};
+
+        auto insert = [&](StorageKeyContractData const &key)
+            -> x23::Async<std::optional<GasAmount>> {
+          auto r = co_await handler.retrocausal_queue_insert(key, entry);
+          if (!r.has_value() || !r.value().result.has_value()) {
+            co_return std::nullopt;
+          }
+          co_return r.value().load_gas;
+        };
+
+        EXPECT_EQ(co_await insert(k1), kDBRPCCost) << "cold insert loads K1";
+        EXPECT_EQ(co_await insert(k1), 0U) << "K1's queue is in the frame";
+
+        auto peek =
+            co_await handler.retrocausal_queue_consume(k2, /*peek=*/true);
+        if (!peek.has_value()) {
+          ADD_FAILURE() << "peek of K2 failed with a system error";
+          co_return InvokeError{InvokeErrorCode::Deterministic};
+        }
+        EXPECT_FALSE(peek.value().result.has_value()) << "K2 is empty";
+        EXPECT_EQ(peek.value().load_gas, kDBRPCCost) << "cold peek loads K2";
+        auto consume =
+            co_await handler.retrocausal_queue_consume(k2, /*peek=*/false);
+        if (!consume.has_value()) {
+          ADD_FAILURE() << "consume of K2 failed with a system error";
+          co_return InvokeError{InvokeErrorCode::Deterministic};
+        }
+        EXPECT_EQ(consume.value().load_gas, 0U) << "K2 is already loaded";
+
+        auto del = co_await ctx.syscall<SyscallNo::kDeleteObject>(k3);
+        if (!del.has_value() ||
+            del.value() != SyscallErrorCode::kSyscallErrorCodeNone) {
+          ADD_FAILURE() << "delete of K3 failed";
+          co_return InvokeError{InvokeErrorCode::Deterministic};
+        }
+        EXPECT_EQ(co_await insert(k3), kDBRPCCost)
+            << "the replacement queue loads K3's committed item";
+
+        if (!ctx.handler()
+                 .set_bytestring(k4, std::as_bytes(std::span(entry)))
+                 .has_value()) {
+          ADD_FAILURE() << "write of K4 failed with a system error";
+          co_return InvokeError{InvokeErrorCode::Deterministic};
+        }
+        auto not_queue =
+            co_await handler.retrocausal_queue_consume(k4, /*peek=*/true);
+        if (!not_queue.has_value()) {
+          ADD_FAILURE() << "peek of K4 failed with a system error";
+          co_return InvokeError{InvokeErrorCode::Deterministic};
+        }
+        EXPECT_FALSE(not_queue.value().result.has_value());
+        EXPECT_EQ(not_queue.value().load_gas, 0U)
+            << "a bytestring in the frame is not a queue and loads nothing";
+        co_return InvokeStatus<void>{};
+      });
+
+  std::unordered_map<int32_t, std::unique_ptr<NativeContract>> contract_map;
+  contract_map.emplace(0, std::make_unique<NativeContract>(std::move(fns_0)));
+  auto runtime_context =
+      std::make_unique<NativeContext>(std::move(contract_map));
+
+  auto c = make_native_contract(0);
+  write_contract(c);
+  write_deployment(addr_0, c);
+  setup_grant_storage_token(addr_0, 1'000'000'000);
+
+  auto handler = make_new_system_call_handler(
+      SignedTransaction{
+          .tx = Transaction{.invocation =
+                                Invocation{.invoked_address = addr_0,
+                                           .entrypoint =
+                                               entrypoint_from_method_id(0),
+                                           .gas_limit = kDefaultMaxTxGas,
+                                           .calldata = {}},
+                            .uniquifier = make_new_uniquifier()}},
+      *runtime_context);
+
+  ASSERT_TRUE(handler.root_invoke()().is_root_success());
 }
 
 // NOLINTEND(bugprone-unchecked-optional-access)

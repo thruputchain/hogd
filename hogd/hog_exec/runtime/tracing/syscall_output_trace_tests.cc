@@ -1014,7 +1014,9 @@ TEST_F(SyscallOutputTraceTest, RcqTracesRecordFullEntryAndPeekLen)
     SyscallTraceBody body(SyscallNo::kRetrocausalQueueInsert);
     body.retrocausal_queue_insert().inputs.key = key;
     body.retrocausal_queue_insert().inputs.queue_entry = full_entry;
-    expected.push_back(step_entry(gas, 0, std::move(body), ok_status()));
+    // The transaction's first touch of the key loads it from the database.
+    expected.push_back(
+        step_entry(gas, kDBRPCCost, std::move(body), ok_status()));
   }
   {
     SyscallTraceBody body(SyscallNo::kRetrocausalQueuePeekLen);
