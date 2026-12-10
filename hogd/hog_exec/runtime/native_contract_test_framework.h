@@ -496,12 +496,14 @@ public:
     };
   }
 
+  PerTransactionDatabaseProxy make_new_per_tx_db_proxy()
+  {
+    return make_new_per_tx_db_proxy(allocate_txid());
+  }
+
   PerTransactionDatabaseProxy make_new_per_tx_db_proxy(TransactionID tx_id)
   {
     assert(db_proxy_);
-    if (tx_id == std::numeric_limits<TransactionID>::max()) {
-      tx_id = allocate_txid();
-    }
     return PerTransactionDatabaseProxy(*db_proxy_, block_number_, tx_id,
                                        network_config_params_);
   }

@@ -1,4 +1,3 @@
-#include <cstdint>
 #include <gtest/gtest.h>
 
 #include <string_view>
@@ -79,11 +78,6 @@ public:
     delta.consume_uniquifier_args() =
         ConsumeUniquifierArgs{.uniquifier = nonce};
     return delta;
-  }
-
-  auto make_new_per_tx_db_proxy()
-  {
-    return NativeContractTestFramework::make_new_per_tx_db_proxy(UINT64_MAX);
   }
 };
 

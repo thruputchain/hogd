@@ -28,11 +28,6 @@ public:
 
   StorageCostModel const *cost_model_;
 
-  auto make_new_per_tx_db_proxy()
-  {
-    return NativeContractTestFramework::make_new_per_tx_db_proxy(UINT64_MAX);
-  }
-
   constexpr static auto make_rcq_entry(std::vector<uint8_t> const &values)
   {
     return QueueEntry{values.begin(), values.end()};
