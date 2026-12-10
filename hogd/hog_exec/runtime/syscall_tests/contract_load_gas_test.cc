@@ -25,6 +25,7 @@
 #include "hogd/hog_exec/runtime/syscall_handler.h"
 #include "invoke_args.hh"
 #include "invoke_flag.hh"
+#include "precompiles.hh"
 #include "rpc_types.hh"
 #include "syscall.hh"
 #include "syscall_error.hh"
@@ -63,6 +64,9 @@ protected:
   // which every transaction runs at kCaller.
   static constexpr int32_t kNativeA = 0;
   static constexpr int32_t kNativeB = 1;
+  // The genesis default wallet, whose methods run_as_default_wallet() sets.
+  static constexpr int32_t kNativeWallet = std::to_underlying(
+      HogexecPrecompiledNativeContracts::kNativeContractDefaultWallet);
   static constexpr Runtime::MethodID kNoop = 1;
   static constexpr ContractAddress kCaller = make_contract_address(1);
   static constexpr ContractAddress kOtherA = make_contract_address(2);
@@ -75,6 +79,7 @@ protected:
     write_contract(code_a_);
     write_contract(code_b_);
     write_contract(rv32_);
+    write_contract(make_native_contract(kNativeWallet));
     write_deployment(kCaller, code_a_);
     write_deployment(kOtherA, code_a_);
     write_deployment(kB, code_b_);
@@ -99,11 +104,32 @@ protected:
                    GasAmount gas_limit = kDefaultMaxTxGas,
                    decltype(Transaction::contracts_to_deploy) attached = {})
   {
+    std::unordered_map<int32_t, Methods> codes;
+    codes.emplace(kNativeA, std::move(a_methods));
+    codes.emplace(kNativeB, std::move(b_methods));
+    return run_at(kCaller, std::move(codes), gas_limit, std::move(attached));
+  }
+
+  // Runs method 0 at kEmpty, where nothing is deployed, so the root runs the
+  // default wallet, whose methods are wallet_methods.
+  InvokeResult run_as_default_wallet(Methods wallet_methods,
+                                     GasAmount gas_limit)
+  {
+    std::unordered_map<int32_t, Methods> codes;
+    codes.emplace(kNativeWallet, std::move(wallet_methods));
+    return run_at(kEmpty, std::move(codes), gas_limit, {});
+  }
+
+  InvokeResult run_at(ContractAddress const &root,
+                      std::unordered_map<int32_t, Methods> codes,
+                      GasAmount gas_limit,
+                      decltype(Transaction::contracts_to_deploy) attached)
+  {
     std::unordered_map<int32_t, std::unique_ptr<NativeContract>> contracts;
-    contracts.emplace(kNativeA, std::make_unique<NativeContract>(
-                                    with_noop(std::move(a_methods))));
-    contracts.emplace(kNativeB, std::make_unique<NativeContract>(
-                                    with_noop(std::move(b_methods))));
+    for (auto &[id, methods] : codes) {
+      contracts.emplace(id, std::make_unique<NativeContract>(
+                                with_noop(std::move(methods))));
+    }
     NativeContext native(std::move(contracts));
     // RV32 too, for the contract DeployContract deploys.
     auto rv32_context = std::make_unique<Rv32Context>();
@@ -114,7 +140,7 @@ protected:
             {ContractType::kRv32, {rv32_context.release(), true}},
         });
     Transaction tx{.invocation =
-                       Invocation{.invoked_address = kCaller,
+                       Invocation{.invoked_address = root,
                                   .entrypoint = entrypoint_from_method_id(0),
                                   .gas_limit = gas_limit,
                                   .calldata = {}},
@@ -266,6 +292,47 @@ TEST_F(ContractLoadGasTest, InvokeLoadsDeploymentAndCodeOnFirstTouch)
   EXPECT_TRUE(run(std::move(a)).is_root_success());
 }
 
+// Invoke and GetContractHash load an address's deployment the same way, so
+// whichever comes first pays for both.
+TEST_F(ContractLoadGasTest, InvokeAndGetContractHashShareDeploymentLoads)
+{
+  Methods a;
+  a.emplace(0, [](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
+    EXPECT_EQ(co_await invoke(ctx, kB), Charge(kOk, kBase + (2 * kLoad)));
+    EXPECT_EQ(co_await get_contract_hash(ctx, &kB), Charge(kOk, kBase));
+    // The root's deployment was loaded to run it.
+    EXPECT_EQ(co_await get_contract_hash(ctx, nullptr), Charge(kOk, kBase));
+    EXPECT_EQ(co_await get_contract_hash(ctx, &kCaller), Charge(kOk, kBase));
+    co_return InvokeStatus<void>{};
+  });
+  EXPECT_TRUE(run(std::move(a)).is_root_success());
+}
+
+// A deployment and code are separate loads, even when the address and the
+// code hash are the same bytes.
+TEST_F(ContractLoadGasTest, DeploymentAndCodeLoadsAreDistinct)
+{
+  Methods a;
+  a.emplace(
+      0, [this](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
+        constexpr auto kMiss =
+            SyscallErrorCode::kSyscallErrorCodeStorageKeyNotExist;
+        // Code A was loaded to run the root; the address spelled like its
+        // hash was not.
+        const ContractAddress like_code_a = sha256(*code_a_);
+        EXPECT_EQ(co_await get_contract_hash(ctx, &like_code_a),
+                  Charge(kMiss, kBase + kLoad));
+        // Nor does loading the address spelled like code B's hash load code
+        // B.
+        const ContractAddress like_code_b = sha256(*code_b_);
+        EXPECT_EQ(co_await get_contract_hash(ctx, &like_code_b),
+                  Charge(kMiss, kBase + kLoad));
+        EXPECT_EQ(co_await invoke(ctx, kB), Charge(kOk, kBase + (2 * kLoad)));
+        co_return InvokeStatus<void>{};
+      });
+  EXPECT_TRUE(run(std::move(a)).is_root_success());
+}
+
 // An Invoke of an address with nothing deployed paid for the lookup that found
 // so.
 TEST_F(ContractLoadGasTest, InvokeOfAnEmptyAddressPaysForTheLookup)
@@ -279,6 +346,23 @@ TEST_F(ContractLoadGasTest, InvokeOfAnEmptyAddressPaysForTheLookup)
     co_return InvokeStatus<void>{};
   });
   EXPECT_TRUE(run(std::move(a)).is_root_success());
+}
+
+// The root of an address with nothing deployed runs the default wallet. It
+// pays out of the transaction's limit for the lookup that found nothing and
+// for the wallet's code.
+TEST_F(ContractLoadGasTest, RootDefaultWalletPaysForTheLookupAndItsCode)
+{
+  GasAmount wallet_gas = 0;
+  Methods wallet;
+  wallet.emplace(
+      0, [&](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
+        wallet_gas = ctx.gas_remaining();
+        co_return InvokeStatus<void>{};
+      });
+  EXPECT_TRUE(run_as_default_wallet(std::move(wallet), (2 * kLoad) + 1000)
+                  .is_root_success());
+  EXPECT_EQ(wallet_gas, 1000);
 }
 
 // The child pays for loading its contract out of the limit it is given, and
@@ -340,6 +424,60 @@ TEST_F(ContractLoadGasTest, ChildThatCannotPayForALoadRunsOutOfGas)
   EXPECT_TRUE(run(std::move(a), std::move(b)).is_root_success());
 }
 
+// A frame with too little gas for a load can still use one already paid for.
+TEST_F(ContractLoadGasTest, LoadsAlreadyPaidForNeedNoGas)
+{
+  GasAmount child_gas = 0;
+  Methods b;
+  b.emplace(2,
+            [&](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
+              child_gas = ctx.gas_remaining();
+              co_return InvokeStatus<void>{};
+            });
+  Methods a;
+  a.emplace(0, [](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
+    EXPECT_EQ(co_await invoke(ctx, kB), Charge(kOk, kBase + (2 * kLoad)));
+    EXPECT_EQ(co_await invoke(ctx, kB, 2, 1000), Charge(kOk, kBase));
+    co_return InvokeStatus<void>{};
+  });
+  EXPECT_TRUE(run(std::move(a), std::move(b)).is_root_success());
+  EXPECT_EQ(child_gas, 1000);
+}
+
+// Loads stay paid when the frame that paid for them fails: rolling it back
+// does not roll back the block's snapshot cache, which still holds what they
+// loaded.
+TEST_F(ContractLoadGasTest, LoadsPaidByAFailedFrameStayPaid)
+{
+  Methods a;
+  a.emplace(2, [](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
+    EXPECT_EQ(co_await invoke(ctx, kB), Charge(kOk, kBase + (2 * kLoad)));
+    EXPECT_EQ(co_await get_contract_hash(ctx, &kOtherB),
+              Charge(kOk, kBase + kLoad));
+    co_return InvokeError{InvokeErrorCode::Deterministic};
+  });
+  a.emplace(0, [](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
+    CopyableInvokeInputs inputs{
+        .entrypoint_id = 2,
+        .gas_limit = 10 * kLoad,
+        .flags = std::to_underlying(InvokeFlag::None),
+    };
+    CopyableInvokeOutputs outputs{};
+    auto status =
+        co_await ctx.syscall<SyscallNo::kInvoke>(kOtherA,
+                                                 std::span<const std::byte>{},
+                                                 std::span<uint32_t>{}, inputs,
+                                                 outputs);
+    EXPECT_TRUE(status.has_value());
+    EXPECT_EQ(outputs.frame_status, InvocationFrameStatusCode::Fault);
+
+    EXPECT_EQ(co_await invoke(ctx, kB), Charge(kOk, kBase));
+    EXPECT_EQ(co_await invoke(ctx, kOtherB), Charge(kOk, kBase));
+    co_return InvokeStatus<void>{};
+  });
+  EXPECT_TRUE(run(std::move(a)).is_root_success());
+}
+
 // Likewise the root: a transaction whose limit cannot pay for its contract's
 // loads runs out of gas without running it.
 TEST_F(ContractLoadGasTest, RootThatCannotPayForItsLoadsRunsOutOfGas)
@@ -386,6 +524,49 @@ TEST_F(ContractLoadGasTest, DeployingAttachedCodePaysForCodeAndAddress)
       });
   EXPECT_TRUE(
       run(std::move(a), {}, kDefaultMaxTxGas, {*rv32_}).is_root_success());
+}
+
+// DeployContract pays to look up the code it is given, found or not.
+TEST_F(ContractLoadGasTest, DeployContractPaysToLookUpUnknownCode)
+{
+  Methods a;
+  a.emplace(0, [](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
+    constexpr auto kRejected =
+        SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput;
+    const SHA256Hash unknown{0xFF};
+    ContractAddress out{};
+    GasAmount before = ctx.total_gas_consumed();
+    auto status =
+        co_await ctx.syscall<SyscallNo::kDeployContract>(SHA256Hash{1}, unknown,
+                                                         out);
+    EXPECT_EQ(charge(status, before, ctx), Charge(kRejected, kBase + kLoad));
+    before = ctx.total_gas_consumed();
+    status = co_await ctx.syscall<SyscallNo::kDeployContract>(SHA256Hash{1},
+                                                              unknown, out);
+    EXPECT_EQ(charge(status, before, ctx), Charge(kRejected, kBase));
+    co_return InvokeStatus<void>{};
+  });
+  EXPECT_TRUE(run(std::move(a)).is_root_success());
+}
+
+// DeployContract pays for both loads an Invoke of the contract it deploys
+// makes, so the first Invoke costs what any later one does.
+TEST_F(ContractLoadGasTest, InvokingANewDeploymentLoadsNothing)
+{
+  Methods a;
+  a.emplace(
+      0, [this](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
+        EXPECT_EQ(co_await deploy(ctx, 1), Charge(kOk, kBase + (2 * kLoad)));
+        const ContractAddress deployed = deployed_address(1);
+        constexpr GasAmount kLimit = 10 * kLoad;
+        const Charge first = co_await invoke(ctx, deployed, 0, kLimit);
+        const Charge second = co_await invoke(ctx, deployed, 0, kLimit);
+        EXPECT_EQ(first, second);
+        // Not out of gas, which would have spent the limit either way.
+        EXPECT_LT(first.second, kBase + kLimit);
+        co_return InvokeStatus<void>{};
+      });
+  EXPECT_TRUE(run(std::move(a)).is_root_success());
 }
 
 // A frame that cannot pay for a load runs out of gas without making it, so the
