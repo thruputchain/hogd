@@ -11,7 +11,6 @@
 #include "hogd/hog_db/item_lock/concepts.h"
 #include "hogd/hog_db/status.h"
 #include "outbound_queue.hh"
-#include "types.hh"
 
 namespace hogd {
 
@@ -47,26 +46,20 @@ OutboxLock::try_atomic_change_lock(const OutboxIt *before,
 
 int128_t
 OutboxLock::commit_change(bool /*did_finalize*/, int128_t snapshot_cost,
-                          OutboxIt &change, const LockContext &ctx)
+                          OutboxIt &change, const LockContext & /*ctx*/)
 {
   // Outbox items have no DB row, so there is never a snapshot item to price.
   CHECK_EQ(snapshot_cost, 0);
 
-  const ContractAddress sender = ctx.key.to_contract_address();
-
   std::scoped_lock lock(mtx_);
 
-  committed_messages_.reserve(committed_messages_.size() +
-                              change.message_ids_.size());
-  for (auto const &message_id : change.message_ids_) {
-    committed_messages_.push_back(
-        OutboundMessage{.sender = sender, .message_id = message_id});
-  }
+  committed_ids_.insert(committed_ids_.end(), change.message_ids_.begin(),
+                        change.message_ids_.end());
   change.message_ids_.clear();
 
   // Every committed message is still counted in held_count_, which keeps it
   // for the rest of the block.
-  CHECK_LE(committed_messages_.size(), held_count_);
+  CHECK_LE(committed_ids_.size(), held_count_);
   return 0;
 }
 
@@ -85,28 +78,21 @@ OutboxLock::stage_committed_changes(const LockContext &ctx,
   // Nothing goes into the ChangeSet: outboxes are never written to the DB and
   // do not enter the DB hash.
   //
-  // TODO(geoff): add committed_messages_in_tree_order() as leaves of the
-  // block's tree of outbound messages, whose root is
-  // ProposalHeader::outbound_hash. BlockTX::close() stages locks in parallel
-  // across workers, so either collect each outbox's leaves here and build the
-  // tree after staging, or make the insert safe to call concurrently.
+  // TODO(geoff): hash sorted_committed_message_ids() into this outbox's own
+  // hash. Each outbox is hashed on its own; how the block commits to its
+  // outboxes' hashes (ProposalHeader::outbound_hash) is decided separately.
   return {};
 }
 
-std::vector<OutboundMessage const *>
-OutboxLock::committed_messages_in_tree_order() const
+std::vector<OutboundMessageId>
+OutboxLock::sorted_committed_message_ids() const
 {
-  std::scoped_lock lock(mtx_);
-
-  std::vector<OutboundMessage const *> out;
-  out.reserve(committed_messages_.size());
-  for (auto const &message : committed_messages_) {
-    out.push_back(&message);
+  std::vector<OutboundMessageId> out;
+  {
+    std::scoped_lock lock(mtx_);
+    out = committed_ids_;
   }
-  // OutboundMessage orders by its fields in declaration order: sender, then
-  // message_id. Every message here has the same sender.
-  std::ranges::sort(out, [](OutboundMessage const *a,
-                            OutboundMessage const *b) { return *a < *b; });
+  std::ranges::sort(out);
   return out;
 }
 
@@ -121,7 +107,7 @@ uint64_t
 OutboxLock::committed_message_count() const
 {
   std::scoped_lock lock(mtx_);
-  return committed_messages_.size();
+  return committed_ids_.size();
 }
 
 } // namespace hogd

@@ -542,8 +542,8 @@ static_assert(hogd::is_item<hogd::RetrocausalQueueIt>);
 // is never exclusive.
 //
 // Outboxes are never written to the DB and have no storage cost. At block
-// close the committed messages go into the block's tree of outbound messages
-// instead.
+// close each outbox's committed message ids are hashed into that outbox's own
+// hash instead.
 class OutboxIt {
 public:
   explicit OutboxIt(std::vector<OutboundMessageId> message_ids)

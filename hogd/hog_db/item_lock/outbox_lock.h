@@ -29,8 +29,9 @@ namespace hogd {
 //
 // An outbox is not DB state: it has no snapshot (every block starts from an
 // empty outbox), no storage cost, and stages nothing into the ChangeSet. At
-// block close its committed messages become leaves of the block's tree of
-// outbound messages instead.
+// block close its committed message ids are hashed into this outbox's own
+// hash instead. How the block commits to its outboxes' hashes is decided
+// above hogdb's locks.
 //
 // Outbox changes are never exclusive: inserts commute, and an exclusive lock
 // would shut every other transaction out of the outbox for nothing.
@@ -48,8 +49,7 @@ public:
                                                const OutboxIt *after,
                                                const LockContext &ctx);
 
-  // Takes [change]'s message ids into the lock as OutboundMessages sent by the
-  // outbox's contract. Always returns 0.
+  // Takes [change]'s message ids into the lock. Always returns 0.
   int128_t commit_change(bool did_finalize, int128_t snapshot_cost,
                          OutboxIt &change, const LockContext &ctx);
 
@@ -59,12 +59,11 @@ public:
   HogDbStatus<void> stage_committed_changes(const LockContext &ctx,
                                             ChangeSet &changes) const;
 
-  // The committed messages in tree order, by (sender, message_id), which does
-  // not depend on the order in which the block's transactions committed. A
-  // message inserted k times appears k times, adjacent. The pointers are valid
-  // for this lock's lifetime. Only call once every transaction in the block is
+  // The committed message ids, sorted, so the order does not depend on the
+  // order in which the block's transactions committed. An id inserted k times
+  // appears k times, adjacent. Only call once every transaction in the block is
   // done.
-  std::vector<OutboundMessage const *> committed_messages_in_tree_order() const;
+  std::vector<OutboundMessageId> sorted_committed_message_ids() const;
 
   uint64_t held_message_count() const;
   uint64_t committed_message_count() const;
@@ -76,8 +75,9 @@ private:
   // When proposing, never exceeds the block's limit.
   uint64_t held_count_ = 0;
 
-  // Messages from committed transactions, in commit order.
-  std::vector<OutboundMessage> committed_messages_;
+  // Message ids from committed transactions, in commit order. All were sent
+  // by the outbox's contract.
+  std::vector<OutboundMessageId> committed_ids_;
 };
 
 static_assert(item_lock<OutboxLock>);

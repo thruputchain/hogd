@@ -113,19 +113,6 @@ n_inserts(size_t n)
   return OutboxIt(n_ids(n));
 }
 
-// The ids of the committed messages, as committed_messages_in_tree_order
-// gives them.
-std::vector<OutboundMessageId>
-seen(OutboxLock const &lock)
-{
-  std::vector<OutboundMessageId> out;
-  for (auto const *m : lock.committed_messages_in_tree_order()) {
-    EXPECT_EQ(m->sender, owner().get_raw());
-    out.push_back(m->message_id);
-  }
-  return out;
-}
-
 } // namespace
 
 TEST(OutboxKeyTest, DistinctFromOtherKeysOfTheSameAddress)
@@ -251,7 +238,7 @@ TEST(OutboxLockTest, ShrinkNeverChecksTheLimit)
   EXPECT_EQ(lock.held_message_count(), 1U);
 }
 
-TEST(OutboxLockTest, CommittedMessagesAreInTreeOrder)
+TEST(OutboxLockTest, CommittedIdsSortWhateverTheCommitOrder)
 {
   auto ctx = make_context(Mode::kProposing);
   auto make_txs = [] {
@@ -277,7 +264,7 @@ TEST(OutboxLockTest, CommittedMessagesAreInTreeOrder)
       EXPECT_EQ(lock.commit_change(first, 0, txs[i], ctx), 0);
       first = false;
     }
-    EXPECT_EQ(seen(lock), expected);
+    EXPECT_EQ(lock.sorted_committed_message_ids(), expected);
     EXPECT_EQ(lock.committed_message_count(), expected.size());
   }
 }
