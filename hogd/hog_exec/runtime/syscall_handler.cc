@@ -2152,19 +2152,35 @@ committed_value_is_not_a_queue(UnmodifiedItem const &unmodified_item)
 
 } // namespace
 
-x23::Async<SystemStatus<SyscallStatus<void>>>
+GasAmount
+SystemCallHandler::queue_load_gas(ItemView &item_view, FrameItemKey const &key)
+{
+  if (item_view.get<RetrocausalQueueItem>()) {
+    return 0;
+  }
+  if (auto const *unmodified_item = item_view.get<UnmodifiedItem>()) {
+    return unmodified_item->is_loaded() ? 0 : note_item_load(key);
+  }
+  return note_item_load(key);
+}
+
+x23::Async<SystemStatus<StorageRead<void>>>
 SystemCallHandler::retrocausal_queue_insert(
     StorageKeyContractData const &key, std::span<const std::byte> queue_entry)
 {
+  using Read = StorageRead<void>;
   if (queue_entry.size() > kQueueEntryMaxLen) {
-    co_return SyscallError{
-        SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput};
+    co_return Read{SyscallError{
+                       SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput},
+                   0};
   }
   const FrameItemKey item_key = invocation_frame_stack_.frame_item_key(key);
   auto addrkey = invocation_frame_stack_.get_addrkey(key);
   auto *item_view = invocation_frame_stack_.get_item_view(item_key);
   assert(item_view);
 
+  // Prices the fetch retrocausal_queue_item_from_view() is about to do.
+  const GasAmount load_gas = queue_load_gas(*item_view, item_key);
   auto queue_item =
       co_await retrocausal_queue_item_from_view(item_view, item_key, addrkey,
                                                 snapshot_cache_,
@@ -2173,19 +2189,21 @@ SystemCallHandler::retrocausal_queue_insert(
     co_return queue_item.error();
   }
   if (!queue_item.value().has_value()) {
-    co_return queue_item.value().error();
+    co_return Read{queue_item.value().error(), load_gas};
   }
 
   // Now we have either grabbed the preexisting RCQItem, or created a new one.
   // In either case, we can now insert the new entry.
-  co_return queue_item.value().value()->insert_entry(
-      queue_entry_from_span(queue_entry));
+  co_return Read{queue_item.value().value()->insert_entry(
+                     queue_entry_from_span(queue_entry)),
+                 load_gas};
 }
 
-x23::Async<SystemStatus<SyscallStatus<QueueEntry>>>
+x23::Async<SystemStatus<StorageRead<QueueEntry>>>
 SystemCallHandler::retrocausal_queue_consume(StorageKeyContractData const &key,
                                              bool peek)
 {
+  using Read = StorageRead<QueueEntry>;
   const FrameItemKey item_key = invocation_frame_stack_.frame_item_key(key);
   auto addrkey = invocation_frame_stack_.get_addrkey(key);
   auto *item_view = invocation_frame_stack_.get_item_view(item_key);
@@ -2196,11 +2214,25 @@ SystemCallHandler::retrocausal_queue_consume(StorageKeyContractData const &key,
     auto entry =
         co_await load_next_queue_entry(*queue_item, execution_mode_data_,
                                        advance_cursor);
+    if (!entry.has_value()) {
+      co_return entry.error();
+    }
     if (advance_cursor) {
       item_view->sync_retrocausally_consumed(*queue_item);
     }
-    co_return entry;
+    co_return Read{std::move(entry.value()), 0};
   }
+
+  // A key holding another written type is not a queue and fetches nothing.
+  if (!item_view->get<UnmodifiedItem>() && !item_view->get<DeletedItem>()) {
+    co_return Read{SyscallError{
+                       SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput},
+                   0};
+  }
+
+  // Prices the fetch below: the committed item of an unmodified key, or the
+  // snapshot a deleted key's replacement queue is built over.
+  const GasAmount load_gas = queue_load_gas(*item_view, item_key);
 
   // Unmodified and deleted keys go through a local item, put in the view only
   // when a consume finds an entry, so peeks and empty consumes change nothing.
@@ -2212,12 +2244,15 @@ SystemCallHandler::retrocausal_queue_consume(StorageKeyContractData const &key,
       co_return loaded.error();
     }
     if (committed_value_is_not_a_queue(*unmodified_item)) {
-      co_return SyscallError{
-          SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput};
+      co_return Read{
+          SyscallError{SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput},
+          load_gas};
     }
     local_item.emplace(unmodified_item->base_item());
   }
-  else if (item_view->get<DeletedItem>()) {
+  else {
+    // The check above leaves only a deleted key here.
+    assert(item_view->get<DeletedItem>());
     auto replaced = co_await make_replaced_key_queue_item(
         item_key, addrkey, item_view->get_retrocausally_consumed_count(),
         snapshot_cache_, execution_mode_data_);
@@ -2226,21 +2261,20 @@ SystemCallHandler::retrocausal_queue_consume(StorageKeyContractData const &key,
     }
     local_item.emplace(std::move(replaced.value()));
   }
-  else {
-    co_return SyscallError{
-        SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput};
-  }
 
   auto entry = co_await load_next_queue_entry(*local_item, execution_mode_data_,
                                               advance_cursor);
-  if (advance_cursor && entry.has_value() && entry.value().has_value()) {
+  if (!entry.has_value()) {
+    co_return entry.error();
+  }
+  if (advance_cursor && entry.value().has_value()) {
     auto set_status = item_view->set(*local_item);
     if (!set_status.has_value()) {
-      co_return set_status.error();
+      co_return Read{set_status.error(), load_gas};
     }
     item_view->sync_retrocausally_consumed(*local_item);
   }
-  co_return entry;
+  co_return Read{std::move(entry.value()), load_gas};
 }
 
 // == Native token syscalls ==

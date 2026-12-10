@@ -451,10 +451,12 @@ public:
   void clear_storage_flags(StorageKeyContractData const &storage_key);
 
   // === Retrocausal Queue syscalls ===
-  [[nodiscard]] x23::Async<SystemStatus<SyscallStatus<void>>>
+  // Both report the load gas of the key's committed item, as get_bytestring()
+  // does.
+  [[nodiscard]] x23::Async<SystemStatus<StorageRead<void>>>
   retrocausal_queue_insert(StorageKeyContractData const &key,
                            std::span<const std::byte> queue_entry);
-  [[nodiscard]] x23::Async<SystemStatus<SyscallStatus<QueueEntry>>>
+  [[nodiscard]] x23::Async<SystemStatus<StorageRead<QueueEntry>>>
   retrocausal_queue_consume(StorageKeyContractData const &key, bool peek);
 
   // == Native token syscalls ==
@@ -604,6 +606,13 @@ private:
   // block's snapshot cache is not rolled back and serves it, so that is not a
   // second database read and must not be charged as one.
   [[nodiscard]] GasAmount note_item_load(FrameItemKey const &key);
+
+  // The load gas of a queue syscall on [key] whose frame holds [item_view]: an
+  // in-frame queue fetches nothing, an unmodified key fetches its committed
+  // item unless already loaded, and a deleted or overwritten key loads the
+  // committed item to build its replacement queue.
+  [[nodiscard]] GasAmount queue_load_gas(ItemView &item_view,
+                                         FrameItemKey const &key);
 
   // Record that this transaction is loading the deployment at [addr], as
   // note_code_load() records code.
