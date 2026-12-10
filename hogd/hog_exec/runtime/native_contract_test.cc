@@ -192,6 +192,8 @@ TEST_F(NativeContractTest, BasicInstantiate)
       .contract_type = ContractType::kNative,
   };
 
+  // Built directly, not through an invoke, so record the load it makes.
+  handler.note_code_load(deployed_contract_hash.hash);
   auto runtime_res =
       context->make_new_runtime(deployed_contract_hash, &handler)();
   ASSERT_TRUE(runtime_res.has_value());

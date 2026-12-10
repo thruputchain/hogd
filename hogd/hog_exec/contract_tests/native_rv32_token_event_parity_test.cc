@@ -36,7 +36,6 @@
 #include "hogd/hog_exec/runtime/runtime.h"
 #include "hogd/hog_exec/runtime/rv32/rv32_contract.h"
 #include "precompiles.hh"
-#include "rpc_types.hh"
 #include "transaction.hh"
 #include "types.hh"
 #include "x23/async.h"
@@ -60,11 +59,6 @@ namespace hogd {
 class NativeRv32TokenEventParityTest : public ::testing::Test,
                                        public NativeContractTestFramework {
 public:
-  NativeRv32TokenEventParityTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
   // Actor addresses, shared identically across both the rv32 and native runs so
   // that the only legitimate difference between emitted events is the emitting
   // contract address.

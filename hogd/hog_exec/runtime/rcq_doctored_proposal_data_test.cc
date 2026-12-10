@@ -41,12 +41,6 @@ namespace hogd {
 // NOLINTNEXTLINE(misc-use-internal-linkage)
 class RcqDoctoredProposalDataTest : public ::testing::Test,
                                     public NativeContractTestFramework {
-public:
-  RcqDoctoredProposalDataTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
 protected:
   void SetUp() override
   {
