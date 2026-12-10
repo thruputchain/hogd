@@ -1321,8 +1321,9 @@ TEST_F(SyscallOutputTraceTest, DeployAddressTracesAreExact)
     body.deploy_contract().inputs.contract_hash = blob_hash;
     body.deploy_contract().outputs =
         SyscallDeployContractOutputs{.deployed_address = expected_addr};
+    // Loads the attached code and the deployment at the address.
     expected.push_back(
-        step_entry(gas, kDBRPCCost, std::move(body), ok_status()));
+        step_entry(gas, 2 * kDBRPCCost, std::move(body), ok_status()));
   }
 
   ASSERT_NE(handler.get_trace(), nullptr);
