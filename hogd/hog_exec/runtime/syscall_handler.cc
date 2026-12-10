@@ -144,7 +144,7 @@ SystemCallHandler::to_exec_result(InvokeErrorCode error_code)
   case InvokeErrorCode::ValidationFailure:
     return ExecResult::ExecResultTxValidationFailure;
   case InvokeErrorCode::Unrecoverable:
-    error("make_exec_result: received Unrecoverable");
+    error("to_exec_result: received Unrecoverable");
     return ExecResult::ExecResultUnrecoverable;
   }
   assert(false);
@@ -347,9 +347,6 @@ SystemCallHandler::check_final_validation_data() const
 x23::Async<InvokeResult>
 SystemCallHandler::root_invoke()
 {
-  // A system error here (e.g. an unreadable db tip during the replay-expiry
-  // check) is surfaced as the corresponding invoke error rather than dropped.
-  //
   // TODO(geoff): gas cost calibration -- verification gas is hardwired to 0
   // today. Both paths already record it: the failure branch reports it
   // directly, and the success path deducts it from the frame's available gas
@@ -572,7 +569,6 @@ x23::Async<ExecResult>
 SystemCallHandler::abort_after_commit_failure(ExecResult failure_result,
                                               bool report_diagnostic)
 {
-  two_phase_commit_failed_ = true;
   if (report_diagnostic) {
     report_db_conflict_diagnostic();
   }
@@ -816,7 +812,7 @@ SystemCallHandler::commit_body_discarded(ExecResult success_result)
   co_return success_result;
 }
 
-// can only be called when call_frame_stack_ is nonempty
+// can only be called when invocation_frame_stack_ is nonempty
 // (i.e. while at least one invoke() is running)
 const ContractAddress &
 SystemCallHandler::get_current_address() const
@@ -1418,7 +1414,7 @@ SystemCallHandler::~SystemCallHandler()
       }
     }
     if (last_frame_.has_value() && !last_frame_->extract_events().empty() &&
-        root_invoke_succeeded() && !two_phase_commit_failed_) {
+        root_invoke_succeeded()) {
       panic("SystemCallHandler destroyed with events to emit");
     }
   }
@@ -2350,9 +2346,7 @@ SystemCallHandler::get_native_token_balance(
 
   // Resolve the base balance: the tx-local written value when there is one,
   // otherwise the snapshot's. An absent or untyped snapshot item is a zero
-  // balance. (This was an immediately-invoked lambda; it is inlined here
-  // because the snapshot read suspends and a lambda cannot be a coroutine
-  // returning a plain SystemStatus.)
+  // balance.
   int128_t base = 0;
   if (balance_item->base_value_.has_value()) {
     base = from_xdr(*balance_item->base_value_);
