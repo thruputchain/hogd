@@ -1,7 +1,6 @@
 #include <gtest/gtest.h>
 
 #include <cstddef>
-#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
@@ -32,11 +31,6 @@ public:
   void SetUp() override { cost_model_ = get_default_cost_model(); }
 
   const StorageCostModel *cost_model_;
-
-  PerTransactionDatabaseProxy make_new_per_tx_db_proxy()
-  {
-    return NativeContractTestFramework::make_new_per_tx_db_proxy(UINT64_MAX);
-  }
 
   constexpr static BorrowedContractBatch empty_contract_batch()
   {

@@ -1,4 +1,3 @@
-#include <cstdint>
 #include <gtest/gtest.h>
 
 #include <string_view>
@@ -29,13 +28,6 @@ public:
                                      std::string_view key)
   {
     return make_contract_data_addrkey(contract_addr, key);
-  }
-
-  static auto make_bytestring_delta(std::string_view bstring)
-  {
-    StorageDelta delta(StorageDeltaType::kDeltaTypeBytestringSet);
-    delta.bytestring() = make_bytestring(bstring);
-    return delta;
   }
 
   static auto make_nnint_delta(int128_t set, int128_t add)
@@ -88,11 +80,6 @@ public:
     delta.consume_uniquifier_args() =
         ConsumeUniquifierArgs{.uniquifier = nonce};
     return delta;
-  }
-
-  auto make_new_per_tx_db_proxy()
-  {
-    return NativeContractTestFramework::make_new_per_tx_db_proxy(UINT64_MAX);
   }
 };
 

@@ -89,8 +89,7 @@ protected:
     framework_.ensure_db_tip_loaded();
     return View::run_view_transaction(
         *framework_.get_storage_snapshot_cache(),
-        framework_.make_new_per_tx_db_proxy(
-            std::numeric_limits<TransactionID>::max()),
+        framework_.make_new_per_tx_db_proxy(),
         framework_.make_new_per_tx_event_server_proxy(
             std::numeric_limits<TransactionID>::max()),
         query, context, std::move(ndet))();
