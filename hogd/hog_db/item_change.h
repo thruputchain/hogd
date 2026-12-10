@@ -554,7 +554,7 @@ public:
   // replace the earlier ones; OutboxLock reserves capacity for exactly those,
   // and rolling back to an earlier (shorter) list only gives capacity back, so
   // no high-water mark is needed.
-  HogDbStatus<bool> narrow(const OutboxIt & /*earlier*/) const { return true; }
+  static HogDbStatus<bool> narrow(const OutboxIt & /*earlier*/) { return true; }
 
   std::vector<OutboundMessageId> const &message_ids() const
   {

@@ -128,9 +128,7 @@ TEST(OutboxKeyTest, DistinctFromOtherKeysOfTheSameAddress)
 
 TEST(OutboxItTest, NarrowAlwaysCommutes)
 {
-  auto earlier = inserts({1});
-  auto later = inserts({1, 2, 2});
-  auto narrowed = later.narrow(earlier);
+  auto narrowed = OutboxIt::narrow(inserts({1}));
   ASSERT_TRUE(narrowed.has_value());
   EXPECT_TRUE(*narrowed);
 
