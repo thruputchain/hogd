@@ -15,6 +15,10 @@
 #include <variant>
 #include <vector>
 
+#ifdef HOGD_SHIELDED_POOL_DEVNET
+#include "experiments/shielded_pool/devnet.h"
+#endif
+
 #ifdef HOGD_PRIVATE_INFERENCE_DEVNET
 #include "experiments/private_inference/native_network.h"
 #endif
@@ -116,6 +120,13 @@ visit_genesis_execution_prerequisites(
     visit_contract(evaluator);
     visit_deployment(private_inference::kAddress,
                      make_deployed_contract_hash(evaluator));
+  }
+#endif
+#ifdef HOGD_SHIELDED_POOL_DEVNET
+  if (config.network_hash == shielded_pool::kNetwork) {
+    auto pool = make_native_contract(static_cast<HogexecPrecompiledNativeContracts>(shielded_pool::kNativeId));
+    visit_contract(pool);
+    visit_deployment(shielded_pool::kAddress, make_deployed_contract_hash(pool));
   }
 #endif
   auto token = make_native_contract(

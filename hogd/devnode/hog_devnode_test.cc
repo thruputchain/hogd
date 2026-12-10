@@ -111,6 +111,13 @@
 #error "HOG_DEVNODE_BINARY must be defined by CMake"
 #endif
 
+#ifdef HOGD_SHIELDED_POOL_DEVNET
+#include "experiments/shielded_pool/devnet.h"
+#include "hogd/hog_event/utilities.h"
+#include "hogd/hog_exec/precompiles/precompile_native_token.h"
+#include "standard_asset_events.hh"
+#endif
+
 #ifdef HOGD_PRIVATE_INFERENCE_DEVNET
 #include "experiments/private_inference/native_network.h"
 #endif
@@ -5115,6 +5122,9 @@ TEST(HogDevnode, DataDirRejectsPreparedOriginWithoutCanonicalTipRecord)
 
 #ifdef HOGD_PRIVATE_INFERENCE_DEVNET
 #include "experiments/private_inference/devnode_run.inc"
+#endif
+#ifdef HOGD_SHIELDED_POOL_DEVNET
+#include "experiments/shielded_pool/devnode_test.inc"
 #endif
 
 } // namespace

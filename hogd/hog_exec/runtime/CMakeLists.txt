@@ -447,3 +447,7 @@ add_dependencies(
 if(HOGD_PRIVATE_INFERENCE_DEVNET)
   target_compile_definitions(runtime_objects PRIVATE HOGD_PRIVATE_INFERENCE_DEVNET=1)
 endif()
+
+if(HOGD_SHIELDED_POOL_DEVNET)
+  target_compile_definitions(runtime_objects PRIVATE HOGD_SHIELDED_POOL_DEVNET=1)
+endif()
