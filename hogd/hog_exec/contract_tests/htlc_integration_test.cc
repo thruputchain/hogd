@@ -406,9 +406,7 @@ TEST_F(HTLCIntegrationTest, CreateAndClaimHTLC)
     auto native_runtime_context =
         std::make_unique<NativeContext>(std::move(native_contract_map));
 
-    // Get RV32 context and precompiles context
     auto rv32_context = std::make_unique<Rv32Context>();
-    auto precompiles_context = make_hog_exec_precompiles_context();
 
     // Create MultiplexedContext with our native contract and RV32 context
     auto balance_check_context = std::make_unique<MultiplexedContext>(
