@@ -15,7 +15,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <limits>
 #include <memory>
 #include <tuple>
 #include <utility>
@@ -141,8 +140,6 @@ protected:
   Ed25519PublicKey party_b_pubkey_;
   Ed25519SecretKey party_b_secret_;
 
-  uint64_t nonce_ = 0;
-
   static std::tuple<int64_t, uint64_t> make_amount(int128_t amount)
   {
     return std::make_tuple(amount >> 64, amount & 0xffffffffffffffffULL);
@@ -242,13 +239,10 @@ protected:
         (wallet == kWalletAAddress) ? wallet_a_client_ : wallet_b_client_;
 
     SignedTransaction handler_tx{
-        .tx = Transaction{
-            .invocation = wallet_client.make_invocation<u8"do_action">(
-                kDefaultMaxTxGas, mint_sig, mint_calldata),
-            .uniquifier =
-                Uniquifier{.block_expiry_height =
-                               std::numeric_limits<BlockHeight>::max(),
-                           .nonce = nonce_++}}};
+        .tx = Transaction{.invocation =
+                              wallet_client.make_invocation<u8"do_action">(
+                                  kDefaultMaxTxGas, mint_sig, mint_calldata),
+                          .uniquifier = make_new_uniquifier()}};
     auto handler =
         make_new_system_call_handler(handler_tx.tx, *rv32_runtime_context_);
     auto res = handler.root_invoke()();
@@ -281,13 +275,11 @@ protected:
         (wallet == kWalletAAddress) ? wallet_a_client_ : wallet_b_client_;
 
     SignedTransaction handler_tx{
-        .tx = Transaction{
-            .invocation = wallet_client.make_invocation<u8"do_action">(
-                kDefaultMaxTxGas, allowance_sig, allowance_calldata),
-            .uniquifier =
-                Uniquifier{.block_expiry_height =
-                               std::numeric_limits<BlockHeight>::max(),
-                           .nonce = nonce_++}}};
+        .tx = Transaction{.invocation =
+                              wallet_client.make_invocation<u8"do_action">(
+                                  kDefaultMaxTxGas, allowance_sig,
+                                  allowance_calldata),
+                          .uniquifier = make_new_uniquifier()}};
     auto handler =
         make_new_system_call_handler(handler_tx.tx, *rv32_runtime_context_);
     auto res = handler.root_invoke()();
@@ -316,13 +308,10 @@ protected:
         ed25519_sign(party_a_secret_, open_calldata).value();
 
     SignedTransaction handler_tx{
-        .tx = Transaction{
-            .invocation = wallet_a_client_.make_invocation<u8"do_action">(
-                kDefaultMaxTxGas, open_sig, open_calldata),
-            .uniquifier =
-                Uniquifier{.block_expiry_height =
-                               std::numeric_limits<BlockHeight>::max(),
-                           .nonce = nonce_++}}};
+        .tx = Transaction{.invocation =
+                              wallet_a_client_.make_invocation<u8"do_action">(
+                                  kDefaultMaxTxGas, open_sig, open_calldata),
+                          .uniquifier = make_new_uniquifier()}};
     auto handler =
         make_new_system_call_handler(handler_tx.tx, *rv32_runtime_context_);
     auto res = handler.root_invoke()();
@@ -353,13 +342,10 @@ protected:
         ed25519_sign(party_b_secret_, join_calldata).value();
 
     SignedTransaction handler_tx{
-        .tx = Transaction{
-            .invocation = wallet_b_client_.make_invocation<u8"do_action">(
-                kDefaultMaxTxGas, join_sig, join_calldata),
-            .uniquifier =
-                Uniquifier{.block_expiry_height =
-                               std::numeric_limits<BlockHeight>::max(),
-                           .nonce = nonce_++}}};
+        .tx = Transaction{.invocation =
+                              wallet_b_client_.make_invocation<u8"do_action">(
+                                  kDefaultMaxTxGas, join_sig, join_calldata),
+                          .uniquifier = make_new_uniquifier()}};
     auto handler =
         make_new_system_call_handler(handler_tx.tx, *rv32_runtime_context_);
     auto res = handler.root_invoke()();
@@ -391,10 +377,7 @@ protected:
             .invocation = pc_client_.make_invocation<u8"close_channel">(
                 kDefaultMaxTxGas, channel_id, make_difference(balance_a),
                 make_difference(balance_b), state_nonce, sig_a, sig_b),
-            .uniquifier =
-                Uniquifier{.block_expiry_height =
-                               std::numeric_limits<BlockHeight>::max(),
-                           .nonce = nonce_++}}};
+            .uniquifier = make_new_uniquifier()}};
     auto handler =
         make_new_system_call_handler(handler_tx.tx, *rv32_runtime_context_);
     auto res = handler.root_invoke()();
@@ -422,14 +405,12 @@ protected:
         sign_state(channel_id, balance_a, balance_b, state_nonce);
 
     SignedTransaction handler_tx{
-        .tx = Transaction{
-            .invocation = pc_client_.make_invocation<u8"dispute">(
-                kDefaultMaxTxGas, channel_id, make_difference(balance_a),
-                make_difference(balance_b), state_nonce, sig_a, sig_b),
-            .uniquifier =
-                Uniquifier{.block_expiry_height =
-                               std::numeric_limits<BlockHeight>::max(),
-                           .nonce = nonce_++}}};
+        .tx = Transaction{.invocation = pc_client_.make_invocation<u8"dispute">(
+                              kDefaultMaxTxGas, channel_id,
+                              make_difference(balance_a),
+                              make_difference(balance_b), state_nonce, sig_a,
+                              sig_b),
+                          .uniquifier = make_new_uniquifier()}};
     auto handler =
         make_new_system_call_handler(handler_tx.tx, *rv32_runtime_context_);
     auto res = handler.root_invoke()();
@@ -452,14 +433,10 @@ protected:
   ExecResult finalize(uint64_t channel_id, bool advance_after = true)
   {
     SignedTransaction handler_tx{
-        .tx = Transaction{
-            .invocation =
-                pc_client_.make_invocation<u8"finalize">(kDefaultMaxTxGas,
-                                                         channel_id),
-            .uniquifier =
-                Uniquifier{.block_expiry_height =
-                               std::numeric_limits<BlockHeight>::max(),
-                           .nonce = nonce_++}}};
+        .tx =
+            Transaction{.invocation = pc_client_.make_invocation<u8"finalize">(
+                            kDefaultMaxTxGas, channel_id),
+                        .uniquifier = make_new_uniquifier()}};
     auto handler =
         make_new_system_call_handler(handler_tx.tx, *rv32_runtime_context_);
     auto res = handler.root_invoke()();
@@ -489,14 +466,10 @@ protected:
   void initialize_payment_channel()
   {
     SignedTransaction handler_tx{
-        .tx = Transaction{
-            .invocation =
-                pc_client_.make_invocation<u8"initialize">(kDefaultMaxTxGas,
-                                                           kTestDisputePeriod),
-            .uniquifier =
-                Uniquifier{.block_expiry_height =
-                               std::numeric_limits<BlockHeight>::max(),
-                           .nonce = nonce_++}}};
+        .tx = Transaction{.invocation =
+                              pc_client_.make_invocation<u8"initialize">(
+                                  kDefaultMaxTxGas, kTestDisputePeriod),
+                          .uniquifier = make_new_uniquifier()}};
     auto handler =
         make_new_system_call_handler(handler_tx.tx, *rv32_runtime_context_);
     auto res = handler.root_invoke()();
@@ -511,14 +484,10 @@ protected:
     // Wallet A is set as owner of ERC20 (has minting privileges)
     // Both wallets can mint for testing purposes
     SignedTransaction handler_tx{
-        .tx = Transaction{
-            .invocation =
-                erc20_client_.make_invocation<u8"initialize">(kDefaultMaxTxGas,
-                                                              kWalletAAddress),
-            .uniquifier =
-                Uniquifier{.block_expiry_height =
-                               std::numeric_limits<BlockHeight>::max(),
-                           .nonce = nonce_++}}};
+        .tx = Transaction{.invocation =
+                              erc20_client_.make_invocation<u8"initialize">(
+                                  kDefaultMaxTxGas, kWalletAAddress),
+                          .uniquifier = make_new_uniquifier()}};
     auto handler =
         make_new_system_call_handler(handler_tx.tx, *rv32_runtime_context_);
     auto res = handler.root_invoke()();
@@ -531,13 +500,10 @@ protected:
   void initialize_wallet_a()
   {
     SignedTransaction handler_tx{
-        .tx = Transaction{
-            .invocation = wallet_a_client_.make_invocation<u8"initialize">(
-                kDefaultMaxTxGas, party_a_pubkey_),
-            .uniquifier =
-                Uniquifier{.block_expiry_height =
-                               std::numeric_limits<BlockHeight>::max(),
-                           .nonce = nonce_++}}};
+        .tx = Transaction{.invocation =
+                              wallet_a_client_.make_invocation<u8"initialize">(
+                                  kDefaultMaxTxGas, party_a_pubkey_),
+                          .uniquifier = make_new_uniquifier()}};
     auto handler =
         make_new_system_call_handler(handler_tx.tx, *rv32_runtime_context_);
     auto res = handler.root_invoke()();
@@ -550,13 +516,10 @@ protected:
   void initialize_wallet_b()
   {
     SignedTransaction handler_tx{
-        .tx = Transaction{
-            .invocation = wallet_b_client_.make_invocation<u8"initialize">(
-                kDefaultMaxTxGas, party_b_pubkey_),
-            .uniquifier =
-                Uniquifier{.block_expiry_height =
-                               std::numeric_limits<BlockHeight>::max(),
-                           .nonce = nonce_++}}};
+        .tx = Transaction{.invocation =
+                              wallet_b_client_.make_invocation<u8"initialize">(
+                                  kDefaultMaxTxGas, party_b_pubkey_),
+                          .uniquifier = make_new_uniquifier()}};
     auto handler =
         make_new_system_call_handler(handler_tx.tx, *rv32_runtime_context_);
     auto res = handler.root_invoke()();
@@ -595,13 +558,11 @@ TEST_F(PaymentChannelIntegrationTest, OpenJoinAndClose)
         ed25519_sign(party_a_secret_, transfer_calldata).value();
 
     SignedTransaction handler_tx{
-        .tx = Transaction{
-            .invocation = wallet_a_client_.make_invocation<u8"do_action">(
-                kDefaultMaxTxGas, transfer_sig, transfer_calldata),
-            .uniquifier =
-                Uniquifier{.block_expiry_height =
-                               std::numeric_limits<BlockHeight>::max(),
-                           .nonce = nonce_++}}};
+        .tx = Transaction{.invocation =
+                              wallet_a_client_.make_invocation<u8"do_action">(
+                                  kDefaultMaxTxGas, transfer_sig,
+                                  transfer_calldata),
+                          .uniquifier = make_new_uniquifier()}};
     auto handler =
         make_new_system_call_handler(handler_tx.tx, *rv32_runtime_context_);
     auto res = handler.root_invoke()();
@@ -656,13 +617,11 @@ TEST_F(PaymentChannelIntegrationTest, DisputeWithNewerState)
         ed25519_sign(party_a_secret_, transfer_calldata).value();
 
     SignedTransaction handler_tx{
-        .tx = Transaction{
-            .invocation = wallet_a_client_.make_invocation<u8"do_action">(
-                kDefaultMaxTxGas, transfer_sig, transfer_calldata),
-            .uniquifier =
-                Uniquifier{.block_expiry_height =
-                               std::numeric_limits<BlockHeight>::max(),
-                           .nonce = nonce_++}}};
+        .tx = Transaction{.invocation =
+                              wallet_a_client_.make_invocation<u8"do_action">(
+                                  kDefaultMaxTxGas, transfer_sig,
+                                  transfer_calldata),
+                          .uniquifier = make_new_uniquifier()}};
     auto handler =
         make_new_system_call_handler(handler_tx.tx, *rv32_runtime_context_);
     auto res = handler.root_invoke()();
@@ -718,13 +677,11 @@ TEST_F(PaymentChannelIntegrationTest, CannotFinalizeBeforeDisputePeriod)
         ed25519_sign(party_a_secret_, transfer_calldata).value();
 
     SignedTransaction handler_tx{
-        .tx = Transaction{
-            .invocation = wallet_a_client_.make_invocation<u8"do_action">(
-                kDefaultMaxTxGas, transfer_sig, transfer_calldata),
-            .uniquifier =
-                Uniquifier{.block_expiry_height =
-                               std::numeric_limits<BlockHeight>::max(),
-                           .nonce = nonce_++}}};
+        .tx = Transaction{.invocation =
+                              wallet_a_client_.make_invocation<u8"do_action">(
+                                  kDefaultMaxTxGas, transfer_sig,
+                                  transfer_calldata),
+                          .uniquifier = make_new_uniquifier()}};
     auto handler =
         make_new_system_call_handler(handler_tx.tx, *rv32_runtime_context_);
     auto res = handler.root_invoke()();
@@ -770,13 +727,11 @@ TEST_F(PaymentChannelIntegrationTest, CannotDisputeAfterDisputePeriod)
         ed25519_sign(party_a_secret_, transfer_calldata).value();
 
     SignedTransaction handler_tx{
-        .tx = Transaction{
-            .invocation = wallet_a_client_.make_invocation<u8"do_action">(
-                kDefaultMaxTxGas, transfer_sig, transfer_calldata),
-            .uniquifier =
-                Uniquifier{.block_expiry_height =
-                               std::numeric_limits<BlockHeight>::max(),
-                           .nonce = nonce_++}}};
+        .tx = Transaction{.invocation =
+                              wallet_a_client_.make_invocation<u8"do_action">(
+                                  kDefaultMaxTxGas, transfer_sig,
+                                  transfer_calldata),
+                          .uniquifier = make_new_uniquifier()}};
     auto handler =
         make_new_system_call_handler(handler_tx.tx, *rv32_runtime_context_);
     auto res = handler.root_invoke()();
@@ -823,13 +778,11 @@ TEST_F(PaymentChannelIntegrationTest, CannotDisputeWithOlderState)
         ed25519_sign(party_a_secret_, transfer_calldata).value();
 
     SignedTransaction handler_tx{
-        .tx = Transaction{
-            .invocation = wallet_a_client_.make_invocation<u8"do_action">(
-                kDefaultMaxTxGas, transfer_sig, transfer_calldata),
-            .uniquifier =
-                Uniquifier{.block_expiry_height =
-                               std::numeric_limits<BlockHeight>::max(),
-                           .nonce = nonce_++}}};
+        .tx = Transaction{.invocation =
+                              wallet_a_client_.make_invocation<u8"do_action">(
+                                  kDefaultMaxTxGas, transfer_sig,
+                                  transfer_calldata),
+                          .uniquifier = make_new_uniquifier()}};
     auto handler =
         make_new_system_call_handler(handler_tx.tx, *rv32_runtime_context_);
     auto res = handler.root_invoke()();
@@ -879,13 +832,11 @@ TEST_F(PaymentChannelIntegrationTest, CannotDoubleFinalizeInSameBlock)
         ed25519_sign(party_a_secret_, transfer_calldata).value();
 
     SignedTransaction handler_tx{
-        .tx = Transaction{
-            .invocation = wallet_a_client_.make_invocation<u8"do_action">(
-                kDefaultMaxTxGas, transfer_sig, transfer_calldata),
-            .uniquifier =
-                Uniquifier{.block_expiry_height =
-                               std::numeric_limits<BlockHeight>::max(),
-                           .nonce = nonce_++}}};
+        .tx = Transaction{.invocation =
+                              wallet_a_client_.make_invocation<u8"do_action">(
+                                  kDefaultMaxTxGas, transfer_sig,
+                                  transfer_calldata),
+                          .uniquifier = make_new_uniquifier()}};
     auto handler =
         make_new_system_call_handler(handler_tx.tx, *rv32_runtime_context_);
     auto res = handler.root_invoke()();
@@ -939,13 +890,11 @@ TEST_F(PaymentChannelIntegrationTest, CannotJoinTwice)
         ed25519_sign(party_a_secret_, transfer_calldata).value();
 
     SignedTransaction handler_tx{
-        .tx = Transaction{
-            .invocation = wallet_a_client_.make_invocation<u8"do_action">(
-                kDefaultMaxTxGas, transfer_sig, transfer_calldata),
-            .uniquifier =
-                Uniquifier{.block_expiry_height =
-                               std::numeric_limits<BlockHeight>::max(),
-                           .nonce = nonce_++}}};
+        .tx = Transaction{.invocation =
+                              wallet_a_client_.make_invocation<u8"do_action">(
+                                  kDefaultMaxTxGas, transfer_sig,
+                                  transfer_calldata),
+                          .uniquifier = make_new_uniquifier()}};
     auto handler =
         make_new_system_call_handler(handler_tx.tx, *rv32_runtime_context_);
     auto res = handler.root_invoke()();
@@ -992,13 +941,11 @@ TEST_F(PaymentChannelIntegrationTest, TwoJoinTxsInSameBlockOneFails)
         ed25519_sign(party_a_secret_, transfer_calldata).value();
 
     SignedTransaction handler_tx{
-        .tx = Transaction{
-            .invocation = wallet_a_client_.make_invocation<u8"do_action">(
-                kDefaultMaxTxGas, transfer_sig, transfer_calldata),
-            .uniquifier =
-                Uniquifier{.block_expiry_height =
-                               std::numeric_limits<BlockHeight>::max(),
-                           .nonce = nonce_++}}};
+        .tx = Transaction{.invocation =
+                              wallet_a_client_.make_invocation<u8"do_action">(
+                                  kDefaultMaxTxGas, transfer_sig,
+                                  transfer_calldata),
+                          .uniquifier = make_new_uniquifier()}};
     auto handler =
         make_new_system_call_handler(handler_tx.tx, *rv32_runtime_context_);
     auto res = handler.root_invoke()();
