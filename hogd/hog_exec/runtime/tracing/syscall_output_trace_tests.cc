@@ -1042,6 +1042,69 @@ TEST_F(SyscallOutputTraceTest, RcqTracesRecordFullEntryAndPeekLen)
   ASSERT_EQ(handler.try_commit_transaction()(), ExecResult::ExecResultOK);
 }
 
+// A cold RCQ consume or peek-len bills the key's first-touch load even when it
+// finds no entry, and a second read of the same key bills nothing.
+TEST_F(SyscallOutputTraceTest, RcqColdEmptyReadsBillFirstTouchLoad)
+{
+  const StorageKeyContractData consume_key =
+      make_storage_key("trace_rcq_cold_consume");
+  const StorageKeyContractData peek_key =
+      make_storage_key("trace_rcq_cold_peek");
+  constexpr auto kNoEntry =
+      SyscallErrorCode::kSyscallErrorCodeNoRetrocausalQueueEntry;
+
+  auto context = make_single_contract_context(
+      [consume_key,
+       peek_key](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
+        for (int i = 0; i < 2; ++i) {
+          std::array<std::byte, 1> buffer{};
+          RuntimeMemoryLength written_len = 0;
+          auto consume =
+              co_await ctx.syscall<SyscallNo::kRetrocausalQueueConsume>(
+                  consume_key, false, std::span<std::byte>(buffer),
+                  written_len);
+          if (!consume.has_value() || consume.value() != kNoEntry) {
+            co_return InvokeError{InvokeErrorCode::Deterministic};
+          }
+        }
+        for (int i = 0; i < 2; ++i) {
+          RuntimeMemoryLength len = 0;
+          auto peek = co_await ctx.syscall<SyscallNo::kRetrocausalQueuePeekLen>(
+              peek_key, len);
+          if (!peek.has_value() || peek.value() != kNoEntry) {
+            co_return InvokeError{InvokeErrorCode::Deterministic};
+          }
+        }
+        co_return InvokeStatus<void>{};
+      });
+
+  auto handler = make_new_system_call_handler(make_tx(), *context);
+  handler.enable_tracing();
+  ASSERT_TRUE(handler.root_invoke()().is_root_success());
+
+  GasCursor gas{kGasLimit};
+  SyscallTraceVec expected;
+  for (GasAmount load_gas : {kDBRPCCost, GasAmount{0}}) {
+    SyscallTraceBody body(SyscallNo::kRetrocausalQueueConsume);
+    body.retrocausal_queue_consume().inputs.key = consume_key;
+    body.retrocausal_queue_consume().inputs.peek = false;
+    expected.push_back(
+        step_entry(gas, load_gas, std::move(body), error_status(kNoEntry)));
+  }
+  for (GasAmount load_gas : {kDBRPCCost, GasAmount{0}}) {
+    SyscallTraceBody body(SyscallNo::kRetrocausalQueuePeekLen);
+    body.retrocausal_queue_peek_len().inputs.key = peek_key;
+    expected.push_back(
+        step_entry(gas, load_gas, std::move(body), error_status(kNoEntry)));
+  }
+
+  ASSERT_NE(handler.get_trace(), nullptr);
+  ASSERT_EQ(handler.get_trace()->system_calls, expected)
+      << x23::show(handler.get_trace()->system_calls);
+
+  ASSERT_EQ(handler.try_commit_transaction()(), ExecResult::ExecResultOK);
+}
+
 // U256Sqrt records the value it read and the root it returned, and bills its
 // flat price on top of the crossing.
 TEST_F(SyscallOutputTraceTest, U256SqrtTraceIsExact)
