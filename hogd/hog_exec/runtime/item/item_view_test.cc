@@ -778,6 +778,8 @@ TEST_F(ItemViewTest, ReplacementItemNeedsNoSnapshotForOwnEntries)
 {
   auto replacement = RetrocausalQueueItem::make_replacement_item(nullptr, {});
   EXPECT_FALSE(replacement.has_base_item());
+  EXPECT_TRUE(replacement.next_read_needs_base_item())
+      << "with no entries of its own, a read reaches concurrent entries";
 
   auto delta = replacement.get_delta();
   EXPECT_EQ(delta.retrocausal_queue().consume.status(),
@@ -785,11 +787,18 @@ TEST_F(ItemViewTest, ReplacementItemNeedsNoSnapshotForOwnEntries)
 
   ASSERT_TRUE(replacement.insert_entry(make_test_queue_entry(7)).has_value());
   ASSERT_TRUE(replacement.insert_entry(make_test_queue_entry(8)).has_value());
+  EXPECT_FALSE(replacement.next_read_needs_base_item());
 
   ExecutionModeData mode = ProposalModeData();
   auto res = replacement.get_next_item(mode, true)();
   ASSERT_TRUE(res.has_value() && res.value() != nullptr);
   check_eq(*res.value(), 7);
+  EXPECT_FALSE(replacement.next_read_needs_base_item())
+      << "entry 8 is still unconsumed";
+  res = replacement.get_next_item(mode, true)();
+  ASSERT_TRUE(res.has_value() && res.value() != nullptr);
+  check_eq(*res.value(), 8);
+  EXPECT_TRUE(replacement.next_read_needs_base_item());
 
   // The self consume makes this transaction the consumer.
   delta = replacement.get_delta();
@@ -797,8 +806,7 @@ TEST_F(ItemViewTest, ReplacementItemNeedsNoSnapshotForOwnEntries)
             RetrocausalQueueConsume::kRcqReplaceConsume);
   EXPECT_TRUE(
       delta.retrocausal_queue().consume.current_block_consumed().empty());
-  EXPECT_EQ(read_entries(delta.retrocausal_queue().insert.added_entries),
-            (std::vector<uint32_t>{8}));
+  EXPECT_TRUE(delta.retrocausal_queue().insert.added_entries.empty());
 }
 
 // Past-block entries of the snapshot are never read through a replacement,

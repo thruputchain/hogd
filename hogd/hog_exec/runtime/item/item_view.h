@@ -111,6 +111,14 @@ public:
                         x23::Vec<QueueEntry> consumed_entries);
 
   bool has_base_item() const { return base_item_ != nullptr; }
+  // Whether the next read reaches concurrent entries without the snapshot
+  // they come from. A replacement queue reads its own inserts before
+  // concurrent entries, so it needs the snapshot only once those run out.
+  bool next_read_needs_base_item() const
+  {
+    return base_item_ == nullptr &&
+           get_next_self_entry(self_consumed_index_) == nullptr;
+  }
   void set_base_item(const SnapshotStorageItem &base_item)
   {
     base_item_ = &base_item;

@@ -984,8 +984,10 @@ TEST_F(RevertTest, DeleteMasksLoadUntilFrameReverts)
 //
 //   K1 (absent): insert loads it; a second insert finds the in-frame queue.
 //   K2 (absent): a peek loads it; a consume after that loads nothing.
-//   K3 (absent): delete, then insert: the replacement queue is built over the
-//                committed item, which is this transaction's first load of K3.
+//   K3 (absent): delete, then insert: the replacement queue needs no committed
+//                item, so inserting, peeking and consuming its own entry load
+//                nothing. Only the read past it, which reaches concurrent
+//                entries, loads K3.
 //   K4: a bytestring written in this frame is not a queue: no load.
 TEST_F(RevertTest, QueueSyscallsChargeFirstTouchLoad)
 {
@@ -1037,8 +1039,23 @@ TEST_F(RevertTest, QueueSyscallsChargeFirstTouchLoad)
           ADD_FAILURE() << "delete of K3 failed";
           co_return InvokeError{InvokeErrorCode::Deterministic};
         }
-        EXPECT_EQ(co_await insert(k3), kDBRPCCost)
-            << "the replacement queue loads K3's committed item";
+        EXPECT_EQ(co_await insert(k3), 0U)
+            << "the replacement queue loads nothing";
+        auto read_k3 = [&](bool peek) -> x23::Async<std::optional<GasAmount>> {
+          auto r = co_await handler.retrocausal_queue_consume(k3, peek);
+          if (!r.has_value()) {
+            co_return std::nullopt;
+          }
+          co_return r.value().load_gas;
+        };
+        EXPECT_EQ(co_await read_k3(/*peek=*/true), 0U)
+            << "peeking K3's own entry loads nothing";
+        EXPECT_EQ(co_await read_k3(/*peek=*/false), 0U)
+            << "consuming K3's own entry loads nothing";
+        EXPECT_EQ(co_await read_k3(/*peek=*/true), kDBRPCCost)
+            << "a read past K3's own entries loads its concurrent entries";
+        EXPECT_EQ(co_await read_k3(/*peek=*/false), 0U)
+            << "K3 is already loaded";
 
         if (!ctx.handler()
                  .set_bytestring(k4, std::as_bytes(std::span(entry)))

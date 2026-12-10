@@ -231,13 +231,27 @@ describe(const KeyDelta &delta)
   case KeyDelta::Kind::kQueue:
   {
     std::string out = std::format("data {} queue", where);
-    if (delta.queue.consume.status() == RetrocausalQueueConsume::kRcqConsume) {
+    switch (delta.queue.consume.status()) {
+    case RetrocausalQueueConsume::kRcqNoConsume:
+      break;
+    case RetrocausalQueueConsume::kRcqConsume:
+    {
       auto const &consume = *delta.queue.consume.delta();
       out += std::format(
           " consume(past {}+{}, current {})",
           consume.past_block_consume.max_fully_consumed_block_number,
           consume.past_block_consume.partial_consumed_number,
           describe(consume.current_block_consumed));
+      break;
+    }
+    case RetrocausalQueueConsume::kRcqReplace:
+      out += " replace";
+      break;
+    case RetrocausalQueueConsume::kRcqReplaceConsume:
+      out +=
+          std::format(" replace consume(current {})",
+                      describe(delta.queue.consume.current_block_consumed()));
+      break;
     }
     if (!delta.queue.insert.added_entries.empty()) {
       out += " insert" + describe(delta.queue.insert.added_entries);
@@ -378,6 +392,9 @@ load_queue_base(HogDbDAO &dao, const ItemKey &key)
 
 // RetrocausalQueueItem.
 struct QueueView {
+  // A queue for a key the transaction deleted or overwrote: it has no stored
+  // blocks of its own, and HogDb places the consume of the committed queue.
+  bool replace = false;
   bool consumes = false;
   uint64_t fully_consumed_block = 0;
   uint64_t partially_consumed = 0;
@@ -398,16 +415,16 @@ start_consuming(QueueView &queue, const QueueBase &base)
     return;
   }
   queue.consumes = true;
-  if (base.is_queue) {
+  if (!queue.replace && base.is_queue) {
     queue.fully_consumed_block =
         base.meta.consume_state.max_fully_consumed_block_number;
     queue.partially_consumed = base.meta.consume_state.partial_consumed_number;
   }
 }
 
-// RetrocausalQueueItem::get_next_item: entries of stored blocks first, then
-// the transaction's own inserts, then those of other transactions. Returns
-// whether there was an entry; consumes it if [advance].
+// RetrocausalQueueItem::get_next_item: entries of stored blocks first (none
+// for a replacement), then the transaction's own inserts, then those of other
+// transactions. Returns whether there was an entry; consumes it if [advance].
 bool
 read_next(QueueView &queue, const QueueBase &base, bool advance,
           const ConcurrentRead &concurrent)
@@ -422,7 +439,7 @@ read_next(QueueView &queue, const QueueBase &base, bool advance,
     block_number = base.meta.consume_state.max_fully_consumed_block_number + 1;
     offset = base.meta.consume_state.partial_consumed_number;
   }
-  if (base.is_queue) {
+  if (!queue.replace && base.is_queue) {
     auto block = base.blocks.lower_bound(block_number);
     if (block != base.blocks.end()) {
       CHECK_LT(offset, block->second.size());
@@ -461,7 +478,20 @@ RetrocausalQueueDelta
 queue_delta(const QueueView &queue, std::span<const QueueEntry> observations)
 {
   RetrocausalQueueDelta delta;
-  if (queue.consumes) {
+  if (queue.replace) {
+    if (queue.consumes) {
+      auto &current =
+          delta.consume.status(RetrocausalQueueConsume::kRcqReplaceConsume)
+              .current_block_consumed();
+      for (auto const &entry : queue.concurrent_consumed) {
+        current.push_back(entry);
+      }
+    }
+    else {
+      delta.consume.status(RetrocausalQueueConsume::kRcqReplace);
+    }
+  }
+  else if (queue.consumes) {
     delta.consume.status(RetrocausalQueueConsume::kRcqConsume);
     delta.consume.delta()->past_block_consume.max_fully_consumed_block_number =
         queue.fully_consumed_block;
@@ -507,26 +537,31 @@ leave_queue(DataView &view)
   }
 }
 
+// RetrocausalQueueItem::make_replacement_item: the queue a key the transaction
+// deleted or wrote another type to starts as. It keeps the concurrent entries
+// consumed before the key was replaced, and consumes from then on.
+QueueView
+replacement_queue(const DataView &view)
+{
+  QueueView queue;
+  queue.replace = true;
+  queue.concurrent_consumed = view.consumed_before_replacement;
+  queue.consumes = !queue.concurrent_consumed.empty();
+  return queue;
+}
+
 // retrocausal_queue_item_from_view: a key the transaction has not touched
 // continues the snapshot's queue; one it deleted or wrote another type to
-// starts a fresh queue over a fully consumed view of the snapshot
-// (RetrocausalQueueItem::make_fully_consumed_item).
+// starts a replacement queue.
 QueueView &
-as_queue(DataView &view, const QueueBase &base)
+as_queue(DataView &view)
 {
   if (view.type == DataView::Type::kQueue) {
     return view.queue;
   }
-  view.queue = QueueView{};
-  if (view.type != DataView::Type::kUntouched &&
-      (!view.consumed_before_replacement.empty() ||
-       (base.is_queue && base.meta.live_entries > 0))) {
-    view.queue.consumes = true;
-    if (base.is_queue) {
-      view.queue.fully_consumed_block = base.meta.max_live_block_num;
-    }
-    view.queue.concurrent_consumed = view.consumed_before_replacement;
-  }
+  view.queue = view.type == DataView::Type::kUntouched
+                   ? QueueView{}
+                   : replacement_queue(view);
   view.type = DataView::Type::kQueue;
   return view.queue;
 }
@@ -1200,7 +1235,7 @@ private:
         touched.insert(slot);
       }
       else if (roll < 63) {
-        QueueView &queue = as_queue(data, queue_base(a, k));
+        QueueView &queue = as_queue(data);
         const size_t inserts = 1 + rng_.below(2);
         for (size_t i = 0; i < inserts; ++i) {
           queue.inserted.push_back(fresh_entry(tx));
@@ -1209,16 +1244,20 @@ private:
       }
       else if (roll < 74) {
         // A consume that finds nothing, and a peek, leave the view alone; a
-        // deleted key has nothing to read, and a key of another type refuses.
+        // deleted key reads through a replacement queue, and a key of another
+        // type refuses.
         if (data.type != DataView::Type::kUntouched &&
-            data.type != DataView::Type::kQueue) {
+            data.type != DataView::Type::kQueue &&
+            data.type != DataView::Type::kDeleted) {
           return;
         }
         const bool advance = rng_.chance(80);
         const size_t reads = 1 + rng_.below(3);
         for (size_t i = 0; i < reads; ++i) {
-          QueueView probe =
-              data.type == DataView::Type::kQueue ? data.queue : QueueView{};
+          QueueView probe = data.type == DataView::Type::kQueue ? data.queue
+                            : data.type == DataView::Type::kDeleted
+                                ? replacement_queue(data)
+                                : QueueView{};
           if (!read_next(probe, queue_base(a, k), advance,
                          concurrent_reader(tx, a, k))) {
             break;
@@ -1503,15 +1542,20 @@ validate(Chain &chain, BackgroundCommitWorker &worker, BlockHeight height,
       std::vector<KeyDelta> batch = committed.batch;
       rng.shuffle(batch);
       for (auto &delta : batch) {
-        if (delta.kind == KeyDelta::Kind::kQueue &&
-            delta.queue.consume.status() ==
-                RetrocausalQueueConsume::kRcqConsume) {
-          std::vector<QueueEntry> consumed(
-              delta.queue.consume.delta()->current_block_consumed.begin(),
-              delta.queue.consume.delta()->current_block_consumed.end());
+        if (delta.kind != KeyDelta::Kind::kQueue) {
+          continue;
+        }
+        auto *current =
+            delta.queue.consume.status() == RetrocausalQueueConsume::kRcqConsume
+                ? &delta.queue.consume.delta()->current_block_consumed
+            : delta.queue.consume.status() ==
+                    RetrocausalQueueConsume::kRcqReplaceConsume
+                ? &delta.queue.consume.current_block_consumed()
+                : nullptr;
+        if (current != nullptr) {
+          std::vector<QueueEntry> consumed(current->begin(), current->end());
           rng.shuffle(consumed);
-          delta.queue.consume.delta()->current_block_consumed = {
-              consumed.begin(), consumed.end()};
+          *current = {consumed.begin(), consumed.end()};
         }
       }
       std::string why;

@@ -607,10 +607,16 @@ private:
   // second database read and must not be charged as one.
   [[nodiscard]] GasAmount note_item_load(FrameItemKey const &key);
 
-  // The load gas of a queue syscall on [key] whose frame holds [item_view]: an
-  // in-frame queue fetches nothing, an unmodified key fetches its committed
-  // item unless already loaded, and a deleted or overwritten key loads the
-  // committed item to build its replacement queue.
+  // The load gas of attaching [queue_item]'s snapshot for its next read, if
+  // that read needs it; see RetrocausalQueueItem::next_read_needs_base_item().
+  [[nodiscard]] GasAmount
+  queue_base_load_gas(RetrocausalQueueItem const &queue_item,
+                      FrameItemKey const &key);
+
+  // The load gas of getting a queue for [key] whose frame holds [item_view]:
+  // an in-frame queue fetches nothing, an unmodified key fetches its committed
+  // item unless already loaded, and a deleted or overwritten key fetches it
+  // only to recover concurrent entries consumed before it was replaced.
   [[nodiscard]] GasAmount queue_load_gas(ItemView &item_view,
                                          FrameItemKey const &key);
 

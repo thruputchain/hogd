@@ -2081,14 +2081,14 @@ make_replaced_key_queue_item(FrameItemKey const &item_key,
       &unmodified_item.base_item(), std::move(consumed));
 }
 
-// A replacement queue is built without its snapshot; reads need it for
-// concurrent entries.
+// A replacement queue is built without its snapshot; a read that reaches
+// concurrent entries needs it.
 x23::MaybeAsync<SystemStatus<void>>
 ensure_queue_base(RetrocausalQueueItem &queue_item,
                   StorageSnapshotCache &snapshot_cache,
                   FrameItemKey const &item_key)
 {
-  if (queue_item.has_base_item()) {
+  if (!queue_item.next_read_needs_base_item()) {
     return SystemStatus<void>{};
   }
   return attach_queue_base(queue_item, snapshot_cache, item_key);
@@ -2193,7 +2193,17 @@ SystemCallHandler::queue_load_gas(ItemView &item_view, FrameItemKey const &key)
   if (auto const *unmodified_item = item_view.get<UnmodifiedItem>()) {
     return unmodified_item->is_loaded() ? 0 : note_item_load(key);
   }
-  return note_item_load(key);
+  // A deleted or overwritten key's replacement queue loads the committed item
+  // only to recover concurrent entries consumed before the key was replaced.
+  return item_view.get_retrocausally_consumed_count() > 0 ? note_item_load(key)
+                                                          : 0;
+}
+
+GasAmount
+SystemCallHandler::queue_base_load_gas(RetrocausalQueueItem const &queue_item,
+                                       FrameItemKey const &key)
+{
+  return queue_item.next_read_needs_base_item() ? note_item_load(key) : 0;
 }
 
 x23::Async<SystemStatus<StorageRead<void>>>
@@ -2243,6 +2253,7 @@ SystemCallHandler::retrocausal_queue_consume(StorageKeyContractData const &key,
   const bool advance_cursor = !peek;
 
   if (auto *queue_item = item_view->get<RetrocausalQueueItem>()) {
+    const GasAmount load_gas = queue_base_load_gas(*queue_item, item_key);
     if (auto attached =
             co_await ensure_queue_base(*queue_item, snapshot_cache_, item_key);
         !attached.has_value()) {
@@ -2257,7 +2268,7 @@ SystemCallHandler::retrocausal_queue_consume(StorageKeyContractData const &key,
     if (advance_cursor) {
       item_view->sync_retrocausally_consumed(*queue_item);
     }
-    co_return Read{std::move(entry.value()), 0};
+    co_return Read{std::move(entry.value()), load_gas};
   }
 
   // A key holding another written type is not a queue and fetches nothing.
@@ -2268,8 +2279,9 @@ SystemCallHandler::retrocausal_queue_consume(StorageKeyContractData const &key,
   }
 
   // Prices the fetch below: the committed item of an unmodified key, or the
-  // snapshot a deleted key's replacement queue is built over.
-  const GasAmount load_gas = queue_load_gas(*item_view, item_key);
+  // snapshot a deleted key's replacement queue recovers consumed entries from.
+  // Reaching concurrent entries adds the snapshot load, once per key.
+  GasAmount load_gas = queue_load_gas(*item_view, item_key);
 
   // Unmodified and deleted keys go through a local item, put in the view only
   // when a consume finds an entry, so peeks and empty consumes change nothing.
@@ -2299,6 +2311,7 @@ SystemCallHandler::retrocausal_queue_consume(StorageKeyContractData const &key,
     local_item.emplace(std::move(replaced.value()));
   }
 
+  load_gas += queue_base_load_gas(*local_item, item_key);
   if (auto attached =
           co_await ensure_queue_base(*local_item, snapshot_cache_, item_key);
       !attached.has_value()) {
