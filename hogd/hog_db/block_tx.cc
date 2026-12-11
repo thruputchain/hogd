@@ -329,8 +329,8 @@ BlockTX::commit(WorkerPool &pool)
           if (v.first.is_address_auth_data()) {
             if (auto const *inner =
                     v.second.get_inner<PointerLock<AuthLock>>()) {
-              // A lock that wrote no row changed nothing auth can see.
-              if (inner->get()->writes_row()) {
+              // Only a lock that changed what auth sees is published.
+              if (inner->get()->changes_auth_data()) {
                 key_changes->emplace_back(
                     v.first.to_contract_address(),
                     x23::Ptr<AddressAuthData>(new AddressAuthData(
