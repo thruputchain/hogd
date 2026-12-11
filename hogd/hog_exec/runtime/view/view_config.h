@@ -19,12 +19,12 @@ struct ViewConfig {
   // ViewGateway RPC decodes a query, from the length prefix, before any token
   // is allocated (#5083). Starts at the default max_auth_tokens, which bounds
   // the token ids one Invoke hands its callee.
-  static inline std::atomic<std::uint32_t> max_forwarded_tokens{
+  static inline std::atomic<std::uint32_t> max_forwarded_tokens_{
       kDefaultMaxAuthTokens};
 };
 
 // TransactionViewQuery::forwarded_tokens, bounded by ViewConfig when decoded.
 using ViewForwardedTokens =
-    x23::DynBoundVec<SerializedAuthToken, ViewConfig::max_forwarded_tokens>;
+    x23::DynBoundVec<SerializedAuthToken, ViewConfig::max_forwarded_tokens_>;
 
 } // namespace hogd

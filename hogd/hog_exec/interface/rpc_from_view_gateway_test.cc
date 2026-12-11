@@ -207,8 +207,8 @@ TEST(ViewGatewayRpc, DecodeBoundsForwardedTokensByViewConfig)
     query.forwarded_tokens.resize(n);
     return query;
   };
-  const std::uint32_t saved = ViewConfig::max_forwarded_tokens;
-  ViewConfig::max_forwarded_tokens = 2;
+  const std::uint32_t saved = ViewConfig::max_forwarded_tokens_;
+  ViewConfig::max_forwarded_tokens_ = 2;
 
   ViewProc::arg_type args;
   const x23::Buf at_limit = x23::serialize(query_with_tokens(2));
@@ -229,11 +229,11 @@ TEST(ViewGatewayRpc, DecodeBoundsForwardedTokensByViewConfig)
                                                x23::BufViewEnd(batch_wire)),
                x23::XdrLengthError);
 
-  ViewConfig::max_forwarded_tokens = 3;
+  ViewConfig::max_forwarded_tokens_ = 3;
   x23::decode_rpc_args<BatchProc>(&batch_args, x23::BufViewEnd(batch_wire));
   EXPECT_EQ(x23::serialize(std::get<0>(batch_args)), batch_wire);
 
-  ViewConfig::max_forwarded_tokens = saved;
+  ViewConfig::max_forwarded_tokens_ = saved;
 }
 
 class ViewGatewayRefreshTest : public ::testing::Test {
