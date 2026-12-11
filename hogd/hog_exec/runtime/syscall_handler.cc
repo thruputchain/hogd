@@ -1770,7 +1770,7 @@ SystemCallHandler::get_bytestring(StorageKeyContractData const &storage_key)
                  0};
 }
 
-SystemStatus<SyscallStatus<void>>
+SyscallStatus<void>
 SystemCallHandler::set_bytestring(StorageKeyContractData const &storage_key,
                                   std::span<const std::byte> input_bytestring)
 {
@@ -1910,7 +1910,7 @@ SystemCallHandler::get_nnint(StorageKeyContractData const &storage_key,
                  0};
 }
 
-SystemStatus<SyscallStatus<void>>
+SyscallStatus<void>
 SystemCallHandler::set_nnint(StorageKeyContractData const &storage_key,
                              std::optional<int128_t> set_value,
                              const int128_t &add_value)
@@ -1932,7 +1932,7 @@ SystemCallHandler::set_nnint(StorageKeyContractData const &storage_key,
                 .add_value_ = to_xdr(add_value)});
 }
 
-SystemStatus<SyscallStatus<void>>
+SyscallStatus<void>
 SystemCallHandler::delete_object(StorageKeyContractData const &storage_key)
 {
   CHECK(!is_read_only());
@@ -2386,7 +2386,7 @@ SystemCallHandler::get_native_token_balance(
   co_return Read{balance, load_gas};
 }
 
-SystemStatus<SyscallStatus<void>>
+SyscallStatus<void>
 SystemCallHandler::modify_native_token_balance(
     ContractAddress const &contract_address, int128_t transfer_amount)
 {

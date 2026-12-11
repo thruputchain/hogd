@@ -413,7 +413,7 @@ public:
   // The returned span is only valid until another storage item is accessed.
   [[nodiscard]] x23::Async<SystemStatus<StorageRead<std::span<const uint8_t>>>>
   get_bytestring(StorageKeyContractData const &storage_key);
-  [[nodiscard]] SystemStatus<SyscallStatus<void>>
+  [[nodiscard]] SyscallStatus<void>
   set_bytestring(StorageKeyContractData const &storage_key,
                  std::span<const std::byte> input_bytestring);
 
@@ -426,12 +426,12 @@ public:
       SystemStatus<StorageRead<std::pair<std::optional<int128_t>, int128_t>>>>
   get_nnint(StorageKeyContractData const &storage_key, bool load_from_snapshot);
 
-  [[nodiscard]] SystemStatus<SyscallStatus<void>>
+  [[nodiscard]] SyscallStatus<void>
   set_nnint(StorageKeyContractData const &storage_key,
             std::optional<int128_t> set_value, const int128_t &add_value);
 
   // === Delete syscall ===
-  [[nodiscard]] SystemStatus<SyscallStatus<void>>
+  [[nodiscard]] SyscallStatus<void>
   delete_object(StorageKeyContractData const &storage_key);
 
   // === Storage flags syscalls ===
@@ -463,7 +463,7 @@ public:
   peek_native_token_balance_load_gas(ContractAddress const &contract_address);
   [[nodiscard]] x23::Async<SystemStatus<StorageRead<int128_t>>>
   get_native_token_balance(ContractAddress const &contract_address);
-  [[nodiscard]] SystemStatus<SyscallStatus<void>>
+  [[nodiscard]] SyscallStatus<void>
   modify_native_token_balance(ContractAddress const &contract_address,
                               int128_t transfer_amount);
 
