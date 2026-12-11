@@ -8,6 +8,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 
@@ -984,8 +985,10 @@ TEST_F(RevertTest, DeleteMasksLoadUntilFrameReverts)
 //
 //   K1 (absent): insert loads it; a second insert finds the in-frame queue.
 //   K2 (absent): a peek loads it; a consume after that loads nothing.
-//   K3 (absent): delete, then insert: the replacement queue is built over the
-//                committed item, which is this transaction's first load of K3.
+//   K3 (absent): delete, then insert: the replacement queue needs no committed
+//                item, so inserting, peeking and consuming its own entry load
+//                nothing. Only the read past it, which reaches concurrent
+//                entries, loads K3.
 //   K4: a bytestring written in this frame is not a queue: no load.
 TEST_F(RevertTest, QueueSyscallsChargeFirstTouchLoad)
 {
@@ -1037,8 +1040,42 @@ TEST_F(RevertTest, QueueSyscallsChargeFirstTouchLoad)
           ADD_FAILURE() << "delete of K3 failed";
           co_return InvokeError{InvokeErrorCode::Deterministic};
         }
-        EXPECT_EQ(co_await insert(k3), kDBRPCCost)
-            << "the replacement queue loads K3's committed item";
+        EXPECT_EQ(co_await insert(k3), 0U)
+            << "the replacement queue loads nothing";
+        // Each read of K3 checks both what it returns and what it loads: its
+        // own entry (7) or no entry, and the load gas.
+        auto read_k3 = [&](bool peek, std::optional<uint8_t> expected_entry,
+                           GasAmount expected_gas,
+                           std::string_view what) -> x23::Async<void> {
+          auto r = co_await handler.retrocausal_queue_consume(k3, peek);
+          if (!r.has_value()) {
+            ADD_FAILURE() << what << ": system error";
+            co_return;
+          }
+          auto const &result = r.value().result;
+          if (expected_entry.has_value()) {
+            EXPECT_TRUE(result.has_value() && result.value().size() == 1 &&
+                        result.value()[0] == *expected_entry)
+                << what;
+          }
+          else {
+            EXPECT_TRUE(
+                !result.has_value() &&
+                result.error().code() ==
+                    SyscallErrorCode::kSyscallErrorCodeNoRetrocausalQueueEntry)
+                << what;
+          }
+          EXPECT_EQ(r.value().load_gas, expected_gas) << what;
+        };
+        co_await read_k3(/*peek=*/true, 7, 0,
+                         "peeking K3's own entry loads nothing");
+        co_await read_k3(/*peek=*/false, 7, 0,
+                         "consuming K3's own entry loads nothing");
+        co_await read_k3(/*peek=*/true, std::nullopt, kDBRPCCost,
+                         "a read past K3's own entries loads its concurrent "
+                         "entries");
+        co_await read_k3(/*peek=*/false, std::nullopt, 0,
+                         "K3 is already loaded");
 
         if (!ctx.handler()
                  .set_bytestring(k4, std::as_bytes(std::span(entry)))

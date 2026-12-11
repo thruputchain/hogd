@@ -130,11 +130,11 @@ ItemChange
 consume(uint64_t stored_blocks_drained, std::initializer_list<uint8_t> tags)
 {
   RetrocausalQueueDelta delta;
-  delta.consume.emplace();
-  delta.consume->past_block_consume.max_fully_consumed_block_number =
+  delta.consume.status(RetrocausalQueueConsume::kRcqConsume);
+  delta.consume.delta()->past_block_consume.max_fully_consumed_block_number =
       stored_blocks_drained;
   for (uint8_t tag : tags) {
-    delta.consume->current_block_consumed.push_back(QueueEntry{tag});
+    delta.consume.delta()->current_block_consumed.push_back(QueueEntry{tag});
   }
   return ItemChange(RetrocausalQueueIt(std::move(delta)));
 }
@@ -155,11 +155,11 @@ insert_and_consume(uint64_t stored_blocks_drained,
                    std::initializer_list<uint8_t> consumed_again)
 {
   RetrocausalQueueDelta delta = delta_with_inserts(inserted);
-  delta.consume.emplace();
-  delta.consume->past_block_consume.max_fully_consumed_block_number =
+  delta.consume.status(RetrocausalQueueConsume::kRcqConsume);
+  delta.consume.delta()->past_block_consume.max_fully_consumed_block_number =
       stored_blocks_drained;
   for (uint8_t tag : consumed_again) {
-    delta.consume->current_block_consumed.push_back(QueueEntry{tag});
+    delta.consume.delta()->current_block_consumed.push_back(QueueEntry{tag});
   }
   return ItemChange(RetrocausalQueueIt(std::move(delta)));
 }
@@ -171,8 +171,9 @@ consume_stored_and_insert(uint32_t stored_entries,
                           std::initializer_list<uint8_t> tags)
 {
   RetrocausalQueueDelta delta = delta_with_inserts(tags);
-  delta.consume.emplace();
-  delta.consume->past_block_consume.partial_consumed_number = stored_entries;
+  delta.consume.status(RetrocausalQueueConsume::kRcqConsume);
+  delta.consume.delta()->past_block_consume.partial_consumed_number =
+      stored_entries;
   return ItemChange(RetrocausalQueueIt(std::move(delta)));
 }
 
