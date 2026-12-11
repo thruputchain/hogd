@@ -1539,6 +1539,7 @@ TEST(Rv32GasTest, version_pins_full_cost_table)
           {u8"U256MulDivRem", 110},
           {u8"U128MulDivRem", 70},
           {u8"ChangePublicKeyRegistrationMlDsa65", 90},
+          {u8"WalBlock", 610},
       }};
 
   EXPECT_EQ(kOpCount, 49U);
