@@ -100,7 +100,7 @@ fi
 echo ""
 echo "Setting up Python virtual environment..."
 if [ ! -d "$VENV_DIR" ]; then
-  BREW_PYTHON="$(brew --prefix python@3.14)/bin/python3"
+  BREW_PYTHON="$(brew --prefix python@3.14)/bin/python3.14"
   "$BREW_PYTHON" -m venv "$VENV_DIR"
   echo "Created venv at $VENV_DIR"
 fi
