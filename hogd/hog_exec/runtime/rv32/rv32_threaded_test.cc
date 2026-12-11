@@ -291,7 +291,7 @@ TEST(Rv32Threaded, decodeRejectVerdictMatchesCanonicalOnMultiErrorPrograms)
                                      ProgramError expected_first_error) {
     const std::vector<uint8_t> bytes = words_to_bytes(words);
     const ProgramResult canonical = Program::validate(bytes);
-    EXPECT_FALSE(canonical.has_value());
+    ASSERT_FALSE(canonical.has_value());
     EXPECT_EQ(canonical.error(), expected_first_error);
     EXPECT_FALSE(ThreadedMachinePreInstantiation::create(
                      bytes, /*memory=*/{}, /*memory_start=*/0,
