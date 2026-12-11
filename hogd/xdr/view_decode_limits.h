@@ -14,8 +14,7 @@
 #include "x23/serialize.h"
 
 template<> struct x23::decode_limits<hogd::TransactionViewQuery> {
-  // forwarded_tokens; rpc_from_view_gateway_test checks the index. The member
-  // names are x23's.
+  // Index of forwarded_tokens.
   // NOLINTNEXTLINE(readability-identifier-naming)
   static constexpr std::array fields{3UZ};
   static std::uint32_t max_len(std::size_t /*field*/)

@@ -195,28 +195,30 @@ static_assert(ViewConfig::kDefaultMaxForwardedTokens == kDefaultMaxAuthTokens);
 static_assert(x23::xdr_meta<TransactionViewQuery>::field_names[3] ==
               "forwarded_tokens");
 
-// #5083: ViewConfig, not the wire type, bounds forwarded_tokens as a query is
-// decoded, alone or inside a batch, and a change to it applies to the next
-// decode.
+// #5083: the bound comes from ViewConfig at decode time, not the wire type.
 TEST(ViewGatewayRpc, DecodeBoundsForwardedTokensByViewConfig)
 {
+  constexpr std::uint32_t kLimit = 2;
+  constexpr std::uint32_t kOverLimit = kLimit + 1;
   auto query_with_tokens = [](std::size_t n) {
     TransactionViewQuery query = make_query();
     query.forwarded_tokens.resize(n);
     return query;
   };
-  const std::uint32_t saved = ViewConfig::max_forwarded_tokens_;
-  ViewConfig::max_forwarded_tokens_ = 2;
+  x23::Defer restore{[saved = ViewConfig::max_forwarded_tokens_.load()] {
+    ViewConfig::max_forwarded_tokens_ = saved;
+  }};
+  ViewConfig::max_forwarded_tokens_ = kLimit;
 
   TransactionViewQuery query;
-  const x23::Buf at_limit = x23::serialize(query_with_tokens(2));
+  const x23::Buf at_limit = x23::serialize(query_with_tokens(kLimit));
   x23::deserialize(&query, x23::BufViewEnd(at_limit));
   EXPECT_EQ(x23::serialize(query), at_limit);
   EXPECT_THROW(x23::deserialize(&query, x23::BufViewEnd(x23::serialize(
-                                            query_with_tokens(3)))),
+                                            query_with_tokens(kOverLimit)))),
                x23::XdrLengthError);
 
-  ViewGatewayBatchQuery batch{.calls = {query_with_tokens(3)},
+  ViewGatewayBatchQuery batch{.calls = {query_with_tokens(kOverLimit)},
                               .min_height = {},
                               .budget_millis = 1,
                               .max_response_bytes = 1};
@@ -225,11 +227,9 @@ TEST(ViewGatewayRpc, DecodeBoundsForwardedTokensByViewConfig)
   EXPECT_THROW(x23::deserialize(&decoded, x23::BufViewEnd(batch_wire)),
                x23::XdrLengthError);
 
-  ViewConfig::max_forwarded_tokens_ = 3;
+  ViewConfig::max_forwarded_tokens_ = kOverLimit;
   x23::deserialize(&decoded, x23::BufViewEnd(batch_wire));
   EXPECT_EQ(x23::serialize(decoded), batch_wire);
-
-  ViewConfig::max_forwarded_tokens_ = saved;
 }
 
 class ViewGatewayRefreshTest : public ::testing::Test {
