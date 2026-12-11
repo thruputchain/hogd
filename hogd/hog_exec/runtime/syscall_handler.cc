@@ -29,6 +29,7 @@
 #include "hogd/base/network_config_params.h"
 #include "hogd/base/types.h"
 #include "hogd/base/xdr_util.h"
+#include "hogd/container/flat_key_set.h"
 #include "hogd/crypto/crypto.h"
 #include "hogd/hog_event/utilities.h"
 #include "hogd/hog_exec/common/status.h"
@@ -2041,16 +2042,18 @@ make_replaced_key_queue_item(FrameItemKey const &item_key,
 }
 
 x23::Async<SystemStatus<SyscallStatus<RetrocausalQueueItem *>>>
-retrocausal_queue_item_from_view(ItemView *item_view,
-                                 FrameItemKey const &item_key,
-                                 AddressAndKey const &addrkey,
-                                 StorageSnapshotCache &snapshot_cache,
-                                 ExecutionModeData &execution_mode_data)
+retrocausal_queue_item_from_view(
+    ItemView *item_view, FrameItemKey const &item_key,
+    AddressAndKey const &addrkey, StorageSnapshotCache &snapshot_cache,
+    ExecutionModeData &execution_mode_data,
+    [[maybe_unused]] FlatKeySet<FrameItemKey> const &loaded_keys)
 {
   if (auto *queue_item = item_view->get<RetrocausalQueueItem>()) {
     co_return queue_item;
   }
   if (auto const *unmodified_item = item_view->get<UnmodifiedItem>()) {
+    // The caller charged this load (queue_load_gas()).
+    assert(unmodified_item->is_loaded() || loaded_keys.contains(item_key));
     if (auto loaded =
             co_await ensure_loaded(*unmodified_item, snapshot_cache, item_key);
         !loaded.has_value()) {
@@ -2067,7 +2070,10 @@ retrocausal_queue_item_from_view(ItemView *item_view,
 
   // The frame holds a deleted or other-typed value. An insert is a write and
   // replaces whatever the key held, as it would a committed value, so start a
-  // fresh queue that consumes the committed one.
+  // fresh queue that consumes the committed one. The caller charged its load,
+  // if it makes one (queue_load_gas()).
+  assert(item_view->get_retrocausally_consumed_count() == 0 ||
+         loaded_keys.contains(item_key));
   auto new_item = co_await make_replaced_key_queue_item(
       item_key, addrkey, item_view->get_retrocausally_consumed_count(),
       snapshot_cache, execution_mode_data);
@@ -2165,7 +2171,8 @@ SystemCallHandler::retrocausal_queue_insert(
   auto queue_item =
       co_await retrocausal_queue_item_from_view(item_view, item_key, addrkey,
                                                 snapshot_cache_,
-                                                execution_mode_data_);
+                                                execution_mode_data_,
+                                                loaded_keys_);
   if (!queue_item.has_value()) {
     co_return queue_item.error();
   }
