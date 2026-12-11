@@ -100,7 +100,8 @@ TEST_F(Rv32FibonacciTest, DeploymentBackPointerCarriesEagerTranslation)
   auto contract_addr = deploy_rv32("fibonacci.rv32a", 0);
 
   auto cache = get_storage_snapshot_cache();
-  auto deployed = cache->try_get_deployed_contract(contract_addr)();
+  auto deployed =
+      cache->try_get_deployed_contract(contract_addr, /*max_rpcs=*/2)();
   ASSERT_TRUE(deployed.has_value());
   ASSERT_NE(deployed.value(), nullptr);
   ASSERT_NE(deployed.value()->entry, nullptr);
@@ -122,7 +123,8 @@ TEST_F(Rv32FibonacciTest, FullLookupFillsInTheHashLookupsEntry)
   auto hash = cache->try_get_deployed_contract_hash(contract_addr)();
   ASSERT_TRUE(hash.has_value());
   ASSERT_NE(hash.value(), nullptr);
-  auto deployed = cache->try_get_deployed_contract(contract_addr)();
+  auto deployed =
+      cache->try_get_deployed_contract(contract_addr, /*max_rpcs=*/2)();
   ASSERT_TRUE(deployed.has_value());
   ASSERT_NE(deployed.value(), nullptr);
   EXPECT_EQ(&deployed.value()->hash, hash.value());
@@ -664,7 +666,8 @@ TEST_F(Rv32ProductionMappingTest, UntranslatableDeployedBlobFailsUnrecoverable)
   // longer translates is a node fault: the lookup itself fails rather than
   // reading as a present deployment.
   auto deployed =
-      get_storage_snapshot_cache()->try_get_deployed_contract(addr)();
+      get_storage_snapshot_cache()->try_get_deployed_contract(addr,
+                                                              /*max_rpcs=*/2)();
   ASSERT_FALSE(deployed.has_value());
   EXPECT_EQ(deployed.error().code(), SystemErrorCode::Unrecoverable);
 
@@ -690,7 +693,7 @@ TEST_F(Rv32ProductionMappingTest, HashLookupDoesNotTranslate)
   ASSERT_NE(hash.value(), nullptr);
   EXPECT_EQ(hash.value()->hash, sha256(*contract));
 
-  auto deployed = cache->try_get_deployed_contract(addr)();
+  auto deployed = cache->try_get_deployed_contract(addr, /*max_rpcs=*/2)();
   ASSERT_FALSE(deployed.has_value());
   EXPECT_EQ(deployed.error().code(), SystemErrorCode::Unrecoverable);
 }

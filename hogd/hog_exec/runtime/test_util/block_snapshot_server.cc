@@ -68,6 +68,7 @@ BlockSnapshotRpc::get_snapshot_item(BlockID block, AddressAndKey addrkey)
 ExpectedContract
 BlockSnapshotRpc::get_contract(BlockID block, SHA256Hash const &contract_hash)
 {
+  ++contract_reads_;
   if (block != block_id_) {
     return ExpectedContract(RPCError::kRPCBadBlockID);
   }
@@ -86,6 +87,7 @@ ExpectedDeployment
 BlockSnapshotRpc::get_deployment(BlockID block,
                                  ContractAddress const &contract_address)
 {
+  ++deployment_reads_;
   if (block != block_id_) {
     return ExpectedDeployment(RPCError::kRPCBadBlockID);
   }

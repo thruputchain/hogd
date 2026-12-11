@@ -3,6 +3,7 @@
 #include "hogd/hog_exec/runtime/rv32/program.h"
 
 #include <cassert>
+#include <cstddef>
 #include <expected>
 #include <format>
 #include <memory>
@@ -110,7 +111,8 @@ StorageSnapshotCache::load_contract_entry(SHA256Hash hash)
 }
 
 x23::MaybeAsync<SystemStatus<const DeployedContract *>>
-StorageSnapshotCache::try_get_deployed_contract(ContractAddress const &addr)
+StorageSnapshotCache::try_get_deployed_contract(ContractAddress const &addr,
+                                                size_t max_rpcs)
 {
   const SHA256Hash *code_hash = nullptr;
   {
@@ -127,14 +129,22 @@ StorageSnapshotCache::try_get_deployed_contract(ContractAddress const &addr)
       code_hash = &(*obj)->hash.hash;
     }
   }
-  return load_deployed_contract(addr, code_hash);
+  return load_deployed_contract(addr, code_hash, max_rpcs);
 }
 
 x23::Async<SystemStatus<const DeployedContract *>>
 StorageSnapshotCache::load_deployed_contract(ContractAddress addr,
-                                             const SHA256Hash *code_hash)
+                                             const SHA256Hash *code_hash,
+                                             size_t max_rpcs)
 {
   if (code_hash == nullptr) {
+    if (max_rpcs == 0) {
+      error("Unrecoverable: deployment at {} is not cached and no read is "
+            "allowed",
+            show_byte_array(addr));
+      co_return SystemError{SystemErrorCode::Unrecoverable};
+    }
+    --max_rpcs;
     auto deployed = co_await load_deployed_contract_hash(addr);
     if (!deployed) {
       co_return deployed.error();
@@ -147,7 +157,15 @@ StorageSnapshotCache::load_deployed_contract(ContractAddress addr,
 
   // Warm + translate the contract code, then back-point at its entry in
   // place, unless a concurrent load already did (it names the same entry).
-  auto entry = co_await try_get_contract_entry(*code_hash);
+  // With no read left, only code already cached is used.
+  SystemStatus<const ContractCacheEntry *> entry{nullptr};
+  if (max_rpcs > 0) {
+    entry = co_await try_get_contract_entry(*code_hash);
+  }
+  else if (auto [code, code_lock] = contract_cache_.find_shared(*code_hash);
+           code != nullptr && code->has_value()) {
+    entry = &**code;
+  }
   if (!entry) {
     co_return entry.error();
   }
