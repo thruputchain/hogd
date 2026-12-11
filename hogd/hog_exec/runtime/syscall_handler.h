@@ -538,10 +538,13 @@ private:
   std::optional<Invocation> root_invocation_;
 
   // The transaction's replay-protection uniquifier and the root invoked address
-  // it is consumed against. Both empty for the test-harness constructor (no
+  // it is consumed against. Empty for the test-harness constructor (no
   // Transaction), in which case no replay nonce is consumed.
-  const std::optional<Uniquifier> tx_uniquifier_;
-  const std::optional<ContractAddress> root_invoked_address_;
+  struct ReplayNonce {
+    Uniquifier uniquifier;
+    ContractAddress address;
+  };
+  const std::optional<ReplayNonce> replay_nonce_;
 
   ExecutionModeData execution_mode_data_;
 
