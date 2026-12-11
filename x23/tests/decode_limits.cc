@@ -6,8 +6,9 @@
 #include <cstdint>
 #include <tuple>
 
-#include <x23/serialize.h>
-#include <x23/vec.h>
+#include "x23/serialize.h"
+#include "x23/vec.h"
+#include "x23/x23.h"
 
 namespace x23 {
 
@@ -61,6 +62,18 @@ TEST(DecodeLimits, AppliesWhereverTheStructIsNested)
   limit = 3;
   deserialize(&out, BufViewEnd(serialize(in)));
   EXPECT_EQ(serialize(out), serialize(in));
+}
+
+TEST(DecodeLimits, AppliesToABoxedStruct)
+{
+  limit = 2;
+  Box<Bounded> out;
+  EXPECT_THROW(deserialize(&out, BufViewEnd(serialize(with_len(3)))),
+               XdrLengthError);
+
+  limit = 3;
+  deserialize(&out, BufViewEnd(serialize(with_len(3))));
+  EXPECT_EQ(std::get<1>(*out).size(), 3U);
 }
 
 } // namespace
