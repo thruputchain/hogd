@@ -163,6 +163,8 @@ StorageSnapshotCache::load_deployed_contract(ContractAddress addr,
                                              const SHA256Hash *code_hash,
                                              ContractLoads loads, size_t budget)
 {
+  // The caller took the deployment's load; only the code's is decided here.
+  assert(loads.loaded.contains(ContractLoadKey::deployment(addr)));
   if (code_hash == nullptr) {
     auto deployed = co_await load_deployed_contract_hash(addr);
     if (!deployed) {

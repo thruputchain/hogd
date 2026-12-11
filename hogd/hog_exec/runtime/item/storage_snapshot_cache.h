@@ -188,9 +188,10 @@ private:
   // read.
   [[nodiscard]] x23::Async<SystemStatus<const ContractCacheEntry *>>
   load_contract_entry(SHA256Hash hash);
-  // Fetches the deployment too unless [code_hash], its hash in the cache entry,
-  // is given; then its code, if [loads] allows. [budget] is the new loads the
-  // caller allowed, before any were taken.
+  // The caller has taken the deployment's load. Fetches the deployment too
+  // unless [code_hash], its hash in the cache entry, is given; then its code,
+  // if [loads] allows. [budget] is the new loads the caller allowed, before
+  // any were taken.
   [[nodiscard]] x23::Async<SystemStatus<DeployedContractLookup>>
   load_deployed_contract(ContractAddress addr, const SHA256Hash *code_hash,
                          ContractLoads loads, size_t budget);
