@@ -338,6 +338,16 @@ ScalableMap::apply_change(ItemHeader *hdr)
 }
 
 bool
+ScalableMap::try_expand()
+{
+  std::unique_lock iter_guard(iter_mu_, std::try_to_lock);
+  if (!iter_guard || !prepare_expand())
+    return false;
+  do_expand();
+  return true;
+}
+
+bool
 ScalableMap::prepare_expand()
 {
   // calculate ideal size.
