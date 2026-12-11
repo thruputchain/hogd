@@ -14,6 +14,7 @@
 #include "ffi_enums.hh"
 #include "hogd/base/network_config_params.h"
 #include "hogd/base/types.h"
+#include "hogd/container/flat_key_set.h"
 #include "hogd/crypto/crypto.h"
 #include "hogd/hog_db/hog_db_dao.h"
 #include "hogd/hog_exec/common/limits.h"
@@ -22,6 +23,7 @@
 #include "hogd/hog_exec/components/contract_trait.h"
 #include "hogd/hog_exec/precompiles/native_contract_builder.h"
 #include "hogd/hog_exec/runtime/event_server_proxy.h"
+#include "hogd/hog_exec/runtime/item/contract_load_key.h"
 #include "hogd/hog_exec/runtime/item/storage_snapshot_cache.h"
 #include "hogd/hog_exec/runtime/native_contract_test_framework.h"
 #include "hogd/hog_exec/runtime/native_runtime.h"
@@ -433,9 +435,12 @@ TEST_F(DirectStalenessTest, FreshViewingSnapshotSeesNewlyDeployedContract)
   EXPECT_EQ(warm.value(), nullptr);
 
   // Warm negative deployment lookup.
-  auto warm_deploy = cache1.try_get_deployed_contract(contract_addr)();
+  FlatKeySet<ContractLoadKey> loaded;
+  auto warm_deploy =
+      cache1.try_get_deployed_contract(contract_addr,
+                                       {.loaded = loaded, .new_loads = 2})();
   ASSERT_TRUE(warm_deploy.has_value());
-  EXPECT_EQ(warm_deploy.value(), nullptr);
+  EXPECT_EQ(warm_deploy->deployed, nullptr);
 
   // Now deploy the contract and advance.
   auto contract = make_native_contract(0);
@@ -449,9 +454,11 @@ TEST_F(DirectStalenessTest, FreshViewingSnapshotSeesNewlyDeployedContract)
   ASSERT_TRUE(stale_contract.has_value());
   EXPECT_EQ(stale_contract.value(), nullptr);
 
-  auto stale_deploy = cache1.try_get_deployed_contract(contract_addr)();
+  auto stale_deploy =
+      cache1.try_get_deployed_contract(contract_addr,
+                                       {.loaded = loaded, .new_loads = 2})();
   ASSERT_TRUE(stale_deploy.has_value());
-  EXPECT_EQ(stale_deploy.value(), nullptr);
+  EXPECT_EQ(stale_deploy->deployed, nullptr);
 
   // Fresh viewing snapshot sees the deployment.
   auto snap2 = get_db_proxy().open_viewing_snapshot()();
@@ -459,9 +466,11 @@ TEST_F(DirectStalenessTest, FreshViewingSnapshotSeesNewlyDeployedContract)
   StorageSnapshotCache cache2(snap2->viewing_block_id,
                               get_block_execution_context(), get_db_proxy());
 
-  auto fresh_deploy = cache2.try_get_deployed_contract(contract_addr)();
+  auto fresh_deploy =
+      cache2.try_get_deployed_contract(contract_addr,
+                                       {.loaded = loaded, .new_loads = 2})();
   ASSERT_TRUE(fresh_deploy.has_value());
-  EXPECT_NE(fresh_deploy.value(), nullptr);
+  EXPECT_NE(fresh_deploy->deployed, nullptr);
 
   auto deployed_hash = sha256(*contract);
   auto fresh_contract = cache2.try_get_contract_entry(deployed_hash)();
@@ -470,11 +479,13 @@ TEST_F(DirectStalenessTest, FreshViewingSnapshotSeesNewlyDeployedContract)
 
   // The deployment entry back-points at the same cached contract entry the
   // direct hash lookup returns, and a native contract has no translation.
-  auto fresh_deploy_ptr = cache2.try_get_deployed_contract(contract_addr)();
+  auto fresh_deploy_ptr =
+      cache2.try_get_deployed_contract(contract_addr,
+                                       {.loaded = loaded, .new_loads = 2})();
   ASSERT_TRUE(fresh_deploy_ptr.has_value());
-  ASSERT_NE(fresh_deploy_ptr.value(), nullptr);
-  EXPECT_EQ(fresh_deploy_ptr.value()->entry, fresh_contract.value());
-  EXPECT_FALSE(fresh_deploy_ptr.value()->entry->prepared.rv32.has_value());
+  ASSERT_NE(fresh_deploy_ptr->deployed, nullptr);
+  EXPECT_EQ(fresh_deploy_ptr->deployed->entry, fresh_contract.value());
+  EXPECT_FALSE(fresh_deploy_ptr->deployed->entry->prepared.rv32.has_value());
 
   EXPECT_TRUE(get_db_proxy()
                   .close_viewing_snapshot(snap2->viewing_block_id)()
