@@ -74,6 +74,41 @@ protected:
     setup_grant_storage_token(addr, 1'000'000'000);
     return addr;
   }
+
+  // What other transactions can leave in the block's cache for a deployed
+  // contract: its deployment (GetContractHash), its code (loaded for another
+  // address), or both, linked (an invoke). A cache state is any combination.
+  constexpr static unsigned kDeploymentCached = 1;
+  constexpr static unsigned kCodeCached = 2;
+  constexpr static unsigned kInvoked = 4;
+  constexpr static unsigned kCacheStates = 8;
+
+  // A new cache for the current block in [state], for the contract at [addr]
+  // whose code hashes to [code].
+  std::unique_ptr<StorageSnapshotCache>
+  cache_in_state(ContractAddress const &addr, SHA256Hash const &code,
+                 unsigned state)
+  {
+    auto cache =
+        std::make_unique<StorageSnapshotCache>(get_block_number(),
+                                               get_block_execution_context(),
+                                               get_db_proxy());
+    if ((state & kDeploymentCached) != 0) {
+      EXPECT_TRUE(cache->try_get_deployed_contract_hash(addr)().has_value());
+    }
+    if ((state & kCodeCached) != 0) {
+      EXPECT_TRUE(cache->try_get_contract_entry(code)().has_value());
+    }
+    if ((state & kInvoked) != 0) {
+      FlatKeySet<ContractLoadKey> other_transaction;
+      EXPECT_TRUE(
+          cache
+              ->try_get_deployed_contract(addr, {.loaded = other_transaction,
+                                                 .new_loads = 2})()
+              .has_value());
+    }
+    return cache;
+  }
 };
 
 // NOLINTBEGIN(bugprone-unchecked-optional-access)
@@ -239,6 +274,95 @@ TEST_F(Rv32FibonacciTest, NoNewLoadLooksUpNothing)
   EXPECT_EQ(lookup->deployed, nullptr);
   EXPECT_EQ(lookup->db_rpcs, 0U);
   EXPECT_TRUE(loaded.empty());
+}
+
+// What a lookup loads, and so what its transaction is charged, is the same
+// whatever other transactions left in the block's cache: the deployment, then
+// its code, as far as the new loads go.
+TEST_F(Rv32FibonacciTest, LookupChargeIgnoresCacheState)
+{
+  auto contract_addr = deploy_rv32("fibonacci.rv32a", 0);
+  auto hash = get_storage_snapshot_cache()->try_get_deployed_contract_hash(
+      contract_addr)();
+  ASSERT_TRUE(hash.has_value());
+  ASSERT_NE(hash.value(), nullptr);
+  const SHA256Hash code = hash.value()->hash;
+
+  for (unsigned state = 0; state < kCacheStates; ++state) {
+    for (size_t new_loads : {0U, 1U, 2U, 3U}) {
+      SCOPED_TRACE(testing::Message() << "cache state " << state << ", "
+                                      << new_loads << " new loads");
+      auto cache = cache_in_state(contract_addr, code, state);
+      FlatKeySet<ContractLoadKey> loaded;
+      auto lookup = cache->try_get_deployed_contract(
+          contract_addr, {.loaded = loaded, .new_loads = new_loads})();
+      ASSERT_TRUE(lookup.has_value());
+      const size_t taken = std::min<size_t>(new_loads, 2);
+      EXPECT_EQ(lookup->db_rpcs, taken);
+      EXPECT_EQ(loaded.size(), taken);
+      EXPECT_EQ(loaded.contains(ContractLoadKey::deployment(contract_addr)),
+                taken >= 1);
+      EXPECT_EQ(loaded.contains(ContractLoadKey::code(code)), taken == 2);
+      EXPECT_EQ(lookup->deployed != nullptr, taken >= 1);
+    }
+  }
+}
+
+// Loads the transaction has already made cost it nothing, even on a cache
+// that holds none of them.
+TEST_F(Rv32FibonacciTest, LoadedKeysAreFreeInAnyCacheState)
+{
+  auto contract_addr = deploy_rv32("fibonacci.rv32a", 0);
+  auto hash = get_storage_snapshot_cache()->try_get_deployed_contract_hash(
+      contract_addr)();
+  ASSERT_TRUE(hash.has_value());
+  ASSERT_NE(hash.value(), nullptr);
+  const SHA256Hash code = hash.value()->hash;
+
+  for (unsigned state = 0; state < kCacheStates; ++state) {
+    SCOPED_TRACE(testing::Message() << "cache state " << state);
+    auto cache = cache_in_state(contract_addr, code, state);
+    FlatKeySet<ContractLoadKey> loaded;
+    loaded.insert(ContractLoadKey::deployment(contract_addr));
+    loaded.insert(ContractLoadKey::code(code));
+    auto lookup =
+        cache->try_get_deployed_contract(contract_addr,
+                                         {.loaded = loaded, .new_loads = 0})();
+    ASSERT_TRUE(lookup.has_value());
+    ASSERT_NE(lookup->deployed, nullptr);
+    EXPECT_NE(lookup->deployed->entry, nullptr);
+    EXPECT_EQ(lookup->db_rpcs, 0U);
+    EXPECT_EQ(loaded.size(), 2U);
+  }
+}
+
+// An address with nothing deployed is charged for its deployment load alone,
+// whether or not the cache already knows it is empty.
+TEST_F(Rv32FibonacciTest, EmptyAddressLookupChargeIgnoresCacheState)
+{
+  const ContractAddress addr = make_contract_address(0);
+
+  for (bool known_empty : {false, true}) {
+    for (size_t new_loads : {0U, 1U, 2U}) {
+      SCOPED_TRACE(testing::Message() << "known empty " << known_empty << ", "
+                                      << new_loads << " new loads");
+      StorageSnapshotCache cache(get_block_number(),
+                                 get_block_execution_context(), get_db_proxy());
+      if (known_empty) {
+        ASSERT_TRUE(cache.try_get_deployed_contract_hash(addr)().has_value());
+      }
+      FlatKeySet<ContractLoadKey> loaded;
+      auto lookup =
+          cache.try_get_deployed_contract(addr, {.loaded = loaded,
+                                                 .new_loads = new_loads})();
+      ASSERT_TRUE(lookup.has_value());
+      const size_t taken = std::min<size_t>(new_loads, 1);
+      EXPECT_EQ(lookup->deployed, nullptr);
+      EXPECT_EQ(lookup->db_rpcs, taken);
+      EXPECT_EQ(loaded.size(), taken);
+      EXPECT_EQ(loaded.contains(ContractLoadKey::deployment(addr)), taken == 1);
+    }
+  }
 }
 
 // Verifies the actual returned value: fibonacci(10) == 55, decoded from the
