@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <atomic>
-#include <cassert>
 #include <limits>
 #include <memory>
 #include <utility>
@@ -131,15 +130,12 @@ private:
   struct TxIDAllocator {
     uint64_t value_ = 0;
     uint64_t limit_ = 0;
-    std::atomic<uint64_t> *base_pool_ = nullptr;
 
-    uint64_t allocate(uint32_t count)
+    uint64_t allocate(std::atomic<uint64_t> &base_pool, uint32_t count)
     {
-      assert(base_pool_ != nullptr);
       if (value_ + count > limit_) {
-        value_ =
-            base_pool_->fetch_add(std::max<uint64_t>(kBaseAllocSize, count),
-                                  std::memory_order_relaxed);
+        value_ = base_pool.fetch_add(std::max<uint64_t>(kBaseAllocSize, count),
+                                     std::memory_order_relaxed);
         limit_ = value_ + std::max<uint64_t>(kBaseAllocSize, count);
       }
       uint64_t result = value_;
