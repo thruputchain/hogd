@@ -1797,6 +1797,15 @@ SystemCallHandler::note_item_load(FrameItemKey const &key)
   return loaded_keys_.insert(key) ? kDBRPCCost : 0;
 }
 
+GasAmount
+SystemCallHandler::commit_key_gas(StorageKeyContractData const &storage_key)
+{
+  return invocation_frame_stack_.has_pending_write(
+             invocation_frame_stack_.frame_item_key(storage_key))
+             ? 0
+             : kCommitKeyCost;
+}
+
 void
 SystemCallHandler::note_deployment_load(ContractAddress const &addr)
 {
