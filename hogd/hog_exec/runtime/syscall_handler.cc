@@ -2049,7 +2049,7 @@ make_replaced_key_queue_item(FrameItemKey const &item_key,
                              ExecutionModeData &execution_mode_data)
 {
   if (retrocausally_consumed_count == 0) {
-    co_return RetrocausalQueueItem::make_replacement_item(nullptr, {});
+    co_return RetrocausalQueueItem::make_replacement_item(UnmodifiedItem{}, {});
   }
 
   UnmodifiedItem unmodified_item;
@@ -2063,8 +2063,9 @@ make_replaced_key_queue_item(FrameItemKey const &item_key,
                                                   unmodified_item.base_item(),
                                                   addrkey,
                                                   retrocausally_consumed_count);
-  co_return RetrocausalQueueItem::make_replacement_item(
-      &unmodified_item.base_item(), std::move(consumed));
+  co_return RetrocausalQueueItem::make_replacement_item(std::move(
+                                                            unmodified_item),
+                                                        std::move(consumed));
 }
 
 x23::Async<SystemStatus<SyscallStatus<RetrocausalQueueItem *>>>
@@ -2172,19 +2173,6 @@ SystemCallHandler::queue_load_gas(ItemView &item_view, FrameItemKey const &key)
                                                           : 0;
 }
 
-x23::Async<SystemStatus<GasAmount>>
-SystemCallHandler::attach_queue_base(RetrocausalQueueItem &queue_item,
-                                     FrameItemKey const &key)
-{
-  UnmodifiedItem unmodified_item;
-  auto load_status = co_await unmodified_item.load(snapshot_cache_, key);
-  if (!load_status.has_value()) {
-    co_return load_status.error();
-  }
-  queue_item.set_base_item(unmodified_item.base_item());
-  co_return note_item_load(key);
-}
-
 x23::Async<SystemStatus<StorageRead<void>>>
 SystemCallHandler::retrocausal_queue_insert(
     StorageKeyContractData const &key, std::span<const std::byte> queue_entry)
@@ -2234,11 +2222,12 @@ SystemCallHandler::retrocausal_queue_consume(StorageKeyContractData const &key,
   if (auto *queue_item = item_view->get<RetrocausalQueueItem>()) {
     GasAmount load_gas = 0;
     if (queue_item->next_read_needs_base_item()) {
-      auto attached = co_await attach_queue_base(*queue_item, item_key);
-      if (!attached.has_value()) {
-        co_return attached.error();
+      if (auto loaded =
+              co_await queue_item->base().load(snapshot_cache_, item_key);
+          !loaded.has_value()) {
+        co_return loaded.error();
       }
-      load_gas = attached.value();
+      load_gas = note_item_load(item_key);
     }
     auto entry =
         co_await load_next_queue_entry(*queue_item, execution_mode_data_,
@@ -2293,11 +2282,12 @@ SystemCallHandler::retrocausal_queue_consume(StorageKeyContractData const &key,
   }
 
   if (local_item->next_read_needs_base_item()) {
-    auto attached = co_await attach_queue_base(*local_item, item_key);
-    if (!attached.has_value()) {
-      co_return attached.error();
+    if (auto loaded =
+            co_await local_item->base().load(snapshot_cache_, item_key);
+        !loaded.has_value()) {
+      co_return loaded.error();
     }
-    load_gas += attached.value();
+    load_gas += note_item_load(item_key);
   }
   auto entry = co_await load_next_queue_entry(*local_item, execution_mode_data_,
                                               advance_cursor);

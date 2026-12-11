@@ -162,7 +162,7 @@ NNIntItem::validate() const
 
 RetrocausalQueueItem
 RetrocausalQueueItem::make_replacement_item(
-    const SnapshotStorageItem *base_item, x23::Vec<QueueEntry> consumed_entries)
+    UnmodifiedItem base, x23::Vec<QueueEntry> consumed_entries)
 {
   // locally_consumed_index_ is a uint16; the per-block consumed count is
   // bounded by kRetrocausalQueueBlockEntriesMaxLen (see the static_assert in
@@ -173,7 +173,7 @@ RetrocausalQueueItem::make_replacement_item(
   auto retrocausally_consumed_count =
       static_cast<uint16_t>(consumed_entries.size());
 
-  RetrocausalQueueItem item(base_item);
+  RetrocausalQueueItem item(std::move(base));
   item.queue_delta_.replace = true;
   item.locally_consumed_index_ = retrocausally_consumed_count;
 
@@ -200,10 +200,10 @@ RetrocausalQueueItem::construct_consume_delta()
   };
 
   // A replaced queue leaves the past-block position to HogDb.
-  assert(base_item_ || queue_delta_.replace);
+  assert(base_.is_loaded() || queue_delta_.replace);
   if (!queue_delta_.replace &&
-      base_item_->type() == ItemViewType::kRetrocausalQueue) {
-    past_consume = base_item_->retrocausal_queue_metadata().consume_state;
+      base_.base_item().type() == ItemViewType::kRetrocausalQueue) {
+    past_consume = base_.base_item().retrocausal_queue_metadata().consume_state;
   }
 
   queue_delta_.consume.emplace(RetrocausalQueueConsumeDelta{
@@ -236,7 +236,7 @@ x23::Async<SystemStatus<const QueueEntry *>>
 RetrocausalQueueItem::get_next_item(ExecutionModeData &execution_mode_data,
                                     bool advance_cursor)
 {
-  assert(base_item_ || queue_delta_.replace);
+  assert(base_.is_loaded() || queue_delta_.replace);
   // Step 1: try consume from past blocks
   // the index where we start searching from
   uint64_t block_index = 0;
@@ -252,8 +252,8 @@ RetrocausalQueueItem::get_next_item(ExecutionModeData &execution_mode_data,
     // If we don't have a consume delta yet, then we're starting from
     // wherever things left off according to the snapshot.
     if (!queue_delta_.replace &&
-        base_item_->type() == ItemViewType::kRetrocausalQueue) {
-      auto const &meta = base_item_->retrocausal_queue_metadata();
+        base_.base_item().type() == ItemViewType::kRetrocausalQueue) {
+      auto const &meta = base_.base_item().retrocausal_queue_metadata();
       block_index = meta.consume_state.max_fully_consumed_block_number + 1;
       partial_consume_quantity = meta.consume_state.partial_consumed_number;
     }
@@ -430,9 +430,9 @@ RetrocausalQueueItem::get_next_block(uint64_t search_start_index) const
   if (queue_delta_.replace) {
     return SystemStatus<const RetrocausalQueueBlock *>{nullptr};
   }
-  assert(base_item_);
-  if (base_item_->type() == ItemViewType::kRetrocausalQueue) {
-    return base_item_->get_next_rcq_block(search_start_index);
+  auto const &base_item = base_.base_item();
+  if (base_item.type() == ItemViewType::kRetrocausalQueue) {
+    return base_item.get_next_rcq_block(search_start_index);
   }
   return SystemStatus<const RetrocausalQueueBlock *>{nullptr};
 }
@@ -447,10 +447,9 @@ x23::MaybeAsync<SystemStatus<const QueueEntry *>>
 RetrocausalQueueItem::get_next_concurrent_entry(
     uint32_t index, ExecutionModeData &execution_mode_data) const
 {
-  // A replaced queue is built without its snapshot; the syscall handler
-  // attaches it (set_base_item) before any read can get here.
-  CHECK_PTR(base_item_);
-  auto const &addrkey = base_item_->addrkey();
+  // A replacement may be built without its snapshot; the syscall handler
+  // loads it before any read can get here.
+  auto const &addrkey = base_.base_item().addrkey();
 
   if (auto *proposal_data =
           std::get_if<ProposalModeData>(&execution_mode_data)) {
@@ -517,8 +516,9 @@ x23::Async<SystemStatus<const QueueEntry *>>
 RetrocausalQueueItem::get_next_concurrent_entry_proposing(
     uint32_t index, ProposalModeData &proposal_data) const
 {
-  auto const &addrkey = base_item_->addrkey();
-  auto out = co_await base_item_->get_concurrent_rcq_entry(index);
+  auto const &base_item = base_.base_item();
+  auto const &addrkey = base_item.addrkey();
+  auto out = co_await base_item.get_concurrent_rcq_entry(index);
   if (!out.has_value()) {
     co_return out.error();
   }

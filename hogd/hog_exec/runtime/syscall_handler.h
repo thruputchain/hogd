@@ -607,11 +607,6 @@ private:
   // second database read and must not be charged as one.
   [[nodiscard]] GasAmount note_item_load(FrameItemKey const &key);
 
-  // Loads the snapshot a replacement queue was built without, which a read
-  // needs once it gets past the queue's own inserts, and returns its load gas.
-  [[nodiscard]] x23::Async<SystemStatus<GasAmount>>
-  attach_queue_base(RetrocausalQueueItem &queue_item, FrameItemKey const &key);
-
   // The load gas of getting a queue for [key] whose frame holds [item_view]:
   // an in-frame queue fetches nothing, an unmodified key fetches its committed
   // item unless already loaded, and a deleted or overwritten key fetches it

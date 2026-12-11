@@ -757,8 +757,9 @@ TEST_F(ItemViewTest, ReplacementItemPreservesConcurrentConsumeDelta)
   check_eq(*res.value(), 99);
 
   auto replacement = RetrocausalQueueItem::make_replacement_item(
-      item.get(), item->get_retrocausally_consumed_entries(
-                      rcq_item.get_retrocausally_consumed_count())());
+      UnmodifiedItem(*item),
+      item->get_retrocausally_consumed_entries(
+          rcq_item.get_retrocausally_consumed_count())());
   auto delta = replacement.get_delta();
 
   // HogDb places the past-block consume for a replacement; only the
@@ -776,7 +777,8 @@ TEST_F(ItemViewTest, ReplacementItemPreservesConcurrentConsumeDelta)
 // queue is left to HogDb.
 TEST_F(ItemViewTest, ReplacementItemNeedsNoSnapshotForOwnEntries)
 {
-  auto replacement = RetrocausalQueueItem::make_replacement_item(nullptr, {});
+  auto replacement =
+      RetrocausalQueueItem::make_replacement_item(UnmodifiedItem{}, {});
   EXPECT_TRUE(replacement.next_read_needs_base_item())
       << "with no entries of its own, a read reaches concurrent entries";
 
@@ -835,8 +837,9 @@ TEST_F(ItemViewTest, ReplacementItemSkipsSnapshotBlocks)
   ASSERT_TRUE(peeked.has_value() && peeked.value() != nullptr);
   check_eq(*peeked.value(), 1);
 
-  auto replacement = RetrocausalQueueItem::make_replacement_item(nullptr, {});
-  replacement.set_base_item(*snapshot);
+  auto replacement =
+      RetrocausalQueueItem::make_replacement_item(UnmodifiedItem(*snapshot),
+                                                  {});
 
   ExecutionModeData mode = ProposalModeData();
   auto res = replacement.get_next_item(mode, true)();

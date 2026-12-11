@@ -87,11 +87,71 @@ public:
   [[nodiscard]] constexpr static SyscallStatus<void> validate() { return {}; }
 };
 
+// Represent state of an ItemView that has not been modified during
+// the current transaction.
+// Should never be created outside of ItemView, but might be
+// read outside.
+class UnmodifiedItem {
+public:
+  UnmodifiedItem() : base_item_(std::nullopt) {}
+  explicit UnmodifiedItem(const SnapshotStorageItem &base_item)
+    : base_item_(&base_item)
+  {}
+
+  UnmodifiedItem(UnmodifiedItem &&other) noexcept = default;
+  UnmodifiedItem &operator=(UnmodifiedItem &&other) noexcept = default;
+  UnmodifiedItem(UnmodifiedItem const &other) = default;
+  UnmodifiedItem &operator=(UnmodifiedItem const &other) = default;
+
+  static std::optional<StorageDelta>
+  get_delta(std::span<QueueEntry const> observed_entries = {})
+  {
+    if (!observed_entries.empty()) {
+      StorageDelta delta(StorageDeltaType::kDeltaTypeRetrocausalQueue);
+      delta.retrocausal_queue().observed_concurrent_entries = {
+          observed_entries.begin(), observed_entries.end()};
+      return delta;
+    }
+    return std::nullopt;
+  }
+
+  std::optional<ItemViewType> get_item_type() const;
+
+  // Populates base_item_ from the snapshot cache.  Answers with no coroutine
+  // frame on a cache hit; only a miss allocates and suspends on the database.
+  // Takes the frame key the caller already built and hashed for its frame
+  // probe, so the cache probe reuses that hash rather than computing another.
+  [[nodiscard]] x23::MaybeAsync<SystemStatus<void>>
+  load(StorageSnapshotCache &snapshot_cache, FrameItemKey const &key) const;
+
+private:
+  // Miss path for load(): awaits the pending cache fill, then stores it.
+  x23::Async<SystemStatus<void>> load_slow(
+      x23::MaybeAsync<SystemStatus<const SnapshotStorageItem *>> pending) const;
+  // Shared tail of both load() paths.
+  [[nodiscard]] SystemStatus<void>
+  store_loaded(SystemStatus<const SnapshotStorageItem *> const &r) const;
+
+public:
+  bool is_loaded() const { return base_item_.has_value(); }
+
+  const SnapshotStorageItem &base_item() const
+  {
+    CHECK(base_item_.has_value());
+    // NOLINTBEGIN(bugprone-unchecked-optional-access)
+    CHECK_PTR(*base_item_);
+    return **base_item_;
+    // NOLINTEND(bugprone-unchecked-optional-access)
+  }
+
+private:
+  mutable std::optional<const SnapshotStorageItem *> base_item_;
+};
+
 // Represent state of an item that is a retrocausal queue.
 class RetrocausalQueueItem {
 public:
-  RetrocausalQueueItem(const SnapshotStorageItem &base_item)
-    : base_item_(&base_item)
+  RetrocausalQueueItem(const SnapshotStorageItem &base_item) : base_(base_item)
   {}
 
   RetrocausalQueueItem(RetrocausalQueueItem &&other) noexcept = default;
@@ -104,23 +164,22 @@ public:
   // and sets replace on its delta, so HogDb consumes the committed queue's
   // past-block entries; that needs no snapshot here. [consumed_entries] are
   // the concurrent entries consumed before the key was replaced, which a
-  // replacement must keep so they are not consumed twice. [base_item] may be
-  // null; attach it with set_base_item() before reading concurrent entries.
+  // replacement must keep so they are not consumed twice. [base] need not be
+  // loaded; load it before a read that next_read_needs_base_item().
   static RetrocausalQueueItem
-  make_replacement_item(const SnapshotStorageItem *base_item,
+  make_replacement_item(UnmodifiedItem base,
                         x23::Vec<QueueEntry> consumed_entries);
+
+  // The key's committed item, which a replacement loads only when needed.
+  UnmodifiedItem const &base() const { return base_; }
 
   // Whether the next read reaches concurrent entries without the snapshot
   // they come from. A replacement queue reads its own inserts before
   // concurrent entries, so it needs the snapshot only once those run out.
   bool next_read_needs_base_item() const
   {
-    return base_item_ == nullptr &&
+    return !base_.is_loaded() &&
            get_next_self_entry(self_consumed_index_) == nullptr;
-  }
-  void set_base_item(const SnapshotStorageItem &base_item)
-  {
-    base_item_ = &base_item;
   }
 
   StorageDelta
@@ -145,9 +204,7 @@ public:
   }
 
 private:
-  explicit RetrocausalQueueItem(const SnapshotStorageItem *base_item)
-    : base_item_(base_item)
-  {}
+  explicit RetrocausalQueueItem(UnmodifiedItem base) : base_(std::move(base)) {}
 
   x23::MaybeAsync<SystemStatus<const RetrocausalQueueBlock *>>
   get_next_block(uint64_t search_start_index) const;
@@ -190,8 +247,8 @@ private:
   // For (in future PR) tracking storage costs
   uint32_t past_block_consumed_count_ = 0;
 
-  // Null only for a replacement item that has not yet been read from.
-  const SnapshotStorageItem *base_item_;
+  // Always loaded, except for a replacement whose reads have not yet needed it.
+  UnmodifiedItem base_;
 };
 
 class ReplayCacheItem {
@@ -252,64 +309,6 @@ private:
     std::optional<Weight> required_weight_;
   };
   std::unique_ptr<InternalAuthData> internal_auth_data_;
-};
-
-// Represent state of an ItemView that has not been modified during
-// the current transaction.
-// Should never be created outside of ItemView, but might be
-// read outside.
-class UnmodifiedItem {
-public:
-  UnmodifiedItem() : base_item_(std::nullopt) {}
-
-  UnmodifiedItem(UnmodifiedItem &&other) noexcept = default;
-  UnmodifiedItem &operator=(UnmodifiedItem &&other) noexcept = default;
-  UnmodifiedItem(UnmodifiedItem const &other) = default;
-  UnmodifiedItem &operator=(UnmodifiedItem const &other) = default;
-
-  static std::optional<StorageDelta>
-  get_delta(std::span<QueueEntry const> observed_entries = {})
-  {
-    if (!observed_entries.empty()) {
-      StorageDelta delta(StorageDeltaType::kDeltaTypeRetrocausalQueue);
-      delta.retrocausal_queue().observed_concurrent_entries = {
-          observed_entries.begin(), observed_entries.end()};
-      return delta;
-    }
-    return std::nullopt;
-  }
-
-  std::optional<ItemViewType> get_item_type() const;
-
-  // Populates base_item_ from the snapshot cache.  Answers with no coroutine
-  // frame on a cache hit; only a miss allocates and suspends on the database.
-  // Takes the frame key the caller already built and hashed for its frame
-  // probe, so the cache probe reuses that hash rather than computing another.
-  [[nodiscard]] x23::MaybeAsync<SystemStatus<void>>
-  load(StorageSnapshotCache &snapshot_cache, FrameItemKey const &key) const;
-
-private:
-  // Miss path for load(): awaits the pending cache fill, then stores it.
-  x23::Async<SystemStatus<void>> load_slow(
-      x23::MaybeAsync<SystemStatus<const SnapshotStorageItem *>> pending) const;
-  // Shared tail of both load() paths.
-  [[nodiscard]] SystemStatus<void>
-  store_loaded(SystemStatus<const SnapshotStorageItem *> const &r) const;
-
-public:
-  bool is_loaded() const { return base_item_.has_value(); }
-
-  const SnapshotStorageItem &base_item() const
-  {
-    CHECK(base_item_.has_value());
-    // NOLINTBEGIN(bugprone-unchecked-optional-access)
-    CHECK_PTR(*base_item_);
-    return **base_item_;
-    // NOLINTEND(bugprone-unchecked-optional-access)
-  }
-
-private:
-  mutable std::optional<const SnapshotStorageItem *> base_item_;
 };
 
 // Maintain the modifications of one InvocationFrame to one address.
