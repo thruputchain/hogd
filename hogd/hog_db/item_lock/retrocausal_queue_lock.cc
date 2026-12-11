@@ -477,16 +477,10 @@ RetrocausalQueueLock::commit_change(bool /*did_finalize*/,
     ++entry_tracking_[entry].insert_count;
   }
 
-  // Per-TX demand: observations plus current-block consumes.  A destructive
-  // consume uses up one inserted entry, so the same insert cannot also cover
-  // an observation within the same TX.  Adding both into one map and taking
-  // the max across TXs lets has_unmatched_entries() reject doctored proposals
-  // where a single insert is reused for both a consume and a later peek.
-  //
-  // Keyed by tracking record, which unordered_map keeps at a stable address,
-  // so each entry is hashed once.  An ordered map keyed by entry value made
-  // the cost depend on how long a prefix entries share (#5013).  The fold
-  // walks the records in demand order rather than iterating the map.
+  // Per-TX demand is observations plus current-block consumes, since a consume
+  // uses up the insert that could otherwise cover an observation.  Keyed by
+  // tracking record (stable address) so each entry is hashed once; an
+  // entry-value map made cost depend on shared prefix length (#5013).
   std::vector<EntryTracking *> demanded;
   std::unordered_map<EntryTracking *, uint32_t> per_tx_demand;
   auto demand = [&](EntryTracking &t) {
