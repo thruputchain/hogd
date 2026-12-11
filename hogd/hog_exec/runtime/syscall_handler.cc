@@ -1460,8 +1460,7 @@ x23::Async<SystemStatus<std::unique_ptr<Runtime>>>
 SystemCallHandler::resolve_runtime(ContractAddress const &addr)
 {
   // Check the snapshot for a deployed contract; on a hit, the returned entry
-  // carries the back-pointer to its (eagerly translated) code. Both lookups,
-  // the deployment's and its code's, are allowed.
+  // carries the back-pointer to its (eagerly translated) code.
   note_deployment_load(addr);
   auto deployed_expect =
       co_await snapshot_cache_.try_get_deployed_contract(addr, /*max_rpcs=*/2);
@@ -1507,11 +1506,12 @@ SystemCallHandler::get_contract_hash(ContractAddress const *addr)
 
   // resolve_runtime()'s lookups. Inserting into the block-scoped deployment
   // cache can throw; treat that as Unrecoverable (#3363).
-  SystemStatus<const DeployedContractHash *> deployed_expect =
+  SystemStatus<const DeployedContract *> deployed_expect =
       SystemError{SystemErrorCode::Unrecoverable};
   try {
     deployed_expect =
-        co_await snapshot_cache_.try_get_deployed_contract_hash(lookup_addr);
+        co_await snapshot_cache_.try_get_deployed_contract(lookup_addr,
+                                                           /*max_rpcs=*/1);
   } catch (std::exception const &e) {
     report_dropped_log(e.what());
   } catch (...) {
@@ -1520,8 +1520,8 @@ SystemCallHandler::get_contract_hash(ContractAddress const *addr)
   if (!deployed_expect) {
     co_return deployed_expect.error();
   }
-  if (const DeployedContractHash *deployed = *deployed_expect) {
-    co_return deployed->hash;
+  if (const DeployedContract *deployed = *deployed_expect) {
+    co_return deployed->hash.hash;
   }
   if (auto local = invocation_frame_stack_.lookup_locally_deployed_contract(
           lookup_addr)) {
@@ -1694,7 +1694,8 @@ SystemCallHandler::deploy_contract(SHA256Hash const &nonce,
 
   note_deployment_load(deploy_addr);
   auto deploy_check_status =
-      co_await snapshot_cache_.try_get_deployed_contract_hash(deploy_addr);
+      co_await snapshot_cache_.try_get_deployed_contract(deploy_addr,
+                                                         /*max_rpcs=*/1);
   if (!deploy_check_status) {
     co_return deploy_check_status.error();
   }

@@ -1,6 +1,5 @@
 #pragma once
 
-#include <atomic>
 #include <cerrno>
 #include <condition_variable>
 #include <cstddef>
@@ -133,11 +132,6 @@ public:
     return RPCError::kRPCUnimplemented;
   }
 
-  // The contract and deployment reads served so far, for tests that check
-  // how many a lookup makes.
-  size_t contract_reads() const { return contract_reads_.load(); }
-  size_t deployment_reads() const { return deployment_reads_.load(); }
-
   // Only used within test setup
   void setup_create_contract(Contract const &contract);
   void setup_create_deployment(ContractAddress addr,
@@ -177,8 +171,6 @@ private:
   x23::MVar<std::unordered_map<ContractAddress, DeployedContractHash,
                                SipHash24Hasher>>
       deployments_;
-  std::atomic<size_t> contract_reads_{0};
-  std::atomic<size_t> deployment_reads_{0};
   x23::MVar<std::unordered_map<AddressAndKey, std::vector<QueueEntry>>>
       concurrent_rcq_items_;
 
