@@ -125,7 +125,8 @@ syscall_ChangePublicKeyRegistration_inner(
     return SyscallInnerResult{registration_status.error().code(), gas};
   }
 
-  return SyscallInnerResult{SyscallErrorCode::kSyscallErrorCodeNone, gas};
+  return SyscallInnerResult{SyscallErrorCode::kSyscallErrorCodeNone,
+                            WrappedGasAmount{gas.get() + *registration_status}};
 }
 
 SyscallInnerResult
@@ -144,7 +145,7 @@ syscall_WriteAddressRequiredWeight_inner(SystemCallHandler &syscall_handler,
                               WrappedGasAmount{0}};
   }
   return SyscallInnerResult{SyscallErrorCode::kSyscallErrorCodeNone,
-                            WrappedGasAmount{0}};
+                            WrappedGasAmount{*weight_status}};
 }
 
 SyscallInnerResult

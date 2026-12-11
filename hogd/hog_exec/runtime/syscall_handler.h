@@ -468,11 +468,12 @@ public:
                               int128_t transfer_amount);
 
   // == Authentication syscalls ==
-  [[nodiscard]] SystemStatus<SyscallStatus<void>>
+  // Both return the write's gas beyond the crossing; see modify_auth_data().
+  [[nodiscard]] SystemStatus<SyscallStatus<GasAmount>>
   change_public_key_registration(uint32_t key_index,
                                  PublicKeyConfigOpt new_key);
 
-  [[nodiscard]] SystemStatus<SyscallStatus<void>>
+  [[nodiscard]] SystemStatus<SyscallStatus<GasAmount>>
   set_address_required_weight(Weight required_weight);
 
   // Auth token syscalls

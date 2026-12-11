@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstring>
 #include <exception>
+#include <expected>
 #include <limits>
 #include <map>
 #include <memory>
@@ -2403,7 +2404,11 @@ auth_data_addrkey(ContractAddress const &address)
 // creating the item from scratch on first touch. Synchronous: the item view
 // is tx-local state, so no snapshot read is needed. The mutation runs exactly
 // once per call.
-SystemStatus<SyscallStatus<void>>
+//
+// Returns the write's gas: the access, plus kDBRPCCost on the write that
+// creates the item, since the commit reads that row back. A rolled-back frame
+// drops the item, so a retry pays again.
+SystemStatus<SyscallStatus<GasAmount>>
 modify_auth_data(InvocationFrameStack &invocation_frame_stack,
                  ContractAddress const &address, auto mutate)
 {
@@ -2413,7 +2418,7 @@ modify_auth_data(InvocationFrameStack &invocation_frame_stack,
 
   if (auto *address_auth_data_item = item_view->get<AddressAuthDataItem>()) {
     mutate(*address_auth_data_item);
-    return SystemStatus<SyscallStatus<void>>{};
+    return SyscallStatus<GasAmount>{kStorageAccessCost};
   }
 
   if (item_view->get<DeletedItem>()) [[unlikely]] {
@@ -2424,11 +2429,14 @@ modify_auth_data(InvocationFrameStack &invocation_frame_stack,
   assert(item_view->get<UnmodifiedItem>());
   AddressAuthDataItem new_item;
   mutate(new_item);
-  return item_view->set(new_item);
+  if (auto status = item_view->set(new_item); !status) {
+    return SyscallStatus<GasAmount>{std::unexpected{status.error()}};
+  }
+  return SyscallStatus<GasAmount>{kStorageAccessCost + kDBRPCCost};
 }
 } // namespace
 
-SystemStatus<SyscallStatus<void>>
+SystemStatus<SyscallStatus<GasAmount>>
 SystemCallHandler::change_public_key_registration(uint32_t key_index,
                                                   PublicKeyConfigOpt new_key)
 {
@@ -2444,7 +2452,7 @@ SystemCallHandler::change_public_key_registration(uint32_t key_index,
                           });
 }
 
-SystemStatus<SyscallStatus<void>>
+SystemStatus<SyscallStatus<GasAmount>>
 SystemCallHandler::set_address_required_weight(Weight required_weight)
 {
   return modify_auth_data(invocation_frame_stack_, get_current_address(),

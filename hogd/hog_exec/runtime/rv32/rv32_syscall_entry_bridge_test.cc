@@ -406,14 +406,48 @@ TEST_F(Rv32SyscallEntryBridgeTest, ChangePublicKeyRegistrationChargesMlDsa65)
 
   EXPECT_EQ(charge(CryptographicScheme::MlDsa65, sizeof(MlDsa65PublicKey), 0,
                    kOk),
-            kSyscallBaseCost + kChangePublicKeyRegistrationMlDsa65Cost);
+            kSyscallBaseCost + kChangePublicKeyRegistrationMlDsa65Cost +
+                kStorageAccessCost + kDBRPCCost);
   EXPECT_EQ(charge(CryptographicScheme::MlDsa65, sizeof(MlDsa65PublicKey),
                    kMaxSigners,
                    SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput),
             kSyscallBaseCost + kChangePublicKeyRegistrationMlDsa65Cost);
   EXPECT_EQ(charge(CryptographicScheme::Ed25519, sizeof(Ed25519PublicKey), 0,
                    kOk),
-            kSyscallBaseCost);
+            kSyscallBaseCost + kStorageAccessCost + kDBRPCCost);
+}
+
+// The write that creates the auth row also pays the commit's read (#4966).
+TEST_F(Rv32SyscallEntryBridgeTest, WriteAddressRequiredWeightChargesCommitRead)
+{
+  constexpr uint32_t kRequiredWeight = 2;
+  const std::array<uint32_t, 2> words = {
+      static_cast<uint32_t>(SyscallNo::kWriteAddressRequiredWeight),
+      kRequiredWeight};
+  std::vector<uint8_t> memory(64, 0);
+  auto handler = make_handler();
+  auto write = [&] {
+    const auto result =
+        call_bridge(memory, handler, kPlentyOfGas, make_ecall_args(words));
+    EXPECT_EQ(result.continue_value(),
+              static_cast<uint32_t>(SyscallErrorCode::kSyscallErrorCodeNone));
+    return result.gas_consumed;
+  };
+  constexpr GasAmount kFirstWrite =
+      kSyscallBaseCost + kStorageAccessCost + kDBRPCCost;
+  constexpr GasAmount kRepeatWrite = kSyscallBaseCost + kStorageAccessCost;
+
+  auto root_trace = start_frame(handler);
+  auto failed_child_trace = start_frame(handler);
+  EXPECT_EQ(write(), kFirstWrite);
+  finish_frame(handler, std::move(failed_child_trace),
+               std::unexpected{InvokeError{InvokeErrorCode::Deterministic}});
+  auto child_trace = start_frame(handler);
+  EXPECT_EQ(write(), kFirstWrite);
+  EXPECT_EQ(write(), kRepeatWrite);
+  finish_frame(handler, std::move(child_trace));
+  EXPECT_EQ(write(), kRepeatWrite);
+  finish_frame(handler, std::move(root_trace));
 }
 
 // The two MulDivRem calls, on one example at each width, W bits in `width`
