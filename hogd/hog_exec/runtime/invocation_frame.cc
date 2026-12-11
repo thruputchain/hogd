@@ -23,6 +23,7 @@
 #include "hogd/hog_exec/components/auth_subtoken.h"
 #include "hogd/hog_exec/components/execution_mode.h"
 #include "hogd/hog_exec/components/validated_auth_tokens.h"
+#include "hogd/hog_exec/runtime/gas_cost_table.h"
 #include "hogd/hog_exec/runtime/item/database_proxy.h"
 #include "hogd/hog_exec/runtime/item/frame_item_key.h"
 #include "hogd/hog_exec/runtime/item/item_view.h"
@@ -163,6 +164,16 @@ make_deployed_contract_delta(DeployedContractHash const &hash)
 }
 
 } // namespace
+
+GasAmount
+InvocationFrame::push_gas() const
+{
+  uint64_t bytes = 0;
+  for (auto const &item_view : modified_items_ | std::views::values) {
+    bytes += item_view.delta_payload_bytes();
+  }
+  return kBytestringWriteBlockCost * GasCost::bytestring_blocks(bytes);
+}
 
 x23::Async<SystemStatus<bool>>
 InvocationFrame::try_acquire_frame_locks(
@@ -307,7 +318,8 @@ InvocationFrameStack::start_frame(ContractAddress const &address,
 x23::Async<SystemStatus<std::pair<InvokeResult, bool>>>
 InvocationFrameStack::finish_frame(InvokeStatus<void> result,
                                    ExecutionModeData &execution_mode_data,
-                                   DbConflictResult *try_invoke_conflict_out)
+                                   DbConflictResult *try_invoke_conflict_out,
+                                   GasAmount gas_remaining)
 {
   InvokeResult frame_result = {
       .result_ = result,
@@ -329,8 +341,17 @@ InvocationFrameStack::finish_frame(InvokeStatus<void> result,
     // result.
     if (frame_result.is_frame_success() && !manually_reverted) {
       bool acq_success = false;
+      // Charged in every mode, whatever the lock outcome (#4998).
+      const GasAmount push_gas = frame_stack_.back().push_gas();
+      const bool push_unaffordable = push_gas > gas_remaining;
 
-      if (std::holds_alternative<ProposalModeData>(execution_mode_data)) {
+      if (push_unaffordable) {
+        // Deterministic failure across every mode. No nondeterministic bit is
+        // logged or consumed here, so the bit stream represents only
+        // lock-acquisition outcomes.
+        acq_success = false;
+      }
+      else if (std::holds_alternative<ProposalModeData>(execution_mode_data)) {
         static const std::map<AddressAndKey, std::vector<QueueEntry>> no_obs;
         auto acq_res = co_await frame_stack_.back().try_acquire_frame_locks(
             db_proxy_, no_obs, /*root_commit=*/false);
@@ -390,6 +411,17 @@ InvocationFrameStack::finish_frame(InvokeStatus<void> result,
             .result_ = InvokeError{InvokeErrorCode::Deterministic},
             .gas_consumed_ = 0,
         };
+      }
+      // A child that cannot afford its push runs out of gas, spending the rest
+      // of its limit, and pushes nothing.
+      if (push_unaffordable) {
+        frame_result = InvokeResult{
+            .result_ = InvokeError{InvokeErrorCode::OutOfGas},
+            .gas_consumed_ = gas_remaining,
+        };
+      }
+      else {
+        frame_result.gas_consumed_ = push_gas;
       }
     }
     // otherwise nothing to do here with try_invoke
