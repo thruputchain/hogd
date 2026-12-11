@@ -193,9 +193,9 @@ syscall_Invoke_inner(SystemCallHandler &syscall_handler,
                                  WrappedGasAmount{gas_amount}};
   }
 
-  // A SyscallError means the invoke was rejected before a child frame ran: a
-  // complete no-op. Leave the caller's output struct untouched (mirroring every
-  // other syscall) and report the error code.
+  // A SyscallError means the invoke was rejected before a child frame ran.
+  // Leave the caller's output struct untouched (mirroring every other syscall)
+  // and report the error code; gas_amount is what looking the address up cost.
   SyscallStatus<InvocationFrameStatusCode> const &frame = *invoke_res;
   if (!frame.has_value()) {
     co_return SyscallInnerResult{frame.error().code(),

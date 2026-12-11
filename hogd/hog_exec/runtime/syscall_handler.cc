@@ -29,6 +29,7 @@
 #include "hogd/base/network_config_params.h"
 #include "hogd/base/types.h"
 #include "hogd/base/xdr_util.h"
+#include "hogd/container/flat_key_set.h"
 #include "hogd/crypto/crypto.h"
 #include "hogd/hog_event/utilities.h"
 #include "hogd/hog_exec/common/status.h"
@@ -895,29 +896,30 @@ SystemCallHandler::invoke(ContractAddress const &address,
   //
   // Seeded with the result the handlers used to return: co_await is illegal in
   // a catch handler, so the arms below only log and leave this value in place.
-  SystemStatus<std::unique_ptr<Runtime>> runtime =
+  SystemStatus<ResolvedRuntime> resolved =
       SystemError{SystemErrorCode::Unrecoverable};
   try {
-    runtime = co_await resolve_runtime(address);
+    resolved = co_await resolve_runtime(address, gas_limit);
   } catch (std::exception const &e) {
     report_dropped_log(e.what());
   } catch (...) {
     report_dropped_log("unknown exception");
   }
-  if (!runtime) {
+  if (!resolved) {
     // invoke() is reached from the noexcept syscall_Invoke_inner() body. A
     // logger allocation/sink failure (typically std::bad_alloc out of memory)
     // must not throw across the noexcept boundary and terminate the caller;
     // fail the invocation as unrecoverable instead (issue #2714).
     if (!guarded_log("runtime-resolution failure diagnostic", [&] {
           trace("SystemError: resolving runtime for address: {}, error {}",
-                x23::show(address), runtime.error());
+                x23::show(address), resolved.error());
         })) {
       co_return invoke_result_t{SystemError{SystemErrorCode::Unrecoverable}, 0};
     }
-    co_return invoke_result_t{runtime.error(), 0};
+    co_return invoke_result_t{resolved.error(), 0};
   }
-  if (!runtime.value()) {
+  auto const &[runtime, load_gas, out_of_gas] = *resolved;
+  if (!runtime && !out_of_gas) {
     if (!guarded_log("runtime-instantiation failure diagnostic", [&] {
           trace("Failed to instantiate runtime for address: {}",
                 x23::show(address));
@@ -926,12 +928,14 @@ SystemCallHandler::invoke(ContractAddress const &address,
     }
     co_return invoke_result_t{
         SyscallError{SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput},
-        0};
+        load_gas};
   }
 
+  // The frame runs on what its loads left of gas_limit.
+  const GasAmount frame_gas = gas_limit - load_gas;
   Invocation invocation = {.invoked_address = address,
                            .entrypoint = entrypoint_from_method_id(method),
-                           .gas_limit = gas_limit,
+                           .gas_limit = frame_gas,
                            .calldata = std::move(calldata)};
 
   // Move (never copy) the Invocation into start_frame: copying its Calldata
@@ -951,8 +955,12 @@ SystemCallHandler::invoke(ContractAddress const &address,
   }
   auto stashed_parent_trace = std::move(start_status.value());
 
+  // A child that could not pay for loading its contract has none to run.
   InvokeResult cumulative_result =
-      co_await runtime.value()->invoke(method, gas_limit);
+      out_of_gas
+          ? InvokeResult{.result_ = InvokeError{InvokeErrorCode::OutOfGas},
+                         .gas_consumed_ = 0}
+          : co_await runtime->invoke(method, frame_gas);
 
   auto finish_status = co_await finish_frame(cumulative_result.result_,
                                              std::move(stashed_parent_trace));
@@ -968,7 +976,8 @@ SystemCallHandler::invoke(ContractAddress const &address,
   // A child frame ran. Map its result to a frame status (the success value) or
   // propagate a SystemError. There is no SyscallError here: a frame that ran
   // never produces the "rejected before running" channel.
-  auto [frame_status, gas_consumed] = cumulative_result.to_frame_status();
+  auto [frame_status, frame_gas_consumed] = cumulative_result.to_frame_status();
+  const GasAmount gas_consumed = load_gas + frame_gas_consumed;
   if (!frame_status.has_value()) {
     co_return invoke_result_t{frame_status.error(), gas_consumed};
   }
@@ -1456,20 +1465,55 @@ SystemCallHandler::resolve_contract(SHA256Hash const &hash) const
   co_return entry.value() != nullptr ? &entry.value()->contract : nullptr;
 }
 
-x23::Async<SystemStatus<std::unique_ptr<Runtime>>>
-SystemCallHandler::resolve_runtime(ContractAddress const &addr)
+namespace {
+// How many contract loads [gas_available] pays for: each costs kDBRPCCost and
+// must leave something of it.
+size_t
+loads_paid_for(GasAmount gas_available)
 {
-  // Check the snapshot for a deployed contract; on a hit, the returned entry
-  // carries the back-pointer to its (eagerly translated) code. The lookup
-  // records the deployment and code it loads; two new loads cover both.
+  return gas_available == 0 ? 0 : (gas_available - 1) / kDBRPCCost;
+}
+
+// See SystemCallHandler::pay_for_code_load().
+std::optional<GasAmount>
+pay_for_first_load(FlatKeySet<ContractLoadKey> &loaded,
+                   ContractLoadKey const &key, GasAmount gas_available)
+{
+  if (loaded.contains(key)) {
+    return 0;
+  }
+  if (loads_paid_for(gas_available) == 0) {
+    return std::nullopt;
+  }
+  loaded.insert(key);
+  return kDBRPCCost;
+}
+} // namespace
+
+x23::Async<SystemStatus<SystemCallHandler::ResolvedRuntime>>
+SystemCallHandler::resolve_runtime(ContractAddress const &addr,
+                                   GasAmount gas_limit)
+{
+  // Check the snapshot for a deployed contract and the code it names, each
+  // looked up once [gas_limit] pays for its load. On a hit, the returned entry
+  // carries the back-pointer to its (eagerly translated) code.
   auto lookup = co_await snapshot_cache_.try_get_deployed_contract(
-      addr, ContractLoads{.loaded = loaded_contracts_, .new_loads = 2});
+      addr, ContractLoads{.loaded = loaded_contracts_,
+                          .new_loads = loads_paid_for(gas_limit)});
   if (!lookup) {
     co_return lookup.error();
   }
-  CHECK(!lookup->out_of_loads);
+  if (lookup->out_of_loads) {
+    co_return ResolvedRuntime{.load_gas = gas_limit, .out_of_gas = true};
+  }
+  const GasAmount lookup_gas = lookup->db_rpcs * kDBRPCCost;
   if (const DeployedContract *deployed = lookup->deployed) {
-    co_return co_await runtime_context_.make_new_runtime(*deployed, this);
+    auto runtime = co_await runtime_context_.make_new_runtime(*deployed, this);
+    if (!runtime) {
+      co_return runtime.error();
+    }
+    co_return ResolvedRuntime{.runtime = std::move(*runtime),
+                              .load_gas = lookup_gas};
   }
 
   // Not in the snapshot; check the transaction's local context.
@@ -1487,23 +1531,43 @@ SystemCallHandler::resolve_runtime(ContractAddress const &addr)
   }
 
   if (!local_hash) {
-    co_return nullptr;
+    co_return ResolvedRuntime{.load_gas = lookup_gas};
   }
-  note_code_load(local_hash->hash);
+  auto const code_gas =
+      pay_for_code_load(local_hash->hash, gas_limit - lookup_gas);
+  if (!code_gas) {
+    co_return ResolvedRuntime{.load_gas = gas_limit, .out_of_gas = true};
+  }
   // Tx-local deployment or root default-wallet fallback: no cache entry
   // (entry stays null; the engine falls back to resolve_contract).
-  co_return co_await runtime_context_.make_new_runtime(
-      DeployedContract{*local_hash}, this);
+  auto runtime =
+      co_await runtime_context_.make_new_runtime(DeployedContract{*local_hash},
+                                                 this);
+  if (!runtime) {
+    co_return runtime.error();
+  }
+  co_return ResolvedRuntime{.runtime = std::move(*runtime),
+                            .load_gas = lookup_gas + *code_gas};
 }
 
-x23::Async<SystemStatus<SyscallStatus<SHA256Hash>>>
-SystemCallHandler::get_contract_hash(ContractAddress const *addr)
+x23::Async<SystemStatus<StorageRead<SHA256Hash>>>
+SystemCallHandler::get_contract_hash(ContractAddress const *addr,
+                                     GasAmount gas_available)
 {
+  using Read = StorageRead<SHA256Hash>;
+  constexpr SyscallError kNotDeployed{
+      SyscallErrorCode::kSyscallErrorCodeStorageKeyNotExist};
+
   assert(!invocation_frame_stack_.empty());
   const ContractAddress lookup_addr = addr ? *addr : get_current_address();
-  note_deployment_load(lookup_addr);
 
-  // resolve_runtime()'s lookups. Inserting into the block-scoped deployment
+  auto const load_gas = pay_for_deployment_load(lookup_addr, gas_available);
+  if (!load_gas) {
+    // Never seen: the frame is out of gas.
+    co_return Read{kNotDeployed, gas_available};
+  }
+
+  // resolve_runtime()'s lookup. Inserting into the block-scoped deployment
   // cache can throw; treat that as Unrecoverable (#3363).
   SystemStatus<const DeployedContractHash *> deployed_expect =
       SystemError{SystemErrorCode::Unrecoverable};
@@ -1519,15 +1583,15 @@ SystemCallHandler::get_contract_hash(ContractAddress const *addr)
     co_return deployed_expect.error();
   }
   if (const DeployedContractHash *deployed = *deployed_expect) {
-    co_return deployed->hash;
+    co_return Read{deployed->hash, *load_gas};
   }
   if (auto local = invocation_frame_stack_.lookup_locally_deployed_contract(
           lookup_addr)) {
-    co_return local->hash;
+    co_return Read{local->hash, *load_gas};
   }
 
   // No Metadata key, so an invoke() of the address would fail too.
-  co_return SyscallError{SyscallErrorCode::kSyscallErrorCodeStorageKeyNotExist};
+  co_return Read{kNotDeployed, *load_gas};
 }
 
 Calldata const &
@@ -1656,25 +1720,34 @@ is_banned_redeploy_native_contract(
 }
 } // namespace
 
-x23::Async<SystemStatus<SyscallStatus<ContractAddress>>>
+x23::Async<SystemStatus<StorageRead<ContractAddress>>>
 SystemCallHandler::deploy_contract(SHA256Hash const &nonce,
-                                   SHA256Hash const &contract_hash)
+                                   SHA256Hash const &contract_hash,
+                                   GasAmount gas_available)
 {
+  using Read = StorageRead<ContractAddress>;
+  // Also what a load the frame cannot pay for reports, which it never sees:
+  // it is out of gas.
+  constexpr SyscallError kInvalid{
+      SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput};
+  constexpr SyscallError kAlreadyDeployed{
+      SyscallErrorCode::kSyscallErrorCodeContractAlreadyDeployed};
+
   assert(!invocation_frame_stack_.empty());
   CHECK(!is_read_only());
 
-  // check that contract_hash actually exists
-  // This causes a load of the contract to the cache,
-  // but this is in most cases no-cost, as a deployed contract will _probably_
-  // be immediately invoked with e.g. a constructor
-  note_code_load(contract_hash);
+  // Check that contract_hash actually exists. This loads the code, so the
+  // constructor Invoke that usually follows finds it paid for.
+  auto const code_gas = pay_for_code_load(contract_hash, gas_available);
+  if (!code_gas) {
+    co_return Read{kInvalid, gas_available};
+  }
   auto contract_res = co_await resolve_contract(contract_hash);
   if (!contract_res.has_value()) {
     co_return contract_res.error();
   }
   if (contract_res.value() == nullptr) {
-    co_return SyscallError{
-        SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput};
+    co_return Read{kInvalid, *code_gas};
   }
   assert(contract_res.value() != nullptr);
   auto const &contract = *contract_res.value();
@@ -1683,29 +1756,31 @@ SystemCallHandler::deploy_contract(SHA256Hash const &nonce,
   // genesis and should not be redeployed by user transactions
   if (contract.contract_type() == ContractType::kNative &&
       is_banned_redeploy_native_contract(contract.native_contract_id())) {
-    co_return SyscallError{
-        SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput};
+    co_return Read{kInvalid, *code_gas};
   }
 
   auto deploy_addr =
       static_get_deploy_address(get_current_address(), nonce, contract_hash);
 
-  note_deployment_load(deploy_addr);
+  auto const deployment_gas =
+      pay_for_deployment_load(deploy_addr, gas_available - *code_gas);
+  if (!deployment_gas) {
+    co_return Read{kInvalid, gas_available};
+  }
+  const GasAmount load_gas = *code_gas + *deployment_gas;
   auto deploy_check_status =
       co_await snapshot_cache_.try_get_deployed_contract_hash(deploy_addr);
   if (!deploy_check_status) {
     co_return deploy_check_status.error();
   }
   if (*deploy_check_status != nullptr) {
-    co_return SyscallError{
-        SyscallErrorCode::kSyscallErrorCodeContractAlreadyDeployed};
+    co_return Read{kAlreadyDeployed, load_gas};
   }
 
   if (invocation_frame_stack_.lookup_locally_deployed_contract(deploy_addr)
           .has_value()) {
     // contract has already been deployed in this transaction
-    co_return SyscallError{
-        SyscallErrorCode::kSyscallErrorCodeContractAlreadyDeployed};
+    co_return Read{kAlreadyDeployed, load_gas};
   }
 
   auto contract_size = static_cast<uint32_t>(contract_blob_size(contract));
@@ -1717,7 +1792,7 @@ SystemCallHandler::deploy_contract(SHA256Hash const &nonce,
                            .contract_size = contract_size,
                            .contract_type = contract.contract_type()});
 
-  co_return deploy_addr;
+  co_return Read{deploy_addr, load_gas};
 }
 
 x23::Async<SystemStatus<StorageRead<std::span<const uint8_t>>>>
@@ -1797,16 +1872,20 @@ SystemCallHandler::note_item_load(FrameItemKey const &key)
   return loaded_keys_.insert(key) ? kDBRPCCost : 0;
 }
 
-void
-SystemCallHandler::note_deployment_load(ContractAddress const &addr)
+std::optional<GasAmount>
+SystemCallHandler::pay_for_deployment_load(ContractAddress const &addr,
+                                           GasAmount gas_available)
 {
-  loaded_contracts_.insert(ContractLoadKey::deployment(addr));
+  return pay_for_first_load(loaded_contracts_,
+                            ContractLoadKey::deployment(addr), gas_available);
 }
 
-void
-SystemCallHandler::note_code_load(SHA256Hash const &hash)
+std::optional<GasAmount>
+SystemCallHandler::pay_for_code_load(SHA256Hash const &hash,
+                                     GasAmount gas_available)
 {
-  loaded_contracts_.insert(ContractLoadKey::code(hash));
+  return pay_for_first_load(loaded_contracts_, ContractLoadKey::code(hash),
+                            gas_available);
 }
 
 x23::Async<

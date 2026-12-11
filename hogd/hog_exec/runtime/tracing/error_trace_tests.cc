@@ -81,7 +81,7 @@ class ErrorTraceTest : public ::testing::Test,
 protected:
   Rv32Context runtime_context_;
 
-  constexpr static GasAmount kGasLimit = 100'000;
+  constexpr static GasAmount kGasLimit = kContractLoadGas + 100'000;
 
   ContractAddress deploy_misc_contract()
   {

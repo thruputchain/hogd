@@ -201,13 +201,12 @@ protected:
   SignedTransaction make_tx()
   {
     return SignedTransaction{
-        .tx = Transaction{.invocation =
-                              Invocation{.invoked_address = kAddr,
-                                         .entrypoint =
-                                             entrypoint_from_method_id(0),
-                                         .gas_limit = kGasLimit,
-                                         .calldata = {}},
-                          .uniquifier = make_new_uniquifier()}};
+        .tx = Transaction{
+            .invocation = Invocation{.invoked_address = kAddr,
+                                     .entrypoint = entrypoint_from_method_id(0),
+                                     .gas_limit = kContractLoadGas + kGasLimit,
+                                     .calldata = {}},
+            .uniquifier = make_new_uniquifier()}};
   }
 };
 
@@ -1387,7 +1386,9 @@ TEST_F(SyscallOutputTraceTest, DeployAddressTracesAreExact)
     body.deploy_contract().inputs.contract_hash = blob_hash;
     body.deploy_contract().outputs =
         SyscallDeployContractOutputs{.deployed_address = expected_addr};
-    expected.push_back(step_entry(gas, 0, std::move(body), ok_status()));
+    // Loads the attached code and the deployment at the address.
+    expected.push_back(
+        step_entry(gas, 2 * kDBRPCCost, std::move(body), ok_status()));
   }
 
   ASSERT_NE(handler.get_trace(), nullptr);
@@ -1435,7 +1436,7 @@ TEST_F(SyscallOutputTraceTest, GetContractHashTracesAreExact)
     SyscallTraceBody body(SyscallNo::kGetContractHash);
     body.get_contract_hash().inputs.address = kEmptyAddr;
     expected.push_back(step_entry(
-        gas, 0, std::move(body),
+        gas, kDBRPCCost, std::move(body),
         error_status(SyscallErrorCode::kSyscallErrorCodeStorageKeyNotExist)));
   }
   {

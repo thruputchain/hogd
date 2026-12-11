@@ -125,6 +125,8 @@ make_caller_contract()
 class ContractResultPresetHandlingTest : public ::testing::Test,
                                          public NativeContractTestFramework {
 protected:
+  constexpr static GasAmount kGasLimit = (2 * kContractLoadGas) + 10'000;
+
   void SetUp() override { initialize(); }
 
   static std::unique_ptr<RuntimeContext> make_context()
@@ -174,7 +176,7 @@ TEST_F(ContractResultPresetHandlingTest, TestGetOkVoid)
           .tx =
               Transaction{.invocation =
                               caller_contract_client_.template make_invocation<
-                                  u8"call_return_ok_void">(10'000),
+                                  u8"call_return_ok_void">(kGasLimit),
                           .uniquifier = make_new_uniquifier()}},
       *context_);
 
@@ -193,7 +195,7 @@ TEST_F(ContractResultPresetHandlingTest, TestGetOkInt)
           .tx =
               Transaction{.invocation =
                               caller_contract_client_.template make_invocation<
-                                  u8"call_return_ok_int">(10'000),
+                                  u8"call_return_ok_int">(kGasLimit),
                           .uniquifier = make_new_uniquifier()}},
       *context_);
 

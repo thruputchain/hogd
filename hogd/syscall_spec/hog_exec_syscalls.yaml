@@ -63,7 +63,9 @@ syscalls:
   RetrocausalQueuePeekLen:
     async: true
   DeployContract:
+    needs_gas: true
     async: true
   # Reads an address's deployment, which may not be loaded yet.
   GetContractHash:
+    needs_gas: true
     async: true

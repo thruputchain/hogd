@@ -183,14 +183,15 @@ make_rv32_contract_xdr()
 }
 
 Transaction
-make_root_transaction(GasAmount gas_limit)
+make_root_transaction(GasAmount frame_gas)
 {
   return Transaction{
       .invocation =
           Invocation{
               .invoked_address = kRv32ContractAddress,
               .entrypoint = entrypoint_from_method_id(0),
-              .gas_limit = gas_limit,
+              .gas_limit =
+                  NativeContractTestFramework::kContractLoadGas + frame_gas,
               .calldata = Calldata{},
           },
       .uniquifier =

@@ -11,6 +11,7 @@
 #include "exec_sched.hh"
 #include "genesis.hh"
 #include "hogd/base/coropoll.h"
+#include "hogd/base/network_config_params.h"
 #include "hogd/base/rpc_client.h"
 #include "hogd/base/rpc_server.h"
 #include "hogd/base/types.h"
@@ -197,10 +198,13 @@ TEST_F(RpcOpenProposalBlockTest, TestOpenProposalBlockMultipleCalls)
           .executorsched_propose_transaction(
               test_block_id,
               SignedTransaction{
-                  .tx = Transaction{.uniquifier = {.block_expiry_height =
-                                                       std::numeric_limits<
-                                                           BlockHeight>::max(),
-                                                   .nonce = 1}}})
+                  .tx =
+                      Transaction{.invocation =
+                                      Invocation{.gas_limit = kDefaultMaxTxGas},
+                                  .uniquifier = {.block_expiry_height =
+                                                     std::numeric_limits<
+                                                         BlockHeight>::max(),
+                                                 .nonce = 1}}})
           .result(),
       ExecResult::ExecResultTxDeterministicError);
 

@@ -137,12 +137,13 @@ TEST_F(CrossCallTests, LowOverallGasPropagates)
             .tx = Transaction{.invocation =
                                   fibonacci_caller_client_
                                       .make_invocation<u8"call_fibonacci">(
-                                          1000, uint32_t{20}, UINT64_MAX),
+                                          kContractLoadGas + 1000, uint32_t{20},
+                                          UINT64_MAX),
                               .uniquifier = make_new_uniquifier()}},
         *runtime_context_);
     auto res = handler.root_invoke()();
     ASSERT_FALSE(res.is_root_success());
-    ASSERT_EQ(res.gas_consumed_, 1000);
+    ASSERT_EQ(res.gas_consumed_, kContractLoadGas + 1000);
   }
 }
 

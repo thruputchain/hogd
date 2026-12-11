@@ -50,6 +50,9 @@ class TracingTest : public ::testing::Test, public NativeContractTestFramework {
 protected:
   std::unique_ptr<RuntimeContext> runtime_context_;
 
+  constexpr static GasAmount kFrameGas = 10'000;
+  constexpr static GasAmount kGasLimit = kContractLoadGas + kFrameGas;
+
   void SetUp() override { runtime_context_ = make_hog_exec_context(); }
 };
 
@@ -69,7 +72,7 @@ TEST_F(TracingTest, Sha256Repeated)
 
   auto handler = make_new_system_call_handler(
       Transaction{.invocation =
-                      client.make_invocation<u8"sha256_repeated">(10000, n,
+                      client.make_invocation<u8"sha256_repeated">(kGasLimit, n,
                                                                   data),
                   .uniquifier = make_new_uniquifier()},
       *runtime_context_);
@@ -81,12 +84,12 @@ TEST_F(TracingTest, Sha256Repeated)
 
   auto const *trace = handler.get_trace();
 
-  ASSERT_EQ(trace->invocation.gas_limit, 10000);
+  ASSERT_EQ(trace->invocation.gas_limit, kFrameGas);
   // +3: get_calldata_len, get_calldata, and return. The SDK reads the calldata
   // length before fetching the calldata itself, so the prologue is two
   // syscalls (kGetCalldataLen then kGetCalldata).
   ASSERT_EQ(trace->system_calls.size(), n + 3);
-  uint64_t gas_remaining = 10000;
+  uint64_t gas_remaining = kFrameGas;
 
   ASSERT_EQ(trace->system_calls[0].body.syscall_number(),
             SyscallNo::kGetCalldataLen);
@@ -207,7 +210,8 @@ TEST_F(TracingTest, FibonacciNestedInvocation)
   // This contract delegates its full remaining budget, after the parent
   // reserves the invoke crossing charge.
   ASSERT_EQ(child_trace.invocation.gas_limit,
-            invoke_syscall->gas_remaining_at_start - kSyscallBaseCost);
+            invoke_syscall->gas_remaining_at_start - kSyscallBaseCost -
+                kContractLoadGas);
 }
 
 TEST_F(TracingTest, NoSyscallTest)
@@ -222,7 +226,7 @@ TEST_F(TracingTest, NoSyscallTest)
 
   auto handler = make_new_system_call_handler(
       Transaction{.invocation =
-                      client.make_invocation<u8"run_test">(10000,
+                      client.make_invocation<u8"run_test">(kGasLimit,
                                                            uint64_t{12345}),
                   .uniquifier = make_new_uniquifier()},
       *runtime_context_);
@@ -234,7 +238,7 @@ TEST_F(TracingTest, NoSyscallTest)
 
   auto const *trace = handler.get_trace();
 
-  ASSERT_EQ(trace->invocation.gas_limit, 10000);
+  ASSERT_EQ(trace->invocation.gas_limit, kFrameGas);
   ASSERT_EQ(trace->system_calls.size(),
             3); // +2 for get_calldata and return
 
@@ -261,7 +265,7 @@ TEST_F(TracingTest, NoSyscallStatsDoNotCorruptCounters)
 
   auto handler = make_new_system_call_handler(
       Transaction{.invocation = client.make_invocation<u8"run_test">(
-                      10000, static_cast<uint64_t>(kSyscallCount)),
+                      kGasLimit, static_cast<uint64_t>(kSyscallCount)),
                   .uniquifier = make_new_uniquifier()},
       *runtime_context_);
   handler.enable_transaction_stats();

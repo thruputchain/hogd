@@ -330,12 +330,17 @@ public:
   // Should be called from within a syscall, after validate_new_invocation()
   // has admitted the call; invoke() does not repeat those checks.
   //
+  // The child pays out of [gas_limit] for loading its contract, and runs with
+  // what is left. One that cannot pay faults out of gas without running. See
+  // pay_for_code_load().
+  //
   // The result layers the two failure channels:
   //  - outer SystemError: a block-ending error (Unrecoverable / Abandon /
   //    ValidationFailure).
   //  - inner SyscallError: the invoke was rejected before any child frame ran
   //    (kSyscallErrorCodeInvalidSyscallInput / kSyscallErrorCodeReentrance).
-  //    This is a complete no-op.
+  //    Nothing changes but the loads paid for: an address with nothing
+  //    deployed has paid for the lookup that found so.
   //  - value (InvocationFrameStatusCode): a child frame ran; the value is how
   //    it ended (Return / Abort / Fault).
   [[nodiscard]]
@@ -388,13 +393,17 @@ public:
                             SHA256Hash const &nonce,
                             SHA256Hash const &contract_hash);
 
-  [[nodiscard]] x23::Async<SystemStatus<SyscallStatus<ContractAddress>>>
-  deploy_contract(SHA256Hash const &nonce, SHA256Hash const &contract_hash);
+  // Checks the code and the address it deploys to by reading them, which the
+  // calling frame pays for out of [gas_available].
+  [[nodiscard]] x23::Async<SystemStatus<StorageRead<ContractAddress>>>
+  deploy_contract(SHA256Hash const &nonce, SHA256Hash const &contract_hash,
+                  GasAmount gas_available);
 
   // GetContractHash: the hash of the code an invoke() of addr (the active
-  // frame's address if null) would run, else StorageKeyNotExist.
-  [[nodiscard]] x23::Async<SystemStatus<SyscallStatus<SHA256Hash>>>
-  get_contract_hash(ContractAddress const *addr);
+  // frame's address if null) would run, else StorageKeyNotExist. The calling
+  // frame pays for reading the deployment out of [gas_available].
+  [[nodiscard]] x23::Async<SystemStatus<StorageRead<SHA256Hash>>>
+  get_contract_hash(ContractAddress const *addr, GasAmount gas_available);
 
   bool is_read_only() const
   {
@@ -494,13 +503,19 @@ public:
   // == General access methods ==
   //
   // returns nullptr if the contract does not exist. The load must have been
-  // recorded with note_code_load() first.
+  // paid for with pay_for_code_load() first.
   [[nodiscard]] x23::Async<SystemStatus<const Contract *>>
   resolve_contract(SHA256Hash const &hash) const;
 
-  // Record that this transaction is loading the code whose hash is [hash], as
-  // note_item_load() records an item. Nothing is charged for these loads.
-  void note_code_load(SHA256Hash const &hash);
+  // Pay out of [gas_available] for loading the code whose hash is [hash], and
+  // return what that cost, as note_item_load() prices an item.
+  //
+  // A load that would leave nothing of [gas_available] is not paid for, and
+  // must not be made: nullopt is returned, and the payer runs out of gas,
+  // spending all of [gas_available]. A frame with too little gas for a load
+  // therefore cannot leave it marked paid for its parent.
+  [[nodiscard]] std::optional<GasAmount>
+  pay_for_code_load(SHA256Hash const &hash, GasAmount gas_available);
 
   // Returns the image already built for `hash`: by perform_initial_validation
   // for an attachment, or by the block-scoped snapshot cache when it loaded an
@@ -587,8 +602,7 @@ private:
   // note_item_load().
   FlatKeySet<FrameItemKey> loaded_keys_;
   // Likewise the contract deployments and code it has loaded. See
-  // note_deployment_load() and
-  // StorageSnapshotCache::try_get_deployed_contract().
+  // pay_for_code_load() and StorageSnapshotCache::try_get_deployed_contract().
   FlatKeySet<ContractLoadKey> loaded_contracts_;
 
   inline static bool debug_force_commit_abort_{false};
@@ -611,9 +625,9 @@ private:
   [[nodiscard]] GasAmount queue_load_gas(ItemView &item_view,
                                          FrameItemKey const &key);
 
-  // Record that this transaction is loading the deployment at [addr], as
-  // note_code_load() records code.
-  void note_deployment_load(ContractAddress const &addr);
+  // Likewise for the deployment at [addr]. See pay_for_code_load().
+  [[nodiscard]] std::optional<GasAmount>
+  pay_for_deployment_load(ContractAddress const &addr, GasAmount gas_available);
 
   // Whether this handler's transaction has an already-expired replay uniquifier
   // (reads the executing height off the pinned tip). Returns false for the
@@ -655,13 +669,22 @@ private:
   finish_frame_impl(InvokeStatus<void> result,
                     std::unique_ptr<InvocationFrameTrace> stashed_parent_trace);
 
+  // What resolve_runtime() found, and the gas it paid to load it.
+  struct ResolvedRuntime {
+    // Null if nothing is deployed at the address, or if out_of_gas.
+    std::unique_ptr<Runtime> runtime;
+    GasAmount load_gas = 0;
+    // The gas limit could not pay for a load, so load_gas is all of it.
+    bool out_of_gas = false;
+  };
+
   // Resolve the Runtime associated with the queried address.
   // Creates a new runtime if contract is deployed at
   // that address in the current context (i.e. if a contract is deployed there
   // in the snapshot, or by a prior action of the current transaction that was
-  // not rolled back by a revert).
-  [[nodiscard]] x23::Async<SystemStatus<std::unique_ptr<Runtime>>>
-  resolve_runtime(ContractAddress const &addr);
+  // not rolled back by a revert). Pays for what it loads out of [gas_limit].
+  [[nodiscard]] x23::Async<SystemStatus<ResolvedRuntime>>
+  resolve_runtime(ContractAddress const &addr, GasAmount gas_limit);
 
   // Commit the last call frame, if the last call frame succeeds.
   // Extracts relevant data structures, to prepare for committing the
