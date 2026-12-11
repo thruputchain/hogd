@@ -11,9 +11,11 @@
 #include "contract.hh"
 #include "hogd/base/network_config_params.h"
 #include "hogd/base/xdr_util.h" // IWYU pragma: keep
+#include "hogd/container/flat_key_set.h"
 #include "hogd/container/synchronized_map.h"
 #include "hogd/crypto/crypto.h"
 #include "hogd/hog_exec/common/status.h"
+#include "hogd/hog_exec/runtime/item/contract_load_key.h"
 #include "hogd/hog_exec/runtime/item/deployed_contract.h"
 #include "hogd/hog_exec/runtime/item/frame_item_key.h"
 #include "hogd/hog_exec/runtime/item/snapshot_storage_item.h"
@@ -34,6 +36,20 @@ struct ContractCacheEntry {
 };
 
 class DatabaseProxy;
+
+// The contract loads a transaction has made. A lookup adds the ones it makes;
+// each one not made yet takes one of [new_loads].
+struct ContractLoads {
+  FlatKeySet<ContractLoadKey> &loaded;
+  size_t new_loads;
+};
+
+// What try_get_deployed_contract() found: the deployment, or nullptr if
+// nothing is deployed or it was not looked up, and the database reads it made.
+struct DeployedContractLookup {
+  const DeployedContract *deployed = nullptr;
+  size_t db_rpcs = 0;
+};
 
 // Root cache for objects read from the ledger.
 // Can be shared between concurrent transactions,
@@ -77,11 +93,13 @@ public:
   // negative lookup.
   [[nodiscard]] x23::MaybeAsync<SystemStatus<const ContractCacheEntry *>>
   try_get_contract_entry(SHA256Hash const &hash);
-  // The deployment at `addr`, making at most `max_rpcs` lookups, cached or
-  // not: the deployment's, then its code's. With one, the code is not looked
-  // up, and the entry's back-pointer is only what an earlier lookup left.
-  [[nodiscard]] x23::MaybeAsync<SystemStatus<const DeployedContract *>>
-  try_get_deployed_contract(ContractAddress const &addr, size_t max_rpcs);
+  // The deployment at `addr`, then its code, each looked up only if
+  // `loads.loaded` holds it or a new load is left for it, whether the cache or
+  // the database answers. If the code is not looked up, the entry's
+  // back-pointer is only what an earlier lookup left. `loads.loaded` must
+  // outlive the lookup.
+  [[nodiscard]] x23::MaybeAsync<SystemStatus<DeployedContractLookup>>
+  try_get_deployed_contract(ContractAddress const &addr, ContractLoads loads);
   // The deployment at addr from the same cache entry, without fetching its
   // code.
   [[nodiscard]] x23::MaybeAsync<SystemStatus<const DeployedContractHash *>>
@@ -172,10 +190,10 @@ private:
   [[nodiscard]] x23::Async<SystemStatus<const ContractCacheEntry *>>
   load_contract_entry(SHA256Hash hash);
   // Fetches the deployment too unless [code_hash], its hash in the cache entry,
-  // is given.
-  [[nodiscard]] x23::Async<SystemStatus<const DeployedContract *>>
+  // is given, in which case its code has been added to [loads].
+  [[nodiscard]] x23::Async<SystemStatus<DeployedContractLookup>>
   load_deployed_contract(ContractAddress addr, const SHA256Hash *code_hash,
-                         size_t max_rpcs);
+                         ContractLoads loads);
   [[nodiscard]] x23::Async<SystemStatus<const DeployedContractHash *>>
   load_deployed_contract_hash(ContractAddress addr);
   [[nodiscard]] x23::Async<SystemStatus<const SnapshotStorageItem *>>

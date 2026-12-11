@@ -587,7 +587,8 @@ private:
   // note_item_load().
   FlatKeySet<FrameItemKey> loaded_keys_;
   // Likewise the contract deployments and code it has loaded. See
-  // note_deployment_load().
+  // note_deployment_load() and
+  // StorageSnapshotCache::try_get_deployed_contract().
   FlatKeySet<ContractLoadKey> loaded_contracts_;
 
   inline static bool debug_force_commit_abort_{false};

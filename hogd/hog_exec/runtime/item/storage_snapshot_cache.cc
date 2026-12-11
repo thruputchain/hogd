@@ -110,56 +110,92 @@ StorageSnapshotCache::load_contract_entry(SHA256Hash hash)
   co_return obj2->has_value() ? &**obj2 : nullptr;
 }
 
-x23::MaybeAsync<SystemStatus<const DeployedContract *>>
-StorageSnapshotCache::try_get_deployed_contract(ContractAddress const &addr,
-                                                size_t max_rpcs)
+namespace {
+
+// Adds [key] to [loads] if it is there already or a new load is left for it.
+bool
+take_load(ContractLoads &loads, ContractLoadKey const &key)
 {
-  CHECK_GT(max_rpcs, 0U);
+  if (loads.loaded.contains(key)) {
+    return true;
+  }
+  if (loads.new_loads == 0) {
+    return false;
+  }
+  --loads.new_loads;
+  loads.loaded.insert(key);
+  return true;
+}
+
+} // namespace
+
+x23::MaybeAsync<SystemStatus<DeployedContractLookup>>
+StorageSnapshotCache::try_get_deployed_contract(ContractAddress const &addr,
+                                                ContractLoads loads)
+{
+  if (!take_load(loads, ContractLoadKey::deployment(addr))) {
+    return SystemStatus<DeployedContractLookup>{DeployedContractLookup{}};
+  }
   const SHA256Hash *code_hash = nullptr;
   {
     // Use shared lock for read-only cache lookup
     auto [obj, sl] = deployment_cache_.find_shared(addr);
     if (obj) {
       if (!obj->has_value()) {
-        return SystemStatus<const DeployedContract *>{nullptr};
+        return SystemStatus<DeployedContractLookup>{DeployedContractLookup{}};
       }
-      if (max_rpcs == 1 || (*obj)->entry != nullptr) {
-        return SystemStatus<const DeployedContract *>{&**obj};
+      if (!take_load(loads, ContractLoadKey::code((*obj)->hash.hash)) ||
+          (*obj)->entry != nullptr) {
+        return SystemStatus<DeployedContractLookup>{
+            DeployedContractLookup{.deployed = &**obj}};
       }
-      // Cached by try_get_deployed_contract_hash() or a one-lookup call,
-      // without its code.
+      // Cached without its code.
       code_hash = &(*obj)->hash.hash;
     }
   }
-  return load_deployed_contract(addr, code_hash, max_rpcs);
+  return load_deployed_contract(addr, code_hash, loads);
 }
 
-x23::Async<SystemStatus<const DeployedContract *>>
+x23::Async<SystemStatus<DeployedContractLookup>>
 StorageSnapshotCache::load_deployed_contract(ContractAddress addr,
                                              const SHA256Hash *code_hash,
-                                             size_t max_rpcs)
+                                             ContractLoads loads)
 {
+  size_t db_rpcs = 0;
+  bool with_code = true;
   if (code_hash == nullptr) {
     auto deployed = co_await load_deployed_contract_hash(addr);
     if (!deployed) {
       co_return deployed.error();
     }
+    ++db_rpcs;
     if (*deployed == nullptr) {
-      co_return nullptr;
+      co_return DeployedContractLookup{.db_rpcs = db_rpcs};
     }
     code_hash = &(*deployed)->hash;
+    with_code = take_load(loads, ContractLoadKey::code(*code_hash));
   }
 
-  // Warm + translate the contract code if a lookup is left for it, then
-  // back-point at its entry in place, unless a concurrent load already did (it
-  // names the same entry).
+  // Warm + translate the contract code, then back-point at its entry in
+  // place, unless a concurrent load already did (it names the same entry).
   const ContractCacheEntry *entry = nullptr;
-  if (max_rpcs > 1) {
-    auto code = co_await try_get_contract_entry(*code_hash);
-    if (!code) {
-      co_return code.error();
+  if (with_code) {
+    bool hit = false;
+    {
+      auto [code, sl] = contract_cache_.find_shared(*code_hash);
+      if (code) {
+        hit = true;
+        entry = code->has_value() ? &**code : nullptr;
+      }
     }
-    entry = *code;
+    if (!hit) {
+      auto loaded = co_await load_contract_entry(*code_hash);
+      if (!loaded) {
+        co_return loaded.error();
+      }
+      ++db_rpcs;
+      entry = *loaded;
+    }
   }
   auto [obj, lock] = deployment_cache_.find(addr);
   CHECK_PTR(obj);
@@ -171,7 +207,7 @@ StorageSnapshotCache::load_deployed_contract(ContractAddress addr,
   if (entry != nullptr && cached.entry == nullptr) {
     cached.entry = entry;
   }
-  co_return &cached;
+  co_return DeployedContractLookup{.deployed = &cached, .db_rpcs = db_rpcs};
 }
 
 x23::MaybeAsync<SystemStatus<const DeployedContractHash *>>

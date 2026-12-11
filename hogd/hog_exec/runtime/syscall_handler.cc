@@ -1460,16 +1460,14 @@ x23::Async<SystemStatus<std::unique_ptr<Runtime>>>
 SystemCallHandler::resolve_runtime(ContractAddress const &addr)
 {
   // Check the snapshot for a deployed contract; on a hit, the returned entry
-  // carries the back-pointer to its (eagerly translated) code.
-  note_deployment_load(addr);
-  auto deployed_expect =
-      co_await snapshot_cache_.try_get_deployed_contract(addr, /*max_rpcs=*/2);
-  if (!deployed_expect) {
-    co_return deployed_expect.error();
+  // carries the back-pointer to its (eagerly translated) code. The lookup
+  // records the deployment and code it loads.
+  auto lookup = co_await snapshot_cache_.try_get_deployed_contract(
+      addr, ContractLoads{.loaded = loaded_contracts_, .new_loads = 2});
+  if (!lookup) {
+    co_return lookup.error();
   }
-  const DeployedContract *deployed = *deployed_expect;
-  if (deployed != nullptr) {
-    note_code_load(deployed->hash.hash);
+  if (const DeployedContract *deployed = lookup->deployed) {
     co_return co_await runtime_context_.make_new_runtime(*deployed, this);
   }
 

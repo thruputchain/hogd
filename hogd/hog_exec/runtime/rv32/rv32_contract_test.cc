@@ -20,11 +20,14 @@
 #include "ffi_enums.hh"
 #include "hogd/base/network_config_params.h"
 #include "hogd/base/types.h"
+#include "hogd/container/flat_key_set.h"
 #include "hogd/crypto/crypto.h"
 #include "hogd/hog_exec/components/contract_trait.h"
 #include "hogd/hog_exec/components/serialize_calldata.h"
 #include "hogd/hog_exec/runtime/contract_trait_client.h"
 #include "hogd/hog_exec/runtime/gas_cost_table.h"
+#include "hogd/hog_exec/runtime/item/contract_load_key.h"
+#include "hogd/hog_exec/runtime/item/storage_snapshot_cache.h"
 #include "hogd/hog_exec/runtime/native_contract_test_framework.h"
 #include "hogd/hog_exec/runtime/prepared_contract.h"
 #include "hogd/hog_exec/runtime/rv32/artifact.h"
@@ -100,16 +103,20 @@ TEST_F(Rv32FibonacciTest, DeploymentBackPointerCarriesEagerTranslation)
   auto contract_addr = deploy_rv32("fibonacci.rv32a", 0);
 
   auto cache = get_storage_snapshot_cache();
-  auto deployed = cache->try_get_deployed_contract(contract_addr, 2)();
-  ASSERT_TRUE(deployed.has_value());
-  ASSERT_NE(deployed.value(), nullptr);
-  ASSERT_NE(deployed.value()->entry, nullptr);
-  EXPECT_EQ(deployed.value()->hash.contract_type, ContractType::kRv32);
-  EXPECT_TRUE(deployed.value()->entry->prepared.rv32.has_value());
+  FlatKeySet<ContractLoadKey> loaded;
+  auto lookup =
+      cache->try_get_deployed_contract(contract_addr,
+                                       {.loaded = loaded, .new_loads = 2})();
+  ASSERT_TRUE(lookup.has_value());
+  const DeployedContract *deployed = lookup->deployed;
+  ASSERT_NE(deployed, nullptr);
+  ASSERT_NE(deployed->entry, nullptr);
+  EXPECT_EQ(deployed->hash.contract_type, ContractType::kRv32);
+  EXPECT_TRUE(deployed->entry->prepared.rv32.has_value());
   // Back-pointer aliases the contract-cache entry the hash lookup returns.
-  auto by_hash = cache->try_get_contract_entry(deployed.value()->hash.hash)();
+  auto by_hash = cache->try_get_contract_entry(deployed->hash.hash)();
   ASSERT_TRUE(by_hash.has_value());
-  EXPECT_EQ(deployed.value()->entry, by_hash.value());
+  EXPECT_EQ(deployed->entry, by_hash.value());
 }
 
 // The hash lookup reads the deployment's cache entry without its code; the full
@@ -122,29 +129,115 @@ TEST_F(Rv32FibonacciTest, FullLookupFillsInTheHashLookupsEntry)
   auto hash = cache->try_get_deployed_contract_hash(contract_addr)();
   ASSERT_TRUE(hash.has_value());
   ASSERT_NE(hash.value(), nullptr);
-  auto deployed = cache->try_get_deployed_contract(contract_addr, 2)();
-  ASSERT_TRUE(deployed.has_value());
-  ASSERT_NE(deployed.value(), nullptr);
-  EXPECT_EQ(&deployed.value()->hash, hash.value());
-  ASSERT_NE(deployed.value()->entry, nullptr);
-  EXPECT_TRUE(deployed.value()->entry->prepared.rv32.has_value());
+  FlatKeySet<ContractLoadKey> loaded;
+  auto lookup =
+      cache->try_get_deployed_contract(contract_addr,
+                                       {.loaded = loaded, .new_loads = 2})();
+  ASSERT_TRUE(lookup.has_value());
+  const DeployedContract *deployed = lookup->deployed;
+  ASSERT_NE(deployed, nullptr);
+  EXPECT_EQ(&deployed->hash, hash.value());
+  ASSERT_NE(deployed->entry, nullptr);
+  EXPECT_TRUE(deployed->entry->prepared.rv32.has_value());
 }
 
-// One lookup reads the deployment without its code, whether or not it was
-// cached.
-TEST_F(Rv32FibonacciTest, OneLookupLeavesTheCode)
+// The lookup adds the loads it makes to the transaction's, whatever the cache
+// holds; only its database reads depend on that.
+TEST_F(Rv32FibonacciTest, LookupRecordsItsLoads)
 {
   auto contract_addr = deploy_rv32("fibonacci.rv32a", 0);
-
   auto cache = get_storage_snapshot_cache();
-  auto loaded = cache->try_get_deployed_contract(contract_addr, 1)();
-  ASSERT_TRUE(loaded.has_value());
-  ASSERT_NE(loaded.value(), nullptr);
-  EXPECT_EQ(loaded.value()->entry, nullptr);
-  auto cached = cache->try_get_deployed_contract(contract_addr, 1)();
-  ASSERT_TRUE(cached.has_value());
-  EXPECT_EQ(cached.value(), loaded.value());
-  EXPECT_EQ(cached.value()->entry, nullptr);
+
+  FlatKeySet<ContractLoadKey> cold;
+  auto first =
+      cache->try_get_deployed_contract(contract_addr,
+                                       {.loaded = cold, .new_loads = 2})();
+  ASSERT_TRUE(first.has_value());
+  ASSERT_NE(first->deployed, nullptr);
+  EXPECT_NE(first->deployed->entry, nullptr);
+  EXPECT_EQ(first->db_rpcs, 2U);
+  const SHA256Hash code = first->deployed->hash.hash;
+  EXPECT_EQ(cold.size(), 2U);
+  EXPECT_TRUE(cold.contains(ContractLoadKey::deployment(contract_addr)));
+  EXPECT_TRUE(cold.contains(ContractLoadKey::code(code)));
+
+  FlatKeySet<ContractLoadKey> warm;
+  auto second =
+      cache->try_get_deployed_contract(contract_addr,
+                                       {.loaded = warm, .new_loads = 2})();
+  ASSERT_TRUE(second.has_value());
+  EXPECT_EQ(second->deployed, first->deployed);
+  EXPECT_EQ(second->db_rpcs, 0U);
+  EXPECT_EQ(warm.size(), 2U);
+  EXPECT_TRUE(warm.contains(ContractLoadKey::deployment(contract_addr)));
+  EXPECT_TRUE(warm.contains(ContractLoadKey::code(code)));
+}
+
+// With one new load, the code is looked up only once the deployment has been.
+TEST_F(Rv32FibonacciTest, OneNewLoadLeavesTheCode)
+{
+  auto contract_addr = deploy_rv32("fibonacci.rv32a", 0);
+  auto cache = get_storage_snapshot_cache();
+
+  FlatKeySet<ContractLoadKey> loaded;
+  auto first =
+      cache->try_get_deployed_contract(contract_addr,
+                                       {.loaded = loaded, .new_loads = 1})();
+  ASSERT_TRUE(first.has_value());
+  ASSERT_NE(first->deployed, nullptr);
+  EXPECT_EQ(first->deployed->entry, nullptr);
+  EXPECT_EQ(first->db_rpcs, 1U);
+  EXPECT_EQ(loaded.size(), 1U);
+  EXPECT_TRUE(loaded.contains(ContractLoadKey::deployment(contract_addr)));
+
+  auto second =
+      cache->try_get_deployed_contract(contract_addr,
+                                       {.loaded = loaded, .new_loads = 1})();
+  ASSERT_TRUE(second.has_value());
+  EXPECT_EQ(second->deployed, first->deployed);
+  EXPECT_NE(second->deployed->entry, nullptr);
+  EXPECT_EQ(second->db_rpcs, 1U);
+  EXPECT_EQ(loaded.size(), 2U);
+  EXPECT_TRUE(
+      loaded.contains(ContractLoadKey::code(second->deployed->hash.hash)));
+}
+
+// Code the transaction already loaded, say for another deployment of it,
+// takes no new load.
+TEST_F(Rv32FibonacciTest, LoadedCodeTakesNoNewLoad)
+{
+  auto contract_addr = deploy_rv32("fibonacci.rv32a", 0);
+  auto cache = get_storage_snapshot_cache();
+  auto hash = cache->try_get_deployed_contract_hash(contract_addr)();
+  ASSERT_TRUE(hash.has_value());
+  ASSERT_NE(hash.value(), nullptr);
+
+  FlatKeySet<ContractLoadKey> loaded;
+  loaded.insert(ContractLoadKey::code(hash.value()->hash));
+  auto lookup =
+      cache->try_get_deployed_contract(contract_addr,
+                                       {.loaded = loaded, .new_loads = 1})();
+  ASSERT_TRUE(lookup.has_value());
+  ASSERT_NE(lookup->deployed, nullptr);
+  EXPECT_NE(lookup->deployed->entry, nullptr);
+  EXPECT_EQ(lookup->db_rpcs, 1U);
+  EXPECT_EQ(loaded.size(), 2U);
+}
+
+// With no new load left, nothing is looked up.
+TEST_F(Rv32FibonacciTest, NoNewLoadLooksUpNothing)
+{
+  auto contract_addr = deploy_rv32("fibonacci.rv32a", 0);
+  auto cache = get_storage_snapshot_cache();
+
+  FlatKeySet<ContractLoadKey> loaded;
+  auto lookup =
+      cache->try_get_deployed_contract(contract_addr,
+                                       {.loaded = loaded, .new_loads = 0})();
+  ASSERT_TRUE(lookup.has_value());
+  EXPECT_EQ(lookup->deployed, nullptr);
+  EXPECT_EQ(lookup->db_rpcs, 0U);
+  EXPECT_TRUE(loaded.empty());
 }
 
 // Verifies the actual returned value: fibonacci(10) == 55, decoded from the
@@ -680,8 +773,9 @@ TEST_F(Rv32ProductionMappingTest, UntranslatableDeployedBlobFailsUnrecoverable)
   // Every stored contract passed attachment verification, so one that no
   // longer translates is a node fault: the lookup itself fails rather than
   // reading as a present deployment.
-  auto deployed =
-      get_storage_snapshot_cache()->try_get_deployed_contract(addr, 2)();
+  FlatKeySet<ContractLoadKey> loaded;
+  auto deployed = get_storage_snapshot_cache()->try_get_deployed_contract(
+      addr, {.loaded = loaded, .new_loads = 2})();
   ASSERT_FALSE(deployed.has_value());
   EXPECT_EQ(deployed.error().code(), SystemErrorCode::Unrecoverable);
 
@@ -707,7 +801,9 @@ TEST_F(Rv32ProductionMappingTest, HashLookupDoesNotTranslate)
   ASSERT_NE(hash.value(), nullptr);
   EXPECT_EQ(hash.value()->hash, sha256(*contract));
 
-  auto deployed = cache->try_get_deployed_contract(addr, 2)();
+  FlatKeySet<ContractLoadKey> loaded;
+  auto deployed = cache->try_get_deployed_contract(addr, {.loaded = loaded,
+                                                          .new_loads = 2})();
   ASSERT_FALSE(deployed.has_value());
   EXPECT_EQ(deployed.error().code(), SystemErrorCode::Unrecoverable);
 }
