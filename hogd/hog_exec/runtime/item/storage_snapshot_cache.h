@@ -45,7 +45,8 @@ struct ContractLoads {
 };
 
 // What try_get_deployed_contract() found: the deployment, or nullptr if
-// nothing is deployed or it was not looked up, and the database reads it made.
+// nothing is deployed or it was not looked up, and the database reads the
+// transaction is charged for: the new loads it took, whatever the cache held.
 struct DeployedContractLookup {
   const DeployedContract *deployed = nullptr;
   size_t db_rpcs = 0;
@@ -188,10 +189,11 @@ private:
   [[nodiscard]] x23::Async<SystemStatus<const ContractCacheEntry *>>
   load_contract_entry(SHA256Hash hash);
   // Fetches the deployment too unless [code_hash], its hash in the cache entry,
-  // is given; then its code, if [loads] allows.
+  // is given; then its code, if [loads] allows. [budget] is the new loads the
+  // caller allowed, before any were taken.
   [[nodiscard]] x23::Async<SystemStatus<DeployedContractLookup>>
   load_deployed_contract(ContractAddress addr, const SHA256Hash *code_hash,
-                         ContractLoads loads);
+                         ContractLoads loads, size_t budget);
   [[nodiscard]] x23::Async<SystemStatus<const DeployedContractHash *>>
   load_deployed_contract_hash(ContractAddress addr);
   [[nodiscard]] x23::Async<SystemStatus<const SnapshotStorageItem *>>

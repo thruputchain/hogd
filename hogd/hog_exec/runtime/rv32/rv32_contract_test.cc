@@ -142,8 +142,8 @@ TEST_F(Rv32FibonacciTest, FullLookupFillsInTheHashLookupsEntry)
   EXPECT_TRUE(deployed->entry->prepared.rv32.has_value());
 }
 
-// The lookup adds the loads it makes to the transaction's, whatever the cache
-// holds; only its database reads depend on that.
+// The lookup adds the loads it makes to the transaction's and is charged for
+// them, whatever the cache holds.
 TEST_F(Rv32FibonacciTest, LookupRecordsItsLoads)
 {
   auto contract_addr = deploy_rv32("fibonacci.rv32a", 0);
@@ -168,7 +168,7 @@ TEST_F(Rv32FibonacciTest, LookupRecordsItsLoads)
                                        {.loaded = warm, .new_loads = 2})();
   ASSERT_TRUE(second.has_value());
   EXPECT_EQ(second->deployed, first->deployed);
-  EXPECT_EQ(second->db_rpcs, 0U);
+  EXPECT_EQ(second->db_rpcs, 2U);
   EXPECT_EQ(warm.size(), 2U);
   EXPECT_TRUE(warm.contains(ContractLoadKey::deployment(contract_addr)));
   EXPECT_TRUE(warm.contains(ContractLoadKey::code(code)));
