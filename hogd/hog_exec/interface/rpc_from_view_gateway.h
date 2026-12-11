@@ -14,7 +14,6 @@
 
 #include "hogd/base/perthread_arc.h"
 #include "hogd/base/rpc_server.h"
-#include "hogd/hog_exec/interface/view_gateway_decode.h"
 #include "hogd/hog_exec/runtime/event_server_proxy.h"
 #include "hogd/hog_exec/runtime/item/database_proxy.h"
 #include "hogd/hog_exec/runtime/item/storage_snapshot_cache.h"
