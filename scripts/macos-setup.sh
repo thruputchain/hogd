@@ -66,7 +66,19 @@ done
 
 if [ ${#MISSING_PACKAGES[@]} -gt 0 ]; then
   echo "Installing missing packages: ${MISSING_PACKAGES[*]}"
-  brew install "${MISSING_PACKAGES[@]}"
+  # Current formulas declare post-install work with post_install_steps, which
+  # the CI image's older Homebrew cannot run. There the bottle pours, the step
+  # fails (zlib 1.4) and brew exits 1. Fail on what was not installed rather
+  # than on that status; brew has already printed the failed step.
+  if ! brew install "${MISSING_PACKAGES[@]}"; then
+    echo "brew install reported a failure; checking what it installed..."
+  fi
+  for pkg in "${MISSING_PACKAGES[@]}"; do
+    if ! brew list "$pkg" &>/dev/null; then
+      echo "ERROR: Homebrew did not install $pkg"
+      exit 1
+    fi
+  done
 else
   echo "All Homebrew packages installed."
 fi
