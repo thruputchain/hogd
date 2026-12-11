@@ -32,11 +32,10 @@ COMPILER ?=
 TARGETS ?=
 BUILD_JOBS ?=
 
-# Homebrew rolls its unversioned llvm and lld formulas independently of the
-# clang-21 this repo targets, and scripts/macos-env.sh points CC/CXX at the
-# rolling keg. Set these to pin a toolchain without editing the tracked env
-# script, e.g.
-#   make config LLVM_PREFIX=/opt/homebrew/opt/llvm@21 LLD_PREFIX=/opt/homebrew/opt/lld@21
+# scripts/macos-env.sh points CC/CXX at Homebrew's llvm@21 and lld@21, the
+# clang-21 this repo targets. Set these to build with another toolchain
+# without editing the tracked env script, e.g.
+#   make config LLVM_PREFIX=/opt/homebrew/opt/llvm@22 LLD_PREFIX=/opt/homebrew/opt/lld@22
 # Both are needed together: CMakeLists.txt links with -fuse-ld=lld, so a
 # clang-21 object tree handed to a newer lld runs ThinLTO through the wrong
 # LLVM backend and aborts with "Broken module found" at link time.

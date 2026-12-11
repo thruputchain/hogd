@@ -205,13 +205,6 @@ splitmix64(uint64_t x)
   return x ^ (x >> 31);
 }
 
-inline bool
-ecall_args_equal(const EcallArgs &a, const EcallArgs &b)
-{
-  return a.a0 == b.a0 && a.a1 == b.a1 && a.a2 == b.a2 && a.a3 == b.a3 &&
-         a.a4 == b.a4 && a.a5 == b.a5 && a.a6 == b.a6 && a.a7 == b.a7;
-}
-
 // Results depend only on (seed, call index), so engine state cannot change
 // the host schedule. Covers return values, gas debits, halt/OOG, and memory
 // writes, including rejected ranges. HostStatus::kTrap is excluded because
