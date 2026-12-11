@@ -485,20 +485,26 @@ RetrocausalQueueLock::commit_change(bool /*did_finalize*/,
   //
   // Keyed by tracking record, which unordered_map keeps at a stable address,
   // so each entry is hashed once.  An ordered map keyed by entry value made
-  // the cost depend on how long a prefix entries share (#5013).
+  // the cost depend on how long a prefix entries share (#5013).  The fold
+  // walks the records in demand order rather than iterating the map.
+  std::vector<EntryTracking *> demanded;
   std::unordered_map<EntryTracking *, uint32_t> per_tx_demand;
+  auto demand = [&](EntryTracking &t) {
+    demanded.push_back(&t);
+    ++per_tx_demand[&t];
+  };
   for (auto const &entry : delta.observed_concurrent_entries) {
-    ++per_tx_demand[&entry_tracking_[entry]];
+    demand(entry_tracking_[entry]);
   }
   if (has_consume) {
     for (auto const &entry : consume->current_block_consumed) {
       auto &t = entry_tracking_[entry];
       ++t.consume_count;
-      ++per_tx_demand[&t];
+      demand(t);
     }
   }
-  for (auto const &[t, count] : per_tx_demand) {
-    t->observe_count = std::max(t->observe_count, count);
+  for (EntryTracking *t : demanded) {
+    t->observe_count = std::max(t->observe_count, per_tx_demand[t]);
   }
 
   // Move inserts into lock-owned state.
