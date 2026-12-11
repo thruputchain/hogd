@@ -45,7 +45,6 @@
 #include "sched_gateway.hh"
 #include "transaction.hh"
 #include "types.hh"
-#include "x23/corosync.h"
 #include "x23/vec.h"
 #include "x23/x23/async.h"
 
@@ -1194,15 +1193,11 @@ Scheduler::apply_committed_tx_native_token_age(
   return true;
 }
 
-x23::Async<void>
+x23::Async<Scheduler::ProcessTransfersTimings>
 Scheduler::process_transfers(const BlockTransfers &transfers,
-                             StallWatchdog *watchdog,
-                             ProcessTransfersTimings *timings)
+                             StallWatchdog *watchdog)
 {
-  ProcessTransfersTimings local_timings;
-  if (timings == nullptr) {
-    timings = &local_timings;
-  }
+  ProcessTransfersTimings timings;
   auto enter = [watchdog](const char *stage) {
     if (watchdog != nullptr) {
       watchdog->stage(stage);
@@ -1224,7 +1219,7 @@ Scheduler::process_transfers(const BlockTransfers &transfers,
   TracedCoroGuard native_token_age_cg(native_token_age_lock_trace_,
                                       "process_transfers");
   co_await native_token_age_cg(pending_native_token_age_update_lock_);
-  timings->age_lock_wait_seconds = stage_timer.elapsed();
+  timings.age_lock_wait_seconds = stage_timer.elapsed();
 
   // Careful! [read_average_native_token_ages] itself calls [co_await], so we
   // cannot hide its overhead by removing the [co_await] below, doing other
@@ -1233,7 +1228,7 @@ Scheduler::process_transfers(const BlockTransfers &transfers,
   enter("read native-token ages from hog_db");
   stage_timer = ElapsedTimer();
   const auto &[_, missing] = co_await read_average_native_token_ages(transfers);
-  timings->read_ages_seconds = stage_timer.elapsed();
+  timings.read_ages_seconds = stage_timer.elapsed();
 
   // A balance can be created without a pre-existing NativeTokenAge row. This is
   // most visible during the genesis ceremony, where mint creates the first
@@ -1267,7 +1262,7 @@ Scheduler::process_transfers(const BlockTransfers &transfers,
   stage_timer = ElapsedTimer();
   InstrumentedCoroGuard cg = global_lock_guard("process_transfers");
   co_await cg(global_lock_);
-  timings->global_lock_wait_seconds = stage_timer.elapsed();
+  timings.global_lock_wait_seconds = stage_timer.elapsed();
   enter("apply deltas");
   stage_timer = ElapsedTimer();
   std::vector<x23::Async<void>> handles;
@@ -1286,7 +1281,8 @@ Scheduler::process_transfers(const BlockTransfers &transfers,
   for (x23::Async<void> &handle : handles) {
     co_await handle;
   }
-  timings->apply_seconds = stage_timer.elapsed();
+  timings.apply_seconds = stage_timer.elapsed();
+  co_return timings;
 }
 
 void

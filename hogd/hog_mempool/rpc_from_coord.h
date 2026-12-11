@@ -25,11 +25,13 @@
 #include "genesis.hh"
 #include "hogd/base/chunked_vector.h"
 #include "hogd/base/coropoll.h"
+#include "hogd/base/inflight_calls.h"
 #include "hogd/base/log.h"
 #include "hogd/base/network_hash.h"
 #include "hogd/base/rpc_message_size.h"
 #include "hogd/base/rpc_server.h"
 #include "hogd/base/stall_watchdog.h"
+#include "hogd/base/thread_pool_probe.h"
 #include "hogd/base/types.h"
 #include "hogd/base/xdr_util.h" // IWYU pragma: keep
 #include "hogd/container/merkle/merkle_trie.h"
@@ -134,12 +136,16 @@ public:
       co_return;
     }
     // Both waits suspend rather than block a pool worker; see [Registration].
+    startup_stage_.store("wait for initialization");
     while (!initialized_waiters_.load()) {
       co_await initialized_waiters_.wait(false);
     }
+    startup_stage_.store("wait for hog-event to register");
     std::ignore = co_await MempoolEventRpc::wait_for_registration();
+    startup_stage_.store("connect to hog-event");
     event_sched_client_ = std::make_unique<event_sched_client_t>(
         co_await MempoolEventRpc::get_client());
+    startup_stage_.store("connect to the executors");
     for (size_t i = 0; i < kNumClientsPerExecutor; ++i) {
       auto clients = co_await MempoolExecutorRpc::get_clients(num_exec_shards_);
       for (auto &client : clients) {
@@ -147,6 +153,7 @@ public:
       }
     }
     co_await Health::instance().set_status(Health::Status::kOk);
+    startup_stage_.store("ready");
     ready_.store(true, std::memory_order_release);
     ready_waiters_.store(true);
     ready_waiters_.broadcast(&default_threadpool());
@@ -305,6 +312,7 @@ public:
       scheduler_->set_current_block(0);
       co_await Health::instance().set_current_block_height(0);
       MempoolMetrics::instance().current_block_height.record(0);
+      note_block_committed(0);
       MempoolMetrics::instance().scheduler_pending_tx_count.record(
           scheduler_->size());
       MempoolMetrics::instance().scheduler_tx_cache_size.record(
@@ -504,6 +512,22 @@ public:
                        commit_lock_trace_.describe());
   }
 
+  // How long the chain may go without a commit before the mempool reports
+  // its whole state: well above a slow block (proposes take ~5 s under the
+  // multi-node bench), well below the bench's 6-minute timeout.
+  static constexpr std::chrono::seconds kChainStallThreshold{30};
+
+  // Re-arms the chain-progress watchdog: [height] has committed, so the next
+  // report, if any, is about [height] + 1.
+  void note_block_committed(
+      BlockHeight height,
+      std::chrono::steady_clock::duration threshold = kChainStallThreshold);
+
+  // For the chain-progress report: everything a commit after [committed]
+  // waits on, one item per line. Each call also posts a thread-pool probe
+  // job, reported on by the next call.
+  std::string describe_stalled_chain(BlockHeight committed);
+
   void set_finish_executor_started_test_hook(
       std::function<void(BlockID, size_t)> hook)
   {
@@ -677,6 +701,10 @@ private:
         scheduler_->size());
     MempoolMetrics::instance().scheduler_tx_cache_size.record(
         scheduler_->tx_cache_size());
+    if (last_committed_block_.value.proposal_header.block_height >= 0) {
+      note_block_committed(
+          last_committed_block_.value.proposal_header.block_height);
+    }
     scheduler_->transfer_finished_.store(
         last_committed_block_.value.proposal_header.block_height);
     auth_client_ = std::make_unique<auth_sched_client_t>(
@@ -956,6 +984,28 @@ private:
       std::chrono::steady_clock::now();
   // Start of the last successful commit; empty until the first one.
   std::optional<std::chrono::steady_clock::time_point> last_commit_started_;
+
+  // Waits until [finish_runtime_init()] is done. [waiter] names the caller
+  // in a stall report if the wait runs long.
+  x23::Async<void> wait_until_ready(const char *waiter);
+
+  // For stall reports: the coordinator calls received and finished, counted
+  // from their first line, so a call stuck before any wait that logs still
+  // shows up.
+  InflightCalls submit_calls_;
+  InflightCalls propose_calls_;
+  InflightCalls validate_calls_;
+  InflightCalls commit_calls_;
+  InflightCalls genesis_ceremony_calls_;
+  // Where [finish_runtime_init()] has got to, for stall reports.
+  std::atomic<const char *> startup_stage_{"not started"};
+  // Whether [default_threadpool()] still runs jobs, for the chain report.
+  ThreadPoolProbe thread_pool_probe_{default_threadpool()};
+  std::mutex chain_progress_mutex_;
+  // Warns when no block commits for [kChainStallThreshold] after the last
+  // one, with [describe_stalled_chain()]; replaced at every commit. Declared
+  // last, so it unregisters before anything its report reads is destroyed.
+  std::unique_ptr<StallWatchdog> chain_progress_watchdog_;
 };
 static_assert(is_SchedulerCoord1<MempoolCoordinatorRpc *, x23::Async>);
 

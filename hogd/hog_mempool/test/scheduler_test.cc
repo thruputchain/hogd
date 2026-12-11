@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -17,6 +18,7 @@
 
 #include "db_sched.hh"
 #include "hogd/base/chunked_vector.h"
+#include "hogd/base/stall_watchdog.h"
 #include "hogd/base/types.h"
 #include "hogd/base/xdr_util.h"
 #include "hogd/crypto/crypto.h"
@@ -118,6 +120,43 @@ TEST(Scheduler, TransferProgressReportNamesTheLatestChunk)
             std::string::npos)
       << report;
   EXPECT_NE(report.find("scheduler_lock_ free"), std::string::npos) << report;
+}
+
+// After a commit, the chain-progress watchdog reports the whole mempool once
+// the next height is overdue.
+TEST(Scheduler, ChainStallReportCoversTheMempool)
+{
+  MempoolTestInfra server;
+  MempoolCoordinatorRpc &rpc = server.mempool_coord_rpc();
+  rpc.wait_for_transfer_data(/*expected_height=*/1)();
+  rpc.wait_for_auth_data(/*expected_height=*/1)();
+
+  const auto start = std::chrono::steady_clock::now();
+  rpc.note_block_committed(/*height=*/1, std::chrono::milliseconds(1));
+  std::vector<std::string> warnings;
+  StallWatchdog::scan_for_test(start + std::chrono::seconds(1),
+                               [&](std::string message) {
+                                 warnings.push_back(std::move(message));
+                               });
+  const auto stall =
+      std::ranges::find_if(warnings, [](const std::string &warning) {
+        return warning.starts_with("stall: chain waiting for height 2 to "
+                                   "commit still running after");
+      });
+  ASSERT_NE(stall, warnings.end());
+  for (const char *expected :
+       {"\n  transfers: transfer watermark at 1, waiting for 1",
+        "\n  auth: auth watermark at 1, waiting for 1",
+        "\n  validation gate: validations in progress 0",
+        "\n  block caches: nominated_block_cache_lock_ free",
+        "\n  coordinator calls: submit ", "; propose 0 running, 0 finished",
+        "; genesis ceremony 0 running, 1 finished", "\n  startup stage: ready",
+        "\n  thread pool: "}) {
+    EXPECT_NE(stall->find(expected), std::string::npos)
+        << "missing [" << expected << "] in " << *stall;
+  }
+  // The next commit replaces it.
+  rpc.note_block_committed(/*height=*/2);
 }
 
 // Native-token ages travel to and from the database in records under the bound,

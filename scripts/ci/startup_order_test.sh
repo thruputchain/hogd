@@ -103,7 +103,7 @@ IP=127.0.0.1
 # The mempool refuses chuckd's genesis configuration unless both use the same
 # network hash, so pass this one to both. It matches chuckd's bench default
 # and scripts/ci/mempool_multi_node_bench.sh.
-NETWORK_HASH=11111111111111111111111111111112
+NETWORK_HASH="${NETWORK_HASH:-11111111111111111111111111111112}"
 
 # Repo root (this script lives in scripts/ci/).
 REPO_ROOT="$(cd "$(dirname "$(readlink -f "$0")")/../.." && pwd)"

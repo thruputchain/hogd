@@ -133,12 +133,11 @@ public:
     double global_lock_wait_seconds = 0;
     double apply_seconds = 0;
   };
-  // [watchdog], if given, is told which stage the call is in, and [timings],
-  // if given, receives where it spent its time.
-  x23::Async<void>
+  // Returns where the call spent its time. [watchdog], if given, is told which
+  // stage the call is in.
+  x23::Async<ProcessTransfersTimings>
   process_transfers(const BlockTransfers &transfer,
-                    StallWatchdog *watchdog = nullptr,
-                    ProcessTransfersTimings *timings = nullptr);
+                    StallWatchdog *watchdog = nullptr);
 
   // Chooses txs to schedule in the next block. [block_height] is the height of
   // the block that is being scheduled. [block_size] is the maximum number of
@@ -372,7 +371,7 @@ public:
     return InstrumentedCoroGuard(
         MempoolMetrics::instance().scheduler_global_lock_wait_seconds,
         MempoolMetrics::instance().scheduler_global_lock_hold_seconds,
-        &global_lock_trace_, holder);
+        global_lock_trace_, holder);
   }
 
   // The holders of the locks [process_transfers()] needs, for stall reports.

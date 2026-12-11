@@ -9,6 +9,7 @@ add_library(
   log.cc
   os.cc
   stall_watchdog.cc
+  thread_pool_probe.cc
   status.cc
   string.cc
 )
@@ -47,6 +48,7 @@ add_library(base_test_objects OBJECT
   rc_bytes_test.cc
   rc_test.cc
   stall_watchdog_test.cc
+  inflight_calls_test.cc
   status_test.cc
   string_test.cc
   time_test.cc

@@ -5,33 +5,20 @@
 #include <cstddef>
 #include <functional>
 #include <string>
+#include <utility>
+
+#include "x23/async.h"
+#include "x23/corosync.h"
 
 namespace hogd {
 
-// Reports operations that stop making progress: a step that should take
-// milliseconds but is still running seconds later, typically a coroutine
-// parked on a lock, a watermark or an RPC reply. Such a coroutine is silent by
-// nature, so without this a stalled process looks exactly like an idle one.
+// Logs a warning when an operation outlives its threshold, then each time its
+// age doubles, naming its stage and whatever [describe] adds; logs again if it
+// then finishes. The operation keeps the watchdog alive while it runs.
 //
-// An operation keeps a StallWatchdog alive for as long as it runs. One thread,
-// shared by the whole process, looks over the live watchdogs twice a second
-// and logs a warning for each one older than its threshold, then again each
-// time its age doubles, so a stall that lasts until the process is killed
-// leaves a handful of lines rather than a flood. A warning names the
-// operation, its age, the stage it last entered and for how long, and
-// whatever its describe callback adds (who holds the lock it wants, where a
-// watermark has got to). An operation that warned and then finishes logs that
-// too, so a slow step can be told apart from a stuck one. A watchdog that
-// finishes in time never logs; it costs a mutex round trip to register and
-// another to unregister, so keep watchdogs to per-block operations rather
-// than per-transaction ones.
-//
-// The describe callback runs on the watchdog thread, under the registry's
-// mutex, while the watchdog is registered: destruction waits for a callback
-// in progress, so the callback may read anything that outlives the watchdog.
-// It must only read state that is safe to read concurrently (atomics, or
-// objects with their own locking such as x23::Dag::stats()), must not block,
-// and must not create or destroy a StallWatchdog.
+// [describe] runs on the shared watchdog thread under the registry mutex: it
+// must only read state that is safe to read concurrently, must not block, and
+// must not create or destroy a StallWatchdog.
 class StallWatchdog {
 public:
   using Clock = std::chrono::steady_clock;
@@ -77,12 +64,8 @@ private:
   std::atomic<Clock::rep> stage_started_{0};
 };
 
-// Who holds a lock and since when, for stall reports. The holder records
-// itself after acquiring the lock and clears the record before releasing it,
-// so the record names at most one holder. A reader on another thread can pair
-// one holder's name with the next holder's start time for an instant, which
-// is close enough for a report. Holder names must have static storage
-// duration (string literals).
+// Who holds a lock and since when, for stall reports. Holder names must be
+// string literals.
 class LockOwnerTrace {
 public:
   void acquired(const char *holder) noexcept;
@@ -94,6 +77,61 @@ public:
 private:
   std::atomic<const char *> holder_{nullptr};
   std::atomic<StallWatchdog::Clock::rep> since_{0};
+};
+
+// A CoroGuard that records [holder] (a string literal) in [owner] while it
+// holds its lock. It clears the record before unlocking, so it can never erase
+// the next holder's.
+class TracedCoroGuard {
+public:
+  TracedCoroGuard(LockOwnerTrace &owner, const char *holder)
+    : owner_(owner), holder_(holder)
+  {}
+  TracedCoroGuard(const TracedCoroGuard &) = delete;
+  TracedCoroGuard &operator=(const TracedCoroGuard &) = delete;
+  ~TracedCoroGuard() { reset(); }
+  struct AwaitAcquire {
+    decltype(std::declval<x23::CoroGuard &>()(
+        std::declval<x23::CoroLock &>())) inner;
+    TracedCoroGuard &owner;
+    bool await_ready() noexcept { return inner.await_ready(); }
+    void await_suspend(x23::CoroHandle handle) const noexcept
+    {
+      inner.await_suspend(handle);
+    }
+    void await_resume()
+    {
+      inner.await_resume();
+      owner.held_ = true;
+      owner.owner_.acquired(owner.holder_);
+    }
+  };
+  AwaitAcquire operator()(x23::CoroLock &lock)
+  {
+    return {.inner = guard_(lock), .owner = *this};
+  }
+  // Renames the holder, for a guard handed from one piece of code to
+  // another; the hold time restarts.
+  void relabel(const char *holder)
+  {
+    holder_ = holder;
+    if (held_)
+      owner_.acquired(holder_);
+  }
+  void reset()
+  {
+    if (held_) {
+      owner_.released();
+      held_ = false;
+    }
+    guard_.reset();
+  }
+
+private:
+  x23::CoroGuard guard_;
+  LockOwnerTrace &owner_;
+  const char *holder_;
+  bool held_ = false;
 };
 
 } // namespace hogd

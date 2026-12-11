@@ -9,16 +9,11 @@
 
 namespace hogd {
 
-// One line on where a running x23::Dag has got to, for stall reports: the
-// nodes that are running and how long each has run, then how many nodes are
-// done and how many have not started. A node that has not started is waiting
-// on a running one, so the running nodes are where a stalled DAG is stuck.
-// Dag::stats() takes the DAG's own lock, so this is safe to call from another
-// thread while the DAG runs.
+// Where a running x23::Dag has got to, for stall reports: the running nodes
+// (at most [max_listed]) and how long each has run. Safe from any thread.
 inline std::string
-describe_dag_progress(const x23::Dag &dag)
+describe_dag_progress(const x23::Dag &dag, size_t max_listed = 8)
 {
-  constexpr size_t kMaxListed = 8;
   const auto now = std::chrono::steady_clock::now();
   std::string running;
   size_t running_count = 0;
@@ -33,7 +28,7 @@ describe_dag_progress(const x23::Dag &dag)
       not_started++;
       continue;
     }
-    if (running_count++ < kMaxListed) {
+    if (running_count++ < max_listed) {
       if (!running.empty()) {
         running += ", ";
       }
@@ -42,8 +37,8 @@ describe_dag_progress(const x23::Dag &dag)
           std::chrono::duration<double>(now - node.started_at).count());
     }
   }
-  if (running_count > kMaxListed) {
-    running += std::format(" and {} more", running_count - kMaxListed);
+  if (running_count > max_listed) {
+    running += std::format(" and {} more", running_count - max_listed);
   }
   return std::format("running {}; {} done, {} not started",
                      running.empty() ? "nothing" : running, done, not_started);

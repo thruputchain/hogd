@@ -56,10 +56,6 @@ public:
   // the scheduler the whole block once, so it keeps seeing one update per
   // height. The chunks may arrive in any order; scheduler_lock_, held through
   // [cg] until handle_transfer is done, serializes the assembler.
-  //
-  // hog_db counts a chunk as delivered once this returns, which is before
-  // its block's transfers are applied, so the receipt is recorded for stall
-  // reports (describe_transfer_receipt()).
   x23::Async<void>
   scheddb_native_tokens_transferred_chunk(NativeTokensTransferredChunk chunk)
   {
@@ -120,7 +116,7 @@ public:
                              [scheduler] {
                                return scheduler->describe_transfer_locks();
                              });
-      co_await scheduler_->process_transfers(transfers, &watchdog, &timings);
+      timings = co_await scheduler_->process_transfers(transfers, &watchdog);
     }
 
     // The ages [process_transfers()] changed reach hog_db through the
@@ -128,14 +124,11 @@ public:
 
     scheduler_->transfer_finished_.store(transfers.block);
     scheduler_->transfer_finished_.broadcast(&default_threadpool());
-    info("applied the transfers of block {}: {} deltas, {:.1f} ms (waits: "
-         "pending_native_token_age_update_lock_ {:.1f} ms, global_lock_ "
-         "{:.1f} ms; native-token age reads from hog_db {:.1f} ms; apply "
-         "{:.1f} ms)",
+    info("applied the transfers of block {}: {} deltas in {:.1f} ms (age "
+         "lock {:.1f}, age reads {:.1f}, global_lock_ {:.1f}, apply {:.1f})",
          transfers.block, transfers.deltas.size(), timer.elapsed() * 1e3,
-         timings.age_lock_wait_seconds * 1e3,
-         timings.global_lock_wait_seconds * 1e3,
-         timings.read_ages_seconds * 1e3, timings.apply_seconds * 1e3);
+         timings.age_lock_wait_seconds * 1e3, timings.read_ages_seconds * 1e3,
+         timings.global_lock_wait_seconds * 1e3, timings.apply_seconds * 1e3);
     // @geoff to @jhumphri: Do we need the cg = nullptr here? The cg gets
     // dropped automatically by going out of scope at the end of the function
     // body
@@ -212,7 +205,8 @@ private:
   LockOwnerTrace scheduler_lock_trace_;
   std::shared_ptr<Scheduler> scheduler_;
   TransferRunAssembler run_assembler_;
-  // Transfer receipt, for stall reports (describe_transfer_receipt()).
+  // Transfer receipt, for stall reports (describe_transfer_receipt()): hog_db
+  // counts a chunk as delivered before its block is applied.
   std::atomic<int64_t> last_chunk_block_{-1};
   std::atomic<std::uint32_t> last_chunk_index_{0};
   std::atomic<std::uint32_t> last_chunk_count_{0};

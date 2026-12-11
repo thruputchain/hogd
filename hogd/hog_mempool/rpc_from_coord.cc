@@ -14,6 +14,7 @@
 #include <ios>
 #include <iterator>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -34,9 +35,11 @@
 #include "hogd/base/chunked_vector.h"
 #include "hogd/base/coropoll.h"
 #include "hogd/base/dag_progress.h"
+#include "hogd/base/inflight_calls.h"
 #include "hogd/base/log.h"
 #include "hogd/base/os.h"
 #include "hogd/base/stall_watchdog.h"
+#include "hogd/base/thread_pool_probe.h"
 #include "hogd/base/time.h"
 #include "hogd/base/types.h"
 #include "hogd/base/worker_pool.h"
@@ -434,6 +437,7 @@ x23::Async<SchedGatewaySubmitOutcomeBatch>
 MempoolCoordinatorRpc::submit_unvetted(ParallelSignedTransactionBatch batch,
                                        bool malformed_is_protocol_error)
 {
+  const InflightCalls::Call call(submit_calls_);
   auto txs = std::make_shared<SignedTransactionBatch>();
   auto original_indices = std::make_shared<x23::Vec<size_t>>();
   auto outcomes = std::make_shared<SchedGatewaySubmitOutcomeBatch>();
@@ -442,7 +446,7 @@ MempoolCoordinatorRpc::submit_unvetted(ParallelSignedTransactionBatch batch,
   auto commit_guard = std::make_shared<InstrumentedCoroGuard>(
       MempoolMetrics::instance().ingestion_commit_lock_wait_seconds,
       MempoolMetrics::instance().ingestion_commit_lock_hold_seconds,
-      &commit_lock_trace_, "submission auth");
+      commit_lock_trace_, "submission auth");
   x23::Dag submit_dag("schedulercoord_submit_unvetted", default_threadpool());
 
   auto decode_node =
@@ -701,10 +705,11 @@ x23::Async<void>
 MempoolCoordinatorRpc::schedulercoord_submit_vetted(
     ValidatorID validator_id, ParallelSignedTransactionBatch batch)
 {
+  const InflightCalls::Call call(submit_calls_);
   // Catch-up submits before the runtime is ready; dropping the batch would
   // fail its validation on missing transactions, so wait as proposal does.
-  while (!ready()) {
-    co_await ready_waiters_.wait(false);
+  if (!ready()) {
+    co_await wait_until_ready("submit_vetted");
   }
   ElapsedTimer timer;
   x23::Defer record_duration([&] {
@@ -738,7 +743,7 @@ MempoolCoordinatorRpc::schedulercoord_submit_vetted(
   auto commit_guard = std::make_shared<InstrumentedCoroGuard>(
       MempoolMetrics::instance().ingestion_commit_lock_wait_seconds,
       MempoolMetrics::instance().ingestion_commit_lock_hold_seconds,
-      &commit_lock_trace_, "submission auth");
+      commit_lock_trace_, "submission auth");
   x23::Dag submit_dag("schedulercoord_submit_vetted", default_threadpool());
 
   auto decode_node =
@@ -1667,9 +1672,10 @@ x23::Async<SchedulerProposalResult>
 MempoolCoordinatorRpc::schedulercoord_propose_block(BlockID parent_id,
                                                     ProposalContext context)
 {
+  const InflightCalls::Call call(propose_calls_);
   IngestionInterval ingestion_interval("propose", false);
-  while (!ready()) {
-    co_await ready_waiters_.wait(false);
+  if (!ready()) {
+    co_await wait_until_ready("propose");
   }
   if (context.protocol != 0) {
     co_return SchedulerProposalResult(
@@ -1930,12 +1936,13 @@ x23::Async<GenesisCeremonyResult>
 MempoolCoordinatorRpc::schedulercoord_commit_genesis_ceremony(
     GenesisCeremonyRequest request)
 {
+  const InflightCalls::Call call(genesis_ceremony_calls_);
   // Loading height 0 can complete before the event server and executors have
   // registered.  The coordinator is allowed to submit the ceremony as soon as
   // it observes that tip, so wait for the runtime just like ordinary block
   // proposal does instead of treating this startup race as a fatal invariant.
-  while (!ready()) {
-    co_await ready_waiters_.wait(false);
+  if (!ready()) {
+    co_await wait_until_ready("genesis ceremony");
   }
   auto result = [](GenesisCeremonyOutcome outcome) {
     return GenesisCeremonyResult(outcome);
@@ -2414,11 +2421,12 @@ x23::Async<SchedulerValidationResult>
 MempoolCoordinatorRpc::schedulercoord_validate_block(BlockID parent_id,
                                                      Proposal proposal)
 {
+  const InflightCalls::Call call(validate_calls_);
   IngestionInterval ingestion_interval("validate", false);
   // "Too late" is reserved for committed heights, so wait for the runtime as
   // proposal does rather than answer early.
-  while (!ready()) {
-    co_await ready_waiters_.wait(false);
+  if (!ready()) {
+    co_await wait_until_ready("validate");
   }
 
   ElapsedTimer timer;
@@ -2433,15 +2441,17 @@ MempoolCoordinatorRpc::schedulercoord_validate_block(BlockID parent_id,
   });
   // The open validation gate keeps commits, and so [last_committed_block_],
   // still from here on.
-  if (!(co_await increment_num_validations_in_progress())) {
-    StallWatchdog gate_watchdog(
-        std::format("validate for height {} waiting for the validation gate",
-                    proposal.header.block_height),
-        [this] { return describe_validation_gate(); });
-    do {
-      co_await wait_for_validation_gate_open();
-    } while (!(co_await increment_num_validations_in_progress()));
+  std::optional<StallWatchdog> gate_watchdog;
+  while (!(co_await increment_num_validations_in_progress())) {
+    if (!gate_watchdog) {
+      gate_watchdog.emplace(
+          std::format("validate for height {} waiting for the validation gate",
+                      proposal.header.block_height),
+          [this] { return describe_validation_gate(); });
+    }
+    co_await wait_for_validation_gate_open();
   }
+  gate_watchdog.reset();
   const BlockHeight committed_height =
       last_committed_block_.value.proposal_header.block_height;
   if (proposal.header.block_height <= committed_height) {
@@ -2996,6 +3006,7 @@ x23::Async<SchedulerCommitOutcome>
 MempoolCoordinatorRpc::schedulercoord_commit_block_impl(
     BlockID block_id, ConsensusValue expected_value)
 {
+  const InflightCalls::Call call(commit_calls_);
   MempoolMetrics::instance().commit_attempt_count.increment();
 
   const std::chrono::steady_clock::time_point commit_started_at =
@@ -3083,7 +3094,7 @@ MempoolCoordinatorRpc::schedulercoord_commit_block_impl(
   auto commit_guard = std::make_shared<InstrumentedCoroGuard>(
       MempoolMetrics::instance().block_commit_lock_wait_seconds,
       MempoolMetrics::instance().block_commit_lock_hold_seconds,
-      &commit_lock_trace_, "commit");
+      commit_lock_trace_, "commit");
   auto native_token_age_guard = std::make_shared<TracedCoroGuard>(
       scheduler_->native_token_age_lock_trace_, "commit");
   x23::Dag commit_dag("schedulercoord_commit_block", default_threadpool());
@@ -3476,6 +3487,8 @@ MempoolCoordinatorRpc::schedulercoord_commit_block_impl(
             last_committed_block_.value.proposal_header.block_height);
         MempoolMetrics::instance().current_block_height.record(
             last_committed_block_.value.proposal_header.block_height);
+        note_block_committed(
+            last_committed_block_.value.proposal_header.block_height);
         MempoolMetrics::instance().scheduler_pending_tx_count.record(
             scheduler_->size());
         MempoolMetrics::instance().scheduler_tx_cache_size.record(
@@ -3568,6 +3581,7 @@ MempoolCoordinatorRpc::auth_data_changed(
   CHECK(initialized_.load(std::memory_order_acquire));
   BlockHeight received =
       auth_callback_received_height_.load(std::memory_order_relaxed);
+  // Raise the recorded height to [height] unless a later one is already there.
   while (received < height &&
          !auth_callback_received_height_.compare_exchange_weak(
              received, height, std::memory_order_relaxed)) {
@@ -3665,8 +3679,8 @@ MempoolCoordinatorRpc::auth_data_changed(
   auth_data_height_.store(height);
   auth_data_height_.broadcast(&default_threadpool());
   info("applied auth data for height {}: {} key changes, re-verified {} "
-       "pending txs, removed {}, {:.1f} ms (waits: previous height {:.1f} ms, "
-       "commit_lock_ {:.1f} ms; authmempool_verify_transactions {:.1f} ms)",
+       "pending txs, removed {}, in {:.1f} ms (previous height {:.1f}, "
+       "commit_lock_ {:.1f}, verify {:.1f})",
        height, key_changes.size(), txs.size(), to_remove.size(),
        total_timer.elapsed() * 1e3, previous_height_wait_seconds * 1e3,
        commit_lock_wait_seconds * 1e3, verify_seconds * 1e3);
@@ -3680,6 +3694,56 @@ MempoolCoordinatorRpc::describe_transfer_progress(BlockHeight expected_height)
                      db_rpc_ != nullptr ? db_rpc_->describe_transfer_receipt()
                                         : std::string("no hog_db link"),
                      scheduler_->describe_transfer_locks());
+}
+
+x23::Async<void>
+MempoolCoordinatorRpc::wait_until_ready(const char *waiter)
+{
+  StallWatchdog watchdog(
+      std::format("{} waiting for the mempool to finish starting", waiter),
+      [this] {
+        return std::format("startup stage: {}", startup_stage_.load());
+      });
+  while (!ready()) {
+    co_await ready_waiters_.wait(false);
+  }
+}
+
+void
+MempoolCoordinatorRpc::note_block_committed(
+    BlockHeight height, std::chrono::steady_clock::duration threshold)
+{
+  auto watchdog = std::make_unique<StallWatchdog>(
+      std::format("chain waiting for height {} to commit", height + 1),
+      [this, height] { return describe_stalled_chain(height); }, threshold);
+  std::unique_ptr<StallWatchdog> previous;
+  {
+    std::scoped_lock lock(chain_progress_mutex_);
+    previous = std::exchange(chain_progress_watchdog_, std::move(watchdog));
+  }
+  // [previous] unregisters here, outside the lock, and logs "stall cleared"
+  // if it warned.
+}
+
+std::string
+MempoolCoordinatorRpc::describe_stalled_chain(BlockHeight committed)
+{
+  return std::format(
+      "\n  transfers: {}"
+      "\n  auth: {}"
+      "\n  validation gate: {}"
+      "\n  block caches: nominated_block_cache_lock_ {}; "
+      "validated_block_cache_lock_ {}"
+      "\n  coordinator calls: {}; {}; {}; {}; {}"
+      "\n  startup stage: {}"
+      "\n  thread pool: {}",
+      describe_transfer_progress(committed), describe_auth_progress(committed),
+      describe_validation_gate(), nominated_block_cache_lock_trace_.describe(),
+      validated_block_cache_lock_trace_.describe(),
+      submit_calls_.describe("submit"), propose_calls_.describe("propose"),
+      validate_calls_.describe("validate"), commit_calls_.describe("commit"),
+      genesis_ceremony_calls_.describe("genesis ceremony"),
+      startup_stage_.load(), thread_pool_probe_.describe());
 }
 
 } // namespace hogd

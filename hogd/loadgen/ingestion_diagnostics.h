@@ -14,16 +14,17 @@
 #include "x23/corosync.h"
 
 namespace hogd {
-// A CoroGuard that records how long it waited for and held its lock. With an
-// [owner] trace, it also records itself as the lock's holder under the name
-// [holder] (a string literal) while it holds the lock, so a stall report can
-// say who has the lock a stuck coroutine is waiting for.
+// A CoroGuard that records how long it waited for and held its lock, and,
+// given an [owner] trace, records [holder] (a string literal) there while it
+// holds the lock.
 class InstrumentedCoroGuard {
 public:
+  InstrumentedCoroGuard(Metrics::Histogram &wait, Metrics::Histogram &hold)
+    : wait_(wait), hold_(hold)
+  {}
   InstrumentedCoroGuard(Metrics::Histogram &wait, Metrics::Histogram &hold,
-                        LockOwnerTrace *owner = nullptr,
-                        const char *holder = nullptr)
-    : wait_(wait), hold_(hold), owner_(owner), holder_(holder)
+                        LockOwnerTrace &owner, const char *holder)
+    : wait_(wait), hold_(hold), owner_(&owner), holder_(holder)
   {}
   InstrumentedCoroGuard(const InstrumentedCoroGuard &) = delete;
   InstrumentedCoroGuard &operator=(const InstrumentedCoroGuard &) = delete;
@@ -72,64 +73,9 @@ private:
   x23::CoroGuard guard_;
   Metrics::Histogram &wait_;
   Metrics::Histogram &hold_;
-  LockOwnerTrace *owner_;
-  const char *holder_;
+  LockOwnerTrace *owner_ = nullptr;
+  const char *holder_ = nullptr;
   std::optional<ElapsedTimer> held_;
-};
-
-// A CoroGuard that records [holder] (a string literal) as its lock's holder
-// in [owner] while it holds the lock, for stall reports. Clears the record
-// before unlocking, so it can never erase the next holder's.
-class TracedCoroGuard {
-public:
-  TracedCoroGuard(LockOwnerTrace &owner, const char *holder)
-    : owner_(owner), holder_(holder)
-  {}
-  TracedCoroGuard(const TracedCoroGuard &) = delete;
-  TracedCoroGuard &operator=(const TracedCoroGuard &) = delete;
-  ~TracedCoroGuard() { reset(); }
-  struct AwaitAcquire {
-    decltype(std::declval<x23::CoroGuard &>()(
-        std::declval<x23::CoroLock &>())) inner;
-    TracedCoroGuard &owner;
-    bool await_ready() noexcept { return inner.await_ready(); }
-    void await_suspend(x23::CoroHandle handle) const noexcept
-    {
-      inner.await_suspend(handle);
-    }
-    void await_resume()
-    {
-      inner.await_resume();
-      owner.held_ = true;
-      owner.owner_.acquired(owner.holder_);
-    }
-  };
-  AwaitAcquire operator()(x23::CoroLock &lock)
-  {
-    return {.inner = guard_(lock), .owner = *this};
-  }
-  // Renames the holder, for a guard handed from one piece of code to
-  // another; the hold time restarts.
-  void relabel(const char *holder)
-  {
-    holder_ = holder;
-    if (held_)
-      owner_.acquired(holder_);
-  }
-  void reset()
-  {
-    if (held_) {
-      owner_.released();
-      held_ = false;
-    }
-    guard_.reset();
-  }
-
-private:
-  x23::CoroGuard guard_;
-  LockOwnerTrace &owner_;
-  const char *holder_;
-  bool held_ = false;
 };
 
 // Intervals use the same monotonic clock on the mempool host. No cross-host
