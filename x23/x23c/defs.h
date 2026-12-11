@@ -211,6 +211,7 @@ void yyerror(YYLTYPE *loc, XdrCtx *, string, bool warn_only = false);
 
 std::string gen_hh(vector<Definition> *defs, string const &header);
 std::string gen_ts(vector<Definition> *defs, string const &header);
+std::string gen_c(vector<Definition> *defs, string const &header);
 
 struct Join {
   string str_;
