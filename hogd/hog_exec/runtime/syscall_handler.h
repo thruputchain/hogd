@@ -5,6 +5,7 @@
 #include <exception>
 #include <memory>
 #include <optional>
+#include <set>
 #include <span>
 #include <type_traits>
 #include <utility>
@@ -64,6 +65,9 @@ template<typename T> struct StorageRead {
   SyscallStatus<T> result;
   GasAmount load_gas;
 };
+
+// Past RCQ block searches a transaction has made, by key and search start.
+using RcqBlockLookupSet = std::set<std::pair<FrameItemKey::Bytes, uint64_t>>;
 
 // TODO(geoff): root_invoke() validates any incoming contract code blobs.
 // We may later do that validation preemptively in the coordinator.
@@ -449,7 +453,7 @@ public:
 
   // === Retrocausal Queue syscalls ===
   // Both report the load gas of the key's committed item, as get_bytestring()
-  // does.
+  // does; consume also reports its past-block search (#4755).
   [[nodiscard]] x23::Async<SystemStatus<StorageRead<void>>>
   retrocausal_queue_insert(StorageKeyContractData const &key,
                            std::span<const std::byte> queue_entry);
@@ -590,6 +594,9 @@ private:
   // note_deployment_load() and
   // StorageSnapshotCache::try_get_deployed_contract().
   FlatKeySet<ContractLoadKey> loaded_contracts_;
+  // Likewise the past RCQ block searches it has made. See
+  // load_next_queue_entry().
+  RcqBlockLookupSet rcq_block_lookups_;
 
   inline static bool debug_force_commit_abort_{false};
 

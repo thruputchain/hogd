@@ -2087,11 +2087,25 @@ retrocausal_queue_item_from_view(
   co_return item_view->get<RetrocausalQueueItem>();
 }
 
-x23::Async<SystemStatus<SyscallStatus<QueueEntry>>>
+x23::Async<SystemStatus<StorageRead<QueueEntry>>>
 load_next_queue_entry(RetrocausalQueueItem &queue_item,
+                      FrameItemKey const &item_key,
+                      RcqBlockLookupSet &block_lookups,
                       ExecutionModeData &execution_mode_data,
                       bool advance_cursor)
 {
+  using Read = StorageRead<QueueEntry>;
+
+  // get_next_item() starts with a past-block search, a database read separate
+  // from the item load (#4755). Price it as note_item_load() prices a load:
+  // kDBRPCCost the first time this transaction searches this key from this
+  // block, whether or not the block cache happens to hold the answer.
+  GasAmount lookup_gas = 0;
+  if (auto index = queue_item.past_block_lookup_index();
+      index && block_lookups.emplace(item_key.bytes(), *index).second) {
+    lookup_gas = kDBRPCCost;
+  }
+
   auto entry =
       co_await queue_item.get_next_item(execution_mode_data, advance_cursor);
   if (!entry.has_value()) {
@@ -2106,7 +2120,7 @@ load_next_queue_entry(RetrocausalQueueItem &queue_item,
   // rather than dropping it behind a read-limit error (#3611). The pointer
   // aliases into owned storage and is copied here into the syscall result.
   if (const QueueEntry *value = entry.value()) {
-    co_return *value;
+    co_return Read{*value, lookup_gas};
   }
 
   // No entry resolved. If that is because a concurrent read hit the per-tx
@@ -2115,12 +2129,15 @@ load_next_queue_entry(RetrocausalQueueItem &queue_item,
   // (#2894). This is a dedicated resource-limit code contracts can handle as a
   // stop condition, not a malformed-input error.
   if (observation_cap_exceeded(execution_mode_data)) {
-    co_return SyscallError{
-        SyscallErrorCode::kSyscallErrorCodeRetrocausalQueueReadLimitReached};
+    co_return Read{SyscallError{
+                       SyscallErrorCode::
+                           kSyscallErrorCodeRetrocausalQueueReadLimitReached},
+                   lookup_gas};
   }
 
-  co_return SyscallError{
-      SyscallErrorCode::kSyscallErrorCodeNoRetrocausalQueueEntry};
+  co_return Read{
+      SyscallError{SyscallErrorCode::kSyscallErrorCodeNoRetrocausalQueueEntry},
+      lookup_gas};
 }
 
 // A read never converts a key, so a non-queue base is wrong-type input
@@ -2208,7 +2225,8 @@ SystemCallHandler::retrocausal_queue_consume(StorageKeyContractData const &key,
       load_gas = note_item_load(item_key);
     }
     auto entry =
-        co_await load_next_queue_entry(*queue_item, execution_mode_data_,
+        co_await load_next_queue_entry(*queue_item, item_key,
+                                       rcq_block_lookups_, execution_mode_data_,
                                        advance_cursor);
     if (!entry.has_value()) {
       co_return entry.error();
@@ -2216,7 +2234,8 @@ SystemCallHandler::retrocausal_queue_consume(StorageKeyContractData const &key,
     if (advance_cursor) {
       item_view->sync_retrocausally_consumed(*queue_item);
     }
-    co_return Read{std::move(entry.value()), load_gas};
+    auto &[result, lookup_gas] = entry.value();
+    co_return Read{std::move(result), load_gas + lookup_gas};
   }
 
   // A key holding another written type is not a queue and fetches nothing.
@@ -2267,19 +2286,21 @@ SystemCallHandler::retrocausal_queue_consume(StorageKeyContractData const &key,
     }
     load_gas += note_item_load(item_key);
   }
-  auto entry = co_await load_next_queue_entry(*local_item, execution_mode_data_,
-                                              advance_cursor);
+  auto entry =
+      co_await load_next_queue_entry(*local_item, item_key, rcq_block_lookups_,
+                                     execution_mode_data_, advance_cursor);
   if (!entry.has_value()) {
     co_return entry.error();
   }
-  if (advance_cursor && entry.value().has_value()) {
+  auto &[result, lookup_gas] = entry.value();
+  if (advance_cursor && result.has_value()) {
     auto set_status = item_view->set(*local_item);
     if (!set_status.has_value()) {
-      co_return Read{set_status.error(), load_gas};
+      co_return Read{set_status.error(), load_gas + lookup_gas};
     }
     item_view->sync_retrocausally_consumed(*local_item);
   }
-  co_return Read{std::move(entry.value()), load_gas};
+  co_return Read{std::move(result), load_gas + lookup_gas};
 }
 
 // == Native token syscalls ==

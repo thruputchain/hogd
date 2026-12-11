@@ -238,30 +238,7 @@ RetrocausalQueueItem::get_next_item(ExecutionModeData &execution_mode_data,
 {
   assert(base_.is_loaded() || queue_delta_.replace);
   // Step 1: try consume from past blocks
-  // the index where we start searching from
-  uint64_t block_index = 0;
-  uint64_t partial_consume_quantity = 0;
-  if (queue_delta_.consume) {
-    block_index = queue_delta_.consume->past_block_consume
-                      .max_fully_consumed_block_number +
-                  1;
-    partial_consume_quantity =
-        queue_delta_.consume->past_block_consume.partial_consumed_number;
-  }
-  else {
-    // If we don't have a consume delta yet, then we're starting from
-    // wherever things left off according to the snapshot.
-    if (!queue_delta_.replace &&
-        base_.base_item().type() == ItemViewType::kRetrocausalQueue) {
-      auto const &meta = base_.base_item().retrocausal_queue_metadata();
-      block_index = meta.consume_state.max_fully_consumed_block_number + 1;
-      partial_consume_quantity = meta.consume_state.partial_consumed_number;
-    }
-    else {
-      block_index = 1;
-      partial_consume_quantity = 0;
-    }
-  }
+  auto const [block_index, partial_consume_quantity] = past_block_cursor();
 
   auto next_block_status = co_await get_next_block(block_index);
   if (!next_block_status.has_value()) {
@@ -421,6 +398,39 @@ RetrocausalQueueItem::insert_entry(QueueEntry const &entry)
   }
   queue_delta_.insert.added_entries.push_back(entry);
   return {};
+}
+
+RetrocausalQueueItem::PastBlockCursor
+RetrocausalQueueItem::past_block_cursor() const
+{
+  if (queue_delta_.consume) {
+    auto const &past = queue_delta_.consume->past_block_consume;
+    return {.block_index = past.max_fully_consumed_block_number + 1,
+            .partial_consume_quantity = past.partial_consumed_number};
+  }
+  // If we don't have a consume delta yet, then we're starting from
+  // wherever things left off according to the snapshot.
+  if (!queue_delta_.replace &&
+      base_.base_item().type() == ItemViewType::kRetrocausalQueue) {
+    auto const &meta = base_.base_item().retrocausal_queue_metadata();
+    return {.block_index =
+                meta.consume_state.max_fully_consumed_block_number + 1,
+            .partial_consume_quantity =
+                meta.consume_state.partial_consumed_number};
+  }
+  return {.block_index = 1, .partial_consume_quantity = 0};
+}
+
+std::optional<uint64_t>
+RetrocausalQueueItem::past_block_lookup_index() const
+{
+  // Mirrors get_next_block(): a replaced queue, or a key whose committed value
+  // is not a queue, has no past blocks to search.
+  if (queue_delta_.replace ||
+      base_.base_item().type() != ItemViewType::kRetrocausalQueue) {
+    return std::nullopt;
+  }
+  return past_block_cursor().block_index;
 }
 
 x23::MaybeAsync<SystemStatus<const RetrocausalQueueBlock *>>
