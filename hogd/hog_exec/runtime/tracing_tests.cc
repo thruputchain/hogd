@@ -68,9 +68,8 @@ TEST_F(TracingTest, Sha256Repeated)
   x23::Vec<uint8_t, 0xffffffff> data = {1, 2, 3, 4, 5};
 
   auto handler = make_new_system_call_handler(
-      Transaction{.invocation =
-                      client.make_invocation<u8"sha256_repeated">(10000, n,
-                                                                  data),
+      Transaction{.invocation = client.make_invocation<u8"sha256_repeated">(
+                      kReplayNonceCost + 10000, n, data),
                   .uniquifier = make_new_uniquifier()},
       *runtime_context_);
   handler.enable_tracing();
@@ -221,9 +220,8 @@ TEST_F(TracingTest, NoSyscallTest)
   setup_grant_storage_token(contract_addr, 1'000'000'000);
 
   auto handler = make_new_system_call_handler(
-      Transaction{.invocation =
-                      client.make_invocation<u8"run_test">(10000,
-                                                           uint64_t{12345}),
+      Transaction{.invocation = client.make_invocation<u8"run_test">(
+                      kReplayNonceCost + 10000, uint64_t{12345}),
                   .uniquifier = make_new_uniquifier()},
       *runtime_context_);
   handler.enable_tracing();

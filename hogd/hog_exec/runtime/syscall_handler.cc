@@ -267,6 +267,11 @@ SystemCallHandler::perform_initial_validation()
            permitted);
       return {InvokeError{InvokeErrorCode::ValidationFailure}, 0};
     }
+    // Nor may it budget less than the replay-nonce charge charged below.
+    if (tx_uniquifier_.has_value() &&
+        root_invocation_->gas_limit < kReplayNonceCost) {
+      return {InvokeError{InvokeErrorCode::ValidationFailure}, 0};
+    }
   }
 
   // Without this gate an oversized attachment set fails only at commit, where
@@ -320,6 +325,11 @@ SystemCallHandler::perform_initial_validation()
     }
     newly_created_contracts_ = std::move(*res);
 
+    // Every admitted transaction consumes its nonce, even if its body fails,
+    // so it prepays that nonce's eventual replay-cache prune here.
+    if (tx_uniquifier_.has_value()) {
+      gas_consumed += kReplayNonceCost;
+    }
     return {InvokeStatus<void>{}, gas_consumed};
   } catch (std::bad_alloc const &) {
     return {InvokeError{InvokeErrorCode::Unrecoverable}, 0};
@@ -340,9 +350,10 @@ x23::Async<InvokeResult>
 SystemCallHandler::root_invoke()
 {
   // TODO(geoff): gas cost calibration -- verification gas is hardwired to 0
-  // today. Both paths already record it: the failure branch reports it
-  // directly, and the success path deducts it from the frame's available gas
-  // and adds it back into the final gas_consumed_.
+  // today; the success path charges only kReplayNonceCost. Both paths already
+  // record it: the failure branch reports it directly, and the success path
+  // deducts it from the frame's available gas and adds it back into the final
+  // gas_consumed_.
   auto [initial_validation_res, initial_validation_gas_consumed] =
       perform_initial_validation();
   if (!initial_validation_res.has_value()) {

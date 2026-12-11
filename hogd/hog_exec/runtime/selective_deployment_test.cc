@@ -27,6 +27,7 @@
 #include "hogd/hog_exec/components/contract_trait.h"
 #include "hogd/hog_exec/precompiles/native_contract_builder.h"
 #include "hogd/hog_exec/runtime/contract_trait_client.h"
+#include "hogd/hog_exec/runtime/gas_cost_table.h"
 #include "hogd/hog_exec/runtime/item/deployed_contract.h"
 #include "hogd/hog_exec/runtime/multiplexed_context.h"
 #include "hogd/hog_exec/runtime/native_contract_test_framework.h"
@@ -638,7 +639,8 @@ TEST_F(SelectiveDeploymentTest, InvokeOfUnregisteredContractTypeIsUnrecoverable)
   auto res = handler.root_invoke()();
   ASSERT_FALSE(res.is_root_success());
   EXPECT_EQ(res.result_.error(), InvokeError{InvokeErrorCode::Unrecoverable});
-  EXPECT_EQ(res.gas_consumed_, 0U);
+  // Only initial validation's replay-nonce charge; the frame never ran.
+  EXPECT_EQ(res.gas_consumed_, kReplayNonceCost);
 }
 
 // A contract whose serialized code row exceeds one RAMDB item deploys
