@@ -93,11 +93,9 @@ public:
   // negative lookup.
   [[nodiscard]] x23::MaybeAsync<SystemStatus<const ContractCacheEntry *>>
   try_get_contract_entry(SHA256Hash const &hash);
-  // The deployment at `addr`, then its code, each looked up only if
-  // `loads.loaded` holds it or a new load is left for it, whether the cache or
-  // the database answers. If the code is not looked up, the entry's
-  // back-pointer is only what an earlier lookup left. `loads.loaded` must
-  // outlive the lookup.
+  // The deployment at [addr], then its code, each looked up only if [loads]
+  // allows, cached or not; if the code is not, its back-pointer is only what
+  // an earlier lookup left. [loads].loaded must outlive the lookup.
   [[nodiscard]] x23::MaybeAsync<SystemStatus<DeployedContractLookup>>
   try_get_deployed_contract(ContractAddress const &addr, ContractLoads loads);
   // The deployment at addr from the same cache entry, without fetching its
@@ -190,7 +188,7 @@ private:
   [[nodiscard]] x23::Async<SystemStatus<const ContractCacheEntry *>>
   load_contract_entry(SHA256Hash hash);
   // Fetches the deployment too unless [code_hash], its hash in the cache entry,
-  // is given, in which case its code has been added to [loads].
+  // is given; then its code, if [loads] allows.
   [[nodiscard]] x23::Async<SystemStatus<DeployedContractLookup>>
   load_deployed_contract(ContractAddress addr, const SHA256Hash *code_hash,
                          ContractLoads loads);

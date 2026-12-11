@@ -163,7 +163,6 @@ StorageSnapshotCache::load_deployed_contract(ContractAddress addr,
                                              ContractLoads loads)
 {
   size_t db_rpcs = 0;
-  bool with_code = true;
   if (code_hash == nullptr) {
     auto deployed = co_await load_deployed_contract_hash(addr);
     if (!deployed) {
@@ -174,13 +173,14 @@ StorageSnapshotCache::load_deployed_contract(ContractAddress addr,
       co_return DeployedContractLookup{.db_rpcs = db_rpcs};
     }
     code_hash = &(*deployed)->hash;
-    with_code = take_load(loads, ContractLoadKey::code(*code_hash));
   }
 
-  // Warm + translate the contract code, then back-point at its entry in
-  // place, unless a concurrent load already did (it names the same entry).
+  // Warm + translate the contract code if [loads] allows, then back-point at
+  // its entry in place, unless a concurrent load already did (it names the
+  // same entry). The cache probe is try_get_contract_entry()'s, split out to
+  // tell a hit from a database read.
   const ContractCacheEntry *entry = nullptr;
-  if (with_code) {
+  if (take_load(loads, ContractLoadKey::code(*code_hash))) {
     bool hit = false;
     {
       auto [code, sl] = contract_cache_.find_shared(*code_hash);

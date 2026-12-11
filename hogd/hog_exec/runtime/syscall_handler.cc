@@ -1461,7 +1461,7 @@ SystemCallHandler::resolve_runtime(ContractAddress const &addr)
 {
   // Check the snapshot for a deployed contract; on a hit, the returned entry
   // carries the back-pointer to its (eagerly translated) code. The lookup
-  // records the deployment and code it loads.
+  // records the deployment and code it loads; two new loads cover both.
   auto lookup = co_await snapshot_cache_.try_get_deployed_contract(
       addr, ContractLoads{.loaded = loaded_contracts_, .new_loads = 2});
   if (!lookup) {
