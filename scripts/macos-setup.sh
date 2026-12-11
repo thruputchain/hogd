@@ -30,9 +30,16 @@ echo "Checking Homebrew dependencies..."
 
 # Required Homebrew packages. The toolchain and Python are versioned formulas:
 # Homebrew moves the unversioned llvm, lld and python to each new release, so
-# the compiler under -Werror changed whenever the runner image did. llvm@ and
-# lld@ must share a version (see LLVM_PREFIX in Makefile); the macos-env.sh
-# heredoc below names the same kegs.
+# the compiler under -Werror changed whenever the runner image did. llvm@21 and
+# python@3.14 ship in the macOS CI image. llvm@ and lld@ must share a version
+# (see LLVM_PREFIX in Makefile); the macos-env.sh heredoc below names the same
+# kegs.
+#
+# This does not run `brew update`, so CI installs with the image's Homebrew
+# and leaves the image's packages alone. Updating Homebrew there upgrades
+# shared libraries such as lz4, and lz4 1.11 deprecates an API RocksDB calls,
+# which -Werror rejects. Everything installed here pours without upgrading an
+# installed dependency; ccache, whose bottle would, is installed further down.
 BREW_PACKAGES=(
   "llvm@21"     # clang-21, libc++ (the clang Linux CI uses)
   "lld@21"      # LLVM linker (separate from llvm package on Homebrew)
@@ -47,7 +54,6 @@ BREW_PACKAGES=(
   "lz4"         # Compression
   "zstd"        # Compression
   "snappy"      # Compression (for RocksDB)
-  "ccache"      # CCache (for faster builds)
   "sccache"     # Native Rust compiler cache
 )
 
@@ -60,15 +66,34 @@ done
 
 if [ ${#MISSING_PACKAGES[@]} -gt 0 ]; then
   echo "Installing missing packages: ${MISSING_PACKAGES[*]}"
-  # The macOS CI images ship a Homebrew with auto-update off that predates
-  # their formula data. Homebrew before 2026-04-13 crashes ("undefined method
-  # '[]' for nil" in Utils::Bottles.load_tab) pouring a bottle whose receipt
-  # has no built_on, such as ca-certificates 2026-12-03, which ccache and
-  # python@3.14 depend on. Update Homebrew itself before it pours anything.
-  brew update
   brew install "${MISSING_PACKAGES[@]}"
 else
   echo "All Homebrew packages installed."
+fi
+
+# ccache comes from its official macOS release, not Homebrew. Its Homebrew
+# bottle needs openssl@4 and newer ca-certificates, lz4 and zstd. The CI
+# image's Homebrew predates 2026-04-13 and crashes pouring ca-certificates
+# 2026-12-03 ("undefined method '[]' for nil" in Utils::Bottles.load_tab),
+# and a newer lz4 breaks the RocksDB build. The release binary links only
+# system libraries. It goes into cargo's bin directory, as the cargo-installed
+# tools below do, which is on PATH and, in CI, on the cache volume.
+CCACHE_VERSION=4.14.4
+CCACHE_SHA256=de1429cbcd37d761c5b01153aa99f6f7df7b9a6796d0bd6661bea72782954c72
+if command -v ccache >/dev/null 2>&1 && ccache --version | head -n 1 | grep -qx "ccache version ${CCACHE_VERSION}"; then
+  echo "ccache ${CCACHE_VERSION} already installed"
+else
+  echo "Installing ccache ${CCACHE_VERSION}..."
+  CCACHE_TMP="$(mktemp -d)"
+  CCACHE_TARBALL="$CCACHE_TMP/ccache-${CCACHE_VERSION}-darwin.tar.gz"
+  curl -fsSL --retry 3 -o "$CCACHE_TARBALL" \
+    "https://github.com/ccache/ccache/releases/download/v${CCACHE_VERSION}/ccache-${CCACHE_VERSION}-darwin.tar.gz"
+  echo "${CCACHE_SHA256}  ${CCACHE_TARBALL}" | shasum -a 256 -c -
+  tar -xzf "$CCACHE_TARBALL" -C "$CCACHE_TMP"
+  CCACHE_BIN_DIR="${CARGO_INSTALL_ROOT:-${CARGO_HOME:-$HOME/.cargo}}/bin"
+  mkdir -p "$CCACHE_BIN_DIR"
+  install -m 755 "$CCACHE_TMP/ccache-${CCACHE_VERSION}-darwin/ccache" "$CCACHE_BIN_DIR/ccache"
+  rm -rf "$CCACHE_TMP"
 fi
 
 # Set up Python virtual environment
