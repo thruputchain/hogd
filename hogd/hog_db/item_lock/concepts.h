@@ -6,6 +6,7 @@
 
 #include "db_conflict.hh"
 #include "hogd/base/types.h"
+#include "hogd/container/merkle/allocator.h"
 #include "hogd/hog_db/hog_db_dao.h"
 #include "hogd/hog_db/hog_types.h"
 #include "hogd/hog_db/status.h"
@@ -22,8 +23,9 @@ class ChangeSet;
 // a uniquifier is expired and to lazily load chunks of replay caches.
 struct LockContext {
   LockContext(HogDbDAO *dao, BlockHeight block_height, const ItemKey &key,
-              const StorageCostModel *cost_model)
-    : dao(dao), block_height(block_height), key(key), cost_model(cost_model)
+              const StorageCostModel *cost_model, ValueArena *arena = nullptr)
+    : dao(dao), block_height(block_height), key(key), cost_model(cost_model),
+      arena(arena)
   {}
 
   HogDbDAO *dao;
@@ -40,6 +42,11 @@ struct LockContext {
   // here before returning kConflict (#2759). Wired from InvokeTX through
   // BlockTX::lock/modify_lock.
   std::optional<DbConflictCode> *conflict_reason = nullptr;
+
+  // Where committed lock state keeps memory that must live as long as the
+  // block's lock map (see ConcurrentMap::value_arena()). BlockTX passes it
+  // when committing a change to item_locks_.
+  ValueArena *arena;
 
   // Records the conflict reason (if a sink is attached) and returns the
   // generic conflict error, so leaf sites stay one-liners:
