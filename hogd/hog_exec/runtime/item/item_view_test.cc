@@ -777,7 +777,6 @@ TEST_F(ItemViewTest, ReplacementItemPreservesConcurrentConsumeDelta)
 TEST_F(ItemViewTest, ReplacementItemNeedsNoSnapshotForOwnEntries)
 {
   auto replacement = RetrocausalQueueItem::make_replacement_item(nullptr, {});
-  EXPECT_FALSE(replacement.has_base_item());
   EXPECT_TRUE(replacement.next_read_needs_base_item())
       << "with no entries of its own, a read reaches concurrent entries";
 

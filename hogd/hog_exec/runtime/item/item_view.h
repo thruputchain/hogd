@@ -110,7 +110,6 @@ public:
   make_replacement_item(const SnapshotStorageItem *base_item,
                         x23::Vec<QueueEntry> consumed_entries);
 
-  bool has_base_item() const { return base_item_ != nullptr; }
   // Whether the next read reaches concurrent entries without the snapshot
   // they come from. A replacement queue reads its own inserts before
   // concurrent entries, so it needs the snapshot only once those run out.

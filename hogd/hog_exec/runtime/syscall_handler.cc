@@ -2038,20 +2038,6 @@ get_retrocausally_consumed_entries(ExecutionModeData &execution_mode_data,
   co_return co_await base_item.get_retrocausally_consumed_entries(count);
 }
 
-x23::Async<SystemStatus<void>>
-attach_queue_base(RetrocausalQueueItem &queue_item,
-                  StorageSnapshotCache &snapshot_cache,
-                  FrameItemKey const &item_key)
-{
-  UnmodifiedItem unmodified_item;
-  auto load_status = co_await unmodified_item.load(snapshot_cache, item_key);
-  if (!load_status.has_value()) {
-    co_return load_status.error();
-  }
-  queue_item.set_base_item(unmodified_item.base_item());
-  co_return SystemStatus<void>{};
-}
-
 // Empty queue for a key this transaction replaced, keeping the consumed count
 // so no entry is consumed twice. HogDb consumes the committed queue, so the
 // snapshot is loaded only to recover entries already consumed from it.
@@ -2079,19 +2065,6 @@ make_replaced_key_queue_item(FrameItemKey const &item_key,
                                                   retrocausally_consumed_count);
   co_return RetrocausalQueueItem::make_replacement_item(
       &unmodified_item.base_item(), std::move(consumed));
-}
-
-// A replacement queue is built without its snapshot; a read that reaches
-// concurrent entries needs it.
-x23::MaybeAsync<SystemStatus<void>>
-ensure_queue_base(RetrocausalQueueItem &queue_item,
-                  StorageSnapshotCache &snapshot_cache,
-                  FrameItemKey const &item_key)
-{
-  if (!queue_item.next_read_needs_base_item()) {
-    return SystemStatus<void>{};
-  }
-  return attach_queue_base(queue_item, snapshot_cache, item_key);
 }
 
 x23::Async<SystemStatus<SyscallStatus<RetrocausalQueueItem *>>>
@@ -2199,11 +2172,17 @@ SystemCallHandler::queue_load_gas(ItemView &item_view, FrameItemKey const &key)
                                                           : 0;
 }
 
-GasAmount
-SystemCallHandler::queue_base_load_gas(RetrocausalQueueItem const &queue_item,
-                                       FrameItemKey const &key)
+x23::Async<SystemStatus<GasAmount>>
+SystemCallHandler::attach_queue_base(RetrocausalQueueItem &queue_item,
+                                     FrameItemKey const &key)
 {
-  return queue_item.next_read_needs_base_item() ? note_item_load(key) : 0;
+  UnmodifiedItem unmodified_item;
+  auto load_status = co_await unmodified_item.load(snapshot_cache_, key);
+  if (!load_status.has_value()) {
+    co_return load_status.error();
+  }
+  queue_item.set_base_item(unmodified_item.base_item());
+  co_return note_item_load(key);
 }
 
 x23::Async<SystemStatus<StorageRead<void>>>
@@ -2253,11 +2232,13 @@ SystemCallHandler::retrocausal_queue_consume(StorageKeyContractData const &key,
   const bool advance_cursor = !peek;
 
   if (auto *queue_item = item_view->get<RetrocausalQueueItem>()) {
-    const GasAmount load_gas = queue_base_load_gas(*queue_item, item_key);
-    if (auto attached =
-            co_await ensure_queue_base(*queue_item, snapshot_cache_, item_key);
-        !attached.has_value()) {
-      co_return attached.error();
+    GasAmount load_gas = 0;
+    if (queue_item->next_read_needs_base_item()) {
+      auto attached = co_await attach_queue_base(*queue_item, item_key);
+      if (!attached.has_value()) {
+        co_return attached.error();
+      }
+      load_gas = attached.value();
     }
     auto entry =
         co_await load_next_queue_entry(*queue_item, execution_mode_data_,
@@ -2311,11 +2292,12 @@ SystemCallHandler::retrocausal_queue_consume(StorageKeyContractData const &key,
     local_item.emplace(std::move(replaced.value()));
   }
 
-  load_gas += queue_base_load_gas(*local_item, item_key);
-  if (auto attached =
-          co_await ensure_queue_base(*local_item, snapshot_cache_, item_key);
-      !attached.has_value()) {
-    co_return attached.error();
+  if (local_item->next_read_needs_base_item()) {
+    auto attached = co_await attach_queue_base(*local_item, item_key);
+    if (!attached.has_value()) {
+      co_return attached.error();
+    }
+    load_gas += attached.value();
   }
   auto entry = co_await load_next_queue_entry(*local_item, execution_mode_data_,
                                               advance_cursor);

@@ -1254,10 +1254,13 @@ private:
         const bool advance = rng_.chance(80);
         const size_t reads = 1 + rng_.below(3);
         for (size_t i = 0; i < reads; ++i) {
-          QueueView probe = data.type == DataView::Type::kQueue ? data.queue
-                            : data.type == DataView::Type::kDeleted
-                                ? replacement_queue(data)
-                                : QueueView{};
+          QueueView probe;
+          if (data.type == DataView::Type::kQueue) {
+            probe = data.queue;
+          }
+          else if (data.type == DataView::Type::kDeleted) {
+            probe = replacement_queue(data);
+          }
           if (!read_next(probe, queue_base(a, k), advance,
                          concurrent_reader(tx, a, k))) {
             break;
@@ -1545,13 +1548,15 @@ validate(Chain &chain, BackgroundCommitWorker &worker, BlockHeight height,
         if (delta.kind != KeyDelta::Kind::kQueue) {
           continue;
         }
-        auto *current =
-            delta.queue.consume.status() == RetrocausalQueueConsume::kRcqConsume
-                ? &delta.queue.consume.delta()->current_block_consumed
-            : delta.queue.consume.status() ==
-                    RetrocausalQueueConsume::kRcqReplaceConsume
-                ? &delta.queue.consume.current_block_consumed()
-                : nullptr;
+        auto &consume = delta.queue.consume;
+        decltype(&consume.current_block_consumed()) current = nullptr;
+        if (consume.status() == RetrocausalQueueConsume::kRcqConsume) {
+          current = &consume.delta()->current_block_consumed;
+        }
+        else if (consume.status() ==
+                 RetrocausalQueueConsume::kRcqReplaceConsume) {
+          current = &consume.current_block_consumed();
+        }
         if (current != nullptr) {
           std::vector<QueueEntry> consumed(current->begin(), current->end());
           rng.shuffle(consumed);
