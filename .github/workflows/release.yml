@@ -80,12 +80,6 @@ jobs:
       - name: Cargo Fetch
         run: ./scripts/fetch.sh
 
-      # The static libcrypto that HOGD_STATIC_DEPS links needs libjitterentropy.a.
-      - name: Install static link dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libjitterentropy3-dev
-
       - name: Build GCC Release
         run: |
           ./scripts/build.sh \

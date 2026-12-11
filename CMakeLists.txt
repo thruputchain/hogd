@@ -148,26 +148,6 @@ if(HOGD_STATIC_DEPS)
     "  set_target_properties(Snappy::snappy PROPERTIES\n"
     "    IMPORTED_LOCATION \"${HOGD_SNAPPY_LIBRARY}\")\n"
     "endif()\n")
-
-  # Subdirectories reuse these OpenSSL targets. The static libcrypto also needs
-  # the libraries `pkg-config --static --libs libcrypto` lists. FindOpenSSL
-  # adds some of them to both targets by bare name, and the linker resolves a
-  # bare zstd to libzstd.so, so replace it with the static library.
-  set(OPENSSL_USE_STATIC_LIBS TRUE)
-  find_package(OpenSSL REQUIRED)
-  find_package(ZLIB REQUIRED)
-  find_library(HOGD_ZSTD_LIBRARY zstd REQUIRED)
-  find_library(HOGD_JITTERENTROPY_LIBRARY jitterentropy REQUIRED)
-  foreach(hogd_openssl_target IN ITEMS OpenSSL::SSL OpenSSL::Crypto)
-    get_target_property(hogd_openssl_deps ${hogd_openssl_target} INTERFACE_LINK_LIBRARIES)
-    if(hogd_openssl_deps)
-      list(TRANSFORM hogd_openssl_deps REPLACE "^zstd$" "${HOGD_ZSTD_LIBRARY}")
-      set_property(TARGET ${hogd_openssl_target}
-        PROPERTY INTERFACE_LINK_LIBRARIES ${hogd_openssl_deps})
-    endif()
-  endforeach()
-  set_property(TARGET OpenSSL::Crypto APPEND PROPERTY INTERFACE_LINK_LIBRARIES
-    ZLIB::ZLIB "${HOGD_ZSTD_LIBRARY}" "${HOGD_JITTERENTROPY_LIBRARY}")
 endif()
 
 message(STATUS "Using CMAKE_C_FLAGS: ${CMAKE_C_FLAGS}")

@@ -1,14 +1,11 @@
 #include <gtest/gtest.h>
 
-#include <openssl/evp.h>
-
 #include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstring>
 #include <fstream>
 #include <ios>
-#include <memory>
 #include <optional>
 #include <span>
 #include <sstream>
@@ -359,32 +356,6 @@ TEST(MlDsa65, PortableAgrees)
   EXPECT_EQ(valid, kKeys);
   EXPECT_GT(checks, kKeys * 20);
 }
-
-// A SHAKE128 instance (FIPS 202).
-class Shake128 {
-public:
-  Shake128() : ctx_(EVP_MD_CTX_new(), &EVP_MD_CTX_free)
-  {
-    EXPECT_EQ(EVP_DigestInit_ex(ctx_.get(), EVP_shake128(), nullptr), 1);
-  }
-
-  void absorb(std::span<const uint8_t> data)
-  {
-    EXPECT_EQ(EVP_DigestUpdate(ctx_.get(), data.data(), data.size()), 1);
-  }
-
-  // squeeze finalizes the instance and returns its first len output bytes.
-  std::vector<uint8_t> squeeze(size_t len)
-  {
-    std::vector<uint8_t> out(len);
-    EXPECT_EQ(EVP_DigestFinalXOF(ctx_.get(), out.data(), out.size()), 1);
-    return out;
-  }
-
-private:
-  // NOLINTNEXTLINE(misc-include-cleaner)
-  std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> ctx_;
-};
 
 // CCTV's accumulated ML-DSA test
 // (https://github.com/C2SP/CCTV/tree/main/ML-DSA/accumulated): derive key

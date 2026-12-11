@@ -7,8 +7,6 @@ target_link_libraries(crypto_interface
   protocol
   crc32c
   blake3
-  OpenSSL::SSL
-  OpenSSL::Crypto
 )
 
 target_include_directories(crypto_interface
@@ -123,13 +121,10 @@ target_include_directories(crypto
   ${CMAKE_BINARY_DIR}
 )
 
-find_package(OpenSSL REQUIRED)
 target_link_libraries(
   crypto
   protocol
   crc32c
-  OpenSSL::SSL
-  OpenSSL::Crypto
   blake3
   mldsa_native_verify
   unified_lib
@@ -162,8 +157,6 @@ add_library(
 target_link_libraries(
   crypto_test_objects 
   crypto_interface
-  OpenSSL::SSL
-  OpenSSL::Crypto
   GTest::gtest
 )
 target_compile_definitions(
