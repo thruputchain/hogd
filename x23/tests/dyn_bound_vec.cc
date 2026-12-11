@@ -19,20 +19,20 @@ std::atomic<std::uint32_t> limit{2};
 using Bytes = Vec<std::uint8_t>;
 using Bounded = DynBoundVec<Bytes, limit>;
 
-static_assert(serializes_like<Bounded, Vec<Bytes>>);
-static_assert(serializes_like<std::tuple<Bounded>, std::tuple<Vec<Bytes>>>);
-static_assert(!serializes_like<Bounded, Vec<Bytes, 2>>);
+static_assert(serializes_like<Bounded, XdrVec<Bytes>>);
+static_assert(serializes_like<std::tuple<Bounded>, std::tuple<XdrVec<Bytes>>>);
+static_assert(!serializes_like<Bounded, XdrVec<Bytes, 2>>);
 
 Buf
 wire_with_count(std::uint32_t n)
 {
-  Vec<Bytes> v(n);
+  XdrVec<Bytes> v(n);
   return serialize(v);
 }
 
 // Stands in for a generated proc_meta whose argument is an unbounded vector.
 struct FakeProc {
-  using arg_type = std::tuple<Vec<Bytes>>;
+  using arg_type = std::tuple<XdrVec<Bytes>>;
 };
 
 } // namespace

@@ -3,7 +3,6 @@
 
 #pragma once
 
-#include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -14,20 +13,20 @@
 
 namespace x23 {
 
-// A Vec<T> that the XDR decoder refuses to grow past the current value of
-// Limit, checked against the length prefix before any element is allocated.
-// It serializes like any Vec<X, N> whose elements T serializes like, so it
-// can stand in for a wire field whose protocol type is unbounded (or bounded
-// more loosely) when the bound should be operator-tunable rather than baked
-// into the protocol.
+// An unbounded XdrVec<T> that the XDR decoder refuses to grow past the current
+// value of Limit, checked against the length prefix before any element is
+// allocated. It serializes like an unbounded XdrVec<X> whose elements T
+// serializes like, so it can stand in for a wire field the protocol leaves
+// unbounded when the bound should be operator-tunable rather than fixed in the
+// protocol.
 //
 // Only decoding is bounded: code that builds one locally may grow it freely.
 // Limit is read with relaxed ordering, so a store takes effect for decodes
 // that start after it, with no other synchronization implied.
 template<typename T, const std::atomic<std::uint32_t> &Limit>
-class DynBoundVec : public Vec<T> {
+class DynBoundVec : public XdrVec<T> {
 public:
-  using Vec<T>::Vec;
+  using XdrVec<T>::XdrVec;
 
   // Called by the decoder with the length prefix, before allocating.
   static void check_decoded_size(std::size_t n)
@@ -46,9 +45,7 @@ struct xdr_meta<DynBoundVec<T, L>> {
   static constexpr XdrCategory category = XdrCategory::kVec;
 };
 
-template<typename X, std::size_t N, serializes_like<X> T,
-         const std::atomic<std::uint32_t> &L>
-requires (N >= std::min(Vec<T>::max_size(), kMaxXdrSize))
-struct serialize_equiv<Vec<X, N>, DynBoundVec<T, L>> : std::true_type {};
+template<typename X, serializes_like<X> T, const std::atomic<std::uint32_t> &L>
+struct serialize_equiv<XdrVec<X>, DynBoundVec<T, L>> : std::true_type {};
 
 } // namespace x23
