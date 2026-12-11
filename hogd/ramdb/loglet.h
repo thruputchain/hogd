@@ -385,8 +385,10 @@ public:
   // alloc allocates a loglet. If use_reserved is true, it can never fail or
   // block because it draws from a pool of loglets reserved for compaction.
   // Otherwise, it could return nullptr if no loglets are available and
-  // attempts to free loglets have failed.
-  Loglet *alloc(LogletMode mode, bool use_reserved = false);
+  // attempts to free loglets have failed. If may_block is false, it returns
+  // nullptr instead of waiting for loglets to be freed (e.g., by compaction).
+  Loglet *alloc(LogletMode mode, bool use_reserved = false,
+                bool may_block = true);
   // free frees a loglet, allowing it to be reused.
   void free(Loglet *ll);
   // print_stats prints loglet memory usage statistics, at most once a minute
@@ -565,9 +567,10 @@ private:
 //   // out of memory
 [[nodiscard]] inline UniqueLoglet
 make_unique_loglet(LogletAllocator &allocator, LogletMode mode,
-                   bool use_reserved = false)
+                   bool use_reserved = false, bool may_block = true)
 {
-  return UniqueLoglet(allocator, allocator.alloc(mode, use_reserved));
+  return UniqueLoglet(allocator,
+                      allocator.alloc(mode, use_reserved, may_block));
 }
 
 } // namespace hogd
