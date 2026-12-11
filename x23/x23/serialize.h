@@ -863,6 +863,10 @@ struct Deserializer
   template<bool Safe, is_xdr_cat<XdrCategory::kVec> X> void go(X &x)
   {
     size_t size = get32<Safe>();
+    // A vector bounded at runtime (DynBoundVec) checks the length prefix
+    // before anything is allocated.
+    if constexpr (requires { X::check_decoded_size(size); })
+      X::check_decoded_size(size);
     // TODO(geoff): the following code would standardize behavior on bad input
     // vecs as throwing XdrBadInput, instead of the current behavior (throw
     // XdrLengthError). Before making this change (an extra if statement), do a

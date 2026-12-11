@@ -465,4 +465,31 @@ struct RpcTraceMode {
 
 RpcTraceMode &server_trace();
 
+// What a server decodes a procedure's arguments into.  By default that is the
+// wire tuple ProcMeta::arg_type.  Specialize it to decode into another type
+// that serializes like the wire arguments -- for instance one with a
+// DynBoundVec field, to bound a vector at runtime that the protocol leaves
+// unbounded -- and give a static to_args() converting it to the wire tuple
+// the server's handler takes.  The specialization applies to every server of
+// that procedure in the program.
+template<typename ProcMeta> struct rpc_decode_as {
+  using type = ProcMeta::arg_type;
+};
+
+template<typename ProcMeta>
+void
+decode_rpc_args(typename ProcMeta::arg_type *out, BufViewEnd argbytes)
+{
+  using decode_as = rpc_decode_as<ProcMeta>;
+  using type = decode_as::type;
+  if constexpr (std::same_as<type, typename ProcMeta::arg_type>)
+    deserialize(out, argbytes);
+  else {
+    static_assert(serializes_like<type, typename ProcMeta::arg_type>);
+    type args;
+    deserialize(&args, argbytes);
+    *out = decode_as::to_args(std::move(args));
+  }
+}
+
 } // namespace x23
