@@ -688,6 +688,10 @@ extern size_t deserialization_recursion_limit;
 // for X includes.
 template<typename X> struct decode_limits {};
 
+// A boxed struct decodes through the struct path as Box<X>, so it takes X's
+// limits.
+template<typename X> struct decode_limits<Box<X>> : decode_limits<X> {};
+
 template<typename X>
 concept has_decode_limits = requires { decode_limits<X>::fields; };
 
