@@ -46,8 +46,7 @@ public:
   [[nodiscard]] HostTrapPayload host_trap_payload() const
   {
     assert(trap_ == Trap::kHostTrap);
-    assert(host_trap_payload_.has_value());
-    return host_trap_payload_.value_or(HostTrapPayload{});
+    return host_trap_payload_;
   }
   [[nodiscard]] uint32_t host_trap_code() const
   {
@@ -91,7 +90,8 @@ private:
   std::vector<uint8_t> memory_;
   uint64_t gas_remaining_ = 0;
   Trap trap_ = Trap::kNone;
-  std::optional<HostTrapPayload> host_trap_payload_;
+  // Meaningful only while trap_ is kHostTrap.
+  HostTrapPayload host_trap_payload_;
   Trap construction_trap_ = Trap::kNone;
   bool halted_ = false;
   uint32_t halt_code_ = 0;
