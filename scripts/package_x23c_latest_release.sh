@@ -43,9 +43,9 @@ if [[ "$platform" == macos-* ]]; then
 
     if [[ "$dep" == @rpath/* ]]; then
       for search_dir in \
-        /opt/homebrew/opt/llvm/lib/c++ \
-        /opt/homebrew/opt/llvm/lib/unwind \
-        /opt/homebrew/opt/llvm/lib \
+        /opt/homebrew/opt/llvm@21/lib/c++ \
+        /opt/homebrew/opt/llvm@21/lib/unwind \
+        /opt/homebrew/opt/llvm@21/lib \
         /opt/homebrew/lib; do
         if [ -f "$search_dir/$base" ]; then
           printf '%s\n' "$search_dir/$base"
