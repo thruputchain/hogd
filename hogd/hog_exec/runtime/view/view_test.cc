@@ -1365,6 +1365,19 @@ TEST_F(ViewTest, ViewForwardedTokenWithoutParentReturnsInvalidInput)
             SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput);
 }
 
+// #5083: the wire bounds forwarded_tokens, so a count past the bound is
+// rejected from its length prefix rather than decoded token by token first.
+TEST(ViewForwardedTokens, CountPastBoundRejectedFromLengthPrefix)
+{
+  using Tokens = decltype(TransactionViewQuery::forwarded_tokens);
+  EXPECT_EQ(Tokens{}.max_size(), kMaxViewForwardedAuthTokens);
+
+  auto wire = x23::serialize(uint32_t{kMaxViewForwardedAuthTokens + 1});
+  Tokens tokens;
+  EXPECT_THROW(x23::deserialize(&tokens, x23::BufViewEnd(wire)),
+               x23::XdrBadInput);
+}
+
 TEST_F(ViewTest, ViewForwardedTokenWithParentSucceeds)
 {
   static constexpr ContractAddress kCalleeAddr =
