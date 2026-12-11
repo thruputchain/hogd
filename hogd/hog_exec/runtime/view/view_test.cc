@@ -1375,7 +1375,7 @@ TEST(ViewForwardedTokens, CountPastBoundRejectedFromLengthPrefix)
   auto wire = x23::serialize(uint32_t{kMaxViewForwardedAuthTokens + 1});
   Tokens tokens;
   EXPECT_THROW(x23::deserialize(&tokens, x23::BufViewEnd(wire)),
-               x23::XdrBadInput);
+               x23::XdrLengthError);
 }
 
 TEST_F(ViewTest, ViewForwardedTokenWithParentSucceeds)
