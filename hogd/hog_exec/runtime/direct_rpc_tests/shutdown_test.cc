@@ -1,11 +1,9 @@
 #include <gtest/gtest.h>
 
-#include <limits>
 #include <utility>
 
 #include "hogd/hog_exec/runtime/item/database_proxy.h"
 #include "hogd/hog_exec/runtime/native_contract_test_framework.h"
-#include "rpc_types.hh"
 #include "storage_item.hh"
 
 namespace hogd {
@@ -14,14 +12,7 @@ namespace hogd {
 // pending transactions are closed.
 // NOLINTNEXTLINE(misc-multiple-inheritance,misc-use-internal-linkage)
 class ShutdownTest : public ::testing::Test,
-                     public NativeContractTestFramework {
-public:
-  PerTransactionDatabaseProxy make_new_per_tx_db_proxy()
-  {
-    return NativeContractTestFramework::make_new_per_tx_db_proxy(
-        std::numeric_limits<TransactionID>::max());
-  }
-};
+                     public NativeContractTestFramework {};
 
 TEST_F(ShutdownTest, AcceptedBlockUAF)
 {

@@ -955,7 +955,7 @@ TEST_F(RcqDoctoredProposalDataTest,
   entry.push_back(10);
 
   // TX_A: RCQ insert {10} with ExclusiveLock — commits.
-  auto tx_a = make_new_per_tx_db_proxy(UINT64_MAX);
+  auto tx_a = make_new_per_tx_db_proxy();
   {
     StorageDelta delta(StorageDeltaType::kDeltaTypeRetrocausalQueue);
     delta.retrocausal_queue().insert =
@@ -969,10 +969,12 @@ TEST_F(RcqDoctoredProposalDataTest,
 
   // TX_B: try to consume {10} from the same key — must fail because
   // TX_A holds a permanent exclusive lock.
-  auto tx_b = make_new_per_tx_db_proxy(UINT64_MAX);
+  auto tx_b = make_new_per_tx_db_proxy();
   {
     StorageDelta delta(StorageDeltaType::kDeltaTypeRetrocausalQueue);
-    delta.retrocausal_queue().consume = RetrocausalQueueConsumeDelta{
+    delta.retrocausal_queue()
+        .consume.status(RetrocausalQueueConsume::kRcqConsume)
+        .delta() = RetrocausalQueueConsumeDelta{
         .past_block_consume = {.max_fully_consumed_block_number = 0,
                                .partial_consumed_number = 0},
         .current_block_consumed = {entry}};
@@ -987,7 +989,7 @@ TEST_F(RcqDoctoredProposalDataTest,
 
   // TX_C: try to push an observation-only delta (what a doctored
   // validator would attempt) — must also fail.
-  auto tx_c = make_new_per_tx_db_proxy(UINT64_MAX);
+  auto tx_c = make_new_per_tx_db_proxy();
   {
     StorageDelta delta(StorageDeltaType::kDeltaTypeRetrocausalQueue);
     delta.retrocausal_queue().observed_concurrent_entries = {entry};
@@ -1020,7 +1022,7 @@ TEST_F(RcqDoctoredProposalDataTest,
   entry.push_back(10);
 
   // TX_A: RCQ insert {10} with ExclusiveLock — commits.
-  auto tx_a = make_new_per_tx_db_proxy(UINT64_MAX);
+  auto tx_a = make_new_per_tx_db_proxy();
   {
     StorageDelta delta(StorageDeltaType::kDeltaTypeRetrocausalQueue);
     delta.retrocausal_queue().insert =
@@ -1035,7 +1037,7 @@ TEST_F(RcqDoctoredProposalDataTest,
   // TX_B: observation-only delta claiming to have seen {10} from the
   // concurrent entries.  This is what remains after a reverted consume
   // frame — the destructive consume is gone but the observation persists.
-  auto tx_b = make_new_per_tx_db_proxy(UINT64_MAX);
+  auto tx_b = make_new_per_tx_db_proxy();
   {
     StorageDelta delta(StorageDeltaType::kDeltaTypeRetrocausalQueue);
     delta.retrocausal_queue().observed_concurrent_entries = {entry};
@@ -1071,7 +1073,7 @@ TEST_F(RcqDoctoredProposalDataTest,
 
   // TX_B commits first: observation-only delta claiming {10} exists
   // as a concurrent entry.
-  auto tx_b = make_new_per_tx_db_proxy(UINT64_MAX);
+  auto tx_b = make_new_per_tx_db_proxy();
   {
     StorageDelta delta(StorageDeltaType::kDeltaTypeRetrocausalQueue);
     delta.retrocausal_queue().observed_concurrent_entries = {entry};
@@ -1084,7 +1086,7 @@ TEST_F(RcqDoctoredProposalDataTest,
 
   // TX_A: RCQ insert {10} with ExclusiveLock — must fail because
   // TX_B already holds a non-exclusive ref on the key.
-  auto tx_a = make_new_per_tx_db_proxy(UINT64_MAX);
+  auto tx_a = make_new_per_tx_db_proxy();
   {
     StorageDelta delta(StorageDeltaType::kDeltaTypeRetrocausalQueue);
     delta.retrocausal_queue().insert =
@@ -1123,7 +1125,7 @@ TEST_F(RcqDoctoredProposalDataTest,
   entry.push_back(10);
 
   // TX_A: RCQ insert {10} with ExclusiveLock — commits.
-  auto tx_a = make_new_per_tx_db_proxy(UINT64_MAX);
+  auto tx_a = make_new_per_tx_db_proxy();
   {
     StorageDelta delta(StorageDeltaType::kDeltaTypeRetrocausalQueue);
     delta.retrocausal_queue().insert =
@@ -1138,10 +1140,12 @@ TEST_F(RcqDoctoredProposalDataTest,
   // TX_B: destructive consume of {10} + observation.  This is the delta
   // shape produced by a non-peek retrocausal_queue_consume that finds a
   // concurrent entry.
-  auto tx_b = make_new_per_tx_db_proxy(UINT64_MAX);
+  auto tx_b = make_new_per_tx_db_proxy();
   {
     StorageDelta delta(StorageDeltaType::kDeltaTypeRetrocausalQueue);
-    delta.retrocausal_queue().consume = RetrocausalQueueConsumeDelta{
+    delta.retrocausal_queue()
+        .consume.status(RetrocausalQueueConsume::kRcqConsume)
+        .delta() = RetrocausalQueueConsumeDelta{
         .past_block_consume = {.max_fully_consumed_block_number = 0,
                                .partial_consumed_number = 0},
         .current_block_consumed = {entry}};
@@ -1272,7 +1276,7 @@ TEST_F(RcqDoctoredProposalDataTest,
   entry_c.push_back(30);
 
   // TX_EXCL: RCQ insert with ExclusiveLock — commits.
-  auto tx_excl = make_new_per_tx_db_proxy(UINT64_MAX);
+  auto tx_excl = make_new_per_tx_db_proxy();
   {
     StorageDelta delta(StorageDeltaType::kDeltaTypeRetrocausalQueue);
     delta.retrocausal_queue().insert =
@@ -1286,7 +1290,7 @@ TEST_F(RcqDoctoredProposalDataTest,
 
   // Three independent observers — all must fail.
   for (auto const &obs_entry : {entry_a, entry_b, entry_c}) {
-    auto tx = make_new_per_tx_db_proxy(UINT64_MAX);
+    auto tx = make_new_per_tx_db_proxy();
     StorageDelta delta(StorageDeltaType::kDeltaTypeRetrocausalQueue);
     delta.retrocausal_queue().observed_concurrent_entries = {obs_entry};
     tx.add_delta(addrkey, std::move(delta),
@@ -1317,7 +1321,7 @@ TEST_F(RcqDoctoredProposalDataTest,
 
   // Block 1: insert {10} into RCQ (no exclusive lock, normal insert).
   {
-    auto tx = make_new_per_tx_db_proxy(UINT64_MAX);
+    auto tx = make_new_per_tx_db_proxy();
     StorageDelta delta(StorageDeltaType::kDeltaTypeRetrocausalQueue);
     delta.retrocausal_queue().insert =
         RetrocausalQueueInsertDelta{.added_entries = {entry}};
@@ -1332,7 +1336,7 @@ TEST_F(RcqDoctoredProposalDataTest,
   // Block 2: TX_EXCL does a perm-exclusive bytestring write on the
   // same key (type change from RCQ to bytestring).
   {
-    auto tx = make_new_per_tx_db_proxy(UINT64_MAX);
+    auto tx = make_new_per_tx_db_proxy();
     tx.add_delta(addrkey, make_bytestring_delta("excl"),
                  std::to_underlying(StorageDeltaFlags::ExclusiveLock));
     auto r = tx.try_push_current_subtransaction()();
@@ -1344,9 +1348,11 @@ TEST_F(RcqDoctoredProposalDataTest,
   // Must fail at the ItemLock level (perm-exclusive) before reaching
   // the DAO read path in RetrocausalQueueLock::try_atomic_change_lock.
   {
-    auto tx = make_new_per_tx_db_proxy(UINT64_MAX);
+    auto tx = make_new_per_tx_db_proxy();
     StorageDelta delta(StorageDeltaType::kDeltaTypeRetrocausalQueue);
-    delta.retrocausal_queue().consume = RetrocausalQueueConsumeDelta{
+    delta.retrocausal_queue()
+        .consume.status(RetrocausalQueueConsume::kRcqConsume)
+        .delta() = RetrocausalQueueConsumeDelta{
         .past_block_consume = {.max_fully_consumed_block_number = 1,
                                .partial_consumed_number = 1},
         .current_block_consumed = {}};
@@ -1361,7 +1367,7 @@ TEST_F(RcqDoctoredProposalDataTest,
 
   // TX_C: observation-only on the same key — also blocked.
   {
-    auto tx = make_new_per_tx_db_proxy(UINT64_MAX);
+    auto tx = make_new_per_tx_db_proxy();
     StorageDelta delta(StorageDeltaType::kDeltaTypeRetrocausalQueue);
     delta.retrocausal_queue().observed_concurrent_entries = {entry};
     tx.add_delta(addrkey, std::move(delta),

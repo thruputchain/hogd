@@ -158,10 +158,17 @@ protected:
     ASSERT_TRUE(static_cast<bool>(ret));
   }
 
+  using Oracle = std::unordered_map<std::string, std::string>;
+
   DBStatus<void>
   open_db(uint64_t target_lsn = std::numeric_limits<uint64_t>::max(),
           size_t log_file_size_threshold = kDiskLogFileThreshold,
           SyncStatsMode sync_stats = SyncStatsMode::kDisabled);
+  DBStatus<void>
+  truncate_db(uint64_t lsn,
+              size_t log_file_size_threshold = kDiskLogFileThreshold);
+  void truncate_then_commit(size_t log_file_size_threshold);
+  void commit_snapshot_history(std::vector<Oracle> &history);
   void insert_n(size_t count);
   DBError insert_until_failure();
   void remove_every_n(int n);
@@ -172,7 +179,7 @@ protected:
 
   Directory dir_;
   std::unique_ptr<Database> db_;
-  std::unordered_map<std::string, std::string> oracle_;
+  Oracle oracle_;
   RandomBytes rand_;
 };
 
@@ -192,6 +199,83 @@ DatabaseTest::open_db(uint64_t target_lsn, size_t log_file_size_threshold,
     return ret.error();
   db_ = std::move(*ret);
   return {};
+}
+
+DBStatus<void>
+DatabaseTest::truncate_db(uint64_t lsn, size_t log_file_size_threshold)
+{
+  size_t heap_size =
+      Database::estimate_heap_size(kInsertions * 2, kKeySize, kValueSize);
+  DBStatus<std::unique_ptr<Database>> ret =
+      Database::open_truncate(dir_.get_path(), lsn, heap_size, kBucketOrder,
+                              log_file_size_threshold);
+  if (!ret)
+    return ret.error();
+  db_ = std::move(*ret);
+  return {};
+}
+
+// truncate_then_commit commits LSNs 0-3, truncates to LSN 2, and commits new
+// LSNs 2-3. A later open() must recover the new LSNs 2-3. Before
+// open_truncate existed, open_lsn(2) left the old LSNs 2-3 on disk, and the
+// next open() recovered them and skipped the new ones.
+void
+DatabaseTest::truncate_then_commit(size_t log_file_size_threshold)
+{
+  constexpr uint64_t kLatest = std::numeric_limits<uint64_t>::max();
+  db_.reset();
+  ASSERT_TRUE(dir_.unlink_all());
+  ASSERT_TRUE(open_db(kLatest, log_file_size_threshold));
+
+  uint64_t lsn = 0;
+  ASSERT_NO_FATAL_FAILURE(sync_n(2, lsn));
+  const Oracle kept = oracle_;
+  ASSERT_NO_FATAL_FAILURE(sync_n(4, lsn));
+  db_.reset();
+
+  ASSERT_TRUE(truncate_db(2, log_file_size_threshold));
+  oracle_ = kept;
+  ASSERT_NO_FATAL_FAILURE(check_integrity());
+  // Check before the new commits: with one log file per commit, the writer
+  // recreates 3.log and 4.log with O_TRUNC, which would hide a file that the
+  // truncation failed to delete.
+  EXPECT_FALSE(dir_.access("3.log"));
+  EXPECT_FALSE(dir_.access("4.log"));
+  lsn = 2;
+  ASSERT_NO_FATAL_FAILURE(sync_n(4, lsn));
+  db_.reset();
+
+  ASSERT_TRUE(open_db(kLatest, log_file_size_threshold));
+  ASSERT_NO_FATAL_FAILURE(check_integrity());
+}
+
+// commit_snapshot_history commits LSNs 0-4 to 0.log, and writes 0-2.snap (LSNs
+// 0-1) and 2-3.snap (LSN 2). history[n] is the oracle after the first n
+// commits.
+void
+DatabaseTest::commit_snapshot_history(std::vector<Oracle> &history)
+{
+  history = {oracle_};
+  uint64_t lsn = 0;
+  ASSERT_NO_FATAL_FAILURE(sync_n(1, lsn));
+  history.push_back(oracle_);
+
+  for (const uint64_t begin_lsn : {0, 2}) {
+    insert_n(1);
+    auto snapshot = db_->sync_and_snapshot(begin_lsn);
+    ASSERT_TRUE(snapshot);
+    ASSERT_EQ(snapshot->first, history.size());
+    ASSERT_TRUE(snapshot->second.get());
+    lsn = snapshot->first;
+    history.push_back(oracle_);
+  }
+  ASSERT_NO_FATAL_FAILURE(check_file_exists("0-2.snap"));
+  ASSERT_NO_FATAL_FAILURE(check_file_exists("2-3.snap"));
+
+  while (lsn < 5) {
+    ASSERT_NO_FATAL_FAILURE(sync_n(lsn + 1, lsn));
+    history.push_back(oracle_);
+  }
 }
 
 void
@@ -788,6 +872,86 @@ TEST_F(DatabaseTest, RestoreToLsnInsideSnapshotRange)
   ASSERT_TRUE(got_a);
   EXPECT_EQ(to_string(got_a->value), value_a);
   EXPECT_FALSE(static_cast<bool>(db_->get(std::as_bytes(std::span(key_b)))));
+}
+
+TEST_F(DatabaseTest, TruncateThenCommitInOneLogFile)
+{
+  truncate_then_commit(kDiskLogFileThreshold);
+}
+
+// With a 1-byte threshold every commit starts a new log file, so the
+// truncation deletes whole files: 2.log, 3.log, and the empty 4.log. The
+// writer then creates a new, empty 2.log.
+TEST_F(DatabaseTest, TruncateThenCommitAcrossLogFiles)
+{
+  truncate_then_commit(1);
+}
+
+// The target is the end of 0-2.snap, so the load reads no record of 0.log.
+// The truncation must still cut LSNs 2-4 from 0.log and delete 2-3.snap.
+TEST_F(DatabaseTest, TruncateAtSnapshotEnd)
+{
+  std::vector<Oracle> history;
+  ASSERT_NO_FATAL_FAILURE(commit_snapshot_history(history));
+  db_.reset();
+
+  ASSERT_TRUE(truncate_db(2));
+  oracle_ = history[2];
+  ASSERT_NO_FATAL_FAILURE(check_integrity());
+  ASSERT_NO_FATAL_FAILURE(check_file_exists("0-2.snap"));
+  EXPECT_FALSE(dir_.access("2-3.snap"));
+  db_.reset();
+
+  ASSERT_TRUE(open_db());
+  ASSERT_NO_FATAL_FAILURE(check_integrity());
+}
+
+// Both snapshots end past the target, so the load takes LSN 0 from 0.log. A
+// snapshot that starts past the loaded LSN must not count as a gap.
+TEST_F(DatabaseTest, TruncateBelowSnapshots)
+{
+  std::vector<Oracle> history;
+  ASSERT_NO_FATAL_FAILURE(commit_snapshot_history(history));
+  db_.reset();
+
+  ASSERT_TRUE(truncate_db(1));
+  oracle_ = history[1];
+  ASSERT_NO_FATAL_FAILURE(check_integrity());
+  EXPECT_FALSE(dir_.access("0-2.snap"));
+  EXPECT_FALSE(dir_.access("2-3.snap"));
+  db_.reset();
+
+  ASSERT_TRUE(open_db());
+  ASSERT_NO_FATAL_FAILURE(check_integrity());
+}
+
+// When no file holds the commits below the target, open_truncate fails and
+// deletes nothing.
+TEST_F(DatabaseTest, TruncateFailsWithoutLogForTarget)
+{
+  std::vector<Oracle> history;
+  ASSERT_NO_FATAL_FAILURE(commit_snapshot_history(history));
+  db_.reset();
+  // Delete 0.log, as WAL cleanup can once the snapshots cover it. Then only
+  // the snapshots remain, and both end past LSN 1.
+  ASSERT_TRUE(dir_.unlink("0.log"));
+
+  auto sorted_files = [this] {
+    ErrnoStatus<std::vector<std::string>> files = dir_.list();
+    if (!files) {
+      ADD_FAILURE() << "couldn't list " << dir_.get_path();
+      return std::vector<std::string>{};
+    }
+    std::ranges::sort(*files);
+    return *files;
+  };
+  const std::vector<std::string> before = sorted_files();
+  EXPECT_FALSE(truncate_db(1));
+  EXPECT_EQ(sorted_files(), before);
+
+  ASSERT_TRUE(open_db());
+  oracle_ = history[3];
+  ASSERT_NO_FATAL_FAILURE(check_integrity());
 }
 
 // The log writer's backlog is published as a gauge and drains to zero once

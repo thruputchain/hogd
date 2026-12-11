@@ -28,11 +28,6 @@ public:
 
   StorageCostModel const *cost_model_;
 
-  auto make_new_per_tx_db_proxy()
-  {
-    return NativeContractTestFramework::make_new_per_tx_db_proxy(UINT64_MAX);
-  }
-
   constexpr static auto make_rcq_entry(std::vector<uint8_t> const &values)
   {
     return QueueEntry{values.begin(), values.end()};
@@ -78,7 +73,9 @@ public:
     RetrocausalQueuePastBlockConsumeDelta consume_delta = {
         .max_fully_consumed_block_number = max_fully_consumed_block_number,
         .partial_consumed_number = partial_consumed_number};
-    delta.retrocausal_queue().consume =
+    delta.retrocausal_queue()
+        .consume.status(RetrocausalQueueConsume::kRcqConsume)
+        .delta() =
         RetrocausalQueueConsumeDelta{.past_block_consume = consume_delta,
                                      .current_block_consumed =
                                          current_block_consumed};
@@ -96,7 +93,9 @@ public:
     RetrocausalQueuePastBlockConsumeDelta consume_delta = {
         .max_fully_consumed_block_number = max_fully_consumed_block_number,
         .partial_consumed_number = partial_consumed_number};
-    delta.retrocausal_queue().consume =
+    delta.retrocausal_queue()
+        .consume.status(RetrocausalQueueConsume::kRcqConsume)
+        .delta() =
         RetrocausalQueueConsumeDelta{.past_block_consume = consume_delta,
                                      .current_block_consumed =
                                          current_block_consumed};
