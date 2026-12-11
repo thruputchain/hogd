@@ -585,16 +585,6 @@ AddressAuthDataItem::operator=(AddressAuthDataItem const &other)
   return *this;
 }
 
-std::optional<ItemViewType>
-UnmodifiedItem::get_item_type() const
-{
-  assert(base_item_.has_value());
-  assert(base_item_.value());
-  return base_item_ // NOLINT(bugprone-unchecked-optional-access)
-      .value()
-      ->type();
-}
-
 x23::MaybeAsync<SystemStatus<void>>
 UnmodifiedItem::load(StorageSnapshotCache &snapshot_cache,
                      FrameItemKey const &key) const
@@ -622,6 +612,7 @@ UnmodifiedItem::store_loaded(
   if (!r.has_value()) {
     return r.error();
   }
+  CHECK_PTR(r.value());
   base_item_ = r.value();
   return {};
 }
