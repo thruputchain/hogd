@@ -216,9 +216,7 @@ syscall_ConsumeAuthToken_inner(
     uint32_t &output_unwrapped_token_id_start,
     uint32_t &output_unwrapped_token_id_count)
 {
-  auto status =
-      syscall_handler.consume_auth_token(input_token_id,
-                                         syscall_handler.get_block_height());
+  auto status = syscall_handler.consume_auth_token(input_token_id);
   if (!status) {
     return SyscallInnerResult{status.error().code(), WrappedGasAmount{0}};
   }

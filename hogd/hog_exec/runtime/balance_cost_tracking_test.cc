@@ -58,11 +58,6 @@ protected:
   {
     return std::make_tuple(amount >> 64, amount & 0xffffffffffffffffULL);
   }
-
-  static std::tuple<int64_t, uint64_t> make_difference(int128_t amount)
-  {
-    return std::make_tuple(amount >> 64, amount & 0xffffffffffffffffULL);
-  }
 };
 
 // NOLINTBEGIN(bugprone-unchecked-optional-access)

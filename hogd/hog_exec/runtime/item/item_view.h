@@ -226,7 +226,7 @@ private:
 // read outside.
 class UnmodifiedItem {
 public:
-  UnmodifiedItem() : base_item_(std::nullopt) {}
+  UnmodifiedItem() = default;
 
   UnmodifiedItem(UnmodifiedItem &&other) noexcept = default;
   UnmodifiedItem &operator=(UnmodifiedItem &&other) noexcept = default;
@@ -245,8 +245,6 @@ public:
     return std::nullopt;
   }
 
-  std::optional<ItemViewType> get_item_type() const;
-
   // Populates base_item_ from the snapshot cache.  Answers with no coroutine
   // frame on a cache hit; only a miss allocates and suspends on the database.
   // Takes the frame key the caller already built and hashed for its frame
@@ -263,19 +261,18 @@ private:
   store_loaded(SystemStatus<const SnapshotStorageItem *> const &r) const;
 
 public:
-  bool is_loaded() const { return base_item_.has_value(); }
+  bool is_loaded() const { return base_item_ != nullptr; }
 
   const SnapshotStorageItem &base_item() const
   {
-    CHECK(base_item_.has_value());
-    // NOLINTBEGIN(bugprone-unchecked-optional-access)
-    CHECK_PTR(*base_item_);
-    return **base_item_;
-    // NOLINTEND(bugprone-unchecked-optional-access)
+    CHECK_PTR(base_item_);
+    return *base_item_;
   }
 
 private:
-  mutable std::optional<const SnapshotStorageItem *> base_item_;
+  // Null until load() succeeds. A successful snapshot lookup is never null (a
+  // negative lookup is an item with no type), so null means only "not loaded".
+  mutable const SnapshotStorageItem *base_item_ = nullptr;
 };
 
 // Maintain the modifications of one InvocationFrame to one address.

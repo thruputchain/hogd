@@ -349,8 +349,8 @@ public:
          GasAmount gas_limit, Calldata calldata, InvokeFlagSet flags,
          ValidatedAuthTokens owned_auth_tokens);
 
-  // syscall methods: can only be called when call_frame_stack_ is nonempty
-  // (i.e. while at least one invoke() is running)
+  // syscall methods: can only be called when invocation_frame_stack_ is
+  // nonempty (i.e. while at least one invoke() is running)
   const ContractAddress &get_current_address() const;
 
   [[nodiscard]] SyscallStatus<ContractAddress> get_msg_sender() const;
@@ -363,7 +363,6 @@ public:
 
   // Get the auth tokens supplied by the parent frame.
   // Incorrect to call method when no invocation is running.
-  // Span invalidated when call frame changes.
   // The active frame's forwarded tokens are its ids 0..N-1.
   uint32_t get_parent_supplied_auth_token_count() const;
 
@@ -386,8 +385,6 @@ public:
   [[nodiscard]] SyscallStatus<void> log_event(Topic const *topic0,
                                               Topic const *topic1,
                                               Topic const *topic2,
-                                              std::span<const std::byte> data);
-  [[nodiscard]] SyscallStatus<void> log_event(uint32_t num_topics,
                                               std::span<const std::byte> data);
 
   static ContractAddress
@@ -459,10 +456,12 @@ public:
   void clear_storage_flags(StorageKeyContractData const &storage_key);
 
   // === Retrocausal Queue syscalls ===
-  [[nodiscard]] x23::Async<SystemStatus<SyscallStatus<void>>>
+  // Both report the load gas of the key's committed item, as get_bytestring()
+  // does.
+  [[nodiscard]] x23::Async<SystemStatus<StorageRead<void>>>
   retrocausal_queue_insert(StorageKeyContractData const &key,
                            std::span<const std::byte> queue_entry);
-  [[nodiscard]] x23::Async<SystemStatus<SyscallStatus<QueueEntry>>>
+  [[nodiscard]] x23::Async<SystemStatus<StorageRead<QueueEntry>>>
   retrocausal_queue_consume(StorageKeyContractData const &key, bool peek);
 
   // == Native token syscalls ==
@@ -488,7 +487,7 @@ public:
   [[nodiscard]] SyscallStatus<uint32_t>
   mint_auth_token(RegisteredAuthToken token);
   [[nodiscard]] SyscallStatus<InvocationFrameStack::ConsumeAuthTokenResult>
-  consume_auth_token(uint32_t token_id, BlockHeight current_height);
+  consume_auth_token(uint32_t token_id);
 
   // == Block statistics syscalls ==
   // Served off the tip the snapshot cache loaded when the block was opened,
@@ -586,7 +585,6 @@ private:
   bool finalized_{false};
   bool last_frame_finished_{false};
   bool transaction_committed_or_aborted_{false};
-  bool two_phase_commit_failed_{false};
 
   StorageSnapshotCache &snapshot_cache_;
 
@@ -598,7 +596,8 @@ private:
   // note_item_load().
   FlatKeySet<FrameItemKey> loaded_keys_;
   // Likewise the contract deployments and code it has loaded. See
-  // pay_for_deployment_load().
+  // pay_for_deployment_load() and
+  // StorageSnapshotCache::try_get_deployed_contract().
   FlatKeySet<ContractLoadKey> loaded_contracts_;
 
   inline static bool debug_force_commit_abort_{false};
@@ -614,6 +613,13 @@ private:
   // second database read and must not be charged as one.
   [[nodiscard]] GasAmount note_item_load(FrameItemKey const &key);
 
+  // The load gas of a queue syscall on [key] whose frame holds [item_view]: an
+  // in-frame queue fetches nothing, an unmodified key fetches its committed
+  // item unless already loaded, and a deleted or overwritten key loads the
+  // committed item to build its replacement queue.
+  [[nodiscard]] GasAmount queue_load_gas(ItemView &item_view,
+                                         FrameItemKey const &key);
+
   // Pay out of [gas_available] for loading a deployment or contract code, and
   // return what that cost, as note_item_load() prices an item.
   //
@@ -624,10 +630,6 @@ private:
   [[nodiscard]] std::optional<GasAmount>
   pay_for_deployment_load(ContractAddress const &addr, GasAmount gas_available);
 
-  // True if the given replay uniquifier has already expired at the executing
-  // block height -- i.e. the HogDb replay cache would reject it as a conflict.
-  static bool replay_uniquifier_expired(Uniquifier const &uniquifier,
-                                        BlockHeight executing_height);
   // Whether this handler's transaction has an already-expired replay uniquifier
   // (reads the executing height off the pinned tip). Returns false for the
   // test-harness constructor (no uniquifier). Used by
@@ -639,9 +641,9 @@ private:
   // Validate that the transaction can be run safely.
   // Ensures, for example, that the contracts are valid, and that the replay
   // uniquifier has not already expired.
-  // Returns the appropriate error on a deterministic validation failure;
-  // a system error (e.g. an unreadable db tip) comes back through the
-  // SystemStatus so the caller can surface it rather than drop it.
+  // The status is ValidationFailure for a deterministic rejection, or the
+  // node's own error (e.g. Unrecoverable) on a node fault. The gas is what
+  // verification consumed.
   std::pair<InvokeStatus<void>, GasAmount> perform_initial_validation();
 
   // check the validation data at the end of a transaction, if in validation
@@ -698,16 +700,9 @@ private:
   x23::Async<ExecResult> abort_after_commit_failure(ExecResult failure_result,
                                                     bool report_diagnostic);
 
-  // On a failed 2pc push: trace-logs db_proxy_'s last_push_conflict() and
-  // fire-and-forgets a best-effort TxFailureDiagnostic (first conflict +
-  // executing block height) to the event server, which relays it to the
-  // indexers so clients can learn why the tx was excluded.
-  // A no-op when hog_db captured no diagnostics (kDbDiagnosticNone, e.g.
-  // validation/viewing blocks) -- hog_db selects the level from the block's
-  // execution mode, so there is no seam to configure here. Called right
-  // after each 2pc push failure site sets two_phase_commit_failed_. Never
-  // fails and never suspends: the attempt height is a plain read off the
-  // pinned tip, and the send runs in its own detached coroutine.
+  // On a failed 2pc push, sends db_proxy_'s last_push_conflict() to the event
+  // server as a best-effort TxFailureDiagnostic (a no-op when hog_db captured
+  // none). Never fails and never suspends.
   void report_db_conflict_diagnostic() const;
 
   // Proposal mode only: fire-and-forgets `rejection` as this transaction's

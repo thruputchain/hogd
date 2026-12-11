@@ -82,22 +82,41 @@ BlockSnapshotRpc::get_contract(BlockID block, SHA256Hash const &contract_hash)
   return out;
 }
 
-ExpectedDeployment
+x23::Async<ExpectedDeployment>
 BlockSnapshotRpc::get_deployment(BlockID block,
-                                 ContractAddress const &contract_address)
+                                 ContractAddress contract_address)
 {
   if (block != block_id_) {
-    return ExpectedDeployment(RPCError::kRPCBadBlockID);
+    co_return ExpectedDeployment(RPCError::kRPCBadBlockID);
+  }
+
+  {
+    std::unique_lock lock(stalled_items_mutex_);
+    if (deployments_to_stall_.erase(contract_address) != 0) {
+      currently_stalled_deployments_.insert(contract_address);
+      stalled_items_cv_.notify_all();
+      auto gen = stall_release_futex_.load();
+      lock.unlock();
+
+      for (;;) {
+        co_await stall_release_futex_.wait(gen);
+        std::scoped_lock recheck(stalled_items_mutex_);
+        if (!currently_stalled_deployments_.contains(contract_address)) {
+          break;
+        }
+        gen = stall_release_futex_.load();
+      }
+    }
   }
 
   auto m = deployments_.take();
   auto it = m->find(contract_address);
   if (it == m->end()) {
-    return ExpectedDeployment(RPCError::kRPCNotFound);
+    co_return ExpectedDeployment(RPCError::kRPCNotFound);
   }
   ExpectedDeployment out(RPCError::kRPCNone);
   out.deployed_hash() = it->second;
-  return out;
+  co_return out;
 }
 
 TryPushSubtransactionResult
@@ -261,6 +280,33 @@ BlockSnapshotRpc::release_stalled_item(AddressAndKey const &addrkey)
     std::scoped_lock lock(stalled_items_mutex_);
     items_to_stall_.erase(addrkey);
     stalled_items_cv_.notify_all();
+  }
+  stall_release_futex_.rmw([](auto &v) { ++v; });
+  stall_release_futex_.broadcast(&default_threadpool());
+}
+
+void
+BlockSnapshotRpc::setup_stall_deployment(ContractAddress const &addr)
+{
+  std::scoped_lock lock(stalled_items_mutex_);
+  deployments_to_stall_.insert(addr);
+}
+
+void
+BlockSnapshotRpc::wait_for_stalled_deployment(ContractAddress const &addr)
+{
+  std::unique_lock lock(stalled_items_mutex_);
+  stalled_items_cv_.wait(lock, [&] {
+    return currently_stalled_deployments_.contains(addr);
+  });
+}
+
+void
+BlockSnapshotRpc::release_stalled_deployment(ContractAddress const &addr)
+{
+  {
+    std::scoped_lock lock(stalled_items_mutex_);
+    currently_stalled_deployments_.erase(addr);
   }
   stall_release_futex_.rmw([](auto &v) { ++v; });
   stall_release_futex_.broadcast(&default_threadpool());
