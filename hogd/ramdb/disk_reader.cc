@@ -149,6 +149,20 @@ rest_is_zero(BufferedReader &r)
   }
 }
 
+// payload_bytes returns the number of bytes that follow hdr on disk.
+// kNormal/kTombstone records are written with the loglet's
+// alignof(ItemHeader) padding (see Loglet::alloc), so the on-disk payload
+// length is align_up(kv_bytes, alignof(ItemHeader)). kCommit records are
+// written without that trailing padding (commit_buf is sizeof(ItemHeader) +
+// sizeof(uint32_t)), so their payload is the unpadded kv_bytes.
+inline size_t
+payload_bytes(const ItemHeader &hdr)
+{
+  return hdr.storage == ItemStorage::kCommit
+             ? hdr.kv_bytes()
+             : align_up(hdr.kv_bytes(), alignof(ItemHeader));
+}
+
 // SafeItemHeader is a version of ItemHeader that uses only primitive types.
 // This is necessary because it would be UB to load an out of range value into
 // storage, as it is an enum class in ItemHeader. Since the on-disk log could
@@ -398,15 +412,7 @@ load_log_file(
         uncommitted_off = r.offset();
       }
 
-      // kNormal/kTombstone records are written with the loglet's
-      // alignof(ItemHeader) padding (see Loglet::alloc), so the on-disk
-      // payload length is align_up(kv_bytes, alignof(ItemHeader)). kCommit
-      // records are written without that trailing padding (commit_buf is
-      // sizeof(ItemHeader) + sizeof(uint32_t)), so the unpadded kv_bytes is
-      // the right skip there.
-      size_t to_skip = hdr.storage == ItemStorage::kCommit
-                           ? hdr.kv_bytes()
-                           : align_up(hdr.kv_bytes(), alignof(ItemHeader));
+      size_t to_skip = payload_bytes(hdr);
       ErrnoStatus<size_t> ret = r.skip(to_skip);
       if (!ret) {
         info("failure while skipping {} bytes in {}", to_skip, file.path_);
@@ -582,6 +588,46 @@ longest_snapshot(const std::vector<FileMetadata> &files, uint64_t max_begin_lsn)
   return std::ranges::min(candidates, &FileMetadata::operator<);
 }
 
+// bytes_below_lsn returns the length of the longest prefix of a log file that
+// holds only whole records with an LSN below lsn. The prefix ends at the first
+// record at or after lsn, at a zeroed (torn) header, or at a record cut short
+// by the end of the file.
+DBStatus<off_t>
+bytes_below_lsn(File &f, uint64_t lsn)
+{
+  BufferedReader r(f);
+  while (true) {
+    const off_t record_off = r.offset();
+    SafeItemHeader tmp;
+    ErrnoStatus<void> ret = read_full(r, writable_byte_view(tmp));
+    if (!ret) {
+      if (ret.error() == ENODATA)
+        return record_off;
+      error("error reading log file: {}", ret.error());
+      return DBError(DBCode::kCorruption);
+    }
+    if (all_zero(byte_view(tmp)))
+      return record_off;
+
+    std::optional<ItemHeader> hdr = tmp();
+    if (!hdr) {
+      error("invalid item header at offset {}", record_off);
+      return DBError(DBCode::kCorruption);
+    }
+    if (hdr->lsn >= lsn)
+      return record_off;
+
+    const size_t to_skip = payload_bytes(*hdr);
+    ErrnoStatus<size_t> skipped = r.skip(to_skip);
+    if (!skipped) {
+      error("error skipping a record in log file: {}", skipped.error());
+      return DBError(DBCode::kCorruption);
+    }
+    if (*skipped < to_skip)
+      return record_off;
+  }
+}
+
 } // namespace
 
 DBStatus<uint64_t>
@@ -698,6 +744,60 @@ DiskReader::cleanup(const Directory &dir)
 }
 
 DBStatus<void>
+DiskReader::discard_from(const Directory &dir, uint64_t lsn)
+{
+  DBStatus<std::vector<FileMetadata>> files = find_files(dir);
+  if (!files)
+    return files.error();
+
+  // Delete the snapshots that end past lsn and the log files that start at or
+  // after lsn, newest first, and make each deletion durable before the next.
+  // After a crash here, the files left are the oldest part of the history: a
+  // normal open recovers them, and open_truncate can run again to finish.
+  for (const FileMetadata &file : *files | std::views::reverse) {
+    const bool past_lsn = file.snapshot_file_ ? file.end_lsn_exclusive_ > lsn
+                                              : file.begin_lsn_ >= lsn;
+    if (!past_lsn)
+      continue;
+    info("deleting {}, which holds commits at or after LSN {}", file.path_,
+         lsn);
+    DBStatus<void> ret = dir.unlink(file.path_)
+                             .and_then([&dir] { return dir.sync(); })
+                             .transform_error(to_db_error);
+    if (!ret) {
+      error("failed to delete {}: {}", file.path_, ret.error());
+      return ret.error();
+    }
+  }
+
+  // Cut each remaining log file before its first record at or after lsn.
+  for (const FileMetadata &file : log_files(*files)) {
+    if (file.begin_lsn_ >= lsn)
+      continue;
+    DBStatus<File> f =
+        dir.openat(file.path_, O_RDWR).transform_error(to_db_error);
+    if (!f) {
+      error("couldn't open {}: {}", file.path_, f.error());
+      return f.error();
+    }
+    DBStatus<off_t> keep = bytes_below_lsn(*f, lsn);
+    if (!keep)
+      return keep.error();
+    if (std::cmp_equal(*keep, file.bytes_))
+      continue;
+    info("truncating {} to {} bytes, before LSN {}", file.path_, *keep, lsn);
+    DBStatus<void> ret = f->ftruncate(*keep)
+                             .and_then([&f] { return f->sync(); })
+                             .transform_error(to_db_error);
+    if (!ret) {
+      error("failed to truncate {}: {}", file.path_, ret.error());
+      return ret.error();
+    }
+  }
+  return {};
+}
+
+DBStatus<void>
 DiskReader::load_database(
     Directory &dir,
     const std::function<DBStatus<void>(std::vector<UniqueLoglet> &&)> &func,
@@ -726,6 +826,15 @@ DiskReader::load_database(
     if (file.snapshot_file_) {
       if (file.end_lsn_exclusive_ < cur_lsn) {
         info("skipping unneeded snapshot file {}", file.path_);
+        continue;
+      }
+
+      // A snapshot that ends past the target commits at or after the target,
+      // so load_log_file would drop all of it. Skip it before the gap check
+      // below, which would otherwise fail a load that the log can satisfy.
+      if (target_lsn && file.end_lsn_exclusive_ > *target_lsn) {
+        info("skipping snapshot file {}, which ends past target LSN {}",
+             file.path_, *target_lsn);
         continue;
       }
 

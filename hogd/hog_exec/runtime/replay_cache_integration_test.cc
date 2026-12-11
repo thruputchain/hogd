@@ -26,7 +26,6 @@
 #include "hogd/hog_exec/runtime/native_syscall_context.h"
 #include "hogd/hog_exec/runtime/runtime.h"
 #include "hogd/hog_exec/runtime/syscall_handler.h"
-#include "rpc_types.hh"
 #include "storage_item.hh"
 #include "transaction.hh"
 #include "types.hh"
@@ -40,11 +39,6 @@ namespace hogd {
 class ReplayCacheIntegrationTest : public ::testing::Test,
                                    public NativeContractTestFramework {
 public:
-  ReplayCacheIntegrationTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
   // method 0: success (no-op)
   // method 1: manual revert
   // method 2: deterministic fault

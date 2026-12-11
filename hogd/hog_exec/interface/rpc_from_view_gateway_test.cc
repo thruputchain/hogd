@@ -221,8 +221,7 @@ public:
     auto addrkey =
         NativeContractTestFramework::make_contract_data_addrkey(kAddr,
                                                                 "test_key");
-    auto tx = framework_.make_new_per_tx_db_proxy(
-        std::numeric_limits<TransactionID>::max());
+    auto tx = framework_.make_new_per_tx_db_proxy();
     tx.add_delta(addrkey,
                  NativeContractTestFramework::make_bytestring_delta(value),
                  std::to_underlying(StorageDeltaFlags::None));

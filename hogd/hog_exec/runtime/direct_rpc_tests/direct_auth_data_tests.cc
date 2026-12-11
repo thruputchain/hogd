@@ -1,6 +1,5 @@
 #include <gtest/gtest.h>
 
-#include <cstdint>
 #include <utility>
 
 #include "address_auth.hh"
@@ -15,7 +14,6 @@
 #include "hogd/storage_cost/storage_cost_model.h"
 #include "model_checker/async.h"
 #include "model_checker/work_queue.h"
-#include "rpc_types.hh"
 #include "storage_item.hh"
 #include "types.hh"
 #include "x23/x23.h"
@@ -27,11 +25,6 @@ namespace hogd {
 class DirectAuthDataTest : public ::testing::Test,
                            public NativeContractTestFramework {
 public:
-  DirectAuthDataTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
   void SetUp() override { cost_model_ = get_default_cost_model(); }
 
   static auto make_pk_config(Weight w)
@@ -69,11 +62,6 @@ public:
     // check that costs are reflected in the balance
     check_balance(contract_addr, expected_balance);
     check_balance(reference_addr, expected_balance);
-  }
-
-  auto make_new_per_tx_db_proxy()
-  {
-    return NativeContractTestFramework::make_new_per_tx_db_proxy(UINT64_MAX);
   }
 
   const StorageCostModel *cost_model_;

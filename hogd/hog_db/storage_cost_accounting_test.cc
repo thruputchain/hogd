@@ -241,11 +241,11 @@ Requests
 consume(uint64_t stored_blocks_drained, std::initializer_list<uint8_t> tags)
 {
   RetrocausalQueueDelta delta;
-  delta.consume.emplace();
-  delta.consume->past_block_consume.max_fully_consumed_block_number =
+  delta.consume.status(RetrocausalQueueConsume::kRcqConsume);
+  delta.consume.delta()->past_block_consume.max_fully_consumed_block_number =
       stored_blocks_drained;
   for (uint8_t tag : tags) {
-    delta.consume->current_block_consumed.push_back(QueueEntry{tag});
+    delta.consume.delta()->current_block_consumed.push_back(QueueEntry{tag});
   }
   return queue_delta(std::move(delta));
 }

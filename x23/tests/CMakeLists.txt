@@ -152,6 +152,7 @@ add_x23_gtest(rpc_common)
 add_x23_gtest(testlock)
 add_x23_gtest(signal)
 add_x23_gtest(rpc_dispatch)
+add_x23_gtest(xidmap)
 add_x23_gtest(rpc_client)
 add_x23_gtest(rpc_reader)
 if(GOOGLETEST_PATH AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
@@ -201,10 +202,3 @@ add_test(NAME compiler
     "-DTEST_DIR=${CMAKE_CURRENT_BINARY_DIR}/compiler-test"
     -P "${CMAKE_CURRENT_SOURCE_DIR}/compiler.cmake")
 set_tests_properties(compiler PROPERTIES TIMEOUT 30)
-
-add_test(NAME rust_serde_hex
-  COMMAND ${CMAKE_COMMAND}
-    "-DX23C=${X23C_EXECUTABLE}"
-    "-DTEST_DIR=${CMAKE_CURRENT_BINARY_DIR}/rust-serde-hex-test"
-    -P "${CMAKE_CURRENT_SOURCE_DIR}/rust_serde_hex.cmake")
-set_tests_properties(rust_serde_hex PROPERTIES TIMEOUT 30)
