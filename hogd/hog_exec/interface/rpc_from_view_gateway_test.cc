@@ -191,8 +191,9 @@ TEST(ViewGatewayRpc, NormalizationIntentionallyPreservesForwardedTokens)
          "simulation context)";
 }
 
-static_assert(ViewConfig::max_forwarded_tokens_.load() ==
-              kDefaultMaxAuthTokens);
+static_assert(ViewConfig::kDefaultMaxForwardedTokens == kDefaultMaxAuthTokens);
+static_assert(x23::xdr_meta<TransactionViewQuery>::field_names[3] ==
+              "forwarded_tokens");
 
 // #5083: ViewConfig, not the wire type, bounds forwarded_tokens as a query is
 // decoded, alone or inside a batch, and a change to it applies to the next
