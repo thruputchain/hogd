@@ -28,23 +28,27 @@ fi
 
 echo "Checking Homebrew dependencies..."
 
-# Required Homebrew packages
+# Required Homebrew packages. The toolchain and Python are versioned formulas:
+# Homebrew moves the unversioned llvm, lld and python to each new release, so
+# the compiler under -Werror changed whenever the runner image did. llvm@ and
+# lld@ must share a version (see LLVM_PREFIX in Makefile); the macos-env.sh
+# heredoc below names the same kegs.
 BREW_PACKAGES=(
-  "llvm"      # clang-21, libc++
-  "lld"       # LLVM linker (separate from llvm package on Homebrew)
-  "cmake"     # Build system generator
-  "ninja"     # Default CMake build system
-  "bison"     # Parser generator (macOS version is outdated)
-  "python"    # Python for venv-backed build tools
-  "jemalloc"  # Memory allocator
-  "openssl@3" # TLS
-  "zlib"      # Compression
-  "bzip2"     # Compression
-  "lz4"       # Compression
-  "zstd"      # Compression
-  "snappy"    # Compression (for RocksDB)
-  "ccache"    # CCache (for faster builds)
-  "sccache"   # Native Rust compiler cache
+  "llvm@21"     # clang-21, libc++ (the clang Linux CI uses)
+  "lld@21"      # LLVM linker (separate from llvm package on Homebrew)
+  "cmake"       # Build system generator
+  "ninja"       # Default CMake build system
+  "bison"       # Parser generator (macOS version is outdated)
+  "python@3.14" # Python for venv-backed build tools
+  "jemalloc"    # Memory allocator
+  "openssl@3"   # TLS
+  "zlib"        # Compression
+  "bzip2"       # Compression
+  "lz4"         # Compression
+  "zstd"        # Compression
+  "snappy"      # Compression (for RocksDB)
+  "ccache"      # CCache (for faster builds)
+  "sccache"     # Native Rust compiler cache
 )
 
 MISSING_PACKAGES=()
@@ -56,6 +60,12 @@ done
 
 if [ ${#MISSING_PACKAGES[@]} -gt 0 ]; then
   echo "Installing missing packages: ${MISSING_PACKAGES[*]}"
+  # The macOS CI images ship a Homebrew with auto-update off that predates
+  # their formula data. Homebrew before 2026-04-13 crashes ("undefined method
+  # '[]' for nil" in Utils::Bottles.load_tab) pouring a bottle whose receipt
+  # has no built_on, such as ca-certificates 2026-12-03, which ccache and
+  # python@3.14 depend on. Update Homebrew itself before it pours anything.
+  brew update
   brew install "${MISSING_PACKAGES[@]}"
 else
   echo "All Homebrew packages installed."
@@ -65,7 +75,7 @@ fi
 echo ""
 echo "Setting up Python virtual environment..."
 if [ ! -d "$VENV_DIR" ]; then
-  BREW_PYTHON="$(brew --prefix python)/bin/python3"
+  BREW_PYTHON="$(brew --prefix python@3.14)/bin/python3"
   "$BREW_PYTHON" -m venv "$VENV_DIR"
   echo "Created venv at $VENV_DIR"
 fi
@@ -224,11 +234,11 @@ PYTHON3_SHIM
   export PATH="$HOGD_PYTHON_SHIM_DIR:$PATH"
 fi
 
-# Add Homebrew LLVM to PATH (clang-21)
-export PATH="/opt/homebrew/opt/llvm/bin:$PATH"
+# Add Homebrew LLVM to PATH (llvm@21: clang-21)
+export PATH="/opt/homebrew/opt/llvm@21/bin:$PATH"
 
-# Add Homebrew LLD linker to PATH
-export PATH="/opt/homebrew/opt/lld/bin:$PATH"
+# Add Homebrew LLD linker to PATH (lld@21, matching llvm@21)
+export PATH="/opt/homebrew/opt/lld@21/bin:$PATH"
 
 # Add Homebrew bison to PATH (newer than macOS version)
 export PATH="/opt/homebrew/opt/bison/bin:$PATH"
@@ -237,13 +247,13 @@ export PATH="/opt/homebrew/opt/bison/bin:$PATH"
 export PATH="$VENV_DIR/bin:$PATH"
 
 # Set compiler flags for LLVM
-export CC="/opt/homebrew/opt/llvm/bin/clang"
-export CXX="/opt/homebrew/opt/llvm/bin/clang++"
-export LDFLAGS="-L/opt/homebrew/opt/llvm/lib/c++ -L/opt/homebrew/opt/llvm/lib"
-export CPPFLAGS="-I/opt/homebrew/opt/llvm/include"
+export CC="/opt/homebrew/opt/llvm@21/bin/clang"
+export CXX="/opt/homebrew/opt/llvm@21/bin/clang++"
+export LDFLAGS="-L/opt/homebrew/opt/llvm@21/lib/c++ -L/opt/homebrew/opt/llvm@21/lib"
+export CPPFLAGS="-I/opt/homebrew/opt/llvm@21/include"
 
 # For cmake to find packages
-export CMAKE_PREFIX_PATH="/opt/homebrew/opt/llvm:/opt/homebrew/opt/openssl@3:/opt/homebrew/opt/zlib:/opt/homebrew/opt/bzip2:/opt/homebrew/opt/lz4:/opt/homebrew/opt/zstd:/opt/homebrew/opt/snappy:/opt/homebrew/opt/jemalloc"
+export CMAKE_PREFIX_PATH="/opt/homebrew/opt/llvm@21:/opt/homebrew/opt/openssl@3:/opt/homebrew/opt/zlib:/opt/homebrew/opt/bzip2:/opt/homebrew/opt/lz4:/opt/homebrew/opt/zstd:/opt/homebrew/opt/snappy:/opt/homebrew/opt/jemalloc"
 
 # Default build parallelism, derived from performance cores and RAM. Raw core
 # count oversubscribes Apple silicon (efficiency cores) and RAM (~0.9 GB per
