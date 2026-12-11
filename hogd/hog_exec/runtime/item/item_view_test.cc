@@ -545,8 +545,8 @@ TEST_F(ItemViewTest, CurrentBlockInsertConsumeSelfDelta)
 
   auto delta = rcq_item.get_delta();
   ASSERT_EQ(delta.type(), StorageDeltaType::kDeltaTypeRetrocausalQueue);
-  ASSERT_NE(delta.retrocausal_queue().consume.status(),
-            RetrocausalQueueConsume::kRcqConsume);
+  ASSERT_EQ(delta.retrocausal_queue().consume.status(),
+            RetrocausalQueueConsume::kRcqNoConsume);
   ASSERT_EQ(delta.retrocausal_queue().insert.added_entries.size(), 3);
 
   check_read(1, true);

@@ -396,6 +396,9 @@ RetrocausalQueueLock::commit_change(bool /*did_finalize*/,
   // try_atomic_change_lock is read-only, so this needs no lock.
   if (change.is_replace()) {
     auto const &committed = **get_meta(nullptr);
+    // Admission recorded this count for storage accounting; the blocks pruned
+    // below follow the metadata. They must agree, including after rollback.
+    assert(change.consumed_past_entries_ == committed.live_entries);
     auto &consume = change.delta_.consume;
     if (consume.status() == RetrocausalQueueConsume::kRcqReplaceConsume ||
         committed.live_entries > 0) {

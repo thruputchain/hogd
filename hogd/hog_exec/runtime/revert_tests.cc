@@ -8,6 +8,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 
@@ -1041,21 +1042,40 @@ TEST_F(RevertTest, QueueSyscallsChargeFirstTouchLoad)
         }
         EXPECT_EQ(co_await insert(k3), 0U)
             << "the replacement queue loads nothing";
-        auto read_k3 = [&](bool peek) -> x23::Async<std::optional<GasAmount>> {
+        // Each read of K3 checks both what it returns and what it loads: its
+        // own entry (7) or no entry, and the load gas.
+        auto read_k3 = [&](bool peek, std::optional<uint8_t> expected_entry,
+                           GasAmount expected_gas,
+                           std::string_view what) -> x23::Async<void> {
           auto r = co_await handler.retrocausal_queue_consume(k3, peek);
           if (!r.has_value()) {
-            co_return std::nullopt;
+            ADD_FAILURE() << what << ": system error";
+            co_return;
           }
-          co_return r.value().load_gas;
+          auto const &result = r.value().result;
+          if (expected_entry.has_value()) {
+            EXPECT_TRUE(result.has_value() && result.value().size() == 1 &&
+                        result.value()[0] == *expected_entry)
+                << what;
+          }
+          else {
+            EXPECT_TRUE(
+                !result.has_value() &&
+                result.error().code() ==
+                    SyscallErrorCode::kSyscallErrorCodeNoRetrocausalQueueEntry)
+                << what;
+          }
+          EXPECT_EQ(r.value().load_gas, expected_gas) << what;
         };
-        EXPECT_EQ(co_await read_k3(/*peek=*/true), 0U)
-            << "peeking K3's own entry loads nothing";
-        EXPECT_EQ(co_await read_k3(/*peek=*/false), 0U)
-            << "consuming K3's own entry loads nothing";
-        EXPECT_EQ(co_await read_k3(/*peek=*/true), kDBRPCCost)
-            << "a read past K3's own entries loads its concurrent entries";
-        EXPECT_EQ(co_await read_k3(/*peek=*/false), 0U)
-            << "K3 is already loaded";
+        co_await read_k3(/*peek=*/true, 7, 0,
+                         "peeking K3's own entry loads nothing");
+        co_await read_k3(/*peek=*/false, 7, 0,
+                         "consuming K3's own entry loads nothing");
+        co_await read_k3(/*peek=*/true, std::nullopt, kDBRPCCost,
+                         "a read past K3's own entries loads its concurrent "
+                         "entries");
+        co_await read_k3(/*peek=*/false, std::nullopt, 0,
+                         "K3 is already loaded");
 
         if (!ctx.handler()
                  .set_bytestring(k4, std::as_bytes(std::span(entry)))
