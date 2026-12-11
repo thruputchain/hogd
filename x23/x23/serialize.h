@@ -672,20 +672,14 @@ concept contains_recursive_xdr =
 // to this process-wide default must not race with deserialization.
 extern size_t deserialization_recursion_limit;
 
-// Specialize to bound, while decoding struct X, the length of some of its
-// variable-length fields by a value known only at runtime, such as an
-// operator setting.  Give the bounded field indices and their current bounds:
+// Specialize to bound some of a struct's variable-length fields by a runtime
+// value; each field's length prefix is checked before the field is decoded.
+// Every translation unit decoding S must see the specialization.
 //
 //   template<> struct x23::decode_limits<S> {
 //     static constexpr std::array fields{3UZ};
 //     static std::uint32_t max_len(std::size_t field);
 //   };
-//
-// The decoder checks each such field's length prefix against max_len() before
-// decoding the field, and throws XdrLengthError past it, so nothing is
-// allocated for an oversized field.  Every translation unit that decodes X
-// must see the specialization: declare it in a header the generated header
-// for X includes.
 template<typename X> struct decode_limits {};
 
 // A boxed struct decodes through the struct path as Box<X>, so it takes X's
@@ -960,7 +954,7 @@ struct Deserializer
   }
   // Decodes the fields of struct X in order, bounds-checking those from index
   // FirstSafe on.
-  template<size_t FirstSafe, typename X> void go_fields(X &x)
+  template<size_t FirstSafe, is_xdr_struct X> void go_fields(X &x)
   {
     [this, &x]<size_t... I>(std::index_sequence<I...>) {
       (this->go_field<(I >= FirstSafe), I>(x), ...);
@@ -968,15 +962,16 @@ struct Deserializer
   }
   // A field named in decode_limits<X> has its length prefix checked against
   // the runtime limit before it is decoded.
-  template<bool Safe, size_t I, typename X> void go_field(X &x)
+  template<bool Safe, size_t I, is_xdr_struct X> void go_field(X &x)
   {
     if constexpr (decode_limited<X, I>) {
       need(4);
-      if (uint32_t len = getbe<uint32_t>(p), max = decode_limits<X>::max_len(I);
-          len > max) [[unlikely]]
-        throw XdrLengthError{std::format(
+      uint32_t len = getbe<uint32_t>(p);
+      uint32_t limit = decode_limits<X>::max_len(I);
+      if (len > limit) [[unlikely]]
+        throw XdrLengthError(
             "length {} exceeds runtime limit {} decoding field {} of {}", len,
-            max, I, xdr_type_name<X>())};
+            limit, I, xdr_type_name<X>());
     }
     go<Safe>(get<I>(x));
   }
