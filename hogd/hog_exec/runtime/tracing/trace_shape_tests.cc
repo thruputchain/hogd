@@ -98,7 +98,10 @@ return_entry(GasAmount gas, std::span<const uint8_t> buffer,
   SyscallTraceBody body(SyscallNo::kReturn);
   body.return_trace().inputs.buffer.append_range(buffer);
   body.return_trace().inputs.revert_frame = revert_frame;
-  return make_entry(gas, gas - kSyscallBaseCost, std::move(body),
+  return make_entry(gas,
+                    gas - kSyscallBaseCost -
+                        GasCost::guest_buffer_copy(buffer.size()),
+                    std::move(body),
                     HostFunctionStatusXdr(HostFnErrorCode::Return));
 }
 
@@ -558,12 +561,13 @@ TEST_F(TraceShapeTest, CrossCallFibonacciTraceIsExact)
     child.status.return_buffer().append_range(inner_calldata);
     body.invoke().outputs =
         SyscallInvokeOutputs{.child_trace = std::move(child)};
-    // The kInvoke entry's gas delta is the child frame's total consumption.
+    // The kInvoke entry's gas delta is the calldata copy plus the child
+    // frame's total consumption.
     expected.push_back(
-        make_entry(61'129, 60'432, std::move(body), ok_status()));
+        make_entry(61'129, 60'418, std::move(body), ok_status()));
   }
-  expected.push_back(get_returned_buffer_entry(60'405, inner_calldata));
-  expected.push_back(return_entry(60'166, {}));
+  expected.push_back(get_returned_buffer_entry(60'391, inner_calldata));
+  expected.push_back(return_entry(60'152, {}));
 
   ASSERT_NE(handler.get_trace(), nullptr);
   ASSERT_EQ(handler.get_trace()->system_calls, expected)
@@ -650,11 +654,11 @@ TEST_F(TraceShapeTest, CrossCallOutOfGasChildTraceIsExact)
     child.status = InvocationFrameOutput(InvocationFrameStatusCode::Fault);
     body.invoke().outputs =
         SyscallInvokeOutputs{.child_trace = std::move(child)};
-    // The out-of-gas child consumes its entire 1000-gas limit.
+    // The calldata copy, then the out-of-gas child's entire 1000-gas limit.
     expected.push_back(
-        make_entry(61'101, 60'041, std::move(body), ok_status()));
+        make_entry(61'101, 60'034, std::move(body), ok_status()));
   }
-  expected.push_back(return_entry(59'943, {}));
+  expected.push_back(return_entry(59'936, {}));
 
   ASSERT_NE(handler.get_trace(), nullptr);
   ASSERT_EQ(handler.get_trace()->system_calls, expected)
