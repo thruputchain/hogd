@@ -44,7 +44,6 @@ Machine::reset(uint64_t gas)
   pc_ = initial_pc_;
   gas_remaining_ = gas;
   trap_ = Trap::kNone;
-  host_trap_payload_.reset();
   halted_ = false;
   halt_code_ = 0;
   pending_ecall_.reset();
@@ -91,9 +90,6 @@ void
 Machine::set_trap(Trap trap)
 {
   trap_ = trap;
-  if (trap != Trap::kHostTrap) {
-    host_trap_payload_.reset();
-  }
   halted_ = true;
   pending_ecall_.reset();
 }
