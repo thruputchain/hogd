@@ -77,13 +77,12 @@ public:
   // negative lookup.
   [[nodiscard]] x23::MaybeAsync<SystemStatus<const ContractCacheEntry *>>
   try_get_contract_entry(SHA256Hash const &hash);
-  // The deployment at `addr` and, if it can, its code, making at most
-  // `max_rpcs` database reads: one for the deployment and one for the code,
-  // each only if this cache does not hold it yet. Returns nullptr (wrapped) if
-  // nothing is deployed there. The entry's code back-pointer is null if the
-  // code was not cached and no read was left for it. A caller that allows no
-  // reads must know the deployment is cached; if it is not, the lookup fails
-  // Unrecoverable.
+  // The deployment at `addr`, resolved with at most `max_rpcs` lookups (at
+  // least one): the deployment's, then its code's. A lookup counts whether
+  // this cache or the database answers it, so what is resolved does not depend
+  // on what is cached. Returns nullptr (wrapped) if nothing is deployed there.
+  // With one lookup the code is not resolved: its back-pointer is whatever an
+  // earlier lookup left, and must not be used.
   [[nodiscard]] x23::MaybeAsync<SystemStatus<const DeployedContract *>>
   try_get_deployed_contract(ContractAddress const &addr, size_t max_rpcs);
   // The deployment at addr from the same cache entry, without fetching its
@@ -175,13 +174,16 @@ private:
   // read.
   [[nodiscard]] x23::Async<SystemStatus<const ContractCacheEntry *>>
   load_contract_entry(SHA256Hash hash);
-  // Fetches the deployment too unless [code_hash], its hash in the cache entry,
-  // is given. Makes at most [max_rpcs] reads.
+  // Fetches the deployment unless [cached], its cache entry, is given, and
+  // then its code if [with_code].
   [[nodiscard]] x23::Async<SystemStatus<const DeployedContract *>>
-  load_deployed_contract(ContractAddress addr, const SHA256Hash *code_hash,
-                         size_t max_rpcs);
+  load_deployed_contract(ContractAddress addr, const DeployedContract *cached,
+                         bool with_code);
   [[nodiscard]] x23::Async<SystemStatus<const DeployedContractHash *>>
   load_deployed_contract_hash(ContractAddress addr);
+  // Fetches the deployment at [addr] into the cache, without its code.
+  [[nodiscard]] x23::Async<SystemStatus<const DeployedContract *>>
+  load_deployment(ContractAddress addr);
   [[nodiscard]] x23::Async<SystemStatus<const SnapshotStorageItem *>>
   load_snapshot_item(FrameItemKey key);
 

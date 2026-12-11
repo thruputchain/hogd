@@ -114,7 +114,9 @@ x23::MaybeAsync<SystemStatus<const DeployedContract *>>
 StorageSnapshotCache::try_get_deployed_contract(ContractAddress const &addr,
                                                 size_t max_rpcs)
 {
-  const SHA256Hash *code_hash = nullptr;
+  CHECK_GT(max_rpcs, 0U);
+  const bool with_code = max_rpcs > 1;
+  const DeployedContract *cached = nullptr;
   {
     // Use shared lock for read-only cache lookup
     auto [obj, sl] = deployment_cache_.find_shared(addr);
@@ -122,50 +124,35 @@ StorageSnapshotCache::try_get_deployed_contract(ContractAddress const &addr,
       if (!obj->has_value()) {
         return SystemStatus<const DeployedContract *>{nullptr};
       }
-      if ((*obj)->entry != nullptr) {
+      if (!with_code || (*obj)->entry != nullptr) {
         return SystemStatus<const DeployedContract *>{&**obj};
       }
-      // Cached by try_get_deployed_contract_hash(), without its code.
-      code_hash = &(*obj)->hash.hash;
+      // Cached by an earlier lookup, without its code.
+      cached = &**obj;
     }
   }
-  return load_deployed_contract(addr, code_hash, max_rpcs);
+  return load_deployed_contract(addr, cached, with_code);
 }
 
 x23::Async<SystemStatus<const DeployedContract *>>
 StorageSnapshotCache::load_deployed_contract(ContractAddress addr,
-                                             const SHA256Hash *code_hash,
-                                             size_t max_rpcs)
+                                             const DeployedContract *cached,
+                                             bool with_code)
 {
-  if (code_hash == nullptr) {
-    if (max_rpcs == 0) {
-      error("Unrecoverable: deployment at {} is not cached and no read is "
-            "allowed",
-            show_byte_array(addr));
-      co_return SystemError{SystemErrorCode::Unrecoverable};
-    }
-    --max_rpcs;
-    auto deployed = co_await load_deployed_contract_hash(addr);
+  if (cached == nullptr) {
+    auto deployed = co_await load_deployment(addr);
     if (!deployed) {
       co_return deployed.error();
     }
-    if (*deployed == nullptr) {
-      co_return nullptr;
+    if (*deployed == nullptr || !with_code) {
+      co_return *deployed;
     }
-    code_hash = &(*deployed)->hash;
+    cached = *deployed;
   }
 
   // Warm + translate the contract code, then back-point at its entry in
   // place, unless a concurrent load already did (it names the same entry).
-  // With no read left, only code already cached is used.
-  SystemStatus<const ContractCacheEntry *> entry{nullptr};
-  if (max_rpcs > 0) {
-    entry = co_await try_get_contract_entry(*code_hash);
-  }
-  else if (auto [code, code_lock] = contract_cache_.find_shared(*code_hash);
-           code != nullptr && code->has_value()) {
-    entry = &**code;
-  }
+  auto entry = co_await try_get_contract_entry(cached->hash.hash);
   if (!entry) {
     co_return entry.error();
   }
@@ -175,11 +162,11 @@ StorageSnapshotCache::load_deployed_contract(ContractAddress addr,
     // A deployment was found here.
     co_return SystemError{SystemErrorCode::Unrecoverable};
   }
-  DeployedContract &cached = **obj;
-  if (*entry != nullptr && cached.entry == nullptr) {
-    cached.entry = *entry;
+  DeployedContract &deployed = **obj;
+  if (*entry != nullptr && deployed.entry == nullptr) {
+    deployed.entry = *entry;
   }
-  co_return &cached;
+  co_return &deployed;
 }
 
 x23::MaybeAsync<SystemStatus<const DeployedContractHash *>>
@@ -200,6 +187,16 @@ StorageSnapshotCache::try_get_deployed_contract_hash(
 x23::Async<SystemStatus<const DeployedContractHash *>>
 StorageSnapshotCache::load_deployed_contract_hash(ContractAddress addr)
 {
+  auto deployed = co_await load_deployment(addr);
+  if (!deployed) {
+    co_return deployed.error();
+  }
+  co_return *deployed != nullptr ? &(*deployed)->hash : nullptr;
+}
+
+x23::Async<SystemStatus<const DeployedContract *>>
+StorageSnapshotCache::load_deployment(ContractAddress addr)
+{
   auto db_res = co_await db_proxy_.get_deployment(block_id_, addr);
   if (!db_res) {
     co_return db_res.error();
@@ -213,13 +210,13 @@ StorageSnapshotCache::load_deployed_contract_hash(ContractAddress addr)
 
   auto [obj, lock] = deployment_cache_.insert(addr, std::move(deployed));
   if (obj != nullptr) {
-    co_return obj->has_value() ? &(*obj)->hash : nullptr;
+    co_return obj->has_value() ? &**obj : nullptr;
   }
   CHECK(lock.owns_lock());
   // concurrent insert happened: fetch the result from the cache again
   auto *obj2 = deployment_cache_.find(addr, lock);
   CHECK_PTR(obj2);
-  co_return obj2->has_value() ? &(*obj2)->hash : nullptr;
+  co_return obj2->has_value() ? &**obj2 : nullptr;
 }
 
 x23::MaybeAsync<SystemStatus<const SnapshotStorageItem *>>

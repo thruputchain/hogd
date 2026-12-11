@@ -177,10 +177,10 @@ TEST_F(StorageSnapshotCacheTest, PayloadlessKeyTypesAreDistinctEntries)
             meta_item.value());
 }
 
-// try_get_deployed_contract() makes at most max_rpcs reads: one for the
-// deployment and one for its code, each only if the cache does not hold it.
+// try_get_deployed_contract() makes at most max_rpcs lookups: the deployment's,
+// then its code's. One lookup never looks up the code, whatever is cached.
 
-TEST_F(StorageSnapshotCacheTest, DeployedContractReadsDeploymentAndCode)
+TEST_F(StorageSnapshotCacheTest, DeployedContractWithTwoLookupsResolvesTheCode)
 {
   const ContractAddress address = address_of(20);
   const SHA256Hash code = seed_deployment(address);
@@ -193,15 +193,15 @@ TEST_F(StorageSnapshotCacheTest, DeployedContractReadsDeploymentAndCode)
   EXPECT_EQ(deployment_reads(), 1);
   EXPECT_EQ(contract_reads(), 1);
 
-  // Both are cached now, so a lookup allowed no reads finds them.
-  auto again = cache_->try_get_deployed_contract(address, 0)();
+  // Both are cached now.
+  auto again = cache_->try_get_deployed_contract(address, 2)();
   ASSERT_TRUE(again.has_value());
   EXPECT_EQ(again.value(), deployed.value());
   EXPECT_EQ(deployment_reads(), 1);
   EXPECT_EQ(contract_reads(), 1);
 }
 
-TEST_F(StorageSnapshotCacheTest, DeployedContractWithOneReadLeavesTheCode)
+TEST_F(StorageSnapshotCacheTest, DeployedContractWithOneLookupLeavesTheCode)
 {
   const ContractAddress address = address_of(21);
   const SHA256Hash code = seed_deployment(address);
@@ -214,8 +214,8 @@ TEST_F(StorageSnapshotCacheTest, DeployedContractWithOneReadLeavesTheCode)
   EXPECT_EQ(deployment_reads(), 1);
   EXPECT_EQ(contract_reads(), 0);
 
-  // The deployment is cached now, so one read is enough for the code.
-  auto again = cache_->try_get_deployed_contract(address, 1)();
+  // A second lookup resolves the code of the cached deployment.
+  auto again = cache_->try_get_deployed_contract(address, 2)();
   ASSERT_TRUE(again.has_value());
   EXPECT_EQ(again.value(), deployed.value());
   EXPECT_NE(again.value()->entry, nullptr);
@@ -223,52 +223,46 @@ TEST_F(StorageSnapshotCacheTest, DeployedContractWithOneReadLeavesTheCode)
   EXPECT_EQ(contract_reads(), 1);
 }
 
-TEST_F(StorageSnapshotCacheTest, DeployedContractUsesCachedCodeWithoutARead)
+TEST_F(StorageSnapshotCacheTest, DeployedContractWithOneLookupLeavesCachedCode)
 {
   const ContractAddress address = address_of(22);
   const SHA256Hash code = seed_deployment(address);
   auto cached_code = cache_->try_get_contract_entry(code)();
   ASSERT_TRUE(cached_code.has_value());
-  ASSERT_EQ(contract_reads(), 1);
+  ASSERT_NE(cached_code.value(), nullptr);
 
   auto deployed = cache_->try_get_deployed_contract(address, 1)();
   ASSERT_TRUE(deployed.has_value());
   ASSERT_NE(deployed.value(), nullptr);
-  EXPECT_EQ(deployed.value()->entry, cached_code.value());
+  EXPECT_EQ(deployed.value()->entry, nullptr);
+
+  auto again = cache_->try_get_deployed_contract(address, 2)();
+  ASSERT_TRUE(again.has_value());
+  EXPECT_EQ(again.value()->entry, cached_code.value());
   EXPECT_EQ(deployment_reads(), 1);
   EXPECT_EQ(contract_reads(), 1);
 }
 
-TEST_F(StorageSnapshotCacheTest, DeployedContractWithNoReadsUsesOnlyTheCache)
+TEST_F(StorageSnapshotCacheTest, DeployedContractWithOneLookupOfACachedHash)
 {
   const ContractAddress address = address_of(23);
   seed_deployment(address);
-  ASSERT_TRUE(cache_->try_get_deployed_contract_hash(address)().has_value());
-  ASSERT_EQ(deployment_reads(), 1);
+  auto hash = cache_->try_get_deployed_contract_hash(address)();
+  ASSERT_TRUE(hash.has_value());
+  ASSERT_NE(hash.value(), nullptr);
 
-  auto deployed = cache_->try_get_deployed_contract(address, 0)();
+  auto deployed = cache_->try_get_deployed_contract(address, 1)();
   ASSERT_TRUE(deployed.has_value());
   ASSERT_NE(deployed.value(), nullptr);
+  EXPECT_EQ(&deployed.value()->hash, hash.value());
   EXPECT_EQ(deployed.value()->entry, nullptr);
   EXPECT_EQ(deployment_reads(), 1);
   EXPECT_EQ(contract_reads(), 0);
 }
 
-TEST_F(StorageSnapshotCacheTest, DeployedContractWithNoReadsNeedsItCached)
-{
-  const ContractAddress address = address_of(24);
-  seed_deployment(address);
-
-  auto deployed = cache_->try_get_deployed_contract(address, 0)();
-  ASSERT_FALSE(deployed.has_value());
-  EXPECT_EQ(deployed.error().code(), SystemErrorCode::Unrecoverable);
-  EXPECT_EQ(deployment_reads(), 0);
-  EXPECT_EQ(contract_reads(), 0);
-}
-
 TEST_F(StorageSnapshotCacheTest, DeployedContractAtAnEmptyAddressReadsOnce)
 {
-  auto deployed = cache_->try_get_deployed_contract(address_of(25), 2)();
+  auto deployed = cache_->try_get_deployed_contract(address_of(24), 2)();
   ASSERT_TRUE(deployed.has_value());
   EXPECT_EQ(deployed.value(), nullptr);
   EXPECT_EQ(deployment_reads(), 1);
