@@ -332,14 +332,15 @@ public:
   //
   // The child pays out of [gas_limit] for loading its contract, and runs with
   // what is left. One that cannot pay faults out of gas without running. See
-  // pay_for_deployment_load().
+  // pay_for_code_load().
   //
   // The result layers the two failure channels:
   //  - outer SystemError: a block-ending error (Unrecoverable / Abandon /
   //    ValidationFailure).
   //  - inner SyscallError: the invoke was rejected before any child frame ran
   //    (kSyscallErrorCodeInvalidSyscallInput / kSyscallErrorCodeReentrance).
-  //    This is a complete no-op.
+  //    Nothing changes but the loads paid for: an address with nothing
+  //    deployed has paid for the lookup that found so.
   //  - value (InvocationFrameStatusCode): a child frame ran; the value is how
   //    it ended (Return / Abort / Fault).
   [[nodiscard]]
@@ -507,7 +508,12 @@ public:
   resolve_contract(SHA256Hash const &hash) const;
 
   // Pay out of [gas_available] for loading the code whose hash is [hash], and
-  // return what that cost. See pay_for_deployment_load().
+  // return what that cost, as note_item_load() prices an item.
+  //
+  // A load that would leave nothing of [gas_available] is not paid for, and
+  // must not be made: nullopt is returned, and the payer runs out of gas,
+  // spending all of [gas_available]. A frame with too little gas for a load
+  // therefore cannot leave it marked paid for its parent.
   [[nodiscard]] std::optional<GasAmount>
   pay_for_code_load(SHA256Hash const &hash, GasAmount gas_available);
 
@@ -596,8 +602,7 @@ private:
   // note_item_load().
   FlatKeySet<FrameItemKey> loaded_keys_;
   // Likewise the contract deployments and code it has loaded. See
-  // pay_for_deployment_load() and
-  // StorageSnapshotCache::try_get_deployed_contract().
+  // pay_for_code_load() and StorageSnapshotCache::try_get_deployed_contract().
   FlatKeySet<ContractLoadKey> loaded_contracts_;
 
   inline static bool debug_force_commit_abort_{false};
@@ -620,13 +625,7 @@ private:
   [[nodiscard]] GasAmount queue_load_gas(ItemView &item_view,
                                          FrameItemKey const &key);
 
-  // Pay out of [gas_available] for loading a deployment or contract code, and
-  // return what that cost, as note_item_load() prices an item.
-  //
-  // A load that would leave nothing of [gas_available] is not paid for, and
-  // must not be made: nullopt is returned, and the payer runs out of gas,
-  // spending all of [gas_available]. A frame with too little gas for a load
-  // therefore cannot leave it marked paid for its parent.
+  // Likewise for the deployment at [addr]. See pay_for_code_load().
   [[nodiscard]] std::optional<GasAmount>
   pay_for_deployment_load(ContractAddress const &addr, GasAmount gas_available);
 

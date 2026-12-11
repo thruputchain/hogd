@@ -593,14 +593,13 @@ TEST_F(NativeContractTest, ExactGasExhaustionErrorPrecedence)
   NativeContractBuilder builder_entry;
   builder_entry.add<NativeContractBuilder::kDefaultSerializationFormat>(
       0, [](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<int32_t>> {
-        // The first child also pays for loading the consumer's contract.
-        GasAmount load_gas = kContractLoadGas;
         auto invoke_consumer = [&](Runtime::MethodID method,
+                                   GasAmount gas_limit,
                                    CopyableInvokeOutputs &outputs)
             -> x23::Async<HostFnStatus<SyscallErrorCode>> {
           CopyableInvokeInputs inputs{
               .entrypoint_id = method,
-              .gas_limit = std::exchange(load_gas, 0) + kChildGas,
+              .gas_limit = gas_limit,
               .flags = std::to_underlying(InvokeFlag::None),
           };
           co_return co_await ctx.syscall<SyscallNo::kInvoke>(
@@ -609,8 +608,10 @@ TEST_F(NativeContractTest, ExactGasExhaustionErrorPrecedence)
         };
 
         // Success at exact exhaustion: upgraded to OutOfGas -> frame Fault.
+        // The first child also pays for loading the consumer's contract.
         CopyableInvokeOutputs success_outputs{};
-        auto success = co_await invoke_consumer(0, success_outputs);
+        auto success = co_await invoke_consumer(0, kContractLoadGas + kChildGas,
+                                                success_outputs);
         if (!success.has_value() ||
             success.value() != SyscallErrorCode::kSyscallErrorCodeNone ||
             success_outputs.frame_status != InvocationFrameStatusCode::Fault) {
@@ -622,13 +623,13 @@ TEST_F(NativeContractTest, ExactGasExhaustionErrorPrecedence)
         // Fatal codes at exact exhaustion stay themselves: the syscall
         // errors, no frame Fault is reported.
         CopyableInvokeOutputs fatal_outputs{};
-        auto abandon = co_await invoke_consumer(1, fatal_outputs);
+        auto abandon = co_await invoke_consumer(1, kChildGas, fatal_outputs);
         if (abandon.has_value() ||
             abandon.error() != HostFnError{HostFnErrorCode::Abandon}) {
           ADD_FAILURE() << "Abandon at exact gas exhaustion must stay Abandon";
           co_return InvokeError{InvokeErrorCode::Deterministic};
         }
-        auto validation = co_await invoke_consumer(2, fatal_outputs);
+        auto validation = co_await invoke_consumer(2, kChildGas, fatal_outputs);
         if (validation.has_value() ||
             validation.error() !=
                 HostFnError{HostFnErrorCode::ValidationFailure}) {
@@ -636,7 +637,8 @@ TEST_F(NativeContractTest, ExactGasExhaustionErrorPrecedence)
                            "stay ValidationFailure";
           co_return InvokeError{InvokeErrorCode::Deterministic};
         }
-        auto unrecoverable = co_await invoke_consumer(3, fatal_outputs);
+        auto unrecoverable =
+            co_await invoke_consumer(3, kChildGas, fatal_outputs);
         if (unrecoverable.has_value() ||
             unrecoverable.error() !=
                 HostFnError{HostFnErrorCode::Unrecoverable}) {

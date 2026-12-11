@@ -932,9 +932,10 @@ SystemCallHandler::invoke(ContractAddress const &address,
   }
 
   // The frame runs on what its loads left of gas_limit.
+  const GasAmount frame_gas = gas_limit - load_gas;
   Invocation invocation = {.invoked_address = address,
                            .entrypoint = entrypoint_from_method_id(method),
-                           .gas_limit = gas_limit - load_gas,
+                           .gas_limit = frame_gas,
                            .calldata = std::move(calldata)};
 
   // Move (never copy) the Invocation into start_frame: copying its Calldata
@@ -959,7 +960,7 @@ SystemCallHandler::invoke(ContractAddress const &address,
       out_of_gas
           ? InvokeResult{.result_ = InvokeError{InvokeErrorCode::OutOfGas},
                          .gas_consumed_ = 0}
-          : co_await runtime->invoke(method, gas_limit - load_gas);
+          : co_await runtime->invoke(method, frame_gas);
 
   auto finish_status = co_await finish_frame(cumulative_result.result_,
                                              std::move(stashed_parent_trace));
@@ -975,9 +976,10 @@ SystemCallHandler::invoke(ContractAddress const &address,
   // A child frame ran. Map its result to a frame status (the success value) or
   // propagate a SystemError. There is no SyscallError here: a frame that ran
   // never produces the "rejected before running" channel.
-  auto [frame_status, gas_consumed] = cumulative_result.to_frame_status();
+  auto [frame_status, frame_gas_consumed] = cumulative_result.to_frame_status();
+  const GasAmount gas_consumed = load_gas + frame_gas_consumed;
   if (!frame_status.has_value()) {
-    co_return invoke_result_t{frame_status.error(), load_gas + gas_consumed};
+    co_return invoke_result_t{frame_status.error(), gas_consumed};
   }
   // to_frame_status() reports Return for any frame whose deterministic
   // execution succeeded; a manual revert (the contract called Return with
@@ -988,7 +990,7 @@ SystemCallHandler::invoke(ContractAddress const &address,
   if (status_code == InvocationFrameStatusCode::Return && manually_reverted) {
     status_code = InvocationFrameStatusCode::Abort;
   }
-  co_return invoke_result_t{status_code, load_gas + gas_consumed};
+  co_return invoke_result_t{status_code, gas_consumed};
 }
 
 SystemStatus<std::unique_ptr<InvocationFrameTrace>>
@@ -1464,13 +1466,27 @@ SystemCallHandler::resolve_contract(SHA256Hash const &hash) const
 }
 
 namespace {
-// How many contract loads [gas_available] pays for. See
-// SystemCallHandler::pay_for_deployment_load(): each costs kDBRPCCost and must
-// leave something of it.
+// How many contract loads [gas_available] pays for: each costs kDBRPCCost and
+// must leave something of it.
 size_t
 loads_paid_for(GasAmount gas_available)
 {
   return gas_available == 0 ? 0 : (gas_available - 1) / kDBRPCCost;
+}
+
+// See SystemCallHandler::pay_for_code_load().
+std::optional<GasAmount>
+pay_for_first_load(FlatKeySet<ContractLoadKey> &loaded,
+                   ContractLoadKey const &key, GasAmount gas_available)
+{
+  if (loaded.contains(key)) {
+    return 0;
+  }
+  if (loads_paid_for(gas_available) == 0) {
+    return std::nullopt;
+  }
+  loaded.insert(key);
+  return kDBRPCCost;
 }
 } // namespace
 
@@ -1855,23 +1871,6 @@ SystemCallHandler::note_item_load(FrameItemKey const &key)
 {
   return loaded_keys_.insert(key) ? kDBRPCCost : 0;
 }
-
-namespace {
-// See SystemCallHandler::pay_for_deployment_load().
-std::optional<GasAmount>
-pay_for_first_load(FlatKeySet<ContractLoadKey> &loaded,
-                   ContractLoadKey const &key, GasAmount gas_available)
-{
-  if (gas_available > kDBRPCCost) {
-    return loaded.insert(key) ? kDBRPCCost : 0;
-  }
-  // Too little to pay for a load, which is fine if there is none to pay for.
-  if (loaded.contains(key)) {
-    return 0;
-  }
-  return std::nullopt;
-}
-} // namespace
 
 std::optional<GasAmount>
 SystemCallHandler::pay_for_deployment_load(ContractAddress const &addr,
