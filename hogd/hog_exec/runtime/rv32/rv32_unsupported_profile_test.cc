@@ -109,8 +109,8 @@ TEST(Rv32UnsupportedProfileTest,
 
     const ProgramResult validation =
         Program::validate(std::span<const uint8_t>(code.data(), code.size()));
-    EXPECT_FALSE(validation.ok);
-    EXPECT_EQ(validation.error, test_case.expected_error);
+    EXPECT_FALSE(validation.has_value());
+    EXPECT_EQ(validation.error(), test_case.expected_error);
 
     auto program =
         Program::create(std::span<const uint8_t>(code.data(), code.size()));

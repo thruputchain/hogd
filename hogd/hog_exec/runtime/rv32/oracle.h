@@ -134,10 +134,10 @@ public:
     instructions.reserve(program.code.size());
     for (const uint32_t word : program.code) {
       const DecodeResult decoded = decode_instruction(word);
-      if (!decoded.ok) {
+      if (!decoded.has_value()) {
         return invalid_differential_program_trace();
       }
-      instructions.push_back(spec::decoded_to_spec(decoded.instruction));
+      instructions.push_back(spec::decoded_to_spec(*decoded));
     }
 
     spec::SpecState state;
