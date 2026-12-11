@@ -90,7 +90,6 @@ public:
   [[nodiscard]] x23::Async<SystemStatus<const RetrocausalQueueBlock *>>
   get_next_rcq_block(uint64_t search_start_block) const;
 
-public:
   RetrocausalQueueMetadata const &retrocausal_queue_metadata() const
   {
     CHECK(type() == ItemViewType::kRetrocausalQueue);
