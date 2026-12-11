@@ -28,6 +28,7 @@
 
 namespace hogd {
 
+class ConcurrentQueueEntries;
 class SnapshotStorageItem;
 class StorageSnapshotCache;
 
