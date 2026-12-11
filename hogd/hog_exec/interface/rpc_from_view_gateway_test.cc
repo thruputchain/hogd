@@ -13,6 +13,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -33,9 +34,11 @@
 #include "hogd/crypto/domain_separators.h"
 #include "hogd/genesis/genesis_configuration.h"
 #include "hogd/hog_exec/components/contract_trait.h"
+#include "hogd/hog_exec/interface/view_gateway_decode.h"
 #include "hogd/hog_exec/runtime/contract_trait_client.h"
 #include "hogd/hog_exec/runtime/native_contract_test_framework.h"
 #include "hogd/hog_exec/runtime/syscall_handler.h"
+#include "hogd/hog_exec/runtime/view/view_config.h"
 #include "hogd/version.h"
 #include "hogd/xdr/protocol_token.h"
 #include "invoke_flag.hh"
@@ -49,6 +52,7 @@
 #include "view_gateway.hh"
 #include "x23/async.h"
 #include "x23/cleanup.h"
+#include "x23/rpc_common.h"
 #include "x23/serialize.h"
 #include "x23/sockio.h"
 #include "x23/vec.h"
@@ -188,6 +192,48 @@ TEST(ViewGatewayRpc, NormalizationIntentionallyPreservesForwardedTokens)
   EXPECT_EQ(normalized.forwarded_tokens.size(), 2U)
       << "forwarded_tokens must survive normalization (WAI: read-only "
          "simulation context)";
+}
+
+// #5083: ViewConfig, not the wire type, bounds forwarded_tokens, as the RPC
+// decodes a query, and a change to it applies to the next decode.
+TEST(ViewGatewayRpc, DecodeBoundsForwardedTokensByViewConfig)
+{
+  using ViewProc = ViewGateway1::proc_meta<std::to_underlying(
+      ViewGateway1::procs::viewgateway_view)>;
+  using BatchProc = ViewGateway1::proc_meta<std::to_underlying(
+      ViewGateway1::procs::viewgateway_view_batch)>;
+  auto query_with_tokens = [](std::size_t n) {
+    TransactionViewQuery query = make_query();
+    query.forwarded_tokens.resize(n);
+    return query;
+  };
+  const std::uint32_t saved = ViewConfig::max_forwarded_tokens;
+  ViewConfig::max_forwarded_tokens = 2;
+
+  ViewProc::arg_type args;
+  const x23::Buf at_limit = x23::serialize(query_with_tokens(2));
+  x23::decode_rpc_args<ViewProc>(&args, x23::BufViewEnd(at_limit));
+  EXPECT_EQ(x23::serialize(std::get<0>(args)), at_limit);
+  EXPECT_THROW(x23::decode_rpc_args<ViewProc>(&args,
+                                              x23::BufViewEnd(x23::serialize(
+                                                  query_with_tokens(3)))),
+               x23::XdrLengthError);
+
+  BatchProc::arg_type batch_args;
+  ViewGatewayBatchQuery batch{.calls = {query_with_tokens(3)},
+                              .min_height = {},
+                              .budget_millis = 1,
+                              .max_response_bytes = 1};
+  const x23::Buf batch_wire = x23::serialize(batch);
+  EXPECT_THROW(x23::decode_rpc_args<BatchProc>(&batch_args,
+                                               x23::BufViewEnd(batch_wire)),
+               x23::XdrLengthError);
+
+  ViewConfig::max_forwarded_tokens = 3;
+  x23::decode_rpc_args<BatchProc>(&batch_args, x23::BufViewEnd(batch_wire));
+  EXPECT_EQ(x23::serialize(std::get<0>(batch_args)), batch_wire);
+
+  ViewConfig::max_forwarded_tokens = saved;
 }
 
 class ViewGatewayRefreshTest : public ::testing::Test {
