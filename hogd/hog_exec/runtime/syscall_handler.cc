@@ -144,7 +144,7 @@ SystemCallHandler::to_exec_result(InvokeErrorCode error_code)
   case InvokeErrorCode::ValidationFailure:
     return ExecResult::ExecResultTxValidationFailure;
   case InvokeErrorCode::Unrecoverable:
-    error("make_exec_result: received Unrecoverable");
+    error("to_exec_result: received Unrecoverable");
     return ExecResult::ExecResultUnrecoverable;
   }
   assert(false);
@@ -167,15 +167,6 @@ SystemCallHandler::to_exec_result(SystemErrorCode error_code)
 }
 
 bool
-SystemCallHandler::replay_uniquifier_expired(Uniquifier const &uniquifier,
-                                             BlockHeight executing_height)
-{
-  // ReplayCacheLock rejects a uniquifier whose block_expiry_height is strictly
-  // less than the executing block's height.
-  return uniquifier.block_expiry_height < executing_height;
-}
-
-bool
 SystemCallHandler::replay_uniquifier_expired() const
 {
   // Only real transactions carry a uniquifier (the test-harness constructor
@@ -183,9 +174,10 @@ SystemCallHandler::replay_uniquifier_expired() const
   if (!tx_uniquifier_.has_value()) {
     return false;
   }
-  // get_block_height() returns the executing block height (parent tip + 1),
-  // which is exactly the height ReplayCacheLock validates expiry against.
-  return replay_uniquifier_expired(*tx_uniquifier_, get_block_height());
+  // get_block_height() returns the executing block height (parent tip + 1).
+  // ReplayCacheLock rejects a uniquifier whose block_expiry_height is strictly
+  // less than that height.
+  return tx_uniquifier_->block_expiry_height < get_block_height();
 }
 
 // TODO(geoff): Setup configuration parameters for alternative contract
@@ -347,9 +339,6 @@ SystemCallHandler::check_final_validation_data() const
 x23::Async<InvokeResult>
 SystemCallHandler::root_invoke()
 {
-  // A system error here (e.g. an unreadable db tip during the replay-expiry
-  // check) is surfaced as the corresponding invoke error rather than dropped.
-  //
   // TODO(geoff): gas cost calibration -- verification gas is hardwired to 0
   // today. Both paths already record it: the failure branch reports it
   // directly, and the success path deducts it from the frame's available gas
@@ -572,7 +561,6 @@ x23::Async<ExecResult>
 SystemCallHandler::abort_after_commit_failure(ExecResult failure_result,
                                               bool report_diagnostic)
 {
-  two_phase_commit_failed_ = true;
   if (report_diagnostic) {
     report_db_conflict_diagnostic();
   }
@@ -816,7 +804,7 @@ SystemCallHandler::commit_body_discarded(ExecResult success_result)
   co_return success_result;
 }
 
-// can only be called when call_frame_stack_ is nonempty
+// can only be called when invocation_frame_stack_ is nonempty
 // (i.e. while at least one invoke() is running)
 const ContractAddress &
 SystemCallHandler::get_current_address() const
@@ -1418,7 +1406,7 @@ SystemCallHandler::~SystemCallHandler()
       }
     }
     if (last_frame_.has_value() && !last_frame_->extract_events().empty() &&
-        root_invoke_succeeded() && !two_phase_commit_failed_) {
+        root_invoke_succeeded()) {
       panic("SystemCallHandler destroyed with events to emit");
     }
   }
@@ -1639,25 +1627,9 @@ SystemCallHandler::log_event(Topic const *topic0, Topic const *topic1,
       std::span<const uint8_t>(reinterpret_cast<const uint8_t *>(data.data()),
                                data.size()));
 
-  return log_event(num_topics, std::as_bytes(std::span(buf)));
-}
-
-SyscallStatus<void>
-SystemCallHandler::log_event(uint32_t num_topics,
-                             std::span<const std::byte> data)
-{
-  assert(!invocation_frame_stack_.empty());
-  CHECK(!is_read_only());
-  // The topic-pointer overload, the only caller, passes at most kMaxTopics
-  // topics and has already rejected oversized and over-cap events before
-  // building the buffer it passes in.
-  CHECK_LE(num_topics, uint32_t{kMaxTopics});
-  CHECK_LE(data.size(), size_t{kMaxEventLength});
-  CHECK_LT(invocation_frame_stack_.event_count(),
-           size_t{kMaxEventsPerTransaction});
-
-  auto message = make_tx_emitted_event(get_current_address(), num_topics, data);
-  invocation_frame_stack_.log_event(std::move(message));
+  invocation_frame_stack_.log_event(
+      make_tx_emitted_event(get_current_address(), num_topics,
+                            std::as_bytes(std::span(buf))));
   return {};
 }
 
@@ -2377,9 +2349,7 @@ SystemCallHandler::get_native_token_balance(
 
   // Resolve the base balance: the tx-local written value when there is one,
   // otherwise the snapshot's. An absent or untyped snapshot item is a zero
-  // balance. (This was an immediately-invoked lambda; it is inlined here
-  // because the snapshot read suspends and a lambda cannot be a coroutine
-  // returning a plain SystemStatus.)
+  // balance.
   int128_t base = 0;
   if (balance_item->base_value_.has_value()) {
     base = from_xdr(*balance_item->base_value_);
@@ -2578,15 +2548,14 @@ SystemCallHandler::mint_auth_token(RegisteredAuthToken token)
 }
 
 SyscallStatus<InvocationFrameStack::ConsumeAuthTokenResult>
-SystemCallHandler::consume_auth_token(uint32_t token_id,
-                                      BlockHeight current_height)
+SystemCallHandler::consume_auth_token(uint32_t token_id)
 {
   auto const *token = invocation_frame_stack_.lookup_auth_token(token_id);
   if (token == nullptr) {
     return SyscallError{SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput};
   }
 
-  if (token->expiry_height < current_height) {
+  if (token->expiry_height < get_block_height()) {
     return SyscallError{SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput};
   }
 

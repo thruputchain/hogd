@@ -104,6 +104,13 @@ struct Utf8CrossCheckTrait {
 
   using export_types = std::tuple<void (*)()>;
 };
+
+// A trait must declare one export type per export name.
+struct MismatchedExportsTrait : Utf8CrossCheckTrait {
+  using export_types = std::tuple<void (*)(), void (*)()>;
+};
+static_assert(is_contract_trait<Utf8CrossCheckTrait>);
+static_assert(!is_contract_trait<MismatchedExportsTrait>);
 } // namespace
 
 TEST(ContractTraitTest, EntrypointDebugCrossCheckDerivesFromUtf8Metadata)
