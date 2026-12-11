@@ -1506,12 +1506,11 @@ SystemCallHandler::get_contract_hash(ContractAddress const *addr)
 
   // resolve_runtime()'s lookups. Inserting into the block-scoped deployment
   // cache can throw; treat that as Unrecoverable (#3363).
-  SystemStatus<const DeployedContract *> deployed_expect =
+  SystemStatus<const DeployedContractHash *> deployed_expect =
       SystemError{SystemErrorCode::Unrecoverable};
   try {
     deployed_expect =
-        co_await snapshot_cache_.try_get_deployed_contract(lookup_addr,
-                                                           /*max_rpcs=*/1);
+        co_await snapshot_cache_.try_get_deployed_contract_hash(lookup_addr);
   } catch (std::exception const &e) {
     report_dropped_log(e.what());
   } catch (...) {
@@ -1520,8 +1519,8 @@ SystemCallHandler::get_contract_hash(ContractAddress const *addr)
   if (!deployed_expect) {
     co_return deployed_expect.error();
   }
-  if (const DeployedContract *deployed = *deployed_expect) {
-    co_return deployed->hash.hash;
+  if (const DeployedContractHash *deployed = *deployed_expect) {
+    co_return deployed->hash;
   }
   if (auto local = invocation_frame_stack_.lookup_locally_deployed_contract(
           lookup_addr)) {
@@ -1694,8 +1693,7 @@ SystemCallHandler::deploy_contract(SHA256Hash const &nonce,
 
   note_deployment_load(deploy_addr);
   auto deploy_check_status =
-      co_await snapshot_cache_.try_get_deployed_contract(deploy_addr,
-                                                         /*max_rpcs=*/1);
+      co_await snapshot_cache_.try_get_deployed_contract_hash(deploy_addr);
   if (!deploy_check_status) {
     co_return deploy_check_status.error();
   }

@@ -112,23 +112,39 @@ TEST_F(Rv32FibonacciTest, DeploymentBackPointerCarriesEagerTranslation)
   EXPECT_EQ(deployed.value()->entry, by_hash.value());
 }
 
-// One lookup reads the deployment's cache entry without its code; two then fill
-// the code in on that same entry.
-TEST_F(Rv32FibonacciTest, SecondLookupFillsInTheFirstLookupsEntry)
+// The hash lookup reads the deployment's cache entry without its code; the full
+// lookup then fills the code in on that same entry.
+TEST_F(Rv32FibonacciTest, FullLookupFillsInTheHashLookupsEntry)
 {
   auto contract_addr = deploy_rv32("fibonacci.rv32a", 0);
 
   auto cache = get_storage_snapshot_cache();
-  auto hash = cache->try_get_deployed_contract(contract_addr, 1)();
+  auto hash = cache->try_get_deployed_contract_hash(contract_addr)();
   ASSERT_TRUE(hash.has_value());
   ASSERT_NE(hash.value(), nullptr);
-  EXPECT_EQ(hash.value()->entry, nullptr);
   auto deployed = cache->try_get_deployed_contract(contract_addr, 2)();
   ASSERT_TRUE(deployed.has_value());
   ASSERT_NE(deployed.value(), nullptr);
-  EXPECT_EQ(deployed.value(), hash.value());
+  EXPECT_EQ(&deployed.value()->hash, hash.value());
   ASSERT_NE(deployed.value()->entry, nullptr);
   EXPECT_TRUE(deployed.value()->entry->prepared.rv32.has_value());
+}
+
+// One lookup reads the deployment without its code, whether or not it was
+// cached.
+TEST_F(Rv32FibonacciTest, OneLookupLeavesTheCode)
+{
+  auto contract_addr = deploy_rv32("fibonacci.rv32a", 0);
+
+  auto cache = get_storage_snapshot_cache();
+  auto loaded = cache->try_get_deployed_contract(contract_addr, 1)();
+  ASSERT_TRUE(loaded.has_value());
+  ASSERT_NE(loaded.value(), nullptr);
+  EXPECT_EQ(loaded.value()->entry, nullptr);
+  auto cached = cache->try_get_deployed_contract(contract_addr, 1)();
+  ASSERT_TRUE(cached.has_value());
+  EXPECT_EQ(cached.value(), loaded.value());
+  EXPECT_EQ(cached.value()->entry, nullptr);
 }
 
 // Verifies the actual returned value: fibonacci(10) == 55, decoded from the
@@ -674,9 +690,9 @@ TEST_F(Rv32ProductionMappingTest, UntranslatableDeployedBlobFailsUnrecoverable)
   EXPECT_EQ(result.result_.error().code(), InvokeErrorCode::Unrecoverable);
 }
 
-// One lookup neither fetches nor translates the code, so it still finds a
+// The hash lookup neither fetches nor translates the code, so it still finds a
 // deployment whose code no longer translates.
-TEST_F(Rv32ProductionMappingTest, OneLookupDoesNotTranslate)
+TEST_F(Rv32ProductionMappingTest, HashLookupDoesNotTranslate)
 {
   auto contract = std::make_shared<Contract>(ContractType::kRv32);
   contract->rv32_contract().data.append_range(
@@ -686,10 +702,10 @@ TEST_F(Rv32ProductionMappingTest, OneLookupDoesNotTranslate)
   write_deployment(addr, contract);
 
   auto cache = get_storage_snapshot_cache();
-  auto hash = cache->try_get_deployed_contract(addr, 1)();
+  auto hash = cache->try_get_deployed_contract_hash(addr)();
   ASSERT_TRUE(hash.has_value());
   ASSERT_NE(hash.value(), nullptr);
-  EXPECT_EQ(hash.value()->hash.hash, sha256(*contract));
+  EXPECT_EQ(hash.value()->hash, sha256(*contract));
 
   auto deployed = cache->try_get_deployed_contract(addr, 2)();
   ASSERT_FALSE(deployed.has_value());
