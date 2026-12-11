@@ -155,36 +155,6 @@ public:
   }
 };
 
-// Architectural-subset divergence: compares ONLY pc, regs, and memory -- the
-// fields any RISC-V model shares. Deliberately excludes gas_remaining and the
-// hogd trap/halt taxonomy, which an external oracle does not model. Empty
-// string if the architectural state matches.
-inline std::string
-describe_arch_divergence(const ArchState &reference, const ArchState &actual)
-{
-  if (reference.pc != actual.pc) {
-    return std::format("pc: reference 0x{:08x}, actual 0x{:08x}", reference.pc,
-                       actual.pc);
-  }
-  for (size_t i = 0; i < reference.regs.size(); ++i) {
-    if (reference.regs[i] != actual.regs[i]) {
-      return std::format("x{}: reference 0x{:08x}, actual 0x{:08x}", i,
-                         reference.regs[i], actual.regs[i]);
-    }
-  }
-  if (reference.memory.size() != actual.memory.size()) {
-    return std::format("memory size: reference {}, actual {}",
-                       reference.memory.size(), actual.memory.size());
-  }
-  for (size_t i = 0; i < reference.memory.size(); ++i) {
-    if (reference.memory[i] != actual.memory[i]) {
-      return std::format("memory[{}]: reference 0x{:02x}, actual 0x{:02x}", i,
-                         reference.memory[i], actual.memory[i]);
-    }
-  }
-  return "";
-}
-
 inline std::string
 describe_reg_memory_divergence(const ArchState &reference,
                                const ArchState &actual)
@@ -206,6 +176,20 @@ describe_reg_memory_divergence(const ArchState &reference,
     }
   }
   return "";
+}
+
+// Architectural-subset divergence: compares ONLY pc, regs, and memory -- the
+// fields any RISC-V model shares. Deliberately excludes gas_remaining and the
+// hogd trap/halt taxonomy, which an external oracle does not model. Empty
+// string if the architectural state matches.
+inline std::string
+describe_arch_divergence(const ArchState &reference, const ArchState &actual)
+{
+  if (reference.pc != actual.pc) {
+    return std::format("pc: reference 0x{:08x}, actual 0x{:08x}", reference.pc,
+                       actual.pc);
+  }
+  return describe_reg_memory_divergence(reference, actual);
 }
 
 inline const char *

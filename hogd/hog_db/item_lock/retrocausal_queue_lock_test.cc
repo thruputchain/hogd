@@ -130,11 +130,11 @@ ItemChange
 consume(uint64_t stored_blocks_drained, std::initializer_list<uint8_t> tags)
 {
   RetrocausalQueueDelta delta;
-  delta.consume.emplace();
-  delta.consume->past_block_consume.max_fully_consumed_block_number =
+  delta.consume.status(RetrocausalQueueConsume::kRcqConsume);
+  delta.consume.delta()->past_block_consume.max_fully_consumed_block_number =
       stored_blocks_drained;
   for (uint8_t tag : tags) {
-    delta.consume->current_block_consumed.push_back(QueueEntry{tag});
+    delta.consume.delta()->current_block_consumed.push_back(QueueEntry{tag});
   }
   return ItemChange(RetrocausalQueueIt(std::move(delta)));
 }
@@ -155,11 +155,11 @@ insert_and_consume(uint64_t stored_blocks_drained,
                    std::initializer_list<uint8_t> consumed_again)
 {
   RetrocausalQueueDelta delta = delta_with_inserts(inserted);
-  delta.consume.emplace();
-  delta.consume->past_block_consume.max_fully_consumed_block_number =
+  delta.consume.status(RetrocausalQueueConsume::kRcqConsume);
+  delta.consume.delta()->past_block_consume.max_fully_consumed_block_number =
       stored_blocks_drained;
   for (uint8_t tag : consumed_again) {
-    delta.consume->current_block_consumed.push_back(QueueEntry{tag});
+    delta.consume.delta()->current_block_consumed.push_back(QueueEntry{tag});
   }
   return ItemChange(RetrocausalQueueIt(std::move(delta)));
 }
@@ -171,8 +171,9 @@ consume_stored_and_insert(uint32_t stored_entries,
                           std::initializer_list<uint8_t> tags)
 {
   RetrocausalQueueDelta delta = delta_with_inserts(tags);
-  delta.consume.emplace();
-  delta.consume->past_block_consume.partial_consumed_number = stored_entries;
+  delta.consume.status(RetrocausalQueueConsume::kRcqConsume);
+  delta.consume.delta()->past_block_consume.partial_consumed_number =
+      stored_entries;
   return ItemChange(RetrocausalQueueIt(std::move(delta)));
 }
 
@@ -825,30 +826,20 @@ TEST_F(RetrocausalQueueLockTest,
   EXPECT_EQ(commit(lock, restarted), -8);
 }
 
-// ItemLock::commit_change promises to return no more than
-// try_atomic_change_lock reserved for the change, and InvokeTX::commit CHECKs
-// that it did.
-//
 // A change that became exclusive by narrowing (here: an insert by a
-// transaction that deleted the bytestring at the key in an earlier push)
-// commits in two steps. Under the ItemLock's mutex it swaps the exclusive lock
-// for a queue lock, admits itself and publishes kFinalized. Then, outside that
-// mutex, it runs the queue lock's commit. From the moment kFinalized is
-// published, other transactions can take the queue lock and commit, and the
-// queue lock books the snapshot price against whichever commit reaches it
-// first.
+// transaction that deleted the bytestring at the key in an earlier push) must
+// be the first to commit on the queue lock, which books the snapshot price
+// against whichever commit reaches it first (#4987).
 //
-// The exclusive transaction reserved on the understanding that it is that
-// first commit: the queue's price net of the bytestring it replaces,
-// max(12008 - 12400, 0) = 0. If another transaction's commit gets in between
-// the two steps, that one is booked the type change (12008 - 12400 = -392)
-// and the exclusive one is charged for an entry added to a queue that already
-// exists: 8, against a reservation of 0.
+// In that order the exclusive commit is booked the type change (12008 - 12400
+// = -392) and the other transaction one more queue entry (8). Overtaken, the
+// two amounts swap; each still fits its reservation, the price of a one-entry
+// queue (#4991).
 //
-// Only a thread held up between the two steps opens that window, so the test
-// can only try: it runs the two commits on two threads, over and over, until
-// the second overtakes the first or it runs out of attempts or of time. A run
-// that finds nothing proves nothing.
+// The test races the two commits on two threads, bounded in attempts and in
+// time, so a run that finds nothing proves little.
+// ItemLockTest.ExclusiveCommitAllocationFailureLeavesLockUnpublished checks
+// the order without a race.
 TEST_F(RetrocausalQueueLockTest, SharedCommitRacingAnExclusiveCommit)
 {
   if (std::thread::hardware_concurrency() < 2) {
@@ -891,8 +882,8 @@ TEST_F(RetrocausalQueueLockTest, SharedCommitRacingAnExclusiveCommit)
   const size_t attempts = 200'000;
   const auto deadline =
       std::chrono::steady_clock::now() + std::chrono::seconds(10);
-  std::string overcharged;
-  for (size_t i = 0; i < attempts && overcharged.empty() &&
+  std::string overtaken;
+  for (size_t i = 0; i < attempts && overtaken.empty() &&
                      std::chrono::steady_clock::now() < deadline;
        ++i) {
     ItemLock lock(block_start);
@@ -916,18 +907,23 @@ TEST_F(RetrocausalQueueLockTest, SharedCommitRacingAnExclusiveCommit)
 
     // Whoever commits first, the block pays for a queue of two entries in
     // place of the bytestring.
-    CHECK_EQ(narrow(*charged) + shared_charged.load(), 12016 - 12400);
-    if (*charged > *reserved) {
-      overcharged = std::format(
+    const int64_t exclusive_charged = narrow(*charged);
+    const int64_t other_charged = shared_charged.load();
+    CHECK_EQ(exclusive_charged + other_charged, 12016 - 12400);
+    if (*charged > *reserved || exclusive_charged != 12008 - 12400 ||
+        other_charged != 8) {
+      overtaken = std::format(
           "attempt {}: the exclusive transaction reserved {} and its commit "
-          "returned {}; the other transaction's commit returned {}",
-          i, narrow(*reserved), narrow(*charged), shared_charged.load());
+          "returned {} (expected {}); the other transaction's commit returned "
+          "{} (expected 8)",
+          i, narrow(*reserved), exclusive_charged, 12008 - 12400,
+          other_charged);
     }
   }
   stop.store(true, std::memory_order_release);
   other.join();
 
-  EXPECT_TRUE(overcharged.empty()) << overcharged;
+  EXPECT_TRUE(overtaken.empty()) << overtaken;
 }
 
 } // namespace hogd

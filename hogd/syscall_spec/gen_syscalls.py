@@ -280,8 +280,7 @@ def gen_inner(syscall: dict, syscall_input_count: int) -> str:
     if name in ASYNC_SYSCALLS:
         result_type = "MaybeAsyncSyscallInnerResult"
     else:
-        result_type = ("std::pair<HostFnStatus<SyscallErrorCode>, "
-                       "WrappedGasAmount>")
+        result_type = "SyscallInnerResult"
 
     return f"""{result_type}
 syscall_{name}_inner({inner_arg_decls});
@@ -395,6 +394,7 @@ def gen_syscall_inner_h(spec_full: dict) -> str:
 #include "hogd/hog_exec/components/ffi_types.h"
 #include "invoke_flag.hh"
 #include "invoke_args.hh"
+#include "outbound_queue.hh"
 #include "storage_item.hh"
 #include "syscall_error.hh"
 #include "transaction.hh"

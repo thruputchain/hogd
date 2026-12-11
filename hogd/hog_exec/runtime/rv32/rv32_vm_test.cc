@@ -1551,7 +1551,7 @@ TEST(Rv32GasTest, version_pins_full_cost_table)
                      kInstructionGasSchedule[i].name),
                  reinterpret_cast<const char *>(expected[i].name));
     EXPECT_EQ(kInstructionGasSchedule[i].cost, expected[i].cost);
-    EXPECT_EQ(kInstructionGasCosts[i], expected[i].cost);
+    EXPECT_EQ(gas_cost_for_op(expected[i].op), expected[i].cost);
   }
   ASSERT_EQ(hogd::kSyscallGasCostSchedule.size(), expected_syscalls.size());
   for (size_t i = 0; i < expected_syscalls.size(); ++i) {

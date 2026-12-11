@@ -595,7 +595,7 @@ MempoolCoordinatorRpc::submit_unvetted(ParallelSignedTransactionBatch batch,
             (*outcomes)[(*original_indices)[i]] =
                 SchedGatewaySubmitOutcome::SchedGatewaySubmitRetryable;
 
-            co_await scheduler_->record_transaction_outcome(
+            scheduler_->record_transaction_outcome(
                 tx_hash,
                 /*status=*/
                 SchedulerTransactionStatus::SchedulerTransactionRetry,
@@ -701,8 +701,10 @@ x23::Async<void>
 MempoolCoordinatorRpc::schedulercoord_submit_vetted(
     ValidatorID validator_id, ParallelSignedTransactionBatch batch)
 {
-  if (!ready()) {
-    co_return;
+  // Catch-up submits before the runtime is ready; dropping the batch would
+  // fail its validation on missing transactions, so wait as proposal does.
+  while (!ready()) {
+    co_await ready_waiters_.wait(false);
   }
   ElapsedTimer timer;
   x23::Defer record_duration([&] {
@@ -1607,7 +1609,8 @@ MempoolCoordinatorRpc::add_finish_nominating_block_nodes(
             .block_height = db_tip.value.proposal_header.block_height + 1,
             .txs_hash = txset_hash.get(),
             .storage_hash = cache.db_tip.value.proposal_header.storage_hash,
-            .events_hash = cache.db_tip.value.proposal_header.events_hash};
+            .events_hash = cache.db_tip.value.proposal_header.events_hash,
+            .outbound_hash = {}};
         co_return;
       });
   return nodes;
@@ -2140,6 +2143,7 @@ MempoolCoordinatorRpc::schedulercoord_commit_genesis_ceremony(
         .txs_hash = get_txset_hash(cache.result_tx_hashes),
         .storage_hash = db_close.block().storage_hash,
         .events_hash = event_close.root_hash(),
+        .outbound_hash = {},
     };
     committed_proposal_txs = proposed.proposal.transactions;
     value = ConsensusValue{
@@ -2411,9 +2415,10 @@ MempoolCoordinatorRpc::schedulercoord_validate_block(BlockID parent_id,
                                                      Proposal proposal)
 {
   IngestionInterval ingestion_interval("validate", false);
-  if (!ready()) {
-    co_return SchedulerValidationResult(
-        SchedulerValidationOutcome::SchedulerValidationTooLateToValidate);
+  // "Too late" is reserved for committed heights, so wait for the runtime as
+  // proposal does rather than answer early.
+  while (!ready()) {
+    co_await ready_waiters_.wait(false);
   }
 
   ElapsedTimer timer;
@@ -3386,7 +3391,7 @@ MempoolCoordinatorRpc::schedulercoord_commit_block_impl(
                i++) {
             const ExecResult result =
                 nominated_block_cache_.failed_tx_results[i];
-            co_await scheduler_->record_transaction_outcome(
+            scheduler_->record_transaction_outcome(
                 /*tx_hash=*/nominated_block_cache_.failed_tx_hashes[i],
                 /*status=*/transaction_status_for_exec(result),
                 /*height=*/expected_value.proposal_header.block_height,

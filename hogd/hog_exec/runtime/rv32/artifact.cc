@@ -72,18 +72,11 @@ canonical_extension_list(std::span<const uint8_t> bytes)
   return offset == bytes.size();
 }
 
-struct ArtifactParseResults {
-  std::span<const uint8_t> code;
-  std::span<const uint8_t> initial_memory;
-  uint32_t initial_memory_start;
-  uint32_t total_memory_bytes;
-};
+} // namespace
 
-[[nodiscard]]
-std::expected<ArtifactParseResults, ArtifactError>
-artifact_image_checks(std::span<const uint8_t> bytes, Rv32Limits limits)
+std::expected<ThreadedArtifactImage, ArtifactError>
+parse_threaded_artifact(std::span<const uint8_t> bytes, Rv32Limits limits)
 {
-
   if (bytes.size() < kArtifactHeaderBytes) {
     return std::unexpected(ArtifactError::kTooSmall);
   }
@@ -222,15 +215,13 @@ artifact_image_checks(std::span<const uint8_t> bytes, Rv32Limits limits)
     return std::unexpected(ArtifactError::kInitialMemoryDigestMismatch);
   }
 
-  return ArtifactParseResults{
+  return ThreadedArtifactImage{
       .code = code,
       .initial_memory = initial_memory,
       .initial_memory_start = initial_memory_start,
-      .total_memory_bytes = memory_bytes,
+      .memory_bytes = memory_bytes,
   };
 }
-
-} // namespace
 
 ArtifactDigest
 artifact_digest(std::span<const uint8_t> bytes)
@@ -258,7 +249,7 @@ artifact_digest(std::span<const uint8_t> bytes)
 std::expected<ArtifactImage, ArtifactError>
 parse_artifact(std::span<const uint8_t> bytes, Rv32Limits limits)
 {
-  auto results = artifact_image_checks(bytes, limits);
+  auto results = parse_threaded_artifact(bytes, limits);
   if (!results.has_value()) {
     return std::unexpected(results.error());
   }
@@ -276,23 +267,7 @@ parse_artifact(std::span<const uint8_t> bytes, Rv32Limits limits)
   return ArtifactImage{
       .program = std::make_shared<Program>(std::move(*program)),
       .initial_memory = std::move(initial_memory),
-      .memory_bytes = results->total_memory_bytes,
-  };
-}
-
-std::expected<ThreadedArtifactImage, ArtifactError>
-parse_threaded_artifact(std::span<const uint8_t> bytes, Rv32Limits limits)
-{
-  auto results = artifact_image_checks(bytes, limits);
-  if (!results.has_value()) {
-    return std::unexpected(results.error());
-  }
-
-  return ThreadedArtifactImage{
-      .code = results->code,
-      .initial_memory = results->initial_memory,
-      .initial_memory_start = results->initial_memory_start,
-      .memory_bytes = results->total_memory_bytes,
+      .memory_bytes = results->memory_bytes,
   };
 }
 

@@ -14,9 +14,11 @@
 #include "hogd/base/compiler.h"
 #include "hogd/base/log.h"
 #include "hogd/base/network_config_params.h"
+#include "hogd/base/types.h"
 #include "hogd/base/xdr_util.h" // IWYU pragma: keep
 #include "hogd/crypto/crypto.h"
 #include "hogd/hog_exec/common/status.h"
+#include "hogd/hog_exec/runtime/item/contract_load_key.h"
 #include "hogd/hog_exec/runtime/item/database_proxy.h"
 #include "hogd/hog_exec/runtime/item/frame_item_key.h"
 #include "hogd/hog_exec/runtime/item/snapshot_storage_item.h"
@@ -109,48 +111,138 @@ StorageSnapshotCache::load_contract_entry(SHA256Hash hash)
   co_return obj2->has_value() ? &**obj2 : nullptr;
 }
 
-x23::MaybeAsync<SystemStatus<const DeployedContract *>>
-StorageSnapshotCache::try_get_deployed_contract(ContractAddress const &addr)
+namespace {
+
+// Adds [key] to [loads] if it is there already or a new load is left for it.
+bool
+take_load(ContractLoads &loads, ContractLoadKey const &key)
+{
+  if (loads.loaded.contains(key)) {
+    return true;
+  }
+  if (loads.new_loads == 0) {
+    return false;
+  }
+  --loads.new_loads;
+  loads.loaded.insert(key);
+  return true;
+}
+
+} // namespace
+
+x23::MaybeAsync<SystemStatus<DeployedContractLookup>>
+StorageSnapshotCache::try_get_deployed_contract(ContractAddress const &addr,
+                                                ContractLoads loads)
+{
+  const size_t budget = loads.new_loads;
+  if (!take_load(loads, ContractLoadKey::deployment(addr))) {
+    return SystemStatus<DeployedContractLookup>{
+        DeployedContractLookup{.out_of_loads = true}};
+  }
+  const SHA256Hash *code_hash = nullptr;
+  {
+    // Use shared lock for read-only cache lookup
+    auto [obj, sl] = deployment_cache_.find_shared(addr);
+    if (obj) {
+      const DeployedContract *deployed = obj->has_value() ? &**obj : nullptr;
+      const bool out_of_loads =
+          deployed != nullptr &&
+          !take_load(loads, ContractLoadKey::code(deployed->hash.hash));
+      if (deployed == nullptr || out_of_loads || deployed->entry != nullptr) {
+        return SystemStatus<DeployedContractLookup>{
+            DeployedContractLookup{.deployed =
+                                       out_of_loads ? nullptr : deployed,
+                                   .db_rpcs = budget - loads.new_loads,
+                                   .out_of_loads = out_of_loads}};
+      }
+      // Cached without its code.
+      code_hash = &deployed->hash.hash;
+    }
+  }
+  return load_deployed_contract(addr, code_hash, loads, budget);
+}
+
+x23::Async<SystemStatus<DeployedContractLookup>>
+StorageSnapshotCache::load_deployed_contract(ContractAddress addr,
+                                             const SHA256Hash *code_hash,
+                                             ContractLoads loads, size_t budget)
+{
+  // The caller took the deployment's load; only the code's is decided here.
+  assert(loads.loaded.contains(ContractLoadKey::deployment(addr)));
+  if (code_hash == nullptr) {
+    auto deployed = co_await load_deployed_contract_hash(addr);
+    if (!deployed) {
+      co_return deployed.error();
+    }
+    if (*deployed == nullptr) {
+      co_return DeployedContractLookup{.db_rpcs = budget - loads.new_loads};
+    }
+    code_hash = &(*deployed)->hash;
+  }
+
+  if (!take_load(loads, ContractLoadKey::code(*code_hash))) {
+    co_return DeployedContractLookup{.db_rpcs = budget - loads.new_loads,
+                                     .out_of_loads = true};
+  }
+
+  // Warm + translate the contract code, then back-point at its entry in
+  // place, unless a concurrent load already did (it names the same entry).
+  auto entry = co_await try_get_contract_entry(*code_hash);
+  if (!entry) {
+    co_return entry.error();
+  }
+  auto [obj, lock] = deployment_cache_.find(addr);
+  CHECK_PTR(obj);
+  if (!obj->has_value()) [[unlikely]] {
+    // A deployment was found here.
+    co_return SystemError{SystemErrorCode::Unrecoverable};
+  }
+  DeployedContract &cached = **obj;
+  if (*entry != nullptr && cached.entry == nullptr) {
+    cached.entry = *entry;
+  }
+  co_return DeployedContractLookup{.deployed = &cached,
+                                   .db_rpcs = budget - loads.new_loads};
+}
+
+x23::MaybeAsync<SystemStatus<const DeployedContractHash *>>
+StorageSnapshotCache::try_get_deployed_contract_hash(
+    ContractAddress const &addr)
 {
   {
     // Use shared lock for read-only cache lookup
     auto [obj, sl] = deployment_cache_.find_shared(addr);
     if (obj) {
-      return SystemStatus<const DeployedContract *>{obj->has_value() ? &**obj
-                                                                     : nullptr};
+      return SystemStatus<const DeployedContractHash *>{
+          obj->has_value() ? &(*obj)->hash : nullptr};
     }
   }
-  return load_deployed_contract(addr);
+  return load_deployed_contract_hash(addr);
 }
 
-x23::Async<SystemStatus<const DeployedContract *>>
-StorageSnapshotCache::load_deployed_contract(ContractAddress addr)
+x23::Async<SystemStatus<const DeployedContractHash *>>
+StorageSnapshotCache::load_deployed_contract_hash(ContractAddress addr)
 {
   auto db_res = co_await db_proxy_.get_deployment(block_id_, addr);
   if (!db_res) {
     co_return db_res.error();
   }
 
+  // Cached without its code; try_get_deployed_contract() fills it in.
   std::optional<DeployedContract> deployed;
   if (db_res.value()) {
-    DeployedContractHash meta = db_res.value().value();
-    // Eagerly warm + translate the contract code; back-point at its entry.
-    auto entry = co_await try_get_contract_entry(meta.hash);
-    if (!entry) {
-      co_return entry.error();
-    }
-    deployed.emplace(meta, entry.value());
+    deployed.emplace(db_res.value().value());
   }
 
   auto [obj, lock] = deployment_cache_.insert(addr, std::move(deployed));
   if (obj != nullptr) {
-    co_return obj->has_value() ? &**obj : nullptr;
+    co_return obj->has_value() ? &(*obj)->hash : nullptr;
   }
   CHECK(lock.owns_lock());
   // concurrent insert happened: fetch the result from the cache again
   auto *obj2 = deployment_cache_.find(addr, lock);
   CHECK_PTR(obj2);
-  co_return obj2->has_value() ? &**obj2 : nullptr;
+  co_return obj2->has_value() ? &(*obj2)->hash : nullptr;
 }
 
 x23::MaybeAsync<SystemStatus<const SnapshotStorageItem *>>

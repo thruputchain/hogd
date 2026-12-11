@@ -14,7 +14,6 @@
 #include "hogd/hog_exec/precompiles/context.h"
 #include "hogd/hog_exec/runtime/native_contract_test_framework.h"
 #include "hogd/hog_exec/runtime/runtime.h"
-#include "rpc_types.hh"
 #include "transaction.hh"
 #include "types.hh"
 
@@ -23,12 +22,6 @@ namespace hogd {
 // NOLINTNEXTLINE(misc-use-internal-linkage)
 class Sha2InContractTest : public ::testing::Test,
                            public NativeContractTestFramework {
-public:
-  Sha2InContractTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
 protected:
   void SetUp() override
   {

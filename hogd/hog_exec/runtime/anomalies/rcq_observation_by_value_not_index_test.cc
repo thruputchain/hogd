@@ -63,11 +63,6 @@ namespace hogd {
 class RCQObservationByValueTest : public ::testing::Test,
                                   public NativeContractTestFramework {
 public:
-  RCQObservationByValueTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
   void SetUp() override
   {
     auto contract_xdr = make_native_contract(0);
