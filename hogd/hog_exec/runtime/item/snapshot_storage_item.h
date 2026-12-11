@@ -28,9 +28,55 @@ namespace hogd {
 
 class DatabaseProxy;
 
+// The entries other transactions have put on one key's retrocausal queue in
+// the block being executed, loaded lazily and shared by the block's
+// transactions.
+//
+// Kept apart from SnapshotStorageItem because it does not depend on what the
+// snapshot holds under the key: the key might be empty there, or have been
+// deleted and then created as a queue this block.  A transaction that replaced
+// the key reads these without fetching the key's committed value.
+class ConcurrentQueueEntries {
+public:
+  ConcurrentQueueEntries(AddressAndKey addrkey, BlockID block_id,
+                         DatabaseProxy &db_proxy);
+
+  // Delete copy and move
+  ConcurrentQueueEntries(const ConcurrentQueueEntries &) = delete;
+  ConcurrentQueueEntries &operator=(const ConcurrentQueueEntries &) = delete;
+  ConcurrentQueueEntries(ConcurrentQueueEntries &&) = delete;
+  ConcurrentQueueEntries &operator=(ConcurrentQueueEntries &&) = delete;
+
+  auto const &addrkey() const { return addrkey_; }
+
+  // The entry at [index], read from hog_db unless already loaded this block.
+  // Entries must be requested in order.
+  [[nodiscard]] x23::Async<
+      SystemStatus<Nondeterministic<std::optional<QueueEntry>>>>
+  get_concurrent_rcq_entry(uint32_t index) const;
+
+  // We must have already loaded up to count retrocausally consumed entries from
+  // the db.
+  x23::Vec<QueueEntry> get_retrocausally_consumed_entries(uint32_t count) const
+  {
+    const std::scoped_lock lock(mtx_);
+    CHECK_LE(count, entries_.size());
+    return {entries_.begin(), entries_.begin() + count};
+  }
+
+private:
+  const AddressAndKey addrkey_;
+  const BlockID block_id_;
+  DatabaseProxy &db_proxy_;
+
+  // Never held across the database read, so a plain mutex does.
+  mutable std::mutex mtx_;
+  mutable std::vector<QueueEntry> entries_;
+};
+
 // SnapshotStorageItem wraps a view of a database StorageItem,
 // as it exists in the block's snapshot state,
-// and provides lazy access to RetrocausalQueue components.
+// and provides lazy access to a RetrocausalQueue's past blocks.
 class SnapshotStorageItem {
 public:
   // Delete copy and move
@@ -39,39 +85,10 @@ public:
   SnapshotStorageItem(SnapshotStorageItem &&) = delete;
   SnapshotStorageItem &operator=(SnapshotStorageItem &&) = delete;
 
-  // We choose not to expose a queue() method,
-  // instead wrapping calls to the queue in these methods.
-  // This is because we might reasonably read from concurrent rcq entries,
-  // even if the snapshot item is not a rcq item (it might be empty, or have
-  // been deleted and then created as a queue this block).  As such, the
-  // nondeterministic concurrent queue reads can't be stored in the variant, and
-  // data structures that lazily load the queue have to be stored outside the
-  // variant.  So it's easier (and slightly less memory) to wrap accesses in
-  // these methods, rather than storing the same data access parameters in and
-  // out of the variant.
-  // Coroutines: both lazily load from hog_db under rcq_mtx_, which is a
-  // CoroLock, so acquiring it suspends the caller instead of parking the
-  // thread.
+  // A coroutine: lazily loads from hog_db under rcq_mtx_, which is a CoroLock,
+  // so acquiring it suspends the caller instead of parking the thread.
   [[nodiscard]] x23::Async<SystemStatus<const RetrocausalQueueBlock *>>
   get_next_rcq_block(uint64_t search_start_block) const;
-  [[nodiscard]] x23::Async<
-      SystemStatus<Nondeterministic<std::optional<QueueEntry>>>>
-  get_concurrent_rcq_entry(uint32_t index) const;
-
-private:
-  // The two locked halves of get_concurrent_rcq_entry, split so that each one
-  // holds rcq_mtx_ for a single straight-line region it can leave through
-  // reset_and_return (see the note on rcq_mtx_).  The database read runs
-  // between them with the lock released.
-  //
-  // Returns the entry already recorded at [index], nullopt if [index] is the
-  // next one to load, or Unrecoverable for an out-of-order access.
-  x23::Async<SystemStatus<std::optional<QueueEntry>>>
-  peek_concurrent_entry(uint32_t index) const;
-  // Records [entry] at [index], or checks it against what a racing load
-  // already recorded there.
-  [[nodiscard]] x23::Async<SystemStatus<void>>
-  record_concurrent_entry(uint32_t index, QueueEntry entry) const;
 
 public:
   RetrocausalQueueMetadata const &retrocausal_queue_metadata() const
@@ -118,26 +135,6 @@ public:
     return std::get<AddressAuthDataEntry>(entry_).address_auth_data_;
   }
 
-  auto const &addrkey() const { return addrkey_; }
-
-  // We must have already loaded up to count retrocausally consumed entries from
-  // the db.  A coroutine only because rcq_mtx_ is a CoroLock; it touches no
-  // database and never suspends once it holds the lock.
-  //
-  // Releases the lock through reset_and_return rather than letting ~CoroGuard
-  // do it -- see the note on rcq_mtx_.
-  x23::Async<x23::Vec<QueueEntry>>
-  get_retrocausally_consumed_entries(uint32_t count) const
-  {
-    x23::CoroGuard g;
-    co_await g(rcq_mtx_);
-    CHECK_LE(count, concurrent_queue_entries_.size());
-    co_await g.reset_and_return(
-        x23::Vec<QueueEntry>(concurrent_queue_entries_.begin(),
-                             concurrent_queue_entries_.begin() + count));
-    panic("unreachable");
-  }
-
 private:
   struct BytestringEntry {
     Bytestring bytestring_;
@@ -150,9 +147,7 @@ private:
   };
 
   // StorageSnapshotCache caches negative lookups as a DeletedEntry,
-  // instead of a nullptr, because deleted entries might still be created
-  // in this block and then we need to be able to have
-  // the nondeterministic queue entry available for the address.
+  // instead of a nullptr.
   struct DeletedEntry {};
 
   struct NativeTokenBalanceEntry {
@@ -235,19 +230,18 @@ private:
   const BlockID block_id_;
   DatabaseProxy &db_proxy_;
 
-  // Protects both the concurrent_queue_entries and the RetrocausalQueueEntry
-  // contents.
+  // Protects the RetrocausalQueueEntry contents.
   //
   // A CoroLock rather than a std::mutex because it is held across the
-  // DatabaseProxy reads below, which now suspend.  A std::mutex cannot survive
-  // that on either count: the coroutine may resume on a different thread than
-  // the one that locked it (unlocking a std::mutex from another thread is UB),
-  // and because this item is shared between the concurrent transactions of a
-  // block, a second transaction resuming on this thread would block the whole
-  // worker waiting for a lock whose holder is parked on an RPC.  Acquiring a
-  // CoroLock suspends the waiter instead, so neither happens.
+  // DatabaseProxy read in get_next_block, which suspends.  A std::mutex cannot
+  // survive that on either count: the coroutine may resume on a different
+  // thread than the one that locked it (unlocking a std::mutex from another
+  // thread is UB), and because this item is shared between the concurrent
+  // transactions of a block, a second transaction resuming on this thread would
+  // block the whole worker waiting for a lock whose holder is parked on an RPC.
+  // Acquiring a CoroLock suspends the waiter instead, so neither happens.
   //
-  // Every holder below releases it with `co_await g.reset_and_return(...)` and
+  // Its holder releases it with `co_await g.reset_and_return(...)` and
   // never by letting ~CoroGuard run.  The destructor path calls CoroLock's
   // unlock(), which resumes the next waiter as a plain nested call on the
   // current stack; under contention that builds an unbounded
@@ -256,13 +250,6 @@ private:
   // the resume is a symmetric transfer that reuses this frame rather than
   // stacking on it (cf. EventRPCContext::get_context_slow).
   mutable x23::CoroLock rcq_mtx_;
-
-  // Note: the elements of the concurrent read cache
-  // can't be part of the variant, since the type of the storage item
-  // might be different from the snapshot item.
-  // (to be explicit: an address might have no element, but then
-  // a queue might be read/consumed from that address).
-  mutable std::vector<QueueEntry> concurrent_queue_entries_;
 };
 
 } // namespace hogd

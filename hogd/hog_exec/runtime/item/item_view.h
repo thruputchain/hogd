@@ -148,7 +148,9 @@ private:
 // Represent state of an item that is a retrocausal queue.
 class RetrocausalQueueItem {
 public:
-  RetrocausalQueueItem(const SnapshotStorageItem &base_item) : base_(base_item)
+  RetrocausalQueueItem(const SnapshotStorageItem &base_item,
+                       const ConcurrentQueueEntries &concurrent_entries)
+    : base_(base_item), concurrent_entries_(&concurrent_entries)
   {}
 
   RetrocausalQueueItem(RetrocausalQueueItem &&other) noexcept = default;
@@ -159,23 +161,19 @@ public:
 
   // A queue for a key this transaction deleted or overwrote. It starts empty
   // and sets replace on its delta, so HogDb consumes the committed queue's
-  // past-block entries; that needs no snapshot here. [consumed_entries] are
-  // the concurrent entries consumed before the key was replaced, which a
-  // replacement must keep so they are not consumed twice. [base] need not be
-  // loaded; load it before a read that next_read_needs_base_item().
+  // past-block entries; the key's snapshot item is never needed here.
+  // [consumed_entries] are the concurrent entries consumed before the key was
+  // replaced, which a replacement must keep so they are not consumed twice.
   static RetrocausalQueueItem
-  make_replacement_item(UnmodifiedItem base,
+  make_replacement_item(const ConcurrentQueueEntries &concurrent_entries,
                         x23::Vec<QueueEntry> consumed_entries);
 
-  // The key's committed item, which a replacement loads only when needed.
-  UnmodifiedItem const &base() const { return base_; }
-
-  // Whether the next read reaches concurrent entries without the snapshot
-  // they come from. A replacement queue reads its own inserts before
-  // concurrent entries, so it needs the snapshot only once those run out.
-  bool next_read_needs_base_item() const
+  // Whether the next read is a replacement queue reaching for concurrent
+  // entries: it reads its own inserts first, and its key's first trip to the
+  // database is for the concurrent entry after those run out.
+  bool replacement_reads_concurrent_entry_next() const
   {
-    return !base_.is_loaded() &&
+    return queue_delta_.replace &&
            get_next_self_entry(self_consumed_index_) == nullptr;
   }
 
@@ -201,7 +199,10 @@ public:
   }
 
 private:
-  explicit RetrocausalQueueItem(UnmodifiedItem base) : base_(std::move(base)) {}
+  explicit RetrocausalQueueItem(
+      const ConcurrentQueueEntries &concurrent_entries)
+    : concurrent_entries_(&concurrent_entries)
+  {}
 
   x23::MaybeAsync<SystemStatus<const RetrocausalQueueBlock *>>
   get_next_block(uint64_t search_start_index) const;
@@ -244,8 +245,10 @@ private:
   // For (in future PR) tracking storage costs
   uint32_t past_block_consumed_count_ = 0;
 
-  // Always loaded, except for a replacement whose reads have not yet needed it.
+  // Loaded, except for a replacement, which never needs it.
   UnmodifiedItem base_;
+  // Never null; a pointer only to keep the item assignable.
+  const ConcurrentQueueEntries *concurrent_entries_;
 };
 
 class ReplayCacheItem {

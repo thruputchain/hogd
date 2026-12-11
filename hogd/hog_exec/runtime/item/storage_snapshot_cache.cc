@@ -291,6 +291,27 @@ StorageSnapshotCache::load_snapshot_item(FrameItemKey key)
   co_return obj;
 }
 
+const ConcurrentQueueEntries &
+StorageSnapshotCache::get_concurrent_queue_entries(FrameItemKey const &key)
+{
+  {
+    auto [obj, sl] = concurrent_queue_cache_.find_shared(key);
+    if (obj) {
+      return *obj;
+    }
+  }
+  auto [out, ul] = concurrent_queue_cache_.insert(key, key.to_address_and_key(),
+                                                  block_id_, db_proxy_);
+  if (out) {
+    return *out;
+  }
+  CHECK(ul.owns_lock());
+  // concurrent insert happened: fetch the result from the cache again
+  auto *obj = concurrent_queue_cache_.find(key, ul);
+  CHECK_PTR(obj);
+  return *obj;
+}
+
 x23::Async<SystemStatus<void>>
 StorageSnapshotCache::load_db_tip()
 {

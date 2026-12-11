@@ -608,9 +608,9 @@ private:
   [[nodiscard]] GasAmount note_item_load(FrameItemKey const &key);
 
   // The load gas of getting a queue for [key] whose frame holds [item_view]:
-  // an in-frame queue fetches nothing, an unmodified key fetches its committed
-  // item unless already loaded, and a deleted or overwritten key fetches it
-  // only to recover concurrent entries consumed before it was replaced.
+  // an unmodified key fetches its committed item unless already loaded, and
+  // anything else (an in-frame queue, a deleted or overwritten key) fetches
+  // nothing.
   [[nodiscard]] GasAmount queue_load_gas(ItemView &item_view,
                                          FrameItemKey const &key);
 

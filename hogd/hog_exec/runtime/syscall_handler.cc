@@ -1992,54 +1992,46 @@ queue_entry_from_span(std::span<const std::byte> span)
   return new_entry;
 }
 
-x23::Async<x23::Vec<QueueEntry>>
-get_retrocausally_consumed_entries(ExecutionModeData &execution_mode_data,
-                                   SnapshotStorageItem const &base_item,
-                                   AddressAndKey const &addrkey, uint32_t count)
+x23::Vec<QueueEntry>
+get_retrocausally_consumed_entries(
+    ExecutionModeData &execution_mode_data,
+    ConcurrentQueueEntries const &concurrent_entries, uint32_t count)
 {
+  auto const &addrkey = concurrent_entries.addrkey();
   if (auto *vd = std::get_if<ValidationModeData>(&execution_mode_data)) {
-    co_return vd->get_observed_queue_entries(addrkey, count);
+    return vd->get_observed_queue_entries(addrkey, count);
   }
   if (auto *vwd = std::get_if<ViewingModeData>(&execution_mode_data)) {
-    co_return vwd->get_observed_queue_entries(addrkey, count);
+    return vwd->get_observed_queue_entries(addrkey, count);
   }
-  co_return co_await base_item.get_retrocausally_consumed_entries(count);
+  return concurrent_entries.get_retrocausally_consumed_entries(count);
 }
 
 // Empty queue for a key this transaction replaced, keeping the consumed count
 // so no entry is consumed twice. HogDb consumes the committed queue, so the
-// snapshot is loaded only to recover entries already consumed from it.
-x23::Async<SystemStatus<RetrocausalQueueItem>>
+// key's snapshot item is not loaded.
+RetrocausalQueueItem
 make_replaced_key_queue_item(FrameItemKey const &item_key,
-                             AddressAndKey const &addrkey,
                              uint32_t retrocausally_consumed_count,
                              StorageSnapshotCache &snapshot_cache,
                              ExecutionModeData &execution_mode_data)
 {
+  auto const &concurrent_entries =
+      snapshot_cache.get_concurrent_queue_entries(item_key);
   if (retrocausally_consumed_count == 0) {
-    co_return RetrocausalQueueItem::make_replacement_item(UnmodifiedItem{}, {});
+    return RetrocausalQueueItem::make_replacement_item(concurrent_entries, {});
   }
-
-  UnmodifiedItem unmodified_item;
-  auto load_status = co_await unmodified_item.load(snapshot_cache, item_key);
-  if (!load_status.has_value()) {
-    co_return load_status.error();
-  }
-
-  auto consumed =
-      co_await get_retrocausally_consumed_entries(execution_mode_data,
-                                                  unmodified_item.base_item(),
-                                                  addrkey,
-                                                  retrocausally_consumed_count);
-  co_return RetrocausalQueueItem::make_replacement_item(std::move(
-                                                            unmodified_item),
-                                                        std::move(consumed));
+  return RetrocausalQueueItem::make_replacement_item(
+      concurrent_entries,
+      get_retrocausally_consumed_entries(execution_mode_data,
+                                         concurrent_entries,
+                                         retrocausally_consumed_count));
 }
 
 x23::Async<SystemStatus<SyscallStatus<RetrocausalQueueItem *>>>
 retrocausal_queue_item_from_view(
     ItemView *item_view, FrameItemKey const &item_key,
-    AddressAndKey const &addrkey, StorageSnapshotCache &snapshot_cache,
+    StorageSnapshotCache &snapshot_cache,
     ExecutionModeData &execution_mode_data,
     [[maybe_unused]] FlatKeySet<FrameItemKey> const &loaded_keys)
 {
@@ -2054,7 +2046,9 @@ retrocausal_queue_item_from_view(
         !loaded.has_value()) {
       co_return loaded.error();
     }
-    RetrocausalQueueItem new_item(unmodified_item->base_item());
+    RetrocausalQueueItem new_item(unmodified_item->base_item(),
+                                  snapshot_cache.get_concurrent_queue_entries(
+                                      item_key));
 
     auto set_status = item_view->set(new_item);
     if (!set_status.has_value()) {
@@ -2065,18 +2059,15 @@ retrocausal_queue_item_from_view(
 
   // The frame holds a deleted or other-typed value. An insert is a write and
   // replaces whatever the key held, as it would a committed value, so start a
-  // fresh queue that consumes the committed one. The caller charged its load,
-  // if it makes one (queue_load_gas()).
+  // fresh queue that consumes the committed one. That fetches nothing; the
+  // concurrent entries it already consumed were charged when first read.
   assert(item_view->get_retrocausally_consumed_count() == 0 ||
          loaded_keys.contains(item_key));
-  auto new_item = co_await make_replaced_key_queue_item(
-      item_key, addrkey, item_view->get_retrocausally_consumed_count(),
-      snapshot_cache, execution_mode_data);
-  if (!new_item.has_value()) {
-    co_return new_item.error();
-  }
+  auto new_item = make_replaced_key_queue_item(
+      item_key, item_view->get_retrocausally_consumed_count(), snapshot_cache,
+      execution_mode_data);
 
-  auto set_status = item_view->set(new_item.value());
+  auto set_status = item_view->set(new_item);
   if (!set_status.has_value()) {
     co_return set_status.error();
   }
@@ -2134,16 +2125,10 @@ committed_value_is_not_a_queue(UnmodifiedItem const &unmodified_item)
 GasAmount
 SystemCallHandler::queue_load_gas(ItemView &item_view, FrameItemKey const &key)
 {
-  if (item_view.get<RetrocausalQueueItem>()) {
-    return 0;
-  }
   if (auto const *unmodified_item = item_view.get<UnmodifiedItem>()) {
     return unmodified_item->is_loaded() ? 0 : note_item_load(key);
   }
-  // A deleted or overwritten key's replacement queue loads the committed item
-  // only to recover concurrent entries consumed before the key was replaced.
-  return item_view.get_retrocausally_consumed_count() > 0 ? note_item_load(key)
-                                                          : 0;
+  return 0;
 }
 
 x23::Async<SystemStatus<StorageRead<void>>>
@@ -2157,17 +2142,13 @@ SystemCallHandler::retrocausal_queue_insert(
                    0};
   }
   const FrameItemKey item_key = invocation_frame_stack_.frame_item_key(key);
-  auto addrkey = invocation_frame_stack_.get_addrkey(key);
   auto *item_view = invocation_frame_stack_.get_item_view(item_key);
   assert(item_view);
 
   // Prices the fetch retrocausal_queue_item_from_view() is about to do.
   const GasAmount load_gas = queue_load_gas(*item_view, item_key);
-  auto queue_item =
-      co_await retrocausal_queue_item_from_view(item_view, item_key, addrkey,
-                                                snapshot_cache_,
-                                                execution_mode_data_,
-                                                loaded_keys_);
+  auto queue_item = co_await retrocausal_queue_item_from_view(
+      item_view, item_key, snapshot_cache_, execution_mode_data_, loaded_keys_);
   if (!queue_item.has_value()) {
     co_return queue_item.error();
   }
@@ -2188,21 +2169,17 @@ SystemCallHandler::retrocausal_queue_consume(StorageKeyContractData const &key,
 {
   using Read = StorageRead<QueueEntry>;
   const FrameItemKey item_key = invocation_frame_stack_.frame_item_key(key);
-  auto addrkey = invocation_frame_stack_.get_addrkey(key);
   auto *item_view = invocation_frame_stack_.get_item_view(item_key);
   assert(item_view);
   const bool advance_cursor = !peek;
 
   if (auto *queue_item = item_view->get<RetrocausalQueueItem>()) {
-    GasAmount load_gas = 0;
-    if (queue_item->next_read_needs_base_item()) {
-      if (auto loaded =
-              co_await queue_item->base().load(snapshot_cache_, item_key);
-          !loaded.has_value()) {
-        co_return loaded.error();
-      }
-      load_gas = note_item_load(item_key);
-    }
+    // A replacement queue's first read of a concurrent entry is its key's
+    // load.
+    const GasAmount load_gas =
+        queue_item->replacement_reads_concurrent_entry_next()
+            ? note_item_load(item_key)
+            : 0;
     auto entry =
         co_await load_next_queue_entry(*queue_item, execution_mode_data_,
                                        advance_cursor);
@@ -2222,9 +2199,7 @@ SystemCallHandler::retrocausal_queue_consume(StorageKeyContractData const &key,
                    0};
   }
 
-  // Prices the fetch below: the committed item of an unmodified key, or the
-  // snapshot a deleted key's replacement queue recovers consumed entries from.
-  // Reaching concurrent entries adds the snapshot load, once per key.
+  // Prices the fetch below of an unmodified key's committed item.
   GasAmount load_gas = queue_load_gas(*item_view, item_key);
 
   // Unmodified and deleted keys go through a local item, put in the view only
@@ -2241,27 +2216,18 @@ SystemCallHandler::retrocausal_queue_consume(StorageKeyContractData const &key,
           SyscallError{SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput},
           load_gas};
     }
-    local_item.emplace(unmodified_item->base_item());
+    local_item.emplace(unmodified_item->base_item(),
+                       snapshot_cache_.get_concurrent_queue_entries(item_key));
   }
   else {
     // The check above leaves only a deleted key here.
     assert(item_view->get<DeletedItem>());
-    auto replaced = co_await make_replaced_key_queue_item(
-        item_key, addrkey, item_view->get_retrocausally_consumed_count(),
-        snapshot_cache_, execution_mode_data_);
-    if (!replaced.has_value()) {
-      co_return replaced.error();
-    }
-    local_item.emplace(std::move(replaced.value()));
-  }
-
-  if (local_item->next_read_needs_base_item()) {
-    if (auto loaded =
-            co_await local_item->base().load(snapshot_cache_, item_key);
-        !loaded.has_value()) {
-      co_return loaded.error();
-    }
-    load_gas += note_item_load(item_key);
+    local_item.emplace(make_replaced_key_queue_item(
+        item_key, item_view->get_retrocausally_consumed_count(),
+        snapshot_cache_, execution_mode_data_));
+    // It has no inserts, so this read is of a concurrent entry.
+    assert(local_item->replacement_reads_concurrent_entry_next());
+    load_gas = note_item_load(item_key);
   }
   auto entry = co_await load_next_queue_entry(*local_item, execution_mode_data_,
                                               advance_cursor);
