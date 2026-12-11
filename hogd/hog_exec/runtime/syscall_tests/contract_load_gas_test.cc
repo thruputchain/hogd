@@ -191,7 +191,8 @@ protected:
                                                  std::span<const std::byte>{},
                                                  std::span<uint32_t>{}, inputs,
                                                  outputs);
-    co_return Invoked{charge(status, before, ctx), outputs.frame_status};
+    co_return Invoked{.charge = charge(status, before, ctx),
+                      .frame_status = outputs.frame_status};
   }
 
   static x23::Async<Charge>
