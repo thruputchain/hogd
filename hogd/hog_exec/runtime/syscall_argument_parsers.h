@@ -39,15 +39,13 @@ template<typename T> class WritableOutput {
                 "gaps as reserved fields (see ffi_types.h)");
 
 public:
-  WritableOutput(void *ptr) : value_(T{}), original_pointer_(ptr) {}
+  WritableOutput(void *ptr) : original_pointer_(ptr) {}
 
-  WritableOutput() : value_(std::nullopt), original_pointer_(nullptr) {}
+  WritableOutput() = default;
 
   WritableOutput(WritableOutput &&other) noexcept
-    : value_(std::move(other.value_)),
-      original_pointer_(other.original_pointer_)
+    : value_(other.value_), original_pointer_(other.original_pointer_)
   {
-    other.value_ = std::nullopt;
     other.original_pointer_ = nullptr;
   }
   WritableOutput(const WritableOutput &) = delete;
@@ -56,36 +54,33 @@ public:
 
   T &get()
   {
-    CHECK(value_.has_value());
-    // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
-    return *value_;
+    CHECK_PTR(original_pointer_);
+    return value_;
   }
 
-  bool has_value() const noexcept { return value_.has_value(); }
+  bool has_value() const noexcept { return original_pointer_ != nullptr; }
 
-  void disarm() noexcept
-  {
-    value_ = std::nullopt;
-    original_pointer_ = nullptr;
-  }
+  void disarm() noexcept { original_pointer_ = nullptr; }
 
   ~WritableOutput()
   {
-    if (!value_.has_value())
+    if (original_pointer_ == nullptr)
       return;
 
     if constexpr (std::is_same_v<T, bool>) {
-      uint8_t canonical = (*value_) ? 1 : 0;
+      uint8_t canonical = value_ ? 1 : 0;
       std::memcpy(original_pointer_, &canonical, 1);
     }
     else {
-      std::memcpy(original_pointer_, &(*value_), sizeof(T));
+      std::memcpy(original_pointer_, &value_, sizeof(T));
     }
   }
 
 private:
-  std::optional<T> value_;
-  void *original_pointer_;
+  T value_{};
+  // Null when there is nothing to write back: the default-constructed output
+  // (out of range or absent) and a disarmed or moved-from one.
+  void *original_pointer_ = nullptr;
 };
 
 // check [base, base + len) \subseteq [0, memory_len)
