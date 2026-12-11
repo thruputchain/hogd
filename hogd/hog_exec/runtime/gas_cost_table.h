@@ -139,6 +139,11 @@ constexpr static uint64_t kBytestringBlockBytes = 512;
 constexpr static uint64_t kBytestringWriteBlockCost = 13;
 constexpr static uint64_t kBytestringReadBlockCost = 7;
 
+// One pass of a stored bytestring through the state hash at block close, per
+// block. A delete loads nothing and cannot price the old value's length, so
+// the write prepays both passes, in and later out (#4913). See MEASUREMENTS.md.
+constexpr static uint64_t kStateHashBlockCost = 230;
+
 // Per-block cost of copying a frame payload (GetCalldata, GetReturnedBuffer)
 // into a guest buffer; the bytestring read rate with no storage access.
 constexpr static uint64_t kGuestBufferCopyBlockCost = 7;
@@ -266,10 +271,13 @@ struct GasCost {
 
   // Charged on the bytes copied: the value handed to a write, and for a read
   // the bytes that reach the guest rather than the buffer it offered.
+  // The write also prepays the value's two passes through the state hash; see
+  // kStateHashBlockCost.
   static constexpr uint64_t bytestring_set(uint64_t bytes_len)
   {
     return kStorageAccessCost +
-           (kBytestringWriteBlockCost * bytestring_blocks(bytes_len));
+           ((kBytestringWriteBlockCost + (2 * kStateHashBlockCost)) *
+            bytestring_blocks(bytes_len));
   }
 
   static constexpr uint64_t bytestring_get(uint64_t bytes_len)
@@ -310,7 +318,7 @@ struct SyscallGasCostEntry {
 
 // Every constant the cost functions above read. Syscalls not named here charge
 // kSyscallBaseCost and nothing more.
-constexpr std::array<SyscallGasCostEntry, 23> kSyscallGasCostSchedule = {{
+constexpr std::array<SyscallGasCostEntry, 24> kSyscallGasCostSchedule = {{
     {.name = u8"SyscallBase", .cost = kSyscallBaseCost},
     {.name = u8"SHA256HashBlock", .cost = kSHA256HashBlockCost},
     {.name = u8"SHA256Stream", .cost = kSHA256StreamCost},
@@ -337,6 +345,7 @@ constexpr std::array<SyscallGasCostEntry, 23> kSyscallGasCostSchedule = {{
     {.name = u8"U128MulDivRem", .cost = kU128MulDivRemCost},
     {.name = u8"ChangePublicKeyRegistrationMlDsa65",
      .cost = kChangePublicKeyRegistrationMlDsa65Cost},
+    {.name = u8"StateHashBlock", .cost = kStateHashBlockCost},
 }};
 
 } // namespace hogd
