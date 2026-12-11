@@ -170,7 +170,6 @@ struct {interface_name} {{
 
     constexpr static SerializationFormat kSerializationFormat = SerializationFormat::kCxs;
 
-    // These will be sorted before being passed as indices to method id derivation.
     constexpr static auto kExportNames = std::array<std::u8string_view, {len(export_names)}>{{
             {export_names_str}
         }};

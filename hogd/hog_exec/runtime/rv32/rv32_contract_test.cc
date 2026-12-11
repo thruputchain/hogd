@@ -20,11 +20,14 @@
 #include "ffi_enums.hh"
 #include "hogd/base/network_config_params.h"
 #include "hogd/base/types.h"
+#include "hogd/container/flat_key_set.h"
 #include "hogd/crypto/crypto.h"
 #include "hogd/hog_exec/components/contract_trait.h"
 #include "hogd/hog_exec/components/serialize_calldata.h"
 #include "hogd/hog_exec/runtime/contract_trait_client.h"
 #include "hogd/hog_exec/runtime/gas_cost_table.h"
+#include "hogd/hog_exec/runtime/item/contract_load_key.h"
+#include "hogd/hog_exec/runtime/item/deployed_contract.h"
 #include "hogd/hog_exec/runtime/native_contract_test_framework.h"
 #include "hogd/hog_exec/runtime/prepared_contract.h"
 #include "hogd/hog_exec/runtime/rv32/artifact.h"
@@ -100,16 +103,20 @@ TEST_F(Rv32FibonacciTest, DeploymentBackPointerCarriesEagerTranslation)
   auto contract_addr = deploy_rv32("fibonacci.rv32a", 0);
 
   auto cache = get_storage_snapshot_cache();
-  auto deployed = cache->try_get_deployed_contract(contract_addr)();
-  ASSERT_TRUE(deployed.has_value());
-  ASSERT_NE(deployed.value(), nullptr);
-  ASSERT_NE(deployed.value()->entry, nullptr);
-  EXPECT_EQ(deployed.value()->hash.contract_type, ContractType::kRv32);
-  EXPECT_TRUE(deployed.value()->entry->prepared.rv32.has_value());
+  FlatKeySet<ContractLoadKey> loaded;
+  auto lookup =
+      cache->try_get_deployed_contract(contract_addr,
+                                       {.loaded = loaded, .new_loads = 2})();
+  ASSERT_TRUE(lookup.has_value());
+  const DeployedContract *deployed = lookup->deployed;
+  ASSERT_NE(deployed, nullptr);
+  ASSERT_NE(deployed->entry, nullptr);
+  EXPECT_EQ(deployed->hash.contract_type, ContractType::kRv32);
+  EXPECT_TRUE(deployed->entry->prepared.rv32.has_value());
   // Back-pointer aliases the contract-cache entry the hash lookup returns.
-  auto by_hash = cache->try_get_contract_entry(deployed.value()->hash.hash)();
+  auto by_hash = cache->try_get_contract_entry(deployed->hash.hash)();
   ASSERT_TRUE(by_hash.has_value());
-  EXPECT_EQ(deployed.value()->entry, by_hash.value());
+  EXPECT_EQ(deployed->entry, by_hash.value());
 }
 
 // The hash lookup reads the deployment's cache entry without its code; the full
@@ -122,12 +129,16 @@ TEST_F(Rv32FibonacciTest, FullLookupFillsInTheHashLookupsEntry)
   auto hash = cache->try_get_deployed_contract_hash(contract_addr)();
   ASSERT_TRUE(hash.has_value());
   ASSERT_NE(hash.value(), nullptr);
-  auto deployed = cache->try_get_deployed_contract(contract_addr)();
-  ASSERT_TRUE(deployed.has_value());
-  ASSERT_NE(deployed.value(), nullptr);
-  EXPECT_EQ(&deployed.value()->hash, hash.value());
-  ASSERT_NE(deployed.value()->entry, nullptr);
-  EXPECT_TRUE(deployed.value()->entry->prepared.rv32.has_value());
+  FlatKeySet<ContractLoadKey> loaded;
+  auto lookup =
+      cache->try_get_deployed_contract(contract_addr,
+                                       {.loaded = loaded, .new_loads = 2})();
+  ASSERT_TRUE(lookup.has_value());
+  const DeployedContract *deployed = lookup->deployed;
+  ASSERT_NE(deployed, nullptr);
+  EXPECT_EQ(&deployed->hash, hash.value());
+  ASSERT_NE(deployed->entry, nullptr);
+  EXPECT_TRUE(deployed->entry->prepared.rv32.has_value());
 }
 
 // Verifies the actual returned value: fibonacci(10) == 55, decoded from the
@@ -663,8 +674,9 @@ TEST_F(Rv32ProductionMappingTest, UntranslatableDeployedBlobFailsUnrecoverable)
   // Every stored contract passed attachment verification, so one that no
   // longer translates is a node fault: the lookup itself fails rather than
   // reading as a present deployment.
-  auto deployed =
-      get_storage_snapshot_cache()->try_get_deployed_contract(addr)();
+  FlatKeySet<ContractLoadKey> loaded;
+  auto deployed = get_storage_snapshot_cache()->try_get_deployed_contract(
+      addr, {.loaded = loaded, .new_loads = 2})();
   ASSERT_FALSE(deployed.has_value());
   EXPECT_EQ(deployed.error().code(), SystemErrorCode::Unrecoverable);
 
@@ -690,7 +702,9 @@ TEST_F(Rv32ProductionMappingTest, HashLookupDoesNotTranslate)
   ASSERT_NE(hash.value(), nullptr);
   EXPECT_EQ(hash.value()->hash, sha256(*contract));
 
-  auto deployed = cache->try_get_deployed_contract(addr)();
+  FlatKeySet<ContractLoadKey> loaded;
+  auto deployed = cache->try_get_deployed_contract(addr, {.loaded = loaded,
+                                                          .new_loads = 2})();
   ASSERT_FALSE(deployed.has_value());
   EXPECT_EQ(deployed.error().code(), SystemErrorCode::Unrecoverable);
 }
