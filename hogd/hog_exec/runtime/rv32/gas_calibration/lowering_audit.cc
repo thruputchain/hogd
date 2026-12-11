@@ -57,29 +57,6 @@ isolated_handler(uint32_t word)
   return handler;
 }
 
-// A barrier ends a straight-line run: the next instruction starts a fresh one
-// through enter_run.
-bool
-is_run_barrier(Op op)
-{
-  switch (op) {
-  case Op::kBeq:
-  case Op::kBne:
-  case Op::kBlt:
-  case Op::kBge:
-  case Op::kBltu:
-  case Op::kBgeu:
-  case Op::kJal:
-  case Op::kJalr:
-  case Op::kEcall:
-  case Op::kEbreak:
-  case Op::kUnimp:
-    return true;
-  default:
-    return false;
-  }
-}
-
 } // namespace
 
 LoweringAudit
@@ -110,7 +87,7 @@ audit_body(std::span<const uint8_t> code, std::span<const uint8_t> memory,
       return false;
     }
     const auto instruction = program->instruction_at(0);
-    return instruction.has_value() && is_run_barrier(instruction->op);
+    return instruction.has_value() && is_barrier(instruction->op);
   };
   for (size_t i = 0; i < body_slots; ++i) {
     const size_t index = body_start_index + i;
