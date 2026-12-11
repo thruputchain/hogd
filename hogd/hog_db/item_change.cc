@@ -162,22 +162,42 @@ RetrocausalQueueIt::narrow(RetrocausalQueueIt const &earlier)
   max_insert_count_ = std::max(max_insert_count_, earlier.max_insert_count_);
   holds_consumer_slot_ = holds_consumer_slot_ || earlier.holds_consumer_slot_;
 
-  // Deleting and reinserting the queue drops a consume unless it removed
-  // concurrent entries, which the recreated queue carries over.
-  if (earlier.delta_.consume && !delta_.consume) {
-    if (!earlier.delta_.consume->current_block_consumed.empty()) {
+  // Once a transaction replaces the queue it stays replaced: a later delete
+  // and recreate replaces it again.
+  if (earlier.is_replace() && !is_replace()) {
+    return std::unexpected(HogDbError{HogDbCode::kInvalidExecutorBehavior});
+  }
+
+  if (is_replace()) {
+    // A replacement consumes the whole committed queue, which subsumes any
+    // earlier past-block position, and may leave that consume to HogDb
+    // (kRcqReplace), so an explicit consume may disappear. Concurrent entries
+    // already consumed are carried over and can only grow.
+    if (current_block_consumed().size() <
+        earlier.current_block_consumed().size()) {
       return std::unexpected(HogDbError{HogDbCode::kInvalidExecutorBehavior});
     }
     return true;
   }
 
-  if (earlier.delta_.consume && delta_.consume) {
-    auto const &ec = earlier.delta_.consume->past_block_consume;
-    auto const &nc = delta_.consume->past_block_consume;
+  // Deleting and reinserting the queue drops a consume unless it removed
+  // concurrent entries, which the recreated queue carries over.
+  auto const *earlier_consume = earlier.consume();
+  auto const *this_consume = consume();
+  if (earlier_consume && !this_consume) {
+    if (!earlier_consume->current_block_consumed.empty()) {
+      return std::unexpected(HogDbError{HogDbCode::kInvalidExecutorBehavior});
+    }
+    return true;
+  }
+
+  if (earlier_consume && this_consume) {
+    auto const &ec = earlier_consume->past_block_consume;
+    auto const &nc = this_consume->past_block_consume;
     bool monotonic =
         (ec < nc) ||
-        (ec == nc && earlier.delta_.consume->current_block_consumed.size() <=
-                         delta_.consume->current_block_consumed.size());
+        (ec == nc && earlier_consume->current_block_consumed.size() <=
+                         this_consume->current_block_consumed.size());
     if (!monotonic) {
       return std::unexpected(HogDbError{HogDbCode::kInvalidExecutorBehavior});
     }
