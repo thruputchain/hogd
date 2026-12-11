@@ -877,10 +877,6 @@ struct serialize_equiv<std::array<X, N>, std::array<T, N>> : std::true_type {};
 template<typename X, serializes_like<X> T>
 struct serialize_equiv<Ptr<X>, Ptr<T>> : std::true_type {};
 
-template<typename... X, typename... T>
-requires (sizeof...(X) == sizeof...(T)) && (... && serializes_like<T, X>)
-struct serialize_equiv<std::tuple<X...>, std::tuple<T...>> : std::true_type {};
-
 // Declares that an [XdrSharedPtr] may stand in wherever the wire type is a
 // [Ptr].  x23 composes this through vectors itself, so declaring it for the
 // element type is enough for a vector of them to answer an RPC whose declared

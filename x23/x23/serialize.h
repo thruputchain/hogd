@@ -672,6 +672,25 @@ concept contains_recursive_xdr =
 // to this process-wide default must not race with deserialization.
 extern size_t deserialization_recursion_limit;
 
+// Specialize to bound, while decoding struct X, the length of some of its
+// variable-length fields by a value known only at runtime, such as an
+// operator setting.  Give the bounded field indices and their current bounds:
+//
+//   template<> struct x23::decode_limits<S> {
+//     static constexpr std::array fields{3UZ};
+//     static std::uint32_t max_len(std::size_t field);
+//   };
+//
+// The decoder checks each such field's length prefix against max_len() before
+// decoding the field, and throws XdrLengthError past it, so nothing is
+// allocated for an oversized field.  Every translation unit that decodes X
+// must see the specialization: declare it in a header the generated header
+// for X includes.
+template<typename X> struct decode_limits {};
+
+template<typename X>
+concept has_decode_limits = requires { decode_limits<X>::fields; };
+
 namespace detail {
 
 struct DeserializationRecursionChecker {
@@ -863,10 +882,6 @@ struct Deserializer
   template<bool Safe, is_xdr_cat<XdrCategory::kVec> X> void go(X &x)
   {
     size_t size = get32<Safe>();
-    // A vector bounded at runtime (DynBoundVec) checks the length prefix
-    // before anything is allocated.
-    if constexpr (requires { X::check_decoded_size(size); })
-      X::check_decoded_size(size);
     // TODO(geoff): the following code would standardize behavior on bad input
     // vecs as throwing XdrBadInput, instead of the current behavior (throw
     // XdrLengthError). Before making this change (an extra if statement), do a
@@ -914,7 +929,11 @@ struct Deserializer
     else {
       if constexpr (CheckRecursion && is_recursive_xdr<X>)
         this->recurse();
-      if (!Safe || unsafe_ok(kSB))
+      if constexpr (has_decode_limits<X>)
+        [this, &x]<size_t... I>(std::index_sequence<I...>) {
+          (this->go_limited<I>(x), ...);
+        }(std::make_index_sequence<std::tuple_size_v<X>>{});
+      else if (!Safe || unsafe_ok(kSB))
         visit_fields([this](auto &x) { this->go<false>(x); }, x);
       else if constexpr (kSB.min_ <
                          xdr_size_bounds<std::tuple_element_t<0, X>>().max_)
@@ -937,6 +956,22 @@ struct Deserializer
         this->recursion_limit_++;
     }
   }
+  // Decodes field I of a struct with decode_limits, checking its length
+  // prefix first when the field is bounded.
+  template<size_t I, typename X> void go_limited(X &x)
+  {
+    using limits = decode_limits<X>;
+    if constexpr (std::ranges::contains(limits::fields, I)) {
+      need(4);
+      if (uint32_t len = getbe<uint32_t>(p), max = limits::max_len(I);
+          len > max) [[unlikely]]
+        throw XdrLengthError{std::format(
+            "length {} exceeds runtime limit {} decoding field {} of {}", len,
+            max, I, xdr_type_name<X>())};
+    }
+    go<true>(get<I>(x));
+  }
+
   template<bool Safe, is_xdr_union X> void go(X &x)
   {
     if constexpr (CheckRecursion && is_recursive_xdr<X>)

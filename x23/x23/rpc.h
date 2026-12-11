@@ -261,7 +261,7 @@ private:
     arg_type args(BufViewEnd argbytes)
     {
       arg_type args;
-      decode_rpc_args<ProcMeta>(&args, argbytes);
+      deserialize(&args, argbytes);
       d_.logger_.template log_server<ProcMeta>(*callmsg_, args);
       // callmsg_ non-null is used to detect that an exception was
       // thrown during deserialization of arguments.  Also, if we
