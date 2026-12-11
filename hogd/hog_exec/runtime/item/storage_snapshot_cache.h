@@ -44,12 +44,15 @@ struct ContractLoads {
   size_t new_loads;
 };
 
-// What try_get_deployed_contract() found: the deployment, or nullptr if
-// nothing is deployed or it was not looked up, and the database reads the
-// transaction is charged for: the new loads it took, whatever the cache held.
+// What try_get_deployed_contract() found. [deployed] is the deployment, both
+// its loads made, or nullptr: nothing is deployed, or [out_of_loads], the
+// lookup stopped at a load the transaction had no new load left for.
+// [db_rpcs] is the database reads the transaction is charged for: the new
+// loads it took, whatever the cache held.
 struct DeployedContractLookup {
   const DeployedContract *deployed = nullptr;
   size_t db_rpcs = 0;
+  bool out_of_loads = false;
 };
 
 // Root cache for objects read from the ledger.
@@ -95,8 +98,8 @@ public:
   [[nodiscard]] x23::MaybeAsync<SystemStatus<const ContractCacheEntry *>>
   try_get_contract_entry(SHA256Hash const &hash);
   // The deployment at [addr], then its code, each looked up only if [loads]
-  // allows, cached or not; if the code is not, its back-pointer is only what
-  // an earlier lookup left. [loads].loaded must outlive the lookup.
+  // allows, cached or not; the deployment is returned only if both were.
+  // [loads].loaded must outlive the lookup.
   [[nodiscard]] x23::MaybeAsync<SystemStatus<DeployedContractLookup>>
   try_get_deployed_contract(ContractAddress const &addr, ContractLoads loads);
   // The deployment at addr from the same cache entry, without fetching its

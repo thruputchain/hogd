@@ -136,7 +136,8 @@ StorageSnapshotCache::try_get_deployed_contract(ContractAddress const &addr,
 {
   const size_t budget = loads.new_loads;
   if (!take_load(loads, ContractLoadKey::deployment(addr))) {
-    return SystemStatus<DeployedContractLookup>{DeployedContractLookup{}};
+    return SystemStatus<DeployedContractLookup>{
+        DeployedContractLookup{.out_of_loads = true}};
   }
   const SHA256Hash *code_hash = nullptr;
   {
@@ -144,12 +145,15 @@ StorageSnapshotCache::try_get_deployed_contract(ContractAddress const &addr,
     auto [obj, sl] = deployment_cache_.find_shared(addr);
     if (obj) {
       const DeployedContract *deployed = obj->has_value() ? &**obj : nullptr;
-      if (deployed == nullptr ||
-          !take_load(loads, ContractLoadKey::code(deployed->hash.hash)) ||
-          deployed->entry != nullptr) {
+      const bool out_of_loads =
+          deployed != nullptr &&
+          !take_load(loads, ContractLoadKey::code(deployed->hash.hash));
+      if (deployed == nullptr || out_of_loads || deployed->entry != nullptr) {
         return SystemStatus<DeployedContractLookup>{
-            DeployedContractLookup{.deployed = deployed,
-                                   .db_rpcs = budget - loads.new_loads}};
+            DeployedContractLookup{.deployed =
+                                       out_of_loads ? nullptr : deployed,
+                                   .db_rpcs = budget - loads.new_loads,
+                                   .out_of_loads = out_of_loads}};
       }
       // Cached without its code.
       code_hash = &deployed->hash.hash;
@@ -176,16 +180,16 @@ StorageSnapshotCache::load_deployed_contract(ContractAddress addr,
     code_hash = &(*deployed)->hash;
   }
 
-  // Warm + translate the contract code if [loads] allows, then back-point at
-  // its entry in place, unless a concurrent load already did (it names the
-  // same entry).
-  const ContractCacheEntry *entry = nullptr;
-  if (take_load(loads, ContractLoadKey::code(*code_hash))) {
-    auto code = co_await try_get_contract_entry(*code_hash);
-    if (!code) {
-      co_return code.error();
-    }
-    entry = *code;
+  if (!take_load(loads, ContractLoadKey::code(*code_hash))) {
+    co_return DeployedContractLookup{.db_rpcs = budget - loads.new_loads,
+                                     .out_of_loads = true};
+  }
+
+  // Warm + translate the contract code, then back-point at its entry in
+  // place, unless a concurrent load already did (it names the same entry).
+  auto entry = co_await try_get_contract_entry(*code_hash);
+  if (!entry) {
+    co_return entry.error();
   }
   auto [obj, lock] = deployment_cache_.find(addr);
   CHECK_PTR(obj);
@@ -194,8 +198,8 @@ StorageSnapshotCache::load_deployed_contract(ContractAddress addr,
     co_return SystemError{SystemErrorCode::Unrecoverable};
   }
   DeployedContract &cached = **obj;
-  if (entry != nullptr && cached.entry == nullptr) {
-    cached.entry = entry;
+  if (*entry != nullptr && cached.entry == nullptr) {
+    cached.entry = *entry;
   }
   co_return DeployedContractLookup{.deployed = &cached,
                                    .db_rpcs = budget - loads.new_loads};

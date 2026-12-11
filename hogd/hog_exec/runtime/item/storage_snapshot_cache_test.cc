@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <future>
 #include <initializer_list>
 #include <memory>
 #include <optional>
@@ -168,8 +169,9 @@ TEST_F(StorageSnapshotCacheTest, PayloadlessKeyTypesAreDistinctEntries)
 
 // try_get_deployed_contract() looks up a deployment and then its code, as far
 // as the transaction's loads allow, and reports the loads it took. What it
-// takes must depend on the transaction alone, never on what other transactions
-// left in the block's cache: the transaction is charged for it.
+// takes and what it returns must depend on the transaction alone, never on
+// what other transactions left in the block's cache: the transaction is
+// charged for the one and runs on the other.
 class DeployedContractLookupTest : public StorageSnapshotCacheTest {
 protected:
   // Seeds a native contract deployed at [address], and returns its code's
@@ -237,6 +239,7 @@ TEST_F(DeployedContractLookupTest, RecordsItsLoads)
   ASSERT_NE(first->deployed, nullptr);
   EXPECT_EQ(first->deployed->hash.hash, code);
   EXPECT_NE(first->deployed->entry, nullptr);
+  EXPECT_FALSE(first->out_of_loads);
   EXPECT_EQ(first->db_rpcs, 2U);
   EXPECT_EQ(cold.size(), 2U);
   EXPECT_TRUE(cold.contains(ContractLoadKey::deployment(addr)));
@@ -247,13 +250,15 @@ TEST_F(DeployedContractLookupTest, RecordsItsLoads)
                                                          .new_loads = 2})();
   ASSERT_TRUE(second.has_value());
   EXPECT_EQ(second->deployed, first->deployed);
+  EXPECT_FALSE(second->out_of_loads);
   EXPECT_EQ(second->db_rpcs, 2U);
   EXPECT_EQ(warm.size(), 2U);
   EXPECT_TRUE(warm.contains(ContractLoadKey::deployment(addr)));
   EXPECT_TRUE(warm.contains(ContractLoadKey::code(code)));
 }
 
-// With one new load, the code is looked up only once the deployment has been.
+// With one new load the lookup stops at the code and returns no deployment;
+// the load it took stays recorded, so the next lookup needs only the code's.
 TEST_F(DeployedContractLookupTest, OneNewLoadLeavesTheCode)
 {
   const ContractAddress addr = address_of(1);
@@ -263,8 +268,8 @@ TEST_F(DeployedContractLookupTest, OneNewLoadLeavesTheCode)
   auto first = cache_->try_get_deployed_contract(addr, {.loaded = loaded,
                                                         .new_loads = 1})();
   ASSERT_TRUE(first.has_value());
-  ASSERT_NE(first->deployed, nullptr);
-  EXPECT_EQ(first->deployed->entry, nullptr);
+  EXPECT_EQ(first->deployed, nullptr);
+  EXPECT_TRUE(first->out_of_loads);
   EXPECT_EQ(first->db_rpcs, 1U);
   EXPECT_EQ(loaded.size(), 1U);
   EXPECT_TRUE(loaded.contains(ContractLoadKey::deployment(addr)));
@@ -272,29 +277,35 @@ TEST_F(DeployedContractLookupTest, OneNewLoadLeavesTheCode)
   auto second = cache_->try_get_deployed_contract(addr, {.loaded = loaded,
                                                          .new_loads = 1})();
   ASSERT_TRUE(second.has_value());
-  EXPECT_EQ(second->deployed, first->deployed);
+  ASSERT_NE(second->deployed, nullptr);
   EXPECT_NE(second->deployed->entry, nullptr);
+  EXPECT_FALSE(second->out_of_loads);
   EXPECT_EQ(second->db_rpcs, 1U);
   EXPECT_EQ(loaded.size(), 2U);
   EXPECT_TRUE(loaded.contains(ContractLoadKey::code(code)));
 }
 
 // Code the transaction already loaded, say for another deployment of it,
-// takes no new load.
+// takes no new load, whatever the cache holds.
 TEST_F(DeployedContractLookupTest, LoadedCodeTakesNoNewLoad)
 {
   const ContractAddress addr = address_of(1);
   const SHA256Hash code = seed_deployment(addr);
 
-  FlatKeySet<ContractLoadKey> loaded;
-  loaded.insert(ContractLoadKey::code(code));
-  auto lookup = cache_->try_get_deployed_contract(addr, {.loaded = loaded,
-                                                         .new_loads = 1})();
-  ASSERT_TRUE(lookup.has_value());
-  ASSERT_NE(lookup->deployed, nullptr);
-  EXPECT_NE(lookup->deployed->entry, nullptr);
-  EXPECT_EQ(lookup->db_rpcs, 1U);
-  EXPECT_EQ(loaded.size(), 2U);
+  for (unsigned state = 0; state < kCacheStates; ++state) {
+    SCOPED_TRACE(testing::Message() << "cache state " << state);
+    auto cache = cache_in_state(addr, code, state);
+    FlatKeySet<ContractLoadKey> loaded;
+    loaded.insert(ContractLoadKey::code(code));
+    auto lookup = cache->try_get_deployed_contract(addr, {.loaded = loaded,
+                                                          .new_loads = 1})();
+    ASSERT_TRUE(lookup.has_value());
+    ASSERT_NE(lookup->deployed, nullptr);
+    EXPECT_NE(lookup->deployed->entry, nullptr);
+    EXPECT_FALSE(lookup->out_of_loads);
+    EXPECT_EQ(lookup->db_rpcs, 1U);
+    EXPECT_EQ(loaded.size(), 2U);
+  }
 }
 
 // With no new load left, nothing is looked up.
@@ -308,14 +319,16 @@ TEST_F(DeployedContractLookupTest, NoNewLoadLooksUpNothing)
                                                          .new_loads = 0})();
   ASSERT_TRUE(lookup.has_value());
   EXPECT_EQ(lookup->deployed, nullptr);
+  EXPECT_TRUE(lookup->out_of_loads);
   EXPECT_EQ(lookup->db_rpcs, 0U);
   EXPECT_TRUE(loaded.empty());
 }
 
 // What a lookup loads, and so what its transaction is charged, is the same
 // whatever other transactions left in the block's cache: the deployment, then
-// its code, as far as the new loads go.
-TEST_F(DeployedContractLookupTest, ChargeIgnoresCacheState)
+// its code, as far as the new loads go. So is what it returns: the deployment
+// only once both are loaded, even if the cache already holds it with its code.
+TEST_F(DeployedContractLookupTest, ResultIgnoresCacheState)
 {
   const ContractAddress addr = address_of(1);
   const SHA256Hash code = seed_deployment(addr);
@@ -335,7 +348,11 @@ TEST_F(DeployedContractLookupTest, ChargeIgnoresCacheState)
       EXPECT_EQ(loaded.size(), taken);
       EXPECT_EQ(loaded.contains(ContractLoadKey::deployment(addr)), taken >= 1);
       EXPECT_EQ(loaded.contains(ContractLoadKey::code(code)), taken == 2);
-      EXPECT_EQ(lookup->deployed != nullptr, taken >= 1);
+      EXPECT_EQ(lookup->out_of_loads, taken < 2);
+      EXPECT_EQ(lookup->deployed != nullptr, taken == 2);
+      if (lookup->deployed != nullptr) {
+        EXPECT_NE(lookup->deployed->entry, nullptr);
+      }
     }
   }
 }
@@ -358,8 +375,51 @@ TEST_F(DeployedContractLookupTest, LoadedKeysAreFreeInAnyCacheState)
     ASSERT_TRUE(lookup.has_value());
     ASSERT_NE(lookup->deployed, nullptr);
     EXPECT_NE(lookup->deployed->entry, nullptr);
+    EXPECT_FALSE(lookup->out_of_loads);
     EXPECT_EQ(lookup->db_rpcs, 0U);
     EXPECT_EQ(loaded.size(), 2U);
+  }
+}
+
+// The same holds for a lookup whose deployment read is in flight while another
+// transaction resolves the address: it finds the deployment cached with its
+// code, and still returns it only if it has a new load for the code.
+TEST_F(DeployedContractLookupTest, ResultIgnoresCodeCachedDuringItsRead)
+{
+  const ContractAddress addr = address_of(1);
+  const SHA256Hash code = seed_deployment(addr);
+
+  for (size_t new_loads : {1U, 2U}) {
+    SCOPED_TRACE(testing::Message() << new_loads << " new loads");
+    auto cache = new_cache();
+    server_->impl()->setup_stall_deployment(addr);
+    FlatKeySet<ContractLoadKey> loaded;
+    auto in_flight = std::async(std::launch::async, [&] {
+      return cache->try_get_deployed_contract(addr, {.loaded = loaded,
+                                                     .new_loads = new_loads})();
+    });
+    server_->impl()->wait_for_stalled_deployment(addr);
+
+    // No ASSERT until the read is released: the lookup would never finish.
+    FlatKeySet<ContractLoadKey> other_transaction;
+    auto other =
+        cache->try_get_deployed_contract(addr, {.loaded = other_transaction,
+                                                .new_loads = 2})();
+    EXPECT_TRUE(other.has_value() && other->deployed != nullptr &&
+                other->deployed->entry != nullptr);
+    server_->impl()->release_stalled_deployment(addr);
+
+    auto lookup = in_flight.get();
+    ASSERT_TRUE(lookup.has_value());
+    EXPECT_EQ(lookup->db_rpcs, new_loads);
+    EXPECT_EQ(loaded.size(), new_loads);
+    EXPECT_TRUE(loaded.contains(ContractLoadKey::deployment(addr)));
+    EXPECT_EQ(loaded.contains(ContractLoadKey::code(code)), new_loads == 2);
+    EXPECT_EQ(lookup->out_of_loads, new_loads < 2);
+    EXPECT_EQ(lookup->deployed != nullptr, new_loads == 2);
+    if (lookup->deployed != nullptr) {
+      EXPECT_NE(lookup->deployed->entry, nullptr);
+    }
   }
 }
 
@@ -384,6 +444,7 @@ TEST_F(DeployedContractLookupTest, EmptyAddressChargeIgnoresCacheState)
       ASSERT_TRUE(lookup.has_value());
       const size_t taken = std::min<size_t>(new_loads, 1);
       EXPECT_EQ(lookup->deployed, nullptr);
+      EXPECT_EQ(lookup->out_of_loads, taken == 0);
       EXPECT_EQ(lookup->db_rpcs, taken);
       EXPECT_EQ(loaded.size(), taken);
       EXPECT_EQ(loaded.contains(ContractLoadKey::deployment(addr)), taken == 1);

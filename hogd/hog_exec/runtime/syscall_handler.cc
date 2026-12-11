@@ -1467,6 +1467,7 @@ SystemCallHandler::resolve_runtime(ContractAddress const &addr)
   if (!lookup) {
     co_return lookup.error();
   }
+  CHECK(!lookup->out_of_loads);
   if (const DeployedContract *deployed = lookup->deployed) {
     co_return co_await runtime_context_.make_new_runtime(*deployed, this);
   }
