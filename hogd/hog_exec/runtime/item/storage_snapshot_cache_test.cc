@@ -145,9 +145,8 @@ TEST_F(StorageSnapshotCacheTest, NegativeLookupIsCachedUnderTheFrameKey)
   EXPECT_EQ(via_frame.value(), via_xdr.value());
 }
 
-// Bytestrings too big to share an arena chunk each keep their own bytes, for
-// as long as the cache holds them; a reset frees them, and the cache loads
-// them again for its next block.
+// Each bytestring's bytes stay valid until the cache is reset, whatever is
+// loaded after it; after a reset the cache loads them again.
 TEST_F(StorageSnapshotCacheTest, BytestringsSurviveUntilResetAndReload)
 {
   constexpr size_t kItems = 4;

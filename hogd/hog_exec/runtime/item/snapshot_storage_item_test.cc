@@ -51,13 +51,10 @@ TEST_F(SnapshotStorageItemTest, BytestringLivesInTheArena)
   AddressAndKey addrkey{.address = {}, .key = key};
 
   const Bytestring value{1, 2, 3, 4, 5};
-  auto entry = SnapshotStorageItem::make_variant(
-      [&value] {
-        WireStorageItem wire_item(StorageItemType::kItemTypeBytestring);
-        wire_item.bytestring() = Bytestring(value);
-        return wire_item;
-      }(),
-      addrkey.key);
+  WireStorageItem wire_item(StorageItemType::kItemTypeBytestring);
+  wire_item.bytestring() = Bytestring(value);
+  auto entry =
+      SnapshotStorageItem::make_variant(std::move(wire_item), addrkey.key);
   ASSERT_TRUE(entry.has_value());
   const SnapshotStorageItem item(std::move(entry).value(), std::move(addrkey),
                                  BlockID{1}, *db_proxy_, arena_);

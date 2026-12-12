@@ -142,12 +142,12 @@ public:
   }
 
 private:
-  // A bytestring as the database returned it, owning its bytes.
-  struct LoadedBytestring {
+  // A bytestring that owns its bytes.
+  struct OwnedBytestring {
     Bytestring bytestring_;
   };
 
-  // A bytestring in an item: its bytes are in the item's arena.
+  // A bytestring whose bytes are in the item's arena.
   struct BytestringEntry {
     std::span<const uint8_t> bytes_;
     constexpr static ItemViewType kItemType = ItemViewType::kBytestring;
@@ -221,10 +221,8 @@ private:
       std::variant<BytestringAlternative, NNIntEntry, RetrocausalQueueEntry,
                    DeletedEntry, NativeTokenBalanceEntry, ReplayCacheEntry,
                    AddressAuthDataEntry>;
-  // What make_variant() maps a database reply to, and what an item holds.
-  // They differ only in where a bytestring's bytes live.
-  using loaded_type = entry_variant<LoadedBytestring>;
-  using variant_type = entry_variant<BytestringEntry>;
+  using owned_variant = entry_variant<OwnedBytestring>;
+  using arena_variant = entry_variant<BytestringEntry>;
 
 public:
   // Map what the database returned for a key to its entry variant: the wire
@@ -232,22 +230,22 @@ public:
   // Returns Unrecoverable for an unsupported/unexpected (key_type, item_type)
   // combination. Single source of truth for the mapping; the cache calls it
   // and surfaces the status before constructing the (immovable) item.
-  static SystemStatus<loaded_type>
+  static SystemStatus<owned_variant>
   make_variant(std::optional<WireStorageItem> item, StorageKey const &db_key);
 
   // Construct from an already-mapped entry (see make_variant). A bytestring's
   // bytes are copied into [arena], which must outlive the item.
-  SnapshotStorageItem(loaded_type loaded, AddressAndKey addrkey,
+  SnapshotStorageItem(owned_variant owned, AddressAndKey addrkey,
                       BlockID block_id, DatabaseProxy &db_proxy,
                       ByteArena &arena);
 
 private:
-  static SystemStatus<loaded_type>
+  static SystemStatus<owned_variant>
   make_contract_key_variant(WireStorageItem item);
-  static variant_type place(loaded_type loaded, ByteArena &arena);
+  static arena_variant place(owned_variant owned, ByteArena &arena);
 
   const AddressAndKey addrkey_;
-  variant_type entry_;
+  arena_variant entry_;
 
   const BlockID block_id_;
   DatabaseProxy &db_proxy_;

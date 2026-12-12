@@ -25,55 +25,56 @@
 
 namespace hogd {
 
-SnapshotStorageItem::SnapshotStorageItem(loaded_type loaded,
+SnapshotStorageItem::SnapshotStorageItem(owned_variant owned,
                                          AddressAndKey addrkey,
                                          BlockID block_id,
                                          DatabaseProxy &db_proxy,
                                          ByteArena &arena)
-  : addrkey_(std::move(addrkey)), entry_(place(std::move(loaded), arena)),
+  : addrkey_(std::move(addrkey)), entry_(place(std::move(owned), arena)),
     block_id_(block_id), db_proxy_(db_proxy)
 {
   assert(&db_proxy_);
 }
 
-SnapshotStorageItem::variant_type
-SnapshotStorageItem::place(loaded_type loaded, ByteArena &arena)
+SnapshotStorageItem::arena_variant
+SnapshotStorageItem::place(owned_variant owned, ByteArena &arena)
 {
   return std::visit(
-      [&arena](auto &&entry) -> variant_type {
+      [&arena](auto &&entry) -> arena_variant {
         using Entry = std::decay_t<decltype(entry)>;
-        if constexpr (std::is_same_v<Entry, LoadedBytestring>) {
+        if constexpr (std::is_same_v<Entry, OwnedBytestring>) {
           const std::span<const std::byte> stored =
               arena.store(std::as_bytes(std::span(entry.bytestring_)));
-          return variant_type{std::in_place_type<BytestringEntry>,
-                              std::span(reinterpret_cast<const uint8_t *>(
-                                            stored.data()),
-                                        stored.size())};
+          return arena_variant{std::in_place_type<BytestringEntry>,
+                               std::span(reinterpret_cast<const uint8_t *>(
+                                             stored.data()),
+                                         stored.size())};
         }
         else {
-          return variant_type{std::in_place_type<Entry>,
-                              std::forward<decltype(entry)>(entry)};
+          return arena_variant{std::in_place_type<Entry>,
+                               std::forward<decltype(entry)>(entry)};
         }
       },
-      std::move(loaded));
+      std::move(owned));
 }
 
-SystemStatus<SnapshotStorageItem::loaded_type>
+SystemStatus<SnapshotStorageItem::owned_variant>
 SnapshotStorageItem::make_contract_key_variant(WireStorageItem item)
 {
   switch (item.type()) {
   case StorageItemType::kItemTypeBytestring:
-    return loaded_type{std::in_place_type<LoadedBytestring>,
-                       std::move(item.bytestring())};
+    return owned_variant{std::in_place_type<OwnedBytestring>,
+                         std::move(item.bytestring())};
   case StorageItemType::kItemTypeNonnegativeInt:
   {
-    return loaded_type{std::in_place_type<NNIntEntry>, from_xdr(item.nnint())};
+    return owned_variant{std::in_place_type<NNIntEntry>,
+                         from_xdr(item.nnint())};
   }
   case StorageItemType::kItemTypeRetrocausalQueue:
-    return loaded_type{std::in_place_type<RetrocausalQueueEntry>,
-                       std::move(item.metadata())};
+    return owned_variant{std::in_place_type<RetrocausalQueueEntry>,
+                         std::move(item.metadata())};
   case StorageItemType::kItemTypeReplayCacheData:
-    return loaded_type{std::in_place_type<ReplayCacheEntry>};
+    return owned_variant{std::in_place_type<ReplayCacheEntry>};
   default:
     error("Unrecoverable: unsupported wire item type {} for ContractData key",
           static_cast<int>(item.type()));
@@ -81,7 +82,7 @@ SnapshotStorageItem::make_contract_key_variant(WireStorageItem item)
   }
 }
 
-SystemStatus<SnapshotStorageItem::loaded_type>
+SystemStatus<SnapshotStorageItem::owned_variant>
 SnapshotStorageItem::make_variant(std::optional<WireStorageItem> item,
                                   StorageKey const &db_key)
 {
@@ -90,17 +91,17 @@ SnapshotStorageItem::make_variant(std::optional<WireStorageItem> item,
   switch (db_key.key_type()) {
   case StorageKeyType::ContractData:
     if (!item) {
-      return loaded_type{std::in_place_type<DeletedEntry>};
+      return owned_variant{std::in_place_type<DeletedEntry>};
     }
     return make_contract_key_variant(std::move(*item));
   case StorageKeyType::FreeNativeTokenBalance:
     if (!item) {
-      return loaded_type{std::in_place_type<NativeTokenBalanceEntry>, 0};
+      return owned_variant{std::in_place_type<NativeTokenBalanceEntry>, 0};
     }
     switch (item->type()) {
     case StorageItemType::kItemTypeNonnegativeInt:
-      return loaded_type{std::in_place_type<NativeTokenBalanceEntry>,
-                         from_xdr(item->nnint())};
+      return owned_variant{std::in_place_type<NativeTokenBalanceEntry>,
+                           from_xdr(item->nnint())};
     default:
       error("Unrecoverable: unsupported wire item type {} for "
             "FreeNativeTokenBalance key",
@@ -109,12 +110,12 @@ SnapshotStorageItem::make_variant(std::optional<WireStorageItem> item,
     }
   case StorageKeyType::AuthData:
     if (!item) {
-      return loaded_type{std::in_place_type<DeletedEntry>};
+      return owned_variant{std::in_place_type<DeletedEntry>};
     }
     switch (item->type()) {
     case StorageItemType::kItemTypeAuthData:
-      return loaded_type{std::in_place_type<AddressAuthDataEntry>,
-                         std::move(item->auth_data())};
+      return owned_variant{std::in_place_type<AddressAuthDataEntry>,
+                           std::move(item->auth_data())};
     default:
       error("Unrecoverable: unsupported wire item type {} for AuthData key",
             static_cast<int>(item->type()));

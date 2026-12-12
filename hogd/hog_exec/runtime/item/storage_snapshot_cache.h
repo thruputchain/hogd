@@ -224,12 +224,9 @@ private:
                   std::shared_mutex>
       deployment_cache_;
 
-  // Holds the bytes of the bytestrings in snapshot_item_cache_, so a reset
-  // frees them a chunk at a time rather than an item at a time. Each thread
-  // fills its own arena, under the lock of the bucket it is inserting into.
-  // Those are default_threadpool() workers, which outlive every cache: a
-  // thread that exited would take its arena, and the bytes in it, with it.
-  // Declared before the items so that it outlives them.
+  // Holds the bytes of the bytestrings in snapshot_item_cache_; declared first
+  // so it outlives them. Filled per thread under the owning bucket's lock, by
+  // threads that must outlive the cache.
   PerThread<ByteArena> item_bytes_;
 
   // Keyed by the frame key rather than the XDR AddressAndKey: the hasher
