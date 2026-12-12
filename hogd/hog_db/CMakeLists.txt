@@ -18,6 +18,7 @@ add_library(hog_db_objects OBJECT
   item_lock/replay_cache_lock.cc
   item_lock/retrocausal_queue_lock.cc
   item_lock.cc
+  invariant_contract_refcount.cc
   invariant_native_token_age.cc
   invariant_native_token_conservation.cc
   invariant_shard_ownership.cc

@@ -69,6 +69,7 @@
 #include "hogd/hog_db/db_hash.h"
 #include "hogd/hog_db/hog_db_dao.h"
 #include "hogd/hog_db/hog_types.h"
+#include "hogd/hog_db/invariant_contract_refcount.h"
 #include "hogd/hog_db/native_token_age_reconciliation.h"
 #include "hogd/hog_db/status.h"
 #include "hogd/hog_exec/common/limits.h"
@@ -5637,6 +5638,136 @@ TEST_F(HogDbTest, ContractRefcountSumsConcurrentDeltas)
   EXPECT_FALSE(db_.get_ramdb().get(std::as_bytes(std::span(zero_key))));
   EXPECT_EQ(contract_refcount(to_more), kAdds);
   EXPECT_EQ(contract_refcount(cancelled), 7U);
+}
+
+// ContractRefcountInvariant compares, per code hash, how a block moved the
+// number of metadata rows naming it with how it moved its refcount row.
+namespace {
+
+HogDbStatus<DBItem>
+absent_item()
+{
+  return HogDbError(HogDbCode::kNotFound);
+}
+
+} // namespace
+
+TEST_F(HogDbTest, ContractRefcountInvariantMatchesCountedDeployments)
+{
+  auto hash = make_test_deployed_hash("invariant counted", 32);
+  Address a = make_address(kAddress + 420);
+  Address b = make_address(kAddress + 421);
+  auto key_a = make_address_key(a, Prefix::kAddressMetadata);
+  auto key_b = make_address_key(b, Prefix::kAddressMetadata);
+  auto refcount_key = make_contract_refcount_key(hash.hash);
+  ASSERT_TRUE(db_.write_address_metadata(a, hash));
+  ASSERT_TRUE(db_.write_address_metadata(b, hash));
+  ASSERT_TRUE(db_.write_contract_refcount(hash.hash, 2));
+
+  ContractRefcountInvariant invariant;
+  invariant.log_item_change(key_a, absent_item(), db_.get_ramdb().get(key_a));
+  invariant.log_item_change(key_b, absent_item(), db_.get_ramdb().get(key_b));
+  invariant.log_item_change(refcount_key, absent_item(),
+                            db_.get_ramdb().get(refcount_key));
+  EXPECT_TRUE(invariant.check());
+}
+
+TEST_F(HogDbTest, ContractRefcountInvariantRejectsUncountedDeployment)
+{
+  auto hash = make_test_deployed_hash("invariant uncounted", 32);
+  Address addr = make_address(kAddress + 422);
+  auto key = make_address_key(addr, Prefix::kAddressMetadata);
+  ASSERT_TRUE(db_.write_address_metadata(addr, hash));
+
+  ContractRefcountInvariant invariant;
+  invariant.log_item_change(key, absent_item(), db_.get_ramdb().get(key));
+  EXPECT_FALSE(invariant.check());
+}
+
+TEST_F(HogDbTest, ContractRefcountInvariantRejectsRefcountWithoutDeployment)
+{
+  SHA256Hash hash{};
+  hash[0] = 0xF0;
+  auto key = make_contract_refcount_key(hash);
+  ASSERT_TRUE(db_.write_contract_refcount(hash, 1));
+
+  ContractRefcountInvariant invariant;
+  invariant.log_item_change(key, absent_item(), db_.get_ramdb().get(key));
+  EXPECT_FALSE(invariant.check());
+}
+
+// An overwritten metadata row moves one reference from the old hash to the
+// new one, and the old hash's row going from 1 to no row is that -1.
+TEST_F(HogDbTest, ContractRefcountInvariantFollowsOverwrittenDeployment)
+{
+  auto old_hash = make_test_deployed_hash("invariant old", 32);
+  auto new_hash = make_test_deployed_hash("invariant new", 32);
+  Address addr = make_address(kAddress + 423);
+  auto key = make_address_key(addr, Prefix::kAddressMetadata);
+  auto old_refcount_key = make_contract_refcount_key(old_hash.hash);
+  auto new_refcount_key = make_contract_refcount_key(new_hash.hash);
+
+  ASSERT_TRUE(db_.write_address_metadata(addr, old_hash));
+  ASSERT_TRUE(db_.write_contract_refcount(old_hash.hash, 1));
+  auto metadata_before = db_.get_ramdb().get(key);
+  auto old_refcount_before = db_.get_ramdb().get(old_refcount_key);
+
+  ASSERT_TRUE(db_.write_address_metadata(addr, new_hash));
+  ASSERT_TRUE(db_.write_contract_refcount(old_hash.hash, 0));
+  ASSERT_TRUE(db_.write_contract_refcount(new_hash.hash, 1));
+
+  ContractRefcountInvariant invariant;
+  invariant.log_item_change(key, metadata_before, db_.get_ramdb().get(key));
+  invariant.log_item_change(old_refcount_key, old_refcount_before,
+                            db_.get_ramdb().get(old_refcount_key));
+  invariant.log_item_change(new_refcount_key, absent_item(),
+                            db_.get_ramdb().get(new_refcount_key));
+  EXPECT_TRUE(invariant.check());
+}
+
+TEST_F(HogDbTest, ContractRefcountInvariantRejectsUndecodableRefcountRow)
+{
+  SHA256Hash hash{};
+  hash[0] = 0xF1;
+  auto key = make_contract_refcount_key(hash);
+  auto key_span = std::as_bytes(std::span(key));
+  ASSERT_TRUE(db_.get_ramdb().put(key_span, kBytes, int128_to_xdr_bytes(1)));
+
+  ContractRefcountInvariant invariant;
+  invariant.log_item_change(key_span, absent_item(),
+                            db_.get_ramdb().get(key_span));
+  EXPECT_FALSE(invariant.check());
+}
+
+// Through the commit path: a block of deployments passes every debug
+// invariant, and a refcount row staged with no deployment behind it fails.
+TEST_F(HogDbTest, DebugInvariantsCheckBlockContractRefcounts)
+{
+  if (!is_debug_build()) {
+    GTEST_SKIP() << "debug invariants are only fed in debug builds";
+  }
+  auto hash = make_test_deployed_hash("invariant block", 32);
+  Address a = make_address(kAddress + 424);
+  Address b = make_address(kAddress + 425);
+  ASSERT_TRUE(db_.write_address_balance(a, 10'000'000));
+  ASSERT_TRUE(db_.write_address_balance(b, 10'000'000));
+
+  db_.enable_debug_invariants(cost_model_, kSingleShardIdentity);
+  commit_block_expect_db_hash_matches_full(1, [&](InvokeTX &invoke_tx) {
+    ASSERT_TRUE(invoke_tx.request_deploy_contract(
+        a, hash, std::to_underlying(StorageDeltaFlags::None)));
+    ASSERT_TRUE(invoke_tx.request_deploy_contract(
+        b, hash, std::to_underlying(StorageDeltaFlags::None)));
+  });
+  EXPECT_TRUE(db_.check_invariants());
+
+  db_.enable_debug_invariants(cost_model_, kSingleShardIdentity);
+  ContractRefcount refcount(2);
+  refcount.add(1);
+  auto changes = db_.create_changeset();
+  refcount.stage(hash.hash, changes);
+  ASSERT_TRUE(db_.apply(changes));
+  EXPECT_FALSE(db_.check_invariants());
 }
 
 TEST_F(HogDbTest, InvalidateSiblingBlockTX)
