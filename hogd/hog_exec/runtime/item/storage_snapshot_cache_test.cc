@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstring>
 #include <future>
@@ -120,7 +121,8 @@ TEST_F(StorageSnapshotCacheTest, FrameKeyAndXdrKeyShareOneEntry)
   ASSERT_TRUE(via_frame.has_value());
   ASSERT_NE(via_frame.value(), nullptr);
   EXPECT_EQ(via_frame.value()->type(), ItemViewType::kBytestring);
-  EXPECT_EQ(via_frame.value()->bytestring(), make_bytestring("value-3"));
+  EXPECT_TRUE(std::ranges::equal(via_frame.value()->bytestring(),
+                                 make_bytestring("value-3")));
 
   // The XDR path finds the same entry, not a second copy.
   auto via_xdr = cache_->try_get_snapshot_item(addrkey)();
@@ -141,6 +143,48 @@ TEST_F(StorageSnapshotCacheTest, NegativeLookupIsCachedUnderTheFrameKey)
       FrameItemKey::contract_data(address_of(4), data_key_of(4)))();
   ASSERT_TRUE(via_frame.has_value());
   EXPECT_EQ(via_frame.value(), via_xdr.value());
+}
+
+// Bytestrings too big to share an arena chunk each keep their own bytes, for
+// as long as the cache holds them; a reset frees them, and the cache loads
+// them again for its next block.
+TEST_F(StorageSnapshotCacheTest, BytestringsSurviveUntilResetAndReload)
+{
+  constexpr size_t kItems = 4;
+  constexpr size_t kItemBytes = 40'000;
+  const auto value_of = [](size_t i) {
+    return Bytestring(kItemBytes, static_cast<uint8_t>('a' + i));
+  };
+  for (size_t i = 0; i < kItems; ++i) {
+    server_->impl()->setup_create_item(contract_data_addrkey(10 + i),
+                                       make_bytestring_item(value_of(i)));
+  }
+
+  const auto expect_all_loaded = [&] {
+    std::array<const SnapshotStorageItem *, kItems> items{};
+    for (size_t i = 0; i < kItems; ++i) {
+      auto item =
+          cache_->try_get_snapshot_item(contract_data_addrkey(10 + i))();
+      ASSERT_TRUE(item.has_value());
+      ASSERT_NE(item.value(), nullptr);
+      items[i] = item.value();
+    }
+    // Checked only once all are loaded: a later load must not disturb the
+    // bytes of an earlier one.
+    for (size_t i = 0; i < kItems; ++i) {
+      ASSERT_EQ(items[i]->type(), ItemViewType::kBytestring);
+      EXPECT_TRUE(std::ranges::equal(items[i]->bytestring(), value_of(i)));
+    }
+  };
+  expect_all_loaded();
+
+  // NOLINTNEXTLINE(readability-ambiguous-smartptr-reset-call)
+  cache_->reset();
+  cache_->set_block_id(BlockID{1});
+  cache_->set_block_execution_context(
+      BlockExecutionContext{.block_height = 1, .block_timepoint = 0});
+  ASSERT_TRUE(cache_->load_db_tip()().has_value());
+  expect_all_loaded();
 }
 
 // Two payload-less key types under one address are different entries: the

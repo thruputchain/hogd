@@ -6,11 +6,13 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <utility>
 #include <variant>
 #include <vector>
 
 #include "address_auth.hh"
+#include "hogd/base/byte_arena.h"
 #include "hogd/base/log.h"
 #include "hogd/base/types.h"
 #include "hogd/base/xdr_util.h" // IWYU pragma: keep
@@ -94,10 +96,11 @@ public:
         entry_);
   }
 
-  const Bytestring &bytestring() const
+  // Valid as long as the arena this item was built with.
+  std::span<const uint8_t> bytestring() const
   {
     assert(type() == ItemViewType::kBytestring);
-    return std::get<BytestringEntry>(entry_).bytestring_;
+    return std::get<BytestringEntry>(entry_).bytes_;
   }
 
   int128_t nnint() const
@@ -139,8 +142,14 @@ public:
   }
 
 private:
-  struct BytestringEntry {
+  // A bytestring as the database returned it, owning its bytes.
+  struct LoadedBytestring {
     Bytestring bytestring_;
+  };
+
+  // A bytestring in an item: its bytes are in the item's arena.
+  struct BytestringEntry {
+    std::span<const uint8_t> bytes_;
     constexpr static ItemViewType kItemType = ItemViewType::kBytestring;
   };
 
@@ -207,10 +216,15 @@ private:
     constexpr static ItemViewType kItemType = ItemViewType::kReplayCache;
   };
 
-  using variant_type =
-      std::variant<BytestringEntry, NNIntEntry, RetrocausalQueueEntry,
+  template<typename BytestringAlternative>
+  using entry_variant =
+      std::variant<BytestringAlternative, NNIntEntry, RetrocausalQueueEntry,
                    DeletedEntry, NativeTokenBalanceEntry, ReplayCacheEntry,
                    AddressAuthDataEntry>;
+  // What make_variant() maps a database reply to, and what an item holds.
+  // They differ only in where a bytestring's bytes live.
+  using loaded_type = entry_variant<LoadedBytestring>;
+  using variant_type = entry_variant<BytestringEntry>;
 
 public:
   // Map what the database returned for a key to its entry variant: the wire
@@ -218,16 +232,19 @@ public:
   // Returns Unrecoverable for an unsupported/unexpected (key_type, item_type)
   // combination. Single source of truth for the mapping; the cache calls it
   // and surfaces the status before constructing the (immovable) item.
-  static SystemStatus<variant_type>
+  static SystemStatus<loaded_type>
   make_variant(std::optional<WireStorageItem> item, StorageKey const &db_key);
 
-  // Construct from an already-mapped entry (see make_variant).
-  SnapshotStorageItem(variant_type entry, AddressAndKey addrkey,
-                      BlockID block_id, DatabaseProxy &db_proxy);
+  // Construct from an already-mapped entry (see make_variant). A bytestring's
+  // bytes are copied into [arena], which must outlive the item.
+  SnapshotStorageItem(loaded_type loaded, AddressAndKey addrkey,
+                      BlockID block_id, DatabaseProxy &db_proxy,
+                      ByteArena &arena);
 
 private:
-  static SystemStatus<variant_type>
+  static SystemStatus<loaded_type>
   make_contract_key_variant(WireStorageItem item);
+  static variant_type place(loaded_type loaded, ByteArena &arena);
 
   const AddressAndKey addrkey_;
   variant_type entry_;

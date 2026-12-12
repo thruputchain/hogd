@@ -4,10 +4,10 @@
 #include <span>
 #include <vector>
 
+#include "hogd/base/byte_arena.h"
 #include "hogd/base/log.h"
 #include "hogd/base/types.h"
 #include "hogd/crypto/lthash16.h"
-#include "hogd/hog_db/byte_arena.h"
 #include "hogd/hog_db/hog_db_dao.h"
 #include "hogd/hog_db/materialized_change.h"
 #include "hogd/ramdb/db_status.h"

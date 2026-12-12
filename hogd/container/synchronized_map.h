@@ -148,14 +148,14 @@ public:
     return &it->second;
   }
 
+  // Constructs the value from [args] in place, under the bucket's lock, and
+  // only if [k] is absent.
   template<typename... Args> requires std::constructible_from<T, Args...>
   std::pair<T *, std::unique_lock<lock_type>> insert(const Key &k,
                                                      Args &&...args)
   {
     auto [map, ul] = get_bucket(k);
-    auto [it, inserted] =
-        map.emplace(std::piecewise_construct, std::forward_as_tuple(k),
-                    std::forward_as_tuple(std::forward<Args>(args)...));
+    auto [it, inserted] = map.try_emplace(k, std::forward<Args>(args)...);
     if (!inserted)
       return {nullptr, std::move(ul)};
     return {&it->second, std::move(ul)};

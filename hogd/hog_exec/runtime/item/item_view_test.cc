@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "auth_claim.hh"
+#include "hogd/base/byte_arena.h"
 #include "hogd/base/log.h"
 #include "hogd/base/types.h"
 #include "hogd/base/xdr_util.h"
@@ -40,6 +41,8 @@ protected:
   BlockSnapshotServer server_ = BlockSnapshotServer(/*block_id=*/1);
 
   std::unique_ptr<DatabaseProxy> db_proxy_;
+  // Holds the bytes of the bytestring items the tests build.
+  ByteArena arena_;
 
   std::unique_ptr<SnapshotStorageItem> make_empty_item()
   {
@@ -49,7 +52,7 @@ protected:
     CHECK(entry.has_value());
     return std::make_unique<SnapshotStorageItem>(std::move(entry).value(),
                                                  std::move(addrkey), BlockID{1},
-                                                 *db_proxy_);
+                                                 *db_proxy_, arena_);
   }
 
   std::unique_ptr<SnapshotStorageItem> make_rcq_item()
@@ -61,7 +64,7 @@ protected:
     CHECK(entry.has_value());
     return std::make_unique<SnapshotStorageItem>(std::move(entry).value(),
                                                  std::move(addrkey), BlockID{1},
-                                                 *db_proxy_);
+                                                 *db_proxy_, arena_);
   }
 
   static void check_eq(QueueEntry const &value, uint32_t expected)
@@ -828,7 +831,7 @@ TEST_F(ItemViewTest, ReplacementItemSkipsSnapshotBlocks)
   auto snapshot =
       std::make_unique<SnapshotStorageItem>(std::move(entry).value(),
                                             std::move(addrkey), BlockID{1},
-                                            *db_proxy_);
+                                            *db_proxy_, arena_);
 
   // Read through an ordinary queue, the snapshot's block entry comes first.
   RetrocausalQueueItem committed(*snapshot);

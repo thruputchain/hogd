@@ -12,6 +12,7 @@
 
 #include "contract.hh"
 #include "ffi_enums.hh"
+#include "hogd/base/byte_arena.h"
 #include "hogd/base/compiler.h"
 #include "hogd/base/log.h"
 #include "hogd/base/network_config_params.h"
@@ -288,8 +289,11 @@ StorageSnapshotCache::load_snapshot_item(FrameItemKey key)
     co_return entry.error();
   }
 
-  auto [out, ul] = snapshot_item_cache_.insert(key, std::move(entry).value(),
-                                               addrkey, block_id_, db_proxy_);
+  // The item is built, and its bytes copied into this thread's arena, only if
+  // this insert wins; a load that loses the race costs the arena nothing.
+  auto [out, ul] =
+      snapshot_item_cache_.insert(key, std::move(entry).value(), addrkey,
+                                  block_id_, db_proxy_, *item_bytes_);
   if (out) {
     // insertion happened; return the result
     HogexecMetrics::mark_snapshot_cache_item_load(item_bytes);
@@ -337,6 +341,13 @@ StorageSnapshotCache::set_db_tip(DbTip tip)
   db_tip_ = std::make_unique<DbTip>(std::move(tip));
   network_config_params_ =
       std::make_unique<NetworkConfigParams>(db_tip_->network_config.v0());
+}
+
+void
+StorageSnapshotCache::release_item_bytes()
+{
+  auto ul = item_bytes_.lock_threads();
+  item_bytes_.for_each(ul, [](ByteArena &arena) { arena = ByteArena{}; });
 }
 
 void
