@@ -90,11 +90,6 @@ ExecutorStateManager::open_block(BlockID new_block_id, ExecutionMode mode,
   }
 
   // Create a new block
-  // GCC 15 has an assert that ptr is not null when dereferencing, which gcc14
-  // and clang21 lack.
-  assert(db_proxy_);
-  assert(event_server_proxy_);
-
   std::unique_ptr<StorageSnapshotCache> snapshot_cache =
       get_snapshot_cache(new_block_id, block_execution, g);
 
@@ -108,12 +103,12 @@ ExecutorStateManager::open_block(BlockID new_block_id, ExecutionMode mode,
 
   [[maybe_unused]] auto [_, inserted] = active_blocks_.emplace(
       std::piecewise_construct, std::forward_as_tuple(new_block_id),
-      std::forward_as_tuple(mode, new_block_id, *db_proxy_,
-                            std::move(snapshot_cache), *event_server_proxy_));
+      std::forward_as_tuple(mode, new_block_id, db_proxy_,
+                            std::move(snapshot_cache), event_server_proxy_));
   assert(inserted);
 
   // Notify event server that we've opened a block
-  auto open_res = co_await event_server_proxy_->open_block(new_block_id);
+  auto open_res = co_await event_server_proxy_.open_block(new_block_id);
   if (!open_res.has_value()) [[unlikely]] {
     error("Failed to notify event server of block open: {}", new_block_id);
     auto it = active_blocks_.find(new_block_id);
@@ -204,7 +199,7 @@ ExecutorStateManager::remove_block_locked(BlockID block_id)
       auto event_error = co_await it->second.context.get().await_event_return();
 
       // Notify event server that we're closing our handle to this block
-      auto close_res = co_await event_server_proxy_->close_block(block_id);
+      auto close_res = co_await event_server_proxy_.close_block(block_id);
       if (!close_res.has_value()) [[unlikely]] {
         error("Failed to notify event server of block close: {}", block_id);
         result = ExecResult::ExecResultSystemError;
@@ -299,7 +294,7 @@ ExecutorStateManager::get_snapshot_cache(
 {
   if (free_snapshot_caches_.empty()) {
     return std::make_unique<StorageSnapshotCache>(block_id, block_execution,
-                                                  *db_proxy_);
+                                                  db_proxy_);
   }
   auto out = std::move(free_snapshot_caches_.back());
   CHECK(out != nullptr);
