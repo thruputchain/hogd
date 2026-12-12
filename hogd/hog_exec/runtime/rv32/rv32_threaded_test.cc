@@ -291,8 +291,8 @@ TEST(Rv32Threaded, decodeRejectVerdictMatchesCanonicalOnMultiErrorPrograms)
                                      ProgramError expected_first_error) {
     const std::vector<uint8_t> bytes = words_to_bytes(words);
     const ProgramResult canonical = Program::validate(bytes);
-    EXPECT_FALSE(canonical.ok);
-    EXPECT_EQ(canonical.error, expected_first_error);
+    ASSERT_FALSE(canonical.has_value());
+    EXPECT_EQ(canonical.error(), expected_first_error);
     EXPECT_FALSE(ThreadedMachinePreInstantiation::create(
                      bytes, /*memory=*/{}, /*memory_start=*/0,
                      /*total_memory_size=*/256, /*trace=*/false)
@@ -2932,8 +2932,8 @@ static_gas(std::span<const uint32_t> words)
   uint64_t gas = 0;
   for (const uint32_t word : words) {
     const DecodeResult decoded = decode_instruction(word);
-    EXPECT_TRUE(decoded.ok);
-    gas += decoded.instruction.gas_cost;
+    EXPECT_TRUE(decoded.has_value());
+    gas += decoded.value().gas_cost;
   }
   return gas;
 }
@@ -3592,7 +3592,7 @@ struct MemberAccess {
 MemberAccess
 member_access(uint32_t word)
 {
-  const DecodedInstruction d = decode_instruction(word).instruction;
+  const DecodedInstruction d = decode_instruction(word).value();
   uint32_t width = 4;
   if (d.op == Op::kLb || d.op == Op::kLbu || d.op == Op::kSb) {
     width = 1;
@@ -3777,7 +3777,7 @@ TEST(Rv32ThreadedMemoryRunGas, wideLoadRunDataDependencies)
     const std::vector<uint32_t> loads = real_wide_runs()[0].words;
     split.words.insert(split.words.end(), loads.begin(), loads.end());
     for (const uint32_t load : loads) {
-      const DecodedInstruction d = decode_instruction(load).instruction;
+      const DecodedInstruction d = decode_instruction(load).value();
       split.words.push_back(sw(d.rd, d.immediate, kS6));
     }
     split.words.push_back(kEcallWord);

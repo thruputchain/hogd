@@ -1155,8 +1155,7 @@ build_jump_kernel(const JumpSpec &spec)
   uint64_t prefix_gas = 0;
   uint64_t iteration_gas = 0;
   const auto gas_at = [&](uint32_t pc) {
-    return decode_instruction(words[pc / kInstructionBytes])
-        .instruction.gas_cost;
+    return decode_instruction(words[pc / kInstructionBytes]).value().gas_cost;
   };
   for (uint32_t pc = 0; pc < out.loop_pc; pc += kInstructionBytes) {
     prefix_gas += gas_at(pc);
