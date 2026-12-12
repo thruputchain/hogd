@@ -228,7 +228,8 @@ TEST_F(RpcOpenProposalBlockTest, TestOpenProposalBlockMultipleCalls)
 //
 // Finishing a block's last open collects it, which records the block's
 // snapshot cache once and returns the cache for the next block. An open that
-// fails hands its cache back too, without recording a block.
+// fails hands its cache back too, without recording a block. So one cache,
+// built for the first block, serves every open here.
 //
 TEST_F(RpcOpenProposalBlockTest, FinishBlockRecordsAndRecyclesSnapshotCache)
 {
@@ -239,11 +240,14 @@ TEST_F(RpcOpenProposalBlockTest, FinishBlockRecordsAndRecyclesSnapshotCache)
   rpc_server_->impl()->init(std::move(exec_result));
 
   const uint64_t blocks_before = snapshot_cache_reset_seconds_metric.count();
+  const uint64_t caches_before = snapshot_cache_created_count_metric.value();
 
-  // Two opens, so the first finish collects nothing.
+  // Two opens, so the first finish collects nothing. The executor has no
+  // cache to reuse yet, so the block's is built for it.
   ASSERT_EQ(client_.executorsched_open_proposal_block(1001,
                                                       kTestBlockExecution),
             ExecResult::ExecResultOK);
+  EXPECT_EQ(snapshot_cache_created_count_metric.value(), caches_before + 1);
   ASSERT_EQ(client_.executorsched_open_proposal_block(1001,
                                                       kTestBlockExecution),
             ExecResult::ExecResultOK);
@@ -258,19 +262,33 @@ TEST_F(RpcOpenProposalBlockTest, FinishBlockRecordsAndRecyclesSnapshotCache)
             blocks_before + 1);
 
   // The db tip is at height 0, so a block opened at height 5 fails its tip
-  // check after taking the recycled cache.
+  // check. It took the cache block 1001 returned rather than building one.
   ASSERT_EQ(client_.executorsched_open_proposal_block(
                 1002,
                 BlockExecutionContext{.block_height = 5, .block_timepoint = 1}),
             ExecResult::ExecResultSystemError);
   EXPECT_EQ(snapshot_cache_reset_seconds_metric.count(), blocks_before + 1);
+  EXPECT_EQ(snapshot_cache_created_count_metric.value(), caches_before + 1);
 
-  // The cache that open handed back serves the next block.
+  // And the failed open handed that cache back: the next block reuses it too.
   ASSERT_EQ(client_.executorsched_open_proposal_block(1002,
                                                       kTestBlockExecution),
             ExecResult::ExecResultOK);
+  EXPECT_EQ(snapshot_cache_created_count_metric.value(), caches_before + 1);
   ASSERT_EQ(client_.executorsched_finish_block(1002), ExecResult::ExecResultOK);
   EXPECT_EQ(snapshot_cache_reset_seconds_metric.count(), blocks_before + 2);
+
+  // Two blocks open at once cannot share one: the second needs its own.
+  ASSERT_EQ(client_.executorsched_open_proposal_block(1003,
+                                                      kTestBlockExecution),
+            ExecResult::ExecResultOK);
+  EXPECT_EQ(snapshot_cache_created_count_metric.value(), caches_before + 1);
+  ASSERT_EQ(client_.executorsched_open_proposal_block(1004,
+                                                      kTestBlockExecution),
+            ExecResult::ExecResultOK);
+  EXPECT_EQ(snapshot_cache_created_count_metric.value(), caches_before + 2);
+  ASSERT_EQ(client_.executorsched_finish_block(1003), ExecResult::ExecResultOK);
+  ASSERT_EQ(client_.executorsched_finish_block(1004), ExecResult::ExecResultOK);
 }
 
 //

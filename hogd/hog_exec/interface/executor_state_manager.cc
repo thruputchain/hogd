@@ -355,6 +355,7 @@ ExecutorStateManager::get_snapshot_cache(
     }
   }
   if (out == nullptr) {
+    record_snapshot_cache_created();
     return std::make_unique<StorageSnapshotCache>(block_id, block_execution,
                                                   db_proxy_);
   }

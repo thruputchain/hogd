@@ -20,6 +20,8 @@ inline Metrics::Histogram snapshot_cache_block_item_bytes_metric;
 inline Metrics::Histogram snapshot_cache_block_contracts_metric;
 inline Metrics::Histogram snapshot_cache_block_contract_bytes_metric;
 inline Metrics::Histogram snapshot_cache_reset_seconds_metric;
+// Snapshot caches built because no recycled one was free when a block opened.
+inline Metrics::Counter snapshot_cache_created_count_metric;
 
 // Upper bounds for entries a block loads: powers of four, 1 to 16M.
 inline constexpr std::array<double, 13> kSnapshotCacheCountBounds = {
@@ -82,6 +84,11 @@ init_hog_exec_metrics()
       "Seconds to free everything one block loaded into its snapshot cache "
       "and shelve the cache for reuse.",
       {kSnapshotCacheResetBounds.begin(), kSnapshotCacheResetBounds.end()});
+  snapshot_cache_created_count_metric = metrics.counter(
+      kComponent, "snapshot_cache_created_count",
+      "Snapshot caches built for a block because no recycled one was free. "
+      "Flat while collected blocks return their caches as fast as new blocks "
+      "open.");
   register_resident_bytes(kComponent);
   metrics.mark_done_with_init(kComponent);
 }
@@ -101,8 +108,20 @@ struct BlockSnapshotCacheSample {
   double reset_seconds = 0;
 };
 
-// Records a collected block. A no-op until init_hog_exec_metrics(), so a
-// harness that opens blocks without registering executor metrics still runs.
+// Both recorders below are no-ops until init_hog_exec_metrics(), so a harness
+// that opens blocks without registering executor metrics still runs.
+
+// Records a snapshot cache built for a block, none being free to reuse.
+inline void
+record_snapshot_cache_created()
+{
+  if (!snapshot_cache_created_count_metric) {
+    return;
+  }
+  snapshot_cache_created_count_metric.increment();
+}
+
+// Records a collected block.
 inline void
 record_block_snapshot_cache(BlockSnapshotCacheSample const &sample)
 {
