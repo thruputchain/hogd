@@ -1592,6 +1592,33 @@ TEST_F(
   EXPECT_EQ(status.error(), HogDbCode::kNotFound);
 }
 
+// A fresh database has no balances, so the state hash, which skips age rows,
+// stays zero even with an orphan age row present; reconciling it must reject
+// the row rather than let the scheduler read it (#5114).
+TEST_F(HogDbTest, StartupNativeTokenAgeReconciliationRejectsAgeRowInFreshDb)
+{
+  Address account = make_address(kAddress);
+  ASSERT_TRUE(db_.write_address_average_native_token_age(
+      make_native_token_age(account, /*to_schedule=*/4,
+                            /*already_scheduled=*/3,
+                            /*received=*/2,
+                            /*to_schedule_age=*/10,
+                            /*already_scheduled_age=*/20,
+                            /*received_age=*/30)));
+  ASSERT_EQ(db_.compute_full_db_hash(), StorageLongHash{});
+
+  HogDbStatus<void> status =
+      reconcile_startup_native_token_ages(db_, /*recovered_height=*/-1);
+  ASSERT_FALSE(status.has_value());
+  EXPECT_EQ(status.error(), HogDbCode::kNotFound);
+}
+
+TEST_F(HogDbTest, StartupNativeTokenAgeReconciliationAcceptsEmptyFreshDb)
+{
+  EXPECT_TRUE(
+      reconcile_startup_native_token_ages(db_, /*recovered_height=*/-1));
+}
+
 TEST_F(HogDbTest, StartupNativeTokenAgeReconciliationFailsWhenBalanceIsNegative)
 {
   Address account = make_address(kAddress);

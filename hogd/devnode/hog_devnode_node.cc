@@ -1130,23 +1130,24 @@ HogDevnodeNode::init_db_backend(
     }
     ctx_->initialize_cost_model(*cost_model);
     recovered_existing_chain_ = true;
-    // Native-token ages are scheduler-visible state derived from committed
-    // balances, and nothing republishes them for blocks that committed before
-    // this process started. hog-db's own main does this at startup; a composed
-    // devnode has to as well, or every account reads zero native tokens
-    // available and the scheduler discards every transaction it is handed.
-    HogDbStatus<void> reconciled = reconcile_startup_native_token_ages(
-        ctx_->get_db(), ctx_->get_tip().value.proposal_header.block_height);
-    if (!reconciled.has_value()) {
-      throw std::runtime_error(
-          std::format("failed to reconcile startup native-token ages: {}",
-                      reconciled.error()));
-    }
     info("recovered hog-devnode database at committed height {}",
          ctx_->get_tip().value.proposal_header.block_height);
   }
   else {
     ctx_->initialize_cost_model(StorageCostModel::default_cost_model());
+  }
+  // Native-token ages are scheduler-visible state derived from committed
+  // balances, and nothing republishes them for blocks that committed before
+  // this process started. hog-db's own main does this at startup; a composed
+  // devnode has to as well, or every account reads zero native tokens
+  // available and the scheduler discards every transaction it is handed. On a
+  // fresh database this rejects any age rows, which the state hash skips.
+  HogDbStatus<void> reconciled = reconcile_startup_native_token_ages(
+      ctx_->get_db(), ctx_->get_tip().value.proposal_header.block_height);
+  if (!reconciled.has_value()) {
+    throw std::runtime_error(
+        std::format("failed to reconcile startup native-token ages: {}",
+                    reconciled.error()));
   }
 }
 
