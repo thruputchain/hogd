@@ -34,10 +34,10 @@ class ExecutorStateManager {
 public:
   // A block still open after [kBlockStallThreshold] logs [describe_executor]
   // (by default, [describe()]) until it is gone.
-  ExecutorStateManager(std::unique_ptr<DatabaseProxy> db_proxy,
-                       std::unique_ptr<EventServerProxy> event_server_proxy,
+  ExecutorStateManager(DatabaseIdentifier db_identifier,
+                       EventServerProxy event_server_proxy,
                        StallWatchdog::Describe describe_executor = {})
-    : db_proxy_(std::move(db_proxy)),
+    : db_proxy_(std::move(db_identifier)),
       event_server_proxy_(std::move(event_server_proxy)),
       describe_executor_(std::move(describe_executor))
   {}
@@ -178,8 +178,8 @@ private:
 
   PerThread<ContextCache> context_cache_;
 
-  std::unique_ptr<DatabaseProxy> db_proxy_;
-  std::unique_ptr<EventServerProxy> event_server_proxy_;
+  DatabaseProxy db_proxy_;
+  EventServerProxy event_server_proxy_;
 
   const StallWatchdog::Describe describe_executor_;
   mutable std::mutex block_traces_mutex_;

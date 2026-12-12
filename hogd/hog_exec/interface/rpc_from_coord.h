@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <atomic>
-#include <cassert>
 #include <limits>
 #include <memory>
 #include <string>
@@ -47,14 +46,10 @@ public:
     }
     self_executor_id_ = exec_result.exec_id;
 
-    DatabaseIdentifier identifier{ShardedDB(exec_result)};
-    auto db_proxy = std::make_unique<DatabaseProxy>(std::move(identifier));
-    auto event_server_proxy = std::make_unique<EventServerProxy>(
-        EventServerProxy::make_from_exec_result(exec_result.event));
-    executor_states_ =
-        std::make_unique<ExecutorStateManager>(std::move(db_proxy),
-                                               std::move(event_server_proxy),
-                                               [this] { return describe(); });
+    executor_states_ = std::make_unique<ExecutorStateManager>(
+        DatabaseIdentifier{ShardedDB(exec_result)},
+        EventServerProxy::make_from_exec_result(exec_result.event),
+        [this] { return describe(); });
     ready_flag_ = true;
   }
 
@@ -140,15 +135,12 @@ private:
   struct TxIDAllocator {
     uint64_t value_ = 0;
     uint64_t limit_ = 0;
-    std::atomic<uint64_t> *base_pool_ = nullptr;
 
-    uint64_t allocate(uint32_t count)
+    uint64_t allocate(std::atomic<uint64_t> &base_pool, uint32_t count)
     {
-      assert(base_pool_ != nullptr);
       if (value_ + count > limit_) {
-        value_ =
-            base_pool_->fetch_add(std::max<uint64_t>(kBaseAllocSize, count),
-                                  std::memory_order_relaxed);
+        value_ = base_pool.fetch_add(std::max<uint64_t>(kBaseAllocSize, count),
+                                     std::memory_order_relaxed);
         limit_ = value_ + std::max<uint64_t>(kBaseAllocSize, count);
       }
       uint64_t result = value_;

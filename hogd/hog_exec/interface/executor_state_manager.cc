@@ -142,11 +142,6 @@ ExecutorStateManager::open_block(BlockID new_block_id, ExecutionMode mode,
   }
 
   // Create a new block
-  // GCC 15 has an assert that ptr is not null when dereferencing, which gcc14
-  // and clang21 lack.
-  assert(db_proxy_);
-  assert(event_server_proxy_);
-
   std::unique_ptr<StorageSnapshotCache> snapshot_cache =
       get_snapshot_cache(new_block_id, block_execution, g);
 
@@ -162,8 +157,8 @@ ExecutorStateManager::open_block(BlockID new_block_id, ExecutionMode mode,
 
   [[maybe_unused]] auto [opened, inserted] = active_blocks_.emplace(
       std::piecewise_construct, std::forward_as_tuple(new_block_id),
-      std::forward_as_tuple(mode, new_block_id, *db_proxy_,
-                            std::move(snapshot_cache), *event_server_proxy_));
+      std::forward_as_tuple(mode, new_block_id, db_proxy_,
+                            std::move(snapshot_cache), event_server_proxy_));
   assert(inserted);
   // Elements of an unordered_map keep their address until erased.
   const ExecutorContext *opened_context = &opened->second.context.get();
@@ -171,7 +166,7 @@ ExecutorStateManager::open_block(BlockID new_block_id, ExecutionMode mode,
   // Notify event server that we've opened a block
   set_stage(watchdog, "hog-event open_block");
   g.relabel("open_block: hog-event open_block");
-  auto open_res = co_await event_server_proxy_->open_block(new_block_id);
+  auto open_res = co_await event_server_proxy_.open_block(new_block_id);
   if (!open_res.has_value()) [[unlikely]] {
     error("Failed to notify event server of block open: {}", new_block_id);
     auto it = active_blocks_.find(new_block_id);
@@ -284,7 +279,7 @@ ExecutorStateManager::remove_block_locked(BlockID block_id,
       set_stage(watchdog, "hog-event close_block");
       g.relabel("finish_block: hog-event close_block");
       const Clock::time_point close_started = Clock::now();
-      auto close_res = co_await event_server_proxy_->close_block(block_id);
+      auto close_res = co_await event_server_proxy_.close_block(block_id);
       update_trace(block_id, [&](BlockTrace &trace) {
         trace.emits_at_close = emits;
         trace.close_lock_ms = lock_ms;
@@ -414,7 +409,7 @@ ExecutorStateManager::get_snapshot_cache(
 {
   if (free_snapshot_caches_.empty()) {
     return std::make_unique<StorageSnapshotCache>(block_id, block_execution,
-                                                  *db_proxy_);
+                                                  db_proxy_);
   }
   auto out = std::move(free_snapshot_caches_.back());
   CHECK(out != nullptr);
@@ -490,8 +485,8 @@ ExecutorStateManager::describe() const
                      "\n  outgoing calls: {}; {}",
                      blocks.empty() ? "none" : blocks,
                      active_blocks_lock_trace_.describe(),
-                     db_proxy_->describe_calls(),
-                     event_server_proxy_->describe_calls());
+                     db_proxy_.describe_calls(),
+                     event_server_proxy_.describe_calls());
 }
 
 std::string

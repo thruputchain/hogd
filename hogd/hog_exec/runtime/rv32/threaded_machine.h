@@ -93,7 +93,7 @@ struct RbOperands {
 struct alignas(16) Slot {
   Handler handler = nullptr; // offset 0
   uint16_t gas_to_run = 0;   // offset 8
-  uint8_t rd = 0;            // offset 10: dest reg index (0 -> kTrashReg)
+  uint8_t rd = 0;            // offset 10: dest reg (x0 -> regs_[0] trash)
   uint8_t rs1 = 0;           // offset 11
   union {                    // offset 12
     int32_t imm = 0; //   lui/auipc/jal (wide) + I-type/load/jalr (12-bit)
@@ -234,8 +234,7 @@ class alignas(64) ThreadedMachine {
 public:
   ThreadedMachine(ThreadedMachinePreInstantiation const &pre_instantiation,
                   uint64_t gas)
-    : pre_instantiation_(&pre_instantiation),
-      exec_traced_(pre_instantiation.trace_)
+    : pre_instantiation_(&pre_instantiation)
   {
     const auto &image = pre_instantiation.initial_memory_image_;
     assert(image.size() <= kMemoryCeilingBytes);
@@ -353,7 +352,6 @@ public:
       {}; // offset 0: register base
   // Group read-mostly fields separately from the gas balance below.
   uint32_t max_pc_ = 0; // program size in bytes; op_jalr bounds-check
-                        // (PreInstantiation::create)
   MemorySlot memory_; // owns this machine's guest-memory pool slot (see above)
   std::span<const Slot> exec_;   // size n+1; [n] is the bad-pc sentinel
   TraceObserver *obs_ = nullptr; // set on the traced run(); cold
@@ -367,7 +365,6 @@ public:
   std::optional<EcallArgs> pending_ecall_ =
       std::nullopt; // set while suspended at an ecall; cold
   bool halted_ = false;
-  const bool exec_traced_;
   uint32_t halt_code_ = 0;
   // Unsettled overdraft of the (single) speculative run: enter_run_deficit
   // records the shortfall here and runs the body on a zero balance; every run
@@ -390,8 +387,8 @@ static_assert(offsetof(ThreadedMachine, gas_remaining_) == 192,
               "gas_remaining_ must stay on its own cache line (offset 3 * 64); "
               "check the memory_ member width and field order above");
 #if HOGD_RV32_STACK_USAGE_ENABLED
-// The 256-byte layout has no 4-byte hole (its only padding is the two bytes
-// after exec_traced_), so the two counters land at offset 256 and alignas(64)
+// The 256-byte layout has no 4-byte hole (its only padding is the three bytes
+// after halted_), so the two counters land at offset 256 and alignas(64)
 // rounds the machine up to 320. The lines above them, the register file and
 // the gas balance, keep their offsets. Debug-only, so the extra line is not
 // paid by the node.
@@ -716,9 +713,9 @@ op_fence(ThreadedMachine *m, const Slot *base, const Slot *ip, uint8_t *mem,
 
 // Barrier handlers end the current run; its gas was charged at entry.
 
-// Validate a byte target against the program image. Mirrors
-// Machine::validate_control_target via ThreadedProgram::contains_pc, which
-// already checks 4-byte alignment and in-range.
+// Validate a byte target against the program image: 4-byte aligned and in
+// range, the same check Machine::validate_control_target makes through
+// Program::contains_pc.
 inline bool
 valid_target(const ThreadedMachine *m, uint32_t target)
 {
@@ -2291,7 +2288,7 @@ ThreadedMachine::start()
   // Misuse to start with an outstanding ecall: drive<false> would execute past
   // the ecall without applying the host result.
   assert(!pending_ecall_.has_value());
-  assert(!exec_traced_);
+  assert(!pre_instantiation_->trace_);
   obs_ = nullptr;
   return drive<false>();
 }
@@ -2328,7 +2325,7 @@ ThreadedMachine::run(Host &host, TraceObserver &obs)
   // host result). run(Host&) gets this via start(); the traced path asserts it
   // directly since it drives the chain itself.
   assert(!pending_ecall_.has_value());
-  assert(exec_traced_);
+  assert(pre_instantiation_->trace_);
   obs_ = &obs;
   obs.on_initial(capture(this));
   StepResult result = drive<true>();
