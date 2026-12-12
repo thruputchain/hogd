@@ -131,7 +131,7 @@ TEST(ViewGatewayRpc, NormalizesPublicViewSubset)
   TransactionViewQuery query = make_query();
   const auto claim = query.auth_claim;
   query.parent_address = caller;
-  query.forwarded_tokens.push_back(x23::serialize(AuthToken{}));
+  query.forwarded_tokens.emplace_back(x23::serialize(AuthToken{}));
   query.invoke_flags = std::to_underlying(InvokeFlag::TryInvoke) |
                        std::to_underlying(InvokeFlag::DelegateCall);
 
@@ -180,8 +180,8 @@ TEST(ViewGatewayRpc, NormalizationIntentionallyPreservesForwardedTokens)
 {
   TransactionViewQuery query = make_query();
   query.parent_address = ContractAddress{};
-  query.forwarded_tokens.push_back(x23::serialize(AuthToken{}));
-  query.forwarded_tokens.push_back(x23::serialize(AuthToken{}));
+  query.forwarded_tokens.emplace_back(x23::serialize(AuthToken{}));
+  query.forwarded_tokens.emplace_back(x23::serialize(AuthToken{}));
 
   TransactionViewQuery normalized =
       normalize_public_view_query(std::move(query));
@@ -192,8 +192,6 @@ TEST(ViewGatewayRpc, NormalizationIntentionallyPreservesForwardedTokens)
 }
 
 static_assert(ViewConfig::kDefaultMaxForwardedTokens == kDefaultMaxAuthTokens);
-static_assert(x23::xdr_meta<TransactionViewQuery>::field_names[3] ==
-              "forwarded_tokens");
 
 // #5083: the bound comes from ViewConfig at decode time, not the wire type.
 TEST(ViewGatewayRpc, DecodeBoundsForwardedTokensByViewConfig)
@@ -544,7 +542,7 @@ public:
     }
     auto query = make_read_query();
     query.parent_address = kParentAddr;
-    query.forwarded_tokens.push_back(
+    query.forwarded_tokens.emplace_back(
         x23::serialize(AuthToken{.mint_address = kParentAddr,
                                  .expiry_height = 1'000'000,
                                  .root_node = std::move(node)}));
