@@ -32,6 +32,7 @@ struct CountedMutex {
 };
 
 CountedMutex mtx;
+CountedMutex mtx2;
 
 Async<int>
 ready_value()
@@ -72,6 +73,23 @@ held_across_reset_and_return(CoroLock &lock)
   auto ul = lock_helper();
   co_await g.reset_and_return(2);
   std::unreachable();
+}
+
+// Like ThreadPool::spawn() called by a function holding a lock: the
+// lock belongs to the caller, not the coroutine.
+Detached
+started_under_callers_lock(int &ran)
+{
+  co_await std::suspend_never{};
+  ++ran;
+}
+
+// Takes its own lock on top of the caller's.
+Async<int>
+own_lock_under_callers_lock()
+{
+  std::scoped_lock g(mtx2);
+  co_return co_await ready_value();
 }
 
 Detached
@@ -120,6 +138,26 @@ TEST(BlockingLock, ReleasedBeforeAwaitIsFine)
     std::unreachable();
   };
   EXPECT_EQ(ok(lock)(), 2);
+}
+
+TEST(BlockingLock, CoroutineStartedUnderCallersLockIsFine)
+{
+  int ran = 0;
+  {
+    std::scoped_lock g(mtx);
+    started_under_callers_lock(ran);
+  }
+  EXPECT_EQ(ran, 1);
+}
+
+TEST(BlockingLockDeathTest, OwnLockOnTopOfCallersLock)
+{
+  X23_EXPECT_DEATH(
+      {
+        std::scoped_lock g(mtx);
+        own_lock_under_callers_lock()();
+      },
+      "co_await while this thread holds 2 blocking lock");
 }
 
 TEST(BlockingLockDeathTest, AwaitThatDoesNotSuspend)
