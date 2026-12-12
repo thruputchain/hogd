@@ -36,6 +36,7 @@
 #include "hogd/hog_exec/runtime/contract_trait_client.h"
 #include "hogd/hog_exec/runtime/native_contract_test_framework.h"
 #include "hogd/hog_exec/runtime/syscall_handler.h"
+#include "hogd/hog_exec/runtime/view/view_config.h"
 #include "hogd/version.h"
 #include "hogd/xdr/protocol_token.h"
 #include "invoke_flag.hh"
@@ -130,7 +131,7 @@ TEST(ViewGatewayRpc, NormalizesPublicViewSubset)
   TransactionViewQuery query = make_query();
   const auto claim = query.auth_claim;
   query.parent_address = caller;
-  query.forwarded_tokens.push_back(x23::serialize(AuthToken{}));
+  query.forwarded_tokens.emplace_back(x23::serialize(AuthToken{}));
   query.invoke_flags = std::to_underlying(InvokeFlag::TryInvoke) |
                        std::to_underlying(InvokeFlag::DelegateCall);
 
@@ -179,8 +180,8 @@ TEST(ViewGatewayRpc, NormalizationIntentionallyPreservesForwardedTokens)
 {
   TransactionViewQuery query = make_query();
   query.parent_address = ContractAddress{};
-  query.forwarded_tokens.push_back(x23::serialize(AuthToken{}));
-  query.forwarded_tokens.push_back(x23::serialize(AuthToken{}));
+  query.forwarded_tokens.emplace_back(x23::serialize(AuthToken{}));
+  query.forwarded_tokens.emplace_back(x23::serialize(AuthToken{}));
 
   TransactionViewQuery normalized =
       normalize_public_view_query(std::move(query));
@@ -188,6 +189,45 @@ TEST(ViewGatewayRpc, NormalizationIntentionallyPreservesForwardedTokens)
   EXPECT_EQ(normalized.forwarded_tokens.size(), 2U)
       << "forwarded_tokens must survive normalization (WAI: read-only "
          "simulation context)";
+}
+
+static_assert(ViewConfig::kDefaultMaxForwardedTokens == kDefaultMaxAuthTokens);
+
+// #5083: the bound comes from ViewConfig at decode time, not the wire type.
+TEST(ViewGatewayRpc, DecodeBoundsForwardedTokensByViewConfig)
+{
+  constexpr std::uint32_t kLimit = 2;
+  constexpr std::uint32_t kOverLimit = kLimit + 1;
+  auto query_with_tokens = [](std::size_t n) {
+    TransactionViewQuery query = make_query();
+    query.forwarded_tokens.resize(n);
+    return query;
+  };
+  x23::Defer restore{[saved = ViewConfig::max_forwarded_tokens_.load()] {
+    ViewConfig::max_forwarded_tokens_ = saved;
+  }};
+  ViewConfig::max_forwarded_tokens_ = kLimit;
+
+  TransactionViewQuery query;
+  const x23::Buf at_limit = x23::serialize(query_with_tokens(kLimit));
+  x23::deserialize(&query, x23::BufViewEnd(at_limit));
+  EXPECT_EQ(x23::serialize(query), at_limit);
+  EXPECT_THROW(x23::deserialize(&query, x23::BufViewEnd(x23::serialize(
+                                            query_with_tokens(kOverLimit)))),
+               x23::XdrBadInput);
+
+  ViewGatewayBatchQuery batch{.calls = {query_with_tokens(kOverLimit)},
+                              .min_height = {},
+                              .budget_millis = 1,
+                              .max_response_bytes = 1};
+  const x23::Buf batch_wire = x23::serialize(batch);
+  ViewGatewayBatchQuery decoded;
+  EXPECT_THROW(x23::deserialize(&decoded, x23::BufViewEnd(batch_wire)),
+               x23::XdrBadInput);
+
+  ViewConfig::max_forwarded_tokens_ = kOverLimit;
+  x23::deserialize(&decoded, x23::BufViewEnd(batch_wire));
+  EXPECT_EQ(x23::serialize(decoded), batch_wire);
 }
 
 class ViewGatewayRefreshTest : public ::testing::Test {
@@ -502,7 +542,7 @@ public:
     }
     auto query = make_read_query();
     query.parent_address = kParentAddr;
-    query.forwarded_tokens.push_back(
+    query.forwarded_tokens.emplace_back(
         x23::serialize(AuthToken{.mint_address = kParentAddr,
                                  .expiry_height = 1'000'000,
                                  .root_node = std::move(node)}));
