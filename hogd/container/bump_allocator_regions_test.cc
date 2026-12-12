@@ -18,17 +18,18 @@ TEST(BumpAllocatorRegions, ReleasedRegionsAreMappedAgainOnDemand)
   Arena arena;
 
   // Whole chunks, and enough of them to need a second region.
-  const size_t chunks = (Arena::kMmapLength / Arena::kPerThreadAllocLength) + 2;
-  const auto fill_and_check = [&arena, chunks] {
+  constexpr size_t kChunks =
+      (Arena::kMmapLength / Arena::kPerThreadAllocLength) + 2;
+  const auto fill_and_check = [&arena] {
     std::vector<std::byte *> firsts;
-    firsts.reserve(chunks);
-    for (size_t i = 0; i < chunks; ++i) {
+    firsts.reserve(kChunks);
+    for (size_t i = 0; i < kChunks; ++i) {
       auto *chunk = static_cast<std::byte *>(
           arena.alloc_bytes(Arena::kPerThreadAllocLength, 1));
       *chunk = static_cast<std::byte>(i);
       firsts.push_back(chunk);
     }
-    for (size_t i = 0; i < chunks; ++i) {
+    for (size_t i = 0; i < kChunks; ++i) {
       ASSERT_EQ(*firsts[i], static_cast<std::byte>(i));
     }
   };
