@@ -17,6 +17,7 @@
 #include "hogd/base/worker_pool.h"
 #include "hogd/base/xdr_util.h"
 #include "hogd/crypto/lthash16.h"
+#include "hogd/hog_db/contract_refcount.h"
 #include "hogd/hog_db/db_hash.h"
 #include "hogd/hog_db/hog_db_dao.h"
 #include "hogd/hog_db/hog_types.h"
@@ -190,7 +191,8 @@ BlockTX::unlock(ItemLock &lock, const ItemKey &key, ItemChange &change)
 }
 
 HogDbStatus<int128_t>
-BlockTX::commit_change(ItemLock &lock, const ItemKey &key, ItemChange change)
+BlockTX::commit_change(ItemLock &lock, const ItemKey &key, ItemChange change,
+                       std::vector<SHA256Hash> *refcount_bumps)
 {
   // TODO(geoff): In many cases we can evaluate here whether or not the item
   // change commit_change is a no-op.  In such cases, we can avoid acquiring the
@@ -204,6 +206,7 @@ BlockTX::commit_change(ItemLock &lock, const ItemKey &key, ItemChange change)
     return 0;
   }
   LockContext ctx(&db_, block_height_, key, &cost_model_);
+  ctx.refcount_bumps = refcount_bumps;
   auto r = lock.commit_change(std::move(change), ctx);
 
   // Reject the commit if a sibling invalidated this block. An exclusive RCQ
@@ -220,6 +223,38 @@ BlockTX::commit_change(ItemLock &lock, const ItemKey &key, ItemChange change)
     return HogDbError(HogDbCode::kStaleBlock);
   }
   return r;
+}
+
+HogDbStatus<void>
+BlockTX::bump_contract_refcount(const SHA256Hash &hash) noexcept
+try {
+  auto *refcount = contract_refcounts_.get(hash);
+  if (refcount == nullptr) {
+    // Racing first bumps read the same parent count, and one insert wins.
+    auto base = db_.read_contract_refcount(hash);
+    if (!base) {
+      // Only hog_db writes refcount rows. Fail-stop, as on any corrupt
+      // snapshot read (get_snapshot_cost_and_cache_data).
+      panic("corrupt contract refcount for code hash {}: {}", hash,
+            base.error());
+    }
+    refcount = contract_refcounts_.insert_or_get(hash, *base);
+  }
+  CHECK_PTR(refcount);
+  refcount->add(1);
+  return {};
+} catch (const std::exception &e) {
+  // Inserting the block's refcount for a hash can allocate. Report a failure
+  // the way ItemLock::commit_change does (#2266), and if logging throws too,
+  // noexcept terminates.
+  try {
+    error("BlockTX::bump_contract_refcount: allocation/internal failure: {}",
+          e.what());
+  } catch (...) {
+    error("BlockTX::bump_contract_refcount: allocation/internal failure "
+          "(detail unavailable under memory pressure)");
+  }
+  return HogDbError{HogDbCode::kInternal};
 }
 
 HogDbStatus<std::optional<x23::BufView>>
@@ -470,6 +505,16 @@ BlockTX::stage_locks(ChangeSet &changes, WorkerPool &pool)
           std::scoped_lock guard(err_lock);
           status = r;
         }
+      },
+      pool);
+
+  if (!status) {
+    return status;
+  }
+
+  contract_refcounts_.for_each_parallel_among_workers(
+      [&](std::pair<const SHA256Hash &, ContractRefcount &> v) {
+        v.second.stage(v.first, changes);
       },
       pool);
 

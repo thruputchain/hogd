@@ -222,12 +222,16 @@ InvokeTX::commit()
   // handle the case where the balance lock is not yet finalized.
   HogDbError commit_error{HogDbCode::kInternal};
   bool failed = false;
+  // The code hashes whose refcounts this transaction bumps: one per address
+  // whose deployment first commits in the block.
+  std::vector<SHA256Hash> refcount_bumps;
 
   for (auto &[key, vec] : changes_) {
     if (!vec.empty() && key.is_address_balance()) {
       auto cost_change =
           block_.get().commit_change(*vec.back().lock, key,
-                                     std::move(vec.back().change));
+                                     std::move(vec.back().change),
+                                     &refcount_bumps);
       if (!cost_change.has_value()) {
         commit_error = cost_change.error();
         failed = true;
@@ -245,7 +249,8 @@ InvokeTX::commit()
       if (!vec.empty() && !key.is_address_balance()) {
         auto cost_change =
             block_.get().commit_change(*vec.back().lock, key,
-                                       std::move(vec.back().change));
+                                       std::move(vec.back().change),
+                                       &refcount_bumps);
         if (!cost_change.has_value()) {
           commit_error = cost_change.error();
           failed = true;
@@ -266,6 +271,19 @@ InvokeTX::commit()
             break;
           }
         }
+      }
+    }
+  }
+
+  // Phase 3: bump the refcounts. Every refcount is held locally for now; a
+  // sharded hog_db would bump the ones it holds and return the rest to the
+  // commit RPC's caller.
+  if (!failed) {
+    for (const auto &hash : refcount_bumps) {
+      if (auto r = block_.get().bump_contract_refcount(hash); !r) {
+        commit_error = r.error();
+        failed = true;
+        break;
       }
     }
   }

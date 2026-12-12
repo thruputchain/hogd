@@ -190,6 +190,15 @@ make_replay_cache_context()
   return LockContext(test_dao(), 0, replay_key, &kTestCostModel);
 }
 
+// A deployment's first commit appends its code hash to [refcount_bumps].
+inline LockContext
+make_deploy_context(std::vector<SHA256Hash> &refcount_bumps)
+{
+  auto ctx = make_dummy_context();
+  ctx.refcount_bumps = &refcount_bumps;
+  return ctx;
+}
+
 } // namespace
 
 TEST(ItemLockTest, BasicUsage)
@@ -1775,11 +1784,15 @@ TEST(ItemLockTest, ExclusiveDeployContractIsPricedAndBlocksPeers)
   }
 
   // Committing installs a real NewDeploymentLock and finalizes permanently.
-  auto committed = lock.commit_change(exclusive, make_dummy_context());
+  std::vector<SHA256Hash> refcount_bumps;
+  auto committed =
+      lock.commit_change(exclusive, make_deploy_context(refcount_bumps));
   ASSERT_TRUE(committed.has_value());
   EXPECT_EQ(committed.value(), kDeployCost);
   EXPECT_TRUE(lock.is_finalized());
   ASSERT_TRUE(lock.get_inner<NewDeploymentLock>() != nullptr);
+  EXPECT_EQ(refcount_bumps,
+            std::vector{make_deployed_hash(0xD0, kContractSize).hash});
 
   // The permanent exclusive lock outlives the commit: nothing else in the
   // block may touch the key, not even an identical deploy.
@@ -1814,7 +1827,9 @@ TEST(ItemLockTest, ExclusiveDeployContractBlockedByExistingHolder)
   EXPECT_EQ(reason, DbConflictCode::ExclusiveLockDenied);
 
   // The refusal is a no-op: the original holder still commits normally.
-  auto committed = lock.commit_change(held, make_dummy_context());
+  std::vector<SHA256Hash> refcount_bumps;
+  auto committed =
+      lock.commit_change(held, make_deploy_context(refcount_bumps));
   ASSERT_TRUE(committed.has_value());
   EXPECT_TRUE(lock.is_finalized());
 }
@@ -1839,7 +1854,9 @@ TEST(ItemLockTest, ExclusiveDeployContractReportsRefundAgainstSnapshotCost)
   ASSERT_TRUE(acquired.has_value());
   EXPECT_EQ(acquired.value(), -5000);
 
-  auto committed = lock.commit_change(exclusive, make_dummy_context());
+  std::vector<SHA256Hash> refcount_bumps;
+  auto committed =
+      lock.commit_change(exclusive, make_deploy_context(refcount_bumps));
   ASSERT_TRUE(committed.has_value());
   EXPECT_EQ(committed.value(), -5000);
 }

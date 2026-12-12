@@ -12,6 +12,7 @@
 #include <latch>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <set>
 #include <span>
 #include <string>
@@ -46,6 +47,7 @@
 #include "hogd/hog_db/auth_change_subscription_manager.h"
 #include "hogd/hog_db/background_commit_worker.h"
 #include "hogd/hog_db/block_tx.h"
+#include "hogd/hog_db/contract_refcount.h"
 #include "hogd/hog_db/invoke_tx.h"
 #include "hogd/hog_db/item_change.h"
 #include "hogd/hog_db/item_lock.h"
@@ -59,6 +61,7 @@
 #include "hogd/base/io.h"
 #include "hogd/base/span.h"
 #include "hogd/base/status.h"
+#include "hogd/base/test_support/alloc_fault.h"
 #include "hogd/base/types.h"
 #include "hogd/container/synchronized_map.h"
 #include "hogd/crypto/crypto.h"
@@ -203,6 +206,13 @@ protected:
         DeployedContractHash{.hash = sha256(std::as_bytes(std::span("seed"))),
                              .contract_size = 10,
                              .contract_type = ContractType::kRv32}));
+  }
+
+  uint64_t contract_refcount(const SHA256Hash &hash)
+  {
+    auto count = db_.read_contract_refcount(hash);
+    EXPECT_TRUE(count);
+    return count ? *count : std::numeric_limits<uint64_t>::max();
   }
 };
 
@@ -5335,6 +5345,298 @@ TEST_F(HogDbTest, DbHashDeltaExclusiveDeploymentMatchesFullStateHash)
         addr, make_test_deployed_hash("hashed deploy", 15),
         std::to_underlying(StorageDeltaFlags::ExclusiveLock)));
   });
+}
+
+// A code hash's refcount row counts the addresses whose metadata row names it.
+// Each address's first deployment commit in a block has its transaction's
+// commit bump its hash's ContractRefcount, which the block stages with its
+// locks. The tests
+// below check the count and that the incremental db_hash still matches a full
+// recomputation.
+
+TEST_F(HogDbTest, ContractRefcountCountsEachDeployedAddress)
+{
+  auto shared = make_test_deployed_hash("refcount shared", 40);
+  auto single = make_test_deployed_hash("refcount single", 40);
+  std::array<Address, 4> addrs = {make_address(kAddress + 400),
+                                  make_address(kAddress + 401),
+                                  make_address(kAddress + 402),
+                                  make_address(kAddress + 403)};
+  for (auto const &addr : addrs) {
+    ASSERT_TRUE(db_.write_address_balance(addr, 10'000'000));
+  }
+
+  commit_block_expect_db_hash_matches_full(1, [&](InvokeTX &invoke_tx) {
+    for (size_t i = 0; i < 3; ++i) {
+      ASSERT_TRUE(invoke_tx.request_deploy_contract(
+          addrs[i], shared, std::to_underlying(StorageDeltaFlags::None)));
+    }
+    ASSERT_TRUE(invoke_tx.request_deploy_contract(
+        addrs[3], single, std::to_underlying(StorageDeltaFlags::None)));
+  });
+
+  EXPECT_EQ(contract_refcount(shared.hash), 3U);
+  EXPECT_EQ(contract_refcount(single.hash), 1U);
+}
+
+TEST_F(HogDbTest, ContractRefcountAccumulatesAcrossBlocks)
+{
+  auto first = make_test_deployed_hash("refcount first", 40);
+  auto second = make_test_deployed_hash("refcount second", 40);
+  Address a = make_address(kAddress + 404);
+  Address b = make_address(kAddress + 405);
+  Address c = make_address(kAddress + 406);
+  for (auto const &addr : {a, b, c}) {
+    ASSERT_TRUE(db_.write_address_balance(addr, 10'000'000));
+  }
+
+  commit_block_expect_db_hash_matches_full(1, [&](InvokeTX &invoke_tx) {
+    ASSERT_TRUE(invoke_tx.request_deploy_contract(
+        a, first, std::to_underlying(StorageDeltaFlags::None)));
+  });
+  EXPECT_EQ(contract_refcount(first.hash), 1U);
+
+  commit_block_expect_db_hash_matches_full(2, [&](InvokeTX &invoke_tx) {
+    ASSERT_TRUE(invoke_tx.request_deploy_contract(
+        b, first, std::to_underlying(StorageDeltaFlags::None)));
+    ASSERT_TRUE(invoke_tx.request_deploy_contract(
+        c, second, std::to_underlying(StorageDeltaFlags::None)));
+  });
+  EXPECT_EQ(contract_refcount(first.hash), 2U);
+  EXPECT_EQ(contract_refcount(second.hash), 1U);
+}
+
+TEST_F(HogDbTest, ContractRefcountCountsExclusiveDeployment)
+{
+  auto hash = make_test_deployed_hash("refcount exclusive", 40);
+  Address addr = make_address(kAddress + 407);
+  ASSERT_TRUE(db_.write_address_balance(addr, 10'000'000));
+
+  commit_block_expect_db_hash_matches_full(1, [&](InvokeTX &invoke_tx) {
+    ASSERT_TRUE(invoke_tx.request_deploy_contract(
+        addr, hash, std::to_underlying(StorageDeltaFlags::ExclusiveLock)));
+  });
+  EXPECT_EQ(contract_refcount(hash.hash), 1U);
+}
+
+// The deployment lock admits every transaction in a block that deploys the
+// same hash to the same address (see
+// NonExclusiveDeployAdmitsConcurrentIdenticalDeploy). That is one metadata
+// row, so it is one reference however many transactions wrote it.
+TEST_F(HogDbTest, ContractRefcountCountsSharedDeploymentOnce)
+{
+  auto hash = make_test_deployed_hash("refcount same address", 32);
+  Address addr = make_address(kAddress + 408);
+  ASSERT_TRUE(db_.write_address_balance(addr, 10'000'000));
+
+  StorageLongHash base_hash = db_.compute_full_db_hash();
+  PerThreadARC<BlockTX> block_tx(
+      db_, cost_model_, background_commit_worker_, 1,
+      BlockExecutionMode::kBlockExecutionModeProposal,
+      static_cast<uint32_t>(kMaxSavepointDepth));
+
+  ASSERT_TRUE(block_tx.try_acquire_reference());
+  InvokeTX itx_a(block_tx);
+  ASSERT_TRUE(itx_a.request_deploy_contract(
+      addr, hash, std::to_underlying(StorageDeltaFlags::None)));
+  ASSERT_TRUE(itx_a.sync_balance_locks());
+
+  ASSERT_TRUE(block_tx.try_acquire_reference());
+  InvokeTX itx_b(block_tx);
+  ASSERT_TRUE(itx_b.request_deploy_contract(
+      addr, hash, std::to_underlying(StorageDeltaFlags::None)));
+  ASSERT_TRUE(itx_b.sync_balance_locks());
+
+  ASSERT_TRUE(itx_a.commit());
+  ASSERT_TRUE(itx_b.commit());
+
+  auto incremental_hash = block_tx.get().close(base_hash);
+  ASSERT_TRUE(incremental_hash);
+  ASSERT_TRUE(block_tx.get().commit());
+
+  EXPECT_EQ(contract_refcount(hash.hash), 1U);
+  EXPECT_EQ(*incremental_hash, db_.compute_full_db_hash());
+}
+
+TEST_F(HogDbTest, ContractRefcountIgnoresAbortedDeployment)
+{
+  auto hash = make_test_deployed_hash("refcount aborted", 32);
+  Address aborted = make_address(kAddress + 409);
+  Address kept = make_address(kAddress + 410);
+  ASSERT_TRUE(db_.write_address_balance(aborted, 10'000'000));
+  ASSERT_TRUE(db_.write_address_balance(kept, 10'000'000));
+
+  StorageLongHash base_hash = db_.compute_full_db_hash();
+  PerThreadARC<BlockTX> block_tx(
+      db_, cost_model_, background_commit_worker_, 1,
+      BlockExecutionMode::kBlockExecutionModeProposal,
+      static_cast<uint32_t>(kMaxSavepointDepth));
+
+  ASSERT_TRUE(block_tx.try_acquire_reference());
+  InvokeTX itx_a(block_tx);
+  ASSERT_TRUE(itx_a.request_deploy_contract(
+      aborted, hash, std::to_underlying(StorageDeltaFlags::None)));
+  ASSERT_TRUE(itx_a.sync_balance_locks());
+  itx_a.abort();
+
+  ASSERT_TRUE(block_tx.try_acquire_reference());
+  InvokeTX itx_b(block_tx);
+  ASSERT_TRUE(itx_b.request_deploy_contract(
+      kept, hash, std::to_underlying(StorageDeltaFlags::None)));
+  ASSERT_TRUE(itx_b.sync_balance_locks());
+  ASSERT_TRUE(itx_b.commit());
+
+  auto incremental_hash = block_tx.get().close(base_hash);
+  ASSERT_TRUE(incremental_hash);
+  ASSERT_TRUE(block_tx.get().commit());
+
+  EXPECT_EQ(contract_refcount(hash.hash), 1U);
+  EXPECT_FALSE(db_.read_address_metadata(aborted));
+  EXPECT_EQ(*incremental_hash, db_.compute_full_db_hash());
+}
+
+// Bumping a refcount sets up its hash's lock, which can allocate: in production
+// the commit can run on a thread that has not yet touched the block's lock map.
+// InvokeTX::commit bumps after the transaction's other keys have committed, so
+// a failed allocation must come back as kInternal, which InvokeTX::commit turns
+// into a poisoned block, and never throw out of the commit with the transaction
+// half applied.
+TEST_F(HogDbTest, ContractRefcountSetupAllocationFailureIsInternal)
+{
+#if HOGD_SANITIZER_OWNS_OPERATOR_NEW
+  GTEST_SKIP() << "faulting an allocation means replacing the global operator "
+                  "new, which the sanitizer runtime already defines";
+#else
+  auto hash = make_test_deployed_hash("refcount allocation fault", 32);
+
+  int failed_bumps = 0;
+  for (int nth = 0;; ++nth) {
+    PerThreadARC<BlockTX> block_tx(
+        db_, cost_model_, background_commit_worker_, 1,
+        BlockExecutionMode::kBlockExecutionModeProposal,
+        static_cast<uint32_t>(kMaxSavepointDepth));
+
+    std::optional<HogDbStatus<void>> bumped;
+    bool threw = false;
+    std::thread([&] {
+      try {
+        test::ScopedAllocationFailure fail_nth_allocation(nth);
+        bumped = block_tx.get().bump_contract_refcount(hash.hash);
+      } catch (...) {
+        threw = true;
+      }
+    }).join();
+    ASSERT_FALSE(threw) << "allocation " << nth << " escaped the bump";
+    if (!bumped.has_value()) {
+      FAIL() << "allocation " << nth << ": the bump did not return";
+    }
+    const HogDbStatus<void> &result = *bumped;
+    if (result) {
+      // The bump made fewer than nth+1 allocations: every one has now been
+      // faulted once.
+      break;
+    }
+    EXPECT_EQ(result.error().code(), HogDbCode::kInternal)
+        << "allocation " << nth;
+    ++failed_bumps;
+  }
+  EXPECT_GE(failed_bumps, 1);
+#endif
+}
+
+// Transactions on many threads deploy one hash to distinct addresses, so the
+// first commits race to set up the hash's lock and add to it.
+TEST_F(HogDbTest, ContractRefcountCountsConcurrentDeployments)
+{
+  constexpr size_t kDeployers = 32;
+  auto hash = make_test_deployed_hash("refcount concurrent", 32);
+  ASSERT_TRUE(db_.write_contract_refcount(hash.hash, 5));
+  std::vector<Address> addrs;
+  for (size_t i = 0; i < kDeployers; ++i) {
+    addrs.push_back(make_address(kAddress + 500 + i));
+    ASSERT_TRUE(db_.write_address_balance(addrs.back(), 10'000'000));
+  }
+
+  StorageLongHash base_hash = db_.compute_full_db_hash();
+  PerThreadARC<BlockTX> block_tx(
+      db_, cost_model_, background_commit_worker_, 1,
+      BlockExecutionMode::kBlockExecutionModeProposal,
+      static_cast<uint32_t>(kMaxSavepointDepth));
+
+  std::latch start{1};
+  std::atomic<size_t> failures{0};
+  std::vector<std::thread> threads;
+  threads.reserve(kDeployers);
+  for (auto const &addr : addrs) {
+    threads.emplace_back([&, addr] {
+      start.wait();
+      if (!block_tx.try_acquire_reference()) {
+        ++failures;
+        return;
+      }
+      InvokeTX itx(block_tx);
+      if (!itx.request_deploy_contract(
+              addr, hash, std::to_underlying(StorageDeltaFlags::None)) ||
+          !itx.sync_balance_locks() || !itx.commit()) {
+        ++failures;
+      }
+    });
+  }
+  start.count_down();
+  for (auto &thread : threads) {
+    thread.join();
+  }
+  ASSERT_EQ(failures.load(), 0U);
+
+  auto incremental_hash = block_tx.get().close(base_hash);
+  ASSERT_TRUE(incremental_hash);
+  ASSERT_TRUE(block_tx.get().commit());
+
+  EXPECT_EQ(contract_refcount(hash.hash), 5 + kDeployers);
+  EXPECT_EQ(*incremental_hash, db_.compute_full_db_hash());
+}
+
+// A ContractRefcount stages the parent count plus every delta added to it,
+// from any thread, and a sum that leaves the count unchanged stages nothing.
+TEST_F(HogDbTest, ContractRefcountSumsConcurrentDeltas)
+{
+  SHA256Hash to_zero{};
+  to_zero[0] = 0xE0;
+  SHA256Hash to_more{};
+  to_more[0] = 0xE1;
+  SHA256Hash cancelled{};
+  cancelled[0] = 0xE2;
+  ASSERT_TRUE(db_.write_contract_refcount(to_zero, 2));
+  ASSERT_TRUE(db_.write_contract_refcount(cancelled, 7));
+
+  ContractRefcount zero_count(2);
+  ContractRefcount more_count(0);
+  ContractRefcount cancelled_count(7);
+  constexpr size_t kAdds = 64;
+  std::vector<int> work(kAdds);
+  WorkerPool::get_default_pool().for_each_parallel(
+      work,
+      [&more_count, &cancelled_count](int & /*unused*/) {
+        more_count.add(1);
+        cancelled_count.add(1);
+        cancelled_count.add(-1);
+      },
+      1);
+  zero_count.add(-2);
+
+  auto changes = db_.create_changeset();
+  for (auto [hash, count] :
+       {std::pair{to_zero, &zero_count}, std::pair{to_more, &more_count},
+        std::pair{cancelled, &cancelled_count}}) {
+    count->stage(hash, changes);
+  }
+  ASSERT_TRUE(db_.apply(changes));
+
+  EXPECT_EQ(contract_refcount(to_zero), 0U);
+  auto zero_key = make_contract_refcount_key(to_zero);
+  EXPECT_FALSE(db_.get_ramdb().get(std::as_bytes(std::span(zero_key))));
+  EXPECT_EQ(contract_refcount(to_more), kAdds);
+  EXPECT_EQ(contract_refcount(cancelled), 7U);
 }
 
 TEST_F(HogDbTest, InvalidateSiblingBlockTX)

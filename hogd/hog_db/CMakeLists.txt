@@ -6,6 +6,7 @@ add_library(hog_db_objects OBJECT
   block_tx.cc
   change_set.cc
   block_id_manager.cc
+  contract_refcount.cc
   item_lock/auth_lock.cc
   item_lock/balance_lock.cc
   item_lock/bytestring_lock.cc
