@@ -418,8 +418,7 @@ TEST_F(Rv32SyscallEntryBridgeTest, ChangePublicKeyRegistrationChargesMlDsa65)
             kSyscallBaseCost);
 }
 
-// A frame that cannot pay for the ML-DSA-65 key runs out of gas before the
-// body builds or registers it. One more unit of gas is enough.
+// A frame that cannot pay for the ML-DSA-65 key copy runs out of gas.
 TEST_F(Rv32SyscallEntryBridgeTest, ChangePublicKeyRegistrationMlDsa65LowGas)
 {
   const std::vector<std::byte> key(sizeof(MlDsa65PublicKey));

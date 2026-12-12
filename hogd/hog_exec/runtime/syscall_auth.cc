@@ -46,17 +46,6 @@ syscall_ChangePublicKeyRegistration_inner(
     std::span<const std::byte> input_key_bytes,
     const uint32_t *optional_input_key_weight)
 {
-  // An ML-DSA-65 key is priced to build, so a frame that cannot pay runs out
-  // of gas before the key is allocated or copied.
-  if (optional_input_key_scheme != nullptr &&
-      optional_input_key_weight != nullptr &&
-      *optional_input_key_scheme ==
-          std::to_underlying(CryptographicScheme::MlDsa65) &&
-      input_key_bytes.size() == sizeof(MlDsa65PublicKey) &&
-      remaining_gas.get() <= kChangePublicKeyRegistrationMlDsa65Cost) {
-    return {HostFnError{HostFnErrorCode::OutOfGas}, remaining_gas};
-  }
-
   // Set once the key is built, so every later path pays for building it.
   WrappedGasAmount gas{0};
   SyscallStatus<PublicKeyConfigOpt> new_key =
@@ -105,9 +94,12 @@ syscall_ChangePublicKeyRegistration_inner(
         return SyscallError{
             SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput};
       }
+      gas = WrappedGasAmount{kChangePublicKeyRegistrationMlDsa65Cost};
+      if (remaining_gas.get() <= gas.get()) {
+        return {nullptr}; // out of gas; reported below
+      }
       std::memcpy(mldsa65.data(), input_key_bytes.data(),
                   sizeof(MlDsa65PublicKey));
-      gas = WrappedGasAmount{kChangePublicKeyRegistrationMlDsa65Cost};
 
       return {x23::Ptr<PublicKeyConfig>{
           new PublicKeyConfig{.key = std::move(key),
@@ -122,6 +114,9 @@ syscall_ChangePublicKeyRegistration_inner(
     }
   }();
 
+  if (remaining_gas.get() <= gas.get()) {
+    return {HostFnError{HostFnErrorCode::OutOfGas}, remaining_gas};
+  }
   if (!new_key) {
     return SyscallInnerResult{new_key.error().code(), gas};
   }
