@@ -46,10 +46,19 @@ syscall_ChangePublicKeyRegistration_inner(
     std::span<const std::byte> input_key_bytes,
     const uint32_t *optional_input_key_weight)
 {
+  // An ML-DSA-65 key is priced to build, so a frame that cannot pay runs out
+  // of gas before the key is allocated or copied.
+  if (optional_input_key_scheme != nullptr &&
+      optional_input_key_weight != nullptr &&
+      *optional_input_key_scheme ==
+          std::to_underlying(CryptographicScheme::MlDsa65) &&
+      input_key_bytes.size() == sizeof(MlDsa65PublicKey) &&
+      remaining_gas.get() <= kChangePublicKeyRegistrationMlDsa65Cost) {
+    return {HostFnError{HostFnErrorCode::OutOfGas}, remaining_gas};
+  }
+
   // Set once the key is built, so every later path pays for building it.
   WrappedGasAmount gas{0};
-  // Set instead when the frame cannot pay for building it (#5122).
-  bool out_of_gas = false;
   SyscallStatus<PublicKeyConfigOpt> new_key =
       [&] -> SyscallStatus<PublicKeyConfigOpt> {
     // Either all of the args are empty (deleting the key) or they're all
@@ -90,19 +99,15 @@ syscall_ChangePublicKeyRegistration_inner(
     }
     case CryptographicScheme::MlDsa65:
     {
-      if (input_key_bytes.size() != sizeof(MlDsa65PublicKey)) {
+      key.scheme(CryptographicScheme::MlDsa65);
+      MlDsa65PublicKey &mldsa65 = *key.mldsa65();
+      if (input_key_bytes.size() != mldsa65.size()) {
         return SyscallError{
             SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput};
       }
-      gas = WrappedGasAmount{kChangePublicKeyRegistrationMlDsa65Cost};
-      if (remaining_gas.get() <= gas.get()) {
-        out_of_gas = true;
-        return {nullptr};
-      }
-      // Allocates the boxed key, so it comes after the gas check.
-      key.scheme(CryptographicScheme::MlDsa65);
-      std::memcpy(key.mldsa65()->data(), input_key_bytes.data(),
+      std::memcpy(mldsa65.data(), input_key_bytes.data(),
                   sizeof(MlDsa65PublicKey));
+      gas = WrappedGasAmount{kChangePublicKeyRegistrationMlDsa65Cost};
 
       return {x23::Ptr<PublicKeyConfig>{
           new PublicKeyConfig{.key = std::move(key),
@@ -117,9 +122,6 @@ syscall_ChangePublicKeyRegistration_inner(
     }
   }();
 
-  if (out_of_gas) {
-    return {HostFnError{HostFnErrorCode::OutOfGas}, remaining_gas};
-  }
   if (!new_key) {
     return SyscallInnerResult{new_key.error().code(), gas};
   }
