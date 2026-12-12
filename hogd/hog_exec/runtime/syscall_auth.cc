@@ -10,6 +10,7 @@
 
 #include "address_auth.hh"
 #include "auth_claim.hh"
+#include "ffi_enums.hh"
 #include "hogd/base/log.h"
 #include "hogd/base/network_config_params.h"
 #include "hogd/base/types.h"
