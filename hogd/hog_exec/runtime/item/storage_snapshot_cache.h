@@ -1,8 +1,6 @@
 #pragma once
 
-#include <atomic>
 #include <cstddef>
-#include <cstdint>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -11,7 +9,6 @@
 #include <utility>
 
 #include "contract.hh"
-#include "hogd/base/compiler.h"
 #include "hogd/base/network_config_params.h"
 #include "hogd/base/xdr_util.h" // IWYU pragma: keep
 #include "hogd/container/flat_key_set.h"
@@ -162,27 +159,6 @@ public:
     block_execution_context_ = block_execution;
   }
 
-  // What the cache has loaded: entries filled, not lookups, and the XDR size
-  // of what filled them.
-  struct Stats {
-    uint64_t snapshot_items = 0;
-    uint64_t snapshot_item_bytes = 0;
-    uint64_t contracts = 0;
-    uint64_t contract_bytes = 0;
-  };
-
-  // Exact only once no transaction is loading into the cache.
-  Stats stats() const
-  {
-    return Stats{
-        .snapshot_items = fills_.snapshot_items.load(std::memory_order_relaxed),
-        .snapshot_item_bytes =
-            fills_.snapshot_item_bytes.load(std::memory_order_relaxed),
-        .contracts = fills_.contracts.load(std::memory_order_relaxed),
-        .contract_bytes = fills_.contract_bytes.load(std::memory_order_relaxed),
-    };
-  }
-
   ~StorageSnapshotCache();
 
   void reset()
@@ -190,10 +166,6 @@ public:
     contract_cache_.unsafe_clear();
     deployment_cache_.unsafe_clear();
     snapshot_item_cache_.unsafe_clear();
-    fills_.snapshot_items.store(0, std::memory_order_relaxed);
-    fills_.snapshot_item_bytes.store(0, std::memory_order_relaxed);
-    fills_.contracts.store(0, std::memory_order_relaxed);
-    fills_.contract_bytes.store(0, std::memory_order_relaxed);
     block_id_ = UINT64_MAX;
     // Poison rather than leave the last block's context behind:
     // get_snapshot_cache() re-arms it, and anything that reads it before then
@@ -259,15 +231,6 @@ private:
       std::allocator<std::pair<const FrameItemKey, SnapshotStorageItem>>,
       std::shared_mutex>
       snapshot_item_cache_;
-
-  // Written by any thread on a cache fill, so on a cache line of their own.
-  struct alignas(kCacheLineSize) Fills {
-    std::atomic<uint64_t> snapshot_items = 0;
-    std::atomic<uint64_t> snapshot_item_bytes = 0;
-    std::atomic<uint64_t> contracts = 0;
-    std::atomic<uint64_t> contract_bytes = 0;
-  };
-  Fills fills_;
 
   BlockID block_id_;
 

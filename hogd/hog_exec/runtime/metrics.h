@@ -77,6 +77,21 @@ public:
     gas_consumed_metric.increment(gas);
   }
 
+  // A snapshot cache filled an entry for a storage key, with [item_bytes] of
+  // XDR (0 for a key the snapshot holds nothing under).
+  static void mark_snapshot_cache_item_load(uint64_t item_bytes)
+  {
+    snapshot_cache_item_load_count_metric.increment();
+    snapshot_cache_item_load_bytes_metric.increment(item_bytes);
+  }
+
+  // A snapshot cache loaded and prepared a contract of [contract_bytes] XDR.
+  static void mark_snapshot_cache_contract_load(uint64_t contract_bytes)
+  {
+    snapshot_cache_contract_load_count_metric.increment();
+    snapshot_cache_contract_load_bytes_metric.increment(contract_bytes);
+  }
+
   ~HogexecMetrics() { stop_background_worker(); }
 
 private:

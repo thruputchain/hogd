@@ -21,6 +21,7 @@
 #include "rpc_types.hh"
 #include "x23/async.h"
 #include "x23/corosync.h"
+#include "x23/mvar.h"
 
 namespace hogd {
 
@@ -103,11 +104,10 @@ private:
 
   std::unordered_map<BlockID, ActiveBlock> active_blocks_;
   constexpr static size_t kMaxCachedSnapshotCaches = 16;
-  // Guards free_snapshot_caches_. Its own lock rather than active_blocks_lock_
-  // so a cache can be returned without queueing behind block opens, and a
-  // std::mutex because it is never held across a suspension.
-  std::mutex free_snapshot_caches_lock_;
-  std::vector<std::unique_ptr<StorageSnapshotCache>> free_snapshot_caches_;
+  // Not under active_blocks_lock_, so a cache can be returned without
+  // queueing behind block opens.
+  x23::MVar<std::vector<std::unique_ptr<StorageSnapshotCache>>>
+      free_snapshot_caches_;
 
   struct ContextCache {
     std::mutex lock_;

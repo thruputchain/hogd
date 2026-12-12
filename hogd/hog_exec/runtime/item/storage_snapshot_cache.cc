@@ -2,7 +2,6 @@
 #include "hogd/hog_exec/runtime/item/deployed_contract.h"
 #include "hogd/hog_exec/runtime/rv32/program.h"
 
-#include <atomic>
 #include <cassert>
 #include <cstddef>
 #include <expected>
@@ -24,6 +23,7 @@
 #include "hogd/hog_exec/runtime/item/database_proxy.h"
 #include "hogd/hog_exec/runtime/item/frame_item_key.h"
 #include "hogd/hog_exec/runtime/item/snapshot_storage_item.h"
+#include "hogd/hog_exec/runtime/metrics.h"
 #include "hogd/hog_exec/runtime/prepared_contract.h"
 #include "hogd/hog_exec/runtime/rv32/rv32_contract.h"
 #include "rpc_types.hh"
@@ -108,9 +108,7 @@ StorageSnapshotCache::load_contract_entry(SHA256Hash hash)
   auto [obj, lock] = contract_cache_.insert(hash, std::move(entry));
   if (obj != nullptr) {
     if (obj->has_value()) {
-      fills_.contracts.fetch_add(1, std::memory_order_relaxed);
-      fills_.contract_bytes.fetch_add(contract_bytes,
-                                      std::memory_order_relaxed);
+      HogexecMetrics::mark_snapshot_cache_contract_load(contract_bytes);
     }
     co_return obj->has_value() ? &**obj : nullptr;
   }
@@ -294,8 +292,7 @@ StorageSnapshotCache::load_snapshot_item(FrameItemKey key)
                                                addrkey, block_id_, db_proxy_);
   if (out) {
     // insertion happened; return the result
-    fills_.snapshot_items.fetch_add(1, std::memory_order_relaxed);
-    fills_.snapshot_item_bytes.fetch_add(item_bytes, std::memory_order_relaxed);
+    HogexecMetrics::mark_snapshot_cache_item_load(item_bytes);
     co_return out;
   }
   CHECK(ul.owns_lock());

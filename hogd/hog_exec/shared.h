@@ -12,25 +12,16 @@ inline Metrics::Counter successful_validation_tx_count_metric;
 inline Metrics::Counter failed_validation_tx_count_metric;
 inline Metrics::Counter gas_consumed_metric;
 
-// One observation per block the executor collects, recorded as its snapshot
-// cache is reset. Each histogram's _sum is the running total across blocks.
-inline Metrics::Histogram snapshot_cache_block_items_metric;
-inline Metrics::Histogram snapshot_cache_block_item_bytes_metric;
-inline Metrics::Histogram snapshot_cache_block_contracts_metric;
-inline Metrics::Histogram snapshot_cache_block_contract_bytes_metric;
-inline Metrics::Histogram snapshot_cache_reset_seconds_metric;
+// What snapshot caches load. A key or contract counts once per cache that
+// loads it, however many transactions then read it.
+inline Metrics::Counter snapshot_cache_item_load_count_metric;
+inline Metrics::Counter snapshot_cache_item_load_bytes_metric;
+inline Metrics::Counter snapshot_cache_contract_load_count_metric;
+inline Metrics::Counter snapshot_cache_contract_load_bytes_metric;
 // Snapshot caches built because no recycled one was free when a block opened.
 inline Metrics::Counter snapshot_cache_created_count_metric;
-
-// Upper bounds for entries a block loads: powers of four, 1 to 16M.
-inline constexpr std::array<double, 13> kSnapshotCacheCountBounds = {
-    1,      4,      16,      64,        256,       1024,      4096,
-    16'384, 65'536, 262'144, 1'048'576, 4'194'304, 16'777'216};
-
-// Upper bounds for bytes a block loads: powers of four, 1 KiB to 64 GiB.
-inline constexpr std::array<double, 14> kSnapshotCacheByteBounds = {
-    0x1p10, 0x1p12, 0x1p14, 0x1p16, 0x1p18, 0x1p20, 0x1p22,
-    0x1p24, 0x1p26, 0x1p28, 0x1p30, 0x1p32, 0x1p34, 0x1p36};
+// One observation per block the executor collects.
+inline Metrics::Histogram snapshot_cache_reset_seconds_metric;
 
 // Upper bounds, in seconds, for resetting one block's cache: 10 us to 1 s.
 inline constexpr std::array<double, 16> kSnapshotCacheResetBounds = {
@@ -57,37 +48,33 @@ init_hog_exec_metrics()
       "Transactions that failed validation-path execution.");
   gas_consumed_metric =
       metrics.per_thread_counter(kComponent, "gas_consumed", "");
-  snapshot_cache_block_items_metric = metrics.histogram(
-      kComponent, "snapshot_cache_block_items",
-      "Storage keys one block loaded into its snapshot cache: each key counts "
-      "once however many transactions read it, and a key the snapshot holds "
-      "nothing under counts too.",
-      {kSnapshotCacheCountBounds.begin(), kSnapshotCacheCountBounds.end()});
-  snapshot_cache_block_item_bytes_metric = metrics.histogram(
-      kComponent, "snapshot_cache_block_item_bytes",
-      "XDR bytes of the storage items one block loaded into its snapshot "
-      "cache. Excludes the cache's own per-key overhead and the retrocausal "
-      "queue blocks and entries an item loads later.",
-      {kSnapshotCacheByteBounds.begin(), kSnapshotCacheByteBounds.end()});
-  snapshot_cache_block_contracts_metric = metrics.histogram(
-      kComponent, "snapshot_cache_block_contracts",
-      "Contracts one block loaded and prepared into its snapshot cache.",
-      {kSnapshotCacheCountBounds.begin(), kSnapshotCacheCountBounds.end()});
-  snapshot_cache_block_contract_bytes_metric = metrics.histogram(
-      kComponent, "snapshot_cache_block_contract_bytes",
-      "XDR bytes of the contracts one block loaded into its snapshot cache. "
-      "Excludes the prepared image built from each.",
-      {kSnapshotCacheByteBounds.begin(), kSnapshotCacheByteBounds.end()});
+  snapshot_cache_item_load_count_metric = metrics.per_thread_counter(
+      kComponent, "snapshot_cache_item_load_count",
+      "Storage keys loaded into a block's or view's snapshot cache. A key "
+      "counts once per cache however many transactions read it, and a key "
+      "the snapshot holds nothing under counts too.");
+  snapshot_cache_item_load_bytes_metric = metrics.per_thread_counter(
+      kComponent, "snapshot_cache_item_load_bytes",
+      "XDR bytes of the storage items loaded into snapshot caches. Excludes "
+      "the cache's own per-key overhead and the retrocausal queue blocks and "
+      "entries an item loads later.");
+  snapshot_cache_contract_load_count_metric = metrics.per_thread_counter(
+      kComponent, "snapshot_cache_contract_load_count",
+      "Contracts loaded and prepared into a snapshot cache.");
+  snapshot_cache_contract_load_bytes_metric = metrics.per_thread_counter(
+      kComponent, "snapshot_cache_contract_load_bytes",
+      "XDR bytes of the contracts loaded into snapshot caches. Excludes the "
+      "prepared image built from each.");
+  snapshot_cache_created_count_metric = metrics.per_thread_counter(
+      kComponent, "snapshot_cache_created_count",
+      "Snapshot caches built for a block because no recycled one was free. "
+      "Flat while collected blocks return their caches as fast as new blocks "
+      "open.");
   snapshot_cache_reset_seconds_metric = metrics.histogram(
       kComponent, "snapshot_cache_reset_seconds",
       "Seconds to free everything one block loaded into its snapshot cache "
       "and shelve the cache for reuse.",
       {kSnapshotCacheResetBounds.begin(), kSnapshotCacheResetBounds.end()});
-  snapshot_cache_created_count_metric = metrics.counter(
-      kComponent, "snapshot_cache_created_count",
-      "Snapshot caches built for a block because no recycled one was free. "
-      "Flat while collected blocks return their caches as fast as new blocks "
-      "open.");
   register_resident_bytes(kComponent);
   metrics.mark_done_with_init(kComponent);
 }

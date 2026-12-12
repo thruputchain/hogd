@@ -261,19 +261,10 @@ ExecutorStateManager::gc_executor_context(BlockID block_id)
   // The block is gone from active_blocks_ and nothing else holds its cache, so
   // freeing what it loaded holds up no other block.
   CHECK(snapshot_cache != nullptr);
-  const StorageSnapshotCache::Stats loaded = snapshot_cache->stats();
   const auto recycle_start = std::chrono::steady_clock::now();
   recycle_snapshot_cache(std::move(snapshot_cache));
   const std::chrono::duration<double> recycle_seconds =
       std::chrono::steady_clock::now() - recycle_start;
-  snapshot_cache_block_items_metric.record(
-      static_cast<double>(loaded.snapshot_items));
-  snapshot_cache_block_item_bytes_metric.record(
-      static_cast<double>(loaded.snapshot_item_bytes));
-  snapshot_cache_block_contracts_metric.record(
-      static_cast<double>(loaded.contracts));
-  snapshot_cache_block_contract_bytes_metric.record(
-      static_cast<double>(loaded.contract_bytes));
   snapshot_cache_reset_seconds_metric.record(recycle_seconds.count());
   co_return status;
 }
@@ -335,9 +326,9 @@ ExecutorStateManager::recycle_snapshot_cache(
   // NOLINTNEXTLINE(readability-ambiguous-smartptr-reset-call)
   snapshot_cache->reset();
 
-  std::scoped_lock guard(free_snapshot_caches_lock_);
-  if (free_snapshot_caches_.size() < kMaxCachedSnapshotCaches) {
-    free_snapshot_caches_.emplace_back(std::move(snapshot_cache));
+  if (auto pool = free_snapshot_caches_.take();
+      pool->size() < kMaxCachedSnapshotCaches) {
+    pool->emplace_back(std::move(snapshot_cache));
   }
 }
 
@@ -346,12 +337,9 @@ ExecutorStateManager::get_snapshot_cache(
     BlockID block_id, BlockExecutionContext const &block_execution)
 {
   std::unique_ptr<StorageSnapshotCache> out;
-  {
-    std::scoped_lock guard(free_snapshot_caches_lock_);
-    if (!free_snapshot_caches_.empty()) {
-      out = std::move(free_snapshot_caches_.back());
-      free_snapshot_caches_.pop_back();
-    }
+  if (auto pool = free_snapshot_caches_.take(); !pool->empty()) {
+    out = std::move(pool->back());
+    pool->pop_back();
   }
   if (out == nullptr) {
     snapshot_cache_created_count_metric.increment();

@@ -252,11 +252,6 @@ TEST_F(RpcOpenProposalBlockTest, FinishBlockRecordsAndRecyclesSnapshotCache)
   EXPECT_EQ(snapshot_cache_reset_seconds_metric.count(), blocks_before);
   ASSERT_EQ(client_.executorsched_finish_block(1001), ExecResult::ExecResultOK);
   EXPECT_EQ(snapshot_cache_reset_seconds_metric.count(), blocks_before + 1);
-  EXPECT_EQ(snapshot_cache_block_items_metric.count(), blocks_before + 1);
-  EXPECT_EQ(snapshot_cache_block_item_bytes_metric.count(), blocks_before + 1);
-  EXPECT_EQ(snapshot_cache_block_contracts_metric.count(), blocks_before + 1);
-  EXPECT_EQ(snapshot_cache_block_contract_bytes_metric.count(),
-            blocks_before + 1);
 
   // The db tip is at height 0, so an open at height 5 fails its tip check.
   ASSERT_EQ(client_.executorsched_open_proposal_block(
