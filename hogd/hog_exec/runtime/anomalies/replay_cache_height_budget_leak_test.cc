@@ -41,11 +41,6 @@ namespace hogd {
 class ReplayCacheHeightBudgetLeakTest : public ::testing::Test,
                                         public NativeContractTestFramework {
 public:
-  auto make_new_per_tx_db_proxy()
-  {
-    return NativeContractTestFramework::make_new_per_tx_db_proxy(UINT64_MAX);
-  }
-
   static auto make_nonce_delta(Uniquifier nonce)
   {
     StorageDelta delta(StorageDeltaType::kDeltaTypeConsumeUniquifier);

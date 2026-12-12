@@ -144,15 +144,12 @@ NNIntItem::validate() const
     return SyscallError{SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput};
   }
 
-  if (base_value >= 0) {
-    // base_value_ + add_value_ cannot overflow here,
-    // because base_value_ and add_value_ have opposite signs
-    if (base_value + add_value < 0) {
-      // This would be always rejected by the delta handling logic
-      // in the storage server.
-      return SyscallError{
-          SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput};
-    }
+  // base_value_ + add_value_ cannot overflow here,
+  // because base_value_ and add_value_ have opposite signs
+  if (base_value + add_value < 0) {
+    // This would be always rejected by the delta handling logic
+    // in the storage server.
+    return SyscallError{SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput};
   }
 
   return {};
@@ -161,8 +158,8 @@ NNIntItem::validate() const
 // RetrocausalQueueItem implementation
 
 RetrocausalQueueItem
-RetrocausalQueueItem::make_fully_consumed_item(
-    const SnapshotStorageItem &base_item, x23::Vec<QueueEntry> consumed_entries)
+RetrocausalQueueItem::make_replacement_item(
+    UnmodifiedItem base, x23::Vec<QueueEntry> consumed_entries)
 {
   // locally_consumed_index_ is a uint16; the per-block consumed count is
   // bounded by kRetrocausalQueueBlockEntriesMaxLen (see the static_assert in
@@ -173,25 +170,17 @@ RetrocausalQueueItem::make_fully_consumed_item(
   auto retrocausally_consumed_count =
       static_cast<uint16_t>(consumed_entries.size());
 
-  RetrocausalQueueItem item(base_item);
+  RetrocausalQueueItem item(std::move(base));
+  item.queue_delta_.replace = true;
   item.locally_consumed_index_ = retrocausally_consumed_count;
 
-  bool need_consume_delta =
-      retrocausally_consumed_count > 0 ||
-      (base_item.type() == ItemViewType::kRetrocausalQueue &&
-       base_item.retrocausal_queue_metadata().live_entries > 0);
-
-  if (need_consume_delta) {
-    RetrocausalQueuePastBlockConsumeDelta past_consume = {
-        .max_fully_consumed_block_number = 0,
-        .partial_consumed_number = 0,
-    };
-    if (base_item.type() == ItemViewType::kRetrocausalQueue) {
-      auto const &meta = base_item.retrocausal_queue_metadata();
-      past_consume.max_fully_consumed_block_number = meta.max_live_block_num;
-    }
+  // The committed queue's past-block entries are consumed by HogDb, which
+  // resolves replace against the committed metadata (and so decides whether
+  // this transaction is the block's consumer); only the concurrent entries
+  // consumed before the key was replaced are carried here.
+  if (retrocausally_consumed_count > 0) {
     item.queue_delta_.consume.emplace(RetrocausalQueueConsumeDelta{
-        .past_block_consume = past_consume,
+        .past_block_consume = {},
         .current_block_consumed = std::move(consumed_entries),
     });
   }
@@ -202,14 +191,16 @@ RetrocausalQueueItem::make_fully_consumed_item(
 void
 RetrocausalQueueItem::construct_consume_delta()
 {
-  assert(base_item_);
   RetrocausalQueuePastBlockConsumeDelta past_consume = {
       .max_fully_consumed_block_number = 0,
       .partial_consumed_number = 0,
   };
 
-  if (base_item_->type() == ItemViewType::kRetrocausalQueue) {
-    past_consume = base_item_->retrocausal_queue_metadata().consume_state;
+  // A replaced queue leaves the past-block position to HogDb.
+  assert(base_.is_loaded() || queue_delta_.replace);
+  if (!queue_delta_.replace &&
+      base_.base_item().type() == ItemViewType::kRetrocausalQueue) {
+    past_consume = base_.base_item().retrocausal_queue_metadata().consume_state;
   }
 
   queue_delta_.consume.emplace(RetrocausalQueueConsumeDelta{
@@ -242,7 +233,7 @@ x23::Async<SystemStatus<const QueueEntry *>>
 RetrocausalQueueItem::get_next_item(ExecutionModeData &execution_mode_data,
                                     bool advance_cursor)
 {
-  assert(base_item_);
+  assert(base_.is_loaded() || queue_delta_.replace);
   // Step 1: try consume from past blocks
   // the index where we start searching from
   uint64_t block_index = 0;
@@ -257,8 +248,9 @@ RetrocausalQueueItem::get_next_item(ExecutionModeData &execution_mode_data,
   else {
     // If we don't have a consume delta yet, then we're starting from
     // wherever things left off according to the snapshot.
-    if (base_item_->type() == ItemViewType::kRetrocausalQueue) {
-      auto const &meta = base_item_->retrocausal_queue_metadata();
+    if (!queue_delta_.replace &&
+        base_.base_item().type() == ItemViewType::kRetrocausalQueue) {
+      auto const &meta = base_.base_item().retrocausal_queue_metadata();
       block_index = meta.consume_state.max_fully_consumed_block_number + 1;
       partial_consume_quantity = meta.consume_state.partial_consumed_number;
     }
@@ -371,11 +363,36 @@ RetrocausalQueueItem::get_delta(
       StorageDelta(StorageDeltaType::kDeltaTypeRetrocausalQueue);
 
   // load the retrocausally consumed entries
+  auto &consume = delta.retrocausal_queue().consume;
   if (queue_delta_.consume) {
     // TODO(geoff): In proposal mode, we could reduce some copying in the
     // ItemView by loading this list of consumed entries from the snapshot base
     // item.
-    delta.retrocausal_queue().consume = queue_delta_.consume;
+    RetrocausalQueueConsumeDelta consume_delta = *queue_delta_.consume;
+
+    // In debug builds, we shuffle the order of entries in the concurrent
+    // consumes, as these are not supposed to affect the result of the db
+    // operation.
+    if constexpr (is_debug_build()) {
+      std::shuffle(consume_delta.current_block_consumed.begin(),
+                   consume_delta.current_block_consumed.end(),
+                   std::mt19937{std::random_device{}()});
+    }
+
+    if (queue_delta_.replace) {
+      // HogDb places the consume of the replaced queue, so only the
+      // current-block entries go on the wire.
+      consume.status(RetrocausalQueueConsume::kRcqReplaceConsume)
+          .current_block_consumed() =
+          std::move(consume_delta.current_block_consumed);
+    }
+    else {
+      consume.status(RetrocausalQueueConsume::kRcqConsume).delta() =
+          std::move(consume_delta);
+    }
+  }
+  else if (queue_delta_.replace) {
+    consume.status(RetrocausalQueueConsume::kRcqReplace);
   }
   CHECK_LE(self_consumed_index_, queue_delta_.insert.added_entries.size());
   delta.retrocausal_queue().insert.added_entries.append(
@@ -387,19 +404,8 @@ RetrocausalQueueItem::get_delta(
         observed_entries.begin(), observed_entries.end()};
   }
 
-  // In debug builds, we shuffle the order of entries in the concurrent
-  // consumes, as these are not supposed to affect the result of the db
-  // operation.
-  if constexpr (is_debug_build()) {
-    if (delta.retrocausal_queue().consume) {
-      std::shuffle(
-          delta.retrocausal_queue().consume->current_block_consumed.begin(),
-          delta.retrocausal_queue().consume->current_block_consumed.end(),
-          std::mt19937{std::random_device{}()});
-    }
-    // We don't shuffle the order of this-block inserts -- some of the tests
-    // have logic conditioned on the order of concurrent inserts.
-  }
+  // We don't shuffle the order of this-block inserts -- some of the tests
+  // have logic conditioned on the order of concurrent inserts.
   return delta;
 }
 
@@ -417,9 +423,13 @@ RetrocausalQueueItem::insert_entry(QueueEntry const &entry)
 x23::MaybeAsync<SystemStatus<const RetrocausalQueueBlock *>>
 RetrocausalQueueItem::get_next_block(uint64_t search_start_index) const
 {
-  assert(base_item_);
-  if (base_item_->type() == ItemViewType::kRetrocausalQueue) {
-    return base_item_->get_next_rcq_block(search_start_index);
+  // A replaced queue has no past blocks: HogDb consumes the committed ones.
+  if (queue_delta_.replace) {
+    return SystemStatus<const RetrocausalQueueBlock *>{nullptr};
+  }
+  auto const &base_item = base_.base_item();
+  if (base_item.type() == ItemViewType::kRetrocausalQueue) {
+    return base_item.get_next_rcq_block(search_start_index);
   }
   return SystemStatus<const RetrocausalQueueBlock *>{nullptr};
 }
@@ -434,8 +444,9 @@ x23::MaybeAsync<SystemStatus<const QueueEntry *>>
 RetrocausalQueueItem::get_next_concurrent_entry(
     uint32_t index, ExecutionModeData &execution_mode_data) const
 {
-  assert(base_item_);
-  auto const &addrkey = base_item_->addrkey();
+  // A replacement may be built without its snapshot; the syscall handler
+  // loads it before any read can get here.
+  auto const &addrkey = base_.base_item().addrkey();
 
   if (auto *proposal_data =
           std::get_if<ProposalModeData>(&execution_mode_data)) {
@@ -502,8 +513,9 @@ x23::Async<SystemStatus<const QueueEntry *>>
 RetrocausalQueueItem::get_next_concurrent_entry_proposing(
     uint32_t index, ProposalModeData &proposal_data) const
 {
-  auto const &addrkey = base_item_->addrkey();
-  auto out = co_await base_item_->get_concurrent_rcq_entry(index);
+  auto const &base_item = base_.base_item();
+  auto const &addrkey = base_item.addrkey();
+  auto out = co_await base_item.get_concurrent_rcq_entry(index);
   if (!out.has_value()) {
     co_return out.error();
   }
@@ -585,16 +597,6 @@ AddressAuthDataItem::operator=(AddressAuthDataItem const &other)
   return *this;
 }
 
-std::optional<ItemViewType>
-UnmodifiedItem::get_item_type() const
-{
-  assert(base_item_.has_value());
-  assert(base_item_.value());
-  return base_item_ // NOLINT(bugprone-unchecked-optional-access)
-      .value()
-      ->type();
-}
-
 x23::MaybeAsync<SystemStatus<void>>
 UnmodifiedItem::load(StorageSnapshotCache &snapshot_cache,
                      FrameItemKey const &key) const
@@ -622,6 +624,7 @@ UnmodifiedItem::store_loaded(
   if (!r.has_value()) {
     return r.error();
   }
+  CHECK_PTR(r.value());
   base_item_ = r.value();
   return {};
 }

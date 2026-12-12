@@ -99,7 +99,7 @@ public:
   // Apply [amount] to [address]'s native token balance, charging this context
   // a flat write cost up front; see native_token_balance above. A write only
   // changes the frame's item view, so this never waits.
-  [[nodiscard]] SystemStatus<SyscallStatus<void>>
+  [[nodiscard]] SyscallStatus<void>
   modify_native_token_balance(ContractAddress const &address, int128_t amount);
 
   GasAmount gas_remaining() const { return gas_remaining_; }

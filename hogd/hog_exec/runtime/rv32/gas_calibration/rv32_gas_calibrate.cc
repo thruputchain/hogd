@@ -212,10 +212,10 @@ run_sweep(const KernelSpec &base, const Options &options, double filler_ns,
   if (result.is_pair) {
     const auto [first, second] = pair_components(base.pair);
     result.pair_ops = {op_name(first), op_name(second)};
-    result.scheduled_gas = scheduled_gas_for(first) + scheduled_gas_for(second);
+    result.scheduled_gas = gas_cost_for_op(first) + gas_cost_for_op(second);
   }
   else {
-    result.scheduled_gas = scheduled_gas_for(base.target);
+    result.scheduled_gas = gas_cost_for_op(base.target);
   }
 
   const std::vector<uint32_t> counts =
@@ -666,8 +666,8 @@ run_syscall_sweep(SyscallShape shape, const Options &options, double filler_ns)
   result.guest_slots_per_call = syscall_shape_slots(shape);
   result.output_bytes = syscall_shape_output_bytes(shape);
   result.scheduled_gas_per_call =
-      scheduled_gas_for(Op::kEcall) +
-      ((result.guest_slots_per_call - 1) * scheduled_gas_for(Op::kAddi));
+      gas_cost_for_op(Op::kEcall) +
+      ((result.guest_slots_per_call - 1) * gas_cost_for_op(Op::kAddi));
 
   const std::vector<uint32_t> counts =
       syscall_sweep_counts(options.body_slots, options.quick, shape);
@@ -1018,7 +1018,7 @@ run_jump_sweep(JumpSpec spec, const Options &options)
   result.context = jump_context_name(spec);
   result.working_set = "none";
   result.magnitude = "default";
-  result.scheduled_gas = scheduled_gas_for(spec.target);
+  result.scheduled_gas = gas_cost_for_op(spec.target);
   result.saturated_note =
       spec.context == OperandContext::kTargetChase
           ? "sequence validation: 2 LW + JALR + JAL per dispatch, including "

@@ -1,6 +1,5 @@
 #include <gtest/gtest.h>
 
-#include <cstdint>
 #include <print>
 #include <string>
 #include <string_view>
@@ -53,11 +52,6 @@ public:
 
     EXPECT_EQ(bal_int, bal_ref_int);
     EXPECT_EQ(bal_int, expected_balance);
-  }
-
-  auto make_new_per_tx_db_proxy()
-  {
-    return NativeContractTestFramework::make_new_per_tx_db_proxy(UINT64_MAX);
   }
 
   const StorageCostModel *cost_model_;

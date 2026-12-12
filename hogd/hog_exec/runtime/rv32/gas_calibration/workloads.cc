@@ -286,7 +286,7 @@ build_workload(const Workload &workload, uint32_t trip_count)
     return std::nullopt;
   }
   built.scheduled_gas_per_iteration =
-      *body_gas + scheduled_gas_for(Op::kAddi) + scheduled_gas_for(Op::kBne);
+      *body_gas + gas_cost_for_op(Op::kAddi) + gas_cost_for_op(Op::kBne);
   // The prologue and terminal execute once; the body and loop control run
   // trip_count times. Check this against actual consumption on every sample.
   const auto one_pass_gas = scheduled_gas_for_code(built.code);

@@ -92,8 +92,9 @@ concept is_contract_trait = requires {
   {
     T::kEntrypoints
   } -> std::convertible_to<std::array<MethodID, T::kExportNames.size()>>;
-} && requires {
-  std::tuple_size_v<typename T::export_types> == T::kExportNames.size();
+  // One export type per export name.
+  requires (std::tuple_size_v<typename T::export_types> ==
+            T::kExportNames.size());
 };
 
 template<is_contract_trait ContractTrait> class ContractTraitMeta {

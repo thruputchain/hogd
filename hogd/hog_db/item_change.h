@@ -484,7 +484,10 @@ public:
   RetrocausalQueueIt(RetrocausalQueueDelta delta)
     : delta_(std::move(delta)), max_insert_count_(static_cast<uint16_t>(
                                     delta_.insert.added_entries.size())),
-      holds_consumer_slot_(delta_.consume != nullptr)
+      holds_consumer_slot_(delta_.consume.status() ==
+                               RetrocausalQueueConsume::kRcqConsume ||
+                           delta_.consume.status() ==
+                               RetrocausalQueueConsume::kRcqReplaceConsume)
   {}
 
   HogDbStatus<bool> narrow(const RetrocausalQueueIt &earlier);
@@ -492,6 +495,37 @@ public:
   RetrocausalQueueDelta const &delta() const { return delta_; }
 
   uint16_t max_insert_count() const { return max_insert_count_; }
+
+  // Whether the transaction deleted or overwrote the key first, leaving
+  // HogDb to consume the committed queue.
+  bool is_replace() const
+  {
+    auto status = delta_.consume.status();
+    return status == RetrocausalQueueConsume::kRcqReplace ||
+           status == RetrocausalQueueConsume::kRcqReplaceConsume;
+  }
+
+  // The kRcqConsume arm, or null.
+  RetrocausalQueueConsumeDelta const *consume() const
+  {
+    if (delta_.consume.status() != RetrocausalQueueConsume::kRcqConsume) {
+      return nullptr;
+    }
+    return &*delta_.consume.delta();
+  }
+
+  // The current-block entries an explicit consume carries; empty if none.
+  std::span<QueueEntry const> current_block_consumed() const
+  {
+    switch (delta_.consume.status()) {
+    case RetrocausalQueueConsume::kRcqConsume:
+      return delta_.consume.delta()->current_block_consumed;
+    case RetrocausalQueueConsume::kRcqReplaceConsume:
+      return delta_.consume.current_block_consumed();
+    default:
+      return {};
+    }
+  }
 
   // True once this change or an earlier narrowed one consumed; the lock keeps
   // the single consumer slot while set, so a rollback never has to reclaim it.

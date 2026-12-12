@@ -1,6 +1,5 @@
 #include <gtest/gtest.h>
 
-#include <cstdint>
 #include <limits>
 #include <string_view>
 #include <utility>
@@ -19,11 +18,6 @@ public:
   static auto make_addrkey(ContractAddress contract_addr, std::string_view key)
   {
     return make_contract_data_addrkey(contract_addr, key);
-  }
-
-  auto make_new_per_tx_db_proxy()
-  {
-    return NativeContractTestFramework::make_new_per_tx_db_proxy(UINT64_MAX);
   }
 };
 
