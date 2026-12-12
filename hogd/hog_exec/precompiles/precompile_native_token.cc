@@ -348,11 +348,7 @@ mint_impl(NativeSyscallContext &ctx, ContractAddress receiver, amount_t amount)
     co_return erc20_error(itc_erc20::ERC20Error::TooLarge);
   }
 
-  auto credit = ctx.modify_native_token_balance(receiver, signed_amount);
-  if (!credit) {
-    co_return credit.error().to_invoke_error();
-  }
-  if (!credit.value().has_value()) {
+  if (!ctx.modify_native_token_balance(receiver, signed_amount)) {
     co_return InvokeError{InvokeErrorCode::Deterministic};
   }
 
@@ -916,18 +912,10 @@ native_token_unchecked_transfer(NativeSyscallContext &ctx,
   // Callers are privileged system code (currently the strict trait methods);
   // a negative amount is a precondition violation, not a recoverable input.
   CHECK(amount >= 0);
-  auto r1 = ctx.modify_native_token_balance(from, -amount);
-  if (!r1.has_value()) {
-    return r1.error().to_invoke_error();
-  }
-  if (!r1.value().has_value()) {
+  if (!ctx.modify_native_token_balance(from, -amount)) {
     return InvokeError{InvokeErrorCode::Deterministic};
   }
-  auto r2 = ctx.modify_native_token_balance(to, amount);
-  if (!r2.has_value()) {
-    return r2.error().to_invoke_error();
-  }
-  if (!r2.value().has_value()) {
+  if (!ctx.modify_native_token_balance(to, amount)) {
     return InvokeError{InvokeErrorCode::Deterministic};
   }
   return InvokeStatus<void>{};

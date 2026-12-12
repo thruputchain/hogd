@@ -26,9 +26,9 @@ namespace hogd {
 
 class ExecutorStateManager {
 public:
-  ExecutorStateManager(std::unique_ptr<DatabaseProxy> db_proxy,
-                       std::unique_ptr<EventServerProxy> event_server_proxy)
-    : db_proxy_(std::move(db_proxy)),
+  ExecutorStateManager(DatabaseIdentifier db_identifier,
+                       EventServerProxy event_server_proxy)
+    : db_proxy_(std::move(db_identifier)),
       event_server_proxy_(std::move(event_server_proxy))
   {}
 
@@ -126,8 +126,8 @@ private:
 
   PerThread<ContextCache> context_cache_;
 
-  std::unique_ptr<DatabaseProxy> db_proxy_;
-  std::unique_ptr<EventServerProxy> event_server_proxy_;
+  DatabaseProxy db_proxy_;
+  EventServerProxy event_server_proxy_;
 };
 
 inline x23::MaybeAsync<PerThreadARC<ExecutorContext> *>

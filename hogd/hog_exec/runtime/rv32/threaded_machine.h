@@ -234,8 +234,7 @@ class alignas(64) ThreadedMachine {
 public:
   ThreadedMachine(ThreadedMachinePreInstantiation const &pre_instantiation,
                   uint64_t gas)
-    : pre_instantiation_(&pre_instantiation),
-      exec_traced_(pre_instantiation.trace_)
+    : pre_instantiation_(&pre_instantiation)
   {
     const auto &image = pre_instantiation.initial_memory_image_;
     assert(image.size() <= kMemoryCeilingBytes);
@@ -366,7 +365,6 @@ public:
   std::optional<EcallArgs> pending_ecall_ =
       std::nullopt; // set while suspended at an ecall; cold
   bool halted_ = false;
-  const bool exec_traced_;
   uint32_t halt_code_ = 0;
   // Unsettled overdraft of the (single) speculative run: enter_run_deficit
   // records the shortfall here and runs the body on a zero balance; every run
@@ -389,8 +387,8 @@ static_assert(offsetof(ThreadedMachine, gas_remaining_) == 192,
               "gas_remaining_ must stay on its own cache line (offset 3 * 64); "
               "check the memory_ member width and field order above");
 #if HOGD_RV32_STACK_USAGE_ENABLED
-// The 256-byte layout has no 4-byte hole (its only padding is the two bytes
-// after exec_traced_), so the two counters land at offset 256 and alignas(64)
+// The 256-byte layout has no 4-byte hole (its only padding is the three bytes
+// after halted_), so the two counters land at offset 256 and alignas(64)
 // rounds the machine up to 320. The lines above them, the register file and
 // the gas balance, keep their offsets. Debug-only, so the extra line is not
 // paid by the node.
@@ -2290,7 +2288,7 @@ ThreadedMachine::start()
   // Misuse to start with an outstanding ecall: drive<false> would execute past
   // the ecall without applying the host result.
   assert(!pending_ecall_.has_value());
-  assert(!exec_traced_);
+  assert(!pre_instantiation_->trace_);
   obs_ = nullptr;
   return drive<false>();
 }
@@ -2327,7 +2325,7 @@ ThreadedMachine::run(Host &host, TraceObserver &obs)
   // host result). run(Host&) gets this via start(); the traced path asserts it
   // directly since it drives the chain itself.
   assert(!pending_ecall_.has_value());
-  assert(exec_traced_);
+  assert(pre_instantiation_->trace_);
   obs_ = &obs;
   obs.on_initial(capture(this));
   StepResult result = drive<true>();
