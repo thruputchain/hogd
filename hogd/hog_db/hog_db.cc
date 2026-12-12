@@ -161,8 +161,8 @@ hog_db_init(std::string_view path, size_t ram_bytes,
     Health::instance().set_current_block_height(-1)();
   }
 
-  // Run this on a fresh database too: the state hash skips native-token age
-  // rows, so this is what rejects any present without balances (#5114).
+  // The state hash does not cover native-token age rows, so this also rejects
+  // any in a fresh database, which has no balances.
   HogDbStatus<void> reconcile_status = reconcile_startup_native_token_ages(
       ctx.get_db(), ctx.get_tip().value.proposal_header.block_height);
   if (!reconcile_status.has_value()) {

@@ -1136,12 +1136,7 @@ HogDevnodeNode::init_db_backend(
   else {
     ctx_->initialize_cost_model(StorageCostModel::default_cost_model());
   }
-  // Native-token ages are scheduler-visible state derived from committed
-  // balances, and nothing republishes them for blocks that committed before
-  // this process started. hog-db's own main does this at startup; a composed
-  // devnode has to as well, or every account reads zero native tokens
-  // available and the scheduler discards every transaction it is handed. On a
-  // fresh database this rejects any age rows, which the state hash skips.
+  // As in hog-db's own main; on a fresh database this rejects stray age rows.
   HogDbStatus<void> reconciled = reconcile_startup_native_token_ages(
       ctx_->get_db(), ctx_->get_tip().value.proposal_header.block_height);
   if (!reconciled.has_value()) {

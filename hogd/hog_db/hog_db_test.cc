@@ -1592,9 +1592,6 @@ TEST_F(
   EXPECT_EQ(status.error(), HogDbCode::kNotFound);
 }
 
-// A fresh database has no balances, so the state hash, which skips age rows,
-// stays zero even with an orphan age row present; reconciling it must reject
-// the row rather than let the scheduler read it (#5114).
 TEST_F(HogDbTest, StartupNativeTokenAgeReconciliationRejectsAgeRowInFreshDb)
 {
   Address account = make_address(kAddress);
