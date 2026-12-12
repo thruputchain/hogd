@@ -58,10 +58,8 @@ TEST(ThreadCheckedMutexDeathTest, RelockBySameThread)
 // PerThread::lock_threads() is still alive at reset_and_return(). Nothing
 // contends for the CoroLock here, so the frame is destroyed on this thread
 // and unlock() sees the right owner; only the co_await check catches it.
-PerThread<Touched> cache;
-
 x23::Async<int>
-gc_like(x23::CoroLock &lock)
+gc_like(x23::CoroLock &lock, PerThread<Touched> &cache)
 {
   x23::CoroGuard g;
   co_await g(lock);
@@ -74,7 +72,7 @@ gc_like(x23::CoroLock &lock)
 }
 
 x23::Async<int>
-gc_fixed(x23::CoroLock &lock)
+gc_fixed(x23::CoroLock &lock, PerThread<Touched> &cache)
 {
   x23::CoroGuard g;
   co_await g(lock);
@@ -88,9 +86,11 @@ gc_fixed(x23::CoroLock &lock)
 
 TEST(ThreadCheckedMutexTest, LockReleasedBeforeHandoff)
 {
+  // Not a global: ~PerThread at exit could outlive TLStorage's statics.
+  PerThread<Touched> cache;
   ++cache->n;
   x23::CoroLock lock;
-  EXPECT_EQ(gc_fixed(lock)(), 1);
+  EXPECT_EQ(gc_fixed(lock, cache)(), 1);
 }
 
 TEST(ThreadCheckedMutexDeathTest, LockThreadsHeldAcrossResetAndReturn)
@@ -98,8 +98,9 @@ TEST(ThreadCheckedMutexDeathTest, LockThreadsHeldAcrossResetAndReturn)
   GTEST_FLAG_SET(death_test_style, "threadsafe");
   X23_EXPECT_DEATH(
       {
+        PerThread<Touched> cache;
         x23::CoroLock lock;
-        gc_like(lock)();
+        gc_like(lock, cache)();
       },
       "co_await while this thread holds 1 blocking lock");
 }
