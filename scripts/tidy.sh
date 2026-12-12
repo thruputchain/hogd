@@ -26,7 +26,7 @@ done
 BUILD_DIR=$(readlink -f "$BUILD_DIR")
 
 # Run clippy (serialized with clang-tidy to avoid OOM)
-cd ${ROOT_DIR}/hogd/rust/crypto && cargo clippy --no-deps -- -D warnings || exit 1
+cd ${ROOT_DIR}/hogd/rust/crypto && cargo clippy --locked --no-deps -- -D warnings || exit 1
 
 # Run clang-tidy.
 #

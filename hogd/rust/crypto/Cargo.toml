@@ -1,6 +1,7 @@
 [package]
 name = "crypto_lib"
 version = "0.1.0"
+publish = false
 edition = "2021"
 rust-version = "1.81"
 
@@ -8,7 +9,7 @@ rust-version = "1.81"
 ed25519-zebra = { workspace = true }
 rand = "0.10"
 # Shared curve arithmetic with ed25519-zebra; MSM uses Ristretto decoding.
-curve25519-dalek = { version = "=5.0.0", default-features = false, features = ["alloc"] }
+curve25519-dalek = { version = "=5.1.0", default-features = false, features = ["alloc"] }
 siphasher = { workspace = true }
 
 [lib]
@@ -17,4 +18,4 @@ crate-type = ["rlib"]
 # Optimization profiles are inherited from workspace
 
 [dev-dependencies]
-sha2 = "0.10"
+sha2 = "0.11"

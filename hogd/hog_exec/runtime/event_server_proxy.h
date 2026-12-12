@@ -55,6 +55,10 @@ public:
                                   TxFailureDiagnostic diag);
 
 private:
+  // Maps an event server RPC reply: a bad block id abandons, anything else
+  // that isn't kRPCNone is unrecoverable. Logs failures under [method].
+  static SystemStatus<void> rpc_status(char const *method, RPCError r);
+
   using client_t =
       EventExecutor1::client<x23::RpcMulticlient<x23::RpcLogger>::ClientRef>;
   client_t client_;

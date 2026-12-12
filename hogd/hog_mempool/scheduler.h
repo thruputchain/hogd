@@ -172,7 +172,7 @@ public:
   x23::Async<SchedulerTransactionOutcome>
   lookup_transaction_outcome(const TransactionHash &tx_hash);
 
-  x23::Async<void> record_transaction_outcome(
+  void record_transaction_outcome(
       const TransactionHash &tx_hash, SchedulerTransactionStatus status,
       BlockHeight height,
       SchedulerTransactionErrorSource error_source =
@@ -379,7 +379,9 @@ private:
       kMaxTransactionOutcomes / kTransactionOutcomeShards;
   static constexpr size_t kTransactionOutcomeChunkSize = 4096;
   struct TransactionOutcomeShard {
-    x23::CoroLock lock;
+    // Not a [CoroLock]: callers hold an account mutex, so this must not
+    // suspend. Never hold it across a [co_await].
+    std::mutex lock;
     std::list<TransactionOutcomeEntry> order;
     std::unordered_map<TransactionOutcomeKey,
                        std::list<TransactionOutcomeEntry>::iterator,
@@ -585,6 +587,11 @@ private:
 
   void native_token_age_writer_loop(const std::stop_token &stop,
                                     std::chrono::milliseconds interval);
+
+  // Reads hog_db's ages for those of [accounts] not yet cached. Takes
+  // [accounts] by value so that callers can return the coroutine directly.
+  x23::Async<ReadAverageNativeTokenAgesResult> read_uncached_native_token_ages(
+      std::unordered_set<ContractAddress, SipHash24Hasher> accounts);
 
   // Wakes every write interval to send changed ages to hog_db, off every
   // scheduling path. Declared last so that it stops before any member it uses

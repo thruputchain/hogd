@@ -1,0 +1,16 @@
+# Allowlist for `cargo cooldown-check`. Every entry names why it is needed and
+# when it can go.
+
+# Security fix for RUSTSEC-2026-0620 (curve25519-dalek AVX-512 backend scalar
+# multiplication, fixed in 5.1.0). The znver5 release build compiles that
+# backend in. (remove this after 2026 Dec 7)
+[[allow.exact]]
+crate = "curve25519-dalek"
+version = "5.1.0"
+
+# ed25519-zebra 5.0.0 requires curve25519-dalek < 5.1, so the fix above needs
+# 5.0.1. Its other changes are confined to the pkcs8/pem paths, which hogd does
+# not enable. (remove this after 2026 Dec 9)
+[[allow.exact]]
+crate = "ed25519-zebra"
+version = "5.0.1"

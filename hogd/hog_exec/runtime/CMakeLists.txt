@@ -35,6 +35,7 @@ add_library(runtime_objects OBJECT
   syscall_log.cc
   syscall_math.cc
   syscall_nnint.cc
+  syscall_outbound.cc
   syscall_rcq.cc
   syscall_stats.cc
   syscall_storage_flags.cc
@@ -59,6 +60,24 @@ add_library(runtime STATIC
   $<TARGET_OBJECTS:rv32_runtime_objects>
   $<TARGET_OBJECTS:item_objects>
 )
+
+# What a test that runs transactions against an in-process HogDb links: the
+# runtime and precompiles, the test framework, and the database it drives.
+add_library(hog_exec_runtime_test_deps INTERFACE)
+target_link_libraries(
+  hog_exec_runtime_test_deps
+  INTERFACE
+  precompiles
+  runtime
+  runtime_test_lib
+  runtime_test_util
+  hog_db
+  storage_cost
+  model_checker
+  contract_loader
+  genesis
+)
+
 add_library(runtime_test_lib
   native_contract_test_framework.cc
 )
@@ -105,10 +124,12 @@ add_library(runtime_test_objects OBJECT
   native_token_allowance_test.cc
   tx_failure_report_test.cc
   propose_validate_roundtrip_test.cc
+  propose_validate_agreement_test.cc
   rcq_delete_test.cc
   rcq_doctored_proposal_data_test.cc
   rcq_interleaving_tests.cc
   rcq_peek_test.cc
+  rcq_permanent_exclusive_read_test.cc
   rcq_read_test.cc
   rcq_test.cc
   read_only_test.cc
@@ -167,15 +188,7 @@ target_include_directories(
 
 target_link_libraries(
   runtime_test
-  precompiles
-  runtime
-  runtime_test_lib
-  runtime_test_util
-  hog_db
-  storage_cost
-  model_checker
-  contract_loader
-  genesis
+  hog_exec_runtime_test_deps
   GTest::gtest
 )
 hogd_discover_tests(runtime_test)
@@ -197,21 +210,13 @@ hogd_discover_tests(hog_exec_metrics_test)
 add_executable(
   rv32_syscall_entry_bridge_test
   rv32/rv32_syscall_entry_bridge_test.cc
-  rv32/rv32_syscall_entry_bridge_test_main.cc
 )
 
 target_link_libraries(
   rv32_syscall_entry_bridge_test
-  precompiles
+  hog_exec_test_main
   rv32_syscall_bridge
-  runtime
-  runtime_test_lib
-  runtime_test_util
-  hog_db
-  storage_cost
-  model_checker
-  contract_loader
-  genesis
+  hog_exec_runtime_test_deps
   GTest::gtest
 )
 hogd_discover_tests(rv32_syscall_entry_bridge_test
@@ -240,16 +245,8 @@ if(BUILD_BENCHMARKS)
   target_link_libraries(
     rv32_syscall_entry_bench
     mldsa_signer
-    precompiles
     rv32_syscall_bridge
-    runtime
-    runtime_test_lib
-    runtime_test_util
-    hog_db
-    storage_cost
-    model_checker
-    contract_loader
-    genesis
+    hog_exec_runtime_test_deps
     rv32_gas_calibration
     benchmark::benchmark
   )
@@ -284,7 +281,6 @@ add_executable(
   rv32_runtime_context_test
   rv32/runtime_context.cc
   rv32/rv32_runtime_context_test.cc
-  rv32/rv32_syscall_entry_bridge_test_main.cc
 )
 
 set(HOGD_RV32_GENERATED_SMOKE_ARTIFACT
@@ -331,16 +327,9 @@ target_compile_definitions(
 
 target_link_libraries(
   rv32_runtime_context_test
-  precompiles
+  hog_exec_test_main
   rv32_syscall_bridge
-  runtime
-  runtime_test_lib
-  runtime_test_util
-  hog_db
-  storage_cost
-  model_checker
-  contract_loader
-  genesis
+  hog_exec_runtime_test_deps
   GTest::gtest
 )
 hogd_discover_tests(rv32_runtime_context_test
@@ -350,21 +339,13 @@ add_executable(
   rv32_upstream_artifact_test
   rv32/runtime_context.cc
   rv32/rv32_upstream_artifact_test.cc
-  rv32/rv32_syscall_entry_bridge_test_main.cc
 )
 
 target_link_libraries(
   rv32_upstream_artifact_test
-  precompiles
+  hog_exec_test_main
   rv32_syscall_bridge
-  runtime
-  runtime_test_lib
-  runtime_test_util
-  hog_db
-  storage_cost
-  model_checker
-  contract_loader
-  genesis
+  hog_exec_runtime_test_deps
   GTest::gtest
 )
 hogd_discover_tests(
@@ -376,21 +357,13 @@ hogd_discover_tests(
 add_executable(
   rv32_contract_test
   rv32/rv32_contract_test.cc
-  rv32/rv32_syscall_entry_bridge_test_main.cc
 )
 
 target_link_libraries(
   rv32_contract_test
-  precompiles
+  hog_exec_test_main
   rv32_syscall_bridge
-  runtime
-  runtime_test_lib
-  runtime_test_util
-  hog_db
-  storage_cost
-  model_checker
-  contract_loader
-  genesis
+  hog_exec_runtime_test_deps
   GTest::gtest
 )
 hogd_discover_tests(rv32_contract_test TEST_PREFIX rv32.contract.)
@@ -406,21 +379,13 @@ add_dependencies(
 add_executable(
   rv32_pair_histogram_test
   rv32/rv32_pair_histogram_test.cc
-  rv32/rv32_syscall_entry_bridge_test_main.cc
 )
 
 target_link_libraries(
   rv32_pair_histogram_test
-  precompiles
+  hog_exec_test_main
   rv32_syscall_bridge
-  runtime
-  runtime_test_lib
-  runtime_test_util
-  hog_db
-  storage_cost
-  model_checker
-  contract_loader
-  genesis
+  hog_exec_runtime_test_deps
   GTest::gtest
 )
 hogd_discover_tests(rv32_pair_histogram_test TEST_PREFIX rv32.pairhist.)

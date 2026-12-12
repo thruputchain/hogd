@@ -24,6 +24,7 @@
 #include "hogd/base/perthread.h"
 #include "hogd/base/perthread_arc.h"
 #include "hogd/container/synchronized_map.h"
+#include "hogd/db_shard_routing/shard_routing.h"
 #include "hogd/hog_db/auth_change_subscription_manager.h"
 #include "hogd/hog_db/background_commit_worker.h"
 #include "hogd/hog_db/block_tx.h"
@@ -148,6 +149,10 @@ public:
   {
     cost_model_.emplace(cost_model);
   }
+
+  // The shard of the validator's database that this hogdb process holds.
+  // Every hogdb process is shard 0 of 1.
+  ShardIdentity const &get_shard_identity() const { return shard_identity_; }
 
   // Install the chain's execution parameters into the tip. Called at genesis
   // load, before the genesis commit; update_dbtip preserves the field, so the
@@ -324,6 +329,7 @@ private:
   // the storage cost model for computing storage costs at the current block
   // height.
   std::optional<StorageCostModel> cost_model_;
+  const ShardIdentity shard_identity_{kSingleShardIdentity};
   // protects block_txes_.
   std::mutex lock_;
   // see ramdb_write_pass_lock().

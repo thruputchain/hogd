@@ -258,7 +258,13 @@ InvokeTX::commit()
         CHECK_GE(released_cost, 0);
 
         if (released_cost > 0) {
-          block_.get().release_balance(key.get_address(), released_cost);
+          auto r =
+              block_.get().release_balance(key.get_address(), released_cost);
+          if (!r) {
+            commit_error = r.error();
+            failed = true;
+            break;
+          }
         }
       }
     }
@@ -349,33 +355,6 @@ InvokeTX::rollback_to_savepoint(int depth)
     it = vec.empty() ? balance_deltas_.erase(it) : std::next(it);
   }
   assert_is_valid();
-}
-
-void
-InvokeTX::release_savepoint(int depth)
-{
-  assert_is_valid();
-
-  tx_depth_ = std::max(depth - 1, 0);
-  for (auto &[key, vec] : changes_) {
-    // skip if no changes made after savepoint.
-    if (vec.empty() || vec.back().tx_depth <= tx_depth_)
-      continue;
-
-    // retain latest change but erase any history after savepoint.
-    ItemVersion tmp(std::move(vec.back().change), tx_depth_, vec.back().lock);
-    vec.erase(std::ranges::upper_bound(vec, tx_depth_, {},
-                                       &ItemVersion::tx_depth),
-              vec.end());
-    if (!vec.empty() && vec.back().tx_depth == tx_depth_) {
-      vec.back().change = std::move(tmp.change);
-      // TODO(geoff): abelay had left this as return; that seems incorrect.
-      continue;
-    }
-    vec.push_back(std::move(tmp));
-  }
-
-  panic("not implemented releasing balance versions");
 }
 
 void

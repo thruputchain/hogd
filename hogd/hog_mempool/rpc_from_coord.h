@@ -230,7 +230,11 @@ public:
   // commit this returns the previous (still last committed) tip.
   x23::Async<SchedulerGetTipResult> schedcoord_get_tip()
   {
-    CHECK(initialized_.load(std::memory_order_acquire));
+    // Reachable before [finish_init()] recovers the tip.
+    if (!initialized_.load(std::memory_order_acquire)) {
+      co_return SchedulerGetTipResult(
+          SchedulerGetTipOutcome::SchedulerGetTipNoGenesisBlock);
+    }
 
     const std::shared_ptr<const DbTip> tip = published_tip();
     CHECK_PTR(tip.get());
@@ -259,7 +263,10 @@ public:
   x23::Async<DbSchedResult> schedcoord_load_genesis_configuration(
       GenesisConfiguration genesis_configuration)
   {
-    CHECK(initialized_.load(std::memory_order_acquire));
+    // No database client or scheduler to load genesis into yet.
+    if (!initialized_.load(std::memory_order_acquire)) {
+      co_return DbSchedResult::DbSchedResultError;
+    }
 
     DbSchedResult ret;
     {

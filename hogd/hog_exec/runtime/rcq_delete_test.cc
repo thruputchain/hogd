@@ -8,6 +8,7 @@
 #include <memory>
 #include <span>
 #include <thread>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -45,11 +46,6 @@ namespace hogd {
 class RCQDeleteTest : public ::testing::Test,
                       public NativeContractTestFramework {
 protected:
-  RCQDeleteTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
   std::vector<uint8_t> last_consumed_values_;
 
   inline static std::atomic<bool> wait_flag_1_ = false;
@@ -2019,7 +2015,7 @@ protected:
     // lands as its own subtransaction before the recreate, so HogDb sees a
     // deletion -> RCQ exclusive upgrade. The recreated RCQ reloads the consumed
     // concurrent entry into current_block_consumed (via
-    // make_fully_consumed_item) while added_entries holds only the new insert
+    // make_replacement_item) while added_entries holds only the new insert
     // -- the exact shape HogDb's RCQ ExclusiveLock rejects as
     // kInvalidExecutorBehavior. Unlike methods 62-65 (single frame, so
     // delete+recreate fold into one delta) this actually splits them across a
@@ -2224,6 +2220,77 @@ protected:
           co_return InvokeStatus<void>{};
         });
 
+    // Method 73: insert(value) -> co_await consume(value).
+    builder.add<SerializationFormat::kTxs>(
+        73,
+        [](NativeSyscallContext &ctx,
+           uint32_t value) -> x23::Async<InvokeStatus<void>> {
+          if (!co_await rcq_insert(ctx, value) ||
+              !co_await rcq_consume_expect(ctx, value)) {
+            ADD_FAILURE() << "Failed to insert and consume " << value;
+            co_return InvokeError{InvokeErrorCode::Deterministic};
+          }
+          co_return InvokeStatus<void>{};
+        });
+
+    // Method 74: orchestrator. TryInvokes 73(self_val) at kContractAddress,
+    // then invokes 30(val_a, val_b) there (delete, insert, insert).
+    builder.add<SerializationFormat::kTxs>(
+        74,
+        [](NativeSyscallContext &ctx, uint32_t self_val, uint32_t val_a,
+           uint32_t val_b) -> x23::Async<InvokeStatus<void>> {
+          for (auto [method, calldata, flag] :
+               {std::tuple{73U, x23::serialize(self_val),
+                           InvokeFlag::TryInvoke},
+                std::tuple{30U, x23::serialize(val_a, val_b),
+                           InvokeFlag::None}}) {
+            CopyableInvokeOutputs outs{};
+            CopyableInvokeInputs in{
+                .entrypoint_id = method,
+                .gas_limit = std::numeric_limits<GasAmount>::max(),
+                .flags = static_cast<InvokeFlagSet>(std::to_underlying(flag)),
+            };
+            auto r = co_await ctx.syscall<SyscallNo::kInvoke>(
+                kContractAddress, calldata, std::span<uint32_t>{}, in, outs);
+            if (!r.has_value() ||
+                r.value() != SyscallErrorCode::kSyscallErrorCodeNone ||
+                outs.frame_status != InvocationFrameStatusCode::Return) {
+              ADD_FAILURE() << "child entrypoint " << method << " failed";
+              co_return InvokeError{InvokeErrorCode::Deterministic};
+            }
+          }
+          co_return InvokeStatus<void>{};
+        });
+
+    // delete -> insert(a) -> consume self(a) -> delete -> insert(b). The
+    // second replacement has no consume of its own, only the one HogDb adds.
+    builder.add<SerializationFormat::kTxs>(
+        75,
+        [](NativeSyscallContext &ctx, uint32_t insert_a,
+           uint32_t insert_b) -> x23::Async<InvokeStatus<void>> {
+          if (!co_await rcq_delete(ctx)) {
+            ADD_FAILURE() << "Failed to delete queue (first)";
+            co_return InvokeError{InvokeErrorCode::None};
+          }
+          if (!co_await rcq_insert(ctx, insert_a)) {
+            ADD_FAILURE() << "Failed to insert(a)";
+            co_return InvokeError{InvokeErrorCode::None};
+          }
+          if (!co_await rcq_consume_expect(ctx, insert_a)) {
+            ADD_FAILURE() << "Failed to consume self(a)";
+            co_return InvokeError{InvokeErrorCode::None};
+          }
+          if (!co_await rcq_delete(ctx)) {
+            ADD_FAILURE() << "Failed to delete queue (second)";
+            co_return InvokeError{InvokeErrorCode::None};
+          }
+          if (!co_await rcq_insert(ctx, insert_b)) {
+            ADD_FAILURE() << "Failed to insert(b)";
+            co_return InvokeError{InvokeErrorCode::None};
+          }
+          co_return InvokeStatus<void>{};
+        });
+
     std::unordered_map<int32_t, std::unique_ptr<NativeContract>> contract_map;
     contract_map.emplace(0, builder.build());
     return std::make_unique<NativeContext>(std::move(contract_map));
@@ -2304,17 +2371,7 @@ protected:
                           Runtime::MethodID method, Args const &...args)
   {
     auto handler = make_new_system_call_handler(
-        SignedTransaction{
-            .tx =
-                Transaction{
-                    .invocation =
-                        Invocation{.invoked_address = root_address,
-                                   .entrypoint =
-                                       entrypoint_from_method_id(method),
-                                   .gas_limit = kDefaultMaxTxGas,
-                                   .calldata = x23::serialize(args...)},
-                    .uniquifier = make_new_uniquifier(),
-                }},
+        SignedTransaction{.tx = make_tx(root_address, method, args...)},
         *context_);
 
     auto r = handler.root_invoke()();
@@ -2335,17 +2392,7 @@ protected:
                                       Args const &...args)
   {
     auto handler = make_new_system_call_handler(
-        SignedTransaction{
-            .tx =
-                Transaction{
-                    .invocation =
-                        Invocation{.invoked_address = root_address,
-                                   .entrypoint =
-                                       entrypoint_from_method_id(method),
-                                   .gas_limit = kDefaultMaxTxGas,
-                                   .calldata = x23::serialize(args...)},
-                    .uniquifier = make_new_uniquifier(),
-                }},
+        SignedTransaction{.tx = make_tx(root_address, method, args...)},
         *context_);
 
     auto r = handler.root_invoke()();
@@ -2354,10 +2401,8 @@ protected:
     ASSERT_NE(res, ExecResult::ExecResultOK);
   }
 
-  // Transaction builder for tests that drive SystemCallHandler directly
-  // (the ProposalValidation tests) instead of going through
-  // invoke_method_impl. Several older tests still carry a local lambda with
-  // this exact shape; new tests should use this member.
+  // Transaction builder for invoke_method_impl and for tests that drive
+  // SystemCallHandler directly (the ProposalValidation tests).
   template<x23::is_xdr_type... Args>
   Transaction make_tx(ContractAddress const &addr, Runtime::MethodID method,
                       Args const &...args)
@@ -2376,15 +2421,6 @@ protected:
   void set_bytestring(Bytestring const &bytestring)
   {
     invoke_method(3, bytestring);
-  }
-
-  testing::AssertionResult check_rcq_empty_for(ContractAddress const &addr)
-  {
-    auto queue = lookup_storage_item_from_db(get_queue_addrkey_for(addr));
-    if (queue.has_value()) {
-      return testing::AssertionFailure() << "Queue has live entries";
-    }
-    return testing::AssertionSuccess();
   }
 
   testing::AssertionResult check_rcq_empty()
@@ -2447,6 +2483,8 @@ TEST_F(RCQDeleteTest, NoDeleteUnobservedEntries)
   ASSERT_TRUE(check_rcq_empty());
 }
 
+// Insert a self entry, delete, then consume a concurrent entry.
+// Verifies self insert is gone, concurrent is consumed.
 TEST_F(RCQDeleteTest, DeleteSelfInsertedEntry)
 {
   insert(42);
@@ -2483,9 +2521,9 @@ TEST_F(RCQDeleteTest, DeleteAndRecreateRemovesPastBlocks)
 // recreated as a new RCQ in the same transaction (Case 1: snapshot RCQ →
 // committed RCQ), the old block records are removed from RAMDB.
 //
-// This is the case where hog_exec's make_fully_consumed_item must fold a
-// consume-all into the new RCQ delta. If hog_exec ever regressed and stopped
-// doing this, the old block records would be orphaned as ghost entries.
+// This is the case where the new RCQ delta is marked replace and HogDb must
+// resolve it to a consume-all. If that ever regressed, the old block records
+// would be orphaned as ghost entries.
 // DeleteAndRecreateRemovesPastBlocks verifies the metadata is correct but
 // doesn't check the block records directly.
 TEST_F(RCQDeleteTest, DeleteAndRecreateRemovesBlockRecords)
@@ -2518,8 +2556,8 @@ TEST_F(RCQDeleteTest, DeleteAndRecreateRemovesBlockRecords)
   ASSERT_TRUE(block2.has_value()) << "Block 2 should exist before delete";
 
   // Block 3: delete -> insert (same tx). This is the RCQ->delete->RCQ path.
-  // hog_exec should fold a consume-all via make_fully_consumed_item so that
-  // RetrocausalQueueLock::stage_committed_changes prunes old blocks.
+  // hog_exec marks the delta replace, which HogDb resolves to a consume-all
+  // so that RetrocausalQueueLock::stage_committed_changes prunes old blocks.
   invoke_method(13, uint32_t{99});
 
   advance_block();
@@ -2578,7 +2616,7 @@ TEST_F(RCQDeleteTest, ConsumePastBlockDeleteConsumeConcurrent)
 
   advance_block();
 
-  // Past block entry (42) consumed via make_fully_consumed_item,
+  // Past block entry (42) consumed by the replacement,
   // self insert (10) consumed, concurrent (99) consumed.
   ASSERT_TRUE(check_rcq_empty());
 }
@@ -2588,18 +2626,6 @@ TEST_F(RCQDeleteTest, ConsumePastBlockDeleteConsumeConcurrent)
 TEST_F(RCQDeleteTest, InsertSelfConsumeSelfDeleteInsertConsume)
 {
   invoke_method(15, uint32_t{42}, uint32_t{99});
-
-  advance_block();
-
-  ASSERT_TRUE(check_rcq_empty());
-}
-
-// Insert a self entry, delete, then consume a concurrent entry.
-// Verifies self insert is gone, concurrent is consumed.
-TEST_F(RCQDeleteTest, InsertSelfDeleteConsumeConcurrent)
-{
-  insert(42);
-  invoke_method(12, uint32_t{99}, uint32_t{42});
 
   advance_block();
 
@@ -2929,6 +2955,30 @@ TEST_F(RCQDeleteTest, ConsumeOnlyWhenNecessaryStartFromNonEmptyQueue)
   ASSERT_TRUE(queue->type() == StorageItemType::kItemTypeRetrocausalQueue);
   auto const &qe = queue->metadata();
   ASSERT_EQ(qe.live_entries, 1);
+}
+
+// Replacing a nonempty queue twice in one transaction, with a self consume in
+// between, still consumes the committed queue: the transaction remains the
+// block's consumer and the committed entry is gone.
+TEST_F(RCQDeleteTest, ReplaceTwiceStillConsumesNonEmptyQueue)
+{
+  insert(42);
+
+  advance_block();
+  invoke_method(75, uint32_t{10}, uint32_t{20});
+
+  // The committed entry was consumed by the replacement.
+  invoke_method_fail_commit(1, uint32_t{42});
+
+  advance_block();
+
+  auto queue = lookup_storage_item_from_db(get_queue_addrkey());
+  ASSERT_TRUE(queue.has_value());
+  ASSERT_TRUE(queue->type() == StorageItemType::kItemTypeRetrocausalQueue);
+  ASSERT_EQ(queue->metadata().live_entries, 1);
+  invoke_method(1, uint32_t{20});
+  advance_block();
+  ASSERT_TRUE(check_rcq_empty());
 }
 
 // Peek returns the next entry without advancing the cursor.
@@ -3612,19 +3662,9 @@ TEST_F(RCQDeleteTest, DeleteAcrossBlocksCleansOldBlocks)
 
 TEST_F(RCQDeleteTest, ValidationDeleteRecreateAfterConcurrentConsume)
 {
-  auto make_tx = [this](Runtime::MethodID method,
-                        auto const &...args) -> Transaction {
-    return Transaction{.invocation =
-                           Invocation{.invoked_address = kContractAddress,
-                                      .entrypoint =
-                                          entrypoint_from_method_id(method),
-                                      .gas_limit = kDefaultMaxTxGas,
-                                      .calldata = x23::serialize(args...)},
-                       .uniquifier = make_new_uniquifier()};
-  };
-
-  auto tx_insert = make_tx(0, uint32_t{42});
-  auto tx_delete_recreate = make_tx(28, uint32_t{42}, uint32_t{99});
+  auto tx_insert = make_tx(kContractAddress, 0, uint32_t{42});
+  auto tx_delete_recreate =
+      make_tx(kContractAddress, 28, uint32_t{42}, uint32_t{99});
 
   NondeterministicProposalData insert_proposal_data;
   NondeterministicProposalData delete_recreate_proposal_data;
@@ -3664,17 +3704,6 @@ TEST_F(RCQDeleteTest, ValidationDeleteRecreateAfterConcurrentConsume)
 
 TEST_F(RCQDeleteTest, ProposalValidationDeleteRecreateMatch)
 {
-  auto make_tx = [this](ContractAddress const &addr, Runtime::MethodID method,
-                        auto const &...args) -> Transaction {
-    return Transaction{.invocation =
-                           Invocation{.invoked_address = addr,
-                                      .entrypoint =
-                                          entrypoint_from_method_id(method),
-                                      .gas_limit = kDefaultMaxTxGas,
-                                      .calldata = x23::serialize(args...)},
-                       .uniquifier = make_new_uniquifier()};
-  };
-
   auto tx_insert_a = make_tx(kContractAddress, 0, uint32_t{42});
   auto tx_insert_b = make_tx(kContractAddress2, 0, uint32_t{42});
   auto tx_a = make_tx(kContractAddress, 60, uint32_t{42}, uint32_t{99});
@@ -3720,17 +3749,6 @@ TEST_F(RCQDeleteTest, ProposalValidationDeleteRecreateMatch)
 
 TEST_F(RCQDeleteTest, ProposalValidationConsumeDeleteConsumeMatch)
 {
-  auto make_tx = [this](ContractAddress const &addr, Runtime::MethodID method,
-                        auto const &...args) -> Transaction {
-    return Transaction{.invocation =
-                           Invocation{.invoked_address = addr,
-                                      .entrypoint =
-                                          entrypoint_from_method_id(method),
-                                      .gas_limit = kDefaultMaxTxGas,
-                                      .calldata = x23::serialize(args...)},
-                       .uniquifier = make_new_uniquifier()};
-  };
-
   // Insert two concurrent entries on each address.
   for (auto const &addr : {kContractAddress, kContractAddress2}) {
     for (uint32_t v : {uint32_t{42}, uint32_t{99}}) {
@@ -3776,17 +3794,6 @@ TEST_F(RCQDeleteTest, ProposalValidationConsumeDeleteConsumeMatch)
 
 TEST_F(RCQDeleteTest, ProposalValidationMultiConsumeDeleteMatch)
 {
-  auto make_tx = [this](ContractAddress const &addr, Runtime::MethodID method,
-                        auto const &...args) -> Transaction {
-    return Transaction{.invocation =
-                           Invocation{.invoked_address = addr,
-                                      .entrypoint =
-                                          entrypoint_from_method_id(method),
-                                      .gas_limit = kDefaultMaxTxGas,
-                                      .calldata = x23::serialize(args...)},
-                       .uniquifier = make_new_uniquifier()};
-  };
-
   // Insert two concurrent entries on each address.
   for (auto const &addr : {kContractAddress, kContractAddress2}) {
     for (uint32_t v : {uint32_t{42}, uint32_t{99}}) {
@@ -3834,17 +3841,6 @@ TEST_F(RCQDeleteTest, ProposalValidationMultiConsumeDeleteMatch)
 
 TEST_F(RCQDeleteTest, ProposalValidationMultiCycleDeleteRecreateMatch)
 {
-  auto make_tx = [this](ContractAddress const &addr, Runtime::MethodID method,
-                        auto const &...args) -> Transaction {
-    return Transaction{.invocation =
-                           Invocation{.invoked_address = addr,
-                                      .entrypoint =
-                                          entrypoint_from_method_id(method),
-                                      .gas_limit = kDefaultMaxTxGas,
-                                      .calldata = x23::serialize(args...)},
-                       .uniquifier = make_new_uniquifier()};
-  };
-
   // Insert two concurrent entries on each address.
   for (auto const &addr : {kContractAddress, kContractAddress2}) {
     for (uint32_t v : {uint32_t{42}, uint32_t{99}}) {
@@ -3892,17 +3888,6 @@ TEST_F(RCQDeleteTest, ProposalValidationMultiCycleDeleteRecreateMatch)
 
 TEST_F(RCQDeleteTest, ProposalValidationPastBlockConsumeDeleteMatch)
 {
-  auto make_tx = [this](ContractAddress const &addr, Runtime::MethodID method,
-                        auto const &...args) -> Transaction {
-    return Transaction{.invocation =
-                           Invocation{.invoked_address = addr,
-                                      .entrypoint =
-                                          entrypoint_from_method_id(method),
-                                      .gas_limit = kDefaultMaxTxGas,
-                                      .calldata = x23::serialize(args...)},
-                       .uniquifier = make_new_uniquifier()};
-  };
-
   // Block 1: insert past-block entries on both addresses.
   for (auto const &addr : {kContractAddress, kContractAddress2}) {
     auto tx = make_tx(addr, 0, uint32_t{42});
@@ -3958,17 +3943,6 @@ TEST_F(RCQDeleteTest, ProposalValidationPastBlockConsumeDeleteMatch)
 
 TEST_F(RCQDeleteTest, ProposalValidationPeekDeleteConsumeMatch)
 {
-  auto make_tx = [this](ContractAddress const &addr, Runtime::MethodID method,
-                        auto const &...args) -> Transaction {
-    return Transaction{.invocation =
-                           Invocation{.invoked_address = addr,
-                                      .entrypoint =
-                                          entrypoint_from_method_id(method),
-                                      .gas_limit = kDefaultMaxTxGas,
-                                      .calldata = x23::serialize(args...)},
-                       .uniquifier = make_new_uniquifier()};
-  };
-
   for (auto const &addr : {kContractAddress, kContractAddress2}) {
     auto tx = make_tx(addr, 0, uint32_t{42});
     auto handler = make_new_system_call_handler(tx, *context_);
@@ -4011,17 +3985,6 @@ TEST_F(RCQDeleteTest, ProposalValidationPeekDeleteConsumeMatch)
 
 TEST_F(RCQDeleteTest, ProposalValidationPeekOnlyDeleteInsertMatch)
 {
-  auto make_tx = [this](ContractAddress const &addr, Runtime::MethodID method,
-                        auto const &...args) -> Transaction {
-    return Transaction{.invocation =
-                           Invocation{.invoked_address = addr,
-                                      .entrypoint =
-                                          entrypoint_from_method_id(method),
-                                      .gas_limit = kDefaultMaxTxGas,
-                                      .calldata = x23::serialize(args...)},
-                       .uniquifier = make_new_uniquifier()};
-  };
-
   for (auto const &addr : {kContractAddress, kContractAddress2}) {
     auto tx = make_tx(addr, 0, uint32_t{42});
     auto handler = make_new_system_call_handler(tx, *context_);
@@ -4077,17 +4040,6 @@ TEST_F(RCQDeleteTest, ProposalValidationPeekOnlyDeleteInsertMatch)
 
 TEST_F(RCQDeleteTest, ProposalValidationSelfConsumeDeleteConcurrentConsumeMatch)
 {
-  auto make_tx = [this](ContractAddress const &addr, Runtime::MethodID method,
-                        auto const &...args) -> Transaction {
-    return Transaction{.invocation =
-                           Invocation{.invoked_address = addr,
-                                      .entrypoint =
-                                          entrypoint_from_method_id(method),
-                                      .gas_limit = kDefaultMaxTxGas,
-                                      .calldata = x23::serialize(args...)},
-                       .uniquifier = make_new_uniquifier()};
-  };
-
   for (auto const &addr : {kContractAddress, kContractAddress2}) {
     auto tx = make_tx(addr, 0, uint32_t{77});
     auto handler = make_new_system_call_handler(tx, *context_);
@@ -4174,10 +4126,9 @@ TEST_F(RCQDeleteTest, ProposalValidationTryInvokeDeleteConflictMatch)
 
 // A successful TryInvoke under validation mode. The proposal's probe succeeds
 // and logs a true bit; validation consumes it, checks the child's queue
-// observations against its item views, and bumps the frame's TryInvoke depth
-// (note_try_invoke_success) instead of pushing a subtransaction. As in
-// TryInvokeConsumeCommits, the proposal-phase commit re-pushes the consume
-// delta the probe already pushed.
+// observations against its item views, and commits the child without
+// pushing a subtransaction. As in TryInvokeConsumeCommits, the proposal-phase
+// commit re-pushes the consume delta the probe already pushed.
 TEST_F(RCQDeleteTest, ProposalValidationTryInvokeConsumeCommitMatch)
 {
   auto tx_insert = make_tx(kContractAddress, 0, uint32_t{42});
@@ -4219,6 +4170,52 @@ TEST_F(RCQDeleteTest, ProposalValidationTryInvokeConsumeCommitMatch)
     ASSERT_TRUE(handler.root_invoke()().is_root_success());
     ASSERT_EQ(handler.try_commit_transaction()(), ExecResult::ExecResultOK);
   }
+}
+
+// A TryInvoke child inserts 10 and consumes it, so its push carries a consume;
+// the root then deletes and recreates the queue, so the root push drops it.
+// The proposer used to refuse that push as invalid executor behaviour
+// (ExecResultUnrecoverable) while the validator, pushing once, accepted it.
+// The transaction commits without a consume, so a later one may consume.
+TEST_F(RCQDeleteTest, TryInvokedSelfConsumeThenRecreate)
+{
+  auto tx_orch =
+      make_tx(kContractAddress2, 74, uint32_t{10}, uint32_t{20}, uint32_t{30});
+  auto tx_consume = make_tx(kContractAddress, 1, uint32_t{20});
+
+  NondeterministicProposalData orch_pd;
+  NondeterministicProposalData consume_pd;
+  {
+    auto handler = make_new_system_call_handler(tx_orch, *context_);
+    ASSERT_TRUE(handler.root_invoke()().is_root_success());
+    orch_pd = handler.extract_proposal_data();
+    ASSERT_EQ(handler.try_commit_transaction()(), ExecResult::ExecResultOK);
+  }
+  {
+    auto handler = make_new_system_call_handler(tx_consume, *context_);
+    ASSERT_TRUE(handler.root_invoke()().is_root_success());
+    consume_pd = handler.extract_proposal_data();
+    ASSERT_EQ(handler.try_commit_transaction()(), ExecResult::ExecResultOK);
+  }
+
+  auto proposal_hash =
+      discard_block(BlockExecutionMode::kBlockExecutionModeValidation);
+
+  {
+    auto handler =
+        make_new_system_call_handler_validation(tx_orch, *context_, orch_pd);
+    ASSERT_TRUE(handler.root_invoke()().is_root_success());
+    ASSERT_EQ(handler.try_commit_transaction()(), ExecResult::ExecResultOK);
+  }
+  {
+    auto handler =
+        make_new_system_call_handler_validation(tx_consume, *context_,
+                                                consume_pd);
+    ASSERT_TRUE(handler.root_invoke()().is_root_success());
+    ASSERT_EQ(handler.try_commit_transaction()(), ExecResult::ExecResultOK);
+  }
+  EXPECT_TRUE(proposal_hash ==
+              discard_block(BlockExecutionMode::kBlockExecutionModeValidation));
 }
 
 // Issue #3152 reachability probe (multi-frame). A prior tx commits entry 77,

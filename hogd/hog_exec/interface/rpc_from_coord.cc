@@ -186,11 +186,7 @@ ExecutorMempoolRpc::executorsched_finish_block(BlockID id)
 TransactionID
 ExecutorMempoolRpc::allocate_tx_ids(uint32_t count)
 {
-  auto &allocator = *tx_id_allocator_;
-  if (allocator.base_pool_ == nullptr) [[unlikely]] {
-    allocator.base_pool_ = &base_alloc_pool_;
-  }
-  uint64_t base = allocator.allocate(count);
+  uint64_t base = tx_id_allocator_->allocate(base_alloc_pool_, count);
   CHECK(base + count <= uint64_t{1} << 48); // another executor's id block
   return TransactionID{base + (uint64_t{self_executor_id_} << 48)};
 }

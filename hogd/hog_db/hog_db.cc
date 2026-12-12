@@ -161,16 +161,14 @@ hog_db_init(std::string_view path, size_t ram_bytes,
     Health::instance().set_current_block_height(-1)();
   }
 
-  // A fresh database has no balances yet; only a recovered one can have
-  // native-token age rows that trail its committed balances.
-  if (ctx.has_committed_tip()) {
-    HogDbStatus<void> reconcile_status = reconcile_startup_native_token_ages(
-        ctx.get_db(), ctx.get_tip().value.proposal_header.block_height);
-    if (!reconcile_status.has_value()) {
-      critical("Failed to reconcile startup native-token ages: {}",
-               reconcile_status.error());
-      return EXIT_FAILURE;
-    }
+  // The state hash does not cover native-token age rows, so this also rejects
+  // any in a fresh database, which has no balances.
+  HogDbStatus<void> reconcile_status = reconcile_startup_native_token_ages(
+      ctx.get_db(), ctx.get_tip().value.proposal_header.block_height);
+  if (!reconcile_status.has_value()) {
+    critical("Failed to reconcile startup native-token ages: {}",
+             reconcile_status.error());
+    return EXIT_FAILURE;
   }
 
   // start the executor server.
@@ -218,6 +216,7 @@ hog_db_init(std::string_view path, size_t ram_bytes,
     ShardCard card{.protocol = version::kHogdProtocol(),
                    .upid = {},
                    .block_height = 0,
+                   .identity = ctx.get_shard_identity(),
                    .address_for_exec = exec_address.c_str(),
                    .address_for_sched = sched_address.c_str(),
                    .address_for_auth = auth_address.c_str()};

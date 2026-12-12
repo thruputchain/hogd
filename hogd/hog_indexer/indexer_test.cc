@@ -588,9 +588,7 @@ TEST_F(IndexerTest, MalformedHistoryCursorsHaveTypedOutcomes)
     payload.order = IterationOrder::IterationOrderAscending;
     payload.block_height = 10;
     payload.max_block_height = 10;
-    std::vector<PaginationCursor> invalid{PaginationCursor(1),
-                                          PaginationCursor(
-                                              cursor::kMaxCursorBytes + 1)};
+    std::vector<PaginationCursor> invalid{PaginationCursor(1)};
     const auto add = [&] {
       const auto bytes = x23::serialize(payload);
       PaginationCursor encoded;
@@ -1045,6 +1043,37 @@ TEST_F(IndexerTest, EventRpcBoundsNonmatchingCandidatesAndResumes)
     EXPECT_TRUE(last.page().events.empty());
     EXPECT_TRUE(last.page().cursor.empty());
   }
+}
+
+// Regression for #3702: PaginationCursor is bounded at the wire by the
+// protocol's kMaxPaginationCursorBytes, so XDR deserialization rejects an
+// oversized cursor from its length prefix -- before an owning buffer is
+// resized and the payload copied -- instead of materializing the full
+// client-supplied cursor and only then rejecting it in cursor::decode.
+TEST(IndexerCursorBounds, OversizedCursorRejectedBeforeMaterialization)
+{
+  constexpr std::size_t kCap = kMaxPaginationCursorBytes;
+
+  // A cursor at the cap round-trips.
+  PaginationCursor at_cap;
+  at_cap.resize(kCap, 0x41);
+  auto at_cap_wire = x23::serialize(at_cap);
+  PaginationCursor round_tripped;
+  x23::deserialize(&round_tripped, x23::BufViewEnd(at_cap_wire));
+  EXPECT_EQ(round_tripped.size(), kCap);
+
+  // A length one byte over the cap is rejected from the four-byte length
+  // prefix alone: this wire carries no payload, so the rejection cannot
+  // depend on materializing the declared bytes.
+  auto oversized_len = x23::serialize(static_cast<std::uint32_t>(kCap + 1));
+  PaginationCursor rejected;
+  EXPECT_THROW(x23::deserialize(&rejected, x23::BufViewEnd(oversized_len)),
+               x23::XdrBadInput);
+
+  // The bound is carried by the request argument types that reach the
+  // indexer handlers, not just a standalone cursor.
+  EXPECT_EQ(TransactionQuery{}.cursor.max_size(), kCap);
+  EXPECT_EQ(AddressTransactionQuery{}.cursor.max_size(), kCap);
 }
 
 } // namespace hogd

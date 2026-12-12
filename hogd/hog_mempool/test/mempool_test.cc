@@ -327,6 +327,27 @@ TEST(Mempool, LookupBeforeReadyPreservesRequestCardinality)
   EXPECT_FALSE(result[1]);
 }
 
+// Early callers get an ordinary answer over the wire.
+TEST(Mempool, TipAndGenesisRpcsBeforeIntroAreRecoverable)
+{
+  RpcServer<MempoolCoordinatorRpc> server(/*db_rpc=*/nullptr,
+                                          /*auth_rpc=*/nullptr, NetworkHash{},
+                                          /*mempool_tx_size_limit=*/0);
+  const uint16_t port = server.start_server(x23::HostPort{"127.0.0.1", 0});
+  auto client = create_client<SchedulerCoord1>("127.0.0.1", port)().value();
+
+  EXPECT_EQ(client.schedcoord_get_tip()().outcome(),
+            SchedulerGetTipOutcome::SchedulerGetTipNoGenesisBlock);
+  EXPECT_EQ(client.schedcoord_load_genesis_configuration(
+                GenesisConfiguration{})(),
+            DbSchedResult::DbSchedResultError);
+
+  // The server is still up and still answering on the same connection.
+  client.schedulercoord_null()();
+  EXPECT_EQ(client.schedcoord_get_tip()().outcome(),
+            SchedulerGetTipOutcome::SchedulerGetTipNoGenesisBlock);
+}
+
 TEST(Mempool, SubmitUnvettedWithOutcomesBeforeReadyPreservesCardinality)
 {
   MempoolCoordinatorRpc coordinator(/*db_rpc=*/nullptr, /*auth_rpc=*/nullptr,
@@ -5277,10 +5298,23 @@ TEST(Mempool, RuntimeReadinessWaitsForEventAndAllExecutors)
             std::future_status::ready);
   EXPECT_EQ(pending_proposal.wait_for(std::chrono::milliseconds(100)),
             std::future_status::timeout);
-  EXPECT_EQ(server.mempool_coord_rpc()
-                .schedulercoord_validate_block(0, {})()
-                .outcome(),
-            SchedulerValidationOutcome::SchedulerValidationTooLateToValidate);
+  // Validation and vetted submission also wait; height 2 is above the tip.
+  auto pending_validation = std::async(std::launch::async, [&] {
+    Proposal proposal{};
+    proposal.header.network_hash = MempoolTestInfra::kNetworkHash;
+    proposal.header.block_height = 2;
+    return server.mempool_coord_rpc()
+        .schedulercoord_validate_block(0, std::move(proposal))()
+        .outcome();
+  });
+  auto pending_submit_vetted = std::async(std::launch::async, [&] {
+    server.mempool_coord_rpc().schedulercoord_submit_vetted(
+        ValidatorID{}, t_to_parallel_batch(SignedTransactionBatch{})())();
+  });
+  EXPECT_EQ(pending_validation.wait_for(std::chrono::milliseconds(100)),
+            std::future_status::timeout);
+  EXPECT_EQ(pending_submit_vetted.wait_for(std::chrono::milliseconds(100)),
+            std::future_status::timeout);
 
   server.register_event_only_after_genesis();
   EXPECT_EQ(runtime_init.wait_for(std::chrono::milliseconds(100)),
@@ -5298,6 +5332,13 @@ TEST(Mempool, RuntimeReadinessWaitsForEventAndAllExecutors)
             std::future_status::ready);
   EXPECT_EQ(pending_proposal.get().outcome(),
             SchedulerProposalOutcome::SchedulerProposalError);
+  ASSERT_EQ(pending_validation.wait_for(std::chrono::seconds(5)),
+            std::future_status::ready);
+  EXPECT_EQ(pending_validation.get(),
+            SchedulerValidationOutcome::SchedulerValidationUnknownParentBlock);
+  ASSERT_EQ(pending_submit_vetted.wait_for(std::chrono::seconds(5)),
+            std::future_status::ready);
+  pending_submit_vetted.get();
 }
 
 // starve-exec: event is up, executor never registers. Readiness must stay

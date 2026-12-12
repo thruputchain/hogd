@@ -26,6 +26,13 @@ public:
 
   x23::Async<LoadgenResult> generate_experiment(ExperimentConfig config);
 
+  // generate_experiment for kExperimentTypeERC20Payments, with the payments
+  // signed in [scheme] (see ERC20ExperimentState). For in-process callers
+  // (benchmarks): the RPC interface always signs with Ed25519.
+  x23::Async<LoadgenResult>
+  generate_erc20_payments_experiment(ERC20PaymentsConfig config,
+                                     CryptographicScheme scheme);
+
   x23::Async<LoadgenExtensionResult>
   extend_experiment(LoadgenContextID context_id, uint64_t num_txs,
                     BlockHeight expiry_height);
@@ -36,6 +43,11 @@ public:
   }
 
 private:
+  // Generates [state]'s experiment and registers the state under a new
+  // context id.
+  template<typename State>
+  x23::Async<LoadgenResult> register_experiment(std::shared_ptr<State> state);
+
   x23::MVar<
       std::unordered_map<LoadgenContextID, std::shared_ptr<ExperimentState>>>
       experiment_states_;

@@ -11,6 +11,7 @@ target_link_libraries(hog_auth
 )
 
 add_executable(hog_auth_test
+    auth_batch_lookup_test.cc
     auth_data_cache_test.cc
     auth_server_test.cc
     auth_verify_test.cc
@@ -32,6 +33,7 @@ if(BUILD_BENCHMARKS)
   )
   target_link_libraries(hog_auth_bench
       hog_auth
+      mldsa_signer
       benchmark::benchmark
   )
   if(CMAKE_BUILD_TYPE STREQUAL "Release")

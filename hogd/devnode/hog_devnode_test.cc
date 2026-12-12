@@ -2128,8 +2128,8 @@ TEST(HogDevnode, NamedNetworkConfigOverridesAreCanonical)
   EXPECT_EQ(local_network_config({}), stock_network_config());
 }
 
-// The stock config takes its values from the protocol defaults rather than
-// restating them, so a default change reaches dev and test chains.
+// The stock config is the protocol defaults, so a default change reaches dev
+// and test chains.
 TEST(HogDevnode, StockNetworkConfigIsTheProtocolDefaults)
 {
   EXPECT_EQ(stock_network_config(), NetworkConfigParams::stated_defaults());

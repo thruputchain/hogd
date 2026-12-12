@@ -21,7 +21,6 @@
 #include "hogd/hog_exec/runtime/contract_trait_client.h"
 #include "hogd/hog_exec/runtime/native_contract_test_framework.h"
 #include "hogd/hog_exec/runtime/runtime.h"
-#include "rpc_types.hh"
 #include "transaction.hh"
 #include "types.hh"
 
@@ -89,12 +88,6 @@ u128_le(uint128_t value)
 // NOLINTNEXTLINE(misc-use-internal-linkage)
 class MathSyscallTestRv32Test : public ::testing::Test,
                                 public NativeContractTestFramework {
-public:
-  MathSyscallTestRv32Test()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
 protected:
   using math_syscall_test_meta =
       ContractTraitMeta<math_syscall_test::MathSyscallTest>;

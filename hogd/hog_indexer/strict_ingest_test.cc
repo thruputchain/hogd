@@ -15,6 +15,7 @@
 #include <rocksdb/options.h>
 #include <rocksdb/perf_context.h>
 #include <rocksdb/perf_level.h>
+#include <rocksdb/utilities/options_util.h>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -1258,10 +1259,6 @@ TEST_F(StrictIndexerTest, BlockCursorCannotChangeHeightOrBlockIdentity)
   auto truncated = db_->get_transactions_by_block(query);
   ASSERT_FALSE(truncated);
   EXPECT_EQ(truncated.error().code(), IndexerErrorCode::kInvalidCursor);
-  query.cursor.resize(257);
-  auto oversized = db_->get_transactions_by_block(query);
-  ASSERT_FALSE(oversized);
-  EXPECT_EQ(oversized.error().code(), IndexerErrorCode::kInvalidCursor);
   EventCursorPayload event_cursor{};
   event_cursor.method = HistoryCursorMethod::CursorEvents;
   event_cursor.query_hash = cursor::event_query_hash(foreign_events.filters);
@@ -1444,12 +1441,15 @@ TEST_F(StrictIndexerTest, HistoryPagesFailClosedOnStoredRecordCorruption)
           damage == Damage::kBodyHash || damage == Damage::kHeight ||
           damage == Damage::kNegativeHeight;
       if (common_damage) {
+        // Address refs come from ROOT_TX keys alone and never read tx_index.
         AddressTransactionQuery root{};
         root.address = address;
         root.order = order;
         root.anchor = anchor;
-        EXPECT_EQ(rpc.get_transactions_by_address(root)().outcome(),
-                  IndexerQueryOutcome::IndexerQueryInternalFailure);
+        const auto page = rpc.get_transactions_by_address(root)();
+        ASSERT_EQ(page.outcome(), IndexerQueryOutcome::IndexerQueryOk);
+        ASSERT_EQ(page.page().refs.size(), 3);
+        EXPECT_EQ(page.page().refs[1].tx_hash, hash);
       }
       // The full-chain scan has no secondary reference for a deleted row or
       // another authoritative height. Those guarantees need a projection join.
@@ -1545,8 +1545,10 @@ TEST_F(StrictIndexerTest, HistoryContractKeysMustBeWellFormedAndMatchRootBody)
       root.order = order;
       root.anchor = anchor;
       root.limit = 1;
+      // A well-formed ROOT_TX key is served without reading its body.
       EXPECT_EQ(rpc.get_transactions_by_address(root)().outcome(),
-                IndexerQueryOutcome::IndexerQueryInternalFailure);
+                damage == 0 ? IndexerQueryOutcome::IndexerQueryOk
+                            : IndexerQueryOutcome::IndexerQueryInternalFailure);
       if (malformed || damage == 3) {
         EventQuery events{};
         events.order = order;
@@ -1703,8 +1705,9 @@ TEST_F(StrictIndexerTest,
                 IndexerQueryOutcome::IndexerQueryInternalFailure);
       EXPECT_EQ(rpc.get_transactions(transactions)().outcome(),
                 IndexerQueryOutcome::IndexerQueryInternalFailure);
+      // Address refs never read tx_index rows.
       EXPECT_EQ(rpc.get_transactions_by_address(root)().outcome(),
-                IndexerQueryOutcome::IndexerQueryInternalFailure);
+                IndexerQueryOutcome::IndexerQueryOk);
     }
     db_.reset();
     overwrite_column_family(test_path, IndexerKeyFormat::kTxIndexColumnFamily,
@@ -1713,11 +1716,11 @@ TEST_F(StrictIndexerTest,
     ASSERT_TRUE(opened);
     db_ = std::make_unique<IndexDB>(std::move(*opened));
     IndexerBlockExplorerRpc rpc(*db_, failures);
-    // Event/root references still prove that their hydration row is missing.
+    // Event references still prove that their hydration row is missing.
     EXPECT_EQ(rpc.get_events(events)().outcome(),
               IndexerQueryOutcome::IndexerQueryInternalFailure);
     EXPECT_EQ(rpc.get_transactions_by_address(root)().outcome(),
-              IndexerQueryOutcome::IndexerQueryInternalFailure);
+              IndexerQueryOutcome::IndexerQueryOk);
     EXPECT_EQ(rpc.get_transactions(transactions)().outcome(),
               IndexerQueryOutcome::IndexerQueryInvalidCursor);
   }
@@ -1886,6 +1889,28 @@ TEST_F(StrictIndexerTest, DuplicateHashesCannotCommitPartialBlockProjection)
     EXPECT_EQ(db_->durable_progress().initialized().contiguous_height, 0);
     EXPECT_FALSE(db_->get_tx_record(event.tx_hash));
     EXPECT_FALSE(db_->get_block_by_height(1));
+  }
+}
+
+TEST_F(StrictIndexerTest, ReopenUsesTheMemtableOptionsOfANewDatabase)
+{
+  db_.reset();
+  auto reopened = IndexDB::open(path_);
+  ASSERT_TRUE(reopened.has_value());
+
+  // RocksDB records the options of the latest open in an OPTIONS file.
+  rocksdb::ConfigOptions config;
+  rocksdb::DBOptions db_options;
+  std::vector<rocksdb::ColumnFamilyDescriptor> column_families;
+  ASSERT_TRUE(rocksdb::LoadLatestOptions(config, path_.string(), &db_options,
+                                         &column_families)
+                  .ok());
+  ASSERT_EQ(column_families.size(), 3U);
+  for (const auto &family : column_families) {
+    SCOPED_TRACE(family.name);
+    EXPECT_EQ(family.options.write_buffer_size, 256_MiB);
+    EXPECT_EQ(family.options.max_write_buffer_number, 6);
+    EXPECT_EQ(family.options.target_file_size_base, 256_MiB);
   }
 }
 

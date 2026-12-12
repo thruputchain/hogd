@@ -78,11 +78,6 @@ namespace hogd {
 class RcqPeekHeadAfterSiblingCommitTest : public ::testing::Test,
                                           public NativeContractTestFramework {
 public:
-  RcqPeekHeadAfterSiblingCommitTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
   void SetUp() override
   {
     auto contract_xdr = make_native_contract(0);

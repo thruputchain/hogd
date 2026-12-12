@@ -240,6 +240,7 @@ TEST(uiobuf, SimpleAppend)
     flat += b;
     v.append(std::move(b));
     ASSERT_TRUE(buf_eq(flat, v.to_vec()));
+    ASSERT_EQ(v.nbytes(), flat.size());
   }
 
   x23::BufView flatview(flat);
@@ -252,6 +253,7 @@ TEST(uiobuf, SimpleAppend)
     flatview = flatview.subspan(sz);
     v.trim(sz);
     EXPECT_TRUE(buf_eq(flatview, v.to_vec()));
+    EXPECT_EQ(v.nbytes(), flatview.size());
   }
 }
 
@@ -309,6 +311,8 @@ TEST(uiobuf, Swap)
     flatview = flatview.subspan(sz);
     EXPECT_TRUE(buf_eq(flatview, v2.to_vec()));
     EXPECT_TRUE(buf_eq(flatview, v.to_vec()));
+    EXPECT_EQ(v2.nbytes(), flatview.size());
+    EXPECT_EQ(v.nbytes(), flatview.size());
   }
 }
 

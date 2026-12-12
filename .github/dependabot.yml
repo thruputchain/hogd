@@ -1,0 +1,25 @@
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /hogd/rust
+    schedule:
+      interval: weekly
+    # Keep in sync with hogd/rust/.cargo/cooldown.toml.
+    cooldown:
+      default-days: 8
+    open-pull-requests-limit: 3
+    groups:
+      rust-dependencies:
+        patterns: ["*"]
+  - package-ecosystem: github-actions
+    directories:
+      - /
+      - /.github/actions/*
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 8
+    open-pull-requests-limit: 3
+    groups:
+      actions:
+        patterns: ["*"]

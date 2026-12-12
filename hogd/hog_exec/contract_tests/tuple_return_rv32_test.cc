@@ -15,6 +15,7 @@
 #include "hogd/base/types.h"
 #include "hogd/hog_exec/common/status.h"
 #include "hogd/hog_exec/components/contract_trait.h"
+#include "hogd/hog_exec/components/method_id.h"
 #include "hogd/hog_exec/components/serialize_calldata.h"
 #include "hogd/hog_exec/precompiles/native_contract_builder.h"
 #include "hogd/hog_exec/runtime/contract_trait_client.h"
@@ -24,7 +25,6 @@
 #include "hogd/hog_exec/runtime/native_syscall_context.h"
 #include "hogd/hog_exec/runtime/runtime.h"
 #include "hogd/hog_exec/runtime/rv32/rv32_contract.h"
-#include "rpc_types.hh"
 #include "transaction.hh"
 #include "types.hh"
 #include "x23/async.h"
@@ -45,11 +45,6 @@ namespace hogd {
 class TupleReturnRv32Test : public ::testing::Test,
                             public NativeContractTestFramework {
 public:
-  TupleReturnRv32Test()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
   template<StringLiteral MethodName, typename Expect, typename... Args>
   static x23::Async<InvokeStatus<void>>
   check_result(NativeSyscallContext &ctx, Expect const &expected, Args... args)
@@ -375,6 +370,25 @@ protected:
             {ContractType::kRv32, {rv32_context.release(), true}}});
   }
 
+  // Runs native method `method_id`, which invokes the rv32 contract and
+  // checks what it returns, as a root transaction, then commits it.
+  void run_and_commit(MethodID method_id, Calldata calldata = {})
+  {
+    auto handler = make_new_system_call_handler(
+        Transaction{.invocation =
+                        Invocation{.invoked_address = kNativeContractAddress,
+                                   .entrypoint =
+                                       entrypoint_from_method_id(method_id),
+                                   .gas_limit = kDefaultMaxTxGas,
+                                   .calldata = std::move(calldata)},
+                    .uniquifier = make_new_uniquifier()},
+        *multiplexed_context_);
+    auto res = handler.root_invoke()();
+    ASSERT_TRUE(res.is_root_success());
+    auto commit_res = handler.try_commit_transaction()();
+    ASSERT_EQ(commit_res, ExecResult::ExecResultOK);
+  }
+
   constexpr static ContractAddress kRv32ContractAddress =
       make_contract_address(0);
   constexpr static ContractAddress kNativeContractAddress =
@@ -389,24 +403,11 @@ protected:
 //
 TEST_F(TupleReturnRv32Test, BasicTwoTuple)
 {
-  auto handler = make_new_system_call_handler(
-      Transaction{
-          .invocation =
-              Invocation{
-                  .invoked_address = kNativeContractAddress,
-                  .entrypoint = entrypoint_from_method_id(0),
-                  .gas_limit = kDefaultMaxTxGas,
-                  .calldata =
-                      Serializer<
-                          NativeContractBuilder::kDefaultSerializationFormat>::
-                          serialize(std::make_tuple(0U))
-                              .value()},
-          .uniquifier = make_new_uniquifier()},
-      *multiplexed_context_);
-  auto res = handler.root_invoke()();
-  ASSERT_TRUE(res.is_root_success());
-  auto commit_res = handler.try_commit_transaction()();
-  ASSERT_EQ(commit_res, ExecResult::ExecResultOK);
+  run_and_commit(
+      0,
+      Serializer<NativeContractBuilder::kDefaultSerializationFormat>::serialize(
+          std::make_tuple(0U))
+          .value());
 }
 
 //
@@ -414,24 +415,11 @@ TEST_F(TupleReturnRv32Test, BasicTwoTuple)
 //
 TEST_F(TupleReturnRv32Test, NestedTuple)
 {
-  auto handler = make_new_system_call_handler(
-      Transaction{
-          .invocation =
-              Invocation{
-                  .invoked_address = kNativeContractAddress,
-                  .entrypoint = entrypoint_from_method_id(1),
-                  .gas_limit = kDefaultMaxTxGas,
-                  .calldata =
-                      Serializer<
-                          NativeContractBuilder::kDefaultSerializationFormat>::
-                          serialize(std::make_tuple(0U))
-                              .value()},
-          .uniquifier = make_new_uniquifier()},
-      *multiplexed_context_);
-  auto res = handler.root_invoke()();
-  ASSERT_TRUE(res.is_root_success());
-  auto commit_res = handler.try_commit_transaction()();
-  ASSERT_EQ(commit_res, ExecResult::ExecResultOK);
+  run_and_commit(
+      1,
+      Serializer<NativeContractBuilder::kDefaultSerializationFormat>::serialize(
+          std::make_tuple(0U))
+          .value());
 }
 
 //
@@ -439,18 +427,7 @@ TEST_F(TupleReturnRv32Test, NestedTuple)
 //
 TEST_F(TupleReturnRv32Test, SingleElementTuple)
 {
-  auto handler = make_new_system_call_handler(
-      Transaction{.invocation =
-                      Invocation{.invoked_address = kNativeContractAddress,
-                                 .entrypoint = entrypoint_from_method_id(2),
-                                 .gas_limit = kDefaultMaxTxGas,
-                                 .calldata = {}},
-                  .uniquifier = make_new_uniquifier()},
-      *multiplexed_context_);
-  auto res = handler.root_invoke()();
-  ASSERT_TRUE(res.is_root_success());
-  auto commit_res = handler.try_commit_transaction()();
-  ASSERT_EQ(commit_res, ExecResult::ExecResultOK);
+  run_and_commit(2);
 }
 
 //
@@ -458,18 +435,7 @@ TEST_F(TupleReturnRv32Test, SingleElementTuple)
 //
 TEST_F(TupleReturnRv32Test, ThreeElementTuple)
 {
-  auto handler = make_new_system_call_handler(
-      Transaction{.invocation =
-                      Invocation{.invoked_address = kNativeContractAddress,
-                                 .entrypoint = entrypoint_from_method_id(3),
-                                 .gas_limit = kDefaultMaxTxGas,
-                                 .calldata = {}},
-                  .uniquifier = make_new_uniquifier()},
-      *multiplexed_context_);
-  auto res = handler.root_invoke()();
-  ASSERT_TRUE(res.is_root_success());
-  auto commit_res = handler.try_commit_transaction()();
-  ASSERT_EQ(commit_res, ExecResult::ExecResultOK);
+  run_and_commit(3);
 }
 
 //
@@ -477,18 +443,7 @@ TEST_F(TupleReturnRv32Test, ThreeElementTuple)
 //
 TEST_F(TupleReturnRv32Test, DeeplyNested)
 {
-  auto handler = make_new_system_call_handler(
-      Transaction{.invocation =
-                      Invocation{.invoked_address = kNativeContractAddress,
-                                 .entrypoint = entrypoint_from_method_id(4),
-                                 .gas_limit = kDefaultMaxTxGas,
-                                 .calldata = {}},
-                  .uniquifier = make_new_uniquifier()},
-      *multiplexed_context_);
-  auto res = handler.root_invoke()();
-  ASSERT_TRUE(res.is_root_success());
-  auto commit_res = handler.try_commit_transaction()();
-  ASSERT_EQ(commit_res, ExecResult::ExecResultOK);
+  run_and_commit(4);
 }
 
 //
@@ -496,18 +451,7 @@ TEST_F(TupleReturnRv32Test, DeeplyNested)
 //
 TEST_F(TupleReturnRv32Test, TupleWithFixedArray)
 {
-  auto handler = make_new_system_call_handler(
-      Transaction{.invocation =
-                      Invocation{.invoked_address = kNativeContractAddress,
-                                 .entrypoint = entrypoint_from_method_id(5),
-                                 .gas_limit = kDefaultMaxTxGas,
-                                 .calldata = {}},
-                  .uniquifier = make_new_uniquifier()},
-      *multiplexed_context_);
-  auto res = handler.root_invoke()();
-  ASSERT_TRUE(res.is_root_success());
-  auto commit_res = handler.try_commit_transaction()();
-  ASSERT_EQ(commit_res, ExecResult::ExecResultOK);
+  run_and_commit(5);
 }
 
 //
@@ -515,18 +459,7 @@ TEST_F(TupleReturnRv32Test, TupleWithFixedArray)
 //
 TEST_F(TupleReturnRv32Test, TupleWithVariableArray)
 {
-  auto handler = make_new_system_call_handler(
-      Transaction{.invocation =
-                      Invocation{.invoked_address = kNativeContractAddress,
-                                 .entrypoint = entrypoint_from_method_id(6),
-                                 .gas_limit = kDefaultMaxTxGas,
-                                 .calldata = {}},
-                  .uniquifier = make_new_uniquifier()},
-      *multiplexed_context_);
-  auto res = handler.root_invoke()();
-  ASSERT_TRUE(res.is_root_success());
-  auto commit_res = handler.try_commit_transaction()();
-  ASSERT_EQ(commit_res, ExecResult::ExecResultOK);
+  run_and_commit(6);
 }
 
 //
@@ -534,18 +467,7 @@ TEST_F(TupleReturnRv32Test, TupleWithVariableArray)
 //
 TEST_F(TupleReturnRv32Test, NestedArrays)
 {
-  auto handler = make_new_system_call_handler(
-      Transaction{.invocation =
-                      Invocation{.invoked_address = kNativeContractAddress,
-                                 .entrypoint = entrypoint_from_method_id(7),
-                                 .gas_limit = kDefaultMaxTxGas,
-                                 .calldata = {}},
-                  .uniquifier = make_new_uniquifier()},
-      *multiplexed_context_);
-  auto res = handler.root_invoke()();
-  ASSERT_TRUE(res.is_root_success());
-  auto commit_res = handler.try_commit_transaction()();
-  ASSERT_EQ(commit_res, ExecResult::ExecResultOK);
+  run_and_commit(7);
 }
 
 //
@@ -553,18 +475,7 @@ TEST_F(TupleReturnRv32Test, NestedArrays)
 //
 TEST_F(TupleReturnRv32Test, ArrayOfTuples)
 {
-  auto handler = make_new_system_call_handler(
-      Transaction{.invocation =
-                      Invocation{.invoked_address = kNativeContractAddress,
-                                 .entrypoint = entrypoint_from_method_id(8),
-                                 .gas_limit = kDefaultMaxTxGas,
-                                 .calldata = {}},
-                  .uniquifier = make_new_uniquifier()},
-      *multiplexed_context_);
-  auto res = handler.root_invoke()();
-  ASSERT_TRUE(res.is_root_success());
-  auto commit_res = handler.try_commit_transaction()();
-  ASSERT_EQ(commit_res, ExecResult::ExecResultOK);
+  run_and_commit(8);
 }
 
 //
@@ -572,18 +483,7 @@ TEST_F(TupleReturnRv32Test, ArrayOfTuples)
 //
 TEST_F(TupleReturnRv32Test, NestedArray2D)
 {
-  auto handler = make_new_system_call_handler(
-      Transaction{.invocation =
-                      Invocation{.invoked_address = kNativeContractAddress,
-                                 .entrypoint = entrypoint_from_method_id(9),
-                                 .gas_limit = kDefaultMaxTxGas,
-                                 .calldata = {}},
-                  .uniquifier = make_new_uniquifier()},
-      *multiplexed_context_);
-  auto res = handler.root_invoke()();
-  ASSERT_TRUE(res.is_root_success());
-  auto commit_res = handler.try_commit_transaction()();
-  ASSERT_EQ(commit_res, ExecResult::ExecResultOK);
+  run_and_commit(9);
 }
 
 //
@@ -591,18 +491,7 @@ TEST_F(TupleReturnRv32Test, NestedArray2D)
 //
 TEST_F(TupleReturnRv32Test, NestedArray3D)
 {
-  auto handler = make_new_system_call_handler(
-      Transaction{.invocation =
-                      Invocation{.invoked_address = kNativeContractAddress,
-                                 .entrypoint = entrypoint_from_method_id(10),
-                                 .gas_limit = kDefaultMaxTxGas,
-                                 .calldata = {}},
-                  .uniquifier = make_new_uniquifier()},
-      *multiplexed_context_);
-  auto res = handler.root_invoke()();
-  ASSERT_TRUE(res.is_root_success());
-  auto commit_res = handler.try_commit_transaction()();
-  ASSERT_EQ(commit_res, ExecResult::ExecResultOK);
+  run_and_commit(10);
 }
 
 //
@@ -610,18 +499,7 @@ TEST_F(TupleReturnRv32Test, NestedArray3D)
 //
 TEST_F(TupleReturnRv32Test, DeeplyNestedArray)
 {
-  auto handler = make_new_system_call_handler(
-      Transaction{.invocation =
-                      Invocation{.invoked_address = kNativeContractAddress,
-                                 .entrypoint = entrypoint_from_method_id(11),
-                                 .gas_limit = kDefaultMaxTxGas,
-                                 .calldata = {}},
-                  .uniquifier = make_new_uniquifier()},
-      *multiplexed_context_);
-  auto res = handler.root_invoke()();
-  ASSERT_TRUE(res.is_root_success());
-  auto commit_res = handler.try_commit_transaction()();
-  ASSERT_EQ(commit_res, ExecResult::ExecResultOK);
+  run_and_commit(11);
 }
 
 //
@@ -629,18 +507,7 @@ TEST_F(TupleReturnRv32Test, DeeplyNestedArray)
 //
 TEST_F(TupleReturnRv32Test, TupleWithOption)
 {
-  auto handler = make_new_system_call_handler(
-      Transaction{.invocation =
-                      Invocation{.invoked_address = kNativeContractAddress,
-                                 .entrypoint = entrypoint_from_method_id(12),
-                                 .gas_limit = kDefaultMaxTxGas,
-                                 .calldata = {}},
-                  .uniquifier = make_new_uniquifier()},
-      *multiplexed_context_);
-  auto res = handler.root_invoke()();
-  ASSERT_TRUE(res.is_root_success());
-  auto commit_res = handler.try_commit_transaction()();
-  ASSERT_EQ(commit_res, ExecResult::ExecResultOK);
+  run_and_commit(12);
 }
 
 //
@@ -648,18 +515,7 @@ TEST_F(TupleReturnRv32Test, TupleWithOption)
 //
 TEST_F(TupleReturnRv32Test, TupleAllOptional)
 {
-  auto handler = make_new_system_call_handler(
-      Transaction{.invocation =
-                      Invocation{.invoked_address = kNativeContractAddress,
-                                 .entrypoint = entrypoint_from_method_id(13),
-                                 .gas_limit = kDefaultMaxTxGas,
-                                 .calldata = {}},
-                  .uniquifier = make_new_uniquifier()},
-      *multiplexed_context_);
-  auto res = handler.root_invoke()();
-  ASSERT_TRUE(res.is_root_success());
-  auto commit_res = handler.try_commit_transaction()();
-  ASSERT_EQ(commit_res, ExecResult::ExecResultOK);
+  run_and_commit(13);
 }
 
 //
@@ -667,18 +523,7 @@ TEST_F(TupleReturnRv32Test, TupleAllOptional)
 //
 TEST_F(TupleReturnRv32Test, NestedOptionTuple)
 {
-  auto handler = make_new_system_call_handler(
-      Transaction{.invocation =
-                      Invocation{.invoked_address = kNativeContractAddress,
-                                 .entrypoint = entrypoint_from_method_id(14),
-                                 .gas_limit = kDefaultMaxTxGas,
-                                 .calldata = {}},
-                  .uniquifier = make_new_uniquifier()},
-      *multiplexed_context_);
-  auto res = handler.root_invoke()();
-  ASSERT_TRUE(res.is_root_success());
-  auto commit_res = handler.try_commit_transaction()();
-  ASSERT_EQ(commit_res, ExecResult::ExecResultOK);
+  run_and_commit(14);
 }
 
 //
@@ -686,18 +531,7 @@ TEST_F(TupleReturnRv32Test, NestedOptionTuple)
 //
 TEST_F(TupleReturnRv32Test, KitchenSink)
 {
-  auto handler = make_new_system_call_handler(
-      Transaction{.invocation =
-                      Invocation{.invoked_address = kNativeContractAddress,
-                                 .entrypoint = entrypoint_from_method_id(15),
-                                 .gas_limit = kDefaultMaxTxGas,
-                                 .calldata = {}},
-                  .uniquifier = make_new_uniquifier()},
-      *multiplexed_context_);
-  auto res = handler.root_invoke()();
-  ASSERT_TRUE(res.is_root_success());
-  auto commit_res = handler.try_commit_transaction()();
-  ASSERT_EQ(commit_res, ExecResult::ExecResultOK);
+  run_and_commit(15);
 }
 
 //
@@ -705,18 +539,7 @@ TEST_F(TupleReturnRv32Test, KitchenSink)
 //
 TEST_F(TupleReturnRv32Test, ArraysAndTuples)
 {
-  auto handler = make_new_system_call_handler(
-      Transaction{.invocation =
-                      Invocation{.invoked_address = kNativeContractAddress,
-                                 .entrypoint = entrypoint_from_method_id(16),
-                                 .gas_limit = kDefaultMaxTxGas,
-                                 .calldata = {}},
-                  .uniquifier = make_new_uniquifier()},
-      *multiplexed_context_);
-  auto res = handler.root_invoke()();
-  ASSERT_TRUE(res.is_root_success());
-  auto commit_res = handler.try_commit_transaction()();
-  ASSERT_EQ(commit_res, ExecResult::ExecResultOK);
+  run_and_commit(16);
 }
 
 //
@@ -724,18 +547,7 @@ TEST_F(TupleReturnRv32Test, ArraysAndTuples)
 //
 TEST_F(TupleReturnRv32Test, TupleWithNestedArray)
 {
-  auto handler = make_new_system_call_handler(
-      Transaction{.invocation =
-                      Invocation{.invoked_address = kNativeContractAddress,
-                                 .entrypoint = entrypoint_from_method_id(17),
-                                 .gas_limit = kDefaultMaxTxGas,
-                                 .calldata = {}},
-                  .uniquifier = make_new_uniquifier()},
-      *multiplexed_context_);
-  auto res = handler.root_invoke()();
-  ASSERT_TRUE(res.is_root_success());
-  auto commit_res = handler.try_commit_transaction()();
-  ASSERT_EQ(commit_res, ExecResult::ExecResultOK);
+  run_and_commit(17);
 }
 
 //
@@ -743,18 +555,7 @@ TEST_F(TupleReturnRv32Test, TupleWithNestedArray)
 //
 TEST_F(TupleReturnRv32Test, Tuple8Elements)
 {
-  auto handler = make_new_system_call_handler(
-      Transaction{.invocation =
-                      Invocation{.invoked_address = kNativeContractAddress,
-                                 .entrypoint = entrypoint_from_method_id(18),
-                                 .gas_limit = kDefaultMaxTxGas,
-                                 .calldata = {}},
-                  .uniquifier = make_new_uniquifier()},
-      *multiplexed_context_);
-  auto res = handler.root_invoke()();
-  ASSERT_TRUE(res.is_root_success());
-  auto commit_res = handler.try_commit_transaction()();
-  ASSERT_EQ(commit_res, ExecResult::ExecResultOK);
+  run_and_commit(18);
 }
 
 //
@@ -762,18 +563,7 @@ TEST_F(TupleReturnRv32Test, Tuple8Elements)
 //
 TEST_F(TupleReturnRv32Test, Tuple16Elements)
 {
-  auto handler = make_new_system_call_handler(
-      Transaction{.invocation =
-                      Invocation{.invoked_address = kNativeContractAddress,
-                                 .entrypoint = entrypoint_from_method_id(19),
-                                 .gas_limit = kDefaultMaxTxGas,
-                                 .calldata = {}},
-                  .uniquifier = make_new_uniquifier()},
-      *multiplexed_context_);
-  auto res = handler.root_invoke()();
-  ASSERT_TRUE(res.is_root_success());
-  auto commit_res = handler.try_commit_transaction()();
-  ASSERT_EQ(commit_res, ExecResult::ExecResultOK);
+  run_and_commit(19);
 }
 
 //
@@ -781,18 +571,7 @@ TEST_F(TupleReturnRv32Test, Tuple16Elements)
 //
 TEST_F(TupleReturnRv32Test, EmptyTuple)
 {
-  auto handler = make_new_system_call_handler(
-      Transaction{.invocation =
-                      Invocation{.invoked_address = kNativeContractAddress,
-                                 .entrypoint = entrypoint_from_method_id(20),
-                                 .gas_limit = kDefaultMaxTxGas,
-                                 .calldata = {}},
-                  .uniquifier = make_new_uniquifier()},
-      *multiplexed_context_);
-  auto res = handler.root_invoke()();
-  ASSERT_TRUE(res.is_root_success());
-  auto commit_res = handler.try_commit_transaction()();
-  ASSERT_EQ(commit_res, ExecResult::ExecResultOK);
+  run_and_commit(20);
 }
 
 //
@@ -800,18 +579,7 @@ TEST_F(TupleReturnRv32Test, EmptyTuple)
 //
 TEST_F(TupleReturnRv32Test, TupleWithBytes)
 {
-  auto handler = make_new_system_call_handler(
-      Transaction{.invocation =
-                      Invocation{.invoked_address = kNativeContractAddress,
-                                 .entrypoint = entrypoint_from_method_id(21),
-                                 .gas_limit = kDefaultMaxTxGas,
-                                 .calldata = {}},
-                  .uniquifier = make_new_uniquifier()},
-      *multiplexed_context_);
-  auto res = handler.root_invoke()();
-  ASSERT_TRUE(res.is_root_success());
-  auto commit_res = handler.try_commit_transaction()();
-  ASSERT_EQ(commit_res, ExecResult::ExecResultOK);
+  run_and_commit(21);
 }
 
 //
@@ -819,18 +587,7 @@ TEST_F(TupleReturnRv32Test, TupleWithBytes)
 //
 TEST_F(TupleReturnRv32Test, TupleWithVariableBytes)
 {
-  auto handler = make_new_system_call_handler(
-      Transaction{.invocation =
-                      Invocation{.invoked_address = kNativeContractAddress,
-                                 .entrypoint = entrypoint_from_method_id(22),
-                                 .gas_limit = kDefaultMaxTxGas,
-                                 .calldata = {}},
-                  .uniquifier = make_new_uniquifier()},
-      *multiplexed_context_);
-  auto res = handler.root_invoke()();
-  ASSERT_TRUE(res.is_root_success());
-  auto commit_res = handler.try_commit_transaction()();
-  ASSERT_EQ(commit_res, ExecResult::ExecResultOK);
+  run_and_commit(22);
 }
 
 //
@@ -838,18 +595,7 @@ TEST_F(TupleReturnRv32Test, TupleWithVariableBytes)
 //
 TEST_F(TupleReturnRv32Test, NestedBytesArray)
 {
-  auto handler = make_new_system_call_handler(
-      Transaction{.invocation =
-                      Invocation{.invoked_address = kNativeContractAddress,
-                                 .entrypoint = entrypoint_from_method_id(23),
-                                 .gas_limit = kDefaultMaxTxGas,
-                                 .calldata = {}},
-                  .uniquifier = make_new_uniquifier()},
-      *multiplexed_context_);
-  auto res = handler.root_invoke()();
-  ASSERT_TRUE(res.is_root_success());
-  auto commit_res = handler.try_commit_transaction()();
-  ASSERT_EQ(commit_res, ExecResult::ExecResultOK);
+  run_and_commit(23);
 }
 
 //
@@ -857,18 +603,7 @@ TEST_F(TupleReturnRv32Test, NestedBytesArray)
 //
 TEST_F(TupleReturnRv32Test, TupleArrayOption)
 {
-  auto handler = make_new_system_call_handler(
-      Transaction{.invocation =
-                      Invocation{.invoked_address = kNativeContractAddress,
-                                 .entrypoint = entrypoint_from_method_id(24),
-                                 .gas_limit = kDefaultMaxTxGas,
-                                 .calldata = {}},
-                  .uniquifier = make_new_uniquifier()},
-      *multiplexed_context_);
-  auto res = handler.root_invoke()();
-  ASSERT_TRUE(res.is_root_success());
-  auto commit_res = handler.try_commit_transaction()();
-  ASSERT_EQ(commit_res, ExecResult::ExecResultOK);
+  run_and_commit(24);
 }
 
 //
@@ -876,18 +611,7 @@ TEST_F(TupleReturnRv32Test, TupleArrayOption)
 //
 TEST_F(TupleReturnRv32Test, NestedEverything)
 {
-  auto handler = make_new_system_call_handler(
-      Transaction{.invocation =
-                      Invocation{.invoked_address = kNativeContractAddress,
-                                 .entrypoint = entrypoint_from_method_id(25),
-                                 .gas_limit = kDefaultMaxTxGas,
-                                 .calldata = {}},
-                  .uniquifier = make_new_uniquifier()},
-      *multiplexed_context_);
-  auto res = handler.root_invoke()();
-  ASSERT_TRUE(res.is_root_success());
-  auto commit_res = handler.try_commit_transaction()();
-  ASSERT_EQ(commit_res, ExecResult::ExecResultOK);
+  run_and_commit(25);
 }
 
 // NOLINTEND(bugprone-unchecked-optional-access)

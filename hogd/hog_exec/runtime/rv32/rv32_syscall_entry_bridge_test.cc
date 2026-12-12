@@ -4,6 +4,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <expected>
 #include <initializer_list>
 #include <memory>
@@ -13,6 +14,7 @@
 #include <utility>
 #include <vector>
 
+#include "auth_claim.hh"
 #include "contract.hh"
 #include "ffi_enums.hh"
 #include "hogd/base/types.h"
@@ -29,9 +31,10 @@
 #include "hogd/hog_exec/runtime/rv32/syscall_bridge.h"
 #include "hogd/hog_exec/runtime/rv32/threaded_machine.h"
 #include "hogd/hog_exec/runtime/syscall_entry.h"
+#include "hogd/hog_exec/runtime/syscall_inner.h"
+#include "hogd/hog_exec/runtime/syscall_types.h"
 #include "invoke_args.hh"
 #include "invoke_flag.hh"
-#include "rpc_types.hh"
 #include "syscall.hh"
 #include "syscall_error.hh"
 #include "transaction.hh"
@@ -130,12 +133,6 @@ make_syscall_program(std::initializer_list<int32_t> arg_regs)
 // NOLINTNEXTLINE(misc-multiple-inheritance)
 class Rv32SyscallEntryBridgeTest : public ::testing::Test,
                                    public NativeContractTestFramework {
-public:
-  Rv32SyscallEntryBridgeTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
 protected:
   void SetUp() override { runtime_context_ = make_hog_exec_context(); }
 
@@ -375,6 +372,75 @@ TEST_F(Rv32SyscallEntryBridgeTest, U256SqrtExactBudgetFaults)
     EXPECT_EQ(result.gas_consumed, cost);
     EXPECT_NE(memory, untouched);
   }
+}
+
+// ML-DSA-65 registration pays its key-copy price on every path (#4936).
+TEST_F(Rv32SyscallEntryBridgeTest, ChangePublicKeyRegistrationChargesMlDsa65)
+{
+  constexpr uint32_t kSchemeAddress = 64;
+  constexpr uint32_t kWeightAddress = 68;
+  constexpr uint32_t kKeyAddress = 128;
+  auto charge = [&](CryptographicScheme scheme, uint32_t key_len,
+                    uint32_t index, SyscallErrorCode expected_code) {
+    std::vector<uint8_t> memory(kKeyAddress + key_len, 0x5A);
+    const int32_t scheme_value = std::to_underlying(scheme);
+    const uint32_t weight = 1;
+    std::memcpy(memory.data() + kSchemeAddress, &scheme_value,
+                sizeof(scheme_value));
+    std::memcpy(memory.data() + kWeightAddress, &weight, sizeof(weight));
+    const std::array<uint32_t, 6> words = {
+        static_cast<uint32_t>(SyscallNo::kChangePublicKeyRegistration),
+        index,
+        kSchemeAddress,
+        kKeyAddress,
+        key_len,
+        kWeightAddress};
+    auto handler = make_handler();
+    auto stashed_trace = start_frame(handler);
+    const auto result =
+        call_bridge(memory, handler, kPlentyOfGas, make_ecall_args(words));
+    finish_frame(handler, std::move(stashed_trace));
+    EXPECT_EQ(result.status, rv32::HostStatus::kContinue);
+    EXPECT_EQ(result.continue_value(), static_cast<uint32_t>(expected_code));
+    return result.gas_consumed;
+  };
+  constexpr auto kOk = SyscallErrorCode::kSyscallErrorCodeNone;
+
+  EXPECT_EQ(charge(CryptographicScheme::MlDsa65, sizeof(MlDsa65PublicKey), 0,
+                   kOk),
+            kSyscallBaseCost + kChangePublicKeyRegistrationMlDsa65Cost);
+  EXPECT_EQ(charge(CryptographicScheme::MlDsa65, sizeof(MlDsa65PublicKey),
+                   kMaxSigners,
+                   SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput),
+            kSyscallBaseCost + kChangePublicKeyRegistrationMlDsa65Cost);
+  EXPECT_EQ(charge(CryptographicScheme::Ed25519, sizeof(Ed25519PublicKey), 0,
+                   kOk),
+            kSyscallBaseCost);
+}
+
+// A frame that cannot pay for the ML-DSA-65 key copy runs out of gas.
+TEST_F(Rv32SyscallEntryBridgeTest, ChangePublicKeyRegistrationMlDsa65LowGas)
+{
+  const std::vector<std::byte> key(sizeof(MlDsa65PublicKey));
+  const int32_t scheme = std::to_underlying(CryptographicScheme::MlDsa65);
+  const uint32_t weight = 1;
+  const WrappedGasAmount cost{kChangePublicKeyRegistrationMlDsa65Cost};
+  auto handler = make_handler();
+  auto stashed_trace = start_frame(handler);
+
+  const auto [low_status, low_gas] =
+      syscall_ChangePublicKeyRegistration_inner(handler, cost, 0, &scheme, key,
+                                                &weight);
+  ASSERT_FALSE(low_status.has_value());
+  EXPECT_EQ(low_status.error().code(), HostFnErrorCode::OutOfGas);
+  EXPECT_EQ(low_gas.get(), cost.get());
+
+  const auto [status, gas] = syscall_ChangePublicKeyRegistration_inner(
+      handler, WrappedGasAmount{cost.get() + 1}, 0, &scheme, key, &weight);
+  ASSERT_TRUE(status.has_value());
+  EXPECT_EQ(*status, SyscallErrorCode::kSyscallErrorCodeNone);
+  EXPECT_EQ(gas.get(), cost.get());
+  finish_frame(handler, std::move(stashed_trace));
 }
 
 // The two MulDivRem calls, on one example at each width, W bits in `width`
