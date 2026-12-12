@@ -257,6 +257,40 @@ TEST_F(IndexerTest, GetTransactionsReturnsAllRegardlessOfAddress)
   EXPECT_EQ(page.transactions.size(), 2);
 }
 
+// A page of large transaction bodies ends at the byte budget, not the entry
+// limit, and the cursor resumes with the remaining transactions.
+TEST_F(IndexerTest, GetTransactionsPageStopsAtByteBudget)
+{
+  for (uint8_t i = 0; i < 3; ++i) {
+    ProposedTransaction body{};
+    body.signed_tx.tx.uniquifier.nonce = i;
+    body.signed_tx.tx.invocation.calldata.resize(
+        IndexDB::kTransactionPageMaxBytes / 3);
+    TxEventLog log{};
+    log.tx_hash = sha256(body.signed_tx.tx);
+    ingest_legacy_events(10 + i, TxEventLogBatch{log},
+                         ProposedTransactionBatch{body})();
+  }
+
+  TransactionQuery query{};
+  query.order = IterationOrder::IterationOrderAscending;
+  query.anchor.kind(BlockAnchorKind::AnchorAtBeginning);
+  query.limit = 0;
+
+  TransactionPage page =
+      unwrap_page(block_explorer_->get_transactions(query)());
+  ASSERT_EQ(page.transactions.size(), 2);
+  EXPECT_EQ(page.transactions[0].height, 10);
+  EXPECT_EQ(page.transactions[1].height, 11);
+  ASSERT_FALSE(page.cursor.empty());
+
+  query.cursor = page.cursor;
+  page = unwrap_page(block_explorer_->get_transactions(query)());
+  ASSERT_EQ(page.transactions.size(), 1);
+  EXPECT_EQ(page.transactions[0].height, 12);
+  EXPECT_TRUE(page.cursor.empty());
+}
+
 TEST_F(IndexerTest, AddressQueryFindsEventlessRootInvocation)
 {
   BlockHeight block_height = 101;

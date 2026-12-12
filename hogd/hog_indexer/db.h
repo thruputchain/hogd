@@ -179,6 +179,10 @@ public:
   // kEventsMaxLimit is capped to that.
   static constexpr std::uint32_t kEventsDefaultLimit = 50;
   static constexpr std::uint32_t kEventsMaxLimit = 200;
+  // get_transactions returns full transaction bodies, so a page also stops
+  // before its stored records exceed this many bytes.  The first record is
+  // always returned, and the cursor resumes after the last one returned.
+  static constexpr std::size_t kTransactionPageMaxBytes = 4 << 20;
   // Genesis is committed directly at height 0. The durable event/indexer
   // stream begins with the first post-genesis block.
   static constexpr BlockHeight kFirstOutboxBlockHeight = 1;

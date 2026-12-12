@@ -2561,8 +2561,11 @@ IndexDB::get_transactions(TransactionQuery const &query) const
   page.transactions.reserve(std::min<std::size_t>(limit, rows.size()));
   Position last_emitted{};
   bool any_emitted = false;
+  std::size_t page_bytes = 0;
   for (TransactionRow &row : rows) {
-    if (page.transactions.size() >= limit) {
+    page_bytes += row.value.size();
+    if (page.transactions.size() >= limit ||
+        (any_emitted && page_bytes > kTransactionPageMaxBytes)) {
       break;
     }
     TxRecord record;
