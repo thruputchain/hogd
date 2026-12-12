@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <cstddef>
 #include <cstring>
 #include <future>
 #include <initializer_list>
@@ -25,6 +26,7 @@
 #include "rpc_types.hh"
 #include "storage_item.hh"
 #include "types.hh"
+#include "x23/serialize.h"
 
 namespace hogd {
 namespace {
@@ -167,6 +169,44 @@ TEST_F(StorageSnapshotCacheTest, PayloadlessKeyTypesAreDistinctEntries)
             meta_item.value());
 }
 
+// stats() is what a reset() will have to free: one entry per key the block
+// loaded, however often it was read afterwards, a key with nothing under it
+// included.
+TEST_F(StorageSnapshotCacheTest, StatsCountFillsNotLookups)
+{
+  EXPECT_EQ(cache_->stats().snapshot_items, 0U);
+  EXPECT_EQ(cache_->stats().snapshot_item_bytes, 0U);
+
+  const AddressAndKey present = contract_data_addrkey(6);
+  seed_bytestring(present, "value-6");
+  const size_t present_bytes =
+      x23::xdr_size(make_bytestring_item(make_bytestring("value-6")));
+  ASSERT_GT(present_bytes, 0U);
+
+  ASSERT_TRUE(cache_->try_get_snapshot_item(present)().has_value());
+  EXPECT_EQ(cache_->stats().snapshot_items, 1U);
+  EXPECT_EQ(cache_->stats().snapshot_item_bytes, present_bytes);
+
+  // A hit, by either key form, fills nothing.
+  ASSERT_TRUE(cache_->try_get_snapshot_item(present)().has_value());
+  ASSERT_TRUE(
+      cache_->try_get_snapshot_item(FrameItemKey::from(present))().has_value());
+  EXPECT_EQ(cache_->stats().snapshot_items, 1U);
+  EXPECT_EQ(cache_->stats().snapshot_item_bytes, present_bytes);
+
+  // A key the snapshot holds nothing under is an entry with no bytes.
+  ASSERT_TRUE(
+      cache_->try_get_snapshot_item(contract_data_addrkey(7))().has_value());
+  EXPECT_EQ(cache_->stats().snapshot_items, 2U);
+  EXPECT_EQ(cache_->stats().snapshot_item_bytes, present_bytes);
+  EXPECT_EQ(cache_->stats().contracts, 0U);
+
+  // NOLINTNEXTLINE(readability-ambiguous-smartptr-reset-call)
+  cache_->reset();
+  EXPECT_EQ(cache_->stats().snapshot_items, 0U);
+  EXPECT_EQ(cache_->stats().snapshot_item_bytes, 0U);
+}
+
 // try_get_deployed_contract() looks up a deployment and then its code, as far
 // as the transaction's loads allow, and reports the loads it took. What it
 // takes and what it returns must depend on the transaction alone, never on
@@ -255,6 +295,36 @@ TEST_F(DeployedContractLookupTest, RecordsItsLoads)
   EXPECT_EQ(warm.size(), 2U);
   EXPECT_TRUE(warm.contains(ContractLoadKey::deployment(addr)));
   EXPECT_TRUE(warm.contains(ContractLoadKey::code(code)));
+}
+
+// A contract counts once it is loaded, not when a deployment naming it is, and
+// not again when a second lookup finds it cached. A hash with no contract
+// under it counts nothing.
+TEST_F(DeployedContractLookupTest, StatsCountContractsLoaded)
+{
+  const ContractAddress addr = address_of(1);
+  const SHA256Hash code = seed_deployment(addr);
+  Contract contract(ContractType::kNative);
+  contract.native_contract_id() =
+      HogexecPrecompiledNativeContracts::kNativeContractNativeToken;
+  const size_t contract_bytes = x23::xdr_size(contract);
+
+  ASSERT_TRUE(cache_->try_get_deployed_contract_hash(addr)().has_value());
+  EXPECT_EQ(cache_->stats().contracts, 0U);
+
+  ASSERT_TRUE(cache_->try_get_contract_entry(code)().has_value());
+  EXPECT_EQ(cache_->stats().contracts, 1U);
+  EXPECT_EQ(cache_->stats().contract_bytes, contract_bytes);
+
+  ASSERT_TRUE(cache_->try_get_contract_entry(code)().has_value());
+  SHA256Hash missing = code;
+  missing[0] ^= 0xff;
+  auto none = cache_->try_get_contract_entry(missing)();
+  ASSERT_TRUE(none.has_value());
+  EXPECT_EQ(none.value(), nullptr);
+  EXPECT_EQ(cache_->stats().contracts, 1U);
+  EXPECT_EQ(cache_->stats().contract_bytes, contract_bytes);
+  EXPECT_EQ(cache_->stats().snapshot_items, 0U);
 }
 
 // With one new load the lookup stops at the code and returns no deployment;

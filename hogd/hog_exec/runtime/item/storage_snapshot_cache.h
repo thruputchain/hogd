@@ -1,6 +1,8 @@
 #pragma once
 
+#include <atomic>
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -9,6 +11,7 @@
 #include <utility>
 
 #include "contract.hh"
+#include "hogd/base/compiler.h"
 #include "hogd/base/network_config_params.h"
 #include "hogd/base/xdr_util.h" // IWYU pragma: keep
 #include "hogd/container/flat_key_set.h"
@@ -159,13 +162,49 @@ public:
     block_execution_context_ = block_execution;
   }
 
+  // What the cache holds: the entries a reset() will free. These count
+  // fills, not lookups, so a key every transaction reads counts once.
+  struct Stats {
+    // Entries in the snapshot item cache. A key the snapshot holds nothing
+    // under is cached too, and counts.
+    uint64_t snapshot_items = 0;
+    // XDR size of the storage items those entries were loaded with; 0 for a
+    // key the snapshot holds nothing under. The retrocausal queue blocks and
+    // concurrent entries an item loads later are not counted.
+    uint64_t snapshot_item_bytes = 0;
+    // Contracts loaded and prepared.
+    uint64_t contracts = 0;
+    // XDR size of those contracts.
+    uint64_t contract_bytes = 0;
+  };
+
+  // Exact once no transaction is loading into the cache; otherwise each field
+  // is some recent value and the fields need not agree with each other.
+  Stats stats() const
+  {
+    return Stats{
+        .snapshot_items = fills_.snapshot_items.load(std::memory_order_relaxed),
+        .snapshot_item_bytes =
+            fills_.snapshot_item_bytes.load(std::memory_order_relaxed),
+        .contracts = fills_.contracts.load(std::memory_order_relaxed),
+        .contract_bytes = fills_.contract_bytes.load(std::memory_order_relaxed),
+    };
+  }
+
   ~StorageSnapshotCache();
 
+  // Frees every entry, one at a time, so this takes time in proportion to
+  // what the block loaded (see stats()). Call it with no lock held that
+  // another block's work needs.
   void reset()
   {
     contract_cache_.unsafe_clear();
     deployment_cache_.unsafe_clear();
     snapshot_item_cache_.unsafe_clear();
+    fills_.snapshot_items.store(0, std::memory_order_relaxed);
+    fills_.snapshot_item_bytes.store(0, std::memory_order_relaxed);
+    fills_.contracts.store(0, std::memory_order_relaxed);
+    fills_.contract_bytes.store(0, std::memory_order_relaxed);
     block_id_ = UINT64_MAX;
     // Poison rather than leave the last block's context behind:
     // get_snapshot_cache() re-arms it, and anything that reads it before then
@@ -231,6 +270,17 @@ private:
       std::allocator<std::pair<const FrameItemKey, SnapshotStorageItem>>,
       std::shared_mutex>
       snapshot_item_cache_;
+
+  // Written on every cache fill, by whichever thread made it. On a cache line
+  // of their own, so those writes do not evict the read-mostly members around
+  // them from the caches of the threads serving hits.
+  struct alignas(kCacheLineSize) Fills {
+    std::atomic<uint64_t> snapshot_items = 0;
+    std::atomic<uint64_t> snapshot_item_bytes = 0;
+    std::atomic<uint64_t> contracts = 0;
+    std::atomic<uint64_t> contract_bytes = 0;
+  };
+  Fills fills_;
 
   BlockID block_id_;
 

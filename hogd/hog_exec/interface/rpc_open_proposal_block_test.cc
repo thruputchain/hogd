@@ -19,6 +19,7 @@
 #include "hogd/hog_exec/runtime/native_contract_test_framework.h"
 #include "hogd/hog_exec/runtime/syscall_handler.h"
 #include "hogd/hog_exec/runtime/test_util/hog_db_wrapper.h"
+#include "hogd/hog_exec/shared.h"
 #include "hogd/hog_mempool/config_hash.h"
 #include "hogd/version.h"
 #include "rpc_types.hh"
@@ -222,6 +223,54 @@ TEST_F(RpcOpenProposalBlockTest, TestOpenProposalBlockMultipleCalls)
                                                    SignedTransaction{})
                 .result(),
             ExecResult::ExecResultSystemError);
+}
+
+//
+// Finishing a block's last open collects it, which records the block's
+// snapshot cache once and returns the cache for the next block. An open that
+// fails hands its cache back too, without recording a block.
+//
+TEST_F(RpcOpenProposalBlockTest, FinishBlockRecordsAndRecyclesSnapshotCache)
+{
+  IntroExecResult exec_result;
+  exec_result.exec_id = 1;
+  exec_result.shards = x23::Vec<ShardCard>{make_shard_card()};
+  exec_result.event = make_event_card();
+  rpc_server_->impl()->init(std::move(exec_result));
+
+  const uint64_t blocks_before = snapshot_cache_reset_seconds_metric.count();
+
+  // Two opens, so the first finish collects nothing.
+  ASSERT_EQ(client_.executorsched_open_proposal_block(1001,
+                                                      kTestBlockExecution),
+            ExecResult::ExecResultOK);
+  ASSERT_EQ(client_.executorsched_open_proposal_block(1001,
+                                                      kTestBlockExecution),
+            ExecResult::ExecResultOK);
+  ASSERT_EQ(client_.executorsched_finish_block(1001), ExecResult::ExecResultOK);
+  EXPECT_EQ(snapshot_cache_reset_seconds_metric.count(), blocks_before);
+  ASSERT_EQ(client_.executorsched_finish_block(1001), ExecResult::ExecResultOK);
+  EXPECT_EQ(snapshot_cache_reset_seconds_metric.count(), blocks_before + 1);
+  EXPECT_EQ(snapshot_cache_block_items_metric.count(), blocks_before + 1);
+  EXPECT_EQ(snapshot_cache_block_item_bytes_metric.count(), blocks_before + 1);
+  EXPECT_EQ(snapshot_cache_block_contracts_metric.count(), blocks_before + 1);
+  EXPECT_EQ(snapshot_cache_block_contract_bytes_metric.count(),
+            blocks_before + 1);
+
+  // The db tip is at height 0, so a block opened at height 5 fails its tip
+  // check after taking the recycled cache.
+  ASSERT_EQ(client_.executorsched_open_proposal_block(
+                1002,
+                BlockExecutionContext{.block_height = 5, .block_timepoint = 1}),
+            ExecResult::ExecResultSystemError);
+  EXPECT_EQ(snapshot_cache_reset_seconds_metric.count(), blocks_before + 1);
+
+  // The cache that open handed back serves the next block.
+  ASSERT_EQ(client_.executorsched_open_proposal_block(1002,
+                                                      kTestBlockExecution),
+            ExecResult::ExecResultOK);
+  ASSERT_EQ(client_.executorsched_finish_block(1002), ExecResult::ExecResultOK);
+  EXPECT_EQ(snapshot_cache_reset_seconds_metric.count(), blocks_before + 2);
 }
 
 //

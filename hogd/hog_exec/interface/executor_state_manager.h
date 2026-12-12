@@ -70,13 +70,28 @@ private:
   // result so far and whether this caller took the last reference.
   x23::Async<std::pair<ExecResult, bool>> remove_block_locked(BlockID block_id);
 
+  // The active_blocks_lock_ halves of open_block() and gc_executor_context(),
+  // split out for the same reason. Each also hands back the snapshot cache it
+  // is finished with, if any, for its caller to recycle once the lock is
+  // released: open_block_locked() the one a failed open took and never
+  // installed, gc_executor_context_locked() the collected block's.
+  x23::Async<std::pair<ExecResult, std::unique_ptr<StorageSnapshotCache>>>
+  open_block_locked(BlockID block_id, ExecutionMode mode,
+                    BlockExecutionContext block_execution);
+  x23::Async<
+      std::pair<SystemStatus<void>, std::unique_ptr<StorageSnapshotCache>>>
+  gc_executor_context_locked(BlockID block_id);
+
+  // Resets a cache no block is using any more and keeps it for a later block.
+  // The reset frees every entry the block loaded, one at a time, so this must
+  // run with active_blocks_lock_ released: every open, close and first lookup
+  // of every other block waits on that lock.
   void
-  stash_snapshot_cache(std::unique_ptr<StorageSnapshotCache> snapshot_cache,
-                       x23::CoroGuard const &g);
+  recycle_snapshot_cache(std::unique_ptr<StorageSnapshotCache> snapshot_cache);
+  // A cache for [block_id]: a recycled one if any is free, else a new one.
   std::unique_ptr<StorageSnapshotCache>
   get_snapshot_cache(BlockID block_id,
-                     BlockExecutionContext const &block_execution,
-                     x23::CoroGuard const &g);
+                     BlockExecutionContext const &block_execution);
 
   struct ActiveBlock {
     ActiveBlock(ExecutionMode mode, BlockID block_id, DatabaseProxy &db_proxy,
@@ -93,6 +108,10 @@ private:
 
   std::unordered_map<BlockID, ActiveBlock> active_blocks_;
   constexpr static size_t kMaxCachedSnapshotCaches = 16;
+  // Guards free_snapshot_caches_. Its own lock rather than active_blocks_lock_
+  // so a cache can be returned without queueing behind block opens, and a
+  // std::mutex because it is never held across a suspension.
+  std::mutex free_snapshot_caches_lock_;
   std::vector<std::unique_ptr<StorageSnapshotCache>> free_snapshot_caches_;
 
   struct ContextCache {
