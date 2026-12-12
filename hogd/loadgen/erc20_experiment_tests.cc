@@ -334,7 +334,7 @@ TEST_F(ERC20ExperimentTest, Ed25519ExperimentKeepsItsBytes)
     return encode_hex(std::as_bytes(std::span(h)));
   };
   EXPECT_EQ(hex(sha256(result->genesis_configuration)),
-            "49dffa3e448daa75b2b882a59a6d56ee8da69234abe289b2ddb084f3d02200e4");
+            "94748a877cf482a510395b07cda1cefc514c5e54b1779b95668ba2bcf16514e8");
   EXPECT_EQ(hex(sha256(result->genesis_ceremony_txs)),
             "78b73938744d982a23ef65f016f812fe84259e0d2cf9ebd840569194dbb4b7d9");
   EXPECT_EQ(hex(sha256(result->initialization_txs)),

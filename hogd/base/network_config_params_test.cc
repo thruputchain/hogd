@@ -17,7 +17,7 @@
 namespace hogd {
 
 // Wire names, spelled out so a rename has to be made here too.
-constexpr std::array<std::pair<ConfigParamID, std::string_view>, 20> kNames{{
+constexpr std::array<std::pair<ConfigParamID, std::string_view>, 21> kNames{{
     {ConfigParamID::kConfigParamMaxSHA256Buffers, "max_sha256_buffers"},
     {ConfigParamID::kConfigParamMaxCrossInvokeDepth, "max_cross_invoke_depth"},
     {ConfigParamID::kConfigParamMaxNewContractsPerTx,
@@ -45,6 +45,7 @@ constexpr std::array<std::pair<ConfigParamID, std::string_view>, 20> kNames{{
     {ConfigParamID::kConfigParamMaxSyscallApiMinor, "max_syscall_api_minor"},
     {ConfigParamID::kConfigParamMaxOutboundQueueBlockEntries,
      "max_outbound_queue_block_entries"},
+    {ConfigParamID::kConfigParamMaxBatchSegments, "max_batch_segments"},
 }};
 
 TEST(ConfigParamNameTest, EveryParameterCarriesItsWireName)

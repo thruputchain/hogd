@@ -56,6 +56,11 @@ inline constexpr uint32_t kDefaultMaxSubtransactionOutputBytes =
 // Nothing enforces it yet: OutboundQueueInsert records no messages.
 inline constexpr uint32_t kDefaultMaxOutboundQueueBlockEntries = 256;
 
+// Unbounded before this parameter, so a proposal padded with empty segments
+// cost a SHA-256 per segment to hash (#4921). Every encoder emits at most 20
+// segments per proposal batch.
+inline constexpr uint32_t kDefaultMaxBatchSegments = 256;
+
 // The parameters in force, flattened from the list that states them.
 // Resolve once where a tip is pinned; the invoke path reads these per frame.
 struct NetworkConfigParams {
@@ -89,6 +94,7 @@ struct NetworkConfigParams {
   uint32_t max_syscall_api_minor = static_cast<uint32_t>(kSyscallApiMinor);
   uint32_t max_outbound_queue_block_entries =
       kDefaultMaxOutboundQueueBlockEntries;
+  uint32_t max_batch_segments = kDefaultMaxBatchSegments;
 
   // The defaults in force: what an empty parameter list resolves to.
   NetworkConfigParams() = default;
@@ -135,7 +141,7 @@ private:
 // The highest parameter id this build knows. A configuration states its ids
 // contiguously from zero, so this bounds a scan across all of them.
 inline constexpr ConfigParamID kHighestConfigParamID =
-    ConfigParamID::kConfigParamMaxOutboundQueueBlockEntries;
+    ConfigParamID::kConfigParamMaxBatchSegments;
 
 // Wire name for `id`: --network-config, recorded overrides, genesis JSON.
 inline std::string_view
@@ -182,6 +188,8 @@ config_param_name(ConfigParamID id)
     return "max_syscall_api_minor";
   case ConfigParamID::kConfigParamMaxOutboundQueueBlockEntries:
     return "max_outbound_queue_block_entries";
+  case ConfigParamID::kConfigParamMaxBatchSegments:
+    return "max_batch_segments";
   }
   panic("Unrecoverable; unknown ConfigParamID: {}", std::to_underlying(id));
 }
@@ -239,6 +247,7 @@ config_param_max_value(ConfigParamID id)
   case ConfigParamID::kConfigParamMaxReturnBufferLen:
   case ConfigParamID::kConfigParamMaxSubtransactionOutputBytes:
   case ConfigParamID::kConfigParamMaxOutboundQueueBlockEntries:
+  case ConfigParamID::kConfigParamMaxBatchSegments:
     return std::numeric_limits<uint32_t>::max();
   case ConfigParamID::kConfigParamMinRv32ArtifactVersion:
   case ConfigParamID::kConfigParamMaxRv32ArtifactVersion:
@@ -296,6 +305,8 @@ config_param_value(ConfigParam const &param)
     return param.max_syscall_api_minor();
   case ConfigParamID::kConfigParamMaxOutboundQueueBlockEntries:
     return param.max_outbound_queue_block_entries();
+  case ConfigParamID::kConfigParamMaxBatchSegments:
+    return param.max_batch_segments();
   }
   panic("Unrecoverable; unknown ConfigParamID: {}",
         std::to_underlying(param.param()));
@@ -389,6 +400,9 @@ NetworkConfigParams::make_param(ConfigParamID id, uint64_t value)
   case ConfigParamID::kConfigParamMaxOutboundQueueBlockEntries:
     out.max_outbound_queue_block_entries() = to_u32(value);
     break;
+  case ConfigParamID::kConfigParamMaxBatchSegments:
+    out.max_batch_segments() = to_u32(value);
+    break;
   }
   return out;
 }
@@ -437,6 +451,8 @@ NetworkConfigParams::in_force(ConfigParamID id) const
     return max_syscall_api_minor;
   case ConfigParamID::kConfigParamMaxOutboundQueueBlockEntries:
     return max_outbound_queue_block_entries;
+  case ConfigParamID::kConfigParamMaxBatchSegments:
+    return max_batch_segments;
   }
   panic("Unrecoverable; unknown ConfigParamID: {}", std::to_underlying(id));
 }
@@ -515,7 +531,10 @@ inline NetworkConfigParams::NetworkConfigParams(NetworkConfigV0 const &config)
     max_outbound_queue_block_entries(to_u32(
         stated_param(config,
                      ConfigParamID::kConfigParamMaxOutboundQueueBlockEntries)
-            .value_or(kDefaultMaxOutboundQueueBlockEntries)))
+            .value_or(kDefaultMaxOutboundQueueBlockEntries))),
+    max_batch_segments(
+        to_u32(stated_param(config, ConfigParamID::kConfigParamMaxBatchSegments)
+                   .value_or(kDefaultMaxBatchSegments)))
 {}
 
 inline void
