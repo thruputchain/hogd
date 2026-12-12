@@ -12,6 +12,7 @@
 #include "address_auth.hh"
 #include "auth_claim.hh"
 #include "hogd/base/log.h"
+#include "hogd/base/rc.h"
 #include "hogd/base/rc_bytes.h"
 #include "hogd/base/types.h"
 #include "hogd/hog_exec/common/status.h"
@@ -291,7 +292,17 @@ public:
   void change_public_key(uint32_t key_index, PublicKeyConfigOpt new_key)
   {
     assert(internal_auth_data_);
-    internal_auth_data_->pk_changes_[key_index] = std::move(new_key);
+    internal_auth_data_->pk_changes_[key_index] =
+        make_rc<const PublicKeyConfigOpt>(std::move(new_key));
+  }
+
+  // The pending change to signer key_index, or nullptr if there is none.
+  PublicKeyConfigOpt const *public_key_change(uint32_t key_index) const
+  {
+    assert(internal_auth_data_);
+    auto it = internal_auth_data_->pk_changes_.find(key_index);
+    return it == internal_auth_data_->pk_changes_.end() ? nullptr
+                                                         : it->second.get();
   }
 
   void set_required_weight(Weight w)
@@ -302,7 +313,9 @@ public:
 
 private:
   struct InternalAuthData {
-    std::unordered_map<uint32_t, PublicKeyConfigOpt> pk_changes_;
+    // Frame copies share the keys (#5111). Safe: they are never changed in
+    // place.
+    std::unordered_map<uint32_t, Rc<const PublicKeyConfigOpt>> pk_changes_;
     std::optional<Weight> required_weight_;
   };
   std::unique_ptr<InternalAuthData> internal_auth_data_;

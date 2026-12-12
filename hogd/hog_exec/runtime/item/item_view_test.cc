@@ -469,6 +469,28 @@ TEST_F(ItemViewTest, FrameCopiesOfAuthDataChangeIndependently)
   EXPECT_EQ(item_delta.auth_data_change().auth_data_change_signers.size(), 1U);
 }
 
+TEST_F(ItemViewTest, FrameCopiesShareAuthKeys)
+{
+  // #5111: a frame's copy of its parent's auth view shares the keys.
+  ItemView parent;
+  AddressAuthDataItem item;
+  item.change_public_key(0, PublicKeyConfigOpt{});
+  ASSERT_TRUE(parent.set(item));
+  auto const *parent_key =
+      parent.template get<AddressAuthDataItem>()->public_key_change(0);
+  ASSERT_TRUE(parent_key);
+
+  ItemView child = parent;
+  auto *child_item = child.template get<AddressAuthDataItem>();
+  EXPECT_EQ(child_item->public_key_change(0), parent_key);
+
+  // Changing the child's key replaces it and leaves the parent's alone.
+  child_item->change_public_key(0, PublicKeyConfigOpt{});
+  EXPECT_NE(child_item->public_key_change(0), parent_key);
+  EXPECT_EQ(parent.template get<AddressAuthDataItem>()->public_key_change(0),
+            parent_key);
+}
+
 // NOLINTBEGIN(bugprone-unchecked-optional-access)
 TEST_F(ItemViewTest, RCQInsertOverflow)
 {
