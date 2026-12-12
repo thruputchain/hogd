@@ -7,9 +7,9 @@
 #include <span>
 #include <vector>
 
+#include "hogd/base/byte_arena.h"
 #include "hogd/base/perthread.h"
 #include "hogd/crypto/lthash16.h"
-#include "hogd/hog_db/byte_arena.h"
 #include "hogd/hog_db/materialized_change.h"
 
 namespace hogd {

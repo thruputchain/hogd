@@ -11,8 +11,8 @@
 
 namespace hogd {
 
-// Per-thread arena allocator for MaterializedChange byte data.
-// Allocates from 64KB chunks with bump pointer. Stable addresses.
+// Arena allocator for byte data, one per thread (see PerThread): not
+// thread-safe. Allocates from 64KB chunks with bump pointer. Stable addresses.
 class ByteArena {
 public:
   // Copy bytes into the arena and return a span to the copy.

@@ -55,6 +55,28 @@ TEST(SynchronizedMap, BasicUsage)
   }
 }
 
+// insert() builds the value only when it will be stored: a caller whose
+// value's construction has a cost or a side effect pays it once per key.
+TEST(SynchronizedMap, InsertOfPresentKeyConstructsNothing)
+{
+  struct Counted {
+    explicit Counted(int &constructed) { ++constructed; }
+  };
+  SynchronizedMap<int, Counted> map;
+  int constructed = 0;
+
+  {
+    auto [val, ul] = map.insert(10, constructed);
+    EXPECT_TRUE(val);
+  }
+  EXPECT_EQ(constructed, 1);
+  {
+    auto [val, ul] = map.insert(10, constructed);
+    EXPECT_FALSE(val);
+  }
+  EXPECT_EQ(constructed, 1);
+}
+
 TEST(SynchronizedMap, Parallel)
 {
   constexpr int kThreads = 16;
