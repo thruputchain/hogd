@@ -5,11 +5,13 @@
 #include <utility>
 
 #include "db_conflict.hh"
+#include "hogd/base/network_config_params.h"
 #include "hogd/base/types.h"
 #include "hogd/hog_db/hog_db_dao.h"
 #include "hogd/hog_db/hog_types.h"
 #include "hogd/hog_db/status.h"
 #include "hogd/storage_cost/storage_cost_model.h"
+#include "rpc_types.hh"
 #include "types.hh"
 
 namespace hogd {
@@ -35,6 +37,11 @@ struct LockContext {
   // locks to compute conservative reservations that account for the
   // snapshot_cost_transform subtraction in ItemLock.
   int128_t item_lock_snapshot_cost = 0;
+
+  // The block's network parameters (held by its BlockTX) and mode. BlockTX
+  // sets both on every context it makes.
+  const NetworkConfigParams *params = nullptr;
+  BlockExecutionMode mode = BlockExecutionMode::kBlockExecutionModeViewing;
 
   // When non-null, conflict leaf sites record the DbConflictCode reason
   // here before returning kConflict (#2759). Wired from InvokeTX through

@@ -29,6 +29,7 @@
 #include "hogd/hog_db/rpc_context.h"
 #include "hogd/hog_db/status.h"
 #include "hogd/hog_exec/common/limits.h"
+#include "outbound_queue.hh"
 #include "retrocausal_queue.hh"
 #include "storage_item.hh"
 #include "transaction.hh"
@@ -574,6 +575,16 @@ InvokeTX::request_retrocausal_queue(const ItemKey &key,
     change.set_permanent_exclusive();
   }
   return request_change(key, std::move(change));
+}
+
+HogDbStatus<void>
+InvokeTX::request_outbox(Address const &addr,
+                         std::vector<OutboundMessageId> message_ids)
+{
+  // Inserts always commute, so an outbox change never needs an exclusive
+  // lock, and none is offered.
+  return request_change(make_outbox_item_key(addr),
+                        ItemChange(OutboxIt(std::move(message_ids))));
 }
 
 DbConflictCode

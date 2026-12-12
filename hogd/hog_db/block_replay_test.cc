@@ -74,9 +74,9 @@
 #include "address_auth.hh"
 #include "auth_claim.hh"
 #include "contract.hh"
-#include "hog_exec_constants.hh"
 #include "hogd/base/io.h"
 #include "hogd/base/log.h"
+#include "hogd/base/network_config_params.h"
 #include "hogd/base/perthread_arc.h"
 #include "hogd/base/string.h"
 #include "hogd/base/types.h"
@@ -831,7 +831,7 @@ public:
   OpenBlock(Chain &chain, BackgroundCommitWorker &worker, BlockHeight height,
             BlockExecutionMode mode)
     : chain_(chain), block_tx_(chain.dao(), kCostModel, worker, height, mode,
-                               static_cast<uint32_t>(kMaxSavepointDepth))
+                               NetworkConfigParams{})
   {
     for (size_t a = 0; a < kAddresses; ++a) {
       wealth_at_start_[a] = chain_.wealth(a);

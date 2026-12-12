@@ -34,6 +34,7 @@
 #include "auth_claim.hh"
 #include "contract.hh"
 #include "hogd/base/compiler.h"
+#include "hogd/base/log.h"
 #include "hogd/base/span.h"
 #include "hogd/base/string.h"
 #include "hogd/base/types.h"
@@ -41,6 +42,7 @@
 #include "hogd/hog_db/hog_types.h"
 #include "hogd/hog_db/status.h"
 #include "hogd/storage_cost/storage_cost_model.h"
+#include "outbound_queue.hh"
 #include "retrocausal_queue.hh"
 #include "storage_item.hh"
 #include "transaction.hh"
@@ -563,6 +565,45 @@ namespace hogd {
 
 static_assert(hogd::is_item<hogd::RetrocausalQueueIt>);
 
+// The message ids one transaction has inserted into one contract's outbound
+// queue and not discarded, all of them on every request. An id may repeat.
+class OutboxIt {
+public:
+  explicit OutboxIt(std::vector<OutboundMessageId> message_ids)
+    : message_ids_(std::move(message_ids))
+  {}
+
+  // Inserts commute; the later id list replaces the earlier one.
+  static HogDbStatus<bool> narrow(const OutboxIt & /*earlier*/) { return true; }
+
+  std::vector<OutboundMessageId> const &message_ids() const
+  {
+    return message_ids_;
+  }
+  uint64_t message_count() const { return message_ids_.size(); }
+
+private:
+  std::vector<OutboundMessageId> message_ids_;
+
+  friend class OutboxLock;
+};
+
+} // namespace hogd
+
+template<> struct std::formatter<hogd::OutboxIt> {
+  static constexpr auto parse(format_parse_context &ctx) { return ctx.begin(); }
+
+  static auto format(const hogd::OutboxIt &outbox, auto &ctx)
+  {
+    return format_to(ctx.out(), "OutboxIt{{messages: {}}}",
+                     outbox.message_count());
+  }
+};
+
+namespace hogd {
+
+static_assert(hogd::is_item<hogd::OutboxIt>);
+
 // ItemChange represents a pending modification to an item.
 class ItemChange {
 public:
@@ -583,6 +624,7 @@ public:
     : type_(PointerItem<ReplayCacheIt>(std::move(replay_cache)))
   {}
   ItemChange(RetrocausalQueueIt &&rcq) : type_(std::move(rcq)) {}
+  ItemChange(OutboxIt &&outbox) : type_(std::move(outbox)) {}
   ItemChange(Balance &&balance) : type_(std::move(balance)) {}
   ItemChange(const ItemChange &) = default;
   ItemChange(ItemChange &&) noexcept = default;
@@ -606,6 +648,7 @@ public:
   bool is_permanent_exclusive() const { return permanent_exclusive_; }
   void set_permanent_exclusive()
   {
+    CHECK(!is_outbox());
     permanent_exclusive_ = true;
     exclusive_ = true;
   }
@@ -634,6 +677,7 @@ public:
   }
 
   bool is_balance() const { return std::holds_alternative<Balance>(type_); }
+  bool is_outbox() const { return std::holds_alternative<OutboxIt>(type_); }
 
   template<typename T> auto const *get_inner() const
   {
@@ -649,7 +693,7 @@ public:
 private:
   std::variant<std::monostate, NNInt128, Balance, Bytes, Deletion,
                DeployedContractData, NewContractData, PointerItem<AuthDataItem>,
-               PointerItem<ReplayCacheIt>, RetrocausalQueueIt>
+               PointerItem<ReplayCacheIt>, RetrocausalQueueIt, OutboxIt>
       type_;
   bool exclusive_{false};
   bool permanent_exclusive_{false};

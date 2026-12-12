@@ -14,6 +14,7 @@ add_library(hog_db_objects OBJECT
   item_lock/new_contract_lock.cc
   item_lock/new_deployment_lock.cc
   item_lock/nnint128_lock.cc
+  item_lock/outbox_lock.cc
   item_lock/replay_cache_lock.cc
   item_lock/retrocausal_queue_lock.cc
   item_lock.cc
@@ -92,6 +93,7 @@ add_executable(
   item_lock/balance_lock_test.cc
   item_lock/bytestring_lock_test.cc
   item_lock/nnint128_lock_test.cc
+  item_lock/outbox_lock_test.cc
   item_lock/replay_cache_lock_test.cc
   item_lock/retrocausal_queue_lock_test.cc
   mock_authdb_rpc.cc

@@ -23,7 +23,6 @@
 #include "storage_item.hh"
 #include "types.hh"
 
-#include "hog_exec_constants.hh"
 #include "hogd/base/io.h"
 #include "hogd/base/log.h"
 #include "hogd/base/network_config_params.h"
@@ -348,8 +347,7 @@ TEST(HogDbGatewayRpcTest, GetItemsContractDataNNIntDecodesCanonicalBytes)
     StorageLongHash base_hash = dao.compute_full_db_hash();
     PerThreadARC<BlockTX> block_tx(
         dao, cost_model, background_commit_worker, BlockHeight{1},
-        BlockExecutionMode::kBlockExecutionModeProposal,
-        static_cast<uint32_t>(kMaxSavepointDepth));
+        BlockExecutionMode::kBlockExecutionModeProposal, NetworkConfigParams{});
     ASSERT_TRUE(block_tx.try_acquire_reference());
     InvokeTX invoke_tx(block_tx);
 

@@ -21,6 +21,7 @@
 #include "hogd/hog_db/hog_types.h"
 #include "hogd/hog_db/item_change.h"
 #include "hogd/hog_db/status.h"
+#include "outbound_queue.hh"
 #include "retrocausal_queue.hh"
 #include "rpc_types.hh"
 #include "storage_item.hh"
@@ -171,6 +172,12 @@ public:
   HogDbStatus<void> request_retrocausal_queue(const ItemKey &key,
                                               RetrocausalQueueDelta &&delta,
                                               StorageDeltaFlagSet flags);
+
+  // Inserts [message_ids], every id this transaction has inserted at [addr]
+  // and not discarded, into that contract's outbound queue. When proposing,
+  // fails with kConflict past the block's per-sender limit.
+  HogDbStatus<void> request_outbox(Address const &addr,
+                                   std::vector<OutboundMessageId> message_ids);
 
   void assert_is_valid() const noexcept;
 
