@@ -46,7 +46,6 @@
 #include <vector>
 
 #include "contract.hh"
-#include "hog_exec_constants.hh"
 #include "hogd/base/cleanup.h"
 #include "hogd/base/io.h"
 #include "hogd/base/log.h"

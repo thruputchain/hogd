@@ -23,7 +23,6 @@
 #include "storage_item.hh"
 #include "types.hh"
 
-#include "hog_exec_constants.hh"
 #include "hogd/base/io.h"
 #include "hogd/base/log.h"
 #include "hogd/base/network_config_params.h"

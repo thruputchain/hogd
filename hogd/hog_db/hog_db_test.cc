@@ -56,7 +56,6 @@
 #include "hogd/storage_cost/storage_cost_model.h"
 #include "precompiles.hh"
 
-#include "hog_exec_constants.hh"
 #include "hogd/base/io.h"
 #include "hogd/base/span.h"
 #include "hogd/base/status.h"
