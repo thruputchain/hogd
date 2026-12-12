@@ -15,7 +15,6 @@
 #include "contract.hh"
 #include "db_conflict.hh"
 #include "db_sched.hh"
-#include "hog_exec_constants.hh"
 #include "hogd/base/io.h"
 #include "hogd/base/log.h"
 #include "hogd/base/network_config_params.h"

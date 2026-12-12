@@ -3848,8 +3848,7 @@ TEST_F(HogDbTest, RCQReplaceOfNonEmptyQueueIsTheConsumer)
 
   PerThreadARC<BlockTX> block_tx(
       db_, cost_model_, background_commit_worker_, 2,
-      BlockExecutionMode::kBlockExecutionModeProposal,
-      static_cast<uint32_t>(kMaxSavepointDepth));
+      BlockExecutionMode::kBlockExecutionModeProposal, NetworkConfigParams{});
   ASSERT_TRUE(block_tx.try_acquire_reference());
   {
     InvokeTX invoke_tx(block_tx);
@@ -3890,8 +3889,7 @@ TEST_F(HogDbTest, RCQReplaceOfEmptyKeyIsNotTheConsumer)
   StorageLongHash base_hash = db_.compute_full_db_hash();
   PerThreadARC<BlockTX> block_tx(
       db_, cost_model_, background_commit_worker_, 1,
-      BlockExecutionMode::kBlockExecutionModeProposal,
-      static_cast<uint32_t>(kMaxSavepointDepth));
+      BlockExecutionMode::kBlockExecutionModeProposal, NetworkConfigParams{});
   ASSERT_TRUE(block_tx.try_acquire_reference());
   {
     InvokeTX invoke_tx(block_tx);

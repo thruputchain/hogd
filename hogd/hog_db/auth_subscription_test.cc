@@ -22,7 +22,6 @@
 #include "auth_rpc.hh"
 #include "consensus.hh"
 #include "db_sched.hh"
-#include "hog_exec_constants.hh"
 #include "hogd/base/cleanup.h"
 #include "hogd/base/coropoll.h"
 #include "hogd/base/io.h"

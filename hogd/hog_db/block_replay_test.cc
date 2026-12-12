@@ -74,7 +74,6 @@
 #include "address_auth.hh"
 #include "auth_claim.hh"
 #include "contract.hh"
-#include "hog_exec_constants.hh"
 #include "hogd/base/io.h"
 #include "hogd/base/log.h"
 #include "hogd/base/network_config_params.h"
