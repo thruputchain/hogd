@@ -65,6 +65,8 @@ gc_like(x23::CoroLock &lock)
 {
   x23::CoroGuard g;
   co_await g(lock);
+  // Deliberately the bug this test catches at runtime.
+  // NOLINTNEXTLINE(misc-coroutine-hostile-raii)
   auto ul = cache.lock_threads();
   cache.for_each(ul, [](Touched &t) { ++t.n; });
   co_await g.reset_and_return(1);
