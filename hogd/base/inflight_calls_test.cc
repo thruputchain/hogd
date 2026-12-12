@@ -32,6 +32,21 @@ TEST(InflightCallsTest, CountsRunningAndFinishedCalls)
   EXPECT_EQ(calls.describe("propose"), "propose 0 running, 2 finished");
 }
 
+TEST(InflightCounterTest, CountsRunningAndFinishedCalls)
+{
+  InflightCounter counter;
+  EXPECT_EQ(counter.describe("hog_db"), "hog_db 0 running, 0 finished");
+  {
+    const InflightCounter::Call first(counter);
+    const InflightCounter::Call second(counter);
+    EXPECT_EQ(counter.describe("hog_db"), "hog_db 2 running, 0 finished");
+  }
+  const std::string done = counter.describe("hog_db");
+  EXPECT_TRUE(done.starts_with("hog_db 0 running, 2 finished, last finished "))
+      << done;
+  EXPECT_TRUE(done.ends_with("s ago")) << done;
+}
+
 // Polls [probe] until its report starts with [prefix], or gives up.
 std::string
 describe_until(ThreadPoolProbe &probe, const std::string &prefix)

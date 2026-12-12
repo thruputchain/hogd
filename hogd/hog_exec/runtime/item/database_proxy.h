@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <string>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -12,6 +13,7 @@
 #include "db_conflict.hh"
 #include "executor_to_db_rpc.hh"
 #include "hogd/base/compiler.h"
+#include "hogd/base/inflight_calls.h"
 #include "hogd/base/log.h"
 #include "hogd/base/network_config_params.h"
 #include "hogd/base/rpc_message_size.h"
@@ -59,6 +61,9 @@ public:
   DatabaseProxy &operator=(DatabaseProxy const &) = delete;
   DatabaseProxy(DatabaseProxy &&) = delete;
   DatabaseProxy &operator=(DatabaseProxy &&) = delete;
+
+  // For stall reports: the calls to hog_db in flight.
+  std::string describe_calls() const { return calls_.describe("hog_db"); }
 
   // Every call below is a coroutine that suspends until hog_db answers, so the
   // thread is free to run other transactions meanwhile.  A key argument still
@@ -148,6 +153,7 @@ private:
   using base_client_t = x23::RpcMulticlient<x23::RpcLogger>::ClientRef;
   using client_t = DatabaseToExecutorInterfaceV1::client<base_client_t>;
   client_t client_;
+  InflightCounter calls_;
 };
 
 // A DatabaseProxy that is scoped to a single transaction.

@@ -70,6 +70,12 @@ public:
   // Block until all event calls have returned.
   x23::Async<std::optional<SystemErrorCode>> await_event_return();
 
+  // Event emits spawned and not yet returned, for stall reports.
+  uint32_t pending_event_calls() const
+  {
+    return pending_event_calls_.load(std::memory_order_relaxed);
+  }
+
 private:
   PerTransactionDatabaseProxy make_per_tx_db_proxy(TransactionID tx_id);
   PerTransactionEventServerProxy

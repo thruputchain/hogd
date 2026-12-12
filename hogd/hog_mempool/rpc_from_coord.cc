@@ -896,6 +896,7 @@ MempoolCoordinatorRpc::finish_block(BlockID block_id, size_t executor_idx)
     co_await default_threadpool().bg();
     finish_executor_started_test_hook_(block_id, executor_idx);
   }
+  const InflightCalls::Call call(executor_calls(executor_idx).finish);
   auto r =
       co_await exec_clients_[executor_idx].executorsched_finish_block(block_id);
   CHECK_EQ(r, ExecResult::ExecResultOK);
@@ -1009,9 +1010,12 @@ MempoolCoordinatorRpc::propose_batch(
     x23::XdrVec<NondeterministicProposalData> &transaction_nominations,
     x23::span<ExecResult> ret_chunk, size_t executor_idx)
 {
+  std::optional<InflightCalls::Call> call(
+      std::in_place, executor_calls(executor_idx).propose_batch);
   ExecProposeBatchResult res =
       co_await exec_clients_[executor_idx].executorsched_propose_batch(block_id,
                                                                        txs);
+  call.reset();
   if (propose_batch_result_test_hook_) {
     propose_batch_result_test_hook_(res);
   }
@@ -1148,8 +1152,9 @@ MempoolCoordinatorRpc::open_proposal_block(
     BlockID block_id, BlockExecutionContext block_execution,
     size_t executor_idx)
 {
-  return exec_clients_[executor_idx].executorsched_open_proposal_block(
-      block_id, block_execution);
+  const InflightCalls::Call call(executor_calls(executor_idx).open);
+  co_return co_await exec_clients_[executor_idx]
+      .executorsched_open_proposal_block(block_id, block_execution);
 }
 
 MempoolCoordinatorRpc::InitializeBlockNodes
@@ -2206,9 +2211,12 @@ MempoolCoordinatorRpc::validate_batch_chunk(
     BlockID block_id, x23::span<const ProposedTransaction> txs,
     size_t executor_idx)
 {
+  std::optional<InflightCalls::Call> call(
+      std::in_place, executor_calls(executor_idx).validate_batch);
   ExecValidateBatchResult res =
       co_await exec_clients_[executor_idx].executorsched_validate_batch(
           block_id, txs);
+  call.reset();
   CHECK_EQ(res.size(), txs.size());
   CHECK(!std::ranges::contains(res, ExecResult::ExecResultUnrecoverable));
   // A system error means the executor could not run a transaction (e.g. its
@@ -2413,6 +2421,7 @@ MempoolCoordinatorRpc::open_validation_block(
     BlockID block_id, BlockExecutionContext block_execution,
     size_t executor_idx)
 {
+  const InflightCalls::Call call(executor_calls(executor_idx).open);
   co_return co_await exec_clients_[executor_idx]
       .executorsched_open_validation_block(block_id, block_execution);
 }
@@ -3726,6 +3735,21 @@ MempoolCoordinatorRpc::note_block_committed(
 }
 
 std::string
+MempoolCoordinatorRpc::describe_executor_calls() const
+{
+  std::string out;
+  for (size_t i = 0; i < executor_calls_.size(); i++) {
+    const ExecutorCalls &calls = *executor_calls_[i];
+    out += std::format("\n  executor {}: {}; {}; {}; {}", i,
+                       calls.open.describe("open_block"),
+                       calls.propose_batch.describe("propose_batch"),
+                       calls.validate_batch.describe("validate_batch"),
+                       calls.finish.describe("finish_block"));
+  }
+  return out;
+}
+
+std::string
 MempoolCoordinatorRpc::describe_stalled_chain(BlockHeight committed)
 {
   return std::format(
@@ -3735,6 +3759,7 @@ MempoolCoordinatorRpc::describe_stalled_chain(BlockHeight committed)
       "\n  block caches: nominated_block_cache_lock_ {}; "
       "validated_block_cache_lock_ {}"
       "\n  coordinator calls: {}; {}; {}; {}; {}"
+      "{}"
       "\n  startup stage: {}"
       "\n  thread pool: {}",
       describe_transfer_progress(committed), describe_auth_progress(committed),
@@ -3743,7 +3768,8 @@ MempoolCoordinatorRpc::describe_stalled_chain(BlockHeight committed)
       submit_calls_.describe("submit"), propose_calls_.describe("propose"),
       validate_calls_.describe("validate"), commit_calls_.describe("commit"),
       genesis_ceremony_calls_.describe("genesis ceremony"),
-      startup_stage_.load(), thread_pool_probe_.describe());
+      describe_executor_calls(), startup_stage_.load(),
+      thread_pool_probe_.describe());
 }
 
 } // namespace hogd

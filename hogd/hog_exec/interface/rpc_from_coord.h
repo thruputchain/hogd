@@ -5,14 +5,18 @@
 #include <cassert>
 #include <limits>
 #include <memory>
+#include <string>
 #include <utility>
 
 #include "exec_result.hh"
 #include "exec_sched.hh"
 #include "hogd/base/compiler.h"
+#include "hogd/base/coropoll.h"
+#include "hogd/base/inflight_calls.h"
 #include "hogd/base/log.h"
 #include "hogd/base/perthread.h"
 #include "hogd/base/perthread_arc.h"
+#include "hogd/base/thread_pool_probe.h"
 #include "hogd/base/types.h"
 #include "hogd/hog_exec/common/status.h"
 #include "hogd/hog_exec/components/execution_mode.h"
@@ -49,7 +53,8 @@ public:
         EventServerProxy::make_from_exec_result(exec_result.event));
     executor_states_ =
         std::make_unique<ExecutorStateManager>(std::move(db_proxy),
-                                               std::move(event_server_proxy));
+                                               std::move(event_server_proxy),
+                                               [this] { return describe(); });
     ready_flag_ = true;
   }
 
@@ -105,6 +110,10 @@ public:
 
   void await_shutdown_request() { shutdown_flag_.wait(false); }
 
+  // For stall reports: every open block, the calls from the mempool and where
+  // they are, the calls to hog_db and hog-event, and the thread pool.
+  std::string describe();
+
 private:
   // Allocates a contiguous block of transaction IDs.
   // Returns the first transaction ID in the block
@@ -153,6 +162,21 @@ private:
   constexpr static uint64_t kBaseAllocSize = 256;
 
   uint16_t self_executor_id_ = std::numeric_limits<uint16_t>::max();
+
+  // Calls from the mempool, for stall reports. Declared before
+  // [executor_states_], whose block watchdogs read them, so they outlive it.
+  InflightCalls open_proposal_calls_;
+  InflightCalls open_validation_calls_;
+  InflightCalls propose_batch_calls_;
+  InflightCalls validate_batch_calls_;
+  InflightCalls finish_block_calls_;
+  InflightCounter propose_tx_calls_;
+  InflightCounter validate_tx_calls_;
+  // Where the batch and single-transaction calls are.
+  InflightCounter getting_context_;
+  InflightCounter executing_;
+  InflightCounter releasing_context_;
+  ThreadPoolProbe thread_pool_probe_{default_threadpool()};
 
   std::unique_ptr<ExecutorStateManager> executor_states_;
   std::atomic<bool> shutdown_flag_ = false;

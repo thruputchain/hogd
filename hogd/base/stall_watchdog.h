@@ -120,14 +120,31 @@ public:
   }
   void reset()
   {
+    mark_released();
+    guard_.reset();
+  }
+  // As x23::CoroGuard::reset_and_return(): release the lock and end the
+  // calling coroutine, as if by "co_return t;".
+  [[nodiscard]] auto reset_and_return()
+  {
+    mark_released();
+    return guard_.reset_and_return();
+  }
+  [[nodiscard]] auto reset_and_return(auto &&t)
+  {
+    mark_released();
+    return guard_.reset_and_return(std::forward<decltype(t)>(t));
+  }
+
+private:
+  void mark_released()
+  {
     if (held_) {
       owner_.released();
       held_ = false;
     }
-    guard_.reset();
   }
 
-private:
   x23::CoroGuard guard_;
   LockOwnerTrace &owner_;
   const char *holder_;

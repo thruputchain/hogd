@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <format>
@@ -92,6 +93,9 @@ public:
       mempool_tx_size_limit_(static_cast<ssize_t>(mempool_tx_size_limit)),
       num_exec_shards_(num_exec_shards)
   {
+    for (size_t i = 0; i < std::max<size_t>(num_exec_shards_, 1); i++) {
+      executor_calls_.push_back(std::make_unique<ExecutorCalls>());
+    }
     Health::instance().set_status(Health::Status::kStarting)();
   }
 
@@ -527,6 +531,8 @@ public:
   // waits on, one item per line. Each call also posts a thread-pool probe
   // job, reported on by the next call.
   std::string describe_stalled_chain(BlockHeight committed);
+  // One line per executor: the calls to it still running and finished.
+  std::string describe_executor_calls() const;
 
   void set_finish_executor_started_test_hook(
       std::function<void(BlockID, size_t)> hook)
@@ -1001,6 +1007,20 @@ private:
   std::atomic<const char *> startup_stage_{"not started"};
   // Whether [default_threadpool()] still runs jobs, for the chain report.
   ThreadPoolProbe thread_pool_probe_{default_threadpool()};
+  // Calls to each executor, for the chain report.
+  struct ExecutorCalls {
+    InflightCalls open;
+    InflightCalls propose_batch;
+    InflightCalls validate_batch;
+    InflightCalls finish;
+  };
+  std::vector<std::unique_ptr<ExecutorCalls>> executor_calls_;
+  // [get_clients()] lists the executors in the same order every time, so
+  // client [client_idx] talks to executor client_idx % num_exec_shards_.
+  ExecutorCalls &executor_calls(size_t client_idx)
+  {
+    return *executor_calls_[client_idx % executor_calls_.size()];
+  }
   std::mutex chain_progress_mutex_;
   // Warns when no block commits for [kChainStallThreshold] after the last
   // one, with [describe_stalled_chain()]; replaced at every commit. Declared

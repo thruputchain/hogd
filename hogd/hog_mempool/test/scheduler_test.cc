@@ -150,7 +150,11 @@ TEST(Scheduler, ChainStallReportCoversTheMempool)
         "\n  validation gate: validations in progress 0",
         "\n  block caches: nominated_block_cache_lock_ free",
         "\n  coordinator calls: submit ", "; propose 0 running, 0 finished",
-        "; genesis ceremony 0 running, 1 finished", "\n  startup stage: ready",
+        "; genesis ceremony 0 running, 1 finished",
+        // The genesis ceremony opens and finishes the genesis block on every
+        // connection to the executor.
+        "\n  executor 0: open_block 0 running, 10 finished; propose_batch ",
+        "; finish_block 0 running, 10 finished", "\n  startup stage: ready",
         "\n  thread pool: "}) {
     EXPECT_NE(stall->find(expected), std::string::npos)
         << "missing [" << expected << "] in " << *stall;
