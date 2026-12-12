@@ -228,7 +228,13 @@ public:
   // Returns the db tip of the last committed block.
   x23::Async<SchedulerGetTipResult> schedcoord_get_tip()
   {
-    CHECK(initialized_.load(std::memory_order_acquire));
+    // The coordinator port accepts connections before [finish_init()] has
+    // recovered the tip, so a peer can get here first. That is the peer's
+    // ordering, not our invariant: answer "no tip yet" rather than abort.
+    if (!initialized_.load(std::memory_order_acquire)) {
+      co_return SchedulerGetTipResult(
+          SchedulerGetTipOutcome::SchedulerGetTipNoGenesisBlock);
+    }
 
     // [last_committed_block_] is updated by [schedulercoord_commit_block()]
     // under the [commit_lock_] lock.
@@ -260,7 +266,11 @@ public:
   x23::Async<DbSchedResult> schedcoord_load_genesis_configuration(
       GenesisConfiguration genesis_configuration)
   {
-    CHECK(initialized_.load(std::memory_order_acquire));
+    // As in [schedcoord_get_tip()], this is reachable before [finish_init()];
+    // there is no database client or scheduler to load genesis into yet.
+    if (!initialized_.load(std::memory_order_acquire)) {
+      co_return DbSchedResult::DbSchedResultError;
+    }
 
     DbSchedResult ret;
     {

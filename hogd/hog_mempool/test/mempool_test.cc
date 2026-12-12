@@ -327,6 +327,29 @@ TEST(Mempool, LookupBeforeReadyPreservesRequestCardinality)
   EXPECT_FALSE(result[1]);
 }
 
+// The coordinator port is listening before the coordinator has introduced
+// itself, so these go over the wire: a peer that calls early gets an ordinary
+// answer and the server keeps serving.
+TEST(Mempool, TipAndGenesisRpcsBeforeIntroAreRecoverable)
+{
+  RpcServer<MempoolCoordinatorRpc> server(/*db_rpc=*/nullptr,
+                                          /*auth_rpc=*/nullptr, NetworkHash{},
+                                          /*mempool_tx_size_limit=*/0);
+  const uint16_t port = server.start_server(x23::HostPort{"127.0.0.1", 0});
+  auto client = create_client<SchedulerCoord1>("127.0.0.1", port)().value();
+
+  EXPECT_EQ(client.schedcoord_get_tip()().outcome(),
+            SchedulerGetTipOutcome::SchedulerGetTipNoGenesisBlock);
+  EXPECT_EQ(client.schedcoord_load_genesis_configuration(
+                GenesisConfiguration{})(),
+            DbSchedResult::DbSchedResultError);
+
+  // The server is still up and still answering on the same connection.
+  client.schedulercoord_null()();
+  EXPECT_EQ(client.schedcoord_get_tip()().outcome(),
+            SchedulerGetTipOutcome::SchedulerGetTipNoGenesisBlock);
+}
+
 TEST(Mempool, SubmitUnvettedWithOutcomesBeforeReadyPreservesCardinality)
 {
   MempoolCoordinatorRpc coordinator(/*db_rpc=*/nullptr, /*auth_rpc=*/nullptr,
