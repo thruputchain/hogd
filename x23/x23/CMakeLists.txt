@@ -1,6 +1,7 @@
 add_library(x23
   ${CMAKE_CURRENT_BINARY_DIR}/config.h
   async.h
+  blocking_lock.h
   callsite.h
   cleanup.h
   corosleep.h

@@ -12,6 +12,7 @@
 #include <string>
 #include <type_traits>
 
+#include <x23/blocking_lock.h>
 #include <x23/config.h>
 #include <x23/debug.h>
 #include <x23/utility.h>
@@ -78,7 +79,7 @@ struct FramePromiseAlloc {
 #define SLOC_VAR sloc
 #define SLOC_COMMA_VAR , SLOC_VAR
 
-struct PromiseBase : FramePromiseAlloc {
+struct PromiseBase : FramePromiseAlloc, AwaitLockCheck {
   source_location creation_{};
   source_location suspension_{};
   PromiseBase *waiter_{}; // non-NULL if another coro is co_awaiting us
@@ -152,7 +153,7 @@ private:
 #define SLOC_VAR
 #define SLOC_COMMA_VAR
 
-struct PromiseBase : FramePromiseAlloc {
+struct PromiseBase : FramePromiseAlloc, AwaitLockCheck {
   PromiseBase() noexcept = default;
   PromiseBase(source_location) noexcept {}
   PromiseBase *waiter() const noexcept { return nullptr; }
