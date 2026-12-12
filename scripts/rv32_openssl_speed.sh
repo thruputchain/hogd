@@ -13,11 +13,12 @@
 #
 # How tight the check is differs by primitive, and the report says so:
 #
-#   SHA256 is exact. hogd/crypto/crypto.h calls SHA256_Init/Update/Final, so
-#   the syscall and `openssl speed sha256` run the *same* compression function
-#   from the same libcrypto. The per-byte terms should agree to within a few
-#   percent, and a real gap means the harness is measuring something other than
-#   hashing.
+#   SHA256 is close. hogd/crypto/sha256.h compresses with Rust's sha2 crate and
+#   `openssl speed sha256` with libcrypto, but both run the CPU's SHA
+#   instructions (SHA-NI, ARMv8 SHA2) where it has them, so the per-byte terms
+#   should agree closely, and a real gap means the harness is measuring
+#   something other than hashing. On a CPU without them, both fall back to
+#   their own portable code and can differ more.
 #
 #   ed25519 is an order-of-magnitude check only. hogd verifies with
 #   curve25519-dalek (Rust), OpenSSL 3.0 has its own implementation, and dalek's

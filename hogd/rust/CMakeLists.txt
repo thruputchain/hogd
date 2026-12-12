@@ -46,6 +46,17 @@ corrosion_import_crate(MANIFEST_PATH ./Cargo.toml CRATES unified_lib CRATE_TYPES
 # To enable an online build, set CARGO_NET_GIT_FETCH_WITH_CLI=true and remove CARGO_NET_OFFLINE=true
 corrosion_set_env_vars(unified_lib ${HOGD_RUST_ENV})
 set(HOGD_RUST_FLAGS "-C target-cpu=${RUST_BUILD_CPU}")
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
+    # SHA-NI instructions only have legacy-SSE encodings. When the target CPU
+    # (native, znver5, ...) has them, LLVM can inline sha2's SHA-NI code into
+    # functions that have dirtied the upper halves of the AVX registers, and
+    # Intel CPUs then charge an SSE/AVX transition on every SHA instruction
+    # (one-shot SHA-256 of 64 B to 1 KiB measured 50-100x slower on an Intel
+    # Xeon with target-cpu=native). Without "sha" in the static target, sha2
+    # checks for SHA-NI at run time (cached), and its SHA-NI code stays in a
+    # separate function, entered after a vzeroupper.
+    list(APPEND HOGD_RUST_FLAGS "-C target-feature=-sha")
+endif()
 if(HOGD_RELEASE_DEBUGINFO)
     list(APPEND HOGD_RUST_FLAGS "-C debuginfo=line-tables-only")
 endif()

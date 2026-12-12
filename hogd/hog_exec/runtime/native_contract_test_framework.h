@@ -248,7 +248,8 @@ public:
   discard_block(BlockExecutionMode mode =
                     BlockExecutionMode::kBlockExecutionModeProposal);
 
-  [[deprecated("use the Transaction version instead")]] SystemCallHandler
+  // Prefer the Transaction overload in new code.
+  SystemCallHandler
   make_new_system_call_handler(SignedTransaction const &tx,
                                RuntimeContext &runtime_context,
                                EphemeralTxIdentifier *identifier = nullptr)
