@@ -81,12 +81,8 @@ syscall_NonnegativeIntSetAdd_inner(SystemCallHandler &syscall_handler,
   auto status =
       syscall_handler.set_nnint(input_key, set_value, input_add_value);
   if (!status.has_value()) {
-    return SyscallInnerResult{status.error().to_host_fn_error(),
-                              WrappedGasAmount{0}};
-  }
-  if (!(*status).has_value()) {
     // Rejected writes pay the access too, as in the get above.
-    return SyscallInnerResult{(*status).error().code(),
+    return SyscallInnerResult{status.error().code(),
                               WrappedGasAmount{kStorageAccessCost}};
   }
 

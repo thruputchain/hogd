@@ -172,13 +172,13 @@ SystemCallHandler::replay_uniquifier_expired() const
 {
   // Only real transactions carry a uniquifier (the test-harness constructor
   // leaves it empty).
-  if (!tx_uniquifier_.has_value()) {
+  if (!replay_nonce_.has_value()) {
     return false;
   }
   // get_block_height() returns the executing block height (parent tip + 1).
   // ReplayCacheLock rejects a uniquifier whose block_expiry_height is strictly
   // less than that height.
-  return tx_uniquifier_->block_expiry_height < get_block_height();
+  return replay_nonce_->uniquifier.block_expiry_height < get_block_height();
 }
 
 // TODO(geoff): Setup configuration parameters for alternative contract
@@ -196,8 +196,9 @@ SystemCallHandler::SystemCallHandler(
         },
         db_proxy_, snapshot_cache.get_network_config_params()),
     source_tx_hash_(sha256(tx)), auth_claim_(tx.auth_claim),
-    root_invocation_(tx.invocation), tx_uniquifier_(tx.uniquifier),
-    root_invoked_address_(tx.invocation.invoked_address),
+    root_invocation_(tx.invocation),
+    replay_nonce_(ReplayNonce{.uniquifier = tx.uniquifier,
+                              .address = tx.invocation.invoked_address}),
     execution_mode_data_(
         make_execution_mode_data(std::move(execution_mode_ctor))),
     contracts_to_deploy_(tx.contracts_to_deploy),
@@ -732,18 +733,13 @@ SystemCallHandler::add_replay_nonce_delta()
 {
   // Only real transactions (constructed from a Transaction) carry a uniquifier;
   // the test-harness constructor leaves it empty and consumes no nonce.
-  if (!tx_uniquifier_.has_value()) {
+  if (!replay_nonce_.has_value()) {
     return;
   }
-  // tx_uniquifier_ and root_invoked_address_ are populated together by the
-  // Transaction constructor; a uniquifier without a root address would make the
-  // access below undefined. Make that invariant explicit.
-  assert(root_invoked_address_.has_value());
-  // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
-  db_proxy_.add_delta(AddressAndKey{.address = root_invoked_address_.value(),
+  db_proxy_.add_delta(AddressAndKey{.address = replay_nonce_->address,
                                     .key = StorageKey(
                                         StorageKeyType::ReplayCache)},
-                      ReplayCacheItem{tx_uniquifier_.value()}.get_delta(),
+                      ReplayCacheItem{replay_nonce_->uniquifier}.get_delta(),
                       std::to_underlying(StorageDeltaFlags::None));
 }
 
@@ -1774,7 +1770,7 @@ SystemCallHandler::get_bytestring(StorageKeyContractData const &storage_key)
                  0};
 }
 
-SystemStatus<SyscallStatus<void>>
+SyscallStatus<void>
 SystemCallHandler::set_bytestring(StorageKeyContractData const &storage_key,
                                   std::span<const std::byte> input_bytestring)
 {
@@ -1914,7 +1910,7 @@ SystemCallHandler::get_nnint(StorageKeyContractData const &storage_key,
                  0};
 }
 
-SystemStatus<SyscallStatus<void>>
+SyscallStatus<void>
 SystemCallHandler::set_nnint(StorageKeyContractData const &storage_key,
                              std::optional<int128_t> set_value,
                              const int128_t &add_value)
@@ -1936,7 +1932,7 @@ SystemCallHandler::set_nnint(StorageKeyContractData const &storage_key,
                 .add_value_ = to_xdr(add_value)});
 }
 
-SystemStatus<SyscallStatus<void>>
+SyscallStatus<void>
 SystemCallHandler::delete_object(StorageKeyContractData const &storage_key)
 {
   CHECK(!is_read_only());
@@ -2390,7 +2386,7 @@ SystemCallHandler::get_native_token_balance(
   co_return Read{balance, load_gas};
 }
 
-SystemStatus<SyscallStatus<void>>
+SyscallStatus<void>
 SystemCallHandler::modify_native_token_balance(
     ContractAddress const &contract_address, int128_t transfer_amount)
 {
