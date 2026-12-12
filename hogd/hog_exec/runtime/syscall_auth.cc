@@ -46,84 +46,63 @@ syscall_ChangePublicKeyRegistration_inner(
     std::span<const std::byte> input_key_bytes,
     const uint32_t *optional_input_key_weight)
 {
+  const SyscallInnerResult invalid_input{
+      SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput,
+      WrappedGasAmount{0}};
   // Set once the key is built, so every later path pays for building it.
   WrappedGasAmount gas{0};
-  SyscallStatus<PublicKeyConfigOpt> new_key =
-      [&] -> SyscallStatus<PublicKeyConfigOpt> {
-    // Either all of the args are empty (deleting the key) or they're all
-    // present and valid
-    if (optional_input_key_scheme == nullptr) {
-      if (optional_input_key_weight != nullptr) {
-        return SyscallError{
-            SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput};
-      }
-      if (!input_key_bytes.empty()) {
-        return SyscallError{
-            SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput};
-      }
-      return {nullptr};
+  // Either all of the args are empty (deleting the key) or they're all
+  // present and valid
+  PublicKeyConfigOpt new_key;
+  if (optional_input_key_scheme == nullptr) {
+    if (optional_input_key_weight != nullptr || !input_key_bytes.empty()) {
+      return invalid_input;
     }
+  }
+  else {
     // the key must exist and be valid
     if (optional_input_key_weight == nullptr) {
-      return SyscallError{
-          SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput};
+      return invalid_input;
     }
 
     PublicKey key;
 
     switch (static_cast<CryptographicScheme>(*optional_input_key_scheme)) {
     case CryptographicScheme::Ed25519:
-    {
       key.scheme(CryptographicScheme::Ed25519);
       if (input_key_bytes.size() != key.ed25519().size()) {
-        return SyscallError{
-            SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput};
+        return invalid_input;
       }
       std::memcpy(key.ed25519().data(), input_key_bytes.data(),
                   sizeof(Ed25519PublicKey));
-
-      return {x23::Ptr<PublicKeyConfig>{
-          new PublicKeyConfig{.key = key,
-                              .max_weight = *optional_input_key_weight}}};
-    }
+      break;
     case CryptographicScheme::MlDsa65:
-    {
-      key.scheme(CryptographicScheme::MlDsa65);
-      MlDsa65PublicKey &mldsa65 = *key.mldsa65();
-      if (input_key_bytes.size() != mldsa65.size()) {
-        return SyscallError{
-            SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput};
+      if (input_key_bytes.size() != sizeof(MlDsa65PublicKey)) {
+        return invalid_input;
       }
       gas = WrappedGasAmount{kChangePublicKeyRegistrationMlDsa65Cost};
       if (remaining_gas.get() <= gas.get()) {
-        return {nullptr}; // out of gas; reported below
+        return {HostFnError{HostFnErrorCode::OutOfGas}, remaining_gas};
       }
-      std::memcpy(mldsa65.data(), input_key_bytes.data(),
+      key.scheme(CryptographicScheme::MlDsa65); // allocates the boxed key
+      std::memcpy(key.mldsa65()->data(), input_key_bytes.data(),
                   sizeof(MlDsa65PublicKey));
-
-      return {x23::Ptr<PublicKeyConfig>{
-          new PublicKeyConfig{.key = std::move(key),
-                              .max_weight = *optional_input_key_weight}}};
-    }
+      break;
     default:
       trace("Received unknown cryptographic scheme in "
             "ChangePublicKeyRegistration: {}",
             *optional_input_key_scheme);
-      return SyscallError{
-          SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput};
+      return invalid_input;
     }
-  }();
 
-  if (remaining_gas.get() <= gas.get()) {
-    return {HostFnError{HostFnErrorCode::OutOfGas}, remaining_gas};
-  }
-  if (!new_key) {
-    return SyscallInnerResult{new_key.error().code(), gas};
+    new_key = x23::Ptr<PublicKeyConfig>{
+        new PublicKeyConfig{.key = std::move(key),
+                            .max_weight = *optional_input_key_weight}};
   }
 
   auto status =
       syscall_handler.change_public_key_registration(input_key_index,
-                                                     std::move(*new_key));
+                                                     std::move(new_key));
   if (!status) {
     return SyscallInnerResult{status.error().to_host_fn_error(), gas};
   }
