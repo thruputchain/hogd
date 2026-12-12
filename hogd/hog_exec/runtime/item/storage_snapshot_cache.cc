@@ -280,27 +280,26 @@ StorageSnapshotCache::load_snapshot_item(FrameItemKey key)
   // Measured here, before the item is moved out of the reply.
   const size_t item_bytes = db_res->has_value() ? x23::xdr_size(**db_res) : 0;
 
-  // cache both positive and negative lookups.  Move the item out of the reply:
-  // a bytestring can be large, and nothing reads db_res after this.
-  auto entry =
-      SnapshotStorageItem::make_variant(std::move(*db_res), addrkey.key);
+  // Another load may have cached the key while this one was at the database.
+  // Checked under the bucket's lock, before the item is built, so that only
+  // the load that caches the item copies its bytes into the arena.
+  auto [cached, ul] = snapshot_item_cache_.find(key);
+  if (cached != nullptr) {
+    co_return cached;
+  }
+
+  // cache both positive and negative lookups.
+  auto entry = SnapshotStorageItem::make_variant(std::move(*db_res),
+                                                 addrkey.key, item_bytes_);
   if (!entry) {
     co_return entry.error();
   }
 
-  auto [out, ul] = snapshot_item_cache_.insert(key, std::move(entry).value(),
-                                               addrkey, block_id_, db_proxy_);
-  if (out) {
-    // insertion happened; return the result
-    HogexecMetrics::mark_snapshot_cache_item_load(item_bytes);
-    co_return out;
-  }
-  CHECK(ul.owns_lock());
-
-  auto *obj = snapshot_item_cache_.find(key, ul);
-  // otherwise, lookup the item in the cache again
-  CHECK_PTR(obj);
-  co_return obj;
+  auto *out = snapshot_item_cache_.emplace(key, ul, std::move(entry).value(),
+                                           addrkey, block_id_, db_proxy_);
+  CHECK_PTR(out);
+  HogexecMetrics::mark_snapshot_cache_item_load(item_bytes);
+  co_return out;
 }
 
 x23::Async<SystemStatus<void>>
