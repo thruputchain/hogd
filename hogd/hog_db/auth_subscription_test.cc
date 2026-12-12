@@ -27,6 +27,7 @@
 #include "hogd/base/coropoll.h"
 #include "hogd/base/io.h"
 #include "hogd/base/key_change_chunk_view.h"
+#include "hogd/base/network_config_params.h"
 #include "hogd/base/perthread.h"
 #include "hogd/base/perthread_arc.h"
 #include "hogd/base/rpc_client.h"
@@ -213,8 +214,7 @@ TEST_F(AuthSubscriptionTest, AuthChangesAreForwardedToSubscriber)
                                                   nullptr);
   PerThreadARC<BlockTX> block_tx(
       db_, kTestCostModel, background_commit_worker, height,
-      BlockExecutionMode::kBlockExecutionModeProposal,
-      static_cast<uint32_t>(kMaxSavepointDepth));
+      BlockExecutionMode::kBlockExecutionModeProposal, NetworkConfigParams{});
   ASSERT_TRUE(block_tx.try_acquire_reference());
   InvokeTX invoke_tx(block_tx);
 
@@ -369,8 +369,7 @@ TEST_F(AuthSubscriptionTest, AuthDeletionsAreForwardedToSubscriber)
                                                   nullptr);
   PerThreadARC<BlockTX> block_tx(
       db_, kTestCostModel, background_commit_worker, height,
-      BlockExecutionMode::kBlockExecutionModeProposal,
-      static_cast<uint32_t>(kMaxSavepointDepth));
+      BlockExecutionMode::kBlockExecutionModeProposal, NetworkConfigParams{});
   ASSERT_TRUE(block_tx.try_acquire_reference());
   InvokeTX invoke_tx(block_tx);
 
@@ -446,8 +445,7 @@ TEST_F(AuthSubscriptionTest, AuthChangesHandledGracefullyWhenServerShutsDown)
                                                   nullptr);
   PerThreadARC<BlockTX> block_tx(
       db_, kTestCostModel, background_commit_worker, height,
-      BlockExecutionMode::kBlockExecutionModeProposal,
-      static_cast<uint32_t>(kMaxSavepointDepth));
+      BlockExecutionMode::kBlockExecutionModeProposal, NetworkConfigParams{});
   ASSERT_TRUE(block_tx.try_acquire_reference());
   InvokeTX invoke_tx(block_tx);
 
@@ -523,8 +521,7 @@ TEST_F(AuthSubscriptionTest, ErrorBadAuthCard)
 
   PerThreadARC<BlockTX> block_tx(
       db_, kTestCostModel, background_commit_worker, height,
-      BlockExecutionMode::kBlockExecutionModeProposal,
-      static_cast<uint32_t>(kMaxSavepointDepth));
+      BlockExecutionMode::kBlockExecutionModeProposal, NetworkConfigParams{});
   ASSERT_TRUE(block_tx.try_acquire_reference());
   InvokeTX invoke_tx(block_tx);
 

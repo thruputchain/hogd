@@ -153,7 +153,7 @@ BlockTX::lock(const ItemKey &key, ItemChange &change,
 
   LockContext ctx(&db_, block_height_, key, &cost_model_);
   ctx.conflict_reason = conflict_reason;
-  ctx.max_outbox_block_messages = max_outbox_block_messages_;
+  ctx.max_outbox_block_messages = max_outbox_block_messages();
   ctx.reserve_outbox_messages =
       mode_ == BlockExecutionMode::kBlockExecutionModeProposal;
   auto storage_cost = do_lock(*item, change, ctx);
@@ -181,7 +181,7 @@ BlockTX::modify_lock(ItemLock &lock, const ItemKey &key,
 
   LockContext ctx(&db_, block_height_, key, &cost_model_);
   ctx.conflict_reason = conflict_reason;
-  ctx.max_outbox_block_messages = max_outbox_block_messages_;
+  ctx.max_outbox_block_messages = max_outbox_block_messages();
   ctx.reserve_outbox_messages =
       mode_ == BlockExecutionMode::kBlockExecutionModeProposal;
   auto r = do_modify_lock(lock, old_change, new_change, ctx);
@@ -462,7 +462,7 @@ BlockTX::stage_locks(ChangeSet &changes, WorkerPool &pool)
           return;
         }
         LockContext ctx(&db_, block_height_, v.first, &cost_model_);
-        ctx.max_outbox_block_messages = max_outbox_block_messages_;
+        ctx.max_outbox_block_messages = max_outbox_block_messages();
         auto r = v.second.stage_committed_changes(ctx, changes);
         if (!r) [[unlikely]] {
           std::scoped_lock guard(err_lock);

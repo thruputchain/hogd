@@ -50,6 +50,7 @@
 #include "hogd/base/cleanup.h"
 #include "hogd/base/io.h"
 #include "hogd/base/log.h"
+#include "hogd/base/network_config_params.h"
 #include "hogd/base/perthread_arc.h"
 #include "hogd/base/string.h"
 #include "hogd/base/types.h"
@@ -441,7 +442,7 @@ protected:
     PerThreadARC<BlockTX> block_tx(
         dao, block.cost_model, background_commit_worker_, kHeight,
         BlockExecutionMode::kBlockExecutionModeValidation,
-        static_cast<uint32_t>(kMaxSavepointDepth));
+        NetworkConfigParams{});
     std::vector<std::unique_ptr<InvokeTX>> txs(block.txs.size());
     for (size_t tx : schedule) {
       if (txs[tx] == nullptr) {

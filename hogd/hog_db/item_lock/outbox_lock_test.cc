@@ -336,9 +336,11 @@ protected:
       BlockExecutionMode mode,
       uint32_t max_outbox_block_messages = kDefaultMaxOutboundQueueBlockEntries)
   {
-    return std::make_unique<PerThreadARC<BlockTX>>(
-        *dao_, kCostModel, background_commit_worker_, kHeight, mode,
-        static_cast<uint32_t>(kMaxSavepointDepth), max_outbox_block_messages);
+    NetworkConfigParams params;
+    params.max_outbound_queue_block_entries = max_outbox_block_messages;
+    return std::make_unique<PerThreadARC<BlockTX>>(*dao_, kCostModel,
+                                                   background_commit_worker_,
+                                                   kHeight, mode, params);
   }
 
   static std::unique_ptr<InvokeTX> open_tx(PerThreadARC<BlockTX> &block)

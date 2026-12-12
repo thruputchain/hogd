@@ -69,6 +69,7 @@
 
 #include "contract.hh"
 #include "db_conflict.hh"
+#include "hogd/base/network_config_params.h"
 #include "retrocausal_queue.hh"
 #include "rpc_types.hh"
 #include "storage_cost.hh"
@@ -333,8 +334,7 @@ TEST_F(PermanentExclusiveNarrowWaiDbTest,
   StorageLongHash base_hash = db_.compute_full_db_hash();
   PerThreadARC<BlockTX> block_tx(
       db_, cost_model_, background_commit_worker_, 1,
-      BlockExecutionMode::kBlockExecutionModeProposal,
-      static_cast<uint32_t>(kMaxSavepointDepth));
+      BlockExecutionMode::kBlockExecutionModeProposal, NetworkConfigParams{});
 
   {
     ASSERT_TRUE(block_tx.try_acquire_reference());
@@ -390,8 +390,7 @@ TEST_F(PermanentExclusiveNarrowWaiDbTest,
 
   PerThreadARC<BlockTX> block_tx(
       db_, cost_model_, background_commit_worker_, 1,
-      BlockExecutionMode::kBlockExecutionModeProposal,
-      static_cast<uint32_t>(kMaxSavepointDepth));
+      BlockExecutionMode::kBlockExecutionModeProposal, NetworkConfigParams{});
 
   {
     ASSERT_TRUE(block_tx.try_acquire_reference());
@@ -440,8 +439,7 @@ TEST_F(PermanentExclusiveNarrowWaiDbTest,
 
   PerThreadARC<BlockTX> block_tx(
       db_, cost_model_, background_commit_worker_, 1,
-      BlockExecutionMode::kBlockExecutionModeProposal,
-      static_cast<uint32_t>(kMaxSavepointDepth));
+      BlockExecutionMode::kBlockExecutionModeProposal, NetworkConfigParams{});
 
   {
     ASSERT_TRUE(block_tx.try_acquire_reference());
@@ -485,8 +483,7 @@ TEST_F(PermanentExclusiveNarrowWaiDbTest,
 
   PerThreadARC<BlockTX> block_tx(
       db_, cost_model_, background_commit_worker_, 1,
-      BlockExecutionMode::kBlockExecutionModeProposal,
-      static_cast<uint32_t>(kMaxSavepointDepth));
+      BlockExecutionMode::kBlockExecutionModeProposal, NetworkConfigParams{});
 
   {
     ASSERT_TRUE(block_tx.try_acquire_reference());
@@ -531,8 +528,7 @@ TEST_F(PermanentExclusiveNarrowWaiDbTest,
 
   PerThreadARC<BlockTX> block_tx(
       db_, cost_model_, background_commit_worker_, 1,
-      BlockExecutionMode::kBlockExecutionModeProposal,
-      static_cast<uint32_t>(kMaxSavepointDepth));
+      BlockExecutionMode::kBlockExecutionModeProposal, NetworkConfigParams{});
 
   {
     ASSERT_TRUE(block_tx.try_acquire_reference());
@@ -579,8 +575,7 @@ TEST_F(PermanentExclusiveNarrowWaiDbTest,
 
   PerThreadARC<BlockTX> block_tx(
       db_, cost_model_, background_commit_worker_, 1,
-      BlockExecutionMode::kBlockExecutionModeProposal,
-      static_cast<uint32_t>(kMaxSavepointDepth));
+      BlockExecutionMode::kBlockExecutionModeProposal, NetworkConfigParams{});
 
   {
     ASSERT_TRUE(block_tx.try_acquire_reference());
