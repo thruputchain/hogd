@@ -162,24 +162,16 @@ public:
     block_execution_context_ = block_execution;
   }
 
-  // What the cache holds: the entries a reset() will free. These count
-  // fills, not lookups, so a key every transaction reads counts once.
+  // What the cache has loaded: entries filled, not lookups, and the XDR size
+  // of what filled them.
   struct Stats {
-    // Entries in the snapshot item cache. A key the snapshot holds nothing
-    // under is cached too, and counts.
     uint64_t snapshot_items = 0;
-    // XDR size of the storage items those entries were loaded with; 0 for a
-    // key the snapshot holds nothing under. The retrocausal queue blocks and
-    // concurrent entries an item loads later are not counted.
     uint64_t snapshot_item_bytes = 0;
-    // Contracts loaded and prepared.
     uint64_t contracts = 0;
-    // XDR size of those contracts.
     uint64_t contract_bytes = 0;
   };
 
-  // Exact once no transaction is loading into the cache; otherwise each field
-  // is some recent value and the fields need not agree with each other.
+  // Exact only once no transaction is loading into the cache.
   Stats stats() const
   {
     return Stats{
@@ -193,9 +185,6 @@ public:
 
   ~StorageSnapshotCache();
 
-  // Frees every entry, one at a time, so this takes time in proportion to
-  // what the block loaded (see stats()). Call it with no lock held that
-  // another block's work needs.
   void reset()
   {
     contract_cache_.unsafe_clear();
@@ -271,9 +260,7 @@ private:
       std::shared_mutex>
       snapshot_item_cache_;
 
-  // Written on every cache fill, by whichever thread made it. On a cache line
-  // of their own, so those writes do not evict the read-mostly members around
-  // them from the caches of the threads serving hits.
+  // Written by any thread on a cache fill, so on a cache line of their own.
   struct alignas(kCacheLineSize) Fills {
     std::atomic<uint64_t> snapshot_items = 0;
     std::atomic<uint64_t> snapshot_item_bytes = 0;

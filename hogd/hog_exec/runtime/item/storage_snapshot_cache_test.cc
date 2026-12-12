@@ -214,13 +214,20 @@ TEST_F(StorageSnapshotCacheTest, StatsCountFillsNotLookups)
 // charged for the one and runs on the other.
 class DeployedContractLookupTest : public StorageSnapshotCacheTest {
 protected:
-  // Seeds a native contract deployed at [address], and returns its code's
-  // hash.
-  SHA256Hash seed_deployment(ContractAddress const &address)
+  // The contract seed_deployment() deploys.
+  static Contract seeded_contract()
   {
     Contract contract(ContractType::kNative);
     contract.native_contract_id() =
         HogexecPrecompiledNativeContracts::kNativeContractNativeToken;
+    return contract;
+  }
+
+  // Seeds a native contract deployed at [address], and returns its code's
+  // hash.
+  SHA256Hash seed_deployment(ContractAddress const &address)
+  {
+    const Contract contract = seeded_contract();
     const SHA256Hash code = sha256(contract);
     server_->impl()->setup_create_contract(contract);
     server_->impl()->setup_create_deployment(
@@ -304,10 +311,7 @@ TEST_F(DeployedContractLookupTest, StatsCountContractsLoaded)
 {
   const ContractAddress addr = address_of(1);
   const SHA256Hash code = seed_deployment(addr);
-  Contract contract(ContractType::kNative);
-  contract.native_contract_id() =
-      HogexecPrecompiledNativeContracts::kNativeContractNativeToken;
-  const size_t contract_bytes = x23::xdr_size(contract);
+  const size_t contract_bytes = x23::xdr_size(seeded_contract());
 
   ASSERT_TRUE(cache_->try_get_deployed_contract_hash(addr)().has_value());
   EXPECT_EQ(cache_->stats().contracts, 0U);

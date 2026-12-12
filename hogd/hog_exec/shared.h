@@ -1,7 +1,6 @@
 #pragma once
 
 #include <array>
-#include <cstdint>
 
 #include "hogd/metrics/shared.h"
 
@@ -97,45 +96,6 @@ inline bool
 hog_exec_metrics_initialized()
 {
   return Metrics::instance().done_with_init(Metrics::ComponentName::kExecutor);
-}
-
-// What one collected block's snapshot cache held, and what freeing it cost.
-struct BlockSnapshotCacheSample {
-  uint64_t items = 0;
-  uint64_t item_bytes = 0;
-  uint64_t contracts = 0;
-  uint64_t contract_bytes = 0;
-  double reset_seconds = 0;
-};
-
-// Both recorders below are no-ops until init_hog_exec_metrics(), so a harness
-// that opens blocks without registering executor metrics still runs.
-
-// Records a snapshot cache built for a block, none being free to reuse.
-inline void
-record_snapshot_cache_created()
-{
-  if (!snapshot_cache_created_count_metric) {
-    return;
-  }
-  snapshot_cache_created_count_metric.increment();
-}
-
-// Records a collected block.
-inline void
-record_block_snapshot_cache(BlockSnapshotCacheSample const &sample)
-{
-  if (!snapshot_cache_reset_seconds_metric) {
-    return;
-  }
-  snapshot_cache_block_items_metric.record(static_cast<double>(sample.items));
-  snapshot_cache_block_item_bytes_metric.record(
-      static_cast<double>(sample.item_bytes));
-  snapshot_cache_block_contracts_metric.record(
-      static_cast<double>(sample.contracts));
-  snapshot_cache_block_contract_bytes_metric.record(
-      static_cast<double>(sample.contract_bytes));
-  snapshot_cache_reset_seconds_metric.record(sample.reset_seconds);
 }
 
 } // namespace hogd

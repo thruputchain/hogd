@@ -65,8 +65,6 @@ ExecutorStateManager::open_block(BlockID new_block_id, ExecutionMode mode,
   co_return result;
 }
 
-// Split from open_block() so a snapshot cache the open took but did not
-// install is recycled after active_blocks_lock_ is released, not under it.
 x23::Async<std::pair<ExecResult, std::unique_ptr<StorageSnapshotCache>>>
 ExecutorStateManager::open_block_locked(BlockID new_block_id,
                                         ExecutionMode mode,
@@ -268,17 +266,18 @@ ExecutorStateManager::gc_executor_context(BlockID block_id)
   recycle_snapshot_cache(std::move(snapshot_cache));
   const std::chrono::duration<double> recycle_seconds =
       std::chrono::steady_clock::now() - recycle_start;
-  record_block_snapshot_cache(
-      BlockSnapshotCacheSample{.items = loaded.snapshot_items,
-                               .item_bytes = loaded.snapshot_item_bytes,
-                               .contracts = loaded.contracts,
-                               .contract_bytes = loaded.contract_bytes,
-                               .reset_seconds = recycle_seconds.count()});
+  snapshot_cache_block_items_metric.record(
+      static_cast<double>(loaded.snapshot_items));
+  snapshot_cache_block_item_bytes_metric.record(
+      static_cast<double>(loaded.snapshot_item_bytes));
+  snapshot_cache_block_contracts_metric.record(
+      static_cast<double>(loaded.contracts));
+  snapshot_cache_block_contract_bytes_metric.record(
+      static_cast<double>(loaded.contract_bytes));
+  snapshot_cache_reset_seconds_metric.record(recycle_seconds.count());
   co_return status;
 }
 
-// Split from gc_executor_context() so the block's snapshot cache is reset
-// after active_blocks_lock_ is released, not under it.
 x23::Async<std::pair<SystemStatus<void>, std::unique_ptr<StorageSnapshotCache>>>
 ExecutorStateManager::gc_executor_context_locked(BlockID block_id)
 {
@@ -355,7 +354,7 @@ ExecutorStateManager::get_snapshot_cache(
     }
   }
   if (out == nullptr) {
-    record_snapshot_cache_created();
+    snapshot_cache_created_count_metric.increment();
     return std::make_unique<StorageSnapshotCache>(block_id, block_execution,
                                                   db_proxy_);
   }

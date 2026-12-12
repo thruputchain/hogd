@@ -70,11 +70,8 @@ private:
   // result so far and whether this caller took the last reference.
   x23::Async<std::pair<ExecResult, bool>> remove_block_locked(BlockID block_id);
 
-  // The active_blocks_lock_ halves of open_block() and gc_executor_context(),
-  // split out for the same reason. Each also hands back the snapshot cache it
-  // is finished with, if any, for its caller to recycle once the lock is
-  // released: open_block_locked() the one a failed open took and never
-  // installed, gc_executor_context_locked() the collected block's.
+  // The active_blocks_lock_ halves of open_block() and gc_executor_context().
+  // Each also returns the snapshot cache its caller must recycle, if any.
   x23::Async<std::pair<ExecResult, std::unique_ptr<StorageSnapshotCache>>>
   open_block_locked(BlockID block_id, ExecutionMode mode,
                     BlockExecutionContext block_execution);
@@ -82,10 +79,8 @@ private:
       std::pair<SystemStatus<void>, std::unique_ptr<StorageSnapshotCache>>>
   gc_executor_context_locked(BlockID block_id);
 
-  // Resets a cache no block is using any more and keeps it for a later block.
-  // The reset frees every entry the block loaded, one at a time, so this must
-  // run with active_blocks_lock_ released: every open, close and first lookup
-  // of every other block waits on that lock.
+  // Resets the cache, freeing each entry the block loaded, and keeps it for a
+  // later block. Must not run under active_blocks_lock_.
   void
   recycle_snapshot_cache(std::unique_ptr<StorageSnapshotCache> snapshot_cache);
   // A cache for [block_id]: a recycled one if any is free, else a new one.

@@ -60,9 +60,7 @@ public:
   x23::Async<ExecResult> validate_transaction(ProposedTransaction proposed_tx,
                                               TransactionID tx_id);
 
-  // Hands back the block's cache, still holding everything the block loaded.
-  // Resetting it frees each entry and is the caller's to do, away from any
-  // lock: see ExecutorStateManager::recycle_snapshot_cache().
+  // Hands the block's cache back, unreset; the caller resets it.
   std::unique_ptr<StorageSnapshotCache> extract_snapshot_cache()
   {
     return std::move(snapshot_cache_);
