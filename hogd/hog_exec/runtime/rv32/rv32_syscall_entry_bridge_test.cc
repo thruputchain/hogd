@@ -32,6 +32,7 @@
 #include "hogd/hog_exec/runtime/rv32/threaded_machine.h"
 #include "hogd/hog_exec/runtime/syscall_entry.h"
 #include "hogd/hog_exec/runtime/syscall_inner.h"
+#include "hogd/hog_exec/runtime/syscall_types.h"
 #include "invoke_args.hh"
 #include "invoke_flag.hh"
 #include "syscall.hh"
