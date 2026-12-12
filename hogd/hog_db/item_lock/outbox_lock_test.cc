@@ -69,13 +69,24 @@ params_with_limit(uint32_t limit)
   return params;
 }
 
-const NetworkConfigParams kParams = params_with_limit(kLimit);
-const NetworkConfigParams kZeroLimitParams = params_with_limit(0);
+NetworkConfigParams const &
+limit_params()
+{
+  static const NetworkConfigParams params = params_with_limit(kLimit);
+  return params;
+}
+
+NetworkConfigParams const &
+zero_limit_params()
+{
+  static const NetworkConfigParams params = params_with_limit(0);
+  return params;
+}
 
 LockContext
 make_context(Mode mode,
              std::optional<DbConflictCode> *conflict_reason = nullptr,
-             NetworkConfigParams const &params = kParams)
+             NetworkConfigParams const &params = limit_params())
 {
   LockContext ctx(nullptr, kHeight, outbox_key(), &kCostModel);
   ctx.conflict_reason = conflict_reason;
@@ -221,7 +232,7 @@ TEST(OutboxLockTest, ZeroLimitAdmitsNoMessageWhenProposing)
 {
   OutboxLock lock;
   std::optional<DbConflictCode> reason;
-  auto ctx = make_context(Mode::kProposing, &reason, kZeroLimitParams);
+  auto ctx = make_context(Mode::kProposing, &reason, zero_limit_params());
 
   auto one = n_inserts(1);
   EXPECT_FALSE(lock.try_atomic_change_lock(nullptr, &one, ctx).has_value());
@@ -240,7 +251,7 @@ TEST(OutboxLockTest, ShrinkNeverChecksTheLimit)
   ASSERT_TRUE(lock.try_atomic_change_lock(nullptr, &b, ctx).has_value());
 
   // A shrink passes even where the limit is below what the outbox holds.
-  auto no_limit = make_context(Mode::kProposing, nullptr, kZeroLimitParams);
+  auto no_limit = make_context(Mode::kProposing, nullptr, zero_limit_params());
   EXPECT_TRUE(lock.try_atomic_change_lock(&b, nullptr, no_limit).has_value());
   auto smaller = n_inserts(1);
   EXPECT_TRUE(lock.try_atomic_change_lock(&a, &smaller, no_limit).has_value());
