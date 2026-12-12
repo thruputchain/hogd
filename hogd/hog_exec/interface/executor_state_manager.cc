@@ -1,6 +1,7 @@
 #include "hogd/hog_exec/interface/executor_state_manager.h"
 
 #include <cassert>
+#include <chrono>
 #include <memory>
 #include <mutex>
 #include <tuple>
@@ -14,6 +15,7 @@
 #include "hogd/hog_exec/components/execution_mode.h"
 #include "hogd/hog_exec/interface/executor_context.h"
 #include "hogd/hog_exec/runtime/item/storage_snapshot_cache.h"
+#include "hogd/hog_exec/shared.h"
 #include "rpc_types.hh"
 #include "x23/async.h"
 #include "x23/corosync.h"
@@ -55,13 +57,28 @@ x23::Async<ExecResult>
 ExecutorStateManager::open_block(BlockID new_block_id, ExecutionMode mode,
                                  BlockExecutionContext block_execution)
 {
+  auto [result, unused_cache] =
+      co_await open_block_locked(new_block_id, mode, block_execution);
+  if (unused_cache != nullptr) {
+    recycle_snapshot_cache(std::move(unused_cache));
+  }
+  co_return result;
+}
+
+x23::Async<std::pair<ExecResult, std::unique_ptr<StorageSnapshotCache>>>
+ExecutorStateManager::open_block_locked(BlockID new_block_id,
+                                        ExecutionMode mode,
+                                        BlockExecutionContext block_execution)
+{
+  using result_t = std::pair<ExecResult, std::unique_ptr<StorageSnapshotCache>>;
   x23::CoroGuard g;
   co_await g(active_blocks_lock_);
 
   if (auto it = active_blocks_.find(new_block_id); it != active_blocks_.end()) {
     // Increase the refcount on an existing block
     if (it->second.context.get().mode() != mode) {
-      co_await g.reset_and_return(ExecResult::ExecResultSystemError);
+      co_await g.reset_and_return(
+          result_t{ExecResult::ExecResultSystemError, nullptr});
       panic("unreachable");
     }
     // Two opens disagreeing about the block's facts is a scheduler bug, not
@@ -73,31 +90,34 @@ ExecutorStateManager::open_block(BlockID new_block_id, ExecutionMode mode,
             "(height {} vs {}, timepoint {} vs {})",
             new_block_id, open.block_height, block_execution.block_height,
             open.block_timepoint, block_execution.block_timepoint);
-      co_await g.reset_and_return(ExecResult::ExecResultSystemError);
+      co_await g.reset_and_return(
+          result_t{ExecResult::ExecResultSystemError, nullptr});
       panic("unreachable");
     }
     if (it->second.open_block_count <= 0) {
       error("Tried to reopen block {} that is closing", new_block_id);
-      co_await g.reset_and_return(ExecResult::ExecResultSystemError);
+      co_await g.reset_and_return(
+          result_t{ExecResult::ExecResultSystemError, nullptr});
       panic("unreachable");
     }
     assert(it->second.open_block_count > 0);
     it->second.open_block_count++;
     trace("Increased ref count on existing block {} in mode {}", new_block_id,
           mode);
-    co_await g.reset_and_return(ExecResult::ExecResultOK);
+    co_await g.reset_and_return(result_t{ExecResult::ExecResultOK, nullptr});
     panic("unreachable");
   }
 
   // Create a new block
   std::unique_ptr<StorageSnapshotCache> snapshot_cache =
-      get_snapshot_cache(new_block_id, block_execution, g);
+      get_snapshot_cache(new_block_id, block_execution);
 
   auto load_db_tip_res = co_await snapshot_cache->load_db_tip();
   if (!load_db_tip_res.has_value()) [[unlikely]] {
     error("Failed to load db tip for block {}: {}", new_block_id,
           load_db_tip_res.error());
-    co_await g.reset_and_return(ExecResult::ExecResultSystemError);
+    co_await g.reset_and_return(
+        result_t{ExecResult::ExecResultSystemError, std::move(snapshot_cache)});
     panic("unreachable");
   }
 
@@ -113,14 +133,15 @@ ExecutorStateManager::open_block(BlockID new_block_id, ExecutionMode mode,
     error("Failed to notify event server of block open: {}", new_block_id);
     auto it = active_blocks_.find(new_block_id);
     CHECK(it != active_blocks_.end());
-    stash_snapshot_cache(it->second.context.get().extract_snapshot_cache(), g);
+    auto unused_cache = it->second.context.get().extract_snapshot_cache();
     active_blocks_.erase(it);
-    co_await g.reset_and_return(ExecResult::ExecResultSystemError);
+    co_await g.reset_and_return(
+        result_t{ExecResult::ExecResultSystemError, std::move(unused_cache)});
     panic("unreachable");
   }
 
   trace("Opened new block {} in mode {}", new_block_id, mode);
-  co_await g.reset_and_return(ExecResult::ExecResultOK);
+  co_await g.reset_and_return(result_t{ExecResult::ExecResultOK, nullptr});
   panic("unreachable");
 }
 
@@ -236,6 +257,23 @@ x23::Async<SystemStatus<void>>
 ExecutorStateManager::gc_executor_context(BlockID block_id)
 {
   trace("Garbage collecting state for block {}", block_id);
+  auto [status, snapshot_cache] = co_await gc_executor_context_locked(block_id);
+  // The block is gone from active_blocks_ and nothing else holds its cache, so
+  // freeing what it loaded holds up no other block.
+  CHECK(snapshot_cache != nullptr);
+  const auto recycle_start = std::chrono::steady_clock::now();
+  recycle_snapshot_cache(std::move(snapshot_cache));
+  const std::chrono::duration<double> recycle_seconds =
+      std::chrono::steady_clock::now() - recycle_start;
+  snapshot_cache_reset_seconds_metric.record(recycle_seconds.count());
+  co_return status;
+}
+
+x23::Async<std::pair<SystemStatus<void>, std::unique_ptr<StorageSnapshotCache>>>
+ExecutorStateManager::gc_executor_context_locked(BlockID block_id)
+{
+  using result_t =
+      std::pair<SystemStatus<void>, std::unique_ptr<StorageSnapshotCache>>;
   // The blockID must already have had shutdown initiated.
   x23::CoroGuard g;
   co_await g(active_blocks_lock_);
@@ -265,53 +303,62 @@ ExecutorStateManager::gc_executor_context(BlockID block_id)
     });
   }
 
-  stash_snapshot_cache(it->second.context.get().extract_snapshot_cache(), g);
+  auto snapshot_cache = it->second.context.get().extract_snapshot_cache();
   active_blocks_.erase(it);
 
   // Abandon here is working-as-intended: this drain runs after close_block()
   // has been sent, so a straggler emit rejected with BadBlockID is expected.
   // Any other late error is a genuine failure the caller must surface.
   if (!event_error.has_value()) {
-    co_await g.reset_and_return(SystemStatus<void>{});
+    co_await g.reset_and_return(
+        result_t{SystemStatus<void>{}, std::move(snapshot_cache)});
     panic("unreachable");
   }
   if (event_error.value() == SystemErrorCode::Abandon) {
     warn("Dropped events for block {}: a straggler emit was rejected with "
          "Abandon after close_block (working-as-intended)",
          block_id);
-    co_await g.reset_and_return(SystemStatus<void>{});
+    co_await g.reset_and_return(
+        result_t{SystemStatus<void>{}, std::move(snapshot_cache)});
     panic("unreachable");
   }
   co_await g.reset_and_return(
-      SystemStatus<void>{SystemError{event_error.value()}});
+      result_t{SystemStatus<void>{SystemError{event_error.value()}},
+               std::move(snapshot_cache)});
   panic("unreachable");
 }
 
 void
-ExecutorStateManager::stash_snapshot_cache(
-    std::unique_ptr<StorageSnapshotCache> snapshot_cache,
-    x23::CoroGuard const & /*unused*/)
+ExecutorStateManager::recycle_snapshot_cache(
+    std::unique_ptr<StorageSnapshotCache> snapshot_cache)
 {
-  if (free_snapshot_caches_.size() < kMaxCachedSnapshotCaches) {
-    free_snapshot_caches_.emplace_back(std::move(snapshot_cache));
+  CHECK(snapshot_cache != nullptr);
+  // NOLINTNEXTLINE(readability-ambiguous-smartptr-reset-call)
+  snapshot_cache->reset();
+
+  if (auto pool = free_snapshot_caches_.take();
+      pool->size() < kMaxCachedSnapshotCaches) {
+    pool->emplace_back(std::move(snapshot_cache));
   }
 }
 
 std::unique_ptr<StorageSnapshotCache>
 ExecutorStateManager::get_snapshot_cache(
-    BlockID block_id, BlockExecutionContext const &block_execution,
-    x23::CoroGuard const & /*unused*/)
+    BlockID block_id, BlockExecutionContext const &block_execution)
 {
-  if (free_snapshot_caches_.empty()) {
+  std::unique_ptr<StorageSnapshotCache> out;
+  if (auto pool = free_snapshot_caches_.take(); !pool->empty()) {
+    out = std::move(pool->back());
+    pool->pop_back();
+  }
+  if (out == nullptr) {
+    snapshot_cache_created_count_metric.increment();
     return std::make_unique<StorageSnapshotCache>(block_id, block_execution,
                                                   db_proxy_);
   }
-  auto out = std::move(free_snapshot_caches_.back());
-  CHECK(out != nullptr);
   out->set_block_id(block_id);
   // A recycled cache still carries the previous block's context.
   out->set_block_execution_context(block_execution);
-  free_snapshot_caches_.pop_back();
   return out;
 }
 

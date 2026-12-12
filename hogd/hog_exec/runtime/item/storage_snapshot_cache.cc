@@ -3,6 +3,7 @@
 #include "hogd/hog_exec/runtime/rv32/program.h"
 
 #include <cassert>
+#include <cstddef>
 #include <expected>
 #include <format>
 #include <memory>
@@ -22,11 +23,13 @@
 #include "hogd/hog_exec/runtime/item/database_proxy.h"
 #include "hogd/hog_exec/runtime/item/frame_item_key.h"
 #include "hogd/hog_exec/runtime/item/snapshot_storage_item.h"
+#include "hogd/hog_exec/runtime/metrics.h"
 #include "hogd/hog_exec/runtime/prepared_contract.h"
 #include "hogd/hog_exec/runtime/rv32/rv32_contract.h"
 #include "rpc_types.hh"
 #include "types.hh"
 #include "x23/async.h"
+#include "x23/serialize.h"
 
 namespace hogd {
 
@@ -77,7 +80,9 @@ StorageSnapshotCache::load_contract_entry(SHA256Hash hash)
   // Build the entry, eagerly translating rv32 contracts so the deployment
   // back-pointer exposes a ready-to-instantiate image with no extra lookup.
   std::optional<ContractCacheEntry> entry;
+  size_t contract_bytes = 0;
   if (db_res.value()) {
+    contract_bytes = x23::xdr_size(*db_res.value());
     Contract contract = std::move(db_res.value()).value();
     PreparedContract prepared;
     if (contract.contract_type() == ContractType::kRv32) {
@@ -102,6 +107,9 @@ StorageSnapshotCache::load_contract_entry(SHA256Hash hash)
   // then the contract cache needs to only cache positive lookups
   auto [obj, lock] = contract_cache_.insert(hash, std::move(entry));
   if (obj != nullptr) {
+    if (obj->has_value()) {
+      HogexecMetrics::mark_snapshot_cache_contract_load(contract_bytes);
+    }
     co_return obj->has_value() ? &**obj : nullptr;
   }
   CHECK(lock.owns_lock());
@@ -269,6 +277,9 @@ StorageSnapshotCache::load_snapshot_item(FrameItemKey key)
     co_return db_res.error();
   }
 
+  // Measured here, before the item is moved out of the reply.
+  const size_t item_bytes = db_res->has_value() ? x23::xdr_size(**db_res) : 0;
+
   // cache both positive and negative lookups.  Move the item out of the reply:
   // a bytestring can be large, and nothing reads db_res after this.
   auto entry =
@@ -281,6 +292,7 @@ StorageSnapshotCache::load_snapshot_item(FrameItemKey key)
                                                addrkey, block_id_, db_proxy_);
   if (out) {
     // insertion happened; return the result
+    HogexecMetrics::mark_snapshot_cache_item_load(item_bytes);
     co_return out;
   }
   CHECK(ul.owns_lock());

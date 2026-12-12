@@ -21,6 +21,7 @@
 #include "rpc_types.hh"
 #include "x23/async.h"
 #include "x23/corosync.h"
+#include "x23/mvar.h"
 
 namespace hogd {
 
@@ -70,13 +71,23 @@ private:
   // result so far and whether this caller took the last reference.
   x23::Async<std::pair<ExecResult, bool>> remove_block_locked(BlockID block_id);
 
+  // The active_blocks_lock_ halves of open_block() and gc_executor_context().
+  // Each also returns the snapshot cache its caller must recycle, if any.
+  x23::Async<std::pair<ExecResult, std::unique_ptr<StorageSnapshotCache>>>
+  open_block_locked(BlockID block_id, ExecutionMode mode,
+                    BlockExecutionContext block_execution);
+  x23::Async<
+      std::pair<SystemStatus<void>, std::unique_ptr<StorageSnapshotCache>>>
+  gc_executor_context_locked(BlockID block_id);
+
+  // Resets the cache, freeing each entry the block loaded, and keeps it for a
+  // later block. Must not run under active_blocks_lock_.
   void
-  stash_snapshot_cache(std::unique_ptr<StorageSnapshotCache> snapshot_cache,
-                       x23::CoroGuard const &g);
+  recycle_snapshot_cache(std::unique_ptr<StorageSnapshotCache> snapshot_cache);
+  // A cache for [block_id]: a recycled one if any is free, else a new one.
   std::unique_ptr<StorageSnapshotCache>
   get_snapshot_cache(BlockID block_id,
-                     BlockExecutionContext const &block_execution,
-                     x23::CoroGuard const &g);
+                     BlockExecutionContext const &block_execution);
 
   struct ActiveBlock {
     ActiveBlock(ExecutionMode mode, BlockID block_id, DatabaseProxy &db_proxy,
@@ -93,7 +104,10 @@ private:
 
   std::unordered_map<BlockID, ActiveBlock> active_blocks_;
   constexpr static size_t kMaxCachedSnapshotCaches = 16;
-  std::vector<std::unique_ptr<StorageSnapshotCache>> free_snapshot_caches_;
+  // Not under active_blocks_lock_, so a cache can be returned without
+  // queueing behind block opens.
+  x23::MVar<std::vector<std::unique_ptr<StorageSnapshotCache>>>
+      free_snapshot_caches_;
 
   struct ContextCache {
     std::mutex lock_;
