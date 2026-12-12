@@ -416,10 +416,7 @@ private:
   {
     for (;;) {
       auto ret = size_.exchange(kLocked, std::memory_order_acquire);
-      // If the first exchange displaced kLockedWantNotify, it just
-      // downgraded the word to kLocked and erased other threads'
-      // request for a wakeup.  Restore it, or the holder's put_size
-      // will skip notify_all and leave those waiters asleep forever.
+      // Re-arm the notify bit so the lock holder still wakes waiters.
       if (ret == kLocked || ret == kLockedWantNotify)
         ret = size_.exchange(kLockedWantNotify, std::memory_order_acquire);
       if (ret != kLocked && ret != kLockedWantNotify)
