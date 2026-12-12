@@ -7,6 +7,7 @@
 #include "event.hh"
 #include "event_rpc.hh"
 #include "ffi_enums.hh"
+#include "hogd/base/inflight_calls.h"
 #include "hogd/base/log.h"
 #include "hogd/base/rpc_client.h"
 #include "hogd/base/types.h"
@@ -64,6 +65,7 @@ EventServerProxy::rpc_status(char const *method, RPCError r)
 x23::Async<SystemStatus<void>>
 EventServerProxy::open_block(BlockID block_id)
 {
+  const InflightCounter::Call call(calls_->open_close);
   auto r = co_await client_.eventexecutor_open_block(block_id);
   co_return rpc_status("open_block", r);
 }
@@ -71,6 +73,7 @@ EventServerProxy::open_block(BlockID block_id)
 x23::Async<SystemStatus<void>>
 EventServerProxy::close_block(BlockID block_id)
 {
+  const InflightCounter::Call call(calls_->open_close);
   auto r = co_await client_.eventexecutor_close_block(block_id);
   co_return rpc_status("close_block", r);
 }
@@ -80,6 +83,7 @@ EventServerProxy::emit_event(BlockID block_id, TransactionID tx_id,
                              TxEventLog const &tx_event_log,
                              ProposedTransaction const &proposed_tx)
 {
+  const InflightCounter::Call call(calls_->emit);
   RPCError r = RPCError::kRPCNone;
   try {
     r = co_await client_.eventexecutor_emit_event(block_id, tx_id, tx_event_log,

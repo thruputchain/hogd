@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <format>
@@ -9,6 +10,7 @@
 #include <mutex>
 #include <optional>
 #include <stdexcept>
+#include <string>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
@@ -24,10 +26,13 @@
 #include "genesis.hh"
 #include "hogd/base/chunked_vector.h"
 #include "hogd/base/coropoll.h"
+#include "hogd/base/inflight_calls.h"
 #include "hogd/base/log.h"
 #include "hogd/base/network_hash.h"
 #include "hogd/base/rpc_message_size.h"
 #include "hogd/base/rpc_server.h"
+#include "hogd/base/stall_watchdog.h"
+#include "hogd/base/thread_pool_probe.h"
 #include "hogd/base/types.h"
 #include "hogd/base/xdr_util.h" // IWYU pragma: keep
 #include "hogd/container/merkle/merkle_trie.h"
@@ -88,6 +93,9 @@ public:
       mempool_tx_size_limit_(static_cast<ssize_t>(mempool_tx_size_limit)),
       num_exec_shards_(num_exec_shards)
   {
+    for (size_t i = 0; i < std::max<size_t>(num_exec_shards_, 1); i++) {
+      executor_calls_.push_back(std::make_unique<ExecutorCalls>());
+    }
     Health::instance().set_status(Health::Status::kStarting)();
   }
 
@@ -132,12 +140,16 @@ public:
       co_return;
     }
     // Both waits suspend rather than block a pool worker; see [Registration].
+    startup_stage_.store("wait for initialization");
     while (!initialized_waiters_.load()) {
       co_await initialized_waiters_.wait(false);
     }
+    startup_stage_.store("wait for hog-event to register");
     std::ignore = co_await MempoolEventRpc::wait_for_registration();
+    startup_stage_.store("connect to hog-event");
     event_sched_client_ = std::make_unique<event_sched_client_t>(
         co_await MempoolEventRpc::get_client());
+    startup_stage_.store("connect to the executors");
     for (size_t i = 0; i < kNumClientsPerExecutor; ++i) {
       auto clients = co_await MempoolExecutorRpc::get_clients(num_exec_shards_);
       for (auto &client : clients) {
@@ -145,6 +157,7 @@ public:
       }
     }
     co_await Health::instance().set_status(Health::Status::kOk);
+    startup_stage_.store("ready");
     ready_.store(true, std::memory_order_release);
     ready_waiters_.store(true);
     ready_waiters_.broadcast(&default_threadpool());
@@ -232,7 +245,7 @@ public:
 
     // [last_committed_block_] is updated by [schedulercoord_commit_block()]
     // under the [commit_lock_] lock.
-    x23::CoroGuard cg;
+    TracedCoroGuard cg(commit_lock_trace_, "schedcoord_get_tip");
     co_await cg(commit_lock_);
 
     if (last_committed_block_.value.proposal_header.block_height == -1) {
@@ -264,7 +277,8 @@ public:
 
     DbSchedResult ret;
     {
-      x23::CoroGuard commit_cg;
+      TracedCoroGuard commit_cg(commit_lock_trace_,
+                                "schedcoord_load_genesis_configuration");
       co_await commit_cg(commit_lock_);
 
       if (last_committed_block_.value.proposal_header.block_height != -1 ||
@@ -302,6 +316,7 @@ public:
       scheduler_->set_current_block(0);
       co_await Health::instance().set_current_block_height(0);
       MempoolMetrics::instance().current_block_height.record(0);
+      note_block_committed(0);
       MempoolMetrics::instance().scheduler_pending_tx_count.record(
           scheduler_->size());
       MempoolMetrics::instance().scheduler_tx_cache_size.record(
@@ -431,9 +446,21 @@ public:
   // commits the next height, so that height's auth data cannot arrive while
   // they wait. The genesis ceremony waits without the nomination lock; that
   // relies on there being a single ceremony.
-  x23::Async<void> wait_for_auth_data(BlockHeight expected_height)
+  //
+  // [waiter] names the caller in a stall report if the wait runs long.
+  x23::Async<void> wait_for_auth_data(BlockHeight expected_height,
+                                      const char *waiter = "a caller")
   {
-    int64_t current_height;
+    int64_t current_height = auth_data_height_.load();
+    if (current_height == static_cast<int64_t>(expected_height)) {
+      co_return;
+    }
+    StallWatchdog watchdog(
+        std::format("{} waiting for the auth data of height {}", waiter,
+                    expected_height),
+        [this, expected_height] {
+          return describe_auth_progress(expected_height);
+        });
     while ((current_height = auth_data_height_.load()) !=
            static_cast<int64_t>(expected_height)) {
       CHECK_EQ(current_height + 1, expected_height);
@@ -442,9 +469,22 @@ public:
     co_return;
   }
 
-  x23::Async<void> wait_for_transfer_data(BlockHeight expected_height)
+  // Waits until hog_db's native-token transfers for [expected_height] have
+  // been applied to the scheduler. [waiter] names the caller in a stall
+  // report if the wait runs long.
+  x23::Async<void> wait_for_transfer_data(BlockHeight expected_height,
+                                          const char *waiter = "a caller")
   {
-    int64_t current_height;
+    int64_t current_height = scheduler_->transfer_finished_.load();
+    if (current_height == static_cast<int64_t>(expected_height)) {
+      co_return;
+    }
+    StallWatchdog watchdog(
+        std::format("{} waiting for the transfers of block {}", waiter,
+                    expected_height),
+        [this, expected_height] {
+          return describe_transfer_progress(expected_height);
+        });
     while ((current_height = scheduler_->transfer_finished_.load()) !=
            static_cast<int64_t>(expected_height)) {
       CHECK_EQ(current_height + 1, expected_height);
@@ -452,6 +492,47 @@ public:
     }
     co_return;
   }
+
+  // For stall reports: where the auth-data pipeline has got to.
+  std::string describe_auth_progress(BlockHeight expected_height)
+  {
+    return std::format(
+        "auth watermark at {}, waiting for {}; latest auth callback received "
+        "for height {}; commit_lock_ {}",
+        auth_data_height_.load(), expected_height,
+        auth_callback_received_height_.load(std::memory_order_relaxed),
+        commit_lock_trace_.describe());
+  }
+
+  // For stall reports: where the native-token transfer pipeline has got to.
+  std::string describe_transfer_progress(BlockHeight expected_height);
+
+  // For stall reports: the validation gate and who holds commit_lock_.
+  std::string describe_validation_gate()
+  {
+    return std::format("validations in progress {} (-1: a commit has closed "
+                       "the gate); commit_lock_ {}",
+                       num_validations_in_progress_.load(),
+                       commit_lock_trace_.describe());
+  }
+
+  // How long the chain may go without a commit before the mempool reports
+  // its whole state: well above a slow block (proposes take ~5 s under the
+  // multi-node bench), well below the bench's 6-minute timeout.
+  static constexpr std::chrono::seconds kChainStallThreshold{30};
+
+  // Re-arms the chain-progress watchdog: [height] has committed, so the next
+  // report, if any, is about [height] + 1.
+  void note_block_committed(
+      BlockHeight height,
+      std::chrono::steady_clock::duration threshold = kChainStallThreshold);
+
+  // For the chain-progress report: everything a commit after [committed]
+  // waits on, one item per line. Each call also posts a thread-pool probe
+  // job, reported on by the next call.
+  std::string describe_stalled_chain(BlockHeight committed);
+  // One line per executor: the calls to it still running and finished.
+  std::string describe_executor_calls() const;
 
   void set_finish_executor_started_test_hook(
       std::function<void(BlockID, size_t)> hook)
@@ -626,6 +707,10 @@ private:
         scheduler_->size());
     MempoolMetrics::instance().scheduler_tx_cache_size.record(
         scheduler_->tx_cache_size());
+    if (last_committed_block_.value.proposal_header.block_height >= 0) {
+      note_block_committed(
+          last_committed_block_.value.proposal_header.block_height);
+    }
     scheduler_->transfer_finished_.store(
         last_committed_block_.value.proposal_header.block_height);
     auth_client_ = std::make_unique<auth_sched_client_t>(
@@ -862,12 +947,22 @@ private:
 
   // Ensures only one block is nominated at a time.
   x23::CoroLock nominated_block_cache_lock_;
+  // Who holds [nominated_block_cache_lock_], for stall reports.
+  LockOwnerTrace nominated_block_cache_lock_trace_;
   // Protects accesses to [validated_block_cache_]. If multiple blocks are
   // validated concurrently, [validated_block_cache_] could be accessed in
   // parallel without this lock.
   x23::CoroLock validated_block_cache_lock_;
+  // Who holds [validated_block_cache_lock_], for stall reports.
+  LockOwnerTrace validated_block_cache_lock_trace_;
   // Serializes commits, auth-data updates, and final submission admission.
   x23::CoroLock commit_lock_;
+  // Who holds [commit_lock_], for stall reports.
+  LockOwnerTrace commit_lock_trace_;
+  // The highest height [auth_data_changed()] has been called for, for stall
+  // reports: it tells an auth update that never arrived from one that arrived
+  // and is still being applied.
+  std::atomic<BlockHeight> auth_callback_received_height_{-1};
   // Protected by [commit_lock_]. Weak pointers also handle failed or canceled
   // authentication without requiring asynchronous cleanup.
   std::vector<std::weak_ptr<SubmissionAuth>> submission_auth_;
@@ -895,6 +990,42 @@ private:
       std::chrono::steady_clock::now();
   // Start of the last successful commit; empty until the first one.
   std::optional<std::chrono::steady_clock::time_point> last_commit_started_;
+
+  // Waits until [finish_runtime_init()] is done. [waiter] names the caller
+  // in a stall report if the wait runs long.
+  x23::Async<void> wait_until_ready(const char *waiter);
+
+  // For stall reports: the coordinator calls received and finished, counted
+  // from their first line, so a call stuck before any wait that logs still
+  // shows up.
+  InflightCalls submit_calls_;
+  InflightCalls propose_calls_;
+  InflightCalls validate_calls_;
+  InflightCalls commit_calls_;
+  InflightCalls genesis_ceremony_calls_;
+  // Where [finish_runtime_init()] has got to, for stall reports.
+  std::atomic<const char *> startup_stage_{"not started"};
+  // Whether [default_threadpool()] still runs jobs, for the chain report.
+  ThreadPoolProbe thread_pool_probe_{default_threadpool()};
+  // Calls to each executor, for the chain report.
+  struct ExecutorCalls {
+    InflightCalls open;
+    InflightCalls propose_batch;
+    InflightCalls validate_batch;
+    InflightCalls finish;
+  };
+  std::vector<std::unique_ptr<ExecutorCalls>> executor_calls_;
+  // [get_clients()] lists the executors in the same order every time, so
+  // client [client_idx] talks to executor client_idx % num_exec_shards_.
+  ExecutorCalls &executor_calls(size_t client_idx)
+  {
+    return *executor_calls_[client_idx % executor_calls_.size()];
+  }
+  std::mutex chain_progress_mutex_;
+  // Warns when no block commits for [kChainStallThreshold] after the last
+  // one, with [describe_stalled_chain()]; replaced at every commit. Declared
+  // last, so it unregisters before anything its report reads is destroyed.
+  std::unique_ptr<StallWatchdog> chain_progress_watchdog_;
 };
 static_assert(is_SchedulerCoord1<MempoolCoordinatorRpc *, x23::Async>);
 

@@ -1,8 +1,15 @@
 #include "hogd/hog_exec/interface/executor_state_manager.h"
 
 #include <cassert>
+#include <chrono>
+#include <cstdint>
+#include <format>
+#include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <ratio>
+#include <string>
 #include <tuple>
 #include <utility>
 
@@ -10,15 +17,53 @@
 #include "ffi_enums.hh"
 #include "hogd/base/log.h"
 #include "hogd/base/perthread_arc.h"
+#include "hogd/base/stall_watchdog.h"
 #include "hogd/hog_exec/common/status.h"
 #include "hogd/hog_exec/components/execution_mode.h"
 #include "hogd/hog_exec/interface/executor_context.h"
 #include "hogd/hog_exec/runtime/item/storage_snapshot_cache.h"
 #include "rpc_types.hh"
+#include "types.hh"
 #include "x23/async.h"
-#include "x23/corosync.h"
 
 namespace hogd {
+
+namespace {
+
+using Clock = StallWatchdog::Clock;
+
+double
+ms_since(Clock::time_point start)
+{
+  return std::chrono::duration<double, std::milli>(Clock::now() - start)
+      .count();
+}
+
+void
+set_stage(StallWatchdog *watchdog, const char *stage)
+{
+  if (watchdog != nullptr) {
+    watchdog->stage(stage);
+  }
+}
+
+const char *
+block_kind(ExecutionMode mode)
+{
+  return mode == ExecutionMode::kProposing ? "proposal" : "validation";
+}
+
+} // namespace
+
+ExecutorStateManager::~ExecutorStateManager()
+{
+  std::map<BlockID, BlockTrace> traces;
+  {
+    std::scoped_lock lock(block_traces_mutex_);
+    traces.swap(block_traces_);
+  }
+  // [traces], and with them the watchdogs, go here, outside the lock.
+}
 
 x23::Async<PerThreadARC<ExecutorContext> *>
 ExecutorStateManager::get_executor_context_slow(BlockID block_id)
@@ -26,7 +71,7 @@ ExecutorStateManager::get_executor_context_slow(BlockID block_id)
   using result_t = PerThreadARC<ExecutorContext> *;
   PerThreadARC<ExecutorContext> *ctx = nullptr;
 
-  x23::CoroGuard g;
+  TracedCoroGuard g(active_blocks_lock_trace_, "get_executor_context");
   co_await g(active_blocks_lock_);
 
   if (auto it = active_blocks_.find(block_id); it != active_blocks_.end()) {
@@ -53,9 +98,12 @@ ExecutorStateManager::get_executor_context_slow(BlockID block_id)
 
 x23::Async<ExecResult>
 ExecutorStateManager::open_block(BlockID new_block_id, ExecutionMode mode,
-                                 BlockExecutionContext block_execution)
+                                 BlockExecutionContext block_execution,
+                                 StallWatchdog *watchdog)
 {
-  x23::CoroGuard g;
+  const Clock::time_point started = Clock::now();
+  set_stage(watchdog, "waiting for active_blocks_lock_");
+  TracedCoroGuard g(active_blocks_lock_trace_, "open_block");
   co_await g(active_blocks_lock_);
 
   if (auto it = active_blocks_.find(new_block_id); it != active_blocks_.end()) {
@@ -83,6 +131,10 @@ ExecutorStateManager::open_block(BlockID new_block_id, ExecutionMode mode,
     }
     assert(it->second.open_block_count > 0);
     it->second.open_block_count++;
+    update_trace(new_block_id,
+                 [count = it->second.open_block_count](BlockTrace &trace) {
+                   trace.open_count = count;
+                 });
     trace("Increased ref count on existing block {} in mode {}", new_block_id,
           mode);
     co_await g.reset_and_return(ExecResult::ExecResultOK);
@@ -93,6 +145,8 @@ ExecutorStateManager::open_block(BlockID new_block_id, ExecutionMode mode,
   std::unique_ptr<StorageSnapshotCache> snapshot_cache =
       get_snapshot_cache(new_block_id, block_execution, g);
 
+  set_stage(watchdog, "loading the db tip");
+  g.relabel("open_block: loading the db tip");
   auto load_db_tip_res = co_await snapshot_cache->load_db_tip();
   if (!load_db_tip_res.has_value()) [[unlikely]] {
     error("Failed to load db tip for block {}: {}", new_block_id,
@@ -101,13 +155,17 @@ ExecutorStateManager::open_block(BlockID new_block_id, ExecutionMode mode,
     panic("unreachable");
   }
 
-  [[maybe_unused]] auto [_, inserted] = active_blocks_.emplace(
+  [[maybe_unused]] auto [opened, inserted] = active_blocks_.emplace(
       std::piecewise_construct, std::forward_as_tuple(new_block_id),
       std::forward_as_tuple(mode, new_block_id, db_proxy_,
                             std::move(snapshot_cache), event_server_proxy_));
   assert(inserted);
+  // Elements of an unordered_map keep their address until erased.
+  const ExecutorContext *opened_context = &opened->second.context.get();
 
   // Notify event server that we've opened a block
+  set_stage(watchdog, "hog-event open_block");
+  g.relabel("open_block: hog-event open_block");
   auto open_res = co_await event_server_proxy_.open_block(new_block_id);
   if (!open_res.has_value()) [[unlikely]] {
     error("Failed to notify event server of block open: {}", new_block_id);
@@ -120,37 +178,41 @@ ExecutorStateManager::open_block(BlockID new_block_id, ExecutionMode mode,
   }
 
   trace("Opened new block {} in mode {}", new_block_id, mode);
+  trace_block(new_block_id, mode, block_execution.block_height, opened_context,
+              ms_since(started));
   co_await g.reset_and_return(ExecResult::ExecResultOK);
   panic("unreachable");
 }
 
 x23::Async<ExecResult>
 ExecutorStateManager::open_proposal(BlockID new_proposal_id,
-                                    BlockExecutionContext block_execution)
+                                    BlockExecutionContext block_execution,
+                                    StallWatchdog *watchdog)
 {
-  return open_block(new_proposal_id, ExecutionMode::kProposing,
-                    block_execution);
+  return open_block(new_proposal_id, ExecutionMode::kProposing, block_execution,
+                    watchdog);
 }
 
 x23::Async<ExecResult>
 ExecutorStateManager::open_validation(BlockID new_validation_id,
-                                      BlockExecutionContext block_execution)
+                                      BlockExecutionContext block_execution,
+                                      StallWatchdog *watchdog)
 {
   return open_block(new_validation_id, ExecutionMode::kValidating,
-                    block_execution);
+                    block_execution, watchdog);
 }
 
 x23::Async<ExecResult>
-ExecutorStateManager::remove_block(BlockID block_id)
+ExecutorStateManager::remove_block(BlockID block_id, StallWatchdog *watchdog)
 {
   trace("Removing reference to block {}", block_id);
-  auto [result, do_gc] = co_await remove_block_locked(block_id);
+  auto [result, do_gc] = co_await remove_block_locked(block_id, watchdog);
   if (do_gc) {
     // We hold the last reference, so gc runs here before we return: a late
     // event error from a straggler callback can still be folded into the
     // finish_block result. (gc_executor_context filters Abandon as WAI; the
     // only remaining code an emit can produce is Unrecoverable.)
-    if (auto gc_status = co_await gc_executor_context(block_id);
+    if (auto gc_status = co_await gc_executor_context(block_id, watchdog);
         !gc_status.has_value()) [[unlikely]] {
       error("Unrecoverable: late event-server error {} during gc of block {}",
             std::to_underlying(gc_status.error().code()), block_id);
@@ -165,14 +227,18 @@ ExecutorStateManager::remove_block(BlockID block_id)
 // waiter as a nested call on this stack, which under contention nests once per
 // waiter and grows the stack without bound.
 x23::Async<std::pair<ExecResult, bool>>
-ExecutorStateManager::remove_block_locked(BlockID block_id)
+ExecutorStateManager::remove_block_locked(BlockID block_id,
+                                          StallWatchdog *watchdog)
 {
   using result_t = std::pair<ExecResult, bool>;
   ExecResult result = ExecResult::ExecResultOK;
   bool do_gc = false;
   {
-    x23::CoroGuard g;
+    const Clock::time_point started = Clock::now();
+    set_stage(watchdog, "waiting for active_blocks_lock_");
+    TracedCoroGuard g(active_blocks_lock_trace_, "finish_block");
     co_await g(active_blocks_lock_);
+    const double lock_ms = ms_since(started);
     auto it = active_blocks_.find(block_id);
     if (it == active_blocks_.end()) {
       error("Tried to remove block {} that does not exist", block_id);
@@ -191,15 +257,35 @@ ExecutorStateManager::remove_block_locked(BlockID block_id)
       panic("unreachable");
     }
     it->second.open_block_count--;
+    update_trace(block_id,
+                 [count = it->second.open_block_count](BlockTrace &trace) {
+                   trace.open_count = count;
+                   trace.closing = count == 0;
+                 });
 
     if (it->second.open_block_count == 0) {
       if (it->second.context.initiate_shutdown()) {
         do_gc = true;
       }
+      const std::uint32_t emits =
+          it->second.context.get().pending_event_calls();
+      set_stage(watchdog, "draining event emits");
+      g.relabel("finish_block: draining event emits");
+      const Clock::time_point drain_started = Clock::now();
       auto event_error = co_await it->second.context.get().await_event_return();
+      const double drain_ms = ms_since(drain_started);
 
       // Notify event server that we're closing our handle to this block
+      set_stage(watchdog, "hog-event close_block");
+      g.relabel("finish_block: hog-event close_block");
+      const Clock::time_point close_started = Clock::now();
       auto close_res = co_await event_server_proxy_.close_block(block_id);
+      update_trace(block_id, [&](BlockTrace &trace) {
+        trace.emits_at_close = emits;
+        trace.close_lock_ms = lock_ms;
+        trace.close_drain_ms = drain_ms;
+        trace.close_event_ms = ms_since(close_started);
+      });
       if (!close_res.has_value()) [[unlikely]] {
         error("Failed to notify event server of block close: {}", block_id);
         result = ExecResult::ExecResultSystemError;
@@ -233,11 +319,14 @@ ExecutorStateManager::remove_block_locked(BlockID block_id)
 }
 
 x23::Async<SystemStatus<void>>
-ExecutorStateManager::gc_executor_context(BlockID block_id)
+ExecutorStateManager::gc_executor_context(BlockID block_id,
+                                          StallWatchdog *watchdog)
 {
   trace("Garbage collecting state for block {}", block_id);
+  const Clock::time_point started = Clock::now();
   // The blockID must already have had shutdown initiated.
-  x23::CoroGuard g;
+  set_stage(watchdog, "gc: waiting for active_blocks_lock_");
+  TracedCoroGuard g(active_blocks_lock_trace_, "gc");
   co_await g(active_blocks_lock_);
 
   auto it = active_blocks_.find(block_id);
@@ -247,16 +336,42 @@ ExecutorStateManager::gc_executor_context(BlockID block_id)
   // in-flight propose/validate RPCs can still spawn detached event callbacks
   // before the final release_reference() hands off cleanup. Drain again here
   // before recycling the ExecutorContext.
+  set_stage(watchdog, "gc: draining event emits");
+  g.relabel("gc: draining event emits");
   auto event_error = co_await it->second.context.get().await_event_return();
 
-  auto ul = context_cache_.lock_threads();
-  context_cache_.for_each(ul, [block_id](ContextCache &cache) {
-    std::scoped_lock g(cache.lock_);
-    cache.contexts_.erase(block_id);
-  });
+  set_stage(watchdog, "gc: clearing per-thread context caches");
+  g.relabel("gc: clearing per-thread context caches");
+  {
+    // Release this before reset_and_return() below. It hands
+    // active_blocks_lock_ to the next waiter and runs it on this thread at
+    // once, but only queues our caller, and only the caller destroys this
+    // frame. A lock_threads() lock still in the frame would stay held all that
+    // time. That's the mutex PerThread takes to register a thread, so any
+    // worker's first context_cache_ access would block on it, the waiter
+    // included. Once those blocked workers include every worker that could
+    // run our caller, the executor deadlocks.
+    auto ul = context_cache_.lock_threads();
+    context_cache_.for_each(ul, [block_id](ContextCache &cache) {
+      std::scoped_lock g(cache.lock_);
+      cache.contexts_.erase(block_id);
+    });
+  }
 
   stash_snapshot_cache(it->second.context.get().extract_snapshot_cache(), g);
+  // Untrace first: the trace points into the context erased below.
+  std::optional<BlockTrace> finished = untrace_block(block_id);
   active_blocks_.erase(it);
+  if (finished) {
+    info("finished block {} ({} at height {}) after {:.1f}s open: opened in "
+         "{:.1f} ms; the last finish_block waited {:.1f} ms for "
+         "active_blocks_lock_, drained {} event emits in {:.1f} ms, closed on "
+         "hog-event in {:.1f} ms; gc {:.1f} ms",
+         block_id, block_kind(finished->mode), finished->height,
+         std::chrono::duration<double>(Clock::now() - finished->opened).count(),
+         finished->open_ms, finished->close_lock_ms, finished->emits_at_close,
+         finished->close_drain_ms, finished->close_event_ms, ms_since(started));
+  }
 
   // Abandon here is working-as-intended: this drain runs after close_block()
   // has been sent, so a straggler emit rejected with BadBlockID is expected.
@@ -280,7 +395,7 @@ ExecutorStateManager::gc_executor_context(BlockID block_id)
 void
 ExecutorStateManager::stash_snapshot_cache(
     std::unique_ptr<StorageSnapshotCache> snapshot_cache,
-    x23::CoroGuard const & /*unused*/)
+    TracedCoroGuard const & /*unused*/)
 {
   if (free_snapshot_caches_.size() < kMaxCachedSnapshotCaches) {
     free_snapshot_caches_.emplace_back(std::move(snapshot_cache));
@@ -290,7 +405,7 @@ ExecutorStateManager::stash_snapshot_cache(
 std::unique_ptr<StorageSnapshotCache>
 ExecutorStateManager::get_snapshot_cache(
     BlockID block_id, BlockExecutionContext const &block_execution,
-    x23::CoroGuard const & /*unused*/)
+    TracedCoroGuard const & /*unused*/)
 {
   if (free_snapshot_caches_.empty()) {
     return std::make_unique<StorageSnapshotCache>(block_id, block_execution,
@@ -303,6 +418,90 @@ ExecutorStateManager::get_snapshot_cache(
   out->set_block_execution_context(block_execution);
   free_snapshot_caches_.pop_back();
   return out;
+}
+
+void
+ExecutorStateManager::trace_block(BlockID block_id, ExecutionMode mode,
+                                  BlockHeight height,
+                                  const ExecutorContext *context,
+                                  double open_ms)
+{
+  auto watchdog = std::make_unique<StallWatchdog>(
+      std::format("executor block {} ({} at height {})", block_id,
+                  block_kind(mode), height),
+      [this] { return describe_executor_ ? describe_executor_() : describe(); },
+      kBlockStallThreshold);
+  std::scoped_lock lock(block_traces_mutex_);
+  block_traces_.insert_or_assign(block_id,
+                                 BlockTrace{.mode = mode,
+                                            .height = height,
+                                            .opened = Clock::now(),
+                                            .context = context,
+                                            .open_ms = open_ms,
+                                            .watchdog = std::move(watchdog)});
+}
+
+std::optional<ExecutorStateManager::BlockTrace>
+ExecutorStateManager::untrace_block(BlockID block_id)
+{
+  std::scoped_lock lock(block_traces_mutex_);
+  auto node = block_traces_.extract(block_id);
+  if (node.empty()) {
+    return std::nullopt;
+  }
+  // The caller destroys the watchdog, outside the lock.
+  return std::move(node.mapped());
+}
+
+std::string
+ExecutorStateManager::describe_trace_locked(BlockID block_id,
+                                            BlockTrace const &trace)
+{
+  const double age =
+      std::chrono::duration<double>(Clock::now() - trace.opened).count();
+  return std::format(
+      "{} ({} at height {}) open {:.1f}s, {}, {} event emits pending", block_id,
+      block_kind(trace.mode), trace.height, age,
+      trace.closing ? std::string("closing")
+                    : std::format("{} opens outstanding", trace.open_count),
+      trace.context->pending_event_calls());
+}
+
+std::string
+ExecutorStateManager::describe() const
+{
+  std::string blocks;
+  {
+    std::scoped_lock lock(block_traces_mutex_);
+    for (auto const &[block_id, trace] : block_traces_) {
+      if (!blocks.empty()) {
+        blocks += "; ";
+      }
+      blocks += describe_trace_locked(block_id, trace);
+    }
+  }
+  return std::format("\n  blocks: {}"
+                     "\n  active_blocks_lock_: {}"
+                     "\n  outgoing calls: {}; {}",
+                     blocks.empty() ? "none" : blocks,
+                     active_blocks_lock_trace_.describe(),
+                     db_proxy_.describe_calls(),
+                     event_server_proxy_.describe_calls());
+}
+
+std::string
+ExecutorStateManager::describe_block(BlockID block_id) const
+{
+  std::string block;
+  {
+    std::scoped_lock lock(block_traces_mutex_);
+    auto it = block_traces_.find(block_id);
+    block = it == block_traces_.end()
+                ? std::format("block {} not open", block_id)
+                : "block " + describe_trace_locked(block_id, it->second);
+  }
+  return std::format("{}; active_blocks_lock_ {}", block,
+                     active_blocks_lock_trace_.describe());
 }
 
 } // namespace hogd

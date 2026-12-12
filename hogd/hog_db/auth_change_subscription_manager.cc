@@ -1,7 +1,9 @@
 #include "auth_change_subscription_manager.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cassert>
+#include <format>
 #include <memory>
 #include <optional>
 #include <sys/socket.h>
@@ -19,6 +21,8 @@
 #include "hogd/base/perthread.h"
 #include "hogd/base/rpc_client.h"
 #include "hogd/base/rpc_message_size.h"
+#include "hogd/base/stall_watchdog.h"
+#include "hogd/base/types.h"
 #include "types.hh"
 #include "x23/async.h"
 #include "x23/corosync.h"
@@ -66,12 +70,27 @@ AuthChangeSubscriptionManager::publish_auth_changes(
     });
   }
 
+  // Each auth server forwards the update on to its mempool, so a stuck
+  // forward here starves that mempool of auth data.
+  std::atomic<size_t> subscriber_count{0};
+  std::atomic<size_t> answered{0};
+  StallWatchdog watchdog(
+      std::format("publishing the auth changes of height {}", height),
+      [&subscriber_count, &answered] {
+        return std::format("{} of {} auth servers answered",
+                           answered.load(std::memory_order_relaxed),
+                           subscriber_count.load(std::memory_order_relaxed));
+      });
+  watchdog.stage("start forwarding");
   auto pending = co_await start_forward_key_changes(height, parts);
+  subscriber_count.store(pending.size(), std::memory_order_relaxed);
+  watchdog.stage("wait for the auth servers to answer");
 
   for (auto &[card, client_ref, sender, future] : pending) {
     bool failed = false;
     try {
       co_await future;
+      answered.fetch_add(1, std::memory_order_relaxed);
     } catch (const x23::XdrException &e) {
       error("AuthChangeSubscriptionManager: Bad response from auth server {}: "
             "{}.  Closing connection.",

@@ -19,6 +19,7 @@
 #include "ffi_enums.hh"
 #include "hogd/base/compiler.h"
 #include "hogd/base/coropoll.h"
+#include "hogd/base/inflight_calls.h"
 #include "hogd/base/log.h"
 #include "hogd/base/rpc_client.h"
 #include "hogd/base/types.h"
@@ -171,6 +172,7 @@ DatabaseProxy::DatabaseProxy(DatabaseIdentifier db_identifier,
 x23::Async<SystemStatus<std::optional<WireStorageItem>>>
 DatabaseProxy::get_snapshot_item(BlockID block_id, AddressAndKey addrkey)
 {
+  const InflightCounter::Call call(calls_);
   try {
     auto res = co_await client_.get_snapshot_item(block_id, addrkey);
     co_await default_threadpool().bg();
@@ -184,6 +186,7 @@ DatabaseProxy::get_snapshot_item(BlockID block_id, AddressAndKey addrkey)
 x23::Async<SystemStatus<std::optional<Contract>>>
 DatabaseProxy::get_contract(BlockID block_id, SHA256Hash const &contract_hash)
 {
+  const InflightCounter::Call call(calls_);
   try {
     auto res = co_await client_.get_contract(block_id, contract_hash);
     co_await default_threadpool().bg();
@@ -197,6 +200,7 @@ DatabaseProxy::get_contract(BlockID block_id, SHA256Hash const &contract_hash)
 x23::Async<SystemStatus<std::optional<DeployedContractHash>>>
 DatabaseProxy::get_deployment(BlockID block_id, ContractAddress const &addr)
 {
+  const InflightCounter::Call call(calls_);
   try {
     auto res = co_await client_.get_deployment(block_id, addr);
     co_await default_threadpool().bg();
@@ -212,6 +216,7 @@ DatabaseProxy::get_next_retrocausal_queue_block(BlockID block_id,
                                                 AddressAndKey addrkey,
                                                 uint64_t search_start_number)
 {
+  const InflightCounter::Call call(calls_);
   try {
     auto res =
         co_await client_.get_next_retrocausal_queue_block(block_id, addrkey,
@@ -229,6 +234,7 @@ DatabaseProxy::get_concurrent_retrocausal_queue_entry(BlockID block_id,
                                                       AddressAndKey addrkey,
                                                       uint32_t index)
 {
+  const InflightCounter::Call call(calls_);
   try {
     auto res =
         co_await client_.get_concurrent_retrocausal_queue_entry(block_id,
@@ -245,6 +251,7 @@ x23::Async<SystemStatus<void>>
 DatabaseProxy::commit_transaction(BlockID block_id, TransactionID tx_id,
                                   BorrowedContractBatch const &new_contracts)
 {
+  const InflightCounter::Call call(calls_);
   try {
     auto res =
         co_await client_.commit_transaction(block_id, tx_id, new_contracts);
@@ -262,6 +269,7 @@ DatabaseProxy::commit_transaction(BlockID block_id, TransactionID tx_id,
 x23::Async<SystemStatus<void>>
 DatabaseProxy::abort_transaction(BlockID block_id, TransactionID tx_id)
 {
+  const InflightCounter::Call call(calls_);
   try {
     auto res = co_await client_.abort_transaction(block_id, tx_id);
     co_await default_threadpool().bg();
@@ -421,6 +429,7 @@ DatabaseProxy::try_push_new_subtransaction(
     BlockID block_id, TransactionID tx_id, StorageDeltaBatch const &delta_batch,
     bool root, DbConflictResult *conflict_out, size_t max_message_bytes)
 {
+  const InflightCounter::Call call(calls_);
   // Reject (as a concurrency-control conflict -- the existing `false`
   // lock-acquisition signal, surfaced as a nondeterministic-tx abort) any batch
   // whose r/w footprint would not fit the RPC message cap, so an oversized push
@@ -477,6 +486,7 @@ x23::Async<SystemStatus<void>>
 DatabaseProxy::pop_subtransactions(BlockID block_id, TransactionID tx_id,
                                    uint32_t count)
 {
+  const InflightCounter::Call call(calls_);
   try {
     auto res = co_await client_.pop_subtransactions(block_id, tx_id, count);
     co_await default_threadpool().bg();
@@ -490,6 +500,7 @@ DatabaseProxy::pop_subtransactions(BlockID block_id, TransactionID tx_id,
 x23::Async<SystemStatus<DbTip>>
 DatabaseProxy::get_db_tip(BlockID block_id, BlockHeight block_height)
 {
+  const InflightCounter::Call call(calls_);
   try {
     auto res = co_await client_.get_db_tip(block_id, block_height);
     co_await default_threadpool().bg();
@@ -510,6 +521,7 @@ DatabaseProxy::get_db_tip(BlockID block_id, BlockHeight block_height)
 x23::Async<SystemStatus<ViewingSnapshot>>
 DatabaseProxy::open_viewing_snapshot()
 {
+  const InflightCounter::Call call(calls_);
   try {
     auto res = co_await client_.open_viewing_snapshot();
     co_await default_threadpool().bg();
@@ -523,6 +535,7 @@ DatabaseProxy::open_viewing_snapshot()
 x23::Async<SystemStatus<void>>
 DatabaseProxy::close_viewing_snapshot(BlockID block_id)
 {
+  const InflightCounter::Call call(calls_);
   try {
     auto res = co_await client_.close_viewing_snapshot(block_id);
     co_await default_threadpool().bg();

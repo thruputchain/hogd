@@ -100,6 +100,10 @@ SETTLE_SECS="${SETTLE_SECS:-25}"
 # coordinator to truly precede auth/hog-exec/hog-db).
 STAGGER_SECS="${STAGGER_SECS:-3}"
 IP=127.0.0.1
+# The mempool refuses chuckd's genesis configuration unless both use the same
+# network hash, so pass this one to both. It matches chuckd's bench default
+# and scripts/ci/mempool_multi_node_bench.sh.
+NETWORK_HASH="${NETWORK_HASH:-11111111111111111111111111111112}"
 
 # Repo root (this script lives in scripts/ci/).
 REPO_ROOT="$(cd "$(dirname "$(readlink -f "$0")")/../.." && pwd)"
@@ -190,7 +194,7 @@ launch() {
     ;;
   mempool)
     spawn mempool "$MEMPOOL_BIN" --bind-ip "$IP" --metrics-port "$MEMPOOL_HTTP_PORT" \
-      --network-hash 11111111111111111111111111111111 --num-db-shards 1 --num-exec-shards 1 \
+      --network-hash "$NETWORK_HASH" --num-db-shards 1 --num-exec-shards 1 \
       --db-port "$MEMPOOL_DB_PORT" --event-port "$MEMPOOL_EVENT_PORT" \
       --executor-port "$MEMPOOL_EXECUTOR_PORT" --auth-port "$MEMPOOL_AUTH_PORT" \
       --coordinator-port "$MEMPOOL_COORDINATOR_PORT"
@@ -235,6 +239,7 @@ launch() {
       bench coordinator_loadgen \
       --in-addr "$IP:7888" --debug-port 5500 \
       --num-accts 100 --txs-per-block 1000 --num-blocks 1000000 \
+      --network-hash "$NETWORK_HASH" \
       --storage-dir "$WORK_DIR/chuckd-storage" --out-addr :50000 \
       --loadgen-addr "$IP:$LOADGEN_PORT" \
       --sched-addr "$IP:$MEMPOOL_COORDINATOR_PORT" \

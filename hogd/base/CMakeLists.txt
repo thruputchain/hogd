@@ -8,6 +8,8 @@ add_library(
   json.cc
   log.cc
   os.cc
+  stall_watchdog.cc
+  thread_pool_probe.cc
   status.cc
   string.cc
 )
@@ -36,6 +38,7 @@ add_library(base_test_objects OBJECT
   chunked_vector_test.cc
   cli_test.cc
   cpputil_test.cc
+  dag_progress_test.cc
   io_test.cc
   json_test.cc
   network_config_params_test.cc
@@ -44,6 +47,8 @@ add_library(base_test_objects OBJECT
   perthread_test.cc
   rc_bytes_test.cc
   rc_test.cc
+  stall_watchdog_test.cc
+  inflight_calls_test.cc
   status_test.cc
   string_test.cc
   time_test.cc

@@ -1,8 +1,10 @@
 #include "hogd/hog_exec/test_main.h"
 
+#include <chrono>
 #include <format>
 #include <gtest/gtest.h>
 #include <limits>
+#include <string>
 #include <utility>
 
 #include "consensus.hh"
@@ -13,8 +15,10 @@
 #include "hogd/base/coropoll.h"
 #include "hogd/base/rpc_client.h"
 #include "hogd/base/rpc_server.h"
+#include "hogd/base/stall_watchdog.h"
 #include "hogd/base/types.h"
 #include "hogd/genesis/genesis_configuration.h"
+#include "hogd/hog_exec/interface/executor_state_manager.h"
 #include "hogd/hog_exec/interface/rpc_from_coord.h"
 #include "hogd/hog_exec/runtime/native_contract_test_framework.h"
 #include "hogd/hog_exec/runtime/syscall_handler.h"
@@ -253,6 +257,72 @@ TEST_F(RpcOpenProposalBlockTest, TestProposeBatch)
   }
 
   client_.executorsched_finish_block(test_block_id);
+}
+
+//
+// A block open past the stall threshold reports the whole executor, and stops
+// once the block is finished.
+//
+TEST_F(RpcOpenProposalBlockTest, StallReportCoversTheExecutor)
+{
+  const BlockID test_block_id = 4242;
+  rpc_server_->impl()->init(IntroExecResult{
+      .exec_id = 1,
+      .shards = x23::Vec<ShardCard>{make_shard_card()},
+      .event = make_event_card(),
+  });
+  ASSERT_EQ(client_.executorsched_open_proposal_block(test_block_id,
+                                                      kTestBlockExecution),
+            ExecResult::ExecResultOK);
+  ASSERT_EQ(client_.executorsched_open_proposal_block(test_block_id,
+                                                      kTestBlockExecution),
+            ExecResult::ExecResultOK);
+
+  // Returns the report for [test_block_id] from a scan at [now], if any.
+  auto block_report = [&](StallWatchdog::Clock::time_point now) {
+    std::string report;
+    StallWatchdog::scan_for_test(now, [&](std::string warning) {
+      if (warning.starts_with(
+              std::format("stall: executor block {} (proposal at height 1) "
+                          "still running after ",
+                          test_block_id))) {
+        report = std::move(warning);
+      }
+    });
+    return report;
+  };
+  const StallWatchdog::Clock::time_point start = StallWatchdog::Clock::now();
+  const std::string report =
+      block_report(start + ExecutorStateManager::kBlockStallThreshold +
+                   std::chrono::seconds(1));
+  ASSERT_FALSE(report.empty());
+  for (const std::string &expected : {
+           std::format("\n  blocks: {} (proposal at height 1) open ",
+                       test_block_id),
+           std::string(", 2 opens outstanding, 0 event emits pending"),
+           std::string("\n  active_blocks_lock_: free"),
+           std::string("\n  outgoing calls: hog_db "),
+           std::string("; hog-event open/close 0 running, 1 finished, "),
+           std::string("; hog-event emit_event 0 running, 0 finished"),
+           std::string("\n  calls from the mempool: open_proposal_block 0 "
+                       "running, 2 finished; "),
+           std::string("; finish_block 0 running, 0 finished"),
+           std::string("\n  batch and transaction calls: getting the block "
+                       "context 0 running, 0 finished; "),
+           std::string("\n  thread pool: "),
+       }) {
+    EXPECT_NE(report.find(expected), std::string::npos)
+        << "missing \"" << expected << "\" in:\n"
+        << report;
+  }
+
+  ASSERT_EQ(client_.executorsched_finish_block(test_block_id),
+            ExecResult::ExecResultOK);
+  ASSERT_EQ(client_.executorsched_finish_block(test_block_id),
+            ExecResult::ExecResultOK);
+  EXPECT_EQ(block_report(start +
+                         4 * ExecutorStateManager::kBlockStallThreshold),
+            "");
 }
 
 } // namespace hogd

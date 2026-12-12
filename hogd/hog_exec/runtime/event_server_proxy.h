@@ -1,10 +1,14 @@
 #pragma once
 
+#include <format>
+#include <memory>
+#include <string>
 #include <utility>
 
 #include "db_conflict.hh"
 #include "event.hh"
 #include "event_rpc.hh"
+#include "hogd/base/inflight_calls.h"
 #include "hogd/base/log.h"
 #include "hogd/base/rpc_message_size.h"
 #include "hogd/base/types.h"
@@ -54,6 +58,14 @@ public:
   x23::Detached report_tx_failure(TransactionHash tx_hash,
                                   TxFailureDiagnostic diag);
 
+  // For stall reports: the calls to hog-event in flight.
+  std::string describe_calls() const
+  {
+    return std::format("{}; {}",
+                       calls_->open_close.describe("hog-event open/close"),
+                       calls_->emit.describe("hog-event emit_event"));
+  }
+
 private:
   // Maps an event server RPC reply: a bad block id abandons, anything else
   // that isn't kRPCNone is unrecoverable. Logs failures under [method].
@@ -62,6 +74,13 @@ private:
   using client_t =
       EventExecutor1::client<x23::RpcMulticlient<x23::RpcLogger>::ClientRef>;
   client_t client_;
+
+  struct Calls {
+    InflightCounter open_close;
+    InflightCounter emit;
+  };
+  // Behind a pointer so the proxy stays movable.
+  std::unique_ptr<Calls> calls_ = std::make_unique<Calls>();
 };
 
 class PerTransactionEventServerProxy {
