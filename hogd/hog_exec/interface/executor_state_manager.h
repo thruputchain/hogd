@@ -145,8 +145,8 @@ private:
       update(it->second);
     }
   }
-  std::string describe_trace_locked(BlockID block_id,
-                                    BlockTrace const &trace) const;
+  static std::string describe_trace_locked(BlockID block_id,
+                                           BlockTrace const &trace);
 
   struct ActiveBlock {
     ActiveBlock(ExecutionMode mode, BlockID block_id, DatabaseProxy &db_proxy,

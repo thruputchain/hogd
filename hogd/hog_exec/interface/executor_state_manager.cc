@@ -8,6 +8,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <ratio>
 #include <string>
 #include <tuple>
 #include <utility>
@@ -22,8 +23,8 @@
 #include "hogd/hog_exec/interface/executor_context.h"
 #include "hogd/hog_exec/runtime/item/storage_snapshot_cache.h"
 #include "rpc_types.hh"
+#include "types.hh"
 #include "x23/async.h"
-#include "x23/corosync.h"
 
 namespace hogd {
 
@@ -271,7 +272,8 @@ ExecutorStateManager::remove_block_locked(BlockID block_id,
       if (it->second.context.initiate_shutdown()) {
         do_gc = true;
       }
-      const uint32_t emits = it->second.context.get().pending_event_calls();
+      const std::uint32_t emits =
+          it->second.context.get().pending_event_calls();
       set_stage(watchdog, "draining event emits");
       g.relabel("finish_block: draining event emits");
       const Clock::time_point drain_started = Clock::now();
@@ -448,7 +450,7 @@ ExecutorStateManager::untrace_block(BlockID block_id)
 
 std::string
 ExecutorStateManager::describe_trace_locked(BlockID block_id,
-                                            BlockTrace const &trace) const
+                                            BlockTrace const &trace)
 {
   const double age =
       std::chrono::duration<double>(Clock::now() - trace.opened).count();
