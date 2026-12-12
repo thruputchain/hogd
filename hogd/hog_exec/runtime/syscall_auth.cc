@@ -40,13 +40,15 @@ static_assert(std::max(sizeof(Ed25519PublicKey), sizeof(MlDsa65PublicKey)) *
 
 SyscallInnerResult
 syscall_ChangePublicKeyRegistration_inner(
-    SystemCallHandler &syscall_handler, uint32_t input_key_index,
-    const int32_t *optional_input_key_scheme,
+    SystemCallHandler &syscall_handler, WrappedGasAmount remaining_gas,
+    uint32_t input_key_index, const int32_t *optional_input_key_scheme,
     std::span<const std::byte> input_key_bytes,
     const uint32_t *optional_input_key_weight)
 {
   // Set once the key is built, so every later path pays for building it.
   WrappedGasAmount gas{0};
+  // Set instead when the frame cannot pay for building it (#5122).
+  bool out_of_gas = false;
   SyscallStatus<PublicKeyConfigOpt> new_key =
       [&] -> SyscallStatus<PublicKeyConfigOpt> {
     // Either all of the args are empty (deleting the key) or they're all
@@ -93,9 +95,13 @@ syscall_ChangePublicKeyRegistration_inner(
         return SyscallError{
             SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput};
       }
+      gas = WrappedGasAmount{kChangePublicKeyRegistrationMlDsa65Cost};
+      if (remaining_gas.get() <= gas.get()) {
+        out_of_gas = true;
+        return {nullptr};
+      }
       std::memcpy(mldsa65.data(), input_key_bytes.data(),
                   sizeof(MlDsa65PublicKey));
-      gas = WrappedGasAmount{kChangePublicKeyRegistrationMlDsa65Cost};
 
       return {x23::Ptr<PublicKeyConfig>{
           new PublicKeyConfig{.key = std::move(key),
@@ -110,6 +116,9 @@ syscall_ChangePublicKeyRegistration_inner(
     }
   }();
 
+  if (out_of_gas) {
+    return {HostFnError{HostFnErrorCode::OutOfGas}, remaining_gas};
+  }
   if (!new_key) {
     return SyscallInnerResult{new_key.error().code(), gas};
   }
