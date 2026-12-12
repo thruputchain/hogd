@@ -1,7 +1,6 @@
 #include "hogd/hog_db/item_lock/outbox_lock.h"
 
 #include <algorithm>
-#include <cstdint>
 #include <limits>
 #include <mutex>
 #include <vector>
@@ -13,6 +12,7 @@
 #include "hogd/hog_db/item_lock/concepts.h"
 #include "hogd/hog_db/status.h"
 #include "outbound_queue.hh"
+#include "rpc_types.hh"
 
 namespace hogd {
 
