@@ -249,11 +249,21 @@ ExecutorStateManager::gc_executor_context(BlockID block_id)
   // before recycling the ExecutorContext.
   auto event_error = co_await it->second.context.get().await_event_return();
 
-  auto ul = context_cache_.lock_threads();
-  context_cache_.for_each(ul, [block_id](ContextCache &cache) {
-    std::scoped_lock g(cache.lock_);
-    cache.contexts_.erase(block_id);
-  });
+  {
+    // Release this before reset_and_return() below. It hands
+    // active_blocks_lock_ to the next waiter and runs it on this thread at
+    // once, but only queues our caller, and only the caller destroys this
+    // frame. A lock_threads() lock still in the frame would stay held all that
+    // time. That's the mutex PerThread takes to register a thread, so any
+    // worker's first context_cache_ access would block on it, the waiter
+    // included. Once those blocked workers include every worker that could
+    // run our caller, the executor deadlocks.
+    auto ul = context_cache_.lock_threads();
+    context_cache_.for_each(ul, [block_id](ContextCache &cache) {
+      std::scoped_lock g(cache.lock_);
+      cache.contexts_.erase(block_id);
+    });
+  }
 
   stash_snapshot_cache(it->second.context.get().extract_snapshot_cache(), g);
   active_blocks_.erase(it);
