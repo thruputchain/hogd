@@ -120,6 +120,12 @@ public:
     return try_get_snapshot_item(FrameItemKey::from(addrkey));
   }
 
+  // The block's concurrent queue entries under `key`, created empty on first
+  // use: no database read happens until an entry is asked for. Borrowed --
+  // node-stable and valid for the block.
+  const ConcurrentQueueEntries &
+  get_concurrent_queue_entries(FrameItemKey const &key);
+
   // Fetches and pins the block's db tip. Must be performed by one thread,
   // before any other thread starts accessing this object. Fails with
   // Unrecoverable if the tip disagrees with the height the block was opened
@@ -166,6 +172,7 @@ public:
     contract_cache_.unsafe_clear();
     deployment_cache_.unsafe_clear();
     snapshot_item_cache_.unsafe_clear();
+    concurrent_queue_cache_.unsafe_clear();
     block_id_ = UINT64_MAX;
     // Poison rather than leave the last block's context behind:
     // get_snapshot_cache() re-arms it, and anything that reads it before then
@@ -231,6 +238,14 @@ private:
       std::allocator<std::pair<const FrameItemKey, SnapshotStorageItem>>,
       std::shared_mutex>
       snapshot_item_cache_;
+
+  // Kept apart from snapshot_item_cache_ so that getting a key's entry here
+  // does not fetch its snapshot item.
+  SynchronizedMap<
+      FrameItemKey, ConcurrentQueueEntries, FrameItemKeyHash, std::equal_to<>,
+      std::allocator<std::pair<const FrameItemKey, ConcurrentQueueEntries>>,
+      std::shared_mutex>
+      concurrent_queue_cache_;
 
   BlockID block_id_;
 

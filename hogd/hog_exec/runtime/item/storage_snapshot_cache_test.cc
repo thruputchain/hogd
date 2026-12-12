@@ -21,6 +21,7 @@
 #include "hogd/hog_exec/runtime/item/snapshot_storage_item.h"
 #include "hogd/hog_exec/runtime/item/storage_snapshot_cache.h"
 #include "hogd/hog_exec/runtime/test_util/block_snapshot_server.h"
+#include "hogd/hog_exec/runtime/test_util/queue_util.h"
 #include "hogd/hog_exec/runtime/test_util/wire_item.h"
 #include "hogd/hog_exec/shared.h"
 #include "precompiles.hh"
@@ -168,6 +169,27 @@ TEST_F(StorageSnapshotCacheTest, PayloadlessKeyTypesAreDistinctEntries)
             auth_item.value());
   EXPECT_EQ(cache_->try_get_snapshot_item(FrameItemKey::from(meta))().value(),
             meta_item.value());
+}
+
+// A key's concurrent queue entries are one entry for the block, reached
+// without its snapshot item.
+TEST_F(StorageSnapshotCacheTest, ConcurrentQueueEntriesAreOnePerKey)
+{
+  const FrameItemKey key =
+      FrameItemKey::contract_data(address_of(6), data_key_of(6));
+  auto const &entries = cache_->get_concurrent_queue_entries(key);
+  EXPECT_EQ(entries.addrkey(), contract_data_addrkey(6));
+  EXPECT_EQ(&cache_->get_concurrent_queue_entries(key), &entries);
+  EXPECT_NE(&cache_->get_concurrent_queue_entries(
+                FrameItemKey::contract_data(address_of(7), data_key_of(7))),
+            &entries);
+
+  server_->impl()->setup_add_concurrent_rcq_item(contract_data_addrkey(6),
+                                                 make_test_queue_entry(1));
+  auto entry = entries.get_concurrent_rcq_entry(0)();
+  ASSERT_TRUE(entry.has_value());
+  EXPECT_EQ(entry.value().get(), make_test_queue_entry(1));
+  EXPECT_EQ(entries.get_retrocausally_consumed_entries(1).size(), 1U);
 }
 
 // A key counts as loaded once per cache, however often it is read afterwards,

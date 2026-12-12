@@ -35,11 +35,16 @@ protected:
     server_.start_server(/*port=*/0);
     db_proxy_ = std::make_unique<DatabaseProxy>(
         LocalMockDB{.read_port_number_ = server_.port()});
+    concurrent_entries_ =
+        std::make_unique<ConcurrentQueueEntries>(AddressAndKey{}, BlockID{1},
+                                                 *db_proxy_);
   }
 
   BlockSnapshotServer server_ = BlockSnapshotServer(/*block_id=*/1);
 
   std::unique_ptr<DatabaseProxy> db_proxy_;
+  // The concurrent entries of the one key these tests use.
+  std::unique_ptr<ConcurrentQueueEntries> concurrent_entries_;
 
   std::unique_ptr<SnapshotStorageItem> make_empty_item()
   {
@@ -167,7 +172,7 @@ TEST_F(ItemViewTest, NNIntSetAddValidation)
 TEST_F(ItemViewTest, RCQRead)
 {
   auto item = make_rcq_item();
-  auto rcq_item = RetrocausalQueueItem(*item);
+  auto rcq_item = RetrocausalQueueItem(*item, *concurrent_entries_);
 
   // set up data in db to read
   auto queue = make_queue({
@@ -250,7 +255,7 @@ TEST_F(ItemViewTest, RCQRead)
       std::in_place_type_t<ValidationModeData>(),
       std::get<ProposalModeData>(execution_mode_data).proposal_data());
 
-  auto validate_rcq_item = RetrocausalQueueItem(*item);
+  auto validate_rcq_item = RetrocausalQueueItem(*item, *concurrent_entries_);
 
   auto check_item_validation = [&](std::optional<uint8_t> const &expected_entry,
                                    bool advance_cursor) {
@@ -473,7 +478,7 @@ TEST_F(ItemViewTest, FrameCopiesOfAuthDataChangeIndependently)
 TEST_F(ItemViewTest, RCQInsertOverflow)
 {
   auto item = make_rcq_item();
-  auto rcq_item = RetrocausalQueueItem(*item);
+  auto rcq_item = RetrocausalQueueItem(*item, *concurrent_entries_);
   for (int i = 0; i < kRetrocausalQueueBlockEntriesMaxLen; i++) {
     ASSERT_TRUE(rcq_item.insert_entry(make_test_queue_entry(i)).has_value());
   }
@@ -495,7 +500,7 @@ TEST_F(ItemViewTest, RCQInsertOverflow)
 TEST_F(ItemViewTest, CurrentBlockConsumeOrder)
 {
   auto item = make_rcq_item();
-  auto rcq_item = RetrocausalQueueItem(*item);
+  auto rcq_item = RetrocausalQueueItem(*item, *concurrent_entries_);
 
   ASSERT_TRUE(rcq_item.insert_entry(make_test_queue_entry(1)).has_value());
   ASSERT_TRUE(rcq_item.insert_entry(make_test_queue_entry(2)).has_value());
@@ -526,7 +531,7 @@ TEST_F(ItemViewTest, CurrentBlockConsumeOrder)
 TEST_F(ItemViewTest, CurrentBlockInsertConsumeSelfDelta)
 {
   auto item = make_rcq_item();
-  auto rcq_item = RetrocausalQueueItem(*item);
+  auto rcq_item = RetrocausalQueueItem(*item, *concurrent_entries_);
 
   ASSERT_TRUE(rcq_item.insert_entry(make_test_queue_entry(1)).has_value());
   ASSERT_TRUE(rcq_item.insert_entry(make_test_queue_entry(2)).has_value());
@@ -589,7 +594,7 @@ TEST_F(ItemViewTest, CurrentBlockInsertConsumeSelfDelta)
 TEST_F(ItemViewTest, PastBlockConsumeDeltaTracksBlockBoundaries)
 {
   auto item = make_rcq_item();
-  auto rcq_item = RetrocausalQueueItem(*item);
+  auto rcq_item = RetrocausalQueueItem(*item, *concurrent_entries_);
 
   auto queue = make_queue({
       {make_test_queue_entry(1), make_test_queue_entry(2)},
@@ -659,7 +664,7 @@ TEST_F(ItemViewTest, PastBlockConsumeDeltaTracksBlockBoundaries)
 TEST_F(ItemViewTest, CurrentBlockConcurrentConsumeAppearsInDelta)
 {
   auto item = make_empty_item();
-  auto rcq_item = RetrocausalQueueItem(*item);
+  auto rcq_item = RetrocausalQueueItem(*item, *concurrent_entries_);
 
   server_->impl()->setup_add_concurrent_rcq_item(AddressAndKey{},
                                                  make_test_queue_entry(7));
@@ -707,7 +712,7 @@ TEST_F(ItemViewTest,
        MixedCurrentBlockDeltaKeepsConcurrentConsumesAndLiveSelfInserts)
 {
   auto item = make_empty_item();
-  auto rcq_item = RetrocausalQueueItem(*item);
+  auto rcq_item = RetrocausalQueueItem(*item, *concurrent_entries_);
 
   server_->impl()->setup_add_concurrent_rcq_item(AddressAndKey{},
                                                  make_test_queue_entry(20));
@@ -739,7 +744,7 @@ TEST_F(ItemViewTest,
 TEST_F(ItemViewTest, ReplacementItemPreservesConcurrentConsumeDelta)
 {
   auto item = make_empty_item();
-  auto rcq_item = RetrocausalQueueItem(*item);
+  auto rcq_item = RetrocausalQueueItem(*item, *concurrent_entries_);
 
   server_->impl()->setup_add_concurrent_rcq_item(AddressAndKey{},
                                                  make_test_queue_entry(42));
@@ -757,9 +762,9 @@ TEST_F(ItemViewTest, ReplacementItemPreservesConcurrentConsumeDelta)
   check_eq(*res.value(), 99);
 
   auto replacement = RetrocausalQueueItem::make_replacement_item(
-      UnmodifiedItem(*item),
-      item->get_retrocausally_consumed_entries(
-          rcq_item.get_retrocausally_consumed_count())());
+      *concurrent_entries_,
+      concurrent_entries_->get_retrocausally_consumed_entries(
+          rcq_item.get_retrocausally_consumed_count()));
   auto delta = replacement.get_delta();
 
   // HogDb places the past-block consume for a replacement; only the
@@ -775,11 +780,11 @@ TEST_F(ItemViewTest, ReplacementItemPreservesConcurrentConsumeDelta)
 // A replaced key's queue is built without its snapshot: inserting and
 // consuming its own entries reads nothing, and the consume of the committed
 // queue is left to HogDb.
-TEST_F(ItemViewTest, ReplacementItemNeedsNoSnapshotForOwnEntries)
+TEST_F(ItemViewTest, ReplacementItemReadsOwnEntriesFirst)
 {
   auto replacement =
-      RetrocausalQueueItem::make_replacement_item(UnmodifiedItem{}, {});
-  EXPECT_TRUE(replacement.next_read_needs_base_item())
+      RetrocausalQueueItem::make_replacement_item(*concurrent_entries_, {});
+  EXPECT_TRUE(replacement.replacement_reads_concurrent_entry_next())
       << "with no entries of its own, a read reaches concurrent entries";
 
   auto delta = replacement.get_delta();
@@ -788,18 +793,18 @@ TEST_F(ItemViewTest, ReplacementItemNeedsNoSnapshotForOwnEntries)
 
   ASSERT_TRUE(replacement.insert_entry(make_test_queue_entry(7)).has_value());
   ASSERT_TRUE(replacement.insert_entry(make_test_queue_entry(8)).has_value());
-  EXPECT_FALSE(replacement.next_read_needs_base_item());
+  EXPECT_FALSE(replacement.replacement_reads_concurrent_entry_next());
 
   ExecutionModeData mode = ProposalModeData();
   auto res = replacement.get_next_item(mode, true)();
   ASSERT_TRUE(res.has_value() && res.value() != nullptr);
   check_eq(*res.value(), 7);
-  EXPECT_FALSE(replacement.next_read_needs_base_item())
+  EXPECT_FALSE(replacement.replacement_reads_concurrent_entry_next())
       << "entry 8 is still unconsumed";
   res = replacement.get_next_item(mode, true)();
   ASSERT_TRUE(res.has_value() && res.value() != nullptr);
   check_eq(*res.value(), 8);
-  EXPECT_TRUE(replacement.next_read_needs_base_item());
+  EXPECT_TRUE(replacement.replacement_reads_concurrent_entry_next());
 
   // The self consume makes this transaction the consumer.
   delta = replacement.get_delta();
@@ -810,8 +815,8 @@ TEST_F(ItemViewTest, ReplacementItemNeedsNoSnapshotForOwnEntries)
   EXPECT_TRUE(delta.retrocausal_queue().insert.added_entries.empty());
 }
 
-// Past-block entries of the snapshot are never read through a replacement,
-// even once the snapshot is attached for concurrent reads.
+// Past-block entries of the snapshot are never read through a replacement:
+// it reads concurrent entries without the key's snapshot item.
 TEST_F(ItemViewTest, ReplacementItemSkipsSnapshotBlocks)
 {
   auto stored = make_queue({{make_test_queue_entry(1)}});
@@ -831,15 +836,14 @@ TEST_F(ItemViewTest, ReplacementItemSkipsSnapshotBlocks)
                                             *db_proxy_);
 
   // Read through an ordinary queue, the snapshot's block entry comes first.
-  RetrocausalQueueItem committed(*snapshot);
+  RetrocausalQueueItem committed(*snapshot, *concurrent_entries_);
   ExecutionModeData peek_mode = ProposalModeData();
   auto peeked = committed.get_next_item(peek_mode, false)();
   ASSERT_TRUE(peeked.has_value() && peeked.value() != nullptr);
   check_eq(*peeked.value(), 1);
 
   auto replacement =
-      RetrocausalQueueItem::make_replacement_item(UnmodifiedItem(*snapshot),
-                                                  {});
+      RetrocausalQueueItem::make_replacement_item(*concurrent_entries_, {});
 
   ExecutionModeData mode = ProposalModeData();
   auto res = replacement.get_next_item(mode, true)();
