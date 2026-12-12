@@ -9,7 +9,6 @@
 
 #include "address_auth.hh"
 #include "ffi_enums.hh"
-#include "hogd/base/byte_arena.h"
 #include "hogd/base/log.h"
 #include "hogd/base/types.h"
 #include "hogd/hog_exec/runtime/item/database_proxy.h"
@@ -40,7 +39,7 @@ protected:
 
   std::unique_ptr<DatabaseProxy> db_proxy_;
   // Holds the bytes of the bytestring items the tests build.
-  ByteArena arena_;
+  ItemArena arena_;
 };
 
 // A bytestring item reads from its arena: nothing of the database's reply,

@@ -12,10 +12,10 @@
 #include <vector>
 
 #include "address_auth.hh"
-#include "hogd/base/byte_arena.h"
 #include "hogd/base/log.h"
 #include "hogd/base/types.h"
 #include "hogd/base/xdr_util.h" // IWYU pragma: keep
+#include "hogd/container/merkle/allocator.h"
 #include "hogd/hog_exec/common/status.h"
 #include "hogd/hog_exec/runtime/item/item_view_type.h"
 #include "retrocausal_queue.hh"
@@ -29,6 +29,10 @@
 namespace hogd {
 
 class DatabaseProxy;
+
+// Where a SnapshotStorageItem keeps its bytestring's bytes. The allocator owns
+// the memory, so the bytes outlive the thread that copied them in.
+using ItemArena = BumpAllocator<std::byte, 64 * 1024>;
 
 // SnapshotStorageItem wraps a view of a database StorageItem,
 // as it exists in the block's snapshot state,
@@ -237,12 +241,12 @@ public:
   // bytes are copied into [arena], which must outlive the item.
   SnapshotStorageItem(owned_variant owned, AddressAndKey addrkey,
                       BlockID block_id, DatabaseProxy &db_proxy,
-                      ByteArena &arena);
+                      ItemArena &arena);
 
 private:
   static SystemStatus<owned_variant>
   make_contract_key_variant(WireStorageItem item);
-  static arena_variant place(owned_variant owned, ByteArena &arena);
+  static arena_variant place(owned_variant owned, ItemArena &arena);
 
   const AddressAndKey addrkey_;
   arena_variant entry_;

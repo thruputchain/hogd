@@ -1,10 +1,13 @@
 #pragma once
 
 #include <atomic>
+#include <cstddef>
+#include <cstring>
 #include <memory>
 #include <mutex>
 #include <new>
 #include <optional>
+#include <span>
 #include <sys/mman.h>
 #include <vector>
 
@@ -50,6 +53,37 @@ public:
     return ret;
   }
 
+  // For a byte allocator (see ValueArena): returns n bytes aligned to align,
+  // a power of two, from the calling thread's chunk. The request must fit in
+  // one chunk.
+  void *alloc_bytes(size_t n, size_t align) requires (sizeof(T) == 1)
+  {
+    CHECK_LE(n + align - 1, kPerThreadAllocLength);
+    PrivateRegion &region = *private_region_;
+    void *p = region.region_;
+    size_t space = region.num_elements_;
+    if (p == nullptr || std::align(align, n, p, space) == nullptr) {
+      region.region_ = alloc_from_pool();
+      p = region.region_;
+      space = PerThreadNumElementsPerChunk;
+      CHECK_PTR(std::align(align, n, p, space));
+    }
+    region.region_ = static_cast<unsigned char *>(p) + n;
+    region.num_elements_ = space - n;
+    return p;
+  }
+
+  std::span<const std::byte> alloc_copy(std::span<const std::byte> bytes)
+      requires (sizeof(T) == 1)
+  {
+    if (bytes.empty()) {
+      return {};
+    }
+    auto *dest = static_cast<std::byte *>(alloc_bytes(bytes.size(), 1));
+    std::memcpy(dest, bytes.data(), bytes.size());
+    return {dest, bytes.size()};
+  }
+
   void reset_all_regions()
   {
     std::unique_lock ul = private_region_.lock_threads();
@@ -64,6 +98,21 @@ public:
     current_region_idx_ = 0;
     current_region_offset_.store(allocated_regions_[0],
                                  std::memory_order_relaxed);
+    rw_lock_.unlock();
+  }
+
+  // Unmaps every region past the first [keep], so that one large use does not
+  // leave its regions mapped for good. Nothing may have been allocated from
+  // those regions since the last reset_all_regions().
+  void release_regions_past(size_t keep)
+  {
+    rw_lock_.lock_writer();
+    CHECK_GE(current_region_idx_, 0L);
+    CHECK_LT(static_cast<size_t>(current_region_idx_), keep);
+    while (allocated_regions_.size() > keep) {
+      CHECK_EQ(munmap(allocated_regions_.back(), kMmapLength), 0);
+      allocated_regions_.pop_back();
+    }
     rw_lock_.unlock();
   }
 
@@ -179,6 +228,10 @@ private:
   std::vector<unsigned char *> allocated_regions_;
   PerThread<PrivateRegion> private_region_;
 };
+
+// Memory for state a ConcurrentMap's values own; see
+// ConcurrentMap::value_arena().
+using ValueArena = BumpAllocator<std::byte, 64 * 1024>;
 
 template<typename T> class Allocator {
 public:

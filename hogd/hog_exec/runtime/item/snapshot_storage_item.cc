@@ -10,7 +10,6 @@
 #include <variant>
 
 #include "ffi_enums.hh"
-#include "hogd/base/byte_arena.h"
 #include "hogd/base/log.h"
 #include "hogd/base/types.h"
 #include "hogd/base/xdr_util.h"
@@ -25,11 +24,14 @@
 
 namespace hogd {
 
+// alloc_copy() takes any bytestring: one always fits in a chunk.
+static_assert(kBytestringCeilingLen <= ItemArena::kPerThreadAllocLength);
+
 SnapshotStorageItem::SnapshotStorageItem(owned_variant owned,
                                          AddressAndKey addrkey,
                                          BlockID block_id,
                                          DatabaseProxy &db_proxy,
-                                         ByteArena &arena)
+                                         ItemArena &arena)
   : addrkey_(std::move(addrkey)), entry_(place(std::move(owned), arena)),
     block_id_(block_id), db_proxy_(db_proxy)
 {
@@ -37,14 +39,14 @@ SnapshotStorageItem::SnapshotStorageItem(owned_variant owned,
 }
 
 SnapshotStorageItem::arena_variant
-SnapshotStorageItem::place(owned_variant owned, ByteArena &arena)
+SnapshotStorageItem::place(owned_variant owned, ItemArena &arena)
 {
   return std::visit(
       [&arena](auto &&entry) -> arena_variant {
         using Entry = std::decay_t<decltype(entry)>;
         if constexpr (std::is_same_v<Entry, OwnedBytestring>) {
           const std::span<const std::byte> stored =
-              arena.store(std::as_bytes(std::span(entry.bytestring_)));
+              arena.alloc_copy(std::as_bytes(std::span(entry.bytestring_)));
           return arena_variant{std::in_place_type<BytestringEntry>,
                                std::span(reinterpret_cast<const uint8_t *>(
                                              stored.data()),

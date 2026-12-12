@@ -9,9 +9,7 @@
 #include <utility>
 
 #include "contract.hh"
-#include "hogd/base/byte_arena.h"
 #include "hogd/base/network_config_params.h"
-#include "hogd/base/perthread.h"
 #include "hogd/base/xdr_util.h" // IWYU pragma: keep
 #include "hogd/container/flat_key_set.h"
 #include "hogd/container/synchronized_map.h"
@@ -188,7 +186,7 @@ public:
 
 private:
   void release_db_tip();
-  // Frees every thread's arena. No item may be read after this.
+  // Empties item_bytes_ for reuse. No item may be read after this.
   void release_item_bytes();
 
   // Miss paths for the lookups above.  Each takes its key BY VALUE so the key
@@ -225,9 +223,8 @@ private:
       deployment_cache_;
 
   // Holds the bytes of the bytestrings in snapshot_item_cache_; declared first
-  // so it outlives them. Filled per thread under the owning bucket's lock, by
-  // threads that must outlive the cache.
-  PerThread<ByteArena> item_bytes_;
+  // so it outlives them.
+  ItemArena item_bytes_;
 
   // Keyed by the frame key rather than the XDR AddressAndKey: the hasher
   // returns the hash cached in the key, so a probe costs one shard index and

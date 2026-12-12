@@ -9,7 +9,6 @@
 #include <vector>
 
 #include "auth_claim.hh"
-#include "hogd/base/byte_arena.h"
 #include "hogd/base/log.h"
 #include "hogd/base/types.h"
 #include "hogd/base/xdr_util.h"
@@ -42,7 +41,7 @@ protected:
 
   std::unique_ptr<DatabaseProxy> db_proxy_;
   // Holds the bytes of the bytestring items the tests build.
-  ByteArena arena_;
+  ItemArena arena_;
 
   std::unique_ptr<SnapshotStorageItem> make_empty_item()
   {
