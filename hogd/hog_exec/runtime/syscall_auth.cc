@@ -90,9 +90,7 @@ syscall_ChangePublicKeyRegistration_inner(
     }
     case CryptographicScheme::MlDsa65:
     {
-      key.scheme(CryptographicScheme::MlDsa65);
-      MlDsa65PublicKey &mldsa65 = *key.mldsa65();
-      if (input_key_bytes.size() != mldsa65.size()) {
+      if (input_key_bytes.size() != sizeof(MlDsa65PublicKey)) {
         return SyscallError{
             SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput};
       }
@@ -101,7 +99,9 @@ syscall_ChangePublicKeyRegistration_inner(
         out_of_gas = true;
         return {nullptr};
       }
-      std::memcpy(mldsa65.data(), input_key_bytes.data(),
+      // Allocates the boxed key, so it comes after the gas check.
+      key.scheme(CryptographicScheme::MlDsa65);
+      std::memcpy(key.mldsa65()->data(), input_key_bytes.data(),
                   sizeof(MlDsa65PublicKey));
 
       return {x23::Ptr<PublicKeyConfig>{
