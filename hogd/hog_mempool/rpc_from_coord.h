@@ -88,6 +88,8 @@ public:
       mempool_tx_size_limit_(static_cast<ssize_t>(mempool_tx_size_limit)),
       num_exec_shards_(num_exec_shards)
   {
+    nominated_block_cache_.statuses =
+        x23::Vec<ExecResult>(kMaxBlockSize, ExecResult::ExecResultSystemError);
     Health::instance().set_status(Health::Status::kStarting)();
   }
 
@@ -528,8 +530,8 @@ private:
     x23::XdrVec<NondeterministicProposalData> result_tx_nominations;
     SchedulerProposalResult proposal_result;
 
-    x23::Vec<ExecResult> statuses =
-        x23::Vec<ExecResult>(kMaxBlockSize, ExecResult::ExecResultSystemError);
+    // Sized only for [nominated_block_cache_]; validation never uses it.
+    x23::Vec<ExecResult> statuses;
     x23::Vec<x23::XdrVec<NondeterministicProposalData>>
         transaction_nomination_chunks;
     x23::XdrVec<TransactionHash> failed_tx_hashes;
@@ -793,7 +795,7 @@ private:
     }
   }
 
-  x23::Async<void> decrement_num_validations_in_progress()
+  void decrement_num_validations_in_progress()
   {
     num_validations_in_progress_.rmw([](int64_t &count) {
       CHECK_GT(count, 0L);
@@ -802,7 +804,6 @@ private:
     MempoolMetrics::instance().validation_in_progress_count.record(
         num_validations_in_progress_.load());
     num_validations_in_progress_.broadcast(&default_threadpool());
-    co_return;
   }
 
   x23::Async<bool> close_validation_gate()

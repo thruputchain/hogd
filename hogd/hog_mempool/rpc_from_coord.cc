@@ -2419,11 +2419,14 @@ MempoolCoordinatorRpc::schedulercoord_validate_block(BlockID parent_id,
   while (!(co_await increment_num_validations_in_progress())) {
     co_await wait_for_validation_gate_open();
   }
+  // Every exit, including a throw, releases the gate; a leaked increment would
+  // leave [close_validation_gate()], and so every commit, waiting forever.
+  x23::Defer release_validation_gate(
+      [this] { decrement_num_validations_in_progress(); });
   const BlockHeight committed_height =
       last_committed_block_.value.proposal_header.block_height;
   if (proposal.header.block_height <= committed_height) {
     // This block's height is committed: it is too late to validate it.
-    co_await decrement_num_validations_in_progress();
     validation_outcome =
         SchedulerValidationOutcome::SchedulerValidationTooLateToValidate;
     debug("schedulercoord_validate ret");
@@ -2432,7 +2435,6 @@ MempoolCoordinatorRpc::schedulercoord_validate_block(BlockID parent_id,
   }
   if (proposal.header.block_height <= 1) {
     // Heights 0 and 1 are established outside ordinary validation.
-    co_await decrement_num_validations_in_progress();
     validation_outcome = SchedulerValidationOutcome::SchedulerValidationInvalid;
     debug("schedulercoord_validate ret");
     co_return SchedulerValidationResult(
@@ -2441,7 +2443,6 @@ MempoolCoordinatorRpc::schedulercoord_validate_block(BlockID parent_id,
   if (proposal.header.block_height > committed_height + 1) {
     // The parent is above the committed tip, so answer at once instead of
     // waiting: a waiting call would pin a coordinator connection.
-    co_await decrement_num_validations_in_progress();
     validation_outcome =
         SchedulerValidationOutcome::SchedulerValidationUnknownParentBlock;
     debug("schedulercoord_validate ret");
@@ -2451,12 +2452,6 @@ MempoolCoordinatorRpc::schedulercoord_validate_block(BlockID parent_id,
   CHECK_EQ(proposal.header.block_height, committed_height + 1);
 
   if (last_committed_block_.id != parent_id) {
-    // Release the validation-gate increment taken above.
-    // Without this, the increment leaks: [close_validation_gate()] then waits
-    // forever for the count to reach zero, and every subsequent
-    // [schedulercoord_commit_block()] wedges. (The bench harness maps a
-    // timeout to success, so a wedged validator is silently masked in CI.)
-    co_await decrement_num_validations_in_progress();
     validation_outcome =
         SchedulerValidationOutcome::SchedulerValidationUnknownParentBlock;
     debug("schedulercoord_validate ret");
@@ -2464,7 +2459,6 @@ MempoolCoordinatorRpc::schedulercoord_validate_block(BlockID parent_id,
         SchedulerValidationOutcome::SchedulerValidationUnknownParentBlock);
   }
   if (proposal.header.network_hash != network_hash_) {
-    co_await decrement_num_validations_in_progress();
     validation_outcome = SchedulerValidationOutcome::SchedulerValidationInvalid;
     debug("schedulercoord_validate ret");
     co_return SchedulerValidationResult(
@@ -2475,7 +2469,6 @@ MempoolCoordinatorRpc::schedulercoord_validate_block(BlockID parent_id,
   // The next block must have a [block_timepoint] that is >= the last committed
   // block's timepoint.
   if (proposal.header.block_timepoint < committed_timepoint) {
-    co_await decrement_num_validations_in_progress();
     validation_outcome = SchedulerValidationOutcome::SchedulerValidationInvalid;
     error("Rejecting block at height {}: timepoint {} predates the committed "
           "tip's {}",
@@ -2558,14 +2551,6 @@ MempoolCoordinatorRpc::schedulercoord_validate_block(BlockID parent_id,
 
   auto decode_node = validation_dag.async<void>(
       "decode nomination batches", [&]() -> x23::Async<void> {
-        // We call [reserve] here to avoid racing with accesses to
-        // [cache.signed_tx_hashes] in [parallel_batch_to_t()] below.
-        cache.txs.reserve(kMaxBlockSize);
-        cache.tx_hashes.reserve(kMaxBlockSize);
-        cache.signed_tx_hashes.reserve(kMaxBlockSize);
-        cache.result_tx_hashes.reserve(kMaxBlockSize);
-        cache.result_tx_nominations.reserve(kMaxBlockSize);
-
         // The coordinator RPC runs with [kBulkRpcMaxMessageSize], so a peer
         // can claim far more transactions than a block holds.  Each claimed
         // hash costs an allocation and a [find_signed_tx] lookup before
@@ -2922,7 +2907,6 @@ MempoolCoordinatorRpc::schedulercoord_validate_block(BlockID parent_id,
       });
 
   co_await validation_dag.run();
-  co_await decrement_num_validations_in_progress();
   validation_outcome = dag_outcome;
   if (!validation_dag.ok() && validation_dag.failure().exception) {
     std::rethrow_exception(validation_dag.failure().exception);
