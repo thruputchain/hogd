@@ -327,9 +327,7 @@ TEST(Mempool, LookupBeforeReadyPreservesRequestCardinality)
   EXPECT_FALSE(result[1]);
 }
 
-// The coordinator port is listening before the coordinator has introduced
-// itself, so these go over the wire: a peer that calls early gets an ordinary
-// answer and the server keeps serving.
+// Early callers get an ordinary answer over the wire.
 TEST(Mempool, TipAndGenesisRpcsBeforeIntroAreRecoverable)
 {
   RpcServer<MempoolCoordinatorRpc> server(/*db_rpc=*/nullptr,
