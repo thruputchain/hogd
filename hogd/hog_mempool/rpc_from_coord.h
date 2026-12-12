@@ -228,7 +228,11 @@ public:
   // Returns the db tip of the last committed block.
   x23::Async<SchedulerGetTipResult> schedcoord_get_tip()
   {
-    CHECK(initialized_.load(std::memory_order_acquire));
+    // Reachable before [finish_init()] recovers the tip.
+    if (!initialized_.load(std::memory_order_acquire)) {
+      co_return SchedulerGetTipResult(
+          SchedulerGetTipOutcome::SchedulerGetTipNoGenesisBlock);
+    }
 
     // [last_committed_block_] is updated by [schedulercoord_commit_block()]
     // under the [commit_lock_] lock.
@@ -260,7 +264,10 @@ public:
   x23::Async<DbSchedResult> schedcoord_load_genesis_configuration(
       GenesisConfiguration genesis_configuration)
   {
-    CHECK(initialized_.load(std::memory_order_acquire));
+    // No database client or scheduler to load genesis into yet.
+    if (!initialized_.load(std::memory_order_acquire)) {
+      co_return DbSchedResult::DbSchedResultError;
+    }
 
     DbSchedResult ret;
     {

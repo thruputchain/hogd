@@ -6,6 +6,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -14,6 +15,7 @@
 #include "hogd/base/log.h"
 #include "hogd/base/types.h"
 #include "hogd/base/xdr_util.h" // IWYU pragma: keep
+#include "hogd/container/merkle/allocator.h"
 #include "hogd/hog_exec/common/status.h"
 #include "hogd/hog_exec/runtime/item/item_view_type.h"
 #include "retrocausal_queue.hh"
@@ -27,6 +29,9 @@
 namespace hogd {
 
 class DatabaseProxy;
+
+// Where SnapshotStorageItems keep their bytestrings' bytes.
+using ItemArena = BumpAllocator<std::byte, 64 * 1024>;
 
 // The entries other transactions have put on one key's retrocausal queue in
 // the block being executed, loaded lazily and shared by the block's
@@ -110,10 +115,10 @@ public:
         entry_);
   }
 
-  const Bytestring &bytestring() const
+  std::span<const uint8_t> bytestring() const
   {
     assert(type() == ItemViewType::kBytestring);
-    return std::get<BytestringEntry>(entry_).bytestring_;
+    return std::get<BytestringEntry>(entry_).bytes_;
   }
 
   int128_t nnint() const
@@ -136,7 +141,8 @@ public:
 
 private:
   struct BytestringEntry {
-    Bytestring bytestring_;
+    // In the arena make_variant() was given.
+    std::span<const uint8_t> bytes_;
     constexpr static ItemViewType kItemType = ItemViewType::kBytestring;
   };
 
@@ -211,9 +217,11 @@ public:
   // StorageItem, or nullopt when the snapshot holds nothing under the key.
   // Returns Unrecoverable for an unsupported/unexpected (key_type, item_type)
   // combination. Single source of truth for the mapping; the cache calls it
-  // and surfaces the status before constructing the (immovable) item.
+  // and surfaces the status before constructing the (immovable) item. A
+  // bytestring's bytes are copied into [arena], which must outlive the item.
   static SystemStatus<variant_type>
-  make_variant(std::optional<WireStorageItem> item, StorageKey const &db_key);
+  make_variant(std::optional<WireStorageItem> item, StorageKey const &db_key,
+               ItemArena &arena);
 
   // Construct from an already-mapped entry (see make_variant).
   SnapshotStorageItem(variant_type entry, AddressAndKey addrkey,
@@ -221,7 +229,7 @@ public:
 
 private:
   static SystemStatus<variant_type>
-  make_contract_key_variant(WireStorageItem item);
+  make_contract_key_variant(WireStorageItem item, ItemArena &arena);
 
   const AddressAndKey addrkey_;
   variant_type entry_;

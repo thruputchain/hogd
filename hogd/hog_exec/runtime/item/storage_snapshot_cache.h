@@ -173,6 +173,7 @@ public:
     deployment_cache_.unsafe_clear();
     snapshot_item_cache_.unsafe_clear();
     concurrent_queue_cache_.unsafe_clear();
+    item_bytes_.reset_all_regions();
     block_id_ = UINT64_MAX;
     // Poison rather than leave the last block's context behind:
     // get_snapshot_cache() re-arms it, and anything that reads it before then
@@ -225,6 +226,10 @@ private:
                                            std::optional<DeployedContract>>>,
                   std::shared_mutex>
       deployment_cache_;
+
+  // Holds the bytes of the bytestrings in snapshot_item_cache_; declared first
+  // so it outlives them.
+  ItemArena item_bytes_;
 
   // Keyed by the frame key rather than the XDR AddressAndKey: the hasher
   // returns the hash cached in the key, so a probe costs one shard index and

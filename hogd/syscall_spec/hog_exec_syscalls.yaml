@@ -54,6 +54,8 @@ syscalls:
     async: true
   BytestringSet:
     needs_gas: true
+  ChangePublicKeyRegistration:
+    needs_gas: true
   NonnegativeIntGet:
     async: true
   RetrocausalQueueInsert:
