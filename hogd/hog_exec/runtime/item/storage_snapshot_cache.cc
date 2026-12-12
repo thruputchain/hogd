@@ -282,17 +282,16 @@ StorageSnapshotCache::load_snapshot_item(FrameItemKey key)
 
   // cache both positive and negative lookups.  Move the item out of the reply:
   // a bytestring can be large, and nothing reads db_res after this.
-  auto entry =
-      SnapshotStorageItem::make_variant(std::move(*db_res), addrkey.key);
+  auto entry = SnapshotStorageItem::make_variant(std::move(*db_res),
+                                                 addrkey.key, item_bytes_);
   if (!entry) {
     co_return entry.error();
   }
 
-  // The item is built, and its bytes copied into the arena, only if this
-  // insert wins; a load that loses the race costs the arena nothing.
-  auto [out, ul] =
-      snapshot_item_cache_.insert(key, std::move(entry).value(), addrkey,
-                                  block_id_, db_proxy_, item_bytes_);
+  // A load that loses this insert race leaves its copy of the bytes in the
+  // arena until the reset.
+  auto [out, ul] = snapshot_item_cache_.insert(key, std::move(entry).value(),
+                                               addrkey, block_id_, db_proxy_);
   if (out) {
     // insertion happened; return the result
     HogexecMetrics::mark_snapshot_cache_item_load(item_bytes);

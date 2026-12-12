@@ -42,7 +42,7 @@ protected:
   ItemArena arena_;
 };
 
-// A bytestring item reads from its arena: nothing of the database's reply,
+// A bytestring item reads from the arena: nothing of the database's reply,
 // which is gone by then, is left for it to point at.
 TEST_F(SnapshotStorageItemTest, BytestringLivesInTheArena)
 {
@@ -52,11 +52,11 @@ TEST_F(SnapshotStorageItemTest, BytestringLivesInTheArena)
   const Bytestring value{1, 2, 3, 4, 5};
   WireStorageItem wire_item(StorageItemType::kItemTypeBytestring);
   wire_item.bytestring() = Bytestring(value);
-  auto entry =
-      SnapshotStorageItem::make_variant(std::move(wire_item), addrkey.key);
+  auto entry = SnapshotStorageItem::make_variant(std::move(wire_item),
+                                                 addrkey.key, arena_);
   ASSERT_TRUE(entry.has_value());
   const SnapshotStorageItem item(std::move(entry).value(), std::move(addrkey),
-                                 BlockID{1}, *db_proxy_, arena_);
+                                 BlockID{1}, *db_proxy_);
 
   ASSERT_EQ(item.type(), ItemViewType::kBytestring);
   EXPECT_TRUE(std::ranges::equal(item.bytestring(), value));
@@ -69,10 +69,11 @@ TEST_F(SnapshotStorageItemTest, EmptyBytestring)
   AddressAndKey addrkey{.address = {}, .key = key};
 
   auto entry = SnapshotStorageItem::make_variant(
-      WireStorageItem(StorageItemType::kItemTypeBytestring), addrkey.key);
+      WireStorageItem(StorageItemType::kItemTypeBytestring), addrkey.key,
+      arena_);
   ASSERT_TRUE(entry.has_value());
   SnapshotStorageItem item(std::move(entry).value(), std::move(addrkey),
-                           BlockID{1}, *db_proxy_, arena_);
+                           BlockID{1}, *db_proxy_);
   ASSERT_EQ(item.type(), ItemViewType::kBytestring);
   EXPECT_TRUE(item.bytestring().empty());
 }
@@ -85,11 +86,11 @@ TEST_F(SnapshotStorageItemTest, AuthDataMakeVariant)
   WireStorageItem wire_item(StorageItemType::kItemTypeAuthData);
   wire_item.auth_data().last_written_height = 42;
 
-  auto entry =
-      SnapshotStorageItem::make_variant(std::move(wire_item), addrkey.key);
+  auto entry = SnapshotStorageItem::make_variant(std::move(wire_item),
+                                                 addrkey.key, arena_);
   ASSERT_TRUE(entry.has_value());
   SnapshotStorageItem item(std::move(entry).value(), std::move(addrkey),
-                           BlockID{1}, *db_proxy_, arena_);
+                           BlockID{1}, *db_proxy_);
   EXPECT_EQ(item.type(), ItemViewType::kAddressAuthData);
   EXPECT_EQ(item.auth_data().last_written_height, 42U);
 }
@@ -101,10 +102,11 @@ TEST_F(SnapshotStorageItemTest, AuthDataMissingMakeVariant)
   AddressAndKey addrkey{.address = {},
                         .key = StorageKey(StorageKeyType::AuthData)};
 
-  auto entry = SnapshotStorageItem::make_variant(std::nullopt, addrkey.key);
+  auto entry =
+      SnapshotStorageItem::make_variant(std::nullopt, addrkey.key, arena_);
   ASSERT_TRUE(entry.has_value());
   SnapshotStorageItem item(std::move(entry).value(), std::move(addrkey),
-                           BlockID{1}, *db_proxy_, arena_);
+                           BlockID{1}, *db_proxy_);
   EXPECT_EQ(item.type(), std::nullopt);
 }
 
@@ -113,10 +115,11 @@ TEST_F(SnapshotStorageItemTest, ContractDataMissingMakeVariant)
   AddressAndKey addrkey{.address = {},
                         .key = StorageKey(StorageKeyType::ContractData)};
 
-  auto entry = SnapshotStorageItem::make_variant(std::nullopt, addrkey.key);
+  auto entry =
+      SnapshotStorageItem::make_variant(std::nullopt, addrkey.key, arena_);
   ASSERT_TRUE(entry.has_value());
   SnapshotStorageItem item(std::move(entry).value(), std::move(addrkey),
-                           BlockID{1}, *db_proxy_, arena_);
+                           BlockID{1}, *db_proxy_);
   EXPECT_EQ(item.type(), std::nullopt);
 }
 
@@ -127,10 +130,11 @@ TEST_F(SnapshotStorageItemTest, NativeTokenBalanceMissingMakeVariant)
                         .key =
                             StorageKey(StorageKeyType::FreeNativeTokenBalance)};
 
-  auto entry = SnapshotStorageItem::make_variant(std::nullopt, addrkey.key);
+  auto entry =
+      SnapshotStorageItem::make_variant(std::nullopt, addrkey.key, arena_);
   ASSERT_TRUE(entry.has_value());
   SnapshotStorageItem item(std::move(entry).value(), std::move(addrkey),
-                           BlockID{1}, *db_proxy_, arena_);
+                           BlockID{1}, *db_proxy_);
   ASSERT_EQ(item.type(), ItemViewType::kNativeTokenBalance);
   EXPECT_EQ(item.native_token_balance(), 0);
 }
@@ -150,10 +154,11 @@ TEST_F(SnapshotStorageItemTest, RCQGetBlocks)
 
   AddressAndKey addrkey{};
   auto entry = SnapshotStorageItem::make_variant(
-      WireStorageItem(StorageItemType::kItemTypeRetrocausalQueue), addrkey.key);
+      WireStorageItem(StorageItemType::kItemTypeRetrocausalQueue), addrkey.key,
+      arena_);
   ASSERT_TRUE(entry.has_value());
   SnapshotStorageItem test_item(std::move(entry).value(), std::move(addrkey),
-                                BlockID{1}, *db_proxy_, arena_);
+                                BlockID{1}, *db_proxy_);
 
   auto check_get_block = [&](uint64_t search_block_number,
                              uint64_t expected_block_number,
@@ -195,10 +200,11 @@ TEST_F(SnapshotStorageItemTest, RCQGetConcurrentEntries)
 
   AddressAndKey addrkey{};
   auto entry = SnapshotStorageItem::make_variant(
-      WireStorageItem(StorageItemType::kItemTypeRetrocausalQueue), addrkey.key);
+      WireStorageItem(StorageItemType::kItemTypeRetrocausalQueue), addrkey.key,
+      arena_);
   ASSERT_TRUE(entry.has_value());
   SnapshotStorageItem test_item(std::move(entry).value(), std::move(addrkey),
-                                BlockID{1}, *db_proxy_, arena_);
+                                BlockID{1}, *db_proxy_);
   auto check_concurrent_entry =
       [&](uint32_t index, std::optional<QueueEntry> const &expected_entry) {
         auto entry = test_item.get_concurrent_rcq_entry(index)();
@@ -238,10 +244,11 @@ TEST_F(SnapshotStorageItemTest, RCQConcurrentEntryErrorGuards)
 
   AddressAndKey addrkey{};
   auto entry = SnapshotStorageItem::make_variant(
-      WireStorageItem(StorageItemType::kItemTypeRetrocausalQueue), addrkey.key);
+      WireStorageItem(StorageItemType::kItemTypeRetrocausalQueue), addrkey.key,
+      arena_);
   ASSERT_TRUE(entry.has_value());
   SnapshotStorageItem test_item(std::move(entry).value(), std::move(addrkey),
-                                BlockID{1}, *db_proxy_, arena_);
+                                BlockID{1}, *db_proxy_);
   auto check_concurrent_entry =
       [&](uint32_t index, std::optional<QueueEntry> const &expected_entry) {
         auto entry = test_item.get_concurrent_rcq_entry(index)();
@@ -278,47 +285,48 @@ TEST_F(SnapshotStorageItemTest, RCQConcurrentEntryErrorGuards)
 
 TEST(SnapshotStorageItemMakeVariant, RejectsUnsupportedWireTypes)
 {
+  ItemArena arena;
+
   // ContractData accepts value/queue/replay-cache; not auth or
   // deployed-contract-hash.
   EXPECT_TRUE(SnapshotStorageItem::make_variant(
                   WireStorageItem(StorageItemType::kItemTypeBytestring),
-                  StorageKey(StorageKeyType::ContractData))
+                  StorageKey(StorageKeyType::ContractData), arena)
                   .has_value());
   EXPECT_FALSE(SnapshotStorageItem::make_variant(
                    WireStorageItem(StorageItemType::kItemTypeAuthData),
-                   StorageKey(StorageKeyType::ContractData))
+                   StorageKey(StorageKeyType::ContractData), arena)
                    .has_value());
   EXPECT_FALSE(
       SnapshotStorageItem::make_variant(
           WireStorageItem(StorageItemType::kItemTypeDeployedContractHash),
-          StorageKey(StorageKeyType::ContractData))
+          StorageKey(StorageKeyType::ContractData), arena)
           .has_value());
 
   // FreeNativeTokenBalance accepts nnint only.
   EXPECT_TRUE(SnapshotStorageItem::make_variant(
                   WireStorageItem(StorageItemType::kItemTypeNonnegativeInt),
-                  StorageKey(StorageKeyType::FreeNativeTokenBalance))
+                  StorageKey(StorageKeyType::FreeNativeTokenBalance), arena)
                   .has_value());
   EXPECT_FALSE(SnapshotStorageItem::make_variant(
                    WireStorageItem(StorageItemType::kItemTypeReplayCacheData),
-                   StorageKey(StorageKeyType::FreeNativeTokenBalance))
+                   StorageKey(StorageKeyType::FreeNativeTokenBalance), arena)
                    .has_value());
 
   // AuthData accepts auth only.
   EXPECT_TRUE(SnapshotStorageItem::make_variant(
                   WireStorageItem(StorageItemType::kItemTypeAuthData),
-                  StorageKey(StorageKeyType::AuthData))
+                  StorageKey(StorageKeyType::AuthData), arena)
                   .has_value());
   EXPECT_FALSE(SnapshotStorageItem::make_variant(
                    WireStorageItem(StorageItemType::kItemTypeBytestring),
-                   StorageKey(StorageKeyType::AuthData))
+                   StorageKey(StorageKeyType::AuthData), arena)
                    .has_value());
 
   // A key type the cache does not serve is rejected whether or not the
   // snapshot holds an item under it.
-  EXPECT_FALSE(
-      SnapshotStorageItem::make_variant(std::nullopt,
-                                        StorageKey(StorageKeyType::Metadata))
-          .has_value());
+  EXPECT_FALSE(SnapshotStorageItem::make_variant(
+                   std::nullopt, StorageKey(StorageKeyType::Metadata), arena)
+                   .has_value());
 }
 } // namespace hogd

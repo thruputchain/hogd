@@ -30,8 +30,7 @@ namespace hogd {
 
 class DatabaseProxy;
 
-// Where a SnapshotStorageItem keeps its bytestring's bytes. The allocator owns
-// the memory, so the bytes outlive the thread that copied them in.
+// Where SnapshotStorageItems keep their bytestrings' bytes.
 using ItemArena = BumpAllocator<std::byte, 64 * 1024>;
 
 // SnapshotStorageItem wraps a view of a database StorageItem,
@@ -100,7 +99,6 @@ public:
         entry_);
   }
 
-  // Valid as long as the arena this item was built with.
   std::span<const uint8_t> bytestring() const
   {
     assert(type() == ItemViewType::kBytestring);
@@ -146,13 +144,8 @@ public:
   }
 
 private:
-  // A bytestring that owns its bytes.
-  struct OwnedBytestring {
-    Bytestring bytestring_;
-  };
-
-  // A bytestring whose bytes are in the item's arena.
   struct BytestringEntry {
+    // In the arena make_variant() was given.
     std::span<const uint8_t> bytes_;
     constexpr static ItemViewType kItemType = ItemViewType::kBytestring;
   };
@@ -220,36 +213,32 @@ private:
     constexpr static ItemViewType kItemType = ItemViewType::kReplayCache;
   };
 
-  template<typename BytestringAlternative>
-  using entry_variant =
-      std::variant<BytestringAlternative, NNIntEntry, RetrocausalQueueEntry,
+  using variant_type =
+      std::variant<BytestringEntry, NNIntEntry, RetrocausalQueueEntry,
                    DeletedEntry, NativeTokenBalanceEntry, ReplayCacheEntry,
                    AddressAuthDataEntry>;
-  using owned_variant = entry_variant<OwnedBytestring>;
-  using arena_variant = entry_variant<BytestringEntry>;
 
 public:
   // Map what the database returned for a key to its entry variant: the wire
   // StorageItem, or nullopt when the snapshot holds nothing under the key.
   // Returns Unrecoverable for an unsupported/unexpected (key_type, item_type)
   // combination. Single source of truth for the mapping; the cache calls it
-  // and surfaces the status before constructing the (immovable) item.
-  static SystemStatus<owned_variant>
-  make_variant(std::optional<WireStorageItem> item, StorageKey const &db_key);
+  // and surfaces the status before constructing the (immovable) item. A
+  // bytestring's bytes are copied into [arena], which must outlive the item.
+  static SystemStatus<variant_type>
+  make_variant(std::optional<WireStorageItem> item, StorageKey const &db_key,
+               ItemArena &arena);
 
-  // Construct from an already-mapped entry (see make_variant). A bytestring's
-  // bytes are copied into [arena], which must outlive the item.
-  SnapshotStorageItem(owned_variant owned, AddressAndKey addrkey,
-                      BlockID block_id, DatabaseProxy &db_proxy,
-                      ItemArena &arena);
+  // Construct from an already-mapped entry (see make_variant).
+  SnapshotStorageItem(variant_type entry, AddressAndKey addrkey,
+                      BlockID block_id, DatabaseProxy &db_proxy);
 
 private:
-  static SystemStatus<owned_variant>
-  make_contract_key_variant(WireStorageItem item);
-  static arena_variant place(owned_variant owned, ItemArena &arena);
+  static SystemStatus<variant_type>
+  make_contract_key_variant(WireStorageItem item, ItemArena &arena);
 
   const AddressAndKey addrkey_;
-  arena_variant entry_;
+  variant_type entry_;
 
   const BlockID block_id_;
   DatabaseProxy &db_proxy_;

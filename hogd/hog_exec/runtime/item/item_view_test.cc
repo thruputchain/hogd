@@ -47,11 +47,12 @@ protected:
   {
     assert(db_proxy_);
     AddressAndKey addrkey{};
-    auto entry = SnapshotStorageItem::make_variant(std::nullopt, addrkey.key);
+    auto entry =
+        SnapshotStorageItem::make_variant(std::nullopt, addrkey.key, arena_);
     CHECK(entry.has_value());
     return std::make_unique<SnapshotStorageItem>(std::move(entry).value(),
                                                  std::move(addrkey), BlockID{1},
-                                                 *db_proxy_, arena_);
+                                                 *db_proxy_);
   }
 
   std::unique_ptr<SnapshotStorageItem> make_rcq_item()
@@ -59,11 +60,11 @@ protected:
     AddressAndKey addrkey{};
     auto entry = SnapshotStorageItem::make_variant(
         WireStorageItem(StorageItemType::kItemTypeRetrocausalQueue),
-        addrkey.key);
+        addrkey.key, arena_);
     CHECK(entry.has_value());
     return std::make_unique<SnapshotStorageItem>(std::move(entry).value(),
                                                  std::move(addrkey), BlockID{1},
-                                                 *db_proxy_, arena_);
+                                                 *db_proxy_);
   }
 
   static void check_eq(QueueEntry const &value, uint32_t expected)
@@ -825,12 +826,13 @@ TEST_F(ItemViewTest, ReplacementItemSkipsSnapshotBlocks)
   WireStorageItem wire(StorageItemType::kItemTypeRetrocausalQueue);
   wire.metadata().live_entries = 1;
   wire.metadata().max_live_block_num = 1;
-  auto entry = SnapshotStorageItem::make_variant(std::move(wire), addrkey.key);
+  auto entry =
+      SnapshotStorageItem::make_variant(std::move(wire), addrkey.key, arena_);
   ASSERT_TRUE(entry.has_value());
   auto snapshot =
       std::make_unique<SnapshotStorageItem>(std::move(entry).value(),
                                             std::move(addrkey), BlockID{1},
-                                            *db_proxy_, arena_);
+                                            *db_proxy_);
 
   // Read through an ordinary queue, the snapshot's block entry comes first.
   RetrocausalQueueItem committed(*snapshot);
