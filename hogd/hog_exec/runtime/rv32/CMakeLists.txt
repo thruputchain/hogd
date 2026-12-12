@@ -1,5 +1,3 @@
-find_package(OpenSSL REQUIRED)
-
 # Standalone decode and canonical execution, without artifact or runtime link
 # dependencies. rv32_isa_core_test checks this boundary by linking only the core.
 add_library(
@@ -29,13 +27,14 @@ target_include_directories(
 
 add_dependencies(rv32_vm generate_crypto_ffi_h)
 
-# x23 supplies CHECK(): a failed digest computation must stop the node.
+# unified_lib supplies SHA-256 compression for the artifact digest
+# (hogd/crypto/sha256.h).
 target_link_libraries(
   rv32_vm
   PUBLIC
   rv32_isa_core
   PRIVATE
-  OpenSSL::Crypto
+  unified_lib
   x23
 )
 
@@ -358,7 +357,7 @@ if(BUILD_FUZZERS)
     PUBLIC
     rv32_isa_core_fuzz
     PRIVATE
-    OpenSSL::Crypto
+    unified_lib
     x23
   )
   target_compile_options(rv32_vm_fuzz PRIVATE
