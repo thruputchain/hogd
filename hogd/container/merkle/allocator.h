@@ -101,21 +101,6 @@ public:
     rw_lock_.unlock();
   }
 
-  // Unmaps every region past the first [keep], so that one large use does not
-  // leave its regions mapped for good. Nothing may have been allocated from
-  // those regions since the last reset_all_regions().
-  void release_regions_past(size_t keep)
-  {
-    rw_lock_.lock_writer();
-    CHECK_GE(current_region_idx_, 0L);
-    CHECK_LT(static_cast<size_t>(current_region_idx_), keep);
-    while (allocated_regions_.size() > keep) {
-      CHECK_EQ(munmap(allocated_regions_.back(), kMmapLength), 0);
-      allocated_regions_.pop_back();
-    }
-    rw_lock_.unlock();
-  }
-
 private:
   struct PrivateRegion {
     unsigned char *region_{nullptr};

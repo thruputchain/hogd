@@ -343,15 +343,6 @@ StorageSnapshotCache::set_db_tip(DbTip tip)
 }
 
 void
-StorageSnapshotCache::release_item_bytes()
-{
-  item_bytes_.reset_all_regions();
-  // One region stays mapped for the next block. A block that needed more maps
-  // them again rather than leaving every recycled cache at its largest.
-  item_bytes_.release_regions_past(1);
-}
-
-void
 StorageSnapshotCache::release_db_tip()
 {
   db_tip_.reset();

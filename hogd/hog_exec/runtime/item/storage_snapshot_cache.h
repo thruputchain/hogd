@@ -166,7 +166,7 @@ public:
     contract_cache_.unsafe_clear();
     deployment_cache_.unsafe_clear();
     snapshot_item_cache_.unsafe_clear();
-    release_item_bytes();
+    item_bytes_.reset_all_regions();
     block_id_ = UINT64_MAX;
     // Poison rather than leave the last block's context behind:
     // get_snapshot_cache() re-arms it, and anything that reads it before then
@@ -186,8 +186,6 @@ public:
 
 private:
   void release_db_tip();
-  // Empties item_bytes_ for reuse. No item may be read after this.
-  void release_item_bytes();
 
   // Miss paths for the lookups above.  Each takes its key BY VALUE so the key
   // is copied into the coroutine frame and stays valid across the database
