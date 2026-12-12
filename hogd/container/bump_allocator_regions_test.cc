@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <vector>
 
+#include "hogd/base/types.h"
 #include "hogd/container/merkle/allocator.h"
 
 namespace hogd {
