@@ -1257,44 +1257,43 @@ TEST(Rv32ProgramTest, validates_code_shape_and_profile)
   {
     const std::array<uint8_t, 1> code = {0};
     const auto result = Program::validate(code);
-    EXPECT_FALSE(result.ok);
-    EXPECT_EQ(result.error, ProgramError::kCodeSizeNotAligned);
+    ASSERT_FALSE(result.has_value());
+    EXPECT_EQ(result.error(), ProgramError::kCodeSizeNotAligned);
   }
   {
     std::vector<uint8_t> code(kCodeCeilingBytes + kInstructionBytes);
     const auto result = Program::validate(code);
-    EXPECT_FALSE(result.ok);
-    EXPECT_EQ(result.error, ProgramError::kCodeTooLarge);
+    ASSERT_FALSE(result.has_value());
+    EXPECT_EQ(result.error(), ProgramError::kCodeTooLarge);
   }
   {
     const auto code = code_from_words({0x00000001U});
     const auto result = Program::validate(code);
-    EXPECT_FALSE(result.ok);
-    EXPECT_EQ(result.error, ProgramError::kUnsupportedCompressedInstruction);
+    ASSERT_FALSE(result.has_value());
+    EXPECT_EQ(result.error(), ProgramError::kUnsupportedCompressedInstruction);
   }
   {
     const auto code = code_from_words({0x10500073U}); // WFI/system.
     const auto result = Program::validate(code);
-    EXPECT_FALSE(result.ok);
-    EXPECT_EQ(result.error, ProgramError::kUnsupportedSystemInstruction);
+    ASSERT_FALSE(result.has_value());
+    EXPECT_EQ(result.error(), ProgramError::kUnsupportedSystemInstruction);
   }
   {
     const auto code = code_from_words({j_type(0, 8), 0x00100073U, 0x00000073U});
     const auto result = Program::validate(code);
-    EXPECT_TRUE(result.ok);
-    EXPECT_EQ(result.error, ProgramError::kNone);
+    EXPECT_TRUE(result.has_value());
   }
   {
     const auto code = code_from_words({0x0000100fU});
     const auto result = Program::validate(code);
-    EXPECT_FALSE(result.ok);
-    EXPECT_EQ(result.error, ProgramError::kUnsupportedInstruction);
+    ASSERT_FALSE(result.has_value());
+    EXPECT_EQ(result.error(), ProgramError::kUnsupportedInstruction);
   }
   {
     const auto code = code_from_words({0x0000007fU});
     const auto result = Program::validate(code);
-    EXPECT_FALSE(result.ok);
-    EXPECT_EQ(result.error, ProgramError::kUnsupportedInstruction);
+    ASSERT_FALSE(result.has_value());
+    EXPECT_EQ(result.error(), ProgramError::kUnsupportedInstruction);
   }
 }
 
@@ -1307,38 +1306,37 @@ TEST(Rv32ProgramTest, validates_profile_boundaries)
       append_u32(code, addi(0, 0, 0));
     }
     const auto result = Program::validate(code);
-    EXPECT_TRUE(result.ok);
-    EXPECT_EQ(result.error, ProgramError::kNone);
+    EXPECT_TRUE(result.has_value());
   }
   {
     const auto code = code_from_words({0x00001073U}); // CSR/system.
     const auto result = Program::validate(code);
-    EXPECT_FALSE(result.ok);
-    EXPECT_EQ(result.error, ProgramError::kUnsupportedSystemInstruction);
+    ASSERT_FALSE(result.has_value());
+    EXPECT_EQ(result.error(), ProgramError::kUnsupportedSystemInstruction);
   }
   {
     const auto code = code_from_words({0x30200073U}); // MRET/privileged.
     const auto result = Program::validate(code);
-    EXPECT_FALSE(result.ok);
-    EXPECT_EQ(result.error, ProgramError::kUnsupportedSystemInstruction);
+    ASSERT_FALSE(result.has_value());
+    EXPECT_EQ(result.error(), ProgramError::kUnsupportedSystemInstruction);
   }
   {
     const auto code = code_from_words({0x0000202fU}); // Atomic opcode.
     const auto result = Program::validate(code);
-    EXPECT_FALSE(result.ok);
-    EXPECT_EQ(result.error, ProgramError::kUnsupportedInstruction);
+    ASSERT_FALSE(result.has_value());
+    EXPECT_EQ(result.error(), ProgramError::kUnsupportedInstruction);
   }
   {
     const auto code = code_from_words({0x00000053U}); // Floating-point op.
     const auto result = Program::validate(code);
-    EXPECT_FALSE(result.ok);
-    EXPECT_EQ(result.error, ProgramError::kUnsupportedInstruction);
+    ASSERT_FALSE(result.has_value());
+    EXPECT_EQ(result.error(), ProgramError::kUnsupportedInstruction);
   }
   {
     const auto code = code_from_words({0x00000007U}); // Floating-point load.
     const auto result = Program::validate(code);
-    EXPECT_FALSE(result.ok);
-    EXPECT_EQ(result.error, ProgramError::kUnsupportedInstruction);
+    ASSERT_FALSE(result.has_value());
+    EXPECT_EQ(result.error(), ProgramError::kUnsupportedInstruction);
   }
 }
 
@@ -1452,20 +1450,20 @@ TEST(Rv32DecodeTest, decodes_representative_instruction_families)
 
   for (const auto &test_case : cases) {
     const auto result = decode_instruction(test_case.word);
-    ASSERT_TRUE(result.ok);
-    EXPECT_EQ(result.instruction.kind, test_case.kind);
-    EXPECT_EQ(result.instruction.op, test_case.op);
+    ASSERT_TRUE(result.has_value());
+    EXPECT_EQ(result->kind, test_case.kind);
+    EXPECT_EQ(result->op, test_case.op);
     if (test_case.rd >= 0) {
-      EXPECT_EQ(result.instruction.rd, test_case.rd);
+      EXPECT_EQ(result->rd, test_case.rd);
     }
     if (test_case.rs1 >= 0) {
-      EXPECT_EQ(result.instruction.rs1, test_case.rs1);
+      EXPECT_EQ(result->rs1, test_case.rs1);
     }
     if (test_case.rs2 >= 0) {
-      EXPECT_EQ(result.instruction.rs2, test_case.rs2);
+      EXPECT_EQ(result->rs2, test_case.rs2);
     }
-    EXPECT_EQ(result.instruction.immediate, test_case.immediate);
-    EXPECT_EQ(result.instruction.gas_cost, test_case.gas_cost);
+    EXPECT_EQ(result->immediate, test_case.immediate);
+    EXPECT_EQ(result->gas_cost, test_case.gas_cost);
   }
 }
 
@@ -1727,9 +1725,9 @@ TEST(Rv32ExecutionTest, canonical_unimp_decodes_to_kUnimp)
   // encoding. Only this exact word is admitted; all other SYSTEM/CSR forms
   // remain kUnsupportedSystemInstruction.
   const auto result = decode_instruction(0xc0001073U);
-  ASSERT_TRUE(result.ok);
-  EXPECT_EQ(result.instruction.op, Op::kUnimp);
-  EXPECT_EQ(result.instruction.kind, InstructionKind::kUnimp);
+  ASSERT_TRUE(result.has_value());
+  EXPECT_EQ(result->op, Op::kUnimp);
+  EXPECT_EQ(result->kind, InstructionKind::kUnimp);
 
   const auto program = make_program({0xc0001073U});
   EXPECT_NE(program, nullptr);

@@ -672,6 +672,17 @@ concept contains_recursive_xdr =
 // to this process-wide default must not race with deserialization.
 extern size_t deserialization_recursion_limit;
 
+// Specialize for a vector, string or opaque type to bound its length at decode
+// time by a runtime value: the length prefix is checked against max_len()
+// before anything is allocated.  Key it on a type no other field shares, and
+// make sure every translation unit decoding that type sees the
+// specialization.
+//
+//   template<> struct x23::decode_limits<x23::XdrVec<Token>> {
+//     static std::uint32_t max_len();
+//   };
+template<typename X> struct decode_limits {};
+
 namespace detail {
 
 struct DeserializationRecursionChecker {
@@ -811,6 +822,7 @@ struct Deserializer
     if (size > x.max_size()) [[unlikely]]
       raise("length {} exceeds maximum deserializing {}", size,
             xdr_type_name<X>());
+    check_decode_limit<X>(size);
     size_t rem = size % 4;
     if (rem == 0) {
       if constexpr (Safe)
@@ -848,6 +860,15 @@ struct Deserializer
     }
   }
 
+  template<typename X> void check_decode_limit(size_t size) const
+  {
+    if constexpr (requires { decode_limits<X>::max_len(); })
+      if (uint32_t limit = decode_limits<X>::max_len(); size > limit)
+          [[unlikely]]
+        raise("length {} exceeds runtime limit {} deserializing {}", size,
+              limit, xdr_type_name<X>());
+  }
+
   bool unsafe_ok(SizeBounds b) const { return ee - p >= ptrdiff_t(b.max_); }
 
   template<bool Safe, is_xdr_cat<XdrCategory::kArray> X> void go(X &x)
@@ -863,6 +884,7 @@ struct Deserializer
   template<bool Safe, is_xdr_cat<XdrCategory::kVec> X> void go(X &x)
   {
     size_t size = get32<Safe>();
+    check_decode_limit<X>(size);
     // TODO(geoff): the following code would standardize behavior on bad input
     // vecs as throwing XdrBadInput, instead of the current behavior (throw
     // XdrLengthError). Before making this change (an extra if statement), do a

@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <cstddef>
 #include <cstring>
 #include <future>
 #include <initializer_list>
@@ -22,10 +23,12 @@
 #include "hogd/hog_exec/runtime/test_util/block_snapshot_server.h"
 #include "hogd/hog_exec/runtime/test_util/queue_util.h"
 #include "hogd/hog_exec/runtime/test_util/wire_item.h"
+#include "hogd/hog_exec/shared.h"
 #include "precompiles.hh"
 #include "rpc_types.hh"
 #include "storage_item.hh"
 #include "types.hh"
+#include "x23/serialize.h"
 
 namespace hogd {
 namespace {
@@ -189,6 +192,38 @@ TEST_F(StorageSnapshotCacheTest, ConcurrentQueueEntriesAreOnePerKey)
   EXPECT_EQ(entries.get_retrocausally_consumed_entries(1).size(), 1U);
 }
 
+// A key counts as loaded once per cache, however often it is read afterwards,
+// a key with nothing under it included.
+TEST_F(StorageSnapshotCacheTest, CountsItemLoadsNotLookups)
+{
+  const uint64_t loads = snapshot_cache_item_load_count_metric.value();
+  const uint64_t bytes = snapshot_cache_item_load_bytes_metric.value();
+
+  const AddressAndKey present = contract_data_addrkey(6);
+  seed_bytestring(present, "value-6");
+  const size_t present_bytes =
+      x23::xdr_size(make_bytestring_item(make_bytestring("value-6")));
+  ASSERT_GT(present_bytes, 0U);
+
+  ASSERT_TRUE(cache_->try_get_snapshot_item(present)().has_value());
+  EXPECT_EQ(snapshot_cache_item_load_count_metric.value(), loads + 1);
+  EXPECT_EQ(snapshot_cache_item_load_bytes_metric.value(),
+            bytes + present_bytes);
+
+  // A hit, by either key form, loads nothing.
+  ASSERT_TRUE(cache_->try_get_snapshot_item(present)().has_value());
+  ASSERT_TRUE(
+      cache_->try_get_snapshot_item(FrameItemKey::from(present))().has_value());
+  EXPECT_EQ(snapshot_cache_item_load_count_metric.value(), loads + 1);
+
+  // A key the snapshot holds nothing under is a load of no bytes.
+  ASSERT_TRUE(
+      cache_->try_get_snapshot_item(contract_data_addrkey(7))().has_value());
+  EXPECT_EQ(snapshot_cache_item_load_count_metric.value(), loads + 2);
+  EXPECT_EQ(snapshot_cache_item_load_bytes_metric.value(),
+            bytes + present_bytes);
+}
+
 // try_get_deployed_contract() looks up a deployment and then its code, as far
 // as the transaction's loads allow, and reports the loads it took. What it
 // takes and what it returns must depend on the transaction alone, never on
@@ -196,13 +231,20 @@ TEST_F(StorageSnapshotCacheTest, ConcurrentQueueEntriesAreOnePerKey)
 // charged for the one and runs on the other.
 class DeployedContractLookupTest : public StorageSnapshotCacheTest {
 protected:
-  // Seeds a native contract deployed at [address], and returns its code's
-  // hash.
-  SHA256Hash seed_deployment(ContractAddress const &address)
+  // The contract seed_deployment() deploys.
+  static Contract seeded_contract()
   {
     Contract contract(ContractType::kNative);
     contract.native_contract_id() =
         HogexecPrecompiledNativeContracts::kNativeContractNativeToken;
+    return contract;
+  }
+
+  // Seeds a native contract deployed at [address], and returns its code's
+  // hash.
+  SHA256Hash seed_deployment(ContractAddress const &address)
+  {
+    const Contract contract = seeded_contract();
     const SHA256Hash code = sha256(contract);
     server_->impl()->setup_create_contract(contract);
     server_->impl()->setup_create_deployment(
@@ -277,6 +319,37 @@ TEST_F(DeployedContractLookupTest, RecordsItsLoads)
   EXPECT_EQ(warm.size(), 2U);
   EXPECT_TRUE(warm.contains(ContractLoadKey::deployment(addr)));
   EXPECT_TRUE(warm.contains(ContractLoadKey::code(code)));
+}
+
+// A contract counts once it is loaded, not when a deployment naming it is, and
+// not again when a second lookup finds it cached. A hash with no contract
+// under it counts nothing.
+TEST_F(DeployedContractLookupTest, CountsContractLoads)
+{
+  const uint64_t loads = snapshot_cache_contract_load_count_metric.value();
+  const uint64_t bytes = snapshot_cache_contract_load_bytes_metric.value();
+
+  const ContractAddress addr = address_of(1);
+  const SHA256Hash code = seed_deployment(addr);
+  const size_t contract_bytes = x23::xdr_size(seeded_contract());
+
+  ASSERT_TRUE(cache_->try_get_deployed_contract_hash(addr)().has_value());
+  EXPECT_EQ(snapshot_cache_contract_load_count_metric.value(), loads);
+
+  ASSERT_TRUE(cache_->try_get_contract_entry(code)().has_value());
+  EXPECT_EQ(snapshot_cache_contract_load_count_metric.value(), loads + 1);
+  EXPECT_EQ(snapshot_cache_contract_load_bytes_metric.value(),
+            bytes + contract_bytes);
+
+  ASSERT_TRUE(cache_->try_get_contract_entry(code)().has_value());
+  SHA256Hash missing = code;
+  missing[0] ^= 0xff;
+  auto none = cache_->try_get_contract_entry(missing)();
+  ASSERT_TRUE(none.has_value());
+  EXPECT_EQ(none.value(), nullptr);
+  EXPECT_EQ(snapshot_cache_contract_load_count_metric.value(), loads + 1);
+  EXPECT_EQ(snapshot_cache_contract_load_bytes_metric.value(),
+            bytes + contract_bytes);
 }
 
 // With one new load the lookup stops at the code and returns no deployment;
