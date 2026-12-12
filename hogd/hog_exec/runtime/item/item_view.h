@@ -302,7 +302,7 @@ public:
     assert(internal_auth_data_);
     auto it = internal_auth_data_->pk_changes_.find(key_index);
     return it == internal_auth_data_->pk_changes_.end() ? nullptr
-                                                         : it->second.get();
+                                                        : it->second.get();
   }
 
   void set_required_weight(Weight w)
