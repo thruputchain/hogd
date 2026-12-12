@@ -34,6 +34,7 @@
 #include "auth_claim.hh"
 #include "contract.hh"
 #include "hogd/base/compiler.h"
+#include "hogd/base/log.h"
 #include "hogd/base/span.h"
 #include "hogd/base/string.h"
 #include "hogd/base/types.h"
@@ -564,30 +565,15 @@ namespace hogd {
 
 static_assert(hogd::is_item<hogd::RetrocausalQueueIt>);
 
-// OutboxIt is what one transaction inserts into one contract's outbound queue
-// (protocol outbound_queue.x): the OutboundMessageIds of every
-// OutboundQueueInsert the transaction has made there and not discarded. Each
-// request carries all of them, not just the latest. The same id may appear
-// more than once; each insert is its own message.
-//
-// Inserts from different transactions commute, so they never conflict on their
-// contents; they compete only for the sender's per-block message limit,
-// max_outbound_queue_block_entries, which OutboxLock enforces. An outbox change
-// is never exclusive.
-//
-// Outboxes are never written to the DB and have no storage cost. At block
-// close each outbox's committed message ids are hashed into that outbox's own
-// hash instead.
+// The message ids one transaction has inserted into one contract's outbound
+// queue and not discarded, all of them on every request. An id may repeat.
 class OutboxIt {
 public:
   explicit OutboxIt(std::vector<OutboundMessageId> message_ids)
     : message_ids_(std::move(message_ids))
   {}
 
-  // Inserts always commute. The narrowed change carries its own ids, which
-  // replace the earlier ones; OutboxLock reserves capacity for exactly those,
-  // and rolling back to an earlier (shorter) list only gives capacity back, so
-  // no high-water mark is needed.
+  // Inserts commute; the later id list replaces the earlier one.
   static HogDbStatus<bool> narrow(const OutboxIt & /*earlier*/) { return true; }
 
   std::vector<OutboundMessageId> const &message_ids() const
@@ -662,6 +648,7 @@ public:
   bool is_permanent_exclusive() const { return permanent_exclusive_; }
   void set_permanent_exclusive()
   {
+    CHECK(!is_outbox());
     permanent_exclusive_ = true;
     exclusive_ = true;
   }

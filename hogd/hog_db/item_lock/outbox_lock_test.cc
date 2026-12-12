@@ -61,15 +61,28 @@ outbox_key()
 
 enum class Mode : uint8_t { kProposing, kValidating };
 
+NetworkConfigParams
+params_with_limit(uint32_t limit)
+{
+  NetworkConfigParams params;
+  params.max_outbound_queue_block_entries = limit;
+  return params;
+}
+
+const NetworkConfigParams kParams = params_with_limit(kLimit);
+const NetworkConfigParams kZeroLimitParams = params_with_limit(0);
+
 LockContext
 make_context(Mode mode,
              std::optional<DbConflictCode> *conflict_reason = nullptr,
-             uint32_t limit = kLimit)
+             NetworkConfigParams const &params = kParams)
 {
   LockContext ctx(nullptr, kHeight, outbox_key(), &kCostModel);
   ctx.conflict_reason = conflict_reason;
-  ctx.max_outbox_block_messages = limit;
-  ctx.reserve_outbox_messages = mode == Mode::kProposing;
+  ctx.params = &params;
+  ctx.mode = mode == Mode::kProposing
+                 ? BlockExecutionMode::kBlockExecutionModeProposal
+                 : BlockExecutionMode::kBlockExecutionModeValidation;
   return ctx;
 }
 
@@ -208,7 +221,7 @@ TEST(OutboxLockTest, ZeroLimitAdmitsNoMessageWhenProposing)
 {
   OutboxLock lock;
   std::optional<DbConflictCode> reason;
-  auto ctx = make_context(Mode::kProposing, &reason, /*limit=*/0);
+  auto ctx = make_context(Mode::kProposing, &reason, kZeroLimitParams);
 
   auto one = n_inserts(1);
   EXPECT_FALSE(lock.try_atomic_change_lock(nullptr, &one, ctx).has_value());
@@ -226,9 +239,8 @@ TEST(OutboxLockTest, ShrinkNeverChecksTheLimit)
   ASSERT_TRUE(lock.try_atomic_change_lock(nullptr, &a, ctx).has_value());
   ASSERT_TRUE(lock.try_atomic_change_lock(nullptr, &b, ctx).has_value());
 
-  // BlockTX::unlock carries no limit: a release still succeeds while other
-  // transactions hold messages.
-  auto no_limit = make_context(Mode::kProposing, nullptr, /*limit=*/0);
+  // A shrink passes even where the limit is below what the outbox holds.
+  auto no_limit = make_context(Mode::kProposing, nullptr, kZeroLimitParams);
   EXPECT_TRUE(lock.try_atomic_change_lock(&b, nullptr, no_limit).has_value());
   auto smaller = n_inserts(1);
   EXPECT_TRUE(lock.try_atomic_change_lock(&a, &smaller, no_limit).has_value());
@@ -499,15 +511,22 @@ TEST_F(OutboxBlockTest, RollbackReturnsCapacity)
   EXPECT_TRUE(tx2->request_outbox(owner(), ids({2})).has_value());
 }
 
-TEST_F(OutboxBlockTest, OutboxChangeIsNeverExclusive)
+TEST(OutboxItTest, OutboxChangeIsNeverExclusive)
 {
   GTEST_FLAG_SET(death_test_style, "threadsafe");
-  auto block = open_block(kProposal);
-
-  ItemChange change(inserts({4, 2}));
-  change.set_permanent_exclusive();
-  X23_EXPECT_DEATH(std::ignore = block->get().lock(outbox_key(), change),
-                   "CHECK");
+  X23_EXPECT_DEATH(
+      {
+        ItemChange change(inserts({4, 2}));
+        change.set_permanent_exclusive();
+      },
+      "CHECK");
+  // Narrowing against another change type would make it exclusive.
+  X23_EXPECT_DEATH(
+      {
+        ItemChange change(inserts({4, 2}));
+        std::ignore = change.narrow(ItemChange(Deletion{}));
+      },
+      "CHECK");
 }
 
 } // namespace hogd

@@ -173,15 +173,9 @@ public:
                                               RetrocausalQueueDelta &&delta,
                                               StorageDeltaFlagSet flags);
 
-  // request_outbox requests to insert [message_ids] into the outbound queue of
-  // the contract at [addr]. [message_ids] is every id this transaction inserts
-  // there and has not discarded, including those of earlier requests; an id
-  // may repeat.
-  //
-  // When proposing, fails with kConflict (CapacityExceeded) if the outbox
-  // would hold more messages in this block than
-  // BlockTX::max_outbox_block_messages(); a validator checks the limit when
-  // the block closes instead.
+  // Inserts [message_ids], every id this transaction has inserted at [addr]
+  // and not discarded, into that contract's outbound queue. When proposing,
+  // fails with kConflict past the block's per-sender limit.
   HogDbStatus<void> request_outbox(Address const &addr,
                                    std::vector<OutboundMessageId> message_ids);
 

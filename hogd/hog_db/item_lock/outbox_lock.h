@@ -12,39 +12,17 @@
 
 namespace hogd {
 
-// OutboxLock tracks the messages a block inserts into one contract's outbound
-// queue (protocol outbound_queue.x), and enforces the sender's per-block limit,
-// LockContext::max_outbox_block_messages (the network's
-// max_outbound_queue_block_entries):
-//
-// - Proposing (LockContext::reserve_outbox_messages), transactions reserve
-//   their messages when they lock, and a lock that would take the outbox past
-//   the limit is refused with CapacityExceeded. The proposer leaves that
-//   transaction out, and a transaction that has reserved can always commit.
-// - Validating, nothing is refused at lock time: which transactions hold the
-//   outbox at once depends on the validator's schedule, so a reservation could
-//   refuse a valid block. A block whose committed messages exceed the limit is
-//   invalid instead, when it closes; that count does not depend on the order
-//   in which the transactions committed.
-//
-// An outbox is not DB state: it has no snapshot (every block starts from an
-// empty outbox), no storage cost, and stages nothing into the ChangeSet. At
-// block close its committed message ids are hashed into this outbox's own
-// hash instead. How the block commits to its outboxes' hashes is decided
-// above hogdb's locks.
-//
-// Outbox changes are never exclusive: inserts commute, and an exclusive lock
-// would shut every other transaction out of the outbox for nothing.
+// Tracks the message ids a block inserts into one contract's outbound queue,
+// up to max_outbound_queue_block_entries. A proposer refuses locks past the
+// limit; a validator checks the total at close. Never written to the DB.
 class OutboxLock {
 public:
   using change_type = OutboxIt;
 
   OutboxLock() = default;
 
-  // Moves this transaction's hold on the outbox from [before] to [after].
-  // When the context reserves, refuses with CapacityExceeded, changing
-  // nothing, if [after] would take the outbox past the limit. Outboxes have no
-  // storage cost, so this always returns 0.
+  // Moves this transaction's hold from [before] to [after]. When proposing,
+  // refuses growth past the limit with CapacityExceeded. Always returns 0.
   HogDbStatus<int128_t> try_atomic_change_lock(const OutboxIt *before,
                                                const OutboxIt *after,
                                                const LockContext &ctx);

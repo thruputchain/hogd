@@ -1,6 +1,8 @@
 #include "hogd/hog_db/item_lock/outbox_lock.h"
 
 #include <algorithm>
+#include <cstdint>
+#include <limits>
 #include <mutex>
 #include <vector>
 
@@ -14,29 +16,40 @@
 
 namespace hogd {
 
+namespace {
+
+uint64_t
+limit_of(const LockContext &ctx)
+{
+  CHECK_PTR(ctx.params);
+  return ctx.params->max_outbound_queue_block_entries;
+}
+
+} // namespace
+
 HogDbStatus<int128_t>
 OutboxLock::try_atomic_change_lock(const OutboxIt *before,
                                    const OutboxIt *after,
                                    const LockContext &ctx)
 {
-  const uint64_t limit = ctx.max_outbox_block_messages;
   const uint64_t before_count = before ? before->message_count() : 0;
   const uint64_t after_count = after ? after->message_count() : 0;
-  const bool grows = after_count > before_count;
 
-  if (ctx.reserve_outbox_messages && grows && after_count > limit) {
+  // Only a proposer's growth is checked: a shrink gives capacity back and
+  // never fails, and a validator checks the total at close instead.
+  const bool check =
+      after_count > before_count &&
+      ctx.mode == BlockExecutionMode::kBlockExecutionModeProposal;
+  const uint64_t limit =
+      check ? limit_of(ctx) : std::numeric_limits<uint64_t>::max();
+  if (after_count > limit) {
     return ctx.conflict(DbConflictCode::CapacityExceeded);
   }
 
   std::scoped_lock lock(mtx_);
   CHECK_LE(before_count, held_count_);
-
-  // Only growth is checked against the limit. A shrink (a release, or a
-  // rollback to a savepoint) gives capacity back and never fails, whatever
-  // its context carries: BlockTX::unlock carries no limit. No sum here
-  // overflows: every message count is bounded by what fits in memory.
   const uint64_t count = held_count_ - before_count + after_count;
-  if (ctx.reserve_outbox_messages && grows && count > limit) {
+  if (count > limit) {
     return ctx.conflict(DbConflictCode::CapacityExceeded);
   }
 
@@ -69,18 +82,13 @@ OutboxLock::stage_committed_changes(const LockContext &ctx,
 {
   CHECK(ctx.key.is_outbox());
 
-  // A block over the sender's limit is invalid. A proposer never builds one:
-  // it reserves its messages when it locks.
-  if (committed_message_count() > ctx.max_outbox_block_messages) {
+  // A block over the sender's limit is invalid.
+  if (committed_message_count() > limit_of(ctx)) {
     return HogDbError(HogDbCode::kInvalidExecutorBehavior);
   }
 
-  // Nothing goes into the ChangeSet: outboxes are never written to the DB and
-  // do not enter the DB hash.
-  //
-  // TODO(geoff): hash sorted_committed_message_ids() into this outbox's own
-  // hash. Each outbox is hashed on its own; how the block commits to its
-  // outboxes' hashes (ProposalHeader::outbound_hash) is decided separately.
+  // Outboxes are never written to the DB.
+  // TODO(geoff): hash sorted_committed_message_ids() into this outbox's hash.
   return {};
 }
 
