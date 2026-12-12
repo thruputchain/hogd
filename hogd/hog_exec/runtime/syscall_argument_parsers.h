@@ -64,7 +64,7 @@ public:
 
   ~WritableOutput()
   {
-    if (original_pointer_ == nullptr)
+    if (!has_value())
       return;
 
     if constexpr (std::is_same_v<T, bool>) {
