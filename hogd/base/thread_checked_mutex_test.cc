@@ -5,6 +5,7 @@
 #include "hogd/base/perthread.h"
 #include "hogd/base/thread_checked_mutex.h"
 #include "x23/async.h"
+#include "x23/blocking_lock.h"
 #include "x23/corosync.h"
 #include "x23/tests/death_test.h"
 

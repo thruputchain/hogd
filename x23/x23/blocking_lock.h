@@ -74,8 +74,8 @@ blocking_locks_held() noexcept
 // Promise base that checks blocking_locks_held() at every co_await.
 struct AwaitLockCheck {
   template<typename A>
-  A &&await_transform(
-      A &&a, std::source_location sloc = std::source_location::current()) noexcept
+  A &&await_transform(A &&a, std::source_location sloc =
+                                 std::source_location::current()) noexcept
   {
     if (detail::blocking_locks_held) [[unlikely]]
       detail::do_panic("co_await while this thread holds {} blocking lock(s)."
