@@ -142,13 +142,13 @@ ERC20ExperimentState::initialize_wallets(SHA256Hash const &wallet_contract_hash)
   }
 }
 
-x23::Async<LoadgenStatus<LoadgenSuccessResult>>
+LoadgenStatus<LoadgenSuccessResult>
 ERC20ExperimentState::generate_experiment()
 {
   using erc20_meta = ContractTraitMeta<itc_erc20::ERC20>;
 
   if (!check_config_valid()) {
-    co_return LoadgenError{LoadgenRPCError::kLoadgenRPCErrorInvalidConfig};
+    return LoadgenError{LoadgenRPCError::kLoadgenRPCErrorInvalidConfig};
   }
 
   auto erc20_contract = erc20_meta::load_rv32();
@@ -253,7 +253,7 @@ ERC20ExperimentState::generate_experiment()
                     stock_network_config());
   result.genesis_ceremony_txs = std::move(genesis_ceremony_txs);
   result.initialization_txs = std::move(initialization_txs);
-  co_return result;
+  return result;
 }
 
 x23::Async<LoadgenStatus<LoadgenExtension>>

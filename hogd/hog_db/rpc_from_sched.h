@@ -39,18 +39,18 @@ public:
     }
   }
 
-  static x23::Async<void> dbsched_null() { co_return; }
+  static void dbsched_null() {}
 
   // RPC methods
-  x23::Async<NativeTokenAgeResults>
+  NativeTokenAgeResults
   dbsched_get_native_token_ages(const ContractAddressBatch &addresses);
 
-  x23::Async<DbSchedResult>
+  DbSchedResult
   dbsched_write_native_token_ages(const NativeTokenAgeBatch &ages);
 
-  x23::Async<DbAddressAuthDataBatchResult>
+  DbAddressAuthDataBatchResult
   dbsched_get_address_auth_data(BlockID block_id,
-                                ContractAddressBatch accounts);
+                                const ContractAddressBatch &accounts);
 
   x23::Async<DbSchedResult> dbsched_create_snapshot(BlockID parent_id,
                                                     BlockID new_id,
@@ -58,24 +58,24 @@ public:
 
   x23::Async<DbBlockResult> dbsched_commit_snapshot(BlockID id,
                                                     ConsensusValue value);
-  x23::Async<DbSchedResult> dbsched_abandon_snapshot(BlockID id);
-  x23::Async<DbBlockResult> dbsched_close_snapshot(BlockID id);
+  DbSchedResult dbsched_abandon_snapshot(BlockID id);
+  DbBlockResult dbsched_close_snapshot(BlockID id);
 
   x23::Async<DbSchedResult>
   dbsched_load_genesis_configuration(GenesisConfiguration genesis_configuration,
                                      ConsensusValue value);
 
-  static x23::Async<DbShardResult> dbsched_shard_restore(BlockHeight height);
+  static DbShardResult dbsched_shard_restore(BlockHeight height);
 
-  x23::Async<DbTipResult> dbsched_get_tip()
+  DbTipResult dbsched_get_tip()
   {
     HogDbStatus<DbTip> ret = ctx_.get_db().read_dbtip();
     if (!ret) {
-      co_return DbTipResult(DbSchedResult::DbSchedResultError);
+      return DbTipResult(DbSchedResult::DbSchedResultError);
     }
     DbTipResult result(DbSchedResult::DbSchedResultOK);
     result.db_tip() = *ret;
-    co_return result;
+    return result;
   }
 
 private:
@@ -99,7 +99,7 @@ private:
   // coroutine, so the lock cannot span a suspension point.
   DbSchedResult write_native_token_ages_locked(const NativeTokenAgeBatch &ages);
 };
-static_assert(is_DbSched1<HogDbSchedRpc *, x23::Async>);
+static_assert(is_DbSched1<HogDbSchedRpc *, x23::MaybeAsync>);
 
 class HogDbSchedServer : public RpcServer<HogDbSchedRpc> {
 public:

@@ -69,7 +69,7 @@ to_db_result(HogDbStatus<T> ret)
 
 } // namespace
 
-x23::Async<NativeTokenAgeResults>
+NativeTokenAgeResults
 HogDbSchedRpc::dbsched_get_native_token_ages(
     const ContractAddressBatch &addresses)
 {
@@ -89,7 +89,7 @@ HogDbSchedRpc::dbsched_get_native_token_ages(
     ret.push_back(NativeTokenAgeResult(DbSchedResult::DbSchedResultOK));
     ret.back().native_token_age() = status.value();
   }
-  co_return ret;
+  return ret;
 }
 
 DbSchedResult
@@ -107,15 +107,15 @@ HogDbSchedRpc::write_native_token_ages_locked(const NativeTokenAgeBatch &ages)
   return DbSchedResult::DbSchedResultOK;
 }
 
-x23::Async<DbSchedResult>
+DbSchedResult
 HogDbSchedRpc::dbsched_write_native_token_ages(const NativeTokenAgeBatch &ages)
 {
-  co_return write_native_token_ages_locked(ages);
+  return write_native_token_ages_locked(ages);
 }
 
-x23::Async<DbAddressAuthDataBatchResult>
-HogDbSchedRpc::dbsched_get_address_auth_data(BlockID block_id,
-                                             ContractAddressBatch accounts)
+DbAddressAuthDataBatchResult
+HogDbSchedRpc::dbsched_get_address_auth_data(
+    BlockID block_id, const ContractAddressBatch &accounts)
 {
   HogDbDAO &db = ctx_.get_db();
 
@@ -124,7 +124,7 @@ HogDbSchedRpc::dbsched_get_address_auth_data(BlockID block_id,
   // other.
   HogDbStatus<DbTip> tip = db.read_dbtip();
   if (!tip || tip->id != block_id) {
-    co_return DbAddressAuthDataBatchResult(DbSchedResult::DbSchedResultError);
+    return DbAddressAuthDataBatchResult(DbSchedResult::DbSchedResultError);
   }
   const BlockHeight committed_height = tip->value.proposal_header.block_height;
 
@@ -134,7 +134,7 @@ HogDbSchedRpc::dbsched_get_address_auth_data(BlockID block_id,
   for (const ContractAddress &account : accounts) {
     HogDbStatus<AddressAuthData> status = db.read_address_auth_data(account);
     if (!status) {
-      co_return DbAddressAuthDataBatchResult(DbSchedResult::DbSchedResultError);
+      return DbAddressAuthDataBatchResult(DbSchedResult::DbSchedResultError);
     }
     // The dbtip id guard above has the same commit-window race as the AuthDB
     // height check: BlockTX::commit() applies the block to the live DAO before
@@ -143,11 +143,11 @@ HogDbSchedRpc::dbsched_get_address_auth_data(BlockID block_id,
     // Reject if the row is newer than the committed tip we validated against
     // (issue #1725).
     if (status.value().last_written_height > committed_height) {
-      co_return DbAddressAuthDataBatchResult(DbSchedResult::DbSchedResultError);
+      return DbAddressAuthDataBatchResult(DbSchedResult::DbSchedResultError);
     }
     ret.address_auth_data_batch().push_back(status.value());
   }
-  co_return ret;
+  return ret;
 }
 
 HogDbStatus<void>
@@ -293,7 +293,7 @@ HogDbSchedRpc::dbsched_commit_snapshot(BlockID id, ConsensusValue value)
   co_return result;
 }
 
-x23::Async<DbSchedResult>
+DbSchedResult
 HogDbSchedRpc::dbsched_abandon_snapshot(BlockID id)
 {
   if constexpr (is_debug_build()) {
@@ -301,7 +301,7 @@ HogDbSchedRpc::dbsched_abandon_snapshot(BlockID id)
   }
   auto *ret = ctx_.get_block_tx(id, false);
   if (!ret) {
-    co_return DbSchedResult::DbSchedResultError;
+    return DbSchedResult::DbSchedResultError;
   }
 
   if (ret->initiate_shutdown()) {
@@ -309,10 +309,10 @@ HogDbSchedRpc::dbsched_abandon_snapshot(BlockID id)
     ctx_.remove_shutdown_block_tx(id);
   }
 
-  co_return DbSchedResult::DbSchedResultOK;
+  return DbSchedResult::DbSchedResultOK;
 }
 
-x23::Async<DbBlockResult>
+DbBlockResult
 HogDbSchedRpc::dbsched_close_snapshot(BlockID id) // NOLINT
 {
   if constexpr (is_debug_build()) {
@@ -325,13 +325,13 @@ HogDbSchedRpc::dbsched_close_snapshot(BlockID id) // NOLINT
   // TODO(abelay): we could potential free memory here too.
   PerThreadARC<BlockTX> *btx = ctx_.get_block_tx(id, false);
   if (btx == nullptr) [[unlikely]] {
-    co_return DbBlockResult(DbSchedResult::DbSchedResultError);
+    return DbBlockResult(DbSchedResult::DbSchedResultError);
   }
 
   auto db_hash_result =
       btx->get().close(/*base_hash=*/ctx_.get_tip().storage_long_hash);
   if (!db_hash_result) [[unlikely]] {
-    co_return DbBlockResult(DbSchedResult::DbSchedResultError);
+    return DbBlockResult(DbSchedResult::DbSchedResultError);
   }
   DbBlockResult ret(DbSchedResult::DbSchedResultOK);
   ctx_.cache_db_hash(id, *db_hash_result);
@@ -341,7 +341,7 @@ HogDbSchedRpc::dbsched_close_snapshot(BlockID id) // NOLINT
       make_config_hash_preimage(ctx_.get_cost_model(),
                                 ctx_.get_tip().network_config,
                                 ctx_.get_tip().default_wallet);
-  co_return ret;
+  return ret;
 }
 
 namespace {
@@ -550,10 +550,10 @@ HogDbSchedRpc::dbsched_load_genesis_configuration(
   co_return result;
 }
 
-x23::Async<DbShardResult>
+DbShardResult
 HogDbSchedRpc::dbsched_shard_restore(BlockHeight height)
 {
-  co_return DbShardResult::ShardOK;
+  return DbShardResult::ShardOK;
 }
 
 } // namespace hogd

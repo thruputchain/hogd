@@ -286,7 +286,7 @@ TEST(Scheduler, LocalSchedulingDropsTxWhenAllNativeTokenAgeGroupsAreEmpty)
 
   const TransactionHash tx_hash = sha256(txs[0].tx);
   MempoolGatewayRpc gateway(&server.mempool_coord_rpc());
-  auto lookup = gateway.schedgateway_lookup_tx({tx_hash})();
+  auto lookup = gateway.schedgateway_lookup_tx({tx_hash});
   ASSERT_EQ(lookup.size(), 1UL);
   EXPECT_TRUE(lookup[0]);
 
@@ -302,7 +302,7 @@ TEST(Scheduler, LocalSchedulingDropsTxWhenAllNativeTokenAgeGroupsAreEmpty)
   EXPECT_EQ(scheduler->tx_cache_size(), 0UL);
   EXPECT_FALSE(scheduler->find_tx(tx_hash));
 
-  lookup = gateway.schedgateway_lookup_tx({tx_hash})();
+  lookup = gateway.schedgateway_lookup_tx({tx_hash});
   ASSERT_EQ(lookup.size(), 1UL);
   EXPECT_FALSE(lookup[0]);
 
