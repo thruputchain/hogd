@@ -8,7 +8,6 @@
 
 #include <algorithm>
 #include <array>
-#include <cstdint>
 #include <initializer_list>
 #include <memory>
 #include <span>
@@ -139,8 +138,7 @@ TEST_F(NativeSynchronousMethodTest, ReturnsTheBodysResult)
   auto const &buf = output.return_buffer();
   auto decoded = sync_meta::decode_return<u8"echo">(
       std::as_bytes(std::span(buf.data(), buf.size())), false);
-  ASSERT_TRUE(decoded.has_value());
-  EXPECT_EQ(*decoded, 41);
+  EXPECT_EQ(decoded, 41);
 }
 
 // A frame whose whole limit goes to the decode charge runs out of gas there,
