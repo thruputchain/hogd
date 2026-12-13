@@ -669,8 +669,6 @@ Scheduler::clear_transaction_outcome_if_not_already_committed(
   const TransactionOutcomeKey key(tx_hash);
   auto &shard =
       transaction_outcome_shards_[transaction_outcome_shard_index(key)];
-  // Only failed outcomes need clearing before resubmission, and the common
-  // success-only path skips the shard lock.
   if (shard.failed_outcomes.load(std::memory_order_acquire) == 0) {
     return;
   }
