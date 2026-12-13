@@ -1195,12 +1195,9 @@ MempoolCoordinatorRpc::add_initialize_block_nodes(
           }
         }
 
-        if (create_snapshot_result != DbSchedResult::DbSchedResultOK ||
-            open_event.get() != RPCError::kRPCNone ||
-            !open_proposal_block_success) {
-          return false;
-        }
-        return true;
+        return create_snapshot_result == DbSchedResult::DbSchedResultOK &&
+               open_event.get() == RPCError::kRPCNone &&
+               open_proposal_block_success;
       });
   return nodes;
 }
