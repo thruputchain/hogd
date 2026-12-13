@@ -497,3 +497,64 @@ TEST(Dag, DotIncludesRuntimeStatsAfterRun)
   EXPECT_NE(dot.find("dag_start -> n0"), std::string::npos);
   EXPECT_NE(dot.find("n1 -> dag_end"), std::string::npos);
 }
+
+TEST(Dag, SyncNodesRunInlineAndStoreResults)
+{
+  Dag dag("sync", pool);
+
+  auto a = dag.sync<int>("a", [] { return 3; });
+  auto b = dag.sync<int>("b", dag.after(a), [&] { return a.get() * 2; });
+  std::atomic_int seen{0};
+  auto c = dag.sync<void>("c", dag.after(b), [&] {
+    seen.store(b.get() + 1, std::memory_order_release);
+  });
+  auto d = dag.cpu<int>("d", dag.after(c), [&] {
+    return seen.load(std::memory_order_acquire) * 10;
+  });
+
+  dag.run()();
+
+  EXPECT_TRUE(dag.ok());
+  EXPECT_EQ(a.get(), 3);
+  EXPECT_EQ(b.get(), 6);
+  EXPECT_TRUE(c.ready());
+  EXPECT_EQ(d.get(), 70);
+}
+
+TEST(Dag, SyncNodeExceptionFailsGraphAndSuppressesDownstreamNodes)
+{
+  Dag dag("sync-exception", pool);
+  std::atomic_bool downstream_ran{false};
+
+  auto bad = dag.sync<int>("bad", []() -> int {
+    throw std::runtime_error("sync boom");
+  });
+  dag.sync<void>("downstream", dag.after(bad), [&] {
+    downstream_ran.store(true, std::memory_order_release);
+  });
+
+  dag.run()();
+
+  EXPECT_FALSE(dag.ok());
+  EXPECT_EQ(dag.failure().kind, DagFailureKind::Exception);
+  EXPECT_EQ(dag.failure().node, "bad");
+  EXPECT_FALSE(downstream_ran.load(std::memory_order_acquire));
+}
+
+TEST(Dag, SyncCleanupRunsOnLaterFailure)
+{
+  Dag dag("sync-cleanup", pool);
+  std::atomic_bool cleaned{false};
+
+  DagCleanup cleanup = dag.cleanup("cleanup a", [&] {
+    cleaned.store(true, std::memory_order_release);
+  });
+  auto acquire = dag.sync<void>("acquire", [&] { cleanup.arm(); });
+  dag.sync<void>("fail", dag.after(acquire),
+                 [&] { dag.fail(DagFailureKind::Cancelled, "fail"); });
+
+  dag.run()();
+
+  EXPECT_FALSE(dag.ok());
+  EXPECT_TRUE(cleaned.load(std::memory_order_acquire));
+}
