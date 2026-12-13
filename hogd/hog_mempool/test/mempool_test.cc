@@ -1183,7 +1183,7 @@ TEST(Mempool, SubmitUnvettedDuplicateRejectedByHogDb)
     ASSERT_EQ(res_commit, SchedulerCommitOutcome::SchedulerCommitOK);
     const SchedulerTransactionOutcome outcome =
         server.mempool_coord_rpc().schedcoord_lookup_transaction_outcomes(
-            {sha256(txs[0].tx)})()[0];
+            {sha256(txs[0].tx)})[0];
     EXPECT_EQ(outcome.status,
               i == 0 ? SchedulerTransactionStatus::SchedulerTransactionSucceeded
                      : SchedulerTransactionStatus::SchedulerTransactionRetry);
@@ -1350,7 +1350,7 @@ TEST(Mempool, SubmitUnvettedCapacityAdmitsNominatedDuplicate)
   ASSERT_EQ(res_commit, SchedulerCommitOutcome::SchedulerCommitOK);
   const SchedulerTransactionOutcome outcome =
       server.mempool_coord_rpc().schedcoord_lookup_transaction_outcomes(
-          {sha256(txs[0].tx)})()[0];
+          {sha256(txs[0].tx)})[0];
   EXPECT_EQ(outcome.status,
             SchedulerTransactionStatus::SchedulerTransactionSucceeded);
   EXPECT_EQ(outcome.height, db_tip.value.proposal_header.block_height + 1);
@@ -1835,7 +1835,7 @@ TEST(Mempool, CommitOfExcludedAccountTxSucceeds)
                                      /*nominated=*/0));
   const SchedulerTransactionOutcome outcome =
       server.mempool_coord_rpc().schedcoord_lookup_transaction_outcomes(
-          {sha256(txs[0].tx)})()[0];
+          {sha256(txs[0].tx)})[0];
   EXPECT_EQ(outcome.status,
             SchedulerTransactionStatus::SchedulerTransactionSucceeded);
   EXPECT_EQ(outcome.height, db_tip.value.proposal_header.block_height + 1);
@@ -1896,7 +1896,7 @@ TEST(Mempool, ValidatedCommitOfExcludedAccountTxSucceeds)
   EXPECT_TRUE(cache_matches_runqueue(*scheduler, /*nominated=*/0));
   const SchedulerTransactionOutcome outcome =
       server.mempool_coord_rpc().schedcoord_lookup_transaction_outcomes(
-          {sha256(txs[0].tx)})()[0];
+          {sha256(txs[0].tx)})[0];
   EXPECT_EQ(outcome.status,
             SchedulerTransactionStatus::SchedulerTransactionSucceeded);
   EXPECT_EQ(outcome.height, db_tip.value.proposal_header.block_height + 1);
@@ -3379,7 +3379,7 @@ TEST(Mempool, ValidateCommit)
   EXPECT_FALSE(scheduler->find_tx(sha256(txs[0].tx)));
   const SchedulerTransactionOutcome outcome =
       server.mempool_coord_rpc().schedcoord_lookup_transaction_outcomes(
-          {sha256(txs[0].tx)})()[0];
+          {sha256(txs[0].tx)})[0];
   EXPECT_EQ(outcome.status,
             SchedulerTransactionStatus::SchedulerTransactionSucceeded);
   EXPECT_EQ(outcome.height, proposal.header.block_height);
@@ -4612,7 +4612,7 @@ TEST(Mempool, AuthenticationFailureIsNotRecorded)
       SchedGatewaySubmitOutcome::SchedGatewaySubmitAuthenticationRejected);
   EXPECT_EQ(server.mempool_coord_rpc()
                 .scheduler()
-                ->lookup_transaction_outcome(tx_hash)()
+                ->lookup_transaction_outcome(tx_hash)
                 .status,
             SchedulerTransactionStatus::SchedulerTransactionNotFound);
 }

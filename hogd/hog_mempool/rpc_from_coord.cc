@@ -1274,7 +1274,7 @@ MempoolCoordinatorRpc::add_schedule_nodes(x23::Dag &dag, PendingBlock &cache,
               MempoolMetrics::instance().scheduler_global_lock_wait_seconds,
               MempoolMetrics::instance().scheduler_global_lock_hold_seconds);
           co_await scheduler_guard(scheduler_->global_lock_);
-          co_await scheduler_->abandon_pending_nomination(cache.block_id);
+          scheduler_->abandon_pending_nomination(cache.block_id);
         }
         cache.block_id = 0;
         co_return;
@@ -1308,10 +1308,9 @@ MempoolCoordinatorRpc::add_schedule_nodes(x23::Dag &dag, PendingBlock &cache,
                 MempoolMetrics::instance().scheduler_global_lock_wait_seconds,
                 MempoolMetrics::instance().scheduler_global_lock_hold_seconds);
             co_await scheduler_guard(scheduler_->global_lock_);
-            co_await scheduler_->schedule(kMaxBlockSize /
-                                              kNumSchedulerIterations,
-                                          cache.tx_hashes,
-                                          cache.signed_tx_hashes, cache.txs);
+            scheduler_->schedule(kMaxBlockSize / kNumSchedulerIterations,
+                                 cache.tx_hashes, cache.signed_tx_hashes,
+                                 cache.txs);
           }
           const size_t start = state->num_scheduled;
           const size_t end = cache.tx_hashes.size();
@@ -2022,7 +2021,7 @@ MempoolCoordinatorRpc::schedulercoord_commit_genesis_ceremony(
             MempoolMetrics::instance().scheduler_global_lock_wait_seconds,
             MempoolMetrics::instance().scheduler_global_lock_hold_seconds);
         co_await scheduler_guard(scheduler_->global_lock_);
-        co_await scheduler_->abandon_pending_nomination(block_id);
+        scheduler_->abandon_pending_nomination(block_id);
       }
       nominated_block_cache_.block_id = 0;
       co_return;
@@ -3369,7 +3368,7 @@ MempoolCoordinatorRpc::schedulercoord_commit_block_impl(
               MempoolMetrics::instance().scheduler_global_lock_wait_seconds,
               MempoolMetrics::instance().scheduler_global_lock_hold_seconds);
           co_await cg(scheduler_->global_lock_);
-          co_await scheduler_->commit_pending_nomination(block_id);
+          scheduler_->commit_pending_nomination(block_id);
         }
         else {
           if (nominated_block_cache_.block_id) {
@@ -3377,7 +3376,7 @@ MempoolCoordinatorRpc::schedulercoord_commit_block_impl(
                 MempoolMetrics::instance().scheduler_global_lock_wait_seconds,
                 MempoolMetrics::instance().scheduler_global_lock_hold_seconds);
             co_await cg(scheduler_->global_lock_);
-            co_await scheduler_->abandon_pending_nomination(
+            scheduler_->abandon_pending_nomination(
                 nominated_block_cache_.block_id);
           }
           // [apply_committed_block_native_token_ages] acquires

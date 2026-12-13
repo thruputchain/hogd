@@ -375,10 +375,8 @@ public:
     co_return ret;
   }
 
-  // Takes [tx_hashes] by value: the loop below suspends on each lookup, and
-  // the RPC dispatcher frees its decoded arguments at the first suspension.
-  x23::Async<SchedulerTransactionOutcomeBatch>
-  schedcoord_lookup_transaction_outcomes(TransactionHashBatch tx_hashes)
+  SchedulerTransactionOutcomeBatch
+  schedcoord_lookup_transaction_outcomes(const TransactionHashBatch &tx_hashes)
   {
     SchedulerTransactionOutcomeBatch ret;
     ret.reserve(tx_hashes.size());
@@ -393,12 +391,12 @@ public:
               .error_code = 0,
               .height = 0,
           });
-      co_return ret;
+      return ret;
     }
     for (const TransactionHash &tx_hash : tx_hashes) {
-      ret.push_back(co_await scheduler_->lookup_transaction_outcome(tx_hash));
+      ret.push_back(scheduler_->lookup_transaction_outcome(tx_hash));
     }
-    co_return ret;
+    return ret;
   }
 
   // Hashes a txset this node built itself. Fatal if [hashes] repeats a
@@ -903,6 +901,6 @@ private:
   // Start of the last successful commit; empty until the first one.
   std::optional<std::chrono::steady_clock::time_point> last_commit_started_;
 };
-static_assert(is_SchedulerCoord1<MempoolCoordinatorRpc *, x23::Async>);
+static_assert(is_SchedulerCoord1<MempoolCoordinatorRpc *, x23::MaybeAsync>);
 
 } // namespace hogd
