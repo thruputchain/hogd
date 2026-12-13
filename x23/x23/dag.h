@@ -202,10 +202,8 @@ public:
                        make_cpu_runner<T>(std::forward<Fn>(fn)));
   }
 
-  // Add a root node whose callable never waits. It runs inline on whichever
-  // thread starts the node and returns T or, for T=void, nothing. Unlike
-  // cpu(...), it does not switch to the pool first; unlike async(...), it
-  // costs no coroutine frame. Use it for short bookkeeping between nodes.
+  // Add a root node whose callable never waits. It runs inline on the thread
+  // that starts the node, without cpu(...)'s switch to the pool.
   template<typename T, typename Fn>
   DagNode<T> sync(std::string_view name, Fn &&fn)
   {
@@ -497,8 +495,8 @@ private:
     }
   }
 
-  // Wrap a synchronous callable as an Async<void> runner that first switches to
-  // the thread pool and then stores the result.
+  // Wrap a plain callable as a runner whose coroutine first switches to the
+  // thread pool, then runs the callable and stores its result.
   template<typename T, typename Fn>
   std::function<MaybeAsync<void>(size_t)> make_cpu_runner(Fn &&fn)
   {
@@ -790,9 +788,9 @@ private:
   {
     bool failed = false;
     try {
-      auto pending = nodes_[id]->run(id);
-      if (!pending.has_value()) {
-        await_node(id, std::move(pending));
+      MaybeAsync<void> result = nodes_[id]->run(id);
+      if (!result.has_value()) {
+        await_node(id, std::move(result));
         return;
       }
     } catch (...) {

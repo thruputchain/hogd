@@ -3123,7 +3123,6 @@ MempoolCoordinatorRpc::schedulercoord_commit_block_impl(
           invalid_consensus_value = true;
           commit_outcome =
               SchedulerCommitOutcome::SchedulerCommitInvalidConsensusValue;
-          return;
         }
       });
 
