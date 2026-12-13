@@ -23,7 +23,6 @@
 #include "ffi_enums.hh"
 #include "hogd/base/compiler.h"
 #include "hogd/base/log.h"
-#include "hogd/base/maybe_async.h"
 #include "hogd/base/types.h"
 #include "hogd/base/xdr_util.h"
 #include "hogd/crypto/crypto.h"
@@ -388,8 +387,7 @@ move_balance(NativeSyscallContext &ctx, ContractAddress const &owner,
   // zero is accepted -- the reference's only rejection is `total < 0`.
   //
   // The continuation copies the addresses; ctx outlives the returned awaitable.
-  return MaybeAsyncOps::map(
-      ctx.native_token_balance(owner),
+  return ctx.native_token_balance(owner).transform(
       [&ctx, owner, receiver, amount,
        entry_point](SystemStatus<SyscallStatus<int128_t>> owner_avail)
           -> InvokeStatus<ResultT> {

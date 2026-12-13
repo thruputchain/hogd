@@ -26,7 +26,6 @@
 #include "ffi_enums.hh"
 #include "hogd/base/compiler.h"
 #include "hogd/base/log.h"
-#include "hogd/base/maybe_async.h"
 #include "hogd/base/network_config_params.h"
 #include "hogd/base/types.h"
 #include "hogd/base/xdr_util.h"
@@ -2356,25 +2355,25 @@ SystemCallHandler::get_native_token_balance(
     // Prices the fetch ensure_loaded() is about to do; see get_bytestring().
     const GasAmount load_gas =
         unmodified_item->is_loaded() ? 0 : note_item_load(item_key);
-    return MaybeAsyncOps::map(
-        ensure_loaded(*unmodified_item, snapshot_cache_, item_key),
-        [unmodified_item, load_gas](SystemStatus<void> loaded) -> Result {
-          if (!loaded.has_value()) {
-            return loaded.error();
-          }
-          auto const &base_item = unmodified_item->base_item();
-          assert(base_item.type() == ItemViewType::kNativeTokenBalance);
-          // Native balances are nonnegative by construction: the commit
-          // path's bounds locks (NNIntSetAddArgs::try_acquire_bounds_lock)
-          // refuse any reservation that would drive a nonnegative base below
-          // zero. A negative committed row can therefore only come from
-          // on-disk corruption, so fail-stop rather than let
-          // get_balance_of/get_balance convert it to uint128_t and hand a
-          // contract UINT128_MAX. CHECK, not assert: the conversion is
-          // unguarded exactly where it matters, in NDEBUG builds.
-          CHECK(base_item.native_token_balance() >= 0);
-          return Read{base_item.native_token_balance(), load_gas};
-        });
+    return ensure_loaded(*unmodified_item, snapshot_cache_, item_key)
+        .transform(
+            [unmodified_item, load_gas](SystemStatus<void> loaded) -> Result {
+              if (!loaded.has_value()) {
+                return loaded.error();
+              }
+              auto const &base_item = unmodified_item->base_item();
+              assert(base_item.type() == ItemViewType::kNativeTokenBalance);
+              // Native balances are nonnegative by construction: the commit
+              // path's bounds locks (NNIntSetAddArgs::try_acquire_bounds_lock)
+              // refuse any reservation that would drive a nonnegative base
+              // below zero. A negative committed row can therefore only come
+              // from on-disk corruption, so fail-stop rather than let
+              // get_balance_of/get_balance convert it to uint128_t and hand a
+              // contract UINT128_MAX. CHECK, not assert: the conversion is
+              // unguarded exactly where it matters, in NDEBUG builds.
+              CHECK(base_item.native_token_balance() >= 0);
+              return Read{base_item.native_token_balance(), load_gas};
+            });
   }
 
   auto const *balance_item = item_view->get<NativeTokenBalanceItem>();
@@ -2391,8 +2390,7 @@ SystemCallHandler::get_native_token_balance(
 
   // Same database read as the branch above, so it is billed the same way.
   const GasAmount load_gas = note_item_load(item_key);
-  return MaybeAsyncOps::map(
-      snapshot_cache_.try_get_snapshot_item(item_key),
+  return snapshot_cache_.try_get_snapshot_item(item_key).transform(
       [balance_item, load_gas](
           SystemStatus<const SnapshotStorageItem *> snapshot_value) -> Result {
         if (!snapshot_value.has_value()) {
