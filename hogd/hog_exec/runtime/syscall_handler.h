@@ -392,8 +392,9 @@ public:
   deploy_contract(SHA256Hash const &nonce, SHA256Hash const &contract_hash);
 
   // GetContractHash: the hash of the code an invoke() of addr (the active
-  // frame's address if null) would run, else StorageKeyNotExist.
-  [[nodiscard]] x23::Async<SystemStatus<SyscallStatus<SHA256Hash>>>
+  // frame's address if null) would run, else StorageKeyNotExist. Answers
+  // without a coroutine frame unless the deployment cache misses.
+  [[nodiscard]] x23::MaybeAsync<SystemStatus<SyscallStatus<SHA256Hash>>>
   get_contract_hash(ContractAddress const *addr);
 
   bool is_read_only() const
@@ -411,7 +412,9 @@ public:
 
   // === Bytestring syscalls ===
   // The returned span is only valid until another storage item is accessed.
-  [[nodiscard]] x23::Async<SystemStatus<StorageRead<std::span<const uint8_t>>>>
+  // Answers without a coroutine frame unless the snapshot cache misses.
+  [[nodiscard]] x23::MaybeAsync<
+      SystemStatus<StorageRead<std::span<const uint8_t>>>>
   get_bytestring(StorageKeyContractData const &storage_key);
   [[nodiscard]] SyscallStatus<void>
   set_bytestring(StorageKeyContractData const &storage_key,
@@ -421,8 +424,9 @@ public:
   // get_nnint returns the base value and the add value.
   // Returns the base value from the snapshot if load_from_snapshot is true.
   // Otherwise, returns a tx-local written set value, if one exists,
-  // or nullopt if not.
-  x23::Async<
+  // or nullopt if not. Answers without a coroutine frame unless the snapshot
+  // cache misses.
+  x23::MaybeAsync<
       SystemStatus<StorageRead<std::pair<std::optional<int128_t>, int128_t>>>>
   get_nnint(StorageKeyContractData const &storage_key, bool load_from_snapshot);
 
@@ -495,7 +499,7 @@ public:
   //
   // returns nullptr if the contract does not exist. The load must have been
   // recorded with note_code_load() first.
-  [[nodiscard]] x23::Async<SystemStatus<const Contract *>>
+  [[nodiscard]] x23::MaybeAsync<SystemStatus<const Contract *>>
   resolve_contract(SHA256Hash const &hash) const;
 
   // Record that this transaction is loading the code whose hash is [hash], as
@@ -507,8 +511,8 @@ public:
   // already-committed contract. Never builds a second one. The result is
   // borrowed -- both owners are node-stable and outlive this transaction's
   // runtimes. Returns nullptr (wrapped) if `hash` names no contract.
-  [[nodiscard]] x23::Async<SystemStatus<const PreparedContract *>>
-  resolve_prepared_contract(SHA256Hash hash);
+  [[nodiscard]] x23::MaybeAsync<SystemStatus<const PreparedContract *>>
+  resolve_prepared_contract(SHA256Hash const &hash);
 
   // The parameters this transaction's chain puts in force.
   NetworkConfigParams const &config_params() const;
@@ -606,6 +610,16 @@ private:
   // block's snapshot cache is not rolled back and serves it, so that is not a
   // second database read and must not be charged as one.
   [[nodiscard]] GasAmount note_item_load(FrameItemKey const &key);
+
+  // get_contract_hash() after a deployment-cache miss, and the shared tail of
+  // both its paths.
+  x23::Async<SystemStatus<SyscallStatus<SHA256Hash>>>
+  finish_contract_hash_lookup(
+      ContractAddress lookup_addr,
+      x23::MaybeAsync<SystemStatus<const DeployedContractHash *>> lookup);
+  SystemStatus<SyscallStatus<SHA256Hash>> contract_hash_from_lookup(
+      ContractAddress const &lookup_addr,
+      SystemStatus<const DeployedContractHash *> const &deployed_expect);
 
   // The load gas of getting a queue for [key] whose frame holds [item_view]:
   // an in-frame queue fetches nothing, an unmodified key fetches its committed

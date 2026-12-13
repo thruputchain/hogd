@@ -4,6 +4,7 @@
 #include <optional>
 #include <utility>
 
+#include "hogd/base/maybe_async.h"
 #include "hogd/base/types.h"
 #include "hogd/base/xdr_util.h"
 #include "hogd/hog_exec/common/status.h"
@@ -17,20 +18,20 @@
 
 namespace hogd {
 
-MaybeAsyncSyscallInnerResult
-syscall_NonnegativeIntGet_inner(SystemCallHandler &syscall_handler,
-                                const StorageKeyContractData &input_key,
-                                bool input_force_load_from_snapshot,
-                                int128_t &output_current_set,
-                                bool &output_current_set_opt,
-                                int128_t &output_current_add)
+namespace {
+
+SyscallInnerResult
+nonnegative_int_get_result(
+    SystemCallHandler &syscall_handler, bool input_force_load_from_snapshot,
+    int128_t &output_current_set, bool &output_current_set_opt,
+    int128_t &output_current_add,
+    SystemStatus<
+        StorageRead<std::pair<std::optional<int128_t>, int128_t>>> const
+        &status)
 {
-  auto status =
-      co_await syscall_handler.get_nnint(input_key,
-                                         input_force_load_from_snapshot);
   if (!status) {
-    co_return SyscallInnerResult{status.error().to_host_fn_error(),
-                                 WrappedGasAmount{0}};
+    return SyscallInnerResult{status.error().to_host_fn_error(),
+                              WrappedGasAmount{0}};
   }
   // Both syscall-visible exits pay the access: the frame walk and item lookup
   // happen before the read can tell whether the key exists or holds the right
@@ -39,9 +40,8 @@ syscall_NonnegativeIntGet_inner(SystemCallHandler &syscall_handler,
   // charge and a caller could otherwise probe cold storage for the base cost.
   auto const &[result, load_gas] = *status;
   if (!result.has_value()) {
-    co_return SyscallInnerResult{result.error().code(),
-                                 WrappedGasAmount{kStorageAccessCost +
-                                                  load_gas}};
+    return SyscallInnerResult{result.error().code(),
+                              WrappedGasAmount{kStorageAccessCost + load_gas}};
   }
   if (result->first.has_value()) {
     output_current_set = *(result->first);
@@ -64,8 +64,36 @@ syscall_NonnegativeIntGet_inner(SystemCallHandler &syscall_handler,
     }
     trace_data->outputs->current_add = to_xdr(output_current_add);
   }
-  co_return SyscallInnerResult{SyscallErrorCode::kSyscallErrorCodeNone,
-                               WrappedGasAmount{kStorageAccessCost + load_gas}};
+  return SyscallInnerResult{SyscallErrorCode::kSyscallErrorCodeNone,
+                            WrappedGasAmount{kStorageAccessCost + load_gas}};
+}
+
+} // namespace
+
+// get_nnint() answers without a coroutine frame when the item is in the frame
+// stack or the snapshot cache; only a cache miss hands off to one. The outputs
+// live in the wrapper's argument tuple, which outlives the returned awaitable.
+MaybeAsyncSyscallInnerResult
+syscall_NonnegativeIntGet_inner(SystemCallHandler &syscall_handler,
+                                const StorageKeyContractData &input_key,
+                                bool input_force_load_from_snapshot,
+                                int128_t &output_current_set,
+                                bool &output_current_set_opt,
+                                int128_t &output_current_add)
+{
+  return map_maybe_async(
+      syscall_handler.get_nnint(input_key, input_force_load_from_snapshot),
+      [&syscall_handler, input_force_load_from_snapshot, &output_current_set,
+       &output_current_set_opt, &output_current_add](
+          SystemStatus<
+              StorageRead<std::pair<std::optional<int128_t>, int128_t>>>
+              status) {
+        return nonnegative_int_get_result(syscall_handler,
+                                          input_force_load_from_snapshot,
+                                          output_current_set,
+                                          output_current_set_opt,
+                                          output_current_add, status);
+      });
 }
 
 SyscallInnerResult

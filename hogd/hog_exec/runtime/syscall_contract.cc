@@ -1,5 +1,6 @@
 #include "hogd/hog_exec/runtime/syscall_inner.h"
 
+#include "hogd/base/maybe_async.h"
 #include "hogd/hog_exec/common/status.h"
 #include "hogd/hog_exec/runtime/syscall_handler.h"
 #include "hogd/hog_exec/runtime/syscall_types.h"
@@ -66,21 +67,20 @@ syscall_DeployContract_inner(SystemCallHandler &syscall_handler,
                                WrappedGasAmount{0}};
 }
 
-MaybeAsyncSyscallInnerResult
-syscall_GetContractHash_inner(SystemCallHandler &syscall_handler,
-                              const ContractAddress *optional_input_address,
-                              SHA256Hash &output_contract_hash)
+namespace {
+
+SyscallInnerResult
+contract_hash_result(SystemCallHandler &syscall_handler,
+                     SHA256Hash &output_contract_hash,
+                     SystemStatus<SyscallStatus<SHA256Hash>> const &status)
 {
-  auto status =
-      co_await syscall_handler.get_contract_hash(optional_input_address);
   if (!status) {
-    co_return SyscallInnerResult{status.error().to_host_fn_error(),
-                                 WrappedGasAmount{0}};
+    return SyscallInnerResult{status.error().to_host_fn_error(),
+                              WrappedGasAmount{0}};
   }
-  auto &hash_status = *status;
+  auto const &hash_status = *status;
   if (!hash_status) {
-    co_return SyscallInnerResult{hash_status.error().code(),
-                                 WrappedGasAmount{0}};
+    return SyscallInnerResult{hash_status.error().code(), WrappedGasAmount{0}};
   }
   output_contract_hash = *hash_status;
 
@@ -90,8 +90,28 @@ syscall_GetContractHash_inner(SystemCallHandler &syscall_handler,
     trace_data->outputs.emplace(
         SyscallGetContractHashOutputs{.contract_hash = output_contract_hash});
   }
-  co_return SyscallInnerResult{SyscallErrorCode::kSyscallErrorCodeNone,
-                               WrappedGasAmount{0}};
+  return SyscallInnerResult{SyscallErrorCode::kSyscallErrorCodeNone,
+                            WrappedGasAmount{0}};
+}
+
+} // namespace
+
+// get_contract_hash() answers without a coroutine frame unless the deployment
+// cache misses. The output lives in the wrapper's argument tuple, which
+// outlives the returned awaitable.
+MaybeAsyncSyscallInnerResult
+syscall_GetContractHash_inner(SystemCallHandler &syscall_handler,
+                              const ContractAddress *optional_input_address,
+                              SHA256Hash &output_contract_hash)
+{
+  return map_maybe_async(syscall_handler.get_contract_hash(
+                             optional_input_address),
+                         [&syscall_handler, &output_contract_hash](
+                             SystemStatus<SyscallStatus<SHA256Hash>> status) {
+                           return contract_hash_result(syscall_handler,
+                                                       output_contract_hash,
+                                                       status);
+                         });
 }
 
 } // namespace hogd
