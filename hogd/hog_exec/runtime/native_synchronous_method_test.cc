@@ -142,7 +142,9 @@ TEST_F(NativeSynchronousMethodTest, ReturnsTheBodysResult)
 }
 
 // A frame whose whole limit goes to the decode charge runs out of gas there,
-// before the calldata is decoded or the body runs, and consumes its limit.
+// before the calldata is decoded or the body runs, and consumes its limit. An
+// out-of-gas frame faults, and the root reports a faulted frame as
+// Deterministic; the spent limit is what marks it as out of gas.
 TEST_F(NativeSynchronousMethodTest, RunsOutOfGasAtTheDecodeCharge)
 {
   auto const calldata = echo_calldata(41);
@@ -150,7 +152,8 @@ TEST_F(NativeSynchronousMethodTest, RunsOutOfGasAtTheDecodeCharge)
       NativeContractBuilder::decode_gas(calldata.size());
   auto [res, output] = run_echo(calldata, gas_limit);
   ASSERT_FALSE(res.is_root_success());
-  EXPECT_EQ(res.result_.error().code(), InvokeErrorCode::OutOfGas);
+  EXPECT_EQ(res.result_.error().code(), InvokeErrorCode::Deterministic);
+  EXPECT_EQ(output.status_code(), InvocationFrameStatusCode::Fault);
   EXPECT_EQ(res.gas_consumed_, gas_limit);
 }
 
