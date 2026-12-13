@@ -17,7 +17,7 @@ namespace hogd {
 x23::MaybeAsync<SystemStatus<SyscallStatus<int128_t>>>
 NativeSyscallContext::native_token_balance(ContractAddress const &address)
 {
-  using Result = SystemStatus<SyscallStatus<int128_t>>;
+  using BalanceStatus = SystemStatus<SyscallStatus<int128_t>>;
 
   // Refuse the read unless the frame can pay its full cost, so an underfunded
   // child cannot force unpriced first-touch database work across fresh
@@ -29,12 +29,12 @@ NativeSyscallContext::native_token_balance(ContractAddress const &address)
     std::ignore = consume_gas(charge);
     const SyscallStatus<int128_t> refused =
         SyscallError{SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput};
-    return Result{refused};
+    return BalanceStatus{refused};
   }
 
   // The calling contract body awaits the result, so this context outlives it.
   return handler_.get_native_token_balance(address).transform(
-      [this](SystemStatus<StorageRead<int128_t>> status) -> Result {
+      [this](SystemStatus<StorageRead<int128_t>> status) -> BalanceStatus {
         if (!status.has_value()) {
           return status.error();
         }

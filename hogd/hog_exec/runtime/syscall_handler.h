@@ -619,6 +619,11 @@ private:
   // note_code_load() records code.
   void note_deployment_load(ContractAddress const &addr);
 
+  // [base] plus an in-transaction [add], or InvalidSyscallInput if the sum
+  // overflows or goes negative.
+  static SyscallStatus<int128_t> native_token_balance_with_add(int128_t base,
+                                                               int128_t add);
+
   // Whether this handler's transaction has an already-expired replay uniquifier
   // (reads the executing height off the pinned tip). Returns false for the
   // test-harness constructor (no uniquifier). Used by
