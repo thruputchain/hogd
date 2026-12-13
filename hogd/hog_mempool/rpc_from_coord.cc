@@ -822,10 +822,9 @@ MempoolCoordinatorRpc::schedulercoord_submit_vetted(
   co_return;
 }
 
-// The helpers below return the RPC client's Async directly rather than
-// awaiting it in a coroutine of their own. x23's send_call serializes every
-// argument before it first suspends, so even by-value parameters are consumed
-// by the time these return.
+// x23's send_call serializes its arguments before it first suspends, so a
+// forwarder may return the client's Async without awaiting it, even when it
+// takes parameters by value.
 x23::Async<DbSchedResult>
 MempoolCoordinatorRpc::create_snapshot(BlockID prev_block_id, BlockID block_id,
                                        BlockExecutionMode mode)
@@ -855,10 +854,10 @@ MempoolCoordinatorRpc::eventsched_abandon_block(BlockID block_id)
 x23::Async<DbBlockResult>
 MempoolCoordinatorRpc::close_snapshot(BlockID block_id)
 {
-  return db_sched_client_->dbsched_close_snapshot(block_id);
   // TODO(geoff): forward the root hash of the event block back to the block
   // header
   // TODO(geoff): consider whether this should be called from commit instead
+  return db_sched_client_->dbsched_close_snapshot(block_id);
 }
 
 x23::Async<RPCError>
