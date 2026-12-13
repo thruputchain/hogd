@@ -44,8 +44,7 @@ public:
 
   // Acquires a reference to the PerThreadARC<EventBlockContext> for the given
   // block id.
-  // Returns nullptr if the block is not open. Answers in the value arm, with
-  // no coroutine frame, when the block is in this thread's context cache.
+  // Returns nullptr if the block is not open.
   x23::MaybeAsync<PerThreadARCRef<EventBlockContext>>
   get_context(BlockID block_id);
 

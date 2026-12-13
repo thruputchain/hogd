@@ -177,11 +177,11 @@ EventBlockContext::add_event(const TxEventLog &event,
   if (written.has_value()) {
     return true;
   }
-  return finish_add_event(std::move(written));
+  return added_after_flush(std::move(written));
 }
 
 x23::Async<bool>
-EventBlockContext::finish_add_event(x23::MaybeAsync<void> written)
+EventBlockContext::added_after_flush(x23::MaybeAsync<void> written)
 {
   co_await written;
   co_return true;
@@ -334,10 +334,8 @@ EventBlockContext::write_event(std::span<const uint8_t> data)
     return {};
   }
 
-  // Extract the buffer from the current thread's PerThread slot before handing
-  // off to a coroutine that waits.  After it waits, it may resume on a
-  // different thread, so buffers_-> would resolve to that thread's slot instead
-  // of the one that exceeded the threshold.
+  // Take the buffer from this thread's slot now; the flush may resume
+  // elsewhere.
   std::vector<uint8_t> buf = std::move(buffers_->buf);
   buffers_->buf.clear();
   return flush_full_buffer(std::move(buf));
@@ -356,11 +354,8 @@ EventBlockContext::flush_full_buffer(std::vector<uint8_t> buf)
       x23assert(state_ == BlockState::kAbandoned ||
                 state_ == BlockState::kFinishing);
       if (state_ == BlockState::kFinishing) {
-        // Insert into the current thread's PerThread slot (which may differ
-        // from the slot we extracted from before co_await).
-        // finish_file_write() drains every slot via for_each(), so the data
-        // will be captured regardless of which slot holds it.  We hold lock_,
-        // so finish_file_write() cannot iterate until we release.
+        // finish_file_write() drains every slot under lock_, which we hold, so
+        // any thread's slot will do.
         buffers_->buf.insert(buffers_->buf.end(), buf.begin(), buf.end());
       }
       co_return;

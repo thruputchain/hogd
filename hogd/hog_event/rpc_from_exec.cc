@@ -52,10 +52,6 @@ EventExecRpc::eventexecutor_close_block(BlockID block_id)
   co_return RPCError::kRPCNone;
 }
 
-// Called once per emitted event, so the common case -- the block is in this
-// thread's context cache and the event fits in the staging buffer -- answers
-// without a coroutine frame. A cache miss, a buffer flush, or dropping the
-// block's last reference hands off to a coroutine.
 x23::MaybeAsync<RPCError>
 EventExecRpc::eventexecutor_emit_event(BlockID block_id,
                                        TransactionID /*unused*/,
@@ -69,14 +65,13 @@ EventExecRpc::eventexecutor_emit_event(BlockID block_id,
     return emit_event_after_lookup(block_id, std::move(context), event_log,
                                    proposed_tx);
   }
-  return emit_event_into(block_id, context(), event_log, proposed_tx);
+  return emit_event_with_context(block_id, context(), event_log, proposed_tx);
 }
 
 x23::MaybeAsync<RPCError>
-EventExecRpc::emit_event_into(BlockID block_id,
-                              PerThreadARCRef<EventBlockContext> context,
-                              const TxEventLog &event_log,
-                              const ProposedTransaction &proposed_tx)
+EventExecRpc::emit_event_with_context(
+    BlockID block_id, PerThreadARCRef<EventBlockContext> context,
+    const TxEventLog &event_log, const ProposedTransaction &proposed_tx)
 {
   if (!context) {
     return RPCError::kRPCBadBlockID;
@@ -87,13 +82,14 @@ EventExecRpc::emit_event_into(BlockID block_id,
   // with both arguments by the time it returns, whichever arm it returns.
   auto added = context->add_event(event_log, proposed_tx);
   if (!added.has_value()) [[unlikely]] {
-    return finish_emit_event(block_id, std::move(context), std::move(added));
+    return emit_event_after_flush(block_id, std::move(context),
+                                  std::move(added));
   }
 
   const RPCError result =
       added() ? RPCError::kRPCNone : RPCError::kRPCBadBlockID;
   if (context.release_reference()) [[unlikely]] {
-    return gc_context_and_return(block_id, result);
+    return gc_context_then(block_id, result);
   }
   return result;
 }
@@ -105,14 +101,14 @@ EventExecRpc::emit_event_after_lookup(
     TxEventLog event_log, ProposedTransaction proposed_tx)
 {
   auto context = co_await lookup;
-  co_return co_await emit_event_into(block_id, std::move(context), event_log,
-                                     proposed_tx);
+  co_return co_await emit_event_with_context(block_id, std::move(context),
+                                             event_log, proposed_tx);
 }
 
 x23::Async<RPCError>
-EventExecRpc::finish_emit_event(BlockID block_id,
-                                PerThreadARCRef<EventBlockContext> context,
-                                x23::MaybeAsync<bool> added)
+EventExecRpc::emit_event_after_flush(BlockID block_id,
+                                     PerThreadARCRef<EventBlockContext> context,
+                                     x23::MaybeAsync<bool> added)
 {
   const bool ok = co_await added;
   if (context.release_reference()) [[unlikely]] {
@@ -122,7 +118,7 @@ EventExecRpc::finish_emit_event(BlockID block_id,
 }
 
 x23::Async<RPCError>
-EventExecRpc::gc_context_and_return(BlockID block_id, RPCError result)
+EventExecRpc::gc_context_then(BlockID block_id, RPCError result)
 {
   co_await ctx_.gc_context(block_id);
   co_return result;
