@@ -64,11 +64,7 @@ public:
         });
   }
 
-  ~Scheduler()
-  {
-    stop_native_token_age_writer();
-    wait_for_pending_detached_coroutines();
-  }
+  ~Scheduler() { shut_down(); }
 
   // Which submission path a batch for [add_txs()] came from, which decides
   // what happens to a submission whose body is already cached under a

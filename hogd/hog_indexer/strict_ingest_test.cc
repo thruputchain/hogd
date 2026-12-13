@@ -254,7 +254,7 @@ TEST_F(StrictIndexerTest, FreshOriginExactRepeatAndBoundaryTransition)
             IndexerEpochOutcome::IndexerEpochConflict);
 }
 
-TEST_F(StrictIndexerTest, CommittedValidationAwaitsBeforeIngestMutex)
+TEST_F(StrictIndexerTest, CommittedBlockAppliesFromPoolWorker)
 {
   IndexerOutboxOrigin origin = make_origin();
   ASSERT_EQ(db_->initialize_epoch(origin).outcome(),

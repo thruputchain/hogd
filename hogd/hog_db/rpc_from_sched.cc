@@ -93,7 +93,7 @@ HogDbSchedRpc::dbsched_get_native_token_ages(
 }
 
 DbSchedResult
-HogDbSchedRpc::write_native_token_ages_locked(const NativeTokenAgeBatch &ages)
+HogDbSchedRpc::dbsched_write_native_token_ages(const NativeTokenAgeBatch &ages)
 {
   // A ramdb write pass: must not overlap commit_block()'s sync (#3397).
   std::scoped_lock write_pass(ctx_.ramdb_write_pass_lock());
@@ -105,12 +105,6 @@ HogDbSchedRpc::write_native_token_ages_locked(const NativeTokenAgeBatch &ages)
     }
   }
   return DbSchedResult::DbSchedResultOK;
-}
-
-DbSchedResult
-HogDbSchedRpc::dbsched_write_native_token_ages(const NativeTokenAgeBatch &ages)
-{
-  return write_native_token_ages_locked(ages);
 }
 
 DbAddressAuthDataBatchResult

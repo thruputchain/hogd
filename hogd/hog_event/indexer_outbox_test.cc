@@ -1112,7 +1112,7 @@ TEST_F(IndexerOutboxTest, NonEmptyCandidateAndCommittedRoundTrip)
                    .has_value());
 }
 
-TEST_F(IndexerOutboxTest, DurableSemanticValidationAwaitsOnPoolWorker)
+TEST_F(IndexerOutboxTest, PublishLoadAndValidateRoundTripOnPoolWorker)
 {
   IndexerOutboxStore store = open_store(dir_);
   ProposedTransaction body_a = make_body(101);
