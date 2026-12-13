@@ -21,8 +21,8 @@
 
 namespace hogd {
 
-const NativeContract::function_t *
-NativeContract::find_function(Runtime::MethodID method) const
+const NativeContract::Method *
+NativeContract::find_method(Runtime::MethodID method) const
 {
   auto it = std::ranges::lower_bound(functions_, method, std::ranges::less{},
                                      &function_entry_t::first);
@@ -38,14 +38,22 @@ NativeContract::invoke(Runtime::MethodID method,
                        uint64_t gas_limit) const noexcept
 {
   using result_t = std::pair<InvokeStatus<void>, GasAmount>;
-  const auto *fn = find_function(method);
-  if (fn == nullptr)
+  const auto *found = find_method(method);
+  if (found == nullptr)
     return result_t{InvokeError{InvokeErrorCode::Deterministic}, 0};
   // Creating the body coroutine allocates its frame and can throw; this
   // function is noexcept, so translate that into the same structured failure
   // the body itself would report.
   try {
-    return invoke_impl(*fn, syscall_handler, gas_limit);
+    if (found->synchronous) {
+      // The body never waits, so the context can live on this stack: the
+      // body has finished with it by the time it returns.
+      NativeSyscallContext ctx(syscall_handler, gas_limit);
+      auto status = found->fn(ctx);
+      CHECK(status.has_value());
+      return finish_invoke(status(), ctx.total_gas_consumed(), gas_limit);
+    }
+    return invoke_impl(found->fn, syscall_handler, gas_limit);
   } catch (std::exception const &e) {
     error("Unrecoverable: could not start native contract body: {}", e.what());
     return result_t{InvokeError{InvokeErrorCode::Unrecoverable}, 0};
@@ -63,8 +71,13 @@ NativeContract::invoke_impl(function_t const &fn,
   // ctx lives in this frame: the body suspends while holding a reference to it.
   NativeSyscallContext ctx(syscall_handler, gas_limit);
   auto status = co_await fn(ctx);
+  co_return finish_invoke(status, ctx.total_gas_consumed(), gas_limit);
+}
 
-  GasAmount gas_consumed = ctx.total_gas_consumed();
+std::pair<InvokeStatus<void>, GasAmount>
+NativeContract::finish_invoke(InvokeStatus<void> status, GasAmount gas_consumed,
+                              uint64_t gas_limit)
+{
   CHECK(gas_consumed <= gas_limit);
 
   if (!status.has_value()) {
@@ -73,7 +86,7 @@ NativeContract::invoke_impl(function_t const &fn,
     case InvokeErrorCode::ValidationFailure:
     case InvokeErrorCode::Abandon:
     case InvokeErrorCode::OutOfGas:
-      co_return std::pair{status, gas_consumed};
+      return std::pair{status, gas_consumed};
     case InvokeErrorCode::None:
     case InvokeErrorCode::Deterministic:
       break;
@@ -82,11 +95,10 @@ NativeContract::invoke_impl(function_t const &fn,
 
   // These are the only error codes that can get upgraded to OutOfGas
   if (gas_limit == gas_consumed) {
-    co_return std::pair{InvokeStatus<void>{
-                            InvokeError{InvokeErrorCode::OutOfGas}},
-                        gas_consumed};
+    return std::pair{InvokeStatus<void>{InvokeError{InvokeErrorCode::OutOfGas}},
+                     gas_consumed};
   }
-  co_return std::pair{status, gas_consumed};
+  return std::pair{status, gas_consumed};
 }
 
 x23::Async<SystemStatus<std::unique_ptr<Runtime>>>
