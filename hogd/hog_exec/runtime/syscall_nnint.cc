@@ -70,9 +70,7 @@ nonnegative_int_get_result(
 
 } // namespace
 
-// get_nnint() answers without a coroutine frame when the item is in the frame
-// stack or the snapshot cache; only a cache miss hands off to one. The outputs
-// live in the wrapper's argument tuple, which outlives the returned awaitable.
+// Outputs live in the wrapper's args tuple, which outlives the awaitable.
 MaybeAsyncSyscallInnerResult
 syscall_NonnegativeIntGet_inner(SystemCallHandler &syscall_handler,
                                 const StorageKeyContractData &input_key,
@@ -81,7 +79,7 @@ syscall_NonnegativeIntGet_inner(SystemCallHandler &syscall_handler,
                                 bool &output_current_set_opt,
                                 int128_t &output_current_add)
 {
-  return map_maybe_async(
+  return MaybeAsyncOps::map(
       syscall_handler.get_nnint(input_key, input_force_load_from_snapshot),
       [&syscall_handler, input_force_load_from_snapshot, &output_current_set,
        &output_current_set_opt, &output_current_add](

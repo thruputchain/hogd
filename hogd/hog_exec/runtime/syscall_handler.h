@@ -620,6 +620,10 @@ private:
   SystemStatus<SyscallStatus<SHA256Hash>> contract_hash_from_lookup(
       ContractAddress const &lookup_addr,
       SystemStatus<const DeployedContractHash *> const &deployed_expect);
+  // Reports the in-flight exception from a deployment-cache lookup and returns
+  // the Unrecoverable it becomes (#3363). Call only from inside a catch
+  // handler.
+  static SystemError unrecoverable_lookup_exception() noexcept;
 
   // The load gas of getting a queue for [key] whose frame holds [item_view]:
   // an in-frame queue fetches nothing, an unmodified key fetches its committed

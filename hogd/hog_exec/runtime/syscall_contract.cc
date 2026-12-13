@@ -96,22 +96,19 @@ contract_hash_result(SystemCallHandler &syscall_handler,
 
 } // namespace
 
-// get_contract_hash() answers without a coroutine frame unless the deployment
-// cache misses. The output lives in the wrapper's argument tuple, which
-// outlives the returned awaitable.
+// Outputs live in the wrapper's args tuple, which outlives the awaitable.
 MaybeAsyncSyscallInnerResult
 syscall_GetContractHash_inner(SystemCallHandler &syscall_handler,
                               const ContractAddress *optional_input_address,
                               SHA256Hash &output_contract_hash)
 {
-  return map_maybe_async(syscall_handler.get_contract_hash(
-                             optional_input_address),
-                         [&syscall_handler, &output_contract_hash](
-                             SystemStatus<SyscallStatus<SHA256Hash>> status) {
-                           return contract_hash_result(syscall_handler,
-                                                       output_contract_hash,
-                                                       status);
-                         });
+  return MaybeAsyncOps::map(
+      syscall_handler.get_contract_hash(optional_input_address),
+      [&syscall_handler,
+       &output_contract_hash](SystemStatus<SyscallStatus<SHA256Hash>> status) {
+        return contract_hash_result(syscall_handler, output_contract_hash,
+                                    status);
+      });
 }
 
 } // namespace hogd

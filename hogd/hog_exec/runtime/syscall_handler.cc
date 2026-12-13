@@ -1424,8 +1424,8 @@ SystemCallHandler::resolve_prepared_contract(SHA256Hash const &hash)
 
   // Anything else is already committed, and the snapshot cache prepared it
   // eagerly when it loaded it. Borrow that image rather than building a second
-  // one from the same bytes (#3536). A cache hit answers without a frame.
-  return map_maybe_async(
+  // one from the same bytes (#3536).
+  return MaybeAsyncOps::map(
       snapshot_cache_.try_get_contract_entry(hash),
       [](SystemStatus<const ContractCacheEntry *> entry) -> Result {
         if (!entry.has_value()) {
@@ -1455,7 +1455,7 @@ SystemCallHandler::resolve_contract(SHA256Hash const &hash) const
     return Result{local};
   }
 
-  return map_maybe_async(
+  return MaybeAsyncOps::map(
       snapshot_cache_.try_get_contract_entry(hash),
       [](SystemStatus<const ContractCacheEntry *> entry) -> Result {
         if (!entry.has_value()) {
@@ -1520,13 +1520,9 @@ SystemCallHandler::get_contract_hash(ContractAddress const *addr)
   auto lookup = [&]() -> x23::MaybeAsync<Deployed> {
     try {
       return snapshot_cache_.try_get_deployed_contract_hash(lookup_addr);
-    } catch (std::exception const &e) {
-      report_dropped_log(e.what());
     } catch (...) {
-      report_dropped_log("unknown exception");
+      return Deployed{std::unexpected(unrecoverable_lookup_exception())};
     }
-    return Deployed{
-        std::unexpected(SystemError{SystemErrorCode::Unrecoverable})};
   }();
   if (lookup.has_value()) {
     return contract_hash_from_lookup(lookup_addr, lookup());
@@ -1539,16 +1535,26 @@ SystemCallHandler::finish_contract_hash_lookup(
     ContractAddress lookup_addr,
     x23::MaybeAsync<SystemStatus<const DeployedContractHash *>> lookup)
 {
-  SystemStatus<const DeployedContractHash *> deployed_expect =
-      SystemError{SystemErrorCode::Unrecoverable};
+  SystemStatus<const DeployedContractHash *> deployed_expect;
   try {
     deployed_expect = co_await lookup;
+  } catch (...) {
+    deployed_expect = std::unexpected(unrecoverable_lookup_exception());
+  }
+  co_return contract_hash_from_lookup(lookup_addr, deployed_expect);
+}
+
+SystemError
+SystemCallHandler::unrecoverable_lookup_exception() noexcept
+{
+  try {
+    throw;
   } catch (std::exception const &e) {
     report_dropped_log(e.what());
   } catch (...) {
     report_dropped_log("unknown exception");
   }
-  co_return contract_hash_from_lookup(lookup_addr, deployed_expect);
+  return SystemError{SystemErrorCode::Unrecoverable};
 }
 
 SystemStatus<SyscallStatus<SHA256Hash>>
@@ -1790,7 +1796,7 @@ SystemCallHandler::get_bytestring(StorageKeyContractData const &storage_key)
     // coroutine, so a loaded item still allocates no frame.
     const GasAmount load_gas =
         unmodified_item->is_loaded() ? 0 : note_item_load(item_key);
-    return map_maybe_async(
+    return MaybeAsyncOps::map(
         ensure_loaded(*unmodified_item, snapshot_cache_, item_key),
         [unmodified_item, load_gas](SystemStatus<void> loaded) -> Result {
           if (!loaded.has_value()) {
@@ -1888,7 +1894,7 @@ SystemCallHandler::get_nnint(StorageKeyContractData const &storage_key,
     // is billed the same way: a staged add with no set value followed by a
     // forced get lands here rather than in the branch below.
     const GasAmount load_gas = note_item_load(item_key);
-    return map_maybe_async(
+    return MaybeAsyncOps::map(
         snapshot_cache_.try_get_snapshot_item(item_key),
         [nnint_item,
          load_gas](SystemStatus<const SnapshotStorageItem *> snapshot_value)
@@ -1927,12 +1933,10 @@ SystemCallHandler::get_nnint(StorageKeyContractData const &storage_key,
       return Result{Read{Value{std::nullopt, 0}, 0}};
     }
 
-    // Prices the fetch ensure_loaded() is about to do. Both turn on the same
-    // is_loaded() predicate. Neither this function nor ensure_loaded() is a
-    // coroutine, so a loaded item still allocates no frame.
+    // Prices the fetch ensure_loaded() is about to do; see get_bytestring().
     const GasAmount load_gas =
         unmodified_item->is_loaded() ? 0 : note_item_load(item_key);
-    return map_maybe_async(
+    return MaybeAsyncOps::map(
         ensure_loaded(*unmodified_item, snapshot_cache_, item_key),
         [unmodified_item, load_gas](SystemStatus<void> loaded) -> Result {
           if (!loaded.has_value()) {

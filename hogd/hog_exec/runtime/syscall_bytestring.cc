@@ -103,18 +103,14 @@ bytestring_get_len_result(
 
 } // namespace
 
-// Both readers below answer without a coroutine frame when the item is in the
-// frame stack or the snapshot cache; only a cache miss hands off to one. The
-// continuation captures the output span by value and the output length by
-// reference: the length lives in the wrapper's argument tuple, which outlives
-// the returned awaitable.
+// Outputs live in the wrapper's args tuple, which outlives the awaitable.
 MaybeAsyncSyscallInnerResult
 syscall_BytestringGet_inner(SystemCallHandler &syscall_handler,
                             const StorageKeyContractData &input_key,
                             std::span<std::byte> output_bytestring,
                             RuntimeMemoryLength &output_written_len)
 {
-  return map_maybe_async(
+  return MaybeAsyncOps::map(
       syscall_handler.get_bytestring(input_key),
       [&syscall_handler, output_bytestring, &output_written_len](
           SystemStatus<StorageRead<std::span<const uint8_t>>> status) {
@@ -128,7 +124,7 @@ syscall_BytestringGetLen_inner(SystemCallHandler &syscall_handler,
                                const StorageKeyContractData &input_key,
                                RuntimeMemoryLength &output_length)
 {
-  return map_maybe_async(
+  return MaybeAsyncOps::map(
       syscall_handler.get_bytestring(input_key),
       [&syscall_handler, &output_length](
           SystemStatus<StorageRead<std::span<const uint8_t>>> status) {
