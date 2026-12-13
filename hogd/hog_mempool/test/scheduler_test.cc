@@ -1809,7 +1809,7 @@ TEST(Scheduler, ApplyCommittedBlockNativeTokenAgesSkipsOnlyInvalidAccounts)
 }
 
 TEST(Scheduler,
-     ApplyCommittedBlockNativeTokenAgesRollsBackAccountWhenLaterTxFails)
+     ApplyCommittedBlockNativeTokenAgesKeepsEarlierChargeWhenLaterTxFails)
 {
   const ContractAddress &account = MempoolTestInfra::kAccountAddresses[0];
   fib_client_t fib_client(account);
@@ -1833,10 +1833,10 @@ TEST(Scheduler,
 
   const auto [age, lock] = scheduler->get_cached_native_token_age(account);
   EXPECT_EQ(from_xdr(age->num_native_tokens[kNativeTokenAgeGroupToSchedule]),
-            gas_limit);
+            static_cast<uint128_t>(0));
   EXPECT_EQ(from_xdr(
                 age->num_native_tokens[kNativeTokenAgeGroupAlreadyScheduled]),
-            static_cast<uint128_t>(0));
+            gas_limit);
   EXPECT_EQ(from_xdr(age->num_native_tokens[kNativeTokenAgeGroupReceived]),
             static_cast<uint128_t>(0));
 }
