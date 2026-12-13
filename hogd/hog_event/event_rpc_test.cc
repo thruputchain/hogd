@@ -984,7 +984,7 @@ TEST_F(EventRpcTest, TxFailureMailboxDrainsIsBoundedAndDoesNotBlockIngress)
   for (size_t i = 0; i < EventRPCContext::kMaxTxFailureNotices + 32; ++i) {
     TransactionHash tx_hash{};
     tx_hash[0] = static_cast<uint8_t>(i);
-    ASSERT_EQ(exec_rpc.eventexecutor_report_tx_failure(tx_hash, diag)(),
+    ASSERT_EQ(exec_rpc.eventexecutor_report_tx_failure(tx_hash, diag),
               RPCError::kRPCNone);
   }
 

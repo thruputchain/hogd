@@ -1483,35 +1483,33 @@ EventRPCContext::gc_context_internal(
   return events_file;
 }
 
-x23::Async<PerThreadARCRef<EventBlockContext>>
+x23::MaybeAsync<PerThreadARCRef<EventBlockContext>>
 EventRPCContext::get_context(BlockID block_id)
 {
+  PerThreadARC<EventBlockContext> *ctx = nullptr;
+  bool found = false;
   {
-    PerThreadARC<EventBlockContext> *ctx = nullptr;
-    bool found = false;
-    {
-      std::scoped_lock g(cache_->mtx_);
-      if (auto it = cache_->contexts_.find(block_id);
-          it != cache_->contexts_.end()) {
-        found = true;
-        if (it->second->try_acquire_reference()) {
-          ctx = it->second;
-        }
-        // else ctx = nullptr; we found the context in the cache,
-        // but it was already closed/closing, so we do not return a reference to
-        // it.
+    std::scoped_lock g(cache_->mtx_);
+    if (auto it = cache_->contexts_.find(block_id);
+        it != cache_->contexts_.end()) {
+      found = true;
+      if (it->second->try_acquire_reference()) {
+        ctx = it->second;
       }
-    }
-    // Return after releasing cache_->mtx_.
-    if (found) {
-      co_return PerThreadARCRef<EventBlockContext>(ctx);
+      // else ctx = nullptr; we found the context in the cache,
+      // but it was already closed/closing, so we do not return a reference to
+      // it.
     }
   }
-  auto *ctx = co_await get_context_slow(block_id);
-  co_return PerThreadARCRef<EventBlockContext>(ctx);
+  // Return after releasing cache_->mtx_. A hit in this thread's cache answers
+  // without a coroutine frame; only a miss takes lock_.
+  if (found) {
+    return PerThreadARCRef<EventBlockContext>(ctx);
+  }
+  return get_context_slow(block_id);
 }
 
-x23::Async<PerThreadARC<EventBlockContext> *>
+x23::Async<PerThreadARCRef<EventBlockContext>>
 EventRPCContext::get_context_slow(BlockID block_id)
 {
   x23::CoroGuard g;
@@ -1523,12 +1521,14 @@ EventRPCContext::get_context_slow(BlockID block_id)
     // lock contention when many coroutines miss in the per-thread cache.
     // Prefer resuming the awaiting caller inline so this hot path avoids an
     // extra thread-pool handoff on return.
-    co_await g.reset_and_return_prefer_caller(nullptr);
+    co_await g.reset_and_return_prefer_caller(
+        PerThreadARCRef<EventBlockContext>(nullptr));
     panic("unreachable");
   }
 
   if (!it->second.try_acquire_reference()) {
-    co_await g.reset_and_return_prefer_caller(nullptr);
+    co_await g.reset_and_return_prefer_caller(
+        PerThreadARCRef<EventBlockContext>(nullptr));
     panic("unreachable");
   }
 
@@ -1538,7 +1538,8 @@ EventRPCContext::get_context_slow(BlockID block_id)
     std::scoped_lock g(cache_->mtx_);
     cache_->contexts_.emplace(block_id, &it->second);
   }
-  co_await g.reset_and_return_prefer_caller(&it->second);
+  co_await g.reset_and_return_prefer_caller(
+      PerThreadARCRef<EventBlockContext>(&it->second));
   panic("unreachable");
 }
 

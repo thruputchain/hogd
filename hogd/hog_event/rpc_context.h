@@ -44,8 +44,10 @@ public:
 
   // Acquires a reference to the PerThreadARC<EventBlockContext> for the given
   // block id.
-  // Returns nullptr if the block is not open.
-  x23::Async<PerThreadARCRef<EventBlockContext>> get_context(BlockID block_id);
+  // Returns nullptr if the block is not open. Answers in the value arm, with
+  // no coroutine frame, when the block is in this thread's context cache.
+  x23::MaybeAsync<PerThreadARCRef<EventBlockContext>>
+  get_context(BlockID block_id);
 
   // Opens a new block.
   // Returns an error if the block already exists.
@@ -129,7 +131,7 @@ public:
 private:
   enum class BlockOperation { kOpening, kClosing, kCommitting, kAbandoning };
 
-  x23::Async<PerThreadARC<EventBlockContext> *>
+  x23::Async<PerThreadARCRef<EventBlockContext>>
   get_context_slow(BlockID block_id);
   // Tears down a settled block's context.  Caller holds lock_.
   //

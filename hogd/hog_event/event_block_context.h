@@ -214,7 +214,11 @@ public:
   // Keep [body] paired with its event log for the durable indexer outbox. Its
   // nondeterministic proposal data, but not its signature wrapper, is hashed
   // into the consensus event trie.
-  x23::Async<bool> add_event(TxEventLog event, ProposedTransaction body);
+  //
+  // Answers in the value arm, without a coroutine frame, unless this event
+  // fills the thread's staging buffer and the buffer has to be flushed.
+  x23::MaybeAsync<bool> add_event(const TxEventLog &event,
+                                  const ProposedTransaction &body);
   SHA256Hash get_root_hash();
   x23::Async<void> finish_file_write();
   x23::Async<void> finish_file(SHA256Hash const &hash);
@@ -265,7 +269,13 @@ public:
   bool closing() { return closing_.load(std::memory_order_acquire); }
 
 private:
-  x23::Async<void> write_event(std::span<const uint8_t> data);
+  // Appends [data] to this thread's staging buffer. Comes back in the value
+  // arm unless the buffer reached kBufferThreshold, in which case the full
+  // buffer has already been taken from the slot and the Async arm flushes it.
+  x23::MaybeAsync<void> write_event(std::span<const uint8_t> data);
+  x23::Async<void> flush_full_buffer(std::vector<uint8_t> buf);
+  // Awaits the flush add_event() handed off, then reports the event added.
+  static x23::Async<bool> finish_add_event(x23::MaybeAsync<void> written);
 
   // Flush the current thread's buffer to the file.
   // WILL PANIC if the block has begun shutting down
