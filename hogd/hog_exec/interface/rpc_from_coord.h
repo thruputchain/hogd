@@ -111,21 +111,20 @@ private:
     return executor_states_ != nullptr;
   }
 
+  using ContextStatus = SystemStatus<PerThreadARC<ExecutorContext> *>;
+
   // Acquires a reference to the context for block_id in the given mode. A null
   // value means there is no usable context (not initialized, not found, or a
   // mode mismatch); an error means a late event-server error surfaced while
   // releasing during a mode-mismatch cleanup and must be propagated.
-  //
-  // Answers in the value arm, without a coroutine frame, when the context is in
-  // this thread's cache and in the expected mode.
-  using ContextStatus = SystemStatus<PerThreadARC<ExecutorContext> *>;
   [[nodiscard]] x23::MaybeAsync<ContextStatus>
   try_get_context(BlockID block_id, ExecutionMode mode);
-  // try_get_context() once the context lookup has finished.
+  // Checks a looked-up context against the expected mode, releasing it on a
+  // mismatch.
   [[nodiscard]] x23::MaybeAsync<ContextStatus>
   check_context_mode(BlockID block_id, ExecutionMode mode,
                      PerThreadARC<ExecutorContext> *ctx);
-  // try_get_context() after a context-cache miss.
+  // Awaits a pending context lookup, then checks the context's mode.
   [[nodiscard]] x23::Async<ContextStatus>
   try_get_context_slow(BlockID block_id, ExecutionMode mode,
                        x23::MaybeAsync<PerThreadARC<ExecutorContext> *> lookup);
