@@ -390,7 +390,7 @@ move_balance(NativeSyscallContext &ctx, ContractAddress const &owner,
   // The balance read answers without a coroutine frame unless the snapshot
   // cache misses. The rest runs on its result; it copies the addresses, so
   // nothing it captures dies with the caller's frame.
-  return map_maybe_async(
+  return MaybeAsyncOps::map(
       ctx.native_token_balance(owner),
       [&ctx, owner, receiver, amount,
        entry_point](SystemStatus<SyscallStatus<int128_t>> owner_avail)

@@ -2356,7 +2356,7 @@ SystemCallHandler::get_native_token_balance(
     // Prices the fetch ensure_loaded() is about to do; see get_bytestring().
     const GasAmount load_gas =
         unmodified_item->is_loaded() ? 0 : note_item_load(item_key);
-    return map_maybe_async(
+    return MaybeAsyncOps::map(
         ensure_loaded(*unmodified_item, snapshot_cache_, item_key),
         [unmodified_item, load_gas](SystemStatus<void> loaded) -> Result {
           if (!loaded.has_value()) {
@@ -2391,7 +2391,7 @@ SystemCallHandler::get_native_token_balance(
 
   // Same database read as the branch above, so it is billed the same way.
   const GasAmount load_gas = note_item_load(item_key);
-  return map_maybe_async(
+  return MaybeAsyncOps::map(
       snapshot_cache_.try_get_snapshot_item(item_key),
       [balance_item, load_gas](
           SystemStatus<const SnapshotStorageItem *> snapshot_value) -> Result {

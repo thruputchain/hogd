@@ -35,7 +35,7 @@ NativeSyscallContext::native_token_balance(ContractAddress const &address)
 
   // The context outlives the read: the native contract body that called this
   // awaits the result before it returns.
-  return map_maybe_async(
+  return MaybeAsyncOps::map(
       handler_.get_native_token_balance(address),
       [this](SystemStatus<StorageRead<int128_t>> status) -> Result {
         if (!status.has_value()) {
