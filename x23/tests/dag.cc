@@ -1,6 +1,7 @@
 #include <atomic>
 #include <chrono>
 #include <stdexcept>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -557,4 +558,84 @@ TEST(Dag, SyncCleanupRunsOnLaterFailure)
 
   EXPECT_FALSE(dag.ok());
   EXPECT_TRUE(cleaned.load(std::memory_order_acquire));
+}
+
+TEST(Dag, SyncNodesRunInlineOnTheThreadThatStartsThem)
+{
+  Dag dag("sync-thread", pool);
+  const std::thread::id caller = std::this_thread::get_id();
+  std::thread::id root_thread;
+  std::thread::id successor_thread;
+  CoroCB<int> finish;
+  std::atomic_bool waiting{false};
+
+  // A root sync node starts inside run(), on the thread that called it.
+  auto root =
+      dag.sync<void>("root", [&] { root_thread = std::this_thread::get_id(); });
+  // This node finishes only when another thread completes it...
+  auto gate = dag.async<int>("gate", dag.after(root), [&]() -> Async<int> {
+    auto pending_pair = make_async<int>();
+    Async<int> pending = std::move(pending_pair.first);
+    finish = pending_pair.second;
+    waiting.store(true, std::memory_order_release);
+    waiting.notify_all();
+    co_return co_await pending;
+  });
+  // ...so the sync node after it runs on that thread, without a switch to the
+  // pool.
+  auto successor = dag.sync<int>("successor", dag.after(gate), [&] {
+    successor_thread = std::this_thread::get_id();
+    return gate.get() + 1;
+  });
+
+  std::atomic_bool done{false};
+  [](Dag &dag, std::atomic_bool &done) -> Detached {
+    co_await dag.run();
+    done.store(true, std::memory_order_release);
+    done.notify_all();
+  }(dag, done);
+
+  while (!waiting.load(std::memory_order_acquire))
+    waiting.wait(false);
+  std::thread::id completer;
+  std::thread([&] {
+    completer = std::this_thread::get_id();
+    finish(41);
+  }).join();
+  while (!done.load(std::memory_order_acquire))
+    done.wait(false);
+
+  EXPECT_TRUE(dag.ok());
+  EXPECT_EQ(root_thread, caller);
+  EXPECT_EQ(successor_thread, completer);
+  EXPECT_EQ(successor.get(), 42);
+}
+
+TEST(Dag, ThrowingSyncCleanupDoesNotStopOtherCleanups)
+{
+  Dag dag("sync-cleanup-failure", pool);
+  std::vector<std::string> ran;
+
+  // Cleanups run in reverse arm order: "throws" first, then "after".
+  DagCleanup after = dag.cleanup("after", [&] { ran.emplace_back("after"); });
+  DagCleanup throws = dag.cleanup("throws", [&] {
+    ran.emplace_back("throws");
+    throw std::runtime_error("sync cleanup failed");
+  });
+  dag.sync<void>("fail", [&] {
+    after.arm();
+    throws.arm();
+    dag.fail(DagFailureKind::Cancelled, "fail");
+  });
+
+  dag.run()();
+
+  EXPECT_FALSE(dag.ok());
+  EXPECT_EQ(dag.failure().kind, DagFailureKind::Cancelled);
+  EXPECT_EQ(dag.failure().node, "fail");
+  const std::vector<DagFailure> cleanup_failures = dag.cleanup_failures();
+  ASSERT_EQ(cleanup_failures.size(), 1UL);
+  EXPECT_EQ(cleanup_failures[0].kind, DagFailureKind::Exception);
+  EXPECT_EQ(cleanup_failures[0].node, "throws");
+  EXPECT_EQ(ran, (std::vector<std::string>{"throws", "after"}));
 }
