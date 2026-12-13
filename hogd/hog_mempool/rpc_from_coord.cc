@@ -822,36 +822,40 @@ MempoolCoordinatorRpc::schedulercoord_submit_vetted(
   co_return;
 }
 
+// The helpers below return the RPC client's Async directly rather than
+// awaiting it in a coroutine of their own. x23's send_call serializes every
+// argument before it first suspends, so even by-value parameters are consumed
+// by the time these return.
 x23::Async<DbSchedResult>
 MempoolCoordinatorRpc::create_snapshot(BlockID prev_block_id, BlockID block_id,
                                        BlockExecutionMode mode)
 {
-  co_return co_await db_sched_client_->dbsched_create_snapshot(prev_block_id,
-                                                               block_id, mode);
+  return db_sched_client_->dbsched_create_snapshot(prev_block_id, block_id,
+                                                   mode);
 }
 
 x23::Async<RPCError>
 MempoolCoordinatorRpc::eventsched_open_block(BlockID block_id)
 {
-  co_return co_await event_sched_client_->eventsched_open_block(block_id);
+  return event_sched_client_->eventsched_open_block(block_id);
 }
 
 x23::Async<DbSchedResult>
 MempoolCoordinatorRpc::abandon_snapshot(BlockID block_id)
 {
-  co_return co_await db_sched_client_->dbsched_abandon_snapshot(block_id);
+  return db_sched_client_->dbsched_abandon_snapshot(block_id);
 }
 
 x23::Async<RPCError>
 MempoolCoordinatorRpc::eventsched_abandon_block(BlockID block_id)
 {
-  co_return co_await event_sched_client_->eventsched_abandon_block(block_id);
+  return event_sched_client_->eventsched_abandon_block(block_id);
 }
 
 x23::Async<DbBlockResult>
 MempoolCoordinatorRpc::close_snapshot(BlockID block_id)
 {
-  co_return co_await db_sched_client_->dbsched_close_snapshot(block_id);
+  return db_sched_client_->dbsched_close_snapshot(block_id);
   // TODO(geoff): forward the root hash of the event block back to the block
   // header
   // TODO(geoff): consider whether this should be called from commit instead
@@ -861,22 +865,20 @@ x23::Async<RPCError>
 MempoolCoordinatorRpc::eventsched_commit_block(BlockID block_id,
                                                const ConsensusValue &value)
 {
-  co_return co_await event_sched_client_->eventsched_commit_block(block_id,
-                                                                  value);
+  return event_sched_client_->eventsched_commit_block(block_id, value);
 }
 
 x23::Async<EventBlockResult>
 MempoolCoordinatorRpc::eventsched_close_block(BlockID block_id,
                                               BlockHeight block_height)
 {
-  co_return co_await event_sched_client_->eventsched_close_block(block_id,
-                                                                 block_height);
+  return event_sched_client_->eventsched_close_block(block_id, block_height);
 }
 
 x23::Async<DbBlockResult>
 MempoolCoordinatorRpc::commit_snapshot(BlockID block_id, ConsensusValue value)
 {
-  co_return co_await db_sched_client_->dbsched_commit_snapshot(block_id, value);
+  return db_sched_client_->dbsched_commit_snapshot(block_id, value);
 }
 
 x23::Async<void>
@@ -2389,8 +2391,8 @@ MempoolCoordinatorRpc::open_validation_block(
     BlockID block_id, BlockExecutionContext block_execution,
     size_t executor_idx)
 {
-  co_return co_await exec_clients_[executor_idx]
-      .executorsched_open_validation_block(block_id, block_execution);
+  return exec_clients_[executor_idx].executorsched_open_validation_block(
+      block_id, block_execution);
 }
 
 x23::Async<SchedulerValidationResult>
