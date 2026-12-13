@@ -121,7 +121,6 @@ add_library(runtime_test_objects OBJECT
   manual_revert_rv32_test.cc
   manual_revert_caller_rv32_test.cc
   native_contract_test.cc
-  native_synchronous_method_test.cc
   native_token_allowance_test.cc
   tx_failure_report_test.cc
   propose_validate_roundtrip_test.cc

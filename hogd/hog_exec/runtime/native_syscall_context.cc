@@ -33,8 +33,7 @@ NativeSyscallContext::native_token_balance(ContractAddress const &address)
     return Result{refused};
   }
 
-  // The context outlives the read: the native contract body that called this
-  // awaits the result before it returns.
+  // The calling contract body awaits the result, so this context outlives it.
   return MaybeAsyncOps::map(
       handler_.get_native_token_balance(address),
       [this](SystemStatus<StorageRead<int128_t>> status) -> Result {

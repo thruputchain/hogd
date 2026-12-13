@@ -90,8 +90,6 @@ public:
   // directly instead of going through syscall(), so this is where that load
   // gets billed; call it rather than the handler's method.
   //
-  // Answers without a coroutine frame unless the snapshot cache misses.
-  //
   // Out of line: its slow path is a coroutine, and an inline one here would
   // emit a body referencing the handler into every translation unit that
   // includes this header, including ones whose libraries do not link the

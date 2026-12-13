@@ -387,9 +387,7 @@ move_balance(NativeSyscallContext &ctx, ContractAddress const &owner,
   // net in-tx delta) may not go below zero. A debit landing exactly at
   // zero is accepted -- the reference's only rejection is `total < 0`.
   //
-  // The balance read answers without a coroutine frame unless the snapshot
-  // cache misses. The rest runs on its result; it copies the addresses, so
-  // nothing it captures dies with the caller's frame.
+  // The continuation copies the addresses; ctx outlives the returned awaitable.
   return MaybeAsyncOps::map(
       ctx.native_token_balance(owner),
       [&ctx, owner, receiver, amount,
@@ -888,31 +886,28 @@ native_token_implements(InterfaceId const &id)
 constexpr GasAmount kSupportsInterfaceGas = 500;
 constexpr GasAmount kSupportsInterfacesGas = 2500;
 
-// Neither waits on anything, so both return their results directly and a
-// call allocates no coroutine frame.
-InvokeStatus<bool>
-supports_interface_impl(NativeSyscallContext &ctx,
-                        InterfaceId const &interface_id)
+x23::Async<InvokeStatus<bool>>
+supports_interface_impl(NativeSyscallContext &ctx, InterfaceId interface_id)
 {
   if (!ctx.consume_gas(kSupportsInterfaceGas)) {
-    return InvokeError{InvokeErrorCode::OutOfGas};
+    co_return InvokeError{InvokeErrorCode::OutOfGas};
   }
-  return native_token_implements(interface_id);
+  co_return native_token_implements(interface_id);
 }
 
-InvokeStatus<interface_support_t>
+x23::Async<InvokeStatus<interface_support_t>>
 supports_interfaces_impl(NativeSyscallContext &ctx,
-                         interface_ids_t const &interface_ids)
+                         interface_ids_t interface_ids)
 {
   if (!ctx.consume_gas(kSupportsInterfacesGas)) {
-    return InvokeError{InvokeErrorCode::OutOfGas};
+    co_return InvokeError{InvokeErrorCode::OutOfGas};
   }
   // One answer per queried id, in order; the answer shares the query's bound.
   interface_support_t support;
   for (auto const &id : interface_ids) {
     support.push_back(native_token_implements(id));
   }
-  return support;
+  co_return support;
 }
 
 } // namespace

@@ -51,38 +51,18 @@ class NativeSyscallContext;
 
 class NativeContract {
 public:
-  // Not noexcept: most bodies are coroutines (they await syscalls), and a
-  // coroutine's frame allocation can throw before the body runs.
-  // NativeContract::invoke() re-establishes the noexcept boundary. A body
-  // that never waits answers in MaybeAsync's value arm.
-  using function_t = UniqueFunction<x23::MaybeAsync<InvokeStatus<void>>(
+  // Not noexcept: these bodies are coroutines now (they await syscalls), and
+  // a coroutine's frame allocation can throw before the body runs.
+  // NativeContract::invoke() re-establishes the noexcept boundary.
+  using function_t = UniqueFunction<x23::Async<InvokeStatus<void>>(
       NativeSyscallContext &) const>;
+  using function_entry_t = std::pair<Runtime::MethodID, function_t>;
 
-  struct Method {
-    function_t fn;
-    // Set for a body that never waits, so fn always answers in the value arm.
-    // invoke() then keeps the NativeSyscallContext on its own stack and the
-    // call allocates no coroutine frame at all.
-    bool synchronous = false;
-  };
-  using function_entry_t = std::pair<Runtime::MethodID, Method>;
-
-  // A contract whose bodies may all wait.
   NativeContract(std::unordered_map<Runtime::MethodID, function_t> functions)
-    : NativeContract([&] {
-        std::unordered_map<Runtime::MethodID, Method> methods;
-        for (auto &[id, fn] : functions) {
-          methods.emplace(id, Method{.fn = std::move(fn)});
-        }
-        return methods;
-      }())
-  {}
-
-  NativeContract(std::unordered_map<Runtime::MethodID, Method> methods)
     : functions_([&] {
-        std::vector<function_entry_t> v(std::make_move_iterator(
-                                            methods.begin()),
-                                        std::make_move_iterator(methods.end()));
+        std::vector<function_entry_t> v(
+            std::make_move_iterator(functions.begin()),
+            std::make_move_iterator(functions.end()));
         std::ranges::sort(v, [](auto const &a, auto const &b) {
           return a.first < b.first;
         });
@@ -97,25 +77,18 @@ public:
 
   // Stays noexcept and is not itself a coroutine; it catches the frame
   // allocation of invoke_impl() below (cf. Rv32Runtime::invoke_internal).
-  // A synchronous method answers in the value arm with no frame.
   x23::MaybeAsync<std::pair<InvokeStatus<void>, GasAmount>>
   invoke(Runtime::MethodID method, SystemCallHandler &syscall_handler,
          uint64_t gas_limit) const noexcept;
 
 private:
-  const Method *find_method(Runtime::MethodID method) const;
+  const function_t *find_function(Runtime::MethodID method) const;
 
-  // Body of invoke() for a method that may wait; owns the
-  // NativeSyscallContext across suspensions. Static: it works entirely from
-  // the resolved function and the handler.
+  // Body of invoke(); owns the NativeSyscallContext across suspensions.
+  // Static: it works entirely from the resolved function and the handler.
   static x23::Async<std::pair<InvokeStatus<void>, GasAmount>>
   invoke_impl(function_t const &fn, SystemCallHandler &syscall_handler,
               uint64_t gas_limit);
-
-  // The frame's result and gas once its body has finished, either way.
-  static std::pair<InvokeStatus<void>, GasAmount>
-  finish_invoke(InvokeStatus<void> status, GasAmount gas_consumed,
-                uint64_t gas_limit);
 
   const std::vector<function_entry_t> functions_;
 };
