@@ -8,7 +8,6 @@
 
 #include "ffi_enums.hh"
 #include "hogd/base/log.h"
-#include "hogd/base/maybe_async.h"
 #include "hogd/base/types.h"
 #include "hogd/hog_exec/common/status.h"
 #include "hogd/hog_exec/runtime/gas_cost_table.h"
@@ -110,8 +109,7 @@ syscall_BytestringGet_inner(SystemCallHandler &syscall_handler,
                             std::span<std::byte> output_bytestring,
                             RuntimeMemoryLength &output_written_len)
 {
-  return MaybeAsyncOps::map(
-      syscall_handler.get_bytestring(input_key),
+  return syscall_handler.get_bytestring(input_key).transform(
       [&syscall_handler, output_bytestring, &output_written_len](
           SystemStatus<StorageRead<std::span<const uint8_t>>> status) {
         return bytestring_get_result(syscall_handler, output_bytestring,
@@ -124,8 +122,7 @@ syscall_BytestringGetLen_inner(SystemCallHandler &syscall_handler,
                                const StorageKeyContractData &input_key,
                                RuntimeMemoryLength &output_length)
 {
-  return MaybeAsyncOps::map(
-      syscall_handler.get_bytestring(input_key),
+  return syscall_handler.get_bytestring(input_key).transform(
       [&syscall_handler, &output_length](
           SystemStatus<StorageRead<std::span<const uint8_t>>> status) {
         return bytestring_get_len_result(syscall_handler, output_length,

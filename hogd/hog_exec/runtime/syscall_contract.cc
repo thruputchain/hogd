@@ -1,6 +1,5 @@
 #include "hogd/hog_exec/runtime/syscall_inner.h"
 
-#include "hogd/base/maybe_async.h"
 #include "hogd/hog_exec/common/status.h"
 #include "hogd/hog_exec/runtime/syscall_handler.h"
 #include "hogd/hog_exec/runtime/syscall_types.h"
@@ -102,10 +101,9 @@ syscall_GetContractHash_inner(SystemCallHandler &syscall_handler,
                               const ContractAddress *optional_input_address,
                               SHA256Hash &output_contract_hash)
 {
-  return MaybeAsyncOps::map(
-      syscall_handler.get_contract_hash(optional_input_address),
-      [&syscall_handler,
-       &output_contract_hash](SystemStatus<SyscallStatus<SHA256Hash>> status) {
+  return syscall_handler.get_contract_hash(optional_input_address)
+      .transform([&syscall_handler, &output_contract_hash](
+                     SystemStatus<SyscallStatus<SHA256Hash>> status) {
         return contract_hash_result(syscall_handler, output_contract_hash,
                                     status);
       });

@@ -27,7 +27,6 @@
 #include "ffi_enums.hh"
 #include "hogd/base/compiler.h"
 #include "hogd/base/log.h"
-#include "hogd/base/maybe_async.h"
 #include "hogd/base/network_config_params.h"
 #include "hogd/base/types.h"
 #include "hogd/base/xdr_util.h"
@@ -1425,8 +1424,7 @@ SystemCallHandler::resolve_prepared_contract(SHA256Hash const &hash)
   // Anything else is already committed, and the snapshot cache prepared it
   // eagerly when it loaded it. Borrow that image rather than building a second
   // one from the same bytes (#3536).
-  return MaybeAsyncOps::map(
-      snapshot_cache_.try_get_contract_entry(hash),
+  return snapshot_cache_.try_get_contract_entry(hash).transform(
       [](SystemStatus<const ContractCacheEntry *> entry) -> Result {
         if (!entry.has_value()) {
           return entry.error();
@@ -1455,8 +1453,7 @@ SystemCallHandler::resolve_contract(SHA256Hash const &hash) const
     return Result{local};
   }
 
-  return MaybeAsyncOps::map(
-      snapshot_cache_.try_get_contract_entry(hash),
+  return snapshot_cache_.try_get_contract_entry(hash).transform(
       [](SystemStatus<const ContractCacheEntry *> entry) -> Result {
         if (!entry.has_value()) {
           return entry.error();
@@ -1796,28 +1793,28 @@ SystemCallHandler::get_bytestring(StorageKeyContractData const &storage_key)
     // coroutine, so a loaded item still allocates no frame.
     const GasAmount load_gas =
         unmodified_item->is_loaded() ? 0 : note_item_load(item_key);
-    return MaybeAsyncOps::map(
-        ensure_loaded(*unmodified_item, snapshot_cache_, item_key),
-        [unmodified_item, load_gas](SystemStatus<void> loaded) -> Result {
-          if (!loaded.has_value()) {
-            return loaded.error();
-          }
-          auto const &base_item = unmodified_item->base_item();
-          auto type = base_item.type();
-          if (!type) {
-            return Read{
-                SyscallError{
-                    SyscallErrorCode::kSyscallErrorCodeStorageKeyNotExist},
-                load_gas};
-          }
-          if (*type != ItemViewType::kBytestring) {
-            return Read{
-                SyscallError{
-                    SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput},
-                load_gas};
-          }
-          return Read{base_item.bytestring(), load_gas};
-        });
+    return ensure_loaded(*unmodified_item, snapshot_cache_, item_key)
+        .transform(
+            [unmodified_item, load_gas](SystemStatus<void> loaded) -> Result {
+              if (!loaded.has_value()) {
+                return loaded.error();
+              }
+              auto const &base_item = unmodified_item->base_item();
+              auto type = base_item.type();
+              if (!type) {
+                return Read{
+                    SyscallError{
+                        SyscallErrorCode::kSyscallErrorCodeStorageKeyNotExist},
+                    load_gas};
+              }
+              if (*type != ItemViewType::kBytestring) {
+                return Read{
+                    SyscallError{
+                        SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput},
+                    load_gas};
+              }
+              return Read{base_item.bytestring(), load_gas};
+            });
   }
 
   return Result{
@@ -1894,8 +1891,7 @@ SystemCallHandler::get_nnint(StorageKeyContractData const &storage_key,
     // is billed the same way: a staged add with no set value followed by a
     // forced get lands here rather than in the branch below.
     const GasAmount load_gas = note_item_load(item_key);
-    return MaybeAsyncOps::map(
-        snapshot_cache_.try_get_snapshot_item(item_key),
+    return snapshot_cache_.try_get_snapshot_item(item_key).transform(
         [nnint_item,
          load_gas](SystemStatus<const SnapshotStorageItem *> snapshot_value)
             -> Result {
@@ -1936,31 +1932,31 @@ SystemCallHandler::get_nnint(StorageKeyContractData const &storage_key,
     // Prices the fetch ensure_loaded() is about to do; see get_bytestring().
     const GasAmount load_gas =
         unmodified_item->is_loaded() ? 0 : note_item_load(item_key);
-    return MaybeAsyncOps::map(
-        ensure_loaded(*unmodified_item, snapshot_cache_, item_key),
-        [unmodified_item, load_gas](SystemStatus<void> loaded) -> Result {
-          if (!loaded.has_value()) {
-            return loaded.error();
-          }
-          auto const &base_item = unmodified_item->base_item();
-          auto type = base_item.type();
-          if (!type) {
-            // We are in load_from_snapshot mode, so we return KeyNotExist
-            // instead of std::nullopt, mirroring the behavior above of the
-            // DeletedItem case.
-            return Read{
-                SyscallError{
-                    SyscallErrorCode::kSyscallErrorCodeStorageKeyNotExist},
-                load_gas};
-          }
-          if (*type != ItemViewType::kNNInt) {
-            return Read{
-                SyscallError{
-                    SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput},
-                load_gas};
-          }
-          return Read{Value{base_item.nnint(), 0}, load_gas};
-        });
+    return ensure_loaded(*unmodified_item, snapshot_cache_, item_key)
+        .transform(
+            [unmodified_item, load_gas](SystemStatus<void> loaded) -> Result {
+              if (!loaded.has_value()) {
+                return loaded.error();
+              }
+              auto const &base_item = unmodified_item->base_item();
+              auto type = base_item.type();
+              if (!type) {
+                // We are in load_from_snapshot mode, so we return KeyNotExist
+                // instead of std::nullopt, mirroring the behavior above of the
+                // DeletedItem case.
+                return Read{
+                    SyscallError{
+                        SyscallErrorCode::kSyscallErrorCodeStorageKeyNotExist},
+                    load_gas};
+              }
+              if (*type != ItemViewType::kNNInt) {
+                return Read{
+                    SyscallError{
+                        SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput},
+                    load_gas};
+              }
+              return Read{Value{base_item.nnint(), 0}, load_gas};
+            });
   }
 
   // the value written at this key is not an NNInt, so we return an

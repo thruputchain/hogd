@@ -4,7 +4,6 @@
 #include <optional>
 #include <utility>
 
-#include "hogd/base/maybe_async.h"
 #include "hogd/base/types.h"
 #include "hogd/base/xdr_util.h"
 #include "hogd/hog_exec/common/status.h"
@@ -79,19 +78,19 @@ syscall_NonnegativeIntGet_inner(SystemCallHandler &syscall_handler,
                                 bool &output_current_set_opt,
                                 int128_t &output_current_add)
 {
-  return MaybeAsyncOps::map(
-      syscall_handler.get_nnint(input_key, input_force_load_from_snapshot),
-      [&syscall_handler, input_force_load_from_snapshot, &output_current_set,
-       &output_current_set_opt, &output_current_add](
-          SystemStatus<
-              StorageRead<std::pair<std::optional<int128_t>, int128_t>>>
-              status) {
-        return nonnegative_int_get_result(syscall_handler,
-                                          input_force_load_from_snapshot,
-                                          output_current_set,
-                                          output_current_set_opt,
-                                          output_current_add, status);
-      });
+  return syscall_handler.get_nnint(input_key, input_force_load_from_snapshot)
+      .transform(
+          [&syscall_handler, input_force_load_from_snapshot,
+           &output_current_set, &output_current_set_opt, &output_current_add](
+              SystemStatus<
+                  StorageRead<std::pair<std::optional<int128_t>, int128_t>>>
+                  status) {
+            return nonnegative_int_get_result(syscall_handler,
+                                              input_force_load_from_snapshot,
+                                              output_current_set,
+                                              output_current_set_opt,
+                                              output_current_add, status);
+          });
 }
 
 SyscallInnerResult
