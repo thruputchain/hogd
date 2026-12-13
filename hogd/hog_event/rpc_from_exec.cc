@@ -5,6 +5,7 @@
 #include "db_conflict.hh"
 #include "event.hh"
 #include "hogd/base/log.h"
+#include "hogd/base/perthread_arc.h"
 #include "rpc_types.hh"
 #include "transaction.hh"
 #include "x23/async.h"
