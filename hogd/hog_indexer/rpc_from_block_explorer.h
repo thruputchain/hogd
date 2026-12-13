@@ -72,7 +72,7 @@ public:
     return result;
   }
 
-  EventPageResult get_events(EventQuery query)
+  EventPageResult get_events(const EventQuery &query)
   {
     auto status = db_.get_events(query);
     if (!status) {
@@ -83,7 +83,7 @@ public:
     return ret;
   }
 
-  TransactionPageResult get_transactions(TransactionQuery query)
+  TransactionPageResult get_transactions(const TransactionQuery &query)
   {
     auto status = db_.get_transactions(query);
     if (!status) {
@@ -96,7 +96,7 @@ public:
   }
 
   TransactionRefPageResult
-  get_transactions_by_address(AddressTransactionQuery query)
+  get_transactions_by_address(const AddressTransactionQuery &query)
   {
     auto status = db_.get_transactions_by_address(query);
     if (!status) {
@@ -109,7 +109,7 @@ public:
   }
 
   TransactionRefPageResult
-  get_transactions_by_block(BlockTransactionQuery query)
+  get_transactions_by_block(const BlockTransactionQuery &query)
   {
     auto status = db_.get_transactions_by_block(query);
     if (!status) {

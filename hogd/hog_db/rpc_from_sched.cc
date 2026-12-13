@@ -551,7 +551,7 @@ HogDbSchedRpc::dbsched_load_genesis_configuration(
 }
 
 DbShardResult
-HogDbSchedRpc::dbsched_shard_restore(BlockHeight height)
+HogDbSchedRpc::dbsched_shard_restore(BlockHeight /*height*/)
 {
   return DbShardResult::ShardOK;
 }
