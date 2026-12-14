@@ -38,20 +38,22 @@ syscall_GetDeployAddress_inner(
 
 MaybeAsyncSyscallInnerResult
 syscall_DeployContract_inner(SystemCallHandler &syscall_handler,
+                             WrappedGasAmount remaining_gas,
                              const SHA256Hash &input_nonce,
                              const SHA256Hash &input_contract_hash,
                              ContractAddress &output_deployed_address)
 {
-  auto status = co_await syscall_handler.deploy_contract(input_nonce,
-                                                         input_contract_hash);
+  auto status =
+      co_await syscall_handler.deploy_contract(input_nonce, input_contract_hash,
+                                               remaining_gas.get());
   if (!status) {
     co_return SyscallInnerResult{status.error().to_host_fn_error(),
                                  WrappedGasAmount{0}};
   }
-  auto &deploy_status = *status;
+  auto const &[deploy_status, load_gas] = *status;
   if (!deploy_status) {
     co_return SyscallInnerResult{deploy_status.error().code(),
-                                 WrappedGasAmount{0}};
+                                 WrappedGasAmount{load_gas}};
   }
   output_deployed_address = *deploy_status;
 
@@ -63,24 +65,26 @@ syscall_DeployContract_inner(SystemCallHandler &syscall_handler,
   }
 
   co_return SyscallInnerResult{SyscallErrorCode::kSyscallErrorCodeNone,
-                               WrappedGasAmount{0}};
+                               WrappedGasAmount{load_gas}};
 }
 
 MaybeAsyncSyscallInnerResult
 syscall_GetContractHash_inner(SystemCallHandler &syscall_handler,
+                              WrappedGasAmount remaining_gas,
                               const ContractAddress *optional_input_address,
                               SHA256Hash &output_contract_hash)
 {
   auto status =
-      co_await syscall_handler.get_contract_hash(optional_input_address);
+      co_await syscall_handler.get_contract_hash(optional_input_address,
+                                                 remaining_gas.get());
   if (!status) {
     co_return SyscallInnerResult{status.error().to_host_fn_error(),
                                  WrappedGasAmount{0}};
   }
-  auto &hash_status = *status;
+  auto const &[hash_status, load_gas] = *status;
   if (!hash_status) {
     co_return SyscallInnerResult{hash_status.error().code(),
-                                 WrappedGasAmount{0}};
+                                 WrappedGasAmount{load_gas}};
   }
   output_contract_hash = *hash_status;
 
@@ -91,7 +95,7 @@ syscall_GetContractHash_inner(SystemCallHandler &syscall_handler,
         SyscallGetContractHashOutputs{.contract_hash = output_contract_hash});
   }
   co_return SyscallInnerResult{SyscallErrorCode::kSyscallErrorCodeNone,
-                               WrappedGasAmount{0}};
+                               WrappedGasAmount{load_gas}};
 }
 
 } // namespace hogd

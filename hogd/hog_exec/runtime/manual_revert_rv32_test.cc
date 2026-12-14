@@ -60,7 +60,7 @@ protected:
   }
   ContractAddress contract_addr_;
 
-  constexpr static GasAmount kSufficientGas = 100000;
+  constexpr static GasAmount kSufficientGas = (2 * kContractLoadGas) + 100'000;
 
   template<typename T>
   T check_result(HostFnStatus<SyscallStatus<std::optional<T>>> res)

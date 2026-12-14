@@ -30,6 +30,7 @@
 #include "hogd/hog_exec/runtime/gas_cost_table.h"
 #include "hogd/hog_exec/runtime/item/database_proxy.h"
 #include "hogd/hog_exec/runtime/item/storage_snapshot_cache.h"
+#include "hogd/hog_exec/runtime/native_contract_test_framework.h"
 #include "hogd/hog_exec/runtime/native_runtime.h"
 #include "hogd/hog_exec/runtime/native_syscall_context.h"
 #include "hogd/hog_exec/runtime/runtime.h"
@@ -192,8 +193,11 @@ TEST_F(NativeContractTest, BasicInstantiate)
       .contract_type = ContractType::kNative,
   };
 
-  // Built directly, not through an invoke, so record the load it makes.
-  handler.note_code_load(deployed_contract_hash.hash);
+  // Built directly, not through an invoke, so pay for the load it makes.
+  ASSERT_TRUE(handler
+                  .pay_for_code_load(deployed_contract_hash.hash,
+                                     std::numeric_limits<GasAmount>::max())
+                  .has_value());
   auto runtime_res =
       context->make_new_runtime(deployed_contract_hash, &handler)();
   ASSERT_TRUE(runtime_res.has_value());
@@ -259,6 +263,8 @@ static_assert(
 // body runs: the consumers here take a 4-byte u32, the callers no arguments.
 constexpr GasAmount kDecodeU32Gas = NativeContractBuilder::decode_gas(4);
 constexpr GasAmount kDecodeNoArgsGas = NativeContractBuilder::decode_gas(0);
+constexpr GasAmount kContractLoadGas =
+    NativeContractTestFramework::kContractLoadGas;
 
 TEST_F(NativeContractTest, GasCostsAccumulate)
 {
@@ -309,7 +315,7 @@ TEST_F(NativeContractTest, GasCostsAccumulate)
         if (!r1_status.has_value()) {
           co_return InvokeError{InvokeErrorCode::Deterministic};
         }
-        if (g1 != 100 + kSyscallBaseCost + kDecodeU32Gas) {
+        if (g1 != kContractLoadGas + 100 + kSyscallBaseCost + kDecodeU32Gas) {
           co_return InvokeError{InvokeErrorCode::Deterministic};
         }
 
@@ -387,8 +393,9 @@ TEST_F(NativeContractTest, GasCostsAccumulate)
         if (!invoke_status.has_value()) {
           co_return InvokeError{InvokeErrorCode::Deterministic};
         }
-        if (g != 100 + 200 + 150 + (4 * kSyscallBaseCost) +
-                     (3 * kDecodeU32Gas) + kDecodeNoArgsGas) {
+        if (g != (2 * kContractLoadGas) + 100 + 200 + 150 +
+                     (4 * kSyscallBaseCost) + (3 * kDecodeU32Gas) +
+                     kDecodeNoArgsGas) {
           co_return InvokeError{InvokeErrorCode::Deterministic};
         }
 
@@ -434,15 +441,16 @@ TEST_F(NativeContractTest, GasCostsAccumulate)
 
   auto res = handler.root_invoke()();
   ASSERT_TRUE(res.result_);
-  ASSERT_EQ(res.gas_consumed_, 100 + 200 + 150 + (4 * kSyscallBaseCost) +
-                                   (3 * kDecodeU32Gas) +
-                                   (2 * kDecodeNoArgsGas));
+  ASSERT_EQ(res.gas_consumed_,
+            (3 * kContractLoadGas) + 100 + 200 + 150 + (4 * kSyscallBaseCost) +
+                (3 * kDecodeU32Gas) + (2 * kDecodeNoArgsGas));
 }
 
 TEST_F(NativeContractTest, GasCostsAtBoundary)
 {
   // A child that pays its decode then consumes 255 fits a limit one above that;
-  // a limit of exactly that runs out of gas and is charged in full.
+  // a limit of exactly that runs out of gas and is charged in full. The first
+  // child also pays out of its limit for loading the consumer's contract.
 
   constexpr static ContractAddress kAddressConsumer = test_contract_address(0);
   constexpr static ContractAddress kAddressEntry = test_contract_address(1);
@@ -463,7 +471,7 @@ TEST_F(NativeContractTest, GasCostsAtBoundary)
       0, [](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<int32_t>> {
         CopyableInvokeInputs inputs{
             .entrypoint_id = 0,
-            .gas_limit = kDecodeU32Gas + 256,
+            .gas_limit = kContractLoadGas + kDecodeU32Gas + 256,
             .flags = std::to_underlying(InvokeFlag::None),
         };
         auto invoke_status = co_await ctx.syscall<SyscallNo::kInvoke>(
@@ -530,9 +538,10 @@ TEST_F(NativeContractTest, GasCostsAtBoundary)
 
   auto res = handler.root_invoke()();
   ASSERT_TRUE(res.result_);
-  // Each child's decode plus 255, each invoke's crossing, and the entry's own
-  // decode.
-  ASSERT_EQ(res.gas_consumed_, (2 * (kDecodeU32Gas + 255)) +
+  // Both contracts' loads, each child's decode plus 255, each invoke's
+  // crossing, and the entry's own decode.
+  ASSERT_EQ(res.gas_consumed_, (2 * kContractLoadGas) +
+                                   (2 * (kDecodeU32Gas + 255)) +
                                    (2 * kSyscallBaseCost) + kDecodeNoArgsGas);
 }
 
@@ -585,11 +594,12 @@ TEST_F(NativeContractTest, ExactGasExhaustionErrorPrecedence)
   builder_entry.add<NativeContractBuilder::kDefaultSerializationFormat>(
       0, [](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<int32_t>> {
         auto invoke_consumer = [&](Runtime::MethodID method,
+                                   GasAmount gas_limit,
                                    CopyableInvokeOutputs &outputs)
             -> x23::Async<HostFnStatus<SyscallErrorCode>> {
           CopyableInvokeInputs inputs{
               .entrypoint_id = method,
-              .gas_limit = kChildGas,
+              .gas_limit = gas_limit,
               .flags = std::to_underlying(InvokeFlag::None),
           };
           co_return co_await ctx.syscall<SyscallNo::kInvoke>(
@@ -598,8 +608,10 @@ TEST_F(NativeContractTest, ExactGasExhaustionErrorPrecedence)
         };
 
         // Success at exact exhaustion: upgraded to OutOfGas -> frame Fault.
+        // The first child also pays for loading the consumer's contract.
         CopyableInvokeOutputs success_outputs{};
-        auto success = co_await invoke_consumer(0, success_outputs);
+        auto success = co_await invoke_consumer(0, kContractLoadGas + kChildGas,
+                                                success_outputs);
         if (!success.has_value() ||
             success.value() != SyscallErrorCode::kSyscallErrorCodeNone ||
             success_outputs.frame_status != InvocationFrameStatusCode::Fault) {
@@ -611,13 +623,13 @@ TEST_F(NativeContractTest, ExactGasExhaustionErrorPrecedence)
         // Fatal codes at exact exhaustion stay themselves: the syscall
         // errors, no frame Fault is reported.
         CopyableInvokeOutputs fatal_outputs{};
-        auto abandon = co_await invoke_consumer(1, fatal_outputs);
+        auto abandon = co_await invoke_consumer(1, kChildGas, fatal_outputs);
         if (abandon.has_value() ||
             abandon.error() != HostFnError{HostFnErrorCode::Abandon}) {
           ADD_FAILURE() << "Abandon at exact gas exhaustion must stay Abandon";
           co_return InvokeError{InvokeErrorCode::Deterministic};
         }
-        auto validation = co_await invoke_consumer(2, fatal_outputs);
+        auto validation = co_await invoke_consumer(2, kChildGas, fatal_outputs);
         if (validation.has_value() ||
             validation.error() !=
                 HostFnError{HostFnErrorCode::ValidationFailure}) {
@@ -625,7 +637,8 @@ TEST_F(NativeContractTest, ExactGasExhaustionErrorPrecedence)
                            "stay ValidationFailure";
           co_return InvokeError{InvokeErrorCode::Deterministic};
         }
-        auto unrecoverable = co_await invoke_consumer(3, fatal_outputs);
+        auto unrecoverable =
+            co_await invoke_consumer(3, kChildGas, fatal_outputs);
         if (unrecoverable.has_value() ||
             unrecoverable.error() !=
                 HostFnError{HostFnErrorCode::Unrecoverable}) {

@@ -3193,11 +3193,11 @@ TEST_F(TryInvokeTest, InvokeErrorHandling)
   fns_caller.emplace(
       0, [=](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
         Calldata calldata = {};
-        // 1. try_invoke on a missing contract
+        // 1. try_invoke on a missing contract, with enough gas to look it up
         {
           CopyableInvokeInputs inputs{
               .entrypoint_id = 0,
-              .gas_limit = 1000,
+              .gas_limit = kDBRPCCost + 1000,
               .flags = std::to_underlying(InvokeFlag::TryInvoke),
           };
           auto res = co_await ctx.syscall<SyscallNo::kInvoke>(
@@ -3211,11 +3211,11 @@ TEST_F(TryInvokeTest, InvokeErrorHandling)
           }
         }
         // 2. try_invoke on error_contract, but with a method that does not
-        // exist
+        // exist. This child pays for loading error_contract.
         {
           CopyableInvokeInputs inputs{
               .entrypoint_id = 999,
-              .gas_limit = 1000,
+              .gas_limit = kContractLoadGas + 1000,
               .flags = std::to_underlying(InvokeFlag::TryInvoke),
           };
           CopyableInvokeOutputs outputs{};

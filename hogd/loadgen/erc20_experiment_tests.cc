@@ -338,7 +338,7 @@ TEST_F(ERC20ExperimentTest, Ed25519ExperimentKeepsItsBytes)
   EXPECT_EQ(hex(sha256(result->genesis_ceremony_txs)),
             "78b73938744d982a23ef65f016f812fe84259e0d2cf9ebd840569194dbb4b7d9");
   EXPECT_EQ(hex(sha256(result->initialization_txs)),
-            "05f39d0af45819b9cee4f7422fc25a304912ef403a7b19282f8b7256cc4f0a1f");
+            "0102608a3d98c1ae8667358942b888ed2bdad6fc24d3632aa5d3f8625c656415");
 }
 
 } // namespace hogd

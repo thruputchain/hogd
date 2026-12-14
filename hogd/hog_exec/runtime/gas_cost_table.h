@@ -102,7 +102,8 @@ constexpr static uint64_t kVerifySignatureMlDsa65BlockCost = 160;
 // limits; reachability of these occupancies is not established.
 constexpr static uint64_t kStorageAccessCost = 150;
 
-// One read from hog_db, charged wherever an item view loads.
+// One read from hog_db, charged wherever an item view loads, and for each
+// contract deployment and code a transaction loads.
 //
 // A load is the transaction's first touch of that key: the view is created
 // from the frame walk and populated once, and every later touch in the same
