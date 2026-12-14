@@ -138,12 +138,9 @@ public:
     std::ignore = co_await MempoolEventRpc::wait_for_registration();
     event_sched_client_ = std::make_unique<event_sched_client_t>(
         co_await MempoolEventRpc::get_client());
-    for (size_t i = 0; i < kNumClientsPerExecutor; ++i) {
-      auto clients = co_await MempoolExecutorRpc::get_clients(num_exec_shards_);
-      for (auto &client : clients) {
-        exec_clients_.push_back(std::move(client));
-      }
-    }
+    exec_clients_ =
+        co_await MempoolExecutorRpc::get_clients(num_exec_shards_,
+                                                 kNumClientsPerExecutor);
     co_await Health::instance().set_status(Health::Status::kOk);
     ready_.store(true, std::memory_order_release);
     ready_waiters_.store(true);
@@ -847,6 +844,15 @@ private:
     num_validations_in_progress_.broadcast(&default_threadpool());
   }
 
+  // The first client to each executor, for the per-block calls (open,
+  // finish): the executor keeps one state per block, whichever connection a
+  // call came on, so each executor gets each of those once.
+  x23::span<exec_sched_client_t> one_client_per_executor()
+  {
+    return x23::span<exec_sched_client_t>(exec_clients_)
+        .first(exec_clients_.size() / kNumClientsPerExecutor);
+  }
+
   MempoolDbRpc *db_rpc_;
   MempoolAuthRpc *auth_rpc_;
   const NetworkHash network_hash_;
@@ -855,6 +861,8 @@ private:
 
   std::unique_ptr<coord_sched_client_t> coord_client_;
   std::shared_ptr<db_sched_client_t> db_sched_client_;
+  // [kNumClientsPerExecutor] connections to each of n executors; client [i]
+  // reaches executor [i % n]. Batches spread over all of them.
   x23::Vec<exec_sched_client_t> exec_clients_;
   std::unique_ptr<event_sched_client_t> event_sched_client_;
   std::function<void(BlockID, size_t)> finish_executor_started_test_hook_;
