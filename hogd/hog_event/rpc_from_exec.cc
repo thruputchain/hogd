@@ -12,67 +12,53 @@
 
 namespace hogd {
 
-x23::Async<RPCError>
+RPCError
 EventExecRpc::eventexecutor_open_block(BlockID block_id)
 {
   debug("eventexecutor_open_block: block_id={}", block_id);
-  auto context = co_await ctx_.get_context(block_id);
+  auto context = ctx_.get_context(block_id);
   if (!context) {
     info("eventexecutor_open_block: block_id={} bad_block_id", block_id);
-    co_return RPCError::kRPCBadBlockID;
+    return RPCError::kRPCBadBlockID;
   }
 
   context->executor_open_block();
 
   if (context.release_reference()) [[unlikely]] {
-    co_await ctx_.gc_context(block_id);
+    ctx_.gc_context(block_id);
   }
 
   debug("eventexecutor_open_block: block_id={} done", block_id);
-  co_return RPCError::kRPCNone;
+  return RPCError::kRPCNone;
 }
 
-x23::Async<RPCError>
+RPCError
 EventExecRpc::eventexecutor_close_block(BlockID block_id)
 {
   debug("eventexecutor_close_block: block_id={}", block_id);
-  auto context = co_await ctx_.get_context(block_id);
+  auto context = ctx_.get_context(block_id);
   if (!context) {
     info("eventexecutor_close_block: block_id={} bad_block_id", block_id);
-    co_return RPCError::kRPCBadBlockID;
+    return RPCError::kRPCBadBlockID;
   }
 
   context->executor_close_block();
 
   if (context.release_reference()) [[unlikely]] {
-    co_await ctx_.gc_context(block_id);
+    ctx_.gc_context(block_id);
   }
 
   debug("eventexecutor_close_block: block_id={} done", block_id);
-  co_return RPCError::kRPCNone;
+  return RPCError::kRPCNone;
 }
 
 x23::MaybeAsync<RPCError>
 EventExecRpc::eventexecutor_emit_event(BlockID block_id,
                                        TransactionID /*unused*/,
-                                       TxEventLog event_log,
-                                       ProposedTransaction proposed_tx)
+                                       const TxEventLog &event_log,
+                                       const ProposedTransaction &proposed_tx)
 {
   auto context = ctx_.get_context(block_id);
-  if (!context.has_value()) [[unlikely]] {
-    // Moved, not copied: nothing may throw while the lookup is in flight.
-    return emit_event_after_lookup(block_id, std::move(context),
-                                   std::move(event_log),
-                                   std::move(proposed_tx));
-  }
-  return emit_event_with_context(block_id, context(), event_log, proposed_tx);
-}
-
-x23::MaybeAsync<RPCError>
-EventExecRpc::emit_event_with_context(
-    BlockID block_id, PerThreadARCRef<EventBlockContext> context,
-    const TxEventLog &event_log, const ProposedTransaction &proposed_tx)
-{
   if (!context) {
     return RPCError::kRPCBadBlockID;
   }
@@ -87,22 +73,11 @@ EventExecRpc::emit_event_with_context(
   }
 
   const RPCError result =
-      added() ? RPCError::kRPCNone : RPCError::kRPCBadBlockID;
+      added.value() ? RPCError::kRPCNone : RPCError::kRPCBadBlockID;
   if (context.release_reference()) [[unlikely]] {
-    return gc_context_then(block_id, result);
+    ctx_.gc_context(block_id);
   }
   return result;
-}
-
-x23::Async<RPCError>
-EventExecRpc::emit_event_after_lookup(
-    BlockID block_id,
-    x23::MaybeAsync<PerThreadARCRef<EventBlockContext>> lookup,
-    TxEventLog event_log, ProposedTransaction proposed_tx) noexcept
-{
-  auto context = co_await lookup;
-  co_return co_await emit_event_with_context(block_id, std::move(context),
-                                             event_log, proposed_tx);
 }
 
 x23::Async<RPCError>
@@ -112,16 +87,9 @@ EventExecRpc::emit_event_after_flush(BlockID block_id,
 {
   const bool ok = co_await added;
   if (context.release_reference()) [[unlikely]] {
-    co_await ctx_.gc_context(block_id);
+    ctx_.gc_context(block_id);
   }
   co_return ok ? RPCError::kRPCNone : RPCError::kRPCBadBlockID;
-}
-
-x23::Async<RPCError>
-EventExecRpc::gc_context_then(BlockID block_id, RPCError result)
-{
-  co_await ctx_.gc_context(block_id);
-  co_return result;
 }
 
 RPCError
