@@ -28,7 +28,6 @@
 #include "hogd/hog_db/item_change.h"
 #include "hogd/hog_db/item_lock.h"
 #include "hogd/hog_db/item_lock/concepts.h"
-#include "hogd/hog_db/item_lock/pointer_lock.h"
 #include "hogd/hog_db/status.h"
 #include "hogd/ramdb/db.h"
 #include "hogd/storage_cost/storage_cost_model.h"
@@ -311,9 +310,9 @@ TEST(OutboxItemLockTest, ConcurrentInsertersCommitWithoutCost)
   ASSERT_TRUE(ca.has_value());
   EXPECT_EQ(*ca, 0);
 
-  auto const *outbox = lock.get_inner<PointerLock<OutboxLock>>();
+  auto const *outbox = lock.get_inner<OutboxLock>();
   ASSERT_NE(outbox, nullptr);
-  EXPECT_EQ(outbox->get()->committed_message_count(), 3U);
+  EXPECT_EQ(outbox->committed_message_count(), 3U);
 }
 
 TEST(OutboxItemLockTest, ProposerLimitHoldsAfterFinalize)

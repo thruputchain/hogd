@@ -34,6 +34,10 @@
 
 namespace hogd {
 
+// OutboxLock is held inline in ItemLock, so it must be no bigger than the
+// largest inline lock, or it would widen every ItemLock.
+static_assert(sizeof(OutboxLock) <= sizeof(NNInt128Lock));
+
 class ItemLock {
 public:
   ItemLock(int128_t snapshot_cost) : snapshot_cost_(snapshot_cost) {}
@@ -190,7 +194,7 @@ private:
   std::variant<std::monostate, ExclusiveLock, BytestringLock, NNInt128Lock,
                BalanceLock, DeletionLock, NewContractLock, NewDeploymentLock,
                PointerLock<AuthLock>, PointerLock<ReplayCacheLock>,
-               PointerLock<RetrocausalQueueLock>, PointerLock<OutboxLock>>
+               PointerLock<RetrocausalQueueLock>, OutboxLock>
       lock_contents_ = std::monostate{};
   // Returns true if the snapshot type has auxiliary keys that need cleanup
   // when the committed type differs. Currently only RCQ qualifies (it has

@@ -599,7 +599,7 @@ ItemLock::prepare_lock_contents(const ItemChange *after,
 
   if (after->is_outbox()) {
     // Outboxes have no snapshot: every block starts from an empty outbox.
-    lock_contents_.emplace<PointerLock<OutboxLock>>();
+    lock_contents_.emplace<OutboxLock>();
     return;
   }
 

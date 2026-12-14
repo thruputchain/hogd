@@ -1,7 +1,6 @@
 #pragma once
 
 #include <cstdint>
-#include <mutex>
 #include <vector>
 
 #include "hogd/base/types.h"
@@ -9,6 +8,7 @@
 #include "hogd/hog_db/item_lock/concepts.h"
 #include "hogd/hog_db/status.h"
 #include "outbound_queue.hh"
+#include "x23/testlock.h"
 
 namespace hogd {
 
@@ -47,7 +47,7 @@ public:
   uint64_t committed_message_count() const;
 
 private:
-  mutable std::mutex mtx_;
+  mutable x23::TestLock mtx_;
 
   // Messages of every transaction that holds this lock, committed or not.
   // When proposing, never exceeds the block's limit.
