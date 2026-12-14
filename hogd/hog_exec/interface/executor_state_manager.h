@@ -3,6 +3,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -38,6 +39,10 @@ public:
   // appropriate, call gc_executor_context().
   x23::MaybeAsync<PerThreadARC<ExecutorContext> *>
   get_executor_context(BlockID block_id);
+  // get_executor_context() from this thread's context cache alone: nullopt on
+  // a miss, and nullptr if the context is cached but closing. Never waits.
+  std::optional<PerThreadARC<ExecutorContext> *>
+  find_cached_executor_context(BlockID block_id);
 
   // return ExecResultOk if successful, or ExecResultSystemError if
   // the block_id already exists and is of a different mode.
@@ -125,17 +130,25 @@ private:
   EventServerProxy event_server_proxy_;
 };
 
+inline std::optional<PerThreadARC<ExecutorContext> *>
+ExecutorStateManager::find_cached_executor_context(BlockID block_id)
+{
+  std::scoped_lock g(context_cache_->lock_);
+  auto it = context_cache_->contexts_.find(block_id);
+  if (it == context_cache_->contexts_.end()) {
+    return std::nullopt;
+  }
+  if (!it->second->try_acquire_reference()) [[unlikely]] {
+    return nullptr;
+  }
+  return it->second;
+}
+
 inline x23::MaybeAsync<PerThreadARC<ExecutorContext> *>
 ExecutorStateManager::get_executor_context(BlockID block_id)
 {
-  {
-    std::scoped_lock g(context_cache_->lock_);
-    if (auto it = context_cache_->contexts_.find(block_id);
-        it != context_cache_->contexts_.end()) {
-      if (!it->second->try_acquire_reference()) [[unlikely]]
-        return {nullptr};
-      return {it->second};
-    }
+  if (auto cached = find_cached_executor_context(block_id)) {
+    return *cached;
   }
   return get_executor_context_slow(block_id);
 }

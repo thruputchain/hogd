@@ -27,11 +27,13 @@ ExecutorMempoolRpc::try_get_context(BlockID block_id, ExecutionMode mode)
     return ContextStatus{nullptr};
   }
 
-  auto lookup = executor_states_->get_executor_context(block_id);
-  if (!lookup.has_value()) [[unlikely]] {
-    return try_get_context_slow(block_id, mode, std::move(lookup));
+  auto cached = executor_states_->find_cached_executor_context(block_id);
+  if (!cached) [[unlikely]] {
+    // The lookup may wait, so it starts inside the coroutine that awaits it:
+    // nothing is in flight while that coroutine's frame is allocated.
+    return try_get_context_slow(block_id, mode);
   }
-  return check_context_mode(block_id, mode, lookup());
+  return check_context_mode(block_id, mode, *cached);
 }
 
 x23::MaybeAsync<ExecutorMempoolRpc::ContextStatus>
@@ -51,11 +53,9 @@ ExecutorMempoolRpc::check_context_mode(BlockID block_id, ExecutionMode mode,
 }
 
 x23::Async<ExecutorMempoolRpc::ContextStatus>
-ExecutorMempoolRpc::try_get_context_slow(
-    BlockID block_id, ExecutionMode mode,
-    x23::MaybeAsync<PerThreadARC<ExecutorContext> *> lookup)
+ExecutorMempoolRpc::try_get_context_slow(BlockID block_id, ExecutionMode mode)
 {
-  auto *ctx = co_await lookup;
+  auto *ctx = co_await executor_states_->get_executor_context(block_id);
   co_return co_await check_context_mode(block_id, mode, ctx);
 }
 
