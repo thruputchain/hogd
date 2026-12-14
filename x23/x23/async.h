@@ -839,8 +839,9 @@ private:
   awaitable_type *asyncp() noexcept { return get_if<0>(this); }
   decltype(auto) awaiter() noexcept { return detail::get_awaiter(*asyncp()); }
 
+  // Sigh: noexcept, or a failed frame alloc would destroy a live Async.
   template<typename R, typename F>
-  static Async<R> transform_pending(MaybeAsync pending, F f)
+  static Async<R> transform_pending(MaybeAsync pending, F f) noexcept
   {
     co_return std::invoke(std::move(f), co_await pending);
   }

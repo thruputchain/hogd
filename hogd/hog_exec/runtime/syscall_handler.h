@@ -613,10 +613,12 @@ private:
 
   // get_contract_hash() after a deployment-cache miss, and the shared tail of
   // both its paths.
+  // Sigh: noexcept, or a failed frame alloc would destroy a live Async.
   x23::Async<SystemStatus<SyscallStatus<SHA256Hash>>>
   finish_contract_hash_lookup(
       ContractAddress lookup_addr,
-      x23::MaybeAsync<SystemStatus<const DeployedContractHash *>> lookup);
+      x23::MaybeAsync<SystemStatus<const DeployedContractHash *>>
+          lookup) noexcept;
   SystemStatus<SyscallStatus<SHA256Hash>> contract_hash_from_lookup(
       ContractAddress const &lookup_addr,
       SystemStatus<const DeployedContractHash *> const &deployed_expect);

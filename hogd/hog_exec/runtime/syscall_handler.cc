@@ -1530,7 +1530,7 @@ SystemCallHandler::get_contract_hash(ContractAddress const *addr)
 x23::Async<SystemStatus<SyscallStatus<SHA256Hash>>>
 SystemCallHandler::finish_contract_hash_lookup(
     ContractAddress lookup_addr,
-    x23::MaybeAsync<SystemStatus<const DeployedContractHash *>> lookup)
+    x23::MaybeAsync<SystemStatus<const DeployedContractHash *>> lookup) noexcept
 {
   SystemStatus<const DeployedContractHash *> deployed_expect;
   try {
