@@ -18,6 +18,7 @@
 #include "hogd/hog_exec/shared.h"
 #include "rpc_types.hh"
 #include "x23/async.h"
+#include "x23/cleanup.h"
 
 namespace hogd {
 
@@ -64,31 +65,32 @@ ExecutorStateManager::open_block(BlockID new_block_id, ExecutionMode mode,
     }
   }
 
+  // Gives the claim back on any exit before the block is published, a thrown
+  // RPC failure included.
+  x23::Defer release_claim([&] {
+    std::scoped_lock g(active_blocks_lock_);
+    opening_blocks_.erase(new_block_id);
+  });
+
   // The tip load and event-server open run with no lock held. The block is
   // published only once both succeed, so lookups never see it half open.
   std::unique_ptr<StorageSnapshotCache> snapshot_cache =
       get_snapshot_cache(new_block_id, block_execution);
-  auto fail = [&] {
-    {
-      std::scoped_lock g(active_blocks_lock_);
-      opening_blocks_.erase(new_block_id);
-    }
-    recycle_snapshot_cache(std::move(snapshot_cache));
-    return ExecResult::ExecResultSystemError;
-  };
 
   auto load_db_tip_res = co_await snapshot_cache->load_db_tip();
   if (!load_db_tip_res.has_value()) [[unlikely]] {
     error("Failed to load db tip for block {}: {}", new_block_id,
           load_db_tip_res.error());
-    co_return fail();
+    recycle_snapshot_cache(std::move(snapshot_cache));
+    co_return ExecResult::ExecResultSystemError;
   }
 
   // Notify event server that we've opened a block
   auto open_res = co_await event_server_proxy_.open_block(new_block_id);
   if (!open_res.has_value()) [[unlikely]] {
     error("Failed to notify event server of block open: {}", new_block_id);
-    co_return fail();
+    recycle_snapshot_cache(std::move(snapshot_cache));
+    co_return ExecResult::ExecResultSystemError;
   }
 
   {
@@ -100,6 +102,7 @@ ExecutorStateManager::open_block(BlockID new_block_id, ExecutionMode mode,
                                                  std::move(snapshot_cache),
                                                  event_server_proxy_));
   }
+  release_claim.release();
   trace("Opened block {} in mode {}", new_block_id, mode);
   co_return ExecResult::ExecResultOK;
 }
