@@ -13,6 +13,7 @@
 #include "hogd/hog_exec/common/status.h"
 #include "hogd/hog_exec/components/execution_mode.h"
 #include "hogd/hog_exec/interface/executor_context.h"
+#include "hogd/hog_exec/interface/executor_state_manager.h"
 #include "rpc_types.hh"
 #include "transaction.hh"
 #include "x23/async.h"
