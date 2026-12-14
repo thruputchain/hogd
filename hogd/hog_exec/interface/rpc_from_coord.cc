@@ -13,7 +13,6 @@
 #include "hogd/hog_exec/common/status.h"
 #include "hogd/hog_exec/components/execution_mode.h"
 #include "hogd/hog_exec/interface/executor_context.h"
-#include "hogd/hog_exec/interface/executor_state_manager.h"
 #include "rpc_types.hh"
 #include "transaction.hh"
 #include "x23/async.h"
@@ -28,13 +27,11 @@ ExecutorMempoolRpc::try_get_context(BlockID block_id, ExecutionMode mode)
     return ContextStatus{nullptr};
   }
 
-  using Outcome = ExecutorStateManager::CachedContextLookup::Outcome;
-  const auto cached = executor_states_->find_cached_executor_context(block_id);
-  if (cached.outcome == Outcome::kMiss) [[unlikely]] {
-    // The waiting lookup starts inside the coroutine that awaits it.
-    return try_get_context_slow(block_id, mode);
+  auto lookup = executor_states_->get_executor_context(block_id);
+  if (!lookup.has_value()) [[unlikely]] {
+    return try_get_context_slow(block_id, mode, std::move(lookup));
   }
-  return check_context_mode(block_id, mode, cached.ctx);
+  return check_context_mode(block_id, mode, lookup());
 }
 
 x23::MaybeAsync<ExecutorMempoolRpc::ContextStatus>
@@ -54,9 +51,11 @@ ExecutorMempoolRpc::check_context_mode(BlockID block_id, ExecutionMode mode,
 }
 
 x23::Async<ExecutorMempoolRpc::ContextStatus>
-ExecutorMempoolRpc::try_get_context_slow(BlockID block_id, ExecutionMode mode)
+ExecutorMempoolRpc::try_get_context_slow(
+    BlockID block_id, ExecutionMode mode,
+    x23::MaybeAsync<PerThreadARC<ExecutorContext> *> lookup) noexcept
 {
-  auto *ctx = co_await executor_states_->get_executor_context(block_id);
+  auto *ctx = co_await lookup;
   co_return co_await check_context_mode(block_id, mode, ctx);
 }
 

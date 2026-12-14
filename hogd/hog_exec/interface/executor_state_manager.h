@@ -38,15 +38,6 @@ public:
   // appropriate, call gc_executor_context().
   x23::MaybeAsync<PerThreadARC<ExecutorContext> *>
   get_executor_context(BlockID block_id);
-  // What find_cached_executor_context() found in this thread's context cache.
-  struct CachedContextLookup {
-    enum class Outcome { kMiss, kClosing, kAcquired };
-    Outcome outcome;
-    // The acquired reference; set only for kAcquired.
-    PerThreadARC<ExecutorContext> *ctx = nullptr;
-  };
-  // get_executor_context() from this thread's context cache alone. Never waits.
-  CachedContextLookup find_cached_executor_context(BlockID block_id);
 
   // return ExecResultOk if successful, or ExecResultSystemError if
   // the block_id already exists and is of a different mode.
@@ -134,29 +125,19 @@ private:
   EventServerProxy event_server_proxy_;
 };
 
-inline ExecutorStateManager::CachedContextLookup
-ExecutorStateManager::find_cached_executor_context(BlockID block_id)
-{
-  using enum CachedContextLookup::Outcome;
-  std::scoped_lock g(context_cache_->lock_);
-  auto it = context_cache_->contexts_.find(block_id);
-  if (it == context_cache_->contexts_.end()) {
-    return {.outcome = kMiss};
-  }
-  if (!it->second->try_acquire_reference()) [[unlikely]] {
-    return {.outcome = kClosing};
-  }
-  return {.outcome = kAcquired, .ctx = it->second};
-}
-
 inline x23::MaybeAsync<PerThreadARC<ExecutorContext> *>
 ExecutorStateManager::get_executor_context(BlockID block_id)
 {
-  const CachedContextLookup cached = find_cached_executor_context(block_id);
-  if (cached.outcome == CachedContextLookup::Outcome::kMiss) {
-    return get_executor_context_slow(block_id);
+  {
+    std::scoped_lock g(context_cache_->lock_);
+    if (auto it = context_cache_->contexts_.find(block_id);
+        it != context_cache_->contexts_.end()) {
+      if (!it->second->try_acquire_reference()) [[unlikely]]
+        return {nullptr};
+      return {it->second};
+    }
   }
-  return cached.ctx;
+  return get_executor_context_slow(block_id);
 }
 
 } // namespace hogd
