@@ -19,30 +19,55 @@
 
 namespace hogd {
 
-x23::Async<SystemStatus<PerThreadARC<ExecutorContext> *>>
+x23::MaybeAsync<ExecutorMempoolRpc::ContextStatus>
 ExecutorMempoolRpc::try_get_context(BlockID block_id, ExecutionMode mode)
 {
   if (!initialize_check()) [[unlikely]] {
     warn("ExecutorMempoolRpc: accessing context before initialization");
-    co_return nullptr;
+    return ContextStatus{nullptr};
   }
 
-  auto *ctx = co_await executor_states_->get_executor_context(block_id);
-  if (!ctx) {
-    co_return nullptr;
+  auto lookup = executor_states_->get_executor_context(block_id);
+  if (!lookup.has_value()) [[unlikely]] {
+    return try_get_context_slow(block_id, mode, std::move(lookup));
   }
-  if (ctx->get().mode() != mode) {
+  return check_context_mode(block_id, mode, lookup());
+}
+
+x23::MaybeAsync<ExecutorMempoolRpc::ContextStatus>
+ExecutorMempoolRpc::check_context_mode(BlockID block_id, ExecutionMode mode,
+                                       PerThreadARC<ExecutorContext> *ctx)
+{
+  if (!ctx) {
+    return ContextStatus{nullptr};
+  }
+  if (ctx->get().mode() != mode) [[unlikely]] {
     warn("Expected executor context for block {} to be in {} mode, but found "
          "in {} mode",
          block_id, mode, ctx->get().mode());
-    if (auto rel = co_await release_context(block_id, ctx); !rel.has_value())
-        [[unlikely]] {
-      co_return rel.error();
-    }
-    co_return nullptr;
+    return release_mismatched_context(block_id, ctx);
   }
+  return ContextStatus{ctx};
+}
 
-  co_return ctx;
+x23::Async<ExecutorMempoolRpc::ContextStatus>
+ExecutorMempoolRpc::try_get_context_slow(
+    BlockID block_id, ExecutionMode mode,
+    x23::MaybeAsync<PerThreadARC<ExecutorContext> *> lookup)
+{
+  auto *ctx = co_await lookup;
+  co_return co_await check_context_mode(block_id, mode, ctx);
+}
+
+x23::Async<ExecutorMempoolRpc::ContextStatus>
+ExecutorMempoolRpc::release_mismatched_context(
+    BlockID block_id, PerThreadARC<ExecutorContext> *ctx)
+{
+  if (auto rel = co_await release_context(block_id, ctx); !rel.has_value())
+      [[unlikely]] {
+    co_return rel.error();
+  }
+  co_return nullptr;
 }
 
 x23::Async<ExecProposeResult>
