@@ -3,7 +3,6 @@
 #include <limits>
 #include <memory>
 #include <mutex>
-#include <optional>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -39,10 +38,15 @@ public:
   // appropriate, call gc_executor_context().
   x23::MaybeAsync<PerThreadARC<ExecutorContext> *>
   get_executor_context(BlockID block_id);
-  // get_executor_context() from this thread's context cache alone: nullopt on
-  // a miss, and nullptr if the context is cached but closing. Never waits.
-  std::optional<PerThreadARC<ExecutorContext> *>
-  find_cached_executor_context(BlockID block_id);
+  // What find_cached_executor_context() found in this thread's context cache.
+  struct CachedContextLookup {
+    enum class Outcome { kMiss, kClosing, kAcquired };
+    Outcome outcome;
+    // The acquired reference; set only for kAcquired.
+    PerThreadARC<ExecutorContext> *ctx = nullptr;
+  };
+  // get_executor_context() from this thread's context cache alone. Never waits.
+  CachedContextLookup find_cached_executor_context(BlockID block_id);
 
   // return ExecResultOk if successful, or ExecResultSystemError if
   // the block_id already exists and is of a different mode.
@@ -130,27 +134,29 @@ private:
   EventServerProxy event_server_proxy_;
 };
 
-inline std::optional<PerThreadARC<ExecutorContext> *>
+inline ExecutorStateManager::CachedContextLookup
 ExecutorStateManager::find_cached_executor_context(BlockID block_id)
 {
+  using enum CachedContextLookup::Outcome;
   std::scoped_lock g(context_cache_->lock_);
   auto it = context_cache_->contexts_.find(block_id);
   if (it == context_cache_->contexts_.end()) {
-    return std::nullopt;
+    return {.outcome = kMiss};
   }
   if (!it->second->try_acquire_reference()) [[unlikely]] {
-    return nullptr;
+    return {.outcome = kClosing};
   }
-  return it->second;
+  return {.outcome = kAcquired, .ctx = it->second};
 }
 
 inline x23::MaybeAsync<PerThreadARC<ExecutorContext> *>
 ExecutorStateManager::get_executor_context(BlockID block_id)
 {
-  if (auto cached = find_cached_executor_context(block_id)) {
-    return *cached;
+  const CachedContextLookup cached = find_cached_executor_context(block_id);
+  if (cached.outcome == CachedContextLookup::Outcome::kMiss) {
+    return get_executor_context_slow(block_id);
   }
-  return get_executor_context_slow(block_id);
+  return cached.ctx;
 }
 
 } // namespace hogd

@@ -27,13 +27,13 @@ ExecutorMempoolRpc::try_get_context(BlockID block_id, ExecutionMode mode)
     return ContextStatus{nullptr};
   }
 
-  auto cached = executor_states_->find_cached_executor_context(block_id);
-  if (!cached) [[unlikely]] {
-    // The lookup may wait, so it starts inside the coroutine that awaits it:
-    // nothing is in flight while that coroutine's frame is allocated.
+  using Outcome = ExecutorStateManager::CachedContextLookup::Outcome;
+  const auto cached = executor_states_->find_cached_executor_context(block_id);
+  if (cached.outcome == Outcome::kMiss) [[unlikely]] {
+    // The waiting lookup starts inside the coroutine that awaits it.
     return try_get_context_slow(block_id, mode);
   }
-  return check_context_mode(block_id, mode, *cached);
+  return check_context_mode(block_id, mode, cached.ctx);
 }
 
 x23::MaybeAsync<ExecutorMempoolRpc::ContextStatus>
