@@ -4,7 +4,6 @@
 #include <memory>
 #include <mutex>
 #include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -40,7 +39,7 @@ public:
   PerThreadARC<ExecutorContext> *get_executor_context(BlockID block_id);
 
   // Return ExecResultOK if successful, or ExecResultSystemError if the open
-  // fails or [block_id] was already opened: each block is opened once.
+  // fails. Each block is opened once; a second open panics.
   x23::Async<ExecResult> open_proposal(BlockID new_proposal_id,
                                        BlockExecutionContext block_execution);
   x23::Async<ExecResult> open_validation(BlockID new_validation_id,
@@ -90,14 +89,11 @@ private:
   using mutex_type = ThreadCheckedMutex<std::mutex>;
 #endif
 
-  // Guards active_blocks_ and opening_blocks_. Never held across a co_await,
-  // which ThreadCheckedMutex checks in debug builds.
+  // Guards active_blocks_. Never held across a co_await, which
+  // ThreadCheckedMutex checks in debug builds.
   mutex_type active_blocks_lock_;
 
   std::unordered_map<BlockID, ActiveBlock> active_blocks_;
-  // Blocks between open_block()'s claim on the id and their publication in
-  // active_blocks_.
-  std::unordered_set<BlockID> opening_blocks_;
   constexpr static size_t kMaxCachedSnapshotCaches = 16;
   // Not under active_blocks_lock_, so a cache can be returned without
   // queueing behind block opens.

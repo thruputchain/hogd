@@ -148,10 +148,9 @@ TEST_F(RpcOpenProposalBlockTest, TestOpenProposalBlockAfterInit)
 }
 
 //
-// A second open of an open block fails, and the block stays open until its
-// one finish_block.
+// An open block takes transactions until its finish_block.
 //
-TEST_F(RpcOpenProposalBlockTest, TestOpenProposalBlockTwiceFails)
+TEST_F(RpcOpenProposalBlockTest, TestOpenProposalBlockThenFinish)
 {
   BlockID test_block_id = 789;
 
@@ -164,10 +163,8 @@ TEST_F(RpcOpenProposalBlockTest, TestOpenProposalBlockTwiceFails)
   // Initialize the executor with a shard pointing to our mock database server
   rpc_server_->impl()->init(std::move(exec_result));
 
-  auto result1 = client_.executorsched_open_proposal_block(test_block_id,
-                                                           kTestBlockExecution);
-  auto result2 = client_.executorsched_open_proposal_block(test_block_id,
-                                                           kTestBlockExecution);
+  auto result = client_.executorsched_open_proposal_block(test_block_id,
+                                                          kTestBlockExecution);
 
   // open corresponding db block
   // Without this, the executor's calls to lookup deployed contracts will fail
@@ -177,8 +174,7 @@ TEST_F(RpcOpenProposalBlockTest, TestOpenProposalBlockTwiceFails)
   ASSERT_EQ(db_res, DbSchedResult::DbSchedResultOK)
       << "Failed to open db block";
 
-  EXPECT_EQ(result1, ExecResult::ExecResultOK);
-  EXPECT_EQ(result2, ExecResult::ExecResultSystemError);
+  EXPECT_EQ(result, ExecResult::ExecResultOK);
 
   // A transaction rooted at the undeployed zero address is never included:
   //   - with a non-expired uniquifier the body faults (no contract at the zero

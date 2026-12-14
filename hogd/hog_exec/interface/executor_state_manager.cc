@@ -4,7 +4,6 @@
 #include <chrono>
 #include <memory>
 #include <mutex>
-#include <tuple>
 #include <utility>
 
 #include "exec_result.hh"
@@ -18,7 +17,6 @@
 #include "hogd/hog_exec/shared.h"
 #include "rpc_types.hh"
 #include "x23/async.h"
-#include "x23/cleanup.h"
 
 namespace hogd {
 
@@ -54,24 +52,6 @@ x23::Async<ExecResult>
 ExecutorStateManager::open_block(BlockID new_block_id, ExecutionMode mode,
                                  BlockExecutionContext block_execution)
 {
-  {
-    std::scoped_lock g(active_blocks_lock_);
-    // The scheduler opens each block once per executor, so an id that is
-    // already opening, open or closing is a scheduler bug.
-    if (active_blocks_.contains(new_block_id) ||
-        !opening_blocks_.insert(new_block_id).second) {
-      error("Tried to open block {} twice", new_block_id);
-      co_return ExecResult::ExecResultSystemError;
-    }
-  }
-
-  // Gives the claim back on any exit before the block is published, a thrown
-  // RPC failure included.
-  x23::Defer release_claim([&] {
-    std::scoped_lock g(active_blocks_lock_);
-    opening_blocks_.erase(new_block_id);
-  });
-
   // The tip load and event-server open run with no lock held. The block is
   // published only once both succeed, so lookups never see it half open.
   std::unique_ptr<StorageSnapshotCache> snapshot_cache =
@@ -95,14 +75,15 @@ ExecutorStateManager::open_block(BlockID new_block_id, ExecutionMode mode,
 
   {
     std::scoped_lock g(active_blocks_lock_);
-    opening_blocks_.erase(new_block_id);
-    active_blocks_.emplace(std::piecewise_construct,
-                           std::forward_as_tuple(new_block_id),
-                           std::forward_as_tuple(mode, new_block_id, db_proxy_,
-                                                 std::move(snapshot_cache),
-                                                 event_server_proxy_));
+    // The scheduler opens each block once per executor, so a second open is
+    // a scheduler bug: fail stop.
+    if (!active_blocks_
+             .try_emplace(new_block_id, mode, new_block_id, db_proxy_,
+                          std::move(snapshot_cache), event_server_proxy_)
+             .second) [[unlikely]] {
+      panic("Tried to open block {} twice", new_block_id);
+    }
   }
-  release_claim.release();
   trace("Opened block {} in mode {}", new_block_id, mode);
   co_return ExecResult::ExecResultOK;
 }
