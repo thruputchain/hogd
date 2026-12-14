@@ -13,6 +13,7 @@
 #include "hogd/base/xdr_util.h"
 #include "hogd/hog_mempool/rpc_from_coord.h"
 #include "hogd/hog_mempool/scheduler.h"
+#include "hogd/metrics/health.h"
 #include "hogd/version.h"
 #include "network.hh"
 #include "parallel.hh"
@@ -22,6 +23,7 @@
 #include "transaction.hh"
 #include "types.hh"
 #include "x23/async.h"
+#include "x23/sockio.h"
 #include "x23/vec.h"
 #include "x23/x23.h"
 
@@ -101,6 +103,15 @@ class MempoolGatewayServer : public RpcServer<MempoolGatewayRpc> {
 public:
   explicit MempoolGatewayServer(MempoolCoordinatorRpc *coord) : RpcServer(coord)
   {}
+
+  // The standalone daemon opens the gateway after runtime activation.
+  // The embedded devnode binds it earlier and publishes its own readiness.
+  uint16_t start_serving(const x23::HostPort &addr)
+  {
+    const uint16_t port = start_server(addr);
+    Health::instance().set_status(Health::Status::kOk)();
+    return port;
+  }
 };
 
 } // namespace hogd
