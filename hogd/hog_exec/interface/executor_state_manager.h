@@ -82,12 +82,6 @@ private:
     int open_block_count{1};
   };
 
-  // Another open of a published block: bumps its count if the open agrees
-  // with it and it is not closing. Caller holds active_blocks_lock_.
-  static ExecResult reopen_locked(ActiveBlock &block, BlockID block_id,
-                                  ExecutionMode mode,
-                                  BlockExecutionContext const &block_execution);
-
 #ifdef NDEBUG
   using mutex_type = std::mutex;
 #else
@@ -97,6 +91,14 @@ private:
   // Guards active_blocks_. Never held across a co_await, which
   // ThreadCheckedMutex checks in debug builds.
   mutex_type active_blocks_lock_;
+
+  // open_block() of a block that is already in active_blocks_: bumps its
+  // count if the open agrees with it and it is not closing. [lock] is the
+  // held active_blocks_lock_.
+  static ExecResult open_existing(ActiveBlock &block, BlockID block_id,
+                                  ExecutionMode mode,
+                                  BlockExecutionContext const &block_execution,
+                                  std::scoped_lock<mutex_type> const &lock);
 
   std::unordered_map<BlockID, ActiveBlock> active_blocks_;
   constexpr static size_t kMaxCachedSnapshotCaches = 16;

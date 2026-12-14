@@ -50,9 +50,10 @@ ExecutorStateManager::get_executor_context(BlockID block_id)
 }
 
 ExecResult
-ExecutorStateManager::reopen_locked(
+ExecutorStateManager::open_existing(
     ActiveBlock &block, BlockID block_id, ExecutionMode mode,
-    BlockExecutionContext const &block_execution)
+    BlockExecutionContext const &block_execution,
+    std::scoped_lock<mutex_type> const & /*lock*/)
 {
   if (block.context.get().mode() != mode) {
     return ExecResult::ExecResultSystemError;
@@ -85,7 +86,8 @@ ExecutorStateManager::open_block(BlockID new_block_id, ExecutionMode mode,
     std::scoped_lock g(active_blocks_lock_);
     if (auto it = active_blocks_.find(new_block_id);
         it != active_blocks_.end()) {
-      co_return reopen_locked(it->second, new_block_id, mode, block_execution);
+      co_return open_existing(it->second, new_block_id, mode, block_execution,
+                              g);
     }
   }
 
@@ -118,7 +120,8 @@ ExecutorStateManager::open_block(BlockID new_block_id, ExecutionMode mode,
     std::scoped_lock g(active_blocks_lock_);
     if (auto it = active_blocks_.find(new_block_id);
         it != active_blocks_.end()) {
-      result = reopen_locked(it->second, new_block_id, mode, block_execution);
+      result =
+          open_existing(it->second, new_block_id, mode, block_execution, g);
       unused_cache = std::move(snapshot_cache);
     }
     else {
