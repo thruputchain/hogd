@@ -9,7 +9,6 @@
 
 #include "exec_result.hh"
 #include "hogd/base/log.h"
-#include "hogd/base/perthread.h"
 #include "hogd/base/perthread_arc.h"
 #include "hogd/base/thread_checked_mutex.h"
 #include "hogd/base/types.h"
@@ -102,17 +101,7 @@ private:
   x23::MVar<std::vector<std::unique_ptr<StorageSnapshotCache>>>
       free_snapshot_caches_;
 
-  struct ContextCache {
-    std::mutex lock_;
-    std::unordered_map<BlockID, PerThreadARC<ExecutorContext> *> contexts_;
-
-    ContextCache() = default;
-    ContextCache(ContextCache &&cache) noexcept
-      : contexts_(std::move(cache.contexts_))
-    {}
-  };
-
-  PerThread<ContextCache> context_cache_;
+  PerThreadARCCache<BlockID, ExecutorContext> context_cache_;
 
   DatabaseProxy db_proxy_;
   EventServerProxy event_server_proxy_;
@@ -121,14 +110,13 @@ private:
 inline PerThreadARC<ExecutorContext> *
 ExecutorStateManager::get_executor_context(BlockID block_id)
 {
-  {
-    std::scoped_lock g(context_cache_->lock_);
-    if (auto it = context_cache_->contexts_.find(block_id);
-        it != context_cache_->contexts_.end()) {
-      if (!it->second->try_acquire_reference()) [[unlikely]]
-        return nullptr;
-      return it->second;
-    }
+  if (auto cached =
+          context_cache_.visit(block_id,
+                               [](PerThreadARC<ExecutorContext> &ctx) {
+                                 return ctx.try_acquire_reference() ? &ctx
+                                                                    : nullptr;
+                               })) {
+    return *cached;
   }
   return get_executor_context_slow(block_id);
 }

@@ -30,10 +30,7 @@ ExecutorStateManager::get_executor_context_slow(BlockID block_id)
     return nullptr;
   }
   // cache in threadlocal so we avoid contention on the active_blocks_ map
-  {
-    std::scoped_lock cache_guard(context_cache_->lock_);
-    context_cache_->contexts_.emplace(block_id, &it->second.context);
-  }
+  context_cache_.insert(block_id, &it->second.context);
   return &it->second.context;
 }
 
@@ -185,11 +182,7 @@ ExecutorStateManager::gc_executor_context(BlockID block_id)
   std::unique_ptr<StorageSnapshotCache> snapshot_cache;
   {
     std::scoped_lock g(active_blocks_lock_);
-    auto ul = context_cache_.lock_threads();
-    context_cache_.for_each(ul, [block_id](ContextCache &cache) {
-      std::scoped_lock cache_guard(cache.lock_);
-      cache.contexts_.erase(block_id);
-    });
+    context_cache_.erase(block_id);
     auto it = active_blocks_.find(block_id);
     CHECK(it != active_blocks_.end());
     snapshot_cache = it->second.context.get().extract_snapshot_cache();
