@@ -21,19 +21,8 @@
 namespace hogd {
 
 PerThreadARC<ExecutorContext> *
-ExecutorStateManager::get_executor_context(BlockID block_id)
+ExecutorStateManager::get_executor_context_slow(BlockID block_id)
 {
-  {
-    std::scoped_lock g(context_cache_->lock_);
-    if (auto it = context_cache_->contexts_.find(block_id);
-        it != context_cache_->contexts_.end()) {
-      if (!it->second->try_acquire_reference()) [[unlikely]] {
-        return nullptr;
-      }
-      return it->second;
-    }
-  }
-
   std::scoped_lock g(active_blocks_lock_);
   auto it = active_blocks_.find(block_id);
   if (it == active_blocks_.end() ||

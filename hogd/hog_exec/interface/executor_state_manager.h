@@ -62,6 +62,8 @@ private:
   x23::Async<ExecResult> open_block(BlockID block_id, ExecutionMode mode,
                                     BlockExecutionContext block_execution);
 
+  PerThreadARC<ExecutorContext> *get_executor_context_slow(BlockID block_id);
+
   // Resets the cache, freeing each entry the block loaded, and keeps it for a
   // later block. Must not run under active_blocks_lock_.
   void
@@ -115,5 +117,20 @@ private:
   DatabaseProxy db_proxy_;
   EventServerProxy event_server_proxy_;
 };
+
+inline PerThreadARC<ExecutorContext> *
+ExecutorStateManager::get_executor_context(BlockID block_id)
+{
+  {
+    std::scoped_lock g(context_cache_->lock_);
+    if (auto it = context_cache_->contexts_.find(block_id);
+        it != context_cache_->contexts_.end()) {
+      if (!it->second->try_acquire_reference()) [[unlikely]]
+        return nullptr;
+      return it->second;
+    }
+  }
+  return get_executor_context_slow(block_id);
+}
 
 } // namespace hogd
