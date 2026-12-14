@@ -31,7 +31,7 @@ ExecutorMempoolRpc::try_get_context(BlockID block_id, ExecutionMode mode)
   if (!lookup.has_value()) [[unlikely]] {
     return try_get_context_slow(block_id, mode, std::move(lookup));
   }
-  return check_context_mode(block_id, mode, lookup.value());
+  return check_context_mode(block_id, mode, lookup());
 }
 
 x23::MaybeAsync<ExecutorMempoolRpc::ContextStatus>
