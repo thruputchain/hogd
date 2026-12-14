@@ -24,8 +24,8 @@ public:
 
   x23::MaybeAsync<RPCError>
   eventexecutor_emit_event(BlockID block_id, TransactionID tx_id,
-                           const TxEventLog &event_log,
-                           const ProposedTransaction &proposed_tx);
+                           TxEventLog event_log,
+                           ProposedTransaction proposed_tx);
 
   RPCError eventexecutor_report_tx_failure(TransactionHash tx_hash,
                                            TxFailureDiagnostic diag);
@@ -34,14 +34,12 @@ private:
   x23::MaybeAsync<RPCError> emit_event_with_context(
       BlockID block_id, PerThreadARCRef<EventBlockContext> context,
       const TxEventLog &event_log, const ProposedTransaction &proposed_tx);
-  x23::Async<RPCError> emit_event_after_lookup(
-      BlockID block_id,
-      x23::MaybeAsync<PerThreadARCRef<EventBlockContext>> lookup,
-      TxEventLog event_log, ProposedTransaction proposed_tx);
+  x23::Async<RPCError> emit_event_after_lookup(BlockID block_id,
+                                               TxEventLog event_log,
+                                               ProposedTransaction proposed_tx);
   x23::Async<RPCError>
   emit_event_after_flush(BlockID block_id,
-                         PerThreadARCRef<EventBlockContext> context,
-                         x23::MaybeAsync<bool> added);
+                         PerThreadARCRef<EventBlockContext> context);
   x23::Async<RPCError> gc_context_then(BlockID block_id, RPCError result);
 
   EventRPCContext &ctx_;

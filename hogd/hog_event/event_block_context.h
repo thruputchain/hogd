@@ -216,6 +216,20 @@ public:
   // into the consensus event trie.
   x23::MaybeAsync<bool> add_event(const TxEventLog &event,
                                   const ProposedTransaction &body);
+
+  // What stage_event() did: whether the event was added, and whether this
+  // thread's staging buffer is now full and needs flush_full_buffer().
+  struct StagedEvent {
+    bool added;
+    bool needs_flush;
+  };
+  // add_event() up to the flush, which it leaves to the caller. Never waits.
+  StagedEvent stage_event(const TxEventLog &event,
+                          const ProposedTransaction &body);
+  // Writes out this thread's full staging buffer. Start it on the thread that
+  // staged the event, before anything waits: it takes the buffer from that
+  // thread's slot before it first suspends.
+  x23::Async<void> flush_full_buffer();
   SHA256Hash get_root_hash();
   x23::Async<void> finish_file_write();
   x23::Async<void> finish_file(SHA256Hash const &hash);
@@ -266,12 +280,10 @@ public:
   bool closing() { return closing_.load(std::memory_order_acquire); }
 
 private:
-  // Appends [data] to this thread's staging buffer. Comes back in the value
-  // arm unless the buffer reached kBufferThreshold, in which case the full
-  // buffer has already been taken from the slot and the Async arm flushes it.
-  x23::MaybeAsync<void> write_event(std::span<const uint8_t> data);
-  x23::Async<void> flush_full_buffer(std::vector<uint8_t> buf);
-  static x23::Async<bool> added_after_flush(x23::MaybeAsync<void> written);
+  // Appends [data] to this thread's staging buffer and returns whether the
+  // buffer reached kBufferThreshold.
+  bool write_event(std::span<const uint8_t> data);
+  x23::Async<bool> added_after_flush();
 
   // Flush the current thread's buffer to the file.
   // WILL PANIC if the block has begun shutting down

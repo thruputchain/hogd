@@ -130,8 +130,26 @@ x23::MaybeAsync<bool>
 EventBlockContext::add_event(const TxEventLog &event,
                              const ProposedTransaction &body)
 {
+  const StagedEvent staged = stage_event(event, body);
+  if (!staged.needs_flush) {
+    return staged.added;
+  }
+  return added_after_flush();
+}
+
+x23::Async<bool>
+EventBlockContext::added_after_flush()
+{
+  co_await flush_full_buffer();
+  co_return true;
+}
+
+EventBlockContext::StagedEvent
+EventBlockContext::stage_event(const TxEventLog &event,
+                               const ProposedTransaction &body)
+{
   if (open_executor_handles_.load(std::memory_order_acquire) == 0) {
-    return false;
+    return {.added = false, .needs_flush = false};
   }
 
   static PerThread<x23::Buf> serialize_buf;
@@ -146,12 +164,10 @@ EventBlockContext::add_event(const TxEventLog &event,
   auto key = data.subspan(0, 32);
   auto value = data.subspan(32);
 
-  // WARNING: insert must happen BEFORE write_event.  write_event may hand off
-  // to a coroutine that waits, which can resume on a different thread. key and
-  // value are spans into the static PerThread serialize_buf for this thread --
-  // if we waited first, another coroutine on the original thread could
-  // overwrite serialize_buf, leaving key/value pointing at stale or freed
-  // memory.
+  // WARNING: insert must happen before anything waits. key and value are spans
+  // into the static PerThread serialize_buf for this thread -- if we waited
+  // first, another coroutine on the original thread could overwrite
+  // serialize_buf, leaving key/value pointing at stale or freed memory.
   CHECK(trie_->insert(key, value));
 
   // Stream the event log and its body to the events file as one pair. The pair
@@ -171,20 +187,7 @@ EventBlockContext::add_event(const TxEventLog &event,
   pair_buf->append_range(std::span(*serialize_buf).first(event_xdr_size));
   x23::serialize_to(&*pair_buf, body);
 
-  // write_event() copies pair_buf into this thread's staging buffer before it
-  // returns, so pair_buf is free for reuse whichever arm comes back.
-  auto written = write_event(std::span(*pair_buf));
-  if (written.has_value()) {
-    return true;
-  }
-  return added_after_flush(std::move(written));
-}
-
-x23::Async<bool>
-EventBlockContext::added_after_flush(x23::MaybeAsync<void> written)
-{
-  co_await written;
-  co_return true;
+  return {.added = true, .needs_flush = write_event(std::span(*pair_buf))};
 }
 
 SHA256Hash
@@ -318,32 +321,25 @@ EventBlockContext::flush_buffer_async(std::vector<uint8_t> buf)
   co_return;
 }
 
-x23::MaybeAsync<void>
+bool
 EventBlockContext::write_event(std::span<const uint8_t> data)
 {
-  // This part never waits, so it may use data, which can point at PerThread
-  // storage: nothing here can resume on another thread.
 #if __cpp_lib_containers_ranges >= 202202L
   buffers_->buf.append_range(data);
 #else
   buffers_->buf.insert(buffers_->buf.end(), data.begin(), data.end());
 #endif
   buffers_->event_count++;
-
-  if (buffers_->buf.size() < kBufferThreshold) {
-    return {};
-  }
-
-  // Take the buffer from this thread's slot now; the flush may resume
-  // elsewhere.
-  std::vector<uint8_t> buf = std::move(buffers_->buf);
-  buffers_->buf.clear();
-  return flush_full_buffer(std::move(buf));
+  return buffers_->buf.size() >= kBufferThreshold;
 }
 
 x23::Async<void>
-EventBlockContext::flush_full_buffer(std::vector<uint8_t> buf)
+EventBlockContext::flush_full_buffer()
 {
+  // Take the buffer from this thread's slot before the first suspension; after
+  // it, buffers_ may resolve to another thread's slot.
+  std::vector<uint8_t> buf = std::move(buffers_->buf);
+  buffers_->buf.clear();
   {
     // By the time this coroutine returns, pending_write_count_ will have been
     // incremented or the state_ has already been set as kAbandoned or
