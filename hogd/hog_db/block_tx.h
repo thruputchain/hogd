@@ -160,12 +160,11 @@ private:
   const BlockExecutionMode mode_;
   const NetworkConfigParams params_;
 
-  // A LockContext for [key] carrying this block's params and mode.
+  // A LockContext for [key] carrying this block's params.
   LockContext lock_context(const ItemKey &key) const
   {
     LockContext ctx(&db_, block_height_, key, &cost_model_);
     ctx.params = &params_;
-    ctx.mode = mode_;
     return ctx;
   }
 
