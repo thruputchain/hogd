@@ -47,10 +47,6 @@ public:
   // Returns nullptr if the block is not open.
   x23::MaybeAsync<PerThreadARCRef<EventBlockContext>>
   get_context(BlockID block_id);
-  // get_context() from this thread's context cache alone: nullopt on a miss,
-  // and a null reference if the block is cached but closing. Never waits.
-  std::optional<PerThreadARCRef<EventBlockContext>>
-  find_cached_context(BlockID block_id);
 
   // Opens a new block.
   // Returns an error if the block already exists.

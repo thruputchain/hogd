@@ -1486,23 +1486,27 @@ EventRPCContext::gc_context_internal(
 x23::MaybeAsync<PerThreadARCRef<EventBlockContext>>
 EventRPCContext::get_context(BlockID block_id)
 {
-  if (auto cached = find_cached_context(block_id)) {
-    return std::move(*cached);
+  PerThreadARC<EventBlockContext> *ctx = nullptr;
+  bool found = false;
+  {
+    std::scoped_lock g(cache_->mtx_);
+    if (auto it = cache_->contexts_.find(block_id);
+        it != cache_->contexts_.end()) {
+      found = true;
+      if (it->second->try_acquire_reference()) {
+        ctx = it->second;
+      }
+      // else ctx = nullptr; we found the context in the cache,
+      // but it was already closed/closing, so we do not return a reference to
+      // it.
+    }
+  }
+  // Return after releasing cache_->mtx_. A hit in this thread's cache answers
+  // without a coroutine frame; only a miss takes lock_.
+  if (found) {
+    return PerThreadARCRef<EventBlockContext>(ctx);
   }
   return get_context_slow(block_id);
-}
-
-std::optional<PerThreadARCRef<EventBlockContext>>
-EventRPCContext::find_cached_context(BlockID block_id)
-{
-  std::scoped_lock g(cache_->mtx_);
-  auto it = cache_->contexts_.find(block_id);
-  if (it == cache_->contexts_.end()) {
-    return std::nullopt;
-  }
-  // A context found closed/closing yields a null reference.
-  return PerThreadARCRef<EventBlockContext>(
-      it->second->try_acquire_reference() ? it->second : nullptr);
 }
 
 x23::Async<PerThreadARCRef<EventBlockContext>>
