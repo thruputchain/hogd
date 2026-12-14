@@ -88,10 +88,6 @@ private:
   using mutex_type = ThreadCheckedMutex<std::mutex>;
 #endif
 
-  // Guards active_blocks_. Never held across a co_await, which
-  // ThreadCheckedMutex checks in debug builds.
-  mutex_type active_blocks_lock_;
-
   // open_block() of a block that is already in active_blocks_: bumps its
   // count if the open agrees with it and it is not closing. [lock] is the
   // held active_blocks_lock_.
@@ -99,6 +95,10 @@ private:
                                   ExecutionMode mode,
                                   BlockExecutionContext const &block_execution,
                                   std::scoped_lock<mutex_type> const &lock);
+
+  // Guards active_blocks_. Never held across a co_await, which
+  // ThreadCheckedMutex checks in debug builds.
+  mutex_type active_blocks_lock_;
 
   std::unordered_map<BlockID, ActiveBlock> active_blocks_;
   constexpr static size_t kMaxCachedSnapshotCaches = 16;

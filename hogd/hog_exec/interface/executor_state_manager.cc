@@ -187,12 +187,13 @@ ExecutorStateManager::remove_block(BlockID block_id)
     if (--it->second.open_block_count > 0) {
       co_return ExecResult::ExecResultOK;
     }
-    // Hold a reference across the close below. It keeps the context alive
-    // with no lock held, and since gc runs on the last release, it keeps gc
-    // from running before close_block() has been sent.
+    // Hold a reference so the context survives the close and gc does not run
+    // first.
     ctx = &it->second.context;
-    CHECK(ctx->try_acquire_reference());
-    CHECK(!ctx->initiate_shutdown());
+    const bool acquired = ctx->try_acquire_reference();
+    CHECK(acquired);
+    const bool unreferenced = ctx->initiate_shutdown();
+    CHECK(!unreferenced);
   }
 
   ExecResult result = ExecResult::ExecResultOK;
@@ -230,8 +231,7 @@ ExecutorStateManager::remove_block(BlockID block_id)
   if (ctx->release_reference()) {
     // We held the last reference, so gc runs here before we return: a late
     // event error from a straggler callback can still be folded into the
-    // finish_block result. (gc_executor_context filters Abandon as WAI; the
-    // only remaining code an emit can produce is Unrecoverable.)
+    // finish_block result.
     if (auto gc_status = co_await gc_executor_context(block_id);
         !gc_status.has_value()) [[unlikely]] {
       error("Unrecoverable: late event-server error {} during gc of block {}",
@@ -255,11 +255,8 @@ ExecutorStateManager::gc_executor_context(BlockID block_id)
     ctx = &it->second.context;
   }
 
-  // remove_block() waits before close_block() on the normal shutdown path, but
-  // in-flight propose/validate RPCs can still spawn detached event callbacks
-  // before the final release_reference() hands off cleanup. Drain again here
-  // before recycling the ExecutorContext. Shutdown has started, so nothing new
-  // can reference it, and only this call erases it.
+  // Detached event callbacks can still land after remove_block()'s drain, so
+  // drain again before recycling. Only this call erases the context.
   auto event_error = co_await ctx->get().await_event_return();
 
   std::unique_ptr<StorageSnapshotCache> snapshot_cache;
