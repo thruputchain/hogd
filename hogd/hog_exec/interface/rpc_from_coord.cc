@@ -53,7 +53,7 @@ ExecutorMempoolRpc::check_context_mode(BlockID block_id, ExecutionMode mode,
 x23::Async<ExecutorMempoolRpc::ContextStatus>
 ExecutorMempoolRpc::try_get_context_slow(
     BlockID block_id, ExecutionMode mode,
-    x23::MaybeAsync<PerThreadARC<ExecutorContext> *> lookup)
+    x23::MaybeAsync<PerThreadARC<ExecutorContext> *> lookup) noexcept
 {
   auto *ctx = co_await lookup;
   co_return co_await check_context_mode(block_id, mode, ctx);

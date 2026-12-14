@@ -125,9 +125,10 @@ private:
   check_context_mode(BlockID block_id, ExecutionMode mode,
                      PerThreadARC<ExecutorContext> *ctx);
   // Awaits a pending context lookup, then checks the context's mode.
-  [[nodiscard]] x23::Async<ContextStatus>
-  try_get_context_slow(BlockID block_id, ExecutionMode mode,
-                       x23::MaybeAsync<PerThreadARC<ExecutorContext> *> lookup);
+  // Sigh: noexcept, or a failed frame alloc would destroy a live Async.
+  [[nodiscard]] x23::Async<ContextStatus> try_get_context_slow(
+      BlockID block_id, ExecutionMode mode,
+      x23::MaybeAsync<PerThreadARC<ExecutorContext> *> lookup) noexcept;
   // Drops a context found in the wrong mode.
   [[nodiscard]] x23::Async<ContextStatus>
   release_mismatched_context(BlockID block_id,
