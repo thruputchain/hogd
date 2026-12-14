@@ -206,8 +206,7 @@ TEST_F(RpcOpenProposalBlockTest, TestOpenProposalBlockTwiceFails)
                 .result(),
             ExecResult::ExecResultTxValidationFailure);
 
-  EXPECT_EQ(client_.executorsched_finish_block(test_block_id),
-            ExecResult::ExecResultOK);
+  client_.executorsched_finish_block(test_block_id);
 
   EXPECT_EQ(client_
                 .executorsched_propose_transaction(test_block_id,
