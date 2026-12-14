@@ -49,103 +49,59 @@ ExecutorStateManager::get_executor_context(BlockID block_id)
   return &it->second.context;
 }
 
-ExecResult
-ExecutorStateManager::open_existing(
-    ActiveBlock &block, BlockID block_id, ExecutionMode mode,
-    BlockExecutionContext const &block_execution,
-    std::scoped_lock<mutex_type> const & /*lock*/)
-{
-  if (block.context.get().mode() != mode) {
-    return ExecResult::ExecResultSystemError;
-  }
-  // Two opens disagreeing about the block's facts is a scheduler bug, not
-  // a refcount bump.
-  if (auto const &open = block.context.get().block_execution();
-      open.block_height != block_execution.block_height ||
-      open.block_timepoint != block_execution.block_timepoint) {
-    error("Tried to reopen block {} with a different execution context "
-          "(height {} vs {}, timepoint {} vs {})",
-          block_id, open.block_height, block_execution.block_height,
-          open.block_timepoint, block_execution.block_timepoint);
-    return ExecResult::ExecResultSystemError;
-  }
-  if (block.open_block_count <= 0) {
-    error("Tried to reopen block {} that is closing", block_id);
-    return ExecResult::ExecResultSystemError;
-  }
-  block.open_block_count++;
-  trace("Increased ref count on existing block {} in mode {}", block_id, mode);
-  return ExecResult::ExecResultOK;
-}
-
 x23::Async<ExecResult>
 ExecutorStateManager::open_block(BlockID new_block_id, ExecutionMode mode,
                                  BlockExecutionContext block_execution)
 {
   {
     std::scoped_lock g(active_blocks_lock_);
-    if (auto it = active_blocks_.find(new_block_id);
-        it != active_blocks_.end()) {
-      co_return open_existing(it->second, new_block_id, mode, block_execution,
-                              g);
+    // The scheduler opens each block once per executor, so an id that is
+    // already opening, open or closing is a scheduler bug.
+    if (active_blocks_.contains(new_block_id) ||
+        !opening_blocks_.insert(new_block_id).second) {
+      error("Tried to open block {} twice", new_block_id);
+      co_return ExecResult::ExecResultSystemError;
     }
   }
 
-  // A new block. Its tip load and event-server open run with no lock held,
-  // and it is published only once both succeed, so lookups never see it half
-  // open. A concurrent open of the same block may run them too; the loser
-  // undoes its event-server open below.
+  // The tip load and event-server open run with no lock held. The block is
+  // published only once both succeed, so lookups never see it half open.
   std::unique_ptr<StorageSnapshotCache> snapshot_cache =
       get_snapshot_cache(new_block_id, block_execution);
+  auto fail = [&] {
+    {
+      std::scoped_lock g(active_blocks_lock_);
+      opening_blocks_.erase(new_block_id);
+    }
+    recycle_snapshot_cache(std::move(snapshot_cache));
+    return ExecResult::ExecResultSystemError;
+  };
 
   auto load_db_tip_res = co_await snapshot_cache->load_db_tip();
   if (!load_db_tip_res.has_value()) [[unlikely]] {
     error("Failed to load db tip for block {}: {}", new_block_id,
           load_db_tip_res.error());
-    recycle_snapshot_cache(std::move(snapshot_cache));
-    co_return ExecResult::ExecResultSystemError;
+    co_return fail();
   }
 
   // Notify event server that we've opened a block
   auto open_res = co_await event_server_proxy_.open_block(new_block_id);
   if (!open_res.has_value()) [[unlikely]] {
     error("Failed to notify event server of block open: {}", new_block_id);
-    recycle_snapshot_cache(std::move(snapshot_cache));
-    co_return ExecResult::ExecResultSystemError;
+    co_return fail();
   }
 
-  ExecResult result = ExecResult::ExecResultOK;
-  std::unique_ptr<StorageSnapshotCache> unused_cache;
   {
     std::scoped_lock g(active_blocks_lock_);
-    if (auto it = active_blocks_.find(new_block_id);
-        it != active_blocks_.end()) {
-      result =
-          open_existing(it->second, new_block_id, mode, block_execution, g);
-      unused_cache = std::move(snapshot_cache);
-    }
-    else {
-      active_blocks_.emplace(std::piecewise_construct,
-                             std::forward_as_tuple(new_block_id),
-                             std::forward_as_tuple(mode, new_block_id,
-                                                   db_proxy_,
-                                                   std::move(snapshot_cache),
-                                                   event_server_proxy_));
-    }
+    opening_blocks_.erase(new_block_id);
+    active_blocks_.emplace(std::piecewise_construct,
+                           std::forward_as_tuple(new_block_id),
+                           std::forward_as_tuple(mode, new_block_id, db_proxy_,
+                                                 std::move(snapshot_cache),
+                                                 event_server_proxy_));
   }
-  if (unused_cache == nullptr) {
-    trace("Opened new block {} in mode {}", new_block_id, mode);
-    co_return ExecResult::ExecResultOK;
-  }
-
-  // A concurrent open published the block first. Give back the event-server
-  // handle opened above.
-  if (auto close_res = co_await event_server_proxy_.close_block(new_block_id);
-      !close_res.has_value()) [[unlikely]] {
-    error("Failed to notify event server of block close: {}", new_block_id);
-  }
-  recycle_snapshot_cache(std::move(unused_cache));
-  co_return result;
+  trace("Opened block {} in mode {}", new_block_id, mode);
+  co_return ExecResult::ExecResultOK;
 }
 
 x23::Async<ExecResult>
@@ -167,7 +123,7 @@ ExecutorStateManager::open_validation(BlockID new_validation_id,
 x23::Async<ExecResult>
 ExecutorStateManager::remove_block(BlockID block_id)
 {
-  trace("Removing reference to block {}", block_id);
+  trace("Removing block {}", block_id);
   PerThreadARC<ExecutorContext> *ctx = nullptr;
   {
     std::scoped_lock g(active_blocks_lock_);
@@ -176,17 +132,11 @@ ExecutorStateManager::remove_block(BlockID block_id)
       error("Tried to remove block {} that does not exist", block_id);
       co_return ExecResult::ExecResultSystemError;
     }
-    if (it->second.open_block_count <= 0) [[unlikely]] {
-      // Validate before mutating: a stray remove on an already-closing block
-      // (count 0) must not leave the count at -1, which would defeat the
-      // reopen guard in open_block and let a shut-down context be revived.
-      error("Tried to remove block {} that has a non-positive open_block_count",
-            block_id);
+    if (it->second.closing) [[unlikely]] {
+      error("Tried to remove block {} twice", block_id);
       co_return ExecResult::ExecResultSystemError;
     }
-    if (--it->second.open_block_count > 0) {
-      co_return ExecResult::ExecResultOK;
-    }
+    it->second.closing = true;
     // Hold a reference so the context survives the close and gc does not run
     // first.
     ctx = &it->second.context;

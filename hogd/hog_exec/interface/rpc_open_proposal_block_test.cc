@@ -36,8 +36,7 @@
 #include "x23/vec.h"
 
 namespace {
-// Any consistent context will do, but it must be the same for every open of
-// a given block: open_block rejects a reopen whose context disagrees.
+// Any consistent context will do.
 constexpr hogd::BlockExecutionContext kTestBlockExecution{
     .block_height = 1,
     .block_timepoint = 1,
@@ -149,9 +148,10 @@ TEST_F(RpcOpenProposalBlockTest, TestOpenProposalBlockAfterInit)
 }
 
 //
-// Test open_proposal_block refcounting and finish_block behavior.
+// A second open of an open block fails, and the block stays open until its
+// one finish_block.
 //
-TEST_F(RpcOpenProposalBlockTest, TestOpenProposalBlockMultipleCalls)
+TEST_F(RpcOpenProposalBlockTest, TestOpenProposalBlockTwiceFails)
 {
   BlockID test_block_id = 789;
 
@@ -164,12 +164,9 @@ TEST_F(RpcOpenProposalBlockTest, TestOpenProposalBlockMultipleCalls)
   // Initialize the executor with a shard pointing to our mock database server
   rpc_server_->impl()->init(std::move(exec_result));
 
-  // Call open_proposal_block multiple times - should all succeed
   auto result1 = client_.executorsched_open_proposal_block(test_block_id,
                                                            kTestBlockExecution);
   auto result2 = client_.executorsched_open_proposal_block(test_block_id,
-                                                           kTestBlockExecution);
-  auto result3 = client_.executorsched_open_proposal_block(test_block_id,
                                                            kTestBlockExecution);
 
   // open corresponding db block
@@ -180,15 +177,8 @@ TEST_F(RpcOpenProposalBlockTest, TestOpenProposalBlockMultipleCalls)
   ASSERT_EQ(db_res, DbSchedResult::DbSchedResultOK)
       << "Failed to open db block";
 
-  // All calls should return OK
   EXPECT_EQ(result1, ExecResult::ExecResultOK);
-  EXPECT_EQ(result2, ExecResult::ExecResultOK);
-  EXPECT_EQ(result3, ExecResult::ExecResultOK);
-
-  ASSERT_EQ(client_.executorsched_finish_block(test_block_id),
-            ExecResult::ExecResultOK);
-  ASSERT_EQ(client_.executorsched_finish_block(test_block_id),
-            ExecResult::ExecResultOK);
+  EXPECT_EQ(result2, ExecResult::ExecResultSystemError);
 
   // A transaction rooted at the undeployed zero address is never included:
   //   - with a non-expired uniquifier the body faults (no contract at the zero
@@ -216,7 +206,8 @@ TEST_F(RpcOpenProposalBlockTest, TestOpenProposalBlockMultipleCalls)
                 .result(),
             ExecResult::ExecResultTxValidationFailure);
 
-  client_.executorsched_finish_block(test_block_id);
+  EXPECT_EQ(client_.executorsched_finish_block(test_block_id),
+            ExecResult::ExecResultOK);
 
   EXPECT_EQ(client_
                 .executorsched_propose_transaction(test_block_id,
@@ -242,14 +233,8 @@ TEST_F(RpcOpenProposalBlockTest, FinishBlockRecordsAndRecyclesSnapshotCache)
   ASSERT_EQ(client_.executorsched_open_proposal_block(1001,
                                                       kTestBlockExecution),
             ExecResult::ExecResultOK);
-  ASSERT_EQ(client_.executorsched_open_proposal_block(1001,
-                                                      kTestBlockExecution),
-            ExecResult::ExecResultOK);
   const uint64_t caches_built = snapshot_cache_created_count_metric.value();
 
-  // The block is still open once, so the first finish collects nothing.
-  ASSERT_EQ(client_.executorsched_finish_block(1001), ExecResult::ExecResultOK);
-  EXPECT_EQ(snapshot_cache_reset_seconds_metric.count(), blocks_before);
   ASSERT_EQ(client_.executorsched_finish_block(1001), ExecResult::ExecResultOK);
   EXPECT_EQ(snapshot_cache_reset_seconds_metric.count(), blocks_before + 1);
 
@@ -271,7 +256,7 @@ TEST_F(RpcOpenProposalBlockTest, FinishBlockRecordsAndRecyclesSnapshotCache)
 }
 
 //
-// Test open_proposal_block refcounting and finish_block behavior.
+// propose_batch on an open block answers every transaction in the batch.
 //
 TEST_F(RpcOpenProposalBlockTest, TestProposeBatch)
 {

@@ -4,6 +4,7 @@
 #include <memory>
 #include <mutex>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -38,14 +39,14 @@ public:
   // appropriate, call gc_executor_context().
   PerThreadARC<ExecutorContext> *get_executor_context(BlockID block_id);
 
-  // return ExecResultOk if successful, or ExecResultSystemError if
-  // the block_id already exists and is of a different mode.
-  // These increase the reference count of the executor context
+  // Return ExecResultOK if successful, or ExecResultSystemError if the open
+  // fails or [block_id] was already opened: each block is opened once.
   x23::Async<ExecResult> open_proposal(BlockID new_proposal_id,
                                        BlockExecutionContext block_execution);
   x23::Async<ExecResult> open_validation(BlockID new_validation_id,
                                          BlockExecutionContext block_execution);
-  // Decreases the reference count of the executor context.
+  // Closes a block opened above. ExecResultSystemError if it is not open or
+  // is already closing.
   x23::Async<ExecResult> remove_block(BlockID block_id);
 
   // All references to the executor context must be released before calling
@@ -79,7 +80,8 @@ private:
                 event_server_proxy)
     {}
     PerThreadARC<ExecutorContext> context;
-    int open_block_count{1};
+    // Set by remove_block(); the block stays until gc erases it.
+    bool closing{false};
   };
 
 #ifdef NDEBUG
@@ -88,19 +90,14 @@ private:
   using mutex_type = ThreadCheckedMutex<std::mutex>;
 #endif
 
-  // open_block() of a block that is already in active_blocks_: bumps its
-  // count if the open agrees with it and it is not closing. [lock] is the
-  // held active_blocks_lock_.
-  static ExecResult open_existing(ActiveBlock &block, BlockID block_id,
-                                  ExecutionMode mode,
-                                  BlockExecutionContext const &block_execution,
-                                  std::scoped_lock<mutex_type> const &lock);
-
-  // Guards active_blocks_. Never held across a co_await, which
-  // ThreadCheckedMutex checks in debug builds.
+  // Guards active_blocks_ and opening_blocks_. Never held across a co_await,
+  // which ThreadCheckedMutex checks in debug builds.
   mutex_type active_blocks_lock_;
 
   std::unordered_map<BlockID, ActiveBlock> active_blocks_;
+  // Blocks between open_block()'s claim on the id and their publication in
+  // active_blocks_.
+  std::unordered_set<BlockID> opening_blocks_;
   constexpr static size_t kMaxCachedSnapshotCaches = 16;
   // Not under active_blocks_lock_, so a cache can be returned without
   // queueing behind block opens.
