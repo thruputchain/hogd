@@ -1022,6 +1022,12 @@ TEST(Mempool, ExecutorCleanupFanoutDrainsBeforeRethrowingFirstException)
 {
   MempoolTestInfra server;
   constexpr BlockID kBlock = std::numeric_limits<BlockID>::max() - 6;
+  // Finish goes out once per executor and this stack registers one. The hook
+  // throws before any client is called, so fan out as if there were three.
+  constexpr size_t kNumExecutors = 3;
+  const size_t registered_executors =
+      server.mempool_coord_rpc().num_executors();
+  server.mempool_coord_rpc().set_num_executors_for_test(kNumExecutors);
   std::latch failure_started(1);
   std::latch blocked_started(1);
   std::latch allow_blocked_cleanup(1);
@@ -1074,9 +1080,9 @@ TEST(Mempool, ExecutorCleanupFanoutDrainsBeforeRethrowingFirstException)
     EXPECT_STREQ(e.what(), "first executor cleanup failure");
   }
   EXPECT_TRUE(caught_first_exception);
-  EXPECT_EQ(started.load(std::memory_order_relaxed),
-            MempoolCoordinatorRpc::kNumClientsPerExecutor);
+  EXPECT_EQ(started.load(std::memory_order_relaxed), kNumExecutors);
   server.mempool_coord_rpc().set_finish_executor_started_test_hook({});
+  server.mempool_coord_rpc().set_num_executors_for_test(registered_executors);
 }
 
 // TODO(jhumphri): Update this test once we implement authentication and

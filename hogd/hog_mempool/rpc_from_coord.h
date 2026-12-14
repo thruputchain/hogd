@@ -138,12 +138,10 @@ public:
     std::ignore = co_await MempoolEventRpc::wait_for_registration();
     event_sched_client_ = std::make_unique<event_sched_client_t>(
         co_await MempoolEventRpc::get_client());
-    for (size_t i = 0; i < kNumClientsPerExecutor; ++i) {
-      auto clients = co_await MempoolExecutorRpc::get_clients(num_exec_shards_);
-      for (auto &client : clients) {
-        exec_clients_.push_back(std::move(client));
-      }
-    }
+    exec_clients_ =
+        co_await MempoolExecutorRpc::get_clients(num_exec_shards_,
+                                                 kNumClientsPerExecutor);
+    num_executors_ = exec_clients_.size() / kNumClientsPerExecutor;
     co_await Health::instance().set_status(Health::Status::kOk);
     ready_.store(true, std::memory_order_release);
     ready_waiters_.store(true);
@@ -487,6 +485,17 @@ public:
   void set_auth_data_wait_test_hook(std::function<void(BlockHeight)> hook)
   {
     auth_data_wait_test_hook_ = std::move(hook);
+  }
+
+  size_t num_executors() const { return num_executors_; }
+
+  // Sends per-block executor calls to the first [n] clients as if each reached
+  // its own executor. The test stack registers one executor; this widens a
+  // fan-out whose test hook throws before any of those clients is called.
+  void set_num_executors_for_test(size_t n)
+  {
+    CHECK_LE(n, exec_clients_.size());
+    num_executors_ = n;
   }
 
   x23::Async<void> test_finish_all_executors(BlockID block_id)
@@ -855,7 +864,12 @@ private:
 
   std::unique_ptr<coord_sched_client_t> coord_client_;
   std::shared_ptr<db_sched_client_t> db_sched_client_;
+  // [kNumClientsPerExecutor] connections to each executor; client [i] reaches
+  // executor [i % num_executors_]. Batches spread over all of them. Per-block
+  // calls (open, finish) go to the first [num_executors_], once per executor:
+  // the executor keeps one state per block, whichever connection it came on.
   x23::Vec<exec_sched_client_t> exec_clients_;
+  size_t num_executors_ = 0;
   std::unique_ptr<event_sched_client_t> event_sched_client_;
   std::function<void(BlockID, size_t)> finish_executor_started_test_hook_;
   std::function<void(ExecProposeBatchResult &)> propose_batch_result_test_hook_;
