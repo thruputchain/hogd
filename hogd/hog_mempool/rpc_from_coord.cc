@@ -887,8 +887,8 @@ MempoolCoordinatorRpc::finish_block(BlockID block_id, size_t executor_idx)
     co_await default_threadpool().bg();
     finish_executor_started_test_hook_(block_id, executor_idx);
   }
-  auto r =
-      co_await exec_clients_[executor_idx].executorsched_finish_block(block_id);
+  auto r = co_await one_client_per_executor()[executor_idx]
+               .executorsched_finish_block(block_id);
   CHECK_EQ(r, ExecResult::ExecResultOK);
   co_return;
 }
@@ -899,8 +899,8 @@ MempoolCoordinatorRpc::finish_all_executors(BlockID block_id)
   // Best-effort cleanup helper used when we need to shut down/finish a block
   // across all executor clients in a uniform way.
   x23::Vec<x23::Async<void>> handles;
-  handles.reserve(num_executors_);
-  for (size_t i = 0; i < num_executors_; i++) {
+  handles.reserve(one_client_per_executor().size());
+  for (size_t i = 0; i < one_client_per_executor().size(); i++) {
     handles.push_back(finish_block(block_id, /*executor_idx=*/i));
   }
   std::exception_ptr first_exception;
@@ -923,10 +923,10 @@ MempoolCoordinatorRpc::add_finish_all_executors_nodes(
     x23::Dag &dag, const PendingBlock &cache, const x23::DagDeps &deps,
     const x23::Vec<x23::DagCleanup> &cleanups)
 {
-  CHECK_EQ(cleanups.size(), num_executors_);
+  CHECK_EQ(cleanups.size(), one_client_per_executor().size());
   x23::Vec<x23::DagNode<void>> nodes;
-  nodes.reserve(num_executors_);
-  for (size_t i = 0; i < num_executors_; i++) {
+  nodes.reserve(one_client_per_executor().size());
+  for (size_t i = 0; i < one_client_per_executor().size(); i++) {
     nodes.push_back(
         dag.async<void>("finish executor", deps, [&, i]() -> x23::Async<void> {
           co_await finish_block(cache.block_id,
@@ -1139,8 +1139,8 @@ MempoolCoordinatorRpc::open_proposal_block(
     BlockID block_id, BlockExecutionContext block_execution,
     size_t executor_idx)
 {
-  return exec_clients_[executor_idx].executorsched_open_proposal_block(
-      block_id, block_execution);
+  return one_client_per_executor()[executor_idx]
+      .executorsched_open_proposal_block(block_id, block_execution);
 }
 
 MempoolCoordinatorRpc::InitializeBlockNodes
@@ -1150,7 +1150,7 @@ MempoolCoordinatorRpc::add_initialize_block_nodes(
     const x23::DagCleanup &event_cleanup,
     const x23::Vec<x23::DagCleanup> &executor_cleanups)
 {
-  CHECK_EQ(executor_cleanups.size(), num_executors_);
+  CHECK_EQ(executor_cleanups.size(), one_client_per_executor().size());
   InitializeBlockNodes nodes;
   nodes.create_snapshot = dag.async<DbSchedResult>(
       "create proposal snapshot", deps, [&]() -> x23::Async<DbSchedResult> {
@@ -1176,8 +1176,8 @@ MempoolCoordinatorRpc::add_initialize_block_nodes(
                             co_return result;
                           });
 
-  nodes.open_proposal_blocks.reserve(num_executors_);
-  for (size_t i = 0; i < num_executors_; i++) {
+  nodes.open_proposal_blocks.reserve(one_client_per_executor().size());
+  for (size_t i = 0; i < one_client_per_executor().size(); i++) {
     nodes.open_proposal_blocks.push_back(dag.async<ExecResult>(
         "open executor proposal block", dag.after(nodes.open_event),
         [&, i]() -> x23::Async<ExecResult> {
@@ -1736,8 +1736,8 @@ MempoolCoordinatorRpc::schedulercoord_propose_block(BlockID parent_id,
         co_return;
       });
   x23::Vec<x23::DagCleanup> executor_cleanups;
-  executor_cleanups.reserve(num_executors_);
-  for (size_t i = 0; i < num_executors_; i++) {
+  executor_cleanups.reserve(one_client_per_executor().size());
+  for (size_t i = 0; i < one_client_per_executor().size(); i++) {
     executor_cleanups.push_back(
         nomination_dag.cleanup("finish proposal executor",
                                [&, i]() -> x23::Async<void> {
@@ -2048,7 +2048,7 @@ MempoolCoordinatorRpc::schedulercoord_commit_genesis_ceremony(
             last_committed_block_.value.proposal_header.block_height + 1,
         .block_timepoint = request.context.block_timepoint,
     };
-    for (size_t i = 0; i < num_executors_; ++i) {
+    for (size_t i = 0; i < one_client_per_executor().size(); ++i) {
       if (co_await open_proposal_block(block_id, genesis_block_execution, i) !=
           ExecResult::ExecResultOK) {
         co_await cleanup();
@@ -2390,8 +2390,8 @@ MempoolCoordinatorRpc::open_validation_block(
     BlockID block_id, BlockExecutionContext block_execution,
     size_t executor_idx)
 {
-  return exec_clients_[executor_idx].executorsched_open_validation_block(
-      block_id, block_execution);
+  return one_client_per_executor()[executor_idx]
+      .executorsched_open_validation_block(block_id, block_execution);
 }
 
 x23::Async<SchedulerValidationResult>
@@ -2521,8 +2521,8 @@ MempoolCoordinatorRpc::schedulercoord_validate_block(BlockID parent_id,
         co_return;
       });
   x23::Vec<x23::DagCleanup> executor_cleanups;
-  executor_cleanups.reserve(num_executors_);
-  for (size_t i = 0; i < num_executors_; i++) {
+  executor_cleanups.reserve(one_client_per_executor().size());
+  for (size_t i = 0; i < one_client_per_executor().size(); i++) {
     executor_cleanups.push_back(
         validation_dag.cleanup("finish executor", [&, i]() -> x23::Async<void> {
           co_await finish_block(validation_block_id,
@@ -2681,8 +2681,8 @@ MempoolCoordinatorRpc::schedulercoord_validate_block(BlockID parent_id,
   };
 
   x23::Vec<x23::DagNode<void>> open_validation_block_nodes;
-  open_validation_block_nodes.reserve(num_executors_);
-  for (size_t i = 0; i < num_executors_; i++) {
+  open_validation_block_nodes.reserve(one_client_per_executor().size());
+  for (size_t i = 0; i < one_client_per_executor().size(); i++) {
     open_validation_block_nodes.push_back(validation_dag.async<void>(
         "open executor validation block", validation_dag.after(open_event_node),
         [&, i]() -> x23::Async<void> {
@@ -2797,8 +2797,8 @@ MempoolCoordinatorRpc::schedulercoord_validate_block(BlockID parent_id,
       [&]() { return try_get_txset_hash(cache.tx_hashes); });
 
   x23::Vec<x23::DagNode<void>> finish_executor_nodes;
-  finish_executor_nodes.reserve(num_executors_);
-  for (size_t i = 0; i < num_executors_; i++) {
+  finish_executor_nodes.reserve(one_client_per_executor().size());
+  for (size_t i = 0; i < one_client_per_executor().size(); i++) {
     finish_executor_nodes.push_back(
         validation_dag.async<void>("finish executor",
                                    validation_dag.after(check_validation_node),

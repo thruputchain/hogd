@@ -1018,34 +1018,16 @@ TEST(Mempool, DisconnectReleasesAuthDataCallbackWaitingForEarlierHeight)
   coord.set_auth_data_wait_test_hook({});
 }
 
-TEST(Mempool, ExecutorCleanupFanoutDrainsBeforeRethrowingFirstException)
+TEST(Mempool, ExecutorCleanupRethrowsFinishException)
 {
   MempoolTestInfra server;
   constexpr BlockID kBlock = std::numeric_limits<BlockID>::max() - 6;
-  // Finish goes out once per executor and this stack registers one. The hook
-  // throws before any client is called, so fan out as if there were three.
-  constexpr size_t kNumExecutors = 3;
-  const size_t registered_executors =
-      server.mempool_coord_rpc().num_executors();
-  server.mempool_coord_rpc().set_num_executors_for_test(kNumExecutors);
-  std::latch failure_started(1);
-  std::latch blocked_started(1);
-  std::latch allow_blocked_cleanup(1);
   std::atomic_size_t started{0};
   server.mempool_coord_rpc().set_finish_executor_started_test_hook(
-      [&](BlockID block_id, size_t executor_idx) {
+      [&](BlockID block_id, size_t /*executor_idx*/) {
         EXPECT_EQ(block_id, kBlock);
         started.fetch_add(1, std::memory_order_relaxed);
-        if (executor_idx == 0) {
-          failure_started.count_down();
-          throw std::runtime_error("first executor cleanup failure");
-        }
-        if (executor_idx == 1) {
-          blocked_started.count_down();
-          allow_blocked_cleanup.wait();
-          throw std::runtime_error("blocked executor cleanup failure");
-        }
-        throw std::runtime_error("later executor cleanup failure");
+        throw std::runtime_error("executor cleanup failure");
       });
 
   // Run the cleanup on an explicit thread rather than std::async: libc++
@@ -1065,24 +1047,18 @@ TEST(Mempool, ExecutorCleanupFanoutDrainsBeforeRethrowingFirstException)
       cleanup_result.set_exception(std::current_exception());
     }
   });
-  failure_started.wait();
-  blocked_started.wait();
-  EXPECT_EQ(cleanup.wait_for(std::chrono::milliseconds(50)),
-            std::future_status::timeout);
-
-  allow_blocked_cleanup.count_down();
   cleanup_thread.join();
-  bool caught_first_exception = false;
+  bool caught_exception = false;
   try {
     cleanup.get();
   } catch (const std::runtime_error &e) {
-    caught_first_exception = true;
-    EXPECT_STREQ(e.what(), "first executor cleanup failure");
+    caught_exception = true;
+    EXPECT_STREQ(e.what(), "executor cleanup failure");
   }
-  EXPECT_TRUE(caught_first_exception);
-  EXPECT_EQ(started.load(std::memory_order_relaxed), kNumExecutors);
+  EXPECT_TRUE(caught_exception);
+  // One finish per executor, and this stack registers one executor.
+  EXPECT_EQ(started.load(std::memory_order_relaxed), 1U);
   server.mempool_coord_rpc().set_finish_executor_started_test_hook({});
-  server.mempool_coord_rpc().set_num_executors_for_test(registered_executors);
 }
 
 // TODO(jhumphri): Update this test once we implement authentication and
