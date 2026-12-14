@@ -1522,7 +1522,7 @@ SystemCallHandler::get_contract_hash(ContractAddress const *addr)
     }
   }();
   if (lookup.has_value()) {
-    return contract_hash_from_lookup(lookup_addr, lookup());
+    return contract_hash_from_lookup(lookup_addr, lookup.value());
   }
   return finish_contract_hash_lookup(lookup_addr, std::move(lookup));
 }
