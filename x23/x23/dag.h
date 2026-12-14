@@ -215,8 +215,7 @@ public:
   DagNode<T> sync(std::string_view name, DagDeps deps, Fn &&fn)
   {
     return add_node<T>(name, std::move(deps),
-                       make_sync_runner<T>(std::forward<Fn>(fn)),
-                       /*synchronous=*/true);
+                       make_sync_runner<T>(std::forward<Fn>(fn)));
   }
 
   // Add an async root node. The callable must return Async<T> or Async<void>.
@@ -461,8 +460,6 @@ private:
     // Answers in MaybeAsync's value arm when the node finished without
     // waiting (sync(...) nodes).
     std::function<MaybeAsync<void>(size_t)> run;
-    // A sync(...) node, whose runner run_node() calls inline.
-    bool synchronous = false;
     std::unique_ptr<NodeStorageBase> storage;
     NodeState state{NodeState::Pending};
     std::chrono::steady_clock::time_point queued_at;
@@ -560,8 +557,7 @@ private:
   // edges. Dependencies must refer to earlier nodes.
   template<typename T>
   DagNode<T> add_node(std::string_view name, DagDeps deps,
-                      std::function<MaybeAsync<void>(size_t)> runner,
-                      bool synchronous = false)
+                      std::function<MaybeAsync<void>(size_t)> runner)
   {
     std::lock_guard lock(mutex_);
     x23assert(!started_);
@@ -571,7 +567,6 @@ private:
     node->name = name;
     node->deps = std::move(deps.ids);
     node->run = std::move(runner);
-    node->synchronous = synchronous;
     if constexpr (std::is_void_v<T>)
       node->storage = std::make_unique<VoidNodeStorage>();
     else
@@ -787,20 +782,17 @@ private:
   void launch_node(size_t id) { run_node(id); }
 
   // Run one node, convert any exception into a graph failure, and then finish
-  // the node. A sync(...) node runs and finishes inline; any other node runs
-  // inside a coroutine that awaits it.
+  // the node. A runner that finished without waiting is finished inline; only
+  // one still pending gets a coroutine to await it.
   void run_node(size_t id)
   {
-    if (!nodes_[id]->synchronous) {
-      // The runner may wait, so it starts inside the coroutine that awaits it:
-      // nothing is in flight while that coroutine's frame is allocated.
-      await_node(id);
-      return;
-    }
     bool failed = false;
     try {
       MaybeAsync<void> result = nodes_[id]->run(id);
-      x23assert(result.has_value());
+      if (!result.has_value()) {
+        await_node(id, std::move(result));
+        return;
+      }
     } catch (...) {
       failed = true;
       std::lock_guard lock(mutex_);
@@ -810,11 +802,12 @@ private:
     finish_node(id, failed);
   }
 
-  Detached await_node(size_t id)
+  // Sigh: noexcept, or a failed frame alloc would destroy a live Async.
+  Detached await_node(size_t id, MaybeAsync<void> pending) noexcept
   {
     bool failed = false;
     try {
-      co_await nodes_[id]->run(id);
+      co_await pending;
     } catch (...) {
       failed = true;
       std::lock_guard lock(mutex_);
