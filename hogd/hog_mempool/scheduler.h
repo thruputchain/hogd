@@ -276,9 +276,7 @@ public:
 
   struct ReadAverageNativeTokenAgesResult {
     std::unordered_set<ContractAddress, SipHash24Hasher> found;
-    std::unordered_set<ContractAddress, SipHash24Hasher> missing;
-    // Subset of missing for which the DB also confirmed no balance.
-    std::unordered_set<ContractAddress, SipHash24Hasher> unfunded;
+    std::unordered_map<ContractAddress, DbSchedResult, SipHash24Hasher> missing;
   };
   x23::Async<ReadAverageNativeTokenAgesResult>
   read_average_native_token_ages(const x23::XdrVec<ContractAddress> &accounts);

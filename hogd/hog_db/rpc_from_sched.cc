@@ -80,22 +80,33 @@ HogDbSchedRpc::dbsched_get_native_token_ages(
   for (const ContractAddress &address : addresses) {
     HogDbStatus<NativeTokenAge> status =
         db.read_address_average_native_token_age(address);
-    if (!status) {
-      // A missing age alone is ambiguous: the balance may already exist.
-      if (status.error() == HogDbCode::kNotFound) {
-        const auto balance = db.read_address_balance(address);
-        if (!balance && balance.error() == HogDbCode::kNotFound) {
-          ret.emplace_back(DbSchedResult::DbSchedResultUnfunded);
-          continue;
-        }
-      }
-      warn("Failed to read native-token age for address {}: {}",
-           HexArray(address).str(), status.error());
-      ret.push_back(NativeTokenAgeResult(DbSchedResult::DbSchedResultError));
+    if (status) {
+      ret.emplace_back(DbSchedResult::DbSchedResultOK);
+      ret.back().native_token_age() = status.value();
       continue;
     }
-    ret.push_back(NativeTokenAgeResult(DbSchedResult::DbSchedResultOK));
-    ret.back().native_token_age() = status.value();
+
+    if (status.error() != HogDbCode::kNotFound) {
+      warn("Failed to read native-token age for address {}: {}",
+           HexArray(address).str(), status.error());
+    }
+    else {
+      // Only the absence of both records establishes an unfunded sender.
+      const auto balance = db.read_address_balance(address);
+      if (balance) {
+        warn("Balance without a native-token age for address {}",
+             HexArray(address).str());
+      }
+      else if (balance.error() != HogDbCode::kNotFound) {
+        warn("Failed to read balance for address {}: {}",
+             HexArray(address).str(), balance.error());
+      }
+      else {
+        ret.emplace_back(DbSchedResult::DbSchedResultUnfunded);
+        continue;
+      }
+    }
+    ret.emplace_back(DbSchedResult::DbSchedResultError);
   }
   return ret;
 }

@@ -276,17 +276,15 @@ Scheduler::apply_committed_block_native_token_ages(
       native_token_ages_by_account;
   std::unordered_map<ContractAddress, uint128_t, SipHash24Hasher>
       native_tokens_spent_by_account;
-  std::unordered_set<ContractAddress, SipHash24Hasher> skipped_accounts =
-      std::move(read_result.missing);
+  auto &eligible_accounts = read_result.found;
   std::unordered_set<ContractAddress, SipHash24Hasher> touched_accounts;
   native_token_ages_by_account.reserve(txs.size());
   native_tokens_spent_by_account.reserve(txs.size());
-  skipped_accounts.reserve(txs.size());
   touched_accounts.reserve(txs.size());
 
   for (const SignedTransaction &tx : txs) {
     const ContractAddress &account = tx.tx.invocation.invoked_address;
-    if (skipped_accounts.contains(account)) {
+    if (!eligible_accounts.contains(account)) {
       continue;
     }
 
@@ -317,7 +315,7 @@ Scheduler::apply_committed_block_native_token_ages(
     if (!apply_committed_tx_native_token_age(
             tx, native_token_age_it->second,
             native_tokens_spent_by_this_account, block_height)) {
-      skipped_accounts.insert(account);
+      eligible_accounts.erase(account);
       native_token_ages_by_account.erase(account);
       native_tokens_spent_by_account.erase(account);
     }
@@ -369,10 +367,7 @@ Scheduler::read_average_native_token_ages(
     for (size_t i = 0; i < results.size(); i++) {
       const NativeTokenAgeResult &res = results[i];
       if (res.result() != DbSchedResult::DbSchedResultOK) {
-        ret.missing.insert(batch[i]);
-        if (res.result() == DbSchedResult::DbSchedResultUnfunded) {
-          ret.unfunded.insert(batch[i]);
-        }
+        ret.missing.emplace(batch[i], res.result());
         continue;
       }
 
@@ -873,11 +868,13 @@ Scheduler::add_txs(const x23::XdrVec<SignedTransaction> &txs,
       size_t num_added = 0;
       for (size_t tx_idx = chunk->start; tx_idx < chunk->end; tx_idx++) {
         const auto &sender = txs[tx_idx].tx.invocation.invoked_address;
-        if (ages.missing.contains(sender)) {
+        if (const auto it = ages.missing.find(sender);
+            it != ages.missing.end()) {
           using enum SchedGatewaySubmitOutcome;
           using enum SchedulerTransactionStatus;
           using enum SchedulerErrorCode;
-          const bool unfunded = ages.unfunded.contains(sender);
+          const bool unfunded =
+              it->second == DbSchedResult::DbSchedResultUnfunded;
           outcomes[tx_idx] = unfunded ? SchedGatewaySubmitUnfunded
                                       : SchedGatewaySubmitInternalError;
           const auto code = unfunded ? SchedulerErrorInsufficientNativeTokens
@@ -1219,7 +1216,7 @@ Scheduler::process_transfers(const BlockTransfers &transfers)
     CHECK(!integer_add_overflow(total, from_xdr(delta.native_token_delta),
                                 &total));
   }
-  for (const ContractAddress &account : missing) {
+  for (const auto &[account, _] : missing) {
     const auto delta_it = missing_account_deltas.find(account);
     CHECK(delta_it != missing_account_deltas.end());
     CHECK_GT(delta_it->second, static_cast<int128_t>(0));
