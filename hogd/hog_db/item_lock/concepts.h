@@ -23,23 +23,23 @@ class ChangeSet;
 // a uniquifier is expired and to lazily load chunks of replay caches.
 struct LockContext {
   LockContext(HogDbDAO *dao, BlockHeight block_height, const ItemKey &key,
-              const StorageCostModel *cost_model)
-    : dao(dao), block_height(block_height), key(key), cost_model(cost_model)
+              const StorageCostModel *cost_model,
+              const NetworkConfigParams *params)
+    : dao(dao), block_height(block_height), key(key), cost_model(cost_model),
+      params(params)
   {}
 
   HogDbDAO *dao;
   BlockHeight block_height;
   const ItemKey &key;
   const StorageCostModel *cost_model;
+  // The network parameters in force for the block, held by its BlockTX.
+  const NetworkConfigParams *params;
 
   // The ItemLock's snapshot_cost_ (cost at block start). Used by per-type
   // locks to compute conservative reservations that account for the
   // snapshot_cost_transform subtraction in ItemLock.
   int128_t item_lock_snapshot_cost = 0;
-
-  // The block's network parameters, held by its BlockTX, which sets this on
-  // every context it makes.
-  const NetworkConfigParams *params = nullptr;
 
   // When non-null, conflict leaf sites record the DbConflictCode reason
   // here before returning kConflict (#2759). Wired from InvokeTX through

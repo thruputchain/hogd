@@ -160,12 +160,10 @@ private:
   const BlockExecutionMode mode_;
   const NetworkConfigParams params_;
 
-  // A LockContext for [key] carrying this block's params.
+  // A LockContext for [key] in this block.
   LockContext lock_context(const ItemKey &key) const
   {
-    LockContext ctx(&db_, block_height_, key, &cost_model_);
-    ctx.params = &params_;
-    return ctx;
+    return {&db_, block_height_, key, &cost_model_, &params_};
   }
 
   HogDbStatus<void> stage_locks(ChangeSet &changes, WorkerPool &pool);
