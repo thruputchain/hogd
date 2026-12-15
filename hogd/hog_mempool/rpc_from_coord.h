@@ -494,14 +494,6 @@ public:
     co_await finish_all_executors(block_id);
   }
 
-  // Runs [body] while holding [commit_lock_], as an in-flight commit does.
-  x23::Async<void> test_with_commit_lock(std::function<void()> body)
-  {
-    x23::CoroGuard cg;
-    co_await cg(commit_lock_);
-    body();
-  }
-
 private:
   friend class MempoolValidationExecutorResultTest;
 
