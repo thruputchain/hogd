@@ -1451,11 +1451,7 @@ EventRPCContext::gc_context_internal(
     release_events_file(it->second.get().root_hash());
   }
 
-  auto thread_ul = cache_.lock_threads();
-  cache_.for_each(thread_ul, [&](ContextCache &cache) {
-    std::lock_guard g(cache.mtx_);
-    cache.contexts_.erase(it->first);
-  });
+  cache_.erase(it->first);
 
   // Take the descriptor before the context is destroyed: ~EventBlockContext
   // would otherwise close it here, under lock_.  See the declaration.
@@ -1471,14 +1467,12 @@ EventRPCContext::gc_context_internal(
 PerThreadARCRef<EventBlockContext>
 EventRPCContext::get_context(BlockID block_id)
 {
-  {
-    std::scoped_lock g(cache_->mtx_);
-    if (auto it = cache_->contexts_.find(block_id);
-        it != cache_->contexts_.end()) {
-      // A context found closed/closing yields a null reference.
-      return PerThreadARCRef<EventBlockContext>(
-          it->second->try_acquire_reference() ? it->second : nullptr);
-    }
+  if (auto cached =
+          cache_.visit(block_id, [](PerThreadARC<EventBlockContext> &ctx) {
+            // A context found closed/closing yields a null reference.
+            return ctx.try_acquire_reference() ? &ctx : nullptr;
+          })) {
+    return PerThreadARCRef<EventBlockContext>(*cached);
   }
 
   std::scoped_lock g(lock_);
@@ -1488,10 +1482,7 @@ EventRPCContext::get_context(BlockID block_id)
     return PerThreadARCRef<EventBlockContext>(nullptr);
   }
   // Put the context in this thread's cache so the next lookup skips lock_.
-  {
-    std::scoped_lock cache_guard(cache_->mtx_);
-    cache_->contexts_.emplace(block_id, &it->second);
-  }
+  cache_.insert(block_id, &it->second);
   return PerThreadARCRef<EventBlockContext>(&it->second);
 }
 
