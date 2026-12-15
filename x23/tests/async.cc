@@ -419,6 +419,22 @@ TEST(MaybeAsync, TransformRunsInlineOnAValueAndAfterAwaitingOtherwise)
   EXPECT_EQ(pending(), 5);
 }
 
+TEST(MaybeAsync, TransformToVoid)
+{
+  int seen = 0;
+  MaybeAsync<void> ready = MaybeAsync{3}.transform([&](int v) { seen = v; });
+  EXPECT_TRUE(ready.has_value());
+  EXPECT_EQ(seen, 3);
+
+  auto [task, cb] = make_async<int>();
+  MaybeAsync<void> pending =
+      MaybeAsync{std::move(task)}.transform([&](int v) { seen = v; });
+  EXPECT_FALSE(pending.has_value());
+  cb(4);
+  pending();
+  EXPECT_EQ(seen, 4);
+}
+
 TEST(MapAwait, DirectAdlAndMemberAwaiters)
 {
   auto task = [] -> Async<int> {

@@ -830,10 +830,17 @@ struct MaybeAsync : void_variant<Awaitable, T> {
   template<std::invocable<T> F>
   MaybeAsync<std::invoke_result_t<F, T>> transform(F f) &&
   {
-    if (has_value())
-      return std::invoke(std::move(f), xval());
-    return transform_pending<std::invoke_result_t<F, T>>(std::move(*this),
-                                                         std::move(f));
+    using R = std::invoke_result_t<F, T>;
+    if (has_value()) {
+      if constexpr (std::is_void_v<R>) {
+        std::invoke(std::move(f), xval());
+        return {};
+      }
+      else {
+        return std::invoke(std::move(f), xval());
+      }
+    }
+    return transform_pending<R>(std::move(*this), std::move(f));
   }
 
 private:
