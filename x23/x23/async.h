@@ -823,6 +823,26 @@ struct MaybeAsync : void_variant<Awaitable, T> {
 
   bool has_value() const noexcept { return this->index() == 1; }
 
+  // Applies [f] to the result, like std::expected::transform.  When the
+  // value is ready, [f] runs here and its result comes back in the value
+  // arm.  Otherwise a coroutine awaits the result and then runs [f], so
+  // anything [f] captures by reference must outlive the returned MaybeAsync.
+  template<std::invocable<T> F>
+  MaybeAsync<std::invoke_result_t<F, T>> transform(F f) &&
+  {
+    using R = std::invoke_result_t<F, T>;
+    if (has_value()) {
+      if constexpr (std::is_void_v<R>) {
+        std::invoke(std::move(f), xval());
+        return {};
+      }
+      else {
+        return std::invoke(std::move(f), xval());
+      }
+    }
+    return transform_pending<R>(std::move(*this), std::move(f));
+  }
+
 private:
   T xval() noexcept
   {
@@ -833,6 +853,13 @@ private:
   }
   awaitable_type *asyncp() noexcept { return get_if<0>(this); }
   decltype(auto) awaiter() noexcept { return detail::get_awaiter(*asyncp()); }
+
+  // Sigh: noexcept, or a failed frame alloc would destroy a live Async.
+  template<typename R, typename F>
+  static Async<R> transform_pending(MaybeAsync pending, F f) noexcept
+  {
+    co_return std::invoke(std::move(f), co_await pending);
+  }
 };
 template<typename T> MaybeAsync(T) -> MaybeAsync<T>;
 template<is_awaitable A> MaybeAsync(A) -> MaybeAsync<detail::resume_type<A>, A>;
