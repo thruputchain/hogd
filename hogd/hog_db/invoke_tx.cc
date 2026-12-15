@@ -29,7 +29,6 @@
 #include "hogd/hog_db/rpc_context.h"
 #include "hogd/hog_db/status.h"
 #include "hogd/hog_exec/common/limits.h"
-#include "outbound_queue.hh"
 #include "retrocausal_queue.hh"
 #include "storage_item.hh"
 #include "transaction.hh"

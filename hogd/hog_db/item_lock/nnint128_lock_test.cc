@@ -10,6 +10,7 @@
 #include "hogd/hog_db/item_lock/concepts.h"
 #include "hogd/hog_db/item_lock/nnint128_lock.h"
 #include "hogd/storage_cost/storage_cost_model.h"
+#include "rpc_types.hh"
 
 namespace hogd {
 

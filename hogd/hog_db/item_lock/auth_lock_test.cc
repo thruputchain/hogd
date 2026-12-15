@@ -16,6 +16,7 @@
 #include "hogd/hog_db/item_lock/exclusive_lock.h"
 #include "hogd/hog_db/status.h"
 #include "hogd/storage_cost/storage_cost_model.h"
+#include "rpc_types.hh"
 #include "types.hh"
 #include "x23/x23.h"
 

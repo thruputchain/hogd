@@ -12,6 +12,7 @@
 #include "hogd/hog_db/item_lock/concepts.h"
 #include "hogd/hog_db/item_lock/pointer_lock.h"
 #include "hogd/storage_cost/storage_cost_model.h"
+#include "rpc_types.hh"
 #include "storage_cost.hh"
 #include "types.hh"
 #include "x23/x23.h"

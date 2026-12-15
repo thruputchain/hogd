@@ -42,7 +42,6 @@
 #include "hogd/hog_db/hog_types.h"
 #include "hogd/hog_db/status.h"
 #include "hogd/storage_cost/storage_cost_model.h"
-#include "outbound_queue.hh"
 #include "retrocausal_queue.hh"
 #include "storage_item.hh"
 #include "transaction.hh"

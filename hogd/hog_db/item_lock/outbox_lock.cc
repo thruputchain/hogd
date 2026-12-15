@@ -1,6 +1,5 @@
 #include "hogd/hog_db/item_lock/outbox_lock.h"
 
-#include <cstdint>
 #include <limits>
 #include <mutex>
 
