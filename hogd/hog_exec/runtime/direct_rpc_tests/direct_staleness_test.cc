@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <memory>
 #include <span>
 #include <string>
@@ -380,7 +381,8 @@ TEST_F(DirectStalenessTest, FreshViewingSnapshotSeesUpdatedContractData)
   auto warm = cache1.try_get_snapshot_item(addrkey)();
   ASSERT_TRUE(warm.has_value());
   ASSERT_NE(warm.value(), nullptr);
-  EXPECT_EQ(warm.value()->bytestring(), make_bytestring("old-value"));
+  EXPECT_TRUE(std::ranges::equal(warm.value()->bytestring(),
+                                 make_bytestring("old-value")));
 
   {
     auto tx = make_new_per_tx_db_proxy(1);
@@ -396,7 +398,8 @@ TEST_F(DirectStalenessTest, FreshViewingSnapshotSeesUpdatedContractData)
   auto stale = cache1.try_get_snapshot_item(addrkey)();
   ASSERT_TRUE(stale.has_value());
   ASSERT_NE(stale.value(), nullptr);
-  EXPECT_EQ(stale.value()->bytestring(), make_bytestring("old-value"));
+  EXPECT_TRUE(std::ranges::equal(stale.value()->bytestring(),
+                                 make_bytestring("old-value")));
 
   // A fresh viewing snapshot sees new-value.
   auto snap2 = get_db_proxy().open_viewing_snapshot()();
@@ -407,7 +410,8 @@ TEST_F(DirectStalenessTest, FreshViewingSnapshotSeesUpdatedContractData)
   auto fresh = cache2.try_get_snapshot_item(addrkey)();
   ASSERT_TRUE(fresh.has_value());
   ASSERT_NE(fresh.value(), nullptr);
-  EXPECT_EQ(fresh.value()->bytestring(), make_bytestring("new-value"));
+  EXPECT_TRUE(std::ranges::equal(fresh.value()->bytestring(),
+                                 make_bytestring("new-value")));
 
   EXPECT_TRUE(get_db_proxy()
                   .close_viewing_snapshot(snap2->viewing_block_id)()

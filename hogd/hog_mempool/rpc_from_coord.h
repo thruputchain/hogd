@@ -140,12 +140,9 @@ public:
     std::ignore = co_await MempoolEventRpc::wait_for_registration();
     event_sched_client_ = std::make_unique<event_sched_client_t>(
         co_await MempoolEventRpc::get_client());
-    for (size_t i = 0; i < kNumClientsPerExecutor; ++i) {
-      auto clients = co_await MempoolExecutorRpc::get_clients(num_exec_shards_);
-      for (auto &client : clients) {
-        exec_clients_.push_back(std::move(client));
-      }
-    }
+    exec_clients_ =
+        co_await MempoolExecutorRpc::get_clients(num_exec_shards_,
+                                                 kNumClientsPerExecutor);
     co_await Health::instance().set_status(Health::Status::kOk);
     ready_.store(true, std::memory_order_release);
     ready_waiters_.store(true);
@@ -167,7 +164,7 @@ public:
     co_return std::move(*ret);
   }
 
-  static x23::Async<void> schedulercoord_null() { co_return; }
+  static void schedulercoord_null() {}
 
   x23::Async<CoordinatorRegistrationOutcome>
   schedulercoord_intro_coord(CoordCard card)
@@ -230,7 +227,11 @@ public:
   // Returns the db tip of the last committed block.
   x23::Async<SchedulerGetTipResult> schedcoord_get_tip()
   {
-    CHECK(initialized_.load(std::memory_order_acquire));
+    // Reachable before [finish_init()] recovers the tip.
+    if (!initialized_.load(std::memory_order_acquire)) {
+      co_return SchedulerGetTipResult(
+          SchedulerGetTipOutcome::SchedulerGetTipNoGenesisBlock);
+    }
 
     // [last_committed_block_] is updated by [schedulercoord_commit_block()]
     // under the [commit_lock_] lock.
@@ -249,20 +250,22 @@ public:
 
   // It is an error to shut down the mempool while there are transactions that
   // are still running.
-  x23::Async<void> schedulercoord_shutdown() const
+  void schedulercoord_shutdown() const
   {
     if (!ready()) {
-      co_return;
+      return;
     }
 
     // TODO(jhumphri): Implement.
-    co_return;
   }
 
   x23::Async<DbSchedResult> schedcoord_load_genesis_configuration(
       GenesisConfiguration genesis_configuration)
   {
-    CHECK(initialized_.load(std::memory_order_acquire));
+    // No database client or scheduler to load genesis into yet.
+    if (!initialized_.load(std::memory_order_acquire)) {
+      co_return DbSchedResult::DbSchedResultError;
+    }
 
     DbSchedResult ret;
     {
@@ -321,14 +324,14 @@ public:
 
   // Looks up in-flight txs by their exact signed encoding, for repair: a body
   // cached under a different signing is not found.
-  x23::Async<x23::XdrVec<x23::XdrSharedPtr<SignedTransaction>>>
+  x23::XdrVec<x23::XdrSharedPtr<SignedTransaction>>
   schedcoord_lookup_transactions(
       const SignedTransactionHashBatch &signed_tx_hashes)
   {
     x23::XdrVec<x23::XdrSharedPtr<SignedTransaction>> ret;
     if (!ready()) {
       ret.resize(signed_tx_hashes.size());
-      co_return ret;
+      return ret;
     }
     ret.reserve(signed_tx_hashes.size());
     for (const SignedTransactionHash &signed_tx_hash : signed_tx_hashes) {
@@ -346,18 +349,18 @@ public:
           scheduler_->find_signed_tx(signed_tx_hash)));
     }
 
-    co_return ret;
+    return ret;
   }
 
   // Looks up in-flight txs by [TransactionHash], returning whichever signing
   // of each body is cached. Serves the gateway's [schedgateway_lookup_tx].
-  x23::Async<x23::XdrVec<x23::XdrSharedPtr<SignedTransaction>>>
+  x23::XdrVec<x23::XdrSharedPtr<SignedTransaction>>
   lookup_transactions_by_body(const TransactionHashBatch &tx_hashes)
   {
     x23::XdrVec<x23::XdrSharedPtr<SignedTransaction>> ret;
     if (!ready()) {
       ret.resize(tx_hashes.size());
-      co_return ret;
+      return ret;
     }
     ret.reserve(tx_hashes.size());
     for (const TransactionHash &tx_hash : tx_hashes) {
@@ -367,13 +370,11 @@ public:
           x23::XdrSharedPtr<SignedTransaction>(scheduler_->find_tx(tx_hash)));
     }
 
-    co_return ret;
+    return ret;
   }
 
-  // Takes [tx_hashes] by value: the loop below suspends on each lookup, and
-  // the RPC dispatcher frees its decoded arguments at the first suspension.
-  x23::Async<SchedulerTransactionOutcomeBatch>
-  schedcoord_lookup_transaction_outcomes(TransactionHashBatch tx_hashes)
+  SchedulerTransactionOutcomeBatch
+  schedcoord_lookup_transaction_outcomes(const TransactionHashBatch &tx_hashes)
   {
     SchedulerTransactionOutcomeBatch ret;
     ret.reserve(tx_hashes.size());
@@ -388,12 +389,12 @@ public:
               .error_code = 0,
               .height = 0,
           });
-      co_return ret;
+      return ret;
     }
     for (const TransactionHash &tx_hash : tx_hashes) {
-      ret.push_back(co_await scheduler_->lookup_transaction_outcome(tx_hash));
+      ret.push_back(scheduler_->lookup_transaction_outcome(tx_hash));
     }
-    co_return ret;
+    return ret;
   }
 
   // Hashes a txset this node built itself. Fatal if [hashes] repeats a
@@ -766,7 +767,7 @@ private:
   static void record_validation_attempt(SchedulerValidationOutcome outcome,
                                         double duration, size_t tx_count);
 
-  x23::Async<bool> increment_num_validations_in_progress()
+  bool increment_num_validations_in_progress()
   {
     bool admitted = false;
     num_validations_in_progress_.rmw([&admitted](int64_t &count) {
@@ -780,7 +781,7 @@ private:
       MempoolMetrics::instance().validation_in_progress_count.record(
           num_validations_in_progress_.load());
     }
-    co_return admitted;
+    return admitted;
   }
 
   x23::Async<void> wait_for_validation_gate_open()
@@ -841,6 +842,15 @@ private:
     num_validations_in_progress_.broadcast(&default_threadpool());
   }
 
+  // The first client to each executor, for the per-block calls (open,
+  // finish): the executor keeps one state per block, whichever connection a
+  // call came on, so each executor gets each of those once.
+  x23::span<exec_sched_client_t> one_client_per_executor()
+  {
+    return x23::span<exec_sched_client_t>(exec_clients_)
+        .first(exec_clients_.size() / kNumClientsPerExecutor);
+  }
+
   MempoolDbRpc *db_rpc_;
   MempoolAuthRpc *auth_rpc_;
   const NetworkHash network_hash_;
@@ -849,6 +859,8 @@ private:
 
   std::unique_ptr<coord_sched_client_t> coord_client_;
   std::shared_ptr<db_sched_client_t> db_sched_client_;
+  // [kNumClientsPerExecutor] connections to each of n executors; client [i]
+  // reaches executor [i % n]. Batches spread over all of them.
   x23::Vec<exec_sched_client_t> exec_clients_;
   std::unique_ptr<event_sched_client_t> event_sched_client_;
   std::function<void(BlockID, size_t)> finish_executor_started_test_hook_;
@@ -897,6 +909,6 @@ private:
   // Start of the last successful commit; empty until the first one.
   std::optional<std::chrono::steady_clock::time_point> last_commit_started_;
 };
-static_assert(is_SchedulerCoord1<MempoolCoordinatorRpc *, x23::Async>);
+static_assert(is_SchedulerCoord1<MempoolCoordinatorRpc *, x23::MaybeAsync>);
 
 } // namespace hogd

@@ -133,7 +133,7 @@ public:
       // coroutines to complete. Otherwise, if we destroy [db_scheduler_server_]
       // first, the detached coroutines may attempt to send RPCs on an invalid
       // file descriptor, which will cause an exception to be thrown.
-      mempool_coord_server_.impl()->scheduler()->shut_down()();
+      mempool_coord_server_.impl()->scheduler()->shut_down();
       // mempool_coord_server_.shut_down();
 
       // TODO(jhumphri): Implement clean shutdown for all RPC servers.

@@ -19,30 +19,36 @@
 
 namespace hogd {
 
-x23::Async<SystemStatus<PerThreadARC<ExecutorContext> *>>
+x23::MaybeAsync<ExecutorMempoolRpc::ContextStatus>
 ExecutorMempoolRpc::try_get_context(BlockID block_id, ExecutionMode mode)
 {
   if (!initialize_check()) [[unlikely]] {
     warn("ExecutorMempoolRpc: accessing context before initialization");
-    co_return nullptr;
+    return ContextStatus{nullptr};
   }
 
-  auto *ctx = co_await executor_states_->get_executor_context(block_id);
+  auto *ctx = executor_states_->get_executor_context(block_id);
   if (!ctx) {
-    co_return nullptr;
+    return ContextStatus{nullptr};
   }
-  if (ctx->get().mode() != mode) {
+  if (ctx->get().mode() != mode) [[unlikely]] {
     warn("Expected executor context for block {} to be in {} mode, but found "
          "in {} mode",
          block_id, mode, ctx->get().mode());
-    if (auto rel = co_await release_context(block_id, ctx); !rel.has_value())
-        [[unlikely]] {
-      co_return rel.error();
-    }
-    co_return nullptr;
+    return release_mismatched_context(block_id, ctx);
   }
+  return ContextStatus{ctx};
+}
 
-  co_return ctx;
+x23::Async<ExecutorMempoolRpc::ContextStatus>
+ExecutorMempoolRpc::release_mismatched_context(
+    BlockID block_id, PerThreadARC<ExecutorContext> *ctx)
+{
+  if (auto rel = co_await release_context(block_id, ctx); !rel.has_value())
+      [[unlikely]] {
+    co_return rel.error();
+  }
+  co_return nullptr;
 }
 
 x23::Async<ExecProposeResult>
@@ -191,11 +197,10 @@ ExecutorMempoolRpc::allocate_tx_ids(uint32_t count)
   return TransactionID{base + (uint64_t{self_executor_id_} << 48)};
 }
 
-x23::Async<void>
+void
 ExecutorMempoolRpc::executorsched_shutdown()
 {
   shut_down();
-  co_return;
 }
 
 x23::MaybeAsync<SystemStatus<void>>
