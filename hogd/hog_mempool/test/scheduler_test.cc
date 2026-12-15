@@ -260,26 +260,44 @@ TEST(Scheduler, AddVettedTxFromUnknownAccount)
   EXPECT_TRUE(scheduled.empty());
 }
 
-TEST(Scheduler, MissingAgeWithBalanceRemainsAnInternalError)
+TEST(Scheduler, InconsistentOrUnreadableTokenRowsRemainInternalErrors)
 {
-  const ContractAddress account = make_account_address(99);
-  fib_client_t client(account);
-  const auto txs = generate_unsigned_txs(client, 1);
   MempoolTestInfra server;
-  server.set_balance_without_age(account, 100);
-  const auto scheduler = server.mempool_coord_rpc().scheduler();
-  const auto outcomes = scheduler->add_txs({txs[0]}, hash_txs({txs[0]}))();
+  const auto balance_only = make_account_address(99);
+  const auto bad_age = make_account_address(100);
+  const auto bad_balance = make_account_address(101);
+  server.set_balance_without_age(balance_only, 100);
+  server.write_truncated_token_row(bad_age, Prefix::kNativeTokenAge);
+  server.write_truncated_token_row(bad_balance, Prefix::kBalance);
+  ASSERT_EQ(server.read_address_average_native_token_age(bad_age).error(),
+            HogDbCode::kCorruption);
+  ASSERT_EQ(server.read_address_average_native_token_age(bad_balance).error(),
+            HogDbCode::kNotFound);
+  ASSERT_EQ(server.read_address_balance(bad_balance).error(),
+            HogDbCode::kTypeMismatch);
 
-  ASSERT_EQ(outcomes.size(), 1UL);
-  EXPECT_EQ(outcomes[0],
-            SchedGatewaySubmitOutcome::SchedGatewaySubmitInternalError);
+  SignedTransactionBatch txs;
+  for (const auto &account : {balance_only, bad_age, bad_balance}) {
+    fib_client_t client(account);
+    txs.push_back(generate_unsigned_txs(client, 1)[0]);
+  }
+  const auto scheduler = server.mempool_coord_rpc().scheduler();
+  const auto outcomes = scheduler->add_txs(txs, hash_txs(txs))();
+
+  ASSERT_EQ(outcomes.size(), txs.size());
   EXPECT_EQ(scheduler->size(), 0UL);
-  const auto status = scheduler->lookup_transaction_outcome(sha256(txs[0].tx));
-  EXPECT_EQ(status.status,
-            SchedulerTransactionStatus::SchedulerTransactionRetry);
-  EXPECT_EQ(status.error_code,
-            static_cast<int32_t>(
-                SchedulerErrorCode::SchedulerErrorNativeTokenAgeUnavailable));
+  for (size_t i = 0; i < txs.size(); ++i) {
+    SCOPED_TRACE(i);
+    EXPECT_EQ(outcomes[i],
+              SchedGatewaySubmitOutcome::SchedGatewaySubmitInternalError);
+    const auto status =
+        scheduler->lookup_transaction_outcome(sha256(txs[i].tx));
+    EXPECT_EQ(status.status,
+              SchedulerTransactionStatus::SchedulerTransactionRetry);
+    EXPECT_EQ(status.error_code,
+              static_cast<int32_t>(
+                  SchedulerErrorCode::SchedulerErrorNativeTokenAgeUnavailable));
+  }
 }
 
 TEST(Scheduler, IsPendingReturnsFalseForUncachedAccount)
