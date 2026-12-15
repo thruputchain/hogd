@@ -10,6 +10,7 @@
 #include <optional>
 #include <stop_token>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 
@@ -34,6 +35,9 @@ namespace hogd {
 
 namespace {
 
+constexpr std::string_view kLostEventServer =
+    "lost the event server connection";
+
 template<typename T>
 bool
 xdr_equal(const T &lhs, const T &rhs)
@@ -49,7 +53,7 @@ IndexerPullController::IndexerPullController(
   : event_server_addr_(std::move(event_server_addr)), db_(db),
     failure_cache_(failure_cache), options_(options)
 {
-  mark_not_ready();
+  mark_not_ready("connecting to the event server");
   thread_ = std::jthread([this](const std::stop_token &stop) { run(stop); });
 }
 
@@ -172,7 +176,6 @@ IndexerPullController::run(const std::stop_token &stop)
       client = event_client_;
     }
     if (!client) {
-      mark_not_ready();
       try {
         if (!connect_once()) {
           if (!wait(stop, options_.retry_delay)) {
@@ -228,7 +231,7 @@ IndexerPullController::run(const std::stop_token &stop)
       switch (result.outcome()) {
       case EventIndexerPullOutcome::EventIndexerPullBlock:
       {
-        mark_not_ready();
+        mark_behind();
         EventIndexerPulledBlock pulled = std::move(result.pulled_block());
         initialize_origin_if_needed(pulled.origin);
         const IndexerProgress before_apply = db_.durable_progress();
@@ -295,7 +298,7 @@ IndexerPullController::run(const std::stop_token &stop)
             initialize_origin_if_needed(result.origin());
         const IndexerProgress durable = db_.durable_progress();
         if (progress_changed) {
-          mark_not_ready();
+          mark_behind();
           break;
         }
         if (!xdr_equal(durable, requested_progress) ||
@@ -309,7 +312,7 @@ IndexerPullController::run(const std::stop_token &stop)
         break;
       }
       case EventIndexerPullOutcome::EventIndexerPullNotReady:
-        mark_not_ready();
+        mark_not_ready("the event server is not ready");
         retry_delay = true;
         break;
       case EventIndexerPullOutcome::EventIndexerPullMismatchedProtocol:
@@ -320,7 +323,7 @@ IndexerPullController::run(const std::stop_token &stop)
       }
 
       if (!pull_tx_failures(*client)) {
-        mark_not_ready();
+        mark_not_ready(std::string(kLostEventServer));
         reset_event_client();
         retry_delay = true;
       }
@@ -338,7 +341,7 @@ IndexerPullController::run(const std::stop_token &stop)
         return;
       }
       warn("indexer pull transport failed: {}", e.what());
-      mark_not_ready();
+      mark_not_ready(std::string(kLostEventServer));
       reset_event_client();
       retry_delay = true;
     } catch (const std::exception &e) {
@@ -360,9 +363,18 @@ IndexerPullController::mark_caught_up()
     std::lock_guard lock(wait_mutex_);
     caught_up_ = true;
     ever_caught_up_ = true;
+    not_ready_detail_.clear();
+    publish_readiness_locked();
   }
-  Health::instance().set_status(Health::Status::kOk)();
   wake_.notify_all();
+}
+
+void
+IndexerPullController::mark_serving()
+{
+  std::lock_guard lock(wait_mutex_);
+  serving_ = true;
+  publish_readiness_locked();
 }
 
 bool
@@ -373,16 +385,44 @@ IndexerPullController::caught_up_now()
 }
 
 void
-IndexerPullController::mark_not_ready()
+IndexerPullController::mark_behind()
 {
-  Health::Status status;
-  {
-    std::lock_guard lock(wait_mutex_);
-    caught_up_ = false;
-    status =
-        ever_caught_up_ ? Health::Status::kError : Health::Status::kStarting;
+  std::lock_guard lock(wait_mutex_);
+  caught_up_ = false;
+  not_ready_detail_.clear();
+  publish_readiness_locked();
+}
+
+void
+IndexerPullController::mark_not_ready(std::string detail)
+{
+  CHECK(!detail.empty());
+  std::lock_guard lock(wait_mutex_);
+  caught_up_ = false;
+  not_ready_detail_ = std::move(detail);
+  publish_readiness_locked();
+}
+
+void
+IndexerPullController::publish_readiness_locked()
+{
+  const bool was_ready = ever_caught_up_ && serving_;
+  if (!not_ready_detail_.empty()) {
+    Health::instance().set_status(was_ready ? Health::Status::kError
+                                            : Health::Status::kStarting,
+                                  not_ready_detail_)();
   }
-  Health::instance().set_status(status)();
+  else if (!ever_caught_up_) {
+    Health::instance().set_status(Health::Status::kStarting,
+                                  "replaying from the event server")();
+  }
+  else if (!serving_) {
+    Health::instance().set_status(Health::Status::kStarting,
+                                  "not serving queries yet")();
+  }
+  else {
+    Health::instance().set_status(Health::Status::kOk)();
+  }
 }
 
 void

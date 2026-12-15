@@ -53,7 +53,7 @@ public:
   x23::Async<SchedGatewaySubmitOutcomeBatch>
   schedgateway_submit_tx_batch(ParallelSignedTransactionBatch batch)
   {
-    co_return co_await coord_->submit_unvetted_with_outcomes(std::move(batch));
+    return coord_->submit_unvetted_with_outcomes(std::move(batch));
   }
 
   x23::Async<ExpectedDBTip> schedgateway_get_tip()
