@@ -13,7 +13,6 @@
 
 #include "consensus.hh"
 #include "db_conflict.hh"
-#include "hogd/base/perthread.h"
 #include "hogd/base/perthread_arc.h"
 #include "hogd/base/thread_checked_mutex.h"
 #include "hogd/base/types.h"
@@ -177,16 +176,6 @@ private:
   using mutex_type = ThreadCheckedMutex<std::mutex>;
 #endif
 
-  struct ContextCache {
-    ContextCache() = default;
-    ContextCache(ContextCache &&cache) noexcept
-      : contexts_(std::move(cache.contexts_))
-    {}
-
-    mutex_type mtx_;
-    std::unordered_map<BlockID, PerThreadARC<EventBlockContext> *> contexts_;
-  };
-
   // Never held across a co_await; ThreadCheckedMutex checks in debug builds.
   mutex_type lock_;
   // Orders each commit after the previous commit's background sync. Held for
@@ -233,7 +222,7 @@ private:
   std::mutex tx_failure_mutex_;
   std::vector<IndexerTxFailureNotice> tx_failure_mailbox_;
 
-  PerThread<ContextCache> cache_;
+  PerThreadARCCache<BlockID, EventBlockContext> cache_;
   // In any normal workflow we almost certainly are not seeing more than a
   // couple open blocks at a time.
   constexpr static size_t kMaxCachedBlocks = 5;
