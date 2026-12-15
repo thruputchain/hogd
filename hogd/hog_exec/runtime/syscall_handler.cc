@@ -2330,13 +2330,21 @@ SystemCallHandler::peek_native_token_balance_load_gas(
   return loaded_keys_.contains(item_key) ? 0 : kDBRPCCost;
 }
 
-x23::Async<SystemStatus<StorageRead<int128_t>>>
+SyscallStatus<int128_t>
+SystemCallHandler::native_token_balance_with_add(int128_t base, int128_t add)
+{
+  if (integer_add_overflow(base, add) || base + add < 0) {
+    return SyscallError{SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput};
+  }
+  return base + add;
+}
+
+x23::MaybeAsync<SystemStatus<StorageRead<int128_t>>>
 SystemCallHandler::get_native_token_balance(
     ContractAddress const &contract_address)
 {
   using Read = StorageRead<int128_t>;
-  // Set by whichever of the two snapshot reads below runs, if either does.
-  GasAmount load_gas = 0;
+  using BalanceStatus = SystemStatus<Read>;
 
   AddressAndKey addrkey{.address = contract_address,
                         .key =
@@ -2348,23 +2356,27 @@ SystemCallHandler::get_native_token_balance(
 
   if (auto *unmodified_item = item_view->get<UnmodifiedItem>()) {
     // Prices the fetch ensure_loaded() is about to do; see get_bytestring().
-    load_gas = unmodified_item->is_loaded() ? 0 : note_item_load(item_key);
-    if (auto loaded =
-            co_await ensure_loaded(*unmodified_item, snapshot_cache_, item_key);
-        !loaded.has_value()) {
-      co_return loaded.error();
-    }
-    auto const &base_item = unmodified_item->base_item();
-    assert(base_item.type() == ItemViewType::kNativeTokenBalance);
-    // Native balances are nonnegative by construction: the commit path's
-    // bounds locks (NNIntSetAddArgs::try_acquire_bounds_lock) refuse any
-    // reservation that would drive a nonnegative base below zero. A negative
-    // committed row can therefore only come from on-disk corruption, so
-    // fail-stop rather than let get_balance_of/get_balance convert it to
-    // uint128_t and hand a contract UINT128_MAX. CHECK, not assert: the
-    // conversion is unguarded exactly where it matters, in NDEBUG builds.
-    CHECK(base_item.native_token_balance() >= 0);
-    co_return Read{base_item.native_token_balance(), load_gas};
+    const GasAmount load_gas =
+        unmodified_item->is_loaded() ? 0 : note_item_load(item_key);
+    return ensure_loaded(*unmodified_item, snapshot_cache_, item_key)
+        .transform([unmodified_item,
+                    load_gas](SystemStatus<void> loaded) -> BalanceStatus {
+          if (!loaded.has_value()) {
+            return loaded.error();
+          }
+          auto const &base_item = unmodified_item->base_item();
+          assert(base_item.type() == ItemViewType::kNativeTokenBalance);
+          // Native balances are nonnegative by construction: the commit
+          // path's bounds locks (NNIntSetAddArgs::try_acquire_bounds_lock)
+          // refuse any reservation that would drive a nonnegative base
+          // below zero. A negative committed row can therefore only come
+          // from on-disk corruption, so fail-stop rather than let
+          // get_balance_of/get_balance convert it to uint128_t and hand a
+          // contract UINT128_MAX. CHECK, not assert: the conversion is
+          // unguarded exactly where it matters, in NDEBUG builds.
+          CHECK(base_item.native_token_balance() >= 0);
+          return Read{base_item.native_token_balance(), load_gas};
+        });
   }
 
   auto const *balance_item = item_view->get<NativeTokenBalanceItem>();
@@ -2373,38 +2385,32 @@ SystemCallHandler::get_native_token_balance(
   // Resolve the base balance: the tx-local written value when there is one,
   // otherwise the snapshot's. An absent or untyped snapshot item is a zero
   // balance.
-  int128_t base = 0;
+  const int128_t add = from_xdr(balance_item->add_value_);
   if (balance_item->base_value_.has_value()) {
-    base = from_xdr(*balance_item->base_value_);
-  }
-  else {
-    // Same database read as the branch above, so it is billed the same way.
-    load_gas = note_item_load(item_key);
-    auto snapshot_value =
-        co_await snapshot_cache_.try_get_snapshot_item(item_key);
-    if (!snapshot_value.has_value()) {
-      co_return snapshot_value.error();
-    }
-    auto snapshot_type = snapshot_value.value()->type();
-    if (snapshot_type.has_value()) {
-      assert(snapshot_type.value() == ItemViewType::kNativeTokenBalance);
-      base = snapshot_value.value()->native_token_balance();
-    }
+    return BalanceStatus{Read{
+        .result =
+            native_token_balance_with_add(from_xdr(*balance_item->base_value_),
+                                          add),
+        .load_gas = 0,
+    }};
   }
 
-  if (integer_add_overflow(base, from_xdr(balance_item->add_value_))) {
-    co_return Read{SyscallError{
-                       SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput},
-                   load_gas};
-  }
-
-  int128_t balance = base + from_xdr(balance_item->add_value_);
-  if (balance < 0) {
-    co_return Read{SyscallError{
-                       SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput},
-                   load_gas};
-  }
-  co_return Read{balance, load_gas};
+  // Same database read as the branch above, so it is billed the same way.
+  const GasAmount load_gas = note_item_load(item_key);
+  return snapshot_cache_.try_get_snapshot_item(item_key).transform(
+      [add, load_gas](SystemStatus<const SnapshotStorageItem *> snapshot_value)
+          -> BalanceStatus {
+        if (!snapshot_value.has_value()) {
+          return snapshot_value.error();
+        }
+        int128_t base = 0;
+        auto snapshot_type = snapshot_value.value()->type();
+        if (snapshot_type.has_value()) {
+          assert(snapshot_type.value() == ItemViewType::kNativeTokenBalance);
+          base = snapshot_value.value()->native_token_balance();
+        }
+        return Read{native_token_balance_with_add(base, add), load_gas};
+      });
 }
 
 SyscallStatus<void>

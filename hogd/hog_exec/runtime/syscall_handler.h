@@ -464,7 +464,8 @@ public:
   // The two must agree on what counts as a cold touch.
   [[nodiscard]] GasAmount
   peek_native_token_balance_load_gas(ContractAddress const &contract_address);
-  [[nodiscard]] x23::Async<SystemStatus<StorageRead<int128_t>>>
+  // Answers without a coroutine frame unless the snapshot cache misses.
+  [[nodiscard]] x23::MaybeAsync<SystemStatus<StorageRead<int128_t>>>
   get_native_token_balance(ContractAddress const &contract_address);
   [[nodiscard]] SyscallStatus<void>
   modify_native_token_balance(ContractAddress const &contract_address,
@@ -620,6 +621,11 @@ private:
   // Record that this transaction is loading the deployment at [addr], as
   // note_code_load() records code.
   void note_deployment_load(ContractAddress const &addr);
+
+  // [base] plus an in-transaction [add], or InvalidSyscallInput if the sum
+  // overflows or goes negative.
+  static SyscallStatus<int128_t> native_token_balance_with_add(int128_t base,
+                                                               int128_t add);
 
   // Whether this handler's transaction has an already-expired replay uniquifier
   // (reads the executing height off the pinned tip). Returns false for the
