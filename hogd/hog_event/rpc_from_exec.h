@@ -31,12 +31,6 @@ public:
                                            TxFailureDiagnostic diag);
 
 private:
-  // Sigh: noexcept, or a failed frame alloc would destroy a live Async.
-  x23::Async<RPCError>
-  emit_event_after_flush(BlockID block_id,
-                         PerThreadARCRef<EventBlockContext> context,
-                         x23::MaybeAsync<bool> added) noexcept;
-
   EventRPCContext &ctx_;
 };
 

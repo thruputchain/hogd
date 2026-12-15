@@ -271,9 +271,6 @@ private:
   // buffer has already been taken from the slot and the Async arm flushes it.
   x23::MaybeAsync<void> write_event(std::span<const uint8_t> data);
   x23::Async<void> flush_full_buffer(std::vector<uint8_t> buf);
-  // Sigh: noexcept, or a failed frame alloc would destroy a live Async.
-  static x23::Async<bool>
-  added_after_flush(x23::MaybeAsync<void> written) noexcept;
 
   // Flush the current thread's buffer to the file.
   // WILL PANIC if the block has begun shutting down

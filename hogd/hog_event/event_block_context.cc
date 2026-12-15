@@ -177,14 +177,11 @@ EventBlockContext::add_event(const TxEventLog &event,
   if (written.has_value()) {
     return true;
   }
-  return added_after_flush(std::move(written));
-}
-
-x23::Async<bool>
-EventBlockContext::added_after_flush(x23::MaybeAsync<void> written) noexcept
-{
-  co_await written;
-  co_return true;
+  // Sigh: noexcept, or a failed frame alloc would destroy a live Async.
+  return [](x23::MaybeAsync<void> pending) noexcept -> x23::Async<bool> {
+    co_await pending;
+    co_return true;
+  }(std::move(written));
 }
 
 SHA256Hash

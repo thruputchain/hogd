@@ -5,7 +5,6 @@
 #include "db_conflict.hh"
 #include "event.hh"
 #include "hogd/base/log.h"
-#include "hogd/base/perthread_arc.h"
 #include "rpc_types.hh"
 #include "transaction.hh"
 #include "x23/async.h"
@@ -68,8 +67,17 @@ EventExecRpc::eventexecutor_emit_event(BlockID block_id,
   // with both arguments by the time it returns, whichever arm it returns.
   auto added = context->add_event(event_log, proposed_tx);
   if (!added.has_value()) [[unlikely]] {
-    return emit_event_after_flush(block_id, std::move(context),
-                                  std::move(added));
+    // `this auto` puts the closure, captures and all, in the coroutine frame.
+    // Sigh: noexcept, or a failed frame alloc would destroy a live Async.
+    return [ctx = &ctx_, block_id, context = std::move(context)](
+               this auto,
+               x23::MaybeAsync<bool> pending) noexcept -> x23::Async<RPCError> {
+      const bool ok = co_await pending;
+      if (context.release_reference()) [[unlikely]] {
+        ctx->gc_context(block_id);
+      }
+      co_return ok ? RPCError::kRPCNone : RPCError::kRPCBadBlockID;
+    }(std::move(added));
   }
 
   const RPCError result =
@@ -78,18 +86,6 @@ EventExecRpc::eventexecutor_emit_event(BlockID block_id,
     ctx_.gc_context(block_id);
   }
   return result;
-}
-
-x23::Async<RPCError>
-EventExecRpc::emit_event_after_flush(BlockID block_id,
-                                     PerThreadARCRef<EventBlockContext> context,
-                                     x23::MaybeAsync<bool> added) noexcept
-{
-  const bool ok = co_await added;
-  if (context.release_reference()) [[unlikely]] {
-    ctx_.gc_context(block_id);
-  }
-  co_return ok ? RPCError::kRPCNone : RPCError::kRPCBadBlockID;
 }
 
 RPCError
