@@ -311,7 +311,7 @@ TEST(Mempool, LookupBeforeReadyPreservesRequestCardinality)
   SignedTransactionHashBatch signed_hashes;
   signed_hashes.resize(2);
 
-  auto result = coordinator.schedcoord_lookup_transactions(signed_hashes)();
+  auto result = coordinator.schedcoord_lookup_transactions(signed_hashes);
 
   ASSERT_EQ(result.size(), signed_hashes.size());
   EXPECT_FALSE(result[0]);
@@ -320,7 +320,7 @@ TEST(Mempool, LookupBeforeReadyPreservesRequestCardinality)
   TransactionHashBatch hashes;
   hashes.resize(2);
 
-  result = coordinator.lookup_transactions_by_body(hashes)();
+  result = coordinator.lookup_transactions_by_body(hashes);
 
   ASSERT_EQ(result.size(), hashes.size());
   EXPECT_FALSE(result[0]);
@@ -761,7 +761,7 @@ TEST(Mempool, ShutdownBeforeReadyIsNoop)
   MempoolCoordinatorRpc coordinator(/*db_rpc=*/nullptr, /*auth_rpc=*/nullptr,
                                     NetworkHash{}, /*mempool_tx_size_limit=*/0);
 
-  coordinator.schedulercoord_shutdown()();
+  coordinator.schedulercoord_shutdown();
 }
 
 // An auth server subscribes to the db before it registers, so it needs the
@@ -780,7 +780,7 @@ TEST(MempoolAuthRpc, GetAuthInfoDoesNotRegisterAuth)
   registration.set_network_hash(network_hash);
 
   IntroAuthResult auth_info =
-      MempoolAuthRpc::mempoolauth_get_auth_info(version::kHogdProtocol())();
+      MempoolAuthRpc::mempoolauth_get_auth_info(version::kHogdProtocol());
   ASSERT_EQ(auth_info.outcome(), IntroAuthOutcome::kSuccess);
   ASSERT_EQ(auth_info.success().shards.size(), 1U);
   EXPECT_EQ(auth_info.success().shards[0], shard);
@@ -788,7 +788,7 @@ TEST(MempoolAuthRpc, GetAuthInfoDoesNotRegisterAuth)
   EXPECT_FALSE(registration.auth_registered(/*card=*/nullptr));
 
   IntroAuthResult wrong_protocol =
-      MempoolAuthRpc::mempoolauth_get_auth_info(ProtocolCommit{})();
+      MempoolAuthRpc::mempoolauth_get_auth_info(ProtocolCommit{});
   EXPECT_EQ(wrong_protocol.outcome(), IntroAuthOutcome::kFailure);
 }
 
@@ -805,15 +805,14 @@ TEST(MempoolAuthRpc, SecondIntroAuthFails)
                        .upid = {},
                        .address_for_db = "127.0.0.1:1",
                        .address_for_mempool = "127.0.0.1:2"};
-  IntroAuthResult first_intro = MempoolAuthRpc::mempoolauth_intro_auth(first)();
+  IntroAuthResult first_intro = MempoolAuthRpc::mempoolauth_intro_auth(first);
   ASSERT_EQ(first_intro.outcome(), IntroAuthOutcome::kSuccess);
 
   const AuthCard second{.protocol = version::kHogdProtocol(),
                         .upid = {},
                         .address_for_db = "127.0.0.1:3",
                         .address_for_mempool = "127.0.0.1:4"};
-  IntroAuthResult second_intro =
-      MempoolAuthRpc::mempoolauth_intro_auth(second)();
+  IntroAuthResult second_intro = MempoolAuthRpc::mempoolauth_intro_auth(second);
   EXPECT_EQ(second_intro.outcome(), IntroAuthOutcome::kFailure);
 
   AuthCard registered;
@@ -1165,7 +1164,7 @@ TEST(Mempool, SubmitUnvettedDuplicateRejectedByHogDb)
     ASSERT_EQ(res_commit, SchedulerCommitOutcome::SchedulerCommitOK);
     const SchedulerTransactionOutcome outcome =
         server.mempool_coord_rpc().schedcoord_lookup_transaction_outcomes(
-            {sha256(txs[0].tx)})()[0];
+            {sha256(txs[0].tx)})[0];
     EXPECT_EQ(outcome.status,
               i == 0 ? SchedulerTransactionStatus::SchedulerTransactionSucceeded
                      : SchedulerTransactionStatus::SchedulerTransactionRetry);
@@ -1332,7 +1331,7 @@ TEST(Mempool, SubmitUnvettedCapacityAdmitsNominatedDuplicate)
   ASSERT_EQ(res_commit, SchedulerCommitOutcome::SchedulerCommitOK);
   const SchedulerTransactionOutcome outcome =
       server.mempool_coord_rpc().schedcoord_lookup_transaction_outcomes(
-          {sha256(txs[0].tx)})()[0];
+          {sha256(txs[0].tx)})[0];
   EXPECT_EQ(outcome.status,
             SchedulerTransactionStatus::SchedulerTransactionSucceeded);
   EXPECT_EQ(outcome.height, db_tip.value.proposal_header.block_height + 1);
@@ -1512,7 +1511,7 @@ TEST(Mempool, LookupBorrowsTheScheduledTransactionInsteadOfCopyingIt)
   hashes.push_back(present);
 
   auto result =
-      server.mempool_coord_rpc().schedcoord_lookup_transactions(hashes)();
+      server.mempool_coord_rpc().schedcoord_lookup_transactions(hashes);
 
   ASSERT_EQ(result.size(), hashes.size());
   EXPECT_FALSE(result[1]);
@@ -1817,7 +1816,7 @@ TEST(Mempool, CommitOfExcludedAccountTxSucceeds)
                                      /*nominated=*/0));
   const SchedulerTransactionOutcome outcome =
       server.mempool_coord_rpc().schedcoord_lookup_transaction_outcomes(
-          {sha256(txs[0].tx)})()[0];
+          {sha256(txs[0].tx)})[0];
   EXPECT_EQ(outcome.status,
             SchedulerTransactionStatus::SchedulerTransactionSucceeded);
   EXPECT_EQ(outcome.height, db_tip.value.proposal_header.block_height + 1);
@@ -1878,7 +1877,7 @@ TEST(Mempool, ValidatedCommitOfExcludedAccountTxSucceeds)
   EXPECT_TRUE(cache_matches_runqueue(*scheduler, /*nominated=*/0));
   const SchedulerTransactionOutcome outcome =
       server.mempool_coord_rpc().schedcoord_lookup_transaction_outcomes(
-          {sha256(txs[0].tx)})()[0];
+          {sha256(txs[0].tx)})[0];
   EXPECT_EQ(outcome.status,
             SchedulerTransactionStatus::SchedulerTransactionSucceeded);
   EXPECT_EQ(outcome.height, db_tip.value.proposal_header.block_height + 1);
@@ -3361,7 +3360,7 @@ TEST(Mempool, ValidateCommit)
   EXPECT_FALSE(scheduler->find_tx(sha256(txs[0].tx)));
   const SchedulerTransactionOutcome outcome =
       server.mempool_coord_rpc().schedcoord_lookup_transaction_outcomes(
-          {sha256(txs[0].tx)})()[0];
+          {sha256(txs[0].tx)})[0];
   EXPECT_EQ(outcome.status,
             SchedulerTransactionStatus::SchedulerTransactionSucceeded);
   EXPECT_EQ(outcome.height, proposal.header.block_height);
@@ -4594,7 +4593,7 @@ TEST(Mempool, AuthenticationFailureIsNotRecorded)
       SchedGatewaySubmitOutcome::SchedGatewaySubmitAuthenticationRejected);
   EXPECT_EQ(server.mempool_coord_rpc()
                 .scheduler()
-                ->lookup_transaction_outcome(tx_hash)()
+                ->lookup_transaction_outcome(tx_hash)
                 .status,
             SchedulerTransactionStatus::SchedulerTransactionNotFound);
 }
@@ -5871,14 +5870,14 @@ TEST(Mempool, CoordinatorLookupIsBySignedEncodingAndGatewayLookupByBody)
 
   auto by_signed_hash =
       server.mempool_coord_rpc().schedcoord_lookup_transactions(
-          {sha256(variants.thin), sha256(variants.fat)})();
+          {sha256(variants.thin), sha256(variants.fat)});
   ASSERT_EQ(by_signed_hash.size(), 2UL);
   ASSERT_TRUE(by_signed_hash[0]);
   EXPECT_EQ(*by_signed_hash[0], variants.thin);
   EXPECT_FALSE(by_signed_hash[1]);
 
   MempoolGatewayRpc gateway(&server.mempool_coord_rpc());
-  auto by_body = gateway.schedgateway_lookup_tx({variants.tx_hash})();
+  auto by_body = gateway.schedgateway_lookup_tx({variants.tx_hash});
   ASSERT_EQ(by_body.size(), 1UL);
   ASSERT_TRUE(by_body[0]);
   EXPECT_EQ(*by_body[0], variants.thin);

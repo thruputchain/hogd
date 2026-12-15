@@ -162,7 +162,7 @@ public:
     co_return std::move(*ret);
   }
 
-  static x23::Async<void> schedulercoord_null() { co_return; }
+  static void schedulercoord_null() {}
 
   x23::Async<CoordinatorRegistrationOutcome>
   schedulercoord_intro_coord(CoordCard card)
@@ -248,14 +248,13 @@ public:
 
   // It is an error to shut down the mempool while there are transactions that
   // are still running.
-  x23::Async<void> schedulercoord_shutdown() const
+  void schedulercoord_shutdown() const
   {
     if (!ready()) {
-      co_return;
+      return;
     }
 
     // TODO(jhumphri): Implement.
-    co_return;
   }
 
   x23::Async<DbSchedResult> schedcoord_load_genesis_configuration(
@@ -323,14 +322,14 @@ public:
 
   // Looks up in-flight txs by their exact signed encoding, for repair: a body
   // cached under a different signing is not found.
-  x23::Async<x23::XdrVec<x23::XdrSharedPtr<SignedTransaction>>>
+  x23::XdrVec<x23::XdrSharedPtr<SignedTransaction>>
   schedcoord_lookup_transactions(
       const SignedTransactionHashBatch &signed_tx_hashes)
   {
     x23::XdrVec<x23::XdrSharedPtr<SignedTransaction>> ret;
     if (!ready()) {
       ret.resize(signed_tx_hashes.size());
-      co_return ret;
+      return ret;
     }
     ret.reserve(signed_tx_hashes.size());
     for (const SignedTransactionHash &signed_tx_hash : signed_tx_hashes) {
@@ -348,18 +347,18 @@ public:
           scheduler_->find_signed_tx(signed_tx_hash)));
     }
 
-    co_return ret;
+    return ret;
   }
 
   // Looks up in-flight txs by [TransactionHash], returning whichever signing
   // of each body is cached. Serves the gateway's [schedgateway_lookup_tx].
-  x23::Async<x23::XdrVec<x23::XdrSharedPtr<SignedTransaction>>>
+  x23::XdrVec<x23::XdrSharedPtr<SignedTransaction>>
   lookup_transactions_by_body(const TransactionHashBatch &tx_hashes)
   {
     x23::XdrVec<x23::XdrSharedPtr<SignedTransaction>> ret;
     if (!ready()) {
       ret.resize(tx_hashes.size());
-      co_return ret;
+      return ret;
     }
     ret.reserve(tx_hashes.size());
     for (const TransactionHash &tx_hash : tx_hashes) {
@@ -369,13 +368,11 @@ public:
           x23::XdrSharedPtr<SignedTransaction>(scheduler_->find_tx(tx_hash)));
     }
 
-    co_return ret;
+    return ret;
   }
 
-  // Takes [tx_hashes] by value: the loop below suspends on each lookup, and
-  // the RPC dispatcher frees its decoded arguments at the first suspension.
-  x23::Async<SchedulerTransactionOutcomeBatch>
-  schedcoord_lookup_transaction_outcomes(TransactionHashBatch tx_hashes)
+  SchedulerTransactionOutcomeBatch
+  schedcoord_lookup_transaction_outcomes(const TransactionHashBatch &tx_hashes)
   {
     SchedulerTransactionOutcomeBatch ret;
     ret.reserve(tx_hashes.size());
@@ -390,12 +387,12 @@ public:
               .error_code = 0,
               .height = 0,
           });
-      co_return ret;
+      return ret;
     }
     for (const TransactionHash &tx_hash : tx_hashes) {
-      ret.push_back(co_await scheduler_->lookup_transaction_outcome(tx_hash));
+      ret.push_back(scheduler_->lookup_transaction_outcome(tx_hash));
     }
-    co_return ret;
+    return ret;
   }
 
   // Hashes a txset this node built itself. Fatal if [hashes] repeats a
@@ -768,7 +765,7 @@ private:
   static void record_validation_attempt(SchedulerValidationOutcome outcome,
                                         double duration, size_t tx_count);
 
-  x23::Async<bool> increment_num_validations_in_progress()
+  bool increment_num_validations_in_progress()
   {
     bool admitted = false;
     num_validations_in_progress_.rmw([&admitted](int64_t &count) {
@@ -782,7 +779,7 @@ private:
       MempoolMetrics::instance().validation_in_progress_count.record(
           num_validations_in_progress_.load());
     }
-    co_return admitted;
+    return admitted;
   }
 
   x23::Async<void> wait_for_validation_gate_open()
@@ -797,7 +794,7 @@ private:
     }
   }
 
-  x23::Async<void> decrement_num_validations_in_progress()
+  void decrement_num_validations_in_progress()
   {
     num_validations_in_progress_.rmw([](int64_t &count) {
       CHECK_GT(count, 0L);
@@ -806,7 +803,6 @@ private:
     MempoolMetrics::instance().validation_in_progress_count.record(
         num_validations_in_progress_.load());
     num_validations_in_progress_.broadcast(&default_threadpool());
-    co_return;
   }
 
   x23::Async<bool> close_validation_gate()
@@ -911,6 +907,6 @@ private:
   // Start of the last successful commit; empty until the first one.
   std::optional<std::chrono::steady_clock::time_point> last_commit_started_;
 };
-static_assert(is_SchedulerCoord1<MempoolCoordinatorRpc *, x23::Async>);
+static_assert(is_SchedulerCoord1<MempoolCoordinatorRpc *, x23::MaybeAsync>);
 
 } // namespace hogd

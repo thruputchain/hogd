@@ -249,7 +249,7 @@ make_first_outbox_block()
       .format_version = kIndexerOutboxFormatVersion,
       .consensus_value = std::move(value),
   };
-  auto block = make_indexer_committed_block(payload)();
+  auto block = make_indexer_committed_block(payload);
   CHECK(block.has_value());
   return {std::move(origin), std::move(*block)};
 }
