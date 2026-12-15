@@ -237,8 +237,16 @@ TEST(Scheduler, AddVettedTxFromUnknownAccount)
       scheduler->add_txs({txs[0]}, hash_txs({txs[0]}))();
 
   ASSERT_EQ(outcomes.size(), 1UL);
-  EXPECT_EQ(outcomes[0],
-            SchedGatewaySubmitOutcome::SchedGatewaySubmitInternalError);
+  EXPECT_EQ(outcomes[0], SchedGatewaySubmitOutcome::SchedGatewaySubmitUnfunded);
+  const auto status = scheduler->lookup_transaction_outcome(sha256(txs[0].tx));
+  EXPECT_EQ(status.status,
+            SchedulerTransactionStatus::SchedulerTransactionDropped);
+  EXPECT_EQ(
+      status.error_source,
+      SchedulerTransactionErrorSource::SchedulerTransactionErrorScheduler);
+  EXPECT_EQ(status.error_code,
+            static_cast<int32_t>(
+                SchedulerErrorCode::SchedulerErrorInsufficientNativeTokens));
   EXPECT_EQ(scheduler->size(), 0UL);
   EXPECT_EQ(scheduler->tx_cache_size(), 0UL);
   EXPECT_EQ(scheduler->find_tx(sha256(txs[0].tx)), nullptr);
@@ -250,6 +258,28 @@ TEST(Scheduler, AddVettedTxFromUnknownAccount)
                       scheduled);
   EXPECT_TRUE(scheduled_hashes.empty());
   EXPECT_TRUE(scheduled.empty());
+}
+
+TEST(Scheduler, MissingAgeWithBalanceRemainsAnInternalError)
+{
+  const ContractAddress account = make_account_address(99);
+  fib_client_t client(account);
+  const auto txs = generate_unsigned_txs(client, 1);
+  MempoolTestInfra server;
+  server.set_balance_without_age(account, 100);
+  const auto scheduler = server.mempool_coord_rpc().scheduler();
+  const auto outcomes = scheduler->add_txs({txs[0]}, hash_txs({txs[0]}))();
+
+  ASSERT_EQ(outcomes.size(), 1UL);
+  EXPECT_EQ(outcomes[0],
+            SchedGatewaySubmitOutcome::SchedGatewaySubmitInternalError);
+  EXPECT_EQ(scheduler->size(), 0UL);
+  const auto status = scheduler->lookup_transaction_outcome(sha256(txs[0].tx));
+  EXPECT_EQ(status.status,
+            SchedulerTransactionStatus::SchedulerTransactionRetry);
+  EXPECT_EQ(status.error_code,
+            static_cast<int32_t>(
+                SchedulerErrorCode::SchedulerErrorNativeTokenAgeUnavailable));
 }
 
 TEST(Scheduler, IsPendingReturnsFalseForUncachedAccount)

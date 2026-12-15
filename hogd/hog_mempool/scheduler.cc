@@ -369,9 +369,10 @@ Scheduler::read_average_native_token_ages(
     for (size_t i = 0; i < results.size(); i++) {
       const NativeTokenAgeResult &res = results[i];
       if (res.result() != DbSchedResult::DbSchedResultOK) {
-        info("read_average_native_token_ages did not return OK for address {}",
-             show_byte_array(batch[i]));
         ret.missing.insert(batch[i]);
+        if (res.result() == DbSchedResult::DbSchedResultUnfunded) {
+          ret.unfunded.insert(batch[i]);
+        }
         continue;
       }
 
@@ -852,7 +853,7 @@ Scheduler::add_txs(const x23::XdrVec<SignedTransaction> &txs,
   // cannot hide its overhead by removing the [co_await] below, doing other
   // work, and then calling [co_await] on the handle. We instead need to execute
   // [read_average_native_token_ages] on a separate thread.
-  const auto &[found, missing] = co_await read_average_native_token_ages(txs);
+  const auto ages = co_await read_average_native_token_ages(txs);
 
   const std::vector<ChunkRange> chunks =
       make_chunks(txs.size(), available_parallelism());
@@ -864,35 +865,32 @@ Scheduler::add_txs(const x23::XdrVec<SignedTransaction> &txs,
                          const x23::XdrVec<TransactionHash> &tx_hashes,
                          const SignedTransactionHashBatch &signed_tx_hashes,
                          CachedVariant on_variant,
-                         const std::unordered_set<ContractAddress,
-                                                  SipHash24Hasher> &missing,
+                         const ReadAverageNativeTokenAgesResult &ages,
                          SchedGatewaySubmitOutcomeBatch &outcomes,
                          Scheduler &scheduler) noexcept -> x23::Async<void> {
       co_await default_coropoll().pool_.bg();
 
       size_t num_added = 0;
       for (size_t tx_idx = chunk->start; tx_idx < chunk->end; tx_idx++) {
-        if (missing.contains(txs[tx_idx].tx.invocation.invoked_address)) {
-          // The DB RPC currently cannot distinguish an unknown account
-          // from a transient or internal read failure. Standalone-pubkey
-          // claims can authenticate without an on-chain auth entry and
-          // reach this path, so conservatively report the ambiguous
-          // scheduler-side failure as internal.
-          info("scheduler: dropping tx after native-token-age lookup failed "
-               "for {}",
-               show_byte_array(txs[tx_idx].tx.invocation.invoked_address));
-          outcomes[tx_idx] =
-              SchedGatewaySubmitOutcome::SchedGatewaySubmitInternalError;
+        const auto &sender = txs[tx_idx].tx.invocation.invoked_address;
+        if (ages.missing.contains(sender)) {
+          using enum SchedGatewaySubmitOutcome;
+          using enum SchedulerTransactionStatus;
+          using enum SchedulerErrorCode;
+          const bool unfunded = ages.unfunded.contains(sender);
+          outcomes[tx_idx] = unfunded ? SchedGatewaySubmitUnfunded
+                                      : SchedGatewaySubmitInternalError;
+          const auto code = unfunded ? SchedulerErrorInsufficientNativeTokens
+                                     : SchedulerErrorNativeTokenAgeUnavailable;
           scheduler.record_transaction_outcome(
               tx_hashes[tx_idx],
-              /*status=*/SchedulerTransactionStatus::SchedulerTransactionRetry,
+              unfunded ? SchedulerTransactionDropped
+                       : SchedulerTransactionRetry,
               scheduler.current_block(),
               /*error_source=*/
               SchedulerTransactionErrorSource::
                   SchedulerTransactionErrorScheduler,
-              /*error_code=*/
-              static_cast<int32_t>(
-                  SchedulerErrorCode::SchedulerErrorNativeTokenAgeUnavailable));
+              static_cast<int32_t>(code));
           continue;
         }
         const TransactionHash &tx_hash = tx_hashes[tx_idx];
@@ -904,7 +902,7 @@ Scheduler::add_txs(const x23::XdrVec<SignedTransaction> &txs,
       }
       scheduler.size_.fetch_add(num_added, std::memory_order_relaxed);
       co_return;
-    }(&chunk, txs, tx_hashes, signed_tx_hashes, on_variant, missing, outcomes,
+    }(&chunk, txs, tx_hashes, signed_tx_hashes, on_variant, ages, outcomes,
                                                         *this));
   }
   for (x23::Async<void> &handle : handles) {
@@ -912,14 +910,14 @@ Scheduler::add_txs(const x23::XdrVec<SignedTransaction> &txs,
   }
 
   std::vector<AccountKey> account_keys;
-  account_keys.reserve(found.size());
+  account_keys.reserve(ages.found.size());
   // [get_account_key()] accesses [ready_accounts_], so we need to protect it
   // with the lock.
   InstrumentedCoroGuard cg(
       MempoolMetrics::instance().scheduler_global_lock_wait_seconds,
       MempoolMetrics::instance().scheduler_global_lock_hold_seconds);
   co_await cg(global_lock_);
-  for (const ContractAddress &account : found) {
+  for (const ContractAddress &account : ages.found) {
     if (account_excluded_from_block(account)) {
       continue;
     }
@@ -1200,7 +1198,8 @@ Scheduler::process_transfers(const BlockTransfers &transfers)
   // cannot hide its overhead by removing the [co_await] below, doing other
   // work, and then calling [co_await] on the handle. We instead need to execute
   // [read_average_native_token_ages] on a separate thread.
-  const auto &[_, missing] = co_await read_average_native_token_ages(transfers);
+  const auto ages = co_await read_average_native_token_ages(transfers);
+  const auto &missing = ages.missing;
 
   // A balance can be created without a pre-existing NativeTokenAge row. This is
   // most visible during the genesis ceremony, where mint creates the first

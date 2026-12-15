@@ -232,6 +232,11 @@ public:
     grant_initial_tokens_for_account(address);
   }
 
+  void set_balance_without_age(const ContractAddress &address, int128_t balance)
+  {
+    CHECK(get_db().write_address_balance(address, balance).has_value());
+  }
+
   HogDbStatus<int128_t> read_address_balance(const ContractAddress &address)
   {
     return get_db().read_address_balance(address);

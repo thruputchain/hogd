@@ -81,6 +81,14 @@ HogDbSchedRpc::dbsched_get_native_token_ages(
     HogDbStatus<NativeTokenAge> status =
         db.read_address_average_native_token_age(address);
     if (!status) {
+      // A missing age alone is ambiguous: the balance may already exist.
+      if (status.error() == HogDbCode::kNotFound) {
+        const auto balance = db.read_address_balance(address);
+        if (!balance && balance.error() == HogDbCode::kNotFound) {
+          ret.emplace_back(DbSchedResult::DbSchedResultUnfunded);
+          continue;
+        }
+      }
       warn("Failed to read native-token age for address {}: {}",
            HexArray(address).str(), status.error());
       ret.push_back(NativeTokenAgeResult(DbSchedResult::DbSchedResultError));
