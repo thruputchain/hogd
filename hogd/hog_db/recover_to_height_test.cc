@@ -25,10 +25,11 @@ namespace {
 
 constexpr std::size_t kHeapSize = 1_GiB;
 
-// kOldBlock and kNewBlock mark the DbTip id of a block committed before and
-// after the recovery, so a test can tell the two blocks at one height apart.
-constexpr BlockTXID kOldBlock = 100;
-constexpr BlockTXID kNewBlock = 200;
+// kBeforeRecoveryBlock and kAfterRecoveryBlock mark the DbTip id of a block
+// committed before and after the recovery, so a test can tell the two blocks at
+// one height apart.
+constexpr BlockTXID kBeforeRecoveryBlock = 100;
+constexpr BlockTXID kAfterRecoveryBlock = 200;
 
 class RecoverToHeightTest : public testing::Test {
 protected:
@@ -86,43 +87,43 @@ protected:
 
 TEST_F(RecoverToHeightTest, NewBlocksReplaceTheRecoveredOnes)
 {
-  commit_blocks(0, 3, kOldBlock);
+  commit_blocks(0, 3, kBeforeRecoveryBlock);
   ASSERT_TRUE(recover(1));
-  EXPECT_EQ(tip_id(), kOldBlock + 1);
+  EXPECT_EQ(tip_id(), kBeforeRecoveryBlock + 1);
 
-  commit_blocks(2, 3, kNewBlock);
-  EXPECT_EQ(tip_id(), kNewBlock + 3);
+  commit_blocks(2, 3, kAfterRecoveryBlock);
+  EXPECT_EQ(tip_id(), kAfterRecoveryBlock + 3);
 }
 
 TEST_F(RecoverToHeightTest, RecoverBelowSnapshot)
 {
-  commit_blocks(0, 3, kOldBlock, /*snapshot_height=*/2);
+  commit_blocks(0, 3, kBeforeRecoveryBlock, /*snapshot_height=*/2);
   ASSERT_TRUE(recover(1));
-  EXPECT_EQ(tip_id(), kOldBlock + 1);
+  EXPECT_EQ(tip_id(), kBeforeRecoveryBlock + 1);
 
-  commit_blocks(2, 3, kNewBlock);
-  EXPECT_EQ(tip_id(), kNewBlock + 3);
+  commit_blocks(2, 3, kAfterRecoveryBlock);
+  EXPECT_EQ(tip_id(), kAfterRecoveryBlock + 3);
 }
 
 TEST_F(RecoverToHeightTest, RecoverToGenesis)
 {
-  commit_blocks(0, 3, kOldBlock);
+  commit_blocks(0, 3, kBeforeRecoveryBlock);
   ASSERT_TRUE(recover(0));
-  EXPECT_EQ(tip_id(), kOldBlock);
+  EXPECT_EQ(tip_id(), kBeforeRecoveryBlock);
 }
 
 TEST_F(RecoverToHeightTest, RecoverToTipChangesNothing)
 {
-  commit_blocks(0, 3, kOldBlock);
+  commit_blocks(0, 3, kBeforeRecoveryBlock);
   ASSERT_TRUE(recover(3));
-  EXPECT_EQ(tip_id(), kOldBlock + 3);
+  EXPECT_EQ(tip_id(), kBeforeRecoveryBlock + 3);
 }
 
 TEST_F(RecoverToHeightTest, FailsAboveTip)
 {
-  commit_blocks(0, 3, kOldBlock);
+  commit_blocks(0, 3, kBeforeRecoveryBlock);
   EXPECT_FALSE(recover(4));
-  EXPECT_EQ(tip_id(), kOldBlock + 3);
+  EXPECT_EQ(tip_id(), kBeforeRecoveryBlock + 3);
 }
 
 TEST_F(RecoverToHeightTest, FailsOnFreshDatabase)
@@ -134,13 +135,13 @@ TEST_F(RecoverToHeightTest, FailsOnFreshDatabase)
 // recovery must refuse before it deletes anything.
 TEST_F(RecoverToHeightTest, FailsWithoutDeletingIfCommitsDoNotMatchHeights)
 {
-  commit_blocks(0, 3, kOldBlock);
+  commit_blocks(0, 3, kBeforeRecoveryBlock);
   {
     HogDbDAO dao = open_dao();
     ASSERT_TRUE(dao.commit().has_value());
   }
   EXPECT_FALSE(recover(1));
-  EXPECT_EQ(tip_id(), kOldBlock + 3);
+  EXPECT_EQ(tip_id(), kBeforeRecoveryBlock + 3);
 }
 
 } // namespace hogd

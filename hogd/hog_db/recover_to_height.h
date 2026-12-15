@@ -10,10 +10,9 @@
 namespace hogd {
 
 // recover_to_height deletes from the database at path the commits of every
-// block above height, so that the next open recovers the block at height. It
-// deletes nothing, logs the reason, and returns false if the database holds no
-// block at or above height, or if its commits do not map one to one onto
-// block heights.
+// block above height. If the database cannot recover to height, it returns
+// false before it deletes anything. A database cannot recover below its newest
+// snapshot, because ramdb deletes the log files that a snapshot covers.
 bool recover_to_height(std::string_view path, std::size_t ram_bytes,
                        BlockHeight height);
 

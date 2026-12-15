@@ -69,9 +69,7 @@ recover_to_height(std::string_view path, std::size_t ram_bytes,
     info("database is already at height {}; nothing to recover", height);
     return true;
   }
-  // commit_block makes exactly one commit per block, starting with genesis
-  // at height 0, so the block at height h is the commit with LSN h. Check the
-  // mapping at the tip before deleting anything.
+  // Block h is the commit with LSN h (see HogDbSchedRpc::commit_block).
   if (*next_lsn != static_cast<std::uint64_t>(*tip) + 1) {
     critical("cannot recover to height {}: the database holds {} commits but "
              "is at height {}",
@@ -83,7 +81,9 @@ recover_to_height(std::string_view path, std::size_t ram_bytes,
   db = Database::open_truncate(path, static_cast<std::uint64_t>(height) + 1,
                                ram_bytes);
   if (!db) {
-    critical("could not recover database to height {}: {}", height, db.error());
+    critical("could not recover database to height {}: {}. A database cannot "
+             "recover below its newest snapshot; resync the node instead.",
+             height, db.error());
     return false;
   }
   std::optional<BlockHeight> recovered = committed_height(std::move(*db));
