@@ -17,6 +17,7 @@
 #include <memory>
 #include <mutex>
 #include <print>
+#include <span>
 #include <string>
 #include <thread>
 #include <utility>
@@ -198,12 +199,13 @@ using bench_event_sched_client_t =
     decltype(connect_to_event_sched_server("address"));
 using bench_db_sched_client_t = decltype(connect_to_db_server(ShardCard{}));
 
+// [exec_clients] holds one client per executor: the executor keeps one state
+// per block, so each executor is opened once.
 inline void
 open_block(bench_db_sched_client_t &db_sched_client,
            bench_event_sched_client_t &event_sched_client,
-           std::vector<exec_client_t> &exec_clients,
-           uint64_t parent_block_number, uint64_t block_number,
-           BlockHeight block_height)
+           std::span<exec_client_t> exec_clients, uint64_t parent_block_number,
+           uint64_t block_number, BlockHeight block_height)
 {
   info("opening block {}", block_number);
   auto start_time = x23::fastclock::now();
@@ -243,11 +245,12 @@ open_block(bench_db_sched_client_t &db_sched_client,
 
 // [prev_value] chains the committed ConsensusValues: it enters holding the
 // previous block's committed value (the mock scheduler's genesis tip before
-// the first block) and leaves holding this block's.
+// the first block) and leaves holding this block's. [exec_clients] holds one
+// client per executor, as for open_block().
 inline void
 close_block(bench_db_sched_client_t &db_sched_client,
             bench_event_sched_client_t &event_sched_client,
-            std::vector<exec_client_t> &exec_clients, uint64_t block_number,
+            std::span<exec_client_t> exec_clients, uint64_t block_number,
             ConsensusValue &prev_value, IndexerLatencyProbe *indexer_probe)
 {
   auto start_time = x23::fastclock::now();
@@ -465,6 +468,14 @@ public:
   }
 
   size_t num_executors() const { return exec_cards_.size(); }
+
+  // The clients of a connect_exec_clients() result that reach each executor
+  // once, for the per-block calls (open, finish).
+  std::span<exec_client_t>
+  one_client_per_executor(std::vector<exec_client_t> &exec_clients) const
+  {
+    return std::span(exec_clients).first(num_executors());
+  }
 
   // Where executors reach hog-db, for a client that wants to read from it
   // the way they do.
