@@ -226,9 +226,7 @@ public:
   x23::Async<GenesisCeremonyResult>
   schedulercoord_commit_genesis_ceremony(GenesisCeremonyRequest request);
 
-  // Returns the db tip of the last committed block. Reads [published_tip_],
-  // not [commit_lock_], so a health probe never waits out a commit; during a
-  // commit this returns the previous (still last committed) tip.
+  // Returns the db tip of the last committed block.
   x23::Async<SchedulerGetTipResult> schedcoord_get_tip()
   {
     // Reachable before [finish_init()] recovers the tip.
