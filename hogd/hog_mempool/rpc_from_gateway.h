@@ -75,11 +75,10 @@ public:
     co_return co_await coord_->lookup_transactions_by_body(tx_hashes);
   }
 
-  x23::Async<SchedulerTransactionOutcomeBatch>
-  schedgateway_lookup_transaction_outcomes(TransactionHashBatch tx_hashes)
+  SchedulerTransactionOutcomeBatch schedgateway_lookup_transaction_outcomes(
+      const TransactionHashBatch &tx_hashes)
   {
-    co_return co_await coord_->schedcoord_lookup_transaction_outcomes(
-        std::move(tx_hashes));
+    return coord_->schedcoord_lookup_transaction_outcomes(tx_hashes);
   }
 
   x23::Async<PendingTxCount> schedgateway_pending_tx_count()
@@ -97,7 +96,7 @@ private:
   MempoolCoordinatorRpc *coord_;
 };
 
-static_assert(is_SchedGateway1<MempoolGatewayRpc *, x23::Async>);
+static_assert(is_SchedGateway1<MempoolGatewayRpc *, x23::MaybeAsync>);
 
 class MempoolGatewayServer : public RpcServer<MempoolGatewayRpc> {
 public:
