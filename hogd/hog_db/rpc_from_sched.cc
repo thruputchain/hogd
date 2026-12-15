@@ -94,8 +94,8 @@ HogDbSchedRpc::dbsched_get_native_token_ages(
       // Only the absence of both records establishes an unfunded sender.
       const auto balance = db.read_address_balance(address);
       if (balance) {
-        warn("Balance without a native-token age for address {}",
-             HexArray(address).str());
+        debug("Balance without a native-token age for address {}",
+              HexArray(address).str());
       }
       else if (balance.error() != HogDbCode::kNotFound) {
         warn("Failed to read balance for address {}: {}",
