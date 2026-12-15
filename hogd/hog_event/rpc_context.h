@@ -45,7 +45,7 @@ public:
   // Acquires a reference to the PerThreadARC<EventBlockContext> for the given
   // block id.
   // Returns nullptr if the block is not open.
-  x23::Async<PerThreadARCRef<EventBlockContext>> get_context(BlockID block_id);
+  PerThreadARCRef<EventBlockContext> get_context(BlockID block_id);
 
   // Opens a new block.
   // Returns an error if the block already exists.
@@ -86,7 +86,7 @@ public:
   // However, if the block is abandoned, it might be called by some caller
   // that called get_context(), if the block is abandoned while an outstanding
   // rpc from the executor is in flight.
-  x23::Async<void> gc_context(BlockID block_id);
+  void gc_context(BlockID block_id);
 
   // [draining] belongs to the RpcServer serving the request. Its destructor
   // sets it and then calls release_indexer_pulls(); from then on a pull that
@@ -129,8 +129,6 @@ public:
 private:
   enum class BlockOperation { kOpening, kClosing, kCommitting, kAbandoning };
 
-  x23::Async<PerThreadARC<EventBlockContext> *>
-  get_context_slow(BlockID block_id);
   // Tears down a settled block's context.  Caller holds lock_.
   //
   // Returns the block's events file descriptor, if it still has one, for the
@@ -168,12 +166,16 @@ private:
   // outbox_commit_lock_. Panics if the record cannot be made durable.
   x23::Async<void> sync_committed_record(BlockHeight block_height);
 
-  x23::Async<bool> reserve_block_operation(BlockID block_id,
-                                           BlockOperation operation);
-  x23::Async<void>
-  finish_block_operation(BlockID block_id,
-                         PerThreadARC<EventBlockContext> *context,
-                         bool shutdown);
+  bool reserve_block_operation(BlockID block_id, BlockOperation operation);
+  void finish_block_operation(BlockID block_id,
+                              PerThreadARC<EventBlockContext> *context,
+                              bool shutdown);
+
+#ifdef NDEBUG
+  using mutex_type = std::mutex;
+#else
+  using mutex_type = ThreadCheckedMutex<std::mutex>;
+#endif
 
   struct ContextCache {
     ContextCache() = default;
@@ -181,17 +183,12 @@ private:
       : contexts_(std::move(cache.contexts_))
     {}
 
-#ifdef NDEBUG
-    using mutex_type = std::mutex;
-#else
-    using mutex_type = ThreadCheckedMutex<std::mutex>;
-#endif
-
     mutex_type mtx_;
     std::unordered_map<BlockID, PerThreadARC<EventBlockContext> *> contexts_;
   };
 
-  x23::CoroLock lock_;
+  // Never held across a co_await; ThreadCheckedMutex checks in debug builds.
+  mutex_type lock_;
   // Orders each commit after the previous commit's background sync. Held for
   // the publication half of commit_block(), and taken before
   // outbox_commit_lock_; the sync itself takes only outbox_commit_lock_, so a
