@@ -244,7 +244,8 @@ public:
     CHECK(get_db()
               .get_ramdb()
               .put(std::as_bytes(std::span(key)),
-                   prefix == Prefix::kBalance ? kNNInt128 : 0, truncated)
+                   prefix == Prefix::kBalance ? kNNInt128 : kNativeTokenAgeRow,
+                   truncated)
               .has_value());
   }
 

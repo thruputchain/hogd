@@ -261,7 +261,7 @@ TEST(Scheduler, AddVettedTxFromUnknownAccount)
   EXPECT_TRUE(scheduled.empty());
 }
 
-TEST(Scheduler, InconsistentOrUnreadableTokenRowsRemainInternalErrors)
+TEST(Scheduler, InconsistentOrUnreadableTokenRowsReportInternalError)
 {
   MempoolTestInfra server;
   const auto balance_only = make_account_address(99);

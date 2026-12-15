@@ -286,6 +286,7 @@ make_contract_code_key(const SHA256Hash &hash)
 enum : uint8_t {
   // Predates chunking (and the other type identifiers); must stay 0.
   kContractCodeInline = 0,
+  kNativeTokenAgeRow = 0,
   kNNInt128 = 1,
   kBytes = 2,
   kRetrocausalQueue = 3,

@@ -870,19 +870,20 @@ Scheduler::add_txs(const x23::XdrVec<SignedTransaction> &txs,
         const auto &sender = txs[tx_idx].tx.invocation.invoked_address;
         if (const auto it = ages.missing.find(sender);
             it != ages.missing.end()) {
-          using enum SchedGatewaySubmitOutcome;
-          using enum SchedulerTransactionStatus;
-          using enum SchedulerErrorCode;
           const bool unfunded =
               it->second == DbSchedResult::DbSchedResultUnfunded;
-          outcomes[tx_idx] = unfunded ? SchedGatewaySubmitUnfunded
-                                      : SchedGatewaySubmitInternalError;
-          const auto code = unfunded ? SchedulerErrorInsufficientNativeTokens
-                                     : SchedulerErrorNativeTokenAgeUnavailable;
+          outcomes[tx_idx] =
+              unfunded
+                  ? SchedGatewaySubmitOutcome::SchedGatewaySubmitUnfunded
+                  : SchedGatewaySubmitOutcome::SchedGatewaySubmitInternalError;
+          const auto code =
+              unfunded
+                  ? SchedulerErrorCode::SchedulerErrorInsufficientNativeTokens
+                  : SchedulerErrorCode::SchedulerErrorNativeTokenAgeUnavailable;
           scheduler.record_transaction_outcome(
               tx_hashes[tx_idx],
-              unfunded ? SchedulerTransactionDropped
-                       : SchedulerTransactionRetry,
+              unfunded ? SchedulerTransactionStatus::SchedulerTransactionDropped
+                       : SchedulerTransactionStatus::SchedulerTransactionRetry,
               scheduler.current_block(),
               /*error_source=*/
               SchedulerTransactionErrorSource::
