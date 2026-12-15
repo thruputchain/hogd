@@ -57,6 +57,7 @@
 #include "x23/async.h"
 #include "x23/corosync.h"
 #include "x23/dag.h"
+#include "x23/mvar.h"
 #include "x23/vec.h"
 #include "x23/x23.h"
 
@@ -231,18 +232,15 @@ public:
           SchedulerGetTipOutcome::SchedulerGetTipNoGenesisBlock);
     }
 
-    // [last_committed_block_] is updated by [schedulercoord_commit_block()]
-    // under the [commit_lock_] lock.
-    x23::CoroGuard cg;
-    co_await cg(commit_lock_);
-
-    if (last_committed_block_.value.proposal_header.block_height == -1) {
+    const std::shared_ptr<const DbTip> tip = get_published_tip();
+    CHECK_PTR(tip.get());
+    if (tip->value.proposal_header.block_height == -1) {
       co_return SchedulerGetTipResult(
           SchedulerGetTipOutcome::SchedulerGetTipNoGenesisBlock);
     }
 
     SchedulerGetTipResult ret(SchedulerGetTipOutcome::SchedulerGetTipOK);
-    ret.db_tip() = last_committed_block_;
+    ret.db_tip() = *tip;
     co_return ret;
   }
 
@@ -310,6 +308,7 @@ public:
       MempoolMetrics::instance().scheduler_tx_cache_size.record(
           scheduler_->tx_cache_size());
       scheduler_->transfer_finished_.store(0);
+      publish_tip();
     }
 
     // The database's height-0 notification reaches us through the auth server,
@@ -491,6 +490,18 @@ public:
 private:
   friend class MempoolValidationExecutorResultTest;
 
+  // Callers hold [commit_lock_] or run before init, so the copy is stable.
+  void publish_tip()
+  {
+    published_tip_.exchange(
+        std::make_shared<const DbTip>(last_committed_block_));
+  }
+
+  std::shared_ptr<const DbTip> get_published_tip()
+  {
+    return *published_tip_.take();
+  }
+
   struct SubmissionAuth {
     std::unordered_map<ContractAddress, x23::Vec<size_t>, SipHash24Hasher>
         accounts;
@@ -602,6 +613,7 @@ private:
                                       .value = std::move(value)};
         auth_data_height_.store(-1);
       }
+      publish_tip();
     }
     info("finish_init(), system starting with db tip: height = {}, id = {}, "
          "block_hash = {}, events_hash = {}, db_hash = {}",
@@ -889,6 +901,9 @@ private:
   PendingBlock nominated_block_cache_ = {};
   std::unordered_map<BlockID, PendingBlock> validated_block_cache_;
   DbTip last_committed_block_{};
+  // Snapshot of [last_committed_block_] for [schedcoord_get_tip()], published
+  // once each tip is fully applied. Null until [finish_init()].
+  x23::MVar<std::shared_ptr<const DbTip>> published_tip_;
   x23::CoroFutex<int64_t> auth_data_height_{-1};
   // Set by [disconnect_auth_callback] to release [auth_data_changed] callbacks
   // waiting on [auth_data_height_] for an earlier height.

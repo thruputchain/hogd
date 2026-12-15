@@ -3966,6 +3966,81 @@ TEST(Mempool, GetTip)
             x23::serialize(db_tip.value));
 }
 
+// The gateway health probe calls get_tip every few seconds. It must answer
+// with the current tip while a commit holds [commit_lock_], rather than wait
+// for the commit to finish.
+TEST(Mempool, GetTipDoesNotWaitForCommitLock)
+{
+  MempoolTestInfra server;
+  MempoolCoordinatorRpc &coord = server.mempool_coord_rpc();
+  MempoolGatewayRpc gateway(&coord);
+
+  const SchedulerGetTipResult before = coord.schedcoord_get_tip()();
+  ASSERT_EQ(before.outcome(), SchedulerGetTipOutcome::SchedulerGetTipOK);
+
+  const SchedulerProposalResult nomination =
+      propose_block(server, before.db_tip());
+  ASSERT_EQ(nomination.outcome(),
+            SchedulerProposalOutcome::SchedulerProposalOK);
+  const SchedulerProposedBlock &block = nomination.proposed_block();
+  const ConsensusValue value = consensus_value(before.db_tip(), block.proposal);
+
+  // A commit takes [commit_lock_] and then needs this lock, so holding it
+  // parks the commit with [commit_lock_] held.
+  x23::CoroGuard guard;
+  [&]() -> x23::Async<void> {
+    co_await guard(coord.scheduler()->pending_native_token_age_update_lock_);
+  }()();
+  Metrics::Histogram &lock_waits =
+      MempoolMetrics::instance().block_commit_lock_wait_seconds;
+  const uint64_t waits_before = lock_waits.count();
+  x23::Async<SchedulerCommitOutcome> commit =
+      coord.schedulercoord_commit_block(block.block_id, value);
+
+  // The commit records its wait once it owns [commit_lock_].
+  constexpr auto kTimeout = std::chrono::seconds(10);
+  const auto deadline = std::chrono::steady_clock::now() + kTimeout;
+  while (lock_waits.count() == waits_before &&
+         std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  const bool commit_locked = lock_waits.count() > waits_before;
+
+  std::future<ExpectedDBTip> gateway_tip = std::async(std::launch::async, [&] {
+    return gateway.schedgateway_get_tip()();
+  });
+  std::future<SchedulerGetTipResult> coord_tip =
+      std::async(std::launch::async,
+                 [&] { return coord.schedcoord_get_tip()(); });
+  const bool gateway_answered =
+      gateway_tip.wait_for(kTimeout) == std::future_status::ready;
+  const bool coord_answered =
+      coord_tip.wait_for(kTimeout) == std::future_status::ready;
+
+  // Release before asserting, so a failure does not leave the waiters hung.
+  guard.reset();
+  EXPECT_EQ(commit(), SchedulerCommitOutcome::SchedulerCommitOK);
+
+  ASSERT_TRUE(commit_locked) << "the commit never took commit_lock_";
+  EXPECT_TRUE(gateway_answered)
+      << "schedgateway_get_tip waited on commit_lock_";
+  EXPECT_TRUE(coord_answered) << "schedcoord_get_tip waited on commit_lock_";
+
+  // Mid-commit, both report the tip the commit is replacing.
+  const ExpectedDBTip from_gateway = gateway_tip.get();
+  ASSERT_EQ(from_gateway.error(), RPCError::kRPCNone);
+  EXPECT_EQ(x23::serialize(from_gateway.db_tip()),
+            x23::serialize(before.db_tip()));
+  const SchedulerGetTipResult from_coord = coord_tip.get();
+  ASSERT_EQ(from_coord.outcome(), SchedulerGetTipOutcome::SchedulerGetTipOK);
+  EXPECT_EQ(x23::serialize(from_coord.db_tip()),
+            x23::serialize(before.db_tip()));
+
+  const SchedulerGetTipResult after = coord.schedcoord_get_tip()();
+  ASSERT_EQ(after.outcome(), SchedulerGetTipOutcome::SchedulerGetTipOK);
+  EXPECT_EQ(after.db_tip().id, block.block_id);
+}
+
 class MempoolSubmissionAuthTest : public testing::TestWithParam<bool> {
 protected:
   static bool is_submit_vetted() { return GetParam(); }
