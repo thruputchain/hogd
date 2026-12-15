@@ -232,6 +232,12 @@ HogDbSchedRpc::commit_block(BlockID id, ConsensusValue value,
        encode_base64(std::as_bytes(std::span(committed_tip.storage_long_hash))),
        committed_tip.value.proposal_header.block_height, *lsn);
   CHECK_NE(committed_tip.value.proposal_header.block_height, -1);
+  // recover_to_height finds the block at height h as the commit with LSN h, so
+  // each block, starting with genesis at height 0, must make exactly one
+  // commit.
+  CHECK_EQ(*lsn, static_cast<uint64_t>(
+                     committed_tip.value.proposal_header.block_height) +
+                     1);
   return {};
 }
 
