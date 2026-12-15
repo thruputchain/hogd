@@ -34,6 +34,7 @@
 #include "syscall.hh"
 #include "transaction.hh"
 #include "types.hh"
+#include "x23/tests/death_test.h"
 
 namespace hogd {
 
@@ -126,6 +127,17 @@ protected:
 
   std::optional<RPCContext> ctx_opt_;
 };
+
+// recover_to_height finds the block at height h as the commit with LSN h, so
+// genesis must be the first commit in the database.
+TEST_F(GenesisConfigValidationTest, DiesIfGenesisIsNotTheFirstCommit)
+{
+  // RPCContext starts a thread, so the child must re-exec instead of fork.
+  GTEST_FLAG_SET(death_test_style, "threadsafe");
+  ASSERT_TRUE(ctx_opt_->get_db().commit().has_value());
+  X23_EXPECT_DEATH((void)load(stock_network_config(), std::nullopt),
+                   "CHECK FAILED");
+}
 
 // The ceiling itself is admissible: it is the largest bytestring the wire
 // format carries, so a chain may configure exactly it.
