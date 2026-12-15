@@ -177,18 +177,9 @@ struct ExecTrace {
 
 // TraceObserver records instruction observations in ExecTrace. Threaded
 // preparation selects handlers templated on a Trace boolean; untraced
-// production handlers omit observation. NullObserver is not used by the
-// threaded engine.
-struct NullObserver {
-  static constexpr bool kEnabled = false;
-  void on_initial(const ArchState & /*state*/) {}
-  void on_retire(const ArchState & /*state*/, StepResult /*result*/) {}
-};
-
+// production handlers omit observation.
 class TraceObserver {
 public:
-  static constexpr bool kEnabled = true;
-
   // Architectural state before the first instruction -> step[0].state_before.
   void on_initial(const ArchState &state)
   {

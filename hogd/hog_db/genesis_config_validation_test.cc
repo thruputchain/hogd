@@ -491,7 +491,7 @@ TEST(GenesisCeremonyBuilder, LargeCeremoniesSpreadOverExpiryHeights)
 // Ceremonies within the old limits (16 entries per transaction, initializers
 // far under the byte budget) keep the exact bytes the builder made before the
 // budget. The digest was taken from that builder, and moves only when the
-// built fibonacci contract does (last: SDK 0.66.0).
+// built fibonacci contract does (last: SDK 0.67.1).
 TEST(GenesisCeremonyBuilder, SmallCeremoniesKeepTheirBytes)
 {
   const auto cost_model = StorageCostModel::default_cost_model();
@@ -514,7 +514,7 @@ TEST(GenesisCeremonyBuilder, SmallCeremoniesKeepTheirBytes)
   batch.append(result->begin(), result->end());
   const SHA256Hash digest = sha256(batch);
   EXPECT_EQ(encode_hex(std::as_bytes(std::span(digest))),
-            "fbcda3853a9261a64884c966de467465710c34126eaa971aab7266fdc5903384");
+            "2b903f5ff38569efba03799906eea95d778781f45a7b4bad28c3d6fec92e259a");
 }
 
 // NOLINTEND(bugprone-unchecked-optional-access)

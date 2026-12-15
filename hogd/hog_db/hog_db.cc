@@ -80,6 +80,7 @@ hog_db_init(std::string_view path, size_t ram_bytes,
             uint16_t exec_port, uint16_t mempool_port, uint16_t auth_port,
             uint16_t gateway_port, uint16_t metrics_port)
 {
+  Health::instance().set_role("db")();
   HttpServer metrics_server;
   add_health_metrics_routes(metrics_server);
   const uint16_t actual_metrics_port =
@@ -161,16 +162,14 @@ hog_db_init(std::string_view path, size_t ram_bytes,
     Health::instance().set_current_block_height(-1)();
   }
 
-  // A fresh database has no balances yet; only a recovered one can have
-  // native-token age rows that trail its committed balances.
-  if (ctx.has_committed_tip()) {
-    HogDbStatus<void> reconcile_status = reconcile_startup_native_token_ages(
-        ctx.get_db(), ctx.get_tip().value.proposal_header.block_height);
-    if (!reconcile_status.has_value()) {
-      critical("Failed to reconcile startup native-token ages: {}",
-               reconcile_status.error());
-      return EXIT_FAILURE;
-    }
+  // The state hash does not cover native-token age rows, so this also rejects
+  // any in a fresh database, which has no balances.
+  HogDbStatus<void> reconcile_status = reconcile_startup_native_token_ages(
+      ctx.get_db(), ctx.get_tip().value.proposal_header.block_height);
+  if (!reconcile_status.has_value()) {
+    critical("Failed to reconcile startup native-token ages: {}",
+             reconcile_status.error());
+    return EXIT_FAILURE;
   }
 
   // start the executor server.

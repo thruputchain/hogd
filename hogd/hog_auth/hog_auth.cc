@@ -36,6 +36,7 @@ auth_init(const std::string &mempool_address, const std::string &bind_ip,
   register_resident_bytes(Metrics::ComponentName::kAuth);
   Metrics::instance().mark_done_with_init(Metrics::ComponentName::kAuth);
 
+  Health::instance().set_role("auth")();
   HttpServer metrics_server;
   add_health_metrics_routes(metrics_server);
   const uint16_t actual_metrics_port =

@@ -31,9 +31,10 @@
 #include "hogd/hog_exec/runtime/rv32/syscall_bridge.h"
 #include "hogd/hog_exec/runtime/rv32/threaded_machine.h"
 #include "hogd/hog_exec/runtime/syscall_entry.h"
+#include "hogd/hog_exec/runtime/syscall_inner.h"
+#include "hogd/hog_exec/runtime/syscall_types.h"
 #include "invoke_args.hh"
 #include "invoke_flag.hh"
-#include "rpc_types.hh"
 #include "syscall.hh"
 #include "syscall_error.hh"
 #include "transaction.hh"
@@ -132,12 +133,6 @@ make_syscall_program(std::initializer_list<int32_t> arg_regs)
 // NOLINTNEXTLINE(misc-multiple-inheritance)
 class Rv32SyscallEntryBridgeTest : public ::testing::Test,
                                    public NativeContractTestFramework {
-public:
-  Rv32SyscallEntryBridgeTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
 protected:
   void SetUp() override { runtime_context_ = make_hog_exec_context(); }
 
@@ -421,6 +416,31 @@ TEST_F(Rv32SyscallEntryBridgeTest, ChangePublicKeyRegistrationChargesMlDsa65)
   EXPECT_EQ(charge(CryptographicScheme::Ed25519, sizeof(Ed25519PublicKey), 0,
                    kOk),
             kSyscallBaseCost);
+}
+
+// A frame that cannot pay for the ML-DSA-65 key copy runs out of gas.
+TEST_F(Rv32SyscallEntryBridgeTest, ChangePublicKeyRegistrationMlDsa65LowGas)
+{
+  const std::vector<std::byte> key(sizeof(MlDsa65PublicKey));
+  const int32_t scheme = std::to_underlying(CryptographicScheme::MlDsa65);
+  const uint32_t weight = 1;
+  const WrappedGasAmount cost{kChangePublicKeyRegistrationMlDsa65Cost};
+  auto handler = make_handler();
+  auto stashed_trace = start_frame(handler);
+
+  const auto [low_status, low_gas] =
+      syscall_ChangePublicKeyRegistration_inner(handler, cost, 0, &scheme, key,
+                                                &weight);
+  ASSERT_FALSE(low_status.has_value());
+  EXPECT_EQ(low_status.error().code(), HostFnErrorCode::OutOfGas);
+  EXPECT_EQ(low_gas.get(), cost.get());
+
+  const auto [status, gas] = syscall_ChangePublicKeyRegistration_inner(
+      handler, WrappedGasAmount{cost.get() + 1}, 0, &scheme, key, &weight);
+  ASSERT_TRUE(status.has_value());
+  EXPECT_EQ(*status, SyscallErrorCode::kSyscallErrorCodeNone);
+  EXPECT_EQ(gas.get(), cost.get());
+  finish_frame(handler, std::move(stashed_trace));
 }
 
 // The two MulDivRem calls, on one example at each width, W bits in `width`

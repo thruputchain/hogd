@@ -62,7 +62,7 @@ target_link_libraries(
   metrics
   http
 )
-add_dependencies(hog-db all_riscv_contracts)
+add_dependencies(hog-db core_riscv_contracts)
 
 if(BUILD_BENCHMARKS)
   # Build the hog_db_bench executable
@@ -102,6 +102,7 @@ add_executable(
   rpc_from_gateway_test.cc
   shard_ownership_test.cc
   startup_validation_test.cc
+  block_replay_test.cc
   storage_cost_accounting_test.cc
 )
 target_link_libraries(

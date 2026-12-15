@@ -213,6 +213,7 @@ make_committed_payload_golden_fixture()
   value.proposal_header.storage_hash.fill(0);
   value.proposal_header.storage_hash[0] = 0x90;
   value.proposal_header.storage_hash[31] = 0xaf;
+  value.proposal_header.outbound_hash.fill(0);
   value.upgrades = {{0xde, 0xad, 0xbe, 0xef}, {1, 2, 3}};
 
   TxEventLog event{};
@@ -1205,12 +1206,12 @@ TEST_F(IndexerOutboxTest, CommittedPayloadXdrMatchesCrossLanguageGolden)
   const x23::Buf encoded = x23::serialize(payload);
   // Shared with thruput-protocol-go's payload golden. It covers the payload's
   // XDR and the fixture's proposal_txs_hash, so it moves when either does.
-  constexpr size_t kExpectedByteLength = 588;
-  const SHA256Hash kExpectedDigest{0xe4, 0xad, 0x12, 0x4c, 0x78, 0x33, 0xc2,
-                                   0x93, 0x31, 0xa6, 0x21, 0x42, 0x6e, 0x94,
-                                   0xd6, 0xec, 0x17, 0x1e, 0xe0, 0x85, 0x2c,
-                                   0xa9, 0xe6, 0x38, 0xdd, 0x77, 0x7e, 0x5f,
-                                   0x67, 0xf4, 0x66, 0x82};
+  constexpr size_t kExpectedByteLength = 620;
+  const SHA256Hash kExpectedDigest{0x46, 0xe9, 0x00, 0xd8, 0x8a, 0x74, 0x90,
+                                   0x3e, 0xcf, 0xe9, 0x82, 0x48, 0x6c, 0x51,
+                                   0x13, 0x45, 0x5f, 0xfa, 0xac, 0x93, 0x50,
+                                   0xde, 0xeb, 0x92, 0x7e, 0x27, 0x10, 0xbc,
+                                   0xc4, 0xad, 0xb7, 0x75};
 
   EXPECT_EQ(encoded.size(), kExpectedByteLength);
   EXPECT_EQ(sha256(encoded), kExpectedDigest);

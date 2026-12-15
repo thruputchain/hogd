@@ -22,10 +22,10 @@
 
 #include "consensus.hh"
 #include "header.hh"
-#include "hog_exec_constants.hh"
 #include "hogd/base/bits.h"
 #include "hogd/base/compiler.h"
 #include "hogd/base/log.h"
+#include "hogd/base/network_config_params.h"
 #include "hogd/base/perthread_arc.h"
 #include "hogd/base/types.h"
 #include "hogd/base/worker_pool.h"
@@ -325,7 +325,7 @@ Benchmark::run()
                                                   nullptr);
   PerThreadARC<BlockTX> block(db_, cost_model_, background_commit_worker, 1,
                               BlockExecutionMode::kBlockExecutionModeProposal,
-                              static_cast<uint32_t>(kMaxSavepointDepth));
+                              NetworkConfigParams{});
 
   ConsensusValue tip_value{};
   tip_value.proposal_header.block_height = 0;
@@ -534,7 +534,7 @@ RCQBenchmark::run_sequential()
           db_, cost_model_, background_commit_worker_,
           static_cast<BlockHeight>(block + 1),
           BlockExecutionMode::kBlockExecutionModeProposal,
-          static_cast<uint32_t>(kMaxSavepointDepth));
+          NetworkConfigParams{});
 
       size_t block_end =
           std::min(num_entries_,
@@ -597,7 +597,7 @@ RCQBenchmark::run_sequential()
           db_, cost_model_, background_commit_worker_,
           static_cast<BlockHeight>(num_blocks + 1),
           BlockExecutionMode::kBlockExecutionModeProposal,
-          static_cast<uint32_t>(kMaxSavepointDepth));
+          NetworkConfigParams{});
 
       std::vector<size_t> queue_indices;
       queue_indices.reserve(num_queues_);
@@ -626,14 +626,12 @@ RCQBenchmark::run_sequential()
 
         InvokeTX tx(block_tx);
         RetrocausalQueueDelta delta;
-        // NOLINTNEXTLINE(modernize-make-unique)
-        delta.consume.reset(new RetrocausalQueueConsumeDelta{
-            .past_block_consume =
-                {
-                    .max_fully_consumed_block_number = next_block,
-                    .partial_consumed_number = 0,
-                },
-        });
+        delta.consume.status(RetrocausalQueueConsume::kRcqConsume)
+            .delta()
+            ->past_block_consume = {
+            .max_fully_consumed_block_number = next_block,
+            .partial_consumed_number = 0,
+        };
         if (auto ret =
                 tx.request_retrocausal_queue(queue_keys_[q], std::move(delta),
                                              std::to_underlying(
@@ -786,15 +784,16 @@ RCQBenchmark::run_concurrent()
 
             InvokeTX tx(*block_tx_ptr);
             RetrocausalQueueDelta delta;
-            auto *consume = new RetrocausalQueueConsumeDelta{};
+            auto &consume =
+                *delta.consume.status(RetrocausalQueueConsume::kRcqConsume)
+                     .delta();
 
             auto meta_r = db_.read_retrocausal_queue_metadata(queue_keys_[q]);
             if (meta_r)
-              consume->past_block_consume = meta_r->consume_state;
+              consume.past_block_consume = meta_r->consume_state;
 
             for (auto &e : collected)
-              consume->current_block_consumed.push_back(std::move(e));
-            delta.consume.reset(consume);
+              consume.current_block_consumed.push_back(std::move(e));
 
             if (auto ret = tx.request_retrocausal_queue(
                     queue_keys_[q], std::move(delta),
@@ -823,7 +822,7 @@ RCQBenchmark::run_concurrent()
           db_, cost_model_, background_commit_worker_,
           static_cast<BlockHeight>(block + 1),
           BlockExecutionMode::kBlockExecutionModeProposal,
-          static_cast<uint32_t>(kMaxSavepointDepth));
+          NetworkConfigParams{});
 
       size_t cur_block_end =
           std::min(num_entries_,

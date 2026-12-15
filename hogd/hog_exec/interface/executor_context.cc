@@ -47,12 +47,8 @@ ExecutorContext::propose_transaction(SignedTransaction signed_tx,
                                      TransactionID tx_id)
 {
   assert(mode_ == ExecutionMode::kProposing);
-  // Get off the RPC reader before executing.  x23's reader coroutine calls
-  // serve() inline, so without this hop the body runs on the reader up to its
-  // first database read and every other request on that connection waits
-  // behind it -- and a connection serves many transactions at once.  main did
-  // not have this problem because it submitted to a DispatchPool and parked on
-  // the result, which returned to the reader immediately.
+  // Get off the RPC reader: it calls serve() inline, so otherwise every other
+  // request on this connection waits behind us until our first database read.
   co_await default_threadpool().bg();
   co_return co_await run_propose_transaction(std::move(signed_tx), tx_id);
 }
@@ -62,12 +58,7 @@ ExecutorContext::propose_transaction_batch(SignedTransactionBatch signed_txs,
                                            TransactionID first_tx_id)
 {
   assert(mode_ == ExecutionMode::kProposing);
-  // Get off the RPC reader before executing.  x23's reader coroutine calls
-  // serve() inline, so without this hop the body runs on the reader up to its
-  // first database read and every other request on that connection waits
-  // behind it -- and a connection serves many transactions at once.  main did
-  // not have this problem because it submitted to a DispatchPool and parked on
-  // the result, which returned to the reader immediately.
+  // Get off the RPC reader first; see propose_transaction.
   co_await default_threadpool().bg();
   ExecProposeBatchResult batch_res;
   batch_res.reserve(signed_txs.size());
@@ -85,12 +76,7 @@ ExecutorContext::validate_transaction_batch(
     ProposedTransactionBatch proposed_txs, TransactionID first_tx_id)
 {
   assert(mode_ == ExecutionMode::kValidating);
-  // Get off the RPC reader before executing.  x23's reader coroutine calls
-  // serve() inline, so without this hop the body runs on the reader up to its
-  // first database read and every other request on that connection waits
-  // behind it -- and a connection serves many transactions at once.  main did
-  // not have this problem because it submitted to a DispatchPool and parked on
-  // the result, which returned to the reader immediately.
+  // Get off the RPC reader first; see propose_transaction.
   co_await default_threadpool().bg();
   ExecValidateBatchResult batch_res;
   batch_res.reserve(proposed_txs.size());
@@ -108,12 +94,7 @@ ExecutorContext::validate_transaction(ProposedTransaction proposed_tx,
                                       TransactionID tx_id)
 {
   assert(mode_ == ExecutionMode::kValidating);
-  // Get off the RPC reader before executing.  x23's reader coroutine calls
-  // serve() inline, so without this hop the body runs on the reader up to its
-  // first database read and every other request on that connection waits
-  // behind it -- and a connection serves many transactions at once.  main did
-  // not have this problem because it submitted to a DispatchPool and parked on
-  // the result, which returned to the reader immediately.
+  // Get off the RPC reader first; see propose_transaction.
   co_await default_threadpool().bg();
   co_return co_await run_validate_transaction(std::move(proposed_tx), tx_id);
 }
@@ -189,8 +170,16 @@ ExecutorContext::run_propose_transaction(SignedTransaction signed_tx,
   case ExecResult::ExecResultTxDeterministicError:
   case ExecResult::ExecResultTxRootFrameReverted:
     // Committed, so the handler is done with its proposal data: move it into
-    // the reply. The event emission below still needs its own copy.
+    // the reply. The event emission still needs its own copy.
     out.proposal_data() = syscall_handler->extract_proposal_data();
+    // Move signed_tx (unused after this) so the attacker-influenced tx is not
+    // deep-copied into the event coroutine's body.
+    spawn_event_emission(*syscall_handler, exec_res,
+                         ProposedTransaction{
+                             .signed_tx = std::move(signed_tx),
+                             .nondeterministic_proposal_data =
+                                 out.proposal_data(),
+                         });
     break;
   case ExecResult::ExecResultTxNonDeterministicError:
   case ExecResult::ExecResultFailedGasSponsorship:
@@ -201,18 +190,6 @@ ExecutorContext::run_propose_transaction(SignedTransaction signed_tx,
     // nothing to do: a rejected transaction (e.g. an expired uniquifier, #2568,
     // which surfaces as a ValidationFailure) is not included in the proposal.
     break;
-  }
-
-  if (exec_res == ExecResult::ExecResultOK ||
-      exec_res == ExecResult::ExecResultTxDeterministicError ||
-      exec_res == ExecResult::ExecResultTxRootFrameReverted) {
-    // Move signed_tx (unused after this) so the attacker-influenced tx is not
-    // deep-copied into the event coroutine's body.
-    ProposedTransaction proposed_tx{
-        .signed_tx = std::move(signed_tx),
-        .nondeterministic_proposal_data = out.proposal_data(),
-    };
-    spawn_event_emission(*syscall_handler, exec_res, std::move(proposed_tx));
   }
 
   co_return out;
@@ -229,19 +206,8 @@ ExecutorContext::run_validate_transaction(ProposedTransaction tx,
     co_return ExecResult::ExecResultTxValidationFailure;
   }
   auto proxy = make_per_tx_db_proxy(tx_id);
-  // SystemCallHandler's ctor re-serializes the tx for sha256 (#1905), which
-  // allocates proportional to attacker-influenced input. An exception
-  // escaping an x23 coroutine body is fatal (trace_unhandled_exception is
-  // [[noreturn]]), so contain bad_alloc here; anything else is a genuine bug
-  // and should still terminate.
-  //
-  // The handler borrows tx.signed_tx.tx.contracts_to_deploy rather than deep-
-  // copying it (the #1538 copy was dropped deliberately): it holds pointers
-  // into the vector's elements until try_commit_transaction() returns. The
-  // std::move(tx) below is safe because it happens after commit and
-  // x23::Vec's move steals the heap buffer, so the elements stay alive (at
-  // stable addresses) in the event coroutine's body for as long as the
-  // handler does.
+  // Same bad_alloc containment and contracts_to_deploy borrow as
+  // run_propose_transaction; std::move(tx) below is safe for the same reason.
   std::optional<SystemCallHandler> syscall_handler;
   try {
     syscall_handler.emplace(tx.signed_tx.tx, *snapshot_cache_, std::move(proxy),
@@ -250,9 +216,6 @@ ExecutorContext::run_validate_transaction(ProposedTransaction tx,
                                 tx.nondeterministic_proposal_data},
                             *context);
   } catch (std::bad_alloc const &e) {
-    // The diagnostic itself allocates while formatting and can throw again
-    // under the same memory pressure, so guard it and fall back to the
-    // no-allocation reporter (cf. database_proxy.cc commit_transaction).
     try {
       error("Unrecoverable: SystemCallHandler construction failed: {}",
             e.what());

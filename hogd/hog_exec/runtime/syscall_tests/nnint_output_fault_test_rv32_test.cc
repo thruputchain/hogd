@@ -1,11 +1,9 @@
 #include <gtest/gtest.h>
 
-#include <limits>
 #include <memory>
 
 #include "built_contracts/nnint_output_fault_test.h"
 #include "hogd/base/network_config_params.h"
-#include "hogd/base/types.h"
 #include "hogd/hog_exec/components/contract_trait.h"
 #include "hogd/hog_exec/precompiles/context.h"
 #include "hogd/hog_exec/runtime/contract_trait_client.h"
@@ -45,8 +43,6 @@ protected:
           kContractAddress);
 
   std::unique_ptr<RuntimeContext> runtime_context_;
-
-  uint64_t nonce_ = 0;
 };
 
 // Valid first output pointer, invalid second output pointer.
@@ -57,10 +53,7 @@ TEST_F(NnintOutputFaultTestRv32Test, FaultValidFirst)
       Transaction{.invocation =
                       client_.make_invocation<u8"test_fault_valid_first">(
                           kDefaultMaxTxGas),
-                  .uniquifier =
-                      Uniquifier{.block_expiry_height =
-                                     std::numeric_limits<BlockHeight>::max(),
-                                 .nonce = nonce_++}},
+                  .uniquifier = make_new_uniquifier()},
       *runtime_context_);
   ASSERT_TRUE(handler.root_invoke()().is_root_success());
 }
@@ -73,10 +66,7 @@ TEST_F(NnintOutputFaultTestRv32Test, FaultInvalidFirst)
       Transaction{.invocation =
                       client_.make_invocation<u8"test_fault_invalid_first">(
                           kDefaultMaxTxGas),
-                  .uniquifier =
-                      Uniquifier{.block_expiry_height =
-                                     std::numeric_limits<BlockHeight>::max(),
-                                 .nonce = nonce_++}},
+                  .uniquifier = make_new_uniquifier()},
       *runtime_context_);
   ASSERT_TRUE(handler.root_invoke()().is_root_success());
 }
@@ -87,10 +77,7 @@ TEST_F(NnintOutputFaultTestRv32Test, ValidationFailure)
       Transaction{.invocation =
                       client_.make_invocation<u8"test_validation_failure">(
                           kDefaultMaxTxGas),
-                  .uniquifier =
-                      Uniquifier{.block_expiry_height =
-                                     std::numeric_limits<BlockHeight>::max(),
-                                 .nonce = nonce_++}},
+                  .uniquifier = make_new_uniquifier()},
       *runtime_context_);
   ASSERT_TRUE(handler.root_invoke()().is_root_success());
 }

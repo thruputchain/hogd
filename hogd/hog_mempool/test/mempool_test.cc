@@ -327,6 +327,27 @@ TEST(Mempool, LookupBeforeReadyPreservesRequestCardinality)
   EXPECT_FALSE(result[1]);
 }
 
+// Early callers get an ordinary answer over the wire.
+TEST(Mempool, TipAndGenesisRpcsBeforeIntroAreRecoverable)
+{
+  RpcServer<MempoolCoordinatorRpc> server(/*db_rpc=*/nullptr,
+                                          /*auth_rpc=*/nullptr, NetworkHash{},
+                                          /*mempool_tx_size_limit=*/0);
+  const uint16_t port = server.start_server(x23::HostPort{"127.0.0.1", 0});
+  auto client = create_client<SchedulerCoord1>("127.0.0.1", port)().value();
+
+  EXPECT_EQ(client.schedcoord_get_tip()().outcome(),
+            SchedulerGetTipOutcome::SchedulerGetTipNoGenesisBlock);
+  EXPECT_EQ(client.schedcoord_load_genesis_configuration(
+                GenesisConfiguration{})(),
+            DbSchedResult::DbSchedResultError);
+
+  // The server is still up and still answering on the same connection.
+  client.schedulercoord_null()();
+  EXPECT_EQ(client.schedcoord_get_tip()().outcome(),
+            SchedulerGetTipOutcome::SchedulerGetTipNoGenesisBlock);
+}
+
 TEST(Mempool, SubmitUnvettedWithOutcomesBeforeReadyPreservesCardinality)
 {
   MempoolCoordinatorRpc coordinator(/*db_rpc=*/nullptr, /*auth_rpc=*/nullptr,
@@ -997,28 +1018,16 @@ TEST(Mempool, DisconnectReleasesAuthDataCallbackWaitingForEarlierHeight)
   coord.set_auth_data_wait_test_hook({});
 }
 
-TEST(Mempool, ExecutorCleanupFanoutDrainsBeforeRethrowingFirstException)
+TEST(Mempool, ExecutorCleanupRethrowsFinishException)
 {
   MempoolTestInfra server;
   constexpr BlockID kBlock = std::numeric_limits<BlockID>::max() - 6;
-  std::latch failure_started(1);
-  std::latch blocked_started(1);
-  std::latch allow_blocked_cleanup(1);
   std::atomic_size_t started{0};
   server.mempool_coord_rpc().set_finish_executor_started_test_hook(
-      [&](BlockID block_id, size_t executor_idx) {
+      [&](BlockID block_id, size_t /*executor_idx*/) {
         EXPECT_EQ(block_id, kBlock);
         started.fetch_add(1, std::memory_order_relaxed);
-        if (executor_idx == 0) {
-          failure_started.count_down();
-          throw std::runtime_error("first executor cleanup failure");
-        }
-        if (executor_idx == 1) {
-          blocked_started.count_down();
-          allow_blocked_cleanup.wait();
-          throw std::runtime_error("blocked executor cleanup failure");
-        }
-        throw std::runtime_error("later executor cleanup failure");
+        throw std::runtime_error("executor cleanup failure");
       });
 
   // Run the cleanup on an explicit thread rather than std::async: libc++
@@ -1038,23 +1047,17 @@ TEST(Mempool, ExecutorCleanupFanoutDrainsBeforeRethrowingFirstException)
       cleanup_result.set_exception(std::current_exception());
     }
   });
-  failure_started.wait();
-  blocked_started.wait();
-  EXPECT_EQ(cleanup.wait_for(std::chrono::milliseconds(50)),
-            std::future_status::timeout);
-
-  allow_blocked_cleanup.count_down();
   cleanup_thread.join();
-  bool caught_first_exception = false;
+  bool caught_exception = false;
   try {
     cleanup.get();
   } catch (const std::runtime_error &e) {
-    caught_first_exception = true;
-    EXPECT_STREQ(e.what(), "first executor cleanup failure");
+    caught_exception = true;
+    EXPECT_STREQ(e.what(), "executor cleanup failure");
   }
-  EXPECT_TRUE(caught_first_exception);
-  EXPECT_EQ(started.load(std::memory_order_relaxed),
-            MempoolCoordinatorRpc::kNumClientsPerExecutor);
+  EXPECT_TRUE(caught_exception);
+  // One finish per executor, and this stack registers one executor.
+  EXPECT_EQ(started.load(std::memory_order_relaxed), 1U);
   server.mempool_coord_rpc().set_finish_executor_started_test_hook({});
 }
 
@@ -5224,10 +5227,23 @@ TEST(Mempool, RuntimeReadinessWaitsForEventAndAllExecutors)
             std::future_status::ready);
   EXPECT_EQ(pending_proposal.wait_for(std::chrono::milliseconds(100)),
             std::future_status::timeout);
-  EXPECT_EQ(server.mempool_coord_rpc()
-                .schedulercoord_validate_block(0, {})()
-                .outcome(),
-            SchedulerValidationOutcome::SchedulerValidationTooLateToValidate);
+  // Validation and vetted submission also wait; height 2 is above the tip.
+  auto pending_validation = std::async(std::launch::async, [&] {
+    Proposal proposal{};
+    proposal.header.network_hash = MempoolTestInfra::kNetworkHash;
+    proposal.header.block_height = 2;
+    return server.mempool_coord_rpc()
+        .schedulercoord_validate_block(0, std::move(proposal))()
+        .outcome();
+  });
+  auto pending_submit_vetted = std::async(std::launch::async, [&] {
+    server.mempool_coord_rpc().schedulercoord_submit_vetted(
+        ValidatorID{}, t_to_parallel_batch(SignedTransactionBatch{})())();
+  });
+  EXPECT_EQ(pending_validation.wait_for(std::chrono::milliseconds(100)),
+            std::future_status::timeout);
+  EXPECT_EQ(pending_submit_vetted.wait_for(std::chrono::milliseconds(100)),
+            std::future_status::timeout);
 
   server.register_event_only_after_genesis();
   EXPECT_EQ(runtime_init.wait_for(std::chrono::milliseconds(100)),
@@ -5245,6 +5261,13 @@ TEST(Mempool, RuntimeReadinessWaitsForEventAndAllExecutors)
             std::future_status::ready);
   EXPECT_EQ(pending_proposal.get().outcome(),
             SchedulerProposalOutcome::SchedulerProposalError);
+  ASSERT_EQ(pending_validation.wait_for(std::chrono::seconds(5)),
+            std::future_status::ready);
+  EXPECT_EQ(pending_validation.get(),
+            SchedulerValidationOutcome::SchedulerValidationUnknownParentBlock);
+  ASSERT_EQ(pending_submit_vetted.wait_for(std::chrono::seconds(5)),
+            std::future_status::ready);
+  pending_submit_vetted.get();
 }
 
 // starve-exec: event is up, executor never registers. Readiness must stay

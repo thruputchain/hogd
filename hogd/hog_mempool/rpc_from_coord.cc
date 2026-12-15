@@ -591,7 +591,7 @@ MempoolCoordinatorRpc::submit_unvetted(ParallelSignedTransactionBatch batch,
             (*outcomes)[(*original_indices)[i]] =
                 SchedGatewaySubmitOutcome::SchedGatewaySubmitRetryable;
 
-            co_await scheduler_->record_transaction_outcome(
+            scheduler_->record_transaction_outcome(
                 tx_hash,
                 /*status=*/
                 SchedulerTransactionStatus::SchedulerTransactionRetry,
@@ -697,8 +697,10 @@ x23::Async<void>
 MempoolCoordinatorRpc::schedulercoord_submit_vetted(
     ValidatorID validator_id, ParallelSignedTransactionBatch batch)
 {
-  if (!ready()) {
-    co_return;
+  // Catch-up submits before the runtime is ready; dropping the batch would
+  // fail its validation on missing transactions, so wait as proposal does.
+  while (!ready()) {
+    co_await ready_waiters_.wait(false);
   }
   ElapsedTimer timer;
   x23::Defer record_duration([&] {
@@ -820,61 +822,62 @@ MempoolCoordinatorRpc::schedulercoord_submit_vetted(
   co_return;
 }
 
+// x23's send_call serializes its arguments before it first suspends, so a
+// forwarder may return the client's Async without awaiting it, even when it
+// takes parameters by value.
 x23::Async<DbSchedResult>
 MempoolCoordinatorRpc::create_snapshot(BlockID prev_block_id, BlockID block_id,
                                        BlockExecutionMode mode)
 {
-  co_return co_await db_sched_client_->dbsched_create_snapshot(prev_block_id,
-                                                               block_id, mode);
+  return db_sched_client_->dbsched_create_snapshot(prev_block_id, block_id,
+                                                   mode);
 }
 
 x23::Async<RPCError>
 MempoolCoordinatorRpc::eventsched_open_block(BlockID block_id)
 {
-  co_return co_await event_sched_client_->eventsched_open_block(block_id);
+  return event_sched_client_->eventsched_open_block(block_id);
 }
 
 x23::Async<DbSchedResult>
 MempoolCoordinatorRpc::abandon_snapshot(BlockID block_id)
 {
-  co_return co_await db_sched_client_->dbsched_abandon_snapshot(block_id);
+  return db_sched_client_->dbsched_abandon_snapshot(block_id);
 }
 
 x23::Async<RPCError>
 MempoolCoordinatorRpc::eventsched_abandon_block(BlockID block_id)
 {
-  co_return co_await event_sched_client_->eventsched_abandon_block(block_id);
+  return event_sched_client_->eventsched_abandon_block(block_id);
 }
 
 x23::Async<DbBlockResult>
 MempoolCoordinatorRpc::close_snapshot(BlockID block_id)
 {
-  co_return co_await db_sched_client_->dbsched_close_snapshot(block_id);
   // TODO(geoff): forward the root hash of the event block back to the block
   // header
   // TODO(geoff): consider whether this should be called from commit instead
+  return db_sched_client_->dbsched_close_snapshot(block_id);
 }
 
 x23::Async<RPCError>
 MempoolCoordinatorRpc::eventsched_commit_block(BlockID block_id,
                                                const ConsensusValue &value)
 {
-  co_return co_await event_sched_client_->eventsched_commit_block(block_id,
-                                                                  value);
+  return event_sched_client_->eventsched_commit_block(block_id, value);
 }
 
 x23::Async<EventBlockResult>
 MempoolCoordinatorRpc::eventsched_close_block(BlockID block_id,
                                               BlockHeight block_height)
 {
-  co_return co_await event_sched_client_->eventsched_close_block(block_id,
-                                                                 block_height);
+  return event_sched_client_->eventsched_close_block(block_id, block_height);
 }
 
 x23::Async<DbBlockResult>
 MempoolCoordinatorRpc::commit_snapshot(BlockID block_id, ConsensusValue value)
 {
-  co_return co_await db_sched_client_->dbsched_commit_snapshot(block_id, value);
+  return db_sched_client_->dbsched_commit_snapshot(block_id, value);
 }
 
 x23::Async<void>
@@ -884,8 +887,8 @@ MempoolCoordinatorRpc::finish_block(BlockID block_id, size_t executor_idx)
     co_await default_threadpool().bg();
     finish_executor_started_test_hook_(block_id, executor_idx);
   }
-  auto r =
-      co_await exec_clients_[executor_idx].executorsched_finish_block(block_id);
+  auto r = co_await one_client_per_executor()[executor_idx]
+               .executorsched_finish_block(block_id);
   CHECK_EQ(r, ExecResult::ExecResultOK);
   co_return;
 }
@@ -896,8 +899,8 @@ MempoolCoordinatorRpc::finish_all_executors(BlockID block_id)
   // Best-effort cleanup helper used when we need to shut down/finish a block
   // across all executor clients in a uniform way.
   x23::Vec<x23::Async<void>> handles;
-  handles.reserve(exec_clients_.size());
-  for (size_t i = 0; i < exec_clients_.size(); i++) {
+  handles.reserve(one_client_per_executor().size());
+  for (size_t i = 0; i < one_client_per_executor().size(); i++) {
     handles.push_back(finish_block(block_id, /*executor_idx=*/i));
   }
   std::exception_ptr first_exception;
@@ -920,10 +923,10 @@ MempoolCoordinatorRpc::add_finish_all_executors_nodes(
     x23::Dag &dag, const PendingBlock &cache, const x23::DagDeps &deps,
     const x23::Vec<x23::DagCleanup> &cleanups)
 {
-  CHECK_EQ(cleanups.size(), exec_clients_.size());
+  CHECK_EQ(cleanups.size(), one_client_per_executor().size());
   x23::Vec<x23::DagNode<void>> nodes;
-  nodes.reserve(exec_clients_.size());
-  for (size_t i = 0; i < exec_clients_.size(); i++) {
+  nodes.reserve(one_client_per_executor().size());
+  for (size_t i = 0; i < one_client_per_executor().size(); i++) {
     nodes.push_back(
         dag.async<void>("finish executor", deps, [&, i]() -> x23::Async<void> {
           co_await finish_block(cache.block_id,
@@ -1136,8 +1139,8 @@ MempoolCoordinatorRpc::open_proposal_block(
     BlockID block_id, BlockExecutionContext block_execution,
     size_t executor_idx)
 {
-  return exec_clients_[executor_idx].executorsched_open_proposal_block(
-      block_id, block_execution);
+  return one_client_per_executor()[executor_idx]
+      .executorsched_open_proposal_block(block_id, block_execution);
 }
 
 MempoolCoordinatorRpc::InitializeBlockNodes
@@ -1147,7 +1150,7 @@ MempoolCoordinatorRpc::add_initialize_block_nodes(
     const x23::DagCleanup &event_cleanup,
     const x23::Vec<x23::DagCleanup> &executor_cleanups)
 {
-  CHECK_EQ(executor_cleanups.size(), exec_clients_.size());
+  CHECK_EQ(executor_cleanups.size(), one_client_per_executor().size());
   InitializeBlockNodes nodes;
   nodes.create_snapshot = dag.async<DbSchedResult>(
       "create proposal snapshot", deps, [&]() -> x23::Async<DbSchedResult> {
@@ -1173,8 +1176,8 @@ MempoolCoordinatorRpc::add_initialize_block_nodes(
                             co_return result;
                           });
 
-  nodes.open_proposal_blocks.reserve(exec_clients_.size());
-  for (size_t i = 0; i < exec_clients_.size(); i++) {
+  nodes.open_proposal_blocks.reserve(one_client_per_executor().size());
+  for (size_t i = 0; i < one_client_per_executor().size(); i++) {
     nodes.open_proposal_blocks.push_back(dag.async<ExecResult>(
         "open executor proposal block", dag.after(nodes.open_event),
         [&, i]() -> x23::Async<ExecResult> {
@@ -1604,7 +1607,8 @@ MempoolCoordinatorRpc::add_finish_nominating_block_nodes(
             .block_height = db_tip.value.proposal_header.block_height + 1,
             .txs_hash = txset_hash.get(),
             .storage_hash = cache.db_tip.value.proposal_header.storage_hash,
-            .events_hash = cache.db_tip.value.proposal_header.events_hash};
+            .events_hash = cache.db_tip.value.proposal_header.events_hash,
+            .outbound_hash = {}};
         co_return;
       });
   return nodes;
@@ -1732,8 +1736,8 @@ MempoolCoordinatorRpc::schedulercoord_propose_block(BlockID parent_id,
         co_return;
       });
   x23::Vec<x23::DagCleanup> executor_cleanups;
-  executor_cleanups.reserve(exec_clients_.size());
-  for (size_t i = 0; i < exec_clients_.size(); i++) {
+  executor_cleanups.reserve(one_client_per_executor().size());
+  for (size_t i = 0; i < one_client_per_executor().size(); i++) {
     executor_cleanups.push_back(
         nomination_dag.cleanup("finish proposal executor",
                                [&, i]() -> x23::Async<void> {
@@ -2044,7 +2048,7 @@ MempoolCoordinatorRpc::schedulercoord_commit_genesis_ceremony(
             last_committed_block_.value.proposal_header.block_height + 1,
         .block_timepoint = request.context.block_timepoint,
     };
-    for (size_t i = 0; i < exec_clients_.size(); ++i) {
+    for (size_t i = 0; i < one_client_per_executor().size(); ++i) {
       if (co_await open_proposal_block(block_id, genesis_block_execution, i) !=
           ExecResult::ExecResultOK) {
         co_await cleanup();
@@ -2123,6 +2127,7 @@ MempoolCoordinatorRpc::schedulercoord_commit_genesis_ceremony(
         .txs_hash = get_txset_hash(cache.result_tx_hashes),
         .storage_hash = db_close.block().storage_hash,
         .events_hash = event_close.root_hash(),
+        .outbound_hash = {},
     };
     committed_proposal_txs = proposed.proposal.transactions;
     value = ConsensusValue{
@@ -2385,7 +2390,7 @@ MempoolCoordinatorRpc::open_validation_block(
     BlockID block_id, BlockExecutionContext block_execution,
     size_t executor_idx)
 {
-  co_return co_await exec_clients_[executor_idx]
+  return one_client_per_executor()[executor_idx]
       .executorsched_open_validation_block(block_id, block_execution);
 }
 
@@ -2394,9 +2399,10 @@ MempoolCoordinatorRpc::schedulercoord_validate_block(BlockID parent_id,
                                                      Proposal proposal)
 {
   IngestionInterval ingestion_interval("validate", false);
-  if (!ready()) {
-    co_return SchedulerValidationResult(
-        SchedulerValidationOutcome::SchedulerValidationTooLateToValidate);
+  // "Too late" is reserved for committed heights, so wait for the runtime as
+  // proposal does rather than answer early.
+  while (!ready()) {
+    co_await ready_waiters_.wait(false);
   }
 
   ElapsedTimer timer;
@@ -2515,8 +2521,8 @@ MempoolCoordinatorRpc::schedulercoord_validate_block(BlockID parent_id,
         co_return;
       });
   x23::Vec<x23::DagCleanup> executor_cleanups;
-  executor_cleanups.reserve(exec_clients_.size());
-  for (size_t i = 0; i < exec_clients_.size(); i++) {
+  executor_cleanups.reserve(one_client_per_executor().size());
+  for (size_t i = 0; i < one_client_per_executor().size(); i++) {
     executor_cleanups.push_back(
         validation_dag.cleanup("finish executor", [&, i]() -> x23::Async<void> {
           co_await finish_block(validation_block_id,
@@ -2675,8 +2681,8 @@ MempoolCoordinatorRpc::schedulercoord_validate_block(BlockID parent_id,
   };
 
   x23::Vec<x23::DagNode<void>> open_validation_block_nodes;
-  open_validation_block_nodes.reserve(exec_clients_.size());
-  for (size_t i = 0; i < exec_clients_.size(); i++) {
+  open_validation_block_nodes.reserve(one_client_per_executor().size());
+  for (size_t i = 0; i < one_client_per_executor().size(); i++) {
     open_validation_block_nodes.push_back(validation_dag.async<void>(
         "open executor validation block", validation_dag.after(open_event_node),
         [&, i]() -> x23::Async<void> {
@@ -2791,8 +2797,8 @@ MempoolCoordinatorRpc::schedulercoord_validate_block(BlockID parent_id,
       [&]() { return try_get_txset_hash(cache.tx_hashes); });
 
   x23::Vec<x23::DagNode<void>> finish_executor_nodes;
-  finish_executor_nodes.reserve(exec_clients_.size());
-  for (size_t i = 0; i < exec_clients_.size(); i++) {
+  finish_executor_nodes.reserve(one_client_per_executor().size());
+  for (size_t i = 0; i < one_client_per_executor().size(); i++) {
     finish_executor_nodes.push_back(
         validation_dag.async<void>("finish executor",
                                    validation_dag.after(check_validation_node),
@@ -3341,7 +3347,7 @@ MempoolCoordinatorRpc::schedulercoord_commit_block_impl(
                i++) {
             const ExecResult result =
                 nominated_block_cache_.failed_tx_results[i];
-            co_await scheduler_->record_transaction_outcome(
+            scheduler_->record_transaction_outcome(
                 /*tx_hash=*/nominated_block_cache_.failed_tx_hashes[i],
                 /*status=*/transaction_status_for_exec(result),
                 /*height=*/expected_value.proposal_header.block_height,

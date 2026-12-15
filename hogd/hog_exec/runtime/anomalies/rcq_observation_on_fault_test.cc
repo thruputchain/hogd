@@ -50,11 +50,6 @@ namespace hogd {
 class RcqObservationOnFaultTest : public ::testing::Test,
                                   public NativeContractTestFramework {
 public:
-  RcqObservationOnFaultTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
   void SetUp() override
   {
     auto contract_xdr = make_native_contract(0);

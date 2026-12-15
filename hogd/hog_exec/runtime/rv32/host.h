@@ -89,6 +89,8 @@ struct EcallArgs {
   uint32_t a5 = 0;
   uint32_t a6 = 0;
   uint32_t a7 = 0;
+
+  bool operator==(const EcallArgs &) const = default;
 };
 
 // Narrow host-facing view of live machine state. Hosts can inspect registers

@@ -46,10 +46,10 @@
 #include <vector>
 
 #include "contract.hh"
-#include "hog_exec_constants.hh"
 #include "hogd/base/cleanup.h"
 #include "hogd/base/io.h"
 #include "hogd/base/log.h"
+#include "hogd/base/network_config_params.h"
 #include "hogd/base/perthread_arc.h"
 #include "hogd/base/string.h"
 #include "hogd/base/types.h"
@@ -241,11 +241,11 @@ Requests
 consume(uint64_t stored_blocks_drained, std::initializer_list<uint8_t> tags)
 {
   RetrocausalQueueDelta delta;
-  delta.consume.emplace();
-  delta.consume->past_block_consume.max_fully_consumed_block_number =
+  delta.consume.status(RetrocausalQueueConsume::kRcqConsume);
+  delta.consume.delta()->past_block_consume.max_fully_consumed_block_number =
       stored_blocks_drained;
   for (uint8_t tag : tags) {
-    delta.consume->current_block_consumed.push_back(QueueEntry{tag});
+    delta.consume.delta()->current_block_consumed.push_back(QueueEntry{tag});
   }
   return queue_delta(std::move(delta));
 }
@@ -441,7 +441,7 @@ protected:
     PerThreadARC<BlockTX> block_tx(
         dao, block.cost_model, background_commit_worker_, kHeight,
         BlockExecutionMode::kBlockExecutionModeValidation,
-        static_cast<uint32_t>(kMaxSavepointDepth));
+        NetworkConfigParams{});
     std::vector<std::unique_ptr<InvokeTX>> txs(block.txs.size());
     for (size_t tx : schedule) {
       if (txs[tx] == nullptr) {

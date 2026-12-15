@@ -41,7 +41,7 @@ NativeSyscallContext::native_token_balance(ContractAddress const &address)
   co_return std::move(status->result);
 }
 
-SystemStatus<SyscallStatus<void>>
+SyscallStatus<void>
 NativeSyscallContext::modify_native_token_balance(
     ContractAddress const &address, int128_t amount)
 {
@@ -50,9 +50,7 @@ NativeSyscallContext::modify_native_token_balance(
   if (kStorageAccessCost > gas_remaining()) {
     // Saturate the meter so the caller's error becomes an OutOfGas fault.
     std::ignore = consume_gas(kStorageAccessCost);
-    const SyscallStatus<void> refused =
-        SyscallError{SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput};
-    return refused;
+    return SyscallError{SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput};
   }
   // Affordable: checked just above.
   std::ignore = consume_gas(kStorageAccessCost);

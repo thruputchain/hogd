@@ -80,7 +80,17 @@ public:
   HogDbStatus<int128_t> commit_change(ItemChange change,
                                       const LockContext &ctx) noexcept;
 
-  void add_committed_balance_credit(int128_t delta);
+  // Credits [delta] to the committed value of a balance: a storage refund.
+  //
+  // A refund is not a reservation (#4095). It is not admitted against what
+  // other transactions hold on this lock, and it takes no add-capacity from
+  // them. If no change has committed on the lock yet, the credit is its first
+  // commit, whether or not other transactions hold the lock, and it is refused
+  // only if it would take the snapshot balance past INT128_MAX. A lock that
+  // holds something other than a balance refuses the credit in any state. A
+  // refused credit changes nothing.
+  HogDbStatus<void> commit_balance_credit(int128_t delta,
+                                          const LockContext &ctx);
 
   HogDbStatus<void> stage_committed_changes(const LockContext &ctx,
                                             ChangeSet &changes) const;

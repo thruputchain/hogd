@@ -15,7 +15,7 @@ env:
   # Reuse RV32 intermediates across builds within this job.
   HOGD_RV32_TARGET_DIR: ${{ github.workspace }}/target/rv32
   # Version embedded in binaries assembled by this component release.
-  HOGD_DISTRIBUTION_VERSION: "0.1.38-rc.1"
+  HOGD_DISTRIBUTION_VERSION: "0.1.38-rc.2"
 
 permissions:
   contents: write
@@ -272,9 +272,9 @@ jobs:
 
             if [[ "$dep" == @rpath/* ]]; then
               for search_dir in \
-                /opt/homebrew/opt/llvm/lib/c++ \
-                /opt/homebrew/opt/llvm/lib/unwind \
-                /opt/homebrew/opt/llvm/lib \
+                /opt/homebrew/opt/llvm@21/lib/c++ \
+                /opt/homebrew/opt/llvm@21/lib/unwind \
+                /opt/homebrew/opt/llvm@21/lib \
                 /opt/homebrew/lib; do
                 if [ -f "$search_dir/$base" ]; then
                   printf '%s\n' "$search_dir/$base"
