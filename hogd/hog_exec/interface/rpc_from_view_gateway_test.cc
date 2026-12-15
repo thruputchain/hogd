@@ -441,13 +441,8 @@ TEST_F(ViewGatewayRefreshTest, IntroMismatchAndViewAfterShutdown)
 
 // viewgateway_intro_shapes: the digests hogd was built with are accepted;
 // a changed digest is named with the server's digest.
-TEST_F(ViewGatewayRefreshTest, IntroShapesAccepted)
+TEST(ViewGatewayIntroShapes, IntroShapesAccepted)
 {
-  std::string db_addr =
-      std::format("localhost:{}", framework_.get_db_exec_port());
-  ViewGatewayRpc gateway(db_addr, "localhost",
-                         framework_.get_event_exec_port());
-
   ProcedureShapeList shapes;
   for (std::uint32_t procedure = 0; procedure <= 3; ++procedure) {
     const ProcedureDigest *digest =
@@ -457,19 +452,18 @@ TEST_F(ViewGatewayRefreshTest, IntroShapesAccepted)
     shapes.push_back(
         ProcedureShape{.procedure = procedure, .digest = digest->digest});
   }
-  EXPECT_EQ(gateway.viewgateway_intro_shapes(shapes).outcome(),
+  EXPECT_EQ(ViewGatewayRpc::viewgateway_intro_shapes(shapes).outcome(),
             ShapeIntroOutcome::SHAPE_INTRO_ACCEPTED);
 
   const ShapeDigest served = shapes[1].digest;
   shapes[1].digest[0] ^= 0xff;
-  ShapeIntroResult mismatched = gateway.viewgateway_intro_shapes(shapes);
+  ShapeIntroResult mismatched =
+      ViewGatewayRpc::viewgateway_intro_shapes(shapes);
   ASSERT_EQ(mismatched.outcome(), ShapeIntroOutcome::SHAPE_INTRO_MISMATCHED);
   ASSERT_EQ(mismatched.mismatches().size(), 1U);
   EXPECT_EQ(mismatched.mismatches()[0].procedure, 1U);
   ASSERT_TRUE(mismatched.mismatches()[0].server_digest);
   EXPECT_EQ(*mismatched.mismatches()[0].server_digest, served);
-
-  gateway.shut_down();
 }
 
 // The abandon-rotate-retry machine, driven deterministically: a committed
