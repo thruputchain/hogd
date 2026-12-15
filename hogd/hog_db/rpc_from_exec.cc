@@ -145,6 +145,10 @@ HogDbExecutorRpc::request_one(InvokeTX &tx, AddressAndKey const &addrkey,
     CHECK(addrkey.key.key_type() == StorageKeyType::ReplayCache);
     return finish(tx.request_consume_uniquifier(
         addrkey.address, delta.consume_uniquifier_args().uniquifier, flags));
+  case StorageDeltaType::kDeltaTypeOutboundQueueInsert:
+    CHECK(addrkey.key.key_type() == StorageKeyType::OutboundQueue);
+    return finish(
+        tx.request_outbox(addrkey.address, delta.outbound_inserts(), flags));
   case StorageDeltaType::kDeltaTypeRetrocausalQueue:
     // delta is a batch element we own (moved in from the deserialized RPC
     // args), so move its queue delta into the move-only request API instead of

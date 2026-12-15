@@ -700,7 +700,8 @@ TEST_F(HogDbTest, NegativeBaseConcurrentAddsPersistMaxValue)
 {
   constexpr int128_t kBaseValue = -100;
   ItemKey item_key = make_key(kAddress + 22, 7);
-  LockContext ctx(&db_, BlockHeight{1}, item_key, &cost_model_);
+  LockContext ctx(&db_, BlockHeight{1}, item_key, &cost_model_, nullptr,
+                  BlockExecutionMode::kBlockExecutionModeProposal);
   NNInt128Lock lock(kBaseValue);
 
   NNInt128 large_add(kBaseValue, std::numeric_limits<int128_t>::max());
@@ -810,7 +811,8 @@ TEST_F(HogDbTest, ItemChangeReplayCache)
   ItemLock lock(0);
 
   {
-    LockContext ctx(&db_, height, rckey, &cost_model_);
+    LockContext ctx(&db_, height, rckey, &cost_model_, nullptr,
+                    BlockExecutionMode::kBlockExecutionModeProposal);
     auto r = lock.try_atomic_change_lock(nullptr, &c1, ctx);
     ASSERT_TRUE(r);
     auto commit_cost = lock.commit_change(c1, ctx);
@@ -848,7 +850,8 @@ TEST_F(HogDbTest, ItemChangeReplayCache)
   ItemLock lock2(snapshot_result->first);
 
   {
-    LockContext ctx(&db_, height, rckey, &cost_model_);
+    LockContext ctx(&db_, height, rckey, &cost_model_, nullptr,
+                    BlockExecutionMode::kBlockExecutionModeProposal);
 
     // height is now 10, 101 expired, and it shouldn't be possible to re-add it
     ItemChange c2(ReplayCacheIt(Uniquifier(height, 101)));
@@ -906,7 +909,8 @@ TEST_F(HogDbTest, ReplayCacheMaxExpiryHeightStageAndApply)
   ItemChange c(ReplayCacheIt(Uniquifier(kMaxHeight, 7)));
   ItemLock lock(0);
 
-  LockContext ctx(&db_, current_height, rckey, &cost_model_);
+  LockContext ctx(&db_, current_height, rckey, &cost_model_, nullptr,
+                  BlockExecutionMode::kBlockExecutionModeProposal);
   ASSERT_TRUE(lock.try_atomic_change_lock(nullptr, &c, ctx));
   ASSERT_TRUE(lock.commit_change(c, ctx).has_value());
 
@@ -1382,7 +1386,8 @@ TEST_F(HogDbTest, NewDeploymentLockStagesNoNativeTokenAge)
   // BalanceLock one in apply() (#1282).
   Address addr = make_address(kAddress);
   ItemKey item_key = make_address_metadata_item_key(addr);
-  LockContext ctx(&db_, BlockHeight{1}, item_key, &cost_model_);
+  LockContext ctx(&db_, BlockHeight{1}, item_key, &cost_model_, nullptr,
+                  BlockExecutionMode::kBlockExecutionModeProposal);
   NewDeploymentLock lock(
       DeployedContractHash{.hash = sha256(Contract(ContractType::kNative)),
                            .contract_size = 10,
@@ -1581,6 +1586,30 @@ TEST_F(
       reconcile_startup_native_token_ages(db_, kRecoveredHeight);
   ASSERT_FALSE(status.has_value());
   EXPECT_EQ(status.error(), HogDbCode::kNotFound);
+}
+
+TEST_F(HogDbTest, StartupNativeTokenAgeReconciliationRejectsAgeRowInFreshDb)
+{
+  Address account = make_address(kAddress);
+  ASSERT_TRUE(db_.write_address_average_native_token_age(
+      make_native_token_age(account, /*to_schedule=*/4,
+                            /*already_scheduled=*/3,
+                            /*received=*/2,
+                            /*to_schedule_age=*/10,
+                            /*already_scheduled_age=*/20,
+                            /*received_age=*/30)));
+  ASSERT_EQ(db_.compute_full_db_hash(), StorageLongHash{});
+
+  HogDbStatus<void> status =
+      reconcile_startup_native_token_ages(db_, /*recovered_height=*/-1);
+  ASSERT_FALSE(status.has_value());
+  EXPECT_EQ(status.error(), HogDbCode::kNotFound);
+}
+
+TEST_F(HogDbTest, StartupNativeTokenAgeReconciliationAcceptsEmptyFreshDb)
+{
+  EXPECT_TRUE(
+      reconcile_startup_native_token_ages(db_, /*recovered_height=*/-1));
 }
 
 TEST_F(HogDbTest, StartupNativeTokenAgeReconciliationFailsWhenBalanceIsNegative)

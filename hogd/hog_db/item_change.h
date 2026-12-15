@@ -565,27 +565,19 @@ namespace hogd {
 
 static_assert(hogd::is_item<hogd::RetrocausalQueueIt>);
 
-// The message ids one transaction has inserted into one contract's outbound
-// queue and not discarded, all of them on every request. An id may repeat.
+// How many times one transaction has inserted into one contract's outbound
+// queue, counting every insert it has not discarded.
 class OutboxIt {
 public:
-  explicit OutboxIt(std::vector<OutboundMessageId> message_ids)
-    : message_ids_(std::move(message_ids))
-  {}
+  explicit OutboxIt(uint64_t message_count) : message_count_(message_count) {}
 
-  // Inserts commute; the later id list replaces the earlier one.
+  // Inserts commute; the later count replaces the earlier one.
   static HogDbStatus<bool> narrow(const OutboxIt & /*earlier*/) { return true; }
 
-  std::vector<OutboundMessageId> const &message_ids() const
-  {
-    return message_ids_;
-  }
-  uint64_t message_count() const { return message_ids_.size(); }
+  uint64_t message_count() const { return message_count_; }
 
 private:
-  std::vector<OutboundMessageId> message_ids_;
-
-  friend class OutboxLock;
+  uint64_t message_count_;
 };
 
 } // namespace hogd

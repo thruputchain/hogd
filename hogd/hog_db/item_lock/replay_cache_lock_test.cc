@@ -43,7 +43,8 @@ make_dummy_context(BlockHeight block_height = 0)
   static HogDbDAO *dummy_dao = nullptr;
   static Address dummy_addr = make_address(0);
   static ItemKey dummy_key = make_replay_cache_item_key(dummy_addr);
-  return LockContext(dummy_dao, block_height, dummy_key, &kTestCostModel);
+  return LockContext(dummy_dao, block_height, dummy_key, &kTestCostModel,
+                     nullptr, BlockExecutionMode::kBlockExecutionModeProposal);
 }
 
 } // namespace
@@ -726,7 +727,8 @@ TEST(ReplayCacheLockHeightCap, RejectsNewHeightWhenMetadataAlreadyAtCap)
   ReplayCacheLock lock;
   ItemKey rckey = make_replay_cache_item_key(addr);
   BlockHeight current_height = 50;
-  LockContext ctx(&dao, current_height, rckey, &kTestCostModel);
+  LockContext ctx(&dao, current_height, rckey, &kTestCostModel, nullptr,
+                  BlockExecutionMode::kBlockExecutionModeProposal);
 
   // Attempt a consume_uniquifier at a NEW height that is strictly greater
   // than every seeded height (so it will miss in bases_ and in the DAO).
@@ -784,7 +786,8 @@ TEST(ReplayCacheLockHeightCap, AdmitsNewHeightWhenMetadataIsAllExpiredAtCap)
   // Current height sits above every seeded height: all are expired.
   BlockHeight current_height =
       kSeedBase + static_cast<BlockHeight>(kReplayCacheHeightsMaxLen) + 1;
-  LockContext ctx(&dao, current_height, rckey, &kTestCostModel);
+  LockContext ctx(&dao, current_height, rckey, &kTestCostModel, nullptr,
+                  BlockExecutionMode::kBlockExecutionModeProposal);
 
   // A fresh, unexpired height (>= current_height). Pre-fix this is rejected
   // because the 4000 expired snapshot heights fill the budget.

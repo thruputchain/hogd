@@ -87,53 +87,23 @@ make_context(Mode mode,
              std::optional<DbConflictCode> *conflict_reason = nullptr,
              NetworkConfigParams const &params = limit_params())
 {
-  LockContext ctx(nullptr, kHeight, outbox_key(), &kCostModel);
+  LockContext ctx(nullptr, kHeight, outbox_key(), &kCostModel, &params,
+                  mode == Mode::kProposing
+                      ? BlockExecutionMode::kBlockExecutionModeProposal
+                      : BlockExecutionMode::kBlockExecutionModeValidation);
   ctx.conflict_reason = conflict_reason;
-  ctx.params = &params;
-  ctx.mode = mode == Mode::kProposing
-                 ? BlockExecutionMode::kBlockExecutionModeProposal
-                 : BlockExecutionMode::kBlockExecutionModeValidation;
   return ctx;
 }
 
-// The message id whose bytes are all [tag].
-OutboundMessageId
-id(uint8_t tag)
-{
-  OutboundMessageId out;
-  out.fill(tag);
-  return out;
-}
-
-std::vector<OutboundMessageId>
-ids(std::initializer_list<uint8_t> tags)
-{
-  std::vector<OutboundMessageId> out;
-  for (uint8_t tag : tags) {
-    out.push_back(id(tag));
-  }
-  return out;
-}
-
-// A transaction inserting the ids tagged [tags].
+// A transaction holding [n] inserts.
 OutboxIt
-inserts(std::initializer_list<uint8_t> tags)
+inserts(uint64_t n)
 {
-  return OutboxIt(ids(tags));
+  return OutboxIt(n);
 }
 
-std::vector<OutboundMessageId>
-n_ids(size_t n)
-{
-  return std::vector<OutboundMessageId>(n, id(0x01));
-}
-
-// A transaction inserting [n] messages, all with the same id.
-OutboxIt
-n_inserts(size_t n)
-{
-  return OutboxIt(n_ids(n));
-}
+constexpr StorageDeltaFlagSet kNoFlags =
+    std::to_underlying(StorageDeltaFlags::None);
 
 } // namespace
 
@@ -150,12 +120,12 @@ TEST(OutboxKeyTest, DistinctFromOtherKeysOfTheSameAddress)
 
 TEST(OutboxItTest, NarrowAlwaysCommutes)
 {
-  auto narrowed = OutboxIt::narrow(inserts({1}));
+  auto narrowed = OutboxIt::narrow(inserts(1));
   ASSERT_TRUE(narrowed.has_value());
   EXPECT_TRUE(*narrowed);
 
-  ItemChange earlier_change(inserts({1}));
-  ItemChange later_change(inserts({1, 2, 2}));
+  ItemChange earlier_change(inserts(1));
+  ItemChange later_change(inserts(3));
   ASSERT_TRUE(later_change.narrow(earlier_change).has_value());
   EXPECT_FALSE(later_change.is_exclusive());
   EXPECT_TRUE(later_change.is_outbox());
@@ -166,8 +136,8 @@ TEST(OutboxLockTest, HoldsAndReleasesWithoutStorageCost)
   OutboxLock lock;
   auto ctx = make_context(Mode::kProposing);
 
-  auto a = inserts({1, 2});
-  auto b = inserts({4});
+  auto a = inserts(2);
+  auto b = inserts(1);
 
   auto r = lock.try_atomic_change_lock(nullptr, &a, ctx);
   ASSERT_TRUE(r.has_value());
@@ -176,7 +146,7 @@ TEST(OutboxLockTest, HoldsAndReleasesWithoutStorageCost)
   EXPECT_EQ(lock.held_message_count(), 3U);
 
   // Grow a, then release it.
-  auto a2 = inserts({1, 2, 7});
+  auto a2 = inserts(3);
   ASSERT_TRUE(lock.try_atomic_change_lock(&a, &a2, ctx).has_value());
   EXPECT_EQ(lock.held_message_count(), 4U);
   ASSERT_TRUE(lock.try_atomic_change_lock(&a2, nullptr, ctx).has_value());
@@ -189,10 +159,10 @@ TEST(OutboxLockTest, ProposerIsRefusedPastTheBlockLimit)
   std::optional<DbConflictCode> reason;
   auto ctx = make_context(Mode::kProposing, &reason);
 
-  auto most = n_inserts(kLimit - 1);
+  auto most = inserts(kLimit - 1);
   ASSERT_TRUE(lock.try_atomic_change_lock(nullptr, &most, ctx).has_value());
 
-  auto two = n_inserts(2);
+  auto two = inserts(2);
   auto refused = lock.try_atomic_change_lock(nullptr, &two, ctx);
   ASSERT_FALSE(refused.has_value());
   EXPECT_EQ(refused.error().code(), HogDbCode::kConflict);
@@ -200,17 +170,17 @@ TEST(OutboxLockTest, ProposerIsRefusedPastTheBlockLimit)
   // A refusal changes nothing.
   EXPECT_EQ(lock.held_message_count(), kLimit - 1);
 
-  auto one = n_inserts(1);
+  auto one = inserts(1);
   EXPECT_TRUE(lock.try_atomic_change_lock(nullptr, &one, ctx).has_value());
   EXPECT_EQ(lock.held_message_count(), kLimit);
 
   // Growing a held change past the limit is refused too.
-  auto one_more = n_inserts(2);
+  auto one_more = inserts(2);
   EXPECT_FALSE(lock.try_atomic_change_lock(&one, &one_more, ctx).has_value());
   EXPECT_EQ(lock.held_message_count(), kLimit);
 
   // Shrinking is always admitted.
-  auto none = n_inserts(0);
+  auto none = inserts(0);
   EXPECT_TRUE(lock.try_atomic_change_lock(&most, &none, ctx).has_value());
   EXPECT_EQ(lock.held_message_count(), 1U);
 }
@@ -220,9 +190,9 @@ TEST(OutboxLockTest, ValidatorRefusesNothingAtLock)
   OutboxLock lock;
   auto ctx = make_context(Mode::kValidating);
 
-  auto over = n_inserts(kLimit + 1);
+  auto over = inserts(kLimit + 1);
   EXPECT_TRUE(lock.try_atomic_change_lock(nullptr, &over, ctx).has_value());
-  auto more = n_inserts(3);
+  auto more = inserts(3);
   EXPECT_TRUE(lock.try_atomic_change_lock(nullptr, &more, ctx).has_value());
   EXPECT_EQ(lock.held_message_count(), kLimit + 4);
 }
@@ -233,10 +203,10 @@ TEST(OutboxLockTest, ZeroLimitAdmitsNoMessageWhenProposing)
   std::optional<DbConflictCode> reason;
   auto ctx = make_context(Mode::kProposing, &reason, zero_limit_params());
 
-  auto one = n_inserts(1);
+  auto one = inserts(1);
   EXPECT_FALSE(lock.try_atomic_change_lock(nullptr, &one, ctx).has_value());
   EXPECT_EQ(reason, DbConflictCode::CapacityExceeded);
-  auto none = n_inserts(0);
+  auto none = inserts(0);
   EXPECT_TRUE(lock.try_atomic_change_lock(nullptr, &none, ctx).has_value());
 }
 
@@ -244,37 +214,26 @@ TEST(OutboxLockTest, ShrinkNeverChecksTheLimit)
 {
   OutboxLock lock;
   auto ctx = make_context(Mode::kProposing);
-  auto a = n_inserts(3);
-  auto b = n_inserts(2);
+  auto a = inserts(3);
+  auto b = inserts(2);
   ASSERT_TRUE(lock.try_atomic_change_lock(nullptr, &a, ctx).has_value());
   ASSERT_TRUE(lock.try_atomic_change_lock(nullptr, &b, ctx).has_value());
 
   // A shrink passes even where the limit is below what the outbox holds.
   auto no_limit = make_context(Mode::kProposing, nullptr, zero_limit_params());
   EXPECT_TRUE(lock.try_atomic_change_lock(&b, nullptr, no_limit).has_value());
-  auto smaller = n_inserts(1);
+  auto smaller = inserts(1);
   EXPECT_TRUE(lock.try_atomic_change_lock(&a, &smaller, no_limit).has_value());
   EXPECT_EQ(lock.held_message_count(), 1U);
 }
 
-TEST(OutboxLockTest, CommittedIdsSortWhateverTheCommitOrder)
+TEST(OutboxLockTest, CommittedCountIsTheSumWhateverTheCommitOrder)
 {
   auto ctx = make_context(Mode::kProposing);
-  auto make_txs = [] {
-    return std::vector<OutboxIt>{
-        inserts({3, 1}),
-        inserts({2}),
-        inserts({9, 3, 1, 1}),
-    };
-  };
-
-  // Sorted by id whatever order the transactions commit in, and each insert
-  // of a repeated id is its own message.
-  const auto expected = ids({1, 1, 1, 2, 3, 3, 9});
   for (auto const &order :
        {std::vector<size_t>{0, 1, 2}, {2, 1, 0}, {1, 2, 0}}) {
     OutboxLock lock;
-    auto txs = make_txs();
+    std::vector<OutboxIt> txs{inserts(2), inserts(1), inserts(4)};
     for (auto &tx : txs) {
       ASSERT_TRUE(lock.try_atomic_change_lock(nullptr, &tx, ctx).has_value());
     }
@@ -283,8 +242,7 @@ TEST(OutboxLockTest, CommittedIdsSortWhateverTheCommitOrder)
       EXPECT_EQ(lock.commit_change(first, 0, txs[i], ctx), 0);
       first = false;
     }
-    EXPECT_EQ(lock.sorted_committed_message_ids(), expected);
-    EXPECT_EQ(lock.committed_message_count(), expected.size());
+    EXPECT_EQ(lock.committed_message_count(), 7U);
   }
 }
 
@@ -293,8 +251,8 @@ TEST(OutboxItemLockTest, ConcurrentInsertersCommitWithoutCost)
   ItemLock lock(0);
   auto ctx = make_context(Mode::kProposing);
 
-  ItemChange a(inserts({0xa}));
-  ItemChange b(inserts({0xb, 0xb}));
+  ItemChange a(inserts(1));
+  ItemChange b(inserts(2));
 
   auto ra = lock.try_atomic_change_lock(nullptr, &a, ctx);
   ASSERT_TRUE(ra.has_value());
@@ -321,12 +279,12 @@ TEST(OutboxItemLockTest, ProposerLimitHoldsAfterFinalize)
   std::optional<DbConflictCode> reason;
   auto ctx = make_context(Mode::kProposing, &reason);
 
-  ItemChange first(n_inserts(kLimit));
+  ItemChange first(inserts(kLimit));
   ASSERT_TRUE(lock.try_atomic_change_lock(nullptr, &first, ctx).has_value());
   ASSERT_TRUE(lock.commit_change(std::move(first), ctx).has_value());
   ASSERT_TRUE(lock.is_finalized());
 
-  ItemChange second(n_inserts(1));
+  ItemChange second(inserts(1));
   EXPECT_FALSE(lock.try_atomic_change_lock(nullptr, &second, ctx).has_value());
   EXPECT_EQ(reason, DbConflictCode::CapacityExceeded);
 }
@@ -390,10 +348,10 @@ TEST_F(OutboxBlockTest, BlockWritesNothingAndChargesNothing)
   auto tx1 = open_tx(*block);
   auto tx2 = open_tx(*block);
 
-  ASSERT_TRUE(tx1->request_outbox(owner(), ids({1})).has_value());
-  // A later request carries every id the transaction inserts.
-  ASSERT_TRUE(tx1->request_outbox(owner(), ids({1, 2})).has_value());
-  ASSERT_TRUE(tx2->request_outbox(owner(), ids({3})).has_value());
+  ASSERT_TRUE(tx1->request_outbox(owner(), 1, kNoFlags).has_value());
+  // A later request carries every insert the transaction has made.
+  ASSERT_TRUE(tx1->request_outbox(owner(), 2, kNoFlags).has_value());
+  ASSERT_TRUE(tx2->request_outbox(owner(), 1, kNoFlags).has_value());
   ASSERT_TRUE(tx1->sync_balance_locks().has_value());
   ASSERT_TRUE(tx2->sync_balance_locks().has_value());
   ASSERT_TRUE(tx2->commit().has_value());
@@ -417,8 +375,8 @@ TEST_F(OutboxBlockTest, ProposerLeavesOutTransactionOverTheLimit)
   auto tx1 = open_tx(*block);
   auto tx2 = open_tx(*block);
 
-  ASSERT_TRUE(tx1->request_outbox(owner(), ids({1, 2})).has_value());
-  auto refused = tx2->request_outbox(owner(), ids({3}));
+  ASSERT_TRUE(tx1->request_outbox(owner(), 2, kNoFlags).has_value());
+  auto refused = tx2->request_outbox(owner(), 1, kNoFlags);
   ASSERT_FALSE(refused.has_value());
   EXPECT_EQ(tx2->conflict_reason_for(refused.error().code()),
             DbConflictCode::CapacityExceeded);
@@ -432,8 +390,8 @@ TEST_F(OutboxBlockTest, ValidatorRejectsBlockOverTheLimitAtClose)
   auto tx2 = open_tx(*block);
 
   // Neither lock is refused: a validator does not reserve.
-  ASSERT_TRUE(tx1->request_outbox(owner(), ids({1, 2})).has_value());
-  ASSERT_TRUE(tx2->request_outbox(owner(), ids({3})).has_value());
+  ASSERT_TRUE(tx1->request_outbox(owner(), 2, kNoFlags).has_value());
+  ASSERT_TRUE(tx2->request_outbox(owner(), 1, kNoFlags).has_value());
   ASSERT_TRUE(tx1->sync_balance_locks().has_value());
   ASSERT_TRUE(tx2->sync_balance_locks().has_value());
   ASSERT_TRUE(tx1->commit().has_value());
@@ -451,8 +409,8 @@ TEST_F(OutboxBlockTest, ValidatorAcceptsBlockAtTheLimit)
   auto tx1 = open_tx(*block);
   auto tx2 = open_tx(*block);
 
-  ASSERT_TRUE(tx1->request_outbox(owner(), ids({1, 2})).has_value());
-  ASSERT_TRUE(tx2->request_outbox(owner(), ids({3})).has_value());
+  ASSERT_TRUE(tx1->request_outbox(owner(), 2, kNoFlags).has_value());
+  ASSERT_TRUE(tx2->request_outbox(owner(), 1, kNoFlags).has_value());
   ASSERT_TRUE(tx1->sync_balance_locks().has_value());
   ASSERT_TRUE(tx2->sync_balance_locks().has_value());
   ASSERT_TRUE(tx2->commit().has_value());
@@ -461,40 +419,34 @@ TEST_F(OutboxBlockTest, ValidatorAcceptsBlockAtTheLimit)
   EXPECT_TRUE(block->get().close(hash_at_start).has_value());
 }
 
-TEST_F(OutboxBlockTest, RepeatedIdsAreSeparateMessages)
+TEST_F(OutboxBlockTest, ZeroCountIsInvalid)
 {
-  const StorageLongHash hash_at_start = dao_->compute_full_db_hash();
-  auto block = open_block(kValidation, /*max_outbox_block_messages=*/3);
-  auto tx1 = open_tx(*block);
-  auto tx2 = open_tx(*block);
-
-  ASSERT_TRUE(tx1->request_outbox(owner(), ids({1, 1})).has_value());
-  ASSERT_TRUE(tx2->request_outbox(owner(), ids({1})).has_value());
-  ASSERT_TRUE(tx1->sync_balance_locks().has_value());
-  ASSERT_TRUE(tx2->sync_balance_locks().has_value());
-  ASSERT_TRUE(tx1->commit().has_value());
-  ASSERT_TRUE(tx2->commit().has_value());
-
-  EXPECT_TRUE(block->get().close(hash_at_start).has_value());
+  auto block = open_block(kValidation);
+  auto tx = open_tx(*block);
+  auto refused = tx->request_outbox(owner(), 0, kNoFlags);
+  ASSERT_FALSE(refused.has_value());
+  EXPECT_EQ(refused.error().code(), HogDbCode::kInvalidExecutorBehavior);
 }
 
-TEST_F(OutboxBlockTest, RepeatedIdsCountTowardTheLimit)
+TEST_F(OutboxBlockTest, ExclusiveLockFlagIsDenied)
 {
-  const StorageLongHash hash_at_start = dao_->compute_full_db_hash();
-  auto block = open_block(kValidation, /*max_outbox_block_messages=*/2);
-  auto tx1 = open_tx(*block);
-  auto tx2 = open_tx(*block);
+  auto block = open_block(kProposal);
+  auto tx = open_tx(*block);
+  auto refused =
+      tx->request_outbox(owner(), 1,
+                         std::to_underlying(StorageDeltaFlags::ExclusiveLock));
+  ASSERT_FALSE(refused.has_value());
+  EXPECT_EQ(refused.error().code(), HogDbCode::kConflict);
+  EXPECT_EQ(tx->conflict_reason_for(HogDbCode::kConflict),
+            DbConflictCode::ExclusiveLockDenied);
+}
 
-  ASSERT_TRUE(tx1->request_outbox(owner(), ids({1, 1})).has_value());
-  ASSERT_TRUE(tx2->request_outbox(owner(), ids({1})).has_value());
-  ASSERT_TRUE(tx1->sync_balance_locks().has_value());
-  ASSERT_TRUE(tx2->sync_balance_locks().has_value());
-  ASSERT_TRUE(tx1->commit().has_value());
-  ASSERT_TRUE(tx2->commit().has_value());
-
-  auto closed = block->get().close(hash_at_start);
-  ASSERT_FALSE(closed.has_value());
-  EXPECT_EQ(closed.error().code(), HogDbCode::kInvalidExecutorBehavior);
+TEST_F(OutboxBlockTest, StorageKeyMapsToTheOutbox)
+{
+  EXPECT_EQ(make_item_key(AddressAndKey{.address = owner().get_raw(),
+                                        .key = StorageKey(
+                                            StorageKeyType::OutboundQueue)}),
+            outbox_key());
 }
 
 TEST_F(OutboxBlockTest, RollbackReturnsCapacity)
@@ -504,13 +456,14 @@ TEST_F(OutboxBlockTest, RollbackReturnsCapacity)
   auto tx1 = open_tx(*block);
   auto tx2 = open_tx(*block);
 
-  ASSERT_TRUE(tx1->request_outbox(owner(), n_ids(kBlockLimit / 2)).has_value());
+  ASSERT_TRUE(
+      tx1->request_outbox(owner(), kBlockLimit / 2, kNoFlags).has_value());
 
   int depth = tx1->create_savepoint();
-  ASSERT_TRUE(tx1->request_outbox(owner(), n_ids(kBlockLimit)).has_value());
+  ASSERT_TRUE(tx1->request_outbox(owner(), kBlockLimit, kNoFlags).has_value());
 
   // tx1 now holds the whole outbox.
-  auto refused = tx2->request_outbox(owner(), ids({2}));
+  auto refused = tx2->request_outbox(owner(), 1, kNoFlags);
   ASSERT_FALSE(refused.has_value());
   EXPECT_EQ(refused.error().code(), HogDbCode::kConflict);
   EXPECT_EQ(tx2->conflict_reason_for(HogDbCode::kConflict),
@@ -518,7 +471,7 @@ TEST_F(OutboxBlockTest, RollbackReturnsCapacity)
 
   // Discard what tx1 did since the savepoint.
   tx1->rollback_to_savepoint(depth - 1);
-  EXPECT_TRUE(tx2->request_outbox(owner(), ids({2})).has_value());
+  EXPECT_TRUE(tx2->request_outbox(owner(), 1, kNoFlags).has_value());
 }
 
 TEST(OutboxItTest, OutboxChangeIsNeverExclusive)
@@ -526,14 +479,14 @@ TEST(OutboxItTest, OutboxChangeIsNeverExclusive)
   GTEST_FLAG_SET(death_test_style, "threadsafe");
   X23_EXPECT_DEATH(
       {
-        ItemChange change(inserts({4, 2}));
+        ItemChange change(inserts(2));
         change.set_permanent_exclusive();
       },
       "CHECK");
   // Narrowing against another change type would make it exclusive.
   X23_EXPECT_DEATH(
       {
-        ItemChange change(inserts({4, 2}));
+        ItemChange change(inserts(2));
         std::ignore = change.narrow(ItemChange(Deletion{}));
       },
       "CHECK");

@@ -1,9 +1,8 @@
 #include "hogd/hog_db/item_lock/outbox_lock.h"
 
-#include <algorithm>
+#include <cstdint>
 #include <limits>
 #include <mutex>
-#include <vector>
 
 #include "db_conflict.hh"
 #include "hogd/base/log.h"
@@ -11,7 +10,6 @@
 #include "hogd/hog_db/item_change.h"
 #include "hogd/hog_db/item_lock/concepts.h"
 #include "hogd/hog_db/status.h"
-#include "outbound_queue.hh"
 #include "rpc_types.hh"
 
 namespace hogd {
@@ -65,14 +63,11 @@ OutboxLock::commit_change(bool /*did_finalize*/, int128_t snapshot_cost,
   CHECK_EQ(snapshot_cost, 0);
 
   std::scoped_lock lock(mtx_);
-
-  committed_ids_.insert(committed_ids_.end(), change.message_ids_.begin(),
-                        change.message_ids_.end());
-  change.message_ids_.clear();
+  committed_count_ += change.message_count();
 
   // Every committed message is still counted in held_count_, which keeps it
   // for the rest of the block.
-  CHECK_LE(committed_ids_.size(), held_count_);
+  CHECK_LE(committed_count_, held_count_);
   return 0;
 }
 
@@ -87,21 +82,9 @@ OutboxLock::stage_committed_changes(const LockContext &ctx,
     return HogDbError(HogDbCode::kInvalidExecutorBehavior);
   }
 
-  // Outboxes are never written to the DB.
-  // TODO(geoff): hash sorted_committed_message_ids() into this outbox's hash.
+  // Outboxes are never written to the DB; the event service records the
+  // messages themselves.
   return {};
-}
-
-std::vector<OutboundMessageId>
-OutboxLock::sorted_committed_message_ids() const
-{
-  std::vector<OutboundMessageId> out;
-  {
-    std::scoped_lock lock(mtx_);
-    out = committed_ids_;
-  }
-  std::ranges::sort(out);
-  return out;
 }
 
 uint64_t
@@ -115,7 +98,7 @@ uint64_t
 OutboxLock::committed_message_count() const
 {
   std::scoped_lock lock(mtx_);
-  return committed_ids_.size();
+  return committed_count_;
 }
 
 } // namespace hogd

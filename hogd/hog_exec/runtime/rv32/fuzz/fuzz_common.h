@@ -79,10 +79,10 @@ inline std::optional<ProgramError>
 canonical_scan_error(std::span<const uint8_t> code)
 {
   const ProgramResult result = Program::validate(code);
-  if (result.ok) {
+  if (result.has_value()) {
     return std::nullopt;
   }
-  return result.error;
+  return result.error();
 }
 
 // First decode error over `code` per the threaded decoder, or nullopt. Note

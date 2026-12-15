@@ -569,7 +569,7 @@ AddressAuthDataItem::get_delta() const
   for (auto const &[key_index, new_key] : internal_auth_data_->pk_changes_) {
     delta.auth_data_change().auth_data_change_signers.push_back(
         AuthDataChangeSigner{.public_key_id = key_index,
-                             .public_key = new_key});
+                             .public_key = *new_key});
   }
   if (internal_auth_data_->required_weight_.has_value()) {
     delta.auth_data_change().new_required_weight =

@@ -69,7 +69,6 @@ constexpr uint64_t kIndirectJumpGas = 3;
 constexpr uint64_t kWideLoadGas = 3;
 
 enum class ProgramError {
-  kNone,
   kCodeSizeNotAligned,
   kCodeTooLarge,
   kMemoryTooLarge,
@@ -260,18 +259,11 @@ struct DecodedInstruction {
   uint64_t gas_cost = kBaseInstructionGas;
 };
 
-struct DecodeResult {
-  bool ok = false;
-  ProgramError error = ProgramError::kNone;
-  DecodedInstruction instruction = {};
-};
+using DecodeResult = std::expected<DecodedInstruction, ProgramError>;
 
 DecodeResult decode_instruction(uint32_t word);
 
-struct ProgramResult {
-  bool ok = false;
-  ProgramError error = ProgramError::kNone;
-};
+using ProgramResult = std::expected<void, ProgramError>;
 
 // Immutable, decoded RV32IM code for the canonical Machine. Guest memory cannot
 // alias code. Production preparation uses ThreadedProgram.

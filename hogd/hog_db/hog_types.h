@@ -334,6 +334,8 @@ make_item_key(const AddressAndKey &addrkey)
     return ItemKey(addrkey.address, addrkey.key.contract_data_key());
   case StorageKeyType::ReplayCache:
     return make_replay_cache_item_key(addrkey.address);
+  case StorageKeyType::OutboundQueue:
+    return make_outbox_item_key(addrkey.address);
   }
   std::unreachable();
 }

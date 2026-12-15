@@ -111,12 +111,18 @@ private:
     return executor_states_ != nullptr;
   }
 
+  using ContextStatus = SystemStatus<PerThreadARC<ExecutorContext> *>;
+
   // Acquires a reference to the context for block_id in the given mode. A null
   // value means there is no usable context (not initialized, not found, or a
   // mode mismatch); an error means a late event-server error surfaced while
   // releasing during a mode-mismatch cleanup and must be propagated.
-  [[nodiscard]] x23::Async<SystemStatus<PerThreadARC<ExecutorContext> *>>
+  [[nodiscard]] x23::MaybeAsync<ContextStatus>
   try_get_context(BlockID block_id, ExecutionMode mode);
+  // Drops a context found in the wrong mode.
+  [[nodiscard]] x23::Async<ContextStatus>
+  release_mismatched_context(BlockID block_id,
+                             PerThreadARC<ExecutorContext> *ctx);
   // Releases the caller's reference. If this was the last reference, runs the
   // deferred gc and returns its result so a late event-server error can be
   // folded into the in-flight transaction's result.
