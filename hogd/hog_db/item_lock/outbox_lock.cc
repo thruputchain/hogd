@@ -9,7 +9,6 @@
 #include "hogd/hog_db/item_change.h"
 #include "hogd/hog_db/item_lock/concepts.h"
 #include "hogd/hog_db/status.h"
-#include "rpc_types.hh"
 
 namespace hogd {
 
@@ -32,13 +31,12 @@ OutboxLock::try_atomic_change_lock(const OutboxIt *before,
   const uint64_t before_count = before ? before->message_count() : 0;
   const uint64_t after_count = after ? after->message_count() : 0;
 
-  // Only a proposer's growth is checked: a shrink gives capacity back and
-  // never fails, and a validator checks the total at close instead.
-  const bool check =
-      after_count > before_count &&
-      ctx.mode == BlockExecutionMode::kBlockExecutionModeProposal;
-  const uint64_t limit =
-      check ? limit_of(ctx) : std::numeric_limits<uint64_t>::max();
+  // Only growth is checked: a shrink gives capacity back and never fails.
+  // A validator pushes each transaction once, with its final count, so it
+  // refuses only a block whose committed counts exceed the limit.
+  const uint64_t limit = after_count > before_count
+                             ? limit_of(ctx)
+                             : std::numeric_limits<uint64_t>::max();
   if (after_count > limit) {
     return ctx.conflict(DbConflictCode::CapacityExceeded);
   }
@@ -76,10 +74,8 @@ OutboxLock::stage_committed_changes(const LockContext &ctx,
 {
   CHECK(ctx.key.is_outbox());
 
-  // A block over the sender's limit is invalid.
-  if (committed_message_count() > limit_of(ctx)) {
-    return HogDbError(HogDbCode::kInvalidExecutorBehavior);
-  }
+  // Every lock that grew the count was checked against the limit.
+  CHECK_LE(committed_message_count(), limit_of(ctx));
 
   // Outboxes are never written to the DB; the event service records the
   // messages themselves.

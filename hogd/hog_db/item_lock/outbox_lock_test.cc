@@ -58,8 +58,6 @@ outbox_key()
   return key;
 }
 
-enum class Mode : uint8_t { kProposing, kValidating };
-
 NetworkConfigParams
 params_with_limit(uint32_t limit)
 {
@@ -83,14 +81,10 @@ zero_limit_params()
 }
 
 LockContext
-make_context(Mode mode,
-             std::optional<DbConflictCode> *conflict_reason = nullptr,
+make_context(std::optional<DbConflictCode> *conflict_reason = nullptr,
              NetworkConfigParams const &params = limit_params())
 {
-  LockContext ctx(nullptr, kHeight, outbox_key(), &kCostModel, &params,
-                  mode == Mode::kProposing
-                      ? BlockExecutionMode::kBlockExecutionModeProposal
-                      : BlockExecutionMode::kBlockExecutionModeValidation);
+  LockContext ctx(nullptr, kHeight, outbox_key(), &kCostModel, &params);
   ctx.conflict_reason = conflict_reason;
   return ctx;
 }
@@ -134,7 +128,7 @@ TEST(OutboxItTest, NarrowAlwaysCommutes)
 TEST(OutboxLockTest, HoldsAndReleasesWithoutStorageCost)
 {
   OutboxLock lock;
-  auto ctx = make_context(Mode::kProposing);
+  auto ctx = make_context();
 
   auto a = inserts(2);
   auto b = inserts(1);
@@ -153,11 +147,11 @@ TEST(OutboxLockTest, HoldsAndReleasesWithoutStorageCost)
   EXPECT_EQ(lock.held_message_count(), 1U);
 }
 
-TEST(OutboxLockTest, ProposerIsRefusedPastTheBlockLimit)
+TEST(OutboxLockTest, RefusedPastTheBlockLimit)
 {
   OutboxLock lock;
   std::optional<DbConflictCode> reason;
-  auto ctx = make_context(Mode::kProposing, &reason);
+  auto ctx = make_context(&reason);
 
   auto most = inserts(kLimit - 1);
   ASSERT_TRUE(lock.try_atomic_change_lock(nullptr, &most, ctx).has_value());
@@ -185,23 +179,11 @@ TEST(OutboxLockTest, ProposerIsRefusedPastTheBlockLimit)
   EXPECT_EQ(lock.held_message_count(), 1U);
 }
 
-TEST(OutboxLockTest, ValidatorRefusesNothingAtLock)
-{
-  OutboxLock lock;
-  auto ctx = make_context(Mode::kValidating);
-
-  auto over = inserts(kLimit + 1);
-  EXPECT_TRUE(lock.try_atomic_change_lock(nullptr, &over, ctx).has_value());
-  auto more = inserts(3);
-  EXPECT_TRUE(lock.try_atomic_change_lock(nullptr, &more, ctx).has_value());
-  EXPECT_EQ(lock.held_message_count(), kLimit + 4);
-}
-
-TEST(OutboxLockTest, ZeroLimitAdmitsNoMessageWhenProposing)
+TEST(OutboxLockTest, ZeroLimitAdmitsNoMessage)
 {
   OutboxLock lock;
   std::optional<DbConflictCode> reason;
-  auto ctx = make_context(Mode::kProposing, &reason, zero_limit_params());
+  auto ctx = make_context(&reason, zero_limit_params());
 
   auto one = inserts(1);
   EXPECT_FALSE(lock.try_atomic_change_lock(nullptr, &one, ctx).has_value());
@@ -213,14 +195,14 @@ TEST(OutboxLockTest, ZeroLimitAdmitsNoMessageWhenProposing)
 TEST(OutboxLockTest, ShrinkNeverChecksTheLimit)
 {
   OutboxLock lock;
-  auto ctx = make_context(Mode::kProposing);
+  auto ctx = make_context();
   auto a = inserts(3);
   auto b = inserts(2);
   ASSERT_TRUE(lock.try_atomic_change_lock(nullptr, &a, ctx).has_value());
   ASSERT_TRUE(lock.try_atomic_change_lock(nullptr, &b, ctx).has_value());
 
   // A shrink passes even where the limit is below what the outbox holds.
-  auto no_limit = make_context(Mode::kProposing, nullptr, zero_limit_params());
+  auto no_limit = make_context(nullptr, zero_limit_params());
   EXPECT_TRUE(lock.try_atomic_change_lock(&b, nullptr, no_limit).has_value());
   auto smaller = inserts(1);
   EXPECT_TRUE(lock.try_atomic_change_lock(&a, &smaller, no_limit).has_value());
@@ -229,7 +211,7 @@ TEST(OutboxLockTest, ShrinkNeverChecksTheLimit)
 
 TEST(OutboxLockTest, CommittedCountIsTheSumWhateverTheCommitOrder)
 {
-  auto ctx = make_context(Mode::kProposing);
+  auto ctx = make_context();
   for (auto const &order :
        {std::vector<size_t>{0, 1, 2}, {2, 1, 0}, {1, 2, 0}}) {
     OutboxLock lock;
@@ -249,7 +231,7 @@ TEST(OutboxLockTest, CommittedCountIsTheSumWhateverTheCommitOrder)
 TEST(OutboxItemLockTest, ConcurrentInsertersCommitWithoutCost)
 {
   ItemLock lock(0);
-  auto ctx = make_context(Mode::kProposing);
+  auto ctx = make_context();
 
   ItemChange a(inserts(1));
   ItemChange b(inserts(2));
@@ -273,11 +255,11 @@ TEST(OutboxItemLockTest, ConcurrentInsertersCommitWithoutCost)
   EXPECT_EQ(outbox->committed_message_count(), 3U);
 }
 
-TEST(OutboxItemLockTest, ProposerLimitHoldsAfterFinalize)
+TEST(OutboxItemLockTest, LimitHoldsAfterFinalize)
 {
   ItemLock lock(0);
   std::optional<DbConflictCode> reason;
-  auto ctx = make_context(Mode::kProposing, &reason);
+  auto ctx = make_context(&reason);
 
   ItemChange first(inserts(kLimit));
   ASSERT_TRUE(lock.try_atomic_change_lock(nullptr, &first, ctx).has_value());
@@ -382,24 +364,19 @@ TEST_F(OutboxBlockTest, ProposerLeavesOutTransactionOverTheLimit)
             DbConflictCode::CapacityExceeded);
 }
 
-TEST_F(OutboxBlockTest, ValidatorRejectsBlockOverTheLimitAtClose)
+// A validator pushes each transaction once, with its final count, so it
+// refuses at lock time exactly what takes the block past the limit.
+TEST_F(OutboxBlockTest, ValidatorRefusesTransactionOverTheLimit)
 {
-  const StorageLongHash hash_at_start = dao_->compute_full_db_hash();
   auto block = open_block(kValidation, /*max_outbox_block_messages=*/2);
   auto tx1 = open_tx(*block);
   auto tx2 = open_tx(*block);
 
-  // Neither lock is refused: a validator does not reserve.
   ASSERT_TRUE(tx1->request_outbox(owner(), 2, kNoFlags).has_value());
-  ASSERT_TRUE(tx2->request_outbox(owner(), 1, kNoFlags).has_value());
-  ASSERT_TRUE(tx1->sync_balance_locks().has_value());
-  ASSERT_TRUE(tx2->sync_balance_locks().has_value());
-  ASSERT_TRUE(tx1->commit().has_value());
-  ASSERT_TRUE(tx2->commit().has_value());
-
-  auto closed = block->get().close(hash_at_start);
-  ASSERT_FALSE(closed.has_value());
-  EXPECT_EQ(closed.error().code(), HogDbCode::kInvalidExecutorBehavior);
+  auto refused = tx2->request_outbox(owner(), 1, kNoFlags);
+  ASSERT_FALSE(refused.has_value());
+  EXPECT_EQ(tx2->conflict_reason_for(refused.error().code()),
+            DbConflictCode::CapacityExceeded);
 }
 
 TEST_F(OutboxBlockTest, ValidatorAcceptsBlockAtTheLimit)

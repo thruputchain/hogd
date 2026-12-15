@@ -12,7 +12,6 @@
 #include "hogd/hog_db/item_lock/concepts.h"
 #include "hogd/hog_db/item_lock/pointer_lock.h"
 #include "hogd/storage_cost/storage_cost_model.h"
-#include "rpc_types.hh"
 #include "storage_cost.hh"
 #include "types.hh"
 #include "x23/x23.h"
@@ -37,8 +36,7 @@ make_dummy_context(const StorageCostModel &cost_model)
   // These are never dereferenced in most lock implementations
   static HogDbDAO *dummy_dao = nullptr;
   static ItemKey dummy_key = make_item_key(make_address(0), 0);
-  return LockContext(dummy_dao, 0, dummy_key, &cost_model, nullptr,
-                     BlockExecutionMode::kBlockExecutionModeProposal);
+  return LockContext(dummy_dao, 0, dummy_key, &cost_model, nullptr);
 }
 
 } // namespace

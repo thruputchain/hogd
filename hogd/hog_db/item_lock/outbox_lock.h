@@ -10,17 +10,17 @@
 
 namespace hogd {
 
-// Counts the messages a block inserts into one contract's outbound queue, up
-// to max_outbound_queue_block_entries. A proposer refuses locks past the
-// limit; a validator checks the total at close. Never written to the DB.
+// Counts the messages a block inserts into one contract's outbound queue, and
+// refuses a lock that would take it past max_outbound_queue_block_entries.
+// Never written to the DB.
 class OutboxLock {
 public:
   using change_type = OutboxIt;
 
   OutboxLock() = default;
 
-  // Moves this transaction's hold from [before] to [after]. When proposing,
-  // refuses growth past the limit with CapacityExceeded. Always returns 0.
+  // Moves this transaction's hold from [before] to [after], refusing growth
+  // past the limit with CapacityExceeded. Always returns 0.
   HogDbStatus<int128_t> try_atomic_change_lock(const OutboxIt *before,
                                                const OutboxIt *after,
                                                const LockContext &ctx);
@@ -29,9 +29,7 @@ public:
   int128_t commit_change(bool did_finalize, int128_t snapshot_cost,
                          OutboxIt &change, const LockContext &ctx);
 
-  // Fails with kInvalidExecutorBehavior if the block committed more messages
-  // than the limit. Otherwise stages nothing: outboxes are never written to
-  // the DB.
+  // Stages nothing: outboxes are never written to the DB.
   HogDbStatus<void> stage_committed_changes(const LockContext &ctx,
                                             ChangeSet &changes) const;
 
@@ -42,7 +40,7 @@ private:
   mutable x23::TestLock mtx_;
 
   // Messages of every transaction that holds this lock, committed or not.
-  // When proposing, never exceeds the block's limit.
+  // Never exceeds the block's limit.
   uint64_t held_count_ = 0;
 
   // Messages from committed transactions.

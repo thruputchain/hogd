@@ -53,7 +53,6 @@
 #include "hogd/ramdb/db.h"
 #include "hogd/storage_cost/storage_cost_model.h"
 #include "retrocausal_queue.hh"
-#include "rpc_types.hh"
 #include "types.hh"
 #include "x23/x23.h"
 
@@ -324,12 +323,7 @@ protected:
 
   int64_t snapshot_price() { return narrow(snapshot().first); }
 
-  LockContext context()
-  {
-    return {&dao_,   kHeight,
-            key_,    &kCostModel,
-            nullptr, BlockExecutionMode::kBlockExecutionModeProposal};
-  }
+  LockContext context() { return {&dao_, kHeight, key_, &kCostModel, nullptr}; }
 
   int64_t reserve(ItemLock &lock, const ItemChange &change)
   {

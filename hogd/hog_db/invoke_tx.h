@@ -176,8 +176,8 @@ public:
   // into the outbound queue of the contract at [addr] and not discarded. Fails
   // with kInvalidExecutorBehavior for a count of 0, and with kConflict
   // (ExclusiveLockDenied) for the ExclusiveLock flag, which outboxes do not
-  // support. When proposing, fails with kConflict past the block's per-sender
-  // limit.
+  // support, and with kConflict (CapacityExceeded) past the block's
+  // per-sender limit.
   HogDbStatus<void> request_outbox(Address const &addr, uint32_t message_count,
                                    StorageDeltaFlagSet flags);
 

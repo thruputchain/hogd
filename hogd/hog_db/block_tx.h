@@ -167,7 +167,7 @@ private:
   // A LockContext for [key] in this block.
   LockContext lock_context(const ItemKey &key) const
   {
-    return {&db_, block_height_, key, &cost_model_, &params_, mode_};
+    return {&db_, block_height_, key, &cost_model_, &params_};
   }
 
   HogDbStatus<void> stage_locks(ChangeSet &changes, WorkerPool &pool);

@@ -12,7 +12,6 @@
 #include "hogd/hog_db/item_lock/concepts.h"
 #include "hogd/hog_db/status.h"
 #include "hogd/storage_cost/storage_cost_model.h"
-#include "rpc_types.hh"
 
 namespace hogd {
 
@@ -27,8 +26,7 @@ make_dummy_context()
   // These are never dereferenced in most lock implementations
   static HogDbDAO *dummy_dao = nullptr;
   static ItemKey dummy_key = make_address_balance_item_key(make_address(0));
-  return LockContext(dummy_dao, 0, dummy_key, &kTestCostModel, nullptr,
-                     BlockExecutionMode::kBlockExecutionModeProposal);
+  return LockContext(dummy_dao, 0, dummy_key, &kTestCostModel, nullptr);
 }
 
 } // namespace
@@ -269,8 +267,7 @@ TEST(BalanceLockTest, OppositeSignDeltaOverflowReturnsConflict)
 
   auto make_ctx = [](std::optional<DbConflictCode> *reason) {
     static HogDbDAO *dummy_dao = nullptr;
-    LockContext ctx(dummy_dao, 0, balance_key, &kTestCostModel, nullptr,
-                    BlockExecutionMode::kBlockExecutionModeProposal);
+    LockContext ctx(dummy_dao, 0, balance_key, &kTestCostModel, nullptr);
     ctx.conflict_reason = reason;
     return ctx;
   };

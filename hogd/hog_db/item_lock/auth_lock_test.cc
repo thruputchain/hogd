@@ -16,7 +16,6 @@
 #include "hogd/hog_db/item_lock/exclusive_lock.h"
 #include "hogd/hog_db/status.h"
 #include "hogd/storage_cost/storage_cost_model.h"
-#include "rpc_types.hh"
 #include "types.hh"
 #include "x23/x23.h"
 
@@ -80,8 +79,7 @@ make_dummy_context()
   // These are never dereferenced in most lock implementations
   static HogDbDAO *dummy_dao = nullptr;
   static ItemKey dummy_key = make_item_key(make_address(0), 0);
-  return LockContext(dummy_dao, 0, dummy_key, &kTestCostModel, nullptr,
-                     BlockExecutionMode::kBlockExecutionModeProposal);
+  return LockContext(dummy_dao, 0, dummy_key, &kTestCostModel, nullptr);
 }
 
 // A context that records the DbConflictCode a refusal reports in [reason].

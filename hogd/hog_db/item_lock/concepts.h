@@ -11,7 +11,6 @@
 #include "hogd/hog_db/hog_types.h"
 #include "hogd/hog_db/status.h"
 #include "hogd/storage_cost/storage_cost_model.h"
-#include "rpc_types.hh"
 #include "types.hh"
 
 namespace hogd {
@@ -25,9 +24,9 @@ class ChangeSet;
 struct LockContext {
   LockContext(HogDbDAO *dao, BlockHeight block_height, const ItemKey &key,
               const StorageCostModel *cost_model,
-              const NetworkConfigParams *params, BlockExecutionMode mode)
+              const NetworkConfigParams *params)
     : dao(dao), block_height(block_height), key(key), cost_model(cost_model),
-      params(params), mode(mode)
+      params(params)
   {}
 
   HogDbDAO *dao;
@@ -36,8 +35,6 @@ struct LockContext {
   const StorageCostModel *cost_model;
   // The network parameters in force for the block, held by its BlockTX.
   const NetworkConfigParams *params;
-  // Whether the block is being proposed, validated or viewed.
-  BlockExecutionMode mode;
 
   // The ItemLock's snapshot_cost_ (cost at block start). Used by per-type
   // locks to compute conservative reservations that account for the
