@@ -190,6 +190,11 @@ TEST(EventEdges, AbortedWriteBatchIsClearedBeforeReuse)
   ASSERT_EQ(cp.awrite(sockets.a, Buf{'b'}), 0);
   ASSERT_EQ(::read(sockets.b.get(), bytes.data(), bytes.size()), 1);
   EXPECT_EQ(bytes[0], 'b');
+  // That write swapped the aborted batch back to the producers, so
+  // bytes left in it would go out with this one.
+  ASSERT_EQ(cp.awrite(sockets.a, Buf{'c'}), 0);
+  ASSERT_EQ(::read(sockets.b.get(), bytes.data(), bytes.size()), 1);
+  EXPECT_EQ(bytes[0], 'c');
 }
 
 TEST(EventEdges, AcceptAndReadWaitsPropagateAbort)
