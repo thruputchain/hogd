@@ -57,6 +57,7 @@
 #include "x23/async.h"
 #include "x23/corosync.h"
 #include "x23/dag.h"
+#include "x23/mvar.h"
 #include "x23/vec.h"
 #include "x23/x23.h"
 
@@ -236,7 +237,7 @@ public:
           SchedulerGetTipOutcome::SchedulerGetTipNoGenesisBlock);
     }
 
-    const std::shared_ptr<const DbTip> tip = published_tip();
+    const std::shared_ptr<const DbTip> tip = get_published_tip();
     CHECK_PTR(tip.get());
     if (tip->value.proposal_header.block_height == -1) {
       co_return SchedulerGetTipResult(
@@ -500,17 +501,13 @@ private:
   // Callers hold [commit_lock_] or run before init, so the copy is stable.
   void publish_tip()
   {
-    auto tip = std::make_shared<const DbTip>(last_committed_block_);
-    {
-      std::lock_guard lock(published_tip_mutex_);
-      published_tip_.swap(tip);
-    }
+    published_tip_.exchange(
+        std::make_shared<const DbTip>(last_committed_block_));
   }
 
-  std::shared_ptr<const DbTip> published_tip() const
+  std::shared_ptr<const DbTip> get_published_tip()
   {
-    std::lock_guard lock(published_tip_mutex_);
-    return published_tip_;
+    return *published_tip_.take();
   }
 
   struct SubmissionAuth {
@@ -904,8 +901,7 @@ private:
   DbTip last_committed_block_{};
   // Snapshot of [last_committed_block_] for [schedcoord_get_tip()], published
   // once each tip is fully applied. Null until [finish_init()].
-  mutable std::mutex published_tip_mutex_;
-  std::shared_ptr<const DbTip> published_tip_;
+  x23::MVar<std::shared_ptr<const DbTip>> published_tip_;
   x23::CoroFutex<int64_t> auth_data_height_{-1};
   // Set by [disconnect_auth_callback] to release [auth_data_changed] callbacks
   // waiting on [auth_data_height_] for an earlier height.
