@@ -64,11 +64,7 @@ public:
         });
   }
 
-  ~Scheduler()
-  {
-    stop_native_token_age_writer();
-    wait_for_pending_detached_coroutines();
-  }
+  ~Scheduler() { shut_down(); }
 
   // Which submission path a batch for [add_txs()] came from, which decides
   // what happens to a submission whose body is already cached under a
@@ -83,12 +79,11 @@ public:
     kSubmitVetted,
   };
 
-  x23::Async<void> shut_down()
+  void shut_down()
   {
     // The writer sends RPCs to hog_db, so stop it before hog_db goes away.
     stop_native_token_age_writer();
     wait_for_pending_detached_coroutines();
-    co_return;
   }
 
   // Adds txs to the scheduler and returns one admission outcome per tx, in

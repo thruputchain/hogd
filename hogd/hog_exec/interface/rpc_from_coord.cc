@@ -197,11 +197,10 @@ ExecutorMempoolRpc::allocate_tx_ids(uint32_t count)
   return TransactionID{base + (uint64_t{self_executor_id_} << 48)};
 }
 
-x23::Async<void>
+void
 ExecutorMempoolRpc::executorsched_shutdown()
 {
   shut_down();
-  co_return;
 }
 
 x23::MaybeAsync<SystemStatus<void>>

@@ -2416,14 +2416,14 @@ MempoolCoordinatorRpc::schedulercoord_validate_block(BlockID parent_id,
   });
   // The open validation gate keeps commits, and so [last_committed_block_],
   // still from here on.
-  while (!(co_await increment_num_validations_in_progress())) {
+  while (!increment_num_validations_in_progress()) {
     co_await wait_for_validation_gate_open();
   }
   const BlockHeight committed_height =
       last_committed_block_.value.proposal_header.block_height;
   if (proposal.header.block_height <= committed_height) {
     // This block's height is committed: it is too late to validate it.
-    co_await decrement_num_validations_in_progress();
+    decrement_num_validations_in_progress();
     validation_outcome =
         SchedulerValidationOutcome::SchedulerValidationTooLateToValidate;
     debug("schedulercoord_validate ret");
@@ -2432,7 +2432,7 @@ MempoolCoordinatorRpc::schedulercoord_validate_block(BlockID parent_id,
   }
   if (proposal.header.block_height <= 1) {
     // Heights 0 and 1 are established outside ordinary validation.
-    co_await decrement_num_validations_in_progress();
+    decrement_num_validations_in_progress();
     validation_outcome = SchedulerValidationOutcome::SchedulerValidationInvalid;
     debug("schedulercoord_validate ret");
     co_return SchedulerValidationResult(
@@ -2441,7 +2441,7 @@ MempoolCoordinatorRpc::schedulercoord_validate_block(BlockID parent_id,
   if (proposal.header.block_height > committed_height + 1) {
     // The parent is above the committed tip, so answer at once instead of
     // waiting: a waiting call would pin a coordinator connection.
-    co_await decrement_num_validations_in_progress();
+    decrement_num_validations_in_progress();
     validation_outcome =
         SchedulerValidationOutcome::SchedulerValidationUnknownParentBlock;
     debug("schedulercoord_validate ret");
@@ -2456,7 +2456,7 @@ MempoolCoordinatorRpc::schedulercoord_validate_block(BlockID parent_id,
     // forever for the count to reach zero, and every subsequent
     // [schedulercoord_commit_block()] wedges. (The bench harness maps a
     // timeout to success, so a wedged validator is silently masked in CI.)
-    co_await decrement_num_validations_in_progress();
+    decrement_num_validations_in_progress();
     validation_outcome =
         SchedulerValidationOutcome::SchedulerValidationUnknownParentBlock;
     debug("schedulercoord_validate ret");
@@ -2464,7 +2464,7 @@ MempoolCoordinatorRpc::schedulercoord_validate_block(BlockID parent_id,
         SchedulerValidationOutcome::SchedulerValidationUnknownParentBlock);
   }
   if (proposal.header.network_hash != network_hash_) {
-    co_await decrement_num_validations_in_progress();
+    decrement_num_validations_in_progress();
     validation_outcome = SchedulerValidationOutcome::SchedulerValidationInvalid;
     debug("schedulercoord_validate ret");
     co_return SchedulerValidationResult(
@@ -2475,7 +2475,7 @@ MempoolCoordinatorRpc::schedulercoord_validate_block(BlockID parent_id,
   // The next block must have a [block_timepoint] that is >= the last committed
   // block's timepoint.
   if (proposal.header.block_timepoint < committed_timepoint) {
-    co_await decrement_num_validations_in_progress();
+    decrement_num_validations_in_progress();
     validation_outcome = SchedulerValidationOutcome::SchedulerValidationInvalid;
     error("Rejecting block at height {}: timepoint {} predates the committed "
           "tip's {}",
@@ -2922,7 +2922,7 @@ MempoolCoordinatorRpc::schedulercoord_validate_block(BlockID parent_id,
       });
 
   co_await validation_dag.run();
-  co_await decrement_num_validations_in_progress();
+  decrement_num_validations_in_progress();
   validation_outcome = dag_outcome;
   if (!validation_dag.ok() && validation_dag.failure().exception) {
     std::rethrow_exception(validation_dag.failure().exception);

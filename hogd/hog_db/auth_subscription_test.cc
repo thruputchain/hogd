@@ -792,7 +792,7 @@ TEST_F(AuthSubscriptionTest, AuthRpcRejectsFutureAuthRowBeforeTipUpdate)
   // not-yet-published row.
   HogDbAuthRpc auth_rpc(ctx);
   DBAuthResult result =
-      auth_rpc.authdb_get_auth_data(kAcceptedHeight, raced_addr_->get_raw())();
+      auth_rpc.authdb_get_auth_data(kAcceptedHeight, raced_addr_->get_raw());
   EXPECT_EQ(result.error(), DBAuthError::kDBAuthStaleBlockHeight);
 }
 
@@ -806,7 +806,7 @@ TEST_F(AuthSubscriptionTest, AuthRpcBatchRejectsFutureAuthRowBeforeTipUpdate)
   ContractAddressBatch addresses;
   addresses.push_back(raced_addr_->get_raw());
   DBAuthResultBatch result =
-      auth_rpc.authdb_get_auth_data_batch(kAcceptedHeight, addresses)();
+      auth_rpc.authdb_get_auth_data_batch(kAcceptedHeight, addresses);
   ASSERT_EQ(result.size(), 1U);
   EXPECT_EQ(result[0].error(), DBAuthError::kDBAuthStaleBlockHeight);
 }
@@ -826,7 +826,7 @@ TEST_F(AuthSubscriptionTest, SchedRpcRejectsFutureAuthRowBeforeTipUpdate)
   // block_id 0 is still the committed tip, so the id guard passes, but the auth
   // row was written by height 1.
   DbAddressAuthDataBatchResult result =
-      sched_rpc.dbsched_get_address_auth_data(0, addresses)();
+      sched_rpc.dbsched_get_address_auth_data(0, addresses);
   EXPECT_EQ(result.result(), DbSchedResult::DbSchedResultError);
 }
 

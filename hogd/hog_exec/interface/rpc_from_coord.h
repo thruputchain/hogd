@@ -61,7 +61,7 @@ public:
   ExecutorMempoolRpc(ExecutorMempoolRpc &&) = delete;
   ExecutorMempoolRpc &operator=(ExecutorMempoolRpc &&) = delete;
 
-  static x23::Async<void> executorsched_null() { co_return; }
+  static void executorsched_null() {}
 
   x23::Async<ExecProposeResult>
   executorsched_propose_transaction(BlockID block_id,
@@ -90,7 +90,7 @@ public:
 
   // It is an error to shut down the executor while there are transactions
   // that are still running.
-  x23::Async<void> executorsched_shutdown();
+  void executorsched_shutdown();
 
   void shut_down()
   {

@@ -174,7 +174,7 @@ run_multiexec_bench(const std::vector<std::string> &server_addrs,
   };
 
   LoadgenRpc loadgen;
-  auto loadgen_result = loadgen.generate_experiment(config)();
+  auto loadgen_result = loadgen.generate_experiment(config);
   if (loadgen_result.error() != LoadgenRPCError::kLoadgenRPCErrorOK) {
     panic("Failed to generate loadgen experiment");
   }

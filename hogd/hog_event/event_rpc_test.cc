@@ -2005,7 +2005,7 @@ TEST_F(EventRpcTest, CommitDoesNotInterpretProposalSegmentationCommitment)
   EXPECT_EQ(mempool_rpc.eventsched_commit_block(44, mismatched)(),
             RPCError::kRPCNone);
   EXPECT_TRUE(ctx.indexer_outbox_store().load_committed(12)().has_value());
-  EXPECT_FALSE(ctx.indexer_outbox_store().load_candidate(44)().has_value());
+  EXPECT_FALSE(ctx.indexer_outbox_store().load_candidate(44).has_value());
 }
 
 TEST_F(EventRpcTest, IdenticalCommittedPrepublicationIsIdempotentAcrossBlockIds)
