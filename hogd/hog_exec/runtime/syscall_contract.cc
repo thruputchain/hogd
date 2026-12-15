@@ -66,20 +66,21 @@ syscall_DeployContract_inner(SystemCallHandler &syscall_handler,
                                WrappedGasAmount{0}};
 }
 
-namespace {
-
-SyscallInnerResult
-contract_hash_result(SystemCallHandler &syscall_handler,
-                     SHA256Hash &output_contract_hash,
-                     SystemStatus<SyscallStatus<SHA256Hash>> const &status)
+MaybeAsyncSyscallInnerResult
+syscall_GetContractHash_inner(SystemCallHandler &syscall_handler,
+                              const ContractAddress *optional_input_address,
+                              SHA256Hash &output_contract_hash)
 {
+  auto status =
+      co_await syscall_handler.get_contract_hash(optional_input_address);
   if (!status) {
-    return SyscallInnerResult{status.error().to_host_fn_error(),
-                              WrappedGasAmount{0}};
+    co_return SyscallInnerResult{status.error().to_host_fn_error(),
+                                 WrappedGasAmount{0}};
   }
-  auto const &hash_status = *status;
+  auto &hash_status = *status;
   if (!hash_status) {
-    return SyscallInnerResult{hash_status.error().code(), WrappedGasAmount{0}};
+    co_return SyscallInnerResult{hash_status.error().code(),
+                                 WrappedGasAmount{0}};
   }
   output_contract_hash = *hash_status;
 
@@ -89,24 +90,8 @@ contract_hash_result(SystemCallHandler &syscall_handler,
     trace_data->outputs.emplace(
         SyscallGetContractHashOutputs{.contract_hash = output_contract_hash});
   }
-  return SyscallInnerResult{SyscallErrorCode::kSyscallErrorCodeNone,
-                            WrappedGasAmount{0}};
-}
-
-} // namespace
-
-// Outputs live in the wrapper's args tuple, which outlives the awaitable.
-MaybeAsyncSyscallInnerResult
-syscall_GetContractHash_inner(SystemCallHandler &syscall_handler,
-                              const ContractAddress *optional_input_address,
-                              SHA256Hash &output_contract_hash)
-{
-  return syscall_handler.get_contract_hash(optional_input_address)
-      .transform([&syscall_handler, &output_contract_hash](
-                     SystemStatus<SyscallStatus<SHA256Hash>> status) {
-        return contract_hash_result(syscall_handler, output_contract_hash,
-                                    status);
-      });
+  co_return SyscallInnerResult{SyscallErrorCode::kSyscallErrorCodeNone,
+                               WrappedGasAmount{0}};
 }
 
 } // namespace hogd

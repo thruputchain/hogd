@@ -22,17 +22,16 @@
 
 namespace hogd {
 
-namespace {
-
-SyscallInnerResult
-bytestring_get_result(
-    SystemCallHandler &syscall_handler, std::span<std::byte> output_bytestring,
-    RuntimeMemoryLength &output_written_len,
-    SystemStatus<StorageRead<std::span<const uint8_t>>> const &status)
+MaybeAsyncSyscallInnerResult
+syscall_BytestringGet_inner(SystemCallHandler &syscall_handler,
+                            const StorageKeyContractData &input_key,
+                            std::span<std::byte> output_bytestring,
+                            RuntimeMemoryLength &output_written_len)
 {
+  auto status = co_await syscall_handler.get_bytestring(input_key);
   if (!status.has_value()) {
-    return SyscallInnerResult{status.error().to_host_fn_error(),
-                              WrappedGasAmount{0}};
+    co_return SyscallInnerResult{status.error().to_host_fn_error(),
+                                 WrappedGasAmount{0}};
   }
   // Both syscall-visible exits pay the access: the frame walk and item lookup
   // happen before the read can tell whether the key exists or holds the right
@@ -41,8 +40,9 @@ bytestring_get_result(
   // charge and a caller could otherwise probe cold storage for the base cost.
   auto const &[result, load_gas] = *status;
   if (!result.has_value()) {
-    return SyscallInnerResult{result.error().code(),
-                              WrappedGasAmount{kStorageAccessCost + load_gas}};
+    co_return SyscallInnerResult{result.error().code(),
+                                 WrappedGasAmount{kStorageAccessCost +
+                                                  load_gas}};
   }
 
   auto const bs = *result;
@@ -65,23 +65,25 @@ bytestring_get_result(
         .bytestring = Bytestring(bs.begin(), bs.end())});
   }
 
-  return SyscallInnerResult{SyscallErrorCode::kSyscallErrorCodeNone, gas};
-}
+  co_return SyscallInnerResult{SyscallErrorCode::kSyscallErrorCodeNone, gas};
+};
 
-SyscallInnerResult
-bytestring_get_len_result(
-    SystemCallHandler &syscall_handler, RuntimeMemoryLength &output_length,
-    SystemStatus<StorageRead<std::span<const uint8_t>>> const &status)
+MaybeAsyncSyscallInnerResult
+syscall_BytestringGetLen_inner(SystemCallHandler &syscall_handler,
+                               const StorageKeyContractData &input_key,
+                               RuntimeMemoryLength &output_length)
 {
+  auto status = co_await syscall_handler.get_bytestring(input_key);
   if (!status) {
-    return SyscallInnerResult{status.error().to_host_fn_error(),
-                              WrappedGasAmount{0}};
+    co_return SyscallInnerResult{status.error().to_host_fn_error(),
+                                 WrappedGasAmount{0}};
   }
-  // Both syscall-visible exits pay the access; see bytestring_get_result.
+  // Both syscall-visible exits pay the access; see syscall_BytestringGet_inner.
   auto const &[result, load_gas] = *status;
   if (!result) {
-    return SyscallInnerResult{result.error().code(),
-                              WrappedGasAmount{kStorageAccessCost + load_gas}};
+    co_return SyscallInnerResult{result.error().code(),
+                                 WrappedGasAmount{kStorageAccessCost +
+                                                  load_gas}};
   }
 
   output_length = result->size();
@@ -96,39 +98,9 @@ bytestring_get_len_result(
   // A length read copies nothing and is flat in the item's size -- measured
   // flat to within 0.6 ns across three decades -- so it pays the storage
   // access and no block term.
-  return SyscallInnerResult{SyscallErrorCode::kSyscallErrorCodeNone,
-                            WrappedGasAmount{kStorageAccessCost + load_gas}};
-}
-
-} // namespace
-
-// Outputs live in the wrapper's args tuple, which outlives the awaitable.
-MaybeAsyncSyscallInnerResult
-syscall_BytestringGet_inner(SystemCallHandler &syscall_handler,
-                            const StorageKeyContractData &input_key,
-                            std::span<std::byte> output_bytestring,
-                            RuntimeMemoryLength &output_written_len)
-{
-  return syscall_handler.get_bytestring(input_key).transform(
-      [&syscall_handler, output_bytestring, &output_written_len](
-          SystemStatus<StorageRead<std::span<const uint8_t>>> status) {
-        return bytestring_get_result(syscall_handler, output_bytestring,
-                                     output_written_len, status);
-      });
-}
-
-MaybeAsyncSyscallInnerResult
-syscall_BytestringGetLen_inner(SystemCallHandler &syscall_handler,
-                               const StorageKeyContractData &input_key,
-                               RuntimeMemoryLength &output_length)
-{
-  return syscall_handler.get_bytestring(input_key).transform(
-      [&syscall_handler, &output_length](
-          SystemStatus<StorageRead<std::span<const uint8_t>>> status) {
-        return bytestring_get_len_result(syscall_handler, output_length,
-                                         status);
-      });
-}
+  co_return SyscallInnerResult{SyscallErrorCode::kSyscallErrorCodeNone,
+                               WrappedGasAmount{kStorageAccessCost + load_gas}};
+};
 
 SyscallInnerResult
 syscall_BytestringSet_inner(SystemCallHandler &syscall_handler,

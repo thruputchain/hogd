@@ -392,9 +392,8 @@ public:
   deploy_contract(SHA256Hash const &nonce, SHA256Hash const &contract_hash);
 
   // GetContractHash: the hash of the code an invoke() of addr (the active
-  // frame's address if null) would run, else StorageKeyNotExist. Answers
-  // without a coroutine frame unless the deployment cache misses.
-  [[nodiscard]] x23::MaybeAsync<SystemStatus<SyscallStatus<SHA256Hash>>>
+  // frame's address if null) would run, else StorageKeyNotExist.
+  [[nodiscard]] x23::Async<SystemStatus<SyscallStatus<SHA256Hash>>>
   get_contract_hash(ContractAddress const *addr);
 
   bool is_read_only() const
@@ -610,22 +609,6 @@ private:
   // block's snapshot cache is not rolled back and serves it, so that is not a
   // second database read and must not be charged as one.
   [[nodiscard]] GasAmount note_item_load(FrameItemKey const &key);
-
-  // get_contract_hash() after a deployment-cache miss, and the shared tail of
-  // both its paths.
-  // Sigh: noexcept, or a failed frame alloc would destroy a live Async.
-  x23::Async<SystemStatus<SyscallStatus<SHA256Hash>>>
-  finish_contract_hash_lookup(
-      ContractAddress lookup_addr,
-      x23::MaybeAsync<SystemStatus<const DeployedContractHash *>>
-          lookup) noexcept;
-  SystemStatus<SyscallStatus<SHA256Hash>> contract_hash_from_lookup(
-      ContractAddress const &lookup_addr,
-      SystemStatus<const DeployedContractHash *> const &deployed_expect);
-  // Reports the in-flight exception from a deployment-cache lookup and returns
-  // the Unrecoverable it becomes (#3363). Call only from inside a catch
-  // handler.
-  static SystemError unrecoverable_lookup_exception() noexcept;
 
   // The load gas of getting a queue for [key] whose frame holds [item_view]:
   // an in-frame queue fetches nothing, an unmodified key fetches its committed

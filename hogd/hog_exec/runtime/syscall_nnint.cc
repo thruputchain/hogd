@@ -17,20 +17,20 @@
 
 namespace hogd {
 
-namespace {
-
-SyscallInnerResult
-nonnegative_int_get_result(
-    SystemCallHandler &syscall_handler, bool input_force_load_from_snapshot,
-    int128_t &output_current_set, bool &output_current_set_opt,
-    int128_t &output_current_add,
-    SystemStatus<
-        StorageRead<std::pair<std::optional<int128_t>, int128_t>>> const
-        &status)
+MaybeAsyncSyscallInnerResult
+syscall_NonnegativeIntGet_inner(SystemCallHandler &syscall_handler,
+                                const StorageKeyContractData &input_key,
+                                bool input_force_load_from_snapshot,
+                                int128_t &output_current_set,
+                                bool &output_current_set_opt,
+                                int128_t &output_current_add)
 {
+  auto status =
+      co_await syscall_handler.get_nnint(input_key,
+                                         input_force_load_from_snapshot);
   if (!status) {
-    return SyscallInnerResult{status.error().to_host_fn_error(),
-                              WrappedGasAmount{0}};
+    co_return SyscallInnerResult{status.error().to_host_fn_error(),
+                                 WrappedGasAmount{0}};
   }
   // Both syscall-visible exits pay the access: the frame walk and item lookup
   // happen before the read can tell whether the key exists or holds the right
@@ -39,8 +39,9 @@ nonnegative_int_get_result(
   // charge and a caller could otherwise probe cold storage for the base cost.
   auto const &[result, load_gas] = *status;
   if (!result.has_value()) {
-    return SyscallInnerResult{result.error().code(),
-                              WrappedGasAmount{kStorageAccessCost + load_gas}};
+    co_return SyscallInnerResult{result.error().code(),
+                                 WrappedGasAmount{kStorageAccessCost +
+                                                  load_gas}};
   }
   if (result->first.has_value()) {
     output_current_set = *(result->first);
@@ -63,34 +64,8 @@ nonnegative_int_get_result(
     }
     trace_data->outputs->current_add = to_xdr(output_current_add);
   }
-  return SyscallInnerResult{SyscallErrorCode::kSyscallErrorCodeNone,
-                            WrappedGasAmount{kStorageAccessCost + load_gas}};
-}
-
-} // namespace
-
-// Outputs live in the wrapper's args tuple, which outlives the awaitable.
-MaybeAsyncSyscallInnerResult
-syscall_NonnegativeIntGet_inner(SystemCallHandler &syscall_handler,
-                                const StorageKeyContractData &input_key,
-                                bool input_force_load_from_snapshot,
-                                int128_t &output_current_set,
-                                bool &output_current_set_opt,
-                                int128_t &output_current_add)
-{
-  return syscall_handler.get_nnint(input_key, input_force_load_from_snapshot)
-      .transform(
-          [&syscall_handler, input_force_load_from_snapshot,
-           &output_current_set, &output_current_set_opt, &output_current_add](
-              SystemStatus<
-                  StorageRead<std::pair<std::optional<int128_t>, int128_t>>>
-                  status) {
-            return nonnegative_int_get_result(syscall_handler,
-                                              input_force_load_from_snapshot,
-                                              output_current_set,
-                                              output_current_set_opt,
-                                              output_current_add, status);
-          });
+  co_return SyscallInnerResult{SyscallErrorCode::kSyscallErrorCodeNone,
+                               WrappedGasAmount{kStorageAccessCost + load_gas}};
 }
 
 SyscallInnerResult

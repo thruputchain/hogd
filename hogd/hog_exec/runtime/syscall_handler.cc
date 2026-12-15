@@ -6,7 +6,6 @@
 #include <cstddef>
 #include <cstring>
 #include <exception>
-#include <expected>
 #include <limits>
 #include <map>
 #include <memory>
@@ -1502,76 +1501,38 @@ SystemCallHandler::resolve_runtime(ContractAddress const &addr)
       DeployedContract{*local_hash}, this);
 }
 
-x23::MaybeAsync<SystemStatus<SyscallStatus<SHA256Hash>>>
+x23::Async<SystemStatus<SyscallStatus<SHA256Hash>>>
 SystemCallHandler::get_contract_hash(ContractAddress const *addr)
 {
-  using Deployed = SystemStatus<const DeployedContractHash *>;
-
   assert(!invocation_frame_stack_.empty());
   const ContractAddress lookup_addr = addr ? *addr : get_current_address();
   note_deployment_load(lookup_addr);
 
   // resolve_runtime()'s lookups. Inserting into the block-scoped deployment
-  // cache can throw; treat that as Unrecoverable (#3363). A throw can come
-  // from the lookup itself or, on a cache miss, from the load it awaits.
-  auto lookup = [&]() -> x23::MaybeAsync<Deployed> {
-    try {
-      return snapshot_cache_.try_get_deployed_contract_hash(lookup_addr);
-    } catch (...) {
-      return Deployed{std::unexpected(unrecoverable_lookup_exception())};
-    }
-  }();
-  if (lookup.has_value()) {
-    return contract_hash_from_lookup(lookup_addr, lookup.value());
-  }
-  return finish_contract_hash_lookup(lookup_addr, std::move(lookup));
-}
-
-x23::Async<SystemStatus<SyscallStatus<SHA256Hash>>>
-SystemCallHandler::finish_contract_hash_lookup(
-    ContractAddress lookup_addr,
-    x23::MaybeAsync<SystemStatus<const DeployedContractHash *>> lookup) noexcept
-{
-  SystemStatus<const DeployedContractHash *> deployed_expect;
+  // cache can throw; treat that as Unrecoverable (#3363).
+  SystemStatus<const DeployedContractHash *> deployed_expect =
+      SystemError{SystemErrorCode::Unrecoverable};
   try {
-    deployed_expect = co_await lookup;
-  } catch (...) {
-    deployed_expect = std::unexpected(unrecoverable_lookup_exception());
-  }
-  co_return contract_hash_from_lookup(lookup_addr, deployed_expect);
-}
-
-SystemError
-SystemCallHandler::unrecoverable_lookup_exception() noexcept
-{
-  try {
-    throw;
+    deployed_expect =
+        co_await snapshot_cache_.try_get_deployed_contract_hash(lookup_addr);
   } catch (std::exception const &e) {
     report_dropped_log(e.what());
   } catch (...) {
     report_dropped_log("unknown exception");
   }
-  return SystemError{SystemErrorCode::Unrecoverable};
-}
-
-SystemStatus<SyscallStatus<SHA256Hash>>
-SystemCallHandler::contract_hash_from_lookup(
-    ContractAddress const &lookup_addr,
-    SystemStatus<const DeployedContractHash *> const &deployed_expect)
-{
   if (!deployed_expect) {
-    return deployed_expect.error();
+    co_return deployed_expect.error();
   }
   if (const DeployedContractHash *deployed = *deployed_expect) {
-    return deployed->hash;
+    co_return deployed->hash;
   }
   if (auto local = invocation_frame_stack_.lookup_locally_deployed_contract(
           lookup_addr)) {
-    return local->hash;
+    co_return local->hash;
   }
 
   // No Metadata key, so an invoke() of the address would fail too.
-  return SyscallError{SyscallErrorCode::kSyscallErrorCodeStorageKeyNotExist};
+  co_return SyscallError{SyscallErrorCode::kSyscallErrorCodeStorageKeyNotExist};
 }
 
 Calldata const &
