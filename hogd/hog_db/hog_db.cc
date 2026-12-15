@@ -80,6 +80,7 @@ hog_db_init(std::string_view path, size_t ram_bytes,
             uint16_t exec_port, uint16_t mempool_port, uint16_t auth_port,
             uint16_t gateway_port, uint16_t metrics_port)
 {
+  Health::instance().set_role("db")();
   HttpServer metrics_server;
   add_health_metrics_routes(metrics_server);
   const uint16_t actual_metrics_port =

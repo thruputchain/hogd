@@ -411,7 +411,9 @@ public:
 
   // === Bytestring syscalls ===
   // The returned span is only valid until another storage item is accessed.
-  [[nodiscard]] x23::Async<SystemStatus<StorageRead<std::span<const uint8_t>>>>
+  // Answers without a coroutine frame unless the snapshot cache misses.
+  [[nodiscard]] x23::MaybeAsync<
+      SystemStatus<StorageRead<std::span<const uint8_t>>>>
   get_bytestring(StorageKeyContractData const &storage_key);
   [[nodiscard]] SyscallStatus<void>
   set_bytestring(StorageKeyContractData const &storage_key,
@@ -421,8 +423,9 @@ public:
   // get_nnint returns the base value and the add value.
   // Returns the base value from the snapshot if load_from_snapshot is true.
   // Otherwise, returns a tx-local written set value, if one exists,
-  // or nullopt if not.
-  x23::Async<
+  // or nullopt if not. Answers without a coroutine frame unless the snapshot
+  // cache misses.
+  x23::MaybeAsync<
       SystemStatus<StorageRead<std::pair<std::optional<int128_t>, int128_t>>>>
   get_nnint(StorageKeyContractData const &storage_key, bool load_from_snapshot);
 
@@ -496,7 +499,7 @@ public:
   //
   // returns nullptr if the contract does not exist. The load must have been
   // recorded with note_code_load() first.
-  [[nodiscard]] x23::Async<SystemStatus<const Contract *>>
+  [[nodiscard]] x23::MaybeAsync<SystemStatus<const Contract *>>
   resolve_contract(SHA256Hash const &hash) const;
 
   // Record that this transaction is loading the code whose hash is [hash], as
@@ -508,8 +511,8 @@ public:
   // already-committed contract. Never builds a second one. The result is
   // borrowed -- both owners are node-stable and outlive this transaction's
   // runtimes. Returns nullptr (wrapped) if `hash` names no contract.
-  [[nodiscard]] x23::Async<SystemStatus<const PreparedContract *>>
-  resolve_prepared_contract(SHA256Hash hash);
+  [[nodiscard]] x23::MaybeAsync<SystemStatus<const PreparedContract *>>
+  resolve_prepared_contract(SHA256Hash const &hash);
 
   // The parameters this transaction's chain puts in force.
   NetworkConfigParams const &config_params() const;
