@@ -28,8 +28,10 @@ OutboxLock::try_atomic_change_lock(const OutboxIt *before,
                                    const OutboxIt *after,
                                    const LockContext &ctx)
 {
-  const uint64_t before_count = before ? before->message_count() : 0;
-  const uint64_t after_count = after ? after->message_count() : 0;
+  // Reserve each change's high-water mark, so that rolling back to an earlier
+  // count never needs capacity the lock no longer holds.
+  const uint64_t before_count = before ? before->max_message_count() : 0;
+  const uint64_t after_count = after ? after->max_message_count() : 0;
 
   // Only growth is checked: a shrink gives capacity back and never fails.
   // A validator pushes each transaction once, with its final count, so it
@@ -60,10 +62,15 @@ OutboxLock::commit_change(bool /*did_finalize*/, int128_t snapshot_cost,
   CHECK_EQ(snapshot_cost, 0);
 
   std::scoped_lock lock(mtx_);
+  CHECK_LE(change.message_count(), change.max_message_count());
   committed_count_ += change.message_count();
 
-  // Every committed message is still counted in held_count_, which keeps it
-  // for the rest of the block.
+  // Release the part of the high-water mark the transaction did not commit.
+  // Every committed message stays counted in held_count_ for the rest of the
+  // block.
+  const uint64_t excess = change.max_message_count() - change.message_count();
+  CHECK_LE(excess, held_count_);
+  held_count_ -= excess;
   CHECK_LE(committed_count_, held_count_);
   return 0;
 }

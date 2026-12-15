@@ -17,6 +17,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cassert>
 #include <concepts>
@@ -568,15 +569,26 @@ static_assert(hogd::is_item<hogd::RetrocausalQueueIt>);
 // queue, counting every insert it has not discarded.
 class OutboxIt {
 public:
-  explicit OutboxIt(uint64_t message_count) : message_count_(message_count) {}
+  explicit OutboxIt(uint64_t message_count)
+    : message_count_(message_count), max_message_count_(message_count)
+  {}
 
-  // Inserts commute; the later count replaces the earlier one.
-  static HogDbStatus<bool> narrow(const OutboxIt & /*earlier*/) { return true; }
+  // Inserts commute. Tracks the high-water mark of the count across the
+  // transaction's subtransactions, which OutboxLock reserves so that a
+  // rollback (a failed try_invoke) can always restore an earlier count.
+  HogDbStatus<bool> narrow(const OutboxIt &earlier)
+  {
+    max_message_count_ =
+        std::max(max_message_count_, earlier.max_message_count_);
+    return true;
+  }
 
   uint64_t message_count() const { return message_count_; }
+  uint64_t max_message_count() const { return max_message_count_; }
 
 private:
   uint64_t message_count_;
+  uint64_t max_message_count_;
 };
 
 } // namespace hogd
