@@ -34,12 +34,18 @@ import X23.Rpc
 main :: IO ()
 main = do
   cxx <- findCxxHogDb
+  -- HOGD_REQUIRE_CXX=1 (set in CI) makes a missing binary a failure rather
+  -- than a skip.
+  required <- (/= Nothing) <$> lookupEnv "HOGD_REQUIRE_CXX"
+  let missing
+        | required = testCase "C++ interoperability" (assertFailure "no C++ hog-db binary")
+        | otherwise = testCase "C++ interoperability (skipped: no hog-db binary)" (pure ())
   defaultMain $
     testGroup
       "hogd-protocol"
       [ closureTests
       , wireTests
-      , maybe (testCase "C++ interoperability (skipped: no hog-db binary)" (pure ())) interopTests cxx
+      , maybe missing interopTests cxx
       ]
 
 closureTests :: TestTree

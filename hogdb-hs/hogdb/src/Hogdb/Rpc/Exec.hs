@@ -4,6 +4,7 @@ module Hogdb.Rpc.Exec
   ( executorService
   , toRpcError
   , diagnosticLevelFor
+  , tryPushNewSubtransactionAs
   ) where
 
 import Control.Monad
@@ -127,6 +128,13 @@ abortTransaction ctx block txid =
 tryPushNewSubtransaction :: RpcContext -> BlockID -> TransactionID -> StorageDeltaBatch -> Bool -> IO TryPushSubtransactionResult
 tryPushNewSubtransaction ctx block txid batch root = do
   debugOn <- debugChecks
+  tryPushNewSubtransactionAs debugOn ctx block txid batch root
+
+-- | The push as a debug build (true) or a release build (false) answers it:
+-- the two differ in how much they say about a failed push.  The server asks
+-- 'debugChecks'; tests ask for each.
+tryPushNewSubtransactionAs :: Bool -> RpcContext -> BlockID -> TransactionID -> StorageDeltaBatch -> Bool -> IO TryPushSubtransactionResult
+tryPushNewSubtransactionAs debugOn ctx block txid batch root = do
   when debugOn $
     trace ("Trying to push new subtransaction for block " ++ show block ++ " and transaction " ++ show txid)
   getInvokeTx ctx block txid >>= \case

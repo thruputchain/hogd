@@ -6,6 +6,7 @@ module Node
   , withNode
   , startNode
   , stopNode
+  , connectExec
   , withTempDir
   , FakePeers (..)
   , withFakePeers
@@ -37,6 +38,7 @@ data Node = Node
   , nodeGateway :: Stream
   , nodeAuthPort :: Word16
   , nodeMetricsPort :: Word16
+  , nodeExecPort :: Word16
   }
 
 -- | The binary of an implementation: @$HOGD_CXX_HOG_DB@ or the default CMake
@@ -95,7 +97,12 @@ startNode impl bin dir coordinator extraArgs = do
   found <- readIORef ports
   let port name = maybe (throwIO (userError ("no port " ++ name))) pure (lookup name found)
       open name = port name >>= \p -> connect "127.0.0.1" p maxRecordPayloadSize []
-  Node impl ph <$> open "exec" <*> open "mempool" <*> open "auth" <*> open "gateway" <*> port "auth" <*> port "metrics"
+  Node impl ph <$> open "exec" <*> open "mempool" <*> open "auth" <*> open "gateway" <*> port "auth" <*> port "metrics" <*> port "exec"
+
+-- | One more connection to the executor program, as another executor worker
+-- would hold.
+connectExec :: Node -> IO Stream
+connectExec n = connect "127.0.0.1" (nodeExecPort n) maxRecordPayloadSize []
 
 stopNode :: Node -> IO ()
 stopNode n = do

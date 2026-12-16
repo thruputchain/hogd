@@ -20,6 +20,7 @@ import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as M
 import Data.Vector qualified as V
 import Data.Word
+import GHC.Clock (getMonotonicTime)
 import Hogd.Protocol
 import Hogd.Protocol.Version (kHogdProtocol)
 import Hogdb.Genesis
@@ -39,10 +40,21 @@ main = do
   hs <- findBinary Haskell
   -- HOGDB_DIFF_SEEDS=n runs n random scenarios instead of the default few.
   seeds <- maybe 8 read <$> lookupEnv "HOGDB_DIFF_SEEDS"
-  defaultMain $ case (cxx, hs) of
-    (Just c, Just h) -> tests c h [1 .. seeds]
-    (Nothing, _) -> testCase "differential tests (skipped: no C++ hog-db binary)" (pure ())
-    (_, Nothing) -> testCase "differential tests (skipped: no Haskell hog-db binary)" (pure ())
+  -- HOGD_REQUIRE_CXX=1 (set in CI) makes a missing binary a failure rather
+  -- than a skip.
+  required <- (/= Nothing) <$> lookupEnv "HOGD_REQUIRE_CXX"
+  let missing what
+        | required = testCase "differential tests" (assertFailure ("no " ++ what ++ " hog-db binary"))
+        | otherwise = testCase ("differential tests (skipped: no " ++ what ++ " hog-db binary)") (pure ())
+  -- HOGDB_BENCH="workers transactions" times that load on each server
+  -- instead of running the tests.
+  bench <- lookupEnv "HOGDB_BENCH"
+  case (bench, cxx, hs) of
+    (Just spec, Just c, Just h) | [workers, count] <- map read (words spec) -> benchmark c h workers count
+    _ -> defaultMain $ case (cxx, hs) of
+      (Just c, Just h) -> tests c h [1 .. seeds]
+      (Nothing, _) -> missing "C++"
+      (_, Nothing) -> missing "Haskell"
 
 tests :: FilePath -> FilePath -> [Word64] -> TestTree
 tests cxx hs seeds =
@@ -52,6 +64,7 @@ tests cxx hs seeds =
         : [testCase ("random traffic, seed " ++ show seed) (differential cxx hs (randomTraffic seed)) | seed <- seeds]
         ++ [ testCase "each opens the other's database" (crossOpen cxx hs)
            , testCase "recovering to an earlier height" (recoverToEarlierHeight cxx hs)
+           , testCase "concurrent executors" (differential cxx hs concurrentExecutors)
            ]
     )
 
@@ -802,3 +815,92 @@ recoverToEarlierHeight cxx hs = do
   case logs of
     [cxxLog, hsLog] -> assertSameLog cxxLog hsLog
     _ -> assertFailure "two logs expected"
+
+-- Several executor connections push and commit transactions at once.  Every
+-- change is one that commutes with the others (additions to shared counters
+-- and balances, queue inserts, writes to keys of their own), so each must be
+-- accepted whatever the interleaving, and the block must end in the same
+-- state, with the same hash, on both servers.
+concurrentExecutors :: Scenario
+concurrentExecutors logRef peers node = do
+  loadGenesis logRef node
+  subscribeAuth logRef peers node
+  fundingBlock logRef peers node
+  forM_ [(100, 200, 2), (200, 300, 3)] $ \(parent, block, height) -> do
+    openBlock logRef node parent block BlockExecutionMode'kBlockExecutionModeProposal
+    let workers = 8 :: Int
+        perWorker = 120 :: Int
+    results <- inParallel [worker block w perWorker | w <- [0 .. workers - 1]]
+    observe logRef "accepted" (length (filter Prelude.id (concat results)), workers * perWorker)
+    finishBlock logRef peers node block height
+    readItems logRef node block allKeys
+    forM_ [0 .. 3] $ \a ->
+      forM_ [1 .. 3] $ \n ->
+        void (exec logRef node "queue block" databaseToExecutorInterfaceV1'get_next_retrocausal_queue_block (block, dataKey a 3, n))
+  where
+    worker = commutingWorker node
+
+-- One executor connection's share of commuting transactions in a block; the
+-- result says, per transaction, whether every step was accepted.
+commutingWorker :: Node -> BlockID -> Int -> Int -> IO [Bool]
+commutingWorker node block w count =
+  bracket (connectExec node) closeStream $ \stream ->
+    forM [0 .. count - 1] $ \i -> do
+      let tx = fromIntegral (w * 100000 + i + 1) :: TransactionID
+          own = AddressAndKey {address = address (w `mod` 4), key = StorageKey'ContractData (BS.pack (replicate 28 0x0c ++ [fromIntegral w, fromIntegral (i `div` 256), fromIntegral i, fromIntegral (block `div` 100)]))}
+          first =
+            [ delta (dataKey (i `mod` 4) 1) (addInt (fromIntegral w + 1))
+            , delta (balanceKey (w `mod` 4)) (addInt (-7))
+            , delta (balanceKey ((w + 1) `mod` 4)) (addInt 7)
+            ]
+          second =
+            [ delta (dataKey ((w + i) `mod` 4) 3) (queueInsert [BC.pack (show (block, w, i))])
+            , delta own (setBytes (BC.pack (show tx)))
+            ]
+      r1 <- call stream databaseToExecutorInterfaceV1'try_push_new_subtransaction (block, tx, V.fromList first, False)
+      r2 <- call stream databaseToExecutorInterfaceV1'try_push_new_subtransaction (block, tx, V.fromList second, False)
+      -- A third of the transactions drop their second savepoint again.
+      r3 <-
+        if i `mod` 3 == 0
+          then call stream databaseToExecutorInterfaceV1'pop_subtransactions (block, tx, 1)
+          else pure RPCError'kRPCNone
+      r4 <- call stream databaseToExecutorInterfaceV1'try_push_new_subtransaction (block, tx, V.empty, True)
+      r5 <- call stream databaseToExecutorInterfaceV1'commit_transaction (block, tx, V.empty)
+      let pushed r = r == TryPushSubtransactionResult'default RPCError'kRPCNone
+      pure (pushed r1 && pushed r2 && r3 == RPCError'kRPCNone && pushed r4 && r5 == RPCError'kRPCNone)
+
+-- Run actions on threads of their own and collect their results in order.
+inParallel :: [IO a] -> IO [a]
+inParallel actions = do
+  slots <- forM actions $ \act -> do
+    slot <- newEmptyMVar
+    _ <- forkIO (try act >>= putMVar slot)
+    pure slot
+  forM slots $ \slot -> takeMVar slot >>= either (\(e :: SomeException) -> throwIO e) pure
+
+-- Not a test: the time each server takes for the same block of commuting
+-- transactions, from @workers@ connections at once.
+benchmark :: FilePath -> FilePath -> Int -> Int -> IO ()
+benchmark cxx hs workers count =
+  forM_ [(Cxx, cxx), (Haskell, hs)] $ \(impl, bin) ->
+    withTempDir "hogdb-bench" $ \dir -> withFakePeers $ \peers ->
+      withNode impl bin dir (Just (coordinatorAddress peers)) [] $ \node -> do
+        logRef <- newIORef []
+        loadGenesis logRef node
+        subscribeAuth logRef peers node
+        fundingBlock logRef peers node
+        openBlock logRef node 100 200 BlockExecutionMode'kBlockExecutionModeProposal
+        t0 <- getMonotonicTime
+        results <- inParallel [commutingWorker node 200 w count | w <- [0 .. workers - 1]]
+        t1 <- getMonotonicTime
+        finishBlock logRef peers node 200 2
+        t2 <- getMonotonicTime
+        let accepted = length (filter Prelude.id (concat results))
+            total = workers * count
+            perSecond = fromIntegral total / (t1 - t0) :: Double
+        putStrLn $
+          show impl ++ ": " ++ show accepted ++ "/" ++ show total ++ " transactions accepted in "
+            ++ showSeconds (t1 - t0) ++ " (" ++ show (round perSecond :: Int) ++ "/s, 5 RPCs each); close and commit "
+            ++ showSeconds (t2 - t1)
+  where
+    showSeconds t = show (fromIntegral (round (t * 1000) :: Int) / 1000 :: Double) ++ " s"
