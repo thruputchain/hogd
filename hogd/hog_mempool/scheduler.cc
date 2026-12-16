@@ -1252,28 +1252,6 @@ Scheduler::process_transfers(const BlockTransfers &transfers)
   }
 }
 
-void
-Scheduler::erase_ready_account(const ContractAddress &account)
-{
-  // This is very slow: it is O(NlogN) to remove [account], so if we want to
-  // remove N accounts, it is O(N^2 * logN) total. We need to do a linear search
-  // because we do not know what the native-token age is in the [AccountKey].
-  //
-  // Once performance data shows that this method is a bottleneck, we should
-  // update it to be faster. I would imagine we could create a helper map that
-  // maps each account to the native-token age in the [AccountKey] for that
-  // account. We could then look up the native-token age in that map in O(1)
-  // time, and then remove the account from [ready_accounts_] in O(logN) time,
-  // for a total of O(1 + logN) = O(logN) time. For N accounts, this is O(NlogN)
-  // time.
-  for (auto it = ready_accounts_.begin(); it != ready_accounts_.end(); it++) {
-    if (it->account == account) {
-      ready_accounts_.erase(it);
-      return;
-    }
-  }
-}
-
 bool
 Scheduler::account_excluded_from_block(const ContractAddress &account) const
 {
@@ -1288,7 +1266,7 @@ Scheduler::refresh_accounts_excluded_from_block()
   // [pending_nomination.block_id] is zeroed out.
   for (const ContractAddress &account :
        pending_nomination_.accounts_excluded_from_block) {
-    erase_ready_account(account);
+    ready_accounts_.erase(account);
     if (account_is_ready(account, /*remove_expired_txs=*/false)) {
       ready_accounts_.insert(get_account_key(account));
     }
@@ -1300,11 +1278,10 @@ Scheduler::refresh_ready_accounts(
     const std::unordered_set<ContractAddress, SipHash24Hasher> &accounts)
 {
   for (const ContractAddress &account : accounts) {
-    // We call [erase_ready_account()] even if the account ends up getting
-    // inserted back into [ready_accounts_] again below. We do this because the
-    // [AccountKey] may be updated with a new age, so the updated age is used on
-    // the [insert()].
-    erase_ready_account(account);
+    // We erase the account even if it ends up getting inserted back into
+    // [ready_accounts_] below, because it should not stay ready if it is
+    // excluded from the block or no longer has a tx to run.
+    ready_accounts_.erase(account);
     if (account_excluded_from_block(account)) {
       continue;
     }
@@ -1673,7 +1650,7 @@ Scheduler::remove_from_scheduler(x23::span<const TransactionHash> tx_hashes)
       // them), then the line below will not remove [account] from
       // [ready_accounts_] because the contract is already not in
       // [ready_accounts_].
-      ready_accounts_.erase(get_account_key(account));
+      ready_accounts_.erase(account);
     }
   }
   size_.fetch_sub(total_removed_from_runqueue, std::memory_order_relaxed);

@@ -337,6 +337,7 @@ public:
 private:
   friend class Scheduler_BatchCommittedOutcomesCrossChunks_Test;
   friend class Scheduler_SignedVariantsShareHashSetLifetime_Test;
+  friend class Scheduler_ReadyAccountsKeepsOneEntryPerAccount_Test;
 
   // Reuse the keyed hash calculated for shard selection during map probes
   // and eviction. The cached value is internal; transaction identity remains
@@ -467,6 +468,65 @@ private:
     }
   };
 
+  // The ready accounts in scheduling order, with at most one entry per account.
+  // [ages_] indexes the entries by account so that erasing an account does not
+  // need a linear search.
+  class ReadyAccounts {
+  public:
+    using const_iterator = std::set<AccountKey>::const_iterator;
+
+    // Replaces the entry for [key.account], if any, with [key]. Returns false
+    // iff [key] was already present.
+    bool insert(const AccountKey &key)
+    {
+      auto [it, inserted] =
+          ages_.try_emplace(key.account, key.average_native_token_age);
+      if (!inserted) {
+        if (it->second == key.average_native_token_age) {
+          return false;
+        }
+        keys_.erase(AccountKey{.average_native_token_age = it->second,
+                               .account = key.account});
+        it->second = key.average_native_token_age;
+      }
+      keys_.insert(key);
+      return true;
+    }
+
+    void erase(const ContractAddress &account)
+    {
+      auto it = ages_.find(account);
+      if (it != ages_.end()) {
+        keys_.erase(AccountKey{.average_native_token_age = it->second,
+                               .account = account});
+        ages_.erase(it);
+      }
+    }
+
+    void erase(const_iterator first, const_iterator last)
+    {
+      for (auto it = first; it != last; ++it) {
+        ages_.erase(it->account);
+      }
+      keys_.erase(first, last);
+    }
+
+    void clear()
+    {
+      keys_.clear();
+      ages_.clear();
+    }
+
+    const_iterator begin() const { return keys_.begin(); }
+    const_iterator end() const { return keys_.end(); }
+    bool empty() const { return keys_.empty(); }
+    size_t size() const { return keys_.size(); }
+
+  private:
+    std::set<AccountKey> keys_;
+    std::unordered_map<ContractAddress, BlockHeight, SipHash24Hasher> ages_;
+  };
+
   AccountKey get_account_key(const ContractAddress &account);
 
   bool account_is_ready(const ContractAddress &account,
@@ -519,7 +579,6 @@ private:
       const std::unordered_set<ContractAddress, SipHash24Hasher> &accounts);
   void refresh_accounts_excluded_from_block();
   bool account_excluded_from_block(const ContractAddress &account) const;
-  void erase_ready_account(const ContractAddress &account);
   x23::Async<void> prune_transaction_outcomes();
   // These helpers require [shard.lock].
   static void prune_transaction_outcomes_locked(TransactionOutcomeShard &shard,
@@ -531,7 +590,7 @@ private:
       TransactionOutcomeShard &shard,
       std::list<TransactionOutcomeEntry>::iterator entry);
 
-  std::set<AccountKey> ready_accounts_;
+  ReadyAccounts ready_accounts_;
   PendingNominationState pending_nomination_;
 
   // Tx cache, keyed by each tx's exact signed encoding. It holds one live
