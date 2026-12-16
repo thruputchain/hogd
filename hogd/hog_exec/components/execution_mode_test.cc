@@ -269,7 +269,7 @@ TEST(ExecutionModeTest, ValidationAcceptsAbsentBitAtUnheldIndex)
 TEST(ExecutionModeTest, ViewingModeDefaultsTryInvokeBitToTrue)
 {
   ViewingModeCtor empty_ctor{.proposal_data_segment_ = {}};
-  ViewingModeData viewing(empty_ctor);
+  ViewingModeData viewing(std::move(empty_ctor));
 
   // WAI: missing bits default to true (success) — views are optimistic.
   auto bit = viewing.view_try_invoke_bit();
@@ -283,7 +283,7 @@ TEST(ExecutionModeTest, ViewingModeConsumesTryInvokeBitWhenSupplied)
   ndet.nondeterministic_bit_count = 2;
 
   ViewingModeCtor ctor{.proposal_data_segment_ = std::move(ndet)};
-  ViewingModeData viewing(ctor);
+  ViewingModeData viewing(std::move(ctor));
 
   auto first = viewing.view_try_invoke_bit();
   EXPECT_FALSE(first.get());

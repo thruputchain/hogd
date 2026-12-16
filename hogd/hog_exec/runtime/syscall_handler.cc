@@ -93,7 +93,8 @@ make_execution_mode_data(ExecutionModeCtor execution_mode_ctor)
   }
   if (std::holds_alternative<ViewingModeCtor>(execution_mode_ctor)) {
     return ExecutionModeData{std::in_place_type<ViewingModeData>,
-                             std::get<ViewingModeCtor>(execution_mode_ctor)};
+                             std::get<ViewingModeCtor>(
+                                 std::move(execution_mode_ctor))};
   }
   return ExecutionModeData{std::in_place_type<ValidationModeData>,
                            std::get<ValidationModeCtor>(
