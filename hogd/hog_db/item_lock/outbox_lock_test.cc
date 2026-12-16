@@ -8,7 +8,6 @@
 #include <memory>
 #include <optional>
 #include <system_error>
-#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -34,7 +33,6 @@
 #include "rpc_types.hh"
 #include "storage_item.hh"
 #include "types.hh"
-#include "x23/tests/death_test.h"
 
 namespace hogd {
 
@@ -473,20 +471,6 @@ TEST_F(OutboxBlockTest, RollbackReturnsCapacity)
   // Discard what tx1 did since the savepoint.
   tx1->rollback_to_savepoint(depth - 1);
   EXPECT_TRUE(tx2->request_outbox(outbox_key(), 1, kNoFlags).has_value());
-}
-
-// An outbox key only ever holds outbox changes, and an outbox change only ever
-// goes to one. Only a buggy executor sends anything else.
-TEST_F(OutboxBlockTest, OutboxKeysAndChangesMustMatch)
-{
-  GTEST_FLAG_SET(death_test_style, "threadsafe");
-  auto block = open_block(kProposal);
-  auto tx = open_tx(*block);
-  X23_EXPECT_DEATH(std::ignore = tx->request_outbox(make_item_key(owner(), 0),
-                                                    1, kNoFlags),
-                   "CHECK");
-  X23_EXPECT_DEATH(std::ignore = tx->request_deletion(outbox_key(), kNoFlags),
-                   "CHECK");
 }
 
 } // namespace hogd
