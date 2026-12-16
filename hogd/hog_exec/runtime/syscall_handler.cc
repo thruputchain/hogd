@@ -1279,7 +1279,9 @@ SystemCallHandler::report_db_conflict_diagnostic() const
   if (conflict.level() == DbDiagnosticLevel::kDbDiagnosticNone) {
     return;
   }
-  trace("two-phase commit conflict diagnostics: {}", x23::show(conflict));
+  if constexpr (should_log(LogLevel::kTrace)) {
+    trace("two-phase commit conflict diagnostics: {}", x23::show(conflict));
+  }
 
   // Exactly one diagnostic goes on the wire (memory-bounded end to end); under
   // kDbDiagnosticAll (debug builds) take the first. hog_db only ever sets a
