@@ -367,8 +367,6 @@ public:
 
   // Replaces the pending write. The view's storage flags are left as they
   // are: only set_flags() changes them.
-  // Takes the item by value, so a caller that hands over a temporary or moves
-  // pays a move instead of a copy.
   template<typename ItemType>
   [[nodiscard]] SyscallStatus<void> set(ItemType item)
   {
