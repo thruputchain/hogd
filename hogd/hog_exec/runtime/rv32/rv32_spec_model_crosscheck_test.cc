@@ -5,6 +5,7 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <random>
 #include <span>
 #include <string>
@@ -413,8 +414,10 @@ compare_to_machine(const CrosscheckCase &test_case)
   expected.regs[0] = 0;
   expected.memory = test_case.initial_memory;
   expected.gas_remaining = test_case.gas_limit;
-  const StepResult expected_result =
+  const std::optional<StepResult> expected_result =
       spec::run_spec(expected, test_case.instructions);
+  ASSERT_TRUE(expected_result.has_value())
+      << test_case.name << ": spec model did not stop";
 
   Machine machine(program,
                   static_cast<uint32_t>(test_case.initial_memory.size()),
@@ -428,7 +431,7 @@ compare_to_machine(const CrosscheckCase &test_case)
   RecordingHost host;
   const StepResult actual_result = run_machine(machine, host);
 
-  EXPECT_EQ(actual_result, expected_result) << test_case.name;
+  EXPECT_EQ(actual_result, expected_result.value()) << test_case.name;
 
   // Compare the full observable state through the shared differential-testing
   // representation (arch_trace.h) -- the same ArchState an external oracle
@@ -484,7 +487,10 @@ compare_to_threaded_machine(const CrosscheckCase &test_case)
   spec::SpecState expected;
   expected.memory = test_case.initial_memory;
   expected.gas_remaining = gas_limit;
-  const StepResult expected_result = spec::run_spec(expected, instructions);
+  const std::optional<StepResult> expected_result =
+      spec::run_spec(expected, instructions);
+  ASSERT_TRUE(expected_result.has_value())
+      << test_case.name << ": spec model did not stop";
 
   const std::vector<uint32_t> words = words_for(instructions);
   const std::vector<uint8_t> bytes = test_program::code_from_words(words);
@@ -496,7 +502,7 @@ compare_to_threaded_machine(const CrosscheckCase &test_case)
   RecordingHost host;
   const StepResult actual_result = machine.run(host);
 
-  EXPECT_EQ(actual_result, expected_result) << test_case.name;
+  EXPECT_EQ(actual_result, expected_result.value()) << test_case.name;
 
   // The consensus contract on a trap is {trap class, gas, halt state}; pc,
   // registers, and memory are frame-local state a trap discards, and the

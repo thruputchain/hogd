@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -488,7 +489,9 @@ step_spec(SpecState &state, std::span<const SpecInstruction> instructions)
   }
 }
 
-inline StepResult
+// Nullopt when the program has not stopped within the step budget, which no
+// trap class describes.
+inline std::optional<StepResult>
 run_spec(SpecState &state, std::span<const SpecInstruction> instructions)
 {
   for (size_t steps = 0; steps < 4096; ++steps) {
@@ -497,8 +500,7 @@ run_spec(SpecState &state, std::span<const SpecInstruction> instructions)
       return result;
     }
   }
-  set_trap(state, Trap::kBadPc);
-  return StepResult::kTrap;
+  return std::nullopt;
 }
 
 // Project a SpecState onto the shared differential-testing representation, so a
