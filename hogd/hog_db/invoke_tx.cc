@@ -388,7 +388,6 @@ InvokeTX::request_change(const ItemKey &key, ItemChange &&change)
   last_conflict_reason_.reset();
 
   assert(!key.is_address_balance());
-
   auto it = changes_.try_emplace(key).first;
   std::vector<ItemVersion> &v = it->second;
 
