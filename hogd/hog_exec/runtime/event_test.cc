@@ -16,7 +16,6 @@
 #include "hogd/crypto/crypto.h"
 #include "hogd/hog_exec/common/status.h"
 #include "hogd/hog_exec/components/contract_trait.h"
-#include "hogd/hog_exec/runtime/event_log.h"
 #include "hogd/hog_exec/runtime/event_server_proxy.h"
 #include "hogd/hog_exec/runtime/gas_cost_table.h"
 #include "hogd/hog_exec/runtime/native_contract_test_framework.h"
@@ -1636,16 +1635,8 @@ TEST(EventServerProxyMapping, BadBlockIdIsAbandonAndDoubleEmitIsUnrecoverable)
 
   const BlockID unknown_block = 987654;
 
-  // What a default TxEventLog sends: a log of no events.
-  const EventLog no_events;
-  const TxEventLogView empty_log{.tx_hash = {},
-                                 .exec_result = {},
-                                 .root_output = {},
-                                 .gas_consumed = 0,
-                                 .events = no_events};
-
   auto emit_status =
-      proxy.emit_event(unknown_block, 0, empty_log, ProposedTransaction{})();
+      proxy.emit_event(unknown_block, 0, TxEventLog{}, ProposedTransaction{})();
   ASSERT_FALSE(emit_status.has_value());
   EXPECT_EQ(emit_status.error().code(), SystemErrorCode::Abandon);
 
@@ -1654,9 +1645,9 @@ TEST(EventServerProxyMapping, BadBlockIdIsAbandonAndDoubleEmitIsUnrecoverable)
   // Unrecoverable.
   PerTransactionEventServerProxy per_tx(proxy, fw.get_block_number(),
                                         /*tx_id=*/12345);
-  auto first = per_tx.emit_events(empty_log, ProposedTransaction{})();
+  auto first = per_tx.emit_events(TxEventLog{}, ProposedTransaction{})();
   ASSERT_TRUE(first.has_value());
-  auto second = per_tx.emit_events(empty_log, ProposedTransaction{})();
+  auto second = per_tx.emit_events(TxEventLog{}, ProposedTransaction{})();
   ASSERT_FALSE(second.has_value());
   EXPECT_EQ(second.error().code(), SystemErrorCode::Unrecoverable);
 }

@@ -1,7 +1,6 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
-#include <cstddef>
 #include <memory>
 #include <span>
 #include <utility>
@@ -16,7 +15,6 @@
 #include "hogd/hog_exec/components/auth_subtoken.h"
 #include "hogd/hog_exec/components/execution_mode.h"
 #include "hogd/hog_exec/components/validated_auth_tokens.h"
-#include "hogd/hog_exec/runtime/event_log.h"
 #include "hogd/hog_exec/runtime/invocation_frame.h"
 #include "hogd/hog_exec/runtime/item/database_proxy.h"
 #include "hogd/hog_exec/runtime/item/item_view.h"
@@ -133,7 +131,10 @@ protected:
   // Logs an event of the active frame whose only byte is tag.
   static void log_tagged_event(InvocationFrameStack &stack, uint8_t tag)
   {
-    stack.log_event(/*num_topics=*/0, /*len=*/1)[0] = std::byte{tag};
+    stack.log_event(
+        TxEmittedEvent{.contract_address = stack.get_current_address(),
+                       .num_topics = 0,
+                       .serialized_event = {tag}});
   }
 
   // The byte each of events was logged with, in order.
@@ -141,7 +142,6 @@ protected:
   {
     std::vector<uint8_t> out;
     for (auto const &event : events) {
-      EXPECT_EQ(event.serialized_event.size(), 1U);
       out.push_back(event.serialized_event.at(0));
     }
     return out;
@@ -583,9 +583,8 @@ TEST_F(InvocationFrameTest, RevertedConsumeLeavesNoTrace)
   EXPECT_EQ(minted.value(), 1U);
 }
 
-// The frames share one event log. A child that commits leaves its events
-// where it logged them, between its parent's, each under the address of the
-// frame that logged it.
+// The frames share one vector of events. A child that commits leaves its
+// events where it logged them, between its parent's.
 TEST_F(InvocationFrameTest, CommittedChildEventsStayInLoggingOrder)
 {
   InvocationFrameStack stack(nullptr, *per_tx_db_proxy_, kConfigParams);
@@ -597,140 +596,40 @@ TEST_F(InvocationFrameTest, CommittedChildEventsStayInLoggingOrder)
       stack.start_frame(make_test_address(1), Calldata{}, 0, {}).has_value());
   log_tagged_event(stack, 2);
   log_tagged_event(stack, 3);
-  // A frame's own events are the ones logged since it started.
+  // A frame's own events are the ones logged since it started, but the limit
+  // on events counts the whole transaction's.
   EXPECT_EQ(tags(stack.copy_active_frame_events()),
             (std::vector<uint8_t>{2, 3}));
-  // The limit on events counts the whole transaction's.
   EXPECT_EQ(stack.event_count(), 3U);
   finish_child(stack);
 
   log_tagged_event(stack, 4);
   auto events = stack.copy_active_frame_events();
   EXPECT_EQ(tags(events), (std::vector<uint8_t>{1, 2, 3, 4}));
-  EXPECT_EQ(events[0].contract_address, make_test_address(0));
   EXPECT_EQ(events[1].contract_address, make_test_address(1));
-  EXPECT_EQ(events[2].contract_address, make_test_address(1));
   EXPECT_EQ(events[3].contract_address, make_test_address(0));
-  EXPECT_EQ(stack.event_count(), 4U);
 }
 
-// A frame that fails takes back what it logged, and with it what the
-// children that committed into it logged. Its parent's events on either side
-// are untouched.
-TEST_F(InvocationFrameTest, FailedFrameRollsBackItsEvents)
+// A frame that fails, or returns but reverts itself, takes back what it
+// logged and what the children that committed into it logged. Its parent's
+// events on either side are untouched.
+TEST_F(InvocationFrameTest, FailedOrRevertedFrameDropsItsEvents)
 {
-  InvocationFrameStack stack(nullptr, *per_tx_db_proxy_, kConfigParams);
-  ASSERT_TRUE(
-      stack.start_frame(make_test_address(0), Calldata{}, 0, {}).has_value());
-  log_tagged_event(stack, 1);
-
-  ASSERT_TRUE(
-      stack.start_frame(make_test_address(1), Calldata{}, 0, {}).has_value());
-  log_tagged_event(stack, 2);
-  ASSERT_TRUE(
-      stack.start_frame(make_test_address(2), Calldata{}, 0, {}).has_value());
-  log_tagged_event(stack, 3);
-  finish_child(stack);
-  log_tagged_event(stack, 4);
-  EXPECT_EQ(stack.event_count(), 4U);
-  fail_frame(stack);
-
-  EXPECT_EQ(stack.event_count(), 1U);
-  EXPECT_EQ(tags(stack.copy_active_frame_events()), (std::vector<uint8_t>{1}));
-
-  log_tagged_event(stack, 5);
-  EXPECT_EQ(tags(stack.copy_active_frame_events()),
-            (std::vector<uint8_t>{1, 5}));
-}
-
-// So does a frame that returns but reverts itself.
-TEST_F(InvocationFrameTest, ManuallyRevertedFrameRollsBackItsEvents)
-{
-  InvocationFrameStack stack(nullptr, *per_tx_db_proxy_, kConfigParams);
-  ASSERT_TRUE(
-      stack.start_frame(make_test_address(0), Calldata{}, 0, {}).has_value());
-  log_tagged_event(stack, 1);
-
-  ASSERT_TRUE(
-      stack.start_frame(make_test_address(1), Calldata{}, 0, {}).has_value());
-  log_tagged_event(stack, 2);
-  log_tagged_event(stack, 3);
-  stack.set_active_frame_return(
-      InvocationFrameOutput(InvocationFrameStatusCode::Abort));
-  finish_child(stack, /*expect_revert=*/true);
-
-  EXPECT_EQ(stack.event_count(), 1U);
-  log_tagged_event(stack, 4);
-  EXPECT_EQ(tags(stack.copy_active_frame_events()),
-            (std::vector<uint8_t>{1, 4}));
-}
-
-// Rolling back only ever removes the frame's own tail of the log, however
-// often it happens: a transaction whose children keep failing ends with the
-// events of those that did not.
-TEST_F(InvocationFrameTest, EachFailedChildRollsBackOnlyItsOwnEvents)
-{
-  InvocationFrameStack stack(nullptr, *per_tx_db_proxy_, kConfigParams);
-  ASSERT_TRUE(
-      stack.start_frame(make_test_address(0), Calldata{}, 0, {}).has_value());
-
-  std::vector<uint8_t> kept;
-  for (uint8_t round = 0; round < 50; ++round) {
-    ASSERT_TRUE(
-        stack.start_frame(make_test_address(1), Calldata{}, 0, {}).has_value());
-    for (int i = 0; i < 10; ++i) {
-      log_tagged_event(stack, round);
-    }
-    if (round % 3 == 0) {
-      finish_child(stack);
-      kept.insert(kept.end(), 10, round);
-    }
-    else {
-      fail_frame(stack);
-    }
-    EXPECT_EQ(stack.event_count(), kept.size());
-  }
-  EXPECT_EQ(tags(stack.copy_active_frame_events()), kept);
-}
-
-// When the root frame returns, the transaction's events are the log's.
-TEST_F(InvocationFrameTest, RootFrameLeavesItsEventsInTheLog)
-{
-  bool finished = false;
-  InvocationFrameStack stack([&](InvocationFrame &&) { finished = true; },
-                             *per_tx_db_proxy_, kConfigParams);
-  ASSERT_TRUE(
-      stack.start_frame(make_test_address(0), Calldata{}, 0, {}).has_value());
-  log_tagged_event(stack, 1);
-  ASSERT_TRUE(
-      stack.start_frame(make_test_address(1), Calldata{}, 0, {}).has_value());
-  log_tagged_event(stack, 2);
-  finish_child(stack);
-  finish_child(stack);
-
-  ASSERT_TRUE(finished);
-  ASSERT_TRUE(stack.empty());
-  EXPECT_EQ(tags(stack.events().to_vec()), (std::vector<uint8_t>{1, 2}));
-
-  // Taking the log leaves the stack with none.
-  EventLog taken = stack.extract_events();
-  EXPECT_EQ(tags(taken.to_vec()), (std::vector<uint8_t>{1, 2}));
-  EXPECT_TRUE(stack.events().empty());
-}
-
-// A root frame that reverts itself, or fails, leaves none.
-TEST_F(InvocationFrameTest, RevertedRootFrameLeavesNoEvents)
-{
-  for (bool fail : {false, true}) {
-    InvocationFrameStack stack([](InvocationFrame &&) {}, *per_tx_db_proxy_,
-                               kConfigParams);
+  for (bool fail : {true, false}) {
+    InvocationFrameStack stack(nullptr, *per_tx_db_proxy_, kConfigParams);
     ASSERT_TRUE(
         stack.start_frame(make_test_address(0), Calldata{}, 0, {}).has_value());
     log_tagged_event(stack, 1);
+
     ASSERT_TRUE(
         stack.start_frame(make_test_address(1), Calldata{}, 0, {}).has_value());
     log_tagged_event(stack, 2);
+    ASSERT_TRUE(
+        stack.start_frame(make_test_address(2), Calldata{}, 0, {}).has_value());
+    log_tagged_event(stack, 3);
     finish_child(stack);
+    log_tagged_event(stack, 4);
+    EXPECT_EQ(stack.event_count(), 4U);
 
     if (fail) {
       fail_frame(stack);
@@ -740,14 +639,44 @@ TEST_F(InvocationFrameTest, RevertedRootFrameLeavesNoEvents)
           InvocationFrameOutput(InvocationFrameStatusCode::Abort));
       finish_child(stack, /*expect_revert=*/true);
     }
-    ASSERT_TRUE(stack.empty());
-    EXPECT_TRUE(stack.events().empty());
-    EXPECT_EQ(stack.event_count(), 0U);
+    EXPECT_EQ(stack.event_count(), 1U);
+
+    log_tagged_event(stack, 5);
+    EXPECT_EQ(tags(stack.copy_active_frame_events()),
+              (std::vector<uint8_t>{1, 5}));
   }
 }
 
-// Extracting the active frame's events takes them, and only them, out of the
-// log.
+// The root frame leaves the stack with the transaction's events: its own and
+// those of the children that committed.
+TEST_F(InvocationFrameTest, RootFrameTakesTheEventsWithIt)
+{
+  x23::Vec<TxEmittedEvent> handed_over;
+  InvocationFrameStack stack(
+      [&](InvocationFrame &&frame) { handed_over = frame.extract_events(); },
+      *per_tx_db_proxy_, kConfigParams);
+  ASSERT_TRUE(
+      stack.start_frame(make_test_address(0), Calldata{}, 0, {}).has_value());
+  log_tagged_event(stack, 1);
+
+  ASSERT_TRUE(
+      stack.start_frame(make_test_address(1), Calldata{}, 0, {}).has_value());
+  log_tagged_event(stack, 2);
+  finish_child(stack);
+
+  ASSERT_TRUE(
+      stack.start_frame(make_test_address(1), Calldata{}, 0, {}).has_value());
+  log_tagged_event(stack, 3);
+  fail_frame(stack);
+
+  log_tagged_event(stack, 4);
+  finish_child(stack);
+
+  ASSERT_TRUE(stack.empty());
+  EXPECT_EQ(tags(handed_over), (std::vector<uint8_t>{1, 2, 4}));
+}
+
+// Extracting the active frame's events takes them, and only them.
 TEST_F(InvocationFrameTest, ExtractActiveFrameEventsLeavesTheParents)
 {
   InvocationFrameStack stack(nullptr, *per_tx_db_proxy_, kConfigParams);

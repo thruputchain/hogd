@@ -637,7 +637,7 @@ struct RpcMulticlient : RefCount,
 
   template<typename ProcMeta>
   Async<typename ProcMeta::return_type>
-  send_call(const is_xdr_serializable auto &...args)
+  send_call(const is_xdr_type auto &...args)
   {
     return this->lookup()->template send_call<ProcMeta>(args...);
   }

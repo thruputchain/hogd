@@ -21,7 +21,6 @@
 #include "hogd/hog_exec/components/auth_subtoken.h"
 #include "hogd/hog_exec/components/execution_mode.h"
 #include "hogd/hog_exec/components/validated_auth_tokens.h"
-#include "hogd/hog_exec/runtime/event_log.h"
 #include "hogd/hog_exec/runtime/item/database_proxy.h"
 #include "hogd/hog_exec/runtime/item/frame_item_key.h"
 #include "hogd/hog_exec/runtime/item/item_view.h"
@@ -39,7 +38,7 @@ namespace hogd {
 
 InvocationFrame::InvocationFrame(
     ContractAddress const &address, Calldata &&calldata, InvokeFlagSet flags,
-    EventLog::Mark events_start,
+    size_t events_start,
     std::vector<RegisteredAuthToken> &&forwarded_auth_tokens,
     NetworkConfigParams const &params)
   : hash_buffers_(params.max_sha256_buffers), address_(address),
@@ -272,7 +271,7 @@ InvocationFrameStack::start_frame(ContractAddress const &address,
       forwarded_tokens.push_back(*token);
     }
     frame_stack_.emplace_back(address, std::forward<Calldata>(calldata), flags,
-                              events_.mark(), std::move(forwarded_tokens),
+                              events_.size(), std::move(forwarded_tokens),
                               config_params_);
   } catch (...) {
     return SystemError{SystemErrorCode::Unrecoverable};
@@ -301,7 +300,6 @@ InvocationFrameStack::finish_frame(InvokeStatus<void> result,
 
   assert(!frame_stack_.empty());
   bool manually_reverted = frame_stack_.back().should_revert();
-  const EventLog::Mark events_start = frame_stack_.back().events_start();
 
   // handle the try_invoke data
   if (frame_stack_.back().is_try_invoke()) {
@@ -319,7 +317,7 @@ InvocationFrameStack::finish_frame(InvokeStatus<void> result,
         auto acq_res = co_await frame_stack_.back().try_acquire_frame_locks(
             db_proxy_, no_obs, /*root_commit=*/false);
         if (!acq_res.has_value()) {
-          pop_frame_discarding_events();
+          pop_failed_frame();
           co_return acq_res.error();
         }
         acq_success = acq_res.value();
@@ -344,7 +342,7 @@ InvocationFrameStack::finish_frame(InvokeStatus<void> result,
             std::get<ValidationModeData>(execution_mode_data);
         auto res = validation_data.consume_nondeterministic_bit();
         if (!res.has_value()) {
-          pop_frame_discarding_events();
+          pop_failed_frame();
           co_return SystemError{SystemErrorCode::ValidationFailure};
         }
         acq_success = res.value().get();
@@ -358,7 +356,7 @@ InvocationFrameStack::finish_frame(InvokeStatus<void> result,
                 frame_stack_.back().get_item_view(FrameItemKey::from(addrkey));
             if (view && !view->get<RetrocausalQueueItem>() &&
                 !view->get<UnmodifiedItem>()) {
-              pop_frame_discarding_events();
+              pop_failed_frame();
               co_return SystemError{SystemErrorCode::ValidationFailure};
             }
           }
@@ -382,7 +380,7 @@ InvocationFrameStack::finish_frame(InvokeStatus<void> result,
   if (frame_result.should_frame_revert() || manually_reverted) {
     auto st = co_await frame_stack_.back().mark_frame_as_failed(db_proxy_);
     if (!st.has_value()) {
-      pop_frame_discarding_events();
+      pop_failed_frame();
       co_return st.error();
     }
   }
@@ -391,7 +389,7 @@ InvocationFrameStack::finish_frame(InvokeStatus<void> result,
     assert(try_invoke_failed ||
            frame_stack_.back().get_frame_output().status_code() ==
                InvocationFrameStatusCode::Fault);
-    pop_frame_discarding_events();
+    pop_failed_frame();
 
     if (!frame_stack_.empty()) {
       // Contain the auth-token restore allocation at the noexcept
@@ -418,6 +416,7 @@ InvocationFrameStack::finish_frame(InvokeStatus<void> result,
     // popping the child so the stack stays coherent (#3378).
     try {
       if (frame_stack_.back().should_revert()) {
+        drop_active_frame_events();
         frame_stack_[stack_size - 2].commit_manually_reverted_frame(
             std::move(frame_stack_.back()));
       }
@@ -426,7 +425,7 @@ InvocationFrameStack::finish_frame(InvokeStatus<void> result,
             std::move(frame_stack_.back()));
       }
     } catch (...) {
-      pop_frame_discarding_events();
+      pop_failed_frame();
       co_return SystemError{SystemErrorCode::Unrecoverable};
     }
   }
@@ -434,15 +433,11 @@ InvocationFrameStack::finish_frame(InvokeStatus<void> result,
     assert(stack_size == 1);
     // last frame -- push frame contents to external caller
     // (SystemCallHandler), via the supplied lambda
+    frame_stack_.back().set_events(std::move(events_));
+    events_.clear();
     last_frame_action_(std::move(frame_stack_.back()));
   }
 
-  // A committed frame's events are already in the log behind its parent's, so
-  // committing them is leaving them there. A frame that reverted itself keeps
-  // none of what it logged.
-  if (manually_reverted) {
-    events_.rewind(events_start);
-  }
   frame_stack_.pop_back();
 
   co_return SystemStatus<std::pair<InvokeResult, bool>>{

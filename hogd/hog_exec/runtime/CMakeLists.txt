@@ -16,7 +16,6 @@ add_subdirectory(rv32)
 add_subdirectory(tracing)
 
 add_library(runtime_objects OBJECT
-  event_log.cc
   event_server_proxy.cc
   invocation_frame.cc
   native_runtime.cc
@@ -109,7 +108,6 @@ add_library(runtime_test_objects OBJECT
   erc20_parity_test.cc
   erc165_probe_test.cc
   erc20_permit_parity_test.cc
-  event_log_test.cc
   event_test.cc
   faucet_scenario_test.cc
   fibonacci_test.cc
