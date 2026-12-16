@@ -26,19 +26,9 @@ struct EventLogMark {
   uint32_t count = 0;
 };
 
-// The events one transaction has logged, in the order it logged them.
-//
-// A transaction only ever appends to its events, except that a call frame
-// which fails or reverts takes back the ones logged since it started. So the
-// log is one buffer: an event is appended at the end, a frame remembers the
-// mark() it started at, and rolling the frame back is a rewind() to it. A
-// frame that commits does nothing, as its events are already where its
-// parent's are.
-//
-// Each event is kept as the XDR encoding of a TxEmittedEvent, so the buffer is
-// the body of an XDR vector of them and the log serializes as one (see
-// xdr_serialize below) by copying it. Logging an event allocates only when the
-// buffer has to grow.
+// The events of one transaction, appended in the order it logs them. A frame
+// rolls its own back by a rewind() to the mark() it started at; one that
+// commits does nothing, as its events already follow its parent's.
 class EventLog {
 public:
   using Mark = EventLogMark;
@@ -116,18 +106,21 @@ private:
   // contract address, the topic count, and the length of those bytes.
   static constexpr size_t kHeaderBytes = sizeof(ContractAddress) + 4 + 4;
   // What the first event reserves, so that a transaction logging a few small
-  // events (three topics and a short payload come to under 200 bytes) pays
-  // for one allocation between them. The buffer doubles from there.
+  // events pays for one allocation between them. The buffer doubles from
+  // there.
   static constexpr size_t kInitialBytes = 512;
 
+  // A whole log fits the 32-bit offsets of a Mark.
+  static_assert(uint64_t{kMaxEventsPerTransaction} *
+                    (kHeaderBytes + kMaxEventLength + 3) <=
+                UINT32_MAX);
+
+  // Each event as the XDR encoding of a TxEmittedEvent, one after another.
+  // That makes the buffer the body of an XDR vector of them, so the log
+  // serializes (see xdr_serialize below) by copying it.
   x23::Buf wire_;
   uint32_t count_ = 0;
 };
-
-// A whole log fits the 32-bit offsets of a Mark.
-static_assert(uint64_t{kMaxEventsPerTransaction} *
-                  (sizeof(ContractAddress) + 8 + kMaxEventLength + 3) <=
-              UINT32_MAX);
 
 inline size_t
 xdr_size(EventLog const &log)
@@ -172,11 +165,6 @@ xdr_serialize(auto &serializer, TxEventLogView const &view)
 }
 
 } // namespace hogd
-
-// An EventLog may stand in wherever the wire type is a vector of events.
-template<size_t N>
-struct x23::serialize_equiv<x23::Vec<hogd::TxEmittedEvent, N>, hogd::EventLog>
-  : std::true_type {};
 
 template<>
 struct x23::serialize_equiv<hogd::TxEventLog, hogd::TxEventLogView>

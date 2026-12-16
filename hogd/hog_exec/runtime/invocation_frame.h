@@ -53,8 +53,6 @@ struct AuthTokenIdRange {
 // Stores all relevant data structures for one Invocation in a transaction.
 class InvocationFrame {
 public:
-  // `events_start` is the mark of the transaction's event log as the frame
-  // starts; see events_start().
   InvocationFrame(ContractAddress const &address, Calldata &&calldata,
                   InvokeFlagSet flags, EventLog::Mark events_start,
                   std::vector<RegisteredAuthToken> &&forwarded_auth_tokens,

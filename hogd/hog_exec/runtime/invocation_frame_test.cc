@@ -131,7 +131,7 @@ protected:
   }
 
   // Logs an event of the active frame whose only byte is tag.
-  static void log(InvocationFrameStack &stack, uint8_t tag)
+  static void log_tagged_event(InvocationFrameStack &stack, uint8_t tag)
   {
     stack.log_event(/*num_topics=*/0, /*len=*/1)[0] = std::byte{tag};
   }
@@ -591,12 +591,12 @@ TEST_F(InvocationFrameTest, CommittedChildEventsStayInLoggingOrder)
   InvocationFrameStack stack(nullptr, *per_tx_db_proxy_, kConfigParams);
   ASSERT_TRUE(
       stack.start_frame(make_test_address(0), Calldata{}, 0, {}).has_value());
-  log(stack, 1);
+  log_tagged_event(stack, 1);
 
   ASSERT_TRUE(
       stack.start_frame(make_test_address(1), Calldata{}, 0, {}).has_value());
-  log(stack, 2);
-  log(stack, 3);
+  log_tagged_event(stack, 2);
+  log_tagged_event(stack, 3);
   // A frame's own events are the ones logged since it started.
   EXPECT_EQ(tags(stack.copy_active_frame_events()),
             (std::vector<uint8_t>{2, 3}));
@@ -604,7 +604,7 @@ TEST_F(InvocationFrameTest, CommittedChildEventsStayInLoggingOrder)
   EXPECT_EQ(stack.event_count(), 3U);
   finish_child(stack);
 
-  log(stack, 4);
+  log_tagged_event(stack, 4);
   auto events = stack.copy_active_frame_events();
   EXPECT_EQ(tags(events), (std::vector<uint8_t>{1, 2, 3, 4}));
   EXPECT_EQ(events[0].contract_address, make_test_address(0));
@@ -622,23 +622,23 @@ TEST_F(InvocationFrameTest, FailedFrameRollsBackItsEvents)
   InvocationFrameStack stack(nullptr, *per_tx_db_proxy_, kConfigParams);
   ASSERT_TRUE(
       stack.start_frame(make_test_address(0), Calldata{}, 0, {}).has_value());
-  log(stack, 1);
+  log_tagged_event(stack, 1);
 
   ASSERT_TRUE(
       stack.start_frame(make_test_address(1), Calldata{}, 0, {}).has_value());
-  log(stack, 2);
+  log_tagged_event(stack, 2);
   ASSERT_TRUE(
       stack.start_frame(make_test_address(2), Calldata{}, 0, {}).has_value());
-  log(stack, 3);
+  log_tagged_event(stack, 3);
   finish_child(stack);
-  log(stack, 4);
+  log_tagged_event(stack, 4);
   EXPECT_EQ(stack.event_count(), 4U);
   fail_frame(stack);
 
   EXPECT_EQ(stack.event_count(), 1U);
   EXPECT_EQ(tags(stack.copy_active_frame_events()), (std::vector<uint8_t>{1}));
 
-  log(stack, 5);
+  log_tagged_event(stack, 5);
   EXPECT_EQ(tags(stack.copy_active_frame_events()),
             (std::vector<uint8_t>{1, 5}));
 }
@@ -649,18 +649,18 @@ TEST_F(InvocationFrameTest, ManuallyRevertedFrameRollsBackItsEvents)
   InvocationFrameStack stack(nullptr, *per_tx_db_proxy_, kConfigParams);
   ASSERT_TRUE(
       stack.start_frame(make_test_address(0), Calldata{}, 0, {}).has_value());
-  log(stack, 1);
+  log_tagged_event(stack, 1);
 
   ASSERT_TRUE(
       stack.start_frame(make_test_address(1), Calldata{}, 0, {}).has_value());
-  log(stack, 2);
-  log(stack, 3);
+  log_tagged_event(stack, 2);
+  log_tagged_event(stack, 3);
   stack.set_active_frame_return(
       InvocationFrameOutput(InvocationFrameStatusCode::Abort));
   finish_child(stack, /*expect_revert=*/true);
 
   EXPECT_EQ(stack.event_count(), 1U);
-  log(stack, 4);
+  log_tagged_event(stack, 4);
   EXPECT_EQ(tags(stack.copy_active_frame_events()),
             (std::vector<uint8_t>{1, 4}));
 }
@@ -679,7 +679,7 @@ TEST_F(InvocationFrameTest, EachFailedChildRollsBackOnlyItsOwnEvents)
     ASSERT_TRUE(
         stack.start_frame(make_test_address(1), Calldata{}, 0, {}).has_value());
     for (int i = 0; i < 10; ++i) {
-      log(stack, round);
+      log_tagged_event(stack, round);
     }
     if (round % 3 == 0) {
       finish_child(stack);
@@ -701,10 +701,10 @@ TEST_F(InvocationFrameTest, RootFrameLeavesItsEventsInTheLog)
                              *per_tx_db_proxy_, kConfigParams);
   ASSERT_TRUE(
       stack.start_frame(make_test_address(0), Calldata{}, 0, {}).has_value());
-  log(stack, 1);
+  log_tagged_event(stack, 1);
   ASSERT_TRUE(
       stack.start_frame(make_test_address(1), Calldata{}, 0, {}).has_value());
-  log(stack, 2);
+  log_tagged_event(stack, 2);
   finish_child(stack);
   finish_child(stack);
 
@@ -726,10 +726,10 @@ TEST_F(InvocationFrameTest, RevertedRootFrameLeavesNoEvents)
                                kConfigParams);
     ASSERT_TRUE(
         stack.start_frame(make_test_address(0), Calldata{}, 0, {}).has_value());
-    log(stack, 1);
+    log_tagged_event(stack, 1);
     ASSERT_TRUE(
         stack.start_frame(make_test_address(1), Calldata{}, 0, {}).has_value());
-    log(stack, 2);
+    log_tagged_event(stack, 2);
     finish_child(stack);
 
     if (fail) {
@@ -753,11 +753,11 @@ TEST_F(InvocationFrameTest, ExtractActiveFrameEventsLeavesTheParents)
   InvocationFrameStack stack(nullptr, *per_tx_db_proxy_, kConfigParams);
   ASSERT_TRUE(
       stack.start_frame(make_test_address(0), Calldata{}, 0, {}).has_value());
-  log(stack, 1);
+  log_tagged_event(stack, 1);
   ASSERT_TRUE(
       stack.start_frame(make_test_address(1), Calldata{}, 0, {}).has_value());
-  log(stack, 2);
-  log(stack, 3);
+  log_tagged_event(stack, 2);
+  log_tagged_event(stack, 3);
 
   EXPECT_EQ(tags(stack.extract_active_frame_events()),
             (std::vector<uint8_t>{2, 3}));

@@ -16,7 +16,6 @@
 #include "types.hh"
 #include "x23/serialize.h"
 #include "x23/vec.h"
-#include "x23/x23.h"
 
 namespace hogd {
 namespace {
@@ -52,7 +51,8 @@ append_event(EventLog &log, x23::Vec<TxEmittedEvent> &expected,
 }
 
 // Lengths on both sides of each XDR padding boundary, and the largest event.
-constexpr size_t kLengths[] = {0, 1, 2, 3, 4, 5, 32, 33, 96, 127, 1023, 1024};
+constexpr size_t kLengths[] = {
+    0, 1, 2, 3, 4, 5, 32, 33, 96, 127, kMaxEventLength - 1, kMaxEventLength};
 
 TEST(EventLog, StartsEmpty)
 {
@@ -152,7 +152,7 @@ TEST(EventLog, PaddingIsZeroAfterARewind)
 
   const EventLog::Mark mark = log.mark();
   x23::Vec<TxEmittedEvent> dropped;
-  append_event(log, dropped, 0xFF, 3, 1024);
+  append_event(log, dropped, 0xFF, 3, kMaxEventLength);
   log.rewind(mark);
 
   for (size_t len : {1UZ, 2UZ, 3UZ, 5UZ}) {
@@ -176,7 +176,7 @@ TEST(EventLog, RepeatedRollbackReusesTheBuffer)
   for (size_t round = 0; round < 100; ++round) {
     x23::Vec<TxEmittedEvent> dropped;
     for (size_t i = 0; i < 50; ++i) {
-      append_event(log, dropped, 2, 1, 1024);
+      append_event(log, dropped, 2, 1, kMaxEventLength);
     }
     if (round == 0) {
       buffer = log.wire().data();
@@ -267,11 +267,6 @@ TEST(TxEventLogView, SerializesAsATxEventLog)
   x23::deserialize(&decoded, x23::serialize(view));
   EXPECT_EQ(decoded, owned);
 }
-
-static_assert(x23::serializes_like<EventLog, x23::Vec<TxEmittedEvent>>);
-static_assert(x23::serializes_like<
-              EventLog, x23::Vec<TxEmittedEvent, kMaxEventsPerTransaction>>);
-static_assert(x23::serializes_like<TxEventLogView, TxEventLog>);
 
 } // namespace
 } // namespace hogd
