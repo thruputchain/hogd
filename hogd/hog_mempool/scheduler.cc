@@ -1345,7 +1345,7 @@ Scheduler::cycle_accounts_during_schedule_helper(
 
     cycle_if_needed(account, gas_limit);
     if (account_is_ready(account, /*remove_expired_txs=*/false)) {
-      CHECK(ready_accounts_.insert(get_account_key(account)).second);
+      CHECK(ready_accounts_.insert(get_account_key(account)));
     }
   }
 }
@@ -1536,7 +1536,7 @@ Scheduler::schedule(size_t num_txs, x23::XdrVec<TransactionHash> &tx_hashes,
   if (!pending_nomination_.block_id) {
     for (const ContractAddress &account : accounts_excluded_from_block) {
       if (account_is_ready(account, /*remove_expired_txs=*/false)) {
-        CHECK(ready_accounts_.insert(get_account_key(account)).second);
+        CHECK(ready_accounts_.insert(get_account_key(account)));
       }
     }
   }
