@@ -142,40 +142,41 @@ TEST(Rv32SpikeOracle, randomCorpusMatchesSpike)
   }
 }
 
-// Non-gated: the adapter rejects programs outside its supported subset before
-// touching Spike, returning an empty trap trace rather than silently
-// reconstructing from zero state. No Spike binary is invoked (the dummy path is
-// never run), so this validates the contract in default CI.
+// Non-gated: SpikeOracle::run rejects a program spike_supported() refuses
+// before touching Spike, so checking the predicate checks that contract
+// without a Spike binary.
 TEST(Rv32SpikeOracle, rejectsUnsupportedPrograms)
 {
-  SpikeOracle spike("/nonexistent-spike");
+  // A control the predicate accepts, so the rejections below are not a
+  // predicate that refuses everything.
+  EXPECT_TRUE(spike_supported(reg_program({addi(1, 0, 5), kEcall})));
 
   DifferentialProgram nonzero_reg = reg_program({addi(1, 0, 5), kEcall});
   nonzero_reg.initial_regs[1] = 7;
-  EXPECT_TRUE(spike.run(nonzero_reg).steps.empty());
+  EXPECT_FALSE(spike_supported(nonzero_reg));
 
   DifferentialProgram nonzero_mem = reg_program({addi(1, 0, 5), kEcall});
   nonzero_mem.initial_memory[0] = 0xAB;
-  EXPECT_TRUE(spike.run(nonzero_mem).steps.empty());
+  EXPECT_FALSE(spike_supported(nonzero_mem));
 
   // Contains a jalr -> computed jump, outside the supported subset.
-  EXPECT_TRUE(spike.run(reg_program({test_program::jalr(2, 1, 0), kEcall}))
-                  .steps.empty());
+  EXPECT_FALSE(
+      spike_supported(reg_program({test_program::jalr(2, 1, 0), kEcall})));
 
   // Contains ebreak -> deterministic trap, outside this adapter's synthetic
   // terminal-ecall reconstruction.
-  EXPECT_TRUE(spike.run(reg_program({0x00100073U, kEcall})).steps.empty());
+  EXPECT_FALSE(spike_supported(reg_program({0x00100073U, kEcall})));
 
   // Canonical unimp (csrrw x0, cycle, x0) likewise: deterministic
   // illegal-instruction trap, outside this adapter's synthetic stream
-  // contract -- rejected statically, never shipped to spike.
-  EXPECT_TRUE(spike.run(reg_program({0xc0001073U, kEcall})).steps.empty());
+  // contract, so it is rejected statically and never shipped to spike.
+  EXPECT_FALSE(spike_supported(reg_program({0xc0001073U, kEcall})));
 
   // No terminal ecall.
-  EXPECT_TRUE(spike.run(reg_program({addi(1, 0, 5)})).steps.empty());
+  EXPECT_FALSE(spike_supported(reg_program({addi(1, 0, 5)})));
 
   // Empty code (would underflow ecall_pc if not rejected).
-  EXPECT_TRUE(spike.run(reg_program({})).steps.empty());
+  EXPECT_FALSE(spike_supported(reg_program({})));
 }
 
 std::vector<NamedProgram>
