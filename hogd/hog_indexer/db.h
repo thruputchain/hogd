@@ -24,7 +24,6 @@
 #include "pagination.hh"
 #include "transaction.hh"
 #include "types.hh"
-#include "x23/async.h"
 
 // Forward declare RocksDB types to avoid including headers here
 namespace rocksdb {
@@ -100,9 +99,9 @@ public:
   // synchronous RocksDB WriteBatch durability point.
   IndexerProgress durable_progress() const;
   IndexerEpochResult initialize_epoch(const IndexerOutboxOrigin &origin);
-  x23::Async<IndexerBlockApplyResult>
-  apply_committed_block(IndexerOutboxOrigin origin,
-                        IndexerCommittedBlock block);
+  IndexerBlockApplyResult
+  apply_committed_block(const IndexerOutboxOrigin &origin,
+                        const IndexerCommittedBlock &block);
 
   // Everything stored in the tx_index for one transaction.
   struct TxRecord {

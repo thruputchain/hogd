@@ -23,7 +23,6 @@
 #include "hogd/hog_exec/runtime/syscall_handler.h"
 #include "hogd/storage_cost/storage_cost_model.h"
 #include "retrocausal_queue.hh"
-#include "rpc_types.hh"
 #include "storage_item.hh"
 #include "syscall.hh"
 #include "syscall_error.hh"
@@ -39,11 +38,6 @@ namespace hogd {
 // NOLINTNEXTLINE(misc-use-internal-linkage)
 class RCQTest : public ::testing::Test, public NativeContractTestFramework {
 protected:
-  RCQTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
   std::vector<uint8_t> last_consumed_values_;
 
   std::unique_ptr<RuntimeContext> make_context()

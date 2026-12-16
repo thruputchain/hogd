@@ -58,7 +58,7 @@ BlockTX::do_unlock_item(ItemLock &lock, const ItemChange &change,
   CHECK(r.has_value());
 }
 
-void
+HogDbStatus<void>
 BlockTX::release_balance(const Address &addr, int128_t delta)
 {
   CHECK_GT(delta, 0);
@@ -69,23 +69,26 @@ BlockTX::release_balance(const Address &addr, int128_t delta)
   });
   CHECK_PTR(lock);
 
-  if (lock->is_finalized()) {
-    lock->add_committed_balance_credit(delta);
+  // A refund is credited to the committed balance. It is not a reservation
+  // (#4095), so it is not admitted against what other transactions have
+  // reserved on this lock, also when it is the first change to commit on it:
+  // a lock nothing has committed on can carry reservations (#3014), such as
+  // the credit of a push whose debit was refused and that has not rolled back
+  // yet.
+  //
+  // When the refund is the first commit on the lock, the transaction reserved
+  // nothing on this balance, so what it gives back is snapshot storage, and
+  // you can't have snapshot storage items without a snapshot balance. The
+  // credit is refused only if it takes that balance past INT128_MAX.
+  LockContext ctx = lock_context(key);
+  auto r = lock->commit_balance_credit(delta, ctx);
+  if (!r && is_invalidated()) [[unlikely]] {
+    // A sibling may have already published this refund, so the duplicate
+    // credit can overflow (#4899).
+    return HogDbError(HogDbCode::kStaleBlock);
   }
-  else {
-    // No prior balance lock exists in this block. This happens when
-    // lock_storage was never called for the address (marginal cost was 0)
-    // but commit_change returned a negative cost (e.g., consuming or
-    // deleting snapshot entries). Such an address must have a snapshot
-    // balance — you can't have snapshot storage items without one — so
-    // the fresh-balance guard in try_atomic_change_lock passes.
-    ItemChange change = ItemChange(Balance(delta));
-    LockContext ctx(&db_, block_height_, key, &cost_model_);
-    auto r = do_lock(*lock, change, ctx);
-    CHECK(r.has_value());
-    auto cr = lock->commit_change(std::move(change), ctx);
-    CHECK(cr.has_value());
-  }
+  CHECK(r.has_value());
+  return {};
 }
 
 HogDbStatus<std::pair<int128_t, ItemLockCacheData>>
@@ -125,7 +128,7 @@ BlockTX::lock(const ItemKey &key, ItemChange &change,
           make_address_balance_item_key(key.get_address()));
     });
 
-    LockContext ctx(&db_, block_height_, key, &cost_model_);
+    LockContext ctx = lock_context(key);
     ctx.conflict_reason = conflict_reason;
     auto storage_cost = do_lock(*lock, change, ctx);
     if (!storage_cost) {
@@ -140,7 +143,7 @@ BlockTX::lock(const ItemKey &key, ItemChange &change,
 
   assert(item != nullptr);
 
-  LockContext ctx(&db_, block_height_, key, &cost_model_);
+  LockContext ctx = lock_context(key);
   ctx.conflict_reason = conflict_reason;
   auto storage_cost = do_lock(*item, change, ctx);
   if (!storage_cost) {
@@ -156,13 +159,13 @@ BlockTX::modify_lock(ItemLock &lock, const ItemKey &key,
 {
   // no storage cost for address balances.
   if (key.is_address_balance()) {
-    LockContext ctx(&db_, block_height_, key, &cost_model_);
+    LockContext ctx = lock_context(key);
     ctx.conflict_reason = conflict_reason;
     return do_modify_lock(lock, old_change, new_change, ctx)
         .and_then([](auto /*unused*/) -> HogDbStatus<int128_t> { return 0; });
   }
 
-  LockContext ctx(&db_, block_height_, key, &cost_model_);
+  LockContext ctx = lock_context(key);
   ctx.conflict_reason = conflict_reason;
   auto r = do_modify_lock(lock, old_change, new_change, ctx);
   if (!r && is_invalidated()) [[unlikely]] {
@@ -182,7 +185,7 @@ BlockTX::modify_lock(ItemLock &lock, const ItemKey &key,
 void
 BlockTX::unlock(ItemLock &lock, const ItemKey &key, ItemChange &change)
 {
-  LockContext ctx(&db_, block_height_, key, &cost_model_);
+  LockContext ctx = lock_context(key);
   do_unlock_item(lock, change, ctx);
 }
 
@@ -193,14 +196,14 @@ BlockTX::commit_change(ItemLock &lock, const ItemKey &key, ItemChange change)
   // change commit_change is a no-op.  In such cases, we can avoid acquiring the
   // lock.
   if (key.is_address_balance()) {
-    LockContext ctx(&db_, block_height_, key, &cost_model_);
+    LockContext ctx = lock_context(key);
     auto r = lock.commit_change(std::move(change), ctx);
     if (!r.has_value()) {
       return r.error();
     }
     return 0;
   }
-  LockContext ctx(&db_, block_height_, key, &cost_model_);
+  LockContext ctx = lock_context(key);
   auto r = lock.commit_change(std::move(change), ctx);
 
   // Reject the commit if a sibling invalidated this block. An exclusive RCQ
@@ -362,9 +365,7 @@ BlockTX::commit(WorkerPool &pool)
           // the balance actually committed to the DB by the balance creation
           // cost.
           auto value = inner->get_committed_delta(
-              LockContext(&db_, block_height_,
-                          make_address_balance_item_key(v.first),
-                          &cost_model_));
+              lock_context(make_address_balance_item_key(v.first)));
 
           if (value == 0) {
             return;
@@ -441,8 +442,8 @@ BlockTX::stage_locks(ChangeSet &changes, WorkerPool &pool)
         if (!v.second.is_finalized()) {
           return;
         }
-        auto r = v.second.stage_committed_changes(
-            LockContext(&db_, block_height_, v.first, &cost_model_), changes);
+        LockContext ctx = lock_context(v.first);
+        auto r = v.second.stage_committed_changes(ctx, changes);
         if (!r) [[unlikely]] {
           std::scoped_lock guard(err_lock);
           status = r;
@@ -460,9 +461,7 @@ BlockTX::stage_locks(ChangeSet &changes, WorkerPool &pool)
           return;
         }
         auto r = v.second.stage_committed_changes(
-            LockContext(&db_, block_height_,
-                        make_address_balance_item_key(v.first), &cost_model_),
-            changes);
+            lock_context(make_address_balance_item_key(v.first)), changes);
         if (!r) [[unlikely]] {
           std::scoped_lock guard(err_lock);
           status = r;

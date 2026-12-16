@@ -14,44 +14,43 @@
 
 namespace hogd {
 
-x23::Async<LoadgenResult>
-LoadgenRpc::generate_experiment(ExperimentConfig config)
+template<typename State>
+LoadgenResult
+LoadgenRpc::register_experiment(std::shared_ptr<State> state)
+{
+  auto res = state->generate_experiment();
+  if (!res) {
+    return LoadgenResult(res.error().code());
+  }
+  LoadgenResult out(LoadgenRPCError::kLoadgenRPCErrorOK);
+  out.success() = std::move(res.value());
+  uint64_t context_id = context_id_counter_++;
+  out.success().context_id = context_id;
+  experiment_states_.take()->emplace(context_id, std::move(state));
+  return out;
+}
+
+LoadgenResult
+LoadgenRpc::generate_experiment(const ExperimentConfig &config)
 {
   switch (config.experiment_type()) {
   case ExperimentType::kExperimentTypeERC20Payments:
-  {
-    auto state =
-        std::make_shared<ERC20ExperimentState>(config.erc20_payments());
-    auto res = co_await state->generate_experiment();
-    if (!res) {
-      co_return LoadgenResult(res.error().code());
-    }
-    LoadgenResult out(LoadgenRPCError::kLoadgenRPCErrorOK);
-    out.success() = std::move(res.value());
-    uint64_t context_id = context_id_counter_++;
-    out.success().context_id = context_id;
-    experiment_states_.take()->emplace(context_id, state);
-    co_return out;
-  }
+    return generate_erc20_payments_experiment(config.erc20_payments(),
+                                              CryptographicScheme::Ed25519);
   case ExperimentType::kExperimentTypeERC20BasicAuthPayments:
-  {
-    auto state = std::make_shared<ERC20BasicAuthExperimentState>(
-        config.erc20_payments());
-    auto res = co_await state->generate_experiment();
-    if (!res) {
-      co_return LoadgenResult(res.error().code());
-    }
-
-    LoadgenResult out(LoadgenRPCError::kLoadgenRPCErrorOK);
-    out.success() = std::move(res.value());
-    uint64_t context_id = context_id_counter_++;
-    out.success().context_id = context_id;
-    experiment_states_.take()->emplace(context_id, state);
-    co_return out;
-  }
+    return register_experiment(std::make_shared<ERC20BasicAuthExperimentState>(
+        config.erc20_payments()));
   default:
-    co_return LoadgenResult(LoadgenRPCError::kLoadgenRPCErrorInvalidConfig);
+    return LoadgenResult(LoadgenRPCError::kLoadgenRPCErrorInvalidConfig);
   }
+}
+
+LoadgenResult
+LoadgenRpc::generate_erc20_payments_experiment(
+    const ERC20PaymentsConfig &config, CryptographicScheme scheme)
+{
+  return register_experiment(
+      std::make_shared<ERC20ExperimentState>(config, scheme));
 }
 
 x23::Async<LoadgenExtensionResult>

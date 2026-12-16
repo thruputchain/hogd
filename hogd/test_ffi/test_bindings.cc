@@ -1170,8 +1170,6 @@ get_rv32_stack_usage(void *syscall_handler) noexcept
 #endif
 }
 
-constexpr StorageCostModel kCostModel(12000, 1, 5, 5, 1234);
-
 TestFFIErrorCode
 setup_grant_contract_storage_tokens(void *db, const uint8_t *contract_addr,
                                     int64_t tokens) noexcept
@@ -1363,11 +1361,9 @@ setup_deploy_contract(void *db, const uint8_t *deployment_addr,
     // structured error instead of letting it cross the noexcept FFI boundary
     // and terminate the process (issue #2480).
     db_cast->get_base_db().write_deployment(
-        addr,
-        DeployedContractHash{.hash = h,
-                             .contract_size = contract_size,
-                             .contract_type = contract.contract_type()},
-        &kCostModel);
+        addr, DeployedContractHash{.hash = h,
+                                   .contract_size = contract_size,
+                                   .contract_type = contract.contract_type()});
   } catch (std::exception const &e) {
     log_error("error writing contract deployment: {}", e);
     return kTestFFIErrorCodeUnrecoverableError;

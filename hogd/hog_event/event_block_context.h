@@ -7,12 +7,14 @@
 #include <cstring>
 #include <expected>
 #include <fcntl.h>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
 #include <sys/fcntl.h>
+#include <sys/types.h>
 #include <utility>
 #include <vector>
 
@@ -115,6 +117,11 @@ public:
     // Bytes in the close-time residual write; earlier buffer flushes are
     // not counted (the old "total bytes at end" value).
     std::optional<size_t> residual_bytes;
+    uint64_t payload_bytes = 0;
+    size_t writeback_count = 0;
+    uint64_t writeback_bytes = 0;
+    uint64_t writeback_ns = 0;
+    bool writeback_unsupported = false;
     std::optional<std::int64_t> sync_ns;
     std::optional<std::int64_t> publish_ns;
     std::optional<double> wait_executors_closed_s;
@@ -123,6 +130,17 @@ public:
     std::optional<double> close_total_s;
     std::optional<std::int64_t> close_total_ns;
   } log_stats;
+
+#ifdef __linux__
+  // Test-only syscall replacement. Install before opening executor handles.
+  // Return zero on success, otherwise an errno value.
+  void
+  set_stream_writeback_test_hook(std::function<int(int, off_t, off_t)> hook)
+  {
+    writeback_enabled_ = true;
+    writeback_test_hook_ = std::move(hook);
+  }
+#endif
 
   static void warn_slow_phase(std::string_view phase, BlockID block_id,
                               std::int64_t elapsed_ns);
@@ -196,7 +214,8 @@ public:
   // Keep [body] paired with its event log for the durable indexer outbox. Its
   // nondeterministic proposal data, but not its signature wrapper, is hashed
   // into the consensus event trie.
-  x23::Async<bool> add_event(TxEventLog event, ProposedTransaction body);
+  x23::MaybeAsync<bool> add_event(const TxEventLog &event,
+                                  const ProposedTransaction &body);
   SHA256Hash get_root_hash();
   x23::Async<void> finish_file_write();
   x23::Async<void> finish_file(SHA256Hash const &hash);
@@ -247,7 +266,11 @@ public:
   bool closing() { return closing_.load(std::memory_order_acquire); }
 
 private:
-  x23::Async<void> write_event(std::span<const uint8_t> data);
+  // Appends [data] to this thread's staging buffer. Comes back in the value
+  // arm unless the buffer reached kBufferThreshold, in which case the full
+  // buffer has already been taken from the slot and the Async arm flushes it.
+  x23::MaybeAsync<void> write_event(std::span<const uint8_t> data);
+  x23::Async<void> flush_full_buffer(std::vector<uint8_t> buf);
 
   // Flush the current thread's buffer to the file.
   // WILL PANIC if the block has begun shutting down
@@ -321,6 +344,15 @@ private:
   x23::CoroFutex<bool> all_executors_closed_ = false;
 
   x23::UniqueFd events_file_;
+  // Protected by lock_. Never substitutes for final file fsync.
+  uint64_t streamed_bytes_ = 0;
+#ifdef __linux__
+  static bool stream_writeback_enabled();
+  bool writeback_enabled_ = stream_writeback_enabled();
+  uint64_t hinted_bytes_ = 0;
+  bool writeback_active_ = false;
+  std::function<int(int, off_t, off_t)> writeback_test_hook_;
+#endif
   BlockHeight block_height_ = -1;
   SHA256Hash root_hash_{};
   bool has_root_hash_ = false;

@@ -18,6 +18,8 @@ elif [[ "$OSTYPE" == "linux-gnu"* ]]; then
   NPROC=$(nproc)
 fi
 SH_FORMAT=shfmt
+# From `cargo install --locked thruput-xdr-codegen`.
+XDR_FORMAT=thruput-xdr-fmt
 
 # enable custom environment setup if file conf.sh is present
 if [ -f ${SCRIPT_DIR}/conf.sh ]; then

@@ -225,6 +225,25 @@ crossing (see "Shared syscall base") predates these rows, so they are not gated
 until the file is regenerated from a run that measures them: their old ratios
 would fail against the new crossing without either syscall getting dearer.
 
+## Public-key registration
+
+ChangePublicKeyRegistration with an ML-DSA-65 key costs 90 gas on top of the
+shared syscall base (#4936). It copies the 1952-byte key out of the guest and
+allocates the boxed key and its config. An Ed25519 key is 32 bytes, and the base
+covers it. Run `46907514725` (hog10, AMD EPYC 9554, gas unit 1.3587 ns, hogd
+`656790e`, mode=reference, nine repetitions) measured:
+
+| Case | Entry ns | VM ns per call | Measured gas | Billed gas |
+|---|---:|---:|---:|---:|
+| ChangePublicKeyRegistrationMlDsa65 | 164 | 191.6 | 140 | 151 |
+| GetBlockHeight | | 53.0 | 38 | 61 |
+
+Measured gas has the ECALL's 1 gas taken off. That leaves 80 above the 60-gas
+base. The report's 5% margin proposal was 88, and 90 rounds that up. Each row
+repeats one signer index, so the replaced key's free is included. The run's
+gas unit is lower than the 1.62 ns of the runs above, which makes this run's
+gas figures higher for the same nanoseconds.
+
 ## Storage
 
 Run `33725560215`, engine `d4697729c27d6dbd`, gas unit 1.6217 ns, recorded five

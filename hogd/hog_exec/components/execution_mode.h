@@ -51,7 +51,7 @@ class ProposalModeData {
 public:
   ProposalModeData() = default;
 
-  // delete move and copy
+  // Move-constructible only.
   ProposalModeData(const ProposalModeData &) = delete;
   ProposalModeData &operator=(const ProposalModeData &) = delete;
   ProposalModeData(ProposalModeData &&) = default;
@@ -152,11 +152,6 @@ public:
   // Returns true if entirety of the nondeterministic data has been consumed
   bool check_all_consumed() const;
 
-  NondeterministicProposalData const &proposal_data() const
-  {
-    return proposal_data_;
-  }
-
   std::map<AddressAndKey, std::vector<QueueEntry>> const &
   observations_to_validate() const
   {
@@ -198,7 +193,6 @@ public:
   // gives callers the most useful result without requiring nondeterministic
   // data that only proposal mode can produce. Callers who need to explore the
   // failure branch can supply an explicit false bit via the ndet parameter.
-  // NOLINTNEXTLINE(readability-convert-member-functions-to-static)
   Nondeterministic<bool> view_try_invoke_bit()
   {
     auto bit = partial_validation_data_.consume_nondeterministic_bit();

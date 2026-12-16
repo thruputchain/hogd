@@ -60,11 +60,6 @@ namespace hogd {
 class RCQCyclicCrossQueueTest : public ::testing::Test,
                                 public NativeContractTestFramework {
 public:
-  RCQCyclicCrossQueueTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
   void SetUp() override
   {
     auto contract_xdr = make_native_contract(0);

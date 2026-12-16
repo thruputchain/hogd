@@ -1,12 +1,17 @@
 #include <gtest/gtest.h>
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
+#include <format>
 #include <initializer_list>
 #include <memory>
+#include <optional>
+#include <ostream>
 #include <span>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -17,6 +22,7 @@
 #include "hog_exec_constants.hh"
 #include "hogd/base/network_config_params.h"
 #include "hogd/base/types.h"
+#include "hogd/base/xdr_util.h"
 #include "hogd/genesis/genesis_configuration.h"
 #include "hogd/hog_exec/common/status.h"
 #include "hogd/hog_exec/components/contract_trait.h"
@@ -31,11 +37,13 @@
 #include "precompiles.hh"
 #include "retrocausal_queue.hh"
 #include "rpc_types.hh"
+#include "storage_item.hh"
 #include "syscall.hh"
 #include "syscall_error.hh"
 #include "transaction.hh"
 #include "types.hh"
 #include "x23/async.h"
+#include "x23/format.h"
 
 namespace hogd {
 // NOLINTBEGIN(bugprone-exception-escape)
@@ -47,12 +55,6 @@ namespace hogd {
 // NOLINTNEXTLINE(misc-use-internal-linkage)
 class ProposeValidateRoundtripTest : public ::testing::Test,
                                      public NativeContractTestFramework {
-public:
-  ProposeValidateRoundtripTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
 protected:
   void SetUp() override
   {
@@ -971,8 +973,11 @@ TEST_F(ProposeValidateRoundtripTest,
          "insert";
 }
 
-TEST_F(ProposeValidateRoundtripTest,
-       ValidationRejectsOverDepthTryInvokeTrueBits)
+// The depth cap is the proposer's own limit, not a validation rule: an honest
+// proposer records a false bit for each TryInvoke past it, and validation
+// replays whatever bits the proposal carries, so it also accepts true bits
+// past the cap.
+TEST_F(ProposeValidateRoundtripTest, ValidationReplaysTryInvokeTrueBitsPastCap)
 {
   auto make_depth_poc_key = [](uint32_t index) {
     StorageKeyContractData key{};
@@ -1072,7 +1077,7 @@ TEST_F(ProposeValidateRoundtripTest,
 
   // Honest proposal cannot produce kMaxSavepointDepth+1 successes.
   // The child TryInvoke cap is kMaxSavepointDepth - 1 (one slot reserved
-  // for root commit).
+  // for root commit); each TryInvoke past it records a false bit.
   static constexpr uint32_t kChildCap = kMaxSavepointDepth - 1;
   {
     auto proposal_handler = make_new_system_call_handler(tx, *native_context);
@@ -1082,25 +1087,24 @@ TEST_F(ProposeValidateRoundtripTest,
               InvokeErrorCode::Deterministic);
 
     auto honest_proposal = proposal_handler.extract_proposal_data();
-    ASSERT_EQ(honest_proposal.nondeterministic_bit_count, kChildCap);
-    for (uint32_t i = 0; i < kChildCap; ++i) {
-      EXPECT_TRUE(proposal_bit(honest_proposal, i));
+    // kChildCap true bits, then false for the two attempts past the cap.
+    ASSERT_EQ(honest_proposal.nondeterministic_bit_count, kChildCap + 2);
+    for (uint32_t i = 0; i < kChildCap + 2; ++i) {
+      EXPECT_EQ(proposal_bit(honest_proposal, i), i < kChildCap);
     }
     ASSERT_TRUE(proposal_handler.abort_transaction()().has_value());
   }
 
   discard_block(BlockExecutionMode::kBlockExecutionModeValidation);
 
-  // Validation must reject the all-true malicious proposal.
+  // Validation replays the all-true proposal: every TryInvoke commits.
   auto validation_handler =
       make_new_system_call_handler_validation(tx, *native_context,
                                               make_all_true_proposal_data());
-  ASSERT_FALSE(validation_handler.root_invoke()().is_root_success())
-      << "Validation must reject an all-true bitstring past the savepoint cap";
-
-  auto commit_res = validation_handler.try_commit_transaction()();
-  ASSERT_NE(commit_res, ExecResult::ExecResultOK)
-      << "Validation must not commit the malicious over-depth child storage";
+  ASSERT_TRUE(validation_handler.root_invoke()().is_root_success())
+      << "Validation replays true bits past the savepoint cap";
+  ASSERT_EQ(validation_handler.try_commit_transaction()(),
+            ExecResult::ExecResultOK);
 
   advance_block();
 
@@ -1108,65 +1112,8 @@ TEST_F(ProposeValidateRoundtripTest,
   cap_crossing_key.contract_data_key() = make_depth_poc_key(kMaxSavepointDepth);
   auto cap_crossing_item = lookup_storage_item_from_db(
       AddressAndKey{.address = kAddrB, .key = std::move(cap_crossing_key)});
-  EXPECT_FALSE(cap_crossing_item.has_value())
-      << "Over-cap child storage must not be persisted";
-}
-
-TEST_F(ProposeValidateRoundtripTest,
-       ValidationRejectsStaleTrailingBitAtDepthCap)
-{
-  // A is tolerant: it does NOT propagate child failures, so a single dangling
-  // proposal bit reaches finalize_after_root_frame instead of short-circuiting
-  // in A's logic.
-  auto contract_a = make_contract(
-      [](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
-        for (uint32_t i = 0; i < kMaxSavepointDepth + 1; i++) {
-          CopyableInvokeInputs inputs{
-              .entrypoint_id = 0,
-              .gas_limit = UINT64_MAX,
-              .flags = std::to_underlying(InvokeFlag::TryInvoke),
-          };
-          auto r = co_await ctx.syscall<SyscallNo::kInvoke>(
-              kAddrB, std::span<const std::byte>{}, std::span<uint32_t>{},
-              inputs, CopyableInvokeOutputs{});
-          // Tolerant: propagate system errors but ignore user-level failures
-          // (including the deterministic depth-cap failure on the last try).
-          if (!r.has_value()) {
-            co_return InvokeError{InvokeErrorCode::Deterministic};
-          }
-        }
-        co_return InvokeStatus<void>{};
-      });
-  auto contract_b = make_contract(
-      [](NativeSyscallContext & /*ctx*/) -> x23::Async<InvokeStatus<void>> {
-        co_return InvokeStatus<void>{};
-      });
-
-  auto ctx = make_ab_context(std::move(contract_a), std::move(contract_b));
-  auto tx = make_invoke_a_tx(0);
-
-  // Stale-format proposal data: kMaxSavepointDepth `true` bits + one
-  // trailing `false` bit (what pre-fix proposal would have produced).
-  NondeterministicProposalData stale;
-  stale.nondeterministic_bit_count = kMaxSavepointDepth + 1;
-  size_t nbytes = (stale.nondeterministic_bit_count + 7) / 8;
-  stale.nondeterministic_bits.resize(nbytes, 0);
-  for (uint32_t i = 0; i < kMaxSavepointDepth; ++i) {
-    stale.nondeterministic_bits[i / 8] |=
-        static_cast<uint8_t>(uint8_t{1} << (i % 8));
-  }
-  // Last bit (index kMaxSavepointDepth) stays 0 -- the stale 'false'.
-
-  discard_block(BlockExecutionMode::kBlockExecutionModeValidation);
-
-  auto handler =
-      make_new_system_call_handler_validation(tx, *ctx, std::move(stale));
-  auto res = handler.root_invoke()();
-  ASSERT_FALSE(res.is_root_success())
-      << "Validation must reject when the proposal has a trailing bit that "
-         "the depth-cap branch refuses to consume";
-  EXPECT_EQ(res.result_.error().code(), InvokeErrorCode::ValidationFailure);
-  ASSERT_NE(handler.try_commit_transaction()(), ExecResult::ExecResultOK);
+  EXPECT_TRUE(cap_crossing_item.has_value())
+      << "Past-cap child storage is persisted";
 }
 
 TEST_F(ProposeValidateRoundtripTest, TryInvokeAtCapMinusOneSucceedsRoundtrip)
@@ -1215,73 +1162,13 @@ TEST_F(ProposeValidateRoundtripTest, TryInvokeAtCapMinusOneSucceedsRoundtrip)
             ExecResult::ExecResultOK);
 }
 
-// Regression guard: if a future refactor accidentally lets validation's
-// depth-cap branch consume a bit (or skips the depth-cap check entirely),
-// a proposal with many more `true` bits than the cap would silently roll
-// through. Honest proposal can never produce more than kMaxSavepointDepth
-// `true` bits.
-TEST_F(ProposeValidateRoundtripTest, ValidationRejectsExcessTrueBitsBeyondCap)
-{
-  static constexpr uint32_t kAttempts = 2 * kMaxSavepointDepth;
-  auto contract_a = make_contract(
-      [](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
-        for (uint32_t i = 0; i < kAttempts; i++) {
-          CopyableInvokeInputs inputs{
-              .entrypoint_id = 0,
-              .gas_limit = UINT64_MAX,
-              .flags = std::to_underlying(InvokeFlag::TryInvoke),
-          };
-          auto r = co_await ctx.syscall<SyscallNo::kInvoke>(
-              kAddrB, std::span<const std::byte>{}, std::span<uint32_t>{},
-              inputs, CopyableInvokeOutputs{});
-          // Tolerant: propagate system errors, ignore deterministic child
-          // failures (including the depth-cap rejection past the cap).
-          if (!r.has_value()) {
-            co_return InvokeError{InvokeErrorCode::Deterministic};
-          }
-        }
-        co_return InvokeStatus<void>{};
-      });
-  auto contract_b = make_contract(
-      [](NativeSyscallContext & /*ctx*/) -> x23::Async<InvokeStatus<void>> {
-        co_return InvokeStatus<void>{};
-      });
-
-  auto ctx = make_ab_context(std::move(contract_a), std::move(contract_b));
-  auto tx = make_invoke_a_tx(0);
-
-  // Malicious proposal: kAttempts bits, all `true`. Honest proposal could
-  // never produce more than kMaxSavepointDepth `true` bits, so any prefix
-  // longer than that must be rejected by validation.
-  NondeterministicProposalData mal;
-  mal.nondeterministic_bit_count = kAttempts;
-  size_t nbytes = (mal.nondeterministic_bit_count + 7) / 8;
-  mal.nondeterministic_bits.resize(nbytes, 0xff);
-  auto trailing = mal.nondeterministic_bit_count % 8;
-  if (trailing != 0) {
-    mal.nondeterministic_bits.back() =
-        static_cast<uint8_t>((uint8_t{1} << trailing) - 1);
-  }
-
-  discard_block(BlockExecutionMode::kBlockExecutionModeValidation);
-
-  auto handler =
-      make_new_system_call_handler_validation(tx, *ctx, std::move(mal));
-  auto res = handler.root_invoke()();
-  ASSERT_FALSE(res.is_root_success())
-      << "Validation must reject a proposal with more `true` bits than "
-         "kMaxSavepointDepth (each `true` bit corresponds to a +1 depth "
-         "increment, and depth is capped).";
-  ASSERT_NE(handler.try_commit_transaction()(), ExecResult::ExecResultOK);
-}
-
 // Nested-chain depth propagation: A -> TryInvoke(B); B ->
 // (kMaxSavepointDepth - 1) successful TryInvokes of C; C is a no-op.
-// After B's loop, B's total_try_invoke_depth_ has accumulated to
-// kMaxSavepointDepth - 1. When B's own frame finishes -- i.e., A's
-// TryInvoke of B reaches finish_frame -- depth_cap_reached() fires on B's
-// frame, so no bit is logged (proposal) or consumed (validation) for B
-// itself. A sees the TryInvoke of B as a deterministic failure.
+// After B's loop, B's frame holds kMaxSavepointDepth - 1 subtransactions.
+// When B's own frame finishes -- i.e., A's TryInvoke of B reaches
+// finish_frame -- HogDb refuses B's push in proposal, which records a false
+// bit for B; validation replays it. A sees the TryInvoke of B as a
+// deterministic failure.
 //
 // This exercises depth accumulation through a parent-child boundary
 // (B inherits depth from C), distinct from sequential siblings at one level.
@@ -1359,8 +1246,8 @@ TEST_F(ProposeValidateRoundtripTest, NestedTryInvokeChainHitsCapAtParentFrame)
   auto tx = make_invoke_a_tx(0);
 
   // Proposal: B's frame hits the cap, B's TryInvoke from A is deterministic
-  // failure, A propagates. Proposal logs exactly kChildCap bits
-  // (one per C success); none for B's own try_invoke.
+  // failure, A propagates. Proposal logs kChildCap true bits (one per C
+  // success), then a false one for B's own try_invoke.
   auto proposal_handler = make_new_system_call_handler(tx, *ctx);
   auto proposal_res = proposal_handler.root_invoke()();
   ASSERT_FALSE(proposal_res.is_root_success());
@@ -1368,13 +1255,12 @@ TEST_F(ProposeValidateRoundtripTest, NestedTryInvokeChainHitsCapAtParentFrame)
             InvokeErrorCode::Deterministic);
   auto proposal_data = proposal_handler.extract_proposal_data();
   EXPECT_EQ(proposal_data.nondeterministic_bit_count,
-            static_cast<uint32_t>(kChildCap));
+            static_cast<uint32_t>(kChildCap + 1));
   ASSERT_TRUE(proposal_handler.abort_transaction()().has_value());
 
   // Validation round-trips: A -> B -> kChildCap successful C invocations
-  // (each consuming a true bit and bumping depth via
-  // note_try_invoke_success); B's frame hits the cap; no bit
-  // consumed for B; A's TryInvoke of B fails deterministically; A propagates.
+  // (each consuming a true bit); B's own TryInvoke consumes the false bit and
+  // fails; A propagates.
   discard_block(BlockExecutionMode::kBlockExecutionModeValidation);
   auto validation_handler =
       make_new_system_call_handler_validation(tx, *ctx, proposal_data);
@@ -3095,6 +2981,342 @@ TEST_F(ProposeValidateRoundtripTest,
       << "Block close must reject the fabricated peek observation, which no "
          "insert in the block matches";
 }
+
+// --- Storage reservation of a queue change that narrowing made exclusive ---
+//
+// kNarrowOwner holds a 40-byte bytestring at K (12400). One transaction rooted
+// at kAddrA replaces it with a one-entry queue (12008) in two calls; which of
+// them are TryInvoke children decides whether the proposer's queue change is
+// exclusive. The proposer has to reserve for it what a validator's single,
+// shared push reserves.
+
+namespace {
+
+constexpr ContractAddress kNarrowOwner =
+    NativeContractTestFramework::make_contract_address(2);
+constexpr std::string_view kNarrowKeyName = "narrowq";
+constexpr StorageKeyContractData kNarrowKey =
+    NativeContractTestFramework::make_storage_key(kNarrowKeyName);
+
+// What the shared lock reserves for the queue change, and what the bytestring
+// it replaces cost: the exclusive lock used to reserve max(12008 - 12400, 0).
+constexpr int64_t kNarrowQueuePrice = 12008;
+constexpr int64_t kNarrowBytestringPrice = 12400;
+
+// kNarrowOwner methods. All of them act on K.
+enum NarrowOwnerMethod : Runtime::MethodID {
+  kNarrowDelete = 0,
+  kNarrowInsert = 1,
+  kNarrowWriteBytestring = 2,
+  kNarrowDeleteAndSetNNInt = 3,
+  kNarrowDeleteAndInsert = 4,
+};
+
+struct NarrowStep {
+  Runtime::MethodID owner_method;
+  bool try_invoke;
+};
+
+// The two calls the root frame makes, in order.
+struct NarrowRoute {
+  std::string_view name;
+  std::array<NarrowStep, 2> steps;
+  // Whether the queue insert itself runs in a TryInvoke child. If it does, a
+  // push the owner cannot pay for rolls that child back and the transaction
+  // goes on without the queue; otherwise it fails the root commit.
+  bool insert_in_try_invoke;
+};
+
+// Lets gtest name the route in a failure.
+void
+PrintTo(NarrowRoute const &route, std::ostream *os) // NOLINT
+{
+  *os << route.name;
+}
+
+constexpr std::array kNarrowRoutes = {
+    // The proposer's root push narrows the queue change against a Deletion.
+    NarrowRoute{.name = "DeletionInTryInvoke",
+                .steps = {{{.owner_method = kNarrowDelete, .try_invoke = true},
+                           {.owner_method = kNarrowInsert,
+                            .try_invoke = false}}},
+                .insert_in_try_invoke = false},
+    // ... against a bytestring write.
+    NarrowRoute{.name = "BytestringInTryInvoke",
+                .steps = {{{.owner_method = kNarrowWriteBytestring,
+                            .try_invoke = true},
+                           {.owner_method = kNarrowDeleteAndInsert,
+                            .try_invoke = false}}},
+                .insert_in_try_invoke = false},
+    // ... against an nnint128 write.
+    NarrowRoute{.name = "NNIntInTryInvoke",
+                .steps = {{{.owner_method = kNarrowDeleteAndSetNNInt,
+                            .try_invoke = true},
+                           {.owner_method = kNarrowDeleteAndInsert,
+                            .try_invoke = false}}},
+                .insert_in_try_invoke = false},
+    // The second child's push narrows the queue change against a Deletion,
+    // and the root push narrows it again against that exclusive queue change.
+    NarrowRoute{.name = "DeletionThenInsertInTryInvoke",
+                .steps = {{{.owner_method = kNarrowDelete, .try_invoke = true},
+                           {.owner_method = kNarrowInsert,
+                            .try_invoke = true}}},
+                .insert_in_try_invoke = true},
+    // Control: without TryInvoke the proposer pushes once, like a validator.
+    NarrowRoute{.name = "NoTryInvoke",
+                .steps = {{{.owner_method = kNarrowDelete, .try_invoke = false},
+                           {.owner_method = kNarrowInsert,
+                            .try_invoke = false}}},
+                .insert_in_try_invoke = false},
+};
+
+} // namespace
+
+// Parameterized by the route and by the owner's balance at block start.
+// NOLINTNEXTLINE(misc-use-internal-linkage)
+class NarrowedQueueReservationTest
+  : public ProposeValidateRoundtripTest,
+    public ::testing::WithParamInterface<std::tuple<NarrowRoute, int64_t>> {
+protected:
+  void SetUp() override
+  {
+    ProposeValidateRoundtripTest::SetUp();
+    auto owner_xdr = make_native_contract(2);
+    write_contract(owner_xdr);
+    write_deployment(kNarrowOwner, owner_xdr);
+
+    WireStorageItem stored(StorageItemType::kItemTypeBytestring);
+    stored.bytestring() = make_bytestring(std::string(40, 'b'));
+    write_item(make_contract_data_addrkey(kNarrowOwner, kNarrowKeyName),
+               stored);
+    setup_grant_storage_token(kNarrowOwner, std::get<int64_t>(GetParam()));
+  }
+
+  static bool ok(HostFnStatus<SyscallErrorCode> const &res)
+  {
+    return res.has_value() &&
+           res.value() == SyscallErrorCode::kSyscallErrorCodeNone;
+  }
+
+  static x23::Async<bool> delete_key(NativeSyscallContext &ctx)
+  {
+    co_return ok(co_await ctx.syscall<SyscallNo::kDeleteObject>(kNarrowKey));
+  }
+
+  static x23::Async<bool> insert_entry(NativeSyscallContext &ctx)
+  {
+    uint8_t entry = 0x51;
+    co_return ok(co_await ctx.syscall<SyscallNo::kRetrocausalQueueInsert>(
+        kNarrowKey, std::as_bytes(std::span(&entry, 1))));
+  }
+
+  static InvokeStatus<void> status_of(bool succeeded)
+  {
+    if (!succeeded) {
+      return InvokeError{InvokeErrorCode::Deterministic};
+    }
+    return {};
+  }
+
+  static std::unique_ptr<NativeContract> make_owner_contract()
+  {
+    std::unordered_map<Runtime::MethodID, NativeContract::function_t> owner;
+    owner.emplace(kNarrowDelete,
+                  [](NativeSyscallContext &ctx)
+                      -> x23::Async<InvokeStatus<void>> {
+                    co_return status_of(co_await delete_key(ctx));
+                  });
+    owner.emplace(kNarrowInsert,
+                  [](NativeSyscallContext &ctx)
+                      -> x23::Async<InvokeStatus<void>> {
+                    co_return status_of(co_await insert_entry(ctx));
+                  });
+    owner.emplace(kNarrowWriteBytestring,
+                  [](NativeSyscallContext &ctx)
+                      -> x23::Async<InvokeStatus<void>> {
+                    co_return status_of(
+                        ok(co_await ctx.syscall<SyscallNo::kBytestringSet>(
+                            kNarrowKey,
+                            std::as_bytes(std::span(std::string_view("x"))))));
+                  });
+    owner.emplace(
+        kNarrowDeleteAndSetNNInt,
+        [](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
+          if (!co_await delete_key(ctx)) {
+            co_return status_of(false);
+          }
+          int128_t set_value = 7;
+          co_return status_of(
+              ok(co_await ctx.syscall<SyscallNo::kNonnegativeIntSetAdd>(
+                  kNarrowKey, &set_value, 0)));
+        });
+    owner.emplace(kNarrowDeleteAndInsert,
+                  [](NativeSyscallContext &ctx)
+                      -> x23::Async<InvokeStatus<void>> {
+                    if (!co_await delete_key(ctx)) {
+                      co_return status_of(false);
+                    }
+                    co_return status_of(co_await insert_entry(ctx));
+                  });
+    return std::make_unique<NativeContract>(std::move(owner));
+  }
+
+  // kAddrA's only method makes the route's two calls and records, per call,
+  // whether the child frame returned (a TryInvoke child whose push conflicts
+  // is rolled back and reports otherwise).
+  std::unique_ptr<NativeContext> make_context(NarrowRoute const &route)
+  {
+    auto driver = make_contract([this,
+                                 steps = route.steps](NativeSyscallContext &ctx)
+                                    -> x23::Async<InvokeStatus<void>> {
+      for (auto const &step : steps) {
+        CopyableInvokeInputs inputs{
+            .entrypoint_id = step.owner_method,
+            .gas_limit = UINT64_MAX,
+            .flags = static_cast<InvokeFlagSet>(std::to_underlying(
+                step.try_invoke ? InvokeFlag::TryInvoke : InvokeFlag::None)),
+        };
+        CopyableInvokeOutputs outputs{};
+        auto res = co_await ctx.syscall<SyscallNo::kInvoke>(
+            kNarrowOwner, std::span<const std::byte>{}, std::span<uint32_t>{},
+            inputs, outputs);
+        if (!ok(res)) {
+          co_return InvokeError{InvokeErrorCode::Deterministic};
+        }
+        children_returned_.push_back(outputs.frame_status ==
+                                     InvocationFrameStatusCode::Return);
+      }
+      co_return InvokeStatus<void>{};
+    });
+    std::unordered_map<int32_t, std::unique_ptr<NativeContract>> contract_map;
+    contract_map.emplace(0, std::move(driver));
+    contract_map.emplace(2, make_owner_contract());
+    return std::make_unique<NativeContext>(std::move(contract_map));
+  }
+
+  int64_t owner_balance()
+  {
+    auto balance = lookup_storage_item_from_db(
+        make_free_native_token_balance_addrkey(kNarrowOwner));
+    if (!balance.has_value()) {
+      ADD_FAILURE() << "the owner has no balance item";
+      return -1;
+    }
+    return static_cast<int64_t>(from_xdr(balance->nnint()));
+  }
+
+  std::optional<StorageItemType> stored_type()
+  {
+    auto item = lookup_storage_item_from_db(
+        make_contract_data_addrkey(kNarrowOwner, kNarrowKeyName));
+    if (!item.has_value()) {
+      return std::nullopt;
+    }
+    return item->type();
+  }
+
+  // Per call of the most recent run of the transaction, whether the child
+  // frame returned.
+  std::vector<bool> children_returned_;
+};
+
+// The proposer runs the transaction and the validator replays whatever the
+// proposer committed, with the proposal data the proposer produced. They have
+// to agree: a transaction the proposer commits must commit on the validator
+// and leave the same state. That requires the proposer to reserve the shared
+// price for the queue change, so an owner that cannot pay it does not get the
+// queue, and an owner that can pay it is charged the difference between the
+// two items exactly as before.
+TEST_P(NarrowedQueueReservationTest, ProposerCommitsOnlyWhatValidatorsAccept)
+{
+  auto const &[route, balance_at_start] = GetParam();
+  const bool can_pay = balance_at_start >= kNarrowQueuePrice;
+  auto ctx = make_context(route);
+  auto tx = make_invoke_a_tx(0);
+
+  // === Proposal ===
+  ExecResult proposed = ExecResult::ExecResultUnrecoverable;
+  NondeterministicProposalData proposal_data;
+  {
+    auto handler = make_new_system_call_handler(tx, *ctx);
+    ASSERT_TRUE(handler.root_invoke()().is_root_success());
+    proposal_data = handler.extract_proposal_data();
+    proposed = handler.try_commit_transaction()();
+  }
+  const std::vector<bool> proposed_children = children_returned_;
+  ASSERT_EQ(proposed_children.size(), route.steps.size());
+
+  // Whether the proposer's block gives the owner the queue.
+  const bool queue_proposed =
+      proposed == ExecResult::ExecResultOK && proposed_children[1];
+  EXPECT_EQ(queue_proposed, can_pay)
+      << "the proposer must hand the queue to exactly the owners that can "
+         "pay the reservation a validator requires for it; it returned "
+      << x23::show(proposed);
+
+  if (can_pay) {
+    EXPECT_EQ(proposed, ExecResult::ExecResultOK);
+    EXPECT_TRUE(proposed_children[0]);
+  }
+  else if (route.insert_in_try_invoke) {
+    // Only the child that inserts is rolled back.
+    EXPECT_EQ(proposed, ExecResult::ExecResultOK);
+    EXPECT_TRUE(proposed_children[0]);
+  }
+  else {
+    EXPECT_EQ(proposed, ExecResult::ExecResultTxNonDeterministicError);
+  }
+
+  StorageShortHash proposal_hash =
+      discard_block(BlockExecutionMode::kBlockExecutionModeValidation);
+
+  // === Validation: replay what the proposer committed ===
+  if (proposed == ExecResult::ExecResultOK) {
+    children_returned_.clear();
+    auto handler =
+        make_new_system_call_handler_validation(tx, *ctx, proposal_data);
+    ASSERT_TRUE(handler.root_invoke()().is_root_success());
+    EXPECT_EQ(handler.try_commit_transaction()(), ExecResult::ExecResultOK)
+        << "the validator refuses a transaction the proposer committed";
+    EXPECT_EQ(children_returned_, proposed_children);
+  }
+
+  // Commit the validation block, so that the state it leaves can be read.
+  StorageShortHash validation_hash =
+      advance_block(BlockExecutionMode::kBlockExecutionModeProposal);
+  EXPECT_TRUE(proposal_hash == validation_hash)
+      << "proposal and validation must commit identical state";
+
+  if (can_pay) {
+    // The queue (12008) replaced the bytestring (12400).
+    EXPECT_EQ(stored_type(), StorageItemType::kItemTypeRetrocausalQueue);
+    EXPECT_EQ(owner_balance(),
+              balance_at_start + kNarrowBytestringPrice - kNarrowQueuePrice);
+  }
+  else if (route.insert_in_try_invoke) {
+    // The deletion committed without the insert.
+    EXPECT_EQ(stored_type(), std::nullopt);
+    EXPECT_EQ(owner_balance(), balance_at_start + kNarrowBytestringPrice);
+  }
+  else {
+    // Nothing committed.
+    EXPECT_EQ(stored_type(), StorageItemType::kItemTypeBytestring);
+    EXPECT_EQ(owner_balance(), balance_at_start);
+  }
+}
+
+// 5000 is the balance of the report; 12007 and 12008 sit on either side of the
+// shared reservation.
+INSTANTIATE_TEST_SUITE_P(
+    NarrowedQueueReservation, NarrowedQueueReservationTest,
+    ::testing::Combine(::testing::ValuesIn(kNarrowRoutes),
+                       ::testing::Values(int64_t{5000}, int64_t{12007},
+                                         int64_t{12008}, int64_t{1'000'000})),
+    [](testing::TestParamInfo<std::tuple<NarrowRoute, int64_t>> const &info) {
+      return std::format("{}_OwnerHolds{}",
+                         std::get<NarrowRoute>(info.param).name,
+                         std::get<int64_t>(info.param));
+    });
 
 // NOLINTEND(bugprone-exception-escape)
 } // namespace hogd

@@ -27,12 +27,12 @@ target_include_directories(
 
 add_executable(
   direct_rpc_test
-  direct_rpc_test_main.cc
   $<TARGET_OBJECTS:direct_rpc_test_objects>
 )
 
 target_link_libraries(
   direct_rpc_test
+  hog_exec_test_main
   runtime_test_lib
   storage_cost
   model_checker

@@ -28,11 +28,11 @@ add_dependencies(
 
 add_executable(
   view_test
-  view_test_main.cc
   $<TARGET_OBJECTS:view_test_objects>
 )
 target_link_libraries(
   view_test
+  hog_exec_test_main
   view
   runtime_test_lib
   GTest::gtest

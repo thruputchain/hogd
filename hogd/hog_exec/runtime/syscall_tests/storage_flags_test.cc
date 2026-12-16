@@ -30,7 +30,6 @@
 #include "hogd/hog_exec/runtime/runtime.h"
 #include "invoke_args.hh"
 #include "invoke_flag.hh"
-#include "rpc_types.hh"
 #include "storage_item.hh"
 #include "syscall.hh"
 #include "syscall_error.hh"
@@ -410,12 +409,6 @@ run_step(NativeSyscallContext &ctx, Step const &step)
 // NOLINTNEXTLINE(misc-use-internal-linkage)
 class StorageFlagsTest : public ::testing::Test,
                          public NativeContractTestFramework {
-public:
-  StorageFlagsTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
 protected:
   void SetUp() override
   {

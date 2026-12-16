@@ -73,10 +73,10 @@ View::run_view_transaction(StorageSnapshotCache &snapshot_cache,
   // limit, as MintAuthToken decodes the tokens it mints.
   std::vector<RegisteredAuthToken> forwarded_tokens;
   try {
-    for (auto const &bytes : query.forwarded_tokens) {
+    for (auto const &token : query.forwarded_tokens) {
       x23::deserialize(
           &forwarded_tokens.emplace_back(),
-          x23::BufView{bytes.data(), bytes.size()},
+          x23::BufView{token.bytes.data(), token.bytes.size()},
           size_t{syscall_handler.config_params().max_auth_token_depth});
     }
   } catch (x23::XdrException const &) {

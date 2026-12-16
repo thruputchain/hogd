@@ -75,6 +75,38 @@ The metrics scripts in `scripts/` still clone `groundhogchain/metrics_history`;
 they run only from `thruputchain/benchmarks`, which supplies its own
 credentials.
 
+## Dependency and workflow checks
+
+hogd builds two Rust workspaces with their own lockfiles: `hogd/rust` and
+`built_contracts`. `rust-dependencies.yml` checks both, and every workflow
+that builds Rust (the C++ CI, macOS, tidy, test_bindings, mldsa_diff) calls
+it and waits for it before building anything:
+
+- `dependency-policy` (the shared `rust-dependency-policy` workflow) runs
+  cargo-deny against both workspaces with `hogd/rust/deny.toml` (advisories,
+  licenses, sources, bans), and the release cooldown check against each.
+  `audit.yml` repeats the advisory check daily and files a tracking issue
+  when it fails.
+- The cooldown check fails when a lockfile takes a crate release younger than
+  the 8 days in the workspace's `.cargo/cooldown.toml`. To take a release
+  sooner (a security fix), add an `[[allow.exact]]` entry with a removal date
+  to its `.cargo/cooldown-allowlist.toml`. First-party `thruput-*` crates are
+  exempt, as in thruput-sdk-rs; `habitrail rust policy --fix` (rusthog)
+  keeps that block in step with each Cargo.lock.
+
+`built_contracts` needs its `integration_test_contracts` submodule and its
+nightly toolchain for either check.
+
+Dependabot proposes grouped weekly updates for `hogd/rust`, `built_contracts`
+and the Actions used here, after the same cooldown, which first-party
+`thruput-*` crates skip. `built_contracts` still moves to each SDK release as
+it ships; Dependabot keeps the rest of its lockfile from going stale.
+
+`workflow-lint.yml` runs actionlint (with shellcheck), pyflakes and zizmor.
+Every external action is pinned to a commit SHA. Exceptions go in
+`.github/actionlint.yaml`, `.github/zizmor.yml`, or an inline
+`# zizmor: ignore[<audit>]` comment that says why.
+
 ## Cluster workflows
 
 Nothing in this repository runs on the self-hosted hog runners. Everything

@@ -62,7 +62,6 @@
 #include "pagination.hh"
 #include "transaction.hh"
 #include "types.hh"
-#include "x23/async.h"
 #include "x23/fastclock.h"
 #include "x23/serialize.h"
 #include "x23/vec.h"
@@ -89,6 +88,11 @@ indexer_options(rocksdb::CompressionType compression_algorithm)
   table_options.cache_index_and_filter_blocks = false;
   options.table_factory.reset(
       rocksdb::NewBlockBasedTableFactory(table_options));
+
+  // One large block is a single huge WriteBatch; create and reopen share these.
+  options.write_buffer_size = 256_MiB;
+  options.max_write_buffer_number = 6;
+  options.target_file_size_base = 256_MiB;
   return options;
 }
 
@@ -537,14 +541,6 @@ IndexDB::make_new(const std::filesystem::path &path,
 
   auto options = indexer_options(compression_algorithm);
   options.create_if_missing = true;
-
-  // Performance optimizations for bulk loading
-  // Increase write buffer size for better SST file writing performance
-  options.write_buffer_size = 256_MiB; // 256 MB (default is 64 MB)
-  // Increase target file size for larger SST files (better for bulk loading)
-  options.target_file_size_base = 256_MiB; // 256 MB (default is 64 MB)
-  // Allow more write buffers in memory
-  options.max_write_buffer_number = 6; // default is 2
 
   rocksdb::DB *db_ptr = nullptr;
 
@@ -1294,22 +1290,21 @@ IndexDB::initialize_epoch(const IndexerOutboxOrigin &origin)
   return epoch_success(IndexerEpochOutcome::IndexerEpochInitialized, progress);
 }
 
-x23::Async<IndexerBlockApplyResult>
-IndexDB::apply_committed_block(IndexerOutboxOrigin origin,
-                               IndexerCommittedBlock block)
+IndexerBlockApplyResult
+IndexDB::apply_committed_block(const IndexerOutboxOrigin &origin,
+                               const IndexerCommittedBlock &block)
 {
   {
     std::lock_guard g(ingest_mutex_);
     if (!is_open()) {
-      co_return apply_failure(
+      return apply_failure(
           IndexerBlockApplyOutcome::IndexerBlockInternalFailure,
           "indexer database is not open");
     }
     if (!durable_progress_ || !xdr_equal(durable_progress_->origin, origin)) {
-      co_return apply_failure(
-          IndexerBlockApplyOutcome::IndexerBlockOriginMismatch,
-          durable_progress_ ? "outbox origin mismatch"
-                            : "outbox epoch is uninitialized");
+      return apply_failure(IndexerBlockApplyOutcome::IndexerBlockOriginMismatch,
+                           durable_progress_ ? "outbox origin mismatch"
+                                             : "outbox epoch is uninitialized");
     }
   }
   if (apply_validation_test_hook_) {
@@ -1317,15 +1312,14 @@ IndexDB::apply_committed_block(IndexerOutboxOrigin origin,
   }
   try {
     if (auto valid = check_committed_block_shape(block); !valid) {
-      co_return apply_failure(
+      return apply_failure(
           IndexerBlockApplyOutcome::IndexerBlockContentConflict, valid.error());
     }
-    co_return apply_validated_committed_block(origin, block);
+    return apply_validated_committed_block(origin, block);
   } catch (const std::exception &e) {
     error("failed to validate/apply committed indexer block: {}", e.what());
-    co_return apply_failure(
-        IndexerBlockApplyOutcome::IndexerBlockInternalFailure,
-        "internal committed block failure");
+    return apply_failure(IndexerBlockApplyOutcome::IndexerBlockInternalFailure,
+                         "internal committed block failure");
   }
 }
 
@@ -1447,31 +1441,13 @@ IndexDB::apply_validated_committed_block(const IndexerOutboxOrigin &origin,
                         .kind = IndexerKeyFormat::kRootTx,
                         .sequence = 0});
     };
-    // Keep point lookups in input order so conflicts with stored rows take
-    // precedence over duplicate hashes within the candidate block.
-    for (size_t i = 0; i < events.size(); ++i) {
-      const TxEventLog &event_log = events[i];
-      IndexerKeyFormat::make_tx_key(key, event_log.tx_hash);
-
-      std::string existing;
-      const rocksdb::Status existing_status =
-          db_->Get(rocksdb::ReadOptions(), tx_cf_handle_, key, &existing);
-      if (!existing_status.IsNotFound()) {
-        if (!existing_status.ok()) {
-          error("failed to check existing transaction row: {}",
-                existing_status.ToString());
-          return apply_failure(
-              IndexerBlockApplyOutcome::IndexerBlockInternalFailure,
-              "failed to inspect transaction index");
-        }
-        return apply_failure(
-            IndexerBlockApplyOutcome::IndexerBlockContentConflict,
-            "committed transaction hash already exists at another height");
-      }
-
-      if (!order_puts) {
+    // Committed tx hashes are unique: hog-db's replay cache consumes each
+    // uniquifier, and the block identity check above catches replayed heights.
+    if (!order_puts) {
+      for (size_t i = 0; i < events.size(); ++i) {
+        IndexerKeyFormat::make_tx_key(key, events[i].tx_hash);
         batch.Put(tx_cf_handle_, key,
-                  make_tx_value(height, bodies[i], event_log));
+                  make_tx_value(height, bodies[i], events[i]));
         visit_contract_rows(i, put_contract);
       }
     }
@@ -2143,15 +2119,6 @@ valid_event_position(const IndexDB::TxRecord &record, const Position &position,
          valid_event(record.events.events[position.seq]);
 }
 
-bool
-valid_root_position(const IndexDB::TxRecord &record, const Position &position,
-                    const ContractAddress &address)
-{
-  return position.seq == 0 && record.height == position.block &&
-         valid_tx_record(record, position.tx, true) &&
-         record.tx.signed_tx.tx.invocation.invoked_address == address;
-}
-
 // Resolves a query's anchor to the block height a scan starts from, or
 // nullopt when the anchor/order combination selects nothing and the
 // caller returns an empty page.  A height below the retained range
@@ -2704,10 +2671,6 @@ IndexDB::get_transactions_by_address(AddressTransactionQuery const &query) const
     if (!*exists) {
       return IndexerError(IndexerErrorCode::kInvalidCursor);
     }
-    auto record = get_tx_record(cursor_pos.tx);
-    if (!record || !valid_root_position(*record, cursor_pos, query.address)) {
-      return IndexerError(IndexerErrorCode::kInternal);
-    }
   }
 
   ContractIter iter(db_.get(), contract_cf_handle_, query.address, order,
@@ -2720,14 +2683,8 @@ IndexDB::get_transactions_by_address(AddressTransactionQuery const &query) const
   Position last_emitted{};
   bool any_emitted = false;
   while (page.refs.size() < limit && iter.has_current()) {
+    // Refs come from the ROOT_TX key; tx_index rows are never read here.
     Position const pos = iter.current();
-    auto record = get_tx_record(pos.tx);
-    if (!record || !valid_root_position(*record, pos, query.address)) {
-      error("get_transactions_by_address: inconsistent root projection for {} "
-            "at block {}",
-            HexArray(pos.tx).str(), static_cast<int64_t>(pos.block));
-      return IndexerError(IndexerErrorCode::kInternal);
-    }
     TransactionRef ref;
     ref.tx_hash = pos.tx;
     ref.height = pos.block;

@@ -4,10 +4,12 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstring>
 #include <functional>
+#include <latch>
 #include <limits>
 #include <memory>
 #include <set>
@@ -26,6 +28,7 @@
 #include "contract.hh"
 #include "db_conflict.hh"
 #include "db_sched.hh"
+#include "hogd/base/network_config_params.h"
 #include "retrocausal_queue.hh"
 #include "rpc_types.hh"
 #include "storage_cost.hh"
@@ -39,6 +42,7 @@
 #include "hogd/base/perthread_arc.h"
 #include "hogd/base/xdr_util.h" // IWYU pragma: keep
 #include "hogd/crypto/lthash16.h"
+#include "hogd/db_shard_routing/shard_routing.h"
 #include "hogd/genesis/genesis_constants.h"
 #include "hogd/hog_db/auth_change_subscription_manager.h"
 #include "hogd/hog_db/background_commit_worker.h"
@@ -52,7 +56,6 @@
 #include "hogd/storage_cost/storage_cost_model.h"
 #include "precompiles.hh"
 
-#include "hog_exec_constants.hh"
 #include "hogd/base/io.h"
 #include "hogd/base/span.h"
 #include "hogd/base/status.h"
@@ -129,8 +132,7 @@ protected:
 
     PerThreadARC<BlockTX> block_tx(
         db_, cost_model_, background_commit_worker_, height,
-        BlockExecutionMode::kBlockExecutionModeProposal,
-        static_cast<uint32_t>(kMaxSavepointDepth));
+        BlockExecutionMode::kBlockExecutionModeProposal, NetworkConfigParams{});
     ASSERT_TRUE(block_tx.try_acquire_reference());
     InvokeTX invoke_tx(block_tx);
 
@@ -155,8 +157,7 @@ protected:
 
     PerThreadARC<BlockTX> block_tx(
         db_, cost_model_, background_commit_worker_, height,
-        BlockExecutionMode::kBlockExecutionModeProposal,
-        static_cast<uint32_t>(kMaxSavepointDepth));
+        BlockExecutionMode::kBlockExecutionModeProposal, NetworkConfigParams{});
     bool acquired_reference = block_tx.try_acquire_reference();
     EXPECT_TRUE(acquired_reference);
     if (!acquired_reference) {
@@ -401,6 +402,110 @@ TEST_F(HogDbTest, ContractCodeChunkedItemsEmitHeadLast)
   EXPECT_EQ(emitted.back().second, kContractCodeChunkedHead);
 }
 
+TEST_F(HogDbTest, ContractRefcountMissingRowReadsZero)
+{
+  SHA256Hash hash{};
+  hash[0] = 0xD0;
+  auto count = db_.read_contract_refcount(hash);
+  ASSERT_TRUE(count);
+  EXPECT_EQ(*count, 0U);
+}
+
+TEST_F(HogDbTest, ContractRefcountRoundtrip)
+{
+  SHA256Hash hash{};
+  hash[0] = 0xD1;
+  for (uint64_t count : {uint64_t{1}, uint64_t{3}, uint64_t{1} << 40,
+                         std::numeric_limits<uint64_t>::max()}) {
+    ASSERT_TRUE(db_.write_contract_refcount(hash, count)) << count;
+    auto read = db_.read_contract_refcount(hash);
+    ASSERT_TRUE(read) << count;
+    EXPECT_EQ(*read, count);
+  }
+
+  // Refcounts are keyed by code hash alone.
+  SHA256Hash other = hash;
+  other[1] = 1;
+  auto read_other = db_.read_contract_refcount(other);
+  ASSERT_TRUE(read_other);
+  EXPECT_EQ(*read_other, 0U);
+}
+
+// The row feeds the db_hash, so its bytes are fixed: a kContractRefcount row
+// holding the count as a little-endian uint64 at (kContractRefcount || hash).
+TEST_F(HogDbTest, ContractRefcountRowIsLittleEndianUint64)
+{
+  SHA256Hash hash{};
+  hash[0] = 0xD2;
+  constexpr uint64_t kCount = 0x0102030405060708ULL;
+  ASSERT_TRUE(db_.write_contract_refcount(hash, kCount));
+
+  auto key = make_contract_refcount_key(hash);
+  ASSERT_EQ(key.size(), sizeof(SHA256Hash) + 1);
+  EXPECT_EQ(static_cast<Prefix>(key[0]), Prefix::kContractRefcount);
+  EXPECT_TRUE(std::ranges::equal(std::span(key).subspan(1),
+                                 std::as_bytes(std::span(hash))));
+
+  auto raw = db_.get_ramdb().get(std::as_bytes(std::span(key)));
+  ASSERT_TRUE(raw);
+  EXPECT_EQ(raw->type, kContractRefcount);
+  const std::array<std::byte, 8> expected{std::byte{8}, std::byte{7},
+                                          std::byte{6}, std::byte{5},
+                                          std::byte{4}, std::byte{3},
+                                          std::byte{2}, std::byte{1}};
+  EXPECT_TRUE(std::ranges::equal(raw->value, expected));
+}
+
+// A count of zero has one encoding, no row, so a refcount that returns to
+// zero leaves the db_hash where it would be had the row never existed.
+TEST_F(HogDbTest, ContractRefcountZeroRemovesRow)
+{
+  SHA256Hash hash{};
+  hash[0] = 0xD3;
+  const StorageLongHash empty_hash = db_.compute_full_db_hash();
+
+  ASSERT_TRUE(db_.write_contract_refcount(hash, 5));
+  EXPECT_NE(db_.compute_full_db_hash(), empty_hash);
+
+  ASSERT_TRUE(db_.write_contract_refcount(hash, 0));
+  auto key = make_contract_refcount_key(hash);
+  auto raw = db_.get_ramdb().get(std::as_bytes(std::span(key)));
+  ASSERT_FALSE(raw);
+  EXPECT_EQ(raw.error(), HogDbCode::kNotFound);
+  auto count = db_.read_contract_refcount(hash);
+  ASSERT_TRUE(count);
+  EXPECT_EQ(*count, 0U);
+  EXPECT_EQ(db_.compute_full_db_hash(), empty_hash);
+
+  // Zeroing a missing row is a no-op.
+  ASSERT_TRUE(db_.write_contract_refcount(hash, 0));
+  EXPECT_EQ(db_.compute_full_db_hash(), empty_hash);
+}
+
+TEST_F(HogDbTest, ContractRefcountNonCanonicalRowIsCorruption)
+{
+  SHA256Hash hash{};
+  hash[0] = 0xD4;
+  auto key = make_contract_refcount_key(hash);
+  auto key_span = std::as_bytes(std::span(key));
+
+  auto expect_corrupt = [&](uint8_t type, std::span<const std::byte> value) {
+    ASSERT_TRUE(db_.get_ramdb().put(key_span, type, value));
+    auto count = db_.read_contract_refcount(hash);
+    ASSERT_FALSE(count);
+    EXPECT_EQ(count.error(), HogDbCode::kCorruption);
+  };
+
+  // Zero is stored as no row.
+  expect_corrupt(kContractRefcount, std::array<std::byte, sizeof(uint64_t)>{});
+  // Right width, wrong type.
+  std::array<std::byte, sizeof(uint64_t)> one{};
+  one.front() = std::byte{1};
+  expect_corrupt(kNNInt128, one);
+  // Right type, wrong width: the 16-byte int128 encoding of 1.
+  expect_corrupt(kContractRefcount, int128_to_xdr_bytes(1));
+}
+
 TEST_F(HogDbTest, DataAccessObject)
 {
   //
@@ -595,7 +700,7 @@ TEST_F(HogDbTest, NegativeBaseConcurrentAddsPersistMaxValue)
 {
   constexpr int128_t kBaseValue = -100;
   ItemKey item_key = make_key(kAddress + 22, 7);
-  LockContext ctx(&db_, BlockHeight{1}, item_key, &cost_model_);
+  LockContext ctx(&db_, BlockHeight{1}, item_key, &cost_model_, nullptr);
   NNInt128Lock lock(kBaseValue);
 
   NNInt128 large_add(kBaseValue, std::numeric_limits<int128_t>::max());
@@ -643,8 +748,7 @@ TEST_F(HogDbTest, NativeTokenAgeWrittenOnDeployment)
   BlockHeight height = 1;
   PerThreadARC<BlockTX> block_tx(
       db_, cost_model_, background_commit_worker_, height,
-      BlockExecutionMode::kBlockExecutionModeProposal,
-      static_cast<uint32_t>(kMaxSavepointDepth));
+      BlockExecutionMode::kBlockExecutionModeProposal, NetworkConfigParams{});
 
   ASSERT_TRUE(block_tx.try_acquire_reference());
   InvokeTX invoke_tx(block_tx);
@@ -706,7 +810,7 @@ TEST_F(HogDbTest, ItemChangeReplayCache)
   ItemLock lock(0);
 
   {
-    LockContext ctx(&db_, height, rckey, &cost_model_);
+    LockContext ctx(&db_, height, rckey, &cost_model_, nullptr);
     auto r = lock.try_atomic_change_lock(nullptr, &c1, ctx);
     ASSERT_TRUE(r);
     auto commit_cost = lock.commit_change(c1, ctx);
@@ -744,7 +848,7 @@ TEST_F(HogDbTest, ItemChangeReplayCache)
   ItemLock lock2(snapshot_result->first);
 
   {
-    LockContext ctx(&db_, height, rckey, &cost_model_);
+    LockContext ctx(&db_, height, rckey, &cost_model_, nullptr);
 
     // height is now 10, 101 expired, and it shouldn't be possible to re-add it
     ItemChange c2(ReplayCacheIt(Uniquifier(height, 101)));
@@ -802,7 +906,7 @@ TEST_F(HogDbTest, ReplayCacheMaxExpiryHeightStageAndApply)
   ItemChange c(ReplayCacheIt(Uniquifier(kMaxHeight, 7)));
   ItemLock lock(0);
 
-  LockContext ctx(&db_, current_height, rckey, &cost_model_);
+  LockContext ctx(&db_, current_height, rckey, &cost_model_, nullptr);
   ASSERT_TRUE(lock.try_atomic_change_lock(nullptr, &c, ctx));
   ASSERT_TRUE(lock.commit_change(c, ctx).has_value());
 
@@ -836,8 +940,7 @@ TEST_F(HogDbTest, BalanceTransferReducesByCost)
   BlockHeight height = 1;
   PerThreadARC<BlockTX> block_tx(
       db_, cost_model_, background_commit_worker_, height,
-      BlockExecutionMode::kBlockExecutionModeProposal,
-      static_cast<uint32_t>(kMaxSavepointDepth));
+      BlockExecutionMode::kBlockExecutionModeProposal, NetworkConfigParams{});
 
   ASSERT_TRUE(block_tx.try_acquire_reference());
   InvokeTX invoke_tx(block_tx);
@@ -896,8 +999,7 @@ TEST_F(HogDbTest, DuplicateBytestringRefundNearMaxBalanceCommits)
   BlockHeight height = 1;
   PerThreadARC<BlockTX> block_tx(
       db_, cost_model_, background_commit_worker_, height,
-      BlockExecutionMode::kBlockExecutionModeProposal,
-      static_cast<uint32_t>(kMaxSavepointDepth));
+      BlockExecutionMode::kBlockExecutionModeProposal, NetworkConfigParams{});
 
   ASSERT_TRUE(block_tx.try_acquire_reference());
   InvokeTX first(block_tx);
@@ -950,8 +1052,7 @@ TEST_F(HogDbTest, DuplicateBytestringRefundLeavesAddCapacityForLaterTransfer)
   BlockHeight height = 1;
   PerThreadARC<BlockTX> block_tx(
       db_, cost_model_, background_commit_worker_, height,
-      BlockExecutionMode::kBlockExecutionModeProposal,
-      static_cast<uint32_t>(kMaxSavepointDepth));
+      BlockExecutionMode::kBlockExecutionModeProposal, NetworkConfigParams{});
 
   // Two same-value writers of a previously absent row: each reserves the full
   // bytestring cost, the first materializes it, the second is refunded.
@@ -998,6 +1099,235 @@ TEST_F(HogDbTest, DuplicateBytestringRefundLeavesAddCapacityForLaterTransfer)
   EXPECT_TRUE(std::ranges::equal(*stored, kValue));
 }
 
+// A storage refund is not a reservation (#4095), also when it is the first
+// change to commit on the owner's balance lock. Such a lock can already carry
+// what other transactions reserved (#3014), and a push that is granted its
+// credit and refused its debit holds the credit until the push is rolled back.
+//
+// The owner holds all of an INT128_MAX supply except the price of the item it
+// stores and what the payer holds. Two transactions each send the owner
+// everything the payer has. The first is granted both legs. The second is
+// granted the credit and refused the debit, and here it has not rolled back
+// yet. Their credits leave no room on the owner's balance lock for the price
+// of the item, which a third transaction deletes and commits.
+TEST_F(HogDbTest, StorageRefundIgnoresCreditsReservedOnAnUncommittedBalanceLock)
+{
+  constexpr auto kNoFlags = std::to_underlying(StorageDeltaFlags::None);
+  constexpr std::array<std::byte, 40> kValue{};
+  constexpr int128_t kSupply = std::numeric_limits<int128_t>::max();
+
+  Address owner = make_address(kAddress + 3014001);
+  Address payer = make_address(kAddress + 3014002);
+  ItemKey key = make_item_key(owner, 1);
+  const int128_t item_cost = cost_model_.get_bytestring_cost(kValue.size());
+  // No more than the item's price, so that both credits fit under INT128_MAX.
+  const int128_t payer_balance = item_cost;
+  const int128_t owner_balance = kSupply - item_cost - payer_balance;
+
+  // Block 1: the owner stores the item and pays for it.
+  ASSERT_TRUE(db_.write_address_balance(owner, item_cost));
+  commit_block_expect_db_hash_matches_full(1, [&](InvokeTX &itx) {
+    ASSERT_TRUE(itx.request_bytes(key, std::span(kValue), kNoFlags));
+  });
+  ASSERT_FALSE(HasFatalFailure());
+  ASSERT_TRUE(db_.write_address_balance(owner, owner_balance));
+  ASSERT_TRUE(db_.write_address_balance(payer, payer_balance));
+  const StorageLongHash parent_hash = db_.compute_full_db_hash();
+
+  PerThreadARC<BlockTX> block_tx(
+      db_, cost_model_, background_commit_worker_, 2,
+      BlockExecutionMode::kBlockExecutionModeProposal, NetworkConfigParams{});
+  auto send_all_to_owner = [&](InvokeTX &itx) {
+    ASSERT_TRUE(itx.request_nnint128(make_address_balance_item_key(payer),
+                                     -payer_balance, kNoFlags));
+    ASSERT_TRUE(itx.request_nnint128(make_address_balance_item_key(owner),
+                                     payer_balance, kNoFlags));
+  };
+
+  ASSERT_TRUE(block_tx.try_acquire_reference());
+  InvokeTX granted(block_tx);
+  send_all_to_owner(granted);
+  ASSERT_FALSE(HasFatalFailure());
+  ASSERT_TRUE(granted.sync_balance_locks());
+
+  // As HogDbExecutorRpc::try_push_new_subtransaction pushes it: every balance
+  // is requested (the handler stops at the first refusal outside debug
+  // proposal builds, so there it depends on which address comes first), and
+  // the refused push is rolled back before the handler returns.
+  ASSERT_TRUE(block_tx.try_acquire_reference());
+  InvokeTX refused(block_tx);
+  const int depth = refused.create_savepoint();
+  send_all_to_owner(refused);
+  ASSERT_FALSE(HasFatalFailure());
+  std::vector<InvokeTX::BalanceConflict> conflicts;
+  ASSERT_FALSE(refused.sync_balance_locks(nullptr, &conflicts));
+  ASSERT_EQ(conflicts.size(), 1U);
+  EXPECT_TRUE(conflicts[0].addr == payer.get_raw());
+  EXPECT_EQ(conflicts[0].reason, DbConflictCode::InsufficientFunds);
+
+  // Between that refusal and the rollback, another transaction commits the
+  // deletion of the owner's item. It reserved nothing for the key, so it holds
+  // no lock on the owner's balance, and no transaction has committed on that
+  // lock.
+  ASSERT_TRUE(block_tx.try_acquire_reference());
+  InvokeTX deleting(block_tx);
+  ASSERT_TRUE(deleting.request_deletion(key, kNoFlags));
+  ASSERT_TRUE(deleting.sync_balance_locks());
+  ASSERT_TRUE(deleting.commit())
+      << "the refund for the deleted item was not credited";
+
+  refused.rollback_to_savepoint(depth - 1);
+  refused.abort();
+  ASSERT_TRUE(granted.commit());
+
+  auto closed = block_tx.get().close(parent_hash);
+  ASSERT_TRUE(closed.has_value());
+  ASSERT_TRUE(block_tx.get().commit());
+  EXPECT_EQ(*closed, db_.compute_full_db_hash());
+
+  // The owner has the transfer and the price of the item it no longer stores.
+  auto owner_after = db_.read_address_balance(owner);
+  ASSERT_TRUE(owner_after);
+  EXPECT_EQ(*owner_after, kSupply);
+  auto payer_after = db_.read_address_balance(payer);
+  ASSERT_TRUE(payer_after);
+  EXPECT_EQ(*payer_after, 0);
+  auto stored = db_.read_bytes(key);
+  ASSERT_FALSE(stored);
+  EXPECT_EQ(stored.error().code(), HogDbCode::kNotFound);
+}
+
+// Refunds to the owner race transfers to it for the first commit on the
+// owner's balance lock. A transfer that reserved on the lock before that
+// commit goes on to commit, or gives its reservation back. Whatever the order,
+// the owner ends each block with the refunds and the transfers that committed.
+TEST_F(HogDbTest, StorageRefundsRacingTransfersOnOneBalanceAddUp)
+{
+  constexpr auto kNoFlags = std::to_underlying(StorageDeltaFlags::None);
+  constexpr std::array<std::byte, 1> kValue{std::byte{0x5a}};
+  constexpr size_t kBlocks = 40;
+  constexpr size_t kRefunders = 2;
+  constexpr size_t kSenders = 2;
+  constexpr size_t kTransfersPerSender = 6;
+  // A sender commits every other transfer and gives the reservations of the
+  // rest back. The senders differ in which they start with, so that of the
+  // first reservations on the owner's lock one commits and one is given back.
+  static_assert(kTransfersPerSender % 2 == 0);
+  constexpr size_t kCommittedPerSender = kTransfersPerSender / 2;
+  constexpr int128_t kAmount = 3;
+  constexpr int128_t kPayerBalance = 1'000'000;
+
+  Address owner = make_address(kAddress + 3014010);
+  const int128_t item_cost = cost_model_.get_bytestring_cost(kValue.size());
+  auto item_key = [&](size_t block, size_t refunder) {
+    return make_item_key(owner, 1 + (block * kRefunders) + refunder);
+  };
+  auto payer = [](size_t sender) {
+    return make_address(kAddress + 3014020 + sender);
+  };
+
+  // Block 1: the owner stores one item for every refund.
+  ASSERT_TRUE(db_.write_address_balance(
+      owner, static_cast<int128_t>(2 * kBlocks * kRefunders) * item_cost));
+  for (size_t sender = 0; sender < kSenders; ++sender) {
+    ASSERT_TRUE(db_.write_address_balance(payer(sender), kPayerBalance));
+  }
+  commit_block_expect_db_hash_matches_full(1, [&](InvokeTX &itx) {
+    for (size_t block = 0; block < kBlocks; ++block) {
+      for (size_t refunder = 0; refunder < kRefunders; ++refunder) {
+        ASSERT_TRUE(itx.request_bytes(item_key(block, refunder),
+                                      std::span(kValue), kNoFlags));
+      }
+    }
+  });
+  ASSERT_FALSE(HasFatalFailure());
+  auto owner_balance = db_.read_address_balance(owner);
+  ASSERT_TRUE(owner_balance);
+  int128_t expected = *owner_balance;
+
+  for (size_t block = 0; block < kBlocks; ++block) {
+    const StorageLongHash parent_hash = db_.compute_full_db_hash();
+    PerThreadARC<BlockTX> block_tx(
+        db_, cost_model_, background_commit_worker_, block + 2,
+        BlockExecutionMode::kBlockExecutionModeProposal, NetworkConfigParams{});
+
+    std::latch start{1};
+    std::atomic<size_t> failures{0};
+    std::atomic<size_t> committed_transfers{0};
+    std::vector<std::thread> threads;
+    threads.reserve(kRefunders + kSenders);
+    for (size_t refunder = 0; refunder < kRefunders; ++refunder) {
+      threads.emplace_back([&, refunder] {
+        start.wait();
+        if (!block_tx.try_acquire_reference()) {
+          ++failures;
+          return;
+        }
+        InvokeTX itx(block_tx);
+        if (!itx.request_deletion(item_key(block, refunder), kNoFlags) ||
+            !itx.sync_balance_locks() || !itx.commit()) {
+          ++failures;
+        }
+      });
+    }
+    for (size_t sender = 0; sender < kSenders; ++sender) {
+      threads.emplace_back([&, sender] {
+        const ItemKey payer_key = make_address_balance_item_key(payer(sender));
+        const ItemKey owner_key = make_address_balance_item_key(owner);
+        start.wait();
+        for (size_t i = 0; i < kTransfersPerSender; ++i) {
+          if (!block_tx.try_acquire_reference()) {
+            ++failures;
+            return;
+          }
+          InvokeTX itx(block_tx);
+          if (!itx.request_nnint128(payer_key, -kAmount, kNoFlags) ||
+              !itx.request_nnint128(owner_key, kAmount, kNoFlags) ||
+              !itx.sync_balance_locks()) {
+            ++failures;
+            itx.abort();
+            continue;
+          }
+          if ((i + sender) % 2 == 0) {
+            itx.abort();
+          }
+          else if (itx.commit()) {
+            ++committed_transfers;
+          }
+          else {
+            ++failures;
+          }
+        }
+      });
+    }
+    start.count_down();
+    for (auto &thread : threads) {
+      thread.join();
+    }
+    ASSERT_EQ(failures.load(), 0U) << "block " << block;
+    ASSERT_EQ(committed_transfers.load(), kSenders * kCommittedPerSender);
+
+    auto closed = block_tx.get().close(parent_hash);
+    ASSERT_TRUE(closed.has_value()) << "block " << block;
+    ASSERT_TRUE(block_tx.get().commit());
+    ASSERT_EQ(*closed, db_.compute_full_db_hash()) << "block " << block;
+
+    expected += (static_cast<int128_t>(kRefunders) * item_cost) +
+                (static_cast<int128_t>(committed_transfers.load()) * kAmount);
+    owner_balance = db_.read_address_balance(owner);
+    ASSERT_TRUE(owner_balance);
+    ASSERT_EQ(*owner_balance, expected) << "block " << block;
+  }
+
+  for (size_t sender = 0; sender < kSenders; ++sender) {
+    auto payer_balance = db_.read_address_balance(payer(sender));
+    ASSERT_TRUE(payer_balance);
+    const int128_t sent =
+        static_cast<int128_t>(kBlocks * kCommittedPerSender) * kAmount;
+    EXPECT_EQ(*payer_balance, kPayerBalance - sent);
+  }
+}
+
 TEST_F(HogDbTest, NewBalanceNativeTokenAgeIsAllZeroes)
 {
   Address sender_addr = make_address(kAddress);
@@ -1009,8 +1339,7 @@ TEST_F(HogDbTest, NewBalanceNativeTokenAgeIsAllZeroes)
   constexpr BlockHeight kBlockHeight = 42;
   PerThreadARC<BlockTX> block_tx(
       db_, cost_model_, background_commit_worker_, kBlockHeight,
-      BlockExecutionMode::kBlockExecutionModeProposal,
-      static_cast<uint32_t>(kMaxSavepointDepth));
+      BlockExecutionMode::kBlockExecutionModeProposal, NetworkConfigParams{});
 
   ASSERT_TRUE(block_tx.try_acquire_reference());
   InvokeTX invoke_tx(block_tx);
@@ -1053,7 +1382,7 @@ TEST_F(HogDbTest, NewDeploymentLockStagesNoNativeTokenAge)
   // BalanceLock one in apply() (#1282).
   Address addr = make_address(kAddress);
   ItemKey item_key = make_address_metadata_item_key(addr);
-  LockContext ctx(&db_, BlockHeight{1}, item_key, &cost_model_);
+  LockContext ctx(&db_, BlockHeight{1}, item_key, &cost_model_, nullptr);
   NewDeploymentLock lock(
       DeployedContractHash{.hash = sha256(Contract(ContractType::kNative)),
                            .contract_size = 10,
@@ -1254,6 +1583,30 @@ TEST_F(
   EXPECT_EQ(status.error(), HogDbCode::kNotFound);
 }
 
+TEST_F(HogDbTest, StartupNativeTokenAgeReconciliationRejectsAgeRowInFreshDb)
+{
+  Address account = make_address(kAddress);
+  ASSERT_TRUE(db_.write_address_average_native_token_age(
+      make_native_token_age(account, /*to_schedule=*/4,
+                            /*already_scheduled=*/3,
+                            /*received=*/2,
+                            /*to_schedule_age=*/10,
+                            /*already_scheduled_age=*/20,
+                            /*received_age=*/30)));
+  ASSERT_EQ(db_.compute_full_db_hash(), StorageLongHash{});
+
+  HogDbStatus<void> status =
+      reconcile_startup_native_token_ages(db_, /*recovered_height=*/-1);
+  ASSERT_FALSE(status.has_value());
+  EXPECT_EQ(status.error(), HogDbCode::kNotFound);
+}
+
+TEST_F(HogDbTest, StartupNativeTokenAgeReconciliationAcceptsEmptyFreshDb)
+{
+  EXPECT_TRUE(
+      reconcile_startup_native_token_ages(db_, /*recovered_height=*/-1));
+}
+
 TEST_F(HogDbTest, StartupNativeTokenAgeReconciliationFailsWhenBalanceIsNegative)
 {
   Address account = make_address(kAddress);
@@ -1409,8 +1762,7 @@ TEST_F(HogDbTest, TwoTransfersToSameAddressCostOnce)
   BlockHeight height = 1;
   PerThreadARC<BlockTX> block_tx(
       db_, cost_model_, background_commit_worker_, height,
-      BlockExecutionMode::kBlockExecutionModeProposal,
-      static_cast<uint32_t>(kMaxSavepointDepth));
+      BlockExecutionMode::kBlockExecutionModeProposal, NetworkConfigParams{});
 
   {
     // First InvokeTX: transfer to recipient (new address, cost applies)
@@ -1663,8 +2015,7 @@ TEST_F(HogDbTest, DbHashDeltaNNIntLockUsesCanonicalXdrBytes)
 
   PerThreadARC<BlockTX> block_tx(
       db_, cost_model_, background_commit_worker_, 1,
-      BlockExecutionMode::kBlockExecutionModeProposal,
-      static_cast<uint32_t>(kMaxSavepointDepth));
+      BlockExecutionMode::kBlockExecutionModeProposal, NetworkConfigParams{});
   ASSERT_TRUE(block_tx.try_acquire_reference());
   InvokeTX invoke_tx(block_tx);
 
@@ -1713,12 +2064,11 @@ TEST_F(HogDbTest, InvariantsAcceptCanonicalBalanceBytes)
   ItemKey key = make_item_key(contract_addr, 11);
   StorageLongHash base_hash = db_.compute_full_db_hash();
 
-  db_.enable_debug_invariants(cost_model_);
+  db_.enable_debug_invariants(cost_model_, kSingleShardIdentity);
 
   PerThreadARC<BlockTX> block_tx(
       db_, cost_model_, background_commit_worker_, 1,
-      BlockExecutionMode::kBlockExecutionModeProposal,
-      static_cast<uint32_t>(kMaxSavepointDepth));
+      BlockExecutionMode::kBlockExecutionModeProposal, NetworkConfigParams{});
   ASSERT_TRUE(block_tx.try_acquire_reference());
   InvokeTX invoke_tx(block_tx);
 
@@ -1757,7 +2107,7 @@ TEST_F(HogDbTest, ApplyFeedsDebugInvariants)
     GTEST_SKIP() << "debug invariants are only fed in debug builds";
   }
 
-  db_.enable_debug_invariants(cost_model_);
+  db_.enable_debug_invariants(cost_model_, kSingleShardIdentity);
 
   Address addr = make_address(kAddress + 71);
   auto balance_key = make_address_key(addr, Prefix::kBalance);
@@ -1853,7 +2203,7 @@ TEST_F(HogDbTest, InvariantAccumulatorSurvivesMaxSupplyPartialSum)
   seed.put(victim_db_key, kBytes, victim_value);
   ASSERT_TRUE(db_.apply(seed));
 
-  db_.enable_debug_invariants(cost_model);
+  db_.enable_debug_invariants(cost_model, kSingleShardIdentity);
 
   auto supply_db_key = make_contract_data_key(
       ItemKey(kNativeTokenContractAddress, kNativeTokenTotalSupplyKey));
@@ -1979,8 +2329,7 @@ TEST_F(HogDbTest, NewContractExceedingSerializedBoundIsInvalidExecutorBehavior)
 
   PerThreadARC<BlockTX> block_tx(
       db_, cost_model_, background_commit_worker_, 1,
-      BlockExecutionMode::kBlockExecutionModeProposal,
-      static_cast<uint32_t>(kMaxSavepointDepth));
+      BlockExecutionMode::kBlockExecutionModeProposal, NetworkConfigParams{});
   ASSERT_TRUE(block_tx.try_acquire_reference());
   InvokeTX invoke_tx(block_tx);
 
@@ -2067,8 +2416,7 @@ TEST_F(HogDbTest, RCQBlockIntegrityBlockContentModificationChangesDbHash)
     BlockHeight height = block_idx + 1;
     PerThreadARC<BlockTX> block_tx(
         db_, cost_model_, background_commit_worker_, height,
-        BlockExecutionMode::kBlockExecutionModeProposal,
-        static_cast<uint32_t>(kMaxSavepointDepth));
+        BlockExecutionMode::kBlockExecutionModeProposal, NetworkConfigParams{});
 
     ASSERT_TRUE(block_tx.try_acquire_reference());
     InvokeTX invoke_tx(block_tx);
@@ -2168,8 +2516,7 @@ TEST_F(HogDbTest, RCQBlockIntegrityConsumeRemovesBlocksFromDbHash)
     BlockHeight height = block_idx + 1;
     PerThreadARC<BlockTX> block_tx(
         db_, cost_model_, background_commit_worker_, height,
-        BlockExecutionMode::kBlockExecutionModeProposal,
-        static_cast<uint32_t>(kMaxSavepointDepth));
+        BlockExecutionMode::kBlockExecutionModeProposal, NetworkConfigParams{});
     ASSERT_TRUE(block_tx.try_acquire_reference());
     InvokeTX invoke_tx(block_tx);
 
@@ -2197,15 +2544,15 @@ TEST_F(HogDbTest, RCQBlockIntegrityConsumeRemovesBlocksFromDbHash)
     BlockHeight height = kNumBlocks + 1;
     PerThreadARC<BlockTX> block_tx(
         db_, cost_model_, background_commit_worker_, height,
-        BlockExecutionMode::kBlockExecutionModeProposal,
-        static_cast<uint32_t>(kMaxSavepointDepth));
+        BlockExecutionMode::kBlockExecutionModeProposal, NetworkConfigParams{});
     ASSERT_TRUE(block_tx.try_acquire_reference());
     InvokeTX invoke_tx(block_tx);
 
     RetrocausalQueueDelta delta;
-    delta.consume.emplace();
-    delta.consume->past_block_consume.max_fully_consumed_block_number = 1;
-    delta.consume->past_block_consume.partial_consumed_number = 0;
+    delta.consume.status(RetrocausalQueueConsume::kRcqConsume);
+    delta.consume.delta()->past_block_consume.max_fully_consumed_block_number =
+        1;
+    delta.consume.delta()->past_block_consume.partial_consumed_number = 0;
 
     ASSERT_TRUE(invoke_tx.request_retrocausal_queue(
         rcq_key, std::move(delta),
@@ -2258,8 +2605,7 @@ TEST_F(HogDbTest, RCQBlockIntegrityDeleteRemovesAllBlocksFromDbHash)
     BlockHeight height = block_idx + 1;
     PerThreadARC<BlockTX> block_tx(
         db_, cost_model_, background_commit_worker_, height,
-        BlockExecutionMode::kBlockExecutionModeProposal,
-        static_cast<uint32_t>(kMaxSavepointDepth));
+        BlockExecutionMode::kBlockExecutionModeProposal, NetworkConfigParams{});
     ASSERT_TRUE(block_tx.try_acquire_reference());
     InvokeTX invoke_tx(block_tx);
 
@@ -2287,17 +2633,16 @@ TEST_F(HogDbTest, RCQBlockIntegrityDeleteRemovesAllBlocksFromDbHash)
     BlockHeight height = kNumBlocks + 1;
     PerThreadARC<BlockTX> block_tx(
         db_, cost_model_, background_commit_worker_, height,
-        BlockExecutionMode::kBlockExecutionModeProposal,
-        static_cast<uint32_t>(kMaxSavepointDepth));
+        BlockExecutionMode::kBlockExecutionModeProposal, NetworkConfigParams{});
     ASSERT_TRUE(block_tx.try_acquire_reference());
     InvokeTX invoke_tx(block_tx);
 
     // Consume all blocks
     RetrocausalQueueDelta delta;
-    delta.consume.emplace();
-    delta.consume->past_block_consume.max_fully_consumed_block_number =
+    delta.consume.status(RetrocausalQueueConsume::kRcqConsume);
+    delta.consume.delta()->past_block_consume.max_fully_consumed_block_number =
         kNumBlocks;
-    delta.consume->past_block_consume.partial_consumed_number = 0;
+    delta.consume.delta()->past_block_consume.partial_consumed_number = 0;
 
     ASSERT_TRUE(invoke_tx.request_retrocausal_queue(
         rcq_key, std::move(delta),
@@ -2355,8 +2700,7 @@ TEST_F(HogDbTest, RCQBlockIntegrityExplicitDeletionRemovesAllBlocksFromDbHash)
     BlockHeight height = block_idx + 1;
     PerThreadARC<BlockTX> block_tx(
         db_, cost_model_, background_commit_worker_, height,
-        BlockExecutionMode::kBlockExecutionModeProposal,
-        static_cast<uint32_t>(kMaxSavepointDepth));
+        BlockExecutionMode::kBlockExecutionModeProposal, NetworkConfigParams{});
     ASSERT_TRUE(block_tx.try_acquire_reference());
     InvokeTX invoke_tx(block_tx);
 
@@ -2385,8 +2729,7 @@ TEST_F(HogDbTest, RCQBlockIntegrityExplicitDeletionRemovesAllBlocksFromDbHash)
     BlockHeight height = kNumBlocks + 1;
     PerThreadARC<BlockTX> block_tx(
         db_, cost_model_, background_commit_worker_, height,
-        BlockExecutionMode::kBlockExecutionModeProposal,
-        static_cast<uint32_t>(kMaxSavepointDepth));
+        BlockExecutionMode::kBlockExecutionModeProposal, NetworkConfigParams{});
     ASSERT_TRUE(block_tx.try_acquire_reference());
     InvokeTX invoke_tx(block_tx);
 
@@ -2452,8 +2795,7 @@ TEST_F(HogDbTest,
     BlockHeight height = block_idx + 1;
     PerThreadARC<BlockTX> block_tx(
         db_, cost_model_, background_commit_worker_, height,
-        BlockExecutionMode::kBlockExecutionModeProposal,
-        static_cast<uint32_t>(kMaxSavepointDepth));
+        BlockExecutionMode::kBlockExecutionModeProposal, NetworkConfigParams{});
     ASSERT_TRUE(block_tx.try_acquire_reference());
     InvokeTX invoke_tx(block_tx);
 
@@ -2482,8 +2824,7 @@ TEST_F(HogDbTest,
     BlockHeight height = kNumBlocks + 1;
     PerThreadARC<BlockTX> block_tx(
         db_, cost_model_, background_commit_worker_, height,
-        BlockExecutionMode::kBlockExecutionModeProposal,
-        static_cast<uint32_t>(kMaxSavepointDepth));
+        BlockExecutionMode::kBlockExecutionModeProposal, NetworkConfigParams{});
     ASSERT_TRUE(block_tx.try_acquire_reference());
     InvokeTX invoke_tx(block_tx);
 
@@ -2549,8 +2890,7 @@ TEST_F(HogDbTest, RCQBlockIntegrityTypeChangeNNIntRemovesAllBlocksFromDbHash)
     BlockHeight height = block_idx + 1;
     PerThreadARC<BlockTX> block_tx(
         db_, cost_model_, background_commit_worker_, height,
-        BlockExecutionMode::kBlockExecutionModeProposal,
-        static_cast<uint32_t>(kMaxSavepointDepth));
+        BlockExecutionMode::kBlockExecutionModeProposal, NetworkConfigParams{});
     ASSERT_TRUE(block_tx.try_acquire_reference());
     InvokeTX invoke_tx(block_tx);
 
@@ -2579,8 +2919,7 @@ TEST_F(HogDbTest, RCQBlockIntegrityTypeChangeNNIntRemovesAllBlocksFromDbHash)
     BlockHeight height = kNumBlocks + 1;
     PerThreadARC<BlockTX> block_tx(
         db_, cost_model_, background_commit_worker_, height,
-        BlockExecutionMode::kBlockExecutionModeProposal,
-        static_cast<uint32_t>(kMaxSavepointDepth));
+        BlockExecutionMode::kBlockExecutionModeProposal, NetworkConfigParams{});
     ASSERT_TRUE(block_tx.try_acquire_reference());
     InvokeTX invoke_tx(block_tx);
 
@@ -2660,8 +2999,7 @@ TEST_F(HogDbTest, RCQFullyConsumedDbHashMatchesEmptyDb)
     BlockHeight height = block_idx + 1;
     PerThreadARC<BlockTX> block_tx(
         db_, cost_model_, background_commit_worker_, height,
-        BlockExecutionMode::kBlockExecutionModeProposal,
-        static_cast<uint32_t>(kMaxSavepointDepth));
+        BlockExecutionMode::kBlockExecutionModeProposal, NetworkConfigParams{});
     ASSERT_TRUE(block_tx.try_acquire_reference());
     InvokeTX invoke_tx(block_tx);
 
@@ -2685,16 +3023,15 @@ TEST_F(HogDbTest, RCQFullyConsumedDbHashMatchesEmptyDb)
     BlockHeight height = kNumBlocks + 1;
     PerThreadARC<BlockTX> block_tx(
         db_, cost_model_, background_commit_worker_, height,
-        BlockExecutionMode::kBlockExecutionModeProposal,
-        static_cast<uint32_t>(kMaxSavepointDepth));
+        BlockExecutionMode::kBlockExecutionModeProposal, NetworkConfigParams{});
     ASSERT_TRUE(block_tx.try_acquire_reference());
     InvokeTX invoke_tx(block_tx);
 
     RetrocausalQueueDelta delta;
-    delta.consume.emplace();
-    delta.consume->past_block_consume.max_fully_consumed_block_number =
+    delta.consume.status(RetrocausalQueueConsume::kRcqConsume);
+    delta.consume.delta()->past_block_consume.max_fully_consumed_block_number =
         kNumBlocks;
-    delta.consume->past_block_consume.partial_consumed_number = 0;
+    delta.consume.delta()->past_block_consume.partial_consumed_number = 0;
 
     ASSERT_TRUE(invoke_tx.request_retrocausal_queue(
         rcq_key, std::move(delta),
@@ -2772,8 +3109,7 @@ TEST_F(HogDbTest, ReplayCacheGCOnlyRunsOnCommittedReplayCacheTouch)
   {
     PerThreadARC<BlockTX> block_tx(
         db_, cost_model_, background_commit_worker_, 5,
-        BlockExecutionMode::kBlockExecutionModeProposal,
-        static_cast<uint32_t>(kMaxSavepointDepth));
+        BlockExecutionMode::kBlockExecutionModeProposal, NetworkConfigParams{});
     ASSERT_TRUE(block_tx.try_acquire_reference());
     InvokeTX invoke_tx(block_tx);
 
@@ -2843,8 +3179,7 @@ TEST_F(HogDbTest, ReplayCacheGCRefundsCommittedNetStorageDecrease)
   {
     PerThreadARC<BlockTX> block_tx(
         db_, cost_model_, background_commit_worker_, 5,
-        BlockExecutionMode::kBlockExecutionModeProposal,
-        static_cast<uint32_t>(kMaxSavepointDepth));
+        BlockExecutionMode::kBlockExecutionModeProposal, NetworkConfigParams{});
     ASSERT_TRUE(block_tx.try_acquire_reference());
     InvokeTX invoke_tx(block_tx);
     invoke_tx.create_savepoint();
@@ -2910,8 +3245,7 @@ TEST_F(HogDbTest, SyncBalanceLocksReportsAllBalanceConflicts)
 
   PerThreadARC<BlockTX> block_tx(
       db_, cost_model_, background_commit_worker_, 5,
-      BlockExecutionMode::kBlockExecutionModeProposal,
-      static_cast<uint32_t>(kMaxSavepointDepth));
+      BlockExecutionMode::kBlockExecutionModeProposal, NetworkConfigParams{});
   ASSERT_TRUE(block_tx.try_acquire_reference());
   InvokeTX invoke_tx(block_tx);
   invoke_tx.create_savepoint();
@@ -3109,8 +3443,7 @@ TEST_F(HogDbTest, AuthDataCreateThenDeleteMatchesEmptyDb)
   {
     PerThreadARC<BlockTX> block_tx(
         db_, cost_model_, background_commit_worker_, 1,
-        BlockExecutionMode::kBlockExecutionModeProposal,
-        static_cast<uint32_t>(kMaxSavepointDepth));
+        BlockExecutionMode::kBlockExecutionModeProposal, NetworkConfigParams{});
     ASSERT_TRUE(block_tx.try_acquire_reference());
     InvokeTX invoke_tx(block_tx);
 
@@ -3129,8 +3462,7 @@ TEST_F(HogDbTest, AuthDataCreateThenDeleteMatchesEmptyDb)
   {
     PerThreadARC<BlockTX> block_tx(
         db_, cost_model_, background_commit_worker_, 2,
-        BlockExecutionMode::kBlockExecutionModeProposal,
-        static_cast<uint32_t>(kMaxSavepointDepth));
+        BlockExecutionMode::kBlockExecutionModeProposal, NetworkConfigParams{});
     ASSERT_TRUE(block_tx.try_acquire_reference());
     InvokeTX invoke_tx(block_tx);
 
@@ -3251,8 +3583,7 @@ TEST_F(HogDbTest, TwoInvokeTXsSameNNInt128Key)
     BlockHeight height = 1;
     PerThreadARC<BlockTX> block_tx(
         db_, cost_model_, background_commit_worker_, height,
-        BlockExecutionMode::kBlockExecutionModeProposal,
-        static_cast<uint32_t>(kMaxSavepointDepth));
+        BlockExecutionMode::kBlockExecutionModeProposal, NetworkConfigParams{});
     ASSERT_TRUE(block_tx.try_acquire_reference());
 
     // First InvokeTX: add 100
@@ -3296,8 +3627,7 @@ TEST_F(HogDbTest, CachedItemLocksSurviveSavepointsAndReuse)
 
   PerThreadARC<BlockTX> block_tx(
       db_, cost_model_, background_commit_worker_, 1,
-      BlockExecutionMode::kBlockExecutionModeProposal,
-      static_cast<uint32_t>(kMaxSavepointDepth));
+      BlockExecutionMode::kBlockExecutionModeProposal, NetworkConfigParams{});
   ASSERT_TRUE(block_tx.try_acquire_reference());
   {
     InvokeTX tx(block_tx);
@@ -3378,11 +3708,12 @@ TEST_F(HogDbTest, RCQInsertAndCurrentBlockConsumeSameBlock)
     delta.insert.added_entries.push_back(QueueEntry{0x10});
     delta.insert.added_entries.push_back(QueueEntry{0x20});
     delta.insert.added_entries.push_back(QueueEntry{0x30});
-    delta.consume.emplace();
-    delta.consume->past_block_consume.max_fully_consumed_block_number = 0;
-    delta.consume->past_block_consume.partial_consumed_number = 0;
+    delta.consume.status(RetrocausalQueueConsume::kRcqConsume);
+    delta.consume.delta()->past_block_consume.max_fully_consumed_block_number =
+        0;
+    delta.consume.delta()->past_block_consume.partial_consumed_number = 0;
     // Consume one of the current block entries
-    delta.consume->current_block_consumed.push_back(QueueEntry{0x20});
+    delta.consume.delta()->current_block_consumed.push_back(QueueEntry{0x20});
     ASSERT_TRUE(invoke_tx.request_retrocausal_queue(
         rcq_key, std::move(delta),
         std::to_underlying(StorageDeltaFlags::None)));
@@ -3406,10 +3737,11 @@ TEST_F(HogDbTest, RCQPartialDuplicateCurrentBlockConsume)
     delta.insert.added_entries.push_back(QueueEntry{0x07});
     delta.insert.added_entries.push_back(QueueEntry{0x01});
     delta.insert.added_entries.push_back(QueueEntry{0x07});
-    delta.consume.emplace();
-    delta.consume->past_block_consume.max_fully_consumed_block_number = 0;
-    delta.consume->past_block_consume.partial_consumed_number = 0;
-    delta.consume->current_block_consumed.push_back(QueueEntry{0x07});
+    delta.consume.status(RetrocausalQueueConsume::kRcqConsume);
+    delta.consume.delta()->past_block_consume.max_fully_consumed_block_number =
+        0;
+    delta.consume.delta()->past_block_consume.partial_consumed_number = 0;
+    delta.consume.delta()->current_block_consumed.push_back(QueueEntry{0x07});
     ASSERT_TRUE(invoke_tx.request_retrocausal_queue(
         rcq_key, std::move(delta),
         std::to_underlying(StorageDeltaFlags::None)));
@@ -3454,16 +3786,168 @@ TEST_F(HogDbTest, RCQConsumeAllPastAndCurrentEntries)
     RetrocausalQueueDelta delta;
     delta.insert.added_entries.push_back(QueueEntry{0xAA});
     delta.insert.added_entries.push_back(QueueEntry{0xBB});
-    delta.consume.emplace();
-    delta.consume->past_block_consume.max_fully_consumed_block_number = 1;
-    delta.consume->past_block_consume.partial_consumed_number = 0;
+    delta.consume.status(RetrocausalQueueConsume::kRcqConsume);
+    delta.consume.delta()->past_block_consume.max_fully_consumed_block_number =
+        1;
+    delta.consume.delta()->past_block_consume.partial_consumed_number = 0;
     // Consume ALL current block entries
-    delta.consume->current_block_consumed.push_back(QueueEntry{0xAA});
-    delta.consume->current_block_consumed.push_back(QueueEntry{0xBB});
+    delta.consume.delta()->current_block_consumed.push_back(QueueEntry{0xAA});
+    delta.consume.delta()->current_block_consumed.push_back(QueueEntry{0xBB});
     ASSERT_TRUE(invoke_tx.request_retrocausal_queue(
         rcq_key, std::move(delta),
         std::to_underlying(StorageDeltaFlags::None)));
   });
+}
+
+// A replace delta consumes every committed entry without the executor naming
+// the past-block position: HogDb resolves it from the committed metadata and
+// prunes the old blocks.
+TEST_F(HogDbTest, RCQReplaceConsumesCommittedQueue)
+{
+  Address addr = make_address(kAddress + 77390);
+  ItemKey rcq_key = make_key(kAddress + 77390, 1);
+  setup_contract_address(addr);
+
+  for (size_t i = 1; i <= 2; i++) {
+    commit_block_expect_db_hash_matches_full(i, [&](InvokeTX &invoke_tx) {
+      RetrocausalQueueDelta delta;
+      delta.insert.added_entries.push_back(QueueEntry{static_cast<uint8_t>(i)});
+      delta.insert.added_entries.push_back(
+          QueueEntry{static_cast<uint8_t>(i + 0x10)});
+      ASSERT_TRUE(invoke_tx.request_retrocausal_queue(
+          rcq_key, std::move(delta),
+          std::to_underlying(StorageDeltaFlags::None)));
+    });
+  }
+
+  // Leave block 1 partially consumed.
+  commit_block_expect_db_hash_matches_full(3, [&](InvokeTX &invoke_tx) {
+    RetrocausalQueueDelta delta;
+    delta.consume.status(RetrocausalQueueConsume::kRcqConsume);
+    delta.consume.delta()->past_block_consume.partial_consumed_number = 1;
+    ASSERT_TRUE(invoke_tx.request_retrocausal_queue(
+        rcq_key, std::move(delta),
+        std::to_underlying(StorageDeltaFlags::None)));
+  });
+
+  commit_block_expect_db_hash_matches_full(4, [&](InvokeTX &invoke_tx) {
+    RetrocausalQueueDelta delta;
+    delta.consume.status(RetrocausalQueueConsume::kRcqReplace);
+    delta.insert.added_entries.push_back(QueueEntry{0xCC});
+    ASSERT_TRUE(invoke_tx.request_retrocausal_queue(
+        rcq_key, std::move(delta),
+        std::to_underlying(StorageDeltaFlags::None)));
+  });
+
+  auto meta = db_.read_retrocausal_queue_metadata(rcq_key);
+  ASSERT_TRUE(meta.has_value());
+  EXPECT_EQ(meta->live_entries, 1);
+  EXPECT_EQ(meta->consume_state.max_fully_consumed_block_number, 2);
+  EXPECT_EQ(meta->consume_state.partial_consumed_number, 0);
+  EXPECT_EQ(meta->max_live_block_num, 3);
+  EXPECT_FALSE(db_.read_retrocausal_queue_block(rcq_key, 1).has_value());
+  EXPECT_FALSE(db_.read_retrocausal_queue_block(rcq_key, 2).has_value());
+  auto block = db_.read_retrocausal_queue_block(rcq_key, 3);
+  ASSERT_TRUE(block.has_value());
+  ASSERT_EQ(block->entries.size(), 1);
+  EXPECT_EQ(block->entries[0], QueueEntry{0xCC});
+}
+
+// Replacing a queue that still has live entries consumes them, so it takes the
+// block's single consumer slot even though the delta carries no consume.
+TEST_F(HogDbTest, RCQReplaceOfNonEmptyQueueIsTheConsumer)
+{
+  Address addr = make_address(kAddress + 77391);
+  ItemKey rcq_key = make_key(kAddress + 77391, 1);
+  setup_contract_address(addr);
+
+  commit_block_expect_db_hash_matches_full(1, [&](InvokeTX &invoke_tx) {
+    RetrocausalQueueDelta delta;
+    delta.insert.added_entries.push_back(QueueEntry{0x01});
+    ASSERT_TRUE(invoke_tx.request_retrocausal_queue(
+        rcq_key, std::move(delta),
+        std::to_underlying(StorageDeltaFlags::None)));
+  });
+
+  PerThreadARC<BlockTX> block_tx(
+      db_, cost_model_, background_commit_worker_, 2,
+      BlockExecutionMode::kBlockExecutionModeProposal, NetworkConfigParams{});
+  ASSERT_TRUE(block_tx.try_acquire_reference());
+  {
+    InvokeTX invoke_tx(block_tx);
+    RetrocausalQueueDelta delta;
+    delta.consume.status(RetrocausalQueueConsume::kRcqReplace);
+    delta.insert.added_entries.push_back(QueueEntry{0x02});
+    ASSERT_TRUE(invoke_tx.request_retrocausal_queue(
+        rcq_key, std::move(delta),
+        std::to_underlying(StorageDeltaFlags::None)));
+    ASSERT_TRUE(invoke_tx.sync_balance_locks());
+    ASSERT_TRUE(invoke_tx.commit());
+  }
+
+  ASSERT_TRUE(block_tx.try_acquire_reference());
+  {
+    InvokeTX invoke_tx(block_tx);
+    RetrocausalQueueDelta delta;
+    delta.consume.status(RetrocausalQueueConsume::kRcqConsume);
+    delta.consume.delta()->past_block_consume.max_fully_consumed_block_number =
+        1;
+    auto r = invoke_tx.request_retrocausal_queue(rcq_key, std::move(delta),
+                                                 std::to_underlying(
+                                                     StorageDeltaFlags::None));
+    ASSERT_FALSE(r.has_value());
+    EXPECT_EQ(HogDbCode::kConflict, r.error().code());
+    invoke_tx.abort();
+  }
+}
+
+// With nothing committed at the key, a replace consumes nothing and leaves the
+// consumer slot to another transaction.
+TEST_F(HogDbTest, RCQReplaceOfEmptyKeyIsNotTheConsumer)
+{
+  Address addr = make_address(kAddress + 77392);
+  ItemKey rcq_key = make_key(kAddress + 77392, 1);
+  setup_contract_address(addr);
+
+  StorageLongHash base_hash = db_.compute_full_db_hash();
+  PerThreadARC<BlockTX> block_tx(
+      db_, cost_model_, background_commit_worker_, 1,
+      BlockExecutionMode::kBlockExecutionModeProposal, NetworkConfigParams{});
+  ASSERT_TRUE(block_tx.try_acquire_reference());
+  {
+    InvokeTX invoke_tx(block_tx);
+    RetrocausalQueueDelta delta;
+    delta.consume.status(RetrocausalQueueConsume::kRcqReplace);
+    delta.insert.added_entries.push_back(QueueEntry{0x01});
+    delta.insert.added_entries.push_back(QueueEntry{0x02});
+    ASSERT_TRUE(invoke_tx.request_retrocausal_queue(
+        rcq_key, std::move(delta),
+        std::to_underlying(StorageDeltaFlags::None)));
+    ASSERT_TRUE(invoke_tx.sync_balance_locks());
+    ASSERT_TRUE(invoke_tx.commit());
+  }
+
+  ASSERT_TRUE(block_tx.try_acquire_reference());
+  {
+    InvokeTX invoke_tx(block_tx);
+    RetrocausalQueueDelta delta;
+    delta.consume.status(RetrocausalQueueConsume::kRcqConsume);
+    delta.consume.delta()->current_block_consumed.push_back(QueueEntry{0x01});
+    ASSERT_TRUE(invoke_tx.request_retrocausal_queue(
+        rcq_key, std::move(delta),
+        std::to_underlying(StorageDeltaFlags::None)));
+    ASSERT_TRUE(invoke_tx.sync_balance_locks());
+    ASSERT_TRUE(invoke_tx.commit());
+  }
+
+  auto hash_result = block_tx.get().close(base_hash);
+  ASSERT_TRUE(hash_result.has_value());
+  ASSERT_TRUE(block_tx.get().commit());
+  EXPECT_EQ(*hash_result, db_.compute_full_db_hash());
+
+  auto meta = db_.read_retrocausal_queue_metadata(rcq_key);
+  ASSERT_TRUE(meta.has_value());
+  EXPECT_EQ(meta->live_entries, 1);
 }
 
 // BugHunt: Delete RCQ with multiple blocks (explicit deletion).
@@ -3506,8 +3990,7 @@ TEST_F(HogDbTest, TwoInvokeTXsSameRCQ)
     BlockHeight height = 1;
     PerThreadARC<BlockTX> block_tx(
         db_, cost_model_, background_commit_worker_, height,
-        BlockExecutionMode::kBlockExecutionModeProposal,
-        static_cast<uint32_t>(kMaxSavepointDepth));
+        BlockExecutionMode::kBlockExecutionModeProposal, NetworkConfigParams{});
     ASSERT_TRUE(block_tx.try_acquire_reference());
 
     // First InvokeTX: insert entries
@@ -3570,9 +4053,10 @@ TEST_F(HogDbTest, RCQPartialPastBlockConsumption)
   commit_block_expect_db_hash_matches_full(2, [&](InvokeTX &invoke_tx) {
     RetrocausalQueueDelta delta;
     delta.insert.added_entries.push_back(QueueEntry{0x10});
-    delta.consume.emplace();
-    delta.consume->past_block_consume.max_fully_consumed_block_number = 0;
-    delta.consume->past_block_consume.partial_consumed_number = 2;
+    delta.consume.status(RetrocausalQueueConsume::kRcqConsume);
+    delta.consume.delta()->past_block_consume.max_fully_consumed_block_number =
+        0;
+    delta.consume.delta()->past_block_consume.partial_consumed_number = 2;
     ASSERT_TRUE(invoke_tx.request_retrocausal_queue(
         rcq_key, std::move(delta),
         std::to_underlying(StorageDeltaFlags::None)));
@@ -3582,9 +4066,10 @@ TEST_F(HogDbTest, RCQPartialPastBlockConsumption)
   commit_block_expect_db_hash_matches_full(3, [&](InvokeTX &invoke_tx) {
     RetrocausalQueueDelta delta;
     delta.insert.added_entries.push_back(QueueEntry{0x20});
-    delta.consume.emplace();
-    delta.consume->past_block_consume.max_fully_consumed_block_number = 1;
-    delta.consume->past_block_consume.partial_consumed_number = 0;
+    delta.consume.status(RetrocausalQueueConsume::kRcqConsume);
+    delta.consume.delta()->past_block_consume.max_fully_consumed_block_number =
+        1;
+    delta.consume.delta()->past_block_consume.partial_consumed_number = 0;
     ASSERT_TRUE(invoke_tx.request_retrocausal_queue(
         rcq_key, std::move(delta),
         std::to_underlying(StorageDeltaFlags::None)));
@@ -3604,8 +4089,7 @@ TEST_F(HogDbTest, TwoInvokeTXsSameReplayCache)
     BlockHeight height = 1;
     PerThreadARC<BlockTX> block_tx(
         db_, cost_model_, background_commit_worker_, height,
-        BlockExecutionMode::kBlockExecutionModeProposal,
-        static_cast<uint32_t>(kMaxSavepointDepth));
+        BlockExecutionMode::kBlockExecutionModeProposal, NetworkConfigParams{});
     ASSERT_TRUE(block_tx.try_acquire_reference());
 
     // First InvokeTX: add nonce
@@ -3666,8 +4150,7 @@ TEST_F(HogDbTest, RCQInsertThenConsumeCurrentBlockDiffInvokeTX)
     BlockHeight height = 2;
     PerThreadARC<BlockTX> block_tx(
         db_, cost_model_, background_commit_worker_, height,
-        BlockExecutionMode::kBlockExecutionModeProposal,
-        static_cast<uint32_t>(kMaxSavepointDepth));
+        BlockExecutionMode::kBlockExecutionModeProposal, NetworkConfigParams{});
     ASSERT_TRUE(block_tx.try_acquire_reference());
 
     // First InvokeTX: insert entries
@@ -3689,10 +4172,11 @@ TEST_F(HogDbTest, RCQInsertThenConsumeCurrentBlockDiffInvokeTX)
       InvokeTX invoke_tx(block_tx);
       RetrocausalQueueDelta delta;
       delta.insert.added_entries.push_back(QueueEntry{0xCC});
-      delta.consume.emplace();
-      delta.consume->past_block_consume.max_fully_consumed_block_number = 1;
-      delta.consume->past_block_consume.partial_consumed_number = 0;
-      delta.consume->current_block_consumed.push_back(QueueEntry{0xAA});
+      delta.consume.status(RetrocausalQueueConsume::kRcqConsume);
+      delta.consume.delta()
+          ->past_block_consume.max_fully_consumed_block_number = 1;
+      delta.consume.delta()->past_block_consume.partial_consumed_number = 0;
+      delta.consume.delta()->current_block_consumed.push_back(QueueEntry{0xAA});
       ASSERT_TRUE(invoke_tx.request_retrocausal_queue(
           rcq_key, std::move(delta),
           std::to_underlying(StorageDeltaFlags::None)));
@@ -3723,8 +4207,7 @@ TEST_F(HogDbTest, AbortedFreshHeightDoesNotPersistEmptyReplayCacheHeight)
 
     PerThreadARC<BlockTX> block_tx(
         db_, cost_model_, background_commit_worker_, 1,
-        BlockExecutionMode::kBlockExecutionModeProposal,
-        static_cast<uint32_t>(kMaxSavepointDepth));
+        BlockExecutionMode::kBlockExecutionModeProposal, NetworkConfigParams{});
 
     ASSERT_TRUE(block_tx.try_acquire_reference());
     InvokeTX invoke_tx_a(block_tx);
@@ -3777,8 +4260,7 @@ TEST_F(HogDbTest, AbortedFreshHeightStaysAbsentInNextBlock)
 
     PerThreadARC<BlockTX> block_tx(
         db_, cost_model_, background_commit_worker_, 1,
-        BlockExecutionMode::kBlockExecutionModeProposal,
-        static_cast<uint32_t>(kMaxSavepointDepth));
+        BlockExecutionMode::kBlockExecutionModeProposal, NetworkConfigParams{});
 
     ASSERT_TRUE(block_tx.try_acquire_reference());
     InvokeTX invoke_tx_a(block_tx);
@@ -3837,8 +4319,7 @@ TEST_F(HogDbTest, AbortedOneOfTwoFreshReservationsKeepsFreshHeight)
 
     PerThreadARC<BlockTX> block_tx(
         db_, cost_model_, background_commit_worker_, 1,
-        BlockExecutionMode::kBlockExecutionModeProposal,
-        static_cast<uint32_t>(kMaxSavepointDepth));
+        BlockExecutionMode::kBlockExecutionModeProposal, NetworkConfigParams{});
 
     ASSERT_TRUE(block_tx.try_acquire_reference());
     InvokeTX invoke_tx_a(block_tx);
@@ -3899,8 +4380,7 @@ TEST_F(HogDbTest, AbortedFreshHeightHashEquivalentToCleanBlock)
 
     PerThreadARC<BlockTX> block_tx(
         dao, cost_model_, background_commit_worker_, 1,
-        BlockExecutionMode::kBlockExecutionModeProposal,
-        static_cast<uint32_t>(kMaxSavepointDepth));
+        BlockExecutionMode::kBlockExecutionModeProposal, NetworkConfigParams{});
 
     if (include_aborted_attempt) {
       EXPECT_TRUE(block_tx.try_acquire_reference());
@@ -3951,8 +4431,7 @@ TEST_F(HogDbTest, ReleaseBalanceRefundOnFreshAddressCrossTx)
 
   PerThreadARC<BlockTX> block_tx(
       db_, cost_model_, background_commit_worker_, 1,
-      BlockExecutionMode::kBlockExecutionModeProposal,
-      static_cast<uint32_t>(kMaxSavepointDepth));
+      BlockExecutionMode::kBlockExecutionModeProposal, NetworkConfigParams{});
 
   // T1: fund the fresh address and insert RCQ entries
   ASSERT_TRUE(block_tx.try_acquire_reference());
@@ -3979,9 +4458,9 @@ TEST_F(HogDbTest, ReleaseBalanceRefundOnFreshAddressCrossTx)
   {
     InvokeTX itx(block_tx);
     RetrocausalQueueDelta delta;
-    delta.consume.emplace();
+    delta.consume.status(RetrocausalQueueConsume::kRcqConsume);
     for (uint8_t i = 0; i < 5; ++i) {
-      delta.consume->current_block_consumed.push_back(QueueEntry{i});
+      delta.consume.delta()->current_block_consumed.push_back(QueueEntry{i});
     }
     ASSERT_TRUE(itx.request_retrocausal_queue(rcq_key, std::move(delta),
                                               std::to_underlying(
@@ -4000,8 +4479,7 @@ TEST_F(HogDbTest, ReleaseBalanceRefundOnFreshAddressSameTx)
 
   PerThreadARC<BlockTX> block_tx(
       db_, cost_model_, background_commit_worker_, 1,
-      BlockExecutionMode::kBlockExecutionModeProposal,
-      static_cast<uint32_t>(kMaxSavepointDepth));
+      BlockExecutionMode::kBlockExecutionModeProposal, NetworkConfigParams{});
 
   // Single tx: fund address, insert RCQ entries, then add a consume in the
   // same invocation via a child frame. The cumulative delta (inserts + consume)
@@ -4034,9 +4512,10 @@ TEST_F(HogDbTest, ReleaseBalanceRefundOnFreshAddressSameTx)
     for (uint8_t i = 0; i < 10; ++i) {
       cumulative_delta.insert.added_entries.push_back(QueueEntry{i});
     }
-    cumulative_delta.consume.emplace();
+    cumulative_delta.consume.status(RetrocausalQueueConsume::kRcqConsume);
     for (uint8_t i = 0; i < 5; ++i) {
-      cumulative_delta.consume->current_block_consumed.push_back(QueueEntry{i});
+      cumulative_delta.consume.delta()->current_block_consumed.push_back(
+          QueueEntry{i});
     }
     ASSERT_TRUE(itx.request_retrocausal_queue(rcq_key,
                                               std::move(cumulative_delta),
@@ -4146,8 +4625,7 @@ TEST_F(HogDbTest, FreshBalanceGuardRejectsUnderfundedTxRegardlessOfPeerState)
   Address addr = make_address(kAddress + 200);
   PerThreadARC<BlockTX> block_tx(
       db_, cost_model_with_balance_cost_, background_commit_worker_, 1,
-      BlockExecutionMode::kBlockExecutionModeProposal,
-      static_cast<uint32_t>(kMaxSavepointDepth));
+      BlockExecutionMode::kBlockExecutionModeProposal, NetworkConfigParams{});
 
   // T1: fund the fresh address with enough to cover the balance-row cost.
   ASSERT_TRUE(block_tx.try_acquire_reference());
@@ -4184,8 +4662,7 @@ TEST_F(HogDbTest, FreshBalanceGuardAbortDoesNotInvalidatePeerLock)
   Address addr = make_address(kAddress + 201);
   PerThreadARC<BlockTX> block_tx(
       db_, cost_model_with_balance_cost_, background_commit_worker_, 1,
-      BlockExecutionMode::kBlockExecutionModeProposal,
-      static_cast<uint32_t>(kMaxSavepointDepth));
+      BlockExecutionMode::kBlockExecutionModeProposal, NetworkConfigParams{});
 
   // T1: fund the fresh address with exactly the balance-row cost.
   ASSERT_TRUE(block_tx.try_acquire_reference());
@@ -4227,8 +4704,7 @@ TEST_F(HogDbTest, FreshBalanceGuardDeterministicAcrossCommitOrder)
     BlockHeight height = ordering + 1;
     PerThreadARC<BlockTX> block_tx(
         db_, cost_model_with_balance_cost_, background_commit_worker_, height,
-        BlockExecutionMode::kBlockExecutionModeProposal,
-        static_cast<uint32_t>(kMaxSavepointDepth));
+        BlockExecutionMode::kBlockExecutionModeProposal, NetworkConfigParams{});
 
     ASSERT_TRUE(block_tx.try_acquire_reference());
     InvokeTX itx1(block_tx);
@@ -4276,8 +4752,7 @@ TEST_F(HogDbTest, AuthDataNarrowReturnsStaleBlockOnBaseMismatch)
 
   PerThreadARC<BlockTX> block_tx_a(
       db_, cost_model_, background_commit_worker_, 1,
-      BlockExecutionMode::kBlockExecutionModeProposal,
-      static_cast<uint32_t>(kMaxSavepointDepth));
+      BlockExecutionMode::kBlockExecutionModeProposal, NetworkConfigParams{});
   ASSERT_TRUE(block_tx_a.try_acquire_reference());
   InvokeTX itx_a(block_tx_a);
 
@@ -4291,8 +4766,7 @@ TEST_F(HogDbTest, AuthDataNarrowReturnsStaleBlockOnBaseMismatch)
   {
     PerThreadARC<BlockTX> block_tx_b(
         db_, cost_model_, background_commit_worker_, 1,
-        BlockExecutionMode::kBlockExecutionModeProposal,
-        static_cast<uint32_t>(kMaxSavepointDepth));
+        BlockExecutionMode::kBlockExecutionModeProposal, NetworkConfigParams{});
     ASSERT_TRUE(block_tx_b.try_acquire_reference());
     InvokeTX itx_b(block_tx_b);
 
@@ -4334,8 +4808,7 @@ TEST_F(HogDbTest, BytestringConflictRecordsDbConflictReason)
 
   PerThreadARC<BlockTX> block_tx(
       db_, cost_model_, background_commit_worker_, 1,
-      BlockExecutionMode::kBlockExecutionModeProposal,
-      static_cast<uint32_t>(kMaxSavepointDepth));
+      BlockExecutionMode::kBlockExecutionModeProposal, NetworkConfigParams{});
 
   ASSERT_TRUE(block_tx.try_acquire_reference());
   InvokeTX itx_a(block_tx);
@@ -4370,8 +4843,7 @@ TEST_F(HogDbTest, ConflictReasonTypeMismatch)
 
   PerThreadARC<BlockTX> block_tx(
       db_, cost_model_, background_commit_worker_, 1,
-      BlockExecutionMode::kBlockExecutionModeProposal,
-      static_cast<uint32_t>(kMaxSavepointDepth));
+      BlockExecutionMode::kBlockExecutionModeProposal, NetworkConfigParams{});
 
   ASSERT_TRUE(block_tx.try_acquire_reference());
   InvokeTX itx_a(block_tx);
@@ -4404,8 +4876,7 @@ TEST_F(HogDbTest, ConflictReasonReplayProtection)
 
   PerThreadARC<BlockTX> block_tx(
       db_, cost_model_, background_commit_worker_, 1,
-      BlockExecutionMode::kBlockExecutionModeProposal,
-      static_cast<uint32_t>(kMaxSavepointDepth));
+      BlockExecutionMode::kBlockExecutionModeProposal, NetworkConfigParams{});
 
   ASSERT_TRUE(block_tx.try_acquire_reference());
   InvokeTX itx_a(block_tx);
@@ -4439,8 +4910,7 @@ TEST_F(HogDbTest, ConflictReasonExclusiveLockBalanceFlag)
 
   PerThreadARC<BlockTX> block_tx(
       db_, cost_model_, background_commit_worker_, 1,
-      BlockExecutionMode::kBlockExecutionModeProposal,
-      static_cast<uint32_t>(kMaxSavepointDepth));
+      BlockExecutionMode::kBlockExecutionModeProposal, NetworkConfigParams{});
   ASSERT_TRUE(block_tx.try_acquire_reference());
   InvokeTX invoke_tx(block_tx);
 
@@ -4469,8 +4939,7 @@ TEST_F(HogDbTest, ExclusiveLockOnReplayCacheIsInvalidExecutorBehavior)
 
   PerThreadARC<BlockTX> block_tx(
       db_, cost_model_, background_commit_worker_, 1,
-      BlockExecutionMode::kBlockExecutionModeProposal,
-      static_cast<uint32_t>(kMaxSavepointDepth));
+      BlockExecutionMode::kBlockExecutionModeProposal, NetworkConfigParams{});
   ASSERT_TRUE(block_tx.try_acquire_reference());
   InvokeTX invoke_tx(block_tx);
 
@@ -4526,8 +4995,7 @@ TEST_F(HogDbTest, ExclusiveNNIntNegativeAddOnNegativeBaseRejectedAtReservation)
   {
     PerThreadARC<BlockTX> block_tx(
         db_, cost_model_, background_commit_worker_, 2,
-        BlockExecutionMode::kBlockExecutionModeProposal,
-        static_cast<uint32_t>(kMaxSavepointDepth));
+        BlockExecutionMode::kBlockExecutionModeProposal, NetworkConfigParams{});
     ASSERT_TRUE(block_tx.try_acquire_reference());
     InvokeTX itx(block_tx);
 
@@ -4574,8 +5042,7 @@ TEST_F(HogDbTest, ExclusiveNNIntNegativeAddOnFreshKeyRejectedAtReservation)
 
   PerThreadARC<BlockTX> block_tx(
       db_, cost_model_, background_commit_worker_, 1,
-      BlockExecutionMode::kBlockExecutionModeProposal,
-      static_cast<uint32_t>(kMaxSavepointDepth));
+      BlockExecutionMode::kBlockExecutionModeProposal, NetworkConfigParams{});
   ASSERT_TRUE(block_tx.try_acquire_reference());
   InvokeTX itx(block_tx);
 
@@ -4624,8 +5091,7 @@ TEST_F(HogDbTest, ExclusiveNNIntOverflowRejectedAtReservation)
   {
     PerThreadARC<BlockTX> block_tx(
         db_, cost_model_, background_commit_worker_, 2,
-        BlockExecutionMode::kBlockExecutionModeProposal,
-        static_cast<uint32_t>(kMaxSavepointDepth));
+        BlockExecutionMode::kBlockExecutionModeProposal, NetworkConfigParams{});
     ASSERT_TRUE(block_tx.try_acquire_reference());
     InvokeTX itx(block_tx);
 
@@ -4670,8 +5136,7 @@ TEST_F(HogDbTest, ExclusiveNNIntNegativeAddOnBytestringRejectedAtReservation)
   {
     PerThreadARC<BlockTX> block_tx(
         db_, cost_model_, background_commit_worker_, 2,
-        BlockExecutionMode::kBlockExecutionModeProposal,
-        static_cast<uint32_t>(kMaxSavepointDepth));
+        BlockExecutionMode::kBlockExecutionModeProposal, NetworkConfigParams{});
     ASSERT_TRUE(block_tx.try_acquire_reference());
     InvokeTX itx(block_tx);
 
@@ -4723,8 +5188,7 @@ TEST_F(HogDbTest, ExclusiveDeployBlocksConcurrentDeploy)
 
   PerThreadARC<BlockTX> block_tx(
       db_, cost_model_, background_commit_worker_, 1,
-      BlockExecutionMode::kBlockExecutionModeProposal,
-      static_cast<uint32_t>(kMaxSavepointDepth));
+      BlockExecutionMode::kBlockExecutionModeProposal, NetworkConfigParams{});
 
   ASSERT_TRUE(block_tx.try_acquire_reference());
   InvokeTX itx_a(block_tx);
@@ -4759,8 +5223,7 @@ TEST_F(HogDbTest, NonExclusiveDeployAdmitsConcurrentIdenticalDeploy)
 
   PerThreadARC<BlockTX> block_tx(
       db_, cost_model_, background_commit_worker_, 1,
-      BlockExecutionMode::kBlockExecutionModeProposal,
-      static_cast<uint32_t>(kMaxSavepointDepth));
+      BlockExecutionMode::kBlockExecutionModeProposal, NetworkConfigParams{});
 
   ASSERT_TRUE(block_tx.try_acquire_reference());
   InvokeTX itx_a(block_tx);
@@ -4790,8 +5253,7 @@ TEST_F(HogDbTest, ExclusiveDeployStaysLockedAfterCommitAndPersists)
   StorageLongHash base_hash = db_.compute_full_db_hash();
   PerThreadARC<BlockTX> block_tx(
       db_, cost_model_, background_commit_worker_, 1,
-      BlockExecutionMode::kBlockExecutionModeProposal,
-      static_cast<uint32_t>(kMaxSavepointDepth));
+      BlockExecutionMode::kBlockExecutionModeProposal, NetworkConfigParams{});
 
   ASSERT_TRUE(block_tx.try_acquire_reference());
   InvokeTX itx_a(block_tx);
@@ -4842,10 +5304,10 @@ TEST_F(HogDbTest, InvalidateSiblingBlockTX)
 {
   PerThreadARC<BlockTX> block_a(db_, cost_model_, background_commit_worker_, 1,
                                 BlockExecutionMode::kBlockExecutionModeProposal,
-                                static_cast<uint32_t>(kMaxSavepointDepth));
+                                NetworkConfigParams{});
   PerThreadARC<BlockTX> block_b(db_, cost_model_, background_commit_worker_, 1,
                                 BlockExecutionMode::kBlockExecutionModeProposal,
-                                static_cast<uint32_t>(kMaxSavepointDepth));
+                                NetworkConfigParams{});
 
   EXPECT_FALSE(block_a.get().is_invalidated());
   EXPECT_FALSE(block_b.get().is_invalidated());
@@ -4864,8 +5326,7 @@ TEST_F(HogDbTest, InvalidatedBlockTXReadReturnsStaleBlock)
 
   PerThreadARC<BlockTX> block_tx(
       db_, cost_model_, background_commit_worker_, 1,
-      BlockExecutionMode::kBlockExecutionModeProposal,
-      static_cast<uint32_t>(kMaxSavepointDepth));
+      BlockExecutionMode::kBlockExecutionModeProposal, NetworkConfigParams{});
 
   ItemKey key = make_item_key(addr, 0);
   auto result_before = block_tx.get().read_nnint128_base(key);
@@ -4886,8 +5347,7 @@ TEST_F(HogDbTest, InvalidatedBlockTXBalanceReadReturnsStaleBlock)
 
   PerThreadARC<BlockTX> block_tx(
       db_, cost_model_, background_commit_worker_, 1,
-      BlockExecutionMode::kBlockExecutionModeProposal,
-      static_cast<uint32_t>(kMaxSavepointDepth));
+      BlockExecutionMode::kBlockExecutionModeProposal, NetworkConfigParams{});
 
   auto result_before = block_tx.get().read_balance_base(addr);
   ASSERT_TRUE(result_before.has_value());
@@ -4907,14 +5367,33 @@ TEST_F(HogDbTest, InvalidatedBlockTXLockReturnsStaleBlock)
 
   PerThreadARC<BlockTX> block_tx(
       db_, cost_model_, background_commit_worker_, 1,
-      BlockExecutionMode::kBlockExecutionModeProposal,
-      static_cast<uint32_t>(kMaxSavepointDepth));
+      BlockExecutionMode::kBlockExecutionModeProposal, NetworkConfigParams{});
 
   block_tx.get().invalidate();
 
   ItemKey key = make_item_key(addr, 0);
   ItemChange change = ItemChange(NNInt128(0, 10));
   auto result = block_tx.get().lock(key, change);
+  ASSERT_FALSE(result.has_value());
+  EXPECT_EQ(result.error().code(), HogDbCode::kStaleBlock);
+}
+
+// #4899: an overflowing refund on an invalidated block reports kStaleBlock.
+TEST_F(HogDbTest, InvalidatedBlockTXReleaseBalanceOverflowReturnsStaleBlock)
+{
+  constexpr uint64_t kOverflowAddr = 0xABCD0004;
+  Address addr = make_address(kOverflowAddr);
+  setup_contract_address(addr);
+  ASSERT_TRUE(
+      db_.write_address_balance(addr, std::numeric_limits<int128_t>::max()));
+
+  PerThreadARC<BlockTX> block_tx(
+      db_, cost_model_, background_commit_worker_, 1,
+      BlockExecutionMode::kBlockExecutionModeProposal, NetworkConfigParams{});
+
+  block_tx.get().invalidate();
+
+  auto result = block_tx.get().release_balance(addr, 1);
   ASSERT_FALSE(result.has_value());
   EXPECT_EQ(result.error().code(), HogDbCode::kStaleBlock);
 }
@@ -4927,7 +5406,7 @@ TEST_F(HogDbTest, ViewingBlockTXLockRejectsWrite)
 
   PerThreadARC<BlockTX> block_tx(db_, cost_model_, background_commit_worker_, 1,
                                  BlockExecutionMode::kBlockExecutionModeViewing,
-                                 static_cast<uint32_t>(kMaxSavepointDepth));
+                                 NetworkConfigParams{});
 
   ItemKey key = make_item_key(addr, 0);
   ItemChange change = ItemChange(NNInt128(0, 10));
@@ -4940,7 +5419,7 @@ TEST_F(HogDbTest, ViewingBlockTXCommitRejectsWrite)
 {
   PerThreadARC<BlockTX> block_tx(db_, cost_model_, background_commit_worker_, 1,
                                  BlockExecutionMode::kBlockExecutionModeViewing,
-                                 static_cast<uint32_t>(kMaxSavepointDepth));
+                                 NetworkConfigParams{});
 
   auto result = block_tx.get().commit();
   ASSERT_FALSE(result.has_value());
@@ -4966,10 +5445,10 @@ TEST_F(HogDbTest, StaleSiblingBytestringLockRejectsAfterSiblingCommit)
 
   PerThreadARC<BlockTX> block_a(db_, cost_model_, background_commit_worker_, 1,
                                 BlockExecutionMode::kBlockExecutionModeProposal,
-                                static_cast<uint32_t>(kMaxSavepointDepth));
+                                NetworkConfigParams{});
   PerThreadARC<BlockTX> block_b(db_, cost_model_, background_commit_worker_, 1,
                                 BlockExecutionMode::kBlockExecutionModeProposal,
-                                static_cast<uint32_t>(kMaxSavepointDepth));
+                                NetworkConfigParams{});
 
   ASSERT_TRUE(block_a.try_acquire_reference());
   {
@@ -5051,8 +5530,7 @@ TEST_F(HogDbTest, ExclusiveRCQCommitStaleBlock)
 
   PerThreadARC<BlockTX> stale_block_tx(
       db_, cost_model_, background_commit_worker_, 2,
-      BlockExecutionMode::kBlockExecutionModeProposal,
-      static_cast<uint32_t>(kMaxSavepointDepth));
+      BlockExecutionMode::kBlockExecutionModeProposal, NetworkConfigParams{});
 
   ASSERT_TRUE(stale_block_tx.try_acquire_reference());
   InvokeTX insert_only_tx(stale_block_tx);
@@ -5067,10 +5545,11 @@ TEST_F(HogDbTest, ExclusiveRCQCommitStaleBlock)
   InvokeTX consuming_tx(stale_block_tx);
   ASSERT_TRUE(consuming_tx.request_deletion(trigger_key, kExclusiveFlags));
   auto consuming_delta = make_insert_delta(0x44);
-  consuming_delta.consume.emplace();
-  consuming_delta.consume->past_block_consume.max_fully_consumed_block_number =
-      1;
-  consuming_delta.consume->past_block_consume.partial_consumed_number = 0;
+  consuming_delta.consume.status(RetrocausalQueueConsume::kRcqConsume);
+  consuming_delta.consume.delta()
+      ->past_block_consume.max_fully_consumed_block_number = 1;
+  consuming_delta.consume.delta()->past_block_consume.partial_consumed_number =
+      0;
   ASSERT_TRUE(consuming_tx.request_retrocausal_queue(trigger_key,
                                                      std::move(consuming_delta),
                                                      kNoFlags));
@@ -5078,8 +5557,7 @@ TEST_F(HogDbTest, ExclusiveRCQCommitStaleBlock)
 
   PerThreadARC<BlockTX> sibling_block_tx(
       db_, cost_model_, background_commit_worker_, 2,
-      BlockExecutionMode::kBlockExecutionModeProposal,
-      static_cast<uint32_t>(kMaxSavepointDepth));
+      BlockExecutionMode::kBlockExecutionModeProposal, NetworkConfigParams{});
   ASSERT_TRUE(sibling_block_tx.try_acquire_reference());
   {
     InvokeTX sibling_tx(sibling_block_tx);
@@ -5144,16 +5622,16 @@ TEST_F(HogDbTest, ExclusiveRCQCommitNonStaleBlockSucceeds)
   // Exclusive RCQ delete + recreate with consume on a non-stale block.
   PerThreadARC<BlockTX> block_tx(
       db_, cost_model_, background_commit_worker_, 2,
-      BlockExecutionMode::kBlockExecutionModeProposal,
-      static_cast<uint32_t>(kMaxSavepointDepth));
+      BlockExecutionMode::kBlockExecutionModeProposal, NetworkConfigParams{});
   ASSERT_TRUE(block_tx.try_acquire_reference());
   InvokeTX itx(block_tx);
   ASSERT_TRUE(itx.request_deletion(key, kExclusiveFlags));
   auto consuming_delta = make_insert_delta(0x22);
-  consuming_delta.consume.emplace();
-  consuming_delta.consume->past_block_consume.max_fully_consumed_block_number =
-      1;
-  consuming_delta.consume->past_block_consume.partial_consumed_number = 0;
+  consuming_delta.consume.status(RetrocausalQueueConsume::kRcqConsume);
+  consuming_delta.consume.delta()
+      ->past_block_consume.max_fully_consumed_block_number = 1;
+  consuming_delta.consume.delta()->past_block_consume.partial_consumed_number =
+      0;
   ASSERT_TRUE(
       itx.request_retrocausal_queue(key, std::move(consuming_delta), kNoFlags));
   ASSERT_TRUE(itx.sync_balance_locks());
@@ -5194,9 +5672,10 @@ TEST_F(HogDbTest, RollbackToSavepointStaleRCQConsumeReturnsStaleBlock)
     for (uint8_t b : inserts) {
       delta.insert.added_entries.push_back(QueueEntry{b});
     }
-    delta.consume.emplace();
-    delta.consume->past_block_consume.max_fully_consumed_block_number = 0;
-    delta.consume->past_block_consume.partial_consumed_number = partial;
+    delta.consume.status(RetrocausalQueueConsume::kRcqConsume);
+    delta.consume.delta()->past_block_consume.max_fully_consumed_block_number =
+        0;
+    delta.consume.delta()->past_block_consume.partial_consumed_number = partial;
     return delta;
   };
 
@@ -5215,8 +5694,7 @@ TEST_F(HogDbTest, RollbackToSavepointStaleRCQConsumeReturnsStaleBlock)
   // restore takes the shrink branch.
   PerThreadARC<BlockTX> stale_block_tx(
       db_, cost_model_, background_commit_worker_, 2,
-      BlockExecutionMode::kBlockExecutionModeProposal,
-      static_cast<uint32_t>(kMaxSavepointDepth));
+      BlockExecutionMode::kBlockExecutionModeProposal, NetworkConfigParams{});
   ASSERT_TRUE(stale_block_tx.try_acquire_reference());
   InvokeTX stale_tx(stale_block_tx);
 
@@ -5234,8 +5712,7 @@ TEST_F(HogDbTest, RollbackToSavepointStaleRCQConsumeReturnsStaleBlock)
   // would during commit publication).
   PerThreadARC<BlockTX> sibling_block_tx(
       db_, cost_model_, background_commit_worker_, 2,
-      BlockExecutionMode::kBlockExecutionModeProposal,
-      static_cast<uint32_t>(kMaxSavepointDepth));
+      BlockExecutionMode::kBlockExecutionModeProposal, NetworkConfigParams{});
   ASSERT_TRUE(sibling_block_tx.try_acquire_reference());
   {
     InvokeTX sibling_tx(sibling_block_tx);
@@ -5269,8 +5746,7 @@ TEST_F(HogDbTest, InvokeTxDestructorReleasesBlockTxReference)
 {
   PerThreadARC<BlockTX> block_tx(
       db_, cost_model_, background_commit_worker_, 1,
-      BlockExecutionMode::kBlockExecutionModeProposal,
-      static_cast<uint32_t>(kMaxSavepointDepth));
+      BlockExecutionMode::kBlockExecutionModeProposal, NetworkConfigParams{});
   ASSERT_TRUE(block_tx.try_acquire_reference());
   {
     InvokeTX invoke_tx(block_tx);
@@ -5288,8 +5764,7 @@ TEST_F(HogDbTest, InvokeTxMoveTransfersBlockTxReference)
 {
   PerThreadARC<BlockTX> block_tx(
       db_, cost_model_, background_commit_worker_, 1,
-      BlockExecutionMode::kBlockExecutionModeProposal,
-      static_cast<uint32_t>(kMaxSavepointDepth));
+      BlockExecutionMode::kBlockExecutionModeProposal, NetworkConfigParams{});
   ASSERT_TRUE(block_tx.try_acquire_reference());
   {
     InvokeTX source(block_tx);
@@ -5335,8 +5810,7 @@ TEST_F(HogDbTest, ExclusiveRCQCommitStaleBlockExceedsReservedStorageCost)
   StorageLongHash parent_hash = db_.compute_full_db_hash();
   PerThreadARC<BlockTX> stale_block_tx(
       db_, rcq_cost_model, background_commit_worker_, 1,
-      BlockExecutionMode::kBlockExecutionModeProposal,
-      static_cast<uint32_t>(kMaxSavepointDepth));
+      BlockExecutionMode::kBlockExecutionModeProposal, NetworkConfigParams{});
 
   ASSERT_TRUE(stale_block_tx.try_acquire_reference());
   InvokeTX stale_tx(stale_block_tx);
@@ -5348,8 +5822,7 @@ TEST_F(HogDbTest, ExclusiveRCQCommitStaleBlockExceedsReservedStorageCost)
 
   PerThreadARC<BlockTX> sibling_block_tx(
       db_, rcq_cost_model, background_commit_worker_, 1,
-      BlockExecutionMode::kBlockExecutionModeProposal,
-      static_cast<uint32_t>(kMaxSavepointDepth));
+      BlockExecutionMode::kBlockExecutionModeProposal, NetworkConfigParams{});
   ASSERT_TRUE(sibling_block_tx.try_acquire_reference());
   {
     InvokeTX sibling_tx(sibling_block_tx);
@@ -5378,6 +5851,51 @@ TEST_F(HogDbTest, ExclusiveRCQCommitStaleBlockExceedsReservedStorageCost)
   // The failed commit poisons the BlockTX, which then refuses to close.
   EXPECT_TRUE(stale_block_tx.get().is_poisoned());
   EXPECT_FALSE(stale_block_tx.get().close(parent_hash).has_value());
+}
+
+// #4977: an observation-only RCQ commit over a bytestring snapshot refunds
+// the bytestring's cost.  A later insert must not refund it again.
+TEST_F(HogDbTest, ObservationOnlyRCQCommitRefundsSnapshotOnce)
+{
+  constexpr int128_t kInitialBalance = 10'000'000;
+  constexpr auto kNoFlags = std::to_underlying(StorageDeltaFlags::None);
+  Address owner = make_address(kAddress + 400);
+  ItemKey key = make_item_key(owner, 1);
+  std::array<std::byte, 1> bytes{std::byte{0x42}};
+  QueueEntry entry{0x7a};
+
+  ASSERT_TRUE(db_.write_address_balance(owner, kInitialBalance));
+  ASSERT_TRUE(db_.write_bytes(key, bytes));
+  StorageLongHash base_hash = db_.compute_full_db_hash();
+
+  PerThreadARC<BlockTX> block(db_, cost_model_, background_commit_worker_, 1,
+                              BlockExecutionMode::kBlockExecutionModeValidation,
+                              NetworkConfigParams{});
+  for (bool observe : {true, false}) {
+    ASSERT_TRUE(block.try_acquire_reference());
+    InvokeTX tx(block);
+    RetrocausalQueueDelta delta;
+    if (observe) {
+      delta.observed_concurrent_entries.push_back(entry);
+    }
+    else {
+      delta.insert.added_entries.push_back(entry);
+    }
+    ASSERT_TRUE(tx.request_retrocausal_queue(key, std::move(delta), kNoFlags));
+    ASSERT_TRUE(tx.sync_balance_locks());
+    ASSERT_TRUE(tx.commit());
+  }
+
+  auto hash = block.get().close(base_hash);
+  ASSERT_TRUE(hash.has_value());
+  ASSERT_TRUE(block.get().commit());
+  EXPECT_EQ(*hash, db_.compute_full_db_hash());
+
+  auto balance = db_.read_address_balance(owner);
+  ASSERT_TRUE(balance.has_value());
+  EXPECT_EQ(*balance, kInitialBalance +
+                          cost_model_.get_bytestring_cost(bytes.size()) -
+                          cost_model_.get_retrocausal_queue_cost(1));
 }
 
 } // namespace hogd

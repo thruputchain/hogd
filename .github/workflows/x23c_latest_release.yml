@@ -80,13 +80,17 @@ jobs:
       - name: Configure Environment
         run: |
           echo 'GCC_CC=gcc-15' > ./scripts/conf.sh
-          echo 'GCC_CXX=g++-15' >> ./scripts/conf.sh
-          echo 'NPROC=${{ matrix.nproc }}' >> ./scripts/conf.sh
+          {
+            echo 'GCC_CXX=g++-15'
+            echo 'NPROC=${{ matrix.nproc }}'
+          } >> ./scripts/conf.sh
           chmod u+x ./scripts/conf.sh
 
-          echo "CCACHE_DIR=$HOME/.cache/ccache" >> "$GITHUB_ENV"
-          echo "CCACHE_NAMESPACE=gcc-release-${{ matrix.architecture }}" >> "$GITHUB_ENV"
-          echo "CCACHE_MAXSIZE=10G" >> "$GITHUB_ENV"
+          {
+            echo "CCACHE_DIR=$HOME/.cache/ccache"
+            echo "CCACHE_NAMESPACE=gcc-release-${{ matrix.architecture }}"
+            echo "CCACHE_MAXSIZE=10G"
+          } >> "$GITHUB_ENV"
 
       - name: Cargo Fetch
         run: ./scripts/fetch.sh
@@ -108,7 +112,7 @@ jobs:
 
       - name: Upload artifact
         if: github.event_name == 'push' || !inputs.dry_run
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
           if-no-files-found: error
           name: x23c-linux-${{ matrix.architecture }}
@@ -165,7 +169,7 @@ jobs:
 
       - name: Upload artifact
         if: github.event_name == 'push' || !inputs.dry_run
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
           if-no-files-found: error
           name: x23c-macos-arm64
@@ -297,7 +301,7 @@ jobs:
 
       - name: Upload artifacts for debugging
         if: always()
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
           name: x23c-latest-release-artifacts
           if-no-files-found: ignore
