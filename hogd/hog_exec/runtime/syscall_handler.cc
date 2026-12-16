@@ -96,7 +96,8 @@ make_execution_mode_data(ExecutionModeCtor execution_mode_ctor)
                              std::get<ViewingModeCtor>(execution_mode_ctor)};
   }
   return ExecutionModeData{std::in_place_type<ValidationModeData>,
-                           std::get<ValidationModeCtor>(execution_mode_ctor)};
+                           std::get<ValidationModeCtor>(
+                               std::move(execution_mode_ctor))};
 }
 
 // Run a logging statement that may itself throw (allocation or sink failure)
