@@ -179,7 +179,7 @@ private:
 
 class ViewingModeData {
 public:
-  ViewingModeData(ViewingModeCtor &ctor)
+  ViewingModeData(ViewingModeCtor &&ctor)
     : partial_validation_data_(std::move(ctor.proposal_data_segment_))
   {}
 
