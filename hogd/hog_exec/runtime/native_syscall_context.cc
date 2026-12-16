@@ -3,6 +3,7 @@
 #include "hogd/base/types.h"
 #include "hogd/hog_exec/common/status.h"
 #include "hogd/hog_exec/runtime/gas_cost_table.h"
+#include "hogd/hog_exec/runtime/item/frame_item_key.h"
 #include "hogd/hog_exec/runtime/runtime_exports.h"
 #include "hogd/hog_exec/runtime/syscall_handler.h"
 #include "syscall_error.hh"
@@ -22,8 +23,10 @@ NativeSyscallContext::native_token_balance(ContractAddress const &address)
   // Refuse the read unless the frame can pay its full cost, so an underfunded
   // child cannot force unpriced first-touch database work across fresh
   // addresses.
+  const FrameItemKey item_key = FrameItemKey::native_token_balance(address);
   const GasAmount charge =
-      kStorageAccessCost + handler_.peek_native_token_balance_load_gas(address);
+      kStorageAccessCost +
+      handler_.peek_native_token_balance_load_gas(item_key);
   if (charge > gas_remaining()) {
     // Saturate the meter so the caller's error becomes an OutOfGas fault.
     std::ignore = consume_gas(charge);
@@ -33,7 +36,7 @@ NativeSyscallContext::native_token_balance(ContractAddress const &address)
   }
 
   // The calling contract body awaits the result, so this context outlives it.
-  return handler_.get_native_token_balance(address).transform(
+  return handler_.get_native_token_balance(item_key).transform(
       [this](SystemStatus<StorageRead<int128_t>> status) -> BalanceStatus {
         if (!status.has_value()) {
           return status.error();
