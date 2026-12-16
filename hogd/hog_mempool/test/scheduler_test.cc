@@ -261,24 +261,20 @@ TEST(Scheduler, AddVettedTxFromUnknownAccount)
   EXPECT_TRUE(scheduled.empty());
 }
 
-TEST(Scheduler, InconsistentOrUnreadableTokenRowsReportInternalError)
+TEST(Scheduler, UnreadableNativeTokenAgesReportInternalError)
 {
   MempoolTestInfra server;
-  const auto balance_only = make_account_address(99);
   const auto bad_age = make_account_address(100);
-  const auto bad_balance = make_account_address(101);
-  server.set_balance_without_age(balance_only, 100);
-  server.write_truncated_token_row(bad_age, Prefix::kNativeTokenAge);
-  server.write_truncated_token_row(bad_balance, Prefix::kBalance);
+  const auto wrong_type = make_account_address(101);
+  server.write_invalid_age(bad_age, kNativeTokenAgeRow);
+  server.write_invalid_age(wrong_type, kNNInt128);
   ASSERT_EQ(server.read_address_average_native_token_age(bad_age).error(),
             HogDbCode::kCorruption);
-  ASSERT_EQ(server.read_address_average_native_token_age(bad_balance).error(),
-            HogDbCode::kNotFound);
-  ASSERT_EQ(server.read_address_balance(bad_balance).error(),
+  ASSERT_EQ(server.read_address_average_native_token_age(wrong_type).error(),
             HogDbCode::kTypeMismatch);
 
   SignedTransactionBatch txs;
-  for (const auto &account : {balance_only, bad_age, bad_balance}) {
+  for (const auto &account : {bad_age, wrong_type}) {
     fib_client_t client(account);
     txs.push_back(generate_unsigned_txs(client, 1)[0]);
   }

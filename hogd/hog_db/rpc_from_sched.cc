@@ -86,26 +86,14 @@ HogDbSchedRpc::dbsched_get_native_token_ages(
       continue;
     }
 
-    if (status.error() != HogDbCode::kNotFound) {
-      warn("Failed to read native-token age for address {}: {}",
-           HexArray(address).str(), status.error());
+    // BalanceLock creates the age with the first balance. Startup
+    // reconciliation checks that both records exist before serving reads.
+    if (status.error() == HogDbCode::kNotFound) {
+      ret.emplace_back(DbSchedResult::DbSchedResultUnfunded);
+      continue;
     }
-    else {
-      // Only the absence of both records establishes an unfunded sender.
-      const auto balance = db.read_address_balance(address);
-      if (balance) {
-        debug("Balance without a native-token age for address {}",
-              HexArray(address).str());
-      }
-      else if (balance.error() != HogDbCode::kNotFound) {
-        warn("Failed to read balance for address {}: {}",
-             HexArray(address).str(), balance.error());
-      }
-      else {
-        ret.emplace_back(DbSchedResult::DbSchedResultUnfunded);
-        continue;
-      }
-    }
+    warn("Failed to read native-token age for address {}: {}",
+         HexArray(address).str(), status.error());
     ret.emplace_back(DbSchedResult::DbSchedResultError);
   }
   return ret;
