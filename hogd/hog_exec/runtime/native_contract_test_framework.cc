@@ -197,10 +197,13 @@ NativeContractTestFramework::run_genesis_initialization(
   genesis_value.proposal_header.block_height = 0;
   genesis_value.proposal_header.config_hash =
       compute_config_hash(genesis_configuration);
+  network_config_params_ =
+      NetworkConfigParams(genesis_configuration.network_config.v0());
   auto r = coord_wrapper_->client().dbsched_load_genesis_configuration(
       genesis_configuration, genesis_value);
   if (r != DbSchedResult::DbSchedResultOK) {
-    panic("run_genesis_initialization: dbsched_load_genesis_block failed: {}",
+    panic("run_genesis_initialization: dbsched_load_genesis_configuration "
+          "failed: {}",
           r);
   }
   open_block(mode);

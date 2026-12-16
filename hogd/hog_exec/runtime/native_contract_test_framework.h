@@ -644,30 +644,17 @@ private:
       return;
     }
 
-    {
-      auto root_contract = load_stock_genesis_root_contract();
-      GenesisConfiguration genesis_configuration{
-          .storage_cost_model =
-              genesis_cost_model.value_or(get_default_cost_model()->to_xdr()),
-          .network_config =
-              genesis_network_config.value_or(stock_network_config()),
-          .root_contract = *root_contract,
-          .default_wallet = native_default_wallet_hash(),
-      };
-      ConsensusValue genesis_value{};
-      genesis_value.proposal_header.block_height = 0;
-      genesis_value.proposal_header.config_hash =
-          compute_config_hash(genesis_configuration);
-      network_config_params_ =
-          NetworkConfigParams(genesis_configuration.network_config.v0());
-      auto r = coord_wrapper_->client().dbsched_load_genesis_configuration(
-          genesis_configuration, genesis_value);
-      if (r != DbSchedResult::DbSchedResultOK) {
-        panic("initialize: dbsched_load_genesis_configuration failed: {}", r);
-      }
-    }
-
-    open_block(mode);
+    auto root_contract = load_stock_genesis_root_contract();
+    run_genesis_initialization(
+        GenesisConfiguration{
+            .storage_cost_model =
+                genesis_cost_model.value_or(get_default_cost_model()->to_xdr()),
+            .network_config =
+                genesis_network_config.value_or(stock_network_config()),
+            .root_contract = *root_contract,
+            .default_wallet = native_default_wallet_hash(),
+        },
+        mode);
   }
 
   TransactionID allocate_txid() { return next_tx_id_++; }
