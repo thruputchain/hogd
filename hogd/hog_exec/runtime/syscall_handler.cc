@@ -31,7 +31,6 @@
 #include "hogd/base/xdr_util.h"
 #include "hogd/container/flat_key_set.h"
 #include "hogd/crypto/crypto.h"
-#include "hogd/hog_event/utilities.h"
 #include "hogd/hog_exec/common/status.h"
 #include "hogd/hog_exec/components/auth_subtoken.h"
 #include "hogd/hog_exec/components/contract_trait.h"
@@ -1612,28 +1611,30 @@ SystemCallHandler::log_event(Topic const *topic0, Topic const *topic1,
     return SyscallError{SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput};
   }
 
-  x23::Buf buf;
-  uint32_t num_topics = 0;
+  // Build the bytes in the event itself, at their final size: one allocation.
+  TxEmittedEvent event{.contract_address = get_current_address(),
+                       .num_topics = 0,
+                       .serialized_event = {}};
+  auto &bytes = event.serialized_event;
+  bytes.reserve(serialized_size);
   if (topic0) {
-    buf.append_range(*topic0);
-    num_topics++;
+    bytes.append_range(*topic0);
+    event.num_topics++;
   }
   if (topic1) {
-    buf.append_range(*topic1);
-    num_topics++;
+    bytes.append_range(*topic1);
+    event.num_topics++;
   }
   if (topic2) {
-    buf.append_range(*topic2);
-    num_topics++;
+    bytes.append_range(*topic2);
+    event.num_topics++;
   }
 
-  buf.append_range(
+  bytes.append_range(
       std::span<const uint8_t>(reinterpret_cast<const uint8_t *>(data.data()),
                                data.size()));
 
-  invocation_frame_stack_.log_event(
-      make_tx_emitted_event(get_current_address(), num_topics,
-                            std::as_bytes(std::span(buf))));
+  invocation_frame_stack_.log_event(std::move(event));
   return {};
 }
 
