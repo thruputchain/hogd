@@ -23,9 +23,10 @@ namespace hogd {
 //
 // Threads insert into a crit-bit tree over the 64 bytes of a message, which
 // keeps the messages sorted. The Merkle tree is computed from it once the
-// block's inserts are done. An insert takes no lock: it publishes its two
-// nodes with one compare-and-swap of a child pointer. Nodes never move and
-// are not freed before clear(), and messages cannot be removed.
+// block's inserts are done. An insert publishes its two nodes with one
+// compare-and-swap of a child pointer and locks nothing in the tree. Nodes
+// never move and are not freed before clear(), and messages cannot be
+// removed.
 //
 // A path is about log2(n) nodes long unless ids are chosen to share prefixes,
 // which can make one sender's path as long as its message count, up to the
@@ -41,7 +42,9 @@ public:
   OutboundTree &operator=(OutboundTree &&) noexcept = delete;
 
   // Adds message to the block. Returns false if the block already had it.
-  // Lock-free; any number of threads may call it at once.
+  // Any number of threads may call it at once. The tree is updated without a
+  // lock, but the call is not lock-free: the allocator takes its lock each
+  // time a thread uses up its chunk of entries.
   bool insert(const OutboundMessage &message);
 
   // The root of the Merkle tree. Safe during inserts, but an insert that
