@@ -8,13 +8,16 @@ module X23.Rpc.Types
   , Service (..)
   , mkService
   , handlerNumber
+  , rawResult
   ) where
 
+import Data.ByteString (ByteString)
 import Data.ByteString.Builder (Builder)
+import Data.ByteString.Builder qualified as B
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as M
 import Data.Word (Word32)
-import X23.Xdr (Get)
+import X23.Xdr (Get, failGet)
 
 -- | One remote procedure: where it lives and how its arguments and result
 -- are encoded.  Procedures with several arguments take a tuple; procedures
@@ -65,3 +68,9 @@ mkService name prog vers handlers =
     , serviceVersion = vers
     , serviceHandlers = M.fromList [(handlerNumber h, h) | h <- handlers]
     }
+
+-- | The same procedure, for a server whose handler supplies the result
+-- already encoded (bytes stored in their wire form, say).  Not for clients:
+-- it cannot decode.
+rawResult :: Procedure a r -> Procedure a ByteString
+rawResult p = p {procPutResult = B.byteString, procGetResult = failGet "raw result"}

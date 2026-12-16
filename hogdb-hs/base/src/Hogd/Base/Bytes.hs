@@ -7,6 +7,7 @@ module Hogd.Base.Bytes
   , getBE32, getBE64
   , encodeHex
   , decodeHex
+  , encodeBase64
   , encodeBase64Url
   ) where
 
@@ -88,12 +89,18 @@ decodeHex s
       | c >= 'a' && c <= 'f' = ord c - ord 'a' + 10
       | otherwise = ord c - ord 'A' + 10
 
--- | URL-safe base64 without padding: six bits per character, most
--- significant first, the final group zero-filled.
+-- | Base64 without padding: six bits per character, most significant
+-- first, the final group zero-filled.
+encodeBase64 :: ByteString -> String
+encodeBase64 = base64With (['A' .. 'Z'] ++ ['a' .. 'z'] ++ ['0' .. '9'] ++ "+/")
+
+-- | 'encodeBase64' with the URL-safe alphabet.
 encodeBase64Url :: ByteString -> String
-encodeBase64Url = go . BS.unpack
+encodeBase64Url = base64With (['A' .. 'Z'] ++ ['a' .. 'z'] ++ ['0' .. '9'] ++ "-_")
+
+base64With :: String -> ByteString -> String
+base64With alphabet = go . BS.unpack
   where
-    alphabet = ['A' .. 'Z'] ++ ['a' .. 'z'] ++ ['0' .. '9'] ++ "-_"
     ch :: Word32 -> Char
     ch n = alphabet !! fromIntegral (n .&. 63)
     go (a : b : c : rest) =
@@ -106,4 +113,3 @@ encodeBase64Url = go . BS.unpack
       let n = fromIntegral a `shiftL` 16 :: Word32
        in [ch (n `shiftR` 18), ch (n `shiftR` 12)]
     go [] = []
-

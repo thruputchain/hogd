@@ -3,6 +3,7 @@
 packages:
   base
   crypto
+  hogdb
   protocol
   ramdb
   telemetry

@@ -39,6 +39,9 @@ module X23.Rpc.Stream
     -- * Connecting
   , connect
   , connectAddr
+  , connectHostPort
+  , parseHostPort
+  , formatHostPort
     -- * Listening
   , Listener
   , listenerPort
@@ -109,6 +112,10 @@ data Stream = Stream
   , sOutbox :: TQueue BL.ByteString
   , sClosed :: TVar Bool
   }
+
+-- | Two handles are equal when they are the same connection.
+instance Eq Stream where
+  a == b = sClosed a == sClosed b
 
 streamPeer :: Stream -> N.SockAddr
 streamPeer = sPeer
@@ -343,6 +350,37 @@ connect host port maxMessage services = do
   case addrs of
     [] -> throwIO (userError ("cannot resolve " ++ host))
     (a : _) -> connectAddr (N.addrAddress a) maxMessage services
+
+-- | Split @host:port@ at its last colon; an IPv6 host may be bracketed.
+-- 'Nothing' without a colon, or with nothing before it.
+parseHostPort :: String -> Maybe (String, String)
+parseHostPort s = case break (== ':') (reverse s) of
+  (_, []) -> Nothing
+  (revPort, _ : revHost)
+    | null revHost -> Nothing
+    | otherwise ->
+        let host = reverse revHost
+            unbracketed = case host of
+              '[' : rest | not (null rest), last rest == ']' -> init rest
+              _ -> host
+         in Just (unbracketed, reverse revPort)
+
+-- | The inverse of 'parseHostPort': an IPv6 literal is bracketed.
+formatHostPort :: String -> Word16 -> String
+formatHostPort host port
+  | ':' `elem` host = "[" ++ host ++ "]:" ++ show port
+  | otherwise = host ++ ":" ++ show port
+
+-- | Connect to an address written as @host:port@.
+connectHostPort :: String -> Int -> [Service] -> IO Stream
+connectHostPort hostPort maxMessage services = case parseHostPort hostPort of
+  Nothing -> throwIO (userError ("cannot parse address " ++ hostPort))
+  Just (host, port) -> do
+    let hints = N.defaultHints {N.addrSocketType = N.Stream}
+    addrs <- N.getAddrInfo (Just hints) (Just host) (Just port)
+    case addrs of
+      [] -> throwIO (userError ("cannot resolve " ++ hostPort))
+      (a : _) -> connectAddr (N.addrAddress a) maxMessage services
 
 connectAddr :: N.SockAddr -> Int -> [Service] -> IO Stream
 connectAddr addr maxMessage services = do
