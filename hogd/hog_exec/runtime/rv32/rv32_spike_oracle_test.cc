@@ -142,13 +142,10 @@ TEST(Rv32SpikeOracle, randomCorpusMatchesSpike)
   }
 }
 
-// Non-gated: SpikeOracle::run rejects a program spike_supported() refuses
-// before touching Spike, so checking the predicate checks that contract
-// without a Spike binary.
-TEST(Rv32SpikeOracle, rejectsUnsupportedPrograms)
+// Checks the supported subset without needing a Spike binary.
+TEST(Rv32SpikeOracle, spikeSupportedRejectsOutOfSubsetPrograms)
 {
-  // A control the predicate accepts, so the rejections below are not a
-  // predicate that refuses everything.
+  // Control: an accepted program.
   EXPECT_TRUE(spike_supported(reg_program({addi(1, 0, 5), kEcall})));
 
   DifferentialProgram nonzero_reg = reg_program({addi(1, 0, 5), kEcall});
