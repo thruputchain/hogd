@@ -22,34 +22,33 @@ namespace {
 constexpr uint8_t kLeafPrefix = 0x00;
 constexpr uint8_t kNodePrefix = 0x01;
 
-// A subtree of fewer leaves than this is hashed by one thread: below it, the
-// cost of handing the work to the pool outweighs the hashing saved.
+// Fewer leaves than this are not worth handing to another thread.
 constexpr size_t kMinParallelLeaves = 1024;
 
-// Root of the tree over nodes, which must not be empty. A node here is the
-// root of some subtree: a leaf hash, or, when the caller has already hashed
-// runs of leaves, the root of each run.
+// Runs of leaves per thread, so that one slow thread holds up little.
+constexpr size_t kRunsPerThread = 4;
+
+// Root of the tree over nodes, which must not be empty. A node is a leaf
+// hash, or the root of a run of leaves that is already hashed.
 SHA256Hash
 root_serial(std::span<const SHA256Hash> nodes)
 {
-  // The roots of the perfect subtrees that cover the nodes seen so far,
-  // largest first: one for each set bit of their count.
+  // Roots of the perfect subtrees covering the nodes seen so far, largest
+  // first: one for each set bit of their count.
   std::array<SHA256Hash, 64> stack;
   size_t depth = 0;
   for (size_t i = 0; i < nodes.size(); ++i) {
     SHA256Hash hash = nodes[i];
-    // Node i completes a perfect subtree for each trailing zero of i + 1, so
-    // the stack never holds two subtrees of the same size.
+    // Node i completes a perfect subtree for each trailing zero of i + 1.
     for (size_t count = i + 1; (count & 1) == 0; count >>= 1) {
-      hash = rfc6962_node_hash(stack[--depth], hash);
+      hash = Rfc6962::node_hash(stack[--depth], hash);
     }
     stack[depth++] = hash;
   }
-  // A count that is not a power of two leaves several subtrees. The RFC's
-  // split puts each to the left of everything after it.
+  // The RFC's split puts each remaining subtree left of all that follow it.
   SHA256Hash hash = stack[--depth];
   while (depth > 0) {
-    hash = rfc6962_node_hash(stack[--depth], hash);
+    hash = Rfc6962::node_hash(stack[--depth], hash);
   }
   return hash;
 }
@@ -57,13 +56,13 @@ root_serial(std::span<const SHA256Hash> nodes)
 } // namespace
 
 SHA256Hash
-rfc6962_empty_root()
+Rfc6962::empty_root()
 {
   return sha256(x23::BufView());
 }
 
 SHA256Hash
-rfc6962_leaf_hash(std::span<const std::byte> leaf)
+Rfc6962::leaf_hash(std::span<const std::byte> leaf)
 {
   SHA256Hasher hasher;
   hasher.update(std::as_bytes(std::span(&kLeafPrefix, 1)));
@@ -72,7 +71,7 @@ rfc6962_leaf_hash(std::span<const std::byte> leaf)
 }
 
 SHA256Hash
-rfc6962_node_hash(const SHA256Hash &left, const SHA256Hash &right)
+Rfc6962::node_hash(const SHA256Hash &left, const SHA256Hash &right)
 {
   std::array<uint8_t, 1 + (2 * sizeof(SHA256Hash))> preimage;
   preimage[0] = kNodePrefix;
@@ -82,37 +81,32 @@ rfc6962_node_hash(const SHA256Hash &left, const SHA256Hash &right)
 }
 
 SHA256Hash
-rfc6962_root(std::span<const SHA256Hash> leaf_hashes, size_t num_threads)
+Rfc6962::root(std::span<const SHA256Hash> leaf_hashes, size_t num_threads)
 {
   const size_t n = leaf_hashes.size();
   if (n == 0) {
-    return rfc6962_empty_root();
+    return empty_root();
   }
   if (num_threads <= 1 || n < 2 * kMinParallelLeaves) {
     return root_serial(leaf_hashes);
   }
 
-  // Cut the leaves into runs of a power of two, aligned to that power. The
-  // RFC's split is always at a power of two at least as large, so it never
-  // falls inside a run: each run is a whole subtree of the tree, and the
-  // tree above the runs is the RFC's tree over their roots. That holds for a
-  // short last run too, whose root is the RFC's root of those leaves.
-  // A few runs for each thread, so that one slow thread holds up little.
-  const size_t target_runs = 4 * std::min(num_threads, n);
+  // Runs are a power of two long and aligned to it, so each is a whole
+  // subtree and the tree above them is the RFC's tree over their roots.
+  const size_t target_runs = kRunsPerThread * std::min(num_threads, n);
   const size_t run =
       std::bit_floor(std::max(kMinParallelLeaves, n / target_runs));
   const size_t num_runs = (n + run - 1) / run;
   std::vector<SHA256Hash> run_roots(num_runs);
   {
-    // JobScope joins every job before run_roots can leave scope, even if a
-    // submit() throws partway through the loop.
+    // Joins every job before run_roots leaves scope, even if a submit throws.
     WorkerPool::JobScope scope;
     scope.reserve(num_runs);
     for (size_t i = 0; i < num_runs; ++i) {
       const std::span<const SHA256Hash> leaves =
           leaf_hashes.subspan(i * run, std::min(run, n - (i * run)));
       scope.submit(
-          [leaves, &root = run_roots[i]] { root = root_serial(leaves); });
+          [leaves, &out = run_roots[i]] { out = root_serial(leaves); });
     }
     scope.wait();
   }
@@ -120,18 +114,16 @@ rfc6962_root(std::span<const SHA256Hash> leaf_hashes, size_t num_threads)
 }
 
 std::vector<SHA256Hash>
-rfc6962_audit_path(std::span<const SHA256Hash> leaf_hashes, size_t index)
+Rfc6962::audit_path(std::span<const SHA256Hash> leaf_hashes, size_t index)
 {
   CHECK_LT(index, leaf_hashes.size());
 
-  // PATH(m, D[n]) of the RFC, followed from the root down to the leaf. Each
-  // step keeps the half that holds the leaf and records the root of the
-  // other, so the path comes out highest first.
+  // PATH(m, D[n]) of the RFC from the root down: keep the half with the leaf
+  // and record the root of the other. That collects the path highest first.
   std::vector<SHA256Hash> path;
   size_t begin = 0;
   size_t end = leaf_hashes.size();
   while (end - begin > 1) {
-    // The largest power of two smaller than the number of leaves left.
     const size_t split = begin + std::bit_floor(end - begin - 1);
     if (index < split) {
       path.push_back(root_serial(leaf_hashes.subspan(split, end - split)));
@@ -147,13 +139,13 @@ rfc6962_audit_path(std::span<const SHA256Hash> leaf_hashes, size_t index)
 }
 
 bool
-rfc6962_verify_audit_path(const SHA256Hash &root, const SHA256Hash &leaf_hash,
-                          uint64_t leaf_index, uint64_t tree_size,
-                          std::span<const SHA256Hash> audit_path)
+Rfc6962::verify_audit_path(const SHA256Hash &root_hash,
+                           const SHA256Hash &leaf_hash, uint64_t leaf_index,
+                           uint64_t tree_size,
+                           std::span<const SHA256Hash> audit_path)
 {
-  // The algorithm of RFC 9162, section 2.1.3.2, which verifies the paths of
-  // RFC 6962 without needing the tree. fn is the position of the node being
-  // rebuilt at its level and sn the position of the last node there.
+  // RFC 9162, section 2.1.3.2. fn is the position at its level of the node
+  // being rebuilt, and sn that of the last node there.
   if (leaf_index >= tree_size) {
     return false;
   }
@@ -162,25 +154,24 @@ rfc6962_verify_audit_path(const SHA256Hash &root, const SHA256Hash &leaf_hash,
   SHA256Hash hash = leaf_hash;
   for (const SHA256Hash &sibling : audit_path) {
     if (sn == 0) {
-      // Already at the root: the path is too long.
       return false;
     }
     if ((fn & 1) != 0 || fn == sn) {
-      hash = rfc6962_node_hash(sibling, hash);
-      // A last node with no sibling was carried up unchanged until it became
-      // a right child. Skip the levels it was carried through.
+      hash = node_hash(sibling, hash);
+      // A last node with no sibling rises unchanged until it is a right
+      // child. Skip those levels.
       while ((fn & 1) == 0 && fn != 0) {
         fn >>= 1;
         sn >>= 1;
       }
     }
     else {
-      hash = rfc6962_node_hash(hash, sibling);
+      hash = node_hash(hash, sibling);
     }
     fn >>= 1;
     sn >>= 1;
   }
-  return sn == 0 && hash == root;
+  return sn == 0 && hash == root_hash;
 }
 
 } // namespace hogd

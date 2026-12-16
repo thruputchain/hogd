@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <bit>
 #include <cstddef>
 #include <cstring>
 #include <latch>
@@ -20,27 +19,19 @@
 #include "hogd/base/types.h"
 #include "hogd/container/merkle/outbound_tree.h"
 #include "hogd/container/merkle/rfc6962.h"
+#include "hogd/container/merkle/rfc6962_test_util.h"
 #include "hogd/crypto/crypto.h"
 #include "hogd/crypto/domain_separators.h"
 #include "outbound_queue.hh"
 #include "types.hh"
 #include "x23/serialize_cxs.h"
+#include "x23/vec.h"
 
 namespace hogd {
 
 namespace {
 
 constexpr size_t kNumThreads = 8;
-
-SHA256Hash
-hash_from_hex(std::string_view hex)
-{
-  const std::vector<std::byte> bytes = decode_hex(hex);
-  SHA256Hash hash;
-  CHECK_EQ(bytes.size(), hash.size());
-  std::memcpy(hash.data(), bytes.data(), hash.size());
-  return hash;
-}
 
 // A message whose sender and id are each one byte repeated.
 OutboundMessage
@@ -111,37 +102,18 @@ reference_leaf_hash(const OutboundMessage &message)
   for (uint8_t b : *cxs) {
     leaf.push_back(static_cast<std::byte>(b));
   }
-  return rfc6962_leaf_hash(leaf);
+  return Rfc6962::leaf_hash(leaf);
 }
 
-// MTH of RFC 6962, section 2.1, over leaf hashes. The RFC's definition is
-// recursive, and this is that definition.
-// NOLINTBEGIN(misc-no-recursion)
 SHA256Hash
-reference_tree_hash(std::span<const SHA256Hash> leaf_hashes)
-{
-  const size_t n = leaf_hashes.size();
-  if (n == 0) {
-    return sha256(x23::BufView());
-  }
-  if (n == 1) {
-    return leaf_hashes[0];
-  }
-  const size_t k = std::bit_floor(n - 1);
-  return rfc6962_node_hash(reference_tree_hash(leaf_hashes.first(k)),
-                           reference_tree_hash(leaf_hashes.subspan(k)));
-}
-// NOLINTEND(misc-no-recursion)
-
-SHA256Hash
-reference_root(const std::set<OutboundMessage> &messages)
+reference_outbound_root(const std::set<OutboundMessage> &messages)
 {
   std::vector<SHA256Hash> leaf_hashes;
   leaf_hashes.reserve(messages.size());
   for (const OutboundMessage &message : messages) {
     leaf_hashes.push_back(reference_leaf_hash(message));
   }
-  return reference_tree_hash(leaf_hashes);
+  return Rfc6962TestUtil::reference_root(leaf_hashes);
 }
 
 // Checks everything the tree reports against the set of messages it should
@@ -173,7 +145,7 @@ expect_tree_holds(const OutboundTree &tree,
       });
   EXPECT_EQ(visited, sorted.size());
 
-  const SHA256Hash root = reference_tree_hash(expected_hashes);
+  const SHA256Hash root = Rfc6962TestUtil::reference_root(expected_hashes);
   EXPECT_EQ(tree.root_hash(/*num_threads=*/1), root);
   EXPECT_EQ(tree.root_hash(kNumThreads), root);
 }
@@ -213,10 +185,10 @@ TEST(OutboundTree, Empty)
   EXPECT_EQ(tree.prove(filled_message(1, 2)), std::nullopt);
 
   // SHA-256 of the empty string.
-  const SHA256Hash expected = hash_from_hex(
+  const SHA256Hash expected = Rfc6962TestUtil::hash_from_hex(
       "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
-  EXPECT_EQ(tree.root_hash(), expected);
   EXPECT_EQ(tree.root_hash(/*num_threads=*/1), expected);
+  EXPECT_EQ(tree.root_hash(kNumThreads), expected);
 }
 
 // gtest's ASSERT_TRUE(x.has_value()) is not a check that clang-tidy sees.
@@ -229,7 +201,7 @@ TEST(OutboundTree, Empty)
 TEST(OutboundTree, OneMessage)
 {
   const OutboundMessage message = filled_message(0x01, 0xa0);
-  const SHA256Hash expected = hash_from_hex(
+  const SHA256Hash expected = Rfc6962TestUtil::hash_from_hex(
       "60af80df7a0668bad1951dd857c98de678cd0fc1bbeaefa1cb3e86026af02f30");
   EXPECT_EQ(OutboundTree::leaf_hash(message), expected);
   EXPECT_EQ(reference_leaf_hash(message), expected);
@@ -241,7 +213,7 @@ TEST(OutboundTree, OneMessage)
   EXPECT_TRUE(tree.contains(message));
   EXPECT_FALSE(tree.contains(filled_message(0x01, 0xa1)));
   // The root of a tree of one leaf is that leaf's hash.
-  EXPECT_EQ(tree.root_hash(), expected);
+  EXPECT_EQ(tree.root_hash(/*num_threads=*/1), expected);
 
   const std::optional<OutboundTree::Proof> proof = tree.prove(message);
   ASSERT_TRUE(proof.has_value());
@@ -261,9 +233,9 @@ TEST(OutboundTree, FiveMessages)
   EXPECT_TRUE(tree.insert(filled_message(0x03, 0xa0)));
   EXPECT_TRUE(tree.insert(filled_message(0x02, 0xa0)));
 
-  const SHA256Hash root = hash_from_hex(
+  const SHA256Hash root = Rfc6962TestUtil::hash_from_hex(
       "193a63f5825532e17305e3fa4572dda0f3ced9b8ef795ebe54c1017c07ad1d50");
-  EXPECT_EQ(tree.root_hash(), root);
+  EXPECT_EQ(tree.root_hash(/*num_threads=*/1), root);
 
   // Ascending by sender, then by message id.
   const std::vector<OutboundMessage> expected = {filled_message(0x01, 0xa0),
@@ -279,11 +251,11 @@ TEST(OutboundTree, FiveMessages)
   EXPECT_EQ(proof->leaf_index, 2UL);
   EXPECT_EQ(proof->tree_size, 5UL);
   const std::vector<SHA256Hash> path = {
-      hash_from_hex(
+      Rfc6962TestUtil::hash_from_hex(
           "cc468b44d9f4f0267f9c5e2d48f6fb9023f1ffb023a57e4174d3af0784afdbac"),
-      hash_from_hex(
+      Rfc6962TestUtil::hash_from_hex(
           "62b1f47cf54837f6d32a8015feff8a6e428047f14a428db4a398241677923b83"),
-      hash_from_hex(
+      Rfc6962TestUtil::hash_from_hex(
           "408956318a8b1aa8a1113390b9c742e74a064b9e22cc6c38b129cc04bc7624d2"),
   };
   EXPECT_EQ(proof->audit_path, path);
@@ -310,9 +282,9 @@ TEST(OutboundTree, ThousandMessages)
     EXPECT_TRUE(tree.insert(message));
     expected.insert(message);
   }
-  EXPECT_EQ(tree.root_hash(),
-            hash_from_hex("5b88301c97f7e612826586dbb9198a94"
-                          "fd98b2d7a720ef3d62adc00025b42047"));
+  EXPECT_EQ(tree.root_hash(/*num_threads=*/1),
+            Rfc6962TestUtil::hash_from_hex("5b88301c97f7e612826586dbb9198a94"
+                                           "fd98b2d7a720ef3d62adc00025b42047"));
   expect_tree_holds(tree, expected);
 }
 
@@ -355,12 +327,12 @@ TEST(OutboundTree, RepeatedMessageHasOneLeaf)
     EXPECT_TRUE(tree.insert(message));
     expected.insert(message);
   }
-  const SHA256Hash root = tree.root_hash();
+  const SHA256Hash root = tree.root_hash(/*num_threads=*/1);
 
   for (const OutboundMessage &message : expected) {
     EXPECT_FALSE(tree.insert(message));
   }
-  EXPECT_EQ(tree.root_hash(), root);
+  EXPECT_EQ(tree.root_hash(/*num_threads=*/1), root);
   expect_tree_holds(tree, expected);
 
   // The same id from another sender, and another id from the same sender,
@@ -374,7 +346,7 @@ TEST(OutboundTree, RepeatedMessageHasOneLeaf)
   EXPECT_TRUE(tree.insert(other_id));
   expected.insert(other_sender);
   expected.insert(other_id);
-  EXPECT_NE(tree.root_hash(), root);
+  EXPECT_NE(tree.root_hash(/*num_threads=*/1), root);
   expect_tree_holds(tree, expected);
 }
 
@@ -386,7 +358,7 @@ TEST(OutboundTree, RootDoesNotDependOnInsertOrder)
     messages[i].sender = messages[i % 20].sender;
   }
   const std::set<OutboundMessage> expected(messages.begin(), messages.end());
-  const SHA256Hash root = reference_root(expected);
+  const SHA256Hash root = reference_outbound_root(expected);
 
   std::mt19937_64 rng(3);
   for (size_t round = 0; round < 10; ++round) {
@@ -395,7 +367,7 @@ TEST(OutboundTree, RootDoesNotDependOnInsertOrder)
     for (const OutboundMessage &message : messages) {
       tree.insert(message);
     }
-    EXPECT_EQ(tree.root_hash(), root);
+    EXPECT_EQ(tree.root_hash(/*num_threads=*/1), root);
   }
 
   std::ranges::sort(messages);
@@ -495,7 +467,7 @@ TEST(OutboundTree, ProofsVerify)
     for (const OutboundMessage &message : messages) {
       ASSERT_TRUE(tree.insert(message));
     }
-    const SHA256Hash root = tree.root_hash();
+    const SHA256Hash root = tree.root_hash(/*num_threads=*/1);
     const std::vector<OutboundMessage> sorted = tree.messages();
 
     for (size_t i = 0; i < sorted.size(); ++i) {
@@ -534,7 +506,7 @@ TEST(OutboundTree, ProofsVerify)
 TEST(OutboundTree, ClearStartsANewBlock)
 {
   OutboundTree tree;
-  const SHA256Hash empty_root = tree.root_hash();
+  const SHA256Hash empty_root = tree.root_hash(/*num_threads=*/1);
 
   // More messages than one thread's allocator chunk holds, so that later
   // blocks reuse memory from earlier ones.
@@ -550,7 +522,7 @@ TEST(OutboundTree, ClearStartsANewBlock)
     tree.clear();
     EXPECT_TRUE(tree.empty());
     EXPECT_EQ(tree.size(), 0UL);
-    EXPECT_EQ(tree.root_hash(), empty_root);
+    EXPECT_EQ(tree.root_hash(/*num_threads=*/1), empty_root);
     EXPECT_TRUE(tree.messages().empty());
     EXPECT_FALSE(tree.contains(messages[0]));
   }

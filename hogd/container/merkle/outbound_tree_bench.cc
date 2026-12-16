@@ -12,6 +12,7 @@
 
 #include "hogd/base/coropoll.h"
 #include "hogd/base/log.h"
+#include "hogd/base/network_config_params.h"
 #include "hogd/base/types.h"
 #include "hogd/base/worker_pool.h"
 #include "hogd/container/merkle/allocator.h"
@@ -26,9 +27,8 @@ namespace hogd {
 
 namespace {
 
-// As many messages as a sender may insert in one block by default
-// (kDefaultMaxOutboundQueueBlockEntries).
-constexpr size_t kMessagesPerSender = 256;
+// As many messages as a sender may insert in one block by default.
+constexpr size_t kMessagesPerSender = kDefaultMaxOutboundQueueBlockEntries;
 
 // num_messages distinct messages, kMessagesPerSender from each sender, in no
 // particular order. Senders and message ids are random.
