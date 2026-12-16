@@ -1197,33 +1197,9 @@ Scheduler::process_transfers(const BlockTransfers &transfers)
   // work, and then calling [co_await] on the handle. We instead need to execute
   // [read_average_native_token_ages] on a separate thread.
   const auto ages = co_await read_average_native_token_ages(transfers);
-  const auto &missing = ages.missing;
-
-  // A balance can be created without a pre-existing NativeTokenAge row. This is
-  // most visible during the genesis ceremony, where mint creates the first
-  // balance for each allocation recipient, but it is also the natural behavior
-  // for any account receiving native tokens for the first time. Seed those
-  // accounts with an empty NativeTokenAge; process_transfers_helper() below
-  // puts the received balance in the received group at this block's height.
-  std::unordered_map<ContractAddress, int128_t, SipHash24Hasher>
-      missing_account_deltas;
-  for (const Delta &delta : transfers.deltas) {
-    if (!missing.contains(delta.address)) {
-      continue;
-    }
-    // Only one DB shard should report a delta for an account.
-    CHECK(!missing_account_deltas.contains(delta.address));
-    int128_t &total = missing_account_deltas[delta.address];
-    CHECK(!integer_add_overflow(total, from_xdr(delta.native_token_delta),
-                                &total));
-  }
-  for (const auto &[account, _] : missing) {
-    const auto delta_it = missing_account_deltas.find(account);
-    CHECK(delta_it != missing_account_deltas.end());
-    CHECK_GT(delta_it->second, static_cast<int128_t>(0));
-    auto [account_state, lock] = accounts_[account];
-    account_state.native_token_age.address = account;
-  }
+  // BalanceLock creates the age with the first balance. BlockTX commits
+  // both before sending deltas, even for genesis allocations.
+  CHECK(ages.missing.empty());
 
   const std::vector<ChunkRange> chunks =
       make_chunks(transfers.deltas.size(), available_parallelism());

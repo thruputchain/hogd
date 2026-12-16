@@ -36,6 +36,7 @@
 #include "types.hh"
 #include "x23/async.h"
 #include "x23/corosync.h"
+#include "x23/tests/death_test.h"
 #include "x23/vec.h"
 #include "x23/x23.h"
 
@@ -1524,12 +1525,28 @@ TEST(Scheduler, ProcessTransfersUpdatesReceivedGroup)
   EXPECT_EQ(age->average_ages[kNativeTokenAgeGroupReceived], kBlock);
 }
 
-TEST(Scheduler, ProcessTransfersCreatesNativeTokenAgeForFirstTimeRecipient)
+TEST(Scheduler, ProcessTransfersRequiresCommittedNativeTokenAge)
+{
+  GTEST_FLAG_SET(death_test_style, "threadsafe");
+  const auto account = make_account_address(99);
+  MempoolTestInfra server;
+  auto scheduler = server.mempool_coord_rpc().scheduler();
+  const auto transfer =
+      one_chunk_transfer(5, {Delta{.address = account,
+                                   .native_token_delta =
+                                       to_xdr(static_cast<int128_t>(1))}});
+  X23_EXPECT_DEATH(scheduler->process_transfers(transfer)(), "ages.missing");
+  server.write_invalid_age(account, kNativeTokenAgeRow);
+  X23_EXPECT_DEATH(scheduler->process_transfers(transfer)(), "ages.missing");
+}
+
+TEST(Scheduler, ProcessTransfersCreditsFirstTimeRecipient)
 {
   constexpr BlockHeight kBlock = 5;
   const ContractAddress account = make_account_address(99);
 
   MempoolTestInfra server;
+  server.set_native_tokens(account, kNativeTokenAgeGroupReceived, 0, 0);
   std::shared_ptr<Scheduler> scheduler = server.mempool_coord_rpc().scheduler();
 
   const BlockTransfers transfer =
@@ -1545,6 +1562,29 @@ TEST(Scheduler, ProcessTransfersCreatesNativeTokenAgeForFirstTimeRecipient)
   EXPECT_EQ(from_xdr(age->num_native_tokens[kNativeTokenAgeGroupReceived]),
             static_cast<uint128_t>(5'000'000'000));
   EXPECT_EQ(age->average_ages[kNativeTokenAgeGroupReceived], kBlock);
+}
+
+TEST(Scheduler, ProcessTransfersPreservesUncachedRecipientBalance)
+{
+  const auto account = make_account_address(99);
+  MempoolTestInfra server;
+  auto scheduler = server.mempool_coord_rpc().scheduler();
+  scheduler->stop_native_token_age_writer();
+  server.set_native_tokens(account, kNativeTokenAgeGroupReceived, /*age=*/3,
+                           /*num_native_tokens=*/100);
+
+  scheduler->process_transfers(one_chunk_transfer(
+      5, {Delta{.address = account,
+                .native_token_delta = to_xdr(static_cast<int128_t>(100))}}))();
+  scheduler->write_dirty_native_token_ages_to_db()();
+
+  const auto row = server.read_address_average_native_token_age(account);
+  ASSERT_TRUE(row.has_value());
+  const auto [cached, lock] = scheduler->get_cached_native_token_age(account);
+  EXPECT_EQ(*row, *cached);
+  EXPECT_EQ(from_xdr(row->num_native_tokens[kNativeTokenAgeGroupReceived]),
+            200UL);
+  EXPECT_EQ(row->average_ages[kNativeTokenAgeGroupReceived], 4UL);
 }
 
 TEST(Scheduler, WriteDirtyNativeTokenAgesWritesOnlyChangedAccounts)
@@ -1708,6 +1748,7 @@ TEST(Scheduler, ProcessTransfersAveragesHugeBalancesWithoutOverflow)
   const ContractAddress account = make_account_address(99);
 
   MempoolTestInfra server;
+  server.set_native_tokens(account, kNativeTokenAgeGroupReceived, 0, 0);
   std::shared_ptr<Scheduler> scheduler = server.mempool_coord_rpc().scheduler();
 
   const auto transfer_at = [&](BlockHeight block) {
