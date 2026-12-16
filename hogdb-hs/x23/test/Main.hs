@@ -194,6 +194,23 @@ codecTests =
         let v = Chain 1 (Just (Chain 2 Nothing))
         encode v @?= bytes [0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 0]
         decode (encode v) @?= Right v
+    , testCase "zero values are what C++ value-initialisation gives" $ do
+        def_Point @?= Point 0 0
+        def_Color @?= Color'RED
+        def_Hash @?= bytes [0, 0, 0, 0]
+        def_Blob @?= ""
+        def_Numbers @?= V.empty
+        def_Counter @?= 0
+        -- A zero discriminant selects its arm; with none, the default arm.
+        def_Shape @?= Shape'RED (Point 0 0)
+        def_Strict @?= Strict'0
+        def_Flagged @?= Flagged'FALSE
+        def_Tree @?= Tree'0 0
+        def_Chain @?= Chain 0 Nothing
+        def_Outer @?= Outer {id = 0, inner = Outer_inner'default 0}
+        def_Everything.pair @?= V.fromList [Point 0 0, Point 0 0]
+        def_Everything.three @?= bytes [0, 0, 0]
+        def_Everything.maybe_point @?= Nothing
     , testCase "field update" $ do
         let p = set @"y" 9 (Point 1 2)
         p @?= Point 1 9

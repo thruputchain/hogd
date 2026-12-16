@@ -54,6 +54,8 @@ module X23.Xdr
   , putVarArray, getVarArray
   , putOptional, getOptional
   , noBound
+  , zeroBytes
+  , zeroArray
     -- * Enums and union discriminants
   , XdrDisc (..)
   , showsEnum
@@ -331,6 +333,14 @@ getVarArray bound g = do
   if n > bound
     then failGet ("length " ++ show n ++ " exceeds maximum deserializing")
     else V.replicateM (fromIntegral n) g
+
+-- | The zero value of a fixed-length opaque.
+zeroBytes :: Int -> ByteString
+zeroBytes n = BS.replicate n 0
+
+-- | The zero value of a fixed-length array.
+zeroArray :: Int -> a -> Vector a
+zeroArray = V.replicate
 
 putOptional :: (a -> Builder) -> Maybe a -> Builder
 putOptional _ Nothing = B.word32BE 0

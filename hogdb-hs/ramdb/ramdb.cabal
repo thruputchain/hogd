@@ -1,0 +1,74 @@
+cabal-version:      3.0
+name:               ramdb
+version:            0.1.0
+synopsis:           Storage engine with the on-disk format of hogd's C++ ramdb
+description:
+  An in-memory key-value store made durable by a write-ahead log and
+  snapshots.  The files it writes can be opened by the C++ engine in
+  @hogd/ramdb@, and it opens the files that engine writes.
+license:            Apache-2.0
+build-type:         Simple
+extra-doc-files:    README.md
+extra-source-files: crosscheck/README.md
+                    crosscheck/build.sh
+                    crosscheck/ramdb_crosscheck.cc
+                    crosscheck/run.sh
+
+common shared
+  default-language:   GHC2021
+  default-extensions: LambdaCase
+                      OverloadedStrings
+  ghc-options:        -Wall -Wcompat -Wincomplete-uni-patterns
+                      -Wincomplete-record-updates -Wredundant-constraints
+
+library
+  import:           shared
+  hs-source-dirs:   src
+  exposed-modules:  Ramdb
+                    Ramdb.Crc32c
+                    Ramdb.Database
+                    Ramdb.Format
+                    Ramdb.Posix
+                    Ramdb.Reader
+                    Ramdb.Types
+  c-sources:        cbits/crc32c.c
+                    cbits/ramdb_io.c
+  cc-options:       -O2
+  build-depends:    base        >=4.16 && <5
+                  , array       >=0.5 && <0.6
+                  , bytestring  >=0.11 && <0.13
+                  , containers  >=0.6 && <0.8
+                  , directory   >=1.3 && <1.4
+                  , hogd-base
+
+-- Command-line driver for the cross-implementation checks in crosscheck/.
+executable ramdb-tool
+  import:           shared
+  hs-source-dirs:   app
+  main-is:          Main.hs
+  ghc-options:      -threaded -rtsopts "-with-rtsopts=-N"
+  build-depends:    base
+                  , bytestring
+                  , containers
+                  , hogd-base
+                  , ramdb
+
+test-suite ramdb-test
+  import:           shared
+  type:             exitcode-stdio-1.0
+  hs-source-dirs:   test
+  main-is:          Main.hs
+  ghc-options:      -threaded -rtsopts "-with-rtsopts=-N4"
+  -- Puts ramdb-tool on the PATH of the cross-implementation check.
+  build-tool-depends: ramdb:ramdb-tool
+  build-depends:    base
+                  , bytestring
+                  , containers
+                  , directory
+                  , hogd-base
+                  , process           >=1.6 && <1.7
+                  , ramdb
+                  , tasty             >=1.4 && <1.6
+                  , tasty-hunit       >=0.10 && <0.11
+                  , tasty-quickcheck  >=0.10 && <0.12
+                  , unix              >=2.7 && <2.9

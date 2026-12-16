@@ -35,7 +35,9 @@
 -- are 'ByteString', optional data is 'Maybe', arrays are 'Vector'.
 --
 -- Every named type @T@ also gets @put_T :: T -> Builder@ and
--- @get_T :: Get T@, which is what carries the length bounds of typedefs.
+-- @get_T :: Get T@, which is what carries the length bounds of typedefs, and
+-- @def_T :: T@, the value a value-initialised C++ object of the type holds:
+-- zero numbers, empty vectors, absent optionals, zero-filled fixed opaques.
 --
 -- [@program P { version V { R p(A, B) = 1; } = 1; } = 99;@]
 -- @v'p :: Procedure (A, B) R@ for clients, a record @V@ with one handler
@@ -101,9 +103,10 @@ hsTagName enum tag = hsTypeName enum ++ "'" ++ tag
 tagN :: String -> String -> Name
 tagN enum tag = mkName (hsTagName enum tag)
 
-tyN, conN, putN, getN, constN, fieldN :: String -> Name
+tyN, conN, putN, getN, defN, constN, fieldN :: String -> Name
 tyN = mkName . hsTypeName
 conN = mkName . hsTypeName
+defN s = mkName ("def_" ++ s)
 putN s = mkName ("put_" ++ s)
 getN s = mkName ("get_" ++ s)
 constN = mkName . uncapitalize
@@ -250,58 +253,76 @@ valueExp env = \case
     Nothing -> VarE (constN s)
 
 scalarType :: String -> TypeSpec -> Q (Type, Exp, Exp)
-scalarType ctx = \case
-  TInt -> pure (ConT ''Int32, VarE 'putInt32, VarE 'getInt32)
-  TUInt -> pure (ConT ''Word32, VarE 'putWord32, VarE 'getWord32)
-  THyper -> pure (ConT ''Int64, VarE 'putInt64, VarE 'getInt64)
-  TUHyper -> pure (ConT ''Word64, VarE 'putWord64, VarE 'getWord64)
-  TBool -> pure (ConT ''Bool, VarE 'putBool, VarE 'getBool)
-  TFloat -> pure (ConT ''Float, VarE 'putFloat, VarE 'getFloat)
-  TDouble -> pure (ConT ''Double, VarE 'putDouble, VarE 'getDouble)
-  TNamed s -> pure (ConT (tyN s), VarE (putN s), VarE (getN s))
+scalarType ctx t = (\(ty, p, g, _) -> (ty, p, g)) <$> scalarTypeD ctx t
+
+-- As 'scalarType', with an expression for the type's zero value.
+scalarTypeD :: String -> TypeSpec -> Q (Type, Exp, Exp, Exp)
+scalarTypeD ctx = \case
+  TInt -> pure (ConT ''Int32, VarE 'putInt32, VarE 'getInt32, zero)
+  TUInt -> pure (ConT ''Word32, VarE 'putWord32, VarE 'getWord32, zero)
+  THyper -> pure (ConT ''Int64, VarE 'putInt64, VarE 'getInt64, zero)
+  TUHyper -> pure (ConT ''Word64, VarE 'putWord64, VarE 'getWord64, zero)
+  TBool -> pure (ConT ''Bool, VarE 'putBool, VarE 'getBool, ConE 'False)
+  TFloat -> pure (ConT ''Float, VarE 'putFloat, VarE 'getFloat, zero)
+  TDouble -> pure (ConT ''Double, VarE 'putDouble, VarE 'getDouble, zero)
+  TNamed s -> pure (ConT (tyN s), VarE (putN s), VarE (getN s), VarE (defN s))
   TQuadruple -> fail (ctx ++ ": quadruple is not supported")
   TOpaque -> fail (ctx ++ ": opaque must be an array or a vector")
   TString -> fail (ctx ++ ": string must be a vector")
   _ -> fail (ctx ++ ": internal error: anonymous type was not hoisted")
+  where
+    zero = LitE (IntegerL 0)
 
 -- The Haskell type of a declaration and expressions for its encoder
 -- (@a -> Builder@) and decoder (@Get a@).
 declCodec :: Env -> String -> Decl -> Q (Type, Exp, Exp)
-declCodec _ ctx DeclVoid = fail (ctx ++ ": internal error: void declaration has no codec")
-declCodec env ctx (Decl t n q) = case (t, q) of
+declCodec env ctx d = (\(ty, p, g, _) -> (ty, p, g)) <$> declCodecD env ctx d
+
+-- As 'declCodec', with an expression for the declaration's zero value: what
+-- a value-initialised C++ object of the type holds.
+declCodecD :: Env -> String -> Decl -> Q (Type, Exp, Exp, Exp)
+declCodecD _ ctx DeclVoid = fail (ctx ++ ": internal error: void declaration has no codec")
+declCodecD env ctx (Decl t n q) = case (t, q) of
   (TOpaque, QArray v) -> do
     let len = valueExp env v
-    pure (ConT ''ByteString, AppE (VarE 'putFixedOpaque) len, AppE (VarE 'getFixedOpaque) len)
+    pure
+      ( ConT ''ByteString
+      , AppE (VarE 'putFixedOpaque) len
+      , AppE (VarE 'getFixedOpaque) len
+      , VarE 'zeroBytes `AppE` len
+      )
   (TOpaque, QVec mb) -> bytes mb
   (TString, QVec mb) -> bytes mb
   (TOpaque, _) -> fail (here ++ ": opaque must be an array or a vector")
   (TString, _) -> fail (here ++ ": string must be a vector")
-  (_, QScalar) -> scalarType here t
+  (_, QScalar) -> scalarTypeD here t
   (_, QPtr) -> do
-    (ty, p, g) <- scalarType here t
-    pure (AppT (ConT ''Maybe) ty, AppE (VarE 'putOptional) p, AppE (VarE 'getOptional) g)
+    (ty, p, g, _) <- scalarTypeD here t
+    pure (AppT (ConT ''Maybe) ty, AppE (VarE 'putOptional) p, AppE (VarE 'getOptional) g, ConE 'Nothing)
   (_, QArray v) -> do
-    (ty, p, g) <- scalarType here t
+    (ty, p, g, dflt) <- scalarTypeD here t
     let len = valueExp env v
     pure
       ( AppT (ConT ''Vector) ty
       , VarE 'putFixedArray `AppE` len `AppE` p
       , VarE 'getFixedArray `AppE` len `AppE` g
+      , VarE 'zeroArray `AppE` len `AppE` dflt
       )
   (_, QVec mb) -> do
-    (ty, p, g) <- scalarType here t
+    (ty, p, g, _) <- scalarTypeD here t
     let b = bound mb
     pure
       ( AppT (ConT ''Vector) ty
       , VarE 'putVarArray `AppE` b `AppE` p
       , VarE 'getVarArray `AppE` b `AppE` g
+      , VarE 'mempty
       )
   where
     here = ctx ++ "." ++ n
     bound = maybe (VarE 'noBound) (valueExp env)
     bytes mb =
       let b = bound mb
-       in pure (ConT ''ByteString, AppE (VarE 'putVarOpaque) b, AppE (VarE 'getVarOpaque) b)
+       in pure (ConT ''ByteString, AppE (VarE 'putVarOpaque) b, AppE (VarE 'getVarOpaque) b, VarE 'mempty)
 
 strict :: Type -> BangType
 strict ty = (Bang NoSourceUnpackedness SourceStrict, ty)
@@ -316,6 +337,13 @@ namedCodecs n =
   , ValD (VarP (putN n)) (NormalB (VarE 'xdrPut)) []
   , SigD (getN n) (AppT (ConT ''Get) (ConT (tyN n)))
   , ValD (VarP (getN n)) (NormalB (VarE 'xdrGet)) []
+  ]
+
+-- @def_T :: T@.
+defaultDecl :: String -> Exp -> [Dec]
+defaultDecl n e =
+  [ SigD (defN n) (ConT (tyN n))
+  , ValD (VarP (defN n)) (NormalB e) []
   ]
 
 wrapRecursive :: Env -> String -> Exp -> Exp
@@ -405,13 +433,15 @@ genEnum file env n tags = do
               []
           , FunD 'discToInteger [Clause [ConP con [] [VarP v]] (NormalB (AppE (VarE 'toInteger) (VarE v))) []]
           ]
-  pure ([newtypeDec] ++ pats ++ [showInst, xdrInst, discInst] ++ namedCodecs n)
+  pure ([newtypeDec] ++ pats ++ [showInst, xdrInst, discInst] ++ namedCodecs n ++ defaultDecl n (AppE (ConE con) (LitE (IntegerL 0))))
 
 genStruct :: String -> Env -> String -> [Decl] -> Q [Dec]
 genStruct file env n decls = do
   let ctx = file ++ ": struct " ++ n
       fields = [d | d@Decl {} <- decls]
-  codecs <- mapM (declCodec env ctx) fields
+  codecsD <- mapM (declCodecD env ctx) fields
+  let codecs = [(ty_, p, g) | (ty_, p, g, _) <- codecsD]
+      zeroValue = foldl AppE (ConE (conN n)) [z | (_, _, _, z) <- codecsD]
   vars <- mapM (\d -> newName (hsFieldName (declName d))) fields
   let ty = ConT (tyN n)
       con = conN n
@@ -443,41 +473,46 @@ genStruct file env n decls = do
             ]
         | (i, d, (fty, _, _)) <- zip3 [0 :: Int ..] fields codecs
         ]
-  pure ([dataDec, xdrInst] ++ setters ++ namedCodecs n)
+  pure ([dataDec, xdrInst] ++ setters ++ namedCodecs n ++ defaultDecl n zeroValue)
 
 genTypedef :: String -> Env -> Decl -> Q [Dec]
 genTypedef file _ DeclVoid = fail (file ++ ": typedef void")
 genTypedef file env d@(Decl _ n _) = do
-  (ty, p, g) <- declCodec env (file ++ ": typedef") d
-  pure
+  (ty, p, g, z) <- declCodecD env (file ++ ": typedef") d
+  pure $
     [ TySynD (tyN n) [] ty
     , SigD (putN n) (AppT (AppT ArrowT (ConT (tyN n))) (ConT ''Builder))
     , ValD (VarP (putN n)) (NormalB p) []
     , SigD (getN n) (AppT (ConT ''Get) (ConT (tyN n)))
     , ValD (VarP (getN n)) (NormalB g) []
     ]
+      ++ defaultDecl n z
 
 -- One alternative of a union: a case label (or the default) and its payload.
 data Alt = Alt
   { altCon :: Name
   , altLabel :: Maybe Exp -- ^ The discriminant value; 'Nothing' for default.
   , altPayload :: Maybe (Type, Exp, Exp)
+  , altZero :: Maybe Exp -- ^ The payload's zero value, when there is one.
   }
 
 genUnion :: String -> Env -> String -> UnionBody -> Q [Dec]
 genUnion file env n ub = do
   let ctx = file ++ ": union " ++ n
       ty = ConT (tyN n)
-  (discTy, discPut, discGet) <- scalarType ctx (unionDiscType ub)
+  (discTy, discPut, discGet, discZero0) <- scalarTypeD ctx (unionDiscType ub)
+  let discZero = SigE discZero0 discTy
   when (length (filter armIsDefault (unionArms ub)) > 1) $ fail (ctx ++ ": more than one default arm")
   alts <- fmap concat $ forM (unionArms ub) $ \arm -> do
-    payload <- case armDecl arm of
+    payloadD <- case armDecl arm of
       DeclVoid -> pure Nothing
-      d -> Just <$> declCodec env ctx d
+      d -> Just <$> declCodecD env ctx d
+    let payload = (\(t, p, g, _) -> (t, p, g)) <$> payloadD
+        zeroOf = (\(_, _, _, z) -> z) <$> payloadD
     labelled <- forM (armCases arm) $ \v -> do
       e <- labelExp ctx v
-      pure Alt {altCon = mkName (hsTypeName n ++ "'" ++ labelText v), altLabel = Just e, altPayload = payload}
-    let dflt = [Alt {altCon = mkName (hsTypeName n ++ "'default"), altLabel = Nothing, altPayload = payload} | armIsDefault arm]
+      pure Alt {altCon = mkName (hsTypeName n ++ "'" ++ labelText v), altLabel = Just e, altPayload = payload, altZero = zeroOf}
+    let dflt = [Alt {altCon = mkName (hsTypeName n ++ "'default"), altLabel = Nothing, altPayload = payload, altZero = zeroOf} | armIsDefault arm]
     pure (labelled ++ dflt)
   let conNames = map altCon alts
   unless (length (nub conNames) == length conNames) $ fail (ctx ++ ": repeated case label")
@@ -560,7 +595,23 @@ genUnion file env n ub = do
                   [FunD cmpPayload (mapMaybe payloadClause alts ++ [Clause [WildP, WildP] (NormalB (ConE 'EQ)) []])]
               ]
           ]
-  pure ([dataDec, xdrInst] ++ discDecs ++ [ordInst] ++ namedCodecs n)
+  -- The zero value: the arm a zero discriminant selects.  A union with no
+  -- such arm has no valid zero value in C++ either (it holds discriminant 0
+  -- with no arm, and cannot be encoded); the first arm stands in for it.
+  let zeroAlt a = case altLabel a of
+        Just _ -> foldl AppE (ConE (altCon a)) [z | Just z <- [altZero a]]
+        Nothing -> foldl AppE (AppE (ConE (altCon a)) discZero) [z | Just z <- [altZero a]]
+      zeroFallback = case (dflt, alts) of
+        (a : _, _) -> zeroAlt a
+        ([], a : _) -> zeroAlt a
+        ([], []) -> VarE 'undefined
+      zeroValue =
+        foldr
+          (\a rest -> CondE (InfixE (Just discZero) (VarE '(==)) (Just (discOf' a))) (zeroAlt a) rest)
+          zeroFallback
+          labelled
+      discOf' a = maybe discZero id (altLabel a)
+  pure ([dataDec, xdrInst] ++ discDecs ++ [ordInst] ++ namedCodecs n ++ defaultDecl n zeroValue)
   where
     labelText = \case
       VId s -> s

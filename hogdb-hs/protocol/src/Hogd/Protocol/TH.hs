@@ -1,12 +1,19 @@
+{-# LANGUAGE TemplateHaskellQuotes #-}
+
 -- | Locating and compiling the protocol specifications at build time.
 module Hogd.Protocol.TH
   ( protocolSpecs
   , protocolDir
   , specClosure
+  , execConstants
+  , syscallApiConstants
   ) where
 
 import Control.Monad (foldM)
-import Language.Haskell.TH (Dec, Q, runIO)
+import Data.Char (isDigit, isSpace)
+import Data.List (isPrefixOf)
+import Language.Haskell.TH
+import Language.Haskell.TH.Syntax (addDependentFile)
 import System.Environment (lookupEnv)
 import System.FilePath ((</>))
 import System.IO
@@ -27,10 +34,7 @@ specClosure dir = foldM visit []
     visit seen name
       | name `elem` seen = pure seen
       | otherwise = do
-          src <- withFile (dir </> name ++ ".x") ReadMode $ \h -> do
-            hSetEncoding h utf8
-            s <- hGetContents h
-            length s `seq` pure s
+          src <- readUtf8 (dir </> name ++ ".x")
           deps <- case parseSpec src of
             Left err -> ioError (userError (name ++ ".x: " ++ err))
             Right spec -> pure (specIncludes spec)
@@ -49,3 +53,41 @@ protocolSpecs roots = do
   dir <- runIO protocolDir
   specs <- runIO (specClosure dir roots)
   concat <$> mapM (\name -> xdrFile (dir </> name ++ ".x")) specs
+
+readUtf8 :: FilePath -> IO String
+readUtf8 path = withFile path ReadMode $ \h -> do
+  hSetEncoding h utf8
+  s <- hGetContents h
+  length s `seq` pure s
+
+-- | The limits hogd's own tree declares next to the protocol
+-- (@hogd/xdr/hog_exec_constants.x@).  Network parameters default to them.
+execConstants :: Q [Dec]
+execConstants = do
+  dir <- runIO protocolDir
+  xdrFile (dir </> ".." </> "hogd" </> "xdr" </> "hog_exec_constants.x")
+
+-- | @kSyscallApiMajor@ and @kSyscallApiMinor@: the syscall API version this
+-- tree implements, read from @syscalls.yaml@ as the C++ build's generator
+-- reads it.
+syscallApiConstants :: Q [Dec]
+syscallApiConstants = do
+  dir <- runIO protocolDir
+  let path = dir </> "syscalls.yaml"
+  addDependentFile path
+  ls <- lines <$> runIO (readUtf8 path)
+  let body = takeWhile indented (drop 1 (dropWhile (not . ("syscall_api_version:" `isPrefixOf`)) ls))
+      indented l = take 1 l == " "
+      field name = case [dropWhile isSpace (drop (length name + 1) t) | l <- body, let t = dropWhile isSpace l, (name ++ ":") `isPrefixOf` t] of
+        (v : _) | not (null v), all isDigit v -> pure (read v :: Integer)
+        _ -> fail (path ++ ": no syscall_api_version." ++ name)
+  major <- field "major"
+  minor <- field "minor"
+  concat <$> mapM constant [("kSyscallApiMajor", major), ("kSyscallApiMinor", minor)]
+  where
+    constant (name, value) = do
+      a <- newName "a"
+      pure
+        [ SigD (mkName name) (ForallT [PlainTV a SpecifiedSpec] [AppT (ConT ''Num) (VarT a)] (VarT a))
+        , ValD (VarP (mkName name)) (NormalB (LitE (IntegerL value))) []
+        ]

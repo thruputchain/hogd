@@ -16,7 +16,7 @@ module Hogd.Protocol
   , module X23.Xdr
   ) where
 
-import Hogd.Protocol.TH (protocolSpecs)
+import Hogd.Protocol.TH (execConstants, protocolSpecs, syscallApiConstants)
 import X23.Xdr
 
 $( protocolSpecs
@@ -27,3 +27,7 @@ $( protocolSpecs
      , "sched_db"
      ]
  )
+
+$(execConstants)
+
+$(syscallApiConstants)
