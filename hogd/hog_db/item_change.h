@@ -563,6 +563,45 @@ namespace hogd {
 
 static_assert(hogd::is_item<hogd::RetrocausalQueueIt>);
 
+// How many times one transaction has inserted into one contract's outbound
+// queue, counting every insert it has not discarded.
+class OutboxIt {
+public:
+  explicit OutboxIt(uint64_t message_count) : message_count_(message_count) {}
+
+  // Inserts commute. The outbox is append-only, so a later push's count, the
+  // transaction's running total, never drops: only a rollback (a failed
+  // try_invoke) restores an earlier count, and it does not narrow.
+  HogDbStatus<bool> narrow(const OutboxIt &earlier) const
+  {
+    if (message_count_ < earlier.message_count_) {
+      return HogDbError(HogDbCode::kInvalidExecutorBehavior);
+    }
+    return true;
+  }
+
+  uint64_t message_count() const { return message_count_; }
+
+private:
+  uint64_t message_count_;
+};
+
+} // namespace hogd
+
+template<> struct std::formatter<hogd::OutboxIt> {
+  static constexpr auto parse(format_parse_context &ctx) { return ctx.begin(); }
+
+  static auto format(const hogd::OutboxIt &outbox, auto &ctx)
+  {
+    return format_to(ctx.out(), "OutboxIt{{messages: {}}}",
+                     outbox.message_count());
+  }
+};
+
+namespace hogd {
+
+static_assert(hogd::is_item<hogd::OutboxIt>);
+
 // ItemChange represents a pending modification to an item.
 class ItemChange {
 public:
@@ -583,6 +622,7 @@ public:
     : type_(PointerItem<ReplayCacheIt>(std::move(replay_cache)))
   {}
   ItemChange(RetrocausalQueueIt &&rcq) : type_(std::move(rcq)) {}
+  ItemChange(OutboxIt &&outbox) : type_(std::move(outbox)) {}
   ItemChange(Balance &&balance) : type_(std::move(balance)) {}
   ItemChange(const ItemChange &) = default;
   ItemChange(ItemChange &&) noexcept = default;
@@ -634,6 +674,7 @@ public:
   }
 
   bool is_balance() const { return std::holds_alternative<Balance>(type_); }
+  bool is_outbox() const { return std::holds_alternative<OutboxIt>(type_); }
 
   template<typename T> auto const *get_inner() const
   {
@@ -649,7 +690,7 @@ public:
 private:
   std::variant<std::monostate, NNInt128, Balance, Bytes, Deletion,
                DeployedContractData, NewContractData, PointerItem<AuthDataItem>,
-               PointerItem<ReplayCacheIt>, RetrocausalQueueIt>
+               PointerItem<ReplayCacheIt>, RetrocausalQueueIt, OutboxIt>
       type_;
   bool exclusive_{false};
   bool permanent_exclusive_{false};

@@ -109,6 +109,10 @@ read_one_item(HogDbDAO &db, AddressAndKey const &addrkey)
     return Reply(std::move(ret));
   }
 
+  // Nothing is ever stored at an outbox key.
+  if (key.is_outbox())
+    return Reply(RPCError::kRPCNotFound);
+
   HogDbStatus<DBItem> item = db.read_contract_data_item(key);
   if (!item)
     return Reply(to_rpc_error(item.error()));

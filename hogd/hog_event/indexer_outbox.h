@@ -146,7 +146,7 @@ public:
   // against the padded one its own header round-trips back.
   static std::string epoch_origin_filename(const ProtocolCommit &protocol);
   static std::string current_epoch_origin_filename();
-  x23::Async<IndexerOutboxStatus<void>>
+  IndexerOutboxStatus<void>
   publish_candidate(const IndexerOutboxCandidatePayload &payload) const;
   // publish_candidate() for a payload whose two vectors are already encoded,
   // as they are on the event ingest path. Writes the identical record without
@@ -158,7 +158,7 @@ public:
                             SHA256Hash event_root, uint32_t pair_count,
                             std::span<const x23::Buf> event_bufs,
                             std::span<const x23::Buf> body_bufs) const;
-  x23::Async<IndexerOutboxStatus<IndexerOutboxCandidatePayload>>
+  IndexerOutboxStatus<IndexerOutboxCandidatePayload>
   load_candidate(BlockID block_id) const;
   IndexerOutboxStatus<bool> has_candidate(BlockID block_id) const;
   IndexerOutboxStatus<void> remove_candidate(BlockID block_id) const;
@@ -262,14 +262,12 @@ private:
   IndexerOutboxStatus<void>
   check_committed_record_intact(std::string_view filename,
                                 BlockHeight block_height) const;
-  x23::Async<IndexerOutboxStatus<void>>
-  initialize_current_epoch_origin_unlocked(
+  IndexerOutboxStatus<void> initialize_current_epoch_origin_unlocked(
       BlockHeight first_height, ConsensusValueHash first_prev_hash) const;
-  x23::Async<IndexerOutboxStatus<void>>
-  initialize_committed_append_cache_unlocked() const;
-  x23::Async<IndexerOutboxStatus<void>>
+  IndexerOutboxStatus<void> initialize_committed_append_cache_unlocked() const;
+  IndexerOutboxStatus<void>
   fail_committed_publication_unlocked(std::string error) const;
-  x23::Async<IndexerOutboxStatus<IndexerOutboxValidatedHistory>>
+  IndexerOutboxStatus<IndexerOutboxValidatedHistory>
   validate_committed_history_unlocked(
       std::optional<BlockHeight> max_height = std::nullopt) const;
   IndexerOutboxStatus<std::vector<std::string>> list_names() const;

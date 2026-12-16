@@ -374,7 +374,7 @@ mint_impl(NativeSyscallContext &ctx, ContractAddress receiver, amount_t amount)
 // Transfer event. `amount` is already range-checked and the caller authorized;
 // ResultT/Erc20ExceptionT are the calling interface's Result and ERC20Error.
 template<typename ResultT, typename Erc20ExceptionT>
-x23::Async<InvokeStatus<ResultT>>
+x23::MaybeAsync<InvokeStatus<ResultT>>
 move_balance(NativeSyscallContext &ctx, ContractAddress const &owner,
              ContractAddress const &receiver, int128_t amount,
              std::string_view entry_point)
@@ -385,48 +385,54 @@ move_balance(NativeSyscallContext &ctx, ContractAddress const &owner,
   // non_negative_int_try_strict_inc: the running balance (committed base +
   // net in-tx delta) may not go below zero. A debit landing exactly at
   // zero is accepted -- the reference's only rejection is `total < 0`.
-  auto owner_avail = co_await ctx.native_token_balance(owner);
-  if (!owner_avail.has_value()) {
-    co_return owner_avail.error().to_invoke_error();
-  }
-  if (!owner_avail.value().has_value()) {
-    // Staged-negative balance (system-path state the RV32 reference can never
-    // occupy) surfaces as a deterministic fault, not TooLarge -- deliberate
-    // carve-out from byte parity.
-    co_return InvokeError{InvokeErrorCode::Deterministic};
-  }
-  if (amount > owner_avail.value().value()) {
-    co_return ResultT::make_err(Erc20ExceptionT{erc20_error_t::TooLarge});
-  }
+  //
+  // The continuation copies the addresses; ctx outlives the returned awaitable.
+  return ctx.native_token_balance(owner).transform(
+      [&ctx, owner, receiver, amount,
+       entry_point](SystemStatus<SyscallStatus<int128_t>> owner_avail)
+          -> InvokeStatus<ResultT> {
+        if (!owner_avail.has_value()) {
+          return owner_avail.error().to_invoke_error();
+        }
+        if (!owner_avail.value().has_value()) {
+          // Staged-negative balance (system-path state the RV32 reference can
+          // never occupy) surfaces as a deterministic fault, not TooLarge --
+          // deliberate carve-out from byte parity.
+          return InvokeError{InvokeErrorCode::Deterministic};
+        }
+        if (amount > owner_avail.value().value()) {
+          return ResultT::make_err(Erc20ExceptionT{erc20_error_t::TooLarge});
+        }
 
-  // No credit-side overflow check: the receiver balance and [amount] are both
-  // part of total supply, which never exceeds INT128_MAX, so their sum cannot
-  // overflow and the reference's checked add on the credit leg cannot fire.
-  // HogDb's commit-time add-capacity bound remains the backstop for
-  // hand-crafted states.
+        // No credit-side overflow check: the receiver balance and [amount]
+        // are both part of total supply, which never exceeds INT128_MAX, so
+        // their sum cannot overflow and the reference's checked add on the
+        // credit leg cannot fire. HogDb's commit-time add-capacity bound
+        // remains the backstop for hand-crafted states.
 
-  if (auto moved =
-          native_token_unchecked_transfer(ctx, owner, receiver, amount);
-      !moved.has_value()) {
-    co_return moved.error();
-  }
+        if (auto moved =
+                native_token_unchecked_transfer(ctx, owner, receiver, amount);
+            !moved.has_value()) {
+          return moved.error();
+        }
 
-  auto event_buf =
-      make_event_from_cxs_struct(native_token_transfer_event_signature(),
-                                 TransferEvent{
-                                     .from_address = owner,
-                                     .to_address = receiver,
-                                     .amount = to_xdr(amount),
-                                 });
-  if (!event_buf)
-    co_return InvokeError{InvokeErrorCode::Deterministic};
+        auto event_buf =
+            make_event_from_cxs_struct(native_token_transfer_event_signature(),
+                                       TransferEvent{
+                                           .from_address = owner,
+                                           .to_address = receiver,
+                                           .amount = to_xdr(amount),
+                                       });
+        if (!event_buf)
+          return InvokeError{InvokeErrorCode::Deterministic};
 
-  if (auto err = emit_event<3>(ctx, *event_buf, entry_point);
-      !err.has_value()) {
-    co_return err.error();
-  }
+        if (auto err = emit_event<3>(ctx, *event_buf, entry_point);
+            !err.has_value()) {
+          return err.error();
+        }
 
-  co_return ResultT::make_ok();
+        return ResultT::make_ok();
+      });
 }
 
 // implementation functions
@@ -434,8 +440,10 @@ x23::Async<InvokeStatus<Result<void, ERC20Exception>>>
 transfer_impl(NativeSyscallContext &ctx, ContractAddress receiver,
               amount_t amount)
 {
-  trace("native token transfer: receiver {} amount {}", x23::show(receiver),
-        x23::show(amount));
+  if constexpr (should_log(LogLevel::kTrace)) {
+    trace("native token transfer: receiver {} amount {}", x23::show(receiver),
+          x23::show(amount));
+  }
   if (!ctx.consume_gas(1)) {
     co_return InvokeError{InvokeErrorCode::OutOfGas};
   }
@@ -458,8 +466,10 @@ x23::Async<InvokeStatus<Result<void, ERC20Exception>>>
 transfer_from_impl(NativeSyscallContext &ctx, ContractAddress owner,
                    ContractAddress receiver, amount_t amount)
 {
-  trace("native token transfer_from: owner {} receiver {} amount {}",
-        x23::show(owner), x23::show(receiver), x23::show(amount));
+  if constexpr (should_log(LogLevel::kTrace)) {
+    trace("native token transfer_from: owner {} receiver {} amount {}",
+          x23::show(owner), x23::show(receiver), x23::show(amount));
+  }
   if (!ctx.consume_gas(1)) {
     co_return InvokeError{InvokeErrorCode::OutOfGas};
   }
@@ -513,8 +523,10 @@ x23::Async<InvokeStatus<Result<void, ERC20Exception>>>
 adjust_allowance_impl(NativeSyscallContext &ctx, ContractAddress spender,
                       difference_t amount)
 {
-  trace("native token adjust_allowance: spender {} amount {}",
-        x23::show(spender), x23::show(amount));
+  if constexpr (should_log(LogLevel::kTrace)) {
+    trace("native token adjust_allowance: spender {} amount {}",
+          x23::show(spender), x23::show(amount));
+  }
   if (!ctx.consume_gas(1)) {
     co_return InvokeError{InvokeErrorCode::OutOfGas};
   }
@@ -727,8 +739,10 @@ x23::Async<InvokeStatus<PermitResult>>
 transfer_from_signed_impl(NativeSyscallContext &ctx, SignedToken grant_token,
                           ContractAddress receiver, amount_t amount)
 {
-  trace("native token transfer_from_signed: handle {} receiver {} amount {}",
-        grant_token.handle, x23::show(receiver), x23::show(amount));
+  if constexpr (should_log(LogLevel::kTrace)) {
+    trace("native token transfer_from_signed: handle {} receiver {} amount {}",
+          grant_token.handle, x23::show(receiver), x23::show(amount));
+  }
   if (!ctx.consume_gas(1)) {
     co_return InvokeError{InvokeErrorCode::OutOfGas};
   }
@@ -985,8 +999,10 @@ make_native_token_contract()
   builder.add<itc_erc20::ERC20, u8"get_balance_of">(
       [](NativeSyscallContext &ctx, ContractAddress contract_address)
           -> x23::Async<InvokeStatus<Result<amount_t, ERC20Exception>>> {
-        trace("native token get_balance_of: contract_address {}",
-              x23::show(contract_address));
+        if constexpr (should_log(LogLevel::kTrace)) {
+          trace("native token get_balance_of: contract_address {}",
+                x23::show(contract_address));
+        }
         if (!ctx.consume_gas(1)) {
           co_return InvokeError{InvokeErrorCode::OutOfGas};
         }

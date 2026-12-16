@@ -144,15 +144,12 @@ NNIntItem::validate() const
     return SyscallError{SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput};
   }
 
-  if (base_value >= 0) {
-    // base_value_ + add_value_ cannot overflow here,
-    // because base_value_ and add_value_ have opposite signs
-    if (base_value + add_value < 0) {
-      // This would be always rejected by the delta handling logic
-      // in the storage server.
-      return SyscallError{
-          SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput};
-    }
+  // base_value_ + add_value_ cannot overflow here,
+  // because base_value_ and add_value_ have opposite signs
+  if (base_value + add_value < 0) {
+    // This would be always rejected by the delta handling logic
+    // in the storage server.
+    return SyscallError{SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput};
   }
 
   return {};
@@ -572,7 +569,7 @@ AddressAuthDataItem::get_delta() const
   for (auto const &[key_index, new_key] : internal_auth_data_->pk_changes_) {
     delta.auth_data_change().auth_data_change_signers.push_back(
         AuthDataChangeSigner{.public_key_id = key_index,
-                             .public_key = new_key});
+                             .public_key = *new_key});
   }
   if (internal_auth_data_->required_weight_.has_value()) {
     delta.auth_data_change().new_required_weight =

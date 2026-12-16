@@ -27,6 +27,7 @@ add_xdr(
   ../../protocol/loadgen.x
   ../../protocol/network.x
   ../../protocol/network_config.x
+  ../../protocol/operator.x
   ../../protocol/pagination.x
   ../../protocol/parallel.x
   ../../protocol/precompiles.x

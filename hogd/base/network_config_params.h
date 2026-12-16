@@ -53,7 +53,9 @@ inline constexpr GasAmount kDefaultMaxTxGas = 1'000'000'000;
 inline constexpr uint32_t kDefaultMaxSubtransactionOutputBytes =
     64U * 1024 * 1024;
 
-// Nothing enforces it yet: OutboundQueueInsert records no messages.
+// Outbound messages one sender may insert in one block, when the chain does not
+// state kConfigParamMaxOutboundQueueBlockEntries. hogdb's OutboxLock enforces
+// it.
 inline constexpr uint32_t kDefaultMaxOutboundQueueBlockEntries = 256;
 
 // Unbounded before this parameter, so a proposal padded with empty segments

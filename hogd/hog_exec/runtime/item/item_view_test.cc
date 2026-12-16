@@ -40,12 +40,15 @@ protected:
   BlockSnapshotServer server_ = BlockSnapshotServer(/*block_id=*/1);
 
   std::unique_ptr<DatabaseProxy> db_proxy_;
+  // Holds the bytes of the bytestring items the tests build.
+  ItemArena arena_;
 
   std::unique_ptr<SnapshotStorageItem> make_empty_item()
   {
     assert(db_proxy_);
     AddressAndKey addrkey{};
-    auto entry = SnapshotStorageItem::make_variant(std::nullopt, addrkey.key);
+    auto entry =
+        SnapshotStorageItem::make_variant(std::nullopt, addrkey.key, arena_);
     CHECK(entry.has_value());
     return std::make_unique<SnapshotStorageItem>(std::move(entry).value(),
                                                  std::move(addrkey), BlockID{1},
@@ -57,7 +60,7 @@ protected:
     AddressAndKey addrkey{};
     auto entry = SnapshotStorageItem::make_variant(
         WireStorageItem(StorageItemType::kItemTypeRetrocausalQueue),
-        addrkey.key);
+        addrkey.key, arena_);
     CHECK(entry.has_value());
     return std::make_unique<SnapshotStorageItem>(std::move(entry).value(),
                                                  std::move(addrkey), BlockID{1},
@@ -469,6 +472,28 @@ TEST_F(ItemViewTest, FrameCopiesOfAuthDataChangeIndependently)
   EXPECT_EQ(item_delta.auth_data_change().auth_data_change_signers.size(), 1U);
 }
 
+TEST_F(ItemViewTest, FrameCopiesShareAuthKeys)
+{
+  // #5111: a frame's copy of its parent's auth view shares the keys.
+  ItemView parent;
+  AddressAuthDataItem item;
+  item.change_public_key(0, PublicKeyConfigOpt{});
+  ASSERT_TRUE(parent.set(item));
+  auto const *parent_key =
+      parent.template get<AddressAuthDataItem>()->public_key_change(0);
+  ASSERT_TRUE(parent_key);
+
+  ItemView child = parent;
+  auto *child_item = child.template get<AddressAuthDataItem>();
+  EXPECT_EQ(child_item->public_key_change(0), parent_key);
+
+  // Changing the child's key replaces it and leaves the parent's alone.
+  child_item->change_public_key(0, PublicKeyConfigOpt{});
+  EXPECT_NE(child_item->public_key_change(0), parent_key);
+  EXPECT_EQ(parent.template get<AddressAuthDataItem>()->public_key_change(0),
+            parent_key);
+}
+
 // NOLINTBEGIN(bugprone-unchecked-optional-access)
 TEST_F(ItemViewTest, RCQInsertOverflow)
 {
@@ -823,7 +848,8 @@ TEST_F(ItemViewTest, ReplacementItemSkipsSnapshotBlocks)
   WireStorageItem wire(StorageItemType::kItemTypeRetrocausalQueue);
   wire.metadata().live_entries = 1;
   wire.metadata().max_live_block_num = 1;
-  auto entry = SnapshotStorageItem::make_variant(std::move(wire), addrkey.key);
+  auto entry =
+      SnapshotStorageItem::make_variant(std::move(wire), addrkey.key, arena_);
   ASSERT_TRUE(entry.has_value());
   auto snapshot =
       std::make_unique<SnapshotStorageItem>(std::move(entry).value(),

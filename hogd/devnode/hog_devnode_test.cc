@@ -3001,7 +3001,7 @@ TEST(HogDevnode, DataDirRejectsCandidateOnlyOutboxWithoutCurrentOrigin)
         .block_height = 1,
         .event_root = compute_indexer_outbox_event_root({}, {}),
     };
-    ASSERT_TRUE(store->publish_candidate(candidate)().has_value());
+    ASSERT_TRUE(store->publish_candidate(candidate).has_value());
   }
   ASSERT_TRUE(std::filesystem::remove(
       data_dir / "events" / "indexer-outbox" /

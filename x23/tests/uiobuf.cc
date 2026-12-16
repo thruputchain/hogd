@@ -384,3 +384,88 @@ TEST(uiobuf, SelfMovePreservesQueuedData)
   ASSERT_EQ(iov.size(), 1UZ);
   EXPECT_EQ(std::memcmp(iov[0].iov_base, data.data(), data.size()), 0);
 }
+
+TEST(uiobuf, DrainedBatchReusesStorage)
+{
+  x23::BufVec buffers;
+  x23::Buf data(100, 0x5a);
+  buffers.append(data);
+  const auto *iov = buffers.to_vec().data();
+  auto *bytes = iov[0].iov_base;
+  auto *storage = buffers.storage_.data();
+  for (unsigned i = 0; i < 100; ++i) {
+    buffers.trim(buffers.nbytes());
+    ASSERT_TRUE(buffers.empty());
+    buffers.append(data);
+    EXPECT_EQ(buffers.to_vec().data(), iov);
+    EXPECT_EQ(buffers.to_vec()[0].iov_base, bytes);
+    EXPECT_EQ(buffers.storage_.data(), storage);
+    EXPECT_TRUE(buf_eq(data, buffers.to_vec()));
+  }
+}
+
+TEST(uiobuf, ReuseAfterPartialTrimAndSwapPreservesMixedWrites)
+{
+  x23::BufVec buffers, other;
+  x23::Buf small(100, 0x11);
+  x23::Buf large(1024 * 1024, 0x22);
+  buffers.append(small);
+  auto *bytes = buffers.to_vec()[0].iov_base;
+  buffers.append(x23::Buf(large));
+  // The small staging buffer is moved behind the large owned buffer.
+  buffers.append(small);
+  buffers.trim(small.size() + (large.size() / 2));
+  x23::Buf expected(large.size() / 2, 0x22);
+  expected += small;
+  EXPECT_TRUE(buf_eq(expected, buffers.to_vec()));
+  buffers.swap(other);
+  other.trim(other.nbytes());
+  other.swap(buffers);
+  buffers.append(small);
+  EXPECT_EQ(buffers.to_vec()[0].iov_base, bytes);
+  EXPECT_TRUE(buf_eq(small, buffers.to_vec()));
+}
+
+TEST(uiobuf, RecyclesStagingConsumedBeforeTheRestOfTheBatch)
+{
+  x23::BufVec buffers;
+  x23::Buf full(8192, 0x33);
+  buffers.append(full);
+  auto *bytes = buffers.to_vec()[0].iov_base;
+  buffers.append(x23::Buf(16384, 0x44));
+  buffers.trim(full.size());
+  buffers.trim(buffers.nbytes());
+  buffers.append(full);
+  EXPECT_EQ(buffers.to_vec()[0].iov_base, bytes);
+  EXPECT_TRUE(buf_eq(full, buffers.to_vec()));
+}
+
+TEST(uiobuf, StagingBuffersDouble)
+{
+  x23::BufVec buffers;
+  x23::Buf data(100, 0x55), flat;
+  for (unsigned i = 0; i < 512; ++i) {
+    buffers.append(data);
+    flat += data;
+  }
+  // 81 fit in 8 KiB, 163 in 16 KiB and the rest in 32 KiB.
+  EXPECT_EQ(buffers.storage_.size(), std::size_t{3});
+  EXPECT_LE(buffers.to_vec().size(), std::size_t{3});
+  EXPECT_TRUE(buf_eq(flat, buffers.to_vec()));
+}
+
+TEST(uiobuf, StagingGrowthIsCapped)
+{
+  x23::BufVec buffers;
+  x23::Buf large(4 * x23::BufVec::kMaxStagingSize, 0x66);
+  x23::Buf small(100, 0x77);
+  x23::Buf flat(large);
+  flat += small;
+  buffers.append(std::move(large));
+  ASSERT_EQ(buffers.storage_.back().room(), std::size_t{0});
+  // Doubling from the owned buffer would reserve 8 MiB for 100 bytes.
+  buffers.append(small);
+  EXPECT_EQ(buffers.storage_.back().bytes_.capacity(),
+            x23::BufVec::kMaxStagingSize);
+  EXPECT_TRUE(buf_eq(flat, buffers.to_vec()));
+}

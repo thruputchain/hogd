@@ -52,6 +52,7 @@ mempool_init(size_t num_db_shards, size_t num_exec_shards,
   // instance() is otherwise lazy on the first RPC, which would hide
   // resident_bytes on an idle mempool.
   MempoolMetrics::instance();
+  Health::instance().set_role("scheduler")();
   HttpServer metrics_server;
   add_health_metrics_routes(metrics_server);
   const uint16_t actual_metrics_port =
