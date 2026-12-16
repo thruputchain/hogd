@@ -109,9 +109,10 @@ HogDbStatus<int128_t>
 ItemLock::commit_change(ItemChange change, const LockContext &ctx) noexcept
 try {
   bool did_finalize = false;
+  std::unique_lock<x23::TestLock> lock(lock_, std::defer_lock);
 
   if (change.is_exclusive()) {
-    std::unique_lock<x23::TestLock> lock(lock_);
+    lock.lock();
     CHECK_EQ(pending_refcount_, 1U);
 
     prepare_lock_contents(&change, ctx, lock);
@@ -136,12 +137,12 @@ try {
       return admission_result.error();
     }
 
-    auto target_state = change.is_permanent_exclusive()
-                            ? kFinalizedPermamentExclusiveLock
-                            : kFinalized;
-    auto old_state =
-        lock_state_.exchange(target_state, std::memory_order_acq_rel);
-    CHECK_EQ(old_state, kUncommitted);
+    // The finalized state is published below, after this change has committed
+    // on the typed lock and with lock_ still held.  Once it is visible, other
+    // transactions commit on the typed lock without taking lock_, and the
+    // exclusive change must be the typed lock's first commit: it reserved as
+    // the only holder of the item, and an RCQ lock settles the snapshot cost
+    // on whichever commit reaches it first (#4977).
     did_finalize = true;
   }
   else {
@@ -151,8 +152,7 @@ try {
     did_finalize = (old_state == kUncommitted);
   }
 
-  // Now we are in kFinalized state or kFinalizedPermamentExclusiveLock state.
-  return std::visit(
+  auto cost = std::visit(
       [&](auto &lock) -> int128_t {
         using lock_t = std::decay_t<decltype(lock)>;
         if constexpr (std::is_same_v<lock_t, std::monostate> ||
@@ -166,6 +166,17 @@ try {
         }
       },
       lock_contents_);
+
+  if (lock.owns_lock()) {
+    CHECK(change.is_exclusive() || change.is_permanent_exclusive());
+    auto target_state = change.is_permanent_exclusive()
+                            ? kFinalizedPermamentExclusiveLock
+                            : kFinalized;
+    auto old_state =
+        lock_state_.exchange(target_state, std::memory_order_acq_rel);
+    CHECK_EQ(old_state, kUncommitted);
+  }
+  return cost;
 } catch (const std::exception &e) {
   // An allocation failure (bad_alloc / length_error / bad_array_new_length,
   // all derived from std::exception) can throw partway through commit, leaving
@@ -194,13 +205,49 @@ try {
   return HogDbError{HogDbCode::kInternal};
 }
 
-void
-ItemLock::add_committed_balance_credit(int128_t delta)
+HogDbStatus<void>
+ItemLock::commit_balance_credit(int128_t delta, const LockContext &ctx)
 {
+  if (lock_state_.load(std::memory_order_acquire) == kUncommitted) {
+    std::unique_lock<x23::TestLock> lock(lock_);
+
+    // Recheck after acquiring the mutex. A transaction that holds the lock
+    // finalizes it when it commits, and does not take the mutex for that, so
+    // the state can also change below. The credit is then still admitted as a
+    // first commit, which is the stricter of the two, and the lock ends up
+    // finalized with the BalanceLock that transaction installed.
+    if (lock_state_.load(std::memory_order_acquire) == kUncommitted) {
+      const bool unheld = pending_refcount_ == 0;
+      if (unheld) {
+        const ItemChange credit{Balance(delta)};
+        prepare_lock_contents(&credit, ctx, lock);
+      }
+      auto *balance = std::get_if<BalanceLock>(&lock_contents_);
+      if (balance == nullptr) {
+        return ctx.conflict(DbConflictCode::TypeMismatch);
+      }
+      if (auto admitted = balance->admit_first_committed_credit(delta, ctx);
+          !admitted) {
+        if (unheld) {
+          reset_lock_contents(lock);
+        }
+        return admitted;
+      }
+      // With the mutex held, so that a transaction waiting for it finds the
+      // lock finalized and its contents installed.
+      auto old_state =
+          lock_state_.exchange(kFinalized, std::memory_order_acq_rel);
+      CHECK_NE(old_state, kFinalizedPermamentExclusiveLock);
+    }
+  }
+
   CHECK_EQ(lock_state_.load(std::memory_order_acquire), kFinalized);
-  auto *inner = std::get_if<BalanceLock>(&lock_contents_);
-  CHECK(inner != nullptr);
-  inner->add_committed_credit(delta);
+  auto *balance = std::get_if<BalanceLock>(&lock_contents_);
+  if (balance == nullptr) {
+    return ctx.conflict(DbConflictCode::TypeMismatch);
+  }
+  balance->add_committed_credit(delta);
+  return {};
 }
 
 HogDbStatus<int128_t>
@@ -564,8 +611,25 @@ ItemLock::reset_lock_contents(std::unique_lock<x23::TestLock> const &ul)
 std::optional<x23::BufView>
 ItemLock::get_concurrent_entry(uint32_t index) const
 {
+  // Only an ordinary finalized lock publishes its entries to later readers.
+  //
+  // kUncommitted: nothing is published yet, and lock_contents_ may still be
+  // changing under mtx_.
+  //
+  // kFinalizedPermamentExclusiveLock: the committer's inserts are in
+  // lock_contents_, but this lock refuses every later lock request in the
+  // block. That includes the observation-only delta a validator pushes to
+  // replay a read of the entry, so an entry served here would let the proposer
+  // commit a transaction (a peek, or an observation kept after a TryInvoke
+  // child's push conflicts and is rolled back) that every validator rejects
+  // with ExecResultTxNonDeterministicError. No later transaction in the block
+  // can consume or observe these entries, so the read reports none.
+  //
+  // The check is stable: a lock leaves kUncommitted at most once, and never
+  // moves between kFinalized and kFinalizedPermamentExclusiveLock, so an entry
+  // served from kFinalized stays observable for the rest of the block.
   auto lock_state = lock_state_.load(std::memory_order_acquire);
-  if (lock_state == kUncommitted) {
+  if (lock_state != kFinalized) {
     return std::nullopt;
   }
 

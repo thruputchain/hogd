@@ -24,6 +24,7 @@ add_library(hog_db_objects OBJECT
   item_change.cc
   hog_db_dao.cc
   native_token_age_reconciliation.cc
+  recover_to_height.cc
   rpc_context.cc
   rpc_from_auth.cc
   rpc_from_exec.cc
@@ -62,7 +63,7 @@ target_link_libraries(
   metrics
   http
 )
-add_dependencies(hog-db all_riscv_contracts)
+add_dependencies(hog-db core_riscv_contracts)
 
 if(BUILD_BENCHMARKS)
   # Build the hog_db_bench executable
@@ -93,14 +94,18 @@ add_executable(
   item_lock/bytestring_lock_test.cc
   item_lock/nnint128_lock_test.cc
   item_lock/replay_cache_lock_test.cc
+  item_lock/retrocausal_queue_lock_test.cc
   mock_authdb_rpc.cc
   permanent_exclusive_narrow_wai_test.cc
+  recover_to_height_test.cc
   recovery_tests.cc
   rpc_context_lifetime_test.cc
   rpc_from_exec_test.cc
   rpc_from_gateway_test.cc
   shard_ownership_test.cc
   startup_validation_test.cc
+  block_replay_test.cc
+  storage_cost_accounting_test.cc
 )
 target_link_libraries(
   hog_db_test

@@ -2,6 +2,7 @@
 # parsing and aliasing, faults, gas, and the error each syscall reports.
 add_library(syscall_test_objects OBJECT
   bytestring_limit_test.cc
+  get_contract_hash_test.cc
   input_alias_test_rv32_test.cc
   math_syscall_test_rv32_test.cc
   nnint_add_test.cc
@@ -47,23 +48,15 @@ add_dependencies(
 
 add_executable(
   syscall_test
-  syscall_test_main.cc
   $<TARGET_OBJECTS:syscall_test_objects>
 )
 
 target_link_libraries(
   syscall_test
+  hog_exec_test_main
   # Test-only: makes the ML-DSA signatures syscall_verify_signature_test checks.
   mldsa_signer
-  precompiles
-  runtime
-  runtime_test_lib
-  runtime_test_util
-  hog_db
-  storage_cost
-  model_checker
-  contract_loader
-  genesis
+  hog_exec_runtime_test_deps
   GTest::gtest
 )
 

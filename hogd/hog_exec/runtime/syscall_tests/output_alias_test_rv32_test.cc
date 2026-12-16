@@ -1,11 +1,9 @@
 #include <gtest/gtest.h>
 
-#include <limits>
 #include <memory>
 
 #include "built_contracts/output_alias_test.h"
 #include "hogd/base/network_config_params.h"
-#include "hogd/base/types.h"
 #include "hogd/hog_exec/components/contract_trait.h"
 #include "hogd/hog_exec/precompiles/context.h"
 #include "hogd/hog_exec/runtime/contract_trait_client.h"
@@ -44,8 +42,6 @@ protected:
       ContractTraitClient<output_alias_test::OutputAliasTest>(kContractAddress);
 
   std::unique_ptr<RuntimeContext> runtime_context_;
-
-  uint64_t nonce_ = 0;
 };
 
 // Two i128 output pointers at the exact same address must fault.
@@ -55,10 +51,7 @@ TEST_F(OutputAliasTestRv32Test, NnintExactOverlap)
       Transaction{.invocation =
                       client_.make_invocation<u8"test_nnint_exact_overlap">(
                           kDefaultMaxTxGas),
-                  .uniquifier =
-                      Uniquifier{.block_expiry_height =
-                                     std::numeric_limits<BlockHeight>::max(),
-                                 .nonce = nonce_++}},
+                  .uniquifier = make_new_uniquifier()},
       *runtime_context_);
   handler.enable_transaction_stats();
   ASSERT_TRUE(handler.root_invoke()().is_root_success());
@@ -76,10 +69,7 @@ TEST_F(OutputAliasTestRv32Test, NnintPartialOverlap)
       Transaction{.invocation =
                       client_.make_invocation<u8"test_nnint_partial_overlap">(
                           kDefaultMaxTxGas),
-                  .uniquifier =
-                      Uniquifier{.block_expiry_height =
-                                     std::numeric_limits<BlockHeight>::max(),
-                                 .nonce = nonce_++}},
+                  .uniquifier = make_new_uniquifier()},
       *runtime_context_);
   ASSERT_TRUE(handler.root_invoke()().is_root_success());
 }
@@ -91,10 +81,7 @@ TEST_F(OutputAliasTestRv32Test, NnintNoOverlap)
       Transaction{.invocation =
                       client_.make_invocation<u8"test_nnint_no_overlap">(
                           kDefaultMaxTxGas),
-                  .uniquifier =
-                      Uniquifier{.block_expiry_height =
-                                     std::numeric_limits<BlockHeight>::max(),
-                                 .nonce = nonce_++}},
+                  .uniquifier = make_new_uniquifier()},
       *runtime_context_);
   ASSERT_TRUE(handler.root_invoke()().is_root_success());
 }
@@ -107,9 +94,7 @@ TEST_F(OutputAliasTestRv32Test, CalldataSpanWritableOverlap)
           .invocation =
               client_.make_invocation<u8"test_calldata_span_writable_overlap">(
                   kDefaultMaxTxGas),
-          .uniquifier = Uniquifier{.block_expiry_height =
-                                       std::numeric_limits<BlockHeight>::max(),
-                                   .nonce = nonce_++}},
+          .uniquifier = make_new_uniquifier()},
       *runtime_context_);
   ASSERT_TRUE(handler.root_invoke()().is_root_success());
 }
@@ -121,10 +106,7 @@ TEST_F(OutputAliasTestRv32Test, CalldataNoOverlap)
       Transaction{.invocation =
                       client_.make_invocation<u8"test_calldata_no_overlap">(
                           kDefaultMaxTxGas),
-                  .uniquifier =
-                      Uniquifier{.block_expiry_height =
-                                     std::numeric_limits<BlockHeight>::max(),
-                                 .nonce = nonce_++}},
+                  .uniquifier = make_new_uniquifier()},
       *runtime_context_);
   ASSERT_TRUE(handler.root_invoke()().is_root_success());
 }
@@ -141,9 +123,7 @@ TEST_F(OutputAliasTestRv32Test, InputOutputOverlapFault)
           .invocation =
               client_.make_invocation<u8"test_nnint_input_alias_output">(
                   kDefaultMaxTxGas),
-          .uniquifier = Uniquifier{.block_expiry_height =
-                                       std::numeric_limits<BlockHeight>::max(),
-                                   .nonce = nonce_++}},
+          .uniquifier = make_new_uniquifier()},
       *runtime_context_);
   ASSERT_TRUE(handler.root_invoke()().is_root_success());
 }

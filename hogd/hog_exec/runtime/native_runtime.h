@@ -45,8 +45,8 @@ class NativeRuntime;
 // SystemCallHandler interface.
 //
 // Native contracts do not come with metering built in.  Each native contract
-// method should therefore make gas metering calls (consume_gas) to the supplied
-// runtime pointer, as necessary.
+// method should therefore make gas metering calls (consume_gas) on the supplied
+// NativeSyscallContext, as necessary.
 class NativeSyscallContext;
 
 class NativeContract {

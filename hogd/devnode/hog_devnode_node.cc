@@ -690,7 +690,7 @@ HogDevnodeNode::~HogDevnodeNode()
     // The scheduler sends RPCs to [db_scheduler_server_] in a detached
     // coroutine. Shut it down before destroying [db_scheduler_server_], or the
     // detached coroutine may send on an invalid file descriptor.
-    mempool_coord_server_.impl()->scheduler()->shut_down()();
+    mempool_coord_server_.impl()->scheduler()->shut_down();
     // This mirrors MempoolTestInfra's current shutdown assumption: the RPC
     // servers do not yet have a coordinated clean-shutdown API, but executor
     // shutdown is required so the [Executor] destructor does not block.
@@ -742,7 +742,7 @@ HogDevnodeNode::prepare_for_failed_construction() noexcept
         mempool_coord_server_.impl()->scheduler();
     if (scheduler != nullptr) {
       sched_db_server_.impl()->reset_scheduler()();
-      scheduler->shut_down()();
+      scheduler->shut_down();
     }
     executor_.shut_down();
     if (view_gateway_server_ != nullptr) {
@@ -1130,23 +1130,19 @@ HogDevnodeNode::init_db_backend(
     }
     ctx_->initialize_cost_model(*cost_model);
     recovered_existing_chain_ = true;
-    // Native-token ages are scheduler-visible state derived from committed
-    // balances, and nothing republishes them for blocks that committed before
-    // this process started. hog-db's own main does this at startup; a composed
-    // devnode has to as well, or every account reads zero native tokens
-    // available and the scheduler discards every transaction it is handed.
-    HogDbStatus<void> reconciled = reconcile_startup_native_token_ages(
-        ctx_->get_db(), ctx_->get_tip().value.proposal_header.block_height);
-    if (!reconciled.has_value()) {
-      throw std::runtime_error(
-          std::format("failed to reconcile startup native-token ages: {}",
-                      reconciled.error()));
-    }
     info("recovered hog-devnode database at committed height {}",
          ctx_->get_tip().value.proposal_header.block_height);
   }
   else {
     ctx_->initialize_cost_model(StorageCostModel::default_cost_model());
+  }
+  // As in hog-db's own main; on a fresh database this rejects stray age rows.
+  HogDbStatus<void> reconciled = reconcile_startup_native_token_ages(
+      ctx_->get_db(), ctx_->get_tip().value.proposal_header.block_height);
+  if (!reconciled.has_value()) {
+    throw std::runtime_error(
+        std::format("failed to reconcile startup native-token ages: {}",
+                    reconciled.error()));
   }
 }
 

@@ -1332,6 +1332,8 @@ TEST_F(IndexDBTest, HistoryCursorsSeekDirectlyWithinDenseBlock)
       EXPECT_EQ(root_page->refs.front().tx_hash, expected[i]);
       EXPECT_GT(root_steps, 0);
       EXPECT_LE(root_steps, 4);
+      // Refs come from ROOT_TX keys without reading tx_index rows.
+      EXPECT_EQ(perf->get_read_bytes, 0);
       roots.cursor = root_page->cursor;
       EXPECT_EQ(roots.cursor.empty(), i + 1 == expected.size());
     }

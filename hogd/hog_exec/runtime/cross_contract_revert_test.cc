@@ -23,7 +23,6 @@
 #include "hogd/hog_exec/runtime/syscall_handler.h"
 #include "invoke_args.hh"
 #include "invoke_flag.hh"
-#include "rpc_types.hh"
 #include "syscall.hh"
 #include "syscall_error.hh"
 #include "transaction.hh"
@@ -47,13 +46,7 @@ namespace hogd {
 
 // NOLINTNEXTLINE(misc-use-internal-linkage)
 class CrossContractRevertTest : public ::testing::Test,
-                                public NativeContractTestFramework {
-public:
-  CrossContractRevertTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-};
+                                public NativeContractTestFramework {};
 
 // NOLINTBEGIN(bugprone-unchecked-optional-access)
 

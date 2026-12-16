@@ -4,9 +4,11 @@
 
 #include <atomic>
 #include <optional>
+#include <type_traits>
 #include <utility>
 
 #include "db_conflict.hh"
+#include "hogd/base/network_config_params.h"
 #include "hogd/base/types.h"
 #include "hogd/base/worker_pool.h"
 #include "hogd/container/concurrent_map.h"
@@ -34,14 +36,15 @@ public:
     int128_t storage_cost;
   };
 
+  // [params] are the network parameters in force for this block. The BlockTX
+  // keeps its own copy.
   BlockTX(HogDbDAO &db, const StorageCostModel &cost_model,
           BackgroundCommitWorker &background_commit_worker,
           BlockHeight block_height, BlockExecutionMode mode,
-          uint32_t max_savepoint_depth)
+          NetworkConfigParams const &params)
     : db_(db), cost_model_(cost_model),
       background_commit_worker_(background_commit_worker),
-      block_height_(block_height), mode_(mode),
-      max_savepoint_depth_(max_savepoint_depth)
+      block_height_(block_height), mode_(mode), params_(params)
   {}
   ~BlockTX() = default;
 
@@ -49,7 +52,8 @@ public:
   HogDbDAO &get_db() const { return db_; }
   BlockHeight get_height() const { return block_height_; }
   BlockExecutionMode mode() const { return mode_; }
-  uint32_t max_savepoint_depth() const { return max_savepoint_depth_; }
+  NetworkConfigParams const &params() const { return params_; }
+  uint32_t max_savepoint_depth() const { return params_.max_savepoint_depth; }
 
   void invalidate() { invalidated_.store(true, std::memory_order_release); }
   bool is_invalidated() const
@@ -142,7 +146,11 @@ private:
 
   HogDbDAO &db_;
   StorageCostModel cost_model_;
-  ConcurrentMap<Address, ItemLock, SipHash24Hasher> addr_balance_locks_;
+  // Skips ItemLock destructors: only balance locks, which own nothing, reach
+  // this map (see the static_asserts below).
+  ConcurrentMap<Address, ItemLock, SipHash24Hasher,
+                ValueDisposal::kSkipDestructors>
+      addr_balance_locks_;
   ConcurrentMap<ItemKey, ItemLock, SipHash24Hasher> item_locks_;
   BackgroundCommitWorker &background_commit_worker_;
   BlockHeight block_height_;
@@ -150,7 +158,13 @@ private:
   std::atomic<bool> invalidated_{false};
   std::atomic<bool> poisoned_{false};
   const BlockExecutionMode mode_;
-  uint32_t max_savepoint_depth_;
+  const NetworkConfigParams params_;
+
+  // A LockContext for [key] in this block.
+  LockContext lock_context(const ItemKey &key) const
+  {
+    return {&db_, block_height_, key, &cost_model_, &params_};
+  }
 
   HogDbStatus<void> stage_locks(ChangeSet &changes, WorkerPool &pool);
 
@@ -166,5 +180,9 @@ private:
 // 192 on x86 (kCacheLineSize=64), 256 on aarch64 (kCacheLineSize=256).
 static_assert(sizeof(ConcurrentMap<Address, ItemLock>::value_bucket_t) <= 256);
 static_assert(sizeof(ConcurrentMap<ItemKey, ItemLock>::value_bucket_t) <= 256);
+
+// addr_balance_locks_ never destroys the states a balance change installs.
+static_assert(std::is_trivially_destructible_v<BalanceLock>);
+static_assert(std::is_trivially_destructible_v<ExclusiveLock>);
 
 } // namespace hogd

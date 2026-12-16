@@ -89,8 +89,7 @@ protected:
     framework_.ensure_db_tip_loaded();
     return View::run_view_transaction(
         *framework_.get_storage_snapshot_cache(),
-        framework_.make_new_per_tx_db_proxy(
-            std::numeric_limits<TransactionID>::max()),
+        framework_.make_new_per_tx_db_proxy(),
         framework_.make_new_per_tx_event_server_proxy(
             std::numeric_limits<TransactionID>::max()),
         query, context, std::move(ndet))();
@@ -709,12 +708,11 @@ TEST_F(ViewTest, ViewTryInvokeFailsWhenSuppliedFalse)
             InvocationFrameStatusCode::Return);
 }
 
-// The child TryInvoke depth cap holds in a view exactly as it does in
-// proposal and validation: with every TryInvoke bit defaulting to true, a
-// view still admits only kMaxSavepointDepth - 1 successful children, and the
-// next one fails deterministically. The same looper runs under proposal in
-// TryInvokeTest.TryInvokeHitsSavepointDepthLimit.
-TEST_F(ViewTest, ViewTryInvokeHitsSavepointDepthLimit)
+// The child TryInvoke depth cap bounds what proposal pushes to HogDb, and a
+// view pushes nothing: with every TryInvoke bit defaulting to true, a view
+// admits a child past the cap that proposal would fail. The same looper runs
+// under proposal in TryInvokeTest.TryInvokeHitsSavepointDepthLimit.
+TEST_F(ViewTest, ViewTryInvokeIgnoresSavepointDepthLimit)
 {
   static constexpr uint32_t kChildCap = kMaxSavepointDepth - 1;
   static constexpr ContractAddress kCallerAddr =
@@ -744,10 +742,7 @@ TEST_F(ViewTest, ViewTryInvokeHitsSavepointDepthLimit)
           if (!r.has_value()) {
             co_return InvokeError{InvokeErrorCode::Deterministic};
           }
-          // Every child runs (the depth-cap overflow is converted to a
-          // deterministic failure, so the syscall still returns
-          // kSyscallErrorCodeNone); a child committed only when its
-          // frame_status is Return.
+          // A child committed only when its frame_status is Return.
           if (r.value() == SyscallErrorCode::kSyscallErrorCodeNone &&
               outputs.frame_status == InvocationFrameStatusCode::Return) {
             successes++;
@@ -780,8 +775,8 @@ TEST_F(ViewTest, ViewTryInvokeHitsSavepointDepthLimit)
   ASSERT_EQ(buf.size(), sizeof(uint32_t));
   uint32_t successes = 0;
   std::memcpy(&successes, buf.data(), sizeof(successes));
-  EXPECT_EQ(successes, kChildCap)
-      << "a view must admit exactly kMaxSavepointDepth - 1 child TryInvokes";
+  EXPECT_EQ(successes, kChildCap + 1)
+      << "a view must admit every child TryInvoke its bits allow";
 }
 
 // WAI: view mode defaults missing TryInvoke bits to true, so a caller that
@@ -1357,7 +1352,7 @@ TEST_F(ViewTest, ViewForwardedTokenWithoutParentReturnsInvalidInput)
   auto invocation =
       client.make_invocation<u8"fibonacci">(kDefaultMaxTxGas, 10U);
   auto query = make_query(invocation);
-  query.forwarded_tokens.push_back(
+  query.forwarded_tokens.emplace_back(
       x23::serialize(AuthToken{.mint_address = kFibAddress,
                                .expiry_height = 100,
                                .root_node = {.consumer_address = kFibAddress,
@@ -1412,7 +1407,7 @@ TEST_F(ViewTest, ViewForwardedTokenWithParentSucceeds)
   };
 
   auto query = make_query_with_parent(invocation, kParentAddr);
-  query.forwarded_tokens.push_back(
+  query.forwarded_tokens.emplace_back(
       x23::serialize(AuthToken{.mint_address = kParentAddr,
                                .expiry_height = 1'000'000,
                                .root_node = {.consumer_address = kCalleeAddr,
@@ -1458,7 +1453,7 @@ TEST_F(ViewTest, ViewForwardedTokenExceedingMaxDepthReturnsInvalidInput)
   };
 
   auto query = make_query_with_parent(invocation, kParentAddr);
-  query.forwarded_tokens.push_back(
+  query.forwarded_tokens.emplace_back(
       x23::serialize(AuthToken{.mint_address = kParentAddr,
                                .expiry_height = 1'000'000,
                                .root_node = node}));
@@ -1514,7 +1509,7 @@ TEST_F(ViewTest, ViewForwardedTokenAtMaxDepthSucceeds)
   };
 
   auto query = make_query_with_parent(invocation, kParentAddr);
-  query.forwarded_tokens.push_back(
+  query.forwarded_tokens.emplace_back(
       x23::serialize(AuthToken{.mint_address = kParentAddr,
                                .expiry_height = 1'000'000,
                                .root_node = node}));
@@ -1558,7 +1553,7 @@ TEST_F(ViewTest, ViewForwardedTokenThatDoesNotDecodeReturnsInvalidInput)
   truncated.resize(truncated.size() - 4);
 
   auto query = make_query_with_parent(invocation, kParentAddr);
-  query.forwarded_tokens.push_back(std::move(truncated));
+  query.forwarded_tokens.emplace_back(std::move(truncated));
 
   auto result = run_view(query, *setup.context);
   EXPECT_EQ(result.status(), TransactionViewStatus::InvalidInput);
@@ -1669,7 +1664,7 @@ TEST_F(ViewTest, ViewForwardedExpiredTokenConsumeReturnsError)
   };
 
   auto query = make_query_with_parent(invocation, kParentAddr);
-  query.forwarded_tokens.push_back(
+  query.forwarded_tokens.emplace_back(
       x23::serialize(AuthToken{.mint_address = kParentAddr,
                                .expiry_height = expired_height,
                                .root_node = {.consumer_address = kCalleeAddr,
@@ -1912,7 +1907,7 @@ TEST_F(ViewTest, ViewReadOnlyInvokeDropsUnreturnedForwardedAuthTokens)
   };
 
   auto query = make_query_with_parent(invocation, kParentAddr);
-  query.forwarded_tokens.push_back(
+  query.forwarded_tokens.emplace_back(
       x23::serialize(AuthToken{.mint_address = kParentAddr,
                                .expiry_height = 1'000'000,
                                .root_node = {.consumer_address = kChildAddr,

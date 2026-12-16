@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <type_traits>
 
@@ -11,6 +12,13 @@
 #include "x23/x23.h"
 
 namespace hogd {
+
+// The most key changes one KeyChangeChunk carries: a chunk of changes at their
+// largest (every signer slot an ML-DSA-65 key) stays within 15 MiB, leaving
+// room for the chunk and RPC headers under x23's 16 MiB default record cap.
+inline constexpr size_t kMaxKeyChangesPerChunk =
+    (size_t{15} << 20) / x23::detail::xdr_size_bounds<KeyChange>().max_;
+static_assert(kMaxKeyChangesPerChunk > 0);
 
 // A KeyChangeChunk whose changes are still in the parts they were produced
 // in. It serializes identically to the wire struct, so a client sends it as

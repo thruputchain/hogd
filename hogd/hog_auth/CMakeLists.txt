@@ -33,6 +33,7 @@ if(BUILD_BENCHMARKS)
   )
   target_link_libraries(hog_auth_bench
       hog_auth
+      mldsa_signer
       benchmark::benchmark
   )
   if(CMAKE_BUILD_TYPE STREQUAL "Release")

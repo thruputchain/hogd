@@ -10,8 +10,10 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cassert>
 #include <cstddef>
+#include <cstring>
 #include <iterator>
 #include <memory>
 #include <optional>
@@ -47,6 +49,7 @@
 #include "hogd/ramdb/db_status.h"
 #include "hogd/storage_cost/storage_cost_model.h"
 #include "x23/serialize.h"
+#include "x23/vec.h"
 
 namespace hogd {
 
@@ -146,8 +149,8 @@ private:
 
 // Prefix is a prefix appended to each key to form an overall key that
 // indicates the category of data being stored. The rest of the key is normally
-// a contract address, except for kContractCode, which uses the hash of the
-// contract code blob as the rest of its key.
+// a contract address, except for kContractCode and kContractRefcount, which use
+// the hash of the contract code blob as the rest of their key.
 //
 // Warning: These key prefixes are persisted on disk so they cannot be changed
 // without migrating existing data.
@@ -289,6 +292,9 @@ enum : uint8_t {
   // Chunked contract code rows (#2569).
   kContractCodeChunkedHead = 4,
   kContractCodeChunk = 5,
+  // Prefix::kContractRefcount rows: the count as a little-endian uint64, never
+  // zero.
+  kContractRefcount = 6,
 };
 
 // Payload bytes per chunk item, sized so every chunk satisfies item_fits for
@@ -345,6 +351,46 @@ for_each_contract_code_item(const SHA256Hash &hash,
   auto total_len = x23::serialize(static_cast<uint32_t>(buf.size()));
   put(head_key_span, kContractCodeChunkedHead,
       std::as_bytes(std::span(total_len)));
+}
+
+// The number of addresses whose kAddressMetadata row names a code hash. It is
+// hashed state, so each count has one encoding: a kContractRefcount row for a
+// nonzero count, and no row for zero.
+constexpr auto
+make_contract_refcount_key(const SHA256Hash &hash)
+{
+  std::array<std::byte, hash.size() + 1> ret;
+  std::ranges::copy(std::as_bytes(std::span(hash)),
+                    std::begin(std::span(ret)) + 1);
+  ret[0] = static_cast<std::byte>(Prefix::kContractRefcount);
+  return ret;
+}
+
+// The value bytes of a refcount row holding [count]. [count] must be nonzero;
+// see make_contract_refcount_key. Little-endian, so reading a row back is a
+// plain 8-byte load on the hosts hogd runs on.
+inline std::array<std::byte, sizeof(uint64_t)>
+contract_refcount_to_bytes(uint64_t count)
+{
+  CHECK_GT(count, 0U);
+  return std::bit_cast<std::array<std::byte, sizeof(uint64_t)>>(
+      cpu_to_le(count));
+}
+
+// The count a stored refcount row holds, or kCorruption for a row that is not
+// the canonical encoding of a nonzero count.
+inline HogDbStatus<uint64_t>
+contract_refcount_from_item(uint8_t type, std::span<const std::byte> value)
+{
+  if (type != kContractRefcount || value.size() != sizeof(uint64_t))
+    return HogDbError(HogDbCode::kCorruption);
+  // memcpy, not a cast: item values are not 8-byte aligned.
+  uint64_t count = 0;
+  std::memcpy(&count, value.data(), sizeof(count));
+  count = le_to_cpu(count);
+  if (count == 0)
+    return HogDbError(HogDbCode::kCorruption);
+  return count;
 }
 
 constexpr auto
@@ -631,6 +677,15 @@ public:
   read_contract_code(const SHA256Hash &hash);
   HogDbStatus<void> write_contract_code(const SHA256Hash &hash,
                                         std::span<const std::byte> buf);
+
+  // read_contract_refcount returns the number of addresses deployed with the
+  // code [hash]: 0 when there is no refcount row, and kCorruption for a row
+  // that is not a canonical count (see make_contract_refcount_key).
+  HogDbStatus<uint64_t> read_contract_refcount(const SHA256Hash &hash);
+  // write_contract_refcount stores [count] for [hash]. A count of 0 removes the
+  // row.
+  HogDbStatus<void> write_contract_refcount(const SHA256Hash &hash,
+                                            uint64_t count);
 
   //
   // ItemKey Operations

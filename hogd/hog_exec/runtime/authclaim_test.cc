@@ -13,7 +13,6 @@
 #include "hogd/hog_exec/runtime/contract_trait_client.h"
 #include "hogd/hog_exec/runtime/native_contract_test_framework.h"
 #include "hogd/hog_exec/runtime/runtime.h"
-#include "rpc_types.hh"
 #include "transaction.hh"
 #include "types.hh"
 
@@ -22,12 +21,6 @@ namespace hogd {
 // NOLINTNEXTLINE(misc-use-internal-linkage)
 class AuthClaimTestFixture : public ::testing::Test,
                              public NativeContractTestFramework {
-public:
-  AuthClaimTestFixture()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
 protected:
   static std::unique_ptr<RuntimeContext> make_context()
   {

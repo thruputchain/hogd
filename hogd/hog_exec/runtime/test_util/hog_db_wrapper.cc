@@ -14,7 +14,6 @@
 #include "hogd/hog_db/hog_db_dao.h"
 #include "hogd/hog_db/hog_types.h"
 #include "hogd/ramdb/db.h"
-#include "hogd/storage_cost/storage_cost_model.h"
 #include "sched_db.hh"
 #include "storage_item.hh"
 #include "types.hh"
@@ -74,8 +73,7 @@ HogdbWrapper::write_contract(ContractAddress const &addr,
 
 void
 HogdbWrapper::write_deployment(ContractAddress const &addr,
-                               DeployedContractHash const &deployment,
-                               StorageCostModel const * /*unused*/)
+                               DeployedContractHash const &deployment)
 {
   auto ret = ctx_.get_db().write_address_metadata(addr, deployment);
   CHECK(ret.has_value());

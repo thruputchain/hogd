@@ -36,6 +36,7 @@
 #include "hogd/hog_exec/runtime/contract_trait_client.h"
 #include "hogd/hog_exec/runtime/native_contract_test_framework.h"
 #include "hogd/hog_exec/runtime/syscall_handler.h"
+#include "hogd/hog_exec/runtime/view/view_config.h"
 #include "hogd/version.h"
 #include "hogd/xdr/protocol_token.h"
 #include "invoke_flag.hh"
@@ -130,7 +131,7 @@ TEST(ViewGatewayRpc, NormalizesPublicViewSubset)
   TransactionViewQuery query = make_query();
   const auto claim = query.auth_claim;
   query.parent_address = caller;
-  query.forwarded_tokens.push_back(x23::serialize(AuthToken{}));
+  query.forwarded_tokens.emplace_back(x23::serialize(AuthToken{}));
   query.invoke_flags = std::to_underlying(InvokeFlag::TryInvoke) |
                        std::to_underlying(InvokeFlag::DelegateCall);
 
@@ -179,8 +180,8 @@ TEST(ViewGatewayRpc, NormalizationIntentionallyPreservesForwardedTokens)
 {
   TransactionViewQuery query = make_query();
   query.parent_address = ContractAddress{};
-  query.forwarded_tokens.push_back(x23::serialize(AuthToken{}));
-  query.forwarded_tokens.push_back(x23::serialize(AuthToken{}));
+  query.forwarded_tokens.emplace_back(x23::serialize(AuthToken{}));
+  query.forwarded_tokens.emplace_back(x23::serialize(AuthToken{}));
 
   TransactionViewQuery normalized =
       normalize_public_view_query(std::move(query));
@@ -188,6 +189,45 @@ TEST(ViewGatewayRpc, NormalizationIntentionallyPreservesForwardedTokens)
   EXPECT_EQ(normalized.forwarded_tokens.size(), 2U)
       << "forwarded_tokens must survive normalization (WAI: read-only "
          "simulation context)";
+}
+
+static_assert(ViewConfig::kDefaultMaxForwardedTokens == kDefaultMaxAuthTokens);
+
+// #5083: the bound comes from ViewConfig at decode time, not the wire type.
+TEST(ViewGatewayRpc, DecodeBoundsForwardedTokensByViewConfig)
+{
+  constexpr std::uint32_t kLimit = 2;
+  constexpr std::uint32_t kOverLimit = kLimit + 1;
+  auto query_with_tokens = [](std::size_t n) {
+    TransactionViewQuery query = make_query();
+    query.forwarded_tokens.resize(n);
+    return query;
+  };
+  x23::Defer restore{[saved = ViewConfig::max_forwarded_tokens_.load()] {
+    ViewConfig::max_forwarded_tokens_ = saved;
+  }};
+  ViewConfig::max_forwarded_tokens_ = kLimit;
+
+  TransactionViewQuery query;
+  const x23::Buf at_limit = x23::serialize(query_with_tokens(kLimit));
+  x23::deserialize(&query, x23::BufViewEnd(at_limit));
+  EXPECT_EQ(x23::serialize(query), at_limit);
+  EXPECT_THROW(x23::deserialize(&query, x23::BufViewEnd(x23::serialize(
+                                            query_with_tokens(kOverLimit)))),
+               x23::XdrBadInput);
+
+  ViewGatewayBatchQuery batch{.calls = {query_with_tokens(kOverLimit)},
+                              .min_height = {},
+                              .budget_millis = 1,
+                              .max_response_bytes = 1};
+  const x23::Buf batch_wire = x23::serialize(batch);
+  ViewGatewayBatchQuery decoded;
+  EXPECT_THROW(x23::deserialize(&decoded, x23::BufViewEnd(batch_wire)),
+               x23::XdrBadInput);
+
+  ViewConfig::max_forwarded_tokens_ = kOverLimit;
+  x23::deserialize(&decoded, x23::BufViewEnd(batch_wire));
+  EXPECT_EQ(x23::serialize(decoded), batch_wire);
 }
 
 class ViewGatewayRefreshTest : public ::testing::Test {
@@ -221,8 +261,7 @@ public:
     auto addrkey =
         NativeContractTestFramework::make_contract_data_addrkey(kAddr,
                                                                 "test_key");
-    auto tx = framework_.make_new_per_tx_db_proxy(
-        std::numeric_limits<TransactionID>::max());
+    auto tx = framework_.make_new_per_tx_db_proxy();
     tx.add_delta(addrkey,
                  NativeContractTestFramework::make_bytestring_delta(value),
                  std::to_underlying(StorageDeltaFlags::None));
@@ -503,7 +542,7 @@ public:
     }
     auto query = make_read_query();
     query.parent_address = kParentAddr;
-    query.forwarded_tokens.push_back(
+    query.forwarded_tokens.emplace_back(
         x23::serialize(AuthToken{.mint_address = kParentAddr,
                                  .expiry_height = 1'000'000,
                                  .root_node = std::move(node)}));
@@ -637,6 +676,58 @@ TEST_F(ViewGatewayGasCapTest, BatchGasIsCappedInAggregate)
                 .viewgateway_view_batch(
                     make_batch_with_gas(std::numeric_limits<GasAmount>::max(),
                                         2))()
+                .outcome(),
+            ViewGatewayBatchOutcome::ViewGatewayBatchInvalidRequest);
+}
+
+// Root calldata meets the chain's max_calldata_len, as a nested Invoke does.
+TEST_F(ViewGatewayRefreshTest, ViewCalldataIsCappedAtTheChainsMaxCalldataLen)
+{
+  commit_bytestring("value");
+  framework_.advance_block();
+  ViewGatewayRpc gateway(std::format("localhost:{}",
+                                     framework_.get_db_exec_port()),
+                         "localhost", framework_.get_event_exec_port());
+  x23::Defer cleanup([&] { gateway.shut_down(); });
+
+  auto query_with_calldata_len = [](size_t len) {
+    auto query = make_read_query();
+    query.invocation.calldata.resize(len, 0x42);
+    return query;
+  };
+
+  EXPECT_EQ(gateway
+                .viewgateway_view(
+                    query_with_calldata_len(kDefaultMaxCalldataLen))()
+                .outcome(),
+            ViewGatewayOutcome::ViewGatewayOk);
+
+  ViewGatewayResult refused = gateway.viewgateway_view(
+      query_with_calldata_len(kDefaultMaxCalldataLen + 1))();
+  ASSERT_EQ(refused.outcome(), ViewGatewayOutcome::ViewGatewayInvalidInput);
+  EXPECT_EQ(refused.error_code(),
+            SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput);
+
+  // One oversized call refuses the whole batch. Each call takes half the gas
+  // cap, so only calldata separates the two batches.
+  auto batch_with_calldata_len = [&](size_t len) {
+    auto second = query_with_calldata_len(len);
+    second.invocation.gas_limit = kDefaultMaxTxGas / 2;
+    auto first = make_read_query();
+    first.invocation.gas_limit = kDefaultMaxTxGas / 2;
+    return ViewGatewayBatchQuery{.calls = {first, second},
+                                 .min_height = {},
+                                 .budget_millis = 30'000,
+                                 .max_response_bytes = 1'048'576};
+  };
+  EXPECT_EQ(gateway
+                .viewgateway_view_batch(
+                    batch_with_calldata_len(kDefaultMaxCalldataLen))()
+                .outcome(),
+            ViewGatewayBatchOutcome::ViewGatewayBatchOk);
+  EXPECT_EQ(gateway
+                .viewgateway_view_batch(
+                    batch_with_calldata_len(kDefaultMaxCalldataLen + 1))()
                 .outcome(),
             ViewGatewayBatchOutcome::ViewGatewayBatchInvalidRequest);
 }
