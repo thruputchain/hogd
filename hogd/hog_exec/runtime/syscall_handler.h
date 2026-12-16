@@ -214,8 +214,7 @@ public:
   x23::Vec<TxEmittedEvent> copy_last_frame_events() const
   {
     CHECK(last_frame_.has_value());
-    // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
-    return (*last_frame_).get_events();
+    return invocation_frame_stack_.events().to_vec();
   }
   // Called after the root invocation completes (by root_invoke or the mock
   // path) with the root frame's result. Stores it as root_invoke_result_

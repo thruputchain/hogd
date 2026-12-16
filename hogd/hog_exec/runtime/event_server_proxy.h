@@ -3,12 +3,12 @@
 #include <utility>
 
 #include "db_conflict.hh"
-#include "event.hh"
 #include "event_rpc.hh"
 #include "hogd/base/log.h"
 #include "hogd/base/rpc_message_size.h"
 #include "hogd/base/types.h"
 #include "hogd/hog_exec/common/status.h"
+#include "hogd/hog_exec/runtime/event_log.h"
 #include "rpc_types.hh"
 #include "sched_event.hh"
 #include "transaction.hh"
@@ -46,7 +46,7 @@ public:
 
   [[nodiscard]] x23::Async<SystemStatus<void>>
   emit_event(BlockID block_id, TransactionID tx_id,
-             TxEventLog const &tx_event_log,
+             TxEventLogView const &tx_event_log,
              ProposedTransaction const &proposed_tx);
 
   // Best-effort report that [tx_hash] was excluded from the proposal (a 2pc
@@ -80,7 +80,7 @@ public:
   operator=(PerTransactionEventServerProxy &&) = delete;
 
   [[nodiscard]] x23::Async<SystemStatus<void>>
-  emit_events(TxEventLog const &tx_event_log,
+  emit_events(TxEventLogView const &tx_event_log,
               ProposedTransaction const &proposed_tx);
 
   // See EventServerProxy::report_tx_failure.

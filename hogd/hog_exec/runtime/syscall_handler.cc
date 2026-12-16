@@ -31,13 +31,13 @@
 #include "hogd/base/xdr_util.h"
 #include "hogd/container/flat_key_set.h"
 #include "hogd/crypto/crypto.h"
-#include "hogd/hog_event/utilities.h"
 #include "hogd/hog_exec/common/status.h"
 #include "hogd/hog_exec/components/auth_subtoken.h"
 #include "hogd/hog_exec/components/contract_trait.h"
 #include "hogd/hog_exec/components/execution_mode.h"
 #include "hogd/hog_exec/components/new_contract_set.h"
 #include "hogd/hog_exec/components/validated_auth_tokens.h"
+#include "hogd/hog_exec/runtime/event_log.h"
 #include "hogd/hog_exec/runtime/event_server_proxy.h"
 #include "hogd/hog_exec/runtime/invocation_frame.h"
 #include "hogd/hog_exec/runtime/item/contract_load_key.h"
@@ -467,8 +467,7 @@ SystemCallHandler::get_most_recent_frame_events() const
     if (last_frame_.value().should_revert()) {
       return x23::Vec<TxEmittedEvent>();
     }
-    // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
-    return last_frame_.value().get_events();
+    return invocation_frame_stack_.events().to_vec();
   }
   // No frame finished and none is active (invoke rejected before any frame
   // started): there are no frame events to report. Kept symmetric with
@@ -510,8 +509,9 @@ SystemCallHandler::extract_most_recent_frame_events()
     if (!last_frame_.has_value() || last_frame_.value().should_revert()) {
       return x23::Vec<TxEmittedEvent>();
     }
-    // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
-    return last_frame_.value().extract_events();
+    auto events = invocation_frame_stack_.events().to_vec();
+    invocation_frame_stack_.discard_events();
+    return events;
   }
   if (invocation_frame_stack_.empty()) {
     return x23::Vec<TxEmittedEvent>();
@@ -632,9 +632,9 @@ SystemCallHandler::try_commit_transaction()
   // transaction as a no-op: body effects are discarded, but RCQ observations
   // and the replay nonce are still committed (see commit_body_discarded).
   if (last_frame.should_revert()) {
-    // Extract the events so that the reverted transaction's events cannot be
-    // sent later to the event server.
-    last_frame.extract_events();
+    // A root frame that reverts took its events back as it finished, so there
+    // are none to send later to the event server.
+    assert(invocation_frame_stack_.events().empty());
     co_return co_await commit_body_discarded(
         ExecResult::ExecResultTxRootFrameReverted);
   }
@@ -716,13 +716,11 @@ SystemCallHandler::abort_transaction()
   transaction_committed_or_aborted_ = true;
   // Discard any events the (successful) root frame produced: an aborted
   // transaction never publishes them, and emit_events() -- the only path that
-  // drains them on commit -- is not reached here. Leaving them in last_frame_
+  // drains them on commit -- is not reached here. Leaving them in the log
   // would otherwise trip the debug destructor's "destroyed with events to emit"
   // panic when an honest test FFI caller closes an uncommitted handler after an
   // event-emitting root_invoke (issue #2454).
-  if (last_frame_.has_value()) {
-    last_frame_.value().extract_events();
-  }
+  invocation_frame_stack_.discard_events();
   HogexecMetrics::mark_tx_failed(root_invoke_result_,
                                  get_block_execution_mode());
   co_return co_await db_proxy_.abort_transaction();
@@ -1402,7 +1400,7 @@ SystemCallHandler::~SystemCallHandler()
               transaction_committed_or_aborted_);
       }
     }
-    if (last_frame_.has_value() && !last_frame_->extract_events().empty() &&
+    if (last_frame_.has_value() && !invocation_frame_stack_.events().empty() &&
         root_invoke_succeeded()) {
       panic("SystemCallHandler destroyed with events to emit");
     }
@@ -1564,9 +1562,12 @@ SystemCallHandler::emit_events(ExecResult exec_result,
                                ProposedTransaction proposed_tx)
 {
   assert(exec_result != ExecResult::ExecResultOK || root_invoke_succeeded());
-  auto events = (root_invoke_succeeded() && last_frame_.has_value())
-                    ? last_frame_.value().extract_events()
-                    : x23::Vec<TxEmittedEvent>{};
+  // Take the log, so the handler has no events left to emit and the ones being
+  // sent live in this coroutine until the event server has answered.
+  EventLog events = invocation_frame_stack_.extract_events();
+  if (!root_invoke_succeeded() || !last_frame_.has_value()) {
+    events.clear();
+  }
   // The handler is finished once events are emitted, so move the root output
   // (which carries the return buffer) rather than copying it.
   auto root_output =
@@ -1575,12 +1576,12 @@ SystemCallHandler::emit_events(ExecResult exec_result,
           : InvocationFrameOutput(InvocationFrameStatusCode::Fault);
   // gas_consumed is in the event trie leaf, so the events root commits to it.
   co_return co_await event_server_proxy_.emit_events(
-      TxEventLog{
+      TxEventLogView{
           .tx_hash = get_source_tx_hash(),
           .exec_result = exec_result,
           .root_output = std::move(root_output),
           .gas_consumed = root_invoke_result_.gas_consumed_,
-          .events = std::move(events),
+          .events = events,
       },
       std::move(proposed_tx));
 }
@@ -1612,28 +1613,25 @@ SystemCallHandler::log_event(Topic const *topic0, Topic const *topic1,
     return SyscallError{SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput};
   }
 
-  x23::Buf buf;
-  uint32_t num_topics = 0;
-  if (topic0) {
-    buf.append_range(*topic0);
-    num_topics++;
+  // The topics and then the data, written straight into the transaction's
+  // event log.
+  const uint32_t num_topics =
+      (topic0 ? 1 : 0) + (topic1 ? 1 : 0) + (topic2 ? 1 : 0);
+  std::span<std::byte> out =
+      invocation_frame_stack_.log_event(num_topics, serialized_size);
+  auto put = [&out](std::span<const std::byte> bytes) {
+    if (!bytes.empty()) {
+      std::memcpy(out.data(), bytes.data(), bytes.size());
+      out = out.subspan(bytes.size());
+    }
+  };
+  for (Topic const *topic : {topic0, topic1, topic2}) {
+    if (topic) {
+      put(std::as_bytes(std::span(*topic)));
+    }
   }
-  if (topic1) {
-    buf.append_range(*topic1);
-    num_topics++;
-  }
-  if (topic2) {
-    buf.append_range(*topic2);
-    num_topics++;
-  }
-
-  buf.append_range(
-      std::span<const uint8_t>(reinterpret_cast<const uint8_t *>(data.data()),
-                               data.size()));
-
-  invocation_frame_stack_.log_event(
-      make_tx_emitted_event(get_current_address(), num_topics,
-                            std::as_bytes(std::span(buf))));
+  put(data);
+  assert(out.empty());
   return {};
 }
 

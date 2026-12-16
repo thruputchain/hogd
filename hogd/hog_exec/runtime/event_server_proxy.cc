@@ -4,13 +4,13 @@
 #include <utility>
 
 #include "db_conflict.hh"
-#include "event.hh"
 #include "event_rpc.hh"
 #include "ffi_enums.hh"
 #include "hogd/base/log.h"
 #include "hogd/base/rpc_client.h"
 #include "hogd/base/types.h"
 #include "hogd/hog_exec/common/status.h"
+#include "hogd/hog_exec/runtime/event_log.h"
 #include "rpc_types.hh"
 #include "transaction.hh"
 #include "x23/async.h"
@@ -77,7 +77,7 @@ EventServerProxy::close_block(BlockID block_id)
 
 x23::Async<SystemStatus<void>>
 EventServerProxy::emit_event(BlockID block_id, TransactionID tx_id,
-                             TxEventLog const &tx_event_log,
+                             TxEventLogView const &tx_event_log,
                              ProposedTransaction const &proposed_tx)
 {
   RPCError r = RPCError::kRPCNone;
@@ -101,7 +101,7 @@ EventServerProxy::emit_event(BlockID block_id, TransactionID tx_id,
 
 x23::Async<SystemStatus<void>>
 PerTransactionEventServerProxy::emit_events(
-    TxEventLog const &tx_event_log, ProposedTransaction const &proposed_tx)
+    TxEventLogView const &tx_event_log, ProposedTransaction const &proposed_tx)
 {
   if (emitted_event_) {
     co_return SystemStatus<void>{SystemError{SystemErrorCode::Unrecoverable}};

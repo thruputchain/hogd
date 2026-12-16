@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <cassert>
-#include <iterator>
 #include <limits>
 #include <map>
 #include <optional>
@@ -14,7 +13,6 @@
 
 #include "contract.hh"
 #include "db_conflict.hh"
-#include "event.hh"
 #include "ffi_enums.hh"
 #include "hogd/base/log.h"
 #include "hogd/base/network_config_params.h"
@@ -23,6 +21,7 @@
 #include "hogd/hog_exec/components/auth_subtoken.h"
 #include "hogd/hog_exec/components/execution_mode.h"
 #include "hogd/hog_exec/components/validated_auth_tokens.h"
+#include "hogd/hog_exec/runtime/event_log.h"
 #include "hogd/hog_exec/runtime/item/database_proxy.h"
 #include "hogd/hog_exec/runtime/item/frame_item_key.h"
 #include "hogd/hog_exec/runtime/item/item_view.h"
@@ -40,12 +39,12 @@ namespace hogd {
 
 InvocationFrame::InvocationFrame(
     ContractAddress const &address, Calldata &&calldata, InvokeFlagSet flags,
-    size_t event_count,
+    EventLog::Mark events_start,
     std::vector<RegisteredAuthToken> &&forwarded_auth_tokens,
     NetworkConfigParams const &params)
   : hash_buffers_(params.max_sha256_buffers), address_(address),
     calldata_(std::forward<Calldata>(calldata)), flags_(flags),
-    event_count_(event_count), auth_tokens_(std::move(forwarded_auth_tokens)),
+    events_start_(events_start), auth_tokens_(std::move(forwarded_auth_tokens)),
     forwarded_auth_token_count_(static_cast<uint32_t>(auth_tokens_.size()))
 {}
 
@@ -65,12 +64,6 @@ void
 InvocationFrame::commit_successful_child_frame(InvocationFrame &&frame)
 {
   child_return_output_ = std::move(frame.to_return_output_);
-  event_count_ = frame.event_count_;
-
-  events_.reserve(events_.size() + frame.events_.size());
-  events_.append_range(
-      std::ranges::subrange(std::make_move_iterator(frame.events_.begin()),
-                            std::make_move_iterator(frame.events_.end())));
 
   new_contract_deployments_.reserve(new_contract_deployments_.size() +
                                     frame.new_contract_deployments_.size());
@@ -131,13 +124,6 @@ InvocationFrame::commit_failed_child_frame()
   // The forwarded tokens never left this frame, so a failed child has nothing
   // to give back.
   child_forwarded_auth_tokens_.clear();
-}
-
-void
-InvocationFrame::log_event(TxEmittedEvent event)
-{
-  event_count_++;
-  events_.emplace_back(std::move(event));
 }
 
 void
@@ -269,9 +255,6 @@ InvocationFrameStack::start_frame(ContractAddress const &address,
   assert(frame_stack_.empty() ||
          check_auth_tokens_owned(owned_auth_tokens.ids()));
 
-  size_t event_count =
-      frame_stack_.empty() ? 0 : frame_stack_.back().event_count();
-
   auto forwarded_ids = std::move(owned_auth_tokens).release();
   // A root frame has no parent to forward it tokens.
   assert(!frame_stack_.empty() || forwarded_ids.empty());
@@ -289,7 +272,7 @@ InvocationFrameStack::start_frame(ContractAddress const &address,
       forwarded_tokens.push_back(*token);
     }
     frame_stack_.emplace_back(address, std::forward<Calldata>(calldata), flags,
-                              event_count, std::move(forwarded_tokens),
+                              events_.mark(), std::move(forwarded_tokens),
                               config_params_);
   } catch (...) {
     return SystemError{SystemErrorCode::Unrecoverable};
@@ -318,6 +301,7 @@ InvocationFrameStack::finish_frame(InvokeStatus<void> result,
 
   assert(!frame_stack_.empty());
   bool manually_reverted = frame_stack_.back().should_revert();
+  const EventLog::Mark events_start = frame_stack_.back().events_start();
 
   // handle the try_invoke data
   if (frame_stack_.back().is_try_invoke()) {
@@ -335,7 +319,7 @@ InvocationFrameStack::finish_frame(InvokeStatus<void> result,
         auto acq_res = co_await frame_stack_.back().try_acquire_frame_locks(
             db_proxy_, no_obs, /*root_commit=*/false);
         if (!acq_res.has_value()) {
-          frame_stack_.pop_back();
+          pop_frame_discarding_events();
           co_return acq_res.error();
         }
         acq_success = acq_res.value();
@@ -360,7 +344,7 @@ InvocationFrameStack::finish_frame(InvokeStatus<void> result,
             std::get<ValidationModeData>(execution_mode_data);
         auto res = validation_data.consume_nondeterministic_bit();
         if (!res.has_value()) {
-          frame_stack_.pop_back();
+          pop_frame_discarding_events();
           co_return SystemError{SystemErrorCode::ValidationFailure};
         }
         acq_success = res.value().get();
@@ -374,7 +358,7 @@ InvocationFrameStack::finish_frame(InvokeStatus<void> result,
                 frame_stack_.back().get_item_view(FrameItemKey::from(addrkey));
             if (view && !view->get<RetrocausalQueueItem>() &&
                 !view->get<UnmodifiedItem>()) {
-              frame_stack_.pop_back();
+              pop_frame_discarding_events();
               co_return SystemError{SystemErrorCode::ValidationFailure};
             }
           }
@@ -398,7 +382,7 @@ InvocationFrameStack::finish_frame(InvokeStatus<void> result,
   if (frame_result.should_frame_revert() || manually_reverted) {
     auto st = co_await frame_stack_.back().mark_frame_as_failed(db_proxy_);
     if (!st.has_value()) {
-      frame_stack_.pop_back();
+      pop_frame_discarding_events();
       co_return st.error();
     }
   }
@@ -407,7 +391,7 @@ InvocationFrameStack::finish_frame(InvokeStatus<void> result,
     assert(try_invoke_failed ||
            frame_stack_.back().get_frame_output().status_code() ==
                InvocationFrameStatusCode::Fault);
-    frame_stack_.pop_back();
+    pop_frame_discarding_events();
 
     if (!frame_stack_.empty()) {
       // Contain the auth-token restore allocation at the noexcept
@@ -442,7 +426,7 @@ InvocationFrameStack::finish_frame(InvokeStatus<void> result,
             std::move(frame_stack_.back()));
       }
     } catch (...) {
-      frame_stack_.pop_back();
+      pop_frame_discarding_events();
       co_return SystemError{SystemErrorCode::Unrecoverable};
     }
   }
@@ -453,6 +437,12 @@ InvocationFrameStack::finish_frame(InvokeStatus<void> result,
     last_frame_action_(std::move(frame_stack_.back()));
   }
 
+  // A committed frame's events are already in the log behind its parent's, so
+  // committing them is leaving them there. A frame that reverted itself keeps
+  // none of what it logged.
+  if (manually_reverted) {
+    events_.rewind(events_start);
+  }
   frame_stack_.pop_back();
 
   co_return SystemStatus<std::pair<InvokeResult, bool>>{

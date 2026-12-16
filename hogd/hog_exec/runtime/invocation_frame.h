@@ -28,6 +28,7 @@
 #include "hogd/hog_exec/components/execution_mode.h"
 #include "hogd/hog_exec/components/hash_buffers.h"
 #include "hogd/hog_exec/components/validated_auth_tokens.h"
+#include "hogd/hog_exec/runtime/event_log.h"
 #include "hogd/hog_exec/runtime/item/frame_item_key.h"
 #include "hogd/hog_exec/runtime/item/item_view.h"
 #include "invoke_flag.hh"
@@ -52,8 +53,10 @@ struct AuthTokenIdRange {
 // Stores all relevant data structures for one Invocation in a transaction.
 class InvocationFrame {
 public:
+  // `events_start` is the mark of the transaction's event log as the frame
+  // starts; see events_start().
   InvocationFrame(ContractAddress const &address, Calldata &&calldata,
-                  InvokeFlagSet flags, size_t event_count,
+                  InvokeFlagSet flags, EventLog::Mark events_start,
                   std::vector<RegisteredAuthToken> &&forwarded_auth_tokens,
                   NetworkConfigParams const &params);
 
@@ -93,19 +96,10 @@ public:
   void set_frame_return(InvocationFrameOutput &&return_output,
                         std::vector<uint32_t> &&returned_auth_token_ids = {});
 
-  // add a log message to the output of the transaction, associated with the
-  // current call frame.
-  void log_event(TxEmittedEvent event);
-  size_t event_count() const { return event_count_; }
-
-  x23::Vec<TxEmittedEvent> const &get_events() const { return events_; }
-
-  x23::Vec<TxEmittedEvent> extract_events()
-  {
-    auto out = std::move(events_);
-    events_.clear();
-    return out;
-  }
+  // Where the transaction's event log stood when this frame started. The
+  // events past it are this frame's and its committed children's, and
+  // rewinding the log to it is how the frame's events are rolled back.
+  EventLog::Mark events_start() const { return events_start_; }
 
   bool is_try_invoke() const
   {
@@ -282,9 +276,7 @@ private:
   // flags on the invocation
   const InvokeFlagSet flags_;
 
-  // Accumulates the events created in the current call frame (and child frames)
-  x23::Vec<TxEmittedEvent> events_;
-  size_t event_count_ = 0;
+  const EventLog::Mark events_start_;
 
   uint32_t try_invoke_frame_count_ = 0;
 
@@ -337,11 +329,9 @@ public:
   }
 
   bool empty() const { return frame_stack_.empty(); }
-  size_t event_count() const
-  {
-    assert(!frame_stack_.empty());
-    return frame_stack_.back().event_count();
-  }
+
+  // The number of events the transaction has logged and not rolled back.
+  size_t event_count() const { return events_.size(); }
 
   // The tokens MUST be owned by the parent frame; the caller checks. Consumes
   // the list; the parent's owned set is untouched until the child commits.
@@ -381,17 +371,31 @@ public:
     return frame_stack_.back().is_read_only();
   }
 
+  // The events of the active frame and its committed children.
   x23::Vec<TxEmittedEvent> copy_active_frame_events() const
   {
     assert(!frame_stack_.empty());
-    return frame_stack_.back().get_events();
+    return events_.to_vec(frame_stack_.back().events_start());
   }
 
+  // As above, and takes them out of the log.
   x23::Vec<TxEmittedEvent> extract_active_frame_events()
   {
     assert(!frame_stack_.empty());
-    return frame_stack_.back().extract_events();
+    auto out = events_.to_vec(frame_stack_.back().events_start());
+    events_.rewind(frame_stack_.back().events_start());
+    return out;
   }
+
+  // The transaction's events: those of every frame that has not been rolled
+  // back. Once the root frame has finished these are the root frame's, and
+  // there are none if it reverted.
+  EventLog const &events() const { return events_; }
+
+  // Moves the events out, leaving none.
+  EventLog extract_events() { return std::move(events_); }
+
+  void discard_events() { events_.clear(); }
 
   HashBuffers &get_active_frame_hash_buffers()
   {
@@ -432,11 +436,13 @@ public:
     return frame_stack_.back().forwarded_auth_token_count();
   }
 
-  void log_event(TxEmittedEvent event)
+  // Logs an event of the active frame's contract whose serialized_event is
+  // len bytes, and returns those bytes for the caller to fill in before
+  // anything else is logged.
+  std::span<std::byte> log_event(uint32_t num_topics, size_t len)
   {
     assert(!frame_stack_.empty());
-    assert(event.contract_address == frame_stack_.back().address());
-    frame_stack_.back().log_event(std::move(event));
+    return events_.append(frame_stack_.back().address(), num_topics, len);
   }
 
   void deploy_contract(ContractAddress const &addr,
@@ -499,7 +505,17 @@ public:
   size_t size() const { return frame_stack_.size(); }
 
 private:
+  // Pops the active frame, rolling back the events it logged.
+  void pop_frame_discarding_events()
+  {
+    events_.rewind(frame_stack_.back().events_start());
+    frame_stack_.pop_back();
+  }
+
   std::vector<InvocationFrame> frame_stack_;
+  // Every frame's events, in the order they were logged; each frame holds the
+  // mark it started at.
+  EventLog events_;
   std::function<void(InvocationFrame &&)> last_frame_action_;
   PerTransactionDatabaseProxy &db_proxy_;
   NetworkConfigParams const &config_params_;
