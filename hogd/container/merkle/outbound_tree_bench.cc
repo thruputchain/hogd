@@ -5,7 +5,6 @@
 #include <cstddef>
 #include <future>
 #include <memory>
-#include <optional>
 #include <random>
 #include <span>
 #include <vector>
@@ -86,7 +85,6 @@ insert(benchmark::State &state)
                  }
                });
     state.PauseTiming();
-    CHECK_EQ(tree.size(), messages.size());
     tree.clear();
     state.ResumeTiming();
   }
@@ -146,7 +144,6 @@ insert_same_messages(benchmark::State &state)
       }
     });
     state.PauseTiming();
-    CHECK_EQ(tree.size(), messages.size());
     tree.clear();
     state.ResumeTiming();
   }
@@ -154,32 +151,6 @@ insert_same_messages(benchmark::State &state)
 }
 BENCHMARK(insert_same_messages)
     ->ArgsProduct({{1, 2, 4, 8, 16}, {65536}})
-    ->Unit(benchmark::kMillisecond)
-    ->UseRealTime();
-
-// range(0) threads each look up every message of a block of range(1).
-void
-contains(benchmark::State &state)
-{
-  const size_t num_threads = state.range(0);
-  const std::vector<OutboundMessage> messages = make_messages(state.range(1));
-  WorkerPool pool(static_cast<int>(num_threads));
-  OutboundTree tree;
-  for (const OutboundMessage &message : messages) {
-    CHECK(tree.insert(message));
-  }
-
-  for (auto _ : state) {
-    run_chunks(pool, num_threads, num_threads, [&](const ChunkRange &) {
-      for (const OutboundMessage &message : messages) {
-        CHECK(tree.contains(message));
-      }
-    });
-  }
-  state.SetItemsProcessed(state.iterations() * messages.size() * num_threads);
-}
-BENCHMARK(contains)
-    ->ArgsProduct({{1, 2, 4, 8, 16}, {4096, 262144}})
     ->Unit(benchmark::kMillisecond)
     ->UseRealTime();
 
@@ -228,27 +199,6 @@ BENCHMARK(root_hash)
     ->ArgsProduct({{1, 4, 16}, {256, 4096, 262144}})
     ->Unit(benchmark::kMicrosecond)
     ->UseRealTime();
-
-// One proof from a block of range(0) messages.
-void
-prove(benchmark::State &state)
-{
-  const std::vector<OutboundMessage> messages = make_messages(state.range(0));
-  OutboundTree tree;
-  for (const OutboundMessage &message : messages) {
-    CHECK(tree.insert(message));
-  }
-
-  size_t next = 0;
-  for (auto _ : state) {
-    std::optional<OutboundTree::Proof> proof =
-        tree.prove(messages[next++ % messages.size()]);
-    CHECK(proof.has_value());
-    benchmark::DoNotOptimize(proof);
-  }
-}
-BENCHMARK(prove)->Arg(256)->Arg(4096)->Arg(262144)->Unit(
-    benchmark::kMicrosecond);
 
 struct Init {
   Init()

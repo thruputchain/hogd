@@ -8,7 +8,6 @@
 #include <span>
 #include <vector>
 
-#include "hogd/base/log.h"
 #include "hogd/base/types.h"
 #include "hogd/base/worker_pool.h"
 #include "hogd/crypto/crypto.h"
@@ -28,6 +27,17 @@ constexpr size_t kMinParallelLeaves = 1024;
 // Runs of leaves per thread, so that one slow thread holds up little.
 constexpr size_t kRunsPerThread = 4;
 
+// SHA-256(0x01 || left || right).
+SHA256Hash
+node_hash(const SHA256Hash &left, const SHA256Hash &right)
+{
+  std::array<uint8_t, 1 + (2 * sizeof(SHA256Hash))> preimage;
+  preimage[0] = kNodePrefix;
+  std::memcpy(preimage.data() + 1, left.data(), left.size());
+  std::memcpy(preimage.data() + 1 + left.size(), right.data(), right.size());
+  return sha256(x23::BufView(preimage));
+}
+
 // Root of the tree over nodes, which must not be empty. A node is a leaf
 // hash, or the root of a run of leaves that is already hashed.
 SHA256Hash
@@ -41,43 +51,26 @@ root_serial(std::span<const SHA256Hash> nodes)
     SHA256Hash hash = nodes[i];
     // Node i completes a perfect subtree for each trailing zero of i + 1.
     for (size_t count = i + 1; (count & 1) == 0; count >>= 1) {
-      hash = Rfc6962::node_hash(stack[--depth], hash);
+      hash = node_hash(stack[--depth], hash);
     }
     stack[depth++] = hash;
   }
   // The RFC's split puts each remaining subtree left of all that follow it.
   SHA256Hash hash = stack[--depth];
   while (depth > 0) {
-    hash = Rfc6962::node_hash(stack[--depth], hash);
+    hash = node_hash(stack[--depth], hash);
   }
   return hash;
 }
 
 } // namespace
 
-SHA256Hash
-Rfc6962::empty_root()
-{
-  return sha256(x23::BufView());
-}
-
-SHA256Hash
-Rfc6962::leaf_hash(std::span<const std::byte> leaf)
+SHA256Hasher
+Rfc6962::leaf_hasher()
 {
   SHA256Hasher hasher;
   hasher.update(std::as_bytes(std::span(&kLeafPrefix, 1)));
-  hasher.update(leaf);
-  return hasher.finalize();
-}
-
-SHA256Hash
-Rfc6962::node_hash(const SHA256Hash &left, const SHA256Hash &right)
-{
-  std::array<uint8_t, 1 + (2 * sizeof(SHA256Hash))> preimage;
-  preimage[0] = kNodePrefix;
-  std::memcpy(preimage.data() + 1, left.data(), left.size());
-  std::memcpy(preimage.data() + 1 + left.size(), right.data(), right.size());
-  return sha256(x23::BufView(preimage));
+  return hasher;
 }
 
 SHA256Hash
@@ -85,7 +78,8 @@ Rfc6962::root(std::span<const SHA256Hash> leaf_hashes, size_t num_threads)
 {
   const size_t n = leaf_hashes.size();
   if (n == 0) {
-    return empty_root();
+    // MTH of no leaves.
+    return sha256(x23::BufView());
   }
   if (num_threads <= 1 || n < 2 * kMinParallelLeaves) {
     return root_serial(leaf_hashes);
@@ -111,67 +105,6 @@ Rfc6962::root(std::span<const SHA256Hash> leaf_hashes, size_t num_threads)
     scope.wait();
   }
   return root_serial(run_roots);
-}
-
-std::vector<SHA256Hash>
-Rfc6962::audit_path(std::span<const SHA256Hash> leaf_hashes, size_t index)
-{
-  CHECK_LT(index, leaf_hashes.size());
-
-  // PATH(m, D[n]) of the RFC from the root down: keep the half with the leaf
-  // and record the root of the other. That collects the path highest first.
-  std::vector<SHA256Hash> path;
-  size_t begin = 0;
-  size_t end = leaf_hashes.size();
-  while (end - begin > 1) {
-    const size_t split = begin + std::bit_floor(end - begin - 1);
-    if (index < split) {
-      path.push_back(root_serial(leaf_hashes.subspan(split, end - split)));
-      end = split;
-    }
-    else {
-      path.push_back(root_serial(leaf_hashes.subspan(begin, split - begin)));
-      begin = split;
-    }
-  }
-  std::ranges::reverse(path);
-  return path;
-}
-
-bool
-Rfc6962::verify_audit_path(const SHA256Hash &root_hash,
-                           const SHA256Hash &leaf_hash, uint64_t leaf_index,
-                           uint64_t tree_size,
-                           std::span<const SHA256Hash> audit_path)
-{
-  // RFC 9162, section 2.1.3.2. fn is the position at its level of the node
-  // being rebuilt, and sn that of the last node there.
-  if (leaf_index >= tree_size) {
-    return false;
-  }
-  uint64_t fn = leaf_index;
-  uint64_t sn = tree_size - 1;
-  SHA256Hash hash = leaf_hash;
-  for (const SHA256Hash &sibling : audit_path) {
-    if (sn == 0) {
-      return false;
-    }
-    if ((fn & 1) != 0 || fn == sn) {
-      hash = node_hash(sibling, hash);
-      // A last node with no sibling rises unchanged until it is a right
-      // child. Skip those levels.
-      while ((fn & 1) == 0 && fn != 0) {
-        fn >>= 1;
-        sn >>= 1;
-      }
-    }
-    else {
-      hash = node_hash(hash, sibling);
-    }
-    fn >>= 1;
-    sn >>= 1;
-  }
-  return sn == 0 && hash == root_hash;
 }
 
 } // namespace hogd

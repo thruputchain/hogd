@@ -5,6 +5,7 @@
 
 #include <array>
 #include <bit>
+#include <cstddef>
 #include <cstring>
 #include <span>
 #include <string_view>
@@ -19,6 +20,8 @@
 
 namespace hogd {
 
+// The reference functions are the RFC's definitions, sharing nothing with the
+// code under test.
 class Rfc6962TestUtil {
 public:
   Rfc6962TestUtil() = delete;
@@ -32,8 +35,17 @@ public:
     return hash;
   }
 
-  // MTH of RFC 6962, section 2.1, over leaf hashes: the RFC's recursive
-  // definition, sharing nothing with the code under test.
+  // SHA-256(0x00 || leaf).
+  static SHA256Hash reference_leaf_hash(std::span<const std::byte> leaf)
+  {
+    std::vector<std::byte> preimage;
+    preimage.reserve(1 + leaf.size());
+    preimage.push_back(std::byte{0x00});
+    preimage.insert(preimage.end(), leaf.begin(), leaf.end());
+    return sha256(x23::BufView(preimage));
+  }
+
+  // MTH of RFC 6962, section 2.1, over leaf hashes.
   // NOLINTNEXTLINE(misc-no-recursion)
   static SHA256Hash reference_root(std::span<const SHA256Hash> leaf_hashes)
   {

@@ -1,10 +1,7 @@
 #include <gtest/gtest.h>
 
 #include <array>
-#include <bit>
 #include <cstddef>
-#include <cstring>
-#include <initializer_list>
 #include <span>
 #include <string_view>
 #include <vector>
@@ -16,34 +13,18 @@
 #include "hogd/container/merkle/rfc6962_test_util.h"
 #include "hogd/crypto/crypto.h"
 #include "types.hh"
-#include "x23/vec.h"
 
 namespace hogd {
 
 namespace {
 
-// PATH of RFC 6962, section 2.1.1: the RFC's recursive definition.
-// NOLINTBEGIN(misc-no-recursion)
-std::vector<SHA256Hash>
-reference_path(size_t m, std::span<const SHA256Hash> leaf_hashes)
+SHA256Hash
+leaf_hash(std::span<const std::byte> leaf)
 {
-  const size_t n = leaf_hashes.size();
-  if (n == 1) {
-    return {};
-  }
-  const size_t k = std::bit_floor(n - 1);
-  std::vector<SHA256Hash> path;
-  if (m < k) {
-    path = reference_path(m, leaf_hashes.first(k));
-    path.push_back(Rfc6962TestUtil::reference_root(leaf_hashes.subspan(k)));
-  }
-  else {
-    path = reference_path(m - k, leaf_hashes.subspan(k));
-    path.push_back(Rfc6962TestUtil::reference_root(leaf_hashes.first(k)));
-  }
-  return path;
+  SHA256Hasher hasher = Rfc6962::leaf_hasher();
+  hasher.update(leaf);
+  return hasher.finalize();
 }
-// NOLINTEND(misc-no-recursion)
 
 // The leaves of Certificate Transparency's reference test vectors.
 std::vector<SHA256Hash>
@@ -63,7 +44,7 @@ ct_leaf_hashes(size_t n)
   std::vector<SHA256Hash> hashes;
   hashes.reserve(n);
   for (size_t i = 0; i < n; ++i) {
-    hashes.push_back(Rfc6962::leaf_hash(decode_hex(kLeaves[i])));
+    hashes.push_back(leaf_hash(decode_hex(kLeaves[i])));
   }
   return hashes;
 }
@@ -75,49 +56,31 @@ numbered_leaf_hashes(size_t n)
   std::vector<SHA256Hash> hashes;
   hashes.reserve(n);
   for (uint64_t i = 0; i < n; ++i) {
-    hashes.push_back(Rfc6962::leaf_hash(std::as_bytes(std::span(&i, 1))));
-  }
-  return hashes;
-}
-
-std::vector<SHA256Hash>
-hashes_from_hex(std::initializer_list<std::string_view> hex)
-{
-  std::vector<SHA256Hash> hashes;
-  hashes.reserve(hex.size());
-  for (std::string_view h : hex) {
-    hashes.push_back(Rfc6962TestUtil::hash_from_hex(h));
+    hashes.push_back(leaf_hash(std::as_bytes(std::span(&i, 1))));
   }
   return hashes;
 }
 
 TEST(Rfc6962, EmptyRoot)
 {
+  // SHA-256 of the empty string.
   const SHA256Hash expected = Rfc6962TestUtil::hash_from_hex(
       "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
-  EXPECT_EQ(Rfc6962::empty_root(), expected);
   EXPECT_EQ(Rfc6962::root({}, /*num_threads=*/1), expected);
   EXPECT_EQ(Rfc6962::root({}, /*num_threads=*/8), expected);
 }
 
-TEST(Rfc6962, LeafAndNodeHashesAreDomainSeparated)
+TEST(Rfc6962, LeafHasherPrefixesTheLeaf)
 {
   // SHA-256(0x00).
-  EXPECT_EQ(Rfc6962::leaf_hash({}),
+  EXPECT_EQ(leaf_hash({}),
             Rfc6962TestUtil::hash_from_hex("6e340b9cffb37a989ca544e6bb780a2c"
                                            "78901d3fb33738768511a30617afa01d"));
-
-  SHA256Hash a;
-  SHA256Hash b;
-  a.fill(0x11);
-  b.fill(0x22);
-  std::array<uint8_t, 65> preimage;
-  preimage[0] = 0x01;
-  std::memcpy(preimage.data() + 1, a.data(), 32);
-  std::memcpy(preimage.data() + 33, b.data(), 32);
-  EXPECT_EQ(Rfc6962::node_hash(a, b), sha256(x23::BufView(preimage)));
-  // The order of the children matters.
-  EXPECT_NE(Rfc6962::node_hash(a, b), Rfc6962::node_hash(b, a));
+  for (std::string_view leaf : {"00", "0001", "606162636465666768696a6b"}) {
+    const std::vector<std::byte> bytes = decode_hex(leaf);
+    EXPECT_EQ(leaf_hash(bytes), Rfc6962TestUtil::reference_leaf_hash(bytes))
+        << leaf;
+  }
 }
 
 TEST(Rfc6962, CertificateTransparencyRoots)
@@ -136,60 +99,6 @@ TEST(Rfc6962, CertificateTransparencyRoots)
     EXPECT_EQ(Rfc6962::root(ct_leaf_hashes(n), /*num_threads=*/1),
               Rfc6962TestUtil::hash_from_hex(kRoots[n - 1]))
         << n;
-  }
-}
-
-TEST(Rfc6962, CertificateTransparencyAuditPaths)
-{
-  struct Case {
-    size_t index;
-    size_t tree_size;
-    std::vector<SHA256Hash> path;
-  };
-  const std::vector<Case> cases = {
-      {0, 1, {}},
-      {0, 8,
-       hashes_from_hex({
-           "96a296d224f285c67bee93c30f8a309157f0daa35dc5b87e410b78630a09cfc7",
-           "5f083f0a1a33ca076a95279832580db3e0ef4584bdff1f54c8a360f50de3031e",
-           "6b47aaf29ee3c2af9af889bc1fb9254dabd31177f16232dd6aab035ca39bf6e4",
-       })},
-      {5, 8,
-       hashes_from_hex({
-           "bc1a0643b12e4d2d7c77918f44e0f4f79a838b6cf9ec5b5c283e1f4d88599e6b",
-           "ca854ea128ed050b41b35ffc1b87b8eb2bde461e9e3b5596ece6b9d5975a0ae0",
-           "d37ee418976dd95753c1c73862b9398fa2a2cf9b4ff0fdfe8b30cd95209614b7",
-       })},
-      {2, 3,
-       hashes_from_hex({
-           "fac54203e7cc696cf0dfcb42c92a1d9dbaf70ad9e621f4bd8d98662f00e3c125",
-       })},
-      {1, 5,
-       hashes_from_hex({
-           "6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d",
-           "5f083f0a1a33ca076a95279832580db3e0ef4584bdff1f54c8a360f50de3031e",
-           "bc1a0643b12e4d2d7c77918f44e0f4f79a838b6cf9ec5b5c283e1f4d88599e6b",
-       })},
-      // The last leaf of five has no sibling until the root.
-      {4, 5,
-       hashes_from_hex({
-           "d37ee418976dd95753c1c73862b9398fa2a2cf9b4ff0fdfe8b30cd95209614b7",
-       })},
-      {6, 7,
-       hashes_from_hex({
-           "0ebc5d3437fbe2db158b9f126a1d118e308181031d0a949f8dededebc558ef6a",
-           "d37ee418976dd95753c1c73862b9398fa2a2cf9b4ff0fdfe8b30cd95209614b7",
-       })},
-  };
-  for (const Case &c : cases) {
-    const std::vector<SHA256Hash> leaves = ct_leaf_hashes(c.tree_size);
-    EXPECT_EQ(Rfc6962::audit_path(leaves, c.index), c.path)
-        << c.index << " of " << c.tree_size;
-    EXPECT_TRUE(
-        Rfc6962::verify_audit_path(Rfc6962::root(leaves, /*num_threads=*/1),
-                                   leaves[c.index], c.index, c.tree_size,
-                                   c.path))
-        << c.index << " of " << c.tree_size;
   }
 }
 
@@ -218,71 +127,6 @@ TEST(Rfc6962, ParallelRootMatchesDefinition)
     for (size_t num_threads : {0, 1, 2, 3, 8, 64}) {
       EXPECT_EQ(Rfc6962::root(prefix, num_threads), expected)
           << n << " leaves, " << num_threads << " threads";
-    }
-  }
-}
-
-TEST(Rfc6962, AuditPathMatchesDefinitionAndVerifies)
-{
-  const std::vector<SHA256Hash> all = numbered_leaf_hashes(70);
-  for (size_t n = 1; n <= all.size(); ++n) {
-    const std::span<const SHA256Hash> leaves = std::span(all).first(n);
-    const SHA256Hash root = Rfc6962TestUtil::reference_root(leaves);
-    for (size_t index = 0; index < n; ++index) {
-      const std::vector<SHA256Hash> path = Rfc6962::audit_path(leaves, index);
-      EXPECT_EQ(path, reference_path(index, leaves)) << index << " of " << n;
-      EXPECT_TRUE(
-          Rfc6962::verify_audit_path(root, leaves[index], index, n, path))
-          << index << " of " << n;
-    }
-  }
-}
-
-TEST(Rfc6962, VerifyRejectsWhatThePathDoesNotProve)
-{
-  const std::vector<SHA256Hash> all = numbered_leaf_hashes(41);
-  for (size_t n : {1, 2, 3, 5, 8, 13, 32, 33, 41}) {
-    const std::span<const SHA256Hash> leaves = std::span(all).first(n);
-    const SHA256Hash root = Rfc6962TestUtil::reference_root(leaves);
-    for (size_t index = 0; index < n; ++index) {
-      const std::vector<SHA256Hash> path = Rfc6962::audit_path(leaves, index);
-      const SHA256Hash &leaf = leaves[index];
-      ASSERT_TRUE(Rfc6962::verify_audit_path(root, leaf, index, n, path));
-
-      // Another root, another leaf.
-      SHA256Hash other = root;
-      other[31] ^= 0x01;
-      EXPECT_FALSE(Rfc6962::verify_audit_path(other, leaf, index, n, path));
-      other = leaf;
-      other[0] ^= 0x80;
-      EXPECT_FALSE(Rfc6962::verify_audit_path(root, other, index, n, path));
-
-      // Every other position in the tree.
-      for (size_t wrong = 0; wrong < n; ++wrong) {
-        if (wrong != index) {
-          EXPECT_FALSE(Rfc6962::verify_audit_path(root, leaf, wrong, n, path))
-              << index << " as " << wrong << " of " << n;
-        }
-      }
-
-      // A position outside the tree, and a tree with no leaves.
-      EXPECT_FALSE(Rfc6962::verify_audit_path(root, leaf, n, n, path));
-      EXPECT_FALSE(Rfc6962::verify_audit_path(root, leaf, index, 0, path));
-
-      // Each sibling changed, and a path one too short or one too long.
-      for (size_t i = 0; i < path.size(); ++i) {
-        std::vector<SHA256Hash> changed = path;
-        changed[i][7] ^= 0x10;
-        EXPECT_FALSE(Rfc6962::verify_audit_path(root, leaf, index, n, changed));
-      }
-      if (!path.empty()) {
-        std::vector<SHA256Hash> shorter = path;
-        shorter.pop_back();
-        EXPECT_FALSE(Rfc6962::verify_audit_path(root, leaf, index, n, shorter));
-      }
-      std::vector<SHA256Hash> longer = path;
-      longer.push_back(root);
-      EXPECT_FALSE(Rfc6962::verify_audit_path(root, leaf, index, n, longer));
     }
   }
 }

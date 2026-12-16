@@ -4,14 +4,13 @@
 #include <atomic>
 #include <bit>
 #include <cstddef>
-#include <cstring>
 #include <memory>
-#include <optional>
-#include <span>
 #include <vector>
 
+#include "hogd/base/bits.h"
 #include "hogd/base/types.h"
 #include "hogd/container/merkle/rfc6962.h"
+#include "hogd/crypto/crypto.h"
 #include "hogd/crypto/domain_separators.h"
 #include "outbound_queue.hh"
 #include "types.hh"
@@ -20,75 +19,61 @@ namespace hogd {
 
 namespace {
 
-// Bit pos of key, counted from the most significant bit of its first byte.
+constexpr size_t kBitsPerWord = 64;
+
+// The message's bytes, sender then message_id, as big-endian words.
+std::array<uint64_t, 8>
+to_key(const OutboundMessage &message)
+{
+  const auto sender = std::bit_cast<std::array<uint64_t, 4>>(message.sender);
+  const auto id = std::bit_cast<std::array<uint64_t, 4>>(message.message_id);
+  std::array<uint64_t, 8> key;
+  for (size_t i = 0; i < 4; ++i) {
+    key[i] = be_to_cpu(sender[i]);
+    key[i + 4] = be_to_cpu(id[i]);
+  }
+  return key;
+}
+
+// Bit pos of key, counted from its most significant.
 template<size_t N>
 inline unsigned
-key_bit(const std::array<uint8_t, N> &key, uint32_t pos)
+key_bit(const std::array<uint64_t, N> &key, uint32_t pos)
 {
-  return (key[pos >> 3] >> (7 - (pos & 7))) & 1U;
+  const uint32_t shift = kBitsPerWord - 1 - (pos % kBitsPerWord);
+  return (key[pos / kBitsPerWord] >> shift) & 1U;
 }
 
 // The first bit at which a and b differ, or their bit count if equal.
-template<size_t N> requires (N % sizeof(uint64_t) == 0)
+template<size_t N>
 inline uint32_t
-first_differing_bit(const std::array<uint8_t, N> &a,
-                    const std::array<uint8_t, N> &b)
+first_differing_bit(const std::array<uint64_t, N> &a,
+                    const std::array<uint64_t, N> &b)
 {
-  for (size_t i = 0; i < N; i += sizeof(uint64_t)) {
-    uint64_t x;
-    uint64_t y;
-    std::memcpy(&x, a.data() + i, sizeof(x));
-    std::memcpy(&y, b.data() + i, sizeof(y));
-    if (x != y) {
-      uint64_t diff = x ^ y;
-      // The byte at the lowest address goes in the most significant place.
-      if constexpr (std::endian::native == std::endian::little) {
-        diff = std::byteswap(diff);
-      }
-      return static_cast<uint32_t>(8 * i) +
-             static_cast<uint32_t>(std::countl_zero(diff));
+  for (size_t i = 0; i < N; ++i) {
+    if (a[i] != b[i]) {
+      return static_cast<uint32_t>((i * kBitsPerWord) +
+                                   std::countl_zero(a[i] ^ b[i]));
     }
   }
-  return static_cast<uint32_t>(8 * N);
+  return static_cast<uint32_t>(N * kBitsPerWord);
 }
 
 } // namespace
 
-SHA256Hash
-OutboundTree::leaf_hash(const Key &key)
-{
-  constexpr size_t kSeparatorBytes = kOutboundMessageDomainSeparatorCxs.size();
-  std::array<uint8_t, kSeparatorBytes + kKeyBytes> leaf;
-  std::memcpy(leaf.data(), kOutboundMessageDomainSeparatorCxs.data(),
-              kSeparatorBytes);
-  std::memcpy(leaf.data() + kSeparatorBytes, key.data(), key.size());
-  return Rfc6962::leaf_hash(std::as_bytes(std::span(leaf)));
-}
-
-SHA256Hash
-OutboundTree::leaf_hash(const OutboundMessage &message)
-{
-  return leaf_hash(to_key(message));
-}
-
-const OutboundTree::Leaf *
-OutboundTree::closest_leaf(const Node *node, const Key &key)
-{
-  while (node->bit != kLeafBit) {
-    const auto *inner = static_cast<const Inner *>(node);
-    node =
-        inner->child[key_bit(key, node->bit)].load(std::memory_order_acquire);
-  }
-  return static_cast<const Leaf *>(node);
-}
-
 OutboundTree::Entry *
-OutboundTree::new_entry(const Key &key)
+OutboundTree::new_entry(const OutboundMessage &message, const Key &key)
 {
+  // The leaf is cxs(DomainSeparator("OutboundMessage")) || cxs(message).
+  SHA256Hasher hasher = Rfc6962::leaf_hasher();
+  hasher.update(kOutboundMessageDomainSeparatorCxs);
+  hasher.update(message.sender);
+  hasher.update(message.message_id);
+
   // The bump allocator returns storage, not an object.
   Entry *entry = std::construct_at(allocator_.alloc());
   entry->leaf.bit = kLeafBit;
-  entry->leaf.hash = leaf_hash(key);
+  entry->leaf.hash = hasher.finalize();
   entry->leaf.key = key;
   return entry;
 }
@@ -108,20 +93,26 @@ OutboundTree::insert(const OutboundMessage &message)
     if (node == nullptr) {
       // Only an empty tree's root is null. The first message is a leaf alone.
       if (entry == nullptr) {
-        entry = new_entry(key);
+        entry = new_entry(message, key);
       }
       if (slot->compare_exchange_strong(node, &entry->leaf,
                                         std::memory_order_release,
                                         std::memory_order_acquire)) {
-        break;
+        return true;
       }
       // Lost to another first insert; node is now its leaf.
     }
 
-    // Every leaf below slot agrees with key on the bits named above slot, so
-    // bit is past those.
-    const Leaf *closest = closest_leaf(node, key);
-    const uint32_t bit = first_differing_bit(key, closest->key);
+    // Follow key's bits to a leaf. Every leaf below slot agrees with key on
+    // the bits named above slot, so bit is past those.
+    const Node *closest = node;
+    while (closest->bit != kLeafBit) {
+      const auto *inner = static_cast<const Inner *>(closest);
+      closest = inner->child[key_bit(key, closest->bit)].load(
+          std::memory_order_acquire);
+    }
+    const uint32_t bit =
+        first_differing_bit(key, static_cast<const Leaf *>(closest)->key);
     if (bit == kKeyBits) {
       // Already present. An entry allocated before losing a race to the same
       // message stays unused until clear().
@@ -143,7 +134,7 @@ OutboundTree::insert(const OutboundMessage &message)
     // Every leaf below slot differs from key first at bit: split them from
     // key with a node naming it.
     if (entry == nullptr) {
-      entry = new_entry(key);
+      entry = new_entry(message, key);
     }
     const unsigned side = key_bit(key, bit);
     entry->inner.bit = bit;
@@ -152,25 +143,35 @@ OutboundTree::insert(const OutboundMessage &message)
     if (slot->compare_exchange_strong(node, &entry->inner,
                                       std::memory_order_release,
                                       std::memory_order_acquire)) {
-      break;
+      return true;
     }
     // Lost slot to another insert. The path down to it is unchanged, so
     // resume from here.
   }
-
-  inserted_.inc();
-  return true;
 }
 
-bool
-OutboundTree::contains(const OutboundMessage &message) const
+OutboundHash
+OutboundTree::root_hash(size_t num_threads) const
 {
-  const Node *root = root_.load(std::memory_order_acquire);
-  if (root == nullptr) {
-    return false;
+  // The leaf hashes in ascending order of their messages. They are read out
+  // before any hashing, which would keep the walk's cache misses from
+  // overlapping.
+  std::vector<SHA256Hash> leaf_hashes;
+  // Right-hand children still to visit: at most one per bit of the key.
+  std::array<const Node *, kKeyBits> pending;
+  size_t num_pending = 0;
+
+  const Node *node = root_.load(std::memory_order_acquire);
+  while (node != nullptr) {
+    while (node->bit != kLeafBit) {
+      const auto *inner = static_cast<const Inner *>(node);
+      pending[num_pending++] = inner->child[1].load(std::memory_order_acquire);
+      node = inner->child[0].load(std::memory_order_acquire);
+    }
+    leaf_hashes.push_back(static_cast<const Leaf *>(node)->hash);
+    node = num_pending != 0 ? pending[--num_pending] : nullptr;
   }
-  const Key key = to_key(message);
-  return closest_leaf(root, key)->key == key;
+  return Rfc6962::root(leaf_hashes, num_threads);
 }
 
 void
@@ -178,63 +179,6 @@ OutboundTree::clear()
 {
   root_.store(nullptr, std::memory_order_release);
   allocator_.reset_all_regions();
-  cleared_ = inserted_.get();
-}
-
-std::vector<OutboundMessage>
-OutboundTree::messages() const
-{
-  std::vector<OutboundMessage> messages;
-  messages.reserve(size());
-  walk([&messages](const Leaf &leaf) {
-    messages.push_back(to_message(leaf.key));
-  });
-  return messages;
-}
-
-std::vector<SHA256Hash>
-OutboundTree::leaf_hashes() const
-{
-  std::vector<SHA256Hash> hashes;
-  hashes.reserve(size());
-  walk([&hashes](const Leaf &leaf) { hashes.push_back(leaf.hash); });
-  return hashes;
-}
-
-OutboundHash
-OutboundTree::root_hash(size_t num_threads) const
-{
-  // Hashing during the walk would keep its cache misses from overlapping.
-  return Rfc6962::root(leaf_hashes(), num_threads);
-}
-
-std::optional<OutboundTree::Proof>
-OutboundTree::prove(const OutboundMessage &message) const
-{
-  const Key key = to_key(message);
-  std::vector<SHA256Hash> hashes;
-  hashes.reserve(size());
-  std::optional<size_t> index;
-  walk([&](const Leaf &leaf) {
-    if (leaf.key == key) {
-      index = hashes.size();
-    }
-    hashes.push_back(leaf.hash);
-  });
-  if (!index.has_value()) {
-    return std::nullopt;
-  }
-  return Proof{.leaf_index = *index,
-               .tree_size = hashes.size(),
-               .audit_path = Rfc6962::audit_path(hashes, *index)};
-}
-
-bool
-OutboundTree::verify(const OutboundHash &root, const OutboundMessage &message,
-                     const Proof &proof)
-{
-  return Rfc6962::verify_audit_path(root, leaf_hash(message), proof.leaf_index,
-                                    proof.tree_size, proof.audit_path);
 }
 
 } // namespace hogd

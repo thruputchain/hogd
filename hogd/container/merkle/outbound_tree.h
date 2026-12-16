@@ -6,13 +6,9 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
-#include <optional>
 #include <type_traits>
-#include <vector>
 
 #include "hogd/base/compiler.h"
-#include "hogd/base/perthread.h"
 #include "hogd/base/types.h"
 #include "hogd/container/merkle/allocator.h"
 #include "outbound_queue.hh"
@@ -36,17 +32,6 @@ namespace hogd {
 // 256 bits of an id.
 class OutboundTree {
 public:
-  // A message's position among the block's messages and its audit path, as
-  // in RFC 6962, section 2.1.1.
-  struct Proof {
-    uint64_t leaf_index = 0;
-    uint64_t tree_size = 0;
-    // Sibling hashes from the leaf up to the root, lowest first.
-    std::vector<SHA256Hash> audit_path;
-
-    bool operator==(const Proof &) const = default;
-  };
-
   OutboundTree() = default;
 
   // Disable copy and move.
@@ -56,59 +41,25 @@ public:
   OutboundTree &operator=(OutboundTree &&) noexcept = delete;
 
   // Adds message to the block. Returns false if the block already had it.
-  // Lock-free; any number of threads may call it and contains() at once.
+  // Lock-free; any number of threads may call it at once.
   bool insert(const OutboundMessage &message);
 
-  // Sees every insert that returned before the call began.
-  bool contains(const OutboundMessage &message) const;
-
-  // Exact once inserts have stopped.
-  size_t size() const { return inserted_.get() - cleared_; }
-
-  bool empty() const
-  {
-    return root_.load(std::memory_order_acquire) == nullptr;
-  }
+  // The root of the Merkle tree. Safe during inserts, but an insert that
+  // overlaps it may or may not be included. A large tree is hashed on the
+  // default WorkerPool when num_threads is more than one.
+  OutboundHash root_hash(size_t num_threads) const;
 
   // Removes every message and keeps the memory. Nothing else may use the
   // tree during the call.
   void clear();
 
-  // The functions below read the whole tree. They are safe during inserts,
-  // but an insert that overlaps one may or may not be included.
-
-  // Calls func(message, leaf_hash) for each message in ascending order.
-  template<typename F> void for_each(F &&func) const
-  {
-    walk([&func](const Leaf &leaf) { func(to_message(leaf.key), leaf.hash); });
-  }
-
-  // The block's messages in ascending order.
-  std::vector<OutboundMessage> messages() const;
-
-  // The hashes of the Merkle tree's leaves, in order.
-  std::vector<SHA256Hash> leaf_hashes() const;
-
-  // The root of the Merkle tree. A large tree is hashed on the default
-  // WorkerPool when num_threads is more than one.
-  OutboundHash root_hash(size_t num_threads) const;
-
-  // The proof that message is in the block, or nullopt if it is not. Hashes
-  // the whole tree.
-  std::optional<Proof> prove(const OutboundMessage &message) const;
-
-  static bool verify(const OutboundHash &root, const OutboundMessage &message,
-                     const Proof &proof);
-
-  // SHA-256(0x00 || cxs(DomainSeparator("OutboundMessage")) || cxs(message))
-  static SHA256Hash leaf_hash(const OutboundMessage &message);
-
 private:
-  // cxs(message): the bytes of sender, then of message_id.
-  static constexpr size_t kKeyBytes =
-      sizeof(ContractAddress) + sizeof(OutboundMessageId);
-  static constexpr uint32_t kKeyBits = 8 * kKeyBytes;
-  using Key = std::array<uint8_t, kKeyBytes>;
+  // A message's bytes, sender then message_id, as big-endian words, so that
+  // keys compare word by word as the bytes do.
+  using Key = std::array<uint64_t, 8>;
+  static_assert(sizeof(Key) ==
+                sizeof(ContractAddress) + sizeof(OutboundMessageId));
+  static constexpr uint32_t kKeyBits = 8 * sizeof(Key);
 
   // Node::bit of a leaf: past every bit an inner node can name.
   static constexpr uint32_t kLeafBit = UINT32_MAX;
@@ -118,8 +69,8 @@ private:
   static constexpr size_t kEntryLineBytes = 64;
 
   struct Node {
-    // The bit an inner node names, counted from the most significant bit of
-    // the key's first byte, or kLeafBit.
+    // The bit an inner node names, counted from the key's most significant,
+    // or kLeafBit.
     uint32_t bit;
   };
 
@@ -130,8 +81,6 @@ private:
 
   struct Leaf : Node {
     SHA256Hash hash;
-    // Puts key at the start of the entry's second line.
-    uint8_t padding[4];
     Key key;
   };
 
@@ -148,61 +97,13 @@ private:
   // Nothing runs when the allocator drops its regions.
   static_assert(std::is_trivially_destructible_v<Entry>);
 
-  static Key to_key(const OutboundMessage &message)
-  {
-    Key key;
-    std::memcpy(key.data(), message.sender.data(), message.sender.size());
-    std::memcpy(key.data() + message.sender.size(), message.message_id.data(),
-                message.message_id.size());
-    return key;
-  }
-
-  static OutboundMessage to_message(const Key &key)
-  {
-    OutboundMessage message;
-    std::memcpy(message.sender.data(), key.data(), message.sender.size());
-    std::memcpy(message.message_id.data(), key.data() + message.sender.size(),
-                message.message_id.size());
-    return message;
-  }
-
-  static SHA256Hash leaf_hash(const Key &key);
-
-  // Follows key's bits down from node to a leaf.
-  static const Leaf *closest_leaf(const Node *node, const Key &key);
-
-  // Allocates the entry for key, with its leaf ready to publish.
-  Entry *new_entry(const Key &key);
-
-  // Calls func(leaf) for each leaf in ascending order.
-  template<typename F> void walk(F &&func) const
-  {
-    // Right-hand children still to visit: at most one per bit of the key.
-    std::array<const Node *, kKeyBits> pending;
-    size_t num_pending = 0;
-
-    const Node *node = root_.load(std::memory_order_acquire);
-    while (node != nullptr) {
-      while (node->bit != kLeafBit) {
-        const auto *inner = static_cast<const Inner *>(node);
-        pending[num_pending++] =
-            inner->child[1].load(std::memory_order_acquire);
-        node = inner->child[0].load(std::memory_order_acquire);
-      }
-      func(*static_cast<const Leaf *>(node));
-      node = num_pending != 0 ? pending[--num_pending] : nullptr;
-    }
-  }
+  // Allocates the entry for message, with its leaf ready to publish.
+  Entry *new_entry(const OutboundMessage &message, const Key &key);
 
   BumpAllocator<Entry> allocator_;
   // Read by every insert and written by almost none, so kept off the lines
   // the allocator writes.
   alignas(kCacheLineSize) std::atomic<Node *> root_ = nullptr;
-  // Successful inserts since construction, counted per thread so that
-  // inserts do not share a counter's cache line.
-  mutable PerThreadCounter<size_t> inserted_;
-  // The value of inserted_ at the last clear().
-  size_t cleared_ = 0;
 };
 
 } // namespace hogd
