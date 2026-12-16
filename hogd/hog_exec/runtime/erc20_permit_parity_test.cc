@@ -684,7 +684,8 @@ protected:
     auto buf =
         Serializer<SerializationFormat::kCxs>::serialize(make_amount(amount));
     EXPECT_TRUE(buf.has_value());
-    return returned(Record(buf->begin(), buf->end()));
+    return returned(buf.has_value() ? Record(buf->begin(), buf->end())
+                                    : Record{});
   }
 
   // The record of a call returning `value`, outside any Result.
@@ -692,7 +693,8 @@ protected:
   {
     auto buf = Serializer<SerializationFormat::kCxs>::serialize(value);
     EXPECT_TRUE(buf.has_value());
-    return returned(Record(buf->begin(), buf->end()));
+    return returned(buf.has_value() ? Record(buf->begin(), buf->end())
+                                    : Record{});
   }
 
   std::vector<TxEmittedEvent> native_events_;
