@@ -41,6 +41,7 @@
 namespace hogd {
 
 class PerTransactionDatabaseProxy;
+class RootFrameResult;
 struct InvokeResult;
 
 // The consecutive auth token ids start..start+count-1 of one frame.
@@ -117,15 +118,6 @@ public:
     return (flags_ & std::to_underlying(InvokeFlag::ReadOnly)) != 0;
   }
 
-  // Number of HogDb subtransactions this frame has pushed for its own
-  // successful TryInvoke children. Validation mode never pushes per-frame
-  // subtransactions, so this stays 0 on every frame in validation; useful
-  // for asserting that invariant at the root commit site.
-  uint32_t get_try_invoke_frame_count() const
-  {
-    return try_invoke_frame_count_;
-  }
-
   // returned pointer is invalidated by any call to add_item_view
   // Does not create a new view if it does not exist
   auto *get_item_view(this auto &self, FrameItemKey const &key)
@@ -139,12 +131,9 @@ public:
   // returns pointer to the newly created view
   ItemView *add_item_view(FrameItemKey const &key, ItemView new_view);
 
-  // [root_commit] pushes with try_push_root_subtransaction, which may take
-  // the last savepoint.
   [[nodiscard]] x23::Async<SystemStatus<bool>> try_acquire_frame_locks(
       PerTransactionDatabaseProxy &db_proxy,
-      std::map<AddressAndKey, std::vector<QueueEntry>> const &observations,
-      bool root_commit);
+      std::map<AddressAndKey, std::vector<QueueEntry>> const &observations);
 
   void
   collect_storage_deltas(x23::Vec<FlaggedStorageDelta, 0xffffffff> &out) const;
@@ -166,13 +155,6 @@ public:
     return to_return_output_;
   }
 
-  // Moves the output out, leaving it unspecified; for a finished frame whose
-  // output is being handed off.
-  InvocationFrameOutput extract_frame_output()
-  {
-    return std::move(to_return_output_);
-  }
-
   void deploy_contract(ContractAddress const &addr,
                        DeployedContractHash const &hash)
   {
@@ -189,17 +171,6 @@ public:
       return it->second;
     }
     return std::nullopt;
-  }
-
-  std::unordered_set<SHA256Hash, SipHash24Hasher>
-  get_committed_contracts() const
-  {
-    std::unordered_set<SHA256Hash, SipHash24Hasher> committed_contracts;
-    committed_contracts.reserve(new_contract_deployments_.size());
-    for (auto const &[addr, deployment] : new_contract_deployments_) {
-      committed_contracts.insert(deployment.hash);
-    }
-    return committed_contracts;
   }
 
   // Auth token ids are local to a frame: a token's id is its index in
@@ -271,6 +242,8 @@ public:
   }
 
 private:
+  friend class RootFrameResult;
+
   ContractAddress address_;
   Calldata calldata_;
 
@@ -309,12 +282,81 @@ private:
 
 static_assert(std::is_nothrow_move_constructible_v<InvocationFrame>);
 
+// What a transaction's root frame leaves when it finishes: its output, the
+// events the transaction logged, and the writes still to be committed. The
+// rest of the frame is dropped with it.
+class RootFrameResult {
+public:
+  explicit RootFrameResult(InvocationFrame &&frame);
+
+  RootFrameResult(RootFrameResult const &) = delete;
+  RootFrameResult &operator=(RootFrameResult const &) = delete;
+  RootFrameResult(RootFrameResult &&) noexcept = default;
+  RootFrameResult &operator=(RootFrameResult &&) noexcept = delete;
+
+  // Whether the frame reverted itself, so that its writes and events are not
+  // to be committed.
+  bool should_revert() const { return should_revert_; }
+
+  InvocationFrameOutput const &get_frame_output() const { return output_; }
+
+  // Moves the output out, leaving it unspecified.
+  InvocationFrameOutput extract_frame_output() { return std::move(output_); }
+
+  x23::Vec<TxEmittedEvent> const &get_events() const { return events_; }
+
+  x23::Vec<TxEmittedEvent> extract_events()
+  {
+    auto out = std::move(events_);
+    events_.clear();
+    return out;
+  }
+
+  // Number of HogDb subtransactions the transaction's successful TryInvoke
+  // frames pushed. Validation mode never pushes per-frame subtransactions, so
+  // this is 0 there; useful for asserting that invariant at the root commit
+  // site.
+  uint32_t get_try_invoke_frame_count() const
+  {
+    return try_invoke_frame_count_;
+  }
+
+  // Pushes the writes as the transaction's root subtransaction, the one push
+  // that may take the last savepoint. Returns true on a successful lock
+  // acquisition, false on contention failure.
+  [[nodiscard]] x23::Async<SystemStatus<bool>>
+  try_acquire_frame_locks(PerTransactionDatabaseProxy &db_proxy,
+                          std::map<AddressAndKey, std::vector<QueueEntry>> const
+                              &observations) const;
+
+  std::unordered_set<SHA256Hash, SipHash24Hasher>
+  get_committed_contracts() const
+  {
+    std::unordered_set<SHA256Hash, SipHash24Hasher> committed_contracts;
+    committed_contracts.reserve(new_contract_deployments_.size());
+    for (auto const &[addr, deployment] : new_contract_deployments_) {
+      committed_contracts.insert(deployment.hash);
+    }
+    return committed_contracts;
+  }
+
+private:
+  // Taken from the frame ahead of its output, which it is read off.
+  bool should_revert_;
+  InvocationFrameOutput output_;
+  x23::Vec<TxEmittedEvent> events_;
+  uint32_t try_invoke_frame_count_;
+  std::unordered_map<FrameItemKey, ItemView, FrameItemKeyHash> modified_items_;
+  std::unordered_map<ContractAddress, DeployedContractHash, SipHash24Hasher>
+      new_contract_deployments_;
+};
+
 // Stack of invocation frames.
 class InvocationFrameStack {
 public:
   // `config_params` are the pinned tip's; one reference serves every frame.
   InvocationFrameStack(
-      std::function<void(InvocationFrame &&)> last_frame_action,
+      std::function<void(RootFrameResult &&)> last_frame_action,
       PerTransactionDatabaseProxy &db_proxy,
       NetworkConfigParams const &config_params)
     : last_frame_action_(std::move(last_frame_action)), db_proxy_(db_proxy),
@@ -500,7 +542,7 @@ public:
 
 private:
   std::vector<InvocationFrame> frame_stack_;
-  std::function<void(InvocationFrame &&)> last_frame_action_;
+  std::function<void(RootFrameResult &&)> last_frame_action_;
   PerTransactionDatabaseProxy &db_proxy_;
   NetworkConfigParams const &config_params_;
 };

@@ -8,6 +8,7 @@
 #include <optional>
 #include <ranges>
 #include <span>
+#include <unordered_map>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -19,6 +20,7 @@
 #include "hogd/base/log.h"
 #include "hogd/base/network_config_params.h"
 #include "hogd/base/types.h"
+#include "hogd/crypto/crypto.h"
 #include "hogd/hog_exec/common/status.h"
 #include "hogd/hog_exec/components/auth_subtoken.h"
 #include "hogd/hog_exec/components/execution_mode.h"
@@ -162,28 +164,22 @@ make_deployed_contract_delta(DeployedContractHash const &hash)
   return delta;
 }
 
-} // namespace
-
-x23::Async<SystemStatus<bool>>
-InvocationFrame::try_acquire_frame_locks(
+// Stages a delta for each write of a frame, to be pushed as one HogDb
+// subtransaction. Returns false if a write conflicts with what the transaction
+// observed, which fails the push as contention does.
+bool
+stage_deltas(
     PerTransactionDatabaseProxy &db_proxy,
-    std::map<AddressAndKey, std::vector<QueueEntry>> const &observations,
-    bool root_commit)
+    std::unordered_map<FrameItemKey, ItemView, FrameItemKeyHash> const
+        &modified_items,
+    std::unordered_map<ContractAddress, DeployedContractHash,
+                       SipHash24Hasher> const &new_contract_deployments,
+    std::map<AddressAndKey, std::vector<QueueEntry>> const &observations)
 {
-  // Pushes the accumulated delta batch as a HogDb subtransaction. Returns
-  // true on a successful lock acquisition, false on contention failure.
-  // On success, counts the pushed subtransaction against this frame; the root
-  // commit caller (SystemCallHandler::try_commit_transaction) ignores that
-  // count, since the root frame is discarded immediately after commit.
-  //
-  // HogDb enforces the TryInvoke depth limit (max_savepoint_depth): a push
-  // other than the root commit's that would take the last savepoint fails as
-  // a lost lock conflict does.
-
-  db_proxy.reserve(modified_items_.size() + new_contract_deployments_.size() +
+  db_proxy.reserve(modified_items.size() + new_contract_deployments.size() +
                    observations.size());
 
-  for (auto const &[key, item_view] : modified_items_) {
+  for (auto const &[key, item_view] : modified_items) {
     const AddressAndKey addrkey = key.to_address_and_key();
     bool has_observations = false;
     std::span<QueueEntry const> uncovered_obs;
@@ -196,7 +192,7 @@ InvocationFrame::try_acquire_frame_locks(
     auto [delta, flags] = item_view.get_delta(uncovered_obs);
     if (has_observations && delta &&
         delta->type() != StorageDeltaType::kDeltaTypeRetrocausalQueue) {
-      co_return SystemStatus<bool>{false};
+      return false;
     }
     if (delta) {
       db_proxy.add_delta(addrkey, std::move(*delta), flags);
@@ -205,7 +201,7 @@ InvocationFrame::try_acquire_frame_locks(
 
   for (auto const &[addrkey, entries] : observations) {
     if (!entries.empty() &&
-        !modified_items_.contains(FrameItemKey::from(addrkey))) {
+        !modified_items.contains(FrameItemKey::from(addrkey))) {
       StorageDelta delta(StorageDeltaType::kDeltaTypeRetrocausalQueue);
       delta.retrocausal_queue().observed_concurrent_entries = {entries.begin(),
                                                                entries.end()};
@@ -214,15 +210,35 @@ InvocationFrame::try_acquire_frame_locks(
     }
   }
 
-  for (auto const &[addr, deployment] : new_contract_deployments_) {
+  for (auto const &[addr, deployment] : new_contract_deployments) {
     AddressAndKey addrkey = {.address = addr,
                              .key = StorageKey(StorageKeyType::Metadata)};
     db_proxy.add_delta(addrkey, make_deployed_contract_delta(deployment),
                        std::to_underlying(StorageDeltaFlags::None));
   }
+  return true;
+}
 
-  auto res = root_commit ? co_await db_proxy.try_push_root_subtransaction()
-                         : co_await db_proxy.try_push_current_subtransaction();
+} // namespace
+
+x23::Async<SystemStatus<bool>>
+InvocationFrame::try_acquire_frame_locks(
+    PerTransactionDatabaseProxy &db_proxy,
+    std::map<AddressAndKey, std::vector<QueueEntry>> const &observations)
+{
+  // Pushes the accumulated delta batch as a HogDb subtransaction. Returns
+  // true on a successful lock acquisition, false on contention failure.
+  // On success, counts the pushed subtransaction against this frame.
+  //
+  // HogDb enforces the TryInvoke depth limit (max_savepoint_depth): a push
+  // other than the root commit's that would take the last savepoint fails as
+  // a lost lock conflict does.
+  if (!stage_deltas(db_proxy, modified_items_, new_contract_deployments_,
+                    observations)) {
+    co_return SystemStatus<bool>{false};
+  }
+
+  auto res = co_await db_proxy.try_push_current_subtransaction();
   if (!res.has_value()) {
     co_return res.error();
   }
@@ -230,6 +246,27 @@ InvocationFrame::try_acquire_frame_locks(
     try_invoke_frame_count_++;
   }
   co_return res.value();
+}
+
+RootFrameResult::RootFrameResult(InvocationFrame &&frame)
+  : should_revert_(frame.should_revert()),
+    output_(std::move(frame.to_return_output_)),
+    events_(std::move(frame.events_)),
+    try_invoke_frame_count_(frame.try_invoke_frame_count_),
+    modified_items_(std::move(frame.modified_items_)),
+    new_contract_deployments_(std::move(frame.new_contract_deployments_))
+{}
+
+x23::Async<SystemStatus<bool>>
+RootFrameResult::try_acquire_frame_locks(
+    PerTransactionDatabaseProxy &db_proxy,
+    std::map<AddressAndKey, std::vector<QueueEntry>> const &observations) const
+{
+  if (!stage_deltas(db_proxy, modified_items_, new_contract_deployments_,
+                    observations)) {
+    co_return SystemStatus<bool>{false};
+  }
+  co_return co_await db_proxy.try_push_root_subtransaction();
 }
 
 void
@@ -332,8 +369,9 @@ InvocationFrameStack::finish_frame(InvokeStatus<void> result,
 
       if (std::holds_alternative<ProposalModeData>(execution_mode_data)) {
         static const std::map<AddressAndKey, std::vector<QueueEntry>> no_obs;
-        auto acq_res = co_await frame_stack_.back().try_acquire_frame_locks(
-            db_proxy_, no_obs, /*root_commit=*/false);
+        auto acq_res =
+            co_await frame_stack_.back().try_acquire_frame_locks(db_proxy_,
+                                                                 no_obs);
         if (!acq_res.has_value()) {
           frame_stack_.pop_back();
           co_return acq_res.error();
@@ -450,7 +488,7 @@ InvocationFrameStack::finish_frame(InvokeStatus<void> result,
     assert(stack_size == 1);
     // last frame -- push frame contents to external caller
     // (SystemCallHandler), via the supplied lambda
-    last_frame_action_(std::move(frame_stack_.back()));
+    last_frame_action_(RootFrameResult(std::move(frame_stack_.back())));
   }
 
   frame_stack_.pop_back();
