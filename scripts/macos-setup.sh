@@ -37,11 +37,9 @@ echo "Checking Homebrew dependencies..."
 #
 # This does not run `brew update`, so CI installs with the image's Homebrew
 # and leaves the image's packages alone; updating Homebrew there upgrades the
-# shared libraries the build links. (lz4 1.11, which the image itself has
-# shipped since 2026-12-16, deprecates an API the pinned RocksDB calls; the
-# top-level CMakeLists.txt keeps that warning out of RocksDB's -Werror build.)
-# Everything installed here pours without upgrading an installed dependency;
-# ccache, whose bottle would, is installed further down.
+# shared libraries the build links. Everything installed here pours without
+# upgrading an installed dependency; ccache, whose bottle would, is installed
+# further down.
 BREW_PACKAGES=(
   "llvm@21"     # clang-21, libc++ (the clang Linux CI uses)
   "lld@21"      # LLVM linker (separate from llvm package on Homebrew)

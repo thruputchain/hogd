@@ -417,13 +417,9 @@ if(APPLE)
     DIRECTORY external/rocksdb APPEND PROPERTY COMPILE_OPTIONS
     -include "${CMAKE_CURRENT_SOURCE_DIR}/cmake/rocksdb_stdlib.h")
 endif()
-# lz4 1.11 marks LZ4_resetStreamHC deprecated, and the pinned RocksDB still
-# calls it for every lz4 >= 1.4 (util/compression.h), so -Werror fails the
-# build wherever lz4 is 1.11 or newer, as on the macOS runner image since
-# 2026-12-16. LZ4_DISABLE_DEPRECATE_WARNINGS is lz4's own switch: it drops
-# the [[deprecated]] attributes from lz4.h and lz4hc.h and nothing else, and
-# only RocksDB's sources see it. Remove this once RocksDB stops calling
-# LZ4_resetStreamHC (upstream main no longer does).
+# The pinned RocksDB calls LZ4_resetStreamHC, which lz4 1.11 deprecates (an
+# error under -Werror). This is lz4's own switch for dropping the attribute;
+# remove it once RocksDB stops calling LZ4_resetStreamHC.
 target_compile_definitions(rocksdb PRIVATE LZ4_DISABLE_DEPRECATE_WARNINGS)
 # RocksDB's CMakeLists globally installs ccache as RULE_LAUNCH_* when ccache is
 # present. The wrapper already configures ccache through CMAKE_*_COMPILER_LAUNCHER,
