@@ -126,36 +126,16 @@ TEST(OutboxItTest, NarrowAlwaysCommutes)
   EXPECT_TRUE(later_change.is_outbox());
 }
 
-TEST(OutboxItTest, NarrowKeepsTheHighWaterMark)
+TEST(OutboxItTest, NarrowRejectsADroppingCount)
 {
-  // A count that drops (inserts discarded with a failed try_invoke) keeps the
-  // transaction's peak, which the lock goes on reserving.
-  auto later = inserts(2);
-  ASSERT_TRUE(later.narrow(inserts(5)).has_value());
-  EXPECT_EQ(later.message_count(), 2U);
-  EXPECT_EQ(later.max_message_count(), 5U);
-
-  auto latest = inserts(3);
-  ASSERT_TRUE(latest.narrow(later).has_value());
-  EXPECT_EQ(latest.max_message_count(), 5U);
-}
-
-TEST(OutboxLockTest, CommitReleasesTheExcessOverTheHighWaterMark)
-{
-  OutboxLock lock;
-  auto ctx = make_context();
-
-  auto peak = inserts(5);
-  ASSERT_TRUE(lock.try_atomic_change_lock(nullptr, &peak, ctx).has_value());
+  // The outbox is append-only: a forward push carries the running total,
+  // which never drops. Only a rollback restores an earlier count.
+  auto same = inserts(4);
+  EXPECT_TRUE(same.narrow(inserts(4)).has_value());
   auto dropped = inserts(2);
-  ASSERT_TRUE(dropped.narrow(peak).has_value());
-  ASSERT_TRUE(lock.try_atomic_change_lock(&peak, &dropped, ctx).has_value());
-  // The peak stays held until the transaction commits.
-  EXPECT_EQ(lock.held_message_count(), 5U);
-
-  EXPECT_EQ(lock.commit_change(true, 0, dropped, ctx), 0);
-  EXPECT_EQ(lock.committed_message_count(), 2U);
-  EXPECT_EQ(lock.held_message_count(), 2U);
+  auto refused = dropped.narrow(inserts(4));
+  ASSERT_FALSE(refused.has_value());
+  EXPECT_EQ(refused.error().code(), HogDbCode::kInvalidExecutorBehavior);
 }
 
 TEST(OutboxLockTest, HoldsAndReleasesWithoutStorageCost)
@@ -429,25 +409,14 @@ TEST_F(OutboxBlockTest, ValidatorAcceptsBlockAtTheLimit)
   EXPECT_TRUE(block->get().close(hash_at_start).has_value());
 }
 
-// A transaction's count can drop when a try_invoke that inserted fails. It
-// holds its peak until it commits, and then only its final count.
-TEST_F(OutboxBlockTest, PeakIsHeldUntilCommit)
+TEST_F(OutboxBlockTest, ForwardPushThatLowersTheCountIsInvalid)
 {
-  auto block = open_block(kProposal, /*max_outbox_block_messages=*/5);
-  auto tx1 = open_tx(*block);
-  auto tx2 = open_tx(*block);
-
-  ASSERT_TRUE(tx1->request_outbox(outbox_key(), 4, kNoFlags).has_value());
-  ASSERT_TRUE(tx1->request_outbox(outbox_key(), 2, kNoFlags).has_value());
-
-  auto refused = tx2->request_outbox(outbox_key(), 2, kNoFlags);
+  auto block = open_block(kProposal);
+  auto tx = open_tx(*block);
+  ASSERT_TRUE(tx->request_outbox(outbox_key(), 4, kNoFlags).has_value());
+  auto refused = tx->request_outbox(outbox_key(), 2, kNoFlags);
   ASSERT_FALSE(refused.has_value());
-  EXPECT_EQ(tx2->conflict_reason_for(refused.error().code()),
-            DbConflictCode::CapacityExceeded);
-
-  ASSERT_TRUE(tx1->sync_balance_locks().has_value());
-  ASSERT_TRUE(tx1->commit().has_value());
-  EXPECT_TRUE(tx2->request_outbox(outbox_key(), 2, kNoFlags).has_value());
+  EXPECT_EQ(refused.error().code(), HogDbCode::kInvalidExecutorBehavior);
 }
 
 TEST_F(OutboxBlockTest, ZeroCountIsInvalid)

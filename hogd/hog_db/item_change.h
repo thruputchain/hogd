@@ -17,7 +17,6 @@
 
 #pragma once
 
-#include <algorithm>
 #include <array>
 #include <cassert>
 #include <concepts>
@@ -35,7 +34,6 @@
 #include "auth_claim.hh"
 #include "contract.hh"
 #include "hogd/base/compiler.h"
-#include "hogd/base/log.h"
 #include "hogd/base/span.h"
 #include "hogd/base/string.h"
 #include "hogd/base/types.h"
@@ -569,26 +567,23 @@ static_assert(hogd::is_item<hogd::RetrocausalQueueIt>);
 // queue, counting every insert it has not discarded.
 class OutboxIt {
 public:
-  explicit OutboxIt(uint64_t message_count)
-    : message_count_(message_count), max_message_count_(message_count)
-  {}
+  explicit OutboxIt(uint64_t message_count) : message_count_(message_count) {}
 
-  // Inserts commute. Tracks the high-water mark of the count across the
-  // transaction's subtransactions, which OutboxLock reserves so that a
-  // rollback (a failed try_invoke) can always restore an earlier count.
-  HogDbStatus<bool> narrow(const OutboxIt &earlier)
+  // Inserts commute. The outbox is append-only, so a later push's count, the
+  // transaction's running total, never drops: only a rollback (a failed
+  // try_invoke) restores an earlier count, and it does not narrow.
+  HogDbStatus<bool> narrow(const OutboxIt &earlier) const
   {
-    max_message_count_ =
-        std::max(max_message_count_, earlier.max_message_count_);
+    if (message_count_ < earlier.message_count_) {
+      return HogDbError(HogDbCode::kInvalidExecutorBehavior);
+    }
     return true;
   }
 
   uint64_t message_count() const { return message_count_; }
-  uint64_t max_message_count() const { return max_message_count_; }
 
 private:
   uint64_t message_count_;
-  uint64_t max_message_count_;
 };
 
 } // namespace hogd

@@ -299,6 +299,14 @@ TEST_F(RpcFromExecDiagnosticsTest, OutboundInsertsCountTowardTheBlockLimit)
   EXPECT_EQ(push(TransactionID{2}, 1).error(), RPCError::kRPCNone);
 }
 
+// Nothing is ever stored at an outbound queue key, so a read finds nothing.
+TEST_F(RpcFromExecDiagnosticsTest, OutboundQueueSnapshotReadIsNotFound)
+{
+  auto reply = rpc_->get_snapshot_item(BlockID{1},
+                                       make_outbound_delta(addr_, 1).addrkey);
+  EXPECT_EQ(reply.error(), RPCError::kRPCNotFound);
+}
+
 TEST_F(RpcFromExecDiagnosticsTest, ProposalModeReportsAllBalanceConflicts)
 {
   // Neither address below has a seeded balance (unlike addr_ from SetUp), so

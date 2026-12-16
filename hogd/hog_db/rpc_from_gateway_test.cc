@@ -196,6 +196,22 @@ TEST(HogDbGatewayRpcTest, MetadataReadPreservesDeploymentAndMissingRow)
   EXPECT_EQ(result.payload().items[1].error(), RPCError::kRPCNotFound);
 }
 
+// Nothing is ever stored at an outbound queue key, so a read finds nothing.
+TEST(HogDbGatewayRpcTest, OutboundQueueReadIsNotFound)
+{
+  RPCContext ctx(make_dao(), nullptr);
+  HogDbGatewayRpc gateway(ctx);
+  AddressAndKey query;
+  query.address[0] = 1;
+  query.key.key_type(StorageKeyType::OutboundQueue);
+  AddressAndKeyBatch batch;
+  batch.push_back(query);
+  auto result = decode(gateway.dbgateway_get_items(batch)());
+  ASSERT_EQ(result.error(), RPCError::kRPCNone);
+  ASSERT_EQ(result.payload().items.size(), 1U);
+  EXPECT_EQ(result.payload().items[0].error(), RPCError::kRPCNotFound);
+}
+
 TEST(HogDbGatewayRpcTest, ConfigPreservesStatedValuesAndResolvesDefaults)
 {
   HogDbDAO dao = make_dao();

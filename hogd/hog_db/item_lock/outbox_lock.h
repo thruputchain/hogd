@@ -19,15 +19,13 @@ public:
 
   OutboxLock() = default;
 
-  // Moves this transaction's hold from [before]'s high-water mark to
-  // [after]'s, refusing growth past the limit with CapacityExceeded. Always
-  // returns 0.
+  // Moves this transaction's hold from [before] to [after], refusing growth
+  // past the limit with CapacityExceeded. Always returns 0.
   HogDbStatus<int128_t> try_atomic_change_lock(const OutboxIt *before,
                                                const OutboxIt *after,
                                                const LockContext &ctx);
 
-  // Adds [change]'s messages to the committed count and releases the rest of
-  // its high-water mark. Always returns 0.
+  // Adds [change]'s messages to the committed count. Always returns 0.
   int128_t commit_change(bool did_finalize, int128_t snapshot_cost,
                          OutboxIt &change, const LockContext &ctx);
 
