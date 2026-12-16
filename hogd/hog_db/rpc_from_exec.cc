@@ -133,12 +133,12 @@ HogDbExecutorRpc::request_one(InvokeTX &tx, AddressAndKey const &addrkey,
   case StorageDeltaType::kDeltaTypeDelete:
     return finish(tx.request_deletion(make_item_key(addrkey), flags));
   case StorageDeltaType::kDeltaTypeDeployContract:
-    CHECK(addrkey.key.key_type() == StorageKeyType::Metadata);
+    assert(addrkey.key.key_type() == StorageKeyType::Metadata);
     return finish(tx.request_deploy_contract(addrkey.address,
                                              delta.deployed_contract_hash(),
                                              flags));
   case StorageDeltaType::kDeltaTypeAuthDataChange:
-    CHECK(addrkey.key.key_type() == StorageKeyType::AuthData);
+    assert(addrkey.key.key_type() == StorageKeyType::AuthData);
     return finish(
         tx.request_auth_data(addrkey.address, delta.auth_data_change(), flags));
   case StorageDeltaType::kDeltaTypeConsumeUniquifier:
@@ -421,10 +421,11 @@ HogDbExecutorRpc::get_snapshot_item(BlockID block, AddressAndKey const &addrkey)
     ret.item() = std::move(out);
   }
   else if (key.is_outbox()) {
-    // Nothing is ever stored at an outbox key.
+    // Nothing is ever stored at an outbox key, and an executor never reads
+    // one.
     if (ctx_.is_snapshot_read_stale(block)) [[unlikely]]
       return Reply(RPCError::kRPCBadBlockID);
-    return Reply(RPCError::kRPCNotFound);
+    return Reply(to_rpc_error(HogDbError(HogDbCode::kInvalidExecutorBehavior)));
   }
   else {
     HogDbStatus<DBItem> item = ctx_.get_db().read_contract_data_item(key);

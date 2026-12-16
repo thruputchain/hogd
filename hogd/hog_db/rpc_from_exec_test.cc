@@ -299,12 +299,13 @@ TEST_F(RpcFromExecDiagnosticsTest, OutboundInsertsCountTowardTheBlockLimit)
   EXPECT_EQ(push(TransactionID{2}, 1).error(), RPCError::kRPCNone);
 }
 
-// Nothing is ever stored at an outbound queue key, so a read finds nothing.
-TEST_F(RpcFromExecDiagnosticsTest, OutboundQueueSnapshotReadIsNotFound)
+// An executor never reads an outbound queue key: reading one is invalid
+// executor behavior.
+TEST_F(RpcFromExecDiagnosticsTest, OutboundQueueSnapshotReadIsInvalid)
 {
   auto reply = rpc_->get_snapshot_item(BlockID{1},
                                        make_outbound_delta(addr_, 1).addrkey);
-  EXPECT_EQ(reply.error(), RPCError::kRPCNotFound);
+  EXPECT_EQ(reply.error(), RPCError::kRPCUnrecoverable);
 }
 
 TEST_F(RpcFromExecDiagnosticsTest, ProposalModeReportsAllBalanceConflicts)
