@@ -146,7 +146,7 @@ TEST(ExecutionModeTest, QueueEntryObservations)
   proposal.log_queue_entry_observation(addrkey_1, 1, QueueEntry{2});
   proposal.log_queue_entry_observation(addrkey_1, 0, QueueEntry{1});
 
-  EXPECT_EQ(proposal.proposal_data().observed_queue_entry_sequence.size(), 4);
+  ASSERT_EQ(proposal.proposal_data().observed_queue_entry_sequence.size(), 4);
 
   // check ordering of observations
   EXPECT_EQ(proposal.proposal_data().observed_queue_entry_sequence[0],
