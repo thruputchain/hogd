@@ -431,7 +431,7 @@ compare_to_machine(const CrosscheckCase &test_case)
   RecordingHost host;
   const StepResult actual_result = run_machine(machine, host);
 
-  EXPECT_EQ(actual_result, expected_result.value()) << test_case.name;
+  EXPECT_EQ(actual_result, expected_result) << test_case.name;
 
   // Compare the full observable state through the shared differential-testing
   // representation (arch_trace.h) -- the same ArchState an external oracle
@@ -502,7 +502,7 @@ compare_to_threaded_machine(const CrosscheckCase &test_case)
   RecordingHost host;
   const StepResult actual_result = machine.run(host);
 
-  EXPECT_EQ(actual_result, expected_result.value()) << test_case.name;
+  EXPECT_EQ(actual_result, expected_result) << test_case.name;
 
   // The consensus contract on a trap is {trap class, gas, halt state}; pc,
   // registers, and memory are frame-local state a trap discards, and the
@@ -538,6 +538,19 @@ TEST(Rv32SpecModelCrosscheckTest, randomizedProgramsMatchSpecOnThreadedMachine)
     SCOPED_TRACE(test_case.name);
     compare_to_threaded_machine(test_case);
   }
+}
+
+TEST(Rv32SpecModelCrosscheckTest, specModelReportsARunThatDoesNotStop)
+{
+  // jal x0, 0 jumps to itself; the gas outlasts the step budget.
+  const std::array<spec::SpecInstruction, 1> loop = {
+      spec(j_type(0, 0), Op::kJal, 0, 0, 0, 0)};
+  spec::SpecState state;
+  state.gas_remaining = 1'000'000;
+  EXPECT_FALSE(spec::run_spec(state, loop).has_value());
+  EXPECT_EQ(state.trap, Trap::kNone);
+  EXPECT_FALSE(state.halted);
+  EXPECT_EQ(state.pc, 0U);
 }
 
 TEST(Rv32SpecModelCrosscheckTest, semanticTrapsMatchSpec)
