@@ -7,7 +7,6 @@
 #include <optional>
 #include <ranges>
 #include <span>
-#include <unordered_map>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -19,7 +18,6 @@
 #include "hogd/base/log.h"
 #include "hogd/base/network_config_params.h"
 #include "hogd/base/types.h"
-#include "hogd/crypto/crypto.h"
 #include "hogd/hog_exec/common/status.h"
 #include "hogd/hog_exec/components/auth_subtoken.h"
 #include "hogd/hog_exec/components/execution_mode.h"
@@ -155,11 +153,8 @@ make_deployed_contract_delta(DeployedContractHash const &hash)
 // observed, which fails the push as contention does.
 bool
 stage_deltas(
-    PerTransactionDatabaseProxy &db_proxy,
-    std::unordered_map<FrameItemKey, ItemView, FrameItemKeyHash> const
-        &modified_items,
-    std::unordered_map<ContractAddress, DeployedContractHash,
-                       SipHash24Hasher> const &new_contract_deployments,
+    PerTransactionDatabaseProxy &db_proxy, ModifiedItems const &modified_items,
+    ContractDeployments const &new_contract_deployments,
     std::map<AddressAndKey, std::vector<QueueEntry>> const &observations)
 {
   db_proxy.reserve(modified_items.size() + new_contract_deployments.size() +
@@ -212,10 +207,6 @@ InvocationFrame::try_acquire_frame_locks(
     PerTransactionDatabaseProxy &db_proxy,
     std::map<AddressAndKey, std::vector<QueueEntry>> const &observations)
 {
-  // Pushes the accumulated delta batch as a HogDb subtransaction. Returns
-  // true on a successful lock acquisition, false on contention failure.
-  // On success, counts the pushed subtransaction against this frame.
-  //
   // HogDb enforces the TryInvoke depth limit (max_savepoint_depth): a push
   // other than the root commit's that would take the last savepoint fails as
   // a lost lock conflict does.
@@ -236,6 +227,7 @@ InvocationFrame::try_acquire_frame_locks(
 
 RootFrameResult::RootFrameResult(InvocationFrame &&frame,
                                  x23::Vec<TxEmittedEvent> &&events)
+  // The verdict is read off the output, so take it before the output moves.
   : should_revert_(frame.should_revert()),
     output_(std::move(frame.to_return_output_)), events_(std::move(events)),
     try_invoke_frame_count_(frame.try_invoke_frame_count_),

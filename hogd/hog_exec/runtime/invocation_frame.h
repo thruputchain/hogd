@@ -45,6 +45,13 @@ class PerTransactionDatabaseProxy;
 class RootFrameResult;
 struct InvokeResult;
 
+// A frame's writes, with those of the children that committed into it: the
+// items it modified and the contracts it deployed.
+using ModifiedItems =
+    std::unordered_map<FrameItemKey, ItemView, FrameItemKeyHash>;
+using ContractDeployments =
+    std::unordered_map<ContractAddress, DeployedContractHash, SipHash24Hasher>;
+
 // The consecutive auth token ids start..start+count-1 of one frame.
 struct AuthTokenIdRange {
   uint32_t start = 0;
@@ -122,6 +129,9 @@ public:
   // returns pointer to the newly created view
   ItemView *add_item_view(FrameItemKey const &key, ItemView new_view);
 
+  // Pushes the writes as a HogDb subtransaction, which on success counts
+  // against this frame. Returns true on a successful lock acquisition, false
+  // on contention failure.
   [[nodiscard]] x23::Async<SystemStatus<bool>> try_acquire_frame_locks(
       PerTransactionDatabaseProxy &db_proxy,
       std::map<AddressAndKey, std::vector<QueueEntry>> const &observations);
@@ -253,11 +263,10 @@ private:
   // elements modified during the current call frame (and child frames)
   // Keyed by the flat, pre-hashed form: a first touch probes every open frame
   // with one key, and the hash is computed once for all of them.
-  std::unordered_map<FrameItemKey, ItemView, FrameItemKeyHash> modified_items_;
+  ModifiedItems modified_items_;
 
   // newly deployed contracts during the current call frame (and child frames)
-  std::unordered_map<ContractAddress, DeployedContractHash, SipHash24Hasher>
-      new_contract_deployments_;
+  ContractDeployments new_contract_deployments_;
 
   // This frame's auth tokens, indexed by id. A token that has left the frame
   // (consumed, or forwarded to a child that committed) leaves an empty entry,
@@ -303,9 +312,7 @@ public:
   }
 
   // Number of HogDb subtransactions the transaction's successful TryInvoke
-  // frames pushed. Validation mode never pushes per-frame subtransactions, so
-  // this is 0 there; useful for asserting that invariant at the root commit
-  // site.
+  // frames pushed; 0 in validation mode, which pushes none.
   uint32_t get_try_invoke_frame_count() const
   {
     return try_invoke_frame_count_;
@@ -331,14 +338,12 @@ public:
   }
 
 private:
-  // Taken from the frame ahead of its output, which it is read off.
   bool should_revert_;
   InvocationFrameOutput output_;
   x23::Vec<TxEmittedEvent> events_;
   uint32_t try_invoke_frame_count_;
-  std::unordered_map<FrameItemKey, ItemView, FrameItemKeyHash> modified_items_;
-  std::unordered_map<ContractAddress, DeployedContractHash, SipHash24Hasher>
-      new_contract_deployments_;
+  ModifiedItems modified_items_;
+  ContractDeployments new_contract_deployments_;
 };
 
 // Stack of invocation frames.
