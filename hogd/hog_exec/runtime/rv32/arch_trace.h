@@ -190,10 +190,12 @@ public:
   // terminal final_result), exactly as trace_execution never stores kEcall.
   void on_retire(const ArchState &state, StepResult result)
   {
-    // The traced run() overload calls on_initial() before the first step;
-    // value() fails loudly if it did not.
+    // The traced run() overload calls on_initial() before the first step.
+    if (!pending_before_.has_value()) {
+      std::terminate();
+    }
     trace_.steps.push_back(TraceStep{.result = result,
-                                     .state_before = pending_before_.value(),
+                                     .state_before = *pending_before_,
                                      .state = state});
     if (result != StepResult::kContinue) {
       trace_.final_result = result;
