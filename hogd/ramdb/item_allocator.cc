@@ -118,8 +118,13 @@ ItemAllocator::compact(float utilization_thresh)
 
     for (auto &ll : claimed) {
       in_flight.push_back(std::make_shared<UniqueLoglet>(std::move(ll)));
-      completions.emplace_back(pool_.submit(
-          [this, l = in_flight.back()] { return compact_one(std::move(*l)); }));
+      completions.emplace_back(pool_.submit([this, l = in_flight.back()] {
+        CompactionStats s = compact_one(std::move(*l));
+        // Free the source now; later loglets compact into its memory
+        // (#4891). in_flight shares ownership, so dropping `l` would not.
+        (*l).reset();
+        return s;
+      }));
     }
 
     // wait for the compactions to finish.
@@ -198,10 +203,10 @@ ItemAllocator::compact_one(UniqueLoglet &&src)
     stats.items++;
     ItemHeader *src_item = std::addressof(h);
 
-    // loglet compaction is finished if every live item has been moved.
-    if (src->live_size() == bytes_moved)
-      break;
-
+    // Every item must be visited, even once all live bytes have moved: an
+    // item whose remove is still inside Loglet::free() is only known to be
+    // done with the loglet once its tombstone or its bucket lock is seen.
+    //
     // optimization: skip dead items that can be detected without locking. The
     // atomic_ref must not outlive this check — Loglet::clone(src_item) below
     // performs a plain copy of src_item->storage, and [atomics.ref.generic]/3
@@ -222,7 +227,7 @@ ItemAllocator::compact_one(UniqueLoglet &&src)
           // then the new live header, and cloning src_item over it would
           // clobber the live value with stale bytes. src_item is already
           // dead, so skip it; its memory is reclaimed when this source
-          // loglet is freed at the end of the pass.
+          // loglet is freed once compact_one returns.
           if (*hptr != src_item)
             return;
 

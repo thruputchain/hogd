@@ -93,10 +93,12 @@ make_execution_mode_data(ExecutionModeCtor execution_mode_ctor)
   }
   if (std::holds_alternative<ViewingModeCtor>(execution_mode_ctor)) {
     return ExecutionModeData{std::in_place_type<ViewingModeData>,
-                             std::get<ViewingModeCtor>(execution_mode_ctor)};
+                             std::get<ViewingModeCtor>(
+                                 std::move(execution_mode_ctor))};
   }
   return ExecutionModeData{std::in_place_type<ValidationModeData>,
-                           std::get<ValidationModeCtor>(execution_mode_ctor)};
+                           std::get<ValidationModeCtor>(
+                               std::move(execution_mode_ctor))};
 }
 
 // Run a logging statement that may itself throw (allocation or sink failure)
@@ -191,7 +193,7 @@ SystemCallHandler::SystemCallHandler(
   : runtime_context_(runtime_context), db_proxy_(std::move(db_proxy)),
     event_server_proxy_(std::move(event_server_proxy)),
     invocation_frame_stack_(
-        [this](InvocationFrame &&last_frame) {
+        [this](RootFrameResult &&last_frame) {
           commit_last_call_frame_success(std::move(last_frame));
         },
         db_proxy_, snapshot_cache.get_network_config_params()),
@@ -220,7 +222,7 @@ SystemCallHandler::SystemCallHandler(
   : runtime_context_(runtime_context), db_proxy_(std::move(db_proxy)),
     event_server_proxy_(std::move(event_server_proxy)),
     invocation_frame_stack_(
-        [this](InvocationFrame &&last_frame) {
+        [this](RootFrameResult &&last_frame) {
           commit_last_call_frame_success(std::move(last_frame));
         },
         db_proxy_, snapshot_cache.get_network_config_params()),
@@ -626,7 +628,7 @@ SystemCallHandler::try_commit_transaction()
   assert(root_invoke_succeeded());
   assert(root_invoke_result_.result_.has_value());
   // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
-  InvocationFrame &last_frame = last_frame_.value();
+  RootFrameResult &last_frame = last_frame_.value();
 
   // If the last frame was set to manually revert, then we commit the
   // transaction as a no-op: body effects are discarded, but RCQ observations
@@ -661,8 +663,7 @@ SystemCallHandler::try_commit_transaction()
   // nonce makes try_acquire_frame_locks fail, rejecting the tx as a replay.
   add_replay_nonce_delta();
 
-  auto r = co_await last_frame.try_acquire_frame_locks(db_proxy_, observations,
-                                                       /*root_commit=*/true);
+  auto r = co_await last_frame.try_acquire_frame_locks(db_proxy_, observations);
   if (!r.has_value()) {
     co_return co_await abort_after_commit_failure(to_exec_result(
                                                       r.error().code()),
@@ -1279,7 +1280,9 @@ SystemCallHandler::report_db_conflict_diagnostic() const
   if (conflict.level() == DbDiagnosticLevel::kDbDiagnosticNone) {
     return;
   }
-  trace("two-phase commit conflict diagnostics: {}", x23::show(conflict));
+  if constexpr (should_log(LogLevel::kTrace)) {
+    trace("two-phase commit conflict diagnostics: {}", x23::show(conflict));
+  }
 
   // Exactly one diagnostic goes on the wire (memory-bounded end to end); under
   // kDbDiagnosticAll (debug builds) take the first. hog_db only ever sets a
@@ -1321,7 +1324,7 @@ SystemCallHandler::report_tx_failure(TxFailureCause cause) const
 }
 
 void
-SystemCallHandler::commit_last_call_frame_success(InvocationFrame &&frame)
+SystemCallHandler::commit_last_call_frame_success(RootFrameResult &&frame)
 {
   last_frame_.emplace(std::move(frame));
 }

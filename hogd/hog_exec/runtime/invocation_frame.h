@@ -4,7 +4,6 @@
 #include <cassert>
 #include <cstddef>
 #include <functional>
-#include <iterator>
 #include <limits>
 #include <map>
 #include <optional>
@@ -42,6 +41,7 @@
 namespace hogd {
 
 class PerTransactionDatabaseProxy;
+class RootFrameResult;
 struct InvokeResult;
 
 // The consecutive auth token ids start..start+count-1 of one frame.
@@ -54,7 +54,7 @@ struct AuthTokenIdRange {
 class InvocationFrame {
 public:
   InvocationFrame(ContractAddress const &address, Calldata &&calldata,
-                  InvokeFlagSet flags, size_t events_start,
+                  InvokeFlagSet flags, size_t event_count,
                   std::vector<RegisteredAuthToken> &&forwarded_auth_tokens,
                   NetworkConfigParams const &params);
 
@@ -94,16 +94,10 @@ public:
   void set_frame_return(InvocationFrameOutput &&return_output,
                         std::vector<uint32_t> &&returned_auth_token_ids = {});
 
-  // Where this frame's events start in the frame stack's events: the number
-  // the transaction had logged when the frame started.
-  size_t events_start() const { return events_start_; }
-
-  // The transaction's events, which the frame stack gives the root frame as
-  // it finishes. A frame on the stack holds none.
-  void set_events(x23::Vec<TxEmittedEvent> &&events)
-  {
-    events_ = std::move(events);
-  }
+  // add a log message to the output of the transaction, associated with the
+  // current call frame.
+  void log_event(TxEmittedEvent event);
+  size_t event_count() const { return event_count_; }
 
   x23::Vec<TxEmittedEvent> const &get_events() const { return events_; }
 
@@ -124,15 +118,6 @@ public:
     return (flags_ & std::to_underlying(InvokeFlag::ReadOnly)) != 0;
   }
 
-  // Number of HogDb subtransactions this frame has pushed for its own
-  // successful TryInvoke children. Validation mode never pushes per-frame
-  // subtransactions, so this stays 0 on every frame in validation; useful
-  // for asserting that invariant at the root commit site.
-  uint32_t get_try_invoke_frame_count() const
-  {
-    return try_invoke_frame_count_;
-  }
-
   // returned pointer is invalidated by any call to add_item_view
   // Does not create a new view if it does not exist
   auto *get_item_view(this auto &self, FrameItemKey const &key)
@@ -146,12 +131,9 @@ public:
   // returns pointer to the newly created view
   ItemView *add_item_view(FrameItemKey const &key, ItemView new_view);
 
-  // [root_commit] pushes with try_push_root_subtransaction, which may take
-  // the last savepoint.
   [[nodiscard]] x23::Async<SystemStatus<bool>> try_acquire_frame_locks(
       PerTransactionDatabaseProxy &db_proxy,
-      std::map<AddressAndKey, std::vector<QueueEntry>> const &observations,
-      bool root_commit);
+      std::map<AddressAndKey, std::vector<QueueEntry>> const &observations);
 
   void
   collect_storage_deltas(x23::Vec<FlaggedStorageDelta, 0xffffffff> &out) const;
@@ -173,13 +155,6 @@ public:
     return to_return_output_;
   }
 
-  // Moves the output out, leaving it unspecified; for a finished frame whose
-  // output is being handed off.
-  InvocationFrameOutput extract_frame_output()
-  {
-    return std::move(to_return_output_);
-  }
-
   void deploy_contract(ContractAddress const &addr,
                        DeployedContractHash const &hash)
   {
@@ -196,17 +171,6 @@ public:
       return it->second;
     }
     return std::nullopt;
-  }
-
-  std::unordered_set<SHA256Hash, SipHash24Hasher>
-  get_committed_contracts() const
-  {
-    std::unordered_set<SHA256Hash, SipHash24Hasher> committed_contracts;
-    committed_contracts.reserve(new_contract_deployments_.size());
-    for (auto const &[addr, deployment] : new_contract_deployments_) {
-      committed_contracts.insert(deployment.hash);
-    }
-    return committed_contracts;
   }
 
   // Auth token ids are local to a frame: a token's id is its index in
@@ -278,6 +242,8 @@ public:
   }
 
 private:
+  friend class RootFrameResult;
+
   ContractAddress address_;
   Calldata calldata_;
 
@@ -289,9 +255,9 @@ private:
   // flags on the invocation
   const InvokeFlagSet flags_;
 
-  // See set_events().
+  // Accumulates the events created in the current call frame (and child frames)
   x23::Vec<TxEmittedEvent> events_;
-  size_t events_start_;
+  size_t event_count_ = 0;
 
   uint32_t try_invoke_frame_count_ = 0;
 
@@ -316,12 +282,81 @@ private:
 
 static_assert(std::is_nothrow_move_constructible_v<InvocationFrame>);
 
+// What a transaction's root frame leaves when it finishes: its output, the
+// events the transaction logged, and the writes still to be committed. The
+// rest of the frame is dropped with it.
+class RootFrameResult {
+public:
+  explicit RootFrameResult(InvocationFrame &&frame);
+
+  RootFrameResult(RootFrameResult const &) = delete;
+  RootFrameResult &operator=(RootFrameResult const &) = delete;
+  RootFrameResult(RootFrameResult &&) noexcept = default;
+  RootFrameResult &operator=(RootFrameResult &&) noexcept = delete;
+
+  // Whether the frame reverted itself, so that its writes and events are not
+  // to be committed.
+  bool should_revert() const { return should_revert_; }
+
+  InvocationFrameOutput const &get_frame_output() const { return output_; }
+
+  // Moves the output out, leaving it unspecified.
+  InvocationFrameOutput extract_frame_output() { return std::move(output_); }
+
+  x23::Vec<TxEmittedEvent> const &get_events() const { return events_; }
+
+  x23::Vec<TxEmittedEvent> extract_events()
+  {
+    auto out = std::move(events_);
+    events_.clear();
+    return out;
+  }
+
+  // Number of HogDb subtransactions the transaction's successful TryInvoke
+  // frames pushed. Validation mode never pushes per-frame subtransactions, so
+  // this is 0 there; useful for asserting that invariant at the root commit
+  // site.
+  uint32_t get_try_invoke_frame_count() const
+  {
+    return try_invoke_frame_count_;
+  }
+
+  // Pushes the writes as the transaction's root subtransaction, the one push
+  // that may take the last savepoint. Returns true on a successful lock
+  // acquisition, false on contention failure.
+  [[nodiscard]] x23::Async<SystemStatus<bool>>
+  try_acquire_frame_locks(PerTransactionDatabaseProxy &db_proxy,
+                          std::map<AddressAndKey, std::vector<QueueEntry>> const
+                              &observations) const;
+
+  std::unordered_set<SHA256Hash, SipHash24Hasher>
+  get_committed_contracts() const
+  {
+    std::unordered_set<SHA256Hash, SipHash24Hasher> committed_contracts;
+    committed_contracts.reserve(new_contract_deployments_.size());
+    for (auto const &[addr, deployment] : new_contract_deployments_) {
+      committed_contracts.insert(deployment.hash);
+    }
+    return committed_contracts;
+  }
+
+private:
+  // Taken from the frame ahead of its output, which it is read off.
+  bool should_revert_;
+  InvocationFrameOutput output_;
+  x23::Vec<TxEmittedEvent> events_;
+  uint32_t try_invoke_frame_count_;
+  std::unordered_map<FrameItemKey, ItemView, FrameItemKeyHash> modified_items_;
+  std::unordered_map<ContractAddress, DeployedContractHash, SipHash24Hasher>
+      new_contract_deployments_;
+};
+
 // Stack of invocation frames.
 class InvocationFrameStack {
 public:
   // `config_params` are the pinned tip's; one reference serves every frame.
   InvocationFrameStack(
-      std::function<void(InvocationFrame &&)> last_frame_action,
+      std::function<void(RootFrameResult &&)> last_frame_action,
       PerTransactionDatabaseProxy &db_proxy,
       NetworkConfigParams const &config_params)
     : last_frame_action_(std::move(last_frame_action)), db_proxy_(db_proxy),
@@ -347,7 +382,7 @@ public:
   size_t event_count() const
   {
     assert(!frame_stack_.empty());
-    return events_.size();
+    return frame_stack_.back().event_count();
   }
 
   // The tokens MUST be owned by the parent frame; the caller checks. Consumes
@@ -391,19 +426,13 @@ public:
   x23::Vec<TxEmittedEvent> copy_active_frame_events() const
   {
     assert(!frame_stack_.empty());
-    return x23::Vec<TxEmittedEvent>(events_.begin() +
-                                        frame_stack_.back().events_start(),
-                                    events_.end());
+    return frame_stack_.back().get_events();
   }
 
   x23::Vec<TxEmittedEvent> extract_active_frame_events()
   {
     assert(!frame_stack_.empty());
-    auto start = events_.begin() + frame_stack_.back().events_start();
-    x23::Vec<TxEmittedEvent> out(std::make_move_iterator(start),
-                                 std::make_move_iterator(events_.end()));
-    events_.erase(start, events_.end());
-    return out;
+    return frame_stack_.back().extract_events();
   }
 
   HashBuffers &get_active_frame_hash_buffers()
@@ -449,7 +478,7 @@ public:
   {
     assert(!frame_stack_.empty());
     assert(event.contract_address == frame_stack_.back().address());
-    events_.emplace_back(std::move(event));
+    frame_stack_.back().log_event(std::move(event));
   }
 
   void deploy_contract(ContractAddress const &addr,
@@ -512,27 +541,8 @@ public:
   size_t size() const { return frame_stack_.size(); }
 
 private:
-  // Drops the events the active frame logged, with those of the children that
-  // committed into it.
-  void drop_active_frame_events()
-  {
-    events_.erase(events_.begin() + frame_stack_.back().events_start(),
-                  events_.end());
-  }
-
-  // Pops the active frame without committing it.
-  void pop_failed_frame()
-  {
-    drop_active_frame_events();
-    frame_stack_.pop_back();
-  }
-
   std::vector<InvocationFrame> frame_stack_;
-  // The events of every frame on the stack, in the order they were logged.
-  // A frame that commits leaves its events here for its parent, and one that
-  // fails or reverts drops them, so nothing is copied between frames.
-  x23::Vec<TxEmittedEvent> events_;
-  std::function<void(InvocationFrame &&)> last_frame_action_;
+  std::function<void(RootFrameResult &&)> last_frame_action_;
   PerTransactionDatabaseProxy &db_proxy_;
   NetworkConfigParams const &config_params_;
 };
