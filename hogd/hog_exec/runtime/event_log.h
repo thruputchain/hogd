@@ -97,7 +97,9 @@ public:
   void rewind(Mark m) noexcept
   {
     assert(m.bytes <= wire_.size() && m.count <= count_);
-    wire_.resize_uninitialized(m.bytes);
+    // Erasing the tail only ever shrinks, so unlike a resize this cannot
+    // allocate, and so cannot throw.
+    wire_.erase(wire_.begin() + m.bytes, wire_.end());
     count_ = m.count;
   }
 
