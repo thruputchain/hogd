@@ -46,11 +46,15 @@ public:
     if (!bytes.empty()) {
       std::memcpy(parsed_ids.data(), bytes.data(), bytes.size());
     }
-    std::vector<uint32_t> sorted_ids(parsed_ids);
-    std::ranges::sort(sorted_ids);
-    if (std::ranges::adjacent_find(sorted_ids) != sorted_ids.end()) {
-      return SyscallError{
-          SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput};
+    // One id cannot repeat, so the common single-token list skips the scratch
+    // copy.
+    if (parsed_ids.size() > 1) {
+      std::vector<uint32_t> sorted_ids(parsed_ids);
+      std::ranges::sort(sorted_ids);
+      if (std::ranges::adjacent_find(sorted_ids) != sorted_ids.end()) {
+        return SyscallError{
+            SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput};
+      }
     }
     return ValidatedAuthTokens(std::move(parsed_ids));
   }
