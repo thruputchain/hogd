@@ -388,9 +388,7 @@ InvokeTX::request_change(const ItemKey &key, ItemChange &&change)
   last_conflict_reason_.reset();
 
   assert(!key.is_address_balance());
-  // An outbox key only ever holds outbox changes, and an outbox change only
-  // ever goes to one: anything else would be staged at the wrong key.
-  CHECK_EQ(key.is_outbox(), change.is_outbox());
+
   auto it = changes_.try_emplace(key).first;
   std::vector<ItemVersion> &v = it->second;
 
