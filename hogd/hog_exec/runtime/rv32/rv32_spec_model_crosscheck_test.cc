@@ -5,6 +5,7 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <random>
 #include <span>
@@ -50,7 +51,7 @@ struct CrosscheckCase {
 StepResult
 run_machine(Machine &machine, Host &host)
 {
-  for (size_t steps = 0; steps < 4096; ++steps) {
+  for (size_t steps = 0; steps < spec::kStepBudget; ++steps) {
     const StepResult result = machine.step();
     switch (result) {
     case StepResult::kContinue:
@@ -542,11 +543,11 @@ TEST(Rv32SpecModelCrosscheckTest, randomizedProgramsMatchSpecOnThreadedMachine)
 
 TEST(Rv32SpecModelCrosscheckTest, specModelReportsARunThatDoesNotStop)
 {
-  // jal x0, 0 jumps to itself; the gas outlasts the step budget.
+  // jal x0, 0 jumps to itself, and the gas never runs out.
   const std::array<spec::SpecInstruction, 1> loop = {
       spec(j_type(0, 0), Op::kJal, 0, 0, 0, 0)};
   spec::SpecState state;
-  state.gas_remaining = 1'000'000;
+  state.gas_remaining = std::numeric_limits<uint64_t>::max();
   EXPECT_FALSE(spec::run_spec(state, loop).has_value());
   EXPECT_EQ(state.trap, Trap::kNone);
   EXPECT_FALSE(state.halted);
