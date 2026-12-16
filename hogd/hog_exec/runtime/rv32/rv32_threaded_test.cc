@@ -3544,11 +3544,12 @@ std::vector<WideRun>
 real_wide_runs()
 {
   return {
-      {.source = "erc165_probe@51: halves; the last load rewrites its base",
+      {.source = "interface_discovery_probe@51: halves; the last load rewrites "
+                 "its base",
        .words = {lw(kA5, 16, kA0), lw(kA6, 20, kA0), lw(kA7, 24, kA0),
                  lw(kT0, 28, kA0), lw(kA3, 0, kA0), lw(kA2, 4, kA0),
                  lw(kA1, 8, kA0), lw(kA0, 12, kA0)}},
-      {.source = "itc_erc20@1004: two bases; member 5 rewrites the first",
+      {.source = "itc_token@1004: two bases; member 5 rewrites the first",
        .words = {lw(kA1, 0, kT1), lw(kA6, 4, kT1), lw(kA3, 8, kT1),
                  lw(kA4, 12, kT1), lw(kA0, 40, kSp), lw(kT1, 44, kSp),
                  lw(kA7, 48, kSp), lw(kA2, 52, kSp)}},
@@ -3770,8 +3771,8 @@ TEST(Rv32ThreadedMemoryRunGas, wideLoadRunDataDependencies)
     }
     pairs.words.push_back(kEcallWord);
     programs.push_back(std::move(pairs));
-    // The erc165_probe loads, then a store of each register back to its
-    // offset: every load precedes every store.
+    // The interface_discovery_probe loads, then a store of each register back
+    // to its offset: every load precedes every store.
     MemoryRunProgram split{.image = patterned_image(256)};
     split.words = {addi(kA0, 0, kSrc), addi(kS6, 0, kSrc + delta)};
     const std::vector<uint32_t> loads = real_wide_runs()[0].words;
@@ -3802,9 +3803,9 @@ TEST(Rv32ThreadedMemoryRunGas, wideLoadRunDataDependencies)
 
 TEST(Rv32ThreadedMemoryRunGas, wideLoadRunSplitBeforeEachMemberAtProductionCap)
 {
-  // The erc165_probe run with the production chunk split placed before each
-  // member in turn and after the last, clean and faulting at every reachable
-  // member. A trailing run of addi sets where the split falls.
+  // The interface_discovery_probe run with the production chunk split placed
+  // before each member in turn and after the last, clean and faulting at every
+  // reachable member. A trailing run of addi sets where the split falls.
   constexpr uint32_t kMemory = 256;
   const std::vector<uint32_t> group = real_wide_runs()[0].words;
   const std::vector<uint8_t> bases = {kA0};

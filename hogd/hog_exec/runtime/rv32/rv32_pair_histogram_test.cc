@@ -14,7 +14,7 @@
 
 #include "built_contracts/contract_loader.h"
 #include "built_contracts/fibonacci.h"
-#include "built_contracts/itc_erc20.h"
+#include "built_contracts/itc_token.h"
 #include "contract.hh"
 #include "db_conflict.hh"
 #include "ffi_enums.hh"
@@ -478,7 +478,7 @@ protected:
   }
 };
 
-TEST_F(Rv32PairHistogramTest, TraceFibonacciAndErc20)
+TEST_F(Rv32PairHistogramTest, TraceFibonacciAndToken)
 {
   {
     auto addr = deploy_rv32("fibonacci.rv32a", 0);
@@ -490,26 +490,26 @@ TEST_F(Rv32PairHistogramTest, TraceFibonacciAndErc20)
   }
 
   {
-    // A root transaction has no msg_sender, so any erc20 method that calls
+    // A root transaction has no msg_sender, so any token method that calls
     // get_caller() (mint/transfer/burn/adjust_allowance, and get_balance, which
     // is get_balance_of(get_caller())) reverts at the root frame. We drive the
     // caller-free reads instead -- they still exercise the full calldata-parse,
     // address-key-hashing, and storage-read paths.
-    auto addr = deploy_rv32("itc_erc20.rv32a", 1);
-    ContractTraitClient<itc_erc20::ERC20> client(addr);
+    auto addr = deploy_rv32("itc_token.rv32a", 1);
+    ContractTraitClient<itc_token::ThruputToken> client(addr);
     const auto owner = make_contract_address(99);
     const auto spender = make_contract_address(100);
     EXPECT_TRUE(
-        trace_invocation("itc_erc20",
+        trace_invocation("itc_token",
                          client.make_invocation<u8"initialize">(kSufficientGas,
                                                                 owner)));
     EXPECT_TRUE(trace_invocation(
-        "itc_erc20", client.make_invocation<u8"total_supply">(kSufficientGas)));
+        "itc_token", client.make_invocation<u8"total_supply">(kSufficientGas)));
     EXPECT_TRUE(trace_invocation(
-        "itc_erc20",
+        "itc_token",
         client.make_invocation<u8"get_balance_of">(kSufficientGas, owner)));
     EXPECT_TRUE(trace_invocation(
-        "itc_erc20",
+        "itc_token",
         client.make_invocation<u8"allowance">(kSufficientGas, owner, spender)));
   }
 

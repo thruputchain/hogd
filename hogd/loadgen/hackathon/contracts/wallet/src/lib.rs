@@ -1,5 +1,5 @@
 #![no_std]
-use thruput_erc20_if::ERC20Client;
+use thruput_token_if::TokenClient;
 use thruput_sdk::transaction::InvocationFrameStatusCode;
 use thruput_sdk::*;
 const VARIANT: u64 = 1;
@@ -86,7 +86,7 @@ impl HackathonWallet for Wallet {
     ) {
         authorized();
         let address = thruput_sdk::get_deploy_address(nonce, hash);
-        ERC20Client::new(&thruput_sdk::types::genesis_addresses::ADDRESS_NATIVE_TOKEN)
+        TokenClient::new(&thruput_sdk::types::genesis_addresses::ADDRESS_NATIVE_TOKEN)
             .transfer(&address, amount);
         thruput_sdk::deploy_contract(nonce, hash);
         invoke(&address, initializer, &[]);

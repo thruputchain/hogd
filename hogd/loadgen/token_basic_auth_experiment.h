@@ -13,9 +13,9 @@
 
 namespace hogd {
 
-class ERC20BasicAuthExperimentState : public ExperimentState {
+class TokenBasicAuthExperimentState : public ExperimentState {
 public:
-  ERC20BasicAuthExperimentState(const ERC20PaymentsConfig &config)
+  TokenBasicAuthExperimentState(const ERC20PaymentsConfig &config)
     : config_(config)
   {}
 
@@ -24,7 +24,7 @@ public:
   x23::Async<LoadgenStatus<LoadgenExtension>>
   extend_experiment(uint64_t num_txs, BlockHeight expiry_height) const override;
 
-  ~ERC20BasicAuthExperimentState() override = default;
+  ~TokenBasicAuthExperimentState() override = default;
 
 private:
   ERC20PaymentsConfig config_;
@@ -51,7 +51,7 @@ private:
 
   // Owner wallet is wallet 0
   std::vector<WalletInfo> wallets_;
-  ContractAddress erc20_address_;
+  ContractAddress token_address_;
 };
 
 } // namespace hogd

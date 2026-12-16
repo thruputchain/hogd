@@ -459,12 +459,12 @@ if(BUILD_BENCHMARKS)
   add_custom_target(local_benchmarks
     COMMAND $<TARGET_FILE:rv32_vm_bench>
     COMMAND $<TARGET_FILE:payments_exec_bench>
-    COMMAND $<TARGET_FILE:erc20_experiment_bench>
+    COMMAND $<TARGET_FILE:token_experiment_bench>
     USES_TERMINAL
     VERBATIM
     COMMENT "Running all local (in-process) benchmarks")
   add_dependencies(local_benchmarks
     rv32_vm_bench
     payments_exec_bench
-    erc20_experiment_bench)
+    token_experiment_bench)
 endif()

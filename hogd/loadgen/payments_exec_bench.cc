@@ -9,11 +9,11 @@
 #include "hogd/hog_exec/runtime/native_contract_test_framework.h"
 #include "hogd/hog_exec/runtime/runtime.h"
 #include "hogd/init.h"
-#include "hogd/loadgen/erc20_experiment.h"
+#include "hogd/loadgen/token_experiment.h"
 #include "loadgen.hh"
 #include "transaction.hh"
 
-// In-process benchmark of the contract runtimes on the erc20 + simple_wallet
+// In-process benchmark of the contract runtimes on the token + simple_wallet
 // payments workload. Unlike payments_bench (which drives a distributed
 // bench_server / coordinator over RPC), this runs entirely in one process
 // against an in-memory hog_db via NativeContractTestFramework -- nothing to
@@ -43,13 +43,13 @@ public:
           /*empty_genesis=*/false);
       context_ = make_hog_exec_context();
 
-      ERC20ExperimentState exp(ERC20PaymentsConfig{
+      TokenExperimentState exp(ERC20PaymentsConfig{
           .num_addresses = num_accounts,
       });
 
       auto init_result = exp.generate_experiment();
       if (!init_result.has_value()) {
-        throw std::runtime_error("failed to generate erc20 experiment");
+        throw std::runtime_error("failed to generate token experiment");
       }
       framework_->run_genesis_initialization(
           init_result.value().genesis_configuration);
@@ -81,7 +81,7 @@ public:
 
       auto extend_result = exp.extend_experiment(kPoolTxs, 1'000'000)();
       if (!extend_result.has_value()) {
-        throw std::runtime_error("failed to extend erc20 experiment");
+        throw std::runtime_error("failed to extend token experiment");
       }
       parallel_batch_to_t(extend_result.value().work_txs, work_txs_,
                           kNoBatchSizeLimit)();

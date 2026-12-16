@@ -1,6 +1,6 @@
 use crate::interface::DripError;
 use crate::DripFaucet;
-use thruput_erc20_if::ERC20Client;
+use thruput_token_if::TokenMintClient;
 use thruput_sdk::storage::{CapacityConstraint, Keypath};
 use thruput_sdk::*;
 
@@ -24,9 +24,9 @@ fn window_capacity() -> CapacityConstraint {
 }
 
 fn current_block_height() -> i64 {
-    let mut height: BlockHeight = 0.into();
+    let mut height = BlockHeight::from_blocks(0);
     sys::raw_GetBlockHeight(&mut height).unwrap();
-    height.into_inner()
+    height.as_blocks()
 }
 
 pub struct DripFaucetContract;
@@ -56,7 +56,7 @@ impl DripFaucet for DripFaucetContract {
 
         let receiver = get_caller();
         let token =
-            ERC20Client::new(&thruput_sdk::types::genesis_addresses::ADDRESS_NATIVE_TOKEN);
+            TokenMintClient::new(&thruput_sdk::types::genesis_addresses::ADDRESS_NATIVE_TOKEN);
         token.mint(&receiver, amount);
     }
 }

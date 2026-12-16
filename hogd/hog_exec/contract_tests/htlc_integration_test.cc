@@ -6,7 +6,7 @@
 #include <memory>
 
 #include "built_contracts/htlc.h"
-#include "built_contracts/itc_erc20.h"
+#include "built_contracts/itc_token.h"
 #include "built_contracts/simple_wallet.h"
 #include "contract.hh"
 #include "exec_result.hh"
@@ -50,7 +50,7 @@ protected:
   void SetUp() override
   {
     using htlc_meta = ContractTraitMeta<htlc::HTLC>;
-    using erc20_meta = ContractTraitMeta<itc_erc20::ERC20>;
+    using token_meta = ContractTraitMeta<itc_token::ThruputToken>;
     using wallet_meta = ContractTraitMeta<simple_wallet::SimpleWallet>;
 
     // Generate keypair for simple_wallet
@@ -60,15 +60,15 @@ protected:
 
     // Load contracts
     auto htlc_contract = htlc_meta::load_rv32();
-    auto erc20_contract = erc20_meta::load_rv32();
+    auto token_contract = token_meta::load_rv32();
     auto wallet_contract = wallet_meta::load_rv32();
 
     // Deploy contracts
     write_contract(htlc_contract);
-    write_contract(erc20_contract);
+    write_contract(token_contract);
     write_contract(wallet_contract);
     write_deployment(kHTLCContractAddress, htlc_contract);
-    write_deployment(kERC20ContractAddress, erc20_contract);
+    write_deployment(kTokenContractAddress, token_contract);
     write_deployment(kWalletContractAddress, wallet_contract);
 
     // Grant storage tokens.
@@ -80,12 +80,12 @@ protected:
     // generous count only adds spare and keeps every commit succeeding.
     //   - HTLC address commits initialize_htlc plus up to two claim/refund
     //     transactions in a test => N = 3.
-    //   - ERC20 address commits only initialize_erc20 => N = 1.
+    //   - Token address commits only initialize_token => N = 1.
     //   - Wallet address commits initialize_wallet + mint + approve + create
     //     => N = 4.
     setup_grant_storage_token(kHTLCContractAddress,
                               1'000'000'000 + replay_cache_cost_charged(3));
-    setup_grant_storage_token(kERC20ContractAddress,
+    setup_grant_storage_token(kTokenContractAddress,
                               1'000'000'000 + replay_cache_cost_charged(1));
     setup_grant_storage_token(kWalletContractAddress,
                               1'000'000'000 + replay_cache_cost_charged(4));
@@ -93,13 +93,13 @@ protected:
 
     // Initialize contracts
     initialize_htlc();
-    initialize_erc20();
+    initialize_token();
     initialize_wallet();
   }
 
   constexpr static ContractAddress kHTLCContractAddress =
       make_contract_address(0);
-  constexpr static ContractAddress kERC20ContractAddress =
+  constexpr static ContractAddress kTokenContractAddress =
       make_contract_address(1);
   constexpr static ContractAddress kWalletContractAddress =
       make_contract_address(2);
@@ -108,8 +108,8 @@ protected:
   ContractTraitClient<htlc::HTLC> htlc_client_ =
       ContractTraitClient<htlc::HTLC>(kHTLCContractAddress);
 
-  ContractTraitClient<itc_erc20::ERC20> erc20_client_ =
-      ContractTraitClient<itc_erc20::ERC20>(kERC20ContractAddress);
+  ContractTraitClient<itc_token::FixtureInit> token_client_ =
+      ContractTraitClient<itc_token::FixtureInit>(kTokenContractAddress);
 
   ContractTraitClient<simple_wallet::SimpleWallet> wallet_client_ =
       ContractTraitClient<simple_wallet::SimpleWallet>(kWalletContractAddress);
@@ -132,13 +132,14 @@ protected:
   // Helper to mint tokens to the wallet
   void mint_tokens_to_wallet(uint128_t amount)
   {
-    using erc20_meta = ContractTraitMeta<itc_erc20::ERC20>;
+    using token_meta = ContractTraitMeta<itc_token::ThruputToken>;
 
     Calldata mint_calldata = x23::serialize(
-        kERC20ContractAddress, erc20_meta::entrypoint<u8"mint">(),
+        kTokenContractAddress,
+        ContractTraitMeta<itc_token::ThruputTokenMint>::entrypoint<u8"mint">(),
         GasAmount{UINT64_MAX},
-        erc20_meta::make_calldata<u8"mint">(kWalletContractAddress,
-                                            make_amount(amount)));
+        ContractTraitMeta<itc_token::ThruputTokenMint>::make_calldata<u8"mint">(
+            kWalletContractAddress, make_amount(amount)));
     Ed25519Signature mint_sig =
         ed25519_sign(wallet_secret_key_, mint_calldata).value();
 
@@ -162,13 +163,13 @@ protected:
   // Helper to approve tokens from wallet to HTLC contract
   void approve_tokens_for_htlc(int128_t amount)
   {
-    using erc20_meta = ContractTraitMeta<itc_erc20::ERC20>;
+    using token_meta = ContractTraitMeta<itc_token::ThruputToken>;
 
     Calldata allowance_calldata =
-        x23::serialize(kERC20ContractAddress,
-                       erc20_meta::entrypoint<u8"adjust_allowance">(),
+        x23::serialize(kTokenContractAddress,
+                       token_meta::entrypoint<u8"adjust_allowance">(),
                        GasAmount{UINT64_MAX},
-                       erc20_meta::make_calldata<u8"adjust_allowance">(
+                       token_meta::make_calldata<u8"adjust_allowance">(
                            kHTLCContractAddress, make_difference(amount)));
     Ed25519Signature allowance_sig =
         ed25519_sign(wallet_secret_key_, allowance_calldata).value();
@@ -202,7 +203,7 @@ protected:
                        htlc_meta::entrypoint<u8"create_htlc">(),
                        GasAmount{UINT64_MAX},
                        htlc_meta::make_calldata<u8"create_htlc">(
-                           kReceiverAddress, kERC20ContractAddress,
+                           kReceiverAddress, kTokenContractAddress,
                            make_difference(amount), expiration_height, hash));
     Ed25519Signature create_sig =
         ed25519_sign(wallet_secret_key_, create_htlc_calldata).value();
@@ -304,13 +305,13 @@ protected:
     advance_block();
   }
 
-  void initialize_erc20()
+  void initialize_token()
   {
-    // wallet contract is set as owner of the ERC20 contract
+    // wallet contract is set as owner of the Token contract
     // This gives the wallet contract address minting privileges
     auto handler_tx = SignedTransaction{
         .tx = Transaction{.invocation =
-                              erc20_client_.make_invocation<u8"initialize">(
+                              token_client_.make_invocation<u8"initialize">(
                                   kDefaultMaxTxGas, kWalletContractAddress),
                           .uniquifier = make_new_uniquifier()}};
     auto handler =
@@ -376,10 +377,10 @@ TEST_F(HTLCIntegrationTest, CreateAndClaimHTLC)
         kBalanceCheckerContractId,
         [](NativeSyscallContext &ctx,
            uint128_xdr expected_balance) -> x23::Async<InvokeStatus<void>> {
-          ContractTraitClient<itc_erc20::ERC20> erc20_client(
-              kERC20ContractAddress);
+          ContractTraitClient<itc_token::ThruputToken> token_client(
+              kTokenContractAddress);
           auto result =
-              co_await erc20_client.template invoke_opt<u8"get_balance_of">(
+              co_await token_client.template invoke_opt<u8"get_balance_of">(
                   ctx, kReceiverAddress);
           if (!result.has_value() || !result.value().has_value() ||
               !result.value().value().has_value()) {

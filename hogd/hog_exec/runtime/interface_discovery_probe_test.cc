@@ -1,11 +1,12 @@
 #include <gtest/gtest.h>
 
-// End-to-end rv32 coverage for ERC165 on the native token, driven through the
-// erc165_probe contract (local_test_contracts): an RV32 contract asks the
-// genesis-deployed native token what it implements through ERC165Client, the
-// way real callers do -- read-only, with any failed call reading as
-// "unsupported". erc20_permit_parity_test.cc checks the native token's
-// answers byte for byte, but from a native driver making plain invokes.
+// End-to-end rv32 coverage for InterfaceDiscovery on the native token, driven
+// through the interface_discovery_probe contract (local_test_contracts): an
+// RV32 contract asks the genesis-deployed native token what it implements
+// through InterfaceDiscoveryClient, the way real callers do -- read-only, with
+// any failed call reading as "unsupported". token_permit_parity_test.cc checks
+// the native token's answers byte for byte, but from a native driver making
+// plain invokes.
 
 #include <memory>
 #include <optional>
@@ -13,9 +14,9 @@
 #include <tuple>
 #include <utility>
 
-#include "built_contracts/erc165_probe.h"
-#include "built_contracts/itc_erc20.h"
-#include "built_contracts/itc_erc20_permit.h"
+#include "built_contracts/interface_discovery_probe.h"
+#include "built_contracts/itc_token.h"
+#include "built_contracts/itc_token_permit.h"
 #include "contract.hh"
 #include "hogd/base/cpputil.h"
 #include "hogd/base/network_config_params.h"
@@ -45,23 +46,25 @@ interface_id_of()
 } // namespace
 
 // NOLINTNEXTLINE(misc-use-internal-linkage)
-class Erc165ProbeTest : public ::testing::Test,
-                        public NativeContractTestFramework {
+class InterfaceDiscoveryProbeTest : public ::testing::Test,
+                                    public NativeContractTestFramework {
 protected:
-  using probe_meta = ContractTraitMeta<erc165_probe::Erc165Probe>;
+  using probe_meta =
+      ContractTraitMeta<interface_discovery_probe::InterfaceDiscoveryProbe>;
 
-  // supports' answers: ERC20, ERC20Permit, ERC165, and the probe's own
-  // interface, which no target implements.
+  // supports' answers: Token, TokenPermit, InterfaceDiscovery, and the probe's
+  // own interface, which no target implements.
   using Support = std::tuple<bool, bool, bool, bool>;
 
   void SetUp() override
   {
     deploy(kProbeAddress, probe_meta::load_rv32());
     // RV32 controls: the reference the native token is held to, which
-    // implements all three interfaces, and an ERC20 without ERC165.
+    // implements all three interfaces, and a Token without InterfaceDiscovery.
     deploy(kPermitReferenceAddress,
-           ContractTraitMeta<itc_erc20_permit::ERC20>::load_rv32());
-    deploy(kNoErc165Address, ContractTraitMeta<itc_erc20::ERC20>::load_rv32());
+           ContractTraitMeta<itc_token_permit::ThruputToken>::load_rv32());
+    deploy(kNoInterfaceDiscoveryAddress,
+           ContractTraitMeta<itc_token::ThruputToken>::load_rv32());
 
     runtime_context_ = make_hog_exec_context();
   }
@@ -115,19 +118,21 @@ protected:
   constexpr static ContractAddress kProbeAddress = make_contract_address(0);
   constexpr static ContractAddress kPermitReferenceAddress =
       make_contract_address(1);
-  constexpr static ContractAddress kNoErc165Address = make_contract_address(2);
+  constexpr static ContractAddress kNoInterfaceDiscoveryAddress =
+      make_contract_address(2);
 
-  ContractTraitClient<erc165_probe::Erc165Probe> client_ =
-      ContractTraitClient<erc165_probe::Erc165Probe>(kProbeAddress);
+  ContractTraitClient<interface_discovery_probe::InterfaceDiscoveryProbe>
+      client_ = ContractTraitClient<
+          interface_discovery_probe::InterfaceDiscoveryProbe>(kProbeAddress);
 
   std::unique_ptr<RuntimeContext> runtime_context_;
 };
 
-// ERC165Client::supports sees the native token implement ERC20, ERC20Permit
-// and ERC165, exactly as it sees the RV32 reference. Since supports reads any
-// failed call as all-false, the true answers also show the read-only
-// supports_interfaces call into the precompile succeeded.
-TEST_F(Erc165ProbeTest, SupportsSeesTheNativeTokenInterfaces)
+// InterfaceDiscoveryClient::supports sees the native token implement Token,
+// TokenPermit and InterfaceDiscovery, exactly as it sees the RV32 reference.
+// Since supports reads any failed call as all-false, the true answers also show
+// the read-only supports_interfaces call into the precompile succeeded.
+TEST_F(InterfaceDiscoveryProbeTest, SupportsSeesTheNativeTokenInterfaces)
 {
   Support const expected{true, true, true, false};
   EXPECT_EQ(probe<u8"supports">(kNativeTokenContractAddress), expected);
@@ -136,26 +141,29 @@ TEST_F(Erc165ProbeTest, SupportsSeesTheNativeTokenInterfaces)
 
 // A single read-only supports_interface call into the native token returns
 // rather than fails, for an interface it implements and for one it does not.
-TEST_F(Erc165ProbeTest, ReadOnlySupportsInterfaceReturnsOnTheNativeToken)
+TEST_F(InterfaceDiscoveryProbeTest,
+       ReadOnlySupportsInterfaceReturnsOnTheNativeToken)
 {
-  auto const erc20 = interface_id_of<itc_erc20_permit::ERC20>();
-  auto const probe_iface = interface_id_of<erc165_probe::Erc165Probe>();
+  auto const token = interface_id_of<itc_token_permit::ThruputToken>();
+  auto const probe_iface =
+      interface_id_of<interface_discovery_probe::InterfaceDiscoveryProbe>();
 
-  EXPECT_EQ(probe_interface(kNativeTokenContractAddress, erc20), true);
+  EXPECT_EQ(probe_interface(kNativeTokenContractAddress, token), true);
   EXPECT_EQ(probe_interface(kNativeTokenContractAddress, probe_iface), false);
-  EXPECT_EQ(probe_interface(kPermitReferenceAddress, erc20), true);
+  EXPECT_EQ(probe_interface(kPermitReferenceAddress, token), true);
   EXPECT_EQ(probe_interface(kPermitReferenceAddress, probe_iface), false);
 }
 
-// Control: a contract without ERC165 rejects the call, which supports reads
-// as all-false and probe_interface reports as a failed call -- the outcome
-// the native token cases above rule out.
-TEST_F(Erc165ProbeTest, ContractWithoutErc165ReadsAsUnsupported)
+// Control: a contract without InterfaceDiscovery rejects the call, which
+// supports reads as all-false and probe_interface reports as a failed call --
+// the outcome the native token cases above rule out.
+TEST_F(InterfaceDiscoveryProbeTest,
+       ContractWithoutInterfaceDiscoveryReadsAsUnsupported)
 {
-  EXPECT_EQ(probe<u8"supports">(kNoErc165Address),
+  EXPECT_EQ(probe<u8"supports">(kNoInterfaceDiscoveryAddress),
             (Support{false, false, false, false}));
-  EXPECT_EQ(probe_interface(kNoErc165Address,
-                            interface_id_of<itc_erc20::ERC20>()),
+  EXPECT_EQ(probe_interface(kNoInterfaceDiscoveryAddress,
+                            interface_id_of<itc_token::ThruputToken>()),
             std::nullopt);
 }
 

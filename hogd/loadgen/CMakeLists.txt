@@ -1,7 +1,7 @@
 add_library(
   loadgen
-  erc20_experiment.cc
-  erc20_basic_auth_experiment.cc
+  token_experiment.cc
+  token_basic_auth_experiment.cc
   loadgen_server.cc
   status.cc
 )
@@ -18,7 +18,7 @@ add_dependencies(
   loadgen
   all_riscv_contracts
   all_contract_headers
-  all_riscvs_built # erc20_experiment loads .rv32a artifacts
+  all_riscvs_built # token_experiment loads .rv32a artifacts
 )
 
 target_include_directories(loadgen PRIVATE
@@ -28,7 +28,7 @@ target_include_directories(loadgen PRIVATE
 
 add_executable(
   loadgen_tests
-  erc20_experiment_tests.cc
+  token_experiment_tests.cc
 )
 hogd_discover_tests(loadgen_tests)
 
@@ -62,22 +62,22 @@ target_link_libraries(
 if(BUILD_BENCHMARKS)
   # create loadgen benchmark binary
   add_executable(
-    erc20_experiment_bench
-    erc20_experiment_bench.cc
+    token_experiment_bench
+    token_experiment_bench.cc
   )
   target_link_libraries(
-    erc20_experiment_bench
+    token_experiment_bench
     loadgen
     benchmark::benchmark
   )
 
   add_dependencies(
-    erc20_experiment_bench
+    token_experiment_bench
     all_riscv_contracts
     all_contract_headers
   )
   if(CMAKE_BUILD_TYPE STREQUAL "Release")
-    set_property(TARGET erc20_experiment_bench PROPERTY INTERPROCEDURAL_OPTIMIZATION TRUE)
+    set_property(TARGET token_experiment_bench PROPERTY INTERPROCEDURAL_OPTIMIZATION TRUE)
   endif()
 endif()
 

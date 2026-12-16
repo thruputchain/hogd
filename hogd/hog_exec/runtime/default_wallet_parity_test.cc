@@ -21,9 +21,9 @@
 #include "built_contracts/calldata_wrapper.h"
 #include "built_contracts/default_wallet.h"
 #include "built_contracts/default_wallet.hh"
-#include "built_contracts/itc_erc20.hh"
-#include "built_contracts/itc_erc20_permit.h"
-#include "built_contracts/itc_erc20_permit.hh"
+#include "built_contracts/itc_token.hh"
+#include "built_contracts/itc_token_permit.h"
+#include "built_contracts/itc_token_permit.hh"
 #include "built_contracts/manual_revert_test.h"
 #include "built_contracts/manual_revert_test.hh"
 #include "contract.hh"
@@ -86,7 +86,7 @@ using default_wallet::WalletTokenRefKind;
 // wallet's calldata encoding.
 static_assert(std::to_underlying(WalletTokenRefKind::Minted) == 0);
 static_assert(std::to_underlying(WalletTokenRefKind::Returned) == 1);
-using permit_meta = ContractTraitMeta<itc_erc20_permit::ERC20Permit>;
+using permit_meta = ContractTraitMeta<itc_token_permit::ThruputTokenPermit>;
 using wallet_mints_t =
     std::tuple_element_t<0, wallet_meta::args_t<u8"execute">>;
 // What execute is given: the tokens to mint and the calls to run.
@@ -380,7 +380,7 @@ protected:
 
   // Builds a native "driver" contract whose method 0 invokes `target`'s
   // `execute` entrypoint with `calls`, then records (tag, frame_status,
-  // literal return bytes) into `result_key`. Adapted from erc20_parity_test.cc.
+  // literal return bytes) into `result_key`. Adapted from token_parity_test.cc.
   static NativeContract::function_t make_wallet_capture_driver(
       ContractAddress target, StorageKeyContractData result_key,
       wallet_calls_t const &calls, bool mint_and_forward_token = false)
@@ -1518,8 +1518,8 @@ TEST_F(DefaultWalletParityTest, FundedDeployFailureAndEncodingParity)
       // with NegativeAmount: the wallet forwards the exception, deploys
       // nothing and moves no tokens, identically on both wallets.
       auto const expected =
-          x23::serialize_cxs(uint64_t{0xf63c8b1f5e7e2fe0ULL},
-                             itc_erc20::ERC20Error::NegativeAmount)
+          x23::serialize_cxs(uint64_t{0x1919b9fd41187557ULL},
+                             itc_token::TokenError::NegativeAmount)
               .value();
       for (auto const &[wallet, preimage] : {
                std::pair{native_wallet_, native_preimage_},
@@ -1864,7 +1864,7 @@ TEST_F(DefaultWalletParityTest, TokensMintedPermitGrantSpendsAtNativeToken)
   auto spend = [&](int128_t spent) {
     return [&, spent](ContractAddress const &wallet) {
       auto grant = x23::serialize_cxs(
-          itc_erc20_permit::PermitGrant{.spender = wallet,
+          itc_token_permit::PermitGrant{.spender = wallet,
                                         .amount = to_xdr(kGranted)});
       CHECK(grant.has_value());
       auto calldata = permit_meta::make_calldata<u8"transfer_from_signed">(

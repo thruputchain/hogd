@@ -879,7 +879,7 @@ nnint_get_call(bool force_load_from_snapshot)
 }
 
 // NonnegativeIntSetAdd(key, set_value, add_value), with a set value
-// present: the shape an ERC20 balance update takes after a forced read. Never
+// present: the shape a Token balance update takes after a forced read. Never
 // touches the snapshot or the db -- the write is staged in the frame's item
 // view and only reaches storage at commit, which is why its first-touch rows
 // need no seeding and why the commit-side cost is measured separately.

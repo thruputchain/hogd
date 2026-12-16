@@ -14,7 +14,7 @@ BUILD_DIR=$1
 CONTRACTS=(
   fibonacci
   fibonacci_call
-  itc_erc20
+  itc_token
   authclaim_test
   cxs_roundtrip
   txs_roundtrip

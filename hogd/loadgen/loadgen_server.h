@@ -27,10 +27,10 @@ public:
   LoadgenResult generate_experiment(const ExperimentConfig &config);
 
   // generate_experiment for kExperimentTypeERC20Payments, with the payments
-  // signed in [scheme] (see ERC20ExperimentState). For in-process callers
+  // signed in [scheme] (see TokenExperimentState). For in-process callers
   // (benchmarks): the RPC interface always signs with Ed25519.
   LoadgenResult
-  generate_erc20_payments_experiment(const ERC20PaymentsConfig &config,
+  generate_token_payments_experiment(const ERC20PaymentsConfig &config,
                                      CryptographicScheme scheme);
 
   x23::Async<LoadgenExtensionResult>

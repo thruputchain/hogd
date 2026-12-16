@@ -10,7 +10,7 @@
 #include <utility>
 
 #include "built_contracts/contract_loader.h"
-#include "built_contracts/itc_erc20.h"
+#include "built_contracts/itc_token.h"
 #include "built_contracts/read_only_test.h"
 #include "contract.hh"
 #include "exec_result.hh"
@@ -387,7 +387,7 @@ TEST_F(ReadOnlyTest, ReadOnlyNativeTokenPrecompile)
   setup_grant_storage_token(kObserverAddr, 12345);
 
   auto native_token_client =
-      ContractTraitClient<itc_erc20::ERC20>(kNativeTokenContractAddress);
+      ContractTraitClient<itc_token::ThruputToken>(kNativeTokenContractAddress);
 
   // Method 0: invoke get_balance_of in read-only mode (should succeed)
   // Method 1: invoke transfer in read-only mode (should fail)

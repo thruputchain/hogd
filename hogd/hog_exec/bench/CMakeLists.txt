@@ -52,8 +52,8 @@ if(BUILD_BENCHMARKS)
 
   add_dependencies(
     payments_bench
-    all_riscvs_built # for itc_erc20.rv32a / simple_wallet.rv32a (payments_bench -r)
-    all_contract_headers # for built_contracts/itc_erc20.h / simple_wallet.h
+    all_riscvs_built # for itc_token.rv32a / simple_wallet.rv32a (payments_bench -r)
+    all_contract_headers # for built_contracts/itc_token.h / simple_wallet.h
   )
 
   set_property(TARGET payments_bench PROPERTY INTERPROCEDURAL_OPTIMIZATION TRUE)

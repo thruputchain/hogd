@@ -7,7 +7,7 @@
 // - Disputing with newer signed states
 // - Finalizing after dispute period
 //
-// Uses two SimpleWallet contracts as the channel parties, plus an ERC20 token.
+// Uses two SimpleWallet contracts as the channel parties, plus a Token token.
 
 #include <gtest/gtest.h>
 
@@ -20,7 +20,7 @@
 #include <utility>
 #include <vector>
 
-#include "built_contracts/itc_erc20.h"
+#include "built_contracts/itc_token.h"
 #include "built_contracts/payment_channel.h"
 #include "built_contracts/payment_channel.hh"
 #include "built_contracts/simple_wallet.h"
@@ -57,7 +57,7 @@ protected:
   void SetUp() override
   {
     using pc_meta = ContractTraitMeta<payment_channel::PaymentChannel>;
-    using erc20_meta = ContractTraitMeta<itc_erc20::ERC20>;
+    using token_meta = ContractTraitMeta<itc_token::ThruputToken>;
     using wallet_meta = ContractTraitMeta<simple_wallet::SimpleWallet>;
 
     // Generate keypairs for both parties
@@ -70,17 +70,17 @@ protected:
 
     // Load contracts
     auto pc_contract = pc_meta::load_rv32();
-    auto erc20_contract = erc20_meta::load_rv32();
+    auto token_contract = token_meta::load_rv32();
     auto wallet_a_contract = wallet_meta::load_rv32();
     auto wallet_b_contract = wallet_meta::load_rv32();
 
     // Deploy contracts
     write_contract(pc_contract);
-    write_contract(erc20_contract);
+    write_contract(token_contract);
     write_contract(wallet_a_contract);
     write_contract(wallet_b_contract);
     write_deployment(kPaymentChannelAddress, pc_contract);
-    write_deployment(kERC20Address, erc20_contract);
+    write_deployment(kTokenAddress, token_contract);
     write_deployment(kWalletAAddress, wallet_a_contract);
     write_deployment(kWalletBAddress, wallet_b_contract);
 
@@ -93,13 +93,13 @@ protected:
     // generous count only adds spare and keeps every commit succeeding.
     //   - Payment-channel address commits initialize + up to a close + dispute
     //     + finalize (or close + two disputes/finalizes) => N = 4.
-    //   - ERC20 address commits only initialize_erc20 => N = 1.
+    //   - Token address commits only initialize_token => N = 1.
     //   - Wallet A commits initialize + (up to two) mints + transfer + approve
     //     + open_channel => N = 6.
     //   - Wallet B commits initialize + approve + (up to two) joins => N = 4.
     setup_grant_storage_token(kPaymentChannelAddress,
                               1'000'000'000 + replay_cache_cost_charged(4));
-    setup_grant_storage_token(kERC20Address,
+    setup_grant_storage_token(kTokenAddress,
                               1'000'000'000 + replay_cache_cost_charged(1));
     setup_grant_storage_token(kWalletAAddress,
                               1'000'000'000 + replay_cache_cost_charged(6));
@@ -108,14 +108,14 @@ protected:
 
     // Initialize contracts
     initialize_payment_channel();
-    initialize_erc20();
+    initialize_token();
     initialize_wallet_a();
     initialize_wallet_b();
   }
 
   constexpr static ContractAddress kPaymentChannelAddress =
       make_contract_address(0);
-  constexpr static ContractAddress kERC20Address = make_contract_address(1);
+  constexpr static ContractAddress kTokenAddress = make_contract_address(1);
   constexpr static ContractAddress kWalletAAddress = make_contract_address(2);
   constexpr static ContractAddress kWalletBAddress = make_contract_address(3);
   constexpr static uint64_t kTestDisputePeriod = 10;
@@ -124,8 +124,8 @@ protected:
       ContractTraitClient<payment_channel::PaymentChannel>(
           kPaymentChannelAddress);
 
-  ContractTraitClient<itc_erc20::ERC20> erc20_client_ =
-      ContractTraitClient<itc_erc20::ERC20>(kERC20Address);
+  ContractTraitClient<itc_token::FixtureInit> token_client_ =
+      ContractTraitClient<itc_token::FixtureInit>(kTokenAddress);
 
   ContractTraitClient<simple_wallet::SimpleWallet> wallet_a_client_ =
       ContractTraitClient<simple_wallet::SimpleWallet>(kWalletAAddress);
@@ -162,8 +162,8 @@ protected:
                         party_a_pubkey_.end());
     hasher_input.insert(hasher_input.end(), party_b_pubkey_.begin(),
                         party_b_pubkey_.end());
-    hasher_input.insert(hasher_input.end(), kERC20Address.begin(),
-                        kERC20Address.end());
+    hasher_input.insert(hasher_input.end(), kTokenAddress.begin(),
+                        kTokenAddress.end());
     // Add salt as little-endian bytes
     for (size_t i = 0; i < sizeof(salt); ++i) {
       hasher_input.push_back(static_cast<uint8_t>(salt >> (i * 8)));
@@ -227,12 +227,14 @@ protected:
   void mint_tokens(const ContractAddress &wallet, uint128_t amount,
                    const Ed25519SecretKey &secret_key)
   {
-    using erc20_meta = ContractTraitMeta<itc_erc20::ERC20>;
+    using token_meta = ContractTraitMeta<itc_token::ThruputToken>;
 
     Calldata mint_calldata = x23::serialize(
-        kERC20Address, erc20_meta::entrypoint<u8"mint">(),
+        kTokenAddress,
+        ContractTraitMeta<itc_token::ThruputTokenMint>::entrypoint<u8"mint">(),
         GasAmount{UINT64_MAX},
-        erc20_meta::make_calldata<u8"mint">(wallet, make_amount(amount)));
+        ContractTraitMeta<itc_token::ThruputTokenMint>::make_calldata<u8"mint">(
+            wallet, make_amount(amount)));
     Ed25519Signature mint_sig = ed25519_sign(secret_key, mint_calldata).value();
 
     auto &wallet_client =
@@ -259,13 +261,13 @@ protected:
   void approve_pc(const ContractAddress &wallet, uint128_t amount,
                   const Ed25519SecretKey &secret_key)
   {
-    using erc20_meta = ContractTraitMeta<itc_erc20::ERC20>;
+    using token_meta = ContractTraitMeta<itc_token::ThruputToken>;
 
     Calldata allowance_calldata =
-        x23::serialize(kERC20Address,
-                       erc20_meta::entrypoint<u8"adjust_allowance">(),
+        x23::serialize(kTokenAddress,
+                       token_meta::entrypoint<u8"adjust_allowance">(),
                        GasAmount{UINT64_MAX},
-                       erc20_meta::make_calldata<u8"adjust_allowance">(
+                       token_meta::make_calldata<u8"adjust_allowance">(
                            kPaymentChannelAddress,
                            make_difference(static_cast<int128_t>(amount))));
     Ed25519Signature allowance_sig =
@@ -303,7 +305,7 @@ protected:
                        GasAmount{UINT64_MAX},
                        pc_meta::make_calldata<u8"open_channel">(
                            party_a_pubkey_, party_b_pubkey_, kWalletBAddress,
-                           kERC20Address, make_difference(amount), salt));
+                           kTokenAddress, make_difference(amount), salt));
     Ed25519Signature open_sig =
         ed25519_sign(party_a_secret_, open_calldata).value();
 
@@ -479,13 +481,13 @@ protected:
     advance_block();
   }
 
-  void initialize_erc20()
+  void initialize_token()
   {
-    // Wallet A is set as owner of ERC20 (has minting privileges)
+    // Wallet A is set as owner of Token (has minting privileges)
     // Both wallets can mint for testing purposes
     SignedTransaction handler_tx{
         .tx = Transaction{.invocation =
-                              erc20_client_.make_invocation<u8"initialize">(
+                              token_client_.make_invocation<u8"initialize">(
                                   kDefaultMaxTxGas, kWalletAAddress),
                           .uniquifier = make_new_uniquifier()}};
     auto handler =
@@ -543,11 +545,11 @@ TEST_F(PaymentChannelIntegrationTest, OpenJoinAndClose)
 
   // Transfer B's tokens to B's wallet first
   {
-    using erc20_meta = ContractTraitMeta<itc_erc20::ERC20>;
+    using token_meta = ContractTraitMeta<itc_token::ThruputToken>;
     Calldata transfer_calldata =
-        x23::serialize(kERC20Address, erc20_meta::entrypoint<u8"transfer">(),
+        x23::serialize(kTokenAddress, token_meta::entrypoint<u8"transfer">(),
                        GasAmount{UINT64_MAX},
-                       erc20_meta::make_calldata<u8"transfer">(
+                       token_meta::make_calldata<u8"transfer">(
                            kWalletBAddress, make_amount(int128_t{deposit_b})));
     Ed25519Signature transfer_sig =
         ed25519_sign(party_a_secret_, transfer_calldata).value();
@@ -602,11 +604,11 @@ TEST_F(PaymentChannelIntegrationTest, DisputeWithNewerState)
   // Setup tokens
   mint_tokens(kWalletAAddress, deposit_a + deposit_b, party_a_secret_);
   {
-    using erc20_meta = ContractTraitMeta<itc_erc20::ERC20>;
+    using token_meta = ContractTraitMeta<itc_token::ThruputToken>;
     Calldata transfer_calldata =
-        x23::serialize(kERC20Address, erc20_meta::entrypoint<u8"transfer">(),
+        x23::serialize(kTokenAddress, token_meta::entrypoint<u8"transfer">(),
                        GasAmount{UINT64_MAX},
-                       erc20_meta::make_calldata<u8"transfer">(
+                       token_meta::make_calldata<u8"transfer">(
                            kWalletBAddress, make_amount(int128_t{deposit_b})));
     Ed25519Signature transfer_sig =
         ed25519_sign(party_a_secret_, transfer_calldata).value();
@@ -662,11 +664,11 @@ TEST_F(PaymentChannelIntegrationTest, CannotFinalizeBeforeDisputePeriod)
   // Setup
   mint_tokens(kWalletAAddress, deposit_a + deposit_b, party_a_secret_);
   {
-    using erc20_meta = ContractTraitMeta<itc_erc20::ERC20>;
+    using token_meta = ContractTraitMeta<itc_token::ThruputToken>;
     Calldata transfer_calldata =
-        x23::serialize(kERC20Address, erc20_meta::entrypoint<u8"transfer">(),
+        x23::serialize(kTokenAddress, token_meta::entrypoint<u8"transfer">(),
                        GasAmount{UINT64_MAX},
-                       erc20_meta::make_calldata<u8"transfer">(
+                       token_meta::make_calldata<u8"transfer">(
                            kWalletBAddress, make_amount(int128_t{deposit_b})));
     Ed25519Signature transfer_sig =
         ed25519_sign(party_a_secret_, transfer_calldata).value();
@@ -712,11 +714,11 @@ TEST_F(PaymentChannelIntegrationTest, CannotDisputeAfterDisputePeriod)
   // Setup
   mint_tokens(kWalletAAddress, deposit_a + deposit_b, party_a_secret_);
   {
-    using erc20_meta = ContractTraitMeta<itc_erc20::ERC20>;
+    using token_meta = ContractTraitMeta<itc_token::ThruputToken>;
     Calldata transfer_calldata =
-        x23::serialize(kERC20Address, erc20_meta::entrypoint<u8"transfer">(),
+        x23::serialize(kTokenAddress, token_meta::entrypoint<u8"transfer">(),
                        GasAmount{UINT64_MAX},
-                       erc20_meta::make_calldata<u8"transfer">(
+                       token_meta::make_calldata<u8"transfer">(
                            kWalletBAddress, make_amount(int128_t{deposit_b})));
     Ed25519Signature transfer_sig =
         ed25519_sign(party_a_secret_, transfer_calldata).value();
@@ -763,11 +765,11 @@ TEST_F(PaymentChannelIntegrationTest, CannotDisputeWithOlderState)
   // Setup
   mint_tokens(kWalletAAddress, deposit_a + deposit_b, party_a_secret_);
   {
-    using erc20_meta = ContractTraitMeta<itc_erc20::ERC20>;
+    using token_meta = ContractTraitMeta<itc_token::ThruputToken>;
     Calldata transfer_calldata =
-        x23::serialize(kERC20Address, erc20_meta::entrypoint<u8"transfer">(),
+        x23::serialize(kTokenAddress, token_meta::entrypoint<u8"transfer">(),
                        GasAmount{UINT64_MAX},
-                       erc20_meta::make_calldata<u8"transfer">(
+                       token_meta::make_calldata<u8"transfer">(
                            kWalletBAddress, make_amount(int128_t{deposit_b})));
     Ed25519Signature transfer_sig =
         ed25519_sign(party_a_secret_, transfer_calldata).value();
@@ -817,11 +819,11 @@ TEST_F(PaymentChannelIntegrationTest, CannotDoubleFinalizeInSameBlock)
   // Setup
   mint_tokens(kWalletAAddress, deposit_a + deposit_b, party_a_secret_);
   {
-    using erc20_meta = ContractTraitMeta<itc_erc20::ERC20>;
+    using token_meta = ContractTraitMeta<itc_token::ThruputToken>;
     Calldata transfer_calldata =
-        x23::serialize(kERC20Address, erc20_meta::entrypoint<u8"transfer">(),
+        x23::serialize(kTokenAddress, token_meta::entrypoint<u8"transfer">(),
                        GasAmount{UINT64_MAX},
-                       erc20_meta::make_calldata<u8"transfer">(
+                       token_meta::make_calldata<u8"transfer">(
                            kWalletBAddress, make_amount(int128_t{deposit_b})));
     Ed25519Signature transfer_sig =
         ed25519_sign(party_a_secret_, transfer_calldata).value();
@@ -874,11 +876,11 @@ TEST_F(PaymentChannelIntegrationTest, CannotJoinTwice)
   // Setup
   mint_tokens(kWalletAAddress, deposit_a + (deposit_b * 2), party_a_secret_);
   {
-    using erc20_meta = ContractTraitMeta<itc_erc20::ERC20>;
+    using token_meta = ContractTraitMeta<itc_token::ThruputToken>;
     Calldata transfer_calldata =
-        x23::serialize(kERC20Address, erc20_meta::entrypoint<u8"transfer">(),
+        x23::serialize(kTokenAddress, token_meta::entrypoint<u8"transfer">(),
                        GasAmount{UINT64_MAX},
-                       erc20_meta::make_calldata<u8"transfer">(
+                       token_meta::make_calldata<u8"transfer">(
                            kWalletBAddress,
                            make_amount(int128_t{deposit_b * 2})));
     Ed25519Signature transfer_sig =
@@ -925,11 +927,11 @@ TEST_F(PaymentChannelIntegrationTest, TwoJoinTxsInSameBlockOneFails)
   // Setup
   mint_tokens(kWalletAAddress, deposit_a + (deposit_b * 2), party_a_secret_);
   {
-    using erc20_meta = ContractTraitMeta<itc_erc20::ERC20>;
+    using token_meta = ContractTraitMeta<itc_token::ThruputToken>;
     Calldata transfer_calldata =
-        x23::serialize(kERC20Address, erc20_meta::entrypoint<u8"transfer">(),
+        x23::serialize(kTokenAddress, token_meta::entrypoint<u8"transfer">(),
                        GasAmount{UINT64_MAX},
-                       erc20_meta::make_calldata<u8"transfer">(
+                       token_meta::make_calldata<u8"transfer">(
                            kWalletBAddress,
                            make_amount(int128_t{deposit_b * 2})));
     Ed25519Signature transfer_sig =

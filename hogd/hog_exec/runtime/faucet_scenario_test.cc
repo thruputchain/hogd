@@ -17,8 +17,8 @@
 #include "built_contracts/drip_faucet.h"
 #include "built_contracts/drip_faucet.hh" // IWYU pragma: keep
 #include "built_contracts/faucet_caller.h"
-#include "built_contracts/itc_erc20.h"
-#include "built_contracts/itc_erc20.hh" // IWYU pragma: keep
+#include "built_contracts/itc_token.h"
+#include "built_contracts/itc_token.hh" // IWYU pragma: keep
 #include "contract.hh"
 #include "exec_result.hh"
 #include "hogd/base/network_config_params.h"
@@ -72,7 +72,7 @@ using wallet_meta = ContractTraitMeta<default_wallet::DefaultWallet>;
 using airdrop_meta = ContractTraitMeta<airdrop_faucet::AirdropFaucet>;
 using drip_meta = ContractTraitMeta<drip_faucet::DripFaucet>;
 using caller_meta = ContractTraitMeta<faucet_caller::FaucetCaller>;
-using erc20_meta = ContractTraitMeta<itc_erc20::ERC20>;
+using token_meta = ContractTraitMeta<itc_token::ThruputToken>;
 using default_wallet::WalletCall;
 using wallet_calls_t = x23::Vec<WalletCall, 4294967295>;
 
@@ -355,8 +355,8 @@ TEST_F(FaucetScenarioTest, AirdropBootstrapsPubkeyAccountsFromZero)
       run_claim_tx(greedy,
                    airdrop_claim_call(std::numeric_limits<int128_t>::min()));
   EXPECT_EQ(greedy_out.status, InvocationFrameStatusCode::Abort);
-  auto expected = x23::serialize_cxs(uint64_t{0xf63c8b1f5e7e2fe0ULL},
-                                     itc_erc20::ERC20Error::NegativeAmount)
+  auto expected = x23::serialize_cxs(uint64_t{0x1919b9fd41187557ULL},
+                                     itc_token::TokenError::NegativeAmount)
                       .value();
   EXPECT_TRUE(std::ranges::equal(greedy_out.buffer, expected));
   EXPECT_EQ(read_total_supply(),
@@ -554,8 +554,8 @@ TEST_F(FaucetScenarioTest, DripFaucetNegativeClaimLeavesBudgetUnchanged)
   ASSERT_EQ(read_total_supply(), 60);
 
   auto negative_amount_error =
-      x23::serialize_cxs(uint64_t{0xf63c8b1f5e7e2fe0ULL},
-                         itc_erc20::ERC20Error::NegativeAmount)
+      x23::serialize_cxs(uint64_t{0x1919b9fd41187557ULL},
+                         itc_token::TokenError::NegativeAmount)
           .value();
   auto overflow_error =
       x23::serialize_cxs(kLibraryExceptionSelector,
@@ -626,8 +626,8 @@ TEST_F(FaucetScenarioTest, AirdropFundsWalletDeployedContractCaller)
   auto funded =
       run_claim_tx(alice,
                    make_wallet_call(kNativeTokenContractAddress,
-                                    erc20_meta::method_id<u8"transfer">(),
-                                    erc20_meta::make_calldata<u8"transfer">(
+                                    token_meta::method_id<u8"transfer">(),
+                                    token_meta::make_calldata<u8"transfer">(
                                         predicted_addr,
                                         make_amount(kDeployFunding))));
   ASSERT_EQ(funded.commit, ExecResult::ExecResultOK);

@@ -7,12 +7,13 @@
 #include <optional>
 #include <string_view>
 #include <tuple>
+#include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <variant>
 
-#include "built_contracts/itc_erc20.h"
-#include "built_contracts/itc_erc20.hh"
+#include "built_contracts/itc_token.h"
+#include "built_contracts/itc_token.hh"
 #include "contract.hh"
 #include "event.hh"
 #include "exec_result.hh"
@@ -41,14 +42,14 @@
 #include "x23/async.h"
 
 //
-// Side-by-side event-parity test: runs the canonical rv32 `itc_erc20` contract
+// Side-by-side event-parity test: runs the canonical rv32 `itc_token` contract
 // and the precompiled native token contract through the same transfer/allowance
 // operations and asserts the emitted events are byte-identical, modulo the
 // emitting contract address.
 //
-// The two implementations share the `itc_erc20::ERC20` trait (and therefore the
-// same method IDs), so a single native wrapper contract can drive either one by
-// taking the target token address as a calldata argument.
+// The two implementations share the `itc_token::ThruputToken` trait (and
+// therefore the same method IDs), so a single native wrapper contract can drive
+// either one by taking the target token address as a calldata argument.
 //
 
 namespace hogd {
@@ -98,16 +99,20 @@ public:
     return std::make_tuple(amount >> 64, amount & 0xffffffffffffffffULL);
   }
 
-  // Invoke `Name` on the ERC20 contract deployed at `target` and require Ok.
+  // Invoke `Name` on the Token contract deployed at `target` and require Ok.
   template<StringLiteral Name, typename... Args>
   static x23::Async<InvokeStatus<void>>
   call_ok(NativeSyscallContext &ctx, ContractAddress target, Args... args)
   {
-    auto client = ContractTraitClient<itc_erc20::ERC20>(target);
+    using Interface = std::conditional_t<
+        Name.get() == u8"initialize", itc_token::FixtureInit,
+        std::conditional_t<Name.get() == u8"mint", itc_token::ThruputTokenMint,
+                           itc_token::ThruputToken>>;
+    auto client = ContractTraitClient<Interface>(target);
     auto r = co_await client.template invoke_opt<Name>(ctx, args...);
     if (!r.has_value() || !r.value().has_value() ||
         !r.value().value().has_value() || !r.value().value().value().is_ok()) {
-      ADD_FAILURE() << "itc_erc20 call did not return Ok: "
+      ADD_FAILURE() << "itc_token call did not return Ok: "
                     << std::string_view(reinterpret_cast<const char *>(
                                             Name.get().data()),
                                         Name.get().size());
@@ -116,40 +121,40 @@ public:
     co_return InvokeStatus<void>{};
   }
 
-  // Invoke `Name` on the ERC20 contract deployed at `target` and require a
+  // Invoke `Name` on the Token contract deployed at `target` and require a
   // contract-level rejection carrying exactly `expected`: the child frame
-  // must abort with that itc_erc20 error, rather than succeeding, faulting,
+  // must abort with that itc_token error, rather than succeeding, faulting,
   // or reporting some other error. A library exception or an abort payload
-  // that does not parse as an itc_erc20 exception lands in a different
+  // that does not parse as an itc_token exception lands in a different
   // ContractErrorType alternative and is rejected here too.
   template<StringLiteral Name, typename... Args>
   static x23::Async<InvokeStatus<void>>
   call_expect_err(NativeSyscallContext &ctx, ContractAddress target,
-                  itc_erc20::ERC20Error expected, Args... args)
+                  itc_token::TokenError expected, Args... args)
   {
     auto name_str =
         std::string_view(reinterpret_cast<const char *>(Name.get().data()),
                          Name.get().size());
-    auto client = ContractTraitClient<itc_erc20::ERC20>(target);
+    auto client = ContractTraitClient<itc_token::ThruputToken>(target);
     auto r = co_await client.template invoke_opt<Name>(ctx, args...);
     if (!r.has_value() || !r.value().has_value() ||
         !r.value().value().has_value()) {
-      ADD_FAILURE() << "itc_erc20 call faulted instead of returning an ERC20 "
+      ADD_FAILURE() << "itc_token call faulted instead of returning a Token "
                        "error: "
                     << name_str;
       co_return InvokeError{InvokeErrorCode::Deterministic};
     }
     auto const &result = r.value().value().value();
     if (result.is_ok()) {
-      ADD_FAILURE() << "itc_erc20 call unexpectedly returned Ok: " << name_str;
+      ADD_FAILURE() << "itc_token call unexpectedly returned Ok: " << name_str;
       co_return InvokeError{InvokeErrorCode::Deterministic};
     }
     auto reported = std::visit(
-        [](auto const &exception) -> std::optional<itc_erc20::ERC20Error> {
+        [](auto const &exception) -> std::optional<itc_token::TokenError> {
           if constexpr (requires {
                           {
                             exception.exn
-                          } -> std::convertible_to<itc_erc20::ERC20Error>;
+                          } -> std::convertible_to<itc_token::TokenError>;
                         }) {
             return exception.exn;
           }
@@ -159,13 +164,13 @@ public:
         },
         result.err().variant_);
     if (!reported.has_value()) {
-      ADD_FAILURE() << "itc_erc20 call aborted without a decodable itc_erc20 "
+      ADD_FAILURE() << "itc_token call aborted without a decodable itc_token "
                        "exception: "
                     << name_str;
       co_return InvokeError{InvokeErrorCode::Deterministic};
     }
     if (*reported != expected) {
-      ADD_FAILURE() << "itc_erc20 call reported error "
+      ADD_FAILURE() << "itc_token call reported error "
                     << static_cast<int>(*reported) << ", expected "
                     << static_cast<int>(expected) << ": " << name_str;
       co_return InvokeError{InvokeErrorCode::Deterministic};
@@ -176,8 +181,8 @@ public:
 protected:
   void SetUp() override
   {
-    // Deploy the canonical rv32 itc_erc20 contract.
-    using meta = ContractTraitMeta<itc_erc20::ERC20>;
+    // Deploy the canonical rv32 itc_token contract.
+    using meta = ContractTraitMeta<itc_token::ThruputToken>;
     auto rv32_contract = meta::load_rv32();
     write_contract(rv32_contract);
     write_deployment(kRv32Token, rv32_contract);
@@ -192,7 +197,7 @@ protected:
     setup_grant_storage_token(kNativeTokenContractAddress, 10'000'000);
 
     // Build the wrapper contract. Each method takes the target token address as
-    // its sole calldata argument and drives the shared ERC20 trait.
+    // its sole calldata argument and drives the shared Token trait.
     NativeContractBuilder builder;
     builder.add<NativeContractBuilder::kDefaultSerializationFormat>(
         kMethodTransfer,
@@ -246,7 +251,7 @@ protected:
         [](NativeSyscallContext &ctx,
            ContractAddress target) -> x23::Async<InvokeStatus<void>> {
           auto rejected = co_await call_expect_err<u8"adjust_allowance">(
-              ctx, target, itc_erc20::ERC20Error::TooLarge, kSpender,
+              ctx, target, itc_token::TokenError::TooLarge, kSpender,
               make_difference(-kAllowanceAmount));
           if (!rejected.has_value()) {
             co_return rejected.error();
@@ -387,7 +392,7 @@ protected:
 TEST_F(NativeRv32TokenEventParityTest,
        TransferAllowanceEventsMatchRv32AndNative)
 {
-  // --- rv32 itc_erc20: initialize + mint to Alice, then the three ops. ---
+  // --- rv32 itc_token: initialize + mint to Alice, then the three ops. ---
   run_setup(kMethodInitialize, kAlice, kRv32Token);
   run_setup(kMethodMint, kAlice, kRv32Token);
   auto rv32_transfer = run_op(kMethodTransfer, kAlice, kRv32Token);
@@ -414,15 +419,15 @@ TEST_F(NativeRv32TokenEventParityTest,
                       "transfer_from");
 }
 
-// Mint events: a supply change is its own event on thruput-erc20-if, not a
+// Mint events: a supply change is its own event on thruput-token-if, not a
 // Transfer from the zero address, so a mint emits Mint(receiver) with two
-// topics, byte-identically on the rv32 itc_erc20 and the native precompile
+// topics, byte-identically on the rv32 itc_token and the native precompile
 // (modulo the emitting contract address). Both run from the genesis root
 // address: the native token's mint is gated on it, and the rv32 token is
 // initialized with it as owner so the same caller passes both gates.
 TEST_F(NativeRv32TokenEventParityTest, MintEventsMatchRv32AndNative)
 {
-  // --- rv32 itc_erc20: initialize with the genesis root as owner. ---
+  // --- rv32 itc_token: initialize with the genesis root as owner. ---
   run_setup(kMethodInitializeGenesisRoot, kAlice, kRv32Token);
   auto rv32_mint = run_op(kMethodMint, kGenesisRootContractAddress, kRv32Token);
 
@@ -453,7 +458,7 @@ TEST_F(NativeRv32TokenEventParityTest, MintEventsMatchRv32AndNative)
 TEST_F(NativeRv32TokenEventParityTest,
        NettedNegativeAllowanceChangeEmitsOnlyTheValidEvent)
 {
-  // --- rv32 itc_erc20: initialize (no balance needed for allowances). ---
+  // --- rv32 itc_token: initialize (no balance needed for allowances). ---
   run_setup(kMethodInitialize, kAlice, kRv32Token);
   auto rv32_adjustment =
       run_op(kMethodNettedNegativeAllowanceChange, kAlice, kRv32Token);

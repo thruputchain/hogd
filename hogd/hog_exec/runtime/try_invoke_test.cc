@@ -12,7 +12,7 @@
 #include <utility>
 #include <vector>
 
-#include "built_contracts/itc_erc20.h"
+#include "built_contracts/itc_token.h"
 #include "db_conflict.hh"
 #include "exec_result.hh"
 #include "ffi_enums.hh"
@@ -2724,7 +2724,7 @@ TEST_F(TryInvokeTest, TransferAndUseStorageWithinTransaction)
       [token_contract_addr, receiver_addr, write_cost, replay_reserve](
           NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
         auto native_token_client =
-            ContractTraitClient<itc_erc20::ERC20>(token_contract_addr);
+            ContractTraitClient<itc_token::ThruputToken>(token_contract_addr);
 
         uint128_t amount = write_cost;
 

@@ -179,8 +179,8 @@ endfunction()
 add_contract_group(core
   integration_test_contracts/default_wallet
   integration_test_contracts/genesis_root
-  integration_test_contracts/itc_erc20
-  local_test_contracts/itc_erc20_permit
+  integration_test_contracts/itc_token
+  local_test_contracts/itc_token_permit
 )
 
 # test: contracts only tests, benchmarks and loadgen use.
@@ -219,7 +219,7 @@ add_contract_group(test
   local_test_contracts/airdrop_faucet
   local_test_contracts/auth_weight_test
   local_test_contracts/drip_faucet
-  local_test_contracts/erc165_probe
+  local_test_contracts/interface_discovery_probe
   local_test_contracts/faucet_caller
   local_test_contracts/input_alias_test
   local_test_contracts/invoke_malformed_tokens_test

@@ -19,9 +19,9 @@ BUILD_DIR=$1
 ./scripts/make_metric_file.sh fibonacci-codesize-rv32 $GIT_branch $GIT_commit $GIT_commit_time
 ./scripts/metrics/codesize.sh $BUILD_DIR fibonacci >metrics_history/metrics/fibonacci-codesize-rv32/$GIT_branch/${GIT_commit_time}_$GIT_commit
 
-## itc_erc20.rv32a
-./scripts/make_metric_file.sh erc20-codesize-rv32 $GIT_branch $GIT_commit $GIT_commit_time
-./scripts/metrics/codesize.sh $BUILD_DIR itc_erc20 >metrics_history/metrics/erc20-codesize-rv32/$GIT_branch/${GIT_commit_time}_$GIT_commit
+## itc_token.rv32a
+./scripts/make_metric_file.sh token-codesize-rv32 $GIT_branch $GIT_commit $GIT_commit_time
+./scripts/metrics/codesize.sh $BUILD_DIR itc_token >metrics_history/metrics/token-codesize-rv32/$GIT_branch/${GIT_commit_time}_$GIT_commit
 
 # Performance metrics
 ## hog_db_bench (roundrobin_payments)

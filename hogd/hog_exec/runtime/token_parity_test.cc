@@ -12,13 +12,14 @@
 #include <span>
 #include <string>
 #include <tuple>
+#include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <variant>
 #include <vector>
 
-#include "built_contracts/itc_erc20.h"
-#include "built_contracts/itc_erc20.hh"
+#include "built_contracts/itc_token.h"
+#include "built_contracts/itc_token.hh"
 #include "contract.hh"
 #include "exec_result.hh"
 #include "ffi_enums.hh"
@@ -58,9 +59,9 @@ namespace hogd {
 namespace {
 
 // All storage costs are zeroed for these tests. The native-token precompile and
-// the RV32 itc_erc20 charge storage differently (native balance_cost vs plain
+// the RV32 itc_token charge storage differently (native balance_cost vs plain
 // nnint_cost on a contract-data key), and that difference is deliberately out
-// of scope here: parity is about ERC20 *semantics*, not storage-cost
+// of scope here: parity is about Token *semantics*, not storage-cost
 // accounting. Zeroing costs keeps a divergence in storage pricing from showing
 // up as a spurious commit-time difference between the two backends.
 StorageCostModelXdr
@@ -79,34 +80,38 @@ zero_cost_model_xdr()
   };
 }
 
-using erc20_meta = ContractTraitMeta<itc_erc20::ERC20>;
+using token_meta = ContractTraitMeta<itc_token::ThruputToken>;
+template<StringLiteral Name>
+using operation_meta = ContractTraitMeta<
+    std::conditional_t<Name.get() == u8"mint", itc_token::ThruputTokenMint,
+                       itc_token::ThruputToken>>;
 
-// A captured ERC20 call outcome: a tag byte, the child frame status, and the
+// A captured Token call outcome: a tag byte, the child frame status, and the
 // literal bytes the callee returned or aborted with. Comparing this whole
 // record byte-for-byte across the two backends covers both the return path
-// (the encoded Result<void, ERC20Error> variant) and the abort path (the
+// (the encoded Result<void, TokenError> variant) and the abort path (the
 // literal bytes a manual revert / fault leaves behind).
 using CapturedRecord = std::vector<uint8_t>;
 
-// The itc_erc20 error carried by a decoded contract Result, or nullopt when
-// the result is Ok or the abort payload was not an itc_erc20 exception (a
+// The itc_token error carried by a decoded contract Result, or nullopt when
+// the result is Ok or the abort payload was not an itc_token exception (a
 // library exception, or a body that did not parse -- ContractErrorType keeps
 // those as distinct variant alternatives). Matching on the payload type
 // rather than on a hard-coded selector keeps this honest if the generated
 // exception ever changes shape.
 template<typename ResultT>
-std::optional<itc_erc20::ERC20Error>
-erc20_error_of(ResultT const &result)
+std::optional<itc_token::TokenError>
+token_error_of(ResultT const &result)
 {
   if (result.is_ok()) {
     return std::nullopt;
   }
   return std::visit(
-      [](auto const &exception) -> std::optional<itc_erc20::ERC20Error> {
+      [](auto const &exception) -> std::optional<itc_token::TokenError> {
         if constexpr (requires {
                         {
                           exception.exn
-                        } -> std::convertible_to<itc_erc20::ERC20Error>;
+                        } -> std::convertible_to<itc_token::TokenError>;
                       }) {
           return exception.exn;
         }
@@ -117,13 +122,13 @@ erc20_error_of(ResultT const &result)
       result.err().variant_);
 }
 
-// The itc_erc20 error a captured step aborted with. Returns nullopt unless
-// the step ran a child frame that aborted with a decodable itc_erc20
+// The itc_token error a captured step aborted with. Returns nullopt unless
+// the step ran a child frame that aborted with a decodable itc_token
 // exception -- so callers pin *which* error a rejection reported, not merely
 // that the frame aborted.
 template<StringLiteral Name>
-std::optional<itc_erc20::ERC20Error>
-step_erc20_error(CapturedRecord const &record)
+std::optional<itc_token::TokenError>
+step_token_error(CapturedRecord const &record)
 {
   // [0] is the capture tag (0x00 == a child frame ran), [1] the frame status,
   // and the rest is the literal return/abort payload.
@@ -133,12 +138,12 @@ step_erc20_error(CapturedRecord const &record)
     return std::nullopt;
   }
   auto payload = std::as_bytes(std::span(record.data() + 2, record.size() - 2));
-  auto decoded =
-      erc20_meta::decode_return<Name>(payload, /*manually_reverted=*/true);
+  auto decoded = operation_meta<Name>::template decode_return<Name>(
+      payload, /*manually_reverted=*/true);
   if (!decoded.has_value()) {
     return std::nullopt;
   }
-  return erc20_error_of(*decoded);
+  return token_error_of(*decoded);
 }
 
 // The amount a captured step's child frame returned, or nullopt unless the
@@ -155,8 +160,8 @@ step_ok_amount(CapturedRecord const &record)
     return std::nullopt;
   }
   auto payload = std::as_bytes(std::span(record.data() + 2, record.size() - 2));
-  auto decoded =
-      erc20_meta::decode_return<Name>(payload, /*manually_reverted=*/false);
+  auto decoded = operation_meta<Name>::template decode_return<Name>(
+      payload, /*manually_reverted=*/false);
   if (!decoded.has_value() || !decoded->is_ok()) {
     return std::nullopt;
   }
@@ -166,21 +171,21 @@ step_ok_amount(CapturedRecord const &record)
 
 } // namespace
 
-// Drives the native-token precompile and the RV32 itc_erc20 contract through
-// the same ERC20 operations, capturing each call's commit ExecResult plus the
+// Drives the native-token precompile and the RV32 itc_token contract through
+// the same Token operations, capturing each call's commit ExecResult plus the
 // literal return/abort bytes. The two backends agree byte-for-byte on valid
 // operations, on allowance handling, and on balance checking: the native
 // token's transfer and transfer_from both enforce a strict per-debit check at
-// invoke, just like itc_erc20, returning ERC20Error::TooLarge when
+// invoke, just like itc_token, returning TokenError::TooLarge when
 // amount > available. The *Parity tests guard all of these behaviors, including
 // boundary cases (exact-balance succeeds, one-over aborts) and the reference
 // check order (allowance debit first, then owner debit, then receiver credit)
 // for transfer_from.
 // NOLINTNEXTLINE(misc-use-internal-linkage)
-class Erc20ParityTest : public ::testing::Test,
+class TokenParityTest : public ::testing::Test,
                         public NativeContractTestFramework {
 public:
-  Erc20ParityTest()
+  TokenParityTest()
     : NativeContractTestFramework(
           false, BlockExecutionMode::kBlockExecutionModeProposal,
           /*empty_genesis=*/true,
@@ -241,12 +246,12 @@ protected:
                                                  0xffffffffffffffffULL));
   }
 
-  // Compute the contract-data storage key that itc_erc20 uses for addr's
+  // Compute the contract-data storage key that itc_token uses for addr's
   // balance. The RV32 SDK's .hash() CXS-encodes the tuple (b"balance", addr)
   // and SHA-256s the result. CXS fixed-opaque arrays have no padding, so the
   // preimage is exactly: 7 bytes of "balance" || 32 bytes of addr = 39 bytes.
   static StorageKeyContractData
-  itc_erc20_balance_key(ContractAddress const &addr)
+  itc_token_balance_key(ContractAddress const &addr)
   {
     std::array<uint8_t, 39> preimage{};
     // "balance" in ASCII/UTF-8
@@ -258,10 +263,10 @@ protected:
         sha256(std::span<const uint8_t>(preimage.data(), preimage.size()))};
   }
 
-  // The itc_erc20 allowance key: the CXS encoding of
+  // The itc_token allowance key: the CXS encoding of
   // (b"allowance", owner, spender), 9 + 32 + 32 = 73 bytes, SHA-256'd.
   static StorageKeyContractData
-  itc_erc20_allowance_key(ContractAddress const &owner,
+  itc_token_allowance_key(ContractAddress const &owner,
                           ContractAddress const &spender)
   {
     std::array<uint8_t, 73> preimage{};
@@ -276,7 +281,7 @@ protected:
         sha256(std::span<const uint8_t>(preimage.data(), preimage.size()))};
   }
 
-  // Appends one ERC20 call's outcome to `record`: a tag byte, then either the
+  // Appends one Token call's outcome to `record`: a tag byte, then either the
   // error code that stopped the call, or the child frame status followed by
   // the literal bytes the callee returned or aborted with.
   static x23::Async<void> append_invoke_record(NativeSyscallContext &ctx,
@@ -340,7 +345,7 @@ protected:
     co_return InvokeStatus<void>{};
   }
 
-  // Builds a native "driver" contract whose method 0 invokes `target`'s ERC20
+  // Builds a native "driver" contract whose method 0 invokes `target`'s Token
   // `Name` entrypoint with `args`, then records (tag, frame_status, literal
   // return bytes) into `result_key` so the test can read it back from the DB.
   template<StringLiteral Name, typename... Args>
@@ -348,8 +353,9 @@ protected:
   make_capture_driver(ContractAddress target, StorageKeyContractData result_key,
                       Args... args)
   {
-    auto calldata = erc20_meta::make_calldata<Name>(args...);
-    Runtime::MethodID method_id = erc20_meta::method_id<Name>();
+    auto calldata = operation_meta<Name>::template make_calldata<Name>(args...);
+    Runtime::MethodID method_id =
+        operation_meta<Name>::template method_id<Name>();
     return [target, result_key, method_id, calldata = std::move(calldata)](
                NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
       std::vector<uint8_t> record;
@@ -358,7 +364,7 @@ protected:
     };
   }
 
-  // One ERC20 call in a multi-step capture driver: which contract to call,
+  // One Token call in a multi-step capture driver: which contract to call,
   // with what calldata, and the key its outcome record is written under.
   struct CaptureStep {
     ContractAddress target;
@@ -367,15 +373,16 @@ protected:
     StorageKeyContractData result_key;
   };
 
-  // Builds a CaptureStep invoking `target`'s ERC20 `Name` entrypoint.
+  // Builds a CaptureStep invoking `target`'s Token `Name` entrypoint.
   template<StringLiteral Name, typename... Args>
   static CaptureStep make_step(ContractAddress target,
                                StorageKeyContractData result_key, Args... args)
   {
-    return CaptureStep{.target = target,
-                       .method_id = erc20_meta::method_id<Name>(),
-                       .calldata = erc20_meta::make_calldata<Name>(args...),
-                       .result_key = result_key};
+    return CaptureStep{
+        .target = target,
+        .method_id = operation_meta<Name>::template method_id<Name>(),
+        .calldata = operation_meta<Name>::template make_calldata<Name>(args...),
+        .result_key = result_key};
   }
 
   // Builds a native driver whose method 0 runs every step in order from a
@@ -568,14 +575,14 @@ protected:
     auto rv32_caller =
         std::make_unique<NativeContract>(std::move(rv32_caller_fns));
 
-    // The RV32 admin just initializes itc_erc20 (no balances are involved).
+    // The RV32 admin just initializes itc_token (no balances are involved).
     std::unordered_map<Runtime::MethodID, NativeContract::function_t>
         rv32_admin_fns;
     rv32_admin_fns.emplace(
         0, [](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
-          ContractTraitClient<itc_erc20::ERC20> client(kRv32TokenAddr);
-          auto init =
-              co_await client.invoke_opt<u8"initialize">(ctx, kRv32AdminAddr);
+          auto init = co_await ContractTraitClient<itc_token::FixtureInit>(
+                          kRv32TokenAddr)
+                          .invoke_opt<u8"initialize">(ctx, kRv32AdminAddr);
           if (!init.has_value() || !init.value().has_value()) {
             ADD_FAILURE() << "itc initialize failed";
             co_return InvokeError{InvokeErrorCode::Deterministic};
@@ -607,7 +614,7 @@ protected:
     write_contract(native_token_obj);
     write_deployment(kNativeTokenAddr, native_token_obj);
 
-    auto rv32_token_obj = erc20_meta::load_rv32();
+    auto rv32_token_obj = token_meta::load_rv32();
     EXPECT_TRUE(rv32_token_obj);
     write_contract(rv32_token_obj);
     write_deployment(kRv32TokenAddr, rv32_token_obj);
@@ -677,7 +684,7 @@ protected:
                  ContractAddress spender) -> NativeContract::function_t {
       return [token, spender, amount](
                  NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
-        ContractTraitClient<itc_erc20::ERC20> client(token);
+        ContractTraitClient<itc_token::ThruputToken> client(token);
         auto r = co_await client.invoke_opt<u8"adjust_allowance">(
             ctx, spender, make_difference(amount));
         if (!r.has_value() || !r.value().has_value() ||
@@ -721,21 +728,23 @@ protected:
     auto rv32_owner =
         std::make_unique<NativeContract>(std::move(rv32_owner_fns));
 
-    // The RV32 admin initializes itc_erc20 and mints the owner's balance.
+    // The RV32 admin initializes itc_token and mints the owner's balance.
     std::unordered_map<Runtime::MethodID, NativeContract::function_t>
         rv32_admin_fns;
     rv32_admin_fns.emplace(
         0,
         [amount](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
-          ContractTraitClient<itc_erc20::ERC20> client(kRv32TokenAddr);
-          auto init =
-              co_await client.invoke_opt<u8"initialize">(ctx, kRv32AdminAddr);
+          auto init = co_await ContractTraitClient<itc_token::FixtureInit>(
+                          kRv32TokenAddr)
+                          .invoke_opt<u8"initialize">(ctx, kRv32AdminAddr);
           if (!init.has_value() || !init.value().has_value()) {
             ADD_FAILURE() << "itc initialize failed";
             co_return InvokeError{InvokeErrorCode::Deterministic};
           }
-          auto mint = co_await client.invoke_opt<u8"mint">(ctx, kRv32OwnerAddr,
-                                                           make_amount(amount));
+          auto mint = co_await ContractTraitClient<itc_token::ThruputTokenMint>(
+                          kRv32TokenAddr)
+                          .invoke_opt<u8"mint">(ctx, kRv32OwnerAddr,
+                                                make_amount(amount));
           if (!mint.has_value() || !mint.value().has_value() ||
               !mint.value().value().has_value() ||
               !mint.value().value().value().is_ok()) {
@@ -771,7 +780,7 @@ protected:
     write_contract(native_token_obj);
     write_deployment(kNativeTokenAddr, native_token_obj);
 
-    auto rv32_token_obj = erc20_meta::load_rv32();
+    auto rv32_token_obj = token_meta::load_rv32();
     EXPECT_TRUE(rv32_token_obj);
     write_contract(rv32_token_obj);
     write_deployment(kRv32TokenAddr, rv32_token_obj);
@@ -801,12 +810,12 @@ protected:
   }
 
   // Runs `transfer(receiver, transfer_amount)` against both the native
-  // precompile and the RV32 itc_erc20, with each caller starting from a
+  // precompile and the RV32 itc_token, with each caller starting from a
   // freshly-minted balance of `start_balance`. Pass each caller's own address
   // as the receiver for a self-transfer, or a distinct address for an ordinary
   // transfer. When recipient_start_balance > 0 the receiver is pre-funded on
   // both backends before the transfer runs (native: direct write bypassing the
-  // supply-cap guard; RV32: direct write to the itc_erc20 balance key).
+  // supply-cap guard; RV32: direct write to the itc_token balance key).
   // Returns {native_record, rv32_record}, the byte-for-byte captured outcomes
   // (tag + frame status + literal return/abort bytes).
   std::pair<CapturedRecord, CapturedRecord>
@@ -836,7 +845,7 @@ protected:
     auto rv32_caller =
         std::make_unique<NativeContract>(std::move(rv32_caller_fns));
 
-    // The RV32 admin initializes itc_erc20 (as its own-address owner) and mints
+    // The RV32 admin initializes itc_token (as its own-address owner) and mints
     // the caller's starting balance.
     std::unordered_map<Runtime::MethodID, NativeContract::function_t>
         rv32_admin_fns;
@@ -844,16 +853,17 @@ protected:
         0,
         [start_balance](
             NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
-          ContractTraitClient<itc_erc20::ERC20> client(kRv32TokenAddr);
-          auto init =
-              co_await client.invoke_opt<u8"initialize">(ctx, kRv32AdminAddr);
+          auto init = co_await ContractTraitClient<itc_token::FixtureInit>(
+                          kRv32TokenAddr)
+                          .invoke_opt<u8"initialize">(ctx, kRv32AdminAddr);
           if (!init.has_value() || !init.value().has_value()) {
             ADD_FAILURE() << "itc initialize failed";
             co_return InvokeError{InvokeErrorCode::Deterministic};
           }
-          auto mint =
-              co_await client.invoke_opt<u8"mint">(ctx, kRv32CallerAddr,
-                                                   make_amount(start_balance));
+          auto mint = co_await ContractTraitClient<itc_token::ThruputTokenMint>(
+                          kRv32TokenAddr)
+                          .invoke_opt<u8"mint">(ctx, kRv32CallerAddr,
+                                                make_amount(start_balance));
           if (!mint.has_value() || !mint.value().has_value() ||
               !mint.value().value().has_value() ||
               !mint.value().value().value().is_ok()) {
@@ -887,7 +897,7 @@ protected:
     write_contract(native_token_obj);
     write_deployment(kNativeTokenAddr, native_token_obj);
 
-    auto rv32_token_obj = erc20_meta::load_rv32();
+    auto rv32_token_obj = token_meta::load_rv32();
     EXPECT_TRUE(rv32_token_obj);
     write_contract(rv32_token_obj);
     write_deployment(kRv32TokenAddr, rv32_token_obj);
@@ -916,11 +926,11 @@ protected:
       write_item(make_free_native_token_balance_addrkey(native_receiver),
                  make_nnint_item(recipient_start_balance));
 
-      // RV32: write directly to the itc_erc20 NonnegativeInt balance key,
+      // RV32: write directly to the itc_token NonnegativeInt balance key,
       // bypassing the mint path (which would overflow the total-supply key).
       StorageKey rv32_balance_skey(StorageKeyType::ContractData);
       rv32_balance_skey.contract_data_key() =
-          itc_erc20_balance_key(rv32_receiver);
+          itc_token_balance_key(rv32_receiver);
       write_item(AddressAndKey{.address = kRv32TokenAddr,
                                .key = std::move(rv32_balance_skey)},
                  make_nnint_item(recipient_start_balance));
@@ -948,7 +958,7 @@ protected:
                          int128_t amt) -> NativeContract::function_t {
       return [token, spender, amt](
                  NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
-        ContractTraitClient<itc_erc20::ERC20> client(token);
+        ContractTraitClient<itc_token::ThruputToken> client(token);
         auto r = co_await client.invoke_opt<u8"adjust_allowance">(
             ctx, spender, make_difference(amt));
         if (!r.has_value() || !r.value().has_value() ||
@@ -999,16 +1009,17 @@ protected:
         0,
         [owner_balance](
             NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
-          ContractTraitClient<itc_erc20::ERC20> client(kRv32TokenAddr);
-          auto init =
-              co_await client.invoke_opt<u8"initialize">(ctx, kRv32AdminAddr);
+          auto init = co_await ContractTraitClient<itc_token::FixtureInit>(
+                          kRv32TokenAddr)
+                          .invoke_opt<u8"initialize">(ctx, kRv32AdminAddr);
           if (!init.has_value() || !init.value().has_value()) {
             ADD_FAILURE() << "itc initialize failed";
             co_return InvokeError{InvokeErrorCode::Deterministic};
           }
-          auto mint =
-              co_await client.invoke_opt<u8"mint">(ctx, kRv32OwnerAddr,
-                                                   make_amount(owner_balance));
+          auto mint = co_await ContractTraitClient<itc_token::ThruputTokenMint>(
+                          kRv32TokenAddr)
+                          .invoke_opt<u8"mint">(ctx, kRv32OwnerAddr,
+                                                make_amount(owner_balance));
           if (!mint.has_value() || !mint.value().has_value() ||
               !mint.value().value().has_value() ||
               !mint.value().value().value().is_ok()) {
@@ -1044,7 +1055,7 @@ protected:
     write_contract(native_token_obj);
     write_deployment(kNativeTokenAddr, native_token_obj);
 
-    auto rv32_token_obj = erc20_meta::load_rv32();
+    auto rv32_token_obj = token_meta::load_rv32();
     EXPECT_TRUE(rv32_token_obj);
     write_contract(rv32_token_obj);
     write_deployment(kRv32TokenAddr, rv32_token_obj);
@@ -1092,7 +1103,7 @@ protected:
                          int128_t amt) -> NativeContract::function_t {
       return [token, spender, amt](
                  NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
-        ContractTraitClient<itc_erc20::ERC20> client(token);
+        ContractTraitClient<itc_token::ThruputToken> client(token);
         auto r = co_await client.invoke_opt<u8"adjust_allowance">(
             ctx, spender, make_difference(amt));
         if (!r.has_value() || !r.value().has_value() ||
@@ -1143,16 +1154,17 @@ protected:
         0,
         [owner_balance](
             NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
-          ContractTraitClient<itc_erc20::ERC20> client(kRv32TokenAddr);
-          auto init =
-              co_await client.invoke_opt<u8"initialize">(ctx, kRv32AdminAddr);
+          auto init = co_await ContractTraitClient<itc_token::FixtureInit>(
+                          kRv32TokenAddr)
+                          .invoke_opt<u8"initialize">(ctx, kRv32AdminAddr);
           if (!init.has_value() || !init.value().has_value()) {
             ADD_FAILURE() << "itc initialize failed";
             co_return InvokeError{InvokeErrorCode::Deterministic};
           }
-          auto mint =
-              co_await client.invoke_opt<u8"mint">(ctx, kRv32OwnerAddr,
-                                                   make_amount(owner_balance));
+          auto mint = co_await ContractTraitClient<itc_token::ThruputTokenMint>(
+                          kRv32TokenAddr)
+                          .invoke_opt<u8"mint">(ctx, kRv32OwnerAddr,
+                                                make_amount(owner_balance));
           if (!mint.has_value() || !mint.value().has_value() ||
               !mint.value().value().has_value() ||
               !mint.value().value().value().is_ok()) {
@@ -1188,7 +1200,7 @@ protected:
     write_contract(native_token_obj);
     write_deployment(kNativeTokenAddr, native_token_obj);
 
-    auto rv32_token_obj = erc20_meta::load_rv32();
+    auto rv32_token_obj = token_meta::load_rv32();
     EXPECT_TRUE(rv32_token_obj);
     write_contract(rv32_token_obj);
     write_deployment(kRv32TokenAddr, rv32_token_obj);
@@ -1243,14 +1255,14 @@ protected:
     auto rv32_caller =
         std::make_unique<NativeContract>(std::move(rv32_caller_fns));
 
-    // The RV32 admin just initializes itc_erc20 (no balance needed).
+    // The RV32 admin just initializes itc_token (no balance needed).
     std::unordered_map<Runtime::MethodID, NativeContract::function_t>
         rv32_admin_fns;
     rv32_admin_fns.emplace(
         0, [](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
-          ContractTraitClient<itc_erc20::ERC20> client(kRv32TokenAddr);
-          auto init =
-              co_await client.invoke_opt<u8"initialize">(ctx, kRv32AdminAddr);
+          auto init = co_await ContractTraitClient<itc_token::FixtureInit>(
+                          kRv32TokenAddr)
+                          .invoke_opt<u8"initialize">(ctx, kRv32AdminAddr);
           if (!init.has_value() || !init.value().has_value()) {
             ADD_FAILURE() << "itc initialize failed";
             co_return InvokeError{InvokeErrorCode::Deterministic};
@@ -1282,7 +1294,7 @@ protected:
     write_contract(native_token_obj);
     write_deployment(kNativeTokenAddr, native_token_obj);
 
-    auto rv32_token_obj = erc20_meta::load_rv32();
+    auto rv32_token_obj = token_meta::load_rv32();
     EXPECT_TRUE(rv32_token_obj);
     write_contract(rv32_token_obj);
     write_deployment(kRv32TokenAddr, rv32_token_obj);
@@ -1314,11 +1326,11 @@ protected:
     return keys;
   }
 
-  // Compute the contract-data storage key that itc_erc20 uses for its total
+  // Compute the contract-data storage key that itc_token uses for its total
   // supply: the SDK's .hash() on the bare b"total_supply" byte string. A CXS
   // fixed-opaque array encodes as its raw bytes, so the preimage is exactly
   // the 12 ASCII bytes of "total_supply".
-  static StorageKeyContractData itc_erc20_total_supply_key()
+  static StorageKeyContractData itc_token_total_supply_key()
   {
     // "total_supply" in ASCII/UTF-8
     static constexpr std::array<uint8_t, 12> kTag = {0x74, 0x6f, 0x74, 0x61,
@@ -1345,7 +1357,7 @@ protected:
   void write_rv32_total_supply(int128_t value)
   {
     StorageKey key(StorageKeyType::ContractData);
-    key.contract_data_key() = itc_erc20_total_supply_key();
+    key.contract_data_key() = itc_token_total_supply_key();
     write_item(AddressAndKey{.address = kRv32TokenAddr, .key = std::move(key)},
                make_nnint_item(value));
   }
@@ -1359,7 +1371,7 @@ protected:
   void write_rv32_balance(ContractAddress const &addr, int128_t value)
   {
     StorageKey key(StorageKeyType::ContractData);
-    key.contract_data_key() = itc_erc20_balance_key(addr);
+    key.contract_data_key() = itc_token_balance_key(addr);
     write_item(AddressAndKey{.address = kRv32TokenAddr, .key = std::move(key)},
                make_nnint_item(value));
   }
@@ -1380,7 +1392,7 @@ protected:
   int128_t rv32_balance(ContractAddress const &addr)
   {
     StorageKey key(StorageKeyType::ContractData);
-    key.contract_data_key() = itc_erc20_balance_key(addr);
+    key.contract_data_key() = itc_token_balance_key(addr);
     return read_nnint(
         AddressAndKey{.address = kRv32TokenAddr, .key = std::move(key)});
   }
@@ -1404,7 +1416,7 @@ protected:
                           ContractAddress const &spender)
   {
     StorageKey key(StorageKeyType::ContractData);
-    key.contract_data_key() = itc_erc20_allowance_key(owner, spender);
+    key.contract_data_key() = itc_token_allowance_key(owner, spender);
     return read_nnint(
         AddressAndKey{.address = kRv32TokenAddr, .key = std::move(key)});
   }
@@ -1417,12 +1429,12 @@ protected:
         run_transfer_parity(/*start_balance=*/1'000, amount,
                             kNativeRecipientAddr, kRv32RecipientAddr);
     EXPECT_EQ(native_record, rv32_record)
-        << "native precompile and RV32 itc_erc20 diverged on a negative "
+        << "native precompile and RV32 itc_token diverged on a negative "
            "transfer amount";
-    EXPECT_EQ(step_erc20_error<u8"transfer">(
+    EXPECT_EQ(step_token_error<u8"transfer">(
                   CapturedRecord(native_record.begin() + 1,
                                  native_record.end())),
-              std::optional(itc_erc20::ERC20Error::NegativeAmount));
+              std::optional(itc_token::TokenError::NegativeAmount));
     EXPECT_EQ(native_balance(kNativeCallerAddr), 1'000);
     EXPECT_EQ(rv32_balance(kRv32CallerAddr), 1'000);
     EXPECT_EQ(native_balance(kNativeRecipientAddr), 0);
@@ -1437,12 +1449,12 @@ protected:
     auto [native_record, rv32_record] = run_transfer_from_self_parity(
         /*owner_balance=*/1'000, /*allowance=*/1'000, amount);
     EXPECT_EQ(native_record, rv32_record)
-        << "native precompile and RV32 itc_erc20 diverged on a negative "
+        << "native precompile and RV32 itc_token diverged on a negative "
            "transfer_from amount";
-    EXPECT_EQ(step_erc20_error<u8"transfer_from">(
+    EXPECT_EQ(step_token_error<u8"transfer_from">(
                   CapturedRecord(native_record.begin() + 1,
                                  native_record.end())),
-              std::optional(itc_erc20::ERC20Error::NegativeAmount));
+              std::optional(itc_token::TokenError::NegativeAmount));
     EXPECT_EQ(native_allowance(kNativeOwnerAddr, kNativeSpenderAddr), 1'000);
     EXPECT_EQ(rv32_allowance(kRv32OwnerAddr, kRv32SpenderAddr), 1'000);
     EXPECT_EQ(native_balance(kNativeOwnerAddr), 1'000);
@@ -1453,7 +1465,7 @@ protected:
   // mint is gated on msg_sender == kGenesisRootContractAddress, so
   // the capture driver plays the genesis root: the fixture's genesis is empty,
   // nothing occupies that address, and the test installs its own root
-  // stand-in there (the "custom genesis" of these tests). The rv32 itc_erc20
+  // stand-in there (the "custom genesis" of these tests). The rv32 itc_token
   // is initialized with the genesis root as its owner, so the same caller
   // address passes both backends' owner gates.
   //
@@ -1487,14 +1499,15 @@ protected:
     driver_fns.emplace(1, make_multi_capture_driver(std::move(rv32_steps)));
     auto driver = std::make_unique<NativeContract>(std::move(driver_fns));
 
-    // The RV32 admin initializes itc_erc20 with the genesis root as owner.
+    // The RV32 admin initializes itc_token with the genesis root as owner.
     std::unordered_map<Runtime::MethodID, NativeContract::function_t>
         rv32_admin_fns;
     rv32_admin_fns.emplace(
         0, [](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
-          ContractTraitClient<itc_erc20::ERC20> client(kRv32TokenAddr);
-          auto init = co_await client.invoke_opt<u8"initialize">(
-              ctx, kGenesisRootContractAddress);
+          auto init =
+              co_await ContractTraitClient<itc_token::FixtureInit>(
+                  kRv32TokenAddr)
+                  .invoke_opt<u8"initialize">(ctx, kGenesisRootContractAddress);
           if (!init.has_value() || !init.value().has_value()) {
             ADD_FAILURE() << "itc initialize failed";
             co_return InvokeError{InvokeErrorCode::Deterministic};
@@ -1525,7 +1538,7 @@ protected:
     write_contract(native_token_obj);
     write_deployment(kNativeTokenAddr, native_token_obj);
 
-    auto rv32_token_obj = erc20_meta::load_rv32();
+    auto rv32_token_obj = token_meta::load_rv32();
     EXPECT_TRUE(rv32_token_obj);
     write_contract(rv32_token_obj);
     write_deployment(kRv32TokenAddr, rv32_token_obj);
@@ -1555,37 +1568,37 @@ protected:
 
 // Baseline: an ordinary funded transfer to a distinct recipient. Both backends
 // must accept it and return byte-identical results.
-TEST_F(Erc20ParityTest, FundedTransferToRecipientParity)
+TEST_F(TokenParityTest, FundedTransferToRecipientParity)
 {
   auto [native_record, rv32_record] = run_transfer_parity(
       /*start_balance=*/1'000, /*transfer_amount=*/37, kNativeRecipientAddr,
       kRv32RecipientAddr);
   EXPECT_EQ(native_record, rv32_record)
-      << "native precompile and RV32 itc_erc20 diverged on funded transfer";
+      << "native precompile and RV32 itc_token diverged on funded transfer";
 }
 
 // A funded self-transfer: the caller owns more than it sends to itself. Both
 // backends must accept it and return byte-identical results.
-TEST_F(Erc20ParityTest, FundedSelfTransferParity)
+TEST_F(TokenParityTest, FundedSelfTransferParity)
 {
   auto [native_record, rv32_record] =
       run_transfer_parity(/*start_balance=*/1'000, /*transfer_amount=*/37,
                           kNativeCallerAddr, kRv32CallerAddr);
   EXPECT_EQ(native_record, rv32_record)
-      << "native precompile and RV32 itc_erc20 diverged on funded "
+      << "native precompile and RV32 itc_token diverged on funded "
          "self-transfer";
 }
 
 // Over-balance self-transfer: both backends now reject at invoke with
-// ERC20Error::TooLarge, byte-identically (closes the #2134 behavior; the
-// native token's strict per-debit check matches itc_erc20).
-TEST_F(Erc20ParityTest, OverBalanceSelfTransferParity)
+// TokenError::TooLarge, byte-identically (closes the #2134 behavior; the
+// native token's strict per-debit check matches itc_token).
+TEST_F(TokenParityTest, OverBalanceSelfTransferParity)
 {
   auto [native_record, rv32_record] =
       run_transfer_parity(/*start_balance=*/10, /*transfer_amount=*/100,
                           kNativeCallerAddr, kRv32CallerAddr);
   EXPECT_EQ(native_record, rv32_record)
-      << "native precompile and RV32 itc_erc20 diverged on over-balance "
+      << "native precompile and RV32 itc_token diverged on over-balance "
          "self-transfer";
   ASSERT_GE(rv32_record.size(), 3U);
   EXPECT_EQ(rv32_record[2],
@@ -1596,25 +1609,25 @@ TEST_F(Erc20ParityTest, OverBalanceSelfTransferParity)
 // A funded delegated self-transfer: a spender with sufficient allowance moves
 // tokens from owner to owner, with the owner funded. Both backends must accept
 // it and return byte-identical results.
-TEST_F(Erc20ParityTest, FundedTransferFromSelfParity)
+TEST_F(TokenParityTest, FundedTransferFromSelfParity)
 {
   auto [native_record, rv32_record] = run_transfer_from_self_parity(
       /*owner_balance=*/1'000, /*allowance=*/100, /*transfer_amount=*/37);
   EXPECT_EQ(native_record, rv32_record)
-      << "native precompile and RV32 itc_erc20 diverged on funded "
+      << "native precompile and RV32 itc_token diverged on funded "
          "transfer_from self";
 }
 
 // Over-balance delegated self-transfer: both backends reject at invoke with
-// ERC20Error::TooLarge (byte-identical). That the staged allowance debit
+// TokenError::TooLarge (byte-identical). That the staged allowance debit
 // reverts with the aborted frame is verified in
 // NativeTokenAllowanceTest.OverBalanceTransferFromRevertsAllowanceDebit.
-TEST_F(Erc20ParityTest, OverBalanceTransferFromSelfParity)
+TEST_F(TokenParityTest, OverBalanceTransferFromSelfParity)
 {
   auto [native_record, rv32_record] = run_transfer_from_self_parity(
       /*owner_balance=*/10, /*allowance=*/100, /*transfer_amount=*/100);
   EXPECT_EQ(native_record, rv32_record)
-      << "native precompile and RV32 itc_erc20 diverged on over-balance "
+      << "native precompile and RV32 itc_token diverged on over-balance "
          "transfer_from";
   ASSERT_GE(rv32_record.size(), 3U);
   EXPECT_EQ(rv32_record[2],
@@ -1623,7 +1636,7 @@ TEST_F(Erc20ParityTest, OverBalanceTransferFromSelfParity)
 
 // Boundary: transfer_from of the owner's exact full balance (allowance
 // ample) succeeds on both backends.
-TEST_F(Erc20ParityTest, ExactBalanceTransferFromParity)
+TEST_F(TokenParityTest, ExactBalanceTransferFromParity)
 {
   auto [native_record, rv32_record] = run_transfer_from_self_parity(
       /*owner_balance=*/100, /*allowance=*/200, /*transfer_amount=*/100);
@@ -1634,8 +1647,8 @@ TEST_F(Erc20ParityTest, ExactBalanceTransferFromParity)
 }
 
 // Boundary: one past the owner's balance (allowance ample) aborts on both
-// backends with identical ERC20Error::TooLarge bytes.
-TEST_F(Erc20ParityTest, OneOverBalanceTransferFromParity)
+// backends with identical TokenError::TooLarge bytes.
+TEST_F(TokenParityTest, OneOverBalanceTransferFromParity)
 {
   auto [native_record, rv32_record] = run_transfer_from_self_parity(
       /*owner_balance=*/100, /*allowance=*/200, /*transfer_amount=*/101);
@@ -1649,7 +1662,7 @@ TEST_F(Erc20ParityTest, OneOverBalanceTransferFromParity)
 // backends. (Both legs throw the same TooLarge bytes, so this can't
 // distinguish which leg fired -- the structural ordering below matches the
 // reference so no future error-code split can diverge.)
-TEST_F(Erc20ParityTest, BothInsufficientTransferFromParity)
+TEST_F(TokenParityTest, BothInsufficientTransferFromParity)
 {
   auto [native_record, rv32_record] = run_transfer_from_self_parity(
       /*owner_balance=*/10, /*allowance=*/10, /*transfer_amount=*/100);
@@ -1660,15 +1673,15 @@ TEST_F(Erc20ParityTest, BothInsufficientTransferFromParity)
 }
 
 // An over-balance transfer to a distinct recipient: both backends reject at
-// invoke with ERC20Error::TooLarge, the aborted child stages nothing, and
+// invoke with TokenError::TooLarge, the aborted child stages nothing, and
 // the surrounding transaction commits cleanly on both.
-TEST_F(Erc20ParityTest, OverBalanceTransferToRecipientParity)
+TEST_F(TokenParityTest, OverBalanceTransferToRecipientParity)
 {
   auto [native_record, rv32_record] =
       run_transfer_parity(/*start_balance=*/10, /*transfer_amount=*/100,
                           kNativeRecipientAddr, kRv32RecipientAddr);
   EXPECT_EQ(native_record, rv32_record)
-      << "native precompile and RV32 itc_erc20 diverged on over-balance "
+      << "native precompile and RV32 itc_token diverged on over-balance "
          "transfer to a distinct recipient";
   ASSERT_GE(native_record.size(), 3U);
   EXPECT_EQ(static_cast<ExecResult>(native_record[0]), ExecResult::ExecResultOK)
@@ -1680,13 +1693,13 @@ TEST_F(Erc20ParityTest, OverBalanceTransferToRecipientParity)
 // Boundary: a transfer of the caller's exact full balance lands the balance
 // at exactly zero and SUCCEEDS on both backends (the reference errors only
 // when the resulting total would be < 0).
-TEST_F(Erc20ParityTest, ExactBalanceTransferParity)
+TEST_F(TokenParityTest, ExactBalanceTransferParity)
 {
   auto [native_record, rv32_record] =
       run_transfer_parity(/*start_balance=*/100, /*transfer_amount=*/100,
                           kNativeRecipientAddr, kRv32RecipientAddr);
   EXPECT_EQ(native_record, rv32_record)
-      << "native precompile and RV32 itc_erc20 diverged on exact-balance "
+      << "native precompile and RV32 itc_token diverged on exact-balance "
          "transfer";
   ASSERT_GE(native_record.size(), 3U);
   EXPECT_EQ(native_record[2],
@@ -1695,14 +1708,14 @@ TEST_F(Erc20ParityTest, ExactBalanceTransferParity)
 }
 
 // Boundary: one token over the full balance aborts on both backends with
-// identical ERC20Error::TooLarge bytes.
-TEST_F(Erc20ParityTest, OneOverBalanceTransferParity)
+// identical TokenError::TooLarge bytes.
+TEST_F(TokenParityTest, OneOverBalanceTransferParity)
 {
   auto [native_record, rv32_record] =
       run_transfer_parity(/*start_balance=*/100, /*transfer_amount=*/101,
                           kNativeRecipientAddr, kRv32RecipientAddr);
   EXPECT_EQ(native_record, rv32_record)
-      << "native precompile and RV32 itc_erc20 diverged one past the "
+      << "native precompile and RV32 itc_token diverged one past the "
          "balance boundary";
   ASSERT_GE(native_record.size(), 3U);
   EXPECT_EQ(native_record[2],
@@ -1717,8 +1730,8 @@ TEST_F(Erc20ParityTest, OneOverBalanceTransferParity)
 // artificial state.
 // Native accepts the transfer at invoke; the transaction is then rejected
 // at commit by HogDb's add-capacity bound. RV32 rejects at invoke with
-// ERC20Error::TooLarge. Documented divergence, not a bug.
-TEST_F(Erc20ParityTest, CreditOverflowBeyondSupplyDiverges)
+// TokenError::TooLarge. Documented divergence, not a bug.
+TEST_F(TokenParityTest, CreditOverflowBeyondSupplyDiverges)
 {
   auto [native_record, rv32_record] = run_transfer_parity(
       /*start_balance=*/100, /*transfer_amount=*/1, kNativeRecipientAddr,
@@ -1739,24 +1752,24 @@ TEST_F(Erc20ParityTest, CreditOverflowBeyondSupplyDiverges)
 // A negative amount: both backends reject it with the same NegativeAmount
 // bytes before touching any balance. INT128_MIN is the extreme of the signed
 // decoding and the one amount that cannot be negated.
-TEST_F(Erc20ParityTest, NegativeAmountTransferParity)
+TEST_F(TokenParityTest, NegativeAmountTransferParity)
 {
   expect_negative_transfer_rejected(-1);
 }
 
-TEST_F(Erc20ParityTest, MinimumAmountTransferParity)
+TEST_F(TokenParityTest, MinimumAmountTransferParity)
 {
   expect_negative_transfer_rejected(std::numeric_limits<int128_t>::min());
 }
 
 // A negative transfer_from amount: both backends abort with NegativeAmount
 // before the allowance debit, so a negative amount cannot raise an allowance.
-TEST_F(Erc20ParityTest, NegativeAmountTransferFromParity)
+TEST_F(TokenParityTest, NegativeAmountTransferFromParity)
 {
   expect_negative_transfer_from_rejected(-1);
 }
 
-TEST_F(Erc20ParityTest, MinimumAmountTransferFromParity)
+TEST_F(TokenParityTest, MinimumAmountTransferFromParity)
 {
   expect_negative_transfer_from_rejected(std::numeric_limits<int128_t>::min());
 }
@@ -1764,51 +1777,51 @@ TEST_F(Erc20ParityTest, MinimumAmountTransferFromParity)
 // transfer_from with sufficient balance but insufficient allowance. Both
 // allowance and balance debits are strict (invoke-time TooLarge rejection);
 // this test pins the allowance leg's byte-identical rejection between the
-// native precompile and the RV32 itc_erc20 reference.
-TEST_F(Erc20ParityTest, InsufficientAllowanceTransferFromParity)
+// native precompile and the RV32 itc_token reference.
+TEST_F(TokenParityTest, InsufficientAllowanceTransferFromParity)
 {
   auto [native_record, rv32_record] = run_transfer_from_self_parity(
       /*owner_balance=*/1'000, /*allowance=*/10, /*transfer_amount=*/100);
   EXPECT_EQ(native_record, rv32_record)
-      << "native precompile and RV32 itc_erc20 diverged on insufficient-"
+      << "native precompile and RV32 itc_token diverged on insufficient-"
          "allowance transfer_from";
 }
 
 // A funded transfer to the all-zero address. The native-token precompile treats
 // the zero address as an ordinary recipient (issue #2135, characterized as
-// working-as-intended), and itc_erc20 has no zero-recipient guard either, so
+// working-as-intended), and itc_token has no zero-recipient guard either, so
 // both should accept it identically. This locks in that agreement.
-TEST_F(Erc20ParityTest, TransferToZeroAddressParity)
+TEST_F(TokenParityTest, TransferToZeroAddressParity)
 {
   auto [native_record, rv32_record] =
       run_transfer_parity(/*start_balance=*/1'000, /*transfer_amount=*/37,
                           ContractAddress{}, ContractAddress{});
   EXPECT_EQ(native_record, rv32_record)
-      << "native precompile and RV32 itc_erc20 diverged on transfer to the "
+      << "native precompile and RV32 itc_token diverged on transfer to the "
          "zero address";
 }
 
 // A zero-amount funded transfer. A no-op move that both backends should accept
 // identically (including any emitted Transfer event).
-TEST_F(Erc20ParityTest, ZeroAmountTransferParity)
+TEST_F(TokenParityTest, ZeroAmountTransferParity)
 {
   auto [native_record, rv32_record] =
       run_transfer_parity(/*start_balance=*/1'000, /*transfer_amount=*/0,
                           kNativeRecipientAddr, kRv32RecipientAddr);
   EXPECT_EQ(native_record, rv32_record)
-      << "native precompile and RV32 itc_erc20 diverged on zero-amount "
+      << "native precompile and RV32 itc_token diverged on zero-amount "
          "transfer";
 }
 
 // A funded transfer_from to a distinct recipient: a spender with sufficient
 // allowance moves tokens from owner to a third-party recipient. Both backends
 // must accept it and return byte-identical results.
-TEST_F(Erc20ParityTest, FundedTransferFromToRecipientParity)
+TEST_F(TokenParityTest, FundedTransferFromToRecipientParity)
 {
   auto [native_record, rv32_record] = run_transfer_from_parity(
       /*owner_balance=*/1'000, /*allowance=*/200, /*transfer_amount=*/100);
   EXPECT_EQ(native_record, rv32_record)
-      << "native precompile and RV32 itc_erc20 diverged on funded "
+      << "native precompile and RV32 itc_token diverged on funded "
          "transfer_from to a distinct recipient";
   ASSERT_GE(native_record.size(), 3U);
   EXPECT_EQ(native_record[2],
@@ -1816,13 +1829,13 @@ TEST_F(Erc20ParityTest, FundedTransferFromToRecipientParity)
 }
 
 // One past the owner balance in a transfer_from to a distinct recipient: both
-// backends reject at invoke with ERC20Error::TooLarge, byte-identically.
-TEST_F(Erc20ParityTest, OneOverBalanceTransferFromToRecipientParity)
+// backends reject at invoke with TokenError::TooLarge, byte-identically.
+TEST_F(TokenParityTest, OneOverBalanceTransferFromToRecipientParity)
 {
   auto [native_record, rv32_record] = run_transfer_from_parity(
       /*owner_balance=*/100, /*allowance=*/200, /*transfer_amount=*/101);
   EXPECT_EQ(native_record, rv32_record)
-      << "native precompile and RV32 itc_erc20 diverged one past the "
+      << "native precompile and RV32 itc_token diverged one past the "
          "balance boundary on transfer_from to a distinct recipient";
   ASSERT_GE(native_record.size(), 3U);
   EXPECT_EQ(native_record[2],
@@ -1835,13 +1848,13 @@ TEST_F(Erc20ParityTest, OneOverBalanceTransferFromToRecipientParity)
 // Transfer(owner, zero, amount) event is emitted. This locks in that the two
 // implementations agree on the delegated path too (the amendment in that
 // issue).
-TEST_F(Erc20ParityTest, TransferFromToZeroAddressParity)
+TEST_F(TokenParityTest, TransferFromToZeroAddressParity)
 {
   auto [native_record, rv32_record] = run_transfer_from_parity(
       /*owner_balance=*/1'000, /*allowance=*/200, /*transfer_amount=*/100,
       ContractAddress{}, ContractAddress{});
   EXPECT_EQ(native_record, rv32_record)
-      << "native precompile and RV32 itc_erc20 diverged on transfer_from to "
+      << "native precompile and RV32 itc_token diverged on transfer_from to "
          "the zero address";
   ASSERT_GE(native_record.size(), 3U);
   EXPECT_EQ(native_record[2],
@@ -1865,12 +1878,12 @@ TEST_F(Erc20ParityTest, TransferFromToZeroAddressParity)
 }
 
 // Self-allowance grants succeed on both backends.
-TEST_F(Erc20ParityTest, AdjustAllowanceToSelfParity)
+TEST_F(TokenParityTest, AdjustAllowanceToSelfParity)
 {
   auto [native_record, rv32_record] =
       run_adjust_allowance_self_parity(/*amount=*/100);
   EXPECT_EQ(native_record, rv32_record)
-      << "native precompile and RV32 itc_erc20 diverged on adjust_allowance "
+      << "native precompile and RV32 itc_token diverged on adjust_allowance "
          "to self";
   ASSERT_GE(native_record.size(), 3U);
   EXPECT_EQ(static_cast<ExecResult>(native_record[0]),
@@ -1881,12 +1894,12 @@ TEST_F(Erc20ParityTest, AdjustAllowanceToSelfParity)
 
 // hogd#1918: a failed decrement must not be staged for a later grant to offset.
 // The event counterpart is NettedNegativeAllowanceChangeEmitsOnlyTheValidEvent.
-TEST_F(Erc20ParityTest, NegativeAllowanceNettingParity)
+TEST_F(TokenParityTest, NegativeAllowanceNettingParity)
 {
   auto [native_outcome, rv32_outcome] =
       run_allowance_netting_parity(/*magnitude=*/100);
   EXPECT_EQ(native_outcome, rv32_outcome)
-      << "native precompile and RV32 itc_erc20 diverged on a netted negative "
+      << "native precompile and RV32 itc_token diverged on a netted negative "
          "allowance adjustment";
 
   auto const &[commit, records] = rv32_outcome;
@@ -1901,8 +1914,8 @@ TEST_F(Erc20ParityTest, NegativeAllowanceNettingParity)
   EXPECT_EQ(records[0][1],
             static_cast<uint8_t>(InvocationFrameStatusCode::Abort))
       << "a decrement below a fresh allowance must abort at invoke";
-  EXPECT_EQ(step_erc20_error<u8"adjust_allowance">(records[0]),
-            std::optional(itc_erc20::ERC20Error::TooLarge))
+  EXPECT_EQ(step_token_error<u8"adjust_allowance">(records[0]),
+            std::optional(itc_token::TokenError::TooLarge))
       << "the rejected decrement must abort with a decodable TooLarge";
 
   // Step 1: the sibling increment is unaffected by the aborted decrement.
@@ -1928,15 +1941,15 @@ TEST_F(Erc20ParityTest, NegativeAllowanceNettingParity)
 // transfers `amount` to an owner and then, as a sibling call in the same
 // transaction, pulls the same `amount` back via an allowance the owner granted
 // it. The compensating credit must not rescue the unfunded debit: both
-// backends reject the first transfer at invoke (ERC20Error::TooLarge),
+// backends reject the first transfer at invoke (TokenError::TooLarge),
 // byte-identically, and the delegated transfer that follows still succeeds, so
 // the tokens end up with the caller and the owner is left at zero.
-TEST_F(Erc20ParityTest, UnfundedTransferNettedByLaterCreditParity)
+TEST_F(TokenParityTest, UnfundedTransferNettedByLaterCreditParity)
 {
   auto [native_outcome, rv32_outcome] =
       run_unfunded_transfer_netting_parity(/*amount=*/100);
   EXPECT_EQ(native_outcome, rv32_outcome)
-      << "native precompile and RV32 itc_erc20 diverged on an unfunded "
+      << "native precompile and RV32 itc_token diverged on an unfunded "
          "transfer netted by a later credit";
 
   auto const &[commit, records] = rv32_outcome;
@@ -1952,8 +1965,8 @@ TEST_F(Erc20ParityTest, UnfundedTransferNettedByLaterCreditParity)
   EXPECT_EQ(records[0][1],
             static_cast<uint8_t>(InvocationFrameStatusCode::Abort))
       << "a transfer from a zero balance must abort at invoke";
-  EXPECT_EQ(step_erc20_error<u8"transfer">(records[0]),
-            std::optional(itc_erc20::ERC20Error::TooLarge))
+  EXPECT_EQ(step_token_error<u8"transfer">(records[0]),
+            std::optional(itc_token::TokenError::TooLarge))
       << "the unfunded transfer must abort with a decodable TooLarge";
 
   // Step 1: the delegated pull is a legitimate, fully-funded transfer.
@@ -1986,14 +1999,14 @@ TEST_F(Erc20ParityTest, UnfundedTransferNettedByLaterCreditParity)
 // Mint parity. The native token's mint is only callable by the
 // genesis root contract, so these tests deploy the capture driver AT the
 // genesis root address (empty test genesis; see run_mint_parity) and
-// initialize the rv32 itc_erc20 with the genesis root as its owner, so the
+// initialize the rv32 itc_token with the genesis root as its owner, so the
 // same caller passes both backends' owner gates.
 // ---------------------------------------------------------------------------
 
 // Baseline: an authorized mint to a fresh recipient. Both backends accept it
 // byte-identically, and the committed supply and balance equal the minted
 // amount.
-TEST_F(Erc20ParityTest, FundedMintParity)
+TEST_F(TokenParityTest, FundedMintParity)
 {
   auto nk = make_result_keys("native_step", 3);
   auto rk = make_result_keys("rv32_step", 3);
@@ -2008,7 +2021,7 @@ TEST_F(Erc20ParityTest, FundedMintParity)
       run_mint_parity(steps(kNativeTokenAddr, kNativeRecipientAddr, nk),
                       steps(kRv32TokenAddr, kRv32RecipientAddr, rk));
   EXPECT_EQ(native_outcome, rv32_outcome)
-      << "native precompile and RV32 itc_erc20 diverged on an authorized mint";
+      << "native precompile and RV32 itc_token diverged on an authorized mint";
 
   auto const &[commit, records] = rv32_outcome;
   EXPECT_EQ(commit, ExecResult::ExecResultOK);
@@ -2025,7 +2038,7 @@ TEST_F(Erc20ParityTest, FundedMintParity)
 
 // A zero-amount mint: a no-op credit both backends accept identically
 // (including the zero-amount Mint event path).
-TEST_F(Erc20ParityTest, ZeroAmountMintParity)
+TEST_F(TokenParityTest, ZeroAmountMintParity)
 {
   auto nk = make_result_keys("native_step", 3);
   auto rk = make_result_keys("rv32_step", 3);
@@ -2040,7 +2053,7 @@ TEST_F(Erc20ParityTest, ZeroAmountMintParity)
       run_mint_parity(steps(kNativeTokenAddr, kNativeRecipientAddr, nk),
                       steps(kRv32TokenAddr, kRv32RecipientAddr, rk));
   EXPECT_EQ(native_outcome, rv32_outcome)
-      << "native precompile and RV32 itc_erc20 diverged on a zero-amount mint";
+      << "native precompile and RV32 itc_token diverged on a zero-amount mint";
 
   auto const &[commit, records] = rv32_outcome;
   EXPECT_EQ(commit, ExecResult::ExecResultOK);
@@ -2054,7 +2067,7 @@ TEST_F(Erc20ParityTest, ZeroAmountMintParity)
 
 // A negative amount: both backends reject the mint with the same
 // NegativeAmount bytes, staging nothing.
-TEST_F(Erc20ParityTest, NegativeAmountMintParity)
+TEST_F(TokenParityTest, NegativeAmountMintParity)
 {
   auto nk = make_result_keys("native_step", 3);
   auto rk = make_result_keys("rv32_step", 3);
@@ -2070,15 +2083,15 @@ TEST_F(Erc20ParityTest, NegativeAmountMintParity)
       run_mint_parity(steps(kNativeTokenAddr, kNativeRecipientAddr, nk),
                       steps(kRv32TokenAddr, kRv32RecipientAddr, rk));
   EXPECT_EQ(native_outcome, rv32_outcome)
-      << "native precompile and RV32 itc_erc20 diverged on a negative mint "
+      << "native precompile and RV32 itc_token diverged on a negative mint "
          "amount";
 
   auto const &[commit, records] = rv32_outcome;
   EXPECT_EQ(commit, ExecResult::ExecResultOK);
   ASSERT_EQ(records.size(), 3U);
   for (std::size_t i = 0; i < 2; ++i) {
-    EXPECT_EQ(step_erc20_error<u8"mint">(records[i]),
-              std::optional(itc_erc20::ERC20Error::NegativeAmount))
+    EXPECT_EQ(step_token_error<u8"mint">(records[i]),
+              std::optional(itc_token::TokenError::NegativeAmount))
         << "step " << i;
   }
   EXPECT_EQ(step_ok_amount<u8"total_supply">(records[2]),
@@ -2089,7 +2102,7 @@ TEST_F(Erc20ParityTest, NegativeAmountMintParity)
 // signed integer, though within the 62 it would for an unsigned one, so it
 // pins the i128 Amount encoding that small values and INT128_MAX both miss --
 // in the mint argument and in the balance and supply returns.
-TEST_F(Erc20ParityTest, AmountAboveTheSignedInlineRangeMintParity)
+TEST_F(TokenParityTest, AmountAboveTheSignedInlineRangeMintParity)
 {
   constexpr int128_t kLarge = int128_t{1} << 69;
   auto nk = make_result_keys("native_step", 3);
@@ -2105,7 +2118,7 @@ TEST_F(Erc20ParityTest, AmountAboveTheSignedInlineRangeMintParity)
       run_mint_parity(steps(kNativeTokenAddr, kNativeRecipientAddr, nk),
                       steps(kRv32TokenAddr, kRv32RecipientAddr, rk));
   EXPECT_EQ(native_outcome, rv32_outcome)
-      << "native precompile and RV32 itc_erc20 diverged on a 2^69 mint";
+      << "native precompile and RV32 itc_token diverged on a 2^69 mint";
 
   auto const &[commit, records] = rv32_outcome;
   EXPECT_EQ(commit, ExecResult::ExecResultOK);
@@ -2125,7 +2138,7 @@ TEST_F(Erc20ParityTest, AmountAboveTheSignedInlineRangeMintParity)
 // unreachable under the supply bound). The credit leg fails on both backends
 // with the same TooLarge bytes -- native's supply pre-read stages nothing, and
 // the reference's strict balance inc fires before its supply add.
-TEST_F(Erc20ParityTest, MintToMaxBalanceRecipientParity)
+TEST_F(TokenParityTest, MintToMaxBalanceRecipientParity)
 {
   auto nk = make_result_keys("native_step", 2);
   auto rk = make_result_keys("rv32_step", 2);
@@ -2145,7 +2158,7 @@ TEST_F(Erc20ParityTest, MintToMaxBalanceRecipientParity)
                            std::numeric_limits<int128_t>::max());
       });
   EXPECT_EQ(native_outcome, rv32_outcome)
-      << "native precompile and RV32 itc_erc20 diverged on a mint credit "
+      << "native precompile and RV32 itc_token diverged on a mint credit "
          "overflowing the recipient balance";
 
   auto const &[commit, records] = rv32_outcome;
@@ -2154,13 +2167,13 @@ TEST_F(Erc20ParityTest, MintToMaxBalanceRecipientParity)
   ASSERT_GE(records[0].size(), 2U);
   EXPECT_EQ(records[0][1],
             static_cast<uint8_t>(InvocationFrameStatusCode::Abort));
-  EXPECT_EQ(step_erc20_error<u8"mint">(records[0]),
-            std::optional(itc_erc20::ERC20Error::TooLarge));
+  EXPECT_EQ(step_token_error<u8"mint">(records[0]),
+            std::optional(itc_token::TokenError::TooLarge));
 }
 
 // A mint from an ordinary (non-genesis-root) caller: both backends reject it
-// with the reference's ERC20Error::MustBeContractOwner, byte-identically.
-TEST_F(Erc20ParityTest, UnauthorizedMintParity)
+// with the reference's TokenError::MustBeContractOwner, byte-identically.
+TEST_F(TokenParityTest, UnauthorizedMintParity)
 {
   auto nk = make_result_keys("native_step", 2);
   auto rk = make_result_keys("rv32_step", 2);
@@ -2175,7 +2188,7 @@ TEST_F(Erc20ParityTest, UnauthorizedMintParity)
                       steps(kRv32TokenAddr, kRv32RecipientAddr, rk),
                       kNativeCallerAddr, kRv32CallerAddr);
   EXPECT_EQ(native_outcome, rv32_outcome)
-      << "native precompile and RV32 itc_erc20 diverged on an unauthorized "
+      << "native precompile and RV32 itc_token diverged on an unauthorized "
          "mint";
 
   auto const &[commit, records] = rv32_outcome;
@@ -2184,8 +2197,8 @@ TEST_F(Erc20ParityTest, UnauthorizedMintParity)
   ASSERT_GE(records[0].size(), 2U);
   EXPECT_EQ(records[0][1],
             static_cast<uint8_t>(InvocationFrameStatusCode::Abort));
-  EXPECT_EQ(step_erc20_error<u8"mint">(records[0]),
-            std::optional(itc_erc20::ERC20Error::MustBeContractOwner));
+  EXPECT_EQ(step_token_error<u8"mint">(records[0]),
+            std::optional(itc_token::TokenError::MustBeContractOwner));
   EXPECT_EQ(step_ok_amount<u8"total_supply">(records[1]),
             std::optional<uint128_t>(0));
 }
@@ -2194,7 +2207,7 @@ TEST_F(Erc20ParityTest, UnauthorizedMintParity)
 // initial empty-state read, two mints to distinct recipients, then reads
 // pinning supply = N + M and the individual balances --
 // byte-identically on both backends.
-TEST_F(Erc20ParityTest, TotalSupplyTracksMintsParity)
+TEST_F(TokenParityTest, TotalSupplyTracksMintsParity)
 {
   auto nk = make_result_keys("native_step", 6);
   auto rk = make_result_keys("rv32_step", 6);
@@ -2213,7 +2226,7 @@ TEST_F(Erc20ParityTest, TotalSupplyTracksMintsParity)
       steps(kNativeTokenAddr, kNativeRecipientAddr, kNativeTfRecipientAddr, nk),
       steps(kRv32TokenAddr, kRv32RecipientAddr, kRv32TfRecipientAddr, rk));
   EXPECT_EQ(native_outcome, rv32_outcome)
-      << "native precompile and RV32 itc_erc20 diverged on supply tracking "
+      << "native precompile and RV32 itc_token diverged on supply tracking "
          "across two mints";
 
   auto const &[commit, records] = rv32_outcome;
@@ -2231,7 +2244,7 @@ TEST_F(Erc20ParityTest, TotalSupplyTracksMintsParity)
 
 // Transferring to the zero address credits an ordinary account and leaves
 // supply untouched (#2135).
-TEST_F(Erc20ParityTest, ZeroRecipientTransferKeepsSupplyParity)
+TEST_F(TokenParityTest, ZeroRecipientTransferKeepsSupplyParity)
 {
   auto nk = make_result_keys("native_step", 6);
   auto rk = make_result_keys("rv32_step", 6);
@@ -2252,7 +2265,7 @@ TEST_F(Erc20ParityTest, ZeroRecipientTransferKeepsSupplyParity)
       run_mint_parity(steps(kNativeTokenAddr, kGenesisRootContractAddress, nk),
                       steps(kRv32TokenAddr, kGenesisRootContractAddress, rk));
   EXPECT_EQ(native_outcome, rv32_outcome)
-      << "native precompile and RV32 itc_erc20 diverged on the supply "
+      << "native precompile and RV32 itc_token diverged on the supply "
          "effect of a zero-recipient transfer";
 
   auto const &[commit, records] = rv32_outcome;
@@ -2284,7 +2297,7 @@ TEST_F(Erc20ParityTest, ZeroRecipientTransferKeepsSupplyParity)
 // (hand-crafted near INT128_MAX): the increment is deferred like the
 // reference's non-strict supply add, the child returns Ok, and the commit
 // rejects the transaction on both backends -- byte-identically.
-TEST_F(Erc20ParityTest, MintSupplyOverflowParity)
+TEST_F(TokenParityTest, MintSupplyOverflowParity)
 {
   auto nk = make_result_keys("native_step", 1);
   auto rk = make_result_keys("rv32_step", 1);
@@ -2301,7 +2314,7 @@ TEST_F(Erc20ParityTest, MintSupplyOverflowParity)
         write_rv32_total_supply(std::numeric_limits<int128_t>::max() - 10);
       });
   EXPECT_EQ(native_outcome, rv32_outcome)
-      << "native precompile and RV32 itc_erc20 diverged on a mint "
+      << "native precompile and RV32 itc_token diverged on a mint "
          "overflowing the committed total supply";
   EXPECT_NE(rv32_outcome.first, ExecResult::ExecResultOK)
       << "the deferred supply increment must be rejected at commit";
@@ -2311,10 +2324,10 @@ TEST_F(Erc20ParityTest, MintSupplyOverflowParity)
 // INT128_MAX followed by a sibling mint of 1 in the same transaction. The
 // second mint's supply increment overflows the accumulated in-tx add, which
 // the reference reports by throwing LibraryExn::NonNegativeIntOverflow (a
-// library abort, not an ERC20 error). The first mint stands, so the
+// library abort, not a Token error). The first mint stands, so the
 // transaction commits with supply INT128_MAX and the step records survive for
 // comparison. Byte-identical on both backends.
-TEST_F(Erc20ParityTest, MintSupplyAccumulatorOverflowParity)
+TEST_F(TokenParityTest, MintSupplyAccumulatorOverflowParity)
 {
   constexpr int128_t kMax = std::numeric_limits<int128_t>::max();
   auto nk = make_result_keys("native_step", 3);
@@ -2331,7 +2344,7 @@ TEST_F(Erc20ParityTest, MintSupplyAccumulatorOverflowParity)
       steps(kNativeTokenAddr, kNativeRecipientAddr, kNativeTfRecipientAddr, nk),
       steps(kRv32TokenAddr, kRv32RecipientAddr, kRv32TfRecipientAddr, rk));
   EXPECT_EQ(native_outcome, rv32_outcome)
-      << "native precompile and RV32 itc_erc20 diverged on an in-tx supply "
+      << "native precompile and RV32 itc_token diverged on an in-tx supply "
          "accumulator overflow";
 
   auto const &[commit, records] = rv32_outcome;
@@ -2345,8 +2358,8 @@ TEST_F(Erc20ParityTest, MintSupplyAccumulatorOverflowParity)
   EXPECT_EQ(records[1][1],
             static_cast<uint8_t>(InvocationFrameStatusCode::Abort))
       << "the accumulator-overflowing mint must abort at invoke";
-  EXPECT_EQ(step_erc20_error<u8"mint">(records[1]), std::nullopt)
-      << "the abort must be a library exception, not an ERC20 error";
+  EXPECT_EQ(step_token_error<u8"mint">(records[1]), std::nullopt)
+      << "the abort must be a library exception, not a Token error";
   EXPECT_EQ(step_ok_amount<u8"total_supply">(records[2]),
             std::optional<uint128_t>(kMax));
 }

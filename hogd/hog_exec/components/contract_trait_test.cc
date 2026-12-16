@@ -91,14 +91,14 @@ static_assert(
 // any execution charset instead of aborting on a non-UTF-8 build.
 namespace {
 struct Utf8CrossCheckTrait {
-  constexpr static std::u8string_view kTraitName = u8"ERC20";
+  constexpr static std::u8string_view kTraitName = u8"ThruputToken";
   constexpr static std::u8string_view kVersion = u8"0.1.4";
   constexpr static auto kExportNames =
       std::array<std::u8string_view, 1>{u8"transfer"};
 
-  // UTF-8-derived source of truth: sha256("ERC20::0.1::transfer")[:8].
+  // UTF-8-derived source of truth: sha256("ThruputToken::0.1::transfer")[:8].
   constexpr static auto kEntrypoints =
-      std::array<uint64_t, 1>{0x63285b3523f9dc3fULL};
+      std::array<uint64_t, 1>{0x0d6f079f53749760ULL};
   constexpr static SerializationFormat kSerializationFormat =
       SerializationFormat::kCxs;
 

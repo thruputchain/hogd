@@ -12,12 +12,12 @@
 
 namespace hogd {
 
-class ERC20ExperimentState : public ExperimentState {
+class TokenExperimentState : public ExperimentState {
 public:
   // [scheme] picks the wallet that signs the payments. Ed25519 drives
   // simple_wallet and MlDsa65 drives simple_wallet_mldsa; both check the
   // owner's signature inside the contract.
-  explicit ERC20ExperimentState(
+  explicit TokenExperimentState(
       const ERC20PaymentsConfig &config,
       CryptographicScheme scheme = CryptographicScheme::Ed25519)
     : config_(config), scheme_(scheme)
@@ -28,7 +28,7 @@ public:
   x23::Async<LoadgenStatus<LoadgenExtension>>
   extend_experiment(uint64_t num_txs, BlockHeight expiry_height) const override;
 
-  ~ERC20ExperimentState() override = default;
+  ~TokenExperimentState() override = default;
 
 private:
   ERC20PaymentsConfig config_;
@@ -38,7 +38,7 @@ private:
   bool check_config_valid() const { return config_.num_addresses >= 2; }
 
   // Outer gas limit for a wallet do_action tx. rv32 meters one gas per
-  // instruction, so the same do_action + cross-called erc20 transfer/mint costs
+  // instruction, so the same do_action + cross-called token transfer/mint costs
   // ~2.4x what the former wasm build did (measured ~29k for a transfer vs
   // ~12k on wasm).
   //
@@ -80,7 +80,7 @@ private:
 
   // Owner wallet is wallet 0
   std::vector<WalletInfo> wallets_;
-  ContractAddress erc20_address_;
+  ContractAddress token_address_;
 };
 
 } // namespace hogd

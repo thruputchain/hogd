@@ -40,7 +40,8 @@ sdk_entrypoint_derivation(std::u8string_view identifier_name,
                           std::u8string_view method_name);
 MethodID sdk_method_id(ContractEntrypointID entry_point_id);
 
-// An SDK interface id: what ERC-165's supports_interface is asked about.
+// An SDK interface id: what InterfaceDiscovery's supports_interface is asked
+// about.
 using InterfaceId = std::array<uint8_t, 8>;
 
 // The interface id the SDK gives a contract trait,

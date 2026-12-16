@@ -4,10 +4,10 @@
 #include <utility>
 
 #include "hogd/base/types.h"
-#include "hogd/loadgen/erc20_basic_auth_experiment.h"
-#include "hogd/loadgen/erc20_experiment.h"
 #include "hogd/loadgen/experiment_state.h"
 #include "hogd/loadgen/status.h"
+#include "hogd/loadgen/token_basic_auth_experiment.h"
+#include "hogd/loadgen/token_experiment.h"
 #include "loadgen.hh"
 #include "types.hh"
 #include "x23/async.h"
@@ -35,10 +35,10 @@ LoadgenRpc::generate_experiment(const ExperimentConfig &config)
 {
   switch (config.experiment_type()) {
   case ExperimentType::kExperimentTypeERC20Payments:
-    return generate_erc20_payments_experiment(config.erc20_payments(),
+    return generate_token_payments_experiment(config.erc20_payments(),
                                               CryptographicScheme::Ed25519);
   case ExperimentType::kExperimentTypeERC20BasicAuthPayments:
-    return register_experiment(std::make_shared<ERC20BasicAuthExperimentState>(
+    return register_experiment(std::make_shared<TokenBasicAuthExperimentState>(
         config.erc20_payments()));
   default:
     return LoadgenResult(LoadgenRPCError::kLoadgenRPCErrorInvalidConfig);
@@ -46,11 +46,11 @@ LoadgenRpc::generate_experiment(const ExperimentConfig &config)
 }
 
 LoadgenResult
-LoadgenRpc::generate_erc20_payments_experiment(
+LoadgenRpc::generate_token_payments_experiment(
     const ERC20PaymentsConfig &config, CryptographicScheme scheme)
 {
   return register_experiment(
-      std::make_shared<ERC20ExperimentState>(config, scheme));
+      std::make_shared<TokenExperimentState>(config, scheme));
 }
 
 x23::Async<LoadgenExtensionResult>

@@ -10,7 +10,7 @@
 #include <unordered_map>
 #include <utility>
 
-#include "built_contracts/itc_erc20.h"
+#include "built_contracts/itc_token.h"
 #include "exec_result.hh"
 #include "ffi_enums.hh"
 #include "hogd/base/network_config_params.h"
@@ -89,8 +89,8 @@ TEST_F(BalanceCostTrackingTest, TransferToNewAddressDeductsBalanceCost)
   std::unordered_map<Runtime::MethodID, NativeContract::function_t> fns;
   fns.emplace(
       0, [](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
-        auto native_token_client =
-            ContractTraitClient<itc_erc20::ERC20>(kNativeTokenContractAddress);
+        auto native_token_client = ContractTraitClient<itc_token::ThruputToken>(
+            kNativeTokenContractAddress);
 
         auto r_transfer = co_await native_token_client.invoke_opt<u8"transfer">(
             ctx, kReceiverAddr,
@@ -181,8 +181,8 @@ TEST_F(BalanceCostTrackingTest, TwoTransfersToSameNewAddressCostOnce)
   std::unordered_map<Runtime::MethodID, NativeContract::function_t> fns;
   fns.emplace(
       0, [](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
-        auto native_token_client =
-            ContractTraitClient<itc_erc20::ERC20>(kNativeTokenContractAddress);
+        auto native_token_client = ContractTraitClient<itc_token::ThruputToken>(
+            kNativeTokenContractAddress);
 
         auto r_transfer = co_await native_token_client.invoke_opt<u8"transfer">(
             ctx, kReceiverAddr,
@@ -197,8 +197,8 @@ TEST_F(BalanceCostTrackingTest, TwoTransfersToSameNewAddressCostOnce)
       });
   fns.emplace(
       1, [](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
-        auto native_token_client =
-            ContractTraitClient<itc_erc20::ERC20>(kNativeTokenContractAddress);
+        auto native_token_client = ContractTraitClient<itc_token::ThruputToken>(
+            kNativeTokenContractAddress);
 
         auto r_transfer = co_await native_token_client.invoke_opt<u8"transfer">(
             ctx, kReceiverAddr,
@@ -323,18 +323,18 @@ TEST_F(BalanceCostTrackingTest, TryInvokeBalanceCostTracking)
       [kFirstTransferAmount, kSecondTransferAmount](
           NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
         auto native_token_addr = kNativeTokenContractAddress;
-        using erc20_meta = ContractTraitMeta<itc_erc20::ERC20>;
+        using token_meta = ContractTraitMeta<itc_token::ThruputToken>;
 
         // 1. Try to transfer (balance_cost - 1) in try_invoke frame -
         // should fail because insufficient to cover balance cost
-        auto calldata1 = erc20_meta::make_calldata<u8"transfer">(
+        auto calldata1 = token_meta::make_calldata<u8"transfer">(
             kReceiverAddr,
             make_amount(static_cast<int128_t>(kFirstTransferAmount)));
         CopyableInvokeOutputs r1_outputs{};
         auto r1 = co_await [&]() -> x23::Async<HostFnStatus<SyscallErrorCode>> {
           CopyableInvokeInputs inputs{
               .entrypoint_id =
-                  sdk_method_id(erc20_meta::entrypoint<u8"transfer">()),
+                  sdk_method_id(token_meta::entrypoint<u8"transfer">()),
               .gas_limit = UINT64_MAX,
               .flags = std::to_underlying(InvokeFlag::TryInvoke),
           };
@@ -360,7 +360,7 @@ TEST_F(BalanceCostTrackingTest, TryInvokeBalanceCostTracking)
         auto r2 = co_await [&]() -> x23::Async<HostFnStatus<SyscallErrorCode>> {
           CopyableInvokeInputs inputs{
               .entrypoint_id =
-                  sdk_method_id(erc20_meta::entrypoint<u8"transfer">()),
+                  sdk_method_id(token_meta::entrypoint<u8"transfer">()),
               .gas_limit = UINT64_MAX,
               .flags = std::to_underlying(InvokeFlag::None),
           };
@@ -380,13 +380,13 @@ TEST_F(BalanceCostTrackingTest, TryInvokeBalanceCostTracking)
 
         // 3. Call transfer again with remainder (1), in try_invoke
         // frame - should succeed
-        auto calldata2 = erc20_meta::make_calldata<u8"transfer">(
+        auto calldata2 = token_meta::make_calldata<u8"transfer">(
             kReceiverAddr,
             make_amount(static_cast<int128_t>(kSecondTransferAmount)));
         auto r3 = co_await [&]() -> x23::Async<HostFnStatus<SyscallErrorCode>> {
           CopyableInvokeInputs inputs{
               .entrypoint_id =
-                  sdk_method_id(erc20_meta::entrypoint<u8"transfer">()),
+                  sdk_method_id(token_meta::entrypoint<u8"transfer">()),
               .gas_limit = UINT64_MAX,
               .flags = std::to_underlying(InvokeFlag::TryInvoke),
           };
@@ -481,7 +481,7 @@ TEST_F(BalanceCostTrackingTest, NegativeBalanceReadbackReturnsDeterministic)
   fns.emplace(
       0, [](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
         auto native_token_addr = kNativeTokenContractAddress;
-        using erc20_meta = ContractTraitMeta<itc_erc20::ERC20>;
+        using token_meta = ContractTraitMeta<itc_token::ThruputToken>;
 
         // The public transfer path is strict now; stage the deferred negative
         // delta directly at the handler layer (the surface #1503 guards) to
@@ -503,13 +503,13 @@ TEST_F(BalanceCostTrackingTest, NegativeBalanceReadbackReturnsDeterministic)
         // Reading sender's balance must now surface as a deterministic
         // fault: the child frame runs but traps, so the invoke syscall returns
         // kSyscallErrorCodeNone with frame_status == Fault.
-        auto calldata_get = erc20_meta::make_calldata<u8"get_balance">();
+        auto calldata_get = token_meta::make_calldata<u8"get_balance">();
         CopyableInvokeOutputs r_get_outputs{};
         auto r_get =
             co_await [&]() -> x23::Async<HostFnStatus<SyscallErrorCode>> {
           CopyableInvokeInputs inputs{
               .entrypoint_id =
-                  sdk_method_id(erc20_meta::entrypoint<u8"get_balance">()),
+                  sdk_method_id(token_meta::entrypoint<u8"get_balance">()),
               .gas_limit = UINT64_MAX,
               .flags = std::to_underlying(InvokeFlag::None),
           };
@@ -585,7 +585,7 @@ TEST_F(BalanceCostTrackingTest,
   fns.emplace(
       0, [](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
         auto native_token_addr = kNativeTokenContractAddress;
-        using erc20_meta = ContractTraitMeta<itc_erc20::ERC20>;
+        using token_meta = ContractTraitMeta<itc_token::ThruputToken>;
 
         // The public transfer path is strict now; stage the deferred negative
         // delta directly at the handler layer (the surface #1503 guards) to
@@ -605,13 +605,13 @@ TEST_F(BalanceCostTrackingTest,
         }
 
         auto calldata_get =
-            erc20_meta::make_calldata<u8"get_balance_of">(kSenderAddr);
+            token_meta::make_calldata<u8"get_balance_of">(kSenderAddr);
         CopyableInvokeOutputs r_get_outputs{};
         auto r_get =
             co_await [&]() -> x23::Async<HostFnStatus<SyscallErrorCode>> {
           CopyableInvokeInputs inputs{
               .entrypoint_id =
-                  sdk_method_id(erc20_meta::entrypoint<u8"get_balance_of">()),
+                  sdk_method_id(token_meta::entrypoint<u8"get_balance_of">()),
               .gas_limit = UINT64_MAX,
               .flags = std::to_underlying(InvokeFlag::None),
           };
@@ -685,16 +685,16 @@ TEST_F(BalanceCostTrackingTest, OverspendTransferAbortsAndBalanceReadsClean)
   fns.emplace(
       0, [](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
         auto native_token_addr = kNativeTokenContractAddress;
-        using erc20_meta = ContractTraitMeta<itc_erc20::ERC20>;
+        using token_meta = ContractTraitMeta<itc_token::ThruputToken>;
 
-        auto calldata_transfer = erc20_meta::make_calldata<u8"transfer">(
+        auto calldata_transfer = token_meta::make_calldata<u8"transfer">(
             kReceiverAddr, make_amount(kTransferAmount));
         CopyableInvokeOutputs transfer_outputs{};
         auto r_transfer =
             co_await [&]() -> x23::Async<HostFnStatus<SyscallErrorCode>> {
           CopyableInvokeInputs inputs{
               .entrypoint_id =
-                  sdk_method_id(erc20_meta::entrypoint<u8"transfer">()),
+                  sdk_method_id(token_meta::entrypoint<u8"transfer">()),
               .gas_limit = UINT64_MAX,
               .flags = std::to_underlying(InvokeFlag::None),
           };
@@ -711,13 +711,13 @@ TEST_F(BalanceCostTrackingTest, OverspendTransferAbortsAndBalanceReadsClean)
 
         // The aborted child staged nothing: reading the balance in the same
         // transaction succeeds (Return, not the #1503 Fault).
-        auto calldata_get = erc20_meta::make_calldata<u8"get_balance">();
+        auto calldata_get = token_meta::make_calldata<u8"get_balance">();
         CopyableInvokeOutputs get_outputs{};
         auto r_get =
             co_await [&]() -> x23::Async<HostFnStatus<SyscallErrorCode>> {
           CopyableInvokeInputs inputs{
               .entrypoint_id =
-                  sdk_method_id(erc20_meta::entrypoint<u8"get_balance">()),
+                  sdk_method_id(token_meta::entrypoint<u8"get_balance">()),
               .gas_limit = UINT64_MAX,
               .flags = std::to_underlying(InvokeFlag::None),
           };
@@ -803,8 +803,8 @@ TEST_F(BalanceCostTrackingTest,
   std::unordered_map<Runtime::MethodID, NativeContract::function_t> fns;
   fns.emplace(
       0, [](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
-        auto client =
-            ContractTraitClient<itc_erc20::ERC20>(kNativeTokenContractAddress);
+        auto client = ContractTraitClient<itc_token::ThruputToken>(
+            kNativeTokenContractAddress);
 
         auto first = co_await client.invoke_opt<u8"transfer">(
             ctx, kReceiverAddr, make_amount(kFirstTransfer));
@@ -920,17 +920,17 @@ TEST_F(BalanceCostTrackingTest, TransferFundedByInTxCreditSucceeds)
   receiver_fns.emplace(
       0, [](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
         auto native_token_addr = kNativeTokenContractAddress;
-        using erc20_meta = ContractTraitMeta<itc_erc20::ERC20>;
+        using token_meta = ContractTraitMeta<itc_token::ThruputToken>;
 
         auto calldata_back =
-            erc20_meta::make_calldata<u8"transfer">(kSenderAddr,
+            token_meta::make_calldata<u8"transfer">(kSenderAddr,
                                                     make_amount(int128_t{50}));
         CopyableInvokeOutputs back_outputs{};
         auto r_back =
             co_await [&]() -> x23::Async<HostFnStatus<SyscallErrorCode>> {
           CopyableInvokeInputs inputs{
               .entrypoint_id =
-                  sdk_method_id(erc20_meta::entrypoint<u8"transfer">()),
+                  sdk_method_id(token_meta::entrypoint<u8"transfer">()),
               .gas_limit = UINT64_MAX,
               .flags = std::to_underlying(InvokeFlag::None),
           };
@@ -955,17 +955,17 @@ TEST_F(BalanceCostTrackingTest, TransferFundedByInTxCreditSucceeds)
   sender_fns.emplace(
       0, [](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
         auto native_token_addr = kNativeTokenContractAddress;
-        using erc20_meta = ContractTraitMeta<itc_erc20::ERC20>;
+        using token_meta = ContractTraitMeta<itc_token::ThruputToken>;
 
         // (a) Transfer to fresh receiver; the amount covers its balance-cost.
-        auto calldata_fwd = erc20_meta::make_calldata<u8"transfer">(
+        auto calldata_fwd = token_meta::make_calldata<u8"transfer">(
             kReceiverAddr, make_amount(kTransferToReceiver));
         CopyableInvokeOutputs fwd_outputs{};
         auto r_fwd =
             co_await [&]() -> x23::Async<HostFnStatus<SyscallErrorCode>> {
           CopyableInvokeInputs inputs{
               .entrypoint_id =
-                  sdk_method_id(erc20_meta::entrypoint<u8"transfer">()),
+                  sdk_method_id(token_meta::entrypoint<u8"transfer">()),
               .gas_limit = UINT64_MAX,
               .flags = std::to_underlying(InvokeFlag::None),
           };
@@ -1070,15 +1070,15 @@ TEST_F(BalanceCostTrackingTest, BalanceReadbackAfterNonOverspendStillSucceeds)
   fns.emplace(
       0, [](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
         auto native_token_addr = kNativeTokenContractAddress;
-        using erc20_meta = ContractTraitMeta<itc_erc20::ERC20>;
+        using token_meta = ContractTraitMeta<itc_token::ThruputToken>;
 
-        auto calldata_transfer = erc20_meta::make_calldata<u8"transfer">(
+        auto calldata_transfer = token_meta::make_calldata<u8"transfer">(
             kReceiverAddr, make_amount(kTransferAmount));
         auto r_transfer =
             co_await [&]() -> x23::Async<HostFnStatus<SyscallErrorCode>> {
           CopyableInvokeInputs inputs{
               .entrypoint_id =
-                  sdk_method_id(erc20_meta::entrypoint<u8"transfer">()),
+                  sdk_method_id(token_meta::entrypoint<u8"transfer">()),
               .gas_limit = UINT64_MAX,
               .flags = std::to_underlying(InvokeFlag::None),
           };
@@ -1093,12 +1093,12 @@ TEST_F(BalanceCostTrackingTest, BalanceReadbackAfterNonOverspendStillSucceeds)
           co_return InvokeError{InvokeErrorCode::Deterministic};
         }
 
-        auto calldata_get = erc20_meta::make_calldata<u8"get_balance">();
+        auto calldata_get = token_meta::make_calldata<u8"get_balance">();
         auto r_get =
             co_await [&]() -> x23::Async<HostFnStatus<SyscallErrorCode>> {
           CopyableInvokeInputs inputs{
               .entrypoint_id =
-                  sdk_method_id(erc20_meta::entrypoint<u8"get_balance">()),
+                  sdk_method_id(token_meta::entrypoint<u8"get_balance">()),
               .gas_limit = UINT64_MAX,
               .flags = std::to_underlying(InvokeFlag::None),
           };
@@ -1178,8 +1178,8 @@ TEST_F(BalanceCostTrackingTest, FreshReceiverInTxReadReturnsGrossAmount)
   std::unordered_map<Runtime::MethodID, NativeContract::function_t> fns;
   fns.emplace(
       0, [](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
-        auto native_token_client =
-            ContractTraitClient<itc_erc20::ERC20>(kNativeTokenContractAddress);
+        auto native_token_client = ContractTraitClient<itc_token::ThruputToken>(
+            kNativeTokenContractAddress);
 
         auto r_transfer = co_await native_token_client.invoke_opt<u8"transfer">(
             ctx, kReceiverAddr, make_amount(kTransferAmount));
@@ -1282,8 +1282,8 @@ TEST_F(BalanceCostTrackingTest,
   std::unordered_map<Runtime::MethodID, NativeContract::function_t> fns;
   fns.emplace(
       0, [](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
-        auto native_token_client =
-            ContractTraitClient<itc_erc20::ERC20>(kNativeTokenContractAddress);
+        auto native_token_client = ContractTraitClient<itc_token::ThruputToken>(
+            kNativeTokenContractAddress);
 
         auto r_transfer = co_await native_token_client.invoke_opt<u8"transfer">(
             ctx, kReceiverAddr, make_amount(kTransferAmount));
@@ -1385,8 +1385,8 @@ TEST_F(BalanceCostTrackingTest, NewBalanceDeltaToSchedulerDeductsBalanceCost)
   std::unordered_map<Runtime::MethodID, NativeContract::function_t> fns;
   fns.emplace(
       0, [](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
-        auto native_token_client =
-            ContractTraitClient<itc_erc20::ERC20>(kNativeTokenContractAddress);
+        auto native_token_client = ContractTraitClient<itc_token::ThruputToken>(
+            kNativeTokenContractAddress);
 
         auto r_transfer = co_await native_token_client.invoke_opt<u8"transfer">(
             ctx, kReceiverAddr,
@@ -1484,8 +1484,8 @@ TEST_F(BalanceCostTrackingTest,
   std::unordered_map<Runtime::MethodID, NativeContract::function_t> fns;
   fns.emplace(
       0, [](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
-        auto client =
-            ContractTraitClient<itc_erc20::ERC20>(kNativeTokenContractAddress);
+        auto client = ContractTraitClient<itc_token::ThruputToken>(
+            kNativeTokenContractAddress);
 
         auto const expected_total_supply = make_amount(int128_t{0});
 
@@ -1611,16 +1611,16 @@ TEST_F(BalanceCostTrackingTest, RepeatTransfersChargeForBothBalanceMutations)
   std::unordered_map<Runtime::MethodID, NativeContract::function_t> fns;
   fns.emplace(
       0, [](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
-        using erc20_meta = ContractTraitMeta<itc_erc20::ERC20>;
+        using token_meta = ContractTraitMeta<itc_token::ThruputToken>;
 
-        auto calldata = erc20_meta::make_calldata<u8"transfer">(
+        auto calldata = token_meta::make_calldata<u8"transfer">(
             kReceiverAddr, make_amount(static_cast<int128_t>(kTransferAmount)));
 
         std::array<GasAmount, kTransferCount> gas_per_transfer{};
         for (uint32_t i = 0; i < kTransferCount; ++i) {
           CopyableInvokeInputs inputs{
               .entrypoint_id =
-                  sdk_method_id(erc20_meta::entrypoint<u8"transfer">()),
+                  sdk_method_id(token_meta::entrypoint<u8"transfer">()),
               .gas_limit = UINT64_MAX,
               .flags = std::to_underlying(InvokeFlag::None),
           };
@@ -1705,14 +1705,14 @@ TEST_F(BalanceCostTrackingTest, UnderfundedBalanceReadFaultsWithoutLoading)
   std::unordered_map<Runtime::MethodID, NativeContract::function_t> fns;
   fns.emplace(
       0, [&](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
-        using erc20_meta = ContractTraitMeta<itc_erc20::ERC20>;
+        using token_meta = ContractTraitMeta<itc_token::ThruputToken>;
 
         auto calldata =
-            erc20_meta::make_calldata<u8"get_balance_of">(kFreshAddr);
+            token_meta::make_calldata<u8"get_balance_of">(kFreshAddr);
         for (size_t i = 0; i < kGasLimits.size(); ++i) {
           CopyableInvokeInputs inputs{
               .entrypoint_id =
-                  sdk_method_id(erc20_meta::entrypoint<u8"get_balance_of">()),
+                  sdk_method_id(token_meta::entrypoint<u8"get_balance_of">()),
               .gas_limit = kGasLimits[i],
               .flags = std::to_underlying(InvokeFlag::None),
           };
@@ -1794,15 +1794,15 @@ TEST_F(BalanceCostTrackingTest,
   std::unordered_map<Runtime::MethodID, NativeContract::function_t> fns;
   fns.emplace(
       0, [](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
-        using erc20_meta = ContractTraitMeta<itc_erc20::ERC20>;
+        using token_meta = ContractTraitMeta<itc_token::ThruputToken>;
 
         // Warm the sender's balance view so the attack transfer's read owes
         // only kStorageAccessCost, landing the child budget right at the debit.
         auto warm_calldata =
-            erc20_meta::make_calldata<u8"get_balance_of">(kSenderAddr);
+            token_meta::make_calldata<u8"get_balance_of">(kSenderAddr);
         CopyableInvokeInputs warm_inputs{
             .entrypoint_id =
-                sdk_method_id(erc20_meta::entrypoint<u8"get_balance_of">()),
+                sdk_method_id(token_meta::entrypoint<u8"get_balance_of">()),
             .gas_limit = UINT64_MAX,
             .flags = std::to_underlying(InvokeFlag::None),
         };
@@ -1819,12 +1819,12 @@ TEST_F(BalanceCostTrackingTest,
           co_return InvokeError{InvokeErrorCode::Deterministic};
         }
 
-        auto calldata = erc20_meta::make_calldata<u8"transfer">(
+        auto calldata = token_meta::make_calldata<u8"transfer">(
             kReceiverAddr,
             make_amount(static_cast<uint128_t>(kTransferAmount)));
         CopyableInvokeInputs inputs{
             .entrypoint_id =
-                sdk_method_id(erc20_meta::entrypoint<u8"transfer">()),
+                sdk_method_id(token_meta::entrypoint<u8"transfer">()),
             .gas_limit = kChildGas,
             .flags = std::to_underlying(InvokeFlag::TryInvoke),
         };
@@ -1895,10 +1895,10 @@ TEST_F(BalanceCostTrackingTest, WarmBalanceReadsChargeStorageAccess)
   std::unordered_map<Runtime::MethodID, NativeContract::function_t> fns;
   fns.emplace(
       0, [](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
-        using erc20_meta = ContractTraitMeta<itc_erc20::ERC20>;
+        using token_meta = ContractTraitMeta<itc_token::ThruputToken>;
 
         auto calldata =
-            erc20_meta::make_calldata<u8"get_balance_of">(kCallerAddr);
+            token_meta::make_calldata<u8"get_balance_of">(kCallerAddr);
 
         // The first read loads the view; reads 2 and 3 are warm (no load_gas)
         // but still owe the flat access cost.
@@ -1906,7 +1906,7 @@ TEST_F(BalanceCostTrackingTest, WarmBalanceReadsChargeStorageAccess)
         for (size_t i = 0; i < read_costs.size(); ++i) {
           CopyableInvokeInputs inputs{
               .entrypoint_id =
-                  sdk_method_id(erc20_meta::entrypoint<u8"get_balance_of">()),
+                  sdk_method_id(token_meta::entrypoint<u8"get_balance_of">()),
               .gas_limit = UINT64_MAX,
               .flags = std::to_underlying(InvokeFlag::None),
           };

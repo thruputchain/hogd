@@ -1,6 +1,6 @@
 [package]
-name = "erc165_probe"
-description = "Queries another contract's ERC165 interface through ERC165Client, as a real caller would"
+name = "interface_discovery_probe"
+description = "Queries another contract's InterfaceDiscovery interface through InterfaceDiscoveryClient, as a real caller would"
 version.workspace = true
 authors.workspace = true
 license.workspace = true
@@ -13,9 +13,9 @@ edition.workspace = true
 
 [dependencies]
 thruput-sdk = { workspace = true }
-thruput-erc20-if = { workspace = true }
-thruput-erc20-permit-if = { workspace = true }
-thruput-erc165-if = { workspace = true }
+thruput-token-if = { workspace = true }
+thruput-token-permit-if = { workspace = true }
+thruput-interface-discovery-if = { workspace = true }
 
 [lib]
 crate-type = ["rlib"]
@@ -25,12 +25,12 @@ doctest = false
 entrypoints = []
 dev = [
     "thruput-sdk/dev",
-    "thruput-erc20-if/dev",
-    "thruput-erc20-permit-if/dev",
-    "thruput-erc165-if/dev",
+    "thruput-token-if/dev",
+    "thruput-token-permit-if/dev",
+    "thruput-interface-discovery-if/dev",
 ]
 
 [[bin]]
-name = "erc165_probe"
+name = "interface_discovery_probe"
 path = "src/main.rs"
 required-features = ["entrypoints"]

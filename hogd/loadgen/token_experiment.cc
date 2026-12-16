@@ -1,4 +1,4 @@
-#include "hogd/loadgen/erc20_experiment.h"
+#include "hogd/loadgen/token_experiment.h"
 
 #include <algorithm>
 #include <cassert>
@@ -11,7 +11,7 @@
 #include <utility>
 #include <vector>
 
-#include "built_contracts/itc_erc20.h"
+#include "built_contracts/itc_token.h"
 #include "built_contracts/simple_wallet.h"
 #include "built_contracts/simple_wallet_mldsa.h"
 #include "contract.hh"
@@ -74,7 +74,7 @@ using mldsa_wallet_meta =
 } // namespace
 
 Calldata
-ERC20ExperimentState::wallet_initialize_calldata(const WalletInfo &wallet) const
+TokenExperimentState::wallet_initialize_calldata(const WalletInfo &wallet) const
 {
   switch (scheme_) {
   case CryptographicScheme::Ed25519:
@@ -84,12 +84,12 @@ ERC20ExperimentState::wallet_initialize_calldata(const WalletInfo &wallet) const
     return mldsa_wallet_meta::make_calldata<u8"initialize">(
         *wallet.public_key.mldsa65());
   }
-  panic("ERC20ExperimentState: no wallet for scheme {}",
+  panic("TokenExperimentState: no wallet for scheme {}",
         std::to_underlying(scheme_));
 }
 
 Calldata
-ERC20ExperimentState::wallet_do_action_calldata(
+TokenExperimentState::wallet_do_action_calldata(
     const WalletInfo &wallet, const Calldata &internal_calldata) const
 {
   // NOLINTBEGIN(bugprone-unchecked-optional-access)
@@ -108,12 +108,12 @@ ERC20ExperimentState::wallet_do_action_calldata(
         internal_calldata);
   }
   // NOLINTEND(bugprone-unchecked-optional-access)
-  panic("ERC20ExperimentState: no wallet for scheme {}",
+  panic("TokenExperimentState: no wallet for scheme {}",
         std::to_underlying(scheme_));
 }
 
 void
-ERC20ExperimentState::initialize_wallets(SHA256Hash const &wallet_contract_hash)
+TokenExperimentState::initialize_wallets(SHA256Hash const &wallet_contract_hash)
 {
   wallets_.reserve(config_.num_addresses + 1);
   for (size_t i = 0; i < config_.num_addresses + 1; ++i) {
@@ -143,15 +143,15 @@ ERC20ExperimentState::initialize_wallets(SHA256Hash const &wallet_contract_hash)
 }
 
 LoadgenStatus<LoadgenSuccessResult>
-ERC20ExperimentState::generate_experiment()
+TokenExperimentState::generate_experiment()
 {
-  using erc20_meta = ContractTraitMeta<itc_erc20::ERC20>;
+  using token_meta = ContractTraitMeta<itc_token::ThruputToken>;
 
   if (!check_config_valid()) {
     return LoadgenError{LoadgenRPCError::kLoadgenRPCErrorInvalidConfig};
   }
 
-  auto erc20_contract = erc20_meta::load_rv32();
+  auto token_contract = token_meta::load_rv32();
   std::shared_ptr<Contract> wallet_contract;
   ContractEntrypointID wallet_initialize{};
   switch (scheme_) {
@@ -167,10 +167,10 @@ ERC20ExperimentState::generate_experiment()
     break;
   }
   if (!wallet_contract) {
-    panic("ERC20ExperimentState: no wallet contract for scheme {}",
+    panic("TokenExperimentState: no wallet contract for scheme {}",
           std::to_underlying(scheme_));
   }
-  assert(erc20_contract);
+  assert(token_contract);
 
   initialize_wallets(sha256(*wallet_contract));
 
@@ -184,11 +184,13 @@ ERC20ExperimentState::generate_experiment()
       kWalletInitialNativeTokensEpsilon;
   GenesisConfigurationBuilder builder;
   builder.add_distribution(
-      erc20_contract, make_nonce(0), erc20_meta::entrypoint<u8"initialize">(),
-      erc20_meta::make_calldata<u8"initialize">(owner_address),
+      token_contract, make_nonce(0),
+      ContractTraitMeta<itc_token::FixtureInit>::entrypoint<u8"initialize">(),
+      ContractTraitMeta<itc_token::FixtureInit>::make_calldata<u8"initialize">(
+          owner_address),
       // The number of native tokens each wallet starts with.
       wallet_initial_native_tokens);
-  erc20_address_ = calculate_genesis_deployment_address(sha256(*erc20_contract),
+  token_address_ = calculate_genesis_deployment_address(sha256(*token_contract),
                                                         make_nonce(0));
 
   // initialize wallets
@@ -209,12 +211,12 @@ ERC20ExperimentState::generate_experiment()
   for (size_t i = 1; i <= config_.num_addresses; ++i) {
 
     // has to match the deserialized objects in simple_wallet::do_action
-    Calldata internal_calldata =
-        x23::serialize(erc20_address_, erc20_meta::entrypoint<u8"mint">(),
-                       GasAmount{1'000'000},
-                       erc20_meta::make_calldata<u8"mint">(
-                           wallets_[i].address,
-                           make_amount(int128_t{1'000'000'000})));
+    Calldata internal_calldata = x23::serialize(
+        token_address_,
+        ContractTraitMeta<itc_token::ThruputTokenMint>::entrypoint<u8"mint">(),
+        GasAmount{1'000'000},
+        ContractTraitMeta<itc_token::ThruputTokenMint>::make_calldata<u8"mint">(
+            wallets_[i].address, make_amount(int128_t{1'000'000'000})));
 
     auto calldata = wallet_do_action_calldata(wallets_[0], internal_calldata);
 
@@ -257,7 +259,7 @@ ERC20ExperimentState::generate_experiment()
 }
 
 x23::Async<LoadgenStatus<LoadgenExtension>>
-ERC20ExperimentState::extend_experiment(uint64_t num_txs,
+TokenExperimentState::extend_experiment(uint64_t num_txs,
                                         BlockHeight expiry_height) const
 {
   if (!check_config_valid()) {
@@ -312,7 +314,7 @@ ERC20ExperimentState::extend_experiment(uint64_t num_txs,
             return std::make_pair(sender, receiver);
           };
 
-          using erc20_meta = ContractTraitMeta<itc_erc20::ERC20>;
+          using token_meta = ContractTraitMeta<itc_token::ThruputToken>;
 
           for (size_t j = start; j < end; ++j) {
             auto [sender, receiver] = make_account_pair();
@@ -320,11 +322,11 @@ ERC20ExperimentState::extend_experiment(uint64_t num_txs,
 
             // has to match the deserialized objects in simple_wallet::do_action
             static auto entrypoint_transfer =
-                erc20_meta::entrypoint<u8"transfer">();
+                token_meta::entrypoint<u8"transfer">();
             Calldata internal_calldata =
-                x23::serialize(erc20_address_, entrypoint_transfer,
+                x23::serialize(token_address_, entrypoint_transfer,
                                GasAmount{1'000'000},
-                               erc20_meta::make_calldata<u8"transfer">(
+                               token_meta::make_calldata<u8"transfer">(
                                    wallets_[receiver].address,
                                    make_amount(amount)));
 

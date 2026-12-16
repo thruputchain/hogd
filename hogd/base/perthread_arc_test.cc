@@ -364,7 +364,7 @@ TEST(PerThreadARCTest, ReleaseSynchronizesBeforeRemoteSlotTeardown)
 }
 
 // Regression for the teardown use-after-free that aborted RpcLoadgenEventTest /
-// ERC20ExperimentTest at perthread_arc.h:243. A thread that touched the ARC and
+// TokenExperimentTest at perthread_arc.h:243. A thread that touched the ARC and
 // exited before initiate_shutdown() drained its slot used to trip
 // CHECK(count_ <= 0) in TLS teardown; ~Refcount() now folds the slot instead.
 TEST(PerThreadARCTest, ThreadExitBeforeShutdownDoesNotAbort)

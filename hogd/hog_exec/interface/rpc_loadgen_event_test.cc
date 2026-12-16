@@ -161,13 +161,13 @@ protected:
 };
 
 //
-// Test that loadgen ERC20 payment transactions emit events.
+// Test that loadgen Token payment transactions emit events.
 //
 TEST_F(RpcLoadgenEventTest, TestLoadgenPaymentsEmitEvents)
 {
   BlockID test_block_id = 100;
 
-  // Generate an experiment with ERC20 payments
+  // Generate an experiment with Token payments
   constexpr uint32_t kNumAddresses = 5;
   ExperimentConfig config(ExperimentType::kExperimentTypeERC20Payments);
   config.erc20_payments().num_addresses = kNumAddresses;
@@ -270,7 +270,7 @@ TEST_F(RpcLoadgenEventTest, TestEventEmissionDelay)
 {
   BlockID test_block_id = 200;
 
-  // Generate an experiment with ERC20 payments
+  // Generate an experiment with Token payments
   constexpr uint32_t kNumAddresses = 5;
   ExperimentConfig config(ExperimentType::kExperimentTypeERC20Payments);
   config.erc20_payments().num_addresses = kNumAddresses;

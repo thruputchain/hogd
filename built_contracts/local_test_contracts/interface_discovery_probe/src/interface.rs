@@ -1,10 +1,10 @@
-use thruput_erc165_if::InterfaceId;
+use thruput_interface_discovery_if::InterfaceId;
 use thruput_sdk::*;
 
 #[contract(client = Client)]
-pub trait Erc165Probe {
-    /// `ERC165Client::supports` against `target` for ERC20, ERC20Permit,
-    /// ERC165 and this probe's own interface, in that order: one read-only
+pub trait InterfaceDiscoveryProbe {
+    /// `InterfaceDiscoveryClient::supports` against `target` for Token, TokenPermit,
+    /// InterfaceDiscovery and this probe's own interface, in that order: one read-only
     /// `supports_interfaces` call, in which any failure reads as unsupported.
     fn supports(target: &ContractAddress) -> (bool, bool, bool, bool);
 

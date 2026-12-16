@@ -12,7 +12,7 @@
 
 #include "built_contracts/genesis_root.h"
 #include "built_contracts/genesis_root.hh"
-#include "built_contracts/itc_erc20.h"
+#include "built_contracts/itc_token.h"
 #include "exec_result.hh"
 #include "ffi_enums.hh"
 #include "hogd/base/cpputil.h"
@@ -93,7 +93,7 @@ TEST_F(NativeTokenAllowanceTest, FreshPairAllowanceReturnsZero)
   std::unordered_map<Runtime::MethodID, NativeContract::function_t> fns;
   fns.emplace(0,
               [](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
-                auto client = ContractTraitClient<itc_erc20::ERC20>(
+                auto client = ContractTraitClient<itc_token::ThruputToken>(
                     kNativeTokenContractAddress);
                 auto r =
                     co_await client.invoke_opt<u8"allowance">(ctx, kOwnerAddr,
@@ -156,8 +156,8 @@ TEST_F(NativeTokenAllowanceTest, FirstAdjustAllowanceFromZeroSucceeds)
   std::unordered_map<Runtime::MethodID, NativeContract::function_t> fns;
   fns.emplace(
       0, [](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
-        auto client =
-            ContractTraitClient<itc_erc20::ERC20>(kNativeTokenContractAddress);
+        auto client = ContractTraitClient<itc_token::ThruputToken>(
+            kNativeTokenContractAddress);
         auto r_adj = co_await client.invoke_opt<u8"adjust_allowance">(
             ctx, kSpenderAddr, make_difference(100));
         if (!r_adj.has_value() || !r_adj.value().has_value() ||
@@ -225,7 +225,7 @@ TEST_F(NativeTokenAllowanceTest, TransferFromWithoutAllowanceFails)
   std::unordered_map<Runtime::MethodID, NativeContract::function_t> fns;
   fns.emplace(0,
               [](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
-                auto client = ContractTraitClient<itc_erc20::ERC20>(
+                auto client = ContractTraitClient<itc_token::ThruputToken>(
                     kNativeTokenContractAddress);
                 auto r = co_await client.invoke_opt<u8"transfer_from">(
                     ctx, kOwnerAddr, kReceiverAddr, make_amount(50));
@@ -277,7 +277,7 @@ TEST_F(NativeTokenAllowanceTest, AllowanceAccumulatesAcrossAdjusts)
   std::unordered_map<Runtime::MethodID, NativeContract::function_t> fns;
   fns.emplace(0,
               [](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
-                auto client = ContractTraitClient<itc_erc20::ERC20>(
+                auto client = ContractTraitClient<itc_token::ThruputToken>(
                     kNativeTokenContractAddress);
                 for (int128_t d : {100, 50}) {
                   auto r = co_await client.invoke_opt<u8"adjust_allowance">(
@@ -354,8 +354,8 @@ TEST_F(NativeTokenAllowanceTest, TransferFromDeductsFromAllowance)
   std::unordered_map<Runtime::MethodID, NativeContract::function_t> fns_owner;
   fns_owner.emplace(
       0, [](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
-        auto client =
-            ContractTraitClient<itc_erc20::ERC20>(kNativeTokenContractAddress);
+        auto client = ContractTraitClient<itc_token::ThruputToken>(
+            kNativeTokenContractAddress);
         auto r = co_await client.invoke_opt<u8"adjust_allowance">(
             ctx, kSpenderAddr, make_difference(100'000));
         if (!r.has_value() || !r.value().has_value() ||
@@ -368,8 +368,8 @@ TEST_F(NativeTokenAllowanceTest, TransferFromDeductsFromAllowance)
       });
   fns_owner.emplace(
       1, [](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
-        auto client =
-            ContractTraitClient<itc_erc20::ERC20>(kNativeTokenContractAddress);
+        auto client = ContractTraitClient<itc_token::ThruputToken>(
+            kNativeTokenContractAddress);
         auto r = co_await client.invoke_opt<u8"allowance">(ctx, kOwnerAddr,
                                                            kSpenderAddr);
         if (!r.has_value() || !r.value().has_value() ||
@@ -386,8 +386,8 @@ TEST_F(NativeTokenAllowanceTest, TransferFromDeductsFromAllowance)
   std::unordered_map<Runtime::MethodID, NativeContract::function_t> fns_spender;
   fns_spender.emplace(
       0, [](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
-        auto client =
-            ContractTraitClient<itc_erc20::ERC20>(kNativeTokenContractAddress);
+        auto client = ContractTraitClient<itc_token::ThruputToken>(
+            kNativeTokenContractAddress);
         auto r =
             co_await client.invoke_opt<u8"transfer_from">(ctx, kOwnerAddr,
                                                           kReceiverAddr,
@@ -402,8 +402,8 @@ TEST_F(NativeTokenAllowanceTest, TransferFromDeductsFromAllowance)
       });
   fns_spender.emplace(
       1, [](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
-        auto client =
-            ContractTraitClient<itc_erc20::ERC20>(kNativeTokenContractAddress);
+        auto client = ContractTraitClient<itc_token::ThruputToken>(
+            kNativeTokenContractAddress);
         auto r =
             co_await client.invoke_opt<u8"transfer_from">(ctx, kOwnerAddr,
                                                           kReceiverAddr,
@@ -512,8 +512,8 @@ TEST_F(NativeTokenAllowanceTest, TransferFromDeductsFromAllowance)
 // the transaction commits with the allowance at the granted value -- there is
 // no accepted-but-invalid pending delta for a later sibling call to net away
 // (hogd#1918). The netting sequence itself is pinned, against this precompile
-// and the RV32 itc_erc20 reference side by side, by
-// Erc20ParityTest.NegativeAllowanceNettingParity.
+// and the RV32 itc_token reference side by side, by
+// TokenParityTest.NegativeAllowanceNettingParity.
 TEST_F(NativeTokenAllowanceTest, NegativeAdjustCannotDriveAllowanceBelowZero)
 {
   constexpr static ContractAddress kOwnerAddr = make_contract_address(182);
@@ -531,7 +531,7 @@ TEST_F(NativeTokenAllowanceTest, NegativeAdjustCannotDriveAllowanceBelowZero)
   std::unordered_map<Runtime::MethodID, NativeContract::function_t> fns;
   fns.emplace(0,
               [](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
-                auto client = ContractTraitClient<itc_erc20::ERC20>(
+                auto client = ContractTraitClient<itc_token::ThruputToken>(
                     kNativeTokenContractAddress);
 
                 auto grant = co_await client.invoke_opt<u8"adjust_allowance">(
@@ -640,7 +640,7 @@ TEST_F(NativeTokenAllowanceTest, SelfTransferDoesNotPublishZeroDelta)
   std::unordered_map<Runtime::MethodID, NativeContract::function_t> fns;
   fns.emplace(0,
               [](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
-                auto client = ContractTraitClient<itc_erc20::ERC20>(
+                auto client = ContractTraitClient<itc_token::ThruputToken>(
                     kNativeTokenContractAddress);
                 auto r =
                     co_await client.invoke_opt<u8"transfer">(ctx, kOwnerAddr,
@@ -707,11 +707,11 @@ TEST_F(NativeTokenAllowanceTest, SelfTransferDoesNotPublishZeroDelta)
 }
 
 // 7. Strict allowance rejects an overflowing adjust_allowance at invoke time,
-// mirroring itc_erc20's try_strict_inc. The allowance is checked against its
+// mirroring itc_token's try_strict_inc. The allowance is checked against its
 // committed snapshot value at the point of the add (not deferred to commit),
 // so an increment that would push the committed allowance above INT128_MAX is
 // aborted immediately and leaves the prior allowance intact. (Balance checks
-// are also strict; see erc20_parity_test.cc for parity coverage.)
+// are also strict; see token_parity_test.cc for parity coverage.)
 TEST_F(NativeTokenAllowanceTest, OverflowingAdjustAllowanceRejectsAtInvoke)
 {
   constexpr static ContractAddress kOwnerAddr = make_contract_address(190);
@@ -736,8 +736,8 @@ TEST_F(NativeTokenAllowanceTest, OverflowingAdjustAllowanceRejectsAtInvoke)
   std::unordered_map<Runtime::MethodID, NativeContract::function_t> fns_owner;
   fns_owner.emplace(
       0, [](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
-        auto client =
-            ContractTraitClient<itc_erc20::ERC20>(kNativeTokenContractAddress);
+        auto client = ContractTraitClient<itc_token::ThruputToken>(
+            kNativeTokenContractAddress);
         auto r = co_await client.invoke_opt<u8"adjust_allowance">(
             ctx, kSpenderAddr, make_difference(kSeedAllowance));
         if (!r.has_value() || !r.value().has_value() ||
@@ -750,8 +750,8 @@ TEST_F(NativeTokenAllowanceTest, OverflowingAdjustAllowanceRejectsAtInvoke)
       });
   fns_owner.emplace(
       1, [](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
-        auto client =
-            ContractTraitClient<itc_erc20::ERC20>(kNativeTokenContractAddress);
+        auto client = ContractTraitClient<itc_token::ThruputToken>(
+            kNativeTokenContractAddress);
         auto r_adj = co_await client.invoke_opt<u8"adjust_allowance">(
             ctx, kSpenderAddr, make_difference(kOverflowIncrement));
         // Strict allowance must reject the overflowing increment at invoke.
@@ -771,8 +771,8 @@ TEST_F(NativeTokenAllowanceTest, OverflowingAdjustAllowanceRejectsAtInvoke)
   std::unordered_map<Runtime::MethodID, NativeContract::function_t> fns_spender;
   fns_spender.emplace(
       0, [](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
-        auto client =
-            ContractTraitClient<itc_erc20::ERC20>(kNativeTokenContractAddress);
+        auto client = ContractTraitClient<itc_token::ThruputToken>(
+            kNativeTokenContractAddress);
         auto r_xfer = co_await client.invoke_opt<u8"transfer_from">(
             ctx, kOwnerAddr, kReceiverAddr, make_amount(kTransferAmount));
         if (!r_xfer.has_value() || !r_xfer.value().has_value() ||
@@ -879,7 +879,7 @@ TEST_F(NativeTokenAllowanceTest, AdjustAllowanceForSelfSucceeds)
   std::unordered_map<Runtime::MethodID, NativeContract::function_t> fns;
   fns.emplace(0,
               [](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
-                auto client = ContractTraitClient<itc_erc20::ERC20>(
+                auto client = ContractTraitClient<itc_token::ThruputToken>(
                     kNativeTokenContractAddress);
                 auto r = co_await client.invoke_opt<u8"adjust_allowance">(
                     ctx, kOwnerAddr, make_difference(100));
@@ -959,7 +959,7 @@ TEST_F(NativeTokenAllowanceTest, SelfTransferFromSkipsAllowanceAndNoStorageCost)
   std::unordered_map<Runtime::MethodID, NativeContract::function_t> fns;
   fns.emplace(0,
               [](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
-                auto client = ContractTraitClient<itc_erc20::ERC20>(
+                auto client = ContractTraitClient<itc_token::ThruputToken>(
                     kNativeTokenContractAddress);
                 auto r = co_await client.invoke_opt<u8"transfer_from">(
                     ctx, kOwnerAddr, kReceiverAddr, make_amount(100));
@@ -1062,8 +1062,8 @@ TEST_F(NativeTokenAllowanceTest,
   // Method 0: owner grants the spender an allowance for the transfer.
   fns_owner.emplace(
       0, [](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
-        auto client =
-            ContractTraitClient<itc_erc20::ERC20>(kNativeTokenContractAddress);
+        auto client = ContractTraitClient<itc_token::ThruputToken>(
+            kNativeTokenContractAddress);
         auto delta = make_difference(kTransferAmount);
         auto r =
             co_await client.invoke_opt<u8"adjust_allowance">(ctx, kSpenderAddr,
@@ -1081,8 +1081,8 @@ TEST_F(NativeTokenAllowanceTest,
   // setup has no supply record.
   fns_owner.emplace(
       1, [](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
-        auto client =
-            ContractTraitClient<itc_erc20::ERC20>(kNativeTokenContractAddress);
+        auto client = ContractTraitClient<itc_token::ThruputToken>(
+            kNativeTokenContractAddress);
 
         auto allowance =
             co_await client.invoke_opt<u8"allowance">(ctx, kOwnerAddr,
@@ -1114,8 +1114,8 @@ TEST_F(NativeTokenAllowanceTest,
   // Method 0: spender transfers the owner's funds to the all-zero address.
   fns_spender.emplace(
       0, [](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
-        auto client =
-            ContractTraitClient<itc_erc20::ERC20>(kNativeTokenContractAddress);
+        auto client = ContractTraitClient<itc_token::ThruputToken>(
+            kNativeTokenContractAddress);
         auto r = co_await client.invoke_opt<u8"transfer_from">(
             ctx, kOwnerAddr, kZeroAddr,
             make_amount(static_cast<int128_t>(kTransferAmount)));
@@ -1276,8 +1276,8 @@ TEST_F(NativeTokenAllowanceTest, OverBalanceTransferFromRevertsAllowanceDebit)
   std::unordered_map<Runtime::MethodID, NativeContract::function_t> fns_owner;
   fns_owner.emplace(
       0, [](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
-        auto client =
-            ContractTraitClient<itc_erc20::ERC20>(kNativeTokenContractAddress);
+        auto client = ContractTraitClient<itc_token::ThruputToken>(
+            kNativeTokenContractAddress);
         auto r = co_await client.invoke_opt<u8"adjust_allowance">(
             ctx, kSpenderAddr, make_difference(kGrantAllowance));
         if (!r.has_value() || !r.value().has_value() ||
@@ -1297,8 +1297,8 @@ TEST_F(NativeTokenAllowanceTest, OverBalanceTransferFromRevertsAllowanceDebit)
   std::unordered_map<Runtime::MethodID, NativeContract::function_t> fns_spender;
   fns_spender.emplace(
       0, [](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
-        auto client =
-            ContractTraitClient<itc_erc20::ERC20>(kNativeTokenContractAddress);
+        auto client = ContractTraitClient<itc_token::ThruputToken>(
+            kNativeTokenContractAddress);
         auto r = co_await client.invoke_opt<u8"transfer_from">(
             ctx, kOwnerAddr, kReceiverAddr,
             make_amount(static_cast<int128_t>(kTransferAmount)));
@@ -1320,7 +1320,7 @@ TEST_F(NativeTokenAllowanceTest, OverBalanceTransferFromRevertsAllowanceDebit)
           co_return InvokeError{InvokeErrorCode::Deterministic};
         }
         // Result::Err confirmed -- child frame Aborted with
-        // ERC20Error::TooLarge. Return {} so the spender's root frame completes
+        // TokenError::TooLarge. Return {} so the spender's root frame completes
         // normally.
         co_return InvokeStatus<void>{};
       });
@@ -1432,8 +1432,8 @@ TEST_F(NativeTokenAllowanceTest,
   std::unordered_map<Runtime::MethodID, NativeContract::function_t> spender_fns;
   spender_fns.emplace(
       0, [](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
-        auto client =
-            ContractTraitClient<itc_erc20::ERC20>(kNativeTokenContractAddress);
+        auto client = ContractTraitClient<itc_token::ThruputToken>(
+            kNativeTokenContractAddress);
 
         auto first = co_await client.invoke_opt<u8"transfer_from">(
             ctx, kOwnerAddr, kReceiverAddr, make_amount(kTransferAmount));
@@ -1473,8 +1473,8 @@ TEST_F(NativeTokenAllowanceTest,
   std::unordered_map<Runtime::MethodID, NativeContract::function_t> owner_fns;
   owner_fns.emplace(
       0, [](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
-        auto client =
-            ContractTraitClient<itc_erc20::ERC20>(kNativeTokenContractAddress);
+        auto client = ContractTraitClient<itc_token::ThruputToken>(
+            kNativeTokenContractAddress);
         auto grant = co_await client.invoke_opt<u8"adjust_allowance">(
             ctx, kSpenderAddr, make_difference(kGrantedAllowance));
         if (!grant.has_value() || !grant.value().has_value() ||
@@ -1573,7 +1573,7 @@ TEST_F(NativeTokenAllowanceTest,
 // zero allowance debit, but cannot commit: the two fresh native-balance rows
 // each have to fund their own creation cost from a zero credit. Storage-cost
 // parity with the contract-data-backed RV32 token is deliberately outside the
-// ERC20 parity harness (which runs with zero costs), so pin this native
+// Token parity harness (which runs with zero costs), so pin this native
 // accounting edge separately here.
 TEST_F(NativeTokenAllowanceTest, ZeroTransferFromFreshKeysFailsAtCommit)
 {
@@ -1588,8 +1588,8 @@ TEST_F(NativeTokenAllowanceTest, ZeroTransferFromFreshKeysFailsAtCommit)
   std::unordered_map<Runtime::MethodID, NativeContract::function_t> fns;
   fns.emplace(
       0, [](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
-        auto client =
-            ContractTraitClient<itc_erc20::ERC20>(kNativeTokenContractAddress);
+        auto client = ContractTraitClient<itc_token::ThruputToken>(
+            kNativeTokenContractAddress);
         auto transfer =
             co_await client.invoke_opt<u8"transfer_from">(ctx, kOwnerAddr,
                                                           kReceiverAddr,
@@ -1710,8 +1710,8 @@ TEST_F(NativeTokenAllowanceTest, StorageRefundCreditsAgainstNearMaxBalance)
   std::unordered_map<Runtime::MethodID, NativeContract::function_t> root_fns;
   root_fns.emplace(
       0, [](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
-        auto client =
-            ContractTraitClient<itc_erc20::ERC20>(kNativeTokenContractAddress);
+        auto client = ContractTraitClient<itc_token::ThruputTokenMint>(
+            kNativeTokenContractAddress);
         auto mint = co_await client.invoke_opt<u8"mint">(
             ctx, kWhaleAddr, make_amount(static_cast<int128_t>(kMaxSupply)));
         if (!mint.has_value() || !mint.value().has_value() ||
@@ -1856,13 +1856,13 @@ TEST_F(NativeTokenAllowanceTest, AllowanceChargesForKeyDerivationSha256)
       0,
       [derivation_cost](
           NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
-        using erc20_meta = ContractTraitMeta<itc_erc20::ERC20>;
+        using token_meta = ContractTraitMeta<itc_token::ThruputToken>;
 
         auto calldata =
-            erc20_meta::make_calldata<u8"allowance">(kOwnerAddr, kSpenderAddr);
+            token_meta::make_calldata<u8"allowance">(kOwnerAddr, kSpenderAddr);
         CopyableInvokeInputs inputs{
             .entrypoint_id =
-                sdk_method_id(erc20_meta::entrypoint<u8"allowance">()),
+                sdk_method_id(token_meta::entrypoint<u8"allowance">()),
             .gas_limit = UINT64_MAX,
             .flags = std::to_underlying(InvokeFlag::None),
         };
@@ -1943,8 +1943,8 @@ protected:
   static x23::Async<InvokeStatus<void>> call(NativeSyscallContext &ctx,
                                              auto... args)
   {
-    auto client =
-        ContractTraitClient<itc_erc20::ERC20>(kNativeTokenContractAddress);
+    auto client = ContractTraitClient<itc_token::ThruputToken>(
+        kNativeTokenContractAddress);
     auto result = co_await client.template invoke_opt<Name>(ctx, args...);
     if (!result || !*result || !**result || !(***result).is_ok()) {
       ADD_FAILURE() << "token call failed";
@@ -2240,12 +2240,13 @@ TEST_F(NativeTokenCleanupTest, DeleteBalanceRejectsWithoutChangingBalance)
 {
   ASSERT_EQ(
       run([](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
-        auto calldata = ContractTraitMeta<itc_erc20::ERC20>::make_calldata<
-            u8"delete_balance">();
+        auto calldata =
+            ContractTraitMeta<itc_token::ThruputTokenBalanceCleanup>::
+                make_calldata<u8"delete_balance">();
         CopyableInvokeInputs inputs{
-            .entrypoint_id =
-                sdk_method_id(ContractTraitMeta<itc_erc20::ERC20>::entrypoint<
-                              u8"delete_balance">()),
+            .entrypoint_id = sdk_method_id(
+                ContractTraitMeta<itc_token::ThruputTokenBalanceCleanup>::
+                    entrypoint<u8"delete_balance">()),
             .gas_limit = UINT64_MAX,
             .flags = std::to_underlying(InvokeFlag::None)};
         CopyableInvokeOutputs outputs{};

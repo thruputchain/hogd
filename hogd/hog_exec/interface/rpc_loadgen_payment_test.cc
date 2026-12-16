@@ -111,7 +111,7 @@ TEST_F(RpcLoadgenPaymentTest, TestProposeLoadgenPayments)
 {
   BlockID test_block_id = 100;
 
-  // Generate an experiment with ERC20 payments
+  // Generate an experiment with Token payments
   constexpr uint32_t kNumAddresses = 10;
   ExperimentConfig config(ExperimentType::kExperimentTypeERC20Payments);
   config.erc20_payments().num_addresses = kNumAddresses;
@@ -178,7 +178,7 @@ TEST_F(RpcLoadgenPaymentTest, TestProposeLoadgenPaymentBatch)
 {
   BlockID test_block_id = 200;
 
-  // Generate an experiment with ERC20 payments
+  // Generate an experiment with Token payments
   constexpr uint32_t kNumAddresses = 10;
   ExperimentConfig config(ExperimentType::kExperimentTypeERC20Payments);
   config.erc20_payments().num_addresses = kNumAddresses;

@@ -14,7 +14,7 @@
 #include "built_contracts/calldata_wrapper.h"
 #include "built_contracts/default_wallet.h"
 #include "built_contracts/default_wallet.hh"
-#include "built_contracts/itc_erc20.hh"
+#include "built_contracts/itc_token.hh"
 #include "built_contracts/manual_revert_test.h"
 #include "contract.hh"
 #include "exec_result.hh"
@@ -481,8 +481,8 @@ TEST_F(DefaultWalletFallbackTest, FundedDeploymentInsufficientSenderRollsBack)
   auto before = stored_balance(wallet_);
   auto block = get_block_number();
   auto rec = run_deploy_tx(nonce, hash, 2'000'000'000);
-  auto expected = x23::serialize_cxs(uint64_t{0xf63c8b1f5e7e2fe0ULL},
-                                     itc_erc20::ERC20Error::TooLarge)
+  auto expected = x23::serialize_cxs(uint64_t{0x1919b9fd41187557ULL},
+                                     itc_token::TokenError::TooLarge)
                       .value();
   ASSERT_EQ(rec.size(), 2U + expected.size());
   EXPECT_TRUE(std::equal(expected.begin(), expected.end(), rec.begin() + 2));

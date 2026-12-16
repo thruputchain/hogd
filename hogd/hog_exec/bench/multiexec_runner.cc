@@ -167,8 +167,8 @@ run_multiexec_bench(const std::vector<std::string> &server_addrs,
   uint64_t current_block_number = 1;
   ConsensusValue prev_value = MockSchedEvent::bench_genesis_tip();
 
-  ExperimentConfig config(ExperimentType::kExperimentTypeERC20Payments);
-  config.erc20_payments() = {
+  ExperimentConfig config(ExperimentType::kExperimentTypeTokenPayments);
+  config.token_payments() = {
       .num_addresses = num_accounts,
       .network_hash = {},
   };

@@ -15,8 +15,8 @@
 #include <vector>
 
 #include "auth_token.hh"
-#include "built_contracts/itc_erc20_permit.h"
-#include "built_contracts/itc_erc20_permit.hh"
+#include "built_contracts/itc_token_permit.h"
+#include "built_contracts/itc_token_permit.hh"
 #include "contract.hh"
 #include "event.hh"
 #include "exec_result.hh"
@@ -53,8 +53,8 @@
 #include "x23/serialize.h"
 #include "x23/serialize_cxs.h"
 
-// Conformance tests for the native token's ERC20Permit surface: each scenario
-// runs against the native precompile and the RV32 reference itc_erc20_permit,
+// Conformance tests for the native token's TokenPermit surface: each scenario
+// runs against the native precompile and the RV32 reference itc_token_permit,
 // and the two must agree byte-for-byte.
 
 namespace hogd {
@@ -63,7 +63,7 @@ namespace hogd {
 
 namespace {
 
-// All storage costs are zeroed, as in erc20_parity_test.cc: the native token
+// All storage costs are zeroed, as in token_parity_test.cc: the native token
 // and the RV32 reference charge storage differently, and parity here is about
 // permit semantics, not storage pricing.
 StorageCostModelXdr
@@ -82,12 +82,14 @@ zero_cost_model_xdr()
   };
 }
 
-using permit_meta = ContractTraitMeta<itc_erc20_permit::ERC20Permit>;
-using erc20_meta = ContractTraitMeta<itc_erc20_permit::ERC20>;
-using erc165_meta = ContractTraitMeta<itc_erc20_permit::ERC165>;
-using interface_ids_t =
-    std::tuple_element_t<0, erc165_meta::args_t<u8"supports_interfaces">>;
-using interface_support_t = erc165_meta::return_t<u8"supports_interfaces">;
+using permit_meta = ContractTraitMeta<itc_token_permit::ThruputTokenPermit>;
+using token_meta = ContractTraitMeta<itc_token_permit::ThruputToken>;
+using interface_discovery_meta =
+    ContractTraitMeta<itc_token_permit::ThruputInterfaceDiscovery>;
+using interface_ids_t = std::tuple_element_t<
+    0, interface_discovery_meta::args_t<u8"supports_interfaces">>;
+using interface_support_t =
+    interface_discovery_meta::return_t<u8"supports_interfaces">;
 
 // A captured call outcome: a tag byte, the child frame status, and the
 // literal bytes the callee returned or aborted with (see append_invoke_record).
@@ -140,22 +142,23 @@ permit_step(ContractAddress caller, std::vector<GrantSpec> const &grants,
 
 template<StringLiteral Name, typename... Args>
 Step
-erc20_step(ContractAddress caller, Args... args)
+token_step(ContractAddress caller, Args... args)
 {
   return Step{.caller = caller,
               .grants = {},
-              .method = erc20_meta::method_id<Name>(),
-              .calldata = erc20_meta::make_calldata<Name>(args...)};
+              .method = token_meta::method_id<Name>(),
+              .calldata = token_meta::make_calldata<Name>(args...)};
 }
 
 template<StringLiteral Name, typename... Args>
 Step
-erc165_step(ContractAddress caller, Args const &...args)
+interface_discovery_step(ContractAddress caller, Args const &...args)
 {
   return Step{.caller = caller,
               .grants = {},
-              .method = erc165_meta::method_id<Name>(),
-              .calldata = erc165_meta::make_calldata<Name>(args...)};
+              .method = interface_discovery_meta::method_id<Name>(),
+              .calldata =
+                  interface_discovery_meta::make_calldata<Name>(args...)};
 }
 
 template<is_contract_trait Trait>
@@ -176,15 +179,15 @@ abort_bytes(uint64_t selector, Exn const &exn)
 }
 
 Record
-erc20_abort(itc_erc20_permit::ERC20Error error)
+token_abort(itc_token_permit::TokenError error)
 {
-  return abort_bytes(0xf63c8b1f5e7e2fe0ULL, error);
+  return abort_bytes(0x1919b9fd41187557ULL, error);
 }
 
 Record
-permit_abort(itc_erc20_permit::ERC20PermitError error)
+permit_abort(itc_token_permit::TokenPermitError error)
 {
-  return abort_bytes(0x1aaf2b9becb7ddc4ULL, error);
+  return abort_bytes(0x4adae772c406a03fULL, error);
 }
 
 Record
@@ -212,14 +215,14 @@ decoding_args_abort()
 } // namespace
 
 // NOLINTNEXTLINE(misc-use-internal-linkage)
-class Erc20PermitParityTest : public ::testing::Test,
+class TokenPermitParityTest : public ::testing::Test,
                               public NativeContractTestFramework {
 public:
-  Erc20PermitParityTest() : Erc20PermitParityTest(zero_cost_model_xdr()) {}
+  TokenPermitParityTest() : TokenPermitParityTest(zero_cost_model_xdr()) {}
 
 protected:
   // Runs under `cost_model`, or the default one when unset.
-  explicit Erc20PermitParityTest(
+  explicit TokenPermitParityTest(
       std::optional<StorageCostModelXdr> const &cost_model)
     : NativeContractTestFramework(
           false, BlockExecutionMode::kBlockExecutionModeProposal,
@@ -270,7 +273,7 @@ protected:
 
   void SetUp() override
   {
-    auto rv32_token = erc20_meta::load_rv32();
+    auto rv32_token = token_meta::load_rv32();
     ASSERT_TRUE(rv32_token);
     write_contract(rv32_token);
     write_deployment(kRv32Token, rv32_token);
@@ -342,9 +345,9 @@ protected:
     else {
       auto encoded =
           spec.deletion
-              ? x23::serialize_cxs(itc_erc20_permit::DeleteAllowanceGrant{
+              ? x23::serialize_cxs(itc_token_permit::DeleteAllowanceGrant{
                     .spender = spec.spender})
-              : x23::serialize_cxs(itc_erc20_permit::PermitGrant{
+              : x23::serialize_cxs(itc_token_permit::PermitGrant{
                     .spender = spec.spender, .amount = to_xdr(spec.amount)});
       if (!encoded) {
         ADD_FAILURE() << "could not encode a grant";
@@ -387,27 +390,31 @@ protected:
   {
     std::unordered_map<Runtime::MethodID, NativeContract::function_t> fns;
 
-    fns.emplace(kSetupInitializeMethod,
-                [token](NativeSyscallContext &ctx)
-                    -> x23::Async<InvokeStatus<void>> {
-                  Record record;
-                  co_await append_invoke_record(
-                      ctx, token, erc20_meta::method_id<u8"initialize">(),
-                      erc20_meta::make_calldata<u8"initialize">(
-                          kGenesisRootContractAddress),
-                      {}, record);
-                  EXPECT_EQ(record, ok()) << "initialize failed";
-                  co_return InvokeStatus<void>{};
-                });
+    fns.emplace(
+        kSetupInitializeMethod,
+        [token](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
+          Record record;
+          co_await append_invoke_record(
+              ctx, token,
+              ContractTraitMeta<itc_token_permit::FixtureInit>::method_id<
+                  u8"initialize">(),
+              ContractTraitMeta<itc_token_permit::FixtureInit>::make_calldata<
+                  u8"initialize">(kGenesisRootContractAddress),
+              {}, record);
+          EXPECT_EQ(record, ok()) << "initialize failed";
+          co_return InvokeStatus<void>{};
+        });
     fns.emplace(
         kSetupMintMethod,
         [token](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
           Record record;
-          co_await append_invoke_record(ctx, token,
-                                        erc20_meta::method_id<u8"mint">(),
-                                        erc20_meta::make_calldata<u8"mint">(
-                                            kOwner, make_amount(kOwnerFunds)),
-                                        {}, record);
+          co_await append_invoke_record(
+              ctx, token,
+              ContractTraitMeta<itc_token_permit::ThruputTokenMint>::method_id<
+                  u8"mint">(),
+              ContractTraitMeta<itc_token_permit::ThruputTokenMint>::
+                  make_calldata<u8"mint">(kOwner, make_amount(kOwnerFunds)),
+              {}, record);
           EXPECT_EQ(record, ok()) << "mint failed";
           co_return InvokeStatus<void>{};
         });
@@ -678,7 +685,7 @@ protected:
   // The record of a call returning Ok(()).
   static Record ok() { return returned({}); }
 
-  // The record of an ERC20 read returning Ok(amount).
+  // The record of a Token read returning Ok(amount).
   static Record ok_amount(int128_t amount)
   {
     auto buf =
@@ -700,18 +707,18 @@ protected:
 
 // A signed increase writes an allowance the spender then draws on through the
 // ordinary transfer_from, exactly as an adjust_allowance by the owner would.
-TEST_F(Erc20PermitParityTest, IncreaseAllowanceSignedIsSpentByTransferFrom)
+TEST_F(TokenPermitParityTest, IncreaseAllowanceSignedIsSpentByTransferFrom)
 {
   auto results = expect_parity({
       permit_step<u8"increase_allowance_signed">(
           kSpender, {{.spender = kSpender, .amount = 500}}, SignedToken{}),
-      erc20_step<u8"allowance">(kSpender, kOwner, kSpender),
-      erc20_step<u8"transfer_from">(kSpender, kOwner, kReceiver,
+      token_step<u8"allowance">(kSpender, kOwner, kSpender),
+      token_step<u8"transfer_from">(kSpender, kOwner, kReceiver,
                                     make_amount(300)),
-      erc20_step<u8"allowance">(kSpender, kOwner, kSpender),
-      erc20_step<u8"transfer_from">(kSpender, kOwner, kReceiver,
+      token_step<u8"allowance">(kSpender, kOwner, kSpender),
+      token_step<u8"transfer_from">(kSpender, kOwner, kReceiver,
                                     make_amount(201)),
-      erc20_step<u8"get_balance_of">(kSpender, kReceiver),
+      token_step<u8"get_balance_of">(kSpender, kReceiver),
   });
   ASSERT_EQ(results.size(), 6U);
   EXPECT_EQ(results[0], ok());
@@ -719,7 +726,7 @@ TEST_F(Erc20PermitParityTest, IncreaseAllowanceSignedIsSpentByTransferFrom)
   EXPECT_EQ(results[2], ok());
   EXPECT_EQ(results[3], ok_amount(200));
   EXPECT_EQ(results[4],
-            aborted(erc20_abort(itc_erc20_permit::ERC20Error::TooLarge)));
+            aborted(token_abort(itc_token_permit::TokenError::TooLarge)));
   EXPECT_EQ(results[5], ok_amount(300));
   // AllowanceChange for the increase, Transfer for the successful spend.
   EXPECT_EQ(native_events_.size(), 2U);
@@ -727,15 +734,15 @@ TEST_F(Erc20PermitParityTest, IncreaseAllowanceSignedIsSpentByTransferFrom)
 
 // Anyone may submit a grant; the owner is its minter, never the
 // caller. Here the third party submits, and the owner submits its own.
-TEST_F(Erc20PermitParityTest, OwnerIsMinterWhoeverSubmits)
+TEST_F(TokenPermitParityTest, OwnerIsMinterWhoeverSubmits)
 {
   auto results = expect_parity({
       permit_step<u8"increase_allowance_signed">(
           kThirdParty, {{.spender = kSpender, .amount = 70}}, SignedToken{}),
       permit_step<u8"increase_allowance_signed">(
           kOwner, {{.spender = kSpender, .amount = 30}}, SignedToken{}),
-      erc20_step<u8"allowance">(kSpender, kOwner, kSpender),
-      erc20_step<u8"allowance">(kSpender, kThirdParty, kSpender),
+      token_step<u8"allowance">(kSpender, kOwner, kSpender),
+      token_step<u8"allowance">(kSpender, kThirdParty, kSpender),
   });
   ASSERT_EQ(results.size(), 4U);
   EXPECT_EQ(results[0], ok());
@@ -746,15 +753,15 @@ TEST_F(Erc20PermitParityTest, OwnerIsMinterWhoeverSubmits)
 }
 
 // A signed transfer spends the requested amount without creating an allowance.
-TEST_F(Erc20PermitParityTest, TransferFromSignedMovesWithoutAllowance)
+TEST_F(TokenPermitParityTest, TransferFromSignedMovesWithoutAllowance)
 {
   auto results = expect_parity({
       permit_step<u8"transfer_from_signed">(
           kSpender, {{.spender = kSpender, .amount = 400}}, SignedToken{},
           kReceiver, make_amount(400)),
-      erc20_step<u8"get_balance_of">(kSpender, kReceiver),
-      erc20_step<u8"get_balance_of">(kSpender, kOwner),
-      erc20_step<u8"allowance">(kSpender, kOwner, kSpender),
+      token_step<u8"get_balance_of">(kSpender, kReceiver),
+      token_step<u8"get_balance_of">(kSpender, kOwner),
+      token_step<u8"allowance">(kSpender, kOwner, kSpender),
   });
   ASSERT_EQ(results.size(), 4U);
   EXPECT_EQ(results[0], ok());
@@ -766,7 +773,7 @@ TEST_F(Erc20PermitParityTest, TransferFromSignedMovesWithoutAllowance)
 
 // Only the grant's spender may spend it: a third party, or the owner itself,
 // presenting the grant is rejected with NotSpender after the grant is consumed.
-TEST_F(Erc20PermitParityTest, TransferFromSignedRejectsAnyoneButSpender)
+TEST_F(TokenPermitParityTest, TransferFromSignedRejectsAnyoneButSpender)
 {
   auto results = expect_parity({
       permit_step<u8"transfer_from_signed">(
@@ -775,11 +782,11 @@ TEST_F(Erc20PermitParityTest, TransferFromSignedRejectsAnyoneButSpender)
       permit_step<u8"transfer_from_signed">(
           kOwner, {{.spender = kSpender, .amount = 10}}, SignedToken{},
           kReceiver, make_amount(10)),
-      erc20_step<u8"get_balance_of">(kSpender, kOwner),
+      token_step<u8"get_balance_of">(kSpender, kOwner),
   });
   ASSERT_EQ(results.size(), 3U);
   auto not_spender =
-      aborted(permit_abort(itc_erc20_permit::ERC20PermitError::NotSpender));
+      aborted(permit_abort(itc_token_permit::TokenPermitError::NotSpender));
   EXPECT_EQ(results[0], not_spender);
   EXPECT_EQ(results[1], not_spender);
   EXPECT_EQ(results[2], ok_amount(kOwnerFunds));
@@ -788,7 +795,7 @@ TEST_F(Erc20PermitParityTest, TransferFromSignedRejectsAnyoneButSpender)
 
 // The owner's running balance bounds a signed transfer as it bounds
 // transfer_from: all of it may move, one more is TooLarge.
-TEST_F(Erc20PermitParityTest, TransferFromSignedBalanceBoundary)
+TEST_F(TokenPermitParityTest, TransferFromSignedBalanceBoundary)
 {
   auto results = expect_parity({
       permit_step<u8"transfer_from_signed">(
@@ -797,11 +804,11 @@ TEST_F(Erc20PermitParityTest, TransferFromSignedBalanceBoundary)
       permit_step<u8"transfer_from_signed">(
           kSpender, {{.spender = kSpender, .amount = kOwnerFunds}},
           SignedToken{}, kReceiver, make_amount(kOwnerFunds)),
-      erc20_step<u8"get_balance_of">(kSpender, kReceiver),
+      token_step<u8"get_balance_of">(kSpender, kReceiver),
   });
   ASSERT_EQ(results.size(), 3U);
   EXPECT_EQ(results[0],
-            aborted(erc20_abort(itc_erc20_permit::ERC20Error::TooLarge)));
+            aborted(token_abort(itc_token_permit::TokenError::TooLarge)));
   EXPECT_EQ(results[1], ok());
   EXPECT_EQ(results[2], ok_amount(kOwnerFunds));
 }
@@ -810,8 +817,8 @@ TEST_F(Erc20PermitParityTest, TransferFromSignedBalanceBoundary)
 // checked after the grant's own checks, and leaves the standing allowance and
 // both balances untouched. INT128_MIN is the extreme of the signed decoding
 // and the one value that cannot be negated, so it runs beside -1 on every
-// spending path, the base ERC20 ones included.
-TEST_F(Erc20PermitParityTest, NegativeAmountIsRejected)
+// spending path, the base Token ones included.
+TEST_F(TokenPermitParityTest, NegativeAmountIsRejected)
 {
   constexpr int128_t kMin = std::numeric_limits<int128_t>::min();
   std::vector<Step> steps{permit_step<u8"increase_allowance_signed">(
@@ -825,14 +832,14 @@ TEST_F(Erc20PermitParityTest, NegativeAmountIsRejected)
     steps.push_back(permit_step<u8"transfer_from_signed">(
         kSpender, {{.spender = kSpender, .amount = amount}}, SignedToken{},
         kReceiver, make_amount(amount)));
-    steps.push_back(erc20_step<u8"transfer_from">(kSpender, kOwner, kReceiver,
+    steps.push_back(token_step<u8"transfer_from">(kSpender, kOwner, kReceiver,
                                                   make_amount(amount)));
     steps.push_back(
-        erc20_step<u8"transfer">(kOwner, kReceiver, make_amount(amount)));
+        token_step<u8"transfer">(kOwner, kReceiver, make_amount(amount)));
   }
-  steps.push_back(erc20_step<u8"allowance">(kSpender, kOwner, kSpender));
-  steps.push_back(erc20_step<u8"get_balance_of">(kSpender, kOwner));
-  steps.push_back(erc20_step<u8"get_balance_of">(kSpender, kReceiver));
+  steps.push_back(token_step<u8"allowance">(kSpender, kOwner, kSpender));
+  steps.push_back(token_step<u8"get_balance_of">(kSpender, kOwner));
+  steps.push_back(token_step<u8"get_balance_of">(kSpender, kReceiver));
   // INT128_MAX itself is a representable allowance.
   steps.push_back(permit_step<u8"increase_allowance_signed">(
       kThirdParty, {{.spender = kThirdParty, .amount = kMaxAmount}},
@@ -842,7 +849,7 @@ TEST_F(Erc20PermitParityTest, NegativeAmountIsRejected)
   ASSERT_EQ(results.size(), 15U);
   EXPECT_EQ(results[0], ok());
   auto negative =
-      aborted(erc20_abort(itc_erc20_permit::ERC20Error::NegativeAmount));
+      aborted(token_abort(itc_token_permit::TokenError::NegativeAmount));
   for (std::size_t i = 1; i <= 10; ++i) {
     EXPECT_EQ(results[i], negative) << "step " << i;
   }
@@ -859,20 +866,20 @@ TEST_F(Erc20PermitParityTest, NegativeAmountIsRejected)
 // pins the i128 Amount encoding that small values and INT128_MAX both miss.
 // A grant of that size roundtrips through the grant payload, the allowance
 // write and the allowance read, and spends like any other.
-TEST_F(Erc20PermitParityTest, AmountAboveTheSignedInlineRangeRoundtrips)
+TEST_F(TokenPermitParityTest, AmountAboveTheSignedInlineRangeRoundtrips)
 {
   constexpr int128_t kLarge = int128_t{1} << 69;
   auto results = expect_parity({
       permit_step<u8"increase_allowance_signed">(
           kSpender, {{.spender = kSpender, .amount = kLarge}}, SignedToken{}),
-      erc20_step<u8"allowance">(kSpender, kOwner, kSpender),
-      erc20_step<u8"transfer_from">(kSpender, kOwner, kReceiver,
+      token_step<u8"allowance">(kSpender, kOwner, kSpender),
+      token_step<u8"transfer_from">(kSpender, kOwner, kReceiver,
                                     make_amount(10)),
-      erc20_step<u8"allowance">(kSpender, kOwner, kSpender),
+      token_step<u8"allowance">(kSpender, kOwner, kSpender),
       permit_step<u8"transfer_from_signed">(
           kSpender, {{.spender = kSpender, .amount = kLarge}}, SignedToken{},
           kReceiver, make_amount(20)),
-      erc20_step<u8"get_balance_of">(kSpender, kReceiver),
+      token_step<u8"get_balance_of">(kSpender, kReceiver),
   });
   ASSERT_EQ(results.size(), 6U);
   EXPECT_EQ(results[0], ok());
@@ -884,21 +891,21 @@ TEST_F(Erc20PermitParityTest, AmountAboveTheSignedInlineRangeRoundtrips)
 }
 
 // A self-grant is an ordinary allowance; a signed transfer does not consume it.
-TEST_F(Erc20PermitParityTest, GrantToSelf)
+TEST_F(TokenPermitParityTest, GrantToSelf)
 {
   auto results = expect_parity({
       permit_step<u8"increase_allowance_signed">(
           kOwner, {{.spender = kOwner, .amount = 5}}, SignedToken{}),
-      erc20_step<u8"allowance">(kOwner, kOwner, kOwner),
+      token_step<u8"allowance">(kOwner, kOwner, kOwner),
       permit_step<u8"transfer_from_signed">(kOwner,
                                             {{.spender = kOwner, .amount = 5}},
                                             SignedToken{}, kReceiver,
                                             make_amount(5)),
-      erc20_step<u8"allowance">(kOwner, kOwner, kOwner),
+      token_step<u8"allowance">(kOwner, kOwner, kOwner),
       permit_step<u8"delete_allowance_signed">(
           kThirdParty, {{.spender = kOwner, .amount = 0, .deletion = true}},
           SignedToken{}),
-      erc20_step<u8"allowance">(kOwner, kOwner, kOwner),
+      token_step<u8"allowance">(kOwner, kOwner, kOwner),
   });
   ASSERT_EQ(results.size(), 6U);
   EXPECT_EQ(results[0], ok());
@@ -912,7 +919,7 @@ TEST_F(Erc20PermitParityTest, GrantToSelf)
 
 // A grant minted for another consumer reaches the token but cannot be consumed
 // there; this also pins the unsigned encoding of syscall number 32.
-TEST_F(Erc20PermitParityTest, GrantForAnotherConsumerIsNotConsumable)
+TEST_F(TokenPermitParityTest, GrantForAnotherConsumerIsNotConsumable)
 {
   auto results = expect_parity({
       permit_step<u8"increase_allowance_signed">(
@@ -937,7 +944,7 @@ TEST_F(Erc20PermitParityTest, GrantForAnotherConsumerIsNotConsumable)
 // The handles a call carries must match its Signed arguments one for one, as
 // the SDK's entrypoint glue requires; a method without Signed arguments still
 // takes none.
-TEST_F(Erc20PermitParityTest, HandleCountMustMatchSignedArguments)
+TEST_F(TokenPermitParityTest, HandleCountMustMatchSignedArguments)
 {
   auto results = expect_parity({
       permit_step<u8"increase_allowance_signed">(kSpender, {}, SignedToken{}),
@@ -950,10 +957,10 @@ TEST_F(Erc20PermitParityTest, HandleCountMustMatchSignedArguments)
                                             kReceiver, make_amount(1)),
       Step{.caller = kOwner,
            .grants = {{.spender = kSpender, .amount = 1}},
-           .method = erc20_meta::method_id<u8"transfer">(),
-           .calldata = erc20_meta::make_calldata<u8"transfer">(kReceiver,
+           .method = token_meta::method_id<u8"transfer">(),
+           .calldata = token_meta::make_calldata<u8"transfer">(kReceiver,
                                                                make_amount(1))},
-      erc20_step<u8"allowance">(kSpender, kOwner, kSpender),
+      token_step<u8"allowance">(kSpender, kOwner, kSpender),
   });
   ASSERT_EQ(results.size(), 5U);
   auto decoding_args = aborted(decoding_args_abort());
@@ -966,10 +973,10 @@ TEST_F(Erc20PermitParityTest, HandleCountMustMatchSignedArguments)
 
 // A grant's payload must be exactly one CXS PermitGrant, and a PermitGrant has
 // no Signed field to take child tokens.
-TEST_F(Erc20PermitParityTest, MalformedGrantsFailAtConsume)
+TEST_F(TokenPermitParityTest, MalformedGrantsFailAtConsume)
 {
   auto valid = x23::serialize_cxs(
-      itc_erc20_permit::PermitGrant{.spender = kSpender,
+      itc_token_permit::PermitGrant{.spender = kSpender,
                                     .amount = to_xdr(int128_t{5})});
   ASSERT_TRUE(valid.has_value());
   std::vector<uint8_t> trailing(valid->begin(), valid->end());
@@ -995,7 +1002,7 @@ TEST_F(Erc20PermitParityTest, MalformedGrantsFailAtConsume)
       permit_step<u8"transfer_from_signed">(
           kSpender, {{.spender = kSpender, .amount = 5, .child_count = 2}},
           SignedToken{}, kReceiver, make_amount(5)),
-      erc20_step<u8"allowance">(kSpender, kOwner, kSpender),
+      token_step<u8"allowance">(kSpender, kOwner, kSpender),
   });
   ASSERT_EQ(results.size(), 6U);
   auto decode_failure = aborted(
@@ -1013,7 +1020,7 @@ TEST_F(Erc20PermitParityTest, MalformedGrantsFailAtConsume)
 
 // A grant is spent by the call that consumes it: presenting its handle again
 // is refused before any token frame runs.
-TEST_F(Erc20PermitParityTest, ConsumedGrantCannotBeReplayed)
+TEST_F(TokenPermitParityTest, ConsumedGrantCannotBeReplayed)
 {
   auto results = expect_parity({
       permit_step<u8"increase_allowance_signed">(
@@ -1025,7 +1032,7 @@ TEST_F(Erc20PermitParityTest, ConsumedGrantCannotBeReplayed)
                permit_meta::make_calldata<u8"increase_allowance_signed">(
                    SignedToken{}),
            .reuse_grants_of = 0},
-      erc20_step<u8"allowance">(kSpender, kOwner, kSpender),
+      token_step<u8"allowance">(kSpender, kOwner, kSpender),
   });
   ASSERT_EQ(results.size(), 3U);
   EXPECT_EQ(results[0], ok());
@@ -1036,7 +1043,7 @@ TEST_F(Erc20PermitParityTest, ConsumedGrantCannotBeReplayed)
 
 // A grant is a ceiling: the spender moves what it asks for, up to the grant,
 // and the unused remainder goes nowhere.
-TEST_F(Erc20PermitParityTest, TransferFromSignedMovesUpToTheGrant)
+TEST_F(TokenPermitParityTest, TransferFromSignedMovesUpToTheGrant)
 {
   auto results = expect_parity({
       permit_step<u8"transfer_from_signed">(
@@ -1045,9 +1052,9 @@ TEST_F(Erc20PermitParityTest, TransferFromSignedMovesUpToTheGrant)
       permit_step<u8"transfer_from_signed">(
           kSpender, {{.spender = kSpender, .amount = 400}}, SignedToken{},
           kReceiver, make_amount(0)),
-      erc20_step<u8"get_balance_of">(kSpender, kReceiver),
-      erc20_step<u8"get_balance_of">(kSpender, kOwner),
-      erc20_step<u8"allowance">(kSpender, kOwner, kSpender),
+      token_step<u8"get_balance_of">(kSpender, kReceiver),
+      token_step<u8"get_balance_of">(kSpender, kOwner),
+      token_step<u8"allowance">(kSpender, kOwner, kSpender),
   });
   ASSERT_EQ(results.size(), 5U);
   EXPECT_EQ(results[0], ok());
@@ -1061,7 +1068,7 @@ TEST_F(Erc20PermitParityTest, TransferFromSignedMovesUpToTheGrant)
 // Asking for more than the grant is ExceedsGrant, checked after the spender
 // (a stranger asking too much is still NotSpender) and before the amount's
 // sign (a request above a negative grant is still ExceedsGrant).
-TEST_F(Erc20PermitParityTest, TransferFromSignedRefusesMoreThanTheGrant)
+TEST_F(TokenPermitParityTest, TransferFromSignedRefusesMoreThanTheGrant)
 {
   auto results = expect_parity({
       permit_step<u8"transfer_from_signed">(
@@ -1073,14 +1080,14 @@ TEST_F(Erc20PermitParityTest, TransferFromSignedRefusesMoreThanTheGrant)
       permit_step<u8"transfer_from_signed">(
           kSpender, {{.spender = kSpender, .amount = -5}}, SignedToken{},
           kReceiver, make_amount(-1)),
-      erc20_step<u8"get_balance_of">(kSpender, kOwner),
+      token_step<u8"get_balance_of">(kSpender, kOwner),
   });
   ASSERT_EQ(results.size(), 4U);
   auto exceeds =
-      aborted(permit_abort(itc_erc20_permit::ERC20PermitError::ExceedsGrant));
+      aborted(permit_abort(itc_token_permit::TokenPermitError::ExceedsGrant));
   EXPECT_EQ(results[0], exceeds);
   EXPECT_EQ(results[1], aborted(permit_abort(
-                            itc_erc20_permit::ERC20PermitError::NotSpender)));
+                            itc_token_permit::TokenPermitError::NotSpender)));
   EXPECT_EQ(results[2], exceeds);
   EXPECT_EQ(results[3], ok_amount(kOwnerFunds));
   EXPECT_TRUE(native_events_.empty());
@@ -1088,7 +1095,7 @@ TEST_F(Erc20PermitParityTest, TransferFromSignedRefusesMoreThanTheGrant)
 
 // A signed delete removes the allowance, reporting the amount removed, and a
 // write later in the same transaction applies after it.
-TEST_F(Erc20PermitParityTest, DeleteAllowanceSignedRemovesTheAllowance)
+TEST_F(TokenPermitParityTest, DeleteAllowanceSignedRemovesTheAllowance)
 {
   auto results = expect_parity({
       permit_step<u8"increase_allowance_signed">(
@@ -1096,19 +1103,19 @@ TEST_F(Erc20PermitParityTest, DeleteAllowanceSignedRemovesTheAllowance)
       permit_step<u8"delete_allowance_signed">(
           kSpender, {{.spender = kSpender, .amount = 0, .deletion = true}},
           SignedToken{}),
-      erc20_step<u8"allowance">(kSpender, kOwner, kSpender),
-      erc20_step<u8"transfer_from">(kSpender, kOwner, kReceiver,
+      token_step<u8"allowance">(kSpender, kOwner, kSpender),
+      token_step<u8"transfer_from">(kSpender, kOwner, kReceiver,
                                     make_amount(1)),
       permit_step<u8"increase_allowance_signed">(
           kSpender, {{.spender = kSpender, .amount = 7}}, SignedToken{}),
-      erc20_step<u8"allowance">(kSpender, kOwner, kSpender),
+      token_step<u8"allowance">(kSpender, kOwner, kSpender),
   });
   ASSERT_EQ(results.size(), 6U);
   EXPECT_EQ(results[0], ok());
   EXPECT_EQ(results[1], ok());
   EXPECT_EQ(results[2], ok_amount(0));
   EXPECT_EQ(results[3],
-            aborted(erc20_abort(itc_erc20_permit::ERC20Error::TooLarge)));
+            aborted(token_abort(itc_token_permit::TokenError::TooLarge)));
   EXPECT_EQ(results[4], ok());
   EXPECT_EQ(results[5], ok_amount(7));
   // AllowanceChange(+500), AllowanceDelete(500), then AllowanceChange(+7).
@@ -1116,7 +1123,7 @@ TEST_F(Erc20PermitParityTest, DeleteAllowanceSignedRemovesTheAllowance)
 }
 
 // Deleting a missing allowance succeeds, including an owner/spender self-pair.
-TEST_F(Erc20PermitParityTest, DeleteAllowanceSignedEdgeCases)
+TEST_F(TokenPermitParityTest, DeleteAllowanceSignedEdgeCases)
 {
   auto results = expect_parity({
       permit_step<u8"delete_allowance_signed">(
@@ -1125,7 +1132,7 @@ TEST_F(Erc20PermitParityTest, DeleteAllowanceSignedEdgeCases)
       permit_step<u8"delete_allowance_signed">(
           kOwner, {{.spender = kOwner, .amount = 0, .deletion = true}},
           SignedToken{}),
-      erc20_step<u8"allowance">(kSpender, kOwner, kSpender),
+      token_step<u8"allowance">(kSpender, kOwner, kSpender),
   });
   ASSERT_EQ(results.size(), 3U);
   EXPECT_EQ(results[0], ok());
@@ -1135,7 +1142,7 @@ TEST_F(Erc20PermitParityTest, DeleteAllowanceSignedEdgeCases)
 
 // A grant's payload is the type its request signed for: redeemed at another
 // method it fails to decode, whichever way round.
-TEST_F(Erc20PermitParityTest, GrantRedeemedForTheWrongOperationFailsToDecode)
+TEST_F(TokenPermitParityTest, GrantRedeemedForTheWrongOperationFailsToDecode)
 {
   auto results = expect_parity({
       permit_step<u8"delete_allowance_signed">(
@@ -1146,7 +1153,7 @@ TEST_F(Erc20PermitParityTest, GrantRedeemedForTheWrongOperationFailsToDecode)
       permit_step<u8"transfer_from_signed">(
           kSpender, {{.spender = kSpender, .amount = 0, .deletion = true}},
           SignedToken{}, kReceiver, make_amount(0)),
-      erc20_step<u8"allowance">(kSpender, kOwner, kSpender),
+      token_step<u8"allowance">(kSpender, kOwner, kSpender),
   });
   ASSERT_EQ(results.size(), 4U);
   auto decode_failure = aborted(
@@ -1157,36 +1164,43 @@ TEST_F(Erc20PermitParityTest, GrantRedeemedForTheWrongOperationFailsToDecode)
   EXPECT_EQ(results[3], ok_amount(0));
 }
 
-// ERC-165: the native token claims the interfaces the RV32 reference's impls
-// put in its interface table -- ERC20, ERC20Permit and ERC165 itself -- and
-// nothing else, one id at a time or as a list.
-TEST_F(Erc20PermitParityTest, SupportsInterfaceMatchesTheReference)
+// Check discovery for the shared token interfaces and unsupported IDs.
+TEST_F(TokenPermitParityTest, SupportsInterfaceMatchesTheReference)
 {
-  auto const erc20 = interface_id_of<itc_erc20_permit::ERC20>();
-  auto const permit = interface_id_of<itc_erc20_permit::ERC20Permit>();
-  auto const erc165 = interface_id_of<itc_erc20_permit::ERC165>();
-  // ERC20 at the next major is a different interface.
-  auto const erc20_next_major =
-      sdk_interface_id_derivation(u8"ERC20", u8"0.2.0");
-  InterfaceId const unknown{1, 2, 3, 4, 5, 6, 7, 8};
+  auto const token = interface_id_of<itc_token_permit::ThruputToken>();
+  auto const mint = interface_id_of<itc_token_permit::ThruputTokenMint>();
+  auto const metadata =
+      sdk_interface_id_derivation(u8"ThruputTokenMetadata", u8"0.1.0");
+  auto const permit = interface_id_of<itc_token_permit::ThruputTokenPermit>();
+  auto const interface_discovery =
+      interface_id_of<itc_token_permit::ThruputInterfaceDiscovery>();
+  // Token at the next major is a different interface.
+  auto const token_next_major =
+      sdk_interface_id_derivation(u8"ThruputToken", u8"0.2.0");
+  // An unrelated contract can declare Token at the same version.
+  auto const local_token = sdk_interface_id_derivation(u8"Token", u8"0.1.0");
 
   interface_ids_t query;
-  for (auto const &id : {erc20, unknown, erc165, permit, erc20}) {
+  for (auto const &id : {token, local_token, interface_discovery, permit, token,
+                         mint, metadata}) {
     query.push_back(id);
   }
   interface_support_t answer;
-  for (bool b : {true, false, true, true, true}) {
+  for (bool b : {true, false, true, true, true, true, false}) {
     answer.push_back(b);
   }
 
   auto results = expect_parity({
-      erc165_step<u8"supports_interface">(kOwner, erc20),
-      erc165_step<u8"supports_interface">(kOwner, permit),
-      erc165_step<u8"supports_interface">(kOwner, erc165),
-      erc165_step<u8"supports_interface">(kOwner, erc20_next_major),
-      erc165_step<u8"supports_interface">(kOwner, unknown),
-      erc165_step<u8"supports_interfaces">(kSpender, query),
-      erc165_step<u8"supports_interfaces">(kSpender, interface_ids_t{}),
+      interface_discovery_step<u8"supports_interface">(kOwner, token),
+      interface_discovery_step<u8"supports_interface">(kOwner, permit),
+      interface_discovery_step<u8"supports_interface">(kOwner,
+                                                       interface_discovery),
+      interface_discovery_step<u8"supports_interface">(kOwner,
+                                                       token_next_major),
+      interface_discovery_step<u8"supports_interface">(kOwner, local_token),
+      interface_discovery_step<u8"supports_interfaces">(kSpender, query),
+      interface_discovery_step<u8"supports_interfaces">(kSpender,
+                                                        interface_ids_t{}),
   });
   ASSERT_EQ(results.size(), 7U);
   EXPECT_EQ(results[0], ok_value(true));
@@ -1201,7 +1215,7 @@ TEST_F(Erc20PermitParityTest, SupportsInterfaceMatchesTheReference)
 
 // A delete and an increase of the same allowance cannot both land in one block:
 // the later transaction fails at commit, on both backends.
-TEST_F(Erc20PermitParityTest, DeleteConflictsWithAnIncreaseInTheSameBlock)
+TEST_F(TokenPermitParityTest, DeleteConflictsWithAnIncreaseInTheSameBlock)
 {
   auto outcomes = expect_schedule_parity(
       {
@@ -1213,7 +1227,7 @@ TEST_F(Erc20PermitParityTest, DeleteConflictsWithAnIncreaseInTheSameBlock)
           {permit_step<u8"increase_allowance_signed">(
               kThirdParty, {{.spender = kSpender, .amount = 70}},
               SignedToken{})},
-          {erc20_step<u8"allowance">(kOwner, kOwner, kSpender)},
+          {token_step<u8"allowance">(kOwner, kOwner, kSpender)},
       },
       {{0}, {1, 2}, {3}});
   ASSERT_EQ(outcomes.size(), 4U);
@@ -1229,9 +1243,9 @@ TEST_F(Erc20PermitParityTest, DeleteConflictsWithAnIncreaseInTheSameBlock)
 // charge storage differently overall, but an allowance entry is one
 // nonnegative-int item on both, charged to the token contract.
 // NOLINTNEXTLINE(misc-use-internal-linkage)
-class Erc20PermitStorageRefundTest : public Erc20PermitParityTest {
+class TokenPermitStorageRefundTest : public TokenPermitParityTest {
 public:
-  Erc20PermitStorageRefundTest() : Erc20PermitParityTest(std::nullopt) {}
+  TokenPermitStorageRefundTest() : TokenPermitParityTest(std::nullopt) {}
 
 protected:
   static constexpr int128_t kActorFunds = 1'000'000'000'000;
@@ -1275,7 +1289,7 @@ protected:
 
 // Deleting an allowance refunds its entry's storage cost to the token
 // contract, on both backends.
-TEST_F(Erc20PermitStorageRefundTest, DeleteAllowanceSignedRefundsTheEntry)
+TEST_F(TokenPermitStorageRefundTest, DeleteAllowanceSignedRefundsTheEntry)
 {
   std::vector<std::vector<Step>> const scenarios{
       {permit_step<u8"increase_allowance_signed">(
@@ -1303,15 +1317,15 @@ TEST_F(Erc20PermitStorageRefundTest, DeleteAllowanceSignedRefundsTheEntry)
   }
 }
 
-TEST_F(Erc20PermitStorageRefundTest, DeleteAllowanceRefundsTheEntryOnce)
+TEST_F(TokenPermitStorageRefundTest, DeleteAllowanceRefundsTheEntryOnce)
 {
   std::vector<std::vector<Step>> const scenarios{
       {permit_step<u8"increase_allowance_signed">(
           kOwner, {{.spender = kSpender, .amount = 500}}, SignedToken{})},
-      {erc20_step<u8"delete_allowance">(kOwner, kSpender),
-       erc20_step<u8"allowance">(kOwner, kOwner, kSpender)},
-      {erc20_step<u8"delete_allowance">(kOwner, kSpender),
-       erc20_step<u8"allowance">(kOwner, kOwner, kSpender)},
+      {token_step<u8"delete_allowance">(kOwner, kSpender),
+       token_step<u8"allowance">(kOwner, kOwner, kSpender)},
+      {token_step<u8"delete_allowance">(kOwner, kSpender),
+       token_step<u8"allowance">(kOwner, kOwner, kSpender)},
   };
   std::vector<std::vector<LegOutcome>> legs;
   for (auto token : {kNativeToken, kRv32Token}) {
@@ -1343,19 +1357,19 @@ TEST_F(Erc20PermitStorageRefundTest, DeleteAllowanceRefundsTheEntryOnce)
   }
 }
 
-TEST_F(Erc20PermitStorageRefundTest, DeleteAllowanceNetsStorageAcrossRecreation)
+TEST_F(TokenPermitStorageRefundTest, DeleteAllowanceNetsStorageAcrossRecreation)
 {
   std::vector<std::vector<Step>> const scenarios{
       {permit_step<u8"increase_allowance_signed">(
            kOwner, {{.spender = kSpender, .amount = 500}}, SignedToken{}),
-       erc20_step<u8"delete_allowance">(kOwner, kSpender),
-       erc20_step<u8"allowance">(kOwner, kOwner, kSpender)},
+       token_step<u8"delete_allowance">(kOwner, kSpender),
+       token_step<u8"allowance">(kOwner, kOwner, kSpender)},
       {permit_step<u8"increase_allowance_signed">(
           kOwner, {{.spender = kSpender, .amount = 500}}, SignedToken{})},
-      {erc20_step<u8"delete_allowance">(kOwner, kSpender),
+      {token_step<u8"delete_allowance">(kOwner, kSpender),
        permit_step<u8"increase_allowance_signed">(
            kOwner, {{.spender = kSpender, .amount = 7}}, SignedToken{}),
-       erc20_step<u8"allowance">(kOwner, kOwner, kSpender)},
+       token_step<u8"allowance">(kOwner, kOwner, kSpender)},
   };
   std::vector<std::vector<LegOutcome>> legs;
   for (auto token : {kNativeToken, kRv32Token}) {
@@ -1394,7 +1408,7 @@ TEST_F(Erc20PermitStorageRefundTest, DeleteAllowanceNetsStorageAcrossRecreation)
 // contract unable to pay for a second entry, a new allowance fails alone but
 // commits after a delete in the same transaction. This is what the exclusive
 // lock on the deletion buys; an unlocked delete refunds only at commit.
-TEST_F(Erc20PermitStorageRefundTest, DeleteAllowanceSignedRefundIsUsableInTheTx)
+TEST_F(TokenPermitStorageRefundTest, DeleteAllowanceSignedRefundIsUsableInTheTx)
 {
   std::vector<std::vector<Step>> const scenarios{
       {permit_step<u8"increase_allowance_signed">(
@@ -1407,8 +1421,8 @@ TEST_F(Erc20PermitStorageRefundTest, DeleteAllowanceSignedRefundIsUsableInTheTx)
               SignedToken{}),
           permit_step<u8"increase_allowance_signed">(
               kOwner, {{.spender = kThirdParty, .amount = 70}}, SignedToken{}),
-          erc20_step<u8"allowance">(kOwner, kOwner, kSpender),
-          erc20_step<u8"allowance">(kOwner, kOwner, kThirdParty),
+          token_step<u8"allowance">(kOwner, kOwner, kSpender),
+          token_step<u8"allowance">(kOwner, kOwner, kThirdParty),
       },
   };
   // One short of paying for two entries once setup's writes are paid for.
@@ -1475,7 +1489,7 @@ TEST(SignedTokenCodec, EncodesAsZeroBytes)
       permit_meta::make_calldata<u8"transfer_from_signed">(SignedToken{},
                                                            ContractAddress{},
                                                            make_amount(7));
-  EXPECT_EQ(calldata, erc20_meta::make_calldata<u8"transfer">(ContractAddress{},
+  EXPECT_EQ(calldata, token_meta::make_calldata<u8"transfer">(ContractAddress{},
                                                               make_amount(7)));
 }
 

@@ -6,7 +6,7 @@ edition = "2021"
 
 [dependencies]
 thruput-sdk = { workspace = true }
-thruput-erc20-if = { workspace = true }
+thruput-token-if = { workspace = true }
 
 [lib]
 crate-type = ["cdylib", "rlib"]

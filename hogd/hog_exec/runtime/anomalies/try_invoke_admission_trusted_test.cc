@@ -63,7 +63,7 @@
 #include <unordered_map>
 #include <utility>
 
-#include "built_contracts/itc_erc20.h"
+#include "built_contracts/itc_token.h"
 #include "exec_result.hh"
 #include "ffi_enums.hh"
 #include "hogd/base/network_config_params.h"
@@ -234,7 +234,7 @@ TEST_F(TryInvokeAdmissionTrustedTest,
       co_return InvokeError{InvokeErrorCode::Unrecoverable};
     }
 
-    auto token = ContractTraitClient<itc_erc20::ERC20>(kAddrToken);
+    auto token = ContractTraitClient<itc_token::ThruputToken>(kAddrToken);
     auto transfer_res =
         co_await token.invoke_opt<u8"transfer">(ctx, kAddrChild,
                                                 transfer_amount_xdr);

@@ -17,19 +17,19 @@ minutes = 0
 crate = "thruput-domain-separator"
 minutes = 0
 [[allow.package]]
-crate = "thruput-erc165-if"
+crate = "thruput-interface-discovery-if"
 minutes = 0
 [[allow.package]]
-crate = "thruput-erc20-if"
+crate = "thruput-token-if"
 minutes = 0
 [[allow.package]]
-crate = "thruput-erc20-native-test"
+crate = "thruput-token-native-test"
 minutes = 0
 [[allow.package]]
-crate = "thruput-erc20-permit-if"
+crate = "thruput-token-permit-if"
 minutes = 0
 [[allow.package]]
-crate = "thruput-erc20-test"
+crate = "thruput-token-test"
 minutes = 0
 [[allow.package]]
 crate = "thruput-event"

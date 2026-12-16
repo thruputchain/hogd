@@ -1,9 +1,9 @@
-//! The RV32 reference for the native token's ERC20, ERC20Permit and ERC165
-//! interfaces.
+//! RV32 reference for the native Token, TokenMint, TokenPermit and
+//! InterfaceDiscovery interfaces.
 
 use crate::interface::*;
 use crate::permit_interface::{
-    DeleteAllowanceGrant, ERC20Permit, ERC20PermitError, PermitGrant,
+    DeleteAllowanceGrant, PermitGrant, TokenPermit, TokenPermitError,
 };
 use thruput_sdk::signer::Signed;
 use thruput_sdk::*;
@@ -39,7 +39,7 @@ fn ensure_caller_is_owner() {
     let caller = get_caller();
     let owner = get_owner();
 
-    ensure(caller == owner, ERC20Error::MustBeContractOwner)
+    ensure(caller == owner, TokenError::MustBeContractOwner)
 }
 
 fn add_to_total_supply(diff: Difference) {
@@ -49,10 +49,10 @@ fn add_to_total_supply(diff: Difference) {
 #[inline(never)]
 fn add_to_balance(addr: &ContractAddress, diff: Difference) {
     // The standard error contract: a balance outside the non-negative
-    // range throws ERC20Error::TooLarge. try_strict_inc reports the
+    // range throws TokenError::TooLarge. try_strict_inc reports the
     // failure instead of aborting, with no extra pre-check roundtrip.
     non_negative_int_try_strict_inc(&get_balance_key(addr), diff)
-        .unwrap_or_else(|_| throw(ERC20Error::TooLarge))
+        .unwrap_or_else(|_| throw(TokenError::TooLarge))
 }
 
 fn add_to_allowance(
@@ -61,7 +61,7 @@ fn add_to_allowance(
     diff: Difference,
 ) {
     non_negative_int_try_strict_inc(&get_allowance_key(owner, spender), diff)
-        .unwrap_or_else(|_| throw(ERC20Error::TooLarge))
+        .unwrap_or_else(|_| throw(TokenError::TooLarge))
 }
 
 fn delete_allowance_for(owner: &ContractAddress, spender: &ContractAddress) {
@@ -74,20 +74,10 @@ fn delete_allowance_for(owner: &ContractAddress, spender: &ContractAddress) {
 }
 
 #[thruput_sdk::storage]
-pub struct Token;
+pub struct TestToken;
 
 #[contract]
-impl ERC20 for Token {
-    fn initialize(&mut self, contract_owner: &ContractAddress) {
-        let key = get_owner_key();
-
-        // Make sure we haven't already been initialized
-        ensure(!bytestring_exists(&key), ERC20Error::AlreadyInitialized);
-
-        // Store ourselves
-        bytestring_set(&key, contract_owner.as_ref());
-    }
-
+impl Token for TestToken {
     fn transfer(&mut self, to: &ContractAddress, amount: Amount) {
         let caller = get_caller();
         let diff = check_amount(amount);
@@ -129,15 +119,6 @@ impl ERC20 for Token {
         delete_allowance_for(&get_caller(), spender);
     }
 
-    fn delete_balance(&mut self) {
-        let key = get_balance_key(&get_caller());
-        let balance = non_negative_int_try_get(&key)
-            .none_if_missing()
-            .unwrap_or(0);
-        ensure(balance == 0, ERC20Error::BalanceNotZero);
-        delete_exclusive(&key);
-    }
-
     fn allowance(
         &self,
         owner: &ContractAddress,
@@ -158,16 +139,6 @@ impl ERC20 for Token {
         self.get_balance_of(&get_caller())
     }
 
-    fn mint(&mut self, receiver: &ContractAddress, amount: Amount) {
-        ensure_caller_is_owner();
-
-        let diff = check_amount(amount);
-        add_to_balance(receiver, diff);
-        add_to_total_supply(diff);
-
-        MintEvent::new(receiver, diff).log();
-    }
-
     fn total_supply(&self) -> Amount {
         non_negative_int_try_get(&get_total_supply_key())
             .none_if_missing()
@@ -178,7 +149,7 @@ impl ERC20 for Token {
 // The grant's owner is its minter, reported by `consume`. Every method
 // consumes first, so nothing in the grant is acted on unverified.
 #[contract]
-impl ERC20Permit for Token {
+impl TokenPermit for TestToken {
     fn transfer_from_signed(
         &mut self,
         grant: Signed<PermitGrant>,
@@ -188,8 +159,8 @@ impl ERC20Permit for Token {
         let (grant, owner) = grant.consume();
         // The grant names who may spend it and how much. No allowance is
         // written or read, so this is the whole authorization check.
-        ensure(get_caller() == grant.spender, ERC20PermitError::NotSpender);
-        ensure(amount <= grant.amount, ERC20PermitError::ExceedsGrant);
+        ensure(get_caller() == grant.spender, TokenPermitError::NotSpender);
+        ensure(amount <= grant.amount, TokenPermitError::ExceedsGrant);
 
         let diff = check_amount(amount);
         add_to_balance(&owner, -diff);
@@ -213,6 +184,36 @@ impl ERC20Permit for Token {
     }
 }
 
-// supports_interface answers from the impls above: ERC20, ERC20Permit and
-// ERC165 itself.
-thruput_erc165_if::impl_erc165!();
+// Discovery includes the fixture initializer as well as the native interfaces.
+thruput_interface_discovery_if::impl_interface_discovery!();
+
+#[contract(version = "0.1.0", throws = TokenError)]
+pub trait FixtureInit {
+    fn initialize(&mut self, contract_owner: &ContractAddress);
+}
+
+#[contract]
+impl FixtureInit for TestToken {
+    fn initialize(&mut self, contract_owner: &ContractAddress) {
+        let key = get_owner_key();
+
+        // Make sure we haven't already been initialized
+        ensure(!bytestring_exists(&key), TokenError::AlreadyInitialized);
+
+        // Store ourselves
+        bytestring_set(&key, contract_owner.as_ref());
+    }
+}
+
+#[contract]
+impl TokenMint for TestToken {
+    fn mint(&mut self, receiver: &ContractAddress, amount: Amount) {
+        ensure_caller_is_owner();
+
+        let diff = check_amount(amount);
+        add_to_balance(receiver, diff);
+        add_to_total_supply(diff);
+
+        MintEvent::new(receiver, diff).log();
+    }
+}

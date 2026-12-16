@@ -7,7 +7,7 @@
 #include "hogd/base/types.h"
 #include "hogd/base/xdr_util.h"
 #include "hogd/init.h"
-#include "hogd/loadgen/erc20_experiment.h"
+#include "hogd/loadgen/token_experiment.h"
 #include "loadgen.hh"
 #include "transaction.hh"
 #include "types.hh"
@@ -20,28 +20,28 @@ namespace {
 void
 print_tx_size_stats()
 {
-  // Create an ERC20 experiment with a moderate number of accounts
+  // Create a Token experiment with a moderate number of accounts
   const uint32_t num_accounts = 100;
   const uint64_t num_txs = 1000;
   const BlockHeight expiry_height = 100;
 
-  std::println("Creating ERC20 experiment with {} accounts...", num_accounts);
+  std::println("Creating Token experiment with {} accounts...", num_accounts);
 
-  auto exp = ERC20ExperimentState(ERC20PaymentsConfig{
+  auto exp = TokenExperimentState(ERC20PaymentsConfig{
       .num_addresses = num_accounts,
   });
 
   std::println("Generating experiment...");
   auto init_result = exp.generate_experiment();
   if (!init_result.has_value()) {
-    std::println(stderr, "Failed to generate ERC20 experiment");
+    std::println(stderr, "Failed to generate Token experiment");
     return;
   }
 
   std::println("Extending experiment to generate {} transactions...", num_txs);
   auto result = exp.extend_experiment(num_txs, expiry_height)();
   if (!result.has_value()) {
-    std::println(stderr, "Failed to extend ERC20 experiment");
+    std::println(stderr, "Failed to extend Token experiment");
     return;
   }
   SignedTransactionBatch work_txs;

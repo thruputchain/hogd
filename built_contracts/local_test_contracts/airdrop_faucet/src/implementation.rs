@@ -1,5 +1,5 @@
 use crate::AirdropFaucet;
-use thruput_erc20_if::ERC20Client;
+use thruput_token_if::TokenMintClient;
 use thruput_sdk::*;
 
 /// Funds the token contract's own rows (its balance row and the total-supply
@@ -34,7 +34,7 @@ impl AirdropFaucet for AirdropFaucetContract {
     fn claim(amount: i128) {
         let receiver = get_caller();
         let token_address = thruput_sdk::types::genesis_addresses::ADDRESS_NATIVE_TOKEN;
-        let token = ERC20Client::new(&token_address);
+        let token = TokenMintClient::new(&token_address);
 
         let bootstrapped = non_negative_int_try_get(&bootstrap_key())
             .none_if_missing()

@@ -21,7 +21,7 @@ namespace hogd {
 class NativeSyscallContext;
 
 // Stage an unchecked native-token debit of `from` and credit of `to`: no
-// balance check, no Transfer event, so callers on the public ERC20 surface
+// balance check, no Transfer event, so callers on the public Token surface
 // must run the strict checks first. `amount` must be nonnegative; both writes
 // are charged to `ctx`.
 [[nodiscard]] InvokeStatus<void>
@@ -33,9 +33,9 @@ std::unique_ptr<NativeContract> make_native_token_contract();
 
 // Event-signature topics (topic 0) for the native token's standard asset
 // events. These reproduce the SDK's event-signature scheme,
-// sha256("<major>::<crate>::<EventName>"), for the `thruput-erc20-if` crate
+// sha256("<major>::<crate>::<EventName>"), for the `thruput-token-if` crate
 // (currently version 0.1.x, so the prefix is "0.1"), so that the native token
-// emits events byte-identical to the canonical RV32 `itc_erc20` contract.
+// emits events byte-identical to the canonical RV32 `itc_token` contract.
 Topic const &native_token_transfer_event_signature();
 Topic const &native_token_allowance_change_event_signature();
 Topic const &native_token_mint_event_signature();

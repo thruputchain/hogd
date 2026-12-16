@@ -42,7 +42,7 @@ version = "0.1.0"
 edition = "2024"
 [dependencies]
 thruput-sdk = {{ workspace = true }}
-thruput-erc20-if = {{ workspace = true }}
+thruput-token-if = {{ workspace = true }}
 [lib]
 crate-type = ["cdylib", "rlib"]
 [features]

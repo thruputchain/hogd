@@ -26,7 +26,7 @@
 #include "auth_claim.hh"
 #include "built_contracts/default_wallet.h"
 #include "built_contracts/default_wallet.hh"
-#include "built_contracts/itc_erc20.h"
+#include "built_contracts/itc_token.h"
 #include "exec_result.hh"
 #include "hogd/auth_claim/signature_preimage.h"
 #include "hogd/base/base58.h"
@@ -230,7 +230,7 @@ make_transfer(const std::vector<Account> &accounts, size_t nonce,
               const NetworkHash &network)
 {
   using wallet = ContractTraitMeta<default_wallet::DefaultWallet>;
-  using token = ContractTraitMeta<itc_erc20::ERC20>;
+  using token = ContractTraitMeta<itc_token::ThruputToken>;
   const auto &sender = accounts[nonce % accounts.size()];
   const auto &recipient = accounts[(nonce + 1) % accounts.size()];
   x23::Vec<default_wallet::WalletCall, UINT32_MAX> calls{

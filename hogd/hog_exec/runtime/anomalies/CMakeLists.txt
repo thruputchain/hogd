@@ -21,7 +21,7 @@ target_include_directories(
 )
 
 # try_invoke_admission_trusted_test.cc includes the generated
-# built_contracts/itc_erc20.h, so the wasm headers must be generated first.
+# built_contracts/itc_token.h, so the wasm headers must be generated first.
 add_dependencies(
   anomalies_test_objects
   all_contract_headers

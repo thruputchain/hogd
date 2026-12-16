@@ -1,4 +1,4 @@
-#include "hogd/loadgen/erc20_basic_auth_experiment.h"
+#include "hogd/loadgen/token_basic_auth_experiment.h"
 
 #include <algorithm>
 #include <cassert>
@@ -11,7 +11,7 @@
 #include <vector>
 
 #include "auth_claim.hh"
-#include "built_contracts/itc_erc20.h"
+#include "built_contracts/itc_token.h"
 #include "built_contracts/simple_wallet_authclaim.h"
 #include "hogd/auth_claim/signature_preimage.h"
 #include "hogd/base/types.h"
@@ -67,7 +67,7 @@ make_wallet_keypair(SHA256Hash const &wallet_contract_hash, size_t wallet_index)
 } // namespace
 
 void
-ERC20BasicAuthExperimentState::initialize_wallets(
+TokenBasicAuthExperimentState::initialize_wallets(
     SHA256Hash const &wallet_contract_hash)
 {
   wallets_.reserve(config_.num_addresses + 1);
@@ -84,7 +84,7 @@ ERC20BasicAuthExperimentState::initialize_wallets(
 }
 
 void
-ERC20BasicAuthExperimentState::add_signature(SignedTransaction &tx,
+TokenBasicAuthExperimentState::add_signature(SignedTransaction &tx,
                                              size_t wallet_index) const
 {
   assert(wallet_index < wallets_.size());
@@ -103,9 +103,9 @@ ERC20BasicAuthExperimentState::add_signature(SignedTransaction &tx,
 }
 
 LoadgenStatus<LoadgenSuccessResult>
-ERC20BasicAuthExperimentState::generate_experiment()
+TokenBasicAuthExperimentState::generate_experiment()
 {
-  using erc20_meta = ContractTraitMeta<itc_erc20::ERC20>;
+  using token_meta = ContractTraitMeta<itc_token::ThruputToken>;
   using wallet_meta =
       ContractTraitMeta<simple_wallet_authclaim::SimpleWalletAuthClaim>;
 
@@ -116,9 +116,9 @@ ERC20BasicAuthExperimentState::generate_experiment()
     return claim;
   }();
 
-  auto erc20_contract = erc20_meta::load_rv32();
+  auto token_contract = token_meta::load_rv32();
   auto wallet_contract = wallet_meta::load_rv32();
-  assert(erc20_contract);
+  assert(token_contract);
   assert(wallet_contract);
 
   initialize_wallets(sha256(*wallet_contract));
@@ -137,11 +137,13 @@ ERC20BasicAuthExperimentState::generate_experiment()
       kWalletInitialNativeTokensEpsilon;
   GenesisConfigurationBuilder builder;
   builder.add_distribution(
-      erc20_contract, make_nonce(0), erc20_meta::entrypoint<u8"initialize">(),
-      erc20_meta::make_calldata<u8"initialize">(owner_address),
+      token_contract, make_nonce(0),
+      ContractTraitMeta<itc_token::FixtureInit>::entrypoint<u8"initialize">(),
+      ContractTraitMeta<itc_token::FixtureInit>::make_calldata<u8"initialize">(
+          owner_address),
       // The number of native tokens each wallet starts with.
       wallet_initial_native_tokens);
-  erc20_address_ = calculate_genesis_deployment_address(sha256(*erc20_contract),
+  token_address_ = calculate_genesis_deployment_address(sha256(*token_contract),
                                                         make_nonce(0));
 
   // initialize wallets
@@ -163,12 +165,12 @@ ERC20BasicAuthExperimentState::generate_experiment()
   for (size_t i = 1; i <= config_.num_addresses; ++i) {
 
     // has to match the deserialized objects in simple_wallet::do_action
-    Calldata internal_calldata =
-        x23::serialize(erc20_address_, erc20_meta::entrypoint<u8"mint">(),
-                       GasAmount{1'000'000},
-                       erc20_meta::make_calldata<u8"mint">(
-                           wallets_[i].address,
-                           make_amount(int128_t{1'000'000'000})));
+    Calldata internal_calldata = x23::serialize(
+        token_address_,
+        ContractTraitMeta<itc_token::ThruputTokenMint>::entrypoint<u8"mint">(),
+        GasAmount{1'000'000},
+        ContractTraitMeta<itc_token::ThruputTokenMint>::make_calldata<u8"mint">(
+            wallets_[i].address, make_amount(int128_t{1'000'000'000})));
 
     auto calldata =
         wallet_meta::make_calldata<u8"do_action">(internal_calldata);
@@ -216,7 +218,7 @@ ERC20BasicAuthExperimentState::generate_experiment()
 }
 
 x23::Async<LoadgenStatus<LoadgenExtension>>
-ERC20BasicAuthExperimentState::extend_experiment(
+TokenBasicAuthExperimentState::extend_experiment(
     uint64_t num_txs, BlockHeight expiry_height) const
 {
   const static AuthClaim self_auth_claim = [] {
@@ -268,7 +270,7 @@ ERC20BasicAuthExperimentState::extend_experiment(
             return std::make_pair(sender, receiver);
           };
 
-          using erc20_meta = ContractTraitMeta<itc_erc20::ERC20>;
+          using token_meta = ContractTraitMeta<itc_token::ThruputToken>;
           using wallet_meta =
               ContractTraitMeta<simple_wallet_authclaim::SimpleWalletAuthClaim>;
 
@@ -278,11 +280,11 @@ ERC20BasicAuthExperimentState::extend_experiment(
 
             // has to match the deserialized objects in simple_wallet::do_action
             static auto entrypoint_transfer =
-                erc20_meta::entrypoint<u8"transfer">();
+                token_meta::entrypoint<u8"transfer">();
             Calldata internal_calldata =
-                x23::serialize(erc20_address_, entrypoint_transfer,
+                x23::serialize(token_address_, entrypoint_transfer,
                                GasAmount{1'000'000},
-                               erc20_meta::make_calldata<u8"transfer">(
+                               token_meta::make_calldata<u8"transfer">(
                                    wallets_[receiver].address,
                                    make_amount(amount)));
 

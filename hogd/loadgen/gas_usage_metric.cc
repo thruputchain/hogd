@@ -14,7 +14,7 @@
 #include "hogd/hog_exec/runtime/runtime.h"
 #include "hogd/hog_exec/shared.h"
 #include "hogd/init.h"
-#include "hogd/loadgen/erc20_experiment.h"
+#include "hogd/loadgen/token_experiment.h"
 #include "loadgen.hh"
 #include "rpc_types.hh"
 #include "transaction.hh"
@@ -30,8 +30,8 @@ run_gas_usage_metric(uint32_t num_accounts)
   NativeContractTestFramework framework(
       /*log=*/false, BlockExecutionMode::kBlockExecutionModeProposal, false);
 
-  // Create ERC20 experiment
-  auto exp = ERC20ExperimentState(ERC20PaymentsConfig{
+  // Create Token experiment
+  auto exp = TokenExperimentState(ERC20PaymentsConfig{
       .num_addresses = num_accounts,
   });
 
@@ -40,7 +40,7 @@ run_gas_usage_metric(uint32_t num_accounts)
   // Generate experiment (creates genesis configuration and init txs)
   auto init_result = exp.generate_experiment();
   if (!init_result.has_value()) {
-    throw std::runtime_error("Failed to generate ERC20 experiment");
+    throw std::runtime_error("Failed to generate Token experiment");
   }
 
   // Run genesis configuration initialization
@@ -75,7 +75,7 @@ run_gas_usage_metric(uint32_t num_accounts)
   const BlockHeight expiry_height = 1'000'000;
   auto extend_result = exp.extend_experiment(1, expiry_height)();
   if (!extend_result.has_value()) {
-    throw std::runtime_error("Failed to extend ERC20 experiment");
+    throw std::runtime_error("Failed to extend Token experiment");
   }
 
   SignedTransactionBatch work_txs;
@@ -104,7 +104,7 @@ run_gas_usage_metric(uint32_t num_accounts)
   }
 
   // Print gas consumption
-  std::println("ERC20 Payment Experiment: Gas consumed: {}",
+  std::println("Token Payment Experiment: Gas consumed: {}",
                invoke_result.gas_consumed_);
 }
 

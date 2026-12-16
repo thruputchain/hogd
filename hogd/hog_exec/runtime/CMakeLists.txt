@@ -105,9 +105,9 @@ add_library(runtime_test_objects OBJECT
   default_wallet_parity_test.cc
   deserialize_test.cc
   empty_test.cc
-  erc20_parity_test.cc
-  erc165_probe_test.cc
-  erc20_permit_parity_test.cc
+  token_parity_test.cc
+  interface_discovery_probe_test.cc
+  token_permit_parity_test.cc
   event_test.cc
   faucet_scenario_test.cc
   fibonacci_test.cc
@@ -392,8 +392,8 @@ hogd_discover_tests(rv32_pair_histogram_test TEST_PREFIX rv32.pairhist.)
 
 add_dependencies(
   rv32_pair_histogram_test
-  all_riscvs_built # for fibonacci.rv32a and itc_erc20.rv32a
-  all_contract_headers # for built_contracts/fibonacci.h and itc_erc20.h
+  all_riscvs_built # for fibonacci.rv32a and itc_token.rv32a
+  all_contract_headers # for built_contracts/fibonacci.h and itc_token.h
 )
 
 add_dependencies(

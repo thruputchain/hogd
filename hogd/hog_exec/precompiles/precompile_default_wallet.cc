@@ -12,7 +12,7 @@
 
 #include "built_contracts/default_wallet.h"
 #include "built_contracts/default_wallet.hh"
-#include "built_contracts/itc_erc20.h"
+#include "built_contracts/itc_token.h"
 #include "contract.hh"
 #include "ffi_enums.hh"
 #include "hogd/base/log.h"
@@ -436,7 +436,7 @@ make_native_default_wallet_contract()
           // Invoke the ordinary token contract to preserve validation, caller
           // identity and events. Both effects remain inside the wallet root
           // frame.
-          ContractTraitClient<itc_erc20::ERC20> token(
+          ContractTraitClient<itc_token::ThruputToken> token(
               kNativeTokenContractAddress);
           auto transfer =
               co_await token.invoke_opt<u8"transfer">(ctx, target, amount);

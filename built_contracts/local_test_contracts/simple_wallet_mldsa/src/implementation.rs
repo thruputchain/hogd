@@ -1,7 +1,7 @@
 //! `simple_wallet` with an ML-DSA-65 owner key: one owner key, whose
 //! signature over an encoded invocation authorizes the wallet to perform that
 //! call. The signature is checked in the contract, as `simple_wallet` checks
-//! its Ed25519 one, so the ERC20 load generator can drive either wallet with
+//! its Ed25519 one, so the Token load generator can drive either wallet with
 //! the same `do_action(signature, invocation_bytes)` shape.
 
 extern crate alloc;

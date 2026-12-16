@@ -60,12 +60,12 @@ directories.
   concurrent same-window claims compose and only aggregate overdraws are
   rejected (at block packing). Driven by
   `hogd/hog_exec/runtime/faucet_scenario_test.cc`.
-- `erc165_probe` — an ERC165 caller: `supports` runs
-  `ERC165Client::supports` against a target for ERC20, ERC20Permit, ERC165
+- `interface_discovery_probe` — an InterfaceDiscovery caller: `supports` runs
+  `InterfaceDiscoveryClient::supports` against a target for Token, TokenPermit, InterfaceDiscovery
   and its own interface, and `probe_interface` makes one read-only
   `supports_interface` call, returning `None` when the call itself fails.
-  Checks the native token's ERC165 from a real contract-side caller. Driven
-  by `hogd/hog_exec/runtime/erc165_probe_test.cc`.
+  Checks the native token's InterfaceDiscovery from a real contract-side caller. Driven
+  by `hogd/hog_exec/runtime/interface_discovery_probe_test.cc`.
 - `faucet_caller` — a contract-shaped faucet user for the bootstrap-loop
   scenario: deployed through the default wallet by an airdrop-funded pubkey
   account, then claims from the faucet for itself. Driven by
@@ -79,15 +79,15 @@ directories.
 - `storage_reads` — a transaction whose cost is HogDb round trips, not
   compute: `read_keys(seed, count)` reads `count` seed-derived keys one after
   another. Driven by `hogd/hog_exec/bench/makespan_runner.cc`.
-- `itc_erc20_permit`: `itc_erc20` with the `ERC20Permit` interface
-  (`thruput-erc20-permit-if`) implemented on top: the same storage keys,
+- `itc_token_permit`: `itc_token` with the `TokenPermit` interface
+  (`thruput-token-permit-if`) implemented on top: the same storage keys,
   strict updates and events, so it is the RV32 reference the native token's
   `permit` and `transfer_from_signed` are held byte-identical to. It also
-  invokes `impl_erc165!()` (`thruput-erc165-if`), so it is the reference for
+  invokes `impl_interface_discovery!()` (`thruput-interface-discovery-if`), so it is the reference for
   the native token's `supports_interface` / `supports_interfaces` answers.
-  Driven by `hogd/hog_exec/runtime/erc20_permit_parity_test.cc`.
+  Driven by `hogd/hog_exec/runtime/token_permit_parity_test.cc`.
 - `simple_wallet_mldsa` — `simple_wallet` (in `integration_test_contracts/`)
   with an ML-DSA-65 owner key: `do_action(signature, invocation_bytes)`
   checks the signature in the contract through VerifySignature, then makes
-  the call. The ERC20 load generator drives it when asked for ML-DSA-65
-  signatures (`hogd/loadgen/erc20_experiment.h`).
+  the call. The Token load generator drives it when asked for ML-DSA-65
+  signatures (`hogd/loadgen/token_experiment.h`).

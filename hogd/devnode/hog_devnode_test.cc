@@ -49,7 +49,7 @@
 #include "built_contracts/contract_loader.h"
 #include "built_contracts/default_wallet.h"
 #include "built_contracts/default_wallet.hh"
-#include "built_contracts/itc_erc20.h"
+#include "built_contracts/itc_token.h"
 #include "consensus.hh"
 #include "contract.hh"
 #include "db_gateway.hh"
@@ -162,7 +162,7 @@ page_or_empty(TransactionRefPageResult result)
 }
 
 std::tuple<int64_t, uint64_t>
-make_erc20_amount(int128_t amount)
+make_token_amount(int128_t amount)
 {
   return std::make_tuple(amount >> 64, amount & 0xffffffffffffffffULL);
 }
@@ -2645,7 +2645,7 @@ TEST(HogDevnode, CommittedTransactionsPopulateIndexerEndpoint)
                 .gas_limit = GasAmount{10'000'000},
                 .calldata = wallet_meta::make_calldata<u8"deploy">(
                     make_nonce(11), sha256(*fibonacci_contract),
-                    make_erc20_amount(100'000'000),
+                    make_token_amount(100'000'000),
                     x23::Ptr<default_wallet::WalletInitCall>{}),
             },
         .uniquifier = Uniquifier{.block_expiry_height =
@@ -2779,7 +2779,7 @@ TEST(HogDevnode, MultiHeightIndexerGapReplaysThroughPull)
                 .gas_limit = GasAmount{10'000'000},
                 .calldata = wallet_meta::make_calldata<u8"deploy">(
                     make_nonce(17), sha256(*fibonacci_contract),
-                    make_erc20_amount(100'000'000),
+                    make_token_amount(100'000'000),
                     x23::Ptr<default_wallet::WalletInitCall>{}),
             },
         .uniquifier = Uniquifier{.block_expiry_height =
@@ -3825,7 +3825,7 @@ TEST(HogDevnode, BootstrapAccountCanDeployCliShapedTransactionAtStockCodeLimit)
                 .entrypoint = wallet_meta::entrypoint<u8"deploy">(),
                 .gas_limit = GasAmount{10'000'000},
                 .calldata = wallet_meta::make_calldata<u8"deploy">(
-                    deploy_nonce, contract_hash, make_erc20_amount(100'000'000),
+                    deploy_nonce, contract_hash, make_token_amount(100'000'000),
                     x23::Ptr<default_wallet::WalletInitCall>{}),
             },
         .uniquifier = Uniquifier{.block_expiry_height =
@@ -3931,17 +3931,17 @@ TEST(HogDevnode, MlDsa65PubkeyAccountTransactionIsCommittedAndIndexed)
           .accounts[1]
           .address;
   using wallet_meta = ContractTraitMeta<default_wallet::DefaultWallet>;
-  using erc20_meta = ContractTraitMeta<itc_erc20::ERC20>;
+  using token_meta = ContractTraitMeta<itc_token::ThruputToken>;
   auto native_transfer = [](ContractAddress const &to, int128_t amount) {
     return wallet_meta::make_calldata<u8"execute">(
         x23::Vec<x23::Vec<uint8_t, 4294967295>, 16>{},
         x23::Vec<default_wallet::WalletCall, UINT32_MAX>{
             default_wallet::WalletCall{
                 .target = kNativeTokenContractAddress,
-                .entrypoint = erc20_meta::entrypoint<u8"transfer">(),
+                .entrypoint = token_meta::entrypoint<u8"transfer">(),
                 .gas_limit = 10'000'000,
-                .calldata = erc20_meta::make_calldata<u8"transfer">(
-                    to, make_erc20_amount(amount)),
+                .calldata = token_meta::make_calldata<u8"transfer">(
+                    to, make_token_amount(amount)),
             }});
   };
   auto pq_transfer_tx = [&](std::uint64_t nonce) {
@@ -4167,7 +4167,7 @@ TEST(HogDevnode, RegisteredMlDsa65KeyAuthorizesSourceAddressClaim)
           .accounts[1]
           .address;
   using wallet_meta = ContractTraitMeta<default_wallet::DefaultWallet>;
-  using erc20_meta = ContractTraitMeta<itc_erc20::ERC20>;
+  using token_meta = ContractTraitMeta<itc_token::ThruputToken>;
   using account_meta = ContractTraitMeta<auth_weight_test::AuthWeightTest>;
 
   std::shared_ptr<Contract> account_contract =
@@ -4195,11 +4195,11 @@ TEST(HogDevnode, RegisteredMlDsa65KeyAuthorizesSourceAddressClaim)
                       x23::Vec<default_wallet::WalletCall,
                                UINT32_MAX>{default_wallet::WalletCall{
                           .target = kNativeTokenContractAddress,
-                          .entrypoint = erc20_meta::entrypoint<u8"transfer">(),
+                          .entrypoint = token_meta::entrypoint<u8"transfer">(),
                           .gas_limit = 10'000'000,
-                          .calldata = erc20_meta::make_calldata<u8"transfer">(
+                          .calldata = token_meta::make_calldata<u8"transfer">(
                               account_address,
-                              make_erc20_amount(int128_t{200'000'000})),
+                              make_token_amount(int128_t{200'000'000})),
                       }})},
           .uniquifier = Uniquifier{.block_expiry_height =
                                        std::numeric_limits<BlockHeight>::max(),
@@ -4221,7 +4221,7 @@ TEST(HogDevnode, RegisteredMlDsa65KeyAuthorizesSourceAddressClaim)
                          .gas_limit = GasAmount{10'000'000},
                          .calldata = wallet_meta::make_calldata<u8"deploy">(
                              deploy_nonce, account_hash,
-                             make_erc20_amount(100'000'000),
+                             make_token_amount(100'000'000),
                              x23::Ptr<default_wallet::WalletInitCall>(
                                  default_wallet::WalletInitCall{
                                      .entrypoint = account_meta::entrypoint<
@@ -4391,7 +4391,7 @@ make_wallet_deploy_tx(Readiness const &readiness, std::uint64_t nonce)
               .gas_limit = GasAmount{10'000'000},
               .calldata = wallet_meta::make_calldata<u8"deploy">(
                   make_nonce(nonce), sha256(*fibonacci_contract),
-                  make_erc20_amount(100'000'000),
+                  make_token_amount(100'000'000),
                   x23::Ptr<default_wallet::WalletInitCall>{}),
           },
       .uniquifier = Uniquifier{.block_expiry_height =
