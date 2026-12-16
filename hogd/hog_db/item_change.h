@@ -651,7 +651,6 @@ public:
   bool is_permanent_exclusive() const { return permanent_exclusive_; }
   void set_permanent_exclusive()
   {
-    CHECK(!is_outbox());
     permanent_exclusive_ = true;
     exclusive_ = true;
   }

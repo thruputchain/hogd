@@ -363,10 +363,10 @@ TEST_F(OutboxBlockTest, BlockWritesNothingAndChargesNothing)
   auto tx1 = open_tx(*block);
   auto tx2 = open_tx(*block);
 
-  ASSERT_TRUE(tx1->request_outbox(owner(), 1, kNoFlags).has_value());
+  ASSERT_TRUE(tx1->request_outbox(outbox_key(), 1, kNoFlags).has_value());
   // A later request carries every insert the transaction has made.
-  ASSERT_TRUE(tx1->request_outbox(owner(), 2, kNoFlags).has_value());
-  ASSERT_TRUE(tx2->request_outbox(owner(), 1, kNoFlags).has_value());
+  ASSERT_TRUE(tx1->request_outbox(outbox_key(), 2, kNoFlags).has_value());
+  ASSERT_TRUE(tx2->request_outbox(outbox_key(), 1, kNoFlags).has_value());
   ASSERT_TRUE(tx1->sync_balance_locks().has_value());
   ASSERT_TRUE(tx2->sync_balance_locks().has_value());
   ASSERT_TRUE(tx2->commit().has_value());
@@ -390,8 +390,8 @@ TEST_F(OutboxBlockTest, ProposerLeavesOutTransactionOverTheLimit)
   auto tx1 = open_tx(*block);
   auto tx2 = open_tx(*block);
 
-  ASSERT_TRUE(tx1->request_outbox(owner(), 2, kNoFlags).has_value());
-  auto refused = tx2->request_outbox(owner(), 1, kNoFlags);
+  ASSERT_TRUE(tx1->request_outbox(outbox_key(), 2, kNoFlags).has_value());
+  auto refused = tx2->request_outbox(outbox_key(), 1, kNoFlags);
   ASSERT_FALSE(refused.has_value());
   EXPECT_EQ(tx2->conflict_reason_for(refused.error().code()),
             DbConflictCode::CapacityExceeded);
@@ -405,8 +405,8 @@ TEST_F(OutboxBlockTest, ValidatorRefusesTransactionOverTheLimit)
   auto tx1 = open_tx(*block);
   auto tx2 = open_tx(*block);
 
-  ASSERT_TRUE(tx1->request_outbox(owner(), 2, kNoFlags).has_value());
-  auto refused = tx2->request_outbox(owner(), 1, kNoFlags);
+  ASSERT_TRUE(tx1->request_outbox(outbox_key(), 2, kNoFlags).has_value());
+  auto refused = tx2->request_outbox(outbox_key(), 1, kNoFlags);
   ASSERT_FALSE(refused.has_value());
   EXPECT_EQ(tx2->conflict_reason_for(refused.error().code()),
             DbConflictCode::CapacityExceeded);
@@ -419,8 +419,8 @@ TEST_F(OutboxBlockTest, ValidatorAcceptsBlockAtTheLimit)
   auto tx1 = open_tx(*block);
   auto tx2 = open_tx(*block);
 
-  ASSERT_TRUE(tx1->request_outbox(owner(), 2, kNoFlags).has_value());
-  ASSERT_TRUE(tx2->request_outbox(owner(), 1, kNoFlags).has_value());
+  ASSERT_TRUE(tx1->request_outbox(outbox_key(), 2, kNoFlags).has_value());
+  ASSERT_TRUE(tx2->request_outbox(outbox_key(), 1, kNoFlags).has_value());
   ASSERT_TRUE(tx1->sync_balance_locks().has_value());
   ASSERT_TRUE(tx2->sync_balance_locks().has_value());
   ASSERT_TRUE(tx2->commit().has_value());
@@ -437,24 +437,24 @@ TEST_F(OutboxBlockTest, PeakIsHeldUntilCommit)
   auto tx1 = open_tx(*block);
   auto tx2 = open_tx(*block);
 
-  ASSERT_TRUE(tx1->request_outbox(owner(), 4, kNoFlags).has_value());
-  ASSERT_TRUE(tx1->request_outbox(owner(), 2, kNoFlags).has_value());
+  ASSERT_TRUE(tx1->request_outbox(outbox_key(), 4, kNoFlags).has_value());
+  ASSERT_TRUE(tx1->request_outbox(outbox_key(), 2, kNoFlags).has_value());
 
-  auto refused = tx2->request_outbox(owner(), 2, kNoFlags);
+  auto refused = tx2->request_outbox(outbox_key(), 2, kNoFlags);
   ASSERT_FALSE(refused.has_value());
   EXPECT_EQ(tx2->conflict_reason_for(refused.error().code()),
             DbConflictCode::CapacityExceeded);
 
   ASSERT_TRUE(tx1->sync_balance_locks().has_value());
   ASSERT_TRUE(tx1->commit().has_value());
-  EXPECT_TRUE(tx2->request_outbox(owner(), 2, kNoFlags).has_value());
+  EXPECT_TRUE(tx2->request_outbox(outbox_key(), 2, kNoFlags).has_value());
 }
 
 TEST_F(OutboxBlockTest, ZeroCountIsInvalid)
 {
   auto block = open_block(kValidation);
   auto tx = open_tx(*block);
-  auto refused = tx->request_outbox(owner(), 0, kNoFlags);
+  auto refused = tx->request_outbox(outbox_key(), 0, kNoFlags);
   ASSERT_FALSE(refused.has_value());
   EXPECT_EQ(refused.error().code(), HogDbCode::kInvalidExecutorBehavior);
 }
@@ -464,7 +464,7 @@ TEST_F(OutboxBlockTest, ExclusiveLockFlagIsDenied)
   auto block = open_block(kProposal);
   auto tx = open_tx(*block);
   auto refused =
-      tx->request_outbox(owner(), 1,
+      tx->request_outbox(outbox_key(), 1,
                          std::to_underlying(StorageDeltaFlags::ExclusiveLock));
   ASSERT_FALSE(refused.has_value());
   EXPECT_EQ(refused.error().code(), HogDbCode::kConflict);
@@ -488,13 +488,14 @@ TEST_F(OutboxBlockTest, RollbackReturnsCapacity)
   auto tx2 = open_tx(*block);
 
   ASSERT_TRUE(
-      tx1->request_outbox(owner(), kBlockLimit / 2, kNoFlags).has_value());
+      tx1->request_outbox(outbox_key(), kBlockLimit / 2, kNoFlags).has_value());
 
   int depth = tx1->create_savepoint();
-  ASSERT_TRUE(tx1->request_outbox(owner(), kBlockLimit, kNoFlags).has_value());
+  ASSERT_TRUE(
+      tx1->request_outbox(outbox_key(), kBlockLimit, kNoFlags).has_value());
 
   // tx1 now holds the whole outbox.
-  auto refused = tx2->request_outbox(owner(), 1, kNoFlags);
+  auto refused = tx2->request_outbox(outbox_key(), 1, kNoFlags);
   ASSERT_FALSE(refused.has_value());
   EXPECT_EQ(refused.error().code(), HogDbCode::kConflict);
   EXPECT_EQ(tx2->conflict_reason_for(HogDbCode::kConflict),
@@ -502,25 +503,21 @@ TEST_F(OutboxBlockTest, RollbackReturnsCapacity)
 
   // Discard what tx1 did since the savepoint.
   tx1->rollback_to_savepoint(depth - 1);
-  EXPECT_TRUE(tx2->request_outbox(owner(), 1, kNoFlags).has_value());
+  EXPECT_TRUE(tx2->request_outbox(outbox_key(), 1, kNoFlags).has_value());
 }
 
-TEST(OutboxItTest, OutboxChangeIsNeverExclusive)
+// An outbox key only ever holds outbox changes, and an outbox change only ever
+// goes to one. Only a buggy executor sends anything else.
+TEST_F(OutboxBlockTest, OutboxKeysAndChangesMustMatch)
 {
   GTEST_FLAG_SET(death_test_style, "threadsafe");
-  X23_EXPECT_DEATH(
-      {
-        ItemChange change(inserts(2));
-        change.set_permanent_exclusive();
-      },
-      "CHECK");
-  // Narrowing against another change type would make it exclusive.
-  X23_EXPECT_DEATH(
-      {
-        ItemChange change(inserts(2));
-        std::ignore = change.narrow(ItemChange(Deletion{}));
-      },
-      "CHECK");
+  auto block = open_block(kProposal);
+  auto tx = open_tx(*block);
+  X23_EXPECT_DEATH(std::ignore = tx->request_outbox(make_item_key(owner(), 0),
+                                                    1, kNoFlags),
+                   "CHECK");
+  X23_EXPECT_DEATH(std::ignore = tx->request_deletion(outbox_key(), kNoFlags),
+                   "CHECK");
 }
 
 } // namespace hogd

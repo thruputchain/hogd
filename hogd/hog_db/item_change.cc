@@ -216,8 +216,6 @@ HogDbStatus<void>
 ItemChange::narrow(const ItemChange &change)
 {
   if (type_.index() != change.type_.index() || change.exclusive_) {
-    // Outbox changes commute, so they are never exclusive.
-    CHECK(!is_outbox() && !change.is_outbox());
     exclusive_ = true;
     return {};
   }

@@ -388,6 +388,9 @@ InvokeTX::request_change(const ItemKey &key, ItemChange &&change)
   last_conflict_reason_.reset();
 
   assert(!key.is_address_balance());
+  // An outbox key only ever holds outbox changes, and an outbox change only
+  // ever goes to one: anything else would be staged at the wrong key.
+  CHECK_EQ(key.is_outbox(), change.is_outbox());
   auto it = changes_.try_emplace(key).first;
   std::vector<ItemVersion> &v = it->second;
 
@@ -577,7 +580,7 @@ InvokeTX::request_retrocausal_queue(const ItemKey &key,
 }
 
 HogDbStatus<void>
-InvokeTX::request_outbox(Address const &addr, uint32_t message_count,
+InvokeTX::request_outbox(const ItemKey &key, uint32_t message_count,
                          StorageDeltaFlagSet flags)
 {
   if (message_count == 0) {
@@ -588,8 +591,7 @@ InvokeTX::request_outbox(Address const &addr, uint32_t message_count,
     last_conflict_reason_ = DbConflictCode::ExclusiveLockDenied;
     return HogDbError(HogDbCode::kConflict);
   }
-  return request_change(make_outbox_item_key(addr),
-                        ItemChange(OutboxIt(message_count)));
+  return request_change(key, ItemChange(OutboxIt(message_count)));
 }
 
 DbConflictCode

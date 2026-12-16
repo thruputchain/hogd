@@ -173,12 +173,12 @@ public:
                                               StorageDeltaFlagSet flags);
 
   // Holds [message_count], how many times this transaction has inserted
-  // into the outbound queue of the contract at [addr] and not discarded. Fails
+  // into the outbound queue at [key] (an outbox key) and not discarded. Fails
   // with kInvalidExecutorBehavior for a count of 0, and with kConflict
   // (ExclusiveLockDenied) for the ExclusiveLock flag, which outboxes do not
   // support, and with kConflict (CapacityExceeded) past the block's
   // per-sender limit.
-  HogDbStatus<void> request_outbox(Address const &addr, uint32_t message_count,
+  HogDbStatus<void> request_outbox(const ItemKey &key, uint32_t message_count,
                                    StorageDeltaFlagSet flags);
 
   void assert_is_valid() const noexcept;
