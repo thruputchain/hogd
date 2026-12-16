@@ -38,3 +38,7 @@ scp/
 
 # Local CI temp scripts
 docker/.ci-*.sh
+
+# Haskell build output (hogdb-hs)
+dist-newstyle/
+/hogdb-hs/dist-*/
