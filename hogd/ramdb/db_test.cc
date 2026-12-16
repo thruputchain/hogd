@@ -1751,6 +1751,59 @@ TEST_P(CompactionReserveTest, PassFitsInReservedLoglets)
 INSTANTIATE_TEST_SUITE_P(Threads, CompactionReserveTest,
                          testing::Values(1, 2, 3));
 
+// A remove can run while the compactor frees the loglet that holds the removed
+// item; it must leave nothing behind in the freed loglet (#4891).
+TEST(Compaction, RemovesDuringPassLeaveFreedLogletsEmpty)
+{
+  using enum ItemStorage;
+  ErrnoStatus<Directory> dir = Directory::open_temporary();
+  ASSERT_TRUE(static_cast<bool>(dir));
+  MapStack s(*dir, 24 * kLogletRegionSize, /*mutex_order=*/12,
+             /*bucket_order=*/12, /*compaction_threads=*/1);
+  auto apply = [&s](ItemStorage storage, const std::string &key,
+                    const std::string &val, uint64_t lsn) {
+    alignas(ItemHeader) std::array<std::byte, 2048> buf;
+    auto *rec = new (buf.data())
+        ItemHeader(storage, /*type=*/0, static_cast<uint16_t>(key.size()),
+                   static_cast<uint32_t>(val.size()));
+    std::ranges::copy(std::as_bytes(std::span(key)), rec->get_key().begin());
+    std::ranges::copy(std::as_bytes(std::span(val)), rec->get_value().begin());
+    rec->lsn = lsn;
+    ASSERT_TRUE(static_cast<bool>(s.map.apply_change(rec)));
+  };
+
+  // Fill four loglets. An item is 1440 bytes, a multiple of the alignment.
+  const size_t before = s.la->usage_stats().free;
+  std::vector<std::string> keys;
+  uint64_t lsn = 0;
+  for (uint64_t i = 0; before - s.la->usage_stats().free < 5; ++i) {
+    keys.push_back(std::format("key-{:08}", i));
+    ASSERT_NO_FATAL_FAILURE(
+        apply(kNormal, keys.back(), make_value(i, 1404), ++lsn));
+  }
+
+  // Remove everything while the compactor frees the loglets underneath.
+  std::atomic<bool> done{false};
+  std::thread compactor([&] {
+    while (!done.load(std::memory_order_relaxed))
+      s.ia.compact(1.0F);
+    s.ia.compact(1.0F);
+  });
+  for (const std::string &key : keys)
+    ASSERT_NO_FATAL_FAILURE(apply(kTombstone, key, {}, ++lsn));
+  done.store(true, std::memory_order_relaxed);
+  compactor.join();
+
+  std::vector<UniqueLoglet> free_loglets;
+  while (s.la->usage_stats().free > 0) {
+    free_loglets.emplace_back(
+        make_unique_loglet(*s.la, LogletMode::kMemoryItems, true));
+    ASSERT_TRUE(static_cast<bool>(free_loglets.back()));
+    EXPECT_EQ(free_loglets.back()->size(), 0U);
+    EXPECT_EQ(free_loglets.back()->live_size(), 0U);
+  }
+}
+
 // The reserved path does not wait, so with an empty free list it must stop
 // rather than pop the list, in Release builds too (#4891).
 TEST(LogletDeathTest, ReservedAllocStopsWhenEmpty)

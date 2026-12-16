@@ -203,10 +203,10 @@ ItemAllocator::compact_one(UniqueLoglet &&src)
     stats.items++;
     ItemHeader *src_item = std::addressof(h);
 
-    // loglet compaction is finished if every live item has been moved.
-    if (src->live_size() == bytes_moved)
-      break;
-
+    // Every item must be visited, even once all live bytes have moved: an
+    // item whose remove is still inside Loglet::free() is only known to be
+    // done with the loglet once its tombstone or its bucket lock is seen.
+    //
     // optimization: skip dead items that can be detected without locking. The
     // atomic_ref must not outlive this check — Loglet::clone(src_item) below
     // performs a plain copy of src_item->storage, and [atomics.ref.generic]/3
