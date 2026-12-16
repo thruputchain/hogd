@@ -54,6 +54,10 @@ public:
   BlockExecutionMode mode() const { return mode_; }
   NetworkConfigParams const &params() const { return params_; }
   uint32_t max_savepoint_depth() const { return params_.max_savepoint_depth; }
+  uint32_t max_outbox_block_messages() const
+  {
+    return params_.max_outbound_queue_block_entries;
+  }
 
   void invalidate() { invalidated_.store(true, std::memory_order_release); }
   bool is_invalidated() const
