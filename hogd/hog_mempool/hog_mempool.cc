@@ -55,7 +55,8 @@ mempool_init(size_t num_db_shards, size_t num_exec_shards,
   // instance() is otherwise lazy on the first RPC, which would hide
   // resident_bytes on an idle mempool.
   MempoolMetrics::instance();
-  Health::instance().set_role("scheduler", "committed", network_hash)();
+  Health::instance().set_role(kSchedulerRole, kSchedulerCommittedPosition,
+                              network_hash)();
   HttpServer metrics_server;
   add_health_metrics_routes(metrics_server);
   const uint16_t actual_metrics_port =
@@ -131,8 +132,9 @@ mempool_init(size_t num_db_shards, size_t num_exec_shards,
   MempoolGatewayServer gateway(coord->impl());
   gateway->max_message_size_ = kBulkRpcMaxMessageSize;
   uint16_t actual_gateway_port =
-      gateway.start_serving(make_bind_host_port(bind_ip, gateway_port));
+      gateway.start_server(make_bind_host_port(bind_ip, gateway_port));
   CHECK(actual_gateway_port == gateway_port || gateway_port == 0);
+  Health::instance().set_status(Health::Status::kOk)();
   info("PORT mempool.gateway={}", actual_gateway_port);
 
   // The mempool is initialized. Now block forever.
