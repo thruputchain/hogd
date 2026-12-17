@@ -55,6 +55,8 @@ constexpr uint32_t kInsertThreeTimes = 2;
 constexpr uint32_t kInsertTwiceThenFail = 3;
 // Driver entrypoint: try_invokes kInsertTwiceThenFail, then kInsertTwice.
 constexpr uint32_t kDriveAbortThenInsert = 0;
+// Driver entrypoint: try_invokes kInsertOnce twice.
+constexpr uint32_t kDriveTwoInserts = 1;
 
 NetworkConfig
 config_with_limit(uint32_t limit)
@@ -145,6 +147,20 @@ drive_abort_then_insert(NativeSyscallContext &ctx)
   co_return InvokeStatus<void>{};
 }
 
+// The driver's second entrypoint: two children, each inserting once.
+x23::Async<InvokeStatus<void>>
+drive_two_inserts(NativeSyscallContext &ctx)
+{
+  for (int i = 0; i < 2; ++i) {
+    auto r = co_await try_invoke_sender(ctx, kInsertOnce);
+    if (!r.has_value() ||
+        r.value() != SyscallErrorCode::kSyscallErrorCodeNone) {
+      co_return InvokeError{InvokeErrorCode::Deterministic};
+    }
+  }
+  co_return InvokeStatus<void>{};
+}
+
 } // namespace
 
 // NOLINTNEXTLINE(misc-use-internal-linkage)
@@ -163,6 +179,7 @@ protected:
     sender.emplace(kInsertTwiceThenFail, inserts_then(2, true));
     std::unordered_map<Runtime::MethodID, NativeContract::function_t> driver;
     driver.emplace(kDriveAbortThenInsert, drive_abort_then_insert);
+    driver.emplace(kDriveTwoInserts, drive_two_inserts);
 
     std::unordered_map<int32_t, std::unique_ptr<NativeContract>> contracts;
     contracts.emplace(0, std::make_unique<NativeContract>(std::move(sender)));
@@ -178,19 +195,23 @@ protected:
     }
   }
 
+  Transaction make_tx(ContractAddress const &address, uint32_t entrypoint)
+  {
+    return Transaction{.invocation =
+                           Invocation{.invoked_address = address,
+                                      .entrypoint =
+                                          entrypoint_from_method_id(entrypoint),
+                                      .gas_limit = kDefaultMaxTxGas,
+                                      .calldata = {}},
+                       .uniquifier = make_new_uniquifier()};
+  }
+
   // Runs one transaction that enters [address] at [entrypoint] and returns
   // its result.
   ExecResult run(ContractAddress const &address, uint32_t entrypoint)
   {
-    auto handler = make_new_system_call_handler(
-        Transaction{.invocation =
-                        Invocation{.invoked_address = address,
-                                   .entrypoint =
-                                       entrypoint_from_method_id(entrypoint),
-                                   .gas_limit = kDefaultMaxTxGas,
-                                   .calldata = {}},
-                    .uniquifier = make_new_uniquifier()},
-        *context_);
+    auto handler =
+        make_new_system_call_handler(make_tx(address, entrypoint), *context_);
     if (!handler.root_invoke()().is_root_success()) {
       return ExecResult::ExecResultTxRootFrameReverted;
     }
@@ -231,6 +252,34 @@ TEST_F(OutboundQueueInsertTest, AbortedFrameDiscardsItsInserts)
   // The block holds the second child's two inserts, which is the limit.
   EXPECT_EQ(run(kSender, kInsertOnce),
             ExecResult::ExecResultTxNonDeterministicError);
+}
+
+// Two successful children insert once each. The second inherits the first's
+// count and pushes a running total of 2, which replaces the first push's 1: the
+// block then holds the limit. Had a child reset the count, the block would hold
+// 1; had it double-counted, the second insert would have been refused and the
+// block would hold 1 again. A validator, which pushes only the root with the
+// final count, accepts the transaction and reaches the proposer's state.
+TEST_F(OutboundQueueInsertTest, SuccessiveChildrenCarryTheRunningTotal)
+{
+  const Transaction tx = make_tx(kDriver, kDriveTwoInserts);
+  NondeterministicProposalData proposal_data;
+  {
+    auto handler = make_new_system_call_handler(tx, *context_);
+    ASSERT_TRUE(handler.root_invoke()().is_root_success());
+    proposal_data = handler.extract_proposal_data();
+    ASSERT_EQ(handler.try_commit_transaction()(), ExecResult::ExecResultOK);
+  }
+  EXPECT_EQ(run(kSender, kInsertOnce),
+            ExecResult::ExecResultTxNonDeterministicError);
+  auto proposed =
+      discard_block(BlockExecutionMode::kBlockExecutionModeValidation);
+
+  auto handler =
+      make_new_system_call_handler_validation(tx, *context_, proposal_data);
+  ASSERT_TRUE(handler.root_invoke()().is_root_success());
+  EXPECT_EQ(handler.try_commit_transaction()(), ExecResult::ExecResultOK);
+  EXPECT_EQ(discard_block(), proposed);
 }
 
 // NOLINTEND(bugprone-exception-escape)
