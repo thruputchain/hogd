@@ -24,6 +24,7 @@
 #include "hogd/crypto/crypto.h"
 #include "hogd/hog_event/event_block_context.h"
 #include "hogd/init.h"
+#include "outbound_queue.hh"
 #include "rpc_types.hh"
 #include "transaction.hh"
 #include "types.hh"
@@ -89,6 +90,29 @@ finish_file(EventBlockContext &context)
   context.finish_file(context.get_root_hash())();
 }
 
+// A message whose sender and id are each one byte repeated.
+OutboundMessage
+filled_message(uint8_t sender, uint8_t message_id)
+{
+  OutboundMessage message;
+  message.sender.fill(sender);
+  message.message_id.fill(message_id);
+  return message;
+}
+
+TxEventLog
+event_log_for(std::string_view tx)
+{
+  return TxEventLog{.tx_hash = sha256(std::as_bytes(std::span(tx))),
+                    .events = {}};
+}
+
+std::string
+hex(const OutboundHash &hash)
+{
+  return encode_hex(std::as_bytes(std::span(hash)));
+}
+
 } // namespace
 
 TEST_F(EventBlockContextTest, BasicTest)
@@ -104,7 +128,7 @@ TEST_F(EventBlockContextTest, BasicTest)
                                        .contract_address = {"test_address"},
                                        .serialized_event = {1, 2, 3},
                                    }}},
-                        ProposedTransaction{})());
+                        ProposedTransaction{}, {})());
   context.executor_close_block();
 
   finish_file(context);
@@ -150,6 +174,57 @@ TEST_F(EventBlockContextTest, TestEmptyBlockNoExecutor)
       EventBlockContext::final_events_filename(temp_dir_, hash));
 }
 
+TEST_F(EventBlockContextTest, OutboundHashHoldsEachMessageOfTheBlockOnce)
+{
+  EventBlockContext context(temp_dir_, 1,
+                            EventBlockContext::create_events_file(temp_dir_,
+                                                                  1));
+  context.executor_open_block();
+  // Five messages, out of order, spread over three transactions, two of them
+  // sent again by a later transaction.
+  const std::vector<OutboundMessage> first = {filled_message(0x02, 0xa1),
+                                              filled_message(0x01, 0xa3)};
+  const std::vector<OutboundMessage> second = {filled_message(0x01, 0xa0),
+                                               filled_message(0x02, 0xa1)};
+  const std::vector<OutboundMessage> third = {filled_message(0x03, 0xa0),
+                                              filled_message(0x02, 0xa0),
+                                              filled_message(0x01, 0xa3)};
+  EXPECT_TRUE(
+      context.add_event(event_log_for("a"), ProposedTransaction{}, first)());
+  EXPECT_TRUE(
+      context.add_event(event_log_for("b"), ProposedTransaction{}, second)());
+  EXPECT_TRUE(
+      context.add_event(event_log_for("c"), ProposedTransaction{}, third)());
+  context.executor_close_block();
+  finish_file(context);
+
+  // OutboundTree's FiveMessages root, from a transcription of the protocol's
+  // definition into Python.
+  EXPECT_EQ(hex(context.get_outbound_hash()),
+            "193a63f5825532e17305e3fa4572dda0f3ced9b8ef795ebe54c1017c07ad1d50");
+}
+
+TEST_F(EventBlockContextTest, RecycledContextStartsWithNoOutboundMessages)
+{
+  EventBlockContext first(temp_dir_, 1,
+                          EventBlockContext::create_events_file(temp_dir_, 1));
+  first.executor_open_block();
+  EXPECT_TRUE(first.add_event(event_log_for("a"), ProposedTransaction{},
+                              std::vector{filled_message(0x01, 0xa0)})());
+  first.executor_close_block();
+  finish_file(first);
+
+  EventBlockContext second(temp_dir_, 2, first.extract_data(),
+                           EventBlockContext::create_events_file(temp_dir_, 2));
+  second.executor_open_block();
+  second.executor_close_block();
+  finish_file(second);
+
+  // The root of a tree with no leaves: SHA-256 of the empty string.
+  EXPECT_EQ(hex(second.get_outbound_hash()),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+}
+
 // What happens if there's a conflict on a filename
 TEST_F(EventBlockContextTest, TestDuplicateEventBlocks)
 {
@@ -164,7 +239,7 @@ TEST_F(EventBlockContextTest, TestDuplicateEventBlocks)
                                        .contract_address = {"test_address"},
                                        .serialized_event = {1, 2, 3},
                                    }}},
-                        ProposedTransaction{})());
+                        ProposedTransaction{}, {})());
   context.executor_close_block();
   finish_file(context);
   auto hash = context.get_root_hash();
@@ -186,7 +261,7 @@ TEST_F(EventBlockContextTest, TestDuplicateEventBlocks)
                      .contract_address = {"test_address"},
                      .serialized_event = {1, 2, 3},
                  }}},
-      ProposedTransaction{})());
+      ProposedTransaction{}, {})());
   context2.executor_close_block();
   finish_file(context2);
   auto hash2 = context2.get_root_hash();
@@ -217,7 +292,7 @@ TEST_F(EventBlockContextTest, DifferentBlocksHaveDifferentHashes)
                                        .contract_address = {"test_address"},
                                        .serialized_event = {1, 2, 3},
                                    }}},
-                        ProposedTransaction{})());
+                        ProposedTransaction{}, {})());
   context.executor_close_block();
   finish_file(context);
   auto hash = context.get_root_hash();
@@ -239,7 +314,7 @@ TEST_F(EventBlockContextTest, DifferentBlocksHaveDifferentHashes)
                      .contract_address = {"address_test"},
                      .serialized_event = {1, 2, 3},
                  }}},
-      ProposedTransaction{})());
+      ProposedTransaction{}, {})());
   context2.executor_close_block();
   finish_file(context2);
   auto hash2 = context2.get_root_hash();
@@ -272,7 +347,7 @@ TEST_F(EventBlockContextTest, AbandonThenAddEvent)
                      .contract_address = {"test_address"},
                      .serialized_event = {1, 2, 3},
                  }}},
-      ProposedTransaction{})());
+      ProposedTransaction{}, {})());
   // Abandon the block - this should wait for any pending writes to complete
   context.await_abandon()();
 
@@ -286,7 +361,7 @@ TEST_F(EventBlockContextTest, AbandonThenAddEvent)
                      .contract_address = {"test_address2"},
                      .serialized_event = {4, 5, 6},
                  }}},
-      ProposedTransaction{})());
+      ProposedTransaction{}, {})());
 
   // Verify the context can be destroyed without issues
   // (destructor asserts state is not kActive and pending_writes is 0)
@@ -311,7 +386,7 @@ TEST_F(EventBlockContextTest, MultipleExecutors)
                                                .contract_address = {"address1"},
                                                .serialized_event = {1, 2, 3},
                                            }}},
-                                ProposedTransaction{})());
+                                ProposedTransaction{}, {})());
 
   // First executor closes
   context.executor_close_block();
@@ -323,7 +398,7 @@ TEST_F(EventBlockContextTest, MultipleExecutors)
                                                .contract_address = {"address2"},
                                                .serialized_event = {4, 5, 6},
                                            }}},
-                                ProposedTransaction{})());
+                                ProposedTransaction{}, {})());
 
   // Second executor closes
   context.executor_close_block();
@@ -512,8 +587,8 @@ TEST_F(EventBlockContextTest, StressWriteEventDuringFinish)
                 .serialized_event = payload,
             }},
         };
-        if (co_await context.add_event(std::move(event),
-                                       ProposedTransaction{})) {
+        if (co_await context.add_event(std::move(event), ProposedTransaction{},
+                                       {})) {
           events_accepted.fetch_add(1, std::memory_order_relaxed);
           any_event_accepted.store(true, std::memory_order_release);
         }
@@ -583,7 +658,7 @@ TEST_F(EventBlockContextTest, TwoFlushEpochsDoNotDeadlock)
                   .serialized_event = std::move(payload),
               }},
           },
-          ProposedTransaction{});
+          ProposedTransaction{}, {});
     }
 
     // Yield so the first flush epoch completes on the single worker.
@@ -604,7 +679,7 @@ TEST_F(EventBlockContextTest, TwoFlushEpochsDoNotDeadlock)
                   .serialized_event = std::move(payload),
               }},
           },
-          ProposedTransaction{});
+          ProposedTransaction{}, {});
     }
 
     context.executor_close_block();
@@ -639,7 +714,7 @@ add_writeback_test_payload(EventBlockContext &context)
     body.signed_tx.tx.uniquifier.nonce = i;
     TxEventLog event{};
     event.tx_hash = sha256(body.signed_tx.tx);
-    EXPECT_TRUE(context.add_event(std::move(event), std::move(body))());
+    EXPECT_TRUE(context.add_event(std::move(event), std::move(body), {})());
   }
 }
 } // namespace

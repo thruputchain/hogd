@@ -105,12 +105,13 @@ EventBlockContext::EventBlockContext(std::string_view work_directory,
                                      BlockID block_id,
                                      ReusableEventBlockContextData data,
                                      x23::UniqueFd events_file)
-  : trie_(std::move(data.trie)), work_directory_(work_directory),
-    block_id_(block_id), buffers_(std::move(data.buffers)),
-    events_file_(std::move(events_file))
+  : trie_(std::move(data.trie)), outbound_tree_(std::move(data.outbound_tree)),
+    work_directory_(work_directory), block_id_(block_id),
+    buffers_(std::move(data.buffers)), events_file_(std::move(events_file))
 {
   CHECK(static_cast<bool>(events_file_));
   trie_->clear();
+  outbound_tree_->clear();
   {
     auto ul = buffers_.lock_threads();
     buffers_.for_each(ul, [](detail::EventContext &ctx) {
@@ -123,12 +124,15 @@ EventBlockContext::EventBlockContext(std::string_view work_directory,
 ReusableEventBlockContextData
 EventBlockContext::extract_data()
 {
-  return ReusableEventBlockContextData(std::move(trie_), std::move(buffers_));
+  return ReusableEventBlockContextData(std::move(trie_),
+                                       std::move(outbound_tree_),
+                                       std::move(buffers_));
 }
 
 x23::MaybeAsync<bool>
 EventBlockContext::add_event(const TxEventLog &event,
-                             const ProposedTransaction &body)
+                             const ProposedTransaction &body,
+                             std::span<const OutboundMessage> outbound)
 {
   if (open_executor_handles_.load(std::memory_order_acquire) == 0) {
     return false;
@@ -153,6 +157,12 @@ EventBlockContext::add_event(const TxEventLog &event,
   // overwrite serialize_buf, leaving key/value pointing at stale or freed
   // memory.
   CHECK(trie_->insert(key, value));
+
+  // Also before write_event: the caller's messages may not outlive this call's
+  // return. A message the block already has adds nothing to the tree.
+  for (const OutboundMessage &message : outbound) {
+    outbound_tree_->insert(message);
+  }
 
   // Stream the event log and its body to the events file as one pair. The pair
   // is what the indexer consumes and what restart promotion reads back, so this
@@ -189,6 +199,12 @@ EventBlockContext::get_root_hash()
 {
   trie_->generate_all_hashes(available_parallelism());
   return trie_->get_root_hash();
+}
+
+OutboundHash
+EventBlockContext::get_outbound_hash() const
+{
+  return outbound_tree_->root_hash(available_parallelism());
 }
 
 void

@@ -11,6 +11,7 @@
 #include "hogd/base/rpc_client.h"
 #include "hogd/base/types.h"
 #include "hogd/hog_exec/common/status.h"
+#include "outbound_queue.hh"
 #include "rpc_types.hh"
 #include "transaction.hh"
 #include "x23/async.h"
@@ -82,8 +83,11 @@ EventServerProxy::emit_event(BlockID block_id, TransactionID tx_id,
 {
   RPCError r = RPCError::kRPCNone;
   try {
+    // TODO(geoff): send the transaction's outbound messages, the ids its
+    // OutboundQueueInsert calls passed.
     r = co_await client_.eventexecutor_emit_event(block_id, tx_id, tx_event_log,
-                                                  proposed_tx);
+                                                  proposed_tx,
+                                                  OutboundMessageBatch{});
   } catch (std::exception const &e) {
     // Contain any throw (RPC error or bad_alloc): on this detached coroutine an
     // uncaught throw would terminate the executor (#2857). The diagnostic can

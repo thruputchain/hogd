@@ -83,7 +83,8 @@ commit_empty_block(EventRPCContext &ctx, BlockID block_id, BlockHeight height,
   CHECK_EQ(rpc.eventsched_open_block(block_id)(), RPCError::kRPCNone);
   EventBlockResult closed = rpc.eventsched_close_block(block_id, height)();
   CHECK_EQ(closed.error(), RPCError::kRPCNone);
-  ConsensusValue value = make_consensus_value(height, closed.root_hash());
+  ConsensusValue value =
+      make_consensus_value(height, closed.roots().events_hash);
   value.prev_hash = std::move(prev_hash);
   CHECK_EQ(rpc.eventsched_commit_block(block_id, value)(), RPCError::kRPCNone);
   return value;

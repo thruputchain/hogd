@@ -141,8 +141,8 @@ commit_block(EventRPCContext &ctx, BlockID block_id, BlockHeight height,
   if (body) {
     CHECK_EQ(exec_rpc.eventexecutor_open_block(block_id), RPCError::kRPCNone);
     CHECK_EQ(exec_rpc.eventexecutor_emit_event(block_id, 1,
-                                               make_event(*body, 0xA1),
-                                               *body)(),
+                                               make_event(*body, 0xA1), *body,
+                                               {})(),
              RPCError::kRPCNone);
     CHECK_EQ(exec_rpc.eventexecutor_close_block(block_id), RPCError::kRPCNone);
     bodies.push_back(*body);
@@ -151,7 +151,7 @@ commit_block(EventRPCContext &ctx, BlockID block_id, BlockHeight height,
       mempool_rpc.eventsched_close_block(block_id, height)();
   CHECK_EQ(closed.error(), RPCError::kRPCNone);
   ConsensusValue value =
-      make_consensus_value(height, closed.root_hash(), bodies);
+      make_consensus_value(height, closed.roots().events_hash, bodies);
   value.prev_hash = std::move(prev_hash);
   CHECK_EQ(mempool_rpc.eventsched_commit_block(block_id, value)(),
            RPCError::kRPCNone);

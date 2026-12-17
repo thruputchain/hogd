@@ -291,7 +291,7 @@ EventRPCContext::open_block(BlockID block_id)
   co_return EventStatus<void>();
 }
 
-x23::Async<EventStatus<SHA256Hash>>
+x23::Async<EventStatus<EventBlockRoots>>
 EventRPCContext::close_block(BlockID block_id, BlockHeight block_height)
 {
   if (!reserve_block_operation(block_id, BlockOperation::kClosing)) {
@@ -352,15 +352,15 @@ EventRPCContext::close_block(BlockID block_id, BlockHeight block_height)
     context->get().set_closing();
   }
 
-  SHA256Hash out_hash;
+  EventBlockRoots roots;
   try {
     // Overlap the events-file drain with root-hash computation. Neither
     // depends on the other: await_all_executors_closed() has already returned
     // and add_event() refuses once the last executor handle is gone, so no
-    // further events can arrive and the trie is already final.
-    // finish_file_write() is I/O bound (it flushes the residual per-thread
-    // buffers and fsyncs the events file) while get_root_hash() is CPU-bound
-    // parallel Merkle hashing.
+    // further events can arrive and the trie and outbound tree are already
+    // final. finish_file_write() is I/O bound (it flushes the residual
+    // per-thread buffers and fsyncs the events file) while the roots are
+    // CPU-bound parallel Merkle hashing.
     //
     // The bg() hop is what makes the overlap real. x23::Async is eager, so
     // without it finish_file_write() would run inline on this thread through
@@ -380,7 +380,8 @@ EventRPCContext::close_block(BlockID block_id, BlockHeight block_height)
     // fire during unwinding would mask the real hashing failure.
     std::exception_ptr hash_ex;
     try {
-      out_hash = context->get().get_root_hash();
+      roots.events_hash = context->get().get_root_hash();
+      roots.outbound_hash = context->get().get_outbound_hash();
     } catch (...) {
       hash_ex = std::current_exception();
     }
@@ -406,9 +407,9 @@ EventRPCContext::close_block(BlockID block_id, BlockHeight block_height)
     // this block still needs the name.
     {
       std::scoped_lock g(lock_);
-      retain_events_file(out_hash);
+      retain_events_file(roots.events_hash);
     }
-    co_await context->get().finish_file(out_hash);
+    co_await context->get().finish_file(roots.events_hash);
   } catch (const std::exception &e) {
     panic("failed to durably close event block {}: {}", block_id, e.what());
   } catch (...) {
@@ -437,7 +438,7 @@ EventRPCContext::close_block(BlockID block_id, BlockHeight block_height)
         stage_wait_executors_closed, stage_wait_lock,
         stage_prepare_context_and_async, timer.elapsed(), "ok", block_id);
   finish_block_operation(block_id, context, false);
-  co_return out_hash;
+  co_return roots;
 }
 
 x23::Async<EventStatus<BlockHeight>>

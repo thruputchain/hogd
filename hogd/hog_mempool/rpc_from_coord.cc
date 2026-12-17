@@ -1594,7 +1594,8 @@ MempoolCoordinatorRpc::add_finish_nominating_block_nodes(
         {
           EventBlockResult result = close_event.get();
           CHECK_EQ(result.error(), RPCError::kRPCNone);
-          cache.db_tip.value.proposal_header.events_hash = result.root_hash();
+          cache.db_tip.value.proposal_header.events_hash =
+              result.roots().events_hash;
         }
         Proposal &proposal = cache.proposal_result.proposed_block().proposal;
         proposal.header = ProposalHeader{
@@ -2125,7 +2126,7 @@ MempoolCoordinatorRpc::schedulercoord_commit_genesis_ceremony(
         .block_height = 1,
         .txs_hash = get_txset_hash(cache.result_tx_hashes),
         .storage_hash = db_close.block().storage_hash,
-        .events_hash = event_close.root_hash(),
+        .events_hash = event_close.roots().events_hash,
         .outbound_hash = {},
     };
     committed_proposal_txs = proposed.proposal.transactions;
@@ -2837,7 +2838,7 @@ MempoolCoordinatorRpc::schedulercoord_validate_block(BlockID parent_id,
           EventBlockResult event_result = close_event_node.get();
           CHECK_EQ(event_result.error(), RPCError::kRPCNone);
           cache.db_tip.value.proposal_header.events_hash =
-              event_result.root_hash();
+              event_result.roots().events_hash;
         }
         {
           DbBlockResult db_result = close_snapshot_node.get();
