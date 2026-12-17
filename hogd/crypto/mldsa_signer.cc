@@ -20,6 +20,7 @@
 namespace hogd {
 
 static_assert(kMlDsa65SecretKeyBytes == MLDSA65_SECRETKEYBYTES);
+static_assert(sizeof(MlDsa65SecretKey) == kMlDsa65SecretKeyBytes);
 static_assert(std::tuple_size_v<MlDsaSeed> == MLDSA_SEEDBYTES);
 static_assert(std::tuple_size_v<MlDsaRnd> == MLDSA_RNDBYTES);
 
@@ -87,6 +88,13 @@ std::optional<MlDsa65Signature>
 MlDsa65SigningKey::sign_with_rnd(x23::BufView msg, x23::BufView ctx,
                                  const MlDsaRnd &rnd) const
 {
+  return mldsa65_sign_with_rnd(secret_key_, msg, ctx, rnd);
+}
+
+std::optional<MlDsa65Signature>
+mldsa65_sign_with_rnd(const MlDsa65SecretKey &secret_key, x23::BufView msg,
+                      x23::BufView ctx, const MlDsaRnd &rnd)
+{
   if (ctx.size() > kMlDsaMaxContextBytes) {
     return std::nullopt;
   }
@@ -101,7 +109,7 @@ MlDsa65SigningKey::sign_with_rnd(x23::BufView msg, x23::BufView ctx,
   MlDsa65Signature sig;
   if (hogd_mldsa65_signer_signature_internal(sig.data(), msg.data(), msg.size(),
                                              prefix.data(), 2 + ctx.size(),
-                                             rnd.data(), secret_key_.data(),
+                                             rnd.data(), secret_key.data(),
                                              0) != 0) {
     return std::nullopt;
   }

@@ -94,7 +94,10 @@ fi
 # stdout, and configure/build output mixed into it would produce a file that is
 # not JSON.
 echo "building rv32_gas_calibrate (Release) in ${BUILD_DIR}..." >&2
-"${REPO_ROOT}/scripts/build.sh" -d "${BUILD_DIR}" -t Release rv32_gas_calibrate >&2
+# ML-DSA gas must cover the slowest verifier hogd ships, its portable C code
+# (hogd/crypto/CMakeLists.txt), so measure that one even on an AVX2 host.
+"${REPO_ROOT}/scripts/build.sh" -d "${BUILD_DIR}" -t Release \
+  -x "-DHOGD_MLDSA_NATIVE=OFF" rv32_gas_calibrate >&2
 
 BINARY="${BUILD_DIR}/hogd/hog_exec/runtime/rv32/gas_calibration/rv32_gas_calibrate"
 if [[ ! -x "${BINARY}" ]]; then

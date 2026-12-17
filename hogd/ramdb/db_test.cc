@@ -38,10 +38,12 @@
 #include "hogd/ramdb/constants.h"
 #include "hogd/ramdb/db.h"
 #include "hogd/ramdb/db_status.h"
+#include "hogd/ramdb/disk_reader.h"
 #include "hogd/ramdb/disk_writer.h"
 #include "hogd/ramdb/item_allocator.h"
 #include "hogd/ramdb/loglet.h"
 #include "hogd/ramdb/scalable_map.h"
+#include "x23/tests/death_test.h"
 
 namespace hogd {
 
@@ -86,10 +88,13 @@ struct MapStack {
   DiskWriter dw;
   ScalableMap map;
 
-  MapStack(Directory d, size_t heap, int mutex_order, int bucket_order)
+  // compaction_threads sizes both the worker pool and the loglet reserve, as
+  // Database does with available_parallelism().
+  MapStack(Directory d, size_t heap, int mutex_order, int bucket_order,
+           size_t compaction_threads = kCompactionThreads)
     : dir(std::move(d)),
-      la(LogletAllocator::create(heap, kCompactionThreads, [] {})),
-      pool(static_cast<int>(kCompactionThreads)), ia(*la, pool, &map),
+      la(LogletAllocator::create(heap, compaction_threads, [] {})),
+      pool(static_cast<int>(compaction_threads)), ia(*la, pool, &map),
       dw(*la, dir, 0, [] {}), map(ia, dw, mutex_order, bucket_order)
   {}
 };
@@ -102,6 +107,89 @@ make_value(uint64_t seed, size_t len)
     v[i] = static_cast<char>(((seed * 1103515245U) + (i * 12345U)) & 0xFFU);
   return v;
 }
+
+// CompactionUnderPressure builds the state a compaction pass sees under memory
+// pressure: half-dead compactable loglets and nothing free beyond the reserve.
+class CompactionUnderPressure {
+public:
+  // Sources that are half live hold four loglets' worth of live data, more
+  // than the reserve for the thread counts used here.
+  static constexpr size_t kSourceLoglets = 8;
+  static constexpr size_t kHeapLoglets = 24;
+  static constexpr size_t kValueLen = 1400;
+
+  CompactionUnderPressure(Directory d, size_t threads)
+    : threads_(threads),
+      s_(std::move(d), kHeapLoglets * kLogletRegionSize, /*mutex_order=*/6,
+         /*bucket_order=*/12, threads)
+  {}
+
+  MapStack &stack() { return s_; }
+  size_t free_loglets() const { return s_.la->usage_stats().free; }
+
+  // fill inserts items until kSourceLoglets loglets are full, removes every
+  // other one, and then takes every loglet that an ordinary allocation can
+  // get, leaving exactly the reserve free.
+  void fill()
+  {
+    using enum ItemStorage;
+    const size_t before = free_loglets();
+    std::vector<std::string> keys;
+    // The thread's head loglet is not compactable, so fill one more.
+    for (uint64_t i = 0; before - free_loglets() < kSourceLoglets + 1; ++i) {
+      std::string key = std::format("key-{:08}", i);
+      std::string val = make_value(i, kValueLen);
+      ASSERT_NO_FATAL_FAILURE(apply(kNormal, key, val));
+      oracle_.emplace(key, std::move(val));
+      keys.push_back(std::move(key));
+    }
+    for (size_t i = 0; i < keys.size(); i += 2) {
+      ASSERT_NO_FATAL_FAILURE(apply(kTombstone, keys[i], {}));
+      oracle_.erase(keys[i]);
+    }
+
+    // An ordinary allocation waits unless a loglet beyond the reserve is free.
+    while (free_loglets() > threads_) {
+      ballast_.push_back(make_unique_loglet(*s_.la, LogletMode::kMemoryItems));
+      ASSERT_TRUE(static_cast<bool>(ballast_.back()));
+    }
+  }
+
+  // check_contents expects the map to hold exactly the live items.
+  void check_contents()
+  {
+    std::unordered_map<std::string, std::string> found;
+    s_.map.for_each([&](ItemHeader *h) {
+      auto [it, inserted] =
+          found.emplace(to_string(h->get_key()), to_string(h->get_value()));
+      EXPECT_TRUE(inserted) << "duplicate key in map";
+    });
+    EXPECT_EQ(found, oracle_);
+  }
+
+private:
+  size_t threads_;
+  MapStack s_;
+  std::vector<UniqueLoglet> ballast_;
+  std::unordered_map<std::string, std::string> oracle_;
+  uint64_t lsn_{0};
+
+  void apply(ItemStorage storage, const std::string &key,
+             const std::string &val)
+  {
+    // A WAL-style record for apply_change, which copies it into the map.
+    alignas(ItemHeader) std::array<std::byte, 2048> buf;
+    ASSERT_LE(sizeof(ItemHeader) + key.size() + val.size(), buf.size());
+    auto *rec = new (buf.data())
+        ItemHeader(storage, /*type=*/0, static_cast<uint16_t>(key.size()),
+                   static_cast<uint32_t>(val.size()));
+    ASSERT_NE(rec, nullptr);
+    std::ranges::copy(std::as_bytes(std::span(key)), rec->get_key().begin());
+    std::ranges::copy(std::as_bytes(std::span(val)), rec->get_value().begin());
+    rec->lsn = ++lsn_;
+    ASSERT_TRUE(static_cast<bool>(s_.map.apply_change(rec)));
+  }
+};
 
 // Rewrites the LSN in a snapshot's trailing commit record to new_lsn and
 // recomputes the same unkeyed CRC32C recovery verifies, so only the LSN is out
@@ -157,9 +245,17 @@ protected:
     ASSERT_TRUE(static_cast<bool>(ret));
   }
 
+  using Oracle = std::unordered_map<std::string, std::string>;
+
   DBStatus<void>
   open_db(uint64_t target_lsn = std::numeric_limits<uint64_t>::max(),
-          size_t log_file_size_threshold = kDiskLogFileThreshold);
+          size_t log_file_size_threshold = kDiskLogFileThreshold,
+          SyncStatsMode sync_stats = SyncStatsMode::kDisabled);
+  DBStatus<void>
+  truncate_db(uint64_t lsn,
+              size_t log_file_size_threshold = kDiskLogFileThreshold);
+  void truncate_then_commit(size_t log_file_size_threshold);
+  void commit_snapshot_history(std::vector<Oracle> &history);
   void insert_n(size_t count);
   DBError insert_until_failure();
   void remove_every_n(int n);
@@ -170,25 +266,103 @@ protected:
 
   Directory dir_;
   std::unique_ptr<Database> db_;
-  std::unordered_map<std::string, std::string> oracle_;
+  Oracle oracle_;
   RandomBytes rand_;
 };
 
 DBStatus<void>
-DatabaseTest::open_db(uint64_t target_lsn, size_t log_file_size_threshold)
+DatabaseTest::open_db(uint64_t target_lsn, size_t log_file_size_threshold,
+                      SyncStatsMode sync_stats)
 {
   size_t heap_size =
       Database::estimate_heap_size(kInsertions * 2, kKeySize, kValueSize);
   DBStatus<std::unique_ptr<Database>> ret =
       target_lsn == std::numeric_limits<uint64_t>::max()
           ? Database::open(dir_.get_path(), heap_size, kBucketOrder,
-                           log_file_size_threshold)
+                           log_file_size_threshold, sync_stats)
           : Database::open_lsn(dir_.get_path(), target_lsn, heap_size,
                                kBucketOrder, log_file_size_threshold);
   if (!ret)
     return ret.error();
   db_ = std::move(*ret);
   return {};
+}
+
+DBStatus<void>
+DatabaseTest::truncate_db(uint64_t lsn, size_t log_file_size_threshold)
+{
+  size_t heap_size =
+      Database::estimate_heap_size(kInsertions * 2, kKeySize, kValueSize);
+  DBStatus<std::unique_ptr<Database>> ret =
+      Database::open_truncate(dir_.get_path(), lsn, heap_size, kBucketOrder,
+                              log_file_size_threshold);
+  if (!ret)
+    return ret.error();
+  db_ = std::move(*ret);
+  return {};
+}
+
+// truncate_then_commit commits LSNs 0-3, truncates to LSN 2, and commits new
+// LSNs 2-3. A later open() must recover the new LSNs 2-3. Before
+// open_truncate existed, open_lsn(2) left the old LSNs 2-3 on disk, and the
+// next open() recovered them and skipped the new ones.
+void
+DatabaseTest::truncate_then_commit(size_t log_file_size_threshold)
+{
+  constexpr uint64_t kLatest = std::numeric_limits<uint64_t>::max();
+  db_.reset();
+  ASSERT_TRUE(dir_.unlink_all());
+  ASSERT_TRUE(open_db(kLatest, log_file_size_threshold));
+
+  uint64_t lsn = 0;
+  ASSERT_NO_FATAL_FAILURE(sync_n(2, lsn));
+  const Oracle kept = oracle_;
+  ASSERT_NO_FATAL_FAILURE(sync_n(4, lsn));
+  db_.reset();
+
+  ASSERT_TRUE(truncate_db(2, log_file_size_threshold));
+  oracle_ = kept;
+  ASSERT_NO_FATAL_FAILURE(check_integrity());
+  // Check before the new commits: with one log file per commit, the writer
+  // recreates 3.log and 4.log with O_TRUNC, which would hide a file that the
+  // truncation failed to delete.
+  EXPECT_FALSE(dir_.access("3.log"));
+  EXPECT_FALSE(dir_.access("4.log"));
+  lsn = 2;
+  ASSERT_NO_FATAL_FAILURE(sync_n(4, lsn));
+  db_.reset();
+
+  ASSERT_TRUE(open_db(kLatest, log_file_size_threshold));
+  ASSERT_NO_FATAL_FAILURE(check_integrity());
+}
+
+// commit_snapshot_history commits LSNs 0-4 to 0.log, and writes 0-2.snap (LSNs
+// 0-1) and 2-3.snap (LSN 2). history[n] is the oracle after the first n
+// commits.
+void
+DatabaseTest::commit_snapshot_history(std::vector<Oracle> &history)
+{
+  history = {oracle_};
+  uint64_t lsn = 0;
+  ASSERT_NO_FATAL_FAILURE(sync_n(1, lsn));
+  history.push_back(oracle_);
+
+  for (const uint64_t begin_lsn : {0, 2}) {
+    insert_n(1);
+    auto snapshot = db_->sync_and_snapshot(begin_lsn);
+    ASSERT_TRUE(snapshot);
+    ASSERT_EQ(snapshot->first, history.size());
+    ASSERT_TRUE(snapshot->second.get());
+    lsn = snapshot->first;
+    history.push_back(oracle_);
+  }
+  ASSERT_NO_FATAL_FAILURE(check_file_exists("0-2.snap"));
+  ASSERT_NO_FATAL_FAILURE(check_file_exists("2-3.snap"));
+
+  while (lsn < 5) {
+    ASSERT_NO_FATAL_FAILURE(sync_n(lsn + 1, lsn));
+    history.push_back(oracle_);
+  }
 }
 
 void
@@ -281,15 +455,17 @@ DatabaseTest::check_integrity()
 
   if (tmp != oracle_) {
     auto missing = subtract(oracle_, tmp);
-    if (!missing.empty())
+    if (!missing.empty()) {
       FAIL() << std::format(
           "db missing {} values in oracle, db size {}, oracle size {}",
           missing.size(), tmp.size(), oracle_.size());
+    }
     auto extra = subtract(tmp, oracle_);
-    if (!extra.empty())
+    if (!extra.empty()) {
       FAIL() << std::format(
           "db has {} extra values not in oracle, db size {}, oracle size {}",
           missing.size(), tmp.size(), oracle_.size());
+    }
   }
 
   ASSERT_EQ(tmp, oracle_) << "db doesn't match oracle";
@@ -369,6 +545,90 @@ TEST_F(DatabaseTest, InsertionsAndRemovals)
   check_integrity();
 }
 
+// A small batch stays in the heads until sync() drains and writes it.
+TEST_F(DatabaseTest, SyncStats)
+{
+  db_.reset();
+  ASSERT_TRUE(open_db(std::numeric_limits<uint64_t>::max(),
+                      kDiskLogFileThreshold, SyncStatsMode::kEnabled));
+  EXPECT_FALSE(db_->last_sync_stats().has_value());
+
+  size_t out = db_->disk_bytes_written();
+  insert_n(64);
+  DBStatus<uint64_t> lsn = db_->sync();
+  ASSERT_TRUE(lsn);
+  auto stats = db_->last_sync_stats();
+  if (!stats)
+    FAIL() << "missing WAL sync stats";
+  const SyncStats &st = *stats;
+  EXPECT_EQ(st.lsn, *lsn);
+  EXPECT_GT(st.dirty_heads, 0U);
+  EXPECT_LE(st.dirty_heads, 64U);
+  EXPECT_EQ(st.loglets_synced, st.dirty_heads);
+  EXPECT_GT(st.bytes_drained, 0U);
+  EXPECT_EQ(st.bytes_synced, st.bytes_drained);
+  EXPECT_EQ(st.bytes_early, 0U);
+  EXPECT_EQ(db_->disk_bytes_written() - out, st.bytes_synced);
+  // A fast phase may complete within one tick of the steady clock.
+  EXPECT_LE(st.inflight + st.crc + st.write + st.flush + st.fdatasync,
+            st.total);
+  EXPECT_LE(st.drain, st.total);
+}
+
+// Full loglets the writer wrote before sync() count as early; sync() writes
+// only the partial loglet left in the head.
+TEST(DiskWriterTest, SyncStatsEarlyLoglets)
+{
+  ErrnoStatus<Directory> dir = Directory::open_temporary();
+  ASSERT_TRUE(static_cast<bool>(dir));
+  std::unique_ptr<LogletAllocator> la =
+      LogletAllocator::create(16 * kLogletRegionSize, kCompactionThreads,
+                              [] {});
+  DiskWriter dw(*la, *dir, 0, [] {}); // one head
+  dw.init(0, "{}.log", std::numeric_limits<size_t>::max(),
+          SyncStatsMode::kEnabled);
+
+  // ~1,000 of these tombstones fill a loglet, so this queues two full
+  // loglets and leaves a partial one in the head.
+  std::vector<std::byte> key(2048);
+  for (int i = 0; i < 2'500; ++i) {
+    std::ranges::copy(byte_view(static_cast<uint64_t>(i)), key.begin());
+    ASSERT_TRUE(static_cast<bool>(dw.write_record(0).remove(key)));
+  }
+  for (int i = 0; i < 10'000 && dw.bytes_buffered() > 0; ++i)
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  ASSERT_EQ(dw.bytes_buffered(), 0U);
+  size_t early = dw.get_bytes_out();
+  ASSERT_GE(early, (2 * kLogletRegionSize) - (2 * (sizeof(ItemHeader) + 2048)));
+
+  DBStatus<uint64_t> lsn = dw.sync();
+  ASSERT_TRUE(lsn);
+  auto stats = dw.last_sync_stats();
+  if (!stats)
+    FAIL() << "missing WAL sync stats";
+  SyncStats st = *stats;
+  EXPECT_EQ(st.lsn, *lsn);
+  EXPECT_EQ(st.bytes_early, early);
+  EXPECT_EQ(st.dirty_heads, 1U);
+  EXPECT_EQ(st.loglets_synced, 1U);
+  EXPECT_GT(st.bytes_drained, 0U);
+  EXPECT_EQ(st.bytes_synced, st.bytes_drained);
+  EXPECT_EQ(st.bytes_early + st.bytes_synced, dw.get_bytes_out());
+  EXPECT_EQ(st.inflight.count(), 0);
+
+  // A sync with nothing written reports no bytes.
+  lsn = dw.sync();
+  ASSERT_TRUE(lsn);
+  stats = dw.last_sync_stats();
+  if (!stats)
+    FAIL() << "missing WAL sync stats for empty sync";
+  st = *stats;
+  EXPECT_EQ(st.lsn, *lsn);
+  EXPECT_EQ(st.dirty_heads, 0U);
+  EXPECT_EQ(st.bytes_early + st.bytes_synced, 0U);
+  EXPECT_EQ(st.loglets_synced, 0U);
+}
+
 TEST_F(DatabaseTest, SyncAndLoad)
 {
   // make changes to items.
@@ -380,6 +640,7 @@ TEST_F(DatabaseTest, SyncAndLoad)
   // sync to disk.
   DBStatus<uint64_t> lsn = db_->sync();
   EXPECT_TRUE(lsn);
+  EXPECT_FALSE(db_->last_sync_stats().has_value());
   if (lsn.has_value()) {
     EXPECT_EQ(*lsn, 1);
   }
@@ -700,6 +961,86 @@ TEST_F(DatabaseTest, RestoreToLsnInsideSnapshotRange)
   ASSERT_TRUE(got_a);
   EXPECT_EQ(to_string(got_a->value), value_a);
   EXPECT_FALSE(static_cast<bool>(db_->get(std::as_bytes(std::span(key_b)))));
+}
+
+TEST_F(DatabaseTest, TruncateThenCommitInOneLogFile)
+{
+  truncate_then_commit(kDiskLogFileThreshold);
+}
+
+// With a 1-byte threshold every commit starts a new log file, so the
+// truncation deletes whole files: 2.log, 3.log, and the empty 4.log. The
+// writer then creates a new, empty 2.log.
+TEST_F(DatabaseTest, TruncateThenCommitAcrossLogFiles)
+{
+  truncate_then_commit(1);
+}
+
+// The target is the end of 0-2.snap, so the load reads no record of 0.log.
+// The truncation must still cut LSNs 2-4 from 0.log and delete 2-3.snap.
+TEST_F(DatabaseTest, TruncateAtSnapshotEnd)
+{
+  std::vector<Oracle> history;
+  ASSERT_NO_FATAL_FAILURE(commit_snapshot_history(history));
+  db_.reset();
+
+  ASSERT_TRUE(truncate_db(2));
+  oracle_ = history[2];
+  ASSERT_NO_FATAL_FAILURE(check_integrity());
+  ASSERT_NO_FATAL_FAILURE(check_file_exists("0-2.snap"));
+  EXPECT_FALSE(dir_.access("2-3.snap"));
+  db_.reset();
+
+  ASSERT_TRUE(open_db());
+  ASSERT_NO_FATAL_FAILURE(check_integrity());
+}
+
+// Both snapshots end past the target, so the load takes LSN 0 from 0.log. A
+// snapshot that starts past the loaded LSN must not count as a gap.
+TEST_F(DatabaseTest, TruncateBelowSnapshots)
+{
+  std::vector<Oracle> history;
+  ASSERT_NO_FATAL_FAILURE(commit_snapshot_history(history));
+  db_.reset();
+
+  ASSERT_TRUE(truncate_db(1));
+  oracle_ = history[1];
+  ASSERT_NO_FATAL_FAILURE(check_integrity());
+  EXPECT_FALSE(dir_.access("0-2.snap"));
+  EXPECT_FALSE(dir_.access("2-3.snap"));
+  db_.reset();
+
+  ASSERT_TRUE(open_db());
+  ASSERT_NO_FATAL_FAILURE(check_integrity());
+}
+
+// When no file holds the commits below the target, open_truncate fails and
+// deletes nothing.
+TEST_F(DatabaseTest, TruncateFailsWithoutLogForTarget)
+{
+  std::vector<Oracle> history;
+  ASSERT_NO_FATAL_FAILURE(commit_snapshot_history(history));
+  db_.reset();
+  // Delete 0.log, as WAL cleanup can once the snapshots cover it. Then only
+  // the snapshots remain, and both end past LSN 1.
+  ASSERT_TRUE(dir_.unlink("0.log"));
+
+  auto sorted_files = [this] {
+    ErrnoStatus<std::vector<std::string>> files = dir_.list();
+    if (!files) {
+      ADD_FAILURE() << "couldn't list " << dir_.get_path();
+      return std::vector<std::string>{};
+    }
+    std::ranges::sort(*files);
+    return *files;
+  };
+  const std::vector<std::string> before = sorted_files();
+  EXPECT_FALSE(truncate_db(1));
+  EXPECT_EQ(sorted_files(), before);
+
+  ASSERT_TRUE(open_db());
+  oracle_ = history[3];
+  ASSERT_NO_FATAL_FAILURE(check_integrity());
 }
 
 // The log writer's backlog is published as a gauge and drains to zero once
@@ -1637,6 +1978,101 @@ TEST(ScalableMapRecoveryConcurrency, PrepareExpandWaitsForBucketHolders)
   resizer.join();
 }
 
+// A pass must fit in the reserved loglets when nothing else is free, whatever
+// the host's core count; workers free their sources as they go (#4891).
+class CompactionReserveTest : public testing::TestWithParam<size_t> {};
+
+TEST_P(CompactionReserveTest, PassFitsInReservedLoglets)
+{
+  const size_t threads = GetParam();
+  ErrnoStatus<Directory> dir = Directory::open_temporary();
+  ASSERT_TRUE(static_cast<bool>(dir));
+  CompactionUnderPressure p(*dir, threads);
+  ASSERT_NO_FATAL_FAILURE(p.fill());
+  ASSERT_EQ(p.free_loglets(), threads);
+
+  // Half of each source is dead, so the pass must give loglets back.
+  EXPECT_GT(p.stack().ia.compact(1.0F), 0U);
+  EXPECT_GT(p.free_loglets(), threads);
+  p.check_contents();
+
+  // A second pass starts with partly filled destinations and nothing to
+  // reclaim; it must fit as well.
+  p.stack().ia.compact(1.0F);
+  p.check_contents();
+}
+
+INSTANTIATE_TEST_SUITE_P(Threads, CompactionReserveTest,
+                         testing::Values(1, 2, 3));
+
+// A remove can run while the compactor frees the loglet that holds the removed
+// item; it must leave nothing behind in the freed loglet (#4891).
+TEST(Compaction, RemovesDuringPassLeaveFreedLogletsEmpty)
+{
+  using enum ItemStorage;
+  ErrnoStatus<Directory> dir = Directory::open_temporary();
+  ASSERT_TRUE(static_cast<bool>(dir));
+  MapStack s(*dir, 24 * kLogletRegionSize, /*mutex_order=*/12,
+             /*bucket_order=*/12, /*compaction_threads=*/1);
+  auto apply = [&s](ItemStorage storage, const std::string &key,
+                    const std::string &val, uint64_t lsn) {
+    alignas(ItemHeader) std::array<std::byte, 2048> buf;
+    auto *rec = new (buf.data())
+        ItemHeader(storage, /*type=*/0, static_cast<uint16_t>(key.size()),
+                   static_cast<uint32_t>(val.size()));
+    std::ranges::copy(std::as_bytes(std::span(key)), rec->get_key().begin());
+    std::ranges::copy(std::as_bytes(std::span(val)), rec->get_value().begin());
+    rec->lsn = lsn;
+    ASSERT_TRUE(static_cast<bool>(s.map.apply_change(rec)));
+  };
+
+  // Fill four loglets. An item is 1440 bytes, a multiple of the alignment.
+  const size_t before = s.la->usage_stats().free;
+  std::vector<std::string> keys;
+  uint64_t lsn = 0;
+  for (uint64_t i = 0; before - s.la->usage_stats().free < 5; ++i) {
+    keys.push_back(std::format("key-{:08}", i));
+    ASSERT_NO_FATAL_FAILURE(
+        apply(kNormal, keys.back(), make_value(i, 1404), ++lsn));
+  }
+
+  // Remove everything while the compactor frees the loglets underneath.
+  std::atomic<bool> done{false};
+  std::thread compactor([&] {
+    while (!done.load(std::memory_order_relaxed))
+      s.ia.compact(1.0F);
+    s.ia.compact(1.0F);
+  });
+  for (const std::string &key : keys)
+    ASSERT_NO_FATAL_FAILURE(apply(kTombstone, key, {}, ++lsn));
+  done.store(true, std::memory_order_relaxed);
+  compactor.join();
+
+  std::vector<UniqueLoglet> free_loglets;
+  while (s.la->usage_stats().free > 0) {
+    free_loglets.emplace_back(
+        make_unique_loglet(*s.la, LogletMode::kMemoryItems, true));
+    ASSERT_TRUE(static_cast<bool>(free_loglets.back()));
+    EXPECT_EQ(free_loglets.back()->size(), 0U);
+    EXPECT_EQ(free_loglets.back()->live_size(), 0U);
+  }
+}
+
+// The reserved path does not wait, so with an empty free list it must stop
+// rather than pop the list, in Release builds too (#4891).
+TEST(LogletDeathTest, ReservedAllocStopsWhenEmpty)
+{
+  auto allocator = LogletAllocator::create(2 * kLogletRegionSize, 1, [] {});
+  ASSERT_NE(allocator, nullptr);
+  UniqueLoglet a = make_unique_loglet(*allocator, LogletMode::kMemoryItems);
+  ASSERT_TRUE(static_cast<bool>(a));
+  UniqueLoglet b =
+      make_unique_loglet(*allocator, LogletMode::kMemoryItems, true);
+  ASSERT_TRUE(static_cast<bool>(b));
+  X23_EXPECT_DEATH(allocator->alloc(LogletMode::kMemoryItems, true),
+                   "CHECK FAILED");
+}
+
 TEST(Loglet, CloneZeroesNextSlot)
 {
   auto allocator = LogletAllocator::create(2 * kLogletRegionSize, 1, [] {});
@@ -1689,6 +2125,32 @@ TEST_F(DatabaseTest, RecoveryRejectsSnapshotCommitLsnWrap)
   DBStatus<uint64_t> checked = Database::check(dir_.get_path(), heap_size);
   ASSERT_FALSE(static_cast<bool>(checked));
   EXPECT_EQ(checked.error(), DBCode::kCorruption);
+}
+
+// Expansion is checked once per bucket_count() records, so the final check
+// after the last commit must still size the map (#5002). With a leading 3-key
+// commit, the last amortized check here falls at 513 keys.
+TEST_F(DatabaseTest, RecoveryExpandsMapAfterLastCommit)
+{
+  constexpr size_t kKeys = 1024;
+  for (size_t i = 0; i < kKeys; ++i) {
+    const std::string key = std::format("key-{:04}", i);
+    ASSERT_TRUE(db_->put(std::as_bytes(std::span(key)), 0,
+                         std::as_bytes(std::span(key))));
+    if (i >= 2) {
+      ASSERT_TRUE(static_cast<bool>(db_->sync()));
+    }
+  }
+  db_.reset();
+
+  ErrnoStatus<Directory> scratch = Directory::open_temporary();
+  ASSERT_TRUE(static_cast<bool>(scratch));
+  MapStack s(*scratch, 16 * kLogletRegionSize, /*mutex_order=*/0,
+             /*bucket_order=*/0);
+  DiskReader reader(*s.la, s.map);
+  ASSERT_TRUE(static_cast<bool>(reader.load(dir_)));
+  EXPECT_EQ(s.map.size(), kKeys);
+  EXPECT_EQ(s.map.bucket_count(), kKeys);
 }
 
 // A canonical "0-0.snap" wraps its cursor to zero, so recovery must reject it

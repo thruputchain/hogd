@@ -62,7 +62,7 @@ TEST(EventCursorTest, EmptyInputRejected)
 
 TEST(EventCursorTest, OversizedInputRejected)
 {
-  std::string oversized(cursor::kMaxCursorBytes + 1, '\0');
+  std::string oversized(kMaxPaginationCursorBytes + 1, '\0');
   EXPECT_FALSE(cursor::decode(oversized).has_value());
 }
 

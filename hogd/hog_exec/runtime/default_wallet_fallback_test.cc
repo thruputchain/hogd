@@ -69,12 +69,6 @@ using wallet_calls_t = x23::Vec<WalletCall, 4294967295>;
 // NOLINTNEXTLINE(misc-use-internal-linkage)
 class DefaultWalletFallbackTest : public ::testing::Test,
                                   public NativeContractTestFramework {
-public:
-  DefaultWalletFallbackTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
 protected:
   // Production native contract id — the key genesis writes and the key
   // resolve_runtime's root fallback resolves against in NativeContext.

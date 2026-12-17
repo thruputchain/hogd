@@ -1,5 +1,4 @@
 add_library(contract_tests_objects OBJECT
-    contract_tests_main.cc
     payment_channel_integration_test.cc
     htlc_integration_test.cc
     tuple_return_rv32_test.cc
@@ -30,6 +29,7 @@ add_executable(
 
 target_link_libraries(
   contract_tests
+  hog_exec_test_main
   precompiles
   runtime
   runtime_test_lib

@@ -169,12 +169,14 @@ InvokeTX::update_balance_lock(Address const &addr)
       ContractAddress contract_addr = addr.get_raw();
       // NOLINTBEGIN(bugprone-unchecked-optional-access)
       auto i = last.change.get_raw_nnint128();
-      if (i)
+      if (i) {
         trace("failed to modify lock for address {}: {}",
               x23::show(contract_addr), *i);
-      else
+      }
+      else {
         trace("failed to modify lock for address {}: nullopt",
               x23::show(contract_addr));
+      }
       // NOLINTEND(bugprone-unchecked-optional-access)
     }
     return status.error();
@@ -355,33 +357,6 @@ InvokeTX::rollback_to_savepoint(int depth)
     it = vec.empty() ? balance_deltas_.erase(it) : std::next(it);
   }
   assert_is_valid();
-}
-
-void
-InvokeTX::release_savepoint(int depth)
-{
-  assert_is_valid();
-
-  tx_depth_ = std::max(depth - 1, 0);
-  for (auto &[key, vec] : changes_) {
-    // skip if no changes made after savepoint.
-    if (vec.empty() || vec.back().tx_depth <= tx_depth_)
-      continue;
-
-    // retain latest change but erase any history after savepoint.
-    ItemVersion tmp(std::move(vec.back().change), tx_depth_, vec.back().lock);
-    vec.erase(std::ranges::upper_bound(vec, tx_depth_, {},
-                                       &ItemVersion::tx_depth),
-              vec.end());
-    if (!vec.empty() && vec.back().tx_depth == tx_depth_) {
-      vec.back().change = std::move(tmp.change);
-      // TODO(geoff): abelay had left this as return; that seems incorrect.
-      continue;
-    }
-    vec.push_back(std::move(tmp));
-  }
-
-  panic("not implemented releasing balance versions");
 }
 
 void
@@ -601,6 +576,21 @@ InvokeTX::request_retrocausal_queue(const ItemKey &key,
     change.set_permanent_exclusive();
   }
   return request_change(key, std::move(change));
+}
+
+HogDbStatus<void>
+InvokeTX::request_outbox(const ItemKey &key, uint32_t message_count,
+                         StorageDeltaFlagSet flags)
+{
+  if (message_count == 0) {
+    return HogDbError(HogDbCode::kInvalidExecutorBehavior);
+  }
+  // Inserts always commute, so an outbox change is never exclusive.
+  if (flags & std::to_underlying(StorageDeltaFlags::ExclusiveLock)) {
+    last_conflict_reason_ = DbConflictCode::ExclusiveLockDenied;
+    return HogDbError(HogDbCode::kConflict);
+  }
+  return request_change(key, ItemChange(OutboxIt(message_count)));
 }
 
 DbConflictCode

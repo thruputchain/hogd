@@ -1,5 +1,5 @@
-# Config for `cargo cooldown-check`, which fails CI when Cargo.lock takes a
-# crate release younger than this. Keep in sync with the cargo cooldown in
-# .github/dependabot.yml.
+# Config for cargo-cooldown-check: the org's minimum publish age.
+# Written by habitrail (`habitrail rust policy --fix`).
+# Exceptions go in cooldown-allowlist.toml.
 
 cooldown_minutes = 11520 # 8 days

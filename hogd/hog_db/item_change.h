@@ -482,7 +482,11 @@ class RetrocausalQueueIt {
 public:
   RetrocausalQueueIt(RetrocausalQueueDelta delta)
     : delta_(std::move(delta)), max_insert_count_(static_cast<uint16_t>(
-                                    delta_.insert.added_entries.size()))
+                                    delta_.insert.added_entries.size())),
+      holds_consumer_slot_(delta_.consume.status() ==
+                               RetrocausalQueueConsume::kRcqConsume ||
+                           delta_.consume.status() ==
+                               RetrocausalQueueConsume::kRcqReplaceConsume)
   {}
 
   HogDbStatus<bool> narrow(const RetrocausalQueueIt &earlier);
@@ -491,11 +495,47 @@ public:
 
   uint16_t max_insert_count() const { return max_insert_count_; }
 
+  // Whether the transaction deleted or overwrote the key first, leaving
+  // HogDb to consume the committed queue.
+  bool is_replace() const
+  {
+    auto status = delta_.consume.status();
+    return status == RetrocausalQueueConsume::kRcqReplace ||
+           status == RetrocausalQueueConsume::kRcqReplaceConsume;
+  }
+
+  // The kRcqConsume arm, or null.
+  RetrocausalQueueConsumeDelta const *consume() const
+  {
+    if (delta_.consume.status() != RetrocausalQueueConsume::kRcqConsume) {
+      return nullptr;
+    }
+    return &*delta_.consume.delta();
+  }
+
+  // The current-block entries an explicit consume carries; empty if none.
+  std::span<QueueEntry const> current_block_consumed() const
+  {
+    switch (delta_.consume.status()) {
+    case RetrocausalQueueConsume::kRcqConsume:
+      return delta_.consume.delta()->current_block_consumed;
+    case RetrocausalQueueConsume::kRcqReplaceConsume:
+      return delta_.consume.current_block_consumed();
+    default:
+      return {};
+    }
+  }
+
+  // True once this change or an earlier narrowed one consumed; the lock keeps
+  // the single consumer slot while set, so a rollback never has to reclaim it.
+  bool holds_consumer_slot() const { return holds_consumer_slot_; }
+
 private:
   RetrocausalQueueDelta delta_;
   static_assert(std::numeric_limits<uint16_t>::max() >=
                 kRetrocausalQueueBlockEntriesMaxLen);
   uint16_t max_insert_count_ = 0;
+  bool holds_consumer_slot_ = false;
   // Number of entries consumed from past blocks. Calculated during
   // try_atomic_change_lock and used in commit_change.
   mutable uint64_t consumed_past_entries_{0};
@@ -523,6 +563,45 @@ namespace hogd {
 
 static_assert(hogd::is_item<hogd::RetrocausalQueueIt>);
 
+// How many times one transaction has inserted into one contract's outbound
+// queue, counting every insert it has not discarded.
+class OutboxIt {
+public:
+  explicit OutboxIt(uint64_t message_count) : message_count_(message_count) {}
+
+  // Inserts commute. The outbox is append-only, so a later push's count, the
+  // transaction's running total, never drops: only a rollback (a failed
+  // try_invoke) restores an earlier count, and it does not narrow.
+  HogDbStatus<bool> narrow(const OutboxIt &earlier) const
+  {
+    if (message_count_ < earlier.message_count_) {
+      return HogDbError(HogDbCode::kInvalidExecutorBehavior);
+    }
+    return true;
+  }
+
+  uint64_t message_count() const { return message_count_; }
+
+private:
+  uint64_t message_count_;
+};
+
+} // namespace hogd
+
+template<> struct std::formatter<hogd::OutboxIt> {
+  static constexpr auto parse(format_parse_context &ctx) { return ctx.begin(); }
+
+  static auto format(const hogd::OutboxIt &outbox, auto &ctx)
+  {
+    return format_to(ctx.out(), "OutboxIt{{messages: {}}}",
+                     outbox.message_count());
+  }
+};
+
+namespace hogd {
+
+static_assert(hogd::is_item<hogd::OutboxIt>);
+
 // ItemChange represents a pending modification to an item.
 class ItemChange {
 public:
@@ -543,6 +622,7 @@ public:
     : type_(PointerItem<ReplayCacheIt>(std::move(replay_cache)))
   {}
   ItemChange(RetrocausalQueueIt &&rcq) : type_(std::move(rcq)) {}
+  ItemChange(OutboxIt &&outbox) : type_(std::move(outbox)) {}
   ItemChange(Balance &&balance) : type_(std::move(balance)) {}
   ItemChange(const ItemChange &) = default;
   ItemChange(ItemChange &&) noexcept = default;
@@ -594,6 +674,7 @@ public:
   }
 
   bool is_balance() const { return std::holds_alternative<Balance>(type_); }
+  bool is_outbox() const { return std::holds_alternative<OutboxIt>(type_); }
 
   template<typename T> auto const *get_inner() const
   {
@@ -609,7 +690,7 @@ public:
 private:
   std::variant<std::monostate, NNInt128, Balance, Bytes, Deletion,
                DeployedContractData, NewContractData, PointerItem<AuthDataItem>,
-               PointerItem<ReplayCacheIt>, RetrocausalQueueIt>
+               PointerItem<ReplayCacheIt>, RetrocausalQueueIt, OutboxIt>
       type_;
   bool exclusive_{false};
   bool permanent_exclusive_{false};

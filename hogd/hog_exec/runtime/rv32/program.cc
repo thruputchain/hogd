@@ -29,7 +29,7 @@ base_decode(uint32_t word)
 DecodeResult
 unsupported(ProgramError error)
 {
-  return DecodeResult{.ok = false, .error = error};
+  return std::unexpected(error);
 }
 
 DecodeResult
@@ -38,9 +38,7 @@ decoded(DecodedInstruction instruction)
   // Gas is a property of the validated decoded stream. Execution never
   // re-decodes or recomputes costs from raw bytes.
   instruction.gas_cost = gas_cost_for_op(instruction.op);
-  return DecodeResult{.ok = true,
-                      .error = ProgramError::kNone,
-                      .instruction = instruction};
+  return instruction;
 }
 
 } // namespace
@@ -257,29 +255,28 @@ Program::validate(std::span<const uint8_t> code)
   // ThreadedProgram; Machine receives decoded instructions from
   // Program::create.
   if ((code.size() % kInstructionBytes) != 0) {
-    return ProgramResult{.ok = false,
-                         .error = ProgramError::kCodeSizeNotAligned};
+    return std::unexpected(ProgramError::kCodeSizeNotAligned);
   }
   if (code.size() > kCodeCeilingBytes) {
-    return ProgramResult{.ok = false, .error = ProgramError::kCodeTooLarge};
+    return std::unexpected(ProgramError::kCodeTooLarge);
   }
 
   for (size_t offset = 0; offset < code.size(); offset += kInstructionBytes) {
     const auto decoded_instruction =
         decode_instruction(load_u32_le(code, offset));
-    if (!decoded_instruction.ok) {
-      return ProgramResult{.ok = false, .error = decoded_instruction.error};
+    if (!decoded_instruction.has_value()) {
+      return std::unexpected(decoded_instruction.error());
     }
   }
-  return ProgramResult{.ok = true, .error = ProgramError::kNone};
+  return {};
 }
 
 std::expected<Program, ProgramError>
 Program::create(std::span<const uint8_t> code)
 {
   const auto result = validate(code);
-  if (!result.ok) {
-    return std::unexpected(result.error);
+  if (!result.has_value()) {
+    return std::unexpected(result.error());
   }
 
   Program program;
@@ -288,8 +285,8 @@ Program::create(std::span<const uint8_t> code)
   // not guest-addressable and cannot be modified after validation.
   for (size_t offset = 0; offset < code.size(); offset += kInstructionBytes) {
     const DecodeResult result = decode_instruction(load_u32_le(code, offset));
-    assert(result.ok);
-    program.instructions_.push_back(result.instruction);
+    assert(result.has_value());
+    program.instructions_.push_back(*result);
   }
   return program;
 }

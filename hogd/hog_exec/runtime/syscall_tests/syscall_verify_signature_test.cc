@@ -43,7 +43,7 @@ message_of(size_t len)
   return message;
 }
 
-std::pair<HostFnStatus<SyscallErrorCode>, WrappedGasAmount>
+SyscallInnerResult
 verify(CryptographicScheme scheme, std::span<const std::byte> signature,
        std::span<const std::byte> public_key,
        std::span<const std::byte> message, GasAmount gas = kPlentyOfGas)
@@ -54,9 +54,8 @@ verify(CryptographicScheme scheme, std::span<const std::byte> signature,
 }
 
 void
-expect_code(
-    const std::pair<HostFnStatus<SyscallErrorCode>, WrappedGasAmount> &result,
-    SyscallErrorCode code, GasAmount charged)
+expect_code(const SyscallInnerResult &result, SyscallErrorCode code,
+            GasAmount charged)
 {
   ASSERT_TRUE(result.first.has_value());
   EXPECT_EQ(*result.first, code);

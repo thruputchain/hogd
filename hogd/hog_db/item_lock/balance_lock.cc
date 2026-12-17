@@ -81,6 +81,18 @@ BalanceLock::try_atomic_change_lock(const Balance *before, const Balance *after,
   return 0;
 }
 
+HogDbStatus<void>
+BalanceLock::admit_first_committed_credit(int128_t delta,
+                                          const LockContext &ctx) const
+{
+  CHECK_GT(delta, 0);
+  auto snapshot_value = snapshot_balance_.snapshot_value();
+  if (overflowing_add(snapshot_value.value_or(0), delta).second) {
+    return ctx.conflict(DbConflictCode::Overflow);
+  }
+  return {};
+}
+
 void
 BalanceLock::add_committed_credit(int128_t delta)
 {
@@ -175,7 +187,7 @@ BalanceLock::stage_committed_changes(const LockContext &ctx,
     // NativeTokenAge's first XDR field, and
     // read_address_average_native_token_age reconstructs it from the key.
     auto age_buf = x23::serialize(age);
-    changes.put(native_token_age_key, 0,
+    changes.put(native_token_age_key, kNativeTokenAgeRow,
                 std::as_bytes(std::span(age_buf)).subspan(kAddressSize));
   }
 

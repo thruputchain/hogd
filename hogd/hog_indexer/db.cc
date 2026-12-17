@@ -62,7 +62,6 @@
 #include "pagination.hh"
 #include "transaction.hh"
 #include "types.hh"
-#include "x23/async.h"
 #include "x23/fastclock.h"
 #include "x23/serialize.h"
 #include "x23/vec.h"
@@ -1291,22 +1290,21 @@ IndexDB::initialize_epoch(const IndexerOutboxOrigin &origin)
   return epoch_success(IndexerEpochOutcome::IndexerEpochInitialized, progress);
 }
 
-x23::Async<IndexerBlockApplyResult>
-IndexDB::apply_committed_block(IndexerOutboxOrigin origin,
-                               IndexerCommittedBlock block)
+IndexerBlockApplyResult
+IndexDB::apply_committed_block(const IndexerOutboxOrigin &origin,
+                               const IndexerCommittedBlock &block)
 {
   {
     std::lock_guard g(ingest_mutex_);
     if (!is_open()) {
-      co_return apply_failure(
+      return apply_failure(
           IndexerBlockApplyOutcome::IndexerBlockInternalFailure,
           "indexer database is not open");
     }
     if (!durable_progress_ || !xdr_equal(durable_progress_->origin, origin)) {
-      co_return apply_failure(
-          IndexerBlockApplyOutcome::IndexerBlockOriginMismatch,
-          durable_progress_ ? "outbox origin mismatch"
-                            : "outbox epoch is uninitialized");
+      return apply_failure(IndexerBlockApplyOutcome::IndexerBlockOriginMismatch,
+                           durable_progress_ ? "outbox origin mismatch"
+                                             : "outbox epoch is uninitialized");
     }
   }
   if (apply_validation_test_hook_) {
@@ -1314,15 +1312,14 @@ IndexDB::apply_committed_block(IndexerOutboxOrigin origin,
   }
   try {
     if (auto valid = check_committed_block_shape(block); !valid) {
-      co_return apply_failure(
+      return apply_failure(
           IndexerBlockApplyOutcome::IndexerBlockContentConflict, valid.error());
     }
-    co_return apply_validated_committed_block(origin, block);
+    return apply_validated_committed_block(origin, block);
   } catch (const std::exception &e) {
     error("failed to validate/apply committed indexer block: {}", e.what());
-    co_return apply_failure(
-        IndexerBlockApplyOutcome::IndexerBlockInternalFailure,
-        "internal committed block failure");
+    return apply_failure(IndexerBlockApplyOutcome::IndexerBlockInternalFailure,
+                         "internal committed block failure");
   }
 }
 

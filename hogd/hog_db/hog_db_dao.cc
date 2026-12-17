@@ -200,7 +200,7 @@ HogDbDAO::read_address_average_native_token_age(const Address &addr)
 {
   auto key = make_address_key(addr, Prefix::kNativeTokenAge);
   HogDbStatus<OwningSpan<const std::byte>> raw =
-      db_.get_if_type(std::as_bytes(std::span(key)), 0);
+      db_.get_if_type(std::as_bytes(std::span(key)), kNativeTokenAgeRow);
   if (!raw)
     return raw.error();
 
@@ -429,7 +429,8 @@ HogDbDAO::write_address_average_native_token_age(const NativeTokenAge &age)
   // reconstructs it from the key.
   auto buf = x23::serialize(age);
   auto value = std::span(buf).subspan(kAddressSize);
-  auto ret = db_.put(std::as_bytes(std::span(key)), 0, std::as_bytes(value));
+  auto ret = db_.put(std::as_bytes(std::span(key)), kNativeTokenAgeRow,
+                     std::as_bytes(value));
   update_invariants_post(key, before_item);
   return ret;
 }
@@ -626,6 +627,40 @@ HogDbDAO::write_contract_code(const SHA256Hash &hash,
   return ret;
 }
 
+HogDbStatus<uint64_t>
+HogDbDAO::read_contract_refcount(const SHA256Hash &hash)
+{
+  auto key = make_contract_refcount_key(hash);
+  auto item = db_.get(std::as_bytes(std::span(key)));
+  if (!item) {
+    if (item.error() == HogDbCode::kNotFound)
+      return uint64_t{0};
+    return item.error();
+  }
+  // Only hog_db writes refcount rows, so a row of another type or width is
+  // corruption rather than a caller error.
+  return contract_refcount_from_item(item->type, item->value);
+}
+
+HogDbStatus<void>
+HogDbDAO::write_contract_refcount(const SHA256Hash &hash, uint64_t count)
+{
+  auto key = make_contract_refcount_key(hash);
+  auto key_span = std::as_bytes(std::span(key));
+
+  auto before_item = get_before_item(key_span);
+  HogDbStatus<void> ret;
+  if (count == 0) {
+    ret = db_.remove(key_span);
+  }
+  else {
+    auto encoded = contract_refcount_to_bytes(count);
+    ret = db_.put(key_span, kContractRefcount, encoded);
+  }
+  update_invariants_post(key_span, before_item);
+  return ret;
+}
+
 HogDbStatus<void>
 HogDbDAO::write_nnint128(const ItemKey &key, int128_t val)
 {
@@ -775,8 +810,10 @@ HogDbDAO::get_charged_storage_cost_and_cache_data(
   }
   case ItemKeyType::kItemKeyTypeContractCode:
   case ItemKeyType::kItemKeyTypeContractRefcount:
-    // these keys are not charged: storage costs for contracts are charged on
-    // the deployment entries
+  case ItemKeyType::kItemKeyTypeOutbox:
+    // These keys are not charged. Storage costs for contracts are charged on
+    // the deployment entries. Outboxes are never written to the DB and carry
+    // no storage cost: every block starts from an empty outbox.
     return HogDbError(HogDbCode::kNotFound);
   }
   error("unknown item key type: {}", std::to_underlying(key.key_type()));

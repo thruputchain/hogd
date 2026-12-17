@@ -7,7 +7,6 @@
 
 #include <algorithm>
 #include <cstddef>
-#include <limits>
 #include <memory>
 #include <optional>
 #include <unordered_map>
@@ -90,8 +89,6 @@ protected:
           kContractAddress);
 
   std::unique_ptr<RuntimeContext> runtime_context_;
-
-  uint64_t nonce_ = 0;
 };
 
 // Stock genesis, which is what every test here wants unless it is pinning
@@ -159,12 +156,10 @@ private:
 TEST_F(SyscallMiscTests, InvokeTestGetReturnBeforeReturnBufferSet)
 {
   auto handler = make_new_system_call_handler(
-      Transaction{
-          .invocation = client_.make_invocation<
-              u8"test_get_return_before_return_buffer_set">(kDefaultMaxTxGas),
-          .uniquifier = Uniquifier{.block_expiry_height =
-                                       std::numeric_limits<BlockHeight>::max(),
-                                   .nonce = nonce_++}},
+      Transaction{.invocation = client_.make_invocation<
+                      u8"test_get_return_before_return_buffer_set">(
+                      kDefaultMaxTxGas),
+                  .uniquifier = make_new_uniquifier()},
       *runtime_context_);
   ASSERT_TRUE(handler.root_invoke()().is_root_success());
 }
@@ -177,10 +172,7 @@ TEST_F(SyscallMiscTests, InvokeTestGetReturnAfterFault)
       Transaction{.invocation =
                       client_.make_invocation<u8"test_get_return_after_fault">(
                           kDefaultMaxTxGas, kTargetAddress),
-                  .uniquifier =
-                      Uniquifier{.block_expiry_height =
-                                     std::numeric_limits<BlockHeight>::max(),
-                                 .nonce = nonce_++}},
+                  .uniquifier = make_new_uniquifier()},
       *runtime_context_);
   ASSERT_TRUE(handler.root_invoke()().is_root_success());
 }
@@ -193,10 +185,7 @@ TEST_F(SyscallMiscTests, TestGetMsgSenderRoot)
       Transaction{.invocation =
                       client_.make_invocation<u8"test_get_msg_sender_root">(
                           kDefaultMaxTxGas),
-                  .uniquifier =
-                      Uniquifier{.block_expiry_height =
-                                     std::numeric_limits<BlockHeight>::max(),
-                                 .nonce = nonce_++}},
+                  .uniquifier = make_new_uniquifier()},
       *runtime_context_);
   ASSERT_TRUE(handler.root_invoke()().is_root_success());
 }
@@ -210,9 +199,7 @@ TEST_F(SyscallMiscTests, TestInvokeContractNotFound)
           .invocation =
               client_.make_invocation<u8"test_invoke_contract_not_found">(
                   kDefaultMaxTxGas),
-          .uniquifier = Uniquifier{.block_expiry_height =
-                                       std::numeric_limits<BlockHeight>::max(),
-                                   .nonce = nonce_++}},
+          .uniquifier = make_new_uniquifier()},
       *runtime_context_);
   ASSERT_TRUE(handler.root_invoke()().is_root_success());
 }
@@ -227,10 +214,7 @@ TEST_F(SyscallMiscTests, TestInvokeFrameReverted)
       Transaction{.invocation =
                       client_.make_invocation<u8"test_invoke_frame_reverted">(
                           kDefaultMaxTxGas, kTargetAddress),
-                  .uniquifier =
-                      Uniquifier{.block_expiry_height =
-                                     std::numeric_limits<BlockHeight>::max(),
-                                 .nonce = nonce_++}},
+                  .uniquifier = make_new_uniquifier()},
       *runtime_context_);
   ASSERT_TRUE(handler.root_invoke()().is_root_success());
 }
@@ -243,10 +227,7 @@ TEST_F(SyscallMiscTests, TestVerifySigBadScheme)
       Transaction{.invocation =
                       client_.make_invocation<u8"test_verify_sig_bad_scheme">(
                           kDefaultMaxTxGas),
-                  .uniquifier =
-                      Uniquifier{.block_expiry_height =
-                                     std::numeric_limits<BlockHeight>::max(),
-                                 .nonce = nonce_++}},
+                  .uniquifier = make_new_uniquifier()},
       *runtime_context_);
   ASSERT_TRUE(handler.root_invoke()().is_root_success());
 }
@@ -259,10 +240,7 @@ TEST_F(SyscallMiscTests, TestVerifySigBadKeySize)
       Transaction{.invocation =
                       client_.make_invocation<u8"test_verify_sig_bad_key_size">(
                           kDefaultMaxTxGas),
-                  .uniquifier =
-                      Uniquifier{.block_expiry_height =
-                                     std::numeric_limits<BlockHeight>::max(),
-                                 .nonce = nonce_++}},
+                  .uniquifier = make_new_uniquifier()},
       *runtime_context_);
   ASSERT_TRUE(handler.root_invoke()().is_root_success());
 }
@@ -276,9 +254,7 @@ TEST_F(SyscallMiscTests, TestVerifySigBadSignature)
           .invocation =
               client_.make_invocation<u8"test_verify_sig_bad_signature">(
                   kDefaultMaxTxGas),
-          .uniquifier = Uniquifier{.block_expiry_height =
-                                       std::numeric_limits<BlockHeight>::max(),
-                                   .nonce = nonce_++}},
+          .uniquifier = make_new_uniquifier()},
       *runtime_context_);
   ASSERT_TRUE(handler.root_invoke()().is_root_success());
 }
@@ -292,9 +268,7 @@ TEST_F(SyscallMiscTests, TestBsGetLenKeyNotExist)
           .invocation =
               client_.make_invocation<u8"test_bs_get_len_key_not_exist">(
                   kDefaultMaxTxGas),
-          .uniquifier = Uniquifier{.block_expiry_height =
-                                       std::numeric_limits<BlockHeight>::max(),
-                                   .nonce = nonce_++}},
+          .uniquifier = make_new_uniquifier()},
       *runtime_context_);
   ASSERT_TRUE(handler.root_invoke()().is_root_success());
 }
@@ -307,10 +281,7 @@ TEST_F(SyscallMiscTests, TestBsGetLenWrongType)
       Transaction{.invocation =
                       client_.make_invocation<u8"test_bs_get_len_wrong_type">(
                           kDefaultMaxTxGas),
-                  .uniquifier =
-                      Uniquifier{.block_expiry_height =
-                                     std::numeric_limits<BlockHeight>::max(),
-                                 .nonce = nonce_++}},
+                  .uniquifier = make_new_uniquifier()},
       *runtime_context_);
   ASSERT_TRUE(handler.root_invoke()().is_root_success());
 }
@@ -323,10 +294,7 @@ TEST_F(SyscallMiscTests, TestBsGetKeyNotExist)
       Transaction{.invocation =
                       client_.make_invocation<u8"test_bs_get_key_not_exist">(
                           kDefaultMaxTxGas),
-                  .uniquifier =
-                      Uniquifier{.block_expiry_height =
-                                     std::numeric_limits<BlockHeight>::max(),
-                                 .nonce = nonce_++}},
+                  .uniquifier = make_new_uniquifier()},
       *runtime_context_);
   ASSERT_TRUE(handler.root_invoke()().is_root_success());
 }
@@ -339,10 +307,7 @@ TEST_F(SyscallMiscTests, TestBsGetWrongType)
       Transaction{.invocation =
                       client_.make_invocation<u8"test_bs_get_wrong_type">(
                           kDefaultMaxTxGas),
-                  .uniquifier =
-                      Uniquifier{.block_expiry_height =
-                                     std::numeric_limits<BlockHeight>::max(),
-                                 .nonce = nonce_++}},
+                  .uniquifier = make_new_uniquifier()},
       *runtime_context_);
   ASSERT_TRUE(handler.root_invoke()().is_root_success());
 }
@@ -355,10 +320,7 @@ TEST_F(SyscallMiscTestsBytestringLen1024, TestBsSetTooLong)
       Transaction{.invocation =
                       client_.make_invocation<u8"test_bs_set_too_long">(
                           kDefaultMaxTxGas),
-                  .uniquifier =
-                      Uniquifier{.block_expiry_height =
-                                     std::numeric_limits<BlockHeight>::max(),
-                                 .nonce = nonce_++}},
+                  .uniquifier = make_new_uniquifier()},
       *runtime_context_);
   ASSERT_TRUE(handler.root_invoke()().is_root_success());
 }
@@ -371,10 +333,7 @@ TEST_F(SyscallMiscTests, TestNnintGetKeyNotExist)
       Transaction{.invocation =
                       client_.make_invocation<u8"test_nnint_get_key_not_exist">(
                           kDefaultMaxTxGas),
-                  .uniquifier =
-                      Uniquifier{.block_expiry_height =
-                                     std::numeric_limits<BlockHeight>::max(),
-                                 .nonce = nonce_++}},
+                  .uniquifier = make_new_uniquifier()},
       *runtime_context_);
   ASSERT_TRUE(handler.root_invoke()().is_root_success());
 }
@@ -387,10 +346,7 @@ TEST_F(SyscallMiscTests, TestNnintGetWrongType)
       Transaction{.invocation =
                       client_.make_invocation<u8"test_nnint_get_wrong_type">(
                           kDefaultMaxTxGas),
-                  .uniquifier =
-                      Uniquifier{.block_expiry_height =
-                                     std::numeric_limits<BlockHeight>::max(),
-                                 .nonce = nonce_++}},
+                  .uniquifier = make_new_uniquifier()},
       *runtime_context_);
   ASSERT_TRUE(handler.root_invoke()().is_root_success());
 }
@@ -403,10 +359,7 @@ TEST_F(SyscallMiscTests, TestNnintSetAddNegative)
       Transaction{.invocation =
                       client_.make_invocation<u8"test_nnint_set_add_negative">(
                           kDefaultMaxTxGas),
-                  .uniquifier =
-                      Uniquifier{.block_expiry_height =
-                                     std::numeric_limits<BlockHeight>::max(),
-                                 .nonce = nonce_++}},
+                  .uniquifier = make_new_uniquifier()},
       *runtime_context_);
   ASSERT_TRUE(handler.root_invoke()().is_root_success());
 }
@@ -419,10 +372,7 @@ TEST_F(SyscallMiscTests, TestRcqInsertTooLarge)
       Transaction{.invocation =
                       client_.make_invocation<u8"test_rcq_insert_too_large">(
                           kDefaultMaxTxGas),
-                  .uniquifier =
-                      Uniquifier{.block_expiry_height =
-                                     std::numeric_limits<BlockHeight>::max(),
-                                 .nonce = nonce_++}},
+                  .uniquifier = make_new_uniquifier()},
       *runtime_context_);
   ASSERT_TRUE(handler.root_invoke()().is_root_success());
 }
@@ -436,9 +386,7 @@ TEST_F(SyscallMiscTests, TestRcqInsertOverBytestring)
           .invocation =
               client_.make_invocation<u8"test_rcq_insert_over_bytestring">(
                   kDefaultMaxTxGas),
-          .uniquifier = Uniquifier{.block_expiry_height =
-                                       std::numeric_limits<BlockHeight>::max(),
-                                   .nonce = nonce_++}},
+          .uniquifier = make_new_uniquifier()},
       *runtime_context_);
   ASSERT_TRUE(handler.root_invoke()().is_root_success());
 }
@@ -451,10 +399,7 @@ TEST_F(SyscallMiscTests, TestRcqConsumeEmpty)
       Transaction{.invocation =
                       client_.make_invocation<u8"test_rcq_consume_empty">(
                           kDefaultMaxTxGas),
-                  .uniquifier =
-                      Uniquifier{.block_expiry_height =
-                                     std::numeric_limits<BlockHeight>::max(),
-                                 .nonce = nonce_++}},
+                  .uniquifier = make_new_uniquifier()},
       *runtime_context_);
   ASSERT_TRUE(handler.root_invoke()().is_root_success());
 }
@@ -467,10 +412,7 @@ TEST_F(SyscallMiscTests, TestRcqConsumeWrongType)
       Transaction{.invocation =
                       client_.make_invocation<u8"test_rcq_consume_wrong_type">(
                           kDefaultMaxTxGas),
-                  .uniquifier =
-                      Uniquifier{.block_expiry_height =
-                                     std::numeric_limits<BlockHeight>::max(),
-                                 .nonce = nonce_++}},
+                  .uniquifier = make_new_uniquifier()},
       *runtime_context_);
   ASSERT_TRUE(handler.root_invoke()().is_root_success());
 }
@@ -483,10 +425,7 @@ TEST_F(SyscallMiscTests, TestLogEventDataTooLong)
       Transaction{.invocation =
                       client_.make_invocation<u8"test_log_event_data_too_long">(
                           kDefaultMaxTxGas),
-                  .uniquifier =
-                      Uniquifier{.block_expiry_height =
-                                     std::numeric_limits<BlockHeight>::max(),
-                                 .nonce = nonce_++}},
+                  .uniquifier = make_new_uniquifier()},
       *runtime_context_);
   ASSERT_TRUE(handler.root_invoke()().is_root_success());
 }
@@ -500,9 +439,7 @@ TEST_F(SyscallMiscTests, TestLogEventNoncontinuousTopics)
           .invocation =
               client_.make_invocation<u8"test_log_event_noncontinuous_topics">(
                   kDefaultMaxTxGas),
-          .uniquifier = Uniquifier{.block_expiry_height =
-                                       std::numeric_limits<BlockHeight>::max(),
-                                   .nonce = nonce_++}},
+          .uniquifier = make_new_uniquifier()},
       *runtime_context_);
   ASSERT_TRUE(handler.root_invoke()().is_root_success());
 }
@@ -515,10 +452,7 @@ TEST_F(SyscallMiscTests, TestSha256UpdateNoBuffer)
       Transaction{.invocation =
                       client_.make_invocation<u8"test_sha256_update_no_buffer">(
                           kDefaultMaxTxGas),
-                  .uniquifier =
-                      Uniquifier{.block_expiry_height =
-                                     std::numeric_limits<BlockHeight>::max(),
-                                 .nonce = nonce_++}},
+                  .uniquifier = make_new_uniquifier()},
       *runtime_context_);
   ASSERT_TRUE(handler.root_invoke()().is_root_success());
 }
@@ -532,9 +466,7 @@ TEST_F(SyscallMiscTestsEightHashBuffers, TestSha256UpdateTooManyBuffers)
           .invocation =
               client_.make_invocation<u8"test_sha256_update_too_many_buffers">(
                   kDefaultMaxTxGas),
-          .uniquifier = Uniquifier{.block_expiry_height =
-                                       std::numeric_limits<BlockHeight>::max(),
-                                   .nonce = nonce_++}},
+          .uniquifier = make_new_uniquifier()},
       *runtime_context_);
   ASSERT_TRUE(handler.root_invoke()().is_root_success());
 }
@@ -548,9 +480,7 @@ TEST_F(SyscallMiscTests, TestSha256FinalizeNoBuffer)
           .invocation =
               client_.make_invocation<u8"test_sha256_finalize_no_buffer">(
                   kDefaultMaxTxGas),
-          .uniquifier = Uniquifier{.block_expiry_height =
-                                       std::numeric_limits<BlockHeight>::max(),
-                                   .nonce = nonce_++}},
+          .uniquifier = make_new_uniquifier()},
       *runtime_context_);
   ASSERT_TRUE(handler.root_invoke()().is_root_success());
 }
@@ -563,10 +493,7 @@ TEST_F(SyscallMiscTests, TestSha256FinalizeDouble)
       Transaction{.invocation =
                       client_.make_invocation<u8"test_sha256_finalize_double">(
                           kDefaultMaxTxGas),
-                  .uniquifier =
-                      Uniquifier{.block_expiry_height =
-                                     std::numeric_limits<BlockHeight>::max(),
-                                 .nonce = nonce_++}},
+                  .uniquifier = make_new_uniquifier()},
       *runtime_context_);
   ASSERT_TRUE(handler.root_invoke()().is_root_success());
 }
@@ -579,10 +506,7 @@ TEST_F(SyscallMiscTests, TestGetTxStatsInvalid)
       Transaction{.invocation =
                       client_.make_invocation<u8"test_get_tx_stats_invalid">(
                           kDefaultMaxTxGas),
-                  .uniquifier =
-                      Uniquifier{.block_expiry_height =
-                                     std::numeric_limits<BlockHeight>::max(),
-                                 .nonce = nonce_++}},
+                  .uniquifier = make_new_uniquifier()},
       *runtime_context_);
   ASSERT_TRUE(handler.root_invoke()().is_root_success());
 }
@@ -595,10 +519,7 @@ TEST_F(SyscallMiscTests, TestChangePubkeyIndexOob)
       Transaction{.invocation =
                       client_.make_invocation<u8"test_change_pubkey_index_oob">(
                           kDefaultMaxTxGas),
-                  .uniquifier =
-                      Uniquifier{.block_expiry_height =
-                                     std::numeric_limits<BlockHeight>::max(),
-                                 .nonce = nonce_++}},
+                  .uniquifier = make_new_uniquifier()},
       *runtime_context_);
   ASSERT_TRUE(handler.root_invoke()().is_root_success());
 }
@@ -612,9 +533,7 @@ TEST_F(SyscallMiscTests, TestDeployContractNotAvailable)
           .invocation =
               client_.make_invocation<u8"test_deploy_contract_not_available">(
                   kDefaultMaxTxGas),
-          .uniquifier = Uniquifier{.block_expiry_height =
-                                       std::numeric_limits<BlockHeight>::max(),
-                                   .nonce = nonce_++}},
+          .uniquifier = make_new_uniquifier()},
       *runtime_context_);
   ASSERT_TRUE(handler.root_invoke()().is_root_success());
 }
@@ -630,10 +549,7 @@ TEST_F(SyscallMiscTests, TestReturnBufferTooLong)
                       client_.make_invocation<u8"test_return_buffer_too_long">(
                           kDefaultMaxTxGas, kTargetAddress,
                           NetworkConfigParams{}.max_return_buffer_len),
-                  .uniquifier =
-                      Uniquifier{.block_expiry_height =
-                                     std::numeric_limits<BlockHeight>::max(),
-                                 .nonce = nonce_++}},
+                  .uniquifier = make_new_uniquifier()},
       *runtime_context_);
   ASSERT_TRUE(handler.root_invoke()().is_root_success());
 }
@@ -649,10 +565,7 @@ TEST_F(SyscallMiscTests, TestReturnBufferExactMax)
                       client_.make_invocation<u8"test_return_buffer_exact_max">(
                           kDefaultMaxTxGas, kTargetAddress,
                           NetworkConfigParams{}.max_return_buffer_len),
-                  .uniquifier =
-                      Uniquifier{.block_expiry_height =
-                                     std::numeric_limits<BlockHeight>::max(),
-                                 .nonce = nonce_++}},
+                  .uniquifier = make_new_uniquifier()},
       *runtime_context_);
   ASSERT_TRUE(handler.root_invoke()().is_root_success());
 }
@@ -667,14 +580,10 @@ TEST_F(SyscallMiscTests, TestDeployContractAlreadyDeployed)
   auto contract_hash = sha256(*contract);
 
   auto handler = make_new_system_call_handler(
-      Transaction{
-          .invocation =
-              client_
-                  .make_invocation<u8"test_deploy_contract_already_deployed">(
+      Transaction{.invocation = client_.make_invocation<
+                      u8"test_deploy_contract_already_deployed">(
                       kDefaultMaxTxGas, contract_hash),
-          .uniquifier = Uniquifier{.block_expiry_height =
-                                       std::numeric_limits<BlockHeight>::max(),
-                                   .nonce = nonce_++}},
+                  .uniquifier = make_new_uniquifier()},
       *runtime_context_);
   ASSERT_TRUE(handler.root_invoke()().is_root_success());
 }
@@ -687,10 +596,7 @@ TEST_F(SyscallMiscTests, TestInvokeInvalidFlags)
       Transaction{.invocation =
                       client_.make_invocation<u8"test_invoke_invalid_flags">(
                           kDefaultMaxTxGas),
-                  .uniquifier =
-                      Uniquifier{.block_expiry_height =
-                                     std::numeric_limits<BlockHeight>::max(),
-                                 .nonce = nonce_++}},
+                  .uniquifier = make_new_uniquifier()},
       *runtime_context_);
   ASSERT_TRUE(handler.root_invoke()().is_root_success());
 }
@@ -706,9 +612,7 @@ TEST_F(SyscallMiscTests, TestWriteSyscallInReadOnly)
           .invocation =
               client_.make_invocation<u8"test_write_syscall_in_read_only">(
                   kDefaultMaxTxGas, kTargetAddress),
-          .uniquifier = Uniquifier{.block_expiry_height =
-                                       std::numeric_limits<BlockHeight>::max(),
-                                   .nonce = nonce_++}},
+          .uniquifier = make_new_uniquifier()},
       *runtime_context_);
   ASSERT_TRUE(handler.root_invoke()().is_root_success());
 }
@@ -728,9 +632,7 @@ TEST_F(SyscallMiscTests, InvokeNoReturnSyscall)
           .invocation =
               client_.make_invocation<u8"test_invoke_no_return_syscall">(
                   kDefaultMaxTxGas, kTargetAddress),
-          .uniquifier = Uniquifier{.block_expiry_height =
-                                       std::numeric_limits<BlockHeight>::max(),
-                                   .nonce = nonce_++}},
+          .uniquifier = make_new_uniquifier()},
       *runtime_context_);
   ASSERT_TRUE(handler.root_invoke()().is_root_success());
 }
@@ -746,10 +648,7 @@ TEST_F(SyscallMiscTests, InvokePanicFaults)
       Transaction{.invocation =
                       client_.make_invocation<u8"test_invoke_panic_faults">(
                           kDefaultMaxTxGas, kTargetAddress),
-                  .uniquifier =
-                      Uniquifier{.block_expiry_height =
-                                     std::numeric_limits<BlockHeight>::max(),
-                                 .nonce = nonce_++}},
+                  .uniquifier = make_new_uniquifier()},
       *runtime_context_);
   ASSERT_TRUE(handler.root_invoke()().is_root_success());
 }
@@ -765,9 +664,7 @@ TEST_F(SyscallMiscTests, TestReturnMisalignedAuthTokens)
           .invocation =
               client_.make_invocation<u8"test_return_misaligned_auth_tokens">(
                   kDefaultMaxTxGas, kTargetAddress),
-          .uniquifier = Uniquifier{.block_expiry_height =
-                                       std::numeric_limits<BlockHeight>::max(),
-                                   .nonce = nonce_++}},
+          .uniquifier = make_new_uniquifier()},
       *runtime_context_);
   ASSERT_TRUE(handler.root_invoke()().is_root_success());
 }
@@ -781,9 +678,7 @@ TEST_F(SyscallMiscTests, TestReturnRevertWithAuthTokens)
           .invocation =
               client_.make_invocation<u8"test_return_revert_with_auth_tokens">(
                   kDefaultMaxTxGas, kTargetAddress),
-          .uniquifier = Uniquifier{.block_expiry_height =
-                                       std::numeric_limits<BlockHeight>::max(),
-                                   .nonce = nonce_++}},
+          .uniquifier = make_new_uniquifier()},
       *runtime_context_);
   ASSERT_TRUE(handler.root_invoke()().is_root_success());
 }
@@ -797,9 +692,7 @@ TEST_F(SyscallMiscTests, TestReturnWithEmptyAuthTokens)
           .invocation =
               client_.make_invocation<u8"test_return_with_empty_auth_tokens">(
                   kDefaultMaxTxGas, kTargetAddress),
-          .uniquifier = Uniquifier{.block_expiry_height =
-                                       std::numeric_limits<BlockHeight>::max(),
-                                   .nonce = nonce_++}},
+          .uniquifier = make_new_uniquifier()},
       *runtime_context_);
   ASSERT_TRUE(handler.root_invoke()().is_root_success());
 }
@@ -813,9 +706,7 @@ TEST_F(SyscallMiscTests, TestReturnWithAuthTokenIds)
           .invocation =
               client_.make_invocation<u8"test_return_with_auth_token_ids">(
                   kDefaultMaxTxGas, kTargetAddress),
-          .uniquifier = Uniquifier{.block_expiry_height =
-                                       std::numeric_limits<BlockHeight>::max(),
-                                   .nonce = nonce_++}},
+          .uniquifier = make_new_uniquifier()},
       *runtime_context_);
   ASSERT_TRUE(handler.root_invoke()().is_root_success());
 }
@@ -834,10 +725,7 @@ TEST_F(SyscallMiscTests, RcqReadCapPrecedence)
                         client_.make_invocation<u8"internal_rcq_obs_cap_seed">(
                             kDefaultMaxTxGas,
                             uint32_t{kMaxConcurrentRcqReadsPerTx + 1}),
-                    .uniquifier =
-                        Uniquifier{.block_expiry_height =
-                                       std::numeric_limits<BlockHeight>::max(),
-                                   .nonce = nonce_++}},
+                    .uniquifier = make_new_uniquifier()},
         *runtime_context_);
     ASSERT_TRUE(handler.root_invoke()().is_root_success());
     // Commit so the reading transaction observes the entries as concurrent.
@@ -845,12 +733,11 @@ TEST_F(SyscallMiscTests, RcqReadCapPrecedence)
   }
 
   auto handler = make_new_system_call_handler(
-      Transaction{
-          .invocation = client_.make_invocation<u8"test_rcq_cap_precedence">(
-              kDefaultMaxTxGas, uint32_t{kMaxConcurrentRcqReadsPerTx}),
-          .uniquifier = Uniquifier{.block_expiry_height =
-                                       std::numeric_limits<BlockHeight>::max(),
-                                   .nonce = nonce_++}},
+      Transaction{.invocation =
+                      client_.make_invocation<u8"test_rcq_cap_precedence">(
+                          kDefaultMaxTxGas,
+                          uint32_t{kMaxConcurrentRcqReadsPerTx}),
+                  .uniquifier = make_new_uniquifier()},
       *runtime_context_);
   ASSERT_TRUE(handler.root_invoke()().is_root_success());
 }
@@ -864,10 +751,7 @@ TEST_F(SyscallMiscTests, GetReturnedBufferNoBufferBeatsMisaligned)
       Transaction{.invocation = client_.make_invocation<
                       u8"test_get_returned_buffer_no_buffer_beats_misaligned">(
                       kDefaultMaxTxGas),
-                  .uniquifier =
-                      Uniquifier{.block_expiry_height =
-                                     std::numeric_limits<BlockHeight>::max(),
-                                 .nonce = nonce_++}},
+                  .uniquifier = make_new_uniquifier()},
       *runtime_context_);
   ASSERT_TRUE(handler.root_invoke()().is_root_success());
 }
@@ -882,10 +766,7 @@ TEST_F(SyscallMiscTests, InvokeUnownedTokenLosesToReentrance)
       Transaction{.invocation = client_.make_invocation<
                       u8"test_invoke_unowned_token_loses_to_reentrance">(
                       kDefaultMaxTxGas),
-                  .uniquifier =
-                      Uniquifier{.block_expiry_height =
-                                     std::numeric_limits<BlockHeight>::max(),
-                                 .nonce = nonce_++}},
+                  .uniquifier = make_new_uniquifier()},
       *runtime_context_);
   ASSERT_TRUE(handler.root_invoke()().is_root_success());
 }
@@ -901,10 +782,7 @@ TEST_F(SyscallMiscTests, ReadOnlyFaultBeatsReadOnlyRejection)
       Transaction{.invocation = client_.make_invocation<
                       u8"test_readonly_fault_beats_readonly_rejection">(
                       kDefaultMaxTxGas, kTargetAddress),
-                  .uniquifier =
-                      Uniquifier{.block_expiry_height =
-                                     std::numeric_limits<BlockHeight>::max(),
-                                 .nonce = nonce_++}},
+                  .uniquifier = make_new_uniquifier()},
       *runtime_context_);
   ASSERT_TRUE(handler.root_invoke()().is_root_success());
 }
@@ -916,9 +794,7 @@ TEST_F(SyscallMiscTests, OobSyscallArgumentIncrementsSyscallFaultCount)
           .invocation =
               client_.make_invocation<u8"internal_bytestring_set_oob_key">(
                   kDefaultMaxTxGas),
-          .uniquifier = Uniquifier{.block_expiry_height =
-                                       std::numeric_limits<BlockHeight>::max(),
-                                   .nonce = nonce_++}},
+          .uniquifier = make_new_uniquifier()},
       *runtime_context_);
   handler.enable_transaction_stats();
   ASSERT_TRUE(handler.root_invoke()().is_root_success());
@@ -943,10 +819,7 @@ TEST_F(SyscallMiscTests, RootInvokeOfEntrypointWithoutReturnSyscallAborts)
                           .gas_limit = 100'000,
                           .calldata = Calldata{},
                       },
-                  .uniquifier =
-                      Uniquifier{.block_expiry_height =
-                                     std::numeric_limits<BlockHeight>::max(),
-                                 .nonce = nonce_++}},
+                  .uniquifier = make_new_uniquifier()},
       *runtime_context_);
   auto result = handler.root_invoke()();
   ASSERT_TRUE(result.is_root_success());
@@ -1028,13 +901,10 @@ TEST_F(SyscallMiscTestsDepthOne, MisalignedAuthTokensBeatDepth)
   deploy_target();
 
   auto handler = make_new_system_call_handler(
-      Transaction{
-          .invocation = client_.make_invocation<
-              u8"test_invoke_misaligned_tokens_beat_depth">(kDefaultMaxTxGas,
-                                                            kTargetAddress),
-          .uniquifier = Uniquifier{.block_expiry_height =
-                                       std::numeric_limits<BlockHeight>::max(),
-                                   .nonce = nonce_++}},
+      Transaction{.invocation = client_.make_invocation<
+                      u8"test_invoke_misaligned_tokens_beat_depth">(
+                      kDefaultMaxTxGas, kTargetAddress),
+                  .uniquifier = make_new_uniquifier()},
       *runtime_context_);
   ASSERT_TRUE(handler.root_invoke()().is_root_success());
 }
@@ -1047,10 +917,7 @@ TEST_F(SyscallMiscTestsDepthOne, DepthRefusesAnOtherwiseValidInvoke)
       Transaction{.invocation =
                       client_.make_invocation<u8"test_invoke_depth_refused">(
                           kDefaultMaxTxGas, kTargetAddress),
-                  .uniquifier =
-                      Uniquifier{.block_expiry_height =
-                                     std::numeric_limits<BlockHeight>::max(),
-                                 .nonce = nonce_++}},
+                  .uniquifier = make_new_uniquifier()},
       *runtime_context_);
   ASSERT_TRUE(handler.root_invoke()().is_root_success());
 }
