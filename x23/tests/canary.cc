@@ -85,7 +85,7 @@ canary_single(RefPtr<DestroyInhibit> di, ThreadPool &pool,
 
     co_await pool.bg();
 
-    // Check after resume — if frame was corrupted during suspend,
+    // Check after resume: if frame was corrupted during suspend,
     // these will be wrong
     check_canaries(c1, c2, c3, c4, c5, c6, c7, c8, "after bg()");
   }

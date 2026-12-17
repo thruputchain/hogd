@@ -782,7 +782,7 @@ TEST_F(ViewTest, ViewTryInvokeIgnoresSavepointDepthLimit)
 // WAI: view mode defaults missing TryInvoke bits to true, so a caller that
 // branches on the TryInvoke status sees the success branch by default and the
 // failure branch only with an explicit false bit. This divergence is deliberate
-// — see ViewingModeData::view_try_invoke_bit() in execution_mode.h.
+// (see ViewingModeData::view_try_invoke_bit() in execution_mode.h).
 TEST_F(ViewTest, ViewTryInvokeDefaultReturnsDifferentBranchThanExplicitFalse)
 {
   static constexpr ContractAddress kCallerAddr =

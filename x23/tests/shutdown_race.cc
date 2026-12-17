@@ -174,7 +174,7 @@ main(int argc, char **argv)
     // Phase 3: Let it run briefly
     poll(nullptr, 0, run_ms);
 
-    // Phase 4: Destruction mode 2 — no poison, just stop + destroy.
+    // Phase 4: Destruction mode 2 (no poison, just stop + destroy).
     // This is the most aggressive shutdown path: we rely only on the
     // stop flag.  The accept loop keeps running until ~CoroPoll resets
     // all fds.  Worker threads may be mid-getfd() (holding SharedHolder)

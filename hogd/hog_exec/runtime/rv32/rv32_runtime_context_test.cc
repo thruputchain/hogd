@@ -1779,7 +1779,7 @@ TEST_F(Rv32RuntimeContextTest, LoweredSdkArtifactSmoke)
   }
   // Read the buffer that matches the frame's discriminant. The frame output
   // is an XDR union keyed on status_code, so accessing return_buffer() on an
-  // Abort frame (or vice versa) throws — branch on the discriminant first.
+  // Abort frame (or vice versa) throws; branch on the discriminant first.
   const auto frame_output = handler.get_most_recent_frame_output();
   const auto frame_status = frame_output.status_code();
   std::cerr << "[smoke] frame status_code=" << static_cast<int>(frame_status);
@@ -1808,7 +1808,7 @@ TEST_F(Rv32RuntimeContextTest, LoweredSdkArtifactSmoke)
   }
 
   EXPECT_TRUE(result.is_root_success())
-      << "lowered artifact did not return cleanly — check trace status above";
+      << "lowered artifact did not return cleanly; check trace status above";
 }
 
 TEST_F(Rv32RuntimeContextTest, DeleteObjectChargesStorageAccess)

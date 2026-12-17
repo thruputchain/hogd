@@ -644,7 +644,7 @@ SystemCallHandler::try_commit_transaction()
   // HogDb leaves the last savepoint for this push.
   //
   // Validation mode pushes no per-frame subtransactions, so the root frame's
-  // try_invoke_frame_count_ must still be 0 here. This is load-bearing: if a
+  // try_invoke_frame_count_ must still be 0 here. This matters: if a
   // future refactor bumps it in validation, mark_frame_as_failed on a later
   // failure path would pop_subtransactions a savepoint that was never pushed.
   assert(!std::holds_alternative<ValidationModeData>(execution_mode_data_) ||

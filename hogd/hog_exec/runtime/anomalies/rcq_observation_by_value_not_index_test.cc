@@ -229,7 +229,7 @@ TEST_F(RCQObservationByValueTest, PeekObservationSwappedToAnotherInsertedValue)
 // closes: {20} was inserted in the same block, and value-based accounting
 // treats the consume of {20} as matched.
 //
-// WAI: same reasoning as the peek case — a different proposer could order the
+// WAI: same reasoning as the peek case; a different proposer could order the
 // inserts differently, making cursor index 0 yield {20} honestly.
 TEST_F(RCQObservationByValueTest,
        DestructiveConsumeSwappedToAnotherInsertedValue)
@@ -347,7 +347,7 @@ TEST_F(RCQObservationByValueTest,
 // the later self-insert satisfies the observation in value-based accounting.
 //
 // WAI: the RCQ invariant only requires that the observed value is inserted
-// *somewhere in the block* by a committing TX — it does not require temporal
+// *somewhere in the block* by a committing TX; it does not require temporal
 // ordering.  The observer and inserter can be the same transaction.
 TEST_F(RCQObservationByValueTest, ForgedPeekSatisfiedByLaterSelfInsert)
 {
@@ -440,7 +440,7 @@ TEST_F(RCQObservationByValueTest, ForgedPeekSatisfiedByLaterSelfInsert)
 // TX_B, which executes after TX_A, inserts {42}.  The block closes because
 // {42} was inserted by a committing TX in the same block.
 //
-// WAI: the RCQ invariant does not require linearizability — the observation
+// WAI: the RCQ invariant does not require linearizability; the observation
 // only needs a matching insert somewhere in the block, regardless of
 // transaction execution order.
 TEST_F(RCQObservationByValueTest, ObserverSeesLaterInserterEntry)

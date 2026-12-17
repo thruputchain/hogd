@@ -234,7 +234,7 @@ public:
                         BlockExecutionMode::kBlockExecutionModeProposal);
 
   // Closes the current block expecting prepare_committed_changes to fail,
-  // then abandons (never commits). Asserts the DAO db hash is unchanged —
+  // then abandons (never commits). Asserts the DAO db hash is unchanged,
   // proving that block rejection before any DAO mutation is safe.
   void reject_block(BlockExecutionMode mode =
                         BlockExecutionMode::kBlockExecutionModeProposal);

@@ -153,7 +153,7 @@ BalanceLock::stage_committed_changes(const LockContext &ctx,
   CHECK_GE(value, 0);
 
   // Create the NativeTokenAge struct when the balance entry is created for the
-  // first time (not part of blockchain state — ChangeSet will skip hash element
+  // first time (not part of blockchain state; ChangeSet will skip hash element
   // construction because is_state_item returns false for kNativeTokenAge).
   if (!snapshot_balance_.snapshot_value().has_value()) {
     NativeTokenAge age = {

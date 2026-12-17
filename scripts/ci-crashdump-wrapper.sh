@@ -8,7 +8,7 @@
 # Backtraces are written to CI_BACKTRACE_DIR (default /tmp/backtraces).
 
 # During test discovery (gtest_discover_tests runs --gtest_list_tests at build
-# time), pass through directly — the background approach breaks stdout capture.
+# time), pass through directly: the background approach breaks stdout capture.
 for arg in "$@"; do
   if [ "$arg" = "--gtest_list_tests" ]; then
     exec "$@"
@@ -21,7 +21,7 @@ mkdir -p "$BT_DIR"
 
 # Run the test and a sleep timer in the background.  sleep is a direct
 # child (not inside a subshell), so `kill $SLEEP_PID` targets the sleep
-# process itself — no bash signal-deferral issues.
+# process itself; no bash signal-deferral issues.
 "$@" &
 TEST_PID=$!
 
@@ -43,7 +43,7 @@ if kill -0 "$TEST_PID" 2>/dev/null; then
     if command -v gdb >/dev/null 2>&1; then
       gdb -batch -ex 'thread apply all bt' -p "$TEST_PID" 2>&1
     else
-      echo "(gdb not installed — no backtrace available)"
+      echo "(gdb not installed; no backtrace available)"
     fi
   } >"$BT_FILE" 2>&1
   echo "timeout: backtrace saved to $BT_FILE" >&2
