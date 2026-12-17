@@ -44,6 +44,8 @@ module Hogdb.ItemChange
   , narrowAuthDataItem
     -- * Replay cache
   , ReplayCacheIt (..)
+    -- * Outboxes
+  , OutboxIt (..)
     -- * Retrocausal queues
   , RetrocausalQueueIt
   , mkRetrocausalQueueIt
@@ -69,6 +71,7 @@ module Hogdb.ItemChange
   , newContractChange
   , authDataChange
   , replayCacheChange
+  , outboxChange
   , retrocausalQueueChange
   , fromNNInt128
   , fromBalance
@@ -85,6 +88,7 @@ module Hogdb.ItemChange
   , isCreateContract
   , isAuthData
   , isReplayCache
+  , isOutbox
   , isRetrocausalQueue
   , toNNInt128
   , toBytes
@@ -97,6 +101,7 @@ module Hogdb.ItemChange
   , asNewContract
   , asAuthData
   , asReplayCache
+  , asOutbox
   , asRetrocausalQueue
     -- ** Narrowing
   , narrow
@@ -317,6 +322,17 @@ newtype ReplayCacheIt = ReplayCacheIt {replayAddition :: Uniquifier}
   deriving (Eq, Show)
 
 --------------------------------------------------------------------------------
+-- Outboxes
+
+-- | How many times one transaction has inserted into one contract's
+-- outbound queue, counting every insert it has not discarded.
+newtype OutboxIt = OutboxIt {outboxMessageCount :: Word64}
+  deriving (Eq)
+
+instance Show OutboxIt where
+  show o = "OutboxIt{messages: " ++ show (outboxMessageCount o) ++ "}"
+
+--------------------------------------------------------------------------------
 -- Retrocausal queues
 
 -- | A transaction's cumulative delta to a retrocausal queue.
@@ -441,6 +457,7 @@ data Payload
   | PAuthData !AuthDataItem
   | PReplayCache !ReplayCacheIt
   | PRetrocausalQueue !RetrocausalQueueIt
+  | POutbox !OutboxIt
 
 -- Which alternative a payload is; changes of different alternatives cannot
 -- share a reservation.
@@ -456,6 +473,7 @@ payloadIndex = \case
   PAuthData _ -> 7
   PReplayCache _ -> 8
   PRetrocausalQueue _ -> 9
+  POutbox _ -> 10
 
 -- | A pending modification to an item.  An /exclusive/ change is one whose
 -- transaction must be the item's only holder: either the transaction made
@@ -490,6 +508,7 @@ instance Show ItemChange where
         PAuthData a -> show a
         PReplayCache r -> "ReplayCacheIt{addition_: " ++ show (replayAddition r) ++ ", }"
         PRetrocausalQueue r -> show r
+        POutbox o -> show o
 
 plain :: Payload -> ItemChange
 plain p = ItemChange p False False
@@ -526,6 +545,10 @@ authDataChange = plain . PAuthData
 replayCacheChange :: Uniquifier -> ItemChange
 replayCacheChange = plain . PReplayCache . ReplayCacheIt
 
+-- | A transaction's running count of inserts into an outbound queue.
+outboxChange :: Word64 -> ItemChange
+outboxChange = plain . POutbox . OutboxIt
+
 -- | In 'IO' because the change carries a mutable cell; see
 -- 'RetrocausalQueueIt'.
 retrocausalQueueChange :: RetrocausalQueueDelta -> IO ItemChange
@@ -537,7 +560,7 @@ fromRetrocausalQueue = plain . PRetrocausalQueue
 setPermanentExclusive :: ItemChange -> ItemChange
 setPermanentExclusive c = c {isExclusive = True, isPermanentExclusive = True}
 
-isNNInt128, isBalance, isBytes, isDeletion, isDeployContract, isCreateContract, isAuthData, isReplayCache, isRetrocausalQueue :: ItemChange -> Bool
+isNNInt128, isBalance, isBytes, isDeletion, isDeployContract, isCreateContract, isAuthData, isReplayCache, isRetrocausalQueue, isOutbox :: ItemChange -> Bool
 isNNInt128 = isJust . asNNInt128
 isBalance = isJust . asBalance
 isBytes = isJust . asBytes
@@ -546,6 +569,7 @@ isDeployContract = isJust . asDeployedContract
 isCreateContract = isJust . asNewContract
 isAuthData = isJust . asAuthData
 isReplayCache = isJust . asReplayCache
+isOutbox = isJust . asOutbox
 isRetrocausalQueue = isJust . asRetrocausalQueue
 
 asNNInt128 :: ItemChange -> Maybe NNInt128
@@ -571,6 +595,9 @@ asAuthData c = case changePayload c of PAuthData a -> Just a; _ -> Nothing
 
 asReplayCache :: ItemChange -> Maybe ReplayCacheIt
 asReplayCache c = case changePayload c of PReplayCache r -> Just r; _ -> Nothing
+
+asOutbox :: ItemChange -> Maybe OutboxIt
+asOutbox c = case changePayload c of POutbox o -> Just o; _ -> Nothing
 
 asRetrocausalQueue :: ItemChange -> Maybe RetrocausalQueueIt
 asRetrocausalQueue c = case changePayload c of PRetrocausalQueue r -> Just r; _ -> Nothing
@@ -618,6 +645,12 @@ narrow new old
       (PReplayCache _, PReplayCache _) -> panic "CHECK failed: a transaction changed a replay cache twice"
       (PRetrocausalQueue n, PRetrocausalQueue o) ->
         (\n' -> new {changePayload = PRetrocausalQueue n'}) <$> narrowRetrocausalQueueIt n o
+      -- Inserts commute.  The outbox is append-only, so a later push's
+      -- count, the transaction's running total, never drops: only a rollback
+      -- restores an earlier count, and a rollback does not narrow.
+      (POutbox n, POutbox o)
+        | outboxMessageCount n < outboxMessageCount o -> Left EInvalidExecutorBehavior
+        | otherwise -> Right new
       _ -> Right new
   where
     compatible ok = Right new {isExclusive = isExclusive new || not ok}

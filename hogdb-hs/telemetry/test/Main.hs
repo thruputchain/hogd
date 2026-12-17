@@ -686,6 +686,17 @@ healthTests =
         statusReadiness reply @?= OperatorReady
         statusPositions reply @?= [OperatorPosition "indexed" 42]
         assertContains doc "\"positions\":[{\"name\":\"indexed\",\"height\":42}]"
+    , healthCase "the network hash appears, in hex, only when a process reports one" $ do
+        setRole "mempool" ""
+        before <- dumpToString
+        assertBool "absent without one" (not ("network_hash" `BS.isInfixOf` before))
+        (statusNetworkHash <$> operatorStatus) >>= (@?= Nothing)
+        let hash = BS.pack [0 .. 31]
+        setRoleOnNetwork "mempool" "" (Just hash)
+        doc <- dumpToString
+        assertContains doc "\"protocol_token\":"
+        assertContains doc ",\"network_hash\":\"000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f\",\"readiness\":"
+        (statusNetworkHash <$> operatorStatus) >>= (@?= Just hash)
     , healthCase "no position until the height is known" $ do
         setRole "indexer" "indexed"
         doc <- dumpToString

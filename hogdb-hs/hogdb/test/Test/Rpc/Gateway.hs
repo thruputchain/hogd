@@ -68,6 +68,7 @@ tests =
         , testCase "ContractReadPreservesCorruptBytesForCallerValidation" contractReadPreservesCorruptBytes
         , testCase "GetItemsReturnsSeededBalance" getItemsReturnsSeededBalance
         , testCase "MetadataReadPreservesDeploymentAndMissingRow" metadataRead
+        , testCase "OutboundQueueReadIsNotFound" outboundQueueReadIsNotFound
         , testCase "ConfigPreservesStatedValuesAndResolvesDefaults" configPreservesStatedValues
         , testCase "ConfigPricesRemainFixedAfterGenesis" configPricesRemainFixed
         , testCase "ConfigDoesNotInventMissingPrices" configDoesNotInventMissingPrices
@@ -113,6 +114,14 @@ getItemsReturnsSeededBalance = do
   withGateway (seedBalance address 12345) $ \_ getItems -> do
     items <- getItems (V.singleton (balanceQuery address)) >>= itemsOf
     items @?= [nnintItem 12345]
+
+-- Nothing is ever stored at an outbound queue key, so a read finds nothing.
+outboundQueueReadIsNotFound :: Assertion
+outboundQueueReadIsNotFound =
+  withGateway (const (pure ())) $ \_ getItems -> do
+    let query = AddressAndKey {address = addressTagged 1, key = StorageKey'OutboundQueue}
+    items <- getItems (V.singleton query) >>= itemsOf
+    items @?= [notFoundItem]
 
 metadataRead :: Assertion
 metadataRead = do

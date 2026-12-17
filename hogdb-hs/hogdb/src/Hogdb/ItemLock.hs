@@ -36,6 +36,7 @@ module Hogdb.ItemLock
   , lockKind
   , innerBalanceLock
   , innerNNInt128Lock
+  , innerOutboxLock
   ) where
 
 import Control.Concurrent.MVar
@@ -65,6 +66,8 @@ import Hogdb.ItemLock.NewContract (NewContractLock)
 import Hogdb.ItemLock.NewContract qualified as NewContract
 import Hogdb.ItemLock.NewDeployment (NewDeploymentLock)
 import Hogdb.ItemLock.NewDeployment qualified as NewDeployment
+import Hogdb.ItemLock.Outbox (OutboxLock)
+import Hogdb.ItemLock.Outbox qualified as Outbox
 import Hogdb.ItemLock.ReplayCache (ReplayCacheLock)
 import Hogdb.ItemLock.ReplayCache qualified as ReplayCache
 import Hogdb.ItemLock.RetrocausalQueue (RetrocausalQueueLock)
@@ -105,6 +108,7 @@ data Contents
   | CAuth !AuthLock
   | CReplayCache !ReplayCacheLock
   | CRetrocausalQueue !RetrocausalQueueLock
+  | COutbox !OutboxLock
 
 -- | Which typed lock an item lock currently holds.
 data LockKind
@@ -119,6 +123,7 @@ data LockKind
   | KindAuth
   | KindReplayCache
   | KindRetrocausalQueue
+  | KindOutbox
   deriving (Eq, Show)
 
 data ItemLock = ItemLock
@@ -177,9 +182,13 @@ lockKind l =
     CAuth _ -> KindAuth
     CReplayCache _ -> KindReplayCache
     CRetrocausalQueue _ -> KindRetrocausalQueue
+    COutbox _ -> KindOutbox
 
 innerBalanceLock :: ItemLock -> IO (Maybe BalanceLock)
 innerBalanceLock l = (\case CBalance b -> Just b; _ -> Nothing) <$> readIORef (ilContents l)
+
+innerOutboxLock :: ItemLock -> IO (Maybe OutboxLock)
+innerOutboxLock l = (\case COutbox o -> Just o; _ -> Nothing) <$> readIORef (ilContents l)
 
 innerNNInt128Lock :: ItemLock -> IO (Maybe NNInt128Lock)
 innerNNInt128Lock l = (\case CNNInt128 n -> Just n; _ -> Nothing) <$> readIORef (ilContents l)
@@ -217,6 +226,7 @@ typedTry afterIsOwn contents before after ctx = case contents of
   CAuth t -> go asAuthData (Auth.tryAtomicChangeLock t)
   CReplayCache t -> go asReplayCache (ReplayCache.tryAtomicChangeLock t)
   CRetrocausalQueue t -> go asRetrocausalQueue (RetrocausalQueue.tryAtomicChangeLock t)
+  COutbox t -> go asOutbox (Outbox.tryAtomicChangeLock t)
   where
     go :: (ItemChange -> Maybe c) -> (Maybe c -> Maybe c -> LockContext -> IO (HogDbStatus Int128)) -> IO (HogDbStatus Int128)
     go project admit = do
@@ -247,6 +257,7 @@ typedCommit contents didFinalize snapshotCost change ctx = case contents of
   CAuth t -> with asAuthData $ \item -> Auth.commitChange t didFinalize snapshotCost item ctx
   CReplayCache t -> with asReplayCache $ \_ -> ReplayCache.commitChange t snapshotCost ctx
   CRetrocausalQueue t -> with asRetrocausalQueue $ \item -> RetrocausalQueue.commitChange t snapshotCost item ctx
+  COutbox t -> with asOutbox $ \item -> Outbox.commitChange t snapshotCost item
   where
     with :: (ItemChange -> Maybe c) -> (c -> IO Int128) -> IO Int128
     with project act = case project change of
@@ -266,6 +277,7 @@ typedStage contents ctx w = case contents of
   CAuth t -> Auth.stageCommittedChanges t ctx w
   CReplayCache t -> ReplayCache.stageCommittedChanges t ctx w
   CRetrocausalQueue t -> RetrocausalQueue.stageCommittedChanges t ctx w
+  COutbox t -> Outbox.stageCommittedChanges t ctx
 
 --------------------------------------------------------------------------------
 -- Contents
@@ -299,6 +311,8 @@ prepareLockContents l after = do
     -- These two load what they need from the database on first use.
     PReplayCache _ -> CReplayCache <$> ReplayCache.newReplayCacheLock
     PRetrocausalQueue _ -> CRetrocausalQueue <$> RetrocausalQueue.newRetrocausalQueueLock
+    -- Outboxes have no snapshot: every block starts from an empty outbox.
+    POutbox _ -> COutbox <$> Outbox.newOutboxLock
     PNone -> panicIO "unsupported change type"
   writeIORef (ilContents l) new
 

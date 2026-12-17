@@ -77,6 +77,7 @@ requestOne tx fd = do
     StorageDelta'kDeltaTypeConsumeUniquifier args -> do
       check (isReplayCache key) "addrkey.key.key_type() == StorageKeyType::ReplayCache"
       Tx.requestConsumeUniquifier tx addr args.uniquifier flags
+    StorageDelta'kDeltaTypeOutboundQueueInsert inserts -> Tx.requestOutbox tx key inserts flags
     StorageDelta'kDeltaTypeRetrocausalQueue delta -> Tx.requestRetrocausalQueue tx key delta flags
   err <- statusError ret
   code <- case ret of
@@ -253,6 +254,13 @@ getSnapshotItem ctx block addrkey
   | isAddressAuthData key =
       snapshotRead ctx block (Dao.readAddressAuthData dao addr) failed $ \auth ->
         pure (Right (ok (WireStorageItem'kItemTypeAuthData auth)))
+  | isOutbox key = do
+      -- Nothing is ever stored at an outbox key, and an executor never reads
+      -- one.
+      stale <- isSnapshotReadStale ctx block
+      if stale
+        then pure (failed RPCError'kRPCBadBlockID)
+        else failed <$> toRpcError EInvalidExecutorBehavior
   | otherwise =
       snapshotRead ctx block (Dao.readContractDataItem dao key) failed $ \item ->
         wireItemOfContractData "" item >>= \case

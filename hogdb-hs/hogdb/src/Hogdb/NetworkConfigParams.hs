@@ -25,6 +25,7 @@ module Hogdb.NetworkConfigParams
   , unsupportedAdmissionRange
     -- * The parameters hog_db itself reads
   , maxSavepointDepth
+  , maxOutboundQueueBlockEntries
   , maxNewContractsPerTx
   , maxBytestringLen
   , maxContractSizeBytes
@@ -251,8 +252,9 @@ unsupportedAdmissionRange params
     newestMinor = inForce params ConfigParamID'kConfigParamMaxSyscallApiMinor
     version minor = show (kSyscallApiMajor :: Word32) ++ "." ++ show minor
 
-maxSavepointDepth, maxNewContractsPerTx, maxBytestringLen, maxContractSizeBytes :: NetworkConfigParams -> Word32
+maxSavepointDepth, maxNewContractsPerTx, maxBytestringLen, maxContractSizeBytes, maxOutboundQueueBlockEntries :: NetworkConfigParams -> Word32
 maxSavepointDepth p = fromIntegral (inForce p ConfigParamID'kConfigParamMaxSavepointDepth)
 maxNewContractsPerTx p = fromIntegral (inForce p ConfigParamID'kConfigParamMaxNewContractsPerTx)
 maxBytestringLen p = fromIntegral (inForce p ConfigParamID'kConfigParamMaxBytestringLen)
 maxContractSizeBytes p = fromIntegral (inForce p ConfigParamID'kConfigParamMaxContractSizeBytes)
+maxOutboundQueueBlockEntries p = fromIntegral (inForce p ConfigParamID'kConfigParamMaxOutboundQueueBlockEntries)

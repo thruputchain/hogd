@@ -162,6 +162,8 @@ diagnostics =
       , testCase "DiagnosticLevelFollowsModeAndBuild" diagnosticLevels
       ]
     , perBuild "ProposalModeReportsConflicts" proposalModeReportsConflicts
+    , perBuild "OutboundInsertsCountTowardTheBlockLimit" outboundInsertsCountTowardTheBlockLimit
+    , [testCase "OutboundQueueSnapshotReadIsInvalid" (withFixture outboundQueueSnapshotReadIsInvalid)]
     , perBuild "ProposalModeReportsAllBalanceConflicts" proposalModeReportsAllBalanceConflicts
     , perBuild "FailedPushRollsBackRegardlessOfLevel" failedPushRollsBackRegardlessOfLevel
     , perBuild "FailedBalancePushRetainsNoEntries" failedBalancePushRetainsNoEntries
@@ -235,6 +237,46 @@ proposalModeReportsConflicts debugBuild f = do
               ]
       other -> assertFailure ("expected every conflict, got " ++ show other)
     else conflict @?= DbConflictResult'kDbDiagnosticFirst DbConflictDiagnostic {addrkey = keyA, code = DbConflictCode'ValueMismatch}
+
+outboundDelta :: ContractAddress -> Word32 -> FlaggedStorageDelta
+outboundDelta address inserts =
+  FlaggedStorageDelta
+    { addrkey = AddressAndKey {address = address, key = StorageKey'OutboundQueue}
+    , delta = StorageDelta'kDeltaTypeOutboundQueueInsert inserts
+    , flags = noFlags
+    }
+
+-- An outbound insert count arrives as a storage delta.  Each push carries the
+-- transaction's count so far, held against the sender's block limit; popping
+-- the subtransaction gives it back.
+outboundInsertsCountTowardTheBlockLimit :: Bool -> Fixture -> Assertion
+outboundInsertsCountTowardTheBlockLimit debugBuild f = do
+  let blockLimit = 256 -- kDefaultMaxOutboundQueueBlockEntries
+      pushCount tx inserts = pushAs debugBuild f 1 tx [outboundDelta addr inserts] False
+  pushCount 1 (blockLimit - 1) >>= expectOk
+  pushCount 1 blockLimit >>= expectOk
+
+  refused <- pushCount 2 1
+  conflict <- expectWriteFailed refused
+  let expected = DbConflictDiagnostic {addrkey = (outboundDelta addr 1).addrkey, code = DbConflictCode'CapacityExceeded}
+  if debugBuild
+    then case conflict of
+      DbConflictResult'kDbDiagnosticAll conflicts -> (conflicts V.!? 0) @?= Just expected
+      other -> assertFailure ("expected every conflict, got " ++ show other)
+    else conflict @?= DbConflictResult'kDbDiagnosticFirst expected
+
+  -- Popping transaction 1's second push leaves it holding one less than the
+  -- limit.
+  popped <- invoke (exec f) databaseToExecutorInterfaceV1'pop_subtransactions (1, 1, 1)
+  popped @?= RPCError'kRPCNone
+  pushCount 2 1 >>= expectOk
+
+-- An executor never reads an outbound queue key: reading one is invalid
+-- executor behaviour.
+outboundQueueSnapshotReadIsInvalid :: Fixture -> Assertion
+outboundQueueSnapshotReadIsInvalid f = do
+  reply <- invoke (exec f) databaseToExecutorInterfaceV1'get_snapshot_item (1, (outboundDelta addr 1).addrkey)
+  disc_ExpectedStorageItem reply @?= RPCError'kRPCUnrecoverable
 
 proposalModeReportsAllBalanceConflicts :: Bool -> Fixture -> Assertion
 proposalModeReportsAllBalanceConflicts debugBuild f = do

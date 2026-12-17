@@ -74,6 +74,7 @@ library
                     Hogdb.ItemLock.NNInt128
                     Hogdb.ItemLock.NewContract
                     Hogdb.ItemLock.NewDeployment
+                    Hogdb.ItemLock.Outbox
                     Hogdb.ItemLock.ReplayCache
                     Hogdb.ItemLock.RetrocausalQueue
                     Hogdb.NativeTokenAgeReconciliation
@@ -128,6 +129,7 @@ test-suite hogdb-test
                     Test.ItemLock.Balance
                     Test.ItemLock.Bytestring
                     Test.ItemLock.NNInt128
+                    Test.ItemLock.Outbox
                     Test.ItemLock.ReplayCache
                     Test.ItemLock.RetrocausalQueue
                     Test.LockSupport

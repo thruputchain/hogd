@@ -12,6 +12,7 @@ module Hogd.Health
   ( -- * State
     Status (..)
   , setRole
+  , setRoleOnNetwork
   , setStatus
   , setCurrentBlockHeight
   , getStatus
@@ -47,6 +48,7 @@ import Data.Int (Int64)
 import Data.Time.Calendar (toGregorian)
 import Data.Time.Clock (UTCTime (..), diffTimeToPicoseconds, getCurrentTime)
 import GHC.Stack (HasCallStack)
+import Hogd.Base.Bytes (encodeHex)
 import Hogd.Base.Panic (check)
 import Hogd.Metrics.Process
 import System.IO.Unsafe (unsafePerformIO)
@@ -95,13 +97,16 @@ data OperatorPosition = OperatorPosition
   deriving (Eq, Show)
 
 -- | The fields of @OperatorStatus@ in @protocol/operator.x@ that this state
--- fills.  The wire type's optional network hash is always absent.
+-- fills.
 data OperatorStatus = OperatorStatus
   { statusRole :: !ByteString
   , statusProcessName :: !ByteString
   , statusBuildVersion :: !ByteString
   , statusBuildCommit :: !ByteString
   , statusProtocolToken :: !ByteString
+  , statusNetworkHash :: !(Maybe ByteString)
+    -- ^ The 32-byte hash of the network a process says it serves, if it
+    -- says.
   , statusReadiness :: !OperatorReadiness
   , statusReadinessDetail :: !ByteString
   , statusPositions :: ![OperatorPosition]
@@ -141,6 +146,7 @@ data HealthState = HealthState
   , hsBuild :: !BuildInfo
   , hsRole :: !ByteString
   , hsMainPosition :: !ByteString
+  , hsNetworkHash :: !(Maybe ByteString)
   , hsStatus :: !Status
   , hsStatusDetail :: !ByteString
   , hsCurrentBlockHeight :: !Int64
@@ -165,6 +171,7 @@ healthVar = unsafePerformIO $ do
             }
       , hsRole = ""
       , hsMainPosition = ""
+      , hsNetworkHash = Nothing
       , hsStatus = StatusStarting
       , hsStatusDetail = ""
       , hsCurrentBlockHeight = -1
@@ -188,10 +195,15 @@ setBuildInfo build = do
 -- has one, the position that the current block height reports (pass @""@
 -- for none).  Call once at startup.
 setRole :: HasCallStack => ByteString -> ByteString -> IO ()
-setRole role mainPosition = do
+setRole role mainPosition = setRoleOnNetwork role mainPosition Nothing
+
+-- | As 'setRole', for a process that also reports the hash of the network
+-- it serves.
+setRoleOnNetwork :: HasCallStack => ByteString -> ByteString -> Maybe ByteString -> IO ()
+setRoleOnNetwork role mainPosition networkHash = do
   check (BS.length role <= operatorShortTextMax) "the role fits OperatorShortText"
   check (BS.length mainPosition <= operatorTextMax) "the main position fits OperatorText"
-  modifyHealth (\s -> s {hsRole = role, hsMainPosition = mainPosition})
+  modifyHealth (\s -> s {hsRole = role, hsMainPosition = mainPosition, hsNetworkHash = networkHash})
 
 -- | @setStatus status detail@.  The detail says why the process is not
 -- ready; it is replaced on every call, so pass @""@ to clear it.
@@ -218,6 +230,7 @@ toOperatorStatus s =
     , statusBuildVersion = buildVersion (hsBuild s)
     , statusBuildCommit = buildCommit (hsBuild s)
     , statusProtocolToken = buildProtocolToken (hsBuild s)
+    , statusNetworkHash = hsNetworkHash s
     , statusReadiness = operatorReadiness (hsStatus s)
     , statusReadinessDetail = hsStatusDetail s
     , statusPositions =
@@ -239,8 +252,7 @@ dumpToString = do
           [ ("name", str (positionName p))
           , ("height", int64Dec (positionHeight p))
           ]
-  pure . BL.toStrict . toLazyByteString $
-    object
+  pure . BL.toStrict . toLazyByteString . object $
       [ ("schema", str "thruput-health-v1")
       , ("process_name", str (hsProcessName s))
       , ("pid", int64Dec (hsPid s))
@@ -257,10 +269,12 @@ dumpToString = do
             ]
         )
       , ("protocol_token", str (statusProtocolToken status))
-      , ("readiness", str (readinessName (statusReadiness status)))
-      , ("readiness_detail", str (statusReadinessDetail status))
-      , ("positions", array (map position (statusPositions status)))
       ]
+        ++ [("network_hash", str (BC.pack (encodeHex h))) | Just h <- [statusNetworkHash status]]
+        ++ [ ("readiness", str (readinessName (statusReadiness status)))
+           , ("readiness_detail", str (statusReadinessDetail status))
+           , ("positions", array (map position (statusPositions status)))
+           ]
   where
     str = jsonEscape
 

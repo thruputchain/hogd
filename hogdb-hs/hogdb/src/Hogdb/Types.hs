@@ -27,6 +27,7 @@ module Hogdb.Types
   , makeContractCodeItemKey
   , makeContractRefcountItemKey
   , makeReplayCacheItemKey
+  , makeOutboxItemKey
   , makeItemKey
   , toAddressAndKey
   , isAddressBalance
@@ -36,6 +37,7 @@ module Hogdb.Types
   , isContractCode
   , isContractRefcount
   , isReplayCache
+  , isOutbox
   , toContractAddress
   , contractCodeHash
   ) where
@@ -103,6 +105,8 @@ data ItemKeyType
   | KeyContractCode
   | KeyContractRefcount
   | KeyReplayCache
+  | -- | A contract's outbox.  Never stored; see "Hogdb.ItemLock.Outbox".
+    KeyOutbox
   deriving (Eq, Ord, Show, Enum, Bounded)
 
 -- | Identifies one storage item.  Only contract data uses the key half; for
@@ -121,6 +125,7 @@ instance Hashable ItemKey where
 instance Show ItemKey where
   show k
     | isAddressBalance k = show (ikAddress k) ++ ":balance"
+    | isOutbox k = show (ikAddress k) ++ ":outbox"
     | otherwise = show (ikAddress k) ++ ":" ++ encodeBase64Url (ikKey k)
 
 zeroKey :: ByteString
@@ -159,6 +164,11 @@ makeAddressAuthDataItemKey addr = ItemKey addr zeroKey KeyAddressAuthData
 makeAddressMetadataItemKey addr = ItemKey addr zeroKey KeyAddressMetadata
 makeReplayCacheItemKey addr = ItemKey addr zeroKey KeyReplayCache
 
+-- | The outbox of the contract at an address.  Outbox items have no row in
+-- the database and no storage cost.
+makeOutboxItemKey :: Address -> ItemKey
+makeOutboxItemKey addr = ItemKey addr zeroKey KeyOutbox
+
 -- | Contract code and reference counts are keyed by the hash of the code,
 -- carried in the address half.
 makeContractCodeItemKey, makeContractRefcountItemKey :: SHA256Hash -> ItemKey
@@ -174,6 +184,7 @@ makeItemKey ak =
         StorageKey'Metadata -> makeAddressMetadataItemKey addr
         StorageKey'ContractData k -> mkContractDataKey addr k
         StorageKey'ReplayCache -> makeReplayCacheItemKey addr
+        StorageKey'OutboundQueue -> makeOutboxItemKey addr
 
 -- | The wire form of an item key that has one (code and refcount keys do
 -- not).
@@ -187,10 +198,11 @@ toAddressAndKey k = wrap <$> storageKey
       KeyAddressAuthData -> Just StorageKey'AuthData
       KeyAddressMetadata -> Just StorageKey'Metadata
       KeyReplayCache -> Just StorageKey'ReplayCache
+      KeyOutbox -> Just StorageKey'OutboundQueue
       KeyContractCode -> Nothing
       KeyContractRefcount -> Nothing
 
-isAddressBalance, isAddressAuthData, isAddressMetadata, isContractData, isContractCode, isContractRefcount, isReplayCache :: ItemKey -> Bool
+isAddressBalance, isAddressAuthData, isAddressMetadata, isContractData, isContractCode, isContractRefcount, isReplayCache, isOutbox :: ItemKey -> Bool
 isAddressBalance k = ikType k == KeyFreeNativeTokenBalance
 isAddressAuthData k = ikType k == KeyAddressAuthData
 isAddressMetadata k = ikType k == KeyAddressMetadata
@@ -198,6 +210,7 @@ isContractData k = ikType k == KeyContractData
 isContractCode k = ikType k == KeyContractCode
 isContractRefcount k = ikType k == KeyContractRefcount
 isReplayCache k = ikType k == KeyReplayCache
+isOutbox k = ikType k == KeyOutbox
 
 toContractAddress :: ItemKey -> ContractAddress
 toContractAddress = addressBytes . ikAddress

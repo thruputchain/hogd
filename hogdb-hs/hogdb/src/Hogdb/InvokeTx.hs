@@ -39,6 +39,7 @@ module Hogdb.InvokeTx
   , requestAuthData
   , requestConsumeUniquifier
   , requestRetrocausalQueue
+  , requestOutbox
     -- * Balances
   , BalanceConflict (..)
   , SyncFailure (..)
@@ -443,6 +444,19 @@ requestRetrocausalQueue :: InvokeTx -> ItemKey -> RetrocausalQueueDelta -> Stora
 requestRetrocausalQueue tx key delta flags = do
   change <- Change.retrocausalQueueChange delta
   requestChange tx key (flagged flags change)
+
+-- | Hold a count: how many times this transaction has inserted into the
+-- outbound queue at an outbox key and not discarded.  Fails with
+-- 'EInvalidExecutorBehavior' for a count of 0, with 'EConflict'
+-- (@ExclusiveLockDenied@) for the exclusive flag, which outboxes do not
+-- support, and with 'EConflict' (@CapacityExceeded@) past the block's
+-- limit for one sender.
+requestOutbox :: InvokeTx -> ItemKey -> Word32 -> StorageDeltaFlagSet -> IO (HogDbStatus ())
+requestOutbox tx key messageCount flags
+  | messageCount == 0 = pure (Left EInvalidExecutorBehavior)
+  -- Inserts always commute, so an outbox change is never exclusive.
+  | wantsExclusive flags = setConflict tx DbConflictCode'ExclusiveLockDenied
+  | otherwise = requestChange tx key (Change.outboxChange (fromIntegral messageCount))
 
 --------------------------------------------------------------------------------
 -- Commit, abort, rollback

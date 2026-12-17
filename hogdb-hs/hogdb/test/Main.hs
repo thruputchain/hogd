@@ -31,6 +31,7 @@ import Test.ItemLock.Auth qualified
 import Test.ItemLock.Balance qualified
 import Test.ItemLock.Bytestring qualified
 import Test.ItemLock.NNInt128 qualified
+import Test.ItemLock.Outbox qualified
 import Test.ItemLock.ReplayCache qualified
 import Test.ItemLock.RetrocausalQueue qualified
 import Test.NativeTokenAgeReconciliation qualified
@@ -63,6 +64,7 @@ main = do
       , Test.ItemLock.Balance.tests
       , Test.ItemLock.Bytestring.tests
       , Test.ItemLock.NNInt128.tests
+      , Test.ItemLock.Outbox.tests
       , Test.ItemLock.ReplayCache.tests
       , Test.ItemLock.RetrocausalQueue.tests
       , Test.NativeTokenAgeReconciliation.tests

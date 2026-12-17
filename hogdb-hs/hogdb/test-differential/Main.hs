@@ -147,7 +147,8 @@ address n = BS.replicate 31 0xa0 <> BS.singleton (fromIntegral n)
 dataKey :: Int -> Int -> AddressAndKey
 dataKey a k = AddressAndKey {address = address a, key = StorageKey'ContractData (BS.replicate 31 0x0b <> BS.singleton (fromIntegral k))}
 
-balanceKey, authKey, metadataKey, replayKey :: Int -> AddressAndKey
+balanceKey, authKey, metadataKey, replayKey, outboxKey :: Int -> AddressAndKey
+outboxKey a = AddressAndKey {address = address a, key = StorageKey'OutboundQueue}
 balanceKey a = AddressAndKey {address = address a, key = StorageKey'FreeNativeTokenBalance}
 authKey a = AddressAndKey {address = address a, key = StorageKey'AuthData}
 metadataKey a = AddressAndKey {address = address a, key = StorageKey'Metadata}
@@ -169,6 +170,10 @@ setAdd base d =
 
 setBytes :: ByteString -> StorageDelta
 setBytes = StorageDelta'kDeltaTypeBytestringSet
+
+-- | A transaction's count so far of inserts into an outbound queue.
+outboundInserts :: Word32 -> StorageDelta
+outboundInserts = StorageDelta'kDeltaTypeOutboundQueueInsert
 
 queueInsert :: [ByteString] -> StorageDelta
 queueInsert entries =
@@ -307,7 +312,7 @@ readItems logRef node block keys = do
   observe logRef "gateway items" r
 
 allKeys :: [AddressAndKey]
-allKeys = concat [[balanceKey a, authKey a, metadataKey a] ++ [dataKey a k | k <- [0 .. 3]] | a <- [0 .. 3]]
+allKeys = concat [[balanceKey a, authKey a, metadataKey a, outboxKey a] ++ [dataKey a k | k <- [0 .. 3]] | a <- [0 .. 3]]
 
 loadGenesis :: Log -> Node -> IO ()
 loadGenesis logRef node = do
@@ -482,6 +487,35 @@ scripted logRef peers node = do
   _ <- sc "abandon again" dbSched1'dbsched_abandon_snapshot 301
   _ <- sc "commit twice" dbSched1'dbsched_commit_snapshot (300, consensusValue 3 (BS.replicate 32 0))
 
+  -- Outbound queue inserts: counted against a limit per sender and block,
+  -- never stored.
+  openBlock logRef node 300 350 proposal
+  _ <- push logRef node 350 1 [delta (outboxKey 0) (outboundInserts 1)] False
+  _ <- push logRef node 350 1 [delta (outboxKey 0) (outboundInserts 3), delta (dataKey 2 2) (addInt 5)] False
+  _ <- push logRef node 350 2 [exclusive (delta (outboxKey 0) (outboundInserts 1))] False
+  _ <- push logRef node 350 2 [delta (outboxKey 0) (outboundInserts 253)] False
+  -- The sender's 256 for the block are taken.
+  _ <- push logRef node 350 3 [delta (outboxKey 0) (outboundInserts 1)] False
+  _ <- push logRef node 350 3 [delta (outboxKey 1) (outboundInserts 256)] False
+  _ <- push logRef node 350 3 [delta (outboxKey 1) (outboundInserts 257)] False
+  -- Dropping a savepoint gives its inserts back.
+  _ <- ex "pop outbox" databaseToExecutorInterfaceV1'pop_subtransactions (350, 1, 1)
+  _ <- push logRef node 350 4 [delta (outboxKey 0) (outboundInserts 2)] False
+  -- A count of zero and a count that drops are not something an executor sends.
+  _ <- push logRef node 350 5 [delta (outboxKey 2) (outboundInserts 0)] False
+  _ <- ex "abort 5" databaseToExecutorInterfaceV1'abort_transaction (350, 5)
+  _ <- push logRef node 350 6 [delta (outboxKey 2) (outboundInserts 4)] False
+  _ <- push logRef node 350 6 [delta (outboxKey 2) (outboundInserts 2)] False
+  _ <- ex "abort 6" databaseToExecutorInterfaceV1'abort_transaction (350, 6)
+  -- Nothing can be read at the key.
+  _ <- ex "outbox item" databaseToExecutorInterfaceV1'get_snapshot_item (350, outboxKey 0)
+  forM_ [1, 2, 3, 4] $ \tx -> do
+    _ <- push logRef node 350 tx [] True
+    commitTx logRef node 350 tx []
+  closed350 <- sc "close 350" dbSched1'dbsched_close_snapshot 350
+  observe logRef "block of outbound inserts" closed350
+  _ <- sc "abandon 350" dbSched1'dbsched_abandon_snapshot 350
+
   -- Deleting, replacing, consuming a queue, changing auth data.
   openBlock logRef node 300 400 BlockExecutionMode'kBlockExecutionModeValidation
   transact
@@ -651,7 +685,7 @@ randomTraffic seed logRef peers node = do
                 [] -> M.empty
           count <- (+ 1) <$> below g 4
           keys <- replicateM count (randomKey g)
-          (changed, consumed) <- foldM (change g queued height) (M.empty, txConsumed t) keys
+          (changed, consumed) <- foldM (change g queued height current) (M.empty, txConsumed t) keys
           let level = M.union changed current
           flagIt <- chance g 8
           let deltas = [(if flagIt && not (isBalance k) then exclusive else Prelude.id) (delta k d) | (k, d) <- M.toList changed]
@@ -666,7 +700,22 @@ randomTraffic seed logRef peers node = do
               modifyIORef' txs (M.delete tx)
       where
         isBalance k = k.key == StorageKey'FreeNativeTokenBalance
-        change gen queuedRef h (acc, consumed) k = case k.key of
+        change gen queuedRef h held (acc, consumed) k = case k.key of
+          StorageKey'OutboundQueue -> do
+            -- The count is the transaction's running total: it grows, now
+            -- and then by enough to meet the block's limit of 256, and
+            -- rarely breaks the rule by dropping or being zero.
+            let before = case M.lookup k acc of
+                  Just (StorageDelta'kDeltaTypeOutboundQueueInsert n) -> n
+                  _ -> case M.lookup k held of
+                    Just (StorageDelta'kDeltaTypeOutboundQueueInsert n) -> n
+                    _ -> 0
+            step' <- pick gen [1, 1, 2, 3, 40, 120]
+            broken <- chance gen 4
+            let count
+                  | broken = before `div` 2
+                  | otherwise = before + step'
+            pure (M.insert k (outboundInserts count) acc, consumed)
           StorageKey'FreeNativeTokenBalance -> do
             d <- pick gen [-2000000, -300, -1, 1, 250, 40000]
             pure (M.insert k (addInt d) acc, consumed)
@@ -743,8 +792,9 @@ randomTraffic seed logRef peers node = do
       if
         | kind < 55 -> dataKey a <$> below g 4
         | kind < 75 -> pure (balanceKey a)
-        | kind < 85 -> pure (authKey a)
-        | kind < 92 -> pure (metadataKey a)
+        | kind < 83 -> pure (authKey a)
+        | kind < 89 -> pure (metadataKey a)
+        | kind < 94 -> pure (outboxKey a)
         | otherwise -> pure (replayKey a)
 
 --------------------------------------------------------------------------------

@@ -44,6 +44,8 @@ readOneItem dao addrkey
   | isAddressBalance key = answer (WireStorageItem'kItemTypeNonnegativeInt . int128ToXdr) <$> Dao.readAddressBalance dao addr
   | isAddressAuthData key = answer WireStorageItem'kItemTypeAuthData <$> Dao.readAddressAuthData dao addr
   | isAddressMetadata key = answer WireStorageItem'kItemTypeDeployedContractHash <$> Dao.readAddressMetadata dao addr
+  -- Nothing is ever stored at an outbox key.
+  | isOutbox key = pure (DbGatewayItemResult'default RPCError'kRPCNotFound)
   | otherwise =
       Dao.readContractDataItem dao key >>= \case
         Left e -> pure (failed e)

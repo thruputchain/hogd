@@ -8,6 +8,12 @@ description:
   protocol: a change to a @.x@ file changes these types on the next build.
 license:            Apache-2.0
 build-type:         Simple
+-- The specifications live outside the package.  Listing them has cabal
+-- rebuild the package when one changes (the compiler then sees which modules
+-- depend on it).
+extra-source-files: ../../protocol/*.x
+                    ../../protocol/syscalls.yaml
+                    ../../hogd/xdr/hog_exec_constants.x
 
 common shared
   default-language:   GHC2021

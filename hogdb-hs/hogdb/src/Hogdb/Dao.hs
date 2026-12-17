@@ -636,6 +636,8 @@ getChargedStorageCostAndCacheData dao key model = case itemKeyType key of
         | otherwise -> do
             logError ("unknown item type loaded from db: key=" ++ show key ++ " type=" ++ show (itemType item))
             pure (Left EInternal)
-  -- Not charged: storage for contracts is charged on the deployment rows.
+  -- Not charged: storage for contracts is charged on the deployment rows,
+  -- and outboxes are never written and carry no storage cost.
+  KeyOutbox -> pure (Left ENotFound)
   KeyContractCode -> pure (Left ENotFound)
   KeyContractRefcount -> pure (Left ENotFound)

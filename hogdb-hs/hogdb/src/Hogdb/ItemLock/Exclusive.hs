@@ -69,6 +69,9 @@ tryAtomicChangeLock after ctx = case changePayload after of
   PBalance _ -> unimplemented
   PNewContract _ -> unimplemented
   PReplayCache _ -> unimplemented
+  -- Never exclusive: the request refuses the flag, and an outbox key only
+  -- ever sees outbox changes.
+  POutbox _ -> unimplemented
   PNone -> unimplemented
   where
     unimplemented = panicIO "unimplemented"

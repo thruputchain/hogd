@@ -97,8 +97,9 @@ Its scenarios:
 
 - a scripted life of a database: empty, genesis, funding, every kind of
   storage delta, conflicts, savepoints, exclusive locks, sibling and stale
-  blocks, a validation block, viewing snapshots, token ages, gateway and auth
-  reads, contracts stored in one row and in chunks;
+  blocks, outbound queue inserts up to and past their limit, a validation
+  block, viewing snapshots, token ages, gateway and auth reads, contracts
+  stored in one row and in chunks;
 - random traffic from a seeded generator: interleaved transactions with
   savepoints, rollbacks, commits and aborts over a small key space, so that
   conflicts, invalid requests and blocks that cannot close are common;

@@ -20,6 +20,7 @@ module Hogdb.BlockTx
   , executionMode
   , blockParams
   , maxSavepointDepth
+  , maxOutboxBlockMessages
   , invalidate
   , isInvalidated
   , poison
@@ -111,6 +112,10 @@ blockParams = btParams
 
 maxSavepointDepth :: BlockTx -> Word32
 maxSavepointDepth = Params.maxSavepointDepth . btParams
+
+-- | Outbound messages one sender may insert in this block.
+maxOutboxBlockMessages :: BlockTx -> Word32
+maxOutboxBlockMessages = Params.maxOutboundQueueBlockEntries . btParams
 
 invalidate :: BlockTx -> IO ()
 invalidate b = atomicWriteIORef (btInvalidated b) True
