@@ -13,13 +13,26 @@
 option(HOGD_PTSAN
   "Build with Aarno Labs' PointerTagSanitizer (needs the PTSan clang)" OFF)
 # One of the configurations the PTSan toolchain build generates next to its
-# clang: ptsan-glibc.cfg (16-bit object IDs) or ptsan-glibc-id32.cfg (32-bit).
-# It selects -fsanitize=ptsan, the ID width, and the matching libc++.
+# clang. It selects -fsanitize=ptsan, the ID width, the C library, and the
+# matching libc++. There are two kinds:
+#
+#  - ptsan-glibc.cfg (16-bit object IDs) and ptsan-glibc-id32.cfg (32-bit)
+#    link the system's glibc, which PTSan reaches through wrappers.
+#  - ptsan-glibc-nonstrict-shared.cfg, and the other names with a strictness
+#    mode in them, link the instrumented glibc: a glibc that PTSan compiled
+#    itself. The toolchain only has these when it was built with a glibc
+#    source tree. docs/ptsan.md describes such a build.
 set(HOGD_PTSAN_CONFIG "ptsan-glibc.cfg" CACHE STRING
   "Clang --config file of the PTSan toolchain to build with")
 
 if(NOT HOGD_PTSAN)
   return()
+endif()
+
+if(HOGD_PTSAN_CONFIG MATCHES "strict")
+  set(HOGD_PTSAN_INSTRUMENTED_LIBC ON)
+else()
+  set(HOGD_PTSAN_INSTRUMENTED_LIBC OFF)
 endif()
 
 if(NOT CMAKE_C_COMPILER_ID STREQUAL "Clang" OR
@@ -52,7 +65,18 @@ if(NOT HOGD_PTSAN_COMPILER_WORKS)
     "HOGD_PTSAN needs the PointerTagSanitizer clang and the configuration "
     "files its build generates; see docs/ptsan.md")
 endif()
-message(STATUS "HOGD_PTSAN: ON (${HOGD_PTSAN_CONFIG})")
+if(HOGD_PTSAN_INSTRUMENTED_LIBC)
+  message(STATUS "HOGD_PTSAN: ON (${HOGD_PTSAN_CONFIG}, instrumented glibc)")
+else()
+  message(STATUS "HOGD_PTSAN: ON (${HOGD_PTSAN_CONFIG}, system glibc)")
+endif()
+
+# GoogleTest starts the child of a death test with clone(), on a stack it maps
+# itself. The instrumented glibc of PTSan 0.5.1 faults in clone() on such a
+# stack. Without clone(), GoogleTest forks.
+if(HOGD_PTSAN_INSTRUMENTED_LIBC)
+  add_compile_definitions(GTEST_HAS_CLONE=0)
+endif()
 
 # PTSan does not support -O0: the pass relies on mem2reg having run.
 string(REPLACE "-O0" "-O1" CMAKE_C_FLAGS_DEBUG "${CMAKE_C_FLAGS_DEBUG}")
@@ -99,16 +123,33 @@ function(hogd_ptsan_shim_library target source)
   target_link_options(${target} INTERFACE ${link_options})
 endfunction()
 
-# glibc functions the PTSan runtime does not wrap. Every target defined from
-# here on links these shims, third-party ones included. BUILD_INTERFACE keeps
-# the shims out of the export sets BLAKE3 and RocksDB install.
-hogd_ptsan_shim_library(ptsan_libc_shims hogd/ptsan/libc_shims.cc)
-link_libraries("$<BUILD_INTERFACE:ptsan_libc_shims>")
+# Functions of the system's glibc that the PTSan runtime does not wrap. Every
+# target defined from here on links these shims, third-party ones included.
+# BUILD_INTERFACE keeps the shims out of the export sets BLAKE3 and RocksDB
+# install.
+if(NOT HOGD_PTSAN_INSTRUMENTED_LIBC)
+  hogd_ptsan_shim_library(ptsan_libc_shims hogd/ptsan/libc_shims.cc)
+  link_libraries("$<BUILD_INTERFACE:ptsan_libc_shims>")
+endif()
 
 # The Rust crypto crate and the system libcrypto are uninstrumented as well;
 # hogd/ptsan/CMakeLists.txt attaches their shims. Importing OpenSSL here, at
 # the top level, makes this one OpenSSL::Crypto the target every directory
 # links.
+#
+# The system libcrypto cannot be used with the instrumented glibc. That glibc
+# returns its pointers, the address of errno for one, in PTSan's encoding,
+# which only code PTSan compiled can follow. OpenSSL then has to be compiled
+# with the same PTSan configuration as hogd, and needs no shims.
+if(HOGD_PTSAN_INSTRUMENTED_LIBC)
+  if(NOT OPENSSL_ROOT_DIR)
+    message(FATAL_ERROR
+      "${HOGD_PTSAN_CONFIG} links the instrumented glibc, which the system "
+      "OpenSSL cannot be used with. Set OPENSSL_ROOT_DIR to the OpenSSL that "
+      "scripts/ptsan/build-openssl.sh builds; see docs/ptsan.md")
+  endif()
+  set(OPENSSL_USE_STATIC_LIBS TRUE)
+endif()
 find_package(OpenSSL REQUIRED)
 
 # hogd_ptsan_disable_ipo() turns interprocedural optimization off for every

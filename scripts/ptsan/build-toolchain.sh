@@ -6,6 +6,10 @@
 #
 # The build is a full clang and takes about half an hour on four cores. It is
 # incremental: rerunning continues where a previous run stopped.
+#
+# With HOGD_PTSAN_GLIBC_SRC set to a glibc 2.43 source tree, it also builds
+# the instrumented glibc, which is glibc compiled with PTSan, and the C++
+# libraries that go with it. That needs gcc, GNU make, gawk and bison.
 
 set -euo pipefail
 
@@ -70,9 +74,26 @@ if [ ! -f "${HOGD_PTSAN_TOOLCHAIN}/CMakeCache.txt" ] && [ -z "${CC:-}${CXX:-}" ]
   fi
 fi
 
+GLIBC_ARGS=()
+GLIBC_TARGETS=()
+if [ -n "${HOGD_PTSAN_GLIBC_SRC}" ]; then
+  GLIBC_ARGS+=(
+    -DPTSAN_GLIBC_SOURCE_DIR="${HOGD_PTSAN_GLIBC_SRC}"
+    -DPTSAN_GLIBC_MODES="${HOGD_PTSAN_GLIBC_MODE}"
+    ${JOBS:+-DPTSAN_LIBC_BUILD_JOBS="${JOBS}"}
+  )
+  GLIBC_TARGETS+=("ptsan-glibc-${HOGD_PTSAN_GLIBC_MODE}-cxx")
+  # glibc's configure looks for libselinux with the host's gcc and, where the
+  # development package is installed, finds it. PTSan 0.5.1 then compiles
+  # glibc's use of it without the host's headers, and fails on
+  # <selinux/selinux.h>. This is the answer configure would otherwise look up.
+  export ac_cv_lib_selinux_is_selinux_enabled=no
+fi
+
 cmake -S "${HOGD_PTSAN_SRC}/llvm" -B "${HOGD_PTSAN_TOOLCHAIN}" -G Ninja \
   -C "${HOGD_PTSAN_SRC}/clang/cmake/caches/PTSan.cmake" \
   "${HOST_ARGS[@]}" \
+  "${GLIBC_ARGS[@]}" \
   -DLLVM_ENABLE_PROJECTS="clang;compiler-rt;lld" \
   -DLLVM_TARGETS_TO_BUILD="${LLVM_TARGET}" \
   -DLLVM_PARALLEL_LINK_JOBS=2 \
@@ -92,7 +113,7 @@ fi
 cmake --build "${HOGD_PTSAN_TOOLCHAIN}" ${JOBS:+--parallel "${JOBS}"} --target \
   clang lld ptsan ptsan-dependencies \
   llvm-ar llvm-ranlib llvm-nm llvm-objdump llvm-objcopy llvm-strip \
-  llvm-symbolizer llvm-config
+  llvm-symbolizer llvm-config "${GLIBC_TARGETS[@]}"
 
 echo "PTSan toolchain: ${HOGD_PTSAN_TOOLCHAIN}"
 "${HOGD_PTSAN_TOOLCHAIN}/bin/clang" --version | head -1

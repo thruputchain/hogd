@@ -12,3 +12,15 @@
 : "${HOGD_PTSAN_HOME:=${HOME}/.cache/hogd-ptsan}"
 : "${HOGD_PTSAN_SRC:=${HOGD_PTSAN_HOME}/PointerTagSanitizer}"
 : "${HOGD_PTSAN_TOOLCHAIN:=${HOGD_PTSAN_HOME}/toolchain}"
+
+# Only for builds against the instrumented glibc; see docs/ptsan.md.
+#
+# A glibc 2.43 source tree. With it, build-toolchain.sh also compiles glibc
+# with PTSan, in the mode named here. The mode is also part of the
+# configuration's name, ptsan-glibc-<mode>.cfg. "nonstrict" accepts pointers
+# without an object ID, which the Rust crypto crate passes to libc. The
+# 32-bit ID mode is id32-nonstrict-shared.
+: "${HOGD_PTSAN_GLIBC_SRC:=}"
+: "${HOGD_PTSAN_GLIBC_MODE:=nonstrict-shared}"
+# Where build-openssl.sh installs the OpenSSL it compiles for that mode.
+: "${HOGD_PTSAN_OPENSSL:=${HOGD_PTSAN_HOME}/openssl-${HOGD_PTSAN_GLIBC_MODE}}"

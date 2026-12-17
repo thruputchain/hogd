@@ -113,10 +113,9 @@ built with PTSan.
 
 ## PTSan 0.5.1 defects
 
-hogd runs into these, and works around each in the tree. All but the last
-concern the system's glibc behind PTSan's wrappers. PTSan 0.5 deprecates that
-configuration in favor of a glibc it compiles itself, so they are not expected
-to be fixed.
+hogd runs into these with the system's glibc, and works around each in the
+tree. PTSan 0.5 deprecates that configuration, so they are not expected to be
+fixed there; the instrumented glibc of the next section has none but the last.
 
 - A `thread_local` object with a destructor crashes at first use, because
   glibc's `__cxa_thread_atexit_impl` gets tagged memory from PTSan's
@@ -137,3 +136,70 @@ to be fixed.
 - A ThinLTO compile of a coroutine stops in the PTSan pass with `Unhandled
   pointer-manipulating intrinsic`, which is why interprocedural optimization
   is off. This one does not depend on the C library.
+
+## The instrumented glibc
+
+PTSan can also compile glibc itself. A program then links that glibc instead
+of the system's: libc takes PTSan's pointers as they are, with no wrappers in
+between, and accesses inside libc are checked as well. PTSan 0.5 recommends
+this configuration and deprecates the other. The libc defects above do not
+occur in it, but PTSan 0.5.1 has other defects there, listed below, so
+`build/ptsan` still uses the system's glibc.
+
+A hogd build against the instrumented glibc takes three steps on top of the
+toolchain build, the first two only once:
+
+```sh
+# glibc 2.43, compiled with PTSan. Needs gcc, GNU make, gawk and bison.
+HOGD_PTSAN_GLIBC_SRC=~/src/glibc-2.43 ./scripts/ptsan/build-toolchain.sh
+# OpenSSL 3, compiled with PTSan against that glibc.
+./scripts/ptsan/build-openssl.sh ~/src/openssl-3.0.13
+# hogd, in a build directory of its own.
+./scripts/ptsan/build.sh -d build/ptsan-glibc \
+  -x -DHOGD_PTSAN_CONFIG=ptsan-glibc-nonstrict-shared.cfg \
+  -x -DOPENSSL_ROOT_DIR="$HOME/.cache/hogd-ptsan/openssl-nonstrict-shared"
+```
+
+Both arguments are unpacked release tarballs. The glibc build adds about half
+an hour and 1.6 GB to the toolchain, the OpenSSL build two minutes.
+
+Such a build differs from the default one as follows:
+
+- `libc_shims.cc` and `openssl_shims.cc` are not built. glibc needs no shims,
+  and OpenSSL is instrumented like hogd's own code: PTSan reports, for
+  example, a digest buffer that is too small for `SHA256_Final`. The system's
+  libcrypto cannot be used here, because this glibc hands its callers pointers
+  in PTSan's encoding, the address of `errno` among them.
+- The Rust crypto crate is still uninstrumented and stays behind
+  `rust_shims.cc`. That is why the configuration is a `nonstrict` one: a
+  strict glibc rejects the plain pointers the crate passes to it. PTSan does
+  not support uninstrumented code on top of this glibc. It works for the crate
+  because the crate asks little of libc: memory, and random numbers.
+- GoogleTest forks the child of a death test instead of calling `clone()`.
+
+These are the PTSan 0.5.1 defects hogd has met in this configuration:
+
+- `dlsym()` faults in the dynamic loader. The Rust crate looks up
+  `getrandom()` with it. (`hogd/ptsan/instrumented_libc_shims.cc`)
+- `clone()` faults when the caller supplies the child's stack, which is how
+  GoogleTest starts the child of a death test. (`cmake/ptsan.cmake`)
+- A lookup for which glibc has to load a name-service module faults, because
+  glibc loads the module with `dlopen()`. `getaddrinfo()` with a service name
+  does that where `nsswitch.conf` lists `db` for services; with a port number
+  it works. One of x23's 69 tests, `event_edges`, fails for this reason.
+- A link line that names `-lc` fails with a duplicate `__scalbn`, because
+  PTSan's `libc.so` is a linker script that lists an object file. The Rust
+  crate's link interface names `-lc`. (`hogd/ptsan/CMakeLists.txt`)
+- The glibc build fails on a host that has the libselinux development
+  package. (`scripts/ptsan/build-toolchain.sh`)
+- With 32-bit IDs (`id32-nonstrict-shared`), an object of 2 GiB or more stops
+  the program, as it does with the system's glibc.
+- A strict glibc (tried with 32-bit IDs) reports valid accesses of its own,
+  in `getaddrinfo()` with a host name, `dladdr()`, and `backtrace_symbols()`.
+
+What has been run this way is less than the default build's full test suite.
+With `nonstrict-shared`, `base_test`, `crypto_test` and `ramdb_test` pass, and
+`hog-devnode` starts, commits its first block, and shuts down cleanly. With
+`id32-nonstrict-shared`, 61 test programs were built: all of x23's, and
+hogd's base, container, crypto, ramdb, event, auth, metrics, HTTP and load
+generator tests. 1,312 tests pass, and `event_edges` is the one failure.

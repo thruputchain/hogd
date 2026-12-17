@@ -1,11 +1,13 @@
-// libc_shims.cc - PointerTagSanitizer shims for glibc
+// libc_shims.cc - PointerTagSanitizer shims for the system's glibc
 //
-// See shim.h. PTSan's runtime wraps the libc functions it knows about. A call
-// to any other one passes tagged pointers straight into glibc, and memory
-// glibc allocates during it comes back tagged. These are the functions that
-// PTSan 0.5.1 does not wrap and that code in a hogd binary calls with a
-// pointer: hogd itself, x23, RocksDB, GoogleTest and the PTSan libc++. To
-// look for more, list what a PTSan-built binary still imports from libc:
+// See shim.h. This file is built when HOGD_PTSAN_CONFIG names a configuration
+// that links the system's glibc, which is the default. PTSan's runtime wraps
+// the libc functions it knows about. A call to any other one passes tagged
+// pointers straight into glibc, and memory glibc allocates during it comes
+// back tagged. These are the functions that PTSan 0.5.1 does not wrap and
+// that code in a hogd binary calls with a pointer: hogd itself, x23, RocksDB,
+// GoogleTest and the PTSan libc++. To look for more, list what a PTSan-built
+// binary still imports from libc:
 //
 //   llvm-nm -D --undefined-only build/ptsan/hogd/base/base_test
 //
