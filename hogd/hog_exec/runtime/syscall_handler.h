@@ -479,6 +479,13 @@ public:
   [[nodiscard]] SystemStatus<SyscallStatus<void>>
   set_address_required_weight(Weight required_weight);
 
+  // == Outbound queue ==
+  // Counts one more insert into the current contract's outbound queue.
+  // Fails with InvalidSyscallInput once the contract has made
+  // max_outbound_queue_block_entries inserts in this transaction. The count
+  // lives in the current frame, so an aborted frame discards its inserts.
+  [[nodiscard]] SystemStatus<SyscallStatus<void>> insert_outbound_message();
+
   // Auth token syscalls
   [[nodiscard]] SyscallStatus<uint32_t>
   mint_auth_token(RegisteredAuthToken token);

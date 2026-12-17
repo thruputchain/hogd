@@ -2514,6 +2514,31 @@ SystemCallHandler::set_address_required_weight(Weight required_weight)
                           });
 }
 
+SystemStatus<SyscallStatus<void>>
+SystemCallHandler::insert_outbound_message()
+{
+  assert(!invocation_frame_stack_.empty());
+  auto *item_view = invocation_frame_stack_.get_item_view(
+      AddressAndKey{.address = get_current_address(),
+                    .key = StorageKey(StorageKeyType::OutboundQueue)});
+  assert(item_view);
+
+  uint32_t inserts = 0;
+  if (auto const *queue = item_view->get<OutboundQueueItem>()) {
+    inserts = queue->inserts();
+  }
+  else if (!item_view->get<UnmodifiedItem>()) [[unlikely]] {
+    // Only this method writes an outbound queue key.
+    error("Unrecoverable: unexpected item at an outbound queue key");
+    return SystemError{SystemErrorCode::Unrecoverable};
+  }
+
+  if (inserts >= config_params().max_outbound_queue_block_entries) {
+    return SyscallError{SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput};
+  }
+  return item_view->set(OutboundQueueItem{inserts + 1});
+}
+
 const AuthClaim &
 SystemCallHandler::get_auth_claim() const
 {

@@ -19,6 +19,7 @@ enum class ItemViewType {
   kNativeTokenBalance,
   kReplayCache,
   kAddressAuthData,
+  kOutboundQueue,
 };
 
 } // namespace hogd
