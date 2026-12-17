@@ -77,7 +77,8 @@ struct TxEmissions {
                 .outbound_messages = outbound_messages.size()};
   }
 
-  // Copies what was emitted after [from].
+  // Copies what was emitted after [from]. Only test code (the test FFI and
+  // tests) reads a frame's emissions before the transaction ends.
   TxEmissions copy_since(Mark from) const
   {
     return TxEmissions{
@@ -87,24 +88,6 @@ struct TxEmissions {
                                                       from.outbound_messages,
                                                   outbound_messages.end()),
     };
-  }
-
-  // Moves out what was emitted after [from].
-  TxEmissions extract_since(Mark from)
-  {
-    auto events_from = events.begin() + from.events;
-    auto messages_from = outbound_messages.begin() + from.outbound_messages;
-    TxEmissions out{
-        .events =
-            x23::Vec<TxEmittedEvent>(std::make_move_iterator(events_from),
-                                     std::make_move_iterator(events.end())),
-        .outbound_messages =
-            OutboundMessageBatch(std::make_move_iterator(messages_from),
-                                 std::make_move_iterator(
-                                     outbound_messages.end())),
-    };
-    truncate(from);
-    return out;
   }
 
   // Drops what was emitted after [to].
@@ -482,10 +465,11 @@ public:
     return emissions_.copy_since(frame_stack_.back().emissions_start());
   }
 
-  TxEmissions extract_active_frame_emissions()
+  // Moves out everything emitted. Only the bottom frame may be active.
+  TxEmissions extract_emissions()
   {
-    assert(!frame_stack_.empty());
-    return emissions_.extract_since(frame_stack_.back().emissions_start());
+    assert(frame_stack_.size() == 1);
+    return std::exchange(emissions_, TxEmissions{});
   }
 
   HashBuffers &get_active_frame_hash_buffers()

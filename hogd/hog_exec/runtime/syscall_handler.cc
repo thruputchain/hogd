@@ -518,7 +518,7 @@ SystemCallHandler::extract_most_recent_frame_emissions()
   if (invocation_frame_stack_.empty()) {
     return TxEmissions{};
   }
-  return invocation_frame_stack_.extract_active_frame_emissions();
+  return invocation_frame_stack_.extract_emissions();
 }
 
 InvokeStatus<void>
