@@ -1,4 +1,5 @@
 add_subdirectory(crypto)
+add_subdirectory(ramdb_ffi)
 
 # The version check enforces that the toolchain we configured matches
 # the pin in rust-toolchain.toml. RUST_TSAN intentionally bypasses that
@@ -121,5 +122,6 @@ add_test(
 
 # Set environment variables for the test
 set_tests_properties(rust_workspace_tests PROPERTIES
-  ENVIRONMENT "${HOGD_RUST_ENV}"
+  FIXTURES_REQUIRED phase2_fixtures
+  ENVIRONMENT "${HOGD_RUST_ENV};RAMDB_REF_FIXTURE_DIR=${CMAKE_BINARY_DIR}/phase2_fixtures"
 )

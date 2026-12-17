@@ -62,3 +62,17 @@ target_link_libraries(
 # --timeout 300 from InsertUntilOOM and got it killed at 100s (#3584). Every
 # ctest invocation that runs these tests passes its own --timeout instead.
 hogd_discover_tests(ramdb_test)
+
+add_executable(
+  ramdb_ffi_smoke_test
+  ramdb_ffi_smoke_test.cc
+)
+add_dependencies(ramdb_ffi_smoke_test generate_ramdb_ffi_h)
+target_include_directories(ramdb_ffi_smoke_test PRIVATE ${CMAKE_BINARY_DIR})
+target_link_libraries(
+  ramdb_ffi_smoke_test
+  hogd
+  unified_lib
+  GTest::gtest_main
+)
+hogd_discover_tests(ramdb_ffi_smoke_test)

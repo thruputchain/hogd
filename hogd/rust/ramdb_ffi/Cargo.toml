@@ -1,0 +1,12 @@
+[package]
+name = "ramdb_ffi"
+version = "0.1.0"
+publish = false
+edition = "2024"
+rust-version = "1.96"
+
+[dependencies]
+ramdb = { path = "../../../../ramdb-src" }
+
+[lib]
+crate-type = ["rlib"]
