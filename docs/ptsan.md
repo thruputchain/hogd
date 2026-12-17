@@ -193,10 +193,12 @@ These are the PTSan 0.5.1 defects hogd has met in this configuration:
   crate's link interface names `-lc`. (`hogd/ptsan/CMakeLists.txt`)
 - The glibc build fails on a host that has the libselinux development
   package. (`scripts/ptsan/build-toolchain.sh`)
-- With 32-bit IDs (`id32-nonstrict-shared`), an object of 2 GiB or more stops
-  the program, as it does with the system's glibc.
 - A strict glibc (tried with 32-bit IDs) reports valid accesses of its own,
   in `getaddrinfo()` with a host name, `dladdr()`, and `backtrace_symbols()`.
+
+The configuration above has 16-bit IDs because the 2 GiB object limit of
+32-bit IDs, described under Limits, holds with this glibc as well. The 32-bit
+mode is `id32-nonstrict-shared`.
 
 What has been run this way is less than the default build's full test suite:
 64 test programs, with `nonstrict-shared`. They are all of x23's, hogd's
