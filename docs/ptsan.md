@@ -101,8 +101,9 @@ not been measured.
 
 PTSan's 32-bit IDs lift that limit, but an object of 2 GiB or more stops the
 program (`PTSan ID32 cannot represent objects of 2 GiB or larger`), and
-`hog-devnode` maps its ramdb arena, 15 GiB by default, as one object. hogd
-has not been built with `-DHOGD_PTSAN_CONFIG=ptsan-glibc-id32.cfg`.
+`hog-devnode` maps its ramdb arena, 15 GiB by default, as one object. Of a
+build with `-DHOGD_PTSAN_CONFIG=ptsan-glibc-id32.cfg`, only `base_test`,
+`crypto_test` and `ramdb_test` have been tried; they pass.
 
 `hogd::TaggedPointer` keeps its tag in the pointer bits PTSan uses, so the two
 cannot be combined. Nothing but the class's own test uses it, and that test
@@ -160,8 +161,8 @@ HOGD_PTSAN_GLIBC_SRC=~/src/glibc-2.43 ./scripts/ptsan/build-toolchain.sh
   -x -DOPENSSL_ROOT_DIR="$HOME/.cache/hogd-ptsan/openssl-nonstrict-shared"
 ```
 
-Both arguments are unpacked release tarballs. The glibc build adds about half
-an hour and 1.6 GB to the toolchain, the OpenSSL build two minutes.
+Both arguments are unpacked release tarballs. The glibc build adds 20 minutes
+and 1.6 GB to the toolchain, the OpenSSL build two minutes.
 
 Such a build differs from the default one as follows:
 
@@ -197,9 +198,12 @@ These are the PTSan 0.5.1 defects hogd has met in this configuration:
 - A strict glibc (tried with 32-bit IDs) reports valid accesses of its own,
   in `getaddrinfo()` with a host name, `dladdr()`, and `backtrace_symbols()`.
 
-What has been run this way is less than the default build's full test suite.
-With `nonstrict-shared`, `base_test`, `crypto_test` and `ramdb_test` pass, and
-`hog-devnode` starts, commits its first block, and shuts down cleanly. With
-`id32-nonstrict-shared`, 61 test programs were built: all of x23's, and
-hogd's base, container, crypto, ramdb, event, auth, metrics, HTTP and load
-generator tests. 1,312 tests pass, and `event_edges` is the one failure.
+What has been run this way is less than the default build's full test suite:
+64 test programs, with `nonstrict-shared`. They are all of x23's, hogd's
+base, container, crypto, ramdb, event, auth, metrics, HTTP, indexer and load
+generator tests, and the devnode tests. 1,581 tests pass and two fail: x23's
+`event_edges`, as described above, and the devnode test that needs IPv6,
+which the machine they ran on does not have. `hog-devnode` itself starts,
+commits its first block, and shuts down cleanly. With `id32-nonstrict-shared`,
+61 of these programs were built, all but the indexer and devnode tests. There
+1,312 tests pass, and `event_edges` fails.
