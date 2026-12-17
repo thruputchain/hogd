@@ -1833,8 +1833,8 @@ TEST_F(IndexerOutboxTest, EventRootMatchesEventBlockContext)
       dir_.directory(), 100,
       EventBlockContext::create_events_file(dir_.directory(), 100));
   context.executor_open_block();
-  ASSERT_TRUE(context.add_event(event_a, body_a)());
-  ASSERT_TRUE(context.add_event(event_b, body_b)());
+  ASSERT_TRUE(context.add_event(event_a, body_a, {})());
+  ASSERT_TRUE(context.add_event(event_b, body_b, {})());
   context.executor_close_block();
   context.finish_file_write()();
   const SHA256Hash production_root = context.get_root_hash();

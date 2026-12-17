@@ -12,6 +12,7 @@
 #include "hogd/base/coropoll.h"
 #include "hogd/base/rpc_server.h"
 #include "hogd/base/types.h"
+#include "outbound_queue.hh"
 #include "rpc_types.hh"
 #include "transaction.hh"
 #include "types.hh"
@@ -140,7 +141,8 @@ struct TestEventAggregatorExecRpc {
   x23::Async<RPCError>
   eventexecutor_emit_event(BlockID block_id, TransactionID tx_id,
                            TxEventLog const &event_log,
-                           ProposedTransaction const & /*proposed_tx*/)
+                           ProposedTransaction const & /*proposed_tx*/,
+                           OutboundMessageBatch const & /*outbound*/)
   {
     return event_aggregator_.emit_event(block_id, tx_id, event_log);
   }

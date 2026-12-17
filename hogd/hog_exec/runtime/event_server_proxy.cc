@@ -83,13 +83,12 @@ EventServerProxy::emit_event(
     ProposedTransaction const &proposed_tx,
     x23::Vec<OutboundMessage> const & /*outbound_messages*/)
 {
-  // TODO(geoff): send the outbound messages with the events once
-  // eventexecutor_emit_event takes an OutboundMessageBatch
-  // (thruput-protocol#309).
+  // TODO(geoff): send outbound_messages (thruput-protocol#309).
   RPCError r = RPCError::kRPCNone;
   try {
     r = co_await client_.eventexecutor_emit_event(block_id, tx_id, tx_event_log,
-                                                  proposed_tx);
+                                                  proposed_tx,
+                                                  OutboundMessageBatch{});
   } catch (std::exception const &e) {
     // Contain any throw (RPC error or bad_alloc): on this detached coroutine an
     // uncaught throw would terminate the executor (#2857). The diagnostic can
