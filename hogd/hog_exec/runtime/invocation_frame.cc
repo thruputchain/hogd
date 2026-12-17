@@ -256,9 +256,9 @@ RootFrameResult::try_acquire_frame_locks(
 {
   if (!stage_deltas(db_proxy, modified_items_, new_contract_deployments_,
                     observations)) {
-    co_return SystemStatus<bool>{false};
+    return SystemStatus<bool>{false};
   }
-  co_return co_await db_proxy.try_push_root_subtransaction();
+  return db_proxy.try_push_root_subtransaction();
 }
 
 void
