@@ -170,7 +170,9 @@ public:
   // Add a failure cleanup action. Cleanup actions run only if the graph fails,
   // after all normal nodes that were already running have drained. Callers arm
   // a cleanup after acquiring a resource and disarm it after the resource is
-  // released or ownership is transferred.
+  // released or ownership is transferred. The callable either returns an
+  // Async<void> or, for cleanup that never waits, returns nothing and runs
+  // without a coroutine frame.
   template<typename Fn> DagCleanup cleanup(std::string_view name, Fn &&fn)
   {
     std::lock_guard lock(mutex_);
@@ -198,6 +200,22 @@ public:
   {
     return add_node<T>(name, std::move(deps),
                        make_cpu_runner<T>(std::forward<Fn>(fn)));
+  }
+
+  // Add a root node whose callable never waits. It runs inline on the thread
+  // that starts the node, without cpu(...)'s switch to the pool.
+  template<typename T, typename Fn>
+  DagNode<T> sync(std::string_view name, Fn &&fn)
+  {
+    return sync<T>(name, DagDeps{}, std::forward<Fn>(fn));
+  }
+
+  // Add a node with dependencies whose callable never waits.
+  template<typename T, typename Fn>
+  DagNode<T> sync(std::string_view name, DagDeps deps, Fn &&fn)
+  {
+    return add_node<T>(name, std::move(deps),
+                       make_sync_runner<T>(std::forward<Fn>(fn)));
   }
 
   // Add an async root node. The callable must return Async<T> or Async<void>.
@@ -439,7 +457,9 @@ private:
     std::string name;
     std::vector<size_t> deps;
     std::vector<size_t> successors;
-    std::function<Async<void>(size_t)> run;
+    // Answers in MaybeAsync's value arm when the node finished without
+    // waiting (sync(...) nodes).
+    std::function<MaybeAsync<void>(size_t)> run;
     std::unique_ptr<NodeStorageBase> storage;
     NodeState state{NodeState::Pending};
     std::chrono::steady_clock::time_point queued_at;
@@ -449,15 +469,36 @@ private:
 
   struct CleanupBase {
     std::string name;
-    std::function<Async<void>()> run;
+    std::function<MaybeAsync<void>()> run;
     bool armed{false};
     size_t arm_order{0};
   };
 
-  // Wrap a synchronous callable as an Async<void> runner that first switches to
-  // the thread pool and then stores the result.
+  // Wrap a callable that never waits as a runner that calls it inline, stores
+  // the result, and answers in MaybeAsync's value arm without a frame.
   template<typename T, typename Fn>
-  std::function<Async<void>(size_t)> make_cpu_runner(Fn &&fn)
+  std::function<MaybeAsync<void>(size_t)> make_sync_runner(Fn &&fn)
+  {
+    if constexpr (std::is_void_v<T>) {
+      return [fn = std::decay_t<Fn>(std::forward<Fn>(fn))](
+                 size_t) mutable -> MaybeAsync<void> {
+        std::invoke(fn);
+        return {};
+      };
+    }
+    else {
+      return [this, fn = std::decay_t<Fn>(std::forward<Fn>(fn))](
+                 size_t id) mutable -> MaybeAsync<void> {
+        storage<T>(id).value.emplace(std::invoke(fn));
+        return {};
+      };
+    }
+  }
+
+  // Wrap a plain callable as a runner whose coroutine first switches to the
+  // thread pool, then runs the callable and stores its result.
+  template<typename T, typename Fn>
+  std::function<MaybeAsync<void>(size_t)> make_cpu_runner(Fn &&fn)
   {
     return [this, fn = std::decay_t<Fn>(std::forward<Fn>(fn))](
                size_t id) mutable -> Async<void> {
@@ -475,7 +516,7 @@ private:
   // Wrap an Async-returning callable as the common node runner type and store
   // the awaited result for non-void nodes.
   template<typename T, typename Fn>
-  std::function<Async<void>(size_t)> make_async_runner(Fn &&fn)
+  std::function<MaybeAsync<void>(size_t)> make_async_runner(Fn &&fn)
   {
     if constexpr (std::is_void_v<T>) {
       return [fn = std::decay_t<Fn>(std::forward<Fn>(fn))](
@@ -494,20 +535,29 @@ private:
   }
 
   template<typename Fn>
-  std::function<Async<void>()> make_cleanup_runner(Fn &&fn)
+  std::function<MaybeAsync<void>()> make_cleanup_runner(Fn &&fn)
   {
-    return
-        [fn = std::decay_t<Fn>(std::forward<Fn>(fn))]() mutable -> Async<void> {
-          co_await std::invoke(fn);
-          co_return;
-        };
+    if constexpr (is_awaitable<std::invoke_result_t<std::decay_t<Fn> &>>) {
+      return [fn = std::decay_t<Fn>(
+                  std::forward<Fn>(fn))]() mutable -> Async<void> {
+        co_await std::invoke(fn);
+        co_return;
+      };
+    }
+    else {
+      return [fn = std::decay_t<Fn>(
+                  std::forward<Fn>(fn))]() mutable -> MaybeAsync<void> {
+        std::invoke(fn);
+        return {};
+      };
+    }
   }
 
   // Register a node before the graph starts and wire predecessor/successor
   // edges. Dependencies must refer to earlier nodes.
   template<typename T>
   DagNode<T> add_node(std::string_view name, DagDeps deps,
-                      std::function<Async<void>(size_t)> runner)
+                      std::function<MaybeAsync<void>(size_t)> runner)
   {
     std::lock_guard lock(mutex_);
     x23assert(!started_);
@@ -732,12 +782,32 @@ private:
   void launch_node(size_t id) { run_node(id); }
 
   // Run one node, convert any exception into a graph failure, and then finish
-  // the node.
-  Detached run_node(size_t id)
+  // the node. A runner that finished without waiting is finished inline; only
+  // one still pending gets a coroutine to await it.
+  void run_node(size_t id)
   {
     bool failed = false;
     try {
-      co_await nodes_[id]->run(id);
+      MaybeAsync<void> result = nodes_[id]->run(id);
+      if (!result.has_value()) {
+        await_node(id, std::move(result));
+        return;
+      }
+    } catch (...) {
+      failed = true;
+      std::lock_guard lock(mutex_);
+      fail_locked(DagFailureKind::Exception, nodes_[id]->name,
+                  std::current_exception());
+    }
+    finish_node(id, failed);
+  }
+
+  // Sigh: noexcept, or a failed frame alloc would destroy a live Async.
+  Detached await_node(size_t id, MaybeAsync<void> pending) noexcept
+  {
+    bool failed = false;
+    try {
+      co_await pending;
     } catch (...) {
       failed = true;
       std::lock_guard lock(mutex_);
