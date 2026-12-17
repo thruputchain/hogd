@@ -50,7 +50,7 @@ jobs:
         uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1.7.0
         with:
           cache: rust
-          # ~/.cache/rustup holds the toolchains (1.93.0, 1.96.0, the contracts
+          # ~/.cache/rustup holds the toolchains (1.96.0, the contracts
           # nightly; see .github/actions/cached-rustup-home). Uncached, every
           # job downloaded them again (~20s of each Cargo Fetch).
           path: |
