@@ -48,6 +48,9 @@ module Ramdb
   , heapBytesUsed
   , diskBytesWritten
   , snapshotBytesWritten
+  , uncoveredWalBytes
+  , lastSnapshotBytes
+  , snapshotInProgress
   ) where
 
 import Ramdb.Database

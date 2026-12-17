@@ -10,7 +10,6 @@ module Hogdb.XdrUtil
   , int128XdrSize
   ) where
 
-import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Hogd.Base.Bytes
 import Hogd.Base.Int128

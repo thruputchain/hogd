@@ -40,11 +40,8 @@ module Hogdb.BlockTx
 
 import Control.Exception (SomeException, try)
 import Control.Monad
-import Data.ByteString (ByteString)
 import Data.IORef
-import Data.Vector (Vector)
 import Data.Vector qualified as V
-import Data.Word (Word32)
 import Hogd.Base.Int128
 import Hogd.Base.Panic
 import Hogd.Protocol

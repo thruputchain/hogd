@@ -75,7 +75,12 @@ showStat msg = case msg.body of
     Accepted_reply_reply_data'SUCCESS _ -> "SUCCESS"
     Accepted_reply_reply_data'PROG_MISMATCH m ->
       "PROG_MISMATCH[low=" ++ show m.low ++ ",high=" ++ show m.high ++ "]"
-    Accepted_reply_reply_data'default s -> show s
+    Accepted_reply_reply_data'default s -> tag (show s)
   Rpc_msg_body'REPLY (Reply_body'MSG_DENIED r) -> case r of
-    Rejected_reply'RPC_MISMATCH m -> "RPC_MISMATCH[low=" ++ show m.low ++ ",high=" ++ show m.high ++ "]"
-    Rejected_reply'AUTH_ERROR why -> "AUTH_ERROR[" ++ show why ++ "]"
+    Rejected_reply'RPC_MISMATCH _ -> "RPC_MISMATCH"
+    Rejected_reply'AUTH_ERROR why -> tag (show why)
+  where
+    -- An enumerator by its own name, without its type's.
+    tag shown = case break (== '\'') shown of
+      (_, _ : name) -> name
+      _ -> shown

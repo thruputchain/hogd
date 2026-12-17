@@ -53,13 +53,11 @@ module Hogdb.InvokeTx
 
 import Control.Monad
 import Data.Bits ((.&.))
-import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.HashMap.Strict (HashMap)
 import Data.HashMap.Strict qualified as HM
 import Data.IORef
 import Data.Vector qualified as V
-import Data.Word (Word32)
 import Hogd.Base.Int128
 import Hogd.Base.Log
 import Hogd.Base.Panic
@@ -424,7 +422,7 @@ requestAuthData tx addr args flags =
       if any (\s -> s.public_key_id >= kMaxSigners) signers
         then setConflict tx DbConflictCode'CapacityExceeded
         else do
-          let withKeys = foldl (\item s -> Change.setNewPk s.public_key_id s.public_key item) start signers
+          let withKeys = foldl (\acc s -> Change.setNewPk s.public_key_id s.public_key acc) start signers
               item = maybe withKeys (`Change.setNewRequiredWeight` withKeys) args.new_required_weight
           r <- requestChange tx (makeAddressAuthDataItemKey addr) (flagged flags (Change.authDataChange item))
           case r of

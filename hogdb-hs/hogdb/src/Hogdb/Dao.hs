@@ -70,14 +70,12 @@ module Hogdb.Dao
 import Control.Concurrent
 import Control.Exception (SomeException, throwIO, try)
 import Control.Monad
-import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.HashSet qualified as HS
 import Data.IORef
-import Data.Int (Int64)
 import Data.Map.Strict qualified as M
 import Data.Vector qualified as V
-import Data.Word (Word64, Word8)
+import Data.Word (Word8)
 import Hogd.Base.Bytes (encodeHex)
 import Hogd.Base.Int128
 import Hogd.Base.Log

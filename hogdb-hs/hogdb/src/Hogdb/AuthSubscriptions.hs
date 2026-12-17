@@ -22,7 +22,6 @@ import Data.ByteString.Char8 qualified as BC
 import Data.IORef
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as M
-import Data.Vector (Vector)
 import Hogd.Base.Log
 import Hogd.Protocol
 import Hogdb.ChunkRun

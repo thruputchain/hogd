@@ -40,10 +40,8 @@ module Hogdb.Types
   , contractCodeHash
   ) where
 
-import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.Hashable (Hashable (..))
-import Data.Word (Word64)
 import Hogd.Base.Bytes
 import Hogd.Base.Panic
 import Hogd.Crypto.Sha256 (sha256)

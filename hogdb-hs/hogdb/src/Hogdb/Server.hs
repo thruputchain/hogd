@@ -106,6 +106,9 @@ registerStoreMetrics db = do
         g <- Metrics.registerGauge Metrics.globalRegistry Metrics.ComponentDb name help
         Metrics.addScrapeHook Metrics.globalRegistry (sample >>= Metrics.gaugeRecord g . Metrics.saturatingGaugeValue)
   gauge "ramdb_snap_bytes_out" "Number of bytes written to all snapshot files since the last database recovery." (Ramdb.snapshotBytesWritten db)
+  gauge "ramdb_uncovered_wal_bytes" "WAL bytes not yet covered by a completed snapshot." (Ramdb.uncoveredWalBytes db)
+  gauge "ramdb_last_snapshot_bytes" "On-disk size in bytes of the last completed snapshot." (Ramdb.lastSnapshotBytes db)
+  gauge "ramdb_snapshot_in_progress" "1 while a snapshot is admitted or running, otherwise 0." (fromEnum <$> Ramdb.snapshotInProgress db)
   gauge "ramdb_disk_writer_bytes_out" "Number of bytes written to log files since the last database recovery." (Ramdb.diskBytesWritten db)
   gauge "ramdb_items" "Items held in memory." (Ramdb.itemCount db)
   gauge "ramdb_heap_bytes_used" "Bytes of the heap budget in use." (Ramdb.heapBytesUsed db)

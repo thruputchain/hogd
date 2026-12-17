@@ -9,13 +9,11 @@ module Hogdb.Rpc.Exec
 
 import Control.Monad
 import Data.Bits ((.&.))
-import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.IORef
 import Data.Set qualified as S
 import Data.Time.Clock.POSIX (getPOSIXTime)
 import Data.Vector qualified as V
-import Data.Word (Word32, Word64)
 import Hogd.Base.Log
 import Hogd.Base.Panic
 import Hogd.Protocol

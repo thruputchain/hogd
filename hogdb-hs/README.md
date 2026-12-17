@@ -55,6 +55,8 @@ cd hogdb-hs && cabal build all
 ```
 
 `HOGD_PROTOCOL_DIR` points the build at a protocol checkout elsewhere.
+`cabal.project.freeze` pins the dependency versions the suites were run with,
+those of GHC 9.4.7 included; remove it to build with another compiler.
 
 ## Running
 
@@ -75,7 +77,7 @@ usage: hog-db --db-path <path> --ram-bytes <bytes> --bind-ip <ip> [--coordinator
 | --- | --- |
 | `HOGD_LOG_FORMAT=json` | JSON log lines instead of the console format |
 | `HOGDB_DEBUG_CHECKS=1` | Turns on what the C++ compiles into debug builds: the state invariants (token conservation, token ages, shard ownership) checked at every commit, and block id bookkeeping |
-| `X23TRACE=<fd>` | Writes one line per RPC message to that file descriptor |
+| `X23TRACE=<fd>` | Writes one line per RPC message sent or received to that file descriptor, as for the C++ binaries |
 
 ## Tests
 
@@ -101,6 +103,9 @@ Its scenarios:
   savepoints, rollbacks, commits and aborts over a small key space, so that
   conflicts, invalid requests and blocks that cannot close are common;
 - eight executor connections committing transactions at once;
+- calls with arbitrary argument bytes to every procedure number of the
+  executor, scheduler and gateway programs, which must be refused or answered
+  alike;
 - each server restarted on the directory the other wrote, and extending its
   chain;
 - `--recover-to-height`.
@@ -112,10 +117,15 @@ cd hogdb-hs/hogdb && HOGDB_DIFF_SEEDS=500 HOGD_HS_HOG_DB=$(cabal list-bin hog-db
 | Variable | Effect |
 | --- | --- |
 | `HOGD_CXX_HOG_DB`, `HOGD_HS_HOG_DB` | The two binaries (defaults: `../../build/hogd/hog_db/hog-db`, and `hog-db` on the path) |
-| `HOGDB_DIFF_SEEDS=n` | Number of random scenarios (default 8) |
+| `HOGD_REQUIRE_CXX=1` | Fails, rather than skips, without a C++ binary |
+| `HOGDB_DIFF_SEEDS=n` | Number of random scenarios (default 8; a quarter as many arbitrary-bytes ones) |
 | `HOGDB_DIFF_STATS=1` | Prints how often each kind of reply was seen |
 | `HOGDB_DIFF_DUMP=1` | Prints the observation log |
 | `HOGDB_DIFF_VERBOSE=1` | Passes the servers' logs through |
+| `HOGDB_DIFF_SLOW=seconds` | Reports steps slower than that, and steps still running at three times that |
+| `HOGDB_DIFF_LOGDIR=dir`, `HOGDB_DIFF_TRACE_DIR=dir` | Keep each server's log, and its RPC trace, in a file there |
+| `HOGDB_DIFF_NODE_ENV="NAME=value ..."` | Adds to the servers' environment |
+| `HOGDB_DIFF_ONLY=concurrent` | Runs only the concurrent scenario, once per seed |
 | `HOGDB_BENCH="workers transactions"` | Times that load on each server instead of testing |
 
 **`ramdb/crosscheck`** has each storage engine write directories (with and
@@ -140,9 +150,11 @@ are inside the process.
   debug-only invariants; plain `assert`s of the C++ are not ported, and the
   debug-only shuffling of balance lock order is not either.
 - **Metrics.** `/metrics` lists metrics in sorted order. The ramdb gauges
-  that describe the C++ allocator (loglets) do not exist; `ramdb_items` and
+  that describe the C++ allocator (loglets), the log writer's queue and the
+  snapshot duration histogram do not exist; `ramdb_items` and
   `ramdb_heap_bytes_used` are added.
 - **Memory.** `--ram-bytes` bounds the bytes of stored items; the process
   uses more than that (see `ramdb/README.md`).
-- **RPC trace.** `X23TRACE` lines carry the same header as the C++ ones; the
-  payload is not printed.
+- **RPC trace.** `X23TRACE` lines carry the same header as the C++ ones
+  (peer, direction, xid, call or reply, procedure or failure); the arguments
+  and results are not printed.

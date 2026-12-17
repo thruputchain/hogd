@@ -16,7 +16,6 @@ module Hogdb.StorageCost
   , balanceCost
   ) where
 
-import Data.Word (Word32, Word64)
 import Hogd.Base.Int128
 import Hogd.Base.Panic
 import Hogd.Protocol

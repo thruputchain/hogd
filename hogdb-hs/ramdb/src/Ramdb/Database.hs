@@ -79,6 +79,9 @@ module Ramdb.Database
   , heapBytesUsed
   , diskBytesWritten
   , snapshotBytesWritten
+  , uncoveredWalBytes
+  , lastSnapshotBytes
+  , snapshotInProgress
   ) where
 
 import Control.Concurrent
@@ -903,3 +906,18 @@ diskBytesWritten = readIORef . dbBytesOut
 -- | Record bytes written to snapshot files since the database was opened.
 snapshotBytesWritten :: Database -> IO Int
 snapshotBytesWritten = readIORef . dbSnapBytesOut
+
+-- | Log bytes that no completed snapshot covers yet.
+uncoveredWalBytes :: Database -> IO Int
+uncoveredWalBytes db = do
+  written <- readIORef (dbBytesOut db)
+  covered <- readIORef (dbCoveredWalBytes db)
+  pure (dbWalBytesAtOpen db + written - covered)
+
+-- | The size on disk of the last completed snapshot; zero before the first.
+lastSnapshotBytes :: Database -> IO Int
+lastSnapshotBytes = readIORef . dbLastSnapshotBytes
+
+-- | Whether a snapshot is being written.
+snapshotInProgress :: Database -> IO Bool
+snapshotInProgress = readIORef . dbSnapshotRunning

@@ -273,13 +273,9 @@ scalarTypeD ctx = \case
   where
     zero = LitE (IntegerL 0)
 
--- The Haskell type of a declaration and expressions for its encoder
--- (@a -> Builder@) and decoder (@Get a@).
-declCodec :: Env -> String -> Decl -> Q (Type, Exp, Exp)
-declCodec env ctx d = (\(ty, p, g, _) -> (ty, p, g)) <$> declCodecD env ctx d
-
--- As 'declCodec', with an expression for the declaration's zero value: what
--- a value-initialised C++ object of the type holds.
+-- The Haskell type of a declaration, expressions for its encoder
+-- (@a -> Builder@) and decoder (@Get a@), and an expression for its zero
+-- value: what a value-initialised C++ object of the type holds.
 declCodecD :: Env -> String -> Decl -> Q (Type, Exp, Exp, Exp)
 declCodecD _ ctx DeclVoid = fail (ctx ++ ": internal error: void declaration has no codec")
 declCodecD env ctx (Decl t n q) = case (t, q) of

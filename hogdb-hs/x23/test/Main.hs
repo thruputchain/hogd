@@ -461,7 +461,17 @@ rpcTests =
         withCalc defaultMaxMessageSize $ \l _ -> withRaw l $ \s -> do
           sendRecord s (callHeader 1 3 0x20000099 1 0)
           (msg, _) <- recvReply s
-          showStat msg @?= "RPC_MISMATCH[low=2,high=2]"
+          showStat msg @?= "RPC_MISMATCH"
+    , testCase "a reply's status is described as the C++ library describes it" $ do
+        -- x23/tests/rpc_common.cc, the msg_show_stat cases.
+        showStat (callMsg 1 2 3 4) @?= "CALL"
+        showStat (successMsg 1) @?= "SUCCESS"
+        showStat (acceptErrorMsg 1 Accept_stat'PROC_UNAVAIL) @?= "PROC_UNAVAIL"
+        showStat (acceptErrorMsg 1 Accept_stat'GARBAGE_ARGS) @?= "GARBAGE_ARGS"
+        showStat (progMismatchMsg 1 2 9) @?= "PROG_MISMATCH[low=2,high=9]"
+        showStat (rpcMismatchMsg 1) @?= "RPC_MISMATCH"
+        let tooWeak = Rpc_msg_body'REPLY (Reply_body'MSG_DENIED (Rejected_reply'AUTH_ERROR Auth_stat'AUTH_TOOWEAK))
+        showStat (set @"body" tooWeak (rpcMismatchMsg 1)) @?= "AUTH_TOOWEAK"
     , testCase "arguments that do not decode exactly are garbage" $
         withCalc defaultMaxMessageSize $ \l _ -> withRaw l $ \s -> do
           -- too short, too long, and a string over its bound

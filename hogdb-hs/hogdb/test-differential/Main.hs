@@ -11,7 +11,6 @@ import Control.Concurrent
 import Control.Exception
 import Control.Monad
 import Data.Bits
-import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.ByteString.Builder qualified as B
 import Data.ByteString.Lazy qualified as BL
@@ -795,7 +794,7 @@ crossOpen cxx hs =
         on impl bin dir scenario = withFakePeers $ \peers ->
           withNode impl bin dir (Just (coordinatorAddress peers)) [] $ \node -> do
             logRef <- newIORef []
-            scenario logRef peers node
+            () <- scenario logRef peers node
             reverse <$> readIORef logRef
     builtByCxx <- on Cxx cxx cxxDir build
     builtByHs <- on Haskell hs hsDir build

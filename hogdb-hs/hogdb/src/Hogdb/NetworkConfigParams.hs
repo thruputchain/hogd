@@ -30,11 +30,8 @@ module Hogdb.NetworkConfigParams
   , maxContractSizeBytes
   ) where
 
-import Data.Int (Int32)
 import Data.Maybe (fromMaybe)
-import Data.Vector (Vector)
 import Data.Vector qualified as V
-import Data.Word (Word32, Word64)
 import Hogd.Base.Panic
 import Hogd.Protocol
 
@@ -243,7 +240,7 @@ unsupportedAdmissionRange params
             ++ " admits syscall API "
             ++ version newestMinor
             ++ ", newer than the "
-            ++ version kSyscallApiMinor
+            ++ version (kSyscallApiMinor :: Word64)
             ++ " this build implements; run a build that implements it"
         )
   | otherwise = Nothing
