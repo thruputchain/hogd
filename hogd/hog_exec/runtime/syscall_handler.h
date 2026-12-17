@@ -411,7 +411,9 @@ public:
 
   // === Bytestring syscalls ===
   // The returned span is only valid until another storage item is accessed.
-  [[nodiscard]] x23::Async<SystemStatus<StorageRead<std::span<const uint8_t>>>>
+  // Answers without a coroutine frame unless the snapshot cache misses.
+  [[nodiscard]] x23::MaybeAsync<
+      SystemStatus<StorageRead<std::span<const uint8_t>>>>
   get_bytestring(StorageKeyContractData const &storage_key);
   [[nodiscard]] SyscallStatus<void>
   set_bytestring(StorageKeyContractData const &storage_key,
@@ -421,8 +423,9 @@ public:
   // get_nnint returns the base value and the add value.
   // Returns the base value from the snapshot if load_from_snapshot is true.
   // Otherwise, returns a tx-local written set value, if one exists,
-  // or nullopt if not.
-  x23::Async<
+  // or nullopt if not. Answers without a coroutine frame unless the snapshot
+  // cache misses.
+  x23::MaybeAsync<
       SystemStatus<StorageRead<std::pair<std::optional<int128_t>, int128_t>>>>
   get_nnint(StorageKeyContractData const &storage_key, bool load_from_snapshot);
 
@@ -461,7 +464,8 @@ public:
   // The two must agree on what counts as a cold touch.
   [[nodiscard]] GasAmount
   peek_native_token_balance_load_gas(ContractAddress const &contract_address);
-  [[nodiscard]] x23::Async<SystemStatus<StorageRead<int128_t>>>
+  // Answers without a coroutine frame unless the snapshot cache misses.
+  [[nodiscard]] x23::MaybeAsync<SystemStatus<StorageRead<int128_t>>>
   get_native_token_balance(ContractAddress const &contract_address);
   [[nodiscard]] SyscallStatus<void>
   modify_native_token_balance(ContractAddress const &contract_address,
@@ -495,7 +499,7 @@ public:
   //
   // returns nullptr if the contract does not exist. The load must have been
   // recorded with note_code_load() first.
-  [[nodiscard]] x23::Async<SystemStatus<const Contract *>>
+  [[nodiscard]] x23::MaybeAsync<SystemStatus<const Contract *>>
   resolve_contract(SHA256Hash const &hash) const;
 
   // Record that this transaction is loading the code whose hash is [hash], as
@@ -507,8 +511,8 @@ public:
   // already-committed contract. Never builds a second one. The result is
   // borrowed -- both owners are node-stable and outlive this transaction's
   // runtimes. Returns nullptr (wrapped) if `hash` names no contract.
-  [[nodiscard]] x23::Async<SystemStatus<const PreparedContract *>>
-  resolve_prepared_contract(SHA256Hash hash);
+  [[nodiscard]] x23::MaybeAsync<SystemStatus<const PreparedContract *>>
+  resolve_prepared_contract(SHA256Hash const &hash);
 
   // The parameters this transaction's chain puts in force.
   NetworkConfigParams const &config_params() const;
@@ -568,7 +572,7 @@ private:
   std::unique_ptr<TransactionStats> stats_ = nullptr;
 
   // only set at the end of the transaction
-  std::optional<InvocationFrame> last_frame_;
+  std::optional<RootFrameResult> last_frame_;
   InvokeResult root_invoke_result_ =
       InvokeResult{.result_ = {}, .gas_consumed_ = 0};
   // perform_initial_validation() rejected the transaction (expired replay
@@ -617,6 +621,11 @@ private:
   // Record that this transaction is loading the deployment at [addr], as
   // note_code_load() records code.
   void note_deployment_load(ContractAddress const &addr);
+
+  // [base] plus an in-transaction [add], or InvalidSyscallInput if the sum
+  // overflows or goes negative.
+  static SyscallStatus<int128_t> native_token_balance_with_add(int128_t base,
+                                                               int128_t add);
 
   // Whether this handler's transaction has an already-expired replay uniquifier
   // (reads the executing height off the pinned tip). Returns false for the
@@ -669,7 +678,7 @@ private:
   // Commit the last call frame, if the last call frame succeeds.
   // Extracts relevant data structures, to prepare for committing the
   // transaction.
-  void commit_last_call_frame_success(InvocationFrame &&frame);
+  void commit_last_call_frame_success(RootFrameResult &&frame);
 
   // Shared failure epilogue for the two-phase-commit push/commit sites in
   // try_commit_transaction() and commit_body_discarded(): records the 2pc

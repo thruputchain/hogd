@@ -690,7 +690,7 @@ HogDevnodeNode::~HogDevnodeNode()
     // The scheduler sends RPCs to [db_scheduler_server_] in a detached
     // coroutine. Shut it down before destroying [db_scheduler_server_], or the
     // detached coroutine may send on an invalid file descriptor.
-    mempool_coord_server_.impl()->scheduler()->shut_down()();
+    mempool_coord_server_.impl()->scheduler()->shut_down();
     // This mirrors MempoolTestInfra's current shutdown assumption: the RPC
     // servers do not yet have a coordinated clean-shutdown API, but executor
     // shutdown is required so the [Executor] destructor does not block.
@@ -742,7 +742,7 @@ HogDevnodeNode::prepare_for_failed_construction() noexcept
         mempool_coord_server_.impl()->scheduler();
     if (scheduler != nullptr) {
       sched_db_server_.impl()->reset_scheduler()();
-      scheduler->shut_down()();
+      scheduler->shut_down();
     }
     executor_.shut_down();
     if (view_gateway_server_ != nullptr) {

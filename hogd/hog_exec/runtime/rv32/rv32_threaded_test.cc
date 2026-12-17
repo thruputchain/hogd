@@ -3898,9 +3898,8 @@ handlers_of(std::span<const uint32_t> words, uint32_t memory_bytes = 256,
   std::vector<Handler> handlers;
   handlers.reserve(words.size());
   for (size_t i = 0; i < words.size(); ++i) {
-    handlers.push_back(
-        ThreadedMachinePreInstantiationTestPeer::handler_at(*pre_instantiation,
-                                                            i));
+    handlers.push_back(ThreadedMachinePreInstantiationTestPeer::handler_at(
+        pre_instantiation.value(), i));
   }
   return handlers;
 }

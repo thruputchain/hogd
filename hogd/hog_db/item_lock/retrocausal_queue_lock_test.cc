@@ -323,7 +323,7 @@ protected:
 
   int64_t snapshot_price() { return narrow(snapshot().first); }
 
-  LockContext context() { return {&dao_, kHeight, key_, &kCostModel}; }
+  LockContext context() { return {&dao_, kHeight, key_, &kCostModel, nullptr}; }
 
   int64_t reserve(ItemLock &lock, const ItemChange &change)
   {
