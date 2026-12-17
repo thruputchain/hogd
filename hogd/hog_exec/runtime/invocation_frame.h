@@ -31,6 +31,7 @@
 #include "hogd/hog_exec/runtime/item/frame_item_key.h"
 #include "hogd/hog_exec/runtime/item/item_view.h"
 #include "invoke_flag.hh"
+#include "outbound_queue.hh"
 #include "storage_item.hh"
 #include "transaction.hh"
 #include "transaction_trace.hh"
@@ -104,6 +105,26 @@ public:
   {
     auto out = std::move(events_);
     events_.clear();
+    return out;
+  }
+
+  // Records an OutboundQueueInsert. Like events, outbound messages join the
+  // parent frame only if this frame succeeds, and are sent alongside the
+  // transaction's events.
+  void add_outbound_message(OutboundMessage message)
+  {
+    outbound_messages_.emplace_back(std::move(message));
+  }
+
+  x23::Vec<OutboundMessage> const &get_outbound_messages() const
+  {
+    return outbound_messages_;
+  }
+
+  x23::Vec<OutboundMessage> extract_outbound_messages()
+  {
+    auto out = std::move(outbound_messages_);
+    outbound_messages_.clear();
     return out;
   }
 
@@ -284,6 +305,7 @@ private:
 
   // Accumulates the events created in the current call frame (and child frames)
   x23::Vec<TxEmittedEvent> events_;
+  x23::Vec<OutboundMessage> outbound_messages_;
   size_t event_count_ = 0;
 
   uint32_t try_invoke_frame_count_ = 0;
@@ -437,6 +459,19 @@ public:
     assert(!frame_stack_.empty());
     assert(event.contract_address == frame_stack_.back().address());
     frame_stack_.back().log_event(std::move(event));
+  }
+
+  void add_outbound_message(OutboundMessage message)
+  {
+    assert(!frame_stack_.empty());
+    assert(message.sender == frame_stack_.back().address());
+    frame_stack_.back().add_outbound_message(std::move(message));
+  }
+
+  x23::Vec<OutboundMessage> copy_active_frame_outbound_messages() const
+  {
+    assert(!frame_stack_.empty());
+    return frame_stack_.back().get_outbound_messages();
   }
 
   void deploy_contract(ContractAddress const &addr,

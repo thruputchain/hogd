@@ -71,6 +71,9 @@ InvocationFrame::commit_successful_child_frame(InvocationFrame &&frame)
   events_.append_range(
       std::ranges::subrange(std::make_move_iterator(frame.events_.begin()),
                             std::make_move_iterator(frame.events_.end())));
+  outbound_messages_.append_range(std::ranges::subrange(
+      std::make_move_iterator(frame.outbound_messages_.begin()),
+      std::make_move_iterator(frame.outbound_messages_.end())));
 
   new_contract_deployments_.reserve(new_contract_deployments_.size() +
                                     frame.new_contract_deployments_.size());

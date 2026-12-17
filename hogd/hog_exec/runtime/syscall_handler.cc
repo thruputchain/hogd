@@ -52,6 +52,7 @@
 #include "hogd/hog_exec/runtime/runtime.h"
 #include "hogd/hog_exec/runtime/rv32/stack_usage.h"
 #include "invoke_flag.hh"
+#include "outbound_queue.hh"
 #include "precompiles.hh"
 #include "retrocausal_queue.hh"
 #include "rpc_types.hh"
@@ -481,6 +482,24 @@ SystemCallHandler::get_most_recent_frame_events() const
   return invocation_frame_stack_.copy_active_frame_events();
 }
 
+x23::Vec<OutboundMessage>
+SystemCallHandler::get_most_recent_frame_outbound_messages() const
+{
+  if (last_frame_finished_) {
+    assert(invocation_frame_stack_.empty());
+    // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
+    if (!last_frame_.has_value() || last_frame_.value().should_revert()) {
+      return x23::Vec<OutboundMessage>();
+    }
+    // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
+    return last_frame_.value().get_outbound_messages();
+  }
+  if (invocation_frame_stack_.empty()) {
+    return x23::Vec<OutboundMessage>();
+  }
+  return invocation_frame_stack_.copy_active_frame_outbound_messages();
+}
+
 InvocationFrameOutput
 SystemCallHandler::extract_most_recent_frame_output()
 {
@@ -634,9 +653,10 @@ SystemCallHandler::try_commit_transaction()
   // transaction as a no-op: body effects are discarded, but RCQ observations
   // and the replay nonce are still committed (see commit_body_discarded).
   if (last_frame.should_revert()) {
-    // Extract the events so that the reverted transaction's events cannot be
-    // sent later to the event server.
+    // Extract the events and outbound messages so that the reverted
+    // transaction's cannot be sent later to the event server.
     last_frame.extract_events();
+    last_frame.extract_outbound_messages();
     co_return co_await commit_body_discarded(
         ExecResult::ExecResultTxRootFrameReverted);
   }
@@ -724,6 +744,7 @@ SystemCallHandler::abort_transaction()
   // event-emitting root_invoke (issue #2454).
   if (last_frame_.has_value()) {
     last_frame_.value().extract_events();
+    last_frame_.value().extract_outbound_messages();
   }
   HogexecMetrics::mark_tx_failed(root_invoke_result_,
                                  get_block_execution_mode());
@@ -1571,6 +1592,9 @@ SystemCallHandler::emit_events(ExecResult exec_result,
   auto events = (root_invoke_succeeded() && last_frame_.has_value())
                     ? last_frame_.value().extract_events()
                     : x23::Vec<TxEmittedEvent>{};
+  auto outbound_messages = (root_invoke_succeeded() && last_frame_.has_value())
+                               ? last_frame_.value().extract_outbound_messages()
+                               : x23::Vec<OutboundMessage>{};
   // The handler is finished once events are emitted, so move the root output
   // (which carries the return buffer) rather than copying it.
   auto root_output =
@@ -1586,7 +1610,7 @@ SystemCallHandler::emit_events(ExecResult exec_result,
           .gas_consumed = root_invoke_result_.gas_consumed_,
           .events = std::move(events),
       },
-      std::move(proposed_tx));
+      std::move(proposed_tx), outbound_messages);
 }
 
 SyscallStatus<void>
@@ -2515,7 +2539,7 @@ SystemCallHandler::set_address_required_weight(Weight required_weight)
 }
 
 SystemStatus<SyscallStatus<void>>
-SystemCallHandler::insert_outbound_message()
+SystemCallHandler::insert_outbound_message(OutboundMessageId const &message_id)
 {
   assert(!invocation_frame_stack_.empty());
   auto *item_view = invocation_frame_stack_.get_item_view(
@@ -2536,7 +2560,13 @@ SystemCallHandler::insert_outbound_message()
   if (inserts >= config_params().max_outbound_queue_block_entries) {
     return SyscallError{SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput};
   }
-  return item_view->set(OutboundQueueItem{inserts + 1});
+  if (auto set = item_view->set(OutboundQueueItem{inserts + 1}); !set) {
+    return set;
+  }
+  invocation_frame_stack_.add_outbound_message(
+      OutboundMessage{.sender = get_current_address(),
+                      .message_id = message_id});
+  return SyscallStatus<void>{};
 }
 
 const AuthClaim &

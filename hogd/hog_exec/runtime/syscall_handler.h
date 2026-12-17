@@ -38,6 +38,7 @@
 #include "hogd/hog_exec/runtime/rv32/stack_usage.h"
 #include "hogd/hog_exec/runtime/syscall_meta_concept.h"
 #include "invoke_flag.hh"
+#include "outbound_queue.hh"
 #include "retrocausal_queue.hh"
 #include "rpc_types.hh"
 #include "storage_item.hh"
@@ -165,6 +166,8 @@ public:
 
   InvocationFrameOutput get_most_recent_frame_output() const;
   x23::Vec<TxEmittedEvent> get_most_recent_frame_events() const;
+  // The outbound messages of the most recent frame, as for its events.
+  x23::Vec<OutboundMessage> get_most_recent_frame_outbound_messages() const;
   // As above, but move the output and events out instead of copying them (the
   // return buffer and event payloads can be large). For a caller that is done
   // with the handler: afterwards the getters above return unspecified values.
@@ -483,8 +486,11 @@ public:
   // Counts one more insert into the current contract's outbound queue.
   // Fails with InvalidSyscallInput once the contract has made
   // max_outbound_queue_block_entries inserts in this transaction. The count
-  // lives in the current frame, so an aborted frame discards its inserts.
-  [[nodiscard]] SystemStatus<SyscallStatus<void>> insert_outbound_message();
+  // lives in the current frame, so an aborted frame discards its inserts. The
+  // message joins the frame's outbound messages, which go to the event server
+  // alongside the transaction's events.
+  [[nodiscard]] SystemStatus<SyscallStatus<void>>
+  insert_outbound_message(OutboundMessageId const &message_id);
 
   // Auth token syscalls
   [[nodiscard]] SyscallStatus<uint32_t>

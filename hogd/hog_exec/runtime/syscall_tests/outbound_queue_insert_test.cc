@@ -35,6 +35,7 @@
 #include "transaction.hh"
 #include "types.hh"
 #include "x23/async.h"
+#include "x23/vec.h"
 
 namespace hogd {
 // NOLINTBEGIN(bugprone-exception-escape)
@@ -65,6 +66,16 @@ config_with_limit(uint32_t limit)
   NetworkConfigParams::set_param(
       config, ConfigParamID::kConfigParamMaxOutboundQueueBlockEntries, limit);
   return config;
+}
+
+// The outbound message [sender] sends with the id whose bytes are all [tag],
+// as insert() makes them.
+OutboundMessage
+message(ContractAddress const &sender, uint8_t tag)
+{
+  OutboundMessage out{.sender = sender, .message_id = {}};
+  out.message_id.fill(tag);
+  return out;
 }
 
 // Calls OutboundQueueInsert [n] times and returns the last call's code,
@@ -248,7 +259,15 @@ TEST_F(OutboundQueueInsertTest, InsertPastTheLimitIsRefused)
 // failed, and nothing would have committed.
 TEST_F(OutboundQueueInsertTest, AbortedFrameDiscardsItsInserts)
 {
-  ASSERT_EQ(run(kDriver, kDriveAbortThenInsert), ExecResult::ExecResultOK);
+  auto handler =
+      make_new_system_call_handler(make_tx(kDriver, kDriveAbortThenInsert),
+                                   *context_);
+  ASSERT_TRUE(handler.root_invoke()().is_root_success());
+  // Only the second child's messages go to the event server.
+  EXPECT_EQ(handler.get_most_recent_frame_outbound_messages(),
+            (x23::Vec<OutboundMessage>{message(kSender, 0),
+                                       message(kSender, 1)}));
+  ASSERT_EQ(handler.try_commit_transaction()(), ExecResult::ExecResultOK);
   // The block holds the second child's two inserts, which is the limit.
   EXPECT_EQ(run(kSender, kInsertOnce),
             ExecResult::ExecResultTxNonDeterministicError);
@@ -267,6 +286,10 @@ TEST_F(OutboundQueueInsertTest, SuccessiveChildrenCarryTheRunningTotal)
   {
     auto handler = make_new_system_call_handler(tx, *context_);
     ASSERT_TRUE(handler.root_invoke()().is_root_success());
+    // Both children's messages, in order, go to the event server.
+    EXPECT_EQ(handler.get_most_recent_frame_outbound_messages(),
+              (x23::Vec<OutboundMessage>{message(kSender, 0),
+                                         message(kSender, 0)}));
     proposal_data = handler.extract_proposal_data();
     ASSERT_EQ(handler.try_commit_transaction()(), ExecResult::ExecResultOK);
   }

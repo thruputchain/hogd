@@ -8,14 +8,13 @@
 namespace hogd {
 
 // The insert reaches HogDb as a count, the current contract's
-// kDeltaTypeOutboundQueueInsert delta.
-// TODO(geoff): send [message_id] to the event service, which builds the
-// block's trie of outbound messages (ProposalHeader::outbound_hash).
+// kDeltaTypeOutboundQueueInsert delta, and the message joins the frame's
+// outbound messages, which go to the event server with its events.
 SyscallInnerResult
 syscall_OutboundQueueInsert_inner(SystemCallHandler &syscall_handler,
-                                  OutboundMessageId const & /*message_id*/)
+                                  OutboundMessageId const &message_id)
 {
-  auto status = syscall_handler.insert_outbound_message();
+  auto status = syscall_handler.insert_outbound_message(message_id);
   if (!status) {
     return SyscallInnerResult{status.error().to_host_fn_error(),
                               WrappedGasAmount{0}};
