@@ -8,5 +8,8 @@ rust-version = "1.96"
 [dependencies]
 ramdb = { path = "../../../../ramdb-src" }
 
+[dev-dependencies]
+blake3 = "1"
+
 [lib]
 crate-type = ["rlib"]

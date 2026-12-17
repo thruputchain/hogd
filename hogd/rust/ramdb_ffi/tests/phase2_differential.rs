@@ -4,6 +4,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use ramdb::{Config, Database, Error};
 
+const TYPED: &str = "scenario_101_typed_and_errors.tsv";
+const CONTRACTS: &str = "scenario_202_boundaries_and_contracts.tsv";
+const LIFECYCLE: &str = "scenario_303_lifecycle_reopen_snapshot_rollback.tsv";
+const SEEDED: &str = "scenario_404_seeded_differential.tsv";
+
 static DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,6 +92,45 @@ fn encode_hex(bytes: &[u8]) -> String {
         s.push(HEX[(b & 0x0f) as usize] as char);
     }
     s
+}
+
+// Mirror hog_db's is_state_item and LtHash16::apply_pieces on the replayed
+// rows. The key length is part of the element, even for fixed-size keys.
+fn check_lthash(
+    rows: &[(Vec<u8>, u8, Vec<u8>)],
+    expected: &str,
+) -> Result<(), String> {
+    let mut state = [0u8; 2048];
+    let mut element = [0u8; 2048];
+    for (key, tag, value) in rows {
+        match key.first().copied() {
+            Some(b'A' | b'<') => continue, // native-token age and global metadata
+            Some(b'B' | b'D' | b'M' | b'K' | b'C' | b'R' | b'U' | b'Q') => {}
+            prefix => {
+                return Err(format!("unknown LtHash16 key prefix {prefix:?}"));
+            }
+        }
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(&(key.len() as u64).to_le_bytes());
+        hasher.update(key);
+        hasher.update(&[*tag]);
+        hasher.update(value);
+        hasher.finalize_xof().fill(&mut element);
+        for (sum, word) in state
+            .as_chunks_mut::<2>()
+            .0
+            .iter_mut()
+            .zip(element.as_chunks::<2>().0)
+        {
+            *sum = u16::from_le_bytes(*sum)
+                .wrapping_add(u16::from_le_bytes(*word))
+                .to_le_bytes();
+        }
+    }
+    if encode_hex(&state) != expected {
+        return Err("LtHash16 mismatch".into());
+    }
+    Ok(())
 }
 
 fn collect_sorted_rows(db: &Database) -> Vec<(Vec<u8>, u8, Vec<u8>)> {
@@ -177,14 +221,30 @@ fn replay_fixture_str(
     file_name: &str,
     contents: &str,
 ) -> Result<ReplaySummary, Mismatch> {
+    // The test selects the scenario. Never take its identity from the input.
+    let (seed, name) = file_name
+        .strip_prefix("scenario_")
+        .and_then(|s| s.strip_suffix(".tsv"))
+        .and_then(|s| s.split_once('_'))
+        .expect("fixture filename");
+    let seed: u64 = seed.parse().expect("fixture seed");
+    let mut lines = contents.lines().peekable();
+    let header = format!("# ramdb-ref-fixture-v1\tseed={seed}\tname={name}");
+    if lines.next() != Some(header.as_str()) {
+        return Err(Mismatch {
+            file: file_name.into(),
+            seed,
+            op_index: 0,
+            lsn: 0,
+            detail: format!("expected fixture header {header:?}"),
+        });
+    }
+
     let dir = TempDbDir::new(file_name);
     let cfg = rust_cfg();
     let mut db = Some(
         Database::open(&dir.path, cfg.clone()).expect("open fresh rust ramdb"),
     );
-
-    let mut lines = contents.lines().peekable();
-    let mut seed_seen = 0u64;
     let mut ops_replayed = 0u64;
     let mut current_lsn = 0u64;
     let mut saw_end = false;
@@ -196,54 +256,8 @@ fn replay_fixture_str(
         }
         let cols: Vec<&str> = line.split('\t').collect();
         let op = cols[0];
-        if saw_end {
-            return Err(Mismatch {
-                file: file_name.to_string(),
-                seed: seed_seen,
-                op_index: ops_replayed,
-                lsn: current_lsn,
-                detail: format!("unexpected trailing record after END: {line}"),
-            });
-        }
-        if op == "END" {
-            let end_seed: u64 = cols[1].parse().expect("parse END seed");
-            let end_ops: u64 = cols[2].parse().expect("parse END op_count");
-            let end_lsn: u64 = cols[3].parse().expect("parse END lsn");
-            if end_seed != seed_seen
-                || end_ops != ops_replayed
-                || end_lsn != current_lsn
-            {
-                return Err(Mismatch {
-                    file: file_name.to_string(),
-                    seed: end_seed,
-                    op_index: ops_replayed,
-                    lsn: current_lsn,
-                    detail: format!(
-                        "END summary mismatch: expected (seed={end_seed}, ops={end_ops}, lsn={end_lsn}), got (seed={seed_seen}, ops={ops_replayed}, lsn={current_lsn})"
-                    ),
-                });
-            }
-            saw_end = true;
-            continue;
-        }
-        let seed: u64 = cols[1].parse().expect("parse seed");
-        let op_index: u64 = cols[2].parse().expect("parse op_index");
-        let lsn_before: u64 = cols[3].parse().expect("parse lsn_before");
-        if op_index != ops_replayed {
-            return Err(Mismatch {
-                file: file_name.to_string(),
-                seed,
-                op_index,
-                lsn: lsn_before,
-                detail: format!(
-                    "non-contiguous op_index: expected {ops_replayed}, got {op_index}"
-                ),
-            });
-        }
-        seed_seen = seed;
-        current_lsn = lsn_before;
-        ops_replayed += 1;
-
+        let op_index = ops_replayed;
+        let lsn_before = current_lsn;
         let err = |detail: String| Mismatch {
             file: file_name.to_string(),
             seed,
@@ -251,6 +265,30 @@ fn replay_fixture_str(
             lsn: lsn_before,
             detail,
         };
+
+        if saw_end {
+            return Err(err(format!(
+                "unexpected trailing record after END: {op}"
+            )));
+        }
+        // END uses the same fields with the final count and LSN.
+        for (i, field, expected) in [
+            (1, "seed", seed),
+            (2, "op_index", op_index),
+            (3, "LSN", lsn_before),
+        ] {
+            let actual = cols.get(i).copied().unwrap_or("");
+            if actual.parse::<u64>() != Ok(expected) {
+                return Err(err(format!(
+                    "{op} {field}: expected {expected}, got {actual:?}"
+                )));
+            }
+        }
+        if op == "END" {
+            saw_end = true;
+            continue;
+        }
+        ops_replayed += 1;
 
         match op {
             "PUT" => {
@@ -505,7 +543,7 @@ fn replay_fixture_str(
             }
             "SCAN_SORTED" => {
                 let row_count: usize = cols[4].parse().unwrap();
-                let lthash_hex = cols[5].to_string();
+                let lthash_hex = cols.get(5).copied().unwrap_or("");
                 let expected = parse_expected_rows(&mut lines, row_count);
                 let actual = collect_sorted_rows(db.as_ref().unwrap());
                 compare_rows(
@@ -527,7 +565,8 @@ fn replay_fixture_str(
                     &expected,
                     &view_rows,
                 )?;
-                scan_lthashes.push((lsn_before, lthash_hex));
+                check_lthash(&actual, lthash_hex).map_err(err)?;
+                scan_lthashes.push((lsn_before, lthash_hex.to_owned()));
             }
             "REOPEN" => {
                 assert_eq!(cols[4], "ok");
@@ -580,6 +619,11 @@ fn replay_fixture_str(
                             &expected,
                             &actual,
                         )?;
+                        check_lthash(
+                            &actual,
+                            cols.get(7).copied().unwrap_or(""),
+                        )
+                        .map_err(err)?;
                     }
                     Err(Error::NotFound) => {
                         if exp_status != "not_found" {
@@ -643,6 +687,11 @@ fn replay_fixture_str(
                             &expected,
                             &actual,
                         )?;
+                        check_lthash(
+                            &actual,
+                            cols.get(7).copied().unwrap_or(""),
+                        )
+                        .map_err(err)?;
                         current_lsn = target_lsn;
                         db = Some(truncated);
                     }
@@ -680,7 +729,7 @@ fn replay_fixture_str(
     if !saw_end {
         return Err(Mismatch {
             file: file_name.to_string(),
-            seed: seed_seen,
+            seed,
             op_index: ops_replayed,
             lsn: current_lsn,
             detail: "incomplete fixture: missing END record".to_string(),
@@ -688,7 +737,7 @@ fn replay_fixture_str(
     }
 
     Ok(ReplaySummary {
-        seed: seed_seen,
+        seed,
         ops_replayed,
         scan_lthashes,
     })
@@ -704,13 +753,7 @@ fn fixture_dir() -> PathBuf {
 #[test]
 fn replay_all_phase2a_reference_fixtures() {
     let dir = fixture_dir();
-    let files = [
-        "scenario_101_typed_and_errors.tsv",
-        "scenario_202_boundaries_and_contracts.tsv",
-        "scenario_303_lifecycle_reopen_snapshot_rollback.tsv",
-        "scenario_404_seeded_differential.tsv",
-    ];
-    for name in files {
+    for name in [TYPED, CONTRACTS, LIFECYCLE, SEEDED] {
         let path = dir.join(name);
         let contents = fs::read_to_string(&path).unwrap_or_else(|e| {
             panic!(
@@ -745,9 +788,7 @@ fn replay_detects_single_expected_tag_mutation() {
     let dir = fixture_dir();
 
     // 1. Mutate ONE expected tag in a GET line of scenario_101.
-    let s101 =
-        fs::read_to_string(dir.join("scenario_101_typed_and_errors.tsv"))
-            .expect("read scenario_101");
+    let s101 = fs::read_to_string(dir.join(TYPED)).expect("read scenario_101");
     let mut mutated_get = Vec::new();
     let mut target_get: Option<(u64, u64)> = None;
     for line in s101.lines() {
@@ -767,7 +808,7 @@ fn replay_detects_single_expected_tag_mutation() {
         mutated_get.push(line.to_string());
     }
     let (exp_op, exp_lsn) = target_get.expect("found ok GET line");
-    let m = replay_fixture_str("mutated_get_101", &mutated_get.join("\n"))
+    let m = replay_fixture_str(TYPED, &mutated_get.join("\n"))
         .expect_err("single GET tag flip MUST fail comparison");
     assert_eq!(m.seed, 101);
     assert_eq!(m.op_index, exp_op);
@@ -800,17 +841,15 @@ fn replay_detects_single_expected_tag_mutation() {
         mutated_row.push(line.to_string());
     }
     let (exp_op, exp_lsn) = target_row.expect("found SCAN_SORTED ROW line");
-    let m = replay_fixture_str("mutated_scan_row_101", &mutated_row.join("\n"))
+    let m = replay_fixture_str(TYPED, &mutated_row.join("\n"))
         .expect_err("single SCAN_SORTED row tag flip MUST fail comparison");
     assert_eq!(m.seed, 101);
     assert_eq!(m.op_index, exp_op);
     assert_eq!(m.lsn, exp_lsn);
 
     // 3. Mutate ONE expected tag in a ROW line under historical OPEN_AT_LSN of scenario_303.
-    let s303 = fs::read_to_string(
-        dir.join("scenario_303_lifecycle_reopen_snapshot_rollback.tsv"),
-    )
-    .expect("read scenario_303");
+    let s303 =
+        fs::read_to_string(dir.join(LIFECYCLE)).expect("read scenario_303");
     let mut mutated_hist = Vec::new();
     let mut in_hist: Option<(u64, u64)> = None;
     let mut target_hist: Option<(u64, u64)> = None;
@@ -839,9 +878,8 @@ fn replay_detects_single_expected_tag_mutation() {
         mutated_hist.push(line.to_string());
     }
     let (exp_op, exp_lsn) = target_hist.expect("found OPEN_AT_LSN ROW line");
-    let m =
-        replay_fixture_str("mutated_hist_row_303", &mutated_hist.join("\n"))
-            .expect_err("single OPEN_AT_LSN row tag flip MUST fail comparison");
+    let m = replay_fixture_str(LIFECYCLE, &mutated_hist.join("\n"))
+        .expect_err("single OPEN_AT_LSN row tag flip MUST fail comparison");
     assert_eq!(m.seed, 303);
     assert_eq!(m.op_index, exp_op);
     assert_eq!(m.lsn, exp_lsn);
@@ -849,7 +887,73 @@ fn replay_detects_single_expected_tag_mutation() {
     // 4. Truncated fixture missing END record MUST fail comparison.
     let truncated: String =
         s101.lines().take(25).collect::<Vec<_>>().join("\n");
-    let m = replay_fixture_str("truncated_101", &truncated)
+    let m = replay_fixture_str(TYPED, &truncated)
         .expect_err("truncated fixture missing END record MUST fail");
     assert!(m.detail.contains("missing END record"));
+}
+
+#[test]
+fn replay_rejects_substituted_fixture() {
+    let other = fs::read_to_string(fixture_dir().join(CONTRACTS)).unwrap();
+    let m = replay_fixture_str(SEEDED, &other).expect_err("wrong scenario");
+    assert_eq!((m.seed, m.op_index, m.lsn), (404, 0, 0));
+    assert!(m.detail.contains("header"));
+}
+
+// Change one field in a real fixture. Report the position before the mutation.
+fn check_mutation(
+    file: &str,
+    op: &str,
+    column: usize,
+    mutate: impl FnOnce(&str) -> String,
+    reason: &str,
+) {
+    let contents = fs::read_to_string(fixture_dir().join(file)).unwrap();
+    let line = contents
+        .lines()
+        .find(|line| {
+            let cols: Vec<_> = line.split('\t').collect();
+            cols[0] == op && (op == "SCAN_SORTED" || cols[5] == "ok")
+        })
+        .expect("operation in fixture");
+    let mut fields: Vec<_> = line.split('\t').collect();
+    let seed = fields[1].parse::<u64>().unwrap();
+    let index = fields[2].parse::<u64>().unwrap();
+    let lsn = fields[3].parse::<u64>().unwrap();
+    let changed = mutate(fields[column]);
+    fields[column] = &changed;
+    let mutated = contents.replacen(line, &fields.join("\t"), 1);
+    let m =
+        replay_fixture_str(file, &mutated).expect_err("accepted changed field");
+    assert_eq!((m.seed, m.op_index, m.lsn), (seed, index, lsn));
+    assert!(m.detail.contains(reason), "{m}");
+}
+
+#[test]
+fn replay_rejects_changed_seed() {
+    check_mutation(SEEDED, "SCAN_SORTED", 1, |_| "999".into(), "seed");
+}
+
+#[test]
+fn replay_rejects_changed_lsn() {
+    check_mutation(SEEDED, "SCAN_SORTED", 3, |_| "999".into(), "LSN");
+}
+
+#[test]
+fn replay_rejects_changed_hashes() {
+    for (op, column) in
+        [("SCAN_SORTED", 5), ("OPEN_AT_LSN", 7), ("OPEN_TRUNCATE", 7)]
+    {
+        check_mutation(
+            SEEDED,
+            op,
+            column,
+            |hex| {
+                let mut bytes = decode_hex(hex);
+                bytes[0] ^= 1;
+                encode_hex(&bytes)
+            },
+            "LtHash16",
+        );
+    }
 }
