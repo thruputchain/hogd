@@ -4343,12 +4343,12 @@ TEST(Mempool, AuthChangedEvictsInvalidTxs)
   txs[0].signatures.push_back(make_signature(sk, tx, /*public_key_id=*/0,
                                              MempoolTestInfra::kNetworkHash));
 
-  // Submit the tx — should pass auth (weight 1 >= required 1)
+  // Submit the tx; should pass auth (weight 1 >= required 1)
   server.mempool_coord_rpc().schedulercoord_submit_unvetted(
       t_to_parallel_batch(SignedTransactionBatch{txs[0]})())();
   EXPECT_EQ(server.mempool_coord_rpc().scheduler()->size(), 1UL);
 
-  // Now raise the required_weight to 10 — the tx (weight 1) no longer qualifies
+  // Now raise the required_weight to 10; the tx (weight 1) no longer qualifies
   auth_data.required_weight = 10;
   auth_data.last_written_height = 2;
   server.set_address_auth_data(MempoolTestInfra::kAccountAddresses[0],

@@ -259,7 +259,7 @@ public:
   {
     // Checked under the head lock: if sync() already drained this head, its
     // unlock happens-before this acquisition, so the load must see true. A
-    // check before the lock would leave a gap — a writer paused between
+    // check before the lock would leave a gap: a writer paused between
     // checking and locking evades both this and the drain's try_lock CHECK.
     // No write may overlap sync(); see sync_active_.
     CHECK(!w_.sync_active_.load(std::memory_order_relaxed));

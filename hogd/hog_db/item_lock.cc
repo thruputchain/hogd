@@ -68,7 +68,7 @@ ItemLock::try_atomic_change_lock(const ItemChange *before,
 
   std::unique_lock<x23::TestLock> lock(lock_);
 
-  // Recheck after acquiring the mutex — an exclusive commit may have
+  // Recheck after acquiring the mutex: an exclusive commit may have
   // finalized while we were waiting.
   lock_state = lock_state_.load(std::memory_order_acquire);
   if (lock_state == kFinalizedPermamentExclusiveLock) {

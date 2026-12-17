@@ -539,7 +539,7 @@ TEST_F(EventBlockContextTest, MultipleConcurrentAwaits)
 
 // Stress test: blast events from 128 threads to exercise the concurrent buffer
 // flush path in write_event (buffers_->buf >= 500 KiB).  This validates the
-// fix for extracting the PerThread buffer before co_await — without the fix,
+// fix for extracting the PerThread buffer before co_await; without the fix,
 // write_event would resolve buffers_-> on the wrong thread after resuming.
 //
 // Note: the kFinishing data-preservation path (where write_event puts extracted

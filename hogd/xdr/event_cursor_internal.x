@@ -10,7 +10,7 @@ namespace hogd
 // Internal schema for the cursor bytes stored in the wire-opaque
 // PaginationCursor (see protocol/pagination.x).  This schema is
 // hogd-internal: clients never see this type and never decode the
-// cursor bytes — they treat the cursor as an opaque blob.  The
+// cursor bytes: they treat the cursor as an opaque blob.  The
 // schema lives here, NOT in protocol/, precisely to keep that
 // invariant.
 //

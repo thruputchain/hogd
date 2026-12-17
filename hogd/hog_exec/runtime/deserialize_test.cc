@@ -194,7 +194,7 @@ template<x23::is_xdr_struct T> struct DeserializeBranch<T> {
 };
 
 // Required so the is_xdr_struct specialization above can recurse
-// through a struct containing a union field — without this, the
+// through a struct containing a union field; without this, the
 // nested DeserializeBranch<UnionType> instantiation has no
 // definition and the struct case fails to compile.  Emits only a
 // valid encoding of the default-constructed value; the union's
