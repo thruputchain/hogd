@@ -511,10 +511,12 @@ HogDevnodeNode::HogDevnodeNode(
     HogDevnodeDirectories directories,
     LocalBootstrapConfig const &bootstrap_config,
     std::optional<std::filesystem::path> const &data_dir,
-    NetworkHash network_hash, std::size_t ramdb_bytes)
+    NetworkHash network_hash, std::size_t ramdb_bytes,
+    RamdbBackend storage_engine)
   : bind_host_(std::move(bind_host)), network_hash_(network_hash),
     data_dir_(data_dir), bootstrap_config_(bootstrap_config),
-    ramdb_bytes_(ramdb_bytes), dirs_(std::move(directories)),
+    ramdb_bytes_(ramdb_bytes), storage_engine_(storage_engine),
+    dirs_(std::move(directories)),
     opened_db_([this] {
       // Reject incompatible bootstrap intent before opening or migrating any
       // persisted chain state.
@@ -1075,24 +1077,33 @@ HogDevnodeNode::refresh_bootstrap_account_balances()
 HogDbDAO
 HogDevnodeNode::open_db_backend() const
 {
-  DBStatus<std::uint64_t> lsn = run_ramdb_open(ramdb_bytes_, [&] {
-    return Database::check(dirs_.db.directory(), ramdb_bytes_);
+  info("devnode storage engine: {}", ramdb_backend_name(storage_engine_));
+  std::uint64_t torn_tail_bytes = 0;
+  HogDbStatus<std::uint64_t> lsn = run_ramdb_open(ramdb_bytes_, [&] {
+    return RAMDB::verify_recoverable(dirs_.db.directory(), ramdb_bytes_,
+                                     &torn_tail_bytes, storage_engine_);
   });
   if (!lsn.has_value()) {
     lsn.error().raise("ramdb integrity check failed for '{}'",
                       dirs_.db.directory());
   }
+  if (torn_tail_bytes > 0) {
+    warn("database '{}' has {} bytes of torn WAL tail that open() will truncate",
+         dirs_.db.directory(), torn_tail_bytes);
+  }
   info("database '{}' passed integrity check; current LSN is {}",
        dirs_.db.directory(), *lsn);
 
-  DBStatus<std::unique_ptr<Database>> ramdb = run_ramdb_open(ramdb_bytes_, [&] {
-    return Database::open_lsn(dirs_.db.directory(), *lsn, ramdb_bytes_);
+  HogDbStatus<RAMDB> ramdb = run_ramdb_open(ramdb_bytes_, [&] {
+    return RAMDB::open_writable_at_verified_lsn(
+        dirs_.db.directory(), *lsn, ramdb_bytes_, 0, kDiskLogFileThreshold,
+        storage_engine_);
   });
   if (!ramdb.has_value()) {
     ramdb.error().raise("ramdb open failed for '{}'", dirs_.db.directory());
   }
 
-  HogDbDAO db(RAMDB(std::move(*ramdb)));
+  HogDbDAO db(std::move(*ramdb));
   HogDbStatus<DbTip> recovered_tip = db.read_dbtip();
   if (!recovered_tip && recovered_tip.error().code() != HogDbCode::kNotFound) {
     throw std::runtime_error(std::format("failed to read recovered DbTip: {}",

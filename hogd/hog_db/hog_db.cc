@@ -80,7 +80,8 @@ int
 hog_db_init(std::string_view path, size_t ram_bytes,
             const std::string *coordinator_addr, std::string_view bind_ip,
             uint16_t exec_port, uint16_t mempool_port, uint16_t auth_port,
-            uint16_t gateway_port, uint16_t metrics_port)
+            uint16_t gateway_port, uint16_t metrics_port,
+            RamdbBackend storage_engine)
 {
   Health::instance().set_role("db")();
   HttpServer metrics_server;
@@ -89,26 +90,34 @@ hog_db_init(std::string_view path, size_t ram_bytes,
       metrics_server.start_server(make_bind_host_port(bind_ip, metrics_port));
   info("PORT hog_db.metrics={}", actual_metrics_port);
 
+  info("hog_db storage engine: {}", ramdb_backend_name(storage_engine));
+
   // check the database's integrity and find the highest valid LSN.
-  DBStatus<uint64_t> lsn = Database::check(path, ram_bytes);
+  uint64_t torn_tail_bytes = 0;
+  HogDbStatus<uint64_t> lsn = RAMDB::verify_recoverable(
+      path, ram_bytes, &torn_tail_bytes, storage_engine);
   if (!lsn) {
     critical("Database check failed: path '{}', {}", path, lsn.error());
     return EXIT_FAILURE;
+  }
+  if (torn_tail_bytes > 0) {
+    warn("database '{}' has {} bytes of torn WAL tail that open() will truncate",
+         path, torn_tail_bytes);
   }
   info("database '{}' passed integrity check; current LSN is {}", path, *lsn);
 
   // create the database, loading up to the highest valid LSN.
   // TODO(abelay): When sharding is supported, this will become a separate step.
-  DBStatus<std::unique_ptr<Database>> ramdb =
-      Database::open_lsn(path, *lsn, ram_bytes);
+  HogDbStatus<RAMDB> ramdb = RAMDB::open_writable_at_verified_lsn(
+      path, *lsn, ram_bytes, 0, kDiskLogFileThreshold, storage_engine);
   if (!ramdb) {
     critical("Could not create database: path '{}', {}", path, ramdb.error());
     return EXIT_FAILURE;
   }
-  (*ramdb)->register_metrics();
+  ramdb->register_metrics();
 
   // create the RPC context.
-  HogDbDAO db_tmp(RAMDB(std::move(*ramdb)));
+  HogDbDAO db_tmp(std::move(*ramdb));
   StorageLongHash db_hash = db_tmp.compute_full_db_hash();
 
   std::unique_ptr<SchedDb1::client<x23::RpcStream<x23::RpcLogger>::ClientRef>>
@@ -249,6 +258,7 @@ print_usage(char *argv[])
                "[--executor-port <port>] [--mempool-port <port>] "
                "[--auth-port <port>] [--gateway-port <port>] "
                "[--metrics-port <port>] [--recover-to-height <height>] "
+               "[--storage-engine <cpp|rust>] "
                "[-h|--help] [--version]",
                argv[0]);
 }
@@ -287,6 +297,7 @@ main(int argc, char *argv[]) // NOLINT(bugprone-exception-escape)
   uint16_t gateway_port = 0;
   uint16_t metrics_port = 0;
   std::optional<hogd::BlockHeight> recover_height;
+  std::optional<hogd::RamdbBackend> storage_engine;
 
   for (int i = 1; i < argc; ++i) {
     const std::string arg = argv[i];
@@ -331,6 +342,15 @@ main(int argc, char *argv[]) // NOLINT(bugprone-exception-escape)
           hogd::parse_port_arg("--gateway-port", argv[++i], argv, usage);
       continue;
     }
+    if (arg == "--storage-engine" && i + 1 < argc) {
+      auto parsed = hogd::parse_ramdb_backend(argv[++i]);
+      if (!parsed.has_value()) {
+        hogd::arg_error("--storage-engine must be 'cpp' or 'rust'", argv,
+                        usage);
+      }
+      storage_engine = *parsed;
+      continue;
+    }
     if (arg == "--recover-to-height" && i + 1 < argc) {
       recover_height =
           hogd::parse_integer_arg<hogd::BlockHeight>("--recover-to-height",
@@ -351,12 +371,17 @@ main(int argc, char *argv[]) // NOLINT(bugprone-exception-escape)
   const std::string *coordinator_addr =
       coordinator_addr_raw.empty() ? nullptr : &coordinator_addr_raw;
 
+  const hogd::RamdbBackend resolved_storage_engine =
+      storage_engine.has_value() ? *storage_engine
+                                 : hogd::default_ramdb_backend();
+
   if (recover_height &&
-      !hogd::recover_to_height(path, *ram_bytes, *recover_height)) {
+      !hogd::recover_to_height(path, *ram_bytes, *recover_height,
+                               resolved_storage_engine)) {
     return EXIT_FAILURE;
   }
 
   return hogd::hog_db_init(path, *ram_bytes, coordinator_addr, bind_ip,
                            exec_port, mempool_port, auth_port, gateway_port,
-                           metrics_port);
+                           metrics_port, resolved_storage_engine);
 };

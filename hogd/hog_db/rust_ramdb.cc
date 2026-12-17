@@ -5,11 +5,14 @@
 #include <algorithm>
 #include <cstdlib>
 #include <exception>
+#include <filesystem>
 #include <string>
 
 #include "hogd/base/bits.h"
 #include "hogd/base/log.h"
 #include "hogd/base/os.h"
+#include "hogd/metrics/metrics.h"
+#include "hogd/metrics/shared.h"
 
 namespace hogd {
 
@@ -109,15 +112,39 @@ scan_trampoline(void *ctx_raw, const uint8_t *key_ptr, size_t key_len,
 
 } // namespace
 
+std::optional<RamdbBackend>
+parse_ramdb_backend(std::string_view value)
+{
+  if (value == "cpp") {
+    return RamdbBackend::kCpp;
+  }
+  if (value == "rust") {
+    return RamdbBackend::kRust;
+  }
+  return std::nullopt;
+}
+
+std::string_view
+ramdb_backend_name(RamdbBackend backend)
+{
+  switch (backend) {
+  case RamdbBackend::kCpp:
+    return "cpp";
+  case RamdbBackend::kRust:
+    return "rust";
+  }
+  return "cpp";
+}
+
 RamdbBackend
 default_ramdb_backend()
 {
   const char *env = std::getenv("HOGD_RAMDB_BACKEND");
-  if (env == nullptr || env[0] == '\0' || std::string_view(env) == "cpp") {
+  if (env == nullptr || env[0] == '\0') {
     return RamdbBackend::kCpp;
   }
-  if (std::string_view(env) == "rust") {
-    return RamdbBackend::kRust;
+  if (auto parsed = parse_ramdb_backend(env); parsed.has_value()) {
+    return *parsed;
   }
   panic("unknown HOGD_RAMDB_BACKEND='{}' (expected 'cpp' or 'rust')", env);
 }
@@ -225,6 +252,16 @@ HogDbStatus<uint64_t>
 RustRamdb::verify_recoverable(std::string_view path,
                               uint64_t *out_torn_tail_bytes)
 {
+  // Match Engine A's Database::check(), which treats a not-yet-created
+  // database directory as an empty genesis database at LSN 0; the subsequent
+  // open() creates the directory durably.
+  std::error_code ec;
+  if (!std::filesystem::exists(std::filesystem::path(path), ec) && !ec) {
+    if (out_torn_tail_bytes != nullptr) {
+      *out_torn_tail_bytes = 0;
+    }
+    return uint64_t{0};
+  }
   std::string path_str(path);
   uint64_t lsn = 0;
   RamdbStatus st = ramdb_ffi_verify_recoverable(path_str.c_str(), &lsn,
@@ -471,6 +508,26 @@ RustRamdb::disk_bytes_written() const
     return 0;
   }
   return static_cast<size_t>(ramdb_ffi_disk_bytes_written(writer_));
+}
+
+uint64_t
+RustRamdb::current_lsn() const
+{
+  if (writer_ != nullptr) {
+    return ramdb_ffi_current_lsn(writer_);
+  }
+  if (ro_ != nullptr) {
+    return ramdb_ffi_readonly_loaded_lsn(ro_);
+  }
+  return 0;
+}
+
+void
+RustRamdb::register_metrics()
+{
+  constexpr Metrics::ComponentName kComponent = Metrics::ComponentName::kDb;
+  register_resident_bytes(kComponent);
+  Metrics::instance().mark_done_with_init(kComponent);
 }
 
 void

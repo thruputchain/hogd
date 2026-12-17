@@ -53,6 +53,7 @@ constexpr int128_t kDefaultBalance = 100;
 
 // config parameter: location to store ramdb.
 std::string db_path;
+RamdbBackend storage_engine = RamdbBackend::kCpp;
 
 void
 fail(HogDbError err)
@@ -148,12 +149,11 @@ open_ramdb(size_t n)
   heap_size *= 8;
 
   int bucket_order = std::countr_zero(std::bit_floor(n));
-  HogDbStatus<std::unique_ptr<Database>> db =
-      Database::open(db_path, heap_size, bucket_order)
-          .transform_error(to_hog_db_error);
+  HogDbStatus<RAMDB> db = RAMDB::open(db_path, heap_size, bucket_order,
+                                      kDiskLogFileThreshold, storage_engine);
   if (!db)
     fail(db.error());
-  return HogDbDAO(RAMDB(std::move(*db)));
+  return HogDbDAO(std::move(*db));
 }
 
 void
@@ -921,6 +921,8 @@ main(int argc, char *argv[]) // NOLINT(bugprone-exception-escape)
                  "(default: workers/2)");
     std::println("  -N, --nonces           enable nonces (payment commands)");
     std::println("  -d, --db_hash          compute db hash after execution");
+    std::println("  -e, --storage-engine <cpp|rust>  storage backend "
+                 "(default: HOGD_RAMDB_BACKEND or cpp)");
     std::println("  -h, --help             show this help");
     std::println("");
     std::println("commands:");
@@ -947,7 +949,8 @@ main(int argc, char *argv[]) // NOLINT(bugprone-exception-escape)
       {"queues",    required_argument, nullptr, 'q'},
       {"producers", required_argument, nullptr, 'p'},
       {"nonces",    no_argument,       nullptr, 'N'},
-      {"db_hash",   no_argument,       nullptr, 'd'},
+      {"db_hash",        no_argument,       nullptr, 'd'},
+      {"storage-engine", required_argument, nullptr, 'e'},
       {"help",      no_argument,       nullptr, 'h'},
       {nullptr, 0, nullptr, 0},
   };
@@ -959,11 +962,12 @@ main(int argc, char *argv[]) // NOLINT(bugprone-exception-escape)
   int num_producers = -1; // -1 means default to workers/2
   bool use_nonces = false;
   bool db_hash = false;
+  std::optional<hogd::RamdbBackend> cli_storage_engine;
 
   // Skip past the two positional args before parsing opts.
   optind = 3;
   int opt;
-  while ((opt = getopt_long(argc, argv, "n:w:q:p:Ndh", long_opts, nullptr)) !=
+  while ((opt = getopt_long(argc, argv, "n:w:q:p:Nde:h", long_opts, nullptr)) !=
          -1) {
     switch (opt) {
     case 'n':
@@ -984,6 +988,15 @@ main(int argc, char *argv[]) // NOLINT(bugprone-exception-escape)
     case 'd':
       db_hash = true;
       break;
+    case 'e': {
+      auto parsed = hogd::parse_ramdb_backend(optarg);
+      if (!parsed.has_value()) {
+        std::println("error: --storage-engine must be 'cpp' or 'rust'");
+        return 1;
+      }
+      cli_storage_engine = *parsed;
+      break;
+    }
     case 'h':
       print_usage();
       return 0;
@@ -993,6 +1006,12 @@ main(int argc, char *argv[]) // NOLINT(bugprone-exception-escape)
     }
   }
   // NOLINTEND(misc-include-cleaner,modernize-use-designated-initializers)
+
+  hogd::storage_engine = cli_storage_engine.has_value()
+                             ? *cli_storage_engine
+                             : hogd::default_ramdb_backend();
+  std::println("storage engine: {}",
+               hogd::ramdb_backend_name(hogd::storage_engine));
 
   // RCQ benchmarks.
   if (cmd == "rcq" || cmd == "rcq_concurrent") {

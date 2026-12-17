@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <string_view>
 
+#include "hogd/hog_db/rust_ramdb.h"
 #include "types.hh"
 
 namespace hogd {
@@ -14,6 +15,7 @@ namespace hogd {
 // false before it deletes anything. A database cannot recover below its newest
 // snapshot, because ramdb deletes the log files that a snapshot covers.
 bool recover_to_height(std::string_view path, std::size_t ram_bytes,
-                       BlockHeight height);
+                       BlockHeight height,
+                       RamdbBackend backend = default_ramdb_backend());
 
 } // namespace hogd

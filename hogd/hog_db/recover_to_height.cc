@@ -38,20 +38,26 @@ committed_height(RAMDB db)
 
 bool
 recover_to_height(std::string_view path, std::size_t ram_bytes,
-                  BlockHeight height)
+                  BlockHeight height, RamdbBackend backend)
 {
   if (height < 0) {
     critical("cannot recover to negative height {}", height);
     return false;
   }
 
-  HogDbStatus<std::uint64_t> next_lsn = RAMDB::verify(path, ram_bytes);
+  std::uint64_t torn_tail_bytes = 0;
+  HogDbStatus<std::uint64_t> next_lsn =
+      RAMDB::verify_recoverable(path, ram_bytes, &torn_tail_bytes, backend);
   if (!next_lsn) {
     critical("database check failed: path '{}', {}", path, next_lsn.error());
     return false;
   }
-  HogDbStatus<RAMDB> db =
-      RAMDB::open_read_only_at_lsn(path, *next_lsn, ram_bytes);
+  if (torn_tail_bytes > 0) {
+    warn("database '{}' has {} bytes of torn WAL tail beyond LSN {}", path,
+         torn_tail_bytes, *next_lsn);
+  }
+  HogDbStatus<RAMDB> db = RAMDB::open_read_only_at_lsn(
+      path, *next_lsn, ram_bytes, 0, kDiskLogFileThreshold, backend);
   if (!db) {
     critical("could not open database: path '{}', {}", path, db.error());
     return false;
@@ -79,7 +85,7 @@ recover_to_height(std::string_view path, std::size_t ram_bytes,
 
   info("recovering database from height {} to height {}", *tip, height);
   db = RAMDB::open_truncate(path, static_cast<std::uint64_t>(height) + 1,
-                            ram_bytes);
+                            ram_bytes, 0, kDiskLogFileThreshold, backend);
   if (!db) {
     critical("could not recover database to height {}: {}. A database cannot "
              "recover below its newest snapshot; resync the node instead.",

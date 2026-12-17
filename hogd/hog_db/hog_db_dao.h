@@ -139,6 +139,47 @@ public:
     return Database::check(path, heap_size).transform_error(to_hog_db_error);
   }
 
+  static HogDbStatus<uint64_t>
+  verify_recoverable(std::string_view path, size_t heap_size,
+                     uint64_t *out_torn_tail_bytes = nullptr,
+                     RamdbBackend backend = default_ramdb_backend())
+  {
+    if (backend == RamdbBackend::kRust) {
+      return RustRamdb::verify_recoverable(path, out_torn_tail_bytes);
+    }
+    if (out_torn_tail_bytes != nullptr) {
+      *out_torn_tail_bytes = 0;
+    }
+    return Database::check(path, heap_size).transform_error(to_hog_db_error);
+  }
+
+  static HogDbStatus<RAMDB> open_writable_at_verified_lsn(
+      std::string_view path, uint64_t verified_lsn, size_t heap_size,
+      int bucket_order = 0,
+      size_t log_file_size_threshold = kDiskLogFileThreshold,
+      RamdbBackend backend = default_ramdb_backend())
+  {
+    if (backend == RamdbBackend::kRust) {
+      auto db = RustRamdb::open(path, heap_size, bucket_order,
+                                log_file_size_threshold);
+      if (!db) {
+        return db.error();
+      }
+      if ((*db)->current_lsn() != verified_lsn) {
+        error("ramdb opened at LSN {}, expected verified LSN {}",
+              (*db)->current_lsn(), verified_lsn);
+        return HogDbError(HogDbCode::kCorruption);
+      }
+      return RAMDB(std::move(*db));
+    }
+    auto db = Database::open_lsn(path, verified_lsn, heap_size, bucket_order,
+                                 log_file_size_threshold);
+    if (!db) {
+      return to_hog_db_error(db.error());
+    }
+    return RAMDB(std::move(*db));
+  }
+
   RAMDB(RAMDB &&db) noexcept
     : db_(std::move(db.db_)),
       rust_db_(std::move(db.rust_db_)),
@@ -272,6 +313,17 @@ public:
       return rust_db_->snapshot_recommended();
     }
     return db_->snapshot_recommended();
+  }
+
+  void register_metrics()
+  {
+    if (rust_db_) {
+      rust_db_->register_metrics();
+      return;
+    }
+    if (db_) {
+      db_->register_metrics();
+    }
   }
 
   // disk_bytes_written returns the total bytes written to WAL log files since

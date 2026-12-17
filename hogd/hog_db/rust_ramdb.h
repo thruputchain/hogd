@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string_view>
 #include <vector>
@@ -29,6 +30,12 @@ enum class RamdbBackend {
 // Defaults to kCpp when unset or empty; panics on unknown values so typos
 // cannot silently fall back to the other engine.
 RamdbBackend default_ramdb_backend();
+
+// Parses "cpp" or "rust" into RamdbBackend, or returns std::nullopt.
+std::optional<RamdbBackend> parse_ramdb_backend(std::string_view value);
+
+// Returns "cpp" or "rust".
+std::string_view ramdb_backend_name(RamdbBackend backend);
 
 // Converts a RamdbStatus error code into a HogDbError.
 HogDbError rust_status_to_hog_db_error(RamdbStatus st);
@@ -87,6 +94,8 @@ public:
   HogDbStatus<uint64_t> sync_and_snapshot();
   bool snapshot_recommended() const;
   size_t disk_bytes_written() const;
+  uint64_t current_lsn() const;
+  void register_metrics();
 
   void get_each_parallel(GetEachCallback fn,
                          size_t width = kDefaultParallelRangeWidth,

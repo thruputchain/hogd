@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
 #include <latch>
 #include <memory>
 #include <optional>
@@ -33,6 +34,7 @@
 #include "hogd/hog_db/hog_db_dao.h"
 #include "hogd/hog_db/hog_types.h"
 #include "hogd/hog_db/invoke_tx.h"
+#include "hogd/hog_db/recover_to_height.h"
 #include "hogd/hog_db/rpc_context.h"
 #include "hogd/hog_db/rpc_from_auth.h"
 #include "hogd/hog_db/rpc_from_exec.h"
@@ -591,6 +593,105 @@ TEST(CommitSyncBoundaryRustTest, ScanCallbackExceptionPropagatesCleanlyAcrossFfi
             throw ScanSentinelError();
           }),
       ScanSentinelError);
+}
+
+
+// Covers Phase 3C startup verification and rollback on Engine B:
+// - parse_ramdb_backend / ramdb_backend_name helpers
+// - verify_recoverable on a not-yet-created directory returns LSN 0 and
+//   open_writable_at_verified_lsn creates it cleanly
+// - torn trailing WAL bytes are reported by verify_recoverable, rejected on
+//   TOCTOU LSN mismatch, and cleanly truncated by recover_to_height + reopen
+TEST(CommitSyncBoundaryRustTest,
+     VerifyRecoverableHandlesFreshDirTornTailMismatchAndRollback)
+{
+  EXPECT_EQ(parse_ramdb_backend("cpp"), RamdbBackend::kCpp);
+  EXPECT_EQ(parse_ramdb_backend("rust"), RamdbBackend::kRust);
+  EXPECT_FALSE(parse_ramdb_backend("invalid").has_value());
+  EXPECT_EQ(ramdb_backend_name(RamdbBackend::kCpp), "cpp");
+  EXPECT_EQ(ramdb_backend_name(RamdbBackend::kRust), "rust");
+
+  // 1. Fresh non-existent directory -> verify_recoverable returns LSN 0.
+  auto tmp_root = Directory::open_temporary();
+  ASSERT_TRUE(tmp_root.has_value());
+  const std::filesystem::path fresh_dir =
+      std::filesystem::path(tmp_root->get_path()) / "nested_fresh_db";
+  uint64_t torn = 99;
+  auto fresh_lsn = RAMDB::verify_recoverable(
+      fresh_dir.string(), Database::estimate_heap_size(kTestRamBytes), &torn,
+      RamdbBackend::kRust);
+  ASSERT_TRUE(fresh_lsn.has_value());
+  EXPECT_EQ(*fresh_lsn, 0U);
+  EXPECT_EQ(torn, 0U);
+  {
+    auto db = RAMDB::open_writable_at_verified_lsn(
+        fresh_dir.string(), 0, Database::estimate_heap_size(kTestRamBytes), 0,
+        kDiskLogFileThreshold, RamdbBackend::kRust);
+    ASSERT_TRUE(db.has_value());
+    EXPECT_TRUE(db->is_rust());
+  }
+
+  // 2. Commit height 0 (LSN 1) and height 1 (LSN 2), close, append 24 bytes
+  //    of torn WAL tail, and verify torn-tail reporting + TOCTOU mismatch +
+  //    recover_to_height(0) rollback.
+  const ContractAddress addr = make_addr(6);
+  CommitHarness h(RamdbBackend::kRust);
+  h.commit_genesis(addr, 1000);
+  const BlockID block1_id = h.prepare_block1(addr, 500);
+  auto commit_res =
+      h.sched->dbsched_commit_snapshot(block1_id, make_consensus_value(1))();
+  ASSERT_EQ(commit_res.result(), DbSchedResult::DbSchedResultOK);
+  h.close();
+
+  const std::filesystem::path wal0 = h.dir_path / "0.log";
+  ASSERT_TRUE(std::filesystem::exists(wal0));
+  {
+    std::ofstream out(wal0, std::ios::binary | std::ios::app);
+    ASSERT_TRUE(out);
+    const std::string garbage(24, '\xAB');
+    out.write(garbage.data(), static_cast<std::streamsize>(garbage.size()));
+    ASSERT_TRUE(out.good());
+  }
+
+  torn = 0;
+  auto verified = RAMDB::verify_recoverable(
+      h.dir_path.string(), Database::estimate_heap_size(kTestRamBytes), &torn,
+      RamdbBackend::kRust);
+  ASSERT_TRUE(verified.has_value());
+  EXPECT_EQ(*verified, 2U);
+  EXPECT_EQ(torn, 24U);
+
+  // TOCTOU LSN mismatch fails with kCorruption (without hiding the mismatch).
+  auto bad_open = RAMDB::open_writable_at_verified_lsn(
+      h.dir_path.string(), 99, Database::estimate_heap_size(kTestRamBytes), 0,
+      kDiskLogFileThreshold, RamdbBackend::kRust);
+  ASSERT_FALSE(bad_open.has_value());
+  EXPECT_EQ(bad_open.error().code(), HogDbCode::kCorruption);
+
+  // recover_to_height rolls back cleanly to height 0 (LSN 1) despite the tail.
+  ASSERT_TRUE(recover_to_height(h.dir_path.string(),
+                                Database::estimate_heap_size(kTestRamBytes), 0,
+                                RamdbBackend::kRust));
+
+  torn = 99;
+  auto post_lsn = RAMDB::verify_recoverable(
+      h.dir_path.string(), Database::estimate_heap_size(kTestRamBytes), &torn,
+      RamdbBackend::kRust);
+  ASSERT_TRUE(post_lsn.has_value());
+  EXPECT_EQ(*post_lsn, 1U);
+  EXPECT_EQ(torn, 0U);
+
+  auto ro = RAMDB::open_read_only_at_lsn(
+      h.dir_path.string(), 1, Database::estimate_heap_size(kTestRamBytes), 0,
+      kDiskLogFileThreshold, RamdbBackend::kRust);
+  ASSERT_TRUE(ro.has_value());
+  HogDbDAO recovered(std::move(*ro));
+  auto rec_tip = recovered.read_dbtip();
+  ASSERT_TRUE(rec_tip.has_value());
+  EXPECT_EQ(rec_tip->value.proposal_header.block_height, 0);
+  auto rec_bal = recovered.read_address_balance(addr);
+  ASSERT_TRUE(rec_bal.has_value());
+  EXPECT_EQ(*rec_bal, int128_t{1000});
 }
 
 } // namespace

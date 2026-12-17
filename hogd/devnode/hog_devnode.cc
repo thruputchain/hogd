@@ -127,7 +127,8 @@ hog_devnode_init(std::string listen_host,
                  NetworkHash const &runtime_network_hash,
                  LocalBootstrapConfig const &bootstrap_config,
                  std::optional<std::filesystem::path> const &data_dir,
-                 std::size_t ramdb_bytes)
+                 std::size_t ramdb_bytes,
+                 RamdbBackend storage_engine)
 {
   install_signal_handler();
   // Block the shutdown signals before spawning any worker threads
@@ -168,7 +169,7 @@ hog_devnode_init(std::string listen_host,
   {
     HogDevnodeNode node(std::move(listen_host), requested_scheduler_port,
                         std::move(*directories), bootstrap_config, data_dir,
-                        runtime_network_hash, ramdb_bytes);
+                        runtime_network_hash, ramdb_bytes, storage_engine);
     emit_readiness(node, readiness_sink, runtime_network_hash);
     info("hog-devnode initialization complete.");
 
@@ -221,6 +222,7 @@ struct HogDevnodeOptions {
   std::vector<std::filesystem::path> contract_artifact_directories;
   std::optional<hogd::LogLevel> log_level;
   std::size_t ramdb_bytes = hogd::HogDevnodeNode::kDefaultRamDbBytes;
+  std::optional<hogd::RamdbBackend> storage_engine;
 };
 
 class DataDirLock {
@@ -341,10 +343,14 @@ Options:
   --ramdb-bytes <bytes>          RAM database capacity to reserve at startup.
                                  Lower it on low-memory systems (e.g. WSL)
                                  [default: 16106127360 (15 GiB)]
+  --storage-engine <cpp|rust>    RAMDB storage backend
+                                 [default: HOGD_RAMDB_BACKEND or cpp]
   --version                      Print version
   -h, --help                     Print help
 
 Environment:
+  HOGD_RAMDB_BACKEND=cpp|rust    Default RAMDB backend when --storage-engine
+                                 is omitted [default: cpp].
   HOGD_LOG_FORMAT=json           Emit newline-delimited JSON logs to stderr.
                                  The default is human-readable stderr logs.
   TMPDIR                         Parent directory for ephemeral node state
@@ -514,6 +520,15 @@ parse_args(int argc, char *argv[])
           "allocations through --bootstrap-manifest",
           argv, usage);
     }
+    if (arg == "--storage-engine" && i + 1 < argc) {
+      auto parsed = hogd::parse_ramdb_backend(argv[++i]);
+      if (!parsed.has_value()) {
+        hogd::arg_error("--storage-engine must be 'cpp' or 'rust'", argv,
+                        usage);
+      }
+      options.storage_engine = *parsed;
+      continue;
+    }
     if (arg == "--ramdb-bytes" && i + 1 < argc) {
       options.ramdb_bytes =
           hogd::parse_integer_arg<std::size_t>("--ramdb-bytes", argv[++i], argv,
@@ -579,7 +594,10 @@ main(int argc, char *argv[]) // NOLINT(bugprone-exception-escape)
                                   options.readiness_sink,
                                   options.runtime_network_hash,
                                   options.bootstrap_config, options.data_dir,
-                                  options.ramdb_bytes);
+                                  options.ramdb_bytes,
+                                  options.storage_engine.has_value()
+                                      ? *options.storage_engine
+                                      : hogd::default_ramdb_backend());
   } catch (const std::exception &error) {
     hogd::error("hog-devnode failed before readiness: {}", error.what());
     return EXIT_FAILURE;
