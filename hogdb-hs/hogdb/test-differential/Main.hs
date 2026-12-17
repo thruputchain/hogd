@@ -923,8 +923,9 @@ benchmark cxx hs workers count =
             total = workers * count
             perSecond = fromIntegral total / (t1 - t0) :: Double
         putStrLn $
-          show impl ++ ": " ++ show accepted ++ "/" ++ show total ++ " transactions accepted in "
-            ++ showSeconds (t1 - t0) ++ " (" ++ show (round perSecond :: Int) ++ "/s, 5 RPCs each); close and commit "
+          show impl ++ ": " ++ show total ++ " transactions in " ++ showSeconds (t1 - t0)
+            ++ " (" ++ show (round perSecond :: Int) ++ "/s, 4 or 5 RPCs each; " ++ show accepted
+            ++ " accepted in full, the rest refused once the block's queues are full); close and commit "
             ++ showSeconds (t2 - t1)
   where
     showSeconds t = show (fromIntegral (round (t * 1000) :: Int) / 1000 :: Double) ++ " s"

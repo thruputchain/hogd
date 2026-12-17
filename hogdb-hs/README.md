@@ -136,6 +136,28 @@ without snapshots, across log files) that both then read; see its README.
 The unit suite of `hogdb` (`hogdb-test`) is a port of the C++ tests in
 `hogd/hog_db`.
 
+### In a node
+
+`scripts/ci/startup_order_test.sh` starts every daemon of a node on
+localhost; `HOG_DB_BIN` puts this `hog-db` in the place of the C++ one:
+
+```bash
+HOG_DB_BIN=$(cd hogdb-hs && cabal list-bin hog-db) BUILD_DIR=build ./scripts/ci/startup_order_test.sh mempool-first
+```
+
+The mempool, executor, auth, event and indexer daemons, the load generator
+and the coordinator then run against the Haskell database. A directory
+written this way opens in the C++ `hog-db`, which recomputes the state hash
+of everything stored and compares it with the tip's before it serves.
+
+## Performance
+
+`HOGDB_BENCH="8 2000"` on a four-core machine, the client included: the C++
+server took about 5,900 transactions a second from eight connections and
+2,100 from one, this one about 3,000 and 1,600. In the local node above,
+both kept the same pace, around forty blocks a second; the database was not
+what limited it.
+
 ## Differences from the C++ implementation
 
 Behaviour on the wire and on disk is meant to be identical; the differences
@@ -158,3 +180,15 @@ are inside the process.
 - **RPC trace.** `X23TRACE` lines carry the same header as the C++ ones
   (peer, direction, xid, call or reply, procedure or failure); the arguments
   and results are not printed.
+
+## Not ported
+
+- **Embedding.** The dev node links the C++ `hog_db` into its own process;
+  this implementation is the separate `hog-db` process only.
+- **Microbenchmarks.** `hog_db_bench.cc` has no counterpart; `HOGDB_BENCH`
+  times both servers end to end instead.
+- **Some tests.** The C++ cases that inject allocation failures (three in
+  `item_lock_test.cc`), that pin a C++ hash function, or that are
+  `DISABLED_`; and the five `GenesisCeremonyBuilder` cases, which test the
+  ceremony transaction builder used by the dev node and the load generator,
+  not by the database.
