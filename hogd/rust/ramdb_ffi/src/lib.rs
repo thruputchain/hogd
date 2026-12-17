@@ -12,7 +12,7 @@ use std::path::Path;
 use std::ptr;
 use std::sync::Mutex;
 
-use ramdb::live::{LatestReader, PartitionOp};
+use ramdb::live::{LatestReader, ParallelWriter};
 use ramdb::{
     Config, DEFAULT_MAX_ITEM_BYTES, Database, Error, ReadOnlyDatabase,
 };
@@ -78,33 +78,21 @@ pub struct RamdbOpenOptions {
     pub full_fsync: bool,
 }
 
-/// Single write operation inside a [`RamdbPartition`].
-#[repr(C)]
-#[derive(Clone, Copy, Debug)]
-pub struct RamdbPartitionOp {
-    /// `true` for delete (`Remove`), `false` for insert/overwrite (`Put`).
-    pub is_remove: bool,
-    /// 1-byte record tag (ignored when `is_remove == true`).
-    pub tag: u8,
-    /// Key bytes pointer (must be non-null when `key_len > 0`).
-    pub key_ptr: *const u8,
-    /// Key length in bytes.
-    pub key_len: usize,
-    /// Value bytes pointer (must be non-null when `!is_remove && val_len > 0`).
-    pub val_ptr: *const u8,
-    /// Value length in bytes (ignored when `is_remove == true`).
-    pub val_len: usize,
+/// Opaque handle to a scoped `ramdb::live::ParallelWriter` valid only for the
+/// duration of a [`ramdb_ffi_apply_parallel`] callback.
+pub struct RamdbParallelWriter {
+    _private: [u8; 0],
 }
 
-/// Ordered slice of write operations belonging to one disjoint partition.
-#[repr(C)]
-#[derive(Clone, Copy, Debug)]
-pub struct RamdbPartition {
-    /// Pointer to `ops_len` contiguous [`RamdbPartitionOp`] items.
-    pub ops_ptr: *const RamdbPartitionOp,
-    /// Number of operations in this partition.
-    pub ops_len: usize,
-}
+/// Callback invoked by [`ramdb_ffi_apply_parallel`] with a scoped parallel
+/// writer handle. All worker threads using `pw` must finish before this
+/// callback returns, and the callback must not unwind across FFI (`noexcept`).
+pub type RamdbApplyCallback = Option<
+    unsafe extern "C" fn(
+        pw: *const RamdbParallelWriter,
+        ctx: *mut c_void,
+    ) -> RamdbStatus,
+>;
 
 /// C callback invoked during live or read-only scans.
 ///
@@ -974,94 +962,118 @@ pub unsafe extern "C" fn ramdb_ffi_remove(
     }
 }
 
-/// Apply pre-partitioned, ordered write batches into the current uncommitted
-/// epoch via `Database::apply_partitions`.
+/// Execute a caller-driven parallel write callback against the current
+/// uncommitted epoch using a scoped [`RamdbParallelWriter`].
+///
+/// The database writer lock is held across `cb`. Concurrent readers using
+/// [`RamdbLatestReader`] never lock the writer mutex. If `cb` returns a
+/// non-`Ok` status after at least one mutation has entered the database, the
+/// database is permanently poisoned (`RamdbStatus::Poisoned` on subsequent
+/// writes/syncs) and `cb`'s status code is returned.
 ///
 /// # Safety
 /// - `writer` must be a valid non-null handle.
-/// - When `partitions_len > 0`, `partitions_ptr` must be valid for
-///   `partitions_len` `RamdbPartition` structs, and every referenced operation
-///   array and key/value byte buffer must remain valid for the duration of this
-///   call.
+/// - `cb` must be non-null, must not unwind across FFI, must not re-enter
+///   writer FFI calls on `writer` (which would deadlock on the writer mutex),
+///   and must join every worker thread touching `pw` before returning.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ramdb_ffi_apply_partitions(
+pub unsafe extern "C" fn ramdb_ffi_apply_parallel(
     writer: *const RamdbWriter,
-    partitions_ptr: *const RamdbPartition,
-    partitions_len: usize,
+    cb: RamdbApplyCallback,
+    ctx: *mut c_void,
 ) -> RamdbStatus {
     if writer.is_null() {
         return RamdbStatus::InvalidArg;
     }
-    if partitions_len > 0 && partitions_ptr.is_null() {
+    let Some(cb) = cb else {
         return RamdbStatus::InvalidArg;
-    }
-
-    let raw_parts: &[RamdbPartition] = if partitions_len == 0 {
-        &[]
-    } else {
-        unsafe { std::slice::from_raw_parts(partitions_ptr, partitions_len) }
     };
-
-    // Validate all partition descriptors and compute total op count before
-    // taking the writer lock or mutating any database state.
-    let mut total_ops = 0usize;
-    for part in raw_parts {
-        if part.ops_len > 0 && part.ops_ptr.is_null() {
-            return RamdbStatus::InvalidArg;
-        }
-        let Some(next) = total_ops.checked_add(part.ops_len) else {
-            return RamdbStatus::InvalidArg;
-        };
-        total_ops = next;
-    }
-
-    let mut flat_ops: Vec<PartitionOp<'_>> = Vec::with_capacity(total_ops);
-    let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(raw_parts.len());
-
-    for part in raw_parts {
-        let start = flat_ops.len();
-        if part.ops_len > 0 {
-            let ops = unsafe {
-                std::slice::from_raw_parts(part.ops_ptr, part.ops_len)
-            };
-            for op in ops {
-                let Ok(key) =
-                    (unsafe { slice_from_raw(op.key_ptr, op.key_len) })
-                else {
-                    return RamdbStatus::InvalidArg;
-                };
-                if op.is_remove {
-                    flat_ops.push(PartitionOp::Remove { key });
-                } else {
-                    let Ok(value) =
-                        (unsafe { slice_from_raw(op.val_ptr, op.val_len) })
-                    else {
-                        return RamdbStatus::InvalidArg;
-                    };
-                    flat_ops.push(PartitionOp::Put {
-                        key,
-                        tag: op.tag,
-                        value,
-                    });
-                }
-            }
-        }
-        let end = flat_ops.len();
-        if end > start {
-            ranges.push((start, end));
-        }
-    }
-
-    let slices: Vec<&[PartitionOp<'_>]> = ranges
-        .iter()
-        .map(|&(start, end)| &flat_ops[start..end])
-        .collect();
-
     let w = unsafe { &*writer };
     let Ok(mut db) = w.db.lock() else {
         return RamdbStatus::Poisoned;
     };
-    match db.apply_partitions(&slices) {
+    let mut cb_status = RamdbStatus::Ok;
+    let res = db.apply_parallel(|pw| {
+        let raw_pw =
+            (pw as *const ParallelWriter<'_>).cast::<RamdbParallelWriter>();
+        let st = unsafe { cb(raw_pw, ctx) };
+        if st == RamdbStatus::Ok {
+            Ok(())
+        } else {
+            cb_status = st;
+            Err(Error::invalid("parallel apply callback returned error"))
+        }
+    });
+    match res {
+        Ok(()) => RamdbStatus::Ok,
+        Err(e) => {
+            if cb_status != RamdbStatus::Ok {
+                cb_status
+            } else {
+                map_error(e)
+            }
+        }
+    }
+}
+
+/// Insert or overwrite `(key, tag, val)` through a scoped
+/// [`RamdbParallelWriter`] inside [`ramdb_ffi_apply_parallel`].
+///
+/// Safe to call concurrently from multiple worker threads on disjoint keys.
+///
+/// # Safety
+/// - `pw` must be the handle passed to the active [`ramdb_ffi_apply_parallel`]
+///   callback, and must not be used after that callback returns.
+/// - `key_ptr` must be valid for `key_len` bytes when `key_len > 0`.
+/// - `val_ptr` must be valid for `val_len` bytes when `val_len > 0`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ramdb_ffi_parallel_put(
+    pw: *const RamdbParallelWriter,
+    key_ptr: *const u8,
+    key_len: usize,
+    tag: u8,
+    val_ptr: *const u8,
+    val_len: usize,
+) -> RamdbStatus {
+    if pw.is_null() {
+        return RamdbStatus::InvalidArg;
+    }
+    let Ok(key) = (unsafe { slice_from_raw(key_ptr, key_len) }) else {
+        return RamdbStatus::InvalidArg;
+    };
+    let Ok(val) = (unsafe { slice_from_raw(val_ptr, val_len) }) else {
+        return RamdbStatus::InvalidArg;
+    };
+    let writer = unsafe { &*pw.cast::<ParallelWriter<'_>>() };
+    match writer.put_tagged(key, tag, val) {
+        Ok(()) => RamdbStatus::Ok,
+        Err(e) => map_error(e),
+    }
+}
+
+/// Delete `key` through a scoped [`RamdbParallelWriter`] inside
+/// [`ramdb_ffi_apply_parallel`].
+///
+/// Safe to call concurrently from multiple worker threads on disjoint keys.
+///
+/// # Safety
+/// - `pw` must be the handle passed to the active [`ramdb_ffi_apply_parallel`]
+///   callback, and must not be used after that callback returns.
+/// - `key_ptr` must be valid for `key_len` bytes when `key_len > 0`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ramdb_ffi_parallel_remove(
+    pw: *const RamdbParallelWriter,
+    key_ptr: *const u8,
+    key_len: usize,
+) -> RamdbStatus {
+    if pw.is_null() {
+        return RamdbStatus::InvalidArg;
+    }
+    let Ok(key) = (unsafe { slice_from_raw(key_ptr, key_len) }) else {
+        return RamdbStatus::InvalidArg;
+    };
+    let writer = unsafe { &*pw.cast::<ParallelWriter<'_>>() };
+    match writer.remove(key) {
         Ok(()) => RamdbStatus::Ok,
         Err(e) => map_error(e),
     }
@@ -1599,50 +1611,50 @@ mod tests {
         assert_eq!(unsafe { ramdb_ffi_current_lsn(writer) }, 1);
         assert!(unsafe { ramdb_ffi_disk_bytes_written(writer) } > 0);
 
-        // Apply partitions for epoch 2 (put + overwrite + remove).
-        let p0_ops = [
-            RamdbPartitionOp {
-                is_remove: false,
-                tag: 10,
-                key_ptr: b"p0-k".as_ptr(),
-                key_len: 4,
-                val_ptr: b"first".as_ptr(),
-                val_len: 5,
-            },
-            RamdbPartitionOp {
-                is_remove: false,
-                tag: 11,
-                key_ptr: b"p0-k".as_ptr(),
-                key_len: 4,
-                val_ptr: b"second".as_ptr(),
-                val_len: 6,
-            },
-        ];
-        let p1_ops = [RamdbPartitionOp {
-            is_remove: true,
-            tag: 0,
-            key_ptr: k_empty.as_ptr(),
-            key_len: k_empty.len(),
-            val_ptr: ptr::null(),
-            val_len: 0,
-        }];
-        let parts = [
-            RamdbPartition {
-                ops_ptr: p0_ops.as_ptr(),
-                ops_len: p0_ops.len(),
-            },
-            RamdbPartition {
-                ops_ptr: ptr::null(),
-                ops_len: 0,
-            },
-            RamdbPartition {
-                ops_ptr: p1_ops.as_ptr(),
-                ops_len: p1_ops.len(),
-            },
-        ];
+        // Apply parallel batch for epoch 2 (put + overwrite + remove).
+        unsafe extern "C" fn epoch2_cb(
+            pw: *const RamdbParallelWriter,
+            ctx: *mut c_void,
+        ) -> RamdbStatus {
+            let k_empty = unsafe { &*(ctx as *const &[u8]) };
+            assert_eq!(
+                unsafe {
+                    ramdb_ffi_parallel_put(
+                        pw,
+                        b"p0-k".as_ptr(),
+                        4,
+                        10,
+                        b"first".as_ptr(),
+                        5,
+                    )
+                },
+                RamdbStatus::Ok
+            );
+            assert_eq!(
+                unsafe {
+                    ramdb_ffi_parallel_put(
+                        pw,
+                        b"p0-k".as_ptr(),
+                        4,
+                        11,
+                        b"second".as_ptr(),
+                        6,
+                    )
+                },
+                RamdbStatus::Ok
+            );
+            unsafe {
+                ramdb_ffi_parallel_remove(pw, k_empty.as_ptr(), k_empty.len())
+            }
+        }
+        let k_empty_slice: &[u8] = k_empty.as_slice();
         assert_eq!(
             unsafe {
-                ramdb_ffi_apply_partitions(writer, parts.as_ptr(), parts.len())
+                ramdb_ffi_apply_parallel(
+                    writer,
+                    Some(epoch2_cb),
+                    (&k_empty_slice as *const &[u8]).cast_mut().cast(),
+                )
             },
             RamdbStatus::Ok
         );
@@ -1886,49 +1898,365 @@ mod tests {
     }
 
     #[test]
-    fn ffi_apply_partitions_partial_failure_poisons_writer() {
-        let dir = TestDir::new("partial_poison");
+    fn ffi_apply_parallel_validates_args_and_runs_multithreaded() {
+        let dir = TestDir::new("apply_parallel_mt");
         let c_dir = dir.cstr();
         let mut writer: *mut RamdbWriter = ptr::null_mut();
         assert_eq!(
             unsafe { ramdb_ffi_open(c_dir.as_ptr(), ptr::null(), &mut writer) },
             RamdbStatus::Ok
         );
+
+        unsafe extern "C" fn noop_cb(
+            _pw: *const RamdbParallelWriter,
+            _ctx: *mut c_void,
+        ) -> RamdbStatus {
+            RamdbStatus::Ok
+        }
+
+        // Invalid argument checks.
+        assert_eq!(
+            unsafe {
+                ramdb_ffi_apply_parallel(
+                    ptr::null(),
+                    Some(noop_cb),
+                    ptr::null_mut(),
+                )
+            },
+            RamdbStatus::InvalidArg
+        );
+        assert_eq!(
+            unsafe { ramdb_ffi_apply_parallel(writer, None, ptr::null_mut()) },
+            RamdbStatus::InvalidArg
+        );
+        assert_eq!(
+            unsafe {
+                ramdb_ffi_parallel_put(
+                    ptr::null(),
+                    b"k".as_ptr(),
+                    1,
+                    0,
+                    b"v".as_ptr(),
+                    1,
+                )
+            },
+            RamdbStatus::InvalidArg
+        );
+        assert_eq!(
+            unsafe { ramdb_ffi_parallel_remove(ptr::null(), b"k".as_ptr(), 1) },
+            RamdbStatus::InvalidArg
+        );
+
+        // Pre-populate keys to overwrite and remove.
+        assert_eq!(
+            unsafe {
+                ramdb_ffi_put(
+                    writer,
+                    b"to_del".as_ptr(),
+                    6,
+                    1,
+                    b"old".as_ptr(),
+                    3,
+                )
+            },
+            RamdbStatus::Ok
+        );
+
+        // Empty callback succeeds without poisoning.
+        assert_eq!(
+            unsafe {
+                ramdb_ffi_apply_parallel(writer, Some(noop_cb), ptr::null_mut())
+            },
+            RamdbStatus::Ok
+        );
+
+        // Error before any mutation inside the callback does not poison.
+        unsafe extern "C" fn fail_clean_cb(
+            pw: *const RamdbParallelWriter,
+            _ctx: *mut c_void,
+        ) -> RamdbStatus {
+            // Invalid pointer checks against a live ParallelWriter.
+            assert_eq!(
+                unsafe {
+                    ramdb_ffi_parallel_put(
+                        pw,
+                        ptr::null(),
+                        1,
+                        0,
+                        b"v".as_ptr(),
+                        1,
+                    )
+                },
+                RamdbStatus::InvalidArg
+            );
+            assert_eq!(
+                unsafe {
+                    ramdb_ffi_parallel_put(
+                        pw,
+                        b"k".as_ptr(),
+                        1,
+                        0,
+                        ptr::null(),
+                        1,
+                    )
+                },
+                RamdbStatus::InvalidArg
+            );
+            assert_eq!(
+                unsafe { ramdb_ffi_parallel_remove(pw, ptr::null(), 1) },
+                RamdbStatus::InvalidArg
+            );
+            RamdbStatus::Internal
+        }
+
+        assert_eq!(
+            unsafe {
+                ramdb_ffi_apply_parallel(
+                    writer,
+                    Some(fail_clean_cb),
+                    ptr::null_mut(),
+                )
+            },
+            RamdbStatus::Internal
+        );
+
+        // Multi-threaded puts (including empty value) and remove.
+        unsafe extern "C" fn mt_apply_cb(
+            pw: *const RamdbParallelWriter,
+            _ctx: *mut c_void,
+        ) -> RamdbStatus {
+            let pw_addr = pw as usize;
+            std::thread::scope(|s| {
+                for t in 0..4usize {
+                    s.spawn(move || {
+                        let pw_ptr = pw_addr as *const RamdbParallelWriter;
+                        for i in 0..32usize {
+                            let key = format!("t{t}-k{i}");
+                            let val = format!("v{t}-{i}");
+                            let st = unsafe {
+                                ramdb_ffi_parallel_put(
+                                    pw_ptr,
+                                    key.as_ptr(),
+                                    key.len(),
+                                    (t + 1) as u8,
+                                    val.as_ptr(),
+                                    val.len(),
+                                )
+                            };
+                            assert_eq!(st, RamdbStatus::Ok);
+                        }
+                    });
+                }
+                s.spawn(move || {
+                    let pw_ptr = pw_addr as *const RamdbParallelWriter;
+                    assert_eq!(
+                        unsafe {
+                            ramdb_ffi_parallel_put(
+                                pw_ptr,
+                                b"empty_val".as_ptr(),
+                                9,
+                                7,
+                                ptr::null(),
+                                0,
+                            )
+                        },
+                        RamdbStatus::Ok
+                    );
+                    assert_eq!(
+                        unsafe {
+                            ramdb_ffi_parallel_remove(
+                                pw_ptr,
+                                b"to_del".as_ptr(),
+                                6,
+                            )
+                        },
+                        RamdbStatus::Ok
+                    );
+                });
+            });
+            RamdbStatus::Ok
+        }
+
+        assert_eq!(
+            unsafe {
+                ramdb_ffi_apply_parallel(
+                    writer,
+                    Some(mt_apply_cb),
+                    ptr::null_mut(),
+                )
+            },
+            RamdbStatus::Ok
+        );
+
+        let mut lsn = 0u64;
+        assert_eq!(
+            unsafe { ramdb_ffi_sync(writer, &mut lsn) },
+            RamdbStatus::Ok
+        );
+        assert_eq!(lsn, 1);
+        unsafe { ramdb_ffi_writer_close(writer) };
+
+        // Reopen and verify all parallel mutations persisted.
+        let mut writer2: *mut RamdbWriter = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                ramdb_ffi_open(c_dir.as_ptr(), ptr::null(), &mut writer2)
+            },
+            RamdbStatus::Ok
+        );
+        let mut reader: *mut RamdbLatestReader = ptr::null_mut();
+        assert_eq!(
+            unsafe { ramdb_ffi_writer_latest_reader(writer2, &mut reader) },
+            RamdbStatus::Ok
+        );
+        for t in 0..4usize {
+            for i in 0..32usize {
+                let key = format!("t{t}-k{i}");
+                let expected = format!("v{t}-{i}");
+                let mut out = RamdbOwnedBytes {
+                    ptr: ptr::null_mut(),
+                    len: 0,
+                    cap: 0,
+                };
+                assert_eq!(
+                    unsafe {
+                        ramdb_ffi_latest_get_if_type(
+                            reader,
+                            key.as_ptr(),
+                            key.len(),
+                            (t + 1) as u8,
+                            &mut out,
+                        )
+                    },
+                    RamdbStatus::Ok
+                );
+                let got =
+                    unsafe { std::slice::from_raw_parts(out.ptr, out.len) };
+                assert_eq!(got, expected.as_bytes());
+                unsafe { ramdb_ffi_bytes_free(out) };
+            }
+        }
+        let mut empty_out = RamdbOwnedBytes {
+            ptr: ptr::null_mut(),
+            len: 0,
+            cap: 0,
+        };
+        assert_eq!(
+            unsafe {
+                ramdb_ffi_latest_get_if_type(
+                    reader,
+                    b"empty_val".as_ptr(),
+                    9,
+                    7,
+                    &mut empty_out,
+                )
+            },
+            RamdbStatus::Ok
+        );
+        assert_eq!(empty_out.len, 0);
+        assert!(empty_out.ptr.is_null());
+        let mut del_out = RamdbOwnedBytes {
+            ptr: ptr::null_mut(),
+            len: 0,
+            cap: 0,
+        };
+        assert_eq!(
+            unsafe {
+                ramdb_ffi_latest_get_if_type(
+                    reader,
+                    b"to_del".as_ptr(),
+                    6,
+                    1,
+                    &mut del_out,
+                )
+            },
+            RamdbStatus::NotFound
+        );
+        unsafe {
+            ramdb_ffi_latest_reader_close(reader);
+            ramdb_ffi_writer_close(writer2);
+        }
+    }
+
+    #[test]
+    fn ffi_apply_parallel_partial_failure_poisons_writer() {
+        let dir = TestDir::new("apply_parallel_poison");
+        let c_dir = dir.cstr();
+        let mut writer: *mut RamdbWriter = ptr::null_mut();
+        assert_eq!(
+            unsafe { ramdb_ffi_open(c_dir.as_ptr(), ptr::null(), &mut writer) },
+            RamdbStatus::Ok
+        );
+
         let oversized = vec![0x5Au8; DEFAULT_MAX_ITEM_BYTES];
         assert!(!ramdb_ffi_item_fits(4, oversized.len()));
         assert!(ramdb_ffi_item_fits(4, 16));
 
-        let ops = [
-            RamdbPartitionOp {
-                is_remove: false,
-                tag: 1,
-                key_ptr: b"good".as_ptr(),
-                key_len: 4,
-                val_ptr: b"ok".as_ptr(),
-                val_len: 2,
-            },
-            RamdbPartitionOp {
-                is_remove: false,
-                tag: 1,
-                key_ptr: b"huge".as_ptr(),
-                key_len: 4,
-                val_ptr: oversized.as_ptr(),
-                val_len: oversized.len(),
-            },
-        ];
-        let part = RamdbPartition {
-            ops_ptr: ops.as_ptr(),
-            ops_len: ops.len(),
-        };
+        unsafe extern "C" fn partial_fail_cb(
+            pw: *const RamdbParallelWriter,
+            ctx: *mut c_void,
+        ) -> RamdbStatus {
+            let oversized = unsafe { &*(ctx as *const Vec<u8>) };
+            let st1 = unsafe {
+                ramdb_ffi_parallel_put(
+                    pw,
+                    b"good".as_ptr(),
+                    4,
+                    1,
+                    b"ok".as_ptr(),
+                    2,
+                )
+            };
+            assert_eq!(st1, RamdbStatus::Ok);
+            unsafe {
+                ramdb_ffi_parallel_put(
+                    pw,
+                    b"huge".as_ptr(),
+                    4,
+                    1,
+                    oversized.as_ptr(),
+                    oversized.len(),
+                )
+            }
+        }
+
         assert_eq!(
-            unsafe { ramdb_ffi_apply_partitions(writer, &part, 1) },
+            unsafe {
+                ramdb_ffi_apply_parallel(
+                    writer,
+                    Some(partial_fail_cb),
+                    (&oversized as *const Vec<u8>).cast_mut().cast(),
+                )
+            },
             RamdbStatus::TooBig
         );
+
         let mut lsn = 0u64;
         assert_eq!(
             unsafe { ramdb_ffi_sync(writer, &mut lsn) },
             RamdbStatus::Poisoned
         );
+
+        let mut invoked = false;
+        unsafe extern "C" fn should_not_run_cb(
+            _pw: *const RamdbParallelWriter,
+            ctx: *mut c_void,
+        ) -> RamdbStatus {
+            unsafe { *(ctx as *mut bool) = true };
+            RamdbStatus::Ok
+        }
+        assert_eq!(
+            unsafe {
+                ramdb_ffi_apply_parallel(
+                    writer,
+                    Some(should_not_run_cb),
+                    (&mut invoked as *mut bool).cast(),
+                )
+            },
+            RamdbStatus::Poisoned
+        );
+        assert!(!invoked);
+
         unsafe { ramdb_ffi_writer_close(writer) };
     }
 }

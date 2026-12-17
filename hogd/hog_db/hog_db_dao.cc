@@ -921,7 +921,7 @@ HogDbDAO::apply(ChangeSet &changes, WorkerPool &pool)
       }
     }
 
-    auto res = db_.apply_partitions(vecs);
+    auto res = db_.apply_partitions(vecs, pool);
     if (!res) {
       return res.error();
     }

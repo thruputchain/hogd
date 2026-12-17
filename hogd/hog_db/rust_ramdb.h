@@ -88,7 +88,8 @@ public:
                         std::span<const std::byte> val);
   HogDbStatus<void> remove(std::span<const std::byte> key);
   HogDbStatus<void>
-  apply_partitions(const std::vector<std::vector<MaterializedChange>> &vecs);
+  apply_partitions(const std::vector<std::vector<MaterializedChange>> &vecs,
+                   WorkerPool &pool = WorkerPool::get_default_pool());
 
   HogDbStatus<uint64_t> sync();
   HogDbStatus<uint64_t> sync_and_snapshot();

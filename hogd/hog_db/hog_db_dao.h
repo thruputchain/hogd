@@ -258,10 +258,11 @@ public:
   }
 
   HogDbStatus<void>
-  apply_partitions(const std::vector<std::vector<MaterializedChange>> &vecs)
+  apply_partitions(const std::vector<std::vector<MaterializedChange>> &vecs,
+                   WorkerPool &pool = WorkerPool::get_default_pool())
   {
     CHECK(rust_db_ != nullptr);
-    return rust_db_->apply_partitions(vecs);
+    return rust_db_->apply_partitions(vecs, pool);
   }
 
   using SyncHookForTest = std::function<std::optional<HogDbStatus<uint64_t>>()>;

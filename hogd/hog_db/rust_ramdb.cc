@@ -3,6 +3,7 @@
 #include "hogd/hog_db/rust_ramdb.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdlib>
 #include <exception>
 #include <filesystem>
@@ -397,67 +398,98 @@ RustRamdb::remove(std::span<const std::byte> key)
   return {};
 }
 
+namespace {
+
+struct ParallelApplyCtx {
+  const std::vector<std::vector<MaterializedChange>> *vecs;
+  WorkerPool *pool;
+  std::atomic<RamdbStatus> first_err{RamdbStatus::Ok};
+  std::exception_ptr eptr;
+};
+
+extern "C" RamdbStatus
+parallel_apply_trampoline(const RamdbParallelWriter *pw, void *ctx_raw) noexcept
+{
+  auto *ctx = static_cast<ParallelApplyCtx *>(ctx_raw);
+  try {
+    const auto &vecs = *ctx->vecs;
+    auto run_vec = [pw, ctx](const std::vector<MaterializedChange> &vec) {
+      if (ctx->first_err.load(std::memory_order_relaxed) != RamdbStatus::Ok) {
+        return;
+      }
+      for (const auto &change : vec) {
+        if (ctx->first_err.load(std::memory_order_relaxed) != RamdbStatus::Ok) {
+          return;
+        }
+        auto key = change.key();
+        RamdbStatus st = RamdbStatus::Ok;
+        switch (change.op) {
+        case MaterializedChange::Op::kRemove:
+          st = ramdb_ffi_parallel_remove(
+              pw, reinterpret_cast<const uint8_t *>(key.data()), key.size());
+          break;
+        case MaterializedChange::Op::kPut: {
+          auto val = change.value();
+          st = ramdb_ffi_parallel_put(
+              pw, reinterpret_cast<const uint8_t *>(key.data()), key.size(),
+              change.type, reinterpret_cast<const uint8_t *>(val.data()),
+              val.size());
+          break;
+        }
+        }
+        if (st != RamdbStatus::Ok) {
+          RamdbStatus expected = RamdbStatus::Ok;
+          ctx->first_err.compare_exchange_strong(expected, st,
+                                                 std::memory_order_acq_rel);
+          return;
+        }
+      }
+    };
+
+    size_t non_empty = 0;
+    const std::vector<MaterializedChange> *single = nullptr;
+    for (const auto &vec : vecs) {
+      if (!vec.empty()) {
+        ++non_empty;
+        single = &vec;
+      }
+    }
+
+    if (non_empty == 1) {
+      run_vec(*single);
+    }
+    else if (non_empty > 1) {
+      WorkerPool::JobScope scope(*ctx->pool);
+      scope.reserve(non_empty);
+      for (const auto &vec : vecs) {
+        if (!vec.empty()) {
+          scope.submit([&run_vec, &vec] { run_vec(vec); });
+        }
+      }
+      scope.wait();
+    }
+    return ctx->first_err.load(std::memory_order_acquire);
+  } catch (...) {
+    ctx->eptr = std::current_exception();
+    return RamdbStatus::Internal;
+  }
+}
+
+} // namespace
+
 HogDbStatus<void>
 RustRamdb::apply_partitions(
-    const std::vector<std::vector<MaterializedChange>> &vecs)
+    const std::vector<std::vector<MaterializedChange>> &vecs, WorkerPool &pool)
 {
   if (writer_ == nullptr) {
     return HogDbError(HogDbCode::kInternal);
   }
-  size_t total_ops = 0;
-  for (const auto &vec : vecs) {
-    total_ops += vec.size();
-  }
-  if (total_ops == 0) {
-    // Still forward to Rust so a poisoned handle fails loudly.
-    RamdbStatus st = ramdb_ffi_apply_partitions(writer_, nullptr, 0);
-    if (st != RamdbStatus::Ok) {
-      return rust_status_to_hog_db_error(st);
-    }
-    return {};
-  }
-
-  std::vector<RamdbPartitionOp> flat_ops;
-  flat_ops.reserve(total_ops);
-  std::vector<std::pair<size_t, size_t>> ranges;
-  ranges.reserve(vecs.size());
-
-  for (const auto &vec : vecs) {
-    if (vec.empty()) {
-      continue;
-    }
-    const size_t start = flat_ops.size();
-    for (const auto &change : vec) {
-      auto key = change.key();
-      RamdbPartitionOp op{};
-      op.key_ptr = reinterpret_cast<const uint8_t *>(key.data());
-      op.key_len = key.size();
-      if (change.op == MaterializedChange::Op::kRemove) {
-        op.is_remove = true;
-        op.tag = 0;
-        op.val_ptr = nullptr;
-        op.val_len = 0;
-      }
-      else {
-        auto val = change.value();
-        op.is_remove = false;
-        op.tag = change.type;
-        op.val_ptr = reinterpret_cast<const uint8_t *>(val.data());
-        op.val_len = val.size();
-      }
-      flat_ops.push_back(op);
-    }
-    ranges.emplace_back(start, flat_ops.size() - start);
-  }
-
-  std::vector<RamdbPartition> parts;
-  parts.reserve(ranges.size());
-  for (const auto &[start, len] : ranges) {
-    parts.push_back(RamdbPartition{flat_ops.data() + start, len});
-  }
-
+  ParallelApplyCtx ctx{&vecs, &pool};
   RamdbStatus st =
-      ramdb_ffi_apply_partitions(writer_, parts.data(), parts.size());
+      ramdb_ffi_apply_parallel(writer_, &parallel_apply_trampoline, &ctx);
+  if (ctx.eptr) {
+    std::rethrow_exception(ctx.eptr);
+  }
   if (st != RamdbStatus::Ok) {
     return rust_status_to_hog_db_error(st);
   }

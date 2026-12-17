@@ -694,5 +694,129 @@ TEST(CommitSyncBoundaryRustTest,
   EXPECT_EQ(*rec_bal, int128_t{1000});
 }
 
+TEST(CommitSyncBoundaryRustTest,
+     RustApplyPartitionsCoversEmptySingleParallelAndPartialPoison)
+{
+  const std::filesystem::path dir =
+      std::filesystem::temp_directory_path() /
+      std::format("hogd_rust_apply_part_{}_{}", ::getpid(),
+                  std::chrono::steady_clock::now().time_since_epoch().count());
+  std::filesystem::create_directories(dir);
+  struct DirCleanup {
+    std::filesystem::path path;
+    ~DirCleanup()
+    {
+      std::error_code ec;
+      std::filesystem::remove_all(path, ec);
+    }
+  } cleanup{dir};
+
+  auto make_put = [](std::vector<std::byte> &buf, std::string_view key,
+                     uint8_t type, std::string_view val) -> MaterializedChange {
+    buf.clear();
+    buf.reserve(key.size() + 1 + val.size());
+    for (char c : key)
+      buf.push_back(static_cast<std::byte>(c));
+    buf.push_back(static_cast<std::byte>(type));
+    for (char c : val)
+      buf.push_back(static_cast<std::byte>(c));
+    return MaterializedChange{
+        .op = MaterializedChange::Op::kPut,
+        .type = type,
+        .key_len = key.size(),
+        .item = buf,
+    };
+  };
+  auto make_remove = [](std::vector<std::byte> &buf,
+                        std::string_view key) -> MaterializedChange {
+    buf.clear();
+    buf.reserve(key.size());
+    for (char c : key)
+      buf.push_back(static_cast<std::byte>(c));
+    return MaterializedChange{
+        .op = MaterializedChange::Op::kRemove,
+        .type = 0,
+        .key_len = key.size(),
+        .item = buf,
+    };
+  };
+
+  WorkerPool pool(4);
+  const size_t heap_size = Database::estimate_heap_size(kTestRamBytes);
+  auto opened = RAMDB::open(dir.string(), heap_size, 0, kDiskLogFileThreshold,
+                            RamdbBackend::kRust);
+  ASSERT_TRUE(opened.has_value());
+  RAMDB db = std::move(*opened);
+
+  // non_empty == 0 (only empty partitions).
+  std::vector<std::vector<MaterializedChange>> empty_vecs(3);
+  ASSERT_TRUE(db.apply_partitions(empty_vecs, pool).has_value());
+
+  // non_empty == 1 (inline path).
+  std::vector<std::byte> seed_buf;
+  std::vector<std::vector<MaterializedChange>> single_vecs(3);
+  single_vecs[1].push_back(make_put(seed_buf, "seed", 1, "v0"));
+  ASSERT_TRUE(db.apply_partitions(single_vecs, pool).has_value());
+
+  // non_empty > 1 (parallel JobScope path: puts + remove across partitions).
+  std::vector<std::byte> b0, b1, b2;
+  std::vector<std::vector<MaterializedChange>> par_vecs(4);
+  par_vecs[0].push_back(make_put(b0, "k0", 2, "val0"));
+  par_vecs[2].push_back(make_put(b1, "k1", 3, "val1"));
+  par_vecs[3].push_back(make_remove(b2, "seed"));
+  ASSERT_TRUE(db.apply_partitions(par_vecs, pool).has_value());
+
+  auto lsn = db.commit();
+  ASSERT_TRUE(lsn.has_value());
+  EXPECT_EQ(*lsn, 1U);
+
+  // Multi-partition partial failure poisons the handle so subsequent sync and
+  // empty apply_partitions fail loudly. Putting the valid op ahead of the
+  // oversized op in fail_vecs[0] guarantees at least one mutation enters the
+  // epoch before TooBig regardless of worker scheduling.
+  std::vector<std::byte> good_buf, huge_buf, peer_buf;
+  const std::string huge_val(16U * 1024U * 1024U, 'X');
+  std::vector<std::vector<MaterializedChange>> fail_vecs(2);
+  fail_vecs[0].push_back(make_put(good_buf, "good-after-lsn1", 4, "no"));
+  fail_vecs[0].push_back(make_put(huge_buf, "too-big", 4, huge_val));
+  fail_vecs[1].push_back(make_put(peer_buf, "peer-after-lsn1", 4, "no"));
+  auto fail_res = db.apply_partitions(fail_vecs, pool);
+  ASSERT_FALSE(fail_res.has_value());
+  EXPECT_EQ(fail_res.error().code(), HogDbCode::kTooBig);
+
+  EXPECT_FALSE(db.commit().has_value());
+  EXPECT_FALSE(db.apply_partitions(empty_vecs, pool).has_value());
+  db = RAMDB{};
+
+  // Reopen and verify LSN 1 persisted while poisoned batch was discarded.
+  auto reopened = RAMDB::open(dir.string(), heap_size, 0, kDiskLogFileThreshold,
+                              RamdbBackend::kRust);
+  ASSERT_TRUE(reopened.has_value());
+  std::array<std::byte, 2> k0_key{std::byte{'k'}, std::byte{'0'}};
+  auto r0 = reopened->get_if_type(k0_key, 2);
+  ASSERT_TRUE(r0.has_value());
+  EXPECT_EQ(r0->size(), 4U);
+
+  std::array<std::byte, 2> k1_key{std::byte{'k'}, std::byte{'1'}};
+  auto r1 = reopened->get_if_type(k1_key, 3);
+  ASSERT_TRUE(r1.has_value());
+  EXPECT_EQ(r1->size(), 4U);
+
+  std::array<std::byte, 4> seed_key{std::byte{'s'}, std::byte{'e'},
+                                    std::byte{'e'}, std::byte{'d'}};
+  auto rs = reopened->get_if_type(seed_key, 1);
+  ASSERT_FALSE(rs.has_value());
+  EXPECT_EQ(rs.error().code(), HogDbCode::kNotFound);
+
+  std::string_view partial_key = "good-after-lsn1";
+  auto rp = reopened->get_if_type(
+      std::span<const std::byte>(
+          reinterpret_cast<const std::byte *>(partial_key.data()),
+          partial_key.size()),
+      4);
+  ASSERT_FALSE(rp.has_value());
+  EXPECT_EQ(rp.error().code(), HogDbCode::kNotFound);
+}
+
 } // namespace
 } // namespace hogd
