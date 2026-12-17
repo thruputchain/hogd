@@ -156,9 +156,10 @@ connect_to_event_sched_server(const ServerAddress &address)
   auto client =
       make_rpc_client<EventSched1>(host_port, false,
                                    kEventSchedulerRpcMaxMessageSize)();
-  if (!client)
+  if (!client) {
     panic("connect_to_event_sched_server failed: {}",
           client.error().error_code().message());
+  }
   return std::move(*client);
 }
 
@@ -180,9 +181,10 @@ connect_to_exec_server(const ExecCard &card)
     panic("Failed to parse exec server address");
   }
   auto client = make_rpc_client<ExecutorSched1>(host_port, false)();
-  if (!client)
+  if (!client) {
     panic("connect_to_exec_server failed: {}",
           client.error().error_code().message());
+  }
   return std::move(*client);
 }
 

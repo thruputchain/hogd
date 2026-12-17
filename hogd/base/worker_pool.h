@@ -306,9 +306,10 @@ public:
   private:
     void drain() noexcept
     {
-      for (std::future<void> &f : futures_)
+      for (std::future<void> &f : futures_) {
         if (f.valid())
           f.wait();
+      }
     }
 
     WorkerPool &pool_;

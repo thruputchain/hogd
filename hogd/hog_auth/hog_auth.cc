@@ -55,9 +55,10 @@ auth_init(const std::string &mempool_address, const std::string &bind_ip,
   auto mempool_client_res =
       make_rpc_client<MempoolAuth1>(host_port, /*retry=*/true,
                                     kBulkRpcMaxMessageSize)();
-  if (!mempool_client_res)
+  if (!mempool_client_res) {
     panic("auth connect to mempool failed: {}",
           mempool_client_res.error().error_code().message());
+  }
   sched_auth_client_t mempool_client = std::move(*mempool_client_res);
 
   RpcServer<AuthDBRpc> auth_db_rpc;
@@ -98,9 +99,10 @@ auth_init(const std::string &mempool_address, const std::string &bind_ip,
            1U); // multiple shards not supported yet
   const std::string address_for_auth = shard.address_for_auth.c_str();
   auto dbauth_res = make_dbauth_client(address_for_auth)();
-  if (!dbauth_res)
+  if (!dbauth_res) {
     panic("auth connect to dbauth failed: {}",
           dbauth_res.error().error_code().message());
+  }
   dbauth_client_t dbauth_client = std::move(*dbauth_res);
   AuthServer auth_server(std::move(dbauth_client),
                          auth_info.success().network_hash);
