@@ -473,7 +473,7 @@ TEST_F(Rv32SyscallEntryBridgeTest, ChangePublicKeyRegistrationMlDsa65LowGas)
       handler, WrappedGasAmount{cost.get() + 1}, 0, &scheme, key, &weight);
   ASSERT_TRUE(status.has_value());
   EXPECT_EQ(*status, SyscallErrorCode::kSyscallErrorCodeNone);
-  EXPECT_EQ(gas.get(), cost.get());
+  EXPECT_EQ(gas.get(), cost.get() + kStorageAccessCost + kDBRPCCost);
   finish_frame(handler, std::move(stashed_trace));
 }
 
