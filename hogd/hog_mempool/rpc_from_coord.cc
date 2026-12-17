@@ -2494,7 +2494,7 @@ MempoolCoordinatorRpc::schedulercoord_validate_block(BlockID parent_id,
           max_batch_segments ||
       proposal.transactions.nondeterministic_data.segment_tokens.size() >
           max_batch_segments) {
-    co_await decrement_num_validations_in_progress();
+    decrement_num_validations_in_progress();
     validation_outcome =
         SchedulerValidationOutcome::SchedulerValidationMalformed;
     info("Rejecting block at height {}: a batch exceeds {} segments",
