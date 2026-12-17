@@ -1,9 +1,5 @@
-// OutboundQueueInsert: each call counts one insert into the current contract's
-// outbound queue. The count reaches HogDb as a kDeltaTypeOutboundQueueInsert
-// delta carrying the transaction's running total, which HogDb holds against
-// the contract's per-block limit. hog_exec refuses an insert once the contract
-// has made that many in the transaction, and a frame that aborts takes its
-// inserts with it.
+// OutboundQueueInsert: the per-transaction and per-block insert limits, and
+// which inserts reach HogDb and the event server.
 #include <gtest/gtest.h>
 
 #include <cstddef>
@@ -13,6 +9,7 @@
 #include <span>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 #include "exec_result.hh"
 #include "ffi_enums.hh"
@@ -52,11 +49,10 @@ constexpr ContractAddress kDriver =
 // Sender entrypoints.
 constexpr uint32_t kInsertOnce = 0;
 constexpr uint32_t kInsertTwice = 1;
-constexpr uint32_t kInsertThreeTimes = 2;
+constexpr uint32_t kThirdInsertRefused = 2;
 constexpr uint32_t kInsertTwiceThenFail = 3;
-// Driver entrypoint: try_invokes kInsertTwiceThenFail, then kInsertTwice.
+// Driver entrypoints.
 constexpr uint32_t kDriveAbortThenInsert = 0;
-// Driver entrypoint: try_invokes kInsertOnce twice.
 constexpr uint32_t kDriveTwoInserts = 1;
 
 NetworkConfig
@@ -96,19 +92,28 @@ insert(NativeSyscallContext &ctx, uint32_t n)
   co_return last;
 }
 
-// A sender entrypoint that inserts [n] times, then succeeds or fails.
+// A sender entrypoint that inserts [n] times and returns.
 NativeContract::function_t
-inserts_then(uint32_t n, bool fail)
+inserts_then_returns(uint32_t n)
 {
-  return
-      [n, fail](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
-        auto r = co_await insert(ctx, n);
-        if (fail || !r.has_value() ||
-            r.value() != SyscallErrorCode::kSyscallErrorCodeNone) {
-          co_return InvokeError{InvokeErrorCode::Deterministic};
-        }
-        co_return InvokeStatus<void>{};
-      };
+  return [n](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
+    auto r = co_await insert(ctx, n);
+    if (!r.has_value() ||
+        r.value() != SyscallErrorCode::kSyscallErrorCodeNone) {
+      co_return InvokeError{InvokeErrorCode::Deterministic};
+    }
+    co_return InvokeStatus<void>{};
+  };
+}
+
+// A sender entrypoint that inserts [n] times and then fails.
+NativeContract::function_t
+inserts_then_fails(uint32_t n)
+{
+  return [n](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
+    co_await insert(ctx, n);
+    co_return InvokeError{InvokeErrorCode::Deterministic};
+  };
 }
 
 // A sender entrypoint whose third insert must be refused.
@@ -142,34 +147,24 @@ try_invoke_sender(NativeSyscallContext &ctx, uint32_t entrypoint)
       CopyableInvokeOutputs{});
 }
 
-// The driver. A try_invoke reports a child's failure in its outputs, not its
-// return code, so this only checks that both calls went through; the test
-// tells the outcomes apart by what commits.
-x23::Async<InvokeStatus<void>>
-drive_abort_then_insert(NativeSyscallContext &ctx)
+// A driver entrypoint that try_invokes the sender at each of [entrypoints] in
+// turn. A try_invoke reports a child's failure in its outputs, not its return
+// code, so this only checks that each call went through; the tests tell the
+// outcomes apart by what commits.
+NativeContract::function_t
+try_invokes_each(std::vector<uint32_t> entrypoints)
 {
-  for (uint32_t entrypoint : {kInsertTwiceThenFail, kInsertTwice}) {
-    auto r = co_await try_invoke_sender(ctx, entrypoint);
-    if (!r.has_value() ||
-        r.value() != SyscallErrorCode::kSyscallErrorCodeNone) {
-      co_return InvokeError{InvokeErrorCode::Deterministic};
+  return [entrypoints = std::move(entrypoints)](
+             NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
+    for (uint32_t entrypoint : entrypoints) {
+      auto r = co_await try_invoke_sender(ctx, entrypoint);
+      if (!r.has_value() ||
+          r.value() != SyscallErrorCode::kSyscallErrorCodeNone) {
+        co_return InvokeError{InvokeErrorCode::Deterministic};
+      }
     }
-  }
-  co_return InvokeStatus<void>{};
-}
-
-// The driver's second entrypoint: two children, each inserting once.
-x23::Async<InvokeStatus<void>>
-drive_two_inserts(NativeSyscallContext &ctx)
-{
-  for (int i = 0; i < 2; ++i) {
-    auto r = co_await try_invoke_sender(ctx, kInsertOnce);
-    if (!r.has_value() ||
-        r.value() != SyscallErrorCode::kSyscallErrorCodeNone) {
-      co_return InvokeError{InvokeErrorCode::Deterministic};
-    }
-  }
-  co_return InvokeStatus<void>{};
+    co_return InvokeStatus<void>{};
+  };
 }
 
 } // namespace
@@ -184,25 +179,28 @@ protected:
           std::nullopt, config_with_limit(kBlockLimit))
   {
     std::unordered_map<Runtime::MethodID, NativeContract::function_t> sender;
-    sender.emplace(kInsertOnce, inserts_then(1, false));
-    sender.emplace(kInsertTwice, inserts_then(2, false));
-    sender.emplace(kInsertThreeTimes, third_insert_refused);
-    sender.emplace(kInsertTwiceThenFail, inserts_then(2, true));
+    sender.emplace(kInsertOnce, inserts_then_returns(1));
+    sender.emplace(kInsertTwice, inserts_then_returns(2));
+    sender.emplace(kThirdInsertRefused, third_insert_refused);
+    sender.emplace(kInsertTwiceThenFail, inserts_then_fails(2));
     std::unordered_map<Runtime::MethodID, NativeContract::function_t> driver;
-    driver.emplace(kDriveAbortThenInsert, drive_abort_then_insert);
-    driver.emplace(kDriveTwoInserts, drive_two_inserts);
+    driver.emplace(kDriveAbortThenInsert,
+                   try_invokes_each({kInsertTwiceThenFail, kInsertTwice}));
+    driver.emplace(kDriveTwoInserts,
+                   try_invokes_each({kInsertOnce, kInsertOnce}));
 
     std::unordered_map<int32_t, std::unique_ptr<NativeContract>> contracts;
     contracts.emplace(0, std::make_unique<NativeContract>(std::move(sender)));
     contracts.emplace(1, std::make_unique<NativeContract>(std::move(driver)));
     context_ = std::make_unique<NativeContext>(std::move(contracts));
 
-    ContractAddress const addrs[] = {kSender, kDriver};
-    for (int32_t i = 0; i < 2; ++i) {
-      auto contract = make_native_contract(i);
+    // Each address hosts the native contract at its index.
+    int32_t index = 0;
+    for (ContractAddress const &addr : {kSender, kDriver}) {
+      auto contract = make_native_contract(index++);
       write_contract(contract);
-      write_deployment(addrs[i], contract);
-      setup_grant_storage_token(addrs[i], 1'000'000'000);
+      write_deployment(addr, contract);
+      setup_grant_storage_token(addr, 1'000'000'000);
     }
   }
 
@@ -249,14 +247,11 @@ TEST_F(OutboundQueueInsertTest, InsertsCountTowardTheBlockLimit)
 // refused.
 TEST_F(OutboundQueueInsertTest, InsertPastTheLimitIsRefused)
 {
-  EXPECT_EQ(run(kSender, kInsertThreeTimes), ExecResult::ExecResultOK);
+  EXPECT_EQ(run(kSender, kThirdInsertRefused), ExecResult::ExecResultOK);
 }
 
-// A failed try_invoke discards its inserts: they count neither toward the
-// transaction's limit nor toward the block's. The driver's first child inserts
-// twice and fails; its second inserts twice and succeeds. Had the first
-// child's inserts counted, the second's would have been refused, it would have
-// failed, and nothing would have committed.
+// A failed try_invoke's inserts count toward neither limit, and do not reach
+// the event server.
 TEST_F(OutboundQueueInsertTest, AbortedFrameDiscardsItsInserts)
 {
   auto handler =
@@ -273,12 +268,8 @@ TEST_F(OutboundQueueInsertTest, AbortedFrameDiscardsItsInserts)
             ExecResult::ExecResultTxNonDeterministicError);
 }
 
-// Two successful children insert once each. The second inherits the first's
-// count and pushes a running total of 2, which replaces the first push's 1: the
-// block then holds the limit. Had a child reset the count, the block would hold
-// 1; had it double-counted, the second insert would have been refused and the
-// block would hold 1 again. A validator, which pushes only the root with the
-// final count, accepts the transaction and reaches the proposer's state.
+// A child inherits its parent's count, and its pushed total replaces the
+// earlier one; a validator replaying the transaction agrees.
 TEST_F(OutboundQueueInsertTest, SuccessiveChildrenCarryTheRunningTotal)
 {
   const Transaction tx = make_tx(kDriver, kDriveTwoInserts);
