@@ -256,7 +256,7 @@ RootFrameResult::try_acquire_frame_locks(
 {
   if (!stage_deltas(db_proxy, modified_items_, new_contract_deployments_,
                     observations)) {
-    return SystemStatus<bool>{false};
+    return x23::async_return(SystemStatus<bool>{false});
   }
   return db_proxy.try_push_root_subtransaction();
 }
