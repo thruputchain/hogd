@@ -247,7 +247,7 @@ TEST(Scheduler, AddVettedTxFromUnknownAccount)
   SignedTransactionHashBatch scheduled_signed_hashes;
   x23::XdrVec<SignedTransaction> scheduled;
   scheduler->schedule(/*num_txs=*/1, scheduled_hashes, scheduled_signed_hashes,
-                      scheduled)();
+                      scheduled);
   EXPECT_TRUE(scheduled_hashes.empty());
   EXPECT_TRUE(scheduled.empty());
 }
@@ -286,7 +286,7 @@ TEST(Scheduler, LocalSchedulingDropsTxWhenAllNativeTokenAgeGroupsAreEmpty)
 
   const TransactionHash tx_hash = sha256(txs[0].tx);
   MempoolGatewayRpc gateway(&server.mempool_coord_rpc());
-  auto lookup = gateway.schedgateway_lookup_tx({tx_hash})();
+  auto lookup = gateway.schedgateway_lookup_tx({tx_hash});
   ASSERT_EQ(lookup.size(), 1UL);
   EXPECT_TRUE(lookup[0]);
 
@@ -294,7 +294,7 @@ TEST(Scheduler, LocalSchedulingDropsTxWhenAllNativeTokenAgeGroupsAreEmpty)
   SignedTransactionHashBatch scheduled_signed_hashes;
   x23::XdrVec<SignedTransaction> scheduled;
   scheduler->schedule(/*num_txs=*/1, scheduled_hashes, scheduled_signed_hashes,
-                      scheduled)();
+                      scheduled);
 
   EXPECT_TRUE(scheduled_hashes.empty());
   EXPECT_TRUE(scheduled.empty());
@@ -302,7 +302,7 @@ TEST(Scheduler, LocalSchedulingDropsTxWhenAllNativeTokenAgeGroupsAreEmpty)
   EXPECT_EQ(scheduler->tx_cache_size(), 0UL);
   EXPECT_FALSE(scheduler->find_tx(tx_hash));
 
-  lookup = gateway.schedgateway_lookup_tx({tx_hash})();
+  lookup = gateway.schedgateway_lookup_tx({tx_hash});
   ASSERT_EQ(lookup.size(), 1UL);
   EXPECT_FALSE(lookup[0]);
 
@@ -358,7 +358,7 @@ TEST(Scheduler, ResubmittedNominationTxIsScheduledOnce)
   SignedTransactionHashBatch scheduled_signed_hashes;
   SignedTransactionBatch scheduled;
   scheduler->schedule(/*num_txs=*/1, scheduled_hashes, scheduled_signed_hashes,
-                      scheduled)();
+                      scheduled);
   ASSERT_EQ(scheduled.size(), 1UL);
   EXPECT_EQ(scheduler->size(), 0);
   EXPECT_EQ(scheduler->tx_cache_size(), 1UL);
@@ -371,14 +371,14 @@ TEST(Scheduler, ResubmittedNominationTxIsScheduledOnce)
   ASSERT_EQ(outcomes.size(), 1UL);
   EXPECT_EQ(outcomes[0], SchedGatewaySubmitOutcome::SchedGatewaySubmitAdmitted);
   scheduler->schedule(/*num_txs=*/1, scheduled_hashes, scheduled_signed_hashes,
-                      scheduled)();
+                      scheduled);
 
   // Commit cleanup uses all attempted hashes, including failed executions.
   // Before the fix, scheduled_hashes contains the same hash twice and this
   // panics when the second removal finds that the cache entry is already gone.
   scheduler->remove_from_scheduler(
       x23::span<const TransactionHash>(scheduled_hashes))();
-  scheduler->commit_pending_nomination(/*block_id=*/2)();
+  scheduler->commit_pending_nomination(/*block_id=*/2);
   EXPECT_EQ(scheduled_hashes.size(), 1UL);
   EXPECT_EQ(scheduled.size(), 1UL);
   EXPECT_EQ(scheduler->size(), 0);
@@ -404,7 +404,7 @@ TEST(Scheduler, ResubmittedNominationTxIsReenqueuedAfterAbandon)
   SignedTransactionHashBatch scheduled_signed_hashes;
   SignedTransactionBatch scheduled;
   scheduler->schedule(/*num_txs=*/1, scheduled_hashes, scheduled_signed_hashes,
-                      scheduled)();
+                      scheduled);
   ASSERT_EQ(scheduled.size(), 1UL);
   scheduler->add_txs(txs, hashes)();
   EXPECT_EQ(scheduler->size(), 0);
@@ -413,7 +413,7 @@ TEST(Scheduler, ResubmittedNominationTxIsReenqueuedAfterAbandon)
   // The coordinator explicitly restores the losing nomination's transactions.
   // Suppressing duplicate admission must not suppress this reenqueue.
   scheduler->reenqueue_txs(scheduled_hashes.begin(), scheduled_hashes.end());
-  scheduler->abandon_pending_nomination(/*block_id=*/2)();
+  scheduler->abandon_pending_nomination(/*block_id=*/2);
   EXPECT_EQ(scheduler->size(), 1);
   EXPECT_EQ(scheduler->tx_cache_size(), 1UL);
   scheduled_hashes.clear();
@@ -421,13 +421,13 @@ TEST(Scheduler, ResubmittedNominationTxIsReenqueuedAfterAbandon)
   scheduled.clear();
   scheduler->start_pending_nomination(/*block_id=*/3);
   scheduler->schedule(/*num_txs=*/1, scheduled_hashes, scheduled_signed_hashes,
-                      scheduled)();
+                      scheduled);
   ASSERT_EQ(scheduled.size(), 1UL);
   EXPECT_EQ(scheduled.front(), txs[0]);
   EXPECT_TRUE(cache_matches_runqueue(*scheduler, /*nominated=*/1));
   scheduler->remove_from_scheduler(
       x23::span<const TransactionHash>(scheduled_hashes))();
-  scheduler->commit_pending_nomination(/*block_id=*/3)();
+  scheduler->commit_pending_nomination(/*block_id=*/3);
   EXPECT_EQ(scheduler->size(), 0);
   EXPECT_EQ(scheduler->tx_cache_size(), 0UL);
 }
@@ -525,7 +525,7 @@ TEST(Scheduler, ReplacedVariantIsScheduledAndRemoved)
   SignedTransactionHashBatch scheduled_signed_hashes;
   SignedTransactionBatch scheduled;
   scheduler->schedule(/*num_txs=*/1, scheduled_hashes, scheduled_signed_hashes,
-                      scheduled)();
+                      scheduled);
   ASSERT_EQ(scheduled.size(), 1UL);
   EXPECT_EQ(scheduled.front(), b);
   ASSERT_EQ(scheduled_signed_hashes.size(), 1UL);
@@ -534,7 +534,7 @@ TEST(Scheduler, ReplacedVariantIsScheduledAndRemoved)
 
   scheduler->remove_from_scheduler(
       x23::span<const TransactionHash>(scheduled_hashes))();
-  scheduler->commit_pending_nomination(/*block_id=*/2)();
+  scheduler->commit_pending_nomination(/*block_id=*/2);
   EXPECT_EQ(scheduler->tx_cache_size(), 0UL);
   EXPECT_FALSE(scheduler->find_signed_tx(sha256(b)));
   EXPECT_FALSE(scheduler->find_signed_tx(sha256(a)));
@@ -643,7 +643,7 @@ TEST(Scheduler, VariantReplacedDuringNominationIsReenqueuedAfterAbandon)
   SignedTransactionHashBatch scheduled_signed_hashes;
   SignedTransactionBatch scheduled;
   scheduler->schedule(/*num_txs=*/1, scheduled_hashes, scheduled_signed_hashes,
-                      scheduled)();
+                      scheduled);
   ASSERT_EQ(scheduled.size(), 1UL);
   EXPECT_EQ(scheduled.front(), a);
   ASSERT_EQ(scheduled_signed_hashes.size(), 1UL);
@@ -660,7 +660,7 @@ TEST(Scheduler, VariantReplacedDuringNominationIsReenqueuedAfterAbandon)
   EXPECT_TRUE(cache_matches_runqueue(*scheduler, /*nominated=*/1));
 
   scheduler->reenqueue_txs(scheduled_hashes.begin(), scheduled_hashes.end());
-  scheduler->abandon_pending_nomination(/*block_id=*/2)();
+  scheduler->abandon_pending_nomination(/*block_id=*/2);
   EXPECT_EQ(scheduler->size(), 1);
   EXPECT_TRUE(cache_matches_runqueue(*scheduler, /*nominated=*/0));
   scheduled_hashes.clear();
@@ -668,7 +668,7 @@ TEST(Scheduler, VariantReplacedDuringNominationIsReenqueuedAfterAbandon)
   scheduled.clear();
   scheduler->start_pending_nomination(/*block_id=*/3);
   scheduler->schedule(/*num_txs=*/1, scheduled_hashes, scheduled_signed_hashes,
-                      scheduled)();
+                      scheduled);
   ASSERT_EQ(scheduled.size(), 1UL);
   EXPECT_EQ(scheduled.front(), b);
   ASSERT_EQ(scheduled_signed_hashes.size(), 1UL);
@@ -676,7 +676,7 @@ TEST(Scheduler, VariantReplacedDuringNominationIsReenqueuedAfterAbandon)
   EXPECT_TRUE(cache_matches_runqueue(*scheduler, /*nominated=*/1));
   scheduler->remove_from_scheduler(
       x23::span<const TransactionHash>(scheduled_hashes))();
-  scheduler->commit_pending_nomination(/*block_id=*/3)();
+  scheduler->commit_pending_nomination(/*block_id=*/3);
   EXPECT_EQ(scheduler->tx_cache_size(), 0UL);
   EXPECT_FALSE(scheduler->find_signed_tx(sha256(b)));
   EXPECT_TRUE(cache_matches_runqueue(*scheduler, /*nominated=*/0));
@@ -699,20 +699,20 @@ TEST(Scheduler, LatestFailedTransactionOutcomeWins)
       static_cast<int32_t>(
           SchedulerErrorCode::SchedulerErrorNativeTokenAgeUnavailable));
 
-  EXPECT_EQ(scheduler->lookup_transaction_outcome(tx_hash)().height, 0);
+  EXPECT_EQ(scheduler->lookup_transaction_outcome(tx_hash).height, 0);
 
   const SchedGatewaySubmitOutcomeBatch outcomes =
       scheduler->add_txs({tx}, {tx_hash})();
   ASSERT_EQ(outcomes.size(), 1UL);
   EXPECT_EQ(outcomes[0], SchedGatewaySubmitOutcome::SchedGatewaySubmitAdmitted);
-  EXPECT_EQ(scheduler->lookup_transaction_outcome(tx_hash)().status,
+  EXPECT_EQ(scheduler->lookup_transaction_outcome(tx_hash).status,
             SchedulerTransactionStatus::SchedulerTransactionPending);
 
-  EXPECT_EQ(scheduler->lookup_transaction_outcome(tx_hash)().height, 0);
+  EXPECT_EQ(scheduler->lookup_transaction_outcome(tx_hash).height, 0);
 
   scheduler->set_current_block(43);
   const SchedulerTransactionOutcome pending =
-      scheduler->lookup_transaction_outcome(tx_hash)();
+      scheduler->lookup_transaction_outcome(tx_hash);
   EXPECT_EQ(pending.status,
             SchedulerTransactionStatus::SchedulerTransactionPending);
   EXPECT_EQ(pending.height, 43);
@@ -726,7 +726,7 @@ TEST(Scheduler, LatestFailedTransactionOutcomeWins)
       static_cast<int32_t>(SchedulerErrorCode::SchedulerErrorExpired));
 
   const SchedulerTransactionOutcome outcome =
-      scheduler->lookup_transaction_outcome(tx_hash)();
+      scheduler->lookup_transaction_outcome(tx_hash);
   EXPECT_EQ(outcome.status,
             SchedulerTransactionStatus::SchedulerTransactionDropped);
   EXPECT_EQ(
@@ -761,7 +761,7 @@ TEST(Scheduler, CommittedTransactionOutcomeIsNeverOverwritten)
       static_cast<int32_t>(SchedulerErrorCode::SchedulerErrorExpired));
 
   const SchedulerTransactionOutcome outcome =
-      scheduler->lookup_transaction_outcome(tx_hash)();
+      scheduler->lookup_transaction_outcome(tx_hash);
   EXPECT_EQ(outcome.status,
             SchedulerTransactionStatus::SchedulerTransactionSucceeded);
   EXPECT_EQ(outcome.error_source,
@@ -788,7 +788,7 @@ TEST(Scheduler, BatchCommittedOutcomesPreserveSuccessAndReplaceFailure)
   scheduler.record_committed_transaction_outcomes(
       x23::span<const TransactionHash>(hashes), /*height=*/10)();
   const SchedulerTransactionOutcome first_outcome =
-      scheduler.lookup_transaction_outcome(first)();
+      scheduler.lookup_transaction_outcome(first);
   EXPECT_EQ(first_outcome.status,
             SchedulerTransactionStatus::SchedulerTransactionSucceeded);
   EXPECT_EQ(first_outcome.height, 7);
@@ -796,7 +796,7 @@ TEST(Scheduler, BatchCommittedOutcomesPreserveSuccessAndReplaceFailure)
             SchedulerTransactionErrorSource::SchedulerTransactionErrorNone);
   EXPECT_EQ(first_outcome.error_code, 0);
   const SchedulerTransactionOutcome second_outcome =
-      scheduler.lookup_transaction_outcome(second)();
+      scheduler.lookup_transaction_outcome(second);
   EXPECT_EQ(second_outcome.status,
             SchedulerTransactionStatus::SchedulerTransactionSucceeded);
   EXPECT_EQ(second_outcome.height, 10);
@@ -813,16 +813,16 @@ TEST(Scheduler, BatchCommittedOutcomesExpireFromProcessingHeight)
       x23::span<const TransactionHash>(hashes), /*height=*/7)();
   scheduler.set_current_block(10 + Scheduler::kTransactionOutcomeBlockLifetime -
                               1);
-  EXPECT_EQ(scheduler.lookup_transaction_outcome(hashes[0])().height, 7);
+  EXPECT_EQ(scheduler.lookup_transaction_outcome(hashes[0]).height, 7);
   scheduler.increment_current_block()();
-  EXPECT_EQ(scheduler.lookup_transaction_outcome(hashes[0])().status,
+  EXPECT_EQ(scheduler.lookup_transaction_outcome(hashes[0]).status,
             SchedulerTransactionStatus::SchedulerTransactionNotFound);
   scheduler.record_committed_transaction_outcomes(
       x23::span<const TransactionHash>(hashes), /*height=*/60)();
-  EXPECT_EQ(scheduler.lookup_transaction_outcome(hashes[0])().height, 60);
+  EXPECT_EQ(scheduler.lookup_transaction_outcome(hashes[0]).height, 60);
   scheduler.record_committed_transaction_outcomes(
       x23::span<const TransactionHash>{}, /*height=*/61)();
-  EXPECT_EQ(scheduler.lookup_transaction_outcome(hashes[0])().height, 60);
+  EXPECT_EQ(scheduler.lookup_transaction_outcome(hashes[0]).height, 60);
 }
 
 TEST(Scheduler, BatchCommittedOutcomesRecordEveryTransaction)
@@ -839,7 +839,7 @@ TEST(Scheduler, BatchCommittedOutcomesRecordEveryTransaction)
       x23::span<const TransactionHash>(hashes), /*height=*/10)();
   for (const TransactionHash &hash : hashes) {
     const SchedulerTransactionOutcome outcome =
-        scheduler.lookup_transaction_outcome(hash)();
+        scheduler.lookup_transaction_outcome(hash);
     EXPECT_EQ(outcome.status,
               SchedulerTransactionStatus::SchedulerTransactionSucceeded);
     EXPECT_EQ(outcome.height, 10);
@@ -869,7 +869,7 @@ TEST(Scheduler, BatchCommitWinsOverConcurrentRetryOutcomes)
       x23::span<const TransactionHash>(hashes), /*height=*/10)();
   retries.join();
   for (const auto &hash : hashes) {
-    const auto outcome = scheduler.lookup_transaction_outcome(hash)();
+    const auto outcome = scheduler.lookup_transaction_outcome(hash);
     EXPECT_EQ(outcome.status,
               SchedulerTransactionStatus::SchedulerTransactionSucceeded);
     EXPECT_EQ(outcome.height, 10);
@@ -911,7 +911,7 @@ TEST(Scheduler, BatchCommittedOutcomesCrossChunks)
     const auto check_outcomes = [&] {
       for (size_t i = 0; i < probes.size(); ++i) {
         const auto outcome =
-            scheduler.lookup_transaction_outcome(hashes[probes[i]])();
+            scheduler.lookup_transaction_outcome(hashes[probes[i]]);
         if (outcome.status ==
             SchedulerTransactionStatus::SchedulerTransactionSucceeded) {
           committed[i] = true;
@@ -950,7 +950,7 @@ TEST(Scheduler, BatchCommittedOutcomesCrossChunks)
   reader.join();
 
   for (const auto &hash : hashes) {
-    const auto outcome = scheduler.lookup_transaction_outcome(hash)();
+    const auto outcome = scheduler.lookup_transaction_outcome(hash);
     EXPECT_EQ(outcome.status,
               SchedulerTransactionStatus::SchedulerTransactionSucceeded);
     EXPECT_EQ(outcome.height, 10);
@@ -972,8 +972,8 @@ TEST(Scheduler, ClearFailureAfterOutcomeReplacementAndExpiry)
         /*error_code=*/123);
   };
   const auto clear_failure = [&] {
-    scheduler.clear_transaction_outcome_if_not_already_committed(hash)();
-    EXPECT_EQ(scheduler.lookup_transaction_outcome(hash)().status,
+    scheduler.clear_transaction_outcome_if_not_already_committed(hash);
+    EXPECT_EQ(scheduler.lookup_transaction_outcome(hash).status,
               SchedulerTransactionStatus::SchedulerTransactionNotFound);
   };
   for (size_t i = 0; i < 2; ++i) {
@@ -984,8 +984,8 @@ TEST(Scheduler, ClearFailureAfterOutcomeReplacementAndExpiry)
   scheduler.record_transaction_outcome(
       hash, SchedulerTransactionStatus::SchedulerTransactionSucceeded,
       /*height=*/0);
-  scheduler.clear_transaction_outcome_if_not_already_committed(hash)();
-  EXPECT_EQ(scheduler.lookup_transaction_outcome(hash)().status,
+  scheduler.clear_transaction_outcome_if_not_already_committed(hash);
+  EXPECT_EQ(scheduler.lookup_transaction_outcome(hash).status,
             SchedulerTransactionStatus::SchedulerTransactionSucceeded);
 
   scheduler.set_current_block(Scheduler::kTransactionOutcomeBlockLifetime);
@@ -1053,7 +1053,7 @@ TEST(Scheduler, Single)
   SignedTransactionHashBatch scheduled_signed_hashes;
   x23::XdrVec<SignedTransaction> scheduled;
   scheduler->schedule(kBlockSize, scheduled_hashes, scheduled_signed_hashes,
-                      scheduled)();
+                      scheduled);
   ASSERT_EQ(scheduled.size(), 1);
   EXPECT_EQ(scheduled[0].tx.invocation.invoked_address,
             MempoolTestInfra::kAccountAddresses[0]);
@@ -1101,7 +1101,7 @@ TEST(Scheduler, PendingNominationKeepsLiveNativeTokenAgesUnchangedUntilCommit)
   SignedTransactionHashBatch scheduled_signed_hashes;
   x23::XdrVec<SignedTransaction> scheduled;
   scheduler->schedule(/*num_txs=*/1, scheduled_hashes, scheduled_signed_hashes,
-                      scheduled)();
+                      scheduled);
   ASSERT_EQ(scheduled.size(), 1UL);
 
   auto [during_nomination, during_lock] =
@@ -1115,7 +1115,7 @@ TEST(Scheduler, PendingNominationKeepsLiveNativeTokenAgesUnchangedUntilCommit)
             0UL);
   during_lock.unlock();
 
-  scheduler->commit_pending_nomination(/*block_id=*/1)();
+  scheduler->commit_pending_nomination(/*block_id=*/1);
 
   auto [after_commit, after_lock] =
       scheduler->get_cached_native_token_age(account);
@@ -1163,7 +1163,7 @@ TEST(Scheduler, PendingNominationExcludesUnschedulableAccountAcrossSchedules)
   SignedTransactionHashBatch scheduled_signed_hashes;
   x23::XdrVec<SignedTransaction> scheduled;
   scheduler->schedule(/*num_txs=*/2, scheduled_hashes, scheduled_signed_hashes,
-                      scheduled)();
+                      scheduled);
   ASSERT_EQ(scheduled.size(), 1UL);
   EXPECT_EQ(scheduled.front(), txs[0]);
   EXPECT_EQ(scheduler->size(), 1UL);
@@ -1175,17 +1175,17 @@ TEST(Scheduler, PendingNominationExcludesUnschedulableAccountAcrossSchedules)
   scheduled.clear();
   // Check that no tx is scheduled.
   scheduler->schedule(/*num_txs=*/1, scheduled_hashes, scheduled_signed_hashes,
-                      scheduled)();
+                      scheduled);
   EXPECT_TRUE(scheduled_hashes.empty());
   EXPECT_TRUE(scheduled.empty());
   EXPECT_EQ(scheduler->size(), 1UL);
   EXPECT_TRUE(cache_matches_runqueue(*scheduler, /*nominated=*/1));
 
-  scheduler->commit_pending_nomination(/*block_id=*/1)();
+  scheduler->commit_pending_nomination(/*block_id=*/1);
   EXPECT_TRUE(cache_matches_runqueue(*scheduler, /*nominated=*/1));
 
   scheduler->schedule(/*num_txs=*/1, scheduled_hashes, scheduled_signed_hashes,
-                      scheduled)();
+                      scheduled);
   ASSERT_EQ(scheduled.size(), 1UL);
   EXPECT_EQ(scheduled.front(), txs[2]);
   EXPECT_EQ(scheduler->size(), 0UL);
@@ -1224,7 +1224,7 @@ TEST(Scheduler, AddTxsDoesNotReenableAccountExcludedByPendingNomination)
   SignedTransactionHashBatch scheduled_signed_hashes;
   x23::XdrVec<SignedTransaction> scheduled;
   scheduler->schedule(/*num_txs=*/2, scheduled_hashes, scheduled_signed_hashes,
-                      scheduled)();
+                      scheduled);
   ASSERT_EQ(scheduled.size(), 1UL);
   EXPECT_EQ(scheduled.front(), txs[0]);
   EXPECT_EQ(scheduler->size(), 0UL);
@@ -1238,18 +1238,18 @@ TEST(Scheduler, AddTxsDoesNotReenableAccountExcludedByPendingNomination)
   scheduled.clear();
   // Check that no tx is scheduled.
   scheduler->schedule(/*num_txs=*/1, scheduled_hashes, scheduled_signed_hashes,
-                      scheduled)();
+                      scheduled);
   EXPECT_TRUE(scheduled_hashes.empty());
   EXPECT_TRUE(scheduled.empty());
   EXPECT_EQ(scheduler->size(), 1UL);
   EXPECT_TRUE(cache_matches_runqueue(*scheduler, /*nominated=*/1));
 
   // This test does not reenqueue txs[0], so it stays cached off the runqueue.
-  scheduler->abandon_pending_nomination(/*block_id=*/1)();
+  scheduler->abandon_pending_nomination(/*block_id=*/1);
   EXPECT_TRUE(cache_matches_runqueue(*scheduler, /*nominated=*/1));
 
   scheduler->schedule(/*num_txs=*/1, scheduled_hashes, scheduled_signed_hashes,
-                      scheduled)();
+                      scheduled);
   ASSERT_EQ(scheduled.size(), 1UL);
   EXPECT_EQ(scheduled.front(), txs[2]);
   EXPECT_EQ(scheduler->size(), 0UL);
@@ -1290,7 +1290,7 @@ TEST(Scheduler, CommitTouchingExcludedAccountRemovesFromScheduler)
   SignedTransactionHashBatch scheduled_signed_hashes;
   x23::XdrVec<SignedTransaction> scheduled;
   scheduler->schedule(/*num_txs=*/2, scheduled_hashes, scheduled_signed_hashes,
-                      scheduled)();
+                      scheduled);
   // txs[0] is nominated; txs[1] is over budget, so [account] is excluded from
   // the block and dropped from [ready_accounts_] for the rest of the block.
   ASSERT_EQ(scheduled.size(), 1UL);
@@ -1309,7 +1309,7 @@ TEST(Scheduler, CommitTouchingExcludedAccountRemovesFromScheduler)
   scheduled_signed_hashes.clear();
   scheduled.clear();
   scheduler->schedule(/*num_txs=*/1, scheduled_hashes, scheduled_signed_hashes,
-                      scheduled)();
+                      scheduled);
   EXPECT_TRUE(scheduled.empty()); // still excluded
 
   // Commit a block that touches the excluded account's runqueue tx.
@@ -1362,7 +1362,7 @@ TEST(Scheduler, ValidatedCommitForPendingExcludedAccountLeavesAccountReady)
   SignedTransactionHashBatch scheduled_signed_hashes;
   x23::XdrVec<SignedTransaction> scheduled;
   scheduler->schedule(/*num_txs=*/2, scheduled_hashes, scheduled_signed_hashes,
-                      scheduled)();
+                      scheduled);
   ASSERT_EQ(scheduled.size(), 1UL);
   EXPECT_EQ(scheduled.front(), txs[0]);
   EXPECT_EQ(scheduler->size(), 1UL);
@@ -1374,7 +1374,7 @@ TEST(Scheduler, ValidatedCommitForPendingExcludedAccountLeavesAccountReady)
   committed.push_back(sha256(txs[2].tx));
   scheduler->remove_from_scheduler(
       x23::span<const TransactionHash>(committed))();
-  scheduler->abandon_pending_nomination(/*block_id=*/1)();
+  scheduler->abandon_pending_nomination(/*block_id=*/1);
 
   EXPECT_EQ(scheduler->size(), 0UL);
   EXPECT_EQ(scheduler->find_tx(sha256(txs[0].tx)), nullptr);
@@ -1386,7 +1386,7 @@ TEST(Scheduler, ValidatedCommitForPendingExcludedAccountLeavesAccountReady)
   scheduled_signed_hashes.clear();
   scheduled.clear();
   scheduler->schedule(/*num_txs=*/1, scheduled_hashes, scheduled_signed_hashes,
-                      scheduled)();
+                      scheduled);
   ASSERT_EQ(scheduled.size(), 1UL);
   EXPECT_EQ(scheduled.front(), txs[3]);
   EXPECT_EQ(scheduler->size(), 0UL);
@@ -1428,7 +1428,7 @@ TEST(Scheduler, ValidatedCommitAfterUnaffordableHeadTxLeavesAccountReady)
   SignedTransactionHashBatch scheduled_signed_hashes;
   x23::XdrVec<SignedTransaction> scheduled;
   scheduler->schedule(/*num_txs=*/1, scheduled_hashes, scheduled_signed_hashes,
-                      scheduled)();
+                      scheduled);
   EXPECT_TRUE(scheduled.empty());
   EXPECT_EQ(scheduler->size(), 1UL);
   ASSERT_NE(scheduler->find_tx(sha256(txs[1].tx)), nullptr);
@@ -1440,7 +1440,7 @@ TEST(Scheduler, ValidatedCommitAfterUnaffordableHeadTxLeavesAccountReady)
   committed.push_back(sha256(txs[1].tx));
   scheduler->remove_from_scheduler(
       x23::span<const TransactionHash>(committed))();
-  scheduler->abandon_pending_nomination(/*block_id=*/1)();
+  scheduler->abandon_pending_nomination(/*block_id=*/1);
 
   EXPECT_EQ(scheduler->size(), 0UL);
   EXPECT_EQ(scheduler->find_tx(sha256(txs[1].tx)), nullptr);
@@ -1451,7 +1451,7 @@ TEST(Scheduler, ValidatedCommitAfterUnaffordableHeadTxLeavesAccountReady)
   scheduled_signed_hashes.clear();
   scheduled.clear();
   scheduler->schedule(/*num_txs=*/1, scheduled_hashes, scheduled_signed_hashes,
-                      scheduled)();
+                      scheduled);
   ASSERT_EQ(scheduled.size(), 1UL);
   EXPECT_EQ(scheduled.front(), txs[2]);
   EXPECT_EQ(scheduler->size(), 0UL);
@@ -1900,7 +1900,7 @@ TEST(Scheduler, CycleAccountWhenGasInsufficient)
   SignedTransactionHashBatch scheduled_signed_hashes;
   x23::XdrVec<SignedTransaction> scheduled;
   scheduler->schedule(/*num_txs=*/1, scheduled_hashes, scheduled_signed_hashes,
-                      scheduled)();
+                      scheduled);
 
   ASSERT_EQ(scheduled.size(), 1UL);
   EXPECT_EQ(scheduled.front().tx.invocation.invoked_address, account);
@@ -1961,7 +1961,7 @@ TEST(Scheduler, RemoveFromRunqueueSingleTx)
   SignedTransactionHashBatch scheduled_signed_hashes;
   x23::XdrVec<SignedTransaction> scheduled;
   scheduler->schedule(/*num_txs=*/1, scheduled_hashes, scheduled_signed_hashes,
-                      scheduled)();
+                      scheduled);
   ASSERT_EQ(scheduled.size(), 1UL);
   EXPECT_EQ(sha256(scheduled.front().tx), sha256(txs[1].tx));
   EXPECT_EQ(scheduler->size(), 0UL);
@@ -2000,7 +2000,7 @@ TEST(Scheduler, RemoveFromRunqueueMultipleTxs)
   SignedTransactionHashBatch scheduled_signed_hashes;
   x23::XdrVec<SignedTransaction> scheduled;
   scheduler->schedule(/*num_txs=*/2, scheduled_hashes, scheduled_signed_hashes,
-                      scheduled)();
+                      scheduled);
   EXPECT_TRUE(scheduled.empty());
   EXPECT_EQ(scheduler->size(), 0UL);
   EXPECT_EQ(scheduler->tx_cache_size(), 0UL);
@@ -2025,7 +2025,7 @@ TEST(Scheduler, RemoveFromRunqueueMultipleTxsNomination)
   SignedTransactionHashBatch scheduled_signed_hashes;
   x23::XdrVec<SignedTransaction> scheduled;
   scheduler->schedule(/*num_txs=*/2, scheduled_hashes, scheduled_signed_hashes,
-                      scheduled)();
+                      scheduled);
   EXPECT_EQ(scheduled_hashes.size(), 2UL);
   EXPECT_EQ(scheduler->size(), 0UL);
   EXPECT_EQ(scheduler->tx_cache_size(), 2UL);
@@ -2041,7 +2041,7 @@ TEST(Scheduler, RemoveFromRunqueueMultipleTxsNomination)
   scheduled_signed_hashes.clear();
   scheduled.clear();
   scheduler->schedule(/*num_txs=*/2, scheduled_hashes, scheduled_signed_hashes,
-                      scheduled)();
+                      scheduled);
   EXPECT_TRUE(scheduled.empty());
   EXPECT_EQ(scheduler->size(), 0UL);
   EXPECT_EQ(scheduler->tx_cache_size(), 0UL);
@@ -2062,7 +2062,7 @@ TEST(Scheduler, ReenqueueTxs)
   SignedTransactionHashBatch scheduled_signed_hashes;
   x23::XdrVec<SignedTransaction> scheduled;
   scheduler->schedule(/*num_txs=*/2, scheduled_hashes, scheduled_signed_hashes,
-                      scheduled)();
+                      scheduled);
   ASSERT_EQ(scheduled.size(), 2UL);
   EXPECT_EQ(scheduler->size(), 0UL);
 
@@ -2122,7 +2122,7 @@ TEST(Scheduler, Fairness)
     SignedTransactionHashBatch scheduled_signed_hashes;
     x23::XdrVec<SignedTransaction> scheduled;
     scheduler->schedule(kBlockSize, scheduled_hashes, scheduled_signed_hashes,
-                        scheduled)();
+                        scheduled);
     for (const SignedTransaction &tx : scheduled) {
       tx_counts[tx.tx.invocation.invoked_address]++;
     }
@@ -2200,7 +2200,7 @@ TEST(Scheduler, FairnessAcrossBlocks)
     SignedTransactionHashBatch scheduled_signed_hashes;
     x23::XdrVec<SignedTransaction> scheduled;
     scheduler->schedule(/*num_txs=*/1, scheduled_hashes,
-                        scheduled_signed_hashes, scheduled)();
+                        scheduled_signed_hashes, scheduled);
     EXPECT_EQ(scheduled.size(), 1UL);
     tx_counts[scheduled.front().tx.invocation.invoked_address]++;
 
@@ -2278,7 +2278,7 @@ TEST(Scheduler, UnschedulableHeadTxCrashesScheduler)
     // Ensure that this does not trigger a CHECK in the scheduler (see issue
     // #1474).
     scheduler->schedule(/*num_txs=*/1, scheduled_hashes,
-                        scheduled_signed_hashes, scheduled)();
+                        scheduled_signed_hashes, scheduled);
   }
 }
 

@@ -1361,7 +1361,7 @@ TEST(TestBindingsTest, ManualOpenCloseFrameTest)
 
 namespace {
 
-// std::pair<HostFnStatus<SyscallErrorCode>, WrappedGasAmount>
+// SyscallInnerResult
 // syscall_Invoke_inner(SystemCallHandler &syscall_handler,
 //   WrappedGasAmount remaining_gas,
 //   const ContractAddress &input_address,
@@ -1403,7 +1403,7 @@ test_ffi_invoke(const ContractAddress &input_address,
   return static_cast<SyscallErrorCode>(result.result_code);
 }
 
-// std::pair<HostFnStatus<SyscallErrorCode>, WrappedGasAmount>
+// SyscallInnerResult
 // syscall_MintAuthToken_inner(SystemCallHandler &syscall_handler,
 //   const BlockHeight &input_expiry_height,
 //   std::span<const std::byte> input_serialized_auth_token,
@@ -1429,7 +1429,7 @@ test_ffi_mint_auth_token(BlockHeight input_expiry_height,
   return static_cast<SyscallErrorCode>(result.result_code);
 }
 
-// std::pair<HostFnStatus<SyscallErrorCode>, WrappedGasAmount>
+// SyscallInnerResult
 // syscall_ConsumeAuthToken_inner(SystemCallHandler &syscall_handler,
 //   uint32_t input_token_id, std::span<std::byte> output_auth_payload,
 //   ContractAddress &output_token_minter,

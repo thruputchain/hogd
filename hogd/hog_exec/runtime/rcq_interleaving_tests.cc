@@ -39,12 +39,6 @@ namespace hogd {
 
 class RCQInterleavingTest : public ::testing::Test,
                             public NativeContractTestFramework {
-public:
-  RCQInterleavingTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
 protected:
   static constexpr ContractAddress kAddr = make_contract_address(0);
 

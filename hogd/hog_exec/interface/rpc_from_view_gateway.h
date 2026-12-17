@@ -64,8 +64,6 @@ public:
     refresh_flag_.store(true, std::memory_order_release);
   }
 
-  void await_shutdown_request() { shutdown_flag_.wait(false); }
-
 private:
   friend class ViewGatewayBatchTest;
   using ViewDeadline = std::chrono::steady_clock::time_point;

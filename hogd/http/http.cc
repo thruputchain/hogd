@@ -46,6 +46,8 @@ reason_phrase(int status)
     return "I'm a groundhog";
   case 500:
     return "Internal Server Error";
+  case 503:
+    return "Service Unavailable";
   default:
     return "Unknown";
   }

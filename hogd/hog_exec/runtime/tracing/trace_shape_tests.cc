@@ -26,7 +26,6 @@
 #include "hogd/hog_exec/runtime/native_contract_test_framework.h"
 #include "hogd/hog_exec/runtime/rv32/rv32_contract.h"
 #include "invoke_flag.hh"
-#include "rpc_types.hh"
 #include "storage_item.hh"
 #include "syscall.hh"
 #include "syscall_error.hh"
@@ -251,12 +250,6 @@ from_hex(std::string_view hex)
 // NOLINTNEXTLINE(misc-use-internal-linkage)
 class TraceShapeTest : public ::testing::Test,
                        public NativeContractTestFramework {
-public:
-  TraceShapeTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
 protected:
   Rv32Context runtime_context_;
 

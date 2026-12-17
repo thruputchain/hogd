@@ -174,7 +174,7 @@ MempoolTestInfra::prepare_for_failed_construction() noexcept
         mempool_coord_server_.impl()->scheduler();
     if (scheduler != nullptr) {
       sched_db_server_.impl()->reset_scheduler()();
-      scheduler->shut_down()();
+      scheduler->shut_down();
     }
     executor_.shut_down();
   } catch (const std::exception &e) {

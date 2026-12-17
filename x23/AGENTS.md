@@ -15,15 +15,15 @@ Requires CMake 3.28+, Flex, Bison, and either GCC 14.2+ or Clang with libc++ 21.
 
 ### macOS development
 
-AppleClang lacks the C++23 support this project needs. Use Homebrew LLVM (`brew install llvm lld bison`). Before building, set up the toolchain — the hogd repo has a convenience script, but the essential env vars are:
+AppleClang lacks the C++23 support this project needs. Use Homebrew LLVM (`brew install llvm@21 lld@21 bison`). Before building, set up the toolchain — the hogd repo has a convenience script, but the essential env vars are:
 
 ```bash
-export PATH="/opt/homebrew/opt/llvm/bin:/opt/homebrew/opt/lld/bin:/opt/homebrew/opt/bison/bin:$PATH"
-export CC="/opt/homebrew/opt/llvm/bin/clang"
-export CXX="/opt/homebrew/opt/llvm/bin/clang++"
-export LDFLAGS="-L/opt/homebrew/opt/llvm/lib/c++ -L/opt/homebrew/opt/llvm/lib"
-export CPPFLAGS="-I/opt/homebrew/opt/llvm/include"
-export CMAKE_PREFIX_PATH="/opt/homebrew/opt/llvm"
+export PATH="/opt/homebrew/opt/llvm@21/bin:/opt/homebrew/opt/lld@21/bin:/opt/homebrew/opt/bison/bin:$PATH"
+export CC="/opt/homebrew/opt/llvm@21/bin/clang"
+export CXX="/opt/homebrew/opt/llvm@21/bin/clang++"
+export LDFLAGS="-L/opt/homebrew/opt/llvm@21/lib/c++ -L/opt/homebrew/opt/llvm@21/lib"
+export CPPFLAGS="-I/opt/homebrew/opt/llvm@21/include"
+export CMAKE_PREFIX_PATH="/opt/homebrew/opt/llvm@21"
 ```
 
 Verify with `clang --version` — you need Homebrew clang (not Apple clang) before running cmake.

@@ -78,8 +78,8 @@ public:
   x23::Async<ExpectedStorageItem> get_snapshot_item(BlockID block,
                                                     AddressAndKey addrkey);
   ExpectedContract get_contract(BlockID block, SHA256Hash const &contract_hash);
-  ExpectedDeployment get_deployment(BlockID block,
-                                    ContractAddress const &contract_address);
+  x23::Async<ExpectedDeployment>
+  get_deployment(BlockID block, ContractAddress contract_address);
 
   ExpectedRetrocausalQueueBlock
   get_next_retrocausal_queue_block(BlockID block, AddressAndKey const &addrkey,
@@ -146,6 +146,11 @@ public:
   void setup_stall_item(AddressAndKey const &addrkey);
   void wait_for_stalled_item(AddressAndKey const &addrkey);
   void release_stalled_item(AddressAndKey const &addrkey);
+  // Only the next read of [addr]'s deployment stalls: later ones are served
+  // while it waits, so a test can fill a cache behind a read in flight.
+  void setup_stall_deployment(ContractAddress const &addr);
+  void wait_for_stalled_deployment(ContractAddress const &addr);
+  void release_stalled_deployment(ContractAddress const &addr);
 
   void shut_down()
   {
@@ -188,6 +193,8 @@ private:
   std::condition_variable stalled_items_cv_;
   std::set<AddressAndKey> items_to_stall_;
   std::set<AddressAndKey> currently_stalled_items_;
+  std::set<ContractAddress> deployments_to_stall_;
+  std::set<ContractAddress> currently_stalled_deployments_;
   x23::CoroFutex<uint64_t> stall_release_futex_{0};
 };
 static_assert(

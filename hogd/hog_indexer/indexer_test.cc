@@ -168,7 +168,7 @@ TEST_F(IndexerTest, FindTx)
 
   // Look up the first tx.
   TxInfoResult result0 =
-      block_explorer_->get_transaction_info(events[0].tx_hash)();
+      block_explorer_->get_transaction_info(events[0].tx_hash);
   EXPECT_EQ(result0.outcome(), TxInfoOutcome::TxInfoFound);
   EXPECT_EQ(result0.info().height, block_height);
   EXPECT_EQ(result0.info().tx, bodies[0]);
@@ -179,7 +179,7 @@ TEST_F(IndexerTest, FindTx)
 
   // Look up the second tx.
   TxInfoResult result1 =
-      block_explorer_->get_transaction_info(events[1].tx_hash)();
+      block_explorer_->get_transaction_info(events[1].tx_hash);
   EXPECT_EQ(result1.outcome(), TxInfoOutcome::TxInfoFound);
   EXPECT_EQ(result1.info().height, block_height);
   EXPECT_EQ(result1.info().events.tx_hash, events[1].tx_hash);
@@ -200,7 +200,7 @@ TEST_F(IndexerTest, FindNonExistentTx)
   // Look up a non-existent tx.
   SHA256Hash tx_hash;
   std::ranges::fill(tx_hash, 0x03);
-  TxInfoResult result = block_explorer_->get_transaction_info(tx_hash)();
+  TxInfoResult result = block_explorer_->get_transaction_info(tx_hash);
   EXPECT_EQ(result.outcome(), TxInfoOutcome::TxInfoNotFound);
 }
 
@@ -221,8 +221,7 @@ TEST_F(IndexerTest, GetTransactionsReturnsBodiesAndEvents)
   query.anchor.kind(BlockAnchorKind::AnchorAtBeginning);
   query.limit = 0; // server default
 
-  TransactionPage page =
-      unwrap_page(block_explorer_->get_transactions(query)());
+  TransactionPage page = unwrap_page(block_explorer_->get_transactions(query));
 
   // Both txs are at block 100; ascending order is by transaction hash.
   const std::array<size_t, 2> indices = events[0].tx_hash < events[1].tx_hash
@@ -252,8 +251,7 @@ TEST_F(IndexerTest, GetTransactionsReturnsAllRegardlessOfAddress)
   query.anchor.kind(BlockAnchorKind::AnchorAtBeginning);
   query.limit = 0;
 
-  TransactionPage page =
-      unwrap_page(block_explorer_->get_transactions(query)());
+  TransactionPage page = unwrap_page(block_explorer_->get_transactions(query));
   EXPECT_EQ(page.transactions.size(), 2);
 }
 
@@ -284,14 +282,14 @@ TEST_F(IndexerTest, AddressQueryFindsEventlessRootInvocation)
   query.limit = 0;
 
   TransactionRefPage page =
-      unwrap_page(block_explorer_->get_transactions_by_address(query)());
+      unwrap_page(block_explorer_->get_transactions_by_address(query));
   ASSERT_EQ(page.refs.size(), 1);
   EXPECT_EQ(page.refs[0].tx_hash, tx_hash);
   EXPECT_EQ(page.refs[0].height, block_height);
 
   // The ref hydrates to the full body via the existing by-hash API.
   TxInfoResult info =
-      block_explorer_->get_transaction_info(page.refs[0].tx_hash)();
+      block_explorer_->get_transaction_info(page.refs[0].tx_hash);
   ASSERT_EQ(info.outcome(), TxInfoOutcome::TxInfoFound);
   EXPECT_EQ(info.info().tx.signed_tx.tx.invocation.invoked_address, root_addr);
 }
@@ -325,7 +323,7 @@ TEST_F(IndexerTest, AddressQuerySeparatesRootFromEmitter)
     q.order = IterationOrder::IterationOrderAscending;
     q.anchor.kind(BlockAnchorKind::AnchorAtBeginning);
     q.limit = 0;
-    return unwrap_page(block_explorer_->get_transactions_by_address(q)());
+    return unwrap_page(block_explorer_->get_transactions_by_address(q));
   };
 
   // Rooted at A → in A's history.
@@ -345,7 +343,7 @@ TEST_F(IndexerTest, AddressQuerySeparatesRootFromEmitter)
   eq.order = IterationOrder::IterationOrderAscending;
   eq.anchor.kind(BlockAnchorKind::AnchorAtBeginning);
   eq.limit = 0;
-  EventPage ep = unwrap_page(block_explorer_->get_events(eq)());
+  EventPage ep = unwrap_page(block_explorer_->get_events(eq));
   EXPECT_EQ(ep.events.size(), 1);
 }
 
@@ -377,7 +375,7 @@ TEST_F(IndexerTest, AddressQueryPaginatesInBlockOrder)
   std::vector<SHA256Hash> seen;
   for (int guard = 0; guard < 10; guard++) {
     TransactionRefPage page =
-        unwrap_page(block_explorer_->get_transactions_by_address(q)());
+        unwrap_page(block_explorer_->get_transactions_by_address(q));
     for (auto const &r : page.refs) {
       seen.push_back(r.tx_hash);
     }
@@ -420,8 +418,7 @@ TEST_F(IndexerTest, PaginationFreezesRowsButReportsCurrentWatermark)
   event_query.order = IterationOrder::IterationOrderAscending;
   event_query.anchor.kind(BlockAnchorKind::AnchorAtBeginning);
   event_query.limit = 1;
-  EventPage event_page =
-      unwrap_page(block_explorer_->get_events(event_query)());
+  EventPage event_page = unwrap_page(block_explorer_->get_events(event_query));
   ASSERT_EQ(event_page.events.size(), 1UL);
   ASSERT_FALSE(event_page.cursor.empty());
 
@@ -430,7 +427,7 @@ TEST_F(IndexerTest, PaginationFreezesRowsButReportsCurrentWatermark)
   transaction_query.anchor.kind(BlockAnchorKind::AnchorAtBeginning);
   transaction_query.limit = 1;
   TransactionPage transaction_page =
-      unwrap_page(block_explorer_->get_transactions(transaction_query)());
+      unwrap_page(block_explorer_->get_transactions(transaction_query));
   ASSERT_EQ(transaction_page.transactions.size(), 1UL);
   ASSERT_FALSE(transaction_page.cursor.empty());
 
@@ -439,15 +436,15 @@ TEST_F(IndexerTest, PaginationFreezesRowsButReportsCurrentWatermark)
   address_query.order = IterationOrder::IterationOrderAscending;
   address_query.anchor.kind(BlockAnchorKind::AnchorAtBeginning);
   address_query.limit = 1;
-  TransactionRefPage address_page = unwrap_page(
-      block_explorer_->get_transactions_by_address(address_query)());
+  TransactionRefPage address_page =
+      unwrap_page(block_explorer_->get_transactions_by_address(address_query));
   ASSERT_EQ(address_page.refs.size(), 1UL);
   ASSERT_FALSE(address_page.cursor.empty());
 
   ingest(302, 0x62);
 
   event_query.cursor = event_page.cursor;
-  event_page = unwrap_page(block_explorer_->get_events(event_query)());
+  event_page = unwrap_page(block_explorer_->get_events(event_query));
   ASSERT_EQ(event_page.events.size(), 1UL);
   EXPECT_EQ(event_page.events[0].block_height, 301);
   EXPECT_EQ(event_page.latest_block, 302);
@@ -455,15 +452,15 @@ TEST_F(IndexerTest, PaginationFreezesRowsButReportsCurrentWatermark)
 
   transaction_query.cursor = transaction_page.cursor;
   transaction_page =
-      unwrap_page(block_explorer_->get_transactions(transaction_query)());
+      unwrap_page(block_explorer_->get_transactions(transaction_query));
   ASSERT_EQ(transaction_page.transactions.size(), 1UL);
   EXPECT_EQ(transaction_page.transactions[0].height, 301);
   EXPECT_EQ(transaction_page.latest_block, 302);
   EXPECT_TRUE(transaction_page.cursor.empty());
 
   address_query.cursor = address_page.cursor;
-  address_page = unwrap_page(
-      block_explorer_->get_transactions_by_address(address_query)());
+  address_page =
+      unwrap_page(block_explorer_->get_transactions_by_address(address_query));
   ASSERT_EQ(address_page.refs.size(), 1UL);
   EXPECT_EQ(address_page.refs[0].height, 301);
   EXPECT_EQ(address_page.latest_block, 302);
@@ -506,11 +503,10 @@ TEST_F(IndexerTest, HistoryCursorsBindMethodAndRootAddress)
     address.order = order;
     address.anchor = events.anchor;
     address.limit = 1;
-    auto event_page = unwrap_page(block_explorer_->get_events(events)());
-    auto tx_page =
-        unwrap_page(block_explorer_->get_transactions(transactions)());
+    auto event_page = unwrap_page(block_explorer_->get_events(events));
+    auto tx_page = unwrap_page(block_explorer_->get_transactions(transactions));
     auto address_page =
-        unwrap_page(block_explorer_->get_transactions_by_address(address)());
+        unwrap_page(block_explorer_->get_transactions_by_address(address));
     ASSERT_FALSE(event_page.cursor.empty());
     ASSERT_FALSE(tx_page.cursor.empty());
     ASSERT_FALSE(address_page.cursor.empty());
@@ -522,20 +518,19 @@ TEST_F(IndexerTest, HistoryCursorsBindMethodAndRootAddress)
       events.cursor = cursors[i];
       transactions.cursor = cursors[i];
       address.cursor = cursors[i];
-      EXPECT_EQ(block_explorer_->get_events(events)().outcome(),
+      EXPECT_EQ(block_explorer_->get_events(events).outcome(),
                 i == 0 ? IndexerQueryOutcome::IndexerQueryOk
                        : IndexerQueryOutcome::IndexerQueryInvalidCursor);
-      EXPECT_EQ(block_explorer_->get_transactions(transactions)().outcome(),
+      EXPECT_EQ(block_explorer_->get_transactions(transactions).outcome(),
                 i == 1 ? IndexerQueryOutcome::IndexerQueryOk
                        : IndexerQueryOutcome::IndexerQueryInvalidCursor);
-      EXPECT_EQ(
-          block_explorer_->get_transactions_by_address(address)().outcome(),
-          i == 2 ? IndexerQueryOutcome::IndexerQueryOk
-                 : IndexerQueryOutcome::IndexerQueryInvalidCursor);
+      EXPECT_EQ(block_explorer_->get_transactions_by_address(address).outcome(),
+                i == 2 ? IndexerQueryOutcome::IndexerQueryOk
+                       : IndexerQueryOutcome::IndexerQueryInvalidCursor);
     }
     address.cursor = address_page.cursor;
     address.address[0] ^= 0xFF;
-    EXPECT_EQ(block_explorer_->get_transactions_by_address(address)().outcome(),
+    EXPECT_EQ(block_explorer_->get_transactions_by_address(address).outcome(),
               IndexerQueryOutcome::IndexerQueryInvalidCursor);
     address.address = root;
 
@@ -549,10 +544,10 @@ TEST_F(IndexerTest, HistoryCursorsBindMethodAndRootAddress)
                                  : BlockAnchorKind::AnchorAtBeginning);
     transactions.anchor = address.anchor = events.anchor;
     events.limit = transactions.limit = address.limit = 2;
-    event_page = unwrap_page(block_explorer_->get_events(events)());
-    tx_page = unwrap_page(block_explorer_->get_transactions(transactions)());
+    event_page = unwrap_page(block_explorer_->get_events(events));
+    tx_page = unwrap_page(block_explorer_->get_transactions(transactions));
     address_page =
-        unwrap_page(block_explorer_->get_transactions_by_address(address)());
+        unwrap_page(block_explorer_->get_transactions_by_address(address));
     ASSERT_EQ(event_page.events.size(), 2);
     ASSERT_EQ(tx_page.transactions.size(), 2);
     ASSERT_EQ(address_page.refs.size(), 2);
@@ -617,7 +612,7 @@ TEST_F(IndexerTest, MalformedHistoryCursorsHaveTypedOutcomes)
     const auto page = db_->get_events(events);
     ASSERT_FALSE(page);
     EXPECT_EQ(page.error().code(), IndexerErrorCode::kInvalidCursor);
-    EXPECT_EQ(block_explorer_->get_events(events)().outcome(),
+    EXPECT_EQ(block_explorer_->get_events(events).outcome(),
               IndexerQueryOutcome::IndexerQueryInvalidCursor);
   }
   for (auto const &bytes :
@@ -626,7 +621,7 @@ TEST_F(IndexerTest, MalformedHistoryCursorsHaveTypedOutcomes)
     const auto page = db_->get_transactions(transactions);
     ASSERT_FALSE(page);
     EXPECT_EQ(page.error().code(), IndexerErrorCode::kInvalidCursor);
-    EXPECT_EQ(block_explorer_->get_transactions(transactions)().outcome(),
+    EXPECT_EQ(block_explorer_->get_transactions(transactions).outcome(),
               IndexerQueryOutcome::IndexerQueryInvalidCursor);
   }
   for (auto const &bytes :
@@ -636,7 +631,7 @@ TEST_F(IndexerTest, MalformedHistoryCursorsHaveTypedOutcomes)
     const auto page = db_->get_transactions_by_address(address);
     ASSERT_FALSE(page);
     EXPECT_EQ(page.error().code(), IndexerErrorCode::kInvalidCursor);
-    EXPECT_EQ(block_explorer_->get_transactions_by_address(address)().outcome(),
+    EXPECT_EQ(block_explorer_->get_transactions_by_address(address).outcome(),
               IndexerQueryOutcome::IndexerQueryInvalidCursor);
   }
 }
@@ -698,15 +693,15 @@ TEST_F(IndexerTest, HistoryContinuationsWaitForTheirOriginalWatermark)
     IndexerBlockExplorerRpc rpc(*replacement, failures);
     auto wrong_events = events;
     wrong_events.filters[0].contract_addresses[0][0] ^= 0xFF;
-    EXPECT_EQ(rpc.get_events(wrong_events)().outcome(),
+    EXPECT_EQ(rpc.get_events(wrong_events).outcome(),
               IndexerQueryOutcome::IndexerQueryInvalidCursor);
     auto wrong_address = address;
     wrong_address.address[0] ^= 0xFF;
-    EXPECT_EQ(rpc.get_transactions_by_address(wrong_address)().outcome(),
+    EXPECT_EQ(rpc.get_transactions_by_address(wrong_address).outcome(),
               IndexerQueryOutcome::IndexerQueryInvalidCursor);
     auto wrong_method = transactions;
     wrong_method.cursor = events.cursor;
-    EXPECT_EQ(rpc.get_transactions(wrong_method)().outcome(),
+    EXPECT_EQ(rpc.get_transactions(wrong_method).outcome(),
               IndexerQueryOutcome::IndexerQueryInvalidCursor);
     const auto missing_events = replacement->get_events(events);
     ASSERT_FALSE(missing_events);
@@ -720,26 +715,26 @@ TEST_F(IndexerTest, HistoryContinuationsWaitForTheirOriginalWatermark)
     ASSERT_FALSE(missing_refs);
     EXPECT_EQ(missing_refs.error().code(),
               IndexerErrorCode::kHistoryUnavailable);
-    EXPECT_EQ(rpc.get_events(events)().outcome(),
+    EXPECT_EQ(rpc.get_events(events).outcome(),
               IndexerQueryOutcome::IndexerQueryHistoryUnavailable);
-    EXPECT_EQ(rpc.get_transactions(transactions)().outcome(),
+    EXPECT_EQ(rpc.get_transactions(transactions).outcome(),
               IndexerQueryOutcome::IndexerQueryHistoryUnavailable);
-    EXPECT_EQ(rpc.get_transactions_by_address(address)().outcome(),
+    EXPECT_EQ(rpc.get_transactions_by_address(address).outcome(),
               IndexerQueryOutcome::IndexerQueryHistoryUnavailable);
 
     ASSERT_TRUE(
         replacement->consume_events(11, TxEventLogBatch{logs[1]},
                                     ProposedTransactionBatch{bodies[1]}));
-    const auto resumed_events = unwrap_page(rpc.get_events(events)());
+    const auto resumed_events = unwrap_page(rpc.get_events(events));
     ASSERT_EQ(resumed_events.events.size(), 1);
     EXPECT_EQ(resumed_events.events[0].block_height, ascending ? 11 : 10);
     EXPECT_TRUE(resumed_events.cursor.empty());
-    const auto resumed_txs = unwrap_page(rpc.get_transactions(transactions)());
+    const auto resumed_txs = unwrap_page(rpc.get_transactions(transactions));
     ASSERT_EQ(resumed_txs.transactions.size(), 1);
     EXPECT_EQ(resumed_txs.transactions[0].height, ascending ? 11 : 10);
     EXPECT_TRUE(resumed_txs.cursor.empty());
     const auto resumed_refs =
-        unwrap_page(rpc.get_transactions_by_address(address)());
+        unwrap_page(rpc.get_transactions_by_address(address));
     ASSERT_EQ(resumed_refs.refs.size(), 1);
     EXPECT_EQ(resumed_refs.refs[0].height, ascending ? 11 : 10);
     EXPECT_TRUE(resumed_refs.cursor.empty());
@@ -785,7 +780,7 @@ TEST_F(IndexerTest, EventlessBatchStillGetsRootTxEntries)
 
     // Each eventless tx must still have produced its ROOT_TX row.
     TransactionRefPage page =
-        unwrap_page(block_explorer_->get_transactions_by_address(q)());
+        unwrap_page(block_explorer_->get_transactions_by_address(q));
     ASSERT_EQ(page.refs.size(), 1);
     EXPECT_EQ(page.refs[0].tx_hash, logs[i].tx_hash);
   }
@@ -800,7 +795,7 @@ TEST_F(IndexerTest, RecentFailureVisibleThenCommittedRecordWins)
   // Report a failure for a tx with no committed record.
   failure_cache_.report(tx_hash, make_failure_diag(100), *db_->latest_block());
 
-  TxInfoResult result = block_explorer_->get_transaction_info(tx_hash)();
+  TxInfoResult result = block_explorer_->get_transaction_info(tx_hash);
   ASSERT_EQ(result.outcome(), TxInfoOutcome::TxInfoRecentFailure);
   EXPECT_EQ(result.recent_failure().attempt_height, 100);
   EXPECT_EQ(result.recent_failure().cause.conflict().code,
@@ -808,7 +803,7 @@ TEST_F(IndexerTest, RecentFailureVisibleThenCommittedRecordWins)
 
   // The retried tx commits at height 101: the committed record wins.
   ingest_legacy_events(101, events, bodies)();
-  result = block_explorer_->get_transaction_info(tx_hash)();
+  result = block_explorer_->get_transaction_info(tx_hash);
   ASSERT_EQ(result.outcome(), TxInfoOutcome::TxInfoFound);
   EXPECT_EQ(result.info().height, 101);
 }
@@ -829,7 +824,7 @@ TEST_F(IndexerTest, RecentFailureExpiresAsWatermarkAdvances)
     log.tx_hash = sha256(body.signed_tx.tx);
     ingest_legacy_events(h, TxEventLogBatch{log},
                          ProposedTransactionBatch{body})();
-    TxInfoResult result = block_explorer_->get_transaction_info(failed_hash)();
+    TxInfoResult result = block_explorer_->get_transaction_info(failed_hash);
     if (h < 105) {
       // attempt 100 + delta 5 > watermark h -> still visible.
       EXPECT_EQ(result.outcome(), TxInfoOutcome::TxInfoRecentFailure)
@@ -845,7 +840,7 @@ TEST_F(IndexerTest, UnknownTxStillNotFound)
 {
   TransactionHash tx_hash;
   std::ranges::fill(tx_hash, 0x03);
-  TxInfoResult result = block_explorer_->get_transaction_info(tx_hash)();
+  TxInfoResult result = block_explorer_->get_transaction_info(tx_hash);
   EXPECT_EQ(result.outcome(), TxInfoOutcome::TxInfoNotFound);
 }
 
@@ -883,11 +878,11 @@ TEST_F(IndexerTest, PendingTxHiddenFromPointLookupAndScans)
   ASSERT_EQ(*db().latest_block(), 10);
 
   // Point lookup cannot expose a row above the durable serving boundary.
-  TxInfoResult pending = block_explorer_->get_transaction_info(tx12)();
+  TxInfoResult pending = block_explorer_->get_transaction_info(tx12);
   ASSERT_EQ(pending.outcome(), TxInfoOutcome::TxInfoNotFound);
 
   // The block-10 tx below the watermark is servable too (positive control).
-  TxInfoResult settled = block_explorer_->get_transaction_info(tx10)();
+  TxInfoResult settled = block_explorer_->get_transaction_info(tx10);
   ASSERT_EQ(settled.outcome(), TxInfoOutcome::TxInfoFound);
   EXPECT_EQ(settled.info().height, 10);
 
@@ -900,8 +895,7 @@ TEST_F(IndexerTest, PendingTxHiddenFromPointLookupAndScans)
   event_query.anchor.kind(BlockAnchorKind::AnchorAtBeginning);
   event_query.limit = 0;
 
-  EventPage event_page =
-      unwrap_page(block_explorer_->get_events(event_query)());
+  EventPage event_page = unwrap_page(block_explorer_->get_events(event_query));
   EXPECT_EQ(event_page.latest_block, 10);
   ASSERT_EQ(event_page.events.size(), 1);
   EXPECT_EQ(event_page.events[0].block_height, 10);
@@ -914,7 +908,7 @@ TEST_F(IndexerTest, PendingTxHiddenFromPointLookupAndScans)
   tx_query.limit = 0;
 
   TransactionPage tx_page =
-      unwrap_page(block_explorer_->get_transactions(tx_query)());
+      unwrap_page(block_explorer_->get_transactions(tx_query));
   EXPECT_EQ(tx_page.latest_block, 10);
   ASSERT_EQ(tx_page.transactions.size(), 1);
   EXPECT_EQ(tx_page.transactions[0].height, 10);
@@ -928,7 +922,7 @@ TEST_F(IndexerTest, PendingTxHiddenFromPointLookupAndScans)
   addr_query.limit = 0;
 
   TransactionRefPage addr_page =
-      unwrap_page(block_explorer_->get_transactions_by_address(addr_query)());
+      unwrap_page(block_explorer_->get_transactions_by_address(addr_query));
   EXPECT_EQ(addr_page.latest_block, 10);
   ASSERT_EQ(addr_page.refs.size(), 1);
   EXPECT_EQ(addr_page.refs[0].tx_hash, tx10);
@@ -956,14 +950,14 @@ TEST_F(IndexerTest, ClosedDbReportsNotReadyInsteadOfEmptyPages)
   event_query.order = IterationOrder::IterationOrderAscending;
   event_query.anchor.kind(BlockAnchorKind::AnchorAtBeginning);
   event_query.limit = 0;
-  EventPageResult events = block_explorer_->get_events(event_query)();
+  EventPageResult events = block_explorer_->get_events(event_query);
   EXPECT_EQ(events.outcome(), IndexerQueryOutcome::IndexerQueryNotReady);
 
   TransactionQuery tx_query{};
   tx_query.order = IterationOrder::IterationOrderAscending;
   tx_query.anchor.kind(BlockAnchorKind::AnchorAtBeginning);
   tx_query.limit = 0;
-  TransactionPageResult txs = block_explorer_->get_transactions(tx_query)();
+  TransactionPageResult txs = block_explorer_->get_transactions(tx_query);
   EXPECT_EQ(txs.outcome(), IndexerQueryOutcome::IndexerQueryNotReady);
 
   AddressTransactionQuery addr_query{};
@@ -972,7 +966,7 @@ TEST_F(IndexerTest, ClosedDbReportsNotReadyInsteadOfEmptyPages)
   addr_query.anchor.kind(BlockAnchorKind::AnchorAtBeginning);
   addr_query.limit = 0;
   TransactionRefPageResult refs =
-      block_explorer_->get_transactions_by_address(addr_query)();
+      block_explorer_->get_transactions_by_address(addr_query);
   EXPECT_EQ(refs.outcome(), IndexerQueryOutcome::IndexerQueryNotReady);
 
   // Block queries must also distinguish an unavailable database from a miss.
@@ -981,7 +975,7 @@ TEST_F(IndexerTest, ClosedDbReportsNotReadyInsteadOfEmptyPages)
   block_query.order = IterationOrder::IterationOrderAscending;
   block_query.limit = 0;
   TransactionRefPageResult block_refs =
-      block_explorer_->get_transactions_by_block(block_query)();
+      block_explorer_->get_transactions_by_block(block_query);
   EXPECT_EQ(block_refs.outcome(), IndexerQueryOutcome::IndexerQueryNotReady);
 }
 
@@ -1018,7 +1012,7 @@ TEST_F(IndexerTest, EventRpcBoundsNonmatchingCandidatesAndResumes)
     filter.contract_addresses.push_back(address);
     filter.topics.topic0.push_back(Topic{});
     query.filters.push_back(filter);
-    const auto first = block_explorer().get_events(query)();
+    const auto first = block_explorer().get_events(query);
     ASSERT_EQ(first.outcome(), IndexerQueryOutcome::IndexerQueryOk);
     EXPECT_TRUE(first.page().events.empty());
     ASSERT_FALSE(first.page().cursor.empty());
@@ -1038,7 +1032,7 @@ TEST_F(IndexerTest, EventRpcBoundsNonmatchingCandidatesAndResumes)
     ASSERT_TRUE(oversized);
     EXPECT_EQ(oversized->cursor, first.page().cursor);
     query.cursor = first.page().cursor;
-    const auto last = block_explorer().get_events(query)();
+    const auto last = block_explorer().get_events(query);
     ASSERT_EQ(last.outcome(), IndexerQueryOutcome::IndexerQueryOk);
     EXPECT_TRUE(last.page().events.empty());
     EXPECT_TRUE(last.page().cursor.empty());

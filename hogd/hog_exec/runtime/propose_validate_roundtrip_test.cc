@@ -55,12 +55,6 @@ namespace hogd {
 // NOLINTNEXTLINE(misc-use-internal-linkage)
 class ProposeValidateRoundtripTest : public ::testing::Test,
                                      public NativeContractTestFramework {
-public:
-  ProposeValidateRoundtripTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
 protected:
   void SetUp() override
   {
