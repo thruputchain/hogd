@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "auth_token.hh"
+#include "event.hh"
 #include "ffi_enums.hh"
 #include "hogd/base/network_config_params.h"
 #include "hogd/base/types.h"
@@ -23,6 +24,7 @@
 #include "transaction.hh"
 #include "types.hh"
 #include "x23/serialize.h"
+#include "x23/vec.h"
 
 namespace hogd {
 
@@ -548,6 +550,61 @@ TEST_F(InvocationFrameTest, RevertedConsumeLeavesNoTrace)
   auto minted = mint(stack, make_token(2));
   ASSERT_TRUE(minted.has_value());
   EXPECT_EQ(minted.value(), 1U);
+}
+
+// A root frame that finishes leaves the stack as a RootFrameResult holding
+// its output and events, and saying whether it reverted itself.
+TEST_F(InvocationFrameTest, RootFrameLeavesItsResult)
+{
+  for (auto status :
+       {InvocationFrameStatusCode::Return, InvocationFrameStatusCode::Abort}) {
+    const bool reverts = status == InvocationFrameStatusCode::Abort;
+    std::unique_ptr<RootFrameResult> result;
+    InvocationFrameStack stack(
+        [&](RootFrameResult &&r) {
+          result = std::make_unique<RootFrameResult>(std::move(r));
+        },
+        *per_tx_db_proxy_, kConfigParams);
+    ASSERT_TRUE(
+        stack.start_frame(make_test_address(0), Calldata{}, 0, {}).has_value());
+    stack.log_event(TxEmittedEvent{.contract_address = make_test_address(0),
+                                   .num_topics = 0,
+                                   .serialized_event = {7}});
+    stack.set_active_frame_return(InvocationFrameOutput(status));
+    finish_child(stack, reverts);
+
+    ASSERT_TRUE(stack.empty());
+    ASSERT_NE(result, nullptr);
+    EXPECT_EQ(result->should_revert(), reverts);
+    EXPECT_EQ(result->get_frame_output().status_code(), status);
+    ASSERT_EQ(result->get_events().size(), 1U);
+    EXPECT_EQ(result->get_events()[0].serialized_event.at(0), 7);
+    EXPECT_EQ(result->get_try_invoke_frame_count(), 0U);
+    EXPECT_TRUE(result->get_committed_contracts().empty());
+
+    // Handing the output and events off does not change the verdict.
+    EXPECT_EQ(result->extract_frame_output().status_code(), status);
+    EXPECT_EQ(result->extract_events().size(), 1U);
+    EXPECT_TRUE(result->get_events().empty());
+    EXPECT_EQ(result->should_revert(), reverts);
+  }
+}
+
+// A root frame that fails leaves none.
+TEST_F(InvocationFrameTest, FailedRootFrameLeavesNoResult)
+{
+  bool left_result = false;
+  InvocationFrameStack stack([&](RootFrameResult &&) { left_result = true; },
+                             *per_tx_db_proxy_, kConfigParams);
+  ASSERT_TRUE(
+      stack.start_frame(make_test_address(0), Calldata{}, 0, {}).has_value());
+  stack.set_active_frame_return(
+      InvocationFrameOutput(InvocationFrameStatusCode::Fault));
+  auto result = stack.finish_frame(InvokeError{InvokeErrorCode::Deterministic},
+                                   execution_mode_data_)();
+  ASSERT_TRUE(result.has_value());
+  EXPECT_TRUE(stack.empty());
+  EXPECT_FALSE(left_result);
 }
 
 } // namespace hogd

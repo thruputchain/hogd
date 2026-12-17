@@ -572,7 +572,7 @@ private:
   std::unique_ptr<TransactionStats> stats_ = nullptr;
 
   // only set at the end of the transaction
-  std::optional<InvocationFrame> last_frame_;
+  std::optional<RootFrameResult> last_frame_;
   InvokeResult root_invoke_result_ =
       InvokeResult{.result_ = {}, .gas_consumed_ = 0};
   // perform_initial_validation() rejected the transaction (expired replay
@@ -678,7 +678,7 @@ private:
   // Commit the last call frame, if the last call frame succeeds.
   // Extracts relevant data structures, to prepare for committing the
   // transaction.
-  void commit_last_call_frame_success(InvocationFrame &&frame);
+  void commit_last_call_frame_success(RootFrameResult &&frame);
 
   // Shared failure epilogue for the two-phase-commit push/commit sites in
   // try_commit_transaction() and commit_body_discarded(): records the 2pc
