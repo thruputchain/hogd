@@ -65,9 +65,8 @@ EventExecRpc::eventexecutor_emit_event(BlockID block_id,
   }
 
   // The body is accumulated alongside the event log and forwarded to the
-  // indexer when it pulls the durable committed record. The outbound messages
-  // go to the block's outbound tree. add_event() is done with its arguments by
-  // the time it returns, whichever arm it returns.
+  // indexer when it pulls the durable committed record. add_event() is done
+  // with its arguments by the time it returns, whichever arm it returns.
   auto added = context->add_event(event_log, proposed_tx, outbound);
   if (!added.has_value()) [[unlikely]] {
     // `this auto` puts the closure, captures and all, in the coroutine frame.

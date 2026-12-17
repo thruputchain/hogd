@@ -204,19 +204,19 @@ public:
   validate_new_invocation(ContractAddress const &address, InvokeFlagSet flags,
                           ValidatedAuthTokens const &owned_auth_tokens) const;
 
-  // Copy events from the currently active invocation frame.
-  x23::Vec<TxEmittedEvent> copy_active_frame_events() const
+  // Copy what the currently active invocation frame emitted.
+  TxEmissions copy_active_frame_emissions() const
   {
     CHECK(!invocation_frame_stack_.empty());
-    return invocation_frame_stack_.copy_active_frame_emissions().events;
+    return invocation_frame_stack_.copy_active_frame_emissions();
   }
 
-  // Copy events from the last (root) frame after it has finished.
-  x23::Vec<TxEmittedEvent> copy_last_frame_events() const
+  // Copy what the last (root) frame emitted, after it has finished.
+  TxEmissions copy_last_frame_emissions() const
   {
     CHECK(last_frame_.has_value());
     // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
-    return (*last_frame_).get_emissions().events;
+    return (*last_frame_).get_emissions();
   }
   // Called after the root invocation completes (by root_invoke or the mock
   // path) with the root frame's result. Stores it as root_invoke_result_

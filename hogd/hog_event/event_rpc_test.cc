@@ -31,10 +31,11 @@
 #include "hogd/base/io.h"
 #include "hogd/base/log.h"
 #include "hogd/base/rpc_server.h"
-#include "hogd/base/string.h"
 #include "hogd/base/test.h"
 #include "hogd/base/types.h"
 #include "hogd/base/xdr_util.h"
+#include "hogd/container/merkle/outbound_tree.h"
+#include "hogd/container/merkle/outbound_tree_test_util.h"
 #include "hogd/crypto/crypto.h"
 #include "hogd/hog_event/event_block_context.h"
 #include "hogd/hog_event/indexer_outbox.h"
@@ -92,16 +93,6 @@ make_body(uint64_t nonce)
       static_cast<uint8_t>(nonce));
   body.nondeterministic_proposal_data.nondeterministic_bit_count = 8;
   return body;
-}
-
-// A message whose sender and id are each one byte repeated.
-OutboundMessage
-filled_message(uint8_t sender, uint8_t message_id)
-{
-  OutboundMessage message;
-  message.sender.fill(sender);
-  message.message_id.fill(message_id);
-  return message;
 }
 
 TxEventLog
@@ -1291,19 +1282,19 @@ TEST_F(EventRpcTest, TestFromRPC)
   EXPECT_EQ(exec_client.eventexecutor_open_block(0), RPCError::kRPCNone);
 
   ProposedTransaction body = make_body(10);
-  EXPECT_EQ(exec_client.eventexecutor_emit_event(
-                0, 0, make_event(body, 10), body,
-                OutboundMessageBatch{filled_message(0x01, 0xa0)}),
+  const OutboundMessage message = filled_message(0x01, 0xa0);
+  EXPECT_EQ(exec_client.eventexecutor_emit_event(0, 0, make_event(body, 10),
+                                                 body,
+                                                 OutboundMessageBatch{message}),
             RPCError::kRPCNone);
   EXPECT_EQ(exec_client.eventexecutor_close_block(0), RPCError::kRPCNone);
   const ProposedTransactionBatch proposal_bodies{body};
   EventBlockResult close_result = mempool_client.eventsched_close_block(0, 0);
   ASSERT_EQ(close_result.error(), RPCError::kRPCNone);
-  // The leaf hash of that one message, from a transcription of the protocol's
-  // definition into Python (OutboundTree's OneMessage test).
-  EXPECT_EQ(encode_hex(
-                std::as_bytes(std::span(close_result.roots().outbound_hash))),
-            "60af80df7a0668bad1951dd857c98de678cd0fc1bbeaefa1cb3e86026af02f30");
+  // The block's tree holds the one message the RPC carried.
+  OutboundTree expected;
+  EXPECT_TRUE(expected.insert(message));
+  EXPECT_EQ(close_result.roots().outbound_hash, expected.root_hash(1));
   ConsensusValue value =
       make_consensus_value(0, close_result.roots().events_hash,
                            proposal_bodies);
