@@ -3,6 +3,7 @@
 #include "hogd/hog_exec/runtime/rv32/program.h"
 
 #include <cassert>
+#include <cstddef>
 #include <expected>
 #include <format>
 #include <memory>
@@ -14,17 +15,21 @@
 #include "hogd/base/compiler.h"
 #include "hogd/base/log.h"
 #include "hogd/base/network_config_params.h"
+#include "hogd/base/types.h"
 #include "hogd/base/xdr_util.h" // IWYU pragma: keep
 #include "hogd/crypto/crypto.h"
 #include "hogd/hog_exec/common/status.h"
+#include "hogd/hog_exec/runtime/item/contract_load_key.h"
 #include "hogd/hog_exec/runtime/item/database_proxy.h"
 #include "hogd/hog_exec/runtime/item/frame_item_key.h"
 #include "hogd/hog_exec/runtime/item/snapshot_storage_item.h"
+#include "hogd/hog_exec/runtime/metrics.h"
 #include "hogd/hog_exec/runtime/prepared_contract.h"
 #include "hogd/hog_exec/runtime/rv32/rv32_contract.h"
 #include "rpc_types.hh"
 #include "types.hh"
 #include "x23/async.h"
+#include "x23/serialize.h"
 
 namespace hogd {
 
@@ -75,7 +80,9 @@ StorageSnapshotCache::load_contract_entry(SHA256Hash hash)
   // Build the entry, eagerly translating rv32 contracts so the deployment
   // back-pointer exposes a ready-to-instantiate image with no extra lookup.
   std::optional<ContractCacheEntry> entry;
+  size_t contract_bytes = 0;
   if (db_res.value()) {
+    contract_bytes = x23::xdr_size(*db_res.value());
     Contract contract = std::move(db_res.value()).value();
     PreparedContract prepared;
     if (contract.contract_type() == ContractType::kRv32) {
@@ -100,6 +107,9 @@ StorageSnapshotCache::load_contract_entry(SHA256Hash hash)
   // then the contract cache needs to only cache positive lookups
   auto [obj, lock] = contract_cache_.insert(hash, std::move(entry));
   if (obj != nullptr) {
+    if (obj->has_value()) {
+      HogexecMetrics::mark_snapshot_cache_contract_load(contract_bytes);
+    }
     co_return obj->has_value() ? &**obj : nullptr;
   }
   CHECK(lock.owns_lock());
@@ -109,48 +119,138 @@ StorageSnapshotCache::load_contract_entry(SHA256Hash hash)
   co_return obj2->has_value() ? &**obj2 : nullptr;
 }
 
-x23::MaybeAsync<SystemStatus<const DeployedContract *>>
-StorageSnapshotCache::try_get_deployed_contract(ContractAddress const &addr)
+namespace {
+
+// Adds [key] to [loads] if it is there already or a new load is left for it.
+bool
+take_load(ContractLoads &loads, ContractLoadKey const &key)
+{
+  if (loads.loaded.contains(key)) {
+    return true;
+  }
+  if (loads.new_loads == 0) {
+    return false;
+  }
+  --loads.new_loads;
+  loads.loaded.insert(key);
+  return true;
+}
+
+} // namespace
+
+x23::MaybeAsync<SystemStatus<DeployedContractLookup>>
+StorageSnapshotCache::try_get_deployed_contract(ContractAddress const &addr,
+                                                ContractLoads loads)
+{
+  const size_t budget = loads.new_loads;
+  if (!take_load(loads, ContractLoadKey::deployment(addr))) {
+    return SystemStatus<DeployedContractLookup>{
+        DeployedContractLookup{.out_of_loads = true}};
+  }
+  const SHA256Hash *code_hash = nullptr;
+  {
+    // Use shared lock for read-only cache lookup
+    auto [obj, sl] = deployment_cache_.find_shared(addr);
+    if (obj) {
+      const DeployedContract *deployed = obj->has_value() ? &**obj : nullptr;
+      const bool out_of_loads =
+          deployed != nullptr &&
+          !take_load(loads, ContractLoadKey::code(deployed->hash.hash));
+      if (deployed == nullptr || out_of_loads || deployed->entry != nullptr) {
+        return SystemStatus<DeployedContractLookup>{
+            DeployedContractLookup{.deployed =
+                                       out_of_loads ? nullptr : deployed,
+                                   .db_rpcs = budget - loads.new_loads,
+                                   .out_of_loads = out_of_loads}};
+      }
+      // Cached without its code.
+      code_hash = &deployed->hash.hash;
+    }
+  }
+  return load_deployed_contract(addr, code_hash, loads, budget);
+}
+
+x23::Async<SystemStatus<DeployedContractLookup>>
+StorageSnapshotCache::load_deployed_contract(ContractAddress addr,
+                                             const SHA256Hash *code_hash,
+                                             ContractLoads loads, size_t budget)
+{
+  // The caller took the deployment's load; only the code's is decided here.
+  assert(loads.loaded.contains(ContractLoadKey::deployment(addr)));
+  if (code_hash == nullptr) {
+    auto deployed = co_await load_deployed_contract_hash(addr);
+    if (!deployed) {
+      co_return deployed.error();
+    }
+    if (*deployed == nullptr) {
+      co_return DeployedContractLookup{.db_rpcs = budget - loads.new_loads};
+    }
+    code_hash = &(*deployed)->hash;
+  }
+
+  if (!take_load(loads, ContractLoadKey::code(*code_hash))) {
+    co_return DeployedContractLookup{.db_rpcs = budget - loads.new_loads,
+                                     .out_of_loads = true};
+  }
+
+  // Warm + translate the contract code, then back-point at its entry in
+  // place, unless a concurrent load already did (it names the same entry).
+  auto entry = co_await try_get_contract_entry(*code_hash);
+  if (!entry) {
+    co_return entry.error();
+  }
+  auto [obj, lock] = deployment_cache_.find(addr);
+  CHECK_PTR(obj);
+  if (!obj->has_value()) [[unlikely]] {
+    // A deployment was found here.
+    co_return SystemError{SystemErrorCode::Unrecoverable};
+  }
+  DeployedContract &cached = **obj;
+  if (*entry != nullptr && cached.entry == nullptr) {
+    cached.entry = *entry;
+  }
+  co_return DeployedContractLookup{.deployed = &cached,
+                                   .db_rpcs = budget - loads.new_loads};
+}
+
+x23::MaybeAsync<SystemStatus<const DeployedContractHash *>>
+StorageSnapshotCache::try_get_deployed_contract_hash(
+    ContractAddress const &addr)
 {
   {
     // Use shared lock for read-only cache lookup
     auto [obj, sl] = deployment_cache_.find_shared(addr);
     if (obj) {
-      return SystemStatus<const DeployedContract *>{obj->has_value() ? &**obj
-                                                                     : nullptr};
+      return SystemStatus<const DeployedContractHash *>{
+          obj->has_value() ? &(*obj)->hash : nullptr};
     }
   }
-  return load_deployed_contract(addr);
+  return load_deployed_contract_hash(addr);
 }
 
-x23::Async<SystemStatus<const DeployedContract *>>
-StorageSnapshotCache::load_deployed_contract(ContractAddress addr)
+x23::Async<SystemStatus<const DeployedContractHash *>>
+StorageSnapshotCache::load_deployed_contract_hash(ContractAddress addr)
 {
   auto db_res = co_await db_proxy_.get_deployment(block_id_, addr);
   if (!db_res) {
     co_return db_res.error();
   }
 
+  // Cached without its code; try_get_deployed_contract() fills it in.
   std::optional<DeployedContract> deployed;
   if (db_res.value()) {
-    DeployedContractHash meta = db_res.value().value();
-    // Eagerly warm + translate the contract code; back-point at its entry.
-    auto entry = co_await try_get_contract_entry(meta.hash);
-    if (!entry) {
-      co_return entry.error();
-    }
-    deployed.emplace(meta, entry.value());
+    deployed.emplace(db_res.value().value());
   }
 
   auto [obj, lock] = deployment_cache_.insert(addr, std::move(deployed));
   if (obj != nullptr) {
-    co_return obj->has_value() ? &**obj : nullptr;
+    co_return obj->has_value() ? &(*obj)->hash : nullptr;
   }
   CHECK(lock.owns_lock());
   // concurrent insert happened: fetch the result from the cache again
   auto *obj2 = deployment_cache_.find(addr, lock);
   CHECK_PTR(obj2);
-  co_return obj2->has_value() ? &**obj2 : nullptr;
+  co_return obj2->has_value() ? &(*obj2)->hash : nullptr;
 }
 
 x23::MaybeAsync<SystemStatus<const SnapshotStorageItem *>>
@@ -177,26 +277,29 @@ StorageSnapshotCache::load_snapshot_item(FrameItemKey key)
     co_return db_res.error();
   }
 
-  // cache both positive and negative lookups.  Move the item out of the reply:
-  // a bytestring can be large, and nothing reads db_res after this.
-  auto entry =
-      SnapshotStorageItem::make_variant(std::move(*db_res), addrkey.key);
+  // Measured here, before the item is moved out of the reply.
+  const size_t item_bytes = db_res->has_value() ? x23::xdr_size(**db_res) : 0;
+
+  // Another load may have cached the key while this one was at the database.
+  // Checked under the bucket's lock, before the item is built, so that only
+  // the load that caches the item copies its bytes into the arena.
+  auto [cached, ul] = snapshot_item_cache_.find(key);
+  if (cached != nullptr) {
+    co_return cached;
+  }
+
+  // cache both positive and negative lookups.
+  auto entry = SnapshotStorageItem::make_variant(std::move(*db_res),
+                                                 addrkey.key, item_bytes_);
   if (!entry) {
     co_return entry.error();
   }
 
-  auto [out, ul] = snapshot_item_cache_.insert(key, std::move(entry).value(),
-                                               addrkey, block_id_, db_proxy_);
-  if (out) {
-    // insertion happened; return the result
-    co_return out;
-  }
-  CHECK(ul.owns_lock());
-
-  auto *obj = snapshot_item_cache_.find(key, ul);
-  // otherwise, lookup the item in the cache again
-  CHECK_PTR(obj);
-  co_return obj;
+  auto *out = snapshot_item_cache_.emplace(key, ul, std::move(entry).value(),
+                                           addrkey, block_id_, db_proxy_);
+  CHECK_PTR(out);
+  HogexecMetrics::mark_snapshot_cache_item_load(item_bytes);
+  co_return out;
 }
 
 x23::Async<SystemStatus<void>>

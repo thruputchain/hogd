@@ -1,12 +1,10 @@
 #include <gtest/gtest.h>
 
 #include <cstddef>
-#include <limits>
 #include <memory>
 
 #include "built_contracts/return_fault_test.h"
 #include "hogd/base/network_config_params.h"
-#include "hogd/base/types.h"
 #include "hogd/hog_exec/components/contract_trait.h"
 #include "hogd/hog_exec/precompiles/context.h"
 #include "hogd/hog_exec/runtime/contract_trait_client.h"
@@ -56,8 +54,6 @@ protected:
       ContractTraitClient<return_fault_test::ReturnFaultTest>(kContractAddress);
 
   std::unique_ptr<RuntimeContext> runtime_context_;
-
-  uint64_t nonce_ = 0;
 };
 
 TEST_F(ReturnFaultTestRv32Test, InvokeRunTest)
@@ -67,10 +63,7 @@ TEST_F(ReturnFaultTestRv32Test, InvokeRunTest)
       Transaction{.invocation =
                       client_.make_invocation<u8"run_test">(kDefaultMaxTxGas,
                                                             kCalleeAddress),
-                  .uniquifier =
-                      Uniquifier{.block_expiry_height =
-                                     std::numeric_limits<BlockHeight>::max(),
-                                 .nonce = nonce_++}},
+                  .uniquifier = make_new_uniquifier()},
       *runtime_context_);
   ASSERT_TRUE(handler.root_invoke()().is_root_success());
 }

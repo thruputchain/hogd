@@ -19,6 +19,9 @@ add_library(mempool_test_objects OBJECT
   scheduler_test.cc
   config_hash_test.cc
 )
+target_compile_definitions(mempool_test_objects PRIVATE
+  HOG_MEMPOOL_BINARY="$<TARGET_FILE:hog-mempool>"
+)
 target_include_directories(mempool_test_objects
   PRIVATE
   ${CMAKE_BINARY_DIR}
@@ -29,6 +32,7 @@ target_link_libraries(mempool_test_objects
 )
 add_dependencies(mempool_test_objects
   all_riscv_contracts
+  all_contract_headers
 )
 
 add_executable(
@@ -48,6 +52,7 @@ target_link_libraries(mempool_test
   GTest::gtest
 )
 
+add_dependencies(mempool_test hog-mempool)
 hogd_discover_tests(mempool_test)
 
 add_executable(

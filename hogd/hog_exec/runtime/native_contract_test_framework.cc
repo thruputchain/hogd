@@ -15,7 +15,6 @@
 #include "hogd/hog_exec/runtime/item/storage_snapshot_cache.h"
 #include "hogd/hog_exec/runtime/test_util/hog_db_wrapper.h"
 #include "hogd/hog_mempool/config_hash.h"
-#include "hogd/storage_cost/storage_cost_model.h"
 #include "rpc_types.hh"
 #include "storage_item.hh"
 #include "types.hh"
@@ -118,22 +117,7 @@ NativeContractTestFramework::reject_block(BlockExecutionMode mode)
 
   close_event_block(block_number_);
   // dbtip_block_id_ unchanged — block was not committed.
-  block_number_++;
-
-  {
-    auto r =
-        coord_wrapper_->client().dbsched_create_snapshot(dbtip_block_id_,
-                                                         block_number_, mode);
-    if (r != DbSchedResult::DbSchedResultOK) {
-      panic("reject_block: dbsched_create_snapshot failed: {}", r);
-    }
-  }
-  open_event_block(block_number_);
-
-  storage_snapshot_cache_ =
-      std::make_shared<StorageSnapshotCache>(block_number_,
-                                             get_block_execution_context(),
-                                             *db_proxy_);
+  open_block(mode);
 }
 
 StorageShortHash
@@ -160,22 +144,7 @@ NativeContractTestFramework::discard_block(BlockExecutionMode mode)
   }
 
   close_event_block(block_number_);
-  block_number_++;
-
-  {
-    auto r =
-        coord_wrapper_->client().dbsched_create_snapshot(dbtip_block_id_,
-                                                         block_number_, mode);
-    if (r != DbSchedResult::DbSchedResultOK) {
-      panic("discard_block: dbsched_create_snapshot failed: {}", r);
-    }
-  }
-  open_event_block(block_number_);
-
-  storage_snapshot_cache_ =
-      std::make_unique<StorageSnapshotCache>(block_number_,
-                                             get_block_execution_context(),
-                                             *db_proxy_);
+  open_block(mode);
 
   return closed_hash;
 }
@@ -211,19 +180,10 @@ NativeContractTestFramework::write_contract(
 }
 void
 NativeContractTestFramework::write_deployment(
-    ContractAddress const &addr, DeployedContractHash const &deployment,
-    StorageCostModel const *cost_model)
-{
-  db_wrapper_.write_deployment(addr, deployment, cost_model);
-}
-
-void
-NativeContractTestFramework::write_deployment(
     ContractAddress const &addr,
     std::shared_ptr<const Contract> const &contract)
 {
-  write_deployment(addr, make_deployed_contract_hash(contract),
-                   get_default_cost_model());
+  db_wrapper_.write_deployment(addr, make_deployed_contract_hash(contract));
 }
 
 void

@@ -399,20 +399,27 @@ parse_log_level(std::string_view value, char *argv[])
 {
   using enum hogd::LogLevel;
   hogd::LogLevel level;
-  if (value == "critical")
+  if (value == "critical") {
     level = kCritical;
-  else if (value == "error")
+  }
+  else if (value == "error") {
     level = kError;
-  else if (value == "warn")
+  }
+  else if (value == "warn") {
     level = kWarn;
-  else if (value == "info")
+  }
+  else if (value == "info") {
     level = kInfo;
-  else if (value == "debug")
+  }
+  else if (value == "debug") {
     level = kDebug;
-  else if (value == "trace")
+  }
+  else if (value == "trace") {
     level = kTrace;
-  else
+  }
+  else {
     hogd::arg_error(std::format("Invalid log level: {}", value), argv, usage);
+  }
 
   // Levels above the compile-time ceiling are stripped from this build, so a
   // request for them can never be honored. Reject it rather than silently

@@ -88,6 +88,9 @@ create_client(const std::string &host, uint16_t port, bool retry = false,
   return create_client<T>(host_port, retry, max_message_size);
 }
 
+inline constexpr char kSchedulerRole[] = "scheduler";
+inline constexpr char kSchedulerCommittedPosition[] = "committed";
+
 class MempoolMetrics {
 public:
   static MempoolMetrics &instance()

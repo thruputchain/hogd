@@ -571,10 +571,11 @@ Database::write_snapshot(const std::string &path, uint64_t begin_lsn,
 
 DBStatus<std::unique_ptr<Database>>
 Database::open_internal(std::string_view path, std::optional<uint64_t> lsn,
-                        size_t heap_size, int bucket_order,
+                        bool truncate, size_t heap_size, int bucket_order,
                         size_t log_file_size_threshold,
                         SyncStatsMode sync_stats)
 {
+  CHECK(!truncate || lsn.has_value());
   DBStatus<std::unique_ptr<Database>> ret =
       create_db(path, heap_size, bucket_order);
   if (!ret)
@@ -596,10 +597,24 @@ Database::open_internal(std::string_view path, std::optional<uint64_t> lsn,
     return DBError{DBCode::kCorruption};
   }
 
-  if (*load_ret == 0)
+  // Without this, the next open() would replay the commits after lsn and then
+  // skip the new commits that reuse their LSNs. It must run before the disk
+  // writer creates its first log file. *load_ret equals *lsn here.
+  if (truncate) {
+    if (DBStatus<void> ret = DiskReader::discard_from(db->dir_, *load_ret);
+        !ret) {
+      error("failed to delete commits at or after LSN {}: {}", *load_ret,
+            ret.error());
+      return ret.error();
+    }
+  }
+
+  if (*load_ret == 0) {
     info("no existing database found; creating a new database.");
-  else
+  }
+  else {
     info("loaded up to LSN {}, {} items", *load_ret, db->map_.size());
+  }
   db->disk_writer_.init(*load_ret, "{}.log", log_file_size_threshold,
                         sync_stats);
   db->max_snapshot_end_lsn_ = snap_end;

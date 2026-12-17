@@ -55,12 +55,6 @@ namespace hogd {
 // NOLINTNEXTLINE(misc-use-internal-linkage)
 class ProposeValidateRoundtripTest : public ::testing::Test,
                                      public NativeContractTestFramework {
-public:
-  ProposeValidateRoundtripTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
 protected:
   void SetUp() override
   {
@@ -228,9 +222,10 @@ protected:
           for (uint8_t val : cd) {
             auto res = co_await ctx.syscall<SyscallNo::kRetrocausalQueueInsert>(
                 key, std::as_bytes(std::span(&val, 1)));
-            if (!res.has_value())
+            if (!res.has_value()) {
               co_return NativeContractBuilder::host_fn_error_conversion(
                   res.error());
+            }
           }
           co_return InvokeStatus<void>{};
         },
@@ -243,9 +238,10 @@ protected:
             auto res =
                 co_await ctx.syscall<SyscallNo::kRetrocausalQueueConsume>(
                     key, false, std::span<std::byte>{}, entry_len);
-            if (!res.has_value())
+            if (!res.has_value()) {
               co_return NativeContractBuilder::host_fn_error_conversion(
                   res.error());
+            }
           }
           co_return InvokeStatus<void>{};
         });
@@ -920,9 +916,10 @@ TEST_F(ProposeValidateRoundtripTest,
             co_await ctx.syscall<SyscallNo::kRetrocausalQueueConsume>(
                 key, true, std::as_writable_bytes(std::span(&entry, 1)),
                 entry_len);
-        if (!observed.has_value())
+        if (!observed.has_value()) {
           co_return NativeContractBuilder::host_fn_error_conversion(
               observed.error());
+        }
 
         if (observed.value() == SyscallErrorCode::kSyscallErrorCodeNone &&
             entry_len == 1 && entry == kForgedEntry) {
@@ -979,8 +976,11 @@ TEST_F(ProposeValidateRoundtripTest,
          "insert";
 }
 
-TEST_F(ProposeValidateRoundtripTest,
-       ValidationRejectsOverDepthTryInvokeTrueBits)
+// The depth cap is the proposer's own limit, not a validation rule: an honest
+// proposer records a false bit for each TryInvoke past it, and validation
+// replays whatever bits the proposal carries, so it also accepts true bits
+// past the cap.
+TEST_F(ProposeValidateRoundtripTest, ValidationReplaysTryInvokeTrueBitsPastCap)
 {
   auto make_depth_poc_key = [](uint32_t index) {
     StorageKeyContractData key{};
@@ -1080,7 +1080,7 @@ TEST_F(ProposeValidateRoundtripTest,
 
   // Honest proposal cannot produce kMaxSavepointDepth+1 successes.
   // The child TryInvoke cap is kMaxSavepointDepth - 1 (one slot reserved
-  // for root commit).
+  // for root commit); each TryInvoke past it records a false bit.
   static constexpr uint32_t kChildCap = kMaxSavepointDepth - 1;
   {
     auto proposal_handler = make_new_system_call_handler(tx, *native_context);
@@ -1090,25 +1090,24 @@ TEST_F(ProposeValidateRoundtripTest,
               InvokeErrorCode::Deterministic);
 
     auto honest_proposal = proposal_handler.extract_proposal_data();
-    ASSERT_EQ(honest_proposal.nondeterministic_bit_count, kChildCap);
-    for (uint32_t i = 0; i < kChildCap; ++i) {
-      EXPECT_TRUE(proposal_bit(honest_proposal, i));
+    // kChildCap true bits, then false for the two attempts past the cap.
+    ASSERT_EQ(honest_proposal.nondeterministic_bit_count, kChildCap + 2);
+    for (uint32_t i = 0; i < kChildCap + 2; ++i) {
+      EXPECT_EQ(proposal_bit(honest_proposal, i), i < kChildCap);
     }
     ASSERT_TRUE(proposal_handler.abort_transaction()().has_value());
   }
 
   discard_block(BlockExecutionMode::kBlockExecutionModeValidation);
 
-  // Validation must reject the all-true malicious proposal.
+  // Validation replays the all-true proposal: every TryInvoke commits.
   auto validation_handler =
       make_new_system_call_handler_validation(tx, *native_context,
                                               make_all_true_proposal_data());
-  ASSERT_FALSE(validation_handler.root_invoke()().is_root_success())
-      << "Validation must reject an all-true bitstring past the savepoint cap";
-
-  auto commit_res = validation_handler.try_commit_transaction()();
-  ASSERT_NE(commit_res, ExecResult::ExecResultOK)
-      << "Validation must not commit the malicious over-depth child storage";
+  ASSERT_TRUE(validation_handler.root_invoke()().is_root_success())
+      << "Validation replays true bits past the savepoint cap";
+  ASSERT_EQ(validation_handler.try_commit_transaction()(),
+            ExecResult::ExecResultOK);
 
   advance_block();
 
@@ -1116,65 +1115,8 @@ TEST_F(ProposeValidateRoundtripTest,
   cap_crossing_key.contract_data_key() = make_depth_poc_key(kMaxSavepointDepth);
   auto cap_crossing_item = lookup_storage_item_from_db(
       AddressAndKey{.address = kAddrB, .key = std::move(cap_crossing_key)});
-  EXPECT_FALSE(cap_crossing_item.has_value())
-      << "Over-cap child storage must not be persisted";
-}
-
-TEST_F(ProposeValidateRoundtripTest,
-       ValidationRejectsStaleTrailingBitAtDepthCap)
-{
-  // A is tolerant: it does NOT propagate child failures, so a single dangling
-  // proposal bit reaches finalize_after_root_frame instead of short-circuiting
-  // in A's logic.
-  auto contract_a = make_contract(
-      [](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
-        for (uint32_t i = 0; i < kMaxSavepointDepth + 1; i++) {
-          CopyableInvokeInputs inputs{
-              .entrypoint_id = 0,
-              .gas_limit = UINT64_MAX,
-              .flags = std::to_underlying(InvokeFlag::TryInvoke),
-          };
-          auto r = co_await ctx.syscall<SyscallNo::kInvoke>(
-              kAddrB, std::span<const std::byte>{}, std::span<uint32_t>{},
-              inputs, CopyableInvokeOutputs{});
-          // Tolerant: propagate system errors but ignore user-level failures
-          // (including the deterministic depth-cap failure on the last try).
-          if (!r.has_value()) {
-            co_return InvokeError{InvokeErrorCode::Deterministic};
-          }
-        }
-        co_return InvokeStatus<void>{};
-      });
-  auto contract_b = make_contract(
-      [](NativeSyscallContext & /*ctx*/) -> x23::Async<InvokeStatus<void>> {
-        co_return InvokeStatus<void>{};
-      });
-
-  auto ctx = make_ab_context(std::move(contract_a), std::move(contract_b));
-  auto tx = make_invoke_a_tx(0);
-
-  // Stale-format proposal data: kMaxSavepointDepth `true` bits + one
-  // trailing `false` bit (what pre-fix proposal would have produced).
-  NondeterministicProposalData stale;
-  stale.nondeterministic_bit_count = kMaxSavepointDepth + 1;
-  size_t nbytes = (stale.nondeterministic_bit_count + 7) / 8;
-  stale.nondeterministic_bits.resize(nbytes, 0);
-  for (uint32_t i = 0; i < kMaxSavepointDepth; ++i) {
-    stale.nondeterministic_bits[i / 8] |=
-        static_cast<uint8_t>(uint8_t{1} << (i % 8));
-  }
-  // Last bit (index kMaxSavepointDepth) stays 0 -- the stale 'false'.
-
-  discard_block(BlockExecutionMode::kBlockExecutionModeValidation);
-
-  auto handler =
-      make_new_system_call_handler_validation(tx, *ctx, std::move(stale));
-  auto res = handler.root_invoke()();
-  ASSERT_FALSE(res.is_root_success())
-      << "Validation must reject when the proposal has a trailing bit that "
-         "the depth-cap branch refuses to consume";
-  EXPECT_EQ(res.result_.error().code(), InvokeErrorCode::ValidationFailure);
-  ASSERT_NE(handler.try_commit_transaction()(), ExecResult::ExecResultOK);
+  EXPECT_TRUE(cap_crossing_item.has_value())
+      << "Past-cap child storage is persisted";
 }
 
 TEST_F(ProposeValidateRoundtripTest, TryInvokeAtCapMinusOneSucceedsRoundtrip)
@@ -1223,73 +1165,13 @@ TEST_F(ProposeValidateRoundtripTest, TryInvokeAtCapMinusOneSucceedsRoundtrip)
             ExecResult::ExecResultOK);
 }
 
-// Regression guard: if a future refactor accidentally lets validation's
-// depth-cap branch consume a bit (or skips the depth-cap check entirely),
-// a proposal with many more `true` bits than the cap would silently roll
-// through. Honest proposal can never produce more than kMaxSavepointDepth
-// `true` bits.
-TEST_F(ProposeValidateRoundtripTest, ValidationRejectsExcessTrueBitsBeyondCap)
-{
-  static constexpr uint32_t kAttempts = 2 * kMaxSavepointDepth;
-  auto contract_a = make_contract(
-      [](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
-        for (uint32_t i = 0; i < kAttempts; i++) {
-          CopyableInvokeInputs inputs{
-              .entrypoint_id = 0,
-              .gas_limit = UINT64_MAX,
-              .flags = std::to_underlying(InvokeFlag::TryInvoke),
-          };
-          auto r = co_await ctx.syscall<SyscallNo::kInvoke>(
-              kAddrB, std::span<const std::byte>{}, std::span<uint32_t>{},
-              inputs, CopyableInvokeOutputs{});
-          // Tolerant: propagate system errors, ignore deterministic child
-          // failures (including the depth-cap rejection past the cap).
-          if (!r.has_value()) {
-            co_return InvokeError{InvokeErrorCode::Deterministic};
-          }
-        }
-        co_return InvokeStatus<void>{};
-      });
-  auto contract_b = make_contract(
-      [](NativeSyscallContext & /*ctx*/) -> x23::Async<InvokeStatus<void>> {
-        co_return InvokeStatus<void>{};
-      });
-
-  auto ctx = make_ab_context(std::move(contract_a), std::move(contract_b));
-  auto tx = make_invoke_a_tx(0);
-
-  // Malicious proposal: kAttempts bits, all `true`. Honest proposal could
-  // never produce more than kMaxSavepointDepth `true` bits, so any prefix
-  // longer than that must be rejected by validation.
-  NondeterministicProposalData mal;
-  mal.nondeterministic_bit_count = kAttempts;
-  size_t nbytes = (mal.nondeterministic_bit_count + 7) / 8;
-  mal.nondeterministic_bits.resize(nbytes, 0xff);
-  auto trailing = mal.nondeterministic_bit_count % 8;
-  if (trailing != 0) {
-    mal.nondeterministic_bits.back() =
-        static_cast<uint8_t>((uint8_t{1} << trailing) - 1);
-  }
-
-  discard_block(BlockExecutionMode::kBlockExecutionModeValidation);
-
-  auto handler =
-      make_new_system_call_handler_validation(tx, *ctx, std::move(mal));
-  auto res = handler.root_invoke()();
-  ASSERT_FALSE(res.is_root_success())
-      << "Validation must reject a proposal with more `true` bits than "
-         "kMaxSavepointDepth (each `true` bit corresponds to a +1 depth "
-         "increment, and depth is capped).";
-  ASSERT_NE(handler.try_commit_transaction()(), ExecResult::ExecResultOK);
-}
-
 // Nested-chain depth propagation: A -> TryInvoke(B); B ->
 // (kMaxSavepointDepth - 1) successful TryInvokes of C; C is a no-op.
-// After B's loop, B's total_try_invoke_depth_ has accumulated to
-// kMaxSavepointDepth - 1. When B's own frame finishes -- i.e., A's
-// TryInvoke of B reaches finish_frame -- depth_cap_reached() fires on B's
-// frame, so no bit is logged (proposal) or consumed (validation) for B
-// itself. A sees the TryInvoke of B as a deterministic failure.
+// After B's loop, B's frame holds kMaxSavepointDepth - 1 subtransactions.
+// When B's own frame finishes -- i.e., A's TryInvoke of B reaches
+// finish_frame -- HogDb refuses B's push in proposal, which records a false
+// bit for B; validation replays it. A sees the TryInvoke of B as a
+// deterministic failure.
 //
 // This exercises depth accumulation through a parent-child boundary
 // (B inherits depth from C), distinct from sequential siblings at one level.
@@ -1367,8 +1249,8 @@ TEST_F(ProposeValidateRoundtripTest, NestedTryInvokeChainHitsCapAtParentFrame)
   auto tx = make_invoke_a_tx(0);
 
   // Proposal: B's frame hits the cap, B's TryInvoke from A is deterministic
-  // failure, A propagates. Proposal logs exactly kChildCap bits
-  // (one per C success); none for B's own try_invoke.
+  // failure, A propagates. Proposal logs kChildCap true bits (one per C
+  // success), then a false one for B's own try_invoke.
   auto proposal_handler = make_new_system_call_handler(tx, *ctx);
   auto proposal_res = proposal_handler.root_invoke()();
   ASSERT_FALSE(proposal_res.is_root_success());
@@ -1376,13 +1258,12 @@ TEST_F(ProposeValidateRoundtripTest, NestedTryInvokeChainHitsCapAtParentFrame)
             InvokeErrorCode::Deterministic);
   auto proposal_data = proposal_handler.extract_proposal_data();
   EXPECT_EQ(proposal_data.nondeterministic_bit_count,
-            static_cast<uint32_t>(kChildCap));
+            static_cast<uint32_t>(kChildCap + 1));
   ASSERT_TRUE(proposal_handler.abort_transaction()().has_value());
 
   // Validation round-trips: A -> B -> kChildCap successful C invocations
-  // (each consuming a true bit and bumping depth via
-  // note_try_invoke_success); B's frame hits the cap; no bit
-  // consumed for B; A's TryInvoke of B fails deterministically; A propagates.
+  // (each consuming a true bit); B's own TryInvoke consumes the false bit and
+  // fails; A propagates.
   discard_block(BlockExecutionMode::kBlockExecutionModeValidation);
   auto validation_handler =
       make_new_system_call_handler_validation(tx, *ctx, proposal_data);
@@ -1668,9 +1549,10 @@ TEST_F(ProposeValidateRoundtripTest, ConsumeThenBytestringOverwriteConflicts)
         RuntimeMemoryLength entry_len = 0;
         auto res = co_await ctx.syscall<SyscallNo::kRetrocausalQueueConsume>(
             key, false, std::span<std::byte>{}, entry_len);
-        if (!res.has_value())
+        if (!res.has_value()) {
           co_return NativeContractBuilder::host_fn_error_conversion(
               res.error());
+        }
         // Overwrite with a bytestring
         uint8_t data[] = {0xAB};
         auto ws = co_await ctx.syscall<SyscallNo::kBytestringSet>(
@@ -1731,13 +1613,15 @@ TEST_F(ProposeValidateRoundtripTest, ConsumeThenDeleteConflicts)
         RuntimeMemoryLength entry_len = 0;
         auto res = co_await ctx.syscall<SyscallNo::kRetrocausalQueueConsume>(
             key, false, std::span<std::byte>{}, entry_len);
-        if (!res.has_value())
+        if (!res.has_value()) {
           co_return NativeContractBuilder::host_fn_error_conversion(
               res.error());
+        }
         auto del = co_await ctx.syscall<SyscallNo::kDeleteObject>(key);
-        if (!del.has_value())
+        if (!del.has_value()) {
           co_return NativeContractBuilder::host_fn_error_conversion(
               del.error());
+        }
         co_return InvokeStatus<void>{};
       });
   std::unordered_map<int32_t, std::unique_ptr<NativeContract>> cmap;
@@ -1790,16 +1674,18 @@ TEST_F(ProposeValidateRoundtripTest, PeekThenConsumeSucceeds)
         auto peek_res =
             co_await ctx.syscall<SyscallNo::kRetrocausalQueueConsume>(
                 key, true, std::span<std::byte>{}, peek_len);
-        if (!peek_res.has_value())
+        if (!peek_res.has_value()) {
           co_return NativeContractBuilder::host_fn_error_conversion(
               peek_res.error());
+        }
         RuntimeMemoryLength consume_len = 0;
         auto consume_res =
             co_await ctx.syscall<SyscallNo::kRetrocausalQueueConsume>(
                 key, false, std::span<std::byte>{}, consume_len);
-        if (!consume_res.has_value())
+        if (!consume_res.has_value()) {
           co_return NativeContractBuilder::host_fn_error_conversion(
               consume_res.error());
+        }
         co_return InvokeStatus<void>{};
       });
   std::unordered_map<int32_t, std::unique_ptr<NativeContract>> cmap;
@@ -1850,9 +1736,10 @@ TEST_F(ProposeValidateRoundtripTest, PeekOnlyWithoutWriteSucceeds)
         RuntimeMemoryLength entry_len = 0;
         auto res = co_await ctx.syscall<SyscallNo::kRetrocausalQueueConsume>(
             key, true, std::span<std::byte>{}, entry_len);
-        if (!res.has_value())
+        if (!res.has_value()) {
           co_return NativeContractBuilder::host_fn_error_conversion(
               res.error());
+        }
         co_return InvokeStatus<void>{};
       });
   std::unordered_map<int32_t, std::unique_ptr<NativeContract>> cmap;
@@ -1905,9 +1792,10 @@ TEST_F(ProposeValidateRoundtripTest, ConsumeInRevertedFrameReconsumeSucceeds)
         RuntimeMemoryLength entry_len = 0;
         auto res = co_await ctx.syscall<SyscallNo::kRetrocausalQueueConsume>(
             key, false, std::span<std::byte>{}, entry_len);
-        if (!res.has_value())
+        if (!res.has_value()) {
           co_return NativeContractBuilder::host_fn_error_conversion(
               res.error());
+        }
         // Fault — frame will be reverted
         co_return InvokeError{InvokeErrorCode::Deterministic};
       });
@@ -1922,9 +1810,10 @@ TEST_F(ProposeValidateRoundtripTest, ConsumeInRevertedFrameReconsumeSucceeds)
         RuntimeMemoryLength entry_len = 0;
         auto res = co_await ctx.syscall<SyscallNo::kRetrocausalQueueConsume>(
             key, false, std::span<std::byte>{}, entry_len);
-        if (!res.has_value())
+        if (!res.has_value()) {
           co_return NativeContractBuilder::host_fn_error_conversion(
               res.error());
+        }
         co_return InvokeStatus<void>{};
       });
 
@@ -1979,9 +1868,10 @@ TEST_F(ProposeValidateRoundtripTest,
         RuntimeMemoryLength entry_len = 0;
         auto res = co_await ctx.syscall<SyscallNo::kRetrocausalQueueConsume>(
             key, false, std::span<std::byte>{}, entry_len);
-        if (!res.has_value())
+        if (!res.has_value()) {
           co_return NativeContractBuilder::host_fn_error_conversion(
               res.error());
+        }
         // Fault — frame will be reverted
         co_return InvokeError{InvokeErrorCode::Deterministic};
       });
@@ -2050,9 +1940,10 @@ TEST_F(ProposeValidateRoundtripTest, PeekThenBytestringOverwriteConflicts)
         auto peek_res =
             co_await ctx.syscall<SyscallNo::kRetrocausalQueueConsume>(
                 key, true, std::span<std::byte>{}, peek_len);
-        if (!peek_res.has_value())
+        if (!peek_res.has_value()) {
           co_return NativeContractBuilder::host_fn_error_conversion(
               peek_res.error());
+        }
         // Overwrite with a bytestring
         uint8_t data[] = {0xAB};
         auto ws = co_await ctx.syscall<SyscallNo::kBytestringSet>(
@@ -2111,9 +2002,10 @@ TEST_F(ProposeValidateRoundtripTest, PeekThenNNIntOverwriteConflicts)
         auto peek_res =
             co_await ctx.syscall<SyscallNo::kRetrocausalQueueConsume>(
                 key, true, std::span<std::byte>{}, peek_len);
-        if (!peek_res.has_value())
+        if (!peek_res.has_value()) {
           co_return NativeContractBuilder::host_fn_error_conversion(
               peek_res.error());
+        }
         // Overwrite with set_nnint(set_value=0, add_value=42)
         const int128_t set_value = 0;
         auto ws = co_await ctx.syscall<SyscallNo::kNonnegativeIntSetAdd>(
@@ -2173,16 +2065,18 @@ TEST_F(ProposeValidateRoundtripTest, ConsumeThenPeekSameKey)
         auto consume_res =
             co_await ctx.syscall<SyscallNo::kRetrocausalQueueConsume>(
                 key, false, std::span<std::byte>{}, consume_len);
-        if (!consume_res.has_value())
+        if (!consume_res.has_value()) {
           co_return NativeContractBuilder::host_fn_error_conversion(
               consume_res.error());
+        }
         RuntimeMemoryLength peek_len = 0;
         auto peek_res =
             co_await ctx.syscall<SyscallNo::kRetrocausalQueueConsume>(
                 key, true, std::span<std::byte>{}, peek_len);
-        if (!peek_res.has_value())
+        if (!peek_res.has_value()) {
           co_return NativeContractBuilder::host_fn_error_conversion(
               peek_res.error());
+        }
         co_return InvokeStatus<void>{};
       });
   std::unordered_map<int32_t, std::unique_ptr<NativeContract>> cmap;
@@ -2223,16 +2117,18 @@ TEST_F(ProposeValidateRoundtripTest, SelfInsertSelfConsumeNoObservation)
         uint8_t val = 42;
         auto ins_res = co_await ctx.syscall<SyscallNo::kRetrocausalQueueInsert>(
             key, std::as_bytes(std::span(&val, 1)));
-        if (!ins_res.has_value())
+        if (!ins_res.has_value()) {
           co_return NativeContractBuilder::host_fn_error_conversion(
               ins_res.error());
+        }
         RuntimeMemoryLength consume_len = 0;
         auto consume_res =
             co_await ctx.syscall<SyscallNo::kRetrocausalQueueConsume>(
                 key, false, std::span<std::byte>{}, consume_len);
-        if (!consume_res.has_value())
+        if (!consume_res.has_value()) {
           co_return NativeContractBuilder::host_fn_error_conversion(
               consume_res.error());
+        }
         co_return InvokeStatus<void>{};
       });
   std::unordered_map<int32_t, std::unique_ptr<NativeContract>> cmap;
@@ -2283,9 +2179,10 @@ TEST_F(ProposeValidateRoundtripTest, ForgedObservationRejectedEndToEnd)
         RuntimeMemoryLength entry_len = 0;
         auto res = co_await ctx.syscall<SyscallNo::kRetrocausalQueueConsume>(
             key, true, std::span<std::byte>{}, entry_len);
-        if (!res.has_value())
+        if (!res.has_value()) {
           co_return NativeContractBuilder::host_fn_error_conversion(
               res.error());
+        }
         co_return InvokeStatus<void>{};
       });
   std::unordered_map<int32_t, std::unique_ptr<NativeContract>> cmap;
@@ -2333,9 +2230,10 @@ TEST_F(ProposeValidateRoundtripTest, PeekInSuccessfulChildFrame)
         uint8_t val = 10;
         auto res = co_await ctx.syscall<SyscallNo::kRetrocausalQueueInsert>(
             key, std::as_bytes(std::span(&val, 1)));
-        if (!res.has_value())
+        if (!res.has_value()) {
           co_return NativeContractBuilder::host_fn_error_conversion(
               res.error());
+        }
         co_return InvokeStatus<void>{};
       });
   auto insert_contract_a = make_contract(
@@ -2369,9 +2267,10 @@ TEST_F(ProposeValidateRoundtripTest, PeekInSuccessfulChildFrame)
         RuntimeMemoryLength entry_len = 0;
         auto res = co_await ctx.syscall<SyscallNo::kRetrocausalQueueConsume>(
             key, true, std::span<std::byte>{}, entry_len);
-        if (!res.has_value())
+        if (!res.has_value()) {
           co_return NativeContractBuilder::host_fn_error_conversion(
               res.error());
+        }
         co_return InvokeStatus<void>{};
       });
   auto invoke_contract_a = make_contract(
@@ -2442,16 +2341,18 @@ TEST_F(ProposeValidateRoundtripTest, PastBlockConsumeThenPeekConcurrent)
         auto consume_res =
             co_await ctx.syscall<SyscallNo::kRetrocausalQueueConsume>(
                 key, false, std::span<std::byte>{}, consume_len);
-        if (!consume_res.has_value())
+        if (!consume_res.has_value()) {
           co_return NativeContractBuilder::host_fn_error_conversion(
               consume_res.error());
+        }
         RuntimeMemoryLength peek_len = 0;
         auto peek_res =
             co_await ctx.syscall<SyscallNo::kRetrocausalQueueConsume>(
                 key, true, std::span<std::byte>{}, peek_len);
-        if (!peek_res.has_value())
+        if (!peek_res.has_value()) {
           co_return NativeContractBuilder::host_fn_error_conversion(
               peek_res.error());
+        }
         co_return InvokeStatus<void>{};
       });
   std::unordered_map<int32_t, std::unique_ptr<NativeContract>> cmap;
@@ -2493,9 +2394,10 @@ TEST_F(ProposeValidateRoundtripTest,
         RuntimeMemoryLength entry_len = 0;
         auto res = co_await ctx.syscall<SyscallNo::kRetrocausalQueueConsume>(
             key, false, std::span<std::byte>{}, entry_len);
-        if (!res.has_value())
+        if (!res.has_value()) {
           co_return NativeContractBuilder::host_fn_error_conversion(
               res.error());
+        }
         co_return InvokeError{InvokeErrorCode::Deterministic};
       });
 
@@ -2517,9 +2419,10 @@ TEST_F(ProposeValidateRoundtripTest,
         uint8_t val = 10;
         auto res = co_await ctx.syscall<SyscallNo::kRetrocausalQueueInsert>(
             key, std::as_bytes(std::span(&val, 1)));
-        if (!res.has_value())
+        if (!res.has_value()) {
           co_return NativeContractBuilder::host_fn_error_conversion(
               res.error());
+        }
         co_return InvokeStatus<void>{};
       });
   std::unordered_map<int32_t, std::unique_ptr<NativeContract>> insert_cmap;
@@ -2581,9 +2484,10 @@ TEST_F(ProposeValidateRoundtripTest,
         RuntimeMemoryLength entry_len = 0;
         auto res = co_await ctx.syscall<SyscallNo::kRetrocausalQueueConsume>(
             key, false, std::span<std::byte>{}, entry_len);
-        if (!res.has_value())
+        if (!res.has_value()) {
           co_return NativeContractBuilder::host_fn_error_conversion(
               res.error());
+        }
         co_return InvokeError{InvokeErrorCode::Deterministic};
       },
       [](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
@@ -2620,9 +2524,10 @@ TEST_F(ProposeValidateRoundtripTest,
         uint8_t val = 10;
         auto res = co_await ctx.syscall<SyscallNo::kRetrocausalQueueInsert>(
             key, std::as_bytes(std::span(&val, 1)));
-        if (!res.has_value())
+        if (!res.has_value()) {
           co_return NativeContractBuilder::host_fn_error_conversion(
               res.error());
+        }
         co_return InvokeStatus<void>{};
       });
   std::unordered_map<int32_t, std::unique_ptr<NativeContract>> insert_cmap;
@@ -2701,9 +2606,10 @@ TEST_F(ProposeValidateRoundtripTest, DoctoredTryInvokeBitFalseDropsObservation)
         RuntimeMemoryLength entry_len = 0;
         auto res = co_await ctx.syscall<SyscallNo::kRetrocausalQueueConsume>(
             key, true, std::span<std::byte>{}, entry_len);
-        if (!res.has_value())
+        if (!res.has_value()) {
           co_return NativeContractBuilder::host_fn_error_conversion(
               res.error());
+        }
         co_return InvokeStatus<void>{};
       });
 
@@ -2725,9 +2631,10 @@ TEST_F(ProposeValidateRoundtripTest, DoctoredTryInvokeBitFalseDropsObservation)
         uint8_t val = 10;
         auto res = co_await ctx.syscall<SyscallNo::kRetrocausalQueueInsert>(
             key, std::as_bytes(std::span(&val, 1)));
-        if (!res.has_value())
+        if (!res.has_value()) {
           co_return NativeContractBuilder::host_fn_error_conversion(
               res.error());
+        }
         co_return InvokeStatus<void>{};
       });
   std::unordered_map<int32_t, std::unique_ptr<NativeContract>> insert_cmap;
@@ -2798,9 +2705,10 @@ TEST_F(ProposeValidateRoundtripTest,
         RuntimeMemoryLength entry_len = 0;
         auto res = co_await ctx.syscall<SyscallNo::kRetrocausalQueueConsume>(
             key, true, std::span<std::byte>{}, entry_len);
-        if (!res.has_value())
+        if (!res.has_value()) {
           co_return NativeContractBuilder::host_fn_error_conversion(
               res.error());
+        }
         co_return InvokeStatus<void>{};
       });
 
@@ -2820,9 +2728,10 @@ TEST_F(ProposeValidateRoundtripTest,
         uint8_t val = 10;
         auto res = co_await ctx.syscall<SyscallNo::kRetrocausalQueueInsert>(
             key, std::as_bytes(std::span(&val, 1)));
-        if (!res.has_value())
+        if (!res.has_value()) {
           co_return NativeContractBuilder::host_fn_error_conversion(
               res.error());
+        }
         co_return InvokeStatus<void>{};
       });
   std::unordered_map<int32_t, std::unique_ptr<NativeContract>> insert_cmap;
@@ -2875,9 +2784,10 @@ TEST_F(ProposeValidateRoundtripTest, RepeatedRevertedObservationsCountAsOne)
         RuntimeMemoryLength entry_len = 0;
         auto res = co_await ctx.syscall<SyscallNo::kRetrocausalQueueConsume>(
             key, false, std::span<std::byte>{}, entry_len);
-        if (!res.has_value())
+        if (!res.has_value()) {
           co_return NativeContractBuilder::host_fn_error_conversion(
               res.error());
+        }
         co_return InvokeError{InvokeErrorCode::Deterministic};
       });
 
@@ -2905,9 +2815,10 @@ TEST_F(ProposeValidateRoundtripTest, RepeatedRevertedObservationsCountAsOne)
         uint8_t val = 10;
         auto res = co_await ctx.syscall<SyscallNo::kRetrocausalQueueInsert>(
             key, std::as_bytes(std::span(&val, 1)));
-        if (!res.has_value())
+        if (!res.has_value()) {
           co_return NativeContractBuilder::host_fn_error_conversion(
               res.error());
+        }
         co_return InvokeStatus<void>{};
       });
   std::unordered_map<int32_t, std::unique_ptr<NativeContract>> insert_cmap;
@@ -2964,9 +2875,10 @@ TEST_F(ProposeValidateRoundtripTest, RCQRepeatedPeekPresentThenAbsentRejected)
         uint8_t val = 10;
         auto res = co_await ctx.syscall<SyscallNo::kRetrocausalQueueInsert>(
             key, std::as_bytes(std::span(&val, 1)));
-        if (!res.has_value())
+        if (!res.has_value()) {
           co_return NativeContractBuilder::host_fn_error_conversion(
               res.error());
+        }
         co_return InvokeStatus<void>{};
       },
       [&peeks_seen](
@@ -2975,15 +2887,17 @@ TEST_F(ProposeValidateRoundtripTest, RCQRepeatedPeekPresentThenAbsentRejected)
         RuntimeMemoryLength first_len = 0;
         auto first = co_await ctx.syscall<SyscallNo::kRetrocausalQueueConsume>(
             key, true, std::span<std::byte>{}, first_len);
-        if (!first.has_value())
+        if (!first.has_value()) {
           co_return NativeContractBuilder::host_fn_error_conversion(
               first.error());
+        }
         RuntimeMemoryLength second_len = 0;
         auto second = co_await ctx.syscall<SyscallNo::kRetrocausalQueueConsume>(
             key, true, std::span<std::byte>{}, second_len);
-        if (!second.has_value())
+        if (!second.has_value()) {
           co_return NativeContractBuilder::host_fn_error_conversion(
               second.error());
+        }
         peeks_seen = static_cast<uint8_t>(
             (first.value() == SyscallErrorCode::kSyscallErrorCodeNone ? 0x10
                                                                       : 0x00) |

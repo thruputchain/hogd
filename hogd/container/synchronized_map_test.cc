@@ -55,6 +55,33 @@ TEST(SynchronizedMap, BasicUsage)
   }
 }
 
+// find() then emplace() under the lock find() returned: a caller can decide
+// whether to build a value, and build one that cannot be moved, knowing the
+// key is absent.
+TEST(SynchronizedMap, EmplaceUnderTheLockFromFind)
+{
+  struct Immovable {
+    explicit Immovable(int v) : value(v) {}
+    Immovable(Immovable const &) = delete;
+    Immovable &operator=(Immovable const &) = delete;
+    int value;
+  };
+  SynchronizedMap<int, Immovable> map;
+
+  {
+    auto [found, ul] = map.find(10);
+    ASSERT_EQ(found, nullptr);
+    Immovable *placed = map.emplace(10, ul, 7);
+    ASSERT_NE(placed, nullptr);
+    EXPECT_EQ(placed->value, 7);
+    // The key is present now, so a second emplace places nothing.
+    EXPECT_EQ(map.emplace(10, ul, 8), nullptr);
+  }
+  auto [found, ul] = map.find(10);
+  ASSERT_NE(found, nullptr);
+  EXPECT_EQ(found->value, 7);
+}
+
 TEST(SynchronizedMap, Parallel)
 {
   constexpr int kThreads = 16;

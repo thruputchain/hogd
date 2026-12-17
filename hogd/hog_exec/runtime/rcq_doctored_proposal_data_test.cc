@@ -41,12 +41,6 @@ namespace hogd {
 // NOLINTNEXTLINE(misc-use-internal-linkage)
 class RcqDoctoredProposalDataTest : public ::testing::Test,
                                     public NativeContractTestFramework {
-public:
-  RcqDoctoredProposalDataTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
 protected:
   void SetUp() override
   {
@@ -115,9 +109,10 @@ protected:
           for (uint8_t val : cd) {
             auto res = co_await ctx.syscall<SyscallNo::kRetrocausalQueueInsert>(
                 key, std::as_bytes(std::span(&val, 1)));
-            if (!res.has_value())
+            if (!res.has_value()) {
               co_return NativeContractBuilder::host_fn_error_conversion(
                   res.error());
+            }
           }
           co_return InvokeStatus<void>{};
         });
@@ -194,9 +189,10 @@ TEST_F(RcqDoctoredProposalDataTest,
             co_await ctx.syscall<SyscallNo::kRetrocausalQueueConsume>(
                 key, false, std::as_writable_bytes(std::span(consumed)),
                 consumed_len);
-        if (!consume_res.has_value())
+        if (!consume_res.has_value()) {
           co_return NativeContractBuilder::host_fn_error_conversion(
               consume_res.error());
+        }
         consumed.resize(consumed_len);
 
         QueueEntry peeked;
@@ -206,9 +202,10 @@ TEST_F(RcqDoctoredProposalDataTest,
             co_await ctx.syscall<SyscallNo::kRetrocausalQueueConsume>(
                 key, true, std::as_writable_bytes(std::span(peeked)),
                 peeked_len);
-        if (!peek_res.has_value())
+        if (!peek_res.has_value()) {
           co_return NativeContractBuilder::host_fn_error_conversion(
               peek_res.error());
+        }
         peeked.resize(peeked_len);
 
         if (consume_res.value() != SyscallErrorCode::kSyscallErrorCodeNone ||
@@ -474,15 +471,17 @@ TEST_F(RcqDoctoredProposalDataTest, PermExclusiveWriteBlocksConcurrentRCQInsert)
         RuntimeMemoryLength peek_len = 0;
         auto peek = co_await ctx.syscall<SyscallNo::kRetrocausalQueueConsume>(
             key, true, std::span<std::byte>{}, peek_len);
-        if (!peek.has_value())
+        if (!peek.has_value()) {
           co_return NativeContractBuilder::host_fn_error_conversion(
               peek.error());
+        }
         uint8_t val = 10;
         auto ins = co_await ctx.syscall<SyscallNo::kRetrocausalQueueInsert>(
             key, std::as_bytes(std::span(&val, 1)));
-        if (!ins.has_value())
+        if (!ins.has_value()) {
           co_return NativeContractBuilder::host_fn_error_conversion(
               ins.error());
+        }
         co_return InvokeStatus<void>{};
       });
 
@@ -583,9 +582,10 @@ TEST_F(RcqDoctoredProposalDataTest,
         RuntimeMemoryLength peek_len = 0;
         auto peek = co_await ctx.syscall<SyscallNo::kRetrocausalQueueConsume>(
             key, true, std::span<std::byte>{}, peek_len);
-        if (!peek.has_value())
+        if (!peek.has_value()) {
           co_return NativeContractBuilder::host_fn_error_conversion(
               peek.error());
+        }
         co_return InvokeStatus<void>{};
       });
 
@@ -717,9 +717,10 @@ TEST_F(RcqDoctoredProposalDataTest,
         RuntimeMemoryLength peek_len = 0;
         auto peek = co_await ctx.syscall<SyscallNo::kRetrocausalQueueConsume>(
             key, true, std::span<std::byte>{}, peek_len);
-        if (!peek.has_value())
+        if (!peek.has_value()) {
           co_return NativeContractBuilder::host_fn_error_conversion(
               peek.error());
+        }
         co_return InvokeStatus<void>{};
       });
 
@@ -834,9 +835,10 @@ TEST_F(RcqDoctoredProposalDataTest,
         auto peek = co_await ctx.syscall<SyscallNo::kRetrocausalQueueConsume>(
             key, true, std::as_writable_bytes(std::span(&peeked, 1)),
             peeked_len);
-        if (!peek.has_value())
+        if (!peek.has_value()) {
           co_return NativeContractBuilder::host_fn_error_conversion(
               peek.error());
+        }
 
         if (peek.value() == SyscallErrorCode::kSyscallErrorCodeNone &&
             peeked_len == 1 && peeked == kForgedVal) {
@@ -961,7 +963,7 @@ TEST_F(RcqDoctoredProposalDataTest,
   entry.push_back(10);
 
   // TX_A: RCQ insert {10} with ExclusiveLock — commits.
-  auto tx_a = make_new_per_tx_db_proxy(UINT64_MAX);
+  auto tx_a = make_new_per_tx_db_proxy();
   {
     StorageDelta delta(StorageDeltaType::kDeltaTypeRetrocausalQueue);
     delta.retrocausal_queue().insert =
@@ -975,10 +977,12 @@ TEST_F(RcqDoctoredProposalDataTest,
 
   // TX_B: try to consume {10} from the same key — must fail because
   // TX_A holds a permanent exclusive lock.
-  auto tx_b = make_new_per_tx_db_proxy(UINT64_MAX);
+  auto tx_b = make_new_per_tx_db_proxy();
   {
     StorageDelta delta(StorageDeltaType::kDeltaTypeRetrocausalQueue);
-    delta.retrocausal_queue().consume = RetrocausalQueueConsumeDelta{
+    delta.retrocausal_queue()
+        .consume.status(RetrocausalQueueConsume::kRcqConsume)
+        .delta() = RetrocausalQueueConsumeDelta{
         .past_block_consume = {.max_fully_consumed_block_number = 0,
                                .partial_consumed_number = 0},
         .current_block_consumed = {entry}};
@@ -993,7 +997,7 @@ TEST_F(RcqDoctoredProposalDataTest,
 
   // TX_C: try to push an observation-only delta (what a doctored
   // validator would attempt) — must also fail.
-  auto tx_c = make_new_per_tx_db_proxy(UINT64_MAX);
+  auto tx_c = make_new_per_tx_db_proxy();
   {
     StorageDelta delta(StorageDeltaType::kDeltaTypeRetrocausalQueue);
     delta.retrocausal_queue().observed_concurrent_entries = {entry};
@@ -1026,7 +1030,7 @@ TEST_F(RcqDoctoredProposalDataTest,
   entry.push_back(10);
 
   // TX_A: RCQ insert {10} with ExclusiveLock — commits.
-  auto tx_a = make_new_per_tx_db_proxy(UINT64_MAX);
+  auto tx_a = make_new_per_tx_db_proxy();
   {
     StorageDelta delta(StorageDeltaType::kDeltaTypeRetrocausalQueue);
     delta.retrocausal_queue().insert =
@@ -1041,7 +1045,7 @@ TEST_F(RcqDoctoredProposalDataTest,
   // TX_B: observation-only delta claiming to have seen {10} from the
   // concurrent entries.  This is what remains after a reverted consume
   // frame — the destructive consume is gone but the observation persists.
-  auto tx_b = make_new_per_tx_db_proxy(UINT64_MAX);
+  auto tx_b = make_new_per_tx_db_proxy();
   {
     StorageDelta delta(StorageDeltaType::kDeltaTypeRetrocausalQueue);
     delta.retrocausal_queue().observed_concurrent_entries = {entry};
@@ -1077,7 +1081,7 @@ TEST_F(RcqDoctoredProposalDataTest,
 
   // TX_B commits first: observation-only delta claiming {10} exists
   // as a concurrent entry.
-  auto tx_b = make_new_per_tx_db_proxy(UINT64_MAX);
+  auto tx_b = make_new_per_tx_db_proxy();
   {
     StorageDelta delta(StorageDeltaType::kDeltaTypeRetrocausalQueue);
     delta.retrocausal_queue().observed_concurrent_entries = {entry};
@@ -1090,7 +1094,7 @@ TEST_F(RcqDoctoredProposalDataTest,
 
   // TX_A: RCQ insert {10} with ExclusiveLock — must fail because
   // TX_B already holds a non-exclusive ref on the key.
-  auto tx_a = make_new_per_tx_db_proxy(UINT64_MAX);
+  auto tx_a = make_new_per_tx_db_proxy();
   {
     StorageDelta delta(StorageDeltaType::kDeltaTypeRetrocausalQueue);
     delta.retrocausal_queue().insert =
@@ -1129,7 +1133,7 @@ TEST_F(RcqDoctoredProposalDataTest,
   entry.push_back(10);
 
   // TX_A: RCQ insert {10} with ExclusiveLock — commits.
-  auto tx_a = make_new_per_tx_db_proxy(UINT64_MAX);
+  auto tx_a = make_new_per_tx_db_proxy();
   {
     StorageDelta delta(StorageDeltaType::kDeltaTypeRetrocausalQueue);
     delta.retrocausal_queue().insert =
@@ -1144,10 +1148,12 @@ TEST_F(RcqDoctoredProposalDataTest,
   // TX_B: destructive consume of {10} + observation.  This is the delta
   // shape produced by a non-peek retrocausal_queue_consume that finds a
   // concurrent entry.
-  auto tx_b = make_new_per_tx_db_proxy(UINT64_MAX);
+  auto tx_b = make_new_per_tx_db_proxy();
   {
     StorageDelta delta(StorageDeltaType::kDeltaTypeRetrocausalQueue);
-    delta.retrocausal_queue().consume = RetrocausalQueueConsumeDelta{
+    delta.retrocausal_queue()
+        .consume.status(RetrocausalQueueConsume::kRcqConsume)
+        .delta() = RetrocausalQueueConsumeDelta{
         .past_block_consume = {.max_fully_consumed_block_number = 0,
                                .partial_consumed_number = 0},
         .current_block_consumed = {entry}};
@@ -1203,9 +1209,10 @@ TEST_F(RcqDoctoredProposalDataTest,
         RuntimeMemoryLength entry_len = 0;
         auto res = co_await ctx.syscall<SyscallNo::kRetrocausalQueueConsume>(
             key, false, std::span<std::byte>{}, entry_len);
-        if (!res.has_value())
+        if (!res.has_value()) {
           co_return NativeContractBuilder::host_fn_error_conversion(
               res.error());
+        }
         co_return InvokeStatus<void>{};
       });
 
@@ -1278,7 +1285,7 @@ TEST_F(RcqDoctoredProposalDataTest,
   entry_c.push_back(30);
 
   // TX_EXCL: RCQ insert with ExclusiveLock — commits.
-  auto tx_excl = make_new_per_tx_db_proxy(UINT64_MAX);
+  auto tx_excl = make_new_per_tx_db_proxy();
   {
     StorageDelta delta(StorageDeltaType::kDeltaTypeRetrocausalQueue);
     delta.retrocausal_queue().insert =
@@ -1292,7 +1299,7 @@ TEST_F(RcqDoctoredProposalDataTest,
 
   // Three independent observers — all must fail.
   for (auto const &obs_entry : {entry_a, entry_b, entry_c}) {
-    auto tx = make_new_per_tx_db_proxy(UINT64_MAX);
+    auto tx = make_new_per_tx_db_proxy();
     StorageDelta delta(StorageDeltaType::kDeltaTypeRetrocausalQueue);
     delta.retrocausal_queue().observed_concurrent_entries = {obs_entry};
     tx.add_delta(addrkey, std::move(delta),
@@ -1323,7 +1330,7 @@ TEST_F(RcqDoctoredProposalDataTest,
 
   // Block 1: insert {10} into RCQ (no exclusive lock, normal insert).
   {
-    auto tx = make_new_per_tx_db_proxy(UINT64_MAX);
+    auto tx = make_new_per_tx_db_proxy();
     StorageDelta delta(StorageDeltaType::kDeltaTypeRetrocausalQueue);
     delta.retrocausal_queue().insert =
         RetrocausalQueueInsertDelta{.added_entries = {entry}};
@@ -1338,7 +1345,7 @@ TEST_F(RcqDoctoredProposalDataTest,
   // Block 2: TX_EXCL does a perm-exclusive bytestring write on the
   // same key (type change from RCQ to bytestring).
   {
-    auto tx = make_new_per_tx_db_proxy(UINT64_MAX);
+    auto tx = make_new_per_tx_db_proxy();
     tx.add_delta(addrkey, make_bytestring_delta("excl"),
                  std::to_underlying(StorageDeltaFlags::ExclusiveLock));
     auto r = tx.try_push_current_subtransaction()();
@@ -1350,9 +1357,11 @@ TEST_F(RcqDoctoredProposalDataTest,
   // Must fail at the ItemLock level (perm-exclusive) before reaching
   // the DAO read path in RetrocausalQueueLock::try_atomic_change_lock.
   {
-    auto tx = make_new_per_tx_db_proxy(UINT64_MAX);
+    auto tx = make_new_per_tx_db_proxy();
     StorageDelta delta(StorageDeltaType::kDeltaTypeRetrocausalQueue);
-    delta.retrocausal_queue().consume = RetrocausalQueueConsumeDelta{
+    delta.retrocausal_queue()
+        .consume.status(RetrocausalQueueConsume::kRcqConsume)
+        .delta() = RetrocausalQueueConsumeDelta{
         .past_block_consume = {.max_fully_consumed_block_number = 1,
                                .partial_consumed_number = 1},
         .current_block_consumed = {}};
@@ -1367,7 +1376,7 @@ TEST_F(RcqDoctoredProposalDataTest,
 
   // TX_C: observation-only on the same key — also blocked.
   {
-    auto tx = make_new_per_tx_db_proxy(UINT64_MAX);
+    auto tx = make_new_per_tx_db_proxy();
     StorageDelta delta(StorageDeltaType::kDeltaTypeRetrocausalQueue);
     delta.retrocausal_queue().observed_concurrent_entries = {entry};
     tx.add_delta(addrkey, std::move(delta),
@@ -1403,9 +1412,10 @@ TEST_F(RcqDoctoredProposalDataTest,
           RuntimeMemoryLength entry_len = 0;
           auto res = co_await ctx.syscall<SyscallNo::kRetrocausalQueueConsume>(
               key, false, std::span<std::byte>{}, entry_len);
-          if (!res.has_value())
+          if (!res.has_value()) {
             co_return NativeContractBuilder::host_fn_error_conversion(
                 res.error());
+          }
           if (res.value() != SyscallErrorCode::kSyscallErrorCodeNone)
             co_return InvokeError{InvokeErrorCode::Deterministic};
           ++consumes_succeeded;

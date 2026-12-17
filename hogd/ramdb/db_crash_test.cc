@@ -243,9 +243,10 @@ dump_metrics(Database &db, Shared &shared)
     }
 
     info("== begin delta metrics ==");
-    for (MetricSample &sample : diff)
+    for (MetricSample &sample : diff) {
       info("Δ {} {} {} {}/s", ns, sample.key, sample.val,
            print_iec_bytes(sample.val, true));
+    }
     info("== end delta metrics ==");
   }
 
@@ -337,10 +338,12 @@ do_child(std::string_view path, Shared &shared)
         lsn = snap_start_ret->first;
 
         shared.most_recent_snapshot_end_lsn = lsn;
-        if (shared.snapshots_until_full == 0)
+        if (shared.snapshots_until_full == 0) {
           shared.snapshots_until_full = kIncrementalSnapshots;
-        else
+        }
+        else {
           shared.snapshots_until_full--;
+        }
 
         info("sync_and_snapshot start took {:.2f} ms", timer.elapsed() * 1000);
 
@@ -380,9 +383,10 @@ do_parent(pid_t child_pid, Shared &shared)
   // for large dbs, rechecking that all of the keys have the expected values
   // can take a long time. so don't start the countdown to fault injection
   // until the start up phase is done to ensure some progress per crash.
-  while (shared.starting_up)
+  while (shared.starting_up) {
     // NOLINTNEXTLINE(misc-include-cleaner)
     std::this_thread::sleep_for(1s);
+  }
 
   info("child has started up");
 
@@ -412,9 +416,10 @@ dead:
     std::exit(exit_status);
   }
 
-  if (shared.starting_up)
+  if (shared.starting_up) {
     panic("child didn't make it through startup before injected crash; exiting "
           "testing");
+  }
 
   info("restarting child");
 }
@@ -473,10 +478,12 @@ main(int argc, char *argv[]) // NOLINT(bugprone-exception-escape)
     if (pid == -1)
       hogd::panic("failed to create child process");
 
-    if (pid == 0)
+    if (pid == 0) {
       hogd::do_child(path, shared); // never returns
-    else
+    }
+    else {
       hogd::do_parent(pid, shared); // returns to recover or exits if done.
+    }
   }
 
   std::unreachable();
