@@ -22,7 +22,6 @@
 #include "transaction_trace.hh"
 #include "types.hh"
 #include "x23/cleanup.h"
-#include "x23/vec.h"
 #include <algorithm>
 #include <expected>
 #include <limits>
@@ -33,12 +32,10 @@
 
 namespace hogd {
 
-namespace {
-
-// Serializes [items] into [out], leaving it null when there are none.
-template<typename T>
+template<typename Items>
 std::expected<void, TestFFIErrorCode>
-serialize_unless_empty(x23::Vec<T> const &items, FFIDataBuffer &out) noexcept
+SyscallHandlerContext::serialize_unless_empty(Items const &items,
+                                              FFIDataBuffer &out) noexcept
 {
   if (items.empty()) {
     return {};
@@ -50,8 +47,6 @@ serialize_unless_empty(x23::Vec<T> const &items, FFIDataBuffer &out) noexcept
   out = s.value();
   return {};
 }
-
-} // namespace
 
 // One definition for the whole program; see the declaration for why it is not
 // inline in the header.
@@ -715,8 +710,7 @@ SyscallHandlerContext::finish_mock_invocation_frame(
 
   // Only return emissions when the frame succeeded; failed or reverted
   // frames discard them.
-  bool frame_succeeded =
-      invoke_error_code == InvokeErrorCode::None && !manually_reverted;
+  bool frame_succeeded = status_code.has_value() && !manually_reverted;
   if (frame_succeeded) {
     if (auto s =
             serialize_unless_empty(frame_emissions.events, serialized_events);

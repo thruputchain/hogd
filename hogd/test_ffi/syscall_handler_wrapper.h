@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstring>
 #include <exception>
+#include <expected>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -332,6 +333,11 @@ private:
         .ffi_error_code = code,
     };
   };
+
+  // Serializes [items] into [out], leaving it null when there are none.
+  template<typename Items>
+  static std::expected<void, TestFFIErrorCode>
+  serialize_unless_empty(Items const &items, FFIDataBuffer &out) noexcept;
 
   // A frame-open failure with no verdict: only validate_new_invocation()
   // produces one.
