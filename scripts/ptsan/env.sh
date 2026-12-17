@@ -5,7 +5,7 @@
 
 # Aarno Labs' LLVM fork and the release hogd is built against.
 : "${HOGD_PTSAN_REPO:=https://github.com/Aarno-Labs/PointerTagSanitizer}"
-: "${HOGD_PTSAN_REF:=0.4.0}"
+: "${HOGD_PTSAN_REF:=0.5.1}"
 
 # Outside the hogd tree by default: the checkout is 3 GB and the build larger,
 # and neither changes with the hogd commit.

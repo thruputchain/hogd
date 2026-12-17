@@ -4,7 +4,7 @@
 # compiles with: Aarno Labs' fork of LLVM, with clang, lld, the PTSan runtime,
 # and the libc++ built to accept tagged pointers. See docs/ptsan.md.
 #
-# The build is a full clang and takes an hour or two on a few cores. It is
+# The build is a full clang and takes about half an hour on four cores. It is
 # incremental: rerunning continues where a previous run stopped.
 
 set -euo pipefail
@@ -42,16 +42,6 @@ if [ ! -d "${HOGD_PTSAN_SRC}/llvm" ]; then
   git clone --depth 1 --branch "${HOGD_PTSAN_REF}" "${HOGD_PTSAN_REPO}" "${HOGD_PTSAN_SRC}"
 fi
 echo "PTSan source: ${HOGD_PTSAN_SRC} at $(git -C "${HOGD_PTSAN_SRC}" rev-parse --short=12 HEAD)"
-
-# Fixes hogd needs on top of that release; each patch says what it fixes.
-for patch in "${SCRIPT_DIR}"/patches/*.patch; do
-  if git -C "${HOGD_PTSAN_SRC}" apply --reverse --check "${patch}" 2>/dev/null; then
-    echo "already applied: $(basename "${patch}")"
-  else
-    git -C "${HOGD_PTSAN_SRC}" apply "${patch}"
-    echo "applied: $(basename "${patch}")"
-  fi
-done
 
 # PTSan.cmake is upstream's configuration. On top of it:
 #  - lld, because hogd links with -fuse-ld=lld and the linker has to match the

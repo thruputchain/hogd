@@ -65,6 +65,9 @@ string(REPLACE "-O0" "-O1" CMAKE_CXX_FLAGS_DEBUG "${CMAKE_CXX_FLAGS_DEBUG}")
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
   set(BLAKE3_SIMD_TYPE "x86-intrinsics" CACHE STRING "" FORCE)
 endif()
+# mldsa-native's AVX2 backends are assembly too. Without them it builds its
+# portable C code.
+set(HOGD_MLDSA_NATIVE OFF CACHE BOOL "" FORCE)
 # PTSan interposes malloc itself, and the distribution's compression and
 # io_uring libraries are uninstrumented. RocksDB is built without them, so a
 # database written by a PTSan binary is uncompressed.
@@ -111,9 +114,9 @@ find_package(OpenSSL REQUIRED)
 # hogd_ptsan_disable_ipo() turns interprocedural optimization off for every
 # target defined so far in `dir` and below. Call it once all targets exist.
 #
-# PTSan 0.4.0 does not work under LTO. In a ThinLTO compile its pass runs
-# before coroutines are lowered and stops on llvm.coro.id, and a full-LTO link
-# crashes lld.
+# For clang, CMake's interprocedural optimization is ThinLTO, which PTSan does
+# not support: in a ThinLTO compile its pass runs before coroutines are
+# lowered and stops on llvm.coro.id.
 function(hogd_ptsan_disable_ipo dir)
   get_property(targets DIRECTORY "${dir}" PROPERTY BUILDSYSTEM_TARGETS)
   foreach(target IN LISTS targets)

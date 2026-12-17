@@ -2,10 +2,10 @@
 
 [PointerTagSanitizer](https://github.com/Aarno-Labs/PointerTagSanitizer)
 (PTSan) is Aarno Labs' memory-safety sanitizer. It stores an object ID in the
-upper 16 bits of every pointer and checks each access against the bounds of
-the object the pointer was derived from. Unlike AddressSanitizer, it reports
-an access that leaves its own object and lands inside another live one. It
-also reports use after free, double free, and invalid free. The
+upper bits of every pointer and checks each access against the bounds of the
+object the pointer was derived from. Unlike AddressSanitizer, it reports an
+access that leaves its own object and lands inside another live one. It also
+reports use after free, double free, and invalid free. The
 [paper](https://arxiv.org/abs/2607.19246) describes the design.
 
 PTSan is not part of LLVM. It is a fork of LLVM, so a PTSan build of hogd
@@ -14,9 +14,8 @@ option adapts hogd to it. Only Linux on x86-64 has been tried.
 
 ## Building and running
 
-Build the toolchain once. This clones PTSan 0.4.0 (LLVM 23.1.5), applies the
-patches in `scripts/ptsan/patches`, and builds clang. It takes about 35
-minutes on 4 cores and 7 GB of disk:
+Build the toolchain once. This clones PTSan 0.5.1 (LLVM 23.1.5) and builds
+clang, unmodified. It takes about half an hour on 4 cores and 4.5 GB of disk:
 
 ```sh
 ./scripts/ptsan/build-toolchain.sh
@@ -34,10 +33,10 @@ ctest --test-dir build/ptsan --output-on-failure
 
 `build.sh` takes the options of `scripts/build.sh`. Compiling with PTSan takes
 about 2.5 times as long as without, and the pass is slower still on large
-coroutine code: `hog_devnode_node.cc` takes 13 minutes and 5 GB of memory.
+coroutine code: `hog_devnode_node.cc` takes 12 minutes and 5 GB of memory.
 The large test files need about 3.5 GB each, with or without PTSan, so choose
 `-j` to fit. Building everything is about 11 hours of compile time, a little
-under four hours with `-j3`, and 5 GB of disk.
+under four hours with `-j3`, and 7 GB of disk.
 
 A PTSan binary reports a bad access and exits with status 1:
 
@@ -66,15 +65,16 @@ code PTSan did not instrument; see the next section.
 `cmake/ptsan.cmake` holds the build changes, each with its reason. In short:
 
 - Everything is compiled and linked with `--config=ptsan-glibc.cfg`, which the
-  toolchain build generates. It turns on `-fsanitize=ptsan` and selects the
-  PTSan libc++.
+  toolchain build generates. It turns on `-fsanitize=ptsan`, selects the PTSan
+  libc++, and links the system's glibc behind PTSan's wrapper functions.
 - Debug builds use `-O1`, because PTSan does not support `-O0`.
-- Interprocedural optimization is off. PTSan 0.4.0 fails under both ThinLTO
-  and full LTO.
-- BLAKE3 uses its C intrinsics backend rather than assembly, and RocksDB is
-  built without jemalloc, liburing, and compression. The indexer therefore
-  stores its database uncompressed. A PTSan binary has not been tried on a
-  database that a regular build wrote; RocksDB without LZ4 should refuse it.
+- Interprocedural optimization is off. For clang that is ThinLTO, which PTSan
+  does not support.
+- BLAKE3 uses its C intrinsics backend and ML-DSA its portable C code rather
+  than assembly. RocksDB is built without jemalloc, liburing, and compression.
+  The indexer therefore stores its database uncompressed. A PTSan binary has
+  not been tried on a database that a regular build wrote; RocksDB without LZ4
+  should refuse it.
 
 Code that the PTSan compiler did not build cannot be handed a tagged pointer,
 and memory it allocates must not come back tagged. hogd calls three such
@@ -97,9 +97,12 @@ not know, add a shim. `libc_shims.cc` says how to list the libc candidates.
 With 16-bit IDs PTSan tracks at most 65,535 live objects. Beyond that, new
 objects share one fallback ID and are not checked. An idle `hog-devnode` that
 has run a handful of transactions holds about 23,000; a node under load has
-not been measured. `-DHOGD_PTSAN_CONFIG=ptsan-glibc-id32.cfg` selects PTSan's
-32-bit IDs instead, but hogd has not been built that way, and the first patch
-below does not cover it.
+not been measured.
+
+PTSan's 32-bit IDs lift that limit, but an object of 2 GiB or more stops the
+program (`PTSan ID32 cannot represent objects of 2 GiB or larger`), and
+`hog-devnode` maps its ramdb arena, 15 GiB by default, as one object. hogd
+has not been built with `-DHOGD_PTSAN_CONFIG=ptsan-glibc-id32.cfg`.
 
 `hogd::TaggedPointer` keeps its tag in the pointer bits PTSan uses, so the two
 cannot be combined. Nothing but the class's own test uses it, and that test
@@ -108,30 +111,21 @@ is skipped under PTSan.
 The test FFI library (`ENABLE_TEST_FFI`) and the benchmarks have not been
 built with PTSan.
 
-## PTSan 0.4.0 defects
+## PTSan 0.5.1 defects
 
-hogd runs into these. The first two are fixed by patches to the toolchain,
-since nothing in hogd can avoid them. The rest are worked around in the tree,
-and each workaround can go once a PTSan release fixes the defect.
+hogd runs into these, and works around each in the tree. All but the last
+concern the system's glibc behind PTSan's wrappers. PTSan 0.5 deprecates that
+configuration in favor of a glibc it compiles itself, so they are not expected
+to be fixed.
 
-- PTSan reports valid accesses of the form `begin[(end - begin) - 1]`, which
-  is how `x23::Vec::back()` reads its last element. The optimizer turns the
-  address into a GEP whose base is the literal -1, and PTSan takes the
-  object ID from that literal.
-  (`scripts/ptsan/patches/0001-ptsan-literal-gep-base.patch`)
-- Compilation stops with `Size should not be negative!` at a `memcpy` or
-  `memset` whose constant length has the top bit set. `v.resize(v.size() - 4)`
-  on a `std::vector` inlines to one.
-  (`scripts/ptsan/patches/0002-ptsan-huge-constant-size.patch`)
 - A `thread_local` object with a destructor crashes at first use, because
   glibc's `__cxa_thread_atexit_impl` gets tagged memory from PTSan's
   allocator. `fdopendir` fails the same way, and with it
   `std::filesystem::remove_all`. (`libc_shims.cc`)
 - `fchmodat`, `symlink`, `faccessat`, `fread_unlocked`, `madvise`, `msync`,
-  `posix_madvise`, `sched_setscheduler`, `wcscasecmp`, `CPU_COUNT`, and the
-  pointer argument of `fcntl` reach glibc still tagged. So
-  `std::filesystem::permissions` and `create_symlink` fail with `EFAULT`,
-  RocksDB can neither lock its database directory nor read its files, and
+  `posix_madvise`, `sched_setscheduler`, `wcscasecmp`, and `CPU_COUNT` reach
+  glibc with their pointers still tagged. So `std::filesystem::permissions`
+  and `create_symlink` fail with `EFAULT`, RocksDB cannot read its files, and
   GoogleTest crashes when it compares wide strings. (`libc_shims.cc`)
 - Memory from `aligned_alloc` has no object ID, and PTSan checks no access to
   it. The C++ runtime implements over-aligned `operator new` with it, so that
@@ -140,3 +134,6 @@ and each workaround can go once a PTSan release fixes the defect.
   from a direct `aligned_alloc` call stays unchecked: the runtime allocates
   exceptions that way too, and the system unwinder has to be able to read
   them.
+- A ThinLTO compile of a coroutine stops in the PTSan pass with `Unhandled
+  pointer-manipulating intrinsic`, which is why interprocedural optimization
+  is off. This one does not depend on the C library.
