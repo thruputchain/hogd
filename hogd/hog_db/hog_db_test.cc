@@ -5396,8 +5396,7 @@ TEST_F(HogDbTest, ContractRefcountCountsSharedDeploymentOnce)
   StorageLongHash base_hash = db_.compute_full_db_hash();
   PerThreadARC<BlockTX> block_tx(
       db_, cost_model_, background_commit_worker_, 1,
-      BlockExecutionMode::kBlockExecutionModeProposal,
-      static_cast<uint32_t>(kMaxSavepointDepth));
+      BlockExecutionMode::kBlockExecutionModeProposal, NetworkConfigParams{});
 
   ASSERT_TRUE(block_tx.try_acquire_reference());
   InvokeTX itx_a(block_tx);
@@ -5433,8 +5432,7 @@ TEST_F(HogDbTest, ContractRefcountIgnoresAbortedDeployment)
   StorageLongHash base_hash = db_.compute_full_db_hash();
   PerThreadARC<BlockTX> block_tx(
       db_, cost_model_, background_commit_worker_, 1,
-      BlockExecutionMode::kBlockExecutionModeProposal,
-      static_cast<uint32_t>(kMaxSavepointDepth));
+      BlockExecutionMode::kBlockExecutionModeProposal, NetworkConfigParams{});
 
   ASSERT_TRUE(block_tx.try_acquire_reference());
   InvokeTX itx_a(block_tx);
@@ -5477,8 +5475,7 @@ TEST_F(HogDbTest, ContractRefcountSetupAllocationFailureIsInternal)
   for (int nth = 0;; ++nth) {
     PerThreadARC<BlockTX> block_tx(
         db_, cost_model_, background_commit_worker_, 1,
-        BlockExecutionMode::kBlockExecutionModeProposal,
-        static_cast<uint32_t>(kMaxSavepointDepth));
+        BlockExecutionMode::kBlockExecutionModeProposal, NetworkConfigParams{});
 
     std::optional<HogDbStatus<void>> bumped;
     bool threw = false;
@@ -5524,8 +5521,7 @@ TEST_F(HogDbTest, ContractRefcountCountsConcurrentDeployments)
   StorageLongHash base_hash = db_.compute_full_db_hash();
   PerThreadARC<BlockTX> block_tx(
       db_, cost_model_, background_commit_worker_, 1,
-      BlockExecutionMode::kBlockExecutionModeProposal,
-      static_cast<uint32_t>(kMaxSavepointDepth));
+      BlockExecutionMode::kBlockExecutionModeProposal, NetworkConfigParams{});
 
   std::latch start{1};
   std::atomic<size_t> failures{0};
