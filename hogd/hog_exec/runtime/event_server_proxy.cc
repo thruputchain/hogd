@@ -17,7 +17,6 @@
 #include "x23/async.h"
 #include "x23/cpumap.h"
 #include "x23/sockio.h"
-#include "x23/vec.h"
 
 namespace hogd {
 
@@ -78,17 +77,16 @@ EventServerProxy::close_block(BlockID block_id)
 }
 
 x23::Async<SystemStatus<void>>
-EventServerProxy::emit_event(
-    BlockID block_id, TransactionID tx_id, TxEventLog const &tx_event_log,
-    ProposedTransaction const &proposed_tx,
-    x23::Vec<OutboundMessage> const & /*outbound_messages*/)
+EventServerProxy::emit_event(BlockID block_id, TransactionID tx_id,
+                             TxEventLog const &tx_event_log,
+                             ProposedTransaction const &proposed_tx,
+                             OutboundMessageBatch const &outbound_messages)
 {
-  // TODO(geoff): send outbound_messages (thruput-protocol#309).
   RPCError r = RPCError::kRPCNone;
   try {
     r = co_await client_.eventexecutor_emit_event(block_id, tx_id, tx_event_log,
                                                   proposed_tx,
-                                                  OutboundMessageBatch{});
+                                                  outbound_messages);
   } catch (std::exception const &e) {
     // Contain any throw (RPC error or bad_alloc): on this detached coroutine an
     // uncaught throw would terminate the executor (#2857). The diagnostic can
@@ -107,7 +105,7 @@ EventServerProxy::emit_event(
 x23::Async<SystemStatus<void>>
 PerTransactionEventServerProxy::emit_events(
     TxEventLog const &tx_event_log, ProposedTransaction const &proposed_tx,
-    x23::Vec<OutboundMessage> const &outbound_messages)
+    OutboundMessageBatch const &outbound_messages)
 {
   if (emitted_event_) {
     co_return SystemStatus<void>{SystemError{SystemErrorCode::Unrecoverable}};

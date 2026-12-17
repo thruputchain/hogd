@@ -69,7 +69,7 @@ struct TxEmissions {
   };
 
   x23::Vec<TxEmittedEvent> events;
-  x23::Vec<OutboundMessage> outbound_messages;
+  OutboundMessageBatch outbound_messages;
 
   Mark mark() const
   {
@@ -83,10 +83,9 @@ struct TxEmissions {
     return TxEmissions{
         .events = x23::Vec<TxEmittedEvent>(events.begin() + from.events,
                                            events.end()),
-        .outbound_messages =
-            x23::Vec<OutboundMessage>(outbound_messages.begin() +
-                                          from.outbound_messages,
-                                      outbound_messages.end()),
+        .outbound_messages = OutboundMessageBatch(outbound_messages.begin() +
+                                                      from.outbound_messages,
+                                                  outbound_messages.end()),
     };
   }
 
