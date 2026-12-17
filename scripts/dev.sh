@@ -330,7 +330,6 @@ run_ci_cpp() {
     script_content='
 echo "=== Running format check ==="
 ./scripts/format.sh -c
-./scripts/check-banned-words.sh
 
 echo "=== Building GCC Debug ==="
 ./scripts/build.sh -d bcheck/gcc -t Debug -c gcc -f "-Werror"

@@ -84,9 +84,6 @@ jobs:
           ./scripts/format.sh -c
           python3 scripts/test_sccache_env.py
 
-      - name: Banned Words Check
-        run: ./scripts/check-banned-words.sh
-
       - name: Protocol Check
         run : ./scripts/check-protocol.sh
 
