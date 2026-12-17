@@ -312,22 +312,20 @@ GenTs::xdr_doc(const Declaration &d, const string &base, bool is_typedef)
   if (!d.bound.empty() && !std::isdigit(d.bound[0]))
     linked_bound = "{@link " + d.bound + "}";
 
-  // The suffix starts with an em-dash, escaped so this file passes
-  // scripts/check-banned-words.sh; the generated TypeScript is unchanged.
   switch (d.qual) {
   case Declaration::kArray:
     decl = std::format("{} {}[{}]", base, d.id, d.bound);
-    suffix = std::format(" \u2014 exactly {} {}", linked_bound, unit);
+    suffix = std::format(" (exactly {} {})", linked_bound, unit);
     break;
   case Declaration::kVec:
     decl = std::format("{} {}<{}>", base, d.id, d.bound);
     if (!d.bound.empty())
-      suffix = std::format(" \u2014 max {} {}", linked_bound, unit);
+      suffix = std::format(" (max {} {})", linked_bound, unit);
     break;
   case Declaration::kString:
     decl = std::format("string {}<{}>", d.id, d.bound);
     if (!d.bound.empty())
-      suffix = std::format(" \u2014 max {} {}", linked_bound, unit);
+      suffix = std::format(" (max {} {})", linked_bound, unit);
     break;
   default:
     return {};
