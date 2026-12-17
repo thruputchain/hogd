@@ -109,9 +109,10 @@ protected:
           for (uint8_t val : cd) {
             auto res = co_await ctx.syscall<SyscallNo::kRetrocausalQueueInsert>(
                 key, std::as_bytes(std::span(&val, 1)));
-            if (!res.has_value())
+            if (!res.has_value()) {
               co_return NativeContractBuilder::host_fn_error_conversion(
                   res.error());
+            }
           }
           co_return InvokeStatus<void>{};
         });
@@ -188,9 +189,10 @@ TEST_F(RcqDoctoredProposalDataTest,
             co_await ctx.syscall<SyscallNo::kRetrocausalQueueConsume>(
                 key, false, std::as_writable_bytes(std::span(consumed)),
                 consumed_len);
-        if (!consume_res.has_value())
+        if (!consume_res.has_value()) {
           co_return NativeContractBuilder::host_fn_error_conversion(
               consume_res.error());
+        }
         consumed.resize(consumed_len);
 
         QueueEntry peeked;
@@ -200,9 +202,10 @@ TEST_F(RcqDoctoredProposalDataTest,
             co_await ctx.syscall<SyscallNo::kRetrocausalQueueConsume>(
                 key, true, std::as_writable_bytes(std::span(peeked)),
                 peeked_len);
-        if (!peek_res.has_value())
+        if (!peek_res.has_value()) {
           co_return NativeContractBuilder::host_fn_error_conversion(
               peek_res.error());
+        }
         peeked.resize(peeked_len);
 
         if (consume_res.value() != SyscallErrorCode::kSyscallErrorCodeNone ||
@@ -468,15 +471,17 @@ TEST_F(RcqDoctoredProposalDataTest, PermExclusiveWriteBlocksConcurrentRCQInsert)
         RuntimeMemoryLength peek_len = 0;
         auto peek = co_await ctx.syscall<SyscallNo::kRetrocausalQueueConsume>(
             key, true, std::span<std::byte>{}, peek_len);
-        if (!peek.has_value())
+        if (!peek.has_value()) {
           co_return NativeContractBuilder::host_fn_error_conversion(
               peek.error());
+        }
         uint8_t val = 10;
         auto ins = co_await ctx.syscall<SyscallNo::kRetrocausalQueueInsert>(
             key, std::as_bytes(std::span(&val, 1)));
-        if (!ins.has_value())
+        if (!ins.has_value()) {
           co_return NativeContractBuilder::host_fn_error_conversion(
               ins.error());
+        }
         co_return InvokeStatus<void>{};
       });
 
@@ -577,9 +582,10 @@ TEST_F(RcqDoctoredProposalDataTest,
         RuntimeMemoryLength peek_len = 0;
         auto peek = co_await ctx.syscall<SyscallNo::kRetrocausalQueueConsume>(
             key, true, std::span<std::byte>{}, peek_len);
-        if (!peek.has_value())
+        if (!peek.has_value()) {
           co_return NativeContractBuilder::host_fn_error_conversion(
               peek.error());
+        }
         co_return InvokeStatus<void>{};
       });
 
@@ -711,9 +717,10 @@ TEST_F(RcqDoctoredProposalDataTest,
         RuntimeMemoryLength peek_len = 0;
         auto peek = co_await ctx.syscall<SyscallNo::kRetrocausalQueueConsume>(
             key, true, std::span<std::byte>{}, peek_len);
-        if (!peek.has_value())
+        if (!peek.has_value()) {
           co_return NativeContractBuilder::host_fn_error_conversion(
               peek.error());
+        }
         co_return InvokeStatus<void>{};
       });
 
@@ -828,9 +835,10 @@ TEST_F(RcqDoctoredProposalDataTest,
         auto peek = co_await ctx.syscall<SyscallNo::kRetrocausalQueueConsume>(
             key, true, std::as_writable_bytes(std::span(&peeked, 1)),
             peeked_len);
-        if (!peek.has_value())
+        if (!peek.has_value()) {
           co_return NativeContractBuilder::host_fn_error_conversion(
               peek.error());
+        }
 
         if (peek.value() == SyscallErrorCode::kSyscallErrorCodeNone &&
             peeked_len == 1 && peeked == kForgedVal) {
@@ -1201,9 +1209,10 @@ TEST_F(RcqDoctoredProposalDataTest,
         RuntimeMemoryLength entry_len = 0;
         auto res = co_await ctx.syscall<SyscallNo::kRetrocausalQueueConsume>(
             key, false, std::span<std::byte>{}, entry_len);
-        if (!res.has_value())
+        if (!res.has_value()) {
           co_return NativeContractBuilder::host_fn_error_conversion(
               res.error());
+        }
         co_return InvokeStatus<void>{};
       });
 
@@ -1403,9 +1412,10 @@ TEST_F(RcqDoctoredProposalDataTest,
           RuntimeMemoryLength entry_len = 0;
           auto res = co_await ctx.syscall<SyscallNo::kRetrocausalQueueConsume>(
               key, false, std::span<std::byte>{}, entry_len);
-          if (!res.has_value())
+          if (!res.has_value()) {
             co_return NativeContractBuilder::host_fn_error_conversion(
                 res.error());
+          }
           if (res.value() != SyscallErrorCode::kSyscallErrorCodeNone)
             co_return InvokeError{InvokeErrorCode::Deterministic};
           ++consumes_succeeded;

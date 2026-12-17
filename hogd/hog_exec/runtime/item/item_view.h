@@ -194,7 +194,7 @@ public:
   [[nodiscard]] x23::Async<SystemStatus<const QueueEntry *>>
   get_next_item(ExecutionModeData &execution_mode_data, bool advance_cursor);
 
-  [[nodiscard]] SyscallStatus<void> insert_entry(QueueEntry const &entry);
+  [[nodiscard]] SyscallStatus<void> insert_entry(QueueEntry entry);
 
   uint32_t get_retrocausally_consumed_count() const
   {
@@ -368,10 +368,10 @@ public:
   // Replaces the pending write. The view's storage flags are left as they
   // are: only set_flags() changes them.
   template<typename ItemType>
-  [[nodiscard]] SyscallStatus<void> set(ItemType const &type)
+  [[nodiscard]] SyscallStatus<void> set(ItemType item)
   {
-    if constexpr (requires(ItemType const &item) { item.validate(); }) {
-      if (auto validate_result = type.validate(); !validate_result) {
+    if constexpr (requires(ItemType const &i) { i.validate(); }) {
+      if (auto validate_result = item.validate(); !validate_result) {
         // Validation check asserts that the written item type is well-formed.
         return validate_result;
       }
@@ -390,7 +390,7 @@ public:
     // snapshot. (following the principle of "sequential contracts should look
     // as normal as possible" when running in a try_invoke/queue loop)
 
-    delta_args_.emplace<ItemType>(type);
+    delta_args_.emplace<ItemType>(std::move(item));
     return {};
   }
 

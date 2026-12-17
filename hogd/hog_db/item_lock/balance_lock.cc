@@ -187,7 +187,7 @@ BalanceLock::stage_committed_changes(const LockContext &ctx,
     // NativeTokenAge's first XDR field, and
     // read_address_average_native_token_age reconstructs it from the key.
     auto age_buf = x23::serialize(age);
-    changes.put(native_token_age_key, 0,
+    changes.put(native_token_age_key, kNativeTokenAgeRow,
                 std::as_bytes(std::span(age_buf)).subspan(kAddressSize));
   }
 

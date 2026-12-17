@@ -118,8 +118,9 @@ BlockTX::lock(const ItemKey &key, ItemChange &change,
 {
   if (auto s = check_stale();
       !s || mode_ == BlockExecutionMode::kBlockExecutionModeViewing)
-      [[unlikely]]
+      [[unlikely]] {
     return s ? HogDbError(HogDbCode::kInvalidExecutorBehavior) : s.error();
+  }
   // no storage cost for address balances.
   if (key.is_address_balance()) {
 
