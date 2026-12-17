@@ -799,6 +799,7 @@ constexpr ForeignTracedInvokeResult kUnrecoverableError = {
     .gas_consumed = 0,
     .serialized_trace = kNullBuffer,
     .serialized_events = kNullBuffer,
+    .serialized_outbound_messages = kNullBuffer,
     .ffi_error_code = kTestFFIErrorCodeUnrecoverableError};
 
 ForeignTracedInvokeResult

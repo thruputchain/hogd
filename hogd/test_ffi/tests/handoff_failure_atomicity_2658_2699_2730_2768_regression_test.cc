@@ -19,13 +19,14 @@
 //     *before* the handoff-failure marker was installed, so a throw during that
 //     copy escaped without poisoning the handler.
 //   * #2699: root_invoke() copied the root frame's events
-//     (copy_last_frame_events()) outside its guarded handoff path, so a throw
-//     during that copy escaped without poisoning the handler.
+//     (copy_last_frame_emissions()) outside its guarded handoff path, so a
+//     throw during that copy escaped without poisoning the handler.
 //   * #2658: finish_mock_invocation_frame() popped the mock runtime *before*
-//     snapshotting the active frame's events (copy_active_frame_events()), so a
-//     throw during that copy left the mock runtime stack popped while the lower
-//     handler frame was still active -- can_be_closed() reported an empty stack
-//     while is_running() stayed true, and the finish could not be retried.
+//     snapshotting the active frame's events (copy_active_frame_emissions()),
+//     so a throw during that copy left the mock runtime stack popped while the
+//     lower handler frame was still active -- can_be_closed() reported an empty
+//     stack while is_running() stayed true, and the finish could not be
+//     retried.
 //
 // The fix makes both paths failure-atomic: the event snapshot now happens
 // before any wrapper-state mutation (#2658), and a single scope-exit guard
