@@ -1,6 +1,7 @@
 #include "hogd/hog_exec/runtime/test_util/block_snapshot_server.h"
 
 #include <mutex>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -28,23 +29,26 @@ BlockSnapshotRpc::get_snapshot_item(BlockID block, AddressAndKey addrkey)
     co_return ExpectedStorageItem(RPCError::kRPCBadBlockID);
   }
 
+  // The guard must not be held across the co_await below.
+  std::optional<uint64_t> stall_gen;
   {
-    std::unique_lock lock(stalled_items_mutex_);
+    std::scoped_lock lock(stalled_items_mutex_);
     if (items_to_stall_.contains(addrkey)) {
       currently_stalled_items_.insert(addrkey);
       stalled_items_cv_.notify_all();
-      auto gen = stall_release_futex_.load();
-      lock.unlock();
-
-      for (;;) {
-        co_await stall_release_futex_.wait(gen);
-        std::scoped_lock recheck(stalled_items_mutex_);
-        if (!items_to_stall_.contains(addrkey)) {
-          currently_stalled_items_.erase(addrkey);
-          break;
-        }
-        gen = stall_release_futex_.load();
+      stall_gen = stall_release_futex_.load();
+    }
+  }
+  if (stall_gen) {
+    uint64_t gen = *stall_gen;
+    for (;;) {
+      co_await stall_release_futex_.wait(gen);
+      std::scoped_lock recheck(stalled_items_mutex_);
+      if (!items_to_stall_.contains(addrkey)) {
+        currently_stalled_items_.erase(addrkey);
+        break;
       }
+      gen = stall_release_futex_.load();
     }
   }
 
@@ -90,22 +94,24 @@ BlockSnapshotRpc::get_deployment(BlockID block,
     co_return ExpectedDeployment(RPCError::kRPCBadBlockID);
   }
 
+  std::optional<uint64_t> stall_gen;
   {
-    std::unique_lock lock(stalled_items_mutex_);
+    std::scoped_lock lock(stalled_items_mutex_);
     if (deployments_to_stall_.erase(contract_address) != 0) {
       currently_stalled_deployments_.insert(contract_address);
       stalled_items_cv_.notify_all();
-      auto gen = stall_release_futex_.load();
-      lock.unlock();
-
-      for (;;) {
-        co_await stall_release_futex_.wait(gen);
-        std::scoped_lock recheck(stalled_items_mutex_);
-        if (!currently_stalled_deployments_.contains(contract_address)) {
-          break;
-        }
-        gen = stall_release_futex_.load();
+      stall_gen = stall_release_futex_.load();
+    }
+  }
+  if (stall_gen) {
+    uint64_t gen = *stall_gen;
+    for (;;) {
+      co_await stall_release_futex_.wait(gen);
+      std::scoped_lock recheck(stalled_items_mutex_);
+      if (!currently_stalled_deployments_.contains(contract_address)) {
+        break;
       }
+      gen = stall_release_futex_.load();
     }
   }
 

@@ -609,10 +609,12 @@ Database::open_internal(std::string_view path, std::optional<uint64_t> lsn,
     }
   }
 
-  if (*load_ret == 0)
+  if (*load_ret == 0) {
     info("no existing database found; creating a new database.");
-  else
+  }
+  else {
     info("loaded up to LSN {}, {} items", *load_ret, db->map_.size());
+  }
   db->disk_writer_.init(*load_ret, "{}.log", log_file_size_threshold,
                         sync_stats);
   db->max_snapshot_end_lsn_ = snap_end;

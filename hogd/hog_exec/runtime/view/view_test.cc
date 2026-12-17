@@ -1352,7 +1352,7 @@ TEST_F(ViewTest, ViewForwardedTokenWithoutParentReturnsInvalidInput)
   auto invocation =
       client.make_invocation<u8"fibonacci">(kDefaultMaxTxGas, 10U);
   auto query = make_query(invocation);
-  query.forwarded_tokens.push_back(
+  query.forwarded_tokens.emplace_back(
       x23::serialize(AuthToken{.mint_address = kFibAddress,
                                .expiry_height = 100,
                                .root_node = {.consumer_address = kFibAddress,
@@ -1407,7 +1407,7 @@ TEST_F(ViewTest, ViewForwardedTokenWithParentSucceeds)
   };
 
   auto query = make_query_with_parent(invocation, kParentAddr);
-  query.forwarded_tokens.push_back(
+  query.forwarded_tokens.emplace_back(
       x23::serialize(AuthToken{.mint_address = kParentAddr,
                                .expiry_height = 1'000'000,
                                .root_node = {.consumer_address = kCalleeAddr,
@@ -1453,7 +1453,7 @@ TEST_F(ViewTest, ViewForwardedTokenExceedingMaxDepthReturnsInvalidInput)
   };
 
   auto query = make_query_with_parent(invocation, kParentAddr);
-  query.forwarded_tokens.push_back(
+  query.forwarded_tokens.emplace_back(
       x23::serialize(AuthToken{.mint_address = kParentAddr,
                                .expiry_height = 1'000'000,
                                .root_node = node}));
@@ -1509,7 +1509,7 @@ TEST_F(ViewTest, ViewForwardedTokenAtMaxDepthSucceeds)
   };
 
   auto query = make_query_with_parent(invocation, kParentAddr);
-  query.forwarded_tokens.push_back(
+  query.forwarded_tokens.emplace_back(
       x23::serialize(AuthToken{.mint_address = kParentAddr,
                                .expiry_height = 1'000'000,
                                .root_node = node}));
@@ -1553,7 +1553,7 @@ TEST_F(ViewTest, ViewForwardedTokenThatDoesNotDecodeReturnsInvalidInput)
   truncated.resize(truncated.size() - 4);
 
   auto query = make_query_with_parent(invocation, kParentAddr);
-  query.forwarded_tokens.push_back(std::move(truncated));
+  query.forwarded_tokens.emplace_back(std::move(truncated));
 
   auto result = run_view(query, *setup.context);
   EXPECT_EQ(result.status(), TransactionViewStatus::InvalidInput);
@@ -1664,7 +1664,7 @@ TEST_F(ViewTest, ViewForwardedExpiredTokenConsumeReturnsError)
   };
 
   auto query = make_query_with_parent(invocation, kParentAddr);
-  query.forwarded_tokens.push_back(
+  query.forwarded_tokens.emplace_back(
       x23::serialize(AuthToken{.mint_address = kParentAddr,
                                .expiry_height = expired_height,
                                .root_node = {.consumer_address = kCalleeAddr,
@@ -1907,7 +1907,7 @@ TEST_F(ViewTest, ViewReadOnlyInvokeDropsUnreturnedForwardedAuthTokens)
   };
 
   auto query = make_query_with_parent(invocation, kParentAddr);
-  query.forwarded_tokens.push_back(
+  query.forwarded_tokens.emplace_back(
       x23::serialize(AuthToken{.mint_address = kParentAddr,
                                .expiry_height = 1'000'000,
                                .root_node = {.consumer_address = kChildAddr,

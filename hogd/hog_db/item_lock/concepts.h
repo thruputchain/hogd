@@ -5,6 +5,7 @@
 #include <utility>
 
 #include "db_conflict.hh"
+#include "hogd/base/network_config_params.h"
 #include "hogd/base/types.h"
 #include "hogd/hog_db/hog_db_dao.h"
 #include "hogd/hog_db/hog_types.h"
@@ -22,14 +23,18 @@ class ChangeSet;
 // a uniquifier is expired and to lazily load chunks of replay caches.
 struct LockContext {
   LockContext(HogDbDAO *dao, BlockHeight block_height, const ItemKey &key,
-              const StorageCostModel *cost_model)
-    : dao(dao), block_height(block_height), key(key), cost_model(cost_model)
+              const StorageCostModel *cost_model,
+              const NetworkConfigParams *params)
+    : dao(dao), block_height(block_height), key(key), cost_model(cost_model),
+      params(params)
   {}
 
   HogDbDAO *dao;
   BlockHeight block_height;
   const ItemKey &key;
   const StorageCostModel *cost_model;
+  // The network parameters in force for the block, held by its BlockTX.
+  const NetworkConfigParams *params;
 
   // The ItemLock's snapshot_cost_ (cost at block start). Used by per-type
   // locks to compute conservative reservations that account for the

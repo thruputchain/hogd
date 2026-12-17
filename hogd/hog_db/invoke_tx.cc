@@ -169,12 +169,14 @@ InvokeTX::update_balance_lock(Address const &addr)
       ContractAddress contract_addr = addr.get_raw();
       // NOLINTBEGIN(bugprone-unchecked-optional-access)
       auto i = last.change.get_raw_nnint128();
-      if (i)
+      if (i) {
         trace("failed to modify lock for address {}: {}",
               x23::show(contract_addr), *i);
-      else
+      }
+      else {
         trace("failed to modify lock for address {}: nullopt",
               x23::show(contract_addr));
+      }
       // NOLINTEND(bugprone-unchecked-optional-access)
     }
     return status.error();
@@ -574,6 +576,21 @@ InvokeTX::request_retrocausal_queue(const ItemKey &key,
     change.set_permanent_exclusive();
   }
   return request_change(key, std::move(change));
+}
+
+HogDbStatus<void>
+InvokeTX::request_outbox(const ItemKey &key, uint32_t message_count,
+                         StorageDeltaFlagSet flags)
+{
+  if (message_count == 0) {
+    return HogDbError(HogDbCode::kInvalidExecutorBehavior);
+  }
+  // Inserts always commute, so an outbox change is never exclusive.
+  if (flags & std::to_underlying(StorageDeltaFlags::ExclusiveLock)) {
+    last_conflict_reason_ = DbConflictCode::ExclusiveLockDenied;
+    return HogDbError(HogDbCode::kConflict);
+  }
+  return request_change(key, ItemChange(OutboxIt(message_count)));
 }
 
 DbConflictCode

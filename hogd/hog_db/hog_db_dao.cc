@@ -200,7 +200,7 @@ HogDbDAO::read_address_average_native_token_age(const Address &addr)
 {
   auto key = make_address_key(addr, Prefix::kNativeTokenAge);
   HogDbStatus<OwningSpan<const std::byte>> raw =
-      db_.get_if_type(std::as_bytes(std::span(key)), 0);
+      db_.get_if_type(std::as_bytes(std::span(key)), kNativeTokenAgeRow);
   if (!raw)
     return raw.error();
 
@@ -429,7 +429,8 @@ HogDbDAO::write_address_average_native_token_age(const NativeTokenAge &age)
   // reconstructs it from the key.
   auto buf = x23::serialize(age);
   auto value = std::span(buf).subspan(kAddressSize);
-  auto ret = db_.put(std::as_bytes(std::span(key)), 0, std::as_bytes(value));
+  auto ret = db_.put(std::as_bytes(std::span(key)), kNativeTokenAgeRow,
+                     std::as_bytes(value));
   update_invariants_post(key, before_item);
   return ret;
 }
@@ -809,8 +810,10 @@ HogDbDAO::get_charged_storage_cost_and_cache_data(
   }
   case ItemKeyType::kItemKeyTypeContractCode:
   case ItemKeyType::kItemKeyTypeContractRefcount:
-    // these keys are not charged: storage costs for contracts are charged on
-    // the deployment entries
+  case ItemKeyType::kItemKeyTypeOutbox:
+    // These keys are not charged. Storage costs for contracts are charged on
+    // the deployment entries. Outboxes are never written to the DB and carry
+    // no storage cost: every block starts from an empty outbox.
     return HogDbError(HogDbCode::kNotFound);
   }
   error("unknown item key type: {}", std::to_underlying(key.key_type()));

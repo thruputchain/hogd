@@ -30,6 +30,7 @@
 #include "hogd/hog_db/hog_db_dao.h"
 #include "hogd/hog_db/hog_types.h"
 #include "hogd/hog_db/native_token_age_reconciliation.h"
+#include "hogd/hog_db/recover_to_height.h"
 #include "hogd/hog_db/rpc_context.h"
 #include "hogd/hog_db/rpc_from_auth.h"
 #include "hogd/hog_db/rpc_from_exec.h"
@@ -66,9 +67,10 @@ create_sched_db_client(x23::CoroPoll &cp, const std::string &coordinator_addr)
   // that stay far below it (BackgroundCommitWorker::kMaxDeltasPerChunk).
   auto client = make_rpc_client<SchedDb1>(host_port, cp, /*retry=*/true,
                                           kBulkRpcMaxMessageSize)();
-  if (!client)
+  if (!client) {
     panic("hog_db connect to coordinator failed: {}",
           client.error().error_code().message());
+  }
   return std::make_unique<
       SchedDb1::client<x23::RpcStream<x23::RpcLogger>::ClientRef>>(
       std::move(*client));
@@ -80,6 +82,7 @@ hog_db_init(std::string_view path, size_t ram_bytes,
             uint16_t exec_port, uint16_t mempool_port, uint16_t auth_port,
             uint16_t gateway_port, uint16_t metrics_port)
 {
+  Health::instance().set_role("db")();
   HttpServer metrics_server;
   add_health_metrics_routes(metrics_server);
   const uint16_t actual_metrics_port =
@@ -161,16 +164,14 @@ hog_db_init(std::string_view path, size_t ram_bytes,
     Health::instance().set_current_block_height(-1)();
   }
 
-  // A fresh database has no balances yet; only a recovered one can have
-  // native-token age rows that trail its committed balances.
-  if (ctx.has_committed_tip()) {
-    HogDbStatus<void> reconcile_status = reconcile_startup_native_token_ages(
-        ctx.get_db(), ctx.get_tip().value.proposal_header.block_height);
-    if (!reconcile_status.has_value()) {
-      critical("Failed to reconcile startup native-token ages: {}",
-               reconcile_status.error());
-      return EXIT_FAILURE;
-    }
+  // The state hash does not cover native-token age rows, so this also rejects
+  // any in a fresh database, which has no balances.
+  HogDbStatus<void> reconcile_status = reconcile_startup_native_token_ages(
+      ctx.get_db(), ctx.get_tip().value.proposal_header.block_height);
+  if (!reconcile_status.has_value()) {
+    critical("Failed to reconcile startup native-token ages: {}",
+             reconcile_status.error());
+    return EXIT_FAILURE;
   }
 
   // start the executor server.
@@ -247,7 +248,8 @@ print_usage(char *argv[])
                "--bind-ip <ip> [--coordinator-addr <host:port>] "
                "[--executor-port <port>] [--mempool-port <port>] "
                "[--auth-port <port>] [--gateway-port <port>] "
-               "[--metrics-port <port>] [-h|--help] [--version]",
+               "[--metrics-port <port>] [--recover-to-height <height>] "
+               "[-h|--help] [--version]",
                argv[0]);
 }
 
@@ -284,6 +286,7 @@ main(int argc, char *argv[]) // NOLINT(bugprone-exception-escape)
   uint16_t auth_port = 0;
   uint16_t gateway_port = 0;
   uint16_t metrics_port = 0;
+  std::optional<hogd::BlockHeight> recover_height;
 
   for (int i = 1; i < argc; ++i) {
     const std::string arg = argv[i];
@@ -328,6 +331,16 @@ main(int argc, char *argv[]) // NOLINT(bugprone-exception-escape)
           hogd::parse_port_arg("--gateway-port", argv[++i], argv, usage);
       continue;
     }
+    if (arg == "--recover-to-height" && i + 1 < argc) {
+      recover_height =
+          hogd::parse_integer_arg<hogd::BlockHeight>("--recover-to-height",
+                                                     argv[++i], argv, usage);
+      if (*recover_height < 0) {
+        hogd::arg_error("--recover-to-height must not be negative", argv,
+                        usage);
+      }
+      continue;
+    }
     usage(argv);
   }
 
@@ -337,6 +350,11 @@ main(int argc, char *argv[]) // NOLINT(bugprone-exception-escape)
 
   const std::string *coordinator_addr =
       coordinator_addr_raw.empty() ? nullptr : &coordinator_addr_raw;
+
+  if (recover_height &&
+      !hogd::recover_to_height(path, *ram_bytes, *recover_height)) {
+    return EXIT_FAILURE;
+  }
 
   return hogd::hog_db_init(path, *ram_bytes, coordinator_addr, bind_ip,
                            exec_port, mempool_port, auth_port, gateway_port,

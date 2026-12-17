@@ -1080,7 +1080,7 @@ TEST_F(RevertTest, QueueSyscallsChargeFirstTouchLoad)
         if (!ctx.handler()
                  .set_bytestring(k4, std::as_bytes(std::span(entry)))
                  .has_value()) {
-          ADD_FAILURE() << "write of K4 failed with a system error";
+          ADD_FAILURE() << "write of K4 failed";
           co_return InvokeError{InvokeErrorCode::Deterministic};
         }
         auto not_queue =

@@ -221,7 +221,7 @@ HogDbStatus<void>
 reconcile_startup_native_token_ages(HogDbDAO &db,
                                     const BlockHeight recovered_height)
 {
-  CHECK_GE(recovered_height, 0);
+  CHECK_GE(recovered_height, -1);
 
   // [ConcurrentSet<T>] requires [T] to be an unsigned integral type, which
   // [Address] is not. [ConcurrentMap<K, V>] places no constraints on [K], and
