@@ -11,6 +11,8 @@
 #   BUILD_DIR   build directory holding the C++ binaries (default build/gcc)
 #   CHUCKD_BIN  path to chuckd.dev   (default $BUILD_DIR/chuckd.dev)
 #   SCPD_BIN    path to scpd.dev     (default $BUILD_DIR/scpd.dev)
+#   HOG_DB_BIN  path to hog-db       (default $BUILD_DIR/hogd/hog_db/hog-db);
+#               the Haskell hog-db of hogdb-hs/ can be run in its place
 #   SETTLE_SECS seconds to wait after the last launch (default 25)
 #   STAGGER_SECS seconds between launches (default 3, for predictable ordering)
 #   HOG_STARTUP_LIST_ONLY=1  print the resolved launch order and exit (no launch)
@@ -136,7 +138,7 @@ MEMPOOL_BIN="$BUILD_DIR/hogd/hog_mempool/hog-mempool"
 HOG_EXEC_BIN="$BUILD_DIR/hogd/hog_exec/hog-exec"
 EVENT_BIN="$BUILD_DIR/hogd/hog_event/hog-event"
 INDEXER_BIN="$BUILD_DIR/hogd/hog_indexer/hog-indexer"
-HOG_DB_BIN="$BUILD_DIR/hogd/hog_db/hog-db"
+HOG_DB_BIN="${HOG_DB_BIN:-$BUILD_DIR/hogd/hog_db/hog-db}"
 AUTH_BIN="$BUILD_DIR/hogd/hog_auth/hog-auth"
 CHUCKD_CONFIG="$REPO_ROOT/scripts/config-chuckd.json"
 
@@ -190,7 +192,7 @@ launch() {
     ;;
   mempool)
     spawn mempool "$MEMPOOL_BIN" --bind-ip "$IP" --metrics-port "$MEMPOOL_HTTP_PORT" \
-      --network-hash 11111111111111111111111111111111 --num-db-shards 1 --num-exec-shards 1 \
+      --network-hash 11111111111111111111111111111112 --num-db-shards 1 --num-exec-shards 1 \
       --db-port "$MEMPOOL_DB_PORT" --event-port "$MEMPOOL_EVENT_PORT" \
       --executor-port "$MEMPOOL_EXECUTOR_PORT" --auth-port "$MEMPOOL_AUTH_PORT" \
       --coordinator-port "$MEMPOOL_COORDINATOR_PORT"
