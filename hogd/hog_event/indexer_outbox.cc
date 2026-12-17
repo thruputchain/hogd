@@ -188,24 +188,24 @@ validate_payload_sizes(const Payload &payload)
   return {};
 }
 
-x23::Async<IndexerOutboxStatus<void>>
+IndexerOutboxStatus<void>
 validate_candidate(const IndexerOutboxCandidatePayload &payload)
 {
   if (payload.format_version != kIndexerOutboxFormatVersion) {
-    co_return std::unexpected(
+    return std::unexpected(
         std::format("unknown candidate outbox format version {}",
                     payload.format_version));
   }
   if (payload.block_height < 0) {
-    co_return std::unexpected("candidate outbox height is negative");
+    return std::unexpected("candidate outbox height is negative");
   }
   if (auto sizes = validate_payload_sizes(payload); !sizes) {
-    co_return sizes;
+    return sizes;
   }
   if (payload.event_logs.size() != payload.tx_bodies.size()) {
-    co_return std::unexpected("event/body batch cardinalities differ");
+    return std::unexpected("event/body batch cardinalities differ");
   }
-  co_return IndexerOutboxStatus<void>{};
+  return IndexerOutboxStatus<void>{};
 }
 
 // The cheap, always-on checks of a committed payload: its height is the
@@ -230,14 +230,14 @@ validate_committed_shape(const IndexerOutboxCommittedPayload &payload,
 // promotion runs before it publishes a record for a file no live block
 // vouches for, and what a load runs once for a file first seen after a
 // restart.
-x23::Async<IndexerOutboxStatus<void>>
+IndexerOutboxStatus<void>
 validate_committed(const IndexerOutboxCommittedPayload &payload,
                    BlockHeight expected_height)
 {
   if (auto shape = validate_committed_shape(payload, expected_height); !shape) {
-    co_return shape;
+    return shape;
   }
-  co_return co_await validate_indexer_committed_payload(payload);
+  return validate_indexer_committed_payload(payload);
 }
 
 IndexerOutboxRecordHeader
@@ -603,20 +603,19 @@ IndexerOutboxStore::current_epoch_origin_filename()
   return epoch_origin_filename(version::kHogdProtocol());
 }
 
-x23::Async<IndexerOutboxStatus<void>>
+IndexerOutboxStatus<void>
 IndexerOutboxStore::publish_candidate(
     const IndexerOutboxCandidatePayload &payload) const
 {
-  if (auto valid = co_await validate_candidate(payload); !valid) {
-    co_return valid;
+  if (auto valid = validate_candidate(payload); !valid) {
+    return valid;
   }
   auto bytes = encode_file(payload);
   if (!bytes) {
-    co_return std::unexpected(bytes.error());
+    return std::unexpected(bytes.error());
   }
-  co_return publish_bytes(candidate_filename(payload.block_id),
-                          std::as_bytes(std::span(*bytes)),
-                          Durability::kSynced);
+  return publish_bytes(candidate_filename(payload.block_id),
+                       std::as_bytes(std::span(*bytes)), Durability::kSynced);
 }
 
 IndexerOutboxStatus<void>
@@ -714,41 +713,40 @@ IndexerOutboxStore::publish_candidate_encoded(
                        Durability::kSynced);
 }
 
-x23::Async<IndexerOutboxStatus<IndexerOutboxCandidatePayload>>
+IndexerOutboxStatus<IndexerOutboxCandidatePayload>
 IndexerOutboxStore::load_candidate(BlockID block_id) const
 {
   const std::string filename = candidate_filename(block_id);
   auto header = load_header(filename);
   if (!header) {
-    co_return std::unexpected(header.error());
+    return std::unexpected(header.error());
   }
   if (header->record_identity.kind() !=
           IndexerOutboxRecordKind::IndexerOutboxCandidate ||
       header->record_identity.candidate_block_id() != block_id) {
-    co_return std::unexpected("candidate outbox header identity mismatch");
+    return std::unexpected("candidate outbox header identity mismatch");
   }
   if (header->protocol != version::kHogdProtocol()) {
-    co_return std::unexpected("outbox protocol does not match this binary");
+    return std::unexpected("outbox protocol does not match this binary");
   }
   auto bytes = load_payload(filename, *header);
   if (!bytes) {
-    co_return std::unexpected(bytes.error());
+    return std::unexpected(bytes.error());
   }
   auto payload =
       decode_payload<IndexerOutboxCandidatePayload>(*bytes, "candidate");
   if (!payload) {
-    co_return payload;
+    return payload;
   }
   if (payload->block_id != header->record_identity.candidate_block_id() ||
       payload->block_height != header->block_height ||
       payload->event_root != header->event_root) {
-    co_return std::unexpected(
-        "candidate outbox header/payload metadata mismatch");
+    return std::unexpected("candidate outbox header/payload metadata mismatch");
   }
-  if (auto valid = co_await validate_candidate(*payload); !valid) {
-    co_return std::unexpected(valid.error());
+  if (auto valid = validate_candidate(*payload); !valid) {
+    return std::unexpected(valid.error());
   }
-  co_return payload;
+  return payload;
 }
 
 IndexerOutboxStatus<bool>
@@ -821,7 +819,7 @@ IndexerOutboxStore::publish_committed(
 {
   const BlockHeight height =
       payload.consensus_value.proposal_header.block_height;
-  if (auto valid = co_await validate_committed(payload, height); !valid) {
+  if (auto valid = validate_committed(payload, height); !valid) {
     co_return valid;
   }
   const IndexerOutboxCommittedStoredPayload stored{
@@ -922,14 +920,13 @@ IndexerOutboxStore::publish_committed_stored(
         publish_bytes(committed_filename(height),
                       std::as_bytes(std::span(*bytes)), Durability::kSynced);
     if (!published) {
-      co_return co_await fail_committed_publication_unlocked(
+      co_return fail_committed_publication_unlocked(
           std::move(published.error()));
     }
     // A prior attempt may have linked this exact record and then failed a
     // close/unlink/directory-fsync step. Rebuild once so this retry repairs the
     // append tip; an older duplicate is observed but cannot regress it.
-    if (auto initialized =
-            co_await initialize_committed_append_cache_unlocked();
+    if (auto initialized = initialize_committed_append_cache_unlocked();
         !initialized) {
       committed_append_cache_.reset();
       co_return initialized;
@@ -937,7 +934,7 @@ IndexerOutboxStore::publish_committed_stored(
     co_return IndexerOutboxStatus<void>{};
   }
 
-  if (auto initialized = co_await initialize_committed_append_cache_unlocked();
+  if (auto initialized = initialize_committed_append_cache_unlocked();
       !initialized) {
     co_return initialized;
   }
@@ -1006,12 +1003,11 @@ IndexerOutboxStore::publish_committed_stored(
                     payload_for_ensure != nullptr ? Durability::kSynced
                                                   : Durability::kDeferred);
   if (!published) {
-    co_return co_await fail_committed_publication_unlocked(
-        std::move(published.error()));
+    co_return fail_committed_publication_unlocked(std::move(published.error()));
   }
   auto header = load_header(committed_filename(height));
   if (!header) {
-    co_return co_await fail_committed_publication_unlocked(std::format(
+    co_return fail_committed_publication_unlocked(std::format(
         "committed record published but append cache update failed: {}",
         header.error()));
   }
@@ -1088,8 +1084,7 @@ IndexerOutboxStore::load_committed_record(
     established = established_event_roots_.contains(event_root);
   }
   if (!established) {
-    if (auto valid = co_await validate_indexer_committed_payload(*payload);
-        !valid) {
+    if (auto valid = validate_indexer_committed_payload(*payload); !valid) {
       co_return std::unexpected(valid.error());
     }
     x23::CoroGuard publication_guard;
@@ -1197,62 +1192,62 @@ IndexerOutboxStore::initialize_current_epoch_origin(
 {
   x23::CoroGuard publication_guard;
   co_await publication_guard(*committed_publication_lock_);
-  co_return co_await initialize_current_epoch_origin_unlocked(
-      first_height, std::move(first_prev_hash));
+  co_return initialize_current_epoch_origin_unlocked(first_height,
+                                                     std::move(
+                                                         first_prev_hash));
 }
 
-x23::Async<IndexerOutboxStatus<void>>
+IndexerOutboxStatus<void>
 IndexerOutboxStore::initialize_current_epoch_origin_unlocked(
     BlockHeight first_height, ConsensusValueHash first_prev_hash) const
 {
   if (first_height < 0) {
-    co_return std::unexpected("indexer outbox epoch origin height is negative");
+    return std::unexpected("indexer outbox epoch origin height is negative");
   }
   auto existing = load_current_epoch_origin();
   if (!existing) {
-    co_return std::unexpected(existing.error());
+    return std::unexpected(existing.error());
   }
   if (*existing) {
     if ((*existing)->origin.first_height != first_height ||
         (*existing)->origin.first_prev_hash != first_prev_hash) {
-      co_return std::unexpected(
-          "conflicting current indexer outbox epoch origin");
+      return std::unexpected("conflicting current indexer outbox epoch origin");
     }
     if (consume_fault(IndexerOutboxFaultPoint::kFsyncPublishedDirectory)) {
-      co_return std::unexpected("injected fsync indexer outbox directory");
+      return std::unexpected("injected fsync indexer outbox directory");
     }
     if (fsync(directory_fd_.get()) != 0) {
-      co_return std::unexpected(
+      return std::unexpected(
           system_error("fsync indexer outbox directory", errno));
     }
-    co_return IndexerOutboxStatus<void>{};
+    return IndexerOutboxStatus<void>{};
   }
-  if (auto initialized = co_await initialize_committed_append_cache_unlocked();
+  if (auto initialized = initialize_committed_append_cache_unlocked();
       !initialized) {
-    co_return initialized;
+    return initialized;
   }
   auto origins = enumerate_epoch_origins_raw();
   if (!origins) {
-    co_return std::unexpected(origins.error());
+    return std::unexpected(origins.error());
   }
   if (!committed_append_cache_) {
-    co_return std::unexpected("committed append cache was not initialized");
+    return std::unexpected("committed append cache was not initialized");
   }
   const CommittedAppendCache &cache = committed_append_cache_.value();
   if (cache.canonical_boundary &&
       (first_height != cache.canonical_boundary->height ||
        first_prev_hash != cache.canonical_boundary->consensus_hash)) {
-    co_return std::unexpected(
+    return std::unexpected(
         "current indexer outbox epoch origin does not match canonical "
         "boundary");
   }
   if (!cache.canonical_boundary && (cache.latest || !origins->empty())) {
-    co_return std::unexpected("indexer outbox canonical boundary is exhausted");
+    return std::unexpected("indexer outbox canonical boundary is exhausted");
   }
   uint64_t epoch_sequence = 0;
   if (!origins->empty()) {
     if (origins->back().epoch_sequence == UINT64_MAX) {
-      co_return std::unexpected("indexer outbox epoch sequence is exhausted");
+      return std::unexpected("indexer outbox epoch sequence is exhausted");
     }
     epoch_sequence = origins->back().epoch_sequence + 1;
   }
@@ -1269,7 +1264,7 @@ IndexerOutboxStore::initialize_current_epoch_origin_unlocked(
   };
   auto bytes = encode_file(origin);
   if (!bytes) {
-    co_return std::unexpected(bytes.error());
+    return std::unexpected(bytes.error());
   }
   auto published =
       publish_bytes(current_epoch_origin_filename(),
@@ -1280,7 +1275,7 @@ IndexerOutboxStore::initialize_current_epoch_origin_unlocked(
   if (published && committed_append_cache_) {
     committed_append_cache_->current_origin = origin;
   }
-  co_return published;
+  return published;
 }
 
 x23::Async<IndexerOutboxStatus<IndexerOutboxValidatedHistory>>
@@ -1289,7 +1284,7 @@ IndexerOutboxStore::validate_and_cache_committed_history_snapshot(
 {
   x23::CoroGuard publication_guard;
   co_await publication_guard(*committed_publication_lock_);
-  auto history = co_await validate_committed_history_unlocked(max_height);
+  auto history = validate_committed_history_unlocked(max_height);
   if (!history) {
     co_return std::unexpected(history.error());
   }
@@ -1301,22 +1296,22 @@ IndexerOutboxStore::validate_and_cache_committed_history_snapshot(
   co_return std::move(history);
 }
 
-x23::Async<IndexerOutboxStatus<IndexerOutboxValidatedHistory>>
+IndexerOutboxStatus<IndexerOutboxValidatedHistory>
 IndexerOutboxStore::validate_committed_history_unlocked(
     std::optional<BlockHeight> max_height) const
 {
   ++committed_history_scan_count_;
   auto records = enumerate_committed_records_raw();
   if (!records) {
-    co_return std::unexpected(records.error());
+    return std::unexpected(records.error());
   }
   auto origins = enumerate_epoch_origins_raw();
   if (!origins) {
-    co_return std::unexpected(origins.error());
+    return std::unexpected(origins.error());
   }
   auto current_origin = load_current_epoch_origin();
   if (!current_origin) {
-    co_return std::unexpected(current_origin.error());
+    return std::unexpected(current_origin.error());
   }
 
   const ProtocolCommit current_protocol = version::kHogdProtocol();
@@ -1325,22 +1320,20 @@ IndexerOutboxStore::validate_committed_history_unlocked(
   for (size_t i = 0; i < origins->size(); ++i) {
     const auto &origin = (*origins)[i];
     if (origin.epoch_sequence != i) {
-      co_return std::unexpected(
-          "indexer outbox epoch sequence is discontinuous");
+      return std::unexpected("indexer outbox epoch sequence is discontinuous");
     }
     if (!seen_protocols.insert(origin.protocol).second) {
-      co_return std::unexpected("duplicate indexer outbox epoch origin");
+      return std::unexpected("duplicate indexer outbox epoch origin");
     }
     if (origin.protocol == current_protocol) {
       current_origin_index = i;
     }
   }
   if (current_origin_index && *current_origin_index + 1 != origins->size()) {
-    co_return std::unexpected(
-        "archival outbox epoch appears after current epoch");
+    return std::unexpected("archival outbox epoch appears after current epoch");
   }
   if (current_origin->has_value() != current_origin_index.has_value()) {
-    co_return std::unexpected(
+    return std::unexpected(
         "current indexer outbox epoch origin metadata is inconsistent");
   }
   if (*current_origin) {
@@ -1348,7 +1341,7 @@ IndexerOutboxStore::validate_committed_history_unlocked(
     if ((*current_origin)->epoch_sequence != info.epoch_sequence ||
         (*current_origin)->origin.first_height != info.first_height ||
         (*current_origin)->origin.first_prev_hash != info.first_prev_hash) {
-      co_return std::unexpected(
+      return std::unexpected(
           "current indexer outbox epoch origin payload does not match header");
     }
   }
@@ -1359,13 +1352,13 @@ IndexerOutboxStore::validate_committed_history_unlocked(
   bool boundary_exhausted = false;
   for (const auto &origin : *origins) {
     if (boundary_exhausted) {
-      co_return std::unexpected(
+      return std::unexpected(
           "indexer outbox epoch origin follows exhausted canonical tail");
     }
     if (canonical_boundary &&
         (origin.first_height != canonical_boundary->height ||
          origin.first_prev_hash != canonical_boundary->consensus_hash)) {
-      co_return std::unexpected(
+      return std::unexpected(
           "indexer outbox epoch origin does not continue canonical tail");
     }
     if (!canonical_boundary) {
@@ -1380,7 +1373,7 @@ IndexerOutboxStore::validate_committed_history_unlocked(
            (*records)[record_index].protocol == origin.protocol) {
       const auto &record = (*records)[record_index];
       if (max_height && record.block_height > *max_height) {
-        co_return std::unexpected(std::format(
+        return std::unexpected(std::format(
             "committed indexer outbox record at height {} exceeds canonical "
             "height {}",
             record.block_height, *max_height));
@@ -1391,7 +1384,7 @@ IndexerOutboxStore::validate_committed_history_unlocked(
            (previous->block_height == INT64_MAX ||
             record.block_height != previous->block_height + 1 ||
             record.prev_hash != previous->consensus_hash))) {
-        co_return std::unexpected("committed outbox chain is discontinuous");
+        return std::unexpected("committed outbox chain is discontinuous");
       }
       if (record.protocol == current_protocol) {
         // Continuity was established from the headers above. The record's own
@@ -1401,7 +1394,7 @@ IndexerOutboxStore::validate_committed_history_unlocked(
         // validated fail-closed wherever they are loaded, so restart-to-ready
         // scales with record count, not retained transaction bytes.
         if (auto valid = validate_committed_record_reference(record); !valid) {
-          co_return std::unexpected(
+          return std::unexpected(
               std::format("invalid current committed outbox record at {}: {}",
                           record.block_height, valid.error()));
         }
@@ -1422,11 +1415,11 @@ IndexerOutboxStore::validate_committed_history_unlocked(
     }
   }
   if (record_index != records->size()) {
-    co_return std::unexpected(
+    return std::unexpected(
         "committed outbox records do not follow epoch origin order");
   }
 
-  co_return IndexerOutboxValidatedHistory{
+  return IndexerOutboxValidatedHistory{
       .records = std::move(*records),
       .origins = std::move(*origins),
       .current_origin = std::move(*current_origin),
@@ -1435,36 +1428,36 @@ IndexerOutboxStore::validate_committed_history_unlocked(
   };
 }
 
-x23::Async<IndexerOutboxStatus<void>>
+IndexerOutboxStatus<void>
 IndexerOutboxStore::initialize_committed_append_cache_unlocked() const
 {
   if (committed_append_cache_) {
-    co_return IndexerOutboxStatus<void>{};
+    return IndexerOutboxStatus<void>{};
   }
-  auto history = co_await validate_committed_history_unlocked();
+  auto history = validate_committed_history_unlocked();
   if (!history) {
-    co_return std::unexpected(history.error());
+    return std::unexpected(history.error());
   }
   committed_append_cache_ = CommittedAppendCache{
       .latest = std::move(history->latest),
       .current_origin = std::move(history->current_origin),
       .canonical_boundary = std::move(history->canonical_boundary),
   };
-  co_return IndexerOutboxStatus<void>{};
+  return IndexerOutboxStatus<void>{};
 }
 
-x23::Async<IndexerOutboxStatus<void>>
+IndexerOutboxStatus<void>
 IndexerOutboxStore::fail_committed_publication_unlocked(std::string error) const
 {
   committed_append_cache_.reset();
-  auto restored = co_await initialize_committed_append_cache_unlocked();
+  auto restored = initialize_committed_append_cache_unlocked();
   if (!restored) {
-    co_return std::unexpected(
+    return std::unexpected(
         std::format("{}; failed to revalidate committed outbox after ambiguous "
                     "publication: {}",
                     error, restored.error()));
   }
-  co_return std::unexpected(std::move(error));
+  return std::unexpected(std::move(error));
 }
 
 x23::Async<IndexerOutboxStatus<void>>

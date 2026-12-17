@@ -25,7 +25,6 @@
 #include "hogd/hog_exec/runtime/runtime.h"
 #include "invoke_args.hh"
 #include "invoke_flag.hh"
-#include "rpc_types.hh"
 #include "syscall.hh"
 #include "syscall_error.hh"
 #include "transaction.hh"
@@ -38,12 +37,6 @@ namespace hogd {
 
 class SyscallAuthTokenTest : public ::testing::Test,
                              public NativeContractTestFramework {
-public:
-  SyscallAuthTokenTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
 protected:
   void SetUp() override
   {
@@ -402,12 +395,6 @@ TEST_F(SyscallAuthTokenTest, ConsumeNestedAuthTokens)
 
 class SyscallAuthTokenExpiryTest : public ::testing::Test,
                                    public NativeContractTestFramework {
-public:
-  SyscallAuthTokenExpiryTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
 protected:
   void SetUp() override
   {
@@ -966,7 +953,9 @@ TEST_F(SyscallAuthTokenTest, ReturnRejectsDuplicateAuthTokenIds)
         auto ret = co_await ctx.syscall<SyscallNo::kReturn>(
             std::span<const std::byte>{ret_buf}, false, auth_bytes);
         EXPECT_FALSE(ret.has_value());
-        EXPECT_EQ(ret.error().code(), HostFnErrorCode::Exit);
+        if (!ret.has_value()) {
+          EXPECT_EQ(ret.error().code(), HostFnErrorCode::Exit);
+        }
 
         co_return InvokeError{InvokeErrorCode::Deterministic};
       });
@@ -1043,7 +1032,9 @@ TEST_F(SyscallAuthTokenTest, ReturnUnownedAuthTokensCausesExit)
         auto ret = co_await ctx.syscall<SyscallNo::kReturn>(
             std::span<const std::byte>{buf}, false, auth_bytes);
         EXPECT_FALSE(ret.has_value());
-        EXPECT_EQ(ret.error().code(), HostFnErrorCode::Exit);
+        if (!ret.has_value()) {
+          EXPECT_EQ(ret.error().code(), HostFnErrorCode::Exit);
+        }
 
         co_return InvokeError{InvokeErrorCode::Deterministic};
       });
@@ -2675,7 +2666,9 @@ TEST_F(SyscallAuthTokenTest, ReturnRevertWithMintedAuthTokenCausesExit)
         auto ret = co_await ctx.syscall<SyscallNo::kReturn>(
             std::span<const std::byte>{}, true, auth_bytes);
         EXPECT_FALSE(ret.has_value());
-        EXPECT_EQ(ret.error().code(), HostFnErrorCode::Exit);
+        if (!ret.has_value()) {
+          EXPECT_EQ(ret.error().code(), HostFnErrorCode::Exit);
+        }
         co_return InvokeError{InvokeErrorCode::Deterministic};
       });
   auto child_contract = std::make_unique<NativeContract>(std::move(fns_child));
@@ -2920,7 +2913,9 @@ TEST_F(SyscallAuthTokenTest, RevertedConsumeLeavesNoTraceOnAuthTokenIds)
             std::as_bytes(std::span<const uint32_t>{range_words}),
             revert_flag != 0, std::span<const std::byte>{});
         EXPECT_FALSE(ret.has_value());
-        EXPECT_EQ(ret.error().code(), HostFnErrorCode::Return);
+        if (!ret.has_value()) {
+          EXPECT_EQ(ret.error().code(), HostFnErrorCode::Return);
+        }
         co_return InvokeStatus<void>{};
       });
   auto child_contract = std::make_unique<NativeContract>(std::move(fns_child));

@@ -60,11 +60,6 @@ namespace hogd {
 class RCQCyclicCrossQueueTest : public ::testing::Test,
                                 public NativeContractTestFramework {
 public:
-  RCQCyclicCrossQueueTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
   void SetUp() override
   {
     auto contract_xdr = make_native_contract(0);
@@ -122,9 +117,10 @@ TEST_F(RCQCyclicCrossQueueTest, CyclicCrossQueueObservationsSucceed)
             co_await ctx.syscall<SyscallNo::kRetrocausalQueueConsume>(
                 key_a, true, std::as_writable_bytes(std::span(&entry, 1)),
                 entry_len);
-        if (!peek_res.has_value())
+        if (!peek_res.has_value()) {
           co_return NativeContractBuilder::host_fn_error_conversion(
               peek_res.error());
+        }
         if (peek_res.value() != SyscallErrorCode::kSyscallErrorCodeNone)
           co_return InvokeError{InvokeErrorCode::Deterministic};
 
@@ -135,9 +131,10 @@ TEST_F(RCQCyclicCrossQueueTest, CyclicCrossQueueObservationsSucceed)
         auto key_b = make_storage_key("queue_b");
         auto ins = co_await ctx.syscall<SyscallNo::kRetrocausalQueueInsert>(
             key_b, std::as_bytes(std::span(&val, 1)));
-        if (!ins.has_value())
+        if (!ins.has_value()) {
           co_return NativeContractBuilder::host_fn_error_conversion(
               ins.error());
+        }
 
         auto ws = co_await ctx.syscall<SyscallNo::kBytestringSet>(
             make_storage_key("marker_a"),
@@ -157,9 +154,10 @@ TEST_F(RCQCyclicCrossQueueTest, CyclicCrossQueueObservationsSucceed)
             co_await ctx.syscall<SyscallNo::kRetrocausalQueueConsume>(
                 key_b, true, std::as_writable_bytes(std::span(&entry, 1)),
                 entry_len);
-        if (!peek_res.has_value())
+        if (!peek_res.has_value()) {
           co_return NativeContractBuilder::host_fn_error_conversion(
               peek_res.error());
+        }
         if (peek_res.value() != SyscallErrorCode::kSyscallErrorCodeNone)
           co_return InvokeError{InvokeErrorCode::Deterministic};
 
@@ -170,9 +168,10 @@ TEST_F(RCQCyclicCrossQueueTest, CyclicCrossQueueObservationsSucceed)
         auto key_a = make_storage_key("queue_a");
         auto ins = co_await ctx.syscall<SyscallNo::kRetrocausalQueueInsert>(
             key_a, std::as_bytes(std::span(&val, 1)));
-        if (!ins.has_value())
+        if (!ins.has_value()) {
           co_return NativeContractBuilder::host_fn_error_conversion(
               ins.error());
+        }
 
         auto ws = co_await ctx.syscall<SyscallNo::kBytestringSet>(
             make_storage_key("marker_b"),

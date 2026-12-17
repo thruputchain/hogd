@@ -50,6 +50,12 @@ check_item_key_type(StorageKeyType key_type, StorageItemType item_type)
         assert(false);
       }
       break;
+    case StorageKeyType::OutboundQueue:
+      // Nothing is ever stored at an outbound queue key.
+      error("item type is not valid for key type: {} with {}", key_type,
+            item_type);
+      assert(false);
+      break;
     default:
       return;
       // item type is valid for key type
@@ -85,7 +91,8 @@ check_delta_type(StorageKeyType key_type, StorageDeltaType delta_type)
       break;
     case StorageKeyType::ContractData:
       if (delta_type == StorageDeltaType::kDeltaTypeAuthDataChange ||
-          delta_type == StorageDeltaType::kDeltaTypeDeployContract) {
+          delta_type == StorageDeltaType::kDeltaTypeDeployContract ||
+          delta_type == StorageDeltaType::kDeltaTypeOutboundQueueInsert) {
         error("delta type is not valid for key type: {} with {}", key_type,
               delta_type);
         assert(false);
@@ -98,6 +105,15 @@ check_delta_type(StorageKeyType key_type, StorageDeltaType delta_type)
       // key-type assert in make_contract_data_key at block close. Reject it
       // here so a buggy executor surfaces at the RPC boundary instead.
       if (delta_type != StorageDeltaType::kDeltaTypeConsumeUniquifier) {
+        error("delta type is not valid for key type: {} with {}", key_type,
+              delta_type);
+        assert(false);
+      }
+      break;
+    case StorageKeyType::OutboundQueue:
+      // An outbound queue key only ever carries an insert count, and an
+      // insert count only ever goes to one.
+      if (delta_type != StorageDeltaType::kDeltaTypeOutboundQueueInsert) {
         error("delta type is not valid for key type: {} with {}", key_type,
               delta_type);
         assert(false);

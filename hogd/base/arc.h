@@ -90,9 +90,10 @@ public:
   // owns nothing.
   std::shared_ptr<const T> share() const noexcept
   {
-    if (!has_value()) [[unlikely]]
+    if (!has_value()) [[unlikely]] {
       return std::shared_ptr<const T>(std::shared_ptr<const T>(),
                                       &empty_value());
+    }
     return ptr_;
   }
 

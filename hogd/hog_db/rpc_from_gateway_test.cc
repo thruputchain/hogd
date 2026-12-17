@@ -23,7 +23,6 @@
 #include "storage_item.hh"
 #include "types.hh"
 
-#include "hog_exec_constants.hh"
 #include "hogd/base/io.h"
 #include "hogd/base/log.h"
 #include "hogd/base/network_config_params.h"
@@ -197,6 +196,22 @@ TEST(HogDbGatewayRpcTest, MetadataReadPreservesDeploymentAndMissingRow)
   EXPECT_EQ(result.payload().items[1].error(), RPCError::kRPCNotFound);
 }
 
+// Nothing is ever stored at an outbound queue key, so a read finds nothing.
+TEST(HogDbGatewayRpcTest, OutboundQueueReadIsNotFound)
+{
+  RPCContext ctx(make_dao(), nullptr);
+  HogDbGatewayRpc gateway(ctx);
+  AddressAndKey query;
+  query.address[0] = 1;
+  query.key.key_type(StorageKeyType::OutboundQueue);
+  AddressAndKeyBatch batch;
+  batch.push_back(query);
+  auto result = decode(gateway.dbgateway_get_items(batch)());
+  ASSERT_EQ(result.error(), RPCError::kRPCNone);
+  ASSERT_EQ(result.payload().items.size(), 1U);
+  EXPECT_EQ(result.payload().items[0].error(), RPCError::kRPCNotFound);
+}
+
 TEST(HogDbGatewayRpcTest, ConfigPreservesStatedValuesAndResolvesDefaults)
 {
   HogDbDAO dao = make_dao();
@@ -348,8 +363,7 @@ TEST(HogDbGatewayRpcTest, GetItemsContractDataNNIntDecodesCanonicalBytes)
     StorageLongHash base_hash = dao.compute_full_db_hash();
     PerThreadARC<BlockTX> block_tx(
         dao, cost_model, background_commit_worker, BlockHeight{1},
-        BlockExecutionMode::kBlockExecutionModeProposal,
-        static_cast<uint32_t>(kMaxSavepointDepth));
+        BlockExecutionMode::kBlockExecutionModeProposal, NetworkConfigParams{});
     ASSERT_TRUE(block_tx.try_acquire_reference());
     InvokeTX invoke_tx(block_tx);
 

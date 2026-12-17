@@ -74,9 +74,10 @@ db_connection_buckets(const x23::Vec<int> &allowed, int nbuckets,
       groups.emplace_back();
     groups[it->second].push_back(cpu);
   }
-  for (auto &g : groups)
+  for (auto &g : groups) {
     std::ranges::stable_sort(g, {},
                              [&core](int cpu) { return core.bucket(cpu); });
+  }
 
   // Ids outside the mask go to bucket 0; every bucket gets at least one
   // allowed CPU, so each one is valid and gets a connection.
@@ -87,9 +88,10 @@ db_connection_buckets(const x23::Vec<int> &allowed, int nbuckets,
   // Fewer connections than LLCs: some connection has to span LLCs, but no
   // LLC is split.
   if (nbuckets <= ngroups) {
-    for (int i = 0; i < ngroups; i++)
+    for (int i = 0; i < ngroups; i++) {
       for (int cpu : groups[i])
         buckets[cpu] = i % nbuckets;
+    }
     return buckets;
   }
 
@@ -103,11 +105,12 @@ db_connection_buckets(const x23::Vec<int> &allowed, int nbuckets,
         (nbuckets - ngroups) * static_cast<int>(groups[i].size()) / total;
     given += share[i];
   }
-  for (int i = 0; given < nbuckets; i = (i + 1) % ngroups)
+  for (int i = 0; given < nbuckets; i = (i + 1) % ngroups) {
     if (std::cmp_less(share[i], groups[i].size())) {
       share[i]++;
       given++;
     }
+  }
 
   int base = 0;
   for (int i = 0; i < ngroups; i++) {
@@ -133,14 +136,17 @@ db_connection_map()
     x23::Vec<int> allowed;
 #ifdef __linux__
     cpu_set_t mask;
-    if (sched_getaffinity(0, sizeof(mask), &mask) == 0)
-      for (int id = 0; id < CPU_SETSIZE; id++)
+    if (sched_getaffinity(0, sizeof(mask), &mask) == 0) {
+      for (int id = 0; id < CPU_SETSIZE; id++) {
         if (CPU_ISSET(id, &mask))
           allowed.push_back(id);
+      }
+    }
 #endif
-    if (allowed.empty())
+    if (allowed.empty()) {
       for (int i = 0; i < ncpu; i++)
         allowed.push_back(i);
+    }
     // ncpu also honors DEFAULT_THREADPOOL_SIZE.
     const int nbuckets =
         std::min({nconnections, ncpu, static_cast<int>(allowed.size())});

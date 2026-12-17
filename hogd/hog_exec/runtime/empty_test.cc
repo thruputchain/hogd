@@ -19,12 +19,7 @@ TEST(EmptyTest, RepeatedInstantiate)
 
 // NOLINTNEXTLINE(misc-use-internal-linkage)
 struct EmptyTestStruct : public NativeContractTestFramework,
-                         public ::testing::Test {
-  EmptyTestStruct()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-};
+                         public ::testing::Test {};
 
 TEST_F(EmptyTestStruct, Basic1)
 {
