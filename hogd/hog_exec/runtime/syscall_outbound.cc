@@ -14,14 +14,9 @@ SyscallInnerResult
 syscall_OutboundQueueInsert_inner(SystemCallHandler &syscall_handler,
                                   OutboundMessageId const &message_id)
 {
-  auto status = syscall_handler.insert_outbound_message(message_id);
-  if (!status) {
-    return SyscallInnerResult{status.error().to_host_fn_error(),
-                              WrappedGasAmount{0}};
-  }
-  if (auto const &insert_status = *status; !insert_status) {
-    return SyscallInnerResult{insert_status.error().code(),
-                              WrappedGasAmount{0}};
+  if (auto status = syscall_handler.insert_outbound_message(message_id);
+      !status) {
+    return SyscallInnerResult{status.error().code(), WrappedGasAmount{0}};
   }
   return SyscallInnerResult{SyscallErrorCode::kSyscallErrorCodeNone,
                             WrappedGasAmount{0}};

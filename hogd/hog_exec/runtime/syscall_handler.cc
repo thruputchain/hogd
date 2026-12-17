@@ -2538,7 +2538,7 @@ SystemCallHandler::set_address_required_weight(Weight required_weight)
                           });
 }
 
-SystemStatus<SyscallStatus<void>>
+SyscallStatus<void>
 SystemCallHandler::insert_outbound_message(OutboundMessageId const &message_id)
 {
   assert(!invocation_frame_stack_.empty());

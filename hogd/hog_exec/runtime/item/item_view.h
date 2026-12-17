@@ -331,7 +331,6 @@ public:
   uint32_t inserts() const { return inserts_; }
 
   StorageDelta get_delta() const;
-  [[nodiscard]] constexpr static SyscallStatus<void> validate() { return {}; }
 
   constexpr static ItemViewType kItemType = ItemViewType::kOutboundQueue;
 

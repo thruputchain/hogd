@@ -486,7 +486,7 @@ public:
   // Counts one more insert into the current contract's outbound queue (see
   // OutboundQueueItem), or fails with InvalidSyscallInput once the contract
   // has made max_outbound_queue_block_entries in this transaction.
-  [[nodiscard]] SystemStatus<SyscallStatus<void>>
+  [[nodiscard]] SyscallStatus<void>
   insert_outbound_message(OutboundMessageId const &message_id);
 
   // Auth token syscalls
