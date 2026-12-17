@@ -38,6 +38,7 @@
 #include "hogd/hog_exec/runtime/rv32/stack_usage.h"
 #include "hogd/hog_exec/runtime/syscall_meta_concept.h"
 #include "invoke_flag.hh"
+#include "outbound_queue.hh"
 #include "retrocausal_queue.hh"
 #include "rpc_types.hh"
 #include "storage_item.hh"
@@ -164,7 +165,7 @@ public:
       std::unique_ptr<InvocationFrameTrace> stashed_parent_trace) noexcept;
 
   InvocationFrameOutput get_most_recent_frame_output() const;
-  x23::Vec<TxEmittedEvent> get_most_recent_frame_events() const;
+  TxEmissions get_most_recent_frame_emissions() const;
   // As above, but move the output and events out instead of copying them (the
   // return buffer and event payloads can be large). For a caller that is done
   // with the handler: afterwards the getters above return unspecified values.
@@ -207,7 +208,7 @@ public:
   x23::Vec<TxEmittedEvent> copy_active_frame_events() const
   {
     CHECK(!invocation_frame_stack_.empty());
-    return invocation_frame_stack_.copy_active_frame_events();
+    return invocation_frame_stack_.copy_active_frame_emissions().events;
   }
 
   // Copy events from the last (root) frame after it has finished.
@@ -215,7 +216,7 @@ public:
   {
     CHECK(last_frame_.has_value());
     // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
-    return (*last_frame_).get_events();
+    return (*last_frame_).get_emissions().events;
   }
   // Called after the root invocation completes (by root_invoke or the mock
   // path) with the root frame's result. Stores it as root_invoke_result_
@@ -478,6 +479,13 @@ public:
 
   [[nodiscard]] SystemStatus<SyscallStatus<void>>
   set_address_required_weight(Weight required_weight);
+
+  // == Outbound queue ==
+  // Counts one more insert into the current contract's outbound queue (see
+  // OutboundQueueItem), or fails with InvalidSyscallInput once the contract
+  // has made max_outbound_queue_block_entries in this transaction.
+  [[nodiscard]] SyscallStatus<void>
+  insert_outbound_message(OutboundMessageId const &message_id);
 
   // Auth token syscalls
   [[nodiscard]] SyscallStatus<uint32_t>
