@@ -142,7 +142,6 @@ public:
     exec_clients_ =
         co_await MempoolExecutorRpc::get_clients(num_exec_shards_,
                                                  kNumClientsPerExecutor);
-    co_await Health::instance().set_status(Health::Status::kOk);
     ready_.store(true, std::memory_order_release);
     ready_waiters_.store(true);
     ready_waiters_.broadcast(&default_threadpool());

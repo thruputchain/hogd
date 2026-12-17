@@ -31,7 +31,6 @@
 #include "hogd/base/xdr_util.h"
 #include "hogd/container/flat_key_set.h"
 #include "hogd/crypto/crypto.h"
-#include "hogd/hog_event/utilities.h"
 #include "hogd/hog_exec/common/status.h"
 #include "hogd/hog_exec/components/auth_subtoken.h"
 #include "hogd/hog_exec/components/contract_trait.h"
@@ -193,7 +192,7 @@ SystemCallHandler::SystemCallHandler(
   : runtime_context_(runtime_context), db_proxy_(std::move(db_proxy)),
     event_server_proxy_(std::move(event_server_proxy)),
     invocation_frame_stack_(
-        [this](InvocationFrame &&last_frame) {
+        [this](RootFrameResult &&last_frame) {
           commit_last_call_frame_success(std::move(last_frame));
         },
         db_proxy_, snapshot_cache.get_network_config_params()),
@@ -222,7 +221,7 @@ SystemCallHandler::SystemCallHandler(
   : runtime_context_(runtime_context), db_proxy_(std::move(db_proxy)),
     event_server_proxy_(std::move(event_server_proxy)),
     invocation_frame_stack_(
-        [this](InvocationFrame &&last_frame) {
+        [this](RootFrameResult &&last_frame) {
           commit_last_call_frame_success(std::move(last_frame));
         },
         db_proxy_, snapshot_cache.get_network_config_params()),
@@ -628,7 +627,7 @@ SystemCallHandler::try_commit_transaction()
   assert(root_invoke_succeeded());
   assert(root_invoke_result_.result_.has_value());
   // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
-  InvocationFrame &last_frame = last_frame_.value();
+  RootFrameResult &last_frame = last_frame_.value();
 
   // If the last frame was set to manually revert, then we commit the
   // transaction as a no-op: body effects are discarded, but RCQ observations
@@ -663,8 +662,7 @@ SystemCallHandler::try_commit_transaction()
   // nonce makes try_acquire_frame_locks fail, rejecting the tx as a replay.
   add_replay_nonce_delta();
 
-  auto r = co_await last_frame.try_acquire_frame_locks(db_proxy_, observations,
-                                                       /*root_commit=*/true);
+  auto r = co_await last_frame.try_acquire_frame_locks(db_proxy_, observations);
   if (!r.has_value()) {
     co_return co_await abort_after_commit_failure(to_exec_result(
                                                       r.error().code()),
@@ -1325,7 +1323,7 @@ SystemCallHandler::report_tx_failure(TxFailureCause cause) const
 }
 
 void
-SystemCallHandler::commit_last_call_frame_success(InvocationFrame &&frame)
+SystemCallHandler::commit_last_call_frame_success(RootFrameResult &&frame)
 {
   last_frame_.emplace(std::move(frame));
 }
@@ -1616,28 +1614,30 @@ SystemCallHandler::log_event(Topic const *topic0, Topic const *topic1,
     return SyscallError{SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput};
   }
 
-  x23::Buf buf;
-  uint32_t num_topics = 0;
+  // Build the bytes in the event itself, at their final size: one allocation.
+  TxEmittedEvent event{.contract_address = get_current_address(),
+                       .num_topics = 0,
+                       .serialized_event = {}};
+  auto &bytes = event.serialized_event;
+  bytes.reserve(serialized_size);
   if (topic0) {
-    buf.append_range(*topic0);
-    num_topics++;
+    bytes.append_range(*topic0);
+    event.num_topics++;
   }
   if (topic1) {
-    buf.append_range(*topic1);
-    num_topics++;
+    bytes.append_range(*topic1);
+    event.num_topics++;
   }
   if (topic2) {
-    buf.append_range(*topic2);
-    num_topics++;
+    bytes.append_range(*topic2);
+    event.num_topics++;
   }
 
-  buf.append_range(
+  bytes.append_range(
       std::span<const uint8_t>(reinterpret_cast<const uint8_t *>(data.data()),
                                data.size()));
 
-  invocation_frame_stack_.log_event(
-      make_tx_emitted_event(get_current_address(), num_topics,
-                            std::as_bytes(std::span(buf))));
+  invocation_frame_stack_.log_event(std::move(event));
   return {};
 }
 

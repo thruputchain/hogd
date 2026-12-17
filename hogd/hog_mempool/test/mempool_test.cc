@@ -16,8 +16,10 @@
 #include <mutex>
 #include <optional>
 #include <set>
+#include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <tuple>
 #include <unordered_set>
@@ -40,8 +42,11 @@
 #include "header.hh"
 #include "hogd/base/chunked_vector.h"
 #include "hogd/base/coropoll.h"
+#include "hogd/base/daemon_process_test.h"
 #include "hogd/base/log.h"
+#include "hogd/base/network_hash.h"
 #include "hogd/base/rpc_server.h"
+#include "hogd/base/string.h"
 #include "hogd/base/test.h"
 #include "hogd/base/types.h"
 #include "hogd/base/xdr_util.h"
@@ -67,11 +72,14 @@
 #include "hogd/http/http.h"
 #include "hogd/http/http_test.h"
 #include "hogd/init.h"
+#include "hogd/metrics/health.h"
+#include "hogd/metrics/operator_rpc.h"
 #include "hogd/metrics/shared.h"
 #include "hogd/storage_cost/storage_cost_model.h"
 #include "hogd/version.h"
 #include "hogd/xdr/protocol_token.h"
 #include "integration.hh"
+#include "operator.hh"
 #include "parallel.hh"
 #include "proposal.hh"
 #include "proposal_hash.h"
@@ -5262,8 +5270,42 @@ TEST(Mempool, GenesisLoadGatewayGetTipDataRace)
   EXPECT_TRUE(registration.event_registered(nullptr));
 }
 
+TEST(Mempool, OperatorStatusBeforeDatabaseRegistration)
+{
+  NetworkHash network_hash{};
+  network_hash.back() = 1;
+  auto daemon =
+      DaemonProcess::start(HOG_MEMPOOL_BINARY,
+                           {"--bind-ip", "127.0.0.1", "--network-hash",
+                            format_network_hash(network_hash),
+                            "--num-db-shards", "1", "--num-exec-shards", "1",
+                            "--operator-port", "0"});
+  daemon.wait_until_log_contains("PORT mempool.db=");
+  const auto metrics = daemon.require_port("mempool.metrics");
+  auto client =
+      create_client<Operator1>("127.0.0.1",
+                               daemon.require_port("mempool.operator"))()
+          .value();
+  const auto status = client.operator_status()();
+  EXPECT_EQ(std::string_view(status.role), "scheduler");
+  EXPECT_EQ(status.readiness, OperatorReadiness::OPERATOR_STARTING);
+  ASSERT_TRUE(status.network_hash);
+  EXPECT_EQ(*status.network_hash, network_hash);
+  EXPECT_TRUE(status.positions.empty());
+
+  const auto health =
+      request(metrics, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+  EXPECT_NE(health.find("\"role\":\"scheduler\""), std::string::npos);
+  EXPECT_NE(health.find("\"readiness\":\"starting\""), std::string::npos);
+  const auto hex_hash = encode_hex(std::as_bytes(std::span(network_hash)));
+  EXPECT_NE(health.find("\"network_hash\":\"" + hex_hash + "\""),
+            std::string::npos);
+}
+
 TEST(Mempool, RuntimeReadinessWaitsForEventAndAllExecutors)
 {
+  Health::instance().set_role(kSchedulerRole, kSchedulerCommittedPosition,
+                              MempoolTestInfra::kNetworkHash)();
   MempoolTestInfra server(/*skip_genesis_block=*/true);
   GenesisConfigurationBuilder builder;
   auto root_contract = load_stock_genesis_root_contract();
@@ -5330,7 +5372,22 @@ TEST(Mempool, RuntimeReadinessWaitsForEventAndAllExecutors)
             std::future_status::ready);
   runtime_init.get();
   EXPECT_TRUE(server.mempool_coord_rpc().ready());
-  EXPECT_NE(health_status().find("\"status\":\"ok\""), std::string::npos);
+  // Coordinator RPCs can proceed, but the public gateway is still closed.
+  RpcServer<OperatorRpc> operator_server;
+  const auto port = operator_server.start_server(x23::HostPort{"127.0.0.1", 0});
+  auto client = create_client<Operator1>("127.0.0.1", port)().value();
+  const auto status = client.operator_status()();
+  EXPECT_EQ(status.readiness, OperatorReadiness::OPERATOR_STARTING);
+  const auto readyz =
+      request(health_port, "GET /readyz HTTP/1.1\r\nHost: localhost\r\n\r\n");
+  EXPECT_NE(readyz.find("HTTP/1.1 503"), std::string::npos);
+  ASSERT_EQ(status.positions.size(), 1U);
+  EXPECT_EQ(std::string_view(status.positions[0].name), "committed");
+  EXPECT_EQ(status.positions[0].height, 0);
+  EXPECT_NE(health_status().find(
+                R"("positions":[{"name":"committed","height":0}])"),
+            std::string::npos);
+  EXPECT_NE(health_status().find("\"status\":\"starting\""), std::string::npos);
   ASSERT_EQ(pending_proposal.wait_for(std::chrono::seconds(5)),
             std::future_status::ready);
   EXPECT_EQ(pending_proposal.get().outcome(),

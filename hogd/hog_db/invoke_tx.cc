@@ -576,6 +576,21 @@ InvokeTX::request_retrocausal_queue(const ItemKey &key,
   return request_change(key, std::move(change));
 }
 
+HogDbStatus<void>
+InvokeTX::request_outbox(const ItemKey &key, uint32_t message_count,
+                         StorageDeltaFlagSet flags)
+{
+  if (message_count == 0) {
+    return HogDbError(HogDbCode::kInvalidExecutorBehavior);
+  }
+  // Inserts always commute, so an outbox change is never exclusive.
+  if (flags & std::to_underlying(StorageDeltaFlags::ExclusiveLock)) {
+    last_conflict_reason_ = DbConflictCode::ExclusiveLockDenied;
+    return HogDbError(HogDbCode::kConflict);
+  }
+  return request_change(key, ItemChange(OutboxIt(message_count)));
+}
+
 DbConflictCode
 InvokeTX::conflict_reason_for(HogDbCode code) const
 {
