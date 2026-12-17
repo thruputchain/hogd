@@ -40,13 +40,12 @@ namespace hogd {
 
 InvocationFrame::InvocationFrame(
     ContractAddress const &address, Calldata &&calldata, InvokeFlagSet flags,
-    size_t events_start, size_t outbound_messages_start,
+    TxEmissions::Mark emissions_start,
     std::vector<RegisteredAuthToken> &&forwarded_auth_tokens,
     NetworkConfigParams const &params)
   : hash_buffers_(params.max_sha256_buffers), address_(address),
     calldata_(std::forward<Calldata>(calldata)), flags_(flags),
-    events_start_(events_start),
-    outbound_messages_start_(outbound_messages_start),
+    emissions_start_(emissions_start),
     auth_tokens_(std::move(forwarded_auth_tokens)),
     forwarded_auth_token_count_(static_cast<uint32_t>(auth_tokens_.size()))
 {}
@@ -229,12 +228,11 @@ InvocationFrame::try_acquire_frame_locks(
 }
 
 RootFrameResult::RootFrameResult(InvocationFrame &&frame,
-                                 x23::Vec<TxEmittedEvent> &&events,
-                                 x23::Vec<OutboundMessage> &&outbound_messages)
+                                 TxEmissions &&emissions)
   // The verdict is read off the output, so take it before the output moves.
   : should_revert_(frame.should_revert()),
-    output_(std::move(frame.to_return_output_)), events_(std::move(events)),
-    outbound_messages_(std::move(outbound_messages)),
+    output_(std::move(frame.to_return_output_)),
+    emissions_(std::move(emissions)),
     try_invoke_frame_count_(frame.try_invoke_frame_count_),
     modified_items_(std::move(frame.modified_items_)),
     new_contract_deployments_(std::move(frame.new_contract_deployments_))
@@ -306,8 +304,8 @@ InvocationFrameStack::start_frame(ContractAddress const &address,
       forwarded_tokens.push_back(*token);
     }
     frame_stack_.emplace_back(address, std::forward<Calldata>(calldata), flags,
-                              events_.size(), outbound_messages_.size(),
-                              std::move(forwarded_tokens), config_params_);
+                              emissions_.mark(), std::move(forwarded_tokens),
+                              config_params_);
   } catch (...) {
     return SystemError{SystemErrorCode::Unrecoverable};
   }
@@ -469,11 +467,9 @@ InvocationFrameStack::finish_frame(InvokeStatus<void> result,
     assert(stack_size == 1);
     // last frame -- push frame contents to external caller
     // (SystemCallHandler), via the supplied lambda
-    last_frame_action_(RootFrameResult(std::move(frame_stack_.back()),
-                                       std::move(events_),
-                                       std::move(outbound_messages_)));
-    events_.clear();
-    outbound_messages_.clear();
+    last_frame_action_(
+        RootFrameResult(std::move(frame_stack_.back()), std::move(emissions_)));
+    emissions_ = TxEmissions{};
   }
 
   frame_stack_.pop_back();

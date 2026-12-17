@@ -261,7 +261,7 @@ TEST_F(OutboundQueueInsertTest, AbortedFrameDiscardsItsInserts)
                                    *context_);
   ASSERT_TRUE(handler.root_invoke()().is_root_success());
   // Only the second child's messages go to the event server.
-  EXPECT_EQ(handler.get_most_recent_frame_outbound_messages(),
+  EXPECT_EQ(handler.get_most_recent_frame_emissions().outbound_messages,
             (x23::Vec<OutboundMessage>{message(kSender, 0),
                                        message(kSender, 1)}));
   ASSERT_EQ(handler.try_commit_transaction()(), ExecResult::ExecResultOK);
@@ -280,7 +280,7 @@ TEST_F(OutboundQueueInsertTest, SuccessiveChildrenCarryTheRunningTotal)
     auto handler = make_new_system_call_handler(tx, *context_);
     ASSERT_TRUE(handler.root_invoke()().is_root_success());
     // Both children's messages, in order, go to the event server.
-    EXPECT_EQ(handler.get_most_recent_frame_outbound_messages(),
+    EXPECT_EQ(handler.get_most_recent_frame_emissions().outbound_messages,
               (x23::Vec<OutboundMessage>{message(kSender, 0),
                                          message(kSender, 0)}));
     proposal_data = handler.extract_proposal_data();

@@ -457,46 +457,28 @@ SystemCallHandler::get_most_recent_frame_output() const
   return *invocation_frame_stack_.get_active_frame_child_return_output();
 }
 
-x23::Vec<TxEmittedEvent>
-SystemCallHandler::get_most_recent_frame_events() const
+TxEmissions
+SystemCallHandler::get_most_recent_frame_emissions() const
 {
   if (last_frame_finished_) {
     assert(invocation_frame_stack_.empty());
     if (!last_frame_.has_value()) {
-      return x23::Vec<TxEmittedEvent>();
+      return TxEmissions{};
     }
     // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
     if (last_frame_.value().should_revert()) {
-      return x23::Vec<TxEmittedEvent>();
+      return TxEmissions{};
     }
     // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
-    return last_frame_.value().get_events();
+    return last_frame_.value().get_emissions();
   }
   // No frame finished and none is active (invoke rejected before any frame
-  // started): there are no frame events to report. Kept symmetric with
+  // started): there are no frame emissions to report. Kept symmetric with
   // get_most_recent_frame_output() so both handle the pre-frame state.
   if (invocation_frame_stack_.empty()) {
-    return x23::Vec<TxEmittedEvent>();
+    return TxEmissions{};
   }
-  return invocation_frame_stack_.copy_active_frame_events();
-}
-
-x23::Vec<OutboundMessage>
-SystemCallHandler::get_most_recent_frame_outbound_messages() const
-{
-  if (last_frame_finished_) {
-    assert(invocation_frame_stack_.empty());
-    // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
-    if (!last_frame_.has_value() || last_frame_.value().should_revert()) {
-      return x23::Vec<OutboundMessage>();
-    }
-    // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
-    return last_frame_.value().get_outbound_messages();
-  }
-  if (invocation_frame_stack_.empty()) {
-    return x23::Vec<OutboundMessage>();
-  }
-  return invocation_frame_stack_.copy_active_frame_outbound_messages();
+  return invocation_frame_stack_.copy_active_frame_emissions();
 }
 
 InvocationFrameOutput
@@ -523,7 +505,7 @@ SystemCallHandler::extract_most_recent_frame_output()
 x23::Vec<TxEmittedEvent>
 SystemCallHandler::extract_most_recent_frame_events()
 {
-  // Mirrors get_most_recent_frame_events().
+  // Mirrors get_most_recent_frame_emissions().
   if (last_frame_finished_) {
     assert(invocation_frame_stack_.empty());
     // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
@@ -531,7 +513,7 @@ SystemCallHandler::extract_most_recent_frame_events()
       return x23::Vec<TxEmittedEvent>();
     }
     // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
-    return last_frame_.value().extract_events();
+    return last_frame_.value().extract_emissions().events;
   }
   if (invocation_frame_stack_.empty()) {
     return x23::Vec<TxEmittedEvent>();
@@ -652,11 +634,9 @@ SystemCallHandler::try_commit_transaction()
   // transaction as a no-op: body effects are discarded, but RCQ observations
   // and the replay nonce are still committed (see commit_body_discarded).
   if (last_frame.should_revert()) {
-    // Extract the events and outbound messages so that a reverted
-    // transaction's events and outbound messages cannot be sent to the event
-    // server.
-    last_frame.extract_events();
-    last_frame.extract_outbound_messages();
+    // Extract the emissions so that a reverted transaction's emissions cannot
+    // be sent later to the event server.
+    last_frame.extract_emissions();
     co_return co_await commit_body_discarded(
         ExecResult::ExecResultTxRootFrameReverted);
   }
@@ -742,8 +722,7 @@ SystemCallHandler::abort_transaction()
   // panic when an honest test FFI caller closes an uncommitted handler after an
   // event-emitting root_invoke (issue #2454).
   if (last_frame_.has_value()) {
-    last_frame_.value().extract_events();
-    last_frame_.value().extract_outbound_messages();
+    last_frame_.value().extract_emissions();
   }
   HogexecMetrics::mark_tx_failed(root_invoke_result_,
                                  get_block_execution_mode());
@@ -1426,7 +1405,8 @@ SystemCallHandler::~SystemCallHandler()
               transaction_committed_or_aborted_);
       }
     }
-    if (last_frame_.has_value() && !last_frame_->extract_events().empty() &&
+    if (last_frame_.has_value() &&
+        !last_frame_->get_emissions().events.empty() &&
         root_invoke_succeeded()) {
       panic("SystemCallHandler destroyed with events to emit");
     }
@@ -1588,12 +1568,9 @@ SystemCallHandler::emit_events(ExecResult exec_result,
                                ProposedTransaction proposed_tx)
 {
   assert(exec_result != ExecResult::ExecResultOK || root_invoke_succeeded());
-  auto events = (root_invoke_succeeded() && last_frame_.has_value())
-                    ? last_frame_.value().extract_events()
-                    : x23::Vec<TxEmittedEvent>{};
-  auto outbound_messages = (root_invoke_succeeded() && last_frame_.has_value())
-                               ? last_frame_.value().extract_outbound_messages()
-                               : x23::Vec<OutboundMessage>{};
+  auto emissions = (root_invoke_succeeded() && last_frame_.has_value())
+                       ? last_frame_.value().extract_emissions()
+                       : TxEmissions{};
   // The handler is finished once events are emitted, so move the root output
   // (which carries the return buffer) rather than copying it.
   auto root_output =
@@ -1607,9 +1584,9 @@ SystemCallHandler::emit_events(ExecResult exec_result,
           .exec_result = exec_result,
           .root_output = std::move(root_output),
           .gas_consumed = root_invoke_result_.gas_consumed_,
-          .events = std::move(events),
+          .events = std::move(emissions.events),
       },
-      std::move(proposed_tx), outbound_messages);
+      std::move(proposed_tx), emissions.outbound_messages);
 }
 
 SyscallStatus<void>
