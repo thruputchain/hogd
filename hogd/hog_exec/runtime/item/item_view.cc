@@ -410,13 +410,13 @@ RetrocausalQueueItem::get_delta(
 }
 
 SyscallStatus<void>
-RetrocausalQueueItem::insert_entry(QueueEntry const &entry)
+RetrocausalQueueItem::insert_entry(QueueEntry entry)
 {
   if (queue_delta_.insert.added_entries.size() >=
       kRetrocausalQueueBlockEntriesMaxLen) {
     return SyscallError{SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput};
   }
-  queue_delta_.insert.added_entries.push_back(entry);
+  queue_delta_.insert.added_entries.push_back(std::move(entry));
   return {};
 }
 

@@ -2485,7 +2485,7 @@ modify_auth_data(InvocationFrameStack &invocation_frame_stack,
   assert(item_view->get<UnmodifiedItem>());
   AddressAuthDataItem new_item;
   mutate(new_item);
-  return item_view->set(new_item);
+  return item_view->set(std::move(new_item));
 }
 } // namespace
 
