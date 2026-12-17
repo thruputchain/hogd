@@ -4,6 +4,7 @@
 #include <cassert>
 #include <cstddef>
 #include <functional>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <optional>
@@ -61,7 +62,7 @@ struct AuthTokenIdRange {
 class InvocationFrame {
 public:
   InvocationFrame(ContractAddress const &address, Calldata &&calldata,
-                  InvokeFlagSet flags, size_t event_count,
+                  InvokeFlagSet flags, size_t events_start,
                   std::vector<RegisteredAuthToken> &&forwarded_auth_tokens,
                   NetworkConfigParams const &params);
 
@@ -101,19 +102,9 @@ public:
   void set_frame_return(InvocationFrameOutput &&return_output,
                         std::vector<uint32_t> &&returned_auth_token_ids = {});
 
-  // add a log message to the output of the transaction, associated with the
-  // current call frame.
-  void log_event(TxEmittedEvent event);
-  size_t event_count() const { return event_count_; }
-
-  x23::Vec<TxEmittedEvent> const &get_events() const { return events_; }
-
-  x23::Vec<TxEmittedEvent> extract_events()
-  {
-    auto out = std::move(events_);
-    events_.clear();
-    return out;
-  }
+  // Where this frame's events start in the frame stack's events: the number
+  // the transaction had logged when the frame started.
+  size_t events_start() const { return events_start_; }
 
   bool is_try_invoke() const
   {
@@ -265,9 +256,7 @@ private:
   // flags on the invocation
   const InvokeFlagSet flags_;
 
-  // Accumulates the events created in the current call frame (and child frames)
-  x23::Vec<TxEmittedEvent> events_;
-  size_t event_count_ = 0;
+  size_t events_start_;
 
   uint32_t try_invoke_frame_count_ = 0;
 
@@ -296,7 +285,8 @@ static_assert(std::is_nothrow_move_constructible_v<InvocationFrame>);
 // rest of the frame is dropped with it.
 class RootFrameResult {
 public:
-  explicit RootFrameResult(InvocationFrame &&frame);
+  // `events` are the transaction's, which the frame stack holds.
+  RootFrameResult(InvocationFrame &&frame, x23::Vec<TxEmittedEvent> &&events);
 
   RootFrameResult(RootFrameResult const &) = delete;
   RootFrameResult &operator=(RootFrameResult const &) = delete;
@@ -387,7 +377,7 @@ public:
   size_t event_count() const
   {
     assert(!frame_stack_.empty());
-    return frame_stack_.back().event_count();
+    return events_.size();
   }
 
   // The tokens MUST be owned by the parent frame; the caller checks. Consumes
@@ -431,13 +421,19 @@ public:
   x23::Vec<TxEmittedEvent> copy_active_frame_events() const
   {
     assert(!frame_stack_.empty());
-    return frame_stack_.back().get_events();
+    return x23::Vec<TxEmittedEvent>(events_.begin() +
+                                        frame_stack_.back().events_start(),
+                                    events_.end());
   }
 
   x23::Vec<TxEmittedEvent> extract_active_frame_events()
   {
     assert(!frame_stack_.empty());
-    return frame_stack_.back().extract_events();
+    auto start = events_.begin() + frame_stack_.back().events_start();
+    x23::Vec<TxEmittedEvent> out(std::make_move_iterator(start),
+                                 std::make_move_iterator(events_.end()));
+    events_.erase(start, events_.end());
+    return out;
   }
 
   HashBuffers &get_active_frame_hash_buffers()
@@ -483,7 +479,7 @@ public:
   {
     assert(!frame_stack_.empty());
     assert(event.contract_address == frame_stack_.back().address());
-    frame_stack_.back().log_event(std::move(event));
+    events_.emplace_back(std::move(event));
   }
 
   void deploy_contract(ContractAddress const &addr,
@@ -546,7 +542,27 @@ public:
   size_t size() const { return frame_stack_.size(); }
 
 private:
+  // Drops the events the active frame logged, with those of the children that
+  // committed into it.
+  void drop_active_frame_events()
+  {
+    events_.erase(events_.begin() + frame_stack_.back().events_start(),
+                  events_.end());
+  }
+
+  // Pops the active frame without committing it.
+  void pop_failed_frame()
+  {
+    drop_active_frame_events();
+    frame_stack_.pop_back();
+  }
+
   std::vector<InvocationFrame> frame_stack_;
+  // The events of every frame on the stack, in the order they were logged.
+  // A frame that commits leaves its events here for its parent, and one that
+  // fails or reverts drops them, so nothing is copied between frames. The
+  // root frame's go to its RootFrameResult.
+  x23::Vec<TxEmittedEvent> events_;
   std::function<void(RootFrameResult &&)> last_frame_action_;
   PerTransactionDatabaseProxy &db_proxy_;
   NetworkConfigParams const &config_params_;
