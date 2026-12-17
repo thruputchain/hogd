@@ -7,9 +7,7 @@
 
 namespace hogd {
 
-// The insert reaches HogDb as a count, the current contract's
-// kDeltaTypeOutboundQueueInsert delta, and the message joins the frame's
-// outbound messages, which go to the event server with its events.
+// See SystemCallHandler::insert_outbound_message.
 SyscallInnerResult
 syscall_OutboundQueueInsert_inner(SystemCallHandler &syscall_handler,
                                   OutboundMessageId const &message_id)

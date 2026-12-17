@@ -147,10 +147,8 @@ try_invoke_sender(NativeSyscallContext &ctx, uint32_t entrypoint)
       CopyableInvokeOutputs{});
 }
 
-// A driver entrypoint that try_invokes the sender at each of [entrypoints] in
-// turn. A try_invoke reports a child's failure in its outputs, not its return
-// code, so this only checks that each call went through; the tests tell the
-// outcomes apart by what commits.
+// Try_invokes the sender at each of [entrypoints], checking only that each call
+// went through; the tests judge the outcomes by what commits.
 NativeContract::function_t
 try_invokes_each(std::vector<uint32_t> entrypoints)
 {
