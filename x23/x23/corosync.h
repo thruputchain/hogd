@@ -615,7 +615,7 @@ private:
       // the __owns_ byte write lands AFTER the release on lk_.  Once lk_
       // is released a concurrent CoroSem::release() can pop this waiter
       // and resume the coroutine on another thread, and ~unique_lock on
-      // that thread reads __owns_ — a data race with no happens-before
+      // that thread reads __owns_: a data race with no happens-before
       // edge protecting it.  release()->unlock() reorders: __owns_=false
       // is sequenced before the release on lk_, so it rides along in the
       // release sequence and the resumer's acquire on lk_ makes it
@@ -748,7 +748,7 @@ private:
   MVar<std::vector<ThreadPool::Job>> waiters_;
 };
 
-// CoroFutex is used as a local inside coroutine frames — must not
+// CoroFutex is used as a local inside coroutine frames; must not
 // exceed default new alignment or GCC bug #104177 will SIGSEGV.
 static_assert(alignof(CoroFutex<int>) <= __STDCPP_DEFAULT_NEW_ALIGNMENT__);
 

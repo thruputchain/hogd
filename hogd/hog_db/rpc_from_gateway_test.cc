@@ -65,7 +65,7 @@ make_dao()
 }
 
 // Builds the address+key pair that locates a native-token balance.  The
-// FreeNativeTokenBalance key has no extra payload — the address alone
+// FreeNativeTokenBalance key has no extra payload: the address alone
 // disambiguates.
 AddressAndKey
 make_balance_query(ContractAddress const &addr)

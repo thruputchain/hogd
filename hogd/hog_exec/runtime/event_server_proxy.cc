@@ -17,6 +17,7 @@
 #include "x23/async.h"
 #include "x23/cpumap.h"
 #include "x23/sockio.h"
+#include "x23/vec.h"
 
 namespace hogd {
 
@@ -77,10 +78,14 @@ EventServerProxy::close_block(BlockID block_id)
 }
 
 x23::Async<SystemStatus<void>>
-EventServerProxy::emit_event(BlockID block_id, TransactionID tx_id,
-                             TxEventLog const &tx_event_log,
-                             ProposedTransaction const &proposed_tx)
+EventServerProxy::emit_event(
+    BlockID block_id, TransactionID tx_id, TxEventLog const &tx_event_log,
+    ProposedTransaction const &proposed_tx,
+    x23::Vec<OutboundMessage> const & /*outbound_messages*/)
 {
+  // TODO(geoff): send the outbound messages with the events once
+  // eventexecutor_emit_event takes an OutboundMessageBatch
+  // (thruput-protocol#309).
   RPCError r = RPCError::kRPCNone;
   try {
     // TODO(geoff): send the transaction's outbound messages, the ids its
@@ -105,14 +110,16 @@ EventServerProxy::emit_event(BlockID block_id, TransactionID tx_id,
 
 x23::Async<SystemStatus<void>>
 PerTransactionEventServerProxy::emit_events(
-    TxEventLog const &tx_event_log, ProposedTransaction const &proposed_tx)
+    TxEventLog const &tx_event_log, ProposedTransaction const &proposed_tx,
+    x23::Vec<OutboundMessage> const &outbound_messages)
 {
   if (emitted_event_) {
     co_return SystemStatus<void>{SystemError{SystemErrorCode::Unrecoverable}};
   }
   emitted_event_ = true;
   co_return co_await event_server_proxy_.emit_event(block_id_, tx_id_,
-                                                    tx_event_log, proposed_tx);
+                                                    tx_event_log, proposed_tx,
+                                                    outbound_messages);
 }
 
 x23::Detached

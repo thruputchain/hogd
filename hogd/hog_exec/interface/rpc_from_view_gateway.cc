@@ -569,7 +569,7 @@ ViewGatewayRpc::run_view_attempt(TransactionViewQuery const &query,
   }
 
   // WAI: empty nondeterministic data causes ViewingModeData to default
-  // TryInvoke outcomes to success. This is deliberate — see the comment on
+  // TryInvoke outcomes to success. This is deliberate; see the comment on
   // ViewingModeData::view_try_invoke_bit() in execution_mode.h.
   ExpectedViewResult raw = co_await View::run_view_transaction(
       view_state.snapshot_cache,

@@ -2257,12 +2257,12 @@ TEST(TestBindingsTest, MockFrameNestedInvokeTest)
   ASSERT_NE(rc, nullptr);
   x23::Defer d2([rc] { close_runtime_context(rc); });
 
-  // Deploy contract C (innermost) at address {2} — checks caller/self
+  // Deploy contract C (innermost) at address {2}: checks caller/self
   CallerCheckData inner_check;
   auto addr_c = deploy_mock_contract(db, rc, 1, mock_contract_check_caller,
                                      &inner_check, ContractAddress{2});
 
-  // Deploy contract B (middle) at address {1} — invokes contract C
+  // Deploy contract B (middle) at address {1}: invokes contract C
   NestedInvokeData nested_data{.target = addr_c, .inner_check = &inner_check};
   auto addr_b = deploy_mock_contract(db, rc, 2, mock_contract_nested_invoke,
                                      &nested_data, ContractAddress{1});
@@ -2613,12 +2613,12 @@ TEST(TestBindingsTest, MockFrameNestedInvokeWithTracingTest)
   ASSERT_NE(rc, nullptr);
   x23::Defer d2([rc] { close_runtime_context(rc); });
 
-  // Deploy contract C (innermost) at address {2} — checks caller/self
+  // Deploy contract C (innermost) at address {2}: checks caller/self
   CallerCheckData inner_check;
   auto addr_c = deploy_mock_contract(db, rc, 1, mock_contract_check_caller,
                                      &inner_check, ContractAddress{2});
 
-  // Deploy contract B (middle) at address {1} — invokes contract C
+  // Deploy contract B (middle) at address {1}: invokes contract C
   NestedInvokeData nested_data{.target = addr_c, .inner_check = &inner_check};
   auto addr_b = deploy_mock_contract(db, rc, 2, mock_contract_nested_invoke,
                                      &nested_data, ContractAddress{1});
@@ -3285,7 +3285,7 @@ TEST(TestBindingsTest, CloseHandlerWithUnfinishedOuterFrameTest)
   free_ffi_data_buffer(finish_b.serialized_trace);
   free_ffi_data_buffer(finish_b.serialized_events);
 
-  // Frame A is still open — close_syscall_handler must not crash.
+  // Frame A is still open; close_syscall_handler must not crash.
   EXPECT_EQ(close_syscall_handler(handler.syscall_handler),
             kTestFFIErrorCodeUnrecoverableError);
 

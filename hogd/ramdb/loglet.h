@@ -334,7 +334,7 @@ Loglet::free(ItemHeader *item)
   //
   // This only is safe if the loglet is not yet given to the compactor.
   if constexpr (Rewind) {
-    // Byte-pointer subtraction within start_'s std::byte[] array — well-defined
+    // Byte-pointer subtraction within start_'s std::byte[] array: well-defined
     // and replaces the prior implementation-defined uintptr_t arithmetic.
     auto pos =
         static_cast<size_t>(reinterpret_cast<std::byte *>(item) - start_);
