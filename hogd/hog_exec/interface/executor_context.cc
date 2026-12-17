@@ -114,7 +114,7 @@ ExecutorContext::validate_transaction(ProposedTransaction proposed_tx,
 //  - Stale proposal blocks are cleaned up lazily when the block is closed
 //    or the next block opens.
 //
-// The view gateway, by contrast, does care about staleness — it serves
+// The view gateway, by contrast, does care about staleness: it serves
 // public RPCs and must not return arbitrarily old data.  See
 // ViewGatewayRpc::request_refresh() for the view-side mitigation.
 x23::Async<ExecProposeResult>

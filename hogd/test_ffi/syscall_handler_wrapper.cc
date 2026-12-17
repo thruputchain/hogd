@@ -430,7 +430,7 @@ SyscallHandlerContext::start_mock_invocation_frame(Invocation const &invocation,
   // finish pop and restore an ancestor's saved trace one frame too early, so a
   // later finish re-finalizes the same Invoke syscall record and aborts on the
   // gas_remaining_at_end guard in finish_syscall_trace() (#2948). The null
-  // placeholder is harmless — finish_frame() already tolerates a null stashed
+  // placeholder is harmless: finish_frame() already tolerates a null stashed
   // parent trace.
   invocation_frame_trace_stack_.push_back(
       std::move(stashed_parent_trace).value());
@@ -491,7 +491,7 @@ SyscallHandlerContext::finish_mock_invocation_frame(
   // failure-atomic: a throw here leaves the mock runtime stack and active
   // invocation frame paired, so the caller can retry, instead of popping the
   // mock runtime out from under a still-running handler frame (which left
-  // can_be_closed() lying about an empty stack while is_running() stayed true —
+  // can_be_closed() lying about an empty stack while is_running() stayed true,
   // issue #2658). finish_frame() below merges these into the parent (success)
   // or discards them (failure).
   auto frame_events = to_handler().copy_active_frame_events();
@@ -531,7 +531,7 @@ SyscallHandlerContext::finish_mock_invocation_frame(
   // start_mock_invocation_frame() pushes one slot per mock frame, so this stack
   // is in lockstep with the frames the harness still owes a finish (the same
   // frames mock_runtime_stack_ tracks, already checked non-empty above).
-  // Popping exactly one slot here restores the trace this frame stashed — never
+  // Popping exactly one slot here restores the trace this frame stashed, never
   // an ancestor's (#2948). The empty check stays as defensive
   // belt-and-suspenders.
   std::unique_ptr<InvocationFrameTrace> stashed_parent_trace = nullptr;
@@ -685,7 +685,7 @@ SyscallHandlerContext::finish_mock_invocation_frame(
     serialized_trace = s.value();
   }
 
-  // Only return events when the frame succeeded — failed or reverted
+  // Only return events when the frame succeeded; failed or reverted
   // frames discard their events.
   bool frame_succeeded =
       invoke_error_code == InvokeErrorCode::None && !manually_reverted;

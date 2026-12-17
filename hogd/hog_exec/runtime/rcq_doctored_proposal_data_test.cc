@@ -380,7 +380,7 @@ TEST_F(RcqDoctoredProposalDataTest,
     ASSERT_EQ(proposal_b.observed_queue_entry_sequence.size(), 2U);
   }
 
-  // Replay in validation mode with honest proposal data — must succeed.
+  // Replay in validation mode with honest proposal data; must succeed.
   discard_block(BlockExecutionMode::kBlockExecutionModeValidation);
 
   {
@@ -462,7 +462,7 @@ TEST_F(RcqDoctoredProposalDataTest, PermExclusiveWriteBlocksConcurrentRCQInsert)
   auto excl_ctx = std::make_unique<NativeContext>(std::move(excl_cmap));
 
   // B method 0: peek from RCQ on "shared" (produces a nondeterministic
-  // bit — false, no concurrent entry) then insert {10} into RCQ on
+  // bit: false, no concurrent entry) then insert {10} into RCQ on
   // "shared" (modifies the key, so the child frame needs lock
   // acquisition at commit time).
   auto b_peek_and_insert = build_contract(
@@ -496,7 +496,7 @@ TEST_F(RcqDoctoredProposalDataTest, PermExclusiveWriteBlocksConcurrentRCQInsert)
   auto obs_ctx = make_ab_context(std::move(a_try_peek_insert),
                                  std::move(b_peek_and_insert));
 
-  // TX_EXCL: perm-exclusive bytestring write on "shared" — commits.
+  // TX_EXCL: perm-exclusive bytestring write on "shared", commits.
   auto tx_excl = make_invoke_b_tx(0);
   NondeterministicProposalData excl_p;
   {
@@ -507,7 +507,7 @@ TEST_F(RcqDoctoredProposalDataTest, PermExclusiveWriteBlocksConcurrentRCQInsert)
   }
 
   // TX_OBS: A try_invokes B (peek + insert on "shared").  The peek
-  // produces a nondeterministic bit (false — no concurrent entry on
+  // produces a nondeterministic bit (false, no concurrent entry on
   // the bytestring key).  The child frame's lock acquisition fails
   // because the key is permanently exclusively locked by TX_EXCL,
   // producing a second nondeterministic bit = false.
@@ -544,9 +544,9 @@ TEST_F(RcqDoctoredProposalDataTest, PermExclusiveWriteBlocksConcurrentRCQInsert)
 
 // Variant of (1): the child frame only peeks (no insert), so it has no
 // modified items and the try_invoke succeeds.  The peek produces a
-// nondeterministic bit (false — no concurrent entry) but no observation.
+// nondeterministic bit (false, no concurrent entry) but no observation.
 // The honest proposal roundtrips in validation.  Then we doctor the
-// proposal to claim the peek found {10} — at root commit time the
+// proposal to claim the peek found {10}; at root commit time the
 // observation-only delta collides with the perm-exclusive lock.
 TEST_F(RcqDoctoredProposalDataTest,
        PermExclusiveWriteBlocksDoctoredPeekOnlyObservation)
@@ -574,7 +574,7 @@ TEST_F(RcqDoctoredProposalDataTest,
   excl_cmap.emplace(1, std::move(b_excl_write));
   auto excl_ctx = std::make_unique<NativeContext>(std::move(excl_cmap));
 
-  // B method 0: peek only — no insert, so the child frame has no
+  // B method 0: peek only; no insert, so the child frame has no
   // modified items and try_invoke lock acquisition trivially succeeds.
   auto b_peek_only = build_contract(
       [](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
@@ -745,7 +745,7 @@ TEST_F(RcqDoctoredProposalDataTest,
   }
 
   // TX_OBS: A try_invokes B (peek on "shared").  The peek produces a
-  // nondeterministic bit (false — no concurrent entry on the bytestring
+  // nondeterministic bit (false, no concurrent entry on the bytestring
   // key) and the try_invoke child succeeds (no modified items to lock).
   // 2 bits total: [peek=false, try_invoke=true].
   auto tx_obs = make_invoke_a_tx(0);
@@ -923,11 +923,11 @@ TEST_F(RcqDoctoredProposalDataTest,
 //
 // (A) PermExclusiveRCQInsertBlocksConcurrentConsume
 //   TX_A inserts {10} into RCQ on key K with ExclusiveLock, commits.
-//   TX_B tries to consume from key K — should fail in proposal mode
+//   TX_B tries to consume from key K; should fail in proposal mode
 //   because the key is in kFinalizedPermamentExclusiveLock state.
 //   Then replay both TXs in validation with honest proposal data
 //   (TX_B's bit = false).  Doctor TX_B's proposal to claim bit = true
-//   with observation {10} — validation must reject: either the root
+//   with observation {10}; validation must reject: either the root
 //   commit's observation delta collides with the perm-exclusive lock
 //   (NonDeterministicError), or block close detects no matching insert
 //   in entry_tracking_ (the insert was committed under exclusive lock,
@@ -938,7 +938,7 @@ TEST_F(RcqDoctoredProposalDataTest,
 //   frame that reverts (so we only get the observation, no destructive
 //   consume).  The reverted frame's observations are still tracked in
 //   ExecutionModeData.  Doctor the proposal to claim the observation
-//   existed — at root commit time, the observation-only delta for key K
+//   existed; at root commit time, the observation-only delta for key K
 //   must collide with the perm-exclusive lock.  This exercises the same
 //   path as DoctoredRootManualRevertRCQObservationOnPermExclusiveKey
 //   above but with an actual RCQ insert (not a bytestring) holding the
@@ -952,7 +952,7 @@ TEST_F(RcqDoctoredProposalDataTest,
 // Direct-delta test: TX_A inserts {10} into RCQ with ExclusiveLock.
 // TX_B cannot concurrently consume from the same key (lock conflict).
 // TX_B also cannot sneak in an observation-only delta claiming to have
-// seen the insert — the perm-exclusive lock blocks the push.
+// seen the insert: the perm-exclusive lock blocks the push.
 TEST_F(RcqDoctoredProposalDataTest,
        DirectDeltaPermExclusiveRCQInsertBlocksConcurrentConsume)
 {
@@ -962,7 +962,7 @@ TEST_F(RcqDoctoredProposalDataTest,
   QueueEntry entry;
   entry.push_back(10);
 
-  // TX_A: RCQ insert {10} with ExclusiveLock — commits.
+  // TX_A: RCQ insert {10} with ExclusiveLock, commits.
   auto tx_a = make_new_per_tx_db_proxy();
   {
     StorageDelta delta(StorageDeltaType::kDeltaTypeRetrocausalQueue);
@@ -975,7 +975,7 @@ TEST_F(RcqDoctoredProposalDataTest,
     ASSERT_TRUE(tx_a.commit_transaction()().has_value());
   }
 
-  // TX_B: try to consume {10} from the same key — must fail because
+  // TX_B: try to consume {10} from the same key; must fail because
   // TX_A holds a permanent exclusive lock.
   auto tx_b = make_new_per_tx_db_proxy();
   {
@@ -996,7 +996,7 @@ TEST_F(RcqDoctoredProposalDataTest,
   }
 
   // TX_C: try to push an observation-only delta (what a doctored
-  // validator would attempt) — must also fail.
+  // validator would attempt); must also fail.
   auto tx_c = make_new_per_tx_db_proxy();
   {
     StorageDelta delta(StorageDeltaType::kDeltaTypeRetrocausalQueue);
@@ -1029,7 +1029,7 @@ TEST_F(RcqDoctoredProposalDataTest,
   QueueEntry entry;
   entry.push_back(10);
 
-  // TX_A: RCQ insert {10} with ExclusiveLock — commits.
+  // TX_A: RCQ insert {10} with ExclusiveLock, commits.
   auto tx_a = make_new_per_tx_db_proxy();
   {
     StorageDelta delta(StorageDeltaType::kDeltaTypeRetrocausalQueue);
@@ -1044,7 +1044,7 @@ TEST_F(RcqDoctoredProposalDataTest,
 
   // TX_B: observation-only delta claiming to have seen {10} from the
   // concurrent entries.  This is what remains after a reverted consume
-  // frame — the destructive consume is gone but the observation persists.
+  // frame: the destructive consume is gone but the observation persists.
   auto tx_b = make_new_per_tx_db_proxy();
   {
     StorageDelta delta(StorageDeltaType::kDeltaTypeRetrocausalQueue);
@@ -1062,7 +1062,7 @@ TEST_F(RcqDoctoredProposalDataTest,
   advance_block();
 }
 
-// Direct-delta test: reversed commit order — TX_B's observation-only
+// Direct-delta test: reversed commit order. TX_B's observation-only
 // delta commits first (as could happen in validation mode where TX
 // ordering is dictated by the proposer), then TX_A's exclusive RCQ
 // insert comes after.  The exclusive insert must fail to acquire the
@@ -1092,7 +1092,7 @@ TEST_F(RcqDoctoredProposalDataTest,
     ASSERT_TRUE(tx_b.commit_transaction()().has_value());
   }
 
-  // TX_A: RCQ insert {10} with ExclusiveLock — must fail because
+  // TX_A: RCQ insert {10} with ExclusiveLock; must fail because
   // TX_B already holds a non-exclusive ref on the key.
   auto tx_a = make_new_per_tx_db_proxy();
   {
@@ -1108,7 +1108,7 @@ TEST_F(RcqDoctoredProposalDataTest,
     ASSERT_TRUE(tx_a.abort_transaction()().has_value());
   }
 
-  // TX_B's observation is committed with no matching insert —
+  // TX_B's observation is committed with no matching insert;
   // block close rejects.
   reject_block(BlockExecutionMode::kBlockExecutionModeProposal);
 }
@@ -1120,7 +1120,7 @@ TEST_F(RcqDoctoredProposalDataTest,
 
 // Doctored destructive consume (not peek) on a perm-exclusive key.
 // The consume produces a RetrocausalQueueConsumeDelta with
-// current_block_consumed entries — a different delta shape from the
+// current_block_consumed entries, a different delta shape from the
 // observation-only deltas tested above.  The perm-exclusive lock must
 // still block it at the ItemLock level.
 TEST_F(RcqDoctoredProposalDataTest,
@@ -1132,7 +1132,7 @@ TEST_F(RcqDoctoredProposalDataTest,
   QueueEntry entry;
   entry.push_back(10);
 
-  // TX_A: RCQ insert {10} with ExclusiveLock — commits.
+  // TX_A: RCQ insert {10} with ExclusiveLock, commits.
   auto tx_a = make_new_per_tx_db_proxy();
   {
     StorageDelta delta(StorageDeltaType::kDeltaTypeRetrocausalQueue);
@@ -1172,7 +1172,7 @@ TEST_F(RcqDoctoredProposalDataTest,
 
 // Root-frame destructive consume on a perm-exclusive key (no try_invoke
 // wrapper).  The root frame's try_acquire_frame_locks submits the
-// consume + observation delta directly — there is no nondeterministic
+// consume + observation delta directly; there is no nondeterministic
 // bit fallback.  The delta must be rejected at the lock level,
 // producing NonDeterministicError at root commit time.
 TEST_F(RcqDoctoredProposalDataTest,
@@ -1272,7 +1272,7 @@ TEST_F(RcqDoctoredProposalDataTest,
 
 // Multiple observers on the same perm-exclusive key.  Verifies that
 // kFinalizedPermamentExclusiveLock is stable under multiple independent
-// rejection attempts — each TX gets kConflict independently.
+// rejection attempts: each TX gets kConflict independently.
 TEST_F(RcqDoctoredProposalDataTest,
        DirectDeltaMultipleObserversOnPermExclusiveKey)
 {
@@ -1284,7 +1284,7 @@ TEST_F(RcqDoctoredProposalDataTest,
   entry_b.push_back(20);
   entry_c.push_back(30);
 
-  // TX_EXCL: RCQ insert with ExclusiveLock — commits.
+  // TX_EXCL: RCQ insert with ExclusiveLock, commits.
   auto tx_excl = make_new_per_tx_db_proxy();
   {
     StorageDelta delta(StorageDeltaType::kDeltaTypeRetrocausalQueue);
@@ -1297,7 +1297,7 @@ TEST_F(RcqDoctoredProposalDataTest,
     ASSERT_TRUE(tx_excl.commit_transaction()().has_value());
   }
 
-  // Three independent observers — all must fail.
+  // Three independent observers: all must fail.
   for (auto const &obs_entry : {entry_a, entry_b, entry_c}) {
     auto tx = make_new_per_tx_db_proxy();
     StorageDelta delta(StorageDeltaType::kDeltaTypeRetrocausalQueue);
@@ -1317,7 +1317,7 @@ TEST_F(RcqDoctoredProposalDataTest,
 // Block 1 inserts entries into the RCQ (persisted to DAO).  Block 2
 // has a perm-exclusive write on the same key.  A concurrent TX trying
 // to consume the prior-block entries must be blocked by the
-// perm-exclusive lock — the past_block_consume DAO path in
+// perm-exclusive lock; the past_block_consume DAO path in
 // RetrocausalQueueLock::try_atomic_change_lock is never reached.
 TEST_F(RcqDoctoredProposalDataTest,
        DirectDeltaPriorBlockEntriesWithPermExclusiveWrite)
@@ -1374,7 +1374,7 @@ TEST_F(RcqDoctoredProposalDataTest,
     ASSERT_TRUE(tx.abort_transaction()().has_value());
   }
 
-  // TX_C: observation-only on the same key — also blocked.
+  // TX_C: observation-only on the same key, also blocked.
   {
     auto tx = make_new_per_tx_db_proxy();
     StorageDelta delta(StorageDeltaType::kDeltaTypeRetrocausalQueue);

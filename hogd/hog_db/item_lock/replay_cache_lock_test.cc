@@ -821,7 +821,7 @@ TEST_F(ReplayCacheLockTest, MaxExpiryHeightBuildResult)
   EXPECT_EQ(100U, out->nonces[1]);
 }
 
-// ReplayCacheData::nonces must be unsigned — Uniquifier::nonce is uint64_t
+// ReplayCacheData::nonces must be unsigned: Uniquifier::nonce is uint64_t
 // and binary_search / set_union rely on matching sort semantics.
 static_assert(
     std::is_unsigned_v<decltype(ReplayCacheData{}.nonces)::value_type>,

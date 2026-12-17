@@ -1101,7 +1101,7 @@ TEST_F(SyscallAuthTokenTest, ForwardUnownedAuthTokenAfterChildRevertIsRejected)
   constexpr ContractAddress kMinterAddress = make_contract_address(1);
   constexpr ContractAddress kConsumerAddress = make_contract_address(2);
 
-  // Consumer: no-op — should never execute.
+  // Consumer: no-op, should never execute.
   std::unordered_map<Runtime::MethodID, NativeContract::function_t>
       fns_consumer;
   fns_consumer.emplace(
@@ -1150,7 +1150,7 @@ TEST_F(SyscallAuthTokenTest, ForwardUnownedAuthTokenAfterChildRevertIsRejected)
       fns_attacker;
   fns_attacker.emplace(
       0, [&](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
-        // Step 1: invoke minter with TryInvoke — it will mint and fault.
+        // Step 1: invoke minter with TryInvoke; it will mint and fault.
         CopyableInvokeInputs inputs{
             .entrypoint_id = 0,
             .gas_limit = UINT64_MAX,
@@ -1473,7 +1473,7 @@ TEST_F(SyscallAuthTokenTest, MiddleContractCannotForwardUnownedToken)
       std::make_unique<NativeContract>(std::move(fns_middle));
 
   // Caller: mints a token targeting the leaf, then invokes the middle
-  // WITHOUT forwarding the token — only passes the ID in calldata.
+  // WITHOUT forwarding the token: only passes the ID in calldata.
   std::unordered_map<Runtime::MethodID, NativeContract::function_t> fns_caller;
   fns_caller.emplace(
       0, [&](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
@@ -2049,7 +2049,7 @@ TEST_F(SyscallAuthTokenTest, ReadOnlyInvokeDropsUnreturnedForwardedAuthTokens)
         EXPECT_EQ(invoke_res.value(), SyscallErrorCode::kSyscallErrorCodeNone);
 
         // The token was dropped by the read-only child. Attempting to
-        // forward it again must fail — the caller no longer owns it.
+        // forward it again must fail: the caller no longer owns it.
         CopyableInvokeInputs inputs2{
             .entrypoint_id = 0,
             .gas_limit = UINT64_MAX,
@@ -2473,7 +2473,7 @@ TEST_F(SyscallAuthTokenTest, ReadOnlyChildFaultRestoresForwardedTokens)
         EXPECT_EQ(invoke_outputs.frame_status,
                   InvocationFrameStatusCode::Fault);
 
-        // Token was restored after the fault — caller still owns it.
+        // Token was restored after the fault; caller still owns it.
         CopyableInvokeInputs inputs2{
             .entrypoint_id = 0,
             .gas_limit = UINT64_MAX,
@@ -2588,7 +2588,7 @@ TEST_F(SyscallAuthTokenTest, ReadOnlyChildManualRevertRestoresForwardedTokens)
         EXPECT_EQ(invoke_outputs.frame_status,
                   InvocationFrameStatusCode::Abort);
 
-        // Token was restored after the manual revert — caller still owns it.
+        // Token was restored after the manual revert; caller still owns it.
         CopyableInvokeInputs inputs2{
             .entrypoint_id = 0,
             .gas_limit = UINT64_MAX,
