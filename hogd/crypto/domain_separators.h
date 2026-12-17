@@ -58,6 +58,11 @@ constexpr static auto kProposalTxsDomainSeparatorCxs =
 constexpr static auto kParallelBatchDomainSeparatorCxs =
     domain_separator_cxs<u8"ParallelBatch">();
 
+// Prefixes each leaf of a block's tree of outbound messages (see
+// hogd/container/merkle/outbound_tree.h).
+constexpr static auto kOutboundMessageDomainSeparatorCxs =
+    domain_separator_cxs<u8"OutboundMessage">();
+
 // Hashes a public key, scheme included, into the PublicKeyHash that names it
 // in a PubkeyAccountPreimage: SHA256(domain_separator || cxs(key)). Returns
 // std::nullopt if the key cannot be CXS-serialized (e.g. an unrecognized

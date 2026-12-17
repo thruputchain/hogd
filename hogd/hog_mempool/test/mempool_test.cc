@@ -390,7 +390,7 @@ TEST(Mempool, SubmitUnvettedWithOutcomesRejectsMalformedBatch)
                std::runtime_error);
 }
 
-TEST(Mempool, AuthenticatedPubkeyAccountMissingFromHogDbIsRecoverable)
+TEST(Mempool, RejectsUnfundedPubkeyAccountAfterAuthentication)
 {
   auto [raw_public_key, raw_secret_key] = ed25519_keygen();
   PublicKey public_key(CryptographicScheme::Ed25519);
@@ -425,8 +425,7 @@ TEST(Mempool, AuthenticatedPubkeyAccountMissingFromHogDbIsRecoverable)
           t_to_parallel_batch(std::move(txs))())();
 
   ASSERT_EQ(outcomes.size(), 1UL);
-  EXPECT_EQ(outcomes[0],
-            SchedGatewaySubmitOutcome::SchedGatewaySubmitInternalError);
+  EXPECT_EQ(outcomes[0], SchedGatewaySubmitOutcome::SchedGatewaySubmitUnfunded);
   EXPECT_EQ(MempoolMetrics::instance().auth_failed_tx_count.value(),
             auth_failures_before);
   EXPECT_EQ(server.mempool_coord_rpc().scheduler()->size(), 0UL);

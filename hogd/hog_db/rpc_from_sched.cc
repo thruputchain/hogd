@@ -80,14 +80,21 @@ HogDbSchedRpc::dbsched_get_native_token_ages(
   for (const ContractAddress &address : addresses) {
     HogDbStatus<NativeTokenAge> status =
         db.read_address_average_native_token_age(address);
-    if (!status) {
-      warn("Failed to read native-token age for address {}: {}",
-           HexArray(address).str(), status.error());
-      ret.push_back(NativeTokenAgeResult(DbSchedResult::DbSchedResultError));
+    if (status) {
+      ret.emplace_back(DbSchedResult::DbSchedResultOK);
+      ret.back().native_token_age() = status.value();
       continue;
     }
-    ret.push_back(NativeTokenAgeResult(DbSchedResult::DbSchedResultOK));
-    ret.back().native_token_age() = status.value();
+
+    // BalanceLock creates the age with the first balance. Startup
+    // reconciliation checks that both records exist before serving reads.
+    if (status.error() == HogDbCode::kNotFound) {
+      ret.emplace_back(DbSchedResult::DbSchedResultUnfunded);
+      continue;
+    }
+    warn("Failed to read native-token age for address {}: {}",
+         HexArray(address).str(), status.error());
+    ret.emplace_back(DbSchedResult::DbSchedResultError);
   }
   return ret;
 }

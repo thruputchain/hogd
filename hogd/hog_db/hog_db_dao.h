@@ -263,9 +263,12 @@ make_contract_code_key(const SHA256Hash &hash)
   return ret;
 }
 
-// Item type identifiers; stored in the type field in ramdb. This is the one
-// enum for item type bytes: values must never overlap, even though some are
-// only meaningful under particular key prefixes. Every value is
+// Native-token ages are scheduler bookkeeping, not state items.
+// Existing databases store these rows with type 0.
+inline constexpr uint8_t kNativeTokenAgeRow = 0;
+
+// State item type identifiers stored in the type field in ramdb. Values must
+// never overlap, even under different key prefixes. Every value is
 // consensus-frozen once shipped -- the (key, type, value) triple of each
 // state item feeds the db_hash.
 //
