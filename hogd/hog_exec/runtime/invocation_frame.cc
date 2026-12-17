@@ -13,7 +13,6 @@
 
 #include "contract.hh"
 #include "db_conflict.hh"
-#include "event.hh"
 #include "ffi_enums.hh"
 #include "hogd/base/log.h"
 #include "hogd/base/network_config_params.h"
@@ -26,7 +25,6 @@
 #include "hogd/hog_exec/runtime/item/frame_item_key.h"
 #include "hogd/hog_exec/runtime/item/item_view.h"
 #include "invoke_flag.hh"
-#include "outbound_queue.hh"
 #include "retrocausal_queue.hh"
 #include "storage_item.hh"
 #include "syscall_error.hh"
