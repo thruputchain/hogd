@@ -62,10 +62,13 @@ public:
   explicit RAMDB(std::unique_ptr<Database> db) : db_(std::move(db)) {}
   ~RAMDB() = default;
 
-  RAMDB(RAMDB &&db) noexcept : db_(std::move(db.db_)) {}
+  RAMDB(RAMDB &&db) noexcept
+    : db_(std::move(db.db_)), sync_hook_(std::move(db.sync_hook_))
+  {}
   RAMDB &operator=(RAMDB &&db) noexcept
   {
     db_ = std::move(db.db_);
+    sync_hook_ = std::move(db.sync_hook_);
     return *this;
   }
   RAMDB(const RAMDB &db) = delete;
@@ -110,8 +113,20 @@ public:
     return db_->remove(key).transform_error(to_hog_db_error);
   }
 
+  using SyncHookForTest = std::function<std::optional<HogDbStatus<uint64_t>>()>;
+
+  void set_sync_hook_for_test(SyncHookForTest hook)
+  {
+    sync_hook_ = std::move(hook);
+  }
+
   HogDbStatus<uint64_t> commit()
   {
+    if (sync_hook_) {
+      if (auto override_res = sync_hook_(); override_res.has_value()) {
+        return *override_res;
+      }
+    }
     return db_->sync().transform_error(to_hog_db_error);
   }
 
@@ -122,6 +137,11 @@ public:
   // a later commit retries.
   HogDbStatus<uint64_t> commit_and_snapshot()
   {
+    if (sync_hook_) {
+      if (auto override_res = sync_hook_(); override_res.has_value()) {
+        return *override_res;
+      }
+    }
     return db_->sync_and_snapshot(0)
         .transform([](auto &&ret) { return ret.first; })
         .transform_error(to_hog_db_error);
@@ -145,6 +165,7 @@ public:
 
 private:
   std::unique_ptr<Database> db_;
+  SyncHookForTest sync_hook_;
 };
 
 // Prefix is a prefix appended to each key to form an overall key that

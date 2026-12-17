@@ -1,0 +1,461 @@
+// Phase 3A boundary tests: capture Engine A's exact visibility and durability
+// behavior across gateway, auth, executor, and scheduler callers when sync() is
+// paused, when sync() fails, and for unsynced native-token age writes.
+
+#include <gtest/gtest.h>
+
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <latch>
+#include <memory>
+#include <optional>
+#include <span>
+#include <string>
+#include <system_error>
+#include <thread>
+#include <utility>
+
+#include "address_auth.hh"
+#include "auth_rpc.hh"
+#include "consensus.hh"
+#include "db_gateway.hh"
+#include "db_sched.hh"
+#include "rpc_types.hh"
+#include "storage_item.hh"
+#include "types.hh"
+
+#include "hogd/base/io.h"
+#include "hogd/base/log.h"
+#include "hogd/base/types.h"
+#include "hogd/base/xdr_util.h"
+#include "hogd/hog_db/hog_db_dao.h"
+#include "hogd/hog_db/hog_types.h"
+#include "hogd/hog_db/invoke_tx.h"
+#include "hogd/hog_db/rpc_context.h"
+#include "hogd/hog_db/rpc_from_auth.h"
+#include "hogd/hog_db/rpc_from_exec.h"
+#include "hogd/hog_db/rpc_from_gateway.h"
+#include "hogd/hog_db/rpc_from_sched.h"
+#include "hogd/hog_db/status.h"
+#include "hogd/ramdb/db.h"
+#include "hogd/storage_cost/storage_cost_model.h"
+#include "x23/serialize.h"
+#include "x23/x23.h"
+
+namespace hogd {
+namespace {
+
+constexpr std::size_t kTestRamBytes = 64UL * 1024 * 1024;
+
+ContractAddress
+make_addr(uint8_t seed)
+{
+  ContractAddress addr{};
+  addr[0] = seed;
+  addr[31] = static_cast<uint8_t>(seed ^ 0x5A);
+  return addr;
+}
+
+AddressAndKey
+make_balance_query(ContractAddress const &addr)
+{
+  AddressAndKey q;
+  q.address = addr;
+  q.key.key_type(StorageKeyType::FreeNativeTokenBalance);
+  return q;
+}
+
+AddressAndKey
+make_auth_query(ContractAddress const &addr)
+{
+  AddressAndKey q;
+  q.address = addr;
+  q.key.key_type(StorageKeyType::AuthData);
+  return q;
+}
+
+DbGatewayResult
+decode_gateway(const DbGatewayItemsReply &reply)
+{
+  x23::Buf wire = x23::serialize(reply);
+  DbGatewayResult result;
+  x23::deserialize(&result, x23::BufViewEnd(wire));
+  return result;
+}
+
+ConsensusValue
+make_consensus_value(BlockHeight height)
+{
+  ConsensusValue v{};
+  v.proposal_header.block_height = height;
+  v.proposal_header.block_timepoint = static_cast<uint64_t>(height + 1) * 1000;
+  v.proposal_header.network_hash[0] = 0x42;
+  return v;
+}
+
+struct CommitHarness {
+  std::filesystem::path dir_path;
+  std::unique_ptr<RPCContext> ctx;
+  std::unique_ptr<HogDbSchedRpc> sched;
+  std::unique_ptr<HogDbGatewayRpc> gateway;
+  std::unique_ptr<HogDbAuthRpc> auth;
+  std::unique_ptr<HogDbExecutorRpc> exec;
+
+  CommitHarness()
+  {
+    auto dir = Directory::open_temporary();
+    CHECK(dir.has_value());
+    dir_path = dir->get_path();
+    auto db = Database::open(dir_path.string(),
+                             Database::estimate_heap_size(kTestRamBytes), 0);
+    CHECK(db.has_value());
+    HogDbDAO dao(RAMDB(std::move(*db)));
+    auto cost_model = StorageCostModel::default_cost_model();
+    CHECK(dao.write_cost_model(cost_model).has_value());
+    ctx = std::make_unique<RPCContext>(std::move(dao), nullptr);
+    ctx->initialize_cost_model(cost_model);
+    sched = std::make_unique<HogDbSchedRpc>(*ctx);
+    gateway = std::make_unique<HogDbGatewayRpc>(*ctx);
+    auth = std::make_unique<HogDbAuthRpc>(*ctx);
+    exec = std::make_unique<HogDbExecutorRpc>(*ctx);
+  }
+
+  // Close the open Database and RPC services cleanly while keeping dir_path
+  // intact for restart/recovery verification (avoids live double-open).
+  void close()
+  {
+    exec.reset();
+    auth.reset();
+    gateway.reset();
+    sched.reset();
+    ctx.reset();
+  }
+
+  ~CommitHarness()
+  {
+    close();
+    std::error_code ec;
+    std::filesystem::remove_all(dir_path, ec);
+  }
+
+  void commit_genesis(ContractAddress const &addr, int128_t initial_balance)
+  {
+    CHECK(
+        ctx->get_db().write_address_balance(addr, initial_balance).has_value());
+    AddressAuthData auth_data{};
+    auth_data.last_written_height = 0;
+    CHECK(ctx->get_db().write_address_auth_data(addr, auth_data).has_value());
+    NativeTokenAge age{};
+    age.address = addr;
+    age.num_native_tokens[kNativeTokenAgeGroupToSchedule] =
+        to_xdr(static_cast<uint128_t>(initial_balance));
+    age.average_ages[kNativeTokenAgeGroupToSchedule] = 0;
+    CHECK(
+        ctx->get_db().write_address_average_native_token_age(age).has_value());
+
+    const BlockID genesis_id = 100;
+    auto btx =
+        ctx->open_block_tx(genesis_id,
+                           BlockExecutionMode::kBlockExecutionModeProposal);
+    CHECK(btx.has_value());
+    auto close_res = sched->dbsched_close_snapshot(genesis_id);
+    CHECK(close_res.result() == DbSchedResult::DbSchedResultOK);
+    auto commit_res =
+        sched->dbsched_commit_snapshot(genesis_id, make_consensus_value(0))();
+    CHECK(commit_res.result() == DbSchedResult::DbSchedResultOK);
+  }
+
+  // Open block 1 (height 1, block id 101) updating addr's balance/auth AND
+  // optionally funding a brand-new address newly_funded (so BalanceLock creates
+  // its height-1 native-token age row in block 1).
+  BlockID
+  prepare_block1(ContractAddress const &addr, int128_t add_balance,
+                 std::optional<ContractAddress> newly_funded = std::nullopt)
+  {
+    const BlockID parent_id = 100;
+    const BlockID block1_id = 101;
+    auto create_res = sched->dbsched_create_snapshot(
+        parent_id, block1_id,
+        BlockExecutionMode::kBlockExecutionModeProposal)();
+    CHECK(create_res == DbSchedResult::DbSchedResultOK);
+
+    InvokeTX *itx = ctx->get_invoke_tx(block1_id, 1);
+    CHECK_PTR(itx);
+    CHECK(itx->request_nnint128(make_address_balance_item_key(addr),
+                                add_balance, 0)
+              .has_value());
+    if (newly_funded.has_value()) {
+      CHECK(itx->request_nnint128(make_address_balance_item_key(*newly_funded),
+                                  int128_t{100'000}, 0)
+                .has_value());
+    }
+    AuthDataChangeArgs auth_change{};
+    auth_change.new_required_weight = Weight{1};
+    CHECK(itx->request_auth_data(addr, auth_change, 0).has_value());
+    CHECK(itx->sync_balance_locks().has_value());
+    CHECK(itx->commit().has_value());
+    ctx->close_invoke_tx(block1_id, 1, itx);
+
+    auto close_res = sched->dbsched_close_snapshot(block1_id);
+    CHECK(close_res.result() == DbSchedResult::DbSchedResultOK);
+    return block1_id;
+  }
+};
+
+// Captures Engine A's behavior while commit_block() has released
+// CommitPublicationGuard and updated tip_ to height 1, but sync() is paused.
+TEST(CommitSyncBoundaryTest, PausedSyncServesPublishedHeightAndLiveRows)
+{
+  CommitHarness h;
+  const ContractAddress addr = make_addr(1);
+  const ContractAddress funded_in_b1 = make_addr(11);
+  h.commit_genesis(addr, 1000);
+  // Before block 1 commits, funded_in_b1 has no age row (Unfunded).
+  {
+    auto pre = h.sched->dbsched_get_native_token_ages(
+        ContractAddressBatch{funded_in_b1});
+    ASSERT_EQ(pre.size(), 1U);
+    EXPECT_EQ(pre[0].result(), DbSchedResult::DbSchedResultUnfunded);
+  }
+  const BlockID block1_id = h.prepare_block1(addr, 1500, funded_in_b1);
+
+  std::latch sync_entered(1);
+  std::latch release_sync(1);
+  bool sync_released = false;
+  h.ctx->get_db().get_ramdb().set_sync_hook_for_test(
+      [&]() -> std::optional<HogDbStatus<uint64_t>> {
+        sync_entered.count_down();
+        release_sync.wait();
+        return std::nullopt;
+      });
+
+  DbBlockResult commit_res;
+  std::thread committer([&] {
+    commit_res =
+        h.sched->dbsched_commit_snapshot(block1_id, make_consensus_value(1))();
+  });
+  x23::Defer join_committer([&] {
+    if (!sync_released) {
+      sync_released = true;
+      release_sync.count_down();
+    }
+    if (committer.joinable()) {
+      committer.join();
+    }
+  });
+
+  sync_entered.wait();
+
+  // 1. Gateway: observes tip height 1 AND live height-1 balance (2500).
+  {
+    AddressAndKeyBatch batch{make_balance_query(addr), make_auth_query(addr)};
+    DbGatewayResult gw =
+        decode_gateway(h.gateway->dbgateway_get_items(batch)());
+    ASSERT_EQ(gw.error(), RPCError::kRPCNone);
+    EXPECT_EQ(gw.payload().block_height, 1);
+    ASSERT_EQ(gw.payload().items.size(), 2U);
+    ASSERT_EQ(gw.payload().items[0].error(), RPCError::kRPCNone);
+    EXPECT_EQ(from_xdr(gw.payload().items[0].item().nnint()), int128_t{2500});
+    ASSERT_EQ(gw.payload().items[1].error(), RPCError::kRPCNone);
+    EXPECT_EQ(gw.payload().items[1].item().auth_data().last_written_height, 1);
+  }
+
+  // 2. Auth: height 0 is stale; height 1 sees the height-1 auth row.
+  {
+    auto stale = h.auth->authdb_get_auth_data(0, addr);
+    EXPECT_EQ(stale.error(), DBAuthError::kDBAuthStaleBlockHeight);
+
+    auto fresh = h.auth->authdb_get_auth_data(1, addr);
+    ASSERT_EQ(fresh.error(), DBAuthError::kDBAuthSuccess);
+    EXPECT_EQ(fresh.auth_data().last_written_height, 1);
+  }
+
+  // 3. Executor: get_db_tip for height 2 sees height-1 tip; viewing snapshot
+  // sees height 1 and live height-1 balance (2500).
+  {
+    auto tip_res = h.exec->get_db_tip(BlockID{999}, 2)();
+    ASSERT_EQ(tip_res.error(), RPCError::kRPCNone);
+    EXPECT_EQ(tip_res.db_tip().id, block1_id);
+    EXPECT_EQ(tip_res.db_tip().value.proposal_header.block_height, 1);
+
+    auto view = h.exec->open_viewing_snapshot()();
+    ASSERT_EQ(view.error(), RPCError::kRPCNone);
+    EXPECT_EQ(view.snapshot().tip.value.proposal_header.block_height, 1);
+    auto item_reply =
+        h.exec->get_snapshot_item(view.snapshot().viewing_block_id,
+                                  make_balance_query(addr));
+    x23::Buf wire = x23::serialize(item_reply);
+    ExpectedStorageItem decoded;
+    x23::deserialize(&decoded, x23::BufViewEnd(wire));
+    ASSERT_EQ(decoded.error(), RPCError::kRPCNone);
+    EXPECT_EQ(from_xdr(decoded.item().nnint()), int128_t{2500});
+    EXPECT_EQ(h.exec->close_viewing_snapshot(view.snapshot().viewing_block_id),
+              RPCError::kRPCNone);
+  }
+
+  // 4. Scheduler: dbsched_get_tip, dbsched_get_address_auth_data, newly
+  // created height-1 age row, and opening child block 2 all work during sync.
+  {
+    auto tip = h.sched->dbsched_get_tip();
+    ASSERT_EQ(tip.result(), DbSchedResult::DbSchedResultOK);
+    EXPECT_EQ(tip.db_tip().id, block1_id);
+    EXPECT_EQ(tip.db_tip().value.proposal_header.block_height, 1);
+
+    ContractAddressBatch addrs{addr};
+    auto auth_batch = h.sched->dbsched_get_address_auth_data(block1_id, addrs);
+    ASSERT_EQ(auth_batch.result(), DbSchedResult::DbSchedResultOK);
+    ASSERT_EQ(auth_batch.address_auth_data_batch().size(), 1U);
+    EXPECT_EQ(auth_batch.address_auth_data_batch()[0].last_written_height, 1);
+
+    ContractAddressBatch new_age_addrs{funded_in_b1};
+    auto ages = h.sched->dbsched_get_native_token_ages(new_age_addrs);
+    ASSERT_EQ(ages.size(), 1U);
+    ASSERT_EQ(ages[0].result(), DbSchedResult::DbSchedResultOK);
+    EXPECT_EQ(ages[0].native_token_age().address, funded_in_b1);
+
+    const BlockID block2_id = 102;
+    auto create_b2 = h.sched->dbsched_create_snapshot(
+        block1_id, block2_id,
+        BlockExecutionMode::kBlockExecutionModeProposal)();
+    EXPECT_EQ(create_b2, DbSchedResult::DbSchedResultOK);
+    EXPECT_EQ(h.sched->dbsched_abandon_snapshot(block2_id),
+              DbSchedResult::DbSchedResultOK);
+  }
+
+  sync_released = true;
+  release_sync.count_down();
+  committer.join();
+  EXPECT_EQ(commit_res.result(), DbSchedResult::DbSchedResultOK);
+}
+
+// Captures Engine A's behavior when sync() fails with kIO:
+// - dbsched_commit_snapshot returns DbSchedResultError (never OK),
+// - in-process live state & tip were already advanced before sync() ran,
+// - after closing, restarting from disk recovers cleanly to height 0 (LSN 1).
+TEST(CommitSyncBoundaryTest, FailedSyncRejectsRpcAndRestartRecoversPriorHeight)
+{
+  const ContractAddress addr = make_addr(2);
+  CommitHarness h;
+  h.commit_genesis(addr, 1000);
+  const BlockID block1_id = h.prepare_block1(addr, 1500);
+
+  h.ctx->get_db().get_ramdb().set_sync_hook_for_test(
+      []() -> std::optional<HogDbStatus<uint64_t>> {
+        return HogDbError(HogDbCode::kIO);
+      });
+
+  auto commit_res =
+      h.sched->dbsched_commit_snapshot(block1_id, make_consensus_value(1))();
+  EXPECT_EQ(commit_res.result(), DbSchedResult::DbSchedResultError);
+
+  // Engine A already updated live tip and live map before sync() ran.
+  EXPECT_EQ(h.ctx->get_tip().value.proposal_header.block_height, 1);
+  auto live_bal = h.ctx->get_db().read_address_balance(addr);
+  ASSERT_TRUE(live_bal.has_value());
+  EXPECT_EQ(*live_bal, int128_t{2500});
+
+  // Close before inspecting on-disk recovery (no live double-open).
+  h.close();
+
+  auto check_lsn = Database::check(h.dir_path.string(),
+                                   Database::estimate_heap_size(kTestRamBytes));
+  ASSERT_TRUE(check_lsn.has_value());
+  EXPECT_EQ(*check_lsn, 1U);
+
+  auto reopened =
+      Database::open_lsn(h.dir_path.string(), *check_lsn,
+                         Database::estimate_heap_size(kTestRamBytes), 0);
+  ASSERT_TRUE(reopened.has_value());
+  HogDbDAO recovered(RAMDB(std::move(*reopened)));
+  auto rec_tip = recovered.read_dbtip();
+  ASSERT_TRUE(rec_tip.has_value());
+  EXPECT_EQ(rec_tip->value.proposal_header.block_height, 0);
+  auto rec_bal = recovered.read_address_balance(addr);
+  ASSERT_TRUE(rec_bal.has_value());
+  EXPECT_EQ(*rec_bal, int128_t{1000});
+}
+
+// Captures Engine A's unsynced native-token age write visibility:
+// - age writes never call sync() (so restarting before the next block recovers
+//   LSN 1 and the prior age row),
+// - live reads immediately observe the updated age row,
+// - committing block 1 persists the pending age write under LSN 2 (not LSN 3).
+TEST(CommitSyncBoundaryTest, UnsyncedAgeWritesVisibleImmediatelyWithoutCommit)
+{
+  const ContractAddress addr = make_addr(3);
+  NativeTokenAge updated{};
+  updated.address = addr;
+  updated.num_native_tokens[kNativeTokenAgeGroupToSchedule] =
+      to_xdr(uint128_t{400});
+  updated.num_native_tokens[kNativeTokenAgeGroupAlreadyScheduled] =
+      to_xdr(uint128_t{600});
+  updated.average_ages[kNativeTokenAgeGroupToSchedule] = 5;
+  updated.average_ages[kNativeTokenAgeGroupAlreadyScheduled] = 7;
+
+  // Part 1: write age without commit -> visible live, absent after restart.
+  {
+    CommitHarness h;
+    h.commit_genesis(addr, 1000);
+    EXPECT_EQ(h.sched->dbsched_write_native_token_ages(
+                  NativeTokenAgeBatch{updated}),
+              DbSchedResult::DbSchedResultOK);
+
+    auto ages =
+        h.sched->dbsched_get_native_token_ages(ContractAddressBatch{addr});
+    ASSERT_EQ(ages.size(), 1U);
+    ASSERT_EQ(ages[0].result(), DbSchedResult::DbSchedResultOK);
+    EXPECT_EQ(ages[0].native_token_age(), updated);
+
+    h.close();
+
+    auto check_lsn =
+        Database::check(h.dir_path.string(),
+                        Database::estimate_heap_size(kTestRamBytes));
+    ASSERT_TRUE(check_lsn.has_value());
+    EXPECT_EQ(*check_lsn, 1U);
+
+    auto reopened =
+        Database::open_lsn(h.dir_path.string(), *check_lsn,
+                           Database::estimate_heap_size(kTestRamBytes), 0);
+    ASSERT_TRUE(reopened.has_value());
+    HogDbDAO recovered(RAMDB(std::move(*reopened)));
+    auto rec_age = recovered.read_address_average_native_token_age(addr);
+    ASSERT_TRUE(rec_age.has_value());
+    EXPECT_EQ(rec_age->average_ages[kNativeTokenAgeGroupToSchedule], 0);
+  }
+
+  // Part 2: write age, then commit block 1 -> persists at LSN 2 (no extra LSN).
+  {
+    CommitHarness h;
+    h.commit_genesis(addr, 1000);
+    EXPECT_EQ(h.sched->dbsched_write_native_token_ages(
+                  NativeTokenAgeBatch{updated}),
+              DbSchedResult::DbSchedResultOK);
+    const BlockID block1_id = h.prepare_block1(addr, 1500);
+    auto commit_res =
+        h.sched->dbsched_commit_snapshot(block1_id, make_consensus_value(1))();
+    ASSERT_EQ(commit_res.result(), DbSchedResult::DbSchedResultOK);
+
+    h.close();
+
+    auto check_lsn =
+        Database::check(h.dir_path.string(),
+                        Database::estimate_heap_size(kTestRamBytes));
+    ASSERT_TRUE(check_lsn.has_value());
+    EXPECT_EQ(*check_lsn, 2U);
+
+    auto reopened =
+        Database::open_lsn(h.dir_path.string(), *check_lsn,
+                           Database::estimate_heap_size(kTestRamBytes), 0);
+    ASSERT_TRUE(reopened.has_value());
+    HogDbDAO recovered(RAMDB(std::move(*reopened)));
+    auto rec_age = recovered.read_address_average_native_token_age(addr);
+    ASSERT_TRUE(rec_age.has_value());
+    EXPECT_EQ(*rec_age, updated);
+  }
+}
+
+} // namespace
+} // namespace hogd
