@@ -57,11 +57,10 @@ make_dao()
 {
   ErrnoStatus<Directory> dir = Directory::open_temporary();
   CHECK(dir.has_value());
-  DBStatus<std::unique_ptr<Database>> db =
-      Database::open(dir->get_path(),
+  HogDbStatus<RAMDB> db = RAMDB::open(dir->get_path(),
                      Database::estimate_heap_size(kTestRamBytes), 0);
   CHECK(db.has_value());
-  return HogDbDAO(RAMDB(std::move(*db)));
+  return HogDbDAO(std::move(*db));
 }
 
 // Builds the address+key pair that locates a native-token balance.  The

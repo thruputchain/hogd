@@ -42,10 +42,9 @@ protected:
 
   HogDbDAO open_dao()
   {
-    DBStatus<std::unique_ptr<Database>> db =
-        Database::open(dir_.get_path(), kHeapSize, 0);
+    HogDbStatus<RAMDB> db = RAMDB::open(dir_.get_path(), kHeapSize, 0);
     CHECK(db.has_value());
-    return HogDbDAO(RAMDB(std::move(*db)));
+    return HogDbDAO(std::move(*db));
   }
 
   // commit_blocks commits the blocks at heights first to last in one ramdb

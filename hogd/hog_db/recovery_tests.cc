@@ -66,11 +66,10 @@ TEST(RecoveryTests, RPCContextAcceptsMissingDbTipAsFresh)
   ErrnoStatus<Directory> dir = Directory::open_temporary();
   ASSERT_TRUE(dir.has_value());
 
-  DBStatus<std::unique_ptr<Database>> db =
-      Database::open(dir->get_path(), 1024 * 1024 * 1024, 0);
+  HogDbStatus<RAMDB> db = RAMDB::open(dir->get_path(), 1024 * 1024 * 1024, 0);
   ASSERT_TRUE(db.has_value());
 
-  RPCContext ctx(HogDbDAO(RAMDB(std::move(*db))), nullptr);
+  RPCContext ctx(HogDbDAO(std::move(*db)), nullptr);
   EXPECT_FALSE(ctx.has_committed_tip());
   EXPECT_EQ(ctx.get_tip().storage_long_hash, StorageLongHash{});
 }
@@ -80,10 +79,9 @@ TEST(RecoveryTests, RPCContextRejectsNonNotFoundDbTipError)
   ErrnoStatus<Directory> dir = Directory::open_temporary();
   ASSERT_TRUE(dir.has_value());
 
-  DBStatus<std::unique_ptr<Database>> db =
-      Database::open(dir->get_path(), 1024 * 1024 * 1024, 0);
+  HogDbStatus<RAMDB> db = RAMDB::open(dir->get_path(), 1024 * 1024 * 1024, 0);
   ASSERT_TRUE(db.has_value());
-  HogDbDAO dao(RAMDB(std::move(*db)));
+  HogDbDAO dao(std::move(*db));
 
   constexpr std::string_view kDbTipKey = "<DBTIP";
   constexpr uint8_t kWrongType = 1;
@@ -115,10 +113,9 @@ TEST(RecoveryTests, RPCContextRejectsRecoveredNonCanonicalNetworkConfig)
 
   constexpr std::size_t kHeapSize = 1024 * 1024 * 1024;
   {
-    DBStatus<std::unique_ptr<Database>> db =
-        Database::open(dir->get_path(), kHeapSize, 0);
+    HogDbStatus<RAMDB> db = RAMDB::open(dir->get_path(), kHeapSize, 0);
     ASSERT_TRUE(db.has_value());
-    HogDbDAO dao(RAMDB(std::move(*db)));
+    HogDbDAO dao(std::move(*db));
 
     DbTip tip{};
     tip.storage_long_hash = dao.compute_full_db_hash();
@@ -130,10 +127,9 @@ TEST(RecoveryTests, RPCContextRejectsRecoveredNonCanonicalNetworkConfig)
     ASSERT_TRUE(dao.commit().has_value());
   }
 
-  DBStatus<std::unique_ptr<Database>> db =
-      Database::open(dir->get_path(), kHeapSize, 0);
+  HogDbStatus<RAMDB> db = RAMDB::open(dir->get_path(), kHeapSize, 0);
   ASSERT_TRUE(db.has_value());
-  X23_EXPECT_DEATH((void)RPCContext(HogDbDAO(RAMDB(std::move(*db))), nullptr),
+  X23_EXPECT_DEATH((void)RPCContext(HogDbDAO(std::move(*db)), nullptr),
                    "network config is not canonical");
 }
 
@@ -148,11 +144,10 @@ TEST(RecoveryTests, SnapshotStalenessTracksScalarCommittedTip)
   constexpr std::size_t kHeapSize = 1024 * 1024 * 1024;
 
   {
-    DBStatus<std::unique_ptr<Database>> db =
-        Database::open(dir->get_path(), kHeapSize, 0);
+    HogDbStatus<RAMDB> db = RAMDB::open(dir->get_path(), kHeapSize, 0);
     ASSERT_TRUE(db.has_value());
 
-    RPCContext ctx(HogDbDAO(RAMDB(std::move(*db))), nullptr);
+    RPCContext ctx(HogDbDAO(std::move(*db)), nullptr);
 
     EXPECT_TRUE(ctx.is_snapshot_read_stale(kFirstBlock));
 
@@ -181,10 +176,9 @@ TEST(RecoveryTests, SnapshotStalenessTracksScalarCommittedTip)
     ASSERT_TRUE(ctx.get_db().commit().has_value());
   }
 
-  DBStatus<std::unique_ptr<Database>> db =
-      Database::open(dir->get_path(), kHeapSize, 0);
+  HogDbStatus<RAMDB> db = RAMDB::open(dir->get_path(), kHeapSize, 0);
   ASSERT_TRUE(db.has_value());
-  RPCContext recovered(HogDbDAO(RAMDB(std::move(*db))), nullptr);
+  RPCContext recovered(HogDbDAO(std::move(*db)), nullptr);
 
   EXPECT_TRUE(recovered.is_snapshot_read_stale(kFirstBlock));
   EXPECT_FALSE(recovered.is_snapshot_read_stale(kSecondBlock));
@@ -200,10 +194,9 @@ TEST(RecoveryTests, RecoveryVaryingItems)
   DbTip initial_tip{};
   StorageLongHash db_hash;
   {
-    DBStatus<std::unique_ptr<Database>> db =
-        Database::open(dir->get_path(), kDefaultHeapSize, 0);
+    HogDbStatus<RAMDB> db = RAMDB::open(dir->get_path(), kDefaultHeapSize, 0);
     ASSERT_TRUE(db);
-    auto dao = HogDbDAO(RAMDB(std::move(*db)));
+    auto dao = HogDbDAO(std::move(*db));
     EXPECT_EQ(dao.compute_full_db_hash(), StorageLongHash{});
 
     // add some items to the database
@@ -284,10 +277,9 @@ TEST(RecoveryTests, RecoveryVaryingItems)
   }
 
   // now reload the database
-  DBStatus<std::unique_ptr<Database>> db =
-      Database::open(dir->get_path(), kDefaultHeapSize, 0);
+  HogDbStatus<RAMDB> db = RAMDB::open(dir->get_path(), kDefaultHeapSize, 0);
   ASSERT_TRUE(db);
-  auto dao = HogDbDAO(RAMDB(std::move(*db)));
+  auto dao = HogDbDAO(std::move(*db));
   EXPECT_EQ(db_hash, dao.compute_full_db_hash());
   ASSERT_EQ(db_hash, initial_tip.storage_long_hash);
 
@@ -330,10 +322,9 @@ insert_into_recovered_rcq(uint64_t live_entries)
   ItemKey rcq_key(ContractAddress{7}, StorageKeyContractData{42});
 
   {
-    DBStatus<std::unique_ptr<Database>> db =
-        Database::open(dir->get_path(), kDefaultHeapSize, 0);
+    HogDbStatus<RAMDB> db = RAMDB::open(dir->get_path(), kDefaultHeapSize, 0);
     EXPECT_TRUE(db);
-    auto dao = HogDbDAO(RAMDB(std::move(*db)));
+    auto dao = HogDbDAO(std::move(*db));
 
     // Enough to cover the near-int64-max storage reservation of a
     // maximal queue (~2^63 entries * 8 tokens each).
@@ -348,10 +339,9 @@ insert_into_recovered_rcq(uint64_t live_entries)
     EXPECT_TRUE(dao.commit().has_value());
   }
 
-  DBStatus<std::unique_ptr<Database>> db =
-      Database::open(dir->get_path(), kDefaultHeapSize, 0);
+  HogDbStatus<RAMDB> db = RAMDB::open(dir->get_path(), kDefaultHeapSize, 0);
   EXPECT_TRUE(db);
-  auto dao = HogDbDAO(RAMDB(std::move(*db)));
+  auto dao = HogDbDAO(std::move(*db));
 
   // The value is within the valid domain and survives recovery.
   auto recovered = dao.read_retrocausal_queue_metadata(rcq_key);
@@ -433,19 +423,17 @@ reopen_and_read_rcq_metadata(const RetrocausalQueueMetadata &metadata)
   ItemKey rcq_key(ContractAddress{7}, StorageKeyContractData{42});
 
   {
-    DBStatus<std::unique_ptr<Database>> db =
-        Database::open(dir->get_path(), kDefaultHeapSize, 0);
+    HogDbStatus<RAMDB> db = RAMDB::open(dir->get_path(), kDefaultHeapSize, 0);
     EXPECT_TRUE(db);
-    auto dao = HogDbDAO(RAMDB(std::move(*db)));
+    auto dao = HogDbDAO(std::move(*db));
     EXPECT_TRUE(
         dao.write_retrocausal_queue_metadata(rcq_key, metadata).has_value());
     EXPECT_TRUE(dao.commit().has_value());
   }
 
-  DBStatus<std::unique_ptr<Database>> db =
-      Database::open(dir->get_path(), kDefaultHeapSize, 0);
+  HogDbStatus<RAMDB> db = RAMDB::open(dir->get_path(), kDefaultHeapSize, 0);
   EXPECT_TRUE(db);
-  auto dao = HogDbDAO(RAMDB(std::move(*db)));
+  auto dao = HogDbDAO(std::move(*db));
   return dao.read_retrocausal_queue_metadata(rcq_key);
 }
 
@@ -527,12 +515,11 @@ reopen_and_read_rcq_block(const RetrocausalQueueBlock &block,
   ItemKey rcq_key(ContractAddress{7}, StorageKeyContractData{42});
 
   {
-    DBStatus<std::unique_ptr<Database>> db =
-        Database::open(dir->get_path(), kDefaultHeapSize, 0);
+    HogDbStatus<RAMDB> db = RAMDB::open(dir->get_path(), kDefaultHeapSize, 0);
     EXPECT_TRUE(db);
     if (!db)
       return HogDbError(HogDbCode::kInternal);
-    auto dao = HogDbDAO(RAMDB(std::move(*db)));
+    auto dao = HogDbDAO(std::move(*db));
     auto block_key = make_retrocausal_queue_block_key(rcq_key, stored_as);
     auto buf = x23::serialize(block);
     EXPECT_TRUE(dao.get_ramdb()
@@ -542,12 +529,11 @@ reopen_and_read_rcq_block(const RetrocausalQueueBlock &block,
     EXPECT_TRUE(dao.commit().has_value());
   }
 
-  DBStatus<std::unique_ptr<Database>> db =
-      Database::open(dir->get_path(), kDefaultHeapSize, 0);
+  HogDbStatus<RAMDB> db = RAMDB::open(dir->get_path(), kDefaultHeapSize, 0);
   EXPECT_TRUE(db);
   if (!db)
     return HogDbError(HogDbCode::kInternal);
-  auto dao = HogDbDAO(RAMDB(std::move(*db)));
+  auto dao = HogDbDAO(std::move(*db));
   return dao.read_retrocausal_queue_block(rcq_key, stored_as);
 }
 
@@ -612,22 +598,20 @@ reopen_and_read_address_metadata(const DeployedContractHash &hash)
   Address address = ContractAddress{7};
 
   {
-    DBStatus<std::unique_ptr<Database>> db =
-        Database::open(dir->get_path(), kDefaultHeapSize, 0);
+    HogDbStatus<RAMDB> db = RAMDB::open(dir->get_path(), kDefaultHeapSize, 0);
     EXPECT_TRUE(db);
     if (!db)
       return HogDbError(HogDbCode::kInternal);
-    auto dao = HogDbDAO(RAMDB(std::move(*db)));
+    auto dao = HogDbDAO(std::move(*db));
     EXPECT_TRUE(dao.write_address_metadata(address, hash).has_value());
     EXPECT_TRUE(dao.commit().has_value());
   }
 
-  DBStatus<std::unique_ptr<Database>> db =
-      Database::open(dir->get_path(), kDefaultHeapSize, 0);
+  HogDbStatus<RAMDB> db = RAMDB::open(dir->get_path(), kDefaultHeapSize, 0);
   EXPECT_TRUE(db);
   if (!db)
     return HogDbError(HogDbCode::kInternal);
-  auto dao = HogDbDAO(RAMDB(std::move(*db)));
+  auto dao = HogDbDAO(std::move(*db));
   return dao.read_address_metadata(address);
 }
 
@@ -664,10 +648,9 @@ TEST(RecoveryTests, RecoveredCorruptRCQMetadataDiesOnFirstTouch)
   ItemKey rcq_key(ContractAddress{7}, StorageKeyContractData{42});
 
   {
-    DBStatus<std::unique_ptr<Database>> db =
-        Database::open(dir->get_path(), kDefaultHeapSize, 0);
+    HogDbStatus<RAMDB> db = RAMDB::open(dir->get_path(), kDefaultHeapSize, 0);
     ASSERT_TRUE(db);
-    auto dao = HogDbDAO(RAMDB(std::move(*db)));
+    auto dao = HogDbDAO(std::move(*db));
     ASSERT_TRUE(
         dao.write_address_balance(rcq_key.get_address(), int128_t{1} << 40)
             .has_value());
@@ -681,10 +664,9 @@ TEST(RecoveryTests, RecoveredCorruptRCQMetadataDiesOnFirstTouch)
     ASSERT_TRUE(dao.commit().has_value());
   }
 
-  DBStatus<std::unique_ptr<Database>> db =
-      Database::open(dir->get_path(), kDefaultHeapSize, 0);
+  HogDbStatus<RAMDB> db = RAMDB::open(dir->get_path(), kDefaultHeapSize, 0);
   ASSERT_TRUE(db);
-  auto dao = HogDbDAO(RAMDB(std::move(*db)));
+  auto dao = HogDbDAO(std::move(*db));
 
   AuthChangeSubscriptionManager subscription_manager;
   BackgroundCommitWorker background_commit_worker(subscription_manager,
@@ -723,10 +705,9 @@ TEST(RecoveryTests, DefaultWalletPersistsAcrossReopen)
   wallet.contract_type = ContractType::kNative;
 
   {
-    DBStatus<std::unique_ptr<Database>> db =
-        Database::open(dir->get_path(), kHeapSize, 0);
+    HogDbStatus<RAMDB> db = RAMDB::open(dir->get_path(), kHeapSize, 0);
     ASSERT_TRUE(db.has_value());
-    RPCContext ctx(HogDbDAO(RAMDB(std::move(*db))), nullptr);
+    RPCContext ctx(HogDbDAO(std::move(*db)), nullptr);
 
     // Genesis-order operations: install the config, then commit the tip.
     // update_dbtip only overwrites id/value/hash, so the field must survive.
@@ -739,10 +720,9 @@ TEST(RecoveryTests, DefaultWalletPersistsAcrossReopen)
     ASSERT_TRUE(ctx.get_db().commit().has_value());
   }
 
-  DBStatus<std::unique_ptr<Database>> db =
-      Database::open(dir->get_path(), kHeapSize, 0);
+  HogDbStatus<RAMDB> db = RAMDB::open(dir->get_path(), kHeapSize, 0);
   ASSERT_TRUE(db.has_value());
-  RPCContext recovered(HogDbDAO(RAMDB(std::move(*db))), nullptr);
+  RPCContext recovered(HogDbDAO(std::move(*db)), nullptr);
   EXPECT_EQ(recovered.get_tip().default_wallet.hash, wallet.hash);
   EXPECT_EQ(recovered.get_tip().default_wallet.contract_type,
             ContractType::kNative);
@@ -765,10 +745,9 @@ TEST(RecoveryTests, RecoveredMaxBlockHeightRejectsSnapshotCreation)
   constexpr std::size_t kHeapSize = 1024 * 1024 * 1024;
 
   {
-    DBStatus<std::unique_ptr<Database>> db =
-        Database::open(dir->get_path(), kHeapSize, 0);
+    HogDbStatus<RAMDB> db = RAMDB::open(dir->get_path(), kHeapSize, 0);
     ASSERT_TRUE(db.has_value());
-    HogDbDAO dao(RAMDB(std::move(*db)));
+    HogDbDAO dao(std::move(*db));
 
     DbTip tip{};
     tip.id = kParentBlock;
@@ -779,10 +758,9 @@ TEST(RecoveryTests, RecoveredMaxBlockHeightRejectsSnapshotCreation)
     ASSERT_TRUE(dao.commit().has_value());
   }
 
-  DBStatus<std::unique_ptr<Database>> db =
-      Database::open(dir->get_path(), kHeapSize, 0);
+  HogDbStatus<RAMDB> db = RAMDB::open(dir->get_path(), kHeapSize, 0);
   ASSERT_TRUE(db.has_value());
-  RPCContext ctx(HogDbDAO(RAMDB(std::move(*db))), nullptr);
+  RPCContext ctx(HogDbDAO(std::move(*db)), nullptr);
 
   const DbTip recovered_tip = ctx.get_tip();
   ASSERT_EQ(recovered_tip.id, kParentBlock);

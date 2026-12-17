@@ -739,9 +739,9 @@ public:
     auto dir = Directory::open_temporary();
     CHECK(dir.has_value());
     path_ = dir->get_path();
-    auto db = Database::open(path_, Database::estimate_heap_size(10_MiB), 0);
+    auto db = RAMDB::open(path_, Database::estimate_heap_size(10_MiB), 0);
     CHECK(db.has_value());
-    dao_ = std::make_unique<HogDbDAO>(RAMDB(std::move(*db)));
+    dao_ = std::make_unique<HogDbDAO>(std::move(*db));
     for (size_t a = 0; a < kAddresses; ++a) {
       auto const &balance = genesis.balance[a];
       if (balance.has_value()) {

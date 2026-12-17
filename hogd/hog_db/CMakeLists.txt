@@ -31,9 +31,11 @@ add_library(hog_db_objects OBJECT
   rpc_from_exec.cc
   rpc_from_gateway.cc
   rpc_from_sched.cc
+  rust_ramdb.cc
   startup_validation.cc
   status.cc
 )
+add_dependencies(hog_db_objects generate_ramdb_ffi_h)
 target_link_libraries(
   hog_db_objects
   hogd_interface
@@ -43,10 +45,12 @@ add_library(
   hog_db
   $<TARGET_OBJECTS:hog_db_objects>
 )
+add_dependencies(hog_db generate_ramdb_ffi_h)
 
 target_link_libraries(
   hog_db
   ramdb
+  unified_lib
   hogd
   metrics
   genesis

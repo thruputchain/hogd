@@ -58,11 +58,10 @@ protected:
     ASSERT_TRUE(static_cast<bool>(dir));
 
     constexpr size_t kHeapSize = 10_MiB;
-    DBStatus<std::unique_ptr<Database>> db =
-        Database::open(dir->get_path(), Database::estimate_heap_size(kHeapSize),
+    HogDbStatus<RAMDB> db = RAMDB::open(dir->get_path(), Database::estimate_heap_size(kHeapSize),
                        0);
     ASSERT_TRUE(db);
-    ctx_opt_.emplace(HogDbDAO(RAMDB(std::move(*db))), nullptr);
+    ctx_opt_.emplace(HogDbDAO(std::move(*db)), nullptr);
   }
 
   // Loads a genesis stating `max_bytestring_len` and reports the result. The

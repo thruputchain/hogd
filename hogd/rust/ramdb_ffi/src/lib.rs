@@ -1,7 +1,1187 @@
-use std::ffi::{CStr, c_char};
-use std::path::Path;
+//! C FFI bindings exposing Rust `ramdb` to C++ `hog_db`.
+//!
+//! All `extern "C"` entry points are designed for `panic = "abort"` (matching
+//! `unified_lib`) and validate pointers/arguments explicitly so invalid caller
+//! input returns [`RamdbStatus::InvalidArg`] instead of triggering UB.
 
-use ramdb::{Config, Database};
+use std::ffi::{CStr, c_char, c_void};
+use std::mem::ManuallyDrop;
+#[cfg(unix)]
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
+use std::ptr;
+use std::sync::Mutex;
+
+use ramdb::live::{LatestReader, PartitionOp};
+use ramdb::{
+    Config, DEFAULT_MAX_ITEM_BYTES, Database, Error, ReadOnlyDatabase,
+};
+
+/// Status code returned by `ramdb_ffi` C API functions.
+#[repr(i32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RamdbStatus {
+    /// Operation succeeded.
+    Ok = 0,
+    /// Key or target LSN was not found.
+    NotFound = 1,
+    /// Stored 1-byte record tag or value byte length did not match expectations.
+    TypeMismatch = 2,
+    /// Key/value pair exceeds `max_item_bytes`.
+    TooBig = 3,
+    /// Memory allocation or capacity limit exceeded.
+    NoMemory = 4,
+    /// Generic internal failure.
+    Internal = 5,
+    /// Underlying filesystem or OS I/O error.
+    Io = 6,
+    /// On-disk WAL or snapshot corruption detected.
+    Corruption = 7,
+    /// Exclusive operation already in progress.
+    Busy = 8,
+    /// Database handle was poisoned by an aborted dirty epoch or partial batch.
+    Poisoned = 9,
+    /// Invalid pointer, argument, or configuration parameter.
+    InvalidArg = 10,
+    /// Database directory is locked by another handle or process.
+    Locked = 11,
+}
+
+/// Owned byte buffer allocated by Rust and freed via [`ramdb_ffi_bytes_free`].
+///
+/// For empty values, `ptr` is null, `len == 0`, and `cap == 0`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct RamdbOwnedBytes {
+    /// Pointer to heap allocation (null when `cap == 0`).
+    pub ptr: *mut u8,
+    /// Number of initialized value bytes.
+    pub len: usize,
+    /// Allocation capacity passed back to `Vec::from_raw_parts`.
+    pub cap: usize,
+}
+
+/// Configuration options for opening a Rust `ramdb` database from C++.
+///
+/// Zero values select `ramdb::Config::default()` for that field.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RamdbOpenOptions {
+    /// Target heap budget hint in bytes (`0` = default).
+    pub heap_bytes: usize,
+    /// Initial bucket capacity hint (`0` = default).
+    pub initial_buckets: usize,
+    /// WAL file rollover threshold in bytes (`0` = default).
+    pub wal_file_threshold: u64,
+    /// On macOS, `true` uses `F_FULLFSYNC` and `false` uses `fsync(2)`.
+    /// Ignored on Linux, which always uses `fdatasync(2)`.
+    pub full_fsync: bool,
+}
+
+/// Single write operation inside a [`RamdbPartition`].
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct RamdbPartitionOp {
+    /// `true` for delete (`Remove`), `false` for insert/overwrite (`Put`).
+    pub is_remove: bool,
+    /// 1-byte record tag (ignored when `is_remove == true`).
+    pub tag: u8,
+    /// Key bytes pointer (must be non-null when `key_len > 0`).
+    pub key_ptr: *const u8,
+    /// Key length in bytes.
+    pub key_len: usize,
+    /// Value bytes pointer (must be non-null when `!is_remove && val_len > 0`).
+    pub val_ptr: *const u8,
+    /// Value length in bytes (ignored when `is_remove == true`).
+    pub val_len: usize,
+}
+
+/// Ordered slice of write operations belonging to one disjoint partition.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct RamdbPartition {
+    /// Pointer to `ops_len` contiguous [`RamdbPartitionOp`] items.
+    pub ops_ptr: *const RamdbPartitionOp,
+    /// Number of operations in this partition.
+    pub ops_len: usize,
+}
+
+/// C callback invoked during live or read-only scans.
+///
+/// The callback executes while holding a shard read lock and must not re-enter
+/// `ramdb` or unwind across FFI (`noexcept`).
+pub type RamdbScanCallback = Option<
+    unsafe extern "C" fn(
+        ctx: *mut c_void,
+        key_ptr: *const u8,
+        key_len: usize,
+        tag: u8,
+        val_ptr: *const u8,
+        val_len: usize,
+    ),
+>;
+
+/// Opaque owning handle for a writable `ramdb::Database`.
+///
+/// Serializes writer/coordinator operations behind an internal mutex so C++
+/// callers cannot violate Rust's `&mut Database` aliasing rules. Concurrent
+/// readers should use [`RamdbLatestReader`], which never locks this mutex.
+pub struct RamdbWriter {
+    db: Mutex<Database>,
+}
+
+/// Opaque cloneable handle for concurrent live (uncommitted-inclusive) reads.
+///
+/// Backed by `ramdb::live::LatestReader`; never acquires [`RamdbWriter`]'s
+/// mutex and holds no `WalWriter` or `DirLock`.
+pub struct RamdbLatestReader {
+    reader: LatestReader,
+}
+
+/// Opaque read-only handle opened at an exact historical LSN.
+pub struct RamdbReadOnly {
+    db: ReadOnlyDatabase,
+}
+
+fn map_error(err: Error) -> RamdbStatus {
+    match err {
+        Error::NotFound => RamdbStatus::NotFound,
+        Error::TooBig { .. } => RamdbStatus::TooBig,
+        Error::NoMemory => RamdbStatus::NoMemory,
+        Error::Io(_) => RamdbStatus::Io,
+        Error::Corruption(_) => RamdbStatus::Corruption,
+        Error::Busy => RamdbStatus::Busy,
+        Error::Poisoned => RamdbStatus::Poisoned,
+        Error::InvalidArgument(_) => RamdbStatus::InvalidArg,
+        Error::Locked => RamdbStatus::Locked,
+    }
+}
+
+fn vec_to_owned_bytes(v: Vec<u8>) -> RamdbOwnedBytes {
+    if v.is_empty() {
+        return RamdbOwnedBytes {
+            ptr: ptr::null_mut(),
+            len: 0,
+            cap: 0,
+        };
+    }
+    let mut v = ManuallyDrop::new(v);
+    RamdbOwnedBytes {
+        ptr: v.as_mut_ptr(),
+        len: v.len(),
+        cap: v.capacity(),
+    }
+}
+
+fn config_from_options(opts: Option<&RamdbOpenOptions>) -> Config {
+    let mut cfg = Config {
+        max_item_bytes: DEFAULT_MAX_ITEM_BYTES,
+        ..Config::default()
+    };
+    if let Some(o) = opts {
+        if o.heap_bytes > 0 {
+            cfg.heap_bytes = o.heap_bytes;
+        }
+        if o.initial_buckets > 0 {
+            cfg.initial_buckets = o.initial_buckets;
+        }
+        if o.wal_file_threshold > 0 {
+            cfg.wal_file_threshold = o.wal_file_threshold;
+        }
+        cfg.full_fsync = o.full_fsync;
+    }
+    cfg
+}
+
+unsafe fn path_from_cstr<'a>(
+    dir_path: *const c_char,
+) -> Result<&'a Path, RamdbStatus> {
+    if dir_path.is_null() {
+        return Err(RamdbStatus::InvalidArg);
+    }
+    let bytes = unsafe { CStr::from_ptr(dir_path) }.to_bytes();
+    if bytes.is_empty() {
+        return Err(RamdbStatus::InvalidArg);
+    }
+    #[cfg(unix)]
+    {
+        Ok(Path::new(std::ffi::OsStr::from_bytes(bytes)))
+    }
+    #[cfg(not(unix))]
+    {
+        let s =
+            std::str::from_utf8(bytes).map_err(|_| RamdbStatus::InvalidArg)?;
+        Ok(Path::new(s))
+    }
+}
+
+unsafe fn slice_from_raw<'a>(
+    ptr: *const u8,
+    len: usize,
+) -> Result<&'a [u8], RamdbStatus> {
+    if len == 0 {
+        return Ok(&[]);
+    }
+    if ptr.is_null() {
+        return Err(RamdbStatus::InvalidArg);
+    }
+    Ok(unsafe { std::slice::from_raw_parts(ptr, len) })
+}
+
+/// Free a [`RamdbOwnedBytes`] previously returned by `ramdb_ffi`.
+///
+/// # Safety
+/// `bytes` must have been produced by a `ramdb_ffi` call and must not be freed
+/// more than once.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ramdb_ffi_bytes_free(bytes: RamdbOwnedBytes) {
+    if !bytes.ptr.is_null() && bytes.cap > 0 {
+        unsafe {
+            let _ = Vec::from_raw_parts(bytes.ptr, bytes.len, bytes.cap);
+        }
+    }
+}
+
+/// Returns `true` if a key/value pair fits within `DEFAULT_MAX_ITEM_BYTES`.
+#[unsafe(no_mangle)]
+pub extern "C" fn ramdb_ffi_item_fits(key_len: usize, val_len: usize) -> bool {
+    Database::item_fits(key_len, val_len)
+}
+
+/// Open or create a writable Rust `ramdb` database in `dir_path`.
+///
+/// # Safety
+/// - `dir_path` must be a valid NUL-terminated UTF-8 C string.
+/// - `opts` may be null (uses defaults) or point to a valid `RamdbOpenOptions`.
+/// - `out_writer` must be a valid writable pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ramdb_ffi_open(
+    dir_path: *const c_char,
+    opts: *const RamdbOpenOptions,
+    out_writer: *mut *mut RamdbWriter,
+) -> RamdbStatus {
+    if out_writer.is_null() {
+        return RamdbStatus::InvalidArg;
+    }
+    unsafe { *out_writer = ptr::null_mut() };
+    let Ok(dir) = (unsafe { path_from_cstr(dir_path) }) else {
+        return RamdbStatus::InvalidArg;
+    };
+    let opts_ref = unsafe { opts.as_ref() };
+    let cfg = config_from_options(opts_ref);
+    match Database::open(dir, cfg) {
+        Ok(db) => {
+            let handle = Box::new(RamdbWriter { db: Mutex::new(db) });
+            unsafe { *out_writer = Box::into_raw(handle) };
+            RamdbStatus::Ok
+        }
+        Err(e) => map_error(e),
+    }
+}
+
+/// Recover a writable Rust `ramdb` database up to `target_lsn`, durably
+/// deleting every later commit from disk before returning.
+///
+/// # Safety
+/// Same requirements as [`ramdb_ffi_open`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ramdb_ffi_open_truncate(
+    dir_path: *const c_char,
+    target_lsn: u64,
+    opts: *const RamdbOpenOptions,
+    out_writer: *mut *mut RamdbWriter,
+) -> RamdbStatus {
+    if out_writer.is_null() {
+        return RamdbStatus::InvalidArg;
+    }
+    unsafe { *out_writer = ptr::null_mut() };
+    let Ok(dir) = (unsafe { path_from_cstr(dir_path) }) else {
+        return RamdbStatus::InvalidArg;
+    };
+    let opts_ref = unsafe { opts.as_ref() };
+    let cfg = config_from_options(opts_ref);
+    match Database::open_truncate(dir, target_lsn, cfg) {
+        Ok(db) => {
+            let handle = Box::new(RamdbWriter { db: Mutex::new(db) });
+            unsafe { *out_writer = Box::into_raw(handle) };
+            RamdbStatus::Ok
+        }
+        Err(e) => map_error(e),
+    }
+}
+
+/// Open a Rust `ramdb` database read-only at exact historical `target_lsn`
+/// without mutating files on disk.
+///
+/// # Safety
+/// - `dir_path` must be a valid NUL-terminated UTF-8 C string.
+/// - `opts` may be null or point to a valid `RamdbOpenOptions`.
+/// - `out_ro` must be a valid writable pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ramdb_ffi_open_at_lsn(
+    dir_path: *const c_char,
+    target_lsn: u64,
+    opts: *const RamdbOpenOptions,
+    out_ro: *mut *mut RamdbReadOnly,
+) -> RamdbStatus {
+    if out_ro.is_null() {
+        return RamdbStatus::InvalidArg;
+    }
+    unsafe { *out_ro = ptr::null_mut() };
+    let Ok(dir) = (unsafe { path_from_cstr(dir_path) }) else {
+        return RamdbStatus::InvalidArg;
+    };
+    let opts_ref = unsafe { opts.as_ref() };
+    let cfg = config_from_options(opts_ref);
+    match Database::open_at_lsn(dir, target_lsn, cfg) {
+        Ok(db) => {
+            let handle = Box::new(RamdbReadOnly { db });
+            unsafe { *out_ro = Box::into_raw(handle) };
+            RamdbStatus::Ok
+        }
+        Err(e) => map_error(e),
+    }
+}
+
+/// Strictly verify all on-disk WAL and snapshot files without mutating them.
+///
+/// # Safety
+/// - `dir_path` must be a valid NUL-terminated UTF-8 C string.
+/// - `out_lsn` must be a valid writable pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ramdb_ffi_verify_strict(
+    dir_path: *const c_char,
+    out_lsn: *mut u64,
+) -> RamdbStatus {
+    if out_lsn.is_null() {
+        return RamdbStatus::InvalidArg;
+    }
+    let Ok(dir) = (unsafe { path_from_cstr(dir_path) }) else {
+        return RamdbStatus::InvalidArg;
+    };
+    match Database::verify(dir) {
+        Ok(lsn) => {
+            unsafe { *out_lsn = lsn };
+            RamdbStatus::Ok
+        }
+        Err(e) => map_error(e),
+    }
+}
+
+/// Verify on-disk files using the same torn-tail rules as `Database::open`
+/// without mutating files on disk.
+///
+/// # Safety
+/// - `dir_path` must be a valid NUL-terminated UTF-8 C string.
+/// - `out_lsn` must be a valid writable pointer.
+/// - `out_torn_tail_bytes` may be null or a valid writable pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ramdb_ffi_verify_recoverable(
+    dir_path: *const c_char,
+    out_lsn: *mut u64,
+    out_torn_tail_bytes: *mut u64,
+) -> RamdbStatus {
+    if out_lsn.is_null() {
+        return RamdbStatus::InvalidArg;
+    }
+    let Ok(dir) = (unsafe { path_from_cstr(dir_path) }) else {
+        return RamdbStatus::InvalidArg;
+    };
+    let cfg = Config::default();
+    match Database::verify_recoverable(dir, &cfg) {
+        Ok(report) => {
+            unsafe { *out_lsn = report.loaded_lsn };
+            if !out_torn_tail_bytes.is_null() {
+                unsafe {
+                    *out_torn_tail_bytes = report.torn_tail_bytes;
+                }
+            }
+            RamdbStatus::Ok
+        }
+        Err(e) => map_error(e),
+    }
+}
+
+/// Obtain a detached [`RamdbLatestReader`] handle from `writer`.
+///
+/// # Safety
+/// - `writer` must be a valid non-null handle returned by `ramdb_ffi_open*`.
+/// - `out_reader` must be a valid writable pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ramdb_ffi_writer_latest_reader(
+    writer: *const RamdbWriter,
+    out_reader: *mut *mut RamdbLatestReader,
+) -> RamdbStatus {
+    if writer.is_null() || out_reader.is_null() {
+        return RamdbStatus::InvalidArg;
+    }
+    unsafe { *out_reader = ptr::null_mut() };
+    let w = unsafe { &*writer };
+    let Ok(db) = w.db.lock() else {
+        return RamdbStatus::Poisoned;
+    };
+    let handle = Box::new(RamdbLatestReader {
+        reader: db.latest_reader(),
+    });
+    unsafe { *out_reader = Box::into_raw(handle) };
+    RamdbStatus::Ok
+}
+
+/// Close and free a [`RamdbWriter`] handle. Safe to call with null.
+///
+/// # Safety
+/// `writer` must be null or a handle returned by `ramdb_ffi_open*` not yet
+/// freed, with no concurrent callers still using it.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ramdb_ffi_writer_close(writer: *mut RamdbWriter) {
+    if !writer.is_null() {
+        unsafe {
+            let _ = Box::from_raw(writer);
+        }
+    }
+}
+
+/// Close and free a [`RamdbLatestReader`] handle. Safe to call with null.
+///
+/// # Safety
+/// `reader` must be null or a handle returned by
+/// `ramdb_ffi_writer_latest_reader` not yet freed, with no concurrent callers
+/// still using it.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ramdb_ffi_latest_reader_close(
+    reader: *mut RamdbLatestReader,
+) {
+    if !reader.is_null() {
+        unsafe {
+            let _ = Box::from_raw(reader);
+        }
+    }
+}
+
+/// Close and free a [`RamdbReadOnly`] handle. Safe to call with null.
+///
+/// # Safety
+/// `ro` must be null or a handle returned by `ramdb_ffi_open_at_lsn` not yet
+/// freed, with no concurrent callers still using it.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ramdb_ffi_readonly_close(ro: *mut RamdbReadOnly) {
+    if !ro.is_null() {
+        unsafe {
+            let _ = Box::from_raw(ro);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Live (LatestReader) concurrent read API
+// ---------------------------------------------------------------------------
+
+/// Read the latest 1-byte tag and value for `key` (including uncommitted
+/// writes).
+///
+/// # Safety
+/// - `reader` must be a valid non-null handle.
+/// - `key_ptr` must be valid for `key_len` bytes when `key_len > 0`.
+/// - `out_tag` and `out_val` must be valid writable pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ramdb_ffi_latest_get(
+    reader: *const RamdbLatestReader,
+    key_ptr: *const u8,
+    key_len: usize,
+    out_tag: *mut u8,
+    out_val: *mut RamdbOwnedBytes,
+) -> RamdbStatus {
+    if reader.is_null() || out_tag.is_null() || out_val.is_null() {
+        return RamdbStatus::InvalidArg;
+    }
+    let Ok(key) = (unsafe { slice_from_raw(key_ptr, key_len) }) else {
+        return RamdbStatus::InvalidArg;
+    };
+    let r = unsafe { &*reader };
+    match r.reader.get_tagged(key) {
+        Some((tag, val)) => {
+            unsafe {
+                *out_tag = tag;
+                *out_val = vec_to_owned_bytes(val);
+            }
+            RamdbStatus::Ok
+        }
+        None => RamdbStatus::NotFound,
+    }
+}
+
+/// Read the latest value for `key` only if its stored 1-byte tag equals
+/// `expected_tag`. Returns `NotFound` if absent, `TypeMismatch` if the tag
+/// differs.
+///
+/// # Safety
+/// - `reader` must be a valid non-null handle.
+/// - `key_ptr` must be valid for `key_len` bytes when `key_len > 0`.
+/// - `out_val` must be a valid writable pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ramdb_ffi_latest_get_if_type(
+    reader: *const RamdbLatestReader,
+    key_ptr: *const u8,
+    key_len: usize,
+    expected_tag: u8,
+    out_val: *mut RamdbOwnedBytes,
+) -> RamdbStatus {
+    if reader.is_null() || out_val.is_null() {
+        return RamdbStatus::InvalidArg;
+    }
+    let Ok(key) = (unsafe { slice_from_raw(key_ptr, key_len) }) else {
+        return RamdbStatus::InvalidArg;
+    };
+    let r = unsafe { &*reader };
+    match r.reader.get_tagged_with(key, |tag, val| {
+        if tag != expected_tag {
+            Err(RamdbStatus::TypeMismatch)
+        } else {
+            Ok(val.to_vec())
+        }
+    }) {
+        None => RamdbStatus::NotFound,
+        Some(Err(st)) => st,
+        Some(Ok(val)) => {
+            unsafe { *out_val = vec_to_owned_bytes(val) };
+            RamdbStatus::Ok
+        }
+    }
+}
+
+/// Copy the latest value for `key` into caller-provided `val_out[..val_out_len]`
+/// only if both its 1-byte tag equals `expected_tag` and its byte length equals
+/// `val_out_len`. Zero heap allocation; accepts uninitialized `val_out` and
+/// leaves `val_out` untouched on mismatch.
+///
+/// # Safety
+/// - `reader` must be a valid non-null handle.
+/// - `key_ptr` must be valid for `key_len` bytes when `key_len > 0`.
+/// - `val_out` must be valid for `val_out_len` writable bytes (initialized or
+///   uninitialized) when `val_out_len > 0`, and must not overlap `key_ptr`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ramdb_ffi_latest_get_if_type_exact(
+    reader: *const RamdbLatestReader,
+    key_ptr: *const u8,
+    key_len: usize,
+    expected_tag: u8,
+    val_out: *mut u8,
+    val_out_len: usize,
+) -> RamdbStatus {
+    if reader.is_null() || (val_out_len > 0 && val_out.is_null()) {
+        return RamdbStatus::InvalidArg;
+    }
+    let Ok(key) = (unsafe { slice_from_raw(key_ptr, key_len) }) else {
+        return RamdbStatus::InvalidArg;
+    };
+    let r = unsafe { &*reader };
+    match r.reader.get_tagged_with(key, |tag, val| {
+        if tag != expected_tag || val.len() != val_out_len {
+            RamdbStatus::TypeMismatch
+        } else {
+            if val_out_len > 0 {
+                // SAFETY: caller guarantees `val_out` is writable for `val_out_len`
+                // bytes; `val` is owned by the map shard, so it cannot overlap
+                // caller memory. Using raw `copy_nonoverlapping` avoids forming
+                // `&mut [u8]` over uninitialized caller buffers.
+                unsafe {
+                    ptr::copy_nonoverlapping(
+                        val.as_ptr(),
+                        val_out,
+                        val_out_len,
+                    );
+                }
+            }
+            RamdbStatus::Ok
+        }
+    }) {
+        None => RamdbStatus::NotFound,
+        Some(st) => st,
+    }
+}
+
+/// Read the latest value byte length for `key`.
+///
+/// # Safety
+/// - `reader` must be a valid non-null handle.
+/// - `key_ptr` must be valid for `key_len` bytes when `key_len > 0`.
+/// - `out_size` must be a valid writable pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ramdb_ffi_latest_get_size(
+    reader: *const RamdbLatestReader,
+    key_ptr: *const u8,
+    key_len: usize,
+    out_size: *mut usize,
+) -> RamdbStatus {
+    if reader.is_null() || out_size.is_null() {
+        return RamdbStatus::InvalidArg;
+    }
+    let Ok(key) = (unsafe { slice_from_raw(key_ptr, key_len) }) else {
+        return RamdbStatus::InvalidArg;
+    };
+    let r = unsafe { &*reader };
+    match r.reader.get_size(key) {
+        Some(sz) => {
+            unsafe { *out_size = sz };
+            RamdbStatus::Ok
+        }
+        None => RamdbStatus::NotFound,
+    }
+}
+
+/// Read the latest 1-byte record tag for `key`.
+///
+/// # Safety
+/// - `reader` must be a valid non-null handle.
+/// - `key_ptr` must be valid for `key_len` bytes when `key_len > 0`.
+/// - `out_tag` must be a valid writable pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ramdb_ffi_latest_get_type(
+    reader: *const RamdbLatestReader,
+    key_ptr: *const u8,
+    key_len: usize,
+    out_tag: *mut u8,
+) -> RamdbStatus {
+    if reader.is_null() || out_tag.is_null() {
+        return RamdbStatus::InvalidArg;
+    }
+    let Ok(key) = (unsafe { slice_from_raw(key_ptr, key_len) }) else {
+        return RamdbStatus::InvalidArg;
+    };
+    let r = unsafe { &*reader };
+    match r.reader.get_tagged_with(key, |tag, _| tag) {
+        Some(tag) => {
+            unsafe { *out_tag = tag };
+            RamdbStatus::Ok
+        }
+        None => RamdbStatus::NotFound,
+    }
+}
+
+/// Return the number of disjoint opaque scan partitions covering `reader`.
+///
+/// # Safety
+/// `reader` must be null or a valid [`RamdbLatestReader`] handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ramdb_ffi_latest_scan_partition_count(
+    reader: *const RamdbLatestReader,
+) -> usize {
+    if reader.is_null() {
+        return 0;
+    }
+    unsafe { &*reader }.reader.scan_partition_count()
+}
+
+/// Visit every latest live item in opaque scan `partition`.
+///
+/// # Safety
+/// - `reader` must be a valid non-null handle.
+/// - `cb` must be non-null, must not unwind, and must not re-enter `ramdb`.
+/// - `ctx` is passed through untouched to `cb`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ramdb_ffi_latest_scan_partition(
+    reader: *const RamdbLatestReader,
+    partition: usize,
+    cb: RamdbScanCallback,
+    ctx: *mut c_void,
+) -> RamdbStatus {
+    if reader.is_null() {
+        return RamdbStatus::InvalidArg;
+    }
+    let Some(cb) = cb else {
+        return RamdbStatus::InvalidArg;
+    };
+    let r = unsafe { &*reader };
+    if partition >= r.reader.scan_partition_count() {
+        return RamdbStatus::InvalidArg;
+    }
+    r.reader
+        .scan_partition_tagged(partition, |k, tag, v| unsafe {
+            cb(ctx, k.as_ptr(), k.len(), tag, v.as_ptr(), v.len());
+        });
+    RamdbStatus::Ok
+}
+
+// ---------------------------------------------------------------------------
+// ReadOnlyDatabase historical read API
+// ---------------------------------------------------------------------------
+
+/// Return the exclusive LSN loaded into `ro` (0 if null).
+///
+/// # Safety
+/// `ro` must be null or a valid [`RamdbReadOnly`] handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ramdb_ffi_readonly_loaded_lsn(
+    ro: *const RamdbReadOnly,
+) -> u64 {
+    if ro.is_null() {
+        return 0;
+    }
+    unsafe { &*ro }.db.loaded_lsn()
+}
+
+/// Read the 1-byte tag and value for `key` from `ro`.
+///
+/// # Safety
+/// Same pointer validity requirements as [`ramdb_ffi_latest_get`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ramdb_ffi_readonly_get(
+    ro: *const RamdbReadOnly,
+    key_ptr: *const u8,
+    key_len: usize,
+    out_tag: *mut u8,
+    out_val: *mut RamdbOwnedBytes,
+) -> RamdbStatus {
+    if ro.is_null() || out_tag.is_null() || out_val.is_null() {
+        return RamdbStatus::InvalidArg;
+    }
+    let Ok(key) = (unsafe { slice_from_raw(key_ptr, key_len) }) else {
+        return RamdbStatus::InvalidArg;
+    };
+    let r = unsafe { &*ro };
+    match r.db.get_tagged(key) {
+        Some((tag, val)) => {
+            unsafe {
+                *out_tag = tag;
+                *out_val = vec_to_owned_bytes(val);
+            }
+            RamdbStatus::Ok
+        }
+        None => RamdbStatus::NotFound,
+    }
+}
+
+/// Read value for `key` from `ro` only if its 1-byte tag matches `expected_tag`.
+///
+/// # Safety
+/// Same pointer validity requirements as [`ramdb_ffi_latest_get_if_type`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ramdb_ffi_readonly_get_if_type(
+    ro: *const RamdbReadOnly,
+    key_ptr: *const u8,
+    key_len: usize,
+    expected_tag: u8,
+    out_val: *mut RamdbOwnedBytes,
+) -> RamdbStatus {
+    if ro.is_null() || out_val.is_null() {
+        return RamdbStatus::InvalidArg;
+    }
+    let Ok(key) = (unsafe { slice_from_raw(key_ptr, key_len) }) else {
+        return RamdbStatus::InvalidArg;
+    };
+    let r = unsafe { &*ro };
+    match r.db.get_tagged_with(key, |tag, val| {
+        if tag != expected_tag {
+            Err(RamdbStatus::TypeMismatch)
+        } else {
+            Ok(val.to_vec())
+        }
+    }) {
+        None => RamdbStatus::NotFound,
+        Some(Err(st)) => st,
+        Some(Ok(val)) => {
+            unsafe { *out_val = vec_to_owned_bytes(val) };
+            RamdbStatus::Ok
+        }
+    }
+}
+
+/// Copy value for `key` from `ro` into `val_out[..val_out_len]` only if both
+/// tag and length match. Accepts uninitialized `val_out` and leaves it
+/// untouched on mismatch.
+///
+/// # Safety
+/// Same pointer validity requirements as [`ramdb_ffi_latest_get_if_type_exact`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ramdb_ffi_readonly_get_if_type_exact(
+    ro: *const RamdbReadOnly,
+    key_ptr: *const u8,
+    key_len: usize,
+    expected_tag: u8,
+    val_out: *mut u8,
+    val_out_len: usize,
+) -> RamdbStatus {
+    if ro.is_null() || (val_out_len > 0 && val_out.is_null()) {
+        return RamdbStatus::InvalidArg;
+    }
+    let Ok(key) = (unsafe { slice_from_raw(key_ptr, key_len) }) else {
+        return RamdbStatus::InvalidArg;
+    };
+    let r = unsafe { &*ro };
+    match r.db.get_tagged_with(key, |tag, val| {
+        if tag != expected_tag || val.len() != val_out_len {
+            RamdbStatus::TypeMismatch
+        } else {
+            if val_out_len > 0 {
+                // SAFETY: caller guarantees `val_out` is writable for `val_out_len`
+                // bytes and non-overlapping with map storage.
+                unsafe {
+                    ptr::copy_nonoverlapping(
+                        val.as_ptr(),
+                        val_out,
+                        val_out_len,
+                    );
+                }
+            }
+            RamdbStatus::Ok
+        }
+    }) {
+        None => RamdbStatus::NotFound,
+        Some(st) => st,
+    }
+}
+
+/// Read value byte length for `key` from `ro`.
+///
+/// # Safety
+/// Same pointer validity requirements as [`ramdb_ffi_latest_get_size`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ramdb_ffi_readonly_get_size(
+    ro: *const RamdbReadOnly,
+    key_ptr: *const u8,
+    key_len: usize,
+    out_size: *mut usize,
+) -> RamdbStatus {
+    if ro.is_null() || out_size.is_null() {
+        return RamdbStatus::InvalidArg;
+    }
+    let Ok(key) = (unsafe { slice_from_raw(key_ptr, key_len) }) else {
+        return RamdbStatus::InvalidArg;
+    };
+    let r = unsafe { &*ro };
+    match r.db.get_size(key) {
+        Some(sz) => {
+            unsafe { *out_size = sz };
+            RamdbStatus::Ok
+        }
+        None => RamdbStatus::NotFound,
+    }
+}
+
+/// Read 1-byte record tag for `key` from `ro`.
+///
+/// # Safety
+/// Same pointer validity requirements as [`ramdb_ffi_latest_get_type`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ramdb_ffi_readonly_get_type(
+    ro: *const RamdbReadOnly,
+    key_ptr: *const u8,
+    key_len: usize,
+    out_tag: *mut u8,
+) -> RamdbStatus {
+    if ro.is_null() || out_tag.is_null() {
+        return RamdbStatus::InvalidArg;
+    }
+    let Ok(key) = (unsafe { slice_from_raw(key_ptr, key_len) }) else {
+        return RamdbStatus::InvalidArg;
+    };
+    let r = unsafe { &*ro };
+    match r.db.get_tagged_with(key, |tag, _| tag) {
+        Some(tag) => {
+            unsafe { *out_tag = tag };
+            RamdbStatus::Ok
+        }
+        None => RamdbStatus::NotFound,
+    }
+}
+
+/// Visit every live item in `ro`.
+///
+/// # Safety
+/// - `ro` must be a valid non-null handle.
+/// - `cb` must be non-null, must not unwind, and must not re-enter `ramdb`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ramdb_ffi_readonly_for_each(
+    ro: *const RamdbReadOnly,
+    cb: RamdbScanCallback,
+    ctx: *mut c_void,
+) -> RamdbStatus {
+    if ro.is_null() {
+        return RamdbStatus::InvalidArg;
+    }
+    let Some(cb) = cb else {
+        return RamdbStatus::InvalidArg;
+    };
+    let r = unsafe { &*ro };
+    r.db.for_each_tagged(|k, tag, v| unsafe {
+        cb(ctx, k.as_ptr(), k.len(), tag, v.as_ptr(), v.len());
+    });
+    RamdbStatus::Ok
+}
+
+// ---------------------------------------------------------------------------
+// Writer / coordinator API
+// ---------------------------------------------------------------------------
+
+/// Insert or overwrite `(key, tag, val)` in the current uncommitted epoch.
+///
+/// # Safety
+/// - `writer` must be a valid non-null handle.
+/// - `key_ptr` must be valid for `key_len` bytes when `key_len > 0`.
+/// - `val_ptr` must be valid for `val_len` bytes when `val_len > 0`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ramdb_ffi_put(
+    writer: *const RamdbWriter,
+    key_ptr: *const u8,
+    key_len: usize,
+    tag: u8,
+    val_ptr: *const u8,
+    val_len: usize,
+) -> RamdbStatus {
+    if writer.is_null() {
+        return RamdbStatus::InvalidArg;
+    }
+    let Ok(key) = (unsafe { slice_from_raw(key_ptr, key_len) }) else {
+        return RamdbStatus::InvalidArg;
+    };
+    let Ok(val) = (unsafe { slice_from_raw(val_ptr, val_len) }) else {
+        return RamdbStatus::InvalidArg;
+    };
+    let w = unsafe { &*writer };
+    let Ok(mut db) = w.db.lock() else {
+        return RamdbStatus::Poisoned;
+    };
+    match db.put_tagged(key, tag, val) {
+        Ok(()) => RamdbStatus::Ok,
+        Err(e) => map_error(e),
+    }
+}
+
+/// Delete `key` in the current uncommitted epoch.
+///
+/// # Safety
+/// - `writer` must be a valid non-null handle.
+/// - `key_ptr` must be valid for `key_len` bytes when `key_len > 0`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ramdb_ffi_remove(
+    writer: *const RamdbWriter,
+    key_ptr: *const u8,
+    key_len: usize,
+) -> RamdbStatus {
+    if writer.is_null() {
+        return RamdbStatus::InvalidArg;
+    }
+    let Ok(key) = (unsafe { slice_from_raw(key_ptr, key_len) }) else {
+        return RamdbStatus::InvalidArg;
+    };
+    let w = unsafe { &*writer };
+    let Ok(mut db) = w.db.lock() else {
+        return RamdbStatus::Poisoned;
+    };
+    match db.remove(key) {
+        Ok(()) => RamdbStatus::Ok,
+        Err(e) => map_error(e),
+    }
+}
+
+/// Apply pre-partitioned, ordered write batches into the current uncommitted
+/// epoch via `Database::apply_partitions`.
+///
+/// # Safety
+/// - `writer` must be a valid non-null handle.
+/// - When `partitions_len > 0`, `partitions_ptr` must be valid for
+///   `partitions_len` `RamdbPartition` structs, and every referenced operation
+///   array and key/value byte buffer must remain valid for the duration of this
+///   call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ramdb_ffi_apply_partitions(
+    writer: *const RamdbWriter,
+    partitions_ptr: *const RamdbPartition,
+    partitions_len: usize,
+) -> RamdbStatus {
+    if writer.is_null() {
+        return RamdbStatus::InvalidArg;
+    }
+    if partitions_len > 0 && partitions_ptr.is_null() {
+        return RamdbStatus::InvalidArg;
+    }
+
+    let raw_parts: &[RamdbPartition] = if partitions_len == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(partitions_ptr, partitions_len) }
+    };
+
+    // Validate all partition descriptors and compute total op count before
+    // taking the writer lock or mutating any database state.
+    let mut total_ops = 0usize;
+    for part in raw_parts {
+        if part.ops_len > 0 && part.ops_ptr.is_null() {
+            return RamdbStatus::InvalidArg;
+        }
+        let Some(next) = total_ops.checked_add(part.ops_len) else {
+            return RamdbStatus::InvalidArg;
+        };
+        total_ops = next;
+    }
+
+    let mut flat_ops: Vec<PartitionOp<'_>> = Vec::with_capacity(total_ops);
+    let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(raw_parts.len());
+
+    for part in raw_parts {
+        let start = flat_ops.len();
+        if part.ops_len > 0 {
+            let ops = unsafe {
+                std::slice::from_raw_parts(part.ops_ptr, part.ops_len)
+            };
+            for op in ops {
+                let Ok(key) =
+                    (unsafe { slice_from_raw(op.key_ptr, op.key_len) })
+                else {
+                    return RamdbStatus::InvalidArg;
+                };
+                if op.is_remove {
+                    flat_ops.push(PartitionOp::Remove { key });
+                } else {
+                    let Ok(value) =
+                        (unsafe { slice_from_raw(op.val_ptr, op.val_len) })
+                    else {
+                        return RamdbStatus::InvalidArg;
+                    };
+                    flat_ops.push(PartitionOp::Put {
+                        key,
+                        tag: op.tag,
+                        value,
+                    });
+                }
+            }
+        }
+        let end = flat_ops.len();
+        if end > start {
+            ranges.push((start, end));
+        }
+    }
+
+    let slices: Vec<&[PartitionOp<'_>]> = ranges
+        .iter()
+        .map(|&(start, end)| &flat_ops[start..end])
+        .collect();
+
+    let w = unsafe { &*writer };
+    let Ok(mut db) = w.db.lock() else {
+        return RamdbStatus::Poisoned;
+    };
+    match db.apply_partitions(&slices) {
+        Ok(()) => RamdbStatus::Ok,
+        Err(e) => map_error(e),
+    }
+}
+
+/// Durably flush all pending writes to the WAL and write the new exclusive LSN
+/// to `*out_lsn`.
+///
+/// # Safety
+/// - `writer` must be a valid non-null handle.
+/// - `out_lsn` must be a valid writable pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ramdb_ffi_sync(
+    writer: *const RamdbWriter,
+    out_lsn: *mut u64,
+) -> RamdbStatus {
+    if writer.is_null() || out_lsn.is_null() {
+        return RamdbStatus::InvalidArg;
+    }
+    let w = unsafe { &*writer };
+    let Ok(mut db) = w.db.lock() else {
+        return RamdbStatus::Poisoned;
+    };
+    match db.sync() {
+        Ok(lsn) => {
+            unsafe { *out_lsn = lsn };
+            RamdbStatus::Ok
+        }
+        Err(e) => map_error(e),
+    }
+}
+
+/// Durably sync the current epoch, launch a background full snapshot without
+/// awaiting its completion, and write the committed exclusive LSN to `*out_lsn`.
+///
+/// While the snapshot runs, `snapshot_recommended` returns `false`. If the
+/// snapshot fails asynchronously (or uncovered WAL remains above threshold
+/// after completion), `snapshot_recommended` returns `true` again so a later
+/// commit retries. The background thread is joined on subsequent snapshots or
+/// when `writer` is closed.
+///
+/// # Safety
+/// - `writer` must be a valid non-null handle.
+/// - `out_lsn` must be a valid writable pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ramdb_ffi_sync_and_snapshot(
+    writer: *const RamdbWriter,
+    out_lsn: *mut u64,
+) -> RamdbStatus {
+    if writer.is_null() || out_lsn.is_null() {
+        return RamdbStatus::InvalidArg;
+    }
+    let w = unsafe { &*writer };
+    let Ok(mut db) = w.db.lock() else {
+        return RamdbStatus::Poisoned;
+    };
+    match db.sync_and_snapshot() {
+        Ok((lsn, _snap_handle)) => {
+            unsafe { *out_lsn = lsn };
+            RamdbStatus::Ok
+        }
+        Err(e) => map_error(e),
+    }
+}
+
+/// Return `true` when uncovered WAL bytes have grown large enough to recommend
+/// a full snapshot.
+///
+/// # Safety
+/// `writer` must be null or a valid [`RamdbWriter`] handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ramdb_ffi_snapshot_recommended(
+    writer: *const RamdbWriter,
+) -> bool {
+    if writer.is_null() {
+        return false;
+    }
+    let w = unsafe { &*writer };
+    let Ok(db) = w.db.lock() else {
+        return false;
+    };
+    db.snapshot_recommended()
+}
+
+/// Return the total WAL payload bytes written since this database handle was
+/// opened.
+///
+/// # Safety
+/// `writer` must be null or a valid [`RamdbWriter`] handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ramdb_ffi_disk_bytes_written(
+    writer: *const RamdbWriter,
+) -> u64 {
+    if writer.is_null() {
+        return 0;
+    }
+    let w = unsafe { &*writer };
+    let Ok(db) = w.db.lock() else {
+        return 0;
+    };
+    db.stats().wal_bytes_written
+}
+
+/// Return the latest durably committed exclusive LSN.
+///
+/// # Safety
+/// `writer` must be null or a valid [`RamdbWriter`] handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ramdb_ffi_current_lsn(
+    writer: *const RamdbWriter,
+) -> u64 {
+    if writer.is_null() {
+        return 0;
+    }
+    let w = unsafe { &*writer };
+    let Ok(db) = w.db.lock() else {
+        return 0;
+    };
+    db.stats().current_lsn
+}
 
 /// Minimal build-experiment smoke probe: opens a Rust ramdb instance in `dir_path`,
 /// writes `(key, tag, val)` with `put_tagged`, syncs, verifies `get_tagged` before
@@ -85,17 +1265,41 @@ pub unsafe extern "C" fn ramdb_ffi_smoke_roundtrip(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
     use std::ffi::CString;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new(label: &str) -> Self {
+            let seq = DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+            let p = std::env::temp_dir().join(format!(
+                "ramdb_ffi_test_{label}_{}_{seq}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&p);
+            Self(p)
+        }
+
+        fn cstr(&self) -> CString {
+            CString::new(self.0.to_str().unwrap()).unwrap()
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
 
     #[test]
     fn smoke_roundtrip_preserves_tag_and_value() {
-        let dir = std::env::temp_dir().join(format!(
-            "ramdb_ffi_smoke_unit_{}_{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        let c_dir = CString::new(dir.to_str().unwrap()).unwrap();
+        let dir = TestDir::new("smoke");
+        let c_dir = dir.cstr();
         let key = b"B01234567890123456789012345678901";
         let val = b"smoke-value";
         let mut lsn = 0u64;
@@ -110,8 +1314,621 @@ mod tests {
                 &mut lsn,
             )
         };
-        let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(rc, 0);
         assert_eq!(lsn, 1);
+    }
+
+    #[test]
+    fn ffi_full_crud_exact_reads_scan_snapshot_truncate_and_verify() {
+        let dir = TestDir::new("full_crud");
+        let c_dir = dir.cstr();
+        let opts = RamdbOpenOptions {
+            heap_bytes: 16 * 1024 * 1024,
+            initial_buckets: 256,
+            wal_file_threshold: 4096,
+            full_fsync: false,
+        };
+
+        let mut writer: *mut RamdbWriter = ptr::null_mut();
+        assert_eq!(
+            unsafe { ramdb_ffi_open(c_dir.as_ptr(), &opts, &mut writer) },
+            RamdbStatus::Ok
+        );
+        assert!(!writer.is_null());
+
+        let mut reader: *mut RamdbLatestReader = ptr::null_mut();
+        assert_eq!(
+            unsafe { ramdb_ffi_writer_latest_reader(writer, &mut reader) },
+            RamdbStatus::Ok
+        );
+        assert!(!reader.is_null());
+
+        // Put tagged values (including empty value) and observe live before sync.
+        let k1 = b"acct-1";
+        let v1 = 42u64.to_le_bytes();
+        let k_empty = b"empty-val";
+        assert_eq!(
+            unsafe {
+                ramdb_ffi_put(
+                    writer,
+                    k1.as_ptr(),
+                    k1.len(),
+                    3,
+                    v1.as_ptr(),
+                    v1.len(),
+                )
+            },
+            RamdbStatus::Ok
+        );
+        assert_eq!(
+            unsafe {
+                ramdb_ffi_put(
+                    writer,
+                    k_empty.as_ptr(),
+                    k_empty.len(),
+                    9,
+                    ptr::null(),
+                    0,
+                )
+            },
+            RamdbStatus::Ok
+        );
+
+        // get_if_type_exact with truly uninitialized output buffer checks both
+        // tag and exact length without UB or touching dst on mismatch.
+        let mut uninit_buf = [std::mem::MaybeUninit::<u8>::uninit(); 8];
+        assert_eq!(
+            unsafe {
+                ramdb_ffi_latest_get_if_type_exact(
+                    reader,
+                    k1.as_ptr(),
+                    k1.len(),
+                    4, // wrong tag
+                    uninit_buf.as_mut_ptr().cast(),
+                    uninit_buf.len(),
+                )
+            },
+            RamdbStatus::TypeMismatch
+        );
+        assert_eq!(
+            unsafe {
+                ramdb_ffi_latest_get_if_type_exact(
+                    reader,
+                    k1.as_ptr(),
+                    k1.len(),
+                    3,
+                    uninit_buf.as_mut_ptr().cast(),
+                    4, // wrong length
+                )
+            },
+            RamdbStatus::TypeMismatch
+        );
+        assert_eq!(
+            unsafe {
+                ramdb_ffi_latest_get_if_type_exact(
+                    reader,
+                    k1.as_ptr(),
+                    k1.len(),
+                    3,
+                    uninit_buf.as_mut_ptr().cast(),
+                    uninit_buf.len(),
+                )
+            },
+            RamdbStatus::Ok
+        );
+        let copied: [u8; 8] =
+            std::array::from_fn(|i| unsafe { uninit_buf[i].assume_init() });
+        assert_eq!(copied, v1);
+
+        // Non-empty latest_get and latest_get_if_type exercise heap allocation + bytes_free.
+        let mut got_tag = 0u8;
+        let mut got_bytes = RamdbOwnedBytes {
+            ptr: ptr::null_mut(),
+            len: 0,
+            cap: 0,
+        };
+        assert_eq!(
+            unsafe {
+                ramdb_ffi_latest_get(
+                    reader,
+                    k1.as_ptr(),
+                    k1.len(),
+                    &mut got_tag,
+                    &mut got_bytes,
+                )
+            },
+            RamdbStatus::Ok
+        );
+        assert_eq!(got_tag, 3);
+        assert!(!got_bytes.ptr.is_null());
+        assert_eq!(got_bytes.len, v1.len());
+        assert!(got_bytes.cap >= v1.len());
+        assert_eq!(
+            unsafe { std::slice::from_raw_parts(got_bytes.ptr, got_bytes.len) },
+            v1.as_slice()
+        );
+        unsafe { ramdb_ffi_bytes_free(got_bytes) };
+
+        assert_eq!(
+            unsafe {
+                ramdb_ffi_latest_get_if_type(
+                    reader,
+                    k1.as_ptr(),
+                    k1.len(),
+                    3,
+                    &mut got_bytes,
+                )
+            },
+            RamdbStatus::Ok
+        );
+        assert_eq!(
+            unsafe { std::slice::from_raw_parts(got_bytes.ptr, got_bytes.len) },
+            v1.as_slice()
+        );
+        unsafe { ramdb_ffi_bytes_free(got_bytes) };
+
+        assert_eq!(
+            unsafe {
+                ramdb_ffi_latest_get_if_type(
+                    reader,
+                    k1.as_ptr(),
+                    k1.len(),
+                    99,
+                    &mut got_bytes,
+                )
+            },
+            RamdbStatus::TypeMismatch
+        );
+
+        // Double-open while writer holds DirLock returns Locked.
+        let mut dup_writer: *mut RamdbWriter = ptr::null_mut();
+        assert_eq!(
+            unsafe { ramdb_ffi_open(c_dir.as_ptr(), &opts, &mut dup_writer) },
+            RamdbStatus::Locked
+        );
+        assert!(dup_writer.is_null());
+
+        // Null callback and null handle checks return InvalidArg instead of UB.
+        assert_eq!(
+            unsafe {
+                ramdb_ffi_latest_scan_partition(
+                    reader,
+                    0,
+                    None,
+                    ptr::null_mut(),
+                )
+            },
+            RamdbStatus::InvalidArg
+        );
+        assert_eq!(
+            unsafe {
+                ramdb_ffi_put(
+                    ptr::null(),
+                    k1.as_ptr(),
+                    k1.len(),
+                    0,
+                    v1.as_ptr(),
+                    v1.len(),
+                )
+            },
+            RamdbStatus::InvalidArg
+        );
+
+        // Standalone put + remove exercise ramdb_ffi_remove.
+        assert_eq!(
+            unsafe {
+                ramdb_ffi_put(writer, b"rm-me".as_ptr(), 5, 1, b"x".as_ptr(), 1)
+            },
+            RamdbStatus::Ok
+        );
+        assert_eq!(
+            unsafe { ramdb_ffi_remove(writer, b"rm-me".as_ptr(), 5) },
+            RamdbStatus::Ok
+        );
+        assert_eq!(
+            unsafe {
+                ramdb_ffi_latest_get_size(
+                    reader,
+                    b"rm-me".as_ptr(),
+                    5,
+                    &mut 0usize,
+                )
+            },
+            RamdbStatus::NotFound
+        );
+        let _ = unsafe { ramdb_ffi_snapshot_recommended(writer) };
+
+        // get / get_size / get_type on empty value.
+        got_bytes = RamdbOwnedBytes {
+            ptr: ptr::null_mut(),
+            len: 99,
+            cap: 99,
+        };
+        assert_eq!(
+            unsafe {
+                ramdb_ffi_latest_get(
+                    reader,
+                    k_empty.as_ptr(),
+                    k_empty.len(),
+                    &mut got_tag,
+                    &mut got_bytes,
+                )
+            },
+            RamdbStatus::Ok
+        );
+        assert_eq!(got_tag, 9);
+        assert!(got_bytes.ptr.is_null());
+        assert_eq!(got_bytes.len, 0);
+        assert_eq!(got_bytes.cap, 0);
+        unsafe { ramdb_ffi_bytes_free(got_bytes) };
+
+        let mut sz = 99usize;
+        assert_eq!(
+            unsafe {
+                ramdb_ffi_latest_get_size(
+                    reader,
+                    k_empty.as_ptr(),
+                    k_empty.len(),
+                    &mut sz,
+                )
+            },
+            RamdbStatus::Ok
+        );
+        assert_eq!(sz, 0);
+        let mut ty = 0u8;
+        assert_eq!(
+            unsafe {
+                ramdb_ffi_latest_get_type(
+                    reader,
+                    k_empty.as_ptr(),
+                    k_empty.len(),
+                    &mut ty,
+                )
+            },
+            RamdbStatus::Ok
+        );
+        assert_eq!(ty, 9);
+
+        // Sync epoch 1.
+        let mut lsn = 0u64;
+        assert_eq!(
+            unsafe { ramdb_ffi_sync(writer, &mut lsn) },
+            RamdbStatus::Ok
+        );
+        assert_eq!(lsn, 1);
+        assert_eq!(unsafe { ramdb_ffi_current_lsn(writer) }, 1);
+        assert!(unsafe { ramdb_ffi_disk_bytes_written(writer) } > 0);
+
+        // Apply partitions for epoch 2 (put + overwrite + remove).
+        let p0_ops = [
+            RamdbPartitionOp {
+                is_remove: false,
+                tag: 10,
+                key_ptr: b"p0-k".as_ptr(),
+                key_len: 4,
+                val_ptr: b"first".as_ptr(),
+                val_len: 5,
+            },
+            RamdbPartitionOp {
+                is_remove: false,
+                tag: 11,
+                key_ptr: b"p0-k".as_ptr(),
+                key_len: 4,
+                val_ptr: b"second".as_ptr(),
+                val_len: 6,
+            },
+        ];
+        let p1_ops = [RamdbPartitionOp {
+            is_remove: true,
+            tag: 0,
+            key_ptr: k_empty.as_ptr(),
+            key_len: k_empty.len(),
+            val_ptr: ptr::null(),
+            val_len: 0,
+        }];
+        let parts = [
+            RamdbPartition {
+                ops_ptr: p0_ops.as_ptr(),
+                ops_len: p0_ops.len(),
+            },
+            RamdbPartition {
+                ops_ptr: ptr::null(),
+                ops_len: 0,
+            },
+            RamdbPartition {
+                ops_ptr: p1_ops.as_ptr(),
+                ops_len: p1_ops.len(),
+            },
+        ];
+        assert_eq!(
+            unsafe {
+                ramdb_ffi_apply_partitions(writer, parts.as_ptr(), parts.len())
+            },
+            RamdbStatus::Ok
+        );
+
+        // Partitioned live scan collects exact latest state.
+        unsafe extern "C" fn collect_cb(
+            ctx: *mut c_void,
+            key_ptr: *const u8,
+            key_len: usize,
+            tag: u8,
+            val_ptr: *const u8,
+            val_len: usize,
+        ) {
+            let map =
+                unsafe { &mut *(ctx as *mut BTreeMap<Vec<u8>, (u8, Vec<u8>)>) };
+            let k = if key_len == 0 {
+                Vec::new()
+            } else {
+                unsafe { std::slice::from_raw_parts(key_ptr, key_len) }.to_vec()
+            };
+            let v = if val_len == 0 {
+                Vec::new()
+            } else {
+                unsafe { std::slice::from_raw_parts(val_ptr, val_len) }.to_vec()
+            };
+            assert!(map.insert(k, (tag, v)).is_none());
+        }
+
+        let mut seen = BTreeMap::<Vec<u8>, (u8, Vec<u8>)>::new();
+        let part_count =
+            unsafe { ramdb_ffi_latest_scan_partition_count(reader) };
+        assert!(part_count > 0);
+        for p in 0..part_count {
+            assert_eq!(
+                unsafe {
+                    ramdb_ffi_latest_scan_partition(
+                        reader,
+                        p,
+                        Some(collect_cb),
+                        (&mut seen as *mut BTreeMap<_, _>).cast(),
+                    )
+                },
+                RamdbStatus::Ok
+            );
+        }
+        // Out-of-bounds partition returns InvalidArg rather than panicking.
+        assert_eq!(
+            unsafe {
+                ramdb_ffi_latest_scan_partition(
+                    reader,
+                    part_count,
+                    Some(collect_cb),
+                    (&mut seen as *mut BTreeMap<_, _>).cast(),
+                )
+            },
+            RamdbStatus::InvalidArg
+        );
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen.get(k1.as_slice()), Some(&(3, v1.to_vec())));
+        assert_eq!(
+            seen.get(b"p0-k".as_slice()),
+            Some(&(11, b"second".to_vec()))
+        );
+
+        // Sync + snapshot for epoch 2.
+        assert_eq!(
+            unsafe { ramdb_ffi_sync_and_snapshot(writer, &mut lsn) },
+            RamdbStatus::Ok
+        );
+        assert_eq!(lsn, 2);
+
+        // Close handles cleanly (joins snapshot thread on writer close).
+        unsafe {
+            ramdb_ffi_latest_reader_close(reader);
+            ramdb_ffi_writer_close(writer);
+        }
+
+        // Verify strict & recoverable report LSN 2.
+        let mut verified_lsn = 0u64;
+        let mut torn_bytes = 99u64;
+        assert_eq!(
+            unsafe {
+                ramdb_ffi_verify_strict(c_dir.as_ptr(), &mut verified_lsn)
+            },
+            RamdbStatus::Ok
+        );
+        assert_eq!(verified_lsn, 2);
+        assert_eq!(
+            unsafe {
+                ramdb_ffi_verify_recoverable(
+                    c_dir.as_ptr(),
+                    &mut verified_lsn,
+                    &mut torn_bytes,
+                )
+            },
+            RamdbStatus::Ok
+        );
+        assert_eq!(verified_lsn, 2);
+        assert_eq!(torn_bytes, 0);
+
+        // Read-only open at LSN 1 sees empty-val and NOT p0-k.
+        let mut ro: *mut RamdbReadOnly = ptr::null_mut();
+        assert_eq!(
+            unsafe { ramdb_ffi_open_at_lsn(c_dir.as_ptr(), 1, &opts, &mut ro) },
+            RamdbStatus::Ok
+        );
+        assert_eq!(unsafe { ramdb_ffi_readonly_loaded_lsn(ro) }, 1);
+        // Read-only point reads & null callback check.
+        let mut ro_tag = 0u8;
+        let mut ro_bytes = RamdbOwnedBytes {
+            ptr: ptr::null_mut(),
+            len: 0,
+            cap: 0,
+        };
+        assert_eq!(
+            unsafe {
+                ramdb_ffi_readonly_get(
+                    ro,
+                    k1.as_ptr(),
+                    k1.len(),
+                    &mut ro_tag,
+                    &mut ro_bytes,
+                )
+            },
+            RamdbStatus::Ok
+        );
+        assert_eq!(ro_tag, 3);
+        assert_eq!(
+            unsafe { std::slice::from_raw_parts(ro_bytes.ptr, ro_bytes.len) },
+            v1.as_slice()
+        );
+        unsafe { ramdb_ffi_bytes_free(ro_bytes) };
+
+        let mut ro_uninit = [std::mem::MaybeUninit::<u8>::uninit(); 8];
+        assert_eq!(
+            unsafe {
+                ramdb_ffi_readonly_get_if_type_exact(
+                    ro,
+                    k1.as_ptr(),
+                    k1.len(),
+                    3,
+                    ro_uninit.as_mut_ptr().cast(),
+                    ro_uninit.len(),
+                )
+            },
+            RamdbStatus::Ok
+        );
+        let ro_copied: [u8; 8] =
+            std::array::from_fn(|i| unsafe { ro_uninit[i].assume_init() });
+        assert_eq!(ro_copied, v1);
+
+        let mut ro_sz = 0usize;
+        assert_eq!(
+            unsafe {
+                ramdb_ffi_readonly_get_size(
+                    ro,
+                    k1.as_ptr(),
+                    k1.len(),
+                    &mut ro_sz,
+                )
+            },
+            RamdbStatus::Ok
+        );
+        assert_eq!(ro_sz, 8);
+        let mut ro_ty = 0u8;
+        assert_eq!(
+            unsafe {
+                ramdb_ffi_readonly_get_type(
+                    ro,
+                    k1.as_ptr(),
+                    k1.len(),
+                    &mut ro_ty,
+                )
+            },
+            RamdbStatus::Ok
+        );
+        assert_eq!(ro_ty, 3);
+        assert_eq!(
+            unsafe { ramdb_ffi_readonly_for_each(ro, None, ptr::null_mut()) },
+            RamdbStatus::InvalidArg
+        );
+
+        let mut ro_seen = BTreeMap::<Vec<u8>, (u8, Vec<u8>)>::new();
+        assert_eq!(
+            unsafe {
+                ramdb_ffi_readonly_for_each(
+                    ro,
+                    Some(collect_cb),
+                    (&mut ro_seen as *mut BTreeMap<_, _>).cast(),
+                )
+            },
+            RamdbStatus::Ok
+        );
+        assert_eq!(ro_seen.len(), 2);
+        assert_eq!(ro_seen.get(k1.as_slice()), Some(&(3, v1.to_vec())));
+        assert_eq!(ro_seen.get(k_empty.as_slice()), Some(&(9, Vec::new())));
+        unsafe { ramdb_ffi_readonly_close(ro) };
+
+        // Truncate back to LSN 1 and verify p0-k is gone.
+        let mut trunc_writer: *mut RamdbWriter = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                ramdb_ffi_open_truncate(
+                    c_dir.as_ptr(),
+                    1,
+                    &opts,
+                    &mut trunc_writer,
+                )
+            },
+            RamdbStatus::Ok
+        );
+        assert_eq!(unsafe { ramdb_ffi_current_lsn(trunc_writer) }, 1);
+        let mut trunc_reader: *mut RamdbLatestReader = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                ramdb_ffi_writer_latest_reader(trunc_writer, &mut trunc_reader)
+            },
+            RamdbStatus::Ok
+        );
+        let mut out_val = RamdbOwnedBytes {
+            ptr: ptr::null_mut(),
+            len: 0,
+            cap: 0,
+        };
+        assert_eq!(
+            unsafe {
+                ramdb_ffi_latest_get_if_type(
+                    trunc_reader,
+                    b"p0-k".as_ptr(),
+                    4,
+                    11,
+                    &mut out_val,
+                )
+            },
+            RamdbStatus::NotFound
+        );
+        unsafe {
+            ramdb_ffi_latest_reader_close(trunc_reader);
+            ramdb_ffi_writer_close(trunc_writer);
+        }
+    }
+
+    #[test]
+    fn ffi_apply_partitions_partial_failure_poisons_writer() {
+        let dir = TestDir::new("partial_poison");
+        let c_dir = dir.cstr();
+        let mut writer: *mut RamdbWriter = ptr::null_mut();
+        assert_eq!(
+            unsafe { ramdb_ffi_open(c_dir.as_ptr(), ptr::null(), &mut writer) },
+            RamdbStatus::Ok
+        );
+        let oversized = vec![0x5Au8; DEFAULT_MAX_ITEM_BYTES];
+        assert!(!ramdb_ffi_item_fits(4, oversized.len()));
+        assert!(ramdb_ffi_item_fits(4, 16));
+
+        let ops = [
+            RamdbPartitionOp {
+                is_remove: false,
+                tag: 1,
+                key_ptr: b"good".as_ptr(),
+                key_len: 4,
+                val_ptr: b"ok".as_ptr(),
+                val_len: 2,
+            },
+            RamdbPartitionOp {
+                is_remove: false,
+                tag: 1,
+                key_ptr: b"huge".as_ptr(),
+                key_len: 4,
+                val_ptr: oversized.as_ptr(),
+                val_len: oversized.len(),
+            },
+        ];
+        let part = RamdbPartition {
+            ops_ptr: ops.as_ptr(),
+            ops_len: ops.len(),
+        };
+        assert_eq!(
+            unsafe { ramdb_ffi_apply_partitions(writer, &part, 1) },
+            RamdbStatus::TooBig
+        );
+        let mut lsn = 0u64;
+        assert_eq!(
+            unsafe { ramdb_ffi_sync(writer, &mut lsn) },
+            RamdbStatus::Poisoned
+        );
+        unsafe { ramdb_ffi_writer_close(writer) };
     }
 }

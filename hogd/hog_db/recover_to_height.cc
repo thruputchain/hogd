@@ -22,9 +22,9 @@ namespace {
 // committed_height returns the height of the last block that db holds, or -1
 // if db holds no block. It closes db.
 std::optional<BlockHeight>
-committed_height(std::unique_ptr<Database> db)
+committed_height(RAMDB db)
 {
-  HogDbDAO dao(RAMDB(std::move(db)));
+  HogDbDAO dao(std::move(db));
   HogDbStatus<DbTip> tip = dao.read_dbtip();
   if (tip)
     return tip->value.proposal_header.block_height;
@@ -45,13 +45,13 @@ recover_to_height(std::string_view path, std::size_t ram_bytes,
     return false;
   }
 
-  DBStatus<std::uint64_t> next_lsn = Database::check(path, ram_bytes);
+  HogDbStatus<std::uint64_t> next_lsn = RAMDB::verify(path, ram_bytes);
   if (!next_lsn) {
     critical("database check failed: path '{}', {}", path, next_lsn.error());
     return false;
   }
-  DBStatus<std::unique_ptr<Database>> db =
-      Database::open_lsn(path, *next_lsn, ram_bytes);
+  HogDbStatus<RAMDB> db =
+      RAMDB::open_read_only_at_lsn(path, *next_lsn, ram_bytes);
   if (!db) {
     critical("could not open database: path '{}', {}", path, db.error());
     return false;
@@ -78,8 +78,8 @@ recover_to_height(std::string_view path, std::size_t ram_bytes,
   }
 
   info("recovering database from height {} to height {}", *tip, height);
-  db = Database::open_truncate(path, static_cast<std::uint64_t>(height) + 1,
-                               ram_bytes);
+  db = RAMDB::open_truncate(path, static_cast<std::uint64_t>(height) + 1,
+                            ram_bytes);
   if (!db) {
     critical("could not recover database to height {}: {}. A database cannot "
              "recover below its newest snapshot; resync the node instead.",

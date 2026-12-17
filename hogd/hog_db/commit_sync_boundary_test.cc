@@ -96,6 +96,7 @@ make_consensus_value(BlockHeight height)
 }
 
 struct CommitHarness {
+  RamdbBackend backend;
   std::filesystem::path dir_path;
   std::unique_ptr<RPCContext> ctx;
   std::unique_ptr<HogDbSchedRpc> sched;
@@ -103,15 +104,17 @@ struct CommitHarness {
   std::unique_ptr<HogDbAuthRpc> auth;
   std::unique_ptr<HogDbExecutorRpc> exec;
 
-  CommitHarness()
+  explicit CommitHarness(RamdbBackend b) : backend(b)
   {
     auto dir = Directory::open_temporary();
     CHECK(dir.has_value());
     dir_path = dir->get_path();
-    auto db = Database::open(dir_path.string(),
-                             Database::estimate_heap_size(kTestRamBytes), 0);
+    auto db = RAMDB::open(dir_path.string(),
+                          Database::estimate_heap_size(kTestRamBytes), 0,
+                          kDiskLogFileThreshold, backend);
     CHECK(db.has_value());
-    HogDbDAO dao(RAMDB(std::move(*db)));
+    CHECK(db->is_rust() == (backend == RamdbBackend::kRust));
+    HogDbDAO dao(std::move(*db));
     auto cost_model = StorageCostModel::default_cost_model();
     CHECK(dao.write_cost_model(cost_model).has_value());
     ctx = std::make_unique<RPCContext>(std::move(dao), nullptr);
@@ -206,9 +209,17 @@ struct CommitHarness {
 
 // Captures Engine A's behavior while commit_block() has released
 // CommitPublicationGuard and updated tip_ to height 1, but sync() is paused.
-TEST(CommitSyncBoundaryTest, PausedSyncServesPublishedHeightAndLiveRows)
+class CommitSyncBoundaryTest : public ::testing::TestWithParam<RamdbBackend> {};
+
+std::string
+backend_param_name(const ::testing::TestParamInfo<RamdbBackend> &info)
 {
-  CommitHarness h;
+  return info.param == RamdbBackend::kRust ? "Rust" : "Cpp";
+}
+
+TEST_P(CommitSyncBoundaryTest, PausedSyncServesPublishedHeightAndLiveRows)
+{
+  CommitHarness h(GetParam());
   const ContractAddress addr = make_addr(1);
   const ContractAddress funded_in_b1 = make_addr(11);
   h.commit_genesis(addr, 1000);
@@ -334,10 +345,10 @@ TEST(CommitSyncBoundaryTest, PausedSyncServesPublishedHeightAndLiveRows)
 // - dbsched_commit_snapshot returns DbSchedResultError (never OK),
 // - in-process live state & tip were already advanced before sync() ran,
 // - after closing, restarting from disk recovers cleanly to height 0 (LSN 1).
-TEST(CommitSyncBoundaryTest, FailedSyncRejectsRpcAndRestartRecoversPriorHeight)
+TEST_P(CommitSyncBoundaryTest, FailedSyncRejectsRpcAndRestartRecoversPriorHeight)
 {
   const ContractAddress addr = make_addr(2);
-  CommitHarness h;
+  CommitHarness h(GetParam());
   h.commit_genesis(addr, 1000);
   const BlockID block1_id = h.prepare_block1(addr, 1500);
 
@@ -359,16 +370,17 @@ TEST(CommitSyncBoundaryTest, FailedSyncRejectsRpcAndRestartRecoversPriorHeight)
   // Close before inspecting on-disk recovery (no live double-open).
   h.close();
 
-  auto check_lsn = Database::check(h.dir_path.string(),
-                                   Database::estimate_heap_size(kTestRamBytes));
+  auto check_lsn = RAMDB::verify(h.dir_path.string(),
+                                 Database::estimate_heap_size(kTestRamBytes), GetParam());
   ASSERT_TRUE(check_lsn.has_value());
   EXPECT_EQ(*check_lsn, 1U);
 
   auto reopened =
-      Database::open_lsn(h.dir_path.string(), *check_lsn,
-                         Database::estimate_heap_size(kTestRamBytes), 0);
+      RAMDB::open_read_only_at_lsn(h.dir_path.string(), *check_lsn,
+                                   Database::estimate_heap_size(kTestRamBytes), 0,
+                                   kDiskLogFileThreshold, GetParam());
   ASSERT_TRUE(reopened.has_value());
-  HogDbDAO recovered(RAMDB(std::move(*reopened)));
+  HogDbDAO recovered(std::move(*reopened));
   auto rec_tip = recovered.read_dbtip();
   ASSERT_TRUE(rec_tip.has_value());
   EXPECT_EQ(rec_tip->value.proposal_header.block_height, 0);
@@ -382,7 +394,7 @@ TEST(CommitSyncBoundaryTest, FailedSyncRejectsRpcAndRestartRecoversPriorHeight)
 //   LSN 1 and the prior age row),
 // - live reads immediately observe the updated age row,
 // - committing block 1 persists the pending age write under LSN 2 (not LSN 3).
-TEST(CommitSyncBoundaryTest, UnsyncedAgeWritesVisibleImmediatelyWithoutCommit)
+TEST_P(CommitSyncBoundaryTest, UnsyncedAgeWritesVisibleImmediatelyWithoutCommit)
 {
   const ContractAddress addr = make_addr(3);
   NativeTokenAge updated{};
@@ -396,7 +408,7 @@ TEST(CommitSyncBoundaryTest, UnsyncedAgeWritesVisibleImmediatelyWithoutCommit)
 
   // Part 1: write age without commit -> visible live, absent after restart.
   {
-    CommitHarness h;
+    CommitHarness h(GetParam());
     h.commit_genesis(addr, 1000);
     EXPECT_EQ(h.sched->dbsched_write_native_token_ages(
                   NativeTokenAgeBatch{updated}),
@@ -411,16 +423,17 @@ TEST(CommitSyncBoundaryTest, UnsyncedAgeWritesVisibleImmediatelyWithoutCommit)
     h.close();
 
     auto check_lsn =
-        Database::check(h.dir_path.string(),
-                        Database::estimate_heap_size(kTestRamBytes));
+        RAMDB::verify(h.dir_path.string(),
+                      Database::estimate_heap_size(kTestRamBytes), GetParam());
     ASSERT_TRUE(check_lsn.has_value());
     EXPECT_EQ(*check_lsn, 1U);
 
     auto reopened =
-        Database::open_lsn(h.dir_path.string(), *check_lsn,
-                           Database::estimate_heap_size(kTestRamBytes), 0);
+        RAMDB::open_read_only_at_lsn(h.dir_path.string(), *check_lsn,
+                                     Database::estimate_heap_size(kTestRamBytes), 0,
+                                     kDiskLogFileThreshold, GetParam());
     ASSERT_TRUE(reopened.has_value());
-    HogDbDAO recovered(RAMDB(std::move(*reopened)));
+    HogDbDAO recovered(std::move(*reopened));
     auto rec_age = recovered.read_address_average_native_token_age(addr);
     ASSERT_TRUE(rec_age.has_value());
     EXPECT_EQ(rec_age->average_ages[kNativeTokenAgeGroupToSchedule], 0);
@@ -428,7 +441,7 @@ TEST(CommitSyncBoundaryTest, UnsyncedAgeWritesVisibleImmediatelyWithoutCommit)
 
   // Part 2: write age, then commit block 1 -> persists at LSN 2 (no extra LSN).
   {
-    CommitHarness h;
+    CommitHarness h(GetParam());
     h.commit_genesis(addr, 1000);
     EXPECT_EQ(h.sched->dbsched_write_native_token_ages(
                   NativeTokenAgeBatch{updated}),
@@ -441,20 +454,143 @@ TEST(CommitSyncBoundaryTest, UnsyncedAgeWritesVisibleImmediatelyWithoutCommit)
     h.close();
 
     auto check_lsn =
-        Database::check(h.dir_path.string(),
-                        Database::estimate_heap_size(kTestRamBytes));
+        RAMDB::verify(h.dir_path.string(),
+                      Database::estimate_heap_size(kTestRamBytes), GetParam());
     ASSERT_TRUE(check_lsn.has_value());
     EXPECT_EQ(*check_lsn, 2U);
 
     auto reopened =
-        Database::open_lsn(h.dir_path.string(), *check_lsn,
-                           Database::estimate_heap_size(kTestRamBytes), 0);
+        RAMDB::open_read_only_at_lsn(h.dir_path.string(), *check_lsn,
+                                     Database::estimate_heap_size(kTestRamBytes), 0,
+                                     kDiskLogFileThreshold, GetParam());
     ASSERT_TRUE(reopened.has_value());
-    HogDbDAO recovered(RAMDB(std::move(*reopened)));
+    HogDbDAO recovered(std::move(*reopened));
     auto rec_age = recovered.read_address_average_native_token_age(addr);
     ASSERT_TRUE(rec_age.has_value());
     EXPECT_EQ(*rec_age, updated);
   }
+}
+
+
+INSTANTIATE_TEST_SUITE_P(Backends, CommitSyncBoundaryTest,
+                         ::testing::Values(RamdbBackend::kCpp,
+                                           RamdbBackend::kRust),
+                         backend_param_name);
+
+// Verifies that on Engine B (Rust ramdb), a partial-batch failure inside
+// apply_partitions() permanently poisons the database so partial block writes
+// can never commit under a later LSN, and reopening recovers the prior height.
+TEST(CommitSyncBoundaryRustTest, MidApplyPartialBatchFailurePoisonsRustBackend)
+{
+  const ContractAddress addr = make_addr(4);
+  CommitHarness h(RamdbBackend::kRust);
+  h.commit_genesis(addr, 1000);
+
+  // Build one partition with a valid put followed by an oversized put (>64 KiB)
+  // so apply_partitions mutates state before failing with kTooBig.
+  std::vector<std::byte> good_item;
+  const std::string good_key = "<PARTIAL_TEST";
+  const std::string good_val = "leaked-in-mem";
+  good_item.reserve(good_key.size() + 1 + good_val.size());
+  for (char c : good_key)
+    good_item.push_back(static_cast<std::byte>(c));
+  good_item.push_back(static_cast<std::byte>(0));
+  for (char c : good_val)
+    good_item.push_back(static_cast<std::byte>(c));
+
+  std::vector<std::byte> huge_item;
+  const std::string huge_key = "<HUGE_TEST";
+  const size_t huge_val_len = 65536;
+  huge_item.reserve(huge_key.size() + 1 + huge_val_len);
+  for (char c : huge_key)
+    huge_item.push_back(static_cast<std::byte>(c));
+  huge_item.push_back(static_cast<std::byte>(0));
+  huge_item.resize(huge_key.size() + 1 + huge_val_len, std::byte{0x5A});
+
+  std::vector<std::vector<MaterializedChange>> vecs(1);
+  vecs[0].push_back(MaterializedChange{
+      .op = MaterializedChange::Op::kPut,
+      .type = 7,
+      .key_len = good_key.size(),
+      .item = good_item,
+  });
+  vecs[0].push_back(MaterializedChange{
+      .op = MaterializedChange::Op::kPut,
+      .type = 7,
+      .key_len = huge_key.size(),
+      .item = huge_item,
+  });
+
+  auto &ramdb = h.ctx->get_db().get_ramdb();
+  ASSERT_TRUE(ramdb.is_rust());
+  auto apply_res = ramdb.apply_partitions(vecs);
+  ASSERT_FALSE(apply_res.has_value());
+  EXPECT_EQ(apply_res.error().code(), HogDbCode::kTooBig);
+
+  // Database must now be poisoned: commit() cannot persist the partial batch.
+  auto commit_res = ramdb.commit();
+  ASSERT_FALSE(commit_res.has_value());
+  EXPECT_EQ(commit_res.error().code(), HogDbCode::kInternal);
+
+  h.close();
+
+  // Reopen recovers cleanly to genesis (LSN 1, height 0) without good_key.
+  auto check_lsn = RAMDB::verify(
+      h.dir_path.string(), Database::estimate_heap_size(kTestRamBytes),
+      RamdbBackend::kRust);
+  ASSERT_TRUE(check_lsn.has_value());
+  EXPECT_EQ(*check_lsn, 1U);
+
+  auto reopened = RAMDB::open_read_only_at_lsn(
+      h.dir_path.string(), *check_lsn,
+      Database::estimate_heap_size(kTestRamBytes), 0, kDiskLogFileThreshold,
+      RamdbBackend::kRust);
+  ASSERT_TRUE(reopened.has_value());
+  EXPECT_FALSE(
+      reopened->get(std::as_bytes(std::span(good_key))).has_value());
+  HogDbDAO recovered(std::move(*reopened));
+  auto rec_tip = recovered.read_dbtip();
+  ASSERT_TRUE(rec_tip.has_value());
+  EXPECT_EQ(rec_tip->value.proposal_header.block_height, 0);
+  auto rec_bal = recovered.read_address_balance(addr);
+  ASSERT_TRUE(rec_bal.has_value());
+  EXPECT_EQ(*rec_bal, int128_t{1000});
+}
+
+
+// Verifies that throwing a C++ exception inside get_each_parallel() on Engine B
+// never unwinds across extern C (panic = abort), drains WorkerPool::JobScope
+// cleanly, and rethrows the exception on both live reader and read-only paths.
+TEST(CommitSyncBoundaryRustTest, ScanCallbackExceptionPropagatesCleanlyAcrossFfi)
+{
+  const ContractAddress addr = make_addr(5);
+  CommitHarness h(RamdbBackend::kRust);
+  h.commit_genesis(addr, 1000);
+
+  struct ScanSentinelError : std::runtime_error {
+    ScanSentinelError() : std::runtime_error("scan sentinel") {}
+  };
+
+  // Live LatestReader parallel scan path.
+  EXPECT_THROW(
+      h.ctx->get_db().get_ramdb().get_each_parallel(
+          [](std::span<const std::byte>, uint8_t, std::span<const std::byte>) {
+            throw ScanSentinelError();
+          }),
+      ScanSentinelError);
+
+  // ReadOnlyDatabase path after close.
+  h.close();
+  auto ro = RAMDB::open_read_only_at_lsn(
+      h.dir_path.string(), 1, Database::estimate_heap_size(kTestRamBytes), 0,
+      kDiskLogFileThreshold, RamdbBackend::kRust);
+  ASSERT_TRUE(ro.has_value());
+  EXPECT_THROW(
+      ro->get_each_parallel(
+          [](std::span<const std::byte>, uint8_t, std::span<const std::byte>) {
+            throw ScanSentinelError();
+          }),
+      ScanSentinelError);
 }
 
 } // namespace

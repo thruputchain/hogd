@@ -168,10 +168,10 @@ test_dao()
     dir.emplace(std::move(*dir_status));
 
     constexpr size_t kHeapSize = 10_MiB;
-    auto db = Database::open(dir->get_path(),
+    auto db = RAMDB::open(dir->get_path(),
                              Database::estimate_heap_size(kHeapSize), 0);
     CHECK(static_cast<bool>(db));
-    dao.emplace(RAMDB(std::move(*db)));
+    dao.emplace(std::move(*db));
   }
   return &*dao;
 }
@@ -1538,9 +1538,9 @@ TEST(ItemLockTest, FailedRCQExclusiveUpgradeIsFailureAtomic)
   auto dir = std::move(*dir_status);
 
   auto db_status =
-      Database::open(dir.get_path(), Database::estimate_heap_size(10_MiB), 0);
+      RAMDB::open(dir.get_path(), Database::estimate_heap_size(10_MiB), 0);
   ASSERT_TRUE(db_status.has_value());
-  HogDbDAO dao(RAMDB(std::move(*db_status)));
+  HogDbDAO dao(std::move(*db_status));
 
   auto key = make_item_key(make_address(42), 3152);
   QueueEntry consumed_entry{0x11};

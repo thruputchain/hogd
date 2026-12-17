@@ -698,10 +698,10 @@ TEST(ReplayCacheLockHeightCap, RejectsNewHeightWhenMetadataAlreadyAtCap)
   ASSERT_TRUE(static_cast<bool>(dir));
 
   constexpr size_t kHeapSize = 10_MiB;
-  auto db = Database::open(dir->get_path(),
+  auto db = RAMDB::open(dir->get_path(),
                            Database::estimate_heap_size(kHeapSize), 0);
   ASSERT_TRUE(db);
-  HogDbDAO dao(RAMDB(std::move(*db)));
+  HogDbDAO dao(std::move(*db));
 
   // Seed kReplayCacheHeightsMaxLen active heights (each with one nonce) for a
   // test address: both the metadata record AND the per-height data records
@@ -756,10 +756,10 @@ TEST(ReplayCacheLockHeightCap, AdmitsNewHeightWhenMetadataIsAllExpiredAtCap)
   ASSERT_TRUE(static_cast<bool>(dir));
 
   constexpr size_t kHeapSize = 10_MiB;
-  auto db = Database::open(dir->get_path(),
+  auto db = RAMDB::open(dir->get_path(),
                            Database::estimate_heap_size(kHeapSize), 0);
   ASSERT_TRUE(db);
-  HogDbDAO dao(RAMDB(std::move(*db)));
+  HogDbDAO dao(std::move(*db));
 
   // Seed exactly kReplayCacheHeightsMaxLen heights, all strictly below the
   // current block height, so every one of them is expired.

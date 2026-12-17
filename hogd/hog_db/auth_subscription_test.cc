@@ -85,11 +85,10 @@ protected:
     ASSERT_TRUE(static_cast<bool>(dir));
 
     constexpr size_t kHeapSize = 10_MiB;
-    DBStatus<std::unique_ptr<Database>> db =
-        Database::open(dir->get_path(), Database::estimate_heap_size(kHeapSize),
+    HogDbStatus<RAMDB> db = RAMDB::open(dir->get_path(), Database::estimate_heap_size(kHeapSize),
                        0);
     ASSERT_TRUE(db);
-    db_ = HogDbDAO(RAMDB(std::move(*db)));
+    db_ = HogDbDAO(std::move(*db));
 
     // Start mock auth server
     mock_auth_server_.emplace();
