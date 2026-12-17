@@ -452,7 +452,7 @@ InvocationFrameStack::finish_frame(InvokeStatus<void> result,
     // popping the child so the stack stays coherent (#3378).
     try {
       if (frame_stack_.back().should_revert()) {
-        drop_active_frame_events();
+        drop_active_frame_emissions();
         frame_stack_[stack_size - 2].commit_manually_reverted_frame(
             std::move(frame_stack_.back()));
       }

@@ -580,9 +580,8 @@ public:
   size_t size() const { return frame_stack_.size(); }
 
 private:
-  // Drops the events and outbound messages the active frame logged, with those
-  // of the children that committed into it.
-  void drop_active_frame_events()
+  // Drops what the active frame and its committed children emitted.
+  void drop_active_frame_emissions()
   {
     events_.erase(events_.begin() + frame_stack_.back().events_start(),
                   events_.end());
@@ -594,7 +593,7 @@ private:
   // Pops the active frame without committing it.
   void pop_failed_frame()
   {
-    drop_active_frame_events();
+    drop_active_frame_emissions();
     frame_stack_.pop_back();
   }
 

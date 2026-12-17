@@ -175,8 +175,9 @@ class OutboundQueueInsertTest : public ::testing::Test,
 protected:
   OutboundQueueInsertTest()
     : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal, true,
-          std::nullopt, config_with_limit(kBlockLimit))
+          /*log=*/false, BlockExecutionMode::kBlockExecutionModeProposal,
+          /*empty_genesis=*/true, /*genesis_cost_model=*/std::nullopt,
+          config_with_limit(kBlockLimit))
   {
     std::unordered_map<Runtime::MethodID, NativeContract::function_t> sender;
     sender.emplace(kInsertOnce, inserts_then_returns(1));
@@ -216,13 +217,14 @@ protected:
   }
 
   // Runs one transaction that enters [address] at [entrypoint] and returns
-  // its result.
-  ExecResult run(ContractAddress const &address, uint32_t entrypoint)
+  // its result, or nullopt if the root invoke failed.
+  std::optional<ExecResult> run(ContractAddress const &address,
+                                uint32_t entrypoint)
   {
     auto handler =
         make_new_system_call_handler(make_tx(address, entrypoint), *context_);
     if (!handler.root_invoke()().is_root_success()) {
-      return ExecResult::ExecResultTxRootFrameReverted;
+      return std::nullopt;
     }
     return handler.try_commit_transaction()();
   }

@@ -652,8 +652,9 @@ SystemCallHandler::try_commit_transaction()
   // transaction as a no-op: body effects are discarded, but RCQ observations
   // and the replay nonce are still committed (see commit_body_discarded).
   if (last_frame.should_revert()) {
-    // Extract the events and outbound messages so that the reverted
-    // transaction's cannot be sent later to the event server.
+    // Extract the events and outbound messages so that a reverted
+    // transaction's events and outbound messages cannot be sent to the event
+    // server.
     last_frame.extract_events();
     last_frame.extract_outbound_messages();
     co_return co_await commit_body_discarded(
