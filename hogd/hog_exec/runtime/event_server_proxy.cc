@@ -17,7 +17,6 @@
 #include "x23/async.h"
 #include "x23/cpumap.h"
 #include "x23/sockio.h"
-#include "x23/vec.h"
 
 namespace hogd {
 
@@ -78,10 +77,10 @@ EventServerProxy::close_block(BlockID block_id)
 }
 
 x23::Async<SystemStatus<void>>
-EventServerProxy::emit_event(
-    BlockID block_id, TransactionID tx_id, TxEventLog const &tx_event_log,
-    ProposedTransaction const &proposed_tx,
-    x23::Vec<OutboundMessage> const & /*outbound_messages*/)
+EventServerProxy::emit_event(BlockID block_id, TransactionID tx_id,
+                             TxEventLog const &tx_event_log,
+                             ProposedTransaction const &proposed_tx,
+                             OutboundMessageBatch const & /*outbound_messages*/)
 {
   // TODO(geoff): send outbound_messages (thruput-protocol#309).
   RPCError r = RPCError::kRPCNone;
@@ -107,7 +106,7 @@ EventServerProxy::emit_event(
 x23::Async<SystemStatus<void>>
 PerTransactionEventServerProxy::emit_events(
     TxEventLog const &tx_event_log, ProposedTransaction const &proposed_tx,
-    x23::Vec<OutboundMessage> const &outbound_messages)
+    OutboundMessageBatch const &outbound_messages)
 {
   if (emitted_event_) {
     co_return SystemStatus<void>{SystemError{SystemErrorCode::Unrecoverable}};
