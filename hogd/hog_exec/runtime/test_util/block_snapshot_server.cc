@@ -29,8 +29,7 @@ BlockSnapshotRpc::get_snapshot_item(BlockID block, AddressAndKey addrkey)
     co_return ExpectedStorageItem(RPCError::kRPCBadBlockID);
   }
 
-  // Scope the lock rather than unlock it early: it must not be alive at the
-  // co_await below (misc-coroutine-hostile-raii).
+  // The guard must not be held across the co_await below.
   std::optional<uint64_t> stall_gen;
   {
     std::scoped_lock lock(stalled_items_mutex_);
@@ -95,7 +94,6 @@ BlockSnapshotRpc::get_deployment(BlockID block,
     co_return ExpectedDeployment(RPCError::kRPCBadBlockID);
   }
 
-  // Scoped for the same reason as in get_snapshot_item().
   std::optional<uint64_t> stall_gen;
   {
     std::scoped_lock lock(stalled_items_mutex_);

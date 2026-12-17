@@ -65,17 +65,9 @@ CheckOptions:
   # Silence false positives on x23assert macro
   - { key: readability-simplify-boolean-expr.IgnoreMacros,       value: true }
   - { key: performance-unnecessary-value-param.AllowedTypes,     value: "std::exception_ptr" }
-  # Braces may be omitted only when the controlled statement is one line.
-  # The count runs from the condition's closing paren (or else/do) to the end
-  # of the body, and the check fires at >= 2. clang-format always moves an
-  # unbraced body to its own line (AllowShortIfStatementsOnASingleLine: Never),
-  # so this allows
-  #     if (cond)
-  #       return;
-  # and requires braces once the body wraps. Applies to if/else/for/while/do.
-  # In an if/else the then-branch is measured up to the `else`, so an unbraced
-  # if/else with each body on its own line also needs braces, and once any
-  # branch is braced every branch of the chain must be.
+  # Braces may be omitted only when the body is a single line (if/else, for,
+  # while, do). An unbraced if/else counts as multi-line, since the
+  # then-branch is measured up to the `else`.
   - { key: readability-braces-around-statements.ShortStatementLines, value: 2 }
 
 WarningsAsErrors: '*'
