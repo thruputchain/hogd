@@ -7,6 +7,8 @@ module Node
   , startNode
   , stopNode
   , connectExec
+  , connectPort
+  , timed
   , withTempDir
   , FakePeers (..)
   , withFakePeers
@@ -15,12 +17,16 @@ module Node
 import Control.Concurrent
 import Control.Exception
 import Control.Monad
+import Data.ByteString.Char8 qualified as BC
 import Data.IORef
+import Data.Map.Strict qualified as M
+import GHC.Clock (getMonotonicTime)
+import System.IO.Unsafe (unsafePerformIO)
 import Data.List (isInfixOf, isPrefixOf)
 import Data.Word (Word16)
 import Hogd.Protocol
 import System.Directory
-import System.Environment (lookupEnv)
+import System.Environment (getEnvironment, lookupEnv)
 import System.FilePath ((</>))
 import System.IO
 import System.Process
@@ -28,6 +34,50 @@ import X23.Rpc
 
 data Impl = Cxx | Haskell
   deriving (Eq, Show)
+
+-- | Run a step; with @HOGDB_DIFF_SLOW=seconds@ set, report on standard error
+-- when it took longer than that, and every few seconds while it is still
+-- running past that.  For finding what a slow or stuck run waits on.
+timed :: String -> IO a -> IO a
+timed label act = case slowThreshold of
+  Nothing -> act
+  Just limit -> do
+    t0 <- getMonotonicTime
+    key <- atomicModifyIORef' stepCounter (\n -> (n + 1, n))
+    atomicModifyIORef' stepsRunning (\m -> (M.insert key (label, t0) m, ()))
+    let done suffix = do
+          atomicModifyIORef' stepsRunning (\m -> (M.delete key m, ()))
+          t1 <- getMonotonicTime
+          when (t1 - t0 > limit) (say ("SLOW " ++ seconds (t1 - t0) ++ " " ++ label ++ suffix))
+    r <- act `onException` done " (failed)"
+    r <$ done ""
+
+say :: String -> IO ()
+say = BC.hPutStrLn stderr . BC.pack
+
+seconds :: Double -> String
+seconds t = show (fromIntegral (round (t * 10) :: Int) / 10 :: Double) ++ "s"
+
+stepCounter :: IORef Int
+stepCounter = unsafePerformIO (newIORef 0)
+{-# NOINLINE stepCounter #-}
+
+-- The steps in progress; a watchdog thread reports the old ones.
+stepsRunning :: IORef (M.Map Int (String, Double))
+stepsRunning = unsafePerformIO $ do
+  ref <- newIORef M.empty
+  forM_ slowThreshold $ \limit -> forkIO . forever $ do
+    threadDelay 5000000
+    now <- getMonotonicTime
+    running <- readIORef ref
+    forM_ (M.elems running) $ \(label, t0) ->
+      when (now - t0 > limit * 3) (say ("STUCK " ++ seconds (now - t0) ++ " " ++ label))
+  pure ref
+{-# NOINLINE stepsRunning #-}
+
+slowThreshold :: Maybe Double
+slowThreshold = unsafePerformIO (fmap read <$> lookupEnv "HOGDB_DIFF_SLOW")
+{-# NOINLINE slowThreshold #-}
 
 data Node = Node
   { nodeImpl :: Impl
@@ -39,6 +89,10 @@ data Node = Node
   , nodeAuthPort :: Word16
   , nodeMetricsPort :: Word16
   , nodeExecPort :: Word16
+  , nodePorts :: [(String, Word16)]
+    -- ^ Every port the node announced, by name (exec, mempool, auth, ...).
+  , nodeName :: String
+    -- ^ The implementation and process id, for reports.
   }
 
 -- | The binary of an implementation: @$HOGD_CXX_HOG_DB@ or the default CMake
@@ -73,16 +127,39 @@ parsePort line = case [drop (length marker) t | t <- tails' line, marker `isPref
 -- | Start a node on a data directory, optionally pointing it at a
 -- coordinator, and connect to its four programs.
 startNode :: Impl -> FilePath -> FilePath -> Maybe String -> [String] -> IO Node
-startNode impl bin dir coordinator extraArgs = do
+startNode impl bin dir coordinator extraArgs = timed ("start " ++ show impl) $ do
   let args =
         ["--db-path", dir, "--ram-bytes", "536870912", "--bind-ip", "127.0.0.1"]
           ++ maybe [] (\c -> ["--coordinator-addr", c]) coordinator
           ++ extraArgs
-  (_, _, Just err, ph) <- createProcess (proc bin args) {std_err = CreatePipe, std_out = NoStream}
+  -- HOGDB_DIFF_NODE_ENV="NAME=value ..." adds to the nodes' environment
+  -- (X23TRACE=2, say) without changing this process's.
+  extraEnv <- maybe [] (map (fmap (drop 1) . break (== '=')) . words) <$> lookupEnv "HOGDB_DIFF_NODE_ENV"
+  inherited <- getEnvironment
+  let environment = if null extraEnv then Nothing else Just (extraEnv ++ [e | e <- inherited, fst e `notElem` map fst extraEnv])
+  -- HOGDB_DIFF_TRACE_DIR=dir has each node write its RPC trace (X23TRACE)
+  -- straight to a file there, on a descriptor of its own.
+  traceDir <- lookupEnv "HOGDB_DIFF_TRACE_DIR"
+  serial <- atomicModifyIORef' stepCounter (\n -> (n + 1, n))
+  let traceFile d = d </> ("starting-" ++ show serial ++ ".trace")
+      command = case traceDir of
+        Nothing -> proc bin args
+        Just d -> proc "/bin/sh" (["-c", "exec \"$0\" \"$@\" 3>>'" ++ traceFile d ++ "'", bin] ++ args)
+      traced = case traceDir of
+        Nothing -> environment
+        Just _ -> Just (("X23TRACE", "3") : [e | e <- maybe inherited Prelude.id environment, fst e /= "X23TRACE"])
+  (_, _, Just err, ph) <- createProcess command {std_err = CreatePipe, std_out = NoStream, env = traced}
+  pid <- maybe "?" show <$> getPid ph
+  let name = show impl ++ "#" ++ pid
+  forM_ traceDir $ \d -> void (try (renameFile (traceFile d) (d </> (name ++ ".trace"))) :: IO (Either IOException ()))
+  -- HOGDB_DIFF_LOGDIR=dir keeps each node's log in a file of its own there.
+  logDir <- lookupEnv "HOGDB_DIFF_LOGDIR"
+  let keep line = forM_ logDir (\d -> appendFile (d </> (name ++ ".log")) (line ++ "\n"))
   ports <- newIORef []
   logLines <- newIORef []
   let loop = do
         line <- hGetLine err
+        keep line
         modifyIORef' logLines (line :)
         forM_ (parsePort line) (\p -> modifyIORef' ports (p :))
         unless ("hog_db initialization complete" `isInfixOf` line) loop
@@ -93,19 +170,26 @@ startNode impl bin dir coordinator extraArgs = do
   quiet <- lookupEnv "HOGDB_DIFF_VERBOSE"
   _ <- forkIO . void . (try :: IO () -> IO (Either IOException ())) . forever $ do
     line <- hGetLine err
-    when (quiet /= Nothing) (hPutStrLn stderr ("[" ++ show impl ++ "] " ++ line))
+    keep line
+    when (quiet /= Nothing) (say ("[" ++ name ++ "] " ++ line))
   found <- readIORef ports
-  let port name = maybe (throwIO (userError ("no port " ++ name))) pure (lookup name found)
-      open name = port name >>= \p -> connect "127.0.0.1" p maxRecordPayloadSize []
-  Node impl ph <$> open "exec" <*> open "mempool" <*> open "auth" <*> open "gateway" <*> port "auth" <*> port "metrics" <*> port "exec"
+  let port which = maybe (throwIO (userError ("no port " ++ which))) pure (lookup which found)
+      open which = port which >>= \p -> connect "127.0.0.1" p maxRecordPayloadSize []
+  Node impl ph <$> open "exec" <*> open "mempool" <*> open "auth" <*> open "gateway" <*> port "auth" <*> port "metrics" <*> port "exec" <*> pure found <*> pure name
 
 -- | One more connection to the executor program, as another executor worker
 -- would hold.
 connectExec :: Node -> IO Stream
 connectExec n = connect "127.0.0.1" (nodeExecPort n) maxRecordPayloadSize []
 
+-- | A new connection to one of the node's programs, by the name of its port.
+connectPort :: Node -> String -> IO Stream
+connectPort n name = case lookup name (nodePorts n) of
+  Just p -> connect "127.0.0.1" p maxRecordPayloadSize []
+  Nothing -> throwIO (userError ("no port " ++ name))
+
 stopNode :: Node -> IO ()
-stopNode n = do
+stopNode n = timed ("stop " ++ show (nodeImpl n)) $ do
   mapM_ closeStream [nodeExec n, nodeSched n, nodeAuth n, nodeGateway n]
   terminateProcess (nodeProcess n)
   void (waitForProcess (nodeProcess n))

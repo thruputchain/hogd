@@ -13,6 +13,8 @@ import Control.Monad
 import Data.Bits
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
+import Data.ByteString.Builder qualified as B
+import Data.ByteString.Lazy qualified as BL
 import Data.ByteString.Char8 qualified as BC
 import Data.IORef
 import Data.List (sortOn)
@@ -21,6 +23,7 @@ import Data.Map.Strict qualified as M
 import Data.Vector qualified as V
 import Data.Word
 import GHC.Clock (getMonotonicTime)
+import Hogd.Base.Bytes (encodeHex)
 import Hogd.Protocol
 import Hogd.Protocol.Version (kHogdProtocol)
 import Hogdb.Genesis
@@ -29,10 +32,12 @@ import Hogdb.XdrUtil
 import Node
 import System.Environment (lookupEnv)
 import System.IO (hPutStrLn, stderr)
+import System.IO.Unsafe (unsafePerformIO)
 import System.Timeout (timeout)
 import Test.Tasty
 import Test.Tasty.HUnit
 import X23.Rpc
+import X23.Rpc.Msg (showStat)
 
 main :: IO ()
 main = do
@@ -57,7 +62,17 @@ main = do
       (_, Nothing) -> missing "Haskell"
 
 tests :: FilePath -> FilePath -> [Word64] -> TestTree
-tests cxx hs seeds =
+tests cxx hs seeds
+  -- HOGDB_DIFF_ONLY=concurrent runs that scenario once per seed and nothing
+  -- else, to chase something rare in it.
+  | only == Just "concurrent" =
+      testGroup "repeated" [testCase ("concurrent executors, run " ++ show n) (differential cxx hs concurrentExecutors) | n <- seeds]
+  | otherwise = allTests cxx hs seeds
+  where
+    only = unsafePerformIO (lookupEnv "HOGDB_DIFF_ONLY")
+
+allTests :: FilePath -> FilePath -> [Word64] -> TestTree
+allTests cxx hs seeds =
   testGroup
     "C++ and Haskell hog-db agree"
     ( testCase "scripted block lifecycle" (differential cxx hs scripted)
@@ -65,6 +80,9 @@ tests cxx hs seeds =
         ++ [ testCase "each opens the other's database" (crossOpen cxx hs)
            , testCase "recovering to an earlier height" (recoverToEarlierHeight cxx hs)
            , testCase "concurrent executors" (differential cxx hs concurrentExecutors)
+           ]
+        ++ [ testCase ("calls with arbitrary argument bytes, seed " ++ show seed) (differential cxx hs (arbitraryCalls seed))
+           | seed <- take (max 2 (length seeds `div` 4)) seeds
            ]
     )
 
@@ -85,7 +103,7 @@ runScenario impl bin scenario =
   withTempDir "hogdb-diff" $ \dir -> withFakePeers $ \peers ->
     withNode impl bin dir (Just (coordinatorAddress peers)) [] $ \node -> do
       logRef <- newIORef []
-      scenario logRef peers node
+      timed ("scenario on " ++ show impl) (scenario logRef peers node)
       reverse <$> readIORef logRef
 
 assertSameLog :: [(String, String)] -> [(String, String)] -> Assertion
@@ -215,13 +233,13 @@ consensusValue height storageHash =
 
 exec :: Show r => Log -> Node -> String -> Procedure a r -> a -> IO r
 exec logRef node label p args = do
-  r <- call (nodeExec node) p args
+  r <- timed (nodeName node ++ " " ++ label) (call (nodeExec node) p args)
   observe logRef label r
   pure r
 
 sched :: Show r => Log -> Node -> String -> Procedure a r -> a -> IO r
 sched logRef node label p args = do
-  r <- call (nodeSched node) p args
+  r <- timed (nodeName node ++ " " ++ label) (call (nodeSched node) p args)
   observe logRef label r
   pure r
 
@@ -274,7 +292,7 @@ awaitPublished logRef peers height = do
     fmap (sortOn (\k -> k.address) . concatMap (\c -> V.toList c.changes)) changes
   where
     awaitRun :: IORef [c] -> (c -> Bool) -> (c -> Word32) -> IO (Maybe [c])
-    awaitRun ref mine count = timeout 10000000 loop
+    awaitRun ref mine count = timed ("publication at " ++ show height) (timeout 10000000 loop)
       where
         loop = do
           got <- filter mine <$> readIORef ref
@@ -300,7 +318,7 @@ loadGenesis logRef node = do
 subscribeAuth :: Log -> FakePeers -> Node -> IO ()
 subscribeAuth logRef peers node = do
   r <-
-    call (nodeAuth node) dBAuth1'dbauth_intro $
+    timed (nodeName node ++ " auth intro") . call (nodeAuth node) dBAuth1'dbauth_intro $
       AuthCard
         { protocol = kHogdProtocol
         , upid = BS.replicate 8 1
@@ -327,7 +345,7 @@ scripted logRef peers node = do
       sc :: Show r => String -> Procedure a r -> a -> IO r
       sc = sched logRef node
       proposal = BlockExecutionMode'kBlockExecutionModeProposal
-  cards <- timeout 10000000 (let loop = readIORef (shardCards peers) >>= \cs -> if null cs then threadDelay 2000 >> loop else pure cs in loop)
+  cards <- timed "shard card" $ timeout 10000000 (let loop = readIORef (shardCards peers) >>= \cs -> if null cs then threadDelay 2000 >> loop else pure cs in loop)
   observe logRef "shard card" (fmap (map (\c -> (c.protocol, c.block_height, c.identity))) cards)
 
   -- An empty database.
@@ -520,15 +538,21 @@ scripted logRef peers node = do
 -- | SplitMix64: a small generator with a seed, so a failure reproduces.
 newtype Gen = Gen (IORef Word64)
 
+-- The state advances by a fixed step, so the starting state is the seed
+-- scrambled: otherwise the stream of seed n+1 is that of seed n, one step on.
 newGen :: Word64 -> IO Gen
-newGen seed = Gen <$> newIORef (seed * 0x9e3779b97f4a7c15 + 1)
+newGen seed = Gen <$> newIORef (scramble (scramble (seed + 0x9e3779b97f4a7c15)))
+
+scramble :: Word64 -> Word64
+scramble s =
+  let z1 = (s `xor` (s `shiftR` 30)) * 0xbf58476d1ce4e5b9
+      z2 = (z1 `xor` (z1 `shiftR` 27)) * 0x94d049bb133111eb
+   in z2 `xor` (z2 `shiftR` 31)
 
 next :: Gen -> IO Word64
 next (Gen ref) = atomicModifyIORef' ref $ \s ->
   let s' = s + 0x9e3779b97f4a7c15
-      z1 = (s' `xor` (s' `shiftR` 30)) * 0xbf58476d1ce4e5b9
-      z2 = (z1 `xor` (z1 `shiftR` 27)) * 0x94d049bb133111eb
-   in (s', z2 `xor` (z2 `shiftR` 31))
+   in (s', scramble s')
 
 below :: Gen -> Int -> IO Int
 below g n = (\w -> fromIntegral (w `rem` fromIntegral n)) <$> next g
@@ -857,15 +881,16 @@ commutingWorker node block w count =
             [ delta (dataKey ((w + i) `mod` 4) 3) (queueInsert [BC.pack (show (block, w, i))])
             , delta own (setBytes (BC.pack (show tx)))
             ]
-      r1 <- call stream databaseToExecutorInterfaceV1'try_push_new_subtransaction (block, tx, V.fromList first, False)
-      r2 <- call stream databaseToExecutorInterfaceV1'try_push_new_subtransaction (block, tx, V.fromList second, False)
+      let step what = timed (nodeName node ++ " worker " ++ show w ++ " tx " ++ show tx ++ " " ++ what)
+      r1 <- step "push 1" $ call stream databaseToExecutorInterfaceV1'try_push_new_subtransaction (block, tx, V.fromList first, False)
+      r2 <- step "push 2" $ call stream databaseToExecutorInterfaceV1'try_push_new_subtransaction (block, tx, V.fromList second, False)
       -- A third of the transactions drop their second savepoint again.
       r3 <-
         if i `mod` 3 == 0
-          then call stream databaseToExecutorInterfaceV1'pop_subtransactions (block, tx, 1)
+          then step "pop" $ call stream databaseToExecutorInterfaceV1'pop_subtransactions (block, tx, 1)
           else pure RPCError'kRPCNone
-      r4 <- call stream databaseToExecutorInterfaceV1'try_push_new_subtransaction (block, tx, V.empty, True)
-      r5 <- call stream databaseToExecutorInterfaceV1'commit_transaction (block, tx, V.empty)
+      r4 <- step "root push" $ call stream databaseToExecutorInterfaceV1'try_push_new_subtransaction (block, tx, V.empty, True)
+      r5 <- step "commit" $ call stream databaseToExecutorInterfaceV1'commit_transaction (block, tx, V.empty)
       let pushed r = r == TryPushSubtransactionResult'default RPCError'kRPCNone
       pure (pushed r1 && pushed r2 && r3 == RPCError'kRPCNone && pushed r4 && r5 == RPCError'kRPCNone)
 
@@ -904,3 +929,69 @@ benchmark cxx hs workers count =
             ++ showSeconds (t2 - t1)
   where
     showSeconds t = show (fromIntegral (round (t * 1000) :: Int) / 1000 :: Double) ++ " s"
+
+-- Calls whose arguments are arbitrary bytes, to every procedure number of the
+-- executor, scheduler and gateway programs.  The two servers must judge each
+-- the same way: refuse the same ones as garbage or unknown, and give the same
+-- answer to those that happen to decode, whatever they then do to the
+-- database.
+arbitraryCalls :: Word64 -> Scenario
+arbitraryCalls seed logRef peers node = do
+  g <- newGen seed
+  loadGenesis logRef node
+  subscribeAuth logRef peers node
+  fundingBlock logRef peers node
+  openBlock logRef node 100 200 BlockExecutionMode'kBlockExecutionModeProposal
+  transact logRef node 200 1 [delta (dataKey 0 0) (setBytes "kept"), delta (dataKey 1 3) (queueInsert ["a", "b"])]
+  streams <- newIORef (M.empty :: Map String Stream)
+  alive <- newIORef True
+  let programs =
+        [ ("exec", databaseToExecutorInterfaceV1'get_contract.procProgram, databaseToExecutorInterfaceV1'get_contract.procVersion)
+        , ("mempool", dbSched1'dbsched_null.procProgram, dbSched1'dbsched_null.procVersion)
+        , ("gateway", dbGateway1'dbgateway_get_items.procProgram, dbGateway1'dbgateway_get_items.procVersion)
+        ]
+      word = do
+        kind <- below g 100
+        if
+          | kind < 55 -> fromIntegral <$> below g 4
+          | kind < 70 -> pick g [100, 200, 300]
+          | kind < 80 -> pure 0xffffffff
+          | kind < 90 -> pick g [0xa0a0a0a0, 0x0b0b0b0b, 32, 31]
+          | otherwise -> (fromIntegral :: Word64 -> Word32) <$> next g
+  replicateM_ 500 $ do
+    running <- readIORef alive
+    when running $ do
+      (name, prog, vers) <- pick g programs
+      number <- fromIntegral <$> below g 26
+      count <- below g 14
+      args <- BL.toStrict . B.toLazyByteString . mconcat . map B.word32BE <$> replicateM count word
+      let label = "raw " ++ name ++ " #" ++ show number ++ " " ++ encodeHex args
+          raw = Procedure prog vers number "raw" "raw" B.byteString (failGet "raw") B.byteString getRemaining
+      open <- M.lookup name <$> readIORef streams
+      connection <- case open of
+        Just stream -> pure (Just stream)
+        Nothing ->
+          try (connectPort node name) >>= \case
+            Right stream -> Just stream <$ modifyIORef' streams (M.insert name stream)
+            Left (_ :: SomeException) -> pure Nothing
+      case connection of
+        -- The server is gone (a refused invariant ends the process).
+        Nothing -> observe logRef label ("unreachable" :: String) >> writeIORef alive False
+        Just stream -> do
+          answer <- timed (nodeName node ++ " " ++ label) (try (timeout 5000000 (call stream raw args)))
+          let dropStream = modifyIORef' streams (M.delete name) >> closeStream stream
+          described <- case answer of
+            Right (Just bytes) -> pure ("ok " ++ encodeHex bytes)
+            Right Nothing -> "no answer" <$ dropStream
+            Left (RpcCallFailed _ msg) -> pure (showStat msg)
+            Left (RpcConnectionClosed _) -> "closed" <$ dropStream
+            Left (RpcBadReply _ _) -> pure "bad reply"
+            Left (RpcMessageTooLarge {}) -> pure "too large"
+          observe logRef label described
+  -- What is left of the database afterwards.
+  running <- readIORef alive
+  when running $ do
+    _ <- sched logRef node "tip" dbSched1'dbsched_get_tip ()
+    closed <- sched logRef node "close" dbSched1'dbsched_close_snapshot 200
+    observe logRef "closed" closed
+    call (nodeGateway node) dbGateway1'dbgateway_get_items (V.fromList allKeys) >>= observe logRef "gateway items"

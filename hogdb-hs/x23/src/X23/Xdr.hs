@@ -37,6 +37,7 @@ module X23.Xdr
   , runGet
   , defaultRecursionLimit
   , failGet
+  , getRemaining
   , recursive
     -- * Primitive codecs
   , putInt32, getInt32
@@ -171,6 +172,11 @@ runGet (Get g) bs = case g bs defaultRecursionLimit 0 of
 
 failGet :: String -> Get a
 failGet msg = Get $ \_ _ _ -> Fail (XdrError msg)
+
+-- | Everything not yet read, undecoded.  For tools that look at raw bytes;
+-- no XDR type decodes this way.
+getRemaining :: Get ByteString
+getRemaining = Get $ \b _ o -> Ok (BU.unsafeDrop o b) (BS.length b)
 
 -- | Wrap the decoder of a struct or union that can contain itself.
 recursive :: Get a -> Get a

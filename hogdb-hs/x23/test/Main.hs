@@ -22,6 +22,7 @@ import Data.Vector qualified as V
 import Data.Word (Word8)
 import Network.Socket qualified as N
 import Network.Socket.ByteString qualified as NB
+import System.Timeout (timeout)
 import Test.Tasty
 import Test.Tasty.HUnit
 import Test.Tasty.QuickCheck
@@ -440,6 +441,22 @@ rpcTests =
           sendRecord s (callHeader 1 2 0x20000099 9 0)
           (msg, _) <- recvReply s
           showStat msg @?= "PROG_MISMATCH[low=1,high=1]"
+    , testCase "a stream closed from another thread takes no other connection's reply" $
+        -- Each worker closes its stream itself, while the stream's reader is
+        -- on its way back to waiting for input.  Were the descriptor released
+        -- there and then, its number could go to a connection another worker
+        -- is opening, and the old reader would read that connection's reply.
+        withCalc defaultMaxMessageSize $ \l _ -> do
+          let worker n = replicateM_ 2500 $ do
+                c <- connect "127.0.0.1" (listenerPort l) defaultMaxMessageSize []
+                r <- timeout 10000000 (call c calc1'calc_add (n, 1))
+                closeStream c
+                r @?= Just (n + 1)
+          dones <- forM [1 .. 8] $ \n -> do
+            done <- newEmptyMVar
+            _ <- forkIO (try (worker n) >>= putMVar done)
+            pure done
+          forM_ dones $ \d -> takeMVar d >>= either (\(e :: SomeException) -> throwIO e) pure
     , testCase "RPC version other than 2 is denied" $
         withCalc defaultMaxMessageSize $ \l _ -> withRaw l $ \s -> do
           sendRecord s (callHeader 1 3 0x20000099 1 0)

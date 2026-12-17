@@ -65,7 +65,11 @@ import Data.Word (Word16)
 import Network.Socket qualified as N
 import Network.Socket.ByteString qualified as NB
 import Network.Socket.ByteString.Lazy qualified as NBL
-import System.IO (hPutStrLn, stderr)
+import GHC.IO.Handle.FD (fdToHandle)
+import System.Environment (lookupEnv)
+import System.IO (BufferMode (..), Handle, hPutStrLn, hSetBuffering, stderr, stdout)
+import System.IO.Unsafe (unsafePerformIO)
+import Text.Read (readMaybe)
 import X23.Rpc.Msg
 import X23.Rpc.Types
 import X23.Xdr
@@ -111,6 +115,8 @@ data Stream = Stream
   , sNextXid :: IORef Word32
   , sOutbox :: TQueue BL.ByteString
   , sClosed :: TVar Bool
+  , sName :: String
+    -- ^ The peer as trace lines name it.
   }
 
 -- | Two handles are equal when they are the same connection.
@@ -127,6 +133,11 @@ newStream sock maxMessage services = do
     throwIO $
       RpcMessageTooLarge "max_message_size" maxMessage maxRecordPayloadSize
   peer <- N.getPeerName sock `catch` \(_ :: IOException) -> pure (N.SockAddrInet 0 0)
+  fd <- N.unsafeFdSocket sock
+  let name = show peer ++ " (fd " ++ show fd ++ ")"
+  forM_ traceHandle $ \_ -> do
+    local <- (show <$> N.getSocketName sock) `catch` \(_ :: IOException) -> pure "?"
+    traceText name ("local address " ++ local)
   pending <- newMVar (Just M.empty)
   xid <- newIORef 0
   outbox <- newTQueueIO
@@ -141,7 +152,48 @@ newStream sock maxMessage services = do
       , sNextXid = xid
       , sOutbox = outbox
       , sClosed = closed
+      , sName = name
       }
+
+--------------------------------------------------------------------------------
+-- Tracing
+
+-- | Where trace lines go: the file descriptor named by the environment
+-- variable @X23TRACE@, as for the C++ library's @x23::RpcLogger@, or nowhere.
+traceHandle :: Maybe Handle
+traceHandle = unsafePerformIO $ do
+  value <- lookupEnv "X23TRACE"
+  case value >>= readMaybe of
+    Just (1 :: Int) -> pure (Just stdout)
+    Just 2 -> pure (Just stderr)
+    Just n | n > 2 -> do
+      opened <- try (fdToHandle (fromIntegral n))
+      case opened of
+        Left (_ :: IOException) -> pure Nothing
+        Right h -> Just h <$ hSetBuffering h LineBuffering
+    _ -> pure Nothing
+{-# NOINLINE traceHandle #-}
+
+traceText :: String -> String -> IO ()
+traceText name text =
+  forM_ traceHandle $ \h -> hPutStrLn h (name ++ " " ++ text) `catch` \(_ :: IOException) -> pure ()
+
+-- | One line for a message sent or received: the header the C++ logger
+-- writes (peer, direction, xid, kind, and the procedure of a call or the
+-- status of a failed reply), without the payload.
+traceMsg :: Stream -> Bool -> Rpc_msg -> String -> IO ()
+traceMsg s amServer msg procedure =
+  forM_ traceHandle $ \_ ->
+    traceText (sName s) $
+      (if amServer == isCall then "==>" else "<==") ++ " xid=" ++ show msg.xid ++ " " ++ kind
+  where
+    isCall = case msg.body of
+      Rpc_msg_body'CALL _ -> True
+      _ -> False
+    kind
+      | isCall = "CALL " ++ procedure
+      | isSuccess msg = "REPLY"
+      | otherwise = "REPLY FAIL " ++ showStat msg
 
 streamClosed :: Stream -> IO Bool
 streamClosed = readTVarIO . sClosed
@@ -149,17 +201,22 @@ streamClosed = readTVarIO . sClosed
 waitStreamClosed :: Stream -> IO ()
 waitStreamClosed s = atomically (readTVar (sClosed s) >>= check)
 
--- | Fail the stream: wake every waiting caller with an error and close the
--- socket.  Idempotent.
+-- | Fail the stream: wake every waiting caller with an error and shut the
+-- connection down.  Idempotent, and safe from any thread.
+--
+-- The descriptor is not released here but by 'runStream', once its reader
+-- and writer have stopped.  A reader that has just found nothing to read is
+-- about to wait on the descriptor's number; were the descriptor closed under
+-- it, that number could pass to a new connection first, and the old reader
+-- would then take that connection's data.
 closeStream :: Stream -> IO ()
 closeStream s = do
   already <- atomically (swapTVar (sClosed s) True)
   unless already $ do
     waiters <- modifyMVar (sPending s) (\m -> pure (Nothing, maybe [] M.elems m))
     forM_ waiters (\w -> void (tryPutMVar w Nothing))
-    -- Unblock the reader, then release the descriptor.
+    -- Ends the reader's wait with an end of stream.
     N.shutdown (sSock s) N.ShutdownBoth `catch` \(_ :: IOException) -> pure ()
-    N.close (sSock s) `catch` \(_ :: IOException) -> pure ()
 
 enqueue :: Stream -> BL.ByteString -> IO ()
 enqueue s rec_ = atomically (writeTQueue (sOutbox s) rec_)
@@ -172,13 +229,20 @@ record payload =
       len = BL.length body
    in B.toLazyByteString (B.word32BE (lastFragment .|. fromIntegral len)) <> body
 
--- | Run the stream's reader and writer until the connection ends.  Returns
--- when the peer closes, the connection fails, or 'closeStream' is called.
+-- | Run the stream's reader and writer until the connection ends, then
+-- release the socket.  Returns when the peer closes, the connection fails,
+-- or 'closeStream' is called.  A stream is run once, and nothing may use its
+-- socket afterwards.
 runStream :: Stream -> IO ()
 runStream s = do
   writer <- forkIO (writerLoop s)
   (readerLoop s `catch` \(_ :: IOException) -> pure ())
-    `finally` (closeStream s >> killThread writer)
+    `finally` do
+      closeStream s
+      -- Returns once the writer has stopped, so no thread is left that
+      -- could use the descriptor after it is released.
+      killThread writer
+      N.close (sSock s) `catch` \(_ :: IOException) -> pure ()
 
 writerLoop :: Stream -> IO ()
 writerLoop s = loop `catch` \(_ :: IOException) -> closeStream s
@@ -252,7 +316,9 @@ readerLoop s = do
             Right (msg :: Rpc_msg, rest) -> do
               case msg.body of
                 Rpc_msg_body'REPLY _ -> deliverReply s msg.xid rec_
-                Rpc_msg_body'CALL cbody -> dispatch s msg.xid cbody rest
+                Rpc_msg_body'CALL cbody -> do
+                  traceMsg s True msg (calledName s cbody)
+                  dispatch s msg.xid cbody rest
               closed <- streamClosed s
               unless closed loop
   loop
@@ -264,6 +330,21 @@ deliverReply s xid rec_ = do
     Just m -> pure (Just (M.delete xid m), M.lookup xid m)
   -- A reply nobody is waiting for is dropped.
   forM_ waiter (\w -> tryPutMVar w (Just rec_))
+
+-- | A call's procedure for a trace line: by name where this stream serves
+-- it, by number otherwise.
+calledName :: Stream -> Call_body -> String
+calledName s cbody = case M.lookup (cbody.prog, cbody.vers) (sServices s) of
+  Just svc -> case M.lookup cbody.proc_ svc.serviceHandlers of
+    Just (Handler p _) -> p.procVersionName ++ "::" ++ p.procName
+    Nothing -> svc.serviceName ++ "::<proc#" ++ show cbody.proc_ ++ ">"
+  Nothing -> "<prog#" ++ show cbody.prog ++ ",vers#" ++ show cbody.vers ++ ">::<proc#" ++ show cbody.proc_ ++ ">"
+
+-- | Send a reply without a result.
+sendReply :: Stream -> Rpc_msg -> IO ()
+sendReply s msg = do
+  traceMsg s True msg ""
+  enqueue s (record (xdrPut msg))
 
 dispatch :: Stream -> Word32 -> Call_body -> ByteString -> IO ()
 dispatch s xid cbody args
@@ -277,12 +358,12 @@ dispatch s xid cbody args
           [] -> sendMsg (acceptErrorMsg xid Accept_stat'PROG_UNAVAIL)
           versions -> sendMsg (progMismatchMsg xid (minimum versions) (maximum versions))
   where
-    sendMsg msg = enqueue s (record (xdrPut msg))
+    sendMsg = sendReply s
 
 runHandler :: Stream -> Word32 -> Handler -> ByteString -> IO ()
 runHandler s xid (Handler p impl) argBytes =
   case decodeWith p.procGetArgs argBytes of
-    Left _ -> enqueue s (record (xdrPut (acceptErrorMsg xid Accept_stat'GARBAGE_ARGS)))
+    Left _ -> sendReply s (acceptErrorMsg xid Accept_stat'GARBAGE_ARGS)
     Right args -> do
       started <- try (impl args)
       case started of
@@ -301,13 +382,13 @@ runHandler s xid (Handler p impl) argBytes =
       forced <- try (evaluate (BL.length rec_))
       case forced of
         Left e -> failure e
-        Right (_ :: Int64) -> enqueue s rec_
+        Right (_ :: Int64) -> traceMsg s True (successMsg xid) "" >> enqueue s rec_
     failure :: SomeException -> IO ()
     failure e = case fromException e of
       Just (ae :: SomeAsyncException) -> throwIO ae
       Nothing -> do
         hPutStrLn stderr (p.procVersionName ++ "::" ++ p.procName ++ ": " ++ displayException e)
-        enqueue s (record (xdrPut (acceptErrorMsg xid Accept_stat'SYSTEM_ERR)))
+        sendReply s (acceptErrorMsg xid Accept_stat'SYSTEM_ERR)
 
 -- | Call a procedure on the peer and wait for its reply.  Throws 'RpcError'.
 -- Safe to use from many threads at once.
@@ -320,18 +401,22 @@ call s p args = do
       xid <- atomicModifyIORef' (sNextXid s) (\x -> let x' = x + 1 in (x', x'))
       pure (Just (M.insert xid slot m), xid)
   let unregister = modifyMVar_ (sPending s) (pure . fmap (M.delete xid))
-      rec_ = record (xdrPut (callMsg xid p.procProgram p.procVersion p.procNumber) <> p.procPutArgs args)
+      callHeader = callMsg xid p.procProgram p.procVersion p.procNumber
+      rec_ = record (xdrPut callHeader <> p.procPutArgs args)
       size = fromIntegral (BL.length rec_) - 4 :: Int
   flip onException unregister $ do
     when (size > sMaxMessage s) $ throwIO (RpcMessageTooLarge p.procName size (sMaxMessage s))
+    traceMsg s False callHeader (p.procVersionName ++ "::" ++ p.procName)
     enqueue s rec_
     takeMVar slot >>= \case
       Nothing -> throwIO (RpcConnectionClosed (p.procName ++ ": RPC connection closed before reply"))
       Just reply -> case decodePrefix reply of
         Left (XdrError e) -> throwIO (RpcBadReply p.procName e)
-        Right (msg, rest)
-          | not (isSuccess msg) -> throwIO (RpcCallFailed p.procName msg)
-          | otherwise -> case decodeWith p.procGetResult rest of
+        Right (msg, rest) -> do
+          traceMsg s False msg ""
+          if not (isSuccess msg)
+            then throwIO (RpcCallFailed p.procName msg)
+            else case decodeWith p.procGetResult rest of
               Left (XdrError e) -> throwIO (RpcBadReply p.procName e)
               Right r -> pure r
 
@@ -445,13 +530,18 @@ listen addr maxMessage configure = do
         setNoDelay conn
         void . forkIO $ do
           -- The services depend on the stream, and the stream is built with
-          -- its services: tie the knot through a placeholder stream.
-          bare <- newStream conn maxMessage []
-          services <- configure bare
-          let s = bare {sServices = M.fromList [((v.serviceProgram, v.serviceVersion), v) | v <- services]}
-          key <- atomicModifyIORef' counter (\n -> (n + 1, n))
-          modifyMVar_ streams (pure . M.insert key s)
-          runStream s `finally` modifyMVar_ streams (pure . M.delete key)
+          -- its services: tie the knot through a placeholder stream.  Until
+          -- the stream runs, the socket is this thread's to release.
+          prepared <- try $ do
+            bare <- newStream conn maxMessage []
+            services <- configure bare
+            pure bare {sServices = M.fromList [((v.serviceProgram, v.serviceVersion), v) | v <- services]}
+          case prepared of
+            Left (_ :: SomeException) -> N.close conn `catch` \(_ :: IOException) -> pure ()
+            Right s -> do
+              key <- atomicModifyIORef' counter (\n -> (n + 1, n))
+              modifyMVar_ streams (pure . M.insert key s)
+              runStream s `finally` modifyMVar_ streams (pure . M.delete key)
   thread <- forkIO (accept `catch` \(_ :: IOException) -> pure ())
   pure Listener {lSock = sock, lPort = port, lThread = thread, lStreams = streams}
 
