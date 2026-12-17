@@ -81,13 +81,16 @@ x23::Async<SystemStatus<void>>
 EventServerProxy::emit_event(BlockID block_id, TransactionID tx_id,
                              TxEventLog const &tx_event_log,
                              ProposedTransaction const &proposed_tx,
-                             OutboundMessageBatch const &outbound_messages)
+                             OutboundMessageBatch const & /*outbound_messages*/)
 {
+  // TODO(geoff): send outbound_messages. eventexecutor_emit_event takes them
+  // now (thruput-protocol#309), and the event server builds the block's
+  // outbound root from them, which hog_mempool does not use yet.
   RPCError r = RPCError::kRPCNone;
   try {
     r = co_await client_.eventexecutor_emit_event(block_id, tx_id, tx_event_log,
                                                   proposed_tx,
-                                                  outbound_messages);
+                                                  OutboundMessageBatch{});
   } catch (std::exception const &e) {
     // Contain any throw (RPC error or bad_alloc): on this detached coroutine an
     // uncaught throw would terminate the executor (#2857). The diagnostic can
