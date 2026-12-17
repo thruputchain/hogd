@@ -69,7 +69,7 @@ struct TxEmissions {
   };
 
   x23::Vec<TxEmittedEvent> events;
-  x23::Vec<OutboundMessage> outbound_messages;
+  OutboundMessageBatch outbound_messages;
 
   Mark mark() const
   {
@@ -83,11 +83,28 @@ struct TxEmissions {
     return TxEmissions{
         .events = x23::Vec<TxEmittedEvent>(events.begin() + from.events,
                                            events.end()),
-        .outbound_messages =
-            x23::Vec<OutboundMessage>(outbound_messages.begin() +
-                                          from.outbound_messages,
-                                      outbound_messages.end()),
+        .outbound_messages = OutboundMessageBatch(outbound_messages.begin() +
+                                                      from.outbound_messages,
+                                                  outbound_messages.end()),
     };
+  }
+
+  // Moves out what was emitted after [from].
+  TxEmissions extract_since(Mark from)
+  {
+    auto events_from = events.begin() + from.events;
+    auto messages_from = outbound_messages.begin() + from.outbound_messages;
+    TxEmissions out{
+        .events =
+            x23::Vec<TxEmittedEvent>(std::make_move_iterator(events_from),
+                                     std::make_move_iterator(events.end())),
+        .outbound_messages =
+            OutboundMessageBatch(std::make_move_iterator(messages_from),
+                                 std::make_move_iterator(
+                                     outbound_messages.end())),
+    };
+    truncate(from);
+    return out;
   }
 
   // Drops what was emitted after [to].
@@ -465,15 +482,10 @@ public:
     return emissions_.copy_since(frame_stack_.back().emissions_start());
   }
 
-  x23::Vec<TxEmittedEvent> extract_active_frame_events()
+  TxEmissions extract_active_frame_emissions()
   {
     assert(!frame_stack_.empty());
-    auto &events = emissions_.events;
-    auto start = events.begin() + frame_stack_.back().emissions_start().events;
-    x23::Vec<TxEmittedEvent> out(std::make_move_iterator(start),
-                                 std::make_move_iterator(events.end()));
-    events.erase(start, events.end());
-    return out;
+    return emissions_.extract_since(frame_stack_.back().emissions_start());
   }
 
   HashBuffers &get_active_frame_hash_buffers()

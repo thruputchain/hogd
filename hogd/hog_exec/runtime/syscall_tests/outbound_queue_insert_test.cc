@@ -260,8 +260,7 @@ TEST_F(OutboundQueueInsertTest, AbortedFrameDiscardsItsInserts)
   ASSERT_TRUE(handler.root_invoke()().is_root_success());
   // Only the second child's messages go to the event server.
   EXPECT_EQ(handler.get_most_recent_frame_emissions().outbound_messages,
-            (x23::Vec<OutboundMessage>{message(kSender, 0),
-                                       message(kSender, 1)}));
+            (OutboundMessageBatch{message(kSender, 0), message(kSender, 1)}));
   ASSERT_EQ(handler.try_commit_transaction()(), ExecResult::ExecResultOK);
   // The block holds the second child's two inserts, which is the limit.
   EXPECT_EQ(run(kSender, kInsertOnce),
@@ -279,8 +278,7 @@ TEST_F(OutboundQueueInsertTest, SuccessiveChildrenCarryTheRunningTotal)
     ASSERT_TRUE(handler.root_invoke()().is_root_success());
     // Both children's messages, in order, go to the event server.
     EXPECT_EQ(handler.get_most_recent_frame_emissions().outbound_messages,
-              (x23::Vec<OutboundMessage>{message(kSender, 0),
-                                         message(kSender, 0)}));
+              (OutboundMessageBatch{message(kSender, 0), message(kSender, 0)}));
     proposal_data = handler.extract_proposal_data();
     ASSERT_EQ(handler.try_commit_transaction()(), ExecResult::ExecResultOK);
   }

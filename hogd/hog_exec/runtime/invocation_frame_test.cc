@@ -729,7 +729,7 @@ TEST_F(InvocationFrameTest, ExtractActiveFrameEventsLeavesTheParents)
   log_tagged_event(stack, 2);
   log_tagged_event(stack, 3);
 
-  EXPECT_EQ(tags(stack.extract_active_frame_events()),
+  EXPECT_EQ(tags(stack.extract_active_frame_emissions().events),
             (std::vector<uint8_t>{2, 3}));
   EXPECT_TRUE(stack.copy_active_frame_emissions().events.empty());
   finish_child(stack);
