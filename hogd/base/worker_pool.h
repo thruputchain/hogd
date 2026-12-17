@@ -137,7 +137,7 @@ public:
 
   // submit_detached enqueues a fire-and-forget job with no future/promise
   // overhead. The caller must not need the return value or exception
-  // propagation — if the lambda throws, it propagates to std::terminate().
+  // propagation: if the lambda throws, it propagates to std::terminate().
   template<typename Func> requires std::is_invocable_r_v<void, Func>
   void submit_detached(Func &&func)
   {
@@ -306,9 +306,10 @@ public:
   private:
     void drain() noexcept
     {
-      for (std::future<void> &f : futures_)
+      for (std::future<void> &f : futures_) {
         if (f.valid())
           f.wait();
+      }
     }
 
     WorkerPool &pool_;

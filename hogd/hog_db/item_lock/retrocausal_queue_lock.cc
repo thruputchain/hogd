@@ -251,9 +251,9 @@ RetrocausalQueueLock::try_atomic_change_lock(const change_type *before,
     // failure only ever happens on a block that is already doomed and will be
     // discarded. When it does, ScopedUndo's fetch_add may transiently push
     // reserved_entry_count_ back above kRetrocausalQueueBlockEntriesMaxLen and
-    // cause a spurious kConflict for a concurrent transaction sharing this lock
-    // — but that sibling transaction is in the same invalidated block and is
-    // itself about to observe kStaleBlock, so the inflation is harmless. The
+    // cause a spurious kConflict for a concurrent transaction sharing this
+    // lock, but that sibling transaction is in the same invalidated block and
+    // is itself about to observe kStaleBlock, so the inflation is harmless. The
     // failure is surfaced to the caller by BlockTX::modify_lock (translating it
     // to kStaleBlock) and handled in InvokeTX::rollback_to_savepoint.
     const size_t entries_to_unreserve =
@@ -449,7 +449,7 @@ RetrocausalQueueLock::commit_change(bool /*did_finalize*/,
     // the cost calculation.  This is safe w.r.t. the CHECK_LE(cost_change,
     // locked_storage_cost) invariant in InvokeTX::commit because clamping
     // from negative to 0 can only make cost_before LARGER, which makes
-    // (cost_after - cost_before) SMALLER — tightening the gap below the
+    // (cost_after - cost_before) SMALLER, tightening the gap below the
     // reservation, not exceeding it.  The pessimistic reserve in
     // try_atomic_change_lock already accounts for the worst case where a
     // concurrent consume empties the queue before the inserter commits.

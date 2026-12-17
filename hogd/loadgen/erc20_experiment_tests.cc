@@ -119,7 +119,7 @@ protected:
       ASSERT_TRUE(invoke_res.is_root_success());
       // The wallet ignores how its inner call ends, so check that the ERC20
       // transfer ran: it, not the wallet, emits the root frame's events.
-      auto events = handler.copy_last_frame_events();
+      auto events = handler.copy_last_frame_emissions().events;
       ASSERT_TRUE(std::ranges::any_of(events, [&](const auto &event) {
         return event.contract_address != tx.tx.invocation.invoked_address;
       }));

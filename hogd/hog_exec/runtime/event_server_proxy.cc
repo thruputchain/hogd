@@ -11,11 +11,13 @@
 #include "hogd/base/rpc_client.h"
 #include "hogd/base/types.h"
 #include "hogd/hog_exec/common/status.h"
+#include "outbound_queue.hh"
 #include "rpc_types.hh"
 #include "transaction.hh"
 #include "x23/async.h"
 #include "x23/cpumap.h"
 #include "x23/sockio.h"
+#include "x23/vec.h"
 
 namespace hogd {
 
@@ -76,14 +78,17 @@ EventServerProxy::close_block(BlockID block_id)
 }
 
 x23::Async<SystemStatus<void>>
-EventServerProxy::emit_event(BlockID block_id, TransactionID tx_id,
-                             TxEventLog const &tx_event_log,
-                             ProposedTransaction const &proposed_tx)
+EventServerProxy::emit_event(
+    BlockID block_id, TransactionID tx_id, TxEventLog const &tx_event_log,
+    ProposedTransaction const &proposed_tx,
+    x23::Vec<OutboundMessage> const & /*outbound_messages*/)
 {
+  // TODO(geoff): send outbound_messages (thruput-protocol#309).
   RPCError r = RPCError::kRPCNone;
   try {
     r = co_await client_.eventexecutor_emit_event(block_id, tx_id, tx_event_log,
-                                                  proposed_tx);
+                                                  proposed_tx,
+                                                  OutboundMessageBatch{});
   } catch (std::exception const &e) {
     // Contain any throw (RPC error or bad_alloc): on this detached coroutine an
     // uncaught throw would terminate the executor (#2857). The diagnostic can
@@ -101,14 +106,16 @@ EventServerProxy::emit_event(BlockID block_id, TransactionID tx_id,
 
 x23::Async<SystemStatus<void>>
 PerTransactionEventServerProxy::emit_events(
-    TxEventLog const &tx_event_log, ProposedTransaction const &proposed_tx)
+    TxEventLog const &tx_event_log, ProposedTransaction const &proposed_tx,
+    x23::Vec<OutboundMessage> const &outbound_messages)
 {
   if (emitted_event_) {
     co_return SystemStatus<void>{SystemError{SystemErrorCode::Unrecoverable}};
   }
   emitted_event_ = true;
   co_return co_await event_server_proxy_.emit_event(block_id_, tx_id_,
-                                                    tx_event_log, proposed_tx);
+                                                    tx_event_log, proposed_tx,
+                                                    outbound_messages);
 }
 
 x23::Detached

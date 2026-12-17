@@ -55,7 +55,7 @@ inline constexpr uint32_t kDefaultMaxSubtransactionOutputBytes =
 
 // Outbound messages one sender may insert in one block, when the chain does not
 // state kConfigParamMaxOutboundQueueBlockEntries. hogdb's OutboxLock enforces
-// it.
+// it per block, and hog_exec's OutboundQueueInsert per transaction.
 inline constexpr uint32_t kDefaultMaxOutboundQueueBlockEntries = 256;
 
 // Unbounded before this parameter, so a proposal padded with empty segments

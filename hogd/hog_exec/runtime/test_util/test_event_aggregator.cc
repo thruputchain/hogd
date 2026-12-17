@@ -62,7 +62,7 @@ TestEventAggregator::close_block(BlockID block_id, BlockHeight block_height)
   it->second = BlockState::kClosed;
   SHA256Hash root_hash{}; // TODO(geoff): Implement
   EventBlockResult result(RPCError::kRPCNone);
-  result.root_hash() = root_hash;
+  result.roots().events_hash = root_hash;
   info("Closed block {}, height = {}", block_id, block_height);
   co_return result;
 }

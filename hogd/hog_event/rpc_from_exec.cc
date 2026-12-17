@@ -5,6 +5,7 @@
 #include "db_conflict.hh"
 #include "event.hh"
 #include "hogd/base/log.h"
+#include "outbound_queue.hh"
 #include "rpc_types.hh"
 #include "transaction.hh"
 #include "x23/async.h"
@@ -55,7 +56,8 @@ x23::MaybeAsync<RPCError>
 EventExecRpc::eventexecutor_emit_event(BlockID block_id,
                                        TransactionID /*unused*/,
                                        const TxEventLog &event_log,
-                                       const ProposedTransaction &proposed_tx)
+                                       const ProposedTransaction &proposed_tx,
+                                       const OutboundMessageBatch &outbound)
 {
   auto context = ctx_.get_context(block_id);
   if (!context) {
@@ -64,8 +66,8 @@ EventExecRpc::eventexecutor_emit_event(BlockID block_id,
 
   // The body is accumulated alongside the event log and forwarded to the
   // indexer when it pulls the durable committed record. add_event() is done
-  // with both arguments by the time it returns, whichever arm it returns.
-  auto added = context->add_event(event_log, proposed_tx);
+  // with its arguments by the time it returns, whichever arm it returns.
+  auto added = context->add_event(event_log, proposed_tx, outbound);
   if (!added.has_value()) [[unlikely]] {
     // `this auto` puts the closure, captures and all, in the coroutine frame.
     // Sigh: noexcept, or a failed frame alloc would destroy a live Async.

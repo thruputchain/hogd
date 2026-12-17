@@ -38,6 +38,7 @@
 #include "invoke_args.hh"
 #include "invoke_flag.hh"
 #include "network_config.hh"
+#include "outbound_queue.hh"
 #include "storage_cost.hh"
 #include "syscall.hh"
 #include "syscall_error.hh"
@@ -1536,6 +1537,81 @@ deploy_mock_contract(void *db, void *rc, int32_t mock_id,
   return deployment_addr;
 }
 
+namespace {
+constexpr OutboundMessageId kTestMessageId{0x42};
+
+// Mock contract that inserts kTestMessageId into its outbound queue.
+ForeignInvokeResult
+mock_contract_insert_outbound(void * /*unused*/, uint64_t method_number)
+{
+  auto *context = SyscallHandlerContext::get_context();
+  if (method_number != 0x1234 || context == nullptr ||
+      !context->to_handler().insert_outbound_message(kTestMessageId)) {
+    return ForeignInvokeResult{
+        .panic = std::to_underlying(InvokeErrorCode::Unrecoverable)};
+  }
+  return ForeignInvokeResult{.panic =
+                                 std::to_underlying(InvokeErrorCode::None)};
+}
+} // namespace
+
+// root_invoke returns the outbound messages the transaction inserted, as it
+// does its events.
+TEST(TestBindingsTest, MockContractInsertOutboundTest)
+{
+  auto *db = make_db();
+  ASSERT_NE(db, nullptr);
+  x23::Defer d([db] { free_db(db); });
+
+  auto *rc = make_runtime_context();
+  ASSERT_NE(rc, nullptr);
+  x23::Defer d2([rc] { close_runtime_context(rc); });
+
+  ContractAddress deployment_addr =
+      deploy_mock_contract(db, rc, 1, mock_contract_insert_outbound, nullptr);
+  ASSERT_EQ(setup_grant_contract_storage_tokens(db, deployment_addr.data(),
+                                                1'000'000),
+            kTestFFIErrorCodeNone);
+
+  SignedTransaction stx{
+      .tx = {.invocation =
+                 {
+                     .invoked_address = deployment_addr,
+                     .entrypoint = entrypoint_from_method_id(0x1234),
+                     .gas_limit = 1'000'000,
+                     .calldata = {},
+                 },
+             .uniquifier = {.block_expiry_height = INT64_MAX, .nonce = 0}},
+      .signatures = {},
+  };
+  auto *syscall_handler = make_syscall_handler(db, rc, stx);
+  x23::Defer d3([syscall_handler] { close_syscall_handler(syscall_handler); });
+
+  auto result = root_invoke(syscall_handler, 0);
+  x23::Defer d4([&] {
+    free_ffi_data_buffer(result.serialized_output);
+    free_ffi_data_buffer(result.serialized_trace);
+    free_ffi_data_buffer(result.serialized_events);
+    free_ffi_data_buffer(result.serialized_outbound_messages);
+  });
+  ASSERT_EQ(result.ffi_error_code, kTestFFIErrorCodeNone);
+  EXPECT_EQ(result.serialized_events.data, nullptr);
+  ASSERT_NE(result.serialized_outbound_messages.data, nullptr);
+
+  x23::Vec<OutboundMessage> messages;
+  x23::deserialize(&messages,
+                   x23::BufView{result.serialized_outbound_messages.data,
+                                result.serialized_outbound_messages.len});
+  EXPECT_EQ(messages, (x23::Vec<OutboundMessage>{
+                          OutboundMessage{.sender = deployment_addr,
+                                          .message_id = kTestMessageId}}));
+
+  auto commit_res = try_commit_transaction(syscall_handler);
+  free_ffi_data_buffer(commit_res.serialized_conflict);
+  EXPECT_EQ(commit_res.result_code,
+            std::to_underlying(ExecResult::ExecResultOK));
+}
+
 // Mock contract that checks get_msg_sender() and get_current_address()
 // foreign_context points to a struct with expected values
 struct CallerCheckData {
@@ -2257,12 +2333,12 @@ TEST(TestBindingsTest, MockFrameNestedInvokeTest)
   ASSERT_NE(rc, nullptr);
   x23::Defer d2([rc] { close_runtime_context(rc); });
 
-  // Deploy contract C (innermost) at address {2} — checks caller/self
+  // Deploy contract C (innermost) at address {2}: checks caller/self
   CallerCheckData inner_check;
   auto addr_c = deploy_mock_contract(db, rc, 1, mock_contract_check_caller,
                                      &inner_check, ContractAddress{2});
 
-  // Deploy contract B (middle) at address {1} — invokes contract C
+  // Deploy contract B (middle) at address {1}: invokes contract C
   NestedInvokeData nested_data{.target = addr_c, .inner_check = &inner_check};
   auto addr_b = deploy_mock_contract(db, rc, 2, mock_contract_nested_invoke,
                                      &nested_data, ContractAddress{1});
@@ -2613,12 +2689,12 @@ TEST(TestBindingsTest, MockFrameNestedInvokeWithTracingTest)
   ASSERT_NE(rc, nullptr);
   x23::Defer d2([rc] { close_runtime_context(rc); });
 
-  // Deploy contract C (innermost) at address {2} — checks caller/self
+  // Deploy contract C (innermost) at address {2}: checks caller/self
   CallerCheckData inner_check;
   auto addr_c = deploy_mock_contract(db, rc, 1, mock_contract_check_caller,
                                      &inner_check, ContractAddress{2});
 
-  // Deploy contract B (middle) at address {1} — invokes contract C
+  // Deploy contract B (middle) at address {1}: invokes contract C
   NestedInvokeData nested_data{.target = addr_c, .inner_check = &inner_check};
   auto addr_b = deploy_mock_contract(db, rc, 2, mock_contract_nested_invoke,
                                      &nested_data, ContractAddress{1});
@@ -3285,7 +3361,7 @@ TEST(TestBindingsTest, CloseHandlerWithUnfinishedOuterFrameTest)
   free_ffi_data_buffer(finish_b.serialized_trace);
   free_ffi_data_buffer(finish_b.serialized_events);
 
-  // Frame A is still open — close_syscall_handler must not crash.
+  // Frame A is still open; close_syscall_handler must not crash.
   EXPECT_EQ(close_syscall_handler(handler.syscall_handler),
             kTestFFIErrorCodeUnrecoverableError);
 

@@ -145,11 +145,7 @@ ENV RUSTUP_HOME=/usr/local/rustup \
 # Pre-install the toolchains pinned by the in-repo rust-toolchain.toml files so
 # CI hits a warm cache instead of re-downloading them on first cargo invocation.
 # Keep these in sync with their source of truth:
-#   - 1.93.0             hogd/rust/rust-toolchain.toml + CMakeLists Rust_TOOLCHAIN
-#   - 1.96.0             pre-staged for the planned stable-Rust unification (no
-#                        rust-toolchain.toml references it yet); having it baked
-#                        in means flipping the pins won't trigger a fresh rustup
-#                        download on the Namespace runners.
+#   - 1.96.0             hogd/rust/rust-toolchain.toml + CMakeLists Rust_TOOLCHAIN
 #   - nightly-2026-02-12 built_contracts/rust-toolchain.toml (riscv32im
 #                        contracts via -Zbuild-std)
 RUN if [ "$(id -u)" = "0" ]; then SUDO=""; else SUDO="sudo"; fi && \
@@ -157,9 +153,7 @@ RUN if [ "$(id -u)" = "0" ]; then SUDO=""; else SUDO="sudo"; fi && \
     && $SUDO chmod 777 /usr/local/rustup /usr/local/cargo \
     && printf '[registry]\nglobal-credential-providers = ["cargo:token"]\n' \
       | $SUDO tee /usr/local/cargo/config.toml >/dev/null \
-    && wget -qO- https://sh.rustup.rs | sh -s -- -y --default-toolchain 1.93.0 --profile minimal \
-    && rustup component add clippy rustfmt --toolchain 1.93.0 \
-    && rustup toolchain install 1.96.0 --profile minimal \
+    && wget -qO- https://sh.rustup.rs | sh -s -- -y --default-toolchain 1.96.0 --profile minimal \
     && rustup component add clippy rustfmt --toolchain 1.96.0 \
     && rustup target add riscv32im-unknown-none-elf --toolchain 1.96.0 \
     && rustup toolchain install nightly-2026-02-12 --profile minimal \

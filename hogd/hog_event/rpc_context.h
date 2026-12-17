@@ -13,6 +13,7 @@
 
 #include "consensus.hh"
 #include "db_conflict.hh"
+#include "event_rpc.hh"
 #include "hogd/base/perthread_arc.h"
 #include "hogd/base/thread_checked_mutex.h"
 #include "hogd/base/types.h"
@@ -55,10 +56,11 @@ public:
   x23::Async<EventStatus<void>> open_block(BlockID block_id);
 
   // Closes a block.
-  // Returns the root hash of the block if successful.
+  // Returns the roots of the block's events trie and outbound tree if
+  // successful.
   // Returns an error if the block is not open.
-  x23::Async<EventStatus<SHA256Hash>> close_block(BlockID block_id,
-                                                  BlockHeight block_height);
+  x23::Async<EventStatus<EventBlockRoots>>
+  close_block(BlockID block_id, BlockHeight block_height);
 
   // Publishes a closed block's committed record and GCs the block context.
   // Returns the block height on success.

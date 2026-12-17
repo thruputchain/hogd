@@ -34,7 +34,7 @@
 //     invoke_tx.cc balance/storage netting).  HogDb re-applies the real
 //     storage-balance admission to that aggregate.  So a forged bit can only
 //     commit state that the genuine aggregate admission already accepts as
-//     affordable — no free storage, no negative balance, no broken invariant.
+//     affordable: no free storage, no negative balance, no broken invariant.
 //   - Forging the bit therefore only lets the proposer *choose a control-flow
 //     branch* (which the proposer can already do by constructing the
 //     transaction differently).  It cannot persist state that an honest
@@ -42,8 +42,8 @@
 //
 // This file pins the storage and branch-selection consequences of that gap.
 // The amendments on the source issue describe the same root cause carrying
-// other child payloads through commit_successful_child_frame() — events,
-// deployment metadata, returned auth tokens, the child return buffer — and an
+// other child payloads through commit_successful_child_frame() (events,
+// deployment metadata, returned auth tokens, the child return buffer) and an
 // overwrite-instead-of-delete variant of the netting below.  All share this
 // tolerance rationale: the merged payload still rides the one aggregate root
 // commit, which enforces the real invariants.
@@ -210,7 +210,7 @@ protected:
 // proposal). The parent then transfers enough native token to the child to
 // cover that storage cost. With the bit forged to true, validation takes the
 // child-success branch, the child write is merged, and the one aggregate root
-// commit nets transfer-in against storage-out — so the write is genuinely paid
+// commit nets transfer-in against storage-out, so the write is genuinely paid
 // for and persists. No invariant is violated; this is exactly the affordable
 // batch the real aggregate admission accepts.
 // ---------------------------------------------------------------------------
@@ -314,7 +314,7 @@ TEST_F(TryInvokeAdmissionTrustedTest,
 // write; the subsequent delete collapses with the create in the single
 // aggregate root commit, so the net storage cost for the child is zero and the
 // batch is affordable even though the child never had a balance. Nothing
-// unpaid persists — the key is absent after commit.
+// unpaid persists: the key is absent after commit.
 // ---------------------------------------------------------------------------
 TEST_F(TryInvokeAdmissionTrustedTest, ForgedTrueBitChildWriteDeletedNeverPaid)
 {

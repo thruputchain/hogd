@@ -157,7 +157,7 @@ Only these remain:
 
 - **Clang/LLVM**: 21 (from apt.llvm.org) - includes clang-format-21, clang-tidy-21, lld-21
 - **GCC**: 15 (default in 26.04's archive)
-- **Rust**: 1.93.0 (default, required by CMakeLists.txt + hogd/rust), 1.96.0 (pre-staged for the stable unification, with wasm32 + riscv32im targets), nightly-2026-02-12 (for wasm32 + build-std contracts)
+- **Rust**: 1.96.0 (default, required by CMakeLists.txt + hogd/rust, with riscv32im target), nightly-2026-02-12 (for riscv32im + build-std contracts)
 - **cbindgen**: 0.29.2
 - **Additional tools**: ninja, shfmt, wabt, binaryen
 - **Ubuntu**: 26.04 (resolute)

@@ -82,7 +82,7 @@ public:
 
   PendingTxCount schedgateway_pending_tx_count()
   {
-    // size() is the mempool runqueue + stranded count — the full
+    // size() is the mempool runqueue + stranded count: the full
     // "pending tx" view from the scheduler's perspective.
     return coord_->scheduler()->size();
   }

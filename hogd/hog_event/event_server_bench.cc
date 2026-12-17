@@ -26,6 +26,7 @@
 #include "hogd/crypto/crypto.h"
 #include "hogd/hog_event/utilities.h"
 #include "hogd/init.h"
+#include "outbound_queue.hh"
 #include "rpc_types.hh"
 #include "sched_event.hh"
 #include "transaction.hh"
@@ -72,9 +73,10 @@ connect_to_event_exec_server(const std::string &address)
         std::format("Failed to parse event exec server address: {}", address));
   }
   auto client = make_rpc_client<EventExecutor1>(host_port, false)();
-  if (!client)
+  if (!client) {
     panic("connect_to_event_exec_server failed: {}",
           client.error().error_code().message());
+  }
   return std::move(*client);
 }
 
@@ -89,9 +91,10 @@ connect_to_event_sched_server(const std::string &address)
   auto client =
       make_rpc_client<EventSched1>(host_port, false,
                                    kEventSchedulerRpcMaxMessageSize)();
-  if (!client)
+  if (!client) {
     panic("connect_to_event_sched_server failed: {}",
           client.error().error_code().message());
+  }
   return std::move(*client);
 }
 
@@ -171,8 +174,10 @@ event_sender_coro(event_exec_client_t &exec_client, x23::CoroCB<void> &cb,
     for (size_t i = start; i < end; i++) {
       auto event_log = create_fake_event_log(i);
       auto body = create_fake_body(i);
-      auto res = co_await exec_client.eventexecutor_emit_event(block_number, i,
-                                                               event_log, body);
+      auto res =
+          co_await exec_client.eventexecutor_emit_event(block_number, i,
+                                                        event_log, body,
+                                                        OutboundMessageBatch{});
       if (res != RPCError::kRPCNone) {
         throw std::runtime_error(
             std::format("Failed to emit event {}: error code {}", i,

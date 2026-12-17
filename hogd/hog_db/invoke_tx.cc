@@ -169,12 +169,14 @@ InvokeTX::update_balance_lock(Address const &addr)
       ContractAddress contract_addr = addr.get_raw();
       // NOLINTBEGIN(bugprone-unchecked-optional-access)
       auto i = last.change.get_raw_nnint128();
-      if (i)
+      if (i) {
         trace("failed to modify lock for address {}: {}",
               x23::show(contract_addr), *i);
-      else
+      }
+      else {
         trace("failed to modify lock for address {}: nullopt",
               x23::show(contract_addr));
+      }
       // NOLINTEND(bugprone-unchecked-optional-access)
     }
     return status.error();
@@ -217,7 +219,7 @@ InvokeTX::commit()
   // release_balance (called in phase 2) can apply post-commit credit.
   // TODO(geoff): Balance keys currently never produce refunds
   // (BalanceLock::commit_change returns 0, locked_storage_cost is 0).
-  // Account deletion will break this invariant — when it lands, this
+  // Account deletion will break this invariant; when it lands, this
   // loop will need refund handling and release_balance will need to
   // handle the case where the balance lock is not yet finalized.
   HogDbError commit_error{HogDbCode::kInternal};

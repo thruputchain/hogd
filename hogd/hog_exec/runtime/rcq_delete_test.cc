@@ -706,7 +706,7 @@ protected:
           co_return InvokeStatus<void>{};
         });
 
-    // Method 24: peek_only(value) — peek and verify value matches
+    // Method 24: peek_only(value): peek and verify value matches
     builder.add<SerializationFormat::kTxs>(
         24,
         [](NativeSyscallContext &ctx,
@@ -729,7 +729,7 @@ protected:
           co_return InvokeStatus<void>{};
         });
 
-    // Method 25: delete_and_fail — delete then return error to revert
+    // Method 25: delete_and_fail: delete then return error to revert
     builder.add<SerializationFormat::kTxs>(
         25, [](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
           auto r1 = co_await ctx.syscall<SyscallNo::kDeleteObject>(kStorageKey);
@@ -934,7 +934,7 @@ protected:
           co_return InvokeStatus<void>{};
         });
 
-    // Method 31: just_delete — only deletes, no error return
+    // Method 31: just_delete: only deletes, no error return
     builder.add<SerializationFormat::kTxs>(
         31, [](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
           auto r1 = co_await ctx.syscall<SyscallNo::kDeleteObject>(kStorageKey);
@@ -1047,7 +1047,7 @@ protected:
           co_return InvokeStatus<void>{};
         });
 
-    // Method 34: insert_and_fail(value) — insert then error (for inner frame
+    // Method 34: insert_and_fail(value): insert then error (for inner frame
     // revert)
     builder.add<SerializationFormat::kTxs>(
         34,
@@ -1060,7 +1060,7 @@ protected:
           co_return InvokeError{InvokeErrorCode::Deterministic};
         });
 
-    // Method 35: consume_and_fail(value) — consume then error (for inner frame
+    // Method 35: consume_and_fail(value): consume then error (for inner frame
     // revert)
     builder.add<SerializationFormat::kTxs>(
         35,
@@ -1470,7 +1470,7 @@ protected:
           co_return InvokeStatus<void>{};
         });
 
-    // Method 42: consume_insert_and_fail(consume_val, insert_val) — consume
+    // Method 42: consume_insert_and_fail(consume_val, insert_val): consume
     // then insert then error (for inner frame revert)
     builder.add<SerializationFormat::kTxs>(
         42,
@@ -3242,7 +3242,7 @@ TEST_F(RCQDeleteTest, DeleteDestroysMultiplePastBlocks)
 
   advance_block();
 
-  // Block 4: co_await consume(30) — 10 and 20 are gone
+  // Block 4: co_await consume(30); 10 and 20 are gone
   invoke_method(1, uint32_t{30});
 
   advance_block();
@@ -3250,7 +3250,7 @@ TEST_F(RCQDeleteTest, DeleteDestroysMultiplePastBlocks)
   ASSERT_TRUE(check_rcq_empty());
 }
 
-// A failed inner invoke that inserts an entry should leave no trace — the
+// A failed inner invoke that inserts an entry should leave no trace: the
 // queue should remain empty.
 TEST_F(RCQDeleteTest, RevertedInsertDiscardsEntry)
 {
@@ -3367,7 +3367,7 @@ TEST_F(RCQDeleteTest, RevertedConsumeAndInsertPreservesOriginal)
 
 // Insert into an RCQ, commit it to the DAO, then purely delete it in a
 // separate block. This exercises DeletionLock::write_committed_change removing
-// an RCQ trie entry — the trie type must match kRetrocausalQueue used by
+// an RCQ trie entry; the trie type must match kRetrocausalQueue used by
 // RetrocausalQueueLock, not some other value.
 TEST_F(RCQDeleteTest, PureDeleteOfCommittedRCQ)
 {
@@ -3380,7 +3380,7 @@ TEST_F(RCQDeleteTest, PureDeleteOfCommittedRCQ)
   ASSERT_TRUE(queue->type() == StorageItemType::kItemTypeRetrocausalQueue);
   ASSERT_EQ(queue->metadata().live_entries, 1);
 
-  // Block 2: pure delete (method 31) — no other RCQ operations
+  // Block 2: pure delete (method 31), no other RCQ operations
   invoke_method(31);
   advance_block();
 
@@ -3505,7 +3505,7 @@ TEST_F(RCQDeleteTest, PureDeleteCleansUpPastBlocks)
 }
 
 // Delete an RCQ with multiple past blocks, then in a later block re-insert.
-// The new queue should contain only the newly inserted entry — none of the
+// The new queue should contain only the newly inserted entry; none of the
 // old entries should survive.
 TEST_F(RCQDeleteTest, DeleteThenReinsertInLaterBlock)
 {
@@ -3544,7 +3544,7 @@ TEST_F(RCQDeleteTest, DeleteThenReinsertInLaterBlock)
 
   advance_block();
 
-  // The queue should exist with exactly 1 entry — the newly inserted one.
+  // The queue should exist with exactly 1 entry: the newly inserted one.
   {
     auto queue = lookup_storage_item_from_db(get_queue_addrkey());
     ASSERT_TRUE(queue.has_value());

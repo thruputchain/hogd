@@ -67,9 +67,10 @@ create_sched_db_client(x23::CoroPoll &cp, const std::string &coordinator_addr)
   // that stay far below it (BackgroundCommitWorker::kMaxDeltasPerChunk).
   auto client = make_rpc_client<SchedDb1>(host_port, cp, /*retry=*/true,
                                           kBulkRpcMaxMessageSize)();
-  if (!client)
+  if (!client) {
     panic("hog_db connect to coordinator failed: {}",
           client.error().error_code().message());
+  }
   return std::make_unique<
       SchedDb1::client<x23::RpcStream<x23::RpcLogger>::ClientRef>>(
       std::move(*client));

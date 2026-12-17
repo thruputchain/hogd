@@ -117,9 +117,9 @@ public:
   }
 
   // Serializes ramdb write passes against each other and against the
-  // sync()/snapshot at block commit. hog_db writes in coarse passes — the
+  // sync()/snapshot at block commit. hog_db writes in coarse passes (the
   // per-block changeset apply plus dbtip update ending in commit(), and
-  // the per-block native-token-age batch — so each pass takes this once and
+  // the per-block native-token-age batch) so each pass takes this once and
   // Database::sync()'s no-concurrent-writes precondition (which ramdb's
   // write_record() CHECKs) holds by construction instead of by the
   // RPC-transport serialization described in #3397. The genesis-load
