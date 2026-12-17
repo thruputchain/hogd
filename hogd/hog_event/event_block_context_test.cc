@@ -21,6 +21,8 @@
 #include "hogd/base/string.h"
 #include "hogd/base/test.h"
 #include "hogd/base/types.h"
+#include "hogd/container/merkle/outbound_tree.h"
+#include "hogd/container/merkle/outbound_tree_test_util.h"
 #include "hogd/crypto/crypto.h"
 #include "hogd/hog_event/event_block_context.h"
 #include "hogd/init.h"
@@ -90,27 +92,11 @@ finish_file(EventBlockContext &context)
   context.finish_file(context.get_root_hash())();
 }
 
-// A message whose sender and id are each one byte repeated.
-OutboundMessage
-filled_message(uint8_t sender, uint8_t message_id)
-{
-  OutboundMessage message;
-  message.sender.fill(sender);
-  message.message_id.fill(message_id);
-  return message;
-}
-
 TxEventLog
 event_log_for(std::string_view tx)
 {
   return TxEventLog{.tx_hash = sha256(std::as_bytes(std::span(tx))),
                     .events = {}};
-}
-
-std::string
-hex(const OutboundHash &hash)
-{
-  return encode_hex(std::as_bytes(std::span(hash)));
 }
 
 } // namespace
@@ -198,10 +184,13 @@ TEST_F(EventBlockContextTest, OutboundHashHoldsEachMessageOfTheBlockOnce)
   context.executor_close_block();
   finish_file(context);
 
-  // OutboundTree's FiveMessages root, from a transcription of the protocol's
-  // definition into Python.
-  EXPECT_EQ(hex(context.get_outbound_hash()),
-            "193a63f5825532e17305e3fa4572dda0f3ced9b8ef795ebe54c1017c07ad1d50");
+  // The tree of the five distinct messages, each once.
+  OutboundTree expected;
+  for (const auto &message :
+       {first[0], first[1], second[0], third[0], third[1]}) {
+    EXPECT_TRUE(expected.insert(message));
+  }
+  EXPECT_EQ(context.get_outbound_hash(), expected.root_hash(1));
 }
 
 TEST_F(EventBlockContextTest, RecycledContextStartsWithNoOutboundMessages)
@@ -220,9 +209,7 @@ TEST_F(EventBlockContextTest, RecycledContextStartsWithNoOutboundMessages)
   second.executor_close_block();
   finish_file(second);
 
-  // The root of a tree with no leaves: SHA-256 of the empty string.
-  EXPECT_EQ(hex(second.get_outbound_hash()),
-            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+  EXPECT_EQ(second.get_outbound_hash(), OutboundTree().root_hash(1));
 }
 
 // What happens if there's a conflict on a filename

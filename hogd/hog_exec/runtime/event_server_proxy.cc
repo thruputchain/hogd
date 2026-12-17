@@ -83,9 +83,7 @@ EventServerProxy::emit_event(
     ProposedTransaction const &proposed_tx,
     x23::Vec<OutboundMessage> const & /*outbound_messages*/)
 {
-  // TODO(geoff): send outbound_messages. eventexecutor_emit_event takes them
-  // now (thruput-protocol#309), and the event server builds the block's
-  // outbound root from them, which hog_mempool does not use yet.
+  // TODO(geoff): send outbound_messages (thruput-protocol#309).
   RPCError r = RPCError::kRPCNone;
   try {
     r = co_await client_.eventexecutor_emit_event(block_id, tx_id, tx_event_log,
