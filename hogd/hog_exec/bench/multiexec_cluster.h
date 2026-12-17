@@ -217,30 +217,26 @@ open_block(bench_db_sched_client_t &db_sched_client,
   // the block. Open the event block first, as hog_mempool does.
   if (auto event_res = event_sched_client.eventsched_open_block(block_number)();
       event_res != RPCError::kRPCNone) {
-    panic("Failed to open event block {}: RPCError {}", block_number,
-          static_cast<int>(event_res));
+    panic("Failed to open event block {}: {}", block_number, event_res);
   }
 
   auto [async, cb] = x23::make_async<void>();
-  struct OpenState {
-    std::atomic<size_t> remaining;
-    std::atomic<bool> failed{false};
-  } exec_open{.remaining = exec_clients.size()};
+  std::atomic<size_t> n_remaining_execs = exec_clients.size();
 
   for (auto &exec_client : exec_clients) {
     [](auto &exec_client, uint64_t block_number, BlockHeight block_height,
-       OpenState &exec_open, auto &cb) -> x23::Detached {
+       std::atomic<size_t> &n_remaining_execs, auto &cb) -> x23::Detached {
       const ExecResult res =
           co_await exec_client.executorsched_open_proposal_block(
               block_number, test_block_execution(block_height));
       if (res != ExecResult::ExecResultOK) {
-        error("executor failed to open block {}: {}", block_number, res);
-        exec_open.failed.store(true, std::memory_order_relaxed);
+        panic("Failed to open executor proposal block {}: {}", block_number,
+              res);
       }
-      if (exec_open.remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+      if (n_remaining_execs.fetch_sub(1, std::memory_order_relaxed) == 1) {
         cb();
       }
-    }(exec_client, block_number, block_height, exec_open, cb);
+    }(exec_client, block_number, block_height, n_remaining_execs, cb);
   }
 
   auto issue_time = x23::fastclock::now();
@@ -252,9 +248,6 @@ open_block(bench_db_sched_client_t &db_sched_client,
   }
   auto create_time = x23::fastclock::now();
   async();
-  if (exec_open.failed.load(std::memory_order_relaxed)) {
-    panic("Failed to open executor proposal block {}", block_number);
-  }
   auto done_time = x23::fastclock::now();
 
   std::println("opening: issue_time {} create_time {} done_time {}",
