@@ -1297,7 +1297,7 @@ TEST(Rv32GasCalibrationKernel, ScheduledGasMatchesTheProductionDecoder)
   // JAL. (Before the loop tail became beq-over-jal this was a plain equality,
   // because every instruction in the program executed.)
   EXPECT_EQ(decoded.value(),
-            kernel.value().scheduled_gas + scheduled_gas_for(Op::kJal));
+            kernel.value().scheduled_gas + gas_cost_for_op(Op::kJal));
 }
 
 } // namespace

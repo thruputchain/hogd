@@ -22,7 +22,6 @@ Checks: >
   -modernize-use-nodiscard,
   -performance-move-const-arg,
   -performance-enum-size,
-  -readability-braces-around-statements,
   -readability-identifier-length,
   -readability-magic-numbers,
   -readability-function-cognitive-complexity,
@@ -52,6 +51,12 @@ CheckOptions:
   - { key: readability-implicit-bool-conversion.AllowPointerConditions,  value: 1  }
   - { key: readability-function-cognitive-complexity.IgnoreMacros,  value: 1   }
   - { key: modernize-use-scoped-lock.WarnOnSingleLocks,          value: false }
+  # A thread-blocking lock guard must not be alive at any co_await, including
+  # CoroGuard::reset_and_return(), whose frame (and guards) outlives the
+  # handoff to the next locker. The default list omits unique_lock, which is
+  # what helpers like PerThread::lock_threads() return. If you unlock a
+  # unique_lock early, scope it instead so this check can see it end.
+  - { key: misc-coroutine-hostile-raii.RAIITypesList,            value: "std::lock_guard;std::scoped_lock;std::unique_lock;std::shared_lock" }
   # Allow variables of the form _name, for e.g. x23::Defer usage
   - { key: readability-identifier-naming.LocalVariableIgnoredRegexp,     value: "^_[a-zA-Z]+$"  }
   - { key: readability-identifier-naming.ConstexprVariableIgnoredRegexp, value: "^_[a-zA-Z]+$"  }
@@ -60,5 +65,9 @@ CheckOptions:
   # Silence false positives on x23assert macro
   - { key: readability-simplify-boolean-expr.IgnoreMacros,       value: true }
   - { key: performance-unnecessary-value-param.AllowedTypes,     value: "std::exception_ptr" }
+  # Braces may be omitted only when the body is a single line (if/else, for,
+  # while, do). An unbraced if/else counts as multi-line, since the
+  # then-branch is measured up to the `else`.
+  - { key: readability-braces-around-statements.ShortStatementLines, value: 2 }
 
 WarningsAsErrors: '*'

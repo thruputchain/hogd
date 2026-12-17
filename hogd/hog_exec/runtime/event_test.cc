@@ -40,11 +40,6 @@ namespace hogd {
 // NOLINTNEXTLINE(misc-use-internal-linkage)
 class EventTest : public ::testing::Test, public NativeContractTestFramework {
 public:
-  EventTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
   void SetUp() override {}
 
   template<size_t MS = 0xffffffff>

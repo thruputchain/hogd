@@ -416,9 +416,10 @@ ScopedDiskWrite::modify(ItemHeader *src, bool use_src_lsn)
   // overlaps. The guard avoids forming an out-of-range pointer when the
   // payload is empty.
   if (std::span<std::byte> all = dst->get_all();
-      all.size() >= alignof(ItemHeader)) [[likely]]
+      all.size() >= alignof(ItemHeader)) [[likely]] {
     std::memset(all.data() + all.size() - alignof(ItemHeader), 0,
                 alignof(ItemHeader));
+  }
   dst->lsn = use_src_lsn ? src->lsn : w_.cur_lsn_;
   dst->clear_next();
   std::ranges::copy(src->get_key_and_value(), dst->get_key_and_value().begin());
@@ -442,9 +443,10 @@ ScopedDiskWrite::remove(std::span<const std::byte> key)
   // any overlap. The guard avoids forming an out-of-range pointer when the
   // payload is empty (reachable via remove() with an empty key).
   if (std::span<std::byte> all = hdr->get_all();
-      all.size() >= alignof(ItemHeader)) [[likely]]
+      all.size() >= alignof(ItemHeader)) [[likely]] {
     std::memset(all.data() + all.size() - alignof(ItemHeader), 0,
                 alignof(ItemHeader));
+  }
   hdr->lsn = w_.cur_lsn_;
   hdr->clear_next();
   std::ranges::copy(key, hdr->get_key().begin());

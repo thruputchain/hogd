@@ -331,17 +331,17 @@ spike_supported(const DifferentialProgram &program)
   // (the terminal ecall at the back is excluded from this scan).
   for (size_t i = 0; i + 1 < program.code.size(); ++i) {
     const DecodeResult decoded = decode_instruction(program.code[i]);
-    if (!decoded.ok) {
+    if (!decoded.has_value()) {
       return false;
     }
-    switch (decoded.instruction.op) {
+    switch (decoded->op) {
     case Op::kJalr:
     case Op::kAuipc:
     case Op::kEbreak:
     case Op::kUnimp:
       return false;
     case Op::kJal:
-      if (decoded.instruction.rd != 0) {
+      if (decoded->rd != 0) {
         return false; // linking jal writes a pc-relative value
       }
       break;

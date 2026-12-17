@@ -1,8 +1,10 @@
 #include "hogd/hog_exec/runtime/item/snapshot_storage_item.h"
 
 #include <cassert>
+#include <cstddef>
 #include <memory>
 #include <optional>
+#include <span>
 #include <utility>
 #include <variant>
 
@@ -31,13 +33,23 @@ SnapshotStorageItem::SnapshotStorageItem(variant_type entry,
   assert(&db_proxy_);
 }
 
+// alloc_copy() takes any bytestring: one always fits in a chunk.
+static_assert(kBytestringCeilingLen <= ItemArena::kPerThreadAllocLength);
+
 SystemStatus<SnapshotStorageItem::variant_type>
-SnapshotStorageItem::make_contract_key_variant(WireStorageItem item)
+SnapshotStorageItem::make_contract_key_variant(WireStorageItem item,
+                                               ItemArena &arena)
 {
   switch (item.type()) {
   case StorageItemType::kItemTypeBytestring:
+  {
+    const std::span<const std::byte> bytes =
+        arena.alloc_copy(std::as_bytes(std::span(item.bytestring())));
     return variant_type{std::in_place_type<BytestringEntry>,
-                        std::move(item.bytestring())};
+                        std::span(reinterpret_cast<const uint8_t *>(
+                                      bytes.data()),
+                                  bytes.size())};
+  }
   case StorageItemType::kItemTypeNonnegativeInt:
   {
     return variant_type{std::in_place_type<NNIntEntry>, from_xdr(item.nnint())};
@@ -56,7 +68,7 @@ SnapshotStorageItem::make_contract_key_variant(WireStorageItem item)
 
 SystemStatus<SnapshotStorageItem::variant_type>
 SnapshotStorageItem::make_variant(std::optional<WireStorageItem> item,
-                                  StorageKey const &db_key)
+                                  StorageKey const &db_key, ItemArena &arena)
 {
   // handle different key types differently.  Under each one the cache serves,
   // a key the snapshot holds nothing under still maps to an entry.
@@ -65,7 +77,7 @@ SnapshotStorageItem::make_variant(std::optional<WireStorageItem> item,
     if (!item) {
       return variant_type{std::in_place_type<DeletedEntry>};
     }
-    return make_contract_key_variant(std::move(*item));
+    return make_contract_key_variant(std::move(*item), arena);
   case StorageKeyType::FreeNativeTokenBalance:
     if (!item) {
       return variant_type{std::in_place_type<NativeTokenBalanceEntry>, 0};

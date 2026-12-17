@@ -25,6 +25,9 @@ syscalls:
     needs_context: false
   Exit:
     needs_context: false
+  # A no-op until outbound messages are recorded.
+  OutboundQueueInsert:
+    needs_context: false
   SHA256Update:
     needs_gas: true
   GetTransactionStatistics:
@@ -50,6 +53,8 @@ syscalls:
   BytestringGet:
     async: true
   BytestringSet:
+    needs_gas: true
+  ChangePublicKeyRegistration:
     needs_gas: true
   NonnegativeIntGet:
     async: true

@@ -43,6 +43,12 @@ public:
   // preserved to enable recovery, then delete the rest. used by Database
   // for periodic disk cleanup when log adds a new file.
   static void cleanup(const Directory &dir);
+  // discard_from removes every commit at or after lsn from the files in dir:
+  // it deletes snapshots that end past lsn and log files that start at or
+  // after lsn, and it cuts the other log files before their first record at
+  // or after lsn. Call it only after load() recovered exactly up to lsn, which
+  // proves that the remaining files still recover the database up to lsn.
+  static DBStatus<void> discard_from(const Directory &dir, uint64_t lsn);
 
 private:
   // the allocator to use for loglet buffers.

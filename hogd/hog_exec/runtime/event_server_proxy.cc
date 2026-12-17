@@ -43,42 +43,36 @@ PerTransactionEventServerProxy::PerTransactionEventServerProxy(
   : event_server_proxy_(event_server_proxy), block_id_(block_id), tx_id_(tx_id)
 {}
 
+SystemStatus<void>
+EventServerProxy::rpc_status(char const *method, RPCError r)
+{
+  if (r != RPCError::kRPCNone) {
+    error("{} failed: {}", method, r);
+  }
+  switch (r) {
+  case RPCError::kRPCNone:
+    return {};
+  case RPCError::kRPCBadBlockID:
+    return SystemError{SystemErrorCode::Abandon};
+  default:
+    error("Unrecoverable: Received unhandled error type from event server: {}",
+          r);
+    return SystemError{SystemErrorCode::Unrecoverable};
+  }
+}
+
 x23::Async<SystemStatus<void>>
 EventServerProxy::open_block(BlockID block_id)
 {
   auto r = co_await client_.eventexecutor_open_block(block_id);
-  if (r != RPCError::kRPCNone) {
-    error("open_block failed: {}", r);
-  }
-  switch (r) {
-  case RPCError::kRPCNone:
-    co_return SystemStatus<void>{};
-  case RPCError::kRPCBadBlockID:
-    co_return SystemStatus<void>{SystemError{SystemErrorCode::Abandon}};
-  default:
-    error("Unrecoverable: Received unhandled error type from event server: {}",
-          r);
-    co_return SystemStatus<void>{SystemError{SystemErrorCode::Unrecoverable}};
-  }
+  co_return rpc_status("open_block", r);
 }
 
 x23::Async<SystemStatus<void>>
 EventServerProxy::close_block(BlockID block_id)
 {
   auto r = co_await client_.eventexecutor_close_block(block_id);
-  if (r != RPCError::kRPCNone) {
-    error("close_block failed: {}", r);
-  }
-  switch (r) {
-  case RPCError::kRPCNone:
-    co_return SystemStatus<void>{};
-  case RPCError::kRPCBadBlockID:
-    co_return SystemStatus<void>{SystemError{SystemErrorCode::Abandon}};
-  default:
-    error("Unrecoverable: Received unhandled error type from event server: {}",
-          r);
-    co_return SystemStatus<void>{SystemError{SystemErrorCode::Unrecoverable}};
-  }
+  co_return rpc_status("close_block", r);
 }
 
 x23::Async<SystemStatus<void>>
@@ -102,19 +96,7 @@ EventServerProxy::emit_event(BlockID block_id, TransactionID tx_id,
     }
     co_return SystemStatus<void>{SystemError{SystemErrorCode::Unrecoverable}};
   }
-  if (r != RPCError::kRPCNone) {
-    error("emit_event failed: {}", r);
-  }
-  switch (r) {
-  case RPCError::kRPCNone:
-    co_return SystemStatus<void>{};
-  case RPCError::kRPCBadBlockID:
-    co_return SystemStatus<void>{SystemError{SystemErrorCode::Abandon}};
-  default:
-    error("Unrecoverable: Received unhandled error type from event server: {}",
-          r);
-    co_return SystemStatus<void>{SystemError{SystemErrorCode::Unrecoverable}};
-  }
+  co_return rpc_status("emit_event", r);
 }
 
 x23::Async<SystemStatus<void>>

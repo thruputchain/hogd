@@ -82,7 +82,7 @@ protected:
             .num_addresses = 10,
         },
         scheme);
-    auto result = state->generate_experiment()();
+    auto result = state->generate_experiment();
     EXPECT_TRUE(result.has_value());
     if (!result.has_value()) {
       return {};
@@ -215,11 +215,11 @@ TEST_F(ERC20ExperimentTest, LoadgenRpcSignsPaymentsInTheGivenScheme)
   rpc_config.erc20_payments() = config;
   const size_t ed25519_bytes =
       do_action_signature_bytes(loadgen,
-                                loadgen.generate_experiment(rpc_config)());
+                                loadgen.generate_experiment(rpc_config));
   const size_t mldsa_bytes =
       do_action_signature_bytes(loadgen,
                                 loadgen.generate_erc20_payments_experiment(
-                                    config, CryptographicScheme::MlDsa65)());
+                                    config, CryptographicScheme::MlDsa65));
   // The same payment, with a 3,309-byte signature in place of a 64-byte one.
   EXPECT_EQ(mldsa_bytes - ed25519_bytes, 3'309U - 64U);
 }
@@ -232,7 +232,7 @@ TEST_F(ERC20ExperimentTest, BasicAuth)
           // so this test exercises a multi-transaction ceremony.
           .num_addresses = 17,
       });
-  auto result = state->generate_experiment()();
+  auto result = state->generate_experiment();
   ASSERT_TRUE(result.has_value());
 
   run_initialization(result.value());
@@ -270,8 +270,8 @@ TEST_F(ERC20ExperimentTest, BasicAuthGenesisIsStableAcrossRegeneration)
   auto state1 = std::make_shared<ERC20BasicAuthExperimentState>(config);
   auto state2 = std::make_shared<ERC20BasicAuthExperimentState>(config);
 
-  auto result1 = state1->generate_experiment()();
-  auto result2 = state2->generate_experiment()();
+  auto result1 = state1->generate_experiment();
+  auto result2 = state2->generate_experiment();
 
   ASSERT_TRUE(result1.has_value());
   ASSERT_TRUE(result2.has_value());
@@ -288,7 +288,7 @@ TEST_F(ERC20ExperimentTest, DISABLED_ManyAccounts)
   auto state = std::make_shared<ERC20ExperimentState>(ERC20PaymentsConfig{
       .num_addresses = 1000,
   });
-  auto result = state->generate_experiment()();
+  auto result = state->generate_experiment();
   ASSERT_TRUE(result.has_value());
 
   run_initialization(result.value());
@@ -321,19 +321,20 @@ TEST_F(ERC20ExperimentTest, DISABLED_ManyAccounts)
 // The Ed25519 erc20_payments experiment, which the long-running loadgen
 // benchmarks use, keeps the genesis and initialization bytes it had before
 // the ML-DSA-65 wallet. The digests were taken from that code, and move
-// only when the built contracts do (last: SDK 0.67.1).
+// only when the built contracts do (last: SDK 0.67.1) or, for the genesis
+// configuration, the stock network config does.
 TEST_F(ERC20ExperimentTest, Ed25519ExperimentKeepsItsBytes)
 {
   auto state = std::make_shared<ERC20ExperimentState>(ERC20PaymentsConfig{
       .num_addresses = 10,
   });
-  auto result = state->generate_experiment()();
+  auto result = state->generate_experiment();
   ASSERT_TRUE(result.has_value());
   auto hex = [](const SHA256Hash &h) {
     return encode_hex(std::as_bytes(std::span(h)));
   };
   EXPECT_EQ(hex(sha256(result->genesis_configuration)),
-            "cac4725232cf1471fda4617c8217c204405ff9cb0ed4a5170ac607c7cb3f8957");
+            "49dffa3e448daa75b2b882a59a6d56ee8da69234abe289b2ddb084f3d02200e4");
   EXPECT_EQ(hex(sha256(result->genesis_ceremony_txs)),
             "78b73938744d982a23ef65f016f812fe84259e0d2cf9ebd840569194dbb4b7d9");
   EXPECT_EQ(hex(sha256(result->initialization_txs)),

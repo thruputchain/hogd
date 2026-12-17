@@ -63,11 +63,6 @@ namespace hogd {
 class RCQObservationByValueTest : public ::testing::Test,
                                   public NativeContractTestFramework {
 public:
-  RCQObservationByValueTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
   void SetUp() override
   {
     auto contract_xdr = make_native_contract(0);
@@ -120,9 +115,10 @@ TEST_F(RCQObservationByValueTest, PeekObservationSwappedToAnotherInsertedValue)
         for (uint8_t val : cd) {
           auto res = co_await ctx.syscall<SyscallNo::kRetrocausalQueueInsert>(
               key, std::as_bytes(std::span(&val, 1)));
-          if (!res.has_value())
+          if (!res.has_value()) {
             co_return NativeContractBuilder::host_fn_error_conversion(
                 res.error());
+          }
         }
         co_return InvokeStatus<void>{};
       },
@@ -135,9 +131,10 @@ TEST_F(RCQObservationByValueTest, PeekObservationSwappedToAnotherInsertedValue)
         auto peek_res =
             co_await ctx.syscall<SyscallNo::kRetrocausalQueueConsume>(
                 key, true, std::as_writable_bytes(std::span(entry)), entry_len);
-        if (!peek_res.has_value())
+        if (!peek_res.has_value()) {
           co_return NativeContractBuilder::host_fn_error_conversion(
               peek_res.error());
+        }
         if (peek_res.value() != SyscallErrorCode::kSyscallErrorCodeNone)
           co_return InvokeError{InvokeErrorCode::Deterministic};
         entry.resize(entry_len);
@@ -246,9 +243,10 @@ TEST_F(RCQObservationByValueTest,
         for (uint8_t val : cd) {
           auto res = co_await ctx.syscall<SyscallNo::kRetrocausalQueueInsert>(
               key, std::as_bytes(std::span(&val, 1)));
-          if (!res.has_value())
+          if (!res.has_value()) {
             co_return NativeContractBuilder::host_fn_error_conversion(
                 res.error());
+          }
         }
         co_return InvokeStatus<void>{};
       },
@@ -262,9 +260,10 @@ TEST_F(RCQObservationByValueTest,
             co_await ctx.syscall<SyscallNo::kRetrocausalQueueConsume>(
                 key, false, std::as_writable_bytes(std::span(entry)),
                 entry_len);
-        if (!consume_res.has_value())
+        if (!consume_res.has_value()) {
           co_return NativeContractBuilder::host_fn_error_conversion(
               consume_res.error());
+        }
         if (consume_res.value() != SyscallErrorCode::kSyscallErrorCodeNone)
           co_return InvokeError{InvokeErrorCode::Deterministic};
         entry.resize(entry_len);
@@ -362,9 +361,10 @@ TEST_F(RCQObservationByValueTest, ForgedPeekSatisfiedByLaterSelfInsert)
     RuntimeMemoryLength peeked_len = 0;
     auto peek_res = co_await ctx.syscall<SyscallNo::kRetrocausalQueueConsume>(
         key, true, std::as_writable_bytes(std::span(&peeked, 1)), peeked_len);
-    if (!peek_res.has_value())
+    if (!peek_res.has_value()) {
       co_return NativeContractBuilder::host_fn_error_conversion(
           peek_res.error());
+    }
     if (peek_res.value() != SyscallErrorCode::kSyscallErrorCodeNone)
       co_return InvokeError{InvokeErrorCode::Deterministic};
 
@@ -374,9 +374,10 @@ TEST_F(RCQObservationByValueTest, ForgedPeekSatisfiedByLaterSelfInsert)
     uint8_t entry = kEntry;
     auto insert_res = co_await ctx.syscall<SyscallNo::kRetrocausalQueueInsert>(
         key, std::as_bytes(std::span(&entry, 1)));
-    if (!insert_res.has_value())
+    if (!insert_res.has_value()) {
       co_return NativeContractBuilder::host_fn_error_conversion(
           insert_res.error());
+    }
 
     auto marker = std::string_view("ok");
     auto ws = co_await ctx.syscall<SyscallNo::kBytestringSet>(
@@ -454,9 +455,10 @@ TEST_F(RCQObservationByValueTest, ObserverSeesLaterInserterEntry)
         auto peek_res =
             co_await ctx.syscall<SyscallNo::kRetrocausalQueueConsume>(
                 key, true, std::as_writable_bytes(std::span(entry)), entry_len);
-        if (!peek_res.has_value())
+        if (!peek_res.has_value()) {
           co_return NativeContractBuilder::host_fn_error_conversion(
               peek_res.error());
+        }
         if (peek_res.value() != SyscallErrorCode::kSyscallErrorCodeNone)
           co_return InvokeError{InvokeErrorCode::Deterministic};
         entry.resize(entry_len);
@@ -476,9 +478,10 @@ TEST_F(RCQObservationByValueTest, ObserverSeesLaterInserterEntry)
         for (uint8_t val : cd) {
           auto res = co_await ctx.syscall<SyscallNo::kRetrocausalQueueInsert>(
               key, std::as_bytes(std::span(&val, 1)));
-          if (!res.has_value())
+          if (!res.has_value()) {
             co_return NativeContractBuilder::host_fn_error_conversion(
                 res.error());
+          }
         }
         co_return InvokeStatus<void>{};
       });

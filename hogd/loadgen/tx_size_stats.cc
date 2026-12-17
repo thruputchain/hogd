@@ -32,7 +32,7 @@ print_tx_size_stats()
   });
 
   std::println("Generating experiment...");
-  auto init_result = exp.generate_experiment()();
+  auto init_result = exp.generate_experiment();
   if (!init_result.has_value()) {
     std::println(stderr, "Failed to generate ERC20 experiment");
     return;
