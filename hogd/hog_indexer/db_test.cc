@@ -1350,9 +1350,10 @@ TEST_F(IndexDBTest, EventCandidateBudgetCountsUniquePositionsBeforeTopics)
   TxEventLog log{};
   std::ranges::fill(log.tx_hash, 0x42);
   constexpr uint32_t kCount = 7;
-  for (uint32_t i = 0; i < kCount; ++i)
+  for (uint32_t i = 0; i < kCount; ++i) {
     log.events.push_back(
         make_event(i % 2 == 0 ? first : second, 1, i % 3 == 0 ? 0x11 : 0x22));
+  }
   ASSERT_TRUE(db->consume_events(10, std::vector{log}, {}));
   for (const auto order : {IterationOrder::IterationOrderAscending,
                            IterationOrder::IterationOrderDescending}) {

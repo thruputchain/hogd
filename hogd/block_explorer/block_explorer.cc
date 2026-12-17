@@ -42,9 +42,10 @@ block_explorer_init(const std::string &indexer_server_addr,
   auto client_res = make_rpc_client<IndexerBlockExplorer1>(
       server_address_to_sockaddr(indexer_server_addr),
       /*retry=*/true, kBulkRpcMaxMessageSize)();
-  if (!client_res)
+  if (!client_res) {
     panic("block_explorer connect to indexer failed: {}",
           client_res.error().error_code().message());
+  }
   indexer_block_explorer_client_t client = std::move(*client_res);
   const IndexerBlockExplorerIntroOutcome intro_result =
       client.indexer_block_explorer_intro(version::kHogdProtocol())();

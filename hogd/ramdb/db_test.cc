@@ -455,15 +455,17 @@ DatabaseTest::check_integrity()
 
   if (tmp != oracle_) {
     auto missing = subtract(oracle_, tmp);
-    if (!missing.empty())
+    if (!missing.empty()) {
       FAIL() << std::format(
           "db missing {} values in oracle, db size {}, oracle size {}",
           missing.size(), tmp.size(), oracle_.size());
+    }
     auto extra = subtract(tmp, oracle_);
-    if (!extra.empty())
+    if (!extra.empty()) {
       FAIL() << std::format(
           "db has {} extra values not in oracle, db size {}, oracle size {}",
           missing.size(), tmp.size(), oracle_.size());
+    }
   }
 
   ASSERT_EQ(tmp, oracle_) << "db doesn't match oracle";

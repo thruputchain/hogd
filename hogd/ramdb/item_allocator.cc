@@ -149,12 +149,14 @@ ItemAllocator::compact(float utilization_thresh)
       }
     }
     std::scoped_lock guard(lock_);
-    for (std::shared_ptr<UniqueLoglet> &l : in_flight)
+    for (std::shared_ptr<UniqueLoglet> &l : in_flight) {
       if (l && *l)
         compactable_loglets_.emplace_back(std::move(*l));
-    for (UniqueLoglet &ll : claimed)
+    }
+    for (UniqueLoglet &ll : claimed) {
       if (ll)
         compactable_loglets_.emplace_back(std::move(ll));
+    }
     warn("compact: deferred {} loglets after bad_alloc", claimed.size());
     return 0;
   }
