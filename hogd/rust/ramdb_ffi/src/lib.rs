@@ -4,6 +4,7 @@
 //! `unified_lib`) and validate pointers/arguments explicitly so invalid caller
 //! input returns [`RamdbStatus::InvalidArg`] instead of triggering UB.
 
+use std::cell::RefCell;
 use std::ffi::{CStr, c_char, c_void};
 use std::mem::ManuallyDrop;
 #[cfg(unix)]
@@ -15,6 +16,7 @@ use std::sync::Mutex;
 use ramdb::live::{LatestReader, ParallelWriter};
 use ramdb::{
     Config, DEFAULT_MAX_ITEM_BYTES, Database, Error, ReadOnlyDatabase,
+    SnapshotHandle, SnapshotStats, TornTailReason,
 };
 
 /// Status code returned by `ramdb_ffi` C API functions.
@@ -63,11 +65,16 @@ pub struct RamdbOwnedBytes {
 
 /// Configuration options for opening a Rust `ramdb` database from C++.
 ///
-/// Zero values select `ramdb::Config::default()` for that field.
+/// Passing a null `opts` pointer selects `ramdb::Config::default()` for every
+/// field (including `full_fsync = true`). When a non-null struct is passed,
+/// zero numeric fields select `ramdb::Config::default()` while `full_fsync` is
+/// always applied verbatim (so a zero-initialized struct sets
+/// `full_fsync = false` on macOS).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RamdbOpenOptions {
-    /// Target heap budget hint in bytes (`0` = default).
+    /// Target heap budget hint in bytes (`0` = default; currently ignored by
+    /// `ramdb`, which grows dynamically until OS limits).
     pub heap_bytes: usize,
     /// Initial bucket capacity hint (`0` = default).
     pub initial_buckets: usize,
@@ -109,13 +116,79 @@ pub type RamdbScanCallback = Option<
     ),
 >;
 
+struct WriterInner {
+    db: Database,
+    pending_snapshot: Option<SnapshotHandle>,
+    consecutive_snapshot_failures: u64,
+    pending_notice: Option<(bool, String)>,
+}
+
+impl WriterInner {
+    fn new(db: Database) -> Self {
+        Self {
+            db,
+            pending_snapshot: None,
+            consecutive_snapshot_failures: 0,
+            pending_notice: None,
+        }
+    }
+
+    fn record_snapshot_result(&mut self, res: ramdb::Result<SnapshotStats>) {
+        match res {
+            Ok(_) => {
+                if self.consecutive_snapshot_failures > 0 {
+                    let prior = self.consecutive_snapshot_failures;
+                    self.consecutive_snapshot_failures = 0;
+                    self.pending_notice = Some((
+                        false,
+                        format!(
+                            "ramdb async snapshot recovered after {prior} consecutive failure(s)"
+                        ),
+                    ));
+                }
+            }
+            Err(err) => {
+                self.consecutive_snapshot_failures += 1;
+                let count = self.consecutive_snapshot_failures;
+                if count.is_power_of_two() || count.is_multiple_of(64) {
+                    self.pending_notice = Some((
+                        true,
+                        format!(
+                            "ramdb async snapshot failed (consecutive={count}): {err}"
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+
+    fn reap_finished_snapshot(&mut self) {
+        if self
+            .pending_snapshot
+            .as_ref()
+            .is_some_and(SnapshotHandle::is_finished)
+            && let Some(handle) = self.pending_snapshot.take()
+        {
+            let res = handle.wait();
+            self.record_snapshot_result(res);
+        }
+    }
+
+    fn drain_snapshot(&mut self) {
+        if let Some(handle) = self.pending_snapshot.take() {
+            let res = handle.wait();
+            self.record_snapshot_result(res);
+        }
+    }
+}
+
 /// Opaque owning handle for a writable `ramdb::Database`.
 ///
 /// Serializes writer/coordinator operations behind an internal mutex so C++
 /// callers cannot violate Rust's `&mut Database` aliasing rules. Concurrent
 /// readers should use [`RamdbLatestReader`], which never locks this mutex.
 pub struct RamdbWriter {
-    db: Mutex<Database>,
+    inner: Mutex<WriterInner>,
 }
 
 /// Opaque cloneable handle for concurrent live (uncommitted-inclusive) reads.
@@ -131,17 +204,56 @@ pub struct RamdbReadOnly {
     db: ReadOnlyDatabase,
 }
 
+thread_local! {
+    static LAST_ERROR: RefCell<String> = const { RefCell::new(String::new()) };
+}
+
+fn clear_last_error() {
+    LAST_ERROR.with(|slot| slot.borrow_mut().clear());
+}
+
+fn set_last_error(msg: String) {
+    LAST_ERROR.with(|slot| *slot.borrow_mut() = msg);
+}
+
 fn map_error(err: Error) -> RamdbStatus {
-    match err {
-        Error::NotFound => RamdbStatus::NotFound,
-        Error::TooBig { .. } => RamdbStatus::TooBig,
-        Error::NoMemory => RamdbStatus::NoMemory,
-        Error::Io(_) => RamdbStatus::Io,
-        Error::Corruption(_) => RamdbStatus::Corruption,
-        Error::Busy => RamdbStatus::Busy,
-        Error::Poisoned => RamdbStatus::Poisoned,
-        Error::InvalidArgument(_) => RamdbStatus::InvalidArg,
-        Error::Locked => RamdbStatus::Locked,
+    match &err {
+        Error::NotFound => {
+            clear_last_error();
+            RamdbStatus::NotFound
+        }
+        Error::Busy => {
+            clear_last_error();
+            RamdbStatus::Busy
+        }
+        Error::TooBig { .. } => {
+            set_last_error(err.to_string());
+            RamdbStatus::TooBig
+        }
+        Error::NoMemory => {
+            set_last_error(err.to_string());
+            RamdbStatus::NoMemory
+        }
+        Error::Io(_) => {
+            set_last_error(err.to_string());
+            RamdbStatus::Io
+        }
+        Error::Corruption(_) => {
+            set_last_error(err.to_string());
+            RamdbStatus::Corruption
+        }
+        Error::Poisoned => {
+            set_last_error(err.to_string());
+            RamdbStatus::Poisoned
+        }
+        Error::InvalidArgument(_) => {
+            set_last_error(err.to_string());
+            RamdbStatus::InvalidArg
+        }
+        Error::Locked => {
+            set_last_error(err.to_string());
+            RamdbStatus::Locked
+        }
     }
 }
 
@@ -230,6 +342,17 @@ pub unsafe extern "C" fn ramdb_ffi_bytes_free(bytes: RamdbOwnedBytes) {
     }
 }
 
+/// Returns and clears the thread-local error message recorded by the most
+/// recent failing `ramdb_ffi` call on the calling thread.
+///
+/// The returned buffer must be freed with [`ramdb_ffi_bytes_free`]. Returns an
+/// empty buffer (`len == 0`) when no error message is recorded.
+#[unsafe(no_mangle)]
+pub extern "C" fn ramdb_ffi_last_error_message() -> RamdbOwnedBytes {
+    let msg = LAST_ERROR.with(|slot| std::mem::take(&mut *slot.borrow_mut()));
+    vec_to_owned_bytes(msg.into_bytes())
+}
+
 /// Returns `true` if a key/value pair fits within `DEFAULT_MAX_ITEM_BYTES`.
 #[unsafe(no_mangle)]
 pub extern "C" fn ramdb_ffi_item_fits(key_len: usize, val_len: usize) -> bool {
@@ -257,9 +380,12 @@ pub unsafe extern "C" fn ramdb_ffi_open(
     };
     let opts_ref = unsafe { opts.as_ref() };
     let cfg = config_from_options(opts_ref);
+    clear_last_error();
     match Database::open(dir, cfg) {
         Ok(db) => {
-            let handle = Box::new(RamdbWriter { db: Mutex::new(db) });
+            let handle = Box::new(RamdbWriter {
+                inner: Mutex::new(WriterInner::new(db)),
+            });
             unsafe { *out_writer = Box::into_raw(handle) };
             RamdbStatus::Ok
         }
@@ -288,9 +414,12 @@ pub unsafe extern "C" fn ramdb_ffi_open_truncate(
     };
     let opts_ref = unsafe { opts.as_ref() };
     let cfg = config_from_options(opts_ref);
+    clear_last_error();
     match Database::open_truncate(dir, target_lsn, cfg) {
         Ok(db) => {
-            let handle = Box::new(RamdbWriter { db: Mutex::new(db) });
+            let handle = Box::new(RamdbWriter {
+                inner: Mutex::new(WriterInner::new(db)),
+            });
             unsafe { *out_writer = Box::into_raw(handle) };
             RamdbStatus::Ok
         }
@@ -321,6 +450,7 @@ pub unsafe extern "C" fn ramdb_ffi_open_at_lsn(
     };
     let opts_ref = unsafe { opts.as_ref() };
     let cfg = config_from_options(opts_ref);
+    clear_last_error();
     match Database::open_at_lsn(dir, target_lsn, cfg) {
         Ok(db) => {
             let handle = Box::new(RamdbReadOnly { db });
@@ -347,6 +477,7 @@ pub unsafe extern "C" fn ramdb_ffi_verify_strict(
     let Ok(dir) = (unsafe { path_from_cstr(dir_path) }) else {
         return RamdbStatus::InvalidArg;
     };
+    clear_last_error();
     match Database::verify(dir) {
         Ok(lsn) => {
             unsafe { *out_lsn = lsn };
@@ -376,6 +507,7 @@ pub unsafe extern "C" fn ramdb_ffi_verify_recoverable(
         return RamdbStatus::InvalidArg;
     };
     let cfg = Config::default();
+    clear_last_error();
     match Database::verify_recoverable(dir, &cfg) {
         Ok(report) => {
             unsafe { *out_lsn = report.loaded_lsn };
@@ -404,14 +536,120 @@ pub unsafe extern "C" fn ramdb_ffi_writer_latest_reader(
         return RamdbStatus::InvalidArg;
     }
     unsafe { *out_reader = ptr::null_mut() };
+    clear_last_error();
     let w = unsafe { &*writer };
-    let Ok(db) = w.db.lock() else {
+    let Ok(inner) = w.inner.lock() else {
+        set_last_error("writer mutex poisoned".to_string());
         return RamdbStatus::Poisoned;
     };
     let handle = Box::new(RamdbLatestReader {
-        reader: db.latest_reader(),
+        reader: inner.db.latest_reader(),
     });
     unsafe { *out_reader = Box::into_raw(handle) };
+    RamdbStatus::Ok
+}
+
+/// Join any in-flight background snapshot held by `writer` and record its
+/// completion status so callers can retrieve it via
+/// [`ramdb_ffi_take_snapshot_notice`] before closing the writer.
+///
+/// # Safety
+/// `writer` must be null or a valid [`RamdbWriter`] handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ramdb_ffi_writer_drain_snapshot(
+    writer: *const RamdbWriter,
+) {
+    if writer.is_null() {
+        return;
+    }
+    let w = unsafe { &*writer };
+    if let Ok(mut inner) = w.inner.lock() {
+        inner.drain_snapshot();
+    }
+}
+
+/// Take any pending rate-limited async snapshot failure or recovery notice
+/// recorded on `writer`.
+///
+/// Returns `true` when a notice was available (writing `*out_is_error` and
+/// `*out_msg`, which the caller must free with [`ramdb_ffi_bytes_free`]).
+///
+/// # Safety
+/// - `writer` must be null or a valid [`RamdbWriter`] handle.
+/// - `out_is_error` and `out_msg` must be valid writable pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ramdb_ffi_take_snapshot_notice(
+    writer: *const RamdbWriter,
+    out_is_error: *mut bool,
+    out_msg: *mut RamdbOwnedBytes,
+) -> bool {
+    if writer.is_null() || out_is_error.is_null() || out_msg.is_null() {
+        return false;
+    }
+    let w = unsafe { &*writer };
+    let Ok(mut inner) = w.inner.lock() else {
+        return false;
+    };
+    let Some((is_error, msg)) = inner.pending_notice.take() else {
+        return false;
+    };
+    unsafe {
+        *out_is_error = is_error;
+        *out_msg = vec_to_owned_bytes(msg.into_bytes());
+    }
+    true
+}
+
+/// Inspect any torn WAL tail truncated when `writer` was opened.
+///
+/// Writes the truncated byte count to `*out_bytes`, sets `*out_uncommitted_only`
+/// to `true` only when the reason was `TornTailReason::UncommittedDataChunk`,
+/// and writes a human-readable reason string into `*out_reason` (which the
+/// caller must free with [`ramdb_ffi_bytes_free`]).
+///
+/// # Safety
+/// - `writer` must be a valid non-null [`RamdbWriter`] handle.
+/// - `out_bytes`, `out_uncommitted_only`, and `out_reason` must be valid
+///   writable pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ramdb_ffi_writer_torn_tail_info(
+    writer: *const RamdbWriter,
+    out_bytes: *mut u64,
+    out_uncommitted_only: *mut bool,
+    out_reason: *mut RamdbOwnedBytes,
+) -> RamdbStatus {
+    if writer.is_null()
+        || out_bytes.is_null()
+        || out_uncommitted_only.is_null()
+        || out_reason.is_null()
+    {
+        return RamdbStatus::InvalidArg;
+    }
+    clear_last_error();
+    let w = unsafe { &*writer };
+    let Ok(inner) = w.inner.lock() else {
+        set_last_error("writer mutex poisoned".to_string());
+        return RamdbStatus::Poisoned;
+    };
+    let stats = inner.db.stats();
+    let bytes = stats.torn_tail_bytes_truncated;
+    let uncommitted_only = bytes > 0
+        && matches!(
+            stats.torn_tail_reason,
+            Some(TornTailReason::UncommittedDataChunk)
+        );
+    let reason = if bytes == 0 {
+        String::new()
+    } else if let Some(r) = stats.torn_tail_reason {
+        r.to_string()
+    } else {
+        "unknown".to_string()
+    };
+    unsafe {
+        *out_bytes = bytes;
+        *out_uncommitted_only = uncommitted_only;
+        *out_reason = vec_to_owned_bytes(reason.into_bytes());
+    }
     RamdbStatus::Ok
 }
 
@@ -423,8 +661,9 @@ pub unsafe extern "C" fn ramdb_ffi_writer_latest_reader(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ramdb_ffi_writer_close(writer: *mut RamdbWriter) {
     if !writer.is_null() {
-        unsafe {
-            let _ = Box::from_raw(writer);
+        let boxed = unsafe { Box::from_raw(writer) };
+        if let Ok(mut inner) = boxed.inner.lock() {
+            inner.drain_snapshot();
         }
     }
 }
@@ -925,11 +1164,13 @@ pub unsafe extern "C" fn ramdb_ffi_put(
     let Ok(val) = (unsafe { slice_from_raw(val_ptr, val_len) }) else {
         return RamdbStatus::InvalidArg;
     };
+    clear_last_error();
     let w = unsafe { &*writer };
-    let Ok(mut db) = w.db.lock() else {
+    let Ok(mut inner) = w.inner.lock() else {
+        set_last_error("writer mutex poisoned".to_string());
         return RamdbStatus::Poisoned;
     };
-    match db.put_tagged(key, tag, val) {
+    match inner.db.put_tagged(key, tag, val) {
         Ok(()) => RamdbStatus::Ok,
         Err(e) => map_error(e),
     }
@@ -952,11 +1193,13 @@ pub unsafe extern "C" fn ramdb_ffi_remove(
     let Ok(key) = (unsafe { slice_from_raw(key_ptr, key_len) }) else {
         return RamdbStatus::InvalidArg;
     };
+    clear_last_error();
     let w = unsafe { &*writer };
-    let Ok(mut db) = w.db.lock() else {
+    let Ok(mut inner) = w.inner.lock() else {
+        set_last_error("writer mutex poisoned".to_string());
         return RamdbStatus::Poisoned;
     };
-    match db.remove(key) {
+    match inner.db.remove(key) {
         Ok(()) => RamdbStatus::Ok,
         Err(e) => map_error(e),
     }
@@ -988,12 +1231,14 @@ pub unsafe extern "C" fn ramdb_ffi_apply_parallel(
     let Some(cb) = cb else {
         return RamdbStatus::InvalidArg;
     };
+    clear_last_error();
     let w = unsafe { &*writer };
-    let Ok(mut db) = w.db.lock() else {
+    let Ok(mut inner) = w.inner.lock() else {
+        set_last_error("writer mutex poisoned".to_string());
         return RamdbStatus::Poisoned;
     };
     let mut cb_status = RamdbStatus::Ok;
-    let res = db.apply_parallel(|pw| {
+    let res = inner.db.apply_parallel(|pw| {
         let raw_pw =
             (pw as *const ParallelWriter<'_>).cast::<RamdbParallelWriter>();
         let st = unsafe { cb(raw_pw, ctx) };
@@ -1044,6 +1289,7 @@ pub unsafe extern "C" fn ramdb_ffi_parallel_put(
     let Ok(val) = (unsafe { slice_from_raw(val_ptr, val_len) }) else {
         return RamdbStatus::InvalidArg;
     };
+    clear_last_error();
     let writer = unsafe { &*pw.cast::<ParallelWriter<'_>>() };
     match writer.put_tagged(key, tag, val) {
         Ok(()) => RamdbStatus::Ok,
@@ -1072,6 +1318,7 @@ pub unsafe extern "C" fn ramdb_ffi_parallel_remove(
     let Ok(key) = (unsafe { slice_from_raw(key_ptr, key_len) }) else {
         return RamdbStatus::InvalidArg;
     };
+    clear_last_error();
     let writer = unsafe { &*pw.cast::<ParallelWriter<'_>>() };
     match writer.remove(key) {
         Ok(()) => RamdbStatus::Ok,
@@ -1093,11 +1340,14 @@ pub unsafe extern "C" fn ramdb_ffi_sync(
     if writer.is_null() || out_lsn.is_null() {
         return RamdbStatus::InvalidArg;
     }
+    clear_last_error();
     let w = unsafe { &*writer };
-    let Ok(mut db) = w.db.lock() else {
+    let Ok(mut inner) = w.inner.lock() else {
+        set_last_error("writer mutex poisoned".to_string());
         return RamdbStatus::Poisoned;
     };
-    match db.sync() {
+    inner.reap_finished_snapshot();
+    match inner.db.sync() {
         Ok(lsn) => {
             unsafe { *out_lsn = lsn };
             RamdbStatus::Ok
@@ -1109,11 +1359,10 @@ pub unsafe extern "C" fn ramdb_ffi_sync(
 /// Durably sync the current epoch, launch a background full snapshot without
 /// awaiting its completion, and write the committed exclusive LSN to `*out_lsn`.
 ///
-/// While the snapshot runs, `snapshot_recommended` returns `false`. If the
-/// snapshot fails asynchronously (or uncovered WAL remains above threshold
-/// after completion), `snapshot_recommended` returns `true` again so a later
-/// commit retries. The background thread is joined on subsequent snapshots or
-/// when `writer` is closed.
+/// Keeps the returned `SnapshotHandle` on `writer` so finished snapshots are
+/// reaped on subsequent commits or shutdown without losing async errors. If a
+/// previous snapshot handle has not finished publishing yet, falls back to a
+/// plain `sync()` rather than overwriting the outstanding handle.
 ///
 /// # Safety
 /// - `writer` must be a valid non-null handle.
@@ -1126,12 +1375,25 @@ pub unsafe extern "C" fn ramdb_ffi_sync_and_snapshot(
     if writer.is_null() || out_lsn.is_null() {
         return RamdbStatus::InvalidArg;
     }
+    clear_last_error();
     let w = unsafe { &*writer };
-    let Ok(mut db) = w.db.lock() else {
+    let Ok(mut inner) = w.inner.lock() else {
+        set_last_error("writer mutex poisoned".to_string());
         return RamdbStatus::Poisoned;
     };
-    match db.sync_and_snapshot() {
-        Ok((lsn, _snap_handle)) => {
+    inner.reap_finished_snapshot();
+    if inner.pending_snapshot.is_some() {
+        return match inner.db.sync() {
+            Ok(lsn) => {
+                unsafe { *out_lsn = lsn };
+                RamdbStatus::Ok
+            }
+            Err(e) => map_error(e),
+        };
+    }
+    match inner.db.sync_and_snapshot() {
+        Ok((lsn, snap_handle)) => {
+            inner.pending_snapshot = Some(snap_handle);
             unsafe { *out_lsn = lsn };
             RamdbStatus::Ok
         }
@@ -1140,7 +1402,7 @@ pub unsafe extern "C" fn ramdb_ffi_sync_and_snapshot(
 }
 
 /// Return `true` when uncovered WAL bytes have grown large enough to recommend
-/// a full snapshot.
+/// a full snapshot and no prior snapshot handle is still pending.
 ///
 /// # Safety
 /// `writer` must be null or a valid [`RamdbWriter`] handle.
@@ -1152,10 +1414,14 @@ pub unsafe extern "C" fn ramdb_ffi_snapshot_recommended(
         return false;
     }
     let w = unsafe { &*writer };
-    let Ok(db) = w.db.lock() else {
+    let Ok(mut inner) = w.inner.lock() else {
         return false;
     };
-    db.snapshot_recommended()
+    inner.reap_finished_snapshot();
+    if inner.pending_snapshot.is_some() {
+        return false;
+    }
+    inner.db.snapshot_recommended()
 }
 
 /// Return the total WAL payload bytes written since this database handle was
@@ -1171,10 +1437,10 @@ pub unsafe extern "C" fn ramdb_ffi_disk_bytes_written(
         return 0;
     }
     let w = unsafe { &*writer };
-    let Ok(db) = w.db.lock() else {
+    let Ok(inner) = w.inner.lock() else {
         return 0;
     };
-    db.stats().wal_bytes_written
+    inner.db.stats().wal_bytes_written
 }
 
 /// Return the latest durably committed exclusive LSN.
@@ -1189,10 +1455,10 @@ pub unsafe extern "C" fn ramdb_ffi_current_lsn(
         return 0;
     }
     let w = unsafe { &*writer };
-    let Ok(db) = w.db.lock() else {
+    let Ok(inner) = w.inner.lock() else {
         return 0;
     };
-    db.stats().current_lsn
+    inner.db.stats().current_lsn
 }
 
 #[cfg(test)]
@@ -2157,5 +2423,203 @@ mod tests {
         assert!(!invoked);
 
         unsafe { ramdb_ffi_writer_close(writer) };
+    }
+
+    #[test]
+    fn last_error_message_captures_locked_and_clears_after_read() {
+        let dir = TestDir::new("last_err_locked");
+        let cpath = dir.cstr();
+        let mut w1: *mut RamdbWriter = ptr::null_mut();
+        assert_eq!(
+            unsafe { ramdb_ffi_open(cpath.as_ptr(), ptr::null(), &mut w1) },
+            RamdbStatus::Ok
+        );
+        let mut w2: *mut RamdbWriter = ptr::null_mut();
+        assert_eq!(
+            unsafe { ramdb_ffi_open(cpath.as_ptr(), ptr::null(), &mut w2) },
+            RamdbStatus::Locked
+        );
+        let msg = ramdb_ffi_last_error_message();
+        assert!(msg.len > 0);
+        let s = unsafe {
+            std::str::from_utf8(std::slice::from_raw_parts(msg.ptr, msg.len))
+                .unwrap()
+                .to_string()
+        };
+        unsafe { ramdb_ffi_bytes_free(msg) };
+        assert!(
+            s.to_lowercase().contains("lock"),
+            "unexpected locked error message: {s}"
+        );
+        // Second read is empty after taking the message.
+        let empty = ramdb_ffi_last_error_message();
+        assert_eq!(empty.len, 0);
+        unsafe { ramdb_ffi_writer_close(w1) };
+    }
+
+    #[test]
+    fn torn_tail_info_distinguishes_uncommitted_chunks_from_corrupt_tail() {
+        let dir = TestDir::new("torn_tail_reason");
+        let cpath = dir.cstr();
+        let mut opts = RamdbOpenOptions {
+            wal_file_threshold: 4 * 1024 * 1024,
+            full_fsync: false,
+            ..Default::default()
+        };
+        let mut w: *mut RamdbWriter = ptr::null_mut();
+        assert_eq!(
+            unsafe { ramdb_ffi_open(cpath.as_ptr(), &opts, &mut w) },
+            RamdbStatus::Ok
+        );
+        // Commit LSN 1, then write >16 KiB uncommitted data so WAL write-ahead
+        // flushes a DataChunk without Commit, then close without sync.
+        let k1 = b"k1";
+        let v1 = b"v1";
+        assert_eq!(
+            unsafe {
+                ramdb_ffi_put(
+                    w,
+                    k1.as_ptr(),
+                    k1.len(),
+                    1,
+                    v1.as_ptr(),
+                    v1.len(),
+                )
+            },
+            RamdbStatus::Ok
+        );
+        let mut lsn = 0u64;
+        assert_eq!(unsafe { ramdb_ffi_sync(w, &mut lsn) }, RamdbStatus::Ok);
+        assert_eq!(lsn, 1);
+
+        let big_val = vec![0xABu8; 32 * 1024];
+        let k2 = b"uncommitted_big";
+        assert_eq!(
+            unsafe {
+                ramdb_ffi_put(
+                    w,
+                    k2.as_ptr(),
+                    k2.len(),
+                    2,
+                    big_val.as_ptr(),
+                    big_val.len(),
+                )
+            },
+            RamdbStatus::Ok
+        );
+        unsafe { ramdb_ffi_writer_close(w) };
+
+        // Reopen: uncommitted DataChunk is truncated with uncommitted_only = true.
+        w = ptr::null_mut();
+        assert_eq!(
+            unsafe { ramdb_ffi_open(cpath.as_ptr(), &opts, &mut w) },
+            RamdbStatus::Ok
+        );
+        let mut bytes = 0u64;
+        let mut uncommitted_only = false;
+        let mut reason = RamdbOwnedBytes {
+            ptr: ptr::null_mut(),
+            len: 0,
+            cap: 0,
+        };
+        assert_eq!(
+            unsafe {
+                ramdb_ffi_writer_torn_tail_info(
+                    w,
+                    &mut bytes,
+                    &mut uncommitted_only,
+                    &mut reason,
+                )
+            },
+            RamdbStatus::Ok
+        );
+        assert!(bytes > 0);
+        assert!(uncommitted_only);
+        assert!(reason.len > 0);
+        unsafe { ramdb_ffi_bytes_free(reason) };
+        unsafe { ramdb_ffi_writer_close(w) };
+
+        // Append corrupt trailing bytes to 0.log -> uncommitted_only must be false.
+        use std::io::Write;
+        let mut logs: Vec<_> = std::fs::read_dir(&dir.0)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|e| e == "log"))
+            .collect();
+        logs.sort();
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(logs.last().unwrap())
+            .unwrap();
+        f.write_all(&[0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02, 0x03])
+            .unwrap();
+        drop(f);
+
+        opts.full_fsync = false;
+        w = ptr::null_mut();
+        assert_eq!(
+            unsafe { ramdb_ffi_open(cpath.as_ptr(), &opts, &mut w) },
+            RamdbStatus::Ok
+        );
+        bytes = 0;
+        uncommitted_only = true;
+        reason = RamdbOwnedBytes {
+            ptr: ptr::null_mut(),
+            len: 0,
+            cap: 0,
+        };
+        assert_eq!(
+            unsafe {
+                ramdb_ffi_writer_torn_tail_info(
+                    w,
+                    &mut bytes,
+                    &mut uncommitted_only,
+                    &mut reason,
+                )
+            },
+            RamdbStatus::Ok
+        );
+        assert_eq!(bytes, 7);
+        assert!(!uncommitted_only);
+        assert!(reason.len > 0);
+        unsafe { ramdb_ffi_bytes_free(reason) };
+        unsafe { ramdb_ffi_writer_close(w) };
+    }
+
+    #[test]
+    fn snapshot_notice_rate_limits_failures_and_reports_recovery() {
+        let dir = TestDir::new("snap_notice");
+        let db = Database::open(&dir.0, Config::default()).unwrap();
+        let mut inner = WriterInner::new(db);
+
+        for i in 1..=5u64 {
+            inner.record_snapshot_result(Err(Error::Io(
+                std::io::Error::other("disk full"),
+            )));
+            let notice = inner.pending_notice.take();
+            if i == 1 || i == 2 || i == 4 {
+                let (is_err, msg) =
+                    notice.expect("expected rate-limited notice");
+                assert!(is_err);
+                assert!(msg.contains(&format!("consecutive={i}")));
+            } else {
+                assert!(notice.is_none(), "unexpected notice on failure {i}");
+            }
+        }
+
+        // Recovery after failures emits an info notice and resets counter.
+        inner.record_snapshot_result(Ok(SnapshotStats {
+            end_lsn: 1,
+            items: 0,
+            bytes_written: 0,
+        }));
+        let (is_err, msg) = inner
+            .pending_notice
+            .take()
+            .expect("expected recovery notice");
+        assert!(!is_err);
+        assert!(msg.contains("recovered after 5"));
+        assert_eq!(inner.consecutive_snapshot_failures, 0);
     }
 }

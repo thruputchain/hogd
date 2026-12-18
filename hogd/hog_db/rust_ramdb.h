@@ -7,6 +7,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <string>
 #include <string_view>
 #include <variant>
 #include <vector>
@@ -47,6 +48,17 @@ public:
   static RamdbBackend resolve_backend(std::optional<RamdbBackend> cli_backend);
 
   static std::string_view backend_name(RamdbBackend backend);
+
+  // Logs a startup warning when the Rust backend is selected because
+  // --ramdb-bytes / -H is currently ignored by Rust ramdb.
+  static void warn_if_unbounded_memory(RamdbBackend backend,
+                                       size_t configured_ram_bytes);
+
+  struct TornTailInfo {
+    uint64_t bytes_truncated{0};
+    bool uncommitted_only{false};
+    std::string reason;
+  };
 
   static HogDbStatus<std::unique_ptr<RustRamdb>>
   open(std::string_view path, size_t heap_size, int bucket_order = 0,
@@ -95,8 +107,12 @@ public:
   bool snapshot_recommended() const;
   size_t disk_bytes_written() const;
   uint64_t current_lsn() const;
+  TornTailInfo torn_tail_info() const;
   static void register_metrics();
 
+  // Scans all live entries in parallel. Callbacks run while holding a shard
+  // read lock and must not re-enter the database; on writable handles this
+  // reads through LatestReader and is consistent only while the writer is idle.
   void get_each_parallel(GetEachCallback fn,
                          size_t width = kDefaultParallelRangeWidth,
                          WorkerPool &pool = WorkerPool::get_default_pool());

@@ -1084,6 +1084,8 @@ main(int argc, char *argv[]) // NOLINT(bugprone-exception-escape)
   hogd::storage_engine = hogd::RustRamdb::resolve_backend(cli_storage_engine);
   std::println("storage engine: {}",
                hogd::RustRamdb::backend_name(hogd::storage_engine));
+  hogd::RustRamdb::warn_if_unbounded_memory(hogd::storage_engine,
+                                            hogd::heap_bytes_override);
 
   // RCQ benchmarks.
   if (cmd == "rcq" || cmd == "rcq_concurrent") {

@@ -159,6 +159,53 @@ public:
     return Database::check(path, heap_size).transform_error(to_hog_db_error);
   }
 
+  // Opens a writable database for normal startup:
+  // - Rust backend opens directly in a single pass (verifying the active
+  //   recovery chain and truncating any torn tail) and logs torn-tail details
+  //   keyed by reason (info for uncommitted chunks, warn for anything else).
+  // - C++ backend runs Database::check() to discover the highest valid LSN
+  //   before Database::open_lsn().
+  static HogDbStatus<RAMDB>
+  open_writable(std::string_view path, size_t heap_size, int bucket_order = 0,
+                size_t log_file_size_threshold = kDiskLogFileThreshold,
+                RamdbBackend backend = RustRamdb::default_backend())
+  {
+    if (backend == RamdbBackend::kRust) {
+      auto db = RustRamdb::open(path, heap_size, bucket_order,
+                                log_file_size_threshold);
+      if (!db) {
+        return db.error();
+      }
+      const uint64_t lsn = (*db)->current_lsn();
+      const RustRamdb::TornTailInfo torn = (*db)->torn_tail_info();
+      if (torn.bytes_truncated > 0) {
+        if (torn.uncommitted_only) {
+          info("database '{}' truncated {} bytes of uncommitted WAL tail at "
+               "LSN {} ({})",
+               path, torn.bytes_truncated, lsn, torn.reason);
+        }
+        else {
+          warn("database '{}' truncated {} bytes of torn WAL tail at LSN {} "
+               "({})",
+               path, torn.bytes_truncated, lsn, torn.reason);
+        }
+      }
+      info("database '{}' opened; current LSN is {}", path, lsn);
+      return RAMDB(std::move(*db));
+    }
+    auto lsn = Database::check(path, heap_size);
+    if (!lsn) {
+      return to_hog_db_error(lsn.error());
+    }
+    info("database '{}' passed integrity check; current LSN is {}", path, *lsn);
+    auto db = Database::open_lsn(path, *lsn, heap_size, bucket_order,
+                                 log_file_size_threshold);
+    if (!db) {
+      return to_hog_db_error(db.error());
+    }
+    return RAMDB(std::move(*db));
+  }
+
   static HogDbStatus<RAMDB> open_writable_at_verified_lsn(
       std::string_view path, uint64_t verified_lsn, size_t heap_size,
       int bucket_order = 0,

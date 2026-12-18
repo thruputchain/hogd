@@ -1077,28 +1077,11 @@ HogDbDAO
 HogDevnodeNode::open_db_backend() const
 {
   info("devnode storage engine: {}", RustRamdb::backend_name(storage_engine_));
-  std::uint64_t torn_tail_bytes = 0;
-  HogDbStatus<std::uint64_t> lsn = run_ramdb_open(ramdb_bytes_, [&] {
-    return RAMDB::verify_recoverable(dirs_.db.directory(), ramdb_bytes_,
-                                     &torn_tail_bytes, storage_engine_);
-  });
-  if (!lsn.has_value()) {
-    lsn.error().raise("ramdb integrity check failed for '{}'",
-                      dirs_.db.directory());
-  }
-  if (torn_tail_bytes > 0) {
-    warn(
-        "database '{}' has {} bytes of torn WAL tail that open() will truncate",
-        dirs_.db.directory(), torn_tail_bytes);
-  }
-  info("database '{}' passed integrity check; current LSN is {}",
-       dirs_.db.directory(), *lsn);
+  RustRamdb::warn_if_unbounded_memory(storage_engine_, ramdb_bytes_);
 
   HogDbStatus<RAMDB> ramdb = run_ramdb_open(ramdb_bytes_, [&] {
-    return RAMDB::open_writable_at_verified_lsn(dirs_.db.directory(), *lsn,
-                                                ramdb_bytes_, 0,
-                                                kDiskLogFileThreshold,
-                                                storage_engine_);
+    return RAMDB::open_writable(dirs_.db.directory(), ramdb_bytes_, 0,
+                                kDiskLogFileThreshold, storage_engine_);
   });
   if (!ramdb.has_value()) {
     ramdb.error().raise("ramdb open failed for '{}'", dirs_.db.directory());

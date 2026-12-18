@@ -1,11 +1,14 @@
 // Visibility and durability boundary tests across commit/sync paths.
 
 #include <gtest/gtest.h>
+// NOLINTNEXTLINE(modernize-deprecated-headers)
+#include <stdlib.h>
 #include <unistd.h>
 
 #include <array>
 #include <chrono>
 #include <cstddef>
+#include <cstdlib>
 #include <filesystem>
 #include <format>
 #include <fstream>
@@ -56,6 +59,7 @@
 #include "hogd/storage_cost/storage_cost_model.h"
 #include "x23/cleanup.h"
 #include "x23/serialize.h"
+#include "x23/tests/death_test.h"
 #include "x23/vec.h"
 
 namespace hogd {
@@ -112,17 +116,27 @@ make_consensus_value(BlockHeight height)
 struct CommitHarness {
   RamdbBackend backend;
   std::filesystem::path dir_path;
+  bool owns_dir{true};
   std::unique_ptr<RPCContext> ctx;
   std::unique_ptr<HogDbSchedRpc> sched;
   std::unique_ptr<HogDbGatewayRpc> gateway;
   std::unique_ptr<HogDbAuthRpc> auth;
   std::unique_ptr<HogDbExecutorRpc> exec;
 
-  explicit CommitHarness(RamdbBackend b) : backend(b)
+  explicit CommitHarness(
+      RamdbBackend b,
+      std::optional<std::filesystem::path> existing_dir = std::nullopt)
+    : backend(b)
   {
-    auto dir = Directory::open_temporary();
-    CHECK(dir.has_value());
-    dir_path = dir->get_path();
+    if (existing_dir.has_value()) {
+      dir_path = *existing_dir;
+      owns_dir = false;
+    }
+    else {
+      auto dir = Directory::open_temporary();
+      CHECK(dir.has_value());
+      dir_path = dir->get_path();
+    }
     auto db = RAMDB::open(dir_path.string(),
                           Database::estimate_heap_size(kTestRamBytes), 0,
                           kDiskLogFileThreshold, backend);
@@ -153,8 +167,10 @@ struct CommitHarness {
   ~CommitHarness()
   {
     close();
-    std::error_code ec;
-    std::filesystem::remove_all(dir_path, ec);
+    if (owns_dir) {
+      std::error_code ec;
+      std::filesystem::remove_all(dir_path, ec);
+    }
   }
 
   static ContractAddress treasury_addr() { return make_addr(0xFE); }
@@ -368,43 +384,55 @@ TEST_P(CommitSyncBoundaryTest, PausedSyncServesPublishedHeightAndLiveRows)
   EXPECT_EQ(commit_res.result(), DbSchedResult::DbSchedResultOK);
 }
 
-// Failed sync() rejects the commit RPC; restart recovers the prior height.
-TEST_P(CommitSyncBoundaryTest,
-       FailedSyncRejectsRpcAndRestartRecoversPriorHeight)
+// Failed sync() fail-stops the process so live readers cannot serve
+// non-durable state; restart recovers the prior committed height.
+TEST_P(CommitSyncBoundaryTest, FailedSyncFailStopsAndRestartRecoversPriorHeight)
 {
+  GTEST_FLAG_SET(death_test_style, "threadsafe");
+
   const ContractAddress addr = make_addr(2);
-  CommitHarness h(GetParam());
-  h.commit_genesis(addr, 1000);
-  const BlockID block1_id = h.prepare_block1(addr, 1500);
+  const RamdbBackend backend = GetParam();
 
-  h.ctx->get_db().get_ramdb().set_sync_hook_for_test(
-      []() -> std::optional<HogDbStatus<uint64_t>> {
-        return HogDbError(HogDbCode::kIO);
-      });
+  // Pass the temp directory across threadsafe death-test re-exec so the parent
+  // can verify on-disk recovery of the directory where the child died.
+  static constexpr const char *kDirEnv = "HOGD_TEST_SYNC_FAIL_DIR";
+  std::optional<Directory> owned_dir;
+  std::filesystem::path dir_path;
+  const char *env_dir = std::getenv(kDirEnv);
+  if (env_dir != nullptr && env_dir[0] != '\0') {
+    dir_path = env_dir;
+  }
+  else {
+    auto dir = Directory::open_temporary();
+    ASSERT_TRUE(dir.has_value());
+    dir_path = dir->get_path();
+    owned_dir = std::move(*dir);
+    ASSERT_EQ(::setenv(kDirEnv, dir_path.c_str(), /*overwrite=*/1), 0);
+  }
+  x23::Defer clear_env([&] {
+    if (owned_dir.has_value()) {
+      ::unsetenv(kDirEnv);
+    }
+  });
 
-  auto commit_res =
-      h.sched->dbsched_commit_snapshot(block1_id, make_consensus_value(1))();
-  EXPECT_EQ(commit_res.result(), DbSchedResult::DbSchedResultError);
-
-  // Live tip and map were already updated before sync() ran.
-  EXPECT_EQ(h.ctx->get_tip().value.proposal_header.block_height, 1);
-  auto live_bal = h.ctx->get_db().read_address_balance(addr);
-  ASSERT_TRUE(live_bal.has_value());
-  EXPECT_EQ(*live_bal, int128_t{2500});
-
-  // Close before inspecting on-disk recovery (no live double-open).
-  h.close();
-
-  auto check_lsn =
-      RAMDB::verify(h.dir_path.string(),
-                    Database::estimate_heap_size(kTestRamBytes), GetParam());
-  ASSERT_TRUE(check_lsn.has_value());
-  EXPECT_EQ(*check_lsn, 1U);
+  X23_EXPECT_DEATH(
+      {
+        CommitHarness h(backend, dir_path);
+        h.commit_genesis(addr, 1000);
+        const BlockID block1_id = h.prepare_block1(addr, 1500);
+        h.ctx->get_db().get_ramdb().set_sync_hook_for_test(
+            []() -> std::optional<HogDbStatus<uint64_t>> {
+              return HogDbError(HogDbCode::kIO);
+            });
+        (void)h.sched->dbsched_commit_snapshot(block1_id,
+                                               make_consensus_value(1))();
+      },
+      "failed to sync committed block");
 
   auto reopened =
-      RAMDB::open_read_only_at_lsn(h.dir_path.string(), *check_lsn,
-                                   Database::estimate_heap_size(kTestRamBytes),
-                                   0, kDiskLogFileThreshold, GetParam());
+      RAMDB::open_writable(dir_path.string(),
+                           Database::estimate_heap_size(kTestRamBytes), 0,
+                           kDiskLogFileThreshold, backend);
   ASSERT_TRUE(reopened.has_value());
   HogDbDAO recovered(std::move(*reopened));
   auto rec_tip = recovered.read_dbtip();
@@ -934,6 +962,67 @@ TEST(CommitSyncBoundaryRustTest,
       4);
   ASSERT_FALSE(rp.has_value());
   EXPECT_EQ(rp.error().code(), HogDbCode::kNotFound);
+}
+
+// Rejects non-empty directories without recognized Rust ramdb files (such as a
+// C++ snapshot-only directory) so Rust cannot silently open them as LSN 0.
+TEST(CommitSyncBoundaryRustTest,
+     RustBackendRejectsAmbiguousNonEmptyDirectoriesAndOpensSinglePass)
+{
+  auto tmp_root = Directory::open_temporary();
+  ASSERT_TRUE(tmp_root.has_value());
+  const std::filesystem::path root_path(tmp_root->get_path());
+
+  // C++ snapshot-only directory ({begin}-{end}.snap) must fail closed.
+  const std::filesystem::path cpp_snap_dir = root_path / "cpp_snap_only";
+  std::filesystem::create_directories(cpp_snap_dir);
+  {
+    std::ofstream out(cpp_snap_dir / "0-5.snap", std::ios::binary);
+    ASSERT_TRUE(out);
+    out << "not-a-rust-db";
+  }
+  auto cpp_snap_open =
+      RAMDB::open_writable(cpp_snap_dir.string(),
+                           Database::estimate_heap_size(kTestRamBytes), 0,
+                           kDiskLogFileThreshold, RamdbBackend::kRust);
+  ASSERT_FALSE(cpp_snap_open.has_value());
+  EXPECT_EQ(cpp_snap_open.error().code(), HogDbCode::kCorruption);
+
+  // Arbitrary non-empty directory must also fail closed.
+  const std::filesystem::path stray_dir = root_path / "stray_files";
+  std::filesystem::create_directories(stray_dir);
+  {
+    std::ofstream out(stray_dir / "notes.txt");
+    ASSERT_TRUE(out);
+    out << "unrelated";
+  }
+  auto stray_open =
+      RAMDB::open_writable(stray_dir.string(),
+                           Database::estimate_heap_size(kTestRamBytes), 0,
+                           kDiskLogFileThreshold, RamdbBackend::kRust);
+  ASSERT_FALSE(stray_open.has_value());
+  EXPECT_EQ(stray_open.error().code(), HogDbCode::kCorruption);
+
+  // Empty directory opens cleanly in a single pass, and reopening a LOCK-only
+  // empty directory also succeeds.
+  const std::filesystem::path empty_dir = root_path / "empty_rust_dir";
+  std::filesystem::create_directories(empty_dir);
+  {
+    auto db =
+        RAMDB::open_writable(empty_dir.string(),
+                             Database::estimate_heap_size(kTestRamBytes), 0,
+                             kDiskLogFileThreshold, RamdbBackend::kRust);
+    ASSERT_TRUE(db.has_value());
+    EXPECT_TRUE(db->is_rust());
+  }
+  {
+    auto reopened =
+        RAMDB::open_writable(empty_dir.string(),
+                             Database::estimate_heap_size(kTestRamBytes), 0,
+                             kDiskLogFileThreshold, RamdbBackend::kRust);
+    ASSERT_TRUE(reopened.has_value());
+    EXPECT_TRUE(reopened->is_rust());
+  }
 }
 
 } // namespace

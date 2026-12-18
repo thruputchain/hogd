@@ -91,31 +91,16 @@ hog_db_init(std::string_view path, size_t ram_bytes,
   info("PORT hog_db.metrics={}", actual_metrics_port);
 
   info("hog_db storage engine: {}", RustRamdb::backend_name(storage_engine));
+  RustRamdb::warn_if_unbounded_memory(storage_engine, ram_bytes);
 
-  // check the database's integrity and find the highest valid LSN.
-  uint64_t torn_tail_bytes = 0;
-  HogDbStatus<uint64_t> lsn =
-      RAMDB::verify_recoverable(path, ram_bytes, &torn_tail_bytes,
-                                storage_engine);
-  if (!lsn) {
-    critical("Database check failed: path '{}', {}", path, lsn.error());
-    return EXIT_FAILURE;
-  }
-  if (torn_tail_bytes > 0) {
-    warn(
-        "database '{}' has {} bytes of torn WAL tail that open() will truncate",
-        path, torn_tail_bytes);
-  }
-  info("database '{}' passed integrity check; current LSN is {}", path, *lsn);
-
-  // create the database, loading up to the highest valid LSN.
+  // Open the database, verifying recovery integrity and loading up to the
+  // highest valid LSN.
   // TODO(abelay): When sharding is supported, this will become a separate step.
   HogDbStatus<RAMDB> ramdb =
-      RAMDB::open_writable_at_verified_lsn(path, *lsn, ram_bytes, 0,
-                                           kDiskLogFileThreshold,
-                                           storage_engine);
+      RAMDB::open_writable(path, ram_bytes, 0, kDiskLogFileThreshold,
+                           storage_engine);
   if (!ramdb) {
-    critical("Could not create database: path '{}', {}", path, ramdb.error());
+    critical("Could not open database: path '{}', {}", path, ramdb.error());
     return EXIT_FAILURE;
   }
   ramdb->register_metrics();

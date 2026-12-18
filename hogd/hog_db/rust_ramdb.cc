@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <charconv>
 #include <cstddef>
 #include <cstdlib>
 #include <exception>
@@ -42,6 +43,7 @@ make_open_options(size_t heap_size, int bucket_order,
                   size_t log_file_size_threshold)
 {
   RamdbOpenOptions opts{};
+  // Currently ignored by Rust ramdb (warned once at startup).
   opts.heap_bytes = heap_size;
   if (bucket_order > 0 && bucket_order < 32) {
     opts.initial_buckets = size_t{1} << static_cast<unsigned>(bucket_order);
@@ -130,6 +132,54 @@ scan_trampoline(void *ctx_raw, const uint8_t *key_ptr, size_t key_len,
   }
 }
 
+std::string
+owned_bytes_to_string(RamdbOwnedBytes bytes)
+{
+  OwnedRustBytesGuard guard(bytes);
+  if (bytes.len == 0 || bytes.ptr == nullptr) {
+    return {};
+  }
+  return std::string(reinterpret_cast<const char *>(bytes.ptr), bytes.len);
+}
+
+std::string
+take_last_error()
+{
+  return owned_bytes_to_string(ramdb_ffi_last_error_message());
+}
+
+std::string_view
+status_name(RamdbStatus st)
+{
+  switch (st) {
+  case RamdbStatus::Ok:
+    return "Ok";
+  case RamdbStatus::NotFound:
+    return "NotFound";
+  case RamdbStatus::TypeMismatch:
+    return "TypeMismatch";
+  case RamdbStatus::TooBig:
+    return "TooBig";
+  case RamdbStatus::NoMemory:
+    return "NoMemory";
+  case RamdbStatus::Internal:
+    return "Internal";
+  case RamdbStatus::Io:
+    return "Io";
+  case RamdbStatus::Corruption:
+    return "Corruption";
+  case RamdbStatus::Busy:
+    return "Busy";
+  case RamdbStatus::Poisoned:
+    return "Poisoned";
+  case RamdbStatus::InvalidArg:
+    return "InvalidArg";
+  case RamdbStatus::Locked:
+    return "Locked";
+  }
+  return "Unknown";
+}
+
 HogDbError
 rust_status_to_hog_db_error(RamdbStatus st)
 {
@@ -157,6 +207,128 @@ rust_status_to_hog_db_error(RamdbStatus st)
     return HogDbError(HogDbCode::kBusy);
   }
   return HogDbError(HogDbCode::kInternal);
+}
+
+HogDbError
+log_and_map_error(RamdbStatus st, std::string_view op,
+                  std::string_view pre_captured_msg = {})
+{
+  if (st == RamdbStatus::NotFound || st == RamdbStatus::TypeMismatch ||
+      st == RamdbStatus::Busy) {
+    return rust_status_to_hog_db_error(st);
+  }
+  std::string owned;
+  std::string_view detail = pre_captured_msg;
+  if (detail.empty()) {
+    owned = take_last_error();
+    detail = owned;
+  }
+  if (!detail.empty()) {
+    error("ramdb {} failed ({}): {}", op, status_name(st), detail);
+  }
+  else {
+    error("ramdb {} failed ({})", op, status_name(st));
+  }
+  return rust_status_to_hog_db_error(st);
+}
+
+void
+log_snapshot_notice(const RamdbWriter *writer)
+{
+  bool is_error = false;
+  RamdbOwnedBytes msg_bytes{};
+  if (!ramdb_ffi_take_snapshot_notice(writer, &is_error, &msg_bytes)) {
+    return;
+  }
+  std::string msg = owned_bytes_to_string(msg_bytes);
+  if (msg.empty()) {
+    return;
+  }
+  if (is_error) {
+    error("{}", msg);
+  }
+  else {
+    info("{}", msg);
+  }
+}
+
+bool
+is_canonical_u64(std::string_view s)
+{
+  if (s.empty()) {
+    return false;
+  }
+  if (s.size() > 1 && s[0] == '0') {
+    return false;
+  }
+  uint64_t val = 0;
+  const auto [ptr, ec] = std::from_chars(s.data(), s.data() + s.size(), val);
+  return ec == std::errc{} && ptr == s.data() + s.size();
+}
+
+bool
+is_rust_ramdb_data_file(std::string_view name)
+{
+  if (name.ends_with(".log")) {
+    return is_canonical_u64(name.substr(0, name.size() - 4));
+  }
+  if (name.ends_with(".snap")) {
+    return is_canonical_u64(name.substr(0, name.size() - 5));
+  }
+  return false;
+}
+
+// Rejects non-empty directories that contain no recognized Rust ramdb files
+// ({n}.log / {n}.snap), preventing Rust ramdb from silently opening a C++
+// snapshot-only directory ({begin}-{end}.snap) or an unrelated path as LSN 0.
+HogDbStatus<void>
+validate_rust_data_dir(std::string_view path)
+{
+  std::error_code ec;
+  const std::filesystem::path dir(path);
+  if (!std::filesystem::exists(dir, ec)) {
+    if (ec) {
+      error("failed to inspect ramdb directory '{}': {}", path, ec.message());
+      return HogDbError(HogDbCode::kIO);
+    }
+    return {};
+  }
+  if (!std::filesystem::is_directory(dir, ec) || ec) {
+    error("ramdb path '{}' is not a directory", path);
+    return HogDbError(HogDbCode::kIO);
+  }
+
+  bool has_entries = false;
+  bool has_rust_data_file = false;
+  bool only_lock = true;
+  for (const auto &entry : std::filesystem::directory_iterator(dir, ec)) {
+    if (ec) {
+      error("failed to read ramdb directory '{}': {}", path, ec.message());
+      return HogDbError(HogDbCode::kIO);
+    }
+    has_entries = true;
+    const std::string name = entry.path().filename().string();
+    if (name != "LOCK") {
+      only_lock = false;
+    }
+    std::error_code file_ec;
+    if (entry.is_regular_file(file_ec) && !file_ec &&
+        is_rust_ramdb_data_file(name)) {
+      has_rust_data_file = true;
+    }
+  }
+  if (ec) {
+    error("failed to iterate ramdb directory '{}': {}", path, ec.message());
+    return HogDbError(HogDbCode::kIO);
+  }
+
+  if (has_entries && !has_rust_data_file && !only_lock) {
+    error("refusing to open non-empty directory '{}' with Rust ramdb: no "
+          "recognized Rust ramdb .log/.snap files found",
+          path);
+    return HogDbError(HogDbCode::kCorruption);
+  }
+  return {};
 }
 
 } // namespace
@@ -215,6 +387,24 @@ RustRamdb::resolve_backend(std::optional<RamdbBackend> cli_backend)
   return cli_backend.has_value() ? *cli_backend : default_backend();
 }
 
+void
+RustRamdb::warn_if_unbounded_memory(RamdbBackend backend,
+                                    size_t configured_ram_bytes)
+{
+  if (backend != RamdbBackend::kRust) {
+    return;
+  }
+  if (configured_ram_bytes > 0) {
+    warn("Rust ramdb backend ignores --ramdb-bytes/-H ({} bytes requested); "
+         "memory usage is currently uncapped",
+         configured_ram_bytes);
+  }
+  else {
+    warn("Rust ramdb backend has no configured memory cap; memory usage is "
+         "currently uncapped");
+  }
+}
+
 RustRamdb::RustRamdb(RamdbWriter *writer, RamdbLatestReader *reader)
   : handle_(Writable{.writer = writer, .reader = reader})
 {
@@ -231,19 +421,23 @@ HogDbStatus<std::unique_ptr<RustRamdb>>
 RustRamdb::open(std::string_view path, size_t heap_size, int bucket_order,
                 size_t log_file_size_threshold)
 {
+  if (auto dir_ok = validate_rust_data_dir(path); !dir_ok) {
+    return dir_ok.error();
+  }
   std::string path_str(path);
   RamdbOpenOptions opts =
       make_open_options(heap_size, bucket_order, log_file_size_threshold);
   RamdbWriter *writer = nullptr;
   RamdbStatus st = ramdb_ffi_open(path_str.c_str(), &opts, &writer);
   if (st != RamdbStatus::Ok) {
-    return rust_status_to_hog_db_error(st);
+    return log_and_map_error(st, "open");
   }
   RamdbLatestReader *reader = nullptr;
   st = ramdb_ffi_writer_latest_reader(writer, &reader);
   if (st != RamdbStatus::Ok) {
+    std::string detail = take_last_error();
     ramdb_ffi_writer_close(writer);
-    return rust_status_to_hog_db_error(st);
+    return log_and_map_error(st, "writer_latest_reader", detail);
   }
   return std::unique_ptr<RustRamdb>(new RustRamdb(writer, reader));
 }
@@ -252,6 +446,9 @@ HogDbStatus<std::unique_ptr<RustRamdb>>
 RustRamdb::open_truncate(std::string_view path, uint64_t lsn, size_t heap_size,
                          int bucket_order, size_t log_file_size_threshold)
 {
+  if (auto dir_ok = validate_rust_data_dir(path); !dir_ok) {
+    return dir_ok.error();
+  }
   std::string path_str(path);
   RamdbOpenOptions opts =
       make_open_options(heap_size, bucket_order, log_file_size_threshold);
@@ -259,13 +456,14 @@ RustRamdb::open_truncate(std::string_view path, uint64_t lsn, size_t heap_size,
   RamdbStatus st =
       ramdb_ffi_open_truncate(path_str.c_str(), lsn, &opts, &writer);
   if (st != RamdbStatus::Ok) {
-    return rust_status_to_hog_db_error(st);
+    return log_and_map_error(st, "open_truncate");
   }
   RamdbLatestReader *reader = nullptr;
   st = ramdb_ffi_writer_latest_reader(writer, &reader);
   if (st != RamdbStatus::Ok) {
+    std::string detail = take_last_error();
     ramdb_ffi_writer_close(writer);
-    return rust_status_to_hog_db_error(st);
+    return log_and_map_error(st, "writer_latest_reader", detail);
   }
   return std::unique_ptr<RustRamdb>(new RustRamdb(writer, reader));
 }
@@ -274,13 +472,16 @@ HogDbStatus<std::unique_ptr<RustRamdb>>
 RustRamdb::open_at_lsn(std::string_view path, uint64_t lsn, size_t heap_size,
                        int bucket_order, size_t log_file_size_threshold)
 {
+  if (auto dir_ok = validate_rust_data_dir(path); !dir_ok) {
+    return dir_ok.error();
+  }
   std::string path_str(path);
   RamdbOpenOptions opts =
       make_open_options(heap_size, bucket_order, log_file_size_threshold);
   RamdbReadOnly *ro = nullptr;
   RamdbStatus st = ramdb_ffi_open_at_lsn(path_str.c_str(), lsn, &opts, &ro);
   if (st != RamdbStatus::Ok) {
-    return rust_status_to_hog_db_error(st);
+    return log_and_map_error(st, "open_at_lsn");
   }
   return std::unique_ptr<RustRamdb>(new RustRamdb(ro));
 }
@@ -288,11 +489,14 @@ RustRamdb::open_at_lsn(std::string_view path, uint64_t lsn, size_t heap_size,
 HogDbStatus<uint64_t>
 RustRamdb::verify_strict(std::string_view path)
 {
+  if (auto dir_ok = validate_rust_data_dir(path); !dir_ok) {
+    return dir_ok.error();
+  }
   std::string path_str(path);
   uint64_t lsn = 0;
   RamdbStatus st = ramdb_ffi_verify_strict(path_str.c_str(), &lsn);
   if (st != RamdbStatus::Ok) {
-    return rust_status_to_hog_db_error(st);
+    return log_and_map_error(st, "verify_strict");
   }
   return lsn;
 }
@@ -311,12 +515,15 @@ RustRamdb::verify_recoverable(std::string_view path,
     }
     return uint64_t{0};
   }
+  if (auto dir_ok = validate_rust_data_dir(path); !dir_ok) {
+    return dir_ok.error();
+  }
   std::string path_str(path);
   uint64_t lsn = 0;
   RamdbStatus st =
       ramdb_ffi_verify_recoverable(path_str.c_str(), &lsn, out_torn_tail_bytes);
   if (st != RamdbStatus::Ok) {
-    return rust_status_to_hog_db_error(st);
+    return log_and_map_error(st, "verify_recoverable");
   }
   return lsn;
 }
@@ -324,6 +531,8 @@ RustRamdb::verify_recoverable(std::string_view path,
 RustRamdb::~RustRamdb()
 {
   if (auto *w = std::get_if<Writable>(&handle_)) {
+    ramdb_ffi_writer_drain_snapshot(w->writer);
+    log_snapshot_notice(w->writer);
     ramdb_ffi_latest_reader_close(w->reader);
     ramdb_ffi_writer_close(w->writer);
   }
@@ -347,7 +556,7 @@ RustRamdb::get(std::span<const std::byte> key)
                                 key.size(), &tag, &val);
   }
   if (st != RamdbStatus::Ok) {
-    return rust_status_to_hog_db_error(st);
+    return log_and_map_error(st, "get");
   }
   return DBItem{.type = tag, .value = owned_bytes_to_span(val)};
 }
@@ -369,7 +578,7 @@ RustRamdb::get_if_type(std::span<const std::byte> key, uint8_t type,
                                               val_out.size());
   }
   if (st != RamdbStatus::Ok) {
-    return rust_status_to_hog_db_error(st);
+    return log_and_map_error(st, "get_if_type");
   }
   return {};
 }
@@ -388,7 +597,7 @@ RustRamdb::get_if_type(std::span<const std::byte> key, uint8_t type)
                                         key.size(), type, &val);
   }
   if (st != RamdbStatus::Ok) {
-    return rust_status_to_hog_db_error(st);
+    return log_and_map_error(st, "get_if_type");
   }
   return owned_bytes_to_span(val);
 }
@@ -407,7 +616,7 @@ RustRamdb::get_size(std::span<const std::byte> key)
                                      key.size(), &sz);
   }
   if (st != RamdbStatus::Ok) {
-    return rust_status_to_hog_db_error(st);
+    return log_and_map_error(st, "get_size");
   }
   return sz;
 }
@@ -426,7 +635,7 @@ RustRamdb::get_type(std::span<const std::byte> key)
                                      key.size(), &tag);
   }
   if (st != RamdbStatus::Ok) {
-    return rust_status_to_hog_db_error(st);
+    return log_and_map_error(st, "get_type");
   }
   return tag;
 }
@@ -442,7 +651,7 @@ RustRamdb::put(std::span<const std::byte> key, uint8_t type,
                     key.size(), type,
                     reinterpret_cast<const uint8_t *>(val.data()), val.size());
   if (st != RamdbStatus::Ok) {
-    return rust_status_to_hog_db_error(st);
+    return log_and_map_error(st, "put");
   }
   return {};
 }
@@ -456,7 +665,7 @@ RustRamdb::remove(std::span<const std::byte> key)
       ramdb_ffi_remove(w->writer, reinterpret_cast<const uint8_t *>(key.data()),
                        key.size());
   if (st != RamdbStatus::Ok) {
-    return rust_status_to_hog_db_error(st);
+    return log_and_map_error(st, "remove");
   }
   return {};
 }
@@ -467,6 +676,7 @@ struct ParallelApplyCtx {
   const std::vector<std::vector<MaterializedChange>> *vecs;
   WorkerPool *pool;
   std::atomic<RamdbStatus> first_err{RamdbStatus::Ok};
+  std::string first_err_msg;
   std::exception_ptr eptr;
 };
 
@@ -502,9 +712,12 @@ parallel_apply_trampoline(const RamdbParallelWriter *pw, void *ctx_raw) noexcept
         }
         }
         if (st != RamdbStatus::Ok) {
+          std::string msg = take_last_error();
           RamdbStatus expected = RamdbStatus::Ok;
-          ctx->first_err.compare_exchange_strong(expected, st,
-                                                 std::memory_order_acq_rel);
+          if (ctx->first_err.compare_exchange_strong(
+                  expected, st, std::memory_order_acq_rel)) {
+            ctx->first_err_msg = std::move(msg);
+          }
           return;
         }
       }
@@ -554,7 +767,7 @@ RustRamdb::apply_partitions(
     std::rethrow_exception(ctx.eptr);
   }
   if (st != RamdbStatus::Ok) {
-    return rust_status_to_hog_db_error(st);
+    return log_and_map_error(st, "apply_partitions", ctx.first_err_msg);
   }
   return {};
 }
@@ -567,8 +780,11 @@ RustRamdb::sync()
   uint64_t lsn = 0;
   RamdbStatus st = ramdb_ffi_sync(w->writer, &lsn);
   if (st != RamdbStatus::Ok) {
-    return rust_status_to_hog_db_error(st);
+    std::string detail = take_last_error();
+    log_snapshot_notice(w->writer);
+    return log_and_map_error(st, "sync", detail);
   }
+  log_snapshot_notice(w->writer);
   return lsn;
 }
 
@@ -580,8 +796,11 @@ RustRamdb::sync_and_snapshot()
   uint64_t lsn = 0;
   RamdbStatus st = ramdb_ffi_sync_and_snapshot(w->writer, &lsn);
   if (st != RamdbStatus::Ok) {
-    return rust_status_to_hog_db_error(st);
+    std::string detail = take_last_error();
+    log_snapshot_notice(w->writer);
+    return log_and_map_error(st, "sync_and_snapshot", detail);
   }
+  log_snapshot_notice(w->writer);
   return lsn;
 }
 
@@ -590,7 +809,9 @@ RustRamdb::snapshot_recommended() const
 {
   const auto *w = std::get_if<Writable>(&handle_);
   CHECK(w != nullptr);
-  return ramdb_ffi_snapshot_recommended(w->writer);
+  const bool rec = ramdb_ffi_snapshot_recommended(w->writer);
+  log_snapshot_notice(w->writer);
+  return rec;
 }
 
 size_t
@@ -608,6 +829,25 @@ RustRamdb::current_lsn() const
     return ramdb_ffi_current_lsn(w->writer);
   }
   return ramdb_ffi_readonly_loaded_lsn(std::get<ReadOnly>(handle_).ro);
+}
+
+RustRamdb::TornTailInfo
+RustRamdb::torn_tail_info() const
+{
+  const auto *w = std::get_if<Writable>(&handle_);
+  CHECK(w != nullptr);
+  uint64_t bytes = 0;
+  bool uncommitted_only = false;
+  RamdbOwnedBytes reason_bytes{};
+  RamdbStatus st =
+      ramdb_ffi_writer_torn_tail_info(w->writer, &bytes, &uncommitted_only,
+                                      &reason_bytes);
+  CHECK(st == RamdbStatus::Ok);
+  return TornTailInfo{
+      .bytes_truncated = bytes,
+      .uncommitted_only = uncommitted_only,
+      .reason = owned_bytes_to_string(reason_bytes),
+  };
 }
 
 void
