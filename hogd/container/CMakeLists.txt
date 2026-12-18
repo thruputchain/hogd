@@ -7,6 +7,7 @@ add_executable(
   synchronized_map_test.cc
   concurrent_map_test.cc
   concurrent_set_test.cc
+  bump_allocator_test.cc
 )
 target_link_libraries(
   container_test

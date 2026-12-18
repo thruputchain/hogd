@@ -1,9 +1,11 @@
 #pragma once
 
 #include <cstddef>
+#include <cstring>
+#include <memory>
+#include <span>
 #include <utility>
 
-#include "hogd/base/span.h"
 #include "hogd/base/types.h"
 #include "hogd/hog_db/item_change.h"
 #include "hogd/hog_db/item_lock/concepts.h"
@@ -14,9 +16,32 @@ namespace hogd {
 
 class BytestringLock {
 public:
-  BytestringLock(OwningSpan<const std::byte> bytestring)
-    : bytestring_(std::move(bytestring))
-  {}
+  // Owns a copy of the bytes until the lock's first commit (see publish()),
+  // freed with the lock if every holder rolls back.
+  explicit BytestringLock(std::span<const std::byte> bytestring)
+    : owned_(bytestring.empty() ? nullptr
+                                : std::make_unique_for_overwrite<std::byte[]>(
+                                      bytestring.size())),
+      bytestring_(owned_.get(), bytestring.size())
+  {
+    if (!bytestring.empty()) {
+      std::memcpy(owned_.get(), bytestring.data(), bytestring.size());
+    }
+  }
+
+  // On the lock's first commit, ItemLock copies the committing change's bytes,
+  // which match the lock's, into the block's arena, without its mutex held...
+  static std::span<const std::byte>
+  copy_for_publication(const Bytes &change, const LockContext &ctx);
+
+  // ...then switches the lock to that copy under its mutex, before readers
+  // stop taking it. Returns the owned copy for the caller to free once it has
+  // released the mutex; afterwards the lock owns nothing.
+  std::unique_ptr<std::byte[]> publish(std::span<const std::byte> committed)
+  {
+    bytestring_ = committed;
+    return std::move(owned_);
+  }
 
   using change_type = Bytes;
 
@@ -47,7 +72,8 @@ public:
                                             ChangeSet &changes) const;
 
 private:
-  const OwningSpan<const std::byte> bytestring_;
+  std::unique_ptr<std::byte[]> owned_;
+  std::span<const std::byte> bytestring_;
 };
 
 static_assert(item_lock<BytestringLock>);

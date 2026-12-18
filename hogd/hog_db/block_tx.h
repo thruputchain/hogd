@@ -164,10 +164,12 @@ private:
   const BlockExecutionMode mode_;
   const NetworkConfigParams params_;
 
-  // A LockContext for [key] in this block.
-  LockContext lock_context(const ItemKey &key) const
+  // A LockContext for [key] in this block. Committing a change to item_locks_
+  // passes its arena (see LockContext::arena).
+  LockContext lock_context(const ItemKey &key,
+                           ValueArena *arena = nullptr) const
   {
-    return {&db_, block_height_, key, &cost_model_, &params_};
+    return {&db_, block_height_, key, &cost_model_, &params_, arena};
   }
 
   HogDbStatus<void> stage_locks(ChangeSet &changes, WorkerPool &pool);
