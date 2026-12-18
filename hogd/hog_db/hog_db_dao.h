@@ -318,7 +318,7 @@ public:
   void register_metrics()
   {
     if (rust_db_) {
-      rust_db_->register_metrics();
+      RustRamdb::register_metrics();
       return;
     }
     if (db_) {

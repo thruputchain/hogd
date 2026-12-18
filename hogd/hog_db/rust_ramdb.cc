@@ -5,7 +5,6 @@
 #include <algorithm>
 #include <atomic>
 #include <cstddef>
-#include <cstdint>
 #include <cstdlib>
 #include <exception>
 #include <filesystem>
@@ -14,6 +13,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -21,12 +21,12 @@
 #include "hogd/base/log.h"
 #include "hogd/base/os.h"
 #include "hogd/base/span.h"
+#include "hogd/base/types.h"
 #include "hogd/base/worker_pool.h"
 #include "hogd/hog_db/materialized_change.h"
 #include "hogd/hog_db/status.h"
 #include "hogd/metrics/metrics.h"
 #include "hogd/metrics/shared.h"
-#include "hogd/ramdb/constants.h"
 #include "hogd/ramdb/db.h"
 #include "hogd/ramdb/db_status.h"
 #include "hogd/rust/ramdb_ffi/bindings.h"

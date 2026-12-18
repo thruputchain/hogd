@@ -175,7 +175,8 @@ struct CommitHarness {
         ctx->get_db().write_address_average_native_token_age(age).has_value());
   }
 
-  void commit_genesis(ContractAddress const &addr, int128_t initial_balance)
+  void commit_genesis(ContractAddress const &addr,
+                      int128_t initial_balance) const
   {
     fund_genesis_account(addr, initial_balance);
     fund_genesis_account(treasury_addr(), int128_t{10'000'000});
