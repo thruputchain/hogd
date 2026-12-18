@@ -31,12 +31,13 @@
 #include "hogd/hog_exec/runtime/item/database_proxy.h"
 #include "hogd/hog_exec/runtime/item/storage_snapshot_cache.h"
 #include "hogd/hog_exec/runtime/native_contract_test_framework.h"
-#include "hogd/hog_exec/runtime/prepared_contract.h"
 #include "hogd/hog_exec/runtime/runtime.h"
 #include "hogd/hog_exec/runtime/runtime_exports.h"
 #include "hogd/hog_exec/runtime/rv32/gas_calibration/provenance.h"
 #include "hogd/hog_exec/runtime/rv32/host.h"
 #include "hogd/hog_exec/runtime/rv32/program.h"
+#include "hogd/hog_exec/runtime/rv32/rv32_contract.h"
+#include "hogd/hog_exec/runtime/rv32/test_artifact_builder.h"
 #include "hogd/hog_exec/runtime/rv32/test_program_builder.h"
 #include "hogd/hog_exec/runtime/rv32/threaded_machine.h"
 #include "hogd/hog_exec/runtime/syscall_entry.h"
@@ -66,6 +67,7 @@ namespace hogd {
 namespace {
 
 constexpr uint64_t kPlentyOfGas = 1'000'000'000;
+constexpr uint64_t kInvokeChildGasLimit = 1'000'000;
 constexpr uint32_t kGuestMemoryBytes = rv32::kDefaultMaxMemoryBytes;
 // Output pointers the guest hands the syscall. Two, because GetCalldataLen
 // writes through two.
@@ -402,26 +404,6 @@ constexpr uint64_t kColdPoolKeys = uint64_t{1} << 18;
 constexpr size_t kHogDbHeapBytes = size_t{1} << 30;
 constexpr int64_t kColdIterations = 20000;
 
-// These benchmarks do not invoke child contracts. Abort an unexpected build
-// request so a new benchmark cannot silently measure a stub runtime.
-class NoChildRuntimeContext final : public RuntimeContext {
-public:
-  InvokeErrorCode verify_contract(
-      Contract const & /*contract*/, NetworkConfigParams const & /*params*/,
-      PreparedContract & /*out*/,
-      std::optional<ContractRejectCode> & /*rejection*/) const override
-  {
-    std::abort();
-  }
-
-  x23::Async<SystemStatus<std::unique_ptr<Runtime>>>
-  make_new_runtime(DeployedContract const & /*deployed_contract*/,
-                   SystemCallHandler * /*syscall_handler*/) const override
-  {
-    std::abort();
-  }
-};
-
 // NativeContractTestFramework starts a real hog_db and opens a block. Warm
 // rows use frame/cache state; the cold row reaches the database while timed.
 class SyscallBenchFixture {
@@ -527,6 +509,35 @@ public:
   // The child frame the frame-payload copy rows read calldata in, or that
   // leaves its return buffer in the fixture's inner frame.
   static ContractAddress copy_address() { return make_address(0x60); }
+
+  ContractAddress deploy_calldata_length_child()
+  {
+    // GetCalldataLen writes the length at 0 and the token count at 4.
+    // Return only the length so the child's work stays fixed across sizes.
+    using rv32::test_program::addi;
+    constexpr uint32_t kEcall = 0x73;
+    const std::array words{addi(10, 0,
+                                std::to_underlying(SyscallNo::kGetCalldataLen)),
+                           addi(11, 0, 0),
+                           addi(12, 0, 4),
+                           kEcall,
+                           addi(10, 0, std::to_underlying(SyscallNo::kReturn)),
+                           addi(11, 0, 0),
+                           addi(12, 0, 4),
+                           addi(13, 0, 0),
+                           addi(14, 0, 0),
+                           addi(15, 0, 0),
+                           kEcall};
+    auto contract = std::make_shared<Contract>(ContractType::kRv32);
+    contract->rv32_contract().data.append_range(
+        rv32::test_artifact::build_artifact(words, std::array<uint8_t, 1>{0},
+                                            kGuestMemoryBytes - 1));
+    auto address = make_address(0x61);
+    framework_.write_contract(contract);
+    framework_.write_deployment(address, contract);
+    framework_.setup_grant_storage_token(address, 1'000'000'000);
+    return address;
+  }
 
   // Return admission failures to the benchmark so one invalid depth or
   // reentrance case fails its row without truncating the whole JSON output.
@@ -649,10 +660,9 @@ private:
   Transaction tx_{};
   // Built in place: SystemCallHandler is neither movable nor copyable. Declared
   // after what it borrows.
-  std::unique_ptr<RuntimeContext> runtime_context_ =
-      std::make_unique<NoChildRuntimeContext>();
+  Rv32Context runtime_context_;
   SystemCallHandler handler_ =
-      framework_.make_new_system_call_handler(tx_, *runtime_context_);
+      framework_.make_new_system_call_handler(tx_, runtime_context_);
   std::unique_ptr<InvocationFrameTrace> outer_trace_;
   std::unique_ptr<InvocationFrameTrace> inner_trace_;
   std::string setup_error_;
@@ -1173,6 +1183,67 @@ bm_syscall_entry(benchmark::State &state, SyscallCall call)
   // Report declared host gas beside timing; omit ns/gas when the charge is
   // zero.
   state.counters["gas"] = benchmark::Counter(static_cast<double>(gas));
+}
+
+// One warm production Invoke per sample iteration. Every size uses the same
+// caller memory, child artifact, gas budget and four-byte return value.
+void
+bm_invoke_calldata(benchmark::State &state, uint32_t bytes)
+{
+  auto *fixture = fixture_or_fail(state);
+  if (fixture == nullptr) {
+    return;
+  }
+  static const ContractAddress child = fixture->deploy_calldata_length_child();
+  std::vector<uint8_t> memory(kInputAddress + kDefaultMaxCalldataLen, 0xab);
+  std::ranges::copy(child, memory.begin());
+  const CopyableInvokeInputs inputs{.entrypoint_id = 0,
+                                    .gas_limit = kInvokeChildGasLimit};
+  std::memcpy(memory.data() + kOutputAddressA, &inputs, sizeof(inputs));
+  auto call = make_call("Invoke", SyscallNo::kInvoke,
+                        {0, kInputAddress, bytes, 0, 0, kOutputAddressA,
+                         kOutputAddressB});
+  auto &handler = fixture->handler();
+  const auto received_length = [&] {
+    CopyableInvokeOutputs out;
+    std::memcpy(&out, memory.data() + kOutputAddressB, sizeof(out));
+    if (out.frame_status != InvocationFrameStatusCode::Return ||
+        out.return_buffer_len != sizeof(uint32_t)) {
+      return false;
+    }
+    auto saved = handler.get_return_buffer();
+    if (!saved || !*saved || (**saved)->size() != sizeof(uint32_t)) {
+      return false;
+    }
+    uint32_t length;
+    std::memcpy(&length, (**saved)->data(), sizeof(length));
+    return le_to_cpu(length) == bytes;
+  };
+
+  const auto warm = invoke_syscall_entry(handler, memory, call);
+  if (!warm.ok) {
+    fail_row(state, call, warm);
+    return;
+  }
+  if (!received_length()) {
+    state.SkipWithError("child returned the wrong calldata length");
+    return;
+  }
+  for (auto _ : state) {
+    auto result = invoke_syscall_entry(handler, memory, call);
+    if (!result.ok || result.gas != warm.gas) {
+      state.SkipWithError("Invoke outcome or charge changed during timing");
+      return;
+    }
+    benchmark::DoNotOptimize(result);
+  }
+  if (!received_length()) {
+    state.SkipWithError("child returned the wrong calldata length");
+    return;
+  }
+  state.counters["gas"] = static_cast<double>(warm.gas);
+  state.SetItemsProcessed(state.iterations());
+  state.SetBytesProcessed(state.iterations() * bytes);
 }
 
 // The frame-payload copies, swept on length. GetCalldata runs in a child
@@ -1998,6 +2069,11 @@ register_benchmarks()
   benchmark::RegisterBenchmark(std::format("vm/BytestringGetLen/{}", vm_bytes),
                                bm_syscall_vm,
                                bytestring_get_len_call(vm_bytes));
+
+  for (const uint32_t bytes : {0U, 32U, 32768U, kDefaultMaxCalldataLen}) {
+    benchmark::RegisterBenchmark(std::format("invoke/Calldata/{}", bytes),
+                                 bm_invoke_calldata, bytes);
+  }
 
   // The frame-payload copies, over the same lengths: max_calldata_len and
   // max_return_buffer_len are configurable, so a copy is not bounded by the
