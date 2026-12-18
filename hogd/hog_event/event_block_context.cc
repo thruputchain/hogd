@@ -467,12 +467,14 @@ EventBlockContext::finish_file_write()
 }
 
 x23::Async<void>
-EventBlockContext::finish_file(SHA256Hash const &hash)
+EventBlockContext::finish_file(SHA256Hash const &hash,
+                               OutboundHash const &outbound_root)
 {
   x23::CoroGuard g;
   co_await g(lock_);
   root_hash_ = hash;
   has_root_hash_ = true;
+  outbound_root_ = outbound_root;
   auto ts4 = x23::fastclock::now();
   publish_file(g, hash);
   auto ts5 = x23::fastclock::now();

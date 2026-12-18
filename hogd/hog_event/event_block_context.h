@@ -234,14 +234,15 @@ public:
   // ascending order.
   OutboundMessageBatch get_outbound_messages() const;
   x23::Async<void> finish_file_write();
-  x23::Async<void> finish_file(SHA256Hash const &hash);
+  // [outbound_root] names the outbound file close_block published, which
+  // EventRPCContext releases at teardown.
+  x23::Async<void> finish_file(SHA256Hash const &hash,
+                               OutboundHash const &outbound_root);
 
   x23::Async<void> wait_file_done();
   void delete_events_file();
 
-  // Set once close_block has published the block's outbound file and claimed
-  // its name, which EventRPCContext releases at teardown.
-  void set_outbound_root(OutboundHash const &root) { outbound_root_ = root; }
+  // Set by finish_file().
   std::optional<OutboundHash> const &outbound_root() const
   {
     return outbound_root_;

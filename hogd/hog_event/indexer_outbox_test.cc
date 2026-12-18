@@ -1885,7 +1885,7 @@ TEST_F(IndexerOutboxTest, EventRootMatchesEventBlockContext)
   context.executor_close_block();
   context.finish_file_write()();
   const SHA256Hash production_root = context.get_root_hash();
-  context.finish_file(production_root)();
+  context.finish_file(production_root, context.get_outbound_hash())();
   EXPECT_EQ(compute_indexer_outbox_event_root(events, bodies), production_root);
 
   EventBlockContext empty_context(
@@ -1893,7 +1893,8 @@ TEST_F(IndexerOutboxTest, EventRootMatchesEventBlockContext)
       EventBlockContext::create_events_file(dir_.directory(), 101));
   empty_context.finish_file_write()();
   const SHA256Hash empty_production_root = empty_context.get_root_hash();
-  empty_context.finish_file(empty_production_root)();
+  empty_context.finish_file(empty_production_root,
+                            empty_context.get_outbound_hash())();
   EXPECT_EQ(compute_indexer_outbox_event_root({}, {}), empty_production_root);
 }
 

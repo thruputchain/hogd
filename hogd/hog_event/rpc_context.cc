@@ -412,7 +412,6 @@ EventRPCContext::close_block(BlockID block_id, BlockHeight block_height)
     {
       std::scoped_lock g(lock_);
       retain_outbound_file(roots.outbound_hash);
-      context->get().set_outbound_root(roots.outbound_hash);
       retain_events_file(roots.events_hash);
     }
     if (auto published = indexer_outbox_store_.publish_outbound_file(
@@ -421,7 +420,7 @@ EventRPCContext::close_block(BlockID block_id, BlockHeight block_height)
       panic("failed to publish outbound file for event block {}: {}", block_id,
             published.error());
     }
-    co_await context->get().finish_file(roots.events_hash);
+    co_await context->get().finish_file(roots.events_hash, roots.outbound_hash);
   } catch (const std::exception &e) {
     panic("failed to durably close event block {}: {}", block_id, e.what());
   } catch (...) {
