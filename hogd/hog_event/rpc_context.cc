@@ -960,9 +960,9 @@ EventRPCContext::reconcile_outbox_tip(BlockID block_id,
     co_return EventError{EventErrorCode::kInternal};
   }
 
-  // Every file still needed has a claim by now: the retained records', the
-  // promoted tip's, and those of blocks in flight, which claim before they
-  // publish. lock_ keeps those blocks from moving while the directory is swept.
+  // Every file still needed has a claim: retained records', the promoted tip's
+  // and in-flight blocks', which claim before publishing. outbox_commit_lock_
+  // holds off new records, and lock_ holds blocks still, while this sweeps.
   IndexerOutboxStatus<void> swept;
   if (sweep_ == EventsFileSweep::kOn) {
     std::scoped_lock g(lock_);

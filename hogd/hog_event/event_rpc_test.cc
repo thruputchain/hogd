@@ -2419,8 +2419,10 @@ TEST_F(EventRpcTest, ReconciliationRemovesTempResidue)
   }
   const ConsensusValue named = make_consensus_value(1, sha256(genesis), {});
   const std::vector<std::filesystem::path> residue = {
-      events_file(named).string() + "_outbox_temp",
-      outbound_file(named).string() + "_outbox_temp",
+      events_file(named).string() +
+          std::string(IndexerOutboxStore::kPayloadTempSuffix),
+      outbound_file(named).string() +
+          std::string(IndexerOutboxStore::kPayloadTempSuffix),
       EventBlockContext::temp_events_filename(temp_dir(), 53),
       EventBlockContext::temp_outbound_filename(temp_dir(), 53),
   };

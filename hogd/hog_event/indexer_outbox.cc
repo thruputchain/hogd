@@ -2244,9 +2244,6 @@ IndexerOutboxStore::load_payload(std::string_view filename,
 
 namespace {
 
-// Suffix of the temp name a payload file is written under before its link.
-constexpr std::string_view kPayloadTempSuffix = "_outbox_temp";
-
 std::string
 events_file_basename(const EventsHash &event_root)
 {

@@ -146,6 +146,8 @@ public:
   // against the padded one its own header round-trips back.
   static std::string epoch_origin_filename(const ProtocolCommit &protocol);
   static std::string current_epoch_origin_filename();
+  // Suffix of the temp name a payload file is written under before its link.
+  static constexpr std::string_view kPayloadTempSuffix = "_outbox_temp";
   IndexerOutboxStatus<void>
   publish_candidate(const IndexerOutboxCandidatePayload &payload) const;
   // publish_candidate() for a payload whose two vectors are already encoded,
@@ -186,10 +188,7 @@ public:
   // from any thread -- it touches only the record's own file and the directory
   // fd.
   IndexerOutboxStatus<void> sync_committed(BlockHeight block_height) const;
-  // Unlinks what nothing needs from the events directory: the .events and
-  // .outbound files of each event root without a claim, with their
-  // *_outbox_temp files, and the temp files of each block not in
-  // [live_blocks].
+  // Unlinks the events directory files that no claim and no live block needs.
   IndexerOutboxStatus<void> remove_unclaimed_events_files(
       const std::unordered_map<SHA256Hash, size_t, SipHash24Hasher> &claims,
       const std::unordered_set<BlockID> &live_blocks) const;
