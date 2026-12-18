@@ -167,7 +167,14 @@ DbGatewayIntroOutcome
 HogDbGatewayRpc::dbgateway_intro(ProtocolCommit const &protocol)
 {
   if (protocol != version::kHogdProtocol()) {
-    return DbGatewayIntroOutcome::DbGatewayIntroMismatchedProtocol;
+    debug("DbGateway1 intro accepted with different protocol_token "
+          "(client={}, server={}); compatibility is enforced by ONC-RPC "
+          "program version",
+          std::string_view(reinterpret_cast<const char *>(protocol.data()),
+                           protocol.size()),
+          std::string_view(reinterpret_cast<const char *>(
+                               version::kHogdProtocol().data()),
+                           version::kHogdProtocol().size()));
   }
   return DbGatewayIntroOutcome::DbGatewayIntroSuccess;
 }

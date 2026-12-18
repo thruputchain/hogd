@@ -408,11 +408,11 @@ TEST_F(ViewGatewayRefreshTest, ShutdownDuringRefreshClearsPinUnderTheLock)
   EXPECT_EQ(after.outcome(), ViewGatewayOutcome::ViewGatewayInternalError);
 }
 
-// viewgateway_intro: only the exact protocol commit is accepted; anything
-// else is ViewGatewayIntroMismatchedProtocol. Only the success arm was pinned
-// (via devnode) before. Also pins the shutdown arm of viewgateway_view: a
-// view after shut_down() is ViewGatewayInternalError, not a hang or a stale
-// answer.
+// viewgateway_intro treats the protocol token as provenance only (compatibility
+// is enforced by ONC-RPC program version per docs/rpc-conventions.md), so a
+// differing token is logged and accepted. Also pins the shutdown arm of
+// viewgateway_view: a view after shut_down() is ViewGatewayInternalError, not a
+// hang or a stale answer.
 TEST_F(ViewGatewayRefreshTest, IntroMismatchAndViewAfterShutdown)
 {
   commit_bytestring("value");
@@ -424,7 +424,7 @@ TEST_F(ViewGatewayRefreshTest, IntroMismatchAndViewAfterShutdown)
                          framework_.get_event_exec_port());
 
   EXPECT_EQ(gateway.viewgateway_intro(protocol_from_text("not-a-protocol")),
-            ViewGatewayIntroOutcome::ViewGatewayIntroMismatchedProtocol);
+            ViewGatewayIntroOutcome::ViewGatewayIntroSuccess);
   EXPECT_EQ(gateway.viewgateway_intro(version::kHogdProtocol()),
             ViewGatewayIntroOutcome::ViewGatewayIntroSuccess);
 
