@@ -969,6 +969,24 @@ class GateTests(unittest.TestCase):
         self.assertEqual(status, 1)
         self.assertIn("storage/NNIntGetFirstTouch/16/1: not measured", out)
 
+    def test_a_noisy_baseline_counts_against_a_referenced_cell(self):
+        """The subtraction's error includes the frames-only baseline's.
+
+        At a 50% share the keys' cost equals the push row, so a quiet sweep
+        row (0.4% error on its own) under a push row with a 30% CV is a 30%
+        error in the per-key cost, past GUARD_KEEP_MAX_CV.
+        """
+        cell = "frame/NNIntGetFirstTouch/16/1"
+        text = reference_text(self.share_run(0.50))
+        self.assertIn("guard storage/NNIntGetFirstTouch/16/1 ", text)
+        path = write_reference(self, text)
+        status, out = self.check(self.share_run(0.50), path)
+        self.assertEqual(status, 0, out)
+        run = self.noisy(self.share_run(0.50), "frame/Push/16", 0.30)
+        status, out = self.check(run, path)
+        self.assertEqual(status, 1)
+        self.assertIn("storage/NNIntGetFirstTouch/16/1: not measured", out)
+
     def test_a_moved_engine_fingerprint_fails(self):
         path = write_reference(self, reference_text(guardable_run()))
         run = guardable_run()
