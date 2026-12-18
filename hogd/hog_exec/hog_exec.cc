@@ -87,10 +87,9 @@ hog_exec_init(const std::string &coordinator_addr, const std::string &bind_ip,
   if (view_gateway_configured) {
     const ParsedHostPort event_executor =
         parse_host_port("event executor address", *event_executor_addr);
-    view_gateway_server =
-        std::make_unique<ViewGatewayServer>(*db_executor_addr,
-                                            event_executor.host,
-                                            event_executor.port);
+    view_gateway_server = std::make_unique<ViewGatewayServer>(
+        *db_executor_addr, event_executor.host, event_executor.port,
+        ViewGatewayRpc::TracedViews::kRefused);
     const uint16_t actual_view_gateway_port = view_gateway_server->start_server(
         make_bind_host_port(bind_ip, *view_gateway_port));
     CHECK(actual_view_gateway_port == *view_gateway_port ||

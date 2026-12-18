@@ -56,6 +56,7 @@
 #include "event.hh"
 #include "event_outbox_internal.hh"
 #include "exec_result.hh"
+#include "ffi_enums.hh"
 #include "header.hh"
 #include "hogd/auth_claim/signature_preimage.h"
 #include "hogd/base/cleanup.h"
@@ -101,7 +102,9 @@
 #include "rpc_types.hh"
 #include "sched_coord.hh"
 #include "sched_gateway.hh"
+#include "syscall.hh"
 #include "transaction.hh"
+#include "transaction_trace.hh"
 #include "types.hh"
 #include "view.hh"
 #include "view_gateway.hh"
@@ -2571,6 +2574,113 @@ TEST(HogDevnode, ViewGatewayViewsCommittedBootstrapWallet)
     EXPECT_EQ(result.payload().height, 1);
     EXPECT_EQ(result.payload().output.status_code(),
               InvocationFrameStatusCode::Abort);
+  }
+
+  expect_clean_exit(process);
+}
+
+// The trace of the frame a bootstrap wallet invokes in its first Invoke.
+InvocationFrameTrace const *
+first_child_trace(InvocationFrameTrace const &trace)
+{
+  for (SyscallTrace const &call : trace.system_calls) {
+    if (call.body.syscall_number() == SyscallNo::kInvoke &&
+        call.body.invoke().outputs && call.body.invoke().outputs->child_trace) {
+      return &*call.body.invoke().outputs->child_trace;
+    }
+  }
+  return nullptr;
+}
+
+// Views a bootstrap wallet transferring `amount` of the native token to the
+// faucet, with its trace.
+ViewGatewayTracedResult
+trace_native_transfer_view(Readiness const &readiness, int128_t amount)
+{
+  auto client = create_client<ViewGateway1>(readiness.view_gateway.host,
+                                            readiness.view_gateway.port,
+                                            /*retry=*/true)()
+                    .value();
+  using wallet_meta = ContractTraitMeta<default_wallet::DefaultWallet>;
+  using erc20_meta = ContractTraitMeta<itc_erc20::ERC20>;
+  auto const accounts =
+      build_local_bootstrap_account_artifact(fixture_config(1)).accounts;
+  TransactionViewQuery query{
+      .invocation =
+          Invocation{
+              .invoked_address = accounts[1].address,
+              .entrypoint = wallet_meta::entrypoint<u8"execute">(),
+              .gas_limit = GasAmount{10'000'000},
+              .calldata = wallet_meta::make_calldata<u8"execute">(
+                  x23::Vec<x23::Vec<uint8_t, 4294967295>, 16>{},
+                  x23::Vec<default_wallet::WalletCall, UINT32_MAX>{
+                      default_wallet::WalletCall{
+                          .target = kNativeTokenContractAddress,
+                          .entrypoint = erc20_meta::entrypoint<u8"transfer">(),
+                          .gas_limit = 1'000'000,
+                          .calldata = erc20_meta::make_calldata<u8"transfer">(
+                              accounts[0].address, make_erc20_amount(amount)),
+                      }}),
+          },
+      .parent_address = {},
+      .auth_claim = native_account_auth_claim(),
+      .forwarded_tokens = {},
+      .invoke_flags = {},
+      .block_timepoint = view_timepoint_now(),
+  };
+  return client.viewgateway_view_traced(query)();
+}
+
+TEST(HogDevnode, ViewGatewayTracesNestedCall)
+{
+  HogDevnodeProcess process = HogDevnodeProcess::start({
+      "--fixture-accounts",
+      "1",
+      "--fixture-seed",
+      "thruput-dev-accounts",
+      "--fixture-tokens",
+      "1000000000",
+  });
+  Readiness readiness = process.wait_for_readiness();
+
+  {
+    ViewGatewayTracedResult result =
+        trace_native_transfer_view(readiness, int128_t{1'000});
+    ASSERT_EQ(result.outcome(), ViewGatewayOutcome::ViewGatewayOk);
+    InvocationFrameTrace const &trace = result.payload().trace;
+    EXPECT_EQ(trace.status, result.payload().view.output);
+    EXPECT_EQ(trace.status.status_code(), InvocationFrameStatusCode::Return);
+    InvocationFrameTrace const *child = first_child_trace(trace);
+    ASSERT_NE(child, nullptr);
+    EXPECT_EQ(child->invocation.invoked_address, kNativeTokenContractAddress);
+    EXPECT_EQ(child->status.status_code(), InvocationFrameStatusCode::Return);
+  }
+
+  expect_clean_exit(process);
+}
+
+TEST(HogDevnode, ViewGatewayTracesFailedNestedCall)
+{
+  HogDevnodeProcess process = HogDevnodeProcess::start({
+      "--fixture-accounts",
+      "1",
+      "--fixture-seed",
+      "thruput-dev-accounts",
+      "--fixture-tokens",
+      "1000000000",
+  });
+  Readiness readiness = process.wait_for_readiness();
+
+  {
+    // More than the wallet holds, so the native token reverts the transfer.
+    ViewGatewayTracedResult result =
+        trace_native_transfer_view(readiness, int128_t{1} << 100);
+    ASSERT_EQ(result.outcome(), ViewGatewayOutcome::ViewGatewayOk);
+    InvocationFrameTrace const *child =
+        first_child_trace(result.payload().trace);
+    ASSERT_NE(child, nullptr);
+    EXPECT_EQ(child->invocation.invoked_address, kNativeTokenContractAddress);
+    EXPECT_EQ(child->status.status_code(), InvocationFrameStatusCode::Abort);
   }
 
   expect_clean_exit(process);

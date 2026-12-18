@@ -5,6 +5,7 @@
 #include "hogd/hog_exec/runtime/item/storage_snapshot_cache.h"
 #include "hogd/hog_exec/runtime/runtime.h"
 #include "transaction.hh"
+#include "transaction_trace.hh"
 #include "view.hh"
 #include "x23/async.h"
 
@@ -19,12 +20,13 @@ public:
   // the caller must have loaded or seeded before calling this. The block
   // timepoint is the exception: the view runs at query.block_timepoint,
   // whatever the cache's BlockExecutionContext says. Checking it against the
-  // tip is the caller's job.
+  // tip is the caller's job. A non-null `trace` receives the trace of
+  // query.invocation's frame when the result is Ok.
   static x23::Async<ExpectedViewResult> run_view_transaction(
       StorageSnapshotCache &snapshot_cache, PerTransactionDatabaseProxy proxy,
       PerTransactionEventServerProxy event_proxy,
       TransactionViewQuery const &query, RuntimeContext &context,
-      NondeterministicProposalData ndet);
+      NondeterministicProposalData ndet, InvocationFrameTrace *trace);
 };
 
 } // namespace hogd

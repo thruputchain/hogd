@@ -17,6 +17,7 @@
 #include "hogd/hog_exec/runtime/event_server_proxy.h"
 #include "hogd/hog_exec/runtime/item/database_proxy.h"
 #include "hogd/hog_exec/runtime/item/storage_snapshot_cache.h"
+#include "transaction_trace.hh"
 #include "view.hh"
 #include "view_gateway.hh"
 #include "x23/async.h"
@@ -40,13 +41,20 @@ class ViewGatewayRpc {
 public:
   using rpc_service = ViewGateway1;
 
+  // Whether viewgateway_view_traced runs. Only a local development node
+  // serves it.
+  enum class TracedViews { kRefused, kServed };
+
   ViewGatewayRpc(std::string const &db_executor_address,
-                 std::string const &event_host, std::uint16_t event_exec_port);
+                 std::string const &event_host, std::uint16_t event_exec_port,
+                 TracedViews traced_views);
 
   static ViewGatewayIntroOutcome
   viewgateway_intro(ProtocolCommit const &protocol);
 
   x23::Async<ViewGatewayResult> viewgateway_view(TransactionViewQuery query);
+  x23::Async<ViewGatewayTracedResult>
+  viewgateway_view_traced(TransactionViewQuery query);
   // The budget includes queue time and is checked between calls and retries.
   // It does not interrupt a running VM or a pending database RPC. The public
   // gateway must also enforce its response deadline.
@@ -95,11 +103,13 @@ private:
     }
   };
 
+  // A non-null trace receives the trace of the attempt that returns Ok.
   x23::Async<ViewGatewayResult>
-  run_view_with_retries(TransactionViewQuery const &query);
+  run_view_with_retries(TransactionViewQuery const &query,
+                        InvocationFrameTrace *trace);
   x23::Async<ViewGatewayResult>
   run_view_attempt(TransactionViewQuery const &query, DbTip const &tip,
-                   ViewState &view_state);
+                   ViewState &view_state, InvocationFrameTrace *trace);
 
   x23::Async<ViewGatewayBatchResult>
   run_batch_with_retries(ViewGatewayBatchQuery const &query,
@@ -125,6 +135,7 @@ private:
   x23::Async<void> close_all_view_states();
   x23::Async<std::optional<std::pair<BlockID, BlockHeight>>> current_view_pin();
 
+  const TracedViews traced_views_;
   std::atomic<bool> shutdown_flag_ = false;
   std::atomic<bool> refresh_flag_ = false;
   DatabaseProxy db_proxy_;
@@ -149,8 +160,9 @@ class ViewGatewayServer : public RpcServer<ViewGatewayRpc> {
 public:
   ViewGatewayServer(std::string const &db_executor_address,
                     std::string const &event_host,
-                    std::uint16_t event_exec_port)
-    : RpcServer(db_executor_address, event_host, event_exec_port)
+                    std::uint16_t event_exec_port,
+                    ViewGatewayRpc::TracedViews traced_views)
+    : RpcServer(db_executor_address, event_host, event_exec_port, traced_views)
   {}
 };
 

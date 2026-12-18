@@ -22,6 +22,7 @@
 #include "hogd/hog_exec/runtime/syscall_handler.h"
 #include "syscall_error.hh"
 #include "transaction.hh"
+#include "transaction_trace.hh"
 #include "types.hh"
 #include "view.hh"
 #include "x23/async.h"
@@ -36,7 +37,8 @@ View::run_view_transaction(StorageSnapshotCache &snapshot_cache,
                            PerTransactionEventServerProxy event_proxy,
                            TransactionViewQuery const &query,
                            RuntimeContext &context,
-                           NondeterministicProposalData ndet)
+                           NondeterministicProposalData ndet,
+                           InvocationFrameTrace *trace)
 {
   ViewingModeCtor ctor{.proposal_data_segment_ = std::move(ndet)};
   SystemCallHandler syscall_handler(snapshot_cache, std::move(proxy),
@@ -123,6 +125,11 @@ View::run_view_transaction(StorageSnapshotCache &snapshot_cache,
     co_return result;
   }
 
+  // The trace starts below any parent frame pushed above, which has no Invoke
+  // record to attach a child trace to.
+  if (trace != nullptr) {
+    syscall_handler.enable_tracing_from_next_frame();
+  }
   auto [res, gas_consumed] = co_await syscall_handler.invoke(
       query.invocation.invoked_address,
       sdk_method_id(query.invocation.entrypoint), query.invocation.gas_limit,
@@ -164,6 +171,14 @@ View::run_view_transaction(StorageSnapshotCache &snapshot_cache,
   auto emissions = syscall_handler.extract_most_recent_frame_emissions();
   result.result().events = std::move(emissions.events);
   result.result().outbound_messages = std::move(emissions.outbound_messages);
+  if (trace != nullptr) {
+    // Null if the handler dropped the trace after an allocation failure.
+    auto traced = syscall_handler.extract_trace();
+    if (!traced) {
+      co_return ExpectedViewResult{TransactionViewStatus::InternalError};
+    }
+    *trace = std::move(*traced);
+  }
   co_return result;
 }
 
