@@ -664,6 +664,7 @@ private:
 // One syscall's register-native arguments: a0 is the number, a1..a7 the words.
 struct SyscallCall {
   std::string name;
+  uint32_t guest_memory_bytes = kGuestMemoryBytes;
   std::array<uint32_t, 8> words = {};
   // Bytes of the guest buffer the call reads or fills, for the size-swept
   // rows.
@@ -948,6 +949,9 @@ get_calldata_call(uint32_t bytes)
                                {kBytestringPayloadAddress, bytes,
                                 kOutputAddressA, kOutputAddressB});
   call.payload_bytes = bytes;
+  // Keep the output words below the payload even for the full calldata limit.
+  call.guest_memory_bytes =
+      std::max(kGuestMemoryBytes, kBytestringPayloadAddress + bytes);
   return call;
 }
 
@@ -967,12 +971,12 @@ get_returned_buffer_call(uint32_t bytes)
 // Use a fixed keypair and valid signatures so timings cover verification,
 // without an early invalid-signature rejection.
 std::vector<uint8_t>
-make_guest_memory()
+make_guest_memory(uint32_t bytes = kGuestMemoryBytes)
 {
   // Content arbitrary but not zeros: a special-cased zero page would be
   // measuring the wrong thing. SHA256 has no such path, but the next syscall
   // added here might.
-  std::vector<uint8_t> memory(kGuestMemoryBytes, 0);
+  std::vector<uint8_t> memory(bytes, 0);
   for (size_t i = kInputAddress; i < memory.size(); ++i) {
     memory[i] = static_cast<uint8_t>(i * 31U);
   }
@@ -1141,7 +1145,7 @@ bm_syscall_entry(benchmark::State &state, SyscallCall call)
     return;
   }
   SyscallBenchFixture &fixture = *fixture_ptr;
-  std::vector<uint8_t> memory = make_guest_memory();
+  std::vector<uint8_t> memory = make_guest_memory(call.guest_memory_bytes);
   const std::span<uint8_t> memory_span(memory);
   apply_row_key(memory_span, call);
 
@@ -2011,6 +2015,11 @@ register_benchmarks()
                                  bm_frame_payload_copy,
                                  get_returned_buffer_call(bytes));
   }
+
+  benchmark::RegisterBenchmark(std::format("entry/GetCalldata/{}",
+                                           kDefaultMaxCalldataLen),
+                               bm_frame_payload_copy,
+                               get_calldata_call(kDefaultMaxCalldataLen));
 
   // Depth counts frames above the fixture's two. The floor's depth is always
   // swept: it is the row the committed reference guards, and a chain raising
