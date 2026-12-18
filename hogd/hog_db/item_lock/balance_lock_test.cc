@@ -26,7 +26,7 @@ make_dummy_context()
   // These are never dereferenced in most lock implementations
   static HogDbDAO *dummy_dao = nullptr;
   static ItemKey dummy_key = make_address_balance_item_key(make_address(0));
-  return LockContext(dummy_dao, 0, dummy_key, &kTestCostModel, nullptr);
+  return LockContext(dummy_dao, 0, dummy_key, &kTestCostModel);
 }
 
 } // namespace
@@ -267,7 +267,7 @@ TEST(BalanceLockTest, OppositeSignDeltaOverflowReturnsConflict)
 
   auto make_ctx = [](std::optional<DbConflictCode> *reason) {
     static HogDbDAO *dummy_dao = nullptr;
-    LockContext ctx(dummy_dao, 0, balance_key, &kTestCostModel, nullptr);
+    LockContext ctx(dummy_dao, 0, balance_key, &kTestCostModel);
     ctx.conflict_reason = reason;
     return ctx;
   };

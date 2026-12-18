@@ -1409,27 +1409,23 @@ SystemCallHandler::~SystemCallHandler()
   }
 }
 
-x23::MaybeAsync<SystemStatus<const PreparedContract *>>
-SystemCallHandler::resolve_prepared_contract(SHA256Hash const &hash)
+x23::Async<SystemStatus<const PreparedContract *>>
+SystemCallHandler::resolve_prepared_contract(SHA256Hash hash)
 {
-  using Result = SystemStatus<const PreparedContract *>;
-
   // Attachments are prepared once, by perform_initial_validation.
   auto const *local = newly_created_contracts_.get_prepared_contract(hash);
   if (local != nullptr) {
-    return Result{local};
+    co_return local;
   }
 
   // Anything else is already committed, and the snapshot cache prepared it
   // eagerly when it loaded it. Borrow that image rather than building a second
   // one from the same bytes (#3536).
-  return snapshot_cache_.try_get_contract_entry(hash).transform(
-      [](SystemStatus<const ContractCacheEntry *> entry) -> Result {
-        if (!entry.has_value()) {
-          return entry.error();
-        }
-        return entry.value() != nullptr ? &entry.value()->prepared : nullptr;
-      });
+  auto entry = co_await snapshot_cache_.try_get_contract_entry(hash);
+  if (!entry.has_value()) {
+    co_return entry.error();
+  }
+  co_return entry.value() != nullptr ? &entry.value()->prepared : nullptr;
 }
 
 NetworkConfigParams const &
@@ -1438,27 +1434,23 @@ SystemCallHandler::config_params() const
   return snapshot_cache_.get_network_config_params();
 }
 
-x23::MaybeAsync<SystemStatus<const Contract *>>
+x23::Async<SystemStatus<const Contract *>>
 SystemCallHandler::resolve_contract(SHA256Hash const &hash) const
 {
-  using Result = SystemStatus<const Contract *>;
-
   CHECK(loaded_contracts_.contains(ContractLoadKey::code(hash)));
 
   // Check cheap in-memory map first before hitting the snapshot cache
   // (which involves a shared_mutex and potentially a database round-trip).
   auto const *local = newly_created_contracts_.get_contract_code(hash);
   if (local != nullptr) {
-    return Result{local};
+    co_return local;
   }
 
-  return snapshot_cache_.try_get_contract_entry(hash).transform(
-      [](SystemStatus<const ContractCacheEntry *> entry) -> Result {
-        if (!entry.has_value()) {
-          return entry.error();
-        }
-        return entry.value() != nullptr ? &entry.value()->contract : nullptr;
-      });
+  auto entry = co_await snapshot_cache_.try_get_contract_entry(hash);
+  if (!entry.has_value()) {
+    co_return entry.error();
+  }
+  co_return entry.value() != nullptr ? &entry.value()->contract : nullptr;
 }
 
 x23::Async<SystemStatus<std::unique_ptr<Runtime>>>
@@ -1725,11 +1717,10 @@ SystemCallHandler::deploy_contract(SHA256Hash const &nonce,
   co_return deploy_addr;
 }
 
-x23::MaybeAsync<SystemStatus<StorageRead<std::span<const uint8_t>>>>
+x23::Async<SystemStatus<StorageRead<std::span<const uint8_t>>>>
 SystemCallHandler::get_bytestring(StorageKeyContractData const &storage_key)
 {
   using Read = StorageRead<std::span<const uint8_t>>;
-  using Result = SystemStatus<Read>;
 
   const FrameItemKey item_key =
       invocation_frame_stack_.frame_item_key(storage_key);
@@ -1739,48 +1730,44 @@ SystemCallHandler::get_bytestring(StorageKeyContractData const &storage_key)
   // Everything up to the load below answers out of the frame stack, so it
   // reaches no database and costs no load gas.
   if (auto const *bytestring_item = item_view->get<BytestringItem>()) {
-    return Result{Read{bytestring_item->bytes(), 0}};
+    co_return Read{bytestring_item->bytes(), 0};
   }
 
   if (item_view->get<DeletedItem>()) {
-    return Result{Read{
-        SyscallError{SyscallErrorCode::kSyscallErrorCodeStorageKeyNotExist},
-        0}};
+    co_return Read{SyscallError{
+                       SyscallErrorCode::kSyscallErrorCodeStorageKeyNotExist},
+                   0};
   }
 
   if (auto const *unmodified_item = item_view->get<UnmodifiedItem>()) {
     // Prices the fetch ensure_loaded() is about to do. Both turn on the same
-    // is_loaded() predicate. Neither this function nor ensure_loaded() is a
-    // coroutine, so a loaded item still allocates no frame.
+    // is_loaded() predicate, and ensure_loaded() stays a non-coroutine so a
+    // hit still allocates no frame.
     const GasAmount load_gas =
         unmodified_item->is_loaded() ? 0 : note_item_load(item_key);
-    return ensure_loaded(*unmodified_item, snapshot_cache_, item_key)
-        .transform(
-            [unmodified_item, load_gas](SystemStatus<void> loaded) -> Result {
-              if (!loaded.has_value()) {
-                return loaded.error();
-              }
-              auto const &base_item = unmodified_item->base_item();
-              auto type = base_item.type();
-              if (!type) {
-                return Read{
-                    SyscallError{
-                        SyscallErrorCode::kSyscallErrorCodeStorageKeyNotExist},
-                    load_gas};
-              }
-              if (*type != ItemViewType::kBytestring) {
-                return Read{
-                    SyscallError{
-                        SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput},
-                    load_gas};
-              }
-              return Read{base_item.bytestring(), load_gas};
-            });
+    if (auto loaded =
+            co_await ensure_loaded(*unmodified_item, snapshot_cache_, item_key);
+        !loaded.has_value()) {
+      co_return loaded.error();
+    }
+    auto const &base_item = unmodified_item->base_item();
+    auto type = base_item.type();
+    if (!type) {
+      co_return Read{SyscallError{
+                         SyscallErrorCode::kSyscallErrorCodeStorageKeyNotExist},
+                     load_gas};
+    }
+    if (*type != ItemViewType::kBytestring) {
+      co_return Read{
+          SyscallError{SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput},
+          load_gas};
+    }
+    co_return Read{base_item.bytestring(), load_gas};
   }
 
-  return Result{
-      Read{SyscallError{SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput},
-           0}};
+  co_return Read{SyscallError{
+                     SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput},
+                 0};
 }
 
 SyscallStatus<void>
@@ -1819,14 +1806,13 @@ SystemCallHandler::note_code_load(SHA256Hash const &hash)
   loaded_contracts_.insert(ContractLoadKey::code(hash));
 }
 
-x23::MaybeAsync<
+x23::Async<
     SystemStatus<StorageRead<std::pair<std::optional<int128_t>, int128_t>>>>
 SystemCallHandler::get_nnint(StorageKeyContractData const &storage_key,
                              bool load_from_snapshot)
 {
   using Value = std::pair<std::optional<int128_t>, int128_t>;
   using Read = StorageRead<Value>;
-  using Result = SystemStatus<Read>;
 
   const FrameItemKey item_key =
       invocation_frame_stack_.frame_item_key(storage_key);
@@ -1837,98 +1823,91 @@ SystemCallHandler::get_nnint(StorageKeyContractData const &storage_key,
   // costs no load gas; only the two that read the snapshot below can.
   if (auto const *nnint_item = item_view->get<NNIntItem>()) {
     if (nnint_item->base_value_.has_value()) {
-      return Result{Read{Value{from_xdr(*nnint_item->base_value_),
-                               from_xdr(nnint_item->add_value_)},
-                         0}};
+      co_return Read{Value{from_xdr(*nnint_item->base_value_),
+                           from_xdr(nnint_item->add_value_)},
+                     0};
     }
     // If we're not loading from the snapshot, we can return nullopt for the
     // base value.
     if (!load_from_snapshot) {
-      return Result{
-          Read{Value{std::nullopt, from_xdr(nnint_item->add_value_)}, 0}};
+      co_return Read{Value{std::nullopt, from_xdr(nnint_item->add_value_)}, 0};
     }
 
     // Reaches the database the same way UnmodifiedItem::load() does, so it
     // is billed the same way: a staged add with no set value followed by a
     // forced get lands here rather than in the branch below.
     const GasAmount load_gas = note_item_load(item_key);
-    return snapshot_cache_.try_get_snapshot_item(item_key).transform(
-        [nnint_item,
-         load_gas](SystemStatus<const SnapshotStorageItem *> snapshot_value)
-            -> Result {
-          if (!snapshot_value.has_value()) {
-            return snapshot_value.error();
-          }
+    auto snapshot_value =
+        co_await snapshot_cache_.try_get_snapshot_item(item_key);
+    if (!snapshot_value.has_value()) {
+      co_return snapshot_value.error();
+    }
 
-          // In this case, we're returning the parameters of the prior NNInt
-          // write. A bit of a weird case, because we're following an
-          // NNintSet(nullopt, add) with a Get(force_load_from_snapshot=true).
-          // We augment the prior NNint write with what the set value will be,
-          // when the write is applied to the database. Hence we default to 0
-          // if the snapshot value is not an NNInt.
-          auto snapshot_type = snapshot_value.value()->type();
-          if (!snapshot_type || snapshot_type.value() != ItemViewType::kNNInt) {
-            return Read{Value{0, from_xdr(nnint_item->add_value_)}, load_gas};
-          }
-          return Read{Value{snapshot_value.value()->nnint(),
-                            from_xdr(nnint_item->add_value_)},
-                      load_gas};
-        });
+    // In this case, we're returning the parameters of the prior NNInt write.
+    // A bit of a weird case, because we're following an NNintSet(nullopt, add)
+    // with a Get(force_load_from_snapshot=true).  We augment the prior NNint
+    // write with what the set value will be, when the write is applied to the
+    // database. Hence we default to 0 if the snapshot value is not an NNInt.
+    auto snapshot_type = snapshot_value.value()->type();
+    if (!snapshot_type || snapshot_type.value() != ItemViewType::kNNInt) {
+      co_return Read{Value{0, from_xdr(nnint_item->add_value_)}, load_gas};
+    }
+    co_return Read{Value{snapshot_value.value()->nnint(),
+                         from_xdr(nnint_item->add_value_)},
+                   load_gas};
   }
 
   if (item_view->get<DeletedItem>()) {
     if (!load_from_snapshot) {
-      return Result{Read{Value{std::nullopt, 0}, 0}};
+      co_return Read{Value{std::nullopt, 0}, 0};
     }
-    return Result{Read{
-        SyscallError{SyscallErrorCode::kSyscallErrorCodeStorageKeyNotExist},
-        0}};
+    co_return Read{SyscallError{
+                       SyscallErrorCode::kSyscallErrorCodeStorageKeyNotExist},
+                   0};
   }
 
   if (auto const *unmodified_item = item_view->get<UnmodifiedItem>()) {
     if (!load_from_snapshot) {
-      return Result{Read{Value{std::nullopt, 0}, 0}};
+      co_return Read{Value{std::nullopt, 0}, 0};
     }
 
-    // Prices the fetch ensure_loaded() is about to do; see get_bytestring().
+    // Prices the fetch ensure_loaded() is about to do. Both turn on the same
+    // is_loaded() predicate, and ensure_loaded() stays a non-coroutine so a
+    // hit still allocates no frame.
     const GasAmount load_gas =
         unmodified_item->is_loaded() ? 0 : note_item_load(item_key);
-    return ensure_loaded(*unmodified_item, snapshot_cache_, item_key)
-        .transform(
-            [unmodified_item, load_gas](SystemStatus<void> loaded) -> Result {
-              if (!loaded.has_value()) {
-                return loaded.error();
-              }
-              auto const &base_item = unmodified_item->base_item();
-              auto type = base_item.type();
-              if (!type) {
-                // We are in load_from_snapshot mode, so we return KeyNotExist
-                // instead of std::nullopt, mirroring the behavior above of the
-                // DeletedItem case.
-                return Read{
-                    SyscallError{
-                        SyscallErrorCode::kSyscallErrorCodeStorageKeyNotExist},
-                    load_gas};
-              }
-              if (*type != ItemViewType::kNNInt) {
-                return Read{
-                    SyscallError{
-                        SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput},
-                    load_gas};
-              }
-              return Read{Value{base_item.nnint(), 0}, load_gas};
-            });
+    if (auto loaded =
+            co_await ensure_loaded(*unmodified_item, snapshot_cache_, item_key);
+        !loaded.has_value()) {
+      co_return loaded.error();
+    }
+    auto const &base_item = unmodified_item->base_item();
+    auto type = base_item.type();
+    if (!type) {
+      assert(load_from_snapshot);
+      // We are in load_from_snapshot mode, so we return KeyNotExist instead of
+      // std::nullopt, mirroring the behavior above of the DeletedItem case.
+      co_return Read{SyscallError{
+                         SyscallErrorCode::kSyscallErrorCodeStorageKeyNotExist},
+                     load_gas};
+    }
+    if (*type != ItemViewType::kNNInt) {
+      co_return Read{
+          SyscallError{SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput},
+          load_gas};
+    }
+    co_return Read{Value{base_item.nnint(), 0}, load_gas};
   }
 
   // the value written at this key is not an NNInt, so we return an
   // InvalidSyscallInput error. This mirrors the case above, where the snapshot
   // *type != kNNInt.
   if (!load_from_snapshot) {
-    return Result{Read{Value{std::nullopt, 0}, 0}};
+    co_return Read{Value{std::nullopt, 0}, 0};
   }
-  return Result{
-      Read{SyscallError{SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput},
-           0}};
+  co_return Read{SyscallError{
+                     SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput},
+                 0};
 }
 
 SyscallStatus<void>
@@ -2330,21 +2309,13 @@ SystemCallHandler::peek_native_token_balance_load_gas(
   return loaded_keys_.contains(item_key) ? 0 : kDBRPCCost;
 }
 
-SyscallStatus<int128_t>
-SystemCallHandler::native_token_balance_with_add(int128_t base, int128_t add)
-{
-  if (integer_add_overflow(base, add) || base + add < 0) {
-    return SyscallError{SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput};
-  }
-  return base + add;
-}
-
-x23::MaybeAsync<SystemStatus<StorageRead<int128_t>>>
+x23::Async<SystemStatus<StorageRead<int128_t>>>
 SystemCallHandler::get_native_token_balance(
     ContractAddress const &contract_address)
 {
   using Read = StorageRead<int128_t>;
-  using BalanceStatus = SystemStatus<Read>;
+  // Set by whichever of the two snapshot reads below runs, if either does.
+  GasAmount load_gas = 0;
 
   AddressAndKey addrkey{.address = contract_address,
                         .key =
@@ -2356,27 +2327,23 @@ SystemCallHandler::get_native_token_balance(
 
   if (auto *unmodified_item = item_view->get<UnmodifiedItem>()) {
     // Prices the fetch ensure_loaded() is about to do; see get_bytestring().
-    const GasAmount load_gas =
-        unmodified_item->is_loaded() ? 0 : note_item_load(item_key);
-    return ensure_loaded(*unmodified_item, snapshot_cache_, item_key)
-        .transform([unmodified_item,
-                    load_gas](SystemStatus<void> loaded) -> BalanceStatus {
-          if (!loaded.has_value()) {
-            return loaded.error();
-          }
-          auto const &base_item = unmodified_item->base_item();
-          assert(base_item.type() == ItemViewType::kNativeTokenBalance);
-          // Native balances are nonnegative by construction: the commit
-          // path's bounds locks (NNIntSetAddArgs::try_acquire_bounds_lock)
-          // refuse any reservation that would drive a nonnegative base
-          // below zero. A negative committed row can therefore only come
-          // from on-disk corruption, so fail-stop rather than let
-          // get_balance_of/get_balance convert it to uint128_t and hand a
-          // contract UINT128_MAX. CHECK, not assert: the conversion is
-          // unguarded exactly where it matters, in NDEBUG builds.
-          CHECK(base_item.native_token_balance() >= 0);
-          return Read{base_item.native_token_balance(), load_gas};
-        });
+    load_gas = unmodified_item->is_loaded() ? 0 : note_item_load(item_key);
+    if (auto loaded =
+            co_await ensure_loaded(*unmodified_item, snapshot_cache_, item_key);
+        !loaded.has_value()) {
+      co_return loaded.error();
+    }
+    auto const &base_item = unmodified_item->base_item();
+    assert(base_item.type() == ItemViewType::kNativeTokenBalance);
+    // Native balances are nonnegative by construction: the commit path's
+    // bounds locks (NNIntSetAddArgs::try_acquire_bounds_lock) refuse any
+    // reservation that would drive a nonnegative base below zero. A negative
+    // committed row can therefore only come from on-disk corruption, so
+    // fail-stop rather than let get_balance_of/get_balance convert it to
+    // uint128_t and hand a contract UINT128_MAX. CHECK, not assert: the
+    // conversion is unguarded exactly where it matters, in NDEBUG builds.
+    CHECK(base_item.native_token_balance() >= 0);
+    co_return Read{base_item.native_token_balance(), load_gas};
   }
 
   auto const *balance_item = item_view->get<NativeTokenBalanceItem>();
@@ -2385,32 +2352,38 @@ SystemCallHandler::get_native_token_balance(
   // Resolve the base balance: the tx-local written value when there is one,
   // otherwise the snapshot's. An absent or untyped snapshot item is a zero
   // balance.
-  const int128_t add = from_xdr(balance_item->add_value_);
+  int128_t base = 0;
   if (balance_item->base_value_.has_value()) {
-    return BalanceStatus{Read{
-        .result =
-            native_token_balance_with_add(from_xdr(*balance_item->base_value_),
-                                          add),
-        .load_gas = 0,
-    }};
+    base = from_xdr(*balance_item->base_value_);
+  }
+  else {
+    // Same database read as the branch above, so it is billed the same way.
+    load_gas = note_item_load(item_key);
+    auto snapshot_value =
+        co_await snapshot_cache_.try_get_snapshot_item(item_key);
+    if (!snapshot_value.has_value()) {
+      co_return snapshot_value.error();
+    }
+    auto snapshot_type = snapshot_value.value()->type();
+    if (snapshot_type.has_value()) {
+      assert(snapshot_type.value() == ItemViewType::kNativeTokenBalance);
+      base = snapshot_value.value()->native_token_balance();
+    }
   }
 
-  // Same database read as the branch above, so it is billed the same way.
-  const GasAmount load_gas = note_item_load(item_key);
-  return snapshot_cache_.try_get_snapshot_item(item_key).transform(
-      [add, load_gas](SystemStatus<const SnapshotStorageItem *> snapshot_value)
-          -> BalanceStatus {
-        if (!snapshot_value.has_value()) {
-          return snapshot_value.error();
-        }
-        int128_t base = 0;
-        auto snapshot_type = snapshot_value.value()->type();
-        if (snapshot_type.has_value()) {
-          assert(snapshot_type.value() == ItemViewType::kNativeTokenBalance);
-          base = snapshot_value.value()->native_token_balance();
-        }
-        return Read{native_token_balance_with_add(base, add), load_gas};
-      });
+  if (integer_add_overflow(base, from_xdr(balance_item->add_value_))) {
+    co_return Read{SyscallError{
+                       SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput},
+                   load_gas};
+  }
+
+  int128_t balance = base + from_xdr(balance_item->add_value_);
+  if (balance < 0) {
+    co_return Read{SyscallError{
+                       SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput},
+                   load_gas};
+  }
+  co_return Read{balance, load_gas};
 }
 
 SyscallStatus<void>
