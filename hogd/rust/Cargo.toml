@@ -29,3 +29,9 @@ opt-level = 0
 debug = true
 panic = "abort"
 strip = "symbols"
+
+# OpenSSL's SHA-256 was optimized in every build type. Unoptimized, sha2's
+# compression is about 65x slower, which Debug builds and their tests would
+# pay on every hash.
+[profile.dev.package.sha2]
+opt-level = 3
