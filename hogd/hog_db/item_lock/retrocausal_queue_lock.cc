@@ -6,10 +6,10 @@
 #include <expected>
 #include <functional>
 #include <iterator>
-#include <map>
 #include <mutex>
 #include <optional>
 #include <ranges>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -391,9 +391,9 @@ RetrocausalQueueLock::commit_change(bool /*did_finalize*/,
                                     const LockContext &ctx)
 {
   // Spell out the consume a replace leaves to HogDb, so the rest of this lock
-  // sees an ordinary consume of the whole committed queue. Done first, as the
-  // demand map below points into the delta. The block-start metadata cached by
-  // try_atomic_change_lock is read-only, so this needs no lock.
+  // sees an ordinary consume of the whole committed queue. The block-start
+  // metadata cached by try_atomic_change_lock is read-only, so this needs no
+  // lock.
   if (change.is_replace()) {
     auto const &committed = **get_meta(nullptr);
     // Admission recorded this count for storage accounting; the blocks pruned
@@ -414,26 +414,6 @@ RetrocausalQueueLock::commit_change(bool /*did_finalize*/,
     else {
       consume.status(RetrocausalQueueConsume::kRcqNoConsume);
     }
-  }
-
-  // Per-TX demand: observations plus current-block consumes.  A destructive
-  // consume uses up one inserted entry, so the same insert cannot also cover
-  // an observation within the same TX.  Adding both into one map and taking
-  // the max across TXs lets has_unmatched_entries() reject doctored proposals
-  // where a single insert is reused for both a consume and a later peek.
-  //
-  // Keys point into change.delta_, which outlives this map: the map is folded
-  // into entry_tracking_ below before any part of the delta is moved out.
-  auto entry_ptr_less = [](const QueueEntry *a, const QueueEntry *b) {
-    return *a < *b;
-  };
-  std::map<const QueueEntry *, uint32_t, decltype(entry_ptr_less)>
-      per_tx_demand(entry_ptr_less);
-  for (auto const &entry : change.delta_.observed_concurrent_entries) {
-    ++per_tx_demand[&entry];
-  }
-  for (auto const &entry : change.current_block_consumed()) {
-    ++per_tx_demand[&entry];
   }
 
   std::unique_lock<std::mutex> lock(mtx_);
@@ -496,14 +476,29 @@ RetrocausalQueueLock::commit_change(bool /*did_finalize*/,
   for (auto const &entry : delta.insert.added_entries) {
     ++entry_tracking_[entry].insert_count;
   }
+
+  // Per-TX demand is observations plus current-block consumes, since a consume
+  // uses up the insert that could otherwise cover an observation.  Keyed by
+  // tracking record (stable address) so each entry is hashed once; an
+  // entry-value map made cost depend on shared prefix length (#5013).
+  std::vector<EntryTracking *> demanded;
+  std::unordered_map<EntryTracking *, uint32_t> per_tx_demand;
+  auto demand = [&](EntryTracking &t) {
+    demanded.push_back(&t);
+    ++per_tx_demand[&t];
+  };
+  for (auto const &entry : delta.observed_concurrent_entries) {
+    demand(entry_tracking_[entry]);
+  }
   if (has_consume) {
     for (auto const &entry : consume->current_block_consumed) {
-      ++entry_tracking_[entry].consume_count;
+      auto &t = entry_tracking_[entry];
+      ++t.consume_count;
+      demand(t);
     }
   }
-  for (auto const &[entry, count] : per_tx_demand) {
-    auto &t = entry_tracking_[*entry];
-    t.observe_count = std::max(t.observe_count, count);
+  for (EntryTracking *t : demanded) {
+    t->observe_count = std::max(t->observe_count, per_tx_demand[t]);
   }
 
   // Move inserts into lock-owned state.
