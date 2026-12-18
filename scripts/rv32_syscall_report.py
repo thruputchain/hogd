@@ -1969,22 +1969,13 @@ def guard_cv(name, measured, sd):
     return dev.get("real_time", 0.0) / row["real_time"]
 
 
-def storage_cell_error(row_name, depth, keys, per_key, measured, sd):
-    """Relative error of a sweep cell's per-key cost, or None when unreadable.
-
-    The keys' cost is the iteration minus the frames-only baseline, so its
-    standard deviation is the two timings' stddevs combined, and its relative
-    error is that over the difference. With the keys most of the iteration
-    this is about the row's own CV; with the frames most of it, the CV over
-    the signal share -- the magnification GUARD_MIN_SIGNAL_SHARE describes.
-    """
+def storage_cell_error(row_name, depth, signal, sd):
+    """Relative error of a sweep cell's keys-only cost `signal`: the row's and
+    its frames-only baseline's stddevs combined, over it. None if unreadable."""
     dev = sd.get(row_name)
-    if not dev or not measured.get(row_name, {}).get("real_time"):
+    if not dev:
         return None
     push = sd.get(f"frame/Push/{depth}") or {}
-    signal = per_key * keys
-    if signal <= 0:
-        return None
     return math.hypot(dev.get("real_time", 0.0),
                       push.get("real_time", 0.0)) / signal
 
@@ -1993,13 +1984,10 @@ def guardable(measured, sd, referenced=()):
     """Every quantity worth gating, as {key: ratio-to-baseline}.
 
     `referenced` is the set of guard keys a committed reference already
-    carries. A storage cell in it is held to GUARD_KEEP_SIGNAL_SHARE rather
-    than GUARD_MIN_SIGNAL_SHARE. A cell admitted just above the floor is then
-    not reported as unmeasured by a run that lands just below, and is kept
-    while the error of its subtraction (storage_cell_error) is within
-    GUARD_KEEP_MAX_CV. Any other row in it is held to GUARD_KEEP_MAX_CV rather
-    than GUARD_MAX_CV. Either way a single stalled repetition, which inflates
-    the stddev without moving the median, does not drop it.
+    carries. A storage cell in it is held to GUARD_KEEP_SIGNAL_SHARE, and to
+    GUARD_KEEP_MAX_CV on its storage_cell_error; any other row in it to
+    GUARD_KEEP_MAX_CV rather than GUARD_MAX_CV. So a cell just under the floor,
+    or a single stalled repetition, does not drop a committed guard.
 
     Four families. `syscall/<name>` is an entry row: the production path for
     one call, which is what a contract pays. `storage/<family>/<depth>/<keys>`
@@ -2048,14 +2036,10 @@ def guardable(measured, sd, referenced=()):
                 row_name = f"frame/{family}/{depth}/{keys}"
                 key = f"storage/{family}/{depth}/{keys}"
                 iteration = measured[row_name]["real_time"]
-                share = (per_key * keys) / iteration
+                signal = per_key * keys
+                share = signal / iteration
                 if key in referenced:
-                    # Kept on the error of what is gated, the subtraction,
-                    # not on the row's CV: one stalled repetition can take a
-                    # cell that is nearly all keys to a 14% CV while its
-                    # median, and so the per-key cost, does not move.
-                    error = storage_cell_error(row_name, depth, keys,
-                                               per_key, measured, sd)
+                    error = storage_cell_error(row_name, depth, signal, sd)
                     if (error is None or error > GUARD_KEEP_MAX_CV
                             or share < GUARD_KEEP_SIGNAL_SHARE):
                         continue

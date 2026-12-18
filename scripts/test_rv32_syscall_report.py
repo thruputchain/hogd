@@ -927,12 +927,7 @@ class GateTests(unittest.TestCase):
         self.assertIn("storage/NNIntGetFirstTouch/16/1: not measured", out)
 
     def test_a_referenced_cell_with_one_bad_repetition_is_still_checked(self):
-        """hog10's NNIntGetFirstTouch/1/65536: median 40.6 ms, CV 14.4%.
-
-        Every other row in that run sat under 0.5%. The cell is nearly all
-        keys, so its subtraction is no noisier than the row, and the median
-        the committed guard checks did not move.
-        """
+        """A noisy referenced cell that is nearly all keys is still gated."""
         cell = "frame/NNIntGetFirstTouch/16/4096"
         key = "storage/NNIntGetFirstTouch/16/4096"
         path = write_reference(self, reference_text(guardable_run()))
@@ -955,11 +950,7 @@ class GateTests(unittest.TestCase):
                          out)
 
     def test_a_noisy_referenced_cell_dominated_by_its_frames_fails(self):
-        """The keep bound is on the subtraction's error, not the row's CV.
-
-        At a 20% signal share an 8% CV is a 40% error in the per-key cost,
-        past GUARD_KEEP_MAX_CV, though the row's own CV is under it.
-        """
+        """The keep bound is on the subtraction's error, not the row's CV."""
         cell = "frame/NNIntGetFirstTouch/16/1"
         text = reference_text(self.share_run(0.20))
         self.assertIn("guard storage/NNIntGetFirstTouch/16/1 ", text)
@@ -970,12 +961,7 @@ class GateTests(unittest.TestCase):
         self.assertIn("storage/NNIntGetFirstTouch/16/1: not measured", out)
 
     def test_a_noisy_baseline_counts_against_a_referenced_cell(self):
-        """The subtraction's error includes the frames-only baseline's.
-
-        At a 50% share the keys' cost equals the push row, so a quiet sweep
-        row (0.4% error on its own) under a push row with a 30% CV is a 30%
-        error in the per-key cost, past GUARD_KEEP_MAX_CV.
-        """
+        """A noisy frames-only baseline counts against a quiet cell."""
         text = reference_text(self.share_run(0.50))
         self.assertIn("guard storage/NNIntGetFirstTouch/16/1 ", text)
         path = write_reference(self, text)
