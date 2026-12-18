@@ -35,7 +35,8 @@
 #include "x23/vec.h"
 
 namespace {
-// Any consistent context will do.
+// Any consistent context will do, but it must be the same for every open of
+// a given block: open_block rejects a reopen whose context disagrees.
 constexpr hogd::BlockExecutionContext kTestBlockExecution{
     .block_height = 1,
     .block_timepoint = 1,

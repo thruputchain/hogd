@@ -10,6 +10,7 @@
 
 #include "hogd/base/coropoll.h"
 #include "hogd/base/log.h"
+#include "hogd/base/perthread.h"
 #include "hogd/base/perthread_arc.h"
 #include "hogd/base/types.h"
 #include "hogd/hog_db/block_tx.h"
@@ -137,7 +138,9 @@ RPCContext::get_block_tx_slow(BlockTXID bid, bool acquire_reference)
     return nullptr;
 
   // then make sure it's in the cache so we can avoid this cost next time.
-  block_tx_cache_.insert(bid, tx);
+  BlockCache &cache = *block_tx_cache_;
+  std::scoped_lock g2(cache.lock);
+  cache.blocks.insert(std::make_pair(bid, tx));
   return tx;
 }
 
@@ -162,7 +165,9 @@ RPCContext::is_snapshot_read_stale_slow(BlockTXID bid)
   assert(tx);
 
   // then make sure it's in the cache so we can avoid this cost next time.
-  block_tx_cache_.insert(bid, tx);
+  BlockCache &cache = *block_tx_cache_;
+  std::scoped_lock g2(cache.lock);
+  cache.blocks.insert(std::make_pair(bid, tx));
   return tx->get().is_invalidated();
 }
 
@@ -171,7 +176,11 @@ RPCContext::remove_shutdown_block_tx(BlockTXID bid)
 {
   std::scoped_lock g(lock_);
   // remove each copy of the block tx that was cached.
-  block_tx_cache_.erase(bid);
+  std::unique_lock ul = block_tx_cache_.lock_threads();
+  block_tx_cache_.for_each(ul, [bid](BlockCache &cache) {
+    std::scoped_lock g(cache.lock);
+    cache.blocks.erase(bid);
+  });
 
   // remove the block tx.
   //

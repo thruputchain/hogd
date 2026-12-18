@@ -173,15 +173,12 @@ jobs:
           chmod u+x ./scripts/conf.sh
 
           # This job has its own cache volume (see runs-on). One full build
-          # is 1-2 GB of ccache (gcc-debug 2.2 GB, llvm-debug 1.0 GB). At 10G
-          # gcc-debug sat at the cap and evicted during builds (55 cleanups
-          # in one run), and gcc-release snapshots also filled to 9.9G. The
-          # volume is ~110G with ~5G used by everything else, so 40G keeps
-          # far more generations of main and open PRs without filling it.
+          # is 1-2 GB of ccache (gcc-debug 2.2 GB, llvm-debug 1.0 GB), so
+          # 10G keeps several generations of main and open PRs.
           {
             echo "CCACHE_DIR=$HOME/.cache/ccache"
             echo "CCACHE_NAMESPACE=gcc-debug"
-            echo "CCACHE_MAXSIZE=40G"
+            echo "CCACHE_MAXSIZE=10G"
           } >> "$GITHUB_ENV"
           # Zero the persisted counters so "Show ccache stats" reports this
           # run, not totals accumulated over every run on the volume.
@@ -317,15 +314,12 @@ jobs:
           chmod u+x ./scripts/conf.sh
 
           # This job has its own cache volume (see runs-on). One full build
-          # is 1-2 GB of ccache (gcc-debug 2.2 GB, llvm-debug 1.0 GB). At 10G
-          # gcc-debug sat at the cap and evicted during builds (55 cleanups
-          # in one run), and gcc-release snapshots also filled to 9.9G. The
-          # volume is ~110G with ~5G used by everything else, so 40G keeps
-          # far more generations of main and open PRs without filling it.
+          # is 1-2 GB of ccache (gcc-debug 2.2 GB, llvm-debug 1.0 GB), so
+          # 10G keeps several generations of main and open PRs.
           {
             echo "CCACHE_DIR=$HOME/.cache/ccache"
             echo "CCACHE_NAMESPACE=llvm-debug"
-            echo "CCACHE_MAXSIZE=40G"
+            echo "CCACHE_MAXSIZE=10G"
           } >> "$GITHUB_ENV"
           # Zero the persisted counters so "Show ccache stats" reports this
           # run, not totals accumulated over every run on the volume.
@@ -432,15 +426,12 @@ jobs:
           chmod u+x ./scripts/conf.sh
 
           # This job has its own cache volume (see runs-on). One full build
-          # is 1-2 GB of ccache (gcc-debug 2.2 GB, llvm-debug 1.0 GB). At 10G
-          # gcc-debug sat at the cap and evicted during builds (55 cleanups
-          # in one run), and gcc-release snapshots also filled to 9.9G. The
-          # volume is ~110G with ~5G used by everything else, so 40G keeps
-          # far more generations of main and open PRs without filling it.
+          # is 1-2 GB of ccache (gcc-debug 2.2 GB, llvm-debug 1.0 GB), so
+          # 10G keeps several generations of main and open PRs.
           {
             echo "CCACHE_DIR=$HOME/.cache/ccache"
             echo "CCACHE_NAMESPACE=gcc-release"
-            echo "CCACHE_MAXSIZE=40G"
+            echo "CCACHE_MAXSIZE=10G"
           } >> "$GITHUB_ENV"
           # Zero the persisted counters so "Show ccache stats" reports this
           # run, not totals accumulated over every run on the volume.

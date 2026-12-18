@@ -5,7 +5,6 @@
 #include <future>
 #include <limits>
 #include <thread>
-#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -49,12 +48,13 @@
 #include "x23/serialize.h"
 #include "x23/sockio.h"
 #include "x23/srpc.h"
-#include "x23/tests/death_test.h"
 #include "x23/vec.h"
 
 namespace {
 // Must agree with whatever tip the test's db serves, since the executor
-// cross-checks it. The timepoint is a stand-in.
+// cross-checks it, and must be the same for every open of a given block:
+// open_block rejects a reopen whose context disagrees. The timepoint is a
+// stand-in.
 constexpr hogd::BlockExecutionContext
 test_block_execution(uint64_t block_height)
 {
@@ -330,17 +330,11 @@ TEST_F(RpcNegativeTest, TestModeMismatchValidateOnProposalBlock)
   client_.executorsched_finish_block(block_id);
 }
 
-using RpcNegativeDeathTest = RpcNegativeTest;
-
 //
 // 3. Conflicting mode open: open proposal, then open validation with same ID.
-// The scheduler opens each block once per executor, so any second open is a
-// scheduler bug and fails stop. The threadsafe style reruns the test in the
-// child, so the child has the fixture's servers and their threads.
 //
-TEST_F(RpcNegativeDeathTest, TestConflictingModeOpen)
+TEST_F(RpcNegativeTest, TestConflictingModeOpen)
 {
-  GTEST_FLAG_SET(death_test_style, "threadsafe");
   init_executor();
 
   BlockID block_id = 1002;
@@ -348,9 +342,10 @@ TEST_F(RpcNegativeDeathTest, TestConflictingModeOpen)
                                                       kTestBlockExecution),
             ExecResult::ExecResultOK);
 
-  X23_EXPECT_DEATH(std::ignore = client_.executorsched_open_validation_block(
-                       block_id, kTestBlockExecution),
-                   "open block 1002 twice");
+  // Opening a validation block with the same ID should fail
+  EXPECT_EQ(client_.executorsched_open_validation_block(block_id,
+                                                        kTestBlockExecution),
+            ExecResult::ExecResultSystemError);
 
   client_.executorsched_finish_block(block_id);
 }
@@ -968,18 +963,17 @@ TEST_F(RpcNegativeTest, TestEmptyValidateBatch)
 
 // TestConflictingModeOpen covers proposal-then-validation; this is the other
 // direction.
-TEST_F(RpcNegativeDeathTest, TestConflictingModeOpenValidationFirst)
+TEST_F(RpcNegativeTest, TestConflictingModeOpenValidationFirst)
 {
-  GTEST_FLAG_SET(death_test_style, "threadsafe");
   init_executor();
 
   BlockID block_id = 3002;
   ASSERT_EQ(client_.executorsched_open_validation_block(block_id,
                                                         kTestBlockExecution),
             ExecResult::ExecResultOK);
-  X23_EXPECT_DEATH(std::ignore = client_.executorsched_open_proposal_block(
-                       block_id, kTestBlockExecution),
-                   "open block 3002 twice");
+  EXPECT_EQ(client_.executorsched_open_proposal_block(block_id,
+                                                      kTestBlockExecution),
+            ExecResult::ExecResultSystemError);
   client_.executorsched_finish_block(block_id);
 }
 
@@ -1007,9 +1001,11 @@ TEST_F(RpcNegativeTest, TestOversizedBeatsExpired)
   client_.executorsched_finish_block(block_id);
 }
 
-// The closing-block window (finish_block has run but an in-flight transaction
-// still holds a context reference): a second finish is SystemError, and once
-// the straggler resolves and gc runs, the same id opens fresh.
+// The closing-block window (open_block_count at 0 but an in-flight
+// transaction still holding a context reference): reopening the SAME id in
+// either mode is SystemError, a second finish is SystemError (and must not
+// decrement the count below zero, which would corrupt the reopen guard), and
+// once the straggler resolves and gc runs, the same id opens fresh.
 TEST_F(RpcNegativeTest, TestSameBlockIdLifecycleWhileClosing)
 {
   BlockID block_id = 3004;
@@ -1020,7 +1016,8 @@ TEST_F(RpcNegativeTest, TestSameBlockIdLifecycleWhileClosing)
     snapshot_server->impl()->release_stalled_item(setup.stalled_addrkey);
   });
 
-  // Every open below reuses this.
+  // Every open below reuses this: the reopens here must be rejected for the
+  // closing state, not for a disagreeing context.
   const auto block_execution =
       test_block_execution(snapshot_server->impl()->open_block_height());
 
@@ -1047,8 +1044,19 @@ TEST_F(RpcNegativeTest, TestSameBlockIdLifecycleWhileClosing)
   EXPECT_EQ(client_.executorsched_finish_block(block_id),
             ExecResult::ExecResultOK);
 
-  // The block is now closing: its context is alive via the stalled tx.
+  // The block is now closing: count 0, context alive via the stalled tx.
+  EXPECT_EQ(client_.executorsched_open_proposal_block(block_id,
+                                                      block_execution),
+            ExecResult::ExecResultSystemError);
+  EXPECT_EQ(client_.executorsched_open_validation_block(block_id,
+                                                        block_execution),
+            ExecResult::ExecResultSystemError);
   EXPECT_EQ(client_.executorsched_finish_block(block_id),
+            ExecResult::ExecResultSystemError);
+  // The stray finish must not have decremented the count: the reopen guard
+  // still rejects.
+  EXPECT_EQ(client_.executorsched_open_proposal_block(block_id,
+                                                      block_execution),
             ExecResult::ExecResultSystemError);
 
   snapshot_server->impl()->release_stalled_item(setup.stalled_addrkey);

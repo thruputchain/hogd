@@ -9,8 +9,8 @@
 
 #include "exec_result.hh"
 #include "hogd/base/log.h"
+#include "hogd/base/perthread.h"
 #include "hogd/base/perthread_arc.h"
-#include "hogd/base/thread_checked_mutex.h"
 #include "hogd/base/types.h"
 #include "hogd/hog_exec/common/status.h"
 #include "hogd/hog_exec/components/execution_mode.h"
@@ -20,6 +20,7 @@
 #include "hogd/hog_exec/runtime/item/storage_snapshot_cache.h"
 #include "rpc_types.hh"
 #include "x23/async.h"
+#include "x23/corosync.h"
 #include "x23/mvar.h"
 
 namespace hogd {
@@ -35,16 +36,17 @@ public:
   // This acquires a reference to the executor context, if the returned value is
   // not null. The caller must eventually release the reference and, if
   // appropriate, call gc_executor_context().
-  PerThreadARC<ExecutorContext> *get_executor_context(BlockID block_id);
+  x23::MaybeAsync<PerThreadARC<ExecutorContext> *>
+  get_executor_context(BlockID block_id);
 
-  // Return ExecResultOK if successful, or ExecResultSystemError if the open
-  // fails. Each block is opened once; a second open panics.
+  // return ExecResultOk if successful, or ExecResultSystemError if
+  // the block_id already exists and is of a different mode.
+  // These increase the reference count of the executor context
   x23::Async<ExecResult> open_proposal(BlockID new_proposal_id,
                                        BlockExecutionContext block_execution);
   x23::Async<ExecResult> open_validation(BlockID new_validation_id,
                                          BlockExecutionContext block_execution);
-  // Closes a block opened above. ExecResultSystemError if it is not open or
-  // is already closing.
+  // Decreases the reference count of the executor context.
   x23::Async<ExecResult> remove_block(BlockID block_id);
 
   // All references to the executor context must be released before calling
@@ -61,7 +63,22 @@ private:
   x23::Async<ExecResult> open_block(BlockID block_id, ExecutionMode mode,
                                     BlockExecutionContext block_execution);
 
-  PerThreadARC<ExecutorContext> *get_executor_context_slow(BlockID block_id);
+  x23::Async<PerThreadARC<ExecutorContext> *>
+  get_executor_context_slow(BlockID block_id);
+
+  // The active_blocks_lock_ half of remove_block(), split out so the lock is
+  // released through reset_and_return rather than by ~CoroGuard. Returns the
+  // result so far and whether this caller took the last reference.
+  x23::Async<std::pair<ExecResult, bool>> remove_block_locked(BlockID block_id);
+
+  // The active_blocks_lock_ halves of open_block() and gc_executor_context().
+  // Each also returns the snapshot cache its caller must recycle, if any.
+  x23::Async<std::pair<ExecResult, std::unique_ptr<StorageSnapshotCache>>>
+  open_block_locked(BlockID block_id, ExecutionMode mode,
+                    BlockExecutionContext block_execution);
+  x23::Async<
+      std::pair<SystemStatus<void>, std::unique_ptr<StorageSnapshotCache>>>
+  gc_executor_context_locked(BlockID block_id);
 
   // Resets the cache, freeing each entry the block loaded, and keeps it for a
   // later block. Must not run under active_blocks_lock_.
@@ -80,19 +97,10 @@ private:
                 event_server_proxy)
     {}
     PerThreadARC<ExecutorContext> context;
-    // Set by remove_block(); the block stays until gc erases it.
-    bool closing{false};
+    int open_block_count{1};
   };
 
-#ifdef NDEBUG
-  using mutex_type = std::mutex;
-#else
-  using mutex_type = ThreadCheckedMutex<std::mutex>;
-#endif
-
-  // Guards active_blocks_. Never held across a co_await, which
-  // ThreadCheckedMutex checks in debug builds.
-  mutex_type active_blocks_lock_;
+  x23::CoroLock active_blocks_lock_;
 
   std::unordered_map<BlockID, ActiveBlock> active_blocks_;
   constexpr static size_t kMaxCachedSnapshotCaches = 16;
@@ -101,22 +109,33 @@ private:
   x23::MVar<std::vector<std::unique_ptr<StorageSnapshotCache>>>
       free_snapshot_caches_;
 
-  PerThreadARCCache<BlockID, ExecutorContext> context_cache_;
+  struct ContextCache {
+    std::mutex lock_;
+    std::unordered_map<BlockID, PerThreadARC<ExecutorContext> *> contexts_;
+
+    ContextCache() = default;
+    ContextCache(ContextCache &&cache) noexcept
+      : contexts_(std::move(cache.contexts_))
+    {}
+  };
+
+  PerThread<ContextCache> context_cache_;
 
   DatabaseProxy db_proxy_;
   EventServerProxy event_server_proxy_;
 };
 
-inline PerThreadARC<ExecutorContext> *
+inline x23::MaybeAsync<PerThreadARC<ExecutorContext> *>
 ExecutorStateManager::get_executor_context(BlockID block_id)
 {
-  if (auto cached =
-          context_cache_.visit(block_id,
-                               [](PerThreadARC<ExecutorContext> &ctx) {
-                                 return ctx.try_acquire_reference() ? &ctx
-                                                                    : nullptr;
-                               })) {
-    return *cached;
+  {
+    std::scoped_lock g(context_cache_->lock_);
+    if (auto it = context_cache_->contexts_.find(block_id);
+        it != context_cache_->contexts_.end()) {
+      if (!it->second->try_acquire_reference()) [[unlikely]]
+        return {nullptr};
+      return {it->second};
+    }
   }
   return get_executor_context_slow(block_id);
 }

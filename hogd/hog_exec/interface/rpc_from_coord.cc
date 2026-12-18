@@ -27,7 +27,17 @@ ExecutorMempoolRpc::try_get_context(BlockID block_id, ExecutionMode mode)
     return ContextStatus{nullptr};
   }
 
-  auto *ctx = executor_states_->get_executor_context(block_id);
+  auto lookup = executor_states_->get_executor_context(block_id);
+  if (!lookup.has_value()) [[unlikely]] {
+    return try_get_context_slow(block_id, mode, std::move(lookup));
+  }
+  return check_context_mode(block_id, mode, lookup());
+}
+
+x23::MaybeAsync<ExecutorMempoolRpc::ContextStatus>
+ExecutorMempoolRpc::check_context_mode(BlockID block_id, ExecutionMode mode,
+                                       PerThreadARC<ExecutorContext> *ctx)
+{
   if (!ctx) {
     return ContextStatus{nullptr};
   }
@@ -38,6 +48,15 @@ ExecutorMempoolRpc::try_get_context(BlockID block_id, ExecutionMode mode)
     return release_mismatched_context(block_id, ctx);
   }
   return ContextStatus{ctx};
+}
+
+x23::Async<ExecutorMempoolRpc::ContextStatus>
+ExecutorMempoolRpc::try_get_context_slow(
+    BlockID block_id, ExecutionMode mode,
+    x23::MaybeAsync<PerThreadARC<ExecutorContext> *> lookup) noexcept
+{
+  auto *ctx = co_await lookup;
+  co_return co_await check_context_mode(block_id, mode, ctx);
 }
 
 x23::Async<ExecutorMempoolRpc::ContextStatus>

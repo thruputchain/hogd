@@ -5,16 +5,10 @@
 #include <concepts>
 #include <cstdint>
 #include <exception>
-#include <functional>
-#include <mutex>
-#include <optional>
-#include <type_traits>
-#include <unordered_map>
 #include <utility>
 
 #include "hogd/base/log.h"
 #include "hogd/base/perthread.h"
-#include "hogd/base/thread_checked_mutex.h"
 #include "hogd/base/types.h"
 
 namespace hogd {
@@ -353,64 +347,6 @@ public:
 private:
   PerThreadARC<T> *arc_;
   bool active_;
-};
-
-// A per-thread cache in front of a map of PerThreadARC<T> values that their
-// owner guards with its own lock. A lookup that hits the calling thread's cache
-// skips the owner's lock. The owner inserts after a lookup under that lock, and
-// erases a key, which drops it from every thread, before destroying its value.
-template<typename Key, typename T> class PerThreadARCCache {
-public:
-  // Calls [f] with this thread's cached value for [key] and returns its
-  // result, or nullopt on a miss. [f] runs under this thread's cache lock, so
-  // the value cannot be destroyed while it runs.
-  template<std::invocable<PerThreadARC<T> &> F>
-  std::optional<std::invoke_result_t<F, PerThreadARC<T> &>>
-  visit(Key const &key, F &&f)
-  {
-    Shard &shard = *shards_;
-    std::scoped_lock g(shard.lock);
-    auto it = shard.entries.find(key);
-    if (it == shard.entries.end()) {
-      return std::nullopt;
-    }
-    return std::invoke(std::forward<F>(f), *it->second);
-  }
-
-  // Caches [value] for [key] on this thread.
-  void insert(Key const &key, PerThreadARC<T> *value)
-  {
-    Shard &shard = *shards_;
-    std::scoped_lock g(shard.lock);
-    shard.entries.emplace(key, value);
-  }
-
-  // Drops [key] from every thread's cache.
-  void erase(Key const &key)
-  {
-    auto ul = shards_.lock_threads();
-    shards_.for_each(ul, [&key](Shard &shard) {
-      std::scoped_lock g(shard.lock);
-      shard.entries.erase(key);
-    });
-  }
-
-private:
-#ifdef NDEBUG
-  using mutex_type = std::mutex;
-#else
-  using mutex_type = ThreadCheckedMutex<std::mutex>;
-#endif
-
-  struct Shard {
-    Shard() = default;
-    Shard(Shard &&other) noexcept : entries(std::move(other.entries)) {}
-
-    mutex_type lock;
-    std::unordered_map<Key, PerThreadARC<T> *> entries;
-  };
-
-  PerThread<Shard> shards_;
 };
 
 } // namespace hogd
