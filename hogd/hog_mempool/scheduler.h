@@ -422,7 +422,7 @@ private:
     // shared by every encoding so eviction can remove all of them.
     using SignedHashes =
         std::unordered_set<SignedTransactionHash, SipHash24Hasher>;
-    std::shared_ptr<SignedHashes> signed_tx_hashes = {};
+    std::shared_ptr<SignedHashes> signed_tx_hashes;
   };
 
   struct AccountState {
