@@ -525,7 +525,7 @@ parse_args(int argc, char *argv[])
         hogd::arg_error("--storage-engine must be 'cpp' or 'rust'", argv,
                         usage);
       }
-      options.storage_engine = *parsed;
+      options.storage_engine = parsed;
       continue;
     }
     if (arg == "--ramdb-bytes" && i + 1 < argc) {

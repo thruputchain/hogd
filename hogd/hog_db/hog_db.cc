@@ -352,7 +352,7 @@ main(int argc, char *argv[]) // NOLINT(bugprone-exception-escape)
         hogd::arg_error("--storage-engine must be 'cpp' or 'rust'", argv,
                         usage);
       }
-      storage_engine = *parsed;
+      storage_engine = parsed;
       continue;
     }
     if (arg == "--recover-to-height" && i + 1 < argc) {

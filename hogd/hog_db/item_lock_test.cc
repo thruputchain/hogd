@@ -1201,7 +1201,7 @@ TEST(ItemLockTest, RCQNarrowAcceptsDroppingAConsumeOfNoCurrentBlockEntries)
           .past_block_consume = {.max_fully_consumed_block_number = 0,
                                  .partial_consumed_number = 0},
           .current_block_consumed = {},
-  };
+      };
   auto first = ItemChange(RetrocausalQueueIt(std::move(d1)));
 
   RetrocausalQueueDelta d2;
@@ -1224,7 +1224,7 @@ TEST(ItemLockTest, RCQNarrowRejectsDroppingCurrentBlockConsumes)
           .past_block_consume = {.max_fully_consumed_block_number = 0,
                                  .partial_consumed_number = 0},
           .current_block_consumed = {},
-  };
+      };
   d1.consume.delta()->current_block_consumed.push_back(QueueEntry{0x0A});
   auto first = ItemChange(RetrocausalQueueIt(std::move(d1)));
 

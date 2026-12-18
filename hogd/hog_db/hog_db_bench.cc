@@ -1051,7 +1051,7 @@ main(int argc, char *argv[]) // NOLINT(bugprone-exception-escape)
         std::println("error: --storage-engine must be 'cpp' or 'rust'");
         return 1;
       }
-      cli_storage_engine = *parsed;
+      cli_storage_engine = parsed;
       break;
     }
     case 'b':

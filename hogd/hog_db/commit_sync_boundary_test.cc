@@ -145,20 +145,27 @@ struct CommitHarness {
     std::filesystem::remove_all(dir_path, ec);
   }
 
-  void commit_genesis(ContractAddress const &addr, int128_t initial_balance)
+  static ContractAddress treasury_addr() { return make_addr(0xFE); }
+
+  void fund_genesis_account(ContractAddress const &acct, int128_t balance)
   {
-    CHECK(
-        ctx->get_db().write_address_balance(addr, initial_balance).has_value());
+    CHECK(ctx->get_db().write_address_balance(acct, balance).has_value());
     AddressAuthData auth_data{};
     auth_data.last_written_height = 0;
-    CHECK(ctx->get_db().write_address_auth_data(addr, auth_data).has_value());
+    CHECK(ctx->get_db().write_address_auth_data(acct, auth_data).has_value());
     NativeTokenAge age{};
-    age.address = addr;
+    age.address = acct;
     age.num_native_tokens[kNativeTokenAgeGroupToSchedule] =
-        to_xdr(static_cast<uint128_t>(initial_balance));
+        to_xdr(static_cast<uint128_t>(balance));
     age.average_ages[kNativeTokenAgeGroupToSchedule] = 0;
     CHECK(
         ctx->get_db().write_address_average_native_token_age(age).has_value());
+  }
+
+  void commit_genesis(ContractAddress const &addr, int128_t initial_balance)
+  {
+    fund_genesis_account(addr, initial_balance);
+    fund_genesis_account(treasury_addr(), int128_t{10'000'000});
 
     const BlockID genesis_id = 100;
     auto btx =
@@ -188,14 +195,19 @@ struct CommitHarness {
 
     InvokeTX *itx = ctx->get_invoke_tx(block1_id, 1);
     CHECK_PTR(itx);
+    int128_t total_out = add_balance;
     CHECK(itx->request_nnint128(make_address_balance_item_key(addr),
                                 add_balance, 0)
               .has_value());
     if (newly_funded.has_value()) {
+      total_out += int128_t{100'000};
       CHECK(itx->request_nnint128(make_address_balance_item_key(*newly_funded),
                                   int128_t{100'000}, 0)
                 .has_value());
     }
+    CHECK(itx->request_nnint128(make_address_balance_item_key(treasury_addr()),
+                                -total_out, 0)
+              .has_value());
     AuthDataChangeArgs auth_change{};
     auth_change.new_required_weight = Weight{1};
     CHECK(itx->request_auth_data(addr, auth_change, 0).has_value());
