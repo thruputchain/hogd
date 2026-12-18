@@ -44,7 +44,14 @@ public:
   static SchedGatewayIntroOutcome schedgateway_intro(ProtocolCommit protocol)
   {
     if (protocol != version::kHogdProtocol()) {
-      return SchedGatewayIntroOutcome::SchedGatewayIntroMismatchedProtocol;
+      debug("SchedGateway1 intro accepted with different protocol_token "
+            "(client={}, server={}); compatibility is enforced by ONC-RPC "
+            "program version",
+            std::string_view(reinterpret_cast<const char *>(protocol.data()),
+                             protocol.size()),
+            std::string_view(reinterpret_cast<const char *>(
+                                 version::kHogdProtocol().data()),
+                             version::kHogdProtocol().size()));
     }
     return SchedGatewayIntroOutcome::SchedGatewayIntroSuccess;
   }
