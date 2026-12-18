@@ -26,8 +26,10 @@
 
 namespace hogd {
 
-template<typename IMPL, typename VERSMETA = IMPL::rpc_service>
-requires x23::implements_async_rpc<IMPL *, VERSMETA>
+template<typename IMPL, typename VERSMETA = IMPL::rpc_service,
+         typename... ExtraVersions>
+requires x23::implements_async_rpc<IMPL *, VERSMETA> &&
+         (x23::implements_async_rpc<IMPL *, ExtraVersions> && ...)
 class RpcServer : public x23::DestroyInhibit {
 public:
   using Impl = IMPL;
@@ -110,15 +112,15 @@ public:
   {
     CHECK_EQ(listen_fd_.load(std::memory_order_relaxed), x23::kInvalidFd);
     listen_fd_ = lfd.get();
-    x23::start_listening(cp_, lfd,
-                         [self = x23::RefPtr(*this),
-                          _d = x23::Defer([this] { eof(); })](auto c) {
-                           c->max_message_size = self->max_message_size_;
-                           self->fdgen_->insert_or_assign(c->get_fd(),
-                                                          self->cp_.generation(
-                                                              c->get_fd()));
-                           c->template server<VersMeta>(ImplPtr(*self));
-                         });
+    auto accepted = [self = x23::RefPtr(*this),
+                     _d = x23::Defer([this] { eof(); })](auto c) {
+      c->max_message_size = self->max_message_size_;
+      self->fdgen_->insert_or_assign(c->get_fd(),
+                                     self->cp_.generation(c->get_fd()));
+      c->template server<VersMeta>(ImplPtr(*self));
+      (c->template server<ExtraVersions>(ImplPtr(*self)), ...);
+    };
+    x23::start_listening(cp_, lfd, std::move(accepted));
   }
 
   uint16_t start_server(uint16_t port)
