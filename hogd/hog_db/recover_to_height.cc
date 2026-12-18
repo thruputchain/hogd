@@ -2,16 +2,15 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <memory>
 #include <optional>
 #include <string_view>
 #include <utility>
 
 #include "hogd/base/log.h"
 #include "hogd/hog_db/hog_db_dao.h"
+#include "hogd/hog_db/rust_ramdb.h"
 #include "hogd/hog_db/status.h"
-#include "hogd/ramdb/db.h"
-#include "hogd/ramdb/db_status.h"
+#include "hogd/ramdb/constants.h"
 #include "rpc_types.hh"
 #include "types.hh"
 

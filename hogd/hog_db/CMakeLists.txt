@@ -125,19 +125,3 @@ hogd_discover_tests(
   hog_db_test
 )
 
-add_executable(
-  ramdb_ref_fixture_gen
-  ramdb_ref_fixture_gen.cc
-)
-target_link_libraries(
-  ramdb_ref_fixture_gen
-  hog_db
-)
-
-add_test(
-  NAME generate_phase2_fixtures
-  COMMAND $<TARGET_FILE:ramdb_ref_fixture_gen> ${CMAKE_BINARY_DIR}/phase2_fixtures
-)
-set_tests_properties(generate_phase2_fixtures PROPERTIES
-  FIXTURES_SETUP phase2_fixtures
-)

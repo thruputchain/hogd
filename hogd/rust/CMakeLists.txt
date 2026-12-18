@@ -122,6 +122,5 @@ add_test(
 
 # Set environment variables for the test
 set_tests_properties(rust_workspace_tests PROPERTIES
-  FIXTURES_REQUIRED phase2_fixtures
-  ENVIRONMENT "${HOGD_RUST_ENV};RAMDB_REF_FIXTURE_DIR=${CMAKE_BINARY_DIR}/phase2_fixtures"
+  ENVIRONMENT "${HOGD_RUST_ENV}"
 )

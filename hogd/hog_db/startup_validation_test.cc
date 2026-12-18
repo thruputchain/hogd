@@ -67,10 +67,10 @@ protected:
     ASSERT_TRUE(dir.has_value());
     db_path_ = dir->get_path();
 
-    HogDbStatus<RAMDB> db =
-        RAMDB::open(db_path_, Database::estimate_heap_size(kHeapSize), 0);
+    DBStatus<std::unique_ptr<Database>> db =
+        Database::open(db_path_, Database::estimate_heap_size(kHeapSize), 0);
     ASSERT_TRUE(db.has_value());
-    RPCContext ctx(HogDbDAO(std::move(*db)), nullptr);
+    RPCContext ctx(HogDbDAO(RAMDB(std::move(*db))), nullptr);
 
     ctx.initialize_cost_model(cost_model_);
     ASSERT_TRUE(ctx.get_db().write_cost_model(cost_model_).has_value());
@@ -102,10 +102,10 @@ protected:
   // The recovered database, reopened the way startup does.
   HogDbDAO reopen()
   {
-    HogDbStatus<RAMDB> db =
-        RAMDB::open(db_path_, Database::estimate_heap_size(kHeapSize), 0);
+    DBStatus<std::unique_ptr<Database>> db =
+        Database::open(db_path_, Database::estimate_heap_size(kHeapSize), 0);
     CHECK(db.has_value());
-    return HogDbDAO(std::move(*db));
+    return HogDbDAO(RAMDB(std::move(*db)));
   }
 
   std::string db_path_;
@@ -257,21 +257,18 @@ TEST_F(RecoveredTipTest, RejectsPersistedMaximumHeight)
 // into a servable tip (#4293).
 TEST_F(RecoveredTipTest, RejectsDefaultWalletWithUnregisteredContractType)
 {
-  {
-    HogDbDAO db = reopen();
-    HogDbStatus<DbTip> tip = db.read_dbtip();
-    ASSERT_TRUE(tip.has_value());
+  HogDbDAO db = reopen();
+  HogDbStatus<DbTip> tip = db.read_dbtip();
+  ASSERT_TRUE(tip.has_value());
 
-    tip->default_wallet.contract_type =
-        static_cast<ContractType>(std::numeric_limits<uint32_t>::max());
-    // Recompute so the config-hash guard passes and the type check is what
-    // bites.
-    tip->value.proposal_header.config_hash = compute_config_hash(
-        make_config_hash_preimage(cost_model_, tip->network_config,
-                                  tip->default_wallet));
-    ASSERT_TRUE(db.write_dbtip(*tip).has_value());
-    ASSERT_TRUE(db.commit().has_value());
-  }
+  tip->default_wallet.contract_type =
+      static_cast<ContractType>(std::numeric_limits<uint32_t>::max());
+  // Recompute so the config-hash guard passes and the type check is what bites.
+  tip->value.proposal_header.config_hash = compute_config_hash(
+      make_config_hash_preimage(cost_model_, tip->network_config,
+                                tip->default_wallet));
+  ASSERT_TRUE(db.write_dbtip(*tip).has_value());
+  ASSERT_TRUE(db.commit().has_value());
 
   HogDbDAO recovered_db = reopen();
   const HogDbStatus<DbTip> recovered = recovered_db.read_dbtip();
@@ -285,20 +282,17 @@ TEST_F(RecoveredTipTest, RejectsDefaultWalletWithUnregisteredContractType)
 // against the decoded code row (#4306).
 TEST_F(RecoveredTipTest, RejectsDefaultWalletTypeMismatchingContractRow)
 {
-  {
-    HogDbDAO db = reopen();
-    HogDbStatus<DbTip> tip = db.read_dbtip();
-    ASSERT_TRUE(tip.has_value());
+  HogDbDAO db = reopen();
+  HogDbStatus<DbTip> tip = db.read_dbtip();
+  ASSERT_TRUE(tip.has_value());
 
-    tip->default_wallet.contract_type = ContractType::kRv32;
-    // Recompute so the config-hash guard passes and the type check is what
-    // bites.
-    tip->value.proposal_header.config_hash = compute_config_hash(
-        make_config_hash_preimage(cost_model_, tip->network_config,
-                                  tip->default_wallet));
-    ASSERT_TRUE(db.write_dbtip(*tip).has_value());
-    ASSERT_TRUE(db.commit().has_value());
-  }
+  tip->default_wallet.contract_type = ContractType::kRv32;
+  // Recompute so the config-hash guard passes and the type check is what bites.
+  tip->value.proposal_header.config_hash = compute_config_hash(
+      make_config_hash_preimage(cost_model_, tip->network_config,
+                                tip->default_wallet));
+  ASSERT_TRUE(db.write_dbtip(*tip).has_value());
+  ASSERT_TRUE(db.commit().has_value());
 
   HogDbDAO recovered_db = reopen();
   const HogDbStatus<DbTip> recovered = recovered_db.read_dbtip();
@@ -340,21 +334,19 @@ TEST_F(RecoveredTipTest, RejectsDefaultWalletWithUndecodableContractRow)
 TEST_F(RecoveredTipTest, RejectsMaxSavepointDepthOutsideGenesisBounds)
 {
   for (uint32_t depth : {0U, kSavepointDepthCeiling + 1}) {
-    {
-      HogDbDAO db = reopen();
-      HogDbStatus<DbTip> tip = db.read_dbtip();
-      ASSERT_TRUE(tip.has_value());
+    HogDbDAO db = reopen();
+    HogDbStatus<DbTip> tip = db.read_dbtip();
+    ASSERT_TRUE(tip.has_value());
 
-      NetworkConfigParams::set_param(
-          tip->network_config, ConfigParamID::kConfigParamMaxSavepointDepth,
-          depth);
-      // Recompute so the config-hash guard passes and the bound is what bites.
-      tip->value.proposal_header.config_hash = compute_config_hash(
-          make_config_hash_preimage(cost_model_, tip->network_config,
-                                    tip->default_wallet));
-      ASSERT_TRUE(db.write_dbtip(*tip).has_value());
-      ASSERT_TRUE(db.commit().has_value());
-    }
+    NetworkConfigParams::set_param(tip->network_config,
+                                   ConfigParamID::kConfigParamMaxSavepointDepth,
+                                   depth);
+    // Recompute so the config-hash guard passes and the bound is what bites.
+    tip->value.proposal_header.config_hash = compute_config_hash(
+        make_config_hash_preimage(cost_model_, tip->network_config,
+                                  tip->default_wallet));
+    ASSERT_TRUE(db.write_dbtip(*tip).has_value());
+    ASSERT_TRUE(db.commit().has_value());
 
     HogDbDAO recovered_db = reopen();
     const HogDbStatus<DbTip> recovered = recovered_db.read_dbtip();
@@ -410,20 +402,18 @@ TEST_F(RecoveredTipTest, RejectsAdmissionRangesTheBuildCannotServe)
            Case{.id = ConfigParamID::kConfigParamMinSyscallApiMinor,
                 .value = newest_minor + 1},
        }) {
-    {
-      HogDbDAO db = reopen();
-      HogDbStatus<DbTip> tip = db.read_dbtip();
-      ASSERT_TRUE(tip.has_value());
+    HogDbDAO db = reopen();
+    HogDbStatus<DbTip> tip = db.read_dbtip();
+    ASSERT_TRUE(tip.has_value());
 
-      tip->network_config = NetworkConfigParams::stated_defaults();
-      state(tip->network_config, c);
-      // Recompute so the config-hash guard passes and the range is what bites.
-      tip->value.proposal_header.config_hash = compute_config_hash(
-          make_config_hash_preimage(cost_model_, tip->network_config,
-                                    tip->default_wallet));
-      ASSERT_TRUE(db.write_dbtip(*tip).has_value());
-      ASSERT_TRUE(db.commit().has_value());
-    }
+    tip->network_config = NetworkConfigParams::stated_defaults();
+    state(tip->network_config, c);
+    // Recompute so the config-hash guard passes and the range is what bites.
+    tip->value.proposal_header.config_hash = compute_config_hash(
+        make_config_hash_preimage(cost_model_, tip->network_config,
+                                  tip->default_wallet));
+    ASSERT_TRUE(db.write_dbtip(*tip).has_value());
+    ASSERT_TRUE(db.commit().has_value());
 
     HogDbDAO recovered_db = reopen();
     const HogDbStatus<DbTip> recovered = recovered_db.read_dbtip();

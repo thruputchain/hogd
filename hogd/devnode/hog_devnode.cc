@@ -37,6 +37,7 @@
 #include "hogd/devnode/hog_devnode_node.h"
 #include "hogd/devnode/hog_devnode_tmp_dir.h"
 #include "hogd/devnode/runtime_manifest.h"
+#include "hogd/hog_db/rust_ramdb.h"
 #include "hogd/hog_exec/shared.h"
 #include "hogd/init.h"
 #include "types.hh"

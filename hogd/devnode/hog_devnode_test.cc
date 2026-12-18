@@ -88,8 +88,6 @@
 #include "hogd/hog_exec/runtime/rv32/test_program_builder.h"
 #include "hogd/hog_mempool/shared.h"
 #include "hogd/init.h"
-#include "hogd/ramdb/db.h"
-#include "hogd/ramdb/db_status.h"
 #include "hogd/version.h"
 #include "hogd/xdr/protocol_token.h"
 #include "indexer.hh"

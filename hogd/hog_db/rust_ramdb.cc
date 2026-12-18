@@ -4,16 +4,32 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstddef>
+#include <cstdint>
 #include <cstdlib>
 #include <exception>
 #include <filesystem>
+#include <memory>
+#include <optional>
+#include <span>
 #include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
 
 #include "hogd/base/bits.h"
 #include "hogd/base/log.h"
 #include "hogd/base/os.h"
+#include "hogd/base/span.h"
+#include "hogd/base/worker_pool.h"
+#include "hogd/hog_db/materialized_change.h"
+#include "hogd/hog_db/status.h"
 #include "hogd/metrics/metrics.h"
 #include "hogd/metrics/shared.h"
+#include "hogd/ramdb/constants.h"
+#include "hogd/ramdb/db.h"
+#include "hogd/ramdb/db_status.h"
+#include "hogd/rust/ramdb_ffi/bindings.h"
 
 namespace hogd {
 
@@ -49,7 +65,7 @@ struct OwnedRustBytesGuard {
   }
   OwnedRustBytesGuard(OwnedRustBytesGuard &&other) noexcept : bytes(other.bytes)
   {
-    other.bytes = RamdbOwnedBytes{nullptr, 0, 0};
+    other.bytes = RamdbOwnedBytes{.ptr = nullptr, .len = 0, .cap = 0};
   }
   OwnedRustBytesGuard &operator=(OwnedRustBytesGuard &&other) noexcept
   {
@@ -58,7 +74,7 @@ struct OwnedRustBytesGuard {
         ramdb_ffi_bytes_free(bytes);
       }
       bytes = other.bytes;
-      other.bytes = RamdbOwnedBytes{nullptr, 0, 0};
+      other.bytes = RamdbOwnedBytes{.ptr = nullptr, .len = 0, .cap = 0};
     }
     return *this;
   }
@@ -303,7 +319,7 @@ RustRamdb::get(std::span<const std::byte> key)
   if (st != RamdbStatus::Ok) {
     return rust_status_to_hog_db_error(st);
   }
-  return DBItem{tag, owned_bytes_to_span(val)};
+  return DBItem{.type = tag, .value = owned_bytes_to_span(val)};
 }
 
 HogDbStatus<void>
@@ -488,7 +504,7 @@ RustRamdb::apply_partitions(
   if (writer_ == nullptr) {
     return HogDbError(HogDbCode::kInternal);
   }
-  ParallelApplyCtx ctx{&vecs, &pool};
+  ParallelApplyCtx ctx{.vecs = &vecs, .pool = &pool};
   RamdbStatus st =
       ramdb_ffi_apply_parallel(writer_, &parallel_apply_trampoline, &ctx);
   if (ctx.eptr) {
@@ -570,7 +586,7 @@ void
 RustRamdb::get_each_parallel(GetEachCallback fn, size_t width, WorkerPool &pool)
 {
   if (ro_ != nullptr) {
-    ScanCtx ctx{&fn, nullptr};
+    ScanCtx ctx{.fn = &fn, .eptr = nullptr};
     RamdbStatus st = ramdb_ffi_readonly_for_each(ro_, &scan_trampoline, &ctx);
     CHECK(st == RamdbStatus::Ok);
     if (ctx.eptr) {
@@ -585,8 +601,7 @@ RustRamdb::get_each_parallel(GetEachCallback fn, size_t width, WorkerPool &pool)
   if (part_count == 0) {
     return;
   }
-  const size_t target_jobs =
-      std::max<size_t>(1, static_cast<size_t>(available_parallelism()) * 4);
+  const size_t target_jobs = std::max<size_t>(1, available_parallelism() * 4);
   const size_t batch =
       std::max<size_t>(1,
                        std::min(width > 0 ? width : kDefaultParallelRangeWidth,
@@ -596,7 +611,7 @@ RustRamdb::get_each_parallel(GetEachCallback fn, size_t width, WorkerPool &pool)
   for (size_t start = 0; start < part_count; start += batch) {
     const size_t end = std::min(start + batch, part_count);
     scope.submit([this, &fn, start, end] {
-      ScanCtx ctx{&fn, nullptr};
+      ScanCtx ctx{.fn = &fn, .eptr = nullptr};
       for (size_t p = start; p < end; ++p) {
         RamdbStatus st =
             ramdb_ffi_latest_scan_partition(reader_, p, &scan_trampoline, &ctx);

@@ -275,10 +275,10 @@ protected:
   {
     auto dir = Directory::open_temporary();
     ASSERT_TRUE(dir.has_value());
-    auto db =
-        RAMDB::open(dir->get_path(), Database::estimate_heap_size(10_MiB), 0);
+    auto db = Database::open(dir->get_path(),
+                             Database::estimate_heap_size(10_MiB), 0);
     ASSERT_TRUE(db.has_value());
-    dao_ = HogDbDAO(std::move(*db));
+    dao_ = HogDbDAO(RAMDB(std::move(*db)));
   }
 
   void seed_bytestring(size_t length)

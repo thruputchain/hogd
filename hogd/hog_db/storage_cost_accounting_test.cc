@@ -416,10 +416,10 @@ protected:
       std::error_code ignored;
       std::filesystem::remove_all(path, ignored);
     });
-    auto db =
-        RAMDB::open(dir->get_path(), Database::estimate_heap_size(10_MiB), 0);
+    auto db = Database::open(dir->get_path(),
+                             Database::estimate_heap_size(10_MiB), 0);
     ASSERT_TRUE(db.has_value());
-    HogDbDAO dao(std::move(*db));
+    HogDbDAO dao(RAMDB(std::move(*db)));
 
     ASSERT_TRUE(
         dao.write_address_balance(owner(), kBalanceAtStart).has_value());

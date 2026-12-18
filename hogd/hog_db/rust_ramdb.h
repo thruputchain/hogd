@@ -96,7 +96,7 @@ public:
   bool snapshot_recommended() const;
   size_t disk_bytes_written() const;
   uint64_t current_lsn() const;
-  void register_metrics();
+  static void register_metrics();
 
   void get_each_parallel(GetEachCallback fn,
                          size_t width = kDefaultParallelRangeWidth,

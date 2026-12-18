@@ -3,26 +3,34 @@
 // paused, when sync() fails, and for unsynced native-token age writes.
 
 #include <gtest/gtest.h>
+#include <unistd.h>
 
+#include <array>
 #include <chrono>
 #include <cstddef>
-#include <cstdint>
 #include <filesystem>
+#include <format>
 #include <fstream>
+#include <ios>
 #include <latch>
 #include <memory>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <thread>
 #include <utility>
+#include <vector>
 
 #include "address_auth.hh"
+#include "auth_claim.hh"
 #include "auth_rpc.hh"
 #include "consensus.hh"
 #include "db_gateway.hh"
 #include "db_sched.hh"
+#include "executor_to_db_rpc.hh"
 #include "rpc_types.hh"
 #include "storage_item.hh"
 #include "types.hh"
@@ -30,21 +38,26 @@
 #include "hogd/base/io.h"
 #include "hogd/base/log.h"
 #include "hogd/base/types.h"
+#include "hogd/base/worker_pool.h"
 #include "hogd/base/xdr_util.h"
 #include "hogd/hog_db/hog_db_dao.h"
 #include "hogd/hog_db/hog_types.h"
 #include "hogd/hog_db/invoke_tx.h"
+#include "hogd/hog_db/materialized_change.h"
 #include "hogd/hog_db/recover_to_height.h"
 #include "hogd/hog_db/rpc_context.h"
 #include "hogd/hog_db/rpc_from_auth.h"
 #include "hogd/hog_db/rpc_from_exec.h"
 #include "hogd/hog_db/rpc_from_gateway.h"
 #include "hogd/hog_db/rpc_from_sched.h"
+#include "hogd/hog_db/rust_ramdb.h"
 #include "hogd/hog_db/status.h"
+#include "hogd/ramdb/constants.h"
 #include "hogd/ramdb/db.h"
 #include "hogd/storage_cost/storage_cost_model.h"
+#include "x23/cleanup.h"
 #include "x23/serialize.h"
-#include "x23/x23.h"
+#include "x23/vec.h"
 
 namespace hogd {
 namespace {
@@ -147,7 +160,7 @@ struct CommitHarness {
 
   static ContractAddress treasury_addr() { return make_addr(0xFE); }
 
-  void fund_genesis_account(ContractAddress const &acct, int128_t balance)
+  void fund_genesis_account(ContractAddress const &acct, int128_t balance) const
   {
     CHECK(ctx->get_db().write_address_balance(acct, balance).has_value());
     AddressAuthData auth_data{};
@@ -182,9 +195,9 @@ struct CommitHarness {
   // Open block 1 (height 1, block id 101) updating addr's balance/auth AND
   // optionally funding a brand-new address newly_funded (so BalanceLock creates
   // its height-1 native-token age row in block 1).
-  BlockID
-  prepare_block1(ContractAddress const &addr, int128_t add_balance,
-                 std::optional<ContractAddress> newly_funded = std::nullopt)
+  BlockID prepare_block1(
+      ContractAddress const &addr, int128_t add_balance,
+      std::optional<ContractAddress> newly_funded = std::nullopt) const
   {
     const BlockID parent_id = 100;
     const BlockID block1_id = 101;

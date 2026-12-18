@@ -8,8 +8,6 @@ rust-version = "1.96"
 [dependencies]
 ramdb = "0.1.1"
 
-[dev-dependencies]
-blake3 = "1"
 
 [lib]
 crate-type = ["rlib"]

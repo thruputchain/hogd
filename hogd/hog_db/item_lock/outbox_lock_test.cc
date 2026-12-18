@@ -290,10 +290,10 @@ protected:
     auto dir = Directory::open_temporary();
     ASSERT_TRUE(dir.has_value());
     dir_path_ = dir->get_path();
-    auto db =
-        RAMDB::open(dir->get_path(), Database::estimate_heap_size(10_MiB), 0);
+    auto db = Database::open(dir->get_path(),
+                             Database::estimate_heap_size(10_MiB), 0);
     ASSERT_TRUE(db.has_value());
-    dao_ = std::make_unique<HogDbDAO>(std::move(*db));
+    dao_ = std::make_unique<HogDbDAO>(RAMDB(std::move(*db)));
     ASSERT_TRUE(dao_->write_address_balance(owner(), kBalance).has_value());
   }
 
