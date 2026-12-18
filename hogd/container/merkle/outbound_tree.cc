@@ -35,6 +35,21 @@ to_key(const OutboundMessage &message)
   return key;
 }
 
+OutboundMessage
+from_key(const std::array<uint64_t, 8> &key)
+{
+  std::array<uint64_t, 4> sender;
+  std::array<uint64_t, 4> id;
+  for (size_t i = 0; i < 4; ++i) {
+    sender[i] = cpu_to_be(key[i]);
+    id[i] = cpu_to_be(key[i + 4]);
+  }
+  return OutboundMessage{
+      .sender = std::bit_cast<ContractAddress>(sender),
+      .message_id = std::bit_cast<OutboundMessageId>(id),
+  };
+}
+
 // Bit pos of key, counted from its most significant.
 template<size_t N>
 inline unsigned
@@ -150,13 +165,10 @@ OutboundTree::insert(const OutboundMessage &message)
   }
 }
 
-OutboundHash
-OutboundTree::root_hash(size_t num_threads) const
+template<typename F>
+void
+OutboundTree::for_each_leaf(F &&f) const
 {
-  // The leaf hashes in ascending order of their messages. They are read out
-  // before any hashing, which would keep the walk's cache misses from
-  // overlapping.
-  std::vector<SHA256Hash> leaf_hashes;
   // Right-hand children still to visit: at most one per bit of the key.
   std::array<const Node *, kKeyBits> pending;
   size_t num_pending = 0;
@@ -168,10 +180,28 @@ OutboundTree::root_hash(size_t num_threads) const
       pending[num_pending++] = inner->child[1].load(std::memory_order_acquire);
       node = inner->child[0].load(std::memory_order_acquire);
     }
-    leaf_hashes.push_back(static_cast<const Leaf *>(node)->hash);
+    f(*static_cast<const Leaf *>(node));
     node = num_pending != 0 ? pending[--num_pending] : nullptr;
   }
+}
+
+OutboundHash
+OutboundTree::root_hash(size_t num_threads) const
+{
+  // The leaf hashes are read out before any hashing, which would keep the
+  // walk's cache misses from overlapping.
+  std::vector<SHA256Hash> leaf_hashes;
+  for_each_leaf([&](const Leaf &leaf) { leaf_hashes.push_back(leaf.hash); });
   return Rfc6962::root(leaf_hashes, num_threads);
+}
+
+OutboundMessageBatch
+OutboundTree::leaves() const
+{
+  OutboundMessageBatch messages;
+  for_each_leaf(
+      [&](const Leaf &leaf) { messages.push_back(from_key(leaf.key)); });
+  return messages;
 }
 
 void

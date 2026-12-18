@@ -12,8 +12,10 @@
 #include "hogd/container/merkle/hex_array.h"
 #include "hogd/container/merkle/merkle_trie.h"
 #include "hogd/container/merkle/node.h"
+#include "hogd/container/merkle/outbound_tree.h"
 #include "hogd/crypto/crypto.h"
 #include "indexer.hh"
+#include "outbound_queue.hh"
 #include "transaction.hh"
 #include "types.hh"
 #include "x23/serialize.h"
@@ -98,6 +100,20 @@ compute_indexer_txs_root(const ProposedTransactionBatch &tx_bodies)
   return trie.get_root_hash();
 }
 
+IndexerPayloadStatus<OutboundHash>
+compute_indexer_outbound_root(const OutboundMessageBatch &messages)
+{
+  OutboundTree tree;
+  for (size_t i = 0; i < messages.size(); ++i) {
+    if (i > 0 && !(messages[i - 1] < messages[i])) {
+      return std::unexpected(
+          std::format("outbound message {} is not above the one before it", i));
+    }
+    tree.insert(messages[i]);
+  }
+  return tree.root_hash(/*num_threads=*/1);
+}
+
 IndexerPayloadStatus<void>
 validate_indexer_committed_payload(const IndexerCommittedBlockPayload &payload)
 {
@@ -120,6 +136,13 @@ validate_indexer_committed_payload(const IndexerCommittedBlockPayload &payload)
   }
   if (roots->txs_hash != payload.consensus_value.proposal_header.txs_hash) {
     return std::unexpected("transaction root differs from ProposalHeader");
+  }
+  auto outbound_root = compute_indexer_outbound_root(payload.outbound_messages);
+  if (!outbound_root) {
+    return std::unexpected(outbound_root.error());
+  }
+  if (*outbound_root != payload.consensus_value.proposal_header.outbound_hash) {
+    return std::unexpected("outbound root differs from ProposalHeader");
   }
   return IndexerPayloadStatus<void>{};
 }

@@ -406,9 +406,20 @@ EventRPCContext::close_block(BlockID block_id, BlockHeight block_height)
     // link() and our claim, it would unlink the file we are about to depend
     // on at commit.  Claiming first means the count never reaches zero while
     // this block still needs the name.
+    //
+    // The outbound file is published first, so that an events file under its
+    // final name means the block's whole record is durable.
     {
       std::scoped_lock g(lock_);
+      retain_outbound_file(roots.outbound_hash);
+      context->get().set_outbound_root(roots.outbound_hash);
       retain_events_file(roots.events_hash);
+    }
+    if (auto published = indexer_outbox_store_.publish_outbound_file(
+            roots.outbound_hash, context->get().get_outbound_messages());
+        !published) {
+      panic("failed to publish outbound file for event block {}: {}", block_id,
+            published.error());
     }
     co_await context->get().finish_file(roots.events_hash);
   } catch (const std::exception &e) {
@@ -521,6 +532,14 @@ EventRPCContext::commit_block(BlockID block_id, ConsensusValue consensus_value)
       finish_block_operation(block_id, context_ptr, false);
       co_return EventError{EventErrorCode::kBadBlockID};
     }
+    if (context_ptr->get().outbound_root() !=
+        consensus_value.proposal_header.outbound_hash) {
+      error("commit_block: block {} outbound root does not match finalized "
+            "outbound_hash",
+            block_id);
+      finish_block_operation(block_id, context_ptr, false);
+      co_return EventError{EventErrorCode::kBadBlockID};
+    }
     const IndexerOutboxCommittedStoredPayload stored{
         .format_version = kIndexerOutboxFormatVersion,
         .consensus_value = consensus_value,
@@ -563,11 +582,20 @@ EventRPCContext::commit_block(BlockID block_id, ConsensusValue consensus_value)
       finish_block_operation(block_id, context_ptr, false);
       co_return EventError{EventErrorCode::kInternal};
     }
+    auto outbound_messages = indexer_outbox_store_.load_outbound_file(
+        consensus_value.proposal_header.outbound_hash);
+    if (!outbound_messages) {
+      error("failed to read outbound file for committed height {}: {}",
+            block_height, outbound_messages.error());
+      finish_block_operation(block_id, context_ptr, false);
+      co_return EventError{EventErrorCode::kInternal};
+    }
     IndexerOutboxCommittedPayload committed{
         .format_version = kIndexerOutboxFormatVersion,
         .consensus_value = consensus_value,
         .event_logs = std::move(pairs->event_logs),
         .tx_bodies = std::move(pairs->tx_bodies),
+        .outbound_messages = std::move(*outbound_messages),
     };
     if (auto published =
             co_await indexer_outbox_store_.publish_committed(committed);
@@ -624,6 +652,7 @@ EventRPCContext::commit_block(BlockID block_id, ConsensusValue consensus_value)
   {
     std::scoped_lock g(lock_);
     retain_events_file(consensus_value.proposal_header.events_hash);
+    retain_outbound_file(consensus_value.proposal_header.outbound_hash);
   }
 
   EventBlockContext::warn_slow_phase("commit", block_id,
@@ -734,6 +763,13 @@ EventRPCContext::reconcile_outbox_tip(BlockID block_id,
           !pairs) {
         error("canonical events file for tip height {} is unreadable: {}",
               tip_height, pairs.error());
+        co_return EventError{EventErrorCode::kInternal};
+      }
+      if (auto outbound = indexer_outbox_store_.load_outbound_file(
+              consensus_value.proposal_header.outbound_hash);
+          !outbound) {
+        error("canonical outbound file for tip height {} is unreadable: {}",
+              tip_height, outbound.error());
         co_return EventError{EventErrorCode::kInternal};
       }
       promotion_needed = true;
@@ -874,6 +910,9 @@ EventRPCContext::reconcile_outbox_tip(BlockID block_id,
     std::scoped_lock g(lock_);
     for (const auto &record : *records) {
       retain_events_file(record.event_root);
+    }
+    for (const OutboundHash &root : history->outbound_roots) {
+      retain_outbound_file(root);
     }
   }
 
@@ -1436,6 +1475,28 @@ EventRPCContext::release_events_file(SHA256Hash const &hash)
   }
 }
 
+void
+EventRPCContext::retain_outbound_file(OutboundHash const &root)
+{
+  ++outbound_file_refs_[root];
+}
+
+void
+EventRPCContext::release_outbound_file(OutboundHash const &root)
+{
+  auto it = outbound_file_refs_.find(root);
+  CHECK(it != outbound_file_refs_.end());
+  CHECK_GT(it->second, 0U);
+  if (--it->second > 0) {
+    return;
+  }
+  outbound_file_refs_.erase(it);
+  if (auto removed = indexer_outbox_store_.remove_outbound_file(root);
+      !removed) {
+    warn("failed to remove outbound file: {}", removed.error());
+  }
+}
+
 x23::UniqueFd
 EventRPCContext::gc_context_internal(
     std::unordered_map<BlockID, PerThreadARC<EventBlockContext>>::iterator it)
@@ -1451,6 +1512,9 @@ EventRPCContext::gc_context_internal(
   // shares the same event root, which is what the refcount tracks.
   if (it->second.get().has_root_hash()) {
     release_events_file(it->second.get().root_hash());
+  }
+  if (const auto &outbound_root = it->second.get().outbound_root()) {
+    release_outbound_file(*outbound_root);
   }
 
   cache_.erase(it->first);

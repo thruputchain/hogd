@@ -21,6 +21,7 @@
 #include "hogd/hog_event/event_block_context.h"
 #include "hogd/hog_event/indexer_outbox.h"
 #include "hogd/hog_event/status.h"
+#include "outbound_queue.hh"
 #include "rpc_types.hh"
 #include "transaction.hh"
 #include "types.hh"
@@ -152,6 +153,9 @@ private:
   // Drops one block's claim on [hash], unlinking the file when the last one
   // goes away.  Caller holds lock_.
   void release_events_file(SHA256Hash const &hash);
+  // The same for <outbound root>.outbound files.
+  void retain_outbound_file(OutboundHash const &root);
+  void release_outbound_file(OutboundHash const &root);
 
   // Bumps indexer_publications_ and schedules its waiters. The tail path
   // calls it under outbox_commit_lock_ so a handler's sample and commit's bump
@@ -208,6 +212,9 @@ private:
   // In-memory only.  Files that survive a crash have no claims, and reclaiming
   // those is startup reconciliation's job.
   std::unordered_map<SHA256Hash, size_t, SipHash24Hasher> events_file_refs_;
+  // Claims on each <outbound root>.outbound file, guarded by lock_, kept the
+  // same way: every block without outbound messages shares one root.
+  std::unordered_map<SHA256Hash, size_t, SipHash24Hasher> outbound_file_refs_;
   // Guarded by outbox_commit_lock_. Every record through this finalized
   // height is durable and pullable, including a crash-window record one ahead
   // of HogDB. A record whose sync is still running is above it.

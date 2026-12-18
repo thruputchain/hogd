@@ -222,7 +222,7 @@ public:
   // into the consensus event trie.
   //
   // [outbound] is the transaction's outbound messages, for the block's
-  // outbound tree. They are not written to the events file.
+  // outbound tree, which close_block writes to the block's outbound file.
   x23::MaybeAsync<bool> add_event(const TxEventLog &event,
                                   const ProposedTransaction &body,
                                   std::span<const OutboundMessage> outbound);
@@ -230,11 +230,22 @@ public:
   // The root of the block's outbound tree (ProposalHeader::outbound_hash):
   // every message add_event() was given, each once.
   OutboundHash get_outbound_hash() const;
+  // The outbound tree's leaves: every message add_event() was given, once, in
+  // ascending order.
+  OutboundMessageBatch get_outbound_messages() const;
   x23::Async<void> finish_file_write();
   x23::Async<void> finish_file(SHA256Hash const &hash);
 
   x23::Async<void> wait_file_done();
   void delete_events_file();
+
+  // Set once close_block has published the block's outbound file and claimed
+  // its name, which EventRPCContext releases at teardown.
+  void set_outbound_root(OutboundHash const &root) { outbound_root_ = root; }
+  std::optional<OutboundHash> const &outbound_root() const
+  {
+    return outbound_root_;
+  }
 
   // Set once the block has published its events file; the name is shared, so
   // reclamation is EventRPCContext's job rather than this context's.
@@ -370,6 +381,7 @@ private:
   BlockHeight block_height_ = -1;
   SHA256Hash root_hash_{};
   bool has_root_hash_ = false;
+  std::optional<OutboundHash> outbound_root_;
   x23::CoroFutex<bool> file_done_ = false;
 };
 

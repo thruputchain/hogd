@@ -89,6 +89,9 @@ struct IndexerOutboxLoadedCommittedRecord {
 // NOLINTBEGIN(bugprone-exception-escape)
 struct IndexerOutboxValidatedHistory {
   std::vector<IndexerOutboxCommittedRecordInfo> records;
+  // The outbound root of each current-protocol record, naming the
+  // <outbound root>.outbound file it references.
+  std::vector<OutboundHash> outbound_roots;
   std::vector<IndexerOutboxEpochOriginInfo> origins;
   std::optional<IndexerOutboxEpochOrigin> current_origin;
   std::optional<IndexerOutboxCommittedRecordInfo> latest;
@@ -113,10 +116,9 @@ void fail_next_indexer_outbox_operation_for_test(IndexerOutboxFaultPoint point);
 IndexerOutboxStatus<size_t>
 indexer_outbox_file_size_for_payload(size_t payload_size);
 IndexerOutboxStatus<void> validate_indexer_outbox_file_size(size_t file_size);
-IndexerOutboxStatus<size_t>
-indexer_event_pull_rpc_record_size_for_parts(size_t consensus_value_xdr_size,
-                                             size_t event_logs_xdr_size,
-                                             size_t tx_bodies_xdr_size);
+IndexerOutboxStatus<size_t> indexer_event_pull_rpc_record_size_for_parts(
+    size_t consensus_value_xdr_size, size_t event_logs_xdr_size,
+    size_t tx_bodies_xdr_size, size_t outbound_messages_xdr_size);
 
 // The outbox directory is private, operator-owned state. open() requires an
 // existing 0700 directory. open_or_create_in() creates indexer-outbox beneath
@@ -146,6 +148,8 @@ public:
   // against the padded one its own header round-trips back.
   static std::string epoch_origin_filename(const ProtocolCommit &protocol);
   static std::string current_epoch_origin_filename();
+  // The name, in the events directory, of the outbound file for [root].
+  static std::string outbound_filename(const OutboundHash &root);
   IndexerOutboxStatus<void>
   publish_candidate(const IndexerOutboxCandidatePayload &payload) const;
   // publish_candidate() for a payload whose two vectors are already encoded,
@@ -186,6 +190,18 @@ public:
   // from any thread -- it touches only the record's own file and the directory
   // fd.
   IndexerOutboxStatus<void> sync_committed(BlockHeight block_height) const;
+  // Writes [messages], the leaves of the outbound tree whose root is [root],
+  // as <root>.outbound beside the events files, durably. A file already under
+  // that name holds the same messages, so it is kept.
+  IndexerOutboxStatus<void>
+  publish_outbound_file(const OutboundHash &root,
+                        const OutboundMessageBatch &messages) const;
+  // Unlinks <root>.outbound, which nothing claims any longer.
+  IndexerOutboxStatus<void>
+  remove_outbound_file(const OutboundHash &root) const;
+  // The messages <root>.outbound holds. Their root is not recomputed.
+  IndexerOutboxStatus<OutboundMessageBatch>
+  load_outbound_file(const OutboundHash &root) const;
   x23::Async<IndexerOutboxStatus<IndexerOutboxCommittedPayload>>
   load_committed(BlockHeight block_height) const;
   x23::Async<IndexerOutboxStatus<IndexerOutboxLoadedCommittedRecord>>
@@ -295,8 +311,17 @@ private:
   validate_payload_digest(std::string_view filename,
                           const IndexerOutboxRecordHeader &header) const;
   IndexerOutboxStatus<bool> has_regular_file(std::string_view filename) const;
-  // Reads <event_root>.events from the events directory and reassembles the
-  // full committed payload the stored record references.
+  // The whole of [name] in the events directory, bounded by the replay limit.
+  IndexerOutboxStatus<std::vector<uint8_t>>
+  read_payload_file(const std::string &name) const;
+  // Writes [bytes] durably as [name] in the events directory unless a file
+  // already has that name.
+  IndexerOutboxStatus<void>
+  publish_payload_file(const std::string &name,
+                       std::span<const uint8_t> bytes) const;
+  // Reads <event_root>.events and <outbound root>.outbound from the events
+  // directory and reassembles the full committed payload the stored record
+  // references.
   IndexerOutboxStatus<IndexerOutboxCommittedPayload>
   assemble_committed_payload(const IndexerOutboxRecordHeader &header,
                              std::span<const uint8_t> stored_bytes) const;
@@ -310,6 +335,8 @@ private:
   // is missing or not a regular file.
   IndexerOutboxStatus<uint64_t>
   probe_events_file_size(const EventsHash &event_root) const;
+  IndexerOutboxStatus<uint64_t>
+  probe_outbound_file_size(const OutboundHash &root) const;
   // Reconciliation-time validation of one current-protocol committed record:
   // decodes the record's own stored payload (a few hundred bytes) against its
   // header, and probes that the referenced events file exists and fits the
@@ -317,7 +344,8 @@ private:
   // are validated fail-closed wherever they are loaded, so restart-to-ready
   // stays proportional to record count rather than retained transaction
   // bytes.
-  IndexerOutboxStatus<void> validate_committed_record_reference(
+  // Returns the record's outbound root.
+  IndexerOutboxStatus<OutboundHash> validate_committed_record_reference(
       const IndexerOutboxCommittedRecordInfo &record) const;
   // Common tail of committed publication. [payload_for_ensure] non-null means
   // the caller holds the full payload, a missing events file is written from
@@ -358,6 +386,9 @@ private:
   // Guarded by committed_publication_lock_.
   mutable std::unordered_set<SHA256Hash, SipHash24Hasher>
       established_event_roots_;
+  // The same for <outbound root>.outbound files.
+  mutable std::unordered_set<SHA256Hash, SipHash24Hasher>
+      established_outbound_roots_;
   mutable size_t committed_history_scan_count_ = 0;
 };
 

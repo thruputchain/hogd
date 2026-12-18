@@ -123,6 +123,7 @@ make_consensus_value(BlockHeight height, SHA256Hash event_root,
   auto txs_root = compute_indexer_txs_root(proposal_bodies);
   CHECK(txs_root.has_value());
   value.proposal_header.txs_hash = *txs_root;
+  value.proposal_header.outbound_hash = *compute_indexer_outbound_root({});
   value.proposal_txs_hash =
       proposal_txs_compatibility_hash(make_proposal_txs(proposal_bodies));
   return value;
@@ -244,6 +245,7 @@ make_first_outbox_block()
   auto txs_root = compute_indexer_txs_root(/*tx_bodies=*/{});
   CHECK(txs_root.has_value());
   value.proposal_header.txs_hash = *txs_root;
+  value.proposal_header.outbound_hash = *compute_indexer_outbound_root({});
   value.proposal_txs_hash = proposal_txs_compatibility_hash(proposal);
   IndexerCommittedBlockPayload payload{
       .format_version = kIndexerOutboxFormatVersion,

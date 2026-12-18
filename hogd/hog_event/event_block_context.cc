@@ -202,6 +202,12 @@ EventBlockContext::get_root_hash()
   return trie_->get_root_hash();
 }
 
+OutboundMessageBatch
+EventBlockContext::get_outbound_messages() const
+{
+  return outbound_tree_->leaves();
+}
+
 OutboundHash
 EventBlockContext::get_outbound_hash() const
 {

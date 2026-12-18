@@ -136,6 +136,7 @@ make_consensus_value(BlockHeight height, SHA256Hash event_root,
   auto txs_root = compute_indexer_txs_root(proposal_bodies);
   CHECK(txs_root.has_value());
   value.proposal_header.txs_hash = *txs_root;
+  value.proposal_header.outbound_hash = OutboundTree().root_hash(1);
   value.proposal_txs_hash =
       proposal_txs_compatibility_hash(make_proposal_txs(proposal_bodies));
   return value;
@@ -1298,9 +1299,15 @@ TEST_F(EventRpcTest, TestFromRPC)
   ConsensusValue value =
       make_consensus_value(0, close_result.roots().events_hash,
                            proposal_bodies);
+  value.proposal_header.outbound_hash = close_result.roots().outbound_hash;
   initialize_test_origin(ctx, value);
   EXPECT_EQ(mempool_client.eventsched_commit_block(0, value),
             RPCError::kRPCNone);
+  // The committed payload carries the message, read back from the block's
+  // outbound file.
+  auto committed = ctx.indexer_outbox_store().load_committed(0)();
+  ASSERT_TRUE(committed.has_value()) << committed.error();
+  EXPECT_EQ(committed->outbound_messages, OutboundMessageBatch{message});
 }
 
 TEST_F(EventRpcTest, TestFromRPCWithExplicitIpv4Bind)
@@ -1799,6 +1806,32 @@ TEST_F(EventRpcTest, AbandonClosedBlockReclaimsUnsharedFinalFile)
   EXPECT_FALSE(std::filesystem::exists(temp_file));
 }
 
+// The outbound file is reclaimed with the block, as its events file is.
+TEST_F(EventRpcTest, AbandonClosedBlockReclaimsItsOutboundFile)
+{
+  EventRPCContext ctx(temp_dir());
+  EventExecRpc exec_rpc(ctx);
+  EventMempoolRpc mempool_rpc(ctx);
+
+  EXPECT_EQ(mempool_rpc.eventsched_open_block(1)(), RPCError::kRPCNone);
+  EXPECT_EQ(exec_rpc.eventexecutor_open_block(1), RPCError::kRPCNone);
+  ProposedTransaction body = make_body(33);
+  EXPECT_EQ(exec_rpc.eventexecutor_emit_event(
+                1, 1, make_event(body, 33), body,
+                OutboundMessageBatch{filled_message(0x01, 0xa0)})(),
+            RPCError::kRPCNone);
+  EXPECT_EQ(exec_rpc.eventexecutor_close_block(1), RPCError::kRPCNone);
+  auto result = mempool_rpc.eventsched_close_block(1, 1)();
+  ASSERT_EQ(result.error(), RPCError::kRPCNone);
+
+  const auto outbound_file =
+      std::filesystem::path(temp_dir()) /
+      IndexerOutboxStore::outbound_filename(result.roots().outbound_hash);
+  EXPECT_TRUE(std::filesystem::exists(outbound_file));
+  EXPECT_EQ(mempool_rpc.eventsched_abandon_block(1)(), RPCError::kRPCNone);
+  EXPECT_FALSE(std::filesystem::exists(outbound_file));
+}
+
 TEST_F(EventRpcTest, CommitBlockRetainsFinalFileAsRecordPayload)
 {
   EventRPCContext ctx(temp_dir());
@@ -2210,6 +2243,42 @@ TEST_F(EventRpcTest, CommitPromotesEventsFileAfterContextRestart)
   auto committed = restarted.indexer_outbox_store().load_committed(1)();
   ASSERT_TRUE(committed.has_value()) << committed.error();
   expect_xdr_equal(committed->consensus_value, value);
+}
+
+// Restart promotion reads the block's outbound messages back from its outbound
+// file.
+TEST_F(EventRpcTest, CommitPromotesOutboundFileAfterContextRestart)
+{
+  const OutboundMessage message = filled_message(0x01, 0xa0);
+  ConsensusValue value;
+  ConsensusValue genesis{};
+  genesis.proposal_header.block_height = 0;
+  {
+    EventRPCContext ctx(temp_dir());
+    EventExecRpc exec_rpc(ctx);
+    EventMempoolRpc mempool_rpc(ctx);
+    ASSERT_TRUE(ctx.reconcile_outbox_tip(0, genesis)().has_value());
+    ASSERT_EQ(mempool_rpc.eventsched_open_block(49)(), RPCError::kRPCNone);
+    ASSERT_EQ(exec_rpc.eventexecutor_open_block(49), RPCError::kRPCNone);
+    ProposedTransaction body = make_body(34);
+    ASSERT_EQ(
+        exec_rpc.eventexecutor_emit_event(49, 1, make_event(body, 34), body,
+                                          OutboundMessageBatch{message})(),
+        RPCError::kRPCNone);
+    ASSERT_EQ(exec_rpc.eventexecutor_close_block(49), RPCError::kRPCNone);
+    EventBlockResult closed = mempool_rpc.eventsched_close_block(49, 1)();
+    ASSERT_EQ(closed.error(), RPCError::kRPCNone);
+    value = make_consensus_value(1, closed.roots().events_hash,
+                                 ProposedTransactionBatch{body});
+    value.proposal_header.outbound_hash = closed.roots().outbound_hash;
+    value.prev_hash = sha256(genesis);
+  }
+
+  EventRPCContext restarted(temp_dir());
+  ASSERT_TRUE(restarted.reconcile_outbox_tip(49, value)().has_value());
+  auto committed = restarted.indexer_outbox_store().load_committed(1)();
+  ASSERT_TRUE(committed.has_value()) << committed.error();
+  EXPECT_EQ(committed->outbound_messages, OutboundMessageBatch{message});
 }
 
 TEST_F(EventRpcTest, ReconciliationFailsWithoutCurrentEpochOrigin)
