@@ -527,6 +527,7 @@ private:
     // ProposalContext when proposing, from the proposal's header when
     // validating.
     BlockExecutionContext block_execution;
+    SharedSignedTransactionBatch nominated_txs;
     x23::XdrVec<SignedTransaction> txs;
     // The block's txs by [TransactionHash], which keys the mempool's runqueue
     // and the txset trie behind [ProposalHeader::txs_hash].
@@ -674,17 +675,17 @@ private:
                                  const x23::Vec<x23::DagCleanup> &cleanups);
 
   x23::Async<void> propose_batch(
-      BlockID block_id, x23::span<const SignedTransaction> txs,
+      BlockID block_id, x23::span<const SharedSignedTransaction> txs,
       x23::XdrVec<NondeterministicProposalData> &transaction_nominations,
       x23::span<ExecResult> ret_chunk, size_t executor_idx);
 
   x23::Async<void> multiplex_large_chunk_across_executors(
-      BlockID block_id, x23::span<const SignedTransaction> txs,
+      BlockID block_id, x23::span<const SharedSignedTransaction> txs,
       x23::Vec<x23::XdrVec<NondeterministicProposalData>> &nomination_chunks,
       x23::span<ExecResult> ret);
 
   x23::Async<void> propose_batch_in_chunks(
-      BlockID block_id, x23::span<SignedTransaction> txs,
+      BlockID block_id, x23::span<const SharedSignedTransaction> txs,
       x23::XdrVec<NondeterministicProposalData> &transaction_nominations,
       x23::span<ExecResult> ret);
 
