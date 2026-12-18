@@ -37,7 +37,6 @@ std::unique_ptr<NativeContract> make_native_token_contract();
 // (currently version 0.1.x, so the prefix is "0.1"), so that the native token
 // emits events byte-identical to the canonical RV32 `itc_erc20` contract.
 Topic const &native_token_transfer_event_signature();
-Topic const &native_token_allowance_change_event_signature();
 Topic const &native_token_mint_event_signature();
 Topic const &native_token_allowance_delete_event_signature();
 

@@ -52,8 +52,8 @@ namespace hogd {
 namespace {
 
 // Both ABIs use the same CXS amounts, grants, error codes and event bodies.
-// Each has its own method IDs, exception selectors and event signatures.
-constexpr auto kTokenVersion = u8"0.1.85-rc.2";
+// Method IDs, exception selectors and event prefixes all use ABI version 0.1.
+constexpr auto kTokenVersion = u8"0.1.0";
 constexpr auto kToken = u8"ThruputToken";
 constexpr auto kMint = u8"ThruputTokenMint";
 constexpr auto kPermit = u8"ThruputTokenPermit";
@@ -407,8 +407,8 @@ mint_impl(NativeSyscallContext &ctx, ContractAddress receiver, amount_t amount)
   co_return Abi::Status::make_ok();
 }
 
-// All spending paths authorize the caller and check the amount before
-// this strict debit, credit and Transfer event.
+// The owner-to-receiver leg every spending path shares: strict debit, credit,
+// Transfer event. `amount` is already range-checked and the caller authorized.
 template<typename Abi, typename ResultT = typename Abi::Status,
          typename Exception = typename Abi::Exception>
 x23::MaybeAsync<InvokeStatus<ResultT>>
@@ -701,6 +701,9 @@ delete_allowance_impl(NativeSyscallContext &ctx, ContractAddress spender)
   co_return Abi::Status::make_ok();
 }
 
+// ERC20Permit and ThruputTokenPermit: approvals that arrive as auth
+// tokens rather than as a transaction from the owner.
+
 // A consumed grant and the address that minted it: the owner it speaks for.
 template<typename Grant> struct Consumed {
   Grant grant;
@@ -884,7 +887,8 @@ delete_allowance_signed_impl(NativeSyscallContext &ctx, SignedToken grant_token)
   co_return Abi::PermitResult::make_ok();
 }
 
-// ERC165 and ThruputInterfaceDiscovery share the same query and answer types.
+// Without an RV32 interface table, ERC165 and ThruputInterfaceDiscovery
+// must list the interfaces registered by make_native_token_contract.
 
 using erc165_meta = ContractTraitMeta<itc_erc20_permit::ERC165>;
 using interface_ids_t =
@@ -907,7 +911,6 @@ interface_id_of()
 bool
 native_token_implements(InterfaceId const &id)
 {
-  // Both discovery methods report every interface registered below.
   static const std::array kImplemented{
       interface_id_of<itc_erc20::ERC20>(),
       interface_id_of<itc_erc20_permit::ERC20Permit>(),
@@ -976,12 +979,6 @@ native_token_transfer_event_signature()
 }
 
 Topic const &
-native_token_allowance_change_event_signature()
-{
-  return Erc20::signature<u8"AllowanceChangeEvent">();
-}
-
-Topic const &
 native_token_mint_event_signature()
 {
   return Erc20::signature<u8"MintEvent">();
@@ -998,15 +995,20 @@ make_native_token_contract()
 {
   NativeContractBuilder builder;
 
+  // initialize
   builder.add<itc_erc20::ERC20, u8"initialize">(
       kAlwaysErrorMethod<itc_erc20::ERC20, u8"initialize", 1>);
 
+  // transfer
   builder.add<itc_erc20::ERC20, u8"transfer">(transfer_impl<Erc20>);
 
+  // transfer_from
   builder.add<itc_erc20::ERC20, u8"transfer_from">(transfer_from_impl<Erc20>);
 
+  // allowance
   builder.add<itc_erc20::ERC20, u8"allowance">(get_allowance_impl);
 
+  // adjust_allowance
   builder.add<itc_erc20::ERC20, u8"adjust_allowance">(
       adjust_allowance_impl<Erc20>);
 
@@ -1018,6 +1020,7 @@ make_native_token_contract()
   builder.add<itc_erc20::ERC20, u8"delete_balance">(
       kAlwaysErrorMethod<itc_erc20::ERC20, u8"delete_balance", 1>);
 
+  // get_balance_of
   auto get_balance_of = [](NativeSyscallContext &ctx,
                            ContractAddress contract_address)
       -> x23::Async<InvokeStatus<AmountResult>> {
@@ -1039,6 +1042,7 @@ make_native_token_contract()
   };
   builder.add<itc_erc20::ERC20, u8"get_balance_of">(get_balance_of);
 
+  // get_balance
   auto get_balance =
       [](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<AmountResult>> {
     trace("native token get_balance");
@@ -1062,8 +1066,10 @@ make_native_token_contract()
   };
   builder.add<itc_erc20::ERC20, u8"get_balance">(get_balance);
 
+  // mint
   builder.add<itc_erc20::ERC20, u8"mint">(mint_impl<Erc20>);
 
+  // total_supply
   auto get_total_supply = [](NativeSyscallContext &runtime)
       -> x23::Async<InvokeStatus<AmountResult>> {
     trace("native token total_supply");
