@@ -1734,14 +1734,16 @@ TEST(HogDevnode, RustStorageEngineStartsPersistsAndRestarts)
   {
     HogDevnodeProcess process = HogDevnodeProcess::start(
         {"--data-dir", data_dir.string(), "--storage-engine", "rust"});
-    process.wait_for_readiness();
+    const auto ready = process.wait_for_readiness();
+    EXPECT_EQ(ready.chain_state, "fresh");
     expect_clean_exit(process);
   }
 
   {
     HogDevnodeProcess process = HogDevnodeProcess::start(
         {"--data-dir", data_dir.string(), "--storage-engine", "rust"});
-    process.wait_for_readiness();
+    const auto ready = process.wait_for_readiness();
+    EXPECT_EQ(ready.chain_state, "recovered");
     expect_clean_exit(process);
   }
 }

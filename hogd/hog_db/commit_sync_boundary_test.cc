@@ -503,6 +503,103 @@ TEST_P(CommitSyncBoundaryTest, UnsyncedAgeWritesVisibleImmediatelyWithoutCommit)
   }
 }
 
+TEST_P(CommitSyncBoundaryTest, LargestValidRecordsRoundtripAcrossBackends)
+{
+  auto make_pattern = [](size_t len, uint8_t salt) {
+    std::vector<std::byte> out(len);
+    for (size_t i = 0; i < len; ++i) {
+      out[i] = static_cast<std::byte>((i * 31 + salt) & 0xFF);
+    }
+    return out;
+  };
+
+  SHA256Hash inline_hash{};
+  inline_hash[0] = 0x11;
+  SHA256Hash chunked_hash{};
+  chunked_hash[0] = 0x22;
+
+  const size_t code_key_len = make_contract_code_key(inline_hash).size();
+  size_t max_inline_len = kBigItemThreshold;
+  while (max_inline_len > 0 &&
+         !Database::item_fits(code_key_len, max_inline_len)) {
+    --max_inline_len;
+  }
+  ASSERT_GT(max_inline_len, 0U);
+  ASSERT_TRUE(Database::item_fits(code_key_len, max_inline_len));
+  ASSERT_FALSE(Database::item_fits(code_key_len, max_inline_len + 1));
+  EXPECT_TRUE(RustRamdb::item_fits(code_key_len, max_inline_len));
+
+  const std::vector<std::byte> inline_code = make_pattern(max_inline_len, 0x3A);
+  const std::vector<std::byte> chunked_code =
+      make_pattern(max_inline_len + 1, 0x7C);
+  const std::vector<std::byte> max_bytestring =
+      make_pattern(static_cast<size_t>(kBytestringCeilingLen), 0xB5);
+  const ItemKey data_key = make_item_key(Address(make_addr(9)), uint64_t{1});
+
+  auto dir = Directory::open_temporary();
+  ASSERT_TRUE(dir.has_value());
+  const std::filesystem::path dir_path = dir->get_path();
+  x23::Defer cleanup([&dir_path] {
+    std::error_code ec;
+    std::filesystem::remove_all(dir_path, ec);
+  });
+
+  {
+    auto db = RAMDB::open(dir_path.string(),
+                          Database::estimate_heap_size(kTestRamBytes), 0,
+                          kDiskLogFileThreshold, GetParam());
+    ASSERT_TRUE(db.has_value());
+    HogDbDAO dao(std::move(*db));
+
+    ASSERT_TRUE(dao.write_contract_code(inline_hash, inline_code).has_value());
+    ASSERT_TRUE(
+        dao.write_contract_code(chunked_hash, chunked_code).has_value());
+    ASSERT_TRUE(dao.write_bytes(data_key, max_bytestring).has_value());
+
+    auto live_inline = dao.read_contract_code(inline_hash);
+    ASSERT_TRUE(live_inline.has_value());
+    EXPECT_EQ(std::vector<std::byte>(live_inline->begin(), live_inline->end()),
+              inline_code);
+
+    auto live_chunked = dao.read_contract_code(chunked_hash);
+    ASSERT_TRUE(live_chunked.has_value());
+    EXPECT_EQ(std::vector<std::byte>(live_chunked->begin(),
+                                     live_chunked->end()),
+              chunked_code);
+
+    auto live_bytes = dao.read_bytes(data_key);
+    ASSERT_TRUE(live_bytes.has_value());
+    EXPECT_EQ(std::vector<std::byte>(live_bytes->begin(), live_bytes->end()),
+              max_bytestring);
+
+    auto lsn = dao.commit();
+    ASSERT_TRUE(lsn.has_value());
+    EXPECT_EQ(*lsn, 1U);
+  }
+
+  auto reopened =
+      RAMDB::open_read_only_at_lsn(dir_path.string(), 1,
+                                   Database::estimate_heap_size(kTestRamBytes),
+                                   0, kDiskLogFileThreshold, GetParam());
+  ASSERT_TRUE(reopened.has_value());
+  HogDbDAO recovered(std::move(*reopened));
+
+  auto rec_inline = recovered.read_contract_code(inline_hash);
+  ASSERT_TRUE(rec_inline.has_value());
+  EXPECT_EQ(std::vector<std::byte>(rec_inline->begin(), rec_inline->end()),
+            inline_code);
+
+  auto rec_chunked = recovered.read_contract_code(chunked_hash);
+  ASSERT_TRUE(rec_chunked.has_value());
+  EXPECT_EQ(std::vector<std::byte>(rec_chunked->begin(), rec_chunked->end()),
+            chunked_code);
+
+  auto rec_bytes = recovered.read_bytes(data_key);
+  ASSERT_TRUE(rec_bytes.has_value());
+  EXPECT_EQ(std::vector<std::byte>(rec_bytes->begin(), rec_bytes->end()),
+            max_bytestring);
+}
+
 INSTANTIATE_TEST_SUITE_P(Backends, CommitSyncBoundaryTest,
                          ::testing::Values(RamdbBackend::kCpp,
                                            RamdbBackend::kRust),
