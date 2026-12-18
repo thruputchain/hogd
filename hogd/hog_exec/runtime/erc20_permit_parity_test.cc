@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -9,6 +10,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <unordered_map>
 #include <utility>
@@ -25,6 +27,7 @@
 #include "hogd/base/network_config_params.h"
 #include "hogd/base/types.h"
 #include "hogd/base/xdr_util.h"
+#include "hogd/crypto/crypto.h"
 #include "hogd/genesis/genesis_constants.h"
 #include "hogd/hog_exec/common/status.h"
 #include "hogd/hog_exec/components/contract_result.h"
@@ -635,6 +638,62 @@ protected:
   std::vector<Record> expect_parity(std::vector<Step> const &steps)
   {
     auto native = std::move(expect_schedule_parity({steps}, {{0}})[0]);
+    return results_for(steps, std::move(native));
+  }
+
+  // Use the published 0.1.85-rc.2 Entrypoints IDs independently of hogd's
+  // derivation. The Token interfaces retain the ERC argument encodings.
+  static constexpr Runtime::MethodID kTotalSupply = 0xb84bfe3c6ef0cbffULL;
+  static constexpr Runtime::MethodID kTransferFrom = 0x3e34bff712bf3989ULL;
+  static constexpr Runtime::MethodID kTransferFromSigned =
+      0x729517370564fa55ULL;
+
+  template<StringLiteral Name, typename... Args>
+  static Step token_step(Runtime::MethodID method, ContractAddress caller,
+                         Args... args)
+  {
+    auto step = erc20_step<Name>(caller, args...);
+    step.method = method;
+    return step;
+  }
+
+  template<StringLiteral Name, typename... Args>
+  static Step
+  token_permit_step(Runtime::MethodID method, ContractAddress caller,
+                    std::vector<GrantSpec> const &grants, Args... args)
+  {
+    auto step = permit_step<Name>(caller, grants, args...);
+    step.method = method;
+    return step;
+  }
+
+  static void expect_signature(TxEmittedEvent const &event,
+                               std::u8string_view name)
+  {
+    SHA256Hasher hasher;
+    hasher.update(std::as_bytes(std::span(name)));
+    auto const signature = hasher.finalize();
+    ASSERT_GE(event.serialized_event.size(), signature.size());
+    EXPECT_TRUE(std::equal(signature.begin(), signature.end(),
+                           event.serialized_event.begin()));
+  }
+
+  static Record token_abort(itc_erc20_permit::ERC20Error error)
+  {
+    return aborted(abort_bytes(calculate_selector(u8"0.1", u8"thruput-token-if",
+                                                  u8"TokenError"),
+                               error));
+  }
+
+  std::vector<Record> run_native(std::vector<Step> const &steps)
+  {
+    auto outcomes = run_leg(kNativeToken, {steps}, {{0}});
+    return results_for(steps, std::move(outcomes.front()));
+  }
+
+  std::vector<Record> results_for(std::vector<Step> const &steps,
+                                  LegOutcome native)
+  {
     EXPECT_EQ(native.commit, ExecResult::ExecResultOK);
 
     std::vector<Record> results;
@@ -698,6 +757,160 @@ protected:
 
   std::vector<TxEmittedEvent> native_events_;
 };
+
+TEST_F(Erc20PermitParityTest, TokenMintSharesTheOwnerBalancesAndSupply)
+{
+  auto mint = token_step<u8"mint">(0xc3d41582872b9a65ULL, kOwner, kReceiver,
+                                   make_amount(11));
+  auto authorized = mint;
+  authorized.caller = kGenesisRootContractAddress;
+  auto results = run_native({
+      mint,
+      authorized,
+      token_step<u8"transfer">(0x0d6f079f53749760ULL, kOwner, kReceiver,
+                               make_amount(7)),
+      erc20_step<u8"get_balance_of">(kOwner, kReceiver),
+      erc20_step<u8"total_supply">(kOwner),
+      token_step<u8"total_supply">(kTotalSupply, kOwner),
+  });
+  EXPECT_EQ(results,
+            (std::vector<Record>{
+                token_abort(itc_erc20_permit::ERC20Error::MustBeContractOwner),
+                ok(), ok(), ok_amount(18), ok_amount(kOwnerFunds + 11),
+                ok_amount(kOwnerFunds + 11)}));
+  ASSERT_EQ(native_events_.size(), 2U);
+  expect_signature(native_events_[0], u8"0.1::thruput-token-if::MintEvent");
+  expect_signature(native_events_[1], u8"0.1::thruput-token-if::TransferEvent");
+}
+
+TEST_F(Erc20PermitParityTest, BothInterfacesSpendTheSameAllowance)
+{
+  auto results = run_native({
+      erc20_step<u8"adjust_allowance">(kOwner, kSpender,
+                                       make_amount(kOwnerFunds + 1)),
+      // The allowance debit succeeds before the balance debit fails.
+      token_step<u8"transfer_from">(kTransferFrom, kSpender, kOwner, kReceiver,
+                                    make_amount(kOwnerFunds + 1)),
+      erc20_step<u8"allowance">(kOwner, kOwner, kSpender),
+      token_step<u8"transfer_from">(kTransferFrom, kSpender, kOwner, kReceiver,
+                                    make_amount(12)),
+      token_step<u8"delete_allowance">(0x10601652b77c456aULL, kOwner, kSpender),
+      token_step<u8"adjust_allowance">(0x631da1c8d1051d86ULL, kOwner, kSpender,
+                                       make_amount(8)),
+      erc20_step<u8"transfer_from">(kSpender, kOwner, kReceiver,
+                                    make_amount(9)),
+      erc20_step<u8"transfer_from">(kSpender, kOwner, kReceiver,
+                                    make_amount(5)),
+      token_step<u8"allowance">(0x2f84689a218b0cefULL, kOwner, kOwner,
+                                kSpender),
+      token_step<u8"get_balance">(0xe411796779e1369bULL, kOwner),
+      erc20_step<u8"get_balance_of">(kOwner, kReceiver),
+      token_step<u8"total_supply">(kTotalSupply, kOwner),
+  });
+  auto const too_large = itc_erc20_permit::ERC20Error::TooLarge;
+  EXPECT_EQ(results,
+            (std::vector<Record>{ok(), token_abort(too_large),
+                                 ok_amount(kOwnerFunds + 1), ok(), ok(), ok(),
+                                 aborted(erc20_abort(too_large)), ok(),
+                                 ok_amount(3), ok_amount(kOwnerFunds - 17),
+                                 ok_amount(17), ok_amount(kOwnerFunds)}));
+  ASSERT_EQ(native_events_.size(), 5U);
+  expect_signature(native_events_[0],
+                   u8"0.1::thruput-erc20-if::AllowanceChangeEvent");
+  expect_signature(native_events_[1], u8"0.1::thruput-token-if::TransferEvent");
+  expect_signature(native_events_[2],
+                   u8"0.1::thruput-token-if::AllowanceDeleteEvent");
+  expect_signature(native_events_[3],
+                   u8"0.1::thruput-token-if::AllowanceChangeEvent");
+  expect_signature(native_events_[4], u8"0.1::thruput-erc20-if::TransferEvent");
+}
+
+TEST_F(Erc20PermitParityTest, TokenPermitChecksAndConsumesGrants)
+{
+  std::vector<GrantSpec> const grant{{.spender = kSpender, .amount = 9}};
+  auto replay =
+      permit_step<u8"increase_allowance_signed">(kOwner, {}, SignedToken{});
+  replay.reuse_grants_of = 3;
+  auto results = run_native({
+      token_permit_step<u8"transfer_from_signed">(kTransferFromSigned,
+                                                  kThirdParty, grant,
+                                                  SignedToken{}, kReceiver,
+                                                  make_amount(1)),
+      token_permit_step<u8"transfer_from_signed">(kTransferFromSigned, kSpender,
+                                                  grant, SignedToken{},
+                                                  kReceiver, make_amount(10)),
+      token_permit_step<u8"transfer_from_signed">(kTransferFromSigned, kSpender,
+                                                  grant, SignedToken{},
+                                                  kReceiver, make_amount(-1)),
+      token_permit_step<u8"increase_allowance_signed">(0x8dc5951e7228addaULL,
+                                                       kOwner, grant,
+                                                       SignedToken{}),
+      replay,
+      erc20_step<u8"allowance">(kOwner, kOwner, kSpender),
+      token_permit_step<u8"transfer_from_signed">(kTransferFromSigned, kSpender,
+                                                  grant, SignedToken{},
+                                                  kReceiver, make_amount(6)),
+      token_step<u8"get_balance_of">(0x16a251e878a2686bULL, kOwner, kReceiver),
+      token_permit_step<u8"delete_allowance_signed">(
+          0xfb4422171120ee43ULL, kOwner,
+          {{.spender = kSpender, .amount = 0, .deletion = true}},
+          SignedToken{}),
+      erc20_step<u8"allowance">(kOwner, kOwner, kSpender),
+  });
+  ASSERT_EQ(results.size(), 10U);
+  using Error = itc_erc20_permit::ERC20PermitError;
+  auto const permit_selector =
+      calculate_selector(u8"0.1", u8"thruput-token-permit-if",
+                         u8"TokenPermitError");
+  EXPECT_EQ(results[0],
+            aborted(abort_bytes(permit_selector, Error::NotSpender)));
+  EXPECT_EQ(results[1],
+            aborted(abort_bytes(permit_selector, Error::ExceedsGrant)));
+  EXPECT_EQ(results[2],
+            token_abort(itc_erc20_permit::ERC20Error::NegativeAmount));
+  EXPECT_EQ(results[3], ok());
+  EXPECT_EQ(
+      results[4],
+      (Record{0x01,
+              static_cast<uint8_t>(
+                  SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput)}));
+  EXPECT_EQ(results[5], ok_amount(9));
+  EXPECT_EQ(results[6], ok());
+  EXPECT_EQ(results[7], ok_amount(6));
+  EXPECT_EQ(results[8], ok());
+  EXPECT_EQ(results[9], ok_amount(0));
+  ASSERT_EQ(native_events_.size(), 3U);
+  expect_signature(native_events_[0],
+                   u8"0.1::thruput-token-if::AllowanceChangeEvent");
+  expect_signature(native_events_[1], u8"0.1::thruput-token-if::TransferEvent");
+  expect_signature(native_events_[2],
+                   u8"0.1::thruput-token-if::AllowanceDeleteEvent");
+}
+
+TEST_F(Erc20PermitParityTest, DiscoveryReportsBothSurfaces)
+{
+  interface_ids_t ids;
+  for (const auto *name :
+       {u8"ERC20", u8"ERC20Permit", u8"ERC165", u8"ThruputToken",
+        u8"ThruputTokenMint", u8"ThruputTokenPermit",
+        u8"ThruputInterfaceDiscovery", u8"ThruputTokenMetadata",
+        u8"ThruputTokenBurn", u8"ThruputTokenBalanceCleanup"}) {
+    ids.push_back(sdk_interface_id_derivation(name, u8"0.1.0"));
+  }
+  interface_support_t expected;
+  for (bool supported :
+       {true, true, true, true, true, true, true, false, false, false}) {
+    expected.push_back(supported);
+  }
+  auto single = erc165_step<u8"supports_interface">(kOwner, ids.front());
+  single.method = 0x3562b0ff71993a6bULL;
+  auto batch = erc165_step<u8"supports_interfaces">(kOwner, ids);
+  batch.method = 0x07dd090203ef10a8ULL;
+  auto results = run_native(
+      {single, batch, erc165_step<u8"supports_interfaces">(kOwner, ids)});
+  EXPECT_EQ(results, (std::vector<Record>{ok_value(true), ok_value(expected),
+                                          ok_value(expected)}));
+}
 
 // A signed increase writes an allowance the spender then draws on through the
 // ordinary transfer_from, exactly as an adjust_allowance by the owner would.
