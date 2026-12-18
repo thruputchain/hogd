@@ -2033,6 +2033,9 @@ TEST(HogDevnode, ConstructorFailureAfterExecutorStartExitsBeforeReadiness)
 TEST(HogDevnode, FormatsSchedulerEndpointAsCanonicalHostPort)
 {
   EXPECT_EQ(format_advertised_address("127.0.0.1", 12345), "127.0.0.1:12345");
+  if (!x23::HostPort{"::1", 0}.to_addr().has_value()) {
+    GTEST_SKIP() << "IPv6 loopback is unavailable";
+  }
   EXPECT_EQ(format_advertised_address("::1", 12345), "[::1]:12345");
 }
 
