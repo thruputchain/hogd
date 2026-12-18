@@ -121,8 +121,9 @@ carries_cursor(const IndexerProgress &progress)
 
 } // namespace
 
-EventRPCContext::EventRPCContext(std::string_view work_directory)
-  : work_directory_(work_directory),
+EventRPCContext::EventRPCContext(std::string_view work_directory,
+                                 EventsFileSweep sweep)
+  : work_directory_(work_directory), sweep_(sweep),
     indexer_outbox_store_(open_indexer_outbox_store(work_directory))
 {
   tx_failure_mailbox_.reserve(kMaxTxFailureNotices);
@@ -963,7 +964,7 @@ EventRPCContext::reconcile_outbox_tip(BlockID block_id,
   // promoted tip's, and those of blocks in flight, which claim before they
   // publish. lock_ keeps those blocks from moving while the directory is swept.
   IndexerOutboxStatus<void> swept;
-  {
+  if (sweep_ == EventsFileSweep::kOn) {
     std::scoped_lock g(lock_);
     std::unordered_set<BlockID> live_blocks;
     for (const auto &entry : event_block_contexts_) {

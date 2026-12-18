@@ -2344,7 +2344,7 @@ TEST_F(EventRpcTest, ReconciliationRemovesOrphanedBlockFiles)
   ASSERT_TRUE(std::filesystem::exists(events_file(orphan)));
   ASSERT_TRUE(std::filesystem::exists(outbound_file(orphan)));
 
-  EventRPCContext restarted(temp_dir());
+  EventRPCContext restarted(temp_dir(), EventRPCContext::EventsFileSweep::kOn);
   ASSERT_TRUE(restarted.reconcile_outbox_tip(0, genesis)().has_value());
   EXPECT_FALSE(std::filesystem::exists(events_file(orphan)));
   EXPECT_FALSE(std::filesystem::exists(outbound_file(orphan)));
@@ -2366,7 +2366,7 @@ TEST_F(EventRpcTest, ReconciliationKeepsCommittedRecordFiles)
   }
   ASSERT_TRUE(std::filesystem::exists(events_file(orphan)));
 
-  EventRPCContext restarted(temp_dir());
+  EventRPCContext restarted(temp_dir(), EventRPCContext::EventsFileSweep::kOn);
   ASSERT_TRUE(restarted.reconcile_outbox_tip(47, committed)().has_value());
   EXPECT_FALSE(std::filesystem::exists(events_file(orphan)));
   EXPECT_FALSE(std::filesystem::exists(outbound_file(orphan)));
@@ -2394,7 +2394,7 @@ TEST_F(EventRpcTest, ReconciliationKeepsRecoverableTipFiles)
     sibling = close_block_with_message(ctx, 48, 0x22, genesis);
   }
 
-  EventRPCContext restarted(temp_dir());
+  EventRPCContext restarted(temp_dir(), EventRPCContext::EventsFileSweep::kOn);
   ASSERT_TRUE(restarted.reconcile_outbox_tip(47, tip)().has_value());
   EXPECT_FALSE(std::filesystem::exists(events_file(sibling)));
   EXPECT_FALSE(std::filesystem::exists(outbound_file(sibling)));
@@ -2431,7 +2431,7 @@ TEST_F(EventRpcTest, ReconciliationRemovesTempResidue)
   }
   std::ofstream(foreign) << "operator notes";
 
-  EventRPCContext restarted(temp_dir());
+  EventRPCContext restarted(temp_dir(), EventRPCContext::EventsFileSweep::kOn);
   ASSERT_TRUE(restarted.reconcile_outbox_tip(0, genesis)().has_value());
   for (const auto &path : residue) {
     EXPECT_FALSE(std::filesystem::exists(path)) << path;
@@ -2445,7 +2445,7 @@ TEST_F(EventRpcTest, ReconciliationKeepsLiveBlockFiles)
 {
   ConsensusValue genesis{};
   genesis.proposal_header.block_height = 0;
-  EventRPCContext ctx(temp_dir());
+  EventRPCContext ctx(temp_dir(), EventRPCContext::EventsFileSweep::kOn);
   EventMempoolRpc mempool_rpc(ctx);
   ASSERT_TRUE(ctx.reconcile_outbox_tip(0, genesis)().has_value());
   const ConsensusValue closed =
@@ -2486,8 +2486,31 @@ TEST_F(EventRpcTest, RejectedReconciliationKeepsOrphanedFiles)
 
   ConsensusValue unlinked{};
   unlinked.proposal_header.block_height = 5;
-  EventRPCContext restarted(temp_dir());
+  EventRPCContext restarted(temp_dir(), EventRPCContext::EventsFileSweep::kOn);
   EXPECT_FALSE(restarted.reconcile_outbox_tip(0, unlinked)().has_value());
+  EXPECT_TRUE(std::filesystem::exists(events_file(orphan)));
+  EXPECT_TRUE(std::filesystem::exists(outbound_file(orphan)));
+  EXPECT_TRUE(std::filesystem::exists(stale));
+}
+
+// Without the sweep, reconciliation leaves orphaned files and temp residue
+// for recovery.
+TEST_F(EventRpcTest, ReconciliationKeepsUnclaimedFilesByDefault)
+{
+  ConsensusValue genesis{};
+  genesis.proposal_header.block_height = 0;
+  ConsensusValue orphan;
+  {
+    EventRPCContext ctx(temp_dir());
+    ASSERT_TRUE(ctx.reconcile_outbox_tip(0, genesis)().has_value());
+    orphan = close_block_with_message(ctx, 47, 0x21, genesis);
+  }
+  const std::string stale =
+      EventBlockContext::temp_events_filename(temp_dir(), 53);
+  std::ofstream(stale) << "partial";
+
+  EventRPCContext restarted(temp_dir());
+  ASSERT_TRUE(restarted.reconcile_outbox_tip(0, genesis)().has_value());
   EXPECT_TRUE(std::filesystem::exists(events_file(orphan)));
   EXPECT_TRUE(std::filesystem::exists(outbound_file(orphan)));
   EXPECT_TRUE(std::filesystem::exists(stale));
@@ -3706,8 +3729,8 @@ TEST_F(EventRpcTest, RecoveryPicksCanonicalEventsFileAmongCompetingBlocks)
   expect_xdr_equal(committed->consensus_value, canonical_value);
   ASSERT_EQ(committed->tx_bodies.size(), 1);
   expect_xdr_equal(committed->tx_bodies[0], canonical_body);
-  // The losing block's events file is removed, not promoted.
-  EXPECT_FALSE(std::filesystem::exists(
+  // The losing block's events file is inert, not promoted.
+  EXPECT_TRUE(std::filesystem::exists(
       EventBlockContext::final_events_filename(temp_dir(), competing_root)));
 }
 
