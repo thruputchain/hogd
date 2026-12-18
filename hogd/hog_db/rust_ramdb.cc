@@ -6,6 +6,7 @@
 #include <atomic>
 #include <charconv>
 #include <cstddef>
+#include <cstdio>
 #include <cstdlib>
 #include <exception>
 #include <filesystem>
@@ -251,6 +252,7 @@ log_snapshot_notice(const RamdbWriter *writer) noexcept
       info("{}", msg);
     }
   } catch (...) {
+    (void)std::fputs("ramdb: failed to log async snapshot notice\n", stderr);
   }
 }
 
