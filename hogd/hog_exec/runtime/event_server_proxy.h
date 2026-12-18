@@ -51,7 +51,7 @@ public:
   emit_event(BlockID block_id, TransactionID tx_id,
              TxEventLog const &tx_event_log,
              ProposedTransaction const &proposed_tx,
-             x23::Vec<OutboundMessage> const &outbound_messages);
+             OutboundMessageBatch const &outbound_messages);
 
   // Best-effort report that [tx_hash] was excluded from the proposal (a 2pc
   // conflict or a refused attachment). Sends detached; never fails.
@@ -86,7 +86,7 @@ public:
   [[nodiscard]] x23::Async<SystemStatus<void>>
   emit_events(TxEventLog const &tx_event_log,
               ProposedTransaction const &proposed_tx,
-              x23::Vec<OutboundMessage> const &outbound_messages);
+              OutboundMessageBatch const &outbound_messages);
 
   // See EventServerProxy::report_tx_failure.
   void report_tx_failure(TransactionHash tx_hash,

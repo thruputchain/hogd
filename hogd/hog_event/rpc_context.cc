@@ -408,7 +408,7 @@ EventRPCContext::close_block(BlockID block_id, BlockHeight block_height)
     // this block still needs the name.
     {
       std::scoped_lock g(lock_);
-      retain_events_file(roots.events_hash);
+      retain_events_file(g, roots.events_hash);
     }
     co_await context->get().finish_file(roots.events_hash);
   } catch (const std::exception &e) {
@@ -563,11 +563,20 @@ EventRPCContext::commit_block(BlockID block_id, ConsensusValue consensus_value)
       finish_block_operation(block_id, context_ptr, false);
       co_return EventError{EventErrorCode::kInternal};
     }
+    auto outbound_messages = indexer_outbox_store_.load_outbound_file(
+        consensus_value.proposal_header.events_hash);
+    if (!outbound_messages) {
+      error("failed to read outbound file for committed height {}: {}",
+            block_height, outbound_messages.error());
+      finish_block_operation(block_id, context_ptr, false);
+      co_return EventError{EventErrorCode::kInternal};
+    }
     IndexerOutboxCommittedPayload committed{
         .format_version = kIndexerOutboxFormatVersion,
         .consensus_value = consensus_value,
         .event_logs = std::move(pairs->event_logs),
         .tx_bodies = std::move(pairs->tx_bodies),
+        .outbound_messages = std::move(*outbound_messages),
     };
     if (auto published =
             co_await indexer_outbox_store_.publish_committed(committed);
@@ -623,7 +632,7 @@ EventRPCContext::commit_block(BlockID block_id, ConsensusValue consensus_value)
   // block's claim without the count reaching zero.
   {
     std::scoped_lock g(lock_);
-    retain_events_file(consensus_value.proposal_header.events_hash);
+    retain_events_file(g, consensus_value.proposal_header.events_hash);
   }
 
   EventBlockContext::warn_slow_phase("commit", block_id,
@@ -734,6 +743,13 @@ EventRPCContext::reconcile_outbox_tip(BlockID block_id,
           !pairs) {
         error("canonical events file for tip height {} is unreadable: {}",
               tip_height, pairs.error());
+        co_return EventError{EventErrorCode::kInternal};
+      }
+      if (auto outbound = indexer_outbox_store_.load_outbound_file(
+              consensus_value.proposal_header.events_hash);
+          !outbound) {
+        error("canonical outbound file for tip height {} is unreadable: {}",
+              tip_height, outbound.error());
         co_return EventError{EventErrorCode::kInternal};
       }
       promotion_needed = true;
@@ -873,7 +889,7 @@ EventRPCContext::reconcile_outbox_tip(BlockID block_id,
   {
     std::scoped_lock g(lock_);
     for (const auto &record : *records) {
-      retain_events_file(record.event_root);
+      retain_events_file(g, record.event_root);
     }
   }
 
@@ -1372,7 +1388,7 @@ EventRPCContext::finish_block_operation(
       CHECK(&it->second == context);
       bool released = context->release_reference();
       if (released || (shutdown && context->initiate_shutdown())) {
-        events_file = gc_context_internal(it);
+        events_file = gc_context_internal(g, it);
       }
     }
     block_operations_.erase(block_id);
@@ -1391,7 +1407,7 @@ EventRPCContext::gc_context(BlockID block_id)
 
     auto it = event_block_contexts_.find(block_id);
     assert(it != event_block_contexts_.end());
-    events_file = gc_context_internal(it);
+    events_file = gc_context_internal(g, it);
   }
   if (events_file) {
     close_events_file_async(std::move(events_file));
@@ -1415,13 +1431,15 @@ EventRPCContext::close_events_file_async(x23::UniqueFd events_file)
 }
 
 void
-EventRPCContext::retain_events_file(SHA256Hash const &hash)
+EventRPCContext::retain_events_file(
+    std::scoped_lock<mutex_type> const & /*unused*/, SHA256Hash const &hash)
 {
   ++events_file_refs_[hash];
 }
 
 void
-EventRPCContext::release_events_file(SHA256Hash const &hash)
+EventRPCContext::release_events_file(
+    std::scoped_lock<mutex_type> const & /*unused*/, SHA256Hash const &hash)
 {
   auto it = events_file_refs_.find(hash);
   CHECK(it != events_file_refs_.end());
@@ -1430,14 +1448,18 @@ EventRPCContext::release_events_file(SHA256Hash const &hash)
     return;
   }
   events_file_refs_.erase(it);
-  auto name = EventBlockContext::final_events_filename(work_directory_, hash);
-  if (std::remove(name.c_str()) != 0) {
-    warn("failed to remove events file '{}': {}", name, strerror(errno));
+  for (const std::string &name :
+       {EventBlockContext::final_events_filename(work_directory_, hash),
+        EventBlockContext::final_outbound_filename(work_directory_, hash)}) {
+    if (std::remove(name.c_str()) != 0) {
+      warn("failed to remove '{}': {}", name, strerror(errno));
+    }
   }
 }
 
 x23::UniqueFd
 EventRPCContext::gc_context_internal(
+    std::scoped_lock<mutex_type> const &held,
     std::unordered_map<BlockID, PerThreadARC<EventBlockContext>>::iterator it)
 {
   // the block must already have been shutdown by this point,
@@ -1450,7 +1472,7 @@ EventRPCContext::gc_context_internal(
   // the file's name may still be needed for is some *other* live block that
   // shares the same event root, which is what the refcount tracks.
   if (it->second.get().has_root_hash()) {
-    release_events_file(it->second.get().root_hash());
+    release_events_file(held, it->second.get().root_hash());
   }
 
   cache_.erase(it->first);

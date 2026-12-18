@@ -150,13 +150,10 @@ OutboundTree::insert(const OutboundMessage &message)
   }
 }
 
-OutboundHash
-OutboundTree::root_hash(size_t num_threads) const
+std::vector<const OutboundTree::Leaf *>
+OutboundTree::sorted_leaves() const
 {
-  // The leaf hashes in ascending order of their messages. They are read out
-  // before any hashing, which would keep the walk's cache misses from
-  // overlapping.
-  std::vector<SHA256Hash> leaf_hashes;
+  std::vector<const Leaf *> leaves;
   // Right-hand children still to visit: at most one per bit of the key.
   std::array<const Node *, kKeyBits> pending;
   size_t num_pending = 0;
@@ -168,10 +165,47 @@ OutboundTree::root_hash(size_t num_threads) const
       pending[num_pending++] = inner->child[1].load(std::memory_order_acquire);
       node = inner->child[0].load(std::memory_order_acquire);
     }
-    leaf_hashes.push_back(static_cast<const Leaf *>(node)->hash);
+    leaves.push_back(static_cast<const Leaf *>(node));
     node = num_pending != 0 ? pending[--num_pending] : nullptr;
   }
+  return leaves;
+}
+
+OutboundHash
+OutboundTree::root_hash(size_t num_threads) const
+{
+  // The leaf hashes are read out before any hashing, which would keep the
+  // walk's cache misses from overlapping.
+  std::vector<SHA256Hash> leaf_hashes;
+  for (const Leaf *leaf : sorted_leaves()) {
+    leaf_hashes.push_back(leaf->hash);
+  }
   return Rfc6962::root(leaf_hashes, num_threads);
+}
+
+OutboundMessage
+OutboundTree::to_message(const Key &key)
+{
+  std::array<uint64_t, 4> sender;
+  std::array<uint64_t, 4> id;
+  for (size_t i = 0; i < sender.size(); ++i) {
+    sender[i] = cpu_to_be(key[i]);
+    id[i] = cpu_to_be(key[i + sender.size()]);
+  }
+  return OutboundMessage{
+      .sender = std::bit_cast<ContractAddress>(sender),
+      .message_id = std::bit_cast<OutboundMessageId>(id),
+  };
+}
+
+OutboundMessageBatch
+OutboundTree::leaves() const
+{
+  OutboundMessageBatch messages;
+  for (const Leaf *leaf : sorted_leaves()) {
+    messages.push_back(to_message(leaf->key));
+  }
+  return messages;
 }
 
 void

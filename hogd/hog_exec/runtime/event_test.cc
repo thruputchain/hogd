@@ -1638,7 +1638,7 @@ TEST(EventServerProxyMapping, BadBlockIdIsAbandonAndDoubleEmitIsUnrecoverable)
 
   auto emit_status =
       proxy.emit_event(unknown_block, 0, TxEventLog{}, ProposedTransaction{},
-                       x23::Vec<OutboundMessage>{})();
+                       OutboundMessageBatch{})();
   ASSERT_FALSE(emit_status.has_value());
   EXPECT_EQ(emit_status.error().code(), SystemErrorCode::Abandon);
 
@@ -1648,10 +1648,10 @@ TEST(EventServerProxyMapping, BadBlockIdIsAbandonAndDoubleEmitIsUnrecoverable)
   PerTransactionEventServerProxy per_tx(proxy, fw.get_block_number(),
                                         /*tx_id=*/12345);
   auto first = per_tx.emit_events(TxEventLog{}, ProposedTransaction{},
-                                  x23::Vec<OutboundMessage>{})();
+                                  OutboundMessageBatch{})();
   ASSERT_TRUE(first.has_value());
   auto second = per_tx.emit_events(TxEventLog{}, ProposedTransaction{},
-                                   x23::Vec<OutboundMessage>{})();
+                                   OutboundMessageBatch{})();
   ASSERT_FALSE(second.has_value());
   EXPECT_EQ(second.error().code(), SystemErrorCode::Unrecoverable);
 }

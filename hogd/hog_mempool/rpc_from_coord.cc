@@ -1597,6 +1597,8 @@ MempoolCoordinatorRpc::add_finish_nominating_block_nodes(
           CHECK_EQ(result.error(), RPCError::kRPCNone);
           cache.db_tip.value.proposal_header.events_hash =
               result.roots().events_hash;
+          cache.db_tip.value.proposal_header.outbound_hash =
+              result.roots().outbound_hash;
         }
         Proposal &proposal = cache.proposal_result.proposed_block().proposal;
         proposal.header = ProposalHeader{
@@ -1609,7 +1611,7 @@ MempoolCoordinatorRpc::add_finish_nominating_block_nodes(
             .txs_hash = txset_hash.get(),
             .storage_hash = cache.db_tip.value.proposal_header.storage_hash,
             .events_hash = cache.db_tip.value.proposal_header.events_hash,
-            .outbound_hash = {}};
+            .outbound_hash = cache.db_tip.value.proposal_header.outbound_hash};
         co_return;
       });
   return nodes;
@@ -2128,7 +2130,7 @@ MempoolCoordinatorRpc::schedulercoord_commit_genesis_ceremony(
         .txs_hash = get_txset_hash(cache.result_tx_hashes),
         .storage_hash = db_close.block().storage_hash,
         .events_hash = event_close.roots().events_hash,
-        .outbound_hash = {},
+        .outbound_hash = event_close.roots().outbound_hash,
     };
     committed_proposal_txs = proposed.proposal.transactions;
     value = ConsensusValue{
@@ -2857,6 +2859,8 @@ MempoolCoordinatorRpc::schedulercoord_validate_block(BlockID parent_id,
           CHECK_EQ(event_result.error(), RPCError::kRPCNone);
           cache.db_tip.value.proposal_header.events_hash =
               event_result.roots().events_hash;
+          cache.db_tip.value.proposal_header.outbound_hash =
+              event_result.roots().outbound_hash;
         }
         {
           DbBlockResult db_result = close_snapshot_node.get();
@@ -2887,7 +2891,9 @@ MempoolCoordinatorRpc::schedulercoord_validate_block(BlockID parent_id,
             cache.db_tip.value.proposal_header.config_hash !=
                 proposal.header.config_hash ||
             cache.db_tip.value.proposal_header.events_hash !=
-                proposal.header.events_hash) {
+                proposal.header.events_hash ||
+            cache.db_tip.value.proposal_header.outbound_hash !=
+                proposal.header.outbound_hash) {
           // The event block and DB snapshot were closed above, but a hash
           // mismatch means this block is never added to
           // [validated_block_cache_], so [schedulercoord_commit_block] will

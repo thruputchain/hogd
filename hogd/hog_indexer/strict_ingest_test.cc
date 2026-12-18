@@ -33,6 +33,7 @@
 #include "hogd/base/test.h"
 #include "hogd/base/types.h"
 #include "hogd/base/xdr_util.h"
+#include "hogd/container/merkle/outbound_tree.h"
 #include "hogd/crypto/crypto.h"
 #include "hogd/hog_indexer/db.h"
 #include "hogd/hog_indexer/event_cursor.h"
@@ -138,6 +139,7 @@ make_block(BlockHeight height, ConsensusValueHash prev_hash,
   auto txs_root = compute_indexer_txs_root(canonical_bodies);
   EXPECT_TRUE(txs_root.has_value()) << txs_root.error();
   value.proposal_header.txs_hash = *txs_root;
+  value.proposal_header.outbound_hash = OutboundTree().root_hash(1);
   value.proposal_txs_hash = proposal_txs_compatibility_hash(proposal);
   IndexerCommittedBlockPayload payload{
       .format_version = kIndexerOutboxFormatVersion,

@@ -170,7 +170,7 @@ public:
   // return buffer and event payloads can be large). For a caller that is done
   // with the handler: afterwards the getters above return unspecified values.
   InvocationFrameOutput extract_most_recent_frame_output();
-  x23::Vec<TxEmittedEvent> extract_most_recent_frame_events();
+  TxEmissions extract_most_recent_frame_emissions();
 
   void enable_tracing();
   InvocationFrameTrace const *get_trace() const;

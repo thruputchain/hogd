@@ -3846,6 +3846,8 @@ TEST(Mempool, ValidateBlockRejectsTamperedHeaderRoots)
       [](ProposalHeader &header) { header.storage_hash[0] ^= 0xff; });
   expect_tampered_root_rejected(
       [](ProposalHeader &header) { header.events_hash[0] ^= 0xff; });
+  expect_tampered_root_rejected(
+      [](ProposalHeader &header) { header.outbound_hash[0] ^= 0xff; });
 }
 
 TEST(Mempool, ValidateTwo)

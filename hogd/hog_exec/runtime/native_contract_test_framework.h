@@ -46,6 +46,7 @@
 #include "hogd/hog_mempool/config_hash.h"
 #include "hogd/storage_cost/storage_cost_model.h"
 #include "hogd/version.h"
+#include "outbound_queue.hh"
 #include "precompiles.hh"
 #include "rpc_types.hh"
 #include "sched_event.hh"
@@ -139,6 +140,12 @@ public:
                                                    TransactionID tx_id)
   {
     return event_server_.get_events(block_id, tx_id);
+  }
+
+  x23::Async<std::optional<OutboundMessageBatch>>
+  get_outbound_messages(BlockID block_id, TransactionID tx_id)
+  {
+    return event_server_.get_outbound_messages(block_id, tx_id);
   }
 
   x23::Async<std::optional<TxEventLog>>
@@ -592,6 +599,13 @@ public:
   get_tx_event_log(EphemeralTxIdentifier const &tx_id)
   {
     return event_server_wrapper_.get_events(tx_id.block_id, tx_id.tx_id);
+  }
+
+  x23::Async<std::optional<OutboundMessageBatch>>
+  get_tx_outbound_messages(EphemeralTxIdentifier const &tx_id)
+  {
+    return event_server_wrapper_.get_outbound_messages(tx_id.block_id,
+                                                       tx_id.tx_id);
   }
 
   std::map<ContractAddress, int128_t>
