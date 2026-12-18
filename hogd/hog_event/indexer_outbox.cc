@@ -41,6 +41,7 @@
 #include "hogd/xdr/protocol_token.h"
 #include "indexer.hh"
 #include "indexer_payload_validation.h"
+#include "outbound_queue.hh"
 #include "rpc_types.hh"
 #include "types.hh"
 #include "x23/async.h"
