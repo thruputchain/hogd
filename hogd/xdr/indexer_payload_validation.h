@@ -7,7 +7,6 @@
 
 #include "event.hh"
 #include "indexer.hh"
-#include "outbound_queue.hh"
 #include "types.hh"
 #include "x23/vec.h"
 
@@ -42,10 +41,6 @@ compute_indexer_outbox_event_root(const TxEventLogBatch &event_logs,
 // txs by [SignedTransactionHash], so this root is not recomputable from it.
 IndexerPayloadStatus<TxsHash>
 compute_indexer_txs_root(const ProposedTransactionBatch &tx_bodies);
-// The root [ProposalHeader::outbound_hash] commits to, of [messages] as the
-// outbound tree's leaves: each message once, ascending.
-IndexerPayloadStatus<OutboundHash>
-compute_indexer_outbound_root(const OutboundMessageBatch &messages);
 IndexerPayloadStatus<void>
 validate_indexer_committed_payload(const IndexerCommittedBlockPayload &payload);
 IndexerPayloadStatus<IndexerCommittedBlock>

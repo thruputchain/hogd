@@ -2,6 +2,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <fcntl.h>
 #include <filesystem>
@@ -12,6 +13,7 @@
 #include <string_view>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <thread>
 #include <unistd.h>
 #include <utility>
 #include <vector>
@@ -1741,8 +1743,9 @@ TEST_F(IndexerOutboxTest,
   IndexerOutboxCommittedPayload payload =
       make_committed(1, {body}, {make_event(body, 1)});
   payload.outbound_messages = {filled_message(0x01, 0xa0)};
-  payload.consensus_value.proposal_header.outbound_hash =
-      *compute_indexer_outbound_root(payload.outbound_messages);
+  OutboundTree tree;
+  tree.insert(payload.outbound_messages[0]);
+  payload.consensus_value.proposal_header.outbound_hash = tree.root_hash(1);
   IndexerCommittedBlock block = *make_indexer_committed_block(payload);
   IndexerOutboxOrigin origin{.protocol = version::kHogdProtocol(),
                              .first_height = 1};
@@ -1789,6 +1792,38 @@ TEST_F(IndexerOutboxTest,
   EXPECT_NE(payload_too_large.error().find("durable limit"), std::string::npos);
   EXPECT_FALSE(validate_indexer_outbox_file_size(kMaxIndexerOutboxFileBytes + 1)
                    .has_value());
+}
+
+// Blocks that share an outbound root, as every block without outbound messages
+// does, can close at once, and each one's publication must succeed.
+TEST_F(IndexerOutboxTest, ConcurrentOutboundPublicationsOfOneRootSucceed)
+{
+  IndexerOutboxStore store = open_store(dir_);
+  const OutboundHash root = OutboundTree().root_hash(1);
+  const auto path = std::filesystem::path(dir_.directory()) /
+                    IndexerOutboxStore::outbound_filename(root);
+  constexpr size_t kThreads = 8;
+  for (int round = 0; round < 50; ++round) {
+    std::filesystem::remove(path);
+    std::latch start(1);
+    std::atomic<size_t> failures = 0;
+    std::vector<std::thread> threads;
+    threads.reserve(kThreads);
+    for (size_t i = 0; i < kThreads; ++i) {
+      threads.emplace_back([&] {
+        start.wait();
+        if (!store.publish_outbound_file(root, {})) {
+          ++failures;
+        }
+      });
+    }
+    start.count_down();
+    for (std::thread &thread : threads) {
+      thread.join();
+    }
+    ASSERT_EQ(failures.load(), 0U) << "round " << round;
+    ASSERT_TRUE(std::filesystem::exists(path));
+  }
 }
 
 TEST_F(IndexerOutboxTest, FinalSymlinkIsRejected)
@@ -1944,7 +1979,7 @@ TEST_F(IndexerOutboxTest, CommittedValidationChecksOutboundMessages)
   payload.consensus_value.proposal_header.outbound_hash = tree.root_hash(1);
   ASSERT_TRUE(validate_indexer_committed_payload(payload).has_value());
 
-  auto expect_invalid = [](IndexerOutboxCommittedPayload invalid,
+  auto expect_invalid = [](const IndexerOutboxCommittedPayload &invalid,
                            std::string_view reason) {
     auto result = validate_indexer_committed_payload(invalid);
     ASSERT_FALSE(result.has_value());
@@ -1952,14 +1987,14 @@ TEST_F(IndexerOutboxTest, CommittedValidationChecksOutboundMessages)
   };
   auto missing = payload;
   missing.outbound_messages.pop_back();
-  expect_invalid(std::move(missing), "outbound root");
+  expect_invalid(missing, "outbound root");
   auto out_of_order = payload;
   std::swap(out_of_order.outbound_messages[0],
             out_of_order.outbound_messages[1]);
-  expect_invalid(std::move(out_of_order), "outbound message");
+  expect_invalid(out_of_order, "outbound message");
   auto repeated = payload;
   repeated.outbound_messages.push_back(payload.outbound_messages.back());
-  expect_invalid(std::move(repeated), "outbound message");
+  expect_invalid(repeated, "outbound message");
 }
 
 } // namespace

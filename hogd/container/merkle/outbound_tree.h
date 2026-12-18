@@ -109,6 +109,8 @@ private:
 
   // Calls f on each leaf, in ascending order of its message.
   template<typename F> void for_each_leaf(F &&f) const;
+  // The message whose key is key.
+  static OutboundMessage to_message(const Key &key);
 
   BumpAllocator<Entry> allocator_;
   // Read by every insert and written by almost none, so kept off the lines

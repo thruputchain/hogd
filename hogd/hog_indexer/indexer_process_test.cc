@@ -22,6 +22,7 @@
 #include "hogd/base/rpc_client.h"
 #include "hogd/base/test.h"
 #include "hogd/base/xdr_util.h"
+#include "hogd/container/merkle/outbound_tree.h"
 #include "hogd/crypto/crypto.h"
 #include "hogd/hog_event/rpc_context.h"
 #include "hogd/hog_event/rpc_from_indexer.h"
@@ -71,7 +72,7 @@ make_consensus_value(BlockHeight height, SHA256Hash event_root)
   auto txs_root = compute_indexer_txs_root(/*tx_bodies=*/{});
   CHECK(txs_root.has_value());
   value.proposal_header.txs_hash = *txs_root;
-  value.proposal_header.outbound_hash = *compute_indexer_outbound_root({});
+  value.proposal_header.outbound_hash = OutboundTree().root_hash(1);
   value.proposal_txs_hash = proposal_txs_compatibility_hash(proposal_txs);
   return value;
 }

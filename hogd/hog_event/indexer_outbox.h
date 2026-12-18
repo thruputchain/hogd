@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <expected>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <string>
@@ -389,6 +390,11 @@ private:
   // The same for <outbound root>.outbound files.
   mutable std::unordered_set<SHA256Hash, SipHash24Hasher>
       established_outbound_roots_;
+  // Serializes outbound file publication. Blocks that share a root close
+  // concurrently, and two writers of one temp name would break each other's
+  // link.
+  mutable std::unique_ptr<std::mutex> outbound_publication_mutex_ =
+      std::make_unique<std::mutex>();
   mutable size_t committed_history_scan_count_ = 0;
 };
 

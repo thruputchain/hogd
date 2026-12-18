@@ -14,6 +14,7 @@
 #include <fcntl.h>
 #include <format>
 #include <limits>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <span>
@@ -2352,6 +2353,7 @@ IndexerOutboxStore::publish_outbound_file(
     const OutboundHash &root, const OutboundMessageBatch &messages) const
 {
   const std::string name = outbound_filename(root);
+  std::scoped_lock lock(*outbound_publication_mutex_);
   if (faccessat(events_directory_fd_.get(), name.c_str(), F_OK,
                 AT_SYMLINK_NOFOLLOW) == 0) {
     return {};

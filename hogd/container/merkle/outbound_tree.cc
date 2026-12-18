@@ -35,21 +35,6 @@ to_key(const OutboundMessage &message)
   return key;
 }
 
-OutboundMessage
-from_key(const std::array<uint64_t, 8> &key)
-{
-  std::array<uint64_t, 4> sender;
-  std::array<uint64_t, 4> id;
-  for (size_t i = 0; i < 4; ++i) {
-    sender[i] = cpu_to_be(key[i]);
-    id[i] = cpu_to_be(key[i + 4]);
-  }
-  return OutboundMessage{
-      .sender = std::bit_cast<ContractAddress>(sender),
-      .message_id = std::bit_cast<OutboundMessageId>(id),
-  };
-}
-
 // Bit pos of key, counted from its most significant.
 template<size_t N>
 inline unsigned
@@ -195,12 +180,27 @@ OutboundTree::root_hash(size_t num_threads) const
   return Rfc6962::root(leaf_hashes, num_threads);
 }
 
+OutboundMessage
+OutboundTree::to_message(const Key &key)
+{
+  std::array<uint64_t, 4> sender;
+  std::array<uint64_t, 4> id;
+  for (size_t i = 0; i < sender.size(); ++i) {
+    sender[i] = cpu_to_be(key[i]);
+    id[i] = cpu_to_be(key[i + sender.size()]);
+  }
+  return OutboundMessage{
+      .sender = std::bit_cast<ContractAddress>(sender),
+      .message_id = std::bit_cast<OutboundMessageId>(id),
+  };
+}
+
 OutboundMessageBatch
 OutboundTree::leaves() const
 {
   OutboundMessageBatch messages;
   for_each_leaf(
-      [&](const Leaf &leaf) { messages.push_back(from_key(leaf.key)); });
+      [&](const Leaf &leaf) { messages.push_back(to_message(leaf.key)); });
   return messages;
 }
 

@@ -100,20 +100,6 @@ compute_indexer_txs_root(const ProposedTransactionBatch &tx_bodies)
   return trie.get_root_hash();
 }
 
-IndexerPayloadStatus<OutboundHash>
-compute_indexer_outbound_root(const OutboundMessageBatch &messages)
-{
-  OutboundTree tree;
-  for (size_t i = 0; i < messages.size(); ++i) {
-    if (i > 0 && !(messages[i - 1] < messages[i])) {
-      return std::unexpected(
-          std::format("outbound message {} is not above the one before it", i));
-    }
-    tree.insert(messages[i]);
-  }
-  return tree.root_hash(/*num_threads=*/1);
-}
-
 IndexerPayloadStatus<void>
 validate_indexer_committed_payload(const IndexerCommittedBlockPayload &payload)
 {
@@ -137,11 +123,18 @@ validate_indexer_committed_payload(const IndexerCommittedBlockPayload &payload)
   if (roots->txs_hash != payload.consensus_value.proposal_header.txs_hash) {
     return std::unexpected("transaction root differs from ProposalHeader");
   }
-  auto outbound_root = compute_indexer_outbound_root(payload.outbound_messages);
-  if (!outbound_root) {
-    return std::unexpected(outbound_root.error());
+  // The batch is the outbound tree's leaves: each message once, ascending.
+  const OutboundMessageBatch &messages = payload.outbound_messages;
+  OutboundTree outbound_tree;
+  for (size_t i = 0; i < messages.size(); ++i) {
+    if (i > 0 && !(messages[i - 1] < messages[i])) {
+      return std::unexpected(
+          std::format("outbound message {} is not above the one before it", i));
+    }
+    outbound_tree.insert(messages[i]);
   }
-  if (*outbound_root != payload.consensus_value.proposal_header.outbound_hash) {
+  if (outbound_tree.root_hash(/*num_threads=*/1) !=
+      payload.consensus_value.proposal_header.outbound_hash) {
     return std::unexpected("outbound root differs from ProposalHeader");
   }
   return IndexerPayloadStatus<void>{};
