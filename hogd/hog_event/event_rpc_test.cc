@@ -64,6 +64,7 @@
 #include "x23/serialize.h"
 #include "x23/srpc.h"
 #include "x23/tests/death_test.h"
+#include "x23/tests/ipv6_loopback.h"
 #include "x23/vec.h"
 
 namespace hogd {
@@ -1343,7 +1344,7 @@ TEST_F(EventRpcTest, TestFromRPCWithExplicitIpv4Bind)
 
 TEST_F(EventRpcTest, TestFromRPCWithExplicitIpv6Bind)
 {
-  if (!x23::HostPort{"::1", 0}.to_addr().has_value()) {
+  if (!x23::test::ipv6_loopback_available()) {
     GTEST_SKIP() << "IPv6 loopback is unavailable";
   }
 

@@ -12,3 +12,9 @@ review comments.
 ## x23
 
 Before you change anything under `x23/`, read `x23/AGENTS.md`.
+
+## IPv4-only hosts
+
+Tests must pass in sandboxes without IPv6. Parsing or formatting an IPv6
+address never needs it. A test that opens an IPv6 socket skips unless
+`x23::test::ipv6_loopback_available()` (`x23/tests/ipv6_loopback.h`).

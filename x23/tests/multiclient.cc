@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include "ipv6_loopback.h"
 #include "x23/async.h"
 #include "x23/cpumap.h"
 #include "x23/event.h"
@@ -73,9 +74,10 @@ TEST(RpcMulticlient, ConstructorWithExplicitIpv4Bind)
 
 TEST(RpcMulticlient, ConstructorWithExplicitIpv6Bind)
 {
-  auto bind_addr = HostPort{"::1", 0}.to_addr();
-  if (!bind_addr.has_value())
+  if (!test::ipv6_loopback_available())
     GTEST_SKIP() << "IPv6 loopback is unavailable";
+  auto bind_addr = HostPort{"::1", 0}.to_addr();
+  ASSERT_TRUE(bind_addr.has_value());
 
   TestServer impl;
   ThreadPool pool(2);
