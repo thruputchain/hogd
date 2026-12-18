@@ -976,7 +976,6 @@ class GateTests(unittest.TestCase):
         row (0.4% error on its own) under a push row with a 30% CV is a 30%
         error in the per-key cost, past GUARD_KEEP_MAX_CV.
         """
-        cell = "frame/NNIntGetFirstTouch/16/1"
         text = reference_text(self.share_run(0.50))
         self.assertIn("guard storage/NNIntGetFirstTouch/16/1 ", text)
         path = write_reference(self, text)
