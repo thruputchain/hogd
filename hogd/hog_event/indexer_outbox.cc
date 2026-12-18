@@ -24,6 +24,8 @@
 #include <sys/stat.h>
 #include <system_error>
 #include <unistd.h>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -775,7 +777,7 @@ IndexerOutboxStore::has_candidate(BlockID block_id) const
 IndexerOutboxStatus<std::vector<IndexerOutboxCandidateRecordInfo>>
 IndexerOutboxStore::enumerate_candidate_records_raw() const
 {
-  auto names = list_names();
+  auto names = list_names(directory_fd_);
   if (!names) {
     return std::unexpected(names.error());
   }
@@ -1612,7 +1614,7 @@ IndexerOutboxStore::load_committed_record_info_raw(
 IndexerOutboxStatus<std::vector<IndexerOutboxCommittedRecordInfo>>
 IndexerOutboxStore::enumerate_committed_records_raw() const
 {
-  auto names = list_names();
+  auto names = list_names(directory_fd_);
   if (!names) {
     return std::unexpected(names.error());
   }
@@ -1643,7 +1645,7 @@ IndexerOutboxStore::enumerate_committed_records_raw() const
 IndexerOutboxStatus<std::vector<IndexerOutboxEpochOriginInfo>>
 IndexerOutboxStore::enumerate_epoch_origins_raw() const
 {
-  auto names = list_names();
+  auto names = list_names(directory_fd_);
   if (!names) {
     return std::unexpected(names.error());
   }
@@ -1682,7 +1684,7 @@ IndexerOutboxStore::enumerate_epoch_origins_raw() const
 IndexerOutboxStatus<void>
 IndexerOutboxStore::cleanup_stale_temp_files()
 {
-  auto names = list_names();
+  auto names = list_names(directory_fd_);
   if (!names) {
     return std::unexpected(names.error());
   }
@@ -1724,7 +1726,7 @@ IndexerOutboxStore::recognized_namespace_empty() const
   if (recognized_residue_on_open_) {
     return false;
   }
-  auto names = list_names();
+  auto names = list_names(directory_fd_);
   if (!names) {
     return std::unexpected(names.error());
   }
@@ -1735,19 +1737,18 @@ IndexerOutboxStore::recognized_namespace_empty() const
 }
 
 IndexerOutboxStatus<std::vector<std::string>>
-IndexerOutboxStore::list_names() const
+IndexerOutboxStore::list_names(const UniqueFd &directory_fd)
 {
-  const int scan_fd = openat(directory_fd_.get(), ".",
+  const int scan_fd = openat(directory_fd.get(), ".",
                              O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
   if (scan_fd < 0) {
-    return std::unexpected(system_error("open indexer outbox scan fd", errno));
+    return std::unexpected(system_error("open directory scan fd", errno));
   }
   DIR *dir = fdopendir(scan_fd);
   if (dir == nullptr) {
     const int error = errno;
     std::ignore = close(scan_fd);
-    return std::unexpected(
-        system_error("open indexer outbox directory stream", error));
+    return std::unexpected(system_error("open directory stream", error));
   }
   Defer close_dir([&] { std::ignore = closedir(dir); });
 
@@ -1761,8 +1762,7 @@ IndexerOutboxStore::list_names() const
     errno = 0;
   }
   if (errno != 0) {
-    return std::unexpected(
-        system_error("read indexer outbox directory", errno));
+    return std::unexpected(system_error("read directory", errno));
   }
   return names;
 }
@@ -1977,7 +1977,7 @@ IndexerOutboxStore::check_committed_record_intact(
 IndexerOutboxStatus<void>
 IndexerOutboxStore::settle_committed_tail()
 {
-  auto names = list_names();
+  auto names = list_names(directory_fd_);
   if (!names) {
     return std::unexpected(names.error());
   }
@@ -2296,7 +2296,7 @@ IndexerOutboxStatus<void>
 IndexerOutboxStore::publish_payload_file(const std::string &name,
                                          std::span<const uint8_t> bytes) const
 {
-  const std::string temp_name = name + "_outbox_temp";
+  const std::string temp_name = std::string(name).append(kPayloadTempSuffix);
   const int temp_fd =
       openat(events_directory_fd_.get(), temp_name.c_str(),
              O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0666);
@@ -2334,6 +2334,68 @@ IndexerOutboxStore::publish_payload_file(const std::string &name,
         system_error(std::format("unlink {}", temp_name), errno));
   }
   if (fsync(events_directory_fd_.get()) != 0) {
+    return std::unexpected(system_error("fsync events directory", errno));
+  }
+  return {};
+}
+
+IndexerOutboxStatus<void>
+IndexerOutboxStore::remove_unclaimed_events_files(
+    const std::unordered_map<SHA256Hash, size_t, SipHash24Hasher> &claims,
+    const std::unordered_set<BlockID> &live_blocks) const
+{
+  auto names = list_names(events_directory_fd_);
+  if (!names) {
+    return std::unexpected(names.error());
+  }
+  bool removed_any = false;
+  for (const std::string &name : *names) {
+    // The files this removes are named by an event root in hex or a block id,
+    // up to the first '.'.
+    const std::string_view stem =
+        std::string_view(name).substr(0, name.find('.'));
+    bool unneeded = false;
+    SHA256Hash root{};
+    BlockID block_id = 0;
+    if (stem.size() == root.size() * 2 && std::ranges::all_of(stem, [](char c) {
+          return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+        })) {
+      std::ranges::copy(decode_hex(stem),
+                        std::as_writable_bytes(std::span(root)).begin());
+      const std::string events = events_file_basename(root);
+      const std::string outbound = outbound_file_basename(root);
+      unneeded = !claims.contains(root) &&
+                 (name == events || name == outbound ||
+                  name == events + std::string(kPayloadTempSuffix) ||
+                  name == outbound + std::string(kPayloadTempSuffix));
+    }
+    else if (std::from_chars(stem.data(), stem.data() + stem.size(), block_id)
+                     .ptr == stem.data() + stem.size() &&
+             std::to_string(block_id) == stem) {
+      const std::string path = "./" + name;
+      unneeded =
+          !live_blocks.contains(block_id) &&
+          (path == EventBlockContext::temp_events_filename(".", block_id) ||
+           path == EventBlockContext::temp_outbound_filename(".", block_id));
+    }
+    if (!unneeded) {
+      continue;
+    }
+    struct stat stat_buf{};
+    if (fstatat(events_directory_fd_.get(), name.c_str(), &stat_buf,
+                AT_SYMLINK_NOFOLLOW) != 0) {
+      return std::unexpected(system_error(std::format("stat {}", name), errno));
+    }
+    if (!S_ISREG(stat_buf.st_mode)) {
+      continue;
+    }
+    if (unlinkat(events_directory_fd_.get(), name.c_str(), 0) != 0) {
+      return std::unexpected(
+          system_error(std::format("remove {}", name), errno));
+    }
+    removed_any = true;
+  }
+  if (removed_any && fsync(events_directory_fd_.get()) != 0) {
     return std::unexpected(system_error("fsync events directory", errno));
   }
   return {};
