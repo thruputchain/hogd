@@ -717,26 +717,6 @@ TEST_F(InvocationFrameTest, RootFrameResultHoldsTheTransactionsEvents)
             (std::vector<uint8_t>{1, 2, 4}));
 }
 
-// Extracting the active frame's events takes them, and only them.
-TEST_F(InvocationFrameTest, ExtractActiveFrameEventsLeavesTheParents)
-{
-  InvocationFrameStack stack(nullptr, *per_tx_db_proxy_, kConfigParams);
-  ASSERT_TRUE(
-      stack.start_frame(make_test_address(0), Calldata{}, 0, {}).has_value());
-  log_tagged_event(stack, 1);
-  ASSERT_TRUE(
-      stack.start_frame(make_test_address(1), Calldata{}, 0, {}).has_value());
-  log_tagged_event(stack, 2);
-  log_tagged_event(stack, 3);
-
-  EXPECT_EQ(tags(stack.extract_active_frame_events()),
-            (std::vector<uint8_t>{2, 3}));
-  EXPECT_TRUE(stack.copy_active_frame_emissions().events.empty());
-  finish_child(stack);
-  EXPECT_EQ(tags(stack.copy_active_frame_emissions().events),
-            (std::vector<uint8_t>{1}));
-}
-
 // A root frame that fails leaves none.
 TEST_F(InvocationFrameTest, FailedRootFrameLeavesNoResult)
 {

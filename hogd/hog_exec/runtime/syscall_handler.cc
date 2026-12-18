@@ -502,23 +502,23 @@ SystemCallHandler::extract_most_recent_frame_output()
   return std::move(*output);
 }
 
-x23::Vec<TxEmittedEvent>
-SystemCallHandler::extract_most_recent_frame_events()
+TxEmissions
+SystemCallHandler::extract_most_recent_frame_emissions()
 {
   // Mirrors get_most_recent_frame_emissions().
   if (last_frame_finished_) {
     assert(invocation_frame_stack_.empty());
     // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
     if (!last_frame_.has_value() || last_frame_.value().should_revert()) {
-      return x23::Vec<TxEmittedEvent>();
+      return TxEmissions{};
     }
     // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
-    return last_frame_.value().extract_emissions().events;
+    return last_frame_.value().extract_emissions();
   }
   if (invocation_frame_stack_.empty()) {
-    return x23::Vec<TxEmittedEvent>();
+    return TxEmissions{};
   }
-  return invocation_frame_stack_.extract_active_frame_events();
+  return invocation_frame_stack_.extract_emissions();
 }
 
 InvokeStatus<void>
