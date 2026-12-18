@@ -735,6 +735,56 @@ TEST(AuthLockTest, RequiredWeightRollback)
   EXPECT_EQ(result.required_weight, Weight{2});
 }
 
+// Rewriting an existing row with the keys and threshold it already holds still
+// writes the row, but changes nothing auth needs to hear about (issue #4956).
+TEST(AuthLockTest, UnchangedRewriteDoesNotChangeAuthData)
+{
+  AddressAuthData base = make_base_auth_data({0});
+  base.required_weight = 1;
+  AuthLock lock(base);
+
+  PointerItem<AuthDataItem> item(base);
+  item.get()->set_new_required_weight(Weight{1});
+  item.get()->set_new_pk(0, make_test_pk_config(0));
+  ASSERT_TRUE(lock.try_atomic_change_lock(nullptr, &item, make_dummy_context())
+                  .has_value());
+  lock.commit_change(true, kTestCostModel.get_auth_data_cost(1), item,
+                     make_dummy_context());
+
+  EXPECT_TRUE(lock.writes_row());
+  EXPECT_FALSE(lock.changes_auth_data());
+}
+
+TEST(AuthLockTest, ChangedWeightChangesAuthData)
+{
+  AddressAuthData base = make_base_auth_data({0});
+  base.required_weight = 1;
+  AuthLock lock(base);
+
+  PointerItem<AuthDataItem> item(base);
+  item.get()->set_new_required_weight(Weight{2});
+  ASSERT_TRUE(lock.try_atomic_change_lock(nullptr, &item, make_dummy_context())
+                  .has_value());
+  lock.commit_change(true, kTestCostModel.get_auth_data_cost(1), item,
+                     make_dummy_context());
+
+  EXPECT_TRUE(lock.changes_auth_data());
+}
+
+TEST(AuthLockTest, NewRowChangesAuthData)
+{
+  // Writing the default threshold still creates the row, which auth must see.
+  PointerItem<AuthDataItem> item(AuthDataItem::for_missing_row());
+  AuthLock lock(item.get()->base_auth_data(), /*row_exists=*/false);
+  item.get()->set_new_required_weight(
+      item.get()->base_auth_data().required_weight);
+  ASSERT_TRUE(lock.try_atomic_change_lock(nullptr, &item, make_dummy_context())
+                  .has_value());
+  lock.commit_change(true, 0, item, make_dummy_context());
+
+  EXPECT_TRUE(lock.changes_auth_data());
+}
+
 TEST(AuthLockTest, AllKeysUsed)
 {
   AddressAuthData base = make_base_auth_data();
