@@ -39,12 +39,9 @@ namespace hogd {
 namespace {
 
 RamdbOpenOptions
-make_open_options(size_t heap_size, int bucket_order,
-                  size_t log_file_size_threshold)
+make_open_options(int bucket_order, size_t log_file_size_threshold)
 {
   RamdbOpenOptions opts{};
-  // Currently ignored by Rust ramdb (warned once at startup).
-  opts.heap_bytes = heap_size;
   if (bucket_order > 0 && bucket_order < 32) {
     opts.initial_buckets = size_t{1} << static_cast<unsigned>(bucket_order);
   }
@@ -418,7 +415,7 @@ RustRamdb::RustRamdb(RamdbReadOnly *ro) : handle_(ReadOnly{.ro = ro})
 }
 
 HogDbStatus<std::unique_ptr<RustRamdb>>
-RustRamdb::open(std::string_view path, size_t heap_size, int bucket_order,
+RustRamdb::open(std::string_view path, size_t /*heap_size*/, int bucket_order,
                 size_t log_file_size_threshold)
 {
   if (auto dir_ok = validate_rust_data_dir(path); !dir_ok) {
@@ -426,7 +423,7 @@ RustRamdb::open(std::string_view path, size_t heap_size, int bucket_order,
   }
   std::string path_str(path);
   RamdbOpenOptions opts =
-      make_open_options(heap_size, bucket_order, log_file_size_threshold);
+      make_open_options(bucket_order, log_file_size_threshold);
   RamdbWriter *writer = nullptr;
   RamdbStatus st = ramdb_ffi_open(path_str.c_str(), &opts, &writer);
   if (st != RamdbStatus::Ok) {
@@ -443,15 +440,16 @@ RustRamdb::open(std::string_view path, size_t heap_size, int bucket_order,
 }
 
 HogDbStatus<std::unique_ptr<RustRamdb>>
-RustRamdb::open_truncate(std::string_view path, uint64_t lsn, size_t heap_size,
-                         int bucket_order, size_t log_file_size_threshold)
+RustRamdb::open_truncate(std::string_view path, uint64_t lsn,
+                         size_t /*heap_size*/, int bucket_order,
+                         size_t log_file_size_threshold)
 {
   if (auto dir_ok = validate_rust_data_dir(path); !dir_ok) {
     return dir_ok.error();
   }
   std::string path_str(path);
   RamdbOpenOptions opts =
-      make_open_options(heap_size, bucket_order, log_file_size_threshold);
+      make_open_options(bucket_order, log_file_size_threshold);
   RamdbWriter *writer = nullptr;
   RamdbStatus st =
       ramdb_ffi_open_truncate(path_str.c_str(), lsn, &opts, &writer);
@@ -469,15 +467,16 @@ RustRamdb::open_truncate(std::string_view path, uint64_t lsn, size_t heap_size,
 }
 
 HogDbStatus<std::unique_ptr<RustRamdb>>
-RustRamdb::open_at_lsn(std::string_view path, uint64_t lsn, size_t heap_size,
-                       int bucket_order, size_t log_file_size_threshold)
+RustRamdb::open_at_lsn(std::string_view path, uint64_t lsn,
+                       size_t /*heap_size*/, int bucket_order,
+                       size_t log_file_size_threshold)
 {
   if (auto dir_ok = validate_rust_data_dir(path); !dir_ok) {
     return dir_ok.error();
   }
   std::string path_str(path);
   RamdbOpenOptions opts =
-      make_open_options(heap_size, bucket_order, log_file_size_threshold);
+      make_open_options(bucket_order, log_file_size_threshold);
   RamdbReadOnly *ro = nullptr;
   RamdbStatus st = ramdb_ffi_open_at_lsn(path_str.c_str(), lsn, &opts, &ro);
   if (st != RamdbStatus::Ok) {

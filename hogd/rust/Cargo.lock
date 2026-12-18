@@ -352,9 +352,9 @@ checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
 
 [[package]]
 name = "ramdb"
-version = "0.1.1"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "db376946d6e287d61dce0eaddafad9e362b302b7f3c28009da6caed68cc5f28f"
+checksum = "e12b31454a2790ba8ed0dc31cadf3553cb2f07b31d69d8ea2a6fde8869e648d3"
 dependencies = [
  "libc",
 ]

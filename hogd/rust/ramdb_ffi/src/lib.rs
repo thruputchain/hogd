@@ -73,9 +73,6 @@ pub struct RamdbOwnedBytes {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RamdbOpenOptions {
-    /// Target heap budget hint in bytes (`0` = default; currently ignored by
-    /// `ramdb`, which grows dynamically until OS limits).
-    pub heap_bytes: usize,
     /// Initial bucket capacity hint (`0` = default).
     pub initial_buckets: usize,
     /// WAL file rollover threshold in bytes (`0` = default).
@@ -238,7 +235,7 @@ fn map_error(err: Error) -> RamdbStatus {
             set_last_error(err.to_string());
             RamdbStatus::Io
         }
-        Error::Corruption(_) => {
+        Error::Corruption { .. } | Error::UnsupportedVersion { .. } => {
             set_last_error(err.to_string());
             RamdbStatus::Corruption
         }
@@ -253,6 +250,10 @@ fn map_error(err: Error) -> RamdbStatus {
         Error::Locked => {
             set_last_error(err.to_string());
             RamdbStatus::Locked
+        }
+        _ => {
+            set_last_error(err.to_string());
+            RamdbStatus::Internal
         }
     }
 }
@@ -279,9 +280,6 @@ fn config_from_options(opts: Option<&RamdbOpenOptions>) -> Config {
         ..Config::default()
     };
     if let Some(o) = opts {
-        if o.heap_bytes > 0 {
-            cfg.heap_bytes = o.heap_bytes;
-        }
         if o.initial_buckets > 0 {
             cfg.initial_buckets = o.initial_buckets;
         }
@@ -1500,7 +1498,6 @@ mod tests {
         let dir = TestDir::new("full_crud");
         let c_dir = dir.cstr();
         let opts = RamdbOpenOptions {
-            heap_bytes: 16 * 1024 * 1024,
             initial_buckets: 256,
             wal_file_threshold: 4096,
             full_fsync: false,
