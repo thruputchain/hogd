@@ -419,9 +419,7 @@ HostPort::to_addr(bool dns) const
 {
   addrinfo hints;
   memset(&hints, 0, sizeof(hints));
-  // AI_ADDRCONFIG on a numeric host would reject ::1 on IPv4-only hosts; a
-  // family the host lacks fails at socket() instead.
-  hints.ai_flags = dns ? AI_ADDRCONFIG : AI_NUMERICHOST;
+  hints.ai_flags = dns ? AI_ADDRCONFIG : AI_NUMERICHOST | AI_ADDRCONFIG;
   hints.ai_family = AF_UNSPEC;
   hints.ai_socktype = SOCK_STREAM;
 

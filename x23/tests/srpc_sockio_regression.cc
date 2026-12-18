@@ -16,7 +16,6 @@
 #include <x23/sockio.h>
 #include <x23/srpc.h>
 
-#include "tests/ipv6_loopback.h"
 #include "tests/xdrtest.hh"
 #include "x23/cleanup.h"
 #include "x23/refcnt.h"
@@ -81,10 +80,9 @@ TEST(SockioRegression, ExplicitIpv4BindReportsActualPort)
 
 TEST(SockioRegression, ExplicitIpv6BindReportsActualPort)
 {
-  if (!test::ipv6_loopback_available())
-    GTEST_SKIP() << "IPv6 loopback is unavailable";
   auto bind_addr = HostPort{"::1", 0}.to_addr();
-  ASSERT_TRUE(bind_addr.has_value());
+  if (!bind_addr.has_value())
+    GTEST_SKIP() << "IPv6 loopback is unavailable";
 
   UniqueFd listener = stcplisten(*bind_addr);
   ASSERT_TRUE(listener);

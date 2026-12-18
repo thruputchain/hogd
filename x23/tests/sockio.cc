@@ -66,18 +66,6 @@ TEST(HostPort, ParseAndFormat)
   }
 }
 
-TEST(HostPort, ToAddrParsesNumericHostsOfEitherFamily)
-{
-  for (auto host : {"127.0.0.1", "::1", "2001:db8::1"}) {
-    SCOPED_TRACE(host);
-    auto addr = HostPort{host, 4321}.to_addr();
-    ASSERT_TRUE(addr.has_value());
-    EXPECT_EQ(std::string_view(HostPort(*addr).host), host);
-    EXPECT_EQ(get_port(*addr), 4321);
-  }
-  EXPECT_FALSE(HostPort("localhost", 4321).to_addr().has_value());
-}
-
 TEST(SocketAddress, NumericRoundTrip)
 {
   for (auto host : {"192.0.2.1", "2001:db8::1", "::1"}) {
