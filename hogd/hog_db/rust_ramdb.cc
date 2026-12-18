@@ -230,22 +230,27 @@ log_and_map_error(RamdbStatus st, std::string_view op,
 }
 
 void
-log_snapshot_notice(const RamdbWriter *writer)
+log_snapshot_notice(const RamdbWriter *writer) noexcept
 {
-  bool is_error = false;
-  RamdbOwnedBytes msg_bytes{};
-  if (!ramdb_ffi_take_snapshot_notice(writer, &is_error, &msg_bytes)) {
-    return;
-  }
-  std::string msg = owned_bytes_to_string(msg_bytes);
-  if (msg.empty()) {
-    return;
-  }
-  if (is_error) {
-    error("{}", msg);
-  }
-  else {
-    info("{}", msg);
+  try {
+    bool is_error = false;
+    RamdbOwnedBytes msg_bytes{};
+    if (!ramdb_ffi_take_snapshot_notice(writer, &is_error, &msg_bytes)) {
+      return;
+    }
+    OwnedRustBytesGuard guard(msg_bytes);
+    if (msg_bytes.len == 0 || msg_bytes.ptr == nullptr) {
+      return;
+    }
+    std::string_view msg(reinterpret_cast<const char *>(msg_bytes.ptr),
+                         msg_bytes.len);
+    if (is_error) {
+      error("{}", msg);
+    }
+    else {
+      info("{}", msg);
+    }
+  } catch (...) {
   }
 }
 

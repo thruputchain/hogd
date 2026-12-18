@@ -2489,6 +2489,8 @@ mod tests {
         assert_eq!(unsafe { ramdb_ffi_sync(w, &mut lsn) }, RamdbStatus::Ok);
         assert_eq!(lsn, 1);
 
+        let wal0_len_after_lsn1 =
+            std::fs::metadata(dir.0.join("0.log")).unwrap().len();
         let big_val = vec![0xABu8; 32 * 1024];
         let k2 = b"uncommitted_big";
         assert_eq!(
@@ -2504,6 +2506,19 @@ mod tests {
             },
             RamdbStatus::Ok
         );
+        // Wait for the async WAL writer thread to flush the write-ahead chunk
+        // before closing so this test does not race writer teardown.
+        let deadline =
+            std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while std::fs::metadata(dir.0.join("0.log")).unwrap().len()
+            <= wal0_len_after_lsn1
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "write-ahead DataChunk did not flush to 0.log in time"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
         unsafe { ramdb_ffi_writer_close(w) };
 
         // Reopen: uncommitted DataChunk is truncated with uncommitted_only = true.
