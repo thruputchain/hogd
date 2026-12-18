@@ -139,12 +139,13 @@ commit_block(EventRPCContext &ctx, BlockID block_id, BlockHeight height,
 
   ProposedTransactionBatch bodies;
   if (body) {
-    CHECK_EQ(exec_rpc.eventexecutor_open_block(block_id), RPCError::kRPCNone);
+    CHECK_EQ(exec_rpc.eventexecutor_open_block(block_id)(), RPCError::kRPCNone);
     CHECK_EQ(exec_rpc.eventexecutor_emit_event(block_id, 1,
                                                make_event(*body, 0xA1),
                                                *body)(),
              RPCError::kRPCNone);
-    CHECK_EQ(exec_rpc.eventexecutor_close_block(block_id), RPCError::kRPCNone);
+    CHECK_EQ(exec_rpc.eventexecutor_close_block(block_id)(),
+             RPCError::kRPCNone);
     bodies.push_back(*body);
   }
   EventBlockResult closed =

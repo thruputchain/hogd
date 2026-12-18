@@ -19,16 +19,17 @@ public:
 
   static void eventexecutor_null() {}
 
-  RPCError eventexecutor_open_block(BlockID block_id);
-  RPCError eventexecutor_close_block(BlockID block_id);
+  x23::Async<RPCError> eventexecutor_open_block(BlockID block_id);
+  x23::Async<RPCError> eventexecutor_close_block(BlockID block_id);
 
-  x23::MaybeAsync<RPCError>
+  x23::Async<RPCError>
   eventexecutor_emit_event(BlockID block_id, TransactionID tx_id,
-                           const TxEventLog &event_log,
-                           const ProposedTransaction &proposed_tx);
+                           TxEventLog event_log,
+                           ProposedTransaction proposed_tx);
 
-  RPCError eventexecutor_report_tx_failure(TransactionHash tx_hash,
-                                           TxFailureDiagnostic diag);
+  x23::Async<RPCError>
+  eventexecutor_report_tx_failure(TransactionHash tx_hash,
+                                  TxFailureDiagnostic diag);
 
 private:
   EventRPCContext &ctx_;

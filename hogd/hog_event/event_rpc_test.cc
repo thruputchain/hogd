@@ -984,7 +984,7 @@ TEST_F(EventRpcTest, TxFailureMailboxDrainsIsBoundedAndDoesNotBlockIngress)
   for (size_t i = 0; i < EventRPCContext::kMaxTxFailureNotices + 32; ++i) {
     TransactionHash tx_hash{};
     tx_hash[0] = static_cast<uint8_t>(i);
-    ASSERT_EQ(exec_rpc.eventexecutor_report_tx_failure(tx_hash, diag),
+    ASSERT_EQ(exec_rpc.eventexecutor_report_tx_failure(tx_hash, diag)(),
               RPCError::kRPCNone);
   }
 
@@ -1188,13 +1188,13 @@ TEST_F(EventRpcTest, BasicUsage)
   EventExecRpc exec_rpc(ctx);
   EventMempoolRpc mempool_rpc(ctx);
 
-  EXPECT_NE(exec_rpc.eventexecutor_open_block(1), RPCError::kRPCNone);
+  EXPECT_NE(exec_rpc.eventexecutor_open_block(1)(), RPCError::kRPCNone);
   EXPECT_NE(exec_rpc.eventexecutor_emit_event(1, 1, TxEventLog{},
                                               ProposedTransaction{})(),
             RPCError::kRPCNone);
 
   EXPECT_EQ(mempool_rpc.eventsched_open_block(1)(), RPCError::kRPCNone);
-  EXPECT_EQ(exec_rpc.eventexecutor_open_block(1), RPCError::kRPCNone);
+  EXPECT_EQ(exec_rpc.eventexecutor_open_block(1)(), RPCError::kRPCNone);
 
   ProposedTransaction body = make_body(1);
   EXPECT_EQ(exec_rpc.eventexecutor_emit_event(1, 1, make_event(body, 1),
@@ -1204,7 +1204,7 @@ TEST_F(EventRpcTest, BasicUsage)
                                               ProposedTransaction{})(),
             RPCError::kRPCNone);
 
-  EXPECT_EQ(exec_rpc.eventexecutor_close_block(1), RPCError::kRPCNone);
+  EXPECT_EQ(exec_rpc.eventexecutor_close_block(1)(), RPCError::kRPCNone);
 
   auto result = mempool_rpc.eventsched_close_block(1, 1)();
   EXPECT_EQ(result.error(), RPCError::kRPCNone);
@@ -1224,7 +1224,7 @@ TEST_F(EventRpcTest, TestAbandonBlock)
   EXPECT_EQ(mempool_rpc.eventsched_open_block(1)(), RPCError::kRPCNone);
 
   EXPECT_EQ(mempool_rpc.eventsched_abandon_block(1)(), RPCError::kRPCNone);
-  EXPECT_NE(exec_rpc.eventexecutor_open_block(1), RPCError::kRPCNone);
+  EXPECT_NE(exec_rpc.eventexecutor_open_block(1)(), RPCError::kRPCNone);
 }
 
 TEST_F(EventRpcTest, TestEmptyBlock)
@@ -1358,9 +1358,9 @@ TEST_F(EventRpcTest, MultipleExecutors)
   EXPECT_EQ(mempool_rpc.eventsched_open_block(1)(), RPCError::kRPCNone);
 
   // Three executors open handles
-  EXPECT_EQ(exec_rpc.eventexecutor_open_block(1), RPCError::kRPCNone);
-  EXPECT_EQ(exec_rpc.eventexecutor_open_block(1), RPCError::kRPCNone);
-  EXPECT_EQ(exec_rpc.eventexecutor_open_block(1), RPCError::kRPCNone);
+  EXPECT_EQ(exec_rpc.eventexecutor_open_block(1)(), RPCError::kRPCNone);
+  EXPECT_EQ(exec_rpc.eventexecutor_open_block(1)(), RPCError::kRPCNone);
+  EXPECT_EQ(exec_rpc.eventexecutor_open_block(1)(), RPCError::kRPCNone);
 
   // Add events from different executors
   ProposedTransaction body_a = make_body(11);
@@ -1374,8 +1374,8 @@ TEST_F(EventRpcTest, MultipleExecutors)
             RPCError::kRPCNone);
 
   // Close two executors
-  EXPECT_EQ(exec_rpc.eventexecutor_close_block(1), RPCError::kRPCNone);
-  EXPECT_EQ(exec_rpc.eventexecutor_close_block(1), RPCError::kRPCNone);
+  EXPECT_EQ(exec_rpc.eventexecutor_close_block(1)(), RPCError::kRPCNone);
+  EXPECT_EQ(exec_rpc.eventexecutor_close_block(1)(), RPCError::kRPCNone);
 
   // close_block should wait for the third executor
   std::atomic<bool> close_started = false;
@@ -1401,7 +1401,7 @@ TEST_F(EventRpcTest, MultipleExecutors)
   // eventually completes)
 
   // Close the third executor
-  EXPECT_EQ(exec_rpc.eventexecutor_close_block(1), RPCError::kRPCNone);
+  EXPECT_EQ(exec_rpc.eventexecutor_close_block(1)(), RPCError::kRPCNone);
 
   async();
   EXPECT_TRUE(close_completed.load(std::memory_order_acquire));
@@ -1415,7 +1415,7 @@ TEST_F(EventRpcTest, CloseBlockWaitsForExecutors)
   EventMempoolRpc mempool_rpc(ctx);
 
   EXPECT_EQ(mempool_rpc.eventsched_open_block(1)(), RPCError::kRPCNone);
-  EXPECT_EQ(exec_rpc.eventexecutor_open_block(1), RPCError::kRPCNone);
+  EXPECT_EQ(exec_rpc.eventexecutor_open_block(1)(), RPCError::kRPCNone);
 
   // Start close_block in background (it should wait for executor to close)
   ProposedTransaction body = make_body(13);
@@ -1441,7 +1441,7 @@ TEST_F(EventRpcTest, CloseBlockWaitsForExecutors)
   EXPECT_EQ(exec_rpc.eventexecutor_emit_event(1, 1, make_event(body, 13),
                                               body)(),
             RPCError::kRPCNone);
-  EXPECT_EQ(exec_rpc.eventexecutor_close_block(1), RPCError::kRPCNone);
+  EXPECT_EQ(exec_rpc.eventexecutor_close_block(1)(), RPCError::kRPCNone);
 
   // Now close_block should complete
   async();
@@ -1454,10 +1454,10 @@ TEST_F(EventRpcTest, TestAbandonBlockThenCloseBlock)
   EventExecRpc exec_rpc(ctx);
   EventMempoolRpc mempool_rpc(ctx);
   EXPECT_EQ(mempool_rpc.eventsched_open_block(1)(), RPCError::kRPCNone);
-  EXPECT_EQ(exec_rpc.eventexecutor_open_block(1), RPCError::kRPCNone);
+  EXPECT_EQ(exec_rpc.eventexecutor_open_block(1)(), RPCError::kRPCNone);
   EXPECT_EQ(mempool_rpc.eventsched_abandon_block(1)(), RPCError::kRPCNone);
   // should return an error because the block is abandoned
-  EXPECT_EQ(exec_rpc.eventexecutor_close_block(1), RPCError::kRPCBadBlockID);
+  EXPECT_EQ(exec_rpc.eventexecutor_close_block(1)(), RPCError::kRPCBadBlockID);
 }
 
 // Test abandoning a block while close_block is waiting for executors
@@ -1468,7 +1468,7 @@ TEST_F(EventRpcTest, AbandonIsRejectedWhileCloseBlockIsReserved)
   EventMempoolRpc mempool_rpc(ctx);
 
   EXPECT_EQ(mempool_rpc.eventsched_open_block(1)(), RPCError::kRPCNone);
-  EXPECT_EQ(exec_rpc.eventexecutor_open_block(1), RPCError::kRPCNone);
+  EXPECT_EQ(exec_rpc.eventexecutor_open_block(1)(), RPCError::kRPCNone);
 
   // Start close_block in background (will wait for executor)
   std::atomic<bool> close_completed = false;
@@ -1488,7 +1488,7 @@ TEST_F(EventRpcTest, AbandonIsRejectedWhileCloseBlockIsReserved)
   EXPECT_EQ(mempool_rpc.eventsched_abandon_block(1)(),
             RPCError::kRPCBadBlockID);
 
-  EXPECT_EQ(exec_rpc.eventexecutor_close_block(1), RPCError::kRPCNone);
+  EXPECT_EQ(exec_rpc.eventexecutor_close_block(1)(), RPCError::kRPCNone);
 
   // close_block completes after its executor reference drains.
   async();
@@ -1503,7 +1503,7 @@ TEST_F(EventRpcTest, CommitIsRejectedWhileCloseBlockIsReserved)
   const ProposedTransactionBatch proposal_bodies;
 
   ASSERT_EQ(mempool_rpc.eventsched_open_block(2)(), RPCError::kRPCNone);
-  ASSERT_EQ(exec_rpc.eventexecutor_open_block(2), RPCError::kRPCNone);
+  ASSERT_EQ(exec_rpc.eventexecutor_open_block(2)(), RPCError::kRPCNone);
 
   std::latch close_reserved(1);
   ctx.set_close_reserved_test_hook(
@@ -1514,7 +1514,7 @@ TEST_F(EventRpcTest, CommitIsRejectedWhileCloseBlockIsReserved)
   EXPECT_EQ(mempool_rpc.eventsched_commit_block(
                 2, make_consensus_value(2, {}, proposal_bodies))(),
             RPCError::kRPCBadBlockID);
-  EXPECT_EQ(exec_rpc.eventexecutor_close_block(2), RPCError::kRPCNone);
+  EXPECT_EQ(exec_rpc.eventexecutor_close_block(2)(), RPCError::kRPCNone);
   EventBlockResult close_result = close_async();
   ASSERT_EQ(close_result.error(), RPCError::kRPCNone);
   ConsensusValue value =
@@ -1536,10 +1536,10 @@ TEST_F(EventRpcTest, CloseAfterAbandonWithOutstandingReferenceIsRejected)
   EventMempoolRpc mempool_rpc(ctx);
 
   EXPECT_EQ(mempool_rpc.eventsched_open_block(1)(), RPCError::kRPCNone);
-  EXPECT_EQ(exec_rpc.eventexecutor_open_block(1), RPCError::kRPCNone);
+  EXPECT_EQ(exec_rpc.eventexecutor_open_block(1)(), RPCError::kRPCNone);
 
   // Models an in-flight executor RPC holding the block's context.
-  auto held_ref = ctx.get_context(1);
+  auto held_ref = ctx.get_context(1)();
   ASSERT_TRUE(held_ref);
 
   EXPECT_EQ(mempool_rpc.eventsched_abandon_block(1)(), RPCError::kRPCNone);
@@ -1550,7 +1550,7 @@ TEST_F(EventRpcTest, CloseAfterAbandonWithOutstandingReferenceIsRejected)
   // The held reference is the last owner; release-then-gc, as the executor
   // RPC handlers do.
   if (held_ref.release_reference()) {
-    ctx.gc_context(1);
+    ctx.gc_context(1)();
   }
 }
 
@@ -1568,11 +1568,12 @@ TEST_F(EventRpcTest, AbandonRacingCloseAfterExecutorsClosedIsClean)
   for (BlockID block_id = 1; block_id <= 200; ++block_id) {
     ASSERT_EQ(mempool_rpc.eventsched_open_block(block_id)(),
               RPCError::kRPCNone);
-    ASSERT_EQ(exec_rpc.eventexecutor_open_block(block_id), RPCError::kRPCNone);
+    ASSERT_EQ(exec_rpc.eventexecutor_open_block(block_id)(),
+              RPCError::kRPCNone);
 
     // Keeps the context pinned in the map (shutdown-pending) if the abandon
     // wins the race, modeling an in-flight executor RPC.
-    auto held_ref = ctx.get_context(block_id);
+    auto held_ref = ctx.get_context(block_id)();
     ASSERT_TRUE(held_ref);
 
     std::atomic<RPCError> close_err = RPCError::kRPCNone;
@@ -1590,7 +1591,8 @@ TEST_F(EventRpcTest, AbandonRacingCloseAfterExecutorsClosedIsClean)
     // executor handle (waking it) and immediately race an abandon against
     // its map-lock re-acquisition, sweeping the offset across iterations.
     close_reserved.wait();
-    ASSERT_EQ(exec_rpc.eventexecutor_close_block(block_id), RPCError::kRPCNone);
+    ASSERT_EQ(exec_rpc.eventexecutor_close_block(block_id)(),
+              RPCError::kRPCNone);
     std::this_thread::sleep_for( // NOLINT(misc-include-cleaner)
         std::chrono::microseconds(block_id % 16));
     RPCError abandon_err = mempool_rpc.eventsched_abandon_block(block_id)();
@@ -1610,7 +1612,7 @@ TEST_F(EventRpcTest, AbandonRacingCloseAfterExecutorsClosedIsClean)
         << block_id;
 
     if (held_ref.release_reference()) {
-      ctx.gc_context(block_id);
+      ctx.gc_context(block_id)();
     }
   }
 }
@@ -1627,7 +1629,8 @@ TEST_F(EventRpcTest, RecycleContextAcrossBlocks)
   for (BlockID block_id = 1; block_id <= 3; block_id++) {
     EXPECT_EQ(mempool_rpc.eventsched_open_block(block_id)(),
               RPCError::kRPCNone);
-    EXPECT_EQ(exec_rpc.eventexecutor_open_block(block_id), RPCError::kRPCNone);
+    EXPECT_EQ(exec_rpc.eventexecutor_open_block(block_id)(),
+              RPCError::kRPCNone);
 
     ProposedTransaction body = make_body(block_id + 20);
     const ProposedTransactionBatch proposal_bodies{body};
@@ -1636,7 +1639,8 @@ TEST_F(EventRpcTest, RecycleContextAcrossBlocks)
                   body)(),
               RPCError::kRPCNone);
 
-    EXPECT_EQ(exec_rpc.eventexecutor_close_block(block_id), RPCError::kRPCNone);
+    EXPECT_EQ(exec_rpc.eventexecutor_close_block(block_id)(),
+              RPCError::kRPCNone);
 
     auto result = mempool_rpc.eventsched_close_block(block_id, block_id)();
     EXPECT_EQ(result.error(), RPCError::kRPCNone);
@@ -1680,7 +1684,7 @@ TEST_F(EventRpcTest, OpenBlockTwiceLeavesTheFirstBlockIntact)
   EventMempoolRpc mempool_rpc(ctx);
 
   ASSERT_EQ(mempool_rpc.eventsched_open_block(1)(), RPCError::kRPCNone);
-  ASSERT_EQ(exec_rpc.eventexecutor_open_block(1), RPCError::kRPCNone);
+  ASSERT_EQ(exec_rpc.eventexecutor_open_block(1)(), RPCError::kRPCNone);
   ProposedTransaction body = make_body(41);
   ASSERT_EQ(exec_rpc.eventexecutor_emit_event(1, 1, make_event(body, 41),
                                               body)(),
@@ -1691,7 +1695,7 @@ TEST_F(EventRpcTest, OpenBlockTwiceLeavesTheFirstBlockIntact)
       EventBlockContext::temp_events_filename(temp_dir(), 1)));
 
   // The first block publishes what it streamed, through the file it opened.
-  ASSERT_EQ(exec_rpc.eventexecutor_close_block(1), RPCError::kRPCNone);
+  ASSERT_EQ(exec_rpc.eventexecutor_close_block(1)(), RPCError::kRPCNone);
   EventBlockResult closed = mempool_rpc.eventsched_close_block(1, 1)();
   ASSERT_EQ(closed.error(), RPCError::kRPCNone);
   auto pairs = read_final_events_file(temp_dir(), closed.root_hash());
@@ -1752,13 +1756,13 @@ TEST_F(EventRpcTest, AbandonClosedBlockReclaimsUnsharedFinalFile)
   EventMempoolRpc mempool_rpc(ctx);
 
   EXPECT_EQ(mempool_rpc.eventsched_open_block(1)(), RPCError::kRPCNone);
-  EXPECT_EQ(exec_rpc.eventexecutor_open_block(1), RPCError::kRPCNone);
+  EXPECT_EQ(exec_rpc.eventexecutor_open_block(1)(), RPCError::kRPCNone);
   ProposedTransaction body = make_body(31);
   const ProposedTransactionBatch proposal_bodies{body};
   EXPECT_EQ(exec_rpc.eventexecutor_emit_event(1, 1, make_event(body, 31),
                                               body)(),
             RPCError::kRPCNone);
-  EXPECT_EQ(exec_rpc.eventexecutor_close_block(1), RPCError::kRPCNone);
+  EXPECT_EQ(exec_rpc.eventexecutor_close_block(1)(), RPCError::kRPCNone);
 
   auto result = mempool_rpc.eventsched_close_block(1, 1)();
   EXPECT_EQ(result.error(), RPCError::kRPCNone);
@@ -1782,13 +1786,13 @@ TEST_F(EventRpcTest, CommitBlockRetainsFinalFileAsRecordPayload)
   EventMempoolRpc mempool_rpc(ctx);
 
   EXPECT_EQ(mempool_rpc.eventsched_open_block(1)(), RPCError::kRPCNone);
-  EXPECT_EQ(exec_rpc.eventexecutor_open_block(1), RPCError::kRPCNone);
+  EXPECT_EQ(exec_rpc.eventexecutor_open_block(1)(), RPCError::kRPCNone);
   ProposedTransaction body = make_body(32);
   const ProposedTransactionBatch proposal_bodies{body};
   EXPECT_EQ(exec_rpc.eventexecutor_emit_event(1, 1, make_event(body, 32),
                                               body)(),
             RPCError::kRPCNone);
-  EXPECT_EQ(exec_rpc.eventexecutor_close_block(1), RPCError::kRPCNone);
+  EXPECT_EQ(exec_rpc.eventexecutor_close_block(1)(), RPCError::kRPCNone);
 
   auto result = mempool_rpc.eventsched_close_block(1, 1)();
   EXPECT_EQ(result.error(), RPCError::kRPCNone);
@@ -1821,10 +1825,10 @@ TEST_F(EventRpcTest, CloseWritesEventsFileAndCommitPromotesIt)
     EventMempoolRpc mempool_rpc(ctx);
 
     ASSERT_EQ(mempool_rpc.eventsched_open_block(41)(), RPCError::kRPCNone);
-    ASSERT_EQ(exec_rpc.eventexecutor_open_block(41), RPCError::kRPCNone);
+    ASSERT_EQ(exec_rpc.eventexecutor_open_block(41)(), RPCError::kRPCNone);
     ASSERT_EQ(exec_rpc.eventexecutor_emit_event(41, 1, event, body)(),
               RPCError::kRPCNone);
-    ASSERT_EQ(exec_rpc.eventexecutor_close_block(41), RPCError::kRPCNone);
+    ASSERT_EQ(exec_rpc.eventexecutor_close_block(41)(), RPCError::kRPCNone);
 
     EventBlockResult close_result = mempool_rpc.eventsched_close_block(41, 9)();
     ASSERT_EQ(close_result.error(), RPCError::kRPCNone);
@@ -1873,11 +1877,11 @@ TEST_F(EventRpcTest, AbandonClosedBlockReclaimsItsEventsFile)
   const ProposedTransactionBatch proposal_bodies{body};
 
   ASSERT_EQ(mempool_rpc.eventsched_open_block(42)(), RPCError::kRPCNone);
-  ASSERT_EQ(exec_rpc.eventexecutor_open_block(42), RPCError::kRPCNone);
+  ASSERT_EQ(exec_rpc.eventexecutor_open_block(42)(), RPCError::kRPCNone);
   ASSERT_EQ(exec_rpc.eventexecutor_emit_event(42, 1, make_event(body, 42),
                                               body)(),
             RPCError::kRPCNone);
-  ASSERT_EQ(exec_rpc.eventexecutor_close_block(42), RPCError::kRPCNone);
+  ASSERT_EQ(exec_rpc.eventexecutor_close_block(42)(), RPCError::kRPCNone);
   EventBlockResult closed = mempool_rpc.eventsched_close_block(42, 10)();
   ASSERT_EQ(closed.error(), RPCError::kRPCNone);
   const std::string events_file =
@@ -1933,12 +1937,14 @@ TEST_F(EventRpcTest, CompetingFirstCommitsPublishOneOriginAndRecord)
                                                              second_body}}) {
     ASSERT_EQ(mempool_rpc.eventsched_open_block(block_id)(),
               RPCError::kRPCNone);
-    ASSERT_EQ(exec_rpc.eventexecutor_open_block(block_id), RPCError::kRPCNone);
+    ASSERT_EQ(exec_rpc.eventexecutor_open_block(block_id)(),
+              RPCError::kRPCNone);
     ASSERT_EQ(exec_rpc.eventexecutor_emit_event(
                   block_id, 1, make_event(body, static_cast<uint8_t>(block_id)),
                   body)(),
               RPCError::kRPCNone);
-    ASSERT_EQ(exec_rpc.eventexecutor_close_block(block_id), RPCError::kRPCNone);
+    ASSERT_EQ(exec_rpc.eventexecutor_close_block(block_id)(),
+              RPCError::kRPCNone);
   }
   EventBlockResult first_closed = mempool_rpc.eventsched_close_block(430, 1)();
   EventBlockResult second_closed = mempool_rpc.eventsched_close_block(431, 1)();
@@ -1990,11 +1996,11 @@ TEST_F(EventRpcTest, CommitDoesNotInterpretProposalSegmentationCommitment)
   const ProposedTransactionBatch proposal_bodies{body};
 
   ASSERT_EQ(mempool_rpc.eventsched_open_block(44)(), RPCError::kRPCNone);
-  ASSERT_EQ(exec_rpc.eventexecutor_open_block(44), RPCError::kRPCNone);
+  ASSERT_EQ(exec_rpc.eventexecutor_open_block(44)(), RPCError::kRPCNone);
   ASSERT_EQ(exec_rpc.eventexecutor_emit_event(44, 1, make_event(body, 44),
                                               body)(),
             RPCError::kRPCNone);
-  ASSERT_EQ(exec_rpc.eventexecutor_close_block(44), RPCError::kRPCNone);
+  ASSERT_EQ(exec_rpc.eventexecutor_close_block(44)(), RPCError::kRPCNone);
   EventBlockResult close_result = mempool_rpc.eventsched_close_block(44, 12)();
   ASSERT_EQ(close_result.error(), RPCError::kRPCNone);
 
@@ -2051,11 +2057,11 @@ TEST_F(EventRpcTest, PrepublishedConsensusRetryServesTheRecord)
   const ProposedTransactionBatch proposal_bodies{body};
 
   ASSERT_EQ(mempool_rpc.eventsched_open_block(451)(), RPCError::kRPCNone);
-  ASSERT_EQ(exec_rpc.eventexecutor_open_block(451), RPCError::kRPCNone);
+  ASSERT_EQ(exec_rpc.eventexecutor_open_block(451)(), RPCError::kRPCNone);
   ASSERT_EQ(exec_rpc.eventexecutor_emit_event(451, 1, make_event(body, 0x45),
                                               body)(),
             RPCError::kRPCNone);
-  ASSERT_EQ(exec_rpc.eventexecutor_close_block(451), RPCError::kRPCNone);
+  ASSERT_EQ(exec_rpc.eventexecutor_close_block(451)(), RPCError::kRPCNone);
   EventBlockResult closed = mempool_rpc.eventsched_close_block(451, 13)();
   ASSERT_EQ(closed.error(), RPCError::kRPCNone);
   ConsensusValue value =
@@ -3256,11 +3262,11 @@ TEST_F(EventRpcTest, CloseDoesNotMakeEventsPullableBeforeCommit)
   const ProposedTransactionBatch proposal_bodies{body};
 
   EXPECT_EQ(mempool_rpc.eventsched_open_block(1)(), RPCError::kRPCNone);
-  EXPECT_EQ(exec_rpc.eventexecutor_open_block(1), RPCError::kRPCNone);
+  EXPECT_EQ(exec_rpc.eventexecutor_open_block(1)(), RPCError::kRPCNone);
   EXPECT_EQ(exec_rpc.eventexecutor_emit_event(1, 1, make_event(body, 1),
                                               body)(),
             RPCError::kRPCNone);
-  EXPECT_EQ(exec_rpc.eventexecutor_close_block(1), RPCError::kRPCNone);
+  EXPECT_EQ(exec_rpc.eventexecutor_close_block(1)(), RPCError::kRPCNone);
 
   auto result = mempool_rpc.eventsched_close_block(1, 1)();
   ASSERT_EQ(result.error(), RPCError::kRPCNone);
@@ -3354,13 +3360,13 @@ TEST_F(EventRpcTest, RecoveryPicksCanonicalEventsFileAmongCompetingBlocks)
     auto close_one = [&](BlockID block_id, const ProposedTransaction &body) {
       EXPECT_EQ(mempool_rpc.eventsched_open_block(block_id)(),
                 RPCError::kRPCNone);
-      EXPECT_EQ(exec_rpc.eventexecutor_open_block(block_id),
+      EXPECT_EQ(exec_rpc.eventexecutor_open_block(block_id)(),
                 RPCError::kRPCNone);
       EXPECT_EQ(exec_rpc.eventexecutor_emit_event(block_id, 1,
                                                   make_event(body, 0x21),
                                                   body)(),
                 RPCError::kRPCNone);
-      EXPECT_EQ(exec_rpc.eventexecutor_close_block(block_id),
+      EXPECT_EQ(exec_rpc.eventexecutor_close_block(block_id)(),
                 RPCError::kRPCNone);
       EventBlockResult closed =
           mempool_rpc.eventsched_close_block(block_id, 1)();
@@ -3407,10 +3413,10 @@ TEST_F(EventRpcTest, IndexerPullsBlockRecoveredAfterCrashBetweenCloseAndCommit)
     EventMempoolRpc mempool_rpc(ctx);
     ASSERT_TRUE(ctx.reconcile_outbox_tip(0, genesis)().has_value());
     ASSERT_EQ(mempool_rpc.eventsched_open_block(77)(), RPCError::kRPCNone);
-    ASSERT_EQ(exec_rpc.eventexecutor_open_block(77), RPCError::kRPCNone);
+    ASSERT_EQ(exec_rpc.eventexecutor_open_block(77)(), RPCError::kRPCNone);
     ASSERT_EQ(exec_rpc.eventexecutor_emit_event(77, 1, event, body)(),
               RPCError::kRPCNone);
-    ASSERT_EQ(exec_rpc.eventexecutor_close_block(77), RPCError::kRPCNone);
+    ASSERT_EQ(exec_rpc.eventexecutor_close_block(77)(), RPCError::kRPCNone);
     EventBlockResult closed = mempool_rpc.eventsched_close_block(77, 1)();
     ASSERT_EQ(closed.error(), RPCError::kRPCNone);
     value = make_consensus_value(1, closed.root_hash(), proposal_bodies);
@@ -3575,11 +3581,11 @@ TEST_F(EventRpcTest, ReusedBlockIdWithLinkedTempDoesNotTruncatePublishedFile)
   ProposedTransaction body = make_body(83);
   const ProposedTransactionBatch proposal_bodies{body};
   ASSERT_EQ(rpc.eventsched_open_block(83)(), RPCError::kRPCNone);
-  ASSERT_EQ(exec_rpc.eventexecutor_open_block(83), RPCError::kRPCNone);
+  ASSERT_EQ(exec_rpc.eventexecutor_open_block(83)(), RPCError::kRPCNone);
   ASSERT_EQ(exec_rpc.eventexecutor_emit_event(83, 1, make_event(body, 83),
                                               body)(),
             RPCError::kRPCNone);
-  ASSERT_EQ(exec_rpc.eventexecutor_close_block(83), RPCError::kRPCNone);
+  ASSERT_EQ(exec_rpc.eventexecutor_close_block(83)(), RPCError::kRPCNone);
   EventBlockResult closed = rpc.eventsched_close_block(83, 1)();
   ASSERT_EQ(closed.error(), RPCError::kRPCNone);
   const std::string final_file =
@@ -3757,11 +3763,11 @@ TEST_F(EventRpcTest, CorruptEventsFileFailsClosedWhereItIsRead)
   const ProposedTransactionBatch proposal_bodies{body};
 
   ASSERT_EQ(mempool_rpc.eventsched_open_block(99)(), RPCError::kRPCNone);
-  ASSERT_EQ(exec_rpc.eventexecutor_open_block(99), RPCError::kRPCNone);
+  ASSERT_EQ(exec_rpc.eventexecutor_open_block(99)(), RPCError::kRPCNone);
   ASSERT_EQ(exec_rpc.eventexecutor_emit_event(99, 1, make_event(body, 0x99),
                                               body)(),
             RPCError::kRPCNone);
-  ASSERT_EQ(exec_rpc.eventexecutor_close_block(99), RPCError::kRPCNone);
+  ASSERT_EQ(exec_rpc.eventexecutor_close_block(99)(), RPCError::kRPCNone);
   EventBlockResult closed = mempool_rpc.eventsched_close_block(99, 1)();
   ASSERT_EQ(closed.error(), RPCError::kRPCNone);
   ConsensusValue value =

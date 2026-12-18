@@ -5,6 +5,8 @@
 #include <atomic>
 #include <cassert>
 #include <cerrno>
+#include <concepts>
+#include <coroutine>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -126,12 +128,11 @@ EventBlockContext::extract_data()
   return ReusableEventBlockContextData(std::move(trie_), std::move(buffers_));
 }
 
-x23::MaybeAsync<bool>
-EventBlockContext::add_event(const TxEventLog &event,
-                             const ProposedTransaction &body)
+x23::Async<bool>
+EventBlockContext::add_event(TxEventLog event, ProposedTransaction body)
 {
   if (open_executor_handles_.load(std::memory_order_acquire) == 0) {
-    return false;
+    co_return false;
   }
 
   static PerThread<x23::Buf> serialize_buf;
@@ -146,11 +147,11 @@ EventBlockContext::add_event(const TxEventLog &event,
   auto key = data.subspan(0, 32);
   auto value = data.subspan(32);
 
-  // WARNING: insert must happen BEFORE write_event.  write_event may hand off
-  // to a coroutine that waits, which can resume on a different thread. key and
-  // value are spans into the static PerThread serialize_buf for this thread --
-  // if we waited first, another coroutine on the original thread could
-  // overwrite serialize_buf, leaving key/value pointing at stale or freed
+  // WARNING: insert must happen BEFORE write_event.  write_event may
+  // co_await internally, which can resume the coroutine on a different thread.
+  // key and value are spans into the static PerThread serialize_buf for this
+  // thread — if we co_await first, another coroutine on the original thread
+  // could overwrite serialize_buf, leaving key/value pointing at stale or freed
   // memory.
   CHECK(trie_->insert(key, value));
 
@@ -171,17 +172,15 @@ EventBlockContext::add_event(const TxEventLog &event,
   pair_buf->append_range(std::span(*serialize_buf).first(event_xdr_size));
   x23::serialize_to(&*pair_buf, body);
 
-  // write_event() copies pair_buf into this thread's staging buffer before it
-  // returns, so pair_buf is free for reuse whichever arm comes back.
-  auto written = write_event(std::span(*pair_buf));
-  if (written.has_value()) {
-    return true;
-  }
-  // Sigh: noexcept, or a failed frame alloc would destroy a live Async.
-  return [](x23::MaybeAsync<void> pending) noexcept -> x23::Async<bool> {
-    co_await pending;
-    co_return true;
-  }(std::move(written));
+  using write_event_result_t =
+      decltype(std::declval<EventBlockContext &>().write_event(
+          std::declval<std::span<const uint8_t>>()));
+  static_assert(
+      std::same_as<decltype(std::declval<write_event_result_t::promise_type &>()
+                                .initial_suspend()),
+                   std::suspend_never>);
+  co_await write_event(std::span(*pair_buf));
+  co_return true;
 }
 
 SHA256Hash
@@ -315,11 +314,11 @@ EventBlockContext::flush_buffer_async(std::vector<uint8_t> buf)
   co_return;
 }
 
-x23::MaybeAsync<void>
+x23::Async<void>
 EventBlockContext::write_event(std::span<const uint8_t> data)
 {
-  // This part never waits, so it may use data, which can point at PerThread
-  // storage: nothing here can resume on another thread.
+  // DO NOT SUSPEND while still using the data parameter!  That would hold a
+  // reference to PerThread data across a coroutine suspend point!
 #if __cpp_lib_containers_ranges >= 202202L
   buffers_->buf.append_range(data);
 #else
@@ -327,40 +326,42 @@ EventBlockContext::write_event(std::span<const uint8_t> data)
 #endif
   buffers_->event_count++;
 
-  if (buffers_->buf.size() < kBufferThreshold) {
-    return {};
-  }
+  // data is no longer used; clear the reference to the span just to be
+  // defensive.
+  data = {};
 
-  // Take the buffer from this thread's slot now; the flush may resume
-  // elsewhere.
-  std::vector<uint8_t> buf = std::move(buffers_->buf);
-  buffers_->buf.clear();
-  return flush_full_buffer(std::move(buf));
-}
-
-x23::Async<void>
-EventBlockContext::flush_full_buffer(std::vector<uint8_t> buf)
-{
-  {
-    // By the time this coroutine returns, pending_write_count_ will have been
-    // incremented or the state_ has already been set as kAbandoned or
-    // kFinishing and we do not spawn a new detached coroutine
-    x23::CoroGuard g;
-    co_await g(lock_);
-    if (state_ != BlockState::kActive) {
-      x23assert(state_ == BlockState::kAbandoned ||
-                state_ == BlockState::kFinishing);
-      if (state_ == BlockState::kFinishing) {
-        // finish_file_write() drains every slot under lock_, which we hold, so
-        // any thread's slot will do.
-        buffers_->buf.insert(buffers_->buf.end(), buf.begin(), buf.end());
+  if (buffers_->buf.size() >= kBufferThreshold) {
+    // Extract the buffer from the current thread's PerThread slot BEFORE the
+    // co_await.  After co_await, the coroutine may resume on a different
+    // thread, so buffers_-> would resolve to that thread's slot instead of the
+    // one that exceeded the threshold.
+    using buf_t = std::decay_t<decltype(buffers_->buf)>;
+    buf_t buf = std::move(buffers_->buf);
+    buffers_->buf.clear();
+    {
+      // By the time this coroutine returns, pending_write_count_ will have been
+      // incremented or the state_ has already been set as kAbandoned or
+      // kFinishing and we do not spawn a new detached coroutine
+      x23::CoroGuard g;
+      co_await g(lock_);
+      if (state_ != BlockState::kActive) {
+        x23assert(state_ == BlockState::kAbandoned ||
+                  state_ == BlockState::kFinishing);
+        if (state_ == BlockState::kFinishing) {
+          // Insert into the current thread's PerThread slot (which may differ
+          // from the slot we extracted from before co_await).
+          // finish_file_write() drains every slot via for_each(), so the data
+          // will be captured regardless of which slot holds it.  We hold lock_,
+          // so finish_file_write() cannot iterate until we release.
+          buffers_->buf.insert(buffers_->buf.end(), buf.begin(), buf.end());
+        }
+        co_return;
       }
-      co_return;
+      pending_write_count_++;
     }
-    pending_write_count_++;
-  }
 
-  flush_buffer_async(std::move(buf));
+    flush_buffer_async(std::move(buf));
+  }
 }
 
 x23::Async<void>

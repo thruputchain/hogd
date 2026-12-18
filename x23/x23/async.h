@@ -799,14 +799,6 @@ struct MaybeAsync : void_variant<Awaitable, T> {
     }
   }
 
-  // Moves out the value of a MaybeAsync that has_value(). Unlike operator(),
-  // which waits for a pending Async, this never waits.
-  T value()
-  {
-    x23assert(has_value());
-    return xval();
-  }
-
   bool await_ready() noexcept(noexcept(awaiter().await_ready()))
   {
     if (has_value())

@@ -13,6 +13,7 @@
 
 #include "consensus.hh"
 #include "db_conflict.hh"
+#include "hogd/base/perthread.h"
 #include "hogd/base/perthread_arc.h"
 #include "hogd/base/thread_checked_mutex.h"
 #include "hogd/base/types.h"
@@ -44,7 +45,7 @@ public:
   // Acquires a reference to the PerThreadARC<EventBlockContext> for the given
   // block id.
   // Returns nullptr if the block is not open.
-  PerThreadARCRef<EventBlockContext> get_context(BlockID block_id);
+  x23::Async<PerThreadARCRef<EventBlockContext>> get_context(BlockID block_id);
 
   // Opens a new block.
   // Returns an error if the block already exists.
@@ -85,7 +86,7 @@ public:
   // However, if the block is abandoned, it might be called by some caller
   // that called get_context(), if the block is abandoned while an outstanding
   // rpc from the executor is in flight.
-  void gc_context(BlockID block_id);
+  x23::Async<void> gc_context(BlockID block_id);
 
   // [draining] belongs to the RpcServer serving the request. Its destructor
   // sets it and then calls release_indexer_pulls(); from then on a pull that
@@ -128,6 +129,8 @@ public:
 private:
   enum class BlockOperation { kOpening, kClosing, kCommitting, kAbandoning };
 
+  x23::Async<PerThreadARC<EventBlockContext> *>
+  get_context_slow(BlockID block_id);
   // Tears down a settled block's context.  Caller holds lock_.
   //
   // Returns the block's events file descriptor, if it still has one, for the
@@ -165,19 +168,30 @@ private:
   // outbox_commit_lock_. Panics if the record cannot be made durable.
   x23::Async<void> sync_committed_record(BlockHeight block_height);
 
-  bool reserve_block_operation(BlockID block_id, BlockOperation operation);
-  void finish_block_operation(BlockID block_id,
-                              PerThreadARC<EventBlockContext> *context,
-                              bool shutdown);
+  x23::Async<bool> reserve_block_operation(BlockID block_id,
+                                           BlockOperation operation);
+  x23::Async<void>
+  finish_block_operation(BlockID block_id,
+                         PerThreadARC<EventBlockContext> *context,
+                         bool shutdown);
+
+  struct ContextCache {
+    ContextCache() = default;
+    ContextCache(ContextCache &&cache) noexcept
+      : contexts_(std::move(cache.contexts_))
+    {}
 
 #ifdef NDEBUG
-  using mutex_type = std::mutex;
+    using mutex_type = std::mutex;
 #else
-  using mutex_type = ThreadCheckedMutex<std::mutex>;
+    using mutex_type = ThreadCheckedMutex<std::mutex>;
 #endif
 
-  // Never held across a co_await; ThreadCheckedMutex checks in debug builds.
-  mutex_type lock_;
+    mutex_type mtx_;
+    std::unordered_map<BlockID, PerThreadARC<EventBlockContext> *> contexts_;
+  };
+
+  x23::CoroLock lock_;
   // Orders each commit after the previous commit's background sync. Held for
   // the publication half of commit_block(), and taken before
   // outbox_commit_lock_; the sync itself takes only outbox_commit_lock_, so a
@@ -222,7 +236,7 @@ private:
   std::mutex tx_failure_mutex_;
   std::vector<IndexerTxFailureNotice> tx_failure_mailbox_;
 
-  PerThreadARCCache<BlockID, EventBlockContext> cache_;
+  PerThread<ContextCache> cache_;
   // In any normal workflow we almost certainly are not seeing more than a
   // couple open blocks at a time.
   constexpr static size_t kMaxCachedBlocks = 5;
