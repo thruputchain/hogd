@@ -646,19 +646,19 @@ TEST(Scheduler, SignedVariantsShareHashSetLifetime)
   server.mempool_coord_rpc().wait_for_block_commit(/*expected_height=*/1)();
   auto scheduler = server.mempool_coord_rpc().scheduler();
   scheduler->add_txs({a}, {tx_hash})();
-  std::weak_ptr<std::unordered_set<SignedTransactionHash, SipHash24Hasher>>
-      shared_hashes;
-  {
-    auto [entry, lock] = scheduler->txs_.find(sha256(a));
-    ASSERT_NE(entry, nullptr);
-    shared_hashes = (*entry)->signed_tx_hashes;
-  }
   auto held_a = scheduler->find_signed_tx(sha256(a));
 
   scheduler->add_txs({b}, {tx_hash}, {sha256(b)},
                      Scheduler::CachedVariant::kSubmitVetted)();
+  std::weak_ptr<Scheduler::TxValue::SignedHashes> shared_hashes;
   {
     auto [entry, lock] = scheduler->txs_.find(sha256(b));
+    ASSERT_NE(entry, nullptr);
+    shared_hashes = (*entry)->signed_tx_hashes;
+    ASSERT_FALSE(shared_hashes.expired());
+  }
+  {
+    auto [entry, lock] = scheduler->txs_.find(sha256(a));
     ASSERT_NE(entry, nullptr);
     EXPECT_EQ((*entry)->signed_tx_hashes, shared_hashes.lock());
   }
