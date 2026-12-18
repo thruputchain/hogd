@@ -159,7 +159,8 @@ NNIntItem::validate() const
 
 RetrocausalQueueItem
 RetrocausalQueueItem::make_replacement_item(
-    UnmodifiedItem base, x23::Vec<QueueEntry> consumed_entries)
+    const ConcurrentQueueEntries &concurrent_entries,
+    x23::Vec<QueueEntry> consumed_entries)
 {
   // locally_consumed_index_ is a uint16; the per-block consumed count is
   // bounded by kRetrocausalQueueBlockEntriesMaxLen (see the static_assert in
@@ -170,7 +171,7 @@ RetrocausalQueueItem::make_replacement_item(
   auto retrocausally_consumed_count =
       static_cast<uint16_t>(consumed_entries.size());
 
-  RetrocausalQueueItem item(std::move(base));
+  RetrocausalQueueItem item(concurrent_entries);
   item.queue_delta_.replace = true;
   item.locally_consumed_index_ = retrocausally_consumed_count;
 
@@ -444,9 +445,7 @@ x23::MaybeAsync<SystemStatus<const QueueEntry *>>
 RetrocausalQueueItem::get_next_concurrent_entry(
     uint32_t index, ExecutionModeData &execution_mode_data) const
 {
-  // A replacement may be built without its snapshot; the syscall handler
-  // loads it before any read can get here.
-  auto const &addrkey = base_.base_item().addrkey();
+  auto const &addrkey = concurrent_entries_->addrkey();
 
   if (auto *proposal_data =
           std::get_if<ProposalModeData>(&execution_mode_data)) {
@@ -513,9 +512,8 @@ x23::Async<SystemStatus<const QueueEntry *>>
 RetrocausalQueueItem::get_next_concurrent_entry_proposing(
     uint32_t index, ProposalModeData &proposal_data) const
 {
-  auto const &base_item = base_.base_item();
-  auto const &addrkey = base_item.addrkey();
-  auto out = co_await base_item.get_concurrent_rcq_entry(index);
+  auto const &addrkey = concurrent_entries_->addrkey();
+  auto out = co_await concurrent_entries_->get_concurrent_rcq_entry(index);
   if (!out.has_value()) {
     co_return out.error();
   }
