@@ -43,7 +43,8 @@ public:
   get_committed_consensus_value(BlockID block_id);
   x23::Async<RPCError> abandon_block(BlockID block_id);
   x23::Async<RPCError> emit_event(BlockID block_id, TransactionID tx_id,
-                                  TxEventLog event_log);
+                                  TxEventLog event_log,
+                                  OutboundMessageBatch outbound_messages);
 
   // Make the next scheduler open_block call fail. The flag is consumed once.
   void fail_next_open_block() { fail_next_open_block_.store(true); }
@@ -55,6 +56,10 @@ public:
   // Get all events for a specific block and transaction
   x23::Async<std::optional<TxEventLog>> get_events(BlockID block_id,
                                                    TransactionID tx_id);
+
+  // The outbound messages a transaction's emit_event carried.
+  x23::Async<std::optional<OutboundMessageBatch>>
+  get_outbound_messages(BlockID block_id, TransactionID tx_id);
 
   // Get events by transaction hash (linear scan over the block's transactions)
   x23::Async<std::optional<TxEventLog>>
@@ -105,7 +110,8 @@ private:
   std::map<BlockID, ConsensusValue> committed_consensus_values_;
 
   x23::Async<RPCError> do_emit_event(BlockID block_id, TransactionID tx_id,
-                                     TxEventLog event_log);
+                                     TxEventLog event_log,
+                                     OutboundMessageBatch outbound_messages);
 
   bool is_block_open(BlockID block_id) const
   {
@@ -115,6 +121,8 @@ private:
 
   // Store events: block_id -> tx_id -> vector of events
   std::map<BlockID, std::map<TransactionID, TxEventLog>> events_;
+  std::map<BlockID, std::map<TransactionID, OutboundMessageBatch>>
+      outbound_messages_;
 };
 
 struct TestEventAggregatorExecRpc {
@@ -142,9 +150,9 @@ struct TestEventAggregatorExecRpc {
   eventexecutor_emit_event(BlockID block_id, TransactionID tx_id,
                            TxEventLog const &event_log,
                            ProposedTransaction const & /*proposed_tx*/,
-                           OutboundMessageBatch const & /*outbound*/)
+                           OutboundMessageBatch const &outbound)
   {
-    return event_aggregator_.emit_event(block_id, tx_id, event_log);
+    return event_aggregator_.emit_event(block_id, tx_id, event_log, outbound);
   }
 
   x23::Async<RPCError> eventexecutor_report_tx_failure(TransactionHash tx_hash,

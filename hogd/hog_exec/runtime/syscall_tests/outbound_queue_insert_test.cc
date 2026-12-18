@@ -253,14 +253,17 @@ TEST_F(OutboundQueueInsertTest, InsertPastTheLimitIsRefused)
 // the event server.
 TEST_F(OutboundQueueInsertTest, AbortedFrameDiscardsItsInserts)
 {
-  auto handler =
-      make_new_system_call_handler(make_tx(kDriver, kDriveAbortThenInsert),
-                                   *context_);
+  const Transaction tx = make_tx(kDriver, kDriveAbortThenInsert);
+  EphemeralTxIdentifier tx_id{};
+  auto handler = make_new_system_call_handler(tx, *context_, &tx_id);
   ASSERT_TRUE(handler.root_invoke()().is_root_success());
-  // Only the second child's messages go to the event server.
-  EXPECT_EQ(handler.get_most_recent_frame_emissions().outbound_messages,
-            (OutboundMessageBatch{message(kSender, 0), message(kSender, 1)}));
   ASSERT_EQ(handler.try_commit_transaction()(), ExecResult::ExecResultOK);
+  ASSERT_TRUE(
+      handler.emit_events(ExecResult::ExecResultOK,
+                          ProposedTransaction{.signed_tx = {.tx = tx}})());
+  // Only the second child's messages reach the event server.
+  EXPECT_EQ(get_tx_outbound_messages(tx_id)(),
+            (OutboundMessageBatch{message(kSender, 0), message(kSender, 1)}));
   // The block holds the second child's two inserts, which is the limit.
   EXPECT_EQ(run(kSender, kInsertOnce),
             ExecResult::ExecResultTxNonDeterministicError);

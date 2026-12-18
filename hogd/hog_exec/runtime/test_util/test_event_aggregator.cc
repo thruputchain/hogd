@@ -11,6 +11,7 @@
 #include "hogd/base/coropoll.h"
 #include "hogd/base/log.h"
 #include "hogd/base/types.h"
+#include "outbound_queue.hh"
 #include "rpc_types.hh"
 #include "transaction.hh"
 #include "types.hh"
@@ -127,7 +128,8 @@ TestEventAggregator::executor_close_block(BlockID block_id)
 
 x23::Async<RPCError>
 TestEventAggregator::do_emit_event(BlockID block_id, TransactionID tx_id,
-                                   TxEventLog event_log)
+                                   TxEventLog event_log,
+                                   OutboundMessageBatch outbound_messages)
 {
   x23::CoroGuard guard;
   co_await guard(lock_);
@@ -140,15 +142,18 @@ TestEventAggregator::do_emit_event(BlockID block_id, TransactionID tx_id,
     co_return RPCError::kRPCUnrecoverable;
   }
   events_[block_id][tx_id] = std::move(event_log);
+  outbound_messages_[block_id][tx_id] = std::move(outbound_messages);
   co_return RPCError::kRPCNone;
 }
 
 x23::Async<RPCError>
 TestEventAggregator::emit_event(BlockID block_id, TransactionID tx_id,
-                                TxEventLog event_log)
+                                TxEventLog event_log,
+                                OutboundMessageBatch outbound_messages)
 {
   co_await should_block_futex_.wait(true);
-  co_return co_await do_emit_event(block_id, tx_id, std::move(event_log));
+  co_return co_await do_emit_event(block_id, tx_id, std::move(event_log),
+                                   std::move(outbound_messages));
 }
 
 x23::Async<std::optional<TxEventLog>>
@@ -168,6 +173,24 @@ TestEventAggregator::get_events(BlockID block_id, TransactionID tx_id)
     co_return std::nullopt;
   }
   co_return std::optional<TxEventLog>(it->second.at(tx_id));
+}
+
+x23::Async<std::optional<OutboundMessageBatch>>
+TestEventAggregator::get_outbound_messages(BlockID block_id,
+                                           TransactionID tx_id)
+{
+  x23::CoroGuard guard;
+  co_await guard(lock_);
+
+  auto block = outbound_messages_.find(block_id);
+  if (block == outbound_messages_.end()) {
+    co_return std::nullopt;
+  }
+  auto tx = block->second.find(tx_id);
+  if (tx == block->second.end()) {
+    co_return std::nullopt;
+  }
+  co_return tx->second;
 }
 
 x23::Async<std::optional<TxEventLog>>
