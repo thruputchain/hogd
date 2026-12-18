@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <type_traits>
+#include <vector>
 
 #include "hogd/base/compiler.h"
 #include "hogd/base/types.h"
@@ -107,8 +108,8 @@ private:
   // Allocates the entry for message, with its leaf ready to publish.
   Entry *new_entry(const OutboundMessage &message, const Key &key);
 
-  // Calls f on each leaf, in ascending order of its message.
-  template<typename F> void for_each_leaf(F &&f) const;
+  // The leaves, in ascending order of their messages.
+  std::vector<const Leaf *> sorted_leaves() const;
   // The message whose key is key.
   static OutboundMessage to_message(const Key &key);
 

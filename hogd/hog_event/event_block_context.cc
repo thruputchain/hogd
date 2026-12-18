@@ -202,12 +202,6 @@ EventBlockContext::get_root_hash()
   return trie_->get_root_hash();
 }
 
-OutboundMessageBatch
-EventBlockContext::get_outbound_messages() const
-{
-  return outbound_tree_->leaves();
-}
-
 OutboundHash
 EventBlockContext::get_outbound_hash() const
 {
@@ -239,6 +233,41 @@ EventBlockContext::publish_file(x23::CoroGuard const & /*unused*/,
   }
   if (std::remove(old_name.c_str()) != 0) {
     panic("failed to remove temp events file '{}': {}", old_name,
+          strerror(errno));
+  }
+}
+
+void
+EventBlockContext::publish_outbound_file(x23::CoroGuard const & /*unused*/,
+                                         SHA256Hash const &hash)
+{
+  auto temp_name = temp_outbound_filename(work_directory_, block_id_);
+  // A crash can leave the temp name linked to a published file, so it is
+  // unlinked rather than written in place; see create_events_file().
+  if (unlink(temp_name.c_str()) != 0 && errno != ENOENT) {
+    panic("failed to unlink stale temp outbound file '{}': {}", temp_name,
+          strerror(errno));
+  }
+  // NOLINTNEXTLINE(misc-include-cleaner)
+  x23::UniqueFd file(
+      open(temp_name.c_str(), O_CREAT | O_EXCL | O_WRONLY, 0666));
+  if (!file) {
+    panic("failed to open outbound file '{}': {}", temp_name, strerror(errno));
+  }
+  const x23::Buf bytes = x23::serialize(outbound_tree_->leaves());
+  if (auto written = x23::fullwrite(file, x23::BufView(bytes)); !written) {
+    panic("failed to write outbound file '{}': {}", temp_name, written.error());
+  }
+  if (fsync(file.get()) != 0) {
+    panic("failed to fsync outbound file '{}': {}", temp_name, strerror(errno));
+  }
+  auto final_name = final_outbound_filename(work_directory_, hash);
+  if (link(temp_name.c_str(), final_name.c_str()) != 0 && errno != EEXIST) {
+    panic("failed to link outbound file '{}' to '{}': {}", temp_name,
+          final_name, strerror(errno));
+  }
+  if (std::remove(temp_name.c_str()) != 0) {
+    panic("failed to remove temp outbound file '{}': {}", temp_name,
           strerror(errno));
   }
 }
@@ -467,15 +496,16 @@ EventBlockContext::finish_file_write()
 }
 
 x23::Async<void>
-EventBlockContext::finish_file(SHA256Hash const &hash,
-                               OutboundHash const &outbound_root)
+EventBlockContext::finish_file(SHA256Hash const &hash)
 {
   x23::CoroGuard g;
   co_await g(lock_);
   root_hash_ = hash;
   has_root_hash_ = true;
-  outbound_root_ = outbound_root;
   auto ts4 = x23::fastclock::now();
+  // Before the events file, so that an events file under its final name means
+  // the block's outbound file is there too.
+  publish_outbound_file(g, hash);
   publish_file(g, hash);
   auto ts5 = x23::fastclock::now();
   log_stats.publish_ns = (ts5 - ts4).count();

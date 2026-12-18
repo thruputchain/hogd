@@ -89,7 +89,7 @@ void
 finish_file(EventBlockContext &context)
 {
   context.finish_file_write()();
-  context.finish_file(context.get_root_hash(), context.get_outbound_hash())();
+  context.finish_file(context.get_root_hash())();
 }
 
 TxEventLog
@@ -671,8 +671,7 @@ TEST_F(EventBlockContextTest, TwoFlushEpochsDoNotDeadlock)
 
     context.executor_close_block();
     co_await context.finish_file_write();
-    co_await context.finish_file(context.get_root_hash(),
-                                 context.get_outbound_hash());
+    co_await context.finish_file(context.get_root_hash());
   }(pool, context)();
 }
 

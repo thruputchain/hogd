@@ -1825,8 +1825,8 @@ TEST_F(EventRpcTest, AbandonClosedBlockReclaimsItsOutboundFile)
   ASSERT_EQ(result.error(), RPCError::kRPCNone);
 
   const auto outbound_file =
-      std::filesystem::path(temp_dir()) /
-      IndexerOutboxStore::outbound_filename(result.roots().outbound_hash);
+      EventBlockContext::final_outbound_filename(temp_dir(),
+                                                 result.roots().events_hash);
   EXPECT_TRUE(std::filesystem::exists(outbound_file));
   EXPECT_EQ(mempool_rpc.eventsched_abandon_block(1)(), RPCError::kRPCNone);
   EXPECT_FALSE(std::filesystem::exists(outbound_file));

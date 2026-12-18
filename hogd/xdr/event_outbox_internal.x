@@ -71,7 +71,7 @@ typedef IndexerCommittedBlockPayload IndexerOutboxCommittedPayload;
 // What a committed record actually stores. The event logs and transaction
 // bodies live once, in the block's content-addressed events file named by
 // consensus_value.proposal_header.events_hash (the header's event_root), and
-// the outbound messages in the outbound file named by its outbound_hash;
+// the outbound messages in the outbound file beside it, under the same root;
 // loading a committed record reassembles the full IndexerOutboxCommittedPayload
 // from those files and revalidates the consensus roots against the header.
 struct IndexerOutboxCommittedStoredPayload {

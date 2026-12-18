@@ -3134,18 +3134,19 @@ TEST(HogDevnode, DataDirPromotesFinalizedEventsFileAfterRestart)
     ASSERT_TRUE(committed.has_value()) << committed.error();
     finalized = committed->consensus_value;
 
-    // Model what closing left behind: the block's events file, content
-    // addressed by its event root, with the height never promoted to a
-    // committed record. The finalized run retains it -- its committed record
-    // references it as its payload -- so copy it from there.
-    std::filesystem::copy_file(
-        EventBlockContext::final_events_filename(
-            (finalized_data_dir / "events").string(),
-            finalized.proposal_header.events_hash),
-        EventBlockContext::final_events_filename(
-            (data_dir / "events").string(),
-            finalized.proposal_header.events_hash),
-        std::filesystem::copy_options::overwrite_existing);
+    // Model what closing left behind: the block's events and outbound files,
+    // content addressed by its event root, with the height never promoted to a
+    // committed record. The finalized run retains them -- its committed record
+    // references them as its payload -- so copy them from there.
+    for (auto filename : {&EventBlockContext::final_events_filename,
+                          &EventBlockContext::final_outbound_filename}) {
+      std::filesystem::copy_file(
+          filename((finalized_data_dir / "events").string(),
+                   finalized.proposal_header.events_hash),
+          filename((data_dir / "events").string(),
+                   finalized.proposal_header.events_hash),
+          std::filesystem::copy_options::overwrite_existing);
+    }
 
     auto recovering_store = IndexerOutboxStore::open(
         (data_dir / "events" / "indexer-outbox").string());

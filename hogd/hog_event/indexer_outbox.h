@@ -4,7 +4,6 @@
 #include <cstdint>
 #include <expected>
 #include <memory>
-#include <mutex>
 #include <optional>
 #include <span>
 #include <string>
@@ -90,9 +89,6 @@ struct IndexerOutboxLoadedCommittedRecord {
 // NOLINTBEGIN(bugprone-exception-escape)
 struct IndexerOutboxValidatedHistory {
   std::vector<IndexerOutboxCommittedRecordInfo> records;
-  // The outbound root of each current-protocol record, naming the
-  // <outbound root>.outbound file it references.
-  std::vector<OutboundHash> outbound_roots;
   std::vector<IndexerOutboxEpochOriginInfo> origins;
   std::optional<IndexerOutboxEpochOrigin> current_origin;
   std::optional<IndexerOutboxCommittedRecordInfo> latest;
@@ -149,8 +145,6 @@ public:
   // against the padded one its own header round-trips back.
   static std::string epoch_origin_filename(const ProtocolCommit &protocol);
   static std::string current_epoch_origin_filename();
-  // The name, in the events directory, of the outbound file for [root].
-  static std::string outbound_filename(const OutboundHash &root);
   IndexerOutboxStatus<void>
   publish_candidate(const IndexerOutboxCandidatePayload &payload) const;
   // publish_candidate() for a payload whose two vectors are already encoded,
@@ -191,18 +185,10 @@ public:
   // from any thread -- it touches only the record's own file and the directory
   // fd.
   IndexerOutboxStatus<void> sync_committed(BlockHeight block_height) const;
-  // Writes [messages], the leaves of the outbound tree whose root is [root],
-  // as <root>.outbound beside the events files, durably. A file already under
-  // that name holds the same messages, so it is kept.
-  IndexerOutboxStatus<void>
-  publish_outbound_file(const OutboundHash &root,
-                        const OutboundMessageBatch &messages) const;
-  // Unlinks <root>.outbound, which nothing claims any longer.
-  IndexerOutboxStatus<void>
-  remove_outbound_file(const OutboundHash &root) const;
-  // The messages <root>.outbound holds. Their root is not recomputed.
+  // The outbound messages <event_root>.outbound holds. Their root is not
+  // recomputed.
   IndexerOutboxStatus<OutboundMessageBatch>
-  load_outbound_file(const OutboundHash &root) const;
+  load_outbound_file(const EventsHash &event_root) const;
   x23::Async<IndexerOutboxStatus<IndexerOutboxCommittedPayload>>
   load_committed(BlockHeight block_height) const;
   x23::Async<IndexerOutboxStatus<IndexerOutboxLoadedCommittedRecord>>
@@ -320,7 +306,7 @@ private:
   IndexerOutboxStatus<void>
   publish_payload_file(const std::string &name,
                        std::span<const uint8_t> bytes) const;
-  // Reads <event_root>.events and <outbound root>.outbound from the events
+  // Reads <event_root>.events and <event_root>.outbound from the events
   // directory and reassembles the full committed payload the stored record
   // references.
   IndexerOutboxStatus<IndexerOutboxCommittedPayload>
@@ -337,7 +323,7 @@ private:
   IndexerOutboxStatus<uint64_t>
   probe_events_file_size(const EventsHash &event_root) const;
   IndexerOutboxStatus<uint64_t>
-  probe_outbound_file_size(const OutboundHash &root) const;
+  probe_outbound_file_size(const EventsHash &event_root) const;
   // Reconciliation-time validation of one current-protocol committed record:
   // decodes the record's own stored payload (a few hundred bytes) against its
   // header, and probes that the referenced events file exists and fits the
@@ -345,8 +331,7 @@ private:
   // are validated fail-closed wherever they are loaded, so restart-to-ready
   // stays proportional to record count rather than retained transaction
   // bytes.
-  // Returns the record's outbound root.
-  IndexerOutboxStatus<OutboundHash> validate_committed_record_reference(
+  IndexerOutboxStatus<void> validate_committed_record_reference(
       const IndexerOutboxCommittedRecordInfo &record) const;
   // Common tail of committed publication. [payload_for_ensure] non-null means
   // the caller holds the full payload, a missing events file is written from
@@ -387,14 +372,7 @@ private:
   // Guarded by committed_publication_lock_.
   mutable std::unordered_set<SHA256Hash, SipHash24Hasher>
       established_event_roots_;
-  // The same for <outbound root>.outbound files.
-  mutable std::unordered_set<SHA256Hash, SipHash24Hasher>
-      established_outbound_roots_;
-  // Serializes outbound file publication. Blocks that share a root close
-  // concurrently, and two writers of one temp name would break each other's
-  // link.
-  mutable std::unique_ptr<std::mutex> outbound_publication_mutex_ =
-      std::make_unique<std::mutex>();
+
   mutable size_t committed_history_scan_count_ = 0;
 };
 

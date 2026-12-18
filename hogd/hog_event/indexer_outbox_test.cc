@@ -2,7 +2,6 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
-#include <atomic>
 #include <cstddef>
 #include <fcntl.h>
 #include <filesystem>
@@ -13,7 +12,6 @@
 #include <string_view>
 #include <sys/stat.h>
 #include <sys/types.h>
-#include <thread>
 #include <unistd.h>
 #include <utility>
 #include <vector>
@@ -1794,38 +1792,6 @@ TEST_F(IndexerOutboxTest,
                    .has_value());
 }
 
-// Blocks that share an outbound root, as every block without outbound messages
-// does, can close at once, and each one's publication must succeed.
-TEST_F(IndexerOutboxTest, ConcurrentOutboundPublicationsOfOneRootSucceed)
-{
-  IndexerOutboxStore store = open_store(dir_);
-  const OutboundHash root = OutboundTree().root_hash(1);
-  const auto path = std::filesystem::path(dir_.directory()) /
-                    IndexerOutboxStore::outbound_filename(root);
-  constexpr size_t kThreads = 8;
-  for (int round = 0; round < 50; ++round) {
-    std::filesystem::remove(path);
-    std::latch start(1);
-    std::atomic<size_t> failures = 0;
-    std::vector<std::thread> threads;
-    threads.reserve(kThreads);
-    for (size_t i = 0; i < kThreads; ++i) {
-      threads.emplace_back([&] {
-        start.wait();
-        if (!store.publish_outbound_file(root, {})) {
-          ++failures;
-        }
-      });
-    }
-    start.count_down();
-    for (std::thread &thread : threads) {
-      thread.join();
-    }
-    ASSERT_EQ(failures.load(), 0U) << "round " << round;
-    ASSERT_TRUE(std::filesystem::exists(path));
-  }
-}
-
 TEST_F(IndexerOutboxTest, FinalSymlinkIsRejected)
 {
   IndexerOutboxStore store = open_store(dir_);
@@ -1885,7 +1851,7 @@ TEST_F(IndexerOutboxTest, EventRootMatchesEventBlockContext)
   context.executor_close_block();
   context.finish_file_write()();
   const SHA256Hash production_root = context.get_root_hash();
-  context.finish_file(production_root, context.get_outbound_hash())();
+  context.finish_file(production_root)();
   EXPECT_EQ(compute_indexer_outbox_event_root(events, bodies), production_root);
 
   EventBlockContext empty_context(
@@ -1893,8 +1859,7 @@ TEST_F(IndexerOutboxTest, EventRootMatchesEventBlockContext)
       EventBlockContext::create_events_file(dir_.directory(), 101));
   empty_context.finish_file_write()();
   const SHA256Hash empty_production_root = empty_context.get_root_hash();
-  empty_context.finish_file(empty_production_root,
-                            empty_context.get_outbound_hash())();
+  empty_context.finish_file(empty_production_root)();
   EXPECT_EQ(compute_indexer_outbox_event_root({}, {}), empty_production_root);
 }
 
@@ -1965,8 +1930,7 @@ TEST_F(IndexerOutboxTest, CommittedValidationRejectsDuplicateTransactionHash)
       << result.error();
 }
 
-// The batch is the outbound tree's leaves: each message once, ascending, with
-// the root the header commits to.
+// The batch holds the messages the header's outbound root commits to.
 TEST_F(IndexerOutboxTest, CommittedValidationChecksOutboundMessages)
 {
   ProposedTransaction body = make_body(13);
@@ -1980,22 +1944,16 @@ TEST_F(IndexerOutboxTest, CommittedValidationChecksOutboundMessages)
   payload.consensus_value.proposal_header.outbound_hash = tree.root_hash(1);
   ASSERT_TRUE(validate_indexer_committed_payload(payload).has_value());
 
-  auto expect_invalid = [](const IndexerOutboxCommittedPayload &invalid,
-                           std::string_view reason) {
-    auto result = validate_indexer_committed_payload(invalid);
-    ASSERT_FALSE(result.has_value());
-    EXPECT_NE(result.error().find(reason), std::string::npos) << result.error();
-  };
   auto missing = payload;
   missing.outbound_messages.pop_back();
-  expect_invalid(missing, "outbound root");
-  auto out_of_order = payload;
-  std::swap(out_of_order.outbound_messages[0],
-            out_of_order.outbound_messages[1]);
-  expect_invalid(out_of_order, "outbound message");
-  auto repeated = payload;
-  repeated.outbound_messages.push_back(payload.outbound_messages.back());
-  expect_invalid(repeated, "outbound message");
+  auto extra = payload;
+  extra.outbound_messages.push_back(filled_message(0x03, 0xa0));
+  for (const auto &invalid : {missing, extra}) {
+    auto result = validate_indexer_committed_payload(invalid);
+    ASSERT_FALSE(result.has_value());
+    EXPECT_NE(result.error().find("outbound root"), std::string::npos)
+        << result.error();
+  }
 }
 
 } // namespace

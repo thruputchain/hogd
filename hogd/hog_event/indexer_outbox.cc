@@ -14,7 +14,6 @@
 #include <fcntl.h>
 #include <format>
 #include <limits>
-#include <mutex>
 #include <optional>
 #include <set>
 #include <span>
@@ -158,6 +157,13 @@ is_recognized_temp_filename(std::string_view filename)
   return separator != std::string_view::npos &&
          is_decimal(identity.substr(0, separator)) &&
          is_decimal(identity.substr(separator + 1));
+}
+
+// A block's outbound messages, beside its <event_root>.events file.
+std::string
+outbound_file_basename(const EventsHash &event_root)
+{
+  return encode_hex(std::as_bytes(std::span(event_root))) + ".outbound";
 }
 
 bool
@@ -890,9 +896,10 @@ IndexerOutboxStore::publish_committed_stored(
     if (auto ensured = ensure_events_file(*payload_for_ensure); !ensured) {
       co_return ensured;
     }
-    if (auto ensured = publish_outbound_file(
-            payload_for_ensure->consensus_value.proposal_header.outbound_hash,
-            payload_for_ensure->outbound_messages);
+    if (auto ensured = publish_payload_file(
+            outbound_file_basename(payload_for_ensure->consensus_value
+                                       .proposal_header.events_hash),
+            x23::serialize(payload_for_ensure->outbound_messages));
         !ensured) {
       co_return ensured;
     }
@@ -915,7 +922,7 @@ IndexerOutboxStore::publish_committed_stored(
     }
     // The outbound file is the whole encoded batch, its count included.
     auto outbound_size = probe_outbound_file_size(
-        stored.consensus_value.proposal_header.outbound_hash);
+        stored.consensus_value.proposal_header.events_hash);
     if (!outbound_size) {
       co_return std::unexpected(outbound_size.error());
     }
@@ -933,8 +940,6 @@ IndexerOutboxStore::publish_committed_stored(
   // recomputation for the life of this process.
   established_event_roots_.insert(
       stored.consensus_value.proposal_header.events_hash);
-  established_outbound_roots_.insert(
-      stored.consensus_value.proposal_header.outbound_hash);
   auto exists = has_committed(height);
   if (!exists) {
     co_return std::unexpected(exists.error());
@@ -1104,14 +1109,11 @@ IndexerOutboxStore::load_committed_record(
   // caught fail-closed, once. Every other load is a parse and nothing more.
   const SHA256Hash event_root =
       payload->consensus_value.proposal_header.events_hash;
-  const OutboundHash outbound_root =
-      payload->consensus_value.proposal_header.outbound_hash;
   bool established = false;
   {
     x23::CoroGuard publication_guard;
     co_await publication_guard(*committed_publication_lock_);
-    established = established_event_roots_.contains(event_root) &&
-                  established_outbound_roots_.contains(outbound_root);
+    established = established_event_roots_.contains(event_root);
   }
   if (!established) {
     if (auto valid = validate_indexer_committed_payload(*payload); !valid) {
@@ -1120,7 +1122,6 @@ IndexerOutboxStore::load_committed_record(
     x23::CoroGuard publication_guard;
     co_await publication_guard(*committed_publication_lock_);
     established_event_roots_.insert(event_root);
-    established_outbound_roots_.insert(outbound_root);
   }
   if (sha256(payload->consensus_value) != header->consensus_hash ||
       payload->consensus_value.prev_hash != header->prev_hash ||
@@ -1336,7 +1337,6 @@ IndexerOutboxStore::validate_committed_history_unlocked(
   if (!records) {
     return std::unexpected(records.error());
   }
-  std::vector<OutboundHash> outbound_roots;
   auto origins = enumerate_epoch_origins_raw();
   if (!origins) {
     return std::unexpected(origins.error());
@@ -1425,13 +1425,11 @@ IndexerOutboxStore::validate_committed_history_unlocked(
         // replay size -- but its pairs are not read back here. They are
         // validated fail-closed wherever they are loaded, so restart-to-ready
         // scales with record count, not retained transaction bytes.
-        auto outbound_root = validate_committed_record_reference(record);
-        if (!outbound_root) {
+        if (auto valid = validate_committed_record_reference(record); !valid) {
           return std::unexpected(
               std::format("invalid current committed outbox record at {}: {}",
-                          record.block_height, outbound_root.error()));
+                          record.block_height, valid.error()));
         }
-        outbound_roots.push_back(*outbound_root);
       }
       previous = record;
       if (record.block_height == INT64_MAX) {
@@ -1455,7 +1453,6 @@ IndexerOutboxStore::validate_committed_history_unlocked(
 
   return IndexerOutboxValidatedHistory{
       .records = std::move(*records),
-      .outbound_roots = std::move(outbound_roots),
       .origins = std::move(*origins),
       .current_origin = std::move(*current_origin),
       .latest = std::move(previous),
@@ -2255,12 +2252,6 @@ events_file_basename(const EventsHash &event_root)
 
 } // namespace
 
-std::string
-IndexerOutboxStore::outbound_filename(const OutboundHash &root)
-{
-  return encode_hex(std::as_bytes(std::span(root))) + ".outbound";
-}
-
 IndexerOutboxStatus<std::vector<uint8_t>>
 IndexerOutboxStore::read_payload_file(const std::string &name) const
 {
@@ -2348,37 +2339,10 @@ IndexerOutboxStore::publish_payload_file(const std::string &name,
   return {};
 }
 
-IndexerOutboxStatus<void>
-IndexerOutboxStore::publish_outbound_file(
-    const OutboundHash &root, const OutboundMessageBatch &messages) const
-{
-  const std::string name = outbound_filename(root);
-  std::scoped_lock lock(*outbound_publication_mutex_);
-  if (faccessat(events_directory_fd_.get(), name.c_str(), F_OK,
-                AT_SYMLINK_NOFOLLOW) == 0) {
-    return {};
-  }
-  if (errno != ENOENT) {
-    return std::unexpected(system_error("probe outbound file", errno));
-  }
-  const x23::Buf bytes = x23::serialize(messages);
-  return publish_payload_file(name, bytes);
-}
-
-IndexerOutboxStatus<void>
-IndexerOutboxStore::remove_outbound_file(const OutboundHash &root) const
-{
-  const std::string name = outbound_filename(root);
-  if (unlinkat(events_directory_fd_.get(), name.c_str(), 0) != 0) {
-    return std::unexpected(system_error(std::format("remove {}", name), errno));
-  }
-  return {};
-}
-
 IndexerOutboxStatus<OutboundMessageBatch>
-IndexerOutboxStore::load_outbound_file(const OutboundHash &root) const
+IndexerOutboxStore::load_outbound_file(const EventsHash &event_root) const
 {
-  const std::string name = outbound_filename(root);
+  const std::string name = outbound_file_basename(event_root);
   auto bytes = read_payload_file(name);
   if (!bytes) {
     return std::unexpected(bytes.error());
@@ -2387,9 +2351,9 @@ IndexerOutboxStore::load_outbound_file(const OutboundHash &root) const
 }
 
 IndexerOutboxStatus<uint64_t>
-IndexerOutboxStore::probe_outbound_file_size(const OutboundHash &root) const
+IndexerOutboxStore::probe_outbound_file_size(const EventsHash &event_root) const
 {
-  const std::string name = outbound_filename(root);
+  const std::string name = outbound_file_basename(event_root);
   struct stat file_stat{};
   if (fstatat(events_directory_fd_.get(), name.c_str(), &file_stat,
               AT_SYMLINK_NOFOLLOW) != 0) {
@@ -2425,8 +2389,7 @@ IndexerOutboxStore::assemble_committed_payload(
   if (!pairs) {
     return std::unexpected(pairs.error());
   }
-  auto outbound_messages =
-      load_outbound_file(stored->consensus_value.proposal_header.outbound_hash);
+  auto outbound_messages = load_outbound_file(header.event_root);
   if (!outbound_messages) {
     return std::unexpected(outbound_messages.error());
   }
@@ -2456,7 +2419,7 @@ IndexerOutboxStore::probe_events_file_size(const EventsHash &event_root) const
   return static_cast<uint64_t>(file_stat.st_size);
 }
 
-IndexerOutboxStatus<OutboundHash>
+IndexerOutboxStatus<void>
 IndexerOutboxStore::validate_committed_record_reference(
     const IndexerOutboxCommittedRecordInfo &record) const
 {
@@ -2494,9 +2457,7 @@ IndexerOutboxStore::validate_committed_record_reference(
   if (!batches_size) {
     return std::unexpected("events file size overflows replay record");
   }
-  const OutboundHash &outbound_root =
-      stored->consensus_value.proposal_header.outbound_hash;
-  auto outbound_size = probe_outbound_file_size(outbound_root);
+  auto outbound_size = probe_outbound_file_size(header->event_root);
   if (!outbound_size) {
     return std::unexpected(outbound_size.error());
   }
@@ -2506,7 +2467,7 @@ IndexerOutboxStore::validate_committed_record_reference(
       !rpc_size) {
     return std::unexpected(rpc_size.error());
   }
-  return outbound_root;
+  return {};
 }
 
 IndexerOutboxStatus<void>
