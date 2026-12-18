@@ -290,10 +290,8 @@ Scheduler::apply_committed_block_native_token_ages(
     // We cache the [NativeTokenAge] struct rather than retrieve it each time
     // with [get_account_state()] so that (1) we can avoid the locking overhead
     // for accounts that submitted multiple txs in the block and (2) we can
-    // discard [NativeTokenAge] changes when the updates fail (e.g., due to
-    // integer overflow, etc.) by dropping the entry in
-    // [native_token_ages_by_account] rather than by having to roll back changes
-    // to [accounts_].
+    // discard a failed tx's [NativeTokenAge] changes (e.g., due to integer
+    // overflow, etc.) without having to roll back changes to [accounts_].
     auto [native_token_age_it, inserted] =
         native_token_ages_by_account.try_emplace(account);
     if (inserted) {
@@ -309,14 +307,18 @@ Scheduler::apply_committed_block_native_token_ages(
     //
     // This method cycles the native tokens as needed and then fills in
     // [native_tokens_spent_by_account].
+    //
+    // If [tx] cannot be charged, we undo only its changes: earlier txs of the
+    // same account in this block still committed, so their charges stay.
     uint128_t &native_tokens_spent_by_this_account =
         native_tokens_spent_by_account[account];
+    const NativeTokenAge age_before_tx = native_token_age_it->second;
+    const uint128_t spent_before_tx = native_tokens_spent_by_this_account;
     if (!apply_committed_tx_native_token_age(
             tx, native_token_age_it->second,
             native_tokens_spent_by_this_account, block_height)) {
-      eligible_accounts.erase(account);
-      native_token_ages_by_account.erase(account);
-      native_tokens_spent_by_account.erase(account);
+      native_token_age_it->second = age_before_tx;
+      native_tokens_spent_by_this_account = spent_before_tx;
     }
   }
   // Now we move the native tokens to the [kNativeTokenAgeGroupAlreadyScheduled]
