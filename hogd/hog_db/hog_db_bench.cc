@@ -384,9 +384,10 @@ Benchmark::run()
         if (p.uniquifier) {
           CHECK_GE(p.uniquifier->block_expiry_height,
                    tip.value.proposal_header.block_height);
-          auto ret = tx.request_consume_uniquifier(
-              p.src.get_address(), *p.uniquifier,
-              std::to_underlying(StorageDeltaFlags::None));
+          auto ret =
+              tx.request_consume_uniquifier(p.src.get_address(), *p.uniquifier,
+                                            std::to_underlying(
+                                                StorageDeltaFlags::None));
           if (!ret)
             fail(ret.error());
         }
@@ -1022,8 +1023,8 @@ main(int argc, char *argv[]) // NOLINT(bugprone-exception-escape)
   // Skip past the two positional args before parsing opts.
   optind = 3;
   int opt;
-  while ((opt = getopt_long(argc, argv, "n:w:q:p:Nde:b:H:h", long_opts, nullptr)) !=
-         -1) {
+  while ((opt = getopt_long(argc, argv, "n:w:q:p:Nde:b:H:h", long_opts,
+                            nullptr)) != -1) {
     switch (opt) {
     case 'n':
       n = std::stoul(optarg, nullptr, 0);
@@ -1043,7 +1044,8 @@ main(int argc, char *argv[]) // NOLINT(bugprone-exception-escape)
     case 'd':
       db_hash = true;
       break;
-    case 'e': {
+    case 'e':
+    {
       auto parsed = hogd::parse_ramdb_backend(optarg);
       if (!parsed.has_value()) {
         std::println("error: --storage-engine must be 'cpp' or 'rust'");

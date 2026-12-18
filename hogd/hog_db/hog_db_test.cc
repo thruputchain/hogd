@@ -92,8 +92,9 @@ protected:
     ASSERT_TRUE(static_cast<bool>(dir));
 
     constexpr size_t kHeapSize = 10_MiB;
-    HogDbStatus<RAMDB> db = RAMDB::open(dir->get_path(), Database::estimate_heap_size(kHeapSize),
-                       0);
+    HogDbStatus<RAMDB> db =
+        RAMDB::open(dir->get_path(), Database::estimate_heap_size(kHeapSize),
+                    0);
     ASSERT_TRUE(db);
     db_ = HogDbDAO(std::move(*db));
   }
@@ -2979,8 +2980,8 @@ TEST_F(HogDbTest, RCQFullyConsumedDbHashMatchesEmptyDb)
   ErrnoStatus<Directory> dir2 = Directory::open_temporary();
   ASSERT_TRUE(static_cast<bool>(dir2));
   constexpr size_t kHeapSize = 10_MiB;
-  auto raw_db2 = RAMDB::open(dir2->get_path(),
-                                Database::estimate_heap_size(kHeapSize), 0);
+  auto raw_db2 =
+      RAMDB::open(dir2->get_path(), Database::estimate_heap_size(kHeapSize), 0);
   ASSERT_TRUE(raw_db2);
   HogDbDAO db2(std::move(*raw_db2));
 
@@ -3431,8 +3432,8 @@ TEST_F(HogDbTest, AuthDataCreateThenDeleteMatchesEmptyDb)
   ErrnoStatus<Directory> dir2 = Directory::open_temporary();
   ASSERT_TRUE(static_cast<bool>(dir2));
   constexpr size_t kHeapSize = 10_MiB;
-  auto raw_db2 = RAMDB::open(dir2->get_path(),
-                                Database::estimate_heap_size(kHeapSize), 0);
+  auto raw_db2 =
+      RAMDB::open(dir2->get_path(), Database::estimate_heap_size(kHeapSize), 0);
   ASSERT_TRUE(raw_db2);
   HogDbDAO db2(std::move(*raw_db2));
 
@@ -4366,8 +4367,9 @@ TEST_F(HogDbTest, AbortedFreshHeightHashEquivalentToCleanBlock)
     ErrnoStatus<Directory> dir = Directory::open_temporary();
     EXPECT_TRUE(static_cast<bool>(dir));
     constexpr size_t kHeapSize = 10_MiB;
-    HogDbStatus<RAMDB> db = RAMDB::open(dir->get_path(), Database::estimate_heap_size(kHeapSize),
-                       0);
+    HogDbStatus<RAMDB> db =
+        RAMDB::open(dir->get_path(), Database::estimate_heap_size(kHeapSize),
+                    0);
     EXPECT_TRUE(db);
     HogDbDAO dao(std::move(*db));
 
@@ -4572,8 +4574,9 @@ TEST(HogDbDaoSnapshotTest, CommitAndSnapshotReclaimsWal)
 
   ErrnoStatus<Directory> dir = Directory::open_temporary();
   ASSERT_TRUE(static_cast<bool>(dir));
-  HogDbStatus<RAMDB> db = RAMDB::open(dir->get_path(), Database::estimate_heap_size(10_MiB), 0,
-                     kSmallLogFileThreshold);
+  HogDbStatus<RAMDB> db =
+      RAMDB::open(dir->get_path(), Database::estimate_heap_size(10_MiB), 0,
+                  kSmallLogFileThreshold);
   ASSERT_TRUE(db);
   HogDbDAO dao{std::move(*db)};
 

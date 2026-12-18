@@ -127,8 +127,7 @@ hog_devnode_init(std::string listen_host,
                  NetworkHash const &runtime_network_hash,
                  LocalBootstrapConfig const &bootstrap_config,
                  std::optional<std::filesystem::path> const &data_dir,
-                 std::size_t ramdb_bytes,
-                 RamdbBackend storage_engine)
+                 std::size_t ramdb_bytes, RamdbBackend storage_engine)
 {
   install_signal_handler();
   // Block the shutdown signals before spawning any worker threads
@@ -589,15 +588,12 @@ main(int argc, char *argv[]) // NOLINT(bugprone-exception-escape)
 
   try {
     DataDirLock data_dir_lock(options.data_dir);
-    return hogd::hog_devnode_init(std::move(options.listen_host),
-                                  options.scheduler_port,
-                                  options.readiness_sink,
-                                  options.runtime_network_hash,
-                                  options.bootstrap_config, options.data_dir,
-                                  options.ramdb_bytes,
-                                  options.storage_engine.has_value()
-                                      ? *options.storage_engine
-                                      : hogd::default_ramdb_backend());
+    return hogd::hog_devnode_init(
+        std::move(options.listen_host), options.scheduler_port,
+        options.readiness_sink, options.runtime_network_hash,
+        options.bootstrap_config, options.data_dir, options.ramdb_bytes,
+        options.storage_engine.has_value() ? *options.storage_engine
+                                           : hogd::default_ramdb_backend());
   } catch (const std::exception &error) {
     hogd::error("hog-devnode failed before readiness: {}", error.what());
     return EXIT_FAILURE;

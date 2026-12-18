@@ -58,8 +58,9 @@ protected:
     ASSERT_TRUE(static_cast<bool>(dir));
 
     constexpr size_t kHeapSize = 10_MiB;
-    HogDbStatus<RAMDB> db = RAMDB::open(dir->get_path(), Database::estimate_heap_size(kHeapSize),
-                       0);
+    HogDbStatus<RAMDB> db =
+        RAMDB::open(dir->get_path(), Database::estimate_heap_size(kHeapSize),
+                    0);
     ASSERT_TRUE(db);
     ctx_opt_.emplace(HogDbDAO(std::move(*db)), nullptr);
   }

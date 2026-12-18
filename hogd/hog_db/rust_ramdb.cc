@@ -80,11 +80,12 @@ owned_bytes_to_span(RamdbOwnedBytes bytes)
     return OwningSpan<const std::byte>(std::span<const std::byte>{},
                                        &noop_cleanup);
   }
-  std::span<const std::byte> span{
-      reinterpret_cast<const std::byte *>(bytes.ptr), bytes.len};
+  std::span<const std::byte> span{reinterpret_cast<const std::byte *>(
+                                      bytes.ptr),
+                                  bytes.len};
   OwnedRustBytesGuard guard(bytes);
-  return OwningSpan<const std::byte>(
-      span, [guard = std::move(guard)]() mutable {});
+  return OwningSpan<const std::byte>(span,
+                                     [guard = std::move(guard)]() mutable {});
 }
 
 struct ScanCtx {
@@ -101,10 +102,10 @@ scan_trampoline(void *ctx_raw, const uint8_t *key_ptr, size_t key_len,
     return;
   }
   try {
-    std::span<const std::byte> key{
-        reinterpret_cast<const std::byte *>(key_ptr), key_len};
-    std::span<const std::byte> val{
-        reinterpret_cast<const std::byte *>(val_ptr), val_len};
+    std::span<const std::byte> key{reinterpret_cast<const std::byte *>(key_ptr),
+                                   key_len};
+    std::span<const std::byte> val{reinterpret_cast<const std::byte *>(val_ptr),
+                                   val_len};
     (*ctx->fn)(key, tag, val);
   } catch (...) {
     ctx->eptr = std::current_exception();
@@ -265,8 +266,8 @@ RustRamdb::verify_recoverable(std::string_view path,
   }
   std::string path_str(path);
   uint64_t lsn = 0;
-  RamdbStatus st = ramdb_ffi_verify_recoverable(path_str.c_str(), &lsn,
-                                                out_torn_tail_bytes);
+  RamdbStatus st =
+      ramdb_ffi_verify_recoverable(path_str.c_str(), &lsn, out_torn_tail_bytes);
   if (st != RamdbStatus::Ok) {
     return rust_status_to_hog_db_error(st);
   }
@@ -375,9 +376,10 @@ RustRamdb::put(std::span<const std::byte> key, uint8_t type,
   if (writer_ == nullptr) {
     return HogDbError(HogDbCode::kInternal);
   }
-  RamdbStatus st = ramdb_ffi_put(
-      writer_, reinterpret_cast<const uint8_t *>(key.data()), key.size(), type,
-      reinterpret_cast<const uint8_t *>(val.data()), val.size());
+  RamdbStatus st =
+      ramdb_ffi_put(writer_, reinterpret_cast<const uint8_t *>(key.data()),
+                    key.size(), type,
+                    reinterpret_cast<const uint8_t *>(val.data()), val.size());
   if (st != RamdbStatus::Ok) {
     return rust_status_to_hog_db_error(st);
   }
@@ -390,8 +392,9 @@ RustRamdb::remove(std::span<const std::byte> key)
   if (writer_ == nullptr) {
     return HogDbError(HogDbCode::kInternal);
   }
-  RamdbStatus st = ramdb_ffi_remove(
-      writer_, reinterpret_cast<const uint8_t *>(key.data()), key.size());
+  RamdbStatus st =
+      ramdb_ffi_remove(writer_, reinterpret_cast<const uint8_t *>(key.data()),
+                       key.size());
   if (st != RamdbStatus::Ok) {
     return rust_status_to_hog_db_error(st);
   }
@@ -428,7 +431,8 @@ parallel_apply_trampoline(const RamdbParallelWriter *pw, void *ctx_raw) noexcept
           st = ramdb_ffi_parallel_remove(
               pw, reinterpret_cast<const uint8_t *>(key.data()), key.size());
           break;
-        case MaterializedChange::Op::kPut: {
+        case MaterializedChange::Op::kPut:
+        {
           auto val = change.value();
           st = ramdb_ffi_parallel_put(
               pw, reinterpret_cast<const uint8_t *>(key.data()), key.size(),
@@ -583,9 +587,10 @@ RustRamdb::get_each_parallel(GetEachCallback fn, size_t width, WorkerPool &pool)
   }
   const size_t target_jobs =
       std::max<size_t>(1, static_cast<size_t>(available_parallelism()) * 4);
-  const size_t batch = std::max<size_t>(
-      1, std::min(width > 0 ? width : kDefaultParallelRangeWidth,
-                  divide_up<size_t>(part_count, target_jobs)));
+  const size_t batch =
+      std::max<size_t>(1,
+                       std::min(width > 0 ? width : kDefaultParallelRangeWidth,
+                                divide_up<size_t>(part_count, target_jobs)));
   WorkerPool::JobScope scope(pool);
   scope.reserve(divide_up<size_t>(part_count, batch));
   for (size_t start = 0; start < part_count; start += batch) {
@@ -593,8 +598,8 @@ RustRamdb::get_each_parallel(GetEachCallback fn, size_t width, WorkerPool &pool)
     scope.submit([this, &fn, start, end] {
       ScanCtx ctx{&fn, nullptr};
       for (size_t p = start; p < end; ++p) {
-        RamdbStatus st = ramdb_ffi_latest_scan_partition(
-            reader_, p, &scan_trampoline, &ctx);
+        RamdbStatus st =
+            ramdb_ffi_latest_scan_partition(reader_, p, &scan_trampoline, &ctx);
         CHECK(st == RamdbStatus::Ok);
         if (ctx.eptr) {
           std::rethrow_exception(ctx.eptr);

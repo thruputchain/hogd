@@ -698,8 +698,8 @@ TEST(ReplayCacheLockHeightCap, RejectsNewHeightWhenMetadataAlreadyAtCap)
   ASSERT_TRUE(static_cast<bool>(dir));
 
   constexpr size_t kHeapSize = 10_MiB;
-  auto db = RAMDB::open(dir->get_path(),
-                           Database::estimate_heap_size(kHeapSize), 0);
+  auto db =
+      RAMDB::open(dir->get_path(), Database::estimate_heap_size(kHeapSize), 0);
   ASSERT_TRUE(db);
   HogDbDAO dao(std::move(*db));
 
@@ -756,8 +756,8 @@ TEST(ReplayCacheLockHeightCap, AdmitsNewHeightWhenMetadataIsAllExpiredAtCap)
   ASSERT_TRUE(static_cast<bool>(dir));
 
   constexpr size_t kHeapSize = 10_MiB;
-  auto db = RAMDB::open(dir->get_path(),
-                           Database::estimate_heap_size(kHeapSize), 0);
+  auto db =
+      RAMDB::open(dir->get_path(), Database::estimate_heap_size(kHeapSize), 0);
   ASSERT_TRUE(db);
   HogDbDAO dao(std::move(*db));
 

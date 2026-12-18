@@ -56,8 +56,9 @@ recover_to_height(std::string_view path, std::size_t ram_bytes,
     warn("database '{}' has {} bytes of torn WAL tail beyond LSN {}", path,
          torn_tail_bytes, *next_lsn);
   }
-  HogDbStatus<RAMDB> db = RAMDB::open_read_only_at_lsn(
-      path, *next_lsn, ram_bytes, 0, kDiskLogFileThreshold, backend);
+  HogDbStatus<RAMDB> db =
+      RAMDB::open_read_only_at_lsn(path, *next_lsn, ram_bytes, 0,
+                                   kDiskLogFileThreshold, backend);
   if (!db) {
     critical("could not open database: path '{}', {}", path, db.error());
     return false;

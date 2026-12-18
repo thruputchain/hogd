@@ -67,7 +67,8 @@ protected:
     ASSERT_TRUE(dir.has_value());
     db_path_ = dir->get_path();
 
-    HogDbStatus<RAMDB> db = RAMDB::open(db_path_, Database::estimate_heap_size(kHeapSize), 0);
+    HogDbStatus<RAMDB> db =
+        RAMDB::open(db_path_, Database::estimate_heap_size(kHeapSize), 0);
     ASSERT_TRUE(db.has_value());
     RPCContext ctx(HogDbDAO(std::move(*db)), nullptr);
 
@@ -101,7 +102,8 @@ protected:
   // The recovered database, reopened the way startup does.
   HogDbDAO reopen()
   {
-    HogDbStatus<RAMDB> db = RAMDB::open(db_path_, Database::estimate_heap_size(kHeapSize), 0);
+    HogDbStatus<RAMDB> db =
+        RAMDB::open(db_path_, Database::estimate_heap_size(kHeapSize), 0);
     CHECK(db.has_value());
     return HogDbDAO(std::move(*db));
   }
@@ -262,7 +264,8 @@ TEST_F(RecoveredTipTest, RejectsDefaultWalletWithUnregisteredContractType)
 
     tip->default_wallet.contract_type =
         static_cast<ContractType>(std::numeric_limits<uint32_t>::max());
-    // Recompute so the config-hash guard passes and the type check is what bites.
+    // Recompute so the config-hash guard passes and the type check is what
+    // bites.
     tip->value.proposal_header.config_hash = compute_config_hash(
         make_config_hash_preimage(cost_model_, tip->network_config,
                                   tip->default_wallet));
@@ -288,7 +291,8 @@ TEST_F(RecoveredTipTest, RejectsDefaultWalletTypeMismatchingContractRow)
     ASSERT_TRUE(tip.has_value());
 
     tip->default_wallet.contract_type = ContractType::kRv32;
-    // Recompute so the config-hash guard passes and the type check is what bites.
+    // Recompute so the config-hash guard passes and the type check is what
+    // bites.
     tip->value.proposal_header.config_hash = compute_config_hash(
         make_config_hash_preimage(cost_model_, tip->network_config,
                                   tip->default_wallet));
@@ -341,9 +345,9 @@ TEST_F(RecoveredTipTest, RejectsMaxSavepointDepthOutsideGenesisBounds)
       HogDbStatus<DbTip> tip = db.read_dbtip();
       ASSERT_TRUE(tip.has_value());
 
-      NetworkConfigParams::set_param(tip->network_config,
-                                     ConfigParamID::kConfigParamMaxSavepointDepth,
-                                     depth);
+      NetworkConfigParams::set_param(
+          tip->network_config, ConfigParamID::kConfigParamMaxSavepointDepth,
+          depth);
       // Recompute so the config-hash guard passes and the bound is what bites.
       tip->value.proposal_header.config_hash = compute_config_hash(
           make_config_hash_preimage(cost_model_, tip->network_config,

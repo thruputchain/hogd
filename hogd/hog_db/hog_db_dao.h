@@ -77,8 +77,8 @@ public:
       }
       return RAMDB(std::move(*db));
     }
-    auto db = Database::open(path, heap_size, bucket_order,
-                             log_file_size_threshold);
+    auto db =
+        Database::open(path, heap_size, bucket_order, log_file_size_threshold);
     if (!db) {
       return to_hog_db_error(db.error());
     }
@@ -181,8 +181,7 @@ public:
   }
 
   RAMDB(RAMDB &&db) noexcept
-    : db_(std::move(db.db_)),
-      rust_db_(std::move(db.rust_db_)),
+    : db_(std::move(db.db_)), rust_db_(std::move(db.rust_db_)),
       sync_hook_(std::move(db.sync_hook_))
   {}
   RAMDB &operator=(RAMDB &&db) noexcept

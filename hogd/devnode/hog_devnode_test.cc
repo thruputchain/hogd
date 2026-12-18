@@ -1340,8 +1340,8 @@ open_persistent_hog_db(std::filesystem::path const &data_dir)
   if (!lsn.has_value()) {
     lsn.error().raise("failed to check test hog_db");
   }
-  HogDbStatus<RAMDB> db = RAMDB::open_writable_at_verified_lsn(
-      db_path, *lsn, kTestRamDbBytes);
+  HogDbStatus<RAMDB> db =
+      RAMDB::open_writable_at_verified_lsn(db_path, *lsn, kTestRamDbBytes);
   if (!db.has_value()) {
     db.error().raise("failed to open test hog_db");
   }
@@ -1707,16 +1707,16 @@ TEST(HogDevnode, RamdbReservationFailurePrintsDiagnostic)
   // 1 EiB cannot be reserved on any host; the failure must name the size and
   // point at the flag instead of the bare "Cannot allocate memory" it used
   // to print.
-  expect_startup_failure(
-      {"--storage-engine", "cpp", "--ramdb-bytes", "1152921504606846976"},
-      "ramdb failed to reserve 1073741824.0 GiB");
+  expect_startup_failure({"--storage-engine", "cpp", "--ramdb-bytes",
+                          "1152921504606846976"},
+                         "ramdb failed to reserve 1073741824.0 GiB");
 }
 
 TEST(HogDevnode, RamdbReservationFailureReferencesFlag)
 {
-  expect_startup_failure(
-      {"--storage-engine", "cpp", "--ramdb-bytes", "1152921504606846976"},
-      "Reduce capacity with --ramdb-bytes.");
+  expect_startup_failure({"--storage-engine", "cpp", "--ramdb-bytes",
+                          "1152921504606846976"},
+                         "Reduce capacity with --ramdb-bytes.");
 }
 
 TEST(HogDevnode, InvalidStorageEnginePrintsFriendlyUsageBeforeInitialization)

@@ -6,7 +6,7 @@ edition = "2024"
 rust-version = "1.96"
 
 [dependencies]
-ramdb = { path = "../../../../ramdb-src" }
+ramdb = "0.1.1"
 
 [dev-dependencies]
 blake3 = "1"

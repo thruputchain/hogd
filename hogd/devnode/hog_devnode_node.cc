@@ -516,8 +516,7 @@ HogDevnodeNode::HogDevnodeNode(
   : bind_host_(std::move(bind_host)), network_hash_(network_hash),
     data_dir_(data_dir), bootstrap_config_(bootstrap_config),
     ramdb_bytes_(ramdb_bytes), storage_engine_(storage_engine),
-    dirs_(std::move(directories)),
-    opened_db_([this] {
+    dirs_(std::move(directories)), opened_db_([this] {
       // Reject incompatible bootstrap intent before opening or migrating any
       // persisted chain state.
       preflight_data_dir_metadata(data_dir_, bootstrap_config_);
@@ -1088,16 +1087,18 @@ HogDevnodeNode::open_db_backend() const
                       dirs_.db.directory());
   }
   if (torn_tail_bytes > 0) {
-    warn("database '{}' has {} bytes of torn WAL tail that open() will truncate",
-         dirs_.db.directory(), torn_tail_bytes);
+    warn(
+        "database '{}' has {} bytes of torn WAL tail that open() will truncate",
+        dirs_.db.directory(), torn_tail_bytes);
   }
   info("database '{}' passed integrity check; current LSN is {}",
        dirs_.db.directory(), *lsn);
 
   HogDbStatus<RAMDB> ramdb = run_ramdb_open(ramdb_bytes_, [&] {
-    return RAMDB::open_writable_at_verified_lsn(
-        dirs_.db.directory(), *lsn, ramdb_bytes_, 0, kDiskLogFileThreshold,
-        storage_engine_);
+    return RAMDB::open_writable_at_verified_lsn(dirs_.db.directory(), *lsn,
+                                                ramdb_bytes_, 0,
+                                                kDiskLogFileThreshold,
+                                                storage_engine_);
   });
   if (!ramdb.has_value()) {
     ramdb.error().raise("ramdb open failed for '{}'", dirs_.db.directory());
