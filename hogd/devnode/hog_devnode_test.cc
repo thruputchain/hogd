@@ -56,7 +56,6 @@
 #include "event.hh"
 #include "event_outbox_internal.hh"
 #include "exec_result.hh"
-#include "ffi_enums.hh"
 #include "header.hh"
 #include "hogd/auth_claim/signature_preimage.h"
 #include "hogd/base/cleanup.h"
