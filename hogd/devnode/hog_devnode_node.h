@@ -53,7 +53,7 @@ public:
       std::optional<std::filesystem::path> const &data_dir = std::nullopt,
       NetworkHash network_hash = {},
       std::size_t ramdb_bytes = kDefaultRamDbBytes,
-      RamdbBackend storage_engine = default_ramdb_backend());
+      RamdbBackend storage_engine = RustRamdb::default_backend());
   ~HogDevnodeNode();
 
   HogDevnodeNode(HogDevnodeNode const &) = delete;

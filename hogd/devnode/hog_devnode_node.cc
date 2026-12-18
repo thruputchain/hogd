@@ -1076,7 +1076,7 @@ HogDevnodeNode::refresh_bootstrap_account_balances()
 HogDbDAO
 HogDevnodeNode::open_db_backend() const
 {
-  info("devnode storage engine: {}", ramdb_backend_name(storage_engine_));
+  info("devnode storage engine: {}", RustRamdb::backend_name(storage_engine_));
   std::uint64_t torn_tail_bytes = 0;
   HogDbStatus<std::uint64_t> lsn = run_ramdb_open(ramdb_bytes_, [&] {
     return RAMDB::verify_recoverable(dirs_.db.directory(), ramdb_bytes_,

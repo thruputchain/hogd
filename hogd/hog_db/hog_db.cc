@@ -90,7 +90,7 @@ hog_db_init(std::string_view path, size_t ram_bytes,
       metrics_server.start_server(make_bind_host_port(bind_ip, metrics_port));
   info("PORT hog_db.metrics={}", actual_metrics_port);
 
-  info("hog_db storage engine: {}", ramdb_backend_name(storage_engine));
+  info("hog_db storage engine: {}", RustRamdb::backend_name(storage_engine));
 
   // check the database's integrity and find the highest valid LSN.
   uint64_t torn_tail_bytes = 0;
@@ -347,12 +347,8 @@ main(int argc, char *argv[]) // NOLINT(bugprone-exception-escape)
       continue;
     }
     if (arg == "--storage-engine" && i + 1 < argc) {
-      auto parsed = hogd::parse_ramdb_backend(argv[++i]);
-      if (!parsed.has_value()) {
-        hogd::arg_error("--storage-engine must be 'cpp' or 'rust'", argv,
-                        usage);
-      }
-      storage_engine = parsed;
+      storage_engine =
+          hogd::RustRamdb::parse_backend_arg(argv[++i], argv, usage);
       continue;
     }
     if (arg == "--recover-to-height" && i + 1 < argc) {
@@ -376,8 +372,7 @@ main(int argc, char *argv[]) // NOLINT(bugprone-exception-escape)
       coordinator_addr_raw.empty() ? nullptr : &coordinator_addr_raw;
 
   const hogd::RamdbBackend resolved_storage_engine =
-      storage_engine.has_value() ? *storage_engine
-                                 : hogd::default_ramdb_backend();
+      hogd::RustRamdb::resolve_backend(storage_engine);
 
   if (recover_height &&
       !hogd::recover_to_height(path, *ram_bytes, *recover_height,

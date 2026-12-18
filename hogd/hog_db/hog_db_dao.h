@@ -60,14 +60,20 @@ class ChangeSet;
 class RAMDB {
 public:
   RAMDB() = default;
-  explicit RAMDB(std::unique_ptr<Database> db) : db_(std::move(db)) {}
-  explicit RAMDB(std::unique_ptr<RustRamdb> db) : rust_db_(std::move(db)) {}
+  explicit RAMDB(std::unique_ptr<Database> db) : engine_(std::move(db))
+  {
+    CHECK(std::get<std::unique_ptr<Database>>(engine_) != nullptr);
+  }
+  explicit RAMDB(std::unique_ptr<RustRamdb> db) : engine_(std::move(db))
+  {
+    CHECK(std::get<std::unique_ptr<RustRamdb>>(engine_) != nullptr);
+  }
   ~RAMDB() = default;
 
   static HogDbStatus<RAMDB>
   open(std::string_view path, size_t heap_size, int bucket_order = 0,
        size_t log_file_size_threshold = kDiskLogFileThreshold,
-       RamdbBackend backend = default_ramdb_backend())
+       RamdbBackend backend = RustRamdb::default_backend())
   {
     if (backend == RamdbBackend::kRust) {
       auto db = RustRamdb::open(path, heap_size, bucket_order,
@@ -89,7 +95,7 @@ public:
   open_truncate(std::string_view path, uint64_t lsn, size_t heap_size,
                 int bucket_order = 0,
                 size_t log_file_size_threshold = kDiskLogFileThreshold,
-                RamdbBackend backend = default_ramdb_backend())
+                RamdbBackend backend = RustRamdb::default_backend())
   {
     if (backend == RamdbBackend::kRust) {
       auto db = RustRamdb::open_truncate(path, lsn, heap_size, bucket_order,
@@ -111,7 +117,7 @@ public:
   open_read_only_at_lsn(std::string_view path, uint64_t lsn, size_t heap_size,
                         int bucket_order = 0,
                         size_t log_file_size_threshold = kDiskLogFileThreshold,
-                        RamdbBackend backend = default_ramdb_backend())
+                        RamdbBackend backend = RustRamdb::default_backend())
   {
     if (backend == RamdbBackend::kRust) {
       auto db = RustRamdb::open_at_lsn(path, lsn, heap_size, bucket_order,
@@ -131,7 +137,7 @@ public:
 
   static HogDbStatus<uint64_t>
   verify(std::string_view path, size_t heap_size,
-         RamdbBackend backend = default_ramdb_backend())
+         RamdbBackend backend = RustRamdb::default_backend())
   {
     if (backend == RamdbBackend::kRust) {
       return RustRamdb::verify_strict(path);
@@ -142,7 +148,7 @@ public:
   static HogDbStatus<uint64_t>
   verify_recoverable(std::string_view path, size_t heap_size,
                      uint64_t *out_torn_tail_bytes = nullptr,
-                     RamdbBackend backend = default_ramdb_backend())
+                     RamdbBackend backend = RustRamdb::default_backend())
   {
     if (backend == RamdbBackend::kRust) {
       return RustRamdb::verify_recoverable(path, out_torn_tail_bytes);
@@ -157,7 +163,7 @@ public:
       std::string_view path, uint64_t verified_lsn, size_t heap_size,
       int bucket_order = 0,
       size_t log_file_size_threshold = kDiskLogFileThreshold,
-      RamdbBackend backend = default_ramdb_backend())
+      RamdbBackend backend = RustRamdb::default_backend())
   {
     if (backend == RamdbBackend::kRust) {
       auto db = RustRamdb::open(path, heap_size, bucket_order,
@@ -181,87 +187,87 @@ public:
   }
 
   RAMDB(RAMDB &&db) noexcept
-    : db_(std::move(db.db_)), rust_db_(std::move(db.rust_db_)),
-      sync_hook_(std::move(db.sync_hook_))
+    : engine_(std::move(db.engine_)), sync_hook_(std::move(db.sync_hook_))
   {}
   RAMDB &operator=(RAMDB &&db) noexcept
   {
-    db_ = std::move(db.db_);
-    rust_db_ = std::move(db.rust_db_);
+    engine_ = std::move(db.engine_);
     sync_hook_ = std::move(db.sync_hook_);
     return *this;
   }
   RAMDB(const RAMDB &db) = delete;
   RAMDB &operator=(const RAMDB &db) = delete;
 
-  bool is_rust() const { return rust_db_ != nullptr; }
+  bool is_rust() const { return rust_db() != nullptr; }
 
   HogDbStatus<DBItem> get(std::span<const std::byte> key)
   {
-    if (rust_db_) {
-      return rust_db_->get(key);
+    if (auto *r = rust_db()) {
+      return r->get(key);
     }
-    return db_->get(key).transform_error(to_hog_db_error);
+    return cpp_db().get(key).transform_error(to_hog_db_error);
   }
 
   HogDbStatus<void> get_if_type(std::span<const std::byte> key, uint8_t type,
                                 std::span<std::byte> val_out)
   {
-    if (rust_db_) {
-      return rust_db_->get_if_type(key, type, val_out);
+    if (auto *r = rust_db()) {
+      return r->get_if_type(key, type, val_out);
     }
-    return db_->get_if_type(key, type, val_out)
+    return cpp_db()
+        .get_if_type(key, type, val_out)
         .transform_error(to_hog_db_error);
   }
 
   HogDbStatus<OwningSpan<const std::byte>>
   get_if_type(std::span<const std::byte> key, uint8_t type)
   {
-    if (rust_db_) {
-      return rust_db_->get_if_type(key, type);
+    if (auto *r = rust_db()) {
+      return r->get_if_type(key, type);
     }
-    return db_->get_if_type(key, type).transform_error(to_hog_db_error);
+    return cpp_db().get_if_type(key, type).transform_error(to_hog_db_error);
   }
 
   HogDbStatus<size_t> get_size(std::span<const std::byte> key)
   {
-    if (rust_db_) {
-      return rust_db_->get_size(key);
+    if (auto *r = rust_db()) {
+      return r->get_size(key);
     }
-    return db_->get_size(key).transform_error(to_hog_db_error);
+    return cpp_db().get_size(key).transform_error(to_hog_db_error);
   }
 
   HogDbStatus<uint8_t> get_type(std::span<const std::byte> key)
   {
-    if (rust_db_) {
-      return rust_db_->get_type(key);
+    if (auto *r = rust_db()) {
+      return r->get_type(key);
     }
-    return db_->get_type(key).transform_error(to_hog_db_error);
+    return cpp_db().get_type(key).transform_error(to_hog_db_error);
   }
 
   HogDbStatus<void> put(std::span<const std::byte> key, uint8_t type,
                         std::span<const std::byte> val)
   {
-    if (rust_db_) {
-      return rust_db_->put(key, type, val);
+    if (auto *r = rust_db()) {
+      return r->put(key, type, val);
     }
-    return db_->put(key, type, val).transform_error(to_hog_db_error);
+    return cpp_db().put(key, type, val).transform_error(to_hog_db_error);
   }
 
   HogDbStatus<void> remove(std::span<const std::byte> key)
   {
-    if (rust_db_) {
-      return rust_db_->remove(key);
+    if (auto *r = rust_db()) {
+      return r->remove(key);
     }
-    return db_->remove(key).transform_error(to_hog_db_error);
+    return cpp_db().remove(key).transform_error(to_hog_db_error);
   }
 
   HogDbStatus<void>
   apply_partitions(const std::vector<std::vector<MaterializedChange>> &vecs,
                    WorkerPool &pool = WorkerPool::get_default_pool())
   {
-    CHECK(rust_db_ != nullptr);
-    return rust_db_->apply_partitions(vecs, pool);
+    auto *r = rust_db();
+    CHECK(r != nullptr);
+    return r->apply_partitions(vecs, pool);
   }
 
   using SyncHookForTest = std::function<std::optional<HogDbStatus<uint64_t>>()>;
@@ -273,15 +279,15 @@ public:
 
   HogDbStatus<uint64_t> commit()
   {
-    if (sync_hook_) {
+    if (sync_hook_) [[unlikely]] {
       if (auto override_res = sync_hook_(); override_res.has_value()) {
         return *override_res;
       }
     }
-    if (rust_db_) {
-      return rust_db_->sync();
+    if (auto *r = rust_db()) {
+      return r->sync();
     }
-    return db_->sync().transform_error(to_hog_db_error);
+    return cpp_db().sync().transform_error(to_hog_db_error);
   }
 
   // commit_and_snapshot persists all pending changes and starts a full
@@ -291,15 +297,16 @@ public:
   // a later commit retries.
   HogDbStatus<uint64_t> commit_and_snapshot()
   {
-    if (sync_hook_) {
+    if (sync_hook_) [[unlikely]] {
       if (auto override_res = sync_hook_(); override_res.has_value()) {
         return *override_res;
       }
     }
-    if (rust_db_) {
-      return rust_db_->sync_and_snapshot();
+    if (auto *r = rust_db()) {
+      return r->sync_and_snapshot();
     }
-    return db_->sync_and_snapshot(0)
+    return cpp_db()
+        .sync_and_snapshot(0)
         .transform([](auto &&ret) { return ret.first; })
         .transform_error(to_hog_db_error);
   }
@@ -309,20 +316,21 @@ public:
   // cleanup reclaim it.
   bool snapshot_recommended() const
   {
-    if (rust_db_) {
-      return rust_db_->snapshot_recommended();
+    if (const auto *r = rust_db()) {
+      return r->snapshot_recommended();
     }
-    return db_->snapshot_recommended();
+    return cpp_db().snapshot_recommended();
   }
 
   void register_metrics()
   {
-    if (rust_db_) {
+    if (is_rust()) {
       RustRamdb::register_metrics();
       return;
     }
-    if (db_) {
-      db_->register_metrics();
+    if (auto *p = std::get_if<std::unique_ptr<Database>>(&engine_);
+        p != nullptr && *p != nullptr) {
+      (*p)->register_metrics();
     }
   }
 
@@ -330,26 +338,54 @@ public:
   // the last database recovery.
   size_t disk_bytes_written() const
   {
-    if (rust_db_) {
-      return rust_db_->disk_bytes_written();
+    if (const auto *r = rust_db()) {
+      return r->disk_bytes_written();
     }
-    return db_->disk_bytes_written();
+    return cpp_db().disk_bytes_written();
   }
 
   void get_each_parallel(GetEachCallback fn,
                          size_t width = kDefaultParallelRangeWidth,
                          WorkerPool &pool = WorkerPool::get_default_pool())
   {
-    if (rust_db_) {
-      rust_db_->get_each_parallel(std::move(fn), width, pool);
+    if (auto *r = rust_db()) {
+      r->get_each_parallel(std::move(fn), width, pool);
       return;
     }
-    db_->get_each_parallel(std::move(fn), width, pool);
+    cpp_db().get_each_parallel(std::move(fn), width, pool);
   }
 
 private:
-  std::unique_ptr<Database> db_;
-  std::unique_ptr<RustRamdb> rust_db_;
+  using Engine = std::variant<std::monostate, std::unique_ptr<Database>,
+                              std::unique_ptr<RustRamdb>>;
+
+  RustRamdb *rust_db()
+  {
+    auto *p = std::get_if<std::unique_ptr<RustRamdb>>(&engine_);
+    return p != nullptr ? p->get() : nullptr;
+  }
+
+  const RustRamdb *rust_db() const
+  {
+    const auto *p = std::get_if<std::unique_ptr<RustRamdb>>(&engine_);
+    return p != nullptr ? p->get() : nullptr;
+  }
+
+  Database &cpp_db()
+  {
+    auto *p = std::get_if<std::unique_ptr<Database>>(&engine_);
+    CHECK(p != nullptr && *p != nullptr);
+    return **p;
+  }
+
+  const Database &cpp_db() const
+  {
+    const auto *p = std::get_if<std::unique_ptr<Database>>(&engine_);
+    CHECK(p != nullptr && *p != nullptr);
+    return **p;
+  }
+
+  Engine engine_;
   SyncHookForTest sync_hook_;
 };
 

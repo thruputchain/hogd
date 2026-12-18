@@ -521,12 +521,8 @@ parse_args(int argc, char *argv[])
           argv, usage);
     }
     if (arg == "--storage-engine" && i + 1 < argc) {
-      auto parsed = hogd::parse_ramdb_backend(argv[++i]);
-      if (!parsed.has_value()) {
-        hogd::arg_error("--storage-engine must be 'cpp' or 'rust'", argv,
-                        usage);
-      }
-      options.storage_engine = parsed;
+      options.storage_engine =
+          hogd::RustRamdb::parse_backend_arg(argv[++i], argv, usage);
       continue;
     }
     if (arg == "--ramdb-bytes" && i + 1 < argc) {
@@ -593,8 +589,7 @@ main(int argc, char *argv[]) // NOLINT(bugprone-exception-escape)
         std::move(options.listen_host), options.scheduler_port,
         options.readiness_sink, options.runtime_network_hash,
         options.bootstrap_config, options.data_dir, options.ramdb_bytes,
-        options.storage_engine.has_value() ? *options.storage_engine
-                                           : hogd::default_ramdb_backend());
+        hogd::RustRamdb::resolve_backend(options.storage_engine));
   } catch (const std::exception &error) {
     hogd::error("hog-devnode failed before readiness: {}", error.what());
     return EXIT_FAILURE;

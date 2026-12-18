@@ -1,6 +1,4 @@
-// Phase 3A boundary tests: capture Engine A's exact visibility and durability
-// behavior across gateway, auth, executor, and scheduler callers when sync() is
-// paused, when sync() fails, and for unsynced native-token age writes.
+// Visibility and durability boundary tests across commit/sync paths.
 
 #include <gtest/gtest.h>
 #include <unistd.h>
@@ -54,6 +52,7 @@
 #include "hogd/hog_db/status.h"
 #include "hogd/ramdb/constants.h"
 #include "hogd/ramdb/db.h"
+#include "hogd/rust/ramdb_ffi/bindings.h"
 #include "hogd/storage_cost/storage_cost_model.h"
 #include "x23/cleanup.h"
 #include "x23/serialize.h"
@@ -235,8 +234,8 @@ struct CommitHarness {
   }
 };
 
-// Captures Engine A's behavior while commit_block() has released
-// CommitPublicationGuard and updated tip_ to height 1, but sync() is paused.
+// Checks live visibility while commit_block() has published tip_ but sync() is
+// paused.
 class CommitSyncBoundaryTest : public ::testing::TestWithParam<RamdbBackend> {};
 
 std::string
@@ -369,10 +368,7 @@ TEST_P(CommitSyncBoundaryTest, PausedSyncServesPublishedHeightAndLiveRows)
   EXPECT_EQ(commit_res.result(), DbSchedResult::DbSchedResultOK);
 }
 
-// Captures Engine A's behavior when sync() fails with kIO:
-// - dbsched_commit_snapshot returns DbSchedResultError (never OK),
-// - in-process live state & tip were already advanced before sync() ran,
-// - after closing, restarting from disk recovers cleanly to height 0 (LSN 1).
+// Failed sync() rejects the commit RPC; restart recovers the prior height.
 TEST_P(CommitSyncBoundaryTest,
        FailedSyncRejectsRpcAndRestartRecoversPriorHeight)
 {
@@ -390,7 +386,7 @@ TEST_P(CommitSyncBoundaryTest,
       h.sched->dbsched_commit_snapshot(block1_id, make_consensus_value(1))();
   EXPECT_EQ(commit_res.result(), DbSchedResult::DbSchedResultError);
 
-  // Engine A already updated live tip and live map before sync() ran.
+  // Live tip and map were already updated before sync() ran.
   EXPECT_EQ(h.ctx->get_tip().value.proposal_header.block_height, 1);
   auto live_bal = h.ctx->get_db().read_address_balance(addr);
   ASSERT_TRUE(live_bal.has_value());
@@ -419,11 +415,8 @@ TEST_P(CommitSyncBoundaryTest,
   EXPECT_EQ(*rec_bal, int128_t{1000});
 }
 
-// Captures Engine A's unsynced native-token age write visibility:
-// - age writes never call sync() (so restarting before the next block recovers
-//   LSN 1 and the prior age row),
-// - live reads immediately observe the updated age row,
-// - committing block 1 persists the pending age write under LSN 2 (not LSN 3).
+// Native-token age writes are visible live immediately and persist with the
+// next block commit.
 TEST_P(CommitSyncBoundaryTest, UnsyncedAgeWritesVisibleImmediatelyWithoutCommit)
 {
   const ContractAddress addr = make_addr(3);
@@ -527,7 +520,7 @@ TEST_P(CommitSyncBoundaryTest, LargestValidRecordsRoundtripAcrossBackends)
   ASSERT_GT(max_inline_len, 0U);
   ASSERT_TRUE(Database::item_fits(code_key_len, max_inline_len));
   ASSERT_FALSE(Database::item_fits(code_key_len, max_inline_len + 1));
-  EXPECT_TRUE(RustRamdb::item_fits(code_key_len, max_inline_len));
+  EXPECT_TRUE(ramdb_ffi_item_fits(code_key_len, max_inline_len));
 
   const std::vector<std::byte> inline_code = make_pattern(max_inline_len, 0x3A);
   const std::vector<std::byte> chunked_code =
@@ -605,9 +598,8 @@ INSTANTIATE_TEST_SUITE_P(Backends, CommitSyncBoundaryTest,
                                            RamdbBackend::kRust),
                          backend_param_name);
 
-// Verifies that on Engine B (Rust ramdb), a partial-batch failure inside
-// apply_partitions() permanently poisons the database so partial block writes
-// can never commit under a later LSN, and reopening recovers the prior height.
+// A partial-batch failure inside apply_partitions() poisons the Rust handle so
+// partial writes cannot commit; reopen recovers the prior height.
 TEST(CommitSyncBoundaryRustTest, MidApplyPartialBatchFailurePoisonsRustBackend)
 {
   const ContractAddress addr = make_addr(4);
@@ -685,9 +677,8 @@ TEST(CommitSyncBoundaryRustTest, MidApplyPartialBatchFailurePoisonsRustBackend)
   EXPECT_EQ(*rec_bal, int128_t{1000});
 }
 
-// Verifies that throwing a C++ exception inside get_each_parallel() on Engine B
-// never unwinds across extern C (panic = abort), drains WorkerPool::JobScope
-// cleanly, and rethrows the exception on both live reader and read-only paths.
+// Exceptions thrown inside get_each_parallel() callbacks do not unwind across
+// extern "C" and are rethrown on both live and read-only paths.
 TEST(CommitSyncBoundaryRustTest,
      ScanCallbackExceptionPropagatesCleanlyAcrossFfi)
 {
@@ -722,20 +713,18 @@ TEST(CommitSyncBoundaryRustTest,
                ScanSentinelError);
 }
 
-// Covers Phase 3C startup verification and rollback on Engine B:
-// - parse_ramdb_backend / ramdb_backend_name helpers
-// - verify_recoverable on a not-yet-created directory returns LSN 0 and
-//   open_writable_at_verified_lsn creates it cleanly
-// - torn trailing WAL bytes are reported by verify_recoverable, rejected on
-//   TOCTOU LSN mismatch, and cleanly truncated by recover_to_height + reopen
+// Startup verification, torn-tail recovery, and rollback on the Rust backend.
 TEST(CommitSyncBoundaryRustTest,
      VerifyRecoverableHandlesFreshDirTornTailMismatchAndRollback)
 {
-  EXPECT_EQ(parse_ramdb_backend("cpp"), RamdbBackend::kCpp);
-  EXPECT_EQ(parse_ramdb_backend("rust"), RamdbBackend::kRust);
-  EXPECT_FALSE(parse_ramdb_backend("invalid").has_value());
-  EXPECT_EQ(ramdb_backend_name(RamdbBackend::kCpp), "cpp");
-  EXPECT_EQ(ramdb_backend_name(RamdbBackend::kRust), "rust");
+  EXPECT_EQ(RustRamdb::parse_backend("cpp"), RamdbBackend::kCpp);
+  EXPECT_EQ(RustRamdb::parse_backend("rust"), RamdbBackend::kRust);
+  EXPECT_FALSE(RustRamdb::parse_backend("invalid").has_value());
+  EXPECT_EQ(RustRamdb::resolve_backend(RamdbBackend::kCpp), RamdbBackend::kCpp);
+  EXPECT_EQ(RustRamdb::resolve_backend(RamdbBackend::kRust),
+            RamdbBackend::kRust);
+  EXPECT_EQ(RustRamdb::backend_name(RamdbBackend::kCpp), "cpp");
+  EXPECT_EQ(RustRamdb::backend_name(RamdbBackend::kRust), "rust");
 
   // 1. Fresh non-existent directory -> verify_recoverable returns LSN 0.
   auto tmp_root = Directory::open_temporary();
@@ -901,10 +890,8 @@ TEST(CommitSyncBoundaryRustTest,
   ASSERT_TRUE(lsn.has_value());
   EXPECT_EQ(*lsn, 1U);
 
-  // Multi-partition partial failure poisons the handle so subsequent sync and
-  // empty apply_partitions fail loudly. Putting the valid op ahead of the
-  // oversized op in fail_vecs[0] guarantees at least one mutation enters the
-  // epoch before TooBig regardless of worker scheduling.
+  // Put a valid op ahead of the oversized op in fail_vecs[0] so at least one
+  // mutation enters the epoch before kTooBig, poisoning the handle.
   std::vector<std::byte> good_buf, huge_buf, peer_buf;
   const std::string huge_val(16U * 1024U * 1024U, 'X');
   std::vector<std::vector<MaterializedChange>> fail_vecs(2);

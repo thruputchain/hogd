@@ -16,6 +16,6 @@ namespace hogd {
 // snapshot, because ramdb deletes the log files that a snapshot covers.
 bool recover_to_height(std::string_view path, std::size_t ram_bytes,
                        BlockHeight height,
-                       RamdbBackend backend = default_ramdb_backend());
+                       RamdbBackend backend = RustRamdb::default_backend());
 
 } // namespace hogd

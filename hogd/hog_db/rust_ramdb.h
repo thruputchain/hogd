@@ -8,8 +8,10 @@
 #include <optional>
 #include <span>
 #include <string_view>
+#include <variant>
 #include <vector>
 
+#include "hogd/base/cli.h"
 #include "hogd/base/span.h"
 #include "hogd/base/worker_pool.h"
 #include "hogd/hog_db/materialized_change.h"
@@ -26,24 +28,26 @@ enum class RamdbBackend {
   kRust,
 };
 
-// Returns the configured backend from HOGD_RAMDB_BACKEND ("cpp" or "rust").
-// Defaults to kCpp when unset or empty; panics on unknown values so typos
-// cannot silently fall back to the other engine.
-RamdbBackend default_ramdb_backend();
-
-// Parses "cpp" or "rust" into RamdbBackend, or returns std::nullopt.
-std::optional<RamdbBackend> parse_ramdb_backend(std::string_view value);
-
-// Returns "cpp" or "rust".
-std::string_view ramdb_backend_name(RamdbBackend backend);
-
-// Converts a RamdbStatus error code into a HogDbError.
-HogDbError rust_status_to_hog_db_error(RamdbStatus st);
-
 // RAII wrapper around Rust ramdb's RamdbWriter + RamdbLatestReader (writable
 // mode) or RamdbReadOnly (read-only historical LSN mode).
 class RustRamdb {
 public:
+  static constexpr std::string_view kInvalidStorageEngineMessage =
+      "--storage-engine must be 'cpp' or 'rust'";
+
+  // Returns the configured backend from HOGD_RAMDB_BACKEND ("cpp" or "rust").
+  // Defaults to kCpp when unset or empty; panics on unknown values.
+  static RamdbBackend default_backend();
+
+  static std::optional<RamdbBackend> parse_backend(std::string_view value);
+
+  static RamdbBackend parse_backend_arg(std::string_view value, char *argv[],
+                                        UsageFn usage);
+
+  static RamdbBackend resolve_backend(std::optional<RamdbBackend> cli_backend);
+
+  static std::string_view backend_name(RamdbBackend backend);
+
   static HogDbStatus<std::unique_ptr<RustRamdb>>
   open(std::string_view path, size_t heap_size, int bucket_order = 0,
        size_t log_file_size_threshold = kDiskLogFileThreshold);
@@ -63,11 +67,6 @@ public:
   static HogDbStatus<uint64_t>
   verify_recoverable(std::string_view path,
                      uint64_t *out_torn_tail_bytes = nullptr);
-
-  static bool item_fits(size_t key_len, size_t value_len)
-  {
-    return ramdb_ffi_item_fits(key_len, value_len);
-  }
 
   ~RustRamdb();
 
@@ -103,14 +102,18 @@ public:
                          WorkerPool &pool = WorkerPool::get_default_pool());
 
 private:
-  RustRamdb(RamdbWriter *writer, RamdbLatestReader *reader)
-    : writer_(writer), reader_(reader)
-  {}
-  explicit RustRamdb(RamdbReadOnly *ro) : ro_(ro) {}
+  struct Writable {
+    RamdbWriter *writer;
+    RamdbLatestReader *reader;
+  };
+  struct ReadOnly {
+    RamdbReadOnly *ro;
+  };
 
-  RamdbWriter *writer_{nullptr};
-  RamdbLatestReader *reader_{nullptr};
-  RamdbReadOnly *ro_{nullptr};
+  RustRamdb(RamdbWriter *writer, RamdbLatestReader *reader);
+  explicit RustRamdb(RamdbReadOnly *ro);
+
+  std::variant<Writable, ReadOnly> handle_;
 };
 
 } // namespace hogd

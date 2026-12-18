@@ -57,7 +57,7 @@ constexpr int128_t kDefaultBalance = 100;
 std::string db_path;
 RamdbBackend storage_engine = RamdbBackend::kCpp;
 size_t heap_bytes_override = 0;
-size_t num_blocks_flag = 1;
+size_t num_blocks = 1;
 
 void
 fail(HogDbError err)
@@ -356,7 +356,7 @@ Benchmark::run()
   BackgroundCommitWorker background_commit_worker(subscription_manager_,
                                                   nullptr);
 
-  for (size_t blk = 1; blk <= num_blocks_flag; ++blk) {
+  for (size_t blk = 1; blk <= num_blocks; ++blk) {
     double exec_sec = 0.0;
     double close_sec = 0.0;
     double apply_sec = 0.0;
@@ -1046,17 +1046,18 @@ main(int argc, char *argv[]) // NOLINT(bugprone-exception-escape)
       break;
     case 'e':
     {
-      auto parsed = hogd::parse_ramdb_backend(optarg);
+      auto parsed = hogd::RustRamdb::parse_backend(optarg);
       if (!parsed.has_value()) {
-        std::println("error: --storage-engine must be 'cpp' or 'rust'");
+        std::println("error: {}",
+                     hogd::RustRamdb::kInvalidStorageEngineMessage);
         return 1;
       }
       cli_storage_engine = parsed;
       break;
     }
     case 'b':
-      hogd::num_blocks_flag = std::stoul(optarg, nullptr, 0);
-      if (hogd::num_blocks_flag == 0) {
+      hogd::num_blocks = std::stoul(optarg, nullptr, 0);
+      if (hogd::num_blocks == 0) {
         std::println("error: --blocks must be >= 1");
         return 1;
       }
@@ -1074,18 +1075,15 @@ main(int argc, char *argv[]) // NOLINT(bugprone-exception-escape)
   }
   // NOLINTEND(misc-include-cleaner,modernize-use-designated-initializers)
 
-  if (hogd::num_blocks_flag > 1 &&
-      (cmd != "roundrobin_payments" || use_nonces)) {
+  if (hogd::num_blocks > 1 && (cmd != "roundrobin_payments" || use_nonces)) {
     std::println("error: --blocks > 1 is only supported for "
                  "roundrobin_payments without --nonces");
     return 1;
   }
 
-  hogd::storage_engine = cli_storage_engine.has_value()
-                             ? *cli_storage_engine
-                             : hogd::default_ramdb_backend();
+  hogd::storage_engine = hogd::RustRamdb::resolve_backend(cli_storage_engine);
   std::println("storage engine: {}",
-               hogd::ramdb_backend_name(hogd::storage_engine));
+               hogd::RustRamdb::backend_name(hogd::storage_engine));
 
   // RCQ benchmarks.
   if (cmd == "rcq" || cmd == "rcq_concurrent") {
