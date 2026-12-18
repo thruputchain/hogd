@@ -11,6 +11,7 @@
 #include "hogd/base/coropoll.h"
 #include "hogd/base/log.h"
 #include "hogd/base/types.h"
+#include "hogd/container/merkle/outbound_tree.h"
 #include "outbound_queue.hh"
 #include "rpc_types.hh"
 #include "transaction.hh"
@@ -64,6 +65,16 @@ TestEventAggregator::close_block(BlockID block_id, BlockHeight block_height)
   SHA256Hash root_hash{}; // TODO(geoff): Implement
   EventBlockResult result(RPCError::kRPCNone);
   result.roots().events_hash = root_hash;
+  OutboundTree outbound_tree;
+  if (auto block = outbound_messages_.find(block_id);
+      block != outbound_messages_.end()) {
+    for (const auto &[tx_id, messages] : block->second) {
+      for (const OutboundMessage &message : messages) {
+        outbound_tree.insert(message);
+      }
+    }
+  }
+  result.roots().outbound_hash = outbound_tree.root_hash(1);
   info("Closed block {}, height = {}", block_id, block_height);
   co_return result;
 }
