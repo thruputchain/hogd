@@ -45,6 +45,8 @@ syscalls:
     # Invoke recurses into Runtime::invoke, so it suspends wherever the child
     # invocation does.
     async: true
+  Return:
+    needs_gas: true
   BytestringGetLen:
     async: true
   BytestringGet:

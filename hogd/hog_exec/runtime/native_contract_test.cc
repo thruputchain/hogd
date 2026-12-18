@@ -258,6 +258,8 @@ static_assert(
 // Every NativeContractBuilder frame pays to decode its calldata before its
 // body runs: the consumers here take a 4-byte u32, the callers no arguments.
 constexpr GasAmount kDecodeU32Gas = NativeContractBuilder::decode_gas(4);
+// What Invoke charges to copy a serialized u32 of calldata.
+constexpr GasAmount kU32CopyGas = GasCost::guest_buffer_copy(4);
 constexpr GasAmount kDecodeNoArgsGas = NativeContractBuilder::decode_gas(0);
 
 TEST_F(NativeContractTest, GasCostsAccumulate)
@@ -309,7 +311,7 @@ TEST_F(NativeContractTest, GasCostsAccumulate)
         if (!r1_status.has_value()) {
           co_return InvokeError{InvokeErrorCode::Deterministic};
         }
-        if (g1 != 100 + kSyscallBaseCost + kDecodeU32Gas) {
+        if (g1 != 100 + kSyscallBaseCost + kU32CopyGas + kDecodeU32Gas) {
           co_return InvokeError{InvokeErrorCode::Deterministic};
         }
 
@@ -334,7 +336,7 @@ TEST_F(NativeContractTest, GasCostsAccumulate)
         if (!r2_status.has_value()) {
           co_return InvokeError{InvokeErrorCode::Deterministic};
         }
-        if (g2 != 200 + kSyscallBaseCost + kDecodeU32Gas) {
+        if (g2 != 200 + kSyscallBaseCost + kU32CopyGas + kDecodeU32Gas) {
           co_return InvokeError{InvokeErrorCode::Deterministic};
         }
 
@@ -359,7 +361,7 @@ TEST_F(NativeContractTest, GasCostsAccumulate)
         if (!r3_status.has_value()) {
           co_return InvokeError{InvokeErrorCode::Deterministic};
         }
-        if (g3 != 150 + kSyscallBaseCost + kDecodeU32Gas) {
+        if (g3 != 150 + kSyscallBaseCost + kU32CopyGas + kDecodeU32Gas) {
           co_return InvokeError{InvokeErrorCode::Deterministic};
         }
 
@@ -387,7 +389,7 @@ TEST_F(NativeContractTest, GasCostsAccumulate)
         if (!invoke_status.has_value()) {
           co_return InvokeError{InvokeErrorCode::Deterministic};
         }
-        if (g != 100 + 200 + 150 + (4 * kSyscallBaseCost) +
+        if (g != 100 + 200 + 150 + (4 * kSyscallBaseCost) + (3 * kU32CopyGas) +
                      (3 * kDecodeU32Gas) + kDecodeNoArgsGas) {
           co_return InvokeError{InvokeErrorCode::Deterministic};
         }
@@ -435,7 +437,7 @@ TEST_F(NativeContractTest, GasCostsAccumulate)
   auto res = handler.root_invoke()();
   ASSERT_TRUE(res.result_);
   ASSERT_EQ(res.gas_consumed_, 100 + 200 + 150 + (4 * kSyscallBaseCost) +
-                                   (3 * kDecodeU32Gas) +
+                                   (3 * kU32CopyGas) + (3 * kDecodeU32Gas) +
                                    (2 * kDecodeNoArgsGas));
 }
 
@@ -530,10 +532,11 @@ TEST_F(NativeContractTest, GasCostsAtBoundary)
 
   auto res = handler.root_invoke()();
   ASSERT_TRUE(res.result_);
-  // Each child's decode plus 255, each invoke's crossing, and the entry's own
-  // decode.
+  // Each child's decode plus 255, each invoke's crossing and calldata copy, and
+  // the entry's own decode.
   ASSERT_EQ(res.gas_consumed_, (2 * (kDecodeU32Gas + 255)) +
-                                   (2 * kSyscallBaseCost) + kDecodeNoArgsGas);
+                                   (2 * (kSyscallBaseCost + kU32CopyGas)) +
+                                   kDecodeNoArgsGas);
 }
 
 // NativeContract::invoke error-precedence lattice at exact gas exhaustion

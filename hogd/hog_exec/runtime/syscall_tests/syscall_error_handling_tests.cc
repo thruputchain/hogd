@@ -390,6 +390,10 @@ static_assert(!std::is_convertible_v<int32_t, WrappedGasAmount>);
 static_assert(!std::is_convertible_v<uint64_t, WrappedGasAmount>);
 static_assert(!std::is_convertible_v<GasAmount, WrappedGasAmount>);
 
+namespace {
+constexpr WrappedGasAmount kAmpleGas{1'000'000};
+} // namespace
+
 // Regression test for the bug in syscall_Return_inner where
 // the gas amount field was accidentally set to a cast of a (negative)
 // SyscallErrorCode instead of 0.
@@ -408,7 +412,7 @@ TEST_F(SyscallErrorHandlingTest, ReturnOversizedBufferGasIsZero)
   std::array<std::byte, 1025> oversized_buffer{};
 
   auto [status, gas] =
-      syscall_Return_inner(handler,
+      syscall_Return_inner(handler, kAmpleGas,
                            std::span<const std::byte>(oversized_buffer), false,
                            {});
 
@@ -422,8 +426,8 @@ TEST_F(SyscallErrorHandlingTest, ReturnOversizedBufferGasIsZero)
   auto _ = handler.finish_frame(InvokeStatus<void>{}, nullptr)();
 }
 
-// Test that syscall_Return_inner with a valid buffer returns 0 gas consumed
-TEST_F(SyscallErrorHandlingTest, ReturnValidBufferGasIsZero)
+// A valid Return pays for the bytes it copies into the frame output (#4949).
+TEST_F(SyscallErrorHandlingTest, ReturnValidBufferChargesForBytesCopied)
 {
   auto context = make_hog_exec_context();
   auto handler = make_new_system_call_handler(Transaction{}, *context);
@@ -437,15 +441,42 @@ TEST_F(SyscallErrorHandlingTest, ReturnValidBufferGasIsZero)
   std::array<std::byte, 10> valid_buffer{};
 
   auto [status, gas] =
-      syscall_Return_inner(handler, std::span<const std::byte>(valid_buffer),
-                           false, {});
+      syscall_Return_inner(handler, kAmpleGas,
+                           std::span<const std::byte>(valid_buffer), false, {});
 
   // The syscall should succeed with Return
   ASSERT_FALSE(status.has_value());
   ASSERT_EQ(status.error().code(), HostFnErrorCode::Return);
 
-  // The gas consumed must be 0
-  ASSERT_EQ(gas.get(), 0);
+  ASSERT_EQ(gas.get(), GasCost::guest_buffer_copy(valid_buffer.size()));
+
+  auto _ = handler.finish_frame(InvokeStatus<void>{}, nullptr)();
+}
+
+// A budget that cannot pay for the copy runs out of gas before the buffer is
+// copied or published.
+TEST_F(SyscallErrorHandlingTest, ReturnOutOfGasBeforeCopy)
+{
+  auto context = make_hog_exec_context();
+  auto handler = make_new_system_call_handler(Transaction{}, *context);
+
+  ASSERT_TRUE(handler
+                  .start_frame(kPlaceholderInvocation,
+                               std::to_underlying(InvokeFlag::None),
+                               ValidatedAuthTokens{})
+                  .has_value());
+
+  std::array<std::byte, 10> valid_buffer{};
+  const WrappedGasAmount remaining{
+      GasCost::guest_buffer_copy(valid_buffer.size())};
+
+  auto [status, gas] =
+      syscall_Return_inner(handler, remaining,
+                           std::span<const std::byte>(valid_buffer), false, {});
+
+  ASSERT_FALSE(status.has_value());
+  ASSERT_EQ(status.error().code(), HostFnErrorCode::OutOfGas);
+  ASSERT_EQ(gas.get(), remaining.get());
 
   auto _ = handler.finish_frame(InvokeStatus<void>{}, nullptr)();
 }
