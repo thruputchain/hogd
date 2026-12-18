@@ -1077,6 +1077,34 @@ TEST(Scheduler, CycleGroupsMovesNativeTokensBetweenBuckets)
   EXPECT_EQ(native_token_age.average_ages[kNativeTokenAgeGroupReceived], 0);
 }
 
+TEST(Scheduler, ReadyAccountsKeepsOneEntryPerAccount)
+{
+  const ContractAddress a = make_account_address(1);
+  const ContractAddress b = make_account_address(2);
+  Scheduler::ReadyAccounts ready;
+
+  EXPECT_TRUE(ready.insert({.average_native_token_age = 5, .account = a}));
+  EXPECT_FALSE(ready.insert({.average_native_token_age = 5, .account = a}));
+  EXPECT_TRUE(ready.insert({.average_native_token_age = 3, .account = b}));
+  // A new age replaces the account's entry and moves it in the order.
+  EXPECT_TRUE(ready.insert({.average_native_token_age = 1, .account = a}));
+  ASSERT_EQ(ready.size(), 2UL);
+  EXPECT_EQ(ready.begin()->account, a);
+  EXPECT_EQ(ready.begin()->average_native_token_age, 1UL);
+
+  // Erasing by account finds the entry whatever its age.
+  ready.erase(a);
+  ready.erase(a);
+  ASSERT_EQ(ready.size(), 1UL);
+  EXPECT_EQ(ready.begin()->account, b);
+
+  // Erasing a range also drops the erased accounts from the index.
+  ready.erase(ready.begin(), ready.end());
+  EXPECT_TRUE(ready.empty());
+  EXPECT_TRUE(ready.insert({.average_native_token_age = 3, .account = b}));
+  EXPECT_EQ(ready.size(), 1UL);
+}
+
 TEST(Scheduler, Single)
 {
   fib_client_t fib_client(MempoolTestInfra::kAccountAddresses[0]);
