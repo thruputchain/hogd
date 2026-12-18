@@ -230,10 +230,13 @@ private:
   // the directory that stores this database.
   Directory dir_;
 
-  // protects cv_, active_, run_expand_, run_compact_, and run_disk_cleanup_.
+  // protects cv_, active_, opened_, run_expand_, run_compact_, and
+  // run_disk_cleanup_.
   std::mutex lock_;
   std::condition_variable_any cv_;
   bool active_{true};
+  // set once open finishes recovery; until then only recovery expands the map.
+  bool opened_{false};
   bool run_expand_{false};
   bool run_compact_{false};
   bool run_disk_cleanup_{false};
