@@ -926,6 +926,49 @@ class GateTests(unittest.TestCase):
         self.assertEqual(status, 1)
         self.assertIn("storage/NNIntGetFirstTouch/16/1: not measured", out)
 
+    def test_a_referenced_cell_with_one_bad_repetition_is_still_checked(self):
+        """hog10's NNIntGetFirstTouch/1/65536: median 40.6 ms, CV 14.4%.
+
+        Every other row in that run sat under 0.5%. The cell is nearly all
+        keys, so its subtraction is no noisier than the row, and the median
+        the committed guard checks did not move.
+        """
+        cell = "frame/NNIntGetFirstTouch/16/4096"
+        key = "storage/NNIntGetFirstTouch/16/4096"
+        path = write_reference(self, reference_text(guardable_run()))
+        run = self.noisy(guardable_run(), cell, 0.144)
+        self.assertNotIn(f"guard {key} ", reference_text(run))
+        status, out = self.check(run, path)
+        self.assertEqual(status, 0, out)
+
+    def test_a_noisy_referenced_cell_that_regressed_still_fails(self):
+        cell = "frame/NNIntGetFirstTouch/16/4096"
+        path = write_reference(self, reference_text(guardable_run()))
+        run = self.noisy(guardable_run(), cell, 0.144)
+        for entry in run["benchmarks"]:
+            if entry["name"] == cell:
+                entry["real_time"] *= 4
+        status, out = self.check(run, path)
+        self.assertEqual(status, 1)
+        self.assertIn("storage/NNIntGetFirstTouch/16/4096: ", out)
+        self.assertNotIn("storage/NNIntGetFirstTouch/16/4096: not measured",
+                         out)
+
+    def test_a_noisy_referenced_cell_dominated_by_its_frames_fails(self):
+        """The keep bound is on the subtraction's error, not the row's CV.
+
+        At a 20% signal share an 8% CV is a 40% error in the per-key cost,
+        past GUARD_KEEP_MAX_CV, though the row's own CV is under it.
+        """
+        cell = "frame/NNIntGetFirstTouch/16/1"
+        text = reference_text(self.share_run(0.20))
+        self.assertIn("guard storage/NNIntGetFirstTouch/16/1 ", text)
+        path = write_reference(self, text)
+        run = self.noisy(self.share_run(0.20), cell, 0.08)
+        status, out = self.check(run, path)
+        self.assertEqual(status, 1)
+        self.assertIn("storage/NNIntGetFirstTouch/16/1: not measured", out)
+
     def test_a_moved_engine_fingerprint_fails(self):
         path = write_reference(self, reference_text(guardable_run()))
         run = guardable_run()

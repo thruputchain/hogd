@@ -175,8 +175,8 @@ GUARD_MAX_CV = 0.05
 # median, and stddev is not robust: one stalled repetition in nine can push a
 # row with a 0.2% CV to 14% while its median does not move. The median is what
 # is gated, and at this CV its error is a small fraction of GUARD_TOLERANCE.
-# Not applied to storage sweep cells. Those are subtractions, whose error
-# GUARD_KEEP_SIGNAL_SHARE already budgets against GUARD_MAX_CV.
+# A storage sweep cell is a subtraction, so for it the bound is applied to the
+# subtraction's error rather than to the row's CV: see storage_cell_error.
 GUARD_KEEP_MAX_CV = 0.25
 
 # The baseline every ratio is relative to: the median of the syscalls that do
@@ -1969,15 +1969,37 @@ def guard_cv(name, measured, sd):
     return dev.get("real_time", 0.0) / row["real_time"]
 
 
+def storage_cell_error(row_name, depth, keys, per_key, measured, sd):
+    """Relative error of a sweep cell's per-key cost, or None when unreadable.
+
+    The keys' cost is the iteration minus the frames-only baseline, so its
+    standard deviation is the two timings' stddevs combined, and its relative
+    error is that over the difference. With the keys most of the iteration
+    this is about the row's own CV; with the frames most of it, the CV over
+    the signal share -- the magnification GUARD_MIN_SIGNAL_SHARE describes.
+    """
+    dev = sd.get(row_name)
+    if not dev or not measured.get(row_name, {}).get("real_time"):
+        return None
+    push = sd.get(f"frame/Push/{depth}") or {}
+    signal = per_key * keys
+    if signal <= 0:
+        return None
+    return math.hypot(dev.get("real_time", 0.0),
+                      push.get("real_time", 0.0)) / signal
+
+
 def guardable(measured, sd, referenced=()):
     """Every quantity worth gating, as {key: ratio-to-baseline}.
 
     `referenced` is the set of guard keys a committed reference already
     carries. A storage cell in it is held to GUARD_KEEP_SIGNAL_SHARE rather
     than GUARD_MIN_SIGNAL_SHARE. A cell admitted just above the floor is then
-    not reported as unmeasured by a run that lands just below. Any other row
-    in it is held to GUARD_KEEP_MAX_CV rather than GUARD_MAX_CV, so a single
-    stalled repetition does not drop it.
+    not reported as unmeasured by a run that lands just below, and is kept
+    while the error of its subtraction (storage_cell_error) is within
+    GUARD_KEEP_MAX_CV. Any other row in it is held to GUARD_KEEP_MAX_CV rather
+    than GUARD_MAX_CV. Either way a single stalled repetition, which inflates
+    the stddev without moving the median, does not drop it.
 
     Four families. `syscall/<name>` is an entry row: the production path for
     one call, which is what a contract pays. `storage/<family>/<depth>/<keys>`
@@ -2024,15 +2046,24 @@ def guardable(measured, sd, referenced=()):
                 if per_key <= 0:
                     continue
                 row_name = f"frame/{family}/{depth}/{keys}"
-                cv = guard_cv(row_name, measured, sd)
-                if cv is None or cv > GUARD_MAX_CV:
-                    continue
                 key = f"storage/{family}/{depth}/{keys}"
-                floor = (GUARD_KEEP_SIGNAL_SHARE if key in referenced
-                         else GUARD_MIN_SIGNAL_SHARE)
                 iteration = measured[row_name]["real_time"]
-                if (per_key * keys) / iteration < floor:
-                    continue
+                share = (per_key * keys) / iteration
+                if key in referenced:
+                    # Kept on the error of what is gated, the subtraction,
+                    # not on the row's CV: one stalled repetition can take a
+                    # cell that is nearly all keys to a 14% CV while its
+                    # median, and so the per-key cost, does not move.
+                    error = storage_cell_error(row_name, depth, keys,
+                                               per_key, measured, sd)
+                    if (error is None or error > GUARD_KEEP_MAX_CV
+                            or share < GUARD_KEEP_SIGNAL_SHARE):
+                        continue
+                else:
+                    cv = guard_cv(row_name, measured, sd)
+                    if (cv is None or cv > GUARD_MAX_CV
+                            or share < GUARD_MIN_SIGNAL_SHARE):
+                        continue
                 guards[key] = per_key / baseline
     for family, entry in sorted(bytestring_summary(measured, sd).items()):
         for size, ns in entry["points"]:
