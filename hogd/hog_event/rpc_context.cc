@@ -22,6 +22,7 @@
 #include <tuple>
 #include <type_traits>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -955,6 +956,28 @@ EventRPCContext::reconcile_outbox_tip(BlockID block_id,
   if (!stable) {
     error("committed indexer outbox advanced during reconciliation: {}",
           stable.error());
+    co_return EventError{EventErrorCode::kInternal};
+  }
+
+  // Every file still needed has a claim by now: the retained records', the
+  // promoted tip's, and those of blocks in flight, which claim before they
+  // publish. lock_ keeps those blocks from moving while the directory is swept.
+  IndexerOutboxStatus<void> swept;
+  {
+    std::scoped_lock g(lock_);
+    std::unordered_set<BlockID> live_blocks;
+    for (const auto &entry : event_block_contexts_) {
+      live_blocks.insert(entry.first);
+    }
+    for (const auto &entry : block_operations_) {
+      live_blocks.insert(entry.first);
+    }
+    swept =
+        indexer_outbox_store_.remove_unclaimed_events_files(events_file_refs_,
+                                                            live_blocks);
+  }
+  if (!swept) {
+    error("failed to remove unclaimed events files: {}", swept.error());
     co_return EventError{EventErrorCode::kInternal};
   }
 
