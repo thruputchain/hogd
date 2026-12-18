@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <type_traits>
+#include <vector>
 
 #include "hogd/base/compiler.h"
 #include "hogd/base/types.h"
@@ -51,6 +52,10 @@ public:
   // overlaps it may or may not be included. A large tree is hashed on the
   // default WorkerPool when num_threads is more than one.
   OutboundHash root_hash(size_t num_threads) const;
+
+  // The tree's leaves: every message, once, in ascending order. Nothing may
+  // insert during the call.
+  OutboundMessageBatch leaves() const;
 
   // Removes every message and keeps the memory. Nothing else may use the
   // tree during the call.
@@ -102,6 +107,11 @@ private:
 
   // Allocates the entry for message, with its leaf ready to publish.
   Entry *new_entry(const OutboundMessage &message, const Key &key);
+
+  // The leaves, in ascending order of their messages.
+  std::vector<const Leaf *> sorted_leaves() const;
+  // The message whose key is key.
+  static OutboundMessage to_message(const Key &key);
 
   BumpAllocator<Entry> allocator_;
   // Read by every insert and written by almost none, so kept off the lines

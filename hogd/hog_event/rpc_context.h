@@ -130,7 +130,13 @@ public:
 private:
   enum class BlockOperation { kOpening, kClosing, kCommitting, kAbandoning };
 
-  // Tears down a settled block's context.  Caller holds lock_.
+#ifdef NDEBUG
+  using mutex_type = std::mutex;
+#else
+  using mutex_type = ThreadCheckedMutex<std::mutex>;
+#endif
+
+  // Tears down a settled block's context.
   //
   // Returns the block's events file descriptor, if it still has one, for the
   // caller to close after releasing lock_ (see close_events_file_async).  The
@@ -140,18 +146,20 @@ private:
   // milliseconds of filesystem work, which must not happen under the lock
   // every open_block() waits on.
   [[nodiscard]] x23::UniqueFd gc_context_internal(
+      std::scoped_lock<mutex_type> const & /*unused*/,
       std::unordered_map<BlockID, PerThreadARC<EventBlockContext>>::iterator
           it);
   // Closes [events_file] on a thread outside the pool, since the close can
   // block for milliseconds; see ThreadPool::async.
   static x23::Detached close_events_file_async(x23::UniqueFd events_file);
 
-  // Records that a block published its events file under [hash].  Caller holds
-  // lock_.
-  void retain_events_file(SHA256Hash const &hash);
+  // Records that a block published its events file under [hash].
+  void retain_events_file(std::scoped_lock<mutex_type> const & /*unused*/,
+                          SHA256Hash const &hash);
   // Drops one block's claim on [hash], unlinking the file when the last one
-  // goes away.  Caller holds lock_.
-  void release_events_file(SHA256Hash const &hash);
+  // goes away.
+  void release_events_file(std::scoped_lock<mutex_type> const & /*unused*/,
+                           SHA256Hash const &hash);
 
   // Bumps indexer_publications_ and schedules its waiters. The tail path
   // calls it under outbox_commit_lock_ so a handler's sample and commit's bump
@@ -172,12 +180,6 @@ private:
                               PerThreadARC<EventBlockContext> *context,
                               bool shutdown);
 
-#ifdef NDEBUG
-  using mutex_type = std::mutex;
-#else
-  using mutex_type = ThreadCheckedMutex<std::mutex>;
-#endif
-
   // Never held across a co_await; ThreadCheckedMutex checks in debug builds.
   mutex_type lock_;
   // Orders each commit after the previous commit's background sync. Held for
@@ -195,7 +197,8 @@ private:
   std::unordered_map<BlockID, PerThreadARC<EventBlockContext>>
       event_block_contexts_;
   std::unordered_map<BlockID, BlockOperation> block_operations_;
-  // Live claims on each published <event root>.events file, guarded by lock_.
+  // Live claims on each published <event root>.events file and the
+  // <event root>.outbound file beside it, guarded by lock_.
   //
   // The name is content-addressed, so it is shared by every block with the
   // same event root -- all empty blocks, at every height, and any two

@@ -161,6 +161,20 @@ public:
     return std::string(work_directory) + "/" +
            encode_hex(std::as_bytes(std::span(hash))) + ".events";
   }
+  static std::string temp_outbound_filename(std::string_view work_directory,
+                                            BlockID block_id)
+  {
+    return std::string(work_directory) + "/" + std::to_string(block_id) +
+           ".outbound_temp";
+  }
+  // The block's outbound messages, beside its events file and under the same
+  // event root.
+  static std::string final_outbound_filename(std::string_view work_directory,
+                                             SHA256Hash hash)
+  {
+    return std::string(work_directory) + "/" +
+           encode_hex(std::as_bytes(std::span(hash))) + ".outbound";
+  }
 
   // Creates this block's temp events file, <block_id>.events_temp, and
   // returns it open for writing.  Fail-stops on any error.
@@ -222,7 +236,7 @@ public:
   // into the consensus event trie.
   //
   // [outbound] is the transaction's outbound messages, for the block's
-  // outbound tree. They are not written to the events file.
+  // outbound tree, which finish_file() writes beside the events file.
   x23::MaybeAsync<bool> add_event(const TxEventLog &event,
                                   const ProposedTransaction &body,
                                   std::span<const OutboundMessage> outbound);
@@ -313,6 +327,10 @@ private:
   // authority.  EventRPCContext refcounts the name across live block contexts
   // and reclaims it when the last holder is torn down.
   void publish_file(x23::CoroGuard const & /*unused*/, SHA256Hash const &hash);
+  // Writes the outbound tree's leaves as <event root>.outbound the same way: a
+  // temp file of this block's, then a link that keeps a file already there.
+  void publish_outbound_file(x23::CoroGuard const & /*unused*/,
+                             SHA256Hash const &hash);
 
   static x23::ThreadPool &get_threadpool()
   {

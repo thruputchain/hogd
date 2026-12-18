@@ -28,6 +28,8 @@
 #include "hogd/base/test.h"
 #include "hogd/base/types.h"
 #include "hogd/base/xdr_util.h"
+#include "hogd/container/merkle/outbound_tree.h"
+#include "hogd/container/merkle/outbound_tree_test_util.h"
 #include "hogd/crypto/crypto.h"
 #include "hogd/hog_event/event_block_context.h"
 #include "hogd/hog_event/indexer_outbox.h"
@@ -35,6 +37,7 @@
 #include "hogd/xdr/protocol_token.h"
 #include "indexer.hh"
 #include "indexer_payload_validation.h"
+#include "outbound_queue.hh"
 #include "parallel.hh"
 #include "proposal.hh"
 #include "proposal_hash.h"
@@ -169,6 +172,7 @@ make_committed_with_proposal(BlockHeight height,
   auto txs_root = compute_indexer_txs_root(bodies);
   CHECK(txs_root.has_value());
   value.proposal_header.txs_hash = *txs_root;
+  value.proposal_header.outbound_hash = OutboundTree().root_hash(1);
   value.proposal_header.block_timepoint = 100 + height;
   value.proposal_txs_hash = proposal_txs_compatibility_hash(proposal_txs);
   return IndexerOutboxCommittedPayload{
@@ -213,7 +217,8 @@ make_committed_payload_golden_fixture()
   value.proposal_header.storage_hash.fill(0);
   value.proposal_header.storage_hash[0] = 0x90;
   value.proposal_header.storage_hash[31] = 0xaf;
-  value.proposal_header.outbound_hash.fill(0);
+  // No outbound messages: the empty tree's root.
+  value.proposal_header.outbound_hash = OutboundTree().root_hash(1);
   value.upgrades = {{0xde, 0xad, 0xbe, 0xef}, {1, 2, 3}};
 
   TxEventLog event{};
@@ -1206,12 +1211,12 @@ TEST_F(IndexerOutboxTest, CommittedPayloadXdrMatchesCrossLanguageGolden)
   const x23::Buf encoded = x23::serialize(payload);
   // Shared with thruput-protocol-go's payload golden. It covers the payload's
   // XDR and the fixture's proposal_txs_hash, so it moves when either does.
-  constexpr size_t kExpectedByteLength = 620;
-  const SHA256Hash kExpectedDigest{0x46, 0xe9, 0x00, 0xd8, 0x8a, 0x74, 0x90,
-                                   0x3e, 0xcf, 0xe9, 0x82, 0x48, 0x6c, 0x51,
-                                   0x13, 0x45, 0x5f, 0xfa, 0xac, 0x93, 0x50,
-                                   0xde, 0xeb, 0x92, 0x7e, 0x27, 0x10, 0xbc,
-                                   0xc4, 0xad, 0xb7, 0x75};
+  constexpr size_t kExpectedByteLength = 624;
+  const SHA256Hash kExpectedDigest{0xde, 0x9c, 0x9d, 0x6f, 0x71, 0x32, 0xc8,
+                                   0xde, 0x37, 0x80, 0x8f, 0x5b, 0xc5, 0x8b,
+                                   0xff, 0x22, 0x05, 0x97, 0x53, 0x95, 0x66,
+                                   0x94, 0x5f, 0xcb, 0x03, 0xcc, 0x0a, 0x59,
+                                   0xdd, 0x90, 0x31, 0xc0};
 
   EXPECT_EQ(encoded.size(), kExpectedByteLength);
   EXPECT_EQ(sha256(encoded), kExpectedDigest);
@@ -1735,6 +1740,10 @@ TEST_F(IndexerOutboxTest,
   ProposedTransaction body = make_body(1);
   IndexerOutboxCommittedPayload payload =
       make_committed(1, {body}, {make_event(body, 1)});
+  payload.outbound_messages = {filled_message(0x01, 0xa0)};
+  OutboundTree tree;
+  tree.insert(payload.outbound_messages[0]);
+  payload.consensus_value.proposal_header.outbound_hash = tree.root_hash(1);
   IndexerCommittedBlock block = *make_indexer_committed_block(payload);
   IndexerOutboxOrigin origin{.protocol = version::kHogdProtocol(),
                              .first_height = 1};
@@ -1748,18 +1757,22 @@ TEST_F(IndexerOutboxTest,
   const x23::Buf actual_record = x23::make_record(reply, result);
   auto measured = indexer_event_pull_rpc_record_size_for_parts(
       x23::xdr_size(payload.consensus_value), x23::xdr_size(payload.event_logs),
-      x23::xdr_size(payload.tx_bodies));
+      x23::xdr_size(payload.tx_bodies),
+      x23::xdr_size(payload.outbound_messages));
   ASSERT_TRUE(measured.has_value()) << measured.error();
   EXPECT_EQ(*measured, actual_record.size());
 
-  const size_t fixed = *indexer_event_pull_rpc_record_size_for_parts(0, 0, 0);
+  const size_t fixed =
+      *indexer_event_pull_rpc_record_size_for_parts(0, 0, 0, 0);
   const size_t large_event_bytes = kMaxIndexerEventPullRpcRecordBytes - fixed;
   auto max_minus_one =
-      indexer_event_pull_rpc_record_size_for_parts(0, large_event_bytes - 1, 0);
+      indexer_event_pull_rpc_record_size_for_parts(0, large_event_bytes - 1, 0,
+                                                   0);
   auto at_max =
-      indexer_event_pull_rpc_record_size_for_parts(0, large_event_bytes, 0);
+      indexer_event_pull_rpc_record_size_for_parts(0, large_event_bytes, 0, 0);
   auto overflow =
-      indexer_event_pull_rpc_record_size_for_parts(0, large_event_bytes + 1, 0);
+      indexer_event_pull_rpc_record_size_for_parts(0, large_event_bytes + 1, 0,
+                                                   0);
   ASSERT_TRUE(max_minus_one.has_value()) << max_minus_one.error();
   ASSERT_TRUE(at_max.has_value()) << at_max.error();
   EXPECT_EQ(*max_minus_one, kMaxIndexerEventPullRpcRecordBytes - 1);
@@ -1915,6 +1928,32 @@ TEST_F(IndexerOutboxTest, CommittedValidationRejectsDuplicateTransactionHash)
   ASSERT_FALSE(result.has_value());
   EXPECT_NE(result.error().find("duplicate"), std::string::npos)
       << result.error();
+}
+
+// The batch holds the messages the header's outbound root commits to.
+TEST_F(IndexerOutboxTest, CommittedValidationChecksOutboundMessages)
+{
+  ProposedTransaction body = make_body(13);
+  auto payload = make_committed(21, {body}, {make_event(body, 0xcc)});
+  payload.outbound_messages = {filled_message(0x01, 0xa0),
+                               filled_message(0x02, 0xa0)};
+  OutboundTree tree;
+  for (const OutboundMessage &message : payload.outbound_messages) {
+    tree.insert(message);
+  }
+  payload.consensus_value.proposal_header.outbound_hash = tree.root_hash(1);
+  ASSERT_TRUE(validate_indexer_committed_payload(payload).has_value());
+
+  auto missing = payload;
+  missing.outbound_messages.pop_back();
+  auto extra = payload;
+  extra.outbound_messages.push_back(filled_message(0x03, 0xa0));
+  for (const auto &invalid : {missing, extra}) {
+    auto result = validate_indexer_committed_payload(invalid);
+    ASSERT_FALSE(result.has_value());
+    EXPECT_NE(result.error().find("outbound root"), std::string::npos)
+        << result.error();
+  }
 }
 
 } // namespace
