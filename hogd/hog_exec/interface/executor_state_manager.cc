@@ -9,7 +9,6 @@
 #include "exec_result.hh"
 #include "ffi_enums.hh"
 #include "hogd/base/log.h"
-#include "hogd/base/wstats_log.h"
 #include "hogd/base/perthread_arc.h"
 #include "hogd/hog_exec/common/status.h"
 #include "hogd/hog_exec/components/execution_mode.h"
@@ -72,7 +71,6 @@ ExecutorStateManager::open_block(BlockID new_block_id, ExecutionMode mode,
     }
   }
   trace("Opened block {} in mode {}", new_block_id, mode);
-  log_wstats("exec_open", new_block_id);
   co_return ExecResult::ExecResultOK;
 }
 
@@ -96,7 +94,6 @@ x23::Async<ExecResult>
 ExecutorStateManager::remove_block(BlockID block_id)
 {
   trace("Removing block {}", block_id);
-  log_wstats("exec_finish", block_id);
   PerThreadARC<ExecutorContext> *ctx = nullptr;
   {
     std::scoped_lock g(active_blocks_lock_);

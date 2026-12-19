@@ -8,7 +8,6 @@
 #include <cstring>
 #include <exception>
 #include <filesystem>
-#include <fstream>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -250,21 +249,8 @@ public:
     close(stderr_fd);
 
     // Start thread to wait for child process
-    waitpid_thread_ = std::jthread(
-        [pid, this, out = stdout_template, err = stderr_template]() {
-          wait_for_child_process(pid);
-          // EXPERIMENT ONLY (metrics_history#1243): relay the child's
-          // write-path counters, which otherwise stay in its temp files.
-          for (const std::string &path : {out, err}) {
-            std::ifstream in(path);
-            std::string line;
-            while (std::getline(in, line)) {
-              if (auto pos = line.find("WSTATS where="); pos != line.npos) {
-                info("child={} {}", pid, std::string_view(line).substr(pos));
-              }
-            }
-          }
-        });
+    waitpid_thread_ =
+        std::jthread([pid, this]() { wait_for_child_process(pid); });
 
     info("forked process: {}", pid);
     return LaunchMetadata{

@@ -16,7 +16,6 @@
 #include "exec_sched.hh"
 #include "hogd/base/coropoll.h"
 #include "hogd/base/log.h"
-#include "hogd/base/wstats_log.h"
 #include "hogd/base/types.h"
 #include "hogd/base/xdr_util.h"
 #include "hogd/hog_exec/bench/common_bench_state.h"
@@ -126,7 +125,6 @@ run_block(x23::XdrVec<SignedTransaction> const *txs,
   x23::XdrVec<NondeterministicProposalData> nominations(txs->size());
 
   auto start_coros_time = x23::fastclock::now();
-  log_wstats("runner_middle_start", current_block_number);
 
   // make sure any destructors are run during the measured inner loop
   {
@@ -140,7 +138,6 @@ run_block(x23::XdrVec<SignedTransaction> const *txs,
   }
 
   auto end_coros_time = x23::fastclock::now();
-  log_wstats("runner_middle_end", current_block_number);
   double elapsed_time = (end_coros_time - start_coros_time).count();
   auto inner_tps = txs->size() * 1'000'000'000.0 / elapsed_time;
   close_block(db_sched_client, event_sched_client, one_client_per_executor,

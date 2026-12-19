@@ -192,7 +192,6 @@ RpcStreamImpl::reader(SLOC_ARG0)
       break;
     }
     if (msg.body.mtype() == REPLY) {
-      wstats().add(kWsRepliesRecv);
       auto cs = cstate_.take();
       auto cb = cs->xidmap_.take(msg.xid);
       if (!cb)
@@ -203,29 +202,12 @@ RpcStreamImpl::reader(SLOC_ARG0)
       // to resume the client directly.
       //
       // cp_->pool_.make_callback(cb, RecordRef{...});
-      {
-        const uint64_t ws_t0 = wstats_now_ns();
-        ++wstats_in_reader;
-        cb(RecordRef{whole ? whole : in.chunk(), b});
-        --wstats_in_reader;
-        const uint64_t dt = wstats_now_ns() - ws_t0;
-        wstats().add(kWsReaderCbNs, dt);
-        wstats().max(kWsMaxReaderCbNs, dt);
-      }
+      cb(RecordRef{whole ? whole : in.chunk(), b});
     }
     else if (msg.body.mtype() == CALL) {
-      wstats().add(kWsCallsRecv);
       rpc_msg res;
       if (RpcService *s = srvmap_.lookup(msg, &res)) {
-        const uint64_t ws_t0 = wstats_now_ns();
-        ++wstats_in_reader;
         auto awaitable = s->serve(msg, {b.subspan(hdrbytes), bufend});
-        --wstats_in_reader;
-        {
-          const uint64_t dt = wstats_now_ns() - ws_t0;
-          wstats().add(kWsReaderServeNs, dt);
-          wstats().max(kWsMaxReaderServeNs, dt);
-        }
         // Only spawn another coroutine if result not already available
         decltype(auto) awaiter = detail::get_awaiter(awaitable);
         if (awaiter.await_ready())

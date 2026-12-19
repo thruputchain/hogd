@@ -25,7 +25,6 @@
 #include "x23/uiobuf.h"
 #include "x23/utility.h"
 #include "x23/vec.h"
-#include "x23/wstats.h"
 
 namespace x23 {
 
@@ -51,43 +50,17 @@ Errno
 WriteBuffer::Service::go()
 {
   wb_->want_write_ = true;
-  wstats().add(kWsFlushCalls);
-  if (!lk_.try_lock()) {
-    wstats().add(kWsFlushBusy);
+  if (!lk_.try_lock())
     return 0;
-  }
-  // Time this thread spends as the connection's writer before go() returns.
-  struct ServiceTimer {
-    uint64_t t0 = wstats_now_ns();
-    uint64_t works0 = wstats().v[kWsGetWorks].load(std::memory_order_relaxed);
-    ~ServiceTimer()
-    {
-      auto &ws = wstats();
-      const uint64_t dt = wstats_now_ns() - t0;
-      ws.add(kWsServiceNs, dt);
-      ws.max(kWsMaxServiceNs, dt);
-      ws.max(kWsMaxServiceBatches,
-             ws.v[kWsGetWorks].load(std::memory_order_relaxed) - works0);
-      if (wstats_in_reader > 0) {
-        ws.add(kWsServiceInReader);
-        ws.add(kWsServiceInReaderNs, dt);
-        ws.max(kWsMaxServiceInReaderNs, dt);
-      }
-    }
-  } service_timer;
   get_work();
   auto &work = wb_->work_;
-  if (work.empty())
-    wstats().add(kWsEmptyWorks);
   // Try writing once before allocating coroutine
   if (work.empty() && !work_needed())
     return 0;
   if (auto err = write(work))
     return err;
-  if (!work.empty() || work_needed()) {
-    wstats().add(kWsWorkers);
+  if (!work.empty() || work_needed())
     worker(std::move(*this));
-  }
   return 0;
 }
 
@@ -101,8 +74,6 @@ WriteBuffer::Service::worker(Service self)
   Defer _unlock([&lk = self.lk_] { lk = {}; });
   for (;;) {
     while (!work.empty()) {
-      if (self.tok_)
-        wstats().add(kWsWriteWaits);
       if (self.tok_ && co_await self.cp_->write_wait(self.tok_)) {
         work.clear();
         co_return;
@@ -219,15 +190,6 @@ CoroPoll::ReadSome::attempt()
     return size_t((*r)(fd_.get(), buf_, len_));
 
   ssize_t n = ::read(fd_.get(), buf_, len_);
-  {
-    const int ws_errno = errno;
-    wstats().add(kWsReadAttempts);
-    if (n > 0)
-      wstats().add(kWsReadBytes, size_t(n));
-    else if (n < 0 && ws_errno == EAGAIN)
-      wstats().add(kWsReadEagains);
-    errno = ws_errno;
-  }
   if (detail::is_eagain(n))
     // The flush is up to await_ready(), which must first tell writers
     // not to delay.
@@ -293,7 +255,6 @@ CoroPoll::awrite(BorrowedFd fd, Buf data)
   auto w = get_writer(fd);
   if (!w)
     return EBADF;
-  wstats().add(kWsAwrites);
   return w->write(*this, fd, std::move(data));
 }
 
@@ -303,13 +264,10 @@ CoroPoll::dwrite(BorrowedFd fd, Buf data)
   auto w = get_writer(fd);
   if (!w)
     return EBADF;
-  wstats().add(kWsDwrites);
   if (Errno err = w->buffer(*this, fd, std::move(data)))
     return err;
-  if (w->waiting_for_read_) {
-    wstats().add(kWsDwriteFlushNow);
+  if (w->waiting_for_read_)
     return w->flush(*this, fd);
-  }
   return 0;
 }
 

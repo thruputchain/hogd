@@ -32,7 +32,6 @@
 #include "types.hh"
 
 #include "hogd/base/log.h"
-#include "hogd/base/wstats_log.h"
 #include "hogd/base/status.h"
 #include "hogd/base/types.h"
 #include "hogd/base/xdr_util.h" // IWYU pragma: keep
@@ -323,7 +322,6 @@ HogDbSchedRpc::dbsched_abandon_snapshot(BlockID id)
 DbBlockResult
 HogDbSchedRpc::dbsched_close_snapshot(BlockID id) // NOLINT
 {
-  log_wstats("db_close", id);
   if constexpr (is_debug_build()) {
     block_id_state_manager_.log_block_close(id);
   }

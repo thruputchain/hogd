@@ -32,7 +32,6 @@
 #include "event_rpc.hh"
 #include "hogd/base/coropoll.h"
 #include "hogd/base/log.h"
-#include "hogd/base/wstats_log.h"
 #include "hogd/base/perthread_arc.h"
 #include "hogd/base/time.h"
 #include "hogd/crypto/crypto.h"
@@ -298,7 +297,6 @@ EventRPCContext::open_block(BlockID block_id)
 x23::Async<EventStatus<EventBlockRoots>>
 EventRPCContext::close_block(BlockID block_id, BlockHeight block_height)
 {
-  log_wstats("event_close", block_id);
   if (!reserve_block_operation(block_id, BlockOperation::kClosing)) {
     co_return EventError{EventErrorCode::kBadBlockID};
   }

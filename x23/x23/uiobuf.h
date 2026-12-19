@@ -21,8 +21,6 @@
 #include <x23/fileio.h>
 #include <x23/utility.h>
 #include <x23/vec.h>
-#include <x23/wstats.h>
-#include <ctime>
 
 namespace x23 {
 
@@ -189,9 +187,6 @@ struct BufVec {
     for (auto &s : storage_)
       recycle(s.bytes_);
     storage_.clear();
-    // EXPERIMENT: release the dummy allocation that mimics the staging
-    // buffer a build without spare_ would free here.
-    Buf().swap(dummy_);
     nconsumed_ = 0;
     nbytes_ = 0;
   }
@@ -204,7 +199,6 @@ struct BufVec {
     swap(storage_, other.storage_);
     swap(data_, other.data_);
     swap(spare_, other.spare_);
-    swap(dummy_, other.dummy_);
     swap(nconsumed_, other.nconsumed_);
     swap(nbytes_, other.nbytes_);
   }
@@ -217,35 +211,16 @@ struct BufVec {
     const size_t nbytes = b.size() - offset;
     if (!nbytes)
       return;
-    auto &ws = wstats();
-    ws.add(kWsSmallAppends);
-    ws.add(kWsSmallBytes, nbytes);
     if (storage_.empty()) {
       auto &bytes = storage_.emplace_back().bytes_;
       bytes.swap(spare_);
-      // EXPERIMENT: same malloc/free pattern as without spare_ recycling.
-      if (bytes.capacity() && !dummy_.capacity())
-        dummy_.reserve(kStagingSize);
-      if (bytes.capacity())
-        ws.add(kWsSpareHits);
-      else {
-        ws.add(kWsStagingAllocs);
-        ws.add(kWsStagingAllocBytes, std::max(kStagingSize, nbytes));
-      }
-      const uint64_t ws_t0 = wstats_now_ns();
       bytes.reserve(std::max(kStagingSize, nbytes));
-      ws.add(kWsAppendNs, wstats_now_ns() - ws_t0);
     }
     else if (storage_.back().room() < nbytes) {
       // Read the capacity before emplace_back() changes back().
       const size_t cap = storage_.back().bytes_.capacity();
-      ws.add(kWsStagingAllocs);
-      ws.add(kWsStagingAllocBytes,
-             std::max(nbytes, std::min(kMaxStagingSize, 2 * cap)));
-      const uint64_t ws_t0 = wstats_now_ns();
       storage_.emplace_back().bytes_.reserve(
           std::max(nbytes, std::min(kMaxStagingSize, 2 * cap)));
-      ws.add(kWsAppendNs, wstats_now_ns() - ws_t0);
     }
     Storage &back = storage_.back();
     auto *p = back.copy(b.data() + offset, nbytes);
@@ -262,7 +237,6 @@ struct BufVec {
                 data_.back().iov_len) {
       back.iovnum_ = iovnum() - 1;
       data_.back().iov_len += nbytes;
-      ws.add(kWsCoalesces);
     }
     else {
       back.iovnum_ = iovnum();
@@ -279,8 +253,6 @@ struct BufVec {
       append(BufView(b), offset);
       return;
     }
-    wstats().add(kWsLargeAppends);
-    wstats().add(kWsLargeBytes, b.size() - offset);
     size_t backroom = 0;
     if (!storage_.empty())
       backroom = storage_.back().room();
@@ -333,26 +305,11 @@ struct BufVec {
     using enum IoResult;
     while (!data_.empty()) {
       auto iov{to_vec()};
-      auto &ws = wstats();
-      const uint64_t ws_t0 = wstats_now_ns();
-      const size_t ws_before = nbytes_;
       auto n =
           writev(fd.get(), iov.data(), std::min<size_t>(iov.size(), IOV_MAX));
-      const int ws_errno = errno;
-      ws.add(kWsWritevNs, wstats_now_ns() - ws_t0);
-      ws.add(kWsWritevCalls);
-      ws.add(kWsWritevIovs, std::min<size_t>(iov.size(), IOV_MAX));
-      if (n > 0) {
-        ws.add(kWsWritevBytes, size_t(n));
-        if (size_t(n) < ws_before)
-          ws.add(kWsWritevPartial);
-      }
-      errno = ws_errno;
       if (n < 0) {
-        if (errno == EAGAIN) {
-          ws.add(kWsEagains);
+        if (errno == EAGAIN)
           return kAgain;
-        }
         Errno ret;
         debug("writev(fd {}, niov {}): {}", fd.get(), iov.size(), ret);
         clear();
@@ -366,14 +323,12 @@ struct BufVec {
 private:
   // Keep one small staging buffer without retaining large RPC payloads.
   Buf spare_;
-  Buf dummy_; // EXPERIMENT ONLY
 
   void recycle(Buf &bytes)
   {
     if (!spare_.capacity() && bytes.capacity() == kStagingSize) {
       bytes.clear();
       bytes.swap(spare_);
-      wstats().add(kWsRecycles);
     }
   }
 
