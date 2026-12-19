@@ -6,7 +6,7 @@ edition = "2024"
 rust-version = "1.96"
 
 [dependencies]
-ramdb = "0.3.0"
+ramdb = "0.3.2"
 
 
 [lib]
