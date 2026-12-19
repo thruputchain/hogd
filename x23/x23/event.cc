@@ -200,6 +200,15 @@ CoroPoll::ReadSome::attempt()
     return size_t((*r)(fd_.get(), buf_, len_));
 
   ssize_t n = ::read(fd_.get(), buf_, len_);
+  {
+    const int ws_errno = errno;
+    wstats().add(kWsReadAttempts);
+    if (n > 0)
+      wstats().add(kWsReadBytes, size_t(n));
+    else if (n < 0 && ws_errno == EAGAIN)
+      wstats().add(kWsReadEagains);
+    errno = ws_errno;
+  }
   if (detail::is_eagain(n))
     // The flush is up to await_ready(), which must first tell writers
     // not to delay.
@@ -265,6 +274,7 @@ CoroPoll::awrite(BorrowedFd fd, Buf data)
   auto w = get_writer(fd);
   if (!w)
     return EBADF;
+  wstats().add(kWsAwrites);
   return w->write(*this, fd, std::move(data));
 }
 
@@ -274,10 +284,13 @@ CoroPoll::dwrite(BorrowedFd fd, Buf data)
   auto w = get_writer(fd);
   if (!w)
     return EBADF;
+  wstats().add(kWsDwrites);
   if (Errno err = w->buffer(*this, fd, std::move(data)))
     return err;
-  if (w->waiting_for_read_)
+  if (w->waiting_for_read_) {
+    wstats().add(kWsDwriteFlushNow);
     return w->flush(*this, fd);
+  }
   return 0;
 }
 

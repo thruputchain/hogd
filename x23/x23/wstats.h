@@ -37,6 +37,12 @@ enum WStat : size_t {
   kWsEagains,
   kWsWritevNs,
   kWsAppendNs,
+  kWsDwrites,
+  kWsDwriteFlushNow,
+  kWsAwrites,
+  kWsReadAttempts,
+  kWsReadEagains,
+  kWsReadBytes,
   kWsMaxWorkBytes,
   kWsMaxWorkIovs,
   kWsCount,
@@ -48,7 +54,9 @@ inline constexpr std::array<const char *, kWsCount> kWStatNames{
     "coalesces",     "flush_calls",   "flush_busy",     "get_works",
     "empty_works",   "workers",       "write_waits",    "writev_calls",
     "writev_iovs",   "writev_bytes",  "writev_partial", "eagains",
-    "writev_ns",     "append_ns",     "max_work_bytes", "max_work_iovs",
+    "writev_ns",     "append_ns",     "dwrites", "dwrite_flush_now",
+    "awrites", "read_attempts", "read_eagains", "read_bytes",
+    "max_work_bytes", "max_work_iovs",
 };
 
 struct WStats {
