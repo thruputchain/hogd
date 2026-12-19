@@ -102,11 +102,8 @@ public:
   commit_change(ItemLock &lock, const ItemKey &key, ItemChange change,
                 std::vector<const SHA256Hash *> *refcount_bumps);
 
-  // Adds one to the block's refcount for contract code [hash], reading the
-  // parent count on first use. noexcept, failing with kInternal:
-  // InvokeTX::commit bumps after the transaction's other keys have committed,
-  // so a throw would leave the transaction half applied in a block that is
-  // still in use. A returned error poisons the block instead.
+  // Adds one to the block's refcount for code [hash]. It runs after the
+  // transaction's other keys commit, so it fails with kInternal, never throws.
   HogDbStatus<void> bump_contract_refcount(const SHA256Hash &hash) noexcept;
 
   // Returns kStaleBlock if the credit cannot be admitted because a sibling

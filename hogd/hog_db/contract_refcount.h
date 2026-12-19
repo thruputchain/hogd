@@ -9,10 +9,8 @@ namespace hogd {
 
 class ChangeSet;
 
-// A block's change to the refcount of one contract code hash: the
-// Prefix::kContractRefcount row. BlockTX keeps one per hash that a committed
-// deployment bumps, in a map of its own: no transaction locks these rows, so
-// they stay out of ItemLock.
+// A block's change to one code hash's refcount row. BlockTX keeps these in a
+// map of their own: no transaction locks refcount rows.
 class ContractRefcount {
 public:
   // [base] is the parent state's count.
