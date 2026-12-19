@@ -171,6 +171,7 @@ replay_batch(
     return {};
   };
 
+  CHECK_GE(begin, r.offset());
   const auto to_skip = static_cast<size_t>(begin - r.offset());
   ErrnoStatus<size_t> skipped = r.skip(to_skip);
   if (!skipped || *skipped != to_skip) {
@@ -184,10 +185,7 @@ replay_batch(
       return DBError(DBCode::kCorruption);
     }
     std::optional<ItemHeader> hdr = tmp();
-    if (!hdr) {
-      error("couldn't reread a committed record header");
-      return DBError(DBCode::kCorruption);
-    }
+    CHECK(hdr.has_value());
     if (skip_record(*hdr, cur_lsn, target_lsn)) {
       const size_t to_skip = payload_bytes(*hdr);
       ErrnoStatus<size_t> skipped = r.skip(to_skip);
