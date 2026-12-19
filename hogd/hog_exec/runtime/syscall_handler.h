@@ -467,13 +467,15 @@ public:
   retrocausal_queue_consume(StorageKeyContractData const &key, bool peek);
 
   // == Native token syscalls ==
+  // Both take FrameItemKey::native_token_balance(address), so a caller that
+  // peeks and then reads lays out and hashes the key once.
   // The load cost get_native_token_balance() would charge now, without loading.
   // The two must agree on what counts as a cold touch.
   [[nodiscard]] GasAmount
-  peek_native_token_balance_load_gas(ContractAddress const &contract_address);
+  peek_native_token_balance_load_gas(FrameItemKey const &item_key);
   // Answers without a coroutine frame unless the snapshot cache misses.
   [[nodiscard]] x23::MaybeAsync<SystemStatus<StorageRead<int128_t>>>
-  get_native_token_balance(ContractAddress const &contract_address);
+  get_native_token_balance(FrameItemKey const &item_key);
   [[nodiscard]] SyscallStatus<void>
   modify_native_token_balance(ContractAddress const &contract_address,
                               int128_t transfer_amount);

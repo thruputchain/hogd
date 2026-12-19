@@ -2325,13 +2325,8 @@ SystemCallHandler::retrocausal_queue_consume(StorageKeyContractData const &key,
 
 GasAmount
 SystemCallHandler::peek_native_token_balance_load_gas(
-    ContractAddress const &contract_address)
+    FrameItemKey const &item_key)
 {
-  AddressAndKey addrkey{.address = contract_address,
-                        .key =
-                            StorageKey(StorageKeyType::FreeNativeTokenBalance)};
-  const FrameItemKey item_key = FrameItemKey::from(addrkey);
-
   auto *item_view = invocation_frame_stack_.get_item_view(item_key);
   assert(item_view);
 
@@ -2362,16 +2357,10 @@ SystemCallHandler::native_token_balance_with_add(int128_t base, int128_t add)
 }
 
 x23::MaybeAsync<SystemStatus<StorageRead<int128_t>>>
-SystemCallHandler::get_native_token_balance(
-    ContractAddress const &contract_address)
+SystemCallHandler::get_native_token_balance(FrameItemKey const &item_key)
 {
   using Read = StorageRead<int128_t>;
   using BalanceStatus = SystemStatus<Read>;
-
-  AddressAndKey addrkey{.address = contract_address,
-                        .key =
-                            StorageKey(StorageKeyType::FreeNativeTokenBalance)};
-  const FrameItemKey item_key = FrameItemKey::from(addrkey);
 
   auto *item_view = invocation_frame_stack_.get_item_view(item_key);
   assert(item_view);

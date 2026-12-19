@@ -8,6 +8,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -145,6 +146,8 @@ public:
   // against the padded one its own header round-trips back.
   static std::string epoch_origin_filename(const ProtocolCommit &protocol);
   static std::string current_epoch_origin_filename();
+  // Suffix of the temp name a payload file is written under before its link.
+  static constexpr std::string_view kPayloadTempSuffix = "_outbox_temp";
   IndexerOutboxStatus<void>
   publish_candidate(const IndexerOutboxCandidatePayload &payload) const;
   // publish_candidate() for a payload whose two vectors are already encoded,
@@ -185,6 +188,10 @@ public:
   // from any thread -- it touches only the record's own file and the directory
   // fd.
   IndexerOutboxStatus<void> sync_committed(BlockHeight block_height) const;
+  // Unlinks the events directory files that no claim and no live block needs.
+  IndexerOutboxStatus<void> remove_unclaimed_events_files(
+      const std::unordered_map<SHA256Hash, size_t, SipHash24Hasher> &claims,
+      const std::unordered_set<BlockID> &live_blocks) const;
   // The outbound messages <event_root>.outbound holds. Their root is not
   // recomputed.
   IndexerOutboxStatus<OutboundMessageBatch>
@@ -273,7 +280,8 @@ private:
   IndexerOutboxStatus<IndexerOutboxValidatedHistory>
   validate_committed_history_unlocked(
       std::optional<BlockHeight> max_height = std::nullopt) const;
-  IndexerOutboxStatus<std::vector<std::string>> list_names() const;
+  static IndexerOutboxStatus<std::vector<std::string>>
+  list_names(const UniqueFd &directory_fd);
   // kSynced is the crash-safe sequence: the bytes are fsynced before the final
   // name is linked, and the directory is fsynced after. kDeferred links the
   // name with neither fsync.

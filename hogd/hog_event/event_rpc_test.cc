@@ -76,6 +76,16 @@ public:
 
   std::string temp_dir() const { return temp_dir_->directory(); }
 
+  // Opens [block_id], emits one event carrying filled_message([marker], 0xa0),
+  // closes it, and returns its consensus value at height 1 after [genesis].
+  static ConsensusValue close_block_with_message(EventRPCContext &ctx,
+                                                 BlockID block_id,
+                                                 uint8_t marker,
+                                                 const ConsensusValue &genesis);
+  // The events and outbound files [value]'s event root names.
+  std::filesystem::path events_file(const ConsensusValue &value) const;
+  std::filesystem::path outbound_file(const ConsensusValue &value) const;
+
 private:
   std::unique_ptr<TmpDir> temp_dir_;
 };
@@ -2279,6 +2289,233 @@ TEST_F(EventRpcTest, CommitPromotesOutboundFileAfterContextRestart)
   auto committed = restarted.indexer_outbox_store().load_committed(1)();
   ASSERT_TRUE(committed.has_value()) << committed.error();
   EXPECT_EQ(committed->outbound_messages, OutboundMessageBatch{message});
+}
+
+ConsensusValue
+EventRpcTest::close_block_with_message(EventRPCContext &ctx, BlockID block_id,
+                                       uint8_t marker,
+                                       const ConsensusValue &genesis)
+{
+  EventExecRpc exec_rpc(ctx);
+  EventMempoolRpc mempool_rpc(ctx);
+  EXPECT_EQ(mempool_rpc.eventsched_open_block(block_id)(), RPCError::kRPCNone);
+  EXPECT_EQ(exec_rpc.eventexecutor_open_block(block_id), RPCError::kRPCNone);
+  ProposedTransaction body = make_body(marker);
+  EXPECT_EQ(exec_rpc.eventexecutor_emit_event(
+                block_id, 1, make_event(body, marker), body,
+                OutboundMessageBatch{filled_message(marker, 0xa0)})(),
+            RPCError::kRPCNone);
+  EXPECT_EQ(exec_rpc.eventexecutor_close_block(block_id), RPCError::kRPCNone);
+  EventBlockResult closed = mempool_rpc.eventsched_close_block(block_id, 1)();
+  EXPECT_EQ(closed.error(), RPCError::kRPCNone);
+  ConsensusValue value = make_consensus_value(1, closed.roots().events_hash,
+                                              ProposedTransactionBatch{body});
+  value.proposal_header.outbound_hash = closed.roots().outbound_hash;
+  value.prev_hash = sha256(genesis);
+  return value;
+}
+
+std::filesystem::path
+EventRpcTest::events_file(const ConsensusValue &value) const
+{
+  return EventBlockContext::final_events_filename(
+      temp_dir(), value.proposal_header.events_hash);
+}
+
+std::filesystem::path
+EventRpcTest::outbound_file(const ConsensusValue &value) const
+{
+  return EventBlockContext::final_outbound_filename(
+      temp_dir(), value.proposal_header.events_hash);
+}
+
+// Reconciliation removes the files of a block that closed but never committed
+// before a crash.
+TEST_F(EventRpcTest, ReconciliationRemovesOrphanedBlockFiles)
+{
+  ConsensusValue genesis{};
+  genesis.proposal_header.block_height = 0;
+  ConsensusValue orphan;
+  {
+    EventRPCContext ctx(temp_dir());
+    ASSERT_TRUE(ctx.reconcile_outbox_tip(0, genesis)().has_value());
+    orphan = close_block_with_message(ctx, 47, 0x21, genesis);
+  }
+  ASSERT_TRUE(std::filesystem::exists(events_file(orphan)));
+  ASSERT_TRUE(std::filesystem::exists(outbound_file(orphan)));
+
+  EventRPCContext restarted(temp_dir(), EventRPCContext::EventsFileSweep::kOn);
+  ASSERT_TRUE(restarted.reconcile_outbox_tip(0, genesis)().has_value());
+  EXPECT_FALSE(std::filesystem::exists(events_file(orphan)));
+  EXPECT_FALSE(std::filesystem::exists(outbound_file(orphan)));
+}
+
+// A committed record's files survive the restart that removes an orphan's.
+TEST_F(EventRpcTest, ReconciliationKeepsCommittedRecordFiles)
+{
+  ConsensusValue genesis{};
+  genesis.proposal_header.block_height = 0;
+  ConsensusValue committed;
+  ConsensusValue orphan;
+  {
+    EventRPCContext ctx(temp_dir());
+    ASSERT_TRUE(ctx.reconcile_outbox_tip(0, genesis)().has_value());
+    committed = close_block_with_message(ctx, 47, 0x21, genesis);
+    orphan = close_block_with_message(ctx, 48, 0x22, genesis);
+    ASSERT_TRUE(ctx.commit_block(47, committed)().has_value());
+  }
+  ASSERT_TRUE(std::filesystem::exists(events_file(orphan)));
+
+  EventRPCContext restarted(temp_dir(), EventRPCContext::EventsFileSweep::kOn);
+  ASSERT_TRUE(restarted.reconcile_outbox_tip(47, committed)().has_value());
+  EXPECT_FALSE(std::filesystem::exists(events_file(orphan)));
+  EXPECT_FALSE(std::filesystem::exists(outbound_file(orphan)));
+  EXPECT_TRUE(std::filesystem::exists(events_file(committed)));
+  EXPECT_TRUE(std::filesystem::exists(outbound_file(committed)));
+  auto loaded = restarted.indexer_outbox_store().load_committed(1)();
+  ASSERT_TRUE(loaded.has_value()) << loaded.error();
+  EXPECT_EQ(loaded->event_logs.size(), 1U);
+  EXPECT_EQ(loaded->outbound_messages,
+            OutboundMessageBatch{filled_message(0x21, 0xa0)});
+}
+
+// The finalized tip's files survive reconciliation and are promoted, while a
+// losing sibling's are removed.
+TEST_F(EventRpcTest, ReconciliationKeepsRecoverableTipFiles)
+{
+  ConsensusValue genesis{};
+  genesis.proposal_header.block_height = 0;
+  ConsensusValue tip;
+  ConsensusValue sibling;
+  {
+    EventRPCContext ctx(temp_dir());
+    ASSERT_TRUE(ctx.reconcile_outbox_tip(0, genesis)().has_value());
+    tip = close_block_with_message(ctx, 47, 0x21, genesis);
+    sibling = close_block_with_message(ctx, 48, 0x22, genesis);
+  }
+
+  EventRPCContext restarted(temp_dir(), EventRPCContext::EventsFileSweep::kOn);
+  ASSERT_TRUE(restarted.reconcile_outbox_tip(47, tip)().has_value());
+  EXPECT_FALSE(std::filesystem::exists(events_file(sibling)));
+  EXPECT_FALSE(std::filesystem::exists(outbound_file(sibling)));
+  EXPECT_TRUE(std::filesystem::exists(events_file(tip)));
+  EXPECT_TRUE(std::filesystem::exists(outbound_file(tip)));
+  auto loaded = restarted.indexer_outbox_store().load_committed(1)();
+  ASSERT_TRUE(loaded.has_value()) << loaded.error();
+  expect_xdr_equal(loaded->consensus_value, tip);
+  EXPECT_EQ(loaded->outbound_messages,
+            OutboundMessageBatch{filled_message(0x21, 0xa0)});
+}
+
+// Reconciliation removes temp files a crash left mid-write, and leaves files
+// it does not recognize.
+TEST_F(EventRpcTest, ReconciliationRemovesTempResidue)
+{
+  ConsensusValue genesis{};
+  genesis.proposal_header.block_height = 0;
+  {
+    EventRPCContext ctx(temp_dir());
+    ASSERT_TRUE(ctx.reconcile_outbox_tip(0, genesis)().has_value());
+  }
+  const ConsensusValue named = make_consensus_value(1, sha256(genesis), {});
+  const std::vector<std::filesystem::path> residue = {
+      events_file(named).string() +
+          std::string(IndexerOutboxStore::kPayloadTempSuffix),
+      outbound_file(named).string() +
+          std::string(IndexerOutboxStore::kPayloadTempSuffix),
+      EventBlockContext::temp_events_filename(temp_dir(), 53),
+      EventBlockContext::temp_outbound_filename(temp_dir(), 53),
+  };
+  const std::filesystem::path foreign =
+      std::filesystem::path(temp_dir()) / "notes.events";
+  for (const auto &path : residue) {
+    std::ofstream(path) << "partial";
+  }
+  std::ofstream(foreign) << "operator notes";
+
+  EventRPCContext restarted(temp_dir(), EventRPCContext::EventsFileSweep::kOn);
+  ASSERT_TRUE(restarted.reconcile_outbox_tip(0, genesis)().has_value());
+  for (const auto &path : residue) {
+    EXPECT_FALSE(std::filesystem::exists(path)) << path;
+  }
+  EXPECT_TRUE(std::filesystem::exists(foreign));
+}
+
+// Reconciling again with blocks in flight keeps their files, so the closed
+// one still commits.
+TEST_F(EventRpcTest, ReconciliationKeepsLiveBlockFiles)
+{
+  ConsensusValue genesis{};
+  genesis.proposal_header.block_height = 0;
+  EventRPCContext ctx(temp_dir(), EventRPCContext::EventsFileSweep::kOn);
+  EventMempoolRpc mempool_rpc(ctx);
+  ASSERT_TRUE(ctx.reconcile_outbox_tip(0, genesis)().has_value());
+  const ConsensusValue closed =
+      close_block_with_message(ctx, 47, 0x21, genesis);
+  ASSERT_EQ(mempool_rpc.eventsched_open_block(48)(), RPCError::kRPCNone);
+  const std::string stale =
+      EventBlockContext::temp_events_filename(temp_dir(), 53);
+  std::ofstream(stale) << "partial";
+
+  ASSERT_TRUE(ctx.reconcile_outbox_tip(0, genesis)().has_value());
+  EXPECT_FALSE(std::filesystem::exists(stale));
+  EXPECT_TRUE(std::filesystem::exists(
+      EventBlockContext::temp_events_filename(temp_dir(), 48)));
+  EXPECT_TRUE(std::filesystem::exists(events_file(closed)));
+  EXPECT_TRUE(std::filesystem::exists(outbound_file(closed)));
+  EXPECT_TRUE(ctx.commit_block(47, closed)().has_value());
+  EXPECT_EQ(mempool_rpc.eventsched_abandon_block(48)(), RPCError::kRPCNone);
+  auto loaded = ctx.indexer_outbox_store().load_committed(1)();
+  ASSERT_TRUE(loaded.has_value()) << loaded.error();
+  EXPECT_EQ(loaded->outbound_messages,
+            OutboundMessageBatch{filled_message(0x21, 0xa0)});
+}
+
+// A rejected reconciliation removes nothing.
+TEST_F(EventRpcTest, RejectedReconciliationKeepsOrphanedFiles)
+{
+  ConsensusValue genesis{};
+  genesis.proposal_header.block_height = 0;
+  ConsensusValue orphan;
+  {
+    EventRPCContext ctx(temp_dir());
+    ASSERT_TRUE(ctx.reconcile_outbox_tip(0, genesis)().has_value());
+    orphan = close_block_with_message(ctx, 47, 0x21, genesis);
+  }
+  const std::string stale =
+      EventBlockContext::temp_events_filename(temp_dir(), 53);
+  std::ofstream(stale) << "partial";
+
+  ConsensusValue unlinked{};
+  unlinked.proposal_header.block_height = 5;
+  EventRPCContext restarted(temp_dir(), EventRPCContext::EventsFileSweep::kOn);
+  EXPECT_FALSE(restarted.reconcile_outbox_tip(0, unlinked)().has_value());
+  EXPECT_TRUE(std::filesystem::exists(events_file(orphan)));
+  EXPECT_TRUE(std::filesystem::exists(outbound_file(orphan)));
+  EXPECT_TRUE(std::filesystem::exists(stale));
+}
+
+// Without the sweep, reconciliation leaves orphaned files and temp residue
+// for recovery.
+TEST_F(EventRpcTest, ReconciliationKeepsUnclaimedFilesByDefault)
+{
+  ConsensusValue genesis{};
+  genesis.proposal_header.block_height = 0;
+  ConsensusValue orphan;
+  {
+    EventRPCContext ctx(temp_dir());
+    ASSERT_TRUE(ctx.reconcile_outbox_tip(0, genesis)().has_value());
+    orphan = close_block_with_message(ctx, 47, 0x21, genesis);
+  }
+  const std::string stale =
+      EventBlockContext::temp_events_filename(temp_dir(), 53);
+  std::ofstream(stale) << "partial";
+
+  EventRPCContext restarted(temp_dir());
+  ASSERT_TRUE(restarted.reconcile_outbox_tip(0, genesis)().has_value());
+  EXPECT_TRUE(std::filesystem::exists(events_file(orphan)));
+  EXPECT_TRUE(std::filesystem::exists(outbound_file(orphan)));
+  EXPECT_TRUE(std::filesystem::exists(stale));
 }
 
 TEST_F(EventRpcTest, ReconciliationFailsWithoutCurrentEpochOrigin)
