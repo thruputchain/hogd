@@ -202,9 +202,8 @@ private:
   std::atomic_bool want_write_{false};
   TestLock service_lock_;
   MVar<BufVec> writer_;
-  // Bytes ever appended, and ever taken by the kernel or dropped.
   // Only the writer_ lock holder changes appended_, so it needs no RMW.
-  // taken_ gets its own cache line, as the writer bumps it per writev.
+  // The writer bumps taken_ per writev, so it gets its own cache line.
   std::atomic_size_t appended_{0};
   alignas(64) std::atomic_size_t taken_{0};
   // Changes whenever taken_ does, but only while drainers_ counts
