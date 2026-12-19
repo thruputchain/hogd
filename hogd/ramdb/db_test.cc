@@ -55,16 +55,17 @@ namespace {
 x23::MVar<std::vector<std::string>> g_synced_files;
 } // namespace
 
+// The parameter is named as in glibc's declaration.
 extern "C" int
-fdatasync(int fd)
+fdatasync(int __fildes) // NOLINT(bugprone-reserved-identifier)
 {
   std::array<char, 4096> path{};
   const ssize_t n = // NOLINT(misc-include-cleaner)
-      readlink(std::format("/proc/self/fd/{}", fd).c_str(), path.data(),
+      readlink(std::format("/proc/self/fd/{}", __fildes).c_str(), path.data(),
                path.size());
   g_synced_files->emplace_back(path.data(),
                                static_cast<size_t>(std::max<ssize_t>(n, 0)));
-  return static_cast<int>(syscall(SYS_fdatasync, fd));
+  return static_cast<int>(syscall(SYS_fdatasync, __fildes));
 }
 #endif
 
