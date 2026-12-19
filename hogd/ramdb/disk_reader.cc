@@ -207,6 +207,30 @@ static_assert(offsetof(SafeItemHeader, lsn) == offsetof(ItemHeader, lsn));
 static_assert(offsetof(SafeItemHeader, _padding_garbage_next_pointer) ==
               offsetof(ItemHeader, next));
 
+// uncommitted_tail_follows reads r to the end and returns true if it holds
+// records but no commit, the tail an open of the whole log truncates.
+inline bool
+uncommitted_tail_follows(BufferedReader &r)
+{
+  const off_t start = r.offset();
+  while (true) {
+    SafeItemHeader tmp;
+    if (ErrnoStatus<void> ret = read_full(r, writable_byte_view(tmp)); !ret)
+      return ret.error() == ENODATA && r.offset() > start;
+    if (all_zero(byte_view(tmp)))
+      return rest_is_zero(r);
+    std::optional<ItemHeader> hdr = tmp();
+    if (!hdr || hdr->storage == ItemStorage::kCommit)
+      return false;
+    const size_t payload = payload_bytes(*hdr);
+    ErrnoStatus<size_t> skipped = r.skip(payload);
+    if (!skipped)
+      return false;
+    if (*skipped < payload)
+      return true;
+  }
+}
+
 // helper class that parses log and snapshot file names
 struct FileMetadata {
   static std::optional<FileMetadata> from_path(const Directory &dir,
@@ -510,6 +534,12 @@ load_log_file(
       return DBError(DBCode::kCorruption);
     }
     }
+  }
+  // The target is reached. The writer starts a new log file next, so drop an
+  // uncommitted tail after the last commit here, as open() would.
+  if (is_last_file && truncate_tail) {
+    uncommitted_off = r.offset();
+    uncommitted_records = uncommitted_tail_follows(r);
   }
 eof:
 
