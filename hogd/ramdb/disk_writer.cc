@@ -402,6 +402,8 @@ DBStatus<uint64_t>
 ScopedDiskWrite::modify(ItemHeader *src, bool use_src_lsn)
 {
   assert(ul_.owns_lock());
+  if (w_.io_error_.load(std::memory_order_relaxed)) [[unlikely]]
+    return DBError(DBCode::kIO);
 
   // get a loglet with enough space.
   Loglet *ll = get_loglet(src->kv_bytes());
@@ -430,6 +432,8 @@ DBStatus<void>
 ScopedDiskWrite::remove(std::span<const std::byte> key)
 {
   assert(ul_.owns_lock());
+  if (w_.io_error_.load(std::memory_order_relaxed)) [[unlikely]]
+    return DBError(DBCode::kIO);
 
   // get a loglet with enough space.
   Loglet *ll = get_loglet(key.size());

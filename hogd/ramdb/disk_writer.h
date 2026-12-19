@@ -122,12 +122,14 @@ public:
   DBStatus<uint64_t> sync();
 
   // bytes_buffered returns the number of bytes currently buffered to be
-  // written to disk.
+  // written to disk, or zero once the writer has failed and never will.
   size_t bytes_buffered()
   {
     // Read both under the lock: bytes enter bytes_in_ before the writer can
     // dequeue them, so the written total cannot pass the queued total here.
     std::scoped_lock guard(to_disk_lock_);
+    if (io_error_)
+      return 0;
     return bytes_in_ - bytes_out_.load(std::memory_order_acquire);
   }
 
@@ -175,8 +177,9 @@ private:
 
   // protects everything in this block.
   std::mutex to_disk_lock_;
-  // set to true if DBCode::kIO occurs in write_worker().
-  bool io_error_{false};
+  // set to true if DBCode::kIO occurs in write_worker(). ScopedDiskWrite
+  // reads it without to_disk_lock_.
+  std::atomic<bool> io_error_{false};
   // the highest LSN requested to be written to disk.
   uint64_t cur_lsn_;
   // the last LSN fully written to disk.
