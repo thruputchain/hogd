@@ -25,7 +25,7 @@
 #include "hogd/hog_db/status.h"
 #include "hogd/hog_db/storage_item_reply.h"
 #include "hogd/ramdb/db_status.h"
-#include "hogd/version.h"
+#include "hogd/xdr/intro_protocol.h"
 #include "x23/async.h"
 #include "x23/serialize.h"
 #include "x23/vec.h"
@@ -166,16 +166,7 @@ read_one_item(HogDbDAO &db, AddressAndKey const &addrkey)
 DbGatewayIntroOutcome
 HogDbGatewayRpc::dbgateway_intro(ProtocolCommit const &protocol)
 {
-  if (protocol != version::kHogdProtocol()) {
-    debug("DbGateway1 intro accepted with different protocol_token "
-          "(client={}, server={}); compatibility is enforced by ONC-RPC "
-          "program version",
-          std::string_view(reinterpret_cast<const char *>(protocol.data()),
-                           protocol.size()),
-          std::string_view(reinterpret_cast<const char *>(
-                               version::kHogdProtocol().data()),
-                           version::kHogdProtocol().size()));
-  }
+  note_intro_protocol("DbGateway1", protocol);
   return DbGatewayIntroOutcome::DbGatewayIntroSuccess;
 }
 

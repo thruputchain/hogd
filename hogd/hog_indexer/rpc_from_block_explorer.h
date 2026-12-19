@@ -8,7 +8,7 @@
 #include "hogd/hog_indexer/db.h"
 #include "hogd/hog_indexer/recent_tx_failure_cache.h"
 #include "hogd/hog_indexer/status.h"
-#include "hogd/version.h"
+#include "hogd/xdr/intro_protocol.h"
 #include "indexer.hh"
 #include "network.hh"
 #include "transaction.hh"
@@ -27,17 +27,7 @@ public:
   static IndexerBlockExplorerIntroOutcome
   indexer_block_explorer_intro(ProtocolCommit protocol)
   {
-    if (protocol != version::kHogdProtocol()) {
-      debug(
-          "IndexerBlockExplorer1 intro accepted with different protocol_token "
-          "(client={}, server={}); compatibility is enforced by ONC-RPC "
-          "program version",
-          std::string_view(reinterpret_cast<const char *>(protocol.data()),
-                           protocol.size()),
-          std::string_view(reinterpret_cast<const char *>(
-                               version::kHogdProtocol().data()),
-                           version::kHogdProtocol().size()));
-    }
+    note_intro_protocol("IndexerBlockExplorer1", protocol);
     return IndexerBlockExplorerIntroOutcome::IntroSuccess;
   }
 

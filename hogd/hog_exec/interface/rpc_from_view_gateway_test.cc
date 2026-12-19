@@ -418,11 +418,6 @@ TEST_F(ViewGatewayRefreshTest, ShutdownDuringRefreshClearsPinUnderTheLock)
   EXPECT_EQ(after.outcome(), ViewGatewayOutcome::ViewGatewayInternalError);
 }
 
-// viewgateway_intro treats the protocol token as provenance only (compatibility
-// is enforced by ONC-RPC program version per docs/rpc-conventions.md), so a
-// differing token is logged and accepted. Also pins the shutdown arm of
-// viewgateway_view: a view after shut_down() is ViewGatewayInternalError, not a
-// hang or a stale answer.
 TEST_F(ViewGatewayRefreshTest, IntroMismatchAndViewAfterShutdown)
 {
   commit_bytestring("value");
@@ -433,6 +428,7 @@ TEST_F(ViewGatewayRefreshTest, IntroMismatchAndViewAfterShutdown)
   ViewGatewayRpc gateway(db_addr, "localhost", framework_.get_event_exec_port(),
                          View::Traces::kOmitted);
 
+  // A differing protocol token is accepted.
   EXPECT_EQ(gateway.viewgateway_intro(protocol_from_text("not-a-protocol")),
             ViewGatewayIntroOutcome::ViewGatewayIntroSuccess);
   EXPECT_EQ(gateway.viewgateway_intro(version::kHogdProtocol()),
@@ -443,6 +439,7 @@ TEST_F(ViewGatewayRefreshTest, IntroMismatchAndViewAfterShutdown)
 
   gateway.shut_down();
 
+  // A view after shutdown reports an internal error.
   ViewGatewayResult after = gateway.viewgateway_view(make_read_query())();
   EXPECT_EQ(after.outcome(), ViewGatewayOutcome::ViewGatewayInternalError);
 }

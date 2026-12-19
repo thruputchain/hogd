@@ -26,6 +26,7 @@
 #include "hogd/hog_exec/runtime/item/storage_snapshot_cache.h"
 #include "hogd/hog_exec/runtime/view/view.h"
 #include "hogd/version.h"
+#include "hogd/xdr/intro_protocol.h"
 #include "invoke_flag.hh"
 #include "network.hh"
 #include "rpc_types.hh"
@@ -80,16 +81,7 @@ ViewGatewayRpc::ViewGatewayRpc(std::string const &db_executor_address,
 ViewGatewayIntroOutcome
 ViewGatewayRpc::viewgateway_intro(ProtocolCommit const &protocol)
 {
-  if (protocol != version::kHogdProtocol()) {
-    debug("ViewGateway1 intro accepted with different protocol_token "
-          "(client={}, server={}); compatibility is enforced by ONC-RPC "
-          "program version",
-          std::string_view(reinterpret_cast<const char *>(protocol.data()),
-                           protocol.size()),
-          std::string_view(reinterpret_cast<const char *>(
-                               version::kHogdProtocol().data()),
-                           version::kHogdProtocol().size()));
-  }
+  note_intro_protocol("ViewGateway1", protocol);
   return ViewGatewayIntroOutcome::ViewGatewayIntroSuccess;
 }
 

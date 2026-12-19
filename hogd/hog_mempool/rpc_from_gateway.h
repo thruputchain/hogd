@@ -13,7 +13,7 @@
 #include "hogd/base/xdr_util.h"
 #include "hogd/hog_mempool/rpc_from_coord.h"
 #include "hogd/hog_mempool/scheduler.h"
-#include "hogd/version.h"
+#include "hogd/xdr/intro_protocol.h"
 #include "network.hh"
 #include "parallel.hh"
 #include "rpc_types.hh"
@@ -43,16 +43,7 @@ public:
 
   static SchedGatewayIntroOutcome schedgateway_intro(ProtocolCommit protocol)
   {
-    if (protocol != version::kHogdProtocol()) {
-      debug("SchedGateway1 intro accepted with different protocol_token "
-            "(client={}, server={}); compatibility is enforced by ONC-RPC "
-            "program version",
-            std::string_view(reinterpret_cast<const char *>(protocol.data()),
-                             protocol.size()),
-            std::string_view(reinterpret_cast<const char *>(
-                                 version::kHogdProtocol().data()),
-                             version::kHogdProtocol().size()));
-    }
+    note_intro_protocol("SchedGateway1", protocol);
     return SchedGatewayIntroOutcome::SchedGatewayIntroSuccess;
   }
 
