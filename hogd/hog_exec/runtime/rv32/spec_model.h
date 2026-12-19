@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -19,6 +20,9 @@
 // words against an external decoder and interpreter.
 
 namespace hogd::rv32::spec {
+
+// Steps a spec run takes before giving up on a program that has not stopped.
+inline constexpr size_t kStepBudget = 4096;
 
 struct SpecInstruction {
   uint32_t word = 0;
@@ -488,17 +492,18 @@ step_spec(SpecState &state, std::span<const SpecInstruction> instructions)
   }
 }
 
-inline StepResult
+// Nullopt when the program has not stopped within the step budget, which no
+// trap class describes.
+inline std::optional<StepResult>
 run_spec(SpecState &state, std::span<const SpecInstruction> instructions)
 {
-  for (size_t steps = 0; steps < 4096; ++steps) {
+  for (size_t steps = 0; steps < kStepBudget; ++steps) {
     const StepResult result = step_spec(state, instructions);
     if (result != StepResult::kContinue) {
       return result;
     }
   }
-  set_trap(state, Trap::kBadPc);
-  return StepResult::kTrap;
+  return std::nullopt;
 }
 
 // Project a SpecState onto the shared differential-testing representation, so a
@@ -541,7 +546,7 @@ decoded_to_spec(const DecodedInstruction &decoded)
 // lockstep oracle comparison.
 inline ExecTrace
 trace_spec(SpecState &state, std::span<const SpecInstruction> instructions,
-           size_t max_steps = 4096)
+           size_t max_steps = kStepBudget)
 {
   ExecTrace trace;
   for (size_t i = 0; i < max_steps; ++i) {
