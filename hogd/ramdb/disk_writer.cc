@@ -394,7 +394,11 @@ ScopedDiskWrite::get_loglet(size_t kv_len)
   // allocate a new one, and enqueue the existing one to be written to disk.
   if (head_.ll)
     w_.enqueue_to_disk(std::move(head_.ll));
-  head_.ll = make_unique_loglet(w_.allocator_, LogletMode::kDiskBuffer);
+  head_.ll =
+      UniqueLoglet(w_.allocator_,
+                   w_.buffer_alloc_ == BufferAlloc::kWait
+                       ? w_.allocator_.alloc(LogletMode::kDiskBuffer)
+                       : w_.allocator_.try_alloc(LogletMode::kDiskBuffer));
   return head_.ll.get();
 }
 

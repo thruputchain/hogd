@@ -388,6 +388,9 @@ public:
   // Otherwise, it could return nullptr if no loglets are available and
   // attempts to free loglets have failed.
   Loglet *alloc(LogletMode mode, bool use_reserved = false);
+  // try_alloc allocates a loglet without waiting: it returns nullptr unless a
+  // loglet beyond the reserve is free.
+  Loglet *try_alloc(LogletMode mode);
   // free frees a loglet, allowing it to be reused.
   void free(Loglet *ll);
   // print_stats prints loglet memory usage statistics, at most once a minute
@@ -469,6 +472,10 @@ private:
 
   // mem_is_low returns true if memory is low (and should be reclaimed).
   bool mem_is_low() const;
+
+  // take_free pops a loglet off the free list for mode. The list must not be
+  // empty.
+  Loglet *take_free(const std::unique_lock<std::mutex> &ul, LogletMode mode);
 };
 
 inline bool

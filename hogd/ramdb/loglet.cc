@@ -211,8 +211,27 @@ LogletAllocator::alloc(LogletMode mode, bool use_reserved)
       return nullptr;
   }
 
-  // allocate a free loglet. Only the reserved path can find none; stop in
-  // every build type rather than pop an empty vector (#4891).
+  return take_free(ul, mode);
+}
+
+Loglet *
+LogletAllocator::try_alloc(LogletMode mode)
+{
+  assert(mode != LogletMode::kFree);
+
+  std::unique_lock ul(lock_);
+  if (free_loglets_.size() <= static_cast<size_t>(reserved_count_))
+    return nullptr;
+  return take_free(ul, mode);
+}
+
+Loglet *
+LogletAllocator::take_free(const std::unique_lock<std::mutex> &ul,
+                           LogletMode mode)
+{
+  assert(ul.owns_lock());
+  // Only the reserved path can find none; stop in every build type rather than
+  // pop an empty vector (#4891).
   CHECK(!free_loglets_.empty());
   Loglet *ll = free_loglets_.back();
   free_loglets_.pop_back();

@@ -2005,6 +2005,33 @@ TEST_P(CompactionReserveTest, PassFitsInReservedLoglets)
 INSTANTIATE_TEST_SUITE_P(Threads, CompactionReserveTest,
                          testing::Values(1, 2, 3));
 
+// While only the reserve is free, a snapshot copy under a bucket lock fails
+// rather than wait for a loglet that only compaction, which needs that lock,
+// can free.
+TEST(Compaction, SnapshotWriteAtReserveFailsFast)
+{
+  ErrnoStatus<Directory> dir = Directory::open_temporary();
+  ASSERT_TRUE(static_cast<bool>(dir));
+  CompactionUnderPressure p(*dir, /*threads=*/1);
+  ASSERT_NO_FATAL_FAILURE(p.fill());
+  ASSERT_EQ(p.free_loglets(), 1U);
+  MapStack &s = p.stack();
+  DiskWriter snap(*s.la, s.dir, 0, /*wal_grew_observer=*/nullptr,
+                  BufferAlloc::kFailFast);
+  snap.init(0, "__snap-{}.tmp", std::numeric_limits<size_t>::max());
+
+  size_t failed = 0;
+  s.map.for_each([&](ItemHeader *h) {
+    ScopedDiskWrite record = snap.write_record(0);
+    if (!record.modify(h, /*use_src_lsn=*/true))
+      failed++;
+  });
+  EXPECT_EQ(failed, s.map.size());
+  EXPECT_EQ(p.free_loglets(), 1U);
+  EXPECT_GT(s.ia.compact(1.0F), 0U);
+  p.check_contents();
+}
+
 // A remove can run while the compactor frees the loglet that holds the removed
 // item; it must leave nothing behind in the freed loglet (#4891).
 TEST(Compaction, RemovesDuringPassLeaveFreedLogletsEmpty)
