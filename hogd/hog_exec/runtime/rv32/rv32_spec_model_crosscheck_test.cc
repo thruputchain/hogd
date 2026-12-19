@@ -389,6 +389,63 @@ make_random_crosscheck_cases()
   return cases;
 }
 
+// Hand-picked trap boundaries, plus an in-bounds unaligned load that must
+// halt, since unaligned access is legal. Both engines run the same list.
+std::vector<CrosscheckCase>
+semantic_trap_cases()
+{
+  const std::vector<uint8_t> memory(64, 0xa5);
+  std::array<uint32_t, kRegisterCount> x1_is_3 = {};
+  x1_is_3[1] = 3;
+  std::array<uint32_t, kRegisterCount> x1_is_68 = {};
+  x1_is_68[1] = 68;
+  return {
+      {.name = "taken_branch_to_bad_pc",
+       .instructions = {op_imm(Op::kAddi, 1, 0, 1),
+                        spec(branch(0, 1, 1, 12), Op::kBeq, 0, 1, 1, 12),
+                        op_imm(Op::kAddi, 2, 0, 99)},
+       .initial_memory = memory,
+       .gas_limit = 10},
+      {.name = "jal_to_bad_pc",
+       .instructions = {spec(j_type(1, 8), Op::kJal, 1, 0, 0, 8)},
+       .initial_memory = memory,
+       .gas_limit = 10},
+      {.name = "jalr_to_bad_pc",
+       .instructions = {op_imm(Op::kAddi, 1, 0, 13),
+                        spec(jalr(2, 1, 0), Op::kJalr, 2, 1, 0, 0),
+                        spec(0x00000073U, Op::kEcall)},
+       .initial_memory = memory,
+       .gas_limit = 10},
+      {.name = "unaligned_in_bounds_load_halts",
+       .instructions = {spec(load(2, 2, 1, 0), Op::kLw, 2, 1, 0, 0),
+                        spec(0x00000073U, Op::kEcall)},
+       .initial_regs = x1_is_3,
+       .initial_memory = memory,
+       .gas_limit = 10},
+      {.name = "out_of_bounds_store",
+       .instructions = {spec(store(1, 2, 0, 2), Op::kSw, 0, 1, 2, 0),
+                        spec(0x00000073U, Op::kEcall)},
+       .initial_regs = x1_is_68,
+       .initial_memory = memory,
+       .gas_limit = 10},
+      {.name = "ebreak_trap",
+       .instructions = {op_imm(Op::kAddi, 1, 0, 7),
+                        spec(0x00100073U, Op::kEbreak)},
+       .initial_memory = memory,
+       .gas_limit = 10},
+      {.name = "unimp_trap",
+       .instructions = {op_imm(Op::kAddi, 1, 0, 7),
+                        spec(0xc0001073U, Op::kUnimp)},
+       .initial_memory = memory,
+       .gas_limit = 10},
+      {.name = "out_of_gas_before_first_mutation",
+       .instructions = {op_imm(Op::kAddi, 1, 0, 1),
+                        spec(0x00000073U, Op::kEcall)},
+       .initial_memory = memory,
+       .gas_limit = 0},
+  };
+}
+
 std::vector<uint32_t>
 words_for(std::span<const spec::SpecInstruction> instructions)
 {
@@ -431,10 +488,9 @@ compare_to_machine(const CrosscheckCase &test_case)
   EXPECT_EQ(actual_result, expected_result) << test_case.name;
 
   // Compare the full observable state through the shared differential-testing
-  // representation (arch_trace.h) -- the same ArchState an external oracle
+  // representation (arch_trace.h): the same ArchState an external oracle
   // would produce. halt_code is 0 unless halted on both the spec and the
-  // machine, so this unconditional comparison matches the previous
-  // result-gated halt_code check.
+  // machine, so it is compared unconditionally.
   const ArchState expected_state = spec::spec_state_to_arch(expected);
   const ArchState actual_state = capture_arch_state(machine);
   EXPECT_TRUE(actual_state == expected_state)
@@ -536,166 +592,18 @@ TEST(Rv32SpecModelCrosscheckTest, randomizedProgramsMatchSpecOnThreadedMachine)
 
 TEST(Rv32SpecModelCrosscheckTest, semanticTrapsMatchSpec)
 {
-  std::array<uint32_t, kRegisterCount> regs = {};
-  std::vector<uint8_t> memory(64, 0xa5);
-
-  compare_to_machine(CrosscheckCase{
-      .name = "taken_branch_to_bad_pc",
-      .instructions = {op_imm(Op::kAddi, 1, 0, 1),
-                       spec(branch(0, 1, 1, 12), Op::kBeq, 0, 1, 1, 12),
-                       op_imm(Op::kAddi, 2, 0, 99)},
-      .initial_regs = regs,
-      .initial_memory = memory,
-      .gas_limit = 10,
-  });
-
-  compare_to_machine(CrosscheckCase{
-      .name = "jal_to_bad_pc",
-      .instructions = {spec(j_type(1, 8), Op::kJal, 1, 0, 0, 8)},
-      .initial_regs = regs,
-      .initial_memory = memory,
-      .gas_limit = 10,
-  });
-
-  compare_to_machine(CrosscheckCase{
-      .name = "jalr_to_bad_pc",
-      .instructions = {op_imm(Op::kAddi, 1, 0, 13),
-                       spec(jalr(2, 1, 0), Op::kJalr, 2, 1, 0, 0),
-                       spec(0x00000073U, Op::kEcall)},
-      .initial_regs = regs,
-      .initial_memory = memory,
-      .gas_limit = 10,
-  });
-
-  regs[1] = 3;
-  compare_to_machine(CrosscheckCase{
-      .name = "unaligned_load",
-      .instructions = {spec(load(2, 2, 1, 0), Op::kLw, 2, 1, 0, 0),
-                       spec(0x00000073U, Op::kEcall)},
-      .initial_regs = regs,
-      .initial_memory = memory,
-      .gas_limit = 10,
-  });
-
-  regs[1] = 68;
-  compare_to_machine(CrosscheckCase{
-      .name = "out_of_bounds_store",
-      .instructions = {spec(store(1, 2, 0, 2), Op::kSw, 0, 1, 2, 0),
-                       spec(0x00000073U, Op::kEcall)},
-      .initial_regs = regs,
-      .initial_memory = memory,
-      .gas_limit = 10,
-  });
-
-  regs = {};
-  compare_to_machine(CrosscheckCase{
-      .name = "ebreak_trap",
-      .instructions = {op_imm(Op::kAddi, 1, 0, 7),
-                       spec(0x00100073U, Op::kEbreak)},
-      .initial_regs = regs,
-      .initial_memory = memory,
-      .gas_limit = 10,
-  });
-
-  compare_to_machine(CrosscheckCase{
-      .name = "unimp_trap",
-      .instructions = {op_imm(Op::kAddi, 1, 0, 7),
-                       spec(0xc0001073U, Op::kUnimp)},
-      .initial_regs = regs,
-      .initial_memory = memory,
-      .gas_limit = 10,
-  });
-
-  compare_to_machine(CrosscheckCase{
-      .name = "out_of_gas_before_first_mutation",
-      .instructions = {op_imm(Op::kAddi, 1, 0, 1),
-                       spec(0x00000073U, Op::kEcall)},
-      .initial_regs = regs,
-      .initial_memory = memory,
-      .gas_limit = 0,
-  });
+  for (const CrosscheckCase &test_case : semantic_trap_cases()) {
+    SCOPED_TRACE(test_case.name);
+    compare_to_machine(test_case);
+  }
 }
 
 TEST(Rv32SpecModelCrosscheckTest, semanticTrapsMatchSpecOnThreadedMachine)
 {
-  std::array<uint32_t, kRegisterCount> regs = {};
-  std::vector<uint8_t> memory(64, 0xa5);
-
-  compare_to_threaded_machine(CrosscheckCase{
-      .name = "taken_branch_to_bad_pc",
-      .instructions = {op_imm(Op::kAddi, 1, 0, 1),
-                       spec(branch(0, 1, 1, 12), Op::kBeq, 0, 1, 1, 12),
-                       op_imm(Op::kAddi, 2, 0, 99)},
-      .initial_regs = regs,
-      .initial_memory = memory,
-      .gas_limit = 10,
-  });
-
-  compare_to_threaded_machine(CrosscheckCase{
-      .name = "jal_to_bad_pc",
-      .instructions = {spec(j_type(1, 8), Op::kJal, 1, 0, 0, 8)},
-      .initial_regs = regs,
-      .initial_memory = memory,
-      .gas_limit = 10,
-  });
-
-  compare_to_threaded_machine(CrosscheckCase{
-      .name = "jalr_to_bad_pc",
-      .instructions = {op_imm(Op::kAddi, 1, 0, 13),
-                       spec(jalr(2, 1, 0), Op::kJalr, 2, 1, 0, 0),
-                       spec(0x00000073U, Op::kEcall)},
-      .initial_regs = regs,
-      .initial_memory = memory,
-      .gas_limit = 10,
-  });
-
-  regs[1] = 3;
-  compare_to_threaded_machine(CrosscheckCase{
-      .name = "unaligned_load",
-      .instructions = {spec(load(2, 2, 1, 0), Op::kLw, 2, 1, 0, 0),
-                       spec(0x00000073U, Op::kEcall)},
-      .initial_regs = regs,
-      .initial_memory = memory,
-      .gas_limit = 10,
-  });
-
-  regs[1] = 68;
-  compare_to_threaded_machine(CrosscheckCase{
-      .name = "out_of_bounds_store",
-      .instructions = {spec(store(1, 2, 0, 2), Op::kSw, 0, 1, 2, 0),
-                       spec(0x00000073U, Op::kEcall)},
-      .initial_regs = regs,
-      .initial_memory = memory,
-      .gas_limit = 10,
-  });
-
-  regs = {};
-  compare_to_threaded_machine(CrosscheckCase{
-      .name = "ebreak_trap",
-      .instructions = {op_imm(Op::kAddi, 1, 0, 7),
-                       spec(0x00100073U, Op::kEbreak)},
-      .initial_regs = regs,
-      .initial_memory = memory,
-      .gas_limit = 10,
-  });
-
-  compare_to_threaded_machine(CrosscheckCase{
-      .name = "unimp_trap",
-      .instructions = {op_imm(Op::kAddi, 1, 0, 7),
-                       spec(0xc0001073U, Op::kUnimp)},
-      .initial_regs = regs,
-      .initial_memory = memory,
-      .gas_limit = 10,
-  });
-
-  compare_to_threaded_machine(CrosscheckCase{
-      .name = "out_of_gas_before_first_mutation",
-      .instructions = {op_imm(Op::kAddi, 1, 0, 1),
-                       spec(0x00000073U, Op::kEcall)},
-      .initial_regs = regs,
-      .initial_memory = memory,
-      .gas_limit = 0,
-  });
+  for (const CrosscheckCase &test_case : semantic_trap_cases()) {
+    SCOPED_TRACE(test_case.name);
+    compare_to_threaded_machine(test_case);
+  }
 }
 
 } // namespace
