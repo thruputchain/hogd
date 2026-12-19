@@ -29,6 +29,7 @@
 #include "hogd/base/random_bytes.h"
 #include "hogd/base/span.h"
 #include "hogd/base/status.h"
+#include "hogd/base/test_support/alloc_fault.h"
 #include "hogd/base/time.h"
 #include "hogd/base/types.h"
 #include "hogd/base/worker_pool.h"
@@ -1287,6 +1288,35 @@ TEST_F(DatabaseTest, SnapshotRejectsOverlapping)
   auto third = db_->sync_and_snapshot(0);
   ASSERT_TRUE(third);
   EXPECT_TRUE(third->second.get());
+  check_integrity();
+}
+
+// An exception after sync_and_snapshot() admits a snapshot releases its
+// claim, so later snapshots are still admitted.
+TEST_F(DatabaseTest, SnapshotThrowReleasesClaim)
+{
+  if (HOGD_SANITIZER_OWNS_OPERATOR_NEW)
+    GTEST_SKIP() << "allocation fault injection is inert under sanitizers";
+  insert_n(kInsertions / 8);
+
+  for (int n = 0;; ++n) {
+    ASSERT_LT(n, 1000) << "no allocation failure escaped sync_and_snapshot";
+    std::future<DBStatus<void>> pending;
+    try {
+      test::ScopedAllocationFailure fail(n);
+      auto snap = db_->sync_and_snapshot(0);
+      if (snap)
+        pending = std::move(snap->second);
+    } catch (const std::bad_alloc &) {
+      break;
+    }
+    if (pending.valid())
+      ASSERT_TRUE(pending.get());
+  }
+
+  auto snap = db_->sync_and_snapshot(0);
+  ASSERT_TRUE(snap);
+  EXPECT_TRUE(snap->second.get());
   check_integrity();
 }
 
