@@ -56,6 +56,25 @@ WriteBuffer::Service::go()
     wstats().add(kWsFlushBusy);
     return 0;
   }
+  // Time this thread spends as the connection's writer before go() returns.
+  struct ServiceTimer {
+    uint64_t t0 = wstats_now_ns();
+    uint64_t works0 = wstats().v[kWsGetWorks].load(std::memory_order_relaxed);
+    ~ServiceTimer()
+    {
+      auto &ws = wstats();
+      const uint64_t dt = wstats_now_ns() - t0;
+      ws.add(kWsServiceNs, dt);
+      ws.max(kWsMaxServiceNs, dt);
+      ws.max(kWsMaxServiceBatches,
+             ws.v[kWsGetWorks].load(std::memory_order_relaxed) - works0);
+      if (wstats_in_reader > 0) {
+        ws.add(kWsServiceInReader);
+        ws.add(kWsServiceInReaderNs, dt);
+        ws.max(kWsMaxServiceInReaderNs, dt);
+      }
+    }
+  } service_timer;
   get_work();
   auto &work = wb_->work_;
   if (work.empty())

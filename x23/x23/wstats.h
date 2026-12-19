@@ -45,8 +45,18 @@ enum WStat : size_t {
   kWsReadBytes,
   kWsRepliesRecv,
   kWsCallsRecv,
+  kWsServiceNs,
+  kWsServiceInReaderNs,
+  kWsServiceInReader,
+  kWsReaderCbNs,
+  kWsReaderServeNs,
   kWsMaxWorkBytes,
   kWsMaxWorkIovs,
+  kWsMaxServiceNs,
+  kWsMaxServiceInReaderNs,
+  kWsMaxServiceBatches,
+  kWsMaxReaderCbNs,
+  kWsMaxReaderServeNs,
   kWsCount,
 };
 
@@ -59,7 +69,11 @@ inline constexpr std::array<const char *, kWsCount> kWStatNames{
     "writev_ns",     "append_ns",     "dwrites", "dwrite_flush_now",
     "awrites", "read_attempts", "read_eagains", "read_bytes",
     "replies_recv", "calls_recv",
+    "service_ns", "service_in_reader_ns", "service_in_reader",
+    "reader_cb_ns", "reader_serve_ns",
     "max_work_bytes", "max_work_iovs",
+    "max_service_ns", "max_service_in_reader_ns", "max_service_batches",
+    "max_reader_cb_ns", "max_reader_serve_ns",
 };
 
 struct WStats {
@@ -113,13 +127,16 @@ wstats_total()
   for (WStats *s : r.all)
     for (size_t i = 0; i < kWsCount; ++i) {
       uint64_t x = s->v[i].load(std::memory_order_relaxed);
-      if (i == kWsMaxWorkBytes || i == kWsMaxWorkIovs)
+      if (i >= kWsMaxWorkBytes)
         out[i] = x > out[i] ? x : out[i];
       else
         out[i] += x;
     }
   return out;
 }
+
+// Nonzero while this thread is inside an RPC reader's inline dispatch.
+inline thread_local int wstats_in_reader = 0;
 
 inline uint64_t
 wstats_now_ns() noexcept
