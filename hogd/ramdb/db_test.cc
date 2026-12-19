@@ -646,8 +646,10 @@ TEST(DiskWriterTest, WritesFailAfterWriterError)
     return std::as_bytes(std::span(str));
   };
   ASSERT_TRUE(s.map.put(bytes(key), 0, bytes(key)));
-  // This commit lands, then the writer fails to start 1.log.
-  (void)s.dw.sync();
+  // This commit lands, then the writer fails to start 1.log, which can race
+  // ahead of sync() returning.
+  DBStatus<uint64_t> first = s.dw.sync();
+  ASSERT_TRUE(first || first.error() == DBCode::kIO);
   DBStatus<uint64_t> failed = s.dw.sync();
   ASSERT_FALSE(static_cast<bool>(failed));
   ASSERT_EQ(failed.error(), DBCode::kIO);
