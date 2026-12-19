@@ -1755,14 +1755,14 @@ TEST(ItemLockTest, ExclusiveNNIntDowngradeToRegularRevalidates)
 TEST(ItemLockTest, ExclusiveDeployContractIsPricedAndBlocksPeers)
 {
   constexpr uint32_t kContractSize = 40;
-  const int128_t kDeployCost = kTestCostModel.get_deployment_cost(
-      make_deployed_hash(0xD0, kContractSize));
+  const auto deployed = make_deployed_hash(0xD0, kContractSize);
+  const int128_t kDeployCost = kTestCostModel.get_deployment_cost(deployed);
   // Guard the fixture rather than the code under test: a free deployment
   // would make the cost assertions below vacuous.
   ASSERT_GT(kDeployCost, 0);
 
   ItemLock lock(0);
-  auto exclusive = make_deploy_change(0xD0, kContractSize);
+  ItemChange exclusive = DeployedContractData(deployed);
   exclusive.set_permanent_exclusive();
 
   auto acquired =
@@ -1792,7 +1792,7 @@ TEST(ItemLockTest, ExclusiveDeployContractIsPricedAndBlocksPeers)
   EXPECT_TRUE(lock.is_finalized());
   ASSERT_TRUE(lock.get_inner<NewDeploymentLock>() != nullptr);
   ASSERT_EQ(refcount_bumps.size(), 1U);
-  EXPECT_EQ(*refcount_bumps[0], make_deployed_hash(0xD0, kContractSize).hash);
+  EXPECT_EQ(*refcount_bumps[0], deployed.hash);
 
   // The permanent exclusive lock outlives the commit: nothing else in the
   // block may touch the key, not even an identical deploy.
