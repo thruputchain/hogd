@@ -178,7 +178,9 @@ struct SafeItemHeader {
   // returns an ItemHeader if it is valid.
   std::optional<ItemHeader> operator()() const
   {
-    if (storage > std::to_underlying(ItemStorage::kCommit))
+    // Nothing writes kBig records.
+    if (storage > std::to_underlying(ItemStorage::kCommit) ||
+        storage == std::to_underlying(ItemStorage::kBig))
       return std::nullopt;
     if (key_len == 0)
       return std::nullopt;
@@ -442,12 +444,6 @@ load_log_file(
         info("couldn't read item: {}", ret.error());
         return DBError(DBCode::kCorruption);
       }
-      break;
-    }
-
-    case kBig:
-    {
-      panic("not implemented yet");
       break;
     }
 
