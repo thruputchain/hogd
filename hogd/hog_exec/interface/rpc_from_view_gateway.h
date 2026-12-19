@@ -41,20 +41,18 @@ class ViewGatewayRpc {
 public:
   using rpc_service = ViewGateway1;
 
-  // Whether viewgateway_view_traced runs. Only a local development node
-  // serves it.
-  enum class TracedViews { kRefused, kServed };
+  // Whether a view's payload carries the trace of its execution. Only a local
+  // development node includes it.
+  enum class ViewTraces { kOmitted, kIncluded };
 
   ViewGatewayRpc(std::string const &db_executor_address,
                  std::string const &event_host, std::uint16_t event_exec_port,
-                 TracedViews traced_views);
+                 ViewTraces view_traces);
 
   static ViewGatewayIntroOutcome
   viewgateway_intro(ProtocolCommit const &protocol);
 
   x23::Async<ViewGatewayResult> viewgateway_view(TransactionViewQuery query);
-  x23::Async<ViewGatewayTracedResult>
-  viewgateway_view_traced(TransactionViewQuery query);
   // The budget includes queue time and is checked between calls and retries.
   // It does not interrupt a running VM or a pending database RPC. The public
   // gateway must also enforce its response deadline.
@@ -135,7 +133,7 @@ private:
   x23::Async<void> close_all_view_states();
   x23::Async<std::optional<std::pair<BlockID, BlockHeight>>> current_view_pin();
 
-  const TracedViews traced_views_;
+  const ViewTraces view_traces_;
   std::atomic<bool> shutdown_flag_ = false;
   std::atomic<bool> refresh_flag_ = false;
   DatabaseProxy db_proxy_;
@@ -161,8 +159,8 @@ public:
   ViewGatewayServer(std::string const &db_executor_address,
                     std::string const &event_host,
                     std::uint16_t event_exec_port,
-                    ViewGatewayRpc::TracedViews traced_views)
-    : RpcServer(db_executor_address, event_host, event_exec_port, traced_views)
+                    ViewGatewayRpc::ViewTraces view_traces)
+    : RpcServer(db_executor_address, event_host, event_exec_port, view_traces)
   {}
 };
 

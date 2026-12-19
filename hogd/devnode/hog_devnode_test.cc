@@ -2592,8 +2592,8 @@ first_child_trace(InvocationFrameTrace const &trace)
 }
 
 // Views a bootstrap wallet transferring `amount` of the native token to the
-// faucet, with its trace.
-ViewGatewayTracedResult
+// faucet.
+ViewGatewayResult
 trace_native_transfer_view(Readiness const &readiness, int128_t amount)
 {
   auto client = create_client<ViewGateway1>(readiness.view_gateway.host,
@@ -2627,7 +2627,7 @@ trace_native_transfer_view(Readiness const &readiness, int128_t amount)
       .invoke_flags = {},
       .block_timepoint = view_timepoint_now(),
   };
-  return client.viewgateway_view_traced(query)();
+  return client.viewgateway_view(query)();
 }
 
 TEST(HogDevnode, ViewGatewayTracesNestedCall)
@@ -2643,11 +2643,12 @@ TEST(HogDevnode, ViewGatewayTracesNestedCall)
   Readiness readiness = process.wait_for_readiness();
 
   {
-    ViewGatewayTracedResult result =
+    ViewGatewayResult result =
         trace_native_transfer_view(readiness, int128_t{1'000});
     ASSERT_EQ(result.outcome(), ViewGatewayOutcome::ViewGatewayOk);
-    InvocationFrameTrace const &trace = result.payload().trace;
-    EXPECT_EQ(trace.status, result.payload().view.output);
+    ASSERT_TRUE(result.payload().trace);
+    InvocationFrameTrace const &trace = *result.payload().trace;
+    EXPECT_EQ(trace.status, result.payload().output);
     EXPECT_EQ(trace.status.status_code(), InvocationFrameStatusCode::Return);
     InvocationFrameTrace const *child = first_child_trace(trace);
     ASSERT_NE(child, nullptr);
@@ -2672,11 +2673,12 @@ TEST(HogDevnode, ViewGatewayTracesFailedNestedCall)
 
   {
     // More than the wallet holds, so the native token reverts the transfer.
-    ViewGatewayTracedResult result =
+    ViewGatewayResult result =
         trace_native_transfer_view(readiness, int128_t{1} << 100);
     ASSERT_EQ(result.outcome(), ViewGatewayOutcome::ViewGatewayOk);
+    ASSERT_TRUE(result.payload().trace);
     InvocationFrameTrace const *child =
-        first_child_trace(result.payload().trace);
+        first_child_trace(*result.payload().trace);
     ASSERT_NE(child, nullptr);
     EXPECT_EQ(child->invocation.invoked_address, kNativeTokenContractAddress);
     EXPECT_EQ(child->status.status_code(), InvocationFrameStatusCode::Abort);

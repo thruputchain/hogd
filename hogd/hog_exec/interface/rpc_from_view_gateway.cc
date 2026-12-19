@@ -69,8 +69,8 @@ make_view_database_identifier(std::string const &db_executor_address)
 ViewGatewayRpc::ViewGatewayRpc(std::string const &db_executor_address,
                                std::string const &event_host,
                                std::uint16_t event_exec_port,
-                               TracedViews traced_views)
-  : traced_views_(traced_views),
+                               ViewTraces view_traces)
+  : view_traces_(view_traces),
     db_proxy_(make_view_database_identifier(db_executor_address)),
     event_server_proxy_(x23::HostPort{event_host, event_exec_port})
 {
@@ -99,34 +99,13 @@ ViewGatewayRpc::viewgateway_view(TransactionViewQuery query)
   // local once the frame went away.
   co_await default_threadpool().bg();
   query = normalize_public_view_query(std::move(query));
-  co_return co_await run_view_with_retries(query, /*trace=*/nullptr);
-}
-
-x23::Async<ViewGatewayTracedResult>
-ViewGatewayRpc::viewgateway_view_traced(TransactionViewQuery query)
-{
-  using enum ViewGatewayOutcome;
-  if (traced_views_ == TracedViews::kRefused) {
-    co_return ViewGatewayTracedResult(ViewGatewayTracingUnavailable);
+  if (view_traces_ == ViewTraces::kOmitted) {
+    co_return co_await run_view_with_retries(query, /*trace=*/nullptr);
   }
-  // Off the RPC reader, as in viewgateway_view.
-  co_await default_threadpool().bg();
-  query = normalize_public_view_query(std::move(query));
   InvocationFrameTrace trace;
-  ViewGatewayResult view = co_await run_view_with_retries(query, &trace);
-  ViewGatewayTracedResult result(view.outcome());
-  switch (view.outcome()) {
-  case ViewGatewayOk:
-    result.payload().view = std::move(view.payload());
+  ViewGatewayResult result = co_await run_view_with_retries(query, &trace);
+  if (result.outcome() == ViewGatewayOutcome::ViewGatewayOk) {
     result.payload().trace = std::move(trace);
-    break;
-  case ViewGatewayInvalidInput:
-    result.error_code() = view.error_code();
-    break;
-  case ViewGatewayAbandoned:
-  case ViewGatewayInternalError:
-  case ViewGatewayTracingUnavailable:
-    break;
   }
   co_return result;
 }
@@ -195,8 +174,6 @@ ViewGatewayRpc::run_batch_attempt(ViewGatewayBatchQuery const &query,
       co_return ViewGatewayBatchResult(Outcome::ViewGatewayBatchInvalidRequest);
     case ViewGatewayOutcome::ViewGatewayOk:
       break;
-    case ViewGatewayOutcome::ViewGatewayTracingUnavailable:
-      panic("viewgateway: an untraced view reported tracing unavailable");
     }
     auto &payload = result.payload();
     TransactionViewResult call_result{.output = std::move(payload.output),
