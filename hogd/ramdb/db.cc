@@ -487,7 +487,7 @@ Database::write_snapshot(const std::string &path, uint64_t begin_lsn,
   // Declared before snap_writer so it runs after the writer has closed the
   // file.
   Defer remove_tmp{[this, &tmp_path] {
-    if (ErrnoStatus<void> r = dir_.unlink(tmp_path); !r)
+    if (ErrnoStatus<void> r = dir_.unlink(tmp_path); !r && r.error() != ENOENT)
       warn("failed to remove failed snapshot's {}", tmp_path);
   }};
   DiskWriter snap_writer{*loglet_allocator_, dir_, 0};
@@ -652,7 +652,7 @@ Database::open_internal(std::string_view path, std::optional<uint64_t> lsn,
   for (const std::string &f : *files) {
     if (!f.starts_with(kSnapshotTmpPrefix) || !f.ends_with(kSnapshotTmpSuffix))
       continue;
-    if (ErrnoStatus<void> r = db->dir_.unlink(f); !r)
+    if (ErrnoStatus<void> removed = db->dir_.unlink(f); !removed)
       warn("failed to remove leftover snapshot temp file {}", f);
   }
 

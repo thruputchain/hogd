@@ -1392,8 +1392,8 @@ TEST_F(DatabaseTest, SnapshotRecommendedCountsRecoveredWal)
   check_integrity();
 }
 
-// A failed snapshot removes its temp file, and snapshot_recommended() then
-// waits for at least one more WAL file's worth of WAL before retrying.
+// A failed snapshot removes its temp file, and snapshot_recommended() backs
+// off by 2^(n-1) WAL files after n failures in a row, until one succeeds.
 TEST_F(DatabaseTest, FailedSnapshotRemovesTempFileAndBacksOff)
 {
   constexpr size_t kSmallFileThreshold = 64 * 1024;
@@ -1402,28 +1402,59 @@ TEST_F(DatabaseTest, FailedSnapshotRemovesTempFileAndBacksOff)
   ASSERT_TRUE(static_cast<bool>(
       open_db(std::numeric_limits<uint64_t>::max(), kSmallFileThreshold)));
   insert_n(kInsertions);
-  DBStatus<uint64_t> lsn = db_->sync();
-  ASSERT_TRUE(lsn);
+  ASSERT_TRUE(db_->sync());
   ASSERT_TRUE(db_->snapshot_recommended());
 
   // A directory at the snapshot's final name makes its rename fail.
-  std::string blocker =
-      std::format("{}/{}", dir_.get_path(),
-                  std::format(kSnapshotFileFormat, 0, *lsn + 1));
-  ASSERT_EQ(mkdir(blocker.c_str(), 0700), 0);
-  auto snap = db_->sync_and_snapshot(0);
-  ASSERT_TRUE(snap);
-  EXPECT_FALSE(snap->second.get());
-  ASSERT_EQ(rmdir(blocker.c_str()), 0);
+  auto fail_snapshot = [this] {
+    DBStatus<uint64_t> lsn = db_->sync();
+    ASSERT_TRUE(lsn);
+    std::string blocker =
+        std::format("{}/{}", dir_.get_path(),
+                    std::format(kSnapshotFileFormat, 0, *lsn + 1));
+    ASSERT_EQ(mkdir(blocker.c_str(), 0700), 0);
+    auto snap = db_->sync_and_snapshot(0);
+    ASSERT_TRUE(snap);
+    EXPECT_FALSE(snap->second.get());
+    ASSERT_EQ(rmdir(blocker.c_str()), 0);
+  };
+  auto write_wal = [this](size_t bytes) {
+    size_t start = db_->disk_bytes_written();
+    while (db_->disk_bytes_written() - start < bytes) {
+      insert_n(32);
+      ASSERT_TRUE(db_->sync());
+    }
+  };
 
+  ASSERT_NO_FATAL_FAILURE(fail_snapshot());
   ErrnoStatus<std::vector<std::string>> files = dir_.list();
   ASSERT_TRUE(files);
   for (const std::string &f : *files)
     EXPECT_FALSE(f.starts_with(kSnapshotTmpPrefix)) << f;
   EXPECT_FALSE(db_->snapshot_recommended());
+  ASSERT_NO_FATAL_FAILURE(write_wal(kSmallFileThreshold));
+  EXPECT_TRUE(db_->snapshot_recommended());
 
-  insert_n(kInsertions / 8);
+  ASSERT_NO_FATAL_FAILURE(fail_snapshot());
+  ASSERT_NO_FATAL_FAILURE(write_wal(kSmallFileThreshold));
+  EXPECT_FALSE(db_->snapshot_recommended());
+  ASSERT_NO_FATAL_FAILURE(write_wal(kSmallFileThreshold));
+  EXPECT_TRUE(db_->snapshot_recommended());
+
+  // A success resets the backoff to one WAL file.
+  auto snap = db_->sync_and_snapshot(0);
+  ASSERT_TRUE(snap);
+  ASSERT_TRUE(snap->second.get());
+  for (int round = 0; round < 2; ++round) {
+    for (const auto &[key, value] : oracle_) {
+      ASSERT_TRUE(db_->put(std::as_bytes(std::span(key)), 0,
+                           std::as_bytes(std::span(value))));
+    }
+  }
   ASSERT_TRUE(db_->sync());
+  ASSERT_TRUE(db_->snapshot_recommended());
+  ASSERT_NO_FATAL_FAILURE(fail_snapshot());
+  ASSERT_NO_FATAL_FAILURE(write_wal(kSmallFileThreshold));
   EXPECT_TRUE(db_->snapshot_recommended());
 }
 
