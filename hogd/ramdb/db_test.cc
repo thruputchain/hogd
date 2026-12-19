@@ -2073,6 +2073,28 @@ TEST(LogletDeathTest, ReservedAllocStopsWhenEmpty)
                    "CHECK FAILED");
 }
 
+// A reclamation pass that frees nothing must not start another right away, or
+// the compactor spins while memory stays low; the next alloc() asks again.
+TEST(Loglet, FailedReclamationWaitsForNextAlloc)
+{
+  int low_mem_calls = 0;
+  auto allocator = LogletAllocator::create(2 * kLogletRegionSize, 1,
+                                           [&] { ++low_mem_calls; });
+  ASSERT_NE(allocator, nullptr);
+  UniqueLoglet a = make_unique_loglet(*allocator, LogletMode::kMemoryItems);
+  ASSERT_TRUE(static_cast<bool>(a));
+  UniqueLoglet b = make_unique_loglet(*allocator, LogletMode::kMemoryItems,
+                                      /*use_reserved=*/true);
+  ASSERT_TRUE(static_cast<bool>(b));
+  ASSERT_EQ(low_mem_calls, 1);
+
+  allocator->low_mem_done(/*success=*/false);
+  EXPECT_EQ(low_mem_calls, 1);
+
+  EXPECT_EQ(allocator->alloc(LogletMode::kMemoryItems), nullptr);
+  EXPECT_EQ(low_mem_calls, 2);
+}
+
 TEST(Loglet, CloneZeroesNextSlot)
 {
   auto allocator = LogletAllocator::create(2 * kLogletRegionSize, 1, [] {});
