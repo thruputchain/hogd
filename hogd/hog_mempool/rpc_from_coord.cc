@@ -676,6 +676,7 @@ MempoolCoordinatorRpc::submit_unvetted(ParallelSignedTransactionBatch batch,
         co_return;
       });
 
+  auto notify = std::make_shared<SharedSignedTransactionBatch>();
   auto add_node = submit_dag.async<void>(
       "add txs", submit_dag.after(capacity_node),
       [&, commit_guard, original_indices, outcomes]() -> x23::Async<void> {
@@ -686,23 +687,25 @@ MempoolCoordinatorRpc::submit_unvetted(ParallelSignedTransactionBatch batch,
         // nominate() and validate() before the txs have been verified.
         const SchedGatewaySubmitOutcomeBatch add_outcomes =
             co_await scheduler_->add_txs(
-                *txs, *tx_hashes, *signed_tx_hashes,
-                Scheduler::CachedVariant::kSubmitUnvetted);
-        CHECK_EQ(add_outcomes.size(), txs->size());
-        CHECK_EQ(original_indices->size(), txs->size());
-        SignedTransactionBatch admitted_txs;
-        admitted_txs.reserve(txs->size());
+                std::move(*txs), *tx_hashes, *signed_tx_hashes,
+                Scheduler::CachedVariant::kSubmitUnvetted, notify.get());
+        CHECK_EQ(add_outcomes.size(), notify->size());
+        CHECK_EQ(original_indices->size(), notify->size());
+        size_t admitted = 0;
         for (size_t i = 0; i < add_outcomes.size(); i++) {
           const SchedGatewaySubmitOutcome outcome = add_outcomes[i];
           (*outcomes)[(*original_indices)[i]] = outcome;
           if (outcome ==
               SchedGatewaySubmitOutcome::SchedGatewaySubmitAdmitted) {
-            admitted_txs.push_back(std::move((*txs)[i]));
+            if (admitted != i) {
+              (*notify)[admitted] = std::move((*notify)[i]);
+            }
+            ++admitted;
           }
         }
-        *txs = std::move(admitted_txs);
+        notify->resize(admitted);
         MempoolMetrics::instance().accepted_unvetted_tx_count.increment(
-            txs->size());
+            admitted);
         // [commit_guard] is a smart pointer that has a [reset()] method just
         // like [x23::CoroGuard]. clang-tidy prefers that we dereference
         // [commit_guard] with [*] below rather than write
@@ -713,10 +716,10 @@ MempoolCoordinatorRpc::submit_unvetted(ParallelSignedTransactionBatch batch,
 
   submit_dag.async<void>(
       "launch vetted notify", submit_dag.after(add_node),
-      [&, txs]() -> x23::Async<void> {
+      [&, notify]() -> x23::Async<void> {
         pending_detached_coroutines_.fetch_add(1, std::memory_order_acquire);
         [](MempoolCoordinatorRpc &coord,
-           std::shared_ptr<SignedTransactionBatch> txs) -> x23::Detached {
+           std::shared_ptr<SharedSignedTransactionBatch> txs) -> x23::Detached {
           // We serialize and send the response in a detached coroutine so that
           // the admission RPC does not wait on the coordinator notification.
           ParallelBatch response;
@@ -724,7 +727,7 @@ MempoolCoordinatorRpc::submit_unvetted(ParallelSignedTransactionBatch batch,
           co_await coord.coord_client_->coordscheduler_notify_vetted(response);
           coord.pending_detached_coroutines_.fetch_sub(
               1, std::memory_order_release);
-        }(*this, txs);
+        }(*this, notify);
         co_return;
       });
 
@@ -845,10 +848,11 @@ MempoolCoordinatorRpc::schedulercoord_submit_vetted(
         // The coordinator supplies vetted txs in the encodings a block under
         // validation executes, so they replace other encodings of their
         // bodies.
-        co_await scheduler_->add_txs(*txs, *tx_hashes, *signed_tx_hashes,
+        co_await scheduler_->add_txs(std::move(*txs), *tx_hashes,
+                                     *signed_tx_hashes,
                                      Scheduler::CachedVariant::kSubmitVetted);
         MempoolMetrics::instance().accepted_vetted_tx_count.increment(
-            txs->size());
+            tx_hashes->size());
         // [commit_guard] is a smart pointer that has a [reset()] method just
         // like [x23::CoroGuard]. clang-tidy prefers that we dereference
         // [commit_guard] with [*] below rather than write
@@ -1048,7 +1052,7 @@ MempoolCoordinatorRpc::get_txset_hash(
 
 x23::Async<void>
 MempoolCoordinatorRpc::propose_batch(
-    BlockID block_id, x23::span<const SignedTransaction> txs,
+    BlockID block_id, x23::span<const SharedSignedTransaction> txs,
     x23::XdrVec<NondeterministicProposalData> &transaction_nominations,
     x23::span<ExecResult> ret_chunk, size_t executor_idx)
 {
@@ -1077,7 +1081,7 @@ MempoolCoordinatorRpc::propose_batch(
 // executing txs without having to wait for *all* txs to arrive first.
 x23::Async<void>
 MempoolCoordinatorRpc::multiplex_large_chunk_across_executors(
-    BlockID block_id, x23::span<const SignedTransaction> txs,
+    BlockID block_id, x23::span<const SharedSignedTransaction> txs,
     x23::Vec<x23::XdrVec<NondeterministicProposalData>> &nomination_chunks,
     x23::span<ExecResult> ret)
 {
@@ -1096,8 +1100,8 @@ MempoolCoordinatorRpc::multiplex_large_chunk_across_executors(
   // executor via [propose_batch()].
   for (size_t i = 0; i < chunks.size(); i++) {
     const ChunkRange &chunk = chunks[i];
-    x23::span<const SignedTransaction> tx_chunk(txs.begin() + chunk.start,
-                                                txs.begin() + chunk.end);
+    x23::span<const SharedSignedTransaction> tx_chunk(txs.begin() + chunk.start,
+                                                      txs.begin() + chunk.end);
     x23::span<ExecResult> ret_chunk(ret.begin() + chunk.start,
                                     ret.begin() + chunk.end);
 
@@ -1127,7 +1131,7 @@ MempoolCoordinatorRpc::multiplex_large_chunk_across_executors(
 
 x23::Async<void>
 MempoolCoordinatorRpc::propose_batch_in_chunks(
-    BlockID block_id, x23::span<SignedTransaction> txs,
+    BlockID block_id, x23::span<const SharedSignedTransaction> txs,
     x23::XdrVec<NondeterministicProposalData> &transaction_nominations,
     x23::span<ExecResult> ret)
 {
@@ -1152,8 +1156,8 @@ MempoolCoordinatorRpc::propose_batch_in_chunks(
   CHECK_EQ(ret.size(), txs.size());
   for (size_t i = 0; i < large_chunks.size(); i++) {
     const ChunkRange &chunk = large_chunks[i];
-    x23::span<const SignedTransaction> tx_chunk(txs.begin() + chunk.start,
-                                                txs.begin() + chunk.end);
+    x23::span<const SharedSignedTransaction> tx_chunk(txs.begin() + chunk.start,
+                                                      txs.begin() + chunk.end);
     // The executor outcome for each tx is written into this span.
     x23::span<ExecResult> status_chunk(ret.begin() + chunk.start,
                                        ret.begin() + chunk.end);
@@ -1363,7 +1367,7 @@ MempoolCoordinatorRpc::add_schedule_nodes(x23::Dag &dag, PendingBlock &cache,
             co_await scheduler_guard(scheduler_->global_lock_);
             scheduler_->schedule(kMaxBlockSize / kNumSchedulerIterations,
                                  cache.tx_hashes, cache.signed_tx_hashes,
-                                 cache.txs);
+                                 cache.nominated_txs);
           }
           const size_t start = state->num_scheduled;
           const size_t end = cache.tx_hashes.size();
@@ -1394,8 +1398,9 @@ MempoolCoordinatorRpc::add_schedule_nodes(x23::Dag &dag, PendingBlock &cache,
           // [schedule()] appends transactions to the end of [txs]. We reserve
           // [txs] up front in [schedulercoord_propose_block()], so spans into
           // it do not become invalid when later schedule nodes append more txs.
-          x23::span<SignedTransaction> txs_span(cache.txs.begin() + start,
-                                                cache.txs.begin() + end);
+          x23::span<const SharedSignedTransaction> txs_span(
+              cache.nominated_txs.begin() + start,
+              cache.nominated_txs.begin() + end);
           co_await propose_batch_in_chunks(
               cache.block_id, txs_span, cache.transaction_nomination_chunks[i],
               ret_span);
@@ -1428,9 +1433,9 @@ MempoolCoordinatorRpc::add_schedule_nodes(x23::Dag &dag, PendingBlock &cache,
                 std::make_move_iterator(chunk_nominations.begin()),
                 std::make_move_iterator(chunk_nominations.end()));
 
-            // We need to remove failed txs from [cache.txs],
+            // We need to remove failed txs from [cache.nominated_txs],
             // so [tx_write_idx] tracks where to overwrite
-            // successful txs to in [cache.txs].
+            // successful txs to in [cache.nominated_txs].
             for (size_t tx_idx = state->num_tx_outcomes_processed;
                  tx_idx < state->handle_end_indices[i]; tx_idx++) {
               if (tx_succeeded(cache.statuses[tx_idx])) {
@@ -1440,7 +1445,8 @@ MempoolCoordinatorRpc::add_schedule_nodes(x23::Dag &dag, PendingBlock &cache,
                     cache.signed_tx_hashes[tx_idx]);
                 state->txset_hash_chunks[i].push_back(tx_hash);
                 if (state->tx_write_idx != tx_idx) {
-                  cache.txs[state->tx_write_idx] = std::move(cache.txs[tx_idx]);
+                  cache.nominated_txs[state->tx_write_idx] =
+                      std::move(cache.nominated_txs[tx_idx]);
                 }
                 state->tx_write_idx++;
               }
@@ -1574,8 +1580,9 @@ MempoolCoordinatorRpc::add_schedule_nodes(x23::Dag &dag, PendingBlock &cache,
           }
           const size_t start = state->summarized_chunks[i].start;
           const size_t end = state->summarized_chunks[i].end;
-          x23::span<const SignedTransaction> txs_span(cache.txs.begin() + start,
-                                                      cache.txs.begin() + end);
+          x23::span<const SharedSignedTransaction> txs_span(
+              cache.nominated_txs.begin() + start,
+              cache.nominated_txs.begin() + end);
           co_await append_to_parallel_batch(
               txs_span, cache.proposal_result.proposed_block().txs);
           co_return;
@@ -1586,7 +1593,7 @@ MempoolCoordinatorRpc::add_schedule_nodes(x23::Dag &dag, PendingBlock &cache,
   nodes.resize_txs =
       dag.async<void>("resize nominated txs", dag.after(nodes.summarize),
                       [&, state]() -> x23::Async<void> {
-                        cache.txs.resize(state->tx_write_idx);
+                        cache.nominated_txs.resize(state->tx_write_idx);
                         co_return;
                       });
   return nodes;
@@ -1831,21 +1838,20 @@ MempoolCoordinatorRpc::schedulercoord_propose_block(BlockID parent_id,
         // We place the block txs and tx hashes into these vectors. We mark
         // these vectors static and clear them on each call to [nominate()] so
         // to avoid memory allocation/free overhead.
-        x23::XdrVec<SignedTransaction> tmp =
-            std::move(nominated_block_cache_.txs);
-        [](x23::XdrVec<SignedTransaction> to_clear) -> x23::Detached {
+        SharedSignedTransactionBatch tmp =
+            std::move(nominated_block_cache_.nominated_txs);
+        [](SharedSignedTransactionBatch to_clear) -> x23::Detached {
           co_await default_coropoll().pool_.bg();
           to_clear.clear();
         }(std::move(tmp));
 
-        nominated_block_cache_.txs = {};
-        nominated_block_cache_.txs.reserve(kMaxBlockSize);
+        nominated_block_cache_.nominated_txs = {};
         nominated_block_cache_.tx_hashes.clear();
         nominated_block_cache_.signed_tx_hashes.clear();
         nominated_block_cache_.result_tx_hashes.clear();
         nominated_block_cache_.result_signed_tx_hashes.clear();
         nominated_block_cache_.result_tx_nominations.clear();
-        nominated_block_cache_.txs.reserve(kMaxBlockSize);
+        nominated_block_cache_.nominated_txs.reserve(kMaxBlockSize);
         nominated_block_cache_.tx_hashes.reserve(kMaxBlockSize);
         nominated_block_cache_.signed_tx_hashes.reserve(kMaxBlockSize);
         nominated_block_cache_.result_tx_hashes.reserve(kMaxBlockSize);
@@ -2112,13 +2118,16 @@ MempoolCoordinatorRpc::schedulercoord_commit_genesis_ceremony(
 
     PendingBlock &cache = nominated_block_cache_;
     cache.block_id = block_id;
-    cache.txs = std::move(txs);
+    cache.nominated_txs.clear();
+    cache.nominated_txs.reserve(txs.size());
     cache.tx_hashes.clear();
-    cache.tx_hashes.reserve(cache.txs.size());
+    cache.tx_hashes.reserve(txs.size());
     cache.signed_tx_hashes.clear();
-    cache.signed_tx_hashes.reserve(cache.txs.size());
-    for (const SignedTransaction &tx : cache.txs) {
+    cache.signed_tx_hashes.reserve(txs.size());
+    for (SignedTransaction &tx : txs) {
       const SignedTransactionHashes hashes = hash_signed_transaction(tx);
+      cache.nominated_txs.push_back(SharedSignedTransaction{
+          std::make_shared<const SignedTransaction>(std::move(tx))});
       cache.tx_hashes.push_back(hashes.tx_hash);
       cache.signed_tx_hashes.push_back(hashes.signed_tx_hash);
     }
@@ -2128,13 +2137,13 @@ MempoolCoordinatorRpc::schedulercoord_commit_genesis_ceremony(
     cache.failed_tx_hashes.clear();
     cache.failed_tx_results.clear();
     x23::span<ExecResult> ceremony_statuses(cache.statuses.begin(),
-                                            cache.txs.size());
+                                            cache.nominated_txs.size());
     std::ranges::fill(ceremony_statuses, ExecResult::ExecResultSystemError);
-    co_await propose_batch_in_chunks(block_id, cache.txs,
+    co_await propose_batch_in_chunks(block_id, cache.nominated_txs,
                                      cache.result_tx_nominations,
                                      ceremony_statuses);
     if (std::ranges::any_of(ceremony_statuses, tx_failed) ||
-        cache.result_tx_nominations.size() != cache.txs.size()) {
+        cache.result_tx_nominations.size() != cache.nominated_txs.size()) {
       co_await cleanup();
       co_return result(GenesisCeremonyOutcome::GenesisCeremonyExecutionFailed);
     }
@@ -2162,7 +2171,7 @@ MempoolCoordinatorRpc::schedulercoord_commit_genesis_ceremony(
         SchedulerProposalOutcome::SchedulerProposalOK);
     SchedulerProposedBlock &proposed = cache.proposal_result.proposed_block();
     proposed.block_id = block_id;
-    co_await t_to_parallel_batch(cache.txs, proposed.txs);
+    co_await t_to_parallel_batch(cache.nominated_txs, proposed.txs);
     // ParallelBatch contains nested x23::Vec members.  Keep each owner valid
     // until its normal destructor runs: GCC's optimized coroutine lowering can
     // otherwise reuse the moved-from frame slot before emitting its cleanup.
@@ -3242,24 +3251,24 @@ MempoolCoordinatorRpc::schedulercoord_commit_block_impl(
   // Size the committed block while the commit RPCs are in flight, so
   // finalize only records it. Finalize must depend on this node: it clears
   // [validated_block_cache_], which [committed_cache] may point into.
-  // [committed_cache->txs] is exactly the committed set in both branches: a
-  // nominated block's txs are compacted to the successful ones (its
-  // [tx_hashes] also holds nomination failures), and a validated block holds
-  // every tx of the block.
-  auto measure_block_node =
-      commit_dag.cpu<size_t>("measure committed block",
-                             commit_dag.after(prepare_node), [&]() -> size_t {
-                               if (invalid_consensus_value) {
-                                 return 0;
-                               }
-                               CHECK_PTR(commit_plan.committed_cache);
-                               size_t tx_bytes = 0;
-                               for (const SignedTransaction &tx :
-                                    commit_plan.committed_cache->txs) {
-                                 tx_bytes += x23::xdr_size(tx);
-                               }
-                               return tx_bytes;
-                             });
+  // Nomination compacts the shared transactions to successful ones.
+  // Validation retains the whole block in [txs].
+  auto measure_block_node = commit_dag.cpu<size_t>(
+      "measure committed block", commit_dag.after(prepare_node),
+      [&]() -> size_t {
+        if (invalid_consensus_value) {
+          return 0;
+        }
+        CHECK_PTR(commit_plan.committed_cache);
+        size_t tx_bytes = 0;
+        for (const SignedTransaction &tx : commit_plan.committed_cache->txs) {
+          tx_bytes += x23::xdr_size(tx);
+        }
+        for (const auto &tx : commit_plan.committed_cache->nominated_txs) {
+          tx_bytes += x23::xdr_size(*tx.value);
+        }
+        return tx_bytes;
+      });
 
   auto abandon_snapshots_node = commit_dag.async<void>(
       "abandon snapshots", commit_dag.after(prepare_node),
@@ -3477,7 +3486,8 @@ MempoolCoordinatorRpc::schedulercoord_commit_block_impl(
         CHECK_PTR(commit_plan.committed_cache);
         last_committed_block_ = commit_plan.committed_cache->db_tip;
         const size_t committed_tx_count =
-            commit_plan.committed_cache->txs.size();
+            commit_plan.committed_cache->txs.size() +
+            commit_plan.committed_cache->nominated_txs.size();
         // Be careful to not do [nominated_block_cache_ = {}]. We pre-allocate
         // elements in the vectors in [nominated_block_cache_], so if we clear
         // those vectors, we will experience segfaults because we will later

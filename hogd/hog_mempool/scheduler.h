@@ -34,6 +34,29 @@
 
 namespace hogd {
 
+// A shared transaction encodes as its value, without an XDR optional tag.
+struct SharedSignedTransaction {
+  std::shared_ptr<const SignedTransaction> value;
+
+  friend size_t xdr_size(const SharedSignedTransaction &tx)
+  {
+    return x23::xdr_size(*tx.value);
+  }
+  friend void xdr_serialize(auto &serializer, const SharedSignedTransaction &tx)
+  {
+    serializer(*tx.value);
+  }
+};
+using SharedSignedTransactionBatch = x23::XdrVec<SharedSignedTransaction>;
+
+} // namespace hogd
+
+template<>
+struct x23::serialize_equiv<hogd::SignedTransaction,
+                            hogd::SharedSignedTransaction> : std::true_type {};
+
+namespace hogd {
+
 class Scheduler {
 public:
   static constexpr BlockHeight kTransactionOutcomeBlockLifetime = 50;
@@ -101,11 +124,11 @@ public:
   // [signed_tx_hashes] holds each tx's [SignedTransactionHash], aligned with
   // [txs] and [tx_hashes]. [on_variant] decides between a submission and a
   // different signed encoding of its body that is already cached.
-  x23::Async<SchedGatewaySubmitOutcomeBatch>
-  add_txs(const x23::XdrVec<SignedTransaction> &txs,
-          const x23::XdrVec<TransactionHash> &tx_hashes,
-          const SignedTransactionHashBatch &signed_tx_hashes,
-          CachedVariant on_variant);
+  // [notify] receives the submitted encoding for each admitted index.
+  x23::Async<SchedGatewaySubmitOutcomeBatch> add_txs(
+      SignedTransactionBatch txs, const x23::XdrVec<TransactionHash> &tx_hashes,
+      const SignedTransactionHashBatch &signed_tx_hashes,
+      CachedVariant on_variant, SharedSignedTransactionBatch *notify = nullptr);
 
   // [add_txs()] for callers that have not hashed the signed encodings, as an
   // unvetted submission.
@@ -125,7 +148,7 @@ public:
   // [signed_tx_hashes], keeping the three aligned.
   void schedule(size_t num_txs, x23::XdrVec<TransactionHash> &tx_hashes,
                 SignedTransactionHashBatch &signed_tx_hashes,
-                x23::XdrVec<SignedTransaction> &txs);
+                SharedSignedTransactionBatch &txs);
 
   void start_pending_nomination(BlockID block_id);
   void commit_pending_nomination(BlockID block_id);
@@ -472,7 +495,7 @@ private:
   bool account_is_ready(const ContractAddress &account,
                         bool remove_expired_txs);
 
-  bool add_txs_helper(const SignedTransaction &tx,
+  bool add_txs_helper(SignedTransaction &&tx, SharedSignedTransaction *notify,
                       const TransactionHash &tx_hash,
                       const SignedTransactionHash &signed_tx_hash,
                       CachedVariant on_variant);
