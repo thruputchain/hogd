@@ -322,13 +322,11 @@ public:
   // required to remove any epoll events.  If you don't call reset,
   // there could still be epoll events registered, or if you called
   // poison(), the file descriptor number could still be poisoned when
-  // it is recycled by another socket.  Returns the fd's WriteBuffer,
-  // if it had one.  Use close() instead for an fd that ever had
-  // awrite() or dwrite() data, so no write worker outlives the fd.
+  // it is recycled by another socket.  Returns the fd's WriteBuffer, if any.
   RefPtr<WriteBuffer> reset(BorrowedFd fd);
 
-  // Reset and close a file descriptor.  If a write worker still holds
-  // its WriteBuffer, the worker closes the fd once it finishes.
+  // Reset and close fd; required if it ever had awrite() or dwrite() data,
+  // since a write worker still holding its WriteBuffer closes it when done.
   void close(BorrowedFd fd);
 
   // The generation number (if non-zero) changes every time a file
