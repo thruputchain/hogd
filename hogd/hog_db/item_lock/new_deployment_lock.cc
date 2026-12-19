@@ -44,7 +44,7 @@ NewDeploymentLock::commit_change(bool did_finalize, int128_t snapshot_cost,
   // The address's first commit in the block references the code, so it is
   // counted once however many transactions deploy here.
   CHECK_PTR(ctx.refcount_bumps);
-  ctx.refcount_bumps->push_back(deployed_contract_hash_.hash);
+  ctx.refcount_bumps->push_back(&deployed_contract_hash_.hash);
   return ctx.cost_model->get_deployment_cost(deployed_contract_hash_) -
          snapshot_cost;
 }

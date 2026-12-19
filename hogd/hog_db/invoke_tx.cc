@@ -226,7 +226,7 @@ InvokeTX::commit()
   bool failed = false;
   // The code hashes whose refcounts this transaction bumps: one per address
   // whose deployment first commits in the block.
-  std::vector<SHA256Hash> refcount_bumps;
+  std::vector<const SHA256Hash *> refcount_bumps;
 
   for (auto &[key, vec] : changes_) {
     if (!vec.empty() && key.is_address_balance()) {
@@ -281,8 +281,8 @@ InvokeTX::commit()
   // sharded hog_db would bump the ones it holds and return the rest to the
   // commit RPC's caller.
   if (!failed) {
-    for (const auto &hash : refcount_bumps) {
-      if (auto r = block_.get().bump_contract_refcount(hash); !r) {
+    for (const auto *hash : refcount_bumps) {
+      if (auto r = block_.get().bump_contract_refcount(*hash); !r) {
         commit_error = r.error();
         failed = true;
         break;
