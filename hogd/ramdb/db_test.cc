@@ -830,6 +830,33 @@ TEST_F(DatabaseTest, RecoveryRejectsGarbageTail)
   EXPECT_EQ(ret.error(), DBCode::kCorruption);
 }
 
+// The WAL writer streams a batch to disk, so one commit can hold more bytes
+// than the heap; recovery must still replay it.
+TEST_F(DatabaseTest, RecoveryReplaysBatchLargerThanHeap)
+{
+  db_.reset();
+  const size_t heap_size = Database::estimate_heap_size(16_MiB);
+  const std::string key = "same-key";
+  const std::string value(60000, 'z');
+  {
+    DBStatus<std::unique_ptr<Database>> db =
+        Database::open(dir_.get_path(), heap_size);
+    ASSERT_TRUE(db);
+    for (size_t n = 0; n < 2 * heap_size / value.size(); ++n) {
+      ASSERT_TRUE((*db)->put(std::as_bytes(std::span(key)), 0,
+                             std::as_bytes(std::span(value))));
+    }
+    ASSERT_TRUE((*db)->sync());
+  }
+
+  DBStatus<std::unique_ptr<Database>> db =
+      Database::open(dir_.get_path(), heap_size);
+  ASSERT_TRUE(db);
+  DBStatus<DBItem> got = (*db)->get(std::as_bytes(std::span(key)));
+  ASSERT_TRUE(got);
+  EXPECT_EQ(to_string(got->value), value);
+}
+
 // Database::check must not modify the files it checks: it reports the last
 // committed LSN and leaves an uncommitted tail for open() to truncate.
 TEST_F(DatabaseTest, CheckLeavesUncommittedTailInPlace)
