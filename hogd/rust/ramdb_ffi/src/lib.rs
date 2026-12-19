@@ -215,8 +215,8 @@ fn set_last_error(msg: String) {
 
 fn map_error(err: Error) -> RamdbStatus {
     match &err {
-        Error::NotFound => {
-            clear_last_error();
+        Error::LsnNotRecoverable { .. } => {
+            set_last_error(err.to_string());
             RamdbStatus::NotFound
         }
         Error::Busy => {
@@ -354,7 +354,7 @@ pub extern "C" fn ramdb_ffi_last_error_message() -> RamdbOwnedBytes {
 /// Returns `true` if a key/value pair fits within `DEFAULT_MAX_ITEM_BYTES`.
 #[unsafe(no_mangle)]
 pub extern "C" fn ramdb_ffi_item_fits(key_len: usize, val_len: usize) -> bool {
-    Database::item_fits(key_len, val_len)
+    ramdb::format::item_fits(key_len, val_len, DEFAULT_MAX_ITEM_BYTES)
 }
 
 /// Open or create a writable Rust `ramdb` database in `dir_path`.
