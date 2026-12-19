@@ -24,8 +24,8 @@ using std::source_location;
 // Work around GCC bug #104177: coroutine frames are allocated via
 // default operator new (16-byte aligned on x86-64) but may contain
 // locals with stricter alignment (e.g., alignas(64)).  GCC never
-// calls the aligned overload (size_t, align_val_t) — that IS the
-// bug — so we override the unaligned overload to always return
+// calls the aligned overload (size_t, align_val_t); that IS the
+// bug, so we override the unaligned overload to always return
 // cache-line-aligned memory.  This doesn't help alignas(N) for
 // N > hardware_destructive_interference_size, but nothing in
 // practice needs that.  On ARM the bug is latent (misaligned

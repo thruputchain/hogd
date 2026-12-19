@@ -24,6 +24,7 @@
 #include "hogd/hog_exec/runtime/runtime.h"
 #include "invoke_args.hh"
 #include "invoke_flag.hh"
+#include "outbound_queue.hh"
 #include "retrocausal_queue.hh"
 #include "rpc_types.hh"
 #include "syscall.hh"
@@ -1636,7 +1637,8 @@ TEST(EventServerProxyMapping, BadBlockIdIsAbandonAndDoubleEmitIsUnrecoverable)
   const BlockID unknown_block = 987654;
 
   auto emit_status =
-      proxy.emit_event(unknown_block, 0, TxEventLog{}, ProposedTransaction{})();
+      proxy.emit_event(unknown_block, 0, TxEventLog{}, ProposedTransaction{},
+                       OutboundMessageBatch{})();
   ASSERT_FALSE(emit_status.has_value());
   EXPECT_EQ(emit_status.error().code(), SystemErrorCode::Abandon);
 
@@ -1645,9 +1647,11 @@ TEST(EventServerProxyMapping, BadBlockIdIsAbandonAndDoubleEmitIsUnrecoverable)
   // Unrecoverable.
   PerTransactionEventServerProxy per_tx(proxy, fw.get_block_number(),
                                         /*tx_id=*/12345);
-  auto first = per_tx.emit_events(TxEventLog{}, ProposedTransaction{})();
+  auto first = per_tx.emit_events(TxEventLog{}, ProposedTransaction{},
+                                  OutboundMessageBatch{})();
   ASSERT_TRUE(first.has_value());
-  auto second = per_tx.emit_events(TxEventLog{}, ProposedTransaction{})();
+  auto second = per_tx.emit_events(TxEventLog{}, ProposedTransaction{},
+                                   OutboundMessageBatch{})();
   ASSERT_FALSE(second.has_value());
   EXPECT_EQ(second.error().code(), SystemErrorCode::Unrecoverable);
 }

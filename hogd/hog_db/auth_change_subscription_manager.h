@@ -42,7 +42,7 @@ public:
                                         PerThread<KeyChangeBatch> key_changes);
   // Adds a subscriber. Returns nullopt on failure. On success, returns the
   // highest auth-change height already dispatched to other subscribers at the
-  // moment this one was inserted (-1 if none) — the caller must report an intro
+  // moment this one was inserted (-1 if none); the caller must report an intro
   // height >= this value so the new subscriber doesn't park forever on a height
   // whose publish it missed (issue #2814).
   x23::Async<std::optional<BlockHeight>>

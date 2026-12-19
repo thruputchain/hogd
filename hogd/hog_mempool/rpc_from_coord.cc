@@ -342,6 +342,60 @@ MempoolCoordinatorRpc::submit_unvetted_with_outcomes(
                                      /*malformed_is_protocol_error=*/true);
 }
 
+namespace {
+
+// Verifies [part] at [height] in one auth call over [client], writing its
+// results to [results] from index [start].
+x23::Async<void>
+verify_auth_rpc(auth_sched_client_t &client, BlockHeight height,
+                x23::span<const SignedTransaction> part,
+                AuthErrorCodeBatch &results, size_t start)
+{
+  const AuthErrorCodeBatch verified =
+      co_await client.authmempool_verify_transactions(height, part);
+  CHECK_EQ(verified.size(), part.size());
+  std::ranges::copy(verified, results.begin() + start);
+}
+
+} // namespace
+
+x23::Async<AuthErrorCodeBatch>
+MempoolCoordinatorRpc::verify_in_auth_rpcs(BlockHeight height,
+                                           const SignedTransactionBatch &txs)
+{
+  // Every call writes its slots; a slot left unwritten fails closed.
+  AuthErrorCodeBatch results;
+  results.resize(txs.size(), AuthErrorCode::kAuthInternal);
+  const size_t rpcs = (txs.size() + kAuthRpcTxs - 1) / kAuthRpcTxs;
+  std::vector<x23::Async<void>> calls;
+  calls.reserve(rpcs);
+  for (size_t r = 0; r < rpcs; r++) {
+    const size_t start = r * kAuthRpcTxs;
+    const size_t end = std::min(start + kAuthRpcTxs, txs.size());
+    calls.push_back(
+        verify_auth_rpc(*auth_clients_[r % auth_clients_.size()], height,
+                        x23::span<const SignedTransaction>(txs.data() + start,
+                                                           end - start),
+                        results, start));
+  }
+  // Wait for every call before rethrowing. Unwinding early would destroy
+  // calls whose RPCs are still pending and that write into [results].
+  std::exception_ptr first_exception;
+  for (x23::Async<void> &call : calls) {
+    try {
+      co_await call;
+    } catch (...) {
+      if (!first_exception) {
+        first_exception = std::current_exception();
+      }
+    }
+  }
+  if (first_exception) {
+    std::rethrow_exception(first_exception);
+  }
+  co_return results;
+}
+
 x23::Async<AuthErrorCodeBatch>
 MempoolCoordinatorRpc::verify_submission(const SignedTransactionBatch &txs,
                                          InstrumentedCoroGuard &commit_guard)
@@ -410,15 +464,13 @@ MempoolCoordinatorRpc::verify_submission(const SignedTransactionBatch &txs,
       MempoolMetrics::instance().ingestion_auth_retry_count.increment();
     repeated_auth = true;
     const AuthErrorCodeBatch verified =
-        co_await auth_client_->authmempool_verify_transactions(verify_height,
-                                                               retry_txs);
+        co_await verify_in_auth_rpcs(verify_height, retry_txs);
     MempoolMetrics::instance().ingestion_auth_rpc_seconds.record(
         auth_timer.elapsed());
     if (submission_auth_test_hook_) {
       co_await submission_auth_test_hook_(verify_height, retry_txs,
                                           /*after_auth=*/true);
     }
-    CHECK_EQ(verified.size(), indices.size());
     for (size_t i = 0; i < indices.size(); i++) {
       results[indices[i]] = verified[i];
     }
@@ -1275,7 +1327,7 @@ MempoolCoordinatorRpc::add_schedule_nodes(x23::Dag &dag, PendingBlock &cache,
               MempoolMetrics::instance().scheduler_global_lock_wait_seconds,
               MempoolMetrics::instance().scheduler_global_lock_hold_seconds);
           co_await scheduler_guard(scheduler_->global_lock_);
-          co_await scheduler_->abandon_pending_nomination(cache.block_id);
+          scheduler_->abandon_pending_nomination(cache.block_id);
         }
         cache.block_id = 0;
         co_return;
@@ -1309,10 +1361,9 @@ MempoolCoordinatorRpc::add_schedule_nodes(x23::Dag &dag, PendingBlock &cache,
                 MempoolMetrics::instance().scheduler_global_lock_wait_seconds,
                 MempoolMetrics::instance().scheduler_global_lock_hold_seconds);
             co_await scheduler_guard(scheduler_->global_lock_);
-            co_await scheduler_->schedule(kMaxBlockSize /
-                                              kNumSchedulerIterations,
-                                          cache.tx_hashes,
-                                          cache.signed_tx_hashes, cache.txs);
+            scheduler_->schedule(kMaxBlockSize / kNumSchedulerIterations,
+                                 cache.tx_hashes, cache.signed_tx_hashes,
+                                 cache.txs);
           }
           const size_t start = state->num_scheduled;
           const size_t end = cache.tx_hashes.size();
@@ -1595,7 +1646,10 @@ MempoolCoordinatorRpc::add_finish_nominating_block_nodes(
         {
           EventBlockResult result = close_event.get();
           CHECK_EQ(result.error(), RPCError::kRPCNone);
-          cache.db_tip.value.proposal_header.events_hash = result.root_hash();
+          cache.db_tip.value.proposal_header.events_hash =
+              result.roots().events_hash;
+          cache.db_tip.value.proposal_header.outbound_hash =
+              result.roots().outbound_hash;
         }
         Proposal &proposal = cache.proposal_result.proposed_block().proposal;
         proposal.header = ProposalHeader{
@@ -1608,7 +1662,7 @@ MempoolCoordinatorRpc::add_finish_nominating_block_nodes(
             .txs_hash = txset_hash.get(),
             .storage_hash = cache.db_tip.value.proposal_header.storage_hash,
             .events_hash = cache.db_tip.value.proposal_header.events_hash,
-            .outbound_hash = {}};
+            .outbound_hash = cache.db_tip.value.proposal_header.outbound_hash};
         co_return;
       });
   return nodes;
@@ -1960,10 +2014,8 @@ MempoolCoordinatorRpc::schedulercoord_commit_genesis_ceremony(
 
   co_await wait_for_auth_data(/*expected_height=*/0);
 
-  AuthErrorCodeBatch auth_results =
-      co_await auth_client_->authmempool_verify_transactions(0, txs);
-  if (auth_results.size() != txs.size() ||
-      std::ranges::any_of(auth_results, [](AuthErrorCode auth_result) {
+  AuthErrorCodeBatch auth_results = co_await verify_in_auth_rpcs(0, txs);
+  if (std::ranges::any_of(auth_results, [](AuthErrorCode auth_result) {
         return auth_result != AuthErrorCode::kAuthSuccess;
       })) {
     co_return result(GenesisCeremonyOutcome::GenesisCeremonyInvalidTransaction);
@@ -2023,7 +2075,7 @@ MempoolCoordinatorRpc::schedulercoord_commit_genesis_ceremony(
             MempoolMetrics::instance().scheduler_global_lock_wait_seconds,
             MempoolMetrics::instance().scheduler_global_lock_hold_seconds);
         co_await scheduler_guard(scheduler_->global_lock_);
-        co_await scheduler_->abandon_pending_nomination(block_id);
+        scheduler_->abandon_pending_nomination(block_id);
       }
       nominated_block_cache_.block_id = 0;
       co_return;
@@ -2126,8 +2178,8 @@ MempoolCoordinatorRpc::schedulercoord_commit_genesis_ceremony(
         .block_height = 1,
         .txs_hash = get_txset_hash(cache.result_tx_hashes),
         .storage_hash = db_close.block().storage_hash,
-        .events_hash = event_close.root_hash(),
-        .outbound_hash = {},
+        .events_hash = event_close.roots().events_hash,
+        .outbound_hash = event_close.roots().outbound_hash,
     };
     committed_proposal_txs = proposed.proposal.transactions;
     value = ConsensusValue{
@@ -2417,14 +2469,14 @@ MempoolCoordinatorRpc::schedulercoord_validate_block(BlockID parent_id,
   });
   // The open validation gate keeps commits, and so [last_committed_block_],
   // still from here on.
-  while (!(co_await increment_num_validations_in_progress())) {
+  while (!increment_num_validations_in_progress()) {
     co_await wait_for_validation_gate_open();
   }
   const BlockHeight committed_height =
       last_committed_block_.value.proposal_header.block_height;
   if (proposal.header.block_height <= committed_height) {
     // This block's height is committed: it is too late to validate it.
-    co_await decrement_num_validations_in_progress();
+    decrement_num_validations_in_progress();
     validation_outcome =
         SchedulerValidationOutcome::SchedulerValidationTooLateToValidate;
     debug("schedulercoord_validate ret");
@@ -2433,7 +2485,7 @@ MempoolCoordinatorRpc::schedulercoord_validate_block(BlockID parent_id,
   }
   if (proposal.header.block_height <= 1) {
     // Heights 0 and 1 are established outside ordinary validation.
-    co_await decrement_num_validations_in_progress();
+    decrement_num_validations_in_progress();
     validation_outcome = SchedulerValidationOutcome::SchedulerValidationInvalid;
     debug("schedulercoord_validate ret");
     co_return SchedulerValidationResult(
@@ -2442,7 +2494,7 @@ MempoolCoordinatorRpc::schedulercoord_validate_block(BlockID parent_id,
   if (proposal.header.block_height > committed_height + 1) {
     // The parent is above the committed tip, so answer at once instead of
     // waiting: a waiting call would pin a coordinator connection.
-    co_await decrement_num_validations_in_progress();
+    decrement_num_validations_in_progress();
     validation_outcome =
         SchedulerValidationOutcome::SchedulerValidationUnknownParentBlock;
     debug("schedulercoord_validate ret");
@@ -2457,7 +2509,7 @@ MempoolCoordinatorRpc::schedulercoord_validate_block(BlockID parent_id,
     // forever for the count to reach zero, and every subsequent
     // [schedulercoord_commit_block()] wedges. (The bench harness maps a
     // timeout to success, so a wedged validator is silently masked in CI.)
-    co_await decrement_num_validations_in_progress();
+    decrement_num_validations_in_progress();
     validation_outcome =
         SchedulerValidationOutcome::SchedulerValidationUnknownParentBlock;
     debug("schedulercoord_validate ret");
@@ -2465,7 +2517,7 @@ MempoolCoordinatorRpc::schedulercoord_validate_block(BlockID parent_id,
         SchedulerValidationOutcome::SchedulerValidationUnknownParentBlock);
   }
   if (proposal.header.network_hash != network_hash_) {
-    co_await decrement_num_validations_in_progress();
+    decrement_num_validations_in_progress();
     validation_outcome = SchedulerValidationOutcome::SchedulerValidationInvalid;
     debug("schedulercoord_validate ret");
     co_return SchedulerValidationResult(
@@ -2476,7 +2528,7 @@ MempoolCoordinatorRpc::schedulercoord_validate_block(BlockID parent_id,
   // The next block must have a [block_timepoint] that is >= the last committed
   // block's timepoint.
   if (proposal.header.block_timepoint < committed_timepoint) {
-    co_await decrement_num_validations_in_progress();
+    decrement_num_validations_in_progress();
     validation_outcome = SchedulerValidationOutcome::SchedulerValidationInvalid;
     error("Rejecting block at height {}: timepoint {} predates the committed "
           "tip's {}",
@@ -2838,7 +2890,9 @@ MempoolCoordinatorRpc::schedulercoord_validate_block(BlockID parent_id,
           EventBlockResult event_result = close_event_node.get();
           CHECK_EQ(event_result.error(), RPCError::kRPCNone);
           cache.db_tip.value.proposal_header.events_hash =
-              event_result.root_hash();
+              event_result.roots().events_hash;
+          cache.db_tip.value.proposal_header.outbound_hash =
+              event_result.roots().outbound_hash;
         }
         {
           DbBlockResult db_result = close_snapshot_node.get();
@@ -2869,7 +2923,9 @@ MempoolCoordinatorRpc::schedulercoord_validate_block(BlockID parent_id,
             cache.db_tip.value.proposal_header.config_hash !=
                 proposal.header.config_hash ||
             cache.db_tip.value.proposal_header.events_hash !=
-                proposal.header.events_hash) {
+                proposal.header.events_hash ||
+            cache.db_tip.value.proposal_header.outbound_hash !=
+                proposal.header.outbound_hash) {
           // The event block and DB snapshot were closed above, but a hash
           // mismatch means this block is never added to
           // [validated_block_cache_], so [schedulercoord_commit_block] will
@@ -2923,7 +2979,7 @@ MempoolCoordinatorRpc::schedulercoord_validate_block(BlockID parent_id,
       });
 
   co_await validation_dag.run();
-  co_await decrement_num_validations_in_progress();
+  decrement_num_validations_in_progress();
   validation_outcome = dag_outcome;
   if (!validation_dag.ok() && validation_dag.failure().exception) {
     std::rethrow_exception(validation_dag.failure().exception);
@@ -3370,7 +3426,7 @@ MempoolCoordinatorRpc::schedulercoord_commit_block_impl(
               MempoolMetrics::instance().scheduler_global_lock_wait_seconds,
               MempoolMetrics::instance().scheduler_global_lock_hold_seconds);
           co_await cg(scheduler_->global_lock_);
-          co_await scheduler_->commit_pending_nomination(block_id);
+          scheduler_->commit_pending_nomination(block_id);
         }
         else {
           if (nominated_block_cache_.block_id) {
@@ -3378,7 +3434,7 @@ MempoolCoordinatorRpc::schedulercoord_commit_block_impl(
                 MempoolMetrics::instance().scheduler_global_lock_wait_seconds,
                 MempoolMetrics::instance().scheduler_global_lock_hold_seconds);
             co_await cg(scheduler_->global_lock_);
-            co_await scheduler_->abandon_pending_nomination(
+            scheduler_->abandon_pending_nomination(
                 nominated_block_cache_.block_id);
           }
           // [apply_committed_block_native_token_ages] acquires
@@ -3470,6 +3526,9 @@ MempoolCoordinatorRpc::schedulercoord_commit_block_impl(
           last_commit_started_ = commit_started_at;
         }
         last_commit_ = std::chrono::steady_clock::now();
+        // Last, so [schedcoord_get_tip()] reports the new tip only once the
+        // scheduler, health, and event tip all reflect it.
+        publish_tip();
         commit_outcome = SchedulerCommitOutcome::SchedulerCommitOK;
         fatal_commit_cleanup.disarm();
         co_return;
@@ -3552,7 +3611,10 @@ MempoolCoordinatorRpc::auth_data_changed(
     co_return;
   }
 
-  x23::CoroGuard cg;
+  // Held through re-verification; block production waits on the same lock.
+  InstrumentedCoroGuard cg(
+      MempoolMetrics::instance().auth_changed_commit_lock_wait_seconds,
+      MempoolMetrics::instance().auth_changed_commit_lock_hold_seconds);
   co_await cg(commit_lock_);
 
   std::erase_if(submission_auth_,
@@ -3586,8 +3648,7 @@ MempoolCoordinatorRpc::auth_data_changed(
     txs += change_txs;
   }
   AuthErrorCodeBatch auth_ret =
-      co_await auth_client_->authmempool_verify_transactions(
-          scheduler_->current_block(), txs);
+      co_await verify_in_auth_rpcs(scheduler_->current_block(), txs);
   CHECK_EQ(auth_ret.size(), tx_hashes.size());
   x23::Vec<TransactionHash> to_remove;
   for (size_t i = 0; i < auth_ret.size(); i++) {

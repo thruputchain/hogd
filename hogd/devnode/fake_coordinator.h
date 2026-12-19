@@ -14,17 +14,11 @@ public:
 
   DevCoordinatorSchedRpc() = default;
 
-  static x23::Async<void> coordscheduler_null() { co_return; }
+  static void coordscheduler_null() {}
 
-  // We do not pass [txs] by reference just in case we call [co_await] in the
-  // function. If the coroutine gets paused and another RPC of the same name is
-  // delivered, the reference would become invalidated.
-  static x23::Async<void>
-  // NOLINTNEXTLINE(performance-unnecessary-value-param)
-  coordscheduler_notify_vetted(const ParallelSignedTransactionBatch txs)
-  {
-    co_return;
-  }
+  static void
+  coordscheduler_notify_vetted(const ParallelSignedTransactionBatch & /*txs*/)
+  {}
 
   void shut_down()
   {
@@ -33,6 +27,6 @@ public:
     // server lifetime.
   }
 };
-static_assert(is_CoordScheduler1<DevCoordinatorSchedRpc *, x23::Async>);
+static_assert(is_CoordScheduler1<DevCoordinatorSchedRpc *, x23::MaybeAsync>);
 
 } // namespace hogd

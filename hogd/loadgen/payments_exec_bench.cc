@@ -47,7 +47,7 @@ public:
           .num_addresses = num_accounts,
       });
 
-      auto init_result = exp.generate_experiment()();
+      auto init_result = exp.generate_experiment();
       if (!init_result.has_value()) {
         throw std::runtime_error("failed to generate erc20 experiment");
       }

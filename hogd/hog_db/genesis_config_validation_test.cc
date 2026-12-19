@@ -4,8 +4,11 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <unordered_map>
 #include <utility>
+#include <vector>
 
+#include "address_auth.hh"
 #include "built_contracts/contract_loader.h"
 #include "consensus.hh"
 #include "contract.hh"
@@ -34,6 +37,7 @@
 #include "syscall.hh"
 #include "transaction.hh"
 #include "types.hh"
+#include "x23/tests/death_test.h"
 
 namespace hogd {
 
@@ -126,6 +130,17 @@ protected:
 
   std::optional<RPCContext> ctx_opt_;
 };
+
+// recover_to_height finds the block at height h as the commit with LSN h, so
+// genesis must be the first commit in the database.
+TEST_F(GenesisConfigValidationTest, DiesIfGenesisIsNotTheFirstCommit)
+{
+  // RPCContext starts a thread, so the child must re-exec instead of fork.
+  GTEST_FLAG_SET(death_test_style, "threadsafe");
+  ASSERT_TRUE(ctx_opt_->get_db().commit().has_value());
+  X23_EXPECT_DEATH((void)load(stock_network_config(), std::nullopt),
+                   "CHECK FAILED");
+}
 
 // The ceiling itself is admissible: it is the largest bytestring the wire
 // format carries, so a chain may configure exactly it.
@@ -323,6 +338,48 @@ TEST_F(GenesisConfigValidationTest, AcceptsOnlyTheOldestRv32ArtifactVersion)
       config, ConfigParamID::kConfigParamMaxRv32ArtifactVersion,
       kMinRv32ArtifactVersion);
   EXPECT_EQ(load(config, std::nullopt), DbSchedResult::DbSchedResultOK);
+}
+
+// Genesis writes its deployments' refcounts itself. The default wallet's code
+// is written but deployed to no address, so it stays at zero.
+TEST_F(GenesisConfigValidationTest, WritesRefcountsForGenesisDeployments)
+{
+  ASSERT_EQ(load(stock_network_config(), std::nullopt),
+            DbSchedResult::DbSchedResultOK);
+
+  GenesisConfiguration genesis = GenesisConfigurationBuilder().build(
+      NetworkHash{}, StorageCostModel::default_cost_model(),
+      *load_stock_genesis_root_contract(), stock_network_config());
+  std::unordered_map<SHA256Hash, uint64_t, SipHash24Hasher> deployed;
+  std::vector<SHA256Hash> written;
+  visit_genesis_execution_prerequisites(
+      genesis,
+      [&written](std::shared_ptr<const Contract> const &contract) {
+        written.push_back(sha256(*contract));
+      },
+      [&deployed](ContractAddress const & /*address*/,
+                  DeployedContractHash const &hash) { ++deployed[hash.hash]; },
+      [](ContractAddress const & /*address*/,
+         AddressAuthData const & /*auth*/) {});
+  ASSERT_FALSE(deployed.empty());
+
+  HogDbDAO &db = ctx_opt_->get_db();
+  for (auto const &[hash, count] : deployed) {
+    auto stored = db.read_contract_refcount(hash);
+    ASSERT_TRUE(stored);
+    EXPECT_EQ(*stored, count);
+  }
+  for (auto const &hash : written) {
+    if (deployed.contains(hash)) {
+      continue;
+    }
+    auto stored = db.read_contract_refcount(hash);
+    ASSERT_TRUE(stored);
+    EXPECT_EQ(*stored, 0U);
+  }
+  auto wallet = db.read_contract_refcount(native_default_wallet_hash().hash);
+  ASSERT_TRUE(wallet);
+  EXPECT_EQ(*wallet, 0U);
 }
 
 // The stock wallet is written among the genesis prerequisites, so a genesis

@@ -3,6 +3,7 @@
 #include <concepts>
 #include <optional>
 #include <utility>
+#include <vector>
 
 #include "db_conflict.hh"
 #include "hogd/base/network_config_params.h"
@@ -51,6 +52,10 @@ struct LockContext {
   // block's lock map (see ConcurrentMap::value_arena()). BlockTX passes it
   // when committing a change to item_locks_.
   ValueArena *arena;
+
+  // Code hashes whose refcounts the transaction's commit bumps. Each points
+  // into a committed NewDeploymentLock, which lasts until the block closes.
+  std::vector<const SHA256Hash *> *refcount_bumps = nullptr;
 
   // Records the conflict reason (if a sink is attached) and returns the
   // generic conflict error, so leaf sites stay one-liners:

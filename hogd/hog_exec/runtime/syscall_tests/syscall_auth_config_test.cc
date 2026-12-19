@@ -198,7 +198,7 @@ TEST_F(SyscallAuthConfigTest, ChangePublicKeyRegistrationMixedNullSchemeNull)
   std::unordered_map<Runtime::MethodID, NativeContract::function_t> fns;
   fns.emplace(
       0, [](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
-        // scheme=null, weight!=null — should be rejected
+        // scheme=null, weight!=null: should be rejected
         uint32_t key_weight = 5;
         auto status =
             co_await ctx.syscall<SyscallNo::kChangePublicKeyRegistration>(
@@ -253,7 +253,7 @@ TEST_F(SyscallAuthConfigTest, ChangePublicKeyRegistrationMixedNullBytesNotEmpty)
       0,
       [public_key](
           NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
-        // scheme=null, bytes not empty — should be rejected
+        // scheme=null, bytes not empty: should be rejected
         std::span<const std::byte> key_bytes(
             reinterpret_cast<const std::byte *>(public_key.data()),
             public_key.size());

@@ -9,7 +9,7 @@ extern "C" {
 // Version constants for test_ffi library
 // These are checked against release tags in CI
 #define TEST_FFI_VERSION_MAJOR 0
-#define TEST_FFI_VERSION_MINOR 45
+#define TEST_FFI_VERSION_MINOR 46
 #define TEST_FFI_VERSION_PATCH 1
 
 // THREADING CONTRACT
@@ -110,7 +110,8 @@ struct ForeignInvokeResult {
 };
 
 // FFI-safe type corresponding to the result of an invocation.
-// InvocationFrameOutput, gas consumed, trace(optional), and events emitted
+// InvocationFrameOutput, gas consumed, trace(optional), and events and
+// outbound messages emitted
 struct ForeignTracedInvokeResult {
   // Serialization of InvocationFrameOutpput
   struct FFIDataBuffer serialized_output;
@@ -121,6 +122,10 @@ struct ForeignTracedInvokeResult {
 
   // Serialized events emitted during this frame (Vec<TxEmittedEvent>)
   struct FFIDataBuffer serialized_events;
+
+  // Serialized outbound messages this frame inserted with OutboundQueueInsert
+  // (Vec<OutboundMessage>). Kept and dropped exactly as the events are.
+  struct FFIDataBuffer serialized_outbound_messages;
 
   // Errors that arise from the FFI bindings, and NOT from the regular operation
   // of hog_exec.

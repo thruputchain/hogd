@@ -83,7 +83,7 @@ if(RUST_TSAN)
     # override to nightly happens there too (Rust_TOOLCHAIN must be set
     # before corrosion is loaded). Corrosion already passes --target on
     # every cargo invocation (Corrosion.cmake ~line 700), so we don't
-    # need to inject one here — the host target is derived from the
+    # need to inject one here; the host target is derived from the
     # nightly toolchain corrosion is configured with.
     #
     # -Zsanitizer=thread instruments Rust code so atomics, Mutex, and

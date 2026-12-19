@@ -6,6 +6,7 @@ add_library(hog_db_objects OBJECT
   block_tx.cc
   change_set.cc
   block_id_manager.cc
+  contract_refcount.cc
   item_lock/auth_lock.cc
   item_lock/balance_lock.cc
   item_lock/bytestring_lock.cc
@@ -14,6 +15,7 @@ add_library(hog_db_objects OBJECT
   item_lock/new_contract_lock.cc
   item_lock/new_deployment_lock.cc
   item_lock/nnint128_lock.cc
+  item_lock/outbox_lock.cc
   item_lock/replay_cache_lock.cc
   item_lock/retrocausal_queue_lock.cc
   item_lock.cc
@@ -24,6 +26,7 @@ add_library(hog_db_objects OBJECT
   item_change.cc
   hog_db_dao.cc
   native_token_age_reconciliation.cc
+  recover_to_height.cc
   rpc_context.cc
   rpc_from_auth.cc
   rpc_from_exec.cc
@@ -92,10 +95,12 @@ add_executable(
   item_lock/balance_lock_test.cc
   item_lock/bytestring_lock_test.cc
   item_lock/nnint128_lock_test.cc
+  item_lock/outbox_lock_test.cc
   item_lock/replay_cache_lock_test.cc
   item_lock/retrocausal_queue_lock_test.cc
   mock_authdb_rpc.cc
   permanent_exclusive_narrow_wai_test.cc
+  recover_to_height_test.cc
   recovery_tests.cc
   rpc_context_lifetime_test.cc
   rpc_from_exec_test.cc

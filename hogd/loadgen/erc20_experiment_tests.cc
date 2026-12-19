@@ -32,7 +32,8 @@ class ERC20ExperimentTest : public ::testing::Test,
 public:
   ERC20ExperimentTest()
     : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal, false)
+          /*log=*/false, BlockExecutionMode::kBlockExecutionModeProposal,
+          /*empty_genesis=*/false)
   {}
 
 protected:
@@ -82,7 +83,7 @@ protected:
             .num_addresses = 10,
         },
         scheme);
-    auto result = state->generate_experiment()();
+    auto result = state->generate_experiment();
     EXPECT_TRUE(result.has_value());
     if (!result.has_value()) {
       return {};
@@ -119,7 +120,7 @@ protected:
       ASSERT_TRUE(invoke_res.is_root_success());
       // The wallet ignores how its inner call ends, so check that the ERC20
       // transfer ran: it, not the wallet, emits the root frame's events.
-      auto events = handler.copy_last_frame_events();
+      auto events = handler.copy_last_frame_emissions().events;
       ASSERT_TRUE(std::ranges::any_of(events, [&](const auto &event) {
         return event.contract_address != tx.tx.invocation.invoked_address;
       }));
@@ -215,11 +216,11 @@ TEST_F(ERC20ExperimentTest, LoadgenRpcSignsPaymentsInTheGivenScheme)
   rpc_config.erc20_payments() = config;
   const size_t ed25519_bytes =
       do_action_signature_bytes(loadgen,
-                                loadgen.generate_experiment(rpc_config)());
+                                loadgen.generate_experiment(rpc_config));
   const size_t mldsa_bytes =
       do_action_signature_bytes(loadgen,
                                 loadgen.generate_erc20_payments_experiment(
-                                    config, CryptographicScheme::MlDsa65)());
+                                    config, CryptographicScheme::MlDsa65));
   // The same payment, with a 3,309-byte signature in place of a 64-byte one.
   EXPECT_EQ(mldsa_bytes - ed25519_bytes, 3'309U - 64U);
 }
@@ -232,7 +233,7 @@ TEST_F(ERC20ExperimentTest, BasicAuth)
           // so this test exercises a multi-transaction ceremony.
           .num_addresses = 17,
       });
-  auto result = state->generate_experiment()();
+  auto result = state->generate_experiment();
   ASSERT_TRUE(result.has_value());
 
   run_initialization(result.value());
@@ -270,8 +271,8 @@ TEST_F(ERC20ExperimentTest, BasicAuthGenesisIsStableAcrossRegeneration)
   auto state1 = std::make_shared<ERC20BasicAuthExperimentState>(config);
   auto state2 = std::make_shared<ERC20BasicAuthExperimentState>(config);
 
-  auto result1 = state1->generate_experiment()();
-  auto result2 = state2->generate_experiment()();
+  auto result1 = state1->generate_experiment();
+  auto result2 = state2->generate_experiment();
 
   ASSERT_TRUE(result1.has_value());
   ASSERT_TRUE(result2.has_value());
@@ -288,7 +289,7 @@ TEST_F(ERC20ExperimentTest, DISABLED_ManyAccounts)
   auto state = std::make_shared<ERC20ExperimentState>(ERC20PaymentsConfig{
       .num_addresses = 1000,
   });
-  auto result = state->generate_experiment()();
+  auto result = state->generate_experiment();
   ASSERT_TRUE(result.has_value());
 
   run_initialization(result.value());
@@ -328,7 +329,7 @@ TEST_F(ERC20ExperimentTest, Ed25519ExperimentKeepsItsBytes)
   auto state = std::make_shared<ERC20ExperimentState>(ERC20PaymentsConfig{
       .num_addresses = 10,
   });
-  auto result = state->generate_experiment()();
+  auto result = state->generate_experiment();
   ASSERT_TRUE(result.has_value());
   auto hex = [](const SHA256Hash &h) {
     return encode_hex(std::as_bytes(std::span(h)));

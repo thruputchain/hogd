@@ -1,0 +1,6 @@
+# Text that no file this repository tracks may contain, submodules aside: one
+# fixed string per line, matched case-insensitively. scripts/check-banned-words.sh
+# checks against it, and scripts/format.sh -c runs that.
+load-bearing
+# The em-dash.
+—

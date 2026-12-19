@@ -243,7 +243,7 @@ IndexerPullController::run(const std::stop_token &stop)
             pulled.block.payload.event_logs.size();
         const auto apply_start = x23::fastclock::now();
         IndexerBlockApplyResult applied =
-            db_.apply_committed_block(pulled.origin, std::move(pulled.block))();
+            db_.apply_committed_block(pulled.origin, pulled.block);
         const auto apply_end = x23::fastclock::now();
         if (applied.outcome() !=
                 IndexerBlockApplyOutcome::IndexerBlockApplied &&

@@ -376,7 +376,7 @@ TEST_F(CrossInvokeDepthOneTest, InvalidFlagsBeatDepth)
                    SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput));
 }
 
-// The load-bearing direction: resolve_runtime sits *after* the depth guard, so
+// The direction that matters: resolve_runtime sits *after* the depth guard, so
 // a target that is not deployed still reports the bound. Hoisting deployment
 // resolution above the guard would silently change this to
 // kInvalidSyscallInput.

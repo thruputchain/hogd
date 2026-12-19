@@ -262,7 +262,7 @@ endif()
 # Enable performance (Google's benchmarking library)
 # BENCHMARK_ENABLE_TESTING enables the tests on the google benchmark library.
 option(BENCHMARK_ENABLE_TESTING "" OFF)
-# Disable -Werror inside benchmark — newer Clang emits -Wc2y-extensions for
+# Disable -Werror inside benchmark: newer Clang emits -Wc2y-extensions for
 # __COUNTER__ which is outside our control.
 option(BENCHMARK_ENABLE_WERROR "" OFF)
 
@@ -342,7 +342,7 @@ if(RUST_TSAN)
     set(Rust_TOOLCHAIN "nightly" CACHE STRING "Rust toolchain to use" FORCE)
     message(STATUS "RUST_TSAN=ON: forcing Rust_TOOLCHAIN=nightly")
 endif()
-set(Rust_TOOLCHAIN "1.93.0" CACHE STRING "Rust toolchain to use")
+set(Rust_TOOLCHAIN "1.96.0" CACHE STRING "Rust toolchain to use")
 add_subdirectory(external/corrosion)
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/external/corrosion/cmake")
 include(Corrosion)
@@ -417,6 +417,10 @@ if(APPLE)
     DIRECTORY external/rocksdb APPEND PROPERTY COMPILE_OPTIONS
     -include "${CMAKE_CURRENT_SOURCE_DIR}/cmake/rocksdb_stdlib.h")
 endif()
+# The pinned RocksDB calls LZ4_resetStreamHC, which lz4 1.11 deprecates (an
+# error under -Werror). This is lz4's own switch for dropping the attribute;
+# remove it once RocksDB stops calling LZ4_resetStreamHC.
+target_compile_definitions(rocksdb PRIVATE LZ4_DISABLE_DEPRECATE_WARNINGS)
 # RocksDB's CMakeLists globally installs ccache as RULE_LAUNCH_* when ccache is
 # present. The wrapper already configures ccache through CMAKE_*_COMPILER_LAUNCHER,
 # and leaving both enabled generates nested `ccache ccache ...` Ninja commands.

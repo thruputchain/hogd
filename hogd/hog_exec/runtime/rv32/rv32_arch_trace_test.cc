@@ -130,6 +130,7 @@ TEST(Rv32ArchTrace, lockstepTracesAgreeForIdenticalRuns)
   const ExecTrace rhs_trace = trace_execution(rhs, rhs_host);
 
   EXPECT_EQ(describe_trace_divergence(lhs_trace, rhs_trace), "");
+  ASSERT_GE(lhs_trace.steps.size(), 3U);
   EXPECT_EQ(lhs_trace.steps[2].state.regs[3], 13U); // 10 + 3
 }
 
@@ -155,6 +156,8 @@ TEST(Rv32ArchTrace, lockstepTraceLocatesComputationalDivergence)
   const std::string diff = describe_trace_divergence(add_trace, sub_trace);
   EXPECT_NE(diff.find("step 2"), std::string::npos) << diff;
   EXPECT_NE(diff.find("x3"), std::string::npos) << diff;
+  ASSERT_GE(add_trace.steps.size(), 3U);
+  ASSERT_GE(sub_trace.steps.size(), 3U);
   EXPECT_EQ(add_trace.steps[2].state.regs[3], 13U); // 10 + 3
   EXPECT_EQ(sub_trace.steps[2].state.regs[3], 7U);  // 10 - 3
 }

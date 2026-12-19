@@ -16,8 +16,10 @@
 #include <mutex>
 #include <optional>
 #include <set>
+#include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <tuple>
 #include <unordered_set>
@@ -40,8 +42,11 @@
 #include "header.hh"
 #include "hogd/base/chunked_vector.h"
 #include "hogd/base/coropoll.h"
+#include "hogd/base/daemon_process_test.h"
 #include "hogd/base/log.h"
+#include "hogd/base/network_hash.h"
 #include "hogd/base/rpc_server.h"
+#include "hogd/base/string.h"
 #include "hogd/base/test.h"
 #include "hogd/base/types.h"
 #include "hogd/base/xdr_util.h"
@@ -67,11 +72,14 @@
 #include "hogd/http/http.h"
 #include "hogd/http/http_test.h"
 #include "hogd/init.h"
+#include "hogd/metrics/health.h"
+#include "hogd/metrics/operator_rpc.h"
 #include "hogd/metrics/shared.h"
 #include "hogd/storage_cost/storage_cost_model.h"
 #include "hogd/version.h"
 #include "hogd/xdr/protocol_token.h"
 #include "integration.hh"
+#include "operator.hh"
 #include "parallel.hh"
 #include "proposal.hh"
 #include "proposal_hash.h"
@@ -311,7 +319,7 @@ TEST(Mempool, LookupBeforeReadyPreservesRequestCardinality)
   SignedTransactionHashBatch signed_hashes;
   signed_hashes.resize(2);
 
-  auto result = coordinator.schedcoord_lookup_transactions(signed_hashes)();
+  auto result = coordinator.schedcoord_lookup_transactions(signed_hashes);
 
   ASSERT_EQ(result.size(), signed_hashes.size());
   EXPECT_FALSE(result[0]);
@@ -320,7 +328,7 @@ TEST(Mempool, LookupBeforeReadyPreservesRequestCardinality)
   TransactionHashBatch hashes;
   hashes.resize(2);
 
-  result = coordinator.lookup_transactions_by_body(hashes)();
+  result = coordinator.lookup_transactions_by_body(hashes);
 
   ASSERT_EQ(result.size(), hashes.size());
   EXPECT_FALSE(result[0]);
@@ -381,7 +389,7 @@ TEST(Mempool, SubmitUnvettedWithOutcomesRejectsMalformedBatch)
                std::runtime_error);
 }
 
-TEST(Mempool, AuthenticatedPubkeyAccountMissingFromHogDbIsRecoverable)
+TEST(Mempool, RejectsUnfundedPubkeyAccountAfterAuthentication)
 {
   auto [raw_public_key, raw_secret_key] = ed25519_keygen();
   PublicKey public_key(CryptographicScheme::Ed25519);
@@ -416,8 +424,7 @@ TEST(Mempool, AuthenticatedPubkeyAccountMissingFromHogDbIsRecoverable)
           t_to_parallel_batch(std::move(txs))())();
 
   ASSERT_EQ(outcomes.size(), 1UL);
-  EXPECT_EQ(outcomes[0],
-            SchedGatewaySubmitOutcome::SchedGatewaySubmitInternalError);
+  EXPECT_EQ(outcomes[0], SchedGatewaySubmitOutcome::SchedGatewaySubmitUnfunded);
   EXPECT_EQ(MempoolMetrics::instance().auth_failed_tx_count.value(),
             auth_failures_before);
   EXPECT_EQ(server.mempool_coord_rpc().scheduler()->size(), 0UL);
@@ -761,7 +768,7 @@ TEST(Mempool, ShutdownBeforeReadyIsNoop)
   MempoolCoordinatorRpc coordinator(/*db_rpc=*/nullptr, /*auth_rpc=*/nullptr,
                                     NetworkHash{}, /*mempool_tx_size_limit=*/0);
 
-  coordinator.schedulercoord_shutdown()();
+  coordinator.schedulercoord_shutdown();
 }
 
 // An auth server subscribes to the db before it registers, so it needs the
@@ -780,7 +787,7 @@ TEST(MempoolAuthRpc, GetAuthInfoDoesNotRegisterAuth)
   registration.set_network_hash(network_hash);
 
   IntroAuthResult auth_info =
-      MempoolAuthRpc::mempoolauth_get_auth_info(version::kHogdProtocol())();
+      MempoolAuthRpc::mempoolauth_get_auth_info(version::kHogdProtocol());
   ASSERT_EQ(auth_info.outcome(), IntroAuthOutcome::kSuccess);
   ASSERT_EQ(auth_info.success().shards.size(), 1U);
   EXPECT_EQ(auth_info.success().shards[0], shard);
@@ -788,7 +795,7 @@ TEST(MempoolAuthRpc, GetAuthInfoDoesNotRegisterAuth)
   EXPECT_FALSE(registration.auth_registered(/*card=*/nullptr));
 
   IntroAuthResult wrong_protocol =
-      MempoolAuthRpc::mempoolauth_get_auth_info(ProtocolCommit{})();
+      MempoolAuthRpc::mempoolauth_get_auth_info(ProtocolCommit{});
   EXPECT_EQ(wrong_protocol.outcome(), IntroAuthOutcome::kFailure);
 }
 
@@ -805,15 +812,14 @@ TEST(MempoolAuthRpc, SecondIntroAuthFails)
                        .upid = {},
                        .address_for_db = "127.0.0.1:1",
                        .address_for_mempool = "127.0.0.1:2"};
-  IntroAuthResult first_intro = MempoolAuthRpc::mempoolauth_intro_auth(first)();
+  IntroAuthResult first_intro = MempoolAuthRpc::mempoolauth_intro_auth(first);
   ASSERT_EQ(first_intro.outcome(), IntroAuthOutcome::kSuccess);
 
   const AuthCard second{.protocol = version::kHogdProtocol(),
                         .upid = {},
                         .address_for_db = "127.0.0.1:3",
                         .address_for_mempool = "127.0.0.1:4"};
-  IntroAuthResult second_intro =
-      MempoolAuthRpc::mempoolauth_intro_auth(second)();
+  IntroAuthResult second_intro = MempoolAuthRpc::mempoolauth_intro_auth(second);
   EXPECT_EQ(second_intro.outcome(), IntroAuthOutcome::kFailure);
 
   AuthCard registered;
@@ -1165,7 +1171,7 @@ TEST(Mempool, SubmitUnvettedDuplicateRejectedByHogDb)
     ASSERT_EQ(res_commit, SchedulerCommitOutcome::SchedulerCommitOK);
     const SchedulerTransactionOutcome outcome =
         server.mempool_coord_rpc().schedcoord_lookup_transaction_outcomes(
-            {sha256(txs[0].tx)})()[0];
+            {sha256(txs[0].tx)})[0];
     EXPECT_EQ(outcome.status,
               i == 0 ? SchedulerTransactionStatus::SchedulerTransactionSucceeded
                      : SchedulerTransactionStatus::SchedulerTransactionRetry);
@@ -1332,7 +1338,7 @@ TEST(Mempool, SubmitUnvettedCapacityAdmitsNominatedDuplicate)
   ASSERT_EQ(res_commit, SchedulerCommitOutcome::SchedulerCommitOK);
   const SchedulerTransactionOutcome outcome =
       server.mempool_coord_rpc().schedcoord_lookup_transaction_outcomes(
-          {sha256(txs[0].tx)})()[0];
+          {sha256(txs[0].tx)})[0];
   EXPECT_EQ(outcome.status,
             SchedulerTransactionStatus::SchedulerTransactionSucceeded);
   EXPECT_EQ(outcome.height, db_tip.value.proposal_header.block_height + 1);
@@ -1512,7 +1518,7 @@ TEST(Mempool, LookupBorrowsTheScheduledTransactionInsteadOfCopyingIt)
   hashes.push_back(present);
 
   auto result =
-      server.mempool_coord_rpc().schedcoord_lookup_transactions(hashes)();
+      server.mempool_coord_rpc().schedcoord_lookup_transactions(hashes);
 
   ASSERT_EQ(result.size(), hashes.size());
   EXPECT_FALSE(result[1]);
@@ -1817,7 +1823,7 @@ TEST(Mempool, CommitOfExcludedAccountTxSucceeds)
                                      /*nominated=*/0));
   const SchedulerTransactionOutcome outcome =
       server.mempool_coord_rpc().schedcoord_lookup_transaction_outcomes(
-          {sha256(txs[0].tx)})()[0];
+          {sha256(txs[0].tx)})[0];
   EXPECT_EQ(outcome.status,
             SchedulerTransactionStatus::SchedulerTransactionSucceeded);
   EXPECT_EQ(outcome.height, db_tip.value.proposal_header.block_height + 1);
@@ -1878,7 +1884,7 @@ TEST(Mempool, ValidatedCommitOfExcludedAccountTxSucceeds)
   EXPECT_TRUE(cache_matches_runqueue(*scheduler, /*nominated=*/0));
   const SchedulerTransactionOutcome outcome =
       server.mempool_coord_rpc().schedcoord_lookup_transaction_outcomes(
-          {sha256(txs[0].tx)})()[0];
+          {sha256(txs[0].tx)})[0];
   EXPECT_EQ(outcome.status,
             SchedulerTransactionStatus::SchedulerTransactionSucceeded);
   EXPECT_EQ(outcome.height, db_tip.value.proposal_header.block_height + 1);
@@ -3361,7 +3367,7 @@ TEST(Mempool, ValidateCommit)
   EXPECT_FALSE(scheduler->find_tx(sha256(txs[0].tx)));
   const SchedulerTransactionOutcome outcome =
       server.mempool_coord_rpc().schedcoord_lookup_transaction_outcomes(
-          {sha256(txs[0].tx)})()[0];
+          {sha256(txs[0].tx)})[0];
   EXPECT_EQ(outcome.status,
             SchedulerTransactionStatus::SchedulerTransactionSucceeded);
   EXPECT_EQ(outcome.height, proposal.header.block_height);
@@ -3808,6 +3814,8 @@ TEST(Mempool, ValidateBlockRejectsTamperedHeaderRoots)
       [](ProposalHeader &header) { header.storage_hash[0] ^= 0xff; });
   expect_tampered_root_rejected(
       [](ProposalHeader &header) { header.events_hash[0] ^= 0xff; });
+  expect_tampered_root_rejected(
+      [](ProposalHeader &header) { header.outbound_hash[0] ^= 0xff; });
 }
 
 TEST(Mempool, ValidateTwo)
@@ -3965,6 +3973,81 @@ TEST(Mempool, GetTip)
   EXPECT_EQ(committed_event_tip.block_id, db_tip.id);
   EXPECT_EQ(x23::serialize(committed_event_tip.consensus_value),
             x23::serialize(db_tip.value));
+}
+
+// The gateway health probe calls get_tip every few seconds. It must answer
+// with the current tip while a commit holds [commit_lock_], rather than wait
+// for the commit to finish.
+TEST(Mempool, GetTipDoesNotWaitForCommitLock)
+{
+  MempoolTestInfra server;
+  MempoolCoordinatorRpc &coord = server.mempool_coord_rpc();
+  MempoolGatewayRpc gateway(&coord);
+
+  const SchedulerGetTipResult before = coord.schedcoord_get_tip()();
+  ASSERT_EQ(before.outcome(), SchedulerGetTipOutcome::SchedulerGetTipOK);
+
+  const SchedulerProposalResult nomination =
+      propose_block(server, before.db_tip());
+  ASSERT_EQ(nomination.outcome(),
+            SchedulerProposalOutcome::SchedulerProposalOK);
+  const SchedulerProposedBlock &block = nomination.proposed_block();
+  const ConsensusValue value = consensus_value(before.db_tip(), block.proposal);
+
+  // A commit takes [commit_lock_] and then needs this lock, so holding it
+  // parks the commit with [commit_lock_] held.
+  x23::CoroGuard guard;
+  [&]() -> x23::Async<void> {
+    co_await guard(coord.scheduler()->pending_native_token_age_update_lock_);
+  }()();
+  Metrics::Histogram &lock_waits =
+      MempoolMetrics::instance().block_commit_lock_wait_seconds;
+  const uint64_t waits_before = lock_waits.count();
+  x23::Async<SchedulerCommitOutcome> commit =
+      coord.schedulercoord_commit_block(block.block_id, value);
+
+  // The commit records its wait once it owns [commit_lock_].
+  constexpr auto kTimeout = std::chrono::seconds(10);
+  const auto deadline = std::chrono::steady_clock::now() + kTimeout;
+  while (lock_waits.count() == waits_before &&
+         std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  const bool commit_locked = lock_waits.count() > waits_before;
+
+  std::future<ExpectedDBTip> gateway_tip = std::async(std::launch::async, [&] {
+    return gateway.schedgateway_get_tip()();
+  });
+  std::future<SchedulerGetTipResult> coord_tip =
+      std::async(std::launch::async,
+                 [&] { return coord.schedcoord_get_tip()(); });
+  const bool gateway_answered =
+      gateway_tip.wait_for(kTimeout) == std::future_status::ready;
+  const bool coord_answered =
+      coord_tip.wait_for(kTimeout) == std::future_status::ready;
+
+  // Release before asserting, so a failure does not leave the waiters hung.
+  guard.reset();
+  EXPECT_EQ(commit(), SchedulerCommitOutcome::SchedulerCommitOK);
+
+  ASSERT_TRUE(commit_locked) << "the commit never took commit_lock_";
+  EXPECT_TRUE(gateway_answered)
+      << "schedgateway_get_tip waited on commit_lock_";
+  EXPECT_TRUE(coord_answered) << "schedcoord_get_tip waited on commit_lock_";
+
+  // Mid-commit, both report the tip the commit is replacing.
+  const ExpectedDBTip from_gateway = gateway_tip.get();
+  ASSERT_EQ(from_gateway.error(), RPCError::kRPCNone);
+  EXPECT_EQ(x23::serialize(from_gateway.db_tip()),
+            x23::serialize(before.db_tip()));
+  const SchedulerGetTipResult from_coord = coord_tip.get();
+  ASSERT_EQ(from_coord.outcome(), SchedulerGetTipOutcome::SchedulerGetTipOK);
+  EXPECT_EQ(x23::serialize(from_coord.db_tip()),
+            x23::serialize(before.db_tip()));
+
+  const SchedulerGetTipResult after = coord.schedcoord_get_tip()();
+  ASSERT_EQ(after.outcome(), SchedulerGetTipOutcome::SchedulerGetTipOK);
+  EXPECT_EQ(after.db_tip().id, block.block_id);
 }
 
 class MempoolSubmissionAuthTest : public testing::TestWithParam<bool> {
@@ -4262,12 +4345,12 @@ TEST(Mempool, AuthChangedEvictsInvalidTxs)
   txs[0].signatures.push_back(make_signature(sk, tx, /*public_key_id=*/0,
                                              MempoolTestInfra::kNetworkHash));
 
-  // Submit the tx — should pass auth (weight 1 >= required 1)
+  // Submit the tx; should pass auth (weight 1 >= required 1)
   server.mempool_coord_rpc().schedulercoord_submit_unvetted(
       t_to_parallel_batch(SignedTransactionBatch{txs[0]})())();
   EXPECT_EQ(server.mempool_coord_rpc().scheduler()->size(), 1UL);
 
-  // Now raise the required_weight to 10 — the tx (weight 1) no longer qualifies
+  // Now raise the required_weight to 10; the tx (weight 1) no longer qualifies
   auth_data.required_weight = 10;
   auth_data.last_written_height = 2;
   server.set_address_auth_data(MempoolTestInfra::kAccountAddresses[0],
@@ -4283,6 +4366,69 @@ TEST(Mempool, AuthChangedEvictsInvalidTxs)
   // ...from the cache as well as the runqueue.
   EXPECT_TRUE(cache_matches_runqueue(*server.mempool_coord_rpc().scheduler(),
                                      /*nominated=*/0));
+}
+
+namespace {
+
+// Transactions that fail authentication at the first and last index of each
+// 256-transaction auth call, including the partial last call, in a batch of
+// 600: two full calls and a partial third.
+constexpr size_t kMultiCallTxs = 600;
+constexpr std::array<size_t, 6> kMultiCallFailures = {0,   255, 256,
+                                                      511, 512, 599};
+
+bool
+is_multi_call_failure(size_t i)
+{
+  return std::ranges::contains(kMultiCallFailures, i);
+}
+
+} // namespace
+
+// A submission larger than one auth call goes to auth as several calls over
+// several connections. Each verdict must come back to its own transaction.
+TEST(Mempool, SubmissionAcrossSeveralAuthCallsKeepsEachVerdict)
+{
+  fib_client_t fib_client(MempoolTestInfra::kAccountAddresses[0]);
+  SignedTransactionBatch txs = generate_unsigned_txs(fib_client, kMultiCallTxs);
+
+  MempoolTestInfra server;
+
+  AddressAuthData auth_data = get_default_account();
+  const Ed25519SecretKey private_key =
+      create_key_pair(auth_data, /*idx=*/0, /*weight=*/1);
+  auth_data.last_written_height = 1;
+  auth_data.required_weight = 1;
+  server.set_address_auth_data(MempoolTestInfra::kAccountAddresses[0],
+                               auth_data);
+
+  SecretKey sk(CryptographicScheme::Ed25519);
+  sk.ed25519() = private_key;
+  for (size_t i = 0; i < txs.size(); i++) {
+    txs[i].tx.auth_claim = make_sign_claim(0);
+    DecoratedSignature signature =
+        make_signature(sk, txs[i].tx, /*public_key_id=*/0,
+                       MempoolTestInfra::kNetworkHash);
+    if (is_multi_call_failure(i)) {
+      signature.signature.ed25519()[0] ^= 0xff;
+    }
+    txs[i].signatures.push_back(signature);
+  }
+
+  MempoolGatewayRpc gateway(&server.mempool_coord_rpc());
+  const SchedGatewaySubmitOutcomeBatch outcomes =
+      gateway.schedgateway_submit_tx_batch(t_to_parallel_batch(txs)())();
+  ASSERT_EQ(outcomes.size(), kMultiCallTxs);
+  for (size_t i = 0; i < kMultiCallTxs; i++) {
+    EXPECT_EQ(outcomes[i],
+              is_multi_call_failure(i)
+                  ? SchedGatewaySubmitOutcome::
+                        SchedGatewaySubmitAuthenticationRejected
+                  : SchedGatewaySubmitOutcome::SchedGatewaySubmitAdmitted)
+        << "tx " << i;
+  }
+  EXPECT_EQ(server.mempool_coord_rpc().scheduler()->size(),
+            kMultiCallTxs - kMultiCallFailures.size());
 }
 
 TEST(Mempool, FailedAuthenticationDoesNotInvalidateBlocks)
@@ -4594,7 +4740,7 @@ TEST(Mempool, AuthenticationFailureIsNotRecorded)
       SchedGatewaySubmitOutcome::SchedGatewaySubmitAuthenticationRejected);
   EXPECT_EQ(server.mempool_coord_rpc()
                 .scheduler()
-                ->lookup_transaction_outcome(tx_hash)()
+                ->lookup_transaction_outcome(tx_hash)
                 .status,
             SchedulerTransactionStatus::SchedulerTransactionNotFound);
 }
@@ -5188,8 +5334,42 @@ TEST(Mempool, GenesisLoadGatewayGetTipDataRace)
   EXPECT_TRUE(registration.event_registered(nullptr));
 }
 
+TEST(Mempool, OperatorStatusBeforeDatabaseRegistration)
+{
+  NetworkHash network_hash{};
+  network_hash.back() = 1;
+  auto daemon =
+      DaemonProcess::start(HOG_MEMPOOL_BINARY,
+                           {"--bind-ip", "127.0.0.1", "--network-hash",
+                            format_network_hash(network_hash),
+                            "--num-db-shards", "1", "--num-exec-shards", "1",
+                            "--operator-port", "0"});
+  daemon.wait_until_log_contains("PORT mempool.db=");
+  const auto metrics = daemon.require_port("mempool.metrics");
+  auto client =
+      create_client<Operator1>("127.0.0.1",
+                               daemon.require_port("mempool.operator"))()
+          .value();
+  const auto status = client.operator_status()();
+  EXPECT_EQ(std::string_view(status.role), "scheduler");
+  EXPECT_EQ(status.readiness, OperatorReadiness::OPERATOR_STARTING);
+  ASSERT_TRUE(status.network_hash);
+  EXPECT_EQ(*status.network_hash, network_hash);
+  EXPECT_TRUE(status.positions.empty());
+
+  const auto health =
+      request(metrics, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+  EXPECT_NE(health.find("\"role\":\"scheduler\""), std::string::npos);
+  EXPECT_NE(health.find("\"readiness\":\"starting\""), std::string::npos);
+  const auto hex_hash = encode_hex(std::as_bytes(std::span(network_hash)));
+  EXPECT_NE(health.find("\"network_hash\":\"" + hex_hash + "\""),
+            std::string::npos);
+}
+
 TEST(Mempool, RuntimeReadinessWaitsForEventAndAllExecutors)
 {
+  Health::instance().set_role(kSchedulerRole, kSchedulerCommittedPosition,
+                              MempoolTestInfra::kNetworkHash)();
   MempoolTestInfra server(/*skip_genesis_block=*/true);
   GenesisConfigurationBuilder builder;
   auto root_contract = load_stock_genesis_root_contract();
@@ -5256,7 +5436,22 @@ TEST(Mempool, RuntimeReadinessWaitsForEventAndAllExecutors)
             std::future_status::ready);
   runtime_init.get();
   EXPECT_TRUE(server.mempool_coord_rpc().ready());
-  EXPECT_NE(health_status().find("\"status\":\"ok\""), std::string::npos);
+  // Coordinator RPCs can proceed, but the public gateway is still closed.
+  RpcServer<OperatorRpc> operator_server;
+  const auto port = operator_server.start_server(x23::HostPort{"127.0.0.1", 0});
+  auto client = create_client<Operator1>("127.0.0.1", port)().value();
+  const auto status = client.operator_status()();
+  EXPECT_EQ(status.readiness, OperatorReadiness::OPERATOR_STARTING);
+  const auto readyz =
+      request(health_port, "GET /readyz HTTP/1.1\r\nHost: localhost\r\n\r\n");
+  EXPECT_NE(readyz.find("HTTP/1.1 503"), std::string::npos);
+  ASSERT_EQ(status.positions.size(), 1U);
+  EXPECT_EQ(std::string_view(status.positions[0].name), "committed");
+  EXPECT_EQ(status.positions[0].height, 0);
+  EXPECT_NE(health_status().find(
+                R"("positions":[{"name":"committed","height":0}])"),
+            std::string::npos);
+  EXPECT_NE(health_status().find("\"status\":\"starting\""), std::string::npos);
   ASSERT_EQ(pending_proposal.wait_for(std::chrono::seconds(5)),
             std::future_status::ready);
   EXPECT_EQ(pending_proposal.get().outcome(),
@@ -5871,14 +6066,14 @@ TEST(Mempool, CoordinatorLookupIsBySignedEncodingAndGatewayLookupByBody)
 
   auto by_signed_hash =
       server.mempool_coord_rpc().schedcoord_lookup_transactions(
-          {sha256(variants.thin), sha256(variants.fat)})();
+          {sha256(variants.thin), sha256(variants.fat)});
   ASSERT_EQ(by_signed_hash.size(), 2UL);
   ASSERT_TRUE(by_signed_hash[0]);
   EXPECT_EQ(*by_signed_hash[0], variants.thin);
   EXPECT_FALSE(by_signed_hash[1]);
 
   MempoolGatewayRpc gateway(&server.mempool_coord_rpc());
-  auto by_body = gateway.schedgateway_lookup_tx({variants.tx_hash})();
+  auto by_body = gateway.schedgateway_lookup_tx({variants.tx_hash});
   ASSERT_EQ(by_body.size(), 1UL);
   ASSERT_TRUE(by_body[0]);
   EXPECT_EQ(*by_body[0], variants.thin);

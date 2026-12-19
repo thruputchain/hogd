@@ -85,9 +85,10 @@ public:
     if (!value)
       return std::unexpected(value.error());
     skip_whitespace();
-    if (pos_ != input_.size())
+    if (pos_ != input_.size()) {
       return error(ParseErrorKind::kTrailingContent,
                    "unexpected trailing content");
+    }
     return value;
   }
 
@@ -156,17 +157,19 @@ private:
 
     for (;;) {
       skip_whitespace();
-      if (pos_ == input_.size() || input_[pos_] != '"')
+      if (pos_ == input_.size() || input_[pos_] != '"') {
         return error(ParseErrorKind::kExpectedKey,
                      "expected string key in object");
+      }
       auto key = parse_string();
       if (!key)
         return std::unexpected(key.error());
 
       skip_whitespace();
-      if (pos_ == input_.size() || input_[pos_] != ':')
+      if (pos_ == input_.size() || input_[pos_] != ':') {
         return error(ParseErrorKind::kExpectedColon,
                      "expected ':' after object key");
+      }
       ++pos_;
 
       skip_whitespace();
@@ -176,9 +179,10 @@ private:
       fields.emplace_back(std::move(*key), std::move(*value));
 
       skip_whitespace();
-      if (pos_ == input_.size())
+      if (pos_ == input_.size()) {
         return error(ParseErrorKind::kUnterminatedObject,
                      "unterminated object");
+      }
       if (input_[pos_] == ',') {
         ++pos_;
         continue;
@@ -250,9 +254,10 @@ private:
         ++pos_;
         return out;
       }
-      if (static_cast<unsigned char>(c) < 0x20)
+      if (static_cast<unsigned char>(c) < 0x20) {
         return error(ParseErrorKind::kControlCharacter,
                      "unescaped control character in string");
+      }
       if (c != '\\') {
         if (static_cast<unsigned char>(c) >= 0x80) {
           auto utf8 = append_utf8(out);
@@ -318,21 +323,26 @@ private:
     for (std::size_t i = 0; i < 4; ++i) {
       char c = input_[pos_ + i];
       std::uint32_t digit;
-      if (c >= '0' && c <= '9')
+      if (c >= '0' && c <= '9') {
         digit = static_cast<std::uint32_t>(c - '0');
-      else if (c >= 'a' && c <= 'f')
+      }
+      else if (c >= 'a' && c <= 'f') {
         digit = static_cast<std::uint32_t>(c - 'a' + 10);
-      else if (c >= 'A' && c <= 'F')
+      }
+      else if (c >= 'A' && c <= 'F') {
         digit = static_cast<std::uint32_t>(c - 'A' + 10);
-      else
+      }
+      else {
         return error(ParseErrorKind::kBadEscape,
                      "invalid hex digit in \\u escape");
+      }
       codepoint = (codepoint << 4) | digit;
     }
     pos_ += 4;
-    if (codepoint >= 0xD800 && codepoint <= 0xDFFF)
+    if (codepoint >= 0xD800 && codepoint <= 0xDFFF) {
       return error(ParseErrorKind::kSurrogate,
                    "surrogate pair escapes are not supported");
+    }
     return codepoint;
   }
 
@@ -427,9 +437,10 @@ private:
         ++pos_;
     }
     if (pos_ < input_.size() &&
-        (input_[pos_] == '.' || input_[pos_] == 'e' || input_[pos_] == 'E'))
+        (input_[pos_] == '.' || input_[pos_] == 'e' || input_[pos_] == 'E')) {
       return error(ParseErrorKind::kFloat,
                    "floating-point numbers are not supported");
+    }
 
     std::int64_t value = 0;
     auto [_, ec] =
@@ -448,9 +459,10 @@ private:
   std::expected<Value, ParseError> parse_literal(std::string_view text,
                                                  Value value)
   {
-    if (input_.substr(pos_, text.size()) != text)
+    if (input_.substr(pos_, text.size()) != text) {
       return error(ParseErrorKind::kUnexpectedChar,
                    std::format("expected '{}'", text));
+    }
     pos_ += text.size();
     return value;
   }

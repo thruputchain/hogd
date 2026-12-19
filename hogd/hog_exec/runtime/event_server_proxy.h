@@ -9,6 +9,7 @@
 #include "hogd/base/rpc_message_size.h"
 #include "hogd/base/types.h"
 #include "hogd/hog_exec/common/status.h"
+#include "outbound_queue.hh"
 #include "rpc_types.hh"
 #include "sched_event.hh"
 #include "transaction.hh"
@@ -44,10 +45,13 @@ public:
   [[nodiscard]] x23::Async<SystemStatus<void>> open_block(BlockID block_id);
   [[nodiscard]] x23::Async<SystemStatus<void>> close_block(BlockID block_id);
 
+  // [outbound_messages] are the transaction's OutboundQueueInserts that were
+  // not discarded, which go to the event server with its events.
   [[nodiscard]] x23::Async<SystemStatus<void>>
   emit_event(BlockID block_id, TransactionID tx_id,
              TxEventLog const &tx_event_log,
-             ProposedTransaction const &proposed_tx);
+             ProposedTransaction const &proposed_tx,
+             OutboundMessageBatch const &outbound_messages);
 
   // Best-effort report that [tx_hash] was excluded from the proposal (a 2pc
   // conflict or a refused attachment). Sends detached; never fails.
@@ -81,7 +85,8 @@ public:
 
   [[nodiscard]] x23::Async<SystemStatus<void>>
   emit_events(TxEventLog const &tx_event_log,
-              ProposedTransaction const &proposed_tx);
+              ProposedTransaction const &proposed_tx,
+              OutboundMessageBatch const &outbound_messages);
 
   // See EventServerProxy::report_tx_failure.
   void report_tx_failure(TransactionHash tx_hash,

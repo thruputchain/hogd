@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstring>
 #include <exception>
+#include <expected>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -328,9 +329,15 @@ private:
         .gas_consumed = 0,
         .serialized_trace = kNullBuffer,
         .serialized_events = kNullBuffer,
+        .serialized_outbound_messages = kNullBuffer,
         .ffi_error_code = code,
     };
   };
+
+  // Serializes [items] into [out], leaving it null when there are none.
+  template<typename Items>
+  static std::expected<void, TestFFIErrorCode>
+  serialize_unless_empty(Items const &items, FFIDataBuffer &out) noexcept;
 
   // A frame-open failure with no verdict: only validate_new_invocation()
   // produces one.

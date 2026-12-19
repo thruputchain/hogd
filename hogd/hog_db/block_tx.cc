@@ -17,6 +17,7 @@
 #include "hogd/base/worker_pool.h"
 #include "hogd/base/xdr_util.h"
 #include "hogd/crypto/lthash16.h"
+#include "hogd/hog_db/contract_refcount.h"
 #include "hogd/hog_db/db_hash.h"
 #include "hogd/hog_db/hog_db_dao.h"
 #include "hogd/hog_db/hog_types.h"
@@ -118,8 +119,9 @@ BlockTX::lock(const ItemKey &key, ItemChange &change,
 {
   if (auto s = check_stale();
       !s || mode_ == BlockExecutionMode::kBlockExecutionModeViewing)
-      [[unlikely]]
+      [[unlikely]] {
     return s ? HogDbError(HogDbCode::kInvalidExecutorBehavior) : s.error();
+  }
   // no storage cost for address balances.
   if (key.is_address_balance()) {
 
@@ -190,7 +192,8 @@ BlockTX::unlock(ItemLock &lock, const ItemKey &key, ItemChange &change)
 }
 
 HogDbStatus<int128_t>
-BlockTX::commit_change(ItemLock &lock, const ItemKey &key, ItemChange change)
+BlockTX::commit_change(ItemLock &lock, const ItemKey &key, ItemChange change,
+                       std::vector<const SHA256Hash *> *refcount_bumps)
 {
   // TODO(geoff): In many cases we can evaluate here whether or not the item
   // change commit_change is a no-op.  In such cases, we can avoid acquiring the
@@ -204,6 +207,7 @@ BlockTX::commit_change(ItemLock &lock, const ItemKey &key, ItemChange change)
     return 0;
   }
   LockContext ctx = lock_context(key, &item_locks_.value_arena());
+  ctx.refcount_bumps = refcount_bumps;
   auto r = lock.commit_change(std::move(change), ctx);
 
   // Reject the commit if a sibling invalidated this block. An exclusive RCQ
@@ -220,6 +224,39 @@ BlockTX::commit_change(ItemLock &lock, const ItemKey &key, ItemChange change)
     return HogDbError(HogDbCode::kStaleBlock);
   }
   return r;
+}
+
+HogDbStatus<void>
+BlockTX::bump_contract_refcount(const SHA256Hash &hash) noexcept
+try {
+  auto *refcount = contract_refcounts_.get(hash);
+  if (refcount == nullptr) {
+    // Racing first bumps read the same parent count, and one insert wins.
+    auto base = db_.read_contract_refcount(hash);
+    if (!base) {
+      // Only hog_db writes refcount rows. noexcept, so a throw while panic()
+      // formats terminates rather than reaching the handler below.
+      [&]() noexcept {
+        panic("corrupt contract refcount for code hash {}: {}", hash,
+              base.error());
+      }();
+    }
+    refcount = contract_refcounts_.insert_or_get(hash, *base);
+  }
+  CHECK_PTR(refcount);
+  refcount->add(1);
+  return {};
+} catch (const std::exception &e) {
+  // Inserting a hash's refcount can allocate. Fail as ItemLock::commit_change
+  // does (#2266); if logging throws too, noexcept terminates.
+  try {
+    error("BlockTX::bump_contract_refcount: allocation/internal failure: {}",
+          e.what());
+  } catch (...) {
+    error("BlockTX::bump_contract_refcount: allocation/internal failure "
+          "(detail unavailable under memory pressure)");
+  }
+  return HogDbError{HogDbCode::kInternal};
 }
 
 HogDbStatus<std::optional<x23::BufView>>
@@ -297,7 +334,7 @@ BlockTX::commit(WorkerPool &pool)
   // rollback, and once it succeeds the changeset is consumed. An exception
   // escaping commit() (e.g. std::bad_alloc while copying auth notifications
   // after the apply) would unwind into the RPC dispatch layer, which turns it
-  // into an ordinary error reply — leaving this process alive with RAMDB ahead
+  // into an ordinary error reply, leaving this process alive with RAMDB ahead
   // of the published DbTip and no auth/balance fanout for the applied block
   // (issue #2378). Fail stop instead: the durable commit has not run yet, so a
   // restart recovers cleanly at the parent block.
@@ -361,7 +398,7 @@ BlockTX::commit(WorkerPool &pool)
 
           // Forward the committed delta (which accounts for the storage cost
           // charged when a balance is created for the first time), not the raw
-          // delta — otherwise the scheduler would observe a value larger than
+          // delta; otherwise the scheduler would observe a value larger than
           // the balance actually committed to the DB by the balance creation
           // cost.
           auto value = inner->get_committed_delta(
@@ -466,6 +503,16 @@ BlockTX::stage_locks(ChangeSet &changes, WorkerPool &pool)
           std::scoped_lock guard(err_lock);
           status = r;
         }
+      },
+      pool);
+
+  if (!status) {
+    return status;
+  }
+
+  contract_refcounts_.for_each_parallel_among_workers(
+      [&](std::pair<const SHA256Hash &, ContractRefcount &> v) {
+        v.second.stage(v.first, changes);
       },
       pool);
 

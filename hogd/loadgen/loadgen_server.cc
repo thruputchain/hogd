@@ -15,42 +15,41 @@
 namespace hogd {
 
 template<typename State>
-x23::Async<LoadgenResult>
+LoadgenResult
 LoadgenRpc::register_experiment(std::shared_ptr<State> state)
 {
-  auto res = co_await state->generate_experiment();
+  auto res = state->generate_experiment();
   if (!res) {
-    co_return LoadgenResult(res.error().code());
+    return LoadgenResult(res.error().code());
   }
   LoadgenResult out(LoadgenRPCError::kLoadgenRPCErrorOK);
   out.success() = std::move(res.value());
   uint64_t context_id = context_id_counter_++;
   out.success().context_id = context_id;
   experiment_states_.take()->emplace(context_id, std::move(state));
-  co_return out;
+  return out;
 }
 
-x23::Async<LoadgenResult>
-LoadgenRpc::generate_experiment(ExperimentConfig config)
+LoadgenResult
+LoadgenRpc::generate_experiment(const ExperimentConfig &config)
 {
   switch (config.experiment_type()) {
   case ExperimentType::kExperimentTypeERC20Payments:
-    co_return co_await generate_erc20_payments_experiment(
-        config.erc20_payments(), CryptographicScheme::Ed25519);
+    return generate_erc20_payments_experiment(config.erc20_payments(),
+                                              CryptographicScheme::Ed25519);
   case ExperimentType::kExperimentTypeERC20BasicAuthPayments:
-    co_return co_await register_experiment(
-        std::make_shared<ERC20BasicAuthExperimentState>(
-            config.erc20_payments()));
+    return register_experiment(std::make_shared<ERC20BasicAuthExperimentState>(
+        config.erc20_payments()));
   default:
-    co_return LoadgenResult(LoadgenRPCError::kLoadgenRPCErrorInvalidConfig);
+    return LoadgenResult(LoadgenRPCError::kLoadgenRPCErrorInvalidConfig);
   }
 }
 
-x23::Async<LoadgenResult>
-LoadgenRpc::generate_erc20_payments_experiment(ERC20PaymentsConfig config,
-                                               CryptographicScheme scheme)
+LoadgenResult
+LoadgenRpc::generate_erc20_payments_experiment(
+    const ERC20PaymentsConfig &config, CryptographicScheme scheme)
 {
-  co_return co_await register_experiment(
+  return register_experiment(
       std::make_shared<ERC20ExperimentState>(config, scheme));
 }
 

@@ -34,10 +34,12 @@ MultiplexedContext::make_new_runtime(DeployedContract const &deployed_contract,
     // contract fault.
     error("Unrecoverable: no runtime context registered for contract type {}",
           deployed_contract.hash.contract_type);
-    co_return SystemError{SystemErrorCode::Unrecoverable};
+    return x23::async_return(SystemStatus<std::unique_ptr<Runtime>>{
+        SystemError{SystemErrorCode::Unrecoverable}});
   }
-  co_return co_await it->second.first->make_new_runtime(deployed_contract,
-                                                        syscall_handler);
+  // Not a coroutine: hand back the registered context's Async rather than
+  // await it in a frame of our own, one per contract invocation.
+  return it->second.first->make_new_runtime(deployed_contract, syscall_handler);
 }
 
 InvokeErrorCode

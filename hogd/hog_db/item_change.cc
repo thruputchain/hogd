@@ -222,9 +222,10 @@ ItemChange::narrow(const ItemChange &change)
 
   auto result = std::visit(
       [&change](auto &arg) -> HogDbStatus<bool> {
-        if constexpr (!is_monostate<decltype(arg)>)
+        if constexpr (!is_monostate<decltype(arg)>) {
           return arg.narrow(
               std::get<std::decay_t<decltype(arg)>>(change.type_));
+        }
         return true;
       },
       type_);

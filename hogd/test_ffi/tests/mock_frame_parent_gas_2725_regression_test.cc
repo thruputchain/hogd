@@ -49,7 +49,11 @@
 //   6. ExactBudgetChildDoesNotDowngradeParentSystemError: the override is
 //      frame-level only. A SystemError ends the whole transaction and outranks
 //      out-of-gas, so it is never downgraded.
+//   7. FrameExhaustingOwnGasReturnsNoEmissions: that frame's events and
+//      outbound messages are discarded, so the finish returns neither.
 
+#include <cstddef>
+#include <span>
 #include <utility>
 
 #include <gtest/gtest.h>
@@ -59,8 +63,10 @@
 #include "hogd/base/types.h"
 #include "hogd/hog_exec/components/contract_trait.h"
 #include "hogd/hog_exec/runtime/gas_cost_table.h"
+#include "hogd/test_ffi/syscall_handler_wrapper.h"
 #include "hogd/test_ffi/test_bindings.h"
 #include "hogd/test_ffi/tests/test_ffi_test_helpers.h"
+#include "outbound_queue.hh"
 #include "syscall.hh"
 #include "syscall_error.hh"
 #include "transaction.hh"
@@ -122,6 +128,7 @@ free_finish_result(ForeignTracedInvokeResult const &res)
   free_ffi_data_buffer(res.serialized_output);
   free_ffi_data_buffer(res.serialized_trace);
   free_ffi_data_buffer(res.serialized_events);
+  free_ffi_data_buffer(res.serialized_outbound_messages);
 }
 
 } // namespace
@@ -435,6 +442,46 @@ TEST(TestBindingsTest, FrameExhaustingOwnGasCannotFinishAsSuccess)
       [&] { free_ffi_data_buffer(commit.serialized_conflict); });
   EXPECT_EQ(commit.result_code,
             std::to_underlying(ExecResult::ExecResultTxDeterministicError));
+
+  EXPECT_EQ(close_syscall_handler(handler.syscall_handler),
+            kTestFFIErrorCodeNone);
+}
+
+// A frame finished with None after exhausting its gas faults, so it returns
+// none of the events or outbound messages it made.
+TEST(TestBindingsTest, FrameExhaustingOwnGasReturnsNoEmissions)
+{
+  auto *db = make_db();
+  ASSERT_NE(db, nullptr);
+  x23::Defer d([db] { free_db(db); });
+
+  auto *rc = make_runtime_context();
+  ASSERT_NE(rc, nullptr);
+  x23::Defer d2([rc] { close_runtime_context(rc); });
+
+  auto handler = make_mocked_handler(db, rc);
+  ASSERT_EQ(handler.ffi_error_code, kTestFFIErrorCodeNone);
+  ASSERT_NE(handler.syscall_handler, nullptr);
+
+  ASSERT_EQ(open_frame(handler.syscall_handler,
+                       make_invocation(ContractAddress{0xA0}, 0x1111, kShaGas)),
+            kTestFFIErrorCodeNone);
+  ASSERT_EQ(push_context(handler.syscall_handler), kTestFFIErrorCodeNone);
+  auto &syscalls = SyscallHandlerContext::get_context()->to_handler();
+  ASSERT_TRUE(syscalls
+                  .log_event(nullptr, nullptr, nullptr,
+                             std::as_bytes(std::span("event")))
+                  .has_value());
+  ASSERT_TRUE(
+      syscalls.insert_outbound_message(OutboundMessageId{0x42}).has_value());
+  EXPECT_EQ(run_sha256_syscall().panic,
+            std::to_underlying(HostFnErrorCode::OutOfGas));
+  ASSERT_EQ(pop_context(), kTestFFIErrorCodeNone);
+
+  auto finish = finish_frame_ok(handler.syscall_handler);
+  x23::Defer free_finish([&] { free_finish_result(finish); });
+  EXPECT_EQ(finish.serialized_events.data, nullptr);
+  EXPECT_EQ(finish.serialized_outbound_messages.data, nullptr);
 
   EXPECT_EQ(close_syscall_handler(handler.syscall_handler),
             kTestFFIErrorCodeNone);

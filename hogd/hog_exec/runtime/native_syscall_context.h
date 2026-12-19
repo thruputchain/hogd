@@ -90,10 +90,11 @@ public:
   // directly instead of going through syscall(), so this is where that load
   // gets billed; call it rather than the handler's method.
   //
-  // Out of line: an inline coroutine here would emit a body referencing the
-  // handler into every translation unit that includes this header, including
-  // ones whose libraries do not link the runtime.
-  [[nodiscard]] x23::Async<SystemStatus<SyscallStatus<int128_t>>>
+  // Out of line: its slow path is a coroutine, and an inline one here would
+  // emit a body referencing the handler into every translation unit that
+  // includes this header, including ones whose libraries do not link the
+  // runtime.
+  [[nodiscard]] x23::MaybeAsync<SystemStatus<SyscallStatus<int128_t>>>
   native_token_balance(ContractAddress const &address);
 
   // Apply [amount] to [address]'s native token balance, charging this context

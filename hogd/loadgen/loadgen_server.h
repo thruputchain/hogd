@@ -24,13 +24,13 @@ public:
   // ONC RPC single-fragment record limit; x23 cannot frame a larger message.
   static constexpr size_t kRpcMaxMessageSize = 0x7fffffff;
 
-  x23::Async<LoadgenResult> generate_experiment(ExperimentConfig config);
+  LoadgenResult generate_experiment(const ExperimentConfig &config);
 
   // generate_experiment for kExperimentTypeERC20Payments, with the payments
   // signed in [scheme] (see ERC20ExperimentState). For in-process callers
   // (benchmarks): the RPC interface always signs with Ed25519.
-  x23::Async<LoadgenResult>
-  generate_erc20_payments_experiment(ERC20PaymentsConfig config,
+  LoadgenResult
+  generate_erc20_payments_experiment(const ERC20PaymentsConfig &config,
                                      CryptographicScheme scheme);
 
   x23::Async<LoadgenExtensionResult>
@@ -46,7 +46,7 @@ private:
   // Generates [state]'s experiment and registers the state under a new
   // context id.
   template<typename State>
-  x23::Async<LoadgenResult> register_experiment(std::shared_ptr<State> state);
+  LoadgenResult register_experiment(std::shared_ptr<State> state);
 
   x23::MVar<
       std::unordered_map<LoadgenContextID, std::shared_ptr<ExperimentState>>>
@@ -54,6 +54,6 @@ private:
   std::atomic<uint64_t> context_id_counter_;
 };
 
-static_assert(is_LoadgenInterfaceV1<LoadgenRpc *, x23::Async>);
+static_assert(is_LoadgenInterfaceV1<LoadgenRpc *, x23::MaybeAsync>);
 
 } // namespace hogd

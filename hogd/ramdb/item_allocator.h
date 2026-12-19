@@ -96,7 +96,7 @@ public:
     // Pre-reserve to the maximum possible occupancy (every loglet in the
     // region queued at once is the upper bound). With this, give_to_compactor()
     // and compact()'s defer-on-bad_alloc recovery can both emplace_back
-    // without ever growing the vector — so neither path can throw bad_alloc.
+    // without ever growing the vector, so neither path can throw bad_alloc.
     compactable_loglets_.reserve(allocator_.loglet_count());
   }
   ~ItemAllocator() = default;

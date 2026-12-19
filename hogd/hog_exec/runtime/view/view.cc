@@ -161,7 +161,9 @@ View::run_view_transaction(StorageSnapshotCache &snapshot_cache,
   // The handler is discarded after this, so move rather than copy.
   result.result().output = syscall_handler.extract_most_recent_frame_output();
   result.result().gas_consumed = gas_consumed;
-  result.result().events = syscall_handler.extract_most_recent_frame_events();
+  auto emissions = syscall_handler.extract_most_recent_frame_emissions();
+  result.result().events = std::move(emissions.events);
+  result.result().outbound_messages = std::move(emissions.outbound_messages);
   co_return result;
 }
 

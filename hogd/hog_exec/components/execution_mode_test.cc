@@ -146,7 +146,7 @@ TEST(ExecutionModeTest, QueueEntryObservations)
   proposal.log_queue_entry_observation(addrkey_1, 1, QueueEntry{2});
   proposal.log_queue_entry_observation(addrkey_1, 0, QueueEntry{1});
 
-  EXPECT_EQ(proposal.proposal_data().observed_queue_entry_sequence.size(), 4);
+  ASSERT_EQ(proposal.proposal_data().observed_queue_entry_sequence.size(), 4);
 
   // check ordering of observations
   EXPECT_EQ(proposal.proposal_data().observed_queue_entry_sequence[0],
@@ -269,9 +269,9 @@ TEST(ExecutionModeTest, ValidationAcceptsAbsentBitAtUnheldIndex)
 TEST(ExecutionModeTest, ViewingModeDefaultsTryInvokeBitToTrue)
 {
   ViewingModeCtor empty_ctor{.proposal_data_segment_ = {}};
-  ViewingModeData viewing(empty_ctor);
+  ViewingModeData viewing(std::move(empty_ctor));
 
-  // WAI: missing bits default to true (success) — views are optimistic.
+  // WAI: missing bits default to true (success); views are optimistic.
   auto bit = viewing.view_try_invoke_bit();
   EXPECT_TRUE(bit.get());
 }
@@ -283,7 +283,7 @@ TEST(ExecutionModeTest, ViewingModeConsumesTryInvokeBitWhenSupplied)
   ndet.nondeterministic_bit_count = 2;
 
   ViewingModeCtor ctor{.proposal_data_segment_ = std::move(ndet)};
-  ViewingModeData viewing(ctor);
+  ViewingModeData viewing(std::move(ctor));
 
   auto first = viewing.view_try_invoke_bit();
   EXPECT_FALSE(first.get());

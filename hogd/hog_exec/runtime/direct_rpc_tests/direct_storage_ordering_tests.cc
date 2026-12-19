@@ -287,7 +287,7 @@ TEST(DirectStorageOversizedDeltaBatchTest, OversizedBatchYieldsUnrecoverable)
         std::to_underlying(StorageDeltaFlags::None));
   }
 
-  // Must not throw — the wrapper converts x23::XdrBadInput to Unrecoverable.
+  // Must not throw: the wrapper converts x23::XdrBadInput to Unrecoverable.
   auto r = oversized_proxy.try_push_current_subtransaction()();
   ASSERT_FALSE(r.has_value());
   ASSERT_EQ(r.error().code(), SystemErrorCode::Unrecoverable);

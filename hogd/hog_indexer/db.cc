@@ -62,7 +62,6 @@
 #include "pagination.hh"
 #include "transaction.hh"
 #include "types.hh"
-#include "x23/async.h"
 #include "x23/fastclock.h"
 #include "x23/serialize.h"
 #include "x23/vec.h"
@@ -1092,7 +1091,7 @@ IndexDB::record_height(int64_t h, std::unique_lock<std::mutex> const &g)
   int64_t latest = highest_indexed_block_.load(std::memory_order_relaxed);
   if (latest != kNoBlocksIndexed && h != latest + 1) {
     // Out-of-order arrival above a gap: ingested, but not servable
-    // until the gap fills.  Expected to be rare — commit-time fanout
+    // until the gap fills.  Expected to be rare: commit-time fanout
     // delivers heights in order.  No size cap: dropping entries
     // would silently lose blocks; the logged set size is the
     // operator's signal that a gap is stuck.
@@ -1291,22 +1290,21 @@ IndexDB::initialize_epoch(const IndexerOutboxOrigin &origin)
   return epoch_success(IndexerEpochOutcome::IndexerEpochInitialized, progress);
 }
 
-x23::Async<IndexerBlockApplyResult>
-IndexDB::apply_committed_block(IndexerOutboxOrigin origin,
-                               IndexerCommittedBlock block)
+IndexerBlockApplyResult
+IndexDB::apply_committed_block(const IndexerOutboxOrigin &origin,
+                               const IndexerCommittedBlock &block)
 {
   {
     std::lock_guard g(ingest_mutex_);
     if (!is_open()) {
-      co_return apply_failure(
+      return apply_failure(
           IndexerBlockApplyOutcome::IndexerBlockInternalFailure,
           "indexer database is not open");
     }
     if (!durable_progress_ || !xdr_equal(durable_progress_->origin, origin)) {
-      co_return apply_failure(
-          IndexerBlockApplyOutcome::IndexerBlockOriginMismatch,
-          durable_progress_ ? "outbox origin mismatch"
-                            : "outbox epoch is uninitialized");
+      return apply_failure(IndexerBlockApplyOutcome::IndexerBlockOriginMismatch,
+                           durable_progress_ ? "outbox origin mismatch"
+                                             : "outbox epoch is uninitialized");
     }
   }
   if (apply_validation_test_hook_) {
@@ -1314,15 +1312,14 @@ IndexDB::apply_committed_block(IndexerOutboxOrigin origin,
   }
   try {
     if (auto valid = check_committed_block_shape(block); !valid) {
-      co_return apply_failure(
+      return apply_failure(
           IndexerBlockApplyOutcome::IndexerBlockContentConflict, valid.error());
     }
-    co_return apply_validated_committed_block(origin, block);
+    return apply_validated_committed_block(origin, block);
   } catch (const std::exception &e) {
     error("failed to validate/apply committed indexer block: {}", e.what());
-    co_return apply_failure(
-        IndexerBlockApplyOutcome::IndexerBlockInternalFailure,
-        "internal committed block failure");
+    return apply_failure(IndexerBlockApplyOutcome::IndexerBlockInternalFailure,
+                         "internal committed block failure");
   }
 }
 
@@ -1935,7 +1932,7 @@ IndexDB::latest_block() const
 
 namespace {
 
-// (block, tx, seq) — the lexicographic key of a single event in
+// (block, tx, seq): the lexicographic key of a single event in
 // the contract_index, modulo the contract prefix.  Default
 // `operator<=>` is the merge-order comparator used by the
 // per-contract walk in get_events.
@@ -2251,7 +2248,7 @@ IndexDB::get_events(EventQuery const &query,
   }
 
   // Dedupe contracts across all filters.  For each unique contract,
-  // remember which filter indices included it — we'll run topic
+  // remember which filter indices included it; we'll run topic
   // post-filter against each when a candidate surfaces.
   std::vector<ContractIter> iters;
   for (std::size_t fidx = 0; fidx < query.filters.size(); ++fidx) {
@@ -2329,7 +2326,7 @@ IndexDB::get_events(EventQuery const &query,
   uint32_t scanned = 0;
 
   while (page.events.size() < limit && scanned < budget) {
-    // Find the winner — the valid iterator whose current position
+    // Find the winner: the valid iterator whose current position
     // leads in the requested direction.
     auto leads = [order](Position const &lhs, Position const &rhs) {
       return order == IterationOrder::IterationOrderAscending ? lhs < rhs
@@ -2701,7 +2698,7 @@ IndexDB::get_transactions_by_address(AddressTransactionQuery const &query) const
     return IndexerError(IndexerErrorCode::kInternal);
   }
 
-  // More rows remain past the page — emit a continuation cursor.
+  // More rows remain past the page; emit a continuation cursor.
   if (any_emitted && iter.has_current()) {
     EventCursorPayload payload;
     payload.method = HistoryCursorMethod::CursorAddressTransactions;

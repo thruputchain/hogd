@@ -5,6 +5,7 @@
 #include "event_rpc.hh"
 #include "hogd/base/rpc_server.h"
 #include "hogd/hog_event/rpc_context.h"
+#include "outbound_queue.hh"
 #include "rpc_types.hh"
 #include "transaction.hh"
 #include "x23/async.h"
@@ -25,7 +26,8 @@ public:
   x23::MaybeAsync<RPCError>
   eventexecutor_emit_event(BlockID block_id, TransactionID tx_id,
                            const TxEventLog &event_log,
-                           const ProposedTransaction &proposed_tx);
+                           const ProposedTransaction &proposed_tx,
+                           const OutboundMessageBatch &outbound);
 
   RPCError eventexecutor_report_tx_failure(TransactionHash tx_hash,
                                            TxFailureDiagnostic diag);

@@ -26,6 +26,7 @@
 #include "hogd/base/compiler.h"
 #include "hogd/base/io.h"
 #include "hogd/base/log.h"
+#include "hogd/base/network_config_params.h"
 #include "hogd/base/span.h"
 #include "hogd/base/status.h"
 #include "hogd/base/types.h"
@@ -133,6 +134,19 @@ make_deploy_delta(ContractAddress const &addr, std::uint8_t hash_byte,
                                .key = StorageKey(StorageKeyType::Metadata)},
       .delta = std::move(delta),
       .flags = flags};
+}
+
+FlaggedStorageDelta
+make_outbound_delta(ContractAddress const &addr, std::uint32_t inserts)
+{
+  StorageDelta delta(StorageDeltaType::kDeltaTypeOutboundQueueInsert);
+  delta.outbound_inserts() = inserts;
+  return FlaggedStorageDelta{
+      .addrkey =
+          AddressAndKey{.address = addr,
+                        .key = StorageKey(StorageKeyType::OutboundQueue)},
+      .delta = std::move(delta),
+      .flags = std::to_underlying(StorageDeltaFlags::None)};
 }
 
 class RpcFromExecDiagnosticsTest : public ::testing::Test {
@@ -253,6 +267,45 @@ TEST_F(RpcFromExecDiagnosticsTest, ProposalModeReportsConflicts)
     EXPECT_EQ(r.conflict().first().addrkey, key_a);
     EXPECT_EQ(r.conflict().first().code, DbConflictCode::ValueMismatch);
   }
+}
+
+// An outbound insert count arrives as a StorageDelta. Each push carries the
+// transaction's count so far, held against the sender's block limit; popping
+// the subtransaction gives it back.
+TEST_F(RpcFromExecDiagnosticsTest, OutboundInsertsCountTowardTheBlockLimit)
+{
+  constexpr std::uint32_t kBlockLimit = kDefaultMaxOutboundQueueBlockEntries;
+  auto push = [this](TransactionID tx, std::uint32_t inserts) {
+    StorageDeltaBatch batch;
+    batch.push_back(make_outbound_delta(addr_, inserts));
+    return rpc_->try_push_new_subtransaction(BlockID{1}, tx, batch,
+                                             /*root=*/false);
+  };
+
+  ASSERT_EQ(push(TransactionID{1}, kBlockLimit - 1).error(),
+            RPCError::kRPCNone);
+  ASSERT_EQ(push(TransactionID{1}, kBlockLimit).error(), RPCError::kRPCNone);
+
+  auto refused = push(TransactionID{2}, 1);
+  ASSERT_EQ(refused.error(), RPCError::kRPCStorageWriteFailed);
+  auto const &conflict = is_debug_build() ? refused.conflict().conflicts().at(0)
+                                          : refused.conflict().first();
+  EXPECT_EQ(conflict.code, DbConflictCode::CapacityExceeded);
+  EXPECT_EQ(conflict.addrkey, make_outbound_delta(addr_, 1).addrkey);
+
+  // Popping transaction 1's second push leaves it holding kBlockLimit - 1.
+  ASSERT_EQ(rpc_->pop_subtransactions(BlockID{1}, TransactionID{1}, 1),
+            RPCError::kRPCNone);
+  EXPECT_EQ(push(TransactionID{2}, 1).error(), RPCError::kRPCNone);
+}
+
+// An executor never reads an outbound queue key: reading one is invalid
+// executor behavior.
+TEST_F(RpcFromExecDiagnosticsTest, OutboundQueueSnapshotReadIsInvalid)
+{
+  auto reply = rpc_->get_snapshot_item(BlockID{1},
+                                       make_outbound_delta(addr_, 1).addrkey);
+  EXPECT_EQ(reply.error(), RPCError::kRPCUnrecoverable);
 }
 
 TEST_F(RpcFromExecDiagnosticsTest, ProposalModeReportsAllBalanceConflicts)
