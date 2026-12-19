@@ -721,7 +721,8 @@ Scheduler::lookup_transaction_outcome(const TransactionHash &tx_hash)
 // TODO(jhumphri): I think we are allocating a new decorated signature vec
 // below when we do [{.tx = tx}]. Can we make this an array rather than a vec?
 bool
-Scheduler::add_txs_helper(const SignedTransaction &tx,
+Scheduler::add_txs_helper(SignedTransaction &&tx,
+                          SharedSignedTransaction *notify,
                           const TransactionHash &tx_hash,
                           const SignedTransactionHash &signed_tx_hash,
                           CachedVariant on_variant)
@@ -745,11 +746,15 @@ Scheduler::add_txs_helper(const SignedTransaction &tx,
   // [txs_by_body_] admits one encoding per body. The [txs_] lock nests inside
   // its lock here; lookups take one map's lock at a time, so this cannot
   // deadlock.
-  const auto [tx_ptr, txs_lock, inserted] = txs_by_body_.find_or_insert(
-      tx_hash,
-      std::make_shared<TxValue>(TxValue{.tx = tx,
+  auto value =
+      std::make_shared<TxValue>(TxValue{.tx = std::move(tx),
                                         .tx_hash = tx_hash,
-                                        .signed_tx_hash = signed_tx_hash}));
+                                        .signed_tx_hash = signed_tx_hash});
+  if (notify) {
+    notify->value = std::shared_ptr<const SignedTransaction>(value, &value->tx);
+  }
+  const auto [tx_ptr, txs_lock, inserted] =
+      txs_by_body_.find_or_insert(tx_hash, value);
   CHECK_PTR(tx_ptr);
   if (!inserted) {
     if (on_variant == CachedVariant::kSubmitUnvetted ||
@@ -757,7 +762,7 @@ Scheduler::add_txs_helper(const SignedTransaction &tx,
       return false;
     }
     // Swap in the submitted encoding wherever the cached one is held. A
-    // pending nomination keeps its own copy of the tx, and [reenqueue_txs()]
+    // pending nomination retains the original encoding, and [reenqueue_txs()]
     // re-reads this cache, so an abandoned nomination restores this encoding.
     //
     // The cached encoding stays findable by its signed hash. A proposal that
@@ -768,19 +773,14 @@ Scheduler::add_txs_helper(const SignedTransaction &tx,
     // the repeated body's uniquifier. Vetted submissions are authenticated,
     // so only the body's signers can mint more encodings, and all of them go
     // when the body expires or commits.
-    auto replacement = std::make_shared<TxValue>(
-        TxValue{.tx = tx,
-                .tx_hash = tx_hash,
-                .signed_tx_hash = signed_tx_hash,
-                .signed_tx_hashes = (*tx_ptr)->signed_tx_hashes});
-    replacement->signed_tx_hashes->insert(signed_tx_hash);
-
-    *tx_ptr = replacement;
+    value->signed_tx_hashes = (*tx_ptr)->signed_tx_hashes;
+    value->signed_tx_hashes->insert(signed_tx_hash);
+    *tx_ptr = value;
     if (auto it = account_state->txs.find(key);
         it != account_state->txs.end()) {
-      it->second = replacement;
+      it->second = value;
     }
-    txs_.insert_or_assign(signed_tx_hash, std::move(replacement));
+    txs_.insert_or_assign(signed_tx_hash, std::move(value));
     return false;
   }
   (*tx_ptr)->signed_tx_hashes->insert(signed_tx_hash);
@@ -833,13 +833,17 @@ Scheduler::add_txs(const x23::XdrVec<SignedTransaction> &txs,
 }
 
 x23::Async<SchedGatewaySubmitOutcomeBatch>
-Scheduler::add_txs(const x23::XdrVec<SignedTransaction> &txs,
+Scheduler::add_txs(SignedTransactionBatch txs,
                    const x23::XdrVec<TransactionHash> &tx_hashes,
                    const SignedTransactionHashBatch &signed_tx_hashes,
-                   CachedVariant on_variant)
+                   CachedVariant on_variant,
+                   SharedSignedTransactionBatch *notify)
 {
   CHECK_EQ(txs.size(), tx_hashes.size());
   CHECK_EQ(txs.size(), signed_tx_hashes.size());
+  if (notify) {
+    notify->resize(txs.size(), {});
+  }
   SchedGatewaySubmitOutcomeBatch outcomes(
       txs.size(), SchedGatewaySubmitOutcome::SchedGatewaySubmitAdmitted);
 
@@ -854,11 +858,11 @@ Scheduler::add_txs(const x23::XdrVec<SignedTransaction> &txs,
   std::vector<x23::Async<void>> handles;
   handles.reserve(chunks.size());
   for (const ChunkRange &chunk : chunks) {
-    handles.push_back([](const ChunkRange *chunk,
-                         const x23::XdrVec<hogd::SignedTransaction> &txs,
+    handles.push_back([](const ChunkRange *chunk, SignedTransactionBatch &txs,
                          const x23::XdrVec<TransactionHash> &tx_hashes,
                          const SignedTransactionHashBatch &signed_tx_hashes,
                          CachedVariant on_variant,
+                         SharedSignedTransactionBatch *notify,
                          const ReadAverageNativeTokenAgesResult &ages,
                          SchedGatewaySubmitOutcomeBatch &outcomes,
                          Scheduler &scheduler) noexcept -> x23::Async<void> {
@@ -892,15 +896,17 @@ Scheduler::add_txs(const x23::XdrVec<SignedTransaction> &txs,
         }
         const TransactionHash &tx_hash = tx_hashes[tx_idx];
         scheduler.clear_transaction_outcome_if_not_already_committed(tx_hash);
-        if (scheduler.add_txs_helper(txs[tx_idx], tx_hash,
-                                     signed_tx_hashes[tx_idx], on_variant)) {
+        if (scheduler.add_txs_helper(std::move(txs[tx_idx]),
+                                     notify ? &(*notify)[tx_idx] : nullptr,
+                                     tx_hash, signed_tx_hashes[tx_idx],
+                                     on_variant)) {
           num_added++;
         }
       }
       scheduler.size_.fetch_add(num_added, std::memory_order_relaxed);
       co_return;
-    }(&chunk, txs, tx_hashes, signed_tx_hashes, on_variant, ages, outcomes,
-                                                        *this));
+    }(&chunk, txs, tx_hashes, signed_tx_hashes, on_variant, notify, ages,
+                                                        outcomes, *this));
   }
   for (x23::Async<void> &handle : handles) {
     co_await handle;
@@ -1348,7 +1354,7 @@ Scheduler::cycle_accounts_during_schedule_helper(
 void
 Scheduler::schedule(size_t num_txs, x23::XdrVec<TransactionHash> &tx_hashes,
                     SignedTransactionHashBatch &signed_tx_hashes,
-                    x23::XdrVec<SignedTransaction> &txs)
+                    SharedSignedTransactionBatch &txs)
 {
   size_t num_scheduled = 0;
   static std::unordered_set<ContractAddress, SipHash24Hasher> removed_accounts;
@@ -1427,7 +1433,8 @@ Scheduler::schedule(size_t num_txs, x23::XdrVec<TransactionHash> &tx_hashes,
 
         tx_hashes.push_back(tx_hash);
         signed_tx_hashes.push_back(it->second->signed_tx_hash);
-        txs.push_back(tx);
+        txs.push_back(SharedSignedTransaction{
+            std::shared_ptr<const SignedTransaction>(it->second, &tx)});
 
         // We are deleting [it] here, so do not access [tx_hash] or [tx]
         // beyond this point!
