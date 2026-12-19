@@ -43,7 +43,30 @@
 #include "hogd/ramdb/item_allocator.h"
 #include "hogd/ramdb/loglet.h"
 #include "hogd/ramdb/scalable_map.h"
+#include "x23/mvar.h"
 #include "x23/tests/death_test.h"
+
+#ifdef __linux__
+#include <sys/syscall.h>
+#include <unistd.h>
+
+namespace {
+// Every file fdatasync() is called on. On Linux File::sync() calls it.
+x23::MVar<std::vector<std::string>> g_synced_files;
+} // namespace
+
+extern "C" int
+fdatasync(int fd)
+{
+  std::array<char, 4096> path{};
+  const ssize_t n = // NOLINT(misc-include-cleaner)
+      readlink(std::format("/proc/self/fd/{}", fd).c_str(), path.data(),
+               path.size());
+  g_synced_files->emplace_back(path.data(),
+                               static_cast<size_t>(std::max<ssize_t>(n, 0)));
+  return static_cast<int>(syscall(SYS_fdatasync, fd));
+}
+#endif
 
 namespace hogd {
 
@@ -742,6 +765,36 @@ TEST_F(DatabaseTest, ReadsDuringSync)
   ASSERT_TRUE(static_cast<bool>(open_db()));
   check_integrity();
 }
+
+#ifdef __linux__
+// The crashed writer may not have synced its last commit, and recovery starts
+// the next log file behind it, so recovery syncs the last file first.
+TEST_F(DatabaseTest, RecoverySyncsLastLogFile)
+{
+  auto synced = [this](std::string_view name) {
+    const std::string path = std::format("{}/{}", dir_.get_path(), name);
+    return g_synced_files.with([&](const std::vector<std::string> &files) {
+      return std::ranges::contains(files, path);
+    });
+  };
+
+  insert_n(kInsertions);
+  ASSERT_TRUE(db_->sync());
+  db_.reset();
+  g_synced_files->clear();
+  ASSERT_TRUE(static_cast<bool>(open_db()));
+  EXPECT_TRUE(synced("0.log")) << "open()";
+
+  // The open above started 1.log.
+  insert_n(kInsertions);
+  DBStatus<uint64_t> lsn = db_->sync();
+  ASSERT_TRUE(lsn);
+  db_.reset();
+  g_synced_files->clear();
+  ASSERT_TRUE(static_cast<bool>(open_db(*lsn)));
+  EXPECT_TRUE(synced("1.log")) << "open_lsn()";
+}
+#endif
 
 // A crash mid-append can leave zeros past the last commit. Recovery treats a
 // zero header in the last file, followed only by zeros, as the torn tail and
