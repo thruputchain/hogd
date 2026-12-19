@@ -14,6 +14,7 @@
 #include "built_contracts/itc_erc20.h"
 #include "built_contracts/simple_wallet_authclaim.h"
 #include "hogd/auth_claim/signature_preimage.h"
+#include "hogd/base/cleanup.h"
 #include "hogd/base/types.h"
 #include "hogd/base/worker_pool.h"
 #include "hogd/base/xdr_util.h"
@@ -242,6 +243,13 @@ ERC20BasicAuthExperimentState::extend_experiment(
 
   std::vector<std::future<void>> futures;
   futures.reserve(nthread);
+  // work_txs must outlive every job already submitted, even if a later
+  // submit() throws.
+  Defer drain{[&futures] {
+    for (auto &future : futures) {
+      future.wait();
+    }
+  }};
   for (size_t i = 0; i < nthread; ++i) {
     size_t start = i * batch_size;
     size_t end = std::min<size_t>(start + batch_size, num_txs);
@@ -309,9 +317,7 @@ ERC20BasicAuthExperimentState::extend_experiment(
         }));
   }
 
-  for (auto &future : futures) {
-    future.wait();
-  }
+  drain.reset();
 
   LoadgenExtension ret;
   co_await t_to_parallel_batch(x23::span<const SignedTransaction>(work_txs),
