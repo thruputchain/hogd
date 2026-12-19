@@ -48,9 +48,11 @@ struct LockContext {
   std::optional<DbConflictCode> *conflict_reason = nullptr;
 
   // The code hashes whose refcounts the transaction's commit bumps. A
-  // deployment's first commit at its address in the block appends its hash.
-  // Wired from InvokeTX::commit through BlockTX::commit_change.
-  std::vector<SHA256Hash> *refcount_bumps = nullptr;
+  // deployment's first commit at its address in the block appends a pointer
+  // to the hash its lock holds, which the block keeps until it closes: a
+  // committed lock's contents are never replaced. Wired from InvokeTX::commit
+  // through BlockTX::commit_change.
+  std::vector<const SHA256Hash *> *refcount_bumps = nullptr;
 
   // Records the conflict reason (if a sink is attached) and returns the
   // generic conflict error, so leaf sites stay one-liners:
