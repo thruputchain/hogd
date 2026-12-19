@@ -189,6 +189,9 @@ struct BufVec {
     for (auto &s : storage_)
       recycle(s.bytes_);
     storage_.clear();
+    // EXPERIMENT: release the dummy allocation that mimics the staging
+    // buffer a build without spare_ would free here.
+    Buf().swap(dummy_);
     nconsumed_ = 0;
     nbytes_ = 0;
   }
@@ -201,6 +204,7 @@ struct BufVec {
     swap(storage_, other.storage_);
     swap(data_, other.data_);
     swap(spare_, other.spare_);
+    swap(dummy_, other.dummy_);
     swap(nconsumed_, other.nconsumed_);
     swap(nbytes_, other.nbytes_);
   }
@@ -219,6 +223,9 @@ struct BufVec {
     if (storage_.empty()) {
       auto &bytes = storage_.emplace_back().bytes_;
       bytes.swap(spare_);
+      // EXPERIMENT: same malloc/free pattern as without spare_ recycling.
+      if (bytes.capacity() && !dummy_.capacity())
+        dummy_.reserve(kStagingSize);
       if (bytes.capacity())
         ws.add(kWsSpareHits);
       else {
@@ -359,6 +366,7 @@ struct BufVec {
 private:
   // Keep one small staging buffer without retaining large RPC payloads.
   Buf spare_;
+  Buf dummy_; // EXPERIMENT ONLY
 
   void recycle(Buf &bytes)
   {
