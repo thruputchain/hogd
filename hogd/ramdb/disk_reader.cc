@@ -212,7 +212,7 @@ static_assert(offsetof(SafeItemHeader, _padding_garbage_next_pointer) ==
 inline bool
 uncommitted_tail_follows(BufferedReader &r)
 {
-  const off_t start = r.offset();
+  const off_t start = r.offset(); // NOLINT(misc-include-cleaner)
   while (true) {
     SafeItemHeader tmp;
     if (ErrnoStatus<void> ret = read_full(r, writable_byte_view(tmp)); !ret)
