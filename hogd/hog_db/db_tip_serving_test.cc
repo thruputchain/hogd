@@ -207,13 +207,16 @@ TEST(DbTipServingDeathTest, FailedTipWriteStops)
             Database::open(dir->get_path(),
                            Database::estimate_heap_size(kTestRamBytes), 0,
                            /*log_file_size_threshold=*/0);
-        CHECK(db.has_value());
+        if (!db.has_value())
+          std::_Exit(0);
         RPCContext ctx(HogDbDAO(RAMDB(std::move(*db))), nullptr);
         // The log writer commits, then fails to start 1.log over this.
-        CHECK(Directory::open(dir->get_path() + "/1.log").has_value());
-        CHECK(ctx.get_db().write_dbtip(DbTip{}).has_value());
+        if (!Directory::open(dir->get_path() + "/1.log").has_value() ||
+            !ctx.get_db().write_dbtip(DbTip{}).has_value())
+          std::_Exit(0);
         std::ignore = ctx.get_db().commit();
-        CHECK(!ctx.get_db().commit().has_value());
+        if (ctx.get_db().commit().has_value())
+          std::_Exit(0);
 
         ConsensusValue value{};
         value.proposal_header.block_height = 0;
