@@ -226,8 +226,15 @@ HogDbSchedRpc::commit_block(BlockID id, ConsensusValue value,
   HogDbStatus<uint64_t> lsn = ctx_.get_db().snapshot_recommended()
                                   ? ctx_.get_db().commit_and_snapshot()
                                   : ctx_.get_db().commit();
-  if (!lsn)
-    return lsn.error();
+  // The tip is already published, so fail stop; noexcept so a throw while
+  // panic() formats still terminates.
+  if (!lsn) {
+    [&]() noexcept {
+      panic("committing block {} failed ({}); the published DB tip is not "
+            "durable",
+            id, lsn.error());
+    }();
+  }
 
   DbTip committed_tip = ctx_.get_tip();
   auto committed_txs_hash = committed_tip.value.proposal_header.txs_hash;
