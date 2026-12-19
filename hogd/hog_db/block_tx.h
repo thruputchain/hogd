@@ -98,9 +98,9 @@ public:
   // mutated by a sibling block commit (stale block).
   // A deployment's first commit at its address appends its code hash to
   // [refcount_bumps], which must then be non-null.
-  HogDbStatus<int128_t> commit_change(ItemLock &lock, const ItemKey &key,
-                                      ItemChange change,
-                                      std::vector<SHA256Hash> *refcount_bumps);
+  HogDbStatus<int128_t>
+  commit_change(ItemLock &lock, const ItemKey &key, ItemChange change,
+                std::vector<const SHA256Hash *> *refcount_bumps);
 
   // Adds one to the block's refcount for contract code [hash], reading the
   // parent count on first use. noexcept, failing with kInternal:

@@ -193,7 +193,7 @@ BlockTX::unlock(ItemLock &lock, const ItemKey &key, ItemChange &change)
 
 HogDbStatus<int128_t>
 BlockTX::commit_change(ItemLock &lock, const ItemKey &key, ItemChange change,
-                       std::vector<SHA256Hash> *refcount_bumps)
+                       std::vector<const SHA256Hash *> *refcount_bumps)
 {
   // TODO(geoff): In many cases we can evaluate here whether or not the item
   // change commit_change is a no-op.  In such cases, we can avoid acquiring the
