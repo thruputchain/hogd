@@ -830,52 +830,13 @@ TEST_F(DatabaseTest, RecoveryRejectsGarbageTail)
   EXPECT_EQ(ret.error(), DBCode::kCorruption);
 }
 
-// An empty key's put and remove both survive a reopen.
-TEST_F(DatabaseTest, EmptyKeySurvivesReopen)
+// Recovery rejects a record with an empty key, so put() and remove() stop
+// rather than log one.
+TEST_F(DatabaseTest, EmptyKeyStops)
 {
-  const std::span<const std::byte> empty_key;
-  const std::string value = "empty key's value";
-  ASSERT_TRUE(db_->put(empty_key, 1, std::as_bytes(std::span(value))));
-  ASSERT_TRUE(db_->sync());
-  db_.reset();
-
-  ASSERT_TRUE(open_db());
-  DBStatus<DBItem> got = db_->get(empty_key);
-  ASSERT_TRUE(got);
-  EXPECT_EQ(got->type, 1);
-  EXPECT_EQ(to_string(got->value), value);
-
-  ASSERT_TRUE(db_->remove(empty_key));
-  ASSERT_TRUE(db_->sync());
-  db_.reset();
-
-  ASSERT_TRUE(open_db());
-  got = db_->get(empty_key);
-  ASSERT_FALSE(got);
-  EXPECT_EQ(got.error(), DBCode::kNotFound);
-}
-
-// An empty key, type 0 and an empty value at LSN 0 give 0.log an all-zero
-// header, which recovery and open_truncate must read as a record.
-TEST_F(DatabaseTest, AllZeroRecordSurvivesRecoveryAndTruncate)
-{
-  ASSERT_TRUE(db_->put({}, 0, {}));
-  ASSERT_TRUE(db_->sync());
-  oracle_.emplace("", "");
-  const Oracle kept = oracle_;
-  uint64_t lsn = 1;
-  ASSERT_NO_FATAL_FAILURE(sync_n(2, lsn));
-  db_.reset();
-
-  ASSERT_TRUE(open_db());
-  ASSERT_NO_FATAL_FAILURE(check_integrity());
-  db_.reset();
-
-  ASSERT_TRUE(truncate_db(1));
-  db_.reset();
-  ASSERT_TRUE(open_db());
-  oracle_ = kept;
-  ASSERT_NO_FATAL_FAILURE(check_integrity());
+  GTEST_FLAG_SET(death_test_style, "threadsafe");
+  X23_EXPECT_DEATH(std::ignore = db_->put({}, 0, {}), "key.empty");
+  X23_EXPECT_DEATH(std::ignore = db_->remove({}), "key.empty");
 }
 
 // Database::check must not modify the files it checks: it reports the last
