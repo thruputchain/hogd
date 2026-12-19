@@ -234,10 +234,12 @@ try {
     // Racing first bumps read the same parent count, and one insert wins.
     auto base = db_.read_contract_refcount(hash);
     if (!base) {
-      // Only hog_db writes refcount rows. Fail-stop, as on any corrupt
-      // snapshot read (get_snapshot_cost_and_cache_data).
-      panic("corrupt contract refcount for code hash {}: {}", hash,
-            base.error());
+      // Only hog_db writes refcount rows. noexcept, so a throw while panic()
+      // formats terminates rather than reaching the handler below.
+      [&]() noexcept {
+        panic("corrupt contract refcount for code hash {}: {}", hash,
+              base.error());
+      }();
     }
     refcount = contract_refcounts_.insert_or_get(hash, *base);
   }

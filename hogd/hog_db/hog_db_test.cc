@@ -206,11 +206,13 @@ protected:
                              .contract_type = ContractType::kRv32}));
   }
 
-  uint64_t contract_refcount(const SHA256Hash &hash)
+  std::optional<uint64_t> contract_refcount(const SHA256Hash &hash)
   {
     auto count = db_.read_contract_refcount(hash);
-    EXPECT_TRUE(count);
-    return count ? *count : std::numeric_limits<uint64_t>::max();
+    if (!count) {
+      return std::nullopt;
+    }
+    return *count;
   }
 };
 
@@ -5310,12 +5312,8 @@ TEST_F(HogDbTest, DbHashDeltaExclusiveDeploymentMatchesFullStateHash)
   });
 }
 
-// A code hash's refcount row counts the addresses whose metadata row names it.
-// Each address's first deployment commit in a block has its transaction's
-// commit bump its hash's ContractRefcount, which the block stages with its
-// locks. The tests
-// below check the count and that the incremental db_hash still matches a full
-// recomputation.
+// Refcount rows count the addresses whose metadata names each hash. The tests
+// below check them, and that the incremental db_hash matches a full recompute.
 
 TEST_F(HogDbTest, ContractRefcountCountsEachDeployedAddress)
 {
@@ -5382,10 +5380,8 @@ TEST_F(HogDbTest, ContractRefcountCountsExclusiveDeployment)
   EXPECT_EQ(contract_refcount(hash.hash), 1U);
 }
 
-// The deployment lock admits every transaction in a block that deploys the
-// same hash to the same address (see
-// NonExclusiveDeployAdmitsConcurrentIdenticalDeploy). That is one metadata
-// row, so it is one reference however many transactions wrote it.
+// Transactions deploying one hash to one address write one metadata row, so
+// the hash gets one reference.
 TEST_F(HogDbTest, ContractRefcountCountsSharedDeploymentOnce)
 {
   auto hash = make_test_deployed_hash("refcount same address", 32);
@@ -5456,12 +5452,8 @@ TEST_F(HogDbTest, ContractRefcountIgnoresAbortedDeployment)
   EXPECT_EQ(*incremental_hash, db_.compute_full_db_hash());
 }
 
-// Bumping a refcount sets up its hash's lock, which can allocate: in production
-// the commit can run on a thread that has not yet touched the block's lock map.
-// InvokeTX::commit bumps after the transaction's other keys have committed, so
-// a failed allocation must come back as kInternal, which InvokeTX::commit turns
-// into a poisoned block, and never throw out of the commit with the transaction
-// half applied.
+// A first bump allocates the hash's refcount entry. A failed allocation
+// returns kInternal, which poisons the block, rather than throwing.
 TEST_F(HogDbTest, ContractRefcountSetupAllocationFailureIsInternal)
 {
 #if HOGD_SANITIZER_OWNS_OPERATOR_NEW
