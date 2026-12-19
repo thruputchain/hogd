@@ -396,9 +396,9 @@ class RecycledFdWrite : public testing::Test {
 protected:
   void expect_worker_skips_recycled_fd(auto commit_wakeup)
   {
+    std::atomic<bool> gate{false}; // Outlives the pool's busy worker.
     ThreadPool pool(1);
     ManualPoll cp(pool);
-    std::atomic<bool> gate{false};
     Defer unblock([&] { gate = true; });
     std::binary_semaphore busy{0};
     pool.spawn([&] {
