@@ -277,9 +277,8 @@ InvokeTX::commit()
     }
   }
 
-  // Phase 3: bump the refcounts. Every refcount is held locally for now; a
-  // sharded hog_db would bump the ones it holds and return the rest to the
-  // commit RPC's caller.
+  // Phase 3: bump the refcounts. All are local for now; a sharded hog_db would
+  // bump the ones it holds and return the rest to the commit RPC's caller.
   if (!failed) {
     for (const auto *hash : refcount_bumps) {
       if (auto r = block_.get().bump_contract_refcount(*hash); !r) {
