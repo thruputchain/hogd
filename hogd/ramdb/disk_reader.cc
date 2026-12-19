@@ -207,6 +207,60 @@ static_assert(offsetof(SafeItemHeader, lsn) == offsetof(ItemHeader, lsn));
 static_assert(offsetof(SafeItemHeader, _padding_garbage_next_pointer) ==
               offsetof(ItemHeader, next));
 
+// later_commit_after returns true if the kBigItemThreshold bytes of f from off
+// hold a commit at or after cur_lsn whose CRC matches the bytes that follow a
+// commit for the LSN before it.
+inline ErrnoStatus<bool>
+later_commit_after(const File &f, off_t off, uint64_t cur_lsn)
+{
+  std::vector<std::byte> tail(kBigItemThreshold);
+  size_t len = 0;
+  if (ErrnoStatus<off_t> ret = f.lseek(off, SEEK_SET); !ret)
+    return ret.error();
+  while (len < tail.size()) {
+    ErrnoStatus<size_t> n = f.read(std::span(tail).subspan(len));
+    if (!n)
+      return n.error();
+    if (*n == 0)
+      break;
+    len += *n;
+  }
+
+  constexpr size_t kCommitBytes = sizeof(ItemHeader) + sizeof(uint32_t);
+  // commit_lsn returns the LSN of a commit record as DiskWriter writes it.
+  auto commit_lsn = [&tail](size_t at) -> std::optional<uint64_t> {
+    SafeItemHeader hdr;
+    std::ranges::copy(tail.begin() + at, tail.begin() + at + sizeof(hdr),
+                      writable_byte_view(hdr).begin());
+    if (hdr.storage != std::to_underlying(ItemStorage::kCommit) ||
+        hdr.key_len != sizeof(uint32_t) || hdr.value_len != 0 ||
+        hdr._padding_garbage_next_pointer != 0)
+      return std::nullopt;
+    return hdr.lsn;
+  };
+  for (size_t q = 0; q + 2 * kCommitBytes <= len; ++q) {
+    std::optional<uint64_t> prev = commit_lsn(q);
+    if (!prev || *prev == std::numeric_limits<uint64_t>::max() ||
+        *prev + 1 < cur_lsn)
+      continue;
+    uint32_t crc = 0;
+    for (size_t p = q + kCommitBytes; p + kCommitBytes <= len;
+         p += alignof(ItemHeader)) {
+      if (commit_lsn(p) == *prev + 1) {
+        uint32_t stored;
+        std::ranges::copy(tail.begin() + p + sizeof(ItemHeader),
+                          tail.begin() + p + kCommitBytes,
+                          writable_byte_view(stored).begin());
+        std::span<const std::byte> hdr(tail.data() + p, sizeof(ItemHeader));
+        if (crc32c_append(crc, hdr) == le_to_cpu(stored))
+          return true;
+      }
+      crc = crc32c_append(crc, std::span(tail).subspan(p, alignof(ItemHeader)));
+    }
+  }
+  return false;
+}
+
 // helper class that parses log and snapshot file names
 struct FileMetadata {
   static std::optional<FileMetadata> from_path(const Directory &dir,
@@ -350,6 +404,7 @@ load_log_file(
   LogletBuffer buf(&allocator);
   bool uncommitted_records = false;
   off_t uncommitted_off = 0; // NOLINT(misc-include-cleaner)
+  off_t header_end = 0;      // NOLINT(misc-include-cleaner)
 
   while (!target_lsn || cur_lsn < *target_lsn) {
     // read the next ItemHeader from the log file.
@@ -365,6 +420,7 @@ load_log_file(
     }
 
     uncommitted_records = true;
+    header_end = r.offset();
 
     // A zero header is never valid (key_len == 0). In the last file, treat it
     // as a torn tail from a crash mid-append and truncate, but only if nothing
@@ -517,6 +573,18 @@ eof:
     return {};
 
   if (is_last_file) {
+    // A corrupt length runs the last record past EOF and hides what follows.
+    ErrnoStatus<bool> hidden = later_commit_after(*f, header_end, cur_lsn);
+    if (!hidden) {
+      error("error reading log file: {}", hidden.error());
+      return DBError(DBCode::kCorruption);
+    }
+    if (*hidden) {
+      error("{} has a commit at or after lsn {} past offset {}, after "
+            "uncommitted records at offset {}",
+            file.path_, cur_lsn, header_end, uncommitted_off);
+      return DBError(DBCode::kCorruption);
+    }
     if (!truncate_tail) {
       info("{} has uncommitted records from offset {}; open() truncates them",
            file.path_, uncommitted_off);
