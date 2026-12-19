@@ -88,8 +88,6 @@
 #include "hogd/hog_exec/runtime/rv32/test_program_builder.h"
 #include "hogd/hog_mempool/shared.h"
 #include "hogd/init.h"
-#include "hogd/ramdb/db.h"
-#include "hogd/ramdb/db_status.h"
 #include "hogd/version.h"
 #include "hogd/xdr/protocol_token.h"
 #include "indexer.hh"
@@ -1335,16 +1333,17 @@ HogDbDAO
 open_persistent_hog_db(std::filesystem::path const &data_dir)
 {
   const std::string db_path = (data_dir / "ramdb").string();
-  DBStatus<std::uint64_t> lsn = Database::check(db_path, kTestRamDbBytes);
+  HogDbStatus<std::uint64_t> lsn =
+      RAMDB::verify_recoverable(db_path, kTestRamDbBytes);
   if (!lsn.has_value()) {
     lsn.error().raise("failed to check test hog_db");
   }
-  DBStatus<std::unique_ptr<Database>> db =
-      Database::open_lsn(db_path, *lsn, kTestRamDbBytes);
+  HogDbStatus<RAMDB> db =
+      RAMDB::open_writable_at_verified_lsn(db_path, *lsn, kTestRamDbBytes);
   if (!db.has_value()) {
     db.error().raise("failed to open test hog_db");
   }
-  return HogDbDAO(RAMDB(std::move(*db)));
+  return HogDbDAO(std::move(*db));
 }
 
 void
@@ -1706,14 +1705,47 @@ TEST(HogDevnode, RamdbReservationFailurePrintsDiagnostic)
   // 1 EiB cannot be reserved on any host; the failure must name the size and
   // point at the flag instead of the bare "Cannot allocate memory" it used
   // to print.
-  expect_startup_failure({"--ramdb-bytes", "1152921504606846976"},
+  expect_startup_failure({"--storage-engine", "cpp", "--ramdb-bytes",
+                          "1152921504606846976"},
                          "ramdb failed to reserve 1073741824.0 GiB");
 }
 
 TEST(HogDevnode, RamdbReservationFailureReferencesFlag)
 {
-  expect_startup_failure({"--ramdb-bytes", "1152921504606846976"},
+  expect_startup_failure({"--storage-engine", "cpp", "--ramdb-bytes",
+                          "1152921504606846976"},
                          "Reduce capacity with --ramdb-bytes.");
+}
+
+TEST(HogDevnode, InvalidStorageEnginePrintsFriendlyUsageBeforeInitialization)
+{
+  expect_startup_failure({"--storage-engine", "invalid"},
+                         "--storage-engine must be 'cpp' or 'rust'");
+}
+
+TEST(HogDevnode, RustStorageEngineStartsPersistsAndRestarts)
+{
+  const std::filesystem::path data_dir = make_test_data_dir();
+  Defer cleanup([&data_dir] {
+    std::error_code ec;
+    std::filesystem::remove_all(data_dir, ec);
+  });
+
+  {
+    HogDevnodeProcess process = HogDevnodeProcess::start(
+        {"--data-dir", data_dir.string(), "--storage-engine", "rust"});
+    const auto ready = process.wait_for_readiness();
+    EXPECT_EQ(ready.chain_state, "fresh");
+    expect_clean_exit(process);
+  }
+
+  {
+    HogDevnodeProcess process = HogDevnodeProcess::start(
+        {"--data-dir", data_dir.string(), "--storage-engine", "rust"});
+    const auto ready = process.wait_for_readiness();
+    EXPECT_EQ(ready.chain_state, "recovered");
+    expect_clean_exit(process);
+  }
 }
 
 TEST(HogDevnode, ReducedRamdbBytesReachesReadiness)

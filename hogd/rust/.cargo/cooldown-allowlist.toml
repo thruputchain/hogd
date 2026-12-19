@@ -4,3 +4,9 @@
 # as [[allow.exact]] entries (crate, version), each with a comment giving the
 # advisory and the date the release clears the cooldown anyway, after which
 # the entry is removed. habitrail keeps the first-party block below.
+
+# First-party thruputchain/ramdb 0.3.0 release (published 2026-12-18).
+# Clears the 8-day cooldown on 2026-12-26; remove after that date.
+[[allow.exact]]
+crate = "ramdb"
+version = "0.3.0"

@@ -56,6 +56,7 @@
 #include "hogd/hog_db/rpc_from_exec.h"
 #include "hogd/hog_db/rpc_from_gateway.h"
 #include "hogd/hog_db/rpc_from_sched.h"
+#include "hogd/hog_db/rust_ramdb.h"
 #include "hogd/hog_db/status.h"
 #include "hogd/hog_exec/interface/rpc_from_view_gateway.h"
 #include "hogd/hog_indexer/db.h"
@@ -66,8 +67,7 @@
 #include "hogd/hog_mempool/rpc_from_coord.h"
 #include "hogd/hog_mempool/scheduler.h"
 #include "hogd/hog_mempool/shared.h"
-#include "hogd/ramdb/db.h"
-#include "hogd/ramdb/db_status.h"
+#include "hogd/ramdb/constants.h"
 #include "hogd/storage_cost/storage_cost_model.h"
 #include "hogd/version.h"
 #include "hogd/xdr/indexer_payload_validation.h"
@@ -511,11 +511,12 @@ HogDevnodeNode::HogDevnodeNode(
     HogDevnodeDirectories directories,
     LocalBootstrapConfig const &bootstrap_config,
     std::optional<std::filesystem::path> const &data_dir,
-    NetworkHash network_hash, std::size_t ramdb_bytes)
+    NetworkHash network_hash, std::size_t ramdb_bytes,
+    RamdbBackend storage_engine)
   : bind_host_(std::move(bind_host)), network_hash_(network_hash),
     data_dir_(data_dir), bootstrap_config_(bootstrap_config),
-    ramdb_bytes_(ramdb_bytes), dirs_(std::move(directories)),
-    opened_db_([this] {
+    ramdb_bytes_(ramdb_bytes), storage_engine_(storage_engine),
+    dirs_(std::move(directories)), opened_db_([this] {
       // Reject incompatible bootstrap intent before opening or migrating any
       // persisted chain state.
       preflight_data_dir_metadata(data_dir_, bootstrap_config_);
@@ -1075,24 +1076,18 @@ HogDevnodeNode::refresh_bootstrap_account_balances()
 HogDbDAO
 HogDevnodeNode::open_db_backend() const
 {
-  DBStatus<std::uint64_t> lsn = run_ramdb_open(ramdb_bytes_, [&] {
-    return Database::check(dirs_.db.directory(), ramdb_bytes_);
-  });
-  if (!lsn.has_value()) {
-    lsn.error().raise("ramdb integrity check failed for '{}'",
-                      dirs_.db.directory());
-  }
-  info("database '{}' passed integrity check; current LSN is {}",
-       dirs_.db.directory(), *lsn);
+  info("devnode storage engine: {}", RustRamdb::backend_name(storage_engine_));
+  RustRamdb::warn_if_unbounded_memory(storage_engine_, ramdb_bytes_);
 
-  DBStatus<std::unique_ptr<Database>> ramdb = run_ramdb_open(ramdb_bytes_, [&] {
-    return Database::open_lsn(dirs_.db.directory(), *lsn, ramdb_bytes_);
+  HogDbStatus<RAMDB> ramdb = run_ramdb_open(ramdb_bytes_, [&] {
+    return RAMDB::open_writable(dirs_.db.directory(), ramdb_bytes_, 0,
+                                kDiskLogFileThreshold, storage_engine_);
   });
   if (!ramdb.has_value()) {
     ramdb.error().raise("ramdb open failed for '{}'", dirs_.db.directory());
   }
 
-  HogDbDAO db(RAMDB(std::move(*ramdb)));
+  HogDbDAO db(std::move(*ramdb));
   HogDbStatus<DbTip> recovered_tip = db.read_dbtip();
   if (!recovered_tip && recovered_tip.error().code() != HogDbCode::kNotFound) {
     throw std::runtime_error(std::format("failed to read recovered DbTip: {}",
