@@ -207,6 +207,12 @@ RpcStreamImpl::reader(SLOC_ARG0)
     else if (msg.body.mtype() == CALL) {
       rpc_msg res;
       if (RpcService *s = srvmap_.lookup(msg, &res)) {
+        // Serve no more calls while a peer leaves a record's worth of
+        // replies unread.
+        if (co_await cp_->drain(fd_, max_message_size)) {
+          fail();
+          co_return;
+        }
         auto awaitable = s->serve(msg, {b.subspan(hdrbytes), bufend});
         // Only spawn another coroutine if result not already available
         decltype(auto) awaiter = detail::get_awaiter(awaitable);

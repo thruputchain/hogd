@@ -34,7 +34,9 @@ Errno
 WriteBuffer::Service::write(BufVec &work)
 {
   tok_ = cp_->write_clear(fd_);
+  const size_t before = work.nbytes();
   auto res = work.write(fd_);
+  dequeue(before - work.nbytes());
   if (res) {
     if (*res != IoResult::kAgain)
       tok_.reset();
@@ -44,6 +46,14 @@ WriteBuffer::Service::write(BufVec &work)
     return res.error();
   }
   return 0;
+}
+
+void
+WriteBuffer::Service::dequeue(size_t n)
+{
+  wb_->queued_ -= n;
+  wb_->drained_.rmw([](auto &gen) { ++gen; });
+  wb_->drained_.broadcast(&cp_->pool_);
 }
 
 Errno
@@ -75,6 +85,7 @@ WriteBuffer::Service::worker(Service self)
   for (;;) {
     while (!work.empty()) {
       if (self.tok_ && co_await self.cp_->write_wait(self.tok_)) {
+        self.dequeue(work.nbytes());
         work.clear();
         co_return;
       }
@@ -269,6 +280,30 @@ CoroPoll::dwrite(BorrowedFd fd, Buf data)
   if (w->waiting_for_read_)
     return w->flush(*this, fd);
   return 0;
+}
+
+MaybeAsync<Errno>
+CoroPoll::drain(BorrowedFd fd, size_t limit)
+{
+  auto w = get_writer(fd);
+  if (!w)
+    return EBADF;
+  if (w->queued_ <= limit)
+    return 0;
+  return [](CoroPoll &cp, BorrowedFd fd, size_t limit,
+            RefPtr<detail::WriteBuffer> w) -> Async<Errno> {
+    for (;;) {
+      auto gen = w->drained_.load();
+      if (w->queued_ <= limit)
+        co_return 0;
+      if (cp.poisoned(fd))
+        co_return EBADF;
+      // Bytes dwrite delayed have no writer to wake us.
+      if (Errno err = w->flush(cp, fd))
+        co_return err;
+      co_await w->drained_.wait(gen);
+    }
+  }(*this, fd, limit, std::move(w));
 }
 
 Async<std::expected<void, Errno>>

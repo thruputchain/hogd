@@ -171,8 +171,14 @@ struct WriteBuffer : RefCount {
   // buffer writes.
   std::atomic_bool waiting_for_read_{false};
 
+  // Bytes appended and not yet taken by the kernel.
+  std::atomic_size_t queued_{0};
+  // Changes whenever queued_ falls or the writer gives up.
+  CoroFutex<std::uint64_t> drained_{0};
+
   Errno write(CoroPoll &cp, BorrowedFd fd, Buf buf)
   {
+    queued_ += buf.size();
     writer_->append(std::move(buf));
     return flush(cp, fd);
   }
@@ -180,6 +186,7 @@ struct WriteBuffer : RefCount {
   {
     if (auto bufsz = buf.size(); bufsz < kFlushThreshold)
       if (auto ptr = writer_.take(); ptr->nbytes() < kFlushThreshold - bufsz) {
+        queued_ += bufsz;
         ptr->append(std::move(buf));
         return 0;
       }
@@ -543,6 +550,10 @@ public:
   // call this function simultaneously.
   Errno dwrite(BorrowedFd fd, Buf data);
 
+  // Wait until at most limit bytes passed to awrite or dwrite are
+  // still waiting for the kernel to take them.
+  MaybeAsync<Errno> drain(BorrowedFd fd, size_t limit);
+
   // Accept a new connection on a listening file descriptor lfd,
   // suspending the coroutine if no incoming connection is available.
   template<typename Addr = std::nullptr_t>
@@ -690,6 +701,7 @@ private:
     wb_->writer_->swap(wb_->work_);
   }
   Errno write(BufVec &work);
+  void dequeue(size_t n);
   static Detached worker(Service self);
 };
 
