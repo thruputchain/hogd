@@ -263,6 +263,8 @@ protected:
   void sync_n(uint64_t end_lsn_exclusive, uint64_t &lsn);
   void check_file_exists(std::string_view filename);
   void wait_for_deletion(std::string_view path);
+  ErrnoStatus<off_t> log_size();   // NOLINT(misc-include-cleaner)
+  void flip_length_bit(off_t off); // NOLINT(misc-include-cleaner)
 
   Directory dir_;
   std::unique_ptr<Database> db_;
@@ -830,24 +832,21 @@ TEST_F(DatabaseTest, RecoveryRejectsGarbageTail)
   EXPECT_EQ(ret.error(), DBCode::kCorruption);
 }
 
-namespace {
-off_t // NOLINT(misc-include-cleaner)
-log_size(const Directory &dir)
+ErrnoStatus<off_t> // NOLINT(misc-include-cleaner)
+DatabaseTest::log_size()
 {
-  ErrnoStatus<File> f = dir.openat("0.log", O_RDONLY);
-  EXPECT_TRUE(static_cast<bool>(f));
-  ErrnoStatus<off_t> size =
-      f->lseek(0, SEEK_END); // NOLINT(misc-include-cleaner)
-  EXPECT_TRUE(static_cast<bool>(size));
-  return size.value_or(-1);
+  ErrnoStatus<File> f = dir_.openat("0.log", O_RDONLY);
+  if (!f)
+    return f.error();
+  return f->lseek(0, SEEK_END); // NOLINT(misc-include-cleaner)
 }
 
 // flip_length_bit sets bit 14 of the value length of the record at off, which
 // makes a short record run past the end of a short log.
 void
-flip_length_bit(const Directory &dir, off_t off) // NOLINT(misc-include-cleaner)
+DatabaseTest::flip_length_bit(off_t off) // NOLINT(misc-include-cleaner)
 {
-  ErrnoStatus<File> f = dir.openat("0.log", O_RDWR);
+  ErrnoStatus<File> f = dir_.openat("0.log", O_RDWR);
   ASSERT_TRUE(static_cast<bool>(f));
   const off_t at = // NOLINT(misc-include-cleaner)
       off + static_cast<off_t>(offsetof(ItemHeader, value_len) + 1);
@@ -858,7 +857,6 @@ flip_length_bit(const Directory &dir, off_t off) // NOLINT(misc-include-cleaner)
   ASSERT_TRUE(static_cast<bool>(f->lseek(at, SEEK_SET)));
   ASSERT_TRUE(static_cast<bool>(write_full(*f, std::span(&b, 1))));
 }
-} // namespace
 
 // A corrupt record length that runs past the end of the last log must not
 // pass for a torn tail when it hides the record's own commit.
@@ -868,13 +866,16 @@ TEST_F(DatabaseTest, RecoveryRejectsLengthHidingItsCommit)
   ASSERT_TRUE(db_->put(std::as_bytes(std::span(safe)), 0,
                        std::as_bytes(std::span(value))));
   ASSERT_TRUE(db_->sync());
-  const off_t later_off = log_size(dir_); // NOLINT(misc-include-cleaner)
+  ErrnoStatus<off_t> later_off = // NOLINT(misc-include-cleaner)
+      log_size();
+  ASSERT_TRUE(static_cast<bool>(later_off));
   ASSERT_TRUE(db_->put(std::as_bytes(std::span(later)), 0,
                        std::as_bytes(std::span(value))));
   ASSERT_TRUE(db_->sync());
   db_.reset();
-  const off_t size = log_size(dir_); // NOLINT(misc-include-cleaner)
-  flip_length_bit(dir_, later_off);
+  ErrnoStatus<off_t> size = log_size(); // NOLINT(misc-include-cleaner)
+  ASSERT_TRUE(static_cast<bool>(size));
+  ASSERT_NO_FATAL_FAILURE(flip_length_bit(*later_off));
 
   const size_t heap_size =
       Database::estimate_heap_size(kInsertions * 2, kKeySize, kValueSize);
@@ -884,7 +885,7 @@ TEST_F(DatabaseTest, RecoveryRejectsLengthHidingItsCommit)
   DBStatus<void> ret = open_db();
   ASSERT_FALSE(static_cast<bool>(ret));
   EXPECT_EQ(ret.error(), DBCode::kCorruption);
-  EXPECT_EQ(log_size(dir_), size);
+  EXPECT_EQ(log_size(), *size);
 }
 
 // The same, for a corrupt record that a snapshot covers, so recovery skips it.
@@ -895,7 +896,9 @@ TEST_F(DatabaseTest, RecoveryRejectsSkippedLengthHidingLaterCommits)
   ASSERT_TRUE(db_->put(std::as_bytes(std::span(safe)), 0,
                        std::as_bytes(std::span(value))));
   ASSERT_TRUE(db_->sync());
-  const off_t middle_off = log_size(dir_); // NOLINT(misc-include-cleaner)
+  ErrnoStatus<off_t> middle_off = // NOLINT(misc-include-cleaner)
+      log_size();
+  ASSERT_TRUE(static_cast<bool>(middle_off));
   ASSERT_TRUE(db_->put(std::as_bytes(std::span(middle)), 0,
                        std::as_bytes(std::span(middle))));
   auto snapshot = db_->sync_and_snapshot(0);
@@ -905,13 +908,14 @@ TEST_F(DatabaseTest, RecoveryRejectsSkippedLengthHidingLaterCommits)
                        std::as_bytes(std::span(value))));
   ASSERT_TRUE(db_->sync());
   db_.reset();
-  const off_t size = log_size(dir_); // NOLINT(misc-include-cleaner)
-  flip_length_bit(dir_, middle_off);
+  ErrnoStatus<off_t> size = log_size(); // NOLINT(misc-include-cleaner)
+  ASSERT_TRUE(static_cast<bool>(size));
+  ASSERT_NO_FATAL_FAILURE(flip_length_bit(*middle_off));
 
   DBStatus<void> ret = open_db();
   ASSERT_FALSE(static_cast<bool>(ret));
   EXPECT_EQ(ret.error(), DBCode::kCorruption);
-  EXPECT_EQ(log_size(dir_), size);
+  EXPECT_EQ(log_size(), *size);
 }
 
 // Database::check must not modify the files it checks: it reports the last
