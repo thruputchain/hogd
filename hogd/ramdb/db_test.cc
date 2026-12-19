@@ -15,6 +15,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <span>
 #include <string>
 #include <string_view>
@@ -1310,8 +1311,9 @@ TEST_F(DatabaseTest, SnapshotThrowReleasesClaim)
     } catch (const std::bad_alloc &) {
       break;
     }
-    if (pending.valid())
+    if (pending.valid()) {
       ASSERT_TRUE(pending.get());
+    }
   }
 
   auto snap = db_->sync_and_snapshot(0);
