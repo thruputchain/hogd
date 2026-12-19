@@ -153,7 +153,9 @@ skip_record(const ItemHeader &hdr, uint64_t cur_lsn,
 // never holds a whole batch in memory.
 DBStatus<void>
 replay_batch(
-    LogletAllocator &allocator, BufferedReader &r, off_t begin, off_t end,
+    LogletAllocator &allocator, BufferedReader &r,
+    off_t begin, // NOLINT(misc-include-cleaner)
+    off_t end,   // NOLINT(misc-include-cleaner)
     uint64_t cur_lsn, std::optional<uint64_t> target_lsn,
     const std::function<DBStatus<void>(std::vector<UniqueLoglet> &&)> &func)
 {
@@ -177,8 +179,12 @@ replay_batch(
   }
   while (r.offset() < end) {
     SafeItemHeader tmp;
-    std::optional<ItemHeader> hdr;
-    if (!read_full(r, writable_byte_view(tmp)) || !(hdr = tmp())) {
+    if (!read_full(r, writable_byte_view(tmp))) {
+      error("couldn't reread a committed record header");
+      return DBError(DBCode::kCorruption);
+    }
+    std::optional<ItemHeader> hdr = tmp();
+    if (!hdr) {
       error("couldn't reread a committed record header");
       return DBError(DBCode::kCorruption);
     }
