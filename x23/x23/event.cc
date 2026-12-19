@@ -293,10 +293,10 @@ CoroPoll::drain(BorrowedFd fd, size_t limit)
             RefPtr<detail::WriteBuffer> w) -> Async<Errno> {
     for (;;) {
       auto gen = w->drained_.load();
-      if (w->queued_ <= limit)
-        co_return 0;
       if (cp.poisoned(fd))
         co_return EBADF;
+      if (w->queued_ <= limit)
+        co_return 0;
       // Bytes dwrite delayed have no writer to wake us.
       if (Errno err = w->flush(cp, fd))
         co_return err;
