@@ -418,12 +418,11 @@ private:
     TransactionHash tx_hash;
     // The hash of [tx]'s exact signed encoding, its key in [txs_].
     SignedTransactionHash signed_tx_hash;
-    // Shared by all signed versions of this body. This is an [std::shared_ptr],
-    // so it is automatically freed when the last [TxValue] for this tx body is
-    // freed.
-    std::shared_ptr<std::unordered_set<SignedTransactionHash, SipHash24Hasher>>
-        signed_tx_hashes = std::make_shared<
-            std::unordered_set<SignedTransactionHash, SipHash24Hasher>>();
+    // The first variant uses signed_tx_hash alone. A second creates a set
+    // shared by every encoding so eviction can remove all of them.
+    using SignedHashes =
+        std::unordered_set<SignedTransactionHash, SipHash24Hasher>;
+    std::shared_ptr<SignedHashes> signed_tx_hashes;
   };
 
   struct AccountState {
