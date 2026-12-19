@@ -354,7 +354,7 @@ Database::sync_and_snapshot(uint64_t begin_lsn)
   notify_wal_grew();
 
   uint64_t end_lsn = *ret;
-  std::string path = std::format("{}-{}.snap", begin_lsn, end_lsn);
+  std::string path = std::format(kSnapshotFileFormat, begin_lsn, end_lsn);
   info("begin snapshot from lsn {} -> lsn {} to {}", begin_lsn, end_lsn, path);
 
   if (begin_lsn > end_lsn) {
@@ -482,7 +482,8 @@ Database::write_snapshot(const std::string &path, uint64_t begin_lsn,
 
   // only allocate one head for this writer since snapshotting is
   // single-threaded anyway.
-  std::string tmp_path = std::format("__{}.tmp", path);
+  std::string tmp_path =
+      std::format("{}{}{}", kSnapshotTmpPrefix, path, kSnapshotTmpSuffix);
   // Declared before snap_writer so it runs after the writer has closed the
   // file.
   Defer remove_tmp{[this, &tmp_path] {
@@ -649,7 +650,7 @@ Database::open_internal(std::string_view path, std::optional<uint64_t> lsn,
   if (!files)
     return to_db_error(files.error());
   for (const std::string &f : *files) {
-    if (!f.starts_with("__") || !f.ends_with(".snap.tmp"))
+    if (!f.starts_with(kSnapshotTmpPrefix) || !f.ends_with(kSnapshotTmpSuffix))
       continue;
     if (ErrnoStatus<void> r = db->dir_.unlink(f); !r)
       warn("failed to remove leftover snapshot temp file {}", f);

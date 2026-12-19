@@ -291,8 +291,8 @@ private:
   std::atomic<size_t> last_snapshot_bytes_{0};
 
   // Snapshots failed in a row since the last success, and the total WAL bytes
-  // at the latest failure; snapshot_recommended() backs off on them. Written
-  // by the snapshot thread; ordered by snapshot_running_.
+  // at the latest failure; snapshot_recommended() backs off on them. Ordered
+  // like covered_wal_bytes_.
   std::atomic<size_t> snapshot_failures_{0};
   std::atomic<size_t> failed_snapshot_wal_bytes_{0};
 

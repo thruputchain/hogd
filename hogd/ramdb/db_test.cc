@@ -1407,7 +1407,9 @@ TEST_F(DatabaseTest, FailedSnapshotRemovesTempFileAndBacksOff)
   ASSERT_TRUE(db_->snapshot_recommended());
 
   // A directory at the snapshot's final name makes its rename fail.
-  std::string blocker = std::format("{}/0-{}.snap", dir_.get_path(), *lsn + 1);
+  std::string blocker =
+      std::format("{}/{}", dir_.get_path(),
+                  std::format(kSnapshotFileFormat, 0, *lsn + 1));
   ASSERT_EQ(mkdir(blocker.c_str(), 0700), 0);
   auto snap = db_->sync_and_snapshot(0);
   ASSERT_TRUE(snap);
@@ -1417,7 +1419,7 @@ TEST_F(DatabaseTest, FailedSnapshotRemovesTempFileAndBacksOff)
   ErrnoStatus<std::vector<std::string>> files = dir_.list();
   ASSERT_TRUE(files);
   for (const std::string &f : *files)
-    EXPECT_FALSE(f.ends_with(".snap.tmp")) << f;
+    EXPECT_FALSE(f.starts_with(kSnapshotTmpPrefix)) << f;
   EXPECT_FALSE(db_->snapshot_recommended());
 
   insert_n(kInsertions / 8);
@@ -1431,9 +1433,12 @@ TEST_F(DatabaseTest, OpenRemovesSnapshotTempFile)
   insert_n(kInsertions / 8);
   ASSERT_TRUE(db_->sync());
   db_.reset();
-  ASSERT_TRUE(dir_.openat("__0-1.snap.tmp", O_CREAT | O_WRONLY));
+  const std::string tmp =
+      std::format("{}{}{}", kSnapshotTmpPrefix,
+                  std::format(kSnapshotFileFormat, 0, 1), kSnapshotTmpSuffix);
+  ASSERT_TRUE(dir_.openat(tmp, O_CREAT | O_WRONLY));
   ASSERT_TRUE(static_cast<bool>(open_db()));
-  EXPECT_FALSE(dir_.access("__0-1.snap.tmp"));
+  EXPECT_FALSE(dir_.access(tmp));
   check_integrity();
 }
 
