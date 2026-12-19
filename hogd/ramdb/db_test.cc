@@ -26,6 +26,7 @@
 #include "hogd/base/bits.h"
 #include "hogd/base/io.h"
 #include "hogd/base/log.h"
+#include "hogd/base/os.h"
 #include "hogd/base/random_bytes.h"
 #include "hogd/base/span.h"
 #include "hogd/base/status.h"
@@ -835,7 +836,8 @@ TEST_F(DatabaseTest, RecoveryRejectsGarbageTail)
 TEST_F(DatabaseTest, RecoveryReplaysBatchLargerThanHeap)
 {
   db_.reset();
-  const size_t heap_size = Database::estimate_heap_size(16_MiB);
+  // A few loglets beyond the reserve, so the batch below is twice the heap.
+  const size_t heap_size = (available_parallelism() + 8) * kLogletRegionSize;
   const std::string key = "same-key";
   const std::string value(60000, 'z');
   {

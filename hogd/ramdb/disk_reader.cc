@@ -150,25 +150,24 @@ skip_record(const ItemHeader &hdr, uint64_t cur_lsn,
 
 // replay_batch passes func the records that recovery keeps in [begin, end) of
 // a file whose commit is verified, one loglet at a time, so that recovery
-// never holds a whole batch in memory.
+// never holds a whole batch in memory. The records must match expected_crc.
 DBStatus<void>
 replay_batch(
     LogletAllocator &allocator, BufferedReader &r,
     off_t begin, // NOLINT(misc-include-cleaner)
     off_t end,   // NOLINT(misc-include-cleaner)
-    uint64_t cur_lsn, std::optional<uint64_t> target_lsn,
+    uint64_t cur_lsn, std::optional<uint64_t> target_lsn, uint32_t expected_crc,
     const std::function<DBStatus<void>(std::vector<UniqueLoglet> &&)> &func)
 {
   UniqueLoglet ll;
+  uint32_t crc = 0;
   auto apply = [&func, &ll]() -> DBStatus<void> {
     std::vector<UniqueLoglet> log;
     log.emplace_back(std::move(ll));
     DBStatus<void> ret = func(std::move(log));
-    if (!ret) {
+    if (!ret)
       error("failed applying callback to recovery buffer: {}", ret.error());
-      return DBError(DBCode::kCorruption);
-    }
-    return {};
+    return ret;
   };
 
   CHECK_GE(begin, r.offset());
@@ -185,8 +184,11 @@ replay_batch(
       return DBError(DBCode::kCorruption);
     }
     std::optional<ItemHeader> checked = tmp();
-    CHECK(checked.has_value());
-    ItemHeader hdr = *checked; // NOLINT(bugprone-unchecked-optional-access)
+    if (!checked) {
+      error("couldn't reread a committed record header");
+      return DBError(DBCode::kCorruption);
+    }
+    ItemHeader hdr = *checked;
     if (skip_record(hdr, cur_lsn, target_lsn)) {
       const size_t to_skip = payload_bytes(hdr);
       ErrnoStatus<size_t> skipped = r.skip(to_skip);
@@ -215,6 +217,11 @@ replay_batch(
       error("couldn't reread a committed record");
       return DBError(DBCode::kCorruption);
     }
+    crc = crc32c_append(crc32c_append(crc, byte_view(tmp)), dst->get_all());
+  }
+  if (crc != expected_crc) {
+    error("committed records changed on reread");
+    return DBError(DBCode::kCorruption);
   }
   return ll ? apply() : DBStatus<void>{};
 }
@@ -491,8 +498,9 @@ load_log_file(
       // files may commit items of many lsns per commit record.
       const off_t commit_off = // NOLINT(misc-include-cleaner)
           r.offset() - static_cast<off_t>(sizeof(tmp) + sizeof(commit_crc));
-      DBStatus<void> ret = replay_batch(allocator, batch_r, uncommitted_off,
-                                        commit_off, cur_lsn, target_lsn, func);
+      DBStatus<void> ret =
+          replay_batch(allocator, batch_r, uncommitted_off, commit_off, cur_lsn,
+                       target_lsn, crc, func);
       if (!ret)
         return ret;
       crc = 0;
