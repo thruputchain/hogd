@@ -207,27 +207,70 @@ static_assert(offsetof(SafeItemHeader, lsn) == offsetof(ItemHeader, lsn));
 static_assert(offsetof(SafeItemHeader, _padding_garbage_next_pointer) ==
               offsetof(ItemHeader, next));
 
+// RecordStep is the next record in a log file, or what ended the walk there.
+struct RecordStep {
+  enum class Kind {
+    kEnd, // the file ends inside the header or the payload
+    kZeroHeader,
+    kInvalidHeader,
+    kRecord,
+  };
+  Kind kind;
+  ItemHeader hdr; // set for kRecord
+};
+
+// next_record reads the record header at r's position and skips its payload.
+DBStatus<RecordStep>
+next_record(BufferedReader &r)
+{
+  using enum RecordStep::Kind;
+  SafeItemHeader tmp;
+  if (ErrnoStatus<void> ret = read_full(r, writable_byte_view(tmp)); !ret) {
+    if (ret.error() == ENODATA)
+      return RecordStep{.kind = kEnd};
+    error("error reading log file: {}", ret.error());
+    return DBError(DBCode::kCorruption);
+  }
+  if (all_zero(byte_view(tmp)))
+    return RecordStep{.kind = kZeroHeader};
+  std::optional<ItemHeader> hdr = tmp();
+  if (!hdr)
+    return RecordStep{.kind = kInvalidHeader};
+  const size_t to_skip = payload_bytes(*hdr);
+  ErrnoStatus<size_t> skipped = r.skip(to_skip);
+  if (!skipped) {
+    error("error skipping a record in log file: {}", skipped.error());
+    return DBError(DBCode::kCorruption);
+  }
+  if (*skipped < to_skip)
+    return RecordStep{.kind = kEnd};
+  return RecordStep{.kind = kRecord, .hdr = *hdr};
+}
+
 // uncommitted_tail_follows reads r to the end and returns true if it holds
-// records but no commit, the tail an open of the whole log truncates.
-inline bool
+// records but no commit, the tail an open of the whole log truncates. An
+// invalid header is left for open() and check() to report.
+DBStatus<bool>
 uncommitted_tail_follows(BufferedReader &r)
 {
+  using enum RecordStep::Kind;
   const off_t start = r.offset(); // NOLINT(misc-include-cleaner)
   while (true) {
-    SafeItemHeader tmp;
-    if (ErrnoStatus<void> ret = read_full(r, writable_byte_view(tmp)); !ret)
-      return ret.error() == ENODATA && r.offset() > start;
-    if (all_zero(byte_view(tmp)))
+    DBStatus<RecordStep> step = next_record(r);
+    if (!step)
+      return step.error();
+    switch (step->kind) {
+    case kEnd:
+      return r.offset() > start;
+    case kZeroHeader:
       return rest_is_zero(r);
-    std::optional<ItemHeader> hdr = tmp();
-    if (!hdr || hdr->storage == ItemStorage::kCommit)
+    case kInvalidHeader:
       return false;
-    const size_t payload = payload_bytes(*hdr);
-    ErrnoStatus<size_t> skipped = r.skip(payload);
-    if (!skipped)
-      return false;
-    if (*skipped < payload)
-      return true;
+    case kRecord:
+      if (step->hdr.storage == ItemStorage::kCommit)
+        return false;
+      break;
+    }
   }
 }
 
@@ -539,7 +582,10 @@ load_log_file(
   // uncommitted tail after the last commit here, as open() would.
   if (is_last_file && truncate_tail) {
     uncommitted_off = r.offset();
-    uncommitted_records = uncommitted_tail_follows(r);
+    DBStatus<bool> tail = uncommitted_tail_follows(r);
+    if (!tail)
+      return tail.error();
+    uncommitted_records = *tail;
   }
 eof:
 
@@ -625,36 +671,25 @@ longest_snapshot(const std::vector<FileMetadata> &files, uint64_t max_begin_lsn)
 DBStatus<off_t>
 bytes_below_lsn(File &f, uint64_t lsn)
 {
+  using enum RecordStep::Kind;
   BufferedReader r(f);
   while (true) {
     const off_t record_off = r.offset();
-    SafeItemHeader tmp;
-    ErrnoStatus<void> ret = read_full(r, writable_byte_view(tmp));
-    if (!ret) {
-      if (ret.error() == ENODATA)
-        return record_off;
-      error("error reading log file: {}", ret.error());
-      return DBError(DBCode::kCorruption);
-    }
-    if (all_zero(byte_view(tmp)))
+    DBStatus<RecordStep> step = next_record(r);
+    if (!step)
+      return step.error();
+    switch (step->kind) {
+    case kEnd:
+    case kZeroHeader:
       return record_off;
-
-    std::optional<ItemHeader> hdr = tmp();
-    if (!hdr) {
+    case kInvalidHeader:
       error("invalid item header at offset {}", record_off);
       return DBError(DBCode::kCorruption);
+    case kRecord:
+      if (step->hdr.lsn >= lsn)
+        return record_off;
+      break;
     }
-    if (hdr->lsn >= lsn)
-      return record_off;
-
-    const size_t to_skip = payload_bytes(*hdr);
-    ErrnoStatus<size_t> skipped = r.skip(to_skip);
-    if (!skipped) {
-      error("error skipping a record in log file: {}", skipped.error());
-      return DBError(DBCode::kCorruption);
-    }
-    if (*skipped < to_skip)
-      return record_off;
   }
 }
 
