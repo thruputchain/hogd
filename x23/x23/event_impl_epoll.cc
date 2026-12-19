@@ -307,8 +307,10 @@ CoroPollImpl::check(int timeout)
 void
 CoroPollImpl::reset(BorrowedFd fd)
 {
+  // Close outside getfd's lock, which a write holding w's lock may need.
+  if (auto w = getfd(fd)->buf_clear())
+    w->close();
   auto fdp = getfd(fd);
-  fdp->buf_clear();
 #if X23_FD_TRACE
   *fdp->info_.take() =
       std::format("fd {} reset stack trace\n{}", fd.get(), stacktrace());

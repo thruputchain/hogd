@@ -33,6 +33,9 @@ namespace detail {
 Errno
 WriteBuffer::Service::write(BufVec &work)
 {
+  auto closed = wb_->closed_.take();
+  if (*closed)
+    return EBADF;
   tok_ = cp_->write_clear(fd_);
   auto res = work.write(fd_);
   if (res) {

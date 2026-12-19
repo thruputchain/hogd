@@ -222,6 +222,7 @@ CoroPollImpl::reset(BorrowedFd fd)
   auto ptr = state_.take();
   if (auto it = ptr->find(fd.get()); it != ptr->end()) {
     auto work = report_badfd(it->second);
+    auto w = it->second.buf_clear();
     ptr->erase(it);
     // Note we must always wake, even when the events are not empty
     // and no stop is requested.  The reason is that poll keeps a
@@ -231,6 +232,9 @@ CoroPollImpl::reset(BorrowedFd fd)
     // poll thread ensures closed file descriptors also close sockets.
     wake();
     ptr.reset();
+    // Close outside state_'s lock, which a write holding w's lock may need.
+    if (w)
+      w->close();
     pool_.go(std::move(work));
   }
 }

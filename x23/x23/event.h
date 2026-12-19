@@ -95,7 +95,7 @@ public:
     }
     return ret;
   }
-  void reset() { t_.store(nullptr); }
+  RefPtr<T> reset() { return t_.exchange(nullptr); }
 
 private:
   AtomicRefPtr<T> t_;
@@ -187,9 +187,15 @@ struct WriteBuffer : RefCount {
   }
   inline Errno flush(CoroPoll &cp, BorrowedFd fd);
 
+  // Called by CoroPoll::reset(), so a worker still holding this
+  // buffer never writes to a recycled fd number.
+  void close() { *closed_.take() = true; }
+
 private:
   std::atomic_bool want_write_{false};
   TestLock service_lock_;
+  // Held across each write, so close() waits out a write in progress.
+  MVar<bool, TestLock> closed_{false};
   MVar<BufVec> writer_;
   // Only the service lock holder touches work_.  Swapping it with writer_
   // returns the drained batch's capacity to producers.
@@ -204,10 +210,10 @@ struct BufHolder {
 
   auto reader() { return reader_.get(); }
   auto writer() { return writer_.get(); }
-  auto buf_clear()
+  RefPtr<WriteBuffer> buf_clear()
   {
     reader_.reset();
-    writer_.reset();
+    return writer_.reset();
   }
 };
 

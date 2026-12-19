@@ -1,4 +1,5 @@
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <csignal>
@@ -7,6 +8,7 @@
 #include <semaphore>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 
 #include <fcntl.h>
@@ -386,4 +388,65 @@ TEST(EventEdges, OnDemandPointerMoveAndResetPreserveHeldReferences)
   moved.reset();
   EXPECT_NE(moved.get().get(), held.get());
   EXPECT_NE(original.get().get(), held.get());
+}
+
+// Parks a delayed-write worker on a full socket, lets the test commit its
+// writability wakeup while the only pool thread is busy, then recycles the fd.
+class RecycledFdWrite : public testing::Test {
+protected:
+  void expect_worker_skips_recycled_fd(auto commit_wakeup)
+  {
+    ThreadPool pool(1);
+    ManualPoll cp(pool);
+    std::atomic<bool> gate{false};
+    Defer unblock([&] { gate = true; });
+    std::binary_semaphore busy{0};
+    pool.spawn([&] {
+      busy.release();
+      while (!gate)
+        std::this_thread::yield();
+    });
+    busy.acquire();
+
+    SocketPair source;
+    const int fd = source.a.get();
+    int size = 4096;
+    ASSERT_EQ(setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &size, sizeof(size)), 0);
+    std::array<std::uint8_t, 4096> junk{};
+    while (::write(fd, junk.data(), junk.size()) > 0) {
+    }
+    ASSERT_EQ(errno, EAGAIN);
+    ASSERT_EQ(cp.dwrite(source.a, Buf(256 * 1024, 0xaa)), 0);
+    commit_wakeup(cp, source);
+    cp.reset(source.a);
+    source.a.reset();
+
+    SocketPair target;
+    if (target.a.get() != fd) {
+      ASSERT_EQ(dup2(target.a.get(), fd), fd);
+      target.a.reset(fd);
+    }
+    gate = true;
+    pool.drain();
+    std::array<std::uint8_t, 64> received{};
+    EXPECT_EQ(::read(target.b.get(), received.data(), received.size()), -1);
+    EXPECT_EQ(errno, EAGAIN);
+    cp.reset(target.a);
+  }
+};
+
+TEST_F(RecycledFdWrite, AbortedWakeup)
+{
+  expect_worker_skips_recycled_fd(
+      [](ManualPoll &cp, SocketPair &s) { cp.abort(s.a, /*write=*/true, 0); });
+}
+
+TEST_F(RecycledFdWrite, WritableWakeup)
+{
+  expect_worker_skips_recycled_fd([](ManualPoll &cp, SocketPair &s) {
+    std::array<std::uint8_t, 4096> buf{};
+    while (::read(s.b.get(), buf.data(), buf.size()) > 0) {
+    }
+    cp.check(1000);
+  });
 }
