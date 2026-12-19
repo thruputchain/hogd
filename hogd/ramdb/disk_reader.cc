@@ -184,10 +184,11 @@ replay_batch(
       error("couldn't reread a committed record header");
       return DBError(DBCode::kCorruption);
     }
-    std::optional<ItemHeader> hdr = tmp();
-    CHECK(hdr.has_value());
-    if (skip_record(*hdr, cur_lsn, target_lsn)) {
-      const size_t to_skip = payload_bytes(*hdr);
+    std::optional<ItemHeader> checked = tmp();
+    CHECK(checked.has_value());
+    ItemHeader hdr = *checked; // NOLINT(bugprone-unchecked-optional-access)
+    if (skip_record(hdr, cur_lsn, target_lsn)) {
+      const size_t to_skip = payload_bytes(hdr);
       ErrnoStatus<size_t> skipped = r.skip(to_skip);
       if (!skipped || *skipped != to_skip) {
         error("couldn't reread a committed batch of records");
@@ -196,7 +197,7 @@ replay_batch(
       continue;
     }
 
-    ItemHeader *dst = ll ? ll->clone(&*hdr) : nullptr;
+    ItemHeader *dst = ll ? ll->clone(&hdr) : nullptr;
     if (!dst) {
       if (ll) {
         if (DBStatus<void> ret = apply(); !ret)
@@ -207,7 +208,7 @@ replay_batch(
         debug("out of memory in recovery buffer");
         return DBError(DBCode::kNoMemory);
       }
-      dst = ll->clone(&*hdr);
+      dst = ll->clone(&hdr);
       CHECK_PTR(dst);
     }
     if (!read_full(r, dst->get_all())) {
