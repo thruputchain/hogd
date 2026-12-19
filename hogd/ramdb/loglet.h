@@ -472,6 +472,12 @@ private:
 
   // mem_is_low returns true if memory is low (and should be reclaimed).
   bool mem_is_low() const;
+  // has_free_beyond_reserve returns true if an ordinary allocation can get a
+  // free loglet without touching the reserve.
+  bool has_free_beyond_reserve() const
+  {
+    return free_loglets_.size() > static_cast<size_t>(reserved_count_);
+  }
 
   // take_free pops a loglet off the free list for mode. The list must not be
   // empty.
@@ -484,7 +490,7 @@ LogletAllocator::mem_is_low() const
   // Check if below the reserved loglet threshold. If so, there are no
   // loglets that can be allocated for normal use, so we need to urgently
   // free more to continue making progress.
-  if (free_loglets_.size() <= static_cast<size_t>(reserved_count_))
+  if (!has_free_beyond_reserve())
     return true;
 
   // Check if below the free memory threshold. If so, memory is too fragmented

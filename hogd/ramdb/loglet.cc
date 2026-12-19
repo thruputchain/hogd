@@ -168,8 +168,7 @@ LogletAllocator::low_mem_done(bool success)
   std::unique_lock ul(lock_);
 
   // if reclamation was unsuccessful, trigger OOM failures.
-  if (free_loglets_.size() <= static_cast<size_t>(reserved_count_) &&
-      !success) {
+  if (!has_free_beyond_reserve() && !success) {
     error("out of loglet memory; allocations will now fail!");
     oom_ = true;
     alloc_cv_.notify_all();
@@ -203,10 +202,7 @@ LogletAllocator::alloc(LogletMode mode, bool use_reserved)
 
   // wait for enough loglets to become available.
   if (!use_reserved) {
-    alloc_cv_.wait(ul, [this] {
-      return free_loglets_.size() > static_cast<size_t>(reserved_count_) ||
-             oom_;
-    });
+    alloc_cv_.wait(ul, [this] { return has_free_beyond_reserve() || oom_; });
     if (unlikely(oom_))
       return nullptr;
   }
@@ -220,7 +216,7 @@ LogletAllocator::try_alloc(LogletMode mode)
   assert(mode != LogletMode::kFree);
 
   std::unique_lock ul(lock_);
-  if (free_loglets_.size() <= static_cast<size_t>(reserved_count_))
+  if (!has_free_beyond_reserve())
     return nullptr;
   return take_free(ul, mode);
 }
@@ -253,7 +249,7 @@ LogletAllocator::free(Loglet *ll)
     std::lock_guard guard(lock_);
     oom_ = false;
     free_loglets_.push_back(ll);
-    if (free_loglets_.size() > static_cast<size_t>(reserved_count_))
+    if (has_free_beyond_reserve())
       alloc_cv_.notify_one();
   }
 }

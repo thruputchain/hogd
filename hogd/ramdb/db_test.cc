@@ -2005,9 +2005,7 @@ TEST_P(CompactionReserveTest, PassFitsInReservedLoglets)
 INSTANTIATE_TEST_SUITE_P(Threads, CompactionReserveTest,
                          testing::Values(1, 2, 3));
 
-// While only the reserve is free, a snapshot copy under a bucket lock fails
-// rather than wait for a loglet that only compaction, which needs that lock,
-// can free.
+// A snapshot copy at the loglet reserve fails instead of waiting.
 TEST(Compaction, SnapshotWriteAtReserveFailsFast)
 {
   ErrnoStatus<Directory> dir = Directory::open_temporary();
