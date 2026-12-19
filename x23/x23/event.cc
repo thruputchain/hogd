@@ -100,11 +100,14 @@ CoroPollImpl::close(BorrowedFd fd)
   UniqueFd ufd(fd.get());
   // Until the worker is done, keep the fd number from being recycled,
   // and poison it so the worker stops at its next write_wait.
-  if (auto w = reset(fd); w && w->refcount() > 1) {
+  auto w = reset(fd);
+  if (w && w->refcount() > 1) {
     poison(fd);
     w->close_cp_ = *this;
     w->close_fd_ = std::move(ufd);
   }
+  else if (!w && stop_requested())
+    shutdown_fds_.take()->push_back(std::move(ufd));
 }
 
 } // namespace detail

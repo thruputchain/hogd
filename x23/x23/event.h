@@ -18,6 +18,7 @@
 #include <thread>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 #include <x23/async.h>
 #include <x23/cleanup.h>
@@ -376,6 +377,9 @@ protected:
 
 private:
   std::stop_source ss_;
+  // Fds closed after ~CoroPoll's reset() dropped their WriteBuffers.
+  // Closing them only once the pool drains keeps workers off them.
+  MVar<std::vector<UniqueFd>> shutdown_fds_;
   void clear(BorrowedFd fd, bool write);
   void setcb(BorrowedFd fd, bool write, WorkItem h);
 

@@ -4,6 +4,7 @@
 #include <chrono>
 #include <csignal>
 #include <cstdint>
+#include <optional>
 #include <ranges>
 #include <semaphore>
 #include <string>
@@ -398,7 +399,7 @@ protected:
   {
     std::atomic<bool> gate{false}; // Outlives the pool's busy worker.
     ThreadPool pool(1);
-    ManualPoll cp(pool);
+    std::optional<ManualPoll> cp(std::in_place, pool);
     Defer unblock([&] { gate = true; });
     std::binary_semaphore busy{0};
     pool.spawn([&] {
@@ -416,9 +417,9 @@ protected:
     while (::write(fd, junk.data(), junk.size()) > 0) {
     }
     ASSERT_EQ(errno, EAGAIN);
-    ASSERT_EQ(cp.dwrite(source.a, Buf(256 * 1024, 0xaa)), 0);
-    commit_wakeup(cp, source);
-    cp.close(source.a.release());
+    ASSERT_EQ(cp->dwrite(source.a, Buf(256 * 1024, 0xaa)), 0);
+    commit_wakeup(*cp, source);
+    cp->close(source.a.release());
 
     SocketPair target;
     gate = true;
@@ -426,8 +427,8 @@ protected:
     std::array<std::uint8_t, 64> received{};
     EXPECT_EQ(::read(target.b.get(), received.data(), received.size()), -1);
     EXPECT_EQ(errno, EAGAIN);
-    EXPECT_EQ(fcntl(fd, F_GETFD), -1); // The worker closed it when done.
-    cp.reset(target.a);
+    cp.reset();
+    EXPECT_EQ(fcntl(fd, F_GETFD), -1);
   }
 };
 
@@ -444,5 +445,14 @@ TEST_F(RecycledFdWrite, WritableWakeup)
     while (::read(s.b.get(), buf.data(), buf.size()) > 0) {
     }
     cp.check(1000);
+  });
+}
+
+TEST_F(RecycledFdWrite, ShutdownResetsFirst)
+{
+  expect_worker_skips_recycled_fd([](ManualPoll &cp, SocketPair &s) {
+    cp.abort(s.a, /*write=*/true, 0);
+    cp.request_stop();
+    cp.reset(s.a);
   });
 }
