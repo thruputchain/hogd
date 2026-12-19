@@ -36,15 +36,14 @@ WriteBuffer::Service::write(BufVec &work)
   tok_ = cp_->write_clear(fd_);
   const size_t before = work.nbytes();
   auto res = work.write(fd_);
-  dequeue(before - work.nbytes());
-  if (res) {
-    if (*res != IoResult::kAgain)
-      tok_.reset();
-  }
-  else {
+  // Poison first, so that drain() sees the failure when it wakes.
+  if (!res)
     cp_->poison(fd_);
+  dequeue(before - work.nbytes());
+  if (!res)
     return res.error();
-  }
+  if (*res != IoResult::kAgain)
+    tok_.reset();
   return 0;
 }
 
