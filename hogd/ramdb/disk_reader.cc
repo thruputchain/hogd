@@ -180,8 +180,6 @@ struct SafeItemHeader {
   {
     if (storage > std::to_underlying(ItemStorage::kCommit))
       return std::nullopt;
-    if (key_len == 0)
-      return std::nullopt;
     if (sizeof(ItemHeader) + key_len + value_len > kBigItemThreshold)
       return std::nullopt;
     if (_padding_garbage_next_pointer != 0) {
@@ -350,6 +348,9 @@ load_log_file(
   LogletBuffer buf(&allocator);
   bool uncommitted_records = false;
   off_t uncommitted_off = 0; // NOLINT(misc-include-cleaner)
+  // put() of an empty key, type 0 and empty value at LSN 0 writes an all-zero
+  // header, which can only precede the first commit of a file at LSN 0.
+  bool zero_header_is_record = file.begin_lsn_ == 0;
 
   while (!target_lsn || cur_lsn < *target_lsn) {
     // read the next ItemHeader from the log file.
@@ -366,11 +367,11 @@ load_log_file(
 
     uncommitted_records = true;
 
-    // A zero header is never valid (key_len == 0). In the last file, treat it
-    // as a torn tail from a crash mid-append and truncate, but only if nothing
-    // but zeros follows; a zeroed header ahead of live records is corruption.
-    if (is_last_file && all_zero(byte_view(tmp))) {
-      if (!rest_is_zero(r)) {
+    // Any other zero header in the last file is a torn tail from a crash
+    // mid-append, so truncate, but only if nothing but zeros follows; a
+    // zeroed header ahead of live records is corruption.
+    if (!zero_header_is_record && all_zero(byte_view(tmp))) {
+      if (!is_last_file || !rest_is_zero(r)) {
         error("zeroed record ahead of later records in {}", file.path_);
         return DBError(DBCode::kCorruption);
       }
@@ -386,6 +387,8 @@ load_log_file(
       error("error validating item header");
       return DBError(DBCode::kCorruption);
     }
+    if (hdr.storage == ItemStorage::kCommit)
+      zero_header_is_record = false;
 
     bool skip =
         // skip records if that lsn has already been recovered
@@ -593,9 +596,11 @@ longest_snapshot(const std::vector<FileMetadata> &files, uint64_t max_begin_lsn)
 // record at or after lsn, at a zeroed (torn) header, or at a record cut short
 // by the end of the file.
 DBStatus<off_t>
-bytes_below_lsn(File &f, uint64_t lsn)
+bytes_below_lsn(File &f, uint64_t begin_lsn, uint64_t lsn)
 {
   BufferedReader r(f);
+  // As in load_log_file, a zero header before a commit at LSN 0 is a record.
+  bool zero_header_is_record = begin_lsn == 0;
   while (true) {
     const off_t record_off = r.offset();
     SafeItemHeader tmp;
@@ -606,7 +611,7 @@ bytes_below_lsn(File &f, uint64_t lsn)
       error("error reading log file: {}", ret.error());
       return DBError(DBCode::kCorruption);
     }
-    if (all_zero(byte_view(tmp)))
+    if (!zero_header_is_record && all_zero(byte_view(tmp)))
       return record_off;
 
     std::optional<ItemHeader> hdr = tmp();
@@ -616,6 +621,8 @@ bytes_below_lsn(File &f, uint64_t lsn)
     }
     if (hdr->lsn >= lsn)
       return record_off;
+    if (hdr->storage == ItemStorage::kCommit)
+      zero_header_is_record = false;
 
     const size_t to_skip = payload_bytes(*hdr);
     ErrnoStatus<size_t> skipped = r.skip(to_skip);
@@ -780,7 +787,7 @@ DiskReader::discard_from(const Directory &dir, uint64_t lsn)
       error("couldn't open {}: {}", file.path_, f.error());
       return f.error();
     }
-    DBStatus<off_t> keep = bytes_below_lsn(*f, lsn);
+    DBStatus<off_t> keep = bytes_below_lsn(*f, file.begin_lsn_, lsn);
     if (!keep)
       return keep.error();
     if (std::cmp_equal(*keep, file.bytes_))
