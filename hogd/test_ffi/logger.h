@@ -16,8 +16,9 @@ public:
   ~ThreadsafeLogger() override = default;
 
   void vlog(LogLevel level, std::string_view fmt,
-            const std::source_location &loc, std::format_args args) override;
-  void flush() override;
+            const std::source_location &loc,
+            std::format_args args) noexcept override;
+  void flush() noexcept override;
 
   LogLevel get_max_log_level() const override { return max_level_.load(); }
 
@@ -25,6 +26,8 @@ public:
 
 private:
   std::atomic<LogLevel> max_level_;
+  // Logs every level; max_level_ does the filtering.
+  ConsoleLogger console_{LogLevel::kTrace};
 };
 
 } // namespace hogd

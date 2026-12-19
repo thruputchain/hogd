@@ -256,14 +256,20 @@ void
 do_panic(std::string_view fmt, std::format_args args,
          std::source_location sloc) noexcept
 {
-  std::string msg = getprogname();
-  if (!msg.empty())
-    msg += ":PANIC: ";
-  else
-    msg += "PANIC: ";
-  uvformat_to(&msg, fmt, args);
-  uformat_to(&msg, "\n  in {}\n  function {}\n  at  {}:{}\n", getprogpath(),
-             sloc.function_name(), sloc.file_name(), sloc.line());
+  // Report the panic before anything that allocates.
+  char storage[4096];
+  FormatBuf head(storage);
+  const std::string &prog = getprogname();
+  head.format("{}{}PANIC: ", prog, prog.empty() ? "" : ":");
+  head.vformat(fmt, args);
+  head.format("\n  in {}\n  function {}\n  at  {}:{}", getprogpath(),
+              sloc.function_name(), sloc.file_name(), sloc.line());
+  std::string_view line = head.line();
+  write(2, line.data(), line.size());
+  if (int fd = debug.fd(); fd != 2 && fd != -1)
+    write(fd, line.data(), line.size());
+
+  std::string msg;
   if (auto cmd = cmdline(); !cmd.empty())
     uformat_to(&msg, "  Command line:\n    {}\n", cmd);
   if (auto st = stacktrace(4); !st.empty()) {
