@@ -32,7 +32,8 @@ class ERC20ExperimentTest : public ::testing::Test,
 public:
   ERC20ExperimentTest()
     : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal, false)
+          /*log=*/false, BlockExecutionMode::kBlockExecutionModeProposal,
+          /*empty_genesis=*/false)
   {}
 
 protected:
