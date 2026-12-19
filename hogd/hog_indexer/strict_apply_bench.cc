@@ -107,7 +107,7 @@ make_block(BlockHeight height, const ConsensusValueHash &prev_hash,
       .event_logs = std::move(logs),
       .tx_bodies = std::move(bodies),
   };
-  auto block = make_indexer_committed_block(payload)();
+  auto block = make_indexer_committed_block(payload);
   if (!block) {
     std::println(stderr, "block build failed: {}", block.error());
     std::exit(1);
@@ -172,7 +172,7 @@ run(const BenchOptions &opts)
     prev = block.identity.consensus_hash;
     const auto start = x23::fastclock::now();
     const IndexerBlockApplyResult applied =
-        db->apply_committed_block(origin, std::move(block))();
+        db->apply_committed_block(origin, block);
     const double seconds =
         static_cast<double>((x23::fastclock::now() - start).count()) / 1e9;
     if (applied.outcome() != IndexerBlockApplyOutcome::IndexerBlockApplied) {

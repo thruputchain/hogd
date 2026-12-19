@@ -5,6 +5,7 @@
 #include <span>
 #include <tuple>
 #include <type_traits>
+#include <utility>
 
 #include "hogd/base/log.h"
 #include "hogd/base/types.h"
@@ -54,7 +55,7 @@ template<> struct Serializer<SerializationFormat::kTxs> {
     }
 
     if constexpr (sizeof...(Args) == 1) {
-      return std::get<0>(args);
+      return std::move(std::get<0>(args));
     }
     else {
       return args;
@@ -86,7 +87,7 @@ template<> struct Serializer<SerializationFormat::kCxs> {
       return std::nullopt;
     }
     if constexpr (sizeof...(Args) == 1) {
-      return std::get<0>(args);
+      return std::move(std::get<0>(args));
     }
     else {
       return args;

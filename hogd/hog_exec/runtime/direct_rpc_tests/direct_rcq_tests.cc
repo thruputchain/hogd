@@ -589,7 +589,7 @@ TEST_F(DirectRCQTests, ConcurrentInsertAndConsume)
   auto r = tx1.try_push_current_subtransaction()();
   ASSERT_TRUE(r.has_value() && r.value());
 
-  // tx2 consumes — takes the single consumer slot
+  // tx2 consumes: takes the single consumer slot
   auto tx2 = make_new_per_tx_db_proxy();
   tx2.add_delta(make_contract_data_addrkey(kContractAddress, "rcq0"),
                 make_rcq_consume_delta(0, 0, {make_rcq_entry({0})}),
@@ -597,7 +597,7 @@ TEST_F(DirectRCQTests, ConcurrentInsertAndConsume)
   r = tx2.try_push_current_subtransaction()();
   ASSERT_TRUE(r.has_value() && r.value());
 
-  // tx3 inserts a different entry — should succeed despite active consumer
+  // tx3 inserts a different entry: should succeed despite active consumer
   auto tx3 = make_new_per_tx_db_proxy();
   tx3.add_delta(make_contract_data_addrkey(kContractAddress, "rcq0"),
                 make_rcq_insert_delta({make_rcq_entry({1})}),
@@ -958,7 +958,7 @@ TEST_F(DirectRCQTests, StressPopSubtransactionWithRCQInsert)
   r = tx.try_push_current_subtransaction()();
   ASSERT_TRUE(r.has_value() && r.value());
 
-  // Pop the deeper subtransaction — this triggers rollback_to_savepoint
+  // Pop the deeper subtransaction; this triggers rollback_to_savepoint
   // which calls modify_lock with (deep=2entries, shallow=1entry).
   auto pop_r = tx.pop_subtransactions(1)();
   ASSERT_TRUE(pop_r.has_value()) << "pop_subtransactions returned error";
@@ -988,7 +988,7 @@ TEST_F(DirectRCQTests, StressSameTxNonCumulativeRCQInserts)
   auto r = tx.try_push_current_subtransaction()();
   ASSERT_TRUE(r.has_value() && r.value());
 
-  // Subtransaction 2: insert entry {1} (NOT cumulative — omits {0}).
+  // Subtransaction 2: insert entry {1} (NOT cumulative: omits {0}).
   // The prefix check that caught this was removed to support self-consume
   // pruning. Non-cumulative inserts of the same size from a buggy executor
   // are no longer detected at the lock layer. This is accepted: the executor
@@ -2690,7 +2690,7 @@ TEST_F(DirectRCQTests, OverwritePartiallyConsumedRCQThenRecreate)
   ASSERT_TRUE(tx_b2.commit_transaction()().has_value());
   advance_block();
 
-  // Block 3: Partially consume — fully consume block 1, consume 1 entry from
+  // Block 3: Partially consume.  Fully consume block 1, consume 1 entry from
   // block 2.  Leaves 1 entry ({5}) unconsumed.
   auto tx_b3 = make_new_per_tx_db_proxy();
   tx_b3.add_delta(key, make_rcq_consume_delta(1, 1, {}),
@@ -2760,7 +2760,7 @@ TEST_F(DirectRCQTests, OverwritePartiallyConsumedRCQThenRecreate)
   ASSERT_TRUE(no_more.has_value());
   ASSERT_FALSE(no_more.value().has_value());
 
-  // Block 6: Consume {99} — fully consume the recreated queue.
+  // Block 6: Consume {99}. Fully consume the recreated queue.
   auto tx_b6 = make_new_per_tx_db_proxy();
   tx_b6.add_delta(key, make_rcq_consume_delta(1, 0, {}),
                   std::to_underlying(StorageDeltaFlags::None));
@@ -2803,7 +2803,7 @@ TEST_F(DirectRCQTests, ConsumeAndOverwriteRCQSameTxThenRecreate)
   ASSERT_TRUE(tx_b2.commit_transaction()().has_value());
   advance_block();
 
-  // Block 3: Single TX — sub1 partially consumes, sub2 overwrites with
+  // Block 3: Single TX; sub1 partially consumes, sub2 overwrites with
   // bytestring.  Tests type transition after a consume within the same block.
   auto tx_b3 = make_new_per_tx_db_proxy();
 
@@ -2973,7 +2973,7 @@ TEST_F(DirectRCQTests, OverwritePartiallyConsumedRCQRecreateMultiEntry)
   ASSERT_TRUE(no_more.has_value());
   ASSERT_FALSE(no_more.value().has_value());
 
-  // Block 7: Partially consume the recreated queue — consume RCQ block 1 only.
+  // Block 7: Partially consume the recreated queue. Consume RCQ block 1 only.
   auto tx_b7 = make_new_per_tx_db_proxy();
   tx_b7.add_delta(key, make_rcq_consume_delta(1, 0, {}),
                   std::to_underlying(StorageDeltaFlags::None));
@@ -3031,7 +3031,7 @@ TEST_F(DirectRCQTests, OverwriteRCQWithNNIntThenRecreate)
   ASSERT_TRUE(tx_b2.commit_transaction()().has_value());
   advance_block();
 
-  // Block 3: Partially consume — fully consume block 1, consume 1 from block 2.
+  // Block 3: Partially consume. Fully consume block 1, consume 1 from block 2.
   auto tx_b3 = make_new_per_tx_db_proxy();
   tx_b3.add_delta(key, make_rcq_consume_delta(1, 1, {}),
                   std::to_underlying(StorageDeltaFlags::None));
@@ -3101,7 +3101,7 @@ TEST_F(DirectRCQTests, OverwriteRCQWithNNIntThenRecreate)
 
 // Overwrite RCQ with bytestring, then delete the bytestring.  The deletion
 // sees a bytestring (not RCQ), so it never calls cleanup_on_deletion() for the
-// orphaned RCQ blocks — they persist permanently.
+// orphaned RCQ blocks.  They persist permanently.
 TEST_F(DirectRCQTests, OverwriteRCQWithBytestringDeleteDoesNotCleanGhostBlocks)
 {
   setup_grant_storage_token(kContractAddress, 1'000'000'000);
@@ -3148,7 +3148,7 @@ TEST_F(DirectRCQTests, OverwriteRCQWithBytestringDeleteDoesNotCleanGhostBlocks)
   ASSERT_TRUE(tx_b4.commit_transaction()().has_value());
   advance_block();
 
-  // Verify: only {99} visible — ghost blocks from block 1 should be gone.
+  // Verify: only {99} visible; ghost blocks from block 1 should be gone.
   auto queue = lookup_storage_item_from_db(key);
   ASSERT_TRUE(queue.has_value());
   ASSERT_EQ(queue->type(), StorageItemType::kItemTypeRetrocausalQueue);
@@ -3220,7 +3220,7 @@ TEST_F(DirectRCQTests,
 
   ASSERT_FALSE(lookup_storage_item_from_db(key).has_value());
 
-  // Block 5: Insert {99} into fresh RCQ (RCQ block 1 — overwrites ghost 1).
+  // Block 5: Insert {99} into fresh RCQ (RCQ block 1, overwrites ghost 1).
   auto tx_b5 = make_new_per_tx_db_proxy();
   tx_b5.add_delta(key, make_rcq_insert_delta({make_rcq_entry({99})}),
                   std::to_underlying(StorageDeltaFlags::None));
@@ -3271,7 +3271,7 @@ TEST_F(DirectRCQTests, BytestringToRCQWithEntriesDoesNotCleanOldBytestring)
   ASSERT_TRUE(tx_b1.commit_transaction()().has_value());
   advance_block();
 
-  // Block 2: Same TX — sub1: delete, sub2: RCQ insert {10}, {20}.
+  // Block 2: Same TX (sub1: delete, sub2: RCQ insert {10}, {20}).
   auto tx_b2 = make_new_per_tx_db_proxy();
   tx_b2.add_delta(key, make_delete_delta(),
                   std::to_underlying(StorageDeltaFlags::None));
@@ -3303,7 +3303,7 @@ TEST_F(DirectRCQTests, BytestringToRCQWithEntriesDoesNotCleanOldBytestring)
   ASSERT_EQ(block.value()->entries[0], make_rcq_entry({10}));
   ASSERT_EQ(block.value()->entries[1], make_rcq_entry({20}));
 
-  // Consume the queue fully — key should disappear cleanly.
+  // Consume the queue fully; key should disappear cleanly.
   auto tx_b3 = make_new_per_tx_db_proxy();
   tx_b3.add_delta(key, make_rcq_consume_delta(1, 0, {}),
                   std::to_underlying(StorageDeltaFlags::None));
@@ -3336,7 +3336,7 @@ TEST_F(DirectRCQTests, NNIntToRCQWithEntriesOverwritesCleanly)
   ASSERT_TRUE(item.has_value());
   ASSERT_EQ(item->type(), StorageItemType::kItemTypeNonnegativeInt);
 
-  // Block 2: Same TX — sub1: delete, sub2: RCQ insert {10}, {20}.
+  // Block 2: Same TX (sub1: delete, sub2: RCQ insert {10}, {20}).
   auto tx_b2 = make_new_per_tx_db_proxy();
   tx_b2.add_delta(key, make_delete_delta(),
                   std::to_underlying(StorageDeltaFlags::None));
@@ -3352,7 +3352,7 @@ TEST_F(DirectRCQTests, NNIntToRCQWithEntriesOverwritesCleanly)
   ASSERT_TRUE(tx_b2.commit_transaction()().has_value());
   advance_block();
 
-  // Verify queue metadata — should be RCQ, not NNInt.
+  // Verify queue metadata: should be RCQ, not NNInt.
   auto queue = lookup_storage_item_from_db(key);
   ASSERT_TRUE(queue.has_value());
   ASSERT_EQ(queue->type(), StorageItemType::kItemTypeRetrocausalQueue);
@@ -3368,7 +3368,7 @@ TEST_F(DirectRCQTests, NNIntToRCQWithEntriesOverwritesCleanly)
   ASSERT_EQ(block.value()->entries[0], make_rcq_entry({10}));
   ASSERT_EQ(block.value()->entries[1], make_rcq_entry({20}));
 
-  // Consume fully — key should disappear cleanly.
+  // Consume fully; key should disappear cleanly.
   auto tx_b3 = make_new_per_tx_db_proxy();
   tx_b3.add_delta(key, make_rcq_consume_delta(1, 0, {}),
                   std::to_underlying(StorageDeltaFlags::None));
@@ -3565,7 +3565,7 @@ TEST_F(DirectRCQTests, DoubleOverwriteCycleRCQBytestringRCQ)
   ASSERT_TRUE(no_more.has_value());
   ASSERT_FALSE(no_more.value().has_value());
 
-  // Consume {99} — queue should disappear cleanly.
+  // Consume {99}; queue should disappear cleanly.
   auto tx_b7 = make_new_per_tx_db_proxy();
   tx_b7.add_delta(key, make_rcq_consume_delta(1, 0, {}),
                   std::to_underlying(StorageDeltaFlags::None));
@@ -3581,7 +3581,7 @@ TEST_F(DirectRCQTests, DoubleOverwriteCycleRCQBytestringRCQ)
 //
 // Insert into an RCQ in a subtransaction, then pop that subtransaction
 // entirely (no outer frame touched the key). This exercises the
-// try_atomic_change_lock(before=delta, after=nullptr) path — the full
+// try_atomic_change_lock(before=delta, after=nullptr) path: the full
 // lock release during rollback. After rollback, verify the key doesn't
 // appear in committed state.
 TEST_F(DirectRCQTests, FullSubtransactionRollbackReleasesRCQLock)
@@ -3597,7 +3597,7 @@ TEST_F(DirectRCQTests, FullSubtransactionRollbackReleasesRCQLock)
   auto r = tx.try_push_current_subtransaction()();
   ASSERT_TRUE(r.has_value() && r.value());
 
-  // Pop it — this is the ONLY subtransaction that touched this key,
+  // Pop it; this is the ONLY subtransaction that touched this key,
   // so modify_lock is called with after=nullptr, fully releasing the lock.
   auto pop_r = tx.pop_subtransactions(1)();
   ASSERT_TRUE(pop_r.has_value()) << "pop_subtransactions returned error";
@@ -3606,7 +3606,7 @@ TEST_F(DirectRCQTests, FullSubtransactionRollbackReleasesRCQLock)
   ASSERT_TRUE(tx.commit_transaction()().has_value());
   advance_block();
 
-  // The RCQ should not exist — the insert was fully rolled back.
+  // The RCQ should not exist: the insert was fully rolled back.
   ASSERT_FALSE(lookup_storage_item_from_db(key).has_value());
 }
 
@@ -3652,7 +3652,7 @@ TEST_F(DirectRCQTests, ConsumeThreeBlocksInOneDelta)
   // Now consume all 3 blocks at once: max_fully_consumed_block_number=3,
   // partial_consumed_number=0. This means:
   //   - First block (block 1): consumed entirely (1 entry)
-  //   - Intermediate block (block 2): consumed entirely (1 entry) — this
+  //   - Intermediate block (block 2): consumed entirely (1 entry); this
   //     is the loop at line 255 that was previously uncovered
   //   - The consume stops at block 3 (fully consumed, partial=0)
   auto tx4 = make_new_per_tx_db_proxy();
@@ -3915,7 +3915,7 @@ TEST_F(DirectRCQTests, StackedInsertThenOverfullConsumeInsertDoesNotPoison)
 
 // Stacked sub: sub1 = valid consume_insert (sets consumed_ via CAS),
 // sub2 = consume_insert with invalid max_fully_consumed. Because
-// this_tx_already_consumed is true in sub2, no CAS runs — only the
+// this_tx_already_consumed is true in sub2, no CAS runs; only the
 // fetch_add undo is in play. consumed_ stays set (sub1 owns it); the
 // reservation must reflect only sub1's inserts after sub2 fails.
 TEST_F(DirectRCQTests,
@@ -4056,7 +4056,7 @@ TEST_F(DirectRCQTests, SelfConsumePartialShrinkWithNewInserts)
   auto r = tx.try_push_current_subtransaction()();
   ASSERT_TRUE(r.has_value() && r.value());
 
-  // Sub2: [C, D] — consumed A and B, inserted D.
+  // Sub2: [C, D] (consumed A and B, inserted D).
   tx.add_delta(key,
                make_rcq_insert_delta(
                    {make_rcq_entry({0x0C}), make_rcq_entry({0x0D})}),
@@ -4088,10 +4088,10 @@ TEST_F(DirectRCQTests, SelfConsumeShrinkThenRollbackRestoresReservation)
   r = tx.try_push_current_subtransaction()();
   ASSERT_TRUE(r.has_value() && r.value());
 
-  // Roll back sub2 — restores sub1's state.
+  // Roll back sub2: restores sub1's state.
   ASSERT_TRUE(tx.pop_subtransactions(1)().has_value());
 
-  // Commit — sub1's insert [A] should be intact.
+  // Commit: sub1's insert [A] should be intact.
   ASSERT_TRUE(tx.commit_transaction()().has_value());
   advance_block();
 
@@ -4383,9 +4383,9 @@ TEST_F(DirectRCQTests, ObservedEntryInserterAborted)
                 std::to_underlying(StorageDeltaFlags::None));
   ASSERT_TRUE(tx2.try_push_current_subtransaction()().value());
 
-  // TX1 aborted — insert never reaches commit_change
+  // TX1 aborted; insert never reaches commit_change
   ASSERT_TRUE(tx1.abort_transaction()().has_value());
-  // TX2 commits — observation is committed
+  // TX2 commits; observation is committed
   ASSERT_TRUE(tx2.commit_transaction()().has_value());
 
   // Block close rejects: observed entry was never inserted (inserter aborted).
@@ -4406,14 +4406,14 @@ TEST_F(DirectRCQTests, ObservedEntryObserverAborted)
                 std::to_underlying(StorageDeltaFlags::None));
   ASSERT_TRUE(tx1.try_push_current_subtransaction()().value());
 
-  // TX2: observe forged entry — would fail validation
+  // TX2: observe forged entry (would fail validation)
   auto tx2 = make_new_per_tx_db_proxy();
   tx2.add_delta(key, make_rcq_observed_delta({make_rcq_entry({0xFF})}),
                 std::to_underlying(StorageDeltaFlags::None));
   ASSERT_TRUE(tx2.try_push_current_subtransaction()().value());
 
   ASSERT_TRUE(tx1.commit_transaction()().has_value());
-  // TX2 aborted — forged observation never reaches commit_change
+  // TX2 aborted; forged observation never reaches commit_change
   ASSERT_TRUE(tx2.abort_transaction()().has_value());
 
   // Block close succeeds: only the insert committed, no unmatched observations.
@@ -4460,7 +4460,7 @@ TEST_F(DirectRCQTests, ObservationAcrossDifferentKeys)
                 std::to_underlying(StorageDeltaFlags::None));
   ASSERT_TRUE(tx1.try_push_current_subtransaction()().value());
 
-  // TX2: observe A on key2 (different key — insert on key1 doesn't help)
+  // TX2: observe A on key2 (different key: insert on key1 doesn't help)
   auto tx2 = make_new_per_tx_db_proxy();
   tx2.add_delta(key2, make_rcq_observed_delta({entryA}),
                 std::to_underlying(StorageDeltaFlags::None));
@@ -4469,7 +4469,7 @@ TEST_F(DirectRCQTests, ObservationAcrossDifferentKeys)
   ASSERT_TRUE(tx1.commit_transaction()().has_value());
   ASSERT_TRUE(tx2.commit_transaction()().has_value());
 
-  // Block rejects: per-key isolation — insert on key1 doesn't validate
+  // Block rejects: per-key isolation. Insert on key1 doesn't validate
   // an observation on key2.
   reject_block(BlockExecutionMode::kBlockExecutionModeProposal);
   advance_block();
@@ -4515,7 +4515,7 @@ TEST_F(DirectRCQTests, TwoTxsObserveSameEntryOneInsert)
                 std::to_underlying(StorageDeltaFlags::None));
   ASSERT_TRUE(tx1.try_push_current_subtransaction()().value());
 
-  // TX2 and TX3 each observe A once. Observation is an existence check —
+  // TX2 and TX3 each observe A once. Observation is an existence check:
   // different TXs see the same pool, so one insert satisfies both
   // (observe_count = max(1,1) = 1, not sum).
   auto tx2 = make_new_per_tx_db_proxy();
@@ -4554,7 +4554,7 @@ TEST_F(DirectRCQTests, ObserveCountUsesMaxNotSum)
                 std::to_underlying(StorageDeltaFlags::None));
   ASSERT_TRUE(tx2.try_push_current_subtransaction()().value());
 
-  // TX3: observe A twice — this is the max, so observe_count = 2
+  // TX3: observe A twice; this is the max, so observe_count = 2
   auto tx3 = make_new_per_tx_db_proxy();
   tx3.add_delta(key, make_rcq_observed_delta({entryA, entryA}),
                 std::to_underlying(StorageDeltaFlags::None));
@@ -4582,13 +4582,13 @@ TEST_F(DirectRCQTests, ObserveCountMaxExceedsSingleInsert)
                 std::to_underlying(StorageDeltaFlags::None));
   ASSERT_TRUE(tx1.try_push_current_subtransaction()().value());
 
-  // TX2: observe A once — fine on its own
+  // TX2: observe A once (fine on its own)
   auto tx2 = make_new_per_tx_db_proxy();
   tx2.add_delta(key, make_rcq_observed_delta({entryA}),
                 std::to_underlying(StorageDeltaFlags::None));
   ASSERT_TRUE(tx2.try_push_current_subtransaction()().value());
 
-  // TX3: observe A twice — max(1, 2) = 2 > insert_count(1)
+  // TX3: observe A twice; max(1, 2) = 2 > insert_count(1)
   auto tx3 = make_new_per_tx_db_proxy();
   tx3.add_delta(key, make_rcq_observed_delta({entryA, entryA}),
                 std::to_underlying(StorageDeltaFlags::None));
@@ -4614,13 +4614,13 @@ TEST_F(DirectRCQTests, ObserveOnlyDeltaDoesNotRequireStorageCost)
 
   auto entryA = make_rcq_entry({0x0A});
 
-  // TX1: insert one entry — uses the full storage budget.
+  // TX1: insert one entry (uses the full storage budget).
   auto tx1 = make_new_per_tx_db_proxy();
   tx1.add_delta(key, make_rcq_insert_delta({entryA}),
                 std::to_underlying(StorageDeltaFlags::None));
   ASSERT_TRUE(tx1.try_push_current_subtransaction()().value());
 
-  // TX2: observe-only — should cost nothing.
+  // TX2: observe-only (should cost nothing).
   auto tx2 = make_new_per_tx_db_proxy();
   tx2.add_delta(key, make_rcq_observed_delta({entryA}),
                 std::to_underlying(StorageDeltaFlags::None));
@@ -4984,7 +4984,7 @@ TEST_F(DirectRCQTests, ConsumedCurrentBlockEntriesDoNotReleaseReservation)
 // (kBigItemThreshold). Before the cap was lowered, a block of 256-byte entries
 // could stay under the old 1000-entry cap yet serialize past 64 KiB; it closed
 // successfully and failed only at commit, when ScalableMap::put rejected the
-// oversized item with kTooBig — a DbSchedResultError that the production commit
+// oversized item with kTooBig, a DbSchedResultError that the production commit
 // path turns into a node panic. The added_entries array is now bounded at the
 // cap in the protocol, so an over-cap block cannot be constructed or
 // deserialized; this test verifies the boundary: a full block at the cap

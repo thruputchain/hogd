@@ -348,7 +348,7 @@ TEST_F(BalanceCostTrackingTest, TryInvokeBalanceCostTracking)
           co_return InvokeError{InvokeErrorCode::Deterministic};
         }
         // Should fail in try_invoke (insufficient funds for balance cost): the
-        // child frame runs (code None) but does not co_return normally — it
+        // child frame runs (code None) but does not co_return normally; it
         // reverts or faults, so frame_status is not Return.
         if (r1.value() != SyscallErrorCode::kSyscallErrorCodeNone ||
             r1_outputs.frame_status == InvocationFrameStatusCode::Return) {
@@ -1155,7 +1155,7 @@ TEST_F(BalanceCostTrackingTest, BalanceReadbackAfterNonOverspendStillSucceeds)
 // Regression test for #1807: in-transaction get_balance_of on a fresh receiver
 // returns the gross transfer amount. The committed balance after block
 // advancement is reduced by balance_cost. This is the intended optimistic
-// execution semantic — runtime reads reflect pending deltas, and HogDb applies
+// execution semantic: runtime reads reflect pending deltas, and HogDb applies
 // storage costs only at commit time.
 TEST_F(BalanceCostTrackingTest, FreshReceiverInTxReadReturnsGrossAmount)
 {

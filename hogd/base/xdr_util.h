@@ -462,7 +462,8 @@ template<> struct std::hash<hogd::AddressAndKey> {
       CHECK(key_disc == hogd::StorageKeyType::FreeNativeTokenBalance ||
             key_disc == hogd::StorageKeyType::AuthData ||
             key_disc == hogd::StorageKeyType::Metadata ||
-            key_disc == hogd::StorageKeyType::ReplayCache);
+            key_disc == hogd::StorageKeyType::ReplayCache ||
+            key_disc == hogd::StorageKeyType::OutboundQueue);
     }
 
     return hogd::SipHash24::get_default()(

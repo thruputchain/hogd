@@ -799,6 +799,7 @@ constexpr ForeignTracedInvokeResult kUnrecoverableError = {
     .gas_consumed = 0,
     .serialized_trace = kNullBuffer,
     .serialized_events = kNullBuffer,
+    .serialized_outbound_messages = kNullBuffer,
     .ffi_error_code = kTestFFIErrorCodeUnrecoverableError};
 
 ForeignTracedInvokeResult
@@ -1252,7 +1253,7 @@ setup_create_contract(void *context, void *db, uint8_t const *contract_bytes,
       return kTestFFIErrorCodeUnrecoverableError;
     }
 
-    // Verify runtime-backed contracts before storing — reject contracts that
+    // Verify runtime-backed contracts before storing: reject contracts that
     // would fail during instantiation (e.g., an RV32 artifact that cannot be
     // translated, or an unknown native id).
     // kMockTest is excluded because it has no production runtime to verify
@@ -2004,7 +2005,7 @@ free_ffi_data_buffer(struct FFIDataBuffer buffer)
 {
   hogd::do_ffi_trace("FFI (start): free_ffi_data_buffer(buffer={})", buffer);
   auto result = hogd::free_ffi_data_buffer(buffer);
-  // Log pointer address and length only — buffer.data has been freed, so the
+  // Log pointer address and length only: buffer.data has been freed, so the
   // FFIDataBuffer formatter must not dereference it.
   hogd::do_ffi_trace(
       "FFI (end): free_ffi_data_buffer(data=<freed>, len={}) -> {}", buffer.len,

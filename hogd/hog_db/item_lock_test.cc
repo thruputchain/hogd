@@ -143,7 +143,7 @@ make_dummy_context()
   // These are never dereferenced in most lock implementations
   static HogDbDAO *dummy_dao = nullptr;
   static ItemKey dummy_key = make_item_key(make_address(0), 0);
-  return LockContext(dummy_dao, 0, dummy_key, &kTestCostModel);
+  return LockContext(dummy_dao, 0, dummy_key, &kTestCostModel, nullptr);
 }
 
 inline LockContext
@@ -152,7 +152,7 @@ make_balance_context()
   static HogDbDAO *dummy_dao = nullptr;
   static ItemKey balance_key =
       make_address_balance_item_key(make_address(3809));
-  return LockContext(dummy_dao, 0, balance_key, &kTestCostModel);
+  return LockContext(dummy_dao, 0, balance_key, &kTestCostModel, nullptr);
 }
 
 // A real DAO over a temporary RAMDB, for lock types that read storage during
@@ -180,14 +180,14 @@ inline LockContext
 make_rcq_context()
 {
   static ItemKey dummy_key = make_item_key(make_address(0), 0);
-  return LockContext(test_dao(), 0, dummy_key, &kTestCostModel);
+  return LockContext(test_dao(), 0, dummy_key, &kTestCostModel, nullptr);
 }
 
 inline LockContext
 make_replay_cache_context()
 {
   static ItemKey replay_key = make_replay_cache_item_key(make_address(0));
-  return LockContext(test_dao(), 0, replay_key, &kTestCostModel);
+  return LockContext(test_dao(), 0, replay_key, &kTestCostModel, nullptr);
 }
 
 } // namespace
@@ -1557,7 +1557,7 @@ TEST(ItemLockTest, FailedRCQExclusiveUpgradeIsFailureAtomic)
   ASSERT_TRUE(dao.commit().has_value());
 
   const int128_t snapshot_cost = kTestCostModel.get_retrocausal_queue_cost(1);
-  LockContext ctx(&dao, 1, key, &kTestCostModel);
+  LockContext ctx(&dao, 1, key, &kTestCostModel, nullptr);
 
   ItemLock lock({snapshot_cost, ItemLockCacheData::from_rcq()});
   auto deletion = make_deletion_change();
@@ -1995,7 +1995,9 @@ TEST(ItemLockTest, ExclusiveCommitIsFirstOnTheTypedLock)
 
   static const ItemKey key = make_item_key(make_address(4983), 0);
   auto *dao = test_dao();
-  auto make_context = [dao] { return LockContext(dao, 0, key, &kCostModel); };
+  auto make_context = [dao] {
+    return LockContext(dao, 0, key, &kCostModel, nullptr);
+  };
 
   // The other transaction: waits for each lock to be finalized, then takes it
   // and commits at once.
@@ -2092,7 +2094,7 @@ TEST(ItemLockTest, ExclusiveCommitAllocationFailureLeavesLockUnpublished)
   constexpr int128_t kExclusiveCharge = 12008 - 12400;
 
   static const ItemKey key = make_item_key(make_address(4987), 0);
-  const LockContext ctx(test_dao(), 0, key, &kCostModel);
+  const LockContext ctx(test_dao(), 0, key, &kCostModel, nullptr);
 
   int faulted = 0;
   for (int nth = 0;; nth++) {

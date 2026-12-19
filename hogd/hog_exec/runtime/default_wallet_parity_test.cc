@@ -107,7 +107,7 @@ TEST(DefaultWalletPrecompile, ConstructsAndCoversAllEntrypoints)
 
 // Differential test: the native default_wallet precompile vs the rv32
 // reference build, driven through identical operations under the REAL cost
-// model. The reference contract's behavior is the spec, exactly as built —
+// model. The reference contract's behavior is the spec, exactly as built:
 // parity, not improvement. Records compare byte-for-byte:
 // [root_success, commit ExecResult, literal return/abort bytes (0xFF if
 // no buffer)]. Gas consumption is deliberately not compared.
@@ -1067,7 +1067,7 @@ TEST_F(DefaultWalletParityTest, ReturnDataCumulativeOverflowOnLaterCall)
 }
 
 // CXS length-prefix width breakpoints: where cxs_u32_len(n) jumps 1->2 and
-// 2->3 — the spots where a hand-mirrored accounting would drift.
+// 2->3, the spots where a hand-mirrored accounting would drift.
 TEST_F(DefaultWalletParityTest, ReturnDataPrefixWidthBreakpoints)
 {
   setup_wallets_and_targets();
@@ -1753,7 +1753,7 @@ TEST_F(DefaultWalletParityTest, ZeroByteChildReturn)
 }
 
 // A callee that returns a minted auth handle: the rv32 wallet fetches the
-// handle list and drops it, the native wallet passes an empty fetch span —
+// handle list and drops it, the native wallet passes an empty fetch span;
 // the observable wallet behavior must match regardless.
 TEST_F(DefaultWalletParityTest, CalleeReturnsAuthHandle)
 {

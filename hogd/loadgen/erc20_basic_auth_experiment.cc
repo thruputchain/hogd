@@ -102,7 +102,7 @@ ERC20BasicAuthExperimentState::add_signature(SignedTransaction &tx,
   });
 }
 
-x23::Async<LoadgenStatus<LoadgenSuccessResult>>
+LoadgenStatus<LoadgenSuccessResult>
 ERC20BasicAuthExperimentState::generate_experiment()
 {
   using erc20_meta = ContractTraitMeta<itc_erc20::ERC20>;
@@ -124,7 +124,7 @@ ERC20BasicAuthExperimentState::generate_experiment()
   initialize_wallets(sha256(*wallet_contract));
 
   if (!check_config_valid()) {
-    co_return LoadgenError{LoadgenRPCError::kLoadgenRPCErrorInvalidConfig};
+    return LoadgenError{LoadgenRPCError::kLoadgenRPCErrorInvalidConfig};
   }
 
   const ContractAddress owner_address = get_owner_address();
@@ -206,7 +206,7 @@ ERC20BasicAuthExperimentState::generate_experiment()
   genesis_ceremony_txs.append_range(
       builder.make_genesis_ceremony_transactions(cost_model));
 
-  co_return LoadgenSuccessResult{
+  return LoadgenSuccessResult{
       .genesis_configuration =
           builder.build(config_.network_hash, cost_model, *root_contract,
                         stock_network_config()),

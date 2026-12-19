@@ -354,7 +354,7 @@ TEST_F(ViewGatewayRefreshTest, RefreshWithNoNewBlockIsHarmless)
   ASSERT_EQ(r1.outcome(), ViewGatewayOutcome::ViewGatewayOk);
   auto h1 = r1.payload().height;
 
-  // Refresh without advancing the block — the tip hasn't changed.
+  // Refresh without advancing the block; the tip hasn't changed.
   gateway.request_refresh();
   ViewGatewayResult r2 = gateway.viewgateway_view(make_read_query())();
   ASSERT_EQ(r2.outcome(), ViewGatewayOutcome::ViewGatewayOk);

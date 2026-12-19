@@ -681,18 +681,19 @@ protected:
   // The record of an ERC20 read returning Ok(amount).
   static Record ok_amount(int128_t amount)
   {
-    auto buf =
-        Serializer<SerializationFormat::kCxs>::serialize(make_amount(amount));
-    EXPECT_TRUE(buf.has_value());
-    return returned(Record(buf->begin(), buf->end()));
+    // value() throws, failing the test, if serialization fails.
+    auto const buf =
+        Serializer<SerializationFormat::kCxs>::serialize(make_amount(amount))
+            .value();
+    return returned(Record(buf.begin(), buf.end()));
   }
 
   // The record of a call returning `value`, outside any Result.
   template<typename T> static Record ok_value(T const &value)
   {
-    auto buf = Serializer<SerializationFormat::kCxs>::serialize(value);
-    EXPECT_TRUE(buf.has_value());
-    return returned(Record(buf->begin(), buf->end()));
+    auto const buf =
+        Serializer<SerializationFormat::kCxs>::serialize(value).value();
+    return returned(Record(buf.begin(), buf.end()));
   }
 
   std::vector<TxEmittedEvent> native_events_;

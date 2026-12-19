@@ -13,7 +13,7 @@
 
 #include "consensus.hh"
 #include "db_conflict.hh"
-#include "hogd/base/perthread.h"
+#include "event_rpc.hh"
 #include "hogd/base/perthread_arc.h"
 #include "hogd/base/thread_checked_mutex.h"
 #include "hogd/base/types.h"
@@ -32,7 +32,11 @@ namespace hogd {
 
 class EventRPCContext {
 public:
-  explicit EventRPCContext(std::string_view work_directory);
+  // Whether reconciliation unlinks the events directory files nothing claims.
+  enum class EventsFileSweep { kOff, kOn };
+
+  explicit EventRPCContext(std::string_view work_directory,
+                           EventsFileSweep sweep = EventsFileSweep::kOff);
   // Waits for a commit's background sync, which refers to this object.
   ~EventRPCContext();
 
@@ -45,7 +49,7 @@ public:
   // Acquires a reference to the PerThreadARC<EventBlockContext> for the given
   // block id.
   // Returns nullptr if the block is not open.
-  x23::Async<PerThreadARCRef<EventBlockContext>> get_context(BlockID block_id);
+  PerThreadARCRef<EventBlockContext> get_context(BlockID block_id);
 
   // Opens a new block.
   // Returns an error if the block already exists.
@@ -56,10 +60,11 @@ public:
   x23::Async<EventStatus<void>> open_block(BlockID block_id);
 
   // Closes a block.
-  // Returns the root hash of the block if successful.
+  // Returns the roots of the block's events trie and outbound tree if
+  // successful.
   // Returns an error if the block is not open.
-  x23::Async<EventStatus<SHA256Hash>> close_block(BlockID block_id,
-                                                  BlockHeight block_height);
+  x23::Async<EventStatus<EventBlockRoots>>
+  close_block(BlockID block_id, BlockHeight block_height);
 
   // Publishes a closed block's committed record and GCs the block context.
   // Returns the block height on success.
@@ -86,7 +91,7 @@ public:
   // However, if the block is abandoned, it might be called by some caller
   // that called get_context(), if the block is abandoned while an outstanding
   // rpc from the executor is in flight.
-  x23::Async<void> gc_context(BlockID block_id);
+  void gc_context(BlockID block_id);
 
   // [draining] belongs to the RpcServer serving the request. Its destructor
   // sets it and then calls release_indexer_pulls(); from then on a pull that
@@ -129,9 +134,13 @@ public:
 private:
   enum class BlockOperation { kOpening, kClosing, kCommitting, kAbandoning };
 
-  x23::Async<PerThreadARC<EventBlockContext> *>
-  get_context_slow(BlockID block_id);
-  // Tears down a settled block's context.  Caller holds lock_.
+#ifdef NDEBUG
+  using mutex_type = std::mutex;
+#else
+  using mutex_type = ThreadCheckedMutex<std::mutex>;
+#endif
+
+  // Tears down a settled block's context.
   //
   // Returns the block's events file descriptor, if it still has one, for the
   // caller to close after releasing lock_ (see close_events_file_async).  The
@@ -141,18 +150,20 @@ private:
   // milliseconds of filesystem work, which must not happen under the lock
   // every open_block() waits on.
   [[nodiscard]] x23::UniqueFd gc_context_internal(
+      std::scoped_lock<mutex_type> const & /*unused*/,
       std::unordered_map<BlockID, PerThreadARC<EventBlockContext>>::iterator
           it);
   // Closes [events_file] on a thread outside the pool, since the close can
   // block for milliseconds; see ThreadPool::async.
   static x23::Detached close_events_file_async(x23::UniqueFd events_file);
 
-  // Records that a block published its events file under [hash].  Caller holds
-  // lock_.
-  void retain_events_file(SHA256Hash const &hash);
+  // Records that a block published its events file under [hash].
+  void retain_events_file(std::scoped_lock<mutex_type> const & /*unused*/,
+                          SHA256Hash const &hash);
   // Drops one block's claim on [hash], unlinking the file when the last one
-  // goes away.  Caller holds lock_.
-  void release_events_file(SHA256Hash const &hash);
+  // goes away.
+  void release_events_file(std::scoped_lock<mutex_type> const & /*unused*/,
+                           SHA256Hash const &hash);
 
   // Bumps indexer_publications_ and schedules its waiters. The tail path
   // calls it under outbox_commit_lock_ so a handler's sample and commit's bump
@@ -168,30 +179,13 @@ private:
   // outbox_commit_lock_. Panics if the record cannot be made durable.
   x23::Async<void> sync_committed_record(BlockHeight block_height);
 
-  x23::Async<bool> reserve_block_operation(BlockID block_id,
-                                           BlockOperation operation);
-  x23::Async<void>
-  finish_block_operation(BlockID block_id,
-                         PerThreadARC<EventBlockContext> *context,
-                         bool shutdown);
+  bool reserve_block_operation(BlockID block_id, BlockOperation operation);
+  void finish_block_operation(BlockID block_id,
+                              PerThreadARC<EventBlockContext> *context,
+                              bool shutdown);
 
-  struct ContextCache {
-    ContextCache() = default;
-    ContextCache(ContextCache &&cache) noexcept
-      : contexts_(std::move(cache.contexts_))
-    {}
-
-#ifdef NDEBUG
-    using mutex_type = std::mutex;
-#else
-    using mutex_type = ThreadCheckedMutex<std::mutex>;
-#endif
-
-    mutex_type mtx_;
-    std::unordered_map<BlockID, PerThreadARC<EventBlockContext> *> contexts_;
-  };
-
-  x23::CoroLock lock_;
+  // Never held across a co_await; ThreadCheckedMutex checks in debug builds.
+  mutex_type lock_;
   // Orders each commit after the previous commit's background sync. Held for
   // the publication half of commit_block(), and taken before
   // outbox_commit_lock_; the sync itself takes only outbox_commit_lock_, so a
@@ -207,7 +201,8 @@ private:
   std::unordered_map<BlockID, PerThreadARC<EventBlockContext>>
       event_block_contexts_;
   std::unordered_map<BlockID, BlockOperation> block_operations_;
-  // Live claims on each published <event root>.events file, guarded by lock_.
+  // Live claims on each published <event root>.events file and the
+  // <event root>.outbound file beside it, guarded by lock_.
   //
   // The name is content-addressed, so it is shared by every block with the
   // same event root -- all empty blocks, at every height, and any two
@@ -236,12 +231,13 @@ private:
   std::mutex tx_failure_mutex_;
   std::vector<IndexerTxFailureNotice> tx_failure_mailbox_;
 
-  PerThread<ContextCache> cache_;
+  PerThreadARCCache<BlockID, EventBlockContext> cache_;
   // In any normal workflow we almost certainly are not seeing more than a
   // couple open blocks at a time.
   constexpr static size_t kMaxCachedBlocks = 5;
   std::vector<ReusableEventBlockContextData> cached_blocks_;
   std::string work_directory_;
+  EventsFileSweep sweep_;
   IndexerOutboxStore indexer_outbox_store_;
   std::function<void(BlockID)> close_reserved_test_hook_;
   std::function<void(BlockID)> open_reserved_test_hook_;

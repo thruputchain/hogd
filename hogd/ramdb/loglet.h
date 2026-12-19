@@ -334,7 +334,7 @@ Loglet::free(ItemHeader *item)
   //
   // This only is safe if the loglet is not yet given to the compactor.
   if constexpr (Rewind) {
-    // Byte-pointer subtraction within start_'s std::byte[] array — well-defined
+    // Byte-pointer subtraction within start_'s std::byte[] array: well-defined
     // and replaces the prior implementation-defined uintptr_t arithmetic.
     auto pos =
         static_cast<size_t>(reinterpret_cast<std::byte *>(item) - start_);
@@ -344,11 +344,12 @@ Loglet::free(ItemHeader *item)
     }
   }
 
-  // mark the item free.
+  // mark the item free. The tombstone store must be the last access to the
+  // loglet: once the compactor sees it, it may free the loglet without taking
+  // the item's bucket lock (#4891).
+  free_len_.fetch_add(item->total_bytes(), std::memory_order_release);
   auto storage = std::atomic_ref<ItemStorage>(item->storage);
   storage.store(ItemStorage::kTombstone, std::memory_order_release);
-  size_t bytes_fragmented = item->total_bytes();
-  free_len_.fetch_add(bytes_fragmented, std::memory_order_release);
 }
 
 // Counts from LogletAllocator::usage_stats(). region_bytes is the mapping

@@ -16,7 +16,7 @@ directories.
 ## Adding a contract
 
 1. Create `local_test_contracts/<name>/` with `Cargo.toml` and
-   `src/{lib.rs, main.rs, interface.rs, implementation.rs}` — copy an
+   `src/{lib.rs, main.rs, interface.rs, implementation.rs}`. Copy an
    existing crate here as a template.
 2. Add `local_test_contracts/<name>` to the workspace `members` list in
    `built_contracts/Cargo.toml`, then refresh the lockfile:
@@ -30,7 +30,7 @@ directories.
 
 ## Current contracts
 
-- `input_alias_test` — which memory arguments of a syscall may overlap:
+- `input_alias_test`: which memory arguments of a syscall may overlap:
   inputs may share bytes with each other, an output may share bytes with
   nothing, and a zero-length span overlaps only a range it lies strictly
   inside. Each method places its arguments with raw argument words and asserts
@@ -41,13 +41,13 @@ directories.
   against the SDK's software arithmetic, a zero divisor, and which arguments
   may overlap. Driven by
   `hogd/hog_exec/runtime/syscall_tests/math_syscall_test_rv32_test.cc`.
-- `tx_context_test` — transaction-context syscalls: GetSourceTransactionHash,
+- `tx_context_test`: transaction-context syscalls: GetSourceTransactionHash,
   GetBlockHeight, and the valid-statistic side of GetTransactionStatistics.
   Driven by `hogd/hog_exec/runtime/tx_context_tests.cc`.
-- `auth_weight_test` — auth-configuration syscalls from a guest frame:
+- `auth_weight_test`: auth-configuration syscalls from a guest frame:
   WriteAddressRequiredWeight (happy path + read-only-frame rejection) and
   GetAuthClaim. Driven by `hogd/hog_exec/runtime/auth_weight_tests.cc`.
-- `airdrop_faucet` — a genesis ROOT contract for testnet-style chains: mints
+- `airdrop_faucet`: a genesis ROOT contract for testnet-style chains: mints
   any requested amount to the caller (the native token's mint is gated on the
   genesis-root address). Its first claim also funds the token contract's own
   storage rows and its own, the faucet analog of the stock ceremony's
@@ -55,28 +55,28 @@ directories.
   that bootstrap one-time, since a guard on a commutative balance would let
   concurrent first claims each mint the funding.
   Driven by `hogd/hog_exec/runtime/faucet_scenario_test.cc`.
-- `drip_faucet` — a rate-limited genesis ROOT contract: at most 100 native
+- `drip_faucet`: a rate-limited genesis ROOT contract: at most 100 native
   tokens per 5-block window, globally, tracked with a CapacityConstraint so
   concurrent same-window claims compose and only aggregate overdraws are
   rejected (at block packing). Driven by
   `hogd/hog_exec/runtime/faucet_scenario_test.cc`.
-- `erc165_probe` — an ERC165 caller: `supports` runs
+- `erc165_probe`: an ERC165 caller: `supports` runs
   `ERC165Client::supports` against a target for ERC20, ERC20Permit, ERC165
   and its own interface, and `probe_interface` makes one read-only
   `supports_interface` call, returning `None` when the call itself fails.
   Checks the native token's ERC165 from a real contract-side caller. Driven
   by `hogd/hog_exec/runtime/erc165_probe_test.cc`.
-- `faucet_caller` — a contract-shaped faucet user for the bootstrap-loop
+- `faucet_caller`: a contract-shaped faucet user for the bootstrap-loop
   scenario: deployed through the default wallet by an airdrop-funded pubkey
   account, then claims from the faucet for itself. Driven by
   `hogd/hog_exec/runtime/faucet_scenario_test.cc`.
-- `invoke_malformed_tokens_test` — the Invoke syscall's handling of a
+- `invoke_malformed_tokens_test`: the Invoke syscall's handling of a
   malformed owned-auth-token byte span (not a whole number of 4-byte ids)
   alongside large calldata (#2327): rejected ahead of admission, so ahead
   of the host's calldata copy, with a control showing the same calldata does
   reach a child frame once the span is well-formed. Driven by
   `hogd/hog_exec/runtime/invoke_malformed_tokens_rv32_test.cc`.
-- `storage_reads` — a transaction whose cost is HogDb round trips, not
+- `storage_reads`: a transaction whose cost is HogDb round trips, not
   compute: `read_keys(seed, count)` reads `count` seed-derived keys one after
   another. Driven by `hogd/hog_exec/bench/makespan_runner.cc`.
 - `itc_erc20_permit`: `itc_erc20` with the `ERC20Permit` interface
@@ -86,7 +86,7 @@ directories.
   invokes `impl_erc165!()` (`thruput-erc165-if`), so it is the reference for
   the native token's `supports_interface` / `supports_interfaces` answers.
   Driven by `hogd/hog_exec/runtime/erc20_permit_parity_test.cc`.
-- `simple_wallet_mldsa` — `simple_wallet` (in `integration_test_contracts/`)
+- `simple_wallet_mldsa`: `simple_wallet` (in `integration_test_contracts/`)
   with an ML-DSA-65 owner key: `do_action(signature, invocation_bytes)`
   checks the signature in the contract through VerifySignature, then makes
   the call. The ERC20 load generator drives it when asked for ML-DSA-65

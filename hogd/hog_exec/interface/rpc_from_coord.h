@@ -61,7 +61,7 @@ public:
   ExecutorMempoolRpc(ExecutorMempoolRpc &&) = delete;
   ExecutorMempoolRpc &operator=(ExecutorMempoolRpc &&) = delete;
 
-  static x23::Async<void> executorsched_null() { co_return; }
+  static void executorsched_null() {}
 
   x23::Async<ExecProposeResult>
   executorsched_propose_transaction(BlockID block_id,
@@ -90,7 +90,7 @@ public:
 
   // It is an error to shut down the executor while there are transactions
   // that are still running.
-  x23::Async<void> executorsched_shutdown();
+  void executorsched_shutdown();
 
   void shut_down()
   {
@@ -119,16 +119,6 @@ private:
   // releasing during a mode-mismatch cleanup and must be propagated.
   [[nodiscard]] x23::MaybeAsync<ContextStatus>
   try_get_context(BlockID block_id, ExecutionMode mode);
-  // Checks a looked-up context against the expected mode, releasing it on a
-  // mismatch.
-  [[nodiscard]] x23::MaybeAsync<ContextStatus>
-  check_context_mode(BlockID block_id, ExecutionMode mode,
-                     PerThreadARC<ExecutorContext> *ctx);
-  // Awaits a pending context lookup, then checks the context's mode.
-  // Sigh: noexcept, or a failed frame alloc would destroy a live Async.
-  [[nodiscard]] x23::Async<ContextStatus> try_get_context_slow(
-      BlockID block_id, ExecutionMode mode,
-      x23::MaybeAsync<PerThreadARC<ExecutorContext> *> lookup) noexcept;
   // Drops a context found in the wrong mode.
   [[nodiscard]] x23::Async<ContextStatus>
   release_mismatched_context(BlockID block_id,

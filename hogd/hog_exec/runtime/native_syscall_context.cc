@@ -14,9 +14,11 @@
 
 namespace hogd {
 
-x23::Async<SystemStatus<SyscallStatus<int128_t>>>
+x23::MaybeAsync<SystemStatus<SyscallStatus<int128_t>>>
 NativeSyscallContext::native_token_balance(ContractAddress const &address)
 {
+  using BalanceStatus = SystemStatus<SyscallStatus<int128_t>>;
+
   // Refuse the read unless the frame can pay its full cost, so an underfunded
   // child cannot force unpriced first-touch database work across fresh
   // addresses.
@@ -27,18 +29,22 @@ NativeSyscallContext::native_token_balance(ContractAddress const &address)
     std::ignore = consume_gas(charge);
     const SyscallStatus<int128_t> refused =
         SyscallError{SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput};
-    co_return refused;
+    return BalanceStatus{refused};
   }
 
-  auto status = co_await handler_.get_native_token_balance(address);
-  if (!status.has_value()) {
-    co_return status.error();
-  }
-  // Match ordinary storage reads and the sibling write helper: the flat access
-  // cost on top of load_gas, which is zero once the view is loaded.
-  // Affordable: the refusal above checked the charge before the read.
-  std::ignore = consume_gas(kStorageAccessCost + status->load_gas);
-  co_return std::move(status->result);
+  // The calling contract body awaits the result, so this context outlives it.
+  return handler_.get_native_token_balance(address).transform(
+      [this](SystemStatus<StorageRead<int128_t>> status) -> BalanceStatus {
+        if (!status.has_value()) {
+          return status.error();
+        }
+        // Match ordinary storage reads and the sibling write helper: the flat
+        // access cost on top of load_gas, which is zero once the view is
+        // loaded. Affordable: the refusal above checked the charge before the
+        // read.
+        std::ignore = consume_gas(kStorageAccessCost + status->load_gas);
+        return std::move(status->result);
+      });
 }
 
 SyscallStatus<void>

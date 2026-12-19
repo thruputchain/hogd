@@ -24,6 +24,7 @@
 #include "hogd/hog_db/item_lock/new_contract_lock.h"
 #include "hogd/hog_db/item_lock/new_deployment_lock.h"
 #include "hogd/hog_db/item_lock/nnint128_lock.h"
+#include "hogd/hog_db/item_lock/outbox_lock.h"
 #include "hogd/hog_db/item_lock/pointer_lock.h"
 #include "hogd/hog_db/item_lock/replay_cache_lock.h"
 #include "hogd/hog_db/item_lock/retrocausal_queue_lock.h"
@@ -32,6 +33,10 @@
 #include "x23/vec.h"
 
 namespace hogd {
+
+// OutboxLock is held inline in ItemLock, so it must be no bigger than the
+// largest inline lock, or it would widen every ItemLock.
+static_assert(sizeof(OutboxLock) <= sizeof(NNInt128Lock));
 
 class ItemLock {
 public:
@@ -189,7 +194,7 @@ private:
   std::variant<std::monostate, ExclusiveLock, BytestringLock, NNInt128Lock,
                BalanceLock, DeletionLock, NewContractLock, NewDeploymentLock,
                PointerLock<AuthLock>, PointerLock<ReplayCacheLock>,
-               PointerLock<RetrocausalQueueLock>>
+               PointerLock<RetrocausalQueueLock>, OutboxLock>
       lock_contents_ = std::monostate{};
   // Returns true if the snapshot type has auxiliary keys that need cleanup
   // when the committed type differs. Currently only RCQ qualifies (it has

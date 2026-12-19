@@ -30,6 +30,7 @@
 #include "hogd/base/rpc_server.h"
 #include "hogd/base/test.h"
 #include "hogd/base/xdr_util.h"
+#include "hogd/container/merkle/outbound_tree.h"
 #include "hogd/crypto/crypto.h"
 #include "hogd/hog_event/indexer_outbox.h"
 #include "hogd/hog_event/rpc_context.h"
@@ -123,6 +124,7 @@ make_consensus_value(BlockHeight height, SHA256Hash event_root,
   auto txs_root = compute_indexer_txs_root(proposal_bodies);
   CHECK(txs_root.has_value());
   value.proposal_header.txs_hash = *txs_root;
+  value.proposal_header.outbound_hash = OutboundTree().root_hash(1);
   value.proposal_txs_hash =
       proposal_txs_compatibility_hash(make_proposal_txs(proposal_bodies));
   return value;
@@ -139,20 +141,19 @@ commit_block(EventRPCContext &ctx, BlockID block_id, BlockHeight height,
 
   ProposedTransactionBatch bodies;
   if (body) {
-    CHECK_EQ(exec_rpc.eventexecutor_open_block(block_id)(), RPCError::kRPCNone);
+    CHECK_EQ(exec_rpc.eventexecutor_open_block(block_id), RPCError::kRPCNone);
     CHECK_EQ(exec_rpc.eventexecutor_emit_event(block_id, 1,
-                                               make_event(*body, 0xA1),
-                                               *body)(),
+                                               make_event(*body, 0xA1), *body,
+                                               {})(),
              RPCError::kRPCNone);
-    CHECK_EQ(exec_rpc.eventexecutor_close_block(block_id)(),
-             RPCError::kRPCNone);
+    CHECK_EQ(exec_rpc.eventexecutor_close_block(block_id), RPCError::kRPCNone);
     bodies.push_back(*body);
   }
   EventBlockResult closed =
       mempool_rpc.eventsched_close_block(block_id, height)();
   CHECK_EQ(closed.error(), RPCError::kRPCNone);
   ConsensusValue value =
-      make_consensus_value(height, closed.root_hash(), bodies);
+      make_consensus_value(height, closed.roots().events_hash, bodies);
   value.prev_hash = std::move(prev_hash);
   CHECK_EQ(mempool_rpc.eventsched_commit_block(block_id, value)(),
            RPCError::kRPCNone);
@@ -245,12 +246,13 @@ make_first_outbox_block()
   auto txs_root = compute_indexer_txs_root(/*tx_bodies=*/{});
   CHECK(txs_root.has_value());
   value.proposal_header.txs_hash = *txs_root;
+  value.proposal_header.outbound_hash = OutboundTree().root_hash(1);
   value.proposal_txs_hash = proposal_txs_compatibility_hash(proposal);
   IndexerCommittedBlockPayload payload{
       .format_version = kIndexerOutboxFormatVersion,
       .consensus_value = std::move(value),
   };
-  auto block = make_indexer_committed_block(payload)();
+  auto block = make_indexer_committed_block(payload);
   CHECK(block.has_value());
   return {std::move(origin), std::move(*block)};
 }

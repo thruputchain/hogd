@@ -83,9 +83,10 @@ encode_basen(std::span<const std::byte> buf)
   if constexpr (kBitsPerByte % kBits != 0) {
     // handle any residual bits that don't divide evenly.
     assert(bits_left < kBits);
-    if (bits_left > 0)
+    if (bits_left > 0) {
       out +=
           static_cast<char>(kDictionary[(tmp << (kBits - bits_left)) & kMask]);
+    }
   }
 
   return out;

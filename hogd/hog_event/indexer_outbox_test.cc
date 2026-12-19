@@ -28,6 +28,8 @@
 #include "hogd/base/test.h"
 #include "hogd/base/types.h"
 #include "hogd/base/xdr_util.h"
+#include "hogd/container/merkle/outbound_tree.h"
+#include "hogd/container/merkle/outbound_tree_test_util.h"
 #include "hogd/crypto/crypto.h"
 #include "hogd/hog_event/event_block_context.h"
 #include "hogd/hog_event/indexer_outbox.h"
@@ -35,6 +37,7 @@
 #include "hogd/xdr/protocol_token.h"
 #include "indexer.hh"
 #include "indexer_payload_validation.h"
+#include "outbound_queue.hh"
 #include "parallel.hh"
 #include "proposal.hh"
 #include "proposal_hash.h"
@@ -169,6 +172,7 @@ make_committed_with_proposal(BlockHeight height,
   auto txs_root = compute_indexer_txs_root(bodies);
   CHECK(txs_root.has_value());
   value.proposal_header.txs_hash = *txs_root;
+  value.proposal_header.outbound_hash = OutboundTree().root_hash(1);
   value.proposal_header.block_timepoint = 100 + height;
   value.proposal_txs_hash = proposal_txs_compatibility_hash(proposal_txs);
   return IndexerOutboxCommittedPayload{
@@ -213,7 +217,8 @@ make_committed_payload_golden_fixture()
   value.proposal_header.storage_hash.fill(0);
   value.proposal_header.storage_hash[0] = 0x90;
   value.proposal_header.storage_hash[31] = 0xaf;
-  value.proposal_header.outbound_hash.fill(0);
+  // No outbound messages: the empty tree's root.
+  value.proposal_header.outbound_hash = OutboundTree().root_hash(1);
   value.upgrades = {{0xde, 0xad, 0xbe, 0xef}, {1, 2, 3}};
 
   TxEventLog event{};
@@ -576,7 +581,7 @@ TEST_F(IndexerOutboxTest, RecognizedNamespaceIncludesCandidatesAndOrigins)
   ASSERT_TRUE(store.recognized_namespace_empty().has_value());
   EXPECT_TRUE(*store.recognized_namespace_empty());
   ASSERT_TRUE(
-      store.publish_candidate(make_candidate(700, 1, {}, {}))().has_value());
+      store.publish_candidate(make_candidate(700, 1, {}, {})).has_value());
   EXPECT_FALSE(*store.recognized_namespace_empty());
   ASSERT_TRUE(store.remove_candidate(700).has_value());
   EXPECT_TRUE(*store.recognized_namespace_empty());
@@ -628,7 +633,7 @@ TEST_F(IndexerOutboxTest, FirstCommittedRecordMustMatchPreparedEpochOrigin)
   {
     IndexerOutboxStore store = open_store(dir_);
     ASSERT_TRUE(store.initialize_current_epoch_origin(1, parent)().has_value());
-    ASSERT_TRUE(store.publish_candidate(candidate)().has_value());
+    ASSERT_TRUE(store.publish_candidate(candidate).has_value());
     auto mismatched = make_committed(1, {}, {});
     mismatched.consensus_value.prev_hash = parent;
     mismatched.consensus_value.prev_hash[0] ^= 0xff;
@@ -662,7 +667,7 @@ TEST_F(IndexerOutboxTest,
     IndexerOutboxStore store = open_store(dir);
     const auto block_id = static_cast<BlockID>(800 + height);
     ASSERT_TRUE(
-        store.publish_candidate(make_candidate(block_id, height, {}, {}))()
+        store.publish_candidate(make_candidate(block_id, height, {}, {}))
             .has_value());
     auto committed = make_committed(height, {}, {});
     committed.consensus_value.prev_hash[0] = static_cast<uint8_t>(height);
@@ -792,7 +797,7 @@ TEST_F(IndexerOutboxTest, PostLinkFailureRetryRepairsAppendCache)
     third.consensus_value.prev_hash = sha256(second.consensus_value);
     {
       IndexerOutboxStore store = open_store(dir);
-      ASSERT_TRUE(store.publish_candidate(make_candidate(900 + i, 1, {}, {}))()
+      ASSERT_TRUE(store.publish_candidate(make_candidate(900 + i, 1, {}, {}))
                       .has_value());
       ASSERT_TRUE(store
                       .initialize_current_epoch_origin(
@@ -862,13 +867,13 @@ TEST_F(IndexerOutboxTest, ExactExistingCandidateRetryFsyncsDirectory)
   const auto candidate = make_candidate(901, 1, {}, {});
   fail_next_indexer_outbox_operation_for_test(
       IndexerOutboxFaultPoint::kClosePublishedTemp);
-  EXPECT_FALSE(store.publish_candidate(candidate)().has_value());
+  EXPECT_FALSE(store.publish_candidate(candidate).has_value());
   ASSERT_TRUE(store.has_candidate(901).value());
 
   fail_next_indexer_outbox_operation_for_test(
       IndexerOutboxFaultPoint::kFsyncPublishedDirectory);
-  EXPECT_FALSE(store.publish_candidate(candidate)().has_value());
-  EXPECT_TRUE(store.publish_candidate(candidate)().has_value());
+  EXPECT_FALSE(store.publish_candidate(candidate).has_value());
+  EXPECT_TRUE(store.publish_candidate(candidate).has_value());
 }
 
 TEST_F(IndexerOutboxTest, ExactExistingCommittedRetryFsyncsDirectory)
@@ -1081,10 +1086,10 @@ TEST_F(IndexerOutboxTest, NonEmptyCandidateAndCommittedRoundTrip)
   committed.consensus_value.prev_hash[0] = 0x77;
   EXPECT_NE(committed.consensus_value.proposal_txs_hash, ProposalTxsHash{});
 
-  ASSERT_TRUE(store.publish_candidate(candidate)().has_value());
+  ASSERT_TRUE(store.publish_candidate(candidate).has_value());
   initialize_test_origin(store, committed);
   ASSERT_TRUE(store.publish_committed(committed)().has_value());
-  auto loaded_candidate = store.load_candidate(42)();
+  auto loaded_candidate = store.load_candidate(42);
   auto loaded_committed = store.load_committed(7)();
   auto epoch_origin = store.load_current_epoch_origin();
 
@@ -1112,7 +1117,7 @@ TEST_F(IndexerOutboxTest, NonEmptyCandidateAndCommittedRoundTrip)
                    .has_value());
 }
 
-TEST_F(IndexerOutboxTest, DurableSemanticValidationAwaitsOnPoolWorker)
+TEST_F(IndexerOutboxTest, PublishLoadAndValidateRoundTripOnPoolWorker)
 {
   IndexerOutboxStore store = open_store(dir_);
   ProposedTransaction body_a = make_body(101);
@@ -1125,22 +1130,22 @@ TEST_F(IndexerOutboxTest, DurableSemanticValidationAwaitsOnPoolWorker)
 
   auto exercise = [&]() -> x23::Async<bool> {
     co_await default_threadpool().bg();
-    if (!(co_await store.publish_candidate(candidate)) ||
+    if (!store.publish_candidate(candidate) ||
         !(co_await store.initialize_current_epoch_origin(
             committed.consensus_value.proposal_header.block_height,
             committed.consensus_value.prev_hash)) ||
         !(co_await store.publish_committed(committed))) {
       co_return false;
     }
-    auto loaded_candidate = co_await store.load_candidate(candidate.block_id);
+    auto loaded_candidate = store.load_candidate(candidate.block_id);
     auto loaded_committed = co_await store.load_committed(
         committed.consensus_value.proposal_header.block_height);
     if (!loaded_candidate || !loaded_committed) {
       co_return false;
     }
-    auto block = co_await make_indexer_committed_block(*loaded_committed);
+    auto block = make_indexer_committed_block(*loaded_committed);
     co_return block.has_value() &&
-        (co_await validate_indexer_committed_block(*block)).has_value();
+        validate_indexer_committed_block(*block).has_value();
   };
 
   EXPECT_TRUE(exercise()());
@@ -1169,10 +1174,10 @@ TEST_F(IndexerOutboxTest, EmptyBlocksRoundTrip)
   auto candidate = make_candidate(43, 9, {}, {});
   auto committed = make_committed(9, {}, {});
 
-  ASSERT_TRUE(store.publish_candidate(candidate)().has_value());
+  ASSERT_TRUE(store.publish_candidate(candidate).has_value());
   initialize_test_origin(store, committed);
   ASSERT_TRUE(store.publish_committed(committed)().has_value());
-  auto loaded_candidate = store.load_candidate(43)();
+  auto loaded_candidate = store.load_candidate(43);
   auto loaded_committed = store.load_committed(9)();
 
   ASSERT_TRUE(loaded_candidate.has_value()) << loaded_candidate.error();
@@ -1191,27 +1196,27 @@ TEST_F(IndexerOutboxTest, WireBlockIdentityIsTheConsensusHash)
   ASSERT_TRUE(store.publish_committed(committed)().has_value());
   auto loaded = store.load_committed(17)();
   ASSERT_TRUE(loaded.has_value()) << loaded.error();
-  auto wire = make_indexer_committed_block(*loaded)();
+  auto wire = make_indexer_committed_block(*loaded);
   ASSERT_TRUE(wire.has_value()) << wire.error();
   EXPECT_EQ(x23::serialize(wire->payload), x23::serialize(*loaded));
   EXPECT_EQ(wire->identity.consensus_hash, sha256(loaded->consensus_value));
-  EXPECT_TRUE(validate_indexer_committed_block(*wire)().has_value());
+  EXPECT_TRUE(validate_indexer_committed_block(*wire).has_value());
 }
 
 TEST_F(IndexerOutboxTest, CommittedPayloadXdrMatchesCrossLanguageGolden)
 {
   IndexerCommittedBlockPayload payload =
       make_committed_payload_golden_fixture();
-  ASSERT_TRUE(validate_indexer_committed_payload(payload)().has_value());
+  ASSERT_TRUE(validate_indexer_committed_payload(payload).has_value());
   const x23::Buf encoded = x23::serialize(payload);
   // Shared with thruput-protocol-go's payload golden. It covers the payload's
   // XDR and the fixture's proposal_txs_hash, so it moves when either does.
-  constexpr size_t kExpectedByteLength = 620;
-  const SHA256Hash kExpectedDigest{0x46, 0xe9, 0x00, 0xd8, 0x8a, 0x74, 0x90,
-                                   0x3e, 0xcf, 0xe9, 0x82, 0x48, 0x6c, 0x51,
-                                   0x13, 0x45, 0x5f, 0xfa, 0xac, 0x93, 0x50,
-                                   0xde, 0xeb, 0x92, 0x7e, 0x27, 0x10, 0xbc,
-                                   0xc4, 0xad, 0xb7, 0x75};
+  constexpr size_t kExpectedByteLength = 624;
+  const SHA256Hash kExpectedDigest{0xde, 0x9c, 0x9d, 0x6f, 0x71, 0x32, 0xc8,
+                                   0xde, 0x37, 0x80, 0x8f, 0x5b, 0xc5, 0x8b,
+                                   0xff, 0x22, 0x05, 0x97, 0x53, 0x95, 0x66,
+                                   0x94, 0x5f, 0xcb, 0x03, 0xcc, 0x0a, 0x59,
+                                   0xdd, 0x90, 0x31, 0xc0};
 
   EXPECT_EQ(encoded.size(), kExpectedByteLength);
   EXPECT_EQ(sha256(encoded), kExpectedDigest);
@@ -1277,8 +1282,8 @@ TEST_F(IndexerOutboxTest, ConflictingRepublishIsRejected)
   auto second =
       make_candidate(44, 11, {second_body}, {make_event(second_body, 0x44)});
 
-  ASSERT_TRUE(store.publish_candidate(first)().has_value());
-  auto result = store.publish_candidate(second)();
+  ASSERT_TRUE(store.publish_candidate(first).has_value());
+  auto result = store.publish_candidate(second);
 
   ASSERT_FALSE(result.has_value());
   EXPECT_NE(result.error().find("mismatched"), std::string::npos);
@@ -1318,10 +1323,10 @@ TEST_F(IndexerOutboxTest, EncodedCandidateMatchesStructuredByteForByte)
   // so a structured publish succeeding on top of the encoded one is the
   // equivalence assertion: closing a block may skip re-encoding the payload
   // only for as long as these two agree exactly.
-  auto structured = store.publish_candidate(candidate)();
+  auto structured = store.publish_candidate(candidate);
   ASSERT_TRUE(structured.has_value()) << structured.error();
 
-  auto loaded = store.load_candidate(42)();
+  auto loaded = store.load_candidate(42);
   ASSERT_TRUE(loaded.has_value()) << loaded.error();
   expect_xdr_equal(*loaded, candidate);
 }
@@ -1334,10 +1339,10 @@ TEST_F(IndexerOutboxTest, EncodedEmptyCandidateMatchesStructuredByteForByte)
   auto encoded =
       store.publish_candidate_encoded(43, 9, candidate.event_root, 0, {}, {});
   ASSERT_TRUE(encoded.has_value()) << encoded.error();
-  auto structured = store.publish_candidate(candidate)();
+  auto structured = store.publish_candidate(candidate);
   ASSERT_TRUE(structured.has_value()) << structured.error();
 
-  auto loaded = store.load_candidate(43)();
+  auto loaded = store.load_candidate(43);
   ASSERT_TRUE(loaded.has_value()) << loaded.error();
   expect_xdr_equal(*loaded, candidate);
 }
@@ -1346,10 +1351,10 @@ TEST_F(IndexerOutboxTest, RemoveCandidateIsDurableAndIdempotent)
 {
   IndexerOutboxStore store = open_store(dir_);
   ASSERT_TRUE(
-      store.publish_candidate(make_candidate(441, 11, {}, {}))().has_value());
+      store.publish_candidate(make_candidate(441, 11, {}, {})).has_value());
 
   ASSERT_TRUE(store.remove_candidate(441).has_value());
-  EXPECT_FALSE(store.load_candidate(441)().has_value());
+  EXPECT_FALSE(store.load_candidate(441).has_value());
   EXPECT_TRUE(store.remove_candidate(441).has_value());
 }
 
@@ -1404,14 +1409,14 @@ TEST_F(IndexerOutboxTest, CandidateCarriesNoPayloadDigest)
   // garbage digest does not fail the load.
   IndexerOutboxStore store = open_store(dir_);
   auto candidate = make_candidate(45, 12, {}, {});
-  ASSERT_TRUE(store.publish_candidate(candidate)().has_value());
+  ASSERT_TRUE(store.publish_candidate(candidate).has_value());
   const std::string filename = IndexerOutboxStore::candidate_filename(45);
   TestOutboxFile envelope = read_envelope(dir_, filename);
   EXPECT_EQ(envelope.payload_digest, SHA256Hash{});
   envelope.payload_digest[0] ^= 0x01;
   write_envelope(dir_, filename, envelope);
 
-  auto result = store.load_candidate(45)();
+  auto result = store.load_candidate(45);
 
   ASSERT_TRUE(result.has_value()) << result.error();
   expect_xdr_equal(*result, candidate);
@@ -1421,12 +1426,12 @@ TEST_F(IndexerOutboxTest, EnvelopeAndPayloadVersionsAreRejected)
 {
   IndexerOutboxStore store = open_store(dir_);
   auto candidate = make_candidate(46, 13, {}, {});
-  ASSERT_TRUE(store.publish_candidate(candidate)().has_value());
+  ASSERT_TRUE(store.publish_candidate(candidate).has_value());
   const std::string filename = IndexerOutboxStore::candidate_filename(46);
   TestOutboxFile envelope = read_envelope(dir_, filename);
   envelope.format_version = kIndexerOutboxEnvelopeFormatVersion + 1;
   write_envelope(dir_, filename, envelope);
-  auto envelope_result = store.load_candidate(46)();
+  auto envelope_result = store.load_candidate(46);
   ASSERT_FALSE(envelope_result.has_value());
   EXPECT_NE(envelope_result.error().find("header version"), std::string::npos);
 
@@ -1436,7 +1441,7 @@ TEST_F(IndexerOutboxTest, EnvelopeAndPayloadVersionsAreRejected)
                                                 [](auto &payload) {
                                                   payload.format_version++;
                                                 });
-  auto payload_result = store.load_candidate(46)();
+  auto payload_result = store.load_candidate(46);
   ASSERT_FALSE(payload_result.has_value());
   EXPECT_NE(payload_result.error().find("candidate outbox format"),
             std::string::npos);
@@ -1446,14 +1451,14 @@ TEST_F(IndexerOutboxTest, ProtocolMismatchPrecedesPayloadDecode)
 {
   IndexerOutboxStore store = open_store(dir_);
   auto candidate = make_candidate(47, 14, {}, {});
-  ASSERT_TRUE(store.publish_candidate(candidate)().has_value());
+  ASSERT_TRUE(store.publish_candidate(candidate).has_value());
   const std::string filename = IndexerOutboxStore::candidate_filename(47);
   TestOutboxFile envelope = read_envelope(dir_, filename);
   envelope.protocol = protocol_from_text("hogp/different");
   set_envelope_payload(envelope, x23::Buf{0, 0, 0, 0});
   write_envelope(dir_, filename, envelope);
 
-  auto result = store.load_candidate(47)();
+  auto result = store.load_candidate(47);
 
   ASSERT_FALSE(result.has_value());
   EXPECT_NE(result.error().find("protocol"), std::string::npos);
@@ -1588,14 +1593,14 @@ TEST_F(IndexerOutboxTest,
   {
     IndexerOutboxStore store = open_store(dir_);
     auto candidate = make_candidate(48, 15, {body}, {make_event(body, 0x55)});
-    ASSERT_TRUE(store.publish_candidate(candidate)().has_value());
+    ASSERT_TRUE(store.publish_candidate(candidate).has_value());
     const std::string candidate_filename =
         IndexerOutboxStore::candidate_filename(48);
     mutate_payload<IndexerOutboxCandidatePayload>(dir_, candidate_filename,
                                                   [](auto &payload) {
                                                     payload.tx_bodies.clear();
                                                   });
-    auto batch_mismatch = store.load_candidate(48)();
+    auto batch_mismatch = store.load_candidate(48);
     ASSERT_FALSE(batch_mismatch.has_value());
     EXPECT_NE(batch_mismatch.error().find("cardinalities differ"),
               std::string::npos);
@@ -1655,13 +1660,13 @@ TEST_F(IndexerOutboxTest, CandidateHeaderPayloadEventRootMismatchIsRejected)
       make_candidate(481, 162, {body_a, body_b, body_c},
                      {make_event(body_a, 0x81), make_event(body_b, 0x82),
                       make_event(body_c, 0x83)});
-  ASSERT_TRUE(store.publish_candidate(candidate)().has_value());
+  ASSERT_TRUE(store.publish_candidate(candidate).has_value());
   const std::string filename = IndexerOutboxStore::candidate_filename(481);
 
   IndexerOutboxCandidatePayload mutated = candidate;
   mutated.event_root[0] ^= 1;
   write_payload(dir_, filename, mutated);
-  auto result = store.load_candidate(481)();
+  auto result = store.load_candidate(481);
   ASSERT_FALSE(result.has_value());
   EXPECT_NE(result.error().find("metadata mismatch"), std::string::npos);
 }
@@ -1672,17 +1677,17 @@ TEST_F(IndexerOutboxTest, MalformedAndTrailingXdrAreRejected)
   const std::string malformed_name = IndexerOutboxStore::candidate_filename(49);
   const std::vector<uint8_t> malformed = {0, 0, 0, 1};
   write_bytes(dir_, malformed_name, malformed);
-  auto malformed_result = store.load_candidate(49)();
+  auto malformed_result = store.load_candidate(49);
   ASSERT_FALSE(malformed_result.has_value());
   EXPECT_NE(malformed_result.error().find("header"), std::string::npos);
 
   auto candidate = make_candidate(50, 17, {}, {});
-  ASSERT_TRUE(store.publish_candidate(candidate)().has_value());
+  ASSERT_TRUE(store.publish_candidate(candidate).has_value());
   const std::string trailing_name = IndexerOutboxStore::candidate_filename(50);
   x23::Buf trailing = read_bytes(dir_, trailing_name);
   trailing.append_range(std::vector<uint8_t>{0, 0, 0, 0});
   write_bytes(dir_, trailing_name, trailing);
-  auto trailing_result = store.load_candidate(50)();
+  auto trailing_result = store.load_candidate(50);
   ASSERT_FALSE(trailing_result.has_value());
   EXPECT_NE(trailing_result.error().find("size mismatch"), std::string::npos);
 }
@@ -1691,7 +1696,7 @@ TEST_F(IndexerOutboxTest, CandidateAndCommittedIdentityMismatchesAreRejected)
 {
   IndexerOutboxStore store = open_store(dir_);
   auto negative_candidate = make_candidate(51, -1, {}, {});
-  auto candidate_result = store.publish_candidate(negative_candidate)();
+  auto candidate_result = store.publish_candidate(negative_candidate);
   ASSERT_FALSE(candidate_result.has_value());
   EXPECT_NE(candidate_result.error().find("negative"), std::string::npos);
 
@@ -1735,7 +1740,11 @@ TEST_F(IndexerOutboxTest,
   ProposedTransaction body = make_body(1);
   IndexerOutboxCommittedPayload payload =
       make_committed(1, {body}, {make_event(body, 1)});
-  IndexerCommittedBlock block = *make_indexer_committed_block(payload)();
+  payload.outbound_messages = {filled_message(0x01, 0xa0)};
+  OutboundTree tree;
+  tree.insert(payload.outbound_messages[0]);
+  payload.consensus_value.proposal_header.outbound_hash = tree.root_hash(1);
+  IndexerCommittedBlock block = *make_indexer_committed_block(payload);
   IndexerOutboxOrigin origin{.protocol = version::kHogdProtocol(),
                              .first_height = 1};
   EventIndexerPullResult result(EventIndexerPullOutcome::EventIndexerPullBlock);
@@ -1748,18 +1757,22 @@ TEST_F(IndexerOutboxTest,
   const x23::Buf actual_record = x23::make_record(reply, result);
   auto measured = indexer_event_pull_rpc_record_size_for_parts(
       x23::xdr_size(payload.consensus_value), x23::xdr_size(payload.event_logs),
-      x23::xdr_size(payload.tx_bodies));
+      x23::xdr_size(payload.tx_bodies),
+      x23::xdr_size(payload.outbound_messages));
   ASSERT_TRUE(measured.has_value()) << measured.error();
   EXPECT_EQ(*measured, actual_record.size());
 
-  const size_t fixed = *indexer_event_pull_rpc_record_size_for_parts(0, 0, 0);
+  const size_t fixed =
+      *indexer_event_pull_rpc_record_size_for_parts(0, 0, 0, 0);
   const size_t large_event_bytes = kMaxIndexerEventPullRpcRecordBytes - fixed;
   auto max_minus_one =
-      indexer_event_pull_rpc_record_size_for_parts(0, large_event_bytes - 1, 0);
+      indexer_event_pull_rpc_record_size_for_parts(0, large_event_bytes - 1, 0,
+                                                   0);
   auto at_max =
-      indexer_event_pull_rpc_record_size_for_parts(0, large_event_bytes, 0);
+      indexer_event_pull_rpc_record_size_for_parts(0, large_event_bytes, 0, 0);
   auto overflow =
-      indexer_event_pull_rpc_record_size_for_parts(0, large_event_bytes + 1, 0);
+      indexer_event_pull_rpc_record_size_for_parts(0, large_event_bytes + 1, 0,
+                                                   0);
   ASSERT_TRUE(max_minus_one.has_value()) << max_minus_one.error();
   ASSERT_TRUE(at_max.has_value()) << at_max.error();
   EXPECT_EQ(*max_minus_one, kMaxIndexerEventPullRpcRecordBytes - 1);
@@ -1787,9 +1800,8 @@ TEST_F(IndexerOutboxTest, FinalSymlinkIsRejected)
   const std::string filename = IndexerOutboxStore::candidate_filename(52);
   ASSERT_EQ(symlink("target", path_for(dir_, filename).c_str()), 0);
 
-  auto result = store.load_candidate(52)();
-  auto publish_result =
-      store.publish_candidate(make_candidate(52, 19, {}, {}))();
+  auto result = store.load_candidate(52);
+  auto publish_result = store.publish_candidate(make_candidate(52, 19, {}, {}));
 
   ASSERT_FALSE(result.has_value());
   ASSERT_FALSE(publish_result.has_value());
@@ -1809,7 +1821,7 @@ TEST_F(IndexerOutboxTest, RawEnumerationReturnsSortedRecognizedHeights)
     previous = sha256(committed.consensus_value);
   }
   ASSERT_TRUE(
-      store.publish_candidate(make_candidate(53, 20, {}, {}))().has_value());
+      store.publish_candidate(make_candidate(53, 20, {}, {})).has_value());
   const std::vector<uint8_t> ignored = {0, 0, 0, 0};
   write_bytes(dir_, "committed-00000000000000000004.outbox.tmp.1.2", ignored);
   write_bytes(dir_, "committed-not-a-height.outbox", ignored);
@@ -1834,8 +1846,8 @@ TEST_F(IndexerOutboxTest, EventRootMatchesEventBlockContext)
       dir_.directory(), 100,
       EventBlockContext::create_events_file(dir_.directory(), 100));
   context.executor_open_block();
-  ASSERT_TRUE(context.add_event(event_a, body_a)());
-  ASSERT_TRUE(context.add_event(event_b, body_b)());
+  ASSERT_TRUE(context.add_event(event_a, body_a, {})());
+  ASSERT_TRUE(context.add_event(event_b, body_b, {})());
   context.executor_close_block();
   context.finish_file_write()();
   const SHA256Hash production_root = context.get_root_hash();
@@ -1912,10 +1924,36 @@ TEST_F(IndexerOutboxTest, CommittedValidationRejectsDuplicateTransactionHash)
   payload.event_logs.push_back(std::move(duplicate_event));
   payload.tx_bodies.push_back(std::move(duplicate_body));
 
-  auto result = validate_indexer_committed_payload(payload)();
+  auto result = validate_indexer_committed_payload(payload);
   ASSERT_FALSE(result.has_value());
   EXPECT_NE(result.error().find("duplicate"), std::string::npos)
       << result.error();
+}
+
+// The batch holds the messages the header's outbound root commits to.
+TEST_F(IndexerOutboxTest, CommittedValidationChecksOutboundMessages)
+{
+  ProposedTransaction body = make_body(13);
+  auto payload = make_committed(21, {body}, {make_event(body, 0xcc)});
+  payload.outbound_messages = {filled_message(0x01, 0xa0),
+                               filled_message(0x02, 0xa0)};
+  OutboundTree tree;
+  for (const OutboundMessage &message : payload.outbound_messages) {
+    tree.insert(message);
+  }
+  payload.consensus_value.proposal_header.outbound_hash = tree.root_hash(1);
+  ASSERT_TRUE(validate_indexer_committed_payload(payload).has_value());
+
+  auto missing = payload;
+  missing.outbound_messages.pop_back();
+  auto extra = payload;
+  extra.outbound_messages.push_back(filled_message(0x03, 0xa0));
+  for (const auto &invalid : {missing, extra}) {
+    auto result = validate_indexer_committed_payload(invalid);
+    ASSERT_FALSE(result.has_value());
+    EXPECT_NE(result.error().find("outbound root"), std::string::npos)
+        << result.error();
+  }
 }
 
 } // namespace
