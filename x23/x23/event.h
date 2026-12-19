@@ -323,7 +323,8 @@ public:
   // there could still be epoll events registered, or if you called
   // poison(), the file descriptor number could still be poisoned when
   // it is recycled by another socket.  Returns the fd's WriteBuffer,
-  // if it had one.
+  // if it had one.  Use close() instead for an fd that ever had
+  // awrite() or dwrite() data, so no write worker outlives the fd.
   RefPtr<WriteBuffer> reset(BorrowedFd fd);
 
   // Reset and close a file descriptor.  If a write worker still holds
