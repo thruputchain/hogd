@@ -28,6 +28,12 @@ target_link_libraries(
   hog_mempool
 )
 
+# Link the allocator directly so it precedes libc in the executable's lookup order.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND WITH_JEMALLOC
+   AND NOT HOGD_SANITIZER_FLAGS MATCHES "-fsanitize=")
+  target_link_libraries(hog-mempool ${JeMalloc_LIBRARIES})
+endif()
+
 if(CMAKE_BUILD_TYPE MATCHES "^(Release|RelWithDebInfo|MinSizeRel)$")
   set_property(TARGET hog-mempool PROPERTY INTERPROCEDURAL_OPTIMIZATION TRUE)
 endif()
