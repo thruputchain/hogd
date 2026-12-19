@@ -191,14 +191,7 @@ LogletAllocator::alloc(LogletMode mode, bool use_reserved)
   assert(mode != LogletMode::kFree);
 
   std::unique_lock ul(lock_);
-
-  // provide low memory notifications (allow only one in flight at a time).
-  if (!low_mem_in_service_ && mem_is_low()) {
-    low_mem_in_service_ = true;
-    ul.unlock();
-    low_mem_observer_();
-    ul.lock();
-  }
+  notify_low_mem(ul);
 
   // wait for enough loglets to become available.
   if (!use_reserved) {
@@ -216,9 +209,22 @@ LogletAllocator::try_alloc(LogletMode mode)
   assert(mode != LogletMode::kFree);
 
   std::unique_lock ul(lock_);
+  notify_low_mem(ul);
   if (!has_free_beyond_reserve())
     return nullptr;
   return take_free(ul, mode);
+}
+
+void
+LogletAllocator::notify_low_mem(std::unique_lock<std::mutex> &ul)
+{
+  // allow only one notification in flight at a time.
+  if (!low_mem_in_service_ && mem_is_low()) {
+    low_mem_in_service_ = true;
+    ul.unlock();
+    low_mem_observer_();
+    ul.lock();
+  }
 }
 
 Loglet *

@@ -83,6 +83,7 @@ DiskWriter::write_worker(const std::stop_token &stoken)
     std::scoped_lock guard(to_disk_lock_);
     io_error_ = true;
     commit_cv_.notify_all();
+    freed_cv_.notify_all();
   };
 
   // create the log file.
@@ -234,6 +235,10 @@ DiskWriter::write_worker(const std::stop_token &stoken)
       ll.reset(); // proactively free loglet
       bytes_out_.store(bytes_out_.load(std::memory_order_relaxed) + n,
                        std::memory_order_release);
+      if (buffer_alloc_ == BufferAlloc::kFailFast) {
+        std::scoped_lock guard(to_disk_lock_);
+        freed_cv_.notify_all();
+      }
     }
   }
 }
@@ -370,6 +375,25 @@ DiskWriter::record_metrics()
   bytes_out_metric_.record(bytes_out_.load(std::memory_order_relaxed));
 }
 
+Loglet *
+DiskWriter::alloc_buffer()
+{
+  if (buffer_alloc_ == BufferAlloc::kWait)
+    return allocator_.alloc(LogletMode::kDiskBuffer);
+
+  for (;;) {
+    size_t out = bytes_out_.load(std::memory_order_acquire);
+    if (Loglet *ll = allocator_.try_alloc(LogletMode::kDiskBuffer))
+      return ll;
+    std::unique_lock ul(to_disk_lock_);
+    if (io_error_ || bytes_in_ == out)
+      return nullptr;
+    freed_cv_.wait(ul, [this, out] {
+      return io_error_ || bytes_out_.load(std::memory_order_relaxed) != out;
+    });
+  }
+}
+
 void
 DiskWriter::enqueue_to_disk(UniqueLoglet &&ll)
 {
@@ -394,11 +418,7 @@ ScopedDiskWrite::get_loglet(size_t kv_len)
   // allocate a new one, and enqueue the existing one to be written to disk.
   if (head_.ll)
     w_.enqueue_to_disk(std::move(head_.ll));
-  head_.ll =
-      UniqueLoglet(w_.allocator_,
-                   w_.buffer_alloc_ == BufferAlloc::kWait
-                       ? w_.allocator_.alloc(LogletMode::kDiskBuffer)
-                       : w_.allocator_.try_alloc(LogletMode::kDiskBuffer));
+  head_.ll = UniqueLoglet(w_.allocator_, w_.alloc_buffer());
   return head_.ll.get();
 }
 

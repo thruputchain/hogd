@@ -479,6 +479,9 @@ private:
     return free_loglets_.size() > static_cast<size_t>(reserved_count_);
   }
 
+  // notify_low_mem tells low_mem_observer_ when memory is low; it unlocks ul
+  // while it does.
+  void notify_low_mem(std::unique_lock<std::mutex> &ul);
   // take_free pops a loglet off the free list for mode. The list must not be
   // empty.
   Loglet *take_free(const std::unique_lock<std::mutex> &ul, LogletMode mode);
