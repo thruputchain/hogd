@@ -321,6 +321,23 @@ private:
   std::unique_ptr<InternalAuthData> internal_auth_data_;
 };
 
+// The OutboundQueueInsert calls a contract has made in the transaction so far
+// and not discarded. The delta carries this running total: each push replaces
+// the previous one, and a frame that aborts takes its inserts with it.
+class OutboundQueueItem {
+public:
+  explicit OutboundQueueItem(uint32_t inserts) : inserts_(inserts) {}
+
+  uint32_t inserts() const { return inserts_; }
+
+  StorageDelta get_delta() const;
+
+  constexpr static ItemViewType kItemType = ItemViewType::kOutboundQueue;
+
+private:
+  uint32_t inserts_;
+};
+
 // Maintain the modifications of one InvocationFrame to one address.
 // Provides for a transaction a locally consistent view of a storage item,
 // with modifications to the item up to that point in the transaction applied to
@@ -436,7 +453,7 @@ public:
 private:
   std::variant<UnmodifiedItem, DeletedItem, BytestringItem, NNIntItem,
                NativeTokenBalanceItem, RetrocausalQueueItem, ReplayCacheItem,
-               AddressAuthDataItem>
+               AddressAuthDataItem, OutboundQueueItem>
       delta_args_;
   StorageDeltaFlagSet flags_ = std::to_underlying(StorageDeltaFlags::None);
 

@@ -4,7 +4,7 @@
 // No linearizable execution order exists: TX_A needs TX_B's insert to
 // observe, and TX_B needs TX_A's insert.  But crafted nondeterministic
 // proposal data can make both succeed because value-based reconciliation
-// only checks that each observed value was inserted somewhere in the block —
+// only checks that each observed value was inserted somewhere in the block;
 // it does not enforce a causal ordering between transactions.
 //
 // Why this is tolerated:
@@ -237,7 +237,7 @@ TEST_F(RCQCyclicCrossQueueTest, CyclicCrossQueueObservationsSucceed)
   ASSERT_NO_THROW(
       advance_block(BlockExecutionMode::kBlockExecutionModeValidation))
       << "block closes: queue_a has {kValA} inserted by TX_B, queue_b has "
-         "{kValB} inserted by TX_A — each observation is matched";
+         "{kValB} inserted by TX_A; each observation is matched";
 
   auto marker_a = lookup_storage_item_from_db(
       make_contract_data_addrkey(kAddr, "marker_a"));

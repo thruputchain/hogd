@@ -555,7 +555,7 @@ TEST_F(ReadOnlyTest, Rv32ReadOnlyNativeTokenPrecompile)
       });
 
   {
-    // RV32 contract read-only invokes get_balance_of — should succeed
+    // RV32 contract read-only invokes get_balance_of; should succeed
     auto handler_tx = SignedTransaction{
         .tx = Transaction{
             .invocation =
@@ -578,7 +578,7 @@ TEST_F(ReadOnlyTest, Rv32ReadOnlyNativeTokenPrecompile)
   }
 
   {
-    // RV32 contract read-only invokes transfer — should fail (frame reverts),
+    // RV32 contract read-only invokes transfer; should fail (frame reverts),
     // but the contract method handles the error and returns normally
     auto handler_tx = SignedTransaction{
         .tx = Transaction{

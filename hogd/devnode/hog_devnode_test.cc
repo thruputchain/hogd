@@ -68,6 +68,7 @@
 #include "hogd/base/string.h"
 #include "hogd/base/types.h"
 #include "hogd/base/xdr_util.h"
+#include "hogd/container/merkle/outbound_tree.h"
 #include "hogd/crypto/crypto.h"
 #include "hogd/crypto/domain_separators.h"
 #include "hogd/crypto/mldsa.h"
@@ -1406,6 +1407,7 @@ make_empty_outbox_append(BlockHeight height, ConsensusValueHash prev_hash)
   auto txs_root = compute_indexer_txs_root(/*tx_bodies=*/{});
   CHECK(txs_root.has_value());
   value.proposal_header.txs_hash = *txs_root;
+  value.proposal_header.outbound_hash = OutboundTree().root_hash(1);
   value.proposal_txs_hash = proposal_txs_compatibility_hash(proposal_txs);
   return {.format_version = kIndexerOutboxFormatVersion,
           .consensus_value = std::move(value),
@@ -2031,6 +2033,9 @@ TEST(HogDevnode, ConstructorFailureAfterExecutorStartExitsBeforeReadiness)
 TEST(HogDevnode, FormatsSchedulerEndpointAsCanonicalHostPort)
 {
   EXPECT_EQ(format_advertised_address("127.0.0.1", 12345), "127.0.0.1:12345");
+  if (!x23::HostPort{"::1", 0}.to_addr().has_value()) {
+    GTEST_SKIP() << "IPv6 loopback is unavailable";
+  }
   EXPECT_EQ(format_advertised_address("::1", 12345), "[::1]:12345");
 }
 
@@ -3132,18 +3137,19 @@ TEST(HogDevnode, DataDirPromotesFinalizedEventsFileAfterRestart)
     ASSERT_TRUE(committed.has_value()) << committed.error();
     finalized = committed->consensus_value;
 
-    // Model what closing left behind: the block's events file, content
-    // addressed by its event root, with the height never promoted to a
-    // committed record. The finalized run retains it -- its committed record
-    // references it as its payload -- so copy it from there.
-    std::filesystem::copy_file(
-        EventBlockContext::final_events_filename(
-            (finalized_data_dir / "events").string(),
-            finalized.proposal_header.events_hash),
-        EventBlockContext::final_events_filename(
-            (data_dir / "events").string(),
-            finalized.proposal_header.events_hash),
-        std::filesystem::copy_options::overwrite_existing);
+    // Model what closing left behind: the block's events and outbound files,
+    // content addressed by its event root, with the height never promoted to a
+    // committed record. The finalized run retains them -- its committed record
+    // references them as its payload -- so copy them from there.
+    for (auto filename : {&EventBlockContext::final_events_filename,
+                          &EventBlockContext::final_outbound_filename}) {
+      std::filesystem::copy_file(
+          filename((finalized_data_dir / "events").string(),
+                   finalized.proposal_header.events_hash),
+          filename((data_dir / "events").string(),
+                   finalized.proposal_header.events_hash),
+          std::filesystem::copy_options::overwrite_existing);
+    }
 
     auto recovering_store = IndexerOutboxStore::open(
         (data_dir / "events" / "indexer-outbox").string());

@@ -38,7 +38,7 @@ TEST_F(DirectBalanceTest, BalanceTransferAtNewDepthPreservesLockedStorage)
 
   auto tx = make_new_per_tx_db_proxy();
 
-  // Frame 1: write a bytestring — locks storage cost on contract_addr
+  // Frame 1: write a bytestring; locks storage cost on contract_addr
   {
     tx.add_delta(key, make_bytestring_delta("hello world, this is some data"),
                  std::to_underlying(StorageDeltaFlags::None));

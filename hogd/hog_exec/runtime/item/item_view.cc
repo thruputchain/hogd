@@ -562,6 +562,14 @@ ReplayCacheItem::get_delta() const
 }
 
 StorageDelta
+OutboundQueueItem::get_delta() const
+{
+  StorageDelta delta(StorageDeltaType::kDeltaTypeOutboundQueueInsert);
+  delta.outbound_inserts() = inserts_;
+  return delta;
+}
+
+StorageDelta
 AddressAuthDataItem::get_delta() const
 {
   auto delta = StorageDelta(StorageDeltaType::kDeltaTypeAuthDataChange);

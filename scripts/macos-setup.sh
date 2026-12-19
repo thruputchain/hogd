@@ -154,8 +154,7 @@ fi
 
 # Install required Rust toolchains. Keep in sync with the in-repo
 # rust-toolchain.toml files and .devcontainer/Dockerfile:
-#   - 1.93.0             hogd/rust + CMakeLists Rust_TOOLCHAIN
-#   - 1.96.0             pre-staged for the planned stable-Rust unification
+#   - 1.96.0             hogd/rust + CMakeLists Rust_TOOLCHAIN
 #   - CONTRACTS_NIGHTLY  built_contracts (rv32 + build-std), read from its
 #                        rust-toolchain.toml so this list cannot go stale
 # TOML allows spaces around '=', either quote style and a trailing comment.
@@ -166,7 +165,7 @@ if [ -z "$CONTRACTS_NIGHTLY" ]; then
   echo "ERROR: no channel in built_contracts/rust-toolchain.toml"
   exit 1
 fi
-RUST_TOOLCHAINS=("1.93.0" "1.96.0" "$CONTRACTS_NIGHTLY")
+RUST_TOOLCHAINS=("1.96.0" "$CONTRACTS_NIGHTLY")
 for tc in "${RUST_TOOLCHAINS[@]}"; do
   if ! rustup toolchain list | grep -q "^$tc"; then
     echo "Installing Rust toolchain: $tc"
@@ -208,7 +207,7 @@ else
 fi
 
 # Install clippy for required toolchains
-for tc in "1.93.0" "1.96.0"; do
+for tc in "1.96.0"; do
   if ! rustup component list --installed --toolchain "$tc" | grep -q clippy; then
     echo "Installing clippy for $tc..."
     rustup component add clippy --toolchain "$tc"

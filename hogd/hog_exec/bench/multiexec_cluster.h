@@ -313,7 +313,7 @@ close_block(bench_db_sched_client_t &db_sched_client,
   ConsensusValue event_value{};
   event_value.prev_hash = sha256(prev_value);
   event_value.proposal_header.block_height = block_height;
-  event_value.proposal_header.events_hash = event_result.root_hash();
+  event_value.proposal_header.events_hash = event_result.roots().events_hash;
   auto event_commit_res =
       event_sched_client.eventsched_commit_block(block_number, event_value)();
   if (event_commit_res != RPCError::kRPCNone) {

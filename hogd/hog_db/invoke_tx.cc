@@ -219,7 +219,7 @@ InvokeTX::commit()
   // release_balance (called in phase 2) can apply post-commit credit.
   // TODO(geoff): Balance keys currently never produce refunds
   // (BalanceLock::commit_change returns 0, locked_storage_cost is 0).
-  // Account deletion will break this invariant — when it lands, this
+  // Account deletion will break this invariant; when it lands, this
   // loop will need refund handling and release_balance will need to
   // handle the case where the balance lock is not yet finalized.
   HogDbError commit_error{HogDbCode::kInternal};

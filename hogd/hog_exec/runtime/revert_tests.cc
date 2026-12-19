@@ -608,7 +608,7 @@ TEST_F(RevertTest, ManualRevertTryInvokeWithConflictPreservesAbortBuffer)
   ASSERT_TRUE(lock_res.has_value());
   ASSERT_TRUE(lock_res.value());
 
-  // Run the parent transaction — should succeed with child frame status Abort.
+  // Run the parent transaction: should succeed with child frame status Abort.
   auto handler = make_new_system_call_handler(
       SignedTransaction{
           .tx = Transaction{.invocation =

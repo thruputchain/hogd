@@ -24,6 +24,8 @@
 #include <sys/stat.h>
 #include <system_error>
 #include <unistd.h>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -41,6 +43,7 @@
 #include "hogd/xdr/protocol_token.h"
 #include "indexer.hh"
 #include "indexer_payload_validation.h"
+#include "outbound_queue.hh"
 #include "rpc_types.hh"
 #include "types.hh"
 #include "x23/async.h"
@@ -158,6 +161,13 @@ is_recognized_temp_filename(std::string_view filename)
          is_decimal(identity.substr(separator + 1));
 }
 
+// A block's outbound messages, beside its <event_root>.events file.
+std::string
+outbound_file_basename(const EventsHash &event_root)
+{
+  return encode_hex(std::as_bytes(std::span(event_root))) + ".outbound";
+}
+
 bool
 same_inode(const struct stat &lhs, const struct stat &rhs)
 {
@@ -175,9 +185,13 @@ validate_payload_sizes(const Payload &payload)
   else {
     consensus_value_size = x23::detail::xdr_size_bounds<ConsensusValue>().max_;
   }
+  size_t outbound_messages_size = sizeof(uint32_t);
+  if constexpr (std::same_as<Payload, IndexerOutboxCommittedPayload>) {
+    outbound_messages_size = x23::xdr_size(payload.outbound_messages);
+  }
   auto response_size = indexer_event_pull_rpc_record_size_for_parts(
       consensus_value_size, x23::xdr_size(payload.event_logs),
-      x23::xdr_size(payload.tx_bodies));
+      x23::xdr_size(payload.tx_bodies), outbound_messages_size);
   if (!response_size) {
     return std::unexpected(response_size.error());
   }
@@ -441,7 +455,8 @@ validate_indexer_outbox_file_size(size_t file_size)
 IndexerOutboxStatus<size_t>
 indexer_event_pull_rpc_record_size_for_parts(size_t consensus_value_xdr_size,
                                              size_t event_logs_xdr_size,
-                                             size_t tx_bodies_xdr_size)
+                                             size_t tx_bodies_xdr_size,
+                                             size_t outbound_messages_xdr_size)
 {
   x23::rpc_msg reply{};
   x23::msg_set_reply_stat(&reply, x23::accept_stat::SUCCESS);
@@ -460,6 +475,9 @@ indexer_event_pull_rpc_record_size_for_parts(size_t consensus_value_xdr_size,
       [&](size_t value) { return checked_add(value, event_logs_xdr_size); });
   size = size.and_then(
       [&](size_t value) { return checked_add(value, tx_bodies_xdr_size); });
+  size = size.and_then([&](size_t value) {
+    return checked_add(value, outbound_messages_xdr_size);
+  });
   size = size.and_then([&](size_t value) {
     return checked_add(value, x23::xdr_size(IndexerCommittedBlockIdentity{}));
   });
@@ -663,7 +681,8 @@ IndexerOutboxStore::publish_candidate_encoded(
   }
   auto response_size = indexer_event_pull_rpc_record_size_for_parts(
       x23::detail::xdr_size_bounds<ConsensusValue>().max_,
-      sizeof(uint32_t) + event_bytes, sizeof(uint32_t) + body_bytes);
+      sizeof(uint32_t) + event_bytes, sizeof(uint32_t) + body_bytes,
+      sizeof(uint32_t));
   if (!response_size) {
     return std::unexpected(response_size.error());
   }
@@ -758,7 +777,7 @@ IndexerOutboxStore::has_candidate(BlockID block_id) const
 IndexerOutboxStatus<std::vector<IndexerOutboxCandidateRecordInfo>>
 IndexerOutboxStore::enumerate_candidate_records_raw() const
 {
-  auto names = list_names();
+  auto names = list_names(directory_fd_);
   if (!names) {
     return std::unexpected(names.error());
   }
@@ -854,7 +873,8 @@ IndexerOutboxStore::publish_committed_stored(
     auto response_size = indexer_event_pull_rpc_record_size_for_parts(
         x23::xdr_size(stored.consensus_value),
         x23::xdr_size(payload_for_ensure->event_logs),
-        x23::xdr_size(payload_for_ensure->tx_bodies));
+        x23::xdr_size(payload_for_ensure->tx_bodies),
+        x23::xdr_size(payload_for_ensure->outbound_messages));
     if (!response_size) {
       co_return std::unexpected(response_size.error());
     }
@@ -878,6 +898,13 @@ IndexerOutboxStore::publish_committed_stored(
     if (auto ensured = ensure_events_file(*payload_for_ensure); !ensured) {
       co_return ensured;
     }
+    if (auto ensured = publish_payload_file(
+            outbound_file_basename(payload_for_ensure->consensus_value
+                                       .proposal_header.events_hash),
+            x23::serialize(payload_for_ensure->outbound_messages));
+        !ensured) {
+      co_return ensured;
+    }
   }
   else {
     // Reference publication: the live commit path, whose block streamed and
@@ -895,8 +922,15 @@ IndexerOutboxStore::publish_committed_stored(
     if (!batches_size) {
       co_return std::unexpected("events file size overflows replay record");
     }
+    // The outbound file is the whole encoded batch, its count included.
+    auto outbound_size = probe_outbound_file_size(
+        stored.consensus_value.proposal_header.events_hash);
+    if (!outbound_size) {
+      co_return std::unexpected(outbound_size.error());
+    }
     auto rpc_size = indexer_event_pull_rpc_record_size_for_parts(
-        x23::xdr_size(stored.consensus_value), *batches_size, 0);
+        x23::xdr_size(stored.consensus_value), *batches_size, 0,
+        static_cast<size_t>(*outbound_size));
     if (!rpc_size) {
       co_return std::unexpected(rpc_size.error());
     }
@@ -1580,7 +1614,7 @@ IndexerOutboxStore::load_committed_record_info_raw(
 IndexerOutboxStatus<std::vector<IndexerOutboxCommittedRecordInfo>>
 IndexerOutboxStore::enumerate_committed_records_raw() const
 {
-  auto names = list_names();
+  auto names = list_names(directory_fd_);
   if (!names) {
     return std::unexpected(names.error());
   }
@@ -1611,7 +1645,7 @@ IndexerOutboxStore::enumerate_committed_records_raw() const
 IndexerOutboxStatus<std::vector<IndexerOutboxEpochOriginInfo>>
 IndexerOutboxStore::enumerate_epoch_origins_raw() const
 {
-  auto names = list_names();
+  auto names = list_names(directory_fd_);
   if (!names) {
     return std::unexpected(names.error());
   }
@@ -1650,7 +1684,7 @@ IndexerOutboxStore::enumerate_epoch_origins_raw() const
 IndexerOutboxStatus<void>
 IndexerOutboxStore::cleanup_stale_temp_files()
 {
-  auto names = list_names();
+  auto names = list_names(directory_fd_);
   if (!names) {
     return std::unexpected(names.error());
   }
@@ -1692,7 +1726,7 @@ IndexerOutboxStore::recognized_namespace_empty() const
   if (recognized_residue_on_open_) {
     return false;
   }
-  auto names = list_names();
+  auto names = list_names(directory_fd_);
   if (!names) {
     return std::unexpected(names.error());
   }
@@ -1703,19 +1737,18 @@ IndexerOutboxStore::recognized_namespace_empty() const
 }
 
 IndexerOutboxStatus<std::vector<std::string>>
-IndexerOutboxStore::list_names() const
+IndexerOutboxStore::list_names(const UniqueFd &directory_fd)
 {
-  const int scan_fd = openat(directory_fd_.get(), ".",
+  const int scan_fd = openat(directory_fd.get(), ".",
                              O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
   if (scan_fd < 0) {
-    return std::unexpected(system_error("open indexer outbox scan fd", errno));
+    return std::unexpected(system_error("open directory scan fd", errno));
   }
   DIR *dir = fdopendir(scan_fd);
   if (dir == nullptr) {
     const int error = errno;
     std::ignore = close(scan_fd);
-    return std::unexpected(
-        system_error("open indexer outbox directory stream", error));
+    return std::unexpected(system_error("open directory stream", error));
   }
   Defer close_dir([&] { std::ignore = closedir(dir); });
 
@@ -1729,8 +1762,7 @@ IndexerOutboxStore::list_names() const
     errno = 0;
   }
   if (errno != 0) {
-    return std::unexpected(
-        system_error("read indexer outbox directory", errno));
+    return std::unexpected(system_error("read directory", errno));
   }
   return names;
 }
@@ -1945,7 +1977,7 @@ IndexerOutboxStore::check_committed_record_intact(
 IndexerOutboxStatus<void>
 IndexerOutboxStore::settle_committed_tail()
 {
-  auto names = list_names();
+  auto names = list_names(directory_fd_);
   if (!names) {
     return std::unexpected(names.error());
   }
@@ -2220,6 +2252,183 @@ events_file_basename(const EventsHash &event_root)
 
 } // namespace
 
+IndexerOutboxStatus<std::vector<uint8_t>>
+IndexerOutboxStore::read_payload_file(const std::string &name) const
+{
+  const int fd = openat(events_directory_fd_.get(), name.c_str(),
+                        O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+  if (fd < 0) {
+    return std::unexpected(system_error(std::format("open {}", name), errno));
+  }
+  UniqueFd file(fd);
+  struct stat file_stat{};
+  if (fstat(file.get(), &file_stat) != 0 || !S_ISREG(file_stat.st_mode) ||
+      file_stat.st_size < 0) {
+    return std::unexpected(system_error(std::format("stat {}", name), errno));
+  }
+  // A record's batches were bounded to the pull RPC's replay limit at
+  // publication, so anything larger is not this record's file.
+  if (std::cmp_greater(file_stat.st_size, kMaxIndexerOutboxPayloadBytes)) {
+    return std::unexpected(
+        std::format("{} exceeds replayable payload size", name));
+  }
+  std::vector<uint8_t> bytes(static_cast<size_t>(file_stat.st_size));
+  size_t offset = 0;
+  while (offset < bytes.size()) {
+    const ssize_t read_size =
+        pread(file.get(), bytes.data() + offset, bytes.size() - offset,
+              static_cast<off_t>(offset));
+    if (read_size < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      return std::unexpected(system_error(std::format("read {}", name), errno));
+    }
+    if (read_size == 0) {
+      return std::unexpected(std::format("truncated {}", name));
+    }
+    offset += static_cast<size_t>(read_size);
+  }
+  return bytes;
+}
+
+IndexerOutboxStatus<void>
+IndexerOutboxStore::publish_payload_file(const std::string &name,
+                                         std::span<const uint8_t> bytes) const
+{
+  const std::string temp_name = std::string(name).append(kPayloadTempSuffix);
+  const int temp_fd =
+      openat(events_directory_fd_.get(), temp_name.c_str(),
+             O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0666);
+  if (temp_fd < 0) {
+    return std::unexpected(
+        system_error(std::format("create {}", temp_name), errno));
+  }
+  UniqueFd temp(temp_fd);
+  size_t offset = 0;
+  while (offset < bytes.size()) {
+    const ssize_t written =
+        write(temp.get(), bytes.data() + offset, bytes.size() - offset);
+    if (written < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      return std::unexpected(
+          system_error(std::format("write {}", temp_name), errno));
+    }
+    offset += static_cast<size_t>(written);
+  }
+  if (fsync(temp.get()) != 0) {
+    return std::unexpected(
+        system_error(std::format("fsync {}", temp_name), errno));
+  }
+  // First writer wins, exactly as close_block publishes: the name is shared by
+  // every block with this root, so an existing file must not be replaced.
+  if (linkat(events_directory_fd_.get(), temp_name.c_str(),
+             events_directory_fd_.get(), name.c_str(), 0) != 0 &&
+      errno != EEXIST) {
+    return std::unexpected(system_error(std::format("link {}", name), errno));
+  }
+  if (unlinkat(events_directory_fd_.get(), temp_name.c_str(), 0) != 0) {
+    return std::unexpected(
+        system_error(std::format("unlink {}", temp_name), errno));
+  }
+  if (fsync(events_directory_fd_.get()) != 0) {
+    return std::unexpected(system_error("fsync events directory", errno));
+  }
+  return {};
+}
+
+IndexerOutboxStatus<void>
+IndexerOutboxStore::remove_unclaimed_events_files(
+    const std::unordered_map<SHA256Hash, size_t, SipHash24Hasher> &claims,
+    const std::unordered_set<BlockID> &live_blocks) const
+{
+  auto names = list_names(events_directory_fd_);
+  if (!names) {
+    return std::unexpected(names.error());
+  }
+  bool removed_any = false;
+  for (const std::string &name : *names) {
+    // The files this removes are named by an event root in hex or a block id,
+    // up to the first '.'.
+    const std::string_view stem =
+        std::string_view(name).substr(0, name.find('.'));
+    bool unneeded = false;
+    SHA256Hash root{};
+    BlockID block_id = 0;
+    if (stem.size() == root.size() * 2 && std::ranges::all_of(stem, [](char c) {
+          return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+        })) {
+      std::ranges::copy(decode_hex(stem),
+                        std::as_writable_bytes(std::span(root)).begin());
+      const std::string events = events_file_basename(root);
+      const std::string outbound = outbound_file_basename(root);
+      unneeded = !claims.contains(root) &&
+                 (name == events || name == outbound ||
+                  name == events + std::string(kPayloadTempSuffix) ||
+                  name == outbound + std::string(kPayloadTempSuffix));
+    }
+    else if (std::from_chars(stem.data(), stem.data() + stem.size(), block_id)
+                     .ptr == stem.data() + stem.size() &&
+             std::to_string(block_id) == stem) {
+      const std::string path = "./" + name;
+      unneeded =
+          !live_blocks.contains(block_id) &&
+          (path == EventBlockContext::temp_events_filename(".", block_id) ||
+           path == EventBlockContext::temp_outbound_filename(".", block_id));
+    }
+    if (!unneeded) {
+      continue;
+    }
+    struct stat stat_buf{};
+    if (fstatat(events_directory_fd_.get(), name.c_str(), &stat_buf,
+                AT_SYMLINK_NOFOLLOW) != 0) {
+      return std::unexpected(system_error(std::format("stat {}", name), errno));
+    }
+    if (!S_ISREG(stat_buf.st_mode)) {
+      continue;
+    }
+    if (unlinkat(events_directory_fd_.get(), name.c_str(), 0) != 0) {
+      return std::unexpected(
+          system_error(std::format("remove {}", name), errno));
+    }
+    removed_any = true;
+  }
+  if (removed_any && fsync(events_directory_fd_.get()) != 0) {
+    return std::unexpected(system_error("fsync events directory", errno));
+  }
+  return {};
+}
+
+IndexerOutboxStatus<OutboundMessageBatch>
+IndexerOutboxStore::load_outbound_file(const EventsHash &event_root) const
+{
+  const std::string name = outbound_file_basename(event_root);
+  auto bytes = read_payload_file(name);
+  if (!bytes) {
+    return std::unexpected(bytes.error());
+  }
+  return decode_payload<OutboundMessageBatch>(*bytes, "outbound");
+}
+
+IndexerOutboxStatus<uint64_t>
+IndexerOutboxStore::probe_outbound_file_size(const EventsHash &event_root) const
+{
+  const std::string name = outbound_file_basename(event_root);
+  struct stat file_stat{};
+  if (fstatat(events_directory_fd_.get(), name.c_str(), &file_stat,
+              AT_SYMLINK_NOFOLLOW) != 0) {
+    return std::unexpected(
+        system_error(std::format("probe outbound file {}", name), errno));
+  }
+  if (!S_ISREG(file_stat.st_mode) || file_stat.st_size < 0) {
+    return std::unexpected(
+        std::format("outbound file {} is not a regular file", name));
+  }
+  return static_cast<uint64_t>(file_stat.st_size);
+}
+
 IndexerOutboxStatus<IndexerOutboxCommittedPayload>
 IndexerOutboxStore::assemble_committed_payload(
     const IndexerOutboxRecordHeader &header,
@@ -2233,51 +2442,25 @@ IndexerOutboxStore::assemble_committed_payload(
   }
 
   const std::string name = events_file_basename(header.event_root);
-  const int fd = openat(events_directory_fd_.get(), name.c_str(),
-                        O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-  if (fd < 0) {
-    return std::unexpected(
-        system_error(std::format("open events file {}", name), errno));
-  }
-  UniqueFd file(fd);
-  struct stat file_stat{};
-  if (fstat(file.get(), &file_stat) != 0 || !S_ISREG(file_stat.st_mode) ||
-      file_stat.st_size < 0) {
-    return std::unexpected(system_error("stat events file", errno));
-  }
-  // A record's pairs were bounded to the pull RPC's replay limit at
-  // publication, so anything larger is not this record's file.
-  if (std::cmp_greater(file_stat.st_size, kMaxIndexerOutboxPayloadBytes)) {
-    return std::unexpected(
-        std::format("events file {} exceeds replayable payload size", name));
-  }
-  std::vector<uint8_t> bytes(static_cast<size_t>(file_stat.st_size));
-  size_t offset = 0;
-  while (offset < bytes.size()) {
-    const ssize_t read_size =
-        pread(file.get(), bytes.data() + offset, bytes.size() - offset,
-              static_cast<off_t>(offset));
-    if (read_size < 0) {
-      if (errno == EINTR) {
-        continue;
-      }
-      return std::unexpected(system_error("read events file", errno));
-    }
-    if (read_size == 0) {
-      return std::unexpected(std::format("truncated events file {}", name));
-    }
-    offset += static_cast<size_t>(read_size);
+  auto bytes = read_payload_file(name);
+  if (!bytes) {
+    return std::unexpected(bytes.error());
   }
 
-  auto pairs = parse_events_file_pairs(bytes, name);
+  auto pairs = parse_events_file_pairs(*bytes, name);
   if (!pairs) {
     return std::unexpected(pairs.error());
+  }
+  auto outbound_messages = load_outbound_file(header.event_root);
+  if (!outbound_messages) {
+    return std::unexpected(outbound_messages.error());
   }
   return IndexerOutboxCommittedPayload{
       .format_version = stored->format_version,
       .consensus_value = std::move(stored->consensus_value),
       .event_logs = std::move(pairs->event_logs),
       .tx_bodies = std::move(pairs->tx_bodies),
+      .outbound_messages = std::move(*outbound_messages),
   };
 }
 
@@ -2336,8 +2519,13 @@ IndexerOutboxStore::validate_committed_record_reference(
   if (!batches_size) {
     return std::unexpected("events file size overflows replay record");
   }
+  auto outbound_size = probe_outbound_file_size(header->event_root);
+  if (!outbound_size) {
+    return std::unexpected(outbound_size.error());
+  }
   if (auto rpc_size = indexer_event_pull_rpc_record_size_for_parts(
-          x23::xdr_size(stored->consensus_value), *batches_size, 0);
+          x23::xdr_size(stored->consensus_value), *batches_size, 0,
+          static_cast<size_t>(*outbound_size));
       !rpc_size) {
     return std::unexpected(rpc_size.error());
   }
@@ -2368,44 +2556,7 @@ IndexerOutboxStore::ensure_events_file(
     x23::serialize_to(&bytes, payload.tx_bodies[i]);
   }
 
-  const std::string temp_name = name + "_outbox_temp";
-  const int temp_fd =
-      openat(events_directory_fd_.get(), temp_name.c_str(),
-             O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0666);
-  if (temp_fd < 0) {
-    return std::unexpected(system_error("create events temp file", errno));
-  }
-  UniqueFd temp(temp_fd);
-  size_t offset = 0;
-  while (offset < bytes.size()) {
-    const ssize_t written =
-        write(temp.get(), bytes.data() + offset, bytes.size() - offset);
-    if (written < 0) {
-      if (errno == EINTR) {
-        continue;
-      }
-      return std::unexpected(system_error("write events file", errno));
-    }
-    offset += static_cast<size_t>(written);
-  }
-  if (fsync(temp.get()) != 0) {
-    return std::unexpected(system_error("fsync events file", errno));
-  }
-  // First writer wins, exactly as close_block publishes: the name is shared by
-  // every block with this event root, so an existing file must not be
-  // replaced.
-  if (linkat(events_directory_fd_.get(), temp_name.c_str(),
-             events_directory_fd_.get(), name.c_str(), 0) != 0 &&
-      errno != EEXIST) {
-    return std::unexpected(system_error("link events file", errno));
-  }
-  if (unlinkat(events_directory_fd_.get(), temp_name.c_str(), 0) != 0) {
-    return std::unexpected(system_error("unlink events temp file", errno));
-  }
-  if (fsync(events_directory_fd_.get()) != 0) {
-    return std::unexpected(system_error("fsync events directory", errno));
-  }
-  return {};
+  return publish_payload_file(name, bytes);
 }
 
 IndexerOutboxStatus<void>

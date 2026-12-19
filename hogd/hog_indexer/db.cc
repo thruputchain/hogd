@@ -1091,7 +1091,7 @@ IndexDB::record_height(int64_t h, std::unique_lock<std::mutex> const &g)
   int64_t latest = highest_indexed_block_.load(std::memory_order_relaxed);
   if (latest != kNoBlocksIndexed && h != latest + 1) {
     // Out-of-order arrival above a gap: ingested, but not servable
-    // until the gap fills.  Expected to be rare — commit-time fanout
+    // until the gap fills.  Expected to be rare: commit-time fanout
     // delivers heights in order.  No size cap: dropping entries
     // would silently lose blocks; the logged set size is the
     // operator's signal that a gap is stuck.
@@ -1932,7 +1932,7 @@ IndexDB::latest_block() const
 
 namespace {
 
-// (block, tx, seq) — the lexicographic key of a single event in
+// (block, tx, seq): the lexicographic key of a single event in
 // the contract_index, modulo the contract prefix.  Default
 // `operator<=>` is the merge-order comparator used by the
 // per-contract walk in get_events.
@@ -2248,7 +2248,7 @@ IndexDB::get_events(EventQuery const &query,
   }
 
   // Dedupe contracts across all filters.  For each unique contract,
-  // remember which filter indices included it — we'll run topic
+  // remember which filter indices included it; we'll run topic
   // post-filter against each when a candidate surfaces.
   std::vector<ContractIter> iters;
   for (std::size_t fidx = 0; fidx < query.filters.size(); ++fidx) {
@@ -2326,7 +2326,7 @@ IndexDB::get_events(EventQuery const &query,
   uint32_t scanned = 0;
 
   while (page.events.size() < limit && scanned < budget) {
-    // Find the winner — the valid iterator whose current position
+    // Find the winner: the valid iterator whose current position
     // leads in the requested direction.
     auto leads = [order](Position const &lhs, Position const &rhs) {
       return order == IterationOrder::IterationOrderAscending ? lhs < rhs
@@ -2698,7 +2698,7 @@ IndexDB::get_transactions_by_address(AddressTransactionQuery const &query) const
     return IndexerError(IndexerErrorCode::kInternal);
   }
 
-  // More rows remain past the page — emit a continuation cursor.
+  // More rows remain past the page; emit a continuation cursor.
   if (any_emitted && iter.has_current()) {
     EventCursorPayload payload;
     payload.method = HistoryCursorMethod::CursorAddressTransactions;

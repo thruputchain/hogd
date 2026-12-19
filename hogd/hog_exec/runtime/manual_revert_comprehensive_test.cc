@@ -885,7 +885,7 @@ TEST_F(ManualRevertTest, ErrorTypeManualReverts)
 // - Parent's state persists (parent_key on parent's address)
 // - Child's state is reverted (child_key absent on child's address)
 // - Grandchild's state is reverted (grandchild_key absent on grandchild's
-//   address — nested under reverted child frame)
+//   address, nested under reverted child frame)
 // - Return data from child is available to parent
 //
 TEST_F(ManualRevertTest, ManualRevertWithSuccessfulTryInvokeChildren)

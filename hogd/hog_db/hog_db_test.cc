@@ -3097,7 +3097,7 @@ TEST_F(HogDbTest, ReplayCacheGCOnNextModificationUpdatesHash)
         addr, Uniquifier(3, 200), std::to_underlying(StorageDeltaFlags::None)));
   });
 
-  // Block 5: insert nonce with expiry height 7 — triggers GC of height-3
+  // Block 5: insert nonce with expiry height 7; triggers GC of height-3
   // entries since block_height(5) > expiry(3)
   commit_block_expect_db_hash_matches_full(5, [&](InvokeTX &invoke_tx) {
     ASSERT_TRUE(invoke_tx.request_consume_uniquifier(
@@ -3495,7 +3495,7 @@ TEST_F(HogDbTest, AuthDataCreateThenDeleteMatchesEmptyDb)
     ASSERT_TRUE(block_tx.get().commit());
   }
 
-  // db2 has no auth operations — hashes should match
+  // db2 has no auth operations; hashes should match
   StorageLongHash created_then_deleted_hash = db_.compute_full_db_hash();
   StorageLongHash empty_hash = db2.compute_full_db_hash();
   EXPECT_EQ(created_then_deleted_hash, empty_hash)
@@ -4307,7 +4307,7 @@ TEST_F(HogDbTest, AbortedFreshHeightStaysAbsentInNextBlock)
 
   // Block 2 touches the replay cache on the same address for a different
   // fresh expiry height. Forces the lock to reload metadata from DB and
-  // re-stage it — any leaked 99999 entry would be carried forward here.
+  // re-stage it: any leaked 99999 entry would be carried forward here.
   commit_block_expect_db_hash_matches_full(2, [&](InvokeTX &invoke_tx) {
     ASSERT_TRUE(invoke_tx.request_consume_uniquifier(
         addr, Uniquifier(77777, 900),
@@ -4327,7 +4327,7 @@ TEST_F(HogDbTest, AbortedFreshHeightStaysAbsentInNextBlock)
 }
 
 // Positive control: aborting one of two reservations on the same fresh
-// expiry height must NOT remove the height — only the aborted nonce.
+// expiry height must NOT remove the height, only the aborted nonce.
 TEST_F(HogDbTest, AbortedOneOfTwoFreshReservationsKeepsFreshHeight)
 {
   Address addr = make_address(kAddress + 55);
@@ -4634,7 +4634,7 @@ TEST(HogDbDaoSnapshotTest, CommitAndSnapshotReclaimsWal)
 // Tests that the fresh-balance guard in BalanceLock::try_atomic_change_lock
 // is evaluated per-lock-attempt, not against cumulative committed state.
 // A cumulative guard would be nondeterministic under concurrent InvokeTX
-// instances (see #1606 discussion — option 1 was rejected for this reason).
+// instances (see #1606 discussion; option 1 was rejected for this reason).
 
 TEST_F(HogDbTest, FreshBalanceGuardRejectsUnderfundedTxRegardlessOfPeerState)
 {
@@ -4691,7 +4691,7 @@ TEST_F(HogDbTest, FreshBalanceGuardAbortDoesNotInvalidatePeerLock)
                             std::to_underlying(StorageDeltaFlags::None)));
   ASSERT_TRUE(itx1.sync_balance_locks());
 
-  // T2: underfunded — must fail even though T1 has a pending lock.
+  // T2: underfunded; must fail even though T1 has a pending lock.
   ASSERT_TRUE(block_tx.try_acquire_reference());
   {
     InvokeTX itx2(block_tx);
@@ -5894,7 +5894,7 @@ TEST_F(HogDbTest, StaleSiblingBytestringLockRejectsAfterSiblingCommit)
   // Simulate what RPCContext::invalidate_siblings does when B commits.
   block_a.get().invalidate();
 
-  // Block A is now stale — sibling B committed, advancing the tip.
+  // Block A is now stale: sibling B committed, advancing the tip.
   // The staleness guard must reject A's attempt to lock key K.
   // Without the guard, lock() would read B's 1024-byte cost from the live DAO
   // as A's snapshot cost, producing a spurious storage refund.

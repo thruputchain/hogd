@@ -168,7 +168,7 @@ public:
   IndexerStatus<BlockHeight> latest_block() const;
 
   // Oldest block height still retained by the indexer.  Today always
-  // BlockHeight{0} — retention/pruning is not implemented.  Once it
+  // BlockHeight{0}: retention/pruning is not implemented.  Once it
   // lands, this reflects the lower bound below which queries return
   // empty regardless of anchor.
   static BlockHeight oldest_block() { return BlockHeight{0}; }
@@ -263,14 +263,14 @@ private:
   static constexpr int64_t kNoBlocksIndexed = -1;
 
   // Serializes ingest tracking (pending_heights_ + watermark
-  // advance/persist).  get_events never takes it — queries read only
+  // advance/persist).  get_events never takes it: queries read only
   // the atomic below.  Default-constructed fresh on move (moves only
   // happen in the factory functions, before concurrent use).
   mutable std::mutex ingest_mutex_;
 
   // Heights ingested out of order, strictly above the watermark + 1.
   // Almost always empty (commit-time fanout delivers heights in
-  // order); intentionally NOT persisted — a gap spanning a restart
+  // order); intentionally NOT persisted.  A gap spanning a restart
   // stalls serving until upstream resends.  Guarded by ingest_mutex_.
   std::set<int64_t> pending_heights_;
 

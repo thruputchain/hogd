@@ -134,7 +134,7 @@ ItemAllocator::compact(float utilization_thresh)
     // Drain any submitted workers so their std::move(*l) settles before
     // we inspect in_flight. compactable_loglets_'s emplace_back below
     // cannot throw because the ItemAllocator constructor reserved capacity
-    // to LogletAllocator::loglet_count() — the maximum possible occupancy.
+    // to LogletAllocator::loglet_count(), the maximum possible occupancy.
     for (std::future<CompactionStats> &f : completions) {
       try {
         // We call get() only to drain the worker and let its std::move(*l)
@@ -142,7 +142,7 @@ ItemAllocator::compact(float utilization_thresh)
         // intentionally unused here.
         [[maybe_unused]] auto stats = f.get();
       } catch (...) { // NOLINT(bugprone-empty-catch)
-        // Drain only — a worker exception here is suppressed because we are
+        // Drain only: a worker exception here is suppressed because we are
         // already unwinding compact() on bad_alloc and have no useful path
         // to surface it. compact_one is allocation-free post the ctor's
         // reserve, so this catch is not expected to fire in practice.
@@ -210,7 +210,7 @@ ItemAllocator::compact_one(UniqueLoglet &&src)
     // done with the loglet once its tombstone or its bucket lock is seen.
     //
     // optimization: skip dead items that can be detected without locking. The
-    // atomic_ref must not outlive this check — Loglet::clone(src_item) below
+    // atomic_ref must not outlive this check: Loglet::clone(src_item) below
     // performs a plain copy of src_item->storage, and [atomics.ref.generic]/3
     // forbids ordinary access to an object while an atomic_ref to it exists.
     if (std::atomic_ref<ItemStorage>(src_item->storage)

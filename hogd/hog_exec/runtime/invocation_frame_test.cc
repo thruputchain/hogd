@@ -608,15 +608,15 @@ TEST_F(InvocationFrameTest, RootFrameLeavesItsResult)
     ASSERT_NE(result, nullptr);
     EXPECT_EQ(result->should_revert(), reverts);
     EXPECT_EQ(result->get_frame_output().status_code(), status);
-    ASSERT_EQ(result->get_events().size(), 1U);
-    EXPECT_EQ(result->get_events()[0].serialized_event.at(0), 7);
+    ASSERT_EQ(result->get_emissions().events.size(), 1U);
+    EXPECT_EQ(result->get_emissions().events[0].serialized_event.at(0), 7);
     EXPECT_EQ(result->get_try_invoke_frame_count(), 0U);
     EXPECT_TRUE(result->get_committed_contracts().empty());
 
     // Handing the output and events off does not change the verdict.
     EXPECT_EQ(result->extract_frame_output().status_code(), status);
-    EXPECT_EQ(result->extract_events().size(), 1U);
-    EXPECT_TRUE(result->get_events().empty());
+    EXPECT_EQ(result->extract_emissions().events.size(), 1U);
+    EXPECT_TRUE(result->get_emissions().events.empty());
     EXPECT_EQ(result->should_revert(), reverts);
   }
 }
@@ -636,13 +636,13 @@ TEST_F(InvocationFrameTest, CommittedChildEventsStayInLoggingOrder)
   log_tagged_event(stack, 3);
   // A frame's own events are the ones logged since it started, but the limit
   // on events counts the whole transaction's.
-  EXPECT_EQ(tags(stack.copy_active_frame_events()),
+  EXPECT_EQ(tags(stack.copy_active_frame_emissions().events),
             (std::vector<uint8_t>{2, 3}));
   EXPECT_EQ(stack.event_count(), 3U);
   finish_child(stack);
 
   log_tagged_event(stack, 4);
-  auto events = stack.copy_active_frame_events();
+  auto events = stack.copy_active_frame_emissions().events;
   EXPECT_EQ(tags(events), (std::vector<uint8_t>{1, 2, 3, 4}));
   EXPECT_EQ(events[1].contract_address, make_test_address(1));
   EXPECT_EQ(events[3].contract_address, make_test_address(0));
@@ -680,7 +680,7 @@ TEST_F(InvocationFrameTest, FailedOrRevertedFrameDropsItsEvents)
     EXPECT_EQ(stack.event_count(), 1U);
 
     log_tagged_event(stack, 5);
-    EXPECT_EQ(tags(stack.copy_active_frame_events()),
+    EXPECT_EQ(tags(stack.copy_active_frame_emissions().events),
               (std::vector<uint8_t>{1, 5}));
   }
 }
@@ -713,26 +713,8 @@ TEST_F(InvocationFrameTest, RootFrameResultHoldsTheTransactionsEvents)
   finish_child(stack);
 
   ASSERT_NE(result, nullptr);
-  EXPECT_EQ(tags(result->get_events()), (std::vector<uint8_t>{1, 2, 4}));
-}
-
-// Extracting the active frame's events takes them, and only them.
-TEST_F(InvocationFrameTest, ExtractActiveFrameEventsLeavesTheParents)
-{
-  InvocationFrameStack stack(nullptr, *per_tx_db_proxy_, kConfigParams);
-  ASSERT_TRUE(
-      stack.start_frame(make_test_address(0), Calldata{}, 0, {}).has_value());
-  log_tagged_event(stack, 1);
-  ASSERT_TRUE(
-      stack.start_frame(make_test_address(1), Calldata{}, 0, {}).has_value());
-  log_tagged_event(stack, 2);
-  log_tagged_event(stack, 3);
-
-  EXPECT_EQ(tags(stack.extract_active_frame_events()),
-            (std::vector<uint8_t>{2, 3}));
-  EXPECT_TRUE(stack.copy_active_frame_events().empty());
-  finish_child(stack);
-  EXPECT_EQ(tags(stack.copy_active_frame_events()), (std::vector<uint8_t>{1}));
+  EXPECT_EQ(tags(result->get_emissions().events),
+            (std::vector<uint8_t>{1, 2, 4}));
 }
 
 // A root frame that fails leaves none.

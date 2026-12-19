@@ -323,7 +323,7 @@ syscall_GetReturnedBuffer_inner(SystemCallHandler &syscall_handler,
           syscall_handler
               .get_syscall_trace_data<SyscallNo::kGetReturnedBuffer>()) {
     // Trace the full return buffer (pre-truncation), regardless of how much
-    // fit in the contract's buffer — consistent with the other
+    // fit in the contract's buffer, consistent with the other
     // buffer-writing syscalls, which trace their full output.
     trace_data->outputs.emplace(SyscallGetReturnedBufferOutputs{
         .buffer = return_buffer,

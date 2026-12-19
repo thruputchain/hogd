@@ -32,6 +32,7 @@
 #include "hogd/hog_exec/runtime/item/frame_item_key.h"
 #include "hogd/hog_exec/runtime/item/item_view.h"
 #include "invoke_flag.hh"
+#include "outbound_queue.hh"
 #include "storage_item.hh"
 #include "transaction.hh"
 #include "transaction_trace.hh"
@@ -58,11 +59,51 @@ struct AuthTokenIdRange {
   uint32_t count = 0;
 };
 
+// What a transaction's frames emit: the events they log and the
+// OutboundQueueInserts they make, which go to the event server together.
+struct TxEmissions {
+  // How much had been emitted at some point, e.g. when a frame started.
+  struct Mark {
+    size_t events = 0;
+    size_t outbound_messages = 0;
+  };
+
+  x23::Vec<TxEmittedEvent> events;
+  OutboundMessageBatch outbound_messages;
+
+  Mark mark() const
+  {
+    return Mark{.events = events.size(),
+                .outbound_messages = outbound_messages.size()};
+  }
+
+  // Copies what was emitted after [from]. Only test code (the test FFI and
+  // tests) reads a frame's emissions before the transaction ends.
+  TxEmissions copy_since(Mark from) const
+  {
+    return TxEmissions{
+        .events = x23::Vec<TxEmittedEvent>(events.begin() + from.events,
+                                           events.end()),
+        .outbound_messages = OutboundMessageBatch(outbound_messages.begin() +
+                                                      from.outbound_messages,
+                                                  outbound_messages.end()),
+    };
+  }
+
+  // Drops what was emitted after [to].
+  void truncate(Mark to)
+  {
+    events.erase(events.begin() + to.events, events.end());
+    outbound_messages.erase(outbound_messages.begin() + to.outbound_messages,
+                            outbound_messages.end());
+  }
+};
+
 // Stores all relevant data structures for one Invocation in a transaction.
 class InvocationFrame {
 public:
   InvocationFrame(ContractAddress const &address, Calldata &&calldata,
-                  InvokeFlagSet flags, size_t events_start,
+                  InvokeFlagSet flags, TxEmissions::Mark emissions_start,
                   std::vector<RegisteredAuthToken> &&forwarded_auth_tokens,
                   NetworkConfigParams const &params);
 
@@ -102,9 +143,9 @@ public:
   void set_frame_return(InvocationFrameOutput &&return_output,
                         std::vector<uint32_t> &&returned_auth_token_ids = {});
 
-  // Where this frame's events start in the frame stack's events: the number
-  // the transaction had logged when the frame started.
-  size_t events_start() const { return events_start_; }
+  // Where this frame's emissions start in the frame stack's: how much the
+  // transaction had emitted when the frame started.
+  TxEmissions::Mark emissions_start() const { return emissions_start_; }
 
   bool is_try_invoke() const
   {
@@ -256,7 +297,7 @@ private:
   // flags on the invocation
   const InvokeFlagSet flags_;
 
-  size_t events_start_;
+  TxEmissions::Mark emissions_start_;
 
   uint32_t try_invoke_frame_count_ = 0;
 
@@ -280,13 +321,13 @@ private:
 
 static_assert(std::is_nothrow_move_constructible_v<InvocationFrame>);
 
-// What a transaction's root frame leaves when it finishes: its output, the
-// events the transaction logged, and the writes still to be committed. The
+// What a transaction's root frame leaves when it finishes: its output, what
+// the transaction emitted, and the writes still to be committed. The
 // rest of the frame is dropped with it.
 class RootFrameResult {
 public:
-  // `events` are the transaction's, which the frame stack holds.
-  RootFrameResult(InvocationFrame &&frame, x23::Vec<TxEmittedEvent> &&events);
+  // `emissions` are the transaction's, which the frame stack holds.
+  RootFrameResult(InvocationFrame &&frame, TxEmissions &&emissions);
 
   RootFrameResult(RootFrameResult const &) = delete;
   RootFrameResult &operator=(RootFrameResult const &) = delete;
@@ -302,12 +343,12 @@ public:
   // Moves the output out, leaving it unspecified.
   InvocationFrameOutput extract_frame_output() { return std::move(output_); }
 
-  x23::Vec<TxEmittedEvent> const &get_events() const { return events_; }
+  TxEmissions const &get_emissions() const { return emissions_; }
 
-  x23::Vec<TxEmittedEvent> extract_events()
+  TxEmissions extract_emissions()
   {
-    auto out = std::move(events_);
-    events_.clear();
+    auto out = std::move(emissions_);
+    emissions_ = TxEmissions{};
     return out;
   }
 
@@ -340,7 +381,7 @@ public:
 private:
   bool should_revert_;
   InvocationFrameOutput output_;
-  x23::Vec<TxEmittedEvent> events_;
+  TxEmissions emissions_;
   uint32_t try_invoke_frame_count_;
   ModifiedItems modified_items_;
   ContractDeployments new_contract_deployments_;
@@ -377,7 +418,7 @@ public:
   size_t event_count() const
   {
     assert(!frame_stack_.empty());
-    return events_.size();
+    return emissions_.events.size();
   }
 
   // The tokens MUST be owned by the parent frame; the caller checks. Consumes
@@ -418,22 +459,17 @@ public:
     return frame_stack_.back().is_read_only();
   }
 
-  x23::Vec<TxEmittedEvent> copy_active_frame_events() const
+  TxEmissions copy_active_frame_emissions() const
   {
     assert(!frame_stack_.empty());
-    return x23::Vec<TxEmittedEvent>(events_.begin() +
-                                        frame_stack_.back().events_start(),
-                                    events_.end());
+    return emissions_.copy_since(frame_stack_.back().emissions_start());
   }
 
-  x23::Vec<TxEmittedEvent> extract_active_frame_events()
+  // Moves out everything emitted. Only the bottom frame may be active.
+  TxEmissions extract_emissions()
   {
-    assert(!frame_stack_.empty());
-    auto start = events_.begin() + frame_stack_.back().events_start();
-    x23::Vec<TxEmittedEvent> out(std::make_move_iterator(start),
-                                 std::make_move_iterator(events_.end()));
-    events_.erase(start, events_.end());
-    return out;
+    assert(frame_stack_.size() == 1);
+    return std::exchange(emissions_, TxEmissions{});
   }
 
   HashBuffers &get_active_frame_hash_buffers()
@@ -479,7 +515,14 @@ public:
   {
     assert(!frame_stack_.empty());
     assert(event.contract_address == frame_stack_.back().address());
-    events_.emplace_back(std::move(event));
+    emissions_.events.emplace_back(std::move(event));
+  }
+
+  void add_outbound_message(OutboundMessage message)
+  {
+    assert(!frame_stack_.empty());
+    assert(message.sender == frame_stack_.back().address());
+    emissions_.outbound_messages.emplace_back(std::move(message));
   }
 
   void deploy_contract(ContractAddress const &addr,
@@ -542,27 +585,25 @@ public:
   size_t size() const { return frame_stack_.size(); }
 
 private:
-  // Drops the events the active frame logged, with those of the children that
-  // committed into it.
-  void drop_active_frame_events()
+  // Drops what the active frame and its committed children emitted.
+  void drop_active_frame_emissions()
   {
-    events_.erase(events_.begin() + frame_stack_.back().events_start(),
-                  events_.end());
+    emissions_.truncate(frame_stack_.back().emissions_start());
   }
 
   // Pops the active frame without committing it.
   void pop_failed_frame()
   {
-    drop_active_frame_events();
+    drop_active_frame_emissions();
     frame_stack_.pop_back();
   }
 
   std::vector<InvocationFrame> frame_stack_;
-  // The events of every frame on the stack, in the order they were logged.
-  // A frame that commits leaves its events here for its parent, and one that
-  // fails or reverts drops them, so nothing is copied between frames. The
-  // root frame's go to its RootFrameResult.
-  x23::Vec<TxEmittedEvent> events_;
+  // What every frame on the stack emitted, in order. A frame that commits
+  // leaves its emissions here for its parent, and one that fails or reverts
+  // drops them, so nothing is copied between frames. The root frame's go to
+  // its RootFrameResult.
+  TxEmissions emissions_;
   std::function<void(RootFrameResult &&)> last_frame_action_;
   PerTransactionDatabaseProxy &db_proxy_;
   NetworkConfigParams const &config_params_;

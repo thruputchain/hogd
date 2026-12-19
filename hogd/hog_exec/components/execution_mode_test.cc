@@ -271,7 +271,7 @@ TEST(ExecutionModeTest, ViewingModeDefaultsTryInvokeBitToTrue)
   ViewingModeCtor empty_ctor{.proposal_data_segment_ = {}};
   ViewingModeData viewing(std::move(empty_ctor));
 
-  // WAI: missing bits default to true (success) — views are optimistic.
+  // WAI: missing bits default to true (success); views are optimistic.
   auto bit = viewing.view_try_invoke_bit();
   EXPECT_TRUE(bit.get());
 }

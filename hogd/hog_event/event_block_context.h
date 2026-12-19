@@ -27,7 +27,9 @@
 #include "hogd/container/merkle/allocator.h"
 #include "hogd/container/merkle/merkle_trie.h"
 #include "hogd/container/merkle/node.h"
+#include "hogd/container/merkle/outbound_tree.h"
 #include "indexer.hh"
+#include "outbound_queue.hh"
 #include "rpc_types.hh"
 #include "transaction.hh"
 #include "types.hh"
@@ -61,11 +63,14 @@ using EventWithBodyBatch = std::vector<detail::EventWithBody>;
 
 struct ReusableEventBlockContextData {
   ReusableEventBlockContextData(std::unique_ptr<MerkleTriePrefix> trie,
+                                std::unique_ptr<OutboundTree> outbound_tree,
                                 PerThread<detail::EventContext> buffers)
-    : trie(std::move(trie)), buffers(std::move(buffers))
+    : trie(std::move(trie)), outbound_tree(std::move(outbound_tree)),
+      buffers(std::move(buffers))
   {}
 
   std::unique_ptr<MerkleTriePrefix> trie;
+  std::unique_ptr<OutboundTree> outbound_tree;
   PerThread<detail::EventContext> buffers;
 
   ReusableEventBlockContextData(
@@ -156,6 +161,20 @@ public:
     return std::string(work_directory) + "/" +
            encode_hex(std::as_bytes(std::span(hash))) + ".events";
   }
+  static std::string temp_outbound_filename(std::string_view work_directory,
+                                            BlockID block_id)
+  {
+    return std::string(work_directory) + "/" + std::to_string(block_id) +
+           ".outbound_temp";
+  }
+  // The block's outbound messages, beside its events file and under the same
+  // event root.
+  static std::string final_outbound_filename(std::string_view work_directory,
+                                             SHA256Hash hash)
+  {
+    return std::string(work_directory) + "/" +
+           encode_hex(std::as_bytes(std::span(hash))) + ".outbound";
+  }
 
   // Creates this block's temp events file, <block_id>.events_temp, and
   // returns it open for writing.  Fail-stops on any error.
@@ -182,6 +201,7 @@ public:
                     x23::UniqueFd events_file)
     : trie_(std::make_unique<MerkleTriePrefix>(
           /*alocator_type=*/Allocator<Node>::Type::kBump)),
+      outbound_tree_(std::make_unique<OutboundTree>()),
       work_directory_(work_directory), block_id_(block_id),
       events_file_(std::move(events_file))
   {
@@ -214,9 +234,16 @@ public:
   // Keep [body] paired with its event log for the durable indexer outbox. Its
   // nondeterministic proposal data, but not its signature wrapper, is hashed
   // into the consensus event trie.
+  //
+  // [outbound] is the transaction's outbound messages, for the block's
+  // outbound tree, which finish_file() writes beside the events file.
   x23::MaybeAsync<bool> add_event(const TxEventLog &event,
-                                  const ProposedTransaction &body);
+                                  const ProposedTransaction &body,
+                                  std::span<const OutboundMessage> outbound);
   SHA256Hash get_root_hash();
+  // The root of the block's outbound tree (ProposalHeader::outbound_hash):
+  // every message add_event() was given, each once.
+  OutboundHash get_outbound_hash() const;
   x23::Async<void> finish_file_write();
   x23::Async<void> finish_file(SHA256Hash const &hash);
 
@@ -300,6 +327,10 @@ private:
   // authority.  EventRPCContext refcounts the name across live block contexts
   // and reclaims it when the last holder is torn down.
   void publish_file(x23::CoroGuard const & /*unused*/, SHA256Hash const &hash);
+  // Writes the outbound tree's leaves as <event root>.outbound the same way: a
+  // temp file of this block's, then a link that keeps a file already there.
+  void publish_outbound_file(x23::CoroGuard const & /*unused*/,
+                             SHA256Hash const &hash);
 
   static x23::ThreadPool &get_threadpool()
   {
@@ -315,6 +346,7 @@ private:
   x23::Async<void> await_pending_writes_done();
 
   std::unique_ptr<MerkleTriePrefix> trie_;
+  std::unique_ptr<OutboundTree> outbound_tree_;
   std::string work_directory_;
   BlockID block_id_;
 

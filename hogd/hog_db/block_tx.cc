@@ -334,7 +334,7 @@ BlockTX::commit(WorkerPool &pool)
   // rollback, and once it succeeds the changeset is consumed. An exception
   // escaping commit() (e.g. std::bad_alloc while copying auth notifications
   // after the apply) would unwind into the RPC dispatch layer, which turns it
-  // into an ordinary error reply — leaving this process alive with RAMDB ahead
+  // into an ordinary error reply, leaving this process alive with RAMDB ahead
   // of the published DbTip and no auth/balance fanout for the applied block
   // (issue #2378). Fail stop instead: the durable commit has not run yet, so a
   // restart recovers cleanly at the parent block.
@@ -398,7 +398,7 @@ BlockTX::commit(WorkerPool &pool)
 
           // Forward the committed delta (which accounts for the storage cost
           // charged when a balance is created for the first time), not the raw
-          // delta — otherwise the scheduler would observe a value larger than
+          // delta; otherwise the scheduler would observe a value larger than
           // the balance actually committed to the DB by the balance creation
           // cost.
           auto value = inner->get_committed_delta(

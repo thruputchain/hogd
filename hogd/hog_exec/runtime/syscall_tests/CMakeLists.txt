@@ -8,6 +8,7 @@ add_library(syscall_test_objects OBJECT
   nnint_add_test.cc
   nnint_get_test.cc
   nnint_output_fault_test_rv32_test.cc
+  outbound_queue_insert_test.cc
   output_alias_test_rv32_test.cc
   return_fault_test_rv32_test.cc
   sha256_incremental_test.cc

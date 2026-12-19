@@ -54,7 +54,7 @@ main() // NOLINT(bugprone-exception-escape)
     }();
 
     // Verify the coroutine actually suspended (callback is in the slot).
-    // If it didn't suspend, setcb fired the callback synchronously —
+    // If it didn't suspend, setcb fired the callback synchronously,
     // meaning epoll reported readiness we didn't expect.
     if (done.load(std::memory_order_acquire)) {
       std::println(stderr,
@@ -78,7 +78,7 @@ main() // NOLINT(bugprone-exception-escape)
                  ETIMEDOUT);
     if (err != ETIMEDOUT)
       std::println(stderr, "DIAGNOSTIC: callback was NOT fired by abort() "
-                           "— something else resumed it first");
+                           "(something else resumed it first)");
 
     cp.reset(fds[0]);
 

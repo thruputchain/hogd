@@ -36,6 +36,7 @@
 #include "hogd/hog_exec/runtime/view/view.h"
 #include "invoke_args.hh"
 #include "invoke_flag.hh"
+#include "outbound_queue.hh"
 #include "retrocausal_queue.hh"
 #include "rpc_types.hh"
 #include "syscall.hh"
@@ -782,7 +783,7 @@ TEST_F(ViewTest, ViewTryInvokeIgnoresSavepointDepthLimit)
 // WAI: view mode defaults missing TryInvoke bits to true, so a caller that
 // branches on the TryInvoke status sees the success branch by default and the
 // failure branch only with an explicit false bit. This divergence is deliberate
-// — see ViewingModeData::view_try_invoke_bit() in execution_mode.h.
+// (see ViewingModeData::view_try_invoke_bit() in execution_mode.h).
 TEST_F(ViewTest, ViewTryInvokeDefaultReturnsDifferentBranchThanExplicitFalse)
 {
   static constexpr ContractAddress kCallerAddr =
@@ -1110,6 +1111,40 @@ TEST_F(ViewTest, ViewSingleFrameEmitsMultipleEvents)
   EXPECT_EQ(events[2].contract_address, kNativeAddr);
   EXPECT_EQ(events[2].num_topics, 0U);
   EXPECT_EQ(events[2].serialized_event, make_event_vec("third"));
+}
+
+TEST_F(ViewTest, ViewReturnsOutboundMessages)
+{
+  static constexpr ContractAddress kNativeAddr =
+      NativeContractTestFramework::make_contract_address(10);
+  static constexpr OutboundMessageId kId{0x42};
+
+  NativeViewSetup setup(
+      0, [](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
+        auto r = co_await ctx.syscall<SyscallNo::kOutboundQueueInsert>(kId);
+        if (!r.has_value() ||
+            r.value() != SyscallErrorCode::kSyscallErrorCodeNone) {
+          co_return InvokeError{InvokeErrorCode::Deterministic};
+        }
+        co_return InvokeStatus<void>{};
+      });
+
+  deploy_native(kNativeAddr);
+
+  Invocation invocation{
+      .invoked_address = kNativeAddr,
+      .entrypoint = entrypoint_from_method_id(0),
+      .gas_limit = UINT64_MAX,
+      .calldata = {},
+  };
+
+  auto result = run_view(make_query(invocation), *setup.context);
+  ASSERT_EQ(result.status(), TransactionViewStatus::Ok);
+  EXPECT_EQ(result.result().output.status_code(),
+            InvocationFrameStatusCode::Return);
+  EXPECT_EQ(result.result().outbound_messages,
+            (OutboundMessageBatch{
+                OutboundMessage{.sender = kNativeAddr, .message_id = kId}}));
 }
 
 TEST_F(ViewTest, ViewNestedFrameEventsCombinedInOrder)

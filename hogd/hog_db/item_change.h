@@ -61,10 +61,10 @@ concept is_item = requires(T t, HogDbDAO &db, const ItemKey &key, const T &arg,
   // change replaces the prior change for the item (InvokeTX::request_change).
   //
   // Return values:
-  //   true  — narrowing succeeded; reservations are compatible.
-  //   false — narrowing failed; the change will be promoted to an exclusive
+  //   true:   narrowing succeeded; reservations are compatible.
+  //   false:  narrowing failed; the change will be promoted to an exclusive
   //           lock. This is a legitimate outcome (not an error).
-  //   error — a structural problem was detected. The error propagates to
+  //   error:  a structural problem was detected. The error propagates to
   //           the caller and aborts the transaction. Current error codes:
   //           kInvalidExecutorBehavior (executor produced an impossible delta),
   //           kStaleBlock (a sibling block committed and changed the base

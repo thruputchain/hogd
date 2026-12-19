@@ -12,8 +12,10 @@
 #include "hogd/container/merkle/hex_array.h"
 #include "hogd/container/merkle/merkle_trie.h"
 #include "hogd/container/merkle/node.h"
+#include "hogd/container/merkle/outbound_tree.h"
 #include "hogd/crypto/crypto.h"
 #include "indexer.hh"
+#include "outbound_queue.hh"
 #include "transaction.hh"
 #include "types.hh"
 #include "x23/serialize.h"
@@ -120,6 +122,14 @@ validate_indexer_committed_payload(const IndexerCommittedBlockPayload &payload)
   }
   if (roots->txs_hash != payload.consensus_value.proposal_header.txs_hash) {
     return std::unexpected("transaction root differs from ProposalHeader");
+  }
+  OutboundTree outbound_tree;
+  for (const OutboundMessage &message : payload.outbound_messages) {
+    outbound_tree.insert(message);
+  }
+  if (outbound_tree.root_hash(/*num_threads=*/1) !=
+      payload.consensus_value.proposal_header.outbound_hash) {
+    return std::unexpected("outbound root differs from ProposalHeader");
   }
   return IndexerPayloadStatus<void>{};
 }

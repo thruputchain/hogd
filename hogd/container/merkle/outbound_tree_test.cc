@@ -16,6 +16,7 @@
 #include "hogd/base/string.h"
 #include "hogd/base/types.h"
 #include "hogd/container/merkle/outbound_tree.h"
+#include "hogd/container/merkle/outbound_tree_test_util.h"
 #include "hogd/container/merkle/rfc6962_test_util.h"
 #include "hogd/crypto/crypto.h"
 #include "hogd/crypto/domain_separators.h"
@@ -29,16 +30,6 @@ namespace hogd {
 namespace {
 
 constexpr size_t kNumThreads = 8;
-
-// A message whose sender and id are each one byte repeated.
-OutboundMessage
-filled_message(uint8_t sender, uint8_t message_id)
-{
-  OutboundMessage message;
-  message.sender.fill(sender);
-  message.message_id.fill(message_id);
-  return message;
-}
 
 OutboundMessage
 random_message(std::mt19937_64 &rng)
@@ -129,6 +120,11 @@ expect_tree_holds(const OutboundTree &tree,
   const SHA256Hash root = reference_root(expected);
   EXPECT_EQ(tree.root_hash(/*num_threads=*/1), root);
   EXPECT_EQ(tree.root_hash(kNumThreads), root);
+  OutboundMessageBatch leaves;
+  for (const OutboundMessage &message : expected) {
+    leaves.push_back(message);
+  }
+  EXPECT_EQ(tree.leaves(), leaves);
 }
 
 // Runs func(thread_index) on num_threads threads that all start together.

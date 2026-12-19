@@ -13,7 +13,6 @@
 
 #include "contract.hh"
 #include "db_conflict.hh"
-#include "event.hh"
 #include "ffi_enums.hh"
 #include "hogd/base/log.h"
 #include "hogd/base/network_config_params.h"
@@ -39,12 +38,13 @@ namespace hogd {
 
 InvocationFrame::InvocationFrame(
     ContractAddress const &address, Calldata &&calldata, InvokeFlagSet flags,
-    size_t events_start,
+    TxEmissions::Mark emissions_start,
     std::vector<RegisteredAuthToken> &&forwarded_auth_tokens,
     NetworkConfigParams const &params)
   : hash_buffers_(params.max_sha256_buffers), address_(address),
     calldata_(std::forward<Calldata>(calldata)), flags_(flags),
-    events_start_(events_start), auth_tokens_(std::move(forwarded_auth_tokens)),
+    emissions_start_(emissions_start),
+    auth_tokens_(std::move(forwarded_auth_tokens)),
     forwarded_auth_token_count_(static_cast<uint32_t>(auth_tokens_.size()))
 {}
 
@@ -226,10 +226,11 @@ InvocationFrame::try_acquire_frame_locks(
 }
 
 RootFrameResult::RootFrameResult(InvocationFrame &&frame,
-                                 x23::Vec<TxEmittedEvent> &&events)
+                                 TxEmissions &&emissions)
   // The verdict is read off the output, so take it before the output moves.
   : should_revert_(frame.should_revert()),
-    output_(std::move(frame.to_return_output_)), events_(std::move(events)),
+    output_(std::move(frame.to_return_output_)),
+    emissions_(std::move(emissions)),
     try_invoke_frame_count_(frame.try_invoke_frame_count_),
     modified_items_(std::move(frame.modified_items_)),
     new_contract_deployments_(std::move(frame.new_contract_deployments_))
@@ -301,7 +302,7 @@ InvocationFrameStack::start_frame(ContractAddress const &address,
       forwarded_tokens.push_back(*token);
     }
     frame_stack_.emplace_back(address, std::forward<Calldata>(calldata), flags,
-                              events_.size(), std::move(forwarded_tokens),
+                              emissions_.mark(), std::move(forwarded_tokens),
                               config_params_);
   } catch (...) {
     return SystemError{SystemErrorCode::Unrecoverable};
@@ -447,7 +448,7 @@ InvocationFrameStack::finish_frame(InvokeStatus<void> result,
     // popping the child so the stack stays coherent (#3378).
     try {
       if (frame_stack_.back().should_revert()) {
-        drop_active_frame_events();
+        drop_active_frame_emissions();
         frame_stack_[stack_size - 2].commit_manually_reverted_frame(
             std::move(frame_stack_.back()));
       }
@@ -465,8 +466,8 @@ InvocationFrameStack::finish_frame(InvokeStatus<void> result,
     // last frame -- push frame contents to external caller
     // (SystemCallHandler), via the supplied lambda
     last_frame_action_(
-        RootFrameResult(std::move(frame_stack_.back()), std::move(events_)));
-    events_.clear();
+        RootFrameResult(std::move(frame_stack_.back()), std::move(emissions_)));
+    emissions_ = TxEmissions{};
   }
 
   frame_stack_.pop_back();

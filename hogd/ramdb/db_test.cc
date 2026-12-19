@@ -1660,7 +1660,7 @@ TEST_F(DatabaseTest, IncrementalSnapshotAfterReopenRejectsGap)
   // Step 2: sync + close + reopen.
   auto sync1 = db_->sync();
   ASSERT_TRUE(sync1.has_value());
-  uint64_t last_lsn = *sync1; // LSN 2 — beyond snapshot coverage (1).
+  uint64_t last_lsn = *sync1; // LSN 2, beyond snapshot coverage (1).
   db_.reset();
   auto ret = open_db();
   ASSERT_TRUE(static_cast<bool>(ret));
@@ -1674,7 +1674,7 @@ TEST_F(DatabaseTest, IncrementalSnapshotAfterReopenRejectsGap)
   ASSERT_TRUE(put_ret.has_value());
   oracle_[key] = value;
 
-  // Step 4: sync_and_snapshot(last_lsn) should be rejected — last_lsn (2)
+  // Step 4: sync_and_snapshot(last_lsn) should be rejected: last_lsn (2)
   // exceeds the snapshot coverage (1), which would create an unrecoverable gap.
   auto snap2 = db_->sync_and_snapshot(last_lsn);
   ASSERT_FALSE(snap2.has_value())

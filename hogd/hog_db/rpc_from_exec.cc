@@ -318,7 +318,7 @@ HogDbExecutorRpc::try_push_new_subtransaction(BlockID block, TransactionID tx,
     if (level != DbDiagnosticLevel::kDbDiagnosticAll) {
       return fail(err);
     }
-    // kDbDiagnosticAll: best-effort — keep evaluating the remaining
+    // kDbDiagnosticAll: best-effort; keep evaluating the remaining
     // deltas against the surviving state; single rollback at the end.
     first_err = RPCError::kRPCStorageWriteFailed;
   }

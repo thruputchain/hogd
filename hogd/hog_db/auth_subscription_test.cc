@@ -752,7 +752,7 @@ TEST_F(AuthSubscriptionTest, IntroHeightCoversAlreadyPublishedHeight)
   RPCContext ctx(std::move(db_), nullptr);
   ASSERT_EQ(ctx.get_height_threadsafe(), kCommittedHeight);
 
-  // Height H's publish is dispatched before the subscriber is added — the
+  // Height H's publish is dispatched before the subscriber is added: the
   // worst case of the race, forced deterministically. Running it synchronously
   // guarantees start_forward_key_changes has captured the (empty) subscriber
   // set, so the to-be-added subscriber has provably missed height H.
@@ -765,7 +765,7 @@ TEST_F(AuthSubscriptionTest, IntroHeightCoversAlreadyPublishedHeight)
   HogDbAuthRpc rpc(ctx);
   DBAuthIntroResult result = rpc.dbauth_intro(auth_card_)();
   ASSERT_EQ(result.outcome(), DBAuthIntroOutcome::kIntroSuccess);
-  // Before the fix this is kCommittedHeight (4) — the wedge. After the fix it
+  // Before the fix this is kCommittedHeight (4), the wedge. After the fix it
   // covers the dispatched publish (>= 5), so height 5 is dropped as stale.
   EXPECT_GE(result.current_height(), kPublishedHeight);
 }

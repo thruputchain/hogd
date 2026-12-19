@@ -84,7 +84,7 @@ NativeContractTestFramework::reject_block(BlockExecutionMode mode)
   // Capture the db hash before the block close attempt.
   auto tip_before = get_db_tip();
 
-  // Close should fail — prepare_committed_changes detected an error
+  // Close should fail: prepare_committed_changes detected an error
   // (e.g. consumed_set mismatch). No DAO mutations have occurred.
   {
     auto r = coord_wrapper_->client().dbsched_close_snapshot(block_number_);
@@ -94,7 +94,7 @@ NativeContractTestFramework::reject_block(BlockExecutionMode mode)
     }
   }
 
-  // Abandon the block — clean up without committing.
+  // Abandon the block: clean up without committing.
   {
     auto r = coord_wrapper_->client().dbsched_abandon_snapshot(block_number_);
     if (r != DbSchedResult::DbSchedResultOK) {
@@ -111,12 +111,12 @@ NativeContractTestFramework::reject_block(BlockExecutionMode mode)
     panic("reject_block: failed to read dbtip from DAO after abandon");
   }
   if (tip_before.storage_long_hash != tip_after->storage_long_hash) {
-    panic("reject_block: db hash changed after block rejection — "
+    panic("reject_block: db hash changed after block rejection; "
           "DAO was mutated before prepare failure");
   }
 
   close_event_block(block_number_);
-  // dbtip_block_id_ unchanged — block was not committed.
+  // dbtip_block_id_ unchanged: block was not committed.
   open_block(mode);
 }
 
@@ -197,10 +197,13 @@ NativeContractTestFramework::run_genesis_initialization(
   genesis_value.proposal_header.block_height = 0;
   genesis_value.proposal_header.config_hash =
       compute_config_hash(genesis_configuration);
+  network_config_params_ =
+      NetworkConfigParams(genesis_configuration.network_config.v0());
   auto r = coord_wrapper_->client().dbsched_load_genesis_configuration(
       genesis_configuration, genesis_value);
   if (r != DbSchedResult::DbSchedResultOK) {
-    panic("run_genesis_initialization: dbsched_load_genesis_block failed: {}",
+    panic("run_genesis_initialization: dbsched_load_genesis_configuration "
+          "failed: {}",
           r);
   }
   open_block(mode);

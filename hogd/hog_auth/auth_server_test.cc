@@ -566,7 +566,7 @@ TEST_F(AuthServerTest, DbAuthIntroUpdateRace)
   db_server->impl()->release_intro(1);
   subscribe_thread.join();
 
-  // The racing update should have won initialization — verify by checking
+  // The racing update should have won initialization; verify by checking
   // that a lookup at height 1 succeeds (futex is at height 1).
   auto result = race_auth_server.lookup_auth_data(1, make_test_address(99))();
   ASSERT_TRUE(result.has_value());

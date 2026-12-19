@@ -128,7 +128,7 @@ public:
         WorkerPool &pool = WorkerPool::get_default_pool());
 
   // Test/benchmark only: stage changes without computing the hash.
-  // Do not use in production code — the db hash is required for consensus.
+  // Do not use in production code: the db hash is required for consensus.
   HogDbStatus<void> close_skip_hash_for_testing(
       WorkerPool &pool = WorkerPool::get_default_pool());
 
