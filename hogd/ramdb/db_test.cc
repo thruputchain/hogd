@@ -2,6 +2,7 @@
 
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <array>
@@ -1388,6 +1389,51 @@ TEST_F(DatabaseTest, SnapshotRecommendedCountsRecoveredWal)
   ASSERT_TRUE(snap);
   ASSERT_TRUE(snap->second.get());
   EXPECT_FALSE(db_->snapshot_recommended());
+  check_integrity();
+}
+
+// A failed snapshot removes its temp file, and snapshot_recommended() then
+// waits for at least one more WAL file's worth of WAL before retrying.
+TEST_F(DatabaseTest, FailedSnapshotRemovesTempFileAndBacksOff)
+{
+  constexpr size_t kSmallFileThreshold = 64 * 1024;
+  db_.reset();
+  ASSERT_TRUE(dir_.unlink_all());
+  ASSERT_TRUE(static_cast<bool>(
+      open_db(std::numeric_limits<uint64_t>::max(), kSmallFileThreshold)));
+  insert_n(kInsertions);
+  DBStatus<uint64_t> lsn = db_->sync();
+  ASSERT_TRUE(lsn);
+  ASSERT_TRUE(db_->snapshot_recommended());
+
+  // A directory at the snapshot's final name makes its rename fail.
+  std::string blocker = std::format("{}/0-{}.snap", dir_.get_path(), *lsn + 1);
+  ASSERT_EQ(mkdir(blocker.c_str(), 0700), 0);
+  auto snap = db_->sync_and_snapshot(0);
+  ASSERT_TRUE(snap);
+  EXPECT_FALSE(snap->second.get());
+  ASSERT_EQ(rmdir(blocker.c_str()), 0);
+
+  ErrnoStatus<std::vector<std::string>> files = dir_.list();
+  ASSERT_TRUE(files);
+  for (const std::string &f : *files)
+    EXPECT_FALSE(f.ends_with(".snap.tmp")) << f;
+  EXPECT_FALSE(db_->snapshot_recommended());
+
+  insert_n(kInsertions / 8);
+  ASSERT_TRUE(db_->sync());
+  EXPECT_TRUE(db_->snapshot_recommended());
+}
+
+// Opening a database removes a temp file left by an interrupted snapshot.
+TEST_F(DatabaseTest, OpenRemovesSnapshotTempFile)
+{
+  insert_n(kInsertions / 8);
+  ASSERT_TRUE(db_->sync());
+  db_.reset();
+  ASSERT_TRUE(dir_.openat("__0-1.snap.tmp", O_CREAT | O_WRONLY));
+  ASSERT_TRUE(static_cast<bool>(open_db()));
+  EXPECT_FALSE(dir_.access("__0-1.snap.tmp"));
   check_integrity();
 }
 

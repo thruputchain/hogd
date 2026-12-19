@@ -179,7 +179,8 @@ public:
   // set, estimated by the last completed snapshot's size: one snapshot per
   // live-set's-worth of WAL bounds snapshot write amplification at ~2x and
   // recovery reads at ~2x the live set. A floor of kDiskLogCleanupRatio WAL
-  // files keeps small databases from snapshotting continually.
+  // files keeps small databases from snapshotting continually. After a failed
+  // snapshot it waits for exponentially more new WAL before recommending again.
   bool snapshot_recommended() const;
 
   // set_active indicates to the database that it is in a state of activity (if
@@ -288,6 +289,12 @@ private:
   // snapshot_recommended(). Written by the snapshot thread; ordered by
   // snapshot_running_.
   std::atomic<size_t> last_snapshot_bytes_{0};
+
+  // Snapshots failed in a row since the last success, and the total WAL bytes
+  // at the latest failure; snapshot_recommended() backs off on them. Written
+  // by the snapshot thread; ordered by snapshot_running_.
+  std::atomic<size_t> snapshot_failures_{0};
+  std::atomic<size_t> failed_snapshot_wal_bytes_{0};
 
   // runs background_worker().
   std::jthread bg_th_;

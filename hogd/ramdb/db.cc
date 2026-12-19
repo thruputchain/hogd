@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "hogd/base/bits.h"
+#include "hogd/base/cleanup.h"
 #include "hogd/base/io.h"
 #include "hogd/base/log.h"
 #include "hogd/base/os.h"
@@ -390,6 +391,15 @@ Database::sync_and_snapshot(uint64_t begin_lsn)
                                    promise = std::move(promise)]() mutable {
     DBStatus<void> result = write_snapshot(path, begin_lsn, end_lsn,
                                            wal_bytes_at_sync, setup_latch);
+    if (result) {
+      snapshot_failures_.store(0, std::memory_order_relaxed);
+    }
+    else {
+      failed_snapshot_wal_bytes_.store(wal_bytes_at_open_ +
+                                           disk_writer_.get_bytes_out(),
+                                       std::memory_order_relaxed);
+      snapshot_failures_.fetch_add(1, std::memory_order_relaxed);
+    }
     // Clear the flag before publishing the result: a caller that waits
     // on the future may start the next snapshot immediately.
     snapshot_running_.store(false, std::memory_order_release);
@@ -414,7 +424,19 @@ Database::snapshot_recommended() const
   size_t threshold =
       std::max(kDiskLogCleanupRatio * disk_writer_.get_file_size_threshold(),
                last_snapshot_bytes_.load(std::memory_order_relaxed));
-  return uncovered >= threshold;
+  if (uncovered < threshold)
+    return false;
+
+  // After n failures in a row, wait for 2^(n-1) WAL files' worth of new WAL,
+  // up to threshold.
+  size_t failures = snapshot_failures_.load(std::memory_order_relaxed);
+  if (failures == 0)
+    return true;
+  size_t since_failure =
+      total - failed_snapshot_wal_bytes_.load(std::memory_order_relaxed);
+  size_t shift = std::min<size_t>(failures - 1, 63);
+  return since_failure >= threshold ||
+         (since_failure >> shift) >= disk_writer_.get_file_size_threshold();
 }
 
 DBStatus<void>
@@ -461,6 +483,9 @@ Database::write_snapshot(const std::string &path, uint64_t begin_lsn,
   // only allocate one head for this writer since snapshotting is
   // single-threaded anyway.
   std::string tmp_path = std::format("__{}.tmp", path);
+  // Declared before snap_writer so it runs after the writer has closed the
+  // file.
+  Defer remove_tmp{[this, &tmp_path] { (void)dir_.unlink(tmp_path); }};
   DiskWriter snap_writer{*loglet_allocator_, dir_, 0};
   // start snap writer bg thread; this also configures writer so that
   // sync() at end of snapshotting writes a commit record for end_lsn - 1.
@@ -543,6 +568,7 @@ Database::write_snapshot(const std::string &path, uint64_t begin_lsn,
     warn("snapshot atomic rename from {} to {} failed", tmp_path, path);
     return to_db_error(r.error());
   }
+  remove_tmp.release();
   // sync the dir to avoid losing the updated dentry (thanks abelay!).
   DBStatus<void> dirsync_ret = dir_.sync().transform_error(to_db_error);
   if (!dirsync_ret) {
@@ -615,6 +641,15 @@ Database::open_internal(std::string_view path, std::optional<uint64_t> lsn,
   else {
     info("loaded up to LSN {}, {} items", *load_ret, db->map_.size());
   }
+  // Remove temp files left by snapshots that failed or were interrupted.
+  ErrnoStatus<std::vector<std::string>> files = db->dir_.list();
+  if (!files)
+    return to_db_error(files.error());
+  for (const std::string &f : *files) {
+    if (f.starts_with("__") && f.ends_with(".snap.tmp"))
+      (void)db->dir_.unlink(f);
+  }
+
   db->disk_writer_.init(*load_ret, "{}.log", log_file_size_threshold,
                         sync_stats);
   db->max_snapshot_end_lsn_ = snap_end;
