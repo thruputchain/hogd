@@ -768,8 +768,7 @@ TEST_F(DatabaseTest, ReadsDuringSync)
 }
 
 #ifdef __linux__
-// The crashed writer may not have synced its last commit, and recovery starts
-// the next log file behind it, so recovery syncs the last file first.
+// Recovery syncs the last log file before the writer starts the next one.
 TEST_F(DatabaseTest, RecoverySyncsLastLogFile)
 {
   auto synced = [this](std::string_view name) {
