@@ -391,7 +391,7 @@ TEST(EventEdges, OnDemandPointerMoveAndResetPreserveHeldReferences)
 }
 
 // Parks a delayed-write worker on a full socket, lets the test commit its
-// writability wakeup while the only pool thread is busy, then recycles the fd.
+// writability wakeup while the only pool thread is busy, then closes the fd.
 class RecycledFdWrite : public testing::Test {
 protected:
   void expect_worker_skips_recycled_fd(auto commit_wakeup)
@@ -418,19 +418,15 @@ protected:
     ASSERT_EQ(errno, EAGAIN);
     ASSERT_EQ(cp.dwrite(source.a, Buf(256 * 1024, 0xaa)), 0);
     commit_wakeup(cp, source);
-    cp.reset(source.a);
-    source.a.reset();
+    cp.close(source.a.release());
 
     SocketPair target;
-    if (target.a.get() != fd) {
-      ASSERT_EQ(dup2(target.a.get(), fd), fd);
-      target.a.reset(fd);
-    }
     gate = true;
     pool.drain();
     std::array<std::uint8_t, 64> received{};
     EXPECT_EQ(::read(target.b.get(), received.data(), received.size()), -1);
     EXPECT_EQ(errno, EAGAIN);
+    EXPECT_EQ(fcntl(fd, F_GETFD), -1); // The worker closed it when done.
     cp.reset(target.a);
   }
 };

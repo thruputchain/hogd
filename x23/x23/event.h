@@ -167,6 +167,8 @@ struct WriteBuffer : RefCount {
   static constexpr bool kAllowRefPtrConversion = true;
   static constexpr size_t kFlushThreshold = ReadBuffer::kStructSize;
 
+  ~WriteBuffer();
+
   // This is true if we are waiting for a read, in which case don't
   // buffer writes.
   std::atomic_bool waiting_for_read_{false};
@@ -187,21 +189,20 @@ struct WriteBuffer : RefCount {
   }
   inline Errno flush(CoroPoll &cp, BorrowedFd fd);
 
-  // Called by CoroPoll::reset(), so a worker still holding this
-  // buffer never writes to a recycled fd number.
-  void close() { *closed_.take() = true; }
-
 private:
   std::atomic_bool want_write_{false};
   TestLock service_lock_;
-  // Held across each write, so close() waits out a write in progress.
-  MVar<bool, TestLock> closed_{false};
   MVar<BufVec> writer_;
   // Only the service lock holder touches work_.  Swapping it with writer_
   // returns the drained batch's capacity to producers.
   BufVec work_;
+  // Set by CoroPollImpl::close(): reset and close this fd once the last
+  // reference (a write worker's) is dropped.
+  RefPtr<DestroyInhibit> close_cp_{nullptr};
+  UniqueFd close_fd_;
 
   class Service;
+  friend class CoroPollImpl;
 };
 
 struct BufHolder {
@@ -320,15 +321,13 @@ public:
   // required to remove any epoll events.  If you don't call reset,
   // there could still be epoll events registered, or if you called
   // poison(), the file descriptor number could still be poisoned when
-  // it is recycled by another socket.
-  void reset(BorrowedFd fd);
+  // it is recycled by another socket.  Returns the fd's WriteBuffer,
+  // if it had one.
+  RefPtr<WriteBuffer> reset(BorrowedFd fd);
 
-  // Reset and close a file descriptor
-  void close(BorrowedFd fd)
-  {
-    reset(fd);
-    ::close(fd.get());
-  }
+  // Reset and close a file descriptor.  If a write worker still holds
+  // its WriteBuffer, the worker closes the fd once it finishes.
+  void close(BorrowedFd fd);
 
   // The generation number (if non-zero) changes every time a file
   // descriptor is recycled.  If a file descriptor is in a reset state

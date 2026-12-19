@@ -33,9 +33,6 @@ namespace detail {
 Errno
 WriteBuffer::Service::write(BufVec &work)
 {
-  auto closed = wb_->closed_.take();
-  if (*closed)
-    return EBADF;
   tok_ = cp_->write_clear(fd_);
   auto res = work.write(fd_);
   if (res) {
@@ -88,6 +85,25 @@ WriteBuffer::Service::worker(Service self)
     if (!self.work_needed())
       co_return;
     self.get_work();
+  }
+}
+
+WriteBuffer::~WriteBuffer()
+{
+  if (close_fd_)
+    static_cast<CoroPollImpl *>(close_cp_.get())->reset(close_fd_);
+}
+
+void
+CoroPollImpl::close(BorrowedFd fd)
+{
+  UniqueFd ufd(fd.get());
+  // Until the worker is done, keep the fd number from being recycled,
+  // and poison it so the worker stops at its next write_wait.
+  if (auto w = reset(fd); w && w->refcount() > 1) {
+    poison(fd);
+    w->close_cp_ = *this;
+    w->close_fd_ = std::move(ufd);
   }
 }
 
