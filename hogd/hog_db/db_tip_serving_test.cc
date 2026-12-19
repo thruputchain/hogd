@@ -11,8 +11,11 @@
 
 #include <chrono>
 #include <cstddef>
+#include <cstdlib>
 #include <memory>
+#include <string>
 #include <thread>
+#include <tuple>
 #include <utility>
 
 #include "consensus.hh"
@@ -26,8 +29,10 @@
 #include "hogd/hog_db/hog_types.h"
 #include "hogd/hog_db/rpc_context.h"
 #include "hogd/hog_db/rpc_from_exec.h"
+#include "hogd/hog_db/status.h"
 #include "hogd/ramdb/db.h"
 #include "hogd/ramdb/db_status.h"
+#include "x23/tests/death_test.h"
 
 namespace hogd {
 namespace {
@@ -188,6 +193,35 @@ TEST_F(DbTipServingTest, WokenReaderRefusesWhenItsSlotWasTaken)
   releaser.join();
 
   EXPECT_EQ(res.error(), RPCError::kRPCBadBlockID);
+}
+
+// A tip write that fails once the tip is published must stop the process
+// rather than leave a published tip that is not durable.
+TEST(DbTipServingDeathTest, FailedTipWriteStops)
+{
+  ErrnoStatus<Directory> dir = Directory::open_temporary();
+  ASSERT_TRUE(dir.has_value());
+  X23_EXPECT_DEATH(
+      {
+        DBStatus<std::unique_ptr<Database>> db =
+            Database::open(dir->get_path(),
+                           Database::estimate_heap_size(kTestRamBytes), 0,
+                           /*log_file_size_threshold=*/0);
+        CHECK(db.has_value());
+        RPCContext ctx(HogDbDAO(RAMDB(std::move(*db))), nullptr);
+        // The log writer commits, then fails to start 1.log over this.
+        CHECK(Directory::open(dir->get_path() + "/1.log").has_value());
+        CHECK(ctx.get_db().write_dbtip(DbTip{}).has_value());
+        std::ignore = ctx.get_db().commit();
+        CHECK(!ctx.get_db().commit().has_value());
+
+        ConsensusValue value{};
+        value.proposal_header.block_height = 0;
+        HogDbStatus<void> ret =
+            ctx.update_dbtip(BlockTXID{1}, value, StorageLongHash{});
+        std::_Exit(ret.has_value() ? 0 : 1);
+      },
+      "published tip is not durable");
 }
 
 } // namespace
