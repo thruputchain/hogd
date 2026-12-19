@@ -765,9 +765,18 @@ Scheduler::add_txs_helper(const SignedTransaction &tx,
     // vetted submission of the missing one would displace the other, and
     // validation would report that one missing next. With every supplied
     // encoding kept, validation resolves them all and the executors reject
-    // the repeated body's uniquifier. Vetted submissions are authenticated,
-    // so only the body's signers can mint more encodings, and all of them go
-    // when the body expires or commits.
+    // the repeated body's uniquifier. A full set keeps only the encoding being
+    // displaced, so a body's signer cannot grow the cache without bound.
+    auto &signed_tx_hashes = *(*tx_ptr)->signed_tx_hashes;
+    if (signed_tx_hashes.size() >= kMaxSignedEncodingsPerBody &&
+        !signed_tx_hashes.contains(signed_tx_hash)) {
+      for (const SignedTransactionHash &hash : signed_tx_hashes) {
+        if (hash != (*tx_ptr)->signed_tx_hash) {
+          CHECK_EQ(txs_.remove(hash), 1UL);
+        }
+      }
+      signed_tx_hashes = {(*tx_ptr)->signed_tx_hash};
+    }
     auto replacement = std::make_shared<TxValue>(
         TxValue{.tx = tx,
                 .tx_hash = tx_hash,
