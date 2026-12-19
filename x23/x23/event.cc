@@ -50,9 +50,33 @@ WriteBuffer::Service::write(BufVec &work)
 void
 WriteBuffer::Service::dequeue(size_t n)
 {
-  wb_->queued_ -= n;
-  wb_->drained_.rmw([](auto &gen) { ++gen; });
-  wb_->drained_.broadcast(&cp_->pool_);
+  wb_->taken_ += n;
+  if (wb_->drainers_) {
+    wb_->drained_.rmw([](auto &gen) { ++gen; });
+    wb_->drained_.broadcast(&cp_->pool_);
+  }
+}
+
+Async<Errno>
+WriteBuffer::drain(CoroPoll &cp, BorrowedFd fd, size_t limit)
+{
+  // Register before reading taken_: a writer that misses us has
+  // already updated it, and poisoned the fd if it gave up.
+  ++drainers_;
+  Defer _done([this] { --drainers_; });
+  for (;;) {
+    auto gen = drained_.load();
+    const size_t taken = taken_;
+    const size_t queued = appended_.load(std::memory_order_relaxed) - taken;
+    if (cp.poisoned(fd))
+      co_return EBADF;
+    if (queued <= limit)
+      co_return 0;
+    // Bytes dwrite delayed have no writer to wake us.
+    if (Errno err = flush(cp, fd))
+      co_return err;
+    co_await drained_.wait(gen);
+  }
 }
 
 Errno
@@ -279,30 +303,6 @@ CoroPoll::dwrite(BorrowedFd fd, Buf data)
   if (w->waiting_for_read_)
     return w->flush(*this, fd);
   return 0;
-}
-
-MaybeAsync<Errno>
-CoroPoll::drain(BorrowedFd fd, size_t limit)
-{
-  auto w = get_writer(fd);
-  if (!w)
-    return EBADF;
-  if (w->queued_ <= limit)
-    return 0;
-  return [](CoroPoll &cp, BorrowedFd fd, size_t limit,
-            RefPtr<detail::WriteBuffer> w) -> Async<Errno> {
-    for (;;) {
-      auto gen = w->drained_.load();
-      if (cp.poisoned(fd))
-        co_return EBADF;
-      if (w->queued_ <= limit)
-        co_return 0;
-      // Bytes dwrite delayed have no writer to wake us.
-      if (Errno err = w->flush(cp, fd))
-        co_return err;
-      co_await w->drained_.wait(gen);
-    }
-  }(*this, fd, limit, std::move(w));
 }
 
 Async<std::expected<void, Errno>>
