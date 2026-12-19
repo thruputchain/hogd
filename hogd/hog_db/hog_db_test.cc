@@ -215,6 +215,12 @@ protected:
     }
     return *count;
   }
+
+  // The before or after side of a change that creates or deletes the row.
+  static HogDbStatus<DBItem> absent_item()
+  {
+    return HogDbError(HogDbCode::kNotFound);
+  }
 };
 
 namespace {
@@ -5593,16 +5599,6 @@ TEST_F(HogDbTest, ContractRefcountSumsConcurrentDeltas)
 
 // ContractRefcountInvariant compares, per code hash, how a block moved the
 // number of metadata rows naming it with how it moved its refcount row.
-namespace {
-
-HogDbStatus<DBItem>
-absent_item()
-{
-  return HogDbError(HogDbCode::kNotFound);
-}
-
-} // namespace
-
 TEST_F(HogDbTest, ContractRefcountInvariantMatchesCountedDeployments)
 {
   auto hash = make_test_deployed_hash("invariant counted", 32);
