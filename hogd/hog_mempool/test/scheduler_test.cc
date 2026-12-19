@@ -36,6 +36,7 @@
 #include "types.hh"
 #include "x23/async.h"
 #include "x23/corosync.h"
+#include "x23/serialize.h"
 #include "x23/tests/death_test.h"
 #include "x23/vec.h"
 #include "x23/x23.h"
