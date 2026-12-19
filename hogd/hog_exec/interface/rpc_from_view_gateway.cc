@@ -33,6 +33,7 @@
 #include "sched_exec.hh"
 #include "syscall_error.hh"
 #include "transaction.hh"
+#include "transaction_trace.hh"
 #include "types.hh"
 #include "view.hh"
 #include "view_gateway.hh"
@@ -67,8 +68,10 @@ make_view_database_identifier(std::string const &db_executor_address)
 
 ViewGatewayRpc::ViewGatewayRpc(std::string const &db_executor_address,
                                std::string const &event_host,
-                               std::uint16_t event_exec_port)
-  : db_proxy_(make_view_database_identifier(db_executor_address)),
+                               std::uint16_t event_exec_port,
+                               TracedViews traced_views)
+  : traced_views_(traced_views),
+    db_proxy_(make_view_database_identifier(db_executor_address)),
     event_server_proxy_(x23::HostPort{event_host, event_exec_port})
 {
   refresh_thread_ = std::jthread(
@@ -96,7 +99,36 @@ ViewGatewayRpc::viewgateway_view(TransactionViewQuery query)
   // local once the frame went away.
   co_await default_threadpool().bg();
   query = normalize_public_view_query(std::move(query));
-  co_return co_await run_view_with_retries(query);
+  co_return co_await run_view_with_retries(query, /*trace=*/nullptr);
+}
+
+x23::Async<ViewGatewayTracedResult>
+ViewGatewayRpc::viewgateway_view_traced(TransactionViewQuery query)
+{
+  using enum ViewGatewayOutcome;
+  if (traced_views_ == TracedViews::kRefused) {
+    co_return ViewGatewayTracedResult(ViewGatewayTracingUnavailable);
+  }
+  // Off the RPC reader, as in viewgateway_view.
+  co_await default_threadpool().bg();
+  query = normalize_public_view_query(std::move(query));
+  InvocationFrameTrace trace;
+  ViewGatewayResult view = co_await run_view_with_retries(query, &trace);
+  ViewGatewayTracedResult result(view.outcome());
+  switch (view.outcome()) {
+  case ViewGatewayOk:
+    result.payload().view = std::move(view.payload());
+    result.payload().trace = std::move(trace);
+    break;
+  case ViewGatewayInvalidInput:
+    result.error_code() = view.error_code();
+    break;
+  case ViewGatewayAbandoned:
+  case ViewGatewayInternalError:
+  case ViewGatewayTracingUnavailable:
+    break;
+  }
+  co_return result;
 }
 
 x23::Async<ViewGatewayBatchResult>
@@ -152,7 +184,8 @@ ViewGatewayRpc::run_batch_attempt(ViewGatewayBatchQuery const &query,
       co_return ViewGatewayBatchResult(
           Outcome::ViewGatewayBatchDeadlineExceeded);
     }
-    auto result = co_await run_view_attempt(call, state.tip, state);
+    auto result =
+        co_await run_view_attempt(call, state.tip, state, /*trace=*/nullptr);
     switch (result.outcome()) {
     case ViewGatewayOutcome::ViewGatewayAbandoned:
       co_return ViewGatewayBatchResult(Outcome::ViewGatewayBatchAbandoned);
@@ -162,6 +195,8 @@ ViewGatewayRpc::run_batch_attempt(ViewGatewayBatchQuery const &query,
       co_return ViewGatewayBatchResult(Outcome::ViewGatewayBatchInvalidRequest);
     case ViewGatewayOutcome::ViewGatewayOk:
       break;
+    case ViewGatewayOutcome::ViewGatewayTracingUnavailable:
+      panic("viewgateway: an untraced view reported tracing unavailable");
     }
     auto &payload = result.payload();
     TransactionViewResult call_result{.output = std::move(payload.output),
@@ -500,7 +535,8 @@ ViewGatewayRpc::rotate_view_state(BlockID stale_block_id)
 }
 
 x23::Async<ViewGatewayResult>
-ViewGatewayRpc::run_view_with_retries(TransactionViewQuery const &query)
+ViewGatewayRpc::run_view_with_retries(TransactionViewQuery const &query,
+                                      InvocationFrameTrace *trace)
 {
   for (std::uint32_t attempt = 0; attempt < kMaxViewAttempts; ++attempt) {
     if (shutdown_flag_.load(std::memory_order_relaxed)) {
@@ -515,7 +551,7 @@ ViewGatewayRpc::run_view_with_retries(TransactionViewQuery const &query)
 
     BlockID state_block_id = state->get().block_id;
     ViewGatewayResult result =
-        co_await run_view_attempt(query, state->get().tip, state->get());
+        co_await run_view_attempt(query, state->get().tip, state->get(), trace);
     bool const abandoned =
         result.outcome() == ViewGatewayOutcome::ViewGatewayAbandoned;
     // Rotate while still holding the stale state, then release it.
@@ -543,7 +579,8 @@ ViewGatewayRpc::run_view_with_retries(TransactionViewQuery const &query)
 
 x23::Async<ViewGatewayResult>
 ViewGatewayRpc::run_view_attempt(TransactionViewQuery const &query,
-                                 DbTip const &tip, ViewState &view_state)
+                                 DbTip const &tip, ViewState &view_state,
+                                 InvocationFrameTrace *trace)
 {
   // A public caller's gas is a claim on this server's workers, so it is capped
   // by the chain's per-transaction maximum. Refused rather than clamped, as a
@@ -578,7 +615,7 @@ ViewGatewayRpc::run_view_attempt(TransactionViewQuery const &query,
                                   params),
       PerTransactionEventServerProxy(event_server_proxy_, view_state.block_id,
                                      std::numeric_limits<TransactionID>::max()),
-      query, *context, {});
+      query, *context, {}, trace);
   co_return view_gateway_result_from_raw_view_result(
       tip.value.proposal_header.block_height, std::move(raw));
 }

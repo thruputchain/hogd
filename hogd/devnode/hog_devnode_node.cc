@@ -614,7 +614,8 @@ HogDevnodeNode::HogDevnodeNode(
 
     view_gateway_server_ = std::make_unique<ViewGatewayServer>(
         format_advertised_address(bind_host_, db_executor_server_->port()),
-        bind_host_, event_exec_server_.port());
+        bind_host_, event_exec_server_.port(),
+        ViewGatewayRpc::TracedViews::kServed);
     view_gateway_server_->start_server(make_bind_host_port(bind_host_,
                                                            /*port=*/0));
 

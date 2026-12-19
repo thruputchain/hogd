@@ -173,7 +173,13 @@ public:
   TxEmissions extract_most_recent_frame_emissions();
 
   void enable_tracing();
+  // Traces the next frame started, as the trace's root, and the frames it
+  // invokes. Frames already on the stack are not traced.
+  void enable_tracing_from_next_frame();
   InvocationFrameTrace const *get_trace() const;
+  // Moves the trace out once its root frame has finished; null if tracing was
+  // not enabled.
+  std::unique_ptr<InvocationFrameTrace> extract_trace();
 
   void start_syscall_trace(SyscallNo syscall_number,
                            GasAmount current_gas_remaining);
@@ -543,6 +549,8 @@ private:
   PerTransactionEventServerProxy event_server_proxy_;
   InvocationFrameStack invocation_frame_stack_;
   std::unique_ptr<InvocationFrameTrace> invocation_frame_trace_;
+  // Stack depth of the trace's root frame.
+  std::size_t traced_root_depth_ = 0;
 #if HOGD_RV32_STACK_USAGE_ENABLED
   std::vector<Rv32StackUsageRecord> rv32_stack_usage_;
 #endif
