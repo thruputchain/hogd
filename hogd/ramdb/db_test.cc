@@ -888,6 +888,54 @@ TEST_F(DatabaseTest, RecoveryRejectsLengthHidingItsCommit)
   EXPECT_EQ(log_size(), *size);
 }
 
+// A deletion that removes the end of a record and its commit leaves the next
+// batch inside the record's length; recovery must not truncate it away.
+TEST_F(DatabaseTest, RecoveryRejectsExcisedCommit)
+{
+  const std::string safe = "safe", later = "later", value = "value";
+  const std::string middle(512, 'm');
+  ASSERT_TRUE(db_->put(std::as_bytes(std::span(safe)), 0,
+                       std::as_bytes(std::span(value))));
+  ASSERT_TRUE(db_->sync());
+  ASSERT_TRUE(db_->put(std::as_bytes(std::span(middle)), 0,
+                       std::as_bytes(std::span(middle))));
+  ASSERT_TRUE(db_->sync());
+  ErrnoStatus<off_t> middle_end = // NOLINT(misc-include-cleaner)
+      log_size();
+  ASSERT_TRUE(static_cast<bool>(middle_end));
+  ASSERT_TRUE(db_->put(std::as_bytes(std::span(later)), 0,
+                       std::as_bytes(std::span(value))));
+  ASSERT_TRUE(db_->sync());
+  db_.reset();
+  ErrnoStatus<off_t> size = log_size(); // NOLINT(misc-include-cleaner)
+  ASSERT_TRUE(static_cast<bool>(size));
+
+  // Delete the middle commit and as many payload bytes before it as the last
+  // batch holds, so the last batch ends where the middle record's length does.
+  {
+    ErrnoStatus<File> f = dir_.openat("0.log", O_RDWR);
+    ASSERT_TRUE(static_cast<bool>(f));
+    std::vector<std::byte> wal(static_cast<size_t>(*size));
+    ASSERT_TRUE(static_cast<bool>(read_full(*f, std::span(wal))));
+    const auto commit_bytes =
+        static_cast<off_t>(sizeof(ItemHeader) + sizeof(uint32_t));
+    const off_t cut = // NOLINT(misc-include-cleaner)
+        *middle_end - commit_bytes - (*size - *middle_end);
+    wal.erase(wal.begin() + cut, wal.begin() + *middle_end);
+    ASSERT_TRUE(static_cast<bool>(f->lseek(0, SEEK_SET)));
+    ASSERT_TRUE(static_cast<bool>(write_full(*f, std::span(wal))));
+    ASSERT_TRUE(
+        static_cast<bool>(f->ftruncate(static_cast<off_t>(wal.size()))));
+  }
+  ErrnoStatus<off_t> excised = log_size(); // NOLINT(misc-include-cleaner)
+  ASSERT_TRUE(static_cast<bool>(excised));
+
+  DBStatus<void> ret = open_db();
+  ASSERT_FALSE(static_cast<bool>(ret));
+  EXPECT_EQ(ret.error(), DBCode::kCorruption);
+  EXPECT_EQ(log_size(), *excised);
+}
+
 // The same, for a corrupt record that a snapshot covers, so recovery skips it.
 TEST_F(DatabaseTest, RecoveryRejectsSkippedLengthHidingLaterCommits)
 {

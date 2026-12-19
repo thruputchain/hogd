@@ -207,33 +207,33 @@ static_assert(offsetof(SafeItemHeader, lsn) == offsetof(ItemHeader, lsn));
 static_assert(offsetof(SafeItemHeader, _padding_garbage_next_pointer) ==
               offsetof(ItemHeader, next));
 
-// commit_follows returns true if the kBigItemThreshold bytes of f from off
-// hold a commit record for cur_lsn, as DiskWriter writes it.
+// commit_follows returns true if the kBigItemThreshold bytes of f from off hold
+// a commit record for cur_lsn or for a later LSN whose commit could fit there.
 inline ErrnoStatus<bool>
 commit_follows(const File &f, off_t off, // NOLINT(misc-include-cleaner)
                uint64_t cur_lsn)
 {
-  std::vector<std::byte> tail(kBigItemThreshold);
-  size_t len = 0;
+  auto end = f.lseek(0, SEEK_END); // NOLINT(misc-include-cleaner)
+  if (!end)
+    return end.error();
   auto seeked = f.lseek(off, SEEK_SET); // NOLINT(misc-include-cleaner)
   if (!seeked)
     return seeked.error();
-  while (len < tail.size()) {
-    ErrnoStatus<size_t> n = f.read(std::span(tail).subspan(len));
-    if (!n)
-      return n.error();
-    if (*n == 0)
-      break;
-    len += *n;
-  }
+  std::vector<std::byte> tail(
+      std::min(static_cast<size_t>(*end - off), kBigItemThreshold));
+  if (ErrnoStatus<void> ret = read_full(f, std::span(tail)); !ret)
+    return ret.error();
 
-  for (size_t at = 0; at + sizeof(SafeItemHeader) <= len; ++at) {
+  constexpr size_t kMaxCommits =
+      kBigItemThreshold / (sizeof(ItemHeader) + sizeof(uint32_t));
+  for (size_t at = 0; at + sizeof(SafeItemHeader) <= tail.size(); ++at) {
     SafeItemHeader hdr;
     std::ranges::copy(std::span(tail).subspan(at, sizeof(hdr)),
                       writable_byte_view(hdr).begin());
     if (hdr.storage == std::to_underlying(ItemStorage::kCommit) &&
         hdr.key_len == sizeof(uint32_t) && hdr.value_len == 0 &&
-        hdr._padding_garbage_next_pointer == 0 && hdr.lsn == cur_lsn)
+        hdr._padding_garbage_next_pointer == 0 && hdr.lsn >= cur_lsn &&
+        hdr.lsn - cur_lsn < kMaxCommits)
       return true;
   }
   return false;
@@ -558,7 +558,7 @@ eof:
       return DBError(DBCode::kCorruption);
     }
     if (*hidden) {
-      error("{} has a commit for lsn {} past offset {}, after "
+      error("{} has a commit at or after lsn {} past offset {}, after "
             "uncommitted records at offset {}",
             file.path_, cur_lsn, header_end, uncommitted_off);
       return DBError(DBCode::kCorruption);
