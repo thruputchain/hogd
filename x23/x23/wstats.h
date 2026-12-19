@@ -43,6 +43,8 @@ enum WStat : size_t {
   kWsReadAttempts,
   kWsReadEagains,
   kWsReadBytes,
+  kWsRepliesRecv,
+  kWsCallsRecv,
   kWsMaxWorkBytes,
   kWsMaxWorkIovs,
   kWsCount,
@@ -56,6 +58,7 @@ inline constexpr std::array<const char *, kWsCount> kWStatNames{
     "writev_iovs",   "writev_bytes",  "writev_partial", "eagains",
     "writev_ns",     "append_ns",     "dwrites", "dwrite_flush_now",
     "awrites", "read_attempts", "read_eagains", "read_bytes",
+    "replies_recv", "calls_recv",
     "max_work_bytes", "max_work_iovs",
 };
 

@@ -192,6 +192,7 @@ RpcStreamImpl::reader(SLOC_ARG0)
       break;
     }
     if (msg.body.mtype() == REPLY) {
+      wstats().add(kWsRepliesRecv);
       auto cs = cstate_.take();
       auto cb = cs->xidmap_.take(msg.xid);
       if (!cb)
@@ -205,6 +206,7 @@ RpcStreamImpl::reader(SLOC_ARG0)
       cb(RecordRef{whole ? whole : in.chunk(), b});
     }
     else if (msg.body.mtype() == CALL) {
+      wstats().add(kWsCallsRecv);
       rpc_msg res;
       if (RpcService *s = srvmap_.lookup(msg, &res)) {
         auto awaitable = s->serve(msg, {b.subspan(hdrbytes), bufend});
