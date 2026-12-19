@@ -205,9 +205,8 @@ RpcStreamImpl::reader(SLOC_ARG0)
       cb(RecordRef{whole ? whole : in.chunk(), b});
     }
     else if (msg.body.mtype() == CALL) {
-      // Answer no more calls while a peer leaves a record's worth of
-      // replies unread.  A stream with clients must keep reading
-      // replies, or two peers calling each other could deadlock.
+      // Wait while a peer leaves a record's worth of replies unread.
+      // Streams with clients must keep reading replies, so skip it.
       if (!nclients_ && co_await cp_->drain(fd_, max_message_size)) {
         fail();
         co_return;
