@@ -81,6 +81,18 @@ ERC20BasicAuthExperimentState::initialize_wallets(
   }
 }
 
+const AuthClaim &
+ERC20BasicAuthExperimentState::self_auth_claim()
+{
+  static const AuthClaim claim = [] {
+    AuthClaim c(AuthClaimType::kSourceAddressAuthData);
+    c.source_address_claim().allowed_keys = 1 << 0;
+    c.source_address_claim().required_weight = 1;
+    return c;
+  }();
+  return claim;
+}
+
 void
 ERC20BasicAuthExperimentState::add_signature(SignedTransaction &tx,
                                              size_t wallet_index) const
@@ -106,13 +118,6 @@ ERC20BasicAuthExperimentState::generate_experiment()
   using erc20_meta = ContractTraitMeta<itc_erc20::ERC20>;
   using wallet_meta =
       ContractTraitMeta<simple_wallet_authclaim::SimpleWalletAuthClaim>;
-
-  const static AuthClaim self_auth_claim = [] {
-    AuthClaim claim(AuthClaimType::kSourceAddressAuthData);
-    claim.source_address_claim().allowed_keys = 1 << 0;
-    claim.source_address_claim().required_weight = 1;
-    return claim;
-  }();
 
   auto erc20_contract = erc20_meta::load_rv32();
   auto wallet_contract = wallet_meta::load_rv32();
@@ -185,7 +190,7 @@ ERC20BasicAuthExperimentState::generate_experiment()
                     Uniquifier{.block_expiry_height =
                                    make_init_mint_expiry_height(i - 1),
                                .nonce = i},
-                .auth_claim = self_auth_claim,
+                .auth_claim = self_auth_claim(),
             },
     };
     add_signature(tx, 0);
@@ -217,13 +222,6 @@ x23::Async<LoadgenStatus<LoadgenExtension>>
 ERC20BasicAuthExperimentState::extend_experiment(
     uint64_t num_txs, BlockHeight expiry_height) const
 {
-  const static AuthClaim self_auth_claim = [] {
-    AuthClaim claim(AuthClaimType::kSourceAddressAuthData);
-    claim.source_address_claim().allowed_keys = 1 << 0;
-    claim.source_address_claim().required_weight = 1;
-    return claim;
-  }();
-
   if (!check_config_valid()) {
     co_return LoadgenError{LoadgenRPCError::kLoadgenRPCErrorInvalidConfig};
   }
@@ -296,7 +294,7 @@ ERC20BasicAuthExperimentState::extend_experiment(
                               .uniquifier = Uniquifier{.block_expiry_height =
                                                            expiry_height,
                                                        .nonce = base_nonce + j},
-                              .auth_claim = self_auth_claim},
+                              .auth_claim = self_auth_claim()},
         };
         add_signature(work_txs[j], sender);
       }

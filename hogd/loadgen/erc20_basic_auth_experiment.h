@@ -3,6 +3,7 @@
 #include <cassert>
 #include <vector>
 
+#include "auth_claim.hh"
 #include "hogd/base/types.h"
 #include "hogd/loadgen/experiment_state.h"
 #include "hogd/loadgen/status.h"
@@ -46,6 +47,8 @@ private:
     ContractAddress address;
     SHA256Hash initial_nonce;
   };
+
+  static const AuthClaim &self_auth_claim();
 
   void add_signature(SignedTransaction &tx, size_t wallet_index) const;
 
