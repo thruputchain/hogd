@@ -10,6 +10,7 @@
 #include <bit>
 #include <cassert>
 #include <cstddef>
+#include <exception>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -427,6 +428,22 @@ ScalableMap::modify_locked(
     }
   }
   return false;
+}
+
+// panic() is not noexcept; a throw while it formats still terminates.
+// NOLINTNEXTLINE(bugprone-exception-escape)
+void
+ScalableMap::notify_mutation(ItemHeader *item) noexcept
+{
+  if (!mutation_cb_)
+    return;
+  try {
+    mutation_cb_(item);
+  } catch (const std::exception &e) {
+    panic("mutation callback threw after the log append: {}", e.what());
+  } catch (...) {
+    panic("mutation callback threw after the log append");
+  }
 }
 
 void

@@ -2010,7 +2010,7 @@ TEST(ScalableMapDeathTest, ThrowAfterLogAppendIsNotCommitted)
           DBStatus<uint64_t> committed = s.dw.sync();
           std::_Exit(committed ? 0 : 1);
         },
-        "bad_alloc");
+        "mutation callback threw after the log append");
 
     MapStack s(*dir, 16 * kLogletRegionSize, /*mutex_order=*/0,
                /*bucket_order=*/0);

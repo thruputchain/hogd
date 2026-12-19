@@ -192,12 +192,7 @@ private:
 
   // notify_mutation runs mutation_cb_, if set. The change is already in the
   // log, so a throw must stop the process rather than leave memory behind it.
-  // NOLINTNEXTLINE(bugprone-exception-escape): terminating is the intent.
-  void notify_mutation(ItemHeader *item) noexcept
-  {
-    if (mutation_cb_)
-      mutation_cb_(item);
-  }
+  void notify_mutation(ItemHeader *item) noexcept;
 
   // acquire_bucket uses the hash of the key to return the appropriate lock
   // (with it held), bucket, and item counter.
