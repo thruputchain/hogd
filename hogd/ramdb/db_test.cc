@@ -843,7 +843,7 @@ log_size(const Directory &dir)
 }
 
 // flip_length_bit sets bit 14 of the value length of the record at off, which
-// makes a 512-byte value run past the end of a short log.
+// makes a short record run past the end of a short log.
 void
 flip_length_bit(const Directory &dir, off_t off) // NOLINT(misc-include-cleaner)
 {
@@ -861,24 +861,20 @@ flip_length_bit(const Directory &dir, off_t off) // NOLINT(misc-include-cleaner)
 } // namespace
 
 // A corrupt record length that runs past the end of the last log must not
-// pass for a torn tail when committed records follow it.
-TEST_F(DatabaseTest, RecoveryRejectsLengthHidingLaterCommits)
+// pass for a torn tail when it hides the record's own commit.
+TEST_F(DatabaseTest, RecoveryRejectsLengthHidingItsCommit)
 {
   const std::string safe = "safe", later = "later", value = "value";
-  const std::string middle(512, 'm');
   ASSERT_TRUE(db_->put(std::as_bytes(std::span(safe)), 0,
                        std::as_bytes(std::span(value))));
   ASSERT_TRUE(db_->sync());
-  const off_t middle_off = log_size(dir_); // NOLINT(misc-include-cleaner)
-  ASSERT_TRUE(db_->put(std::as_bytes(std::span(middle)), 0,
-                       std::as_bytes(std::span(middle))));
-  ASSERT_TRUE(db_->sync());
+  const off_t later_off = log_size(dir_); // NOLINT(misc-include-cleaner)
   ASSERT_TRUE(db_->put(std::as_bytes(std::span(later)), 0,
                        std::as_bytes(std::span(value))));
   ASSERT_TRUE(db_->sync());
   db_.reset();
   const off_t size = log_size(dir_); // NOLINT(misc-include-cleaner)
-  flip_length_bit(dir_, middle_off);
+  flip_length_bit(dir_, later_off);
 
   const size_t heap_size =
       Database::estimate_heap_size(kInsertions * 2, kKeySize, kValueSize);
