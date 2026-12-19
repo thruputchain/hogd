@@ -26,6 +26,7 @@
 #include "hogd/base/bits.h"
 #include "hogd/base/io.h"
 #include "hogd/base/log.h"
+#include "hogd/base/os.h"
 #include "hogd/base/random_bytes.h"
 #include "hogd/base/span.h"
 #include "hogd/base/status.h"
