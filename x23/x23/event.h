@@ -33,6 +33,7 @@
 #include <x23/sockio.h>
 #include <x23/testlock.h>
 #include <x23/threadpool.h>
+#include <x23/wstats.h>
 #include <x23/uiobuf.h>
 #include <x23/utility.h>
 #include <x23/vec.h>
@@ -688,6 +689,9 @@ private:
     wb_->want_write_ = false;
     x23assert(wb_->work_.empty());
     wb_->writer_->swap(wb_->work_);
+    wstats().add(kWsGetWorks);
+    wstats().max(kWsMaxWorkBytes, wb_->work_.nbytes());
+    wstats().max(kWsMaxWorkIovs, wb_->work_.to_vec().size());
   }
   Errno write(BufVec &work);
   static Detached worker(Service self);

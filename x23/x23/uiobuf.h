@@ -21,6 +21,8 @@
 #include <x23/fileio.h>
 #include <x23/utility.h>
 #include <x23/vec.h>
+#include <x23/wstats.h>
+#include <ctime>
 
 namespace x23 {
 
@@ -184,6 +186,8 @@ struct BufVec {
   void clear()
   {
     data_.clear();
+    for (auto &s : storage_)
+      recycle(s.bytes_);
     storage_.clear();
     nconsumed_ = 0;
     nbytes_ = 0;
@@ -196,6 +200,7 @@ struct BufVec {
     using std::swap;
     swap(storage_, other.storage_);
     swap(data_, other.data_);
+    swap(spare_, other.spare_);
     swap(nconsumed_, other.nconsumed_);
     swap(nbytes_, other.nbytes_);
   }
@@ -208,14 +213,32 @@ struct BufVec {
     const size_t nbytes = b.size() - offset;
     if (!nbytes)
       return;
+    auto &ws = wstats();
+    ws.add(kWsSmallAppends);
+    ws.add(kWsSmallBytes, nbytes);
     if (storage_.empty()) {
-      storage_.emplace_back().bytes_.reserve(std::max(kStagingSize, nbytes));
+      auto &bytes = storage_.emplace_back().bytes_;
+      bytes.swap(spare_);
+      if (bytes.capacity())
+        ws.add(kWsSpareHits);
+      else {
+        ws.add(kWsStagingAllocs);
+        ws.add(kWsStagingAllocBytes, std::max(kStagingSize, nbytes));
+      }
+      const uint64_t ws_t0 = wstats_now_ns();
+      bytes.reserve(std::max(kStagingSize, nbytes));
+      ws.add(kWsAppendNs, wstats_now_ns() - ws_t0);
     }
     else if (storage_.back().room() < nbytes) {
       // Read the capacity before emplace_back() changes back().
       const size_t cap = storage_.back().bytes_.capacity();
+      ws.add(kWsStagingAllocs);
+      ws.add(kWsStagingAllocBytes,
+             std::max(nbytes, std::min(kMaxStagingSize, 2 * cap)));
+      const uint64_t ws_t0 = wstats_now_ns();
       storage_.emplace_back().bytes_.reserve(
           std::max(nbytes, std::min(kMaxStagingSize, 2 * cap)));
+      ws.add(kWsAppendNs, wstats_now_ns() - ws_t0);
     }
     Storage &back = storage_.back();
     auto *p = back.copy(b.data() + offset, nbytes);
@@ -232,6 +255,7 @@ struct BufVec {
                 data_.back().iov_len) {
       back.iovnum_ = iovnum() - 1;
       data_.back().iov_len += nbytes;
+      ws.add(kWsCoalesces);
     }
     else {
       back.iovnum_ = iovnum();
@@ -248,6 +272,8 @@ struct BufVec {
       append(BufView(b), offset);
       return;
     }
+    wstats().add(kWsLargeAppends);
+    wstats().add(kWsLargeBytes, b.size() - offset);
     size_t backroom = 0;
     if (!storage_.empty())
       backroom = storage_.back().room();
@@ -288,8 +314,10 @@ struct BufVec {
       return;
     }
     size_t nfree = 0, e = storage_.size();
-    while (nfree < e && storage_[nfree].iovnum_ < nconsumed_)
+    while (nfree < e && storage_[nfree].iovnum_ < nconsumed_) {
+      recycle(storage_[nfree].bytes_);
       ++nfree;
+    }
     storage_.pop_front(nfree);
   }
 
@@ -298,11 +326,26 @@ struct BufVec {
     using enum IoResult;
     while (!data_.empty()) {
       auto iov{to_vec()};
+      auto &ws = wstats();
+      const uint64_t ws_t0 = wstats_now_ns();
+      const size_t ws_before = nbytes_;
       auto n =
           writev(fd.get(), iov.data(), std::min<size_t>(iov.size(), IOV_MAX));
+      const int ws_errno = errno;
+      ws.add(kWsWritevNs, wstats_now_ns() - ws_t0);
+      ws.add(kWsWritevCalls);
+      ws.add(kWsWritevIovs, std::min<size_t>(iov.size(), IOV_MAX));
+      if (n > 0) {
+        ws.add(kWsWritevBytes, size_t(n));
+        if (size_t(n) < ws_before)
+          ws.add(kWsWritevPartial);
+      }
+      errno = ws_errno;
       if (n < 0) {
-        if (errno == EAGAIN)
+        if (errno == EAGAIN) {
+          ws.add(kWsEagains);
           return kAgain;
+        }
         Errno ret;
         debug("writev(fd {}, niov {}): {}", fd.get(), iov.size(), ret);
         clear();
@@ -314,6 +357,18 @@ struct BufVec {
   }
 
 private:
+  // Keep one small staging buffer without retaining large RPC payloads.
+  Buf spare_;
+
+  void recycle(Buf &bytes)
+  {
+    if (!spare_.capacity() && bytes.capacity() == kStagingSize) {
+      bytes.clear();
+      bytes.swap(spare_);
+      wstats().add(kWsRecycles);
+    }
+  }
+
   size_t iovnum() const { return nconsumed_ + data_.size(); }
 };
 

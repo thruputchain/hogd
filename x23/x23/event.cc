@@ -25,6 +25,7 @@
 #include "x23/uiobuf.h"
 #include "x23/utility.h"
 #include "x23/vec.h"
+#include "x23/wstats.h"
 
 namespace x23 {
 
@@ -50,17 +51,24 @@ Errno
 WriteBuffer::Service::go()
 {
   wb_->want_write_ = true;
-  if (!lk_.try_lock())
+  wstats().add(kWsFlushCalls);
+  if (!lk_.try_lock()) {
+    wstats().add(kWsFlushBusy);
     return 0;
+  }
   get_work();
   auto &work = wb_->work_;
+  if (work.empty())
+    wstats().add(kWsEmptyWorks);
   // Try writing once before allocating coroutine
   if (work.empty() && !work_needed())
     return 0;
   if (auto err = write(work))
     return err;
-  if (!work.empty() || work_needed())
+  if (!work.empty() || work_needed()) {
+    wstats().add(kWsWorkers);
     worker(std::move(*this));
+  }
   return 0;
 }
 
@@ -74,6 +82,8 @@ WriteBuffer::Service::worker(Service self)
   Defer _unlock([&lk = self.lk_] { lk = {}; });
   for (;;) {
     while (!work.empty()) {
+      if (self.tok_)
+        wstats().add(kWsWriteWaits);
       if (self.tok_ && co_await self.cp_->write_wait(self.tok_)) {
         work.clear();
         co_return;
