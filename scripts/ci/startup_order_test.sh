@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # Launch the full set of node binaries on localhost in a deliberately-varied
-# order and assert that no process crashes on startup. No hog_sched, no hogx.
+# order and assert that no process crashes on startup. No hog_sched.
 #
 # Usage: startup_order_test.sh <scenario>
 #   scenarios: mempool-first mempool-middle mempool-last
 #              indexer-before-event event-before-indexer
-#              coordinator-first starve-auth
+#              coordinator-first starve-auth starve-exec starve-db starve-event
 #
 # Env overrides (defaults target the namespace cpp gcc-debug build layout):
 #   BUILD_DIR   build directory holding the C++ binaries (default build/gcc)
@@ -18,7 +18,7 @@ set -Eeuo pipefail
 
 usage() {
   echo "Usage: $0 <scenario>" >&2
-  echo "  scenarios: mempool-first mempool-middle mempool-last indexer-before-event event-before-indexer coordinator-first starve-auth" >&2
+  echo "  scenarios: mempool-first mempool-middle mempool-last indexer-before-event event-before-indexer coordinator-first starve-auth starve-exec starve-db starve-event" >&2
 }
 
 SCENARIO="${1:-}"
@@ -30,23 +30,23 @@ fi
 # Resolve the launch order (space-separated component keys) for the scenario.
 case "$SCENARIO" in
 mempool-first)
-  ORDER=(mempool loadgen hogexec event indexer hogdb auth chuckd)
+  ORDER=(mempool loadgen hog-exec event indexer hog-db auth chuckd)
   ;;
 mempool-last)
-  ORDER=(loadgen hogexec event indexer hogdb auth mempool chuckd)
+  ORDER=(loadgen hog-exec event indexer hog-db auth mempool chuckd)
   ;;
 mempool-middle)
-  ORDER=(loadgen hogexec event mempool indexer hogdb auth chuckd)
+  ORDER=(loadgen hog-exec event mempool indexer hog-db auth chuckd)
   ;;
 indexer-before-event)
-  ORDER=(mempool loadgen hogexec indexer event hogdb auth chuckd)
+  ORDER=(mempool loadgen hog-exec indexer event hog-db auth chuckd)
   ;;
 event-before-indexer)
-  ORDER=(mempool loadgen hogexec event indexer hogdb auth chuckd)
+  ORDER=(mempool loadgen hog-exec event indexer hog-db auth chuckd)
   ;;
 coordinator-first)
   # Reproduction attempt: bring up the mempool hub + loadgen + coordinator
-  # early, but defer the mempool's downstream services (hogexec, hogdb, auth)
+  # early, but defer the mempool's downstream services (hog-exec, hog-db, auth)
   # to the end. The coordinator can then start driving transactions into the
   # mempool before auth/executor/db have connected, so the mempool's
   # schedulercoord_submit_unvetted path forwards an RPC onto a not-yet-ready
@@ -55,7 +55,7 @@ coordinator-first)
   # If that is the order-dependent crash, this scenario fails (mempool aborts
   # with "RPC call on failed file descriptor"). auth is launched last to widen
   # the window.
-  ORDER=(mempool loadgen chuckd event indexer hogexec hogdb auth)
+  ORDER=(mempool loadgen chuckd event indexer hog-exec hog-db auth)
   ;;
 starve-auth)
   # Aggressive reproduction: NEVER start auth. Everything else comes up and the
@@ -67,7 +67,16 @@ starve-auth)
   # the missing auth is fine; a mempool that aborts here is the reproduction.
   # (If the mempool instead blocks until auth registers, every launched proc
   # stays alive and this passes -- telling us the hub gates on downstreams.)
-  ORDER=(mempool loadgen hogexec hogdb event indexer chuckd)
+  ORDER=(mempool loadgen hog-exec hog-db event indexer chuckd)
+  ;;
+starve-exec)
+  ORDER=(mempool loadgen hog-db event indexer auth chuckd)
+  ;;
+starve-db)
+  ORDER=(mempool loadgen hog-exec event indexer auth chuckd)
+  ;;
+starve-event)
+  ORDER=(mempool loadgen hog-exec hog-db indexer auth chuckd)
   ;;
 *)
   echo "unknown scenario: $SCENARIO" >&2
@@ -86,9 +95,9 @@ CHUCKD_BIN="${CHUCKD_BIN:-$BUILD_DIR/chuckd.dev}"
 SCPD_BIN="${SCPD_BIN:-$BUILD_DIR/scpd.dev}"
 SETTLE_SECS="${SETTLE_SECS:-25}"
 # Stagger launches by a few seconds so a service genuinely starts before the
-# next one — the launch order is then the actual wall-clock order, which is
+# next one; the launch order is then the actual wall-clock order, which is
 # what these scenarios are predicated on (e.g. coordinator-first needs the
-# coordinator to truly precede auth/hogexec/hogdb).
+# coordinator to truly precede auth/hog-exec/hog-db).
 STAGGER_SECS="${STAGGER_SECS:-3}"
 IP=127.0.0.1
 
@@ -104,7 +113,6 @@ EXECUTOR_HTTP_PORT=8041
 AUTH_DB_PORT=8050
 AUTH_MEMPOOL_PORT=8051
 AUTH_HTTP_PORT=8052
-INDEXER_EVENT_PORT=8060
 INDEXER_BLOCK_EXPLORER_PORT=8061
 INDEXER_HTTP_PORT=8062
 MEMPOOL_COORDINATOR_PORT=8070
@@ -124,12 +132,12 @@ EVENT_HTTP_PORT=8093
 
 # Binary paths.
 LOADGEN_BIN="$BUILD_DIR/hogd/loadgen/loadgen_server"
-MEMPOOL_BIN="$BUILD_DIR/hogd/mempool/mempool_exec"
-HOGEXEC_BIN="$BUILD_DIR/hogd/hogexec/hogexec"
-EVENT_BIN="$BUILD_DIR/hogd/event/event_exec"
-INDEXER_BIN="$BUILD_DIR/hogd/indexer/indexer_exec"
-HOGDB_BIN="$BUILD_DIR/hogd/hogdb/hogdb"
-AUTH_BIN="$BUILD_DIR/hogd/auth/auth_exec"
+MEMPOOL_BIN="$BUILD_DIR/hogd/hog_mempool/hog-mempool"
+HOG_EXEC_BIN="$BUILD_DIR/hogd/hog_exec/hog-exec"
+EVENT_BIN="$BUILD_DIR/hogd/hog_event/hog-event"
+INDEXER_BIN="$BUILD_DIR/hogd/hog_indexer/hog-indexer"
+HOG_DB_BIN="$BUILD_DIR/hogd/hog_db/hog-db"
+AUTH_BIN="$BUILD_DIR/hogd/hog_auth/hog-auth"
 CHUCKD_CONFIG="$REPO_ROOT/scripts/config-chuckd.json"
 
 WORK_DIR="$(mktemp -d /tmp/startup_order.XXXXXX)"
@@ -182,14 +190,14 @@ launch() {
     ;;
   mempool)
     spawn mempool "$MEMPOOL_BIN" --bind-ip "$IP" --metrics-port "$MEMPOOL_HTTP_PORT" \
-      --network-id 0 --num-db-shards 1 --num-exec-shards 1 \
+      --network-hash 11111111111111111111111111111111 --num-db-shards 1 --num-exec-shards 1 \
       --db-port "$MEMPOOL_DB_PORT" --event-port "$MEMPOOL_EVENT_PORT" \
       --executor-port "$MEMPOOL_EXECUTOR_PORT" --auth-port "$MEMPOOL_AUTH_PORT" \
       --coordinator-port "$MEMPOOL_COORDINATOR_PORT"
     ;;
-  hogexec)
-    spawn hogexec "$HOGEXEC_BIN" --coordinator-addr "$IP:$MEMPOOL_EXECUTOR_PORT" \
-      --bind-ip "$IP" --nthreads 64 --mempool-port "$EXECUTOR_MEMPOOL_PORT" \
+  hog-exec)
+    spawn hog-exec "$HOG_EXEC_BIN" --coordinator-addr "$IP:$MEMPOOL_EXECUTOR_PORT" \
+      --bind-ip "$IP" --mempool-port "$EXECUTOR_MEMPOOL_PORT" \
       --metrics-port "$EXECUTOR_HTTP_PORT"
     ;;
   event)
@@ -201,12 +209,11 @@ launch() {
   indexer)
     spawn indexer "$INDEXER_BIN" --event-addr "$IP:$EVENT_INDEXER_PORT" \
       --db-path "$WORK_DIR/indexer" --bind-ip "$IP" \
-      --event-port "$INDEXER_EVENT_PORT" \
       --block-explorer-port "$INDEXER_BLOCK_EXPLORER_PORT" \
       --metrics-port "$INDEXER_HTTP_PORT"
     ;;
-  hogdb)
-    spawn hogdb "$HOGDB_BIN" --db-path "$WORK_DIR/hogdb.data" --ram-bytes 2000000000 \
+  hog-db)
+    spawn hog-db "$HOG_DB_BIN" --db-path "$WORK_DIR/hog-db.data" --ram-bytes 2000000000 \
       --bind-ip "$IP" --coordinator-addr "$IP:$MEMPOOL_DB_PORT" \
       --executor-port "$DB_EXECUTOR_PORT" --mempool-port "$DB_MEMPOOL_PORT" \
       --auth-port "$DB_AUTH_PORT" --metrics-port "$DB_HTTP_PORT"
@@ -220,7 +227,7 @@ launch() {
     # num-blocks is deliberately huge: the loadgen drives one block per
     # loop iteration on demand (no upfront allocation), so a large count
     # just keeps the bench running well past the settle window. This is a
-    # startup-order test — we want every process up and busy at check time,
+    # startup-order test: we want every process up and busy at check time,
     # then killed by cleanup; we do not want the bench to run to completion
     # and tear the coordinator down mid-check.
     spawn chuckd "$CHUCKD_BIN" -l info --stack --config "$CHUCKD_CONFIG" \
@@ -241,10 +248,11 @@ launch() {
   esac
 }
 
-# Do NOT pre-create the daemons' own data directories. The indexer's
-# IndexDB::open_or_make_new() only creates a fresh DB when its path does NOT
-# exist; a pre-existing empty dir sends it down the open() path, which aborts
-# with "DB Not Found". Each daemon creates its own dir (matches launch-multi.sh).
+# Each daemon creates its own data directory, which is how launch-multi.sh
+# starts them. Pre-creating one is no longer fatal to the indexer -- its
+# IndexDB::open_or_make_new() asks whether a database is there rather than
+# whether the directory is -- but leaving them out keeps this test starting
+# the daemons the way production does.
 mkdir -p "$WORK_DIR/event" "$WORK_DIR/chuckd-storage"
 
 echo "=== scenario $SCENARIO: launching in order: ${ORDER[*]} ==="

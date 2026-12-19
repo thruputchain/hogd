@@ -12,6 +12,7 @@
 
 #include <atomic>
 #include <cassert>
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstring>
@@ -121,6 +122,14 @@ struct ItemHeader {
 // be trivially copyable.
 static_assert(std::is_trivially_destructible_v<ItemHeader>);
 static_assert(std::is_trivially_copyable_v<ItemHeader>);
+// The durable WAL checksums the full object representation of a commit-marker
+// ItemHeader (see DiskWriter::write_worker / DiskReader::crc_valid). The writer
+// and recovery paths construct separate ItemHeader objects and canonicalize
+// only the `next` slot (clear_next), so the format is only stable if the header
+// has no padding: every byte must belong to a named field. Pin that invariant
+// here so a future field reorder/addition can't silently introduce padding and
+// make a logically-identical commit record fail CRC validation on recovery.
+static_assert(std::has_unique_object_representations_v<ItemHeader>);
 // Loglet::free() constructs std::atomic_ref<ItemStorage> over item->storage
 // to write the tombstone marker; the standard requires the referenced object
 // to satisfy atomic_ref::required_alignment.
@@ -229,7 +238,8 @@ public:
                     size_t value_len);
 
   // clone copies an item into this loglet. It reserves space for its key and
-  // value. It returns nullptr if there is insufficient space.
+  // value and zeroes the copy's next slot (see ItemHeader::clear_next). It
+  // returns nullptr if there is insufficient space.
   ItemHeader *clone(ItemHeader *src);
 
   // free removes an item from this loglet. It doesn't directly reclaim the
@@ -324,7 +334,7 @@ Loglet::free(ItemHeader *item)
   //
   // This only is safe if the loglet is not yet given to the compactor.
   if constexpr (Rewind) {
-    // Byte-pointer subtraction within start_'s std::byte[] array — well-defined
+    // Byte-pointer subtraction within start_'s std::byte[] array: well-defined
     // and replaces the prior implementation-defined uintptr_t arithmetic.
     auto pos =
         static_cast<size_t>(reinterpret_cast<std::byte *>(item) - start_);
@@ -334,12 +344,22 @@ Loglet::free(ItemHeader *item)
     }
   }
 
-  // mark the item free.
+  // mark the item free. The tombstone store must be the last access to the
+  // loglet: once the compactor sees it, it may free the loglet without taking
+  // the item's bucket lock (#4891).
+  free_len_.fetch_add(item->total_bytes(), std::memory_order_release);
   auto storage = std::atomic_ref<ItemStorage>(item->storage);
   storage.store(ItemStorage::kTombstone, std::memory_order_release);
-  size_t bytes_fragmented = item->total_bytes();
-  free_len_.fetch_add(bytes_fragmented, std::memory_order_release);
 }
+
+// Counts from LogletAllocator::usage_stats(). region_bytes is the mapping
+// size. The other fields count loglets, matching the mem-stats log line.
+struct LogletUsageStats {
+  size_t region_bytes = 0;
+  size_t memory_items = 0;
+  size_t disk_buffering = 0;
+  size_t free = 0;
+};
 
 // LogletAllocator manages the allocation of loglets.
 class LogletAllocator {
@@ -370,8 +390,12 @@ public:
   Loglet *alloc(LogletMode mode, bool use_reserved = false);
   // free frees a loglet, allowing it to be reused.
   void free(Loglet *ll);
-  // print_stats prints loglet memory usage statistics.
-  void print_stats();
+  // print_stats prints loglet memory usage statistics, at most once a minute
+  // unless force is set (after compaction, which changes them materially).
+  void print_stats(bool force = false) const;
+  // usage_stats snapshots the same counts print_stats logs. The mode of a
+  // loglet can change during the scan; this is the same relaxed read.
+  LogletUsageStats usage_stats() const;
   // reclaim_idle_memory returns idle loglets to the OS. It should be called
   // periodically.
   void reclaim_idle_memory();
@@ -410,6 +434,8 @@ private:
   const size_t len_;
   // the number of loglets that must be reserved so compaction always succeeds.
   const size_t reserved_count_;
+  // Shared by maintenance and post-compaction diagnostics.
+  mutable std::atomic<std::chrono::steady_clock::time_point> last_stats_time_;
   // a vector of all loglets in the order they appear in the region.
   std::vector<Loglet> loglets_;
 

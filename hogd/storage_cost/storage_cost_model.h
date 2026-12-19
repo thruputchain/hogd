@@ -10,7 +10,7 @@
 namespace hogd {
 
 struct StorageCostModel {
-  // TODO(geoff): remove: this is for compat with the mockdb implementation.
+  // TODO(geoff): remove: only tests construct a model from raw parameters.
   constexpr StorageCostModel(uint64_t base_item_cost,
                              uint32_t bytestring_cost_per_byte,
                              uint64_t rcq_cost_per_entry,
@@ -56,7 +56,6 @@ struct StorageCostModel {
       // Native and mock contracts carry no deployable blob (contract_size is
       // always 0), so deployment is free.
       return 0;
-    case ContractType::kWasmi:
     case ContractType::kRv32:
       // User-deployed contracts with a real ContractBlob payload are priced by
       // their on-chain size.

@@ -240,6 +240,7 @@ TEST(uiobuf, SimpleAppend)
     flat += b;
     v.append(std::move(b));
     ASSERT_TRUE(buf_eq(flat, v.to_vec()));
+    ASSERT_EQ(v.nbytes(), flat.size());
   }
 
   x23::BufView flatview(flat);
@@ -252,7 +253,33 @@ TEST(uiobuf, SimpleAppend)
     flatview = flatview.subspan(sz);
     v.trim(sz);
     EXPECT_TRUE(buf_eq(flatview, v.to_vec()));
+    EXPECT_EQ(v.nbytes(), flatview.size());
   }
+}
+
+TEST(uiobuf, CoalesceAdvancesStorageIovnum)
+{
+  x23::Buf first{std::uint8_t{0x11}};
+  x23::Buf second{std::uint8_t{0x22}};
+  x23::BufVec v;
+  v.append(first);
+
+  // Reproduce the bookkeeping state in which a reused Storage coalesces
+  // with a newer iovec.  Construct it explicitly so the test does not
+  // depend on the allocator placing two allocations next to each other.
+  auto &back = v.storage_.back();
+  v.data_.emplace_back(iovec{
+      .iov_base = back.bytes_.data() + back.bytes_.size(),
+      .iov_len = 0,
+  });
+  v.append(second);
+
+  ASSERT_EQ(v.to_vec().size(), std::size_t{2});
+  v.trim(first.size());
+
+  // Consuming the old iovec must not release Storage backing the newer one.
+  ASSERT_EQ(v.storage_.size(), std::size_t{1});
+  EXPECT_TRUE(buf_eq(second, v.to_vec()));
 }
 
 TEST(uiobuf, Swap)
@@ -284,5 +311,143 @@ TEST(uiobuf, Swap)
     flatview = flatview.subspan(sz);
     EXPECT_TRUE(buf_eq(flatview, v2.to_vec()));
     EXPECT_TRUE(buf_eq(flatview, v.to_vec()));
+    EXPECT_EQ(v2.nbytes(), flatview.size());
+    EXPECT_EQ(v.nbytes(), flatview.size());
   }
+}
+
+TEST(VecQ, CompactsConsumedPrefixBeforeGrowing)
+{
+  x23::VecQ<int> q;
+  q.reserve(32);
+  auto *original = q.data();
+  auto capacity = q.capacity();
+  q.resize(capacity);
+  for (size_t i = 0; i < capacity; ++i)
+    q.data()[i] = int(i);
+  q.pop_front(capacity - 2);
+  q.reserve(4);
+  EXPECT_EQ(q.data(), original);
+  ASSERT_EQ(q.size(), 2UZ);
+  EXPECT_EQ(q.data()[0], int(capacity - 2));
+  EXPECT_EQ(q.data()[1], int(capacity - 1));
+  q.emplace_back(99);
+  EXPECT_EQ(q.back(), 99);
+}
+
+TEST(VecQ, SwapPreservesOffsets)
+{
+  x23::VecQ<int> a, b;
+  for (int n : {1, 2, 3})
+    a.emplace_back(n);
+  for (int n : {4, 5})
+    b.emplace_back(n);
+  a.pop_front(2);
+  b.pop_front(1);
+  auto *ap = a.data();
+  auto *bp = b.data();
+  a.swap(b);
+  EXPECT_EQ(a.data(), bp);
+  EXPECT_EQ(b.data(), ap);
+  EXPECT_EQ(a.size(), 1UZ);
+  EXPECT_EQ(b.size(), 1UZ);
+  EXPECT_EQ(*a.begin(), 5);
+  EXPECT_EQ(a.front(), 5);
+  EXPECT_EQ(a.at(0), 5);
+  EXPECT_EQ(std::as_const(a)[0], 5);
+  EXPECT_THROW(a.at(1), std::out_of_range);
+  EXPECT_EQ(*b.begin(), 3);
+}
+
+TEST(uiobuf, EmptyAppendsDoNotQueueWrites)
+{
+  x23::BufVec buffers;
+  buffers.append(x23::BufView{});
+  ASSERT_TRUE(buffers.empty());
+  buffers.append(x23::Buf{});
+  ASSERT_TRUE(buffers.empty());
+  x23::Buf data{1, 2};
+  buffers.append(data, data.size());
+  ASSERT_TRUE(buffers.empty());
+  EXPECT_EQ(buffers.write(-1).value(), x23::IoResult::kComplete);
+}
+
+TEST(uiobuf, SelfMovePreservesQueuedData)
+{
+  x23::BufVec buffers;
+  x23::Buf data{1, 2, 3};
+  buffers.append(data);
+  auto &alias = buffers;
+  buffers = std::move(alias);
+  EXPECT_EQ(buffers.nbytes(), 3UZ);
+  auto iov = buffers.to_vec();
+  ASSERT_EQ(iov.size(), 1UZ);
+  EXPECT_EQ(std::memcmp(iov[0].iov_base, data.data(), data.size()), 0);
+}
+
+TEST(uiobuf, DrainedBatchReusesStorage)
+{
+  x23::BufVec buffers;
+  x23::Buf data(100, 0x5a);
+  buffers.append(data);
+  const auto *iov = buffers.to_vec().data();
+  auto *storage = buffers.storage_.data();
+  for (unsigned i = 0; i < 100; ++i) {
+    buffers.trim(buffers.nbytes());
+    ASSERT_TRUE(buffers.empty());
+    buffers.append(data);
+    EXPECT_EQ(buffers.to_vec().data(), iov);
+    EXPECT_EQ(buffers.storage_.data(), storage);
+    EXPECT_TRUE(buf_eq(data, buffers.to_vec()));
+  }
+}
+
+TEST(uiobuf, ReuseAfterPartialTrimAndSwapPreservesMixedWrites)
+{
+  x23::BufVec buffers, other;
+  x23::Buf small(100, 0x11);
+  x23::Buf large(1024 * 1024, 0x22);
+  buffers.append(small);
+  buffers.append(x23::Buf(large));
+  // The small staging buffer is moved behind the large owned buffer.
+  buffers.append(small);
+  buffers.trim(small.size() + (large.size() / 2));
+  x23::Buf expected(large.size() / 2, 0x22);
+  expected += small;
+  EXPECT_TRUE(buf_eq(expected, buffers.to_vec()));
+  buffers.swap(other);
+  other.trim(other.nbytes());
+  other.swap(buffers);
+  buffers.append(small);
+  EXPECT_TRUE(buf_eq(small, buffers.to_vec()));
+}
+
+TEST(uiobuf, StagingBuffersDouble)
+{
+  x23::BufVec buffers;
+  x23::Buf data(100, 0x55), flat;
+  for (unsigned i = 0; i < 512; ++i) {
+    buffers.append(data);
+    flat += data;
+  }
+  // 81 fit in 8 KiB, 163 in 16 KiB and the rest in 32 KiB.
+  EXPECT_EQ(buffers.storage_.size(), std::size_t{3});
+  EXPECT_LE(buffers.to_vec().size(), std::size_t{3});
+  EXPECT_TRUE(buf_eq(flat, buffers.to_vec()));
+}
+
+TEST(uiobuf, StagingGrowthIsCapped)
+{
+  x23::BufVec buffers;
+  x23::Buf large(4 * x23::BufVec::kMaxStagingSize, 0x66);
+  x23::Buf small(100, 0x77);
+  x23::Buf flat(large);
+  flat += small;
+  buffers.append(std::move(large));
+  ASSERT_EQ(buffers.storage_.back().room(), std::size_t{0});
+  // Doubling from the owned buffer would reserve 8 MiB for 100 bytes.
+  buffers.append(small);
+  EXPECT_EQ(buffers.storage_.back().bytes_.capacity(),
+            x23::BufVec::kMaxStagingSize);
+  EXPECT_TRUE(buf_eq(flat, buffers.to_vec()));
 }

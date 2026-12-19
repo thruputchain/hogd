@@ -14,14 +14,16 @@ namespace hogd {
 
 class ERC20ExperimentState : public ExperimentState {
 public:
-  // use_rv32 selects which compiled artifacts back the erc20 and wallet
-  // contracts: the RV32 (.rv32a, kRv32 runtime) builds when true, the wasm
-  // builds otherwise. Everything else (calldata, tx shape) is identical.
-  ERC20ExperimentState(const ERC20PaymentsConfig &config, bool use_rv32 = false)
-    : config_(config), use_rv32_(use_rv32)
+  // [scheme] picks the wallet that signs the payments. Ed25519 drives
+  // simple_wallet and MlDsa65 drives simple_wallet_mldsa; both check the
+  // owner's signature inside the contract.
+  explicit ERC20ExperimentState(
+      const ERC20PaymentsConfig &config,
+      CryptographicScheme scheme = CryptographicScheme::Ed25519)
+    : config_(config), scheme_(scheme)
   {}
 
-  x23::Async<LoadgenStatus<LoadgenSuccessResult>> generate_experiment();
+  LoadgenStatus<LoadgenSuccessResult> generate_experiment();
 
   x23::Async<LoadgenStatus<LoadgenExtension>>
   extend_experiment(uint64_t num_txs, BlockHeight expiry_height) const override;
@@ -30,18 +32,22 @@ public:
 
 private:
   ERC20PaymentsConfig config_;
-  bool use_rv32_ = false;
+  // The wallets' signature scheme, which also picks the wallet contract.
+  const CryptographicScheme scheme_;
 
   bool check_config_valid() const { return config_.num_addresses >= 2; }
 
   // Outer gas limit for a wallet do_action tx. rv32 meters one gas per
   // instruction, so the same do_action + cross-called erc20 transfer/mint costs
-  // ~2.4x the wasm gas (measured ~29k for a transfer vs ~12k on wasm); the rv32
-  // envelope is sized to cover that plus first-touch storage on the mint path.
-  GasAmount work_gas_limit() const
-  {
-    return use_rv32_ ? GasAmount{100'000} : GasAmount{20'000};
-  }
+  // ~2.4x what the former wasm build did (measured ~29k for a transfer vs
+  // ~12k on wasm).
+  //
+  // The envelope is dominated by storage now that kDBRPCCost prices the load
+  // from the database: a transfer measures 134,716, of which three cold keys
+  // are ~112k. Sized with room for the mint path's extra touch rather than
+  // trimmed to the measurement. The ML-DSA-65 wallet's transfer measures
+  // 171,676: its signature check costs about 37k more.
+  static GasAmount work_gas_limit() { return GasAmount{250'000}; }
 
   void initialize_wallets(SHA256Hash const &wallet_contract_hash);
 
@@ -53,11 +59,24 @@ private:
   }
 
   struct WalletInfo {
-    Ed25519PublicKey public_key;
-    Ed25519SecretKey secret_key;
+    // The owner's key pair, in scheme_. The unions keep ML-DSA-65 keys on the
+    // heap, so Ed25519 wallets stay small.
+    PublicKey public_key;
+    SecretKey secret_key;
     ContractAddress address;
     SHA256Hash initial_nonce;
   };
+
+  // The wallet contract's do_action, per scheme_.
+  ContractEntrypointID do_action_entrypoint_{};
+
+  // The wallet contract's initialize calldata for [wallet]: its owner key.
+  Calldata wallet_initialize_calldata(const WalletInfo &wallet) const;
+
+  // The calldata of a wallet do_action that has [wallet]'s owner sign
+  // [internal_calldata], the encoded call it authorizes.
+  Calldata wallet_do_action_calldata(const WalletInfo &wallet,
+                                     const Calldata &internal_calldata) const;
 
   // Owner wallet is wallet 0
   std::vector<WalletInfo> wallets_;

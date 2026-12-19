@@ -3,8 +3,10 @@
 #include <atomic>
 #include <concepts>
 #include <cstddef>
+#include <cstdint>
 #include <cstring>
 #include <expected>
+#include <map>
 #include <string>
 #include <string_view>
 #include <sys/socket.h>
@@ -13,6 +15,7 @@
 
 #include "hogd/base/coropoll.h"
 #include "hogd/base/log.h"
+#include "hogd/base/network.h"
 #include "hogd/base/types.h"
 #include "x23/cleanup.h"
 #include "x23/mvar.h"
@@ -49,15 +52,12 @@ public:
       listen_fd_.wait(lfd);
     }
 
-    for (;;) {
-      auto ptr = cs_.take();
-      Conn *c = ptr->connlist;
-      if (!c)
-        break;
-      x23::RefPtr s(*c->rpcstream_);
-      ptr.reset();
-      s->fail();
+    {
+      auto ptr = fdgen_.take();
+      for (auto [fd, gen] : *ptr)
+        cp_.poison(fd, gen);
     }
+
     destroy_wait();
   }
 
@@ -73,19 +73,39 @@ public:
     return {port_, std::move(lfd)};
   }
 
-  std::pair<uint16_t, x23::UniqueFd> bind_server(x23::HostPort bind_addr)
+  // Exits if it cannot listen on [bind_addr] (see exit_cannot_listen).
+  std::pair<uint16_t, x23::UniqueFd> bind_server(const x23::HostPort &bind_addr)
+  {
+    auto bound = try_bind_server(bind_addr);
+    if (!bound)
+      exit_cannot_listen(bind_addr, bound.error());
+    return std::move(*bound);
+  }
+
+  // Like bind_server, but returns a failure to listen instead of exiting.
+  std::expected<std::pair<uint16_t, x23::UniqueFd>, x23::Errno>
+  try_bind_server(const x23::HostPort &bind_addr)
   {
     CHECK(!bound_);
-    bound_ = true;
     std::expected<sockaddr_storage, x23::GaiError> addr =
         bind_addr.to_addr(/*dns=*/false);
     CHECK(addr.has_value());
     int backlog = 5 + cp_.pool_.nthreads_;
-    auto lfd = x23::tcplisten(*addr, backlog);
-    port_ = x23::get_port(x23::local_addr(lfd));
-    return {port_, std::move(lfd)};
+    auto lfd = x23::try_tcplisten(*addr, backlog);
+    if (!lfd)
+      return std::unexpected(lfd.error());
+    bound_ = true;
+    port_ = x23::get_port(x23::local_addr(*lfd));
+    return std::pair{port_, std::move(*lfd)};
   }
 
+private:
+  struct ImplPtrOps : x23::detail::RefOps<RpcServer *> {
+    static auto get(RpcServer *p) noexcept { return &p->impl_; }
+  };
+  using ImplPtr = x23::RefPtr<RpcServer, ImplPtrOps>;
+
+public:
   void start_accepting(x23::UniqueFd lfd)
   {
     CHECK_EQ(listen_fd_.load(std::memory_order_relaxed), x23::kInvalidFd);
@@ -94,7 +114,10 @@ public:
                          [self = x23::RefPtr(*this),
                           _d = x23::Defer([this] { eof(); })](auto c) {
                            c->max_message_size = self->max_message_size_;
-                           new Conn{*self, c};
+                           self->fdgen_->insert_or_assign(c->get_fd(),
+                                                          self->cp_.generation(
+                                                              c->get_fd()));
+                           c->template server<VersMeta>(ImplPtr(*self));
                          });
   }
 
@@ -105,9 +128,9 @@ public:
     return p;
   }
 
-  uint16_t start_server(x23::HostPort bind_addr)
+  uint16_t start_server(const x23::HostPort &bind_addr)
   {
-    auto [p, lfd] = bind_server(std::move(bind_addr));
+    auto [p, lfd] = bind_server(bind_addr);
     start_accepting(std::move(lfd));
     return p;
   }
@@ -117,50 +140,8 @@ public:
   RpcServer *operator->() noexcept { return this; }
 
 private:
-  struct Conn {
-    x23::RefPtr<RpcServer> s_;
-    Conn *next_;
-    Conn **prev_;
-    x23::RefPtr<x23::detail::RpcStreamImpl> rpcstream_;
-
-    struct Ptr {
-      Conn *c_;
-      explicit Ptr(Conn *c) : c_(c) {}
-      Ptr(Ptr &&other) noexcept : c_(std::exchange(other.c_, nullptr)) {}
-      ~Ptr() { delete c_; }
-      Impl &operator*() const noexcept { return c_->s_->impl_; }
-      Impl *operator->() const noexcept { return &c_->s_->impl_; }
-    };
-
-    // NOLINTBEGIN(bugprone-assignment-in-if-condition,bugprone-exception-escape)
-    // noexcept because it's UB to delete objects before constructors
-    // return.  If c->server throws it could delete this, so at least
-    // crash close to the bug.
-    Conn(RpcServer &s, auto &c) noexcept : s_(s), rpcstream_(*c)
-    {
-      auto ptr = s_->cs_.take();
-      if ((next_ = ptr->connlist))
-        next_->prev_ = &next_;
-      prev_ = &ptr->connlist;
-      *prev_ = this;
-      static_assert(x23::implements_async_rpc<Ptr, VersMeta>);
-      c->template server<VersMeta>(Ptr(this));
-    }
-    ~Conn()
-    {
-      auto ptr = s_->cs_.take();
-      if ((*prev_ = next_))
-        next_->prev_ = prev_;
-      ptr.reset();
-    }
-    // NOLINTEND(bugprone-assignment-in-if-condition,bugprone-exception-escape)
-  };
-  struct ConnState {
-    Conn *connlist{};
-  };
-
   Impl impl_;
-  x23::MVar<ConnState> cs_;
+  x23::MVar<std::map<int, uint64_t>> fdgen_;
   bool bound_{};
   std::atomic_int listen_fd_{x23::kInvalidFd};
   uint16_t port_{};
@@ -186,7 +167,8 @@ host_port_to_sockaddr(const std::string &host, uint16_t port)
   x23::HostPort helper(host, port);
   std::expected<sockaddr_storage, x23::GaiError> addr =
       helper.to_addr(/*dns=*/true);
-  CHECK(addr.has_value());
+  if (!addr)
+    exit_cannot_resolve(helper, addr.error());
   return *addr;
 }
 

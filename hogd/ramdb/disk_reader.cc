@@ -4,6 +4,7 @@
 #include <unistd.h> // NOLINT(misc-include-cleaner) for off_t
 
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <cerrno>
 #include <cstddef>
@@ -13,6 +14,7 @@
 #include <memory>
 #include <optional>
 #include <ranges>
+#include <span>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -123,6 +125,44 @@ crc_valid(uint32_t commit_crc, LogletBuffer &buf, ItemHeader *commit_hdr)
   return true;
 }
 
+inline bool
+all_zero(std::span<const std::byte> bytes)
+{
+  return std::ranges::all_of(bytes,
+                             [](std::byte b) { return b == std::byte{0}; });
+}
+
+// rest_is_zero returns true if every byte from r's position to the end of the
+// file is zero. A read error counts as not zero.
+inline bool
+rest_is_zero(BufferedReader &r)
+{
+  std::array<std::byte, 4096> buf;
+  while (true) {
+    ErrnoStatus<size_t> n = r.read(std::span(buf));
+    if (!n)
+      return false;
+    if (*n == 0)
+      return true;
+    if (!all_zero(std::span(buf).first(*n)))
+      return false;
+  }
+}
+
+// payload_bytes returns the number of bytes that follow hdr on disk.
+// kNormal/kTombstone records are written with the loglet's
+// alignof(ItemHeader) padding (see Loglet::alloc), so the on-disk payload
+// length is align_up(kv_bytes, alignof(ItemHeader)). kCommit records are
+// written without that trailing padding (commit_buf is sizeof(ItemHeader) +
+// sizeof(uint32_t)), so their payload is the unpadded kv_bytes.
+inline size_t
+payload_bytes(const ItemHeader &hdr)
+{
+  return hdr.storage == ItemStorage::kCommit
+             ? hdr.kv_bytes()
+             : align_up(hdr.kv_bytes(), alignof(ItemHeader));
+}
+
 // SafeItemHeader is a version of ItemHeader that uses only primitive types.
 // This is necessary because it would be UB to load an out of range value into
 // storage, as it is an enum class in ItemHeader. Since the on-disk log could
@@ -205,6 +245,22 @@ struct FileMetadata {
       }
       file.end_lsn_exclusive_ = *lsn;
 
+      // Require the canonical "{begin}-{end}.snap" spelling. parse_integer
+      // accepts leading zeros and trailing characters, so aliases such as
+      // "00-01.snap" parse to the same LSN range as "0-1.snap" but may hold
+      // different, individually CRC-valid content. operator<() would then
+      // treat the aliases as equivalent, and recovery would pick between them
+      // by directory enumeration order, so two honest validators could restart
+      // from different accepted state commitments (#1049). Reconstructing the
+      // canonical name and rejecting anything else guarantees at most one
+      // snapshot per parsed range, since a directory cannot hold two entries
+      // with the same name.
+      if (file.path_ !=
+          std::format("{}-{}.snap", file.begin_lsn_, file.end_lsn_exclusive_)) {
+        debug("non-canonical snapshot filename {}; ignoring", file.path_);
+        return std::nullopt;
+      }
+
       return file;
     }
 
@@ -219,6 +275,14 @@ struct FileMetadata {
     }
     file.begin_lsn_ = *tmp;
     file.end_lsn_exclusive_ = std::numeric_limits<uint64_t>::max();
+
+    // Require the canonical "{lsn}.log" spelling, for the same reason as
+    // snapshots above: reject leading-zero or trailing-character aliases that
+    // parse to the same LSN.
+    if (file.path_ != std::format("{}.log", file.begin_lsn_)) {
+      debug("non-canonical log filename {}; ignoring", file.path_);
+      return std::nullopt;
+    }
 
     return file;
   }
@@ -272,10 +336,11 @@ DBStatus<void>
 load_log_file(
     LogletAllocator &allocator, Directory &dir, const FileMetadata &file,
     uint64_t &cur_lsn, std::optional<uint64_t> target_lsn, bool is_last_file,
+    bool truncate_tail,
     const std::function<DBStatus<void>(std::vector<UniqueLoglet> &&)> &func)
 {
-  DBStatus<File> f =
-      dir.openat(file.path_, O_RDWR).transform_error(to_db_error);
+  DBStatus<File> f = dir.openat(file.path_, truncate_tail ? O_RDWR : O_RDONLY)
+                         .transform_error(to_db_error);
   if (!f) {
     warn("couldn't open logfile `{}`: {}", file.path_, f.error());
     return DBError(DBCode::kCorruption);
@@ -301,6 +366,17 @@ load_log_file(
 
     uncommitted_records = true;
 
+    // A zero header is never valid (key_len == 0). In the last file, treat it
+    // as a torn tail from a crash mid-append and truncate, but only if nothing
+    // but zeros follows; a zeroed header ahead of live records is corruption.
+    if (is_last_file && all_zero(byte_view(tmp))) {
+      if (!rest_is_zero(r)) {
+        error("zeroed record ahead of later records in {}", file.path_);
+        return DBError(DBCode::kCorruption);
+      }
+      goto eof;
+    }
+
     // validate the header.
     ItemHeader hdr;
     if (std::optional<ItemHeader> ret = tmp(); ret) {
@@ -320,24 +396,23 @@ load_log_file(
 
     if (skip) {
       if (hdr.storage == ItemStorage::kCommit) {
-        // if we see a commit record that we plan to skip, dump the buffered
-        // records immediately.  It might be a good idea to check the crc on
-        // the commit record just in case one comes into existence via
-        // corruption.
+        // A commit below cur_lsn belongs to an already-recovered batch, so its
+        // records were skipped too and the buffer must be empty; a non-empty
+        // buffer means its LSN was tampered to drop durable rows without
+        // validation (#4320). (A commit >= target_lsn is a legitimate
+        // point-in-time truncation and still drops the buffer below.)
+        if (hdr.lsn < cur_lsn && buf.size() != 0) {
+          error("skipped commit marker in {} precedes cur_lsn {} with {} "
+                "buffered bytes; treating as corruption",
+                file.path_, cur_lsn, buf.size());
+          return DBError(DBCode::kCorruption);
+        }
         buf.take_buffer();
         uncommitted_records = false;
         uncommitted_off = r.offset();
       }
 
-      // kNormal/kTombstone records are written with the loglet's
-      // alignof(ItemHeader) padding (see Loglet::alloc), so the on-disk
-      // payload length is align_up(kv_bytes, alignof(ItemHeader)). kCommit
-      // records are written without that trailing padding (commit_buf is
-      // sizeof(ItemHeader) + sizeof(uint32_t)), so the unpadded kv_bytes is
-      // the right skip there.
-      size_t to_skip = hdr.storage == ItemStorage::kCommit
-                           ? hdr.kv_bytes()
-                           : align_up(hdr.kv_bytes(), alignof(ItemHeader));
+      size_t to_skip = payload_bytes(hdr);
       ErrnoStatus<size_t> ret = r.skip(to_skip);
       if (!ret) {
         info("failure while skipping {} bytes in {}", to_skip, file.path_);
@@ -405,10 +480,21 @@ load_log_file(
       uncommitted_records = false;
       uncommitted_off = r.offset();
 
-      if (!file.snapshot_file_ && cur_lsn != hdr.lsn) {
-        error("replaying log file {}, saw commit for lsn {} while expecting "
-              "lsn {}",
-              file.path_, hdr.lsn, cur_lsn);
+      if (!file.snapshot_file_) {
+        if (cur_lsn != hdr.lsn) {
+          error("replaying log file {}, saw commit for lsn {} while expecting "
+                "lsn {}",
+                file.path_, hdr.lsn, cur_lsn);
+          return DBError{DBCode::kCorruption};
+        }
+      }
+      // A snapshot commits at end_lsn - 1; reject anything else, including a
+      // zero end_lsn whose successor would wrap to zero (#4229).
+      else if (file.end_lsn_exclusive_ == 0 ||
+               hdr.lsn != file.end_lsn_exclusive_ - 1) {
+        error("snapshot {} has commit for lsn {} but its filename range ends "
+              "at lsn {}",
+              file.path_, hdr.lsn, file.end_lsn_exclusive_);
         return DBError{DBCode::kCorruption};
       }
 
@@ -431,6 +517,11 @@ eof:
     return {};
 
   if (is_last_file) {
+    if (!truncate_tail) {
+      info("{} has uncommitted records from offset {}; open() truncates them",
+           file.path_, uncommitted_off);
+      return {};
+    }
     info("truncating uncommitted records from {} starting at offset {}",
          file.path_, uncommitted_off);
     ErrnoStatus<void> trunc_ret = f->ftruncate(uncommitted_off),
@@ -497,6 +588,46 @@ longest_snapshot(const std::vector<FileMetadata> &files, uint64_t max_begin_lsn)
   return std::ranges::min(candidates, &FileMetadata::operator<);
 }
 
+// bytes_below_lsn returns the length of the longest prefix of a log file that
+// holds only whole records with an LSN below lsn. The prefix ends at the first
+// record at or after lsn, at a zeroed (torn) header, or at a record cut short
+// by the end of the file.
+DBStatus<off_t>
+bytes_below_lsn(File &f, uint64_t lsn)
+{
+  BufferedReader r(f);
+  while (true) {
+    const off_t record_off = r.offset();
+    SafeItemHeader tmp;
+    ErrnoStatus<void> ret = read_full(r, writable_byte_view(tmp));
+    if (!ret) {
+      if (ret.error() == ENODATA)
+        return record_off;
+      error("error reading log file: {}", ret.error());
+      return DBError(DBCode::kCorruption);
+    }
+    if (all_zero(byte_view(tmp)))
+      return record_off;
+
+    std::optional<ItemHeader> hdr = tmp();
+    if (!hdr) {
+      error("invalid item header at offset {}", record_off);
+      return DBError(DBCode::kCorruption);
+    }
+    if (hdr->lsn >= lsn)
+      return record_off;
+
+    const size_t to_skip = payload_bytes(*hdr);
+    ErrnoStatus<size_t> skipped = r.skip(to_skip);
+    if (!skipped) {
+      error("error skipping a record in log file: {}", skipped.error());
+      return DBError(DBCode::kCorruption);
+    }
+    if (*skipped < to_skip)
+      return record_off;
+  }
+}
+
 } // namespace
 
 DBStatus<uint64_t>
@@ -504,7 +635,7 @@ DiskReader::load(Directory &dir, std::optional<uint64_t> target_lsn,
                  uint64_t *max_snapshot_end_lsn)
 {
   ElapsedTimer timer{};
-  std::shared_ptr<void> _{nullptr, [&timer](...) {
+  std::shared_ptr<void> _{nullptr, [&timer](void *) {
                             info("recovery took {:.2f}", timer.elapsed());
                           }};
 
@@ -514,11 +645,14 @@ DiskReader::load(Directory &dir, std::optional<uint64_t> target_lsn,
       [this](std::vector<UniqueLoglet> &&log) {
         return apply_changes(std::move(log));
       },
-      target_lsn, &lsn, max_snapshot_end_lsn);
-  // Only a torn tail (kCorruption) justifies accepting the prefix; any other
-  // error means committed data went unread, so fail closed (#1935).
-  if (!ret && (target_lsn || lsn == 0 || ret.error() != DBCode::kCorruption))
+      target_lsn, /*truncate_tail=*/true, &lsn, max_snapshot_end_lsn);
+  // Recovery is all or nothing (see load_database). Uncommitted records after
+  // the last commit are truncated by load_log_file, not reported here.
+  if (!ret)
     return ret.error();
+  // apply_changes may have skipped the check after the last records.
+  if (map_.prepare_expand())
+    map_.do_expand();
   assert(!target_lsn || *target_lsn == lsn);
   return lsn;
 }
@@ -530,9 +664,8 @@ DiskReader::verify(Directory &dir)
   DBStatus<void> ret = load_database(
       dir,
       [](std::vector<UniqueLoglet> && /*log*/) -> DBStatus<void> { return {}; },
-      std::nullopt, &lsn);
-  // kCorruption-only, as in load() (#1935).
-  if (!ret && (lsn == 0 || ret.error() != DBCode::kCorruption))
+      std::nullopt, /*truncate_tail=*/false, &lsn);
+  if (!ret)
     return ret.error();
   return lsn;
 }
@@ -611,11 +744,65 @@ DiskReader::cleanup(const Directory &dir)
 }
 
 DBStatus<void>
+DiskReader::discard_from(const Directory &dir, uint64_t lsn)
+{
+  DBStatus<std::vector<FileMetadata>> files = find_files(dir);
+  if (!files)
+    return files.error();
+
+  // Delete the snapshots that end past lsn and the log files that start at or
+  // after lsn, newest first, and make each deletion durable before the next.
+  // After a crash here, the files left are the oldest part of the history: a
+  // normal open recovers them, and open_truncate can run again to finish.
+  for (const FileMetadata &file : *files | std::views::reverse) {
+    const bool past_lsn = file.snapshot_file_ ? file.end_lsn_exclusive_ > lsn
+                                              : file.begin_lsn_ >= lsn;
+    if (!past_lsn)
+      continue;
+    info("deleting {}, which holds commits at or after LSN {}", file.path_,
+         lsn);
+    DBStatus<void> ret = dir.unlink(file.path_)
+                             .and_then([&dir] { return dir.sync(); })
+                             .transform_error(to_db_error);
+    if (!ret) {
+      error("failed to delete {}: {}", file.path_, ret.error());
+      return ret.error();
+    }
+  }
+
+  // Cut each remaining log file before its first record at or after lsn.
+  for (const FileMetadata &file : log_files(*files)) {
+    if (file.begin_lsn_ >= lsn)
+      continue;
+    DBStatus<File> f =
+        dir.openat(file.path_, O_RDWR).transform_error(to_db_error);
+    if (!f) {
+      error("couldn't open {}: {}", file.path_, f.error());
+      return f.error();
+    }
+    DBStatus<off_t> keep = bytes_below_lsn(*f, lsn);
+    if (!keep)
+      return keep.error();
+    if (std::cmp_equal(*keep, file.bytes_))
+      continue;
+    info("truncating {} to {} bytes, before LSN {}", file.path_, *keep, lsn);
+    DBStatus<void> ret = f->ftruncate(*keep)
+                             .and_then([&f] { return f->sync(); })
+                             .transform_error(to_db_error);
+    if (!ret) {
+      error("failed to truncate {}: {}", file.path_, ret.error());
+      return ret.error();
+    }
+  }
+  return {};
+}
+
+DBStatus<void>
 DiskReader::load_database(
     Directory &dir,
     const std::function<DBStatus<void>(std::vector<UniqueLoglet> &&)> &func,
-    std::optional<uint64_t> target_lsn, uint64_t *loaded_lsn,
-    uint64_t *max_snapshot_end_lsn)
+    std::optional<uint64_t> target_lsn, bool truncate_tail,
+    uint64_t *loaded_lsn, uint64_t *max_snapshot_end_lsn)
 {
   uint64_t cur_lsn = 0;
   uint64_t max_snap_end = 0;
@@ -632,8 +819,6 @@ DiskReader::load_database(
     return DBError{DBCode::kNotFound};
   }
 
-  DBStatus<void> prev_ret{};
-
   size_t left_to_process = files->size();
   for (FileMetadata &file : *files) {
     left_to_process--;
@@ -644,10 +829,18 @@ DiskReader::load_database(
         continue;
       }
 
+      // A snapshot that ends past the target commits at or after the target,
+      // so load_log_file would drop all of it. Skip it before the gap check
+      // below, which would otherwise fail a load that the log can satisfy.
+      if (target_lsn && file.end_lsn_exclusive_ > *target_lsn) {
+        info("skipping snapshot file {}, which ends past target LSN {}",
+             file.path_, *target_lsn);
+        continue;
+      }
+
       if (file.begin_lsn_ > cur_lsn) {
         warn("missing data detected: gap at LSN {}", cur_lsn);
-        ret = DBError(DBCode::kNotFound);
-        break;
+        return DBError(DBCode::kNotFound);
       }
     }
 
@@ -655,24 +848,14 @@ DiskReader::load_database(
 
     uint64_t tmp = cur_lsn;
     ret = load_log_file(allocator_, dir, file, cur_lsn, target_lsn,
-                        left_to_process == 0, func);
+                        left_to_process == 0, truncate_tail, func);
     if (!ret) {
-      warn("couldn't completely load logfile {}: {}", file.path_, ret.error());
-      if (ret.error() == DBCode::kCorruption)
-        return ret;
-      break;
+      // Recovery is all or nothing: a record that fails validation anywhere
+      // in the stream aborts it, so the caller never sees a partial prefix.
+      warn("couldn't load logfile {} (recovered through LSN {}): {}",
+           file.path_, cur_lsn, ret.error());
+      return ret;
     }
-
-    if (!prev_ret && tmp != cur_lsn) {
-      info("prior file failed to load successfully and {} contained committed "
-           "records; database corrupted, aborting recovery",
-           file.path_);
-      ret = DBError{DBCode::kCorruption};
-      break;
-    }
-
-    prev_ret = ret;
-    ret = DBStatus<void>{};
 
     // file contained no useful records
     if (tmp == cur_lsn)
@@ -684,24 +867,17 @@ DiskReader::load_database(
   }
 
   // we reached the end; are we still missing data?
-  if (ret && target_lsn && cur_lsn != *target_lsn) {
+  if (target_lsn && cur_lsn != *target_lsn) {
     warn("missing data detected: loaded LSN {} < target LSN {}", cur_lsn,
          *target_lsn);
-    ret = DBError(DBCode::kNotFound);
-  }
-
-  if (!ret) {
-    if (cur_lsn == 0)
-      warn("unable to load any LSNs");
-    else
-      warn("able to load up to LSN {} despite encountering error", cur_lsn);
+    return DBError(DBCode::kNotFound);
   }
 
   if (loaded_lsn)
     *loaded_lsn = cur_lsn;
   if (max_snapshot_end_lsn)
     *max_snapshot_end_lsn = max_snap_end;
-  return ret;
+  return {};
 }
 
 DBStatus<void>
@@ -714,13 +890,18 @@ DiskReader::apply_changes(std::vector<UniqueLoglet> &&log)
         error("couldn't apply change: {}", ret.error());
         return ret.error();
       }
+      ++applied_since_expand_check_;
     }
     ll.reset(); // eagerly release memory.
   }
 
-  // expand the map size if needed.
-  if (map_.prepare_expand())
-    map_.do_expand();
+  // expand the map size if needed. prepare_expand() scans every bucket
+  // counter, so check once per bucket_count() records, not per commit (#5002).
+  if (applied_since_expand_check_ >= map_.bucket_count()) {
+    applied_since_expand_check_ = 0;
+    if (map_.prepare_expand())
+      map_.do_expand();
+  }
 
   return {};
 }

@@ -241,6 +241,30 @@ template<typename T> struct Ptr : std::unique_ptr<T> {
 };
 template<typename T> Ptr(T &&) -> Ptr<T>;
 
+// An owning pointer that serializes as an XDR optional -- a 4-byte presence
+// tag followed by the object -- exactly as [x23::Ptr] does, but from a
+// [std::shared_ptr].
+//
+// [x23::Ptr] is a [std::unique_ptr], so its value constructor takes the object
+// *by value*: building a reply out of [x23::Ptr] deep-copies whatever it is
+// pointing at.  Where the object is already owned by a [std::shared_ptr] --
+// which is how a lookup into a shared cache hands one back -- that copy buys
+// nothing.  Holding the [std::shared_ptr] in the reply keeps the object alive
+// on its own, and x23 serializes a handler's return value while it is still in
+// scope (the [make_record] calls in x23/rpc.h), so the reference outlives the
+// bytes being written.
+//
+// The pointee must not be mutated while a reply holding it is in flight.
+template<typename T> struct XdrSharedPtr : std::shared_ptr<const T> {
+  using super = std::shared_ptr<const T>;
+  using value_type = T;
+
+  using super::super;
+
+  XdrSharedPtr() = default;
+  explicit XdrSharedPtr(super p) : super(std::move(p)) {}
+};
+
 template<typename T> struct Box : private std::unique_ptr<T> {
   using super = std::unique_ptr<T>;
   using element_type = T;
@@ -286,18 +310,28 @@ template<typename T> struct Box : private std::unique_ptr<T> {
       this->reset(new T{});
   }
 
-  T *get() noexcept
+  // An empty Box holds a value-initialized T: reading one gives T{}, and
+  // writing through one allocates it first. A union arm or field that is
+  // selected but never written is empty.
+  T *get()
   {
-    x23assert(has_value());
+    ensure();
     return super::get();
   }
   const T *get() const noexcept
   {
-    x23assert(has_value());
+    if (!has_value()) [[unlikely]]
+      return &empty_value();
     return super::get();
   }
   decltype(auto) operator*(this auto &&self) { return *self.get(); }
-  auto operator->(this auto &&self) noexcept { return self.get(); }
+  auto operator->(this auto &&self) { return self.get(); }
+
+  static const T &empty_value() noexcept
+  {
+    static const T value{};
+    return value;
+  }
 };
 template<typename T> Box(T &&) -> Box<T>;
 
@@ -345,19 +379,36 @@ template<typename T>
 inline bool
 operator==(const Box<T> &a, const Box<T> &b)
 {
-  static const T da{}, db{};
-  return (a.has_value() ? *a : da) == (b.has_value() ? *b : db);
+  return *a == *b;
 }
 
 template<typename T>
 inline std::compare_three_way_result_t<T>
 operator<=>(const Box<T> &a, const Box<T> &b)
 {
-  static const T da{}, db{};
-  return (a.has_value() ? *a : da) <=> (b.has_value() ? *b : db);
+  return *a <=> *b;
 }
 
 template<typename T> struct xdr_meta<Box<T>> : xdr_meta<T> {};
+
+// A Box of anything but a struct or union (an opaque, a string, a vector, a
+// primitive...) has its contents' category but none of its interface, so the
+// serializers unwrap it explicitly. Primitives have no xdr_meta to inherit, so
+// the category is spelled out. Boxed structs and unions need no unwrapping:
+// the serializers reach their fields through get<I>.
+template<typename T> requires (category<T> != XdrCategory::kStruct &&
+                               category<T> != XdrCategory::kUnion)
+struct xdr_meta<Box<T>> {
+  static constexpr XdrCategory category = x23::category<T>;
+};
+
+template<typename X>
+concept is_boxed_leaf =
+    requires { typename std::remove_cvref_t<X>::value_type; } &&
+    std::same_as<std::remove_cvref_t<X>,
+                 Box<typename std::remove_cvref_t<X>::value_type>> &&
+    !is_xdr_cat<typename std::remove_cvref_t<X>::value_type,
+                XdrCategory::kStruct, XdrCategory::kUnion>;
 
 } // namespace x23
 
@@ -368,6 +419,10 @@ template<size_t I, typename T>
 requires requires { typename std::tuple_element<I, T>::type; }
 struct std::tuple_element<I, x23::Box<T>> : std::tuple_element<I, T> {};
 
+namespace x23 {
+
+// In namespace x23 so argument-dependent lookup finds them for a Box of any
+// type, including one declared in another namespace.
 template<size_t I, typename T> requires requires(T &t) { get<I>(t); }
 decltype(auto)
 get(x23::Box<T> &b)
@@ -380,7 +435,6 @@ template<size_t I, typename T> requires requires(const T &t) { get<I>(t); }
 decltype(auto)
 get(const x23::Box<T> &b)
 {
-  x23assert(b.has_value());
   return get<I>(*b);
 }
 
@@ -388,9 +442,10 @@ template<size_t I, typename T> requires requires(T &t) { get<I>(t); }
 decltype(auto)
 get(x23::Box<T> &&b)
 {
-  x23assert(b.has_value());
   return get<I>(*std::move(b));
 }
+
+} // namespace x23
 
 template<x23::is_xdr_enum E>
 struct std::formatter<E> : std::formatter<std::string> {
@@ -432,18 +487,21 @@ public:
   using discriminant_type = meta::discriminant_type;
 
   // Which arm is active (0 for void, -1 for invalid discriminant)
-  static int index(discriminant_type d)
+  static constexpr int index(discriminant_type d)
   {
     return union_type::__xdr_union_arm_number(d);
   }
-  static int index(const union_type &u) { return index(get_discriminant(u)); }
+  static constexpr int index(const union_type &u)
+  {
+    return index(get_discriminant(u));
+  }
 
-  static discriminant_type get_discriminant(const union_type &u)
+  static constexpr discriminant_type get_discriminant(const union_type &u)
   {
     return u.*fieldptr<0>();
   }
 
-  static void set_discriminant(union_type &u, discriminant_type d)
+  static constexpr void set_discriminant(union_type &u, discriminant_type d)
   {
     // Deliberately not optimizing for the case where the active arm
     // doesn't change, because when it occurs by accident that could
@@ -455,7 +513,7 @@ public:
   // Get a particular field by number.  Uses a template argument U to
   // preserive const and lvalue/rvalue reference status of u.
   template<size_t I, references<union_type> U> requires (I < union_size)
-  static decltype(auto) get(U &&u)
+  static constexpr decltype(auto) get(U &&u)
   {
     if (int n = index(u); n < 0)
       throw XdrBadUnionAccess(
@@ -476,7 +534,7 @@ public:
       I == 0, discriminant_type,
       std::remove_reference_t<decltype(get<I>(std::declval<union_type>()))>>;
 
-  static bool eq(const union_type &a, const union_type &b) noexcept
+  static constexpr bool eq(const union_type &a, const union_type &b) noexcept
   {
     discriminant_type d = get_discriminant(a);
     if (d != get_discriminant(b))
@@ -489,7 +547,7 @@ public:
       });
   }
 
-  static auto cmp(const union_type &a, const union_type &b) noexcept
+  static constexpr auto cmp(const union_type &a, const union_type &b) noexcept
   {
     using return_type = decltype([]<size_t... I>(std::index_sequence<I...>) {
       return common_twc_result<union_element_t<I>...>{0 <=> 0};
@@ -506,13 +564,13 @@ public:
 
 private:
   template<size_t I, references<union_type> U> requires (I < union_size)
-  static decltype(auto) unsafe_get(U &&u)
+  static constexpr decltype(auto) unsafe_get(U &&u)
   {
     if constexpr (I != 0)
       return std::forward_like<U>(u.*fieldptr<I>());
   }
 
-  static void destroy(union_type &u)
+  constexpr static void destroy(union_type &u)
   {
     if (int n = index(u); n > 0)
       with_n<union_size, 1>(n, [&u](auto n) {
@@ -522,7 +580,8 @@ private:
   }
 
   template<typename... Args>
-  static void construct(union_type &u, discriminant_type d, Args &&...args)
+  constexpr static void construct(union_type &u, discriminant_type d,
+                                  Args &&...args)
       // We depend on value initialization (no args) being noexcept to
       // recover from exceptions in copy assignment.
       noexcept(sizeof...(Args) == 0)
@@ -548,7 +607,7 @@ private:
   template<int I, typename... Args>
   requires (I < union_size) &&
            std::constructible_from<union_element_t<I>, Args...>
-  static void do_construct(union_type &u, Args &&...args)
+  static constexpr void do_construct(union_type &u, Args &&...args)
       noexcept(sizeof...(Args) == 0 ||
                noexcept(union_element_t<I>(std::forward<Args>(args)...)))
   {
@@ -557,7 +616,7 @@ private:
   }
 
   template<references<union_type> U>
-  static void construct(union_type &u, U &&other)
+  static constexpr void construct(union_type &u, U &&other)
   {
     discriminant_type d = get_discriminant(other);
     if (int n = index(d); n > 0)
@@ -569,7 +628,7 @@ private:
   }
 
   template<references<union_type> U>
-  static void assign(union_type &u, U &&other)
+  static constexpr void assign(union_type &u, U &&other)
   {
     discriminant_type d = get_discriminant(other);
     int n = index(d);
@@ -598,19 +657,40 @@ private:
   friend T;
 };
 
+// A union field declared #[cpp(box)] is a Box of the union, which is that
+// union to the union protocol: arms are reached through get<I>, which Box
+// forwards, and the discriminant through the boxed value.
+template<is_xdr_union T> struct union_ops<Box<T>> : union_ops<T> {
+  using base = union_ops<T>;
+  using base::get_discriminant;
+  using base::index;
+  using base::set_discriminant;
+  using typename base::discriminant_type;
+
+  static constexpr int index(const Box<T> &u) { return base::index(*u); }
+  static constexpr discriminant_type get_discriminant(const Box<T> &u)
+  {
+    return base::get_discriminant(*u);
+  }
+  static constexpr void set_discriminant(Box<T> &u, discriminant_type d)
+  {
+    base::set_discriminant(*u, d);
+  }
+};
+
 // Set the discriminant of a union.  Note:  you can always get the
 // value of a discriminant of union u with get<0>(u).  But since
 // setting the union requires additional logic for changing the active
 // arm, we need a different function.
 template<is_xdr_union U>
-inline void
+constexpr inline void
 union_set_discriminant(U &u, typename xdr_meta<U>::discriminant_type d)
 {
   union_ops<U>::set_discriminant(u, d);
 }
 
 template<is_xdr_union U>
-inline bool
+constexpr inline bool
 union_valid(const U &u)
 {
   return union_ops<U>::index(u) != -1;
@@ -619,7 +699,7 @@ union_valid(const U &u)
 // Apply a function object f to the active arm of a union.  If no arm
 // is active then does nothing.
 template<typename F, is_xdr_union U>
-inline void
+constexpr inline void
 union_visit_arm(F &&f, U &&u)
 {
   using ops = union_ops<std::remove_cvref_t<U>>;
@@ -632,7 +712,7 @@ union_visit_arm(F &&f, U &&u)
 // Apply a function object f to the active arm of a union and return
 // the result.  If no arm is active then return void_result;
 template<typename R, typename F, is_xdr_union U>
-inline R
+constexpr inline R
 union_visit_arm(F &&f, U &&u, R void_result)
 {
   using ops = union_ops<std::remove_cvref_t<U>>;
@@ -647,7 +727,7 @@ union_visit_arm(F &&f, U &&u, R void_result)
 template<typename T> requires requires {
   { std::tuple_size_v<std::remove_cvref_t<T>> } -> decays_to<size_t>;
 }
-inline void
+constexpr inline void
 visit_fields(auto &&f, T &&t)
 {
   [&]<size_t... I>(std::index_sequence<I...>) {
@@ -696,7 +776,7 @@ xdr_type_name()
 }
 
 template<is_xdr_struct T>
-inline auto
+constexpr inline auto
 xdr_cmp(const T &a, const T &b)
 {
   return [&a, &b]<size_t... I>(std::index_sequence<I...>) {
@@ -709,14 +789,14 @@ xdr_cmp(const T &a, const T &b)
 // This function is used to suppresses a compiler warning about a
 // switch statement on a bool in generated code.  You shouldn't need
 // to use it in hand-written code.
-inline std::uint32_t
+constexpr std::uint32_t
 unbool(bool b) noexcept
 {
   return std::uint32_t{b};
 }
 template<typename T>
 requires (!std::same_as<T, bool> && (std::integral<T> || std::is_enum_v<T>))
-inline T
+constexpr T
 unbool(T b) noexcept
 {
   return b;
@@ -797,6 +877,13 @@ struct serialize_equiv<std::array<X, N>, std::array<T, N>> : std::true_type {};
 template<typename X, serializes_like<X> T>
 struct serialize_equiv<Ptr<X>, Ptr<T>> : std::true_type {};
 
+// Declares that an [XdrSharedPtr] may stand in wherever the wire type is a
+// [Ptr].  x23 composes this through vectors itself, so declaring it for the
+// element type is enough for a vector of them to answer an RPC whose declared
+// return is a vector of optionals.
+template<typename X>
+struct serialize_equiv<Ptr<X>, XdrSharedPtr<X>> : std::true_type {};
+
 // Concept for types you can pass to an RPC function expecting type X.
 template<typename T, typename X>
 concept satisfies_rpc_arg = serializes_like<T, X> || std::convertible_to<T, X>;
@@ -865,6 +952,10 @@ template<typename T, typename Xdr,
          template<typename> typename RetTrans = std::type_identity_t>
 concept satisfies_rpc_return =
     std::convertible_to<T, RetTrans<Xdr>> ||
+    // A wire-equivalent plain return, e.g. a reply borrowing bytes it already
+    // holds, but only where the transform admits an untransformed value:
+    // RetTrans = Async must still reject one.
+    (std::convertible_to<Xdr, RetTrans<Xdr>> && serializes_like<T, Xdr>) ||
     serializes_like<untransform_t<RetTrans, T>, Xdr> ||
     (std::convertible_to<T, RetTrans<untransform_auto_t<T>>> &&
      serializes_like<untransform_auto_t<T>, Xdr>) ||

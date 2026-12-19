@@ -118,8 +118,13 @@ ItemAllocator::compact(float utilization_thresh)
 
     for (auto &ll : claimed) {
       in_flight.push_back(std::make_shared<UniqueLoglet>(std::move(ll)));
-      completions.emplace_back(pool_.submit(
-          [this, l = in_flight.back()] { return compact_one(std::move(*l)); }));
+      completions.emplace_back(pool_.submit([this, l = in_flight.back()] {
+        CompactionStats s = compact_one(std::move(*l));
+        // Free the source now; later loglets compact into its memory
+        // (#4891). in_flight shares ownership, so dropping `l` would not.
+        (*l).reset();
+        return s;
+      }));
     }
 
     // wait for the compactions to finish.
@@ -129,7 +134,7 @@ ItemAllocator::compact(float utilization_thresh)
     // Drain any submitted workers so their std::move(*l) settles before
     // we inspect in_flight. compactable_loglets_'s emplace_back below
     // cannot throw because the ItemAllocator constructor reserved capacity
-    // to LogletAllocator::loglet_count() — the maximum possible occupancy.
+    // to LogletAllocator::loglet_count(), the maximum possible occupancy.
     for (std::future<CompactionStats> &f : completions) {
       try {
         // We call get() only to drain the worker and let its std::move(*l)
@@ -137,19 +142,21 @@ ItemAllocator::compact(float utilization_thresh)
         // intentionally unused here.
         [[maybe_unused]] auto stats = f.get();
       } catch (...) { // NOLINT(bugprone-empty-catch)
-        // Drain only — a worker exception here is suppressed because we are
+        // Drain only: a worker exception here is suppressed because we are
         // already unwinding compact() on bad_alloc and have no useful path
         // to surface it. compact_one is allocation-free post the ctor's
         // reserve, so this catch is not expected to fire in practice.
       }
     }
     std::scoped_lock guard(lock_);
-    for (std::shared_ptr<UniqueLoglet> &l : in_flight)
+    for (std::shared_ptr<UniqueLoglet> &l : in_flight) {
       if (l && *l)
         compactable_loglets_.emplace_back(std::move(*l));
-    for (UniqueLoglet &ll : claimed)
+    }
+    for (UniqueLoglet &ll : claimed) {
       if (ll)
         compactable_loglets_.emplace_back(std::move(ll));
+    }
     warn("compact: deferred {} loglets after bad_alloc", claimed.size());
     return 0;
   }
@@ -174,7 +181,7 @@ ItemAllocator::compact(float utilization_thresh)
   size_t total_bytes = allocator_.size();
   info("reclaimed {}/{} ({}% freed)", print_iec_bytes(free_bytes),
        print_iec_bytes(total_bytes), free_bytes * 100 / total_bytes);
-  allocator_.print_stats();
+  allocator_.print_stats(/*force=*/true);
   return free_bytes;
 }
 
@@ -198,12 +205,12 @@ ItemAllocator::compact_one(UniqueLoglet &&src)
     stats.items++;
     ItemHeader *src_item = std::addressof(h);
 
-    // loglet compaction is finished if every live item has been moved.
-    if (src->live_size() == bytes_moved)
-      break;
-
+    // Every item must be visited, even once all live bytes have moved: an
+    // item whose remove is still inside Loglet::free() is only known to be
+    // done with the loglet once its tombstone or its bucket lock is seen.
+    //
     // optimization: skip dead items that can be detected without locking. The
-    // atomic_ref must not outlive this check — Loglet::clone(src_item) below
+    // atomic_ref must not outlive this check: Loglet::clone(src_item) below
     // performs a plain copy of src_item->storage, and [atomics.ref.generic]/3
     // forbids ordinary access to an object while an atomic_ref to it exists.
     if (std::atomic_ref<ItemStorage>(src_item->storage)
@@ -222,7 +229,7 @@ ItemAllocator::compact_one(UniqueLoglet &&src)
           // then the new live header, and cloning src_item over it would
           // clobber the live value with stale bytes. src_item is already
           // dead, so skip it; its memory is reclaimed when this source
-          // loglet is freed at the end of the pass.
+          // loglet is freed once compact_one returns.
           if (*hptr != src_item)
             return;
 

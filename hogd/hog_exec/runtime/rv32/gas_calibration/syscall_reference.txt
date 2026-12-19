@@ -1,0 +1,128 @@
+# RV32 syscall cost reference.
+#
+# Regenerate with:
+#   scripts/rv32_syscall_bench.sh BUILD_DIR --out /tmp/sys.json
+#   scripts/rv32_syscall_report.py /tmp/sys.json --emit-reference \
+#     > hogd/hog_exec/runtime/rv32/gas_calibration/syscall_reference.txt
+#
+# Or run the RV32 Gas Calibration workflow with mode=reference,
+# which prints this block from the bench host.
+#
+# Checked by scripts/rv32_syscall_report.py --check. Costs are
+# multiples of this run's own crossing cost, not nanoseconds, so
+# the file survives the bench host changing speed. It does not
+# survive changing microarchitecture: a syscall that waits on
+# memory and one that only crosses the boundary do not scale
+# together, which is the same reason the opcode reference carries.
+#
+# What this catches that the gas schedule cannot: the schedule's
+# digest stops a CONSTANT being changed silently, and says nothing
+# about the engine drifting away from the constants. A syscall that
+# doubles in cost without any constant moving is exactly the
+# failure that leaves contracts underpaying, and it is invisible
+# to every other check in this repository.
+#
+# Regenerating this file to make a failure go away hides exactly
+# what it is for.
+
+engine_fingerprint df7566033138ebd2
+engine_source_digest f08251e7df9fe4d4
+# generated from a Release build on 3cab596aa977 (AMD EPYC 9554 64-Core Processor)
+# crossing baseline 24.9 ns
+tolerance 1.0
+
+# guard <key> <cost relative to the crossing baseline>
+guard bytestring/BytestringGet/0 6.232
+guard bytestring/BytestringGet/1024 7.409
+guard bytestring/BytestringGet/16384 15.860
+guard bytestring/BytestringGet/256 6.743
+guard bytestring/BytestringGet/32 6.457
+guard bytestring/BytestringGet/32768 30.936
+guard bytestring/BytestringGet/4096 7.989
+guard bytestring/BytestringGetLen/0 5.721
+guard bytestring/BytestringGetLen/1024 5.759
+guard bytestring/BytestringGetLen/16384 5.729
+guard bytestring/BytestringGetLen/256 5.748
+guard bytestring/BytestringGetLen/32 5.749
+guard bytestring/BytestringGetLen/32768 5.704
+guard bytestring/BytestringGetLen/4096 5.747
+guard bytestring/BytestringSet/0 5.805
+guard bytestring/BytestringSet/1024 7.198
+guard bytestring/BytestringSet/16384 18.774
+guard bytestring/BytestringSet/256 6.168
+guard bytestring/BytestringSet/32 6.158
+guard bytestring/BytestringSet/32768 29.065
+guard bytestring/BytestringSet/4096 8.551
+guard copy/GetCalldata/0 2.165
+guard copy/GetCalldata/1024 2.723
+guard copy/GetCalldata/16384 10.920
+guard copy/GetCalldata/256 2.251
+guard copy/GetCalldata/32 2.201
+guard copy/GetCalldata/32768 25.371
+guard copy/GetCalldata/4096 3.896
+guard copy/GetReturnedBuffer/0 2.094
+guard copy/GetReturnedBuffer/1024 2.617
+guard copy/GetReturnedBuffer/16384 9.752
+guard copy/GetReturnedBuffer/256 2.252
+guard copy/GetReturnedBuffer/32 2.154
+guard copy/GetReturnedBuffer/32768 25.717
+guard copy/GetReturnedBuffer/4096 3.849
+guard storage/NNIntGetFirstTouch/1/1 10.275
+guard storage/NNIntGetFirstTouch/1/16 9.443
+guard storage/NNIntGetFirstTouch/1/16384 15.142
+guard storage/NNIntGetFirstTouch/1/256 10.038
+guard storage/NNIntGetFirstTouch/1/262144 43.089
+guard storage/NNIntGetFirstTouch/1/4096 13.008
+guard storage/NNIntGetFirstTouch/1/65536 24.431
+guard storage/NNIntGetFirstTouch/16/1 10.753
+guard storage/NNIntGetFirstTouch/16/16 10.205
+guard storage/NNIntGetFirstTouch/16/256 11.129
+guard storage/NNIntGetFirstTouch/16/4096 13.353
+guard storage/NNIntGetFirstTouch/254/16 16.747
+guard storage/NNIntGetFirstTouch/254/256 18.373
+guard storage/NNIntGetFirstTouch/254/4096 19.737
+guard storage/NNIntGetFirstTouch/8/1 10.602
+guard storage/NNIntGetFirstTouch/8/16 9.925
+guard storage/NNIntGetFirstTouch/8/256 10.903
+guard storage/NNIntGetFirstTouch/8/4096 13.170
+guard storage/NNIntGetFirstTouchNoLoad/1/1 8.921
+guard storage/NNIntGetFirstTouchNoLoad/1/16 7.963
+guard storage/NNIntGetFirstTouchNoLoad/1/16384 10.316
+guard storage/NNIntGetFirstTouchNoLoad/1/256 8.426
+guard storage/NNIntGetFirstTouchNoLoad/1/262144 15.333
+guard storage/NNIntGetFirstTouchNoLoad/1/4096 9.381
+guard storage/NNIntGetFirstTouchNoLoad/1/65536 11.426
+guard storage/NNIntSetAddFirstTouch/1/1 8.420
+guard storage/NNIntSetAddFirstTouch/1/16 7.543
+guard storage/NNIntSetAddFirstTouch/1/16384 9.787
+guard storage/NNIntSetAddFirstTouch/1/256 7.902
+guard storage/NNIntSetAddFirstTouch/1/262144 14.788
+guard storage/NNIntSetAddFirstTouch/1/4096 8.885
+guard storage/NNIntSetAddFirstTouch/1/65536 10.885
+guard syscall/GetBlockHeight 0.961
+guard syscall/GetCalldataLen 1.094
+guard syscall/GetCurrentAddress 0.966
+guard syscall/GetMsgSender 1.093
+guard syscall/GetSourceTransactionHash 1.000
+guard syscall/NNIntGet 6.506
+guard syscall/NNIntGetNoLoad 6.453
+guard syscall/NNIntSetAdd 6.161
+guard syscall/SHA256Copy 1.718
+guard syscall/SHA256CopyNewSlot+Finalize 5.891
+guard syscall/SHA256Update/0 2.059
+guard syscall/SHA256Update/1024 24.508
+guard syscall/SHA256Update/16384 357.059
+guard syscall/SHA256Update/256 7.827
+guard syscall/SHA256Update/32 2.271
+guard syscall/SHA256Update/32768 712.063
+guard syscall/SHA256Update/4096 91.057
+guard syscall/SHA256Update0+Finalize 6.041
+guard syscall/U256SqrtMixed 3.363
+guard syscall/U256SqrtOnes 2.920
+guard syscall/U256SqrtSmall 3.356
+guard syscall/VerifySignature/0 870.659
+guard syscall/VerifySignature/1024 944.716
+guard syscall/VerifySignature/64 884.497
+guard syscall/VerifySignatureMlDsa65/0 3047.027
+guard syscall/VerifySignatureMlDsa65/1024 3129.719
+guard syscall/VerifySignatureMlDsa65/64 3046.569

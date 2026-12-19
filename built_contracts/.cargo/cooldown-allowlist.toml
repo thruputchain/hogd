@@ -1,0 +1,85 @@
+# Allowlist for cargo-cooldown-check.
+#
+# Exceptions for specific releases, such as an urgent security fix, go here
+# as [[allow.exact]] entries (crate, version), each with a comment giving the
+# advisory and the date the release clears the cooldown anyway, after which
+# the entry is removed. habitrail keeps the first-party block below.
+
+# BEGIN first-party crates: written by habitrail from this workspace's
+# Cargo.lock. We publish them, so they skip the cooldown.
+[[allow.package]]
+crate = "thruput-contract-spec"
+minutes = 0
+[[allow.package]]
+crate = "thruput-contract-util"
+minutes = 0
+[[allow.package]]
+crate = "thruput-domain-separator"
+minutes = 0
+[[allow.package]]
+crate = "thruput-erc165-if"
+minutes = 0
+[[allow.package]]
+crate = "thruput-erc20-if"
+minutes = 0
+[[allow.package]]
+crate = "thruput-erc20-native-test"
+minutes = 0
+[[allow.package]]
+crate = "thruput-erc20-permit-if"
+minutes = 0
+[[allow.package]]
+crate = "thruput-erc20-test"
+minutes = 0
+[[allow.package]]
+crate = "thruput-event"
+minutes = 0
+[[allow.package]]
+crate = "thruput-exn"
+minutes = 0
+[[allow.package]]
+crate = "thruput-macros"
+minutes = 0
+[[allow.package]]
+crate = "thruput-native-exec"
+minutes = 0
+[[allow.package]]
+crate = "thruput-rv32-runtime"
+minutes = 0
+[[allow.package]]
+crate = "thruput-sdk"
+minutes = 0
+[[allow.package]]
+crate = "thruput-spec"
+minutes = 0
+[[allow.package]]
+crate = "thruput-storage-cost"
+minutes = 0
+[[allow.package]]
+crate = "thruput-sys"
+minutes = 0
+[[allow.package]]
+crate = "thruput-syscall"
+minutes = 0
+[[allow.package]]
+crate = "thruput-trace"
+minutes = 0
+[[allow.package]]
+crate = "thruput-u256"
+minutes = 0
+[[allow.package]]
+crate = "thruput-xdr"
+minutes = 0
+[[allow.package]]
+crate = "thruput-xdr-common"
+minutes = 0
+[[allow.package]]
+crate = "thruput-xdr-derive"
+minutes = 0
+[[allow.package]]
+crate = "thruput-xdr-repr"
+minutes = 0
+[[allow.package]]
+crate = "thruput-xdrs"
+minutes = 0
+# END first-party crates

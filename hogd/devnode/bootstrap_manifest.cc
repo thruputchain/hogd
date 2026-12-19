@@ -1,9 +1,13 @@
 #include "hogd/devnode/bootstrap_manifest.h"
 
+#include "hogd/base/base58.h"
+#include "hogd/base/network_hash.h"
+
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -11,37 +15,31 @@
 #include <expected>
 #include <filesystem>
 #include <format>
+#include <initializer_list>
 #include <optional>
-#include <stdexcept>
+#include <set>
 #include <string>
 #include <string_view>
 #include <utility>
 
-#include "built_contracts/dev_wallet.h"
 #include "hogd/base/cleanup.h"
 #include "hogd/base/json.h"
-#include "hogd/crypto/crypto.h"
 #include "hogd/devnode/bootstrap_accounts.h"
-#include "hogd/devnode/dev_wallet_profile.h"
-#include "hogd/devnode/manifest_hex.h"
 #include "hogd/devnode/manifest_parse.h"
-#include "hogd/hogexec/runtime/contract_trait.h"
 #include "hogd/version.h"
+#include "hogd/xdr/protocol_token.h"
+#include "types.hh"
 
 namespace hogd {
 
 namespace {
 
-constexpr std::size_t kMaxBootstrapManifestBytes = 64 * 1024;
+constexpr std::size_t kMaxBootstrapManifestBytes = 256 * 1024;
 constexpr std::string_view kBootstrapManifestKind = "groundhog-bootstrap";
-// v1 supports only the hog-devnode-default contract profile and the
-// hogd-default cost-model profile. When benchmark profiles arrive (spec: Phase
-// 5), this equality check generalizes into a lookup, and the per-profile rule
-// that benchmark profiles must pin `protocol` becomes mandatory.
 constexpr std::string_view kBootstrapProfile = "local-dev";
 constexpr std::string_view kStorageCostModelProfile = "hogd-default";
 
-std::string
+std::expected<std::string, std::string>
 read_bootstrap_manifest_file(std::filesystem::path const &path)
 {
   // Open with O_NOFOLLOW to close the final-component TOCTOU window: if the
@@ -58,11 +56,11 @@ read_bootstrap_manifest_file(std::filesystem::path const &path)
     // for the symlink_status-rejection path so existing assertions still
     // match.
     if (err == ELOOP) {
-      throw std::runtime_error(
+      return std::unexpected(
           std::format("bootstrap manifest must be a regular file: {}",
                       path.string()));
     }
-    throw std::runtime_error(
+    return std::unexpected(
         std::format("failed to open bootstrap manifest: {}: {}", path.string(),
                     std::strerror(err)));
   }
@@ -71,12 +69,12 @@ read_bootstrap_manifest_file(std::filesystem::path const &path)
   struct stat st{};
   if (::fstat(fd, &st) < 0) {
     const int err = errno;
-    throw std::runtime_error(
+    return std::unexpected(
         std::format("failed to stat bootstrap manifest: {}: {}", path.string(),
                     std::strerror(err)));
   }
   if (!S_ISREG(st.st_mode)) {
-    throw std::runtime_error(
+    return std::unexpected(
         std::format("bootstrap manifest must be a regular file: {}",
                     path.string()));
   }
@@ -93,7 +91,7 @@ read_bootstrap_manifest_file(std::filesystem::path const &path)
         continue;
       }
       const int err = errno;
-      throw std::runtime_error(
+      return std::unexpected(
           std::format("failed to read bootstrap manifest: {}: {}",
                       path.string(), std::strerror(err)));
     }
@@ -104,48 +102,48 @@ read_bootstrap_manifest_file(std::filesystem::path const &path)
   }
   bytes.resize(total);
   if (bytes.size() > kMaxBootstrapManifestBytes) {
-    throw std::runtime_error(std::format("bootstrap manifest exceeds {} bytes",
-                                         kMaxBootstrapManifestBytes));
+    return std::unexpected(std::format("bootstrap manifest exceeds {} bytes",
+                                       kMaxBootstrapManifestBytes));
   }
   return bytes;
 }
 
-const json::Value &
+std::expected<const json::Value *, std::string>
 require_object_field(const json::Value &parent, std::string_view key,
                      std::string_view context)
 {
   const json::Value *field = parent.find(key);
   if (field == nullptr) {
-    throw std::runtime_error(
+    return std::unexpected(
         std::format("bootstrap manifest missing {}.{}", context, key));
   }
   if (field->type() != json::Value::Type::kObject) {
-    throw std::runtime_error(
+    return std::unexpected(
         std::format("bootstrap manifest field {}.{} is not an object", context,
                     key));
   }
-  return *field;
+  return field;
 }
 
-std::string_view
+std::expected<std::string_view, std::string>
 require_string_field(const json::Value &parent, std::string_view key,
                      std::string_view context)
 {
   const json::Value *field = parent.find(key);
   if (field == nullptr) {
-    throw std::runtime_error(
+    return std::unexpected(
         std::format("bootstrap manifest missing {}.{}", context, key));
   }
   std::optional<std::string_view> value = field->as_string();
   if (!value.has_value()) {
-    throw std::runtime_error(
+    return std::unexpected(
         std::format("bootstrap manifest field {}.{} is not a string", context,
                     key));
   }
   return *value;
 }
 
-std::optional<std::string_view>
+std::expected<std::optional<std::string_view>, std::string>
 optional_string_field(const json::Value &parent, std::string_view key,
                       std::string_view context)
 {
@@ -155,154 +153,256 @@ optional_string_field(const json::Value &parent, std::string_view key,
   }
   std::optional<std::string_view> value = field->as_string();
   if (!value.has_value()) {
-    throw std::runtime_error(
+    return std::unexpected(
         std::format("bootstrap manifest field {}.{} is not a string", context,
                     key));
   }
   return value;
 }
 
-std::int64_t
+std::expected<std::int64_t, std::string>
 require_integer_field(const json::Value &parent, std::string_view key,
                       std::string_view context)
 {
   const json::Value *field = parent.find(key);
   if (field == nullptr) {
-    throw std::runtime_error(
+    return std::unexpected(
         std::format("bootstrap manifest missing {}.{}", context, key));
   }
   std::optional<std::int64_t> value = field->as_integer();
   if (!value.has_value()) {
-    throw std::runtime_error(
+    return std::unexpected(
         std::format("bootstrap manifest field {}.{} is not an integer", context,
                     key));
   }
   return *value;
 }
 
-void
+std::expected<void, std::string>
 require_string_value(std::string_view actual, std::string_view expected,
                      std::string_view field)
 {
   if (actual != expected) {
-    throw std::runtime_error(
+    return std::unexpected(
         std::format("unsupported bootstrap manifest {} '{}', expected '{}'",
                     field, actual, expected));
   }
+  return {};
 }
 
-// hog-devnode only: this asserts that the manifest matches the dev-wallet
-// artifact the binary already has. In a non-dev backend the relationship
-// reverses: the manifest names the artifact bytes to deploy and the backend
-// verifies its deployed sha256 against the manifest's contentHash.
-DevWalletProfile
-validate_dev_wallet_assertions(const json::Value &dev_wallet)
+std::expected<void, std::string>
+validate_fields(json::Value const &value,
+                std::initializer_list<std::string_view> allowed,
+                std::string_view context)
 {
-  using wallet_meta = ContractTraitMeta<dev_wallet::DevWallet>;
+  if (value.type() != json::Value::Type::kObject) {
+    return std::unexpected(std::format("{} must be an object", context));
+  }
+  std::set<std::string_view> seen;
+  for (auto const &[name, unused] : value.as_object()) {
+    if (std::ranges::find(allowed, name) == allowed.end()) {
+      return std::unexpected(
+          std::format("unknown {} field '{}'", context, name));
+    }
+    if (!seen.insert(name).second) {
+      return std::unexpected(
+          std::format("duplicate {} field '{}'", context, name));
+    }
+  }
+  return {};
+}
 
-  std::string_view profile_name =
-      require_string_field(dev_wallet, "profile", "devWallet");
-  require_string_value(profile_name, kDefaultDevWalletProfile,
-                       "devWallet.profile");
-  DevWalletProfile profile = resolve_dev_wallet_profile(profile_name);
-
-  if (std::optional<std::string_view> content_hash =
-          optional_string_field(dev_wallet, "contentHash", "devWallet")) {
-    auto wallet_contract = load_dev_wallet_contract(profile);
-    const std::string wallet_hash = hex_string(sha256(*wallet_contract));
-    require_string_value(*content_hash, wallet_hash, "devWallet.contentHash");
+std::expected<LocalAccountAllocation, std::string>
+parse_allocation(json::Value const &value, std::string_view context)
+{
+  if (auto valid = validate_fields(value, {"publicKey", "initialStorageTokens"},
+                                   context);
+      !valid) {
+    return std::unexpected(valid.error());
   }
-  if (std::optional<std::string_view> deploy_entrypoint =
-          optional_string_field(dev_wallet, "deployEntrypoint", "devWallet")) {
-    require_string_value(*deploy_entrypoint,
-                         entrypoint_hex(wallet_meta::entrypoint<"deploy">()),
-                         "devWallet.deployEntrypoint");
+  auto key = require_string_field(value, "publicKey", context);
+  if (!key) {
+    return std::unexpected(key.error());
   }
-  if (std::optional<std::string_view> do_action_entrypoint =
-          optional_string_field(dev_wallet, "doActionEntrypoint",
-                                "devWallet")) {
-    require_string_value(*do_action_entrypoint,
-                         entrypoint_hex(wallet_meta::entrypoint<"do_action">()),
-                         "devWallet.doActionEntrypoint");
+  const auto public_key = decode_base58_fixed<32>(*key);
+  if (!public_key) {
+    return std::unexpected(
+        std::format("{}.publicKey must be base58 encoding of exactly 32 bytes",
+                    context));
   }
-  return profile;
+  LocalAccountAllocation allocation;
+  allocation.public_key = *public_key;
+  auto raw = require_string_field(value, "initialStorageTokens", context);
+  if (!raw) {
+    return std::unexpected(raw.error());
+  }
+  auto amount = try_parse_u64(*raw);
+  if (!amount || *amount == 0 || std::to_string(*amount) != *raw) {
+    return std::unexpected(std::format(
+        "{}.initialStorageTokens must be a positive canonical decimal amount",
+        context));
+  }
+  allocation.storage_tokens = *amount;
+  return allocation;
 }
 
 } // namespace
 
-BootstrapManifestConfig
+std::expected<LocalBootstrapConfig, std::string>
+parse_local_bootstrap_accounts(json::Value const &value)
+{
+  auto faucet = require_object_field(value, "bootstrapFaucet", "root");
+  if (!faucet) {
+    return std::unexpected(faucet.error());
+  }
+  auto allocation = parse_allocation(**faucet, "bootstrapFaucet");
+  if (!allocation) {
+    return std::unexpected(allocation.error());
+  }
+  if (allocation->storage_tokens != kLocalFaucetStorageTokens) {
+    return std::unexpected(
+        std::format("bootstrapFaucet.initialStorageTokens must be {}",
+                    kLocalFaucetStorageTokens));
+  }
+  auto const *accounts = value.find("bootstrapAccounts");
+  if (accounts == nullptr || accounts->type() != json::Value::Type::kArray) {
+    return std::unexpected("bootstrapAccounts must be an array");
+  }
+  if (accounts->as_array().size() > kMaxBootstrapAccounts) {
+    return std::unexpected("bootstrapAccounts exceeds maximum account count");
+  }
+  LocalBootstrapConfig config{.faucet_public_key = allocation->public_key};
+  std::set<Ed25519PublicKey> keys{config.faucet_public_key};
+  for (auto const &account : accounts->as_array()) {
+    auto parsed = parse_allocation(account, "bootstrapAccounts entry");
+    if (!parsed) {
+      return std::unexpected(parsed.error());
+    }
+    if (!keys.insert(parsed->public_key).second) {
+      return std::unexpected(
+          "duplicate bootstrap public key (including faucet)");
+    }
+    config.accounts.push_back(*parsed);
+  }
+  return config;
+}
+
+std::expected<BootstrapManifestConfig, std::string>
 load_bootstrap_manifest(std::filesystem::path const &path)
 {
-  std::string bytes = read_bootstrap_manifest_file(path);
-  std::expected<json::Value, json::ParseError> parsed = json::parse(bytes);
+  std::expected<std::string, std::string> bytes =
+      read_bootstrap_manifest_file(path);
+  if (!bytes) {
+    return std::unexpected(std::move(bytes.error()));
+  }
+  std::expected<json::Value, json::ParseError> parsed = json::parse(*bytes);
   if (!parsed.has_value()) {
-    throw std::runtime_error(
+    return std::unexpected(
         std::format("bootstrap manifest JSON parse failed at {}: {}",
                     parsed.error().offset, parsed.error().message));
   }
   if (parsed->type() != json::Value::Type::kObject) {
-    throw std::runtime_error("bootstrap manifest root is not an object");
+    return std::unexpected("bootstrap manifest root is not an object");
   }
 
-  const std::int64_t schema_version =
+  std::expected<std::int64_t, std::string> schema_version =
       require_integer_field(*parsed, "schemaVersion", "root");
-  // Additive optional fields do not bump schemaVersion, so exact-match is
-  // correct under the additive-only contract.
-  if (schema_version != 1) {
-    throw std::runtime_error(std::format(
-        "unsupported bootstrap manifest schemaVersion {}, expected 1",
-        schema_version));
+  if (!schema_version) {
+    return std::unexpected(std::move(schema_version.error()));
   }
-  require_string_value(require_string_field(*parsed, "kind", "root"),
-                       kBootstrapManifestKind, "kind");
-  std::string network_id =
-      std::string(require_string_field(*parsed, "networkId", "root"));
-  if (network_id.empty()) {
-    throw std::runtime_error("bootstrap manifest networkId must not be empty");
+  if (*schema_version != 5) {
+    return std::unexpected(std::format(
+        "unsupported bootstrap manifest schemaVersion {}, expected 5; "
+        "use the original runtime for legacy manifests or generate a new "
+        "manifest",
+        *schema_version));
   }
-  require_string_value(require_string_field(*parsed, "profile", "root"),
-                       kBootstrapProfile, "profile");
-  if (std::optional<std::string_view> protocol =
-          optional_string_field(*parsed, "protocol", "root")) {
-    require_string_value(*protocol, version::kHogdProtocol(), "protocol");
+  if (auto valid = validate_fields(*parsed,
+                                   {"schemaVersion", "kind", "networkHash",
+                                    "profile", "protocol", "bootstrapFaucet",
+                                    "bootstrapAccounts", "storageCostModel"},
+                                   "root");
+      !valid) {
+    return std::unexpected(valid.error());
   }
 
-  DevWalletProfile dev_wallet_profile = validate_dev_wallet_assertions(
-      require_object_field(*parsed, "devWallet", "root"));
-  const json::Value &storage_cost_model =
+  std::expected<std::string_view, std::string> kind =
+      require_string_field(*parsed, "kind", "root");
+  if (!kind) {
+    return std::unexpected(std::move(kind.error()));
+  }
+  if (std::expected<void, std::string> valid =
+          require_string_value(*kind, kBootstrapManifestKind, "kind");
+      !valid) {
+    return std::unexpected(std::move(valid.error()));
+  }
+
+  std::expected<std::string_view, std::string> network_hash_field =
+      require_string_field(*parsed, "networkHash", "root");
+  if (!network_hash_field) {
+    return std::unexpected(std::move(network_hash_field.error()));
+  }
+  std::optional<NetworkHash> network_hash =
+      parse_network_hash(*network_hash_field);
+  if (!network_hash ||
+      format_network_hash(*network_hash) != *network_hash_field) {
+    return std::unexpected("bootstrap manifest networkHash must be base58 "
+                           "encoding of exactly 32 bytes");
+  }
+
+  std::expected<std::string_view, std::string> profile =
+      require_string_field(*parsed, "profile", "root");
+  if (!profile) {
+    return std::unexpected(std::move(profile.error()));
+  }
+  if (std::expected<void, std::string> valid =
+          require_string_value(*profile, kBootstrapProfile, "profile");
+      !valid) {
+    return std::unexpected(std::move(valid.error()));
+  }
+
+  std::expected<std::optional<std::string_view>, std::string> protocol =
+      optional_string_field(*parsed, "protocol", "root");
+  if (!protocol) {
+    return std::unexpected(std::move(protocol.error()));
+  }
+  if (protocol->has_value()) {
+    if (std::expected<void, std::string> valid = require_string_value(
+            **protocol, protocol_text(version::kHogdProtocol()), "protocol");
+        !valid) {
+      return std::unexpected(std::move(valid.error()));
+    }
+  }
+
+  std::expected<const json::Value *, std::string> storage_cost_model =
       require_object_field(*parsed, "storageCostModel", "root");
-  require_string_value(require_string_field(storage_cost_model, "profile",
-                                            "storageCostModel"),
-                       kStorageCostModelProfile, "storageCostModel.profile");
+  if (!storage_cost_model) {
+    return std::unexpected(std::move(storage_cost_model.error()));
+  }
+  std::expected<std::string_view, std::string> storage_cost_profile =
+      require_string_field(**storage_cost_model, "profile", "storageCostModel");
+  if (!storage_cost_profile) {
+    return std::unexpected(std::move(storage_cost_profile.error()));
+  }
+  if (std::expected<void, std::string> valid =
+          require_string_value(*storage_cost_profile, kStorageCostModelProfile,
+                               "storageCostModel.profile");
+      !valid) {
+    return std::unexpected(std::move(valid.error()));
+  }
 
-  const json::Value &accounts =
-      require_object_field(*parsed, "bootstrapAccounts", "root");
-  const std::int64_t count =
-      require_integer_field(accounts, "count", "bootstrapAccounts");
-  if (count < 0 || std::cmp_greater(count, kMaxBootstrapAccounts)) {
-    throw std::runtime_error(
-        std::format("bootstrap manifest bootstrapAccounts.count {} exceeds "
-                    "maximum {}",
-                    count, kMaxBootstrapAccounts));
+  if (auto valid = validate_fields(**storage_cost_model, {"profile"},
+                                   "storageCostModel");
+      !valid) {
+    return std::unexpected(valid.error());
   }
-  std::string seed =
-      std::string(require_string_field(accounts, "seed", "bootstrapAccounts"));
-  if (seed.empty()) {
-    throw std::runtime_error(
-        "bootstrap manifest bootstrapAccounts.seed must not be empty");
+  auto config = parse_local_bootstrap_accounts(*parsed);
+  if (!config) {
+    return std::unexpected(config.error());
   }
-  BootstrapAccountConfig config{
-      .count = static_cast<std::uint32_t>(count),
-      .seed = std::move(seed),
-      .storage_tokens =
-          parse_u64(std::string(require_string_field(
-                        accounts, "initialStorageTokens", "bootstrapAccounts")),
-                    "bootstrap manifest initialStorageTokens"),
-      .dev_wallet_profile = std::string(dev_wallet_profile.name),
-  };
-  return {
-      .network_id = std::move(network_id),
-      .bootstrap_config = std::move(config),
+  return BootstrapManifestConfig{
+      .network_hash = *network_hash,
+      .bootstrap_config = std::move(*config),
   };
 }
 

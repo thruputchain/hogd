@@ -1,16 +1,14 @@
 name: Node Startup Order (Namespace)
 
-# Debug-builds the node and launches its binaries directly (no hog_sched/hogx)
+# Debug-builds the node and launches its binaries directly (no hog_sched)
 # in several start orders, asserting no process crashes on startup.
 
-# Manual dispatch only — run on demand from the Actions tab.
+# Manual dispatch only: run on demand from the Actions tab.
 on:
   workflow_dispatch:
 
 env:
   CARGO_NET_GIT_FETCH_WITH_CLI: "true"
-  CARGO_REGISTRIES_GROUNDHOG_TOKEN: ${{ secrets.GROUNDHOG_REGISTRY_TOKEN }}
-  CARGO_REGISTRY_GLOBAL_CREDENTIAL_PROVIDERS: cargo:token
   CARGO_BUILD_JOBS: "6"
 
 jobs:
@@ -20,41 +18,19 @@ jobs:
       contents: read
       actions: read
     steps:
-      - name: Setup SSH Agent
-        uses: webfactory/ssh-agent@v0.10.0
-        with:
-          ssh-private-key: |
-            ${{ secrets.HOGD_GH_ACTIONS_PROTOCOL_ACCESS_KEY }}
-            ${{ secrets.HOGD_TO_BCS_ACCESS_KEY }}
-            ${{ secrets.HOGD_TO_INTEGRATION_TEST_CONTRACTS_KEY }}
-            ${{ secrets.HOGD_TO_SDK_RS_ACCESS_KEY }}
-            ${{ secrets.HOGD_TO_BCS_RS_KEY }}
-            ${{ secrets.HOGD_SELF_ACCESS_KEY }}
-            ${{ secrets.HOGD_TO_PROTOCOL_RS_KEY }}
-            ${{ secrets.HOGD_TO_SERDE_ARRAYS }}
-            ${{ secrets.HOGD_TO_METRICS_HISTORY_KEY }}
-            ${{ secrets.HOGD_XDRS_ACCESS_KEY }}
-            ${{ secrets.HOGD_TO_XDR_COMMON_ACCESS_KEY }}
-            ${{ secrets.HOGD_TO_CHUCKD_ACCESS_KEY }}
-            ${{ secrets.HOGD_TO_PROTOCOL_GO }}
-            ${{ secrets.HOGD_TO_GROUNDHOG_GO }}
-            ${{ secrets.HOGD_TO_LIB_GO_KEY }}
-            ${{ secrets.HOGD_TO_SCP_KEY }}
-            ${{ secrets.HOGD_TO_XDR_RPC }}
-            ${{ secrets.HOGD_TO_ABORT_RS_KEY }}
-            ${{ secrets.HOGD_TO_HOGX_KEY }}
-
       - name: Checkout
-        uses: namespacelabs/nscloud-checkout-action@v8
+        uses: namespacelabs/nscloud-checkout-action@def520b6c21233362f09c9ceda4352c51cceca26 # v8.2.2
         with:
+          persist-credentials: false
           submodules: false
 
       - name: Configure Namespace Cache
-        uses: namespacelabs/nscloud-cache-action@v1
+        uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1.7.0
         with:
           cache: rust
           path: |
             ~/.cache/ccache
+            ~/.cache/sccache
             ~/.cache/hogcache
             ~/.cargo
 
@@ -69,12 +45,12 @@ jobs:
             if [[ ! -d "$cache_dir" ]]; then
               echo "HOGCACHE: Cloning fresh mirror for $repo_path"
               mkdir -p "$(dirname "$cache_dir")"
-              git clone --mirror --quiet https://github.com/$repo_path.git "$cache_dir"
+              git clone --mirror --quiet "https://github.com/$repo_path.git" "$cache_dir"
             else
               echo "HOGCACHE: Using cached mirror for $repo_path"
               git -C "$cache_dir" fetch --prune origin 2>/dev/null || true
             fi
-            git config --global url."file://$cache_dir".insteadOf https://github.com/$repo_path.git
+            git config --global url."file://$cache_dir".insteadOf "https://github.com/$repo_path.git"
           }
 
           cache_repo facebook/rocksdb
@@ -85,6 +61,8 @@ jobs:
           cache_repo google/glog
           cache_repo BLAKE3-team/BLAKE3
           cache_repo corrosion-rs/corrosion
+          cache_repo pq-code-package/mldsa-native
+          cache_repo C2SP/wycheproof
 
       - name: Initialize Submodules
         run: git submodule update --init --recursive
@@ -92,38 +70,44 @@ jobs:
       - name: Configure Environment
         run: |
           echo 'GCC_CC=gcc-15' > ./scripts/conf.sh
-          echo 'GCC_CXX=g++-15' >> ./scripts/conf.sh
-          echo 'CLANG_CC=/usr/bin/clang-21' >> ./scripts/conf.sh
-          echo 'CLANG_CXX=/usr/bin/clang++-21' >> ./scripts/conf.sh
-          echo 'CLANG_FORMAT=clang-format-21' >> ./scripts/conf.sh
-          echo 'NPROC=20' >> ./scripts/conf.sh
+          {
+            echo 'GCC_CXX=g++-15'
+            echo 'CLANG_CC=/usr/bin/clang-21'
+            echo 'CLANG_CXX=/usr/bin/clang++-21'
+            echo 'CLANG_FORMAT=clang-format-21'
+            echo 'NPROC=20'
+          } >> ./scripts/conf.sh
           chmod u+x ./scripts/conf.sh
 
-          echo "CCACHE_DIR=$HOME/.cache/ccache" >> $GITHUB_ENV
-          echo "CCACHE_NAMESPACE=startup-order" >> $GITHUB_ENV
-          echo "CCACHE_MAXSIZE=10G" >> $GITHUB_ENV
+          {
+            echo "CCACHE_DIR=$HOME/.cache/ccache"
+            echo "CCACHE_NAMESPACE=startup-order"
+            echo "CCACHE_MAXSIZE=10G"
+          } >> "$GITHUB_ENV"
 
       - name: Cargo Fetch
         run: ./scripts/fetch.sh
 
+      - uses: ./.github/actions/setup-sccache
+
       - name: Build GCC Debug (node binaries only)
         run: |
           # Configure only (-n), then build just the node daemons this test
-          # launches and their transitive deps — not the whole tree, tests, or
+          # launches and their transitive deps, not the whole tree, tests, or
           # benchmarks. Target names from the hogd/*/CMakeLists.txt files
-          # (hogdb_exec has OUTPUT_NAME hogdb).
+          # The CMake target names match the installed executable names.
           ./scripts/build.sh -d build/gcc -t Debug -c gcc -f "-Werror" -n
           cmake --build build/gcc --parallel "$(nproc)" --target \
             loadgen_server \
-            mempool_exec \
-            hogexec \
-            event_exec \
-            indexer_exec \
-            hogdb_exec \
-            auth_exec
+            hog-mempool \
+            hog-exec \
+            hog-event \
+            hog-indexer \
+            hog-db \
+            hog-auth
 
       - name: Install Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
         with:
           go-version: "1.24.4"
 
@@ -132,8 +116,8 @@ jobs:
           # Both build scripts place their output binary in $PWD; run from
           # build/gcc so chuckd.dev/scpd.dev sit alongside the C++ binaries.
           pushd build/gcc >/dev/null
-          ../../groundhog-go/chuckd/scripts/build_scpd.sh
-          ../../groundhog-go/chuckd/scripts/build_chuckd.sh
+          ../../thruput-go/chuckd/scripts/build_scpd.sh
+          ../../thruput-go/chuckd/scripts/build_chuckd.sh
           popd >/dev/null
 
       - name: "Scenario: mempool-first"
@@ -153,7 +137,7 @@ jobs:
 
       # Reproduction attempt for the reported "wrong start order" crash:
       # coordinator drives traffic before the mempool's downstream services
-      # (auth/hogexec/hogdb) connect. Expected to FAIL (mempool aborts on an
+      # (auth/hog-exec/hog-db) connect. Expected to FAIL (mempool aborts on an
       # RPC to a not-yet-ready fd) if that hypothesis holds. Runs last so the
       # known-good orderings above are exercised first.
       - name: "Scenario: coordinator-first"
@@ -165,6 +149,15 @@ jobs:
       # passes if the mempool gates on auth readiness instead.
       - name: "Scenario: starve-auth"
         run: ./scripts/ci/startup_order_test.sh starve-auth
+
+      - name: "Scenario: starve-exec"
+        run: ./scripts/ci/startup_order_test.sh starve-exec
+
+      - name: "Scenario: starve-db"
+        run: ./scripts/ci/startup_order_test.sh starve-db
+
+      - name: "Scenario: starve-event"
+        run: ./scripts/ci/startup_order_test.sh starve-event
 
       - name: Print Log Download Instructions
         if: always()

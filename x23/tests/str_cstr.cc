@@ -225,7 +225,7 @@ TEST(StrCstr, ReinterpretRoundTrip)
   check_cstr(s2, 5);
 }
 
-// Reinterpret from a Vec<uint8_t> that was never a string — the byte
+// Reinterpret from a Vec<uint8_t> that was never a string: the byte
 // at *b_.end has no reason to be '\0' unless terminate() is called.
 TEST(StrCstr, ReinterpretFromVecU8)
 {
@@ -234,6 +234,27 @@ TEST(StrCstr, ReinterpretFromVecU8)
     v.push_back(c);
   auto s = std::move(v).reinterpret<x23::Str>();
   check_cstr(s, 5);
+}
+
+// An unallocated Vec has null begin/end/bufend.  Reinterpreting to a type
+// with a smaller kExtraAlloc must not offset the null bufend, or the result
+// claims capacity over a null buffer and the next insert writes through it.
+TEST(StrCstr, ReinterpretEmptyKeepsNullBuffer)
+{
+  x23::Str s;
+  auto v = std::move(s).reinterpret<x23::Vec<unsigned char>>();
+  EXPECT_EQ(v.data(), nullptr);
+  EXPECT_EQ(v.size(), 0U);
+  EXPECT_EQ(v.capacity(), 0U);
+  v.push_back('x');
+  EXPECT_EQ(v.size(), 1U);
+  EXPECT_EQ(v[0], 'x');
+
+  x23::Vec<unsigned char> empty;
+  auto s2 = std::move(empty).reinterpret<x23::Str>();
+  EXPECT_EQ(s2.size(), 0U);
+  s2.push_back('y');
+  check_cstr(s2, 1);
 }
 
 // Construct a Str directly via the Buf-based constructor with a

@@ -1,0 +1,340 @@
+#pragma once
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <expected>
+#include <memory>
+#include <span>
+#include <vector>
+
+#include "hogd/hog_exec/runtime/gas_cost_table.h"
+#include "hogd/hog_exec/runtime/rv32/encoding.h"
+#include "hogd/hog_exec/runtime/rv32/program.h"
+
+namespace hogd::rv32 {
+
+// `u8'...'` character literals so the on-the-wire artifact magic is the UTF-8
+// code unit of each character, independent of the ordinary execution character
+// set (`-fexec-charset`). An ordinary `'G'` would instead be an
+// implementation-defined byte. See hogd issue #2689.
+inline constexpr std::array<uint8_t, 8> kArtifactMagic = {u8'G', u8'H', u8'R',
+                                                          u8'V', u8'3', u8'2',
+                                                          u8'A', u8'1'};
+// v5 and v6 stay readable so existing contracts remain executable; removing
+// either requires a separate network transition decision. v6 added the
+// extension list. v7 declares the syscall API minor version the guest was
+// built against where v5 and v6 declare a gas schedule.
+inline constexpr uint32_t kArtifactVersion5 = 5;
+inline constexpr uint32_t kArtifactVersion6 = 6;
+inline constexpr uint32_t kArtifactVersion7 = 7;
+// A v7 header. A v5 or v6 header adds the gas schedule digest, shifting the
+// fields after it.
+inline constexpr uint32_t kArtifactHeaderBytes = 120;
+inline constexpr uint32_t kArtifactGasDigestBytes = 8;
+inline constexpr uint32_t kArtifactV5V6HeaderBytes =
+    kArtifactHeaderBytes + kArtifactGasDigestBytes;
+inline constexpr uint64_t kArtifactVmProfileDigest = 0x55c53a685f0eb33dULL;
+// v3: the VM initializes sp (x2) to zero; the guest must establish its stack.
+// v2 seeded sp to the top of data memory.
+inline constexpr uint32_t kArtifactEntryAbiVersion = 3;
+// The syscall API major version (syscall_api_version.major in the protocol's
+// syscalls.yaml; rv32_contract.cc pins the two equal): the calling convention
+// and every syscall's number and signature.
+// v1: register-native syscall ABI (args in a0..a7, no memory frame/footer).
+inline constexpr uint32_t kArtifactSyscallAbiVersion = 1;
+inline constexpr uint32_t kArtifactFlagsRequiredValue = 0;
+inline constexpr size_t kArtifactDigestBytes = 32;
+inline constexpr size_t kArtifactFormatVersionOffset = 8;
+inline constexpr size_t kArtifactHeaderSizeOffset = 12;
+inline constexpr size_t kArtifactVmProfileOffset = 16;
+inline constexpr size_t kArtifactFlagsOffset = 24;
+inline constexpr size_t kArtifactEntryAbiOffset = 28;
+inline constexpr size_t kArtifactSyscallAbiOffset = 32;
+// v7: the syscall API minor version the guest was built against. Admission
+// requires it to be one the chain implements; what a syscall costs is the
+// chain's, not the artifact's.
+inline constexpr size_t kArtifactSyscallApiMinorOffset = 36;
+// v5 and v6: a gas schedule version where the minor is, then its digest. The
+// offsets below are for v7, and kArtifactGasDigestBytes higher in v5 and v6.
+inline constexpr size_t kArtifactGasVersionOffset = 36;
+inline constexpr size_t kArtifactGasDigestOffset = 40;
+inline constexpr size_t kArtifactMemoryBytesOffset = 40;
+inline constexpr size_t kArtifactCodeSizeOffset = 44;
+inline constexpr size_t kArtifactInitialMemorySizeOffset = 48;
+inline constexpr size_t kArtifactInitialMemoryStartOffset = 52;
+inline constexpr size_t kArtifactCodeDigestOffset = 56;
+inline constexpr size_t kArtifactInitialMemoryDigestOffset =
+    kArtifactCodeDigestOffset + kArtifactDigestBytes;
+inline constexpr char8_t kArtifactSectionDigestAlgorithm[] = u8"sha256";
+inline constexpr char8_t kArtifactCanonicalSectionOrder[] =
+    u8"header|code|initial_memory|extensions";
+
+static_assert(kArtifactInitialMemoryDigestOffset + kArtifactDigestBytes ==
+              kArtifactHeaderBytes);
+
+// The gas schedule declarations a v5 or v6 artifact may carry, matched as
+// version/digest pairs. They select nothing: every artifact executes at this
+// build's prices. Frozen, because deployed v5 and v6 artifacts carry them.
+struct AcceptedGasSchedule {
+  uint32_t version;
+  uint64_t digest;
+};
+
+inline constexpr std::array<AcceptedGasSchedule, 3> kV5V6GasSchedules = {{
+    {.version = 3, .digest = 0x918317c21c46bb60ULL},
+    {.version = 4, .digest = 0xa958d226df658598ULL},
+    {.version = 5, .digest = 0x0c3a7f084fad6a08ULL},
+}};
+
+constexpr uint64_t
+format_fingerprint_u64(uint64_t digest, const char8_t *name, uint64_t value)
+{
+  return fnv_digest_u64(fnv_digest_name(digest, name), value);
+}
+
+template<size_t N>
+constexpr uint64_t
+format_fingerprint_bytes(uint64_t digest, const char8_t *name,
+                         const std::array<uint8_t, N> &bytes)
+{
+  digest = fnv_digest_name(digest, name);
+  digest = fnv_digest_u64(digest, N);
+  for (uint8_t byte : bytes) {
+    digest = fnv_digest_byte(digest, byte);
+  }
+  return digest;
+}
+
+template<size_t N>
+constexpr uint64_t
+format_fingerprint_string(uint64_t digest, const char8_t *name,
+                          const char8_t (&value)[N])
+{
+  static_assert(N > 0);
+  digest = fnv_digest_name(digest, name);
+  digest = fnv_digest_u64(digest, N - 1);
+  for (size_t i = 0; i < N - 1; ++i) {
+    digest = fnv_digest_byte(digest, static_cast<uint8_t>(value[i]));
+  }
+  return digest;
+}
+
+constexpr uint64_t
+format_fingerprint_layout_field(uint64_t digest, const char8_t *offset_name,
+                                const char8_t *size_name, uint64_t offset,
+                                uint64_t size)
+{
+  digest = format_fingerprint_u64(digest, offset_name, offset);
+  return format_fingerprint_u64(digest, size_name, size);
+}
+
+// format_version is a sensitivity-test hook. A format change must also update
+// the domain string below; changing the argument alone cannot reproduce other
+// format versions.
+constexpr uint64_t
+format_fingerprint(uint32_t format_version = kArtifactVersion7)
+{
+  uint64_t digest = kFnvOffsetBasis;
+  digest = fnv_digest_name(digest, u8"groundhog.rv32.artifact.format.v7");
+
+  digest = format_fingerprint_bytes(digest, u8"magic", kArtifactMagic);
+  digest = format_fingerprint_u64(digest, u8"format_version", format_version);
+  digest =
+      format_fingerprint_u64(digest, u8"header_bytes", kArtifactHeaderBytes);
+  digest = format_fingerprint_u64(digest, u8"vm_profile_digest",
+                                  kArtifactVmProfileDigest);
+  digest = format_fingerprint_u64(digest, u8"flags_required_value",
+                                  kArtifactFlagsRequiredValue);
+  digest = format_fingerprint_u64(digest, u8"entry_abi_version",
+                                  kArtifactEntryAbiVersion);
+  digest = format_fingerprint_u64(digest, u8"syscall_api_major",
+                                  kArtifactSyscallAbiVersion);
+
+  digest = format_fingerprint_layout_field(digest, u8"header.magic.offset",
+                                           u8"header.magic.size", 0,
+                                           kArtifactMagic.size());
+  digest =
+      format_fingerprint_layout_field(digest, u8"header.format_version.offset",
+                                      u8"header.format_version.size",
+                                      kArtifactFormatVersionOffset, 4);
+  digest =
+      format_fingerprint_layout_field(digest, u8"header.header_size.offset",
+                                      u8"header.header_size.size",
+                                      kArtifactHeaderSizeOffset, 4);
+  digest = format_fingerprint_layout_field(digest, u8"header.vm_profile.offset",
+                                           u8"header.vm_profile.size",
+                                           kArtifactVmProfileOffset, 8);
+  digest = format_fingerprint_layout_field(digest, u8"header.flags.offset",
+                                           u8"header.flags.size",
+                                           kArtifactFlagsOffset, 4);
+  digest = format_fingerprint_layout_field(digest, u8"header.entry_abi.offset",
+                                           u8"header.entry_abi.size",
+                                           kArtifactEntryAbiOffset, 4);
+  digest = format_fingerprint_layout_field(digest,
+                                           u8"header.syscall_api_major.offset",
+                                           u8"header.syscall_api_major.size",
+                                           kArtifactSyscallAbiOffset, 4);
+  digest = format_fingerprint_layout_field(digest,
+                                           u8"header.syscall_api_minor.offset",
+                                           u8"header.syscall_api_minor.size",
+                                           kArtifactSyscallApiMinorOffset, 4);
+  digest =
+      format_fingerprint_layout_field(digest, u8"header.memory_bytes.offset",
+                                      u8"header.memory_bytes.size",
+                                      kArtifactMemoryBytesOffset, 4);
+  digest = format_fingerprint_layout_field(digest, u8"header.code_size.offset",
+                                           u8"header.code_size.size",
+                                           kArtifactCodeSizeOffset, 4);
+  digest =
+      format_fingerprint_layout_field(digest,
+                                      u8"header.initial_memory_size.offset",
+                                      u8"header.initial_memory_size.size",
+                                      kArtifactInitialMemorySizeOffset, 4);
+  digest =
+      format_fingerprint_layout_field(digest,
+                                      u8"header.initial_memory_start.offset",
+                                      u8"header.initial_memory_start.size",
+                                      kArtifactInitialMemoryStartOffset, 4);
+  digest =
+      format_fingerprint_layout_field(digest, u8"header.code_digest.offset",
+                                      u8"header.code_digest.size",
+                                      kArtifactCodeDigestOffset,
+                                      kArtifactDigestBytes);
+  digest =
+      format_fingerprint_layout_field(digest,
+                                      u8"header.initial_memory_digest.offset",
+                                      u8"header.initial_memory_digest.size",
+                                      kArtifactInitialMemoryDigestOffset,
+                                      kArtifactDigestBytes);
+
+  digest = format_fingerprint_string(digest, u8"section_digest_algorithm",
+                                     kArtifactSectionDigestAlgorithm);
+  digest =
+      format_fingerprint_u64(digest, u8"digest_bytes", kArtifactDigestBytes);
+  digest =
+      format_fingerprint_u64(digest, u8"instruction_bytes", kInstructionBytes);
+  // The minor itself is not folded: it is the guest's, and a chain admits any
+  // minor up to its own.
+  digest = format_fingerprint_u64(digest, u8"syscall_api_minor_le_host", 1);
+
+  digest = format_fingerprint_u64(digest, u8"memory_bytes_nonzero", 1);
+  digest = format_fingerprint_u64(digest, u8"memory_bytes_le_max", 1);
+  digest = format_fingerprint_u64(digest, u8"code_size_nonzero", 1);
+  digest =
+      format_fingerprint_u64(digest,
+                             u8"initial_memory_start_plus_size_le_memory_bytes",
+                             1);
+  digest = format_fingerprint_u64(digest,
+                                  u8"initial_memory_start_zero_when_empty", 1);
+  // The extension list's framing. Kinds are not folded: adding one does not
+  // change the format.
+  digest = format_fingerprint_string(digest, u8"extensions_encoding", u8"xdr");
+  digest = format_fingerprint_u64(digest, u8"extensions_kind_nonzero", 1);
+  digest =
+      format_fingerprint_u64(digest, u8"extensions_kind_strictly_ascending", 1);
+  digest = format_fingerprint_u64(digest, u8"extensions_xdr_padding_zero", 1);
+  digest = format_fingerprint_string(digest, u8"canonical_section_order",
+                                     kArtifactCanonicalSectionOrder);
+  digest =
+      format_fingerprint_u64(digest, u8"no_section_gaps_or_trailing_bytes", 1);
+  return digest;
+}
+
+inline constexpr uint64_t kArtifactFormatFingerprint = format_fingerprint();
+static_assert(kArtifactFormatFingerprint == 0x95cbfa8b3b2f37daULL);
+static_assert(format_fingerprint(kArtifactVersion7 + 1) !=
+              kArtifactFormatFingerprint);
+
+// The fingerprints a lowerer may report: this build's v7 one, and those of
+// the v5 and v6 lowerers, retained with their readers. A fingerprint is a
+// producer/runtime compatibility check and not consensus; adding a syscall
+// does not move it.
+inline constexpr std::array<uint64_t, 6> kAcceptedFormatFingerprints = {
+    kArtifactFormatFingerprint,
+    0x0e336ac8e46602e1ULL, // v6, gas table v3.
+    0xd96927c3425ee88eULL, // v6, gas table v4.
+    0x4171b4b8dc19b9abULL, // v5, gas table v4.
+    0x8e5caf3e9cd23b22ULL, // v5, gas table v3, fixed bounds.
+    0xc5f00a7d4451045eULL, // v5, gas table v3, caller bounds (tools 0.43.0).
+};
+
+using ArtifactDigest = std::array<uint8_t, kArtifactDigestBytes>;
+
+// RV32 artifact v7 header, little-endian, 120 bytes:
+// magic[8], format_version, header_bytes, vm_profile_digest, flags,
+// entry_abi_version, syscall_api_major, syscall_api_minor, memory_bytes,
+// code_size, initial_memory_size, initial_memory_start, sha256(code),
+// sha256(initial_memory).
+// A v5 or v6 header is 128 bytes: gas_schedule_version in place of
+// syscall_api_minor, followed by an 8-byte gas_schedule_digest.
+// Body: header || code || initial_memory || extensions, exactly; section file
+// positions are derived from the canonical order, not stored. Method dispatch
+// is in the guest (since v4). The stored image is placed at data-space VA
+// initial_memory_start (a guest VA, unrelated to file layout); the runtime
+// zero-fills [0, start) (e.g. a stack-first guest's stack region) and
+// [start + size, memory_bytes).
+//
+// extensions is an XDR Rv32ArtifactExtensions (contract.x) running to the end
+// of the artifact: (kind, opaque body) pairs with nonzero, strictly ascending
+// kinds. The runtime checks only that framing and stores bodies (such as the
+// contract spec) without interpreting them; they stay outside guest memory
+// and are authenticated by the enclosing contract hash. A v5 body ends after
+// initial_memory and reads as having no extensions.
+enum class ArtifactError {
+  kTooSmall,
+  kBadMagic,
+  kUnsupportedFormatVersion,
+  kBadHeaderSize,
+  kUnsupportedVmProfile,
+  kUnsupportedFlags,
+  kUnsupportedEntryAbi,
+  kUnsupportedSyscallAbi,
+  // v7: the declared syscall API minor is outside the range the caller admits.
+  kUnsupportedSyscallApiMinor,
+  kGasScheduleVersionMismatch,
+  kGasScheduleDigestMismatch,
+  kMemorySizeInvalid,
+  kCodeSizeInvalid,
+  kInitialMemoryTooLarge,
+  kInvalidSectionLayout,
+  kCodeDigestMismatch,
+  kInitialMemoryDigestMismatch,
+  kInvalidProgram,
+};
+
+struct ArtifactImage {
+  std::shared_ptr<const Program> program;
+  // Materialized prefix [0, initial_memory_start + stored size): leading
+  // zeros below the image's load VA are included so consumers can keep
+  // writing it at data address 0.
+  std::vector<uint8_t> initial_memory;
+  uint32_t memory_bytes = kDefaultMaxMemoryBytes;
+};
+
+// The ThreadedArtifactImage output from parse_threaded_artifact must not
+// outlive the input span.
+struct ThreadedArtifactImage {
+  std::span<const uint8_t> code;
+  std::span<const uint8_t> initial_memory;
+  // Data-space VA where initial_memory is placed; [0, start) zero-fills.
+  uint32_t initial_memory_start = 0;
+  uint32_t memory_bytes = kDefaultMaxMemoryBytes;
+};
+
+// Canonical SHA-256 over one artifact section. Infallible by construction:
+// if the underlying digest cannot be computed the process dies rather than
+// returning a value the caller might mistake for a real digest (hogd #2696).
+[[nodiscard]]
+ArtifactDigest artifact_digest(std::span<const uint8_t> bytes);
+
+// `limits` bounds the code_size and memory_bytes the header may declare.
+[[nodiscard]]
+std::expected<ArtifactImage, ArtifactError>
+parse_artifact(std::span<const uint8_t> bytes, Rv32Limits limits);
+
+[[nodiscard]]
+std::expected<ThreadedArtifactImage, ArtifactError>
+parse_threaded_artifact(std::span<const uint8_t> bytes, Rv32Limits limits);
+
+} // namespace hogd::rv32

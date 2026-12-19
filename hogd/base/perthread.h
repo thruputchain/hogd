@@ -155,9 +155,21 @@ private:
   static void expand(size_t n)
   {
     std::scoped_lock g(lock_);
-    if (items_.empty())
-      threads_.push_back(&items_);
-    items_.resize(n);
+    if (!items_.empty()) {
+      items_.resize(n);
+      return;
+    }
+    // A thread's first expand registers it. If the resize throws, unregister:
+    // remove() skips a thread whose items are empty, so a registration left in
+    // threads_ would outlive the thread.
+    threads_.push_back(&items_);
+    try {
+      items_.resize(n);
+    } catch (...) {
+      // Still the last entry: lock_ is held.
+      threads_.pop_back();
+      throw;
+    }
   }
 
   static void remove(TLItems *items) noexcept

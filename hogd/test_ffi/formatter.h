@@ -45,9 +45,10 @@ template<> struct formatter<ForeignTracedInvokeResult> {
     return format_to(ctx.out(),
                      "serialized_output=[{}], gas_consumed={}, "
                      "serialized_trace=[{}], serialized_events=[{}], "
-                     "ffi_error_code={}",
+                     "serialized_outbound_messages=[{}], ffi_error_code={}",
                      result.serialized_output, result.gas_consumed,
                      result.serialized_trace, result.serialized_events,
+                     result.serialized_outbound_messages,
                      std::to_underlying(result.ffi_error_code));
   }
 };
@@ -61,6 +62,15 @@ template<> struct formatter<ForeignTryCommitResult> {
                      "ffi_error_code={}",
                      result.result_code, result.serialized_conflict,
                      std::to_underlying(result.ffi_error_code));
+  }
+};
+
+template<> struct formatter<GetRv32StackUsageResult> {
+  static constexpr auto parse(format_parse_context &ctx) { return ctx.begin(); }
+  static auto format(const GetRv32StackUsageResult &result, auto &ctx)
+  {
+    return format_to(ctx.out(), "records=[{}], ffi_error_code={}",
+                     result.records, std::to_underlying(result.ffi_error_code));
   }
 };
 
@@ -127,6 +137,16 @@ template<> struct formatter<VerifyAuthResultFromDBResult> {
   {
     return format_to(ctx.out(), "auth_error_code={}, ffi_error_code={}",
                      result.auth_error_code,
+                     std::to_underlying(result.ffi_error_code));
+  }
+};
+
+template<> struct formatter<OpenMockInvocationFrameResult> {
+  static constexpr auto parse(format_parse_context &ctx) { return ctx.begin(); }
+  static auto format(const OpenMockInvocationFrameResult &result, auto &ctx)
+  {
+    return format_to(ctx.out(), "syscall_error_code={}, ffi_error_code={}",
+                     result.syscall_error_code,
                      std::to_underlying(result.ffi_error_code));
   }
 };

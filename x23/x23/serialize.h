@@ -116,7 +116,9 @@ consteval SizeBounds
 xdr_size_bounds()
 {
   using enum XdrCategory;
-  if constexpr (is_one_of<X, Blacklist...> || !is_xdr_type<X>)
+  if constexpr (is_boxed_leaf<X>)
+    return xdr_size_bounds<typename X::value_type, Blacklist...>();
+  else if constexpr (is_one_of<X, Blacklist...> || !is_xdr_type<X>)
     // If X is in Blacklist, it means we have a recursive or
     // mutually-recursive type, so it could go on forever.  (min
     // doesn't matter because in any recursive type there's a Ptr or
@@ -336,6 +338,11 @@ struct Serializer {
   {
     visit_fields(*this, x);
   }
+  template<typename T> requires is_boxed_leaf<Box<T>>
+  void operator()(const Box<T> &b)
+  {
+    (*this)(*b);
+  }
   template<is_xdr_union X> void operator()(const X &u)
   {
     if (!union_valid(u)) [[unlikely]]
@@ -415,6 +422,29 @@ template<typename X, size_t N, typename T> requires serializes_like<T, X>
 struct serialize_equiv<std::array<X, N>, span<T, N>> : std::true_type {};
 
 static_assert(serializes_like<span<const int32_t>, Vec<int32_t>>);
+
+template<typename T>
+inline size_t
+xdr_size(const XdrSharedPtr<T> &p)
+{
+  if (p) {
+    return 4UZ + x23::xdr_size(*p);
+  }
+  return 4UZ;
+}
+
+template<typename T>
+inline void
+xdr_serialize(auto &serializer, const XdrSharedPtr<T> &p)
+{
+  if (p) {
+    serializer.put32(1);
+    serializer(*p);
+  }
+  else {
+    serializer.put32(0);
+  }
+}
 
 template<is_xdr_serializable T>
 inline size_t
@@ -529,8 +559,11 @@ serialize_to(Buf *bufp, const is_xdr_serializable auto &x)
 Buf
 serialize(const is_xdr_serializable auto &...x)
 {
+  // One allocation for all the arguments rather than one for each.
   Buf ret;
-  (serialize_to(&ret, x), ...);
+  ret.resize_uninitialized((0UZ + ... + xdr_size(x)));
+  detail::Serializer s{ret.data()};
+  (s(x), ...);
   return ret;
 }
 
@@ -544,10 +577,11 @@ public:
   BufViewEnd(BufView b) noexcept : BufView(b), bufend_{data() + size()} {}
   BufViewEnd(BufView b, const uint8_t *be) noexcept : BufView(b), bufend_(be) {}
   BufViewEnd(BufView b, const Buf &container) noexcept
-    : BufView(b), bufend_(container.data() + container.capacity())
+    : BufView(b),
+      bufend_(b.data() ? container.data() + container.capacity() : nullptr)
   {
 #ifndef NDEBUG
-    if (!empty()) {
+    if (data()) {
       x23assert(data() >= container.data());
       x23assert(data() + size() <= container.data() + container.size());
     }
@@ -572,7 +606,9 @@ consteval auto
 get_field_types()
 {
   using enum XdrCategory;
-  if constexpr (is_xdr_cat<X, kPtr, kVec, kArray>)
+  if constexpr (is_boxed_leaf<X>)
+    return get_field_types<typename X::value_type>();
+  else if constexpr (is_xdr_cat<X, kPtr, kVec, kArray>)
     return type_sequence<typename X::value_type>{};
   else if constexpr (is_xdr_cat<X, kStruct>)
     return []<size_t... I>(std::index_sequence<I...>) {
@@ -631,19 +667,32 @@ template<typename X>
 concept contains_recursive_xdr =
     is_xdr_type<X> && detail::xdr_contains_recursive<X>();
 
-// Default number of stack frames allowed corresponding to recursive
-// structs and unions.
+// Default maximum nesting depth of recursive structs/unions during decoding.
+// Non-recursive wrappers do not count. Override per call when needed; changes
+// to this process-wide default must not race with deserialization.
 extern size_t deserialization_recursion_limit;
+
+// Specialize for a vector, string or opaque type to bound its length at decode
+// time by a runtime value: the length prefix is checked against max_len()
+// before anything is allocated.  Key it on a type no other field shares, and
+// make sure every translation unit decoding that type sees the
+// specialization.
+//
+//   template<> struct x23::decode_limits<x23::XdrVec<Token>> {
+//     static std::uint32_t max_len();
+//   };
+template<typename X> struct decode_limits {};
 
 namespace detail {
 
 struct DeserializationRecursionChecker {
-  size_t recursion_limit_ = deserialization_recursion_limit;
+  size_t recursion_limit_;
+  size_t initial_recursion_limit_;
   void recurse(this auto &&self)
   {
     if (!self.recursion_limit_) [[unlikely]]
       self.raise("x23::Deserializer: exceeded recursion limit of {}",
-                 deserialization_recursion_limit);
+                 self.initial_recursion_limit_);
     --self.recursion_limit_;
   }
 };
@@ -656,13 +705,18 @@ struct Deserializer
   const uint8_t *const e;  // end of valid input (might read beyond)
   const uint8_t *const ee; // end of buffer (shouldn't read beyond)
 
-  Deserializer(BufViewEnd b) noexcept
-    : Deserializer(b.data(), b.data() + b.size(), b.bufend())
+  Deserializer(BufViewEnd b, size_t recursion_limit) noexcept
+    : Deserializer(b.data(), b.data() + b.size(), b.bufend(), recursion_limit)
   {}
-  Deserializer(const uint8_t *p0, const uint8_t *e0,
-               const uint8_t *ee0) noexcept
+  Deserializer(const uint8_t *p0, const uint8_t *e0, const uint8_t *ee0,
+               size_t recursion_limit) noexcept
     : p(p0), e(e0), ee(ee0)
-  {}
+  {
+    if constexpr (CheckRecursion) {
+      this->recursion_limit_ = recursion_limit;
+      this->initial_recursion_limit_ = recursion_limit;
+    }
+  }
 
   // Check for buffer overrun at end of deserialization--must not use
   // Deserializer without eventually calling this.  (Since it throws,
@@ -768,6 +822,7 @@ struct Deserializer
     if (size > x.max_size()) [[unlikely]]
       raise("length {} exceeds maximum deserializing {}", size,
             xdr_type_name<X>());
+    check_decode_limit<X>(size);
     size_t rem = size % 4;
     if (rem == 0) {
       if constexpr (Safe)
@@ -805,6 +860,15 @@ struct Deserializer
     }
   }
 
+  template<typename X> void check_decode_limit(size_t size) const
+  {
+    if constexpr (requires { decode_limits<X>::max_len(); })
+      if (uint32_t limit = decode_limits<X>::max_len(); size > limit)
+          [[unlikely]]
+        raise("length {} exceeds runtime limit {} deserializing {}", size,
+              limit, xdr_type_name<X>());
+  }
+
   bool unsafe_ok(SizeBounds b) const { return ee - p >= ptrdiff_t(b.max_); }
 
   template<bool Safe, is_xdr_cat<XdrCategory::kArray> X> void go(X &x)
@@ -820,6 +884,7 @@ struct Deserializer
   template<bool Safe, is_xdr_cat<XdrCategory::kVec> X> void go(X &x)
   {
     size_t size = get32<Safe>();
+    check_decode_limit<X>(size);
     // TODO(geoff): the following code would standardize behavior on bad input
     // vecs as throwing XdrBadInput, instead of the current behavior (throw
     // XdrLengthError). Before making this change (an extra if statement), do a
@@ -853,31 +918,41 @@ struct Deserializer
       go<Safe>(*x);
   }
 
+  template<bool Safe, typename T> requires is_boxed_leaf<Box<T>>
+  void go(Box<T> &b)
+  {
+    go<Safe>(*b);
+  }
+
   template<bool Safe, is_xdr_struct X> void go(X &x)
   {
     constexpr SizeBounds kSB = xdr_size_bounds<X>();
-    if constexpr (CheckRecursion && is_recursive_xdr<X>)
-      this->recurse();
     if constexpr (std::tuple_size_v<X> == 0)
       return;
-    else if (!Safe || unsafe_ok(kSB))
-      visit_fields([this](auto &x) { this->go<false>(x); }, x);
-    else if constexpr (kSB.min_ <
-                       xdr_size_bounds<std::tuple_element_t<0, X>>().max_)
-      visit_fields([this](auto &x) { this->go<true>(x); }, x);
-    // If we are Safe, but the minimum size of the whole structure is
-    // greater than the maximum size of field 0, then we might as well
-    // check once against the minimum size of the structure and then
-    // unmarshal the first few fields unsafely.  That optimizes the
-    // case of a structure that starts with a bunch of integers and
-    // ends with a vector, like call_body.
-    else if (ee - p < ptrdiff_t(xdr_size_bounds<X>().min_))
-      throw XdrBadInput("x23::Deserializer: input too short");
     else {
-      constexpr auto kUF = first_unsafe_field<X>(xdr_size_bounds<X>().min_);
-      [this, &x]<size_t... I>(std::index_sequence<I...>) {
-        (this->go<(I >= kUF)>(get<I>(x)), ...);
-      }(std::make_index_sequence<std::tuple_size_v<X>>{});
+      if constexpr (CheckRecursion && is_recursive_xdr<X>)
+        this->recurse();
+      if (!Safe || unsafe_ok(kSB))
+        visit_fields([this](auto &x) { this->go<false>(x); }, x);
+      else if constexpr (kSB.min_ <
+                         xdr_size_bounds<std::tuple_element_t<0, X>>().max_)
+        visit_fields([this](auto &x) { this->go<true>(x); }, x);
+      // If we are Safe, but the minimum size of the whole structure is
+      // greater than the maximum size of field 0, then we might as well
+      // check once against the minimum size of the structure and then
+      // unmarshal the first few fields unsafely.  That optimizes the
+      // case of a structure that starts with a bunch of integers and
+      // ends with a vector, like call_body.
+      else if (ee - p < ptrdiff_t(xdr_size_bounds<X>().min_))
+        throw XdrBadInput("x23::Deserializer: input too short");
+      else {
+        constexpr auto kUF = first_unsafe_field<X>(xdr_size_bounds<X>().min_);
+        [this, &x]<size_t... I>(std::index_sequence<I...>) {
+          (this->go<(I >= kUF)>(get<I>(x)), ...);
+        }(std::make_index_sequence<std::tuple_size_v<X>>{});
+      }
+      if constexpr (CheckRecursion && is_recursive_xdr<X>)
+        this->recursion_limit_++;
     }
   }
   template<bool Safe, is_xdr_union X> void go(X &x)
@@ -885,12 +960,20 @@ struct Deserializer
     if constexpr (CheckRecursion && is_recursive_xdr<X>)
       this->recurse();
     using ops = union_ops<X>;
-    auto d = static_cast<typename ops::discriminant_type>(get32<Safe>());
+    typename ops::discriminant_type d;
+    // go(bool&) rejects values other than 0 and 1; a static_cast would
+    // collapse every nonzero value to true.
+    if constexpr (std::is_same_v<decltype(d), bool>)
+      go<Safe>(d);
+    else
+      d = static_cast<decltype(d)>(get32<Safe>());
     union_set_discriminant(x, d);
     if (ops::index(x) == -1) [[unlikely]]
       raise("Bad discriminant {} deserializing {}", get<0>(x),
             ops::meta::type_name);
     union_visit_arm([this](auto &x) { this->go<Safe>(x); }, x);
+    if constexpr (CheckRecursion && is_recursive_xdr<X>)
+      this->recursion_limit_++;
   }
 
   template<typename... Args>
@@ -908,9 +991,10 @@ struct Deserializer
 
 template<is_xdr_type Xout>
 size_t
-deserialize_from(Xout *out, BufViewEnd buf)
+deserialize_from(Xout *out, BufViewEnd buf,
+                 size_t recursion_limit = deserialization_recursion_limit)
 {
-  detail::Deserializer<contains_recursive_xdr<Xout>> d(buf);
+  detail::Deserializer<contains_recursive_xdr<Xout>> d(buf, recursion_limit);
   d.template go<true>(*out);
   d.check();
   return d.p - buf.data();
@@ -918,12 +1002,13 @@ deserialize_from(Xout *out, BufViewEnd buf)
 
 template<is_xdr_type Xout>
 inline void
-deserialize(Xout *out, BufViewEnd buf)
+deserialize(Xout *out, BufViewEnd buf,
+            size_t recursion_limit = deserialization_recursion_limit)
 {
   if (buf.size() % 4)
     throw XdrBadInput("input not multiple of 4 bytes deserializing {}",
                       xdr_type_name<Xout>());
-  if (deserialize_from(out, buf) != buf.size())
+  if (deserialize_from(out, buf, recursion_limit) != buf.size())
     throw XdrBadInput("leftover bytes deserializing {}", xdr_type_name<Xout>());
 }
 

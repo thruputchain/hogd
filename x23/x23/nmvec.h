@@ -51,9 +51,7 @@ public:
   {
     lk_.acquire();
     Defer _ul([this] { lk_.release(); });
-#if DEBUG
     x23assert(i < max_ && std::ranges::find(free_, i) == free_.end());
-#endif // DEBUG
     free_.push_back(i);
     if (free_.size() == max_) {
       free_.clear();
@@ -131,12 +129,12 @@ private:
   static void *&next(void *ptr) noexcept { return *static_cast<void **>(ptr); }
 };
 
-// A "non-movable vector", can contain up to about 30 GiB of items T
+// A "non-movable vector. " Can contain up to about 30 GiB of items T
 // indexed by an integer.  Items are never moved, so pointers and
 // references to items remain valid until the NMVec is resized below
 // their index or destroyed.  Unlike a deque, it is safe to access
 // items in one thread while resizing an NMVec in another thread.
-template<typename T> class NMVec {
+template<typename T, typename Allocator = std::allocator<T>> class NMVec {
   struct Location;
 
 public:
@@ -199,14 +197,14 @@ public:
     size_.store(other.size_.exchange(0, std::memory_order_relaxed),
                 std::memory_order_release);
   }
-  ~NMVec() { resize(0); }
+  ~NMVec() { clear(); }
 
   // Not thread-safe with respect to resizing.
   NMVec &operator=(NMVec &&other) noexcept
   {
     if (&other == this)
       return *this;
-    resize(0);
+    clear();
     for (unsigned i = 0; i < kNumChunks; ++i)
       chunks_[i].store(other.chunks_[i].exchange(nullptr,
                                                  std::memory_order_relaxed),
@@ -389,7 +387,7 @@ private:
   // chunks_[i] is nullptr or an array of (kMinChunk << i) allocations
   std::array<std::atomic<T *>, kNumChunks> chunks_{};
 
-  static inline std::allocator<T> a{};
+  static inline Allocator a{};
 
   // The chunks start at kMinChunk and keep doubling.
   static constexpr size_t chunk_size(unsigned chunkno) noexcept
@@ -405,11 +403,21 @@ private:
     return chunk_size(chunkno) - kMinChunk;
   }
 
+  void clear() noexcept
+  {
+    resize(0);
+    // Failed construction can leave allocated chunks beyond the logical size.
+    for (unsigned i = 0; i < kNumChunks; ++i)
+      if (T *p = chunks_[i].exchange(nullptr, std::memory_order_relaxed))
+        a.deallocate(p, chunk_size(i));
+  }
+
   size_t take_size() noexcept
   {
     for (;;) {
       auto ret = size_.exchange(kLocked, std::memory_order_acquire);
-      if (ret == kLocked)
+      // Re-arm the notify bit so the lock holder still wakes waiters.
+      if (ret == kLocked || ret == kLockedWantNotify)
         ret = size_.exchange(kLockedWantNotify, std::memory_order_acquire);
       if (ret != kLocked && ret != kLockedWantNotify)
         return ret;

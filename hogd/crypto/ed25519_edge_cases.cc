@@ -25,6 +25,8 @@
 
 namespace hogd {
 
+namespace {
+
 struct Iacr20201244TestVector {
 
   Iacr20201244TestVector(std::string_view message, std::string_view public_key,
@@ -47,7 +49,7 @@ struct Iacr20201244TestVector {
   bool should_fail_;
 };
 
-// NOLINTNEXTLINE(readability-identifier-naming)
+// NOLINTNEXTLINE(readability-identifier-naming,bugprone-throwing-static-initialization)
 const Iacr20201244TestVector IACR_2020_1244_TEST_VECTORS[12] = {
     // Case 0: Small-order A and R components (should be rejected) but verifies
     // under either equality check, allowed in ZIP215
@@ -56,7 +58,7 @@ const Iacr20201244TestVector IACR_2020_1244_TEST_VECTORS[12] = {
         "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa",
         "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a00"
         "00000000000000000000000000000000000000000000000000000000000000",
-        false,
+        /*should_fail=*/false,
     },
     // Case 1: Small-order A component (should be rejected) but verifies under
     // either equality check, allowed in ZIP215
@@ -65,7 +67,7 @@ const Iacr20201244TestVector IACR_2020_1244_TEST_VECTORS[12] = {
         "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa",
         "f7badec5b8abeaf699583992219b7b223f1df3fbbea919844e3f7c554a43dd43a5"
         "bb704786be79fc476f91d3f3f89b03984d8068dcf1bb7dfc6637b45450ac04",
-        false,
+        /*should_fail=*/false,
     },
     // Case 2: Small-order R component (should be rejected) but verifies under
     // either equality check, allowed in ZIP215
@@ -74,7 +76,7 @@ const Iacr20201244TestVector IACR_2020_1244_TEST_VECTORS[12] = {
         "f7badec5b8abeaf699583992219b7b223f1df3fbbea919844e3f7c554a43dd43",
         "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa8c"
         "4bd45aecaca5b24fb97bc10ac27ac8751a7dfe1baff8b953ec9f5833ca260e",
-        false,
+        /*should_fail=*/false,
     },
     // Case 3: Mixed-order A and R, verifies under either equality check, should
     // be accepted.
@@ -83,7 +85,7 @@ const Iacr20201244TestVector IACR_2020_1244_TEST_VECTORS[12] = {
         "cdb267ce40c5cd45306fa5d2f29731459387dbf9eb933b7bd5aed9a765b88d4d",
         "9046a64750444938de19f227bb80485e92b83fdb4b6506c160484c016cc1852f87"
         "909e14428a7a1d62e9f22f3d3ad7802db02eb2e688b6c52fcd6648a98bd009",
-        false,
+        /*should_fail=*/false,
     },
     // Case 4: Mixed-order A and R, only verifies under cofactor equality check,
     // should be rejected, allowed in ZIP215
@@ -92,7 +94,7 @@ const Iacr20201244TestVector IACR_2020_1244_TEST_VECTORS[12] = {
         "cdb267ce40c5cd45306fa5d2f29731459387dbf9eb933b7bd5aed9a765b88d4d",
         "160a1cb0dc9c0258cd0a7d23e94d8fa878bcb1925f2c64246b2dee1796bed5125e"
         "c6bc982a269b723e0668e540911a9a6a58921d6925e434ab10aa7940551a09",
-        false,
+        /*should_fail=*/false,
     },
     // Case 5: Mixed-order A, order-L R, only verifies under cofactor equality
     // check, should be rejected under strict, allowed in ZIP215
@@ -101,7 +103,7 @@ const Iacr20201244TestVector IACR_2020_1244_TEST_VECTORS[12] = {
         "cdb267ce40c5cd45306fa5d2f29731459387dbf9eb933b7bd5aed9a765b88d4d",
         "21122a84e0b5fca4052f5b1235c80a537878b38f3142356b2c2384ebad4668b7e4"
         "0bc836dac0f71076f9abe3a53f9c03c1ceeeddb658d0030494ace586687405",
-        false,
+        /*should_fail=*/false,
     },
     // Case 6: Order-L A and R, non-canonical S (> L), should be rejected.
     Iacr20201244TestVector{
@@ -109,7 +111,7 @@ const Iacr20201244TestVector IACR_2020_1244_TEST_VECTORS[12] = {
         "442aad9f089ad9e14647b1ef9099a1ff4798d78589e66f28eca69c11f582a623",
         "e96f66be976d82e60150baecff9906684aebb1ef181f67a7189ac78ea23b6c0e54"
         "7f7690a0e2ddcd04d87dbc3490dc19b3b3052f7ff0538cb68afb369ba3a514",
-        true,
+        /*should_fail=*/true,
     },
     // Case 7: Order-L A and R, non-canonical S (>> L) in a way that fails
     // bitwise canonicity tests, should be rejected.
@@ -123,7 +125,7 @@ const Iacr20201244TestVector IACR_2020_1244_TEST_VECTORS[12] = {
         "442aad9f089ad9e14647b1ef9099a1ff4798d78589e66f28eca69c11f582a623",
         "8ce5b96c8f26d0ab6c47958c9e68b937104cd36e13c33566acd2fe8d38aa19427e"
         "71f98a473474f2f13f06f97c20d58cc3f54b8bd0d272f42b695dd7e89a8c22",
-        true,
+        /*should_fail=*/true,
     },
     // Case 8: Non-canonical R, should fail under strict.
     // Not obvious to me why this is not allowed in ZIP215.
@@ -136,7 +138,7 @@ const Iacr20201244TestVector IACR_2020_1244_TEST_VECTORS[12] = {
         "f7badec5b8abeaf699583992219b7b223f1df3fbbea919844e3f7c554a43dd43",
         "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff03"
         "be9678ac102edcd92b0210bb34d7428d12ffc5df5f37e359941266a4e35f0f",
-        true},
+        /*should_fail=*/true},
     // Case 9: Non-canonical R noticed at a different phase of checking in some
     // implementations, should also fail, allowed in ZIP215
     Iacr20201244TestVector{
@@ -144,14 +146,14 @@ const Iacr20201244TestVector IACR_2020_1244_TEST_VECTORS[12] = {
         "f7badec5b8abeaf699583992219b7b223f1df3fbbea919844e3f7c554a43dd43",
         "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffca"
         "8c5b64cd208982aa38d4936621a4775aa233aa0505711d8fdcfdaa943d4908",
-        false},
+        /*should_fail=*/false},
     // Case 10: Non-canonical A, allowed in ZIP215
     Iacr20201244TestVector{
         "e96b7021eb39c1a163b6da4e3093dcd3f21387da4cc4572be588fafae23c155b",
         "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
         "a9d55260f765261eb9b84e106f665e00b867287a761990d7135963ee0a7d59dca5"
         "bb704786be79fc476f91d3f3f89b03984d8068dcf1bb7dfc6637b45450ac04",
-        false},
+        /*should_fail=*/false},
     // Case 11: Non-canonical A noticed at a different phase of checking in some
     // implementations, should also fail, allowed in ZIP215
     Iacr20201244TestVector{
@@ -159,7 +161,7 @@ const Iacr20201244TestVector IACR_2020_1244_TEST_VECTORS[12] = {
         "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
         "a9d55260f765261eb9b84e106f665e00b867287a761990d7135963ee0a7d59dca5"
         "bb704786be79fc476f91d3f3f89b03984d8068dcf1bb7dfc6637b45450ac04",
-        false}};
+        /*should_fail=*/false}};
 
 TEST(Ed25519Test, IACR20201244)
 {
@@ -183,7 +185,7 @@ struct ZcashTestVector {
   Ed25519Signature signature_;
 };
 
-// NOLINTNEXTLINE(readability-identifier-naming)
+// NOLINTNEXTLINE(readability-identifier-naming,bugprone-throwing-static-initialization)
 ZcashTestVector const ZCASH_TEST_VECTORS[196] = {
     ZcashTestVector{
         "0100000000000000000000000000000000000000000000000000000000000000",
@@ -1180,5 +1182,7 @@ TEST(Ed25519Test, ZcashTestVectors)
               true);
   }
 }
+
+} // namespace
 
 } // namespace hogd

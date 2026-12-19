@@ -58,9 +58,18 @@ struct ProcessStats {
 };
 
 // read_proc_stat returns Linux-specific statistics about resource usage.
+// ProcessStats.rss is a page count on Linux, not bytes.
 ErrnoStatus<ProcessStats> read_process_stats();
+
+// resident_memory_bytes returns this process's resident set size in bytes,
+// or 0 when the operating system does not report it.
+size_t resident_memory_bytes();
 
 // returns the process's name.
 std::string read_process_name();
+
+// total_physical_memory returns the total bytes of physical RAM, or 0 if the
+// value cannot be determined.
+size_t total_physical_memory();
 
 } // namespace hogd

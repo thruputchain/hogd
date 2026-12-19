@@ -1,0 +1,4 @@
+# Namespace runner labels; actionlint only knows GitHub-hosted ones.
+self-hosted-runner:
+  labels:
+    - namespace-profile-*

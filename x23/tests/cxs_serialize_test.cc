@@ -6,6 +6,7 @@
 #include <random>
 #include <vector>
 
+#include "x23/format.h"
 #include "x23/serialize_cxs.h"
 #include "x23/vec.h"
 #include "xdrtest.hh"
@@ -17,7 +18,7 @@ TEST(CxsSerialize, Int8RoundTrip)
   for (int8_t i = std::numeric_limits<int8_t>::min();
        i != std::numeric_limits<int8_t>::max(); ++i) {
     x23::Buf buf;
-    CxsSerializer<int8_t>::store(buf, i);
+    ASSERT_TRUE(CxsSerializer<int8_t>::store(buf, i));
     auto view = x23::BufView(buf);
     if (i < kCxsInt81ByteMin || i > kCxsInt81ByteMax) {
       EXPECT_EQ(buf.size(), 2U);
@@ -27,7 +28,9 @@ TEST(CxsSerialize, Int8RoundTrip)
     }
 
     int8_t j;
-    CxsSerializer<int8_t>::load(view, j);
+    auto result = load_cxs_int<int8_t>(view);
+    ASSERT_TRUE(result);
+    j = *result;
     EXPECT_EQ(i, j);
   }
 }
@@ -36,7 +39,7 @@ TEST(CxsSerialize, UInt8RoundTrip)
 {
   for (uint8_t i = 0; i != std::numeric_limits<uint8_t>::max(); ++i) {
     x23::Buf buf;
-    CxsSerializer<uint8_t>::store(buf, i);
+    ASSERT_TRUE(CxsSerializer<uint8_t>::store(buf, i));
     auto view = x23::BufView(buf);
     if (i > kCxsUInt81ByteMax) {
       EXPECT_EQ(buf.size(), 2U);
@@ -46,7 +49,9 @@ TEST(CxsSerialize, UInt8RoundTrip)
     }
 
     uint8_t j;
-    CxsSerializer<uint8_t>::load(view, j);
+    auto result = load_cxs_uint<uint8_t>(view);
+    ASSERT_TRUE(result);
+    j = *result;
     EXPECT_EQ(i, j);
   }
 }
@@ -56,10 +61,12 @@ template<typename T>
 void
 check_roundtrip(T const &input)
 {
-  x23::Buf buf = serialize_cxs(input);
+  auto serialized = serialize_cxs(input);
+  ASSERT_TRUE(serialized);
+  x23::Buf &buf = *serialized;
   auto view = x23::BufView(buf);
   T output;
-  deserialize_cxs(&output, view);
+  ASSERT_TRUE(deserialize_cxs(&output, view));
   EXPECT_EQ(input, output);
 }
 
@@ -67,10 +74,19 @@ template<typename T>
 void
 check_expect(T const &input, x23::Buf const &expected)
 {
-  x23::Buf buf = serialize_cxs(input);
-  EXPECT_EQ(buf, expected);
+  auto serialized = serialize_cxs(input);
+  ASSERT_TRUE(serialized);
+  EXPECT_EQ(*serialized, expected);
 }
 } // namespace
+
+TEST(CxsSerialize, BadDiscriminant)
+{
+  sunion_no_void value(static_cast<senum>(2));
+  auto serialized = serialize_cxs(value);
+  ASSERT_FALSE(serialized);
+  EXPECT_EQ(serialized.error(), CxsErrorCode::kBadDiscriminant);
+}
 
 TEST(CxsSerialize, LargerIntRoundTrip)
 {
@@ -147,6 +163,27 @@ TEST(CxsSerialize, UnionRoundTrip)
   check_roundtrip(value);
 }
 
+TEST(CxsSerialize, ConstexprUnion)
+{
+  constexpr auto value = [] {
+    sunion_no_void out(senum::SE_POSITIVE);
+    out.pos() = 123;
+    return out;
+  }();
+  constexpr auto copy = value;
+  constexpr auto assigned = [copy] {
+    sunion_no_void out(senum::SE_NEGATIVE);
+    out = copy;
+    return out;
+  }();
+  static_assert(copy == value);
+  static_assert((copy <=> value) == 0);
+  static_assert(assigned.pos() == 123);
+
+  constexpr auto serialized = serialize_cxs_array<cxs_size(assigned)>(assigned);
+  static_assert(serialized == std::array<uint8_t, 3>{1, 0x3f, 123});
+}
+
 TEST(CxsSerialize, VecRoundTrip)
 {
   using test_vec = Bytestring;
@@ -212,15 +249,48 @@ TEST(CxsSerialize, FloatRoundTrip)
   check_roundtrip(std::numeric_limits<float>::min());
 }
 
+TEST(CxsSerialize, DoubleRoundTrip)
+{
+  check_roundtrip(double{0.0});
+  check_roundtrip(double{1.0});
+  check_roundtrip(double{-1.0});
+  check_roundtrip(std::numeric_limits<double>::max());
+  check_roundtrip(std::numeric_limits<double>::min());
+}
+
+// Floats are raw little-endian IEEE 754 bytes (CXS.md); a round trip alone
+// would not catch a wrong encoding.
+TEST(CxsSerialize, FloatEncoding)
+{
+  check_expect(float{0.0}, {0x00, 0x00, 0x00, 0x00});
+  check_expect(float{1.0}, {0x00, 0x00, 0x80, 0x3f});
+  check_expect(float{-2.5}, {0x00, 0x00, 0x20, 0xc0});
+  check_expect(double{0.0}, {0, 0, 0, 0, 0, 0, 0, 0});
+  check_expect(double{1.0}, {0, 0, 0, 0, 0, 0, 0xf0, 0x3f});
+  check_expect(double{-0.0}, {0, 0, 0, 0, 0, 0, 0, 0x80});
+  check_expect(fix_12{.i = 1, .d = 1.0}, {0x01, 0, 0, 0, 0, 0, 0, 0xf0, 0x3f});
+
+  EXPECT_EQ(cxs_size(float{0.0}), 4U);
+  EXPECT_EQ(cxs_size(double{1.0}), 8U);
+
+  x23::Buf one{0x00, 0x00, 0x80, 0x3f};
+  float f;
+  ASSERT_TRUE(deserialize_cxs(&f, x23::BufView(one)));
+  EXPECT_EQ(f, 1.0F);
+  // A float is always 4 bytes, never a 1-byte integer.
+  x23::Buf zero{0x00};
+  EXPECT_FALSE(deserialize_cxs(&f, x23::BufView(zero)));
+}
+
 TEST(CxsSerialize, CanonicalCheck)
 {
   x23::Buf buf;
   buf.push_back(kCxsHeader1Byte);
   buf.push_back(10);
   x23::BufView view(buf);
-  uint8_t value;
-
-  EXPECT_ANY_THROW(CxsSerializer<uint8_t>::load(view, value));
+  auto result = load_cxs_uint<uint8_t>(view);
+  ASSERT_FALSE(result);
+  EXPECT_EQ(result.error(), CxsErrorCode::kNonCanonical);
 }
 
 TEST(CxsSerialize, Int8Encoding)
@@ -248,6 +318,116 @@ TEST(Vec, SelfMoveAssignPreservesData)
   EXPECT_EQ(v[0], 1U);
   EXPECT_EQ(v[1], 2U);
   EXPECT_EQ(v[2], 3U);
+}
+
+namespace {
+
+box_arms_plain
+plain_arm(const box_arms &u)
+{
+  using enum box_arm_type;
+  box_arms_plain p(u.t());
+  switch (u.t()) {
+  case kBoxArmSmall:
+    p.small() = u.small();
+    break;
+  case kBoxArmBig:
+    p.big() = *u.big();
+    break;
+  case kBoxArmStruct:
+    p.st() = *u.st();
+    break;
+  case kBoxArmBytes:
+    p.bytes() = *u.bytes();
+    break;
+  case kBoxArmInts:
+    p.ints() = *u.ints();
+    break;
+  }
+  return p;
+}
+
+} // namespace
+
+// A boxed union arm or field encodes exactly as its unboxed twin, including an
+// arm that was selected but never written.
+TEST(CxsSerialize, BoxedLeavesMatchPlain)
+{
+  using enum box_arm_type;
+  std::vector<box_arms> arms;
+  for (auto t :
+       {kBoxArmSmall, kBoxArmBig, kBoxArmStruct, kBoxArmBytes, kBoxArmInts})
+    arms.emplace_back(t);
+  box_arms big(kBoxArmBig);
+  big.big()->fill(0x5a);
+  arms.push_back(big);
+  box_arms st(kBoxArmStruct);
+  *st.st() = fix_12{.i = -7, .d = 2.5};
+  arms.push_back(st);
+  box_arms bytes(kBoxArmBytes);
+  bytes.bytes() = box_bytes{1, 2, 3};
+  arms.push_back(bytes);
+  box_arms ints(kBoxArmInts);
+  ints.ints()->push_back(-1);
+  ints.ints()->push_back(300);
+  arms.push_back(ints);
+
+  for (const box_arms &u : arms) {
+    box_arms_plain p = plain_arm(u);
+    auto boxed = serialize_cxs(u);
+    auto plain = serialize_cxs(p);
+    ASSERT_TRUE(boxed.has_value());
+    ASSERT_TRUE(plain.has_value());
+    EXPECT_EQ(*boxed, *plain);
+    EXPECT_EQ(cxs_size(u), boxed->size());
+
+    box_arms back;
+    ASSERT_TRUE(deserialize_cxs(&back, *boxed));
+    EXPECT_EQ(back, u);
+  }
+
+  box_leaves leaves{};
+  box_leaves_plain leaves_plain{};
+  *leaves.n = 0x0102030405060708;
+  leaves_plain.n = 0x0102030405060708;
+  leaves.bytes = box_bytes{9, 8};
+  leaves_plain.bytes = box_bytes{9, 8};
+  leaves.arm = big;
+  leaves_plain.arm = plain_arm(big);
+  auto boxed = serialize_cxs(leaves);
+  ASSERT_TRUE(boxed.has_value());
+  EXPECT_EQ(*boxed, *serialize_cxs(leaves_plain));
+  EXPECT_EQ(cxs_size(leaves), boxed->size());
+  box_leaves back;
+  ASSERT_TRUE(deserialize_cxs(&back, *boxed));
+  EXPECT_EQ(back, leaves);
+
+  EXPECT_EQ(show(leaves), show(leaves_plain));
+}
+
+// A boxed union field encodes exactly as its unboxed twin.
+TEST(CxsSerialize, BoxedUnionFieldMatchesPlain)
+{
+  using enum box_arm_type;
+  box_union_field f{};
+  box_union_field_plain p{};
+  EXPECT_EQ(*serialize_cxs(f), *serialize_cxs(p));
+
+  f.u->t(kBoxArmStruct);
+  f.u->st() = fix_12{.i = -7, .d = 2.5};
+  f.tail = 3;
+  p.u.t(kBoxArmStruct);
+  p.u.st() = fix_12{.i = -7, .d = 2.5};
+  p.tail = 3;
+
+  auto boxed = serialize_cxs(f);
+  ASSERT_TRUE(boxed.has_value());
+  EXPECT_EQ(*boxed, *serialize_cxs(p));
+  EXPECT_EQ(cxs_size(f), boxed->size());
+  box_union_field back;
+  ASSERT_TRUE(deserialize_cxs(&back, *boxed));
+  EXPECT_EQ(back, f);
+  EXPECT_EQ(show(f), show(p));
 }
 
 } // namespace x23

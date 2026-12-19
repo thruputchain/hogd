@@ -1,5 +1,7 @@
 #include "hogd/devnode/hosted_bootstrap_generator.h"
 
+#include "hogd/base/network_hash.h"
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -12,6 +14,7 @@
 #include <fstream>
 #include <ios>
 #include <iterator>
+#include <limits>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -22,22 +25,23 @@
 #include <utility>
 #include <vector>
 
-#include "built_contracts/dev_wallet.h"
+#include "contract.hh"
 #include "genesis.hh"
+#include "hogd/base/base58.h"
 #include "hogd/base/cleanup.h"
 #include "hogd/base/io.h"
 #include "hogd/base/json.h"
+#include "hogd/base/network_config_params.h"
 #include "hogd/base/status.h"
 #include "hogd/base/string.h"
 #include "hogd/base/types.h"
 #include "hogd/crypto/crypto.h"
 #include "hogd/devnode/bootstrap_accounts.h"
-#include "hogd/devnode/dev_wallet_profile.h"
-#include "hogd/devnode/manifest_hex.h"
 #include "hogd/genesis/genesis_configuration.h"
-#include "hogd/hogexec/runtime/contract_trait.h"
 #include "hogd/storage_cost/storage_cost_model.h"
 #include "hogd/version.h"
+#include "hogd/xdr/protocol_token.h"
+#include "network_config.hh"
 #include "storage_cost.hh"
 #include "types.hh"
 #include "x23/serialize.h"
@@ -49,8 +53,6 @@ namespace {
 
 constexpr std::string_view kStorageCostModelHashTag =
     "groundhog-storage-cost-model-v1";
-constexpr std::string_view kHostedFaucetNonceHashTag =
-    "groundhog-hosted-faucet-nonce-v1";
 constexpr int kHostedBootstrapTempOpenFlags =
     O_WRONLY | O_CREAT | O_EXCL; // NOLINT(misc-include-cleaner)
 
@@ -81,6 +83,21 @@ std::string
 uint64_string(std::uint64_t value)
 {
   return std::to_string(value);
+}
+
+// JSON-XDR carries a uint64 arm as a decimal string, as storage_cost_model
+// does, since a JSON number need not hold one exactly.
+void
+write_config_param_value(json::Writer &w, ConfigParam const &param)
+{
+  const std::uint64_t value = config_param_value(param);
+  if (config_param_max_value(param.param()) >
+      std::numeric_limits<std::uint32_t>::max()) {
+    w.field(config_param_name(param.param()), uint64_string(value));
+  }
+  else {
+    w.field(config_param_name(param.param()), static_cast<std::int64_t>(value));
+  }
 }
 
 std::string
@@ -116,16 +133,6 @@ hash_field(SHA256Hasher &hasher, std::string_view value)
 }
 
 SHA256Hash
-derive_hosted_faucet_nonce(Ed25519PublicKey const &public_key)
-{
-  SHA256Hasher hasher;
-  hash_field(hasher, kHostedFaucetNonceHashTag);
-  auto const public_key_bytes = std::as_bytes(std::span(public_key));
-  hasher.update(std::span<const std::byte>(public_key_bytes));
-  return hasher.finalize();
-}
-
-SHA256Hash
 storage_cost_model_hash(StorageCostModel const &model)
 {
   SHA256Hasher hasher;
@@ -144,7 +151,7 @@ storage_cost_model_hash(StorageCostModel const &model)
 void
 write_storage_cost_model(json::Writer &w, StorageCostModel const &model)
 {
-  w.field("hash", hex_string(storage_cost_model_hash(model)));
+  w.field("hash", encode_base58(storage_cost_model_hash(model)));
   w.field("baseDataItemCost", int128_to_decimal(model.kBaseItemCost));
   w.field("bytestringCostPerByte",
           std::to_string(model.kBytestringCostPerByte));
@@ -176,36 +183,49 @@ write_storage_cost_model_xdr(json::Writer &w, StorageCostModelXdr const &model)
   w.field("balance_cost", uint64_string(model.balance_cost));
 }
 
-void
-write_int128_xdr(json::Writer &w, int128_xdr const &value)
-{
-  w.field("highbits", static_cast<std::int64_t>(value.highbits));
-  w.field("lowbits", uint64_string(value.lowbits));
-}
-
 std::string
 build_genesis_json(GenesisConfiguration const &genesis)
 {
   std::string buffer;
   json::Writer(buffer).object([&](json::Writer &w) {
-    w.array_field("initial_config", [&](json::Writer &w) {
-      for (InitialConfigurationEntry const &entry : genesis.initial_config) {
-        w.object([&](json::Writer &w) {
-          w.object_field("config", [&](json::Writer &w) {
-            w.field("initial_nonce", xdr_hex(entry.config.initial_nonce));
-            w.field("contract_hash", xdr_hex(entry.config.contract_hash));
-            w.field("entrypoint", xdr_hex(entry.config.entrypoint));
-            w.field("calldata",
-                    xdr_hex(std::as_bytes(std::span(entry.config.calldata))));
-          });
-          w.object_field("amount", [&](json::Writer &w) {
-            write_int128_xdr(w, entry.amount);
-          });
-        });
-      }
-    });
+    w.field("network_hash", xdr_hex(genesis.network_hash));
     w.object_field("storage_cost_model", [&](json::Writer &w) {
       write_storage_cost_model_xdr(w, genesis.storage_cost_model);
+    });
+    w.object_field("network_config", [&](json::Writer &w) {
+      // Genesis needs JSON-XDR unions, not a flat effective-value summary.
+      // Preserve the stated parameter list: expanding defaults changes its
+      // hash.
+      const NetworkConfig &config = genesis.network_config;
+      w.object_field(std::format("{}", config.v()), [&](json::Writer &w) {
+        w.object_field("v0", [&](json::Writer &w) {
+          w.array_field("params", [&](json::Writer &w) {
+            for (const ConfigParam &param : config.v0().params) {
+              w.object([&](json::Writer &w) {
+                w.object_field(std::format("{}", param.param()),
+                               [&](json::Writer &w) {
+                                 write_config_param_value(w, param);
+                               });
+              });
+            }
+          });
+        });
+      });
+    });
+    w.object_field("root_contract", [&](json::Writer &w) {
+      w.field("contract_type",
+              std::format("{}", genesis.root_contract.contract_type()));
+      w.object_field("rv32_contract", [&](json::Writer &w) {
+        w.field("data", xdr_hex(std::as_bytes(std::span(
+                            genesis.root_contract.rv32_contract().data))));
+      });
+    });
+    w.object_field("default_wallet", [&](json::Writer &w) {
+      w.field("hash", xdr_hex(genesis.default_wallet.hash));
+      w.field("contract_size",
+              static_cast<std::int64_t>(genesis.default_wallet.contract_size));
+      w.field("contract_type",
+              std::format("{}", genesis.default_wallet.contract_type));
     });
   });
   return buffer;
@@ -215,24 +235,16 @@ std::string
 build_metadata_json(HostedBootstrapGeneratorConfig const &config,
                     HostedBootstrapArtifact const &artifact)
 {
-  using wallet_meta = ContractTraitMeta<dev_wallet::DevWallet>;
-
-  DevWalletProfile wallet_profile =
-      resolve_dev_wallet_profile(config.bootstrap_config.dev_wallet_profile);
-  auto wallet_contract = load_dev_wallet_contract(wallet_profile);
-  const SHA256Hash dev_wallet_hash = sha256(*wallet_contract);
   const StorageCostModel storage_cost_model(
       artifact.genesis_configuration.storage_cost_model);
 
   std::string buffer;
   json::Writer(buffer).object([&](json::Writer &w) {
-    w.field("schemaVersion", std::int64_t{1});
+    w.field("schemaVersion", std::int64_t{3});
     w.field("kind", "hog-hosted-bootstrap");
-    w.field("networkId", config.network_id);
-    w.field("protocol", version::kHogdProtocol());
-    w.field("genesisHash", hex_string(artifact.genesis_hash));
+    w.field("networkHash", format_network_hash(config.network_hash));
+    w.field("protocol", protocol_text(version::kHogdProtocol()));
     w.object_field("bootstrapConfig", [&](json::Writer &w) {
-      w.field("devWalletProfile", config.bootstrap_config.dev_wallet_profile);
       w.field("devAccounts",
               static_cast<std::int64_t>(config.bootstrap_config.count));
       w.field("devAccountSeed", config.bootstrap_config.seed);
@@ -240,7 +252,7 @@ build_metadata_json(HostedBootstrapGeneratorConfig const &config,
               std::to_string(config.bootstrap_config.storage_tokens));
     });
     w.object_field("bootstrapAccountDerivation", [&](json::Writer &w) {
-      w.field("scheme", "groundhog-bootstrap-account-v1");
+      w.field("scheme", "thruput-bootstrap-account-v1");
       w.field("seed", config.bootstrap_config.seed);
     });
     w.array_field("bootstrapAccounts", [&](json::Writer &w) {
@@ -248,8 +260,8 @@ build_metadata_json(HostedBootstrapGeneratorConfig const &config,
         w.object([&](json::Writer &w) {
           w.field("index", static_cast<std::int64_t>(account.index));
           w.field("role", "hosted_dev_account");
-          w.field("publicKey", hex_string(account.public_key));
-          w.field("walletAddress", hex_string(account.address));
+          w.field("publicKey", encode_base58(account.public_key));
+          w.field("walletAddress", encode_base58(account.address));
           w.field("initialStorageTokens",
                   std::to_string(account.initial_storage_tokens));
         });
@@ -258,8 +270,9 @@ build_metadata_json(HostedBootstrapGeneratorConfig const &config,
     if (artifact.faucet.has_value()) {
       w.object_field("faucet", [&](json::Writer &w) {
         w.field("role", "faucet");
-        w.field("publicKey", hex_string(artifact.faucet->public_key));
-        w.field("walletAddress", hex_string(artifact.faucet->wallet_address));
+        w.field("publicKey", encode_base58(artifact.faucet->public_key));
+        w.field("walletAddress",
+                encode_base58(artifact.faucet->wallet_address));
         w.field("initialStorageTokens",
                 std::to_string(artifact.faucet->initial_storage_tokens));
       });
@@ -270,24 +283,13 @@ build_metadata_json(HostedBootstrapGeneratorConfig const &config,
           x23::Buf tx_xdr = x23::serialize(artifact.initialization_txs[i]);
           w.field("index", static_cast<std::int64_t>(i));
           w.field("hash",
-                  hex_string(sha256(artifact.initialization_txs[i].tx)));
+                  encode_base58(sha256(artifact.initialization_txs[i].tx)));
           w.field("xdr", xdr_hex(std::as_bytes(
                              std::span(tx_xdr.data(), tx_xdr.size()))));
         });
       }
     });
     w.object_field("bootstrap", [&](json::Writer &w) {
-      w.object_field("devWallet", [&](json::Writer &w) {
-        w.field("contentHash", hex_string(dev_wallet_hash));
-        w.field("deployedCodeHash", hex_string(dev_wallet_hash));
-        w.field("artifactHint", wallet_profile.artifact_hint);
-        w.field("deployEntrypoint",
-                entrypoint_hex(wallet_meta::entrypoint<"deploy">()));
-        w.field("doActionEntrypoint",
-                entrypoint_hex(wallet_meta::entrypoint<"do_action">()));
-        w.field("createWalletEntrypoint",
-                entrypoint_hex(wallet_meta::entrypoint<"create_wallet">()));
-      });
       w.object_field("storageCostModel", [&](json::Writer &w) {
         write_storage_cost_model(w, storage_cost_model);
       });
@@ -408,14 +410,10 @@ write_file_if_absent_or_same(std::filesystem::path const &path,
 HostedBootstrapArtifact
 build_hosted_bootstrap_artifact(HostedBootstrapGeneratorConfig const &config)
 {
-  if (config.network_id.empty()) {
-    throw std::runtime_error("hosted bootstrap network id must not be empty");
-  }
   if (config.bootstrap_config.seed.empty()) {
     throw std::runtime_error(
         "hosted bootstrap dev account seed must not be empty");
   }
-  resolve_dev_wallet_profile(config.bootstrap_config.dev_wallet_profile);
 
   GenesisConfigurationBuilder builder;
   std::vector<BootstrapAccountMetadata> accounts;
@@ -442,15 +440,8 @@ build_hosted_bootstrap_artifact(HostedBootstrapGeneratorConfig const &config)
       }
     }
 
-    DevWalletProfile wallet_profile =
-        resolve_dev_wallet_profile(config.bootstrap_config.dev_wallet_profile);
-    auto wallet_contract = load_dev_wallet_contract(wallet_profile);
-    const SHA256Hash wallet_contract_hash = sha256(*wallet_contract);
-    const SHA256Hash nonce =
-        derive_hosted_faucet_nonce(config.faucet->public_key);
     const ContractAddress wallet_address =
-        GenesisConfigurationLoader::calculate_deployed_address(
-            wallet_contract_hash, nonce);
+        derive_bootstrap_account_address(config.faucet->public_key);
 
     for (BootstrapAccountMetadata const &account : accounts) {
       if (account.address == wallet_address) {
@@ -459,11 +450,9 @@ build_hosted_bootstrap_artifact(HostedBootstrapGeneratorConfig const &config)
       }
     }
 
-    using wallet_meta = ContractTraitMeta<dev_wallet::DevWallet>;
-    builder.add_initial_config(
-        wallet_contract, nonce, wallet_meta::entrypoint<"initialize">(),
-        wallet_meta::make_calldata<"initialize">(config.faucet->public_key),
-        static_cast<int128_t>(config.faucet->storage_tokens));
+    builder.add_account_allocation(wallet_address,
+                                   static_cast<int128_t>(
+                                       config.faucet->storage_tokens));
     faucet = HostedFaucetMetadata{
         .wallet_address = wallet_address,
         .public_key = config.faucet->public_key,
@@ -471,23 +460,31 @@ build_hosted_bootstrap_artifact(HostedBootstrapGeneratorConfig const &config)
     };
   }
 
-  // The allocations come from the hosted bootstrap config, so over-allocating
-  // is a reportable input error. devnode's main() turns this into a clean
-  // message; it still reports failures by exception (see hogd #3001).
-  std::optional<GenesisConfiguration> genesis_configuration =
-      builder.build(StorageCostModel::default_cost_model());
-  if (!genesis_configuration) {
-    throw std::runtime_error("hosted bootstrap config allocates more hogs than "
-                             "the initial hog token supply");
+  const StorageCostModel cost_model = StorageCostModel::default_cost_model();
+  auto initialization_txs =
+      builder.try_make_genesis_ceremony_transactions(cost_model);
+  if (!initialization_txs.has_value()) {
+    throw std::runtime_error(
+        "hosted bootstrap accounts, faucet, and ceremony funding exceed the "
+        "native token supply");
+  }
+
+  // The hosted coordinator verifies a single-transaction ceremony commitment.
+  if (initialization_txs->size() != 1) {
+    throw std::runtime_error(
+        "hosted bootstrap allocations exceed the single-transaction ceremony "
+        "limit; reduce the dev account count");
   }
 
   HostedBootstrapArtifact artifact{
-      .genesis_configuration = std::move(*genesis_configuration),
-      .initialization_txs = builder.make_unfurl_genesis_transactions(),
+      .genesis_configuration =
+          builder.build(config.network_hash, cost_model,
+                        *load_stock_genesis_root_contract(),
+                        stock_network_config()),
+      .initialization_txs = std::move(*initialization_txs),
       .accounts = std::move(accounts),
       .faucet = std::move(faucet),
   };
-  artifact.genesis_hash = sha256(artifact.genesis_configuration);
   artifact.genesis_json = build_genesis_json(artifact.genesis_configuration);
   artifact.metadata_json = build_metadata_json(config, artifact);
   return artifact;

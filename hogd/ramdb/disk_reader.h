@@ -43,23 +43,34 @@ public:
   // preserved to enable recovery, then delete the rest. used by Database
   // for periodic disk cleanup when log adds a new file.
   static void cleanup(const Directory &dir);
+  // discard_from removes every commit at or after lsn from the files in dir:
+  // it deletes snapshots that end past lsn and log files that start at or
+  // after lsn, and it cuts the other log files before their first record at
+  // or after lsn. Call it only after load() recovered exactly up to lsn, which
+  // proves that the remaining files still recover the database up to lsn.
+  static DBStatus<void> discard_from(const Directory &dir, uint64_t lsn);
 
 private:
   // the allocator to use for loglet buffers.
   LogletAllocator &allocator_;
   // the map to insert items into.
   ScalableMap &map_;
+  // records applied since the last prepare_expand() scan (#5002).
+  size_t applied_since_expand_check_ = 0;
 
   // load_database calls func with a buffer of changes for each commit record
   // in an entire database.  It extracts these changes from the log files in
-  // dir. It stops when target_lsn is reached or there is a failure.
-  // Regardless, it sets loaded_lsn to the last LSN that was loaded
-  // successfully.
+  // dir. It stops when target_lsn is reached or there is a failure. Recovery
+  // is all or nothing: on success it sets loaded_lsn to the last LSN loaded;
+  // on failure nothing is published and the database must not be used.
+  // With truncate_tail the last file is opened for writing and an uncommitted
+  // tail is cut off (load); without it every file is opened read-only and the
+  // tail is left in place (verify).
   DBStatus<void> load_database(
       Directory &dir,
       const std::function<DBStatus<void>(std::vector<UniqueLoglet> &&)> &func,
-      std::optional<uint64_t> target_lsn, uint64_t *loaded_lsn = nullptr,
-      uint64_t *max_snapshot_end_lsn = nullptr);
+      std::optional<uint64_t> target_lsn, bool truncate_tail,
+      uint64_t *loaded_lsn = nullptr, uint64_t *max_snapshot_end_lsn = nullptr);
 
   // apply_changes loads a buffer of changes into map_.
   DBStatus<void> apply_changes(std::vector<UniqueLoglet> &&log);

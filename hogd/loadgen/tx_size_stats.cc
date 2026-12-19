@@ -32,7 +32,7 @@ print_tx_size_stats()
   });
 
   std::println("Generating experiment...");
-  auto init_result = exp.generate_experiment()();
+  auto init_result = exp.generate_experiment();
   if (!init_result.has_value()) {
     std::println(stderr, "Failed to generate ERC20 experiment");
     return;
@@ -45,7 +45,7 @@ print_tx_size_stats()
     return;
   }
   SignedTransactionBatch work_txs;
-  parallel_batch_to_t(result.value().work_txs, work_txs)();
+  parallel_batch_to_t(result.value().work_txs, work_txs, kNoBatchSizeLimit)();
 
   std::println("Generated {} transactions\n", work_txs.size());
 
@@ -71,7 +71,11 @@ print_tx_size_stats()
 
     // CXS serialization
     auto cxs_buf = x23::serialize_cxs(tx);
-    size_t cxs_size = cxs_buf.size();
+    if (!cxs_buf) {
+      std::println(stderr, "CXS serialization failed: {}", cxs_buf.error());
+      return;
+    }
+    size_t cxs_size = cxs_buf->size();
     cxs_size_counts[cxs_size]++;
     cxs_min_size = std::min<size_t>(cxs_min_size, cxs_size);
     cxs_max_size = std::max<size_t>(cxs_max_size, cxs_size);

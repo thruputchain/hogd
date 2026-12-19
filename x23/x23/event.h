@@ -191,6 +191,9 @@ private:
   std::atomic_bool want_write_{false};
   TestLock service_lock_;
   MVar<BufVec> writer_;
+  // Only the service lock holder touches work_.  Swapping it with writer_
+  // returns the drained batch's capacity to producers.
+  BufVec work_;
 
   class Service;
 };
@@ -280,6 +283,14 @@ public:
     return std::move(async);
   }
 
+  // Like read_wait(tok), but without the coroutine frame that
+  // make_async allocates: completes a caller-owned Awaitable, which
+  // the caller must then co_await.  Used by CoroPoll::ReadSome.
+  void read_wait(ReadToken fd, Awaitable<Errno> &a)
+  {
+    setcb(fd, false, {CoroCB<Errno>{a}, cpuid()});
+  }
+
   WriteToken write_clear(BorrowedFd fd)
   {
     clear(fd, true);
@@ -313,10 +324,25 @@ public:
     ::close(fd.get());
   }
 
+  // The generation number (if non-zero) changes every time a file
+  // descriptor is recycled.  If a file descriptor is in a reset state
+  // and make is true (the default), generation will activate the file
+  // descriptor (which may involve memory allocation or setting edge
+  // triggered modes in epoll).  make can be set to false to read the
+  // generation number without activating the file descriptor.
+  uint64_t generation(BorrowedFd fd, bool make = true);
+
   // Make any pending and future callbacks return with EBADF until
   // reset() is called.  Pending callbacks are made asynchronously, so
-  // may still be running after poison() returns.
+  // may still be running after poison() returns.  The second version
+  // poisons the file descriptor only if generation() is still
+  // generation_number.
   void poison(BorrowedFd fd);
+  void poison(BorrowedFd fd, uint64_t generation_number);
+
+  // True if reads and writes on fd now fail with EBADF, because it
+  // was poisoned or the CoroPoll is shutting down.
+  bool poisoned(BorrowedFd fd);
 
   // If there's a callback for reading (write == false) or writing
   // (write == true) on file descriptor fd, then immediately make the
@@ -358,7 +384,8 @@ private:
     using AtomicWorkItem = CpuHinted<std::atomic<WorkItem::value_type>>;
     enum Mode { kFree, kActive, kPoisoned, kLocked };
     std::atomic<Mode> mode_{kFree};
-    std::atomic<std::uint32_t> ready_{0};
+    std::atomic_uint32_t ready_{0};
+    std::atomic_uint64_t generation_{0};
     // callbacks: [0] = reader, [1] = writer
     std::array<AtomicWorkItem, 2> callbacks_{};
 #if X23_FD_TRACE
@@ -394,6 +421,7 @@ private:
     {
       mode_ = other.mode();
       ready_ = other.ready_.load();
+      generation_ = other.generation_.load();
       for (size_t i = 0; i < callbacks_.size(); ++i) {
         callbacks_[i].value = other.callbacks_[i].value.load();
         callbacks_[i].cpuhint = other.callbacks_[i].cpuhint.load();
@@ -446,6 +474,8 @@ private:
                                                 POLLOUT | POLLHUP | POLLERR};
   struct FdState : BufHolder {
     bool poisoned{false};
+    uint64_t generation =
+        std::chrono::steady_clock::now().time_since_epoch().count();
     std::array<WorkItem, 2> callbacks;
     short events() const
     {
@@ -490,6 +520,14 @@ public:
   // of data.
   Async<std::expected<size_t, Errno>> write(BorrowedFd fd,
                                             BufView data SLOC_DECL);
+
+  // Read up to len bytes into a caller-owned buffer, returning as
+  // soon as any are available (0 means EOF).  Flushes delayed writes
+  // like read() with sync set.  Unlike read() this is not a coroutine,
+  // so awaiting it allocates nothing, but it cannot wait twice: after
+  // a spurious wakeup it returns EAGAIN and the caller tries again.
+  class ReadSome;
+  [[nodiscard]] ReadSome read_some(BorrowedFd fd, void *buf, size_t len);
 
   // Asynchronous write.  Writes data to fd, but returns immediately
   // if some or all of the data will continue to be written in the
@@ -581,6 +619,45 @@ protected:
   void loop();
 };
 
+// Awaiter returned by CoroPoll::read_some().
+class CoroPoll::ReadSome {
+public:
+  ReadSome(CoroPoll &cp, BorrowedFd fd, void *buf, size_t len) noexcept
+    : cp_(cp), fd_(fd), buf_(buf), len_(len)
+  {}
+  ReadSome(const ReadSome &) = delete;
+
+  bool await_ready();
+  bool await_suspend(auto h SLOC_DECL)
+  {
+    suspended_ = true;
+    cp_.read_wait(tok_, readable_);
+    // Once readable_ knows about h, another thread can resume the
+    // coroutine, so we must not touch *this after this call.
+    return readable_.await_suspend(h SLOC_COMMA_VAR);
+  }
+  std::expected<size_t, Errno> await_resume();
+
+private:
+  std::expected<size_t, Errno> attempt();
+
+  CoroPoll &cp_;
+  BorrowedFd fd_;
+  void *buf_;
+  size_t len_;
+  ReadToken tok_;
+  RefPtr<detail::WriteBuffer> w_{nullptr};
+  std::expected<size_t, Errno> res_;
+  bool suspended_{false};
+  Awaitable<Errno> readable_;
+};
+
+inline CoroPoll::ReadSome
+CoroPoll::read_some(BorrowedFd fd, void *buf, size_t len)
+{
+  return ReadSome{*this, fd, buf, len};
+}
+
 namespace detail {
 class WriteBuffer::Service {
 public:
@@ -606,13 +683,14 @@ private:
     lk_.unlock();
     return wb_->want_write_ && lk_.try_lock();
   }
-  BufVec get_work()
+  void get_work()
   {
     wb_->want_write_ = false;
-    return wb_->writer_.exchange({});
+    x23assert(wb_->work_.empty());
+    wb_->writer_->swap(wb_->work_);
   }
   Errno write(BufVec &work);
-  static Detached worker(Service self, BufVec work);
+  static Detached worker(Service self);
 };
 
 inline Errno

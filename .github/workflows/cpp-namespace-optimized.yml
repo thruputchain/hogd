@@ -3,8 +3,8 @@ name: C++ CI (Namespace)
 # This workflow uses a custom base image with pre-installed toolchain.
 # Requires: Configure namespace-profile-hogd-linux-2604 with .devcontainer/Dockerfile as custom base image.
 #
-# Jobs run in parallel where possible:
-#   format (fast) -> gcc-debug + llvm-debug (parallel) -> gcc-release (after gcc-debug)
+# rust-dependencies checks every Rust workspace's dependencies first; then
+# format, gcc-debug, llvm-debug and gcc-release run in parallel.
 
 on:
   workflow_dispatch:
@@ -13,76 +13,76 @@ on:
   pull_request:
     branches: ["main"]
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 # Reusable setup steps as a composite (defined inline since GHA doesn't support job templates)
 env:
   CARGO_NET_GIT_FETCH_WITH_CLI: "true"
-  CARGO_REGISTRIES_GROUNDHOG_TOKEN: ${{ secrets.GROUNDHOG_REGISTRY_TOKEN }}
-  CARGO_REGISTRY_GLOBAL_CREDENTIAL_PROVIDERS: cargo:token
   CARGO_BUILD_JOBS: "6"
+  # Keeps the RV32 contracts' cargo intermediates on the cache volume (./target
+  # is cached by `cache: rust`); see built_contracts/build_risc.sh.
+  HOGD_RV32_TARGET_DIR: ${{ github.workspace }}/target/rv32
 
 jobs:
-  # Fast format check - gates all other jobs
+  # Checks every Rust workspace's dependencies before any job builds them.
+  rust-dependencies:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/rust-dependencies.yml
+
+  # Fast format check
   format:
+    needs: rust-dependencies
     runs-on: namespace-profile-hogd-linux-2604
     permissions:
       contents: read
       actions: read
     steps:
-      - name: Setup SSH Agent
-        uses: webfactory/ssh-agent@v0.10.0
-        with:
-          ssh-private-key: |
-            ${{ secrets.HOGD_GH_ACTIONS_PROTOCOL_ACCESS_KEY }}
-            ${{ secrets.HOGD_TO_BCS_ACCESS_KEY }}
-            ${{ secrets.HOGD_TO_INTEGRATION_TEST_CONTRACTS_KEY }}
-            ${{ secrets.HOGD_TO_SDK_RS_ACCESS_KEY }}
-            ${{ secrets.HOGD_TO_BCS_RS_KEY }}
-            ${{ secrets.HOGD_SELF_ACCESS_KEY }}
-            ${{ secrets.HOGD_TO_PROTOCOL_RS_KEY }}
-            ${{ secrets.HOGD_TO_SERDE_ARRAYS }}
-            ${{ secrets.HOGD_TO_METRICS_HISTORY_KEY }}
-            ${{ secrets.HOGD_XDRS_ACCESS_KEY }}
-            ${{ secrets.HOGD_TO_XDR_COMMON_ACCESS_KEY }}
-            ${{ secrets.HOGD_TO_CHUCKD_ACCESS_KEY }}
-            ${{ secrets.HOGD_TO_PROTOCOL_GO }}
-            ${{ secrets.HOGD_TO_GROUNDHOG_GO }}
-            ${{ secrets.HOGD_TO_LIB_GO_KEY }}
-            ${{ secrets.HOGD_TO_SCP_KEY }}
-            ${{ secrets.HOGD_TO_XDR_RPC }}
-            ${{ secrets.HOGD_TO_ABORT_RS_KEY }}
-            ${{ secrets.HOGD_TO_HOGX_KEY }}
-
       - name: Checkout
-        uses: namespacelabs/nscloud-checkout-action@v8
+        uses: namespacelabs/nscloud-checkout-action@def520b6c21233362f09c9ceda4352c51cceca26 # v8.2.2
         with:
+          persist-credentials: false
           submodules: false
 
       - name: Configure Namespace Cache
-        uses: namespacelabs/nscloud-cache-action@v1
+        uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1.7.0
         with:
           cache: rust
+          # ~/.cache/rustup holds the toolchains (1.96.0, the contracts
+          # nightly; see .github/actions/cached-rustup-home). Uncached, every
+          # job downloaded them again (~20s of each Cargo Fetch).
           path: |
             ~/.cargo
+            ~/.cache/rustup
+
+      - name: Use Cached rustup Home
+        uses: ./.github/actions/cached-rustup-home
 
       # No submodules needed - format.sh formats files in main repo only
 
       - name: Configure Environment
         run: |
           echo 'GCC_CC=gcc-15' > ./scripts/conf.sh
-          echo 'GCC_CXX=g++-15' >> ./scripts/conf.sh
-          echo 'CLANG_CC=/usr/bin/clang-21' >> ./scripts/conf.sh
-          echo 'CLANG_CXX=/usr/bin/clang++-21' >> ./scripts/conf.sh
-          echo 'CLANG_FORMAT=clang-format-21' >> ./scripts/conf.sh
+          {
+            echo 'GCC_CXX=g++-15'
+            echo 'CLANG_CC=/usr/bin/clang-21'
+            echo 'CLANG_CXX=/usr/bin/clang++-21'
+            echo 'CLANG_FORMAT=clang-format-21'
+          } >> ./scripts/conf.sh
           chmod u+x ./scripts/conf.sh
 
       - name: Cargo Fetch
         run: ./scripts/fetch.sh
 
       - name: Protocol Fetch
-        run: git submodule update --init --recursive groundhog-go protocol
+        run: git submodule update --init --recursive thruput-go protocol
 
       - name: Format Check
-        run: ./scripts/format.sh -c
+        run: |
+          ./scripts/format.sh -c
+          python3 scripts/test_sccache_env.py
 
       - name: Protocol Check
         run : ./scripts/check-protocol.sh
@@ -93,48 +93,38 @@ jobs:
 
   # GCC Debug build + tests
   gcc-debug:
-    runs-on: namespace-profile-hogd-linux-2604
+    # Each build job gets its own cache volume. Every job forks the volume at
+    # start and, if it succeeds, commits its copy back; the last commit wins.
+    # When all jobs shared the profile's volume, each run kept only the cache
+    # of whichever job finished last, so the other configurations kept losing
+    # their ccache entries.
+    needs: rust-dependencies
+    runs-on: namespace-profile-hogd-linux-2604;overrides.cache-tag=hogd-gcc-debug
     permissions:
       contents: read
       actions: read
     steps:
-      - name: Setup SSH Agent
-        uses: webfactory/ssh-agent@v0.10.0
-        with:
-          ssh-private-key: |
-            ${{ secrets.HOGD_GH_ACTIONS_PROTOCOL_ACCESS_KEY }}
-            ${{ secrets.HOGD_TO_BCS_ACCESS_KEY }}
-            ${{ secrets.HOGD_TO_INTEGRATION_TEST_CONTRACTS_KEY }}
-            ${{ secrets.HOGD_TO_SDK_RS_ACCESS_KEY }}
-            ${{ secrets.HOGD_TO_BCS_RS_KEY }}
-            ${{ secrets.HOGD_SELF_ACCESS_KEY }}
-            ${{ secrets.HOGD_TO_PROTOCOL_RS_KEY }}
-            ${{ secrets.HOGD_TO_SERDE_ARRAYS }}
-            ${{ secrets.HOGD_TO_METRICS_HISTORY_KEY }}
-            ${{ secrets.HOGD_XDRS_ACCESS_KEY }}
-            ${{ secrets.HOGD_TO_XDR_COMMON_ACCESS_KEY }}
-            ${{ secrets.HOGD_TO_CHUCKD_ACCESS_KEY }}
-            ${{ secrets.HOGD_TO_PROTOCOL_GO }}
-            ${{ secrets.HOGD_TO_GROUNDHOG_GO }}
-            ${{ secrets.HOGD_TO_LIB_GO_KEY }}
-            ${{ secrets.HOGD_TO_SCP_KEY }}
-            ${{ secrets.HOGD_TO_XDR_RPC }}
-            ${{ secrets.HOGD_TO_ABORT_RS_KEY }}
-            ${{ secrets.HOGD_TO_HOGX_KEY }}
-
       - name: Checkout
-        uses: namespacelabs/nscloud-checkout-action@v8
+        uses: namespacelabs/nscloud-checkout-action@def520b6c21233362f09c9ceda4352c51cceca26 # v8.2.2
         with:
+          persist-credentials: false
           submodules: false
 
       - name: Configure Namespace Cache
-        uses: namespacelabs/nscloud-cache-action@v1
+        uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1.7.0
         with:
           cache: rust
           path: |
             ~/.cache/ccache
+            ~/.cache/sccache
             ~/.cache/hogcache
             ~/.cargo
+            ~/.cache/rustup
+
+      - name: Use Cached rustup Home
+        uses: ./.github/actions/cached-rustup-home
+
+      - uses: ./.github/actions/setup-sccache
 
       - name: Configure Git for Submodule Caching
         run: |
@@ -147,12 +137,12 @@ jobs:
             if [[ ! -d "$cache_dir" ]]; then
               echo "HOGCACHE: Cloning fresh mirror for $repo_path"
               mkdir -p "$(dirname "$cache_dir")"
-              git clone --mirror --quiet https://github.com/$repo_path.git "$cache_dir"
+              git clone --mirror --quiet "https://github.com/$repo_path.git" "$cache_dir"
             else
               echo "HOGCACHE: Using cached mirror for $repo_path"
               git -C "$cache_dir" fetch --prune origin 2>/dev/null || true
             fi
-            git config --global url."file://$cache_dir".insteadOf https://github.com/$repo_path.git
+            git config --global url."file://$cache_dir".insteadOf "https://github.com/$repo_path.git"
           }
 
           cache_repo facebook/rocksdb
@@ -163,6 +153,8 @@ jobs:
           cache_repo google/glog
           cache_repo BLAKE3-team/BLAKE3
           cache_repo corrosion-rs/corrosion
+          cache_repo pq-code-package/mldsa-native
+          cache_repo C2SP/wycheproof
 
       - name: Initialize Submodules
         run: git submodule update --init --recursive
@@ -170,18 +162,30 @@ jobs:
       - name: Configure Environment
         run: |
           echo 'GCC_CC=gcc-15' > ./scripts/conf.sh
-          echo 'GCC_CXX=g++-15' >> ./scripts/conf.sh
-          echo 'CLANG_CC=/usr/bin/clang-21' >> ./scripts/conf.sh
-          echo 'CLANG_CXX=/usr/bin/clang++-21' >> ./scripts/conf.sh
-          echo 'CLANG_FORMAT=clang-format-21' >> ./scripts/conf.sh
+          {
+            echo 'GCC_CXX=g++-15'
+            echo 'CLANG_CC=/usr/bin/clang-21'
+            echo 'CLANG_CXX=/usr/bin/clang++-21'
+            echo 'CLANG_FORMAT=clang-format-21'
+          } >> ./scripts/conf.sh
           # Limit parallelism for Debug builds - they use more memory per compile
           echo 'NPROC=20' >> ./scripts/conf.sh
           chmod u+x ./scripts/conf.sh
 
-          # Configure ccache with namespace to avoid contention between parallel jobs
-          echo "CCACHE_DIR=$HOME/.cache/ccache" >> $GITHUB_ENV
-          echo "CCACHE_NAMESPACE=gcc-debug" >> $GITHUB_ENV
-          echo "CCACHE_MAXSIZE=10G" >> $GITHUB_ENV
+          # This job has its own cache volume (see runs-on). One full build
+          # is 1-2 GB of ccache (gcc-debug 2.2 GB, llvm-debug 1.0 GB). At 10G
+          # gcc-debug sat at the cap and evicted during builds (55 cleanups
+          # in one run), and gcc-release snapshots also filled to 9.9G. The
+          # volume is ~110G with ~5G used by everything else, so 40G keeps
+          # far more generations of main and open PRs without filling it.
+          {
+            echo "CCACHE_DIR=$HOME/.cache/ccache"
+            echo "CCACHE_NAMESPACE=gcc-debug"
+            echo "CCACHE_MAXSIZE=40G"
+          } >> "$GITHUB_ENV"
+          # Zero the persisted counters so "Show ccache stats" reports this
+          # run, not totals accumulated over every run on the volume.
+          CCACHE_DIR="$HOME/.cache/ccache" ccache -z
 
       - name: Cargo Fetch
         run: ./scripts/fetch.sh
@@ -191,10 +195,20 @@ jobs:
           ./scripts/build.sh -d build/gcc -t Debug -c gcc -f "-Werror"
           -x -DCRASHDUMP_ON_TIMEOUT=ON
 
+      # Shipped binaries must not need GCC 15's libstdc++ (see release.yml).
+      - name: Check libstdc++ compatibility
+        run: >-
+          ./scripts/check-max-glibcxx.sh 3.4.33
+          build/gcc/hogd/hog_db/hog-db build/gcc/hogd/hog_exec/hog-exec
+          build/gcc/hogd/hog_mempool/hog-mempool build/gcc/hogd/hog_auth/hog-auth
+          build/gcc/hogd/hog_event/hog-event build/gcc/hogd/hog_indexer/hog-indexer
+          build/gcc/hogd/devnode/hog-devnode
+          build/gcc/hogd/devnode/hog-hosted-bootstrap
+
       - name: Run Tests
         run: |
           cd build/gcc
-          ctest --output-on-failure --parallel $(nproc) --timeout 120
+          ctest --output-on-failure --parallel "$(nproc)" --timeout 120
 
       - name: Print backtraces from timed-out tests
         if: failure()
@@ -215,7 +229,12 @@ jobs:
 
       - name: Show ccache stats
         if: always()
-        run: ccache -s
+        run: |
+          ccache -s
+          if command -v sccache >/dev/null 2>&1; then
+            sccache --show-stats
+          fi
+          python3 scripts/ci/ninja_build_profile.py build/gcc
 
       - name: Print Log Download Instructions
         if: always()
@@ -223,48 +242,33 @@ jobs:
 
   # LLVM/Clang Debug build + tests (runs parallel with gcc-debug)
   llvm-debug:
-    runs-on: namespace-profile-hogd-linux-2604
+    needs: rust-dependencies
+    runs-on: namespace-profile-hogd-linux-2604;overrides.cache-tag=hogd-llvm-debug
     permissions:
       contents: read
       actions: read
     steps:
-      - name: Setup SSH Agent
-        uses: webfactory/ssh-agent@v0.10.0
-        with:
-          ssh-private-key: |
-            ${{ secrets.HOGD_GH_ACTIONS_PROTOCOL_ACCESS_KEY }}
-            ${{ secrets.HOGD_TO_BCS_ACCESS_KEY }}
-            ${{ secrets.HOGD_TO_INTEGRATION_TEST_CONTRACTS_KEY }}
-            ${{ secrets.HOGD_TO_SDK_RS_ACCESS_KEY }}
-            ${{ secrets.HOGD_TO_BCS_RS_KEY }}
-            ${{ secrets.HOGD_SELF_ACCESS_KEY }}
-            ${{ secrets.HOGD_TO_PROTOCOL_RS_KEY }}
-            ${{ secrets.HOGD_TO_SERDE_ARRAYS }}
-            ${{ secrets.HOGD_TO_METRICS_HISTORY_KEY }}
-            ${{ secrets.HOGD_XDRS_ACCESS_KEY }}
-            ${{ secrets.HOGD_TO_XDR_COMMON_ACCESS_KEY }}
-            ${{ secrets.HOGD_TO_CHUCKD_ACCESS_KEY }}
-            ${{ secrets.HOGD_TO_PROTOCOL_GO }}
-            ${{ secrets.HOGD_TO_GROUNDHOG_GO }}
-            ${{ secrets.HOGD_TO_LIB_GO_KEY }}
-            ${{ secrets.HOGD_TO_SCP_KEY }}
-            ${{ secrets.HOGD_TO_XDR_RPC }}
-            ${{ secrets.HOGD_TO_ABORT_RS_KEY }}
-            ${{ secrets.HOGD_TO_HOGX_KEY }}
-
       - name: Checkout
-        uses: namespacelabs/nscloud-checkout-action@v8
+        uses: namespacelabs/nscloud-checkout-action@def520b6c21233362f09c9ceda4352c51cceca26 # v8.2.2
         with:
+          persist-credentials: false
           submodules: false
 
       - name: Configure Namespace Cache
-        uses: namespacelabs/nscloud-cache-action@v1
+        uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1.7.0
         with:
           cache: rust
           path: |
             ~/.cache/ccache
+            ~/.cache/sccache
             ~/.cache/hogcache
             ~/.cargo
+            ~/.cache/rustup
+
+      - name: Use Cached rustup Home
+        uses: ./.github/actions/cached-rustup-home
+
+      - uses: ./.github/actions/setup-sccache
 
       - name: Configure Git for Submodule Caching
         run: |
@@ -277,12 +281,12 @@ jobs:
             if [[ ! -d "$cache_dir" ]]; then
               echo "HOGCACHE: Cloning fresh mirror for $repo_path"
               mkdir -p "$(dirname "$cache_dir")"
-              git clone --mirror --quiet https://github.com/$repo_path.git "$cache_dir"
+              git clone --mirror --quiet "https://github.com/$repo_path.git" "$cache_dir"
             else
               echo "HOGCACHE: Using cached mirror for $repo_path"
               git -C "$cache_dir" fetch --prune origin 2>/dev/null || true
             fi
-            git config --global url."file://$cache_dir".insteadOf https://github.com/$repo_path.git
+            git config --global url."file://$cache_dir".insteadOf "https://github.com/$repo_path.git"
           }
 
           cache_repo facebook/rocksdb
@@ -293,6 +297,8 @@ jobs:
           cache_repo google/glog
           cache_repo BLAKE3-team/BLAKE3
           cache_repo corrosion-rs/corrosion
+          cache_repo pq-code-package/mldsa-native
+          cache_repo C2SP/wycheproof
 
       - name: Initialize Submodules
         run: git submodule update --init --recursive
@@ -300,18 +306,30 @@ jobs:
       - name: Configure Environment
         run: |
           echo 'GCC_CC=gcc-15' > ./scripts/conf.sh
-          echo 'GCC_CXX=g++-15' >> ./scripts/conf.sh
-          echo 'CLANG_CC=/usr/bin/clang-21' >> ./scripts/conf.sh
-          echo 'CLANG_CXX=/usr/bin/clang++-21' >> ./scripts/conf.sh
-          echo 'CLANG_FORMAT=clang-format-21' >> ./scripts/conf.sh
+          {
+            echo 'GCC_CXX=g++-15'
+            echo 'CLANG_CC=/usr/bin/clang-21'
+            echo 'CLANG_CXX=/usr/bin/clang++-21'
+            echo 'CLANG_FORMAT=clang-format-21'
+          } >> ./scripts/conf.sh
           # Limit parallelism for Debug builds - they use more memory per compile
           echo 'NPROC=28' >> ./scripts/conf.sh
           chmod u+x ./scripts/conf.sh
 
-          # Configure ccache with namespace to avoid contention between parallel jobs
-          echo "CCACHE_DIR=$HOME/.cache/ccache" >> $GITHUB_ENV
-          echo "CCACHE_NAMESPACE=llvm-debug" >> $GITHUB_ENV
-          echo "CCACHE_MAXSIZE=10G" >> $GITHUB_ENV
+          # This job has its own cache volume (see runs-on). One full build
+          # is 1-2 GB of ccache (gcc-debug 2.2 GB, llvm-debug 1.0 GB). At 10G
+          # gcc-debug sat at the cap and evicted during builds (55 cleanups
+          # in one run), and gcc-release snapshots also filled to 9.9G. The
+          # volume is ~110G with ~5G used by everything else, so 40G keeps
+          # far more generations of main and open PRs without filling it.
+          {
+            echo "CCACHE_DIR=$HOME/.cache/ccache"
+            echo "CCACHE_NAMESPACE=llvm-debug"
+            echo "CCACHE_MAXSIZE=40G"
+          } >> "$GITHUB_ENV"
+          # Zero the persisted counters so "Show ccache stats" reports this
+          # run, not totals accumulated over every run on the volume.
+          CCACHE_DIR="$HOME/.cache/ccache" ccache -z
 
       - name: Cargo Fetch
         run: ./scripts/fetch.sh
@@ -322,11 +340,16 @@ jobs:
       - name: Run Tests
         run: |
           cd build/llvm
-          ctest --output-on-failure --parallel $(nproc) --timeout 100
+          ctest --output-on-failure --parallel "$(nproc)" --timeout 100
 
       - name: Show ccache stats
         if: always()
-        run: ccache -s
+        run: |
+          ccache -s
+          if command -v sccache >/dev/null 2>&1; then
+            sccache --show-stats
+          fi
+          python3 scripts/ci/ninja_build_profile.py build/llvm
 
       - name: Print Log Download Instructions
         if: always()
@@ -334,48 +357,33 @@ jobs:
 
   # GCC Release build (parallel with debug builds)
   gcc-release:
-    runs-on: namespace-profile-hogd-linux-2604
+    needs: rust-dependencies
+    runs-on: namespace-profile-hogd-linux-2604;overrides.cache-tag=hogd-gcc-release
     permissions:
       contents: read
       actions: read
     steps:
-      - name: Setup SSH Agent
-        uses: webfactory/ssh-agent@v0.10.0
-        with:
-          ssh-private-key: |
-            ${{ secrets.HOGD_GH_ACTIONS_PROTOCOL_ACCESS_KEY }}
-            ${{ secrets.HOGD_TO_BCS_ACCESS_KEY }}
-            ${{ secrets.HOGD_TO_INTEGRATION_TEST_CONTRACTS_KEY }}
-            ${{ secrets.HOGD_TO_SDK_RS_ACCESS_KEY }}
-            ${{ secrets.HOGD_TO_BCS_RS_KEY }}
-            ${{ secrets.HOGD_SELF_ACCESS_KEY }}
-            ${{ secrets.HOGD_TO_PROTOCOL_RS_KEY }}
-            ${{ secrets.HOGD_TO_SERDE_ARRAYS }}
-            ${{ secrets.HOGD_TO_METRICS_HISTORY_KEY }}
-            ${{ secrets.HOGD_XDRS_ACCESS_KEY }}
-            ${{ secrets.HOGD_TO_XDR_COMMON_ACCESS_KEY }}
-            ${{ secrets.HOGD_TO_CHUCKD_ACCESS_KEY }}
-            ${{ secrets.HOGD_TO_PROTOCOL_GO }}
-            ${{ secrets.HOGD_TO_GROUNDHOG_GO }}
-            ${{ secrets.HOGD_TO_LIB_GO_KEY }}
-            ${{ secrets.HOGD_TO_SCP_KEY }}
-            ${{ secrets.HOGD_TO_XDR_RPC }}
-            ${{ secrets.HOGD_TO_ABORT_RS_KEY }}
-            ${{ secrets.HOGD_TO_HOGX_KEY }}
-
       - name: Checkout
-        uses: namespacelabs/nscloud-checkout-action@v8
+        uses: namespacelabs/nscloud-checkout-action@def520b6c21233362f09c9ceda4352c51cceca26 # v8.2.2
         with:
+          persist-credentials: false
           submodules: false
 
       - name: Configure Namespace Cache
-        uses: namespacelabs/nscloud-cache-action@v1
+        uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1.7.0
         with:
           cache: rust
           path: |
             ~/.cache/ccache
+            ~/.cache/sccache
             ~/.cache/hogcache
             ~/.cargo
+            ~/.cache/rustup
+
+      - name: Use Cached rustup Home
+        uses: ./.github/actions/cached-rustup-home
+
+      - uses: ./.github/actions/setup-sccache
 
       - name: Configure Git for Submodule Caching
         run: |
@@ -388,12 +396,12 @@ jobs:
             if [[ ! -d "$cache_dir" ]]; then
               echo "HOGCACHE: Cloning fresh mirror for $repo_path"
               mkdir -p "$(dirname "$cache_dir")"
-              git clone --mirror --quiet https://github.com/$repo_path.git "$cache_dir"
+              git clone --mirror --quiet "https://github.com/$repo_path.git" "$cache_dir"
             else
               echo "HOGCACHE: Using cached mirror for $repo_path"
               git -C "$cache_dir" fetch --prune origin 2>/dev/null || true
             fi
-            git config --global url."file://$cache_dir".insteadOf https://github.com/$repo_path.git
+            git config --global url."file://$cache_dir".insteadOf "https://github.com/$repo_path.git"
           }
 
           cache_repo facebook/rocksdb
@@ -404,6 +412,8 @@ jobs:
           cache_repo google/glog
           cache_repo BLAKE3-team/BLAKE3
           cache_repo corrosion-rs/corrosion
+          cache_repo pq-code-package/mldsa-native
+          cache_repo C2SP/wycheproof
 
       - name: Initialize Submodules
         run: git submodule update --init --recursive
@@ -411,18 +421,30 @@ jobs:
       - name: Configure Environment
         run: |
           echo 'GCC_CC=gcc-15' > ./scripts/conf.sh
-          echo 'GCC_CXX=g++-15' >> ./scripts/conf.sh
-          echo 'CLANG_CC=/usr/bin/clang-21' >> ./scripts/conf.sh
-          echo 'CLANG_CXX=/usr/bin/clang++-21' >> ./scripts/conf.sh
-          echo 'CLANG_FORMAT=clang-format-21' >> ./scripts/conf.sh
+          {
+            echo 'GCC_CXX=g++-15'
+            echo 'CLANG_CC=/usr/bin/clang-21'
+            echo 'CLANG_CXX=/usr/bin/clang++-21'
+            echo 'CLANG_FORMAT=clang-format-21'
+          } >> ./scripts/conf.sh
           # Limit parallelism for Release builds - they use more memory per compile
           echo 'NPROC=18' >> ./scripts/conf.sh
           chmod u+x ./scripts/conf.sh
 
-          # Configure ccache with namespace to avoid contention between parallel jobs
-          echo "CCACHE_DIR=$HOME/.cache/ccache" >> $GITHUB_ENV
-          echo "CCACHE_NAMESPACE=gcc-release" >> $GITHUB_ENV
-          echo "CCACHE_MAXSIZE=10G" >> $GITHUB_ENV
+          # This job has its own cache volume (see runs-on). One full build
+          # is 1-2 GB of ccache (gcc-debug 2.2 GB, llvm-debug 1.0 GB). At 10G
+          # gcc-debug sat at the cap and evicted during builds (55 cleanups
+          # in one run), and gcc-release snapshots also filled to 9.9G. The
+          # volume is ~110G with ~5G used by everything else, so 40G keeps
+          # far more generations of main and open PRs without filling it.
+          {
+            echo "CCACHE_DIR=$HOME/.cache/ccache"
+            echo "CCACHE_NAMESPACE=gcc-release"
+            echo "CCACHE_MAXSIZE=40G"
+          } >> "$GITHUB_ENV"
+          # Zero the persisted counters so "Show ccache stats" reports this
+          # run, not totals accumulated over every run on the volume.
+          CCACHE_DIR="$HOME/.cache/ccache" ccache -z
 
       - name: Cargo Fetch
         run: ./scripts/fetch.sh
@@ -432,7 +454,12 @@ jobs:
 
       - name: Show ccache stats
         if: always()
-        run: ccache -s
+        run: |
+          ccache -s
+          if command -v sccache >/dev/null 2>&1; then
+            sccache --show-stats
+          fi
+          python3 scripts/ci/ninja_build_profile.py build/gcc_release
 
       - name: Print Log Download Instructions
         if: always()

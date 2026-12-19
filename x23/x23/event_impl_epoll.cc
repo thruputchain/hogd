@@ -1,4 +1,5 @@
 
+#include <atomic>
 #include <signal.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
@@ -25,6 +26,9 @@ CoroPollImpl::CoroPollImpl(ThreadPool &pool)
 
 CoroPollImpl::~CoroPollImpl()
 {
+  // Stop the SIGUSR1 dump before freeing state_: it runs on the signal
+  // service thread, and sigcb_'s own destructor runs too late.
+  sigcb_ = {};
   delete[] state_.load();
 }
 
@@ -36,7 +40,7 @@ CoroPollImpl::clear(BorrowedFd fd, bool write)
   auto fdp = getfd(fd);
   x23assert(!fdp->callbacks_[write].value.load(std::memory_order_relaxed));
   setmode(fdp, FdState::Mode::kActive);
-  fdp->ready_ &= ~epflags[write] | epflags[!write];
+  fdp->ready_ &= ~epflags[write];
 }
 
 void
@@ -56,7 +60,7 @@ CoroPollImpl::setcb(BorrowedFd fd, bool write, WorkItem wi)
   // calling {read,write}_wait.
 #if X23_FD_TRACE
   if (mode == kFree)
-    panic("Mode was kFree when setting {} callback on fd {}\n{}", int(mode),
+    panic("Mode was kFree when setting {} callback on fd {}\n{}",
           write ? "write" : "read", fd.get(), *fdp->info_.take());
 #else  // !X23_FD_TRACE
   x23assert(mode != kFree);
@@ -154,6 +158,7 @@ CoroPollImpl::setmode(const FdPtr &fdp, FdState::Mode mode) noexcept
     return;
 
   unlock_mode = mode;
+  fdp->generation_.fetch_add(1, std::memory_order_relaxed);
 
   if (mode == kActive) {
 #if X23_FD_TRACE
@@ -277,7 +282,14 @@ CoroPollImpl::check(int timeout)
       ::read(eventfd_.get(), &buf, sizeof(buf));
       continue;
     }
-    state_[fd].ready_ |= evs[i].events;
+    uint32_t events = evs[i].events;
+    if (events & epflags[0] & epflags[1])
+      // Common flags (currently EPOLLERR) will get cleared by either
+      // read_clear or write_clear.  Hence, in the event that a common
+      // flag is set, mark the file descriptor both readable and
+      // writable to ensure we wake both directions.
+      events |= EPOLLIN | EPOLLOUT;
+    state_[fd].ready_ |= events;
     for (unsigned write = 0; write < 2; ++write)
       if (evs[i].events & epflags[write]) {
         if (WorkItem wi = state_[fd].callbacks_[write].exchange({})) {
@@ -313,6 +325,62 @@ CoroPollImpl::poison(BorrowedFd fd)
       std::format("fd {} poison stack trace\n{}", fd.get(), stacktrace());
 #endif // X23_FD_TRACE
   setmode(fdp, FdState::Mode::kPoisoned);
+}
+
+bool
+CoroPollImpl::poisoned(BorrowedFd fd)
+{
+  return stop_requested() || getfd(fd)->mode() == FdState::Mode::kPoisoned;
+}
+
+void
+CoroPollImpl::poison(BorrowedFd fd, uint64_t genno)
+{
+  auto fdp = getfd(fd);
+#if X23_FD_TRACE
+  *fdp->info_.take() =
+      std::format("fd {} poison stack trace\n{}", fd.get(), stacktrace());
+#endif // X23_FD_TRACE
+
+  using enum FdState::Mode;
+  if (fdp->generation_.load(std::memory_order_relaxed) != genno)
+    return;
+  for (;;) {
+    FdState::Mode m = kActive;
+    if (fdp->mode_.compare_exchange_strong(m, kLocked))
+      break;
+    if (m != kLocked)
+      return;
+    fdp->mode_.wait(kLocked);
+  }
+  if (fdp->generation_.load(std::memory_order_relaxed) != genno) {
+    fdp->mode_ = kActive;
+    fdp->mode_.notify_all();
+    return;
+  }
+
+  Defer unlock([&] {
+    fdp->generation_.fetch_add(1, std::memory_order_relaxed);
+    fdp->mode_ = kPoisoned;
+    fdp->mode_.notify_all();
+  });
+
+  fdp->ready_ = 0; // because EPOLLERR is sticky
+  if (epoll_ctl(epollfd_.get(), EPOLL_CTL_DEL, fd.get(), nullptr) == -1)
+    if (errno != ENOENT && errno != EBADF)
+      debug.err("EPOLL_CTL_DEL fd {}: {}", fd.get(), Errno{}, stacktrace());
+  unlock.reset();
+  docbs(fdp);
+}
+
+uint64_t
+CoroPollImpl::generation(BorrowedFd fd, bool make)
+{
+  using enum FdState::Mode;
+  auto fdp = getfd(fd);
+  if (make && fdp->mode() == kFree && !stop_requested())
+    setmode(fdp, kActive);
+  return fdp->generation_.load(std::memory_order_relaxed);
 }
 
 void

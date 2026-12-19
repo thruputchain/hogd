@@ -17,6 +17,27 @@
 
 namespace hogd {
 
+// help_requested returns true when either help flag appears anywhere on the
+// command line. Daemons check this before initialization so help takes
+// precedence over every other argument and remains side-effect-free.
+inline bool
+help_requested(int argc, char *argv[])
+{
+  if (argv == nullptr) {
+    return false;
+  }
+  for (int i = 1; i < argc; ++i) {
+    if (argv[i] == nullptr) {
+      continue;
+    }
+    const std::string_view arg = argv[i];
+    if (arg == "--help" || arg == "-h") {
+      return true;
+    }
+  }
+  return false;
+}
+
 // try_parse_integer parses a complete, in-range number in the given base. A
 // base of 0 auto-detects: a "0x" prefix means hex, anything else is decimal.
 //
@@ -84,6 +105,20 @@ parse_port_arg(std::string_view label, std::string_view value, char *argv[],
                UsageFn usage)
 {
   return parse_integer_arg<uint16_t>(label, value, argv, usage);
+}
+
+// arg_error reports a rejected command-line value and hands off to the caller's
+// usage(). It exists for validation the parse helpers cannot express (mutually
+// exclusive flags, empty paths, out-of-range counts): the caller does its own
+// check and calls this with a ready-made message. The "error:" prefix matches
+// what these daemons already print when they still translate a failure through
+// a top-level catch, so the two paths read the same.
+[[noreturn]] inline void
+arg_error(std::string_view message, char *argv[], UsageFn usage)
+{
+  std::println(stderr, "error: {}", message);
+  usage(argv);
+  exit(EXIT_FAILURE); // only if usage() returns, which it should not
 }
 
 } // namespace hogd

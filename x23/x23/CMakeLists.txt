@@ -1,6 +1,7 @@
 add_library(x23
   ${CMAKE_CURRENT_BINARY_DIR}/config.h
   async.h
+  blocking_lock.h
   callsite.h
   cleanup.h
   corosleep.h
@@ -23,6 +24,7 @@ add_library(x23
   format.h
   heap.h
   iter.h
+  move_only_function.h
   mvar.h
   nmvec.h
   nodestroy.h
@@ -36,6 +38,8 @@ add_library(x23
   rpc_msg.x
   serialize.cc
   serialize.h
+  serialize_cxs.cc
+  serialize_cxs.h
   signal.cc
   signal.h
   sockio.cc
@@ -50,6 +54,7 @@ add_library(x23
   utility.h
   vec.h
   x23.h
+  xidmap.h
 )
 # Mark the implementation files as headers so they're included in IDE projects
 # and distribution but not compiled separately

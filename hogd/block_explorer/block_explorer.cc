@@ -4,15 +4,16 @@
 #include <print>
 #include <string>
 #include <unistd.h> // NOLINT(misc-include-cleaner)
+#include <utility>
 
 #include "db_conflict.hh"
 #include "hogd/base/log.h"
 #include "hogd/base/rpc_client.h"
+#include "hogd/base/rpc_message_size.h"
 #include "hogd/base/rpc_server.h"
 #include "hogd/block_explorer/shared.h"
 #include "hogd/container/merkle/hex_array.h"
 #include "hogd/init.h"
-#include "hogd/loadgen/loadgen_server.h"
 #include "hogd/version.h"
 #include "indexer.hh"
 #include "types.hh"
@@ -38,11 +39,14 @@ block_explorer_init(const std::string &indexer_server_addr,
   }
 
   // Register with the indexer server.
-  indexer_block_explorer_client_t client =
-      make_rpc_client<IndexerBlockExplorer1>(server_address_to_sockaddr(
-                                                 indexer_server_addr),
-                                             /*retry=*/true,
-                                             LoadgenRpc::kRpcMaxMessageSize)();
+  auto client_res = make_rpc_client<IndexerBlockExplorer1>(
+      server_address_to_sockaddr(indexer_server_addr),
+      /*retry=*/true, kBulkRpcMaxMessageSize)();
+  if (!client_res) {
+    panic("block_explorer connect to indexer failed: {}",
+          client_res.error().error_code().message());
+  }
+  indexer_block_explorer_client_t client = std::move(*client_res);
   const IndexerBlockExplorerIntroOutcome intro_result =
       client.indexer_block_explorer_intro(version::kHogdProtocol())();
   if (intro_result != IndexerBlockExplorerIntroOutcome::IntroSuccess) {
@@ -61,13 +65,22 @@ block_explorer_init(const std::string &indexer_server_addr,
     info("block_height = {}", tx_info.height);
   }
   else if (tx_info_res.outcome() == TxInfoOutcome::TxInfoRecentFailure) {
-    // Best-effort diagnostic for a tx that failed nondeterministically at
-    // proposal time and never committed (expires after a few blocks).
+    // Best-effort diagnostic for a tx a proposer excluded and that never
+    // committed (expires after a few blocks).
     const TxFailureDiagnostic &diag = tx_info_res.recent_failure();
-    info("tx recently failed (nondeterministic conflict; not committed):");
+    info("tx recently excluded from a proposal (not committed):");
     info("hash = {}", *tx_hash_raw);
     info("attempted at block_height = {}", diag.attempt_height);
-    info("conflict code = {}", x23::show(diag.conflict.code));
+    switch (diag.cause.kind()) {
+    case TxFailureKind::TxFailureDbConflict:
+      info("conflict code = {}", x23::show(diag.cause.conflict().code));
+      break;
+    case TxFailureKind::TxFailureContractRejected:
+      info("refused attached contract {}: {}",
+           diag.cause.contract().contract_index,
+           x23::show(diag.cause.contract().code));
+      break;
+    }
   }
   else {
     info("could not find tx (hash = {}).", *tx_hash_raw);

@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <functional>
 #include <future>
+#include <latch>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -47,13 +48,24 @@ public:
   // open opens a database at path.
   static DBStatus<std::unique_ptr<Database>>
   open(std::string_view path, size_t heap_size, int bucket_order = 0,
-       size_t log_file_size_threshold = kDiskLogFileThreshold);
+       size_t log_file_size_threshold = kDiskLogFileThreshold,
+       SyncStatsMode sync_stats = SyncStatsMode::kDisabled);
 
   // open_lsn opens a database at path and loads only up to a specific LSN.
   static DBStatus<std::unique_ptr<Database>>
   open_lsn(std::string_view path, uint64_t lsn, size_t heap_size,
            int bucket_order = 0,
            size_t log_file_size_threshold = kDiskLogFileThreshold);
+
+  // open_truncate opens a database at path, loads it up to lsn, and deletes
+  // every later commit from disk before it accepts writes. A later open()
+  // recovers the database up to lsn and then the new commits. It fails, and
+  // deletes no commit, if the files on disk cannot recover the database up to
+  // lsn.
+  static DBStatus<std::unique_ptr<Database>>
+  open_truncate(std::string_view path, uint64_t lsn, size_t heap_size,
+                int bucket_order = 0,
+                size_t log_file_size_threshold = kDiskLogFileThreshold);
 
   // check checks the integrity of a database. It returns the highest valid LSN.
   static DBStatus<uint64_t> check(std::string_view path, size_t heap_size);
@@ -140,11 +152,11 @@ public:
   // returns an lsn that can be passed to snapshot() to indicate which
   // items should be included in a snapshot.
   //
-  // PRECONDITION: no put() or remove() may overlap a sync(). The caller must
-  // ensure every put()/remove() has returned and happens-before this call. An
-  // overlapping write is a data race / undefined behavior: sync() moves the
-  // per-head write buffers that put()/remove() mutate. Read-only access (get(),
-  // get_if_type(), get_each(), ...) is safe to run concurrently with sync().
+  // PRECONDITION: no put() or remove() may overlap a sync(); each must return
+  // and happen-before this call. An overlapping write is a data race (sync()
+  // moves the per-head write buffers it mutates), and it would be unclear which
+  // sync() holds it. get(), get_if_type(), get_each(), ... are safe during
+  // sync().
   DBStatus<uint64_t> sync();
 
   // write all of the state changes that happened after begin_lsn.
@@ -152,8 +164,23 @@ public:
   // call to sync_and_snapshot() on this Database instance (or loaded from
   // disk during recovery). Using an LSN from sync() that exceeds the
   // snapshot coverage will be rejected to prevent unrecoverable gaps.
+  //
+  // Same precondition as sync(): no put() or remove() may overlap this call.
+  // At most one snapshot may run at a time; admission is atomic, so when
+  // calls race, one proceeds (and alone bears sync()'s precondition) and
+  // the rest return DBCode::kBusy without syncing. The snapshot runs on a
+  // thread owned by this Database; destroying the Database awaits it.
   DBStatus<std::pair<uint64_t, std::future<DBStatus<void>>>>
   sync_and_snapshot(uint64_t begin_lsn);
+
+  // snapshot_recommended returns true when the WAL beyond snapshot coverage
+  // has grown enough that a full snapshot would let cleanup reclaim it, and
+  // false while a snapshot is in flight. The threshold scales with the live
+  // set, estimated by the last completed snapshot's size: one snapshot per
+  // live-set's-worth of WAL bounds snapshot write amplification at ~2x and
+  // recovery reads at ~2x the live set. A floor of kDiskLogCleanupRatio WAL
+  // files keeps small databases from snapshotting continually.
+  bool snapshot_recommended() const;
 
   // set_active indicates to the database that it is in a state of activity (if
   // yes is true) or inactivity (if yes is false).  When inactive, items should
@@ -168,6 +195,13 @@ public:
   // disk_bytes_written returns the total bytes written to WAL log files since
   // the last database recovery.
   size_t disk_bytes_written() const { return disk_writer_.get_bytes_out(); }
+
+  // Returns the last successful sync's timing and byte counts if collection
+  // was enabled when opening the database.
+  std::optional<SyncStats> last_sync_stats()
+  {
+    return disk_writer_.last_sync_stats();
+  }
 
   // snapshot_bytes_written returns the total bytes written to snapshot files
   // since the last database recovery.
@@ -211,21 +245,58 @@ private:
   DiskWriter disk_writer_;
   ScalableMap map_;
 
+  // These members precede bg_th_ so they are constructed before it starts
+  // and outlive it at destruction (it joins first). metrics_registered_ is
+  // published after every handle is assigned.
+  struct DbMetrics {
+    std::atomic<size_t> snap_bytes_out_;
+    Metrics::Gauge snap_bytes_out_metric;
+    Metrics::Gauge uncovered_wal_bytes;
+    Metrics::Gauge last_snapshot_bytes;
+    Metrics::Gauge snapshot_in_progress;
+    Metrics::Histogram snapshot_duration_seconds;
+    Metrics::Gauge loglet_region_bytes;
+    Metrics::Gauge loglet_memory_items;
+    Metrics::Gauge loglet_disk_buffering;
+    Metrics::Gauge loglet_free;
+    Metrics::Gauge log_queued_bytes;
+  };
+  DbMetrics metrics_{};
+  std::atomic<bool> metrics_registered_{false};
+
+  // True while a snapshot is admitted or in flight: the map's mutation
+  // callback is a single slot. sync_and_snapshot() claims it with an atomic
+  // exchange, so racing calls admit exactly one. The snapshot thread (or an
+  // admitted call that bails out early) clears it with release ordering
+  // before publishing its result, so a caller that claims it (acquire) also
+  // observes the thread's max_snapshot_end_lsn_ update.
+  std::atomic<bool> snapshot_running_{false};
+
+  // WAL bytes already on disk when the database was opened. Counted as
+  // uncovered until a snapshot completes; cleanup may not yet have removed
+  // files an earlier snapshot covers, so this can overcount, which only
+  // makes the first snapshot happen sooner.
+  size_t wal_bytes_at_open_{0};
+
+  // Total WAL bytes (wal_bytes_at_open_ plus disk_bytes_written()) that
+  // snapshot coverage extends over, sampled at the covering snapshot's
+  // sync() point and published on its completion. Written by the snapshot
+  // thread; ordered by snapshot_running_.
+  std::atomic<size_t> covered_wal_bytes_{0};
+
+  // On-disk size of the last completed snapshot; estimates the live set for
+  // snapshot_recommended(). Written by the snapshot thread; ordered by
+  // snapshot_running_.
+  std::atomic<size_t> last_snapshot_bytes_{0};
+
   // runs background_worker().
   std::jthread bg_th_;
 
   // The highest end_lsn_exclusive of any snapshot loaded during recovery or
   // created by sync_and_snapshot(). Used to validate begin_lsn in
-  // sync_and_snapshot() — begin_lsn must be 0 or <= this value to avoid
+  // sync_and_snapshot(): begin_lsn must be 0 or <= this value to avoid
   // creating snapshot gaps that recovery cannot bridge.
   uint64_t max_snapshot_end_lsn_{0};
-
-  // periodically updated stats; registered in register_metrics().
-  struct DbMetrics {
-    std::atomic<size_t> snap_bytes_out_;
-    Metrics::Gauge snap_bytes_out_metric;
-  };
-  DbMetrics metrics_{};
 
   // called when memory is low.
   void notify_low_mem();
@@ -236,26 +307,52 @@ private:
   // background_worker performs periodic background work.
   void background_worker(const std::stop_token &stoken);
 
+  // write_snapshot writes every item with lsn in [begin_lsn, end_lsn) to a
+  // durable snapshot file at path. Runs on snapshot_thread_. Counts
+  // setup_latch down once the map's mutation callback is registered, after
+  // which the caller may resume writes; the latch must not be touched later.
+  // On success, records that coverage now extends over wal_bytes_at_sync
+  // WAL bytes (the total at the sync() that began this snapshot).
+  DBStatus<void> write_snapshot(const std::string &path, uint64_t begin_lsn,
+                                uint64_t end_lsn, size_t wal_bytes_at_sync,
+                                std::latch &setup_latch);
+
+  // open_internal loads the database up to lsn, or to its end if lsn is
+  // empty. With truncate it then deletes the commits after lsn from disk.
   static DBStatus<std::unique_ptr<Database>>
   open_internal(std::string_view path, std::optional<uint64_t> lsn,
-                size_t heap_size, int bucket_order,
-                size_t log_file_size_threshold);
+                bool truncate, size_t heap_size, int bucket_order,
+                size_t log_file_size_threshold, SyncStatsMode sync_stats);
+
+  // The in-flight snapshot thread, if any. Assigning a new thread joins the
+  // previous, already-finished one. Declared last so destruction joins it
+  // (awaiting an in-flight snapshot) before the modules it uses are torn
+  // down.
+  std::jthread snapshot_thread_;
 };
 
 inline DBStatus<std::unique_ptr<Database>>
 Database::open(std::string_view path, size_t heap_size, int bucket_order,
-               size_t log_file_size_threshold)
+               size_t log_file_size_threshold, SyncStatsMode sync_stats)
 {
-  return open_internal(path, std::nullopt, heap_size, bucket_order,
-                       log_file_size_threshold);
+  return open_internal(path, std::nullopt, /*truncate=*/false, heap_size,
+                       bucket_order, log_file_size_threshold, sync_stats);
 }
 
 inline DBStatus<std::unique_ptr<Database>>
 Database::open_lsn(std::string_view path, uint64_t lsn, size_t heap_size,
                    int bucket_order, size_t log_file_size_threshold)
 {
-  return open_internal(path, {lsn}, heap_size, bucket_order,
-                       log_file_size_threshold);
+  return open_internal(path, {lsn}, /*truncate=*/false, heap_size, bucket_order,
+                       log_file_size_threshold, SyncStatsMode::kDisabled);
+}
+
+inline DBStatus<std::unique_ptr<Database>>
+Database::open_truncate(std::string_view path, uint64_t lsn, size_t heap_size,
+                        int bucket_order, size_t log_file_size_threshold)
+{
+  return open_internal(path, {lsn}, /*truncate=*/true, heap_size, bucket_order,
+                       log_file_size_threshold, SyncStatsMode::kDisabled);
 }
 
 inline DBStatus<DBItem>
@@ -329,8 +426,6 @@ Database::get_each_parallel(GetEachCallback fn, size_t width, WorkerPool &pool)
       width, pool);
 }
 
-// Only safe to call while Database instance is quiescent (no ongoing calls to
-// put, get, remove, etc).
 inline DBStatus<uint64_t>
 Database::sync()
 {

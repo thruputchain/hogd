@@ -4,9 +4,17 @@
 #include <cassert>
 #include <concepts>
 #include <cstdint>
+#include <exception>
+#include <functional>
+#include <mutex>
+#include <optional>
+#include <type_traits>
+#include <unordered_map>
+#include <utility>
 
 #include "hogd/base/log.h"
 #include "hogd/base/perthread.h"
+#include "hogd/base/thread_checked_mutex.h"
 #include "hogd/base/types.h"
 
 namespace hogd {
@@ -68,6 +76,7 @@ public:
       // We can acquire a reference, and we know that the next call to
       // initiate_shutdown() will track our thread's refcount.
       refcount_->count_.store(kInitializedValue + 1, std::memory_order_relaxed);
+      refcount_->aggregate_ = &exited_thread_refcount_;
       return true;
     }
 
@@ -78,7 +87,7 @@ public:
 
   // Returns true if the value should be destroyed.
   bool release_reference() noexcept
-  {
+  try {
     // The fast path: Decrease the current threadlocal count by 1.
     // If the threadlocal count is still positive, then shutdown has not yet
     // been initiated.
@@ -103,6 +112,7 @@ public:
       // otherwise, initialize the refcount to -1; we're not in shutdown, so we
       // must return false.
       refcount_->count_.store(kInitializedValue - 1, std::memory_order_release);
+      refcount_->aggregate_ = &exited_thread_refcount_;
       return false;
     }
 
@@ -124,6 +134,9 @@ public:
         shutdown_pending_refcount_.fetch_sub(1, std::memory_order_acq_rel);
     CHECK(prev > 0);
     return prev == 1;
+  } catch (const std::exception &e) {
+    panic("unhandled exception in PerThreadARC::release_reference: {}",
+          e.what());
   }
 
   // Initiates shutdown of the value.
@@ -168,16 +181,29 @@ public:
 
       pending_count += prev_count - kInitializedValue;
     });
+    // Threads that already exited folded their deltas here (under this lock).
+    pending_count += exited_thread_refcount_;
     CHECK(pending_count >= 0);
 
-    // Now pending_count stores the count of outstanding references
-    // to the object.
-    shutdown_pending_refcount_.store(pending_count, std::memory_order_relaxed);
+    // Retain a self-reference (the "+ 1") across readiness publication.
+    // Publishing is_shutdown_ready_ lets a concurrent last releaser drain
+    // shutdown_pending_refcount_ to zero and destroy this object; the extra
+    // count keeps it alive until we have finished touching it below (notably
+    // is_shutdown_ready_.notify_all()).
+    shutdown_pending_refcount_.store(pending_count + 1,
+                                     std::memory_order_relaxed);
 
     is_shutdown_ready_.store(true, std::memory_order_release);
     is_shutdown_ready_.notify_all();
 
-    return pending_count == 0;
+    // Drop our self-reference. If all real references have already been
+    // released (or there were none), we are the last owner and the caller may
+    // destroy the object. Exactly one party observes the transition to zero,
+    // so destruction ownership is unambiguous.
+    auto prev =
+        shutdown_pending_refcount_.fetch_sub(1, std::memory_order_acq_rel);
+    CHECK(prev >= 1);
+    return prev == 1;
   }
 
   ~PerThreadARC()
@@ -196,7 +222,7 @@ private:
   // Wrap atomic<int64_t> to force initialization to 0.
   // PerThread<T> requires movable types.
   struct Refcount {
-    Refcount() : count_((kUninitializedValue)) {}
+    Refcount() : count_(kUninitializedValue) {}
     // Why is this ok?
     // The threadlocal vector inside PerThread<T> is only ever modified if the
     // PerThread lock is held. That's the lock returned by
@@ -214,28 +240,44 @@ private:
     {
       count_ =
           obj.count_.exchange(kUninitializedValue, std::memory_order_relaxed);
+      aggregate_ = std::exchange(obj.aggregate_, nullptr);
     }
     Refcount &operator=(Refcount &&obj) noexcept
     {
       count_ =
           obj.count_.exchange(kUninitializedValue, std::memory_order_relaxed);
+      aggregate_ = std::exchange(obj.aggregate_, nullptr);
       return *this;
     }
 
     std::atomic<int64_t> count_;
 
+    // &owner.exited_thread_refcount_, set on first touch; nullptr if untouched.
+    int64_t *aggregate_ = nullptr;
+
     ~Refcount()
     {
-      // Assert that the references stored on this refcount were drained into
-      // the main refcount. Or that the refcount was initialized to
-      // kUninitializedValue = 0
-      CHECK(count_.load(std::memory_order_relaxed) <= 0);
+      const int64_t c = count_.load(std::memory_order_relaxed);
+      // A still-live slot (c > 0) means this thread is exiting before shutdown
+      // drained it; fold its net contribution into the ARC aggregate instead of
+      // losing the reference and aborting. Runs under TLStorage::lock_.
+      if (c > 0 && aggregate_ != nullptr) {
+        *aggregate_ += c - kInitializedValue;
+        return;
+      }
+      CHECK(c <= 0);
     }
   };
 
   PerThread<Refcount> refcount_;
   std::atomic<bool> is_shutdown_ready_{false};
   std::atomic<int64_t> shutdown_pending_refcount_{0};
+
+  // Net contribution of threads that touched this ARC then exited before
+  // initiate_shutdown() drained their slots (see ~Refcount). Guarded by
+  // refcount_'s thread lock -- fold sites and initiate_shutdown() all hold it
+  // -- so it is a plain int, not atomic.
+  int64_t exited_thread_refcount_{0};
 
   // too small to ever become nonnegative by +1 ops,
   // too big to every overflow to INT64_MAX by -1 ops
@@ -311,6 +353,64 @@ public:
 private:
   PerThreadARC<T> *arc_;
   bool active_;
+};
+
+// A per-thread cache in front of a map of PerThreadARC<T> values that their
+// owner guards with its own lock. A lookup that hits the calling thread's cache
+// skips the owner's lock. The owner inserts after a lookup under that lock, and
+// erases a key, which drops it from every thread, before destroying its value.
+template<typename Key, typename T> class PerThreadARCCache {
+public:
+  // Calls [f] with this thread's cached value for [key] and returns its
+  // result, or nullopt on a miss. [f] runs under this thread's cache lock, so
+  // the value cannot be destroyed while it runs.
+  template<std::invocable<PerThreadARC<T> &> F>
+  std::optional<std::invoke_result_t<F, PerThreadARC<T> &>>
+  visit(Key const &key, F &&f)
+  {
+    Shard &shard = *shards_;
+    std::scoped_lock g(shard.lock);
+    auto it = shard.entries.find(key);
+    if (it == shard.entries.end()) {
+      return std::nullopt;
+    }
+    return std::invoke(std::forward<F>(f), *it->second);
+  }
+
+  // Caches [value] for [key] on this thread.
+  void insert(Key const &key, PerThreadARC<T> *value)
+  {
+    Shard &shard = *shards_;
+    std::scoped_lock g(shard.lock);
+    shard.entries.emplace(key, value);
+  }
+
+  // Drops [key] from every thread's cache.
+  void erase(Key const &key)
+  {
+    auto ul = shards_.lock_threads();
+    shards_.for_each(ul, [&key](Shard &shard) {
+      std::scoped_lock g(shard.lock);
+      shard.entries.erase(key);
+    });
+  }
+
+private:
+#ifdef NDEBUG
+  using mutex_type = std::mutex;
+#else
+  using mutex_type = ThreadCheckedMutex<std::mutex>;
+#endif
+
+  struct Shard {
+    Shard() = default;
+    Shard(Shard &&other) noexcept : entries(std::move(other.entries)) {}
+
+    mutex_type lock;
+    std::unordered_map<Key, PerThreadARC<T> *> entries;
+  };
+
+  PerThread<Shard> shards_;
 };
 
 } // namespace hogd

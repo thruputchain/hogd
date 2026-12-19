@@ -28,24 +28,33 @@ fi
 
 echo "Checking Homebrew dependencies..."
 
-# Required Homebrew packages
+# Required Homebrew packages. The toolchain and Python are versioned formulas:
+# Homebrew moves the unversioned llvm, lld and python to each new release, so
+# the compiler under -Werror changed whenever the runner image did. llvm@21 and
+# python@3.14 ship in the macOS CI image. llvm@ and lld@ must share a version
+# (see LLVM_PREFIX in Makefile); the macos-env.sh heredoc below names the same
+# kegs.
+#
+# This does not run `brew update`, so CI installs with the image's Homebrew
+# and leaves the image's packages alone; updating Homebrew there upgrades the
+# shared libraries the build links. Everything installed here pours without
+# upgrading an installed dependency; ccache, whose bottle would, is installed
+# further down.
 BREW_PACKAGES=(
-  "llvm"      # clang-21, libc++
-  "lld"       # LLVM linker (separate from llvm package on Homebrew)
-  "cmake"     # Build system generator
-  "ninja"     # Default CMake build system
-  "bison"     # Parser generator (macOS version is outdated)
-  "python"    # Python for venv-backed build tools
-  "jemalloc"  # Memory allocator
-  "openssl@3" # TLS
-  "zlib"      # Compression
-  "bzip2"     # Compression
-  "lz4"       # Compression
-  "zstd"      # Compression
-  "snappy"    # Compression (for RocksDB)
-  "wabt"      # WebAssembly tools (wat2wasm)
-  "binaryen"  # WebAssembly optimizer (wasm-opt)
-  "ccache"    # CCache (for faster builds)
+  "llvm@21"     # clang-21, libc++ (the clang Linux CI uses)
+  "lld@21"      # LLVM linker (separate from llvm package on Homebrew)
+  "cmake"       # Build system generator
+  "ninja"       # Default CMake build system
+  "bison"       # Parser generator (macOS version is outdated)
+  "python@3.14" # Python for venv-backed build tools
+  "jemalloc"    # Memory allocator
+  "openssl@3"   # TLS
+  "zlib"        # Compression
+  "bzip2"       # Compression
+  "lz4"         # Compression
+  "zstd"        # Compression
+  "snappy"      # Compression (for RocksDB)
+  "sccache"     # Native Rust compiler cache
 )
 
 MISSING_PACKAGES=()
@@ -57,16 +66,53 @@ done
 
 if [ ${#MISSING_PACKAGES[@]} -gt 0 ]; then
   echo "Installing missing packages: ${MISSING_PACKAGES[*]}"
-  brew install "${MISSING_PACKAGES[@]}"
+  # Current formulas declare post-install work with post_install_steps, which
+  # the CI image's older Homebrew cannot run. There the bottle pours, the step
+  # fails (zlib 1.4) and brew exits 1. Fail on what was not installed rather
+  # than on that status; brew has already printed the failed step.
+  if ! brew install "${MISSING_PACKAGES[@]}"; then
+    echo "brew install reported a failure; checking what it installed..."
+  fi
+  for pkg in "${MISSING_PACKAGES[@]}"; do
+    if ! brew list "$pkg" &>/dev/null; then
+      echo "ERROR: Homebrew did not install $pkg"
+      exit 1
+    fi
+  done
 else
   echo "All Homebrew packages installed."
+fi
+
+# ccache comes from its official macOS release, not Homebrew. Its Homebrew
+# bottle needs openssl@4 and newer ca-certificates, lz4 and zstd, and the CI
+# image's Homebrew predates 2026-04-13 and crashes pouring ca-certificates
+# 2026-12-03 ("undefined method '[]' for nil" in Utils::Bottles.load_tab).
+# The release binary links only system libraries. It goes into cargo's bin
+# directory, as the cargo-installed tools below do, which is on PATH and, in
+# CI, on the cache volume.
+CCACHE_VERSION=4.14.4
+CCACHE_SHA256=de1429cbcd37d761c5b01153aa99f6f7df7b9a6796d0bd6661bea72782954c72
+if command -v ccache >/dev/null 2>&1 && ccache --version | head -n 1 | grep -qx "ccache version ${CCACHE_VERSION}"; then
+  echo "ccache ${CCACHE_VERSION} already installed"
+else
+  echo "Installing ccache ${CCACHE_VERSION}..."
+  CCACHE_TMP="$(mktemp -d)"
+  CCACHE_TARBALL="$CCACHE_TMP/ccache-${CCACHE_VERSION}-darwin.tar.gz"
+  curl -fsSL --retry 3 -o "$CCACHE_TARBALL" \
+    "https://github.com/ccache/ccache/releases/download/v${CCACHE_VERSION}/ccache-${CCACHE_VERSION}-darwin.tar.gz"
+  echo "${CCACHE_SHA256}  ${CCACHE_TARBALL}" | shasum -a 256 -c -
+  tar -xzf "$CCACHE_TARBALL" -C "$CCACHE_TMP"
+  CCACHE_BIN_DIR="${CARGO_INSTALL_ROOT:-${CARGO_HOME:-$HOME/.cargo}}/bin"
+  mkdir -p "$CCACHE_BIN_DIR"
+  install -m 755 "$CCACHE_TMP/ccache-${CCACHE_VERSION}-darwin/ccache" "$CCACHE_BIN_DIR/ccache"
+  rm -rf "$CCACHE_TMP"
 fi
 
 # Set up Python virtual environment
 echo ""
 echo "Setting up Python virtual environment..."
 if [ ! -d "$VENV_DIR" ]; then
-  BREW_PYTHON="$(brew --prefix python)/bin/python3"
+  BREW_PYTHON="$(brew --prefix python@3.14)/bin/python3.14"
   "$BREW_PYTHON" -m venv "$VENV_DIR"
   echo "Created venv at $VENV_DIR"
 fi
@@ -108,10 +154,18 @@ fi
 
 # Install required Rust toolchains. Keep in sync with the in-repo
 # rust-toolchain.toml files and .devcontainer/Dockerfile:
-#   - 1.93.0             hogd/rust + CMakeLists Rust_TOOLCHAIN
-#   - 1.96.0             pre-staged for the planned stable-Rust unification
-#   - nightly-2026-02-12 built_contracts (wasm32 + build-std)
-RUST_TOOLCHAINS=("1.93.0" "1.96.0" "nightly-2026-02-12")
+#   - 1.96.0             hogd/rust + CMakeLists Rust_TOOLCHAIN
+#   - CONTRACTS_NIGHTLY  built_contracts (rv32 + build-std), read from its
+#                        rust-toolchain.toml so this list cannot go stale
+# TOML allows spaces around '=', either quote style and a trailing comment.
+CONTRACTS_NIGHTLY=$(sed -n -E \
+  "s/^[[:space:]]*channel[[:space:]]*=[[:space:]]*[\"']([^\"']+)[\"'].*/\1/p" \
+  "$PROJECT_ROOT/built_contracts/rust-toolchain.toml" | head -n 1)
+if [ -z "$CONTRACTS_NIGHTLY" ]; then
+  echo "ERROR: no channel in built_contracts/rust-toolchain.toml"
+  exit 1
+fi
+RUST_TOOLCHAINS=("1.96.0" "$CONTRACTS_NIGHTLY")
 for tc in "${RUST_TOOLCHAINS[@]}"; do
   if ! rustup toolchain list | grep -q "^$tc"; then
     echo "Installing Rust toolchain: $tc"
@@ -119,20 +173,14 @@ for tc in "${RUST_TOOLCHAINS[@]}"; do
   fi
 done
 
-# Install wasm32 target for nightly
-if ! rustup target list --installed --toolchain nightly-2026-02-12 | grep -q wasm32-unknown-unknown; then
-  echo "Installing wasm32-unknown-unknown target for nightly..."
-  rustup target add wasm32-unknown-unknown --toolchain nightly-2026-02-12
-fi
-
 # Install rust-src for build-std
-if ! rustup component list --installed --toolchain nightly-2026-02-12 | grep -q rust-src; then
-  echo "Installing rust-src component for nightly..."
-  rustup component add rust-src --toolchain nightly-2026-02-12
+if ! rustup component list --installed --toolchain "$CONTRACTS_NIGHTLY" | grep -q rust-src; then
+  echo "Installing rust-src component for $CONTRACTS_NIGHTLY..."
+  rustup component add rust-src --toolchain "$CONTRACTS_NIGHTLY"
 fi
 
-# Install the wasm + rv32 contract backends for 1.96 (the planned stable unification)
-for target in wasm32-unknown-unknown riscv32im-unknown-none-elf; do
+# Install the rv32 contract backend for 1.96 (the planned stable unification)
+for target in riscv32im-unknown-none-elf; do
   if ! rustup target list --installed --toolchain 1.96.0 | grep -q "$target"; then
     echo "Installing $target target for 1.96.0..."
     rustup target add "$target" --toolchain 1.96.0
@@ -148,14 +196,18 @@ else
   cargo install --locked --force --version "${CBINDGEN_VERSION}" cbindgen
 fi
 
-# Install bindgen CLI for test_ffi Rust bindings generation
-if ! command -v bindgen &>/dev/null; then
-  echo "Installing bindgen-cli..."
-  cargo install bindgen-cli
+# Install bindgen CLI for test_ffi Rust bindings generation. Keep the version
+# in sync with BINDGEN_CLI_VERSION in .github/workflows/release_test_ffi.yml.
+BINDGEN_CLI_VERSION=0.73.2
+if command -v bindgen >/dev/null 2>&1 && bindgen --version | grep -qx "bindgen ${BINDGEN_CLI_VERSION}"; then
+  echo "bindgen-cli ${BINDGEN_CLI_VERSION} already installed"
+else
+  echo "Installing bindgen-cli ${BINDGEN_CLI_VERSION}..."
+  cargo install --locked --force --version "${BINDGEN_CLI_VERSION}" bindgen-cli
 fi
 
 # Install clippy for required toolchains
-for tc in "1.93.0" "1.96.0"; do
+for tc in "1.96.0"; do
   if ! rustup component list --installed --toolchain "$tc" | grep -q clippy; then
     echo "Installing clippy for $tc..."
     rustup component add clippy --toolchain "$tc"
@@ -218,11 +270,11 @@ PYTHON3_SHIM
   export PATH="$HOGD_PYTHON_SHIM_DIR:$PATH"
 fi
 
-# Add Homebrew LLVM to PATH (clang-21)
-export PATH="/opt/homebrew/opt/llvm/bin:$PATH"
+# Add Homebrew LLVM to PATH (llvm@21: clang-21)
+export PATH="/opt/homebrew/opt/llvm@21/bin:$PATH"
 
-# Add Homebrew LLD linker to PATH
-export PATH="/opt/homebrew/opt/lld/bin:$PATH"
+# Add Homebrew LLD linker to PATH (lld@21, matching llvm@21)
+export PATH="/opt/homebrew/opt/lld@21/bin:$PATH"
 
 # Add Homebrew bison to PATH (newer than macOS version)
 export PATH="/opt/homebrew/opt/bison/bin:$PATH"
@@ -231,18 +283,26 @@ export PATH="/opt/homebrew/opt/bison/bin:$PATH"
 export PATH="$VENV_DIR/bin:$PATH"
 
 # Set compiler flags for LLVM
-export CC="/opt/homebrew/opt/llvm/bin/clang"
-export CXX="/opt/homebrew/opt/llvm/bin/clang++"
-export LDFLAGS="-L/opt/homebrew/opt/llvm/lib/c++ -L/opt/homebrew/opt/llvm/lib"
-export CPPFLAGS="-I/opt/homebrew/opt/llvm/include"
+export CC="/opt/homebrew/opt/llvm@21/bin/clang"
+export CXX="/opt/homebrew/opt/llvm@21/bin/clang++"
+export LDFLAGS="-L/opt/homebrew/opt/llvm@21/lib/c++ -L/opt/homebrew/opt/llvm@21/lib"
+export CPPFLAGS="-I/opt/homebrew/opt/llvm@21/include"
 
 # For cmake to find packages
-export CMAKE_PREFIX_PATH="/opt/homebrew/opt/llvm:/opt/homebrew/opt/openssl@3:/opt/homebrew/opt/zlib:/opt/homebrew/opt/bzip2:/opt/homebrew/opt/lz4:/opt/homebrew/opt/zstd:/opt/homebrew/opt/snappy:/opt/homebrew/opt/jemalloc"
+export CMAKE_PREFIX_PATH="/opt/homebrew/opt/llvm@21:/opt/homebrew/opt/openssl@3:/opt/homebrew/opt/zlib:/opt/homebrew/opt/bzip2:/opt/homebrew/opt/lz4:/opt/homebrew/opt/zstd:/opt/homebrew/opt/snappy:/opt/homebrew/opt/jemalloc"
+
+# Default build parallelism, derived from performance cores and RAM. Raw core
+# count oversubscribes Apple silicon (efficiency cores) and RAM (~0.9 GB per
+# translation unit); see scripts/build-jobs.sh for the measurements.
+if [ -f "$SCRIPT_DIR/build-jobs.sh" ]; then
+  . "$SCRIPT_DIR/build-jobs.sh"
+fi
 
 echo "hogd development environment activated"
 echo "  Python: $HOGD_PYTHON"
 echo "  Clang:  $(clang --version | head -1)"
 echo "  Rust:   $(rustc --version) (default)"
+echo "  Jobs:   ${HOGD_BUILD_JOBS:-unset} (override with HOGD_BUILD_JOBS or build.sh -j)"
 # Show the project toolchain version to verify rustup is working
 TOOLCHAIN_VERSION=$(grep 'channel' "$PROJECT_ROOT/hogd/rust/rust-toolchain.toml" 2>/dev/null | cut -d'"' -f2)
 if [ -n "$TOOLCHAIN_VERSION" ]; then

@@ -54,7 +54,7 @@ include(cmake/getprogname.cmake)
 include(cmake/pause.cmake)
 include(cmake/stacktrace.cmake)
 include(cmake/coroICE.cmake)
-include(cmake/broken_wait_until.cmake)
+include(cmake/broken_coro_gro_cleanup.cmake)
 
 # Resolve X23_CORO_TRACE to a concrete 0 or 1 here in CMake (rather than
 # leaving the auto-detect to the preprocessor in corotrace.h) so that we
@@ -125,31 +125,6 @@ function(add_xdr target_name)
   add_dependencies(${target_name} build_${target_name})
 endfunction()
 
-function(add_xdr_rs target_name output_folder)
-  set(xdr_headers)
-  foreach(xdr_file IN LISTS ARGN)
-    set(xdr_file_ "${CMAKE_CURRENT_SOURCE_DIR}/${xdr_file}")
-    if (EXISTS ${xdr_file_})
-    else()
-      set(xdr_file_ "${CMAKE_CURRENT_BINARY_DIR}/${xdr_file}")
-    endif()
-    get_filename_component(base_name ${xdr_file_} NAME_WLE)
-    set(output_file "${output_folder}/${base_name}.rs")
-    add_custom_command(
-      OUTPUT ${output_file}
-      COMMAND ${X23C_EXECUTABLE} --rust --rust-no-feature serde --rust-no-feature schema --rust-feature xdrs --rust-no-feature spec -o ${output_file} ${xdr_file_}
-      DEPENDS ${xdr_file_} ${X23C_EXECUTABLE}
-      COMMENT "Generating ${output_file} from ${xdr_file_}"
-    )
-    list(APPEND xdr_headers ${output_file})
-  endforeach()
-
-  add_library(${target_name} INTERFACE)
-  
-  add_custom_target(build_${target_name} ALL DEPENDS ${xdr_headers})
-  add_dependencies(${target_name} build_${target_name})
-endfunction()
-
 function(use_x23 target)
   get_target_property(target_sources ${target} SOURCES)
   set(generated_headers)
@@ -199,19 +174,28 @@ endif()
 set(GOOGLETEST_PATH "" CACHE PATH "Path to googletest")
 set(BENCHMARK_PATH "" CACHE PATH "Path to Google benchmark")
 
+# Look for a file we actually consume, not just the directory: a submodule
+# that has been registered but not checked out leaves an empty directory
+# behind, and accepting it makes the configure step fail outright on a
+# "Cannot find source file" for gtest-all.cc instead of quietly skipping
+# the googletest-based tests.
 if(NOT GOOGLETEST_PATH)
   foreach(dir IN LISTS SUBMODULE_DIRS)
-    if(IS_DIRECTORY ${dir}/googletest)
+    if(EXISTS ${dir}/googletest/googletest/src/gtest-all.cc)
       set(GOOGLETEST_PATH ${dir}/googletest
         CACHE PATH "Path to googletest" FORCE)
       break()
     endif()
   endforeach()
+  if(NOT GOOGLETEST_PATH)
+    message(STATUS "googletest not found; skipping its tests "
+      "(git submodule update --init, or set GOOGLETEST_PATH)")
+  endif()
 endif()
 
 if(BUILD_BENCHMARKS AND GOOGLETEST_PATH AND NOT BENCHMARK_PATH)
   foreach(dir IN LISTS SUBMODULE_DIRS)
-    if(IS_DIRECTORY ${dir}/benchmark)
+    if(EXISTS ${dir}/benchmark/CMakeLists.txt)
       set(BENCHMARK_PATH ${dir}/benchmark
         CACHE PATH "Path to Google benchmark" FORCE)
       break()
@@ -236,6 +220,7 @@ enable_testing()
 add_subdirectory(x23c)
 add_subdirectory(x23)
 add_subdirectory(tests)
+include(cmake/coverage.cmake)
 
 set(X23_CMAKE_ECHO_COLOR_ARGS --cyan)
 if(CMAKE_GENERATOR MATCHES "Makefiles")

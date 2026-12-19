@@ -8,11 +8,42 @@
 
 #include "hogd/base/types.h"
 #include "hogd/crypto/crypto.h"
+#include "hogd/crypto/domain_separators.h"
 #include "hogd/crypto/lthash16.h"
 #include "hogd/init.h"
 #include "types.hh"
 
 namespace hogd {
+
+TEST(DomainSeparators, PubkeyAuthCxs)
+{
+  // Pin the separator bytes numerically rather than against ordinary `char`
+  // literals: the separator is hashed into an auth address, so it must be the
+  // charset-independent ASCII/UTF-8 encoding of "PubkeyAccount" (0x50 'P' ...)
+  // regardless of the build's `-fexec-charset`. Comparing against 'P' etc.
+  // would spuriously pass on a divergent-charset build.
+  constexpr std::array<uint8_t, 15> kExpected{
+      0x00, 0x0D, 0x50, 0x75, 0x62, 0x6B, 0x65, 0x79,
+      0x41, 0x63, 0x63, 0x6F, 0x75, 0x6E, 0x74,
+  };
+  static_assert(kPubkeyAuthDomainSeparatorCxs == kExpected);
+}
+
+TEST(DomainSeparators, ProposalTxsHashCxs)
+{
+  // chuckd and the coordinator spell these bytes out as literals, so pin them
+  // here the same way.
+  constexpr std::array<uint8_t, 13> kExpectedProposalTxs{
+      0x00, 0x0B, 0x50, 0x72, 0x6F, 0x70, 0x6F,
+      0x73, 0x61, 0x6C, 0x54, 0x78, 0x73,
+  };
+  static_assert(kProposalTxsDomainSeparatorCxs == kExpectedProposalTxs);
+  constexpr std::array<uint8_t, 15> kExpectedParallelBatch{
+      0x00, 0x0D, 0x50, 0x61, 0x72, 0x61, 0x6C, 0x6C,
+      0x65, 0x6C, 0x42, 0x61, 0x74, 0x63, 0x68,
+  };
+  static_assert(kParallelBatchDomainSeparatorCxs == kExpectedParallelBatch);
+}
 
 TEST(SHA256, BasicUsage)
 {
@@ -264,6 +295,25 @@ TEST(LtHash16, AddRemoveIdentity)
   EXPECT_EQ(h, original);
 }
 
+TEST(LtHash16, PiecewiseKeyLengthFramingIsInjective)
+{
+  // key || type || value is framed with the key length, so two elements whose
+  // unframed concatenation is byte-identical but whose key/value boundary
+  // differs hash differently. Without the frame a data-directory attacker could
+  // shift an on-disk key/value boundary and preserve the consensus hash
+  // (#3912).
+  std::vector<uint8_t> key_a = {0x01};
+  std::vector<uint8_t> value_a = {0x03, 0x04};
+  std::vector<uint8_t> key_b = {0x01, 0x02};
+  std::vector<uint8_t> value_b = {0x04};
+
+  LtHash16 a;
+  a.add(key_a, 0x02, value_a); // element bytes: 01 | 02 | 03 04
+  LtHash16 b;
+  b.add(key_b, 0x03, value_b); // same 01 02 03 04, boundary shifted by one
+  EXPECT_NE(a, b);
+}
+
 TEST(LtHash16, HomomorphicProperty)
 {
   std::vector<uint8_t> a = {1, 2, 3};
@@ -333,18 +383,32 @@ TEST(LtHash16, MultisetProperty)
   EXPECT_EQ(once, twice);
 }
 
+namespace {
+// Serialize v as a fixed-width little-endian uint64, matching the key-length
+// frame apply_pieces prepends to each element.
+std::vector<uint8_t>
+le_u64(uint64_t v)
+{
+  std::vector<uint8_t> out(sizeof(v));
+  for (size_t i = 0; i < out.size(); ++i)
+    out[i] = static_cast<uint8_t>(v >> (8 * i));
+  return out;
+}
+} // namespace
+
 // Defense-in-depth: both consensus paths (incremental ChangeSet and full
-// rehash) now hash state elements through the piecewise overload, so they agree
-// by construction. This test pins that streaming encoding to the raw contiguous
-// add(BufView) primitive, so the documented format key || type || value cannot
-// silently drift between them.
+// rehash) hash state elements through the piecewise overload, so they agree by
+// construction. This test pins that streaming encoding -- key_len || key ||
+// type || value, with key_len a fixed-width little-endian uint64 (see
+// apply_pieces) -- to the raw contiguous add(BufView) primitive, so the format
+// cannot silently drift between them.
 TEST(LtHash16, PiecewiseEqualsContiguous)
 {
   std::vector<uint8_t> key = {1, 2, 3, 4};
   uint8_t type = 0x7;
   std::vector<uint8_t> value = {5, 6, 7, 8, 9};
 
-  std::vector<uint8_t> contiguous;
+  std::vector<uint8_t> contiguous = le_u64(key.size());
   contiguous.insert(contiguous.end(), key.begin(), key.end());
   contiguous.push_back(type);
   contiguous.insert(contiguous.end(), value.begin(), value.end());
@@ -362,14 +426,16 @@ TEST(LtHash16, PiecewiseEqualsContiguous)
   EXPECT_EQ(piecewise, LtHash16{});
 }
 
-// Empty key and empty value must still place the type byte between them, so the
-// piecewise and contiguous encodings stay aligned at the boundaries.
+// Empty key and empty value must still emit the framed key length and the type
+// byte, so the piecewise and contiguous encodings stay aligned at the
+// boundaries.
 TEST(LtHash16, PiecewiseEqualsContiguousEmptyPieces)
 {
   std::vector<uint8_t> empty;
   uint8_t type = 0x0;
 
-  std::vector<uint8_t> contiguous = {type};
+  std::vector<uint8_t> contiguous = le_u64(0);
+  contiguous.push_back(type);
 
   LtHash16 piecewise;
   piecewise.add(empty, type, empty);
@@ -385,7 +451,7 @@ TEST(LtHash16, PiecewiseEqualsContiguousEmptyPieces)
 int
 main(int argc, char *argv[])
 {
-  auto ret = hogd::hogd_init(argc, argv, false);
+  auto ret = hogd::hogd_init(argc, argv, /*do_print_version=*/false);
   if (ret != 0)
     return ret;
   testing::InitGoogleTest(&argc, argv);

@@ -1,0 +1,250 @@
+#include "hogd/hog_exec/interface/executor_state_manager.h"
+
+#include <cassert>
+#include <chrono>
+#include <memory>
+#include <mutex>
+#include <utility>
+
+#include "exec_result.hh"
+#include "ffi_enums.hh"
+#include "hogd/base/log.h"
+#include "hogd/base/perthread_arc.h"
+#include "hogd/hog_exec/common/status.h"
+#include "hogd/hog_exec/components/execution_mode.h"
+#include "hogd/hog_exec/interface/executor_context.h"
+#include "hogd/hog_exec/runtime/item/storage_snapshot_cache.h"
+#include "hogd/hog_exec/shared.h"
+#include "rpc_types.hh"
+#include "x23/async.h"
+
+namespace hogd {
+
+PerThreadARC<ExecutorContext> *
+ExecutorStateManager::get_executor_context_slow(BlockID block_id)
+{
+  std::scoped_lock g(active_blocks_lock_);
+  auto it = active_blocks_.find(block_id);
+  if (it == active_blocks_.end() ||
+      !it->second.context.try_acquire_reference()) {
+    return nullptr;
+  }
+  // cache in threadlocal so we avoid contention on the active_blocks_ map
+  context_cache_.insert(block_id, &it->second.context);
+  return &it->second.context;
+}
+
+x23::Async<ExecResult>
+ExecutorStateManager::open_block(BlockID new_block_id, ExecutionMode mode,
+                                 BlockExecutionContext block_execution)
+{
+  // The tip load and event-server open run with no lock held. The block is
+  // published only once both succeed, so lookups never see it half open.
+  std::unique_ptr<StorageSnapshotCache> snapshot_cache =
+      get_snapshot_cache(new_block_id, block_execution);
+
+  auto load_db_tip_res = co_await snapshot_cache->load_db_tip();
+  if (!load_db_tip_res.has_value()) [[unlikely]] {
+    error("Failed to load db tip for block {}: {}", new_block_id,
+          load_db_tip_res.error());
+    recycle_snapshot_cache(std::move(snapshot_cache));
+    co_return ExecResult::ExecResultSystemError;
+  }
+
+  // Notify event server that we've opened a block
+  auto open_res = co_await event_server_proxy_.open_block(new_block_id);
+  if (!open_res.has_value()) [[unlikely]] {
+    error("Failed to notify event server of block open: {}", new_block_id);
+    recycle_snapshot_cache(std::move(snapshot_cache));
+    co_return ExecResult::ExecResultSystemError;
+  }
+
+  {
+    std::scoped_lock g(active_blocks_lock_);
+    // The scheduler opens each block once per executor, so a second open is
+    // a scheduler bug: fail stop.
+    if (!active_blocks_
+             .try_emplace(new_block_id, mode, new_block_id, db_proxy_,
+                          std::move(snapshot_cache), event_server_proxy_)
+             .second) [[unlikely]] {
+      panic("Tried to open block {} twice", new_block_id);
+    }
+  }
+  trace("Opened block {} in mode {}", new_block_id, mode);
+  co_return ExecResult::ExecResultOK;
+}
+
+x23::Async<ExecResult>
+ExecutorStateManager::open_proposal(BlockID new_proposal_id,
+                                    BlockExecutionContext block_execution)
+{
+  return open_block(new_proposal_id, ExecutionMode::kProposing,
+                    block_execution);
+}
+
+x23::Async<ExecResult>
+ExecutorStateManager::open_validation(BlockID new_validation_id,
+                                      BlockExecutionContext block_execution)
+{
+  return open_block(new_validation_id, ExecutionMode::kValidating,
+                    block_execution);
+}
+
+x23::Async<ExecResult>
+ExecutorStateManager::remove_block(BlockID block_id)
+{
+  trace("Removing block {}", block_id);
+  PerThreadARC<ExecutorContext> *ctx = nullptr;
+  {
+    std::scoped_lock g(active_blocks_lock_);
+    auto it = active_blocks_.find(block_id);
+    if (it == active_blocks_.end()) {
+      error("Tried to remove block {} that does not exist", block_id);
+      co_return ExecResult::ExecResultSystemError;
+    }
+    if (it->second.closing) [[unlikely]] {
+      error("Tried to remove block {} twice", block_id);
+      co_return ExecResult::ExecResultSystemError;
+    }
+    it->second.closing = true;
+    // Hold a reference so the context survives the close and gc does not run
+    // first.
+    ctx = &it->second.context;
+    const bool acquired = ctx->try_acquire_reference();
+    CHECK(acquired);
+    const bool unreferenced = ctx->initiate_shutdown();
+    CHECK(!unreferenced);
+  }
+
+  ExecResult result = ExecResult::ExecResultOK;
+  auto event_error = co_await ctx->get().await_event_return();
+
+  // Notify event server that we're closing our handle to this block
+  auto close_res = co_await event_server_proxy_.close_block(block_id);
+  if (!close_res.has_value()) [[unlikely]] {
+    error("Failed to notify event server of block close: {}", block_id);
+    result = ExecResult::ExecResultSystemError;
+  }
+
+  if (event_error.has_value()) [[unlikely]] {
+    switch (event_error.value()) {
+    case SystemErrorCode::Abandon:
+      result = ExecResult::ExecResultSystemError;
+      break;
+    case SystemErrorCode::ValidationFailure:
+      result = ExecResult::ExecResultTxValidationFailure;
+      break;
+    case SystemErrorCode::Unrecoverable:
+      error("Unrecoverable: Received system unrecoverable error code from "
+            "event server");
+      result = ExecResult::ExecResultUnrecoverable;
+      break;
+    default:
+      error("Unrecoverable: Received unhandled system error code from "
+            "event server: {}",
+            event_error.value());
+      result = ExecResult::ExecResultUnrecoverable;
+      break;
+    }
+  }
+
+  if (ctx->release_reference()) {
+    // We held the last reference, so gc runs here before we return: a late
+    // event error from a straggler callback can still be folded into the
+    // finish_block result.
+    if (auto gc_status = co_await gc_executor_context(block_id);
+        !gc_status.has_value()) [[unlikely]] {
+      error("Unrecoverable: late event-server error {} during gc of block {}",
+            std::to_underlying(gc_status.error().code()), block_id);
+      result = ExecResult::ExecResultUnrecoverable;
+    }
+  }
+  co_return result;
+}
+
+x23::Async<SystemStatus<void>>
+ExecutorStateManager::gc_executor_context(BlockID block_id)
+{
+  trace("Garbage collecting state for block {}", block_id);
+  // The blockID must already have had shutdown initiated.
+  PerThreadARC<ExecutorContext> *ctx = nullptr;
+  {
+    std::scoped_lock g(active_blocks_lock_);
+    auto it = active_blocks_.find(block_id);
+    CHECK(it != active_blocks_.end());
+    ctx = &it->second.context;
+  }
+
+  // Detached event callbacks can still land after remove_block()'s drain, so
+  // drain again before recycling. Only this call erases the context.
+  auto event_error = co_await ctx->get().await_event_return();
+
+  std::unique_ptr<StorageSnapshotCache> snapshot_cache;
+  {
+    std::scoped_lock g(active_blocks_lock_);
+    context_cache_.erase(block_id);
+    auto it = active_blocks_.find(block_id);
+    CHECK(it != active_blocks_.end());
+    snapshot_cache = it->second.context.get().extract_snapshot_cache();
+    active_blocks_.erase(it);
+  }
+
+  // The block is gone from active_blocks_ and nothing else holds its cache, so
+  // freeing what it loaded holds up no other block.
+  CHECK(snapshot_cache != nullptr);
+  const auto recycle_start = std::chrono::steady_clock::now();
+  recycle_snapshot_cache(std::move(snapshot_cache));
+  const std::chrono::duration<double> recycle_seconds =
+      std::chrono::steady_clock::now() - recycle_start;
+  snapshot_cache_reset_seconds_metric.record(recycle_seconds.count());
+
+  // Abandon here is working-as-intended: this drain runs after close_block()
+  // has been sent, so a straggler emit rejected with BadBlockID is expected.
+  // Any other late error is a genuine failure the caller must surface.
+  if (!event_error.has_value()) {
+    co_return SystemStatus<void>{};
+  }
+  if (event_error.value() == SystemErrorCode::Abandon) {
+    warn("Dropped events for block {}: a straggler emit was rejected with "
+         "Abandon after close_block (working-as-intended)",
+         block_id);
+    co_return SystemStatus<void>{};
+  }
+  co_return SystemStatus<void>{SystemError{event_error.value()}};
+}
+
+void
+ExecutorStateManager::recycle_snapshot_cache(
+    std::unique_ptr<StorageSnapshotCache> snapshot_cache)
+{
+  CHECK(snapshot_cache != nullptr);
+  // NOLINTNEXTLINE(readability-ambiguous-smartptr-reset-call)
+  snapshot_cache->reset();
+
+  if (auto pool = free_snapshot_caches_.take();
+      pool->size() < kMaxCachedSnapshotCaches) {
+    pool->emplace_back(std::move(snapshot_cache));
+  }
+}
+
+std::unique_ptr<StorageSnapshotCache>
+ExecutorStateManager::get_snapshot_cache(
+    BlockID block_id, BlockExecutionContext const &block_execution)
+{
+  std::unique_ptr<StorageSnapshotCache> out;
+  if (auto pool = free_snapshot_caches_.take(); !pool->empty()) {
+    out = std::move(pool->back());
+    pool->pop_back();
+  }
+  if (out == nullptr) {
+    snapshot_cache_created_count_metric.increment();
+    return std::make_unique<StorageSnapshotCache>(block_id, block_execution,
+                                                  db_proxy_);
+  }
+  out->set_block_id(block_id);
+  // A recycled cache still carries the previous block's context.
+  out->set_block_execution_context(block_execution);
+  return out;
+}
+
+} // namespace hogd

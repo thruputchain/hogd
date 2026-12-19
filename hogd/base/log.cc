@@ -26,6 +26,7 @@
 #include "hogd/base/ansi_color.h"
 #include "hogd/base/json.h"
 #include "hogd/base/log.h"
+#include "hogd/base/time.h"
 
 namespace hogd {
 
@@ -215,9 +216,11 @@ ConsoleLogger::vlog(LogLevel level, std::string_view fmt,
   char *out = log_buffer.data();
   char *end = log_buffer.data() + log_buffer.size() - kLogSuffixSize;
   bool truncated = false;
+  const UtcTime utc(now);
   std::format_to(TruncatingOutputIterator(out, end, truncated),
-                 "\e[1m{}\e[0;34m[{:%m%d %H:%M:%OS} {}:{}]\e[0m ",
-                 log_level_to_char(level), now, filename, loc.line());
+                 "\e[1m{}\e[0;34m[{:02}{:02} {:02}:{:02}:{:02} {}:{}]\e[0m ",
+                 log_level_to_char(level), utc.month, utc.day, utc.hours,
+                 utc.minutes, utc.seconds, filename, loc.line());
   std::vformat_to(TruncatingOutputIterator(out, end, truncated), fmt, args);
   if (truncated) {
     *out++ = '.';

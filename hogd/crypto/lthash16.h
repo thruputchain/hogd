@@ -20,6 +20,7 @@ extern "C" {
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <type_traits>
 
 static_assert(std::endian::native == std::endian::little,
               "LtHash16 assumes little-endian byte order");
@@ -38,18 +39,19 @@ public:
   LtHash16() { state_.fill(0); }
   explicit LtHash16(const State &state) : state_(state) {}
 
-  void add(x23::BufView element) { apply(element, false); }
-  void remove(x23::BufView element) { apply(element, true); }
+  void add(x23::BufView element) { apply(element, /*negate=*/false); }
+  void remove(x23::BufView element) { apply(element, /*negate=*/true); }
 
-  // Piecewise overloads: hash [key + type_byte + value] without requiring a
-  // contiguous buffer.
+  // Piecewise overloads: hash the element [key_len + key + type_byte + value]
+  // (the key length frames the key/value boundary; see apply_pieces) without
+  // requiring a contiguous buffer.
   void add(x23::BufView key, uint8_t type, x23::BufView value)
   {
-    apply_pieces(key, type, value, false);
+    apply_pieces(key, type, value, /*negate=*/false);
   }
   void remove(x23::BufView key, uint8_t type, x23::BufView value)
   {
-    apply_pieces(key, type, value, true);
+    apply_pieces(key, type, value, /*negate=*/true);
   }
 
   void reset() { state_.fill(0); }
@@ -100,6 +102,19 @@ private:
   {
     blake3_hasher hasher;
     blake3_hasher_init(&hasher);
+    // Frame the element with the key length so key || type || value is an
+    // injective encoding. Without it the key/value boundary is ambiguous: a
+    // data-directory attacker could shift an on-disk ItemHeader's
+    // key_len/value_len boundary (the RAMDB WAL CRC is unkeyed and
+    // recomputable), leave key || type || value unchanged, and so preserve this
+    // consensus hash while installing a row under a non-canonical key that a
+    // later canonical-key access misses -- diverging the StorageLongHash
+    // (#3912). A fixed-width length prefix makes the boundary unambiguous, so
+    // any such shift changes the hash. Native little-endian is asserted above,
+    // so the integer's object representation is already the canonical byte
+    // order.
+    const uint64_t key_len = key.size();
+    blake3_hasher_update(&hasher, &key_len, sizeof(key_len));
     blake3_hasher_update(&hasher, key.data(), key.size());
     blake3_hasher_update(&hasher, &type, 1);
     blake3_hasher_update(&hasher, value.data(), value.size());
@@ -108,6 +123,15 @@ private:
 
   void finalize(blake3_hasher &hasher, bool negate)
   {
+    // BLAKE3 writes bytes into the uint16_t component storage through a
+    // uint8_t *, and we read them back as uint16_t. Accessing an object's
+    // representation this way is only well-defined through a character type;
+    // uint8_t is an optional typedef that the standard does not require to be
+    // unsigned char. Guarantee the alias-permitted choice at compile time so
+    // this consensus-hash code never depends on an implementation decision.
+    static_assert(std::is_same_v<uint8_t, unsigned char>,
+                  "LtHash16 finalize aliases uint16_t storage through "
+                  "uint8_t *; uint8_t must be unsigned char");
     alignas(64) uint16_t components[kNumComponents];
     blake3_hasher_finalize(&hasher, reinterpret_cast<uint8_t *>(components),
                            kStateBytes);

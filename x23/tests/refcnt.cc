@@ -5,7 +5,9 @@
 #include <cstddef>
 #include <cstring>
 #include <memory>
+#include <set>
 #include <thread>
+#include <utility>
 
 #include <x23/debug.h>
 #include <x23/refcnt.h>
@@ -28,19 +30,74 @@ struct Thing : RefCount {
   }
 };
 
+// Both RefPtr assignment operators used to drop the reference they held
+// before capturing the source.  These tests check that the source is now
+// captured before destroying the old pointee can mutate it or free its
+// storage.
+//
+// See issue #1158; PR #1157 landed CopyAssignLinkedListAdvance as a
+// DISABLED_ reproducer.
+//
 // RefPtr<T> can't be a member of T (RefOps eagerly needs complete type),
-// so split into a complete base and a derived class that adds the link.
+// so split into a complete base and derived classes that add state.
+// The base destructor is virtual because RefCount::finalize() deletes
+// through the base pointer the RefPtr holds; without it the derived
+// destructor never runs and ASAN reports a new-delete-type-mismatch that
+// has nothing to do with the bug under test.
 struct ListNode : RefCount {
   using RefCount::refcount;
   static constexpr bool kAllowRefPtrConversion = true;
+  virtual ~ListNode() = default;
 };
 struct Link : ListNode {
   RefPtr<ListNode> next;
 };
 
-// head = head->next where head is sole owner: copy-assign unrefs head
-// before reffing next, but unref destroys the node (and its next member).
-TEST(refcnt, DISABLED_CopyAssignLinkedListAdvance)
+// Destroying a Clearer nulls a RefPtr held elsewhere -- a stand-in for
+// any destructor with side effects on refcounted state.  Nothing is
+// freed out from under the assignment here, so the old decrement-first
+// ordering made these tests fail deterministically without a sanitizer.
+struct Clearer : ListNode {
+  RefPtr<ListNode> *victim = nullptr;
+  ~Clearer() override
+  {
+    if (victim)
+      *victim = nullptr;
+  }
+};
+
+TEST(refcnt, CopyAssignSourceMutatedByOldObjectDestructor)
+{
+  auto *tail = new Link;
+  RefPtr<ListNode> keep(*tail);
+  RefPtr<ListNode> src = keep;
+
+  auto *c = new Clearer;
+  c->victim = &src;
+  RefPtr<ListNode> head(*c);
+
+  head = src; // head retains tail before ~Clearer nulls src
+  EXPECT_EQ(head.get(), tail);
+}
+
+TEST(refcnt, MoveAssignSourceMutatedByOldObjectDestructor)
+{
+  auto *tail = new Link;
+  RefPtr<ListNode> keep(*tail);
+  RefPtr<ListNode> src = keep;
+
+  auto *c = new Clearer;
+  c->victim = &src;
+  RefPtr<ListNode> head(*c);
+
+  head = std::move(src); // src is moved before ~Clearer assigns nullptr
+  EXPECT_EQ(head.get(), tail);
+}
+
+// Here head is the sole owner of a node containing the source RefPtr.
+// Assignment must capture the source before releasing head destroys that
+// node.  The old decrement-first ordering caused a heap-use-after-free.
+TEST(refcnt, CopyAssignLinkedListAdvance)
 {
   auto *tail = new Link;
   RefPtr<ListNode> keep(*tail);
@@ -50,6 +107,19 @@ TEST(refcnt, DISABLED_CopyAssignLinkedListAdvance)
   RefPtr<ListNode> head(*h);
 
   head = h->next; // head = head->next
+  EXPECT_EQ(head.get(), tail);
+}
+
+TEST(refcnt, MoveAssignLinkedListAdvance)
+{
+  auto *tail = new Link;
+  RefPtr<ListNode> keep(*tail);
+
+  auto *h = new Link;
+  h->next = keep;
+  RefPtr<ListNode> head(*h);
+
+  head = std::move(h->next); // head = std::move(head->next)
   EXPECT_EQ(head.get(), tail);
 }
 
@@ -226,4 +296,106 @@ TEST(refcnt, destroy_inhibit_waits_for_concurrent_last_ref_release)
   obj.reset();
 
   t.join();
+}
+
+TEST(refcnt, AtomicCompareExchangeRetainsAndReplacesReferences)
+{
+  RefPtr first(*new Thing), second(*new Thing);
+  AtomicRefPtr<Thing> atomic(first);
+  auto desired = second;
+  EXPECT_FALSE(atomic.compare_exchange(desired, second.get()));
+  EXPECT_EQ(desired.get(), first.get());
+  EXPECT_EQ(first->refcount(), 3UZ);
+  EXPECT_EQ(second->refcount(), 1UZ);
+  desired = second;
+  EXPECT_TRUE(atomic.compare_exchange(desired, first.get()));
+  EXPECT_EQ(desired.get(), second.get());
+  EXPECT_EQ(first->refcount(), 1UZ);
+  auto old = atomic.exchange(nullptr);
+  EXPECT_EQ(old.get(), second.get());
+  EXPECT_FALSE(atomic.load());
+  EXPECT_FALSE(atomic.compare_exchange(desired, second.get()));
+  EXPECT_FALSE(desired);
+  EXPECT_EQ(second->refcount(), 2UZ);
+  EXPECT_TRUE(atomic.compare_exchange(first, nullptr));
+  EXPECT_EQ(atomic.load().get(), first.get());
+}
+
+namespace {
+
+struct TaggedRefs {
+  static constexpr bool kAllowRefPtrConversion = true;
+  int next_{};
+  std::set<int> tags_;
+  int incref() noexcept
+  {
+    tags_.insert(++next_);
+    return next_;
+  }
+  void decref(int tag) noexcept { EXPECT_EQ(tags_.erase(tag), 1UZ); }
+};
+
+} // namespace
+
+TEST(refcnt, TaggedReferencesFollowCopyMoveSwapAndAtomicOwnership)
+{
+  TaggedRefs a, b;
+  {
+    RefPtr first(a), second(b);
+    auto copy = first;
+    EXPECT_EQ(a.tags_.size(), 2UZ);
+    swap(first, second);
+    EXPECT_EQ(first.get(), &b);
+    EXPECT_EQ(second.get(), &a);
+    copy = std::move(first);
+    EXPECT_FALSE(first);
+    EXPECT_EQ(a.tags_.size(), 1UZ);
+    EXPECT_EQ(b.tags_.size(), 1UZ);
+    auto &alias = copy;
+    copy = alias;
+    copy = std::move(alias);
+    AtomicRefPtr<TaggedRefs> atomic(std::move(copy));
+    auto loaded = atomic.load();
+    EXPECT_EQ(loaded.get(), &b);
+    EXPECT_EQ(b.tags_.size(), 2UZ);
+    EXPECT_TRUE(atomic.compare_exchange(second, &b));
+    EXPECT_EQ(a.tags_.size(), 2UZ);
+    EXPECT_EQ(b.tags_.size(), 1UZ);
+    atomic.store(nullptr);
+  }
+  EXPECT_TRUE(a.tags_.empty());
+  EXPECT_TRUE(b.tags_.empty());
+}
+
+TEST(refcnt, AtomicOpsAdaptTaggedAndUntaggedReferences)
+{
+  RefPtr owner(*new Thing);
+  std::atomic<Thing *> pointer(owner.get());
+  using Ops = detail::AtomicRefOps<Thing, RefPtr<Thing>::ops>;
+  EXPECT_EQ(Ops::get(pointer), owner.get());
+  Ops::incref(pointer);
+  EXPECT_EQ(owner->refcount(), 2UZ);
+  Ops::decref(pointer);
+  EXPECT_EQ(owner->refcount(), 1UZ);
+
+  TaggedRefs tagged;
+  std::atomic<TaggedRefs *> tagged_pointer(&tagged);
+  using TaggedOps = detail::AtomicRefOps<TaggedRefs, RefPtr<TaggedRefs>::ops>;
+  auto tag = TaggedOps::incref(tagged_pointer);
+  EXPECT_TRUE(tagged.tags_.contains(tag));
+  EXPECT_EQ(TaggedOps::get(tagged_pointer), &tagged);
+  TaggedOps::decref(tagged_pointer, tag);
+  EXPECT_TRUE(tagged.tags_.empty());
+}
+
+TEST(refcnt, CopyingEmptyReferenceReleasesPreviousObject)
+{
+  RefPtr<Thing> empty;
+  auto copy = empty;
+  EXPECT_FALSE(copy);
+  RefPtr owner(*new Thing);
+  auto assigned = owner;
+  assigned = empty;
+  EXPECT_FALSE(assigned);
+  EXPECT_EQ(owner->refcount(), 1UZ);
 }

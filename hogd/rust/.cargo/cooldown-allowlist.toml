@@ -1,0 +1,6 @@
+# Allowlist for cargo-cooldown-check.
+#
+# Exceptions for specific releases, such as an urgent security fix, go here
+# as [[allow.exact]] entries (crate, version), each with a comment giving the
+# advisory and the date the release clears the cooldown anyway, after which
+# the entry is removed. habitrail keeps the first-party block below.

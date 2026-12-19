@@ -20,9 +20,14 @@ endmacro()
 add_x23_test(affinity)
 add_x23_test(callback)
 add_x23_test(cleanup)
+add_x23_test(compiler_roundtrip compiler.x)
 add_x23_test(corosleep)
 add_x23_test(corowake)
 add_x23_test(event)
+# event's last case spins on yield(), so a round costs a scheduler timeslice
+# rather than microseconds on a loaded host; it blew the schedule's 100s under
+# `ctest --parallel` in #4152.
+set_tests_properties(event PROPERTIES TIMEOUT 300)
 add_x23_test(format)
 add_x23_test(heap)
 add_x23_test(marshal)
@@ -42,11 +47,34 @@ endforeach()
 add_x23_test(poll_zombie)
 set_tests_properties(poll_zombie PROPERTIES TIMEOUT 10)
 
+add_x23_test(poll_writer_zombie)
+set_tests_properties(poll_writer_zombie PROPERTIES TIMEOUT 10)
+
 add_x23_test(abort_zombie)
 set_tests_properties(abort_zombie PROPERTIES TIMEOUT 10)
 
 add_x23_test(abort_live)
 set_tests_properties(abort_live PROPERTIES TIMEOUT 10)
+
+add_x23_test(writebuf_fd_poison)
+set_tests_properties(writebuf_fd_poison PROPERTIES TIMEOUT 15)
+
+add_x23_test(writebuf_stale_worker)
+set_tests_properties(writebuf_stale_worker PROPERTIES TIMEOUT 15)
+
+add_x23_test(poll_writer_uaf)
+set_tests_properties(poll_writer_uaf PROPERTIES TIMEOUT 15)
+
+# Reproducers for a clang 22 coroutine codegen regression (see the header
+# comments): the .destroy clone of a MaybeAsync-returning coroutine destroys
+# an uninitialized copy of the ramp's return-object temporary.  Expected to
+# fail (SIGSEGV) on toolchains carrying the bug, e.g. Homebrew clang 22.1.5;
+# passes on clang 21.  The _standalone variant uses only standard headers so
+# it can be handed to LLVM verbatim.
+add_x23_test(coro_return_object_destroy)
+set_tests_properties(coro_return_object_destroy PROPERTIES TIMEOUT 15)
+# add_x23_test(coro_return_object_destroy_standalone)
+# set_tests_properties(coro_return_object_destroy_standalone PROPERTIES TIMEOUT 15)
 
 add_executable(test_canary ${EXCLUDE_TOKEN} canary.cc)
 target_link_libraries(test_canary x23)
@@ -89,21 +117,65 @@ endif()
 
 add_x23_gtest(str_cstr)
 add_x23_gtest(cxs_serialize_test)
+add_x23_gtest(compat_probe)
 add_x23_gtest(deserialize)
+add_x23_gtest(decode_limits)
+add_x23_gtest(recursion_composition)
+add_x23_gtest(serialize)
+add_x23_gtest(event_edges)
+if(GOOGLETEST_PATH AND USE_EPOLL)
+  add_x23_gtest(event_faults)
+  target_link_options(test_event_faults PRIVATE
+    -Wl,--wrap=epoll_create1 -Wl,--wrap=eventfd
+    -Wl,--wrap=epoll_ctl -Wl,--wrap=epoll_wait)
+  set_tests_properties(event_faults PROPERTIES TIMEOUT 30)
+endif()
+add_x23_gtest(err)
+add_x23_gtest(fileio)
+add_x23_gtest(sockio)
 add_x23_gtest(multiclient)
 add_x23_gtest(nmvec)
 add_x23_gtest(max_message_size)
 add_x23_gtest(srpc_sockio_regression)
 add_x23_gtest(shutdown)
 add_x23_gtest(sync)
+add_x23_gtest(async)
+add_x23_gtest(death_test)
+add_x23_gtest(corosync)
+add_x23_gtest(blocking_lock)
+add_x23_gtest(threadpool)
 add_x23_gtest(detached)
 add_x23_gtest(dag)
 add_x23_gtest(uiobuf)
 add_x23_gtest(xdr)
 add_x23_gtest(refcnt)
+add_x23_gtest(vec)
+add_x23_gtest(rpc_common)
+add_x23_gtest(testlock)
+add_x23_gtest(signal)
+add_x23_gtest(rpc_dispatch)
+add_x23_gtest(xidmap)
+add_x23_gtest(rpc_client)
+add_x23_gtest(rpc_reader)
+if(GOOGLETEST_PATH AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_x23_gtest(srpc)
+  target_link_options(test_srpc PRIVATE
+    -Wl,--wrap=socket -Wl,--wrap=connect -Wl,--wrap=setsockopt
+    -Wl,--wrap=read -Wl,--wrap=writev -Wl,--wrap=shutdown)
+  set_tests_properties(srpc PROPERTIES TIMEOUT 60)
+endif()
+add_x23_gtest(debug)
+add_x23_gtest(progname)
 
 if(GOOGLETEST_PATH)
+set_tests_properties(async corosync testlock signal rpc_dispatch rpc_client
+  rpc_reader PROPERTIES TIMEOUT 60)
+set_tests_properties(event_edges PROPERTIES TIMEOUT 30 ENVIRONMENT "X23SERVER_TRACE=2")
 set_tests_properties(shutdown PROPERTIES TIMEOUT 10)
+# threadpool's DestructionWakeupStress builds 10000 pools and its cost tracks
+# the host's CPU count: 33s on its own on a slow CI runner (#4224).  The test
+# catches a lost wakeup, which hangs outright, so a larger budget still works.
+set_tests_properties(threadpool PROPERTIES TIMEOUT 180)
 endif()
 
 if(BENCHMARK_PATH)
@@ -124,3 +196,11 @@ if(BUILD_FUZZERS)
 endif()
 
 add_custom_target(build_tests DEPENDS ${TEST_EXECUTABLES})
+
+add_test(NAME compiler
+  COMMAND ${CMAKE_COMMAND}
+    "-DX23C=${X23C_EXECUTABLE}"
+    "-DINPUT=${CMAKE_CURRENT_SOURCE_DIR}/compiler.x"
+    "-DTEST_DIR=${CMAKE_CURRENT_BINARY_DIR}/compiler-test"
+    -P "${CMAKE_CURRENT_SOURCE_DIR}/compiler.cmake")
+set_tests_properties(compiler PROPERTIES TIMEOUT 30)

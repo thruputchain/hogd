@@ -1,6 +1,7 @@
 [package]
 name = "test_ffi_bindings"
 version = "0.1.0"
+publish = false
 edition = "2021"
 
 [lib]

@@ -25,28 +25,6 @@ Supports both **podman** (preferred) and **docker**. The helper script auto-dete
 ./docker/local-ci.sh shell
 ```
 
-### SSH Agent Setup (for private submodules)
-
-The build requires access to private GitHub repositories. If you have SSH access:
-
-```bash
-# Start SSH agent (if not running)
-eval $(ssh-agent)
-
-# Add your key
-ssh-add ~/.ssh/id_ed25519  # or your key path
-
-# Verify it's loaded
-ssh-add -l
-
-# Now run tidy - SSH agent will be forwarded into container
-./docker/local-ci.sh tidy
-```
-
-The script auto-detects SSH agent availability:
-- **With SSH agent**: Initializes ALL submodules and fetches private Cargo dependencies
-- **Without SSH agent**: Only initializes public submodules (limited testing)
-
 ### Available Commands
 
 | Command | Description |
@@ -102,13 +80,6 @@ The `tidy` command runs these checks:
 ### Full Workflow
 
 The `full` command combines: Clang Debug build + all tidy checks
-
-### What Is Skipped Locally (without SSH agent)
-
-- Private submodules (protocol, integration_test_contracts)
-- `built_contracts/` - requires private Cargo dependencies
-
-With SSH agent configured, the full CI test suite runs locally.
 
 ### Resource Limits
 
@@ -177,7 +148,6 @@ Once the custom base image is active, the workflows skip these steps (already in
 - update-alternatives setup
 
 Only these remain:
-- SSH agent setup
 - Checkout
 - Submodule initialization
 - `conf.sh` creation
@@ -187,7 +157,7 @@ Only these remain:
 
 - **Clang/LLVM**: 21 (from apt.llvm.org) - includes clang-format-21, clang-tidy-21, lld-21
 - **GCC**: 15 (default in 26.04's archive)
-- **Rust**: 1.93.0 (default, required by CMakeLists.txt + hogd/rust), 1.96.0 (pre-staged for the stable unification, with wasm32 + riscv32im targets), nightly-2026-02-12 (for wasm32 + build-std contracts)
+- **Rust**: 1.96.0 (default, required by CMakeLists.txt + hogd/rust, with riscv32im target), nightly-2026-02-12 (for riscv32im + build-std contracts)
 - **cbindgen**: 0.29.2
 - **Additional tools**: ninja, shfmt, wabt, binaryen
 - **Ubuntu**: 26.04 (resolute)

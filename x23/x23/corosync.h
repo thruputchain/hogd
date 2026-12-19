@@ -114,9 +114,10 @@ public:
       return [](Self::AwaitAcquire await) -> Async<void> {
         co_await await;
         if (ThreadPool *pool = ThreadPool::get_thread_pool())
-          co_await pool->async(&Self::block_while_inhibited, &await.lk_);
+          co_await pool->async(&Self::block_while_inhibited,
+                               &static_cast<Self &>(await.lk_));
         else
-          await.lk_.block_while_inhibited();
+          static_cast<Self &>(await.lk_).block_while_inhibited();
       }({self, ls});
     else
       // Self is a plain CoroLock
@@ -393,7 +394,7 @@ struct CoroGuard : CoroLock::LockerState {
   {
     x23assert(!lkp_);
     lkp_ = &lk;
-    return lkp_->lock(this);
+    return lk.lock(this);
   }
 
   void reset()
@@ -539,9 +540,7 @@ public:
 
 private:
   T *p_;
-  [[no_unique_address]] ThreadPool::CrashIfSuspended cis_;
-
-  static void make_cis(T *p)
+  static auto make_cis(T *p)
   {
     return p ? CrashIfSuspended{} : CrashIfSuspended{nullptr};
   }
@@ -616,7 +615,7 @@ private:
       // the __owns_ byte write lands AFTER the release on lk_.  Once lk_
       // is released a concurrent CoroSem::release() can pop this waiter
       // and resume the coroutine on another thread, and ~unique_lock on
-      // that thread reads __owns_ — a data race with no happens-before
+      // that thread reads __owns_: a data race with no happens-before
       // edge protecting it.  release()->unlock() reorders: __owns_=false
       // is sequenced before the release on lk_, so it rides along in the
       // release sequence and the resumer's acquire on lk_ makes it
@@ -715,7 +714,7 @@ public:
   Awaiter wait() { return Awaiter{waiters_.take()}; }
 
   // Suspend the coroutine until someone calls notify_all(), except
-  // that if the internal value not old, then don't suspend.
+  // that if the internal value is not old, then don't suspend.
   Awaiter wait(const T &old)
   {
     auto ptr = waiters_.take();
@@ -749,7 +748,7 @@ private:
   MVar<std::vector<ThreadPool::Job>> waiters_;
 };
 
-// CoroFutex is used as a local inside coroutine frames — must not
+// CoroFutex is used as a local inside coroutine frames; must not
 // exceed default new alignment or GCC bug #104177 will SIGSEGV.
 static_assert(alignof(CoroFutex<int>) <= __STDCPP_DEFAULT_NEW_ALIGNMENT__);
 

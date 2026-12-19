@@ -1,0 +1,19 @@
+# zizmor exceptions
+#
+# https://docs.zizmor.sh/configuration/
+# Single findings are suppressed inline, with the reason, by
+# `# zizmor: ignore[<audit>]` comments.
+
+rules:
+  # Style: prefers '$/...' over './...' for same-repo composite actions, but
+  # actionlint rejects that spelling.
+  self-repository:
+    disable: true
+
+  # Informational: these release steps could be `gh release create`. Each
+  # one publishes a release, so swap them only with a release to test on.
+  superfluous-actions:
+    ignore:
+      - release.yml
+      - release_test_ffi.yml
+      - x23c_latest_release.yml

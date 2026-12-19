@@ -1,15 +1,15 @@
 // In-process unit tests for hogd::load_bootstrap_manifest.
 //
-// These tests call the parser function directly and inspect the thrown
-// exception's what() text. They are much faster than the subprocess-based
-// tests in hog_devnode_test.cc because they avoid spawning hog-devnode.
+// These tests call the parser function directly and inspect the returned
+// error string. They are much faster than the subprocess-based tests in
+// hog_devnode_test.cc because they avoid spawning hog-devnode.
 //
 // NOLINTNEXTLINE(misc-include-cleaner)
 #include <unistd.h>
 
 #include <chrono>
 #include <cstdint>
-#include <exception>
+#include <expected>
 #include <filesystem>
 #include <format>
 #include <fstream>
@@ -21,74 +21,53 @@
 #include <string_view>
 #include <system_error>
 
-#include "built_contracts/dev_wallet.h"
+#include "hogd/base/base58.h"
 #include "hogd/base/cleanup.h"
 #include "hogd/base/json.h"
-#include "hogd/crypto/crypto.h"
+#include "hogd/base/network_hash.h"
 #include "hogd/devnode/bootstrap_accounts.h"
 #include "hogd/devnode/bootstrap_manifest.h"
-#include "hogd/devnode/dev_wallet_profile.h"
-#include "hogd/devnode/manifest_hex.h"
-#include "hogd/hogexec/runtime/contract_trait.h"
 #include "hogd/init.h"
 #include "hogd/version.h"
+#include "hogd/xdr/protocol_token.h"
 
 namespace hogd {
 namespace {
-
-using wallet_meta = ContractTraitMeta<dev_wallet::DevWallet>;
-
-// Returns the SHA-256 hex of the bundled dev-wallet artifact. Used as the
-// "correct" devWallet.contentHash value in happy-path fixtures.
-std::string
-real_dev_wallet_content_hash()
-{
-  auto wallet_contract = load_dev_wallet_contract(
-      resolve_dev_wallet_profile(kDefaultDevWalletProfile));
-  return hex_string(sha256(*wallet_contract));
-}
 
 // Builds a minimal valid bootstrap manifest JSON document. Each builder
 // option corresponds to one field; the defaults represent a well-formed
 // manifest. Tests tweak only the field(s) under test.
 struct ManifestBuilder {
   bool include_schema_version = true;
-  std::int64_t schema_version = 1;
+  std::int64_t schema_version = 5;
 
   std::string kind = "groundhog-bootstrap";
 
-  bool include_network_id = true;
-  std::string network_id = "groundhog-bench-local";
+  bool include_network_hash = true;
+  std::string network_hash = std::string(31, '1') + "3w";
 
   std::string profile = "local-dev";
 
   bool include_protocol = true;
-  std::string protocol = std::string(version::kHogdProtocol());
+  std::string protocol = std::string(protocol_text(version::kHogdProtocol()));
 
-  bool include_dev_wallet = true;
-  std::string dev_wallet_profile = "hog-devnode-default";
-  bool include_dev_wallet_content_hash = true;
-  std::string dev_wallet_content_hash;
-  std::string dev_wallet_deploy_entrypoint;
-  std::string dev_wallet_do_action_entrypoint;
+  bool include_dev_wallet = false;
 
+  bool include_bootstrap_faucet = true;
+  std::string faucet_public_key = encode_base58(
+      derive_bootstrap_account_keypair("parser-fixture", 0).first);
+  std::string faucet_storage_tokens = "10000000000000";
   bool include_bootstrap_accounts = true;
-  std::int64_t bootstrap_count = 2;
-  bool include_bootstrap_seed = true;
-  std::string bootstrap_seed = "manifest-seed";
+  std::uint32_t bootstrap_count = 2;
+  bool duplicate_user = false;
+  bool duplicate_faucet = false;
+  bool legacy_index = false;
+  bool include_public_key = true;
+  std::string user_public_key;
   std::string initial_storage_tokens = "1000000000";
 
   bool include_storage_cost_model = true;
   std::string storage_cost_profile = "hogd-default";
-
-  ManifestBuilder()
-  {
-    dev_wallet_content_hash = real_dev_wallet_content_hash();
-    dev_wallet_deploy_entrypoint =
-        entrypoint_hex(wallet_meta::entrypoint<"deploy">());
-    dev_wallet_do_action_entrypoint =
-        entrypoint_hex(wallet_meta::entrypoint<"do_action">());
-  }
 
   std::string build() const
   {
@@ -98,31 +77,42 @@ struct ManifestBuilder {
         w.field("schemaVersion", schema_version);
       }
       w.field("kind", kind);
-      if (include_network_id) {
-        w.field("networkId", network_id);
+      if (include_network_hash) {
+        w.field("networkHash", network_hash);
       }
       w.field("profile", profile);
       if (include_protocol) {
         w.field("protocol", protocol);
       }
       if (include_dev_wallet) {
-        w.object_field("devWallet", [&](json::Writer &w) {
-          w.field("profile", dev_wallet_profile);
-          w.field("artifactHint", "./dev-wallet.rv32a");
-          if (include_dev_wallet_content_hash) {
-            w.field("contentHash", dev_wallet_content_hash);
-          }
-          w.field("deployEntrypoint", dev_wallet_deploy_entrypoint);
-          w.field("doActionEntrypoint", dev_wallet_do_action_entrypoint);
+        w.object_field("devWallet", [](json::Writer &) {});
+      }
+      if (include_bootstrap_faucet) {
+        w.object_field("bootstrapFaucet", [&](json::Writer &w) {
+          w.field("publicKey", faucet_public_key);
+          w.field("initialStorageTokens", faucet_storage_tokens);
         });
       }
       if (include_bootstrap_accounts) {
-        w.object_field("bootstrapAccounts", [&](json::Writer &w) {
-          w.field("count", bootstrap_count);
-          if (include_bootstrap_seed) {
-            w.field("seed", bootstrap_seed);
+        w.array_field("bootstrapAccounts", [&](json::Writer &w) {
+          for (std::uint32_t i = 0; i < bootstrap_count; ++i) {
+            w.object([&](json::Writer &w) {
+              if (include_public_key) {
+                auto key = !user_public_key.empty()
+                               ? user_public_key
+                               : encode_base58(derive_bootstrap_account_keypair(
+                                                   "parser-fixture",
+                                                   duplicate_user ? 1 : i + 1)
+                                                   .first);
+                w.field("publicKey",
+                        duplicate_faucet ? faucet_public_key : key);
+              }
+              if (legacy_index) {
+                w.field("index", std::int64_t{1});
+              }
+              w.field("initialStorageTokens", initial_storage_tokens);
+            });
           }
-          w.field("initialStorageTokens", initial_storage_tokens);
         });
       }
       if (include_storage_cost_model) {
@@ -170,37 +160,55 @@ write_temp_manifest_with_cleanup(std::string_view contents,
   return path;
 }
 
-// Asserts that calling load_bootstrap_manifest(path) throws a runtime_error
-// whose what() contains `needle`. Match the existing find()-based pattern.
+// Asserts that load_bootstrap_manifest(path) fails with an error string that
+// contains `needle`. Matches the existing find()-based pattern.
 void
-expect_throws_with(std::filesystem::path const &path, std::string_view needle)
+expect_error_with(std::filesystem::path const &path, std::string_view needle)
 {
-  try {
-    (void)load_bootstrap_manifest(path);
-    ADD_FAILURE() << "expected load_bootstrap_manifest to throw (needle: "
+  std::expected<BootstrapManifestConfig, std::string> result =
+      load_bootstrap_manifest(path);
+  if (result.has_value()) {
+    ADD_FAILURE() << "expected load_bootstrap_manifest to fail (needle: "
                   << needle << ")";
-  } catch (const std::exception &e) {
-    EXPECT_NE(std::string(e.what()).find(needle), std::string::npos)
-        << "actual: " << e.what() << "\nneedle: " << needle;
+    return;
   }
+  EXPECT_NE(result.error().find(needle), std::string::npos)
+      << "actual: " << result.error() << "\nneedle: " << needle;
+}
+
+// Asserts that load_bootstrap_manifest(path) succeeds, surfacing the error
+// string if it does not.
+void
+expect_ok(std::filesystem::path const &path)
+{
+  std::expected<BootstrapManifestConfig, std::string> result =
+      load_bootstrap_manifest(path);
+  EXPECT_TRUE(result.has_value()) << "unexpected failure: " << result.error();
 }
 
 TEST(BootstrapManifest, LoadBootstrapManifestHappyPath)
 {
   ManifestBuilder builder;
-  builder.network_id = "groundhog-bench-local";
+  builder.network_hash = std::string(31, '1') + "3w";
   builder.bootstrap_count = 2;
-  builder.bootstrap_seed = "manifest-seed";
   builder.initial_storage_tokens = "1000000000";
   CleanupDefer cleanup;
   std::filesystem::path path =
       write_temp_manifest_with_cleanup(builder.build(), cleanup);
 
-  BootstrapManifestConfig config = load_bootstrap_manifest(path);
-  EXPECT_EQ(config.network_id, "groundhog-bench-local");
-  EXPECT_EQ(config.bootstrap_config.count, 2U);
-  EXPECT_EQ(config.bootstrap_config.seed, "manifest-seed");
-  EXPECT_EQ(config.bootstrap_config.storage_tokens, 1'000'000'000ULL);
+  std::expected<BootstrapManifestConfig, std::string> result =
+      load_bootstrap_manifest(path);
+  ASSERT_TRUE(result.has_value()) << result.error();
+  const BootstrapManifestConfig &config = *result;
+  EXPECT_EQ(format_network_hash(config.network_hash),
+            std::string(31, '1') + "3w");
+  ASSERT_EQ(config.bootstrap_config.accounts.size(), 2U);
+  EXPECT_EQ(config.bootstrap_config.faucet_public_key,
+            derive_bootstrap_account_keypair("parser-fixture", 0).first);
+  EXPECT_EQ(config.bootstrap_config.accounts[1].public_key,
+            derive_bootstrap_account_keypair("parser-fixture", 2).first);
+  EXPECT_EQ(config.bootstrap_config.accounts[1].storage_tokens,
+            1'000'000'000ULL);
 }
 
 TEST(BootstrapManifest, RejectsNonObjectRoot)
@@ -208,7 +216,7 @@ TEST(BootstrapManifest, RejectsNonObjectRoot)
   CleanupDefer cleanup;
   std::filesystem::path path =
       write_temp_manifest_with_cleanup("[1, 2, 3]", cleanup);
-  expect_throws_with(path, "root is not an object");
+  expect_error_with(path, "root is not an object");
 }
 
 TEST(BootstrapManifest, RejectsInvalidJson)
@@ -216,17 +224,17 @@ TEST(BootstrapManifest, RejectsInvalidJson)
   CleanupDefer cleanup;
   std::filesystem::path path =
       write_temp_manifest_with_cleanup("{not-json", cleanup);
-  expect_throws_with(path, "JSON parse failed");
+  expect_error_with(path, "JSON parse failed");
 }
 
 TEST(BootstrapManifest, RejectsWrongSchemaVersion)
 {
   ManifestBuilder builder;
-  builder.schema_version = 2;
+  builder.schema_version = 1;
   CleanupDefer cleanup;
   std::filesystem::path path =
       write_temp_manifest_with_cleanup(builder.build(), cleanup);
-  expect_throws_with(path, "schemaVersion");
+  expect_error_with(path, "expected 5");
 }
 
 TEST(BootstrapManifest, RejectsMissingSchemaVersion)
@@ -236,7 +244,7 @@ TEST(BootstrapManifest, RejectsMissingSchemaVersion)
   CleanupDefer cleanup;
   std::filesystem::path path =
       write_temp_manifest_with_cleanup(builder.build(), cleanup);
-  expect_throws_with(path, "missing root.schemaVersion");
+  expect_error_with(path, "missing root.schemaVersion");
 }
 
 TEST(BootstrapManifest, RejectsWrongKind)
@@ -246,7 +254,7 @@ TEST(BootstrapManifest, RejectsWrongKind)
   CleanupDefer cleanup;
   std::filesystem::path path =
       write_temp_manifest_with_cleanup(builder.build(), cleanup);
-  expect_throws_with(path, "kind");
+  expect_error_with(path, "kind");
 }
 
 TEST(BootstrapManifest, RejectsWrongProfile)
@@ -256,7 +264,7 @@ TEST(BootstrapManifest, RejectsWrongProfile)
   CleanupDefer cleanup;
   std::filesystem::path path =
       write_temp_manifest_with_cleanup(builder.build(), cleanup);
-  expect_throws_with(path, "profile");
+  expect_error_with(path, "profile");
 }
 
 TEST(BootstrapManifest, RejectsProtocolMismatch)
@@ -266,7 +274,7 @@ TEST(BootstrapManifest, RejectsProtocolMismatch)
   CleanupDefer cleanup;
   std::filesystem::path path =
       write_temp_manifest_with_cleanup(builder.build(), cleanup);
-  expect_throws_with(path, "protocol");
+  expect_error_with(path, "protocol");
 }
 
 TEST(BootstrapManifest, AcceptsAbsentProtocol)
@@ -276,88 +284,46 @@ TEST(BootstrapManifest, AcceptsAbsentProtocol)
   CleanupDefer cleanup;
   std::filesystem::path path =
       write_temp_manifest_with_cleanup(builder.build(), cleanup);
-  EXPECT_NO_THROW((void)load_bootstrap_manifest(path));
+  expect_ok(path);
 }
 
-TEST(BootstrapManifest, RejectsEmptyNetworkId)
+TEST(BootstrapManifest, RejectsEmptyNetworkHash)
 {
   ManifestBuilder builder;
-  builder.network_id = "";
+  builder.network_hash = "";
   CleanupDefer cleanup;
   std::filesystem::path path =
       write_temp_manifest_with_cleanup(builder.build(), cleanup);
-  expect_throws_with(path, "networkId must not be empty");
+  expect_error_with(path,
+                    "networkHash must be base58 encoding of exactly 32 bytes");
 }
 
-TEST(BootstrapManifest, RejectsMissingNetworkId)
+TEST(BootstrapManifest, RejectsMissingNetworkHash)
 {
   ManifestBuilder builder;
-  builder.include_network_id = false;
+  builder.include_network_hash = false;
   CleanupDefer cleanup;
   std::filesystem::path path =
       write_temp_manifest_with_cleanup(builder.build(), cleanup);
-  expect_throws_with(path, "missing root.networkId");
+  expect_error_with(path, "missing root.networkHash");
 }
 
-TEST(BootstrapManifest, RejectsMissingDevWallet)
+TEST(BootstrapManifest, RejectsLegacyWalletMetadata)
 {
   ManifestBuilder builder;
-  builder.include_dev_wallet = false;
+  builder.include_dev_wallet = true;
   CleanupDefer cleanup;
-  std::filesystem::path path =
-      write_temp_manifest_with_cleanup(builder.build(), cleanup);
-  expect_throws_with(path, "missing root.devWallet");
+  auto path = write_temp_manifest_with_cleanup(builder.build(), cleanup);
+  expect_error_with(path, "unknown root field 'devWallet'");
 }
 
-TEST(BootstrapManifest, RejectsWrongDevWalletProfile)
+TEST(BootstrapManifest, RejectsLegacySchemaTwo)
 {
   ManifestBuilder builder;
-  builder.dev_wallet_profile = "wrong";
+  builder.schema_version = 2;
   CleanupDefer cleanup;
-  std::filesystem::path path =
-      write_temp_manifest_with_cleanup(builder.build(), cleanup);
-  expect_throws_with(path, "devWallet.profile");
-}
-
-TEST(BootstrapManifest, RejectsMismatchedContentHash)
-{
-  ManifestBuilder builder;
-  builder.dev_wallet_content_hash =
-      "0x9999999999999999999999999999999999999999999999999999999999999999";
-  CleanupDefer cleanup;
-  std::filesystem::path path =
-      write_temp_manifest_with_cleanup(builder.build(), cleanup);
-  expect_throws_with(path, "devWallet.contentHash");
-}
-
-TEST(BootstrapManifest, RejectsMismatchedDeployEntrypoint)
-{
-  ManifestBuilder builder;
-  builder.dev_wallet_deploy_entrypoint = "0xdeadbeefdeadbeef";
-  CleanupDefer cleanup;
-  std::filesystem::path path =
-      write_temp_manifest_with_cleanup(builder.build(), cleanup);
-  expect_throws_with(path, "devWallet.deployEntrypoint");
-}
-
-TEST(BootstrapManifest, RejectsMismatchedDoActionEntrypoint)
-{
-  ManifestBuilder builder;
-  builder.dev_wallet_do_action_entrypoint = "0xdeadbeefdeadbeef";
-  CleanupDefer cleanup;
-  std::filesystem::path path =
-      write_temp_manifest_with_cleanup(builder.build(), cleanup);
-  expect_throws_with(path, "devWallet.doActionEntrypoint");
-}
-
-TEST(BootstrapManifest, AcceptsOmittedContentHash)
-{
-  ManifestBuilder builder;
-  builder.include_dev_wallet_content_hash = false;
-  CleanupDefer cleanup;
-  std::filesystem::path path =
-      write_temp_manifest_with_cleanup(builder.build(), cleanup);
-  EXPECT_NO_THROW((void)load_bootstrap_manifest(path));
+  auto path = write_temp_manifest_with_cleanup(builder.build(), cleanup);
+  expect_error_with(path, "expected 5");
 }
 
 TEST(BootstrapManifest, RejectsMissingBootstrapAccounts)
@@ -367,47 +333,138 @@ TEST(BootstrapManifest, RejectsMissingBootstrapAccounts)
   CleanupDefer cleanup;
   std::filesystem::path path =
       write_temp_manifest_with_cleanup(builder.build(), cleanup);
-  expect_throws_with(path, "missing root.bootstrapAccounts");
+  expect_error_with(path, "bootstrapAccounts must be an array");
 }
 
-TEST(BootstrapManifest, RejectsNegativeCount)
+TEST(BootstrapManifest, RejectsMissingBootstrapFaucet)
 {
   ManifestBuilder builder;
-  builder.bootstrap_count = -1;
+  builder.include_bootstrap_faucet = false;
   CleanupDefer cleanup;
   std::filesystem::path path =
       write_temp_manifest_with_cleanup(builder.build(), cleanup);
-  expect_throws_with(path, "bootstrapAccounts.count");
+  expect_error_with(path, "missing root.bootstrapFaucet");
+}
+
+TEST(BootstrapManifest, RejectsMalformedFaucetKey)
+{
+  ManifestBuilder builder;
+  builder.faucet_public_key = "0x1234";
+  CleanupDefer cleanup;
+  auto path = write_temp_manifest_with_cleanup(builder.build(), cleanup);
+  expect_error_with(path, "bootstrapFaucet.publicKey");
+}
+
+TEST(BootstrapManifest, RejectsWrongFaucetAllocation)
+{
+  ManifestBuilder builder;
+  builder.faucet_storage_tokens = "1000000000";
+  CleanupDefer cleanup;
+  std::filesystem::path path =
+      write_temp_manifest_with_cleanup(builder.build(), cleanup);
+  expect_error_with(
+      path, "bootstrapFaucet.initialStorageTokens must be 10000000000000");
+}
+
+TEST(BootstrapManifest, RejectsMalformedFaucetAllocation)
+{
+  ManifestBuilder builder;
+  builder.faucet_storage_tokens = "not-a-number";
+  CleanupDefer cleanup;
+  std::filesystem::path path =
+      write_temp_manifest_with_cleanup(builder.build(), cleanup);
+  expect_error_with(path, "bootstrapFaucet.initialStorageTokens");
+}
+
+TEST(BootstrapManifest, RejectsLegacyIndex)
+{
+  ManifestBuilder builder;
+  builder.legacy_index = true;
+  CleanupDefer cleanup;
+  auto path = write_temp_manifest_with_cleanup(builder.build(), cleanup);
+  expect_error_with(path, "unknown bootstrapAccounts entry field 'index'");
+}
+
+TEST(BootstrapManifest, RejectsMissingUserKey)
+{
+  ManifestBuilder builder;
+  builder.include_public_key = false;
+  CleanupDefer cleanup;
+  auto path = write_temp_manifest_with_cleanup(builder.build(), cleanup);
+  expect_error_with(path, "publicKey");
+}
+
+TEST(BootstrapManifest, AcceptsZeroUserAccounts)
+{
+  ManifestBuilder builder;
+  builder.bootstrap_count = 0;
+  CleanupDefer cleanup;
+  std::filesystem::path path =
+      write_temp_manifest_with_cleanup(builder.build(), cleanup);
+  expect_ok(path);
+}
+
+TEST(BootstrapManifest, RejectsDuplicateUsers)
+{
+  ManifestBuilder builder;
+  builder.duplicate_user = true;
+  CleanupDefer cleanup;
+  auto path = write_temp_manifest_with_cleanup(builder.build(), cleanup);
+  expect_error_with(path, "duplicate bootstrap public key");
+}
+
+TEST(BootstrapManifest, RejectsFaucetInUserAllocations)
+{
+  ManifestBuilder builder;
+  builder.duplicate_faucet = true;
+  CleanupDefer cleanup;
+  auto path = write_temp_manifest_with_cleanup(builder.build(), cleanup);
+  expect_error_with(path, "duplicate bootstrap public key");
+}
+
+TEST(BootstrapManifest, RejectsNoncanonicalKeys)
+{
+  for (const auto &key : {std::string(64, '1'), "0x" + std::string(64, 'A'),
+                          "0x" + std::string(64, 'g')}) {
+    ManifestBuilder builder;
+    builder.user_public_key = key;
+    CleanupDefer cleanup;
+    auto path = write_temp_manifest_with_cleanup(builder.build(), cleanup);
+    expect_error_with(path, "publicKey");
+  }
+}
+
+TEST(BootstrapManifest, RejectsNoncanonicalAndOutOfRangeAmounts)
+{
+  for (const auto *amount : {"0", "01", "-1", "9223372036854775808"}) {
+    ManifestBuilder builder;
+    builder.initial_storage_tokens = amount;
+    CleanupDefer cleanup;
+    auto path = write_temp_manifest_with_cleanup(builder.build(), cleanup);
+    expect_error_with(path, "initialStorageTokens");
+  }
 }
 
 TEST(BootstrapManifest, RejectsCountAboveLimit)
 {
-  ManifestBuilder builder;
-  builder.bootstrap_count = 100000;
-  CleanupDefer cleanup;
-  std::filesystem::path path =
-      write_temp_manifest_with_cleanup(builder.build(), cleanup);
-  expect_throws_with(path, "maximum");
-}
-
-TEST(BootstrapManifest, RejectsEmptySeed)
-{
-  ManifestBuilder builder;
-  builder.bootstrap_seed = "";
-  CleanupDefer cleanup;
-  std::filesystem::path path =
-      write_temp_manifest_with_cleanup(builder.build(), cleanup);
-  expect_throws_with(path, "bootstrapAccounts.seed must not be empty");
-}
-
-TEST(BootstrapManifest, RejectsMissingSeed)
-{
-  ManifestBuilder builder;
-  builder.include_bootstrap_seed = false;
-  CleanupDefer cleanup;
-  std::filesystem::path path =
-      write_temp_manifest_with_cleanup(builder.build(), cleanup);
-  expect_throws_with(path, "missing bootstrapAccounts.seed");
+  // Use a compact JSON representation to exercise the count limit separately
+  // from the manifest file size bound.
+  auto value = json::parse(ManifestBuilder{}.build());
+  ASSERT_TRUE(value);
+  std::string entries;
+  for (std::uint32_t i = 0; i <= kMaxBootstrapAccounts; ++i) {
+    if (i != 0) {
+      entries += ',';
+    }
+    entries += "{}";
+  }
+  auto allocations = json::parse(std::format(
+      R"({{"bootstrapFaucet":{{"publicKey":"{}","initialStorageTokens":"10000000000000"}},"bootstrapAccounts":[{}]}})",
+      ManifestBuilder{}.faucet_public_key, entries));
+  ASSERT_TRUE(allocations);
+  auto result = parse_local_bootstrap_accounts(*allocations);
+  ASSERT_FALSE(result);
+  EXPECT_NE(result.error().find("maximum account count"), std::string::npos);
 }
 
 TEST(BootstrapManifest, RejectsMissingStorageCostModel)
@@ -417,7 +474,7 @@ TEST(BootstrapManifest, RejectsMissingStorageCostModel)
   CleanupDefer cleanup;
   std::filesystem::path path =
       write_temp_manifest_with_cleanup(builder.build(), cleanup);
-  expect_throws_with(path, "missing root.storageCostModel");
+  expect_error_with(path, "missing root.storageCostModel");
 }
 
 TEST(BootstrapManifest, RejectsWrongStorageCostModelProfile)
@@ -427,7 +484,7 @@ TEST(BootstrapManifest, RejectsWrongStorageCostModelProfile)
   CleanupDefer cleanup;
   std::filesystem::path path =
       write_temp_manifest_with_cleanup(builder.build(), cleanup);
-  expect_throws_with(path, "storageCostModel.profile");
+  expect_error_with(path, "storageCostModel.profile");
 }
 
 TEST(BootstrapManifest, RejectsInitialStorageTokensWithLeadingWhitespace)
@@ -437,7 +494,7 @@ TEST(BootstrapManifest, RejectsInitialStorageTokensWithLeadingWhitespace)
   CleanupDefer cleanup;
   std::filesystem::path path =
       write_temp_manifest_with_cleanup(builder.build(), cleanup);
-  expect_throws_with(path, "initialStorageTokens");
+  expect_error_with(path, "initialStorageTokens");
 }
 
 TEST(BootstrapManifest, RejectsInitialStorageTokensWithPlusSign)
@@ -447,7 +504,7 @@ TEST(BootstrapManifest, RejectsInitialStorageTokensWithPlusSign)
   CleanupDefer cleanup;
   std::filesystem::path path =
       write_temp_manifest_with_cleanup(builder.build(), cleanup);
-  expect_throws_with(path, "initialStorageTokens");
+  expect_error_with(path, "initialStorageTokens");
 }
 
 TEST(BootstrapManifest, RejectsInitialStorageTokensEmpty)
@@ -457,7 +514,7 @@ TEST(BootstrapManifest, RejectsInitialStorageTokensEmpty)
   CleanupDefer cleanup;
   std::filesystem::path path =
       write_temp_manifest_with_cleanup(builder.build(), cleanup);
-  expect_throws_with(path, "initialStorageTokens");
+  expect_error_with(path, "initialStorageTokens");
 }
 
 TEST(BootstrapManifest, RejectsMissingFile)
@@ -468,7 +525,7 @@ TEST(BootstrapManifest, RejectsMissingFile)
                   std::chrono::steady_clock::now().time_since_epoch().count());
   // Ensure the file truly does not exist.
   std::filesystem::remove(path);
-  expect_throws_with(path, path.string());
+  expect_error_with(path, path.string());
 }
 
 TEST(BootstrapManifest, RejectsDirectoryAsManifest)
@@ -479,31 +536,31 @@ TEST(BootstrapManifest, RejectsDirectoryAsManifest)
                   std::chrono::steady_clock::now().time_since_epoch().count());
   std::filesystem::create_directories(dir);
   Defer cleanup([dir] { std::filesystem::remove_all(dir); });
-  expect_throws_with(dir, "must be a regular file");
+  expect_error_with(dir, "must be a regular file");
 }
 
 TEST(BootstrapManifest, RejectsOversizedManifest)
 {
   CleanupDefer cleanup;
-  // 64 KiB + 1 byte, all whitespace -- read_bootstrap_manifest_file rejects
+  // 256 KiB + 1 byte, all whitespace -- read_bootstrap_manifest_file rejects
   // before JSON parsing.
   std::filesystem::path path =
-      write_temp_manifest_with_cleanup(std::string((64 * 1024) + 1, ' '),
+      write_temp_manifest_with_cleanup(std::string((256 * 1024) + 1, ' '),
                                        cleanup);
-  expect_throws_with(path, "exceeds");
+  expect_error_with(path, "exceeds");
 }
 
 TEST(BootstrapManifest, AcceptsManifestAtExactSizeLimit)
 {
   ManifestBuilder builder;
   std::string manifest = builder.build();
-  ASSERT_LT(manifest.size(), 64UL * 1024UL);
-  manifest.resize(64UL * 1024UL, ' ');
+  ASSERT_LT(manifest.size(), 256UL * 1024UL);
+  manifest.resize(256UL * 1024UL, ' ');
 
   CleanupDefer cleanup;
   std::filesystem::path path =
       write_temp_manifest_with_cleanup(manifest, cleanup);
-  EXPECT_NO_THROW((void)load_bootstrap_manifest(path));
+  expect_ok(path);
 }
 
 // A dangling symlink (target does not exist) is a regression test for the
@@ -537,7 +594,7 @@ TEST(BootstrapManifest, RejectsDanglingSymlink)
     std::filesystem::remove(symlink_path, ec);
   });
 
-  expect_throws_with(symlink_path, "must be a regular file");
+  expect_error_with(symlink_path, "must be a regular file");
 }
 
 // /dev/null is a character device: open() succeeds without follow, but
@@ -546,7 +603,7 @@ TEST(BootstrapManifest, RejectsDanglingSymlink)
 // implementation also had but at a different layer.
 TEST(BootstrapManifest, RejectsCharacterDeviceAsManifest)
 {
-  expect_throws_with("/dev/null", "must be a regular file");
+  expect_error_with("/dev/null", "must be a regular file");
 }
 
 TEST(BootstrapManifest, RejectsSymlink)
@@ -566,7 +623,7 @@ TEST(BootstrapManifest, RejectsSymlink)
     std::filesystem::remove(symlink_path, ec);
   });
 
-  expect_throws_with(symlink_path, "must be a regular file");
+  expect_error_with(symlink_path, "must be a regular file");
 }
 
 } // namespace
