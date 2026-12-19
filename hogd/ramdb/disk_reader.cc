@@ -475,7 +475,7 @@ load_log_file(
       DBStatus<void> ret = func(buf.take_buffer());
       if (!ret) {
         error("failed applying callback to recovery buffer: {}", ret.error());
-        return DBError(DBCode::kCorruption);
+        return ret.error();
       }
       uncommitted_records = false;
       uncommitted_off = r.offset();

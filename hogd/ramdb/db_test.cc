@@ -743,6 +743,26 @@ TEST_F(DatabaseTest, ReadsDuringSync)
   check_integrity();
 }
 
+// A live set larger than the heap fails recovery with kNoMemory: the files are
+// fine, so it is not corruption.
+TEST_F(DatabaseTest, RecoveryOutOfMemoryIsNotCorruption)
+{
+  // Small batches, so the recovery buffer for each one fits in the heap.
+  constexpr size_t kBatches = 64;
+  for (size_t i = 0; i < kBatches; ++i) {
+    insert_n(kInsertions / kBatches);
+    ASSERT_TRUE(db_->sync());
+  }
+  db_.reset();
+
+  // A few loglets beyond the reserve hold far less than the live set.
+  const size_t heap_size = (available_parallelism() + 4) * kLogletRegionSize;
+  DBStatus<std::unique_ptr<Database>> small =
+      Database::open(dir_.get_path(), heap_size);
+  ASSERT_FALSE(small);
+  EXPECT_EQ(small.error(), DBCode::kNoMemory);
+}
+
 // A crash mid-append can leave zeros past the last commit. Recovery treats a
 // zero header in the last file, followed only by zeros, as the torn tail and
 // truncates the file back to the last commit.
