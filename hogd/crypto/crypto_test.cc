@@ -451,7 +451,7 @@ TEST(LtHash16, PiecewiseEqualsContiguousEmptyPieces)
 int
 main(int argc, char *argv[])
 {
-  auto ret = hogd::hogd_init(argc, argv, false);
+  auto ret = hogd::hogd_init(argc, argv, /*do_print_version=*/false);
   if (ret != 0)
     return ret;
   testing::InitGoogleTest(&argc, argv);
