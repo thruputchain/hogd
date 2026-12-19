@@ -247,9 +247,8 @@ try {
   refcount->add(1);
   return {};
 } catch (const std::exception &e) {
-  // Inserting the block's refcount for a hash can allocate. Report a failure
-  // the way ItemLock::commit_change does (#2266), and if logging throws too,
-  // noexcept terminates.
+  // Inserting a hash's refcount can allocate. Fail as ItemLock::commit_change
+  // does (#2266); if logging throws too, noexcept terminates.
   try {
     error("BlockTX::bump_contract_refcount: allocation/internal failure: {}",
           e.what());
