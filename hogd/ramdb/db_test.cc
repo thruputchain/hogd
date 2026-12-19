@@ -1989,7 +1989,7 @@ TEST(ScalableMapDeathTest, ThrowAfterLogAppendIsNotCommitted)
   const std::string old_value = "old";
   const std::string new_value = "new";
   auto bytes = [](const std::string &s) { return std::as_bytes(std::span(s)); };
-  auto check = [&](const std::function<void(ScalableMap &)> &change) {
+  auto check = [&](const std::function<DBStatus<void>(ScalableMap &)> &change) {
     ErrnoStatus<Directory> dir = Directory::open_temporary();
     ASSERT_TRUE(static_cast<bool>(dir));
     X23_EXPECT_DEATH(
@@ -1997,17 +1997,18 @@ TEST(ScalableMapDeathTest, ThrowAfterLogAppendIsNotCommitted)
           MapStack s(*dir, 16 * kLogletRegionSize, /*mutex_order=*/0,
                      /*bucket_order=*/0);
           s.dw.init(0, "{}.log", std::numeric_limits<size_t>::max());
-          (void)s.map.put(bytes(key), 0, bytes(old_value));
-          (void)s.dw.sync();
+          if (!s.map.put(bytes(key), 0, bytes(old_value)) || !s.dw.sync())
+            std::_Exit(0);
           s.map.register_mutation_cb(
               [](ItemHeader *) { throw std::bad_alloc(); });
           try {
-            change(s.map);
+            if (!change(s.map))
+              std::_Exit(0);
           } catch (const std::bad_alloc &) {
           }
           s.map.register_mutation_cb(nullptr);
-          (void)s.dw.sync();
-          std::_Exit(0);
+          DBStatus<uint64_t> committed = s.dw.sync();
+          std::_Exit(committed ? 0 : 1);
         },
         "bad_alloc");
 
@@ -2020,8 +2021,8 @@ TEST(ScalableMapDeathTest, ThrowAfterLogAppendIsNotCommitted)
     ASSERT_TRUE(got);
     EXPECT_EQ(to_string(*got), old_value);
   };
-  check([&](ScalableMap &m) { (void)m.put(bytes(key), 0, bytes(new_value)); });
-  check([&](ScalableMap &m) { (void)m.remove(bytes(key)); });
+  check([&](ScalableMap &m) { return m.put(bytes(key), 0, bytes(new_value)); });
+  check([&](ScalableMap &m) { return m.remove(bytes(key)); });
 }
 
 // A pass must fit in the reserved loglets when nothing else is free, whatever
