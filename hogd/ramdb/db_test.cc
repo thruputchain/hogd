@@ -629,8 +629,8 @@ TEST(DiskWriterTest, SyncStatsEarlyLoglets)
   EXPECT_EQ(st.loglets_synced, 0U);
 }
 
-// Once the log writer has failed, writes fail, and bytes it will never write
-// stop counting as buffered, which the compactor reads as progress.
+// Once the log writer has failed, writes fail and it reports the failure, so
+// the compactor stops reading its stranded bytes as progress.
 TEST(DiskWriterTest, WritesFailAfterWriterError)
 {
   ErrnoStatus<Directory> dir = Directory::open_temporary();
@@ -661,7 +661,7 @@ TEST(DiskWriterTest, WritesFailAfterWriterError)
   ASSERT_FALSE(removed);
   EXPECT_EQ(removed.error(), DBCode::kIO);
   EXPECT_FALSE(static_cast<bool>(s.dw.sync()));
-  EXPECT_EQ(s.dw.bytes_buffered(), 0U);
+  EXPECT_TRUE(s.dw.failed());
 }
 
 TEST_F(DatabaseTest, SyncAndLoad)
