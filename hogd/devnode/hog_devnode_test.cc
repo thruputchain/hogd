@@ -2578,59 +2578,65 @@ TEST(HogDevnode, ViewGatewayViewsCommittedBootstrapWallet)
   expect_clean_exit(process);
 }
 
-// The trace of the frame a bootstrap wallet invokes in its first Invoke.
-InvocationFrameTrace const *
-first_child_trace(InvocationFrameTrace const &trace)
-{
-  for (SyscallTrace const &call : trace.system_calls) {
-    if (call.body.syscall_number() == SyscallNo::kInvoke &&
-        call.body.invoke().outputs && call.body.invoke().outputs->child_trace) {
-      return &*call.body.invoke().outputs->child_trace;
+// Traces of views run through a hog-devnode's view gateway.
+class HogDevnodeViewTraceTest : public ::testing::Test {
+protected:
+  // The trace of the frame a bootstrap wallet invokes in its first Invoke.
+  static InvocationFrameTrace const *
+  first_child_trace(InvocationFrameTrace const &trace)
+  {
+    for (SyscallTrace const &call : trace.system_calls) {
+      if (call.body.syscall_number() == SyscallNo::kInvoke &&
+          call.body.invoke().outputs &&
+          call.body.invoke().outputs->child_trace) {
+        return &*call.body.invoke().outputs->child_trace;
+      }
     }
+    return nullptr;
   }
-  return nullptr;
-}
 
-// Views a bootstrap wallet transferring `amount` of the native token to the
-// faucet.
-ViewGatewayResult
-trace_native_transfer_view(Readiness const &readiness, int128_t amount)
-{
-  auto client = create_client<ViewGateway1>(readiness.view_gateway.host,
-                                            readiness.view_gateway.port,
-                                            /*retry=*/true)()
-                    .value();
-  using wallet_meta = ContractTraitMeta<default_wallet::DefaultWallet>;
-  using erc20_meta = ContractTraitMeta<itc_erc20::ERC20>;
-  auto const accounts =
-      build_local_bootstrap_account_artifact(fixture_config(1)).accounts;
-  TransactionViewQuery query{
-      .invocation =
-          Invocation{
-              .invoked_address = accounts[1].address,
-              .entrypoint = wallet_meta::entrypoint<u8"execute">(),
-              .gas_limit = GasAmount{10'000'000},
-              .calldata = wallet_meta::make_calldata<u8"execute">(
-                  x23::Vec<x23::Vec<uint8_t, 4294967295>, 16>{},
-                  x23::Vec<default_wallet::WalletCall, UINT32_MAX>{
-                      default_wallet::WalletCall{
-                          .target = kNativeTokenContractAddress,
-                          .entrypoint = erc20_meta::entrypoint<u8"transfer">(),
-                          .gas_limit = 1'000'000,
-                          .calldata = erc20_meta::make_calldata<u8"transfer">(
-                              accounts[0].address, make_erc20_amount(amount)),
-                      }}),
-          },
-      .parent_address = {},
-      .auth_claim = native_account_auth_claim(),
-      .forwarded_tokens = {},
-      .invoke_flags = {},
-      .block_timepoint = view_timepoint_now(),
-  };
-  return client.viewgateway_view(query)();
-}
+  // Views a bootstrap wallet transferring `amount` of the native token to the
+  // faucet.
+  static ViewGatewayResult
+  trace_native_transfer_view(Readiness const &readiness, int128_t amount)
+  {
+    auto client = create_client<ViewGateway1>(readiness.view_gateway.host,
+                                              readiness.view_gateway.port,
+                                              /*retry=*/true)()
+                      .value();
+    using wallet_meta = ContractTraitMeta<default_wallet::DefaultWallet>;
+    using erc20_meta = ContractTraitMeta<itc_erc20::ERC20>;
+    auto const accounts =
+        build_local_bootstrap_account_artifact(fixture_config(1)).accounts;
+    TransactionViewQuery query{
+        .invocation =
+            Invocation{
+                .invoked_address = accounts[1].address,
+                .entrypoint = wallet_meta::entrypoint<u8"execute">(),
+                .gas_limit = GasAmount{10'000'000},
+                .calldata = wallet_meta::make_calldata<u8"execute">(
+                    x23::Vec<x23::Vec<uint8_t, 4294967295>, 16>{},
+                    x23::Vec<default_wallet::WalletCall, UINT32_MAX>{
+                        default_wallet::WalletCall{
+                            .target = kNativeTokenContractAddress,
+                            .entrypoint =
+                                erc20_meta::entrypoint<u8"transfer">(),
+                            .gas_limit = 1'000'000,
+                            .calldata = erc20_meta::make_calldata<u8"transfer">(
+                                accounts[0].address, make_erc20_amount(amount)),
+                        }}),
+            },
+        .parent_address = {},
+        .auth_claim = native_account_auth_claim(),
+        .forwarded_tokens = {},
+        .invoke_flags = {},
+        .block_timepoint = view_timepoint_now(),
+    };
+    return client.viewgateway_view(query)();
+  }
+};
 
-TEST(HogDevnode, ViewGatewayTracesNestedCall)
+TEST_F(HogDevnodeViewTraceTest, TracesNestedCall)
 {
   HogDevnodeProcess process = HogDevnodeProcess::start({
       "--fixture-accounts",
@@ -2659,7 +2665,7 @@ TEST(HogDevnode, ViewGatewayTracesNestedCall)
   expect_clean_exit(process);
 }
 
-TEST(HogDevnode, ViewGatewayTracesFailedNestedCall)
+TEST_F(HogDevnodeViewTraceTest, TracesFailedNestedCall)
 {
   HogDevnodeProcess process = HogDevnodeProcess::start({
       "--fixture-accounts",
