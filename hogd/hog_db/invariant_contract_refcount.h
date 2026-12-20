@@ -1,7 +1,6 @@
 #pragma once
 
 #include <cstddef>
-#include <optional>
 #include <span>
 #include <unordered_map>
 
@@ -33,11 +32,11 @@ private:
     int64_t refcount = 0;
   };
 
-  // The code hash a metadata row names, or nullopt for no row.
-  static std::optional<SHA256Hash>
-  deployed_hash(HogDbStatus<DBItem> const &item);
-  // The count a refcount row holds, or 0 for no row.
-  static uint64_t refcount(HogDbStatus<DBItem> const &item);
+  // The code hash a metadata row names, or the item's error (kNotFound for no
+  // row).
+  static HogDbStatus<SHA256Hash> deployed_hash(HogDbStatus<DBItem> const &item);
+  // The count a refcount row holds, or the item's error.
+  static HogDbStatus<uint64_t> refcount(HogDbStatus<DBItem> const &item);
 
   x23::MVar<std::unordered_map<SHA256Hash, Entry, SipHash24Hasher>> entries_;
 };

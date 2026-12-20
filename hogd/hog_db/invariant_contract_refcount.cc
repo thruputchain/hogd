@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <cstddef>
 #include <iterator>
-#include <optional>
 #include <span>
 
 #include "contract.hh"
@@ -48,9 +47,6 @@ ContractRefcountInvariant::log_item_change(std::span<const std::byte> key,
   {
     auto old_hash = deployed_hash(before);
     auto new_hash = deployed_hash(after);
-    if (old_hash == new_hash) {
-      return;
-    }
     entries_.with([&](auto &entries) {
       if (old_hash) {
         entries[*old_hash].deployments -= 1;
@@ -68,8 +64,10 @@ ContractRefcountInvariant::log_item_change(std::span<const std::byte> key,
     CHECK_EQ(key.size(), hash.size() + 1);
     std::ranges::copy(key.subspan(1),
                       std::begin(std::as_writable_bytes(std::span(hash))));
-    // The unsigned difference wraps to the signed change in the count.
-    auto delta = static_cast<int64_t>(refcount(after) - refcount(before));
+    // No row is a count of 0. The unsigned difference wraps to the signed
+    // change in the count.
+    auto delta = static_cast<int64_t>(refcount(after).value_or(0) -
+                                      refcount(before).value_or(0));
     entries_.with([&](auto &entries) { entries[hash].refcount += delta; });
     return;
   }
@@ -78,28 +76,24 @@ ContractRefcountInvariant::log_item_change(std::span<const std::byte> key,
   }
 }
 
-std::optional<SHA256Hash>
+HogDbStatus<SHA256Hash>
 ContractRefcountInvariant::deployed_hash(HogDbStatus<DBItem> const &item)
 {
   if (!item) {
-    CHECK(item.error() == HogDbCode::kNotFound);
-    return std::nullopt;
+    return item.error();
   }
   DeployedContractHash deployed{};
   x23::deserialize(&deployed, x23::BufViewEnd(item->value));
   return deployed.hash;
 }
 
-uint64_t
+HogDbStatus<uint64_t>
 ContractRefcountInvariant::refcount(HogDbStatus<DBItem> const &item)
 {
   if (!item) {
-    CHECK(item.error() == HogDbCode::kNotFound);
-    return 0;
+    return item.error();
   }
-  auto count = contract_refcount_from_item(item->type, item->value);
-  CHECK(count.has_value());
-  return *count;
+  return contract_refcount_from_item(item->type, item->value);
 }
 
 } // namespace hogd
