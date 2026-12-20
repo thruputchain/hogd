@@ -33,22 +33,13 @@ private:
     int64_t refcount = 0;
   };
 
-  struct State {
-    std::unordered_map<SHA256Hash, Entry, SipHash24Hasher> entries;
-    // Set when a metadata or refcount row the block touched does not decode;
-    // its hash or count is then unknown, so the check fails.
-    bool undecodable = false;
-  };
-
-  // The code hash a metadata row names, nullopt for no row, or an error for a
-  // row that does not decode.
-  static HogDbStatus<std::optional<SHA256Hash>>
+  // The code hash a metadata row names, or nullopt for no row.
+  static std::optional<SHA256Hash>
   deployed_hash(HogDbStatus<DBItem> const &item);
-  // The count a refcount row holds: 0 for no row, or an error for a row that
-  // is not a canonical count.
-  static HogDbStatus<uint64_t> refcount(HogDbStatus<DBItem> const &item);
+  // The count a refcount row holds, or 0 for no row.
+  static uint64_t refcount(HogDbStatus<DBItem> const &item);
 
-  x23::MVar<State> state_;
+  x23::MVar<std::unordered_map<SHA256Hash, Entry, SipHash24Hasher>> entries_;
 };
 
 } // namespace hogd

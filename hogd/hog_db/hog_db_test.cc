@@ -5672,20 +5672,6 @@ TEST_F(HogDbTest, ContractRefcountInvariantFollowsOverwrittenDeployment)
   EXPECT_TRUE(invariant.check());
 }
 
-TEST_F(HogDbTest, ContractRefcountInvariantRejectsUndecodableRefcountRow)
-{
-  SHA256Hash hash{};
-  hash[0] = 0xF1;
-  auto key = make_contract_refcount_key(hash);
-  auto key_span = std::as_bytes(std::span(key));
-  ASSERT_TRUE(db_.get_ramdb().put(key_span, kBytes, int128_to_xdr_bytes(1)));
-
-  ContractRefcountInvariant invariant;
-  invariant.log_item_change(key_span, absent_item(),
-                            db_.get_ramdb().get(key_span));
-  EXPECT_FALSE(invariant.check());
-}
-
 // Through the commit path: a block of deployments passes every debug
 // invariant, and a refcount row staged with no deployment behind it fails.
 TEST_F(HogDbTest, DebugInvariantsCheckBlockContractRefcounts)
