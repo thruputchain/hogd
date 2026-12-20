@@ -179,6 +179,8 @@ ConsoleLogger::flush() noexcept
   std::cerr.flush();
 }
 
+// The JSON envelope allocates, so running out of memory here terminates.
+// NOLINTBEGIN(bugprone-exception-escape)
 void
 JsonConsoleLogger::vlog(LogLevel level, std::string_view fmt,
                         const std::source_location &loc,
@@ -218,6 +220,7 @@ JsonConsoleLogger::vlog(LogLevel level, std::string_view fmt,
 
   std::osyncstream(std::cerr) << buf;
 }
+// NOLINTEND(bugprone-exception-escape)
 
 void
 JsonConsoleLogger::flush() noexcept

@@ -147,9 +147,9 @@ inline std::string_view
 source_basename(std::string_view path)
 {
   size_t pos = path.rfind('/');
-  if (pos == std::string_view::npos)
-    return path;
-  return path.substr(pos + 1);
+  if (pos != std::string_view::npos)
+    path.remove_prefix(pos + 1);
+  return path;
 }
 
 template<LogLevel Level>
