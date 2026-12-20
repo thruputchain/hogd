@@ -1315,9 +1315,15 @@ TEST_F(ViewGatewayBatchTest, PublicBatchStopsWhenBudgetExpiresAfterFirstCall)
                          framework_.get_event_exec_port());
   x23::Defer cleanup([&] { gateway.shut_down(); });
   stop_refresh_worker(gateway);
-  // Open the snapshot outside the budget, reading the second call's key so the
-  // first call still misses the cache.
-  ASSERT_EQ(gateway.viewgateway_view(batch().calls[1])().outcome(),
+  // Open the snapshot outside the budget, reading a key neither call reads so
+  // both calls still miss the cache.
+  auto warm = batch().calls[1];
+  warm.invocation =
+      ContractTraitClient<view_gateway_test::ViewGatewayTest>(kAddr)
+          .make_invocation<u8"read_value">(
+              10'000'000,
+              NativeContractTestFramework::make_storage_key("warm"));
+  ASSERT_EQ(gateway.viewgateway_view(warm)().outcome(),
             ViewGatewayOutcome::ViewGatewayOk);
   constexpr std::uint32_t kBudgetMillis = 5000;
   std::vector<std::size_t> calls;
