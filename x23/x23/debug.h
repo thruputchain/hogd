@@ -3,13 +3,11 @@
 #pragma once
 
 #include <atomic>
-#include <cstddef>
 #include <cstdio>
 #include <exception>
 #include <format>
 #include <map>
 #include <source_location>
-#include <span>
 #include <string>
 #include <string_view>
 #include <unistd.h>
@@ -29,64 +27,6 @@ std::string vformat_line(std::string_view prefix, std::string_view fmt,
 // Like vformat_log_msg but add the program name at the beginning.
 std::string vformat_logline(std::string_view prefix, std::string_view fmt,
                             std::format_args args);
-
-// Formats text into caller-provided storage without allocating.  Text
-// that does not fit is dropped and marked with "...".
-class FormatBuf {
-  static constexpr std::string_view kCut = "...";
-
-  struct Out {
-    using difference_type = std::ptrdiff_t;
-    FormatBuf *buf;
-    Out &operator*() noexcept { return *this; }
-    Out &operator++() noexcept { return *this; }
-    Out operator++(int) noexcept { return *this; }
-    Out &operator=(char c) noexcept
-    {
-      // Leave room for kCut and a newline.
-      if (buf->len_ + kCut.size() + 1 < buf->storage_.size())
-        buf->storage_[buf->len_++] = c;
-      else
-        buf->cut_ = true;
-      return *this;
-    }
-  };
-
-  std::span<char> storage_;
-  size_t len_ = 0;
-  bool cut_ = false;
-
-public:
-  template<size_t N> requires (N > kCut.size() + 1)
-  explicit FormatBuf(char (&storage)[N]) noexcept : storage_(storage)
-  {}
-
-  void vformat(std::string_view fmt, std::format_args args) noexcept
-  {
-    std::vformat_to(Out{this}, fmt, args);
-  }
-  template<typename... Args>
-  void format(std::format_string<Args...> fmt, Args &&...args) noexcept
-  {
-    vformat(fmt.get(), std::make_format_args(args...));
-  }
-
-  std::string_view text() noexcept
-  {
-    size_t n = len_;
-    if (cut_)
-      n += kCut.copy(storage_.data() + n, kCut.size());
-    return {storage_.data(), n};
-  }
-
-  // text() followed by a newline.
-  std::string_view line() noexcept
-  {
-    size_t n = text().size();
-    storage_[n] = '\n';
-    return {storage_.data(), n + 1};
-  }
-};
 
 // Replace instances of "%n" for various characters 'n' with a
 // substitution string.  "%%" is replaced with "%".

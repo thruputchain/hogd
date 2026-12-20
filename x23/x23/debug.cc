@@ -256,29 +256,23 @@ void
 do_panic(std::string_view fmt, std::format_args args,
          std::source_location sloc) noexcept
 {
-  // Report the panic before anything that allocates.
-  char storage[4096];
-  FormatBuf head(storage);
-  const std::string &prog = getprogname();
-  head.format("{}{}PANIC: ", prog, prog.empty() ? "" : ":");
-  head.vformat(fmt, args);
-  head.format("\n  in {}\n  function {}\n  at  {}:{}", getprogpath(),
-              sloc.function_name(), sloc.file_name(), sloc.line());
-  auto report = [](std::string_view s) {
-    write(2, s.data(), s.size());
-    if (int fd = debug.fd(); fd != 2 && fd != -1)
-      write(fd, s.data(), s.size());
-  };
-  report(head.line());
-
-  std::string msg;
+  std::string msg = getprogname();
+  if (!msg.empty())
+    msg += ":PANIC: ";
+  else
+    msg += "PANIC: ";
+  uvformat_to(&msg, fmt, args);
+  uformat_to(&msg, "\n  in {}\n  function {}\n  at  {}:{}\n", getprogpath(),
+             sloc.function_name(), sloc.file_name(), sloc.line());
   if (auto cmd = cmdline(); !cmd.empty())
     uformat_to(&msg, "  Command line:\n    {}\n", cmd);
   if (auto st = stacktrace(4); !st.empty()) {
     msg += "  Stack trace:\n";
     msg += st;
   }
-  report(msg);
+  write(2, msg.data(), msg.size());
+  if (int fd = debug.fd(); fd != 2 && fd != -1)
+    write(fd, msg.data(), msg.size());
   panicking_flag = true;
   signal_handler(SIGUSR1);
   // Give signal handlers a chance to report debug info.

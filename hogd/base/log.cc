@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cerrno>
 #include <chrono>
 #include <cstddef>
@@ -9,6 +10,7 @@
 #include <iostream>
 #include <memory>
 #include <source_location>
+#include <span>
 #include <string>
 #include <string_view>
 #include <syncstream>
@@ -23,7 +25,6 @@
 #include "hogd/base/json.h"
 #include "hogd/base/log.h"
 #include "hogd/base/time.h"
-#include "x23/debug.h"
 
 namespace hogd {
 
@@ -80,6 +81,70 @@ public:
 #endif // NDEBUG
 
 thread_local char log_storage[16 * 1024];
+
+// Formats text into caller-provided storage without allocating.  Text
+// that does not fit is dropped and marked with "...".
+class FormatBuf {
+  static constexpr std::string_view kCut = "...";
+
+  struct Out {
+    using difference_type = std::ptrdiff_t;
+    FormatBuf *buf;
+    Out &operator*() noexcept { return *this; }
+    Out &operator++() noexcept { return *this; }
+    Out operator++(int) noexcept { return *this; }
+    Out &operator=(char c) noexcept
+    {
+      // Leave room for kCut and a newline.
+      if (buf->len_ + kCut.size() + 1 < buf->storage_.size()) {
+        buf->storage_[buf->len_++] = c;
+      }
+      else {
+        buf->cut_ = true;
+      }
+      return *this;
+    }
+  };
+
+  std::span<char> storage_;
+  std::size_t len_ = 0;
+  bool cut_ = false;
+
+public:
+  template<std::size_t N> requires (N > kCut.size() + 1)
+  explicit FormatBuf(char (&storage)[N]) noexcept : storage_(storage)
+  {}
+
+  // Log format strings are checked at compile time.
+  // NOLINTNEXTLINE(bugprone-exception-escape)
+  void vformat(std::string_view fmt, std::format_args args) noexcept
+  {
+    std::vformat_to(Out{this}, fmt, args);
+  }
+  template<typename... Args>
+  void format(std::format_string<Args...> fmt, Args &&...args) noexcept
+  {
+    vformat(fmt.get(), std::make_format_args(args...));
+  }
+
+  std::string_view text() noexcept
+  {
+    std::size_t n = len_;
+    if (cut_) {
+      std::ranges::copy(kCut, storage_.data() + n);
+      n += kCut.size();
+    }
+    return {storage_.data(), n};
+  }
+
+  // text() followed by a newline.
+  std::string_view line() noexcept
+  {
+    std::size_t n = text().size();
+    storage_[n] = '\n';
+    return {storage_.data(), n + 1};
+  }
+};
 
 constexpr std::string_view
 log_level_to_string(LogLevel level)
@@ -147,7 +212,7 @@ ConsoleLogger::vlog(LogLevel level, std::string_view fmt,
   std::string_view filename = detail::source_basename(loc.file_name());
 
   // Literal escapes, since ansi_color() returns a std::string.
-  x23::FormatBuf buf(log_storage);
+  FormatBuf buf(log_storage);
   buf.format("\e[1m{}\e[0;34m[{:02}{:02} {:02}:{:02}:{:02} {}:{}]\e[0m ",
              log_level_to_char(level), utc.month, utc.day, utc.hours,
              utc.minutes, utc.seconds, filename, loc.line());
@@ -201,7 +266,7 @@ JsonConsoleLogger::vlog(LogLevel level, std::string_view fmt,
   // TODO(mm): this is a JSON envelope around the existing printf-style log
   // message. Should be a structured-field logging API once real user workflows
   // identify which fields need first-class filtering.
-  x23::FormatBuf message(log_storage);
+  FormatBuf message(log_storage);
   message.vformat(fmt, args);
 
   std::string buf;

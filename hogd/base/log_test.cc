@@ -8,8 +8,6 @@
 #include <gtest/gtest.h>
 
 #include "hogd/base/test_support/alloc_fault.h"
-#include "x23/debug.h"
-#include "x23/progname.h"
 #include "x23/tests/death_test.h"
 
 namespace hogd {
@@ -57,22 +55,6 @@ TEST(LogTest, PanicReportsWithoutAllocating)
         panic("panic while allocation fails");
       },
       "panic while allocation fails");
-#endif
-}
-
-TEST(LogTest, X23PanicReportsWithoutAllocating)
-{
-#if HOGD_SANITIZER_OWNS_OPERATOR_NEW
-  GTEST_SKIP() << "the sanitizer runtime owns operator new";
-#else
-  // getprogname() allocates only on its first call.
-  static_cast<void>(x23::getprogname());
-  X23_EXPECT_DEATH(
-      {
-        test::ScopedAllocationFailure fail_next_allocation(0);
-        x23::panic("x23 panic while allocation fails");
-      },
-      "PANIC: x23 panic while allocation fails");
 #endif
 }
 
