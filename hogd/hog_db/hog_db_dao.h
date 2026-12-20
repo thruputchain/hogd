@@ -593,11 +593,9 @@ public:
           std::make_unique<ShardOwnershipInvariant>(identity));
     }
     invariants_.push_back(std::make_unique<NativeTokenAgeInvariant>());
-    // Refcount and metadata rows for one hash can be on different shards, so
-    // a shard checks its own rows only when it is the only shard.
-    if (identity.total_shards == 1) {
-      invariants_.push_back(std::make_unique<ContractRefcountInvariant>());
-    }
+    // Unconditional: once metadata and refcount rows split across shards, a
+    // shard sees only one side of this check, and it fails so that we notice.
+    invariants_.push_back(std::make_unique<ContractRefcountInvariant>());
   }
 
   void clear_invariants() { invariants_.clear(); }
