@@ -31,8 +31,7 @@ std::string vformat_logline(std::string_view prefix, std::string_view fmt,
                             std::format_args args);
 
 // Formats text into caller-provided storage without allocating.  Text
-// that does not fit is dropped and marked with "...".  A format error
-// terminates, as format strings are checked at compile time.
+// that does not fit is dropped and marked with "...".
 class FormatBuf {
   static constexpr std::string_view kCut = "...";
 
@@ -58,7 +57,9 @@ class FormatBuf {
   bool cut_ = false;
 
 public:
-  explicit FormatBuf(std::span<char> storage) noexcept : storage_(storage) {}
+  template<size_t N> requires (N > kCut.size() + 1)
+  explicit FormatBuf(char (&storage)[N]) noexcept : storage_(storage)
+  {}
 
   void vformat(std::string_view fmt, std::format_args args) noexcept
   {

@@ -264,10 +264,12 @@ do_panic(std::string_view fmt, std::format_args args,
   head.vformat(fmt, args);
   head.format("\n  in {}\n  function {}\n  at  {}:{}", getprogpath(),
               sloc.function_name(), sloc.file_name(), sloc.line());
-  std::string_view line = head.line();
-  write(2, line.data(), line.size());
-  if (int fd = debug.fd(); fd != 2 && fd != -1)
-    write(fd, line.data(), line.size());
+  auto report = [](std::string_view s) {
+    write(2, s.data(), s.size());
+    if (int fd = debug.fd(); fd != 2 && fd != -1)
+      write(fd, s.data(), s.size());
+  };
+  report(head.line());
 
   std::string msg;
   if (auto cmd = cmdline(); !cmd.empty())
@@ -276,9 +278,7 @@ do_panic(std::string_view fmt, std::format_args args,
     msg += "  Stack trace:\n";
     msg += st;
   }
-  write(2, msg.data(), msg.size());
-  if (int fd = debug.fd(); fd != 2 && fd != -1)
-    write(fd, msg.data(), msg.size());
+  report(msg);
   panicking_flag = true;
   signal_handler(SIGUSR1);
   // Give signal handlers a chance to report debug info.

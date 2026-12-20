@@ -1,4 +1,3 @@
-#include <array>
 #include <cerrno>
 #include <chrono>
 #include <cstddef>
@@ -80,7 +79,7 @@ public:
 };
 #endif // NDEBUG
 
-thread_local std::array<char, 16 * 1024> log_storage;
+thread_local char log_storage[16 * 1024];
 
 constexpr std::string_view
 log_level_to_string(LogLevel level)
