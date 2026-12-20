@@ -1990,11 +1990,12 @@ TEST(ScalableMapDeathTest, ThrowAfterLogAppendIsNotCommitted)
   const std::string new_value = "new";
   auto bytes = [](const std::string &s) { return std::as_bytes(std::span(s)); };
   auto check = [&](const std::function<DBStatus<void>(ScalableMap &)> &change) {
+    constexpr size_t kHeap = 16 * kLogletRegionSize;
     ErrnoStatus<Directory> dir = Directory::open_temporary();
     ASSERT_TRUE(static_cast<bool>(dir));
     X23_EXPECT_DEATH(
         {
-          MapStack s(*dir, 16 * kLogletRegionSize, /*mutex_order=*/0,
+          MapStack s(*dir, kHeap, /*mutex_order=*/0,
                      /*bucket_order=*/0);
           s.dw.init(0, "{}.log", std::numeric_limits<size_t>::max());
           if (!s.map.put(bytes(key), 0, bytes(old_value)) || !s.dw.sync())
@@ -2012,7 +2013,7 @@ TEST(ScalableMapDeathTest, ThrowAfterLogAppendIsNotCommitted)
         },
         "mutation callback threw after the log append");
 
-    MapStack s(*dir, 16 * kLogletRegionSize, /*mutex_order=*/0,
+    MapStack s(*dir, kHeap, /*mutex_order=*/0,
                /*bucket_order=*/0);
     DiskReader reader(*s.la, s.map);
     ASSERT_TRUE(static_cast<bool>(reader.load(*dir)));

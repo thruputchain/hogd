@@ -207,7 +207,7 @@ ScalableMap::put(std::span<const std::byte> key, uint8_t type,
       // ongoing snapshot, make sure the snapshot gets a copy of the item.
       // This must be done under the bucket lock because we must ensure the
       // snapshotter doesn't copy an old value for this key into the snapshot.
-      notify_mutation(*bu);
+      notify_mutation(ul, *bu);
 
       // Is the item size unchanged? Update in place.
       if ((*bu)->get_value().size() == val.size()) {
@@ -251,7 +251,7 @@ ScalableMap::remove(std::span<const std::byte> key)
     if ((*bu)->get_key() == key) {
       // See comment in put(). Forwards the item to an ongoing snapshot
       // that should include it before removing it.
-      notify_mutation(*bu);
+      notify_mutation(ul, *bu);
 
       unlink(bu);
       counter_dec(cnt);
@@ -433,8 +433,11 @@ ScalableMap::modify_locked(
 // panic() is not noexcept; a throw while it formats still terminates.
 // NOLINTNEXTLINE(bugprone-exception-escape)
 void
-ScalableMap::notify_mutation(ItemHeader *item) noexcept
+ScalableMap::notify_mutation(
+    [[maybe_unused]] const std::unique_lock<std::mutex> &bucket_lock,
+    ItemHeader *item) noexcept
 {
+  assert(bucket_lock.owns_lock());
   if (!mutation_cb_)
     return;
   try {
