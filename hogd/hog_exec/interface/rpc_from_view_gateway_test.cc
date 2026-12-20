@@ -1317,8 +1317,9 @@ TEST_F(ViewGatewayBatchTest, PublicBatchStopsWhenBudgetExpiresAfterFirstCall)
   stop_refresh_worker(gateway);
   // The budget runs from receipt, so it also pays for opening the view
   // snapshot. Open it now, so a slow (e.g. TSAN) build cannot spend the whole
-  // budget before the first call reaches the database.
-  ASSERT_EQ(gateway.viewgateway_view(make_read_query())().outcome(),
+  // budget before the first call reaches the database. Warm it with the second
+  // call's key, so the first call's read still misses the snapshot cache.
+  ASSERT_EQ(gateway.viewgateway_view(batch().calls[1])().outcome(),
             ViewGatewayOutcome::ViewGatewayOk);
   constexpr std::uint32_t kBudgetMillis = 5000;
   std::vector<std::size_t> calls;
