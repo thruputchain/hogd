@@ -75,10 +75,7 @@ ContractRefcountInvariant::log_item_change(std::span<const std::byte> key,
   {
     // Refcount rows are keyed (kContractRefcount || code hash).
     SHA256Hash hash{};
-    if (key.size() != hash.size() + 1) {
-      state_.with([](State &state) { state.undecodable = true; });
-      return;
-    }
+    CHECK_EQ(key.size(), hash.size() + 1);
     std::ranges::copy(key.subspan(1),
                       std::begin(std::as_writable_bytes(std::span(hash))));
     auto old_count = refcount(before);
