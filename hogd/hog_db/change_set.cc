@@ -78,6 +78,8 @@ ChangeSet::reserve(size_t n)
 LtHash16
 ChangeSet::close()
 {
+  // Hash deltas were computed inline during put()/remove(), one per thread.
+  // Merge all per-thread deltas into a single result.
   LtHash16 delta;
   auto ul = hash_delta_.lock_threads();
   hash_delta_.for_each(ul,
