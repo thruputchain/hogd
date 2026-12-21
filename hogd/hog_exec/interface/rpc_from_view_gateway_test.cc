@@ -1315,13 +1315,25 @@ TEST_F(ViewGatewayBatchTest, PublicBatchStopsWhenBudgetExpiresAfterFirstCall)
                          framework_.get_event_exec_port());
   x23::Defer cleanup([&] { gateway.shut_down(); });
   stop_refresh_worker(gateway);
+  // Open the snapshot outside the budget, reading a key neither call reads so
+  // both calls still miss the cache.
+  auto warm = batch().calls[1];
+  warm.invocation =
+      ContractTraitClient<view_gateway_test::ViewGatewayTest>(kAddr)
+          .make_invocation<u8"read_value">(
+              10'000'000,
+              NativeContractTestFramework::make_storage_key("warm"));
+  ASSERT_EQ(gateway.viewgateway_view(warm)().outcome(),
+            ViewGatewayOutcome::ViewGatewayOk);
+  constexpr std::uint32_t kBudgetMillis = 5000;
   std::vector<std::size_t> calls;
   proxy.impl()->before_read = [&](BlockID, AddressAndKey const &key) {
     if (key ==
         NativeContractTestFramework::make_contract_data_addrkey(kAddr,
                                                                 "test_key")) {
       calls.push_back(0);
-      std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+      std::this_thread::sleep_for(
+          std::chrono::milliseconds(kBudgetMillis + 100));
     }
     else if (key == NativeContractTestFramework::make_contract_data_addrkey(
                         kAddr, "other_key")) {
@@ -1329,7 +1341,7 @@ TEST_F(ViewGatewayBatchTest, PublicBatchStopsWhenBudgetExpiresAfterFirstCall)
     }
   };
   auto query = batch();
-  query.budget_millis = 1000;
+  query.budget_millis = kBudgetMillis;
   auto result = gateway.viewgateway_view_batch(query)();
   EXPECT_EQ(result.outcome(),
             ViewGatewayBatchOutcome::ViewGatewayBatchDeadlineExceeded);
