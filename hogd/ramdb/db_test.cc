@@ -976,9 +976,8 @@ TEST_F(DatabaseTest, TruncateThenCommitAcrossLogFiles)
   truncate_then_commit(1);
 }
 
-// A writer that starts the next log file without truncating an uncommitted tail
-// strands the tail in a file that is no longer the last. Nothing in it was
-// committed, so check() passes and open() drops it.
+// Nothing in a tail stranded before the next log file was committed, so check()
+// passes and open() drops it.
 TEST_F(DatabaseTest, RecoveryDropsTailStrandedBeforeNextLogFile)
 {
   constexpr uint64_t kLatest = std::numeric_limits<uint64_t>::max();
