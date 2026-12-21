@@ -976,6 +976,46 @@ TEST_F(DatabaseTest, TruncateThenCommitAcrossLogFiles)
   truncate_then_commit(1);
 }
 
+// A writer that starts the next log file without truncating an uncommitted tail
+// strands the tail in a file that is no longer the last. Nothing in it was
+// committed, so check() passes and open() drops it.
+TEST_F(DatabaseTest, RecoveryDropsTailStrandedBeforeNextLogFile)
+{
+  constexpr uint64_t kLatest = std::numeric_limits<uint64_t>::max();
+  db_.reset();
+  ASSERT_TRUE(dir_.unlink_all());
+  // A 1-byte threshold starts a new log file for every commit.
+  constexpr size_t kFilePerCommit = 1;
+  ASSERT_TRUE(open_db(kLatest, kFilePerCommit));
+  uint64_t lsn = 0;
+  ASSERT_NO_FATAL_FAILURE(sync_n(2, lsn));
+  db_.reset();
+
+  // 0.log gets LSN 1's records from 1.log, without their commit record.
+  const off_t committed_size = dir_.stat("0.log").value().st_size;
+  {
+    constexpr off_t kCommitRecordBytes = sizeof(ItemHeader) + sizeof(uint32_t);
+    std::vector<std::byte> tail(static_cast<size_t>(
+        dir_.stat("1.log").value().st_size - kCommitRecordBytes));
+    ErrnoStatus<File> src = dir_.openat("1.log", O_RDONLY);
+    ASSERT_TRUE(static_cast<bool>(src));
+    ASSERT_TRUE(static_cast<bool>(read_full(*src, std::span(tail))));
+    ErrnoStatus<File> dst = dir_.openat("0.log", O_WRONLY | O_APPEND);
+    ASSERT_TRUE(static_cast<bool>(dst));
+    ASSERT_TRUE(
+        static_cast<bool>(write_full(*dst, std::span<const std::byte>(tail))));
+  }
+
+  const size_t heap_size =
+      Database::estimate_heap_size(kInsertions * 2, kKeySize, kValueSize);
+  DBStatus<uint64_t> checked = Database::check(dir_.get_path(), heap_size);
+  ASSERT_TRUE(checked) << checked.error();
+  EXPECT_EQ(*checked, lsn);
+  ASSERT_TRUE(static_cast<bool>(open_db(kLatest, kFilePerCommit)));
+  check_integrity();
+  EXPECT_EQ(dir_.stat("0.log").value().st_size, committed_size);
+}
+
 // The target is the end of 0-2.snap, so the load reads no record of 0.log.
 // The truncation must still cut LSNs 2-4 from 0.log and delete 2-3.snap.
 TEST_F(DatabaseTest, TruncateAtSnapshotEnd)
