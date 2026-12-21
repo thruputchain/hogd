@@ -8,7 +8,6 @@
 #include <mutex>
 #include <optional>
 #include <span>
-#include <sys/socket.h>
 #include <utility>
 
 // generated x23 headers
@@ -32,7 +31,6 @@
 #include "types.hh"
 
 #include "hogd/base/log.h"
-#include "hogd/base/status.h"
 #include "hogd/base/types.h"
 #include "hogd/base/xdr_util.h" // IWYU pragma: keep
 #include "hogd/container/merkle/hex_array.h"
@@ -350,19 +348,6 @@ HogDbSchedRpc::dbsched_close_snapshot(BlockID id) // NOLINT
                                 ctx_.get_tip().default_wallet);
   return ret;
 }
-
-namespace {
-
-template<typename T> requires std::is_trivially_copyable_v<T>
-inline ErrnoStatus<void>
-sys_getsockname(int sockfd, T &val)
-{
-  socklen_t len = sizeof(val); // NOLINT(misc-include-cleaner)
-  return make_errno_status<void>(
-      getsockname(sockfd, reinterpret_cast<sockaddr *>(&val), &len));
-}
-
-} // namespace
 
 x23::Async<DbSchedResult>
 HogDbSchedRpc::dbsched_load_genesis_configuration(
