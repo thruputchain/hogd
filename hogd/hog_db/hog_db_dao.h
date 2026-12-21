@@ -538,7 +538,6 @@ make_retrocausal_queue_block_key(const ItemKey &key, uint64_t block_number)
   return ret;
 }
 
-// hogDBDAO provides a data access object (DAO) for hog_db's persistent state.
 class HogDbDAO {
 public:
   HogDbDAO() = default;
