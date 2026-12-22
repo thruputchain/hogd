@@ -2396,18 +2396,6 @@ MempoolCoordinatorRpc::schedulercoord_validate_block(
               "decode nomination batches");
           co_return;
         }
-        if (input.block_height == 1 &&
-            (input.transactions.signed_hash.segment_tokens.size() > 1 ||
-             input.transactions.nondeterministic_data.segment_tokens.size() >
-                 1 ||
-             std::ranges::any_of(tx_nominations, [](const auto &data) {
-               return data != NondeterministicProposalData{};
-             }))) {
-          co_await cancel_with_result(
-              SchedulerValidationOutcome::SchedulerValidationInvalid,
-              "decode nomination batches");
-          co_return;
-        }
         // Filled with each tx's [TransactionHash] as the mempool lookups
         // resolve [cache.signed_tx_hashes].
         cache.tx_hashes.resize(cache.signed_tx_hashes.size());

@@ -5682,17 +5682,6 @@ TEST(Mempool, GenesisValidationIsAtomicAndRequiresCommit)
                 .outcome(),
             SchedulerValidationOutcome::SchedulerValidationMalformed);
 
-  auto nonempty = input;
-  NondeterministicProposalData choice{};
-  choice.nondeterministic_bit_count = 1;
-  choice.nondeterministic_bits.push_back(0);
-  nonempty.transactions.nondeterministic_data =
-      t_to_parallel_batch(x23::XdrVec<NondeterministicProposalData>{choice})();
-  EXPECT_EQ(coordinator_client
-                .schedulercoord_validate_block(parent.db_tip().id, nonempty)()
-                .outcome(),
-            SchedulerValidationOutcome::SchedulerValidationInvalid);
-
   auto duplicate = ceremony_txs;
   duplicate.push_back(ceremony_txs.front());
   EXPECT_EQ(execute(duplicate).outcome(),
