@@ -540,7 +540,10 @@ InvokeTX::request_auth_data(Address const &addr,
         return HogDbError(HogDbCode::kStaleBlock);
       }
       auto const *prior_auth = prior->get_inner<PointerItem<AuthDataItem>>();
-      CHECK_PTR(prior_auth);
+      // An honest executor sends only auth deltas on an auth key.
+      if (prior_auth == nullptr) {
+        return HogDbError(HogDbCode::kInvalidExecutorBehavior);
+      }
       return AuthDataItem::with_base_of(**prior_auth);
     }
     auto row = block_.get().get_db().read_address_auth_data(addr);
