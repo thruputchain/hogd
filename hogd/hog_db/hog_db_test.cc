@@ -4816,6 +4816,47 @@ TEST_F(HogDbTest, AuthDataNarrowReturnsStaleBlockOnBaseMismatch)
   itx_a.abort();
 }
 
+// A repeat request reuses the base the transaction holds, without reading the
+// committed row again: a row rewritten underneath does not make it stale.
+TEST_F(HogDbTest, RepeatAuthDataRequestReusesHeldBase)
+{
+  Address addr = make_address(kAddress + 307);
+  ASSERT_TRUE(db_.write_address_balance(addr, 10'000'000));
+  ASSERT_TRUE(
+      db_.write_address_auth_data(addr, AddressAuthData{.required_weight =
+                                                            Weight{1}}));
+
+  PerThreadARC<BlockTX> block_tx(
+      db_, cost_model_, background_commit_worker_, 1,
+      BlockExecutionMode::kBlockExecutionModeProposal, NetworkConfigParams{});
+  ASSERT_TRUE(block_tx.try_acquire_reference());
+  InvokeTX itx(block_tx);
+
+  AuthDataChangeArgs args{};
+  args.new_required_weight = Weight{2};
+  ASSERT_TRUE(
+      itx.request_auth_data(addr, args,
+                            std::to_underlying(StorageDeltaFlags::None)));
+
+  ASSERT_TRUE(
+      db_.write_address_auth_data(addr, AddressAuthData{.required_weight =
+                                                            Weight{9}}));
+  itx.create_savepoint();
+  args.new_required_weight = Weight{3};
+  ASSERT_TRUE(
+      itx.request_auth_data(addr, args,
+                            std::to_underlying(StorageDeltaFlags::None)));
+
+  ASSERT_TRUE(itx.sync_balance_locks());
+  ASSERT_TRUE(itx.commit());
+  ASSERT_TRUE(block_tx.get().close(StorageLongHash{}));
+  ASSERT_TRUE(block_tx.get().commit());
+
+  auto row = db_.read_address_auth_data(addr);
+  ASSERT_TRUE(row.has_value());
+  EXPECT_EQ(row->required_weight, Weight{3});
+}
+
 // Regression test for #2759: a bytestring value-mismatch conflict must record
 // a DbConflictCode reason on the losing InvokeTX, in addition to returning
 // the generic kConflict error.

@@ -68,11 +68,20 @@ AuthDataItem::for_missing_row()
   return item;
 }
 
+AuthDataItem
+AuthDataItem::with_base_of(const AuthDataItem &other)
+{
+  AuthDataItem item(other.base_auth_data_);
+  item.row_exists_ = other.row_exists_;
+  return item;
+}
+
 HogDbStatus<bool>
 AuthDataItem::narrow(const AuthDataItem &auth_data_item) const
 {
   if (row_exists() != auth_data_item.row_exists() ||
-      base_auth_data() != auth_data_item.base_auth_data()) {
+      (base_auth_data_ != auth_data_item.base_auth_data_ &&
+       base_auth_data() != auth_data_item.base_auth_data())) {
     return HogDbError(HogDbCode::kStaleBlock);
   }
   return true;
@@ -114,7 +123,7 @@ AuthDataItem::introduces_duplicate_signer() const
       // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
       return pk_changes_[slot].value().get();
     }
-    return base_auth_data_.public_keys[slot].get();
+    return base_auth_data().public_keys[slot].get();
   };
 
   for (size_t slot = 0; slot < kMaxSigners; ++slot) {
