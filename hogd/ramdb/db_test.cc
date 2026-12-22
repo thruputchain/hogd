@@ -830,6 +830,30 @@ TEST_F(DatabaseTest, RecoveryRejectsGarbageTail)
   EXPECT_EQ(ret.error(), DBCode::kCorruption);
 }
 
+// Nothing writes kBig records, so recovery reports one as corruption.
+TEST_F(DatabaseTest, RecoveryRejectsBigRecord)
+{
+  insert_n(kInsertions);
+  ASSERT_TRUE(db_->sync());
+  db_.reset();
+  {
+    // The first record's storage byte.
+    ErrnoStatus<File> f = dir_.openat("0.log", O_WRONLY);
+    ASSERT_TRUE(static_cast<bool>(f));
+    const auto big = static_cast<std::byte>(ItemStorage::kBig);
+    ASSERT_TRUE(static_cast<bool>(write_full(*f, std::span(&big, 1))));
+  }
+
+  size_t heap_size =
+      Database::estimate_heap_size(kInsertions * 2, kKeySize, kValueSize);
+  DBStatus<uint64_t> checked = Database::check(dir_.get_path(), heap_size);
+  ASSERT_FALSE(checked);
+  EXPECT_EQ(checked.error(), DBCode::kCorruption);
+  DBStatus<void> ret = open_db();
+  ASSERT_FALSE(static_cast<bool>(ret));
+  EXPECT_EQ(ret.error(), DBCode::kCorruption);
+}
+
 // Database::check must not modify the files it checks: it reports the last
 // committed LSN and leaves an uncommitted tail for open() to truncate.
 TEST_F(DatabaseTest, CheckLeavesUncommittedTailInPlace)
