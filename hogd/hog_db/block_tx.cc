@@ -1,5 +1,6 @@
 #include "hogd/hog_db/block_tx.h"
 
+#include <atomic>
 #include <cassert>
 #include <exception>
 #include <mutex>
