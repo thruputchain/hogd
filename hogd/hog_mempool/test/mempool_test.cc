@@ -944,6 +944,32 @@ TEST(MempoolAuthRpc, UnregisterDrainsAdmittedCallbacks)
   unregister_thread.join();
 }
 
+TEST(MempoolAuthRpc, UnregisterDrainsThrowingCallback)
+{
+  MempoolAuthRpc auth_rpc;
+  auth_rpc.register_callback(
+      [](BlockHeight, ChunkedVector<KeyChangeBatch>) -> x23::Async<void> {
+        co_await default_threadpool().bg();
+        throw std::runtime_error("reauthentication failed");
+      },
+      [] {})();
+
+  EXPECT_THROW(auth_rpc.mempoolauth_auth_data_changed_chunk(empty_height(5))(),
+               std::runtime_error);
+
+  std::promise<void> unregister_result;
+  std::future<void> unregistered = unregister_result.get_future();
+  std::thread unregister_thread([&] {
+    auth_rpc.unregister_callback()();
+    unregister_result.set_value();
+  });
+  // On failure, returning with [unregister_thread] still joinable aborts the
+  // test instead of hanging in join().
+  ASSERT_EQ(unregistered.wait_for(std::chrono::seconds(10)),
+            std::future_status::ready);
+  unregister_thread.join();
+}
+
 // The auth server forwards consecutive heights concurrently, so a height can
 // reach the coordinator before the previous one has been applied. It waits
 // for that height instead of failing the mempool.

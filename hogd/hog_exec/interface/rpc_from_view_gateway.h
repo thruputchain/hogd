@@ -17,6 +17,7 @@
 #include "hogd/hog_exec/runtime/event_server_proxy.h"
 #include "hogd/hog_exec/runtime/item/database_proxy.h"
 #include "hogd/hog_exec/runtime/item/storage_snapshot_cache.h"
+#include "hogd/hog_exec/runtime/view/view.h"
 #include "view.hh"
 #include "view_gateway.hh"
 #include "x23/async.h"
@@ -40,8 +41,11 @@ class ViewGatewayRpc {
 public:
   using rpc_service = ViewGateway1;
 
+  // Batched views carry traces too. Only a local development node includes
+  // them.
   ViewGatewayRpc(std::string const &db_executor_address,
-                 std::string const &event_host, std::uint16_t event_exec_port);
+                 std::string const &event_host, std::uint16_t event_exec_port,
+                 View::Traces view_traces);
 
   static ViewGatewayIntroOutcome
   viewgateway_intro(ProtocolCommit const &protocol);
@@ -125,6 +129,7 @@ private:
   x23::Async<void> close_all_view_states();
   x23::Async<std::optional<std::pair<BlockID, BlockHeight>>> current_view_pin();
 
+  const View::Traces view_traces_;
   std::atomic<bool> shutdown_flag_ = false;
   std::atomic<bool> refresh_flag_ = false;
   DatabaseProxy db_proxy_;
@@ -149,8 +154,8 @@ class ViewGatewayServer : public RpcServer<ViewGatewayRpc> {
 public:
   ViewGatewayServer(std::string const &db_executor_address,
                     std::string const &event_host,
-                    std::uint16_t event_exec_port)
-    : RpcServer(db_executor_address, event_host, event_exec_port)
+                    std::uint16_t event_exec_port, View::Traces view_traces)
+    : RpcServer(db_executor_address, event_host, event_exec_port, view_traces)
   {}
 };
 
