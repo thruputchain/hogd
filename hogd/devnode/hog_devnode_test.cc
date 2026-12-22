@@ -2671,6 +2671,55 @@ TEST_F(HogDevnodeViewTraceTest, TracesNestedCall)
   expect_clean_exit(process);
 }
 
+TEST_F(HogDevnodeViewTraceTest, TracesViewWithParentAddress)
+{
+  HogDevnodeProcess process = start_devnode();
+  Readiness readiness = process.wait_for_readiness();
+
+  {
+    auto client = create_client<ViewGateway1>(readiness.view_gateway.host,
+                                              readiness.view_gateway.port,
+                                              /*retry=*/true)()
+                      .value();
+    using erc20_meta = ContractTraitMeta<itc_erc20::ERC20>;
+    auto const accounts =
+        build_local_bootstrap_account_artifact(fixture_config(1)).accounts;
+    // The wallet is the native token's caller, so it pays for the transfer.
+    TransactionViewQuery query{
+        .invocation =
+            Invocation{
+                .invoked_address = kNativeTokenContractAddress,
+                .entrypoint = erc20_meta::entrypoint<u8"transfer">(),
+                .gas_limit = GasAmount{1'000'000},
+                .calldata = erc20_meta::make_calldata<u8"transfer">(
+                    accounts[0].address, make_erc20_amount(int128_t{1'000})),
+            },
+        .parent_address = accounts[1].address,
+        .auth_claim = native_account_auth_claim(),
+        .forwarded_tokens = {},
+        .invoke_flags = {},
+        .block_timepoint = view_timepoint_now(),
+    };
+    ViewGatewayResult result = client.viewgateway_view(query)();
+    ASSERT_EQ(result.outcome(), ViewGatewayOutcome::ViewGatewayOk);
+    ASSERT_TRUE(result.payload().trace);
+    InvocationFrameTrace const &trace = *result.payload().trace;
+    EXPECT_EQ(trace.invocation.invoked_address, kNativeTokenContractAddress);
+    EXPECT_EQ(trace.status, result.payload().output);
+    EXPECT_EQ(trace.status.status_code(), InvocationFrameStatusCode::Return);
+    auto sender =
+        std::ranges::find_if(trace.system_calls, [](auto const &call) {
+          return call.body.syscall_number() == SyscallNo::kGetMsgSender;
+        });
+    ASSERT_NE(sender, trace.system_calls.end());
+    ASSERT_TRUE(sender->body.get_msg_sender().outputs);
+    EXPECT_EQ(sender->body.get_msg_sender().outputs->sender,
+              accounts[1].address);
+  }
+
+  expect_clean_exit(process);
+}
+
 TEST_F(HogDevnodeViewTraceTest, TracesFailedNestedCall)
 {
   HogDevnodeProcess process = start_devnode();
