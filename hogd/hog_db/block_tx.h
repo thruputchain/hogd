@@ -47,8 +47,7 @@ public:
       background_commit_worker_(background_commit_worker),
       block_height_(block_height), mode_(mode), params_(params)
   {}
-  // Clearing the refcount map here recycles its storage inline. Left uncleared,
-  // its destructor hands the clear to the thread pool on every block.
+  // Clears the refcount map so its storage is recycled inline.
   ~BlockTX() { contract_refcounts_.clear(); }
 
   // getters
