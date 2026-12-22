@@ -52,10 +52,13 @@ public:
        SyncStatsMode sync_stats = SyncStatsMode::kDisabled);
 
   // open_lsn opens a database at path and loads only up to a specific LSN.
+  // Cleanup keeps enough files for open_truncate to undo any of the newest
+  // recovery_window commits.
   static DBStatus<std::unique_ptr<Database>>
   open_lsn(std::string_view path, uint64_t lsn, size_t heap_size,
            int bucket_order = 0,
-           size_t log_file_size_threshold = kDiskLogFileThreshold);
+           size_t log_file_size_threshold = kDiskLogFileThreshold,
+           uint64_t recovery_window = 0);
 
   // open_truncate opens a database at path, loads it up to lsn, and deletes
   // every later commit from disk before it accepts writes. A later open()
@@ -157,7 +160,16 @@ public:
   // moves the per-head write buffers it mutates), and it would be unclear which
   // sync() holds it. get(), get_if_type(), get_each(), ... are safe during
   // sync().
+  //
+  // Only one sync() may run at a time. It must not overlap sync_and_snapshot().
+  //
+  // Production code must use commit(). With only sync(), the log never shrinks.
   DBStatus<uint64_t> sync();
+
+  // commit does a sync(), and also starts a full snapshot if one is due. It
+  // does not wait for the snapshot. If the snapshot fails, a later commit()
+  // tries again. The same rules as for sync() apply.
+  DBStatus<uint64_t> commit();
 
   // write all of the state changes that happened after begin_lsn.
   // begin_lsn must be 0 (full snapshot) or an end_lsn returned by a prior
@@ -172,15 +184,6 @@ public:
   // thread owned by this Database; destroying the Database awaits it.
   DBStatus<std::pair<uint64_t, std::future<DBStatus<void>>>>
   sync_and_snapshot(uint64_t begin_lsn);
-
-  // snapshot_recommended returns true when the WAL beyond snapshot coverage
-  // has grown enough that a full snapshot would let cleanup reclaim it, and
-  // false while a snapshot is in flight. The threshold scales with the live
-  // set, estimated by the last completed snapshot's size: one snapshot per
-  // live-set's-worth of WAL bounds snapshot write amplification at ~2x and
-  // recovery reads at ~2x the live set. A floor of kDiskLogCleanupRatio WAL
-  // files keeps small databases from snapshotting continually.
-  bool snapshot_recommended() const;
 
   // set_active indicates to the database that it is in a state of activity (if
   // yes is true) or inactivity (if yes is false).  When inactive, items should
@@ -227,16 +230,32 @@ public:
   static size_t estimate_heap_size(size_t bytes);
 
 private:
+  friend class DatabaseTest;
+
+  // snapshot_recommended returns true when the WAL beyond snapshot coverage
+  // has grown enough that a full snapshot would let cleanup reclaim it, and
+  // false while a snapshot is in flight. The threshold scales with the live
+  // set, estimated by the last completed snapshot's size: one snapshot per
+  // live-set's-worth of WAL bounds snapshot write amplification at ~2x and
+  // recovery reads at ~2x the live set. A floor of kDiskLogCleanupRatio WAL
+  // files keeps small databases from snapshotting continually. It also
+  // returns false until the newest snapshot is older than the recovery window,
+  // which limits how many snapshots are on disk.
+  bool snapshot_recommended() const;
+
   // the directory that stores this database.
   Directory dir_;
 
-  // protects cv_, active_, run_expand_, run_compact_, and run_disk_cleanup_.
+  // protects cv_, active_, run_expand_, run_compact_, run_disk_cleanup_, and
+  // recover_from_lsn_.
   std::mutex lock_;
   std::condition_variable_any cv_;
   bool active_{true};
   bool run_expand_{false};
   bool run_compact_{false};
   bool run_disk_cleanup_{false};
+  // cleanup keeps the files needed to recover to this LSN or any later one.
+  uint64_t recover_from_lsn_{0};
 
   // the modules of the database. Each has a shared lifetime with this object.
   std::unique_ptr<LogletAllocator> loglet_allocator_;
@@ -271,6 +290,16 @@ private:
   // before publishing its result, so a caller that claims it (acquire) also
   // observes the thread's max_snapshot_end_lsn_ update.
   std::atomic<bool> snapshot_running_{false};
+
+  // Only the thread that calls sync() uses the next three members.
+  //
+  // How many of the newest commits open_truncate must be able to undo.
+  uint64_t recovery_window_{0};
+  // The LSN that the next commit will get.
+  uint64_t next_lsn_{0};
+  // True until sync() requests the cleanup that can delete the snapshot before
+  // the newest one.
+  bool window_cleanup_pending_{true};
 
   // WAL bytes already on disk when the database was opened. Counted as
   // uncovered until a snapshot completes; cleanup may not yet have removed
@@ -322,7 +351,8 @@ private:
   static DBStatus<std::unique_ptr<Database>>
   open_internal(std::string_view path, std::optional<uint64_t> lsn,
                 bool truncate, size_t heap_size, int bucket_order,
-                size_t log_file_size_threshold, SyncStatsMode sync_stats);
+                size_t log_file_size_threshold, SyncStatsMode sync_stats,
+                uint64_t recovery_window = 0);
 
   // The in-flight snapshot thread, if any. Assigning a new thread joins the
   // previous, already-finished one. Declared last so destruction joins it
@@ -341,10 +371,12 @@ Database::open(std::string_view path, size_t heap_size, int bucket_order,
 
 inline DBStatus<std::unique_ptr<Database>>
 Database::open_lsn(std::string_view path, uint64_t lsn, size_t heap_size,
-                   int bucket_order, size_t log_file_size_threshold)
+                   int bucket_order, size_t log_file_size_threshold,
+                   uint64_t recovery_window)
 {
   return open_internal(path, {lsn}, /*truncate=*/false, heap_size, bucket_order,
-                       log_file_size_threshold, SyncStatsMode::kDisabled);
+                       log_file_size_threshold, SyncStatsMode::kDisabled,
+                       recovery_window);
 }
 
 inline DBStatus<std::unique_ptr<Database>>
@@ -424,12 +456,6 @@ Database::get_each_parallel(GetEachCallback fn, size_t width, WorkerPool &pool)
         fn(hdr->get_key(), hdr->type, hdr->get_value());
       },
       width, pool);
-}
-
-inline DBStatus<uint64_t>
-Database::sync()
-{
-  return disk_writer_.sync();
 }
 
 } // namespace hogd

@@ -40,9 +40,10 @@ public:
   // occupy in bytes. used by Database to decide whether to call cleanup().
   static size_t log_bytes(const Directory &dir);
   // given a dir of snapshot and log files, figure out which ones need to be
-  // preserved to enable recovery, then delete the rest. used by Database
-  // for periodic disk cleanup when log adds a new file.
-  static void cleanup(const Directory &dir);
+  // preserved to enable recovery to recover_from_lsn or any later LSN, then
+  // delete the rest. used by Database for periodic disk cleanup when log adds
+  // a new file.
+  static void cleanup(const Directory &dir, uint64_t recover_from_lsn);
   // discard_from removes every commit at or after lsn from the files in dir:
   // it deletes snapshots that end past lsn and log files that start at or
   // after lsn, and it cuts the other log files before their first record at

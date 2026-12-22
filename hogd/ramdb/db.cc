@@ -229,6 +229,7 @@ Database::background_worker(const std::stop_token &stoken)
   while (true) {
     bool expand = false;
     bool compact, disk_cleanup;
+    uint64_t recover_from_lsn;
     {
       // wait for change in status or timeout.
       std::scoped_lock g(lock_);
@@ -247,6 +248,7 @@ Database::background_worker(const std::stop_token &stoken)
         expand = true;
 
       disk_cleanup = std::exchange(run_disk_cleanup_, false);
+      recover_from_lsn = recover_from_lsn_;
     }
 
     // run item compactor if needed.
@@ -288,7 +290,7 @@ Database::background_worker(const std::stop_token &stoken)
            print_iec_bytes(log_bytes, true), needed ? "" : "not ");
 
       if (needed)
-        DiskReader::cleanup(dir_);
+        DiskReader::cleanup(dir_, recover_from_lsn);
     }
 
     record_metrics();
@@ -328,6 +330,30 @@ Database::estimate_heap_size(size_t bytes)
   return heap_size;
 }
 
+DBStatus<uint64_t>
+Database::sync()
+{
+  DBStatus<uint64_t> lsn = disk_writer_.sync();
+  if (!lsn)
+    return lsn;
+  next_lsn_ = *lsn;
+  {
+    std::scoped_lock g(lock_);
+    recover_from_lsn_ = next_lsn_ - std::min(next_lsn_, recovery_window_);
+  }
+
+  // Checking snapshot_running_ first makes the read of max_snapshot_end_lsn_
+  // data-race free: only the snapshot thread writes it, and no snapshot can
+  // start during sync().
+  if (window_cleanup_pending_ &&
+      !snapshot_running_.load(std::memory_order_acquire) &&
+      next_lsn_ >= max_snapshot_end_lsn_ + recovery_window_) {
+    window_cleanup_pending_ = false;
+    notify_wal_grew();
+  }
+  return lsn;
+}
+
 DBStatus<std::pair<uint64_t, std::future<DBStatus<void>>>>
 Database::sync_and_snapshot(uint64_t begin_lsn)
 {
@@ -351,6 +377,7 @@ Database::sync_and_snapshot(uint64_t begin_lsn)
   }
 
   notify_wal_grew();
+  window_cleanup_pending_ = true;
 
   uint64_t end_lsn = *ret;
   std::string path = std::format("{}-{}.snap", begin_lsn, end_lsn);
@@ -403,10 +430,20 @@ Database::sync_and_snapshot(uint64_t begin_lsn)
   return std::make_pair(end_lsn, std::move(future));
 }
 
+DBStatus<uint64_t>
+Database::commit()
+{
+  if (!snapshot_recommended())
+    return sync();
+  return sync_and_snapshot(0).transform([](auto &&ret) { return ret.first; });
+}
+
 bool
 Database::snapshot_recommended() const
 {
   if (snapshot_running_.load(std::memory_order_acquire))
+    return false;
+  if (next_lsn_ < max_snapshot_end_lsn_ + recovery_window_)
     return false;
 
   size_t total = wal_bytes_at_open_ + disk_writer_.get_bytes_out();
@@ -573,7 +610,7 @@ DBStatus<std::unique_ptr<Database>>
 Database::open_internal(std::string_view path, std::optional<uint64_t> lsn,
                         bool truncate, size_t heap_size, int bucket_order,
                         size_t log_file_size_threshold,
-                        SyncStatsMode sync_stats)
+                        SyncStatsMode sync_stats, uint64_t recovery_window)
 {
   CHECK(!truncate || lsn.has_value());
   DBStatus<std::unique_ptr<Database>> ret =
@@ -581,6 +618,7 @@ Database::open_internal(std::string_view path, std::optional<uint64_t> lsn,
   if (!ret)
     return ret.error();
   std::unique_ptr<Database> db = std::move(ret.value());
+  db->recovery_window_ = recovery_window;
   db->pool_.adjust_workers(active_cores(db->pool_));
 
   DiskReader r(*db->loglet_allocator_, db->map_);
@@ -618,6 +656,7 @@ Database::open_internal(std::string_view path, std::optional<uint64_t> lsn,
   db->disk_writer_.init(*load_ret, "{}.log", log_file_size_threshold,
                         sync_stats);
   db->max_snapshot_end_lsn_ = snap_end;
+  db->next_lsn_ = *load_ret;
   db->wal_bytes_at_open_ = DiskReader::log_bytes(db->dir_);
   return db;
 }
