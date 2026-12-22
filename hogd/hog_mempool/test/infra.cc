@@ -15,6 +15,7 @@
 #include "hogd/base/test.h"
 #include "hogd/base/xdr_util.h"
 #include "hogd/crypto/crypto.h"
+#include "hogd/genesis/genesis_block.h"
 #include "hogd/genesis/genesis_configuration.h"
 #include "hogd/hog_auth/auth_server.h"
 #include "hogd/hog_auth/dbauth_client.h"
@@ -151,10 +152,8 @@ MempoolTestInfra::start(const Options &options)
     SignedTransactionBatch ceremony_txs;
     ceremony_txs.append_range(
         builder.make_genesis_ceremony_transactions(cost_model));
-    CoordinatorSchedRpc::propose_and_commit(*mempool_coord_server_->impl(),
-                                            parent.db_tip(),
-                                            t_to_parallel_batch(
-                                                ceremony_txs)());
+    execute_and_commit_genesis(*mempool_coord_server_->impl(), parent.db_tip(),
+                               ceremony_txs);
   }
 }
 

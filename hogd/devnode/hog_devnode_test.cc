@@ -750,8 +750,8 @@ propose_and_commit(sched_coord_client_t &scheduler)
     return {};
   }
   SchedulerProposalResult proposal =
-      scheduler.schedulercoord_propose_block(tip.db_tip().id, ProposalContext{},
-                                             {})();
+      scheduler.schedulercoord_propose_block(tip.db_tip().id,
+                                             ProposalContext{})();
   if (proposal.outcome() != SchedulerProposalOutcome::SchedulerProposalOK) {
     ADD_FAILURE() << "schedulercoord_propose_block did not return OK";
     return {};
@@ -4438,8 +4438,8 @@ submit_and_propose_without_commit(sched_coord_client_t &scheduler,
     return {};
   }
   SchedulerProposalResult proposal =
-      scheduler.schedulercoord_propose_block(tip.db_tip().id, ProposalContext{},
-                                             {})();
+      scheduler.schedulercoord_propose_block(tip.db_tip().id,
+                                             ProposalContext{})();
   if (proposal.outcome() != SchedulerProposalOutcome::SchedulerProposalOK) {
     ADD_FAILURE() << "schedulercoord_propose_block did not return OK";
     return {};

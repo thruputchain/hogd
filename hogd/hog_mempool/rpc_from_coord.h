@@ -212,11 +212,13 @@ public:
                                ParallelSignedTransactionBatch batch);
 
   x23::Async<SchedulerProposalResult>
-  schedulercoord_propose_block(BlockID parent_id, ProposalContext context,
-                               ProposalBatch batch);
+  schedulercoord_propose_block(BlockID parent_id, ProposalContext context);
 
   x23::Async<SchedulerValidationResult>
-  schedulercoord_validate_block(BlockID parent_id, Proposal proposal);
+  schedulercoord_validate_block(BlockID parent_id,
+                                SchedulerValidationInput input);
+
+  x23::Async<void> schedulercoord_discard_block(BlockID block_id);
 
   x23::Async<SchedulerCommitOutcome>
   schedulercoord_commit_block(BlockID block_id, ConsensusValue value);
@@ -312,7 +314,7 @@ public:
     // The database's height-0 notification reaches us through the auth server,
     // whose callback also takes commit_lock_.  Release that lock explicitly
     // before waiting, and do not acknowledge the genesis load until the
-    // downstream auth state is ready for the first proposal.
+    // downstream auth state is ready for the first block.
     co_await wait_for_auth_data(/*expected_height=*/0);
     co_return ret;
   }
@@ -727,11 +729,7 @@ private:
       const x23::DagCleanup &snapshot_cleanup,
       const x23::DagCleanup &event_cleanup,
       const x23::Vec<x23::DagCleanup> &executor_cleanups);
-  x23::Async<bool>
-  load_proposal_batch(const ParallelSignedTransactionBatch &batch,
-                      PendingBlock &cache);
   ScheduleNodes add_schedule_nodes(x23::Dag &dag, PendingBlock &cache,
-                                   const ProposalBatch &batch,
                                    x23::DagDeps scheduling_deps,
                                    const x23::DagDeps &proposal_deps);
   FinishNominationNodes add_finish_nominating_block_nodes(

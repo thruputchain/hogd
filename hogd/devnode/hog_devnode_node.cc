@@ -44,10 +44,10 @@
 #include "hogd/base/types.h"
 #include "hogd/base/xdr_util.h"
 #include "hogd/crypto/crypto.h"
-#include "hogd/devnode/block_driver.h"
 #include "hogd/devnode/bootstrap_accounts.h"
 #include "hogd/devnode/bootstrap_manifest.h"
 #include "hogd/devnode/hog_devnode_tmp_dir.h"
+#include "hogd/genesis/genesis_block.h"
 #include "hogd/hog_auth/auth_server.h"
 #include "hogd/hog_auth/dbauth_client.h"
 #include "hogd/hog_db/hog_db_dao.h"
@@ -1032,7 +1032,9 @@ HogDevnodeNode::commit_initialization_batch(SignedTransactionBatch const &txs)
           client_res.error().error_code().message());
   }
   auto client = std::move(*client_res);
-  BlockDriver(client).produce_block(t_to_parallel_batch(txs)());
+  const auto tip = client.schedcoord_get_tip()();
+  CHECK_EQ(tip.outcome(), SchedulerGetTipOutcome::SchedulerGetTipOK);
+  execute_and_commit_genesis(client, tip.db_tip(), txs);
 }
 
 void

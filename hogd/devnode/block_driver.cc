@@ -7,7 +7,6 @@
 #include <mutex>
 #include <stdexcept>
 #include <stop_token>
-#include <utility>
 
 #include "consensus.hh"
 #include "header.hh"
@@ -44,19 +43,16 @@ next_block_timepoint(TimePoint parent)
 } // namespace
 
 std::size_t
-BlockDriver::produce_block(ProposalBatch batch)
+BlockDriver::produce_block()
 {
   auto tip = scheduler_.schedcoord_get_tip()();
   require(tip.outcome() == SchedulerGetTipOutcome::SchedulerGetTipOK,
           "cannot read chain tip");
-  ProposalContext context{};
-  if (!batch) {
-    context.block_timepoint = next_block_timepoint(
-        tip.db_tip().value.proposal_header.block_timepoint);
-  }
-  auto proposal =
-      scheduler_.schedulercoord_propose_block(tip.db_tip().id, context,
-                                              std::move(batch))();
+  auto proposal = scheduler_.schedulercoord_propose_block(
+      tip.db_tip().id,
+      ProposalContext{
+          .block_timepoint = next_block_timepoint(
+              tip.db_tip().value.proposal_header.block_timepoint)})();
   require(proposal.outcome() == SchedulerProposalOutcome::SchedulerProposalOK,
           "block proposal failed");
   const auto &block = proposal.proposed_block();

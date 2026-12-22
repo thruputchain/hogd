@@ -13,6 +13,7 @@
 #include "hogd/base/log.h"
 #include "hogd/base/time.h"
 #include "hogd/base/types.h"
+#include "hogd/genesis/genesis_block.h"
 #include "hogd/hog_mempool/rpc_from_coord.h"
 #include "hogd/hog_mempool/shared.h"
 #include "hogd/hog_mempool/test/coordinator.h"
@@ -71,9 +72,8 @@ public:
     SchedulerGetTipResult tip_result =
         sched_coord_client.schedcoord_get_tip()();
     CHECK_EQ(tip_result.outcome(), SchedulerGetTipOutcome::SchedulerGetTipOK);
-    CoordinatorSchedRpc::propose_and_commit(
-        sched_coord_client, tip_result.db_tip(),
-        t_to_parallel_batch(result.success().genesis_ceremony_txs)());
+    execute_and_commit_genesis(sched_coord_client, tip_result.db_tip(),
+                               result.success().genesis_ceremony_txs);
     tip_result = sched_coord_client.schedcoord_get_tip()();
     CHECK_EQ(tip_result.outcome(), SchedulerGetTipOutcome::SchedulerGetTipOK);
     DbTip ret = tip_result.db_tip();
@@ -92,10 +92,8 @@ public:
       // Now propose and commit the initialization transactions.
       size_t num_nominated_txs = 0;
       while (num_nominated_txs < init_tx.size()) {
-        auto res_propose =
-            sched_coord_client.schedulercoord_propose_block(ret.id,
-                                                            ProposalContext{},
-                                                            {})();
+        auto res_propose = sched_coord_client.schedulercoord_propose_block(
+            ret.id, ProposalContext{})();
         CHECK_EQ(res_propose.outcome(),
                  SchedulerProposalOutcome::SchedulerProposalOK);
         const SchedulerProposedBlock &proposed = res_propose.proposed_block();
@@ -183,8 +181,7 @@ public:
 
       x23::Async<SchedulerProposalResult> propose_handle =
           sched_coord_client_.schedulercoord_propose_block(db_tip.id,
-                                                           ProposalContext{},
-                                                           {});
+                                                           ProposalContext{});
 
       txs = co_await loadgen_client_.get_transactions(kLoadgenTxBatchSize);
       x23::Async<void> submit_vetted_handle =

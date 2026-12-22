@@ -33,6 +33,7 @@
 #include "hogd/base/xdr_util.h"
 #include "hogd/container/synchronized_map.h"
 #include "hogd/crypto/crypto.h"
+#include "hogd/genesis/genesis_constants.h"
 #include "hogd/hog_mempool/block_transfers.h"
 #include "hogd/hog_mempool/shared.h"
 #include "hogd/xdr/signed_transaction_hash.h"
@@ -847,7 +848,19 @@ Scheduler::add_txs(const x23::XdrVec<SignedTransaction> &txs,
   // cannot hide its overhead by removing the [co_await] below, doing other
   // work, and then calling [co_await] on the handle. We instead need to execute
   // [read_average_native_token_ages] on a separate thread.
-  const auto ages = co_await read_average_native_token_ages(txs);
+  auto ages = co_await read_average_native_token_ages(txs);
+  // The genesis root can submit vetted transactions before it has a
+  // balance. Give its replay cache an account with zero native tokens.
+  if (on_variant == CachedVariant::kSubmitVetted && current_block() == 0) {
+    auto it = ages.missing.find(kGenesisRootContractAddress);
+    if (it != ages.missing.end() &&
+        it->second == DbSchedResult::DbSchedResultUnfunded) {
+      NativeTokenAge age{};
+      age.address = kGenesisRootContractAddress;
+      accounts_.insert(age.address, AccountState{.native_token_age = age});
+      ages.missing.erase(it);
+    }
+  }
 
   const std::vector<ChunkRange> chunks =
       make_chunks(txs.size(), available_parallelism());
