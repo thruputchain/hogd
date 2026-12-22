@@ -896,8 +896,9 @@ Scheduler::add_txs(const x23::XdrVec<SignedTransaction> &txs,
         // A balance is needed to schedule a transaction for proposal. A
         // vetted transaction must also be available for validation when
         // its account has no balance in the parent.
-        if (it != ages.missing.end() &&
-            !(unfunded && on_variant == CachedVariant::kSubmitVetted)) {
+        const bool replay_only =
+            unfunded && on_variant == CachedVariant::kSubmitVetted;
+        if (it != ages.missing.end() && !replay_only) {
           outcomes[tx_idx] =
               unfunded
                   ? SchedGatewaySubmitOutcome::SchedGatewaySubmitUnfunded
