@@ -532,34 +532,7 @@ InvokeTX::request_auth_data(Address const &addr,
                             const AuthDataChangeArgs &auth_data_change,
                             StorageDeltaFlagSet flags)
 {
-  const ItemKey key = make_address_auth_data_item_key(addr);
-  auto base = [&]() -> HogDbStatus<AuthDataItem> {
-    // A version this transaction holds already has the base its lock pins.
-    if (const ItemChange *prior = read_change(key)) {
-      if (block_.get().is_invalidated()) [[unlikely]] {
-        return HogDbError(HogDbCode::kStaleBlock);
-      }
-      auto const *prior_auth = prior->get_inner<PointerItem<AuthDataItem>>();
-      // An honest executor sends only auth deltas on an auth key.
-      if (prior_auth == nullptr) {
-        return HogDbError(HogDbCode::kInvalidExecutorBehavior);
-      }
-      return AuthDataItem::with_base_of(**prior_auth);
-    }
-    auto row = block_.get().get_db().read_address_auth_data(addr);
-    if (row) {
-      return AuthDataItem(std::move(*row));
-    }
-    if (row.error() == HogDbCode::kNotFound) {
-      return AuthDataItem::for_missing_row();
-    }
-    return row.error();
-  }();
-  if (!base) {
-    return base.error();
-  }
-
-  AuthDataItem auth_data_item = std::move(*base);
+  AuthDataItem auth_data_item;
   for (const auto &signer : auth_data_change.auth_data_change_signers) {
     if (signer.public_key_id >= kMaxSigners) {
       last_conflict_reason_ = DbConflictCode::CapacityExceeded;
@@ -578,7 +551,8 @@ InvokeTX::request_auth_data(Address const &addr,
   // request_change can fail with kConflict (lock contention from another tx
   // in the same block) or kStaleBlock (a sibling block committed and
   // invalidated this one).
-  auto ret = request_change(key, std::move(change));
+  auto ret =
+      request_change(make_address_auth_data_item_key(addr), std::move(change));
   if (!ret) {
     CHECK(ret.error().code() == HogDbCode::kStaleBlock ||
           ret.error().code() == HogDbCode::kConflict);

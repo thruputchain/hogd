@@ -54,6 +54,7 @@ ItemLock::try_atomic_change_lock(const ItemChange *before,
 {
   auto ctx_with_snapshot = ctx;
   ctx_with_snapshot.item_lock_snapshot_cost = snapshot_cost_;
+  ctx_with_snapshot.item_lock_auth_row = snapshot_auth_row();
 
   auto lock_state = lock_state_.load(std::memory_order_acquire);
 
@@ -576,12 +577,7 @@ ItemLock::prepare_lock_contents(const ItemChange *after,
   }
 
   if (after->is_auth_data()) {
-    // Read the change in place: to_auth_data() would copy the whole auth
-    // table into an optional before AuthLock copies its base again.
-    auto const *auth_data = after->get_inner<PointerItem<AuthDataItem>>();
-    CHECK_PTR(auth_data);
-    lock_contents_.emplace<PointerLock<AuthLock>>(
-        (*auth_data)->base_auth_data(), (*auth_data)->row_exists());
+    lock_contents_.emplace<PointerLock<AuthLock>>(snapshot_auth_row());
     return;
   }
 

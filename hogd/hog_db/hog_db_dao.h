@@ -443,6 +443,12 @@ public:
     return ItemLockCacheData(CachedNNInt128Base{base_value});
   }
 
+  static ItemLockCacheData from_auth_row(AddressAuthData row)
+  {
+    return ItemLockCacheData(
+        CachedAuthRow{std::make_shared<const AddressAuthData>(std::move(row))});
+  }
+
   static ItemLockCacheData from_none() { return ItemLockCacheData(); }
   static ItemLockCacheData from_rcq() { return ItemLockCacheData(CachedRCQ{}); }
 
@@ -454,6 +460,11 @@ public:
   bool is_cached_nnint128_base() const
   {
     return std::holds_alternative<CachedNNInt128Base>(data_);
+  }
+
+  bool is_cached_auth_row() const
+  {
+    return std::holds_alternative<CachedAuthRow>(data_);
   }
 
   bool is_none() const { return std::holds_alternative<std::monostate>(data_); }
@@ -471,6 +482,12 @@ public:
     return std::get<CachedNNInt128Base>(data_).base_value;
   }
 
+  std::shared_ptr<const AddressAuthData> const &get_cached_auth_row() const
+  {
+    assert(std::holds_alternative<CachedAuthRow>(data_));
+    return std::get<CachedAuthRow>(data_).row;
+  }
+
 private:
   struct CachedBalance {
     std::optional<int128_t> balance;
@@ -478,6 +495,10 @@ private:
 
   struct CachedNNInt128Base {
     int128_t base_value;
+  };
+
+  struct CachedAuthRow {
+    std::shared_ptr<const AddressAuthData> row;
   };
 
   // Tag-only: no cached data. RCQ metadata is loaded lazily by
@@ -489,8 +510,10 @@ private:
   ItemLockCacheData(CachedBalance balance) : data_(balance) {}
   ItemLockCacheData(CachedNNInt128Base nnint128_base) : data_(nnint128_base) {}
   ItemLockCacheData(CachedRCQ /*tag*/) : data_(CachedRCQ{}) {}
+  ItemLockCacheData(CachedAuthRow auth_row) : data_(std::move(auth_row)) {}
 
-  std::variant<std::monostate, CachedBalance, CachedNNInt128Base, CachedRCQ>
+  std::variant<std::monostate, CachedBalance, CachedNNInt128Base, CachedRCQ,
+               CachedAuthRow>
       data_;
 };
 

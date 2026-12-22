@@ -58,14 +58,15 @@ ExclusiveLock::try_atomic_change_lock(const ItemChange * /*unused*/,
     // Refused here, at reservation: the AuthLock admission that commit_change
     // runs comes after the transaction's balance changes are committed, and
     // a conflict there poisons the block.
-    if (item.introduces_duplicate_signer()) {
+    auto const *row = ctx.item_lock_auth_row;
+    if (item.introduces_duplicate_signer(row)) {
       return ctx.conflict(DbConflictCode::DuplicateSigner);
     }
     // A change that leaves no row reserves nothing, as AuthLock charges it.
-    if (!item.writes_row()) {
+    if (!item.writes_row(row)) {
       return 0;
     }
-    return ctx.cost_model->get_auth_data_cost(item.count_active_keys());
+    return ctx.cost_model->get_auth_data_cost(item.count_active_keys(row));
   }
   if (after->is_retrocausal_queue()) {
     // Delegate validation and consume-counting to RetrocausalQueueLock.

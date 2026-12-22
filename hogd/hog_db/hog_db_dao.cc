@@ -711,7 +711,7 @@ HogDbDAO::get_charged_storage_cost_and_cache_data(
         }
       }
       return std::make_pair(cost_model->get_auth_data_cost(active_keys),
-                            ItemLockCacheData::from_none());
+                            ItemLockCacheData::from_auth_row(std::move(*r)));
     }
   case ItemKeyType::kItemKeyTypeReplayCache:
     assert(key.is_replay_cache());

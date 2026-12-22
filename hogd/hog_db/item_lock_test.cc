@@ -108,11 +108,12 @@ make_base_auth_data(
   return base_auth_data;
 }
 
-AuthDataItem
-make_auth_data_change(
-    std::unordered_map<uint32_t, PublicKeyConfigOpt> const &public_keys)
+// An ItemLock snapshot of an auth row holding public_keys.
+std::pair<int128_t, ItemLockCacheData>
+make_auth_snapshot(std::unordered_map<uint32_t, PublicKeyConfigOpt> public_keys)
 {
-  return AuthDataItem(make_base_auth_data(public_keys));
+  return {0, ItemLockCacheData::from_auth_row(
+                 make_base_auth_data(std::move(public_keys)))};
 }
 
 // Helper to create a PublicKey
@@ -565,36 +566,11 @@ TEST(ItemLockTest, DeletionChangePermamentExclusiveRelease)
   EXPECT_EQ(lock.commit_change(first, make_dummy_context()), -100);
 }
 
-TEST(ItemLockTest, BaseDataConflict)
-{
-  // In practice, auth data will always have the base data be from the previous
-  // snapshot, so it will always be the same. Still, worth checking to make sure
-  // we don't have some bizarre errors there.
-  ItemLock lock(0);
-  auto first = ItemChange(make_auth_data_change({{0, make_test_pk_config(1)}}));
-  auto second =
-      ItemChange(make_auth_data_change({{1, make_test_pk_config(2)}}));
-
-  auto r1 = lock.try_atomic_change_lock(nullptr, &first, make_dummy_context());
-  ASSERT_TRUE(r1.has_value());
-  EXPECT_EQ(r1.value(), kTestCostModel.get_auth_data_cost(1));
-
-  auto r2 = lock.try_atomic_change_lock(nullptr, &second, make_dummy_context());
-  ASSERT_FALSE(r2.has_value());
-
-  ASSERT_FALSE(
-      lock.try_atomic_change_lock(&first, &second, make_dummy_context())
-          .has_value());
-
-  EXPECT_EQ(lock.commit_change(first, make_dummy_context()),
-            kTestCostModel.get_auth_data_cost(1));
-}
-
 TEST(ItemLockTest, AuthAddKey)
 {
-  ItemLock lock(0);
   // start with 1 initial key
-  auto first = make_auth_data_change({{0, make_test_pk_config(1)}});
+  ItemLock lock(make_auth_snapshot({{0, make_test_pk_config(1)}}));
+  AuthDataItem first;
   first.set_new_pk(1, make_test_pk_config(2));
   ItemChange first_change(std::move(first));
 
@@ -609,8 +585,8 @@ TEST(ItemLockTest, AuthAddKey)
 
 TEST(ItemLockTest, ChangeKey)
 {
-  ItemLock lock(0);
-  auto first = make_auth_data_change({{0, make_test_pk_config(1)}});
+  ItemLock lock(make_auth_snapshot({{0, make_test_pk_config(1)}}));
+  AuthDataItem first;
   first.set_new_pk(0, make_test_pk_config(2));
   ItemChange first_change(std::move(first));
 
@@ -625,8 +601,8 @@ TEST(ItemLockTest, ChangeKey)
 
 TEST(ItemLockTest, DISABLED_AuthAddKeyMultiple)
 {
-  ItemLock lock(0);
-  auto first = make_auth_data_change({{0, make_test_pk_config(1)}});
+  ItemLock lock(make_auth_snapshot({{0, make_test_pk_config(1)}}));
+  AuthDataItem first;
   first.set_new_pk(1, make_test_pk_config(2));
   ItemChange first_change(std::move(first));
 
@@ -661,10 +637,10 @@ TEST(ItemLockTest, DISABLED_MoveKeys)
   // This test starts with 1 initial key.  Each transaction deletes that key and
   // creates another key elsewhere.
   auto pk = make_test_pk_config(1);
-  ItemLock lock(0);
-  auto first = make_auth_data_change({{0, pk}});
-  auto second = make_auth_data_change({{0, pk}});
-  auto third = make_auth_data_change({{0, pk}});
+  ItemLock lock(make_auth_snapshot({{0, pk}}));
+  AuthDataItem first;
+  AuthDataItem second;
+  AuthDataItem third;
 
   first.set_new_pk(0, nullptr);
   second.set_new_pk(0, nullptr);

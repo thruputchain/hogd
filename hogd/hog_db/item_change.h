@@ -376,20 +376,6 @@ namespace hogd {
 
 class AuthDataItem {
 public:
-  // A change to an address whose committed row is auth_data.
-  AuthDataItem(AddressAuthData auth_data)
-    : base_auth_data_(
-          std::make_shared<const AddressAuthData>(std::move(auth_data)))
-  {}
-
-  // A change to an address with no committed row. The row it creates requires
-  // kDefaultNewAddressRequiredWeight unless the change writes a threshold, and
-  // it is created only if the change registers a key or writes a threshold.
-  static AuthDataItem for_missing_row();
-
-  // A change with no edits yet, sharing other's base instead of copying it.
-  static AuthDataItem with_base_of(const AuthDataItem &other);
-
   void set_new_pk(uint32_t key_id, PublicKeyConfigOpt pk)
   {
     assert(key_id < kMaxSigners);
@@ -397,34 +383,31 @@ public:
   }
   void set_new_required_weight(Weight w) { required_weight_change_ = w; }
 
-  HogDbStatus<bool> narrow(const AuthDataItem &auth_data_item) const;
+  // A change holds no committed row, so a later change always narrows it.
+  HogDbStatus<bool> narrow(const AuthDataItem & /*unused*/) const
+  {
+    return true;
+  }
 
-  AddressAuthData const &base_auth_data() const { return *base_auth_data_; }
-  bool row_exists() const { return row_exists_; }
+  // committed_row is the address's committed auth row, or nullptr if it has
+  // none. A missing row is created only if the change registers a key or
+  // writes a threshold.
+  bool writes_row(AddressAuthData const *committed_row) const;
 
-  // Whether committing this change leaves a row to write.
-  bool writes_row() const;
-
-  size_t count_active_keys() const;
+  size_t count_active_keys(AddressAuthData const *committed_row) const;
 
   // Whether this change registers a key in a slot while another slot of the
-  // table it produces (base_auth_data() with the change applied) holds the
+  // table it produces (committed_row with the change applied) holds the
   // same key. Such a table would count one key's weight twice, so every
   // reservation path refuses the change with DuplicateSigner. Only slots the
   // change sets are checked: a duplicate already committed does not block
   // changes that leave it alone, and a change that clears one copy while
   // keeping the other is a move, not a duplicate.
-  bool introduces_duplicate_signer() const;
+  bool introduces_duplicate_signer(AddressAuthData const *committed_row) const;
 
 private:
-  explicit AuthDataItem(std::shared_ptr<const AddressAuthData> base)
-    : base_auth_data_(std::move(base))
-  {}
-
   std::array<std::optional<PublicKeyConfigOpt>, kMaxSigners> pk_changes_;
   std::optional<Weight> required_weight_change_;
-  std::shared_ptr<const AddressAuthData> base_auth_data_;
-  bool row_exists_ = true;
 
   friend struct std::formatter<AuthDataItem>;
   friend class AuthLock;

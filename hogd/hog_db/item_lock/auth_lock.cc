@@ -26,7 +26,13 @@ namespace hogd {
 AddressAuthData
 AuthLock::build_result(BlockHeight block_height) const
 {
-  AddressAuthData result = base_auth_data_;
+  // A missing row is created with kDefaultNewAddressRequiredWeight unless the
+  // changes write a threshold.
+  AddressAuthData result =
+      committed_row_ != nullptr
+          ? *committed_row_
+          : AddressAuthData{.required_weight =
+                                Weight{kDefaultNewAddressRequiredWeight}};
   for (size_t i = 0; i < kMaxSigners; ++i) {
     if (pk_changes_[i].has_value()) {
       // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
@@ -51,7 +57,7 @@ AuthLock::build_result(BlockHeight block_height) const
 bool
 AuthLock::writes_row() const
 {
-  if (row_exists_ || required_weight_change_.has_value()) {
+  if (committed_row_ != nullptr || required_weight_change_.has_value()) {
     return true;
   }
   return std::ranges::any_of(pk_changes_, [](auto const &change) {
@@ -77,7 +83,7 @@ AuthLock::count_active_keys() const
       }
     }
     else {
-      if (base_auth_data_.public_keys[i]) {
+      if (committed_row_ != nullptr && committed_row_->public_keys[i]) {
         active_keys++;
       }
     }
@@ -95,19 +101,11 @@ AuthLock::try_atomic_change_lock(const PointerItem<AuthDataItem> *before,
   if (locked_ && before == nullptr) {
     return ctx.conflict(DbConflictCode::ExclusiveLockDenied);
   }
-  assert(before == nullptr ||
-         (before->get()->row_exists() == row_exists_ &&
-          before->get()->base_auth_data() == base_auth_data_));
 
   if (after != nullptr) {
-    if (after->get()->row_exists() != row_exists_ ||
-        after->get()->base_auth_data() != base_auth_data_) {
-      return ctx.conflict(DbConflictCode::ValueMismatch);
-    }
     // Refused before the lock is taken, so a rejected transaction leaves the
-    // address open to the next one in the block. The base matched above, so
-    // the change's own table is the one this lock would commit.
-    if (after->get()->introduces_duplicate_signer()) {
+    // address open to the next one in the block.
+    if (after->get()->introduces_duplicate_signer(committed_row_)) {
       return ctx.conflict(DbConflictCode::DuplicateSigner);
     }
     locked_ = true;
@@ -122,18 +120,20 @@ AuthLock::try_atomic_change_lock(const PointerItem<AuthDataItem> *before,
     if (after != nullptr && after->get()->pk_changes_[i].has_value()) {
       // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
       auto const &change = after->get()->pk_changes_[i].value();
-      if (change || base_auth_data_.public_keys[i]) {
+      if (change ||
+          (committed_row_ != nullptr && committed_row_->public_keys[i])) {
         keys++;
       }
     }
     else {
-      if (base_auth_data_.public_keys[i]) {
+      if (committed_row_ != nullptr && committed_row_->public_keys[i]) {
         keys++;
       }
     }
   }
 
-  bool writes = after != nullptr ? after->get()->writes_row() : row_exists_;
+  bool writes = after != nullptr ? after->get()->writes_row(committed_row_)
+                                 : committed_row_ != nullptr;
   return writes ? ctx.cost_model->get_auth_data_cost(keys) : 0;
 }
 
