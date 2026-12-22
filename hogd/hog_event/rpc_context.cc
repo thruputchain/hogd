@@ -22,6 +22,7 @@
 #include <tuple>
 #include <type_traits>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -120,8 +121,9 @@ carries_cursor(const IndexerProgress &progress)
 
 } // namespace
 
-EventRPCContext::EventRPCContext(std::string_view work_directory)
-  : work_directory_(work_directory),
+EventRPCContext::EventRPCContext(std::string_view work_directory,
+                                 EventsFileSweep sweep)
+  : work_directory_(work_directory), sweep_(sweep),
     indexer_outbox_store_(open_indexer_outbox_store(work_directory))
 {
   tx_failure_mailbox_.reserve(kMaxTxFailureNotices);
@@ -955,6 +957,28 @@ EventRPCContext::reconcile_outbox_tip(BlockID block_id,
   if (!stable) {
     error("committed indexer outbox advanced during reconciliation: {}",
           stable.error());
+    co_return EventError{EventErrorCode::kInternal};
+  }
+
+  // Every file still needed has a claim: retained records', the promoted tip's
+  // and in-flight blocks', which claim before publishing. outbox_commit_lock_
+  // holds off new records, and lock_ holds blocks still, while this sweeps.
+  IndexerOutboxStatus<void> swept;
+  if (sweep_ == EventsFileSweep::kOn) {
+    std::scoped_lock g(lock_);
+    std::unordered_set<BlockID> live_blocks;
+    for (const auto &entry : event_block_contexts_) {
+      live_blocks.insert(entry.first);
+    }
+    for (const auto &entry : block_operations_) {
+      live_blocks.insert(entry.first);
+    }
+    swept =
+        indexer_outbox_store_.remove_unclaimed_events_files(events_file_refs_,
+                                                            live_blocks);
+  }
+  if (!swept) {
+    error("failed to remove unclaimed events files: {}", swept.error());
     co_return EventError{EventErrorCode::kInternal};
   }
 

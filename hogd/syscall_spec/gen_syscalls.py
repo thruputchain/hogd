@@ -50,9 +50,11 @@ def validate_and_extract_error_codes(syscall: dict) -> list[str]:
 ASYNC_SYSCALLS = frozenset()
 NEEDS_GAS_SYSCALLS = frozenset()
 NO_CONTEXT_SYSCALLS = frozenset()
+STATELESS_SYSCALLS = frozenset()
 
 # Per-syscall properties recognized in hog_exec_syscalls.yaml.
-HOG_EXEC_PROPERTIES = frozenset({"needs_gas", "async", "needs_context"})
+HOG_EXEC_PROPERTIES = frozenset(
+    {"needs_gas", "async", "needs_context", "stateless"})
 
 
 def load_hog_exec_spec(path: str, known_syscall_names: set) -> dict:
@@ -77,6 +79,12 @@ def load_hog_exec_spec(path: str, known_syscall_names: set) -> dict:
                 raise ValueError(
                     f"hog_exec syscall '{name}': property '{key}' must be "
                     f"a boolean, got {value!r}")
+        if props.get("stateless", False) and (
+                not props.get("needs_gas", False)
+                or props.get("async", False)):
+            raise ValueError(
+                f"hog_exec syscall '{name}': stateless requires needs_gas and "
+                f"excludes async")
         result[name] = props
     return result
 
@@ -89,7 +97,7 @@ e.g. validating OOB accesses for the input arguments.
 
 The syscall interface is read from protocol/syscalls.yaml (--syscall_yaml).
 Properties that only shape hog_exec's C++ declarations and do not affect the
-wire ABI (needs_context, needs_gas and async) are read from
+wire ABI (needs_context, stateless, needs_gas and async) are read from
 hog_exec_syscalls.yaml (--hog_exec_yaml) instead, which documents them.
 
 Of syscalls.yaml's top-level fields, this reads syscall_input_count (the
@@ -271,8 +279,9 @@ def gen_inner(syscall: dict, syscall_input_count: int) -> str:
         ] + inner_arg_decl_strs
 
     if name not in NO_CONTEXT_SYSCALLS:
+        ref = "*" if name in STATELESS_SYSCALLS else "&"
         inner_arg_decl_strs = [
-            "SystemCallHandler& syscall_handler"
+            f"SystemCallHandler{ref} syscall_handler"
         ] + inner_arg_decl_strs
 
     inner_arg_decls = ", ".join(inner_arg_decl_strs)
@@ -532,6 +541,9 @@ ASYNC_SYSCALLS = frozenset(
 NEEDS_GAS_SYSCALLS = frozenset(
     name for name, props in hog_exec_spec.items()
     if props.get("needs_gas", False))
+STATELESS_SYSCALLS = frozenset(
+    name for name, props in hog_exec_spec.items()
+    if props.get("stateless", False))
 # needs_context defaults to true, so only syscalls that set it false differ.
 NO_CONTEXT_SYSCALLS = frozenset(
     name for name, props in hog_exec_spec.items()

@@ -8,7 +8,6 @@
 #include <mutex>
 #include <optional>
 #include <span>
-#include <sys/socket.h>
 #include <utility>
 
 // generated x23 headers
@@ -32,7 +31,6 @@
 #include "types.hh"
 
 #include "hogd/base/log.h"
-#include "hogd/base/status.h"
 #include "hogd/base/types.h"
 #include "hogd/base/xdr_util.h" // IWYU pragma: keep
 #include "hogd/container/merkle/hex_array.h"
@@ -351,19 +349,6 @@ HogDbSchedRpc::dbsched_close_snapshot(BlockID id) // NOLINT
   return ret;
 }
 
-namespace {
-
-template<typename T> requires std::is_trivially_copyable_v<T>
-inline ErrnoStatus<void>
-sys_getsockname(int sockfd, T &val)
-{
-  socklen_t len = sizeof(val); // NOLINT(misc-include-cleaner)
-  return make_errno_status<void>(
-      getsockname(sockfd, reinterpret_cast<sockaddr *>(&val), &len));
-}
-
-} // namespace
-
 x23::Async<DbSchedResult>
 HogDbSchedRpc::dbsched_load_genesis_configuration(
     GenesisConfiguration genesis_configuration, ConsensusValue value)
@@ -503,6 +488,21 @@ HogDbSchedRpc::dbsched_load_genesis_configuration(
         }
         if (auto r = ctx_.get_db().write_address_metadata(address, hash); !r) {
           error("failed to write genesis deployment: {}", r.error());
+          failure = true;
+          return;
+        }
+        // These deployments are written outside any block, so count them here
+        // the way BlockTX counts a block's deployments.
+        auto count = ctx_.get_db().read_contract_refcount(hash.hash);
+        if (!count) {
+          error("failed to read genesis contract refcount: {}", count.error());
+          failure = true;
+          return;
+        }
+        if (auto r =
+                ctx_.get_db().write_contract_refcount(hash.hash, *count + 1);
+            !r) {
+          error("failed to write genesis contract refcount: {}", r.error());
           failure = true;
         }
       },
