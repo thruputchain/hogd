@@ -1,4 +1,5 @@
 add_subdirectory(crypto)
+add_subdirectory(ramdb_ffi)
 
 # The version check enforces that the toolchain we configured matches
 # the pin in rust-toolchain.toml. RUST_TSAN intentionally bypasses that
