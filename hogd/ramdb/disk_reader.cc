@@ -207,6 +207,38 @@ static_assert(offsetof(SafeItemHeader, lsn) == offsetof(ItemHeader, lsn));
 static_assert(offsetof(SafeItemHeader, _padding_garbage_next_pointer) ==
               offsetof(ItemHeader, next));
 
+// commit_follows returns true if the kBigItemThreshold bytes of f from off hold
+// a commit record for cur_lsn or for a later LSN whose commit could fit there.
+inline ErrnoStatus<bool>
+commit_follows(const File &f, off_t off, // NOLINT(misc-include-cleaner)
+               uint64_t cur_lsn)
+{
+  auto end = f.lseek(0, SEEK_END); // NOLINT(misc-include-cleaner)
+  if (!end)
+    return end.error();
+  auto seeked = f.lseek(off, SEEK_SET); // NOLINT(misc-include-cleaner)
+  if (!seeked)
+    return seeked.error();
+  std::vector<std::byte> tail(
+      std::min(static_cast<size_t>(*end - off), kBigItemThreshold));
+  if (ErrnoStatus<void> ret = read_full(f, std::span(tail)); !ret)
+    return ret.error();
+
+  constexpr size_t kMaxCommits =
+      kBigItemThreshold / (sizeof(ItemHeader) + sizeof(uint32_t));
+  for (size_t at = 0; at + sizeof(SafeItemHeader) <= tail.size(); ++at) {
+    SafeItemHeader hdr;
+    std::ranges::copy(std::span(tail).subspan(at, sizeof(hdr)),
+                      writable_byte_view(hdr).begin());
+    if (hdr.storage == std::to_underlying(ItemStorage::kCommit) &&
+        hdr.key_len == sizeof(uint32_t) && hdr.value_len == 0 &&
+        hdr._padding_garbage_next_pointer == 0 && hdr.lsn >= cur_lsn &&
+        hdr.lsn - cur_lsn < kMaxCommits)
+      return true;
+  }
+  return false;
+}
+
 // helper class that parses log and snapshot file names
 struct FileMetadata {
   static std::optional<FileMetadata> from_path(const Directory &dir,
@@ -350,6 +382,7 @@ load_log_file(
   LogletBuffer buf(&allocator);
   bool uncommitted_records = false;
   off_t uncommitted_off = 0; // NOLINT(misc-include-cleaner)
+  off_t header_end = 0;      // NOLINT(misc-include-cleaner)
 
   while (!target_lsn || cur_lsn < *target_lsn) {
     // read the next ItemHeader from the log file.
@@ -365,6 +398,7 @@ load_log_file(
     }
 
     uncommitted_records = true;
+    header_end = r.offset();
 
     // A zero header is never valid (key_len == 0). In the last file, treat it
     // as a torn tail from a crash mid-append and truncate, but only if nothing
@@ -517,6 +551,18 @@ eof:
     return {};
 
   if (is_last_file) {
+    // A corrupt length runs the last record past EOF and hides what follows.
+    ErrnoStatus<bool> hidden = commit_follows(*f, header_end, cur_lsn);
+    if (!hidden) {
+      error("error reading log file: {}", hidden.error());
+      return DBError(DBCode::kCorruption);
+    }
+    if (*hidden) {
+      error("{} has a commit at or after lsn {} past offset {}, after "
+            "uncommitted records at offset {}",
+            file.path_, cur_lsn, header_end, uncommitted_off);
+      return DBError(DBCode::kCorruption);
+    }
     if (!truncate_tail) {
       info("{} has uncommitted records from offset {}; open() truncates them",
            file.path_, uncommitted_off);

@@ -263,6 +263,8 @@ protected:
   void sync_n(uint64_t end_lsn_exclusive, uint64_t &lsn);
   void check_file_exists(std::string_view filename);
   void wait_for_deletion(std::string_view path);
+  ErrnoStatus<off_t> log_size();   // NOLINT(misc-include-cleaner)
+  void flip_length_bit(off_t off); // NOLINT(misc-include-cleaner)
 
   Directory dir_;
   std::unique_ptr<Database> db_;
@@ -828,6 +830,140 @@ TEST_F(DatabaseTest, RecoveryRejectsGarbageTail)
   DBStatus<void> ret = open_db();
   ASSERT_FALSE(static_cast<bool>(ret));
   EXPECT_EQ(ret.error(), DBCode::kCorruption);
+}
+
+ErrnoStatus<off_t> // NOLINT(misc-include-cleaner)
+DatabaseTest::log_size()
+{
+  ErrnoStatus<File> f = dir_.openat("0.log", O_RDONLY);
+  if (!f)
+    return f.error();
+  return f->lseek(0, SEEK_END); // NOLINT(misc-include-cleaner)
+}
+
+// flip_length_bit sets bit 14 of the value length of the record at off, which
+// makes a short record run past the end of a short log.
+void
+DatabaseTest::flip_length_bit(off_t off) // NOLINT(misc-include-cleaner)
+{
+  ErrnoStatus<File> f = dir_.openat("0.log", O_RDWR);
+  ASSERT_TRUE(static_cast<bool>(f));
+  const off_t at = // NOLINT(misc-include-cleaner)
+      off + static_cast<off_t>(offsetof(ItemHeader, value_len) + 1);
+  std::byte b{};
+  ASSERT_TRUE(static_cast<bool>(f->lseek(at, SEEK_SET)));
+  ASSERT_TRUE(static_cast<bool>(read_full(*f, std::span(&b, 1))));
+  b ^= std::byte{0x40};
+  ASSERT_TRUE(static_cast<bool>(f->lseek(at, SEEK_SET)));
+  ASSERT_TRUE(static_cast<bool>(write_full(*f, std::span(&b, 1))));
+}
+
+// A corrupt record length that runs past the end of the last log must not
+// pass for a torn tail when it hides the record's own commit.
+TEST_F(DatabaseTest, RecoveryRejectsLengthHidingItsCommit)
+{
+  const std::string safe = "safe", later = "later", value = "value";
+  ASSERT_TRUE(db_->put(std::as_bytes(std::span(safe)), 0,
+                       std::as_bytes(std::span(value))));
+  ASSERT_TRUE(db_->sync());
+  ErrnoStatus<off_t> later_off = // NOLINT(misc-include-cleaner)
+      log_size();
+  ASSERT_TRUE(static_cast<bool>(later_off));
+  ASSERT_TRUE(db_->put(std::as_bytes(std::span(later)), 0,
+                       std::as_bytes(std::span(value))));
+  ASSERT_TRUE(db_->sync());
+  db_.reset();
+  ErrnoStatus<off_t> size = log_size(); // NOLINT(misc-include-cleaner)
+  ASSERT_TRUE(static_cast<bool>(size));
+  ASSERT_NO_FATAL_FAILURE(flip_length_bit(*later_off));
+
+  const size_t heap_size =
+      Database::estimate_heap_size(kInsertions * 2, kKeySize, kValueSize);
+  DBStatus<uint64_t> checked = Database::check(dir_.get_path(), heap_size);
+  ASSERT_FALSE(static_cast<bool>(checked));
+  EXPECT_EQ(checked.error(), DBCode::kCorruption);
+  DBStatus<void> ret = open_db();
+  ASSERT_FALSE(static_cast<bool>(ret));
+  EXPECT_EQ(ret.error(), DBCode::kCorruption);
+  EXPECT_EQ(log_size(), *size);
+}
+
+// A deletion that removes the end of a record and its commit leaves the next
+// batch inside the record's length; recovery must not truncate it away.
+TEST_F(DatabaseTest, RecoveryRejectsExcisedCommit)
+{
+  const std::string safe = "safe", later = "later", value = "value";
+  const std::string middle(512, 'm');
+  ASSERT_TRUE(db_->put(std::as_bytes(std::span(safe)), 0,
+                       std::as_bytes(std::span(value))));
+  ASSERT_TRUE(db_->sync());
+  ASSERT_TRUE(db_->put(std::as_bytes(std::span(middle)), 0,
+                       std::as_bytes(std::span(middle))));
+  ASSERT_TRUE(db_->sync());
+  ErrnoStatus<off_t> middle_end = // NOLINT(misc-include-cleaner)
+      log_size();
+  ASSERT_TRUE(static_cast<bool>(middle_end));
+  ASSERT_TRUE(db_->put(std::as_bytes(std::span(later)), 0,
+                       std::as_bytes(std::span(value))));
+  ASSERT_TRUE(db_->sync());
+  db_.reset();
+  ErrnoStatus<off_t> size = log_size(); // NOLINT(misc-include-cleaner)
+  ASSERT_TRUE(static_cast<bool>(size));
+
+  // Delete the middle commit and as many payload bytes before it as the last
+  // batch holds, so the last batch ends where the middle record's length does.
+  {
+    ErrnoStatus<File> f = dir_.openat("0.log", O_RDWR);
+    ASSERT_TRUE(static_cast<bool>(f));
+    std::vector<std::byte> wal(static_cast<size_t>(*size));
+    ASSERT_TRUE(static_cast<bool>(read_full(*f, std::span(wal))));
+    const auto commit_bytes =
+        static_cast<off_t>(sizeof(ItemHeader) + sizeof(uint32_t));
+    const off_t cut = // NOLINT(misc-include-cleaner)
+        *middle_end - commit_bytes - (*size - *middle_end);
+    wal.erase(wal.begin() + cut, wal.begin() + *middle_end);
+    ASSERT_TRUE(static_cast<bool>(f->lseek(0, SEEK_SET)));
+    ASSERT_TRUE(static_cast<bool>(write_full(*f, std::span(wal))));
+    ASSERT_TRUE(
+        static_cast<bool>(f->ftruncate(static_cast<off_t>(wal.size()))));
+  }
+  ErrnoStatus<off_t> excised = log_size(); // NOLINT(misc-include-cleaner)
+  ASSERT_TRUE(static_cast<bool>(excised));
+
+  DBStatus<void> ret = open_db();
+  ASSERT_FALSE(static_cast<bool>(ret));
+  EXPECT_EQ(ret.error(), DBCode::kCorruption);
+  EXPECT_EQ(log_size(), *excised);
+}
+
+// The same, for a corrupt record that a snapshot covers, so recovery skips it.
+TEST_F(DatabaseTest, RecoveryRejectsSkippedLengthHidingLaterCommits)
+{
+  const std::string safe = "safe", later = "later", value = "value";
+  const std::string middle(512, 'm');
+  ASSERT_TRUE(db_->put(std::as_bytes(std::span(safe)), 0,
+                       std::as_bytes(std::span(value))));
+  ASSERT_TRUE(db_->sync());
+  ErrnoStatus<off_t> middle_off = // NOLINT(misc-include-cleaner)
+      log_size();
+  ASSERT_TRUE(static_cast<bool>(middle_off));
+  ASSERT_TRUE(db_->put(std::as_bytes(std::span(middle)), 0,
+                       std::as_bytes(std::span(middle))));
+  auto snapshot = db_->sync_and_snapshot(0);
+  ASSERT_TRUE(snapshot);
+  ASSERT_TRUE(snapshot->second.get());
+  ASSERT_TRUE(db_->put(std::as_bytes(std::span(later)), 0,
+                       std::as_bytes(std::span(value))));
+  ASSERT_TRUE(db_->sync());
+  db_.reset();
+  ErrnoStatus<off_t> size = log_size(); // NOLINT(misc-include-cleaner)
+  ASSERT_TRUE(static_cast<bool>(size));
+  ASSERT_NO_FATAL_FAILURE(flip_length_bit(*middle_off));
+
+  DBStatus<void> ret = open_db();
+  ASSERT_FALSE(static_cast<bool>(ret));
+  EXPECT_EQ(ret.error(), DBCode::kCorruption);
+  EXPECT_EQ(log_size(), *size);
 }
 
 // Database::check must not modify the files it checks: it reports the last
