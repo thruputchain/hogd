@@ -72,8 +72,8 @@ public:
     SchedulerGetTipResult tip_result =
         sched_coord_client.schedcoord_get_tip()();
     CHECK_EQ(tip_result.outcome(), SchedulerGetTipOutcome::SchedulerGetTipOK);
-    execute_and_commit_genesis(sched_coord_client, tip_result.db_tip(),
-                               result.success().genesis_ceremony_txs);
+    GenesisBlock::execute_and_commit(sched_coord_client, tip_result.db_tip(),
+                                     result.success().genesis_ceremony_txs);
     tip_result = sched_coord_client.schedcoord_get_tip()();
     CHECK_EQ(tip_result.outcome(), SchedulerGetTipOutcome::SchedulerGetTipOK);
     DbTip ret = tip_result.db_tip();

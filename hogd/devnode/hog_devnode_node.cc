@@ -1032,9 +1032,9 @@ HogDevnodeNode::commit_initialization_batch(SignedTransactionBatch const &txs)
           client_res.error().error_code().message());
   }
   auto client = std::move(*client_res);
-  const auto tip = client.schedcoord_get_tip()();
+  SchedulerGetTipResult tip = client.schedcoord_get_tip()();
   CHECK_EQ(tip.outcome(), SchedulerGetTipOutcome::SchedulerGetTipOK);
-  execute_and_commit_genesis(client, tip.db_tip(), txs);
+  GenesisBlock::execute_and_commit(client, tip.db_tip(), txs);
 }
 
 void

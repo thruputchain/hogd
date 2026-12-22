@@ -23,6 +23,7 @@
 #include "hogd/base/types.h"
 #include "hogd/crypto/crypto.h"
 #include "hogd/genesis/genesis_configuration.h"
+#include "hogd/genesis/genesis_test_util.h"
 #include "hogd/hog_db/hog_db_dao.h"
 #include "hogd/hog_db/rpc_context.h"
 #include "hogd/hog_db/rpc_from_sched.h"
@@ -416,9 +417,8 @@ TEST(GenesisCeremonyBuilder, DirectAllocationsRejectNegativeAndExcessSupply)
             GenesisCeremonyError::kNegativeDistribution);
 
   const int128_t supply = std::numeric_limits<int128_t>::max();
-  const int128_t ceremony_funding = cost_model.get_balance_cost() +
-                                    cost_model.get_replay_cache_cost(1) +
-                                    cost_model.get_nnint_cost();
+  const int128_t ceremony_funding =
+      GenesisTestUtil::funding_per_transaction(cost_model);
   GenesisConfigurationBuilder excessive;
   excessive.add_account_allocation(account, supply - ceremony_funding + 1);
   auto excessive_result =
@@ -439,9 +439,8 @@ TEST(GenesisCeremonyBuilder,
 {
   const auto cost_model = StorageCostModel::default_cost_model();
   const int128_t supply = std::numeric_limits<int128_t>::max();
-  const int128_t ceremony_funding = cost_model.get_balance_cost() +
-                                    cost_model.get_replay_cache_cost(1) +
-                                    cost_model.get_nnint_cost();
+  const int128_t ceremony_funding =
+      GenesisTestUtil::funding_per_transaction(cost_model);
   auto contract = std::make_shared<Contract>(ContractType::kRv32);
   contract->rv32_contract() = load_contract_blob("fibonacci.rv32a");
   GenesisConfigurationBuilder builder;

@@ -55,6 +55,7 @@
 #include "hogd/genesis/genesis_block.h"
 #include "hogd/genesis/genesis_configuration.h"
 #include "hogd/genesis/genesis_constants.h"
+#include "hogd/genesis/genesis_test_util.h"
 #include "hogd/hog_db/status.h"
 #include "hogd/hog_exec/common/limits.h"
 #include "hogd/hog_exec/components/contract_trait.h"
@@ -5633,7 +5634,7 @@ TEST(Mempool, GenesisValidationIsAtomicAndRequiresCommit)
     submit();
     return coordinator_client.schedulercoord_validate_block(
         parent.db_tip().id,
-        genesis_validation_input(parent.db_tip(), unauthorized_txs))();
+        GenesisBlock::validation_input(parent.db_tip(), unauthorized_txs))();
   });
   ASSERT_EQ(ceremony_started_future.wait_for(std::chrono::seconds(5)),
             std::future_status::ready);
@@ -5664,7 +5665,8 @@ TEST(Mempool, GenesisValidationIsAtomicAndRequiresCommit)
                                                     t_to_parallel_batch(
                                                         txs)())();
     return coordinator_client.schedulercoord_validate_block(
-        parent.db_tip().id, genesis_validation_input(parent.db_tip(), txs))();
+        parent.db_tip().id,
+        GenesisBlock::validation_input(parent.db_tip(), txs))();
   };
   EXPECT_EQ(execute(failing_txs).outcome(),
             SchedulerValidationOutcome::SchedulerValidationInvalid);
@@ -5674,7 +5676,8 @@ TEST(Mempool, GenesisValidationIsAtomicAndRequiresCommit)
                                           kNativeTokenTotalSupplyKey))
                    .has_value());
 
-  const auto input = genesis_validation_input(parent.db_tip(), ceremony_txs);
+  const auto input =
+      GenesisBlock::validation_input(parent.db_tip(), ceremony_txs);
   auto malformed = input;
   malformed.transactions.nondeterministic_data = {};
   EXPECT_EQ(coordinator_client
@@ -5736,9 +5739,8 @@ TEST(Mempool, GenesisValidationIsAtomicAndRequiresCommit)
   const auto minted_supply = server.read_nnint128(
       ItemKey(kNativeTokenContractAddress, kNativeTokenTotalSupplyKey));
   ASSERT_TRUE(minted_supply.has_value());
-  const int128_t ceremony_funding = cost_model.get_balance_cost() +
-                                    cost_model.get_replay_cache_cost(1) +
-                                    cost_model.get_nnint_cost();
+  const int128_t ceremony_funding =
+      GenesisTestUtil::funding_per_transaction(cost_model);
   EXPECT_EQ(*minted_supply, (3 * allocation) + ceremony_funding);
 
   EXPECT_EQ(coordinator_client
@@ -5771,7 +5773,7 @@ TEST(Mempool, EmptyGenesisValidatesOnConfiguration)
             SchedulerProposalOutcome::SchedulerProposalError);
 
   auto &rpc = server.mempool_coord_rpc();
-  const auto input = genesis_validation_input(parent.db_tip(), {});
+  const auto input = GenesisBlock::validation_input(parent.db_tip(), {});
   const auto empty =
       rpc.schedulercoord_validate_block(parent.db_tip().id, input)();
   ASSERT_EQ(empty.outcome(), SchedulerValidationOutcome::SchedulerValidationOK);
@@ -5786,7 +5788,7 @@ TEST(Mempool, EmptyGenesisValidatesOnConfiguration)
   rpc.schedulercoord_discard_block(block.block_id)();
   EXPECT_EQ(rpc.schedulercoord_commit_block(block.block_id, value)(),
             SchedulerCommitOutcome::SchedulerCommitBlockNotFound);
-  execute_and_commit_genesis(rpc, parent.db_tip(), {});
+  GenesisBlock::execute_and_commit(rpc, parent.db_tip(), {});
 }
 
 TEST(Mempool, SubmitUnvettedDuplicateTxDropped)

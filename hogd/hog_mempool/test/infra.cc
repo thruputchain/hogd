@@ -150,8 +150,8 @@ MempoolTestInfra::start(const Options &options)
     SignedTransactionBatch ceremony_txs;
     ceremony_txs.append_range(
         builder.make_genesis_ceremony_transactions(cost_model));
-    execute_and_commit_genesis(*mempool_coord_server_->impl(), parent.db_tip(),
-                               ceremony_txs);
+    GenesisBlock::execute_and_commit(*mempool_coord_server_->impl(),
+                                     parent.db_tip(), ceremony_txs);
   }
 }
 
