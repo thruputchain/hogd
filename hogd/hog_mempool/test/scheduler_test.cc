@@ -222,7 +222,7 @@ TEST(Scheduler, AddVettedTx)
   EXPECT_EQ(scheduler->size(), 1UL);
 }
 
-TEST(Scheduler, AddVettedTxFromUnknownAccount)
+TEST(Scheduler, RejectsUnvettedTxFromUnknownAccount)
 {
   const ContractAddress kUnknownAccount = make_account_address(99);
 
@@ -262,6 +262,33 @@ TEST(Scheduler, AddVettedTxFromUnknownAccount)
   EXPECT_TRUE(scheduled.empty());
 }
 
+TEST(Scheduler, UnfundedVettedTxIsAvailableOnlyForReplayOfCurrentParent)
+{
+  MempoolTestInfra server;
+  const auto scheduler = server.mempool_coord_rpc().scheduler();
+  ASSERT_GT(scheduler->current_block(), 0);
+  fib_client_t client(make_account_address(99));
+  const auto txs = generate_unsigned_txs(client, 2);
+  const auto hash = sha256(txs[0]);
+  const auto outcomes =
+      scheduler->add_txs({txs[0]}, hash_txs({txs[0]}), {hash},
+                         Scheduler::CachedVariant::kSubmitVetted)();
+  ASSERT_EQ(outcomes.size(), 1UL);
+  EXPECT_EQ(outcomes.front(),
+            SchedGatewaySubmitOutcome::SchedGatewaySubmitAdmitted);
+  EXPECT_TRUE(scheduler->find_signed_tx(hash));
+  EXPECT_EQ(scheduler->size(), 0UL);
+
+  // Caching for replay must not make this account eligible for admission.
+  const auto unvetted = scheduler->add_txs({txs[1]}, hash_txs({txs[1]}))();
+  ASSERT_EQ(unvetted.size(), 1UL);
+  EXPECT_EQ(unvetted.front(),
+            SchedGatewaySubmitOutcome::SchedGatewaySubmitUnfunded);
+  scheduler->increment_current_block()();
+  EXPECT_FALSE(scheduler->find_signed_tx(hash));
+  EXPECT_EQ(scheduler->tx_cache_size(), 0UL);
+}
+
 TEST(Scheduler, UnreadableNativeTokenAgesReportInternalError)
 {
   MempoolTestInfra server;
@@ -281,8 +308,13 @@ TEST(Scheduler, UnreadableNativeTokenAgesReportInternalError)
   }
   const auto scheduler = server.mempool_coord_rpc().scheduler();
   const auto outcomes = scheduler->add_txs(txs, hash_txs(txs))();
+  const auto vetted =
+      scheduler->add_txs(txs, hash_txs(txs), {sha256(txs[0]), sha256(txs[1])},
+                         Scheduler::CachedVariant::kSubmitVetted)();
 
   ASSERT_EQ(outcomes.size(), txs.size());
+  EXPECT_EQ(vetted, outcomes);
+  EXPECT_EQ(scheduler->tx_cache_size(), 0UL);
   EXPECT_EQ(scheduler->size(), 0UL);
   for (size_t i = 0; i < txs.size(); ++i) {
     SCOPED_TRACE(i);

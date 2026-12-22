@@ -43,7 +43,6 @@
 #include "hogd/container/merkle/merkle_trie.h"
 #include "hogd/container/merkle/node.h"
 #include "hogd/crypto/crypto.h"
-#include "hogd/genesis/genesis_constants.h"
 #include "hogd/hog_mempool/config_hash.h"
 #include "hogd/hog_mempool/scheduler.h"
 #include "hogd/hog_mempool/shared.h"
@@ -2080,16 +2079,7 @@ MempoolCoordinatorRpc::prepare_and_validate_chunk(
     co_return ret;
   }
 
-  if (last_committed_block_.value.proposal_header.block_height == 0 &&
-      std::ranges::any_of(prepared.proposed_txs, [](const auto &tx) {
-        return tx.signed_tx.tx.invocation.invoked_address !=
-               kGenesisRootContractAddress;
-      })) {
-    ret.outcome = SchedulerValidationOutcome::SchedulerValidationInvalid;
-  }
-  else {
-    ret.outcome = co_await validate_batch(block_id, prepared.proposed_txs);
-  }
+  ret.outcome = co_await validate_batch(block_id, prepared.proposed_txs);
   ret.txs.reserve(prepared.proposed_txs.size());
   for (ProposedTransaction &proposed_tx : prepared.proposed_txs) {
     ret.txs.push_back(std::move(proposed_tx.signed_tx));

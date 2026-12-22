@@ -414,7 +414,8 @@ TEST(Mempool, SubmitUnvettedWithOutcomesRejectsMalformedBatch)
                std::runtime_error);
 }
 
-TEST(Mempool, RejectsUnfundedPubkeyAccountAfterAuthentication)
+static SignedTransactionBatch
+signed_unfunded_pubkey_batch()
 {
   auto [raw_public_key, raw_secret_key] = ed25519_keygen();
   PublicKey public_key(CryptographicScheme::Ed25519);
@@ -426,7 +427,7 @@ TEST(Mempool, RejectsUnfundedPubkeyAccountAfterAuthentication)
   const std::optional<ContractAddress> address = pubkey_auth_address(preimage);
   if (!address.has_value()) {
     ADD_FAILURE() << "failed to derive pubkey auth address";
-    return;
+    return {};
   }
 
   fib_client_t fib_client(*address);
@@ -438,7 +439,12 @@ TEST(Mempool, RejectsUnfundedPubkeyAccountAfterAuthentication)
   txs[0].signatures.push_back(make_signature(secret_key, txs[0].tx,
                                              /*public_key_id=*/0,
                                              MempoolTestInfra::kNetworkHash));
+  return txs;
+}
 
+TEST(Mempool, RejectsUnfundedPubkeyAccountAfterAuthentication)
+{
+  auto txs = signed_unfunded_pubkey_batch();
   MempoolTestInfra server;
   MempoolGatewayRpc gateway(&server.mempool_coord_rpc());
   const ssize_t auth_failures_before =
@@ -2978,6 +2984,10 @@ class MempoolValidationExecutorResultTest : public testing::Test {
 protected:
   static constexpr size_t kNumBlockTxs = 2;
 
+  explicit MempoolValidationExecutorResultTest(bool skip_genesis_block = false)
+    : server_(skip_genesis_block)
+  {}
+
   void SetUp() override
   {
     fib_client_t fib_client(MempoolTestInfra::kAccountAddresses[0]);
@@ -2993,7 +3003,11 @@ protected:
     ASSERT_EQ(res_nominate.outcome(),
               SchedulerProposalOutcome::SchedulerProposalOK);
     proposal_ = res_nominate.proposed_block().proposal;
+    install_scripted_executor();
+  }
 
+  void install_scripted_executor()
+  {
     executor_.start_server(/*port=*/0);
     x23::Vec<exec_sched_client_t> &exec_clients =
         server_.mempool_coord_rpc().exec_clients_;
@@ -3034,6 +3048,47 @@ private:
   x23::Vec<exec_sched_client_t> swapped_clients_;
   bool swapped_ = false;
 };
+
+class MempoolGenesisValidationTest
+  : public MempoolValidationExecutorResultTest {
+protected:
+  MempoolGenesisValidationTest()
+    : MempoolValidationExecutorResultTest(/*skip_genesis_block=*/true)
+  {}
+
+  void SetUp() override
+  {
+    GenesisConfigurationBuilder builder;
+    auto root_contract = load_stock_genesis_root_contract();
+    auto &rpc = server_.mempool_coord_rpc();
+    ASSERT_EQ(rpc.schedcoord_load_genesis_configuration(
+                  builder.build(MempoolTestInfra::kNetworkHash,
+                                StorageCostModel::default_cost_model(),
+                                *root_contract, stock_network_config()))(),
+              DbSchedResult::DbSchedResultOK);
+    server_.register_runtime_after_genesis();
+    install_scripted_executor();
+  }
+};
+
+TEST_F(MempoolGenesisValidationTest, ForwardsNonRootInvocationToExecutor)
+{
+  auto &rpc = server_.mempool_coord_rpc();
+  const auto tip = rpc.schedcoord_get_tip()();
+  ASSERT_EQ(tip.outcome(), SchedulerGetTipOutcome::SchedulerGetTipOK);
+  ASSERT_EQ(tip.db_tip().value.proposal_header.block_height, 0);
+  const auto txs = signed_unfunded_pubkey_batch();
+  ASSERT_EQ(txs.size(), 1UL);
+  ASSERT_NE(txs.front().tx.invocation.invoked_address,
+            kGenesisRootContractAddress);
+  rpc.schedulercoord_submit_vetted(ValidatorID{}, t_to_parallel_batch(txs)())();
+  const auto input = genesis_validation_input(tip.db_tip(), txs);
+  const auto result =
+      rpc.schedulercoord_validate_block(tip.db_tip().id, input)();
+  EXPECT_EQ(executor().validated_tx_count(), 1UL);
+  EXPECT_EQ(result.outcome(),
+            SchedulerValidationOutcome::SchedulerValidationOK);
+}
 
 TEST_F(MempoolValidationExecutorResultTest, TxValidationFailureIsInvalid)
 {
@@ -5658,11 +5713,6 @@ TEST(Mempool, GenesisValidationIsAtomicAndRequiresCommit)
                    .read_nnint128(ItemKey(kNativeTokenContractAddress,
                                           kNativeTokenTotalSupplyKey))
                    .has_value());
-
-  auto wrong_root = ceremony_txs;
-  wrong_root.front().tx.invocation.invoked_address = *native_account;
-  EXPECT_NE(execute(wrong_root).outcome(),
-            SchedulerValidationOutcome::SchedulerValidationOK);
 
   const auto input = genesis_validation_input(parent.db_tip(), ceremony_txs);
   auto malformed = input;

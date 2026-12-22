@@ -306,6 +306,7 @@ public:
   }
   x23::Async<void> increment_current_block()
   {
+    clear_replay_cache();
     current_block_.fetch_add(1, std::memory_order_relaxed);
     co_await prune_transaction_outcomes();
   }
@@ -481,6 +482,7 @@ private:
   // the tx's account, as every cache writer does, so the entry read here is
   // current.
   void erase_cached_tx(const TransactionHash &tx_hash);
+  void clear_replay_cache();
   // TODO(jhumphri): Give this a better name.
   void cycle_accounts_during_schedule_helper(
       const std::unordered_set<ContractAddress, SipHash24Hasher> &accounts,
@@ -550,6 +552,11 @@ private:
       txs_;
   SynchronizedMap<TransactionHash, std::shared_ptr<TxValue>, SipHash24Hasher>
       txs_by_body_;
+  // Vetted bodies without a funded account can be validated against the
+  // current parent, but never enter a runqueue. Drop any unused ones at
+  // commit. Parallel submit workers append under [replay_lock_].
+  std::mutex replay_lock_;
+  std::vector<TransactionHash> replay_only_;
   // Per-account scheduler state, including native-token ages and the account
   // runqueue.
   SynchronizedMap<ContractAddress, AccountState, SipHash24Hasher> accounts_;
