@@ -45,6 +45,7 @@
 #include "hogd/hog_db/hog_types.h"
 #include "hogd/hog_db/invoke_tx.h"
 #include "hogd/hog_db/materialized_change.h"
+#include "hogd/hog_db/ramdb_test_support.h"
 #include "hogd/hog_db/recover_to_height.h"
 #include "hogd/hog_db/rpc_context.h"
 #include "hogd/hog_db/rpc_from_auth.h"
@@ -137,12 +138,9 @@ struct CommitHarness {
       CHECK(dir.has_value());
       dir_path = dir->get_path();
     }
-    auto db = RAMDB::open(dir_path.string(),
-                          Database::estimate_heap_size(kTestRamBytes), 0,
-                          kDiskLogFileThreshold, backend);
-    CHECK(db.has_value());
-    CHECK(db->is_rust() == (backend == RamdbBackend::kRust));
-    HogDbDAO dao(std::move(*db));
+    HogDbDAO dao(TestRamdb::open(dir_path.string(),
+                                 Database::estimate_heap_size(kTestRamBytes),
+                                 backend));
     auto cost_model = StorageCostModel::default_cost_model();
     CHECK(dao.write_cost_model(cost_model).has_value());
     ctx = std::make_unique<RPCContext>(std::move(dao), nullptr);
@@ -253,12 +251,6 @@ struct CommitHarness {
 // Checks live visibility while commit_block() has published tip_ but sync() is
 // paused.
 class CommitSyncBoundaryTest : public ::testing::TestWithParam<RamdbBackend> {};
-
-std::string
-backend_param_name(const ::testing::TestParamInfo<RamdbBackend> &info)
-{
-  return info.param == RamdbBackend::kRust ? "Rust" : "Cpp";
-}
 
 TEST_P(CommitSyncBoundaryTest, PausedSyncServesPublishedHeightAndLiveRows)
 {
@@ -622,9 +614,8 @@ TEST_P(CommitSyncBoundaryTest, LargestValidRecordsRoundtripAcrossBackends)
 }
 
 INSTANTIATE_TEST_SUITE_P(Backends, CommitSyncBoundaryTest,
-                         ::testing::Values(RamdbBackend::kCpp,
-                                           RamdbBackend::kRust),
-                         backend_param_name);
+                         testing::ValuesIn(TestRamdb::kBackends),
+                         TestRamdb::param_name);
 
 // A partial-batch failure inside apply_partitions() poisons the Rust handle so
 // partial writes cannot commit; reopen recovers the prior height.
