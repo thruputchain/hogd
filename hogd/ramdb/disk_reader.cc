@@ -708,10 +708,12 @@ DiskReader::cleanup(const Directory &dir, uint64_t recover_from_lsn)
   // such a snapshot for recovery to later LSNs, but do not count on it below.
   std::vector<FileMetadata> recovery_bases;
   for (const FileMetadata &file : *files) {
-    if (file.snapshot_file_ && file.end_lsn_exclusive_ > recover_from_lsn)
+    if (file.snapshot_file_ && file.end_lsn_exclusive_ > recover_from_lsn) {
       needed.emplace(file.path_);
-    else
+    }
+    else {
       recovery_bases.push_back(file);
+    }
   }
 
   std::optional<FileMetadata> snapshot{};

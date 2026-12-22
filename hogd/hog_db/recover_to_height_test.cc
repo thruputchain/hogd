@@ -1,7 +1,6 @@
 #include <gtest/gtest.h>
 
 #include <cstddef>
-#include <cstdint>
 #include <memory>
 #include <optional>
 #include <utility>
@@ -64,10 +63,12 @@ protected:
       tip.id = id_base + h;
       tip.value.proposal_header.block_height = h;
       ASSERT_TRUE(dao.write_dbtip(tip).has_value());
-      if (h == snapshot_height)
+      if (h == snapshot_height) {
         ASSERT_TRUE(ramdb.sync_and_snapshot(0).has_value());
-      else
+      }
+      else {
         ASSERT_TRUE(dao.commit().has_value());
+      }
     }
   }
 
