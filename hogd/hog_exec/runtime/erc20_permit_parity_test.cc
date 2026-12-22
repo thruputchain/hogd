@@ -706,6 +706,14 @@ protected:
                                error));
   }
 
+  static Record token_permit_abort(itc_erc20_permit::TokenPermitError error)
+  {
+    return aborted(
+        abort_bytes(calculate_selector(u8"0.1", u8"thruput-token-permit-if",
+                                       u8"TokenPermitError"),
+                    error));
+  }
+
   // A relayed step's record is the relay's frame around the token call's
   // record; strip it after checking the relay itself returned.
   static Record unwrap_relay(Step const &step, Record const &record)
@@ -855,13 +863,8 @@ TEST_F(Erc20PermitParityTest, TokenPermitChecksAndConsumesGrants)
   });
   ASSERT_EQ(results.size(), 10U);
   using Error = itc_erc20_permit::TokenPermitError;
-  auto const permit_selector =
-      calculate_selector(u8"0.1", u8"thruput-token-permit-if",
-                         u8"TokenPermitError");
-  EXPECT_EQ(results[0],
-            aborted(abort_bytes(permit_selector, Error::NotSpender)));
-  EXPECT_EQ(results[1],
-            aborted(abort_bytes(permit_selector, Error::ExceedsGrant)));
+  EXPECT_EQ(results[0], token_permit_abort(Error::NotSpender));
+  EXPECT_EQ(results[1], token_permit_abort(Error::ExceedsGrant));
   EXPECT_EQ(results[2],
             token_abort(itc_erc20_permit::TokenError::NegativeAmount));
   EXPECT_EQ(results[3], ok());
@@ -877,6 +880,40 @@ TEST_F(Erc20PermitParityTest, TokenPermitChecksAndConsumesGrants)
   EXPECT_EQ(results[9], ok_amount(0));
   expect_signatures({kTokenAllowanceChangeEvent, kTokenTransferEvent,
                      kTokenAllowanceDeleteEvent});
+}
+
+TEST_F(Erc20PermitParityTest, RejectedGrantsCanBeRetriedAcrossInterfaces)
+{
+  std::vector<GrantSpec> const grant{{.spender = kOwner, .amount = 9}};
+  auto retry_erc20 =
+      permit_step<u8"transfer_from_signed">(kOwner, {}, SignedToken{},
+                                            kReceiver, make_amount(6));
+  retry_erc20.reuse_grants_of = 0;
+  auto retry_token =
+      token_permit_step<u8"transfer_from_signed">(kTransferFromSigned, kOwner,
+                                                  {}, SignedToken{}, kReceiver,
+                                                  make_amount(7));
+  retry_token.reuse_grants_of = 2;
+
+  auto results = expect_parity({
+      token_permit_step<u8"transfer_from_signed">(kTransferFromSigned, kOwner,
+                                                  grant, SignedToken{},
+                                                  kReceiver, make_amount(10)),
+      retry_erc20,
+      permit_step<u8"transfer_from_signed">(kOwner, grant, SignedToken{},
+                                            kReceiver, make_amount(10)),
+      retry_token,
+      erc20_step<u8"get_balance_of">(kOwner, kReceiver),
+      erc20_step<u8"get_balance">(kOwner),
+  });
+  EXPECT_EQ(results, (std::vector<Record>{
+                         token_permit_abort(
+                             itc_erc20_permit::TokenPermitError::ExceedsGrant),
+                         ok(),
+                         aborted(permit_abort(
+                             itc_erc20_permit::ERC20PermitError::ExceedsGrant)),
+                         ok(), ok_amount(13), ok_amount(kOwnerFunds - 13)}));
+  expect_signatures({kErc20TransferEvent, kTokenTransferEvent});
 }
 
 TEST_F(Erc20PermitParityTest, DiscoveryReportsBothSurfaces)
