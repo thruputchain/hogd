@@ -14,7 +14,6 @@
 #include <future>
 #include <iterator>
 #include <mutex>
-#include <new>
 #include <queue>
 #include <ranges>
 #include <stop_token>
@@ -24,7 +23,6 @@
 #include <version>
 
 #include "hogd/base/bits.h"
-#include "hogd/base/cleanup.h"
 #include "hogd/base/compiler.h"
 #include "hogd/base/log.h"
 #include "hogd/base/os.h"
@@ -159,59 +157,34 @@ public:
                          size_t width = kDefaultParallelRangeWidth,
                          Proj proj = {})
   {
-    std::vector<std::future<void>> completions;
-    completions.reserve(divide_up<size_t>(r.size(), width));
-    // Drain all in-flight futures on scope exit so workers never outlive
-    // the locals they capture by reference (r, f, proj).
-    Defer drain{[&completions] {
-      for (auto &f : completions)
-        f.wait();
-    }};
-    std::exception_ptr eptr;
-    // The chunk subranges captured in submit() lambdas contain
-    // transform_view iterators whose _M_parent points into |range|.
-    // |range| must therefore outlive the try block, because worker threads
-    // dereference those iterators while we wait on the futures below.
 #ifdef __cpp_lib_ranges_chunk
+    // Jobs hold iterators into [range], so it must outlive [scope].
     auto range = r | std::views::chunk(width);
 #endif
-    try {
+    JobScope scope(*this);
+    scope.reserve(divide_up<size_t>(r.size(), width));
 #ifdef __cpp_lib_ranges_chunk
-      std::ranges::for_each(range, [this, &f, proj, &completions](
-                                       std::ranges::viewable_range auto &&r) {
-        completions.emplace_back(
-            submit([proj, &f, r = std::forward<decltype(r)>(r)] {
-              for (auto &&v : r) {
-                f(std::invoke(proj, v));
-              }
-            }));
+    std::ranges::for_each(range, [&f, &proj, &scope](
+                                     std::ranges::viewable_range auto &&r) {
+      scope.submit([proj, &f, r = std::forward<decltype(r)>(r)] {
+        for (auto &&v : r) {
+          f(std::invoke(proj, v));
+        }
       });
+    });
 #else  // defined(__cpp_lib_ranges_chunk)
-      // LLVM doesn't support std::views::chunk yet.
-      for (size_t i = 0; i < r.size(); i += width) {
-        size_t end = std::min<size_t>(i + width, r.size());
+    // LLVM doesn't support std::views::chunk yet.
+    for (size_t i = 0; i < r.size(); i += width) {
+      size_t end = std::min<size_t>(i + width, r.size());
 
-        completions.emplace_back(submit([proj, &f, i, end, &r]() {
-          for (size_t j = i; j < end; ++j) {
-            f(std::invoke(proj, r[j]));
-          }
-        }));
-      }
+      scope.submit([proj, &f, i, end, &r]() {
+        for (size_t j = i; j < end; ++j) {
+          f(std::invoke(proj, r[j]));
+        }
+      });
+    }
 #endif // defined(__cpp_lib_ranges_chunk)
-    } catch (std::bad_alloc &e) {
-      eptr = std::current_exception();
-      error("Failed to allocate memory in worker_pool::for_each_parallel: {}",
-            e.what());
-    }
-
-    drain.reset();
-    for (std::future<void> &f : completions) {
-      // Rethrows the exception, if it exists.
-      f.get();
-    }
-    if (eptr) [[unlikely]] {
-      std::rethrow_exception(eptr);
-    }
+    scope.wait();
   }
 
   // JobScope collects the futures for jobs submitted to a WorkerPool and
@@ -224,8 +197,7 @@ public:
   // by submit() itself partway through a submit loop. A worker therefore can
   // never dereference a captured local after that local has left scope.
   //
-  // It is the reusable form of the scope-exit drain in for_each_parallel();
-  // prefer it over a hand-rolled vector<future<void>> + wait loop, which
+  // Prefer it over a hand-rolled vector<future<void>> + wait loop, which
   // leaves the captured locals exposed if an exception (e.g. an allocation
   // failure in submit()) escapes before the wait loop runs.
   //
