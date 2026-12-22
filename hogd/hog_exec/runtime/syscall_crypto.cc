@@ -165,8 +165,7 @@ syscall_SHA256Finalize_inner(SystemCallHandler &handler, uint32_t input_index,
 // public key
 // Returns: Status code indicating if verification succeeded and gas cost
 SyscallInnerResult
-syscall_VerifySignature_inner(SystemCallHandler * /*unused*/,
-                              WrappedGasAmount remaining_gas,
+syscall_VerifySignature_inner(WrappedGasAmount remaining_gas,
                               int32_t input_scheme,
                               std::span<const std::byte> input_signature,
                               std::span<const std::byte> input_public_key,

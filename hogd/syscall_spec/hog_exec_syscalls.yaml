@@ -8,8 +8,8 @@
 #   needs_context: (default true) inner body is handed the SystemCallHandler&
 #              (syscall_handler). Set false for a syscall that needs nothing
 #              of the handler's state.
-#   stateless: (default false) inner body is handed a SystemCallHandler*, null
-#              outside a transaction. Only for one that reads no state from it.
+#   stateless: (default false) can run outside a transaction, where the
+#              SystemCallHandler* handed to its body, if any, is null.
 #   needs_gas: (default false) inner body is handed the frame's remaining gas
 #              (WrappedGasAmount remaining_gas) to reserve variable,
 #              input-dependent costs.
@@ -33,6 +33,7 @@ syscalls:
   GetTransactionStatistics:
     needs_gas: true
   VerifySignature:
+    needs_context: false
     needs_gas: true
     stateless: true
   Ristretto255Msm:
