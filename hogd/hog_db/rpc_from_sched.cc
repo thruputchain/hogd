@@ -197,23 +197,24 @@ HogDbSchedRpc::commit_block(BlockID id, ConsensusValue value,
   {
     RPCContext::CommitPublicationGuard publication_guard(ctx_, id);
 
+    // Once btx->get().commit() begins mutating live RAMDB state (and
+    // CommitPublicationGuard invalidates sibling blocks), any apply, invariant,
+    // tip-update, or sync failure leaves live memory diverged from durable disk
+    // state. Fail-stop so readers cannot observe non-durable state.
     HogDbStatus<void> ret = btx->get().commit();
     if (!ret) {
-      // Cleanup the block tx if commit failed.
-      return ret.error();
+      panic("failed to apply block {} to RAMDB: {}", id, ret.error());
     }
 
     if (!ctx_.get_db().check_invariants()) {
-      error("invariants check failed!!!");
-      // TODO(geoff): Figure out if there's a way to rollback the block tx,
-      // in ramdb; otherwise, the state is in some kind of corrupted version
-      // where some core invariant is violated.
-      return HogDbError(HogDbCode::kInternal);
+      panic("invariants check failed after applying block {}", id);
     }
 
     ret = ctx_.update_dbtip(id, std::move(value), db_hash);
-    if (!ret)
-      return ret.error();
+    if (!ret) {
+      panic("failed to update DbTip after applying block {}: {}", id,
+            ret.error());
+    }
   }
 
   // persist everything to the ramdb. Writes have quiesced here (sync()'s
@@ -224,8 +225,9 @@ HogDbSchedRpc::commit_block(BlockID id, ConsensusValue value,
   HogDbStatus<uint64_t> lsn = ctx_.get_db().snapshot_recommended()
                                   ? ctx_.get_db().commit_and_snapshot()
                                   : ctx_.get_db().commit();
-  if (!lsn)
-    return lsn.error();
+  if (!lsn) {
+    panic("failed to sync committed block {}: {}", id, lsn.error());
+  }
 
   DbTip committed_tip = ctx_.get_tip();
   auto committed_txs_hash = committed_tip.value.proposal_header.txs_hash;

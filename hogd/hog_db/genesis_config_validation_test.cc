@@ -546,8 +546,8 @@ TEST(GenesisCeremonyBuilder, LargeCeremoniesSpreadOverExpiryHeights)
 }
 
 // Pin the transaction encoding for small initializers that split by count.
-// The digest includes the Fibonacci artifact and the storage funding for
-// a root whose balance already exists at height zero.
+// The digest includes the Fibonacci contract built with SDK 0.68.0-rc.3
+// and the funding for a root whose balance already exists at height zero.
 TEST(GenesisCeremonyBuilder, SmallCeremoniesKeepTheirBytes)
 {
   const auto cost_model = StorageCostModel::default_cost_model();
@@ -570,7 +570,7 @@ TEST(GenesisCeremonyBuilder, SmallCeremoniesKeepTheirBytes)
   batch.append(result->begin(), result->end());
   const SHA256Hash digest = sha256(batch);
   EXPECT_EQ(encode_hex(std::as_bytes(std::span(digest))),
-            "1fe9cabdcb6f5c3eed2e7f344ae3a4aa5d7e26454ebfb5fd2cc6e6616d9d545b");
+            "5ef8a41a7bacd75db22addc2ad4e2d52453117c3f362fdf1a06bc9a4b8a7cbee");
 }
 
 // NOLINTEND(bugprone-unchecked-optional-access)
