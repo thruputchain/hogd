@@ -12,9 +12,9 @@ impl TxContextTest for TxContextTestContract {
     }
 
     fn get_block_height() -> i64 {
-        let mut height: BlockHeight = 0.into();
+        let mut height = BlockHeight::ZERO;
         sys::raw_GetBlockHeight(&mut height).unwrap();
-        height.into_inner()
+        height.as_blocks()
     }
 
     fn test_tx_stats_gas_remaining() {
