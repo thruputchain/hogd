@@ -58,6 +58,7 @@
 #include "hogd/hog_db/rpc_from_sched.h"
 #include "hogd/hog_db/status.h"
 #include "hogd/hog_exec/interface/rpc_from_view_gateway.h"
+#include "hogd/hog_exec/runtime/view/view.h"
 #include "hogd/hog_indexer/db.h"
 #include "hogd/hog_indexer/pull_controller.h"
 #include "hogd/hog_indexer/rpc_from_block_explorer.h"
@@ -614,7 +615,7 @@ HogDevnodeNode::HogDevnodeNode(
 
     view_gateway_server_ = std::make_unique<ViewGatewayServer>(
         format_advertised_address(bind_host_, db_executor_server_->port()),
-        bind_host_, event_exec_server_.port());
+        bind_host_, event_exec_server_.port(), View::Traces::kIncluded);
     view_gateway_server_->start_server(make_bind_host_port(bind_host_,
                                                            /*port=*/0));
 

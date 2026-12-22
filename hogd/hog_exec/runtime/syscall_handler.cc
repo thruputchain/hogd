@@ -1259,6 +1259,12 @@ SystemCallHandler::get_trace() const
   return invocation_frame_trace_.get();
 }
 
+std::unique_ptr<InvocationFrameTrace>
+SystemCallHandler::extract_trace()
+{
+  return std::move(invocation_frame_trace_);
+}
+
 DbConflictResult const &
 SystemCallHandler::last_commit_conflict() const
 {
