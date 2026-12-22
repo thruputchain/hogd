@@ -98,7 +98,6 @@ public:
     std::future<Ret> future = promise.get_future();
 
     std::scoped_lock g(lock_);
-    pending_jobs_.fetch_add(1, std::memory_order_relaxed);
     jobs_.emplace(
         [p = std::move(promise), fn = std::forward<Func>(func)] mutable {
           // handle void return values
@@ -125,6 +124,7 @@ public:
             p.set_value(ret);
           }
         });
+    pending_jobs_.fetch_add(1, std::memory_order_relaxed);
 
     // notify workers of the new job and return.
     if (active_workers_ < target_workers_)
@@ -140,8 +140,8 @@ public:
   void submit_detached(Func &&func)
   {
     std::scoped_lock g(lock_);
-    pending_jobs_.fetch_add(1, std::memory_order_relaxed);
     jobs_.emplace(std::forward<Func>(func));
+    pending_jobs_.fetch_add(1, std::memory_order_relaxed);
     if (active_workers_ < target_workers_)
       cv_.notify_one();
   }
