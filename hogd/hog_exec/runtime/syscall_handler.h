@@ -178,7 +178,7 @@ public:
   void enable_tracing_from_next_frame();
   InvocationFrameTrace const *get_trace() const;
   // Moves the trace out once its root frame has finished; null if tracing was
-  // not enabled or any frame's trace was dropped after an allocation failure.
+  // not enabled or the trace was dropped after an allocation failure.
   std::unique_ptr<InvocationFrameTrace> extract_trace();
 
   void start_syscall_trace(SyscallNo syscall_number,
@@ -551,9 +551,6 @@ private:
   std::unique_ptr<InvocationFrameTrace> invocation_frame_trace_;
   // Stack depth of the trace's root frame.
   std::size_t traced_root_depth_ = 0;
-  // Set when a frame's trace is dropped or cut short, so extract_trace() never
-  // returns a tree with a call missing.
-  bool trace_incomplete_ = false;
 #if HOGD_RV32_STACK_USAGE_ENABLED
   std::vector<Rv32StackUsageRecord> rv32_stack_usage_;
 #endif

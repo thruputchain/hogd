@@ -1003,7 +1003,6 @@ SystemCallHandler::start_frame(Invocation invocation, InvokeFlagSet flags,
       warn("dropping invocation frame trace after allocation failure: {}",
            e.what());
       invocation_frame_trace_ = nullptr;
-      trace_incomplete_ = true;
     }
   }
   try {
@@ -1013,7 +1012,6 @@ SystemCallHandler::start_frame(Invocation invocation, InvokeFlagSet flags,
   } catch (std::exception &e) {
     warn("dropping invocation frame trace after setup failure: {}", e.what());
     invocation_frame_trace_ = nullptr;
-    trace_incomplete_ = true;
   }
   // Frame admission mutates the invocation frame stack and parent auth-token
   // ownership through throwing STL allocations. Unlike the best-effort trace
@@ -1113,7 +1111,6 @@ SystemCallHandler::finish_frame_impl(
         // the frame (#2646), preserving the frame cleanup and parent-trace
         // restoration below. The no-allocation reporter avoids throwing again.
         report_dropped_log(e.what());
-        trace_incomplete_ = true;
       }
     }
 
@@ -1175,7 +1172,6 @@ SystemCallHandler::finish_frame_impl(
         // A failed emplace() leaves out.outputs empty (no partial attachment),
         // and the no-allocation reporter avoids throwing again from this catch.
         report_dropped_log(e.what());
-        trace_incomplete_ = true;
       }
     }
   }
@@ -1215,7 +1211,6 @@ SystemCallHandler::start_syscall_trace(SyscallNo syscall_number,
       // no-allocation reporter avoids throwing again from this catch.
       report_dropped_log(e.what());
       invocation_frame_trace_ = nullptr;
-      trace_incomplete_ = true;
     }
   }
 }
@@ -1277,9 +1272,6 @@ std::unique_ptr<InvocationFrameTrace>
 SystemCallHandler::extract_trace()
 {
   assert(invocation_frame_stack_.size() <= traced_root_depth_);
-  if (trace_incomplete_) {
-    return nullptr;
-  }
   return std::move(invocation_frame_trace_);
 }
 
