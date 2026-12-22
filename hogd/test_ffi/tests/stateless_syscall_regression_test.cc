@@ -243,12 +243,18 @@ TEST_F(StatelessSyscallTest, MatchesInTransactionCallsAndOnlyThoseAreCharged)
   });
   ASSERT_EQ(finish.ffi_error_code, kTestFFIErrorCodeNone);
   // A zero divisor pays only for the crossing.
+  const GasAmount mul_div_rem_gas =
+      (kU128Calls.size() + kU256Calls.size()) * kSyscallBaseCost +
+      (kU128Calls.size() - 1) * kU128MulDivRemCost +
+      (kU256Calls.size() - 1) * kU256MulDivRemCost;
+  const GasAmount sqrt_gas = kSyscallBaseCost + kU256SqrtCost;
+  const GasAmount sha256_gas =
+      kSyscallBaseCost + GasCost::sha256_hash(kMessage.size());
+  const GasAmount verify_gas =
+      kSyscallBaseCost + GasCost::verify_signature(kMessage.size());
+  // One valid signature and one invalid.
   EXPECT_EQ(finish.gas_consumed,
-            (kU128Calls.size() + kU256Calls.size() + 4) * kSyscallBaseCost +
-                (kU128Calls.size() - 1) * kU128MulDivRemCost +
-                (kU256Calls.size() - 1) * kU256MulDivRemCost + kU256SqrtCost +
-                GasCost::sha256_hash(kMessage.size()) +
-                2 * GasCost::verify_signature(kMessage.size()));
+            mul_div_rem_gas + sqrt_gas + sha256_gas + 2 * verify_gas);
 
   EXPECT_EQ(close_syscall_handler(handler.syscall_handler),
             kTestFFIErrorCodeNone);
