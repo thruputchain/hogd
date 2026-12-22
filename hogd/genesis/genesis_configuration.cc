@@ -204,21 +204,16 @@ GenesisConfigurationBuilder::try_make_genesis_ceremony_transactions(
     chunks.emplace_back(0, 0);
   }
 
-  // Every transaction executes independently against the height-0 snapshot,
-  // so make each one self-funding. The minted funding is consumed by the rows
-  // that transaction creates; no economic state needs to be prewritten.
+  // Each transaction runs against the height-0 snapshot. The root already
+  // has a balance, so it only needs to fund its replay cache.
   const uint128_t root_funding =
-      static_cast<uint128_t>(cost_model.get_balance_cost()) +
       static_cast<uint128_t>(cost_model.get_replay_cache_cost(1));
   const uint128_t token_funding =
       static_cast<uint128_t>(cost_model.get_balance_cost()) +
       static_cast<uint128_t>(cost_model.get_nnint_cost());
 
-  // The root contract mints each distribution plus enough native token to
-  // create the root replay/balance rows and token supply/balance rows for every
-  // ceremony transaction. Total supply is a nonnegative int128, so reject the
-  // artifact before emitting transactions if all of those mints would take it
-  // past INT128_MAX.
+  // Include each transaction's storage funding alongside the distributions
+  // when checking that the minted supply fits in a nonnegative int128.
   auto remaining_supply =
       static_cast<uint128_t>(std::numeric_limits<int128_t>::max());
   const std::size_t transaction_count = chunks.size();

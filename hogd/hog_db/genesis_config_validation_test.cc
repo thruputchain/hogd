@@ -416,7 +416,7 @@ TEST(GenesisCeremonyBuilder, DirectAllocationsRejectNegativeAndExcessSupply)
             GenesisCeremonyError::kNegativeDistribution);
 
   const int128_t supply = std::numeric_limits<int128_t>::max();
-  const int128_t ceremony_funding = (2 * cost_model.get_balance_cost()) +
+  const int128_t ceremony_funding = cost_model.get_balance_cost() +
                                     cost_model.get_replay_cache_cost(1) +
                                     cost_model.get_nnint_cost();
   GenesisConfigurationBuilder excessive;
@@ -439,7 +439,7 @@ TEST(GenesisCeremonyBuilder,
 {
   const auto cost_model = StorageCostModel::default_cost_model();
   const int128_t supply = std::numeric_limits<int128_t>::max();
-  const int128_t ceremony_funding = (2 * cost_model.get_balance_cost()) +
+  const int128_t ceremony_funding = cost_model.get_balance_cost() +
                                     cost_model.get_replay_cache_cost(1) +
                                     cost_model.get_nnint_cost();
   auto contract = std::make_shared<Contract>(ContractType::kRv32);
@@ -545,10 +545,9 @@ TEST(GenesisCeremonyBuilder, LargeCeremoniesSpreadOverExpiryHeights)
   EXPECT_EQ((*result)[txs - 1].tx.uniquifier.nonce, txs - 1);
 }
 
-// Ceremonies within the old limits (16 entries per transaction, initializers
-// far under the byte budget) keep the exact bytes the builder made before the
-// budget. The digest was taken from that builder, and moves only when the
-// built fibonacci contract does (last: SDK 0.67.1).
+// Pin the transaction encoding for small initializers that split by count.
+// The digest includes the Fibonacci artifact and the storage funding for
+// a root whose balance already exists at height zero.
 TEST(GenesisCeremonyBuilder, SmallCeremoniesKeepTheirBytes)
 {
   const auto cost_model = StorageCostModel::default_cost_model();
@@ -571,7 +570,7 @@ TEST(GenesisCeremonyBuilder, SmallCeremoniesKeepTheirBytes)
   batch.append(result->begin(), result->end());
   const SHA256Hash digest = sha256(batch);
   EXPECT_EQ(encode_hex(std::as_bytes(std::span(digest))),
-            "2b903f5ff38569efba03799906eea95d778781f45a7b4bad28c3d6fec92e259a");
+            "1fe9cabdcb6f5c3eed2e7f344ae3a4aa5d7e26454ebfb5fd2cc6e6616d9d545b");
 }
 
 // NOLINTEND(bugprone-unchecked-optional-access)

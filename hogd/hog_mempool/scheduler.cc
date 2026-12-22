@@ -729,8 +729,7 @@ Scheduler::add_txs_helper(const SignedTransaction &tx,
   const ContractAddress &account = tx.tx.invocation.invoked_address;
   const TxKey key{.expiry_block_height = tx.tx.uniquifier.block_expiry_height,
                   .tx_hash = tx_hash};
-  auto [account_state, account_lock] = accounts_.find(account);
-  CHECK(account_state || on_variant == CachedVariant::kSubmitVetted);
+  auto [account_state, account_lock] = get_account_state(account);
 
   // Publish the cache and runqueue entries while holding both locks in the
   // account-then-cache order used by removal. Otherwise, [schedule()] could
@@ -777,11 +776,9 @@ Scheduler::add_txs_helper(const SignedTransaction &tx,
     replacement->signed_tx_hashes->insert(signed_tx_hash);
 
     *tx_ptr = replacement;
-    if (account_state) {
-      if (auto it = account_state->txs.find(key);
-          it != account_state->txs.end()) {
-        it->second = replacement;
-      }
+    if (auto it = account_state->txs.find(key);
+        it != account_state->txs.end()) {
+      it->second = replacement;
     }
     txs_.insert_or_assign(signed_tx_hash, std::move(replacement));
     return false;
@@ -792,26 +789,7 @@ Scheduler::add_txs_helper(const SignedTransaction &tx,
   // [tx_cache_size_] happens after the tx is added to the cache from the
   // perspective of anyone accessing the tx in the cache.
   tx_cache_size_.fetch_add(1, std::memory_order_relaxed);
-  if (!account_state) {
-    std::lock_guard guard(replay_lock_);
-    replay_only_.push_back(tx_hash);
-    return false;
-  }
   return account_state->txs.insert({key, *tx_ptr}).second;
-}
-
-void
-Scheduler::clear_replay_cache()
-{
-  // The coordinator's commit lock excludes submissions. Committed bodies
-  // have already been removed, leaving only unused candidates.
-  for (const TransactionHash &hash : replay_only_) {
-    if (const auto tx = find_tx(hash)) {
-      auto [account, lock] = accounts_.find(tx->tx.invocation.invoked_address);
-      erase_cached_tx(hash);
-    }
-  }
-  replay_only_.clear();
 }
 
 void
@@ -889,16 +867,10 @@ Scheduler::add_txs(const x23::XdrVec<SignedTransaction> &txs,
       size_t num_added = 0;
       for (size_t tx_idx = chunk->start; tx_idx < chunk->end; tx_idx++) {
         const auto &sender = txs[tx_idx].tx.invocation.invoked_address;
-        const auto it = ages.missing.find(sender);
-        const bool unfunded =
-            it != ages.missing.end() &&
-            it->second == DbSchedResult::DbSchedResultUnfunded;
-        // A balance is needed to schedule a transaction for proposal. A
-        // vetted transaction must also be available for validation when
-        // its account has no balance in the parent.
-        const bool replay_only =
-            unfunded && on_variant == CachedVariant::kSubmitVetted;
-        if (it != ages.missing.end() && !replay_only) {
+        if (const auto it = ages.missing.find(sender);
+            it != ages.missing.end()) {
+          const bool unfunded =
+              it->second == DbSchedResult::DbSchedResultUnfunded;
           outcomes[tx_idx] =
               unfunded
                   ? SchedGatewaySubmitOutcome::SchedGatewaySubmitUnfunded
@@ -1625,10 +1597,14 @@ Scheduler::remove_from_scheduler(x23::span<const TransactionHash> tx_hashes)
                                .tx_hash = tx_hash};
             {
               auto [account_state, account_lock] =
-                  scheduler.accounts_.find(account);
-              // Nomination already dequeued its transactions. Vetted
-              // transactions without a funded account were never queued.
-              if (account_state && account_state->txs.erase(key)) {
+                  scheduler.get_account_state(account);
+              std::map<TxKey, std::shared_ptr<TxValue>> &txs =
+                  account_state->txs;
+              // The tx may or may not be on the runqueue. If the tx is included
+              // in a block we are *nominating*, then it has already been taken
+              // off of the runqueue. If the tx is included in a block we are
+              // *validating*, then it is still on the runqueue.
+              if (txs.erase(key)) {
                 num_removed_from_runqueue++;
                 accounts.insert(account, 0);
               }

@@ -84,8 +84,8 @@ HogDbSchedRpc::dbsched_get_native_token_ages(
       continue;
     }
 
-    // BalanceLock creates the age with the first balance. Startup
-    // reconciliation checks that both records exist before serving reads.
+    // Each balance has a matching age record. Startup reconciliation checks
+    // that both records exist before serving reads.
     if (status.error() == HogDbCode::kNotFound) {
       ret.emplace_back(DbSchedResult::DbSchedResultUnfunded);
       continue;
@@ -513,6 +513,23 @@ HogDbSchedRpc::dbsched_load_genesis_configuration(
         }
       });
   if (failure) {
+    co_return DbSchedResult::DbSchedResultError;
+  }
+
+  // The root must pass ordinary transaction admission before its first
+  // invocation can mint tokens. Install the balance and its matching age
+  // together, as BalanceLock does for accounts created by transactions.
+  if (auto r =
+          ctx_.get_db().write_address_balance(kGenesisRootContractAddress, 0);
+      !r) {
+    error("failed to write genesis root balance: {}", r.error());
+    co_return DbSchedResult::DbSchedResultError;
+  }
+  NativeTokenAge root_age{};
+  root_age.address = kGenesisRootContractAddress;
+  if (auto r = ctx_.get_db().write_address_average_native_token_age(root_age);
+      !r) {
+    error("failed to write genesis root native-token age: {}", r.error());
     co_return DbSchedResult::DbSchedResultError;
   }
 

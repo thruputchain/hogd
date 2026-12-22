@@ -201,34 +201,6 @@ empty_height(BlockHeight height)
                         .changes = {}};
 }
 
-SignedTransactionBatch
-signed_unfunded_pubkey_batch()
-{
-  auto [raw_public_key, raw_secret_key] = ed25519_keygen();
-  PublicKey public_key(CryptographicScheme::Ed25519);
-  public_key.ed25519() = raw_public_key;
-  SecretKey secret_key(CryptographicScheme::Ed25519);
-  secret_key.ed25519() = raw_secret_key;
-  PubkeyAccountPreimage preimage =
-      make_pubkey_account_preimage(public_key, /*nonce=*/42);
-  const std::optional<ContractAddress> address = pubkey_auth_address(preimage);
-  if (!address.has_value()) {
-    ADD_FAILURE() << "failed to derive pubkey auth address";
-    return {};
-  }
-
-  fib_client_t fib_client(*address);
-  SignedTransactionBatch txs = generate_unsigned_txs(fib_client, 1);
-  AuthClaim claim(AuthClaimType::kPubkeySignature);
-  claim.pubkey_preimage() = preimage;
-  txs[0].tx.auth_claim = std::move(claim);
-  txs[0].pubkey_claim_key = public_key;
-  txs[0].signatures.push_back(make_signature(secret_key, txs[0].tx,
-                                             /*public_key_id=*/0,
-                                             MempoolTestInfra::kNetworkHash));
-  return txs;
-}
-
 } // namespace
 
 TEST(Mempool, ProposalTxsCompatibilityHashGoldenVector)
@@ -444,7 +416,29 @@ TEST(Mempool, SubmitUnvettedWithOutcomesRejectsMalformedBatch)
 
 TEST(Mempool, RejectsUnfundedPubkeyAccountAfterAuthentication)
 {
-  auto txs = signed_unfunded_pubkey_batch();
+  auto [raw_public_key, raw_secret_key] = ed25519_keygen();
+  PublicKey public_key(CryptographicScheme::Ed25519);
+  public_key.ed25519() = raw_public_key;
+  SecretKey secret_key(CryptographicScheme::Ed25519);
+  secret_key.ed25519() = raw_secret_key;
+  PubkeyAccountPreimage preimage =
+      make_pubkey_account_preimage(public_key, /*nonce=*/42);
+  const std::optional<ContractAddress> address = pubkey_auth_address(preimage);
+  if (!address.has_value()) {
+    ADD_FAILURE() << "failed to derive pubkey auth address";
+    return;
+  }
+
+  fib_client_t fib_client(*address);
+  SignedTransactionBatch txs = generate_unsigned_txs(fib_client, 1);
+  AuthClaim claim(AuthClaimType::kPubkeySignature);
+  claim.pubkey_preimage() = preimage;
+  txs[0].tx.auth_claim = std::move(claim);
+  txs[0].pubkey_claim_key = public_key;
+  txs[0].signatures.push_back(make_signature(secret_key, txs[0].tx,
+                                             /*public_key_id=*/0,
+                                             MempoolTestInfra::kNetworkHash));
+
   MempoolTestInfra server;
   MempoolGatewayRpc gateway(&server.mempool_coord_rpc());
   const ssize_t auth_failures_before =
@@ -2984,10 +2978,6 @@ class MempoolValidationExecutorResultTest : public testing::Test {
 protected:
   static constexpr size_t kNumBlockTxs = 2;
 
-  explicit MempoolValidationExecutorResultTest(bool skip_genesis_block = false)
-    : server_(skip_genesis_block)
-  {}
-
   void SetUp() override
   {
     fib_client_t fib_client(MempoolTestInfra::kAccountAddresses[0]);
@@ -3003,11 +2993,7 @@ protected:
     ASSERT_EQ(res_nominate.outcome(),
               SchedulerProposalOutcome::SchedulerProposalOK);
     proposal_ = res_nominate.proposed_block().proposal;
-    install_scripted_executor();
-  }
 
-  void install_scripted_executor()
-  {
     executor_.start_server(/*port=*/0);
     x23::Vec<exec_sched_client_t> &exec_clients =
         server_.mempool_coord_rpc().exec_clients_;
@@ -3048,47 +3034,6 @@ private:
   x23::Vec<exec_sched_client_t> swapped_clients_;
   bool swapped_ = false;
 };
-
-class MempoolGenesisValidationTest
-  : public MempoolValidationExecutorResultTest {
-protected:
-  MempoolGenesisValidationTest()
-    : MempoolValidationExecutorResultTest(/*skip_genesis_block=*/true)
-  {}
-
-  void SetUp() override
-  {
-    GenesisConfigurationBuilder builder;
-    auto root_contract = load_stock_genesis_root_contract();
-    auto &rpc = server_.mempool_coord_rpc();
-    ASSERT_EQ(rpc.schedcoord_load_genesis_configuration(
-                  builder.build(MempoolTestInfra::kNetworkHash,
-                                StorageCostModel::default_cost_model(),
-                                *root_contract, stock_network_config()))(),
-              DbSchedResult::DbSchedResultOK);
-    server_.register_runtime_after_genesis();
-    install_scripted_executor();
-  }
-};
-
-TEST_F(MempoolGenesisValidationTest, ForwardsNonRootInvocationToExecutor)
-{
-  auto &rpc = server_.mempool_coord_rpc();
-  const auto tip = rpc.schedcoord_get_tip()();
-  ASSERT_EQ(tip.outcome(), SchedulerGetTipOutcome::SchedulerGetTipOK);
-  ASSERT_EQ(tip.db_tip().value.proposal_header.block_height, 0);
-  const auto txs = signed_unfunded_pubkey_batch();
-  ASSERT_EQ(txs.size(), 1UL);
-  ASSERT_NE(txs.front().tx.invocation.invoked_address,
-            kGenesisRootContractAddress);
-  rpc.schedulercoord_submit_vetted(ValidatorID{}, t_to_parallel_batch(txs)())();
-  const auto input = genesis_validation_input(tip.db_tip(), txs);
-  const auto result =
-      rpc.schedulercoord_validate_block(tip.db_tip().id, input)();
-  EXPECT_EQ(executor().validated_tx_count(), 1UL);
-  EXPECT_EQ(result.outcome(),
-            SchedulerValidationOutcome::SchedulerValidationOK);
-}
 
 TEST_F(MempoolValidationExecutorResultTest, TxValidationFailureIsInvalid)
 {
@@ -5633,9 +5578,24 @@ TEST(Mempool, GenesisValidationIsAtomicAndRequiresCommit)
                 std::move(genesis))(),
             DbSchedResult::DbSchedResultOK);
 
-  auto root_balance = server.read_address_balance(kGenesisRootContractAddress);
-  ASSERT_FALSE(root_balance.has_value());
-  EXPECT_EQ(root_balance.error(), HogDbCode::kNotFound);
+  const auto root_balance =
+      server.read_address_balance(kGenesisRootContractAddress);
+  ASSERT_TRUE(root_balance.has_value());
+  EXPECT_EQ(*root_balance, 0);
+  const auto root_age =
+      server.read_address_average_native_token_age(kGenesisRootContractAddress);
+  ASSERT_TRUE(root_age.has_value());
+  NativeTokenAge expected_age{};
+  expected_age.address = kGenesisRootContractAddress;
+  EXPECT_EQ(*root_age, expected_age);
+  for (const auto &address : {kNativeTokenContractAddress, *native_account}) {
+    const auto balance = server.read_address_balance(address);
+    ASSERT_FALSE(balance.has_value());
+    EXPECT_EQ(balance.error(), HogDbCode::kNotFound);
+    const auto age = server.read_address_average_native_token_age(address);
+    ASSERT_FALSE(age.has_value());
+    EXPECT_EQ(age.error(), HogDbCode::kNotFound);
+  }
   auto replay_meta =
       server.read_address_replay_cache_meta(kGenesisRootContractAddress);
   ASSERT_FALSE(replay_meta.has_value());
@@ -5787,7 +5747,7 @@ TEST(Mempool, GenesisValidationIsAtomicAndRequiresCommit)
   const auto minted_supply = server.read_nnint128(
       ItemKey(kNativeTokenContractAddress, kNativeTokenTotalSupplyKey));
   ASSERT_TRUE(minted_supply.has_value());
-  const int128_t ceremony_funding = (2 * cost_model.get_balance_cost()) +
+  const int128_t ceremony_funding = cost_model.get_balance_cost() +
                                     cost_model.get_replay_cache_cost(1) +
                                     cost_model.get_nnint_cost();
   EXPECT_EQ(*minted_supply, (3 * allocation) + ceremony_funding);
