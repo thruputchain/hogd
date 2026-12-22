@@ -69,7 +69,7 @@ make_view_database_identifier(std::string const &db_executor_address)
 ViewGatewayRpc::ViewGatewayRpc(std::string const &db_executor_address,
                                std::string const &event_host,
                                std::uint16_t event_exec_port,
-                               ViewTraces view_traces)
+                               View::Traces view_traces)
   : view_traces_(view_traces),
     db_proxy_(make_view_database_identifier(db_executor_address)),
     event_server_proxy_(x23::HostPort{event_host, event_exec_port})
@@ -99,15 +99,7 @@ ViewGatewayRpc::viewgateway_view(TransactionViewQuery query)
   // local once the frame went away.
   co_await default_threadpool().bg();
   query = normalize_public_view_query(std::move(query));
-  if (view_traces_ == ViewTraces::kOmitted) {
-    co_return co_await run_view_with_retries(query, /*trace=*/nullptr);
-  }
-  InvocationFrameTrace trace;
-  ViewGatewayResult result = co_await run_view_with_retries(query, &trace);
-  if (result.outcome() == ViewGatewayOutcome::ViewGatewayOk) {
-    result.payload().trace = std::move(trace);
-  }
-  co_return result;
+  co_return co_await run_view_with_retries(query, view_traces_);
 }
 
 x23::Async<ViewGatewayBatchResult>
@@ -163,8 +155,8 @@ ViewGatewayRpc::run_batch_attempt(ViewGatewayBatchQuery const &query,
       co_return ViewGatewayBatchResult(
           Outcome::ViewGatewayBatchDeadlineExceeded);
     }
-    auto result =
-        co_await run_view_attempt(call, state.tip, state, /*trace=*/nullptr);
+    auto result = co_await run_view_attempt(call, state.tip, state,
+                                            View::Traces::kOmitted);
     switch (result.outcome()) {
     case ViewGatewayOutcome::ViewGatewayAbandoned:
       co_return ViewGatewayBatchResult(Outcome::ViewGatewayBatchAbandoned);
@@ -513,7 +505,7 @@ ViewGatewayRpc::rotate_view_state(BlockID stale_block_id)
 
 x23::Async<ViewGatewayResult>
 ViewGatewayRpc::run_view_with_retries(TransactionViewQuery const &query,
-                                      InvocationFrameTrace *trace)
+                                      View::Traces traces)
 {
   for (std::uint32_t attempt = 0; attempt < kMaxViewAttempts; ++attempt) {
     if (shutdown_flag_.load(std::memory_order_relaxed)) {
@@ -528,7 +520,8 @@ ViewGatewayRpc::run_view_with_retries(TransactionViewQuery const &query,
 
     BlockID state_block_id = state->get().block_id;
     ViewGatewayResult result =
-        co_await run_view_attempt(query, state->get().tip, state->get(), trace);
+        co_await run_view_attempt(query, state->get().tip, state->get(),
+                                  traces);
     bool const abandoned =
         result.outcome() == ViewGatewayOutcome::ViewGatewayAbandoned;
     // Rotate while still holding the stale state, then release it.
@@ -557,7 +550,7 @@ ViewGatewayRpc::run_view_with_retries(TransactionViewQuery const &query,
 x23::Async<ViewGatewayResult>
 ViewGatewayRpc::run_view_attempt(TransactionViewQuery const &query,
                                  DbTip const &tip, ViewState &view_state,
-                                 InvocationFrameTrace *trace)
+                                 View::Traces traces)
 {
   // A public caller's gas is a claim on this server's workers, so it is capped
   // by the chain's per-transaction maximum. Refused rather than clamped, as a
@@ -585,16 +578,21 @@ ViewGatewayRpc::run_view_attempt(TransactionViewQuery const &query,
   // WAI: empty nondeterministic data causes ViewingModeData to default
   // TryInvoke outcomes to success. This is deliberate; see the comment on
   // ViewingModeData::view_try_invoke_bit() in execution_mode.h.
-  ExpectedViewResult raw = co_await View::run_view_transaction(
+  View::Result raw = co_await View::run_view_transaction(
       view_state.snapshot_cache,
       PerTransactionDatabaseProxy(db_proxy_, view_state.block_id,
                                   std::numeric_limits<TransactionID>::max(),
                                   params),
       PerTransactionEventServerProxy(event_server_proxy_, view_state.block_id,
                                      std::numeric_limits<TransactionID>::max()),
-      query, *context, {}, trace);
-  co_return view_gateway_result_from_raw_view_result(
-      tip.value.proposal_header.block_height, std::move(raw));
+      query, *context, {}, traces);
+  ViewGatewayResult result = view_gateway_result_from_raw_view_result(
+      tip.value.proposal_header.block_height, std::move(raw.view));
+  // A trace comes only with an Ok view, so the payload is there to hold it.
+  if (raw.trace) {
+    result.payload().trace = std::move(raw.trace);
+  }
+  co_return result;
 }
 
 ViewGatewayResult

@@ -17,6 +17,7 @@
 #include "hogd/hog_exec/runtime/event_server_proxy.h"
 #include "hogd/hog_exec/runtime/item/database_proxy.h"
 #include "hogd/hog_exec/runtime/item/storage_snapshot_cache.h"
+#include "hogd/hog_exec/runtime/view/view.h"
 #include "transaction_trace.hh"
 #include "view.hh"
 #include "view_gateway.hh"
@@ -41,13 +42,11 @@ class ViewGatewayRpc {
 public:
   using rpc_service = ViewGateway1;
 
-  // Whether a view's payload carries the trace of its execution. Only a local
-  // development node includes it.
-  enum class ViewTraces { kOmitted, kIncluded };
-
+  // view_traces says whether a view's payload carries the trace of its
+  // execution. Only a local development node includes it.
   ViewGatewayRpc(std::string const &db_executor_address,
                  std::string const &event_host, std::uint16_t event_exec_port,
-                 ViewTraces view_traces);
+                 View::Traces view_traces);
 
   static ViewGatewayIntroOutcome
   viewgateway_intro(ProtocolCommit const &protocol);
@@ -101,13 +100,11 @@ private:
     }
   };
 
-  // A non-null trace receives the trace of the attempt that returns Ok.
   x23::Async<ViewGatewayResult>
-  run_view_with_retries(TransactionViewQuery const &query,
-                        InvocationFrameTrace *trace);
+  run_view_with_retries(TransactionViewQuery const &query, View::Traces traces);
   x23::Async<ViewGatewayResult>
   run_view_attempt(TransactionViewQuery const &query, DbTip const &tip,
-                   ViewState &view_state, InvocationFrameTrace *trace);
+                   ViewState &view_state, View::Traces traces);
 
   x23::Async<ViewGatewayBatchResult>
   run_batch_with_retries(ViewGatewayBatchQuery const &query,
@@ -133,7 +130,7 @@ private:
   x23::Async<void> close_all_view_states();
   x23::Async<std::optional<std::pair<BlockID, BlockHeight>>> current_view_pin();
 
-  const ViewTraces view_traces_;
+  const View::Traces view_traces_;
   std::atomic<bool> shutdown_flag_ = false;
   std::atomic<bool> refresh_flag_ = false;
   DatabaseProxy db_proxy_;
@@ -158,8 +155,7 @@ class ViewGatewayServer : public RpcServer<ViewGatewayRpc> {
 public:
   ViewGatewayServer(std::string const &db_executor_address,
                     std::string const &event_host,
-                    std::uint16_t event_exec_port,
-                    ViewGatewayRpc::ViewTraces view_traces)
+                    std::uint16_t event_exec_port, View::Traces view_traces)
     : RpcServer(db_executor_address, event_host, event_exec_port, view_traces)
   {}
 };
