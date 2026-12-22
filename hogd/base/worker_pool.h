@@ -247,6 +247,8 @@ public:
       : pool_(pool)
     {}
 
+    // Draining on destruction is the whole point of this type, so it must run
+    // even while unwinding from an exception.
     ~JobScope() { drain(); }
 
     JobScope(const JobScope &) = delete;

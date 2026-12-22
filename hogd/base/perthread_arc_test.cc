@@ -363,6 +363,10 @@ TEST(PerThreadARCTest, ReleaseSynchronizesBeforeRemoteSlotTeardown)
   EXPECT_TRUE(shutdown_result);
 }
 
+// Regression for the teardown use-after-free that aborted RpcLoadgenEventTest /
+// ERC20ExperimentTest at perthread_arc.h:243. A thread that touched the ARC and
+// exited before initiate_shutdown() drained its slot used to trip
+// CHECK(count_ <= 0) in TLS teardown; ~Refcount() now folds the slot instead.
 TEST(PerThreadARCTest, ThreadExitBeforeShutdownDoesNotAbort)
 {
   auto arc = std::make_unique<PerThreadARC<int>>(0);
