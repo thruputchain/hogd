@@ -39,85 +39,14 @@ namespace hogd {
 
 namespace {
 
-// LogletBuffer buffers item changes before transferring to memory. This is
-// required because we must validate the checksum of all changes in each LSN
-// before applying them.
-class LogletBuffer {
-public:
-  LogletBuffer(LogletAllocator *allocator) : allocator_(allocator) {}
-  ~LogletBuffer() = default;
-
-  // push_item places src in the buffer and reserves space for its KV pair.
-  ItemHeader *push_item(ItemHeader *src);
-
-  // take_buffer returns all pending loglets including the head and resets to
-  // an empty buffer.
-  std::vector<UniqueLoglet> take_buffer();
-
-  // calculate_crc32c returns the CRC32C of the bytes currently in the buffer.
-  uint32_t calculate_crc32c();
-
-  // size returns the number of bytes currently in the buffer.
-  size_t size() const
-  {
-    size_t size = static_cast<bool>(head_) ? head_->size() : 0;
-    for (const UniqueLoglet &ul : buf_)
-      size += ul->size();
-    return size;
-  }
-
-private:
-  LogletAllocator *allocator_;
-  std::vector<UniqueLoglet> buf_;
-  UniqueLoglet head_;
-  uint32_t crc_{0};
-};
-
-inline ItemHeader *
-LogletBuffer::push_item(ItemHeader *src)
-{
-  // allocate a new loglet if needed.
-  if (!head_ || head_->bytes_left() < src->total_bytes()) [[unlikely]] {
-    if (head_) {
-      // it's faster to calculate the CRC now because this head loglet is still
-      // hot in the cache.
-      crc_ = crc32c_append(crc_, head_->get_bytes());
-      buf_.emplace_back(std::move(head_));
-    }
-    head_ = make_unique_loglet(*allocator_, LogletMode::kDiskBuffer);
-    if (!head_)
-      return nullptr;
-  }
-
-  // reserve space and copy onto the head loglet.
-  return head_->clone(src);
-}
-
-inline std::vector<UniqueLoglet>
-LogletBuffer::take_buffer()
-{
-  crc_ = 0;
-  if (head_)
-    buf_.emplace_back(std::move(head_));
-  return std::exchange(buf_, std::vector<UniqueLoglet>());
-}
-
-inline uint32_t
-LogletBuffer::calculate_crc32c()
-{
-  if (!head_)
-    return crc_;
-  return crc32c_append(crc_, head_->get_bytes());
-}
-
 inline bool
-crc_valid(uint32_t commit_crc, LogletBuffer &buf, ItemHeader *commit_hdr)
+crc_valid(uint32_t commit_crc, uint32_t crc, ItemHeader *commit_hdr)
 {
   // The next slot is persisted as canonical zero bytes (#1530); zero it on the
   // reconstructed header too so the checksum is independent of the host's
   // nullptr representation.
   commit_hdr->clear_next();
-  uint32_t crc = crc32c_append(buf.calculate_crc32c(), byte_view(*commit_hdr));
+  crc = crc32c_append(crc, byte_view(*commit_hdr));
   if (commit_crc != crc) {
     error("CRC check failed! Expected {:x}, got {:x}.", commit_crc, crc);
     return false;
@@ -206,6 +135,96 @@ static_assert(offsetof(SafeItemHeader, value_len) ==
 static_assert(offsetof(SafeItemHeader, lsn) == offsetof(ItemHeader, lsn));
 static_assert(offsetof(SafeItemHeader, _padding_garbage_next_pointer) ==
               offsetof(ItemHeader, next));
+
+inline bool
+skip_record(const ItemHeader &hdr, uint64_t cur_lsn,
+            std::optional<uint64_t> target_lsn)
+{
+  return
+      // skip records if that lsn has already been recovered
+      (hdr.lsn < cur_lsn) ||
+      // snapshot files can have items of different lsn mixed up, so skip
+      // items that beyond the lsn range of what we are trying to recover.
+      (target_lsn && hdr.lsn >= *target_lsn);
+}
+
+// replay_batch passes func the records that recovery keeps in [begin, end) of
+// a file whose commit is verified, one loglet at a time, so that recovery
+// never holds a whole batch in memory. The records must match expected_crc.
+DBStatus<void>
+replay_batch(
+    LogletAllocator &allocator, BufferedReader &r,
+    off_t begin, // NOLINT(misc-include-cleaner)
+    off_t end,   // NOLINT(misc-include-cleaner)
+    uint64_t cur_lsn, std::optional<uint64_t> target_lsn, uint32_t expected_crc,
+    const std::function<DBStatus<void>(std::vector<UniqueLoglet> &&)> &func)
+{
+  UniqueLoglet ll;
+  uint32_t crc = 0;
+  auto apply = [&func, &ll]() -> DBStatus<void> {
+    std::vector<UniqueLoglet> log;
+    log.emplace_back(std::move(ll));
+    DBStatus<void> ret = func(std::move(log));
+    if (!ret)
+      error("failed applying callback to recovery buffer: {}", ret.error());
+    return ret;
+  };
+
+  CHECK_GE(begin, r.offset());
+  const auto to_skip = static_cast<size_t>(begin - r.offset());
+  ErrnoStatus<size_t> skipped = r.skip(to_skip);
+  if (!skipped || *skipped != to_skip) {
+    error("couldn't reread a committed batch of records");
+    return DBError(DBCode::kCorruption);
+  }
+  while (r.offset() < end) {
+    SafeItemHeader tmp;
+    if (!read_full(r, writable_byte_view(tmp))) {
+      error("couldn't reread a committed record header");
+      return DBError(DBCode::kCorruption);
+    }
+    std::optional<ItemHeader> checked = tmp();
+    if (!checked) {
+      error("couldn't reread a committed record header");
+      return DBError(DBCode::kCorruption);
+    }
+    ItemHeader hdr = *checked;
+    if (skip_record(hdr, cur_lsn, target_lsn)) {
+      const size_t to_skip = payload_bytes(hdr);
+      ErrnoStatus<size_t> skipped = r.skip(to_skip);
+      if (!skipped || *skipped != to_skip) {
+        error("couldn't reread a committed batch of records");
+        return DBError(DBCode::kCorruption);
+      }
+      continue;
+    }
+
+    ItemHeader *dst = ll ? ll->clone(&hdr) : nullptr;
+    if (!dst) {
+      if (ll) {
+        if (DBStatus<void> ret = apply(); !ret)
+          return ret;
+      }
+      ll = make_unique_loglet(allocator, LogletMode::kDiskBuffer);
+      if (!ll) {
+        debug("out of memory in recovery buffer");
+        return DBError(DBCode::kNoMemory);
+      }
+      dst = ll->clone(&hdr);
+      CHECK_PTR(dst);
+    }
+    if (!read_full(r, dst->get_all())) {
+      error("couldn't reread a committed record");
+      return DBError(DBCode::kCorruption);
+    }
+    crc = crc32c_append(crc32c_append(crc, byte_view(tmp)), dst->get_all());
+  }
+  if (crc != expected_crc) {
+    error("committed records changed on reread");
+    return DBError(DBCode::kCorruption);
+  }
+  return ll ? apply() : DBStatus<void>{};
+}
 
 // helper class that parses log and snapshot file names
 struct FileMetadata {
@@ -346,8 +365,19 @@ load_log_file(
     return DBError(DBCode::kCorruption);
   }
 
+  // batch_f reads each batch again once its commit is verified.
+  DBStatus<File> batch_f =
+      dir.openat(file.path_, O_RDONLY).transform_error(to_db_error);
+  if (!batch_f) {
+    warn("couldn't open logfile `{}`: {}", file.path_, batch_f.error());
+    return DBError(DBCode::kCorruption);
+  }
+
   BufferedReader r(*f);
-  LogletBuffer buf(&allocator);
+  BufferedReader batch_r(*batch_f);
+  std::vector<std::byte> payload_buf(kBigItemThreshold);
+  uint32_t crc = 0;
+  bool replay_records = false;
   bool uncommitted_records = false;
   off_t uncommitted_off = 0; // NOLINT(misc-include-cleaner)
 
@@ -387,29 +417,22 @@ load_log_file(
       return DBError(DBCode::kCorruption);
     }
 
-    bool skip =
-        // skip records if that lsn has already been recovered
-        (hdr.lsn < cur_lsn) ||
-        // snapshot files can have items of different lsn mixed up, so skip
-        // items that beyond the lsn range of what we are trying to recover.
-        (target_lsn && hdr.lsn >= *target_lsn);
-
-    if (skip) {
+    if (skip_record(hdr, cur_lsn, target_lsn)) {
       if (hdr.storage == ItemStorage::kCommit) {
         // A commit below cur_lsn belongs to an already-recovered batch, so its
         // records were skipped too and the buffer must be empty; a non-empty
         // buffer means its LSN was tampered to drop durable rows without
         // validation (#4320). (A commit >= target_lsn is a legitimate
         // point-in-time truncation and still drops the buffer below.)
-        if (hdr.lsn < cur_lsn && buf.size() != 0) {
-          error("skipped commit marker in {} precedes cur_lsn {} with {} "
-                "buffered bytes; treating as corruption",
-                file.path_, cur_lsn, buf.size());
+        if (hdr.lsn < cur_lsn && replay_records) {
+          error("skipped commit marker in {} precedes cur_lsn {} with "
+                "records to replay; treating as corruption",
+                file.path_, cur_lsn);
           return DBError(DBCode::kCorruption);
         }
-        buf.take_buffer();
+        crc = 0;
+        replay_records = false;
         uncommitted_records = false;
-        uncommitted_off = r.offset();
       }
 
       size_t to_skip = payload_bytes(hdr);
@@ -421,6 +444,8 @@ load_log_file(
       // hit eof while trying to skip
       if (*ret < to_skip)
         goto eof;
+      if (hdr.storage == ItemStorage::kCommit)
+        uncommitted_off = r.offset();
       continue;
     }
 
@@ -430,18 +455,17 @@ load_log_file(
     case kNormal:
     case kTombstone:
     {
-      ItemHeader *dst = buf.push_item(&hdr);
-      if (!dst) {
-        debug("out of memory in recovery buffer");
-        return DBError(DBCode::kNoMemory);
-      }
-      ret = read_full(r, dst->get_all());
+      std::span<std::byte> payload =
+          std::span(payload_buf).first(payload_bytes(hdr));
+      ret = read_full(r, payload);
       if (!ret) {
         if (ret.error() == ENODATA)
           goto eof;
         info("couldn't read item: {}", ret.error());
         return DBError(DBCode::kCorruption);
       }
+      crc = crc32c_append(crc32c_append(crc, byte_view(tmp)), payload);
+      replay_records = true;
       break;
     }
 
@@ -464,7 +488,7 @@ load_log_file(
       }
       // The checksum is persisted little-endian (#1816).
       commit_crc = le_to_cpu(commit_crc);
-      if (!crc_valid(commit_crc, buf, &hdr)) {
+      if (!crc_valid(commit_crc, crc, &hdr)) {
         info("crc check failure checking commit for lsn {}", hdr.lsn);
         return DBError(DBCode::kCorruption);
       }
@@ -472,11 +496,15 @@ load_log_file(
       // insert the changes into the database.
       // for WAL files this applies just one lsn of items. snapshot
       // files may commit items of many lsns per commit record.
-      DBStatus<void> ret = func(buf.take_buffer());
-      if (!ret) {
-        error("failed applying callback to recovery buffer: {}", ret.error());
-        return DBError(DBCode::kCorruption);
-      }
+      const off_t commit_off = // NOLINT(misc-include-cleaner)
+          r.offset() - static_cast<off_t>(sizeof(tmp) + sizeof(commit_crc));
+      DBStatus<void> ret =
+          replay_batch(allocator, batch_r, uncommitted_off, commit_off, cur_lsn,
+                       target_lsn, crc, func);
+      if (!ret)
+        return ret;
+      crc = 0;
+      replay_records = false;
       uncommitted_records = false;
       uncommitted_off = r.offset();
 
