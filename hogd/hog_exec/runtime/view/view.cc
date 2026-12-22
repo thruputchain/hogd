@@ -170,7 +170,6 @@ View::run_view_transaction(StorageSnapshotCache &snapshot_cache,
   result.result().events = std::move(emissions.events);
   result.result().outbound_messages = std::move(emissions.outbound_messages);
   if (traces == Traces::kIncluded) {
-    // Null if the handler dropped the trace after an allocation failure.
     auto trace = syscall_handler.extract_trace();
     if (!trace) {
       co_return ExpectedViewResult{TransactionViewStatus::InternalError};

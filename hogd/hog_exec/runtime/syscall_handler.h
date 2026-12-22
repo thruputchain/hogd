@@ -178,7 +178,7 @@ public:
   void enable_tracing_from_next_frame();
   InvocationFrameTrace const *get_trace() const;
   // Moves the trace out once its root frame has finished; null if tracing was
-  // not enabled.
+  // not enabled or the trace was dropped after an allocation failure.
   std::unique_ptr<InvocationFrameTrace> extract_trace();
 
   void start_syscall_trace(SyscallNo syscall_number,

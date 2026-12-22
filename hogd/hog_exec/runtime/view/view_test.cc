@@ -87,7 +87,8 @@ protected:
 
   ExpectedViewResult run_view(TransactionViewQuery const &query,
                               RuntimeContext &context,
-                              NondeterministicProposalData ndet = {})
+                              NondeterministicProposalData ndet = {},
+                              View::Traces traces = View::Traces::kOmitted)
   {
     framework_.ensure_db_tip_loaded();
     return View::run_view_transaction(
@@ -95,19 +96,7 @@ protected:
         framework_.make_new_per_tx_db_proxy(),
         framework_.make_new_per_tx_event_server_proxy(
             std::numeric_limits<TransactionID>::max()),
-        query, context, std::move(ndet), View::Traces::kOmitted)();
-  }
-
-  ExpectedViewResult run_traced_view(TransactionViewQuery const &query,
-                                     RuntimeContext &context)
-  {
-    framework_.ensure_db_tip_loaded();
-    return View::run_view_transaction(
-        *framework_.get_storage_snapshot_cache(),
-        framework_.make_new_per_tx_db_proxy(),
-        framework_.make_new_per_tx_event_server_proxy(
-            std::numeric_limits<TransactionID>::max()),
-        query, context, {}, View::Traces::kIncluded)();
+        query, context, std::move(ndet), traces)();
   }
 
   static TransactionViewQuery make_query(Invocation invocation,
@@ -1265,8 +1254,8 @@ TEST_F(ViewTest, TracedViewWithParentTracesTheInvocationAndItsCallee)
       .gas_limit = UINT64_MAX,
       .calldata = {},
   };
-  auto result = run_traced_view(make_query_with_parent(invocation, kParentAddr),
-                                *setup.context);
+  auto result = run_view(make_query_with_parent(invocation, kParentAddr),
+                         *setup.context, {}, View::Traces::kIncluded);
   ASSERT_EQ(result.status(), TransactionViewStatus::Ok);
   ASSERT_TRUE(result.result().trace);
   InvocationFrameTrace const &trace = *result.result().trace;

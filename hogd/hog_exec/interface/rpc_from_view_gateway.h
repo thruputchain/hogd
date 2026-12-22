@@ -41,8 +41,8 @@ class ViewGatewayRpc {
 public:
   using rpc_service = ViewGateway1;
 
-  // view_traces says whether views, batched or not, return the trace of their
-  // execution. Only a local development node includes it.
+  // Batched views carry traces too. Only a local development node includes
+  // them.
   ViewGatewayRpc(std::string const &db_executor_address,
                  std::string const &event_host, std::uint16_t event_exec_port,
                  View::Traces view_traces);

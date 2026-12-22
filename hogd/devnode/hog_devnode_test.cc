@@ -2581,6 +2581,19 @@ TEST(HogDevnode, ViewGatewayViewsCommittedBootstrapWallet)
 // Traces of views run through a hog-devnode's view gateway.
 class HogDevnodeViewTraceTest : public ::testing::Test {
 protected:
+  // One bootstrap account besides the faucet, as fixture_config(1) derives.
+  static HogDevnodeProcess start_devnode()
+  {
+    return HogDevnodeProcess::start({
+        "--fixture-accounts",
+        "1",
+        "--fixture-seed",
+        "thruput-dev-accounts",
+        "--fixture-tokens",
+        "1000000000",
+    });
+  }
+
   // The trace of the frame a bootstrap wallet invokes in its first Invoke.
   static InvocationFrameTrace const *
   first_child_trace(InvocationFrameTrace const &trace)
@@ -2638,14 +2651,7 @@ protected:
 
 TEST_F(HogDevnodeViewTraceTest, TracesNestedCall)
 {
-  HogDevnodeProcess process = HogDevnodeProcess::start({
-      "--fixture-accounts",
-      "1",
-      "--fixture-seed",
-      "thruput-dev-accounts",
-      "--fixture-tokens",
-      "1000000000",
-  });
+  HogDevnodeProcess process = start_devnode();
   Readiness readiness = process.wait_for_readiness();
 
   {
@@ -2667,14 +2673,7 @@ TEST_F(HogDevnodeViewTraceTest, TracesNestedCall)
 
 TEST_F(HogDevnodeViewTraceTest, TracesFailedNestedCall)
 {
-  HogDevnodeProcess process = HogDevnodeProcess::start({
-      "--fixture-accounts",
-      "1",
-      "--fixture-seed",
-      "thruput-dev-accounts",
-      "--fixture-tokens",
-      "1000000000",
-  });
+  HogDevnodeProcess process = start_devnode();
   Readiness readiness = process.wait_for_readiness();
 
   {
