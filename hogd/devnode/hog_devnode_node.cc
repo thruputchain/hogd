@@ -44,6 +44,7 @@
 #include "hogd/base/types.h"
 #include "hogd/base/xdr_util.h"
 #include "hogd/crypto/crypto.h"
+#include "hogd/devnode/block_driver.h"
 #include "hogd/devnode/bootstrap_accounts.h"
 #include "hogd/devnode/bootstrap_manifest.h"
 #include "hogd/devnode/hog_devnode_tmp_dir.h"
@@ -1031,18 +1032,7 @@ HogDevnodeNode::commit_initialization_batch(SignedTransactionBatch const &txs)
           client_res.error().error_code().message());
   }
   auto client = std::move(*client_res);
-  SchedulerGetTipResult tip = client.schedcoord_get_tip()();
-  CHECK_EQ(tip.outcome(), SchedulerGetTipOutcome::SchedulerGetTipOK);
-  ParallelSignedTransactionBatch parallel = t_to_parallel_batch(txs)();
-  GenesisCeremonyRequest request{
-      .expected_parent_height = 0,
-      .expected_parent_value_hash = sha256(tip.db_tip().value),
-      .context = ProposalContext{.protocol = 0},
-      .transactions = std::move(parallel),
-  };
-  GenesisCeremonyResult result =
-      client.schedulercoord_commit_genesis_ceremony(std::move(request))();
-  CHECK_EQ(result.outcome(), GenesisCeremonyOutcome::GenesisCeremonyCommitted);
+  BlockDriver(client).produce_block(t_to_parallel_batch(txs)());
 }
 
 void

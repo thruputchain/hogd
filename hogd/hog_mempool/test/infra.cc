@@ -151,16 +151,10 @@ MempoolTestInfra::start(const Options &options)
     SignedTransactionBatch ceremony_txs;
     ceremony_txs.append_range(
         builder.make_genesis_ceremony_transactions(cost_model));
-    GenesisCeremonyRequest request{
-        .expected_parent_height = 0,
-        .expected_parent_value_hash = sha256(parent.db_tip().value),
-        .context = ProposalContext{.protocol = 0},
-        .transactions = t_to_parallel_batch(ceremony_txs)(),
-    };
-    CHECK_EQ(mempool_coord_server_->impl()
-                 ->schedulercoord_commit_genesis_ceremony(std::move(request))()
-                 .outcome(),
-             GenesisCeremonyOutcome::GenesisCeremonyCommitted);
+    CoordinatorSchedRpc::propose_and_commit(*mempool_coord_server_->impl(),
+                                            parent.db_tip(),
+                                            t_to_parallel_batch(
+                                                ceremony_txs)());
   }
 }
 

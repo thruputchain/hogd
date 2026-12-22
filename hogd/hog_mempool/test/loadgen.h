@@ -71,20 +71,12 @@ public:
     SchedulerGetTipResult tip_result =
         sched_coord_client.schedcoord_get_tip()();
     CHECK_EQ(tip_result.outcome(), SchedulerGetTipOutcome::SchedulerGetTipOK);
+    CoordinatorSchedRpc::propose_and_commit(
+        sched_coord_client, tip_result.db_tip(),
+        t_to_parallel_batch(result.success().genesis_ceremony_txs)());
+    tip_result = sched_coord_client.schedcoord_get_tip()();
+    CHECK_EQ(tip_result.outcome(), SchedulerGetTipOutcome::SchedulerGetTipOK);
     DbTip ret = tip_result.db_tip();
-
-    GenesisCeremonyResult ceremony_result =
-        sched_coord_client.schedulercoord_commit_genesis_ceremony(
-            GenesisCeremonyRequest{
-                .expected_parent_height = 0,
-                .expected_parent_value_hash = sha256(ret.value),
-                .context = ProposalContext{.protocol = 0},
-                .transactions = t_to_parallel_batch(
-                    result.success().genesis_ceremony_txs)(),
-            })();
-    CHECK_EQ(ceremony_result.outcome(),
-             GenesisCeremonyOutcome::GenesisCeremonyCommitted);
-    ret = ceremony_result.commit().db_tip;
 
     // We need to nominate and commit the initialization transactions. So first,
     // we start by adding them to the mempool with
@@ -100,8 +92,10 @@ public:
       // Now propose and commit the initialization transactions.
       size_t num_nominated_txs = 0;
       while (num_nominated_txs < init_tx.size()) {
-        auto res_propose = sched_coord_client.schedulercoord_propose_block(
-            ret.id, ProposalContext{})();
+        auto res_propose =
+            sched_coord_client.schedulercoord_propose_block(ret.id,
+                                                            ProposalContext{},
+                                                            {})();
         CHECK_EQ(res_propose.outcome(),
                  SchedulerProposalOutcome::SchedulerProposalOK);
         const SchedulerProposedBlock &proposed = res_propose.proposed_block();
@@ -189,7 +183,8 @@ public:
 
       x23::Async<SchedulerProposalResult> propose_handle =
           sched_coord_client_.schedulercoord_propose_block(db_tip.id,
-                                                           ProposalContext{});
+                                                           ProposalContext{},
+                                                           {});
 
       txs = co_await loadgen_client_.get_transactions(kLoadgenTxBatchSize);
       x23::Async<void> submit_vetted_handle =

@@ -18,7 +18,7 @@ public:
     : scheduler_(scheduler)
   {}
 
-  std::size_t produce_block();
+  std::size_t produce_block(ProposalBatch batch = {});
   void run(std::chrono::steady_clock::time_point epoch,
            std::chrono::milliseconds interval, const std::stop_token &stop);
 

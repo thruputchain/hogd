@@ -1275,8 +1275,40 @@ MempoolCoordinatorRpc::add_initialize_block_nodes(
   return nodes;
 }
 
+x23::Async<bool>
+MempoolCoordinatorRpc::load_proposal_batch(
+    const ParallelSignedTransactionBatch &batch, PendingBlock &cache)
+{
+  if (!(co_await parallel_batch_to_t(batch, cache.txs, kMaxBlockSize))) {
+    co_return false;
+  }
+  for (const auto &tx : cache.txs) {
+    if (tx.tx.invocation.invoked_address != kGenesisRootContractAddress) {
+      co_return false;
+    }
+  }
+  const auto auth = co_await verify_in_auth_rpcs(
+      last_committed_block_.value.proposal_header.block_height, cache.txs);
+  if (std::ranges::any_of(auth, [](AuthErrorCode code) {
+        return code != AuthErrorCode::kAuthSuccess;
+      })) {
+    co_return false;
+  }
+  co_await hash_transactions(cache.txs, cache.tx_hashes,
+                             cache.signed_tx_hashes);
+  // The txset trie requires unique bodies, even across different signings.
+  std::unordered_set<TransactionHash, SipHash24Hasher> seen;
+  for (const auto &hash : cache.tx_hashes) {
+    if (!seen.insert(hash).second) {
+      co_return false;
+    }
+  }
+  co_return true;
+}
+
 MempoolCoordinatorRpc::ScheduleNodes
 MempoolCoordinatorRpc::add_schedule_nodes(x23::Dag &dag, PendingBlock &cache,
+                                          const ProposalBatch &batch,
                                           x23::DagDeps scheduling_deps,
                                           const x23::DagDeps &proposal_deps)
 {
@@ -1318,10 +1350,12 @@ MempoolCoordinatorRpc::add_schedule_nodes(x23::Dag &dag, PendingBlock &cache,
   nodes.txset_insert_chunks.reserve(kNumSchedulerIterations);
   nodes.serialize_chunks.reserve(kNumSchedulerIterations * 3);
 
-  nodes.nomination_cleanup = dag.cleanup(
-      "rollback scheduler nomination", [&, state]() -> x23::Async<void> {
-        scheduler_->reenqueue_txs(cache.tx_hashes.begin(),
-                                  cache.tx_hashes.end());
+  nodes.nomination_cleanup =
+      dag.cleanup("rollback scheduler nomination", [&]() -> x23::Async<void> {
+        if (!batch) {
+          scheduler_->reenqueue_txs(cache.tx_hashes.begin(),
+                                    cache.tx_hashes.end());
+        }
         {
           InstrumentedCoroGuard scheduler_guard(
               MempoolMetrics::instance().scheduler_global_lock_wait_seconds,
@@ -1356,7 +1390,15 @@ MempoolCoordinatorRpc::add_schedule_nodes(x23::Dag &dag, PendingBlock &cache,
           if (state->stopped) {
             co_return;
           }
-          {
+          if (batch) {
+            state->stopped = true;
+            if (!(co_await load_proposal_batch(*batch, cache))) {
+              dag.fail(x23::DagFailureKind::Cancelled,
+                       "invalid proposal batch");
+              co_return;
+            }
+          }
+          else {
             InstrumentedCoroGuard scheduler_guard(
                 MempoolMetrics::instance().scheduler_global_lock_wait_seconds,
                 MempoolMetrics::instance().scheduler_global_lock_hold_seconds);
@@ -1399,6 +1441,12 @@ MempoolCoordinatorRpc::add_schedule_nodes(x23::Dag &dag, PendingBlock &cache,
           co_await propose_batch_in_chunks(
               cache.block_id, txs_span, cache.transaction_nomination_chunks[i],
               ret_span);
+          if (batch && (std::ranges::any_of(ret_span, tx_failed) ||
+                        cache.transaction_nomination_chunks[i].size() !=
+                            txs_span.size())) {
+            dag.fail(x23::DagFailureKind::Cancelled,
+                     "incomplete proposal batch");
+          }
         });
     nodes.propose_chunks.push_back(propose_node);
     previous_schedule_node = schedule_node;
@@ -1636,7 +1684,10 @@ MempoolCoordinatorRpc::add_finish_nominating_block_nodes(
        txset_hash = nodes.txset_hash]() -> x23::Async<void> {
         {
           DbBlockResult result = close_snapshot.get();
-          CHECK_EQ(result.result(), DbSchedResult::DbSchedResultOK);
+          if (result.result() != DbSchedResult::DbSchedResultOK) {
+            dag.fail(x23::DagFailureKind::Cancelled, "close proposal snapshot");
+            co_return;
+          }
           cache.db_tip.value.proposal_header.storage_hash =
               result.block().storage_hash;
           cache.db_tip.storage_long_hash = result.block().storage_long_hash;
@@ -1645,7 +1696,11 @@ MempoolCoordinatorRpc::add_finish_nominating_block_nodes(
         }
         {
           EventBlockResult result = close_event.get();
-          CHECK_EQ(result.error(), RPCError::kRPCNone);
+          if (result.error() != RPCError::kRPCNone) {
+            dag.fail(x23::DagFailureKind::Cancelled,
+                     "close proposal event block");
+            co_return;
+          }
           cache.db_tip.value.proposal_header.events_hash =
               result.roots().events_hash;
           cache.db_tip.value.proposal_header.outbound_hash =
@@ -1717,7 +1772,8 @@ MempoolCoordinatorRpc::commit_block(const PendingBlock &cache)
 
 x23::Async<SchedulerProposalResult>
 MempoolCoordinatorRpc::schedulercoord_propose_block(BlockID parent_id,
-                                                    ProposalContext context)
+                                                    ProposalContext context,
+                                                    ProposalBatch batch)
 {
   IngestionInterval ingestion_interval("propose", false);
   while (!ready()) {
@@ -1743,10 +1799,8 @@ MempoolCoordinatorRpc::schedulercoord_propose_block(BlockID parent_id,
     co_return SchedulerProposalResult(
         SchedulerProposalOutcome::SchedulerProposalError);
   }
-  if (last_committed_block_.value.proposal_header.block_height < 1) {
-    // Heights 0 and 1 are reserved for genesis initialization and the genesis
-    // ceremony. Ordinary nomination starts at height 2.
-    debug("schedulercoord_nominate ret");
+  const auto height = last_committed_block_.value.proposal_header.block_height;
+  if (height < 0 || (height == 0) != static_cast<bool>(batch)) {
     co_return SchedulerProposalResult(
         SchedulerProposalOutcome::SchedulerProposalError);
   }
@@ -1762,9 +1816,21 @@ MempoolCoordinatorRpc::schedulercoord_propose_block(BlockID parent_id,
         SchedulerProposalOutcome::SchedulerProposalError);
   }
   if (nominated_block_cache_.block_id) {
-    // A block was nominated by this node and not yet committed or abandoned.
-    // [schedulercoord_commit_block()] needs to be called before this node can
-    // nominate another block.
+    // A coordinator can restart with an exact proposal still pending.
+    // Let it recover the block ID without repeating execution.
+    if (batch) {
+      const auto &header = nominated_block_cache_.db_tip.value.proposal_header;
+      if (header.proposer == context.proposer &&
+          header.block_timepoint == context.block_timepoint) {
+        SignedTransactionBatch txs;
+        const bool decoded =
+            co_await parallel_batch_to_t(*batch, txs, kMaxBlockSize);
+        if (decoded && txs == nominated_block_cache_.txs) {
+          nomination_telemetry.succeeded = true;
+          co_return nominated_block_cache_.proposal_result;
+        }
+      }
+    }
     debug("schedulercoord_nominate ret");
     co_return SchedulerProposalResult(
         SchedulerProposalOutcome::SchedulerProposalError);
@@ -1878,7 +1944,7 @@ MempoolCoordinatorRpc::schedulercoord_propose_block(BlockID parent_id,
         co_return;
       });
   ScheduleNodes schedule_nodes =
-      add_schedule_nodes(nomination_dag, nominated_block_cache_,
+      add_schedule_nodes(nomination_dag, nominated_block_cache_, batch,
                          nomination_dag.after(transfer_data_node,
                                               auth_data_node,
                                               prepare_cache_node),
@@ -1921,8 +1987,7 @@ MempoolCoordinatorRpc::schedulercoord_propose_block(BlockID parent_id,
     graph_dot << nomination_dag.dot();
   }
 
-  const bool initialized_block = initialize_block_nodes.initialized.get();
-  if (!initialized_block) {
+  if (!nomination_dag.ok()) {
     debug("schedulercoord_nominate ret");
     co_return SchedulerProposalResult(
         SchedulerProposalOutcome::SchedulerProposalError);
@@ -1959,275 +2024,16 @@ MempoolCoordinatorRpc::schedulercoord_propose_block(BlockID parent_id,
       .default_wallet = last_committed_block_.default_wallet,
       .network_config = last_committed_block_.network_config};
   debug("schedulercoord_nominate ret");
+  if (batch) {
+    // Commit evicts only transactions taken from the mempool.
+    nominated_block_cache_.tx_hashes.clear();
+    nominated_block_cache_.signed_tx_hashes.clear();
+    // Keep a copy for an exact retry until commit.
+    co_return nominated_block_cache_.proposal_result;
+  }
   // The reply owns its encoded batches. Commit retains its own transactions
   // and DB tip, and the next nomination reconstructs the cached reply.
   co_return std::move(nominated_block_cache_.proposal_result);
-}
-
-x23::Async<GenesisCeremonyResult>
-MempoolCoordinatorRpc::schedulercoord_commit_genesis_ceremony(
-    GenesisCeremonyRequest request)
-{
-  // Loading height 0 can complete before the event server and executors have
-  // registered.  The coordinator is allowed to submit the ceremony as soon as
-  // it observes that tip, so wait for the runtime just like ordinary block
-  // proposal does instead of treating this startup race as a fatal invariant.
-  while (!ready()) {
-    co_await ready_waiters_.wait(false);
-  }
-  auto result = [](GenesisCeremonyOutcome outcome) {
-    return GenesisCeremonyResult(outcome);
-  };
-
-  if (request.context.protocol != 0 || request.expected_parent_height != 0) {
-    co_return result(GenesisCeremonyOutcome::GenesisCeremonyBatchMismatch);
-  }
-  x23::XdrVec<SignedTransaction> txs;
-  if (!(co_await parallel_batch_to_t(request.transactions, txs,
-                                     kMaxBlockSize))) {
-    co_return result(GenesisCeremonyOutcome::GenesisCeremonyInvalidTransaction);
-  }
-  for (const SignedTransaction &tx : txs) {
-    if (tx.tx.invocation.invoked_address != kGenesisRootContractAddress) {
-      co_return result(
-          GenesisCeremonyOutcome::GenesisCeremonyInvalidTransaction);
-    }
-  }
-
-  // Wait for the height-0 auth update and verify the transactions without
-  // holding either coordinator lock. The auth_data_changed() callback needs
-  // commit_lock_. Check the parent before waiting, then check it again under
-  // the nomination lock below so a concurrent ceremony cannot make this stale
-  // verification usable.
-  {
-    x23::CoroGuard cache_guard;
-    co_await cache_guard(nominated_block_cache_lock_);
-    const ConsensusValueHash parent_hash = sha256(last_committed_block_.value);
-    if (last_committed_block_.value.proposal_header.block_height != 0 ||
-        parent_hash != request.expected_parent_value_hash) {
-      co_return result(GenesisCeremonyOutcome::GenesisCeremonyParentMismatch);
-    }
-    if (nominated_block_cache_.block_id != 0) {
-      co_return result(GenesisCeremonyOutcome::GenesisCeremonyExecutionFailed);
-    }
-  }
-
-  co_await wait_for_auth_data(/*expected_height=*/0);
-
-  AuthErrorCodeBatch auth_results = co_await verify_in_auth_rpcs(0, txs);
-  if (std::ranges::any_of(auth_results, [](AuthErrorCode auth_result) {
-        return auth_result != AuthErrorCode::kAuthSuccess;
-      })) {
-    co_return result(GenesisCeremonyOutcome::GenesisCeremonyInvalidTransaction);
-  }
-
-  BlockID block_id = 0;
-  ProposalTxs committed_proposal_txs;
-  ConsensusValue value;
-  {
-    x23::CoroGuard cache_guard;
-    co_await cache_guard(nominated_block_cache_lock_);
-
-    // Ordinary commits hold the nomination-cache lock while updating
-    // last_committed_block_. Revalidate after acquiring that same lock, so a
-    // height-1 commit that completed while this request was being decoded
-    // cannot be overwritten by a second height-1 block. Keeping cache_guard
-    // until the ceremony nomination is ready prevents another commit from
-    // advancing the tip after this check and before the block is reserved in
-    // the cache. Do not also take commit_lock_ here: the asynchronous height-0
-    // auth callback can hold it while genesis ceremony execution is pending.
-    const ConsensusValueHash parent_hash = sha256(last_committed_block_.value);
-    if (last_committed_block_.value.proposal_header.block_height != 0 ||
-        parent_hash != request.expected_parent_value_hash) {
-      co_return result(GenesisCeremonyOutcome::GenesisCeremonyParentMismatch);
-    }
-
-    if (nominated_block_cache_.block_id != 0) {
-      co_return result(GenesisCeremonyOutcome::GenesisCeremonyExecutionFailed);
-    }
-
-    block_id = BlockIdGenerator::generate(BlockIdLane::kMempool);
-    {
-      InstrumentedCoroGuard scheduler_guard(
-          MempoolMetrics::instance().scheduler_global_lock_wait_seconds,
-          MempoolMetrics::instance().scheduler_global_lock_hold_seconds);
-      co_await scheduler_guard(scheduler_->global_lock_);
-      scheduler_->start_pending_nomination(block_id);
-    }
-
-    bool snapshot_open = false;
-    bool event_open = false;
-    size_t executors_open = 0;
-    auto cleanup = [&]() -> x23::Async<void> {
-      for (size_t i = 0; i < executors_open; ++i) {
-        co_await finish_block(block_id, i);
-      }
-      if (event_open) {
-        CHECK_EQ(co_await eventsched_abandon_block(block_id),
-                 RPCError::kRPCNone);
-      }
-      if (snapshot_open) {
-        CHECK_EQ(co_await abandon_snapshot(block_id),
-                 DbSchedResult::DbSchedResultOK);
-      }
-      {
-        InstrumentedCoroGuard scheduler_guard(
-            MempoolMetrics::instance().scheduler_global_lock_wait_seconds,
-            MempoolMetrics::instance().scheduler_global_lock_hold_seconds);
-        co_await scheduler_guard(scheduler_->global_lock_);
-        scheduler_->abandon_pending_nomination(block_id);
-      }
-      nominated_block_cache_.block_id = 0;
-      co_return;
-    };
-
-    if (co_await create_snapshot(
-            last_committed_block_.id, block_id,
-            BlockExecutionMode::kBlockExecutionModeProposal) !=
-        DbSchedResult::DbSchedResultOK) {
-      co_await cleanup();
-      co_return result(GenesisCeremonyOutcome::GenesisCeremonyExecutionFailed);
-    }
-    snapshot_open = true;
-    if (co_await eventsched_open_block(block_id) != RPCError::kRPCNone) {
-      co_await cleanup();
-      co_return result(GenesisCeremonyOutcome::GenesisCeremonyExecutionFailed);
-    }
-    event_open = true;
-    // Same construction as an ordinary proposal.
-    const BlockExecutionContext genesis_block_execution{
-        .block_height =
-            last_committed_block_.value.proposal_header.block_height + 1,
-        .block_timepoint = request.context.block_timepoint,
-    };
-    for (size_t i = 0; i < one_client_per_executor().size(); ++i) {
-      if (co_await open_proposal_block(block_id, genesis_block_execution, i) !=
-          ExecResult::ExecResultOK) {
-        co_await cleanup();
-        co_return result(
-            GenesisCeremonyOutcome::GenesisCeremonyExecutionFailed);
-      }
-      ++executors_open;
-    }
-
-    PendingBlock &cache = nominated_block_cache_;
-    cache.block_id = block_id;
-    cache.txs = std::move(txs);
-    cache.tx_hashes.clear();
-    cache.tx_hashes.reserve(cache.txs.size());
-    cache.signed_tx_hashes.clear();
-    cache.signed_tx_hashes.reserve(cache.txs.size());
-    for (const SignedTransaction &tx : cache.txs) {
-      const SignedTransactionHashes hashes = hash_signed_transaction(tx);
-      cache.tx_hashes.push_back(hashes.tx_hash);
-      cache.signed_tx_hashes.push_back(hashes.signed_tx_hash);
-    }
-    cache.result_tx_hashes = cache.tx_hashes;
-    cache.result_signed_tx_hashes = cache.signed_tx_hashes;
-    cache.result_tx_nominations.clear();
-    cache.failed_tx_hashes.clear();
-    cache.failed_tx_results.clear();
-    x23::span<ExecResult> ceremony_statuses(cache.statuses.begin(),
-                                            cache.txs.size());
-    std::ranges::fill(ceremony_statuses, ExecResult::ExecResultSystemError);
-    co_await propose_batch_in_chunks(block_id, cache.txs,
-                                     cache.result_tx_nominations,
-                                     ceremony_statuses);
-    if (std::ranges::any_of(ceremony_statuses, tx_failed) ||
-        cache.result_tx_nominations.size() != cache.txs.size()) {
-      co_await cleanup();
-      co_return result(GenesisCeremonyOutcome::GenesisCeremonyExecutionFailed);
-    }
-
-    co_await finish_all_executors(block_id);
-    executors_open = 0;
-    // As in an ordinary nomination, [ProposalTxs] names the ceremony txs by
-    // [SignedTransactionHash] while [ProposalHeader::txs_hash] below is the
-    // txset trie over their [TransactionHash]es.
-    ProposalTxs ceremony_proposal_txs;
-    co_await t_to_parallel_batch(cache.result_signed_tx_hashes,
-                                 ceremony_proposal_txs.signed_hash);
-    co_await t_to_parallel_batch(cache.result_tx_nominations,
-                                 ceremony_proposal_txs.nondeterministic_data);
-    const DbBlockResult db_close = co_await close_snapshot(block_id);
-    const EventBlockResult event_close =
-        co_await eventsched_close_block(block_id, 1);
-    if (db_close.result() != DbSchedResult::DbSchedResultOK ||
-        event_close.error() != RPCError::kRPCNone) {
-      co_await cleanup();
-      co_return result(GenesisCeremonyOutcome::GenesisCeremonyExecutionFailed);
-    }
-
-    cache.proposal_result.outcome(
-        SchedulerProposalOutcome::SchedulerProposalOK);
-    SchedulerProposedBlock &proposed = cache.proposal_result.proposed_block();
-    proposed.block_id = block_id;
-    co_await t_to_parallel_batch(cache.txs, proposed.txs);
-    // ParallelBatch contains nested x23::Vec members.  Keep each owner valid
-    // until its normal destructor runs: GCC's optimized coroutine lowering can
-    // otherwise reuse the moved-from frame slot before emitting its cleanup.
-    // This path runs only once at genesis, so the copies are immaterial.
-    proposed.proposal.transactions = ceremony_proposal_txs;
-    proposed.proposal.header = ProposalHeader{
-        .ext = {},
-        .network_hash = network_hash_,
-        .config_hash =
-            compute_config_hash(db_close.block().config_hash_preimage),
-        .proposer = request.context.proposer,
-        .block_timepoint = request.context.block_timepoint,
-        .block_height = 1,
-        .txs_hash = get_txset_hash(cache.result_tx_hashes),
-        .storage_hash = db_close.block().storage_hash,
-        .events_hash = event_close.roots().events_hash,
-        .outbound_hash = event_close.roots().outbound_hash,
-    };
-    committed_proposal_txs = proposed.proposal.transactions;
-    value = ConsensusValue{
-        .protocol = 0,
-        .ext = {},
-        .prev_hash = parent_hash,
-        .proposal_header = proposed.proposal.header,
-        .proposal_txs_hash =
-            proposal_txs_compatibility_hash(committed_proposal_txs),
-        .upgrades = {},
-    };
-    cache.db_tip = DbTip{
-        .id = block_id,
-        .storage_long_hash = db_close.block().storage_long_hash,
-        .value = value,
-        .default_wallet = last_committed_block_.default_wallet,
-        .network_config = last_committed_block_.network_config,
-    };
-    // These transactions intentionally never entered Scheduler::tx_cache_.
-    // The ordinary commit path uses tx_hashes only to evict nominated mempool
-    // entries; leave that eviction set empty while retaining the committed
-    // hashes in ProposalTxs above.
-    cache.tx_hashes.clear();
-    cache.signed_tx_hashes.clear();
-  }
-
-  // A joint DB/event commit may already have succeeded in one subsystem when
-  // the other reports failure. It is not safe to abandon or retry that block
-  // in-process; fail-stop so startup recovery can reconcile durable state.
-  SchedulerCommitOutcome commit_outcome;
-  try {
-    commit_outcome = co_await schedulercoord_commit_block_impl(block_id, value);
-  } catch (const std::exception &e) {
-    panic("genesis ceremony commit failed: {}", e.what());
-  } catch (...) {
-    panic("genesis ceremony commit failed with an unknown exception");
-  }
-  if (commit_outcome != SchedulerCommitOutcome::SchedulerCommitOK) {
-    panic("genesis ceremony commit returned {}", commit_outcome);
-  }
-  GenesisCeremonyResult committed(
-      GenesisCeremonyOutcome::GenesisCeremonyCommitted);
-  // Assign the generated union arm's members directly and copy the nested
-  // ParallelBatch vectors.  Moving the enclosing generated type can leave an
-  // optimized GCC coroutine cleanup referring to a reused frame slot.
-  committed.commit().db_tip = last_committed_block_;
-  committed.commit().proposal_txs = committed_proposal_txs;
-  co_return committed;
 }
 
 x23::Async<SchedulerValidationOutcome>
@@ -3013,20 +2819,9 @@ MempoolCoordinatorRpc::schedulercoord_commit_block(
   if (!ready()) {
     co_return SchedulerCommitOutcome::SchedulerCommitBlockNotFound;
   }
-  if (expected_value.proposal_header.block_height <= 1) {
-    // Heights 0 and 1 are committed by genesis initialization and the genesis
-    // ceremony, not through the ordinary coordinator commit RPC.
+  if (expected_value.proposal_header.block_height <= 0) {
     co_return SchedulerCommitOutcome::SchedulerCommitInvalidConsensusValue;
   }
-  co_return co_await schedulercoord_commit_block_impl(block_id,
-                                                      std::move(
-                                                          expected_value));
-}
-
-x23::Async<SchedulerCommitOutcome>
-MempoolCoordinatorRpc::schedulercoord_commit_block_impl(
-    BlockID block_id, ConsensusValue expected_value)
-{
   MempoolMetrics::instance().commit_attempt_count.increment();
 
   const std::chrono::steady_clock::time_point commit_started_at =
