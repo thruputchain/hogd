@@ -8,6 +8,8 @@
 #   needs_context: (default true) inner body is handed the SystemCallHandler&
 #              (syscall_handler). Set false for a syscall that needs nothing
 #              of the handler's state.
+#   stateless: (default false) inner body is handed a SystemCallHandler*, null
+#              outside a transaction. Only for a syscall that just traces to it.
 #   needs_gas: (default false) inner body is handed the frame's remaining gas
 #              (WrappedGasAmount remaining_gas) to reserve variable,
 #              input-dependent costs.
@@ -38,8 +40,10 @@ syscalls:
     needs_gas: true
   U256MulDivRem:
     needs_gas: true
+    stateless: true
   U128MulDivRem:
     needs_gas: true
+    stateless: true
   Invoke:
     needs_gas: true
     # Invoke recurses into Runtime::invoke, so it suspends wherever the child
