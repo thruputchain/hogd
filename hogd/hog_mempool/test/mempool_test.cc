@@ -5699,7 +5699,8 @@ TEST(Mempool, GenesisValidationIsAtomicAndRequiresCommit)
   EXPECT_FALSE(server.read_address_balance(*native_account).has_value());
 
   auto value = consensus_value(parent.db_tip(),
-                               Proposal{block.header, input.transactions});
+                               Proposal{.header = block.header,
+                                        .transactions = input.transactions});
   auto wrong = value;
   wrong.prev_hash[0] ^= 1;
   EXPECT_EQ(coordinator_client.schedulercoord_commit_block(block.block_id,
@@ -5780,7 +5781,8 @@ TEST(Mempool, EmptyGenesisValidatesOnConfiguration)
   EXPECT_EQ(rpc.schedcoord_get_tip()().db_tip(), parent.db_tip());
   const auto value =
       consensus_value(parent.db_tip(),
-                      Proposal{block.header, input.transactions});
+                      Proposal{.header = block.header,
+                               .transactions = input.transactions});
   rpc.schedulercoord_discard_block(block.block_id)();
   rpc.schedulercoord_discard_block(block.block_id)();
   EXPECT_EQ(rpc.schedulercoord_commit_block(block.block_id, value)(),
