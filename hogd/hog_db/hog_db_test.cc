@@ -4582,10 +4582,9 @@ TEST(InvokeTxKeyTest, SynchronizedMapRoundTrip)
   }
 }
 
-// commit_and_snapshot() lets ramdb's disk cleanup reclaim WAL that plain
-// commit() never can: snapshot coverage advances and the covered log files
-// are deleted (#3704).
-TEST(HogDbDaoSnapshotTest, CommitAndSnapshotReclaimsWal)
+// commit() starts a snapshot once there is enough WAL, so disk cleanup can
+// delete the log files that the snapshot covers.
+TEST(HogDbDaoSnapshotTest, CommitReclaimsWal)
 {
   // small WAL files so the snapshot recommendation floor is a few hundred
   // KiB instead of kDiskLogCleanupRatio full-size files.
@@ -4599,8 +4598,6 @@ TEST(HogDbDaoSnapshotTest, CommitAndSnapshotReclaimsWal)
   ASSERT_TRUE(db);
   HogDbDAO dao{RAMDB(std::move(*db))};
 
-  EXPECT_FALSE(dao.snapshot_recommended());
-
   // ~1 MiB of writes, past the floor.
   RAMDB &ramdb = dao.get_ramdb();
   const std::string value(256, 'v');
@@ -4610,9 +4607,10 @@ TEST(HogDbDaoSnapshotTest, CommitAndSnapshotReclaimsWal)
                           std::as_bytes(std::span(value))));
   }
   ASSERT_TRUE(dao.commit());
-  ASSERT_TRUE(dao.snapshot_recommended());
 
-  HogDbStatus<uint64_t> lsn = dao.commit_and_snapshot();
+  // the WAL is past the floor by now, so this commit starts a snapshot if the
+  // first one did not.
+  HogDbStatus<uint64_t> lsn = dao.commit();
   ASSERT_TRUE(lsn);
   EXPECT_EQ(*lsn, 2U);
 
@@ -4626,7 +4624,6 @@ TEST(HogDbDaoSnapshotTest, CommitAndSnapshotReclaimsWal)
     }
     return false;
   };
-  EXPECT_TRUE(wait_until([&dao] { return !dao.snapshot_recommended(); }));
   EXPECT_TRUE(wait_until(
       [&dir] { return !dir->openat("0.log", O_RDONLY).has_value(); }));
 }

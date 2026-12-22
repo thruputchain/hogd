@@ -250,7 +250,8 @@ protected:
   DBStatus<void>
   open_db(uint64_t target_lsn = std::numeric_limits<uint64_t>::max(),
           size_t log_file_size_threshold = kDiskLogFileThreshold,
-          SyncStatsMode sync_stats = SyncStatsMode::kDisabled);
+          SyncStatsMode sync_stats = SyncStatsMode::kDisabled,
+          uint64_t recovery_window = 0);
   DBStatus<void>
   truncate_db(uint64_t lsn,
               size_t log_file_size_threshold = kDiskLogFileThreshold);
@@ -263,6 +264,7 @@ protected:
   void sync_n(uint64_t end_lsn_exclusive, uint64_t &lsn);
   void check_file_exists(std::string_view filename);
   void wait_for_deletion(std::string_view path);
+  bool snapshot_recommended() const { return db_->snapshot_recommended(); }
 
   Directory dir_;
   std::unique_ptr<Database> db_;
@@ -272,7 +274,7 @@ protected:
 
 DBStatus<void>
 DatabaseTest::open_db(uint64_t target_lsn, size_t log_file_size_threshold,
-                      SyncStatsMode sync_stats)
+                      SyncStatsMode sync_stats, uint64_t recovery_window)
 {
   size_t heap_size =
       Database::estimate_heap_size(kInsertions * 2, kKeySize, kValueSize);
@@ -281,7 +283,8 @@ DatabaseTest::open_db(uint64_t target_lsn, size_t log_file_size_threshold,
           ? Database::open(dir_.get_path(), heap_size, kBucketOrder,
                            log_file_size_threshold, sync_stats)
           : Database::open_lsn(dir_.get_path(), target_lsn, heap_size,
-                               kBucketOrder, log_file_size_threshold);
+                               kBucketOrder, log_file_size_threshold,
+                               recovery_window);
   if (!ret)
     return ret.error();
   db_ = std::move(*ret);
@@ -1043,6 +1046,126 @@ TEST_F(DatabaseTest, TruncateFailsWithoutLogForTarget)
   ASSERT_NO_FATAL_FAILURE(check_integrity());
 }
 
+// Cleanup keeps the previous snapshot when the newest one ends past
+// recover_from_lsn, so open_truncate can still undo the newest commit.
+TEST_F(DatabaseTest, CleanupKeepsTheSnapshotBeforeTheRecoveryWindow)
+{
+  // One log file per commit, so that cleanup can delete the old commits.
+  constexpr size_t kFilePerCommit = 1;
+  db_.reset();
+  ASSERT_TRUE(dir_.unlink_all());
+  ASSERT_TRUE(open_db(0, kFilePerCommit, SyncStatsMode::kDisabled,
+                      /*recovery_window=*/1));
+
+  insert_n(1);
+  auto older = db_->sync_and_snapshot(0);
+  ASSERT_TRUE(older);
+  ASSERT_TRUE(older->second.get());
+  uint64_t lsn = 1;
+  ASSERT_NO_FATAL_FAILURE(sync_n(3, lsn));
+  const Oracle kept = oracle_;
+  insert_n(1);
+  auto newest = db_->sync_and_snapshot(0);
+  ASSERT_TRUE(newest);
+  ASSERT_TRUE(newest->second.get());
+  db_.reset();
+
+  DiskReader::cleanup(dir_, 3);
+  EXPECT_FALSE(dir_.access("0.log"));
+  ASSERT_NO_FATAL_FAILURE(check_file_exists("0-1.snap"));
+  ASSERT_NO_FATAL_FAILURE(check_file_exists("0-4.snap"));
+
+  ASSERT_TRUE(truncate_db(3, kFilePerCommit));
+  oracle_ = kept;
+  ASSERT_NO_FATAL_FAILURE(check_integrity());
+}
+
+// The database keeps the previous snapshot until one commit follows the newest
+// one. It then deletes the previous snapshot even if the log adds no new file.
+TEST_F(DatabaseTest, RecoveryWindowDeletesTheOlderSnapshotOnceItPasses)
+{
+  constexpr size_t kFileThreshold = 4096;
+  // Enough data in one commit to pass the size at which cleanup runs.
+  constexpr size_t kLargeCommit = 100;
+  db_.reset();
+  ASSERT_TRUE(dir_.unlink_all());
+  ASSERT_TRUE(open_db(0, kFileThreshold, SyncStatsMode::kDisabled,
+                      /*recovery_window=*/1));
+
+  insert_n(kLargeCommit);
+  auto older = db_->sync_and_snapshot(0);
+  ASSERT_TRUE(older);
+  ASSERT_TRUE(older->second.get());
+  insert_n(kLargeCommit);
+  ASSERT_TRUE(db_->sync());
+  insert_n(1);
+  auto newest = db_->sync_and_snapshot(0);
+  ASSERT_TRUE(newest);
+  ASSERT_TRUE(newest->second.get());
+  const Oracle kept = oracle_;
+
+  // Let the background worker, which wakes once a second, run the cleanup that
+  // the snapshot itself requested.
+  constexpr std::chrono::milliseconds kCleanupWait{2500};
+  std::this_thread::sleep_for(kCleanupWait);
+  ASSERT_NO_FATAL_FAILURE(check_file_exists("0-1.snap"));
+
+  // Opening the database also requests a cleanup.
+  db_.reset();
+  ASSERT_TRUE(open_db(3, kFileThreshold, SyncStatsMode::kDisabled,
+                      /*recovery_window=*/1));
+  std::this_thread::sleep_for(kCleanupWait);
+  ASSERT_NO_FATAL_FAILURE(check_file_exists("0-1.snap"));
+
+  insert_n(1);
+  ASSERT_TRUE(db_->sync());
+  ASSERT_NO_FATAL_FAILURE(wait_for_deletion("0-1.snap"));
+  db_.reset();
+
+  ASSERT_TRUE(truncate_db(3, kFileThreshold));
+  oracle_ = kept;
+  ASSERT_NO_FATAL_FAILURE(check_integrity());
+}
+
+// With a recovery window, snapshot_recommended stays false until the window
+// has passed the newest snapshot, also after a reopen.
+TEST_F(DatabaseTest, SnapshotRecommendedWaitsForTheRecoveryWindow)
+{
+  constexpr size_t kSmallFileThreshold = 64 * 1024;
+  constexpr uint64_t kWindow = 3;
+  db_.reset();
+  ASSERT_TRUE(dir_.unlink_all());
+  ASSERT_TRUE(
+      open_db(0, kSmallFileThreshold, SyncStatsMode::kDisabled, kWindow));
+
+  insert_n(kInsertions);
+  auto snap = db_->sync_and_snapshot(0);
+  ASSERT_TRUE(snap);
+  ASSERT_TRUE(snap->second.get());
+
+  // Overwrite the live set twice, enough WAL to recommend a snapshot without
+  // a window (see SnapshotRecommendedTracksCoverage), in one commit.
+  for (int round = 0; round < 2; ++round) {
+    for (const auto &[key, value] : oracle_) {
+      ASSERT_TRUE(db_->put(std::as_bytes(std::span(key)), 0,
+                           std::as_bytes(std::span(value))));
+    }
+  }
+  ASSERT_TRUE(db_->sync());
+  EXPECT_FALSE(snapshot_recommended());
+
+  db_.reset();
+  ASSERT_TRUE(
+      open_db(2, kSmallFileThreshold, SyncStatsMode::kDisabled, kWindow));
+  EXPECT_FALSE(snapshot_recommended());
+
+  for (uint64_t i = 1; i < kWindow; ++i) {
+    EXPECT_FALSE(snapshot_recommended());
+    ASSERT_TRUE(db_->sync());
+  }
+  EXPECT_TRUE(snapshot_recommended());
+}
+
 // The log writer's backlog is published as a gauge and drains to zero once
 // sync() returns.
 TEST_F(DatabaseTest, MetricsTrackLogQueuedBytes)
@@ -1338,19 +1461,19 @@ TEST_F(DatabaseTest, SnapshotRecommendedTracksCoverage)
   ASSERT_TRUE(static_cast<bool>(
       open_db(std::numeric_limits<uint64_t>::max(), kSmallFileThreshold)));
 
-  EXPECT_FALSE(db_->snapshot_recommended());
+  EXPECT_FALSE(snapshot_recommended());
 
   // ~10 MiB of inserts, far past the 256 KiB floor.
   insert_n(kInsertions);
   ASSERT_TRUE(db_->sync());
-  EXPECT_TRUE(db_->snapshot_recommended());
+  EXPECT_TRUE(snapshot_recommended());
 
   // false whether the snapshot is still in flight or already covering.
   auto snap = db_->sync_and_snapshot(0);
   ASSERT_TRUE(snap);
-  EXPECT_FALSE(db_->snapshot_recommended());
+  EXPECT_FALSE(snapshot_recommended());
   ASSERT_TRUE(snap->second.get());
-  EXPECT_FALSE(db_->snapshot_recommended());
+  EXPECT_FALSE(snapshot_recommended());
 
   // a fresh live-set's-worth of WAL is not enough by itself: the threshold
   // is now the last snapshot's size, so overwrite the live set twice for a
@@ -1362,7 +1485,7 @@ TEST_F(DatabaseTest, SnapshotRecommendedTracksCoverage)
     }
   }
   ASSERT_TRUE(db_->sync());
-  EXPECT_TRUE(db_->snapshot_recommended());
+  EXPECT_TRUE(snapshot_recommended());
 }
 
 // snapshot_recommended counts WAL that predates this process: after a
@@ -1382,12 +1505,12 @@ TEST_F(DatabaseTest, SnapshotRecommendedCountsRecoveredWal)
   // is far past the floor and no snapshot covers it.
   ASSERT_TRUE(static_cast<bool>(
       open_db(std::numeric_limits<uint64_t>::max(), kSmallFileThreshold)));
-  EXPECT_TRUE(db_->snapshot_recommended());
+  EXPECT_TRUE(snapshot_recommended());
 
   auto snap = db_->sync_and_snapshot(0);
   ASSERT_TRUE(snap);
   ASSERT_TRUE(snap->second.get());
-  EXPECT_FALSE(db_->snapshot_recommended());
+  EXPECT_FALSE(snapshot_recommended());
   check_integrity();
 }
 

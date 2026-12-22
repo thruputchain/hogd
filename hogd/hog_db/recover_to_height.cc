@@ -81,9 +81,10 @@ recover_to_height(std::string_view path, std::size_t ram_bytes,
   db = Database::open_truncate(path, static_cast<std::uint64_t>(height) + 1,
                                ram_bytes);
   if (!db) {
-    critical("could not recover database to height {}: {}. A database cannot "
-             "recover below its newest snapshot; resync the node instead.",
-             height, db.error());
+    critical("could not recover database to height {}: {}. Only the "
+             "newest {} block(s) can always be backed out; resync the node "
+             "instead.",
+             height, db.error(), kRecoverableBlocks);
     return false;
   }
   std::optional<BlockHeight> recovered = committed_height(std::move(*db));

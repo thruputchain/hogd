@@ -41,6 +41,7 @@
 #include "hogd/http/http.h"
 #include "hogd/init.h"
 #include "hogd/metrics/shared.h"
+#include "hogd/ramdb/constants.h"
 #include "hogd/ramdb/db.h"
 #include "hogd/ramdb/db_status.h"
 #include "hogd/storage_cost/storage_cost_model.h"
@@ -99,8 +100,10 @@ hog_db_init(std::string_view path, size_t ram_bytes,
 
   // create the database, loading up to the highest valid LSN.
   // TODO(abelay): When sharding is supported, this will become a separate step.
+  // Each block is one commit, so the recovery window is a number of blocks.
   DBStatus<std::unique_ptr<Database>> ramdb =
-      Database::open_lsn(path, *lsn, ram_bytes);
+      Database::open_lsn(path, *lsn, ram_bytes, /*bucket_order=*/0,
+                         kDiskLogFileThreshold, kRecoverableBlocks);
   if (!ramdb) {
     critical("Could not create database: path '{}', {}", path, ramdb.error());
     return EXIT_FAILURE;

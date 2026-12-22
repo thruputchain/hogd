@@ -1,7 +1,6 @@
 #include <gtest/gtest.h>
 
 #include <cstddef>
-#include <cstdint>
 #include <memory>
 #include <optional>
 #include <utility>
@@ -40,13 +39,15 @@ protected:
     dir_ = std::move(*dir);
   }
 
-  HogDbDAO open_dao()
+  std::unique_ptr<Database> open_db()
   {
     DBStatus<std::unique_ptr<Database>> db =
         Database::open(dir_.get_path(), kHeapSize, 0);
     CHECK(db.has_value());
-    return HogDbDAO(RAMDB(std::move(*db)));
+    return std::move(*db);
   }
+
+  HogDbDAO open_dao() { return HogDbDAO(RAMDB(open_db())); }
 
   // commit_blocks commits the blocks at heights first to last in one ramdb
   // commit each, as commit_block does. With snapshot_height, the commit of
@@ -54,15 +55,20 @@ protected:
   void commit_blocks(BlockHeight first, BlockHeight last, BlockTXID id_base,
                      std::optional<BlockHeight> snapshot_height = std::nullopt)
   {
-    HogDbDAO dao = open_dao();
+    std::unique_ptr<Database> db = open_db();
+    Database &ramdb = *db;
+    HogDbDAO dao(RAMDB(std::move(db)));
     for (BlockHeight h = first; h <= last; ++h) {
       DbTip tip{};
       tip.id = id_base + h;
       tip.value.proposal_header.block_height = h;
       ASSERT_TRUE(dao.write_dbtip(tip).has_value());
-      HogDbStatus<std::uint64_t> lsn =
-          h == snapshot_height ? dao.commit_and_snapshot() : dao.commit();
-      ASSERT_TRUE(lsn.has_value());
+      if (h == snapshot_height) {
+        ASSERT_TRUE(ramdb.sync_and_snapshot(0).has_value());
+      }
+      else {
+        ASSERT_TRUE(dao.commit().has_value());
+      }
     }
   }
 

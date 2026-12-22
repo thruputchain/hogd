@@ -691,7 +691,7 @@ DiskReader::log_bytes(const Directory &dir)
 }
 
 void
-DiskReader::cleanup(const Directory &dir)
+DiskReader::cleanup(const Directory &dir, uint64_t recover_from_lsn)
 {
   info("cleaning up log files");
 
@@ -704,9 +704,21 @@ DiskReader::cleanup(const Directory &dir)
   uint64_t missing_lsn = 0;
   std::unordered_set<std::string> needed{};
 
+  // Recovery to recover_from_lsn cannot use a snapshot that ends past it. Keep
+  // such a snapshot for recovery to later LSNs, but do not count on it below.
+  std::vector<FileMetadata> recovery_bases;
+  for (const FileMetadata &file : *files) {
+    if (file.snapshot_file_ && file.end_lsn_exclusive_ > recover_from_lsn) {
+      needed.emplace(file.path_);
+    }
+    else {
+      recovery_bases.push_back(file);
+    }
+  }
+
   std::optional<FileMetadata> snapshot{};
   do {
-    snapshot = longest_snapshot(*files, missing_lsn);
+    snapshot = longest_snapshot(recovery_bases, missing_lsn);
     if (snapshot) {
       info("... {}", snapshot->path_);
       needed.emplace(snapshot->path_);
