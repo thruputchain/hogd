@@ -13,8 +13,6 @@
 #include "hogd/base/rpc_message_size.h"
 #include "hogd/base/rpc_server.h"
 #include "hogd/base/test.h"
-#include "hogd/base/xdr_util.h"
-#include "hogd/crypto/crypto.h"
 #include "hogd/genesis/genesis_block.h"
 #include "hogd/genesis/genesis_configuration.h"
 #include "hogd/hog_auth/auth_server.h"
