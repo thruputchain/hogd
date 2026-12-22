@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <initializer_list>
 #include <limits>
 #include <memory>
 #include <numeric>
@@ -677,13 +678,25 @@ protected:
     return step;
   }
 
-  static void expect_signature(TxEmittedEvent const &event,
-                               std::u8string_view name)
+  static constexpr std::u8string_view kTokenTransferEvent =
+      u8"0.1::thruput-token-if::TransferEvent";
+  static constexpr std::u8string_view kTokenAllowanceChangeEvent =
+      u8"0.1::thruput-token-if::AllowanceChangeEvent";
+  static constexpr std::u8string_view kTokenAllowanceDeleteEvent =
+      u8"0.1::thruput-token-if::AllowanceDeleteEvent";
+
+  void expect_signatures(std::initializer_list<std::u8string_view> names) const
   {
-    auto const signature = expected_event_signature(name);
-    ASSERT_GE(event.serialized_event.size(), signature.size());
-    EXPECT_TRUE(std::equal(signature.begin(), signature.end(),
-                           event.serialized_event.begin()));
+    ASSERT_EQ(native_events_.size(), names.size());
+    size_t i = 0;
+    for (auto name : names) {
+      SCOPED_TRACE(i);
+      auto const &bytes = native_events_[i++].serialized_event;
+      auto const signature = expected_event_signature(name);
+      ASSERT_GE(bytes.size(), signature.size());
+      EXPECT_TRUE(
+          std::equal(signature.begin(), signature.end(), bytes.begin()));
+    }
   }
 
   static Record token_abort(itc_erc20_permit::TokenError error)
@@ -767,9 +780,8 @@ TEST_F(Erc20PermitParityTest, TokenMintSharesTheOwnerBalancesAndSupply)
                 token_abort(itc_erc20_permit::TokenError::MustBeContractOwner),
                 ok(), ok(), ok_amount(18), ok_amount(kOwnerFunds + 11),
                 ok_amount(kOwnerFunds + 11)}));
-  ASSERT_EQ(native_events_.size(), 2U);
-  expect_signature(native_events_[0], u8"0.1::thruput-token-if::MintEvent");
-  expect_signature(native_events_[1], u8"0.1::thruput-token-if::TransferEvent");
+  expect_signatures(
+      {u8"0.1::thruput-token-if::MintEvent", kTokenTransferEvent});
 }
 
 TEST_F(Erc20PermitParityTest, BothInterfacesSpendTheSameAllowance)
@@ -804,15 +816,9 @@ TEST_F(Erc20PermitParityTest, BothInterfacesSpendTheSameAllowance)
                 aborted(erc20_abort(too_large)), ok(), ok_amount(3),
                 ok_amount(kOwnerFunds - 17), ok_amount(17),
                 ok_amount(kOwnerFunds)}));
-  ASSERT_EQ(native_events_.size(), 5U);
-  expect_signature(native_events_[0],
-                   u8"0.1::thruput-erc20-if::AllowanceChangeEvent");
-  expect_signature(native_events_[1], u8"0.1::thruput-token-if::TransferEvent");
-  expect_signature(native_events_[2],
-                   u8"0.1::thruput-token-if::AllowanceDeleteEvent");
-  expect_signature(native_events_[3],
-                   u8"0.1::thruput-token-if::AllowanceChangeEvent");
-  expect_signature(native_events_[4], u8"0.1::thruput-erc20-if::TransferEvent");
+  expect_signatures({u8"0.1::thruput-erc20-if::AllowanceChangeEvent",
+                     kTokenTransferEvent, kTokenAllowanceDeleteEvent,
+                     kTokenAllowanceChangeEvent, kErc20TransferEvent});
 }
 
 TEST_F(Erc20PermitParityTest, TokenPermitChecksAndConsumesGrants)
@@ -869,12 +875,8 @@ TEST_F(Erc20PermitParityTest, TokenPermitChecksAndConsumesGrants)
   EXPECT_EQ(results[7], ok_amount(6));
   EXPECT_EQ(results[8], ok());
   EXPECT_EQ(results[9], ok_amount(0));
-  ASSERT_EQ(native_events_.size(), 3U);
-  expect_signature(native_events_[0],
-                   u8"0.1::thruput-token-if::AllowanceChangeEvent");
-  expect_signature(native_events_[1], u8"0.1::thruput-token-if::TransferEvent");
-  expect_signature(native_events_[2],
-                   u8"0.1::thruput-token-if::AllowanceDeleteEvent");
+  expect_signatures({kTokenAllowanceChangeEvent, kTokenTransferEvent,
+                     kTokenAllowanceDeleteEvent});
 }
 
 TEST_F(Erc20PermitParityTest, DiscoveryReportsBothSurfaces)
@@ -901,8 +903,9 @@ TEST_F(Erc20PermitParityTest, DiscoveryReportsBothSurfaces)
                                                      kOwner, ids);
   auto results = expect_parity(
       {single, batch, erc165_step<u8"supports_interfaces">(kOwner, ids)});
-  EXPECT_EQ(results, (std::vector<Record>{ok_value(true), ok_value(expected),
-                                          ok_value(expected)}));
+  EXPECT_EQ(results,
+            (std::vector<Record>{ok_value(/*value=*/true), ok_value(expected),
+                                 ok_value(expected)}));
 }
 
 // A signed increase writes an allowance the spender then draws on through the

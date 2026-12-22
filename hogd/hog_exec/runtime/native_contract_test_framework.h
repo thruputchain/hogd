@@ -358,9 +358,12 @@ public:
     return hasher.finalize();
   }
 
+  static constexpr std::u8string_view kErc20TransferEvent =
+      u8"0.1::thruput-erc20-if::TransferEvent";
+
   static Topic native_token_transfer_event_signature()
   {
-    return expected_event_signature(u8"0.1::thruput-erc20-if::TransferEvent");
+    return expected_event_signature(kErc20TransferEvent);
   }
 
   static Topic native_token_mint_event_signature()
