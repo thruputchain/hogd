@@ -384,7 +384,8 @@ public:
   void set_new_required_weight(Weight w) { required_weight_change_ = w; }
 
   // A change holds no committed row, so a later change always narrows it.
-  HogDbStatus<bool> narrow(const AuthDataItem & /*unused*/) const
+  HogDbStatus<bool> narrow( // NOLINT - lint wants static
+      const AuthDataItem & /*unused*/) const
   {
     return true;
   }
