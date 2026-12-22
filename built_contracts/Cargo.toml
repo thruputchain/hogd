@@ -82,6 +82,9 @@ serde = { version = "1.0.217", default-features = false }
 thruput-erc20-if = { version = "=0.1.85-rc.3" }
 thruput-erc20-permit-if = { version = "=0.1.85-rc.3" }
 thruput-erc165-if = { version = "=0.1.85-rc.3" }
+thruput-token-if = { version = "=0.1.85-rc.3" }
+thruput-token-permit-if = { version = "=0.1.85-rc.3" }
+thruput-interface-discovery-if = { version = "=0.1.85-rc.3" }
 
 # Standard test crates. Only reached through optional contract features that
 # nothing here enables, but cargo resolves optional deps regardless. Published

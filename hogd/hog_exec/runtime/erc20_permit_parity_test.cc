@@ -55,9 +55,8 @@
 #include "x23/serialize.h"
 #include "x23/serialize_cxs.h"
 
-// Conformance tests for the native token's ERC20Permit surface: each scenario
-// runs against the native precompile and the RV32 reference itc_erc20_permit,
-// and the two must agree byte-for-byte.
+// ERC20 and ThruputToken calls must produce the same bytes on the native
+// precompile and the RV32 reference itc_erc20_permit.
 
 namespace hogd {
 // NOLINTBEGIN(bugprone-exception-escape)
@@ -67,7 +66,7 @@ namespace {
 
 // All storage costs are zeroed, as in erc20_parity_test.cc: the native token
 // and the RV32 reference charge storage differently, and parity here is about
-// permit semantics, not storage pricing.
+// token semantics, not storage pricing.
 StorageCostModelXdr
 zero_cost_model_xdr()
 {
@@ -637,23 +636,33 @@ protected:
   std::vector<Record> expect_parity(std::vector<Step> const &steps)
   {
     auto native = std::move(expect_schedule_parity({steps}, {{0}})[0]);
-    return results_for(steps, std::move(native));
+    EXPECT_EQ(native.commit, ExecResult::ExecResultOK);
+
+    std::vector<Record> results;
+    for (size_t i = 0; i < native.records.size() && i < steps.size(); ++i) {
+      results.push_back(unwrap_relay(steps[i], native.records[i]));
+    }
+    native_events_ = std::move(native.events);
+    return results;
   }
 
-  // Use the published 0.1.85-rc.2 Entrypoints IDs independently of hogd's
-  // derivation. The Token interfaces retain the ERC argument encodings.
+  // Use the published SDK's Entrypoints IDs independently of hogd's derivation.
   static constexpr Runtime::MethodID kTotalSupply = 0xb84bfe3c6ef0cbffULL;
   static constexpr Runtime::MethodID kTransferFrom = 0x3e34bff712bf3989ULL;
   static constexpr Runtime::MethodID kTransferFromSigned =
       0x729517370564fa55ULL;
 
-  template<StringLiteral Name, typename... Args>
+  template<StringLiteral Name, typename Trait = itc_erc20_permit::ThruputToken,
+           typename... Args>
   static Step token_step(Runtime::MethodID method, ContractAddress caller,
-                         Args... args)
+                         Args const &...args)
   {
-    auto step = erc20_step<Name>(caller, args...);
-    step.method = method;
-    return step;
+    return Step{.caller = caller,
+                .grants = {},
+                .method = method,
+                .calldata =
+                    ContractTraitMeta<Trait>::template make_calldata<Name>(
+                        args...)};
   }
 
   template<StringLiteral Name, typename... Args>
@@ -661,8 +670,10 @@ protected:
   token_permit_step(Runtime::MethodID method, ContractAddress caller,
                     std::vector<GrantSpec> const &grants, Args... args)
   {
-    auto step = permit_step<Name>(caller, grants, args...);
-    step.method = method;
+    auto step =
+        token_step<Name, itc_erc20_permit::ThruputTokenPermit>(method, caller,
+                                                               args...);
+    step.grants = grants;
     return step;
   }
 
@@ -675,30 +686,11 @@ protected:
                            event.serialized_event.begin()));
   }
 
-  static Record token_abort(itc_erc20_permit::ERC20Error error)
+  static Record token_abort(itc_erc20_permit::TokenError error)
   {
     return aborted(abort_bytes(calculate_selector(u8"0.1", u8"thruput-token-if",
                                                   u8"TokenError"),
                                error));
-  }
-
-  std::vector<Record> run_native(std::vector<Step> const &steps)
-  {
-    auto outcomes = run_leg(kNativeToken, {steps}, {{0}});
-    return results_for(steps, std::move(outcomes.front()));
-  }
-
-  std::vector<Record> results_for(std::vector<Step> const &steps,
-                                  LegOutcome native)
-  {
-    EXPECT_EQ(native.commit, ExecResult::ExecResultOK);
-
-    std::vector<Record> results;
-    for (size_t i = 0; i < native.records.size() && i < steps.size(); ++i) {
-      results.push_back(unwrap_relay(steps[i], native.records[i]));
-    }
-    native_events_ = std::move(native.events);
-    return results;
   }
 
   // A relayed step's record is the relay's frame around the token call's
@@ -757,11 +749,11 @@ protected:
 
 TEST_F(Erc20PermitParityTest, TokenMintSharesTheOwnerBalancesAndSupply)
 {
-  auto mint = token_step<u8"mint">(0xc3d41582872b9a65ULL, kOwner, kReceiver,
-                                   make_amount(11));
+  auto mint = token_step<u8"mint", itc_erc20_permit::ThruputTokenMint>(
+      0xc3d41582872b9a65ULL, kOwner, kReceiver, make_amount(11));
   auto authorized = mint;
   authorized.caller = kGenesisRootContractAddress;
-  auto results = run_native({
+  auto results = expect_parity({
       mint,
       authorized,
       token_step<u8"transfer">(0x0d6f079f53749760ULL, kOwner, kReceiver,
@@ -772,7 +764,7 @@ TEST_F(Erc20PermitParityTest, TokenMintSharesTheOwnerBalancesAndSupply)
   });
   EXPECT_EQ(results,
             (std::vector<Record>{
-                token_abort(itc_erc20_permit::ERC20Error::MustBeContractOwner),
+                token_abort(itc_erc20_permit::TokenError::MustBeContractOwner),
                 ok(), ok(), ok_amount(18), ok_amount(kOwnerFunds + 11),
                 ok_amount(kOwnerFunds + 11)}));
   ASSERT_EQ(native_events_.size(), 2U);
@@ -782,7 +774,7 @@ TEST_F(Erc20PermitParityTest, TokenMintSharesTheOwnerBalancesAndSupply)
 
 TEST_F(Erc20PermitParityTest, BothInterfacesSpendTheSameAllowance)
 {
-  auto results = run_native({
+  auto results = expect_parity({
       erc20_step<u8"adjust_allowance">(kOwner, kSpender,
                                        make_amount(kOwnerFunds + 1)),
       // The allowance debit succeeds before the balance debit fails.
@@ -806,11 +798,12 @@ TEST_F(Erc20PermitParityTest, BothInterfacesSpendTheSameAllowance)
   });
   auto const too_large = itc_erc20_permit::ERC20Error::TooLarge;
   EXPECT_EQ(results,
-            (std::vector<Record>{ok(), token_abort(too_large),
-                                 ok_amount(kOwnerFunds + 1), ok(), ok(), ok(),
-                                 aborted(erc20_abort(too_large)), ok(),
-                                 ok_amount(3), ok_amount(kOwnerFunds - 17),
-                                 ok_amount(17), ok_amount(kOwnerFunds)}));
+            (std::vector<Record>{
+                ok(), token_abort(itc_erc20_permit::TokenError::TooLarge),
+                ok_amount(kOwnerFunds + 1), ok(), ok(), ok(),
+                aborted(erc20_abort(too_large)), ok(), ok_amount(3),
+                ok_amount(kOwnerFunds - 17), ok_amount(17),
+                ok_amount(kOwnerFunds)}));
   ASSERT_EQ(native_events_.size(), 5U);
   expect_signature(native_events_[0],
                    u8"0.1::thruput-erc20-if::AllowanceChangeEvent");
@@ -828,7 +821,7 @@ TEST_F(Erc20PermitParityTest, TokenPermitChecksAndConsumesGrants)
   auto replay =
       permit_step<u8"increase_allowance_signed">(kOwner, {}, SignedToken{});
   replay.reuse_grants_of = 3;
-  auto results = run_native({
+  auto results = expect_parity({
       token_permit_step<u8"transfer_from_signed">(kTransferFromSigned,
                                                   kThirdParty, grant,
                                                   SignedToken{}, kReceiver,
@@ -855,7 +848,7 @@ TEST_F(Erc20PermitParityTest, TokenPermitChecksAndConsumesGrants)
       erc20_step<u8"allowance">(kOwner, kOwner, kSpender),
   });
   ASSERT_EQ(results.size(), 10U);
-  using Error = itc_erc20_permit::ERC20PermitError;
+  using Error = itc_erc20_permit::TokenPermitError;
   auto const permit_selector =
       calculate_selector(u8"0.1", u8"thruput-token-permit-if",
                          u8"TokenPermitError");
@@ -864,7 +857,7 @@ TEST_F(Erc20PermitParityTest, TokenPermitChecksAndConsumesGrants)
   EXPECT_EQ(results[1],
             aborted(abort_bytes(permit_selector, Error::ExceedsGrant)));
   EXPECT_EQ(results[2],
-            token_abort(itc_erc20_permit::ERC20Error::NegativeAmount));
+            token_abort(itc_erc20_permit::TokenError::NegativeAmount));
   EXPECT_EQ(results[3], ok());
   EXPECT_EQ(
       results[4],
@@ -899,11 +892,14 @@ TEST_F(Erc20PermitParityTest, DiscoveryReportsBothSurfaces)
        {true, true, true, true, true, true, true, false, false, false}) {
     expected.push_back(supported);
   }
-  auto single = erc165_step<u8"supports_interface">(kOwner, ids.front());
-  single.method = 0x3562b0ff71993a6bULL;
-  auto batch = erc165_step<u8"supports_interfaces">(kOwner, ids);
-  batch.method = 0x07dd090203ef10a8ULL;
-  auto results = run_native(
+  using Discovery = itc_erc20_permit::ThruputInterfaceDiscovery;
+  auto single =
+      token_step<u8"supports_interface", Discovery>(0x3562b0ff71993a6bULL,
+                                                    kOwner, ids.front());
+  auto batch =
+      token_step<u8"supports_interfaces", Discovery>(0x07dd090203ef10a8ULL,
+                                                     kOwner, ids);
+  auto results = expect_parity(
       {single, batch, erc165_step<u8"supports_interfaces">(kOwner, ids)});
   EXPECT_EQ(results, (std::vector<Record>{ok_value(true), ok_value(expected),
                                           ok_value(expected)}));

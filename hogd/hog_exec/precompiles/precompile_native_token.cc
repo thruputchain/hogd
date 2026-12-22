@@ -15,8 +15,6 @@
 #include <variant>
 
 #include "auth_token.hh"
-#include "built_contracts/itc_erc20.h"
-#include "built_contracts/itc_erc20.hh"
 #include "built_contracts/itc_erc20_permit.h"
 #include "built_contracts/itc_erc20_permit.hh"
 #include "event.hh"
@@ -51,14 +49,6 @@ namespace hogd {
 
 namespace {
 
-// Both ABIs use the same CXS amounts, grants, error codes and event bodies.
-// Method IDs, exception selectors and event prefixes all use ABI version 0.1.
-constexpr auto kTokenVersion = u8"0.1.0";
-constexpr auto kToken = u8"ThruputToken";
-constexpr auto kMint = u8"ThruputTokenMint";
-constexpr auto kPermit = u8"ThruputTokenPermit";
-constexpr auto kDiscovery = u8"ThruputInterfaceDiscovery";
-
 // Compute an event-signature topic the same way the SDK does:
 // sha256("<major_version>::<crate_name>::<type_name>"). See
 // thruput_contract_util::event_signature in the SDK.
@@ -82,10 +72,21 @@ compute_event_signature(std::u8string_view prefix, std::u8string_view name)
   return topic;
 }
 
-template<uint64_t ErrorSelector, uint64_t PermitSelector,
+template<typename Base, typename Permit, typename TokenExn, typename PermitExn,
          StringLiteral EventPrefix>
 struct TokenAbi {
   TokenAbi() = delete;
+  using Interface = Base;
+  using PermitInterface = Permit;
+  using Exception = TokenExn;
+  using PermitException = PermitExn;
+  using Error = decltype(Exception::exn);
+  using PermitError = decltype(PermitException::exn);
+  using Status = Result<void, Exception>;
+  using AmountResult =
+      typename ContractTraitMeta<Base>::template return_t<u8"get_balance">;
+  using PermitResult = typename ContractTraitMeta<Permit>::template return_t<
+      u8"transfer_from_signed">;
 
   template<StringLiteral Name> static Topic const &signature()
   {
@@ -94,24 +95,21 @@ struct TokenAbi {
     return kSignature;
   }
 
-  using Exception = ContractException<itc_erc20::ERC20Error, ErrorSelector>;
-  using PermitTokenException =
-      ContractException<itc_erc20_permit::ERC20Error, ErrorSelector>;
-  using PermitException =
-      ContractException<itc_erc20_permit::ERC20PermitError, PermitSelector>;
-  using Status = Result<void, Exception>;
-  using PermitResult = Result<void, PermitException, PermitTokenException>;
-
-  static Status error(itc_erc20::ERC20Error code)
-  {
-    return Status::make_err(Exception{code});
-  }
+  static Status error(Error code) { return Status::make_err(Exception{code}); }
 };
 
-using Erc20 = TokenAbi<0xf63c8b1f5e7e2fe0ULL, 0x1aaf2b9becb7ddc4ULL,
-                       u8"0.1::thruput-erc20-if::">;
-using Token = TokenAbi<0x1919b9fd41187557ULL, 0x4adae772c406a03fULL,
-                       u8"0.1::thruput-token-if::">;
+using Erc20 = TokenAbi<
+    itc_erc20_permit::ERC20, itc_erc20_permit::ERC20Permit,
+    ContractException<itc_erc20_permit::ERC20Error, 0xf63c8b1f5e7e2fe0ULL>,
+    ContractException<itc_erc20_permit::ERC20PermitError,
+                      0x1aaf2b9becb7ddc4ULL>,
+    u8"0.1::thruput-erc20-if::">;
+using Token = TokenAbi<
+    itc_erc20_permit::ThruputToken, itc_erc20_permit::ThruputTokenPermit,
+    ContractException<itc_erc20_permit::TokenError, 0x1919b9fd41187557ULL>,
+    ContractException<itc_erc20_permit::TokenPermitError,
+                      0x4adae772c406a03fULL>,
+    u8"0.1::thruput-token-if::">;
 
 // Emit an event through the kLogEvent syscall.
 // The event_buf must contain topics concatenated with data (as produced by
@@ -281,10 +279,6 @@ adjust_allowance(NativeSyscallContext &ctx, ContractAddress owner,
 using amount_t = std::tuple<int64_t, uint64_t>;
 using difference_t = std::tuple<int64_t, uint64_t>;
 
-// Reads have the same return encoding and never throw a token exception.
-using AmountResult =
-    ContractTraitMeta<itc_erc20::ERC20>::return_t<u8"get_balance">;
-
 int128_t
 from_wire(std::tuple<int64_t, uint64_t> value)
 {
@@ -358,12 +352,12 @@ mint_impl(NativeSyscallContext &ctx, ContractAddress receiver, amount_t amount)
   // The genesis root plays the reference's stored contract owner; any other
   // caller gets the reference's rejection, byte-identically.
   if (*sender != kGenesisRootContractAddress) {
-    co_return Abi::error(itc_erc20::ERC20Error::MustBeContractOwner);
+    co_return Abi::error(Abi::Error::MustBeContractOwner);
   }
 
   const int128_t signed_amount = from_wire(amount);
   if (signed_amount < 0) {
-    co_return Abi::error(itc_erc20::ERC20Error::NegativeAmount);
+    co_return Abi::error(Abi::Error::NegativeAmount);
   }
 
   // Strict credit, mirroring the reference's add_to_balance: reject at
@@ -380,7 +374,7 @@ mint_impl(NativeSyscallContext &ctx, ContractAddress receiver, amount_t amount)
     co_return InvokeError{InvokeErrorCode::Deterministic};
   }
   if (integer_add_overflow(receiver_balance.value().value(), signed_amount)) {
-    co_return Abi::error(itc_erc20::ERC20Error::TooLarge);
+    co_return Abi::error(Abi::Error::TooLarge);
   }
 
   if (!ctx.modify_native_token_balance(receiver, signed_amount)) {
@@ -409,14 +403,13 @@ mint_impl(NativeSyscallContext &ctx, ContractAddress receiver, amount_t amount)
 
 // The owner-to-receiver leg every spending path shares: strict debit, credit,
 // Transfer event. `amount` is already range-checked and the caller authorized.
-template<typename Abi, typename ResultT = typename Abi::Status,
-         typename Exception = typename Abi::Exception>
+template<typename Abi, typename ResultT = typename Abi::Status>
 x23::MaybeAsync<InvokeStatus<ResultT>>
 move_balance(NativeSyscallContext &ctx, ContractAddress const &owner,
              ContractAddress const &receiver, int128_t amount,
              std::string_view entry_point)
 {
-  using error_t = decltype(Exception::exn);
+  using Exception = typename Abi::Exception;
 
   // Strict per-debit check mirroring itc_erc20's add_to_balance /
   // non_negative_int_try_strict_inc: the running balance (committed base +
@@ -438,7 +431,7 @@ move_balance(NativeSyscallContext &ctx, ContractAddress const &owner,
           return InvokeError{InvokeErrorCode::Deterministic};
         }
         if (amount > owner_avail.value().value()) {
-          return ResultT::make_err(Exception{error_t::TooLarge});
+          return ResultT::make_err(Exception{Abi::Error::TooLarge});
         }
 
         // No credit-side overflow check: the receiver balance and [amount]
@@ -493,7 +486,7 @@ transfer_impl(NativeSyscallContext &ctx, ContractAddress receiver,
 
   const int128_t amount_signed_int = from_wire(amount);
   if (amount_signed_int < 0) {
-    co_return Abi::error(itc_erc20::ERC20Error::NegativeAmount);
+    co_return Abi::error(Abi::Error::NegativeAmount);
   }
 
   co_return co_await move_balance<Abi>(ctx, *owner, receiver, amount_signed_int,
@@ -521,7 +514,7 @@ transfer_from_impl(NativeSyscallContext &ctx, ContractAddress owner,
 
   const int128_t amount_signed_int = from_wire(amount);
   if (amount_signed_int < 0) {
-    co_return Abi::error(itc_erc20::ERC20Error::NegativeAmount);
+    co_return Abi::error(Abi::Error::NegativeAmount);
   }
 
   // Order mirrors itc_erc20::transfer_from: the (strict) allowance debit
@@ -535,7 +528,7 @@ transfer_from_impl(NativeSyscallContext &ctx, ContractAddress owner,
       co_return allow_res.error();
     }
     if (!allow_res.value()) {
-      co_return Abi::error(itc_erc20::ERC20Error::TooLarge);
+      co_return Abi::error(Abi::Error::TooLarge);
     }
   }
 
@@ -584,7 +577,7 @@ adjust_allowance_impl(NativeSyscallContext &ctx, ContractAddress spender,
     co_return r.error();
   }
   if (!r.value()) {
-    co_return Abi::error(itc_erc20::ERC20Error::TooLarge);
+    co_return Abi::error(Abi::Error::TooLarge);
   }
 
   if (auto event =
@@ -621,7 +614,8 @@ read_nonnegative_int(NativeSyscallContext &ctx,
   co_return base + delta;
 }
 
-x23::Async<InvokeStatus<AmountResult>>
+template<typename Abi>
+x23::Async<InvokeStatus<typename Abi::AmountResult>>
 get_allowance_impl(NativeSyscallContext &ctx, ContractAddress owner,
                    ContractAddress spender)
 {
@@ -636,7 +630,7 @@ get_allowance_impl(NativeSyscallContext &ctx, ContractAddress owner,
   if (!remaining) {
     co_return remaining.error();
   }
-  co_return AmountResult::make_ok(to_amount(*remaining));
+  co_return Abi::AmountResult::make_ok(to_amount(*remaining));
 }
 
 // Delete the allowance under an exclusive lock and emit AllowanceDeleteEvent
@@ -797,22 +791,21 @@ transfer_from_signed_impl(NativeSyscallContext &ctx, SignedToken grant_token,
     co_return caller.error();
   }
   if (*caller != grant.spender) {
-    co_return Abi::PermitResult::make_err(typename Abi::PermitException{
-        itc_erc20_permit::ERC20PermitError::NotSpender});
+    co_return Abi::PermitResult::make_err(
+        typename Abi::PermitException{Abi::PermitError::NotSpender});
   }
   const int128_t requested = from_wire(amount);
   if (requested > from_xdr(grant.amount)) {
-    co_return Abi::PermitResult::make_err(typename Abi::PermitException{
-        itc_erc20_permit::ERC20PermitError::ExceedsGrant});
+    co_return Abi::PermitResult::make_err(
+        typename Abi::PermitException{Abi::PermitError::ExceedsGrant});
   }
   // The reference checks the amount's sign only after the grant checks.
   if (requested < 0) {
-    co_return Abi::PermitResult::make_err(typename Abi::PermitTokenException{
-        itc_erc20_permit::ERC20Error::NegativeAmount});
+    co_return Abi::PermitResult::make_err(
+        typename Abi::Exception{Abi::Error::NegativeAmount});
   }
 
-  co_return co_await move_balance<Abi, typename Abi::PermitResult,
-                                  typename Abi::PermitTokenException>(
+  co_return co_await move_balance<Abi, typename Abi::PermitResult>(
       ctx, owner, receiver, requested, "transfer_from_signed");
 }
 
@@ -840,8 +833,8 @@ increase_allowance_signed_impl(NativeSyscallContext &ctx,
 
   const int128_t diff = from_xdr(grant.amount);
   if (diff < 0) {
-    co_return Abi::PermitResult::make_err(typename Abi::PermitTokenException{
-        itc_erc20_permit::ERC20Error::NegativeAmount});
+    co_return Abi::PermitResult::make_err(
+        typename Abi::Exception{Abi::Error::NegativeAmount});
   }
   // Adds to the allowance rather than setting it, as adjust_allowance does.
   auto adjusted = co_await adjust_allowance(ctx, owner, grant.spender, diff);
@@ -849,8 +842,8 @@ increase_allowance_signed_impl(NativeSyscallContext &ctx,
     co_return adjusted.error();
   }
   if (!adjusted.value()) {
-    co_return Abi::PermitResult::make_err(typename Abi::PermitTokenException{
-        itc_erc20_permit::ERC20Error::TooLarge});
+    co_return Abi::PermitResult::make_err(
+        typename Abi::Exception{Abi::Error::TooLarge});
   }
 
   if (auto err = emit_allowance_change<Abi>(ctx, owner, grant.spender, diff);
@@ -912,13 +905,13 @@ bool
 native_token_implements(InterfaceId const &id)
 {
   static const std::array kImplemented{
-      interface_id_of<itc_erc20::ERC20>(),
-      interface_id_of<itc_erc20_permit::ERC20Permit>(),
+      interface_id_of<Erc20::Interface>(),
+      interface_id_of<Erc20::PermitInterface>(),
       interface_id_of<itc_erc20_permit::ERC165>(),
-      sdk_interface_id_derivation(kToken, kTokenVersion),
-      sdk_interface_id_derivation(kMint, kTokenVersion),
-      sdk_interface_id_derivation(kPermit, kTokenVersion),
-      sdk_interface_id_derivation(kDiscovery, kTokenVersion),
+      interface_id_of<Token::Interface>(),
+      interface_id_of<itc_erc20_permit::ThruputTokenMint>(),
+      interface_id_of<Token::PermitInterface>(),
+      interface_id_of<itc_erc20_permit::ThruputInterfaceDiscovery>(),
   };
   return std::ranges::contains(kImplemented, id);
 }
@@ -978,138 +971,114 @@ make_native_token_contract()
   NativeContractBuilder builder;
 
   // initialize
-  builder.add<itc_erc20::ERC20, u8"initialize">(
-      kAlwaysErrorMethod<itc_erc20::ERC20, u8"initialize", 1>);
-
-  // transfer
-  builder.add<itc_erc20::ERC20, u8"transfer">(transfer_impl<Erc20>);
-
-  // transfer_from
-  builder.add<itc_erc20::ERC20, u8"transfer_from">(transfer_from_impl<Erc20>);
-
-  // allowance
-  builder.add<itc_erc20::ERC20, u8"allowance">(get_allowance_impl);
-
-  // adjust_allowance
-  builder.add<itc_erc20::ERC20, u8"adjust_allowance">(
-      adjust_allowance_impl<Erc20>);
-
-  builder.add<itc_erc20::ERC20, u8"delete_allowance">(
-      delete_allowance_impl<Erc20>);
+  builder.add<Erc20::Interface, u8"initialize">(
+      kAlwaysErrorMethod<Erc20::Interface, u8"initialize", 1>);
 
   // Native account balances also support storage accounting; their database
   // path does not support deletion or exclusive locks.
-  builder.add<itc_erc20::ERC20, u8"delete_balance">(
-      kAlwaysErrorMethod<itc_erc20::ERC20, u8"delete_balance", 1>);
+  builder.add<Erc20::Interface, u8"delete_balance">(
+      kAlwaysErrorMethod<Erc20::Interface, u8"delete_balance", 1>);
 
-  // get_balance_of
-  auto get_balance_of = [](NativeSyscallContext &ctx,
-                           ContractAddress contract_address)
-      -> x23::Async<InvokeStatus<AmountResult>> {
-    if constexpr (should_log(LogLevel::kTrace)) {
-      trace("native token get_balance_of: contract_address {}",
-            x23::show(contract_address));
-    }
-    if (!ctx.consume_gas(1)) {
-      co_return InvokeError{InvokeErrorCode::OutOfGas};
-    }
-    auto balance = co_await ctx.native_token_balance(contract_address);
-    if (!balance.has_value()) {
-      co_return balance.error().to_invoke_error();
-    }
-    if (!balance.value().has_value()) {
-      co_return InvokeError{InvokeErrorCode::Deterministic};
-    }
-    co_return AmountResult::make_ok(to_amount(balance.value().value()));
+  builder.add<Erc20::Interface, u8"mint">(mint_impl<Erc20>);
+  builder.add<itc_erc20_permit::ThruputTokenMint, u8"mint">(mint_impl<Token>);
+
+  auto add_token_methods = [&builder]<typename Abi>() {
+    using Interface = typename Abi::Interface;
+    using Permit = typename Abi::PermitInterface;
+    using AmountResult = typename Abi::AmountResult;
+
+    builder.add<Interface, u8"transfer">(transfer_impl<Abi>);
+    builder.add<Interface, u8"transfer_from">(transfer_from_impl<Abi>);
+    builder.add<Interface, u8"allowance">(get_allowance_impl<Abi>);
+    builder.add<Interface, u8"adjust_allowance">(adjust_allowance_impl<Abi>);
+    builder.add<Interface, u8"delete_allowance">(delete_allowance_impl<Abi>);
+
+    // get_balance_of
+    auto get_balance_of = [](NativeSyscallContext &ctx,
+                             ContractAddress contract_address)
+        -> x23::Async<InvokeStatus<AmountResult>> {
+      if constexpr (should_log(LogLevel::kTrace)) {
+        trace("native token get_balance_of: contract_address {}",
+              x23::show(contract_address));
+      }
+      if (!ctx.consume_gas(1)) {
+        co_return InvokeError{InvokeErrorCode::OutOfGas};
+      }
+      auto balance = co_await ctx.native_token_balance(contract_address);
+      if (!balance.has_value()) {
+        co_return balance.error().to_invoke_error();
+      }
+      if (!balance.value().has_value()) {
+        co_return InvokeError{InvokeErrorCode::Deterministic};
+      }
+      co_return AmountResult::make_ok(to_amount(balance.value().value()));
+    };
+    builder.add<Interface, u8"get_balance_of">(get_balance_of);
+
+    // get_balance
+    auto get_balance = [](NativeSyscallContext &ctx)
+        -> x23::Async<InvokeStatus<AmountResult>> {
+      trace("native token get_balance");
+      if (!ctx.consume_gas(1)) {
+        co_return InvokeError{InvokeErrorCode::OutOfGas};
+      }
+
+      auto caller_address = get_msg_sender(ctx);
+      if (!caller_address.has_value()) {
+        co_return caller_address.error();
+      }
+
+      auto balance = co_await ctx.native_token_balance(*caller_address);
+      if (!balance.has_value()) {
+        co_return balance.error().to_invoke_error();
+      }
+      if (!balance.value().has_value()) {
+        co_return InvokeError{InvokeErrorCode::Deterministic};
+      }
+      co_return AmountResult::make_ok(to_amount(balance.value().value()));
+    };
+    builder.add<Interface, u8"get_balance">(get_balance);
+
+    // total_supply
+    auto get_total_supply = [](NativeSyscallContext &runtime)
+        -> x23::Async<InvokeStatus<AmountResult>> {
+      trace("native token total_supply");
+      // TODO(geoff): gas costs
+      if (!runtime.consume_gas(1)) {
+        co_return InvokeError{InvokeErrorCode::OutOfGas};
+      }
+      auto total_supply =
+          co_await read_nonnegative_int(runtime, kNativeTokenTotalSupplyKey);
+      if (!total_supply) {
+        co_return total_supply.error();
+      }
+      co_return AmountResult::make_ok(to_amount(*total_supply));
+    };
+    builder.add<Interface, u8"total_supply">(get_total_supply);
+
+    builder.add<Permit, u8"transfer_from_signed">(
+        transfer_from_signed_impl<Abi>);
+    builder.add<Permit, u8"increase_allowance_signed">(
+        increase_allowance_signed_impl<Abi>);
+    builder.add<Permit, u8"delete_allowance_signed">(
+        delete_allowance_signed_impl<Abi>);
+
+    assert(builder.check_methods<Interface>());
+    assert(builder.check_methods<Permit>());
   };
-  builder.add<itc_erc20::ERC20, u8"get_balance_of">(get_balance_of);
+  add_token_methods.operator()<Erc20>();
+  add_token_methods.operator()<Token>();
 
-  // get_balance
-  auto get_balance =
-      [](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<AmountResult>> {
-    trace("native token get_balance");
-    if (!ctx.consume_gas(1)) {
-      co_return InvokeError{InvokeErrorCode::OutOfGas};
-    }
-
-    auto caller_address = get_msg_sender(ctx);
-    if (!caller_address.has_value()) {
-      co_return caller_address.error();
-    }
-
-    auto balance = co_await ctx.native_token_balance(*caller_address);
-    if (!balance.has_value()) {
-      co_return balance.error().to_invoke_error();
-    }
-    if (!balance.value().has_value()) {
-      co_return InvokeError{InvokeErrorCode::Deterministic};
-    }
-    co_return AmountResult::make_ok(to_amount(balance.value().value()));
-  };
-  builder.add<itc_erc20::ERC20, u8"get_balance">(get_balance);
-
-  // mint
-  builder.add<itc_erc20::ERC20, u8"mint">(mint_impl<Erc20>);
-
-  // total_supply
-  auto get_total_supply = [](NativeSyscallContext &runtime)
-      -> x23::Async<InvokeStatus<AmountResult>> {
-    trace("native token total_supply");
-    // TODO(geoff): gas costs
-    if (!runtime.consume_gas(1)) {
-      co_return InvokeError{InvokeErrorCode::OutOfGas};
-    }
-    auto total_supply =
-        co_await read_nonnegative_int(runtime, kNativeTokenTotalSupplyKey);
-    if (!total_supply) {
-      co_return total_supply.error();
-    }
-    co_return AmountResult::make_ok(to_amount(*total_supply));
-  };
-  builder.add<itc_erc20::ERC20, u8"total_supply">(get_total_supply);
-
-  // ERC20Permit
-  builder.add<itc_erc20_permit::ERC20Permit, u8"transfer_from_signed">(
-      transfer_from_signed_impl<Erc20>);
-  builder.add<itc_erc20_permit::ERC20Permit, u8"increase_allowance_signed">(
-      increase_allowance_signed_impl<Erc20>);
-  builder.add<itc_erc20_permit::ERC20Permit, u8"delete_allowance_signed">(
-      delete_allowance_signed_impl<Erc20>);
-
-  // ERC165
+  using Discovery = itc_erc20_permit::ThruputInterfaceDiscovery;
   builder.add<itc_erc20_permit::ERC165, u8"supports_interface">(
       supports_interface_impl);
   builder.add<itc_erc20_permit::ERC165, u8"supports_interfaces">(
       supports_interfaces_impl);
-
-  // TODO(GH-970): Use generated traits, check_methods and RV32 parity tests
-  // once the guest toolchain supports the Token SDK's spec format.
-  auto add = [&builder](std::u8string_view interface_name,
-                        std::u8string_view method, auto fn) {
-    builder.add<SerializationFormat::kCxs>(sdk_method_id(interface_name,
-                                                         kTokenVersion, method),
-                                           fn);
-  };
-  add(kToken, u8"transfer", transfer_impl<Token>);
-  add(kToken, u8"transfer_from", transfer_from_impl<Token>);
-  add(kToken, u8"allowance", get_allowance_impl);
-  add(kToken, u8"adjust_allowance", adjust_allowance_impl<Token>);
-  add(kToken, u8"delete_allowance", delete_allowance_impl<Token>);
-  add(kToken, u8"get_balance_of", get_balance_of);
-  add(kToken, u8"get_balance", get_balance);
-  add(kToken, u8"total_supply", get_total_supply);
-  add(kMint, u8"mint", mint_impl<Token>);
-  add(kPermit, u8"transfer_from_signed", transfer_from_signed_impl<Token>);
-  add(kPermit, u8"increase_allowance_signed",
-      increase_allowance_signed_impl<Token>);
-  add(kPermit, u8"delete_allowance_signed",
-      delete_allowance_signed_impl<Token>);
-  add(kDiscovery, u8"supports_interface", supports_interface_impl);
-  add(kDiscovery, u8"supports_interfaces", supports_interfaces_impl);
-
-  assert(builder.check_methods<itc_erc20::ERC20>());
-  assert(builder.check_methods<itc_erc20_permit::ERC20Permit>());
+  builder.add<Discovery, u8"supports_interface">(supports_interface_impl);
+  builder.add<Discovery, u8"supports_interfaces">(supports_interfaces_impl);
+  assert(builder.check_methods<itc_erc20_permit::ThruputTokenMint>());
   assert(builder.check_methods<itc_erc20_permit::ERC165>());
+  assert(builder.check_methods<Discovery>());
 
   return builder.build();
 }
