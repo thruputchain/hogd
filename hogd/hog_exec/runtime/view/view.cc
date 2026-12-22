@@ -31,7 +31,7 @@
 
 namespace hogd {
 
-x23::Async<View::Result>
+x23::Async<ExpectedViewResult>
 View::run_view_transaction(StorageSnapshotCache &snapshot_cache,
                            PerTransactionDatabaseProxy proxy,
                            PerTransactionEventServerProxy event_proxy,
@@ -44,24 +44,7 @@ View::run_view_transaction(StorageSnapshotCache &snapshot_cache,
                                     std::move(event_proxy), std::move(ctor),
                                     context, query.auth_claim, SHA256Hash{},
                                     query.block_timepoint);
-  Result result{.view = co_await run_query(syscall_handler, query, traces)};
-  if (traces == Traces::kIncluded &&
-      result.view.status() == TransactionViewStatus::Ok) {
-    // Null if the handler dropped the trace after an allocation failure.
-    auto trace = syscall_handler.extract_trace();
-    if (!trace) {
-      co_return Result{
-          .view = ExpectedViewResult{TransactionViewStatus::InternalError}};
-    }
-    result.trace = std::move(*trace);
-  }
-  co_return result;
-}
 
-x23::Async<ExpectedViewResult>
-View::run_query(SystemCallHandler &syscall_handler,
-                TransactionViewQuery const &query, Traces traces)
-{
   assert(!syscall_handler.is_running());
 
   if (!query.forwarded_tokens.empty() && !query.parent_address) {
@@ -187,6 +170,14 @@ View::run_query(SystemCallHandler &syscall_handler,
   auto emissions = syscall_handler.extract_most_recent_frame_emissions();
   result.result().events = std::move(emissions.events);
   result.result().outbound_messages = std::move(emissions.outbound_messages);
+  if (traces == Traces::kIncluded) {
+    // Null if the handler dropped the trace after an allocation failure.
+    auto trace = syscall_handler.extract_trace();
+    if (!trace) {
+      co_return ExpectedViewResult{TransactionViewStatus::InternalError};
+    }
+    result.result().trace = std::move(*trace);
+  }
   co_return result;
 }
 

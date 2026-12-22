@@ -272,6 +272,14 @@ public:
     ASSERT_TRUE(tx.commit_transaction()().has_value());
   }
 
+  static ViewGatewayBatchQuery single_read_batch()
+  {
+    return ViewGatewayBatchQuery{.calls = {make_read_query()},
+                                 .min_height = {},
+                                 .budget_millis = 30'000,
+                                 .max_response_bytes = 1'048'576};
+  }
+
   static TransactionViewQuery make_read_query()
   {
     ContractTraitClient<view_gateway_test::ViewGatewayTest> client(kAddr);
@@ -452,9 +460,15 @@ TEST_F(ViewGatewayRefreshTest, ViewOmitsTraceUnlessIncluded)
   ViewGatewayResult result = gateway.viewgateway_view(make_read_query())();
   ASSERT_EQ(result.outcome(), ViewGatewayOutcome::ViewGatewayOk);
   EXPECT_FALSE(result.payload().trace);
+
+  ViewGatewayBatchResult batch =
+      gateway.viewgateway_view_batch(single_read_batch())();
+  ASSERT_EQ(batch.outcome(), ViewGatewayBatchOutcome::ViewGatewayBatchOk);
+  ASSERT_EQ(batch.payload().results.size(), 1U);
+  EXPECT_FALSE(batch.payload().results[0].trace);
 }
 
-TEST_F(ViewGatewayRefreshTest, ViewIncludesItsTrace)
+TEST_F(ViewGatewayRefreshTest, ViewsIncludeTheirTraces)
 {
   commit_bytestring("value");
   framework_.advance_block();
@@ -472,6 +486,13 @@ TEST_F(ViewGatewayRefreshTest, ViewIncludesItsTrace)
   EXPECT_EQ(trace.invocation, make_read_query().invocation);
   EXPECT_EQ(trace.status, result.payload().output);
   EXPECT_FALSE(trace.system_calls.empty());
+
+  ViewGatewayBatchResult batch =
+      gateway.viewgateway_view_batch(single_read_batch())();
+  ASSERT_EQ(batch.outcome(), ViewGatewayBatchOutcome::ViewGatewayBatchOk);
+  ASSERT_EQ(batch.payload().results.size(), 1U);
+  ASSERT_TRUE(batch.payload().results[0].trace);
+  EXPECT_EQ(*batch.payload().results[0].trace, trace);
 }
 
 // The abandon-rotate-retry machine, driven deterministically: a committed
@@ -845,8 +866,7 @@ public:
     const auto id = state->get().block_id;
     DbTip tip = state->get().tip;
     tip.value.proposal_header.block_timepoint = tip_timepoint;
-    auto result = gateway.run_view_attempt(query, tip, state->get(),
-                                           View::Traces::kOmitted)();
+    auto result = gateway.run_view_attempt(query, tip, state->get())();
     if (state->release_reference()) {
       gateway.gc_view_state(id)();
     }

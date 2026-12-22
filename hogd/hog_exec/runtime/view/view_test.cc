@@ -91,16 +91,15 @@ protected:
   {
     framework_.ensure_db_tip_loaded();
     return View::run_view_transaction(
-               *framework_.get_storage_snapshot_cache(),
-               framework_.make_new_per_tx_db_proxy(),
-               framework_.make_new_per_tx_event_server_proxy(
-                   std::numeric_limits<TransactionID>::max()),
-               query, context, std::move(ndet), View::Traces::kOmitted)()
-        .view;
+        *framework_.get_storage_snapshot_cache(),
+        framework_.make_new_per_tx_db_proxy(),
+        framework_.make_new_per_tx_event_server_proxy(
+            std::numeric_limits<TransactionID>::max()),
+        query, context, std::move(ndet), View::Traces::kOmitted)();
   }
 
-  View::Result run_traced_view(TransactionViewQuery const &query,
-                               RuntimeContext &context)
+  ExpectedViewResult run_traced_view(TransactionViewQuery const &query,
+                                     RuntimeContext &context)
   {
     framework_.ensure_db_tip_loaded();
     return View::run_view_transaction(
@@ -1268,9 +1267,9 @@ TEST_F(ViewTest, TracedViewWithParentTracesTheInvocationAndItsCallee)
   };
   auto result = run_traced_view(make_query_with_parent(invocation, kParentAddr),
                                 *setup.context);
-  ASSERT_EQ(result.view.status(), TransactionViewStatus::Ok);
-  ASSERT_TRUE(result.trace);
-  InvocationFrameTrace const &trace = *result.trace;
+  ASSERT_EQ(result.status(), TransactionViewStatus::Ok);
+  ASSERT_TRUE(result.result().trace);
+  InvocationFrameTrace const &trace = *result.result().trace;
 
   // The parent frame is the view's caller, not part of the trace.
   EXPECT_EQ(trace.invocation.invoked_address, kCallerAddr);
@@ -1823,17 +1822,15 @@ TEST_F(ViewTest, GetBlockHeightSucceedsInViewingBlockTx)
       .calldata = {},
   };
 
-  auto result =
-      View::run_view_transaction(
-          snapshot_cache,
-          PerTransactionDatabaseProxy(
-              framework_.get_db_proxy(), snapshot.viewing_block_id,
-              std::numeric_limits<TransactionID>::max(),
-              snapshot_cache.get_network_config_params()),
-          framework_.make_new_per_tx_event_server_proxy(
-              std::numeric_limits<TransactionID>::max()),
-          make_query(invocation), *setup.context, {}, View::Traces::kOmitted)()
-          .view;
+  auto result = View::run_view_transaction(
+      snapshot_cache,
+      PerTransactionDatabaseProxy(framework_.get_db_proxy(),
+                                  snapshot.viewing_block_id,
+                                  std::numeric_limits<TransactionID>::max(),
+                                  snapshot_cache.get_network_config_params()),
+      framework_.make_new_per_tx_event_server_proxy(
+          std::numeric_limits<TransactionID>::max()),
+      make_query(invocation), *setup.context, {}, View::Traces::kOmitted)();
 
   EXPECT_EQ(result.status(), TransactionViewStatus::Ok);
 
@@ -1925,17 +1922,15 @@ TEST_F(ViewTest, ViewingSnapshotGoesStaleAfterBlockAdvance)
       .calldata = {},
   };
 
-  auto result =
-      View::run_view_transaction(
-          snapshot_cache,
-          PerTransactionDatabaseProxy(
-              framework_.get_db_proxy(), snapshot.viewing_block_id,
-              std::numeric_limits<TransactionID>::max(),
-              snapshot_cache.get_network_config_params()),
-          framework_.make_new_per_tx_event_server_proxy(
-              std::numeric_limits<TransactionID>::max()),
-          make_query(invocation), *setup.context, {}, View::Traces::kOmitted)()
-          .view;
+  auto result = View::run_view_transaction(
+      snapshot_cache,
+      PerTransactionDatabaseProxy(framework_.get_db_proxy(),
+                                  snapshot.viewing_block_id,
+                                  std::numeric_limits<TransactionID>::max(),
+                                  snapshot_cache.get_network_config_params()),
+      framework_.make_new_per_tx_event_server_proxy(
+          std::numeric_limits<TransactionID>::max()),
+      make_query(invocation), *setup.context, {}, View::Traces::kOmitted)();
 
   EXPECT_EQ(result.status(), TransactionViewStatus::Abandoned);
 

@@ -42,7 +42,7 @@ class ViewGatewayRpc {
 public:
   using rpc_service = ViewGateway1;
 
-  // view_traces says whether a view's payload carries the trace of its
+  // view_traces says whether views, batched or not, return the trace of their
   // execution. Only a local development node includes it.
   ViewGatewayRpc(std::string const &db_executor_address,
                  std::string const &event_host, std::uint16_t event_exec_port,
@@ -101,10 +101,10 @@ private:
   };
 
   x23::Async<ViewGatewayResult>
-  run_view_with_retries(TransactionViewQuery const &query, View::Traces traces);
+  run_view_with_retries(TransactionViewQuery const &query);
   x23::Async<ViewGatewayResult>
   run_view_attempt(TransactionViewQuery const &query, DbTip const &tip,
-                   ViewState &view_state, View::Traces traces);
+                   ViewState &view_state);
 
   x23::Async<ViewGatewayBatchResult>
   run_batch_with_retries(ViewGatewayBatchQuery const &query,

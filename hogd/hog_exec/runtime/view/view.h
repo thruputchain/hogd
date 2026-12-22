@@ -11,20 +11,12 @@
 
 namespace hogd {
 
-class SystemCallHandler;
-
 class View {
 public:
   View() = delete;
 
-  // Whether a view also returns the trace of query.invocation's frame.
+  // Whether an Ok result carries the trace of query.invocation's frame.
   enum class Traces { kOmitted, kIncluded };
-
-  struct Result {
-    ExpectedViewResult view;
-    // Set only when traces are included and the view is Ok.
-    x23::Ptr<InvocationFrameTrace> trace;
-  };
 
   // The syscalls the view runs read tip-derived values (executing height,
   // network hash, configuration parameters) off `snapshot_cache`, whose tip
@@ -32,16 +24,11 @@ public:
   // timepoint is the exception: the view runs at query.block_timepoint,
   // whatever the cache's BlockExecutionContext says. Checking it against the
   // tip is the caller's job.
-  static x23::Async<Result> run_view_transaction(
+  static x23::Async<ExpectedViewResult> run_view_transaction(
       StorageSnapshotCache &snapshot_cache, PerTransactionDatabaseProxy proxy,
       PerTransactionEventServerProxy event_proxy,
       TransactionViewQuery const &query, RuntimeContext &context,
       NondeterministicProposalData ndet, Traces traces);
-
-private:
-  static x23::Async<ExpectedViewResult>
-  run_query(SystemCallHandler &syscall_handler,
-            TransactionViewQuery const &query, Traces traces);
 };
 
 } // namespace hogd
