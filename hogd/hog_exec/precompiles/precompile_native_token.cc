@@ -972,24 +972,6 @@ native_token_unchecked_transfer(NativeSyscallContext &ctx,
   return InvokeStatus<void>{};
 }
 
-Topic const &
-native_token_transfer_event_signature()
-{
-  return Erc20::signature<u8"TransferEvent">();
-}
-
-Topic const &
-native_token_mint_event_signature()
-{
-  return Erc20::signature<u8"MintEvent">();
-}
-
-Topic const &
-native_token_allowance_delete_event_signature()
-{
-  return Erc20::signature<u8"AllowanceDeleteEvent">();
-}
-
 std::unique_ptr<NativeContract>
 make_native_token_contract()
 {
@@ -1100,6 +1082,8 @@ make_native_token_contract()
   builder.add<itc_erc20_permit::ERC165, u8"supports_interfaces">(
       supports_interfaces_impl);
 
+  // TODO(GH-970): Use generated traits, check_methods and RV32 parity tests
+  // once the guest toolchain supports the Token SDK's spec format.
   auto add = [&builder](std::u8string_view interface_name,
                         std::u8string_view method, auto fn) {
     builder.add<SerializationFormat::kCxs>(sdk_method_id(interface_name,

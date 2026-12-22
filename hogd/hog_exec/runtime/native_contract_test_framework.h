@@ -351,6 +351,29 @@ public:
     return contract;
   }
 
+  static Topic expected_event_signature(std::u8string_view name)
+  {
+    SHA256Hasher hasher;
+    hasher.update(std::as_bytes(std::span(name)));
+    return hasher.finalize();
+  }
+
+  static Topic native_token_transfer_event_signature()
+  {
+    return expected_event_signature(u8"0.1::thruput-erc20-if::TransferEvent");
+  }
+
+  static Topic native_token_mint_event_signature()
+  {
+    return expected_event_signature(u8"0.1::thruput-erc20-if::MintEvent");
+  }
+
+  static Topic native_token_allowance_delete_event_signature()
+  {
+    return expected_event_signature(
+        u8"0.1::thruput-erc20-if::AllowanceDeleteEvent");
+  }
+
   static constexpr ContractAddress make_contract_address(uint8_t id)
   {
     ContractAddress address{};

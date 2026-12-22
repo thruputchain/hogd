@@ -27,7 +27,6 @@
 #include "hogd/base/network_config_params.h"
 #include "hogd/base/types.h"
 #include "hogd/base/xdr_util.h"
-#include "hogd/crypto/crypto.h"
 #include "hogd/genesis/genesis_constants.h"
 #include "hogd/hog_exec/common/status.h"
 #include "hogd/hog_exec/components/contract_result.h"
@@ -670,9 +669,7 @@ protected:
   static void expect_signature(TxEmittedEvent const &event,
                                std::u8string_view name)
   {
-    SHA256Hasher hasher;
-    hasher.update(std::as_bytes(std::span(name)));
-    auto const signature = hasher.finalize();
+    auto const signature = expected_event_signature(name);
     ASSERT_GE(event.serialized_event.size(), signature.size());
     EXPECT_TRUE(std::equal(signature.begin(), signature.end(),
                            event.serialized_event.begin()));
