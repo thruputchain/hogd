@@ -206,7 +206,7 @@ GenesisConfigurationBuilder::try_make_genesis_ceremony_transactions(
 
   // Each transaction runs against the height-0 snapshot. The root already
   // has a balance, so it only needs to fund its replay cache.
-  const uint128_t root_funding =
+  const auto root_funding =
       static_cast<uint128_t>(cost_model.get_replay_cache_cost(1));
   const uint128_t token_funding =
       static_cast<uint128_t>(cost_model.get_balance_cost()) +
