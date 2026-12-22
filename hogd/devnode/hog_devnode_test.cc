@@ -2628,7 +2628,7 @@ protected:
                 .entrypoint = wallet_meta::entrypoint<u8"execute">(),
                 .gas_limit = GasAmount{10'000'000},
                 .calldata = wallet_meta::make_calldata<u8"execute">(
-                    x23::Vec<x23::Vec<uint8_t, 4294967295>, 16>{},
+                    x23::Vec<x23::Vec<uint8_t, UINT32_MAX>, 16>{},
                     x23::Vec<default_wallet::WalletCall, UINT32_MAX>{
                         default_wallet::WalletCall{
                             .target = kNativeTokenContractAddress,
