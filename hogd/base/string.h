@@ -39,6 +39,8 @@ split(std::string_view text, char sep = ' ',
 
 // print_iec_bytes converts an integer into IEC units.
 std::string print_iec_bytes(size_t val, bool add_space = false);
+// print_si_bytes converts an integer into SI units.
+std::string print_si_bytes(size_t val, bool add_space = false);
 
 // print_iec_rate converts bytes/seconds into IEC units, without the trailing
 // "/s". Callers must not compute the quotient themselves and pass it to

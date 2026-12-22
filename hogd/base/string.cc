@@ -31,6 +31,15 @@ constexpr Unit kIecByteUnits[] = {
     {.name = "KiB", .size = 1UL << 10}, {.name = "B", .size = 1},
 };
 
+constexpr Unit kSiByteUnits[] = {
+    {.name = "PB", .size = 1'000'000'000'000'000},
+    {.name = "TB", .size = 1'000'000'000'000},
+    {.name = "GB", .size = 1'000'000'000},
+    {.name = "MB", .size = 1'000'000},
+    {.name = "KB", .size = 1'000},
+    {.name = "B", .size = 1},
+};
+
 template<size_t N>
 std::string
 pretty_print(const Unit (&tbl)[N], size_t val, bool add_space)
@@ -107,6 +116,12 @@ std::string
 print_iec_bytes(size_t val, bool add_space)
 {
   return pretty_print(kIecByteUnits, val, add_space);
+}
+
+std::string
+print_si_bytes(size_t val, bool add_space)
+{
+  return pretty_print(kSiByteUnits, val, add_space);
 }
 
 std::string

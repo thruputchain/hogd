@@ -35,6 +35,7 @@ add_library(base_test_objects OBJECT
   chunk_run_sender_test.cc
   chunked_vector_test.cc
   cli_test.cc
+  cpputil_test.cc
   io_test.cc
   json_test.cc
   network_config_params_test.cc
