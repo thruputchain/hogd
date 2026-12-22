@@ -69,7 +69,7 @@ thruput-rv32-runtime = { version = "0.67.1" }
 # default features include std, which cannot build for the on-chain targets
 thruput-domain-separator = { version = "0.67.1", default-features = false }
 thruput-xdr = { version = "0.74.0", features = ["xdrs", "syscalls"] }
-thruput-syscall = { version = "0.74.0" }
+thruput-syscall = { version = "0.83.0" }
 # Published on crates.io as thruput-xdrs; the dependency key keeps the library
 # name contracts import.
 xdrs = { package = "thruput-xdrs", version = "0.19.0", features = ["heapless"] }
