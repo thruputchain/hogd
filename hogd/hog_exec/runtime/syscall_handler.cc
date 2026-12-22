@@ -988,8 +988,7 @@ SystemCallHandler::start_frame(Invocation invocation, InvokeFlagSet flags,
 {
   assert(!last_frame_finished_);
   std::unique_ptr<InvocationFrameTrace> stashed_parent_trace = nullptr;
-  if (invocation_frame_trace_ &&
-      invocation_frame_stack_.size() > traced_root_depth_) {
+  if (invocation_frame_trace_ && !invocation_frame_stack_.empty()) {
     stashed_parent_trace = std::move(invocation_frame_trace_);
     try {
       invocation_frame_trace_ = std::make_unique<InvocationFrameTrace>();
@@ -1254,14 +1253,6 @@ SystemCallHandler::enable_tracing()
   invocation_frame_trace_ = std::make_unique<InvocationFrameTrace>();
 }
 
-void
-SystemCallHandler::enable_tracing_from_next_frame()
-{
-  assert(!invocation_frame_trace_);
-  traced_root_depth_ = invocation_frame_stack_.size();
-  invocation_frame_trace_ = std::make_unique<InvocationFrameTrace>();
-}
-
 InvocationFrameTrace const *
 SystemCallHandler::get_trace() const
 {
@@ -1271,7 +1262,6 @@ SystemCallHandler::get_trace() const
 std::unique_ptr<InvocationFrameTrace>
 SystemCallHandler::extract_trace()
 {
-  assert(invocation_frame_stack_.size() <= traced_root_depth_);
   return std::move(invocation_frame_trace_);
 }
 
