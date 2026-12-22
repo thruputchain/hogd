@@ -948,8 +948,8 @@ TEST(MempoolAuthRpc, UnregisterDrainsThrowingCallback)
   MempoolAuthRpc auth_rpc;
   auth_rpc.register_callback(
       [](BlockHeight, ChunkedVector<KeyChangeBatch>) -> x23::Async<void> {
+        co_await default_threadpool().bg();
         throw std::runtime_error("reauthentication failed");
-        co_return;
       },
       [] {})();
 
