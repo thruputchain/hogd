@@ -41,6 +41,7 @@
 #include "hogd/db_shard_routing/shard_routing.h"
 #include "hogd/hog_db/hog_types.h"
 #include "hogd/hog_db/invariant.h"
+#include "hogd/hog_db/invariant_contract_refcount.h"
 #include "hogd/hog_db/invariant_native_token_age.h"
 #include "hogd/hog_db/invariant_native_token_conservation.h"
 #include "hogd/hog_db/invariant_shard_ownership.h"
@@ -537,7 +538,6 @@ make_retrocausal_queue_block_key(const ItemKey &key, uint64_t block_number)
   return ret;
 }
 
-// hogDBDAO provides a data access object (DAO) for hog_db's persistent state.
 class HogDbDAO {
 public:
   HogDbDAO() = default;
@@ -592,6 +592,9 @@ public:
           std::make_unique<ShardOwnershipInvariant>(identity));
     }
     invariants_.push_back(std::make_unique<NativeTokenAgeInvariant>());
+    // Unconditional: once metadata and refcount rows split across shards, a
+    // shard sees only one side of this check, and it fails so that we notice.
+    invariants_.push_back(std::make_unique<ContractRefcountInvariant>());
   }
 
   void clear_invariants() { invariants_.clear(); }

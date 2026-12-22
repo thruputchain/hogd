@@ -220,7 +220,7 @@ TEST(HogIndexerProcess, RecoversAfterUncleanKillAndResumesPull)
     ASSERT_TRUE(client);
     auto found = client->get_block_by_height(1)();
     ASSERT_EQ(found.outcome(), BlockLookupOutcome::BlockFound);
-    EXPECT_EQ(sha256(found.value()), sha256(block_one));
+    EXPECT_EQ(sha256(found.block().value), sha256(block_one));
 
     EXPECT_EQ(indexer.kill_unclean(), SIGKILL);
   }
@@ -255,7 +255,7 @@ TEST(HogIndexerProcess, RecoversAfterUncleanKillAndResumesPull)
   ASSERT_TRUE(client);
   auto found = client->get_block_by_height(1)();
   ASSERT_EQ(found.outcome(), BlockLookupOutcome::BlockFound);
-  EXPECT_EQ(sha256(found.value()), sha256(block_one));
+  EXPECT_EQ(sha256(found.block().value), sha256(block_one));
   EXPECT_EQ(client->get_block_by_height(0)().outcome(),
             BlockLookupOutcome::BlockNotFound);
   BlockTransactionQuery query{};

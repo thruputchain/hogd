@@ -118,7 +118,7 @@ IndexDB::read_block_query_record(BlockHeight height) const
   }
 }
 
-IndexerStatus<std::optional<ConsensusValue>>
+IndexerStatus<std::optional<IndexedBlock>>
 IndexDB::get_block_by_height(BlockHeight height) const
 {
   auto tip = block_query_tip();
@@ -132,7 +132,8 @@ IndexDB::get_block_by_height(BlockHeight height) const
   if (!record) {
     return record.error();
   }
-  return std::move(record->record.value);
+  return IndexedBlock{.value = std::move(record->record.value),
+                      .transaction_count = record->record.transaction_count};
 }
 
 IndexerStatus<TransactionRefPage>

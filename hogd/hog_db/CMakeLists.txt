@@ -6,6 +6,7 @@ add_library(hog_db_objects OBJECT
   block_tx.cc
   change_set.cc
   block_id_manager.cc
+  contract_refcount.cc
   item_lock/auth_lock.cc
   item_lock/balance_lock.cc
   item_lock/bytestring_lock.cc
@@ -18,6 +19,7 @@ add_library(hog_db_objects OBJECT
   item_lock/replay_cache_lock.cc
   item_lock/retrocausal_queue_lock.cc
   item_lock.cc
+  invariant_contract_refcount.cc
   invariant_native_token_age.cc
   invariant_native_token_conservation.cc
   invariant_shard_ownership.cc

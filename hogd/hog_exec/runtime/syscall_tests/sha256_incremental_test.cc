@@ -72,7 +72,7 @@ TEST_F(Sha256IncrementalTest, OneShotChecksGasBeforeHashing)
     digest.fill(0xab);
     const auto sentinel = digest;
     auto [inner_result, inner_charge] =
-        syscall_SHA256_inner(handler,
+        syscall_SHA256_inner(&handler,
                              WrappedGasAmount{GasCost::sha256_hash(size)},
                              input, digest);
     ASSERT_FALSE(inner_result.has_value());

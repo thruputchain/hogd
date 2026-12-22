@@ -1,6 +1,5 @@
 #pragma once
 
-#include <atomic>
 #include <cassert>
 #include <cstdint>
 #include <type_traits>
@@ -79,7 +78,6 @@ public:
   }
 
 private:
-  std::atomic<bool> shutdown_flag_ = false;
   RPCContext &ctx_;
 
   std::conditional_t<is_debug_build(), BlockIDStateManager,
