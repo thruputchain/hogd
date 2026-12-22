@@ -892,6 +892,39 @@ HogDbDAO::apply(ChangeSet &changes, WorkerPool &pool)
     }
   }
 
+  if (db_.is_rust()) {
+    std::vector<std::vector<std::optional<HogDbStatus<DBItem>>>> befores;
+    if constexpr (is_debug_build()) {
+      if (!invariants_.empty()) {
+        befores.reserve(vecs.size());
+        for (const auto &vec : vecs) {
+          std::vector<std::optional<HogDbStatus<DBItem>>> part_befores;
+          part_befores.reserve(vec.size());
+          for (const auto &change : vec) {
+            part_befores.push_back(get_before_item(change.key()));
+          }
+          befores.push_back(std::move(part_befores));
+        }
+      }
+    }
+
+    auto res = db_.apply_partitions(vecs, pool);
+    if (!res) {
+      return res.error();
+    }
+
+    if constexpr (is_debug_build()) {
+      if (!invariants_.empty()) {
+        for (size_t pi = 0; pi < vecs.size(); ++pi) {
+          for (size_t oi = 0; oi < vecs[pi].size(); ++oi) {
+            update_invariants_post(vecs[pi][oi].key(), befores[pi][oi]);
+          }
+        }
+      }
+    }
+    return {};
+  }
+
   std::atomic<bool> had_error{false};
   pool.for_each_parallel(
       vecs,

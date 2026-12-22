@@ -322,7 +322,7 @@ TEST_F(ERC20ExperimentTest, DISABLED_ManyAccounts)
 // The Ed25519 erc20_payments experiment, which the long-running loadgen
 // benchmarks use, keeps the genesis and initialization bytes it had before
 // the ML-DSA-65 wallet. The digests were taken from that code, and move
-// only when the built contracts do (last: SDK 0.67.1) or, for the genesis
+// only when the built contracts do (last: SDK 0.68.0-rc.3) or, for the genesis
 // configuration, the stock network config does.
 TEST_F(ERC20ExperimentTest, Ed25519ExperimentKeepsItsBytes)
 {
@@ -335,11 +335,11 @@ TEST_F(ERC20ExperimentTest, Ed25519ExperimentKeepsItsBytes)
     return encode_hex(std::as_bytes(std::span(h)));
   };
   EXPECT_EQ(hex(sha256(result->genesis_configuration)),
-            "94748a877cf482a510395b07cda1cefc514c5e54b1779b95668ba2bcf16514e8");
+            "809acd5530ec36238fcacf0c4776c56761ea28020973fd634efc832c78752cbb");
   EXPECT_EQ(hex(sha256(result->genesis_ceremony_txs)),
-            "78b73938744d982a23ef65f016f812fe84259e0d2cf9ebd840569194dbb4b7d9");
+            "5b872fac841a4af0d85a6f52ffef470b956874e3f5623ef2658e15d33f072400");
   EXPECT_EQ(hex(sha256(result->initialization_txs)),
-            "05f39d0af45819b9cee4f7422fc25a304912ef403a7b19282f8b7256cc4f0a1f");
+            "1f3fb1f8d73d61adab68561235b22c0fb5ed094666e662fd77b9d2a468d283dc");
 }
 
 } // namespace hogd

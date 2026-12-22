@@ -7,6 +7,8 @@
 #include <cassert>
 #include <chrono>
 #include <cstddef>
+#include <format>
+#include <fstream>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -53,6 +55,9 @@ constexpr int128_t kDefaultBalance = 100;
 
 // config parameter: location to store ramdb.
 std::string db_path;
+RamdbBackend storage_engine = RamdbBackend::kCpp;
+size_t heap_bytes_override = 0;
+size_t num_blocks = 1;
 
 void
 fail(HogDbError err)
@@ -138,6 +143,31 @@ maybe_uniquifier(BlockHeight height, uint64_t nonce, bool use_nonces)
   return Uniquifier{.block_expiry_height = height, .nonce = nonce};
 }
 
+std::string
+proc_mem_summary()
+{
+#ifdef __linux__
+  std::ifstream f("/proc/self/status");
+  if (!f)
+    return {};
+  std::string line, vm_size = "?", vm_rss = "?";
+  while (std::getline(f, line)) {
+    if (line.starts_with("VmSize:"))
+      vm_size = line.substr(7);
+    else if (line.starts_with("VmRSS:"))
+      vm_rss = line.substr(6);
+  }
+  auto trim = [](std::string s) {
+    size_t a = s.find_first_not_of(" \t");
+    size_t b = s.find_last_not_of(" \t");
+    return a == std::string::npos ? std::string("?") : s.substr(a, b - a + 1);
+  };
+  return std::format(" VmSize={} VmRSS={}", trim(vm_size), trim(vm_rss));
+#else
+  return {};
+#endif
+}
+
 HogDbDAO
 open_ramdb(size_t n)
 {
@@ -146,14 +176,16 @@ open_ramdb(size_t n)
       Database::estimate_heap_size(n * 2, sizeof(ItemKey), sizeof(int128_t));
   // heap should be large enough to avoid compaction.
   heap_size *= 8;
+  if (heap_bytes_override > 0) {
+    heap_size = heap_bytes_override;
+  }
 
   int bucket_order = std::countr_zero(std::bit_floor(n));
-  HogDbStatus<std::unique_ptr<Database>> db =
-      Database::open(db_path, heap_size, bucket_order)
-          .transform_error(to_hog_db_error);
+  HogDbStatus<RAMDB> db = RAMDB::open(db_path, heap_size, bucket_order,
+                                      kDiskLogFileThreshold, storage_engine);
   if (!db)
     fail(db.error());
-  return HogDbDAO(RAMDB(std::move(*db)));
+  return HogDbDAO(std::move(*db));
 }
 
 void
@@ -323,73 +355,91 @@ Benchmark::run()
 
   BackgroundCommitWorker background_commit_worker(subscription_manager_,
                                                   nullptr);
-  PerThreadARC<BlockTX> block(db_, cost_model_, background_commit_worker, 1,
-                              BlockExecutionMode::kBlockExecutionModeProposal,
-                              NetworkConfigParams{});
 
-  ConsensusValue tip_value{};
-  tip_value.proposal_header.block_height = 0;
-  DbTip tip{.id = std::numeric_limits<BlockTXID>::max(),
-            .storage_long_hash = {},
-            .value = std::move(tip_value)};
-  if (auto ret = db_.write_dbtip(tip); !ret)
-    fail(ret.error());
+  for (size_t blk = 1; blk <= num_blocks; ++blk) {
+    double exec_sec = 0.0;
+    double close_sec = 0.0;
+    double apply_sec = 0.0;
+    double sync_sec = 0.0;
+    double total_sec = measure([&] {
+      PerThreadARC<BlockTX> block(
+          db_, cost_model_, background_commit_worker,
+          static_cast<BlockHeight>(blk),
+          BlockExecutionMode::kBlockExecutionModeProposal,
+          NetworkConfigParams{});
 
-  // invoke_tx simulates DB operations from a contract invocation.
-  auto invoke_fn = [&block, &tip](const Payment &p) {
-    CHECK(block.try_acquire_reference());
-
-    InvokeTX tx(block);
-    if (p.uniquifier) {
-      CHECK_GE(p.uniquifier->block_expiry_height,
-               tip.value.proposal_header.block_height);
-      auto ret =
-          tx.request_consume_uniquifier(p.src.get_address(), *p.uniquifier,
-                                        std::to_underlying(
-                                            StorageDeltaFlags::None));
-      if (!ret)
+      ConsensusValue tip_value{};
+      tip_value.proposal_header.block_height =
+          static_cast<BlockHeight>(blk - 1);
+      DbTip tip{.id = std::numeric_limits<BlockTXID>::max(),
+                .storage_long_hash = {},
+                .value = std::move(tip_value)};
+      if (auto ret = db_.write_dbtip(tip); !ret)
         fail(ret.error());
-    }
-    if (auto ret =
-            tx.request_nnint128(p.src, -p.amount,
-                                std::to_underlying(StorageDeltaFlags::None));
-        !ret)
-      fail(ret.error());
-    if (auto ret =
-            tx.request_nnint128(p.dst, p.amount,
-                                std::to_underlying(StorageDeltaFlags::None));
-        !ret)
-      fail(ret.error());
-    if (auto ret = tx.sync_balance_locks(); !ret)
-      fail(ret.error());
-    if (auto ret = tx.commit(); !ret)
-      fail(ret.error());
-  };
 
-  // run invoke_tx in parallel on the workers for all payment ops.
-  constexpr size_t kBatchesPerWorker = 4;
-  size_t width = ops_.size() / workers_.worker_count() / kBatchesPerWorker;
-  workers_.for_each_parallel(ops_, invoke_fn, std::max(width, 1UL));
+      auto invoke_fn = [&block, &tip](const Payment &p) {
+        CHECK(block.try_acquire_reference());
 
-  // Close the block: stage changes and optionally compute the hash.
-  if (compute_db_hash_) {
-    auto hash_result = block.get().close(StorageLongHash{}, workers_);
-    CHECK(hash_result.has_value());
-    asm volatile("" : : "m"(*hash_result) : "memory");
+        InvokeTX tx(block);
+        if (p.uniquifier) {
+          CHECK_GE(p.uniquifier->block_expiry_height,
+                   tip.value.proposal_header.block_height);
+          auto ret =
+              tx.request_consume_uniquifier(p.src.get_address(), *p.uniquifier,
+                                            std::to_underlying(
+                                                StorageDeltaFlags::None));
+          if (!ret)
+            fail(ret.error());
+        }
+        if (auto ret = tx.request_nnint128(
+                p.src, -p.amount, std::to_underlying(StorageDeltaFlags::None));
+            !ret)
+          fail(ret.error());
+        if (auto ret = tx.request_nnint128(
+                p.dst, p.amount, std::to_underlying(StorageDeltaFlags::None));
+            !ret)
+          fail(ret.error());
+        if (auto ret = tx.sync_balance_locks(); !ret)
+          fail(ret.error());
+        if (auto ret = tx.commit(); !ret)
+          fail(ret.error());
+      };
+
+      constexpr size_t kBatchesPerWorker = 4;
+      size_t width = ops_.size() / workers_.worker_count() / kBatchesPerWorker;
+      exec_sec = measure([&] {
+        workers_.for_each_parallel(ops_, invoke_fn, std::max(width, 1UL));
+      });
+
+      close_sec = measure([&] {
+        if (compute_db_hash_) {
+          auto hash_result = block.get().close(StorageLongHash{}, workers_);
+          CHECK(hash_result.has_value());
+          asm volatile("" : : "m"(*hash_result) : "memory");
+        }
+        else {
+          CHECK(block.get().close_skip_hash_for_testing(workers_).has_value());
+        }
+      });
+
+      apply_sec = measure([&] {
+        auto r = block.get().commit(workers_);
+        if (!r)
+          fail(r.error());
+      });
+      sync_sec = measure([&] {
+        auto r = db_.commit();
+        if (!r)
+          fail(r.error());
+      });
+      CHECK(block.initiate_shutdown());
+    });
+    std::println(
+        "block {}: exec={:.2f}ms close={:.2f}ms apply={:.2f}ms sync={:.2f}ms "
+        "apply+sync={:.2f}ms total={:.2f}ms{}",
+        blk, exec_sec * 1e3, close_sec * 1e3, apply_sec * 1e3, sync_sec * 1e3,
+        (apply_sec + sync_sec) * 1e3, total_sec * 1e3, proc_mem_summary());
   }
-  else {
-    CHECK(block.get().close_skip_hash_for_testing(workers_).has_value());
-  }
-
-  // commit changes to the ramdb.
-  auto ret = block.get().commit(workers_).and_then([this] {
-    // persist everything to the database.
-    return db_.commit().transform([](uint64_t lsn) {});
-  });
-  if (!ret)
-    fail(ret.error());
-
-  CHECK(block.initiate_shutdown());
 }
 
 using bench_fn = std::unique_ptr<Benchmark> (*)(size_t n, int workers,
@@ -921,6 +971,12 @@ main(int argc, char *argv[]) // NOLINT(bugprone-exception-escape)
                  "(default: workers/2)");
     std::println("  -N, --nonces           enable nonces (payment commands)");
     std::println("  -d, --db_hash          compute db hash after execution");
+    std::println("  -e, --storage-engine <cpp|rust>  storage backend "
+                 "(default: HOGD_RAMDB_BACKEND or cpp)");
+    std::println("  -b, --blocks <N>       blocks to execute "
+                 "(roundrobin_payments without --nonces, default: 1)");
+    std::println("  -H, --heap-bytes <N>   override ramdb heap reservation in "
+                 "bytes");
     std::println("  -h, --help             show this help");
     std::println("");
     std::println("commands:");
@@ -947,7 +1003,10 @@ main(int argc, char *argv[]) // NOLINT(bugprone-exception-escape)
       {"queues",    required_argument, nullptr, 'q'},
       {"producers", required_argument, nullptr, 'p'},
       {"nonces",    no_argument,       nullptr, 'N'},
-      {"db_hash",   no_argument,       nullptr, 'd'},
+      {"db_hash",        no_argument,       nullptr, 'd'},
+      {"storage-engine", required_argument, nullptr, 'e'},
+      {"blocks",         required_argument, nullptr, 'b'},
+      {"heap-bytes",     required_argument, nullptr, 'H'},
       {"help",      no_argument,       nullptr, 'h'},
       {nullptr, 0, nullptr, 0},
   };
@@ -959,12 +1018,13 @@ main(int argc, char *argv[]) // NOLINT(bugprone-exception-escape)
   int num_producers = -1; // -1 means default to workers/2
   bool use_nonces = false;
   bool db_hash = false;
+  std::optional<hogd::RamdbBackend> cli_storage_engine;
 
   // Skip past the two positional args before parsing opts.
   optind = 3;
   int opt;
-  while ((opt = getopt_long(argc, argv, "n:w:q:p:Ndh", long_opts, nullptr)) !=
-         -1) {
+  while ((opt = getopt_long(argc, argv, "n:w:q:p:Nde:b:H:h", long_opts,
+                            nullptr)) != -1) {
     switch (opt) {
     case 'n':
       n = std::stoul(optarg, nullptr, 0);
@@ -984,6 +1044,27 @@ main(int argc, char *argv[]) // NOLINT(bugprone-exception-escape)
     case 'd':
       db_hash = true;
       break;
+    case 'e':
+    {
+      auto parsed = hogd::RustRamdb::parse_backend(optarg);
+      if (!parsed.has_value()) {
+        std::println("error: {}",
+                     hogd::RustRamdb::kInvalidStorageEngineMessage);
+        return 1;
+      }
+      cli_storage_engine = parsed;
+      break;
+    }
+    case 'b':
+      hogd::num_blocks = std::stoul(optarg, nullptr, 0);
+      if (hogd::num_blocks == 0) {
+        std::println("error: --blocks must be >= 1");
+        return 1;
+      }
+      break;
+    case 'H':
+      hogd::heap_bytes_override = std::stoul(optarg, nullptr, 0);
+      break;
     case 'h':
       print_usage();
       return 0;
@@ -993,6 +1074,18 @@ main(int argc, char *argv[]) // NOLINT(bugprone-exception-escape)
     }
   }
   // NOLINTEND(misc-include-cleaner,modernize-use-designated-initializers)
+
+  if (hogd::num_blocks > 1 && (cmd != "roundrobin_payments" || use_nonces)) {
+    std::println("error: --blocks > 1 is only supported for "
+                 "roundrobin_payments without --nonces");
+    return 1;
+  }
+
+  hogd::storage_engine = hogd::RustRamdb::resolve_backend(cli_storage_engine);
+  std::println("storage engine: {}",
+               hogd::RustRamdb::backend_name(hogd::storage_engine));
+  hogd::RustRamdb::warn_if_unbounded_memory(hogd::storage_engine,
+                                            hogd::heap_bytes_override);
 
   // RCQ benchmarks.
   if (cmd == "rcq" || cmd == "rcq_concurrent") {
