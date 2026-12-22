@@ -16,10 +16,6 @@ TEST(CliTest, TryParsePortAcceptsFullRange)
   EXPECT_EQ(try_parse_port("65535"), 65535);
 }
 
-// The hand-rolled std::stoul parsers this replaces threw an *uncaught*
-// std::invalid_argument on non-numeric input (and std::out_of_range on a huge
-// value): stoul throws before their own range check runs, so the daemon died on
-// an uncaught exception rather than reporting which flag was bad.
 TEST(CliTest, TryParsePortRejectsBadInput)
 {
   EXPECT_EQ(try_parse_port("abc"), std::nullopt);
@@ -42,7 +38,7 @@ TEST(CliTest, TryParseIntegerAcceptsHex)
 {
   EXPECT_EQ(try_parse_integer<uint64_t>("ff", 16), 0xffU);
   EXPECT_EQ(try_parse_integer<uint64_t>("deadbeef", 16), 0xdeadbeefU);
-  // std::stoul accepted a 0x prefix for base 16; preserve that.
+  // Base 16 takes an optional 0x prefix.
   EXPECT_EQ(try_parse_integer<uint64_t>("0xff", 16), 0xffU);
 }
 

@@ -247,8 +247,6 @@ public:
       : pool_(pool)
     {}
 
-    // Draining on destruction is the whole point of this type, so it must run
-    // even while unwinding from an exception.
     ~JobScope() { drain(); }
 
     JobScope(const JobScope &) = delete;
@@ -262,20 +260,13 @@ public:
     void reserve(size_t n) { futures_.reserve(n); }
 
     // submit enqueues a void-returning job on the pool and retains its future
-    // so the scope can join it. If the pool's submit() throws (e.g.
-    // std::bad_alloc while building the job), the exception propagates and any
-    // already-submitted jobs are drained when the scope unwinds.
+    // so the scope can join it.
     template<typename Func>
     requires std::is_void_v<std::invoke_result_t<std::decay_t<Func>>>
     void submit(Func &&func)
     {
       // Grow the vector *before* queuing the job so the push_back below cannot
-      // allocate. Otherwise a reallocation failure would throw after the job
-      // is already queued, dropping its future -- the scope could then never
-      // join that job, defeating the whole guarantee in exactly the
-      // allocation-failure case this type exists to handle. Moving a
-      // std::future is noexcept, so once capacity exists the push_back cannot
-      // throw.
+      // throw, which would drop the queued job's future and leave it unjoined.
       if (futures_.size() == futures_.capacity())
         futures_.reserve(std::max<size_t>(1, futures_.capacity() * 2));
       futures_.push_back(pool_.submit(std::forward<Func>(func)));
