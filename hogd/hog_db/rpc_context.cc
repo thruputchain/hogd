@@ -308,7 +308,16 @@ RPCContext::update_dbtip(BlockTXID bid, ConsensusValue value,
           bid);
     return HogDbError(HogDbCode::kInternal);
   }
-  return get_db().write_dbtip(new_tip);
+  // The tip is already published, so fail stop; noexcept so a throw while
+  // panic() formats still terminates.
+  if (HogDbStatus<void> ret = get_db().write_dbtip(new_tip); !ret) {
+    [&]() noexcept {
+      panic("writing the DB tip for block {} failed ({}); the published tip "
+            "is not durable",
+            bid, ret.error());
+    }();
+  }
+  return {};
 }
 
 // Members are destroyed in reverse declaration order: invoke_txes_ goes

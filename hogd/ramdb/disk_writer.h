@@ -131,6 +131,10 @@ public:
     return bytes_in_ - bytes_out_.load(std::memory_order_acquire);
   }
 
+  // failed returns true once the writer has stopped after an I/O error and
+  // will never write what is buffered. It reads io_error_ without the lock.
+  bool failed() const { return io_error_.load(std::memory_order_relaxed); }
+
   // Returns the last successful sync's stats if collection was enabled.
   std::optional<SyncStats> last_sync_stats()
   {
@@ -176,7 +180,7 @@ private:
   // protects everything in this block.
   std::mutex to_disk_lock_;
   // set to true if DBCode::kIO occurs in write_worker().
-  bool io_error_{false};
+  std::atomic<bool> io_error_{false};
   // the highest LSN requested to be written to disk.
   uint64_t cur_lsn_;
   // the last LSN fully written to disk.
