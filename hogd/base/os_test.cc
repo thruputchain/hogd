@@ -3,13 +3,19 @@
 #include <sys/mman.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+// NOLINTNEXTLINE(modernize-deprecated-headers)
+#include <stdlib.h>
 #include <unistd.h>
 
 #include <cstddef>
 #include <cstdio>
+#include <cstdlib>
+#include <optional>
+#include <string>
 
 #include "hogd/base/os.h"
 #include "hogd/base/types.h"
+#include "x23/cleanup.h"
 
 namespace hogd {
 namespace {
@@ -93,6 +99,33 @@ TEST(OsTest, ResidentMemoryBytesTracksTouchedPages)
       << (kRegionBytes * 3 / 4) << "-"
       << (kRegionBytes * kMaxGrowthPercent / 100) << " bytes";
   // NOLINTEND(misc-include-cleaner)
+}
+
+TEST(OsTest, AvailableParallelismHonorsThreadpoolSizeOverride)
+{
+  constexpr const char *kVar = "DEFAULT_THREADPOOL_SIZE";
+  std::optional<std::string> saved;
+  if (const char *value = std::getenv(kVar)) {
+    saved = value;
+  }
+  x23::Defer restore([&] {
+    if (saved) {
+      setenv(kVar, saved->c_str(), /*overwrite=*/1);
+    }
+    else {
+      unsetenv(kVar);
+    }
+  });
+
+  unsetenv(kVar);
+  const size_t unconstrained = os_detail::available_parallelism();
+
+  setenv(kVar, "3", /*overwrite=*/1);
+  EXPECT_EQ(os_detail::available_parallelism(), 3U);
+
+  // A negative size is ignored, not wrapped to a huge thread count.
+  setenv(kVar, "-1", /*overwrite=*/1);
+  EXPECT_EQ(os_detail::available_parallelism(), unconstrained);
 }
 
 } // namespace

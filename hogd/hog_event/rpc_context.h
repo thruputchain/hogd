@@ -32,7 +32,11 @@ namespace hogd {
 
 class EventRPCContext {
 public:
-  explicit EventRPCContext(std::string_view work_directory);
+  // Whether reconciliation unlinks the events directory files nothing claims.
+  enum class EventsFileSweep { kOff, kOn };
+
+  explicit EventRPCContext(std::string_view work_directory,
+                           EventsFileSweep sweep = EventsFileSweep::kOff);
   // Waits for a commit's background sync, which refers to this object.
   ~EventRPCContext();
 
@@ -233,6 +237,7 @@ private:
   constexpr static size_t kMaxCachedBlocks = 5;
   std::vector<ReusableEventBlockContextData> cached_blocks_;
   std::string work_directory_;
+  EventsFileSweep sweep_;
   IndexerOutboxStore indexer_outbox_store_;
   std::function<void(BlockID)> close_reserved_test_hook_;
   std::function<void(BlockID)> open_reserved_test_hook_;
