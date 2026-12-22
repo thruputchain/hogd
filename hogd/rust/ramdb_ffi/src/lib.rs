@@ -5,9 +5,8 @@
 //! input returns [`RamdbStatus::InvalidArg`] instead of triggering UB.
 
 use std::cell::RefCell;
-use std::ffi::{CStr, c_char, c_void};
+use std::ffi::{CStr, OsStr, c_char, c_void};
 use std::mem::ManuallyDrop;
-#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::ptr;
@@ -301,16 +300,7 @@ unsafe fn path_from_cstr<'a>(
     if bytes.is_empty() {
         return Err(RamdbStatus::InvalidArg);
     }
-    #[cfg(unix)]
-    {
-        Ok(Path::new(std::ffi::OsStr::from_bytes(bytes)))
-    }
-    #[cfg(not(unix))]
-    {
-        let s =
-            std::str::from_utf8(bytes).map_err(|_| RamdbStatus::InvalidArg)?;
-        Ok(Path::new(s))
-    }
+    Ok(Path::new(OsStr::from_bytes(bytes)))
 }
 
 unsafe fn slice_from_raw<'a>(
@@ -360,7 +350,7 @@ pub extern "C" fn ramdb_ffi_item_fits(key_len: usize, val_len: usize) -> bool {
 /// Open or create a writable Rust `ramdb` database in `dir_path`.
 ///
 /// # Safety
-/// - `dir_path` must be a valid NUL-terminated UTF-8 C string.
+/// - `dir_path` must point to a NUL-terminated Unix path. Non-UTF-8 bytes are valid.
 /// - `opts` may be null (uses defaults) or point to a valid `RamdbOpenOptions`.
 /// - `out_writer` must be a valid writable pointer.
 #[unsafe(no_mangle)]
@@ -429,7 +419,7 @@ pub unsafe extern "C" fn ramdb_ffi_open_truncate(
 /// without mutating files on disk.
 ///
 /// # Safety
-/// - `dir_path` must be a valid NUL-terminated UTF-8 C string.
+/// - `dir_path` must point to a NUL-terminated Unix path. Non-UTF-8 bytes are valid.
 /// - `opts` may be null or point to a valid `RamdbOpenOptions`.
 /// - `out_ro` must be a valid writable pointer.
 #[unsafe(no_mangle)]
@@ -462,7 +452,7 @@ pub unsafe extern "C" fn ramdb_ffi_open_at_lsn(
 /// Strictly verify all on-disk WAL and snapshot files without mutating them.
 ///
 /// # Safety
-/// - `dir_path` must be a valid NUL-terminated UTF-8 C string.
+/// - `dir_path` must point to a NUL-terminated Unix path. Non-UTF-8 bytes are valid.
 /// - `out_lsn` must be a valid writable pointer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ramdb_ffi_verify_strict(
@@ -489,7 +479,7 @@ pub unsafe extern "C" fn ramdb_ffi_verify_strict(
 /// without mutating files on disk.
 ///
 /// # Safety
-/// - `dir_path` must be a valid NUL-terminated UTF-8 C string.
+/// - `dir_path` must point to a NUL-terminated Unix path. Non-UTF-8 bytes are valid.
 /// - `out_lsn` must be a valid writable pointer.
 /// - `out_torn_tail_bytes` may be null or a valid writable pointer.
 #[unsafe(no_mangle)]
@@ -1483,7 +1473,7 @@ mod tests {
         }
 
         fn cstr(&self) -> CString {
-            CString::new(self.0.to_str().unwrap()).unwrap()
+            CString::new(self.0.as_os_str().as_bytes()).unwrap()
         }
     }
 
@@ -1491,6 +1481,13 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn path_from_cstr_preserves_non_utf8_bytes() {
+        let path = c"db-\xff";
+        let dir = unsafe { path_from_cstr(path.as_ptr()) }.unwrap();
+        assert_eq!(dir.as_os_str().as_bytes(), path.to_bytes());
     }
 
     #[test]

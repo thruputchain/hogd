@@ -58,6 +58,14 @@ class ChangeSet;
 
 // RAMDB is the low-level interface used by hog_db to access the ramdb.
 class RAMDB {
+  template<typename F> auto dispatch_status(F fn)
+  {
+    if (auto *r = rust_db()) {
+      return fn(*r);
+    }
+    return fn(cpp_db()).transform_error(to_hog_db_error);
+  }
+
 public:
   RAMDB() = default;
   explicit RAMDB(std::unique_ptr<Database> db) : engine_(std::move(db))
@@ -249,63 +257,41 @@ public:
 
   HogDbStatus<DBItem> get(std::span<const std::byte> key)
   {
-    if (auto *r = rust_db()) {
-      return r->get(key);
-    }
-    return cpp_db().get(key).transform_error(to_hog_db_error);
+    return dispatch_status([&](auto &db) { return db.get(key); });
   }
 
   HogDbStatus<void> get_if_type(std::span<const std::byte> key, uint8_t type,
                                 std::span<std::byte> val_out)
   {
-    if (auto *r = rust_db()) {
-      return r->get_if_type(key, type, val_out);
-    }
-    return cpp_db()
-        .get_if_type(key, type, val_out)
-        .transform_error(to_hog_db_error);
+    return dispatch_status(
+        [&](auto &db) { return db.get_if_type(key, type, val_out); });
   }
 
   HogDbStatus<OwningSpan<const std::byte>>
   get_if_type(std::span<const std::byte> key, uint8_t type)
   {
-    if (auto *r = rust_db()) {
-      return r->get_if_type(key, type);
-    }
-    return cpp_db().get_if_type(key, type).transform_error(to_hog_db_error);
+    return dispatch_status([&](auto &db) { return db.get_if_type(key, type); });
   }
 
   HogDbStatus<size_t> get_size(std::span<const std::byte> key)
   {
-    if (auto *r = rust_db()) {
-      return r->get_size(key);
-    }
-    return cpp_db().get_size(key).transform_error(to_hog_db_error);
+    return dispatch_status([&](auto &db) { return db.get_size(key); });
   }
 
   HogDbStatus<uint8_t> get_type(std::span<const std::byte> key)
   {
-    if (auto *r = rust_db()) {
-      return r->get_type(key);
-    }
-    return cpp_db().get_type(key).transform_error(to_hog_db_error);
+    return dispatch_status([&](auto &db) { return db.get_type(key); });
   }
 
   HogDbStatus<void> put(std::span<const std::byte> key, uint8_t type,
                         std::span<const std::byte> val)
   {
-    if (auto *r = rust_db()) {
-      return r->put(key, type, val);
-    }
-    return cpp_db().put(key, type, val).transform_error(to_hog_db_error);
+    return dispatch_status([&](auto &db) { return db.put(key, type, val); });
   }
 
   HogDbStatus<void> remove(std::span<const std::byte> key)
   {
-    if (auto *r = rust_db()) {
-      return r->remove(key);
-    }
-    return cpp_db().remove(key).transform_error(to_hog_db_error);
+    return dispatch_status([&](auto &db) { return db.remove(key); });
   }
 
   HogDbStatus<void>
@@ -331,10 +317,7 @@ public:
         return *override_res;
       }
     }
-    if (auto *r = rust_db()) {
-      return r->sync();
-    }
-    return cpp_db().sync().transform_error(to_hog_db_error);
+    return dispatch_status([](auto &db) { return db.sync(); });
   }
 
   // commit_and_snapshot persists all pending changes and starts a full
