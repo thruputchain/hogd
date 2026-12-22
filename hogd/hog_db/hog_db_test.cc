@@ -4764,7 +4764,7 @@ TEST_F(HogDbTest, FreshBalanceGuardDeterministicAcrossCommitOrder)
   }
 }
 
-TEST_F(HogDbTest, AuthDataNarrowReturnsStaleBlockOnBaseMismatch)
+TEST_F(HogDbTest, AuthDataRequestReturnsStaleBlockAfterSiblingCommit)
 {
   Address addr = make_address(kAddress + 300);
   ASSERT_TRUE(db_.write_address_balance(addr, 10'000'000));
@@ -4804,6 +4804,8 @@ TEST_F(HogDbTest, AuthDataNarrowReturnsStaleBlockOnBaseMismatch)
     ASSERT_TRUE(block_tx_b.get().close(StorageLongHash{}));
     ASSERT_TRUE(block_tx_b.get().commit());
   }
+  // RPCContext invalidates a committing block's siblings.
+  block_tx_a.get().invalidate();
 
   AuthDataChangeArgs second_args{};
   second_args.new_required_weight = Weight{1};
