@@ -47,7 +47,9 @@ public:
       background_commit_worker_(background_commit_worker),
       block_height_(block_height), mode_(mode), params_(params)
   {}
-  ~BlockTX() = default;
+  // Clearing the refcount map here recycles its storage inline. Left uncleared,
+  // its destructor hands the clear to the thread pool on every block.
+  ~BlockTX() { contract_refcounts_.clear(); }
 
   // getters
   HogDbDAO &get_db() const { return db_; }
@@ -171,8 +173,12 @@ private:
   ConcurrentMap<ItemKey, ItemLock, SipHash24Hasher> item_locks_;
   // The refcounts that bump_contract_refcount moves, by code hash. Deploys are
   // rare, so a small table.
-  ConcurrentMap<SHA256Hash, ContractRefcount, SipHash24Hasher>
+  ConcurrentMap<SHA256Hash, ContractRefcount, SipHash24Hasher,
+                ValueDisposal::kSkipDestructors>
       contract_refcounts_{1024};
+  // Set by bump_contract_refcount, so stage_locks skips the refcount pass in a
+  // block that deploys nothing.
+  std::atomic<bool> has_refcount_bumps_{false};
   BackgroundCommitWorker &background_commit_worker_;
   BlockHeight block_height_;
   std::optional<ChangeSet> changeset_;
@@ -205,5 +211,8 @@ static_assert(sizeof(ConcurrentMap<ItemKey, ItemLock>::value_bucket_t) <= 256);
 // addr_balance_locks_ never destroys the states a balance change installs.
 static_assert(std::is_trivially_destructible_v<BalanceLock>);
 static_assert(std::is_trivially_destructible_v<ExclusiveLock>);
+
+// contract_refcounts_ never destroys its refcounts either.
+static_assert(std::is_trivially_destructible_v<ContractRefcount>);
 
 } // namespace hogd

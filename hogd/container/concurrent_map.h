@@ -368,16 +368,19 @@ public:
     for_each_parallel_destructive(std::move(f), worker_width(pool), pool);
   }
 
-  // With kSkipDestructors this only zeroes the heads, on the calling thread.
-  void clear(WorkerPool &pool = WorkerPool::get_default_pool(),
-             size_t width = 1024)
+  // With kSkipDestructors this only zeroes the heads, on the calling thread,
+  // so it takes no pool and never starts the default one.
+  void clear() requires kSkipsDestructors
   {
     assert(!cleared_);
-    if constexpr (kSkipsDestructors) {
-      zero_heads(buckets_);
-      cleared_ = true;
-      return;
-    }
+    zero_heads(buckets_);
+    cleared_ = true;
+  }
+
+  void clear(WorkerPool &pool = WorkerPool::get_default_pool(),
+             size_t width = 1024) requires (!kSkipsDestructors)
+  {
+    assert(!cleared_);
     pool.for_each_parallel(
         buckets_,
         [](std::atomic<value_bucket_t *> &bucket) {

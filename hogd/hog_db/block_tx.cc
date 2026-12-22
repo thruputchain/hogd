@@ -245,6 +245,8 @@ try {
   }
   CHECK_PTR(refcount);
   refcount->add(1);
+  // Relaxed, as in ContractRefcount::add.
+  has_refcount_bumps_.store(true, std::memory_order_relaxed);
   return {};
 } catch (const std::exception &e) {
   // Inserting a hash's refcount can allocate. Fail as ItemLock::commit_change
@@ -506,7 +508,7 @@ BlockTX::stage_locks(ChangeSet &changes, WorkerPool &pool)
       },
       pool);
 
-  if (!status) {
+  if (!status || !has_refcount_bumps_.load(std::memory_order_relaxed)) {
     return status;
   }
 
