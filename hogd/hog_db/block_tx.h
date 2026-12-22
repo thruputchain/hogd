@@ -47,8 +47,7 @@ public:
       background_commit_worker_(background_commit_worker),
       block_height_(block_height), mode_(mode), params_(params)
   {}
-  // Clears the refcount map so its storage is recycled inline.
-  ~BlockTX() { contract_refcounts_.clear(); }
+  ~BlockTX() = default;
 
   // getters
   HogDbDAO &get_db() const { return db_; }
