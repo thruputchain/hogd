@@ -81,11 +81,10 @@ def load_hog_exec_spec(path: str, known_syscall_names: set) -> dict:
                     f"a boolean, got {value!r}")
         if props.get("stateless", False) and (
                 not props.get("needs_gas", False)
-                or not props.get("needs_context", True)
                 or props.get("async", False)):
             raise ValueError(
                 f"hog_exec syscall '{name}': stateless requires needs_gas and "
-                f"excludes needs_context: false and async")
+                f"excludes async")
         result[name] = props
     return result
 

@@ -127,6 +127,8 @@ template<typename Ret, typename... Args>
 requires (is_syscall_arg_param<Args> && ...)
 struct SyscallTypes<Ret (*)(WrappedGasAmount, Args...)>
   : public SyscallTypeParams<Args...> {
+  constexpr static bool kIsStateless = true;
+
   constexpr static std::tuple<WrappedGasAmount>
   extra_args(SystemCallHandler * /*unused*/,
              WrappedGasAmount total_available_gas)
