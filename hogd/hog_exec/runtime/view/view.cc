@@ -22,7 +22,6 @@
 #include "hogd/hog_exec/runtime/syscall_handler.h"
 #include "syscall_error.hh"
 #include "transaction.hh"
-#include "transaction_trace.hh"
 #include "types.hh"
 #include "view.hh"
 #include "x23/async.h"

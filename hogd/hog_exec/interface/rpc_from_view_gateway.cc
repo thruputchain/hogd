@@ -33,7 +33,6 @@
 #include "sched_exec.hh"
 #include "syscall_error.hh"
 #include "transaction.hh"
-#include "transaction_trace.hh"
 #include "types.hh"
 #include "view.hh"
 #include "view_gateway.hh"

@@ -18,7 +18,6 @@
 #include "hogd/hog_exec/runtime/item/database_proxy.h"
 #include "hogd/hog_exec/runtime/item/storage_snapshot_cache.h"
 #include "hogd/hog_exec/runtime/view/view.h"
-#include "transaction_trace.hh"
 #include "view.hh"
 #include "view_gateway.hh"
 #include "x23/async.h"

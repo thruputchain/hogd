@@ -16,6 +16,7 @@
 #include "hogd/base/types.h"
 #include "hogd/hog_exec/interface/executor.h"
 #include "hogd/hog_exec/interface/rpc_from_view_gateway.h"
+#include "hogd/hog_exec/runtime/view/view.h"
 #include "hogd/hog_exec/shared.h"
 #include "hogd/http/http.h"
 #include "hogd/init.h"

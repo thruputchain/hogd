@@ -58,6 +58,7 @@
 #include "hogd/hog_db/rpc_from_sched.h"
 #include "hogd/hog_db/status.h"
 #include "hogd/hog_exec/interface/rpc_from_view_gateway.h"
+#include "hogd/hog_exec/runtime/view/view.h"
 #include "hogd/hog_indexer/db.h"
 #include "hogd/hog_indexer/pull_controller.h"
 #include "hogd/hog_indexer/rpc_from_block_explorer.h"

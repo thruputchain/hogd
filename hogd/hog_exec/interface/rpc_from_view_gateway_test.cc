@@ -36,6 +36,7 @@
 #include "hogd/hog_exec/runtime/contract_trait_client.h"
 #include "hogd/hog_exec/runtime/native_contract_test_framework.h"
 #include "hogd/hog_exec/runtime/syscall_handler.h"
+#include "hogd/hog_exec/runtime/view/view.h"
 #include "hogd/hog_exec/runtime/view/view_config.h"
 #include "hogd/version.h"
 #include "hogd/xdr/protocol_token.h"
