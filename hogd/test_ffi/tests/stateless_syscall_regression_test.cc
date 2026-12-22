@@ -4,6 +4,7 @@
 #include <array>
 #include <cstdint>
 #include <limits>
+#include <string_view>
 #include <utility>
 
 #include <gtest/gtest.h>
@@ -11,6 +12,7 @@
 #include "exec_result.hh"
 #include "ffi_enums.hh"
 #include "hogd/base/types.h"
+#include "hogd/crypto/crypto.h"
 #include "hogd/hog_exec/components/contract_trait.h"
 #include "hogd/hog_exec/runtime/gas_cost_table.h"
 #include "hogd/test_ffi/test_bindings.h"
@@ -65,11 +67,24 @@ constexpr std::array<MulDivRemCall<U256Bytes>, 5> kU256Calls{{
     {.a = {1}, .b = {1}, .divisor = {}},
 }};
 
+constexpr std::string_view kMessage = "abc";
+
 class StatelessSyscallTest : public ::testing::Test {
 protected:
+  struct Status {
+    int32_t panic;
+    int32_t result_code;
+
+    bool operator==(Status const &) const = default;
+  };
+
   struct AllOutcomes {
     std::array<MulDivRemOutcome<uint128_t>, kU128Calls.size()> u128;
     std::array<MulDivRemOutcome<U256Bytes>, kU256Calls.size()> u256;
+    std::pair<Status, uint128_t> sqrt;
+    std::pair<Status, SHA256Hash> sha256;
+    Status valid_signature;
+    Status invalid_signature;
 
     bool operator==(AllOutcomes const &) const = default;
   };
@@ -92,7 +107,40 @@ protected:
     return out;
   }
 
-  static AllOutcomes run_all_calls()
+  static std::pair<Status, uint128_t> sqrt(U256Bytes const &value)
+  {
+    uint128_t root = 0;
+    auto const res =
+        mock_syscall_entrypoint(std::to_underlying(SyscallNo::kU256Sqrt),
+                                reinterpret_cast<uint64_t>(&value),
+                                reinterpret_cast<uint64_t>(&root), 0, 0, 0, 0,
+                                0);
+    return {Status{res.panic, res.result_code}, root};
+  }
+
+  static std::pair<Status, SHA256Hash> hash_message()
+  {
+    SHA256Hash hash{};
+    auto const res =
+        mock_syscall_entrypoint(std::to_underlying(SyscallNo::kSHA256),
+                                reinterpret_cast<uint64_t>(kMessage.data()),
+                                kMessage.size(),
+                                reinterpret_cast<uint64_t>(&hash), 0, 0, 0, 0);
+    return {Status{res.panic, res.result_code}, hash};
+  }
+
+  Status verify(Ed25519Signature const &signature) const
+  {
+    auto const res = mock_syscall_entrypoint(
+        std::to_underlying(SyscallNo::kVerifySignature),
+        std::to_underlying(CryptographicScheme::Ed25519),
+        reinterpret_cast<uint64_t>(&signature), sizeof(signature),
+        reinterpret_cast<uint64_t>(&keys_.first), sizeof(keys_.first),
+        reinterpret_cast<uint64_t>(kMessage.data()), kMessage.size());
+    return {res.panic, res.result_code};
+  }
+
+  AllOutcomes run_all_calls() const
   {
     AllOutcomes out{};
     std::ranges::transform(kU128Calls, out.u128.begin(), [](auto const &call) {
@@ -101,8 +149,16 @@ protected:
     std::ranges::transform(kU256Calls, out.u256.begin(), [](auto const &call) {
       return mul_div_rem(SyscallNo::kU256MulDivRem, call);
     });
+    out.sqrt = sqrt(kMaxU256);
+    out.sha256 = hash_message();
+    out.valid_signature = verify(signature_);
+    out.invalid_signature = verify(Ed25519Signature{});
     return out;
   }
+
+  const std::pair<Ed25519PublicKey, Ed25519SecretKey> keys_ = ed25519_keygen();
+  const Ed25519Signature signature_ =
+      ed25519_sign(keys_.second, kMessage).value();
 };
 
 TEST_F(StatelessSyscallTest, MulDivRemNeedsNoTransaction)
@@ -120,6 +176,33 @@ TEST_F(StatelessSyscallTest, MulDivRemNeedsNoTransaction)
                                          .quotient_lo = {17},
                                          .quotient_hi = {},
                                          .remainder = {2}}));
+}
+
+TEST_F(StatelessSyscallTest, SqrtAndCryptoNeedNoTransaction)
+{
+  const Status ok{.panic =
+                      std::to_underlying(HostFnErrorCode::NoneOrRecoverable),
+                  .result_code = std::to_underlying(
+                      SyscallErrorCode::kSyscallErrorCodeNone)};
+  const Status rejected{
+      .panic = ok.panic,
+      .result_code = std::to_underlying(
+          SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput)};
+
+  EXPECT_EQ(sqrt(kMaxU256), std::pair(ok, kMaxU128));
+  EXPECT_EQ(hash_message(), std::pair(ok, sha256(kMessage)));
+  EXPECT_EQ(verify(signature_), ok);
+  EXPECT_EQ(verify(Ed25519Signature{}), rejected);
+}
+
+// A streaming hash lives in the frame that started it.
+TEST_F(StatelessSyscallTest, StreamingSha256StillNeedsATransaction)
+{
+  auto res =
+      mock_syscall_entrypoint(std::to_underlying(SyscallNo::kSHA256Update), 0,
+                              reinterpret_cast<uint64_t>(kMessage.data()),
+                              kMessage.size(), /*reset=*/1, 0, 0, 0);
+  EXPECT_EQ(res.panic, std::to_underlying(HostFnErrorCode::Unrecoverable));
 }
 
 TEST_F(StatelessSyscallTest, MatchesInTransactionCallsAndOnlyThoseAreCharged)
@@ -161,9 +244,11 @@ TEST_F(StatelessSyscallTest, MatchesInTransactionCallsAndOnlyThoseAreCharged)
   ASSERT_EQ(finish.ffi_error_code, kTestFFIErrorCodeNone);
   // A zero divisor pays only for the crossing.
   EXPECT_EQ(finish.gas_consumed,
-            (kU128Calls.size() + kU256Calls.size()) * kSyscallBaseCost +
+            (kU128Calls.size() + kU256Calls.size() + 4) * kSyscallBaseCost +
                 (kU128Calls.size() - 1) * kU128MulDivRemCost +
-                (kU256Calls.size() - 1) * kU256MulDivRemCost);
+                (kU256Calls.size() - 1) * kU256MulDivRemCost + kU256SqrtCost +
+                GasCost::sha256_hash(kMessage.size()) +
+                2 * GasCost::verify_signature(kMessage.size()));
 
   EXPECT_EQ(close_syscall_handler(handler.syscall_handler),
             kTestFFIErrorCodeNone);

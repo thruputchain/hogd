@@ -26,7 +26,7 @@ namespace hogd {
 // Computes the SHA256 hash of the input buffer and returns the gas cost
 // Returns: Status code and gas cost for the operation
 SyscallInnerResult
-syscall_SHA256_inner(SystemCallHandler &handler, WrappedGasAmount remaining_gas,
+syscall_SHA256_inner(SystemCallHandler *handler, WrappedGasAmount remaining_gas,
                      std::span<const std::byte> input_buffer,
                      SHA256Hash &output_hash)
 {
@@ -37,10 +37,12 @@ syscall_SHA256_inner(SystemCallHandler &handler, WrappedGasAmount remaining_gas,
   }
   output_hash = sha256(input_buffer);
 
-  if (auto *stats = handler.get_transaction_stats()) {
+  if (auto *stats = handler ? handler->get_transaction_stats() : nullptr) {
     stats->sha256_total_bytes_processed += input_buffer.size();
   }
-  if (auto *trace_data = handler.get_syscall_trace_data<SyscallNo::kSHA256>()) {
+  if (auto *trace_data =
+          handler ? handler->get_syscall_trace_data<SyscallNo::kSHA256>()
+                  : nullptr) {
     trace_data->outputs.emplace(SyscallSHA256Outputs{.hash = output_hash});
   }
   return {SyscallErrorCode::kSyscallErrorCodeNone, required_gas};
@@ -163,7 +165,8 @@ syscall_SHA256Finalize_inner(SystemCallHandler &handler, uint32_t input_index,
 // public key
 // Returns: Status code indicating if verification succeeded and gas cost
 SyscallInnerResult
-syscall_VerifySignature_inner(WrappedGasAmount remaining_gas,
+syscall_VerifySignature_inner(SystemCallHandler * /*unused*/,
+                              WrappedGasAmount remaining_gas,
                               int32_t input_scheme,
                               std::span<const std::byte> input_signature,
                               std::span<const std::byte> input_public_key,

@@ -16,7 +16,7 @@
 namespace hogd {
 
 SyscallInnerResult
-syscall_U256Sqrt_inner(SystemCallHandler &syscall_handler,
+syscall_U256Sqrt_inner(SystemCallHandler *syscall_handler,
                        WrappedGasAmount remaining_gas,
                        const U256Le &input_value, uint128_t &output_root)
 {
@@ -29,7 +29,9 @@ syscall_U256Sqrt_inner(SystemCallHandler &syscall_handler,
   }
   output_root = limbs_to_u128(limbs_isqrt(limbs_from_le_bytes(input_value)));
   if (auto *trace_data =
-          syscall_handler.get_syscall_trace_data<SyscallNo::kU256Sqrt>()) {
+          syscall_handler
+              ? syscall_handler->get_syscall_trace_data<SyscallNo::kU256Sqrt>()
+              : nullptr) {
     trace_data->outputs.emplace(
         SyscallU256SqrtOutputs{.root = to_xdr(output_root)});
   }

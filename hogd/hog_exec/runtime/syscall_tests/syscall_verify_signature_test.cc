@@ -48,7 +48,8 @@ verify(CryptographicScheme scheme, std::span<const std::byte> signature,
        std::span<const std::byte> public_key,
        std::span<const std::byte> message, GasAmount gas = kPlentyOfGas)
 {
-  return syscall_VerifySignature_inner(WrappedGasAmount{gas},
+  return syscall_VerifySignature_inner(/*syscall_handler=*/nullptr,
+                                       WrappedGasAmount{gas},
                                        std::to_underlying(scheme), signature,
                                        public_key, message);
 }
