@@ -5340,6 +5340,35 @@ private:
 };
 static_assert(is_DbSched1<HeldTipDbSchedRpc *, x23::MaybeAsync>);
 
+// Signals once an intro has returned or suspended.
+class IntroSignalingCoordinatorRpc : public MempoolCoordinatorRpc {
+public:
+  using MempoolCoordinatorRpc::MempoolCoordinatorRpc;
+
+  x23::Async<CoordinatorRegistrationOutcome>
+  schedulercoord_intro_coord(CoordCard card)
+  {
+    auto intro =
+        MempoolCoordinatorRpc::schedulercoord_intro_coord(std::move(card));
+    intros_started_.fetch_add(1);
+    intros_started_.notify_all();
+    co_return co_await intro;
+  }
+
+  void wait_for_intros(size_t count)
+  {
+    size_t started;
+    while ((started = intros_started_.load()) < count) {
+      intros_started_.wait(started);
+    }
+  }
+
+private:
+  std::atomic<size_t> intros_started_ = 0;
+};
+static_assert(
+    is_SchedulerCoord1<IntroSignalingCoordinatorRpc *, x23::MaybeAsync>);
+
 // A second scheduler over [server]'s database whose tip recovery is held.
 class RestartedScheduler {
 public:
@@ -5381,6 +5410,7 @@ public:
     intros.first = introduce();
     db_server_.impl()->wait_for_recovery();
     intros.retry = introduce();
+    coord_server_.impl()->wait_for_intros(/*count=*/2);
     EXPECT_EQ(intros.retry.wait_for(std::chrono::milliseconds(100)),
               std::future_status::timeout);
     db_server_.impl()->release();
@@ -5408,7 +5438,7 @@ private:
   RpcServer<HeldTipDbSchedRpc> db_server_;
   MempoolDbRpc db_rpc_;
   MempoolAuthRpc auth_rpc_;
-  RpcServer<MempoolCoordinatorRpc> coord_server_;
+  RpcServer<IntroSignalingCoordinatorRpc> coord_server_;
 };
 
 } // namespace
