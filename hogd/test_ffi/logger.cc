@@ -10,8 +10,7 @@ namespace hogd {
 
 void
 ThreadsafeLogger::vlog(LogLevel level, std::string_view fmt,
-                       const std::source_location &loc,
-                       std::format_args args) noexcept
+                       const std::source_location &loc, std::format_args args)
 {
   if (level > max_level_)
     return;
@@ -19,7 +18,7 @@ ThreadsafeLogger::vlog(LogLevel level, std::string_view fmt,
 }
 
 void
-ThreadsafeLogger::flush() noexcept
+ThreadsafeLogger::flush()
 {
   console_.flush();
 }

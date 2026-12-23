@@ -88,10 +88,9 @@ public:
 
   // vlog appends a log message.
   virtual void vlog(LogLevel level, std::string_view fmt,
-                    const std::source_location &loc,
-                    std::format_args args) noexcept = 0;
+                    const std::source_location &loc, std::format_args args) = 0;
   // flush forces writes to complete for any pending log messages.
-  virtual void flush() noexcept = 0;
+  virtual void flush() = 0;
 
   virtual LogLevel get_max_log_level() const { return kMaxLogLevel; }
 };
@@ -105,9 +104,8 @@ public:
   {}
 
   void vlog(LogLevel level, std::string_view fmt,
-            const std::source_location &loc,
-            std::format_args args) noexcept override;
-  void flush() noexcept override;
+            const std::source_location &loc, std::format_args args) override;
+  void flush() override;
 
   // set_log_level adjusts the maximum severity level to print at runtime
   void set_log_level(LogLevel level) { max_level_ = level; }
@@ -128,9 +126,8 @@ public:
   {}
 
   void vlog(LogLevel level, std::string_view fmt,
-            const std::source_location &loc,
-            std::format_args args) noexcept override;
-  void flush() noexcept override;
+            const std::source_location &loc, std::format_args args) override;
+  void flush() override;
 
   void set_log_level(LogLevel level) { max_level_ = level; }
   LogLevel get_max_log_level() const override { return max_level_; }
@@ -147,15 +144,15 @@ inline std::string_view
 source_basename(std::string_view path)
 {
   size_t pos = path.rfind('/');
-  if (pos != std::string_view::npos)
-    path.remove_prefix(pos + 1);
-  return path;
+  if (pos == std::string_view::npos)
+    return path;
+  return path.substr(pos + 1);
 }
 
 template<LogLevel Level>
 void
 do_log(std::string_view fmt, const std::source_location &loc,
-       std::format_args args) noexcept
+       std::format_args args)
 {
   if constexpr (should_log(Level)) {
     logger->vlog(Level, fmt, loc, args);
@@ -211,8 +208,7 @@ should_log_every_n_sec(float n)
 // log appends a log message with a severity level determined at runtime.
 template<typename... Args> struct log {
   log(LogLevel level, std::format_string<Args...> fmt, Args &&...args,
-      const std::source_location &loc =
-          std::source_location::current()) noexcept
+      const std::source_location &loc = std::source_location::current())
   {
     if (level > kMaxLogLevel)
       return;
@@ -226,9 +222,9 @@ log(LogLevel, std::format_string<Args...>, Args &&...) -> log<Args...>;
 
 // panic appends a critical log message and terminates the program.
 template<typename... Args> struct panic {
-  [[noreturn]] panic(std::format_string<Args...> fmt, Args &&...args,
-                     const std::source_location &loc =
-                         std::source_location::current()) noexcept
+  [[noreturn]] panic(
+      std::format_string<Args...> fmt, Args &&...args,
+      const std::source_location &loc = std::source_location::current())
   {
     detail::do_panic(fmt.get(), loc, std::make_format_args(args...));
   }
@@ -249,8 +245,7 @@ panic(std::format_string<Args...>, Args &&...) -> panic<Args...>;
 #define MAKE_LOG_FUNC(func, level)                                             \
   template<typename... Args> struct func {                                     \
     func(std::format_string<Args...> fmt, Args &&...args,                      \
-         const std::source_location &loc =                                     \
-             std::source_location::current()) noexcept                         \
+         const std::source_location &loc = std::source_location::current())    \
     {                                                                          \
       detail::do_log<LogLevel::level>(fmt.get(), loc,                          \
                                       std::make_format_args(args...));         \
@@ -282,8 +277,7 @@ MAKE_LOG_FUNC(trace, kTrace);
 #define MAKE_LOG_FUNC_EX(func, should_type, should_fn, level)                  \
   template<typename Tag, typename... Args> struct func {                       \
     func(should_type n, std::format_string<Args...> fmt, Args &&...args,       \
-         const std::source_location &loc =                                     \
-             std::source_location::current()) noexcept                         \
+         const std::source_location &loc = std::source_location::current())    \
     {                                                                          \
       if constexpr (LogLevel::level <= kMaxLogLevel) {                         \
         if (!detail::should_log_##should_fn<Tag>(n))                           \

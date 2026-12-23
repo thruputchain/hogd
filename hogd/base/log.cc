@@ -1,5 +1,3 @@
-#include <algorithm>
-#include <cerrno>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -8,13 +6,16 @@
 #include <exception>
 #include <format>
 #include <iostream>
+#include <iterator>
 #include <memory>
 #include <source_location>
 #include <span>
 #include <string>
 #include <string_view>
 #include <syncstream>
+#include <tuple>
 #include <unistd.h>
+#include <utility>
 
 #include "hogd/config.h"
 
@@ -22,9 +23,12 @@
 #include <stacktrace>
 #endif // HAVE_CXX_STACKTRACE
 
+#include "hogd/base/cleanup.h"
 #include "hogd/base/json.h"
 #include "hogd/base/log.h"
 #include "hogd/base/time.h"
+#include "x23/fileio.h"
+#include "x23/vec.h"
 
 namespace hogd {
 
@@ -48,7 +52,7 @@ do_panic(std::string_view fmt, const std::source_location &loc,
                std::make_format_args(trace));
 #endif // HAVE_CXX_STACKTRACE
 
-  logger->flush();
+  detail::logger->flush();
   // TODO(amb): do more to cleanup safely (e.g., flush to disk?)
   std::terminate();
 }
@@ -59,25 +63,6 @@ namespace {
 
 #ifndef NDEBUG
 thread_local bool log_in_progress = false;
-
-class LogRecursionGuard {
-public:
-  LogRecursionGuard() noexcept
-  {
-    if (log_in_progress) {
-      constexpr std::string_view kMessage =
-          "recursive logging detected; log formatters must not log\n";
-      (void)::write(STDERR_FILENO, kMessage.data(), kMessage.size());
-      std::abort();
-    }
-    log_in_progress = true;
-  }
-
-  ~LogRecursionGuard() noexcept { log_in_progress = false; }
-
-  LogRecursionGuard(const LogRecursionGuard &) = delete;
-  LogRecursionGuard &operator=(const LogRecursionGuard &) = delete;
-};
 #endif // NDEBUG
 
 thread_local char log_storage[16 * 1024];
@@ -86,17 +71,18 @@ thread_local char log_storage[16 * 1024];
 // that does not fit is dropped and marked with "...".
 class FormatBuf {
   static constexpr std::string_view kCut = "...";
+  // Room kept for kCut and a newline.
+  static constexpr std::size_t kReserve = kCut.size() + 1;
 
   struct Out {
     using difference_type = std::ptrdiff_t;
     FormatBuf *buf;
-    Out &operator*() noexcept { return *this; }
-    Out &operator++() noexcept { return *this; }
-    Out operator++(int) noexcept { return *this; }
-    Out &operator=(char c) noexcept
+    Out &operator*() { return *this; }
+    Out &operator++() { return *this; }
+    Out operator++(int) { return *this; }
+    Out &operator=(char c)
     {
-      // Leave room for kCut and a newline.
-      if (buf->len_ + kCut.size() + 1 < buf->storage_.size()) {
+      if (buf->len_ + kReserve < buf->storage_.size()) {
         buf->storage_[buf->len_++] = c;
       }
       else {
@@ -111,36 +97,26 @@ class FormatBuf {
   bool cut_ = false;
 
 public:
-  template<std::size_t N> requires (N > kCut.size() + 1)
-  explicit FormatBuf(char (&storage)[N]) noexcept : storage_(storage)
+  template<std::size_t N> requires (N > kReserve)
+  explicit FormatBuf(char (&storage)[N]) : storage_(storage)
   {}
 
-  // Log format strings are checked at compile time.
-  // NOLINTNEXTLINE(bugprone-exception-escape)
-  void vformat(std::string_view fmt, std::format_args args) noexcept
+  void vformat(std::string_view fmt, std::format_args args)
   {
     std::vformat_to(Out{this}, fmt, args);
   }
   template<typename... Args>
-  void format(std::format_string<Args...> fmt, Args &&...args) noexcept
+  void format(std::format_string<Args...> fmt, Args &&...args)
   {
     vformat(fmt.get(), std::make_format_args(args...));
   }
 
-  std::string_view text() noexcept
+  // The text so far, ending in a newline.
+  std::string_view line()
   {
     std::size_t n = len_;
-    if (cut_) {
-      std::ranges::copy(kCut, storage_.data() + n);
-      n += kCut.size();
-    }
-    return {storage_.data(), n};
-  }
-
-  // text() followed by a newline.
-  std::string_view line() noexcept
-  {
-    std::size_t n = text().size();
+    if (cut_)
+      n += kCut.copy(storage_.data() + n, kCut.size());
     storage_[n] = '\n';
     return {storage_.data(), n + 1};
   }
@@ -197,65 +173,50 @@ source_target(std::string_view path)
 
 void
 ConsoleLogger::vlog(LogLevel level, std::string_view fmt,
-                    const std::source_location &loc,
-                    std::format_args args) noexcept
+                    const std::source_location &loc, std::format_args args)
 {
   // check if the severity is high enough
   if (level > max_level_)
     return;
 
 #ifndef NDEBUG
-  LogRecursionGuard recursion_guard;
+  if (std::exchange(log_in_progress, true)) {
+    constexpr std::string_view kMessage =
+        "recursive logging detected; log formatters must not log\n";
+    std::ignore = ::write(STDERR_FILENO, kMessage.data(), kMessage.size());
+    std::abort();
+  }
+  Defer clear_log_in_progress([] { log_in_progress = false; });
 #endif
 
   const UtcTime utc(std::chrono::system_clock::now());
   std::string_view filename = detail::source_basename(loc.file_name());
 
-  // Literal escapes, since ansi_color() returns a std::string.
   FormatBuf buf(log_storage);
   buf.format("\e[1m{}\e[0;34m[{:02}{:02} {:02}:{:02}:{:02} {}:{}]\e[0m ",
              log_level_to_char(level), utc.month, utc.day, utc.hours,
              utc.minutes, utc.seconds, filename, loc.line());
   buf.vformat(fmt, args);
 
-  // The caller may be about to report errno.
-  int saved_errno = errno;
-  std::string_view record = buf.line();
   ::flockfile(stderr); // NOLINT(misc-include-cleaner)
-  while (!record.empty()) {
-    auto written = ::write(STDERR_FILENO, record.data(), record.size());
-    if (written > 0) {
-      record.remove_prefix(static_cast<std::size_t>(written));
-    }
-    else if (written == 0 || errno != EINTR) {
-      break;
-    }
-  }
+  std::ignore = x23::fullwrite(STDERR_FILENO, x23::BufView(buf.line()));
   ::funlockfile(stderr); // NOLINT(misc-include-cleaner)
-  errno = saved_errno;
 }
 
 void
-ConsoleLogger::flush() noexcept
+ConsoleLogger::flush()
 {
   // Note: cerr doesn't buffer by default, but flush just in case it was
   // configured differently.
   std::cerr.flush();
 }
 
-// The JSON envelope allocates, so running out of memory here terminates.
-// NOLINTBEGIN(bugprone-exception-escape)
 void
 JsonConsoleLogger::vlog(LogLevel level, std::string_view fmt,
-                        const std::source_location &loc,
-                        std::format_args args) noexcept
+                        const std::source_location &loc, std::format_args args)
 {
   if (level > max_level_)
     return;
-
-#ifndef NDEBUG
-  LogRecursionGuard recursion_guard;
-#endif
 
   const auto now = std::chrono::system_clock::now();
   const auto timestamp_ms =
@@ -266,28 +227,27 @@ JsonConsoleLogger::vlog(LogLevel level, std::string_view fmt,
   // TODO(mm): this is a JSON envelope around the existing printf-style log
   // message. Should be a structured-field logging API once real user workflows
   // identify which fields need first-class filtering.
-  FormatBuf message(log_storage);
-  message.vformat(fmt, args);
+  std::string message;
+  std::vformat_to(std::back_inserter(message), fmt, args);
 
   std::string buf;
   json::Writer(buf).object([&](json::Writer &w) {
     w.field("timestamp_ms", static_cast<std::int64_t>(timestamp_ms));
     w.field("level", log_level_to_string(level));
     w.field("target", source_target(loc.file_name()));
-    w.field("message", message.text());
+    w.field("message", message);
     w.object_field("fields", [&](json::Writer &w) {
       w.field("file", detail::source_basename(loc.file_name()));
       w.field("line", static_cast<std::int64_t>(loc.line()));
     });
   });
-  buf += '\n';
+  std::format_to(std::back_inserter(buf), "\n");
 
   std::osyncstream(std::cerr) << buf;
 }
-// NOLINTEND(bugprone-exception-escape)
 
 void
-JsonConsoleLogger::flush() noexcept
+JsonConsoleLogger::flush()
 {
   std::cerr.flush();
 }

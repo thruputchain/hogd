@@ -396,14 +396,14 @@ TEST_F(EventRpcTest, CommitLogsOneSummaryIncludingCollectedValues)
   public:
     void vlog(LogLevel level, std::string_view fmt,
               const std::source_location & /*location*/,
-              std::format_args args) noexcept override
+              std::format_args args) override
     {
       std::scoped_lock lock(mutex);
       if (level == LogLevel::kInfo) {
         lines.push_back(std::vformat(fmt, args));
       }
     }
-    void flush() noexcept override {}
+    void flush() override {}
     std::mutex mutex;
     std::vector<std::string> lines;
   };

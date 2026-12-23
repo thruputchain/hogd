@@ -49,12 +49,13 @@ TEST(LogTest, PanicReportsWithoutAllocating)
 #if HOGD_SANITIZER_OWNS_OPERATOR_NEW
   GTEST_SKIP() << "the sanitizer runtime owns operator new";
 #else
+  static constexpr char kMessage[] = "panic while allocation fails";
   X23_EXPECT_DEATH(
       {
         test::ScopedAllocationFailure fail_next_allocation(0);
-        panic("panic while allocation fails");
+        panic{kMessage};
       },
-      "panic while allocation fails");
+      kMessage);
 #endif
 }
 
