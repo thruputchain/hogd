@@ -38,6 +38,9 @@ minutes = 0
 crate = "thruput-exn"
 minutes = 0
 [[allow.package]]
+crate = "thruput-interface-discovery-if"
+minutes = 0
+[[allow.package]]
 crate = "thruput-macros"
 minutes = 0
 [[allow.package]]
@@ -60,6 +63,12 @@ crate = "thruput-sys"
 minutes = 0
 [[allow.package]]
 crate = "thruput-syscall"
+minutes = 0
+[[allow.package]]
+crate = "thruput-token-if"
+minutes = 0
+[[allow.package]]
+crate = "thruput-token-permit-if"
 minutes = 0
 [[allow.package]]
 crate = "thruput-trace"

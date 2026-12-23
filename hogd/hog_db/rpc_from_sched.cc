@@ -8,7 +8,6 @@
 #include <mutex>
 #include <optional>
 #include <span>
-#include <sys/socket.h>
 #include <utility>
 
 // generated x23 headers
@@ -32,7 +31,6 @@
 #include "types.hh"
 
 #include "hogd/base/log.h"
-#include "hogd/base/status.h"
 #include "hogd/base/types.h"
 #include "hogd/base/xdr_util.h" // IWYU pragma: keep
 #include "hogd/container/merkle/hex_array.h"
@@ -86,8 +84,8 @@ HogDbSchedRpc::dbsched_get_native_token_ages(
       continue;
     }
 
-    // BalanceLock creates the age with the first balance. Startup
-    // reconciliation checks that both records exist before serving reads.
+    // Each balance has a matching age record. Startup reconciliation checks
+    // that both records exist before serving reads.
     if (status.error() == HogDbCode::kNotFound) {
       ret.emplace_back(DbSchedResult::DbSchedResultUnfunded);
       continue;
@@ -199,23 +197,24 @@ HogDbSchedRpc::commit_block(BlockID id, ConsensusValue value,
   {
     RPCContext::CommitPublicationGuard publication_guard(ctx_, id);
 
+    // Once btx->get().commit() begins mutating live RAMDB state (and
+    // CommitPublicationGuard invalidates sibling blocks), any apply, invariant,
+    // tip-update, or sync failure leaves live memory diverged from durable disk
+    // state. Fail-stop so readers cannot observe non-durable state.
     HogDbStatus<void> ret = btx->get().commit();
     if (!ret) {
-      // Cleanup the block tx if commit failed.
-      return ret.error();
+      panic("failed to apply block {} to RAMDB: {}", id, ret.error());
     }
 
     if (!ctx_.get_db().check_invariants()) {
-      error("invariants check failed!!!");
-      // TODO(geoff): Figure out if there's a way to rollback the block tx,
-      // in ramdb; otherwise, the state is in some kind of corrupted version
-      // where some core invariant is violated.
-      return HogDbError(HogDbCode::kInternal);
+      panic("invariants check failed after applying block {}", id);
     }
 
     ret = ctx_.update_dbtip(id, std::move(value), db_hash);
-    if (!ret)
-      return ret.error();
+    if (!ret) {
+      panic("failed to update DbTip after applying block {}: {}", id,
+            ret.error());
+    }
   }
 
   // persist everything to the ramdb. Writes have quiesced here (sync()'s
@@ -226,8 +225,9 @@ HogDbSchedRpc::commit_block(BlockID id, ConsensusValue value,
   HogDbStatus<uint64_t> lsn = ctx_.get_db().snapshot_recommended()
                                   ? ctx_.get_db().commit_and_snapshot()
                                   : ctx_.get_db().commit();
-  if (!lsn)
-    return lsn.error();
+  if (!lsn) {
+    panic("failed to sync committed block {}: {}", id, lsn.error());
+  }
 
   DbTip committed_tip = ctx_.get_tip();
   auto committed_txs_hash = committed_tip.value.proposal_header.txs_hash;
@@ -350,19 +350,6 @@ HogDbSchedRpc::dbsched_close_snapshot(BlockID id) // NOLINT
                                 ctx_.get_tip().default_wallet);
   return ret;
 }
-
-namespace {
-
-template<typename T> requires std::is_trivially_copyable_v<T>
-inline ErrnoStatus<void>
-sys_getsockname(int sockfd, T &val)
-{
-  socklen_t len = sizeof(val); // NOLINT(misc-include-cleaner)
-  return make_errno_status<void>(
-      getsockname(sockfd, reinterpret_cast<sockaddr *>(&val), &len));
-}
-
-} // namespace
 
 x23::Async<DbSchedResult>
 HogDbSchedRpc::dbsched_load_genesis_configuration(
@@ -528,6 +515,23 @@ HogDbSchedRpc::dbsched_load_genesis_configuration(
         }
       });
   if (failure) {
+    co_return DbSchedResult::DbSchedResultError;
+  }
+
+  // The root must pass ordinary transaction admission before its first
+  // invocation can mint tokens. Install the balance and its matching age
+  // together, as BalanceLock does for accounts created by transactions.
+  if (auto r =
+          ctx_.get_db().write_address_balance(kGenesisRootContractAddress, 0);
+      !r) {
+    error("failed to write genesis root balance: {}", r.error());
+    co_return DbSchedResult::DbSchedResultError;
+  }
+  NativeTokenAge root_age{};
+  root_age.address = kGenesisRootContractAddress;
+  if (auto r = ctx_.get_db().write_address_average_native_token_age(root_age);
+      !r) {
+    error("failed to write genesis root native-token age: {}", r.error());
     co_return DbSchedResult::DbSchedResultError;
   }
 

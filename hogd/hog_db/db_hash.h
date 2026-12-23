@@ -65,15 +65,4 @@ lthash_remove_item(LtHash16 &hash, std::span<const std::byte> key, uint8_t type,
   hash.remove(key, type, value);
 }
 
-inline void
-replace_known_item(LtHash16 &hash, HogDbDAO &db, std::span<const std::byte> key,
-                   uint8_t type, std::span<const std::byte> new_value)
-{
-  auto before = db.get_ramdb().get(key);
-  if (before.has_value()) {
-    lthash_remove_item(hash, key, before->type, before->value);
-  }
-  lthash_add_item(hash, key, type, new_value);
-}
-
 } // namespace hogd

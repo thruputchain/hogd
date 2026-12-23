@@ -52,7 +52,8 @@ public:
       LocalBootstrapConfig const &bootstrap_config,
       std::optional<std::filesystem::path> const &data_dir = std::nullopt,
       NetworkHash network_hash = {},
-      std::size_t ramdb_bytes = kDefaultRamDbBytes);
+      std::size_t ramdb_bytes = kDefaultRamDbBytes,
+      RamdbBackend storage_engine = RustRamdb::default_backend());
   ~HogDevnodeNode();
 
   HogDevnodeNode(HogDevnodeNode const &) = delete;
@@ -135,6 +136,7 @@ private:
   std::optional<std::filesystem::path> data_dir_;
   LocalBootstrapConfig bootstrap_config_;
   const std::size_t ramdb_bytes_;
+  const RamdbBackend storage_engine_;
   GenesisConfiguration genesis_configuration_;
   std::vector<BootstrapAccountMetadata> bootstrap_accounts_;
   bool recovered_existing_chain_ = false;
