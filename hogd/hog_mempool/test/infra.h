@@ -285,6 +285,8 @@ public:
     return get_db().read_nnint128(key);
   }
 
+  RPCContext &db_context() { return *ctx_; }
+
   // This getter is used by [auth_test.cc].
   MempoolCoordinatorRpc &mempool_coord_rpc()
   {
