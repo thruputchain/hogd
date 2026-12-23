@@ -27,8 +27,9 @@ namespace {
 
 struct GenerateOptions {
   hogd::HostedBootstrapGeneratorConfig config;
-  std::filesystem::path genesis_out;
-  std::filesystem::path metadata_out;
+  std::optional<std::filesystem::path> genesis_out;
+  std::optional<std::filesystem::path> metadata_out;
+  std::optional<std::filesystem::path> coordinator_out;
   std::vector<std::filesystem::path> contract_artifact_directories;
 };
 
@@ -56,7 +57,7 @@ Generate hosted devnet bootstrap genesis and metadata without starting services.
 
 Options:
   --network-hash <base58>        32-byte network hash [default: all zeroes]
-  --dev-accounts <count>         Native dev accounts to fund (16 total with faucet)
+  --dev-accounts <count>         Native dev accounts to fund
                                  [default: 10]
   --dev-account-seed <seed>      Seed phrase for deterministic dev accounts
                                  [default: thruput-dev-accounts]
@@ -64,8 +65,9 @@ Options:
                                  [default: 1000000000]
   --faucet-public-key <base58>   Dedicated faucet Ed25519 public key
   --faucet-tokens <tokens>       Initial storage-token balance for the faucet
-  --genesis-out <path>           Output JSON-XDR genesis configuration
-  --metadata-out <path>          Output hosted bootstrap metadata
+  --coordinator-out <path>       Single file for coordinator (all transactions)
+  --genesis-out <path>           Chuckd genesis (requires --metadata-out)
+  --metadata-out <path>          Chuckd metadata (16 accounts including faucet)
   --contract-artifacts-dir <dir> Search this directory before default contract
                                  artifact locations. May be repeated.
   --version                      Print version
@@ -171,6 +173,14 @@ parse_generate_args(int argc, char *argv[])
       }
       continue;
     }
+    if (arg == "--coordinator-out" && i + 1 < argc) {
+      options.coordinator_out.emplace(argv[++i]);
+      if (options.coordinator_out->empty()) {
+        hogd::arg_error("--coordinator-out path must not be empty", argv,
+                        usage);
+      }
+      continue;
+    }
     if (arg == "--genesis-out" && i + 1 < argc) {
       options.genesis_out = std::filesystem::path(argv[++i]);
       continue;
@@ -192,12 +202,6 @@ parse_generate_args(int argc, char *argv[])
     usage(argv);
   }
 
-  if (options.genesis_out.empty()) {
-    hogd::arg_error("--genesis-out is required", argv, usage);
-  }
-  if (options.metadata_out.empty()) {
-    hogd::arg_error("--metadata-out is required", argv, usage);
-  }
   if (faucet_public_key.has_value() != faucet_tokens.has_value()) {
     hogd::arg_error(
         "--faucet-public-key and --faucet-tokens must be specified together",
@@ -242,8 +246,24 @@ main(int argc, char *argv[]) // NOLINT(bugprone-exception-escape)
   try {
     hogd::set_contract_artifact_directories(
         options.contract_artifact_directories);
-    hogd::write_hosted_bootstrap_artifact(options.config, options.genesis_out,
-                                          options.metadata_out);
+    if (options.coordinator_out) {
+      if (options.genesis_out || options.metadata_out) {
+        hogd::arg_error(
+            "--coordinator-out replaces --genesis-out and --metadata-out", argv,
+            usage);
+      }
+      options.config.write_coordinator_genesis(*options.coordinator_out);
+    }
+    else if (options.genesis_out && options.metadata_out) {
+      hogd::write_hosted_bootstrap_artifact(options.config,
+                                            *options.genesis_out,
+                                            *options.metadata_out);
+    }
+    else {
+      hogd::arg_error(
+          "specify --coordinator-out or both --genesis-out and --metadata-out",
+          argv, usage);
+    }
     return EXIT_SUCCESS;
   } catch (const std::exception &error) {
     hogd::error("hog-hosted-bootstrap generate failed: {}", error.what());

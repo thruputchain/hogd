@@ -25,13 +25,20 @@
 #include "hogd/base/cleanup.h"
 #include "hogd/base/json.h"
 #include "hogd/base/network_config_params.h"
+#include "hogd/base/network_hash.h"
+#include "hogd/base/string.h"
+#include "hogd/crypto/crypto.h"
 #include "hogd/devnode/bootstrap_accounts.h"
 #include "hogd/devnode/hosted_bootstrap_generator.h"
 #include "hogd/devnode/manifest_hex.h"
 #include "hogd/genesis/genesis_configuration.h"
 #include "hogd/init.h"
+#include "hogd/storage_cost/storage_cost_model.h"
+#include "hogd/version.h"
+#include "hogd/xdr/protocol_token.h"
 #include "network_config.hh"
 #include "types.hh"
+#include "x23/serialize.h"
 
 #ifndef HOG_HOSTED_BOOTSTRAP_BINARY
 #error "HOG_HOSTED_BOOTSTRAP_BINARY must be defined by CMake"
@@ -444,6 +451,124 @@ TEST(HostedBootstrapGenerator, CliGeneratesExplicitFaucetWallet)
   EXPECT_EQ(require_string(
                 require_field(require_field(*metadata, "faucet"), "publicKey")),
             encode_base58(faucet_public_key));
+}
+
+TEST(HostedBootstrapGenerator, CoordinatorIncludesEveryCeremonyTransaction)
+{
+  const auto dir = unique_test_dir("coordinator");
+  Defer cleanup([&] {
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+  });
+  const auto path = dir / "input.json";
+  NetworkHash network{};
+  network.back() = 1;
+  const BootstrapAccountConfig accounts{.count = 16, .seed = "hosted-test"};
+  const auto faucet =
+      derive_bootstrap_account_keypair("independent-faucet", 0).first;
+  constexpr std::uint64_t kFaucetTokens = 456789;
+  std::vector<std::string> args{
+      "generate",
+      "--coordinator-out",
+      path.string(),
+      "--network-hash",
+      format_network_hash(network),
+      "--faucet-public-key",
+      encode_base58(faucet),
+      "--faucet-tokens",
+      std::to_string(kFaucetTokens),
+      "--dev-accounts",
+      std::to_string(accounts.count),
+      "--dev-account-seed",
+      accounts.seed,
+  };
+  const int status = run_hosted_bootstrap(args);
+  ASSERT_TRUE(WIFEXITED(status));
+  ASSERT_EQ(WEXITSTATUS(status), EXIT_SUCCESS);
+  const auto contents = read_text_file(path);
+  const auto input = json::parse(contents);
+  ASSERT_TRUE(input.has_value()) << input.error().message;
+  EXPECT_EQ(require_string(require_field(*input, "kind")),
+            "hosted-coordinator-genesis");
+  EXPECT_EQ(require_field(*input, "schemaVersion").as_integer(), 1);
+  EXPECT_EQ(require_string(require_field(*input, "networkHash")),
+            format_network_hash(network));
+  EXPECT_EQ(require_string(require_field(*input, "protocol")),
+            protocol_text(version::kHogdProtocol()));
+  EXPECT_EQ(require_field(*input, "bootstrapAccounts").as_array().size(),
+            accounts.count);
+  EXPECT_EQ(require_string(
+                require_field(require_field(*input, "faucet"), "publicKey")),
+            encode_base58(faucet));
+
+  GenesisConfigurationBuilder builder;
+  append_bootstrap_accounts(builder, accounts);
+  builder.add_account_allocation(derive_bootstrap_account_address(faucet),
+                                 kFaucetTokens);
+  const auto model = StorageCostModel::default_cost_model();
+  const auto genesis =
+      builder.build(network, model, *load_stock_genesis_root_contract(),
+                    stock_network_config());
+  const auto ceremony = builder.make_genesis_ceremony_transactions(model);
+  const auto as_hex = [](const auto &value) {
+    const auto bytes = x23::serialize(value);
+    return encode_hex(std::as_bytes(std::span(bytes.data(), bytes.size())));
+  };
+  EXPECT_EQ(require_string(require_field(*input, "genesisConfigXdr")),
+            as_hex(genesis));
+  const auto txs =
+      require_field(*input, "initializationTransactions").as_array();
+  ASSERT_GT(txs.size(), 1U);
+  ASSERT_EQ(txs.size(), ceremony.size());
+  for (std::size_t i = 0; i < txs.size(); ++i) {
+    const auto &tx = ceremony[i];
+    EXPECT_EQ(require_field(txs[i], "index").as_integer(),
+              static_cast<std::int64_t>(i));
+    EXPECT_EQ(require_string(require_field(txs[i], "xdr")), as_hex(tx));
+    EXPECT_EQ(require_string(require_field(txs[i], "hash")),
+              encode_base58(sha256(tx.tx)));
+  }
+
+  const int rerun = run_hosted_bootstrap(args);
+  ASSERT_TRUE(WIFEXITED(rerun));
+  ASSERT_EQ(WEXITSTATUS(rerun), EXIT_SUCCESS);
+  args.insert(args.end(), {"--dev-account-tokens", "12345"});
+  const int changed = run_hosted_bootstrap(args);
+  ASSERT_TRUE(WIFEXITED(changed));
+  EXPECT_NE(WEXITSTATUS(changed), EXIT_SUCCESS);
+  EXPECT_EQ(read_text_file(path), contents);
+}
+
+TEST(HostedBootstrapGenerator, RejectsIncompleteOrMixedOutputsBeforeWriting)
+{
+  const auto dir = unique_test_dir("mixed-outputs");
+  Defer cleanup([&] {
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+  });
+  const auto reject = [&](const std::vector<std::string> &args) {
+    const int status = run_hosted_bootstrap(args);
+    ASSERT_TRUE(WIFEXITED(status));
+    EXPECT_EQ(WEXITSTATUS(status), EXIT_FAILURE);
+    EXPECT_FALSE(std::filesystem::exists(dir));
+  };
+  const auto input = (dir / "input.json").string();
+  const auto genesis = (dir / "genesis.json").string();
+  const auto metadata = (dir / "metadata.json").string();
+  reject({"generate"});
+  reject({"generate", "--genesis-out", genesis});
+  reject({"generate", "--metadata-out", metadata});
+  reject({"generate", "--coordinator-out", input, "--genesis-out", genesis});
+  reject({"generate", "--coordinator-out", input, "--metadata-out", metadata});
+  reject({
+      "generate",
+      "--genesis-out",
+      genesis,
+      "--metadata-out",
+      metadata,
+      "--coordinator-out",
+      input,
+  });
 }
 
 TEST(HostedBootstrapGenerator, AllowsZeroBootstrapAccounts)

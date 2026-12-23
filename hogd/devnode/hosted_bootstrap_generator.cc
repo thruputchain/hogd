@@ -231,17 +231,29 @@ build_genesis_json(GenesisConfiguration const &genesis)
   return buffer;
 }
 
+enum class HostedFormat { kChuckd, kCoordinator };
+
 std::string
 build_metadata_json(HostedBootstrapGeneratorConfig const &config,
-                    HostedBootstrapArtifact const &artifact)
+                    HostedBootstrapArtifact const &artifact,
+                    HostedFormat format)
 {
   const StorageCostModel storage_cost_model(
       artifact.genesis_configuration.storage_cost_model);
 
   std::string buffer;
   json::Writer(buffer).object([&](json::Writer &w) {
-    w.field("schemaVersion", std::int64_t{3});
-    w.field("kind", "hog-hosted-bootstrap");
+    if (format == HostedFormat::kCoordinator) {
+      w.field("schemaVersion", std::int64_t{1});
+      w.field("kind", "hosted-coordinator-genesis");
+      const auto bytes = x23::serialize(artifact.genesis_configuration);
+      w.field("genesisConfigXdr",
+              xdr_hex(std::as_bytes(std::span(bytes.data(), bytes.size()))));
+    }
+    else {
+      w.field("schemaVersion", std::int64_t{3});
+      w.field("kind", "hog-hosted-bootstrap");
+    }
     w.field("networkHash", format_network_hash(config.network_hash));
     w.field("protocol", protocol_text(version::kHogdProtocol()));
     w.object_field("bootstrapConfig", [&](json::Writer &w) {
@@ -405,10 +417,8 @@ write_file_if_absent_or_same(std::filesystem::path const &path,
   write_file_atomically(path, contents);
 }
 
-} // namespace
-
 HostedBootstrapArtifact
-build_hosted_bootstrap_artifact(HostedBootstrapGeneratorConfig const &config)
+build_ceremony(HostedBootstrapGeneratorConfig const &config)
 {
   if (config.bootstrap_config.seed.empty()) {
     throw std::runtime_error(
@@ -469,14 +479,7 @@ build_hosted_bootstrap_artifact(HostedBootstrapGeneratorConfig const &config)
         "native token supply");
   }
 
-  // The hosted coordinator verifies a single-transaction ceremony commitment.
-  if (initialization_txs->size() != 1) {
-    throw std::runtime_error(
-        "hosted bootstrap allocations exceed the single-transaction ceremony "
-        "limit; reduce the dev account count");
-  }
-
-  HostedBootstrapArtifact artifact{
+  return HostedBootstrapArtifact{
       .genesis_configuration =
           builder.build(config.network_hash, cost_model,
                         *load_stock_genesis_root_contract(),
@@ -485,8 +488,33 @@ build_hosted_bootstrap_artifact(HostedBootstrapGeneratorConfig const &config)
       .accounts = std::move(accounts),
       .faucet = std::move(faucet),
   };
+}
+
+} // namespace
+
+void
+HostedBootstrapGeneratorConfig::write_coordinator_genesis(
+    std::filesystem::path const &path) const
+{
+  const auto artifact = build_ceremony(*this);
+  write_file_if_absent_or_same(path,
+                               build_metadata_json(*this, artifact,
+                                                   HostedFormat::kCoordinator));
+}
+
+HostedBootstrapArtifact
+build_hosted_bootstrap_artifact(HostedBootstrapGeneratorConfig const &config)
+{
+  auto artifact = build_ceremony(config);
+  // Chuckd verifies a single-transaction ceremony commitment.
+  if (artifact.initialization_txs.size() != 1) {
+    throw std::runtime_error(
+        "hosted bootstrap allocations exceed the single-transaction ceremony "
+        "limit; reduce the dev account count");
+  }
   artifact.genesis_json = build_genesis_json(artifact.genesis_configuration);
-  artifact.metadata_json = build_metadata_json(config, artifact);
+  artifact.metadata_json =
+      build_metadata_json(config, artifact, HostedFormat::kChuckd);
   return artifact;
 }
 
