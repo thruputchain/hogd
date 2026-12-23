@@ -139,15 +139,20 @@ constexpr StorageCostModel kTestCostModel =
 
 // Helper to create a dummy LockContext for testing
 inline LockContext
-make_dummy_context(ValueArena *arena = nullptr)
+make_dummy_context(ValueArena &arena)
 {
   // These are never dereferenced in most lock implementations
   static HogDbDAO *dummy_dao = nullptr;
   static ItemKey dummy_key = make_item_key(make_address(0), 0);
-  // Stands in for BlockTX's lock-map arena; never reset.
+  return LockContext(dummy_dao, 0, dummy_key, &kTestCostModel, nullptr, &arena);
+}
+
+// With an arena that stands in for BlockTX's lock-map arena; never reset.
+inline LockContext
+make_dummy_context()
+{
   static ValueArena shared_arena;
-  return LockContext(dummy_dao, 0, dummy_key, &kTestCostModel, nullptr,
-                     arena != nullptr ? arena : &shared_arena);
+  return make_dummy_context(shared_arena);
 }
 
 inline LockContext
@@ -1345,13 +1350,11 @@ TEST(ItemLockTest, ConcurrentNonexclusiveCommitSingleFinalizer)
   }
 }
 
-// An uncommitted bytestring lock keeps its bytes on the heap, so rolling a
-// write back frees them instead of leaving them in the block's arena: a
-// write/revert loop must not grow the arena.
+// Rolling back an uncommitted bytestring write allocates nothing in the arena.
 TEST(ItemLockTest, BytestringRollbackAllocatesNothingInTheArena)
 {
   ValueArena arena;
-  auto ctx = make_dummy_context(&arena);
+  auto ctx = make_dummy_context(arena);
   ItemLock lock(0);
   auto change = make_bytestring_change(std::vector<uint8_t>(1000, 7));
 
@@ -1368,7 +1371,7 @@ TEST(ItemLockTest, BytestringRollbackAllocatesNothingInTheArena)
 TEST(ItemLockTest, BytestringCommitCopiesTheBytesIntoTheArenaOnce)
 {
   ValueArena arena;
-  auto ctx = make_dummy_context(&arena);
+  auto ctx = make_dummy_context(arena);
   ItemLock lock(0);
   auto change = make_bytestring_change(std::vector<uint8_t>(1000, 7));
   ASSERT_TRUE(lock.try_atomic_change_lock(nullptr, &change, ctx).has_value());
@@ -1396,7 +1399,7 @@ TEST(ItemLockTest, ConcurrentBytestringCommitSingleFinalizer)
 
   for (size_t attempt = 0; attempt < kAttempts; ++attempt) {
     ValueArena arena;
-    auto ctx = make_dummy_context(&arena);
+    auto ctx = make_dummy_context(arena);
     ItemLock lock(0);
 
     auto change = make_bytestring_change(value);

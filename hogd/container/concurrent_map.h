@@ -433,8 +433,7 @@ private:
   using group_sizes_t = std::vector<std::atomic<uint32_t>>;
 
   // The memory behind a map: the bucket-head array, its entry counts, the
-  // bump allocator that owns every value bucket, and the arena for what the
-  // values own.
+  // bump allocator that owns every value bucket, and the values' arena.
   struct Storage {
     bucket_array_t buckets;
     group_sizes_t group_sizes;

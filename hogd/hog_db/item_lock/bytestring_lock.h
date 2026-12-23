@@ -29,14 +29,13 @@ public:
     }
   }
 
-  // On the lock's first commit, ItemLock copies the committing change's bytes,
-  // which match the lock's, into the block's arena, without its mutex held...
+  // Copies the committing change's bytes, which match the lock's, into the
+  // block's arena. ItemLock calls it without its mutex held.
   static std::span<const std::byte>
   copy_for_publication(const Bytes &change, const LockContext &ctx);
 
-  // ...then switches the lock to that copy under its mutex, before readers
-  // stop taking it. Returns the owned copy for the caller to free once it has
-  // released the mutex; afterwards the lock owns nothing.
+  // Switches to the arena copy under ItemLock's mutex, before readers stop
+  // taking it, and returns the owned copy for the caller to free.
   std::unique_ptr<std::byte[]> publish(std::span<const std::byte> committed)
   {
     bytestring_ = committed;

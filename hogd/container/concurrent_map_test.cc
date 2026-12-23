@@ -880,6 +880,53 @@ TEST(ConcurrentMap, SkipDestructorsReusesMultipleAllocatorRegions)
   EXPECT_EQ(skipped_destroy_count.load(std::memory_order_relaxed), 0);
 }
 
+namespace {
+
+// Keeps its state in the map's arena, so it needs no destructor.
+struct ArenaOwningValue {
+  std::span<const std::byte> bytes;
+};
+
+} // namespace
+
+// Values keep state in the map's arena for as long as the map lives, and a map
+// that reuses the storage starts from a reset arena.
+TEST(ConcurrentMap, ValuesKeepStateInTheMapsArena)
+{
+  using map_t = ConcurrentMap<int, ArenaOwningValue, IntHasher,
+                              ValueDisposal::kSkipDestructors>;
+  constexpr int kEntries = 1000;
+  const std::byte *first_allocation = nullptr;
+  for (int round = 0; round < 2; round++) {
+    map_t map(1024);
+    for (int i = 0; i < kEntries; i++) {
+      std::vector<std::byte> src(1 + (i % 50),
+                                 static_cast<std::byte>(i + round));
+      auto bytes = map.value_arena().alloc_copy(src);
+      if (i == 0) {
+        if (round == 0) {
+          first_allocation = bytes.data();
+        }
+        else {
+          EXPECT_EQ(bytes.data(), first_allocation);
+        }
+      }
+      ASSERT_NE(map.insert_or_get(i, ArenaOwningValue{bytes}), nullptr);
+    }
+    std::atomic<int> visited{0};
+    map.for_each_parallel_destructive(
+        [&](std::pair<const int &, ArenaOwningValue &> kv) {
+          const auto &bytes = kv.second.bytes;
+          EXPECT_EQ(bytes.size(), 1 + (kv.first % 50));
+          for (auto b : bytes) {
+            EXPECT_EQ(b, static_cast<std::byte>(kv.first + round));
+          }
+          visited.fetch_add(1, std::memory_order_relaxed);
+        });
+    EXPECT_EQ(visited.load(), kEntries);
+  }
+}
+
 } // namespace hogd
 
 int

@@ -45,11 +45,8 @@ snapshot_cost_transform(int128_t local_cost, int128_t snapshot_cost,
   return std::max<int128_t>(local_cost - snapshot_cost, 0);
 }
 
-// Lock contents that own memory until the lock's first commit and then move it
-// into the block's arena (e.g. BytestringLock): copy_for_publication() makes
-// the arena copy without lock_ held, and publish() switches to it under lock_,
-// before the lock is published to readers that do not take lock_, returning
-// what the contents owned for the caller to free.
+// Lock contents that move what they own into the block's arena on the lock's
+// first commit (see BytestringLock::copy_for_publication() and publish()).
 template<typename Contents>
 concept publishes_on_commit =
     requires(Contents &contents, const typename Contents::change_type &change,
