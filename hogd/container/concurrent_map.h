@@ -129,8 +129,7 @@ public:
     }
   }
 
-  // Counts a new entry in group_size before publishing it, so whoever can see
-  // an entry also sees it counted.
+  // Adds one to group_size if this call inserts the entry.
   template<typename Allocator, typename... Args>
   requires std::constructible_from<Value, Args...>
   static Value *insert(std::atomic<value_bucket_t *> *scan_ptr,
@@ -156,7 +155,6 @@ public:
           new (new_value_bucket)
               value_bucket_t{key, std::forward<Args>(args)...};
           // NOLINTEND(bugprone-use-after-move)
-          group_size.fetch_add(1, std::memory_order_relaxed);
         }
         assert(KeyEqual{}(new_value_bucket->key_, key));
 
@@ -164,6 +162,7 @@ public:
                                               new_value_bucket,
                                               std::memory_order_release,
                                               std::memory_order_acquire)) {
+          group_size.fetch_add(1, std::memory_order_relaxed);
           return &new_value_bucket->value_;
         }
 
@@ -179,7 +178,6 @@ public:
       if (KeyEqual{}(next_value_bucket->key_, key)) {
         if (new_value_bucket) {
           new_value_bucket->~value_bucket_t();
-          group_size.fetch_sub(1, std::memory_order_relaxed);
         }
         return &next_value_bucket->value_;
       }
