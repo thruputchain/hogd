@@ -204,18 +204,9 @@ HogDbDAO::read_address_average_native_token_age(const Address &addr)
   if (!raw)
     return raw.error();
 
-  // The key already identifies the address, so the value persists only the
-  // trailing fields (num_native_tokens || average_ages) and the address is
-  // reconstructed from the key -- see write_address_average_native_token_age.
-  // Storing the address in the value too was redundant and could drift from the
-  // key on untrusted on-disk state (the RAMDB log CRC is unkeyed and
-  // kNativeTokenAge rows are excluded from the consensus db_hash), which
-  // crashed the scheduler's CHECK_EQ(age.address, account) (issue #3812).
-  //
-  // Only this address-less layout is accepted; a value of any other size is
-  // corruption. address is NativeTokenAge's first XDR field, so splicing the
-  // stored fields after the key address reproduces the full struct encoding,
-  // which decodes with the key as the authoritative address.
+  // The value holds the fields after the address, which comes from the key
+  // (see the static_asserts above write_address_average_native_token_age).
+  // A value of any other size is corruption.
   constexpr size_t kFullSize = x23::detail::size_of_fixed<NativeTokenAge>();
   constexpr size_t kValueSize = kFullSize - kAddressSize;
 
@@ -422,11 +413,7 @@ HogDbDAO::write_address_average_native_token_age(const NativeTokenAge &age)
 {
   auto key = make_address_key(age.address, Prefix::kNativeTokenAge);
   auto before_item = get_before_item(key);
-  // The key already encodes the address, so persist only the trailing fields
-  // (num_native_tokens || average_ages) and drop the redundant embedded copy
-  // that could otherwise drift from the key (issue #3812). address is
-  // NativeTokenAge's first XDR field; read_address_average_native_token_age
-  // reconstructs it from the key.
+  // The key holds the address, so the value holds only the fields after it.
   auto buf = x23::serialize(age);
   auto value = std::span(buf).subspan(kAddressSize);
   auto ret = db_.put(std::as_bytes(std::span(key)), kNativeTokenAgeRow,
@@ -903,6 +890,39 @@ HogDbDAO::apply(ChangeSet &changes, WorkerPool &pool)
         }
       }
     }
+  }
+
+  if (db_.is_rust()) {
+    std::vector<std::vector<std::optional<HogDbStatus<DBItem>>>> befores;
+    if constexpr (is_debug_build()) {
+      if (!invariants_.empty()) {
+        befores.reserve(vecs.size());
+        for (const auto &vec : vecs) {
+          std::vector<std::optional<HogDbStatus<DBItem>>> part_befores;
+          part_befores.reserve(vec.size());
+          for (const auto &change : vec) {
+            part_befores.push_back(get_before_item(change.key()));
+          }
+          befores.push_back(std::move(part_befores));
+        }
+      }
+    }
+
+    auto res = db_.apply_partitions(vecs, pool);
+    if (!res) {
+      return res.error();
+    }
+
+    if constexpr (is_debug_build()) {
+      if (!invariants_.empty()) {
+        for (size_t pi = 0; pi < vecs.size(); ++pi) {
+          for (size_t oi = 0; oi < vecs[pi].size(); ++oi) {
+            update_invariants_post(vecs[pi][oi].key(), befores[pi][oi]);
+          }
+        }
+      }
+    }
+    return {};
   }
 
   std::atomic<bool> had_error{false};

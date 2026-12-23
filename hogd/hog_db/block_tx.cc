@@ -1,6 +1,7 @@
 #include "hogd/hog_db/block_tx.h"
 
 #include <cassert>
+#include <cstddef>
 #include <exception>
 #include <mutex>
 #include <optional>
@@ -10,6 +11,7 @@
 #include "address_auth.hh"
 #include "auth_rpc.hh"
 #include "db_conflict.hh"
+#include "hogd/base/bits.h"
 #include "hogd/base/compiler.h"
 #include "hogd/base/log.h"
 #include "hogd/base/perthread.h"
@@ -413,6 +415,8 @@ BlockTX::commit(WorkerPool &pool)
         },
         pool);
 
+    contract_refcounts_.clear(pool);
+
     background_commit_worker_.submit_job(block_height_, std::move(key_changes),
                                          std::move(balance_deltas));
   } catch (const std::exception &e) {
@@ -474,47 +478,39 @@ BlockTX::stage_locks(ChangeSet &changes, WorkerPool &pool)
   std::mutex err_lock;
   HogDbStatus<void> status;
 
-  item_locks_.for_each_parallel_among_workers(
-      [&](std::pair<const ItemKey &, ItemLock &> v) {
-        if (!v.second.is_finalized()) {
-          return;
-        }
-        LockContext ctx = lock_context(v.first);
-        auto r = v.second.stage_committed_changes(ctx, changes);
-        if (!r) [[unlikely]] {
-          std::scoped_lock guard(err_lock);
-          status = r;
-        }
-      },
-      pool);
-
-  if (!status) {
-    return status;
-  }
-
-  addr_balance_locks_.for_each_parallel_among_workers(
-      [&](std::pair<const Address &, ItemLock &> v) {
-        if (!v.second.is_finalized()) {
-          return;
-        }
-        auto r = v.second.stage_committed_changes(
-            lock_context(make_address_balance_item_key(v.first)), changes);
-        if (!r) [[unlikely]] {
-          std::scoped_lock guard(err_lock);
-          status = r;
-        }
-      },
-      pool);
-
-  if (!status) {
-    return status;
-  }
-
-  contract_refcounts_.for_each_parallel_among_workers(
+  auto stage = [&](ItemLock &lock, const ItemKey &key) {
+    if (!lock.is_finalized()) {
+      return;
+    }
+    auto r = lock.stage_committed_changes(lock_context(key), changes);
+    if (!r) [[unlikely]] {
+      std::scoped_lock guard(err_lock);
+      status = r;
+    }
+  };
+  auto stage_item = [&](std::pair<const ItemKey &, ItemLock &> v) {
+    stage(v.second, v.first);
+  };
+  auto stage_balance = [&](std::pair<const Address &, ItemLock &> v) {
+    stage(v.second, make_address_balance_item_key(v.first));
+  };
+  auto stage_refcount =
       [&](std::pair<const SHA256Hash &, ContractRefcount &> v) {
         v.second.stage(v.first, changes);
-      },
-      pool);
+      };
+
+  // No two maps stage the same key, so their jobs can run together.
+  const size_t entries = item_locks_.size() + addr_balance_locks_.size() +
+                         contract_refcounts_.size();
+  // Entries differ in cost, so give each worker several jobs to balance them.
+  constexpr size_t kJobsPerWorker = 4;
+  const size_t entries_per_job =
+      divide_up(entries, kJobsPerWorker * pool.worker_count());
+  WorkerPool::JobScope scope(pool);
+  item_locks_.submit_for_each(scope, stage_item, entries_per_job);
+  addr_balance_locks_.submit_for_each(scope, stage_balance, entries_per_job);
+  contract_refcounts_.submit_for_each(scope, stage_refcount, entries_per_job);
+  scope.wait();
 
   return status;
 }

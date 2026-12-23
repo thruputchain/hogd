@@ -133,8 +133,9 @@ public:
       co_return;
     }
     // Both waits suspend rather than block a pool worker; see [Registration].
-    while (!initialized_waiters_.load()) {
-      co_await initialized_waiters_.wait(false);
+    InitState init_state;
+    while ((init_state = init_state_.load()) != InitState::kInitialized) {
+      co_await init_state_.wait(init_state);
     }
     std::ignore = co_await MempoolEventRpc::wait_for_registration();
     event_sched_client_ = std::make_unique<event_sched_client_t>(
@@ -175,11 +176,19 @@ public:
           CoordinatorRegistrationInvalidProtocol;
     }
 
-    // Only one coordinator is allowed to register with the mempool.
-    size_t expected_coordinators_registered = 0;
-    if (!num_coordinators_registered_.compare_exchange_strong(
-            /*expected=*/expected_coordinators_registered, /*desired=*/1,
-            /*order=*/std::memory_order_relaxed)) {
+    // Only one coordinator is allowed to register with the mempool. A duplicate
+    // waits out the first intro, and takes over if that one fails.
+    InitState prev_state;
+    while ((prev_state = init_state_.rmw([](InitState &state) {
+             const InitState prev = state;
+             if (state == InitState::kUninitialized) {
+               state = InitState::kInitializing;
+             }
+             return prev;
+           })) == InitState::kInitializing) {
+      co_await init_state_.wait(InitState::kInitializing);
+    }
+    if (prev_state == InitState::kInitialized) {
       co_return CoordinatorRegistrationOutcome::
           CoordinatorRegistrationAlreadyRegistered;
     }
@@ -189,7 +198,8 @@ public:
     try {
       co_await finish_init();
     } catch (...) {
-      num_coordinators_registered_.store(0, std::memory_order_relaxed);
+      init_state_.store(InitState::kUninitialized);
+      init_state_.broadcast(&default_threadpool());
       throw;
     }
     CHECK(initialized_.load(std::memory_order_acquire));
@@ -215,13 +225,13 @@ public:
   schedulercoord_propose_block(BlockID parent_id, ProposalContext context);
 
   x23::Async<SchedulerValidationResult>
-  schedulercoord_validate_block(BlockID parent_id, Proposal proposal);
+  schedulercoord_validate_block(BlockID parent_id,
+                                SchedulerValidationInput input);
+
+  x23::Async<void> schedulercoord_discard_block(BlockID block_id);
 
   x23::Async<SchedulerCommitOutcome>
   schedulercoord_commit_block(BlockID block_id, ConsensusValue value);
-
-  x23::Async<GenesisCeremonyResult>
-  schedulercoord_commit_genesis_ceremony(GenesisCeremonyRequest request);
 
   // Returns the db tip of the last committed block.
   x23::Async<SchedulerGetTipResult> schedcoord_get_tip()
@@ -314,7 +324,7 @@ public:
     // The database's height-0 notification reaches us through the auth server,
     // whose callback also takes commit_lock_.  Release that lock explicitly
     // before waiting, and do not acknowledge the genesis load until the
-    // downstream auth state is usable by the ceremony RPC.
+    // downstream auth state is ready for the first block.
     co_await wait_for_auth_data(/*expected_height=*/0);
     co_return ret;
   }
@@ -429,8 +439,7 @@ public:
   // the parent of the block they build or check, and commit takes
   // [nominated_block_cache_lock_] and closes the validation gate before the DB
   // commits the next height, so that height's auth data cannot arrive while
-  // they wait. The genesis ceremony waits without the nomination lock; that
-  // relies on there being a single ceremony.
+  // they wait.
   x23::Async<void> wait_for_auth_data(BlockHeight expected_height)
   {
     int64_t current_height;
@@ -577,6 +586,8 @@ private:
         SchedulerValidationOutcome::SchedulerValidationOK;
   };
 
+  enum class InitState { kUninitialized, kInitializing, kInitialized };
+
   x23::Async<void> finish_init()
   {
     coord_client_ =
@@ -656,8 +667,8 @@ private:
           return auth_data_changed(height, std::move(key_changes));
         },
         [this] { initialized_.store(true, std::memory_order_release); });
-    initialized_waiters_.store(true);
-    initialized_waiters_.broadcast(&default_threadpool());
+    init_state_.store(InitState::kInitialized);
+    init_state_.broadcast(&default_threadpool());
   }
 
   x23::Async<DbSchedResult> create_snapshot(BlockID prev_block_id,
@@ -742,10 +753,6 @@ private:
       const x23::DagDeps &txset_hash_deps);
   x23::Async<void> abandon_block(const PendingBlock &cache);
   x23::Async<JointCommitResult> commit_block(const PendingBlock &cache);
-
-  x23::Async<SchedulerCommitOutcome>
-  schedulercoord_commit_block_impl(BlockID block_id,
-                                   ConsensusValue expected_value);
 
   // Returns [SchedulerValidationOK], [SchedulerValidationInvalid], or
   // [SchedulerValidationExecutorFailed] when an executor could not run a tx.
@@ -924,11 +931,10 @@ private:
 
   std::atomic<ssize_t> pending_detached_coroutines_ = 0;
 
-  std::atomic<size_t> num_coordinators_registered_ = 0;
   std::atomic<bool> ready_ = false;
   x23::CoroFutex<bool> ready_waiters_{false};
   std::atomic<bool> initialized_ = false;
-  x23::CoroFutex<bool> initialized_waiters_{false};
+  x23::CoroFutex<InitState> init_state_{InitState::kUninitialized};
 
   std::chrono::steady_clock::time_point last_commit_ =
       std::chrono::steady_clock::now();

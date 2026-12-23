@@ -5,6 +5,7 @@
 #include <atomic>
 #include <bit>
 #include <chrono>
+#include <cstddef>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -43,18 +44,23 @@ TEST(ConcurrentMap, ValueBucketUsage)
 
   std::atomic<bucket_t *> value_bucket_ptr = nullptr;
   BumpAllocator<bucket_t> allocator;
+  std::atomic<uint32_t> size = 0;
 
-  bucket_t::insert(&value_bucket_ptr, allocator, std::vector<uint8_t>{1, 2, 3},
-                   4);
+  bucket_t::insert(&value_bucket_ptr, allocator, size,
+                   std::vector<uint8_t>{1, 2, 3}, 4);
 
-  bucket_t::insert(&value_bucket_ptr, allocator, std::vector<uint8_t>{1, 2}, 5);
-  bucket_t::insert(&value_bucket_ptr, allocator, std::vector<uint8_t>{1}, 6);
+  bucket_t::insert(&value_bucket_ptr, allocator, size,
+                   std::vector<uint8_t>{1, 2}, 5);
+  bucket_t::insert(&value_bucket_ptr, allocator, size, std::vector<uint8_t>{1},
+                   6);
 
   // double inserts don't change the data structure
-  bucket_t::insert(&value_bucket_ptr, allocator, std::vector<uint8_t>{1, 2}, 7);
-  bucket_t::insert(&value_bucket_ptr, allocator, std::vector<uint8_t>{1, 2, 3},
-                   8);
+  bucket_t::insert(&value_bucket_ptr, allocator, size,
+                   std::vector<uint8_t>{1, 2}, 7);
+  bucket_t::insert(&value_bucket_ptr, allocator, size,
+                   std::vector<uint8_t>{1, 2, 3}, 8);
 
+  EXPECT_EQ(size.load(), 3U);
   ASSERT_NE(value_bucket_ptr.load(), nullptr);
   ASSERT_EQ(value_bucket_ptr.load()->value_, 4);
   ASSERT_NE(value_bucket_ptr.load()->next_ptr_.load(), nullptr);
@@ -212,6 +218,47 @@ TEST(ConcurrentMap, ForEachParallelDestructive)
   ASSERT_TRUE(values.contains(8));
 }
 
+TEST(ConcurrentMap, SubmitForEachSizesJobsByEntries)
+{
+  using map_t = ConcurrentMap<uint64_t, int>;
+  constexpr size_t kGroup = map_t::kHeadsPerGroup;
+  // std::hash<uint64_t> is the identity, so a key is its bucket index.
+  const std::set<uint64_t> keys = {
+      0,          1,          kGroup - 1, // fills a job by itself
+      2 * kGroup, 3 * kGroup, 5 * kGroup, // three groups share a job
+      7 * kGroup,                         // the remainder
+  };
+  constexpr int kWorkers = 1;
+  WorkerPool pool(kWorkers);
+
+  // The second round's map recycles the first one's storage.
+  for (int round = 0; round < 2; ++round) {
+    map_t map(8 * kGroup);
+    EXPECT_EQ(map.size(), 0U);
+    for (uint64_t key : keys) {
+      map.insert_or_get(key, 0);
+      map.insert_or_get(key, 0);
+    }
+    EXPECT_EQ(map.size(), keys.size());
+
+    std::multiset<uint64_t> visited;
+    auto visit = [&visited](std::pair<const uint64_t &, int &> v) {
+      visited.insert(v.first);
+    };
+    // Hold the worker back so that every submitted job is still pending.
+    pool.adjust_workers(0);
+    WorkerPool::JobScope scope(pool);
+    map.submit_for_each(scope, visit, /*entries_per_job=*/3);
+    EXPECT_EQ(pool.pending_jobs(), 3U);
+    pool.adjust_workers(kWorkers);
+    scope.wait();
+    EXPECT_TRUE(std::ranges::equal(visited, keys));
+    while (pool.pending_jobs() != 0) {
+      std::this_thread::yield();
+    }
+  }
+}
+
 struct TsanPatternValue {
   explicit TsanPatternValue(uint64_t seed) : seed_(seed), inverse_(~seed)
   {
@@ -274,6 +321,7 @@ TEST(ConcurrentMap, InsertOrGetMissingAcquireTsanRace)
     for (auto &thread : threads) {
       thread.join();
     }
+    EXPECT_EQ(map.size(), 1U);
   }
 
   EXPECT_FALSE(observed_invalid.load(std::memory_order_relaxed));
