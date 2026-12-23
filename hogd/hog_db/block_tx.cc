@@ -242,6 +242,7 @@ try {
       }();
     }
     refcount = contract_refcounts_.insert_or_get(hash, *base);
+    has_contract_refcounts_.store(true, std::memory_order_relaxed);
   }
   CHECK_PTR(refcount);
   refcount->add(1);
@@ -508,7 +509,7 @@ BlockTX::stage_locks(ChangeSet &changes, WorkerPool &pool)
       },
       pool);
 
-  if (!status) {
+  if (!status || !has_contract_refcounts_.load(std::memory_order_relaxed)) {
     return status;
   }
 

@@ -174,6 +174,8 @@ private:
   ConcurrentMap<SHA256Hash, ContractRefcount, SipHash24Hasher,
                 ValueDisposal::kSkipDestructors>
       contract_refcounts_{1024};
+  // Most blocks deploy nothing; stage_locks then skips contract_refcounts_.
+  std::atomic<bool> has_contract_refcounts_{false};
   BackgroundCommitWorker &background_commit_worker_;
   BlockHeight block_height_;
   std::optional<ChangeSet> changeset_;
