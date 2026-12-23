@@ -42,11 +42,11 @@
 #include "hogd/base/rpc_server.h"
 #include "hogd/base/status.h"
 #include "hogd/base/types.h"
-#include "hogd/base/xdr_util.h"
 #include "hogd/crypto/crypto.h"
 #include "hogd/devnode/bootstrap_accounts.h"
 #include "hogd/devnode/bootstrap_manifest.h"
 #include "hogd/devnode/hog_devnode_tmp_dir.h"
+#include "hogd/genesis/genesis_block.h"
 #include "hogd/hog_auth/auth_server.h"
 #include "hogd/hog_auth/dbauth_client.h"
 #include "hogd/hog_db/hog_db_dao.h"
@@ -73,7 +73,6 @@
 #include "hogd/version.h"
 #include "hogd/xdr/indexer_payload_validation.h"
 #include "indexer.hh"
-#include "parallel.hh"
 #include "rpc_types.hh"
 #include "sched_coord.hh"
 #include "sched_db.hh"
@@ -1035,16 +1034,7 @@ HogDevnodeNode::commit_initialization_batch(SignedTransactionBatch const &txs)
   auto client = std::move(*client_res);
   SchedulerGetTipResult tip = client.schedcoord_get_tip()();
   CHECK_EQ(tip.outcome(), SchedulerGetTipOutcome::SchedulerGetTipOK);
-  ParallelSignedTransactionBatch parallel = t_to_parallel_batch(txs)();
-  GenesisCeremonyRequest request{
-      .expected_parent_height = 0,
-      .expected_parent_value_hash = sha256(tip.db_tip().value),
-      .context = ProposalContext{.protocol = 0},
-      .transactions = std::move(parallel),
-  };
-  GenesisCeremonyResult result =
-      client.schedulercoord_commit_genesis_ceremony(std::move(request))();
-  CHECK_EQ(result.outcome(), GenesisCeremonyOutcome::GenesisCeremonyCommitted);
+  GenesisBlock::execute_and_commit(client, tip.db_tip(), txs);
 }
 
 void

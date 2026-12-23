@@ -23,6 +23,7 @@
 #include "hogd/base/types.h"
 #include "hogd/crypto/crypto.h"
 #include "hogd/genesis/genesis_configuration.h"
+#include "hogd/genesis/genesis_test_util.h"
 #include "hogd/hog_db/hog_db_dao.h"
 #include "hogd/hog_db/rpc_context.h"
 #include "hogd/hog_db/rpc_from_sched.h"
@@ -416,9 +417,8 @@ TEST(GenesisCeremonyBuilder, DirectAllocationsRejectNegativeAndExcessSupply)
             GenesisCeremonyError::kNegativeDistribution);
 
   const int128_t supply = std::numeric_limits<int128_t>::max();
-  const int128_t ceremony_funding = (2 * cost_model.get_balance_cost()) +
-                                    cost_model.get_replay_cache_cost(1) +
-                                    cost_model.get_nnint_cost();
+  const int128_t ceremony_funding =
+      GenesisTestUtil::funding_per_transaction(cost_model);
   GenesisConfigurationBuilder excessive;
   excessive.add_account_allocation(account, supply - ceremony_funding + 1);
   auto excessive_result =
@@ -439,9 +439,8 @@ TEST(GenesisCeremonyBuilder,
 {
   const auto cost_model = StorageCostModel::default_cost_model();
   const int128_t supply = std::numeric_limits<int128_t>::max();
-  const int128_t ceremony_funding = (2 * cost_model.get_balance_cost()) +
-                                    cost_model.get_replay_cache_cost(1) +
-                                    cost_model.get_nnint_cost();
+  const int128_t ceremony_funding =
+      GenesisTestUtil::funding_per_transaction(cost_model);
   auto contract = std::make_shared<Contract>(ContractType::kRv32);
   contract->rv32_contract() = load_contract_blob("fibonacci.rv32a");
   GenesisConfigurationBuilder builder;
@@ -545,10 +544,9 @@ TEST(GenesisCeremonyBuilder, LargeCeremoniesSpreadOverExpiryHeights)
   EXPECT_EQ((*result)[txs - 1].tx.uniquifier.nonce, txs - 1);
 }
 
-// Ceremonies within the old limits (16 entries per transaction, initializers
-// far under the byte budget) keep the exact bytes the builder made before the
-// budget. The digest was taken from that builder, and moves only when the
-// built fibonacci contract does (last: SDK 0.68.0-rc.3).
+// Pin the transaction encoding for small initializers that split by count.
+// The digest includes the Fibonacci contract built with SDK 0.68.0-rc.3
+// and the funding for a root whose balance already exists at height zero.
 TEST(GenesisCeremonyBuilder, SmallCeremoniesKeepTheirBytes)
 {
   const auto cost_model = StorageCostModel::default_cost_model();
@@ -571,7 +569,7 @@ TEST(GenesisCeremonyBuilder, SmallCeremoniesKeepTheirBytes)
   batch.append(result->begin(), result->end());
   const SHA256Hash digest = sha256(batch);
   EXPECT_EQ(encode_hex(std::as_bytes(std::span(digest))),
-            "bbd23e851bb63025c4cb90800c862e56ffd70ba78d4b107174cd984a742b554f");
+            "5ef8a41a7bacd75db22addc2ad4e2d52453117c3f362fdf1a06bc9a4b8a7cbee");
 }
 
 // NOLINTEND(bugprone-unchecked-optional-access)
