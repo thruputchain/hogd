@@ -413,6 +413,8 @@ BlockTX::commit(WorkerPool &pool)
         },
         pool);
 
+    contract_refcounts_.clear(pool);
+
     background_commit_worker_.submit_job(block_height_, std::move(key_changes),
                                          std::move(balance_deltas));
   } catch (const std::exception &e) {
