@@ -391,8 +391,7 @@ public:
   }
 
   // committed_row is the address's committed auth row, or nullptr if it has
-  // none. A missing row is created only if the change registers a key or
-  // writes a threshold.
+  // none.
   bool writes_row(AddressAuthData const *committed_row) const;
 
   size_t count_active_keys(AddressAuthData const *committed_row) const;
