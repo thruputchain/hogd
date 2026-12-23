@@ -335,6 +335,19 @@ TEST(VecQ, CompactsConsumedPrefixBeforeGrowing)
   EXPECT_EQ(q.back(), 99);
 }
 
+TEST(VecQ, GrowsGeometrically)
+{
+  x23::VecQ<int> q;
+  size_t reallocations = 0;
+  for (int i = 0; i < 1000; ++i) {
+    auto capacity = q.capacity();
+    q.emplace_back(i);
+    reallocations += q.capacity() != capacity;
+  }
+  // Doubling gets there in about ten steps.
+  EXPECT_LE(reallocations, 16UZ);
+}
+
 TEST(VecQ, SwapPreservesOffsets)
 {
   x23::VecQ<int> a, b;
