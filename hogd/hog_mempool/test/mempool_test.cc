@@ -53,8 +53,10 @@
 #include "hogd/base/xdr_util.h"
 #include "hogd/crypto/crypto.h"
 #include "hogd/crypto/domain_separators.h"
+#include "hogd/genesis/genesis_block.h"
 #include "hogd/genesis/genesis_configuration.h"
 #include "hogd/genesis/genesis_constants.h"
+#include "hogd/genesis/genesis_test_util.h"
 #include "hogd/hog_db/status.h"
 #include "hogd/hog_exec/common/limits.h"
 #include "hogd/hog_exec/components/contract_trait.h"
@@ -149,6 +151,30 @@ consensus_value(const DbTip &parent, const Proposal &proposal)
                         .proposal_txs_hash = proposal_txs_compatibility_hash(
                             proposal.transactions),
                         .upgrades = {}};
+}
+
+// Like a coordinator validating a peer's proposal, compare the returned
+// header before binding the candidate to the proposed value.
+SchedulerValidationResult
+validate_block(MempoolCoordinatorRpc &rpc, BlockID parent, Proposal proposal)
+{
+  const auto &header = proposal.header;
+  SchedulerValidationInput input{
+      .network_hash = header.network_hash,
+      .block_height = header.block_height,
+      .context = {.protocol = 0,
+                  .proposer = header.proposer,
+                  .block_timepoint = header.block_timepoint},
+      .transactions = std::move(proposal.transactions),
+  };
+  auto result = rpc.schedulercoord_validate_block(parent, std::move(input))();
+  if (result.outcome() == SchedulerValidationOutcome::SchedulerValidationOK &&
+      result.block().header != header) {
+    rpc.schedulercoord_discard_block(result.block().block_id)();
+    return SchedulerValidationResult(
+        SchedulerValidationOutcome::SchedulerValidationInvalid);
+  }
+  return result;
 }
 
 SchedulerCommitOutcome
@@ -1896,8 +1922,7 @@ TEST(Mempool, ValidatedCommitOfExcludedAccountTxSucceeds)
 
   // Commit the validated block, not the nominated one.
   auto res_validate =
-      server.mempool_coord_rpc().schedulercoord_validate_block(db_tip.id,
-                                                               proposal)();
+      validate_block(server.mempool_coord_rpc(), db_tip.id, proposal);
   ASSERT_EQ(res_validate.outcome(),
             SchedulerValidationResult::SchedulerValidationOK);
   ASSERT_NE(res_validate.block().block_id,
@@ -2019,14 +2044,17 @@ TEST(Mempool, CommitRecordsLatencyHistograms)
   {
     const std::string dump = Metrics::instance().dump_to_prometheus_string();
     for (const char *name :
-         {"submit_unvetted_duration_seconds", "submit_vetted_duration_seconds",
-          "nomination_duration_seconds", "validation_duration_seconds",
+         {"submit_unvetted_duration_seconds", "nomination_duration_seconds",
           "commit_interval_seconds", "block_period_seconds"}) {
       EXPECT_NE(dump.find(std::format("mempool_{}_count 0\n", name)),
                 std::string::npos)
           << name;
     }
-    // The ceremony is a commit, but not a round.
+    // Genesis submits, validates and commits before the first consensus round.
+    EXPECT_NE(dump.find("mempool_submit_vetted_duration_seconds_count 1\n"),
+              std::string::npos);
+    EXPECT_NE(dump.find("mempool_validation_duration_seconds_count 1\n"),
+              std::string::npos);
     EXPECT_NE(dump.find("mempool_commit_duration_seconds_count 1\n"),
               std::string::npos);
     // Its scheduler removal pass has already run, so only check presence.
@@ -2154,7 +2182,7 @@ TEST(Mempool, CommitRecordsBlockSizeHistograms)
               SchedulerProposalOutcome::SchedulerProposalOK);
     const Proposal proposal = nomination.proposed_block().proposal;
     const SchedulerValidationResult validation =
-        rpc.schedulercoord_validate_block(tip.db_tip().id, proposal)();
+        validate_block(rpc, tip.db_tip().id, proposal);
     ASSERT_EQ(validation.outcome(),
               SchedulerValidationResult::SchedulerValidationOK);
     ASSERT_EQ(commit_block(server, validation.block().block_id, tip.db_tip(),
@@ -2613,8 +2641,7 @@ TEST(Mempool, Validate)
   server.mempool_coord_rpc().schedulercoord_submit_vetted(
       validator_id, t_to_parallel_batch(SignedTransactionBatch{txs[0]})())();
   auto res_validate =
-      server.mempool_coord_rpc().schedulercoord_validate_block(db_tip.id,
-                                                               proposal)();
+      validate_block(server.mempool_coord_rpc(), db_tip.id, proposal);
   EXPECT_EQ(res_validate.outcome(),
             SchedulerValidationResult::SchedulerValidationOK);
 }
@@ -2634,8 +2661,8 @@ TEST(Mempool, RejectsMismatchedConfigHash)
   EXPECT_NE(sha256(original_header), sha256(proposal.header));
 
   SchedulerValidationResult validated =
-      server.mempool_coord_rpc().schedulercoord_validate_block(
-          get_tip.db_tip().id, std::move(proposal))();
+      validate_block(server.mempool_coord_rpc(), get_tip.db_tip().id,
+                     std::move(proposal));
   EXPECT_EQ(validated.outcome(),
             SchedulerValidationOutcome::SchedulerValidationInvalid);
 }
@@ -2668,8 +2695,7 @@ TEST(Mempool, ValidateMalformedProposalDecodeReturnsInvalid)
   proposal.transactions.nondeterministic_data.segment_tokens[0]++;
 
   auto res_validate =
-      server.mempool_coord_rpc().schedulercoord_validate_block(db_tip.id,
-                                                               proposal)();
+      validate_block(server.mempool_coord_rpc(), db_tip.id, proposal);
   EXPECT_EQ(res_validate.outcome(),
             SchedulerValidationResult::SchedulerValidationMalformed);
 }
@@ -2728,8 +2754,7 @@ TEST(Mempool, ValidateMismatchedProposalCountsReturnsInvalid)
                            t_to_parallel_batch(tx_nondeterministic_data)()}};
 
   auto res_validate =
-      server.mempool_coord_rpc().schedulercoord_validate_block(db_tip.id,
-                                                               proposal)();
+      validate_block(server.mempool_coord_rpc(), db_tip.id, proposal);
   EXPECT_EQ(res_validate.outcome(),
             SchedulerValidationResult::SchedulerValidationMalformed);
 }
@@ -2789,8 +2814,7 @@ TEST(Mempool, ValidateOversizedProposalIsRejected)
                        .nondeterministic_data = std::move(nominations)}};
 
   auto res_validate =
-      server.mempool_coord_rpc().schedulercoord_validate_block(db_tip.id,
-                                                               proposal)();
+      validate_block(server.mempool_coord_rpc(), db_tip.id, proposal);
   EXPECT_EQ(res_validate.outcome(),
             SchedulerValidationResult::SchedulerValidationMalformed);
 }
@@ -2828,8 +2852,7 @@ TEST(Mempool, ValidateBatch)
                                                           t_to_parallel_batch(
                                                               txs)())();
   auto res_validate =
-      server.mempool_coord_rpc().schedulercoord_validate_block(db_tip.id,
-                                                               proposal)();
+      validate_block(server.mempool_coord_rpc(), db_tip.id, proposal);
   EXPECT_EQ(res_validate.outcome(),
             SchedulerValidationResult::SchedulerValidationOK);
 }
@@ -2872,8 +2895,7 @@ TEST(Mempool, ValidateRejectsBlockWithFailedTx)
       validator_id, t_to_parallel_batch(SignedTransactionBatch{txs[0]})())();
 
   SchedulerValidationResult res_validate =
-      server.mempool_coord_rpc().schedulercoord_validate_block(db_tip.id,
-                                                               proposal)();
+      validate_block(server.mempool_coord_rpc(), db_tip.id, proposal);
   EXPECT_EQ(res_validate.outcome(),
             SchedulerValidationResult::SchedulerValidationInvalid);
 }
@@ -3029,8 +3051,7 @@ protected:
 
   SchedulerValidationOutcome validate()
   {
-    return server_.mempool_coord_rpc()
-        .schedulercoord_validate_block(parent_.id, proposal_)()
+    return validate_block(server_.mempool_coord_rpc(), parent_.id, proposal_)
         .outcome();
   }
 
@@ -3177,14 +3198,12 @@ expect_forged_block_rejected_then_honest_block_commits(
       forge_nondeterministic_data(honest, kNumTxs / 2, forgery);
 
   SchedulerValidationResult res_forged =
-      server.mempool_coord_rpc().schedulercoord_validate_block(db_tip.id,
-                                                               forged)();
+      validate_block(server.mempool_coord_rpc(), db_tip.id, forged);
   EXPECT_EQ(res_forged.outcome(),
             SchedulerValidationResult::SchedulerValidationInvalid);
 
   SchedulerValidationResult res_honest =
-      server.mempool_coord_rpc().schedulercoord_validate_block(db_tip.id,
-                                                               honest)();
+      validate_block(server.mempool_coord_rpc(), db_tip.id, honest);
   ASSERT_EQ(res_honest.outcome(),
             SchedulerValidationResult::SchedulerValidationOK);
   EXPECT_EQ(commit_block(server, res_honest.block().block_id, db_tip, honest),
@@ -3218,8 +3237,8 @@ TEST(Mempool, ValidateEmpty)
   Proposal proposal{};
   proposal.header.block_height =
       get_tip.db_tip().value.proposal_header.block_height + 1;
-  auto res_validate = server.mempool_coord_rpc().schedulercoord_validate_block(
-      get_tip.db_tip().id, std::move(proposal))();
+  auto res_validate = validate_block(server.mempool_coord_rpc(),
+                                     get_tip.db_tip().id, std::move(proposal));
   EXPECT_EQ(res_validate.outcome(),
             SchedulerValidationResult::SchedulerValidationInvalid);
 }
@@ -3259,8 +3278,7 @@ TEST(Mempool, ValidateWrongTxsHash)
   server.mempool_coord_rpc().schedulercoord_submit_vetted(
       validator_id, t_to_parallel_batch(SignedTransactionBatch{txs[0]})())();
   auto res_validate =
-      server.mempool_coord_rpc().schedulercoord_validate_block(db_tip.id,
-                                                               proposal)();
+      validate_block(server.mempool_coord_rpc(), db_tip.id, proposal);
   EXPECT_EQ(res_validate.outcome(),
             SchedulerValidationResult::SchedulerValidationInvalid);
 }
@@ -3319,8 +3337,7 @@ TEST(Mempool, ValidateBatchRemoveTxFromProposal)
                                                           t_to_parallel_batch(
                                                               txs)())();
   auto res_validate =
-      server.mempool_coord_rpc().schedulercoord_validate_block(db_tip.id,
-                                                               proposal)();
+      validate_block(server.mempool_coord_rpc(), db_tip.id, proposal);
   EXPECT_EQ(res_validate.outcome(),
             SchedulerValidationResult::SchedulerValidationInvalid);
 }
@@ -3368,8 +3385,7 @@ TEST(Mempool, ValidateBatchMissingTx)
                                                               txs)())();
 
   auto res_validate =
-      server.mempool_coord_rpc().schedulercoord_validate_block(db_tip.id,
-                                                               proposal)();
+      validate_block(server.mempool_coord_rpc(), db_tip.id, proposal);
   EXPECT_EQ(res_validate.outcome(),
             SchedulerValidationResult::SchedulerValidationMissingTxs);
 }
@@ -3407,8 +3423,7 @@ TEST(Mempool, ValidateCommit)
   server.mempool_coord_rpc().schedulercoord_submit_vetted(
       validator_id, t_to_parallel_batch(SignedTransactionBatch{txs[0]})())();
   auto res_validate =
-      server.mempool_coord_rpc().schedulercoord_validate_block(db_tip.id,
-                                                               proposal)();
+      validate_block(server.mempool_coord_rpc(), db_tip.id, proposal);
   EXPECT_EQ(res_validate.outcome(),
             SchedulerValidationResult::SchedulerValidationOK);
 
@@ -3462,8 +3477,7 @@ TEST(Mempool, UnknownParentBlockReleasesValidationGate)
 
   // Validate against a parent id that is not the last committed block.
   auto res_validate =
-      server.mempool_coord_rpc().schedulercoord_validate_block(db_tip.id + 1,
-                                                               proposal)();
+      validate_block(server.mempool_coord_rpc(), db_tip.id + 1, proposal);
   EXPECT_EQ(res_validate.outcome(),
             SchedulerValidationResult::SchedulerValidationUnknownParentBlock);
 
@@ -3489,8 +3503,9 @@ TEST(Mempool, ValidationAboveTheTipIsUnknownParentWithoutWaiting)
   Proposal above = res_nominate.proposed_block().proposal;
   above.header.block_height = db_tip.value.proposal_header.block_height + 2;
 
-  auto res_validate = server.mempool_coord_rpc().schedulercoord_validate_block(
-      res_nominate.proposed_block().block_id, std::move(above))();
+  auto res_validate =
+      validate_block(server.mempool_coord_rpc(),
+                     res_nominate.proposed_block().block_id, std::move(above));
   EXPECT_EQ(res_validate.outcome(),
             SchedulerValidationResult::SchedulerValidationUnknownParentBlock);
 
@@ -3517,9 +3532,8 @@ TEST(Mempool, ValidationAtACommittedGenesisHeightIsTooLate)
   for (const BlockHeight height : {BlockHeight{0}, BlockHeight{1}}) {
     Proposal committed = res_nominate.proposed_block().proposal;
     committed.header.block_height = height;
-    auto res_validate =
-        server.mempool_coord_rpc().schedulercoord_validate_block(
-            db_tip.id, std::move(committed))();
+    auto res_validate = validate_block(server.mempool_coord_rpc(), db_tip.id,
+                                       std::move(committed));
     EXPECT_EQ(res_validate.outcome(),
               SchedulerValidationResult::SchedulerValidationTooLateToValidate)
         << "height " << height;
@@ -3673,24 +3687,23 @@ TEST(Mempool, RejectsABlockWhoseTimepointPrecedesTheTip)
   // A peer's proposal behind the tip is invalid.
   Proposal backwards = greater.proposed_block().proposal;
   backwards.header.block_timepoint = kTipTimepoint - 1;
-  EXPECT_EQ(server.mempool_coord_rpc()
-                .schedulercoord_validate_block(tip.id, std::move(backwards))()
+  EXPECT_EQ(validate_block(server.mempool_coord_rpc(), tip.id,
+                           std::move(backwards))
                 .outcome(),
             SchedulerValidationOutcome::SchedulerValidationInvalid);
 
   // A peer's proposal equal to the tip is allowed.
   Proposal equal = greater.proposed_block().proposal;
   equal.header.block_timepoint = kTipTimepoint;
-  EXPECT_EQ(server.mempool_coord_rpc()
-                .schedulercoord_validate_block(tip.id, std::move(equal))()
+  EXPECT_EQ(validate_block(server.mempool_coord_rpc(), tip.id, std::move(equal))
                 .outcome(),
             SchedulerValidationOutcome::SchedulerValidationOK);
 
   // A peer's proposal greater than the tip is allowed.
   Proposal greater2 = greater.proposed_block().proposal;
   greater2.header.block_timepoint = kTipTimepoint + 2;
-  EXPECT_EQ(server.mempool_coord_rpc()
-                .schedulercoord_validate_block(tip.id, std::move(greater2))()
+  EXPECT_EQ(validate_block(server.mempool_coord_rpc(), tip.id,
+                           std::move(greater2))
                 .outcome(),
             SchedulerValidationOutcome::SchedulerValidationOK);
 }
@@ -3862,8 +3875,8 @@ TEST(Mempool, ValidateBlockRejectsTamperedHeaderRoots)
         t_to_parallel_batch(SignedTransactionBatch{txs[0]})())();
 
     SchedulerValidationResult res_validate =
-        server.mempool_coord_rpc().schedulercoord_validate_block(
-            parent_tip.id, std::move(proposal))();
+        validate_block(server.mempool_coord_rpc(), parent_tip.id,
+                       std::move(proposal));
     EXPECT_EQ(res_validate.outcome(),
               SchedulerValidationResult::SchedulerValidationInvalid);
   };
@@ -3909,8 +3922,7 @@ TEST(Mempool, ValidateTwo)
   server.mempool_coord_rpc().schedulercoord_submit_vetted(
       validator_id, t_to_parallel_batch(SignedTransactionBatch{txs[0]})())();
   auto res_validate =
-      server.mempool_coord_rpc().schedulercoord_validate_block(db_tip.id,
-                                                               proposal)();
+      validate_block(server.mempool_coord_rpc(), db_tip.id, proposal);
   EXPECT_EQ(res_validate.outcome(),
             SchedulerValidationResult::SchedulerValidationOK);
 
@@ -3942,8 +3954,7 @@ TEST(Mempool, ValidateTwo)
   server.mempool_coord_rpc().schedulercoord_submit_vetted(
       validator_id, t_to_parallel_batch(SignedTransactionBatch{txs[0]})())();
   res_validate =
-      server.mempool_coord_rpc().schedulercoord_validate_block(db_tip.id,
-                                                               proposal)();
+      validate_block(server.mempool_coord_rpc(), db_tip.id, proposal);
   EXPECT_EQ(res_validate.outcome(),
             SchedulerValidationResult::SchedulerValidationOK);
   res_commit =
@@ -4003,8 +4014,7 @@ TEST(Mempool, GetTip)
   server.mempool_coord_rpc().schedulercoord_submit_vetted(
       validator_id, t_to_parallel_batch(SignedTransactionBatch{txs[0]})())();
   auto res_validate =
-      server.mempool_coord_rpc().schedulercoord_validate_block(db_tip.id,
-                                                               proposal)();
+      validate_block(server.mempool_coord_rpc(), db_tip.id, proposal);
   EXPECT_EQ(res_validate.outcome(),
             SchedulerValidationResult::SchedulerValidationOK);
 
@@ -4529,8 +4539,8 @@ TEST(Mempool, FailedAuthenticationDoesNotInvalidateBlocks)
                              t_to_parallel_batch(tx_nondeterministic_data)()}};
 
     SchedulerValidationResult res_validate =
-        server.mempool_coord_rpc().schedulercoord_validate_block(
-            get_tip.db_tip().id, proposal)();
+        validate_block(server.mempool_coord_rpc(), get_tip.db_tip().id,
+                       proposal);
     EXPECT_EQ(res_validate.outcome(), expected_outcome);
     return res_validate;
   };
@@ -4642,8 +4652,8 @@ TEST(Mempool, CorruptedSignatureSubmitCannotPoisonValidation)
                            t_to_parallel_batch(tx_nondeterministic_data)()}};
 
   SchedulerValidationResult res_poisoned =
-      server.mempool_coord_rpc().schedulercoord_validate_block(
-          get_tip.db_tip().id, poisoned_proposal)();
+      validate_block(server.mempool_coord_rpc(), get_tip.db_tip().id,
+                     poisoned_proposal);
   ASSERT_EQ(res_poisoned.outcome(),
             SchedulerValidationResult::SchedulerValidationMissingTxs);
   ASSERT_EQ(res_poisoned.missing_signed_tx_hashes().size(), 1UL);
@@ -4668,8 +4678,8 @@ TEST(Mempool, CorruptedSignatureSubmitCannotPoisonValidation)
       validator_id, t_to_parallel_batch(SignedTransactionBatch{good_tx})())();
 
   SchedulerValidationResult res_good =
-      server.mempool_coord_rpc().schedulercoord_validate_block(
-          get_tip.db_tip().id, good_proposal)();
+      validate_block(server.mempool_coord_rpc(), get_tip.db_tip().id,
+                     good_proposal);
   EXPECT_EQ(res_good.outcome(),
             SchedulerValidationResult::SchedulerValidationOK);
 }
@@ -4887,8 +4897,7 @@ TEST(Mempool, NoSignatureManipulationCanInvalidateABlock)
                            t_to_parallel_batch(tx_nondeterministic_data)()}};
 
   SchedulerValidationResult res_missing =
-      server.mempool_coord_rpc().schedulercoord_validate_block(
-          get_tip.db_tip().id, proposal)();
+      validate_block(server.mempool_coord_rpc(), get_tip.db_tip().id, proposal);
   ASSERT_EQ(res_missing.outcome(),
             SchedulerValidationResult::SchedulerValidationMissingTxs);
   ASSERT_EQ(res_missing.missing_signed_tx_hashes().size(), 1UL);
@@ -4912,8 +4921,8 @@ TEST(Mempool, NoSignatureManipulationCanInvalidateABlock)
       validator_id, t_to_parallel_batch(SignedTransactionBatch{good_tx})())();
 
   SchedulerValidationResult res_good =
-      server.mempool_coord_rpc().schedulercoord_validate_block(
-          get_tip.db_tip().id, good_proposal)();
+      validate_block(server.mempool_coord_rpc(), get_tip.db_tip().id,
+                     good_proposal);
   EXPECT_EQ(res_good.outcome(),
             SchedulerValidationResult::SchedulerValidationOK);
 }
@@ -5470,8 +5479,7 @@ TEST(Mempool, RuntimeReadinessWaitsForEventAndAllExecutors)
     Proposal proposal{};
     proposal.header.network_hash = MempoolTestInfra::kNetworkHash;
     proposal.header.block_height = 2;
-    return server.mempool_coord_rpc()
-        .schedulercoord_validate_block(0, std::move(proposal))()
+    return validate_block(server.mempool_coord_rpc(), 0, std::move(proposal))
         .outcome();
   });
   auto pending_submit_vetted = std::async(std::launch::async, [&] {
@@ -5562,7 +5570,7 @@ TEST(Mempool, RuntimeStaysUnreadyWhenExecutorNeverRegisters)
   EXPECT_TRUE(server.mempool_coord_rpc().ready());
 }
 
-TEST(Mempool, GenesisCeremonyMintsDeploysAndRejectsRetry)
+TEST(Mempool, GenesisValidationIsAtomicAndRequiresCommit)
 {
   MempoolTestInfra server(/*skip_genesis_block=*/true);
   const StorageCostModel cost_model = StorageCostModel::default_cost_model();
@@ -5603,9 +5611,24 @@ TEST(Mempool, GenesisCeremonyMintsDeploysAndRejectsRetry)
                 std::move(genesis))(),
             DbSchedResult::DbSchedResultOK);
 
-  auto root_balance = server.read_address_balance(kGenesisRootContractAddress);
-  ASSERT_FALSE(root_balance.has_value());
-  EXPECT_EQ(root_balance.error(), HogDbCode::kNotFound);
+  const auto root_balance =
+      server.read_address_balance(kGenesisRootContractAddress);
+  ASSERT_TRUE(root_balance.has_value());
+  EXPECT_EQ(*root_balance, 0);
+  const auto root_age =
+      server.read_address_average_native_token_age(kGenesisRootContractAddress);
+  ASSERT_TRUE(root_age.has_value());
+  NativeTokenAge expected_age{};
+  expected_age.address = kGenesisRootContractAddress;
+  EXPECT_EQ(*root_age, expected_age);
+  for (const auto &address : {kNativeTokenContractAddress, *native_account}) {
+    const auto balance = server.read_address_balance(address);
+    ASSERT_FALSE(balance.has_value());
+    EXPECT_EQ(balance.error(), HogDbCode::kNotFound);
+    const auto age = server.read_address_average_native_token_age(address);
+    ASSERT_FALSE(age.has_value());
+    EXPECT_EQ(age.error(), HogDbCode::kNotFound);
+  }
   auto replay_meta =
       server.read_address_replay_cache_meta(kGenesisRootContractAddress);
   ASSERT_FALSE(replay_meta.has_value());
@@ -5633,20 +5656,17 @@ TEST(Mempool, GenesisCeremonyMintsDeploysAndRejectsRetry)
 
   SignedTransactionBatch unauthorized_txs = ceremony_txs;
   unauthorized_txs[0].tx.auth_claim.source_address_claim().required_weight = 1;
-  GenesisCeremonyRequest unauthorized_request{
-      .expected_parent_height = 0,
-      .expected_parent_value_hash = sha256(parent.db_tip().value),
-      .context = ProposalContext{.protocol = 0},
-      .transactions = t_to_parallel_batch(unauthorized_txs)(),
-  };
   auto coordinator_client = server.mempool_coord_client();
   std::promise<void> ceremony_started;
   auto ceremony_started_future = ceremony_started.get_future();
   auto pending_unauthorized = std::async(std::launch::async, [&] {
-    auto ceremony = coordinator_client.schedulercoord_commit_genesis_ceremony(
-        std::move(unauthorized_request));
+    auto submit = coordinator_client.schedulercoord_submit_vetted(
+        ValidatorID{}, t_to_parallel_batch(unauthorized_txs)());
     ceremony_started.set_value();
-    return ceremony();
+    submit();
+    return coordinator_client.schedulercoord_validate_block(
+        parent.db_tip().id,
+        GenesisBlock::validation_input(parent.db_tip(), unauthorized_txs))();
   });
   ASSERT_EQ(ceremony_started_future.wait_for(std::chrono::seconds(5)),
             std::future_status::ready);
@@ -5659,7 +5679,7 @@ TEST(Mempool, GenesisCeremonyMintsDeploysAndRejectsRetry)
   ASSERT_EQ(pending_unauthorized.wait_for(std::chrono::seconds(5)),
             std::future_status::ready);
   EXPECT_EQ(pending_unauthorized.get().outcome(),
-            GenesisCeremonyOutcome::GenesisCeremonyInvalidTransaction);
+            SchedulerValidationOutcome::SchedulerValidationMissingTxs);
 
   // Direct credits and deployed fixtures share one atomic ceremony: a failed
   // initializer must leave neither the account balance nor minted supply.
@@ -5672,39 +5692,60 @@ TEST(Mempool, GenesisCeremonyMintsDeploysAndRejectsRetry)
   SignedTransactionBatch failing_txs;
   failing_txs.append_range(
       failing_builder.make_genesis_ceremony_transactions(cost_model));
-  const auto failed_ceremony =
-      coordinator_client.schedulercoord_commit_genesis_ceremony(
-          GenesisCeremonyRequest{
-              .expected_parent_height = 0,
-              .expected_parent_value_hash = sha256(parent.db_tip().value),
-              .context = ProposalContext{.protocol = 0},
-              .transactions = t_to_parallel_batch(failing_txs)(),
-          })();
-  EXPECT_EQ(failed_ceremony.outcome(),
-            GenesisCeremonyOutcome::GenesisCeremonyExecutionFailed);
+  auto execute = [&](const SignedTransactionBatch &txs) {
+    coordinator_client.schedulercoord_submit_vetted(ValidatorID{},
+                                                    t_to_parallel_batch(
+                                                        txs)())();
+    return coordinator_client.schedulercoord_validate_block(
+        parent.db_tip().id,
+        GenesisBlock::validation_input(parent.db_tip(), txs))();
+  };
+  EXPECT_EQ(execute(failing_txs).outcome(),
+            SchedulerValidationOutcome::SchedulerValidationInvalid);
   EXPECT_FALSE(server.read_address_balance(*native_account).has_value());
   EXPECT_FALSE(server
                    .read_nnint128(ItemKey(kNativeTokenContractAddress,
                                           kNativeTokenTotalSupplyKey))
                    .has_value());
 
-  ParallelSignedTransactionBatch parallel = t_to_parallel_batch(ceremony_txs)();
-  GenesisCeremonyRequest request{
-      .expected_parent_height = 0,
-      .expected_parent_value_hash = sha256(parent.db_tip().value),
-      .context = ProposalContext{.protocol = 0},
-      .transactions = parallel,
-  };
+  const auto input =
+      GenesisBlock::validation_input(parent.db_tip(), ceremony_txs);
+  auto malformed = input;
+  malformed.transactions.nondeterministic_data = {};
+  EXPECT_EQ(coordinator_client
+                .schedulercoord_validate_block(parent.db_tip().id, malformed)()
+                .outcome(),
+            SchedulerValidationOutcome::SchedulerValidationMalformed);
 
-  // Exercise the RPC encoding and coroutine return path.  Directly invoking
-  // MempoolCoordinatorRpc does not cover ownership of the nested
-  // ParallelBatch vectors in GenesisCeremonyResult.
-  GenesisCeremonyResult result =
-      coordinator_client.schedulercoord_commit_genesis_ceremony(request)();
-  ASSERT_EQ(result.outcome(), GenesisCeremonyOutcome::GenesisCeremonyCommitted);
-  EXPECT_EQ(result.commit().db_tip.value.proposal_header.block_height, 1);
-  EXPECT_EQ(result.commit().db_tip.value.proposal_header.config_hash,
-            expected_config_hash);
+  auto duplicate = ceremony_txs;
+  duplicate.push_back(ceremony_txs.front());
+  EXPECT_EQ(execute(duplicate).outcome(),
+            SchedulerValidationOutcome::SchedulerValidationInvalid);
+
+  const auto result = execute(ceremony_txs);
+  ASSERT_EQ(result.outcome(),
+            SchedulerValidationOutcome::SchedulerValidationOK);
+  const auto &block = result.block();
+  EXPECT_EQ(block.header.block_height, 1);
+  EXPECT_EQ(block.header.config_hash, expected_config_hash);
+  EXPECT_EQ(coordinator_client.schedcoord_get_tip()().db_tip(),
+            parent.db_tip());
+  EXPECT_FALSE(server.read_address_balance(*native_account).has_value());
+
+  auto value = consensus_value(parent.db_tip(),
+                               Proposal{.header = block.header,
+                                        .transactions = input.transactions});
+  auto wrong = value;
+  wrong.prev_hash[0] ^= 1;
+  EXPECT_EQ(coordinator_client.schedulercoord_commit_block(block.block_id,
+                                                           wrong)(),
+            SchedulerCommitOutcome::SchedulerCommitInvalidConsensusValue);
+  ASSERT_EQ(coordinator_client.schedulercoord_commit_block(block.block_id,
+                                                           value)(),
+            SchedulerCommitOutcome::SchedulerCommitOK);
+  EXPECT_EQ(coordinator_client.schedulercoord_commit_block(block.block_id,
+                                                           value)(),
+            SchedulerCommitOutcome::SchedulerCommitOK);
 
   const ContractAddress deployed =
       calculate_genesis_deployment_address(sha256(*fibonacci_contract),
@@ -5730,19 +5771,17 @@ TEST(Mempool, GenesisCeremonyMintsDeploysAndRejectsRetry)
   const auto minted_supply = server.read_nnint128(
       ItemKey(kNativeTokenContractAddress, kNativeTokenTotalSupplyKey));
   ASSERT_TRUE(minted_supply.has_value());
-  const int128_t ceremony_funding = (2 * cost_model.get_balance_cost()) +
-                                    cost_model.get_replay_cache_cost(1) +
-                                    cost_model.get_nnint_cost();
+  const int128_t ceremony_funding =
+      GenesisTestUtil::funding_per_transaction(cost_model);
   EXPECT_EQ(*minted_supply, (3 * allocation) + ceremony_funding);
 
-  GenesisCeremonyResult retry =
-      coordinator_client.schedulercoord_commit_genesis_ceremony(
-          std::move(request))();
-  EXPECT_EQ(retry.outcome(),
-            GenesisCeremonyOutcome::GenesisCeremonyParentMismatch);
+  EXPECT_EQ(coordinator_client
+                .schedulercoord_validate_block(parent.db_tip().id, input)()
+                .outcome(),
+            SchedulerValidationOutcome::SchedulerValidationTooLateToValidate);
 }
 
-TEST(Mempool, RejectsOrdinaryBlocksAtGenesisHeights)
+TEST(Mempool, EmptyGenesisValidatesOnConfiguration)
 {
   MempoolTestInfra server(/*skip_genesis_block=*/true);
   GenesisConfigurationBuilder builder;
@@ -5765,27 +5804,23 @@ TEST(Mempool, RejectsOrdinaryBlocksAtGenesisHeights)
   EXPECT_EQ(normal_proposal.outcome(),
             SchedulerProposalOutcome::SchedulerProposalError);
 
-  for (const BlockHeight height : {BlockHeight{0}, BlockHeight{1}}) {
-    Proposal proposal{};
-    proposal.header.network_hash = MempoolTestInfra::kNetworkHash;
-    proposal.header.block_height = height;
-    // Height 0 is committed, so a block at it is too late to validate, as at
-    // any committed height; height 1 is the ceremony's.
-    EXPECT_EQ(
-        server.mempool_coord_rpc()
-            .schedulercoord_validate_block(parent.db_tip().id,
-                                           std::move(proposal))()
-            .outcome(),
-        height == 0
-            ? SchedulerValidationOutcome::SchedulerValidationTooLateToValidate
-            : SchedulerValidationOutcome::SchedulerValidationInvalid);
-
-    ConsensusValue value{};
-    value.proposal_header.block_height = height;
-    EXPECT_EQ(server.mempool_coord_rpc().schedulercoord_commit_block(
-                  /*block_id=*/0, std::move(value))(),
-              SchedulerCommitOutcome::SchedulerCommitInvalidConsensusValue);
-  }
+  auto &rpc = server.mempool_coord_rpc();
+  const auto input = GenesisBlock::validation_input(parent.db_tip(), {});
+  const auto empty =
+      rpc.schedulercoord_validate_block(parent.db_tip().id, input)();
+  ASSERT_EQ(empty.outcome(), SchedulerValidationOutcome::SchedulerValidationOK);
+  const auto &block = empty.block();
+  EXPECT_TRUE(block.signed_transactions.xdr.empty());
+  EXPECT_EQ(rpc.schedcoord_get_tip()().db_tip(), parent.db_tip());
+  const auto value =
+      consensus_value(parent.db_tip(),
+                      Proposal{.header = block.header,
+                               .transactions = input.transactions});
+  rpc.schedulercoord_discard_block(block.block_id)();
+  rpc.schedulercoord_discard_block(block.block_id)();
+  EXPECT_EQ(rpc.schedulercoord_commit_block(block.block_id, value)(),
+            SchedulerCommitOutcome::SchedulerCommitBlockNotFound);
+  GenesisBlock::execute_and_commit(rpc, parent.db_tip(), {});
 }
 
 TEST(Mempool, SubmitUnvettedDuplicateTxDropped)
@@ -6008,8 +6043,8 @@ TEST(Mempool, SignatureVariantsOfOneHashValidateIdentically)
     // The proposal names the thin wrapper, which this node does not hold, so
     // validation asks for it rather than executing the fat one.
     const SchedulerValidationResult missing =
-        validator.mempool_coord_rpc().schedulercoord_validate_block(
-            tip.db_tip().id, proposal)();
+        validate_block(validator.mempool_coord_rpc(), tip.db_tip().id,
+                       proposal);
     ASSERT_EQ(missing.outcome(),
               SchedulerValidationOutcome::SchedulerValidationMissingTxs);
     ASSERT_EQ(missing.missing_signed_tx_hashes().size(), 1UL);
@@ -6027,8 +6062,8 @@ TEST(Mempool, SignatureVariantsOfOneHashValidateIdentically)
     EXPECT_EQ(*replaced, variants.thin);
 
     const SchedulerValidationResult validated =
-        validator.mempool_coord_rpc().schedulercoord_validate_block(
-            tip.db_tip().id, proposal)();
+        validate_block(validator.mempool_coord_rpc(), tip.db_tip().id,
+                       proposal);
     EXPECT_EQ(validated.outcome(),
               SchedulerValidationOutcome::SchedulerValidationOK);
   }
@@ -6086,8 +6121,8 @@ TEST(Mempool, ProposalNamingSigningsOfOneBodyResolvesToInvalid)
 
     // First validation asks for the signings other than the cached fat one.
     const SchedulerValidationResult missing =
-        validator.mempool_coord_rpc().schedulercoord_validate_block(
-            tip.db_tip().id, proposal)();
+        validate_block(validator.mempool_coord_rpc(), tip.db_tip().id,
+                       proposal);
     ASSERT_EQ(missing.outcome(),
               SchedulerValidationOutcome::SchedulerValidationMissingTxs);
     ASSERT_EQ(missing.missing_signed_tx_hashes(), expected_missing_hashes);
@@ -6099,8 +6134,8 @@ TEST(Mempool, ProposalNamingSigningsOfOneBodyResolvesToInvalid)
 
     // With every signing available, validation rejects the repeated body.
     const SchedulerValidationResult validated =
-        validator.mempool_coord_rpc().schedulercoord_validate_block(
-            tip.db_tip().id, proposal)();
+        validate_block(validator.mempool_coord_rpc(), tip.db_tip().id,
+                       proposal);
     EXPECT_EQ(validated.outcome(),
               SchedulerValidationOutcome::SchedulerValidationInvalid);
   }
@@ -6243,8 +6278,7 @@ TEST(Mempool, ValidateDuplicateProposalHashesIsRejected)
       validator_id, t_to_parallel_batch(SignedTransactionBatch{txs[0]})())();
 
   SchedulerValidationResult res_validate =
-      server.mempool_coord_rpc().schedulercoord_validate_block(db_tip.id,
-                                                               proposal)();
+      validate_block(server.mempool_coord_rpc(), db_tip.id, proposal);
   EXPECT_EQ(res_validate.outcome(),
             SchedulerValidationOutcome::SchedulerValidationInvalid);
 }
