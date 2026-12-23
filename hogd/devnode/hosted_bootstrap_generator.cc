@@ -20,6 +20,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <sys/types.h>
 #include <system_error>
 #include <unistd.h>
 #include <utility>
@@ -356,7 +357,7 @@ require_io(ErrnoStatus<void> status, std::string_view operation)
 
 void
 write_file_atomically(std::filesystem::path const &path,
-                      std::string_view contents)
+                      std::string_view contents, mode_t mode)
 {
   std::filesystem::path parent = path.parent_path();
   if (parent.empty()) {
@@ -369,7 +370,7 @@ write_file_atomically(std::filesystem::path const &path,
   const std::string tmp_filename = unique_temp_filename(filename);
   Defer cleanup_tmp([&] { std::ignore = dir.unlink(tmp_filename); });
   File file =
-      require_io(dir.openat(tmp_filename, kHostedBootstrapTempOpenFlags, 0644),
+      require_io(dir.openat(tmp_filename, kHostedBootstrapTempOpenFlags, mode),
                  "open hosted bootstrap temp file");
 
   std::span<const std::byte> remaining =
@@ -392,7 +393,7 @@ write_file_atomically(std::filesystem::path const &path,
 
 void
 write_file_if_absent_or_same(std::filesystem::path const &path,
-                             std::string_view contents)
+                             std::string_view contents, mode_t mode)
 {
   std::optional<std::string> existing = read_file_if_exists(path);
   if (existing.has_value()) {
@@ -414,7 +415,7 @@ write_file_if_absent_or_same(std::filesystem::path const &path,
     }
   }
 
-  write_file_atomically(path, contents);
+  write_file_atomically(path, contents, mode);
 }
 
 HostedBootstrapArtifact
@@ -499,7 +500,8 @@ HostedBootstrapGeneratorConfig::write_coordinator_genesis(
   const auto artifact = build_ceremony(*this);
   write_file_if_absent_or_same(path,
                                build_metadata_json(*this, artifact,
-                                                   HostedFormat::kCoordinator));
+                                                   HostedFormat::kCoordinator),
+                               0600);
 }
 
 HostedBootstrapArtifact
@@ -531,8 +533,10 @@ write_hosted_bootstrap_artifact(HostedBootstrapGeneratorConfig const &config,
   }
 
   HostedBootstrapArtifact artifact = build_hosted_bootstrap_artifact(config);
-  write_file_if_absent_or_same(genesis_out, artifact.genesis_json);
-  write_file_if_absent_or_same(metadata_out, artifact.metadata_json);
+  write_file_if_absent_or_same(genesis_out, artifact.genesis_json,
+                               kDefaultMode);
+  // Local Docker runs chuckd with the generator's group but a different uid.
+  write_file_if_absent_or_same(metadata_out, artifact.metadata_json, 0640);
 }
 
 } // namespace hogd

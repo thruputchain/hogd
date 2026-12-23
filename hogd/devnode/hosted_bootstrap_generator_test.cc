@@ -1,3 +1,4 @@
+#include <sys/stat.h>
 #include <sys/wait.h>
 
 #include <cerrno>
@@ -103,6 +104,7 @@ run_hosted_bootstrap(std::vector<std::string> args)
     throw std::runtime_error("fork failed");
   }
   if (pid == 0) {
+    umask(0);
     execv(HOG_HOSTED_BOOTSTRAP_BINARY, argv.data());
     _exit(127);
   }
@@ -436,6 +438,9 @@ TEST(HostedBootstrapGenerator, CliGeneratesExplicitFaucetWallet)
 
   ASSERT_TRUE(WIFEXITED(status));
   ASSERT_EQ(WEXITSTATUS(status), EXIT_SUCCESS);
+  using std::filesystem::perms;
+  EXPECT_EQ(std::filesystem::status(dir / "metadata.json").permissions(),
+            perms::owner_read | perms::owner_write | perms::group_read);
   const std::string first_genesis = read_text_file(dir / "genesis.json");
   const std::string first_metadata = read_text_file(dir / "metadata.json");
 
@@ -485,6 +490,9 @@ TEST(HostedBootstrapGenerator, CoordinatorIncludesEveryCeremonyTransaction)
   const int status = run_hosted_bootstrap(args);
   ASSERT_TRUE(WIFEXITED(status));
   ASSERT_EQ(WEXITSTATUS(status), EXIT_SUCCESS);
+  using std::filesystem::perms;
+  EXPECT_EQ(std::filesystem::status(path).permissions(),
+            perms::owner_read | perms::owner_write);
   const auto contents = read_text_file(path);
   const auto input = json::parse(contents);
   ASSERT_TRUE(input.has_value()) << input.error().message;

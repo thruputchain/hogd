@@ -1,5 +1,6 @@
 #include "hogd/base/base58.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -136,6 +137,8 @@ parse_generate_args(int argc, char *argv[])
     }
     if (arg == "--dev-account-seed" && i + 1 < argc) {
       options.config.bootstrap_config.seed = argv[++i];
+      // hogd_init logs the command line after parsing.
+      std::fill_n(argv[i], options.config.bootstrap_config.seed.size(), '*');
       if (options.config.bootstrap_config.seed.empty()) {
         hogd::arg_error("Invalid dev account seed: seed must not be empty",
                         argv, usage);
