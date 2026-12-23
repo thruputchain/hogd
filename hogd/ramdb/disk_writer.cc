@@ -441,7 +441,7 @@ ScopedDiskWrite::remove(std::span<const std::byte> key)
   assert(hdr != nullptr);
   // zero the alignment padding; the lsn store and key copy below overwrite
   // any overlap. The guard avoids forming an out-of-range pointer when the
-  // payload is empty (reachable via remove() with an empty key).
+  // payload is empty.
   if (std::span<std::byte> all = hdr->get_all();
       all.size() >= alignof(ItemHeader)) [[likely]] {
     std::memset(all.data() + all.size() - alignof(ItemHeader), 0,

@@ -172,6 +172,7 @@ DBStatus<void>
 ScalableMap::put(std::span<const std::byte> key, uint8_t type,
                  std::span<const std::byte> val)
 {
+  CHECK(!key.empty());
   if (!item_fits(key.size(), val.size())) [[unlikely]] {
     return DBError(DBCode::kTooBig);
   }
@@ -237,6 +238,7 @@ ScalableMap::put(std::span<const std::byte> key, uint8_t type,
 DBStatus<void>
 ScalableMap::remove(std::span<const std::byte> key)
 {
+  CHECK(!key.empty());
   // Write to the on-disk log first.
   size_t hash = calculate_hash(key);
   ScopedDiskWrite record = disk_writer_.write_record(hash);
