@@ -19,6 +19,7 @@
 #include "hogd/base/types.h"
 #include "hogd/base/xdr_util.h"
 #include "hogd/crypto/crypto.h"
+#include "hogd/hog_db/hog_db_dao.h"
 #include "hogd/hog_db/status.h"
 #include "hogd/hog_mempool/block_transfers.h"
 #include "hogd/hog_mempool/rpc_from_coord.h"
@@ -35,6 +36,7 @@
 #include "types.hh"
 #include "x23/async.h"
 #include "x23/corosync.h"
+#include "x23/tests/death_test.h"
 #include "x23/vec.h"
 #include "x23/x23.h"
 
@@ -237,8 +239,16 @@ TEST(Scheduler, AddVettedTxFromUnknownAccount)
       scheduler->add_txs({txs[0]}, hash_txs({txs[0]}))();
 
   ASSERT_EQ(outcomes.size(), 1UL);
-  EXPECT_EQ(outcomes[0],
-            SchedGatewaySubmitOutcome::SchedGatewaySubmitInternalError);
+  EXPECT_EQ(outcomes[0], SchedGatewaySubmitOutcome::SchedGatewaySubmitUnfunded);
+  const auto status = scheduler->lookup_transaction_outcome(sha256(txs[0].tx));
+  EXPECT_EQ(status.status,
+            SchedulerTransactionStatus::SchedulerTransactionDropped);
+  EXPECT_EQ(
+      status.error_source,
+      SchedulerTransactionErrorSource::SchedulerTransactionErrorScheduler);
+  EXPECT_EQ(status.error_code,
+            static_cast<int32_t>(
+                SchedulerErrorCode::SchedulerErrorInsufficientNativeTokens));
   EXPECT_EQ(scheduler->size(), 0UL);
   EXPECT_EQ(scheduler->tx_cache_size(), 0UL);
   EXPECT_EQ(scheduler->find_tx(sha256(txs[0].tx)), nullptr);
@@ -250,6 +260,42 @@ TEST(Scheduler, AddVettedTxFromUnknownAccount)
                       scheduled);
   EXPECT_TRUE(scheduled_hashes.empty());
   EXPECT_TRUE(scheduled.empty());
+}
+
+TEST(Scheduler, UnreadableNativeTokenAgesReportInternalError)
+{
+  MempoolTestInfra server;
+  const auto bad_age = make_account_address(100);
+  const auto wrong_type = make_account_address(101);
+  server.write_invalid_age(bad_age, kNativeTokenAgeRow);
+  server.write_invalid_age(wrong_type, kNNInt128);
+  ASSERT_EQ(server.read_address_average_native_token_age(bad_age).error(),
+            HogDbCode::kCorruption);
+  ASSERT_EQ(server.read_address_average_native_token_age(wrong_type).error(),
+            HogDbCode::kTypeMismatch);
+
+  SignedTransactionBatch txs;
+  for (const auto &account : {bad_age, wrong_type}) {
+    fib_client_t client(account);
+    txs.push_back(generate_unsigned_txs(client, 1)[0]);
+  }
+  const auto scheduler = server.mempool_coord_rpc().scheduler();
+  const auto outcomes = scheduler->add_txs(txs, hash_txs(txs))();
+
+  ASSERT_EQ(outcomes.size(), txs.size());
+  EXPECT_EQ(scheduler->size(), 0UL);
+  for (size_t i = 0; i < txs.size(); ++i) {
+    SCOPED_TRACE(i);
+    EXPECT_EQ(outcomes[i],
+              SchedGatewaySubmitOutcome::SchedGatewaySubmitInternalError);
+    const auto status =
+        scheduler->lookup_transaction_outcome(sha256(txs[i].tx));
+    EXPECT_EQ(status.status,
+              SchedulerTransactionStatus::SchedulerTransactionRetry);
+    EXPECT_EQ(status.error_code,
+              static_cast<int32_t>(
+                  SchedulerErrorCode::SchedulerErrorNativeTokenAgeUnavailable));
+  }
 }
 
 TEST(Scheduler, IsPendingReturnsFalseForUncachedAccount)
@@ -1479,12 +1525,28 @@ TEST(Scheduler, ProcessTransfersUpdatesReceivedGroup)
   EXPECT_EQ(age->average_ages[kNativeTokenAgeGroupReceived], kBlock);
 }
 
-TEST(Scheduler, ProcessTransfersCreatesNativeTokenAgeForFirstTimeRecipient)
+TEST(Scheduler, ProcessTransfersRequiresCommittedNativeTokenAge)
+{
+  GTEST_FLAG_SET(death_test_style, "threadsafe");
+  const auto account = make_account_address(99);
+  MempoolTestInfra server;
+  auto scheduler = server.mempool_coord_rpc().scheduler();
+  const auto transfer =
+      one_chunk_transfer(5, {Delta{.address = account,
+                                   .native_token_delta =
+                                       to_xdr(static_cast<int128_t>(1))}});
+  X23_EXPECT_DEATH(scheduler->process_transfers(transfer)(), "ages.missing");
+  server.write_invalid_age(account, kNativeTokenAgeRow);
+  X23_EXPECT_DEATH(scheduler->process_transfers(transfer)(), "ages.missing");
+}
+
+TEST(Scheduler, ProcessTransfersCreditsFirstTimeRecipient)
 {
   constexpr BlockHeight kBlock = 5;
   const ContractAddress account = make_account_address(99);
 
   MempoolTestInfra server;
+  server.set_native_tokens(account, kNativeTokenAgeGroupReceived, 0, 0);
   std::shared_ptr<Scheduler> scheduler = server.mempool_coord_rpc().scheduler();
 
   const BlockTransfers transfer =
@@ -1500,6 +1562,29 @@ TEST(Scheduler, ProcessTransfersCreatesNativeTokenAgeForFirstTimeRecipient)
   EXPECT_EQ(from_xdr(age->num_native_tokens[kNativeTokenAgeGroupReceived]),
             static_cast<uint128_t>(5'000'000'000));
   EXPECT_EQ(age->average_ages[kNativeTokenAgeGroupReceived], kBlock);
+}
+
+TEST(Scheduler, ProcessTransfersPreservesUncachedRecipientBalance)
+{
+  const auto account = make_account_address(99);
+  MempoolTestInfra server;
+  auto scheduler = server.mempool_coord_rpc().scheduler();
+  scheduler->stop_native_token_age_writer();
+  server.set_native_tokens(account, kNativeTokenAgeGroupReceived, /*age=*/3,
+                           /*num_native_tokens=*/100);
+
+  scheduler->process_transfers(one_chunk_transfer(
+      5, {Delta{.address = account,
+                .native_token_delta = to_xdr(static_cast<int128_t>(100))}}))();
+  scheduler->write_dirty_native_token_ages_to_db()();
+
+  const auto row = server.read_address_average_native_token_age(account);
+  ASSERT_TRUE(row.has_value());
+  const auto [cached, lock] = scheduler->get_cached_native_token_age(account);
+  EXPECT_EQ(*row, *cached);
+  EXPECT_EQ(from_xdr(row->num_native_tokens[kNativeTokenAgeGroupReceived]),
+            200UL);
+  EXPECT_EQ(row->average_ages[kNativeTokenAgeGroupReceived], 4UL);
 }
 
 TEST(Scheduler, WriteDirtyNativeTokenAgesWritesOnlyChangedAccounts)
@@ -1663,6 +1748,7 @@ TEST(Scheduler, ProcessTransfersAveragesHugeBalancesWithoutOverflow)
   const ContractAddress account = make_account_address(99);
 
   MempoolTestInfra server;
+  server.set_native_tokens(account, kNativeTokenAgeGroupReceived, 0, 0);
   std::shared_ptr<Scheduler> scheduler = server.mempool_coord_rpc().scheduler();
 
   const auto transfer_at = [&](BlockHeight block) {

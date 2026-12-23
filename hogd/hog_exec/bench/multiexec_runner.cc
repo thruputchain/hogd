@@ -88,7 +88,8 @@ connection_coro(exec_client_t &exec_client, BlockValidationQueue *queue,
       for (size_t i = 0; i < r.size(); ++i) {
         const ExecProposeResult &result = r[i];
         if (result.result() != ExecResult::ExecResultOK) {
-          panic("Failed to propose batch");
+          panic("Failed to propose batch for block {}: {}", block_number,
+                result.result());
         }
         (*nominations)[batch.start + i] = result.proposal_data();
       }

@@ -1,12 +1,17 @@
 version: 2
 updates:
   - package-ecosystem: cargo
-    directory: /hogd/rust
+    directories:
+      - /hogd/rust
+      - /built_contracts
     schedule:
       interval: weekly
-    # Keep in sync with hogd/rust/.cargo/cooldown.toml.
+    # Keep in sync with each workspace's .cargo/cooldown.toml.
     cooldown:
       default-days: 8
+      exclude:
+        - "thruput" # first-party crates
+        - "thruput-*" # first-party crates
     open-pull-requests-limit: 3
     groups:
       rust-dependencies:

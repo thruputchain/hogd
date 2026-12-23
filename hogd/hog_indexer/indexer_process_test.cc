@@ -22,6 +22,7 @@
 #include "hogd/base/rpc_client.h"
 #include "hogd/base/test.h"
 #include "hogd/base/xdr_util.h"
+#include "hogd/container/merkle/outbound_tree.h"
 #include "hogd/crypto/crypto.h"
 #include "hogd/hog_event/rpc_context.h"
 #include "hogd/hog_event/rpc_from_indexer.h"
@@ -71,6 +72,7 @@ make_consensus_value(BlockHeight height, SHA256Hash event_root)
   auto txs_root = compute_indexer_txs_root(/*tx_bodies=*/{});
   CHECK(txs_root.has_value());
   value.proposal_header.txs_hash = *txs_root;
+  value.proposal_header.outbound_hash = OutboundTree().root_hash(1);
   value.proposal_txs_hash = proposal_txs_compatibility_hash(proposal_txs);
   return value;
 }
@@ -83,7 +85,8 @@ commit_empty_block(EventRPCContext &ctx, BlockID block_id, BlockHeight height,
   CHECK_EQ(rpc.eventsched_open_block(block_id)(), RPCError::kRPCNone);
   EventBlockResult closed = rpc.eventsched_close_block(block_id, height)();
   CHECK_EQ(closed.error(), RPCError::kRPCNone);
-  ConsensusValue value = make_consensus_value(height, closed.root_hash());
+  ConsensusValue value =
+      make_consensus_value(height, closed.roots().events_hash);
   value.prev_hash = std::move(prev_hash);
   CHECK_EQ(rpc.eventsched_commit_block(block_id, value)(), RPCError::kRPCNone);
   return value;
@@ -217,7 +220,7 @@ TEST(HogIndexerProcess, RecoversAfterUncleanKillAndResumesPull)
     ASSERT_TRUE(client);
     auto found = client->get_block_by_height(1)();
     ASSERT_EQ(found.outcome(), BlockLookupOutcome::BlockFound);
-    EXPECT_EQ(sha256(found.value()), sha256(block_one));
+    EXPECT_EQ(sha256(found.block().value), sha256(block_one));
 
     EXPECT_EQ(indexer.kill_unclean(), SIGKILL);
   }
@@ -252,7 +255,7 @@ TEST(HogIndexerProcess, RecoversAfterUncleanKillAndResumesPull)
   ASSERT_TRUE(client);
   auto found = client->get_block_by_height(1)();
   ASSERT_EQ(found.outcome(), BlockLookupOutcome::BlockFound);
-  EXPECT_EQ(sha256(found.value()), sha256(block_one));
+  EXPECT_EQ(sha256(found.block().value), sha256(block_one));
   EXPECT_EQ(client->get_block_by_height(0)().outcome(),
             BlockLookupOutcome::BlockNotFound);
   BlockTransactionQuery query{};

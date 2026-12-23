@@ -336,19 +336,24 @@ caller(rpc_client_t<SchedGateway1> &client, x23::ThreadPool &pool,
       require(outcomes.size() == sizes[n], "wrong outcome count");
       int64_t admitted = 0;
       for (auto outcome : outcomes) {
-        if (outcome == SchedGatewaySubmitOutcome::SchedGatewaySubmitAdmitted)
+        if (outcome == SchedGatewaySubmitOutcome::SchedGatewaySubmitAdmitted) {
           ++admitted;
+        }
         else if (outcome ==
-                 SchedGatewaySubmitOutcome::SchedGatewaySubmitRetryable)
+                 SchedGatewaySubmitOutcome::SchedGatewaySubmitRetryable) {
           ++r.retryable;
-        else
+        }
+        else {
           throw std::runtime_error("submission rejected");
+        }
       }
       // Only calls wholly inside the window contribute rate/latency.
-      if (started < window.measured_start)
+      if (started < window.measured_start) {
         r.warmup += admitted;
-      else if (completed > window.end)
+      }
+      else if (completed > window.end) {
         r.drain += admitted;
+      }
       else {
         r.measured += admitted;
         r.last_measured = std::max(r.last_measured, completed);
@@ -408,9 +413,10 @@ run_load(const Config &config,
     // it; with one, each call's full cost is exposed.
     std::atomic<size_t> remaining{callers};
     auto [async, done] = x23::make_async<void>();
-    for (size_t i = 0; i < callers; ++i)
+    for (size_t i = 0; i < callers; ++i) {
       caller(clients[i % clients.size()], pool, corpus, sizes, next, window,
              stop, exhausted, results[i], remaining, done);
+    }
     async();
   }
   stop.request_stop();
@@ -432,11 +438,13 @@ run_load(const Config &config,
   auto measured = std::chrono::duration_cast<std::chrono::microseconds>(
       window.end - window.measured_start);
   if (exhausted) {
-    if (total.measured == 0)
+    if (total.measured == 0) {
       total.error += "corpus exhausted before the measured window; ";
-    else
+    }
+    else {
       measured = std::chrono::duration_cast<std::chrono::microseconds>(
           total.last_measured - window.measured_start);
+    }
   }
   const auto admitted =
       static_cast<uint64_t>(total.measured + total.warmup + total.drain);
@@ -607,7 +615,7 @@ run_benchmark(int argc, char **argv)
       std::atomic<size_t> next_call{1};
       std::vector<std::jthread> signers;
       signers.reserve(available_parallelism());
-      for (size_t t = 0; t < available_parallelism(); ++t)
+      for (size_t t = 0; t < available_parallelism(); ++t) {
         signers.emplace_back([&] {
           for (size_t k = next_call.fetch_add(1); k <= calls;
                k = next_call.fetch_add(1)) {
@@ -621,6 +629,7 @@ run_benchmark(int argc, char **argv)
             corpus[k] = t_to_parallel_batch(txs)();
           }
         });
+      }
     }
     submit(clients[0], corpus[0]);
     require(BlockDriver(scheduler).produce_block() == 1,

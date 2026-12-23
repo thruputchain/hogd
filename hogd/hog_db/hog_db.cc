@@ -30,18 +30,19 @@
 #include "hogd/hog_db/hog_db_dao.h"
 #include "hogd/hog_db/hog_types.h"
 #include "hogd/hog_db/native_token_age_reconciliation.h"
+#include "hogd/hog_db/recover_to_height.h"
 #include "hogd/hog_db/rpc_context.h"
 #include "hogd/hog_db/rpc_from_auth.h"
 #include "hogd/hog_db/rpc_from_exec.h"
 #include "hogd/hog_db/rpc_from_gateway.h"
 #include "hogd/hog_db/rpc_from_sched.h"
+#include "hogd/hog_db/rust_ramdb.h"
 #include "hogd/hog_db/startup_validation.h"
 #include "hogd/hog_db/status.h"
 #include "hogd/http/http.h"
 #include "hogd/init.h"
 #include "hogd/metrics/shared.h"
-#include "hogd/ramdb/db.h"
-#include "hogd/ramdb/db_status.h"
+#include "hogd/ramdb/constants.h"
 #include "hogd/storage_cost/storage_cost_model.h"
 #include "hogd/version.h"
 #include "x23/event.h"
@@ -66,9 +67,10 @@ create_sched_db_client(x23::CoroPoll &cp, const std::string &coordinator_addr)
   // that stay far below it (BackgroundCommitWorker::kMaxDeltasPerChunk).
   auto client = make_rpc_client<SchedDb1>(host_port, cp, /*retry=*/true,
                                           kBulkRpcMaxMessageSize)();
-  if (!client)
+  if (!client) {
     panic("hog_db connect to coordinator failed: {}",
           client.error().error_code().message());
+  }
   return std::make_unique<
       SchedDb1::client<x23::RpcStream<x23::RpcLogger>::ClientRef>>(
       std::move(*client));
@@ -78,7 +80,8 @@ int
 hog_db_init(std::string_view path, size_t ram_bytes,
             const std::string *coordinator_addr, std::string_view bind_ip,
             uint16_t exec_port, uint16_t mempool_port, uint16_t auth_port,
-            uint16_t gateway_port, uint16_t metrics_port)
+            uint16_t gateway_port, uint16_t metrics_port,
+            RamdbBackend storage_engine)
 {
   Health::instance().set_role("db")();
   HttpServer metrics_server;
@@ -87,26 +90,23 @@ hog_db_init(std::string_view path, size_t ram_bytes,
       metrics_server.start_server(make_bind_host_port(bind_ip, metrics_port));
   info("PORT hog_db.metrics={}", actual_metrics_port);
 
-  // check the database's integrity and find the highest valid LSN.
-  DBStatus<uint64_t> lsn = Database::check(path, ram_bytes);
-  if (!lsn) {
-    critical("Database check failed: path '{}', {}", path, lsn.error());
-    return EXIT_FAILURE;
-  }
-  info("database '{}' passed integrity check; current LSN is {}", path, *lsn);
+  info("hog_db storage engine: {}", RustRamdb::backend_name(storage_engine));
+  RustRamdb::warn_if_unbounded_memory(storage_engine, ram_bytes);
 
-  // create the database, loading up to the highest valid LSN.
+  // Open the database, verifying recovery integrity and loading up to the
+  // highest valid LSN.
   // TODO(abelay): When sharding is supported, this will become a separate step.
-  DBStatus<std::unique_ptr<Database>> ramdb =
-      Database::open_lsn(path, *lsn, ram_bytes);
+  HogDbStatus<RAMDB> ramdb =
+      RAMDB::open_writable(path, ram_bytes, 0, kDiskLogFileThreshold,
+                           storage_engine);
   if (!ramdb) {
-    critical("Could not create database: path '{}', {}", path, ramdb.error());
+    critical("Could not open database: path '{}', {}", path, ramdb.error());
     return EXIT_FAILURE;
   }
-  (*ramdb)->register_metrics();
+  ramdb->register_metrics();
 
   // create the RPC context.
-  HogDbDAO db_tmp(RAMDB(std::move(*ramdb)));
+  HogDbDAO db_tmp(std::move(*ramdb));
   StorageLongHash db_hash = db_tmp.compute_full_db_hash();
 
   std::unique_ptr<SchedDb1::client<x23::RpcStream<x23::RpcLogger>::ClientRef>>
@@ -246,7 +246,9 @@ print_usage(char *argv[])
                "--bind-ip <ip> [--coordinator-addr <host:port>] "
                "[--executor-port <port>] [--mempool-port <port>] "
                "[--auth-port <port>] [--gateway-port <port>] "
-               "[--metrics-port <port>] [-h|--help] [--version]",
+               "[--metrics-port <port>] [--recover-to-height <height>] "
+               "[--storage-engine <cpp|rust>] "
+               "[-h|--help] [--version]",
                argv[0]);
 }
 
@@ -283,6 +285,8 @@ main(int argc, char *argv[]) // NOLINT(bugprone-exception-escape)
   uint16_t auth_port = 0;
   uint16_t gateway_port = 0;
   uint16_t metrics_port = 0;
+  std::optional<hogd::BlockHeight> recover_height;
+  std::optional<hogd::RamdbBackend> storage_engine;
 
   for (int i = 1; i < argc; ++i) {
     const std::string arg = argv[i];
@@ -327,6 +331,21 @@ main(int argc, char *argv[]) // NOLINT(bugprone-exception-escape)
           hogd::parse_port_arg("--gateway-port", argv[++i], argv, usage);
       continue;
     }
+    if (arg == "--storage-engine" && i + 1 < argc) {
+      storage_engine =
+          hogd::RustRamdb::parse_backend_arg(argv[++i], argv, usage);
+      continue;
+    }
+    if (arg == "--recover-to-height" && i + 1 < argc) {
+      recover_height =
+          hogd::parse_integer_arg<hogd::BlockHeight>("--recover-to-height",
+                                                     argv[++i], argv, usage);
+      if (*recover_height < 0) {
+        hogd::arg_error("--recover-to-height must not be negative", argv,
+                        usage);
+      }
+      continue;
+    }
     usage(argv);
   }
 
@@ -337,7 +356,16 @@ main(int argc, char *argv[]) // NOLINT(bugprone-exception-escape)
   const std::string *coordinator_addr =
       coordinator_addr_raw.empty() ? nullptr : &coordinator_addr_raw;
 
+  const hogd::RamdbBackend resolved_storage_engine =
+      hogd::RustRamdb::resolve_backend(storage_engine);
+
+  if (recover_height &&
+      !hogd::recover_to_height(path, *ram_bytes, *recover_height,
+                               resolved_storage_engine)) {
+    return EXIT_FAILURE;
+  }
+
   return hogd::hog_db_init(path, *ram_bytes, coordinator_addr, bind_ip,
                            exec_port, mempool_port, auth_port, gateway_port,
-                           metrics_port);
+                           metrics_port, resolved_storage_engine);
 };

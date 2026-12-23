@@ -74,9 +74,10 @@ public:
         auto client = co_await create_client<ExecutorSched1>(
             server_address_to_sockaddr(card.address), /*retry=*/false,
             /*max_message_size=*/Executor::kMessageSize);
-        if (!client)
+        if (!client) {
           panic("rpc_from_exec get_clients connect failed: {}",
                 client.error().error_code().message());
+        }
         ret.push_back(std::move(*client));
       }
     }

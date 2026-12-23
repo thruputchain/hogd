@@ -57,6 +57,7 @@
 #include "x23/async.h"
 #include "x23/corosync.h"
 #include "x23/dag.h"
+#include "x23/mvar.h"
 #include "x23/vec.h"
 #include "x23/x23.h"
 
@@ -143,7 +144,6 @@ public:
     exec_clients_ =
         co_await MempoolExecutorRpc::get_clients(num_exec_shards_,
                                                  kNumClientsPerExecutor);
-    co_await Health::instance().set_status(Health::Status::kOk);
     ready_.store(true, std::memory_order_release);
     ready_waiters_.store(true);
     ready_waiters_.broadcast(&default_threadpool());
@@ -158,9 +158,10 @@ public:
         server_address_to_sockaddr(card.address_for_sched),
         /*retry=*/false,
         /*max_message_size=*/kBulkRpcMaxMessageSize);
-    if (!ret)
+    if (!ret) {
       panic("rpc_from_coord get_client connect failed: {}",
             ret.error().error_code().message());
+    }
     co_return std::move(*ret);
   }
 
@@ -216,13 +217,13 @@ public:
   schedulercoord_propose_block(BlockID parent_id, ProposalContext context);
 
   x23::Async<SchedulerValidationResult>
-  schedulercoord_validate_block(BlockID parent_id, Proposal proposal);
+  schedulercoord_validate_block(BlockID parent_id,
+                                SchedulerValidationInput input);
+
+  x23::Async<void> schedulercoord_discard_block(BlockID block_id);
 
   x23::Async<SchedulerCommitOutcome>
   schedulercoord_commit_block(BlockID block_id, ConsensusValue value);
-
-  x23::Async<GenesisCeremonyResult>
-  schedulercoord_commit_genesis_ceremony(GenesisCeremonyRequest request);
 
   // Returns the db tip of the last committed block.
   x23::Async<SchedulerGetTipResult> schedcoord_get_tip()
@@ -233,18 +234,15 @@ public:
           SchedulerGetTipOutcome::SchedulerGetTipNoGenesisBlock);
     }
 
-    // [last_committed_block_] is updated by [schedulercoord_commit_block()]
-    // under the [commit_lock_] lock.
-    x23::CoroGuard cg;
-    co_await cg(commit_lock_);
-
-    if (last_committed_block_.value.proposal_header.block_height == -1) {
+    const std::shared_ptr<const DbTip> tip = get_published_tip();
+    CHECK_PTR(tip.get());
+    if (tip->value.proposal_header.block_height == -1) {
       co_return SchedulerGetTipResult(
           SchedulerGetTipOutcome::SchedulerGetTipNoGenesisBlock);
     }
 
     SchedulerGetTipResult ret(SchedulerGetTipOutcome::SchedulerGetTipOK);
-    ret.db_tip() = last_committed_block_;
+    ret.db_tip() = *tip;
     co_return ret;
   }
 
@@ -312,12 +310,13 @@ public:
       MempoolMetrics::instance().scheduler_tx_cache_size.record(
           scheduler_->tx_cache_size());
       scheduler_->transfer_finished_.store(0);
+      publish_tip();
     }
 
     // The database's height-0 notification reaches us through the auth server,
     // whose callback also takes commit_lock_.  Release that lock explicitly
     // before waiting, and do not acknowledge the genesis load until the
-    // downstream auth state is usable by the ceremony RPC.
+    // downstream auth state is ready for the first block.
     co_await wait_for_auth_data(/*expected_height=*/0);
     co_return ret;
   }
@@ -432,8 +431,7 @@ public:
   // the parent of the block they build or check, and commit takes
   // [nominated_block_cache_lock_] and closes the validation gate before the DB
   // commits the next height, so that height's auth data cannot arrive while
-  // they wait. The genesis ceremony waits without the nomination lock; that
-  // relies on there being a single ceremony.
+  // they wait.
   x23::Async<void> wait_for_auth_data(BlockHeight expected_height)
   {
     int64_t current_height;
@@ -493,11 +491,28 @@ public:
 private:
   friend class MempoolValidationExecutorResultTest;
 
+  // Callers hold [commit_lock_] or run before init, so the copy is stable.
+  void publish_tip()
+  {
+    published_tip_.exchange(
+        std::make_shared<const DbTip>(last_committed_block_));
+  }
+
+  std::shared_ptr<const DbTip> get_published_tip()
+  {
+    return *published_tip_.take();
+  }
+
   struct SubmissionAuth {
     std::unordered_map<ContractAddress, x23::Vec<size_t>, SipHash24Hasher>
         accounts;
     std::unordered_set<ContractAddress, SipHash24Hasher> dirty;
   };
+
+  // Verifies [txs] at [height] with auth in kAuthRpcTxs-transaction RPCs,
+  // all in flight at once and dealt round robin over [auth_clients_].
+  x23::Async<AuthErrorCodeBatch>
+  verify_in_auth_rpcs(BlockHeight height, const SignedTransactionBatch &txs);
 
   // Returns with [commit_guard] held, so results stay valid through admission.
   x23::Async<AuthErrorCodeBatch>
@@ -604,6 +619,7 @@ private:
                                       .value = std::move(value)};
         auth_data_height_.store(-1);
       }
+      publish_tip();
     }
     info("finish_init(), system starting with db tip: height = {}, id = {}, "
          "block_hash = {}, events_hash = {}, db_hash = {}",
@@ -631,8 +647,10 @@ private:
         scheduler_->tx_cache_size());
     scheduler_->transfer_finished_.store(
         last_committed_block_.value.proposal_header.block_height);
-    auth_client_ = std::make_unique<auth_sched_client_t>(
-        co_await MempoolAuthRpc::get_client());
+    for (size_t i = 0; i < kAuthConnections; i++) {
+      auth_clients_.push_back(std::make_unique<auth_sched_client_t>(
+          co_await MempoolAuthRpc::get_client()));
+    }
     co_await db_rpc_->register_scheduler(scheduler_);
     co_await auth_rpc_->register_callback(
         [this](BlockHeight height, ChunkedVector<KeyChangeBatch> key_changes) {
@@ -725,10 +743,6 @@ private:
       const x23::DagDeps &txset_hash_deps);
   x23::Async<void> abandon_block(const PendingBlock &cache);
   x23::Async<JointCommitResult> commit_block(const PendingBlock &cache);
-
-  x23::Async<SchedulerCommitOutcome>
-  schedulercoord_commit_block_impl(BlockID block_id,
-                                   ConsensusValue expected_value);
 
   // Returns [SchedulerValidationOK], [SchedulerValidationInvalid], or
   // [SchedulerValidationExecutorFailed] when an executor could not run a tx.
@@ -869,7 +883,13 @@ private:
                                  bool)>
       submission_auth_test_hook_;
   std::function<void(BlockHeight)> auth_data_wait_test_hook_;
-  std::unique_ptr<auth_sched_client_t> auth_client_;
+  // Batches go to auth as many small calls, so its reads, decodes and
+  // verifies overlap. Matches AuthServer::kMinTxsPerVerifyChunk, so auth
+  // verifies each call as one chunk on the calling coroutine.
+  static constexpr size_t kAuthRpcTxs = 256;
+  // Connections to auth, so that calls are read and answered in parallel.
+  static constexpr size_t kAuthConnections = 16;
+  std::vector<std::unique_ptr<auth_sched_client_t>> auth_clients_;
 
   std::shared_ptr<Scheduler> scheduler_;
 
@@ -891,6 +911,9 @@ private:
   PendingBlock nominated_block_cache_ = {};
   std::unordered_map<BlockID, PendingBlock> validated_block_cache_;
   DbTip last_committed_block_{};
+  // Snapshot of [last_committed_block_] for [schedcoord_get_tip()], published
+  // once each tip is fully applied. Null until [finish_init()].
+  x23::MVar<std::shared_ptr<const DbTip>> published_tip_;
   x23::CoroFutex<int64_t> auth_data_height_{-1};
   // Set by [disconnect_auth_callback] to release [auth_data_changed] callbacks
   // waiting on [auth_data_height_] for an earlier height.

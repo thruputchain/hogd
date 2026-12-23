@@ -103,7 +103,7 @@ TEST(Deserialize, CxsStrTooShort)
 // encoding per the CXS spec. These tests verify the deserializer rejects them.
 TEST(Deserialize, CxsReservedUintHeader)
 {
-  // Byte 64 = 0b01000000: s=1, v=0 — reserved (v should be 63)
+  // Byte 64 = 0b01000000: s=1, v=0; reserved (v should be 63)
   // Followed by enough bytes that the code won't fail on size checks.
   uint8_t input[] = {64, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
   std::span<const uint8_t> sp(input, sizeof(input));
@@ -115,7 +115,7 @@ TEST(Deserialize, CxsReservedUintHeader)
 
 TEST(Deserialize, CxsReservedIntHeader)
 {
-  // Byte 100 = 0b01100100: s=1, v=36 — reserved (v should be 63)
+  // Byte 100 = 0b01100100: s=1, v=36; reserved (v should be 63)
   uint8_t input[] = {100, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
   std::span<const uint8_t> sp(input, sizeof(input));
   int32_t val = 0;

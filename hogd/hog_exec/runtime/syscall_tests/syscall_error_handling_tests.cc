@@ -622,7 +622,7 @@ TEST_F(SyscallErrorHandlingTest,
 // backstop -- it rewrites any handleable syscall result to OutOfGas once the
 // syscall's cost meets or exceeds the gas remaining at entry.
 //
-// The comparison is `>=`, and that is load-bearing. Under `>`, a syscall whose
+// The comparison is `>=`, and that matters. Under `>`, a syscall whose
 // gas cost is zero -- MintAuthToken and Return both are -- would succeed at
 // zero remaining gas, which is the shape reported in #1759: mint a fresh auth
 // token in a frame that should already have failed out-of-gas, hand it back

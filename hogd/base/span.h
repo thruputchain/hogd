@@ -10,7 +10,6 @@
 #include <utility>
 
 #include "hogd/base/unique_function.h"
-#include "x23/vec.h"
 
 namespace hogd {
 
@@ -122,14 +121,5 @@ public:
 private:
   UniqueFunction<void()> cleanup_fn_;
 };
-
-inline OwningSpan<const std::byte>
-vec_as_bytes(x23::Buf buf)
-{
-  std::span<const std::byte> span = {reinterpret_cast<const std::byte *>(
-                                         buf.data()),
-                                     buf.size()};
-  return OwningSpan(span, [ref = std::move(buf)] mutable {});
-}
 
 } // namespace hogd

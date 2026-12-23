@@ -39,7 +39,7 @@ namespace {
 // `kExists`) shouldn't fire here at all, and the read-relevant
 // codes that *can* surface from a read of corrupted/oversized
 // state (`kTypeMismatch`, `kTooBig`) are unrecoverable for the
-// caller — they don't indicate a write was attempted and rejected.
+// caller: they don't indicate a write was attempted and rejected.
 // All non-NotFound codes therefore map to `kRPCUnrecoverable`.
 constexpr RPCError
 to_rpc_error(HogDbError err)
@@ -108,6 +108,10 @@ read_one_item(HogDbDAO &db, AddressAndKey const &addrkey)
     ret.item() = std::move(out);
     return Reply(std::move(ret));
   }
+
+  // Nothing is ever stored at an outbox key.
+  if (key.is_outbox())
+    return Reply(RPCError::kRPCNotFound);
 
   HogDbStatus<DBItem> item = db.read_contract_data_item(key);
   if (!item)
@@ -230,7 +234,7 @@ HogDbGatewayRpc::dbgateway_get_items(AddressAndKeyBatch batch)
   // HogDbExecutorRpc::get_snapshot_item.
   //
   // A commit landing inside the read window is rare and discrete, so a fresh
-  // snapshot effectively always succeeds on the next attempt — more than one
+  // snapshot effectively always succeeds on the next attempt; more than one
   // retry should never happen in practice.  The bounded cap is purely a
   // backstop against pathological commit churn; exhausting it is reported as
   // an internal error rather than looping forever.

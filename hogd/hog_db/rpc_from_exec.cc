@@ -145,6 +145,9 @@ HogDbExecutorRpc::request_one(InvokeTX &tx, AddressAndKey const &addrkey,
     CHECK(addrkey.key.key_type() == StorageKeyType::ReplayCache);
     return finish(tx.request_consume_uniquifier(
         addrkey.address, delta.consume_uniquifier_args().uniquifier, flags));
+  case StorageDeltaType::kDeltaTypeOutboundQueueInsert:
+    return finish(tx.request_outbox(make_item_key(addrkey),
+                                    delta.outbound_inserts(), flags));
   case StorageDeltaType::kDeltaTypeRetrocausalQueue:
     // delta is a batch element we own (moved in from the deserialized RPC
     // args), so move its queue delta into the move-only request API instead of
@@ -315,7 +318,7 @@ HogDbExecutorRpc::try_push_new_subtransaction(BlockID block, TransactionID tx,
     if (level != DbDiagnosticLevel::kDbDiagnosticAll) {
       return fail(err);
     }
-    // kDbDiagnosticAll: best-effort — keep evaluating the remaining
+    // kDbDiagnosticAll: best-effort; keep evaluating the remaining
     // deltas against the surviving state; single rollback at the end.
     first_err = RPCError::kRPCStorageWriteFailed;
   }
@@ -416,6 +419,13 @@ HogDbExecutorRpc::get_snapshot_item(BlockID block, AddressAndKey const &addrkey)
     out.auth_data() = std::move(*auth_data);
     ret.error(RPCError::kRPCNone);
     ret.item() = std::move(out);
+  }
+  else if (key.is_outbox()) {
+    // Nothing is ever stored at an outbox key, and an executor never reads
+    // one.
+    if (ctx_.is_snapshot_read_stale(block)) [[unlikely]]
+      return Reply(RPCError::kRPCBadBlockID);
+    return Reply(to_rpc_error(HogDbError(HogDbCode::kInvalidExecutorBehavior)));
   }
   else {
     HogDbStatus<DBItem> item = ctx_.get_db().read_contract_data_item(key);

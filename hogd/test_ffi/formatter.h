@@ -45,9 +45,10 @@ template<> struct formatter<ForeignTracedInvokeResult> {
     return format_to(ctx.out(),
                      "serialized_output=[{}], gas_consumed={}, "
                      "serialized_trace=[{}], serialized_events=[{}], "
-                     "ffi_error_code={}",
+                     "serialized_outbound_messages=[{}], ffi_error_code={}",
                      result.serialized_output, result.gas_consumed,
                      result.serialized_trace, result.serialized_events,
+                     result.serialized_outbound_messages,
                      std::to_underlying(result.ffi_error_code));
   }
 };

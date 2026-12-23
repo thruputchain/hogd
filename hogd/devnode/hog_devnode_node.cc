@@ -42,11 +42,11 @@
 #include "hogd/base/rpc_server.h"
 #include "hogd/base/status.h"
 #include "hogd/base/types.h"
-#include "hogd/base/xdr_util.h"
 #include "hogd/crypto/crypto.h"
 #include "hogd/devnode/bootstrap_accounts.h"
 #include "hogd/devnode/bootstrap_manifest.h"
 #include "hogd/devnode/hog_devnode_tmp_dir.h"
+#include "hogd/genesis/genesis_block.h"
 #include "hogd/hog_auth/auth_server.h"
 #include "hogd/hog_auth/dbauth_client.h"
 #include "hogd/hog_db/hog_db_dao.h"
@@ -56,8 +56,10 @@
 #include "hogd/hog_db/rpc_from_exec.h"
 #include "hogd/hog_db/rpc_from_gateway.h"
 #include "hogd/hog_db/rpc_from_sched.h"
+#include "hogd/hog_db/rust_ramdb.h"
 #include "hogd/hog_db/status.h"
 #include "hogd/hog_exec/interface/rpc_from_view_gateway.h"
+#include "hogd/hog_exec/runtime/view/view.h"
 #include "hogd/hog_indexer/db.h"
 #include "hogd/hog_indexer/pull_controller.h"
 #include "hogd/hog_indexer/rpc_from_block_explorer.h"
@@ -66,13 +68,11 @@
 #include "hogd/hog_mempool/rpc_from_coord.h"
 #include "hogd/hog_mempool/scheduler.h"
 #include "hogd/hog_mempool/shared.h"
-#include "hogd/ramdb/db.h"
-#include "hogd/ramdb/db_status.h"
+#include "hogd/ramdb/constants.h"
 #include "hogd/storage_cost/storage_cost_model.h"
 #include "hogd/version.h"
 #include "hogd/xdr/indexer_payload_validation.h"
 #include "indexer.hh"
-#include "parallel.hh"
 #include "rpc_types.hh"
 #include "sched_coord.hh"
 #include "sched_db.hh"
@@ -511,11 +511,12 @@ HogDevnodeNode::HogDevnodeNode(
     HogDevnodeDirectories directories,
     LocalBootstrapConfig const &bootstrap_config,
     std::optional<std::filesystem::path> const &data_dir,
-    NetworkHash network_hash, std::size_t ramdb_bytes)
+    NetworkHash network_hash, std::size_t ramdb_bytes,
+    RamdbBackend storage_engine)
   : bind_host_(std::move(bind_host)), network_hash_(network_hash),
     data_dir_(data_dir), bootstrap_config_(bootstrap_config),
-    ramdb_bytes_(ramdb_bytes), dirs_(std::move(directories)),
-    opened_db_([this] {
+    ramdb_bytes_(ramdb_bytes), storage_engine_(storage_engine),
+    dirs_(std::move(directories)), opened_db_([this] {
       // Reject incompatible bootstrap intent before opening or migrating any
       // persisted chain state.
       preflight_data_dir_metadata(data_dir_, bootstrap_config_);
@@ -559,9 +560,10 @@ HogDevnodeNode::HogDevnodeNode(
 
     auto sched_db_client_res =
         create_client<SchedDb1>(bind_host_, sched_db_server_.port())();
-    if (!sched_db_client_res)
+    if (!sched_db_client_res) {
       panic("devnode connect to sched_db failed: {}",
             sched_db_client_res.error().error_code().message());
+    }
     auto sched_db_client =
         std::make_unique<sched_db_client_t>(std::move(*sched_db_client_res));
     init_db_backend(std::move(db), std::move(sched_db_client));
@@ -585,9 +587,10 @@ HogDevnodeNode::HogDevnodeNode(
     std::string dbauth_address =
         format_advertised_address(bind_host_, db_auth_server_->port());
     auto dbauth_res = make_dbauth_client(dbauth_address)();
-    if (!dbauth_res)
+    if (!dbauth_res) {
       panic("devnode connect to dbauth failed: {}",
             dbauth_res.error().error_code().message());
+    }
     dbauth_client_t dbauth_client = std::move(*dbauth_res);
     auth_server_ =
         std::make_unique<AuthServer>(std::move(dbauth_client), network_hash_);
@@ -612,7 +615,7 @@ HogDevnodeNode::HogDevnodeNode(
 
     view_gateway_server_ = std::make_unique<ViewGatewayServer>(
         format_advertised_address(bind_host_, db_executor_server_->port()),
-        bind_host_, event_exec_server_.port());
+        bind_host_, event_exec_server_.port(), View::Traces::kIncluded);
     view_gateway_server_->start_server(make_bind_host_port(bind_host_,
                                                            /*port=*/0));
 
@@ -964,9 +967,10 @@ HogDevnodeNode::materialize_bootstrap_accounts(
   auto client_res =
       create_client<SchedulerCoord1>(bind_host_,
                                      mempool_coord_server_.port())();
-  if (!client_res)
+  if (!client_res) {
     panic("devnode materialize_bootstrap_accounts connect failed: {}",
           client_res.error().error_code().message());
+  }
   auto client = std::move(*client_res);
   BootstrapAccountArtifact artifact =
       build_local_bootstrap_account_artifact(config, network_hash_,
@@ -1023,22 +1027,14 @@ HogDevnodeNode::commit_initialization_batch(SignedTransactionBatch const &txs)
   auto client_res =
       create_client<SchedulerCoord1>(bind_host_,
                                      mempool_coord_server_.port())();
-  if (!client_res)
+  if (!client_res) {
     panic("devnode commit_initialization_batch connect failed: {}",
           client_res.error().error_code().message());
+  }
   auto client = std::move(*client_res);
   SchedulerGetTipResult tip = client.schedcoord_get_tip()();
   CHECK_EQ(tip.outcome(), SchedulerGetTipOutcome::SchedulerGetTipOK);
-  ParallelSignedTransactionBatch parallel = t_to_parallel_batch(txs)();
-  GenesisCeremonyRequest request{
-      .expected_parent_height = 0,
-      .expected_parent_value_hash = sha256(tip.db_tip().value),
-      .context = ProposalContext{.protocol = 0},
-      .transactions = std::move(parallel),
-  };
-  GenesisCeremonyResult result =
-      client.schedulercoord_commit_genesis_ceremony(std::move(request))();
-  CHECK_EQ(result.outcome(), GenesisCeremonyOutcome::GenesisCeremonyCommitted);
+  GenesisBlock::execute_and_commit(client, tip.db_tip(), txs);
 }
 
 void
@@ -1071,24 +1067,18 @@ HogDevnodeNode::refresh_bootstrap_account_balances()
 HogDbDAO
 HogDevnodeNode::open_db_backend() const
 {
-  DBStatus<std::uint64_t> lsn = run_ramdb_open(ramdb_bytes_, [&] {
-    return Database::check(dirs_.db.directory(), ramdb_bytes_);
-  });
-  if (!lsn.has_value()) {
-    lsn.error().raise("ramdb integrity check failed for '{}'",
-                      dirs_.db.directory());
-  }
-  info("database '{}' passed integrity check; current LSN is {}",
-       dirs_.db.directory(), *lsn);
+  info("devnode storage engine: {}", RustRamdb::backend_name(storage_engine_));
+  RustRamdb::warn_if_unbounded_memory(storage_engine_, ramdb_bytes_);
 
-  DBStatus<std::unique_ptr<Database>> ramdb = run_ramdb_open(ramdb_bytes_, [&] {
-    return Database::open_lsn(dirs_.db.directory(), *lsn, ramdb_bytes_);
+  HogDbStatus<RAMDB> ramdb = run_ramdb_open(ramdb_bytes_, [&] {
+    return RAMDB::open_writable(dirs_.db.directory(), ramdb_bytes_, 0,
+                                kDiskLogFileThreshold, storage_engine_);
   });
   if (!ramdb.has_value()) {
     ramdb.error().raise("ramdb open failed for '{}'", dirs_.db.directory());
   }
 
-  HogDbDAO db(RAMDB(std::move(*ramdb)));
+  HogDbDAO db(std::move(*ramdb));
   HogDbStatus<DbTip> recovered_tip = db.read_dbtip();
   if (!recovered_tip && recovered_tip.error().code() != HogDbCode::kNotFound) {
     throw std::runtime_error(std::format("failed to read recovered DbTip: {}",
@@ -1151,9 +1141,10 @@ HogDevnodeNode::register_db_with_mempool()
 {
   auto client_res =
       create_client<SchedDb1>(bind_host_, sched_db_server_.port())();
-  if (!client_res)
+  if (!client_res) {
     panic("devnode register_db_with_mempool connect failed: {}",
           client_res.error().error_code().message());
+  }
   auto client = std::move(*client_res);
   std::string exec_address =
       format_advertised_address(bind_host_, db_executor_server_->port());
@@ -1177,9 +1168,10 @@ HogDevnodeNode::register_event_with_mempool()
 {
   auto client_res =
       create_client<SchedEvent1>(bind_host_, sched_event_server_.port())();
-  if (!client_res)
+  if (!client_res) {
     panic("devnode register_event_with_mempool connect failed: {}",
           client_res.error().error_code().message());
+  }
   auto client = std::move(*client_res);
   std::string exec_address =
       format_advertised_address(bind_host_, event_exec_server_.port());
@@ -1215,9 +1207,10 @@ HogDevnodeNode::register_auth_with_mempool()
 {
   auto client_res =
       create_client<MempoolAuth1>(bind_host_, mempool_auth_server_->port())();
-  if (!client_res)
+  if (!client_res) {
     panic("devnode register_auth_with_mempool connect failed: {}",
           client_res.error().error_code().message());
+  }
   sched_auth_client_t client = std::move(*client_res);
   AuthCard auth_card = {
       .protocol = version::kHogdProtocol(),
@@ -1246,9 +1239,10 @@ HogDevnodeNode::register_coordinator_with_mempool()
   auto client_res =
       create_client<SchedulerCoord1>(bind_host_,
                                      mempool_coord_server_.port())();
-  if (!client_res)
+  if (!client_res) {
     panic("devnode register_coordinator_with_mempool connect failed: {}",
           client_res.error().error_code().message());
+  }
   auto client = std::move(*client_res);
   std::string coord_address =
       format_advertised_address(bind_host_, coordinator_sched_server_.port());

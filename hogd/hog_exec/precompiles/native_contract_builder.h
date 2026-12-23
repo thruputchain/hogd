@@ -287,7 +287,7 @@ public:
         // error, trailing bytes) or a forwarded auth-handle count that does
         // not match the method's SignedToken arguments aborts the frame with
         // LibraryExn::Handling(DecodingArgs), byte-identical to an RV32
-        // contract's wrapper — not a plain frame fault. See
+        // contract's wrapper, not a plain frame fault. See
         // default_wallet_parity_test.cc's malformed-calldata cases.
         auto decoding_args_abort = [&ctx]() -> InvokeStatus<void> {
           LibraryExn exn(LibraryExn::kLibraryExnHandling);
@@ -327,7 +327,10 @@ public:
             co_await [&]<size_t... Is>(std::index_sequence<Is...>)
             -> x23::Async<InvokeStatus<return_t>> {
           return [&]<size_t... ExtraIs>(std::index_sequence<ExtraIs...>) {
-            return f(std::get<ExtraIs>(extra_args)..., std::get<Is>(*args)...);
+            // The decoded arguments are not used after the call, so the
+            // by-value parameters take them by move.
+            return f(std::get<ExtraIs>(extra_args)...,
+                     std::move(std::get<Is>(*args))...);
           }(std::make_index_sequence<
                      std::tuple_size_v<decltype(extra_args)>>());
         }(std::make_index_sequence<std::tuple_size_v<args_t>>());

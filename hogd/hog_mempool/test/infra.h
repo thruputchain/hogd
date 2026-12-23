@@ -232,6 +232,16 @@ public:
     grant_initial_tokens_for_account(address);
   }
 
+  void write_invalid_age(const ContractAddress &address, uint8_t row_type)
+  {
+    const auto key = make_address_key(address, Prefix::kNativeTokenAge);
+    const std::array<std::byte, 1> truncated{};
+    CHECK(get_db()
+              .get_ramdb()
+              .put(std::as_bytes(std::span(key)), row_type, truncated)
+              .has_value());
+  }
+
   HogDbStatus<int128_t> read_address_balance(const ContractAddress &address)
   {
     return get_db().read_address_balance(address);

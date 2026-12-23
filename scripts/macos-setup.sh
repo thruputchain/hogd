@@ -36,10 +36,10 @@ echo "Checking Homebrew dependencies..."
 # kegs.
 #
 # This does not run `brew update`, so CI installs with the image's Homebrew
-# and leaves the image's packages alone. Updating Homebrew there upgrades
-# shared libraries such as lz4, and lz4 1.11 deprecates an API RocksDB calls,
-# which -Werror rejects. Everything installed here pours without upgrading an
-# installed dependency; ccache, whose bottle would, is installed further down.
+# and leaves the image's packages alone; updating Homebrew there upgrades the
+# shared libraries the build links. Everything installed here pours without
+# upgrading an installed dependency; ccache, whose bottle would, is installed
+# further down.
 BREW_PACKAGES=(
   "llvm@21"     # clang-21, libc++ (the clang Linux CI uses)
   "lld@21"      # LLVM linker (separate from llvm package on Homebrew)
@@ -84,12 +84,12 @@ else
 fi
 
 # ccache comes from its official macOS release, not Homebrew. Its Homebrew
-# bottle needs openssl@4 and newer ca-certificates, lz4 and zstd. The CI
+# bottle needs openssl@4 and newer ca-certificates, lz4 and zstd, and the CI
 # image's Homebrew predates 2026-04-13 and crashes pouring ca-certificates
-# 2026-12-03 ("undefined method '[]' for nil" in Utils::Bottles.load_tab),
-# and a newer lz4 breaks the RocksDB build. The release binary links only
-# system libraries. It goes into cargo's bin directory, as the cargo-installed
-# tools below do, which is on PATH and, in CI, on the cache volume.
+# 2026-12-03 ("undefined method '[]' for nil" in Utils::Bottles.load_tab).
+# The release binary links only system libraries. It goes into cargo's bin
+# directory, as the cargo-installed tools below do, which is on PATH and, in
+# CI, on the cache volume.
 CCACHE_VERSION=4.14.4
 CCACHE_SHA256=de1429cbcd37d761c5b01153aa99f6f7df7b9a6796d0bd6661bea72782954c72
 if command -v ccache >/dev/null 2>&1 && ccache --version | head -n 1 | grep -qx "ccache version ${CCACHE_VERSION}"; then
@@ -154,8 +154,7 @@ fi
 
 # Install required Rust toolchains. Keep in sync with the in-repo
 # rust-toolchain.toml files and .devcontainer/Dockerfile:
-#   - 1.93.0             hogd/rust + CMakeLists Rust_TOOLCHAIN
-#   - 1.96.0             pre-staged for the planned stable-Rust unification
+#   - 1.96.0             hogd/rust + CMakeLists Rust_TOOLCHAIN
 #   - CONTRACTS_NIGHTLY  built_contracts (rv32 + build-std), read from its
 #                        rust-toolchain.toml so this list cannot go stale
 # TOML allows spaces around '=', either quote style and a trailing comment.
@@ -166,7 +165,7 @@ if [ -z "$CONTRACTS_NIGHTLY" ]; then
   echo "ERROR: no channel in built_contracts/rust-toolchain.toml"
   exit 1
 fi
-RUST_TOOLCHAINS=("1.93.0" "1.96.0" "$CONTRACTS_NIGHTLY")
+RUST_TOOLCHAINS=("1.96.0" "$CONTRACTS_NIGHTLY")
 for tc in "${RUST_TOOLCHAINS[@]}"; do
   if ! rustup toolchain list | grep -q "^$tc"; then
     echo "Installing Rust toolchain: $tc"
@@ -208,7 +207,7 @@ else
 fi
 
 # Install clippy for required toolchains
-for tc in "1.93.0" "1.96.0"; do
+for tc in "1.96.0"; do
   if ! rustup component list --installed --toolchain "$tc" | grep -q clippy; then
     echo "Installing clippy for $tc..."
     rustup component add clippy --toolchain "$tc"

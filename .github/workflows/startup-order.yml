@@ -3,7 +3,7 @@ name: Node Startup Order (Namespace)
 # Debug-builds the node and launches its binaries directly (no hog_sched)
 # in several start orders, asserting no process crashes on startup.
 
-# Manual dispatch only — run on demand from the Actions tab.
+# Manual dispatch only: run on demand from the Actions tab.
 on:
   workflow_dispatch:
 
@@ -93,7 +93,7 @@ jobs:
       - name: Build GCC Debug (node binaries only)
         run: |
           # Configure only (-n), then build just the node daemons this test
-          # launches and their transitive deps — not the whole tree, tests, or
+          # launches and their transitive deps, not the whole tree, tests, or
           # benchmarks. Target names from the hogd/*/CMakeLists.txt files
           # The CMake target names match the installed executable names.
           ./scripts/build.sh -d build/gcc -t Debug -c gcc -f "-Werror" -n

@@ -2,13 +2,11 @@
 
 #include <algorithm>
 #include <cassert>
-#include <future>
 #include <limits>
 #include <random>
 #include <span>
 #include <tuple>
 #include <utility>
-#include <vector>
 
 #include "auth_claim.hh"
 #include "built_contracts/itc_erc20.h"
@@ -83,6 +81,18 @@ ERC20BasicAuthExperimentState::initialize_wallets(
   }
 }
 
+const AuthClaim &
+ERC20BasicAuthExperimentState::self_auth_claim()
+{
+  static const AuthClaim claim = [] {
+    AuthClaim c(AuthClaimType::kSourceAddressAuthData);
+    c.source_address_claim().allowed_keys = 1 << 0;
+    c.source_address_claim().required_weight = 1;
+    return c;
+  }();
+  return claim;
+}
+
 void
 ERC20BasicAuthExperimentState::add_signature(SignedTransaction &tx,
                                              size_t wallet_index) const
@@ -108,13 +118,6 @@ ERC20BasicAuthExperimentState::generate_experiment()
   using erc20_meta = ContractTraitMeta<itc_erc20::ERC20>;
   using wallet_meta =
       ContractTraitMeta<simple_wallet_authclaim::SimpleWalletAuthClaim>;
-
-  const static AuthClaim self_auth_claim = [] {
-    AuthClaim claim(AuthClaimType::kSourceAddressAuthData);
-    claim.source_address_claim().allowed_keys = 1 << 0;
-    claim.source_address_claim().required_weight = 1;
-    return claim;
-  }();
 
   auto erc20_contract = erc20_meta::load_rv32();
   auto wallet_contract = wallet_meta::load_rv32();
@@ -187,7 +190,7 @@ ERC20BasicAuthExperimentState::generate_experiment()
                     Uniquifier{.block_expiry_height =
                                    make_init_mint_expiry_height(i - 1),
                                .nonce = i},
-                .auth_claim = self_auth_claim,
+                .auth_claim = self_auth_claim(),
             },
     };
     add_signature(tx, 0);
@@ -219,13 +222,6 @@ x23::Async<LoadgenStatus<LoadgenExtension>>
 ERC20BasicAuthExperimentState::extend_experiment(
     uint64_t num_txs, BlockHeight expiry_height) const
 {
-  const static AuthClaim self_auth_claim = [] {
-    AuthClaim claim(AuthClaimType::kSourceAddressAuthData);
-    claim.source_address_claim().allowed_keys = 1 << 0;
-    claim.source_address_claim().required_weight = 1;
-    return claim;
-  }();
-
   if (!check_config_valid()) {
     co_return LoadgenError{LoadgenRPCError::kLoadgenRPCErrorInvalidConfig};
   }
@@ -240,8 +236,8 @@ ERC20BasicAuthExperimentState::extend_experiment(
     batch_size++;
   }
 
-  std::vector<std::future<void>> futures;
-  futures.reserve(nthread);
+  WorkerPool::JobScope jobs;
+  jobs.reserve(nthread);
   for (size_t i = 0; i < nthread; ++i) {
     size_t start = i * batch_size;
     size_t end = std::min<size_t>(start + batch_size, num_txs);
@@ -249,69 +245,62 @@ ERC20BasicAuthExperimentState::extend_experiment(
       assert(end == num_txs);
     }
 
-    futures.emplace_back(WorkerPool::get_default_pool().submit(
-        [this, &work_txs, start, end, expiry_height]() {
-          std::random_device rd;
-          std::mt19937 gen(rd());
+    jobs.submit([this, &work_txs, start, end, expiry_height]() {
+      std::random_device rd;
+      std::mt19937 gen(rd());
 
-          std::uniform_int_distribution<size_t> dist(1, config_.num_addresses);
+      std::uniform_int_distribution<size_t> dist(1, config_.num_addresses);
 
-          uint64_t base_nonce = std::uniform_int_distribution<uint64_t>(
-              0, std::numeric_limits<uint64_t>::max())(gen);
+      uint64_t base_nonce = std::uniform_int_distribution<uint64_t>(
+          0, std::numeric_limits<uint64_t>::max())(gen);
 
-          auto make_account_pair = [&]() -> std::pair<size_t, size_t> {
-            auto sender = dist(gen);
-            auto receiver = sender;
-            while (receiver == sender) {
-              receiver = dist(gen);
-            }
-            return std::make_pair(sender, receiver);
-          };
+      auto make_account_pair = [&]() -> std::pair<size_t, size_t> {
+        auto sender = dist(gen);
+        auto receiver = sender;
+        while (receiver == sender) {
+          receiver = dist(gen);
+        }
+        return std::make_pair(sender, receiver);
+      };
 
-          using erc20_meta = ContractTraitMeta<itc_erc20::ERC20>;
-          using wallet_meta =
-              ContractTraitMeta<simple_wallet_authclaim::SimpleWalletAuthClaim>;
+      using erc20_meta = ContractTraitMeta<itc_erc20::ERC20>;
+      using wallet_meta =
+          ContractTraitMeta<simple_wallet_authclaim::SimpleWalletAuthClaim>;
 
-          for (size_t j = start; j < end; ++j) {
-            auto [sender, receiver] = make_account_pair();
-            uint128_t amount = 10;
+      for (size_t j = start; j < end; ++j) {
+        auto [sender, receiver] = make_account_pair();
+        uint128_t amount = 10;
 
-            // has to match the deserialized objects in simple_wallet::do_action
-            static auto entrypoint_transfer =
-                erc20_meta::entrypoint<u8"transfer">();
-            Calldata internal_calldata =
-                x23::serialize(erc20_address_, entrypoint_transfer,
-                               GasAmount{1'000'000},
-                               erc20_meta::make_calldata<u8"transfer">(
-                                   wallets_[receiver].address,
-                                   make_amount(amount)));
+        // has to match the deserialized objects in simple_wallet::do_action
+        static auto entrypoint_transfer =
+            erc20_meta::entrypoint<u8"transfer">();
+        Calldata internal_calldata = x23::serialize(
+            erc20_address_, entrypoint_transfer, GasAmount{1'000'000},
+            erc20_meta::make_calldata<u8"transfer">(wallets_[receiver].address,
+                                                    make_amount(amount)));
 
-            static auto entrypoint_do_action =
-                wallet_meta::entrypoint<u8"do_action">();
-            Invocation invocation = {
-                .invoked_address = wallets_[sender].address,
-                .entrypoint = entrypoint_do_action,
-                .gas_limit = GasAmount{100'000},
-                .calldata = wallet_meta::make_calldata<u8"do_action">(
-                    internal_calldata),
-            };
+        static auto entrypoint_do_action =
+            wallet_meta::entrypoint<u8"do_action">();
+        Invocation invocation = {
+            .invoked_address = wallets_[sender].address,
+            .entrypoint = entrypoint_do_action,
+            .gas_limit = GasAmount{100'000},
+            .calldata =
+                wallet_meta::make_calldata<u8"do_action">(internal_calldata),
+        };
 
-            work_txs[j] = SignedTransaction{
-                .tx = Transaction{.invocation = std::move(invocation),
-                                  .uniquifier =
-                                      Uniquifier{.block_expiry_height =
-                                                     expiry_height,
-                                                 .nonce = base_nonce + j},
-                                  .auth_claim = self_auth_claim},
-            };
-            add_signature(work_txs[j], sender);
-          }
-        }));
+        work_txs[j] = SignedTransaction{
+            .tx = Transaction{.invocation = std::move(invocation),
+                              .uniquifier = Uniquifier{.block_expiry_height =
+                                                           expiry_height,
+                                                       .nonce = base_nonce + j},
+                              .auth_claim = self_auth_claim()},
+        };
+        add_signature(work_txs[j], sender);
+      }
+    });
   }
-
-  for (auto &future : futures) {
-    future.wait();
-  }
+  jobs.wait();
 
   LoadgenExtension ret;
   co_await t_to_parallel_batch(x23::span<const SignedTransaction>(work_txs),

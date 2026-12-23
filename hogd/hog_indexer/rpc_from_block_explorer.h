@@ -68,7 +68,7 @@ public:
       return BlockLookupResult(BlockLookupOutcome::BlockNotFound);
     }
     BlockLookupResult result(BlockLookupOutcome::BlockFound);
-    result.value() = std::move(**status);
+    result.block() = std::move(**status);
     return result;
   }
 

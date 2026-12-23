@@ -41,9 +41,11 @@
 #include "hogd/db_shard_routing/shard_routing.h"
 #include "hogd/hog_db/hog_types.h"
 #include "hogd/hog_db/invariant.h"
+#include "hogd/hog_db/invariant_contract_refcount.h"
 #include "hogd/hog_db/invariant_native_token_age.h"
 #include "hogd/hog_db/invariant_native_token_conservation.h"
 #include "hogd/hog_db/invariant_shard_ownership.h"
+#include "hogd/hog_db/rust_ramdb.h"
 #include "hogd/hog_db/status.h"
 #include "hogd/ramdb/db.h"
 #include "hogd/ramdb/db_status.h"
@@ -57,62 +59,266 @@ class ChangeSet;
 
 // RAMDB is the low-level interface used by hog_db to access the ramdb.
 class RAMDB {
+  template<typename F> auto dispatch_status(F fn)
+  {
+    if (auto *r = rust_db()) {
+      return fn(*r);
+    }
+    return fn(cpp_db()).transform_error(to_hog_db_error);
+  }
+
 public:
   RAMDB() = default;
-  explicit RAMDB(std::unique_ptr<Database> db) : db_(std::move(db)) {}
+  explicit RAMDB(std::unique_ptr<Database> db) : engine_(std::move(db))
+  {
+    CHECK(std::get<std::unique_ptr<Database>>(engine_) != nullptr);
+  }
+  explicit RAMDB(std::unique_ptr<RustRamdb> db) : engine_(std::move(db))
+  {
+    CHECK(std::get<std::unique_ptr<RustRamdb>>(engine_) != nullptr);
+  }
   ~RAMDB() = default;
 
-  RAMDB(RAMDB &&db) noexcept : db_(std::move(db.db_)) {}
+  static HogDbStatus<RAMDB>
+  open(std::string_view path, size_t heap_size, int bucket_order = 0,
+       size_t log_file_size_threshold = kDiskLogFileThreshold,
+       RamdbBackend backend = RustRamdb::default_backend())
+  {
+    if (backend == RamdbBackend::kRust) {
+      auto db = RustRamdb::open(path, heap_size, bucket_order,
+                                log_file_size_threshold);
+      if (!db) {
+        return db.error();
+      }
+      return RAMDB(std::move(*db));
+    }
+    auto db =
+        Database::open(path, heap_size, bucket_order, log_file_size_threshold);
+    if (!db) {
+      return to_hog_db_error(db.error());
+    }
+    return RAMDB(std::move(*db));
+  }
+
+  static HogDbStatus<RAMDB>
+  open_truncate(std::string_view path, uint64_t lsn, size_t heap_size,
+                int bucket_order = 0,
+                size_t log_file_size_threshold = kDiskLogFileThreshold,
+                RamdbBackend backend = RustRamdb::default_backend())
+  {
+    if (backend == RamdbBackend::kRust) {
+      auto db = RustRamdb::open_truncate(path, lsn, heap_size, bucket_order,
+                                         log_file_size_threshold);
+      if (!db) {
+        return db.error();
+      }
+      return RAMDB(std::move(*db));
+    }
+    auto db = Database::open_truncate(path, lsn, heap_size, bucket_order,
+                                      log_file_size_threshold);
+    if (!db) {
+      return to_hog_db_error(db.error());
+    }
+    return RAMDB(std::move(*db));
+  }
+
+  static HogDbStatus<RAMDB>
+  open_read_only_at_lsn(std::string_view path, uint64_t lsn, size_t heap_size,
+                        int bucket_order = 0,
+                        size_t log_file_size_threshold = kDiskLogFileThreshold,
+                        RamdbBackend backend = RustRamdb::default_backend())
+  {
+    if (backend == RamdbBackend::kRust) {
+      auto db = RustRamdb::open_at_lsn(path, lsn, heap_size, bucket_order,
+                                       log_file_size_threshold);
+      if (!db) {
+        return db.error();
+      }
+      return RAMDB(std::move(*db));
+    }
+    auto db = Database::open_lsn(path, lsn, heap_size, bucket_order,
+                                 log_file_size_threshold);
+    if (!db) {
+      return to_hog_db_error(db.error());
+    }
+    return RAMDB(std::move(*db));
+  }
+
+  static HogDbStatus<uint64_t>
+  verify(std::string_view path, size_t heap_size,
+         RamdbBackend backend = RustRamdb::default_backend())
+  {
+    if (backend == RamdbBackend::kRust) {
+      return RustRamdb::verify_strict(path);
+    }
+    return Database::check(path, heap_size).transform_error(to_hog_db_error);
+  }
+
+  static HogDbStatus<uint64_t>
+  verify_recoverable(std::string_view path, size_t heap_size,
+                     uint64_t *out_torn_tail_bytes = nullptr,
+                     RamdbBackend backend = RustRamdb::default_backend())
+  {
+    if (backend == RamdbBackend::kRust) {
+      return RustRamdb::verify_recoverable(path, out_torn_tail_bytes);
+    }
+    if (out_torn_tail_bytes != nullptr) {
+      *out_torn_tail_bytes = 0;
+    }
+    return Database::check(path, heap_size).transform_error(to_hog_db_error);
+  }
+
+  // Opens a writable database for normal startup:
+  // - Rust backend opens directly in a single pass (verifying the active
+  //   recovery chain and truncating any torn tail) and logs torn-tail details
+  //   keyed by reason (info for uncommitted chunks, warn for anything else).
+  // - C++ backend runs Database::check() to discover the highest valid LSN
+  //   before Database::open_lsn().
+  static HogDbStatus<RAMDB>
+  open_writable(std::string_view path, size_t heap_size, int bucket_order = 0,
+                size_t log_file_size_threshold = kDiskLogFileThreshold,
+                RamdbBackend backend = RustRamdb::default_backend())
+  {
+    if (backend == RamdbBackend::kRust) {
+      auto db = RustRamdb::open(path, heap_size, bucket_order,
+                                log_file_size_threshold);
+      if (!db) {
+        return db.error();
+      }
+      const uint64_t lsn = (*db)->current_lsn();
+      const RustRamdb::TornTailInfo torn = (*db)->torn_tail_info();
+      if (torn.bytes_truncated > 0) {
+        if (torn.uncommitted_only) {
+          info("database '{}' truncated {} bytes of uncommitted WAL tail at "
+               "LSN {} ({})",
+               path, torn.bytes_truncated, lsn, torn.reason);
+        }
+        else {
+          warn("database '{}' truncated {} bytes of torn WAL tail at LSN {} "
+               "({})",
+               path, torn.bytes_truncated, lsn, torn.reason);
+        }
+      }
+      info("database '{}' opened; current LSN is {}", path, lsn);
+      return RAMDB(std::move(*db));
+    }
+    auto lsn = Database::check(path, heap_size);
+    if (!lsn) {
+      return to_hog_db_error(lsn.error());
+    }
+    info("database '{}' passed integrity check; current LSN is {}", path, *lsn);
+    auto db = Database::open_lsn(path, *lsn, heap_size, bucket_order,
+                                 log_file_size_threshold);
+    if (!db) {
+      return to_hog_db_error(db.error());
+    }
+    return RAMDB(std::move(*db));
+  }
+
+  static HogDbStatus<RAMDB> open_writable_at_verified_lsn(
+      std::string_view path, uint64_t verified_lsn, size_t heap_size,
+      int bucket_order = 0,
+      size_t log_file_size_threshold = kDiskLogFileThreshold,
+      RamdbBackend backend = RustRamdb::default_backend())
+  {
+    if (backend == RamdbBackend::kRust) {
+      auto db = RustRamdb::open(path, heap_size, bucket_order,
+                                log_file_size_threshold);
+      if (!db) {
+        return db.error();
+      }
+      if ((*db)->current_lsn() != verified_lsn) {
+        error("ramdb opened at LSN {}, expected verified LSN {}",
+              (*db)->current_lsn(), verified_lsn);
+        return HogDbError(HogDbCode::kCorruption);
+      }
+      return RAMDB(std::move(*db));
+    }
+    auto db = Database::open_lsn(path, verified_lsn, heap_size, bucket_order,
+                                 log_file_size_threshold);
+    if (!db) {
+      return to_hog_db_error(db.error());
+    }
+    return RAMDB(std::move(*db));
+  }
+
+  RAMDB(RAMDB &&db) noexcept
+    : engine_(std::move(db.engine_)), sync_hook_(std::move(db.sync_hook_))
+  {}
   RAMDB &operator=(RAMDB &&db) noexcept
   {
-    db_ = std::move(db.db_);
+    engine_ = std::move(db.engine_);
+    sync_hook_ = std::move(db.sync_hook_);
     return *this;
   }
   RAMDB(const RAMDB &db) = delete;
   RAMDB &operator=(const RAMDB &db) = delete;
 
+  bool is_rust() const { return rust_db() != nullptr; }
+
   HogDbStatus<DBItem> get(std::span<const std::byte> key)
   {
-    return db_->get(key).transform_error(to_hog_db_error);
+    return dispatch_status([&](auto &db) { return db.get(key); });
   }
 
   HogDbStatus<void> get_if_type(std::span<const std::byte> key, uint8_t type,
                                 std::span<std::byte> val_out)
   {
-    return db_->get_if_type(key, type, val_out)
-        .transform_error(to_hog_db_error);
+    return dispatch_status(
+        [&](auto &db) { return db.get_if_type(key, type, val_out); });
   }
 
   HogDbStatus<OwningSpan<const std::byte>>
   get_if_type(std::span<const std::byte> key, uint8_t type)
   {
-    return db_->get_if_type(key, type).transform_error(to_hog_db_error);
+    return dispatch_status([&](auto &db) { return db.get_if_type(key, type); });
   }
 
   HogDbStatus<size_t> get_size(std::span<const std::byte> key)
   {
-    return db_->get_size(key).transform_error(to_hog_db_error);
+    return dispatch_status([&](auto &db) { return db.get_size(key); });
   }
 
   HogDbStatus<uint8_t> get_type(std::span<const std::byte> key)
   {
-    return db_->get_type(key).transform_error(to_hog_db_error);
+    return dispatch_status([&](auto &db) { return db.get_type(key); });
   }
 
   HogDbStatus<void> put(std::span<const std::byte> key, uint8_t type,
                         std::span<const std::byte> val)
   {
-    return db_->put(key, type, val).transform_error(to_hog_db_error);
+    return dispatch_status([&](auto &db) { return db.put(key, type, val); });
   }
 
   HogDbStatus<void> remove(std::span<const std::byte> key)
   {
-    return db_->remove(key).transform_error(to_hog_db_error);
+    return dispatch_status([&](auto &db) { return db.remove(key); });
+  }
+
+  HogDbStatus<void>
+  apply_partitions(const std::vector<std::vector<MaterializedChange>> &vecs,
+                   WorkerPool &pool = WorkerPool::get_default_pool())
+  {
+    auto *r = rust_db();
+    CHECK(r != nullptr);
+    return r->apply_partitions(vecs, pool);
+  }
+
+  using SyncHookForTest = std::function<std::optional<HogDbStatus<uint64_t>>()>;
+
+  void set_sync_hook_for_test(SyncHookForTest hook)
+  {
+    sync_hook_ = std::move(hook);
   }
 
   HogDbStatus<uint64_t> commit()
   {
-    return db_->sync().transform_error(to_hog_db_error);
+    if (sync_hook_) [[unlikely]] {
+      if (auto override_res = sync_hook_(); override_res.has_value()) {
+        return *override_res;
+      }
+    }
+    return dispatch_status([](auto &db) { return db.sync(); });
   }
 
   // commit_and_snapshot persists all pending changes and starts a full
@@ -122,7 +328,16 @@ public:
   // a later commit retries.
   HogDbStatus<uint64_t> commit_and_snapshot()
   {
-    return db_->sync_and_snapshot(0)
+    if (sync_hook_) [[unlikely]] {
+      if (auto override_res = sync_hook_(); override_res.has_value()) {
+        return *override_res;
+      }
+    }
+    if (auto *r = rust_db()) {
+      return r->sync_and_snapshot();
+    }
+    return cpp_db()
+        .sync_and_snapshot(0)
         .transform([](auto &&ret) { return ret.first; })
         .transform_error(to_hog_db_error);
   }
@@ -130,21 +345,79 @@ public:
   // snapshot_recommended returns true when enough WAL has accumulated
   // beyond snapshot coverage that commit_and_snapshot() would let disk
   // cleanup reclaim it.
-  bool snapshot_recommended() const { return db_->snapshot_recommended(); }
+  bool snapshot_recommended() const
+  {
+    if (const auto *r = rust_db()) {
+      return r->snapshot_recommended();
+    }
+    return cpp_db().snapshot_recommended();
+  }
+
+  void register_metrics()
+  {
+    if (is_rust()) {
+      RustRamdb::register_metrics();
+      return;
+    }
+    if (auto *p = std::get_if<std::unique_ptr<Database>>(&engine_);
+        p != nullptr && *p != nullptr) {
+      (*p)->register_metrics();
+    }
+  }
 
   // disk_bytes_written returns the total bytes written to WAL log files since
   // the last database recovery.
-  size_t disk_bytes_written() const { return db_->disk_bytes_written(); }
+  size_t disk_bytes_written() const
+  {
+    if (const auto *r = rust_db()) {
+      return r->disk_bytes_written();
+    }
+    return cpp_db().disk_bytes_written();
+  }
 
   void get_each_parallel(GetEachCallback fn,
                          size_t width = kDefaultParallelRangeWidth,
                          WorkerPool &pool = WorkerPool::get_default_pool())
   {
-    db_->get_each_parallel(std::move(fn), width, pool);
+    if (auto *r = rust_db()) {
+      r->get_each_parallel(std::move(fn), width, pool);
+      return;
+    }
+    cpp_db().get_each_parallel(std::move(fn), width, pool);
   }
 
 private:
-  std::unique_ptr<Database> db_;
+  using Engine = std::variant<std::monostate, std::unique_ptr<Database>,
+                              std::unique_ptr<RustRamdb>>;
+
+  RustRamdb *rust_db()
+  {
+    auto *p = std::get_if<std::unique_ptr<RustRamdb>>(&engine_);
+    return p != nullptr ? p->get() : nullptr;
+  }
+
+  const RustRamdb *rust_db() const
+  {
+    const auto *p = std::get_if<std::unique_ptr<RustRamdb>>(&engine_);
+    return p != nullptr ? p->get() : nullptr;
+  }
+
+  Database &cpp_db()
+  {
+    auto *p = std::get_if<std::unique_ptr<Database>>(&engine_);
+    CHECK(p != nullptr && *p != nullptr);
+    return **p;
+  }
+
+  const Database &cpp_db() const
+  {
+    const auto *p = std::get_if<std::unique_ptr<Database>>(&engine_);
+    CHECK(p != nullptr && *p != nullptr);
+    return **p;
+  }
+
+  Engine engine_;
+  SyncHookForTest sync_hook_;
 };
 
 // Prefix is a prefix appended to each key to form an overall key that
@@ -263,9 +536,12 @@ make_contract_code_key(const SHA256Hash &hash)
   return ret;
 }
 
-// Item type identifiers; stored in the type field in ramdb. This is the one
-// enum for item type bytes: values must never overlap, even though some are
-// only meaningful under particular key prefixes. Every value is
+// Native-token ages are scheduler bookkeeping, not state items.
+// Existing databases store these rows with type 0.
+inline constexpr uint8_t kNativeTokenAgeRow = 0;
+
+// State item type identifiers stored in the type field in ramdb. Values must
+// never overlap, even under different key prefixes. Every value is
 // consensus-frozen once shipped -- the (key, type, value) triple of each
 // state item feeds the db_hash.
 //
@@ -534,7 +810,6 @@ make_retrocausal_queue_block_key(const ItemKey &key, uint64_t block_number)
   return ret;
 }
 
-// hogDBDAO provides a data access object (DAO) for hog_db's persistent state.
 class HogDbDAO {
 public:
   HogDbDAO() = default;
@@ -589,6 +864,9 @@ public:
           std::make_unique<ShardOwnershipInvariant>(identity));
     }
     invariants_.push_back(std::make_unique<NativeTokenAgeInvariant>());
+    // Unconditional: once metadata and refcount rows split across shards, a
+    // shard sees only one side of this check, and it fails so that we notice.
+    invariants_.push_back(std::make_unique<ContractRefcountInvariant>());
   }
 
   void clear_invariants() { invariants_.clear(); }

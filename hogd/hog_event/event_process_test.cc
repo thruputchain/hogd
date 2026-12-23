@@ -65,12 +65,13 @@ empty_proposal_txs()
 }
 
 ConsensusValue
-make_consensus_value(BlockHeight height, SHA256Hash event_root)
+make_consensus_value(BlockHeight height, const EventBlockRoots &roots)
 {
   ProposalTxs proposal_txs = empty_proposal_txs();
   ConsensusValue value{};
   value.proposal_header.block_height = height;
-  value.proposal_header.events_hash = event_root;
+  value.proposal_header.events_hash = roots.events_hash;
+  value.proposal_header.outbound_hash = roots.outbound_hash;
   auto txs_root = compute_indexer_txs_root(/*tx_bodies=*/{});
   CHECK(txs_root.has_value());
   value.proposal_header.txs_hash = *txs_root;
@@ -148,7 +149,7 @@ commit_empty_block(event_sched_client &rpc, BlockID block_id,
   CHECK_EQ(rpc.eventsched_open_block(block_id)(), RPCError::kRPCNone);
   EventBlockResult closed = rpc.eventsched_close_block(block_id, height)();
   CHECK_EQ(closed.error(), RPCError::kRPCNone);
-  ConsensusValue value = make_consensus_value(height, closed.root_hash());
+  ConsensusValue value = make_consensus_value(height, closed.roots());
   value.prev_hash = std::move(prev_hash);
   CHECK_EQ(rpc.eventsched_commit_block(block_id, value)(), RPCError::kRPCNone);
   return value;

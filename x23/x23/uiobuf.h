@@ -144,6 +144,9 @@ static_assert(is_bytevec<VecQ<std::uint8_t>>);
 // kCopyThreshold, but will assume ownership of larger Bufs moved in.
 struct BufVec {
   static constexpr size_t kCopyThreshold = 4096;
+  // Capacity of the buffers small writes are copied into.
+  static constexpr size_t kStagingSize = 2 * kCopyThreshold;
+  static constexpr size_t kMaxStagingSize = 1 << 20;
 
   struct Storage {
     Buf bytes_;
@@ -206,13 +209,13 @@ struct BufVec {
     if (!nbytes)
       return;
     if (storage_.empty())
+      storage_.emplace_back().bytes_.reserve(std::max(kStagingSize, nbytes));
+    else if (storage_.back().room() < nbytes) {
+      // Read the capacity before emplace_back() changes back().
+      const size_t cap = storage_.back().bytes_.capacity();
       storage_.emplace_back().bytes_.reserve(
-          std::max(2 * kCopyThreshold, nbytes));
-    else if (storage_.back().room() < nbytes)
-      storage_.emplace_back().bytes_.reserve(
-          std::max(nbytes,
-                   std::min<size_t>(PTRDIFF_MAX,
-                                    2 * storage_.back().bytes_.capacity())));
+          std::max(nbytes, std::min(kMaxStagingSize, 2 * cap)));
+    }
     Storage &back = storage_.back();
     auto *p = back.copy(b.data() + offset, nbytes);
     nbytes_ += nbytes;

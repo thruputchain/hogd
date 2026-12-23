@@ -24,7 +24,6 @@
 #include "hogd/base/chunk_items.h"
 #include "hogd/base/chunk_position.h"
 #include "hogd/base/chunk_run_sender.h"
-#include "hogd/base/compiler.h"
 #include "hogd/base/coropoll.h"
 #include "hogd/base/log.h"
 #include "hogd/base/os.h"
@@ -276,17 +275,15 @@ Scheduler::apply_committed_block_native_token_ages(
       native_token_ages_by_account;
   std::unordered_map<ContractAddress, uint128_t, SipHash24Hasher>
       native_tokens_spent_by_account;
-  std::unordered_set<ContractAddress, SipHash24Hasher> skipped_accounts =
-      std::move(read_result.missing);
+  auto &eligible_accounts = read_result.found;
   std::unordered_set<ContractAddress, SipHash24Hasher> touched_accounts;
   native_token_ages_by_account.reserve(txs.size());
   native_tokens_spent_by_account.reserve(txs.size());
-  skipped_accounts.reserve(txs.size());
   touched_accounts.reserve(txs.size());
 
   for (const SignedTransaction &tx : txs) {
     const ContractAddress &account = tx.tx.invocation.invoked_address;
-    if (skipped_accounts.contains(account)) {
+    if (!eligible_accounts.contains(account)) {
       continue;
     }
 
@@ -317,7 +314,7 @@ Scheduler::apply_committed_block_native_token_ages(
     if (!apply_committed_tx_native_token_age(
             tx, native_token_age_it->second,
             native_tokens_spent_by_this_account, block_height)) {
-      skipped_accounts.insert(account);
+      eligible_accounts.erase(account);
       native_token_ages_by_account.erase(account);
       native_tokens_spent_by_account.erase(account);
     }
@@ -369,9 +366,7 @@ Scheduler::read_average_native_token_ages(
     for (size_t i = 0; i < results.size(); i++) {
       const NativeTokenAgeResult &res = results[i];
       if (res.result() != DbSchedResult::DbSchedResultOK) {
-        info("read_average_native_token_ages did not return OK for address {}",
-             show_byte_array(batch[i]));
-        ret.missing.insert(batch[i]);
+        ret.missing.emplace(batch[i], res.result());
         continue;
       }
 
@@ -852,7 +847,7 @@ Scheduler::add_txs(const x23::XdrVec<SignedTransaction> &txs,
   // cannot hide its overhead by removing the [co_await] below, doing other
   // work, and then calling [co_await] on the handle. We instead need to execute
   // [read_average_native_token_ages] on a separate thread.
-  const auto &[found, missing] = co_await read_average_native_token_ages(txs);
+  const auto ages = co_await read_average_native_token_ages(txs);
 
   const std::vector<ChunkRange> chunks =
       make_chunks(txs.size(), available_parallelism());
@@ -864,35 +859,35 @@ Scheduler::add_txs(const x23::XdrVec<SignedTransaction> &txs,
                          const x23::XdrVec<TransactionHash> &tx_hashes,
                          const SignedTransactionHashBatch &signed_tx_hashes,
                          CachedVariant on_variant,
-                         const std::unordered_set<ContractAddress,
-                                                  SipHash24Hasher> &missing,
+                         const ReadAverageNativeTokenAgesResult &ages,
                          SchedGatewaySubmitOutcomeBatch &outcomes,
                          Scheduler &scheduler) noexcept -> x23::Async<void> {
       co_await default_coropoll().pool_.bg();
 
       size_t num_added = 0;
       for (size_t tx_idx = chunk->start; tx_idx < chunk->end; tx_idx++) {
-        if (missing.contains(txs[tx_idx].tx.invocation.invoked_address)) {
-          // The DB RPC currently cannot distinguish an unknown account
-          // from a transient or internal read failure. Standalone-pubkey
-          // claims can authenticate without an on-chain auth entry and
-          // reach this path, so conservatively report the ambiguous
-          // scheduler-side failure as internal.
-          info("scheduler: dropping tx after native-token-age lookup failed "
-               "for {}",
-               show_byte_array(txs[tx_idx].tx.invocation.invoked_address));
+        const auto &sender = txs[tx_idx].tx.invocation.invoked_address;
+        if (const auto it = ages.missing.find(sender);
+            it != ages.missing.end()) {
+          const bool unfunded =
+              it->second == DbSchedResult::DbSchedResultUnfunded;
           outcomes[tx_idx] =
-              SchedGatewaySubmitOutcome::SchedGatewaySubmitInternalError;
+              unfunded
+                  ? SchedGatewaySubmitOutcome::SchedGatewaySubmitUnfunded
+                  : SchedGatewaySubmitOutcome::SchedGatewaySubmitInternalError;
+          const auto code =
+              unfunded
+                  ? SchedulerErrorCode::SchedulerErrorInsufficientNativeTokens
+                  : SchedulerErrorCode::SchedulerErrorNativeTokenAgeUnavailable;
           scheduler.record_transaction_outcome(
               tx_hashes[tx_idx],
-              /*status=*/SchedulerTransactionStatus::SchedulerTransactionRetry,
+              unfunded ? SchedulerTransactionStatus::SchedulerTransactionDropped
+                       : SchedulerTransactionStatus::SchedulerTransactionRetry,
               scheduler.current_block(),
               /*error_source=*/
               SchedulerTransactionErrorSource::
                   SchedulerTransactionErrorScheduler,
-              /*error_code=*/
-              static_cast<int32_t>(
-                  SchedulerErrorCode::SchedulerErrorNativeTokenAgeUnavailable));
+              static_cast<int32_t>(code));
           continue;
         }
         const TransactionHash &tx_hash = tx_hashes[tx_idx];
@@ -904,7 +899,7 @@ Scheduler::add_txs(const x23::XdrVec<SignedTransaction> &txs,
       }
       scheduler.size_.fetch_add(num_added, std::memory_order_relaxed);
       co_return;
-    }(&chunk, txs, tx_hashes, signed_tx_hashes, on_variant, missing, outcomes,
+    }(&chunk, txs, tx_hashes, signed_tx_hashes, on_variant, ages, outcomes,
                                                         *this));
   }
   for (x23::Async<void> &handle : handles) {
@@ -912,14 +907,14 @@ Scheduler::add_txs(const x23::XdrVec<SignedTransaction> &txs,
   }
 
   std::vector<AccountKey> account_keys;
-  account_keys.reserve(found.size());
+  account_keys.reserve(ages.found.size());
   // [get_account_key()] accesses [ready_accounts_], so we need to protect it
   // with the lock.
   InstrumentedCoroGuard cg(
       MempoolMetrics::instance().scheduler_global_lock_wait_seconds,
       MempoolMetrics::instance().scheduler_global_lock_hold_seconds);
   co_await cg(global_lock_);
-  for (const ContractAddress &account : found) {
+  for (const ContractAddress &account : ages.found) {
     if (account_excluded_from_block(account)) {
       continue;
     }
@@ -1200,33 +1195,10 @@ Scheduler::process_transfers(const BlockTransfers &transfers)
   // cannot hide its overhead by removing the [co_await] below, doing other
   // work, and then calling [co_await] on the handle. We instead need to execute
   // [read_average_native_token_ages] on a separate thread.
-  const auto &[_, missing] = co_await read_average_native_token_ages(transfers);
-
-  // A balance can be created without a pre-existing NativeTokenAge row. This is
-  // most visible during the genesis ceremony, where mint creates the first
-  // balance for each allocation recipient, but it is also the natural behavior
-  // for any account receiving native tokens for the first time. Seed those
-  // accounts with an empty NativeTokenAge; process_transfers_helper() below
-  // puts the received balance in the received group at this block's height.
-  std::unordered_map<ContractAddress, int128_t, SipHash24Hasher>
-      missing_account_deltas;
-  for (const Delta &delta : transfers.deltas) {
-    if (!missing.contains(delta.address)) {
-      continue;
-    }
-    // Only one DB shard should report a delta for an account.
-    CHECK(!missing_account_deltas.contains(delta.address));
-    int128_t &total = missing_account_deltas[delta.address];
-    CHECK(!integer_add_overflow(total, from_xdr(delta.native_token_delta),
-                                &total));
-  }
-  for (const ContractAddress &account : missing) {
-    const auto delta_it = missing_account_deltas.find(account);
-    CHECK(delta_it != missing_account_deltas.end());
-    CHECK_GT(delta_it->second, static_cast<int128_t>(0));
-    auto [account_state, lock] = accounts_[account];
-    account_state.native_token_age.address = account;
-  }
+  const auto ages = co_await read_average_native_token_ages(transfers);
+  // BalanceLock creates the age with the first balance. BlockTX commits
+  // both before sending deltas, even for genesis allocations.
+  CHECK(ages.missing.empty());
 
   const std::vector<ChunkRange> chunks =
       make_chunks(transfers.deltas.size(), available_parallelism());

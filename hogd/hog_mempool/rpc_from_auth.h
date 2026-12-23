@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <exception>
 #include <optional>
 #include <utility>
 
@@ -124,7 +125,14 @@ public:
       break;
     }
 
-    co_await (*callback)(height, std::move(key_changes));
+    // Release the in-flight count even if the callback throws, so
+    // unregister_callback() does not wait forever.
+    std::exception_ptr failure;
+    try {
+      co_await (*callback)(height, std::move(key_changes));
+    } catch (...) {
+      failure = std::current_exception();
+    }
 
     {
       x23::CoroGuard cg;
@@ -136,6 +144,9 @@ public:
       });
       callbacks_in_flight_.broadcast(&default_threadpool());
     }
+    if (failure) {
+      std::rethrow_exception(failure);
+    }
   }
 
   static x23::Async<auth_sched_client_t> get_client()
@@ -146,9 +157,10 @@ public:
     auto ret = co_await create_client<AuthMempool1>(
         server_address_to_sockaddr(card.address_for_mempool), /*retry=*/false,
         /*max_message_size=*/kBulkRpcMaxMessageSize);
-    if (!ret)
+    if (!ret) {
       panic("rpc_from_auth get_client connect failed: {}",
             ret.error().error_code().message());
+    }
     co_return std::move(*ret);
   }
 

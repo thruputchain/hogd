@@ -38,6 +38,7 @@
 #include "hogd/hog_exec/runtime/rv32/stack_usage.h"
 #include "hogd/hog_exec/runtime/syscall_meta_concept.h"
 #include "invoke_flag.hh"
+#include "outbound_queue.hh"
 #include "retrocausal_queue.hh"
 #include "rpc_types.hh"
 #include "storage_item.hh"
@@ -164,15 +165,18 @@ public:
       std::unique_ptr<InvocationFrameTrace> stashed_parent_trace) noexcept;
 
   InvocationFrameOutput get_most_recent_frame_output() const;
-  x23::Vec<TxEmittedEvent> get_most_recent_frame_events() const;
+  TxEmissions get_most_recent_frame_emissions() const;
   // As above, but move the output and events out instead of copying them (the
   // return buffer and event payloads can be large). For a caller that is done
   // with the handler: afterwards the getters above return unspecified values.
   InvocationFrameOutput extract_most_recent_frame_output();
-  x23::Vec<TxEmittedEvent> extract_most_recent_frame_events();
+  TxEmissions extract_most_recent_frame_emissions();
 
   void enable_tracing();
   InvocationFrameTrace const *get_trace() const;
+  // Moves the trace out; null if tracing was not enabled or the trace was
+  // dropped after an allocation failure.
+  std::unique_ptr<InvocationFrameTrace> extract_trace();
 
   void start_syscall_trace(SyscallNo syscall_number,
                            GasAmount current_gas_remaining);
@@ -203,19 +207,19 @@ public:
   validate_new_invocation(ContractAddress const &address, InvokeFlagSet flags,
                           ValidatedAuthTokens const &owned_auth_tokens) const;
 
-  // Copy events from the currently active invocation frame.
-  x23::Vec<TxEmittedEvent> copy_active_frame_events() const
+  // Copy what the currently active invocation frame emitted.
+  TxEmissions copy_active_frame_emissions() const
   {
     CHECK(!invocation_frame_stack_.empty());
-    return invocation_frame_stack_.copy_active_frame_events();
+    return invocation_frame_stack_.copy_active_frame_emissions();
   }
 
-  // Copy events from the last (root) frame after it has finished.
-  x23::Vec<TxEmittedEvent> copy_last_frame_events() const
+  // Copy what the last (root) frame emitted, after it has finished.
+  TxEmissions copy_last_frame_emissions() const
   {
     CHECK(last_frame_.has_value());
     // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
-    return (*last_frame_).get_events();
+    return (*last_frame_).get_emissions();
   }
   // Called after the root invocation completes (by root_invoke or the mock
   // path) with the root frame's result. Stores it as root_invoke_result_
@@ -263,7 +267,7 @@ public:
   // Intended for SDK / test surfacing. Note: on outcomes that abort without a
   // commit push (System/Unrecoverable errors, or an expired-uniquifier
   // ValidationFailure), this may reflect an earlier in-body try_invoke conflict
-  // rather than None — abort_transaction() does not reset it, so consumers
+  // rather than None: abort_transaction() does not reset it, so consumers
   // should key on the returned ExecResult (a genuine commit conflict is
   // ExecResultTxNonDeterministicError) before interpreting this value.
   DbConflictResult const &last_commit_conflict() const;
@@ -460,13 +464,15 @@ public:
   retrocausal_queue_consume(StorageKeyContractData const &key, bool peek);
 
   // == Native token syscalls ==
+  // Both take FrameItemKey::native_token_balance(address), so a caller that
+  // peeks and then reads lays out and hashes the key once.
   // The load cost get_native_token_balance() would charge now, without loading.
   // The two must agree on what counts as a cold touch.
   [[nodiscard]] GasAmount
-  peek_native_token_balance_load_gas(ContractAddress const &contract_address);
+  peek_native_token_balance_load_gas(FrameItemKey const &item_key);
   // Answers without a coroutine frame unless the snapshot cache misses.
   [[nodiscard]] x23::MaybeAsync<SystemStatus<StorageRead<int128_t>>>
-  get_native_token_balance(ContractAddress const &contract_address);
+  get_native_token_balance(FrameItemKey const &item_key);
   [[nodiscard]] SyscallStatus<void>
   modify_native_token_balance(ContractAddress const &contract_address,
                               int128_t transfer_amount);
@@ -478,6 +484,13 @@ public:
 
   [[nodiscard]] SystemStatus<SyscallStatus<void>>
   set_address_required_weight(Weight required_weight);
+
+  // == Outbound queue ==
+  // Counts one more insert into the current contract's outbound queue (see
+  // OutboundQueueItem), or fails with InvalidSyscallInput once the contract
+  // has made max_outbound_queue_block_entries in this transaction.
+  [[nodiscard]] SyscallStatus<void>
+  insert_outbound_message(OutboundMessageId const &message_id);
 
   // Auth token syscalls
   [[nodiscard]] SyscallStatus<uint32_t>
@@ -572,7 +585,7 @@ private:
   std::unique_ptr<TransactionStats> stats_ = nullptr;
 
   // only set at the end of the transaction
-  std::optional<InvocationFrame> last_frame_;
+  std::optional<RootFrameResult> last_frame_;
   InvokeResult root_invoke_result_ =
       InvokeResult{.result_ = {}, .gas_consumed_ = 0};
   // perform_initial_validation() rejected the transaction (expired replay
@@ -678,7 +691,7 @@ private:
   // Commit the last call frame, if the last call frame succeeds.
   // Extracts relevant data structures, to prepare for committing the
   // transaction.
-  void commit_last_call_frame_success(InvocationFrame &&frame);
+  void commit_last_call_frame_success(RootFrameResult &&frame);
 
   // Shared failure epilogue for the two-phase-commit push/commit sites in
   // try_commit_transaction() and commit_body_discarded(): records the 2pc

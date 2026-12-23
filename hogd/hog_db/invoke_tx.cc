@@ -169,12 +169,14 @@ InvokeTX::update_balance_lock(Address const &addr)
       ContractAddress contract_addr = addr.get_raw();
       // NOLINTBEGIN(bugprone-unchecked-optional-access)
       auto i = last.change.get_raw_nnint128();
-      if (i)
+      if (i) {
         trace("failed to modify lock for address {}: {}",
               x23::show(contract_addr), *i);
-      else
+      }
+      else {
         trace("failed to modify lock for address {}: nullopt",
               x23::show(contract_addr));
+      }
       // NOLINTEND(bugprone-unchecked-optional-access)
     }
     return status.error();
@@ -217,17 +219,21 @@ InvokeTX::commit()
   // release_balance (called in phase 2) can apply post-commit credit.
   // TODO(geoff): Balance keys currently never produce refunds
   // (BalanceLock::commit_change returns 0, locked_storage_cost is 0).
-  // Account deletion will break this invariant — when it lands, this
+  // Account deletion will break this invariant; when it lands, this
   // loop will need refund handling and release_balance will need to
   // handle the case where the balance lock is not yet finalized.
   HogDbError commit_error{HogDbCode::kInternal};
   bool failed = false;
+  // The code hashes whose refcounts this transaction bumps: one per address
+  // whose deployment first commits in the block.
+  std::vector<const SHA256Hash *> refcount_bumps;
 
   for (auto &[key, vec] : changes_) {
     if (!vec.empty() && key.is_address_balance()) {
       auto cost_change =
           block_.get().commit_change(*vec.back().lock, key,
-                                     std::move(vec.back().change));
+                                     std::move(vec.back().change),
+                                     &refcount_bumps);
       if (!cost_change.has_value()) {
         commit_error = cost_change.error();
         failed = true;
@@ -245,7 +251,8 @@ InvokeTX::commit()
       if (!vec.empty() && !key.is_address_balance()) {
         auto cost_change =
             block_.get().commit_change(*vec.back().lock, key,
-                                       std::move(vec.back().change));
+                                       std::move(vec.back().change),
+                                       &refcount_bumps);
         if (!cost_change.has_value()) {
           commit_error = cost_change.error();
           failed = true;
@@ -266,6 +273,18 @@ InvokeTX::commit()
             break;
           }
         }
+      }
+    }
+  }
+
+  // Phase 3: bump the refcounts. All are local for now; a sharded hog_db would
+  // bump the ones it holds and return the rest to the commit RPC's caller.
+  if (!failed) {
+    for (const auto *hash : refcount_bumps) {
+      if (auto r = block_.get().bump_contract_refcount(*hash); !r) {
+        commit_error = r.error();
+        failed = true;
+        break;
       }
     }
   }
@@ -574,6 +593,21 @@ InvokeTX::request_retrocausal_queue(const ItemKey &key,
     change.set_permanent_exclusive();
   }
   return request_change(key, std::move(change));
+}
+
+HogDbStatus<void>
+InvokeTX::request_outbox(const ItemKey &key, uint32_t message_count,
+                         StorageDeltaFlagSet flags)
+{
+  if (message_count == 0) {
+    return HogDbError(HogDbCode::kInvalidExecutorBehavior);
+  }
+  // Inserts always commute, so an outbox change is never exclusive.
+  if (flags & std::to_underlying(StorageDeltaFlags::ExclusiveLock)) {
+    last_conflict_reason_ = DbConflictCode::ExclusiveLockDenied;
+    return HogDbError(HogDbCode::kConflict);
+  }
+  return request_change(key, ItemChange(OutboxIt(message_count)));
 }
 
 DbConflictCode

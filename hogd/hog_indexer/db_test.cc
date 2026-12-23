@@ -678,7 +678,7 @@ TEST_F(IndexDBTest, GetEventsOrAcrossFilters)
   // "me in topic1"; ev[2] matches "me in topic2".
   //
   // But make_event fills all topics with a linear pattern so we
-  // need a more careful constructor for this — inline below.
+  // need a more careful constructor for this: inline below.
   auto make_event_manual = [&](uint32_t n,
                                std::initializer_list<uint8_t> topic_fills) {
     TxEmittedEvent e;
@@ -849,7 +849,7 @@ TEST_F(IndexDBTest, GetEventsMultiContractInOneTx)
   event_log1.events.push_back(make_event(contract_addr1, 2, 0));
 
   // Second tx: one event from contract1 (seq 0), one from
-  // contract2 (seq 1) — interleaved within the same TxEventLog.
+  // contract2 (seq 1), interleaved within the same TxEventLog.
   TxEventLog event_log2{};
   event_log2.tx_hash = tx_hash2;
   event_log2.events.push_back(make_event(contract_addr1, 1, 0));
@@ -1097,7 +1097,7 @@ TEST_F(IndexDBTest, OutOfOrderIngestHoldsWatermarkUntilGapFills)
   ContractAddress addr;
   std::ranges::fill(addr, 0xAA);
 
-  // First block defines the base — no need to start at 0.
+  // First block defines the base; no need to start at 0.
   ASSERT_TRUE(db->consume_events(7, std::vector{log_with_tx(addr, 0x01)}, {}));
   EXPECT_EQ(*db->latest_block(), 7);
 
@@ -1205,7 +1205,7 @@ TEST_F(IndexDBTest, GetEventsNegativeAnchorIsValidated)
   std::ranges::fill(addr, 0xAA);
   ASSERT_TRUE(db->consume_events(5, std::vector{log_with_tx(addr, 0x01)}, {}));
 
-  // Descending from below the retained range: empty page — the
+  // Descending from below the retained range: empty page; the
   // anchor must NOT wrap to the top of the key range and return the
   // newest event.
   {
@@ -1350,9 +1350,10 @@ TEST_F(IndexDBTest, EventCandidateBudgetCountsUniquePositionsBeforeTopics)
   TxEventLog log{};
   std::ranges::fill(log.tx_hash, 0x42);
   constexpr uint32_t kCount = 7;
-  for (uint32_t i = 0; i < kCount; ++i)
+  for (uint32_t i = 0; i < kCount; ++i) {
     log.events.push_back(
         make_event(i % 2 == 0 ? first : second, 1, i % 3 == 0 ? 0x11 : 0x22));
+  }
   ASSERT_TRUE(db->consume_events(10, std::vector{log}, {}));
   for (const auto order : {IterationOrder::IterationOrderAscending,
                            IterationOrder::IterationOrderDescending}) {

@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <cassert>
-#include <iterator>
 #include <limits>
 #include <map>
 #include <optional>
@@ -14,7 +13,6 @@
 
 #include "contract.hh"
 #include "db_conflict.hh"
-#include "event.hh"
 #include "ffi_enums.hh"
 #include "hogd/base/log.h"
 #include "hogd/base/network_config_params.h"
@@ -40,12 +38,13 @@ namespace hogd {
 
 InvocationFrame::InvocationFrame(
     ContractAddress const &address, Calldata &&calldata, InvokeFlagSet flags,
-    size_t event_count,
+    TxEmissions::Mark emissions_start,
     std::vector<RegisteredAuthToken> &&forwarded_auth_tokens,
     NetworkConfigParams const &params)
   : hash_buffers_(params.max_sha256_buffers), address_(address),
     calldata_(std::forward<Calldata>(calldata)), flags_(flags),
-    event_count_(event_count), auth_tokens_(std::move(forwarded_auth_tokens)),
+    emissions_start_(emissions_start),
+    auth_tokens_(std::move(forwarded_auth_tokens)),
     forwarded_auth_token_count_(static_cast<uint32_t>(auth_tokens_.size()))
 {}
 
@@ -65,12 +64,6 @@ void
 InvocationFrame::commit_successful_child_frame(InvocationFrame &&frame)
 {
   child_return_output_ = std::move(frame.to_return_output_);
-  event_count_ = frame.event_count_;
-
-  events_.reserve(events_.size() + frame.events_.size());
-  events_.append_range(
-      std::ranges::subrange(std::make_move_iterator(frame.events_.begin()),
-                            std::make_move_iterator(frame.events_.end())));
 
   new_contract_deployments_.reserve(new_contract_deployments_.size() +
                                     frame.new_contract_deployments_.size());
@@ -134,13 +127,6 @@ InvocationFrame::commit_failed_child_frame()
 }
 
 void
-InvocationFrame::log_event(TxEmittedEvent event)
-{
-  event_count_++;
-  events_.emplace_back(std::move(event));
-}
-
-void
 InvocationFrame::set_frame_return(
     InvocationFrameOutput &&return_output,
     std::vector<uint32_t> &&returned_auth_token_ids)
@@ -162,28 +148,19 @@ make_deployed_contract_delta(DeployedContractHash const &hash)
   return delta;
 }
 
-} // namespace
-
-x23::Async<SystemStatus<bool>>
-InvocationFrame::try_acquire_frame_locks(
-    PerTransactionDatabaseProxy &db_proxy,
-    std::map<AddressAndKey, std::vector<QueueEntry>> const &observations,
-    bool root_commit)
+// Stages a delta for each write of a frame, to be pushed as one HogDb
+// subtransaction. Returns false if a write conflicts with what the transaction
+// observed, which fails the push as contention does.
+bool
+stage_deltas(
+    PerTransactionDatabaseProxy &db_proxy, ModifiedItems const &modified_items,
+    ContractDeployments const &new_contract_deployments,
+    std::map<AddressAndKey, std::vector<QueueEntry>> const &observations)
 {
-  // Pushes the accumulated delta batch as a HogDb subtransaction. Returns
-  // true on a successful lock acquisition, false on contention failure.
-  // On success, counts the pushed subtransaction against this frame; the root
-  // commit caller (SystemCallHandler::try_commit_transaction) ignores that
-  // count, since the root frame is discarded immediately after commit.
-  //
-  // HogDb enforces the TryInvoke depth limit (max_savepoint_depth): a push
-  // other than the root commit's that would take the last savepoint fails as
-  // a lost lock conflict does.
-
-  db_proxy.reserve(modified_items_.size() + new_contract_deployments_.size() +
+  db_proxy.reserve(modified_items.size() + new_contract_deployments.size() +
                    observations.size());
 
-  for (auto const &[key, item_view] : modified_items_) {
+  for (auto const &[key, item_view] : modified_items) {
     const AddressAndKey addrkey = key.to_address_and_key();
     bool has_observations = false;
     std::span<QueueEntry const> uncovered_obs;
@@ -196,7 +173,7 @@ InvocationFrame::try_acquire_frame_locks(
     auto [delta, flags] = item_view.get_delta(uncovered_obs);
     if (has_observations && delta &&
         delta->type() != StorageDeltaType::kDeltaTypeRetrocausalQueue) {
-      co_return SystemStatus<bool>{false};
+      return false;
     }
     if (delta) {
       db_proxy.add_delta(addrkey, std::move(*delta), flags);
@@ -205,7 +182,7 @@ InvocationFrame::try_acquire_frame_locks(
 
   for (auto const &[addrkey, entries] : observations) {
     if (!entries.empty() &&
-        !modified_items_.contains(FrameItemKey::from(addrkey))) {
+        !modified_items.contains(FrameItemKey::from(addrkey))) {
       StorageDelta delta(StorageDeltaType::kDeltaTypeRetrocausalQueue);
       delta.retrocausal_queue().observed_concurrent_entries = {entries.begin(),
                                                                entries.end()};
@@ -214,15 +191,31 @@ InvocationFrame::try_acquire_frame_locks(
     }
   }
 
-  for (auto const &[addr, deployment] : new_contract_deployments_) {
+  for (auto const &[addr, deployment] : new_contract_deployments) {
     AddressAndKey addrkey = {.address = addr,
                              .key = StorageKey(StorageKeyType::Metadata)};
     db_proxy.add_delta(addrkey, make_deployed_contract_delta(deployment),
                        std::to_underlying(StorageDeltaFlags::None));
   }
+  return true;
+}
 
-  auto res = root_commit ? co_await db_proxy.try_push_root_subtransaction()
-                         : co_await db_proxy.try_push_current_subtransaction();
+} // namespace
+
+x23::Async<SystemStatus<bool>>
+InvocationFrame::try_acquire_frame_locks(
+    PerTransactionDatabaseProxy &db_proxy,
+    std::map<AddressAndKey, std::vector<QueueEntry>> const &observations)
+{
+  // HogDb enforces the TryInvoke depth limit (max_savepoint_depth): a push
+  // other than the root commit's that would take the last savepoint fails as
+  // a lost lock conflict does.
+  if (!stage_deltas(db_proxy, modified_items_, new_contract_deployments_,
+                    observations)) {
+    co_return SystemStatus<bool>{false};
+  }
+
+  auto res = co_await db_proxy.try_push_current_subtransaction();
   if (!res.has_value()) {
     co_return res.error();
   }
@@ -230,6 +223,29 @@ InvocationFrame::try_acquire_frame_locks(
     try_invoke_frame_count_++;
   }
   co_return res.value();
+}
+
+RootFrameResult::RootFrameResult(InvocationFrame &&frame,
+                                 TxEmissions &&emissions)
+  // The verdict is read off the output, so take it before the output moves.
+  : should_revert_(frame.should_revert()),
+    output_(std::move(frame.to_return_output_)),
+    emissions_(std::move(emissions)),
+    try_invoke_frame_count_(frame.try_invoke_frame_count_),
+    modified_items_(std::move(frame.modified_items_)),
+    new_contract_deployments_(std::move(frame.new_contract_deployments_))
+{}
+
+x23::Async<SystemStatus<bool>>
+RootFrameResult::try_acquire_frame_locks(
+    PerTransactionDatabaseProxy &db_proxy,
+    std::map<AddressAndKey, std::vector<QueueEntry>> const &observations) const
+{
+  if (!stage_deltas(db_proxy, modified_items_, new_contract_deployments_,
+                    observations)) {
+    return x23::async_return(SystemStatus<bool>{false});
+  }
+  return db_proxy.try_push_root_subtransaction();
 }
 
 void
@@ -269,9 +285,6 @@ InvocationFrameStack::start_frame(ContractAddress const &address,
   assert(frame_stack_.empty() ||
          check_auth_tokens_owned(owned_auth_tokens.ids()));
 
-  size_t event_count =
-      frame_stack_.empty() ? 0 : frame_stack_.back().event_count();
-
   auto forwarded_ids = std::move(owned_auth_tokens).release();
   // A root frame has no parent to forward it tokens.
   assert(!frame_stack_.empty() || forwarded_ids.empty());
@@ -289,7 +302,7 @@ InvocationFrameStack::start_frame(ContractAddress const &address,
       forwarded_tokens.push_back(*token);
     }
     frame_stack_.emplace_back(address, std::forward<Calldata>(calldata), flags,
-                              event_count, std::move(forwarded_tokens),
+                              emissions_.mark(), std::move(forwarded_tokens),
                               config_params_);
   } catch (...) {
     return SystemError{SystemErrorCode::Unrecoverable};
@@ -332,10 +345,11 @@ InvocationFrameStack::finish_frame(InvokeStatus<void> result,
 
       if (std::holds_alternative<ProposalModeData>(execution_mode_data)) {
         static const std::map<AddressAndKey, std::vector<QueueEntry>> no_obs;
-        auto acq_res = co_await frame_stack_.back().try_acquire_frame_locks(
-            db_proxy_, no_obs, /*root_commit=*/false);
+        auto acq_res =
+            co_await frame_stack_.back().try_acquire_frame_locks(db_proxy_,
+                                                                 no_obs);
         if (!acq_res.has_value()) {
-          frame_stack_.pop_back();
+          pop_failed_frame();
           co_return acq_res.error();
         }
         acq_success = acq_res.value();
@@ -360,7 +374,7 @@ InvocationFrameStack::finish_frame(InvokeStatus<void> result,
             std::get<ValidationModeData>(execution_mode_data);
         auto res = validation_data.consume_nondeterministic_bit();
         if (!res.has_value()) {
-          frame_stack_.pop_back();
+          pop_failed_frame();
           co_return SystemError{SystemErrorCode::ValidationFailure};
         }
         acq_success = res.value().get();
@@ -374,7 +388,7 @@ InvocationFrameStack::finish_frame(InvokeStatus<void> result,
                 frame_stack_.back().get_item_view(FrameItemKey::from(addrkey));
             if (view && !view->get<RetrocausalQueueItem>() &&
                 !view->get<UnmodifiedItem>()) {
-              frame_stack_.pop_back();
+              pop_failed_frame();
               co_return SystemError{SystemErrorCode::ValidationFailure};
             }
           }
@@ -398,7 +412,7 @@ InvocationFrameStack::finish_frame(InvokeStatus<void> result,
   if (frame_result.should_frame_revert() || manually_reverted) {
     auto st = co_await frame_stack_.back().mark_frame_as_failed(db_proxy_);
     if (!st.has_value()) {
-      frame_stack_.pop_back();
+      pop_failed_frame();
       co_return st.error();
     }
   }
@@ -407,7 +421,7 @@ InvocationFrameStack::finish_frame(InvokeStatus<void> result,
     assert(try_invoke_failed ||
            frame_stack_.back().get_frame_output().status_code() ==
                InvocationFrameStatusCode::Fault);
-    frame_stack_.pop_back();
+    pop_failed_frame();
 
     if (!frame_stack_.empty()) {
       // Contain the auth-token restore allocation at the noexcept
@@ -434,6 +448,7 @@ InvocationFrameStack::finish_frame(InvokeStatus<void> result,
     // popping the child so the stack stays coherent (#3378).
     try {
       if (frame_stack_.back().should_revert()) {
+        drop_active_frame_emissions();
         frame_stack_[stack_size - 2].commit_manually_reverted_frame(
             std::move(frame_stack_.back()));
       }
@@ -442,7 +457,7 @@ InvocationFrameStack::finish_frame(InvokeStatus<void> result,
             std::move(frame_stack_.back()));
       }
     } catch (...) {
-      frame_stack_.pop_back();
+      pop_failed_frame();
       co_return SystemError{SystemErrorCode::Unrecoverable};
     }
   }
@@ -450,7 +465,9 @@ InvocationFrameStack::finish_frame(InvokeStatus<void> result,
     assert(stack_size == 1);
     // last frame -- push frame contents to external caller
     // (SystemCallHandler), via the supplied lambda
-    last_frame_action_(std::move(frame_stack_.back()));
+    last_frame_action_(
+        RootFrameResult(std::move(frame_stack_.back()), std::move(emissions_)));
+    emissions_ = TxEmissions{};
   }
 
   frame_stack_.pop_back();

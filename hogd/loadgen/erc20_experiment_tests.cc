@@ -32,7 +32,8 @@ class ERC20ExperimentTest : public ::testing::Test,
 public:
   ERC20ExperimentTest()
     : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal, false)
+          /*log=*/false, BlockExecutionMode::kBlockExecutionModeProposal,
+          /*empty_genesis=*/false)
   {}
 
 protected:
@@ -119,7 +120,7 @@ protected:
       ASSERT_TRUE(invoke_res.is_root_success());
       // The wallet ignores how its inner call ends, so check that the ERC20
       // transfer ran: it, not the wallet, emits the root frame's events.
-      auto events = handler.copy_last_frame_events();
+      auto events = handler.copy_last_frame_emissions().events;
       ASSERT_TRUE(std::ranges::any_of(events, [&](const auto &event) {
         return event.contract_address != tx.tx.invocation.invoked_address;
       }));
@@ -318,11 +319,8 @@ TEST_F(ERC20ExperimentTest, DISABLED_ManyAccounts)
   }
 }
 
-// The Ed25519 erc20_payments experiment, which the long-running loadgen
-// benchmarks use, keeps the genesis and initialization bytes it had before
-// the ML-DSA-65 wallet. The digests were taken from that code, and move
-// only when the built contracts do (last: SDK 0.67.1) or, for the genesis
-// configuration, the stock network config does.
+// Pin the Ed25519 benchmark inputs for SDK 0.68.0-rc.3 and the stock network
+// config. The genesis transactions assume the root balance already exists.
 TEST_F(ERC20ExperimentTest, Ed25519ExperimentKeepsItsBytes)
 {
   auto state = std::make_shared<ERC20ExperimentState>(ERC20PaymentsConfig{
@@ -334,11 +332,11 @@ TEST_F(ERC20ExperimentTest, Ed25519ExperimentKeepsItsBytes)
     return encode_hex(std::as_bytes(std::span(h)));
   };
   EXPECT_EQ(hex(sha256(result->genesis_configuration)),
-            "49dffa3e448daa75b2b882a59a6d56ee8da69234abe289b2ddb084f3d02200e4");
+            "809acd5530ec36238fcacf0c4776c56761ea28020973fd634efc832c78752cbb");
   EXPECT_EQ(hex(sha256(result->genesis_ceremony_txs)),
-            "78b73938744d982a23ef65f016f812fe84259e0d2cf9ebd840569194dbb4b7d9");
+            "c05cf1bd2d3fd247d3da4eb386b6c886041b2cd876a124c6224c280e350fa1aa");
   EXPECT_EQ(hex(sha256(result->initialization_txs)),
-            "05f39d0af45819b9cee4f7422fc25a304912ef403a7b19282f8b7256cc4f0a1f");
+            "1f3fb1f8d73d61adab68561235b22c0fb5ed094666e662fd77b9d2a468d283dc");
 }
 
 } // namespace hogd

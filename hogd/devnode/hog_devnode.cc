@@ -37,6 +37,7 @@
 #include "hogd/devnode/hog_devnode_node.h"
 #include "hogd/devnode/hog_devnode_tmp_dir.h"
 #include "hogd/devnode/runtime_manifest.h"
+#include "hogd/hog_db/rust_ramdb.h"
 #include "hogd/hog_exec/shared.h"
 #include "hogd/init.h"
 #include "types.hh"
@@ -127,7 +128,7 @@ hog_devnode_init(std::string listen_host,
                  NetworkHash const &runtime_network_hash,
                  LocalBootstrapConfig const &bootstrap_config,
                  std::optional<std::filesystem::path> const &data_dir,
-                 std::size_t ramdb_bytes)
+                 std::size_t ramdb_bytes, RamdbBackend storage_engine)
 {
   install_signal_handler();
   // Block the shutdown signals before spawning any worker threads
@@ -168,7 +169,7 @@ hog_devnode_init(std::string listen_host,
   {
     HogDevnodeNode node(std::move(listen_host), requested_scheduler_port,
                         std::move(*directories), bootstrap_config, data_dir,
-                        runtime_network_hash, ramdb_bytes);
+                        runtime_network_hash, ramdb_bytes, storage_engine);
     emit_readiness(node, readiness_sink, runtime_network_hash);
     info("hog-devnode initialization complete.");
 
@@ -221,6 +222,7 @@ struct HogDevnodeOptions {
   std::vector<std::filesystem::path> contract_artifact_directories;
   std::optional<hogd::LogLevel> log_level;
   std::size_t ramdb_bytes = hogd::HogDevnodeNode::kDefaultRamDbBytes;
+  std::optional<hogd::RamdbBackend> storage_engine;
 };
 
 class DataDirLock {
@@ -341,10 +343,14 @@ Options:
   --ramdb-bytes <bytes>          RAM database capacity to reserve at startup.
                                  Lower it on low-memory systems (e.g. WSL)
                                  [default: 16106127360 (15 GiB)]
+  --storage-engine <cpp|rust>    RAMDB storage backend
+                                 [default: HOGD_RAMDB_BACKEND or cpp]
   --version                      Print version
   -h, --help                     Print help
 
 Environment:
+  HOGD_RAMDB_BACKEND=cpp|rust    Default RAMDB backend when --storage-engine
+                                 is omitted [default: cpp].
   HOGD_LOG_FORMAT=json           Emit newline-delimited JSON logs to stderr.
                                  The default is human-readable stderr logs.
   TMPDIR                         Parent directory for ephemeral node state
@@ -399,20 +405,27 @@ parse_log_level(std::string_view value, char *argv[])
 {
   using enum hogd::LogLevel;
   hogd::LogLevel level;
-  if (value == "critical")
+  if (value == "critical") {
     level = kCritical;
-  else if (value == "error")
+  }
+  else if (value == "error") {
     level = kError;
-  else if (value == "warn")
+  }
+  else if (value == "warn") {
     level = kWarn;
-  else if (value == "info")
+  }
+  else if (value == "info") {
     level = kInfo;
-  else if (value == "debug")
+  }
+  else if (value == "debug") {
     level = kDebug;
-  else if (value == "trace")
+  }
+  else if (value == "trace") {
     level = kTrace;
-  else
+  }
+  else {
     hogd::arg_error(std::format("Invalid log level: {}", value), argv, usage);
+  }
 
   // Levels above the compile-time ceiling are stripped from this build, so a
   // request for them can never be honored. Reject it rather than silently
@@ -507,6 +520,11 @@ parse_args(int argc, char *argv[])
           "allocations through --bootstrap-manifest",
           argv, usage);
     }
+    if (arg == "--storage-engine" && i + 1 < argc) {
+      options.storage_engine =
+          hogd::RustRamdb::parse_backend_arg(argv[++i], argv, usage);
+      continue;
+    }
     if (arg == "--ramdb-bytes" && i + 1 < argc) {
       options.ramdb_bytes =
           hogd::parse_integer_arg<std::size_t>("--ramdb-bytes", argv[++i], argv,
@@ -567,12 +585,11 @@ main(int argc, char *argv[]) // NOLINT(bugprone-exception-escape)
 
   try {
     DataDirLock data_dir_lock(options.data_dir);
-    return hogd::hog_devnode_init(std::move(options.listen_host),
-                                  options.scheduler_port,
-                                  options.readiness_sink,
-                                  options.runtime_network_hash,
-                                  options.bootstrap_config, options.data_dir,
-                                  options.ramdb_bytes);
+    return hogd::hog_devnode_init(
+        std::move(options.listen_host), options.scheduler_port,
+        options.readiness_sink, options.runtime_network_hash,
+        options.bootstrap_config, options.data_dir, options.ramdb_bytes,
+        hogd::RustRamdb::resolve_backend(options.storage_engine));
   } catch (const std::exception &error) {
     hogd::error("hog-devnode failed before readiness: {}", error.what());
     return EXIT_FAILURE;

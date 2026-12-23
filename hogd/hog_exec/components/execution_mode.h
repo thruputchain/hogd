@@ -86,7 +86,7 @@ public:
     return std::move(proposal_data_);
   }
 
-  // In proposal mode, observations don't need validation — the proposer
+  // In proposal mode, observations don't need validation: the proposer
   // built the block from genuine concurrent data. Return empty so
   // try_acquire_frame_locks() emits no observation deltas.
   static std::map<AddressAndKey, std::vector<QueueEntry>> const &
@@ -179,7 +179,7 @@ private:
 
 class ViewingModeData {
 public:
-  ViewingModeData(ViewingModeCtor &ctor)
+  ViewingModeData(ViewingModeCtor &&ctor)
     : partial_validation_data_(std::move(ctor.proposal_data_segment_))
   {}
 

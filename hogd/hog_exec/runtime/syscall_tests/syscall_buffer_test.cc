@@ -64,7 +64,7 @@ TEST(CopyToGuestBuffer, ReportsFullLengthWhenTruncated)
   EXPECT_GT(written, dst.size()); // signals truncation to the contract
   EXPECT_EQ(backing[0], std::byte{0x11});
   EXPECT_EQ(backing[1], std::byte{0x22});
-  EXPECT_EQ(backing[2], std::byte{0xEE}); // one past dst — untouched
+  EXPECT_EQ(backing[2], std::byte{0xEE}); // one past dst, untouched
 }
 
 // empty dst, non-empty src: returns full src length, writes nothing.

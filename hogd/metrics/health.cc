@@ -3,6 +3,8 @@
 #include <cstdint>
 #include <cstring>
 #include <format>
+#include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <unistd.h>
@@ -11,6 +13,7 @@
 #include "hogd/base/json.h"
 #include "hogd/base/log.h"
 #include "hogd/base/os.h"
+#include "hogd/base/string.h"
 #include "hogd/version.h"
 #include "hogd/xdr/protocol_token.h"
 #include "operator.hh"
@@ -91,6 +94,10 @@ Health::dump_to_string()
       b.field("commit", status.build_commit);
     });
     w.field("protocol_token", status.protocol_token);
+    if (status.network_hash) {
+      w.field("network_hash",
+              encode_hex(std::as_bytes(std::span(*status.network_hash))));
+    }
     w.field("readiness", readiness_name(status.readiness));
     w.field("readiness_detail", status.readiness_detail);
     w.array_field("positions", [&](json::Writer &a) {
@@ -125,6 +132,9 @@ Health::status_locked() const
   reply.build_commit = version::kHogdGitHash;
   const std::string_view token = protocol_text(version::kHogdProtocol());
   reply.protocol_token = OperatorShortText(token.data(), token.size());
+  if (network_hash_) {
+    reply.network_hash.emplace(*network_hash_);
+  }
   reply.readiness = operator_readiness(status_);
   reply.readiness_detail = status_detail_.c_str();
   if (!main_position_.empty() && current_block_height_ >= 0) {
@@ -146,7 +156,8 @@ Health::status()
 }
 
 x23::Async<void>
-Health::set_role(std::string role, std::string main_position)
+Health::set_role(std::string role, std::string main_position,
+                 std::optional<NetworkHash> network_hash)
 {
   CHECK_LE(role.size(), OperatorShortText::kMaxSize);
   CHECK_LE(main_position.size(), OperatorText::kMaxSize);
@@ -155,6 +166,7 @@ Health::set_role(std::string role, std::string main_position)
   co_await g(lock_);
 
   role_ = std::move(role);
+  network_hash_ = network_hash;
   main_position_ = std::move(main_position);
 
   co_await g.reset_and_return();

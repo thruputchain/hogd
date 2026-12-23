@@ -33,6 +33,7 @@
 #include "hogd/base/test.h"
 #include "hogd/base/types.h"
 #include "hogd/base/xdr_util.h"
+#include "hogd/container/merkle/outbound_tree.h"
 #include "hogd/crypto/crypto.h"
 #include "hogd/hog_indexer/db.h"
 #include "hogd/hog_indexer/event_cursor.h"
@@ -138,6 +139,7 @@ make_block(BlockHeight height, ConsensusValueHash prev_hash,
   auto txs_root = compute_indexer_txs_root(canonical_bodies);
   EXPECT_TRUE(txs_root.has_value()) << txs_root.error();
   value.proposal_header.txs_hash = *txs_root;
+  value.proposal_header.outbound_hash = OutboundTree().root_hash(1);
   value.proposal_txs_hash = proposal_txs_compatibility_hash(proposal);
   IndexerCommittedBlockPayload payload{
       .format_version = kIndexerOutboxFormatVersion,
@@ -339,7 +341,7 @@ TEST_F(StrictIndexerTest, TransitionReopensBeforeFirstNewProtocolBlock)
   auto historical = reopened->get_block_by_height(1);
   ASSERT_TRUE(historical);
   if (const auto &value = *historical; value.has_value()) {
-    EXPECT_EQ(sha256(*value), first.identity.consensus_hash);
+    EXPECT_EQ(sha256(value->value), first.identity.consensus_hash);
   }
   else {
     FAIL() << "historical block is missing after protocol transition";
@@ -347,7 +349,7 @@ TEST_F(StrictIndexerTest, TransitionReopensBeforeFirstNewProtocolBlock)
   auto current = reopened->get_block_by_height(2);
   ASSERT_TRUE(current);
   if (const auto &value = *current; value.has_value()) {
-    EXPECT_EQ(sha256(*value), second.identity.consensus_hash);
+    EXPECT_EQ(sha256(value->value), second.identity.consensus_hash);
   }
   else {
     FAIL() << "current block is missing after protocol transition";
@@ -965,7 +967,7 @@ TEST_F(StrictIndexerTest, BlockQueriesRequireCompleteHistory)
   ASSERT_TRUE(found);
   const auto &value = *found;
   if (value) {
-    EXPECT_EQ(sha256(*value), block.identity.consensus_hash);
+    EXPECT_EQ(sha256(value->value), block.identity.consensus_hash);
   }
   else {
     FAIL() << "committed block metadata is missing";
@@ -1061,6 +1063,11 @@ TEST_F(StrictIndexerTest, BlockPagesResumeAcrossRestartAndChainAdvance)
       std::ranges::reverse(ordered);
     }
     EXPECT_EQ(observed, ordered);
+    RecentTxFailureCache failures;
+    IndexerBlockExplorerRpc rpc(*db_, failures);
+    auto walked = rpc.get_block_by_height(1);
+    ASSERT_EQ(walked.outcome(), BlockLookupOutcome::BlockFound);
+    EXPECT_EQ(walked.block().transaction_count, observed.size());
     query.cursor.clear();
     query.limit = UINT32_MAX;
     auto capped = db_->get_transactions_by_block(query);
@@ -1831,7 +1838,7 @@ TEST_F(StrictIndexerTest, OldStrictIndexRemainsAvailableWhileSourceCanReplay)
   ASSERT_TRUE(metadata);
   const auto &value = *metadata;
   if (value) {
-    EXPECT_EQ(sha256(*value), block.identity.consensus_hash);
+    EXPECT_EQ(sha256(value->value), block.identity.consensus_hash);
   }
   else {
     FAIL() << "rebuilt block metadata is missing";

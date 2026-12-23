@@ -410,13 +410,13 @@ RetrocausalQueueItem::get_delta(
 }
 
 SyscallStatus<void>
-RetrocausalQueueItem::insert_entry(QueueEntry const &entry)
+RetrocausalQueueItem::insert_entry(QueueEntry entry)
 {
   if (queue_delta_.insert.added_entries.size() >=
       kRetrocausalQueueBlockEntriesMaxLen) {
     return SyscallError{SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput};
   }
-  queue_delta_.insert.added_entries.push_back(entry);
+  queue_delta_.insert.added_entries.push_back(std::move(entry));
   return {};
 }
 
@@ -558,6 +558,14 @@ ReplayCacheItem::get_delta() const
   auto delta = StorageDelta(StorageDeltaType::kDeltaTypeConsumeUniquifier);
   delta.consume_uniquifier_args() =
       ConsumeUniquifierArgs{.uniquifier = consumed_uniquifier_};
+  return delta;
+}
+
+StorageDelta
+OutboundQueueItem::get_delta() const
+{
+  StorageDelta delta(StorageDeltaType::kDeltaTypeOutboundQueueInsert);
+  delta.outbound_inserts() = inserts_;
   return delta;
 }
 
