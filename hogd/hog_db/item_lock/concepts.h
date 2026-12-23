@@ -42,10 +42,6 @@ struct LockContext {
   // snapshot_cost_transform subtraction in ItemLock.
   int128_t item_lock_snapshot_cost = 0;
 
-  // For an auth data key, the ItemLock's committed auth row, or nullptr if
-  // the address has none.
-  const AddressAuthData *item_lock_auth_row = nullptr;
-
   // When non-null, conflict leaf sites record the DbConflictCode reason
   // here before returning kConflict (#2759). Wired from InvokeTX through
   // BlockTX::lock/modify_lock.

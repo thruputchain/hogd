@@ -897,9 +897,9 @@ TEST(AuthLockTest, ExclusiveReservationRefusesADuplicateSigner)
 
   std::optional<DbConflictCode> reason;
   LockContext ctx = make_reason_context(reason);
-  ctx.item_lock_auth_row = &base;
   ExclusiveLock lock;
-  auto status = lock.try_atomic_change_lock(nullptr, &duplicate_change, ctx);
+  auto status =
+      lock.try_atomic_change_lock(nullptr, &duplicate_change, &base, ctx);
   ASSERT_FALSE(status.has_value());
   EXPECT_EQ(status.error(), HogDbError(HogDbCode::kConflict));
   EXPECT_EQ(reason, DbConflictCode::DuplicateSigner);
@@ -908,9 +908,8 @@ TEST(AuthLockTest, ExclusiveReservationRefusesADuplicateSigner)
   distinct.set_new_pk(1, make_test_pk_config(1));
   ItemChange distinct_change(std::move(distinct));
   distinct_change.set_permanent_exclusive();
-  LockContext cost_ctx = make_dummy_context();
-  cost_ctx.item_lock_auth_row = &base;
-  auto cost = lock.try_atomic_change_lock(nullptr, &distinct_change, cost_ctx);
+  auto cost = lock.try_atomic_change_lock(nullptr, &distinct_change, &base,
+                                          make_dummy_context());
   ASSERT_TRUE(cost.has_value());
   EXPECT_EQ(*cost, kTestCostModel.get_auth_data_cost(2));
 }

@@ -54,7 +54,6 @@ ItemLock::try_atomic_change_lock(const ItemChange *before,
 {
   auto ctx_with_snapshot = ctx;
   ctx_with_snapshot.item_lock_snapshot_cost = snapshot_cost_;
-  ctx_with_snapshot.item_lock_auth_row = snapshot_auth_row();
 
   auto lock_state = lock_state_.load(std::memory_order_acquire);
 
@@ -324,8 +323,9 @@ ItemLock::handle_try_atomic_from_pending(
     CHECK_PTR(after);
 
     if (after->is_exclusive()) {
-      auto res = std::get<ExclusiveLock>(lock_contents_)
-                     .try_atomic_change_lock(before, after, ctx);
+      auto res =
+          std::get<ExclusiveLock>(lock_contents_)
+              .try_atomic_change_lock(before, after, snapshot_auth_row(), ctx);
       if (!res.has_value()) {
         return res;
       }
@@ -401,7 +401,8 @@ ItemLock::handle_try_atomic_from_pending(
                   "ExclusiveLock must stay stateless for the failure-atomic "
                   "exclusive upgrade to validate on a temporary; see #3152");
     ExclusiveLock exclusive_lock;
-    auto res = exclusive_lock.try_atomic_change_lock(before, after, ctx);
+    auto res = exclusive_lock.try_atomic_change_lock(before, after,
+                                                     snapshot_auth_row(), ctx);
     if (!res.has_value()) {
       return res;
     }
