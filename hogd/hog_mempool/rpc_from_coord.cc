@@ -2274,15 +2274,15 @@ MempoolCoordinatorRpc::schedulercoord_validate_block(
   const uint32_t max_batch_segments =
       NetworkConfigParams(last_committed_block_.network_config.v0())
           .max_batch_segments;
-  if (proposal.transactions.signed_hash.segment_tokens.size() >
+  if (input.transactions.signed_hash.segment_tokens.size() >
           max_batch_segments ||
-      proposal.transactions.nondeterministic_data.segment_tokens.size() >
+      input.transactions.nondeterministic_data.segment_tokens.size() >
           max_batch_segments) {
     decrement_num_validations_in_progress();
     validation_outcome =
         SchedulerValidationOutcome::SchedulerValidationMalformed;
     info("Rejecting block at height {}: a batch exceeds {} segments",
-         proposal.header.block_height, max_batch_segments);
+         input.block_height, max_batch_segments);
     co_return SchedulerValidationResult(
         SchedulerValidationOutcome::SchedulerValidationMalformed);
   }

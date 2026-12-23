@@ -2718,17 +2718,15 @@ TEST(Mempool, ValidateRejectsBatchOverSegmentLimit)
   ASSERT_TRUE(batch.segment_tokens.empty());
   batch.segment_tokens.resize(kDefaultMaxBatchSegments + 1, 0);
   batch.segment_bytes.resize(kDefaultMaxBatchSegments + 1, 0);
-  EXPECT_EQ(server.mempool_coord_rpc()
-                .schedulercoord_validate_block(parent.id, proposal)()
-                .outcome(),
-            SchedulerValidationOutcome::SchedulerValidationMalformed);
+  EXPECT_EQ(
+      validate_block(server.mempool_coord_rpc(), parent.id, proposal).outcome(),
+      SchedulerValidationOutcome::SchedulerValidationMalformed);
 
   batch.segment_tokens.pop_back();
   batch.segment_bytes.pop_back();
-  EXPECT_EQ(server.mempool_coord_rpc()
-                .schedulercoord_validate_block(parent.id, proposal)()
-                .outcome(),
-            SchedulerValidationOutcome::SchedulerValidationOK);
+  EXPECT_EQ(
+      validate_block(server.mempool_coord_rpc(), parent.id, proposal).outcome(),
+      SchedulerValidationOutcome::SchedulerValidationOK);
 }
 
 TEST(Mempool, ValidateMismatchedProposalCountsReturnsInvalid)
