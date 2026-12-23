@@ -1,6 +1,3 @@
-//! The RV32 reference for the native token's ERC20, ERC20Permit and ERC165
-//! interfaces.
-
 use crate::interface::*;
 use crate::permit_interface::{
     DeleteAllowanceGrant, ERC20Permit, ERC20PermitError, PermitGrant,
@@ -18,11 +15,11 @@ fn get_total_supply_key() -> StorageKey {
     b"total_supply".hash().into()
 }
 
-fn get_balance_key(addr: &ContractAddress) -> StorageKey {
+pub(super) fn get_balance_key(addr: &ContractAddress) -> StorageKey {
     (b"balance", addr).hash().into()
 }
 
-fn get_allowance_key(
+pub(super) fn get_allowance_key(
     owner: &ContractAddress,
     spender: &ContractAddress,
 ) -> StorageKey {
@@ -31,7 +28,7 @@ fn get_allowance_key(
 
 // Read/write permanent state
 
-fn get_owner() -> ContractAddress {
+pub(super) fn get_owner() -> ContractAddress {
     bytestring_get_sized(&get_owner_key()).into()
 }
 
@@ -42,7 +39,7 @@ fn ensure_caller_is_owner() {
     ensure(caller == owner, ERC20Error::MustBeContractOwner)
 }
 
-fn add_to_total_supply(diff: Difference) {
+pub(super) fn add_to_total_supply(diff: Difference) {
     non_negative_int_inc(&get_total_supply_key(), diff)
 }
 
@@ -64,12 +61,20 @@ fn add_to_allowance(
         .unwrap_or_else(|_| throw(ERC20Error::TooLarge))
 }
 
-fn delete_allowance_for(owner: &ContractAddress, spender: &ContractAddress) {
+pub(super) fn remove_allowance(
+    owner: &ContractAddress,
+    spender: &ContractAddress,
+) -> Amount {
     let key = get_allowance_key(owner, spender);
     let removed = non_negative_int_try_get(&key)
         .none_if_missing()
         .unwrap_or(0);
     delete_exclusive(&key);
+    removed
+}
+
+fn delete_allowance_for(owner: &ContractAddress, spender: &ContractAddress) {
+    let removed = remove_allowance(owner, spender);
     AllowanceDeleteEvent::new(owner, spender, removed).log();
 }
 
@@ -213,6 +218,5 @@ impl ERC20Permit for Token {
     }
 }
 
-// supports_interface answers from the impls above: ERC20, ERC20Permit and
-// ERC165 itself.
 thruput_erc165_if::impl_erc165!();
+thruput_interface_discovery_if::impl_interface_discovery!();

@@ -8,7 +8,6 @@
 #include <type_traits>
 #include <utility>
 
-#include "event.hh"
 #include "hogd/base/types.h"
 #include "hogd/hog_exec/runtime/native_runtime.h"
 #include "types.hh"
@@ -30,16 +29,6 @@ native_token_unchecked_transfer(NativeSyscallContext &ctx,
                                 ContractAddress const &to, int128_t amount);
 
 std::unique_ptr<NativeContract> make_native_token_contract();
-
-// Event-signature topics (topic 0) for the native token's standard asset
-// events. These reproduce the SDK's event-signature scheme,
-// sha256("<major>::<crate>::<EventName>"), for the `thruput-erc20-if` crate
-// (currently version 0.1.x, so the prefix is "0.1"), so that the native token
-// emits events byte-identical to the canonical RV32 `itc_erc20` contract.
-Topic const &native_token_transfer_event_signature();
-Topic const &native_token_allowance_change_event_signature();
-Topic const &native_token_mint_event_signature();
-Topic const &native_token_allowance_delete_event_signature();
 
 // Event bodies not covered by the shared asset-event schema. Leading addresses
 // become topics; the remaining fields are the CXS payload.
