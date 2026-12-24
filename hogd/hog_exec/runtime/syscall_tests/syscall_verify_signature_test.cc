@@ -234,7 +234,8 @@ class VerifySignatureEntryTest : public ::testing::Test,
 public:
   VerifySignatureEntryTest()
     : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal, true)
+          /*log=*/false, BlockExecutionMode::kBlockExecutionModeProposal,
+          /*empty_genesis=*/true)
   {}
 };
 

@@ -69,8 +69,9 @@ class BytestringLimitTest : public ::testing::Test,
 protected:
   BytestringLimitTest()
     : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal, true,
-          std::nullopt, genesis_network_config())
+          /*log=*/false, BlockExecutionMode::kBlockExecutionModeProposal,
+          /*empty_genesis=*/true, /*genesis_cost_model=*/std::nullopt,
+          genesis_network_config())
   {}
 
   void SetUp() override
