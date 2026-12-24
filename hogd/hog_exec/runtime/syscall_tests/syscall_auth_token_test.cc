@@ -795,7 +795,8 @@ TEST_F(SyscallAuthTokenTest, ReturnAuthTokensToParent)
         std::array<std::byte, 4> ret_buf{};
         std::memcpy(ret_buf.data(), "OK!!", 4);
         auto ret = co_await ctx.syscall<SyscallNo::kReturn>(
-            std::span<const std::byte>{ret_buf}, false, auth_bytes);
+            std::span<const std::byte>{ret_buf}, /*revert_frame=*/false,
+            auth_bytes);
         // Return always yields HostFnError::Return (non-recoverable)
         EXPECT_FALSE(ret.has_value());
 
@@ -951,7 +952,8 @@ TEST_F(SyscallAuthTokenTest, ReturnRejectsDuplicateAuthTokenIds)
             std::as_bytes(std::span<const uint32_t>{duplicate_ids});
         std::array<std::byte, 4> ret_buf{};
         auto ret = co_await ctx.syscall<SyscallNo::kReturn>(
-            std::span<const std::byte>{ret_buf}, false, auth_bytes);
+            std::span<const std::byte>{ret_buf}, /*revert_frame=*/false,
+            auth_bytes);
         EXPECT_FALSE(ret.has_value());
         if (!ret.has_value()) {
           EXPECT_EQ(ret.error().code(), HostFnErrorCode::Exit);
@@ -1030,7 +1032,8 @@ TEST_F(SyscallAuthTokenTest, ReturnUnownedAuthTokensCausesExit)
 
         std::array<std::byte, 4> buf{};
         auto ret = co_await ctx.syscall<SyscallNo::kReturn>(
-            std::span<const std::byte>{buf}, false, auth_bytes);
+            std::span<const std::byte>{buf}, /*revert_frame=*/false,
+            auth_bytes);
         EXPECT_FALSE(ret.has_value());
         if (!ret.has_value()) {
           EXPECT_EQ(ret.error().code(), HostFnErrorCode::Exit);
@@ -1135,7 +1138,7 @@ TEST_F(SyscallAuthTokenTest, ForwardUnownedAuthTokenAfterChildRevertIsRejected)
         std::array<std::byte, sizeof(uint32_t)> ret_buf{};
         std::memcpy(ret_buf.data(), &token_id, sizeof(token_id));
         auto ret = co_await ctx.syscall<SyscallNo::kReturn>(
-            std::span<const std::byte>{ret_buf}, true,
+            std::span<const std::byte>{ret_buf}, /*revert_frame=*/true,
             std::span<const std::byte>{});
         EXPECT_FALSE(ret.has_value());
 
@@ -2129,7 +2132,7 @@ TEST_F(SyscallAuthTokenTest, ReadOnlyChildReturnsForwardedAuthToken)
         auto auth_bytes =
             std::as_bytes(std::span<const uint32_t>{returned_ids});
         auto ret = co_await ctx.syscall<SyscallNo::kReturn>(
-            std::span<const std::byte>{}, false, auth_bytes);
+            std::span<const std::byte>{}, /*revert_frame=*/false, auth_bytes);
         EXPECT_FALSE(ret.has_value());
         co_return InvokeStatus<void>{};
       });
@@ -2548,7 +2551,8 @@ TEST_F(SyscallAuthTokenTest, ReadOnlyChildManualRevertRestoresForwardedTokens)
   fns_child.emplace(
       0, [](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
         auto ret = co_await ctx.syscall<SyscallNo::kReturn>(
-            std::span<const std::byte>{}, true, std::span<const std::byte>{});
+            std::span<const std::byte>{}, /*revert_frame=*/true,
+            std::span<const std::byte>{});
         EXPECT_FALSE(ret.has_value());
         co_return InvokeStatus<void>{};
       });
@@ -2664,7 +2668,7 @@ TEST_F(SyscallAuthTokenTest, ReturnRevertWithMintedAuthTokenCausesExit)
         auto auth_bytes =
             std::as_bytes(std::span<const uint32_t>{returned_ids});
         auto ret = co_await ctx.syscall<SyscallNo::kReturn>(
-            std::span<const std::byte>{}, true, auth_bytes);
+            std::span<const std::byte>{}, /*revert_frame=*/true, auth_bytes);
         EXPECT_FALSE(ret.has_value());
         if (!ret.has_value()) {
           EXPECT_EQ(ret.error().code(), HostFnErrorCode::Exit);
@@ -2775,7 +2779,8 @@ TEST_F(SyscallAuthTokenTest, MintedTokenInRevertedChildNotOwnedByParent)
         child_minted_token_id = token_id;
 
         auto ret = co_await ctx.syscall<SyscallNo::kReturn>(
-            std::span<const std::byte>{}, true, std::span<const std::byte>{});
+            std::span<const std::byte>{}, /*revert_frame=*/true,
+            std::span<const std::byte>{});
         EXPECT_FALSE(ret.has_value());
         co_return InvokeStatus<void>{};
       });
@@ -3008,7 +3013,7 @@ TEST_F(SyscallAuthTokenTest, RevertedConsumeLeavesNoTraceOnAuthTokenIds)
 
       if (do_reverted_consume) {
         scenario.did_reverted_consume = true;
-        if (!co_await invoke_child(scenario.root_id, true,
+        if (!co_await invoke_child(scenario.root_id, /*revert_frame=*/true,
                                    scenario.reverted_consume)) {
           co_return InvokeError{InvokeErrorCode::Deterministic};
         }
@@ -3024,7 +3029,7 @@ TEST_F(SyscallAuthTokenTest, RevertedConsumeLeavesNoTraceOnAuthTokenIds)
       // The caller's ids moved on by its own mint alone.
       EXPECT_EQ(scenario.intervening_token_id, scenario.root_id + 1);
 
-      if (!co_await invoke_child(scenario.root_id, false,
+      if (!co_await invoke_child(scenario.root_id, /*revert_frame=*/false,
                                  scenario.later_consume)) {
         co_return InvokeError{InvokeErrorCode::Deterministic};
       }
@@ -3035,8 +3040,8 @@ TEST_F(SyscallAuthTokenTest, RevertedConsumeLeavesNoTraceOnAuthTokenIds)
   };
 
   std::unordered_map<Runtime::MethodID, NativeContract::function_t> fns_caller;
-  fns_caller.emplace(0, make_caller(true, polluted));
-  fns_caller.emplace(1, make_caller(false, control));
+  fns_caller.emplace(0, make_caller(/*do_reverted_consume=*/true, polluted));
+  fns_caller.emplace(1, make_caller(/*do_reverted_consume=*/false, control));
   auto caller_contract =
       std::make_unique<NativeContract>(std::move(fns_caller));
 
@@ -3153,7 +3158,7 @@ TEST_F(SyscallAuthTokenTest, OutOfGasChildCannotReturnMintedAuthToken)
         std::array<uint32_t, 1> returned_ids{token_id};
         std::array<std::byte, 4> ret_buf{};
         auto ret_res = co_await ctx.syscall<SyscallNo::kReturn>(
-            std::span<const std::byte>{ret_buf}, false,
+            std::span<const std::byte>{ret_buf}, /*revert_frame=*/false,
             std::as_bytes(std::span<const uint32_t>{returned_ids}));
         // Return reports success through the error channel, as HostFnError.
         child_obs.return_succeeded =
@@ -3304,7 +3309,7 @@ TEST_F(SyscallAuthTokenTest,
 
         std::array<uint32_t, kTokenCount> returned{1, 2, 0};
         auto ret = co_await ctx.syscall<SyscallNo::kReturn>(
-            std::span<const std::byte>{}, false,
+            std::span<const std::byte>{}, /*revert_frame=*/false,
             std::as_bytes(std::span<const uint32_t>{returned}));
         EXPECT_FALSE(ret.has_value());
         co_return InvokeStatus<void>{};

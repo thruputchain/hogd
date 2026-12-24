@@ -132,7 +132,8 @@ consume_expecting(NativeSyscallContext &ctx, uint8_t expected)
   uint8_t entry = 0;
   RuntimeMemoryLength written_len = 0;
   auto res = co_await ctx.syscall<SyscallNo::kRetrocausalQueueConsume>(
-      key, false, std::as_writable_bytes(std::span(&entry, 1)), written_len);
+      key, /*peek=*/false, std::as_writable_bytes(std::span(&entry, 1)),
+      written_len);
   if (!res.has_value() ||
       res.value() != SyscallErrorCode::kSyscallErrorCodeNone ||
       written_len != 1 || entry != expected) {

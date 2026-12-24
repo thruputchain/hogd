@@ -32,7 +32,8 @@ constexpr GasAmount kPlentyOfGas = 100'000'000;
 
 class Ristretto255MsmEntryTest : public ::testing::Test {
   NativeContractTestFramework framework_{
-      false, BlockExecutionMode::kBlockExecutionModeProposal, true};
+      /*log=*/false, BlockExecutionMode::kBlockExecutionModeProposal,
+      /*empty_genesis=*/true};
 
 public:
   SyscallResult call(std::span<std::byte> memory, uint32_t input,

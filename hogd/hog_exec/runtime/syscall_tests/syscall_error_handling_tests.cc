@@ -970,7 +970,8 @@ TEST_F(SyscallErrorHandlingTest, ReturnAtZeroGasIsOutOfGas)
   std::array<std::byte, 4> ret_buf{};
   auto ret_res =
       ctx.syscall<SyscallNo::kReturn>(std::span<const std::byte>{ret_buf},
-                                      false, std::span<const std::byte>{})();
+                                      /*revert_frame=*/false,
+                                      std::span<const std::byte>{})();
 
   // OutOfGas, not Return: Return is what commits the frame to its parent.
   ASSERT_FALSE(ret_res.has_value());
