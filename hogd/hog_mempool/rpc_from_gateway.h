@@ -13,7 +13,7 @@
 #include "hogd/base/xdr_util.h"
 #include "hogd/hog_mempool/rpc_from_coord.h"
 #include "hogd/hog_mempool/scheduler.h"
-#include "hogd/version.h"
+#include "hogd/xdr/intro_protocol.h"
 #include "network.hh"
 #include "parallel.hh"
 #include "rpc_types.hh"
@@ -43,9 +43,7 @@ public:
 
   static SchedGatewayIntroOutcome schedgateway_intro(ProtocolCommit protocol)
   {
-    if (protocol != version::kHogdProtocol()) {
-      return SchedGatewayIntroOutcome::SchedGatewayIntroMismatchedProtocol;
-    }
+    note_intro_protocol("SchedGateway1", protocol);
     return SchedGatewayIntroOutcome::SchedGatewayIntroSuccess;
   }
 

@@ -8,7 +8,7 @@
 #include "hogd/hog_indexer/db.h"
 #include "hogd/hog_indexer/recent_tx_failure_cache.h"
 #include "hogd/hog_indexer/status.h"
-#include "hogd/version.h"
+#include "hogd/xdr/intro_protocol.h"
 #include "indexer.hh"
 #include "network.hh"
 #include "transaction.hh"
@@ -27,9 +27,7 @@ public:
   static IndexerBlockExplorerIntroOutcome
   indexer_block_explorer_intro(ProtocolCommit protocol)
   {
-    if (protocol != version::kHogdProtocol()) {
-      return IndexerBlockExplorerIntroOutcome::IntroMismatchedProtocol;
-    }
+    note_intro_protocol("IndexerBlockExplorer1", protocol);
     return IndexerBlockExplorerIntroOutcome::IntroSuccess;
   }
 
