@@ -53,14 +53,11 @@ protected:
     using syscall_misc_tests_meta =
         ContractTraitMeta<syscall_misc_tests::SyscallMiscTests>;
 
-    // Load contract
     auto contract = syscall_misc_tests_meta::load_rv32();
 
-    // Deploy contract
     write_contract(contract);
     write_deployment(kContractAddress, contract);
 
-    // Grant storage tokens
     setup_grant_storage_token(kContractAddress, 1'000'000'000);
 
     runtime_context_ = make_hog_exec_context();
