@@ -1,182 +1,61 @@
 #include <gtest/gtest.h>
 
 #include <memory>
-#include <unordered_map>
 #include <utility>
 
 #include "exec_result.hh"
 #include "ffi_enums.hh"
-#include "hogd/base/network_config_params.h"
-#include "hogd/base/types.h"
 #include "hogd/hog_exec/common/status.h"
-#include "hogd/hog_exec/components/contract_trait.h"
-#include "hogd/hog_exec/components/serialize_calldata.h"
-#include "hogd/hog_exec/precompiles/native_contract_builder.h"
-#include "hogd/hog_exec/runtime/native_contract_test_framework.h"
 #include "hogd/hog_exec/runtime/native_runtime.h"
 #include "hogd/hog_exec/runtime/native_syscall_context.h"
 #include "hogd/hog_exec/runtime/syscall_inner.h"
+#include "hogd/hog_exec/runtime/syscall_tests/native_method_test.h"
 #include "rpc_types.hh"
 #include "syscall.hh"
 #include "syscall_error.hh"
-#include "transaction.hh"
 #include "types.hh"
 #include "x23/async.h"
 
 namespace hogd {
 
-class SyscallBlockDataTest : public ::testing::Test,
-                             public NativeContractTestFramework {};
+class SyscallBlockDataTest : public NativeMethodTest {
+protected:
+  // Runs a transaction whose GetBlockHeight must return [expected].
+  void expect_block_height(BlockHeight expected)
+  {
+    run([expected](
+            NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
+      BlockHeight block_height = 0;
+      auto status =
+          co_await ctx.syscall<SyscallNo::kGetBlockHeight>(block_height);
+      if (!status.has_value() ||
+          status.value() != SyscallErrorCode::kSyscallErrorCodeNone ||
+          block_height != expected) {
+        co_return InvokeError{InvokeErrorCode::Deterministic};
+      }
+      co_return InvokeStatus<void>{};
+    });
+  }
+};
 
 // NOLINTBEGIN(bugprone-unchecked-optional-access)
 
-// Test GetBlockHeight syscall returns the correct block height
 TEST_F(SyscallBlockDataTest, GetBlockHeightSuccess)
 {
-  auto contract_addr = make_contract_address(0);
-  setup_grant_storage_token(contract_addr, 1'000'000'000);
-
   // The tx executes in the block being built on top of genesis (committed tip
   // 0), i.e. at executing height 1.
-  BlockHeight expected_height = 1;
-
-  // Create a native contract with a method that calls GetBlockHeight and
-  // verifies it matches the expected height passed as calldata
-  NativeContractBuilder builder;
-
-  builder.add<NativeContractBuilder::kDefaultSerializationFormat>(
-      0,
-      [](NativeSyscallContext &ctx,
-         BlockHeight expected_height) -> x23::Async<InvokeStatus<void>> {
-        // Call GetBlockHeight syscall
-        BlockHeight block_height = 100;
-        auto status =
-            co_await ctx.syscall<SyscallNo::kGetBlockHeight>(block_height);
-
-        if (!status.has_value() ||
-            status.value() != SyscallErrorCode::kSyscallErrorCodeNone) {
-          co_return InvokeError{InvokeErrorCode::Deterministic};
-        }
-
-        // Verify the returned height matches expected
-        if (block_height != expected_height) {
-          co_return InvokeError{InvokeErrorCode::Deterministic};
-        }
-
-        co_return InvokeStatus<void>{};
-      });
-
-  auto native_contract = builder.build();
-
-  std::unordered_map<int32_t, std::unique_ptr<NativeContract>> contract_map;
-  contract_map.emplace(0, std::move(native_contract));
-  auto context = std::make_unique<NativeContext>(std::move(contract_map));
-
-  auto contract = make_native_contract(0);
-  write_contract(contract);
-  write_deployment(contract_addr, contract);
-
-  // Serialize expected height as calldata
-  auto calldata =
-      Serializer<NativeContractBuilder::kDefaultSerializationFormat>::serialize(
-          expected_height);
-  ASSERT_TRUE(calldata.has_value());
-
-  auto handler = make_new_system_call_handler(
-      SignedTransaction{
-          .tx = Transaction{.invocation =
-                                Invocation{.invoked_address = contract_addr,
-                                           .entrypoint =
-                                               entrypoint_from_method_id(0),
-                                           .gas_limit = kDefaultMaxTxGas,
-                                           .calldata = calldata.value()},
-                            .uniquifier = make_new_uniquifier()}},
-      *context);
-
-  // Invoke the contract method which calls the syscall and verifies the height
-  auto root_res = handler.root_invoke()();
-  ASSERT_TRUE(root_res.is_root_success());
-
-  // Commit the transaction
-  auto commit_res = handler.try_commit_transaction()();
-  ASSERT_EQ(commit_res, ExecResult::ExecResultOK);
+  expect_block_height(1);
 }
 
-// Test GetBlockHeight after advancing blocks multiple times
 TEST_F(SyscallBlockDataTest, GetBlockHeightAfterMultipleAdvances)
 {
-  auto contract_addr = make_contract_address(0);
-  setup_grant_storage_token(contract_addr, 1'000'000'000);
-
-  // Advance blocks multiple times
   advance_block();
   advance_block();
   advance_block();
 
   // After 3 advances from genesis, committed tip is height 3; the tx we run now
   // executes in the block being built on top of it, i.e. at executing height 4.
-  BlockHeight expected_height = 4;
-
-  // Create a native contract with a method that calls GetBlockHeight and
-  // verifies it matches the expected height passed as calldata
-  NativeContractBuilder builder;
-
-  builder.add<NativeContractBuilder::kDefaultSerializationFormat>(
-      0,
-      [](NativeSyscallContext &ctx,
-         BlockHeight expected_height) -> x23::Async<InvokeStatus<void>> {
-        // Call GetBlockHeight syscall
-        BlockHeight block_height = 0;
-        auto status =
-            co_await ctx.syscall<SyscallNo::kGetBlockHeight>(block_height);
-
-        if (!status.has_value() ||
-            status.value() != SyscallErrorCode::kSyscallErrorCodeNone) {
-          co_return InvokeError{InvokeErrorCode::Deterministic};
-        }
-
-        // Verify the returned height matches expected
-        if (block_height != expected_height) {
-          co_return InvokeError{InvokeErrorCode::Deterministic};
-        }
-
-        co_return InvokeStatus<void>{};
-      });
-
-  auto native_contract = builder.build();
-
-  std::unordered_map<int32_t, std::unique_ptr<NativeContract>> contract_map;
-  contract_map.emplace(0, std::move(native_contract));
-  auto context = std::make_unique<NativeContext>(std::move(contract_map));
-
-  auto contract = make_native_contract(0);
-  write_contract(contract);
-  write_deployment(contract_addr, contract);
-
-  // Serialize expected height as calldata
-  auto calldata =
-      Serializer<NativeContractBuilder::kDefaultSerializationFormat>::serialize(
-          expected_height);
-  ASSERT_TRUE(calldata.has_value());
-
-  auto handler = make_new_system_call_handler(
-      SignedTransaction{
-          .tx = Transaction{.invocation =
-                                Invocation{.invoked_address = contract_addr,
-                                           .entrypoint =
-                                               entrypoint_from_method_id(0),
-                                           .gas_limit = kDefaultMaxTxGas,
-                                           .calldata = calldata.value()},
-                            .uniquifier = make_new_uniquifier()}},
-      *context);
-
-  // Invoke the contract method which calls the syscall and verifies the height
-  auto root_res = handler.root_invoke()();
-  ASSERT_TRUE(root_res.is_root_success());
-
-  // Commit the transaction
-  auto commit_res = handler.try_commit_transaction()();
-  ASSERT_EQ(commit_res, ExecResult::ExecResultOK);
+  expect_block_height(4);
 }
 
 // Regression for #2847: GetBlockHeight must report the *executing* block height
@@ -185,9 +64,6 @@ TEST_F(SyscallBlockDataTest, GetBlockHeightAfterMultipleAdvances)
 // height-gated contract logic (auth-token expiry, timelocks) must observe that.
 TEST_F(SyscallBlockDataTest, GetBlockHeightReturnsExecutingHeight)
 {
-  auto contract_addr = make_contract_address(0);
-  setup_grant_storage_token(contract_addr, 1'000'000'000);
-
   // Commit heights 1 and 2; the transaction we run now executes in the block
   // being built on top of committed tip 2, i.e. at executing height 3.
   advance_block();
@@ -196,119 +72,31 @@ TEST_F(SyscallBlockDataTest, GetBlockHeightReturnsExecutingHeight)
   BlockHeight expected_height = get_block_number();
   ASSERT_EQ(expected_height, BlockHeight{3});
 
-  NativeContractBuilder builder;
-
-  builder.add<NativeContractBuilder::kDefaultSerializationFormat>(
-      0,
-      [](NativeSyscallContext &ctx,
-         BlockHeight expected_height) -> x23::Async<InvokeStatus<void>> {
-        BlockHeight block_height = 0;
-        auto status =
-            co_await ctx.syscall<SyscallNo::kGetBlockHeight>(block_height);
-
-        if (!status.has_value() ||
-            status.value() != SyscallErrorCode::kSyscallErrorCodeNone) {
-          co_return InvokeError{InvokeErrorCode::Deterministic};
-        }
-
-        if (block_height != expected_height) {
-          co_return InvokeError{InvokeErrorCode::Deterministic};
-        }
-
-        co_return InvokeStatus<void>{};
-      });
-
-  auto native_contract = builder.build();
-
-  std::unordered_map<int32_t, std::unique_ptr<NativeContract>> contract_map;
-  contract_map.emplace(0, std::move(native_contract));
-  auto context = std::make_unique<NativeContext>(std::move(contract_map));
-
-  auto contract = make_native_contract(0);
-  write_contract(contract);
-  write_deployment(contract_addr, contract);
-
-  auto calldata =
-      Serializer<NativeContractBuilder::kDefaultSerializationFormat>::serialize(
-          expected_height);
-  ASSERT_TRUE(calldata.has_value());
-
-  auto handler = make_new_system_call_handler(
-      SignedTransaction{
-          .tx = Transaction{.invocation =
-                                Invocation{.invoked_address = contract_addr,
-                                           .entrypoint =
-                                               entrypoint_from_method_id(0),
-                                           .gas_limit = kDefaultMaxTxGas,
-                                           .calldata = calldata.value()},
-                            .uniquifier = make_new_uniquifier()}},
-      *context);
-
-  auto root_res = handler.root_invoke()();
-  ASSERT_TRUE(root_res.is_root_success());
-
-  auto commit_res = handler.try_commit_transaction()();
-  ASSERT_EQ(commit_res, ExecResult::ExecResultOK);
+  expect_block_height(expected_height);
 }
 
 // The timepoint comes from the context the block was opened with, not the tip.
 TEST_F(SyscallBlockDataTest, GetBlockTimepointReturnsOpenedContext)
 {
-  auto contract_addr = make_contract_address(0);
-  setup_grant_storage_token(contract_addr, 1'000'000'000);
-
   constexpr TimePoint kExpectedTimepoint = 1'724'000'000;
   get_storage_snapshot_cache()->set_block_execution_context(
       BlockExecutionContext{.block_height = 1,
                             .block_timepoint = kExpectedTimepoint});
 
-  NativeContractBuilder builder;
-  builder.add<NativeContractBuilder::kDefaultSerializationFormat>(
-      0,
-      [](NativeSyscallContext &ctx,
-         TimePoint expected_timepoint) -> x23::Async<InvokeStatus<void>> {
-        TimePoint block_timepoint = 0;
-        auto status = co_await ctx.syscall<SyscallNo::kGetBlockTimepoint>(
-            block_timepoint);
+  run([](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
+    TimePoint block_timepoint = 0;
+    auto status =
+        co_await ctx.syscall<SyscallNo::kGetBlockTimepoint>(block_timepoint);
 
-        if (!status.has_value() ||
-            status.value() != SyscallErrorCode::kSyscallErrorCodeNone) {
-          co_return InvokeError{InvokeErrorCode::Deterministic};
-        }
-        if (block_timepoint != expected_timepoint) {
-          co_return InvokeError{InvokeErrorCode::Deterministic};
-        }
-        co_return InvokeStatus<void>{};
-      });
-
-  auto native_contract = builder.build();
-  std::unordered_map<int32_t, std::unique_ptr<NativeContract>> contract_map;
-  contract_map.emplace(0, std::move(native_contract));
-  auto context = std::make_unique<NativeContext>(std::move(contract_map));
-
-  auto contract = make_native_contract(0);
-  write_contract(contract);
-  write_deployment(contract_addr, contract);
-
-  auto calldata =
-      Serializer<NativeContractBuilder::kDefaultSerializationFormat>::serialize(
-          kExpectedTimepoint);
-  ASSERT_TRUE(calldata.has_value());
-
-  auto handler = make_new_system_call_handler(
-      SignedTransaction{
-          .tx = Transaction{.invocation =
-                                Invocation{.invoked_address = contract_addr,
-                                           .entrypoint =
-                                               entrypoint_from_method_id(0),
-                                           .gas_limit = kDefaultMaxTxGas,
-                                           .calldata = calldata.value()},
-                            .uniquifier = make_new_uniquifier()}},
-      *context);
-
-  auto root_res = handler.root_invoke()();
-  ASSERT_TRUE(root_res.is_root_success());
-  ASSERT_EQ(handler.try_commit_transaction()(), ExecResult::ExecResultOK);
+    if (!status.has_value() ||
+        status.value() != SyscallErrorCode::kSyscallErrorCodeNone) {
+      co_return InvokeError{InvokeErrorCode::Deterministic};
+    }
+    if (block_timepoint != kExpectedTimepoint) {
+      co_return InvokeError{InvokeErrorCode::Deterministic};
+    }
+    co_return InvokeStatus<void>{};
+  });
 }
 
 // A supplied height disagreeing with the tip means this node is executing a
@@ -334,14 +122,11 @@ TEST_F(SyscallBlockDataTest, MismatchedContextHeightRefusesTipLoad)
 // value returned. Pin that it is recorded, and is what the contract saw.
 TEST_F(SyscallBlockDataTest, GetBlockHeightIsTraced)
 {
-  auto contract_addr = make_contract_address(0);
-  setup_grant_storage_token(contract_addr, 1'000'000'000);
-
   // Built on top of the committed genesis tip (height 0).
   constexpr BlockHeight kExpectedHeight = 1;
 
-  NativeContractBuilder builder;
-  builder.add<NativeContractBuilder::kDefaultSerializationFormat>(
+  Methods methods;
+  methods.emplace(
       0, [](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
         BlockHeight block_height = 0;
         auto status =
@@ -352,25 +137,9 @@ TEST_F(SyscallBlockDataTest, GetBlockHeightIsTraced)
         }
         co_return InvokeStatus<void>{};
       });
+  deploy(std::move(methods));
 
-  std::unordered_map<int32_t, std::unique_ptr<NativeContract>> contract_map;
-  contract_map.emplace(0, builder.build());
-  auto context = std::make_unique<NativeContext>(std::move(contract_map));
-
-  auto contract = make_native_contract(0);
-  write_contract(contract);
-  write_deployment(contract_addr, contract);
-
-  auto handler = make_new_system_call_handler(
-      SignedTransaction{
-          .tx = Transaction{.invocation =
-                                Invocation{.invoked_address = contract_addr,
-                                           .entrypoint =
-                                               entrypoint_from_method_id(0),
-                                           .gas_limit = kDefaultMaxTxGas,
-                                           .calldata = {}},
-                            .uniquifier = make_new_uniquifier()}},
-      *context);
+  auto handler = make_handler(0);
   handler.enable_tracing();
 
   ASSERT_TRUE(handler.root_invoke()().is_root_success());
@@ -392,9 +161,6 @@ TEST_F(SyscallBlockDataTest, GetBlockHeightIsTraced)
 
 TEST_F(SyscallBlockDataTest, GetBlockTimepointIsTraced)
 {
-  auto contract_addr = make_contract_address(0);
-  setup_grant_storage_token(contract_addr, 1'000'000'000);
-
   // Distinct value, so a trace echoing the parent's timepoint or a default
   // cannot pass.
   constexpr TimePoint kExpectedTimepoint = 1'724'000'000;
@@ -402,8 +168,8 @@ TEST_F(SyscallBlockDataTest, GetBlockTimepointIsTraced)
       BlockExecutionContext{.block_height = 1,
                             .block_timepoint = kExpectedTimepoint});
 
-  NativeContractBuilder builder;
-  builder.add<NativeContractBuilder::kDefaultSerializationFormat>(
+  Methods methods;
+  methods.emplace(
       0, [](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
         TimePoint block_timepoint = 0;
         auto status = co_await ctx.syscall<SyscallNo::kGetBlockTimepoint>(
@@ -414,25 +180,9 @@ TEST_F(SyscallBlockDataTest, GetBlockTimepointIsTraced)
         }
         co_return InvokeStatus<void>{};
       });
+  deploy(std::move(methods));
 
-  std::unordered_map<int32_t, std::unique_ptr<NativeContract>> contract_map;
-  contract_map.emplace(0, builder.build());
-  auto context = std::make_unique<NativeContext>(std::move(contract_map));
-
-  auto contract = make_native_contract(0);
-  write_contract(contract);
-  write_deployment(contract_addr, contract);
-
-  auto handler = make_new_system_call_handler(
-      SignedTransaction{
-          .tx = Transaction{.invocation =
-                                Invocation{.invoked_address = contract_addr,
-                                           .entrypoint =
-                                               entrypoint_from_method_id(0),
-                                           .gas_limit = kDefaultMaxTxGas,
-                                           .calldata = {}},
-                            .uniquifier = make_new_uniquifier()}},
-      *context);
+  auto handler = make_handler(0);
   handler.enable_tracing();
 
   ASSERT_TRUE(handler.root_invoke()().is_root_success());
