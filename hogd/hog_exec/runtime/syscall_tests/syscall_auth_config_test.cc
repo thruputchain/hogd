@@ -45,6 +45,7 @@ TEST_F(SyscallAuthConfigTest, WriteAddressRequiredWeightSuccess)
   auto contract_addr = make_contract_address(0);
   setup_grant_storage_token(contract_addr, 1'000'000'000);
 
+  // Create a native contract with a method that calls the syscall
   std::unordered_map<Runtime::MethodID, NativeContract::function_t> fns;
   fns.emplace(
       0, [](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
@@ -87,6 +88,7 @@ TEST_F(SyscallAuthConfigTest, WriteAddressRequiredWeightSuccess)
 
   advance_block();
 
+  // Verify the required weight was written
   auto item = lookup_storage_item_from_db(
       make_address_auth_data_addrkey(contract_addr));
   ASSERT_TRUE(item.has_value());
@@ -103,6 +105,7 @@ TEST_F(SyscallAuthConfigTest, BothAuthConfigSyscalls)
 
   auto [public_key, _] = ed25519_keygen();
 
+  // Create a native contract with a method that calls both syscalls
   std::unordered_map<Runtime::MethodID, NativeContract::function_t> fns;
   fns.emplace(
       0,
@@ -165,11 +168,13 @@ TEST_F(SyscallAuthConfigTest, BothAuthConfigSyscalls)
 
   advance_block();
 
+  // Verify both configs were written
   auto item = lookup_storage_item_from_db(
       make_address_auth_data_addrkey(contract_addr));
   ASSERT_TRUE(item.has_value());
   auto auth_data = item->auth_data();
 
+  // Verify public key was set
   ASSERT_TRUE(auth_data.public_keys[0]);
   ASSERT_EQ(auth_data.public_keys[0]->key.ed25519(), public_key);
   ASSERT_EQ(auth_data.public_keys[0]->max_weight, Weight{5});
@@ -360,6 +365,7 @@ TEST_F(SyscallAuthConfigTest, ChangePublicKeyRegistrationDeletion)
     advance_block();
   }
 
+  // Verify key was registered
   {
     auto item = lookup_storage_item_from_db(
         make_address_auth_data_addrkey(contract_addr));
@@ -389,6 +395,7 @@ TEST_F(SyscallAuthConfigTest, ChangePublicKeyRegistrationDeletion)
     advance_block();
   }
 
+  // Verify key was deleted
   {
     auto item = lookup_storage_item_from_db(
         make_address_auth_data_addrkey(contract_addr));
