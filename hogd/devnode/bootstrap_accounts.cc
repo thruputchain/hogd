@@ -154,22 +154,9 @@ derive_bootstrap_account_address(Ed25519PublicKey const &public_key)
   auto address =
       pubkey_auth_address(make_pubkey_account_preimage(key, /*nonce=*/0));
   if (!address.has_value()) {
-    throw std::logic_error("native bootstrap address derivation failed");
+    panic("native bootstrap address derivation failed");
   }
   return *address;
-}
-
-BootstrapAccountArtifact
-build_bootstrap_account_artifact(BootstrapAccountConfig const &config,
-                                 NetworkHash const &network_hash,
-                                 StorageCostModel const &cost_model)
-{
-  GenesisConfigurationBuilder builder;
-  std::vector<BootstrapAccountMetadata> accounts =
-      append_bootstrap_accounts(builder, config);
-
-  return finish_bootstrap_artifact(builder, std::move(accounts), network_hash,
-                                   cost_model, stock_network_config());
 }
 
 std::vector<BootstrapAccountMetadata>
@@ -195,22 +182,17 @@ build_local_bootstrap_account_artifact(LocalBootstrapConfig const &config,
                                        NetworkHash const &network_hash,
                                        StorageCostModel const &cost_model)
 {
-  if (config.accounts.size() > kMaxBootstrapAccounts) {
-    throw std::runtime_error("too many local bootstrap accounts");
-  }
+  CHECK_LE(config.accounts.size(), kMaxBootstrapAccounts);
   GenesisConfigurationBuilder builder;
   std::vector<BootstrapAccountMetadata> accounts;
   std::set<Ed25519PublicKey> public_keys;
   auto append = [&](Ed25519PublicKey const &key, std::uint64_t tokens,
                     BootstrapAccountRole role) {
-    if (tokens == 0 || tokens > static_cast<std::uint64_t>(
-                                    std::numeric_limits<std::int64_t>::max())) {
-      throw std::runtime_error(
-          "local bootstrap allocation must be positive and fit int64");
-    }
-    if (!public_keys.insert(key).second) {
-      throw std::runtime_error("duplicate local bootstrap public key");
-    }
+    CHECK_GT(tokens, 0U);
+    CHECK_LE(tokens, static_cast<std::uint64_t>(
+                         std::numeric_limits<std::int64_t>::max()));
+    const bool inserted = public_keys.insert(key).second;
+    CHECK(inserted);
     auto address = derive_bootstrap_account_address(key);
     builder.add_account_allocation(address, static_cast<int128_t>(tokens));
     accounts.push_back(BootstrapAccountMetadata{

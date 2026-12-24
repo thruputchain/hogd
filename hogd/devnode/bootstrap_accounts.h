@@ -88,12 +88,6 @@ derive_bootstrap_account_keypair(std::string_view seed, std::uint32_t index);
 ContractAddress
 derive_bootstrap_account_address(Ed25519PublicKey const &public_key);
 
-BootstrapAccountArtifact
-build_bootstrap_account_artifact(BootstrapAccountConfig const &config,
-                                 NetworkHash const &network_hash = {},
-                                 StorageCostModel const &cost_model =
-                                     StorageCostModel::default_cost_model());
-
 BootstrapAccountArtifact build_local_bootstrap_account_artifact(
     LocalBootstrapConfig const &config, NetworkHash const &network_hash = {},
     StorageCostModel const &cost_model =
