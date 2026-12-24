@@ -5340,8 +5340,8 @@ private:
 };
 static_assert(is_DbSched1<HeldTipDbSchedRpc *, x23::MaybeAsync>);
 
-// Signals once an intro has returned or suspended.
-class IntroSignalingCoordinatorRpc : public MempoolCoordinatorRpc {
+// Signals once an intro or tip read has returned or suspended.
+class SignalingCoordinatorRpc : public MempoolCoordinatorRpc {
 public:
   using MempoolCoordinatorRpc::MempoolCoordinatorRpc;
 
@@ -5350,24 +5350,35 @@ public:
   {
     auto intro =
         MempoolCoordinatorRpc::schedulercoord_intro_coord(std::move(card));
-    intros_started_.fetch_add(1);
-    intros_started_.notify_all();
+    signal_call();
     co_return co_await intro;
   }
 
-  void wait_for_intros(size_t count)
+  x23::Async<SchedulerGetTipResult> schedcoord_get_tip()
+  {
+    auto tip = MempoolCoordinatorRpc::schedcoord_get_tip();
+    signal_call();
+    co_return co_await tip;
+  }
+
+  void wait_for_calls(size_t count)
   {
     size_t started;
-    while ((started = intros_started_.load()) < count) {
-      intros_started_.wait(started);
+    while ((started = calls_started_.load()) < count) {
+      calls_started_.wait(started);
     }
   }
 
 private:
-  std::atomic<size_t> intros_started_ = 0;
+  void signal_call()
+  {
+    calls_started_.fetch_add(1);
+    calls_started_.notify_all();
+  }
+
+  std::atomic<size_t> calls_started_ = 0;
 };
-static_assert(
-    is_SchedulerCoord1<IntroSignalingCoordinatorRpc *, x23::MaybeAsync>);
+static_assert(is_SchedulerCoord1<SignalingCoordinatorRpc *, x23::MaybeAsync>);
 
 // A second scheduler over [server]'s database whose tip recovery is held.
 class RestartedScheduler {
@@ -5410,11 +5421,30 @@ public:
     intros.first = introduce();
     db_server_.impl()->wait_for_recovery();
     intros.retry = introduce();
-    coord_server_.impl()->wait_for_intros(/*count=*/2);
+    coord_server_.impl()->wait_for_calls(/*count=*/2);
     EXPECT_EQ(intros.retry.wait_for(std::chrono::milliseconds(100)),
               std::future_status::timeout);
     db_server_.impl()->release();
     return intros;
+  }
+
+  struct TipRead {
+    std::future<CoordinatorRegistrationOutcome> intro;
+    std::future<SchedulerGetTipResult> tip;
+  };
+
+  // Reads the tip while an intro's recovery is held, then releases recovery.
+  TipRead read_tip_during_recovery()
+  {
+    TipRead read;
+    read.intro = introduce();
+    db_server_.impl()->wait_for_recovery();
+    read.tip = std::async(std::launch::async, [this] { return get_tip(); });
+    coord_server_.impl()->wait_for_calls(/*count=*/2);
+    EXPECT_EQ(read.tip.wait_for(std::chrono::milliseconds(100)),
+              std::future_status::timeout);
+    db_server_.impl()->release();
+    return read;
   }
 
   SchedulerGetTipResult get_tip() { return connect().schedcoord_get_tip()(); }
@@ -5438,7 +5468,7 @@ private:
   RpcServer<HeldTipDbSchedRpc> db_server_;
   MempoolDbRpc db_rpc_;
   MempoolAuthRpc auth_rpc_;
-  RpcServer<IntroSignalingCoordinatorRpc> coord_server_;
+  RpcServer<SignalingCoordinatorRpc> coord_server_;
 };
 
 } // namespace
@@ -5492,6 +5522,38 @@ TEST(Mempool, DuplicateIntroTakesOverAfterFailedRecovery)
   EXPECT_THROW(first.get(), x23::XdrCallFailed);
   EXPECT_EQ(retry.get(),
             CoordinatorRegistrationOutcome::CoordinatorRegistrationOK);
+}
+
+TEST(Mempool, GetTipDuringIntroWaitsForRecoveredTip)
+{
+  MempoolTestInfra server(/*skip_genesis_block=*/true);
+  GenesisConfigurationBuilder builder;
+  auto root_contract = load_stock_genesis_root_contract();
+  ASSERT_EQ(server.mempool_coord_rpc().schedcoord_load_genesis_configuration(
+                builder.build(MempoolTestInfra::kNetworkHash,
+                              StorageCostModel::default_cost_model(),
+                              *root_contract, stock_network_config()))(),
+            DbSchedResult::DbSchedResultOK);
+
+  RestartedScheduler scheduler(server,
+                               HeldTipDbSchedRpc::FirstRecovery::kSucceeds);
+  auto [intro, pending_tip] = scheduler.read_tip_during_recovery();
+  EXPECT_EQ(intro.get(),
+            CoordinatorRegistrationOutcome::CoordinatorRegistrationOK);
+  const SchedulerGetTipResult tip = pending_tip.get();
+  ASSERT_EQ(tip.outcome(), SchedulerGetTipOutcome::SchedulerGetTipOK);
+  EXPECT_EQ(tip.db_tip().value.proposal_header.block_height, 0);
+}
+
+TEST(Mempool, GetTipDuringIntroIsAnsweredWhenRecoveryFails)
+{
+  MempoolTestInfra server(/*skip_genesis_block=*/true);
+  RestartedScheduler scheduler(server,
+                               HeldTipDbSchedRpc::FirstRecovery::kFails);
+  auto [intro, tip] = scheduler.read_tip_during_recovery();
+  EXPECT_THROW(intro.get(), x23::XdrCallFailed);
+  EXPECT_EQ(tip.get().outcome(),
+            SchedulerGetTipOutcome::SchedulerGetTipNoGenesisBlock);
 }
 
 TEST(Mempool, GenesisLoadGatewayGetTipDataRace)
