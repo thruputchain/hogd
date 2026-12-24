@@ -9,6 +9,7 @@
 #include <memory>
 #include <optional>
 #include <string_view>
+#include <vector>
 
 #include "contract.hh"
 #include "hogd/base/log.h"
@@ -184,6 +185,43 @@ TEST_F(StorageSnapshotCacheTest, BytestringsSurviveUntilResetAndReload)
       BlockExecutionContext{.block_height = 1, .block_timepoint = 0});
   ASSERT_TRUE(cache_->load_db_tip()().has_value());
   expect_all_loaded();
+}
+
+// With enough keys that the cache's maps grow, every item stays where it was
+// put until the reset, and the cache fills again after it.
+TEST_F(StorageSnapshotCacheTest, ManyKeysSurviveUntilResetAndReload)
+{
+  constexpr uint32_t kKeys = 20'000;
+  const auto key_of = [](uint32_t i) {
+    StorageKey key(StorageKeyType::ContractData);
+    std::memcpy(key.contract_data_key().data(), &i, sizeof(i));
+    return AddressAndKey{.address = address_of(1), .key = key};
+  };
+
+  for (int round = 0; round < 2; ++round) {
+    std::vector<const SnapshotStorageItem *> items;
+    items.reserve(kKeys);
+    for (uint32_t i = 0; i < kKeys; ++i) {
+      auto item = cache_->try_get_snapshot_item(key_of(i))();
+      ASSERT_TRUE(item.has_value());
+      ASSERT_NE(item.value(), nullptr);
+      items.push_back(item.value());
+    }
+    // Once all are loaded, each key still finds the item it first got.
+    for (uint32_t i = 0; i < kKeys; ++i) {
+      auto again = cache_->try_get_snapshot_item(key_of(i))();
+      ASSERT_TRUE(again.has_value());
+      ASSERT_EQ(again.value(), items[i]);
+      ASSERT_EQ(items[i]->type(), std::nullopt);
+    }
+
+    // NOLINTNEXTLINE(readability-ambiguous-smartptr-reset-call)
+    cache_->reset();
+    cache_->set_block_id(BlockID{1});
+    cache_->set_block_execution_context(
+        BlockExecutionContext{.block_height = 1, .block_timepoint = 0});
+    ASSERT_TRUE(cache_->load_db_tip()().has_value());
+  }
 }
 
 // Two payload-less key types under one address are different entries: the
