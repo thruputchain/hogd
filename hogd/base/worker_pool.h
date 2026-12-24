@@ -257,7 +257,11 @@ public:
     // satisfied and the destructor drain becomes a no-op.
     void wait()
     {
+#if __cpp_exceptions
+      // Join every job before a get() below can throw. Without exceptions the
+      // loop alone joins them.
       drain();
+#endif
       for (std::future<void> &f : futures_) {
         // Rethrows the worker's exception, if any.
         if (f.valid())
