@@ -142,8 +142,8 @@ protected:
     if (!returned.has_value()) {
       return std::nullopt;
     }
-    const auto decoded =
-        math_syscall_test_meta::decode_return<u8"u256_sqrt">(*returned, false);
+    const auto decoded = math_syscall_test_meta::decode_return<u8"u256_sqrt">(
+        *returned, /*manually_reverted=*/false);
     if (!decoded.has_value()) {
       ADD_FAILURE() << "u256_sqrt returned something that is not a root";
       return std::nullopt;
@@ -165,8 +165,9 @@ protected:
       return std::nullopt;
     }
     const auto decoded =
-        math_syscall_test_meta::decode_return<u8"u256_mul_div_rem">(*returned,
-                                                                    false);
+        math_syscall_test_meta::decode_return<u8"u256_mul_div_rem">(
+            *returned,
+            /*manually_reverted=*/false);
     if (!decoded.has_value()) {
       ADD_FAILURE() << "u256_mul_div_rem did not return three results";
       return std::nullopt;
@@ -190,8 +191,9 @@ protected:
       return std::nullopt;
     }
     const auto decoded =
-        math_syscall_test_meta::decode_return<u8"u128_mul_div_rem">(*returned,
-                                                                    false);
+        math_syscall_test_meta::decode_return<u8"u128_mul_div_rem">(
+            *returned,
+            /*manually_reverted=*/false);
     if (!decoded.has_value()) {
       ADD_FAILURE() << "u128_mul_div_rem did not return three results";
       return std::nullopt;

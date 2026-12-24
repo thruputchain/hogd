@@ -43,8 +43,9 @@ public:
   explicit SyscallMiscTestsBase(
       std::optional<NetworkConfig> const &genesis_network_config)
     : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal, true,
-          std::nullopt, genesis_network_config)
+          /*log=*/false, BlockExecutionMode::kBlockExecutionModeProposal,
+          /*empty_genesis=*/true, /*genesis_cost_model=*/std::nullopt,
+          genesis_network_config)
   {}
 
 protected:
@@ -95,7 +96,9 @@ protected:
 // behaviour at a network-config edge.
 class SyscallMiscTests : public SyscallMiscTestsBase {
 public:
-  SyscallMiscTests() : SyscallMiscTestsBase(std::nullopt) {}
+  SyscallMiscTests()
+    : SyscallMiscTestsBase(/*genesis_network_config=*/std::nullopt)
+  {}
 };
 
 // This contract entrypoint deliberately opens nine streams and expects the
@@ -843,7 +846,7 @@ class SyscallMiscDefaultWalletTest : public ::testing::Test,
 public:
   SyscallMiscDefaultWalletTest()
     : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal,
+          /*log=*/false, BlockExecutionMode::kBlockExecutionModeProposal,
           /*empty_genesis=*/false)
   {}
 };
