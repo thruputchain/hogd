@@ -1,7 +1,8 @@
 #pragma once
 
-#include <cstddef>
 #include <new>
+
+#include "hogd/base/types.h"
 
 namespace hogd {
 

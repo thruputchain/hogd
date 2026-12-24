@@ -1,7 +1,6 @@
 #include <gtest/gtest.h>
 
 #include <atomic>
-#include <cstddef>
 #include <functional>
 #include <memory>
 #include <string>
@@ -10,6 +9,7 @@
 #include <vector>
 
 #include "hogd/base/os.h"
+#include "hogd/base/types.h"
 #include "hogd/container/synchronized_map.h"
 
 namespace hogd {

@@ -1,11 +1,11 @@
 #include <gtest/gtest.h>
 
-#include <cstddef>
-#include <cstdint>
+#include <functional>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 
+#include "hogd/base/types.h"
 #include "hogd/container/arena_allocator.h"
 #include "hogd/container/merkle/allocator.h"
 
