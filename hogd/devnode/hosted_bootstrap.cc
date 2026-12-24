@@ -232,14 +232,7 @@ main(int argc, char *argv[]) // NOLINT(bugprone-exception-escape)
     return EXIT_FAILURE;
   }
 
-  GenerateOptions options;
-  try {
-    options = parse_generate_args(argc, argv);
-  } catch (const std::exception &error) {
-    std::println(stderr, "error: {}", error.what());
-    print_usage(stderr, argv);
-    return EXIT_FAILURE;
-  }
+  GenerateOptions options = parse_generate_args(argc, argv);
 
   int ret = hogd::hogd_init(argc, argv);
   if (ret) {
