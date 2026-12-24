@@ -309,6 +309,11 @@ TEST(ConcurrentMap, InsertOrGetMissingAcquireTsanRace)
     for (auto &thread : threads) {
       thread.join();
     }
+
+    std::atomic<size_t> entries = 0;
+    map.for_each_parallel(
+        [&entries](auto) { entries.fetch_add(1, std::memory_order_relaxed); });
+    EXPECT_EQ(entries.load(std::memory_order_relaxed), 1U);
   }
 
   EXPECT_FALSE(observed_invalid.load(std::memory_order_relaxed));
