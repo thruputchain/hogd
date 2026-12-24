@@ -750,9 +750,7 @@ MempoolCoordinatorRpc::schedulercoord_submit_vetted(
 {
   // Catch-up submits before the runtime is ready; dropping the batch would
   // fail its validation on missing transactions, so wait as proposal does.
-  while (!ready()) {
-    co_await ready_waiters_.wait(false);
-  }
+  co_await startup_.wait_for(StartupPhase::kReady);
   ElapsedTimer timer;
   x23::Defer record_duration([&] {
     record_metric_cleanup([&] {
@@ -1719,9 +1717,7 @@ MempoolCoordinatorRpc::schedulercoord_propose_block(BlockID parent_id,
                                                     ProposalContext context)
 {
   IngestionInterval ingestion_interval("propose", false);
-  while (!ready()) {
-    co_await ready_waiters_.wait(false);
-  }
+  co_await startup_.wait_for(StartupPhase::kReady);
   if (context.protocol != 0) {
     co_return SchedulerProposalResult(
         SchedulerProposalOutcome::SchedulerProposalError);
@@ -2185,9 +2181,7 @@ MempoolCoordinatorRpc::schedulercoord_validate_block(
   IngestionInterval ingestion_interval("validate", false);
   // "Too late" is reserved for committed heights, so wait for the runtime as
   // proposal does rather than answer early.
-  while (!ready()) {
-    co_await ready_waiters_.wait(false);
-  }
+  co_await startup_.wait_for(StartupPhase::kReady);
 
   ElapsedTimer timer;
   SchedulerValidationOutcome validation_outcome =
@@ -3302,7 +3296,7 @@ MempoolCoordinatorRpc::auth_data_changed(
     pending_detached_coroutines_.fetch_sub(1, std::memory_order_release);
   });
 
-  CHECK(initialized_.load(std::memory_order_acquire));
+  CHECK(startup_.reached(StartupPhase::kInitialized));
   // The auth server forwards heights concurrently, so a height can arrive
   // while an earlier height's callback is still re-verifying. Wait for the
   // earlier height to be applied first. Once [disconnect_auth_callback] stops
