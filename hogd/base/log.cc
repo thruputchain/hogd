@@ -23,6 +23,7 @@
 #include <stacktrace>
 #endif // HAVE_CXX_STACKTRACE
 
+#include "hogd/base/ansi_color.h"
 #include "hogd/base/cleanup.h"
 #include "hogd/base/json.h"
 #include "hogd/base/log.h"
@@ -48,8 +49,10 @@ do_panic(std::string_view fmt, const std::source_location &loc,
 #if HAVE_CXX_STACKTRACE
   // The trace allocates, so it goes out after the message.
   auto trace = std::stacktrace::current(2);
-  logger->vlog(LogLevel::kCritical, "\n\e[0;32m{}\e[0m", loc,
-               std::make_format_args(trace));
+  auto green = AnsiColor::color<Style::kNormal, Color::kGreen>();
+  auto reset = AnsiColor::reset();
+  logger->vlog(LogLevel::kCritical, "\n{}{}{}", loc,
+               std::make_format_args(green, trace, reset));
 #endif // HAVE_CXX_STACKTRACE
 
   detail::logger->flush();
@@ -193,9 +196,11 @@ ConsoleLogger::vlog(LogLevel level, std::string_view fmt,
   std::string_view filename = detail::source_basename(loc.file_name());
 
   FormatBuf buf(log_storage);
-  buf.format("\e[1m{}\e[0;34m[{:02}{:02} {:02}:{:02}:{:02} {}:{}]\e[0m ",
-             log_level_to_char(level), utc.month, utc.day, utc.hours,
-             utc.minutes, utc.seconds, filename, loc.line());
+  buf.format("{}{}{}[{:02}{:02} {:02}:{:02}:{:02} {}:{}]{} ",
+             AnsiColor::color<Style::kBold>(), log_level_to_char(level),
+             AnsiColor::color<Style::kNormal, Color::kBlue>(), utc.month,
+             utc.day, utc.hours, utc.minutes, utc.seconds, filename, loc.line(),
+             AnsiColor::reset());
   buf.vformat(fmt, args);
 
   ::flockfile(stderr); // NOLINT(misc-include-cleaner)
