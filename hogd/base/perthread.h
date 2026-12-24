@@ -159,17 +159,12 @@ private:
       items_.resize(n);
       return;
     }
-    // A thread's first expand registers it. If the resize throws, unregister:
-    // remove() skips a thread whose items are empty, so a registration left in
-    // threads_ would outlive the thread.
+    // A thread's first expand registers it once its items exist: remove()
+    // skips a thread whose items are empty, so an earlier registration would
+    // outlive the thread. Reserving first keeps registering from throwing.
+    threads_.reserve(threads_.size() + 1);
+    items_.resize(n);
     threads_.push_back(&items_);
-    try {
-      items_.resize(n);
-    } catch (...) {
-      // Still the last entry: lock_ is held.
-      threads_.pop_back();
-      throw;
-    }
   }
 
   static void remove(TLItems *items) noexcept
@@ -184,11 +179,7 @@ private:
         continue;
 
       threads_[i] = threads_[threads_.size() - 1];
-      try {
-        threads_.resize(threads_.size() - 1);
-      } catch (const std::exception &e) {
-        panic("unhandled exception in PerThread::remove: {}", e.what());
-      }
+      threads_.pop_back();
       break;
     }
   }
