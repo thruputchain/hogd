@@ -89,8 +89,6 @@ public:
       mempool_tx_size_limit_(static_cast<ssize_t>(mempool_tx_size_limit)),
       num_exec_shards_(num_exec_shards)
   {
-    nominated_block_cache_.statuses =
-        x23::Vec<ExecResult>(kMaxBlockSize, ExecResult::ExecResultSystemError);
     Health::instance().set_status(Health::Status::kStarting)();
   }
 
@@ -546,8 +544,8 @@ private:
     x23::XdrVec<NondeterministicProposalData> result_tx_nominations;
     SchedulerProposalResult proposal_result;
 
-    // Sized only for [nominated_block_cache_]; validation never uses it.
-    x23::Vec<ExecResult> statuses;
+    x23::Vec<ExecResult> statuses =
+        x23::Vec<ExecResult>(kMaxBlockSize, ExecResult::ExecResultSystemError);
     x23::Vec<x23::XdrVec<NondeterministicProposalData>>
         transaction_nomination_chunks;
     x23::XdrVec<TransactionHash> failed_tx_hashes;
