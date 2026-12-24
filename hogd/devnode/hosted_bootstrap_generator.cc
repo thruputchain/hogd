@@ -32,6 +32,7 @@
 #include "hogd/base/cleanup.h"
 #include "hogd/base/io.h"
 #include "hogd/base/json.h"
+#include "hogd/base/log.h"
 #include "hogd/base/network_config_params.h"
 #include "hogd/base/status.h"
 #include "hogd/base/string.h"
@@ -421,10 +422,7 @@ write_file_if_absent_or_same(std::filesystem::path const &path,
 HostedBootstrapArtifact
 build_ceremony(HostedBootstrapGeneratorConfig const &config)
 {
-  if (config.bootstrap_config.seed.empty()) {
-    throw std::runtime_error(
-        "hosted bootstrap dev account seed must not be empty");
-  }
+  CHECK(!config.bootstrap_config.seed.empty());
 
   GenesisConfigurationBuilder builder;
   std::vector<BootstrapAccountMetadata> accounts;
@@ -455,10 +453,7 @@ build_ceremony(HostedBootstrapGeneratorConfig const &config)
         derive_bootstrap_account_address(config.faucet->public_key);
 
     for (BootstrapAccountMetadata const &account : accounts) {
-      if (account.address == wallet_address) {
-        throw std::runtime_error(
-            "hosted bootstrap faucet wallet collides with a dev account");
-      }
+      CHECK(account.address != wallet_address);
     }
 
     builder.add_account_allocation(wallet_address,

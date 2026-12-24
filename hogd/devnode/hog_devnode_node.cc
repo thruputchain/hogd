@@ -1007,10 +1007,7 @@ x23::Async<void>
 HogDevnodeNode::initialize_fresh_event_outbox_origin()
 {
   const DbTip genesis_tip = ctx_->get_tip();
-  if (genesis_tip.value.proposal_header.block_height != 0) {
-    throw std::runtime_error(
-        "fresh devnode genesis did not establish canonical height 0");
-  }
+  CHECK_EQ(genesis_tip.value.proposal_header.block_height, 0);
   auto initialized =
       co_await event_ctx_.indexer_outbox_store()
           .initialize_current_epoch_origin(1, sha256(genesis_tip.value));
@@ -1042,11 +1039,8 @@ void
 HogDevnodeNode::refresh_bootstrap_account_balances()
 {
   for (BootstrapAccountMetadata &account : bootstrap_accounts_) {
-    if (account.address !=
-        derive_bootstrap_account_address(account.public_key)) {
-      throw std::runtime_error(
-          "bootstrap account address does not match derived native account");
-    }
+    CHECK(account.address ==
+          derive_bootstrap_account_address(account.public_key));
 
     HogDbStatus<int128_t> balance =
         ctx_->get_db().read_address_balance(account.address);

@@ -10,6 +10,7 @@
 
 #include "consensus.hh"
 #include "header.hh"
+#include "hogd/base/log.h"
 #include "hogd/base/xdr_util.h"
 #include "hogd/crypto/crypto.h"
 #include "proposal.hh"
@@ -57,8 +58,8 @@ BlockDriver::produce_block()
           "block proposal failed");
   const auto &block = proposal.proposed_block();
   SignedTransactionBatch txs;
-  require(parallel_batch_to_t(block.txs, txs, kNoBatchSizeLimit)(),
-          "cannot decode proposed transactions");
+  const bool decoded = parallel_batch_to_t(block.txs, txs, kNoBatchSizeLimit)();
+  CHECK(decoded);
   ConsensusValue value{};
   value.prev_hash = sha256(tip.db_tip().value);
   value.proposal_header = block.proposal.header;
@@ -77,7 +78,7 @@ BlockDriver::run(std::chrono::steady_clock::time_point epoch,
                  std::chrono::milliseconds interval,
                  const std::stop_token &stop)
 {
-  require(interval.count() > 0, "block interval must be positive");
+  CHECK_GT(interval.count(), 0);
   auto tick = epoch + interval;
   std::mutex mutex;
   std::unique_lock lock(mutex);
