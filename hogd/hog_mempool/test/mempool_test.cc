@@ -341,23 +341,19 @@ TEST(Mempool, ProposalTxsCompatibilityHashBindsBatchPositions)
             proposal_txs_compatibility_hash(swapped));
 }
 
-TEST(Mempool, LookupBeforeReadyPreservesRequestCardinality)
+TEST(Mempool, LookupBeforeReadyFindsNothing)
 {
   MempoolCoordinatorRpc coordinator(/*db_rpc=*/nullptr, /*auth_rpc=*/nullptr,
                                     NetworkHash{}, /*mempool_tx_size_limit=*/0);
   SignedTransactionHashBatch signed_hashes;
   signed_hashes.resize(2);
 
-  auto result = coordinator.schedcoord_lookup_transactions(signed_hashes);
-
-  ASSERT_EQ(result.size(), signed_hashes.size());
-  EXPECT_FALSE(result[0]);
-  EXPECT_FALSE(result[1]);
+  EXPECT_FALSE(coordinator.schedcoord_lookup_transactions(signed_hashes));
 
   TransactionHashBatch hashes;
   hashes.resize(2);
 
-  result = coordinator.lookup_transactions_by_body(hashes);
+  auto result = coordinator.lookup_transactions_by_body(hashes);
 
   ASSERT_EQ(result.size(), hashes.size());
   EXPECT_FALSE(result[0]);
@@ -1550,7 +1546,7 @@ TEST(Mempool, SubmitVettedMalformedBatchDoesNotCrash)
   EXPECT_EQ(server.mempool_coord_rpc().scheduler()->size(), 0UL);
 }
 
-TEST(Mempool, LookupBorrowsTheScheduledTransactionInsteadOfCopyingIt)
+TEST(Mempool, LookupAnswersEveryEncodingInOrderOrNothing)
 {
   fib_client_t fib_client(MempoolTestInfra::kAccountAddresses[0]);
   SignedTransactionBatch txs = generate_unsigned_txs(fib_client, kNumTxs);
@@ -1558,38 +1554,28 @@ TEST(Mempool, LookupBorrowsTheScheduledTransactionInsteadOfCopyingIt)
   MempoolTestInfra server;
 
   server.mempool_coord_rpc().schedulercoord_submit_unvetted(
-      t_to_parallel_batch(SignedTransactionBatch{txs[0]})())();
-  ASSERT_EQ(server.mempool_coord_rpc().scheduler()->size(), 1UL);
+      t_to_parallel_batch(SignedTransactionBatch{txs[0], txs[1]})())();
+  ASSERT_EQ(server.mempool_coord_rpc().scheduler()->size(), 2UL);
 
-  const SignedTransactionHash present = sha256(txs[0]);
-  const SignedTransactionHash absent = sha256(txs[1]);
-  ASSERT_NE(present, absent);
+  // Not in submission order, and with a repeat.
+  const OptEncodedTransactions found =
+      server.mempool_coord_rpc().schedcoord_lookup_transactions(
+          {sha256(txs[1]), sha256(txs[0]), sha256(txs[1])});
 
-  // A repeated hash and a miss, so both the sharing and the absent-slot paths
-  // are covered and the reply is checked to stay positional.
-  SignedTransactionHashBatch hashes;
-  hashes.push_back(present);
-  hashes.push_back(absent);
-  hashes.push_back(present);
+  ASSERT_TRUE(found);
+  const x23::Buf first = x23::serialize(txs[0]);
+  const x23::Buf second = x23::serialize(txs[1]);
+  EXPECT_EQ(found->lengths,
+            (x23::XdrVec<uint32_t>{static_cast<uint32_t>(second.size()),
+                                   static_cast<uint32_t>(first.size()),
+                                   static_cast<uint32_t>(second.size())}));
+  x23::Buf encodings = second;
+  encodings += first;
+  encodings += second;
+  EXPECT_TRUE(std::ranges::equal(found->encodings, encodings));
 
-  auto result =
-      server.mempool_coord_rpc().schedcoord_lookup_transactions(hashes);
-
-  ASSERT_EQ(result.size(), hashes.size());
-  EXPECT_FALSE(result[1]);
-  ASSERT_TRUE(result[0]);
-  ASSERT_TRUE(result[2]);
-  EXPECT_EQ(*result[0], txs[0]);
-  EXPECT_EQ(*result[2], txs[0]);
-
-  // Both slots point at the transaction the scheduler holds rather than at
-  // copies of it.  This is the regression guard: reintroducing the deep copy
-  // makes these addresses differ.
-  const SignedTransaction *scheduled =
-      server.mempool_coord_rpc().scheduler()->find_signed_tx(present).get();
-  ASSERT_NE(scheduled, nullptr);
-  EXPECT_EQ(result[0].get(), scheduled);
-  EXPECT_EQ(result[2].get(), scheduled);
+  EXPECT_FALSE(server.mempool_coord_rpc().schedcoord_lookup_transactions(
+      {sha256(txs[0]), sha256(txs[2])}));
 }
 
 TEST(Mempool, Propose)
@@ -6383,13 +6369,14 @@ TEST(Mempool, CoordinatorLookupIsBySignedEncodingAndGatewayLookupByBody)
             SchedGatewaySubmitOutcome::SchedGatewaySubmitAdmitted);
   ASSERT_EQ(server.mempool_coord_rpc().scheduler()->size(), 1UL);
 
-  auto by_signed_hash =
+  const OptEncodedTransactions thin =
       server.mempool_coord_rpc().schedcoord_lookup_transactions(
-          {sha256(variants.thin), sha256(variants.fat)});
-  ASSERT_EQ(by_signed_hash.size(), 2UL);
-  ASSERT_TRUE(by_signed_hash[0]);
-  EXPECT_EQ(*by_signed_hash[0], variants.thin);
-  EXPECT_FALSE(by_signed_hash[1]);
+          {sha256(variants.thin)});
+  ASSERT_TRUE(thin);
+  EXPECT_TRUE(
+      std::ranges::equal(thin->encodings, x23::serialize(variants.thin)));
+  EXPECT_FALSE(server.mempool_coord_rpc().schedcoord_lookup_transactions(
+      {sha256(variants.fat)}));
 
   MempoolGatewayRpc gateway(&server.mempool_coord_rpc());
   auto by_body = gateway.schedgateway_lookup_tx({variants.tx_hash});
