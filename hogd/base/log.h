@@ -161,7 +161,7 @@ do_log(std::string_view fmt, const std::source_location &loc,
 
 [[noreturn]] void do_panic(std::string_view fmt,
                            const std::source_location &loc,
-                           std::format_args args);
+                           std::format_args args) noexcept;
 
 template<typename Tag>
 bool
