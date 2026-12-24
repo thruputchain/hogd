@@ -243,12 +243,12 @@ TEST(ConcurrentMap, SubmitForEachSizesJobsByEntries)
       0,
       1,
       2,
-      kGroup - 1,     // group 0: 4 entries
-      2 * kGroup,     // group 2
-      3 * kGroup,     // group 3
-      4 * kGroup + 7, // group 4
-      5 * kGroup,     // group 5
-      7 * kGroup,     // group 7
+      kGroup - 1,       // group 0: 4 entries
+      2 * kGroup,       // group 2
+      3 * kGroup,       // group 3
+      (4 * kGroup) + 7, // group 4
+      5 * kGroup,       // group 5
+      7 * kGroup,       // group 7
   };
   constexpr int kWorkers = 1;
   WorkerPool pool(kWorkers);
