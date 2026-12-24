@@ -58,19 +58,17 @@ public:
     return pool;
   }
 
-  WorkerPool(int n = available_parallelism())
+  // Failing to start a worker terminates: unwinding would join workers that
+  // wait on cv_, not on their stop tokens.
+  // NOLINTNEXTLINE(bugprone-exception-escape)
+  WorkerPool(int n = available_parallelism()) noexcept
     : target_workers_(n), active_workers_(n)
   {
     CHECK_GT(n, 0);
-    try {
-      workers_.reserve(n);
-      for (int i = 0; i < n; ++i) {
-        workers_.emplace_back(
-            [this](const std::stop_token &stoken) { worker_loop(stoken); });
-      }
-    } catch (...) {
-      request_workers_stop();
-      throw;
+    workers_.reserve(n);
+    for (int i = 0; i < n; ++i) {
+      workers_.emplace_back(
+          [this](const std::stop_token &stoken) { worker_loop(stoken); });
     }
   }
   ~WorkerPool()
@@ -259,20 +257,16 @@ public:
     // satisfied and the destructor drain becomes a no-op.
     void wait()
     {
-      std::exception_ptr eptr;
+#if __cpp_exceptions
+      // Join every job before a get() below can throw. Without exceptions the
+      // loop alone joins them.
+      drain();
+#endif
       for (std::future<void> &f : futures_) {
-        if (!f.valid())
-          continue;
-        try {
-          // Rethrows the worker's exception, if any.
+        // Rethrows the worker's exception, if any.
+        if (f.valid())
           f.get();
-        } catch (...) {
-          if (!eptr)
-            eptr = std::current_exception();
-        }
       }
-      if (eptr) [[unlikely]]
-        std::rethrow_exception(eptr);
     }
 
   private:
@@ -319,8 +313,7 @@ private:
   void request_workers_stop()
   {
     // Wake all workers before requesting jthread stop. The worker loop does not
-    // wait on the stop token, so this also prevents constructor failure from
-    // leaving already-started workers blocked during member unwinding.
+    // wait on the stop token.
     {
       std::scoped_lock g(lock_);
       stopping_ = true;

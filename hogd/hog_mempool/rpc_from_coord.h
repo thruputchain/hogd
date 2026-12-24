@@ -133,18 +133,14 @@ public:
       co_return;
     }
     // Both waits suspend rather than block a pool worker; see [Registration].
-    while (!initialized_waiters_.load()) {
-      co_await initialized_waiters_.wait(false);
-    }
+    co_await startup_.wait_for(StartupPhase::kInitialized);
     std::ignore = co_await MempoolEventRpc::wait_for_registration();
     event_sched_client_ = std::make_unique<event_sched_client_t>(
         co_await MempoolEventRpc::get_client());
     exec_clients_ =
         co_await MempoolExecutorRpc::get_clients(num_exec_shards_,
                                                  kNumClientsPerExecutor);
-    ready_.store(true, std::memory_order_release);
-    ready_waiters_.store(true);
-    ready_waiters_.broadcast(&default_threadpool());
+    startup_.enter(StartupPhase::kReady);
   }
 
   static x23::Async<coord_sched_client_t> get_client()
@@ -175,24 +171,24 @@ public:
           CoordinatorRegistrationInvalidProtocol;
     }
 
-    // Only one coordinator is allowed to register with the mempool.
-    size_t expected_coordinators_registered = 0;
-    if (!num_coordinators_registered_.compare_exchange_strong(
-            /*expected=*/expected_coordinators_registered, /*desired=*/1,
-            /*order=*/std::memory_order_relaxed)) {
-      co_return CoordinatorRegistrationOutcome::
-          CoordinatorRegistrationAlreadyRegistered;
+    // Only one coordinator is allowed to register with the mempool. A duplicate
+    // waits out the first intro, and takes over if that one fails.
+    while (!startup_.try_begin_initializing()) {
+      if (co_await startup_.wait_while_initializing() >=
+          StartupPhase::kInitialized) {
+        co_return CoordinatorRegistrationOutcome::
+            CoordinatorRegistrationAlreadyRegistered;
+      }
     }
-    CHECK(!ready());
 
     Registration::registration().register_coordinator(card);
     try {
       co_await finish_init();
     } catch (...) {
-      num_coordinators_registered_.store(0, std::memory_order_relaxed);
+      startup_.enter(StartupPhase::kUninitialized);
       throw;
     }
-    CHECK(initialized_.load(std::memory_order_acquire));
+    CHECK(startup_.reached(StartupPhase::kInitialized));
 
     co_return CoordinatorRegistrationOutcome::CoordinatorRegistrationOK;
   }
@@ -226,8 +222,9 @@ public:
   // Returns the db tip of the last committed block.
   x23::Async<SchedulerGetTipResult> schedcoord_get_tip()
   {
-    // Reachable before [finish_init()] recovers the tip.
-    if (!initialized_.load(std::memory_order_acquire)) {
+    // Without an intro in progress there is no tip to wait for.
+    if (co_await startup_.wait_while_initializing() <
+        StartupPhase::kInitialized) {
       co_return SchedulerGetTipResult(
           SchedulerGetTipOutcome::SchedulerGetTipNoGenesisBlock);
     }
@@ -259,7 +256,7 @@ public:
       GenesisConfiguration genesis_configuration)
   {
     // No database client or scheduler to load genesis into yet.
-    if (!initialized_.load(std::memory_order_acquire)) {
+    if (!startup_.reached(StartupPhase::kInitialized)) {
       co_return DbSchedResult::DbSchedResultError;
     }
 
@@ -403,7 +400,7 @@ public:
   static std::optional<SHA256Hash>
   try_get_txset_hash(const x23::XdrVec<TransactionHash> &hashes);
 
-  bool ready() const { return ready_.load(std::memory_order_acquire); }
+  bool ready() const { return startup_.reached(StartupPhase::kReady); }
 
   BlockHeight auth_data_height() { return auth_data_height_.load(); }
 
@@ -576,6 +573,69 @@ private:
         SchedulerValidationOutcome::SchedulerValidationOK;
   };
 
+  // Ordered. A failed intro goes from [kInitializing] to [kUninitialized].
+  enum class StartupPhase {
+    kUninitialized, // no intro in progress
+    kInitializing,  // an intro is recovering the tip
+    kInitialized,   // the tip, clients and [scheduler_] are set
+    kReady,         // the event and executor clients are set too
+  };
+
+  // Observing a phase also observes the members set before it was entered.
+  class Startup {
+  public:
+    bool reached(StartupPhase phase) const
+    {
+      return phase_.load(std::memory_order_acquire) >= phase;
+    }
+
+    // Whether the caller now owns initialization.
+    bool try_begin_initializing()
+    {
+      StartupPhase expected = StartupPhase::kUninitialized;
+      return phase_.compare_exchange_strong(expected,
+                                            StartupPhase::kInitializing,
+                                            std::memory_order_acq_rel);
+    }
+
+    void enter(StartupPhase phase)
+    {
+      phase_.store(phase, std::memory_order_release);
+      changed_.broadcast(&default_threadpool());
+    }
+
+    x23::Async<StartupPhase> wait_for(StartupPhase phase)
+    {
+      return wait_until([phase](StartupPhase now) { return now >= phase; });
+    }
+
+    // Returns the phase that initialization ended in, or the current one if it
+    // is not in progress.
+    x23::Async<StartupPhase> wait_while_initializing()
+    {
+      return wait_until(
+          [](StartupPhase now) { return now != StartupPhase::kInitializing; });
+    }
+
+  private:
+    template<typename Done> x23::Async<StartupPhase> wait_until(Done done)
+    {
+      StartupPhase phase;
+      while (!done(phase = phase_.load(std::memory_order_acquire))) {
+        auto awaiter = changed_.wait();
+        // [awaiter] holds the lock that [broadcast()] takes, so a change is
+        // either seen here or wakes us.
+        if (phase_.load(std::memory_order_acquire) == phase) {
+          co_await awaiter;
+        }
+      }
+      co_return phase;
+    }
+
+    std::atomic<StartupPhase> phase_ = StartupPhase::kUninitialized;
+    x23::CoroFutex<> changed_;
+  };
+
   x23::Async<void> finish_init()
   {
     coord_client_ =
@@ -654,9 +714,7 @@ private:
         [this](BlockHeight height, ChunkedVector<KeyChangeBatch> key_changes) {
           return auth_data_changed(height, std::move(key_changes));
         },
-        [this] { initialized_.store(true, std::memory_order_release); });
-    initialized_waiters_.store(true);
-    initialized_waiters_.broadcast(&default_threadpool());
+        [this] { startup_.enter(StartupPhase::kInitialized); });
   }
 
   x23::Async<DbSchedResult> create_snapshot(BlockID prev_block_id,
@@ -919,11 +977,7 @@ private:
 
   std::atomic<ssize_t> pending_detached_coroutines_ = 0;
 
-  std::atomic<size_t> num_coordinators_registered_ = 0;
-  std::atomic<bool> ready_ = false;
-  x23::CoroFutex<bool> ready_waiters_{false};
-  std::atomic<bool> initialized_ = false;
-  x23::CoroFutex<bool> initialized_waiters_{false};
+  Startup startup_;
 
   std::chrono::steady_clock::time_point last_commit_ =
       std::chrono::steady_clock::now();

@@ -35,6 +35,8 @@ struct HostedBootstrapGeneratorConfig {
       .storage_tokens = 1'000'000'000,
   };
   std::optional<HostedFaucetConfig> faucet;
+
+  void write_coordinator_genesis(std::filesystem::path const &path) const;
 };
 
 struct HostedBootstrapArtifact {

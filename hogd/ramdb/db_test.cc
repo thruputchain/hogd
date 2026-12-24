@@ -830,6 +830,15 @@ TEST_F(DatabaseTest, RecoveryRejectsGarbageTail)
   EXPECT_EQ(ret.error(), DBCode::kCorruption);
 }
 
+// Recovery rejects a record with an empty key, so put() and remove() stop
+// rather than log one.
+TEST_F(DatabaseTest, EmptyKeyStops)
+{
+  GTEST_FLAG_SET(death_test_style, "threadsafe");
+  X23_EXPECT_DEATH(std::ignore = db_->put({}, 0, {}), "key.empty");
+  X23_EXPECT_DEATH(std::ignore = db_->remove({}), "key.empty");
+}
+
 // Database::check must not modify the files it checks: it reports the last
 // committed LSN and leaves an uncommitted tail for open() to truncate.
 TEST_F(DatabaseTest, CheckLeavesUncommittedTailInPlace)
