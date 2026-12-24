@@ -1565,10 +1565,9 @@ TEST(Mempool, LookupAnswersEveryEncodingInOrderOrNothing)
   ASSERT_TRUE(found);
   const x23::Buf first = x23::serialize(txs[0]);
   const x23::Buf second = x23::serialize(txs[1]);
-  EXPECT_EQ(found->lengths,
-            (x23::XdrVec<uint32_t>{static_cast<uint32_t>(second.size()),
-                                   static_cast<uint32_t>(first.size()),
-                                   static_cast<uint32_t>(second.size())}));
+  EXPECT_TRUE(
+      std::ranges::equal(found->lengths, std::array{second.size(), first.size(),
+                                                    second.size()}));
   x23::Buf encodings = second;
   encodings += first;
   encodings += second;
