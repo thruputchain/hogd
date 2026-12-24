@@ -57,6 +57,7 @@
 #include "hogd/hog_db/rpc_from_gateway.h"
 #include "hogd/hog_db/rpc_from_sched.h"
 #include "hogd/hog_db/rust_ramdb.h"
+#include "hogd/hog_db/startup_validation.h"
 #include "hogd/hog_db/status.h"
 #include "hogd/hog_exec/interface/rpc_from_view_gateway.h"
 #include "hogd/hog_exec/runtime/view/view.h"
@@ -1103,6 +1104,15 @@ HogDevnodeNode::open_db_backend() const
         "hash {} does not match requested network hash {}",
         format_network_hash(recovered_tip->value.proposal_header.network_hash),
         format_network_hash(network_hash_)));
+  }
+  HogDbStatus<StorageCostModel> cost_model = db.read_cost_model();
+  if (!cost_model) {
+    throw std::runtime_error(
+        std::format("failed to read recovered cost model: {}",
+                    cost_model.error()));
+  }
+  if (!StartupValidation::tip_is_servable(db, *recovered_tip, *cost_model)) {
+    throw std::runtime_error("recovered DbTip failed startup validation");
   }
   return db;
 }
