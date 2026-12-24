@@ -70,7 +70,7 @@ public:
   using rpc_service = SchedulerCoord1;
 
   // The maximum number of txs in a block.
-  static constexpr size_t kMaxBlockSize = 1'000'000;
+  static constexpr size_t kMaxBlockSize = kMaxBlockTransactions;
   static constexpr size_t kDefaultMempoolTxSizeLimit = 5'000'000;
 
   static constexpr size_t kNumSchedulerIterations = 25;
@@ -318,32 +318,38 @@ public:
 
   // Looks up in-flight txs by their exact signed encoding, for repair: a body
   // cached under a different signing is not found.
-  x23::XdrVec<x23::XdrSharedPtr<SignedTransaction>>
-  schedcoord_lookup_transactions(
+  OptEncodedTransactions schedcoord_lookup_transactions(
       const SignedTransactionHashBatch &signed_tx_hashes)
   {
-    x23::XdrVec<x23::XdrSharedPtr<SignedTransaction>> ret;
-    if (!ready()) {
-      ret.resize(signed_tx_hashes.size());
-      return ret;
+    if (!ready() || signed_tx_hashes.size() > kMaxBlockTransactions) {
+      return nullptr;
     }
-    ret.reserve(signed_tx_hashes.size());
+    EncodedTransactions ret;
+    ret.lengths.reserve(signed_tx_hashes.size());
+    // Shares the scheduler's copy of each tx until it is encoded, so another
+    // thread cannot free it in between.
+    std::vector<std::shared_ptr<const SignedTransaction>> txs;
+    txs.reserve(signed_tx_hashes.size());
+    size_t num_bytes = 0;
     for (const SignedTransactionHash &signed_tx_hash : signed_tx_hashes) {
-      // [find_signed_tx] hands back a reference into the scheduler's tx
-      // store, and the reply holds that reference until x23 has serialized
-      // the response, so the tx cannot be freed by another thread in between.
-      // That is what the copy through [x23::Ptr]'s value constructor used to
-      // buy, and it was paying for it with a deep copy of the whole
-      // transaction -- including its unbounded [Calldata] -- for every hash
-      // resolved.
-      //
-      // [XdrSharedPtr] serializes to the same bytes [x23::Ptr] does, so this
-      // is an ownership change, not a wire change.
-      ret.push_back(x23::XdrSharedPtr<SignedTransaction>(
-          scheduler_->find_signed_tx(signed_tx_hash)));
+      std::shared_ptr<const SignedTransaction> tx =
+          scheduler_->find_signed_tx(signed_tx_hash);
+      if (!tx) {
+        return nullptr;
+      }
+      const size_t tx_bytes = x23::xdr_size(*tx);
+      num_bytes += tx_bytes;
+      if (num_bytes > kMaxEncodedTransactionBytes) {
+        return nullptr;
+      }
+      ret.lengths.push_back(static_cast<uint32_t>(tx_bytes));
+      txs.push_back(std::move(tx));
     }
-
-    return ret;
+    ret.encodings.reserve(num_bytes);
+    for (const std::shared_ptr<const SignedTransaction> &tx : txs) {
+      ret.encodings += x23::serialize(*tx);
+    }
+    return OptEncodedTransactions{std::move(ret)};
   }
 
   // Looks up in-flight txs by [TransactionHash], returning whichever signing
@@ -358,8 +364,8 @@ public:
     }
     ret.reserve(tx_hashes.size());
     for (const TransactionHash &tx_hash : tx_hashes) {
-      // As in [schedcoord_lookup_transactions()], the reply shares the
-      // scheduler's copy of each tx rather than copying it.
+      // The reply shares the scheduler's copy of each tx rather than copying
+      // it, and holds it until x23 has serialized the response.
       ret.push_back(
           x23::XdrSharedPtr<SignedTransaction>(scheduler_->find_tx(tx_hash)));
     }
