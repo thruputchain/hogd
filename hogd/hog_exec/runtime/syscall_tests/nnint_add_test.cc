@@ -246,6 +246,17 @@ TEST_F(NNIntAddTest, ReadWriteAddOverwritesSetAdd)
 
 TEST_F(NNIntAddTest, SetAddWithAdd)
 {
+  // Create a native contract with two methods.  The first method calls set_add
+  // on (0, 200). The second method calls add on (-100). Both methods should
+  // assert that the syscalls succeed and then return success.
+
+  // Then, create two transactions.  The first calls the first method,
+  // and the second calls the second method.
+  // Both transactions should succeed.
+
+  // Then advance the block,
+  // and check that the storage item is (100).
+
   auto make_context = [&]() -> std::unique_ptr<RuntimeContext> {
     std::unordered_map<Runtime::MethodID, NativeContract::function_t> fns;
     fns.emplace(
