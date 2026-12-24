@@ -3592,6 +3592,27 @@ TEST(HogDevnode, DataDirRejectsMismatchedStorageHash)
       "recovered database storage hash does not match DbTip");
 }
 
+TEST(HogDevnode, DataDirRejectsRewrittenDefaultWallet)
+{
+  std::filesystem::path data_dir = make_test_data_dir();
+  Defer cleanup_data_dir([&] { std::filesystem::remove_all(data_dir); });
+  initialize_persistent_data_dir(data_dir);
+
+  {
+    HogDbDAO db = open_persistent_hog_db(data_dir);
+    HogDbStatus<DbTip> tip = db.read_dbtip();
+    ASSERT_TRUE(tip.has_value());
+    tip->default_wallet.hash[0] ^= 1;
+    ASSERT_TRUE(db.write_dbtip(*tip).has_value());
+    ASSERT_TRUE(db.commit().has_value());
+  }
+
+  expect_startup_failure({"--data-dir", data_dir.string(), "--fixture-accounts",
+                          "1", "--fixture-seed", "thruput-dev-accounts",
+                          "--fixture-tokens", "1000000000"},
+                         "does not hash to its committed config hash");
+}
+
 TEST(HogDevnode, NetworkOverridesSurviveRestartAndRejectChangedIntent)
 {
   const auto data_dir = make_test_data_dir();
