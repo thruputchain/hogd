@@ -137,14 +137,23 @@ make_test_pk_config(uint8_t value, Weight weight = 100)
 constexpr StorageCostModel kTestCostModel =
     StorageCostModel(12000, 1, 1, 1, 1234);
 
-// Helper to create a dummy LockContext for testing
+// Like the context BlockTX passes to lock() and modify_lock(): no arena.
 inline LockContext
-make_dummy_context(ValueArena &arena)
+make_lock_context()
 {
   // These are never dereferenced in most lock implementations
   static HogDbDAO *dummy_dao = nullptr;
   static ItemKey dummy_key = make_item_key(make_address(0), 0);
-  return LockContext(dummy_dao, 0, dummy_key, &kTestCostModel, nullptr, &arena);
+  return LockContext(dummy_dao, 0, dummy_key, &kTestCostModel, nullptr);
+}
+
+// Like the context BlockTX passes to commit_change(), with [arena].
+inline LockContext
+make_commit_context(ValueArena &arena)
+{
+  LockContext ctx = make_lock_context();
+  ctx.arena = &arena;
+  return ctx;
 }
 
 // With an arena that stands in for BlockTX's lock-map arena; never reset.
@@ -152,7 +161,7 @@ inline LockContext
 make_dummy_context()
 {
   static ValueArena shared_arena;
-  return make_dummy_context(shared_arena);
+  return make_commit_context(shared_arena);
 }
 
 inline LockContext
@@ -1350,32 +1359,18 @@ TEST(ItemLockTest, ConcurrentNonexclusiveCommitSingleFinalizer)
   }
 }
 
-// Rolling back an uncommitted bytestring write allocates nothing in the arena.
-TEST(ItemLockTest, BytestringRollbackAllocatesNothingInTheArena)
-{
-  ValueArena arena;
-  auto ctx = make_dummy_context(arena);
-  ItemLock lock(0);
-  auto change = make_bytestring_change(std::vector<uint8_t>(1000, 7));
-
-  auto *probe = static_cast<std::byte *>(arena.alloc_bytes(1, 1));
-  for (int i = 0; i < 100; i++) {
-    ASSERT_TRUE(lock.try_atomic_change_lock(nullptr, &change, ctx).has_value());
-    ASSERT_TRUE(lock.try_atomic_change_lock(&change, nullptr, ctx).has_value());
-  }
-  // The next allocation directly follows the probe: nothing was allocated.
-  EXPECT_EQ(arena.alloc_bytes(1, 1), probe + 1);
-}
-
 // The first commit copies the bytes into the arena, once.
 TEST(ItemLockTest, BytestringCommitCopiesTheBytesIntoTheArenaOnce)
 {
   ValueArena arena;
-  auto ctx = make_dummy_context(arena);
+  auto lock_ctx = make_lock_context();
+  auto ctx = make_commit_context(arena);
   ItemLock lock(0);
   auto change = make_bytestring_change(std::vector<uint8_t>(1000, 7));
-  ASSERT_TRUE(lock.try_atomic_change_lock(nullptr, &change, ctx).has_value());
-  ASSERT_TRUE(lock.try_atomic_change_lock(nullptr, &change, ctx).has_value());
+  ASSERT_TRUE(
+      lock.try_atomic_change_lock(nullptr, &change, lock_ctx).has_value());
+  ASSERT_TRUE(
+      lock.try_atomic_change_lock(nullptr, &change, lock_ctx).has_value());
 
   auto *probe = static_cast<std::byte *>(arena.alloc_bytes(1, 1));
   ASSERT_TRUE(lock.commit_change(change, ctx).has_value());
@@ -1384,9 +1379,40 @@ TEST(ItemLockTest, BytestringCommitCopiesTheBytesIntoTheArenaOnce)
 
   // The committed bytes are what later changes are checked against.
   auto same = make_bytestring_change(std::vector<uint8_t>(1000, 7));
-  EXPECT_TRUE(lock.try_atomic_change_lock(nullptr, &same, ctx).has_value());
+  EXPECT_TRUE(
+      lock.try_atomic_change_lock(nullptr, &same, lock_ctx).has_value());
   auto other = make_bytestring_change(std::vector<uint8_t>(1000, 8));
-  EXPECT_FALSE(lock.try_atomic_change_lock(nullptr, &other, ctx).has_value());
+  EXPECT_FALSE(
+      lock.try_atomic_change_lock(nullptr, &other, lock_ctx).has_value());
+}
+
+// An exclusive commit builds the lock with its bytes already in the arena.
+TEST(ItemLockTest, ExclusiveBytestringCommitCopiesTheBytesIntoTheArenaOnce)
+{
+  constexpr size_t kLen = 1000;
+  const std::vector<uint8_t> value(kLen, 8);
+  ValueArena arena;
+  auto lock_ctx = make_lock_context();
+  ItemLock lock(0);
+  auto first = make_bytestring_change(std::vector<uint8_t>(kLen, 7));
+  auto second = make_bytestring_change(value);
+  ASSERT_TRUE(second.narrow(first).has_value());
+  ASSERT_TRUE(second.is_exclusive());
+  ASSERT_TRUE(
+      lock.try_atomic_change_lock(nullptr, &first, lock_ctx).has_value());
+  ASSERT_TRUE(
+      lock.try_atomic_change_lock(&first, &second, lock_ctx).has_value());
+
+  auto *probe = static_cast<std::byte *>(arena.alloc_bytes(1, 1));
+  ASSERT_TRUE(
+      lock.commit_change(second, make_commit_context(arena)).has_value());
+  EXPECT_EQ(arena.alloc_bytes(1, 1), probe + 1 + kLen);
+
+  auto same = make_bytestring_change(value);
+  EXPECT_TRUE(
+      lock.try_atomic_change_lock(nullptr, &same, lock_ctx).has_value());
+  EXPECT_FALSE(
+      lock.try_atomic_change_lock(nullptr, &first, lock_ctx).has_value());
 }
 
 // Concurrent committers of the same bytestring: exactly one finalizes and
@@ -1399,13 +1425,14 @@ TEST(ItemLockTest, ConcurrentBytestringCommitSingleFinalizer)
 
   for (size_t attempt = 0; attempt < kAttempts; ++attempt) {
     ValueArena arena;
-    auto ctx = make_dummy_context(arena);
+    auto lock_ctx = make_lock_context();
+    auto ctx = make_commit_context(arena);
     ItemLock lock(0);
 
     auto change = make_bytestring_change(value);
     for (size_t i = 0; i < kThreads; ++i) {
       ASSERT_TRUE(
-          lock.try_atomic_change_lock(nullptr, &change, ctx).has_value());
+          lock.try_atomic_change_lock(nullptr, &change, lock_ctx).has_value());
     }
 
     std::barrier sync(static_cast<std::ptrdiff_t>(kThreads));
@@ -1423,7 +1450,7 @@ TEST(ItemLockTest, ConcurrentBytestringCommitSingleFinalizer)
         // A new holder compares against the (possibly just published) bytes.
         auto same = make_bytestring_change(value);
         matched[i] =
-            lock.try_atomic_change_lock(nullptr, &same, ctx).has_value();
+            lock.try_atomic_change_lock(nullptr, &same, lock_ctx).has_value();
       });
     }
     for (auto &t : threads) {

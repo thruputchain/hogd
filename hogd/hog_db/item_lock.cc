@@ -147,19 +147,6 @@ try {
       return admission_result.error();
     }
 
-    // The committing transaction is the only holder, so nobody waits on the
-    // copy made here under lock_.
-    std::visit(
-        [&](auto &contents) {
-          using contents_t = std::decay_t<decltype(contents)>;
-          if constexpr (publishes_on_commit<contents_t>) {
-            auto const *inner =
-                change.get_inner<typename contents_t::change_type>();
-            CHECK_PTR(inner);
-            contents.publish(contents_t::copy_for_publication(*inner, ctx));
-          }
-        },
-        lock_contents_);
     // The finalized state is published below, after this change has committed
     // on the typed lock and with lock_ still held.  Once it is visible, other
     // transactions commit on the typed lock without taking lock_, and the
@@ -549,8 +536,7 @@ ItemLock::set_exclusive_lock(std::unique_lock<x23::TestLock> const &ul)
 }
 
 void
-ItemLock::prepare_lock_contents(const ItemChange *after,
-                                const LockContext & /*ctx*/,
+ItemLock::prepare_lock_contents(const ItemChange *after, const LockContext &ctx,
                                 std::unique_lock<x23::TestLock> const &ul)
 {
   CHECK((pending_refcount_ == 0 &&
@@ -564,7 +550,7 @@ ItemLock::prepare_lock_contents(const ItemChange *after,
   if (after->is_bytes()) {
     auto const *bytes = after->get_inner<Bytes>();
     CHECK_PTR(bytes);
-    lock_contents_.emplace<BytestringLock>(bytes->value_view());
+    lock_contents_.emplace<BytestringLock>(*bytes, ctx);
     return;
   }
 

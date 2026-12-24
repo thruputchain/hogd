@@ -48,8 +48,8 @@ struct LockContext {
   // BlockTX::lock/modify_lock.
   std::optional<DbConflictCode> *conflict_reason = nullptr;
 
-  // Where committed lock state keeps memory that must live as long as the
-  // block's lock map (see ConcurrentMap::value_arena()).
+  // Where committed lock state keeps memory for as long as the block's lock
+  // map lasts (ConcurrentMap::value_arena()). Only a commit's context has one.
   ValueArena *arena;
 
   // Code hashes whose refcounts the transaction's commit bumps. Each points

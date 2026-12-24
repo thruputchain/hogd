@@ -16,21 +16,23 @@ namespace hogd {
 
 class BytestringLock {
 public:
-  // Owns a copy of the bytes until the lock's first commit (see publish()),
-  // freed with the lock if every holder rolls back.
-  explicit BytestringLock(std::span<const std::byte> bytestring)
-    : owned_(bytestring.empty() ? nullptr
-                                : std::make_unique_for_overwrite<std::byte[]>(
-                                      bytestring.size())),
-      bytestring_(owned_.get(), bytestring.size())
+  // Keeps the bytes in ctx.arena if it has one, else owns a copy of them
+  // until publish().
+  BytestringLock(const Bytes &change, const LockContext &ctx)
   {
+    if (ctx.arena != nullptr) {
+      bytestring_ = copy_for_publication(change, ctx);
+      return;
+    }
+    auto bytestring = change.value_view();
     if (!bytestring.empty()) {
+      owned_ = std::make_unique_for_overwrite<std::byte[]>(bytestring.size());
       std::memcpy(owned_.get(), bytestring.data(), bytestring.size());
     }
+    bytestring_ = {owned_.get(), bytestring.size()};
   }
 
-  // Copies the committing change's bytes, which match the lock's, into the
-  // block's arena. ItemLock calls it without its mutex held.
+  // Copies the committing change's bytes into the block's arena.
   static std::span<const std::byte>
   copy_for_publication(const Bytes &change, const LockContext &ctx);
 
