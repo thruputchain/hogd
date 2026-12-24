@@ -291,6 +291,9 @@ public:
       tl_count.global_count = &global_counter_;
   }
 
+  // populate allocates this thread's counter, so that inc() cannot throw.
+  void populate() const { tl_counters_.populate(); }
+
   PerThreadCounter &operator+=(const T &rhs)
   {
     inc(rhs);

@@ -289,6 +289,8 @@ public:
     assert(buckets_.size() > bucket_index);
 
     auto *bucket = &buckets_[bucket_index];
+    // Counting cannot throw once the entry is published.
+    entries_.populate();
     auto on_insert = [this, bucket_index] { note_insert(bucket_index); };
     return value_bucket_t::insert(bucket, *value_allocator_, on_insert, key,
                                   std::forward<Args>(args)...);
