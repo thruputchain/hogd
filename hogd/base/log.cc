@@ -2,7 +2,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
-#include <cstdlib>
 #include <exception>
 #include <format>
 #include <iostream>
@@ -15,7 +14,6 @@
 #include <syncstream>
 #include <tuple>
 #include <unistd.h>
-#include <utility>
 
 #include "hogd/config.h"
 
@@ -24,7 +22,6 @@
 #endif // HAVE_CXX_STACKTRACE
 
 #include "hogd/base/ansi_color.h"
-#include "hogd/base/cleanup.h"
 #include "hogd/base/json.h"
 #include "hogd/base/log.h"
 #include "hogd/base/time.h"
@@ -63,10 +60,6 @@ do_panic(std::string_view fmt, const std::source_location &loc,
 } // namespace detail
 
 namespace {
-
-#ifndef NDEBUG
-thread_local bool log_in_progress = false;
-#endif // NDEBUG
 
 thread_local char log_storage[16 * 1024];
 
@@ -181,16 +174,6 @@ ConsoleLogger::vlog(LogLevel level, std::string_view fmt,
   // check if the severity is high enough
   if (level > max_level_)
     return;
-
-#ifndef NDEBUG
-  if (std::exchange(log_in_progress, true)) {
-    constexpr std::string_view kMessage =
-        "recursive logging detected; log formatters must not log\n";
-    std::ignore = ::write(STDERR_FILENO, kMessage.data(), kMessage.size());
-    std::abort();
-  }
-  Defer clear_log_in_progress([] { log_in_progress = false; });
-#endif
 
   const UtcTime utc(std::chrono::system_clock::now());
   std::string_view filename = detail::source_basename(loc.file_name());
