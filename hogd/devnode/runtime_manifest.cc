@@ -6,11 +6,11 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <expected>
 #include <fcntl.h>
 #include <filesystem>
 #include <format>
 #include <span>
-#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -177,28 +177,10 @@ build_runtime_manifest_json(HogDevnodeNode const &node,
   return buffer;
 }
 
-[[noreturn]] void
-throw_io_error(std::string_view operation, Errno const &error)
+std::unexpected<std::string>
+io_error(std::string_view operation, Errno const &error)
 {
-  throw std::runtime_error(std::format("{} failed: {}", operation, error));
-}
-
-template<typename T>
-T
-require_io(ErrnoStatus<T> status, std::string_view operation)
-{
-  if (!status.has_value()) {
-    throw_io_error(operation, status.error());
-  }
-  return std::move(*status);
-}
-
-void
-require_io(ErrnoStatus<void> status, std::string_view operation)
-{
-  if (!status.has_value()) {
-    throw_io_error(operation, status.error());
-  }
+  return std::unexpected(std::format("{} failed: {}", operation, error));
 }
 
 void
@@ -207,13 +189,15 @@ ignore_io_error(ErrnoStatus<void> status)
   (void)status.has_value();
 }
 
-void
+std::expected<void, std::string>
 write_manifest_atomically(std::filesystem::path const &path,
                           std::string_view bytes)
 {
-  Directory dir =
-      require_io(Directory::open(path.parent_path().string(), /*create=*/false),
-                 "open runtime manifest directory");
+  ErrnoStatus<Directory> dir =
+      Directory::open(path.parent_path().string(), /*create=*/false);
+  if (!dir) {
+    return io_error("open runtime manifest directory", dir.error());
+  }
   const std::string filename = path.filename().string();
   const std::string tmp_filename =
       std::format("{}{}", filename, kManifestTmpSuffix);
@@ -221,28 +205,42 @@ write_manifest_atomically(std::filesystem::path const &path,
   bool renamed = false;
   Defer cleanup_tmp([&] {
     if (!renamed) {
-      ignore_io_error(dir.unlink(tmp_filename));
+      ignore_io_error(dir->unlink(tmp_filename));
     }
   });
 
-  File file = require_io(dir.openat(tmp_filename, kManifestTempOpenFlags, 0600),
-                         "open runtime manifest temp file");
+  ErrnoStatus<File> file =
+      dir->openat(tmp_filename, kManifestTempOpenFlags, 0600);
+  if (!file) {
+    return io_error("open runtime manifest temp file", file.error());
+  }
   std::span<const std::byte> remaining =
       std::as_bytes(std::span(bytes.data(), bytes.size()));
   while (!remaining.empty()) {
-    std::size_t count =
-        require_io(file.write(remaining), "write runtime manifest temp file");
-    if (count == 0) {
-      throw std::runtime_error(
+    ErrnoStatus<std::size_t> count = file->write(remaining);
+    if (!count) {
+      return io_error("write runtime manifest temp file", count.error());
+    }
+    if (*count == 0) {
+      return std::unexpected<std::string>(
           "write runtime manifest temp file wrote 0 bytes");
     }
-    remaining = remaining.subspan(count);
+    remaining = remaining.subspan(*count);
   }
-  require_io(file.sync(), "fsync runtime manifest temp file");
-  require_io(file.close(), "close runtime manifest temp file");
-  require_io(dir.rename(tmp_filename, filename), "rename runtime manifest");
+  if (auto synced = file->sync(); !synced) {
+    return io_error("fsync runtime manifest temp file", synced.error());
+  }
+  if (auto closed = file->close(); !closed) {
+    return io_error("close runtime manifest temp file", closed.error());
+  }
+  if (auto moved = dir->rename(tmp_filename, filename); !moved) {
+    return io_error("rename runtime manifest", moved.error());
+  }
   renamed = true;
-  require_io(dir.sync(), "fsync runtime manifest directory");
+  if (auto synced = dir->sync(); !synced) {
+    return io_error("fsync runtime manifest directory", synced.error());
+  }
+  return {};
 }
 
 std::string
@@ -267,14 +265,17 @@ format_manifest_hash(SHA256Hash const &hash)
   return encode_base58(hash);
 }
 
-RuntimeManifestPointer
+std::expected<RuntimeManifestPointer, std::string>
 write_hog_devnode_runtime_manifest(HogDevnodeNode const &node,
                                    NetworkHash const &network_hash)
 {
   std::filesystem::path manifest_path =
       std::filesystem::path(node.runtime_dir()) / kManifestFileName;
   std::string manifest = build_runtime_manifest_json(node, network_hash);
-  write_manifest_atomically(manifest_path, manifest);
+  if (auto written = write_manifest_atomically(manifest_path, manifest);
+      !written) {
+    return std::unexpected(std::move(written.error()));
+  }
 
   SHA256Hash manifest_hash = hash_bytes(manifest);
   std::string readiness_payload =

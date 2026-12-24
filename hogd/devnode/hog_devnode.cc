@@ -108,17 +108,21 @@ wait_for_shutdown(const ShutdownSignals &signals)
 }
 // NOLINTEND(misc-include-cleaner)
 
-void
+std::expected<void, std::string>
 emit_readiness(const HogDevnodeNode &node, ReadinessSink sink,
                NetworkHash const &runtime_network_hash)
 {
-  RuntimeManifestPointer manifest =
+  std::expected<RuntimeManifestPointer, std::string> manifest =
       write_hog_devnode_runtime_manifest(node, runtime_network_hash);
+  if (!manifest) {
+    return std::unexpected(std::move(manifest.error()));
+  }
   switch (sink) {
   case ReadinessSink::kStdout:
-    std::println("{}", manifest.readiness_payload);
+    std::println("{}", manifest->readiness_payload);
     std::fflush(stdout);
   }
+  return {};
 }
 
 int
@@ -170,7 +174,11 @@ hog_devnode_init(std::string listen_host,
     HogDevnodeNode node(std::move(listen_host), requested_scheduler_port,
                         std::move(*directories), bootstrap_config, data_dir,
                         runtime_network_hash, ramdb_bytes, storage_engine);
-    emit_readiness(node, readiness_sink, runtime_network_hash);
+    if (auto ready = emit_readiness(node, readiness_sink, runtime_network_hash);
+        !ready) {
+      error("hog-devnode failed before readiness: {}", ready.error());
+      return EXIT_FAILURE;
+    }
     info("hog-devnode initialization complete.");
 
     wait_for_shutdown(shutdown_signals);
