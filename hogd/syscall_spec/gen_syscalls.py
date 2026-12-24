@@ -79,12 +79,9 @@ def load_hog_exec_spec(path: str, known_syscall_names: set) -> dict:
                 raise ValueError(
                     f"hog_exec syscall '{name}': property '{key}' must be "
                     f"a boolean, got {value!r}")
-        if props.get("stateless", False) and (
-                not props.get("needs_gas", False)
-                or props.get("async", False)):
+        if props.get("stateless", False) and props.get("async", False):
             raise ValueError(
-                f"hog_exec syscall '{name}': stateless requires needs_gas and "
-                f"excludes async")
+                f"hog_exec syscall '{name}': stateless excludes async")
         result[name] = props
     return result
 
@@ -321,12 +318,14 @@ def gen_syscall_meta(syscall: dict) -> str:
     allowed_errors = ",\n        ".join(error_codes_cpp)
 
     experimental = "true" if syscall.get("experimental", False) else "false"
+    stateless = "true" if name in STATELESS_SYSCALLS else "false"
 
     return f"""template<>
 struct SyscallMeta<SyscallNo::k{name}> {{
     constexpr static bool kIsReadOnlySyscall = {read_only};
     constexpr static uint32_t kSinceMinor = {syscall["since_minor"]};
     constexpr static bool kIsExperimental = {experimental};
+    constexpr static bool kIsStateless = {stateless};
     constexpr static auto kInnerFunc = &syscall_{name}_inner;
     constexpr static SyscallNo kSyscallNo = SyscallNo::k{name};
     constexpr static bool kCanReturn = {can_return};
