@@ -33,7 +33,7 @@ public:
   void deallocate(T *p, size_t n) noexcept
   {
     if (!Arena::fits_chunk(n * sizeof(T), alignof(T))) {
-      ::operator delete(p, std::align_val_t{alignof(T)});
+      ::operator delete(static_cast<void *>(p), std::align_val_t{alignof(T)});
     }
   }
 
