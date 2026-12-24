@@ -44,24 +44,18 @@ TEST(ConcurrentMap, ValueBucketUsage)
 
   std::atomic<bucket_t *> value_bucket_ptr = nullptr;
   BumpAllocator<bucket_t> allocator;
-  size_t size = 0;
-  auto count = [&size] { ++size; };
 
-  bucket_t::insert(&value_bucket_ptr, allocator, count,
-                   std::vector<uint8_t>{1, 2, 3}, 4);
+  bucket_t::insert(&value_bucket_ptr, allocator, std::vector<uint8_t>{1, 2, 3},
+                   4);
 
-  bucket_t::insert(&value_bucket_ptr, allocator, count,
-                   std::vector<uint8_t>{1, 2}, 5);
-  bucket_t::insert(&value_bucket_ptr, allocator, count, std::vector<uint8_t>{1},
-                   6);
+  bucket_t::insert(&value_bucket_ptr, allocator, std::vector<uint8_t>{1, 2}, 5);
+  bucket_t::insert(&value_bucket_ptr, allocator, std::vector<uint8_t>{1}, 6);
 
   // double inserts don't change the data structure
-  bucket_t::insert(&value_bucket_ptr, allocator, count,
-                   std::vector<uint8_t>{1, 2}, 7);
-  bucket_t::insert(&value_bucket_ptr, allocator, count,
-                   std::vector<uint8_t>{1, 2, 3}, 8);
+  bucket_t::insert(&value_bucket_ptr, allocator, std::vector<uint8_t>{1, 2}, 7);
+  bucket_t::insert(&value_bucket_ptr, allocator, std::vector<uint8_t>{1, 2, 3},
+                   8);
 
-  EXPECT_EQ(size, 3U);
   ASSERT_NE(value_bucket_ptr.load(), nullptr);
   ASSERT_EQ(value_bucket_ptr.load()->value_, 4);
   ASSERT_NE(value_bucket_ptr.load()->next_ptr_.load(), nullptr);
@@ -146,20 +140,6 @@ TEST(ConcurrentMap, ConcurrentInsert)
       128);
 }
 
-TEST(ConcurrentMap, SizeCountsInsertsFromEveryThread)
-{
-  ConcurrentMap<uint64_t, int> map;
-  constexpr int kKeys = 4096;
-
-  // Each key is inserted twice, from different jobs, and counted once.
-  auto &pool = WorkerPool::get_default_pool();
-  pool.for_each_parallel(
-      std::ranges::iota_view(0, 2 * kKeys),
-      [&map](int i) { map.insert_or_get(static_cast<uint64_t>(i % kKeys), i); },
-      16);
-  EXPECT_EQ(map.size(), static_cast<size_t>(kKeys));
-}
-
 TEST(ConcurrentMap, InsertOrGet)
 {
   EXPECT_EQ(TruncateHasher{}(std::vector<uint8_t>{0, 0, 0, 0, 0, 0, 0, 1}),
@@ -233,35 +213,21 @@ TEST(ConcurrentMap, ForEachParallelDestructive)
   ASSERT_TRUE(values.contains(8));
 }
 
-TEST(ConcurrentMap, SubmitForEachSizesJobsByEntries)
+TEST(ConcurrentMap, SubmitForEachSplitsTheBuckets)
 {
   using map_t = ConcurrentMap<uint64_t, int>;
-  constexpr size_t kGroup = map_t::kHeadsPerGroup;
-  // std::hash<uint64_t> is the identity, so a key is its bucket index. Jobs
-  // count 9 entries / 6 used groups = 1.5 per used group, so 2 fill a job.
-  const std::set<uint64_t> keys = {
-      0,
-      1,
-      2,
-      kGroup - 1,       // group 0: 4 entries
-      2 * kGroup,       // group 2
-      3 * kGroup,       // group 3
-      (4 * kGroup) + 7, // group 4
-      5 * kGroup,       // group 5
-      7 * kGroup,       // group 7
-  };
+  // std::hash<uint64_t> is the identity, so a key is its bucket index.
+  const std::set<uint64_t> keys = {0, 1, 255, 256, 700, 1023};
   constexpr int kWorkers = 1;
   WorkerPool pool(kWorkers);
 
   // The second round's map recycles the first one's storage.
   for (int round = 0; round < 2; ++round) {
-    map_t map(8 * kGroup);
-    EXPECT_EQ(map.size(), 0U);
+    map_t map(1024);
     for (uint64_t key : keys) {
       map.insert_or_get(key, 0);
       map.insert_or_get(key, 0);
     }
-    EXPECT_EQ(map.size(), keys.size());
 
     std::multiset<uint64_t> visited;
     auto visit = [&visited](std::pair<const uint64_t &, int &> v) {
@@ -270,7 +236,7 @@ TEST(ConcurrentMap, SubmitForEachSizesJobsByEntries)
     // Hold the worker back so that every submitted job is still pending.
     pool.adjust_workers(0);
     WorkerPool::JobScope scope(pool);
-    map.submit_for_each(scope, visit, /*entries_per_job=*/3);
+    map.submit_for_each(scope, visit, /*n_jobs=*/3);
     EXPECT_EQ(pool.pending_jobs(), 3U);
     pool.adjust_workers(kWorkers);
     scope.wait();
@@ -343,7 +309,6 @@ TEST(ConcurrentMap, InsertOrGetMissingAcquireTsanRace)
     for (auto &thread : threads) {
       thread.join();
     }
-    EXPECT_EQ(map.size(), 1U);
   }
 
   EXPECT_FALSE(observed_invalid.load(std::memory_order_relaxed));
