@@ -188,6 +188,9 @@ private:
     return {&db_, block_height_, key, &cost_model_, &params_};
   }
 
+  // How many jobs to split the scan of one lock map into.
+  static size_t jobs_per_scan(const WorkerPool &pool);
+
   HogDbStatus<void> stage_locks(ChangeSet &changes, WorkerPool &pool);
 
   static inline HogDbStatus<int128_t>

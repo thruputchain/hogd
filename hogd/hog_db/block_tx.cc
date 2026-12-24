@@ -359,7 +359,7 @@ BlockTX::commit(WorkerPool &pool)
     // Extract auth/balance data (parallel destructive, no DAO writes).
     PerThread<KeyChangeBatch> key_changes;
 
-    item_locks_.for_each_parallel_destructive_among_workers(
+    auto collect_key_change =
         [&key_changes, this](std::pair<const ItemKey &, const ItemLock &> v) {
           if (!v.second.is_finalized()) {
             return;
@@ -383,12 +383,11 @@ BlockTX::commit(WorkerPool &pool)
               panic("unsupported type at auth data key: {}", v.first);
             }
           }
-        },
-        pool);
+        };
 
     PerThread<std::vector<Delta>> balance_deltas;
 
-    addr_balance_locks_.for_each_parallel_destructive_among_workers(
+    auto collect_balance_delta =
         [&balance_deltas,
          this](std::pair<const Address &, const ItemLock &> v) {
           if (!v.second.is_finalized()) {
@@ -412,8 +411,15 @@ BlockTX::commit(WorkerPool &pool)
 
           balance_deltas->push_back(Delta{.address = v.first.get_raw(),
                                           .native_token_delta = to_xdr(value)});
-        },
-        pool);
+        };
+
+    const size_t n_jobs = jobs_per_scan(pool);
+    WorkerPool::JobScope scope(pool);
+    item_locks_.submit_for_each_destructive(scope, collect_key_change, n_jobs);
+    addr_balance_locks_.submit_for_each_destructive(scope,
+                                                    collect_balance_delta,
+                                                    n_jobs);
+    scope.wait();
 
     contract_refcounts_.clear(pool);
 
@@ -472,6 +478,14 @@ BlockTX::close(const StorageLongHash &base_hash, WorkerPool &pool)
   return db_hash_from_lthash16(final_hash);
 }
 
+size_t
+BlockTX::jobs_per_scan(const WorkerPool &pool)
+{
+  // Entries differ in cost, so give each worker several jobs to balance them.
+  constexpr size_t kJobsPerWorker = 4;
+  return kJobsPerWorker * pool.worker_count();
+}
+
 HogDbStatus<void>
 BlockTX::stage_locks(ChangeSet &changes, WorkerPool &pool)
 {
@@ -500,16 +514,11 @@ BlockTX::stage_locks(ChangeSet &changes, WorkerPool &pool)
       };
 
   // No two maps stage the same key, so their jobs can run together.
-  const size_t entries = item_locks_.size() + addr_balance_locks_.size() +
-                         contract_refcounts_.size();
-  // Entries differ in cost, so give each worker several jobs to balance them.
-  constexpr size_t kJobsPerWorker = 4;
-  const size_t entries_per_job =
-      divide_up(entries, kJobsPerWorker * pool.worker_count());
+  const size_t n_jobs = jobs_per_scan(pool);
   WorkerPool::JobScope scope(pool);
-  item_locks_.submit_for_each(scope, stage_item, entries_per_job);
-  addr_balance_locks_.submit_for_each(scope, stage_balance, entries_per_job);
-  contract_refcounts_.submit_for_each(scope, stage_refcount, entries_per_job);
+  item_locks_.submit_for_each(scope, stage_item, n_jobs);
+  addr_balance_locks_.submit_for_each(scope, stage_balance, n_jobs);
+  contract_refcounts_.submit_for_each(scope, stage_refcount, /*n_jobs=*/1);
   scope.wait();
 
   return status;

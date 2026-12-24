@@ -127,6 +127,9 @@ bench_concurrent_map_commit_walk_and_drop(benchmark::State &state)
   const auto nvals = static_cast<uint64_t>(state.range(1));
   WorkerPool pool(nworkers);
 
+  auto visit = [](std::pair<const uint64_t &, LockLike &> kv) {
+    benchmark::DoNotOptimize(kv.second.state.index());
+  };
   double walk = 0;
   double drop = 0;
   for (auto _ : state) {
@@ -134,11 +137,11 @@ bench_concurrent_map_commit_walk_and_drop(benchmark::State &state)
     fill_lock_map(*map, pool, nvals);
 
     auto start = bench_clock::now();
-    map->for_each_parallel_destructive_among_workers(
-        [](std::pair<const uint64_t &, LockLike &> kv) {
-          benchmark::DoNotOptimize(kv.second.state.index());
-        },
-        pool);
+    {
+      WorkerPool::JobScope scope(pool);
+      map->submit_for_each_destructive(scope, visit, 4 * pool.worker_count());
+      scope.wait();
+    }
     auto walked = bench_clock::now();
     map.reset();
     auto dropped = bench_clock::now();

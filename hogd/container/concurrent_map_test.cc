@@ -38,29 +38,34 @@ struct TruncateHasher {
   }
 };
 
+// Runs f destructively on every entry, on the default pool.
+template<typename Map, typename Func>
+void
+for_each_destructive(Map &map, Func f)
+{
+  WorkerPool::JobScope scope;
+  map.submit_for_each_destructive(scope, f, /*n_jobs=*/4);
+  scope.wait();
+}
+
 TEST(ConcurrentMap, ValueBucketUsage)
 {
   using bucket_t = detail::ValueBucket<std::vector<uint8_t>, int>;
 
   std::atomic<bucket_t *> value_bucket_ptr = nullptr;
   BumpAllocator<bucket_t> allocator;
-  std::atomic<uint32_t> size = 0;
 
-  bucket_t::insert(&value_bucket_ptr, allocator, size,
-                   std::vector<uint8_t>{1, 2, 3}, 4);
+  bucket_t::insert(&value_bucket_ptr, allocator, std::vector<uint8_t>{1, 2, 3},
+                   4);
 
-  bucket_t::insert(&value_bucket_ptr, allocator, size,
-                   std::vector<uint8_t>{1, 2}, 5);
-  bucket_t::insert(&value_bucket_ptr, allocator, size, std::vector<uint8_t>{1},
-                   6);
+  bucket_t::insert(&value_bucket_ptr, allocator, std::vector<uint8_t>{1, 2}, 5);
+  bucket_t::insert(&value_bucket_ptr, allocator, std::vector<uint8_t>{1}, 6);
 
   // double inserts don't change the data structure
-  bucket_t::insert(&value_bucket_ptr, allocator, size,
-                   std::vector<uint8_t>{1, 2}, 7);
-  bucket_t::insert(&value_bucket_ptr, allocator, size,
-                   std::vector<uint8_t>{1, 2, 3}, 8);
+  bucket_t::insert(&value_bucket_ptr, allocator, std::vector<uint8_t>{1, 2}, 7);
+  bucket_t::insert(&value_bucket_ptr, allocator, std::vector<uint8_t>{1, 2, 3},
+                   8);
 
-  EXPECT_EQ(size.load(), 3U);
   ASSERT_NE(value_bucket_ptr.load(), nullptr);
   ASSERT_EQ(value_bucket_ptr.load()->value_, 4);
   ASSERT_NE(value_bucket_ptr.load()->next_ptr_.load(), nullptr);
@@ -192,7 +197,7 @@ TEST(ConcurrentMap, ForEachParallel)
   ASSERT_TRUE(values.contains(8));
 }
 
-TEST(ConcurrentMap, ForEachParallelDestructive)
+TEST(ConcurrentMap, ForEachDestructive)
 {
   ConcurrentMap<std::vector<uint8_t>, int, TruncateHasher> map;
   map.insert_or_get(std::vector<uint8_t>{0, 0, 0, 0, 0, 0, 0, 1}, 4);
@@ -204,7 +209,8 @@ TEST(ConcurrentMap, ForEachParallelDestructive)
 
   std::mutex mtx;
   std::set<int> values;
-  map.for_each_parallel_destructive(
+  for_each_destructive(
+      map,
       [&values, &mtx](std::pair<const std::vector<uint8_t> &, int &> value) {
         std::scoped_lock lock(mtx);
         values.insert(value.second);
@@ -218,45 +224,26 @@ TEST(ConcurrentMap, ForEachParallelDestructive)
   ASSERT_TRUE(values.contains(8));
 }
 
-TEST(ConcurrentMap, SubmitForEachSizesJobsByEntries)
+TEST(ConcurrentMap, SubmitForEachVisitsEveryEntry)
 {
-  using map_t = ConcurrentMap<uint64_t, int>;
-  constexpr size_t kGroup = map_t::kHeadsPerGroup;
-  // std::hash<uint64_t> is the identity, so a key is its bucket index.
-  const std::set<uint64_t> keys = {
-      0,          1,          kGroup - 1, // fills a job by itself
-      2 * kGroup, 3 * kGroup, 5 * kGroup, // three groups share a job
-      7 * kGroup,                         // the remainder
-  };
-  constexpr int kWorkers = 1;
-  WorkerPool pool(kWorkers);
-
-  // The second round's map recycles the first one's storage.
-  for (int round = 0; round < 2; ++round) {
-    map_t map(8 * kGroup);
-    EXPECT_EQ(map.size(), 0U);
-    for (uint64_t key : keys) {
-      map.insert_or_get(key, 0);
-      map.insert_or_get(key, 0);
-    }
-    EXPECT_EQ(map.size(), keys.size());
-
-    std::multiset<uint64_t> visited;
-    auto visit = [&visited](std::pair<const uint64_t &, int &> v) {
-      visited.insert(v.first);
-    };
-    // Hold the worker back so that every submitted job is still pending.
-    pool.adjust_workers(0);
-    WorkerPool::JobScope scope(pool);
-    map.submit_for_each(scope, visit, /*entries_per_job=*/3);
-    EXPECT_EQ(pool.pending_jobs(), 3U);
-    pool.adjust_workers(kWorkers);
-    scope.wait();
-    EXPECT_TRUE(std::ranges::equal(visited, keys));
-    while (pool.pending_jobs() != 0) {
-      std::this_thread::yield();
-    }
+  ConcurrentMap<uint64_t, int> map(64);
+  // std::hash<uint64_t> is the identity: both ends of the table and a chain.
+  const std::set<uint64_t> keys = {0, 1, 31, 63, 64};
+  for (uint64_t key : keys) {
+    map.insert_or_get(key, 0);
   }
+
+  std::mutex mtx;
+  std::multiset<uint64_t> visited;
+  auto visit = [&](std::pair<const uint64_t &, int &> v) {
+    std::scoped_lock lock(mtx);
+    visited.insert(v.first);
+  };
+  WorkerPool::JobScope scope;
+  // Does not divide the table evenly.
+  map.submit_for_each(scope, visit, /*n_jobs=*/3);
+  scope.wait();
+  EXPECT_TRUE(std::ranges::equal(visited, keys));
 }
 
 struct TsanPatternValue {
@@ -321,7 +308,6 @@ TEST(ConcurrentMap, InsertOrGetMissingAcquireTsanRace)
     for (auto &thread : threads) {
       thread.join();
     }
-    EXPECT_EQ(map.size(), 1U);
   }
 
   EXPECT_FALSE(observed_invalid.load(std::memory_order_relaxed));
@@ -363,7 +349,8 @@ TEST(ConcurrentMap, DestructiveIterationDoubleDestroyOnException)
     }
 
     std::atomic<int> callback_count{0};
-    EXPECT_THROW(map.for_each_parallel_destructive(
+    EXPECT_THROW(for_each_destructive(
+                     map,
                      [&](std::pair<const int &, DestroyCounter &>) {
                        if (callback_count.fetch_add(
                                1, std::memory_order_relaxed) >= kThrowAfter) {
@@ -471,8 +458,8 @@ TEST(ConcurrentMap, RecycledBucketArrayIsEmptyAfterDestructiveIteration)
       ASSERT_NE(map.insert_or_get(i, i), nullptr);
     }
     std::atomic<int> visited{0};
-    map.for_each_parallel_destructive(
-        [&](std::pair<const int &, RecycleAfterDestructive &>) {
+    for_each_destructive(
+        map, [&](std::pair<const int &, RecycleAfterDestructive &>) {
           visited.fetch_add(1, std::memory_order_relaxed);
         });
     EXPECT_EQ(visited.load(), kNumEntries);
@@ -705,11 +692,11 @@ TEST(ConcurrentMap, SkipDestructorsNeverDestroysValues)
     }
     if (mode == 0) {
       std::atomic<int> visited{0};
-      map.for_each_parallel_destructive(
-          [&](std::pair<const int &, SkippedValue<0> &> kv) {
-            EXPECT_EQ(kv.first, kv.second.v);
-            visited.fetch_add(1, std::memory_order_relaxed);
-          });
+      for_each_destructive(map,
+                           [&](std::pair<const int &, SkippedValue<0> &> kv) {
+                             EXPECT_EQ(kv.first, kv.second.v);
+                             visited.fetch_add(1, std::memory_order_relaxed);
+                           });
       EXPECT_EQ(visited.load(), kNumEntries);
     }
     else if (mode == 1) {
@@ -750,11 +737,11 @@ TEST(ConcurrentMap, SkipDestructorsRecyclesAnEmptyBucketArray)
     case 0:
     {
       std::atomic<int> visited{0};
-      map.for_each_parallel_destructive(
-          [&](std::pair<const int &, SkippedValue<1> &> kv) {
-            EXPECT_EQ(kv.second.v, base + kv.first);
-            visited.fetch_add(1, std::memory_order_relaxed);
-          });
+      for_each_destructive(map,
+                           [&](std::pair<const int &, SkippedValue<1> &> kv) {
+                             EXPECT_EQ(kv.second.v, base + kv.first);
+                             visited.fetch_add(1, std::memory_order_relaxed);
+                           });
       EXPECT_EQ(visited.load(), kNumEntries);
       break;
     }
@@ -783,7 +770,8 @@ TEST(ConcurrentMap, SkipDestructorsRecyclesAfterAThrowingIteration)
       ASSERT_NE(map.insert_or_get(i, i), nullptr);
     }
     std::atomic<int> callback_count{0};
-    EXPECT_THROW(map.for_each_parallel_destructive(
+    EXPECT_THROW(for_each_destructive(
+                     map,
                      [&](std::pair<const int &, SkippedValue<2> &>) {
                        if (callback_count.fetch_add(
                                1, std::memory_order_relaxed) >= kThrowAfter) {
@@ -867,13 +855,14 @@ TEST(ConcurrentMap, SkipDestructorsReusesMultipleAllocatorRegions)
         EXPECT_EQ(value->v, base + i);
       }
       std::atomic<int> visited{0};
-      map.for_each_parallel_destructive_among_workers(
-          [&](std::pair<const int &, SkippedValue<4> &> kv) {
-            if (kv.second.v != base + kv.first) {
-              ADD_FAILURE() << "stale value for key " << kv.first;
-            }
-            visited.fetch_add(1, std::memory_order_relaxed);
-          });
+      for_each_destructive(map,
+                           [&](std::pair<const int &, SkippedValue<4> &> kv) {
+                             if (kv.second.v != base + kv.first) {
+                               ADD_FAILURE()
+                                   << "stale value for key " << kv.first;
+                             }
+                             visited.fetch_add(1, std::memory_order_relaxed);
+                           });
       EXPECT_EQ(visited.load(), kNumEntries);
     }
   }
