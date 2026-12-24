@@ -22,7 +22,7 @@ public:
   T *allocate(size_t n)
   {
     const size_t bytes = n * sizeof(T);
-    if (!fits_arena(bytes)) {
+    if (!Arena::fits_chunk(bytes, alignof(T))) {
       return static_cast<T *>(
           ::operator new(bytes, std::align_val_t{alignof(T)}));
     }
@@ -31,7 +31,7 @@ public:
 
   void deallocate(T *p, size_t n) noexcept
   {
-    if (!fits_arena(n * sizeof(T))) {
+    if (!Arena::fits_chunk(n * sizeof(T), alignof(T))) {
       ::operator delete(p, std::align_val_t{alignof(T)});
     }
   }
@@ -44,12 +44,6 @@ public:
 
 private:
   template<typename U, typename A> friend class ArenaAllocator;
-
-  // Whether alloc_bytes() accepts the request, alignment padding included.
-  static constexpr bool fits_arena(size_t bytes)
-  {
-    return bytes + alignof(T) - 1 <= Arena::kPerThreadAllocLength;
-  }
 
   Arena *arena_;
 };

@@ -168,7 +168,7 @@ public:
     contract_cache_.unsafe_clear();
     deployment_cache_.unsafe_clear();
     // The map lets go of its nodes before their arena is rewound.
-    snapshot_item_cache_.unsafe_reset();
+    snapshot_item_cache_.unsafe_clear_and_release();
     item_arena_.reset_all_regions();
     block_id_ = UINT64_MAX;
     // Poison rather than leave the last block's context behind:

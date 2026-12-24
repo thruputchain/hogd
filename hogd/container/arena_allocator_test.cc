@@ -12,7 +12,7 @@
 namespace hogd {
 namespace {
 
-using Arena = BumpAllocator<std::byte, 64 * 1024>;
+using Arena = ValueArena;
 template<typename T> using Alloc = ArenaAllocator<T, Arena>;
 
 // Once a container has let go of its memory, the arena can be rewound and the

@@ -90,13 +90,26 @@ protected:
     }
   }
 
+  constexpr static BlockID kBlock{1};
+  constexpr static BlockExecutionContext kBlockExecution{.block_height = 1,
+                                                         .block_timepoint = 0};
+
   // A cache for the server's block that holds nothing yet.
   std::unique_ptr<StorageSnapshotCache> new_cache()
   {
-    return std::make_unique<StorageSnapshotCache>(
-        BlockID{1},
-        BlockExecutionContext{.block_height = 1, .block_timepoint = 0},
-        *db_proxy_);
+    return std::make_unique<StorageSnapshotCache>(kBlock, kBlockExecution,
+                                                  *db_proxy_);
+  }
+
+  // Resets cache_ and opens it on the server's block again, as the executor
+  // does with a recycled cache.
+  void reset_and_reopen_cache()
+  {
+    // NOLINTNEXTLINE(readability-ambiguous-smartptr-reset-call)
+    cache_->reset();
+    cache_->set_block_id(kBlock);
+    cache_->set_block_execution_context(kBlockExecution);
+    CHECK(cache_->load_db_tip()().has_value());
   }
 
   void seed_bytestring(AddressAndKey const &addrkey, std::string_view text)
@@ -178,12 +191,7 @@ TEST_F(StorageSnapshotCacheTest, BytestringsSurviveUntilResetAndReload)
   };
   expect_all_loaded();
 
-  // NOLINTNEXTLINE(readability-ambiguous-smartptr-reset-call)
-  cache_->reset();
-  cache_->set_block_id(BlockID{1});
-  cache_->set_block_execution_context(
-      BlockExecutionContext{.block_height = 1, .block_timepoint = 0});
-  ASSERT_TRUE(cache_->load_db_tip()().has_value());
+  reset_and_reopen_cache();
   expect_all_loaded();
 }
 
@@ -215,12 +223,7 @@ TEST_F(StorageSnapshotCacheTest, ManyKeysSurviveUntilResetAndReload)
       ASSERT_EQ(items[i]->type(), std::nullopt);
     }
 
-    // NOLINTNEXTLINE(readability-ambiguous-smartptr-reset-call)
-    cache_->reset();
-    cache_->set_block_id(BlockID{1});
-    cache_->set_block_execution_context(
-        BlockExecutionContext{.block_height = 1, .block_timepoint = 0});
-    ASSERT_TRUE(cache_->load_db_tip()().has_value());
+    reset_and_reopen_cache();
   }
 }
 

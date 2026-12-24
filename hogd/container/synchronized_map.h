@@ -306,9 +306,9 @@ public:
     }
   }
 
-  // unsafe_reset is unsafe_clear that also returns each bucket's array to the
-  // allocator, for one whose memory is reclaimed all at once (ArenaAllocator).
-  void unsafe_reset()
+  // unsafe_clear that also returns each bucket's array to the allocator, for
+  // one whose memory is reclaimed all at once (ArenaAllocator).
+  void unsafe_clear_and_release()
   {
     for (Map &bucket : buckets_) {
       Map empty(0, bucket.hash_function(), bucket.key_eq(),

@@ -59,17 +59,18 @@ TEST(SynchronizedMap, BasicUsage)
   }
 }
 
+struct Immovable {
+  explicit Immovable(int v) : value(v) {}
+  Immovable(Immovable const &) = delete;
+  Immovable &operator=(Immovable const &) = delete;
+  int value;
+};
+
 // find() then emplace() under the lock find() returned: a caller can decide
 // whether to build a value, and build one that cannot be moved, knowing the
 // key is absent.
 TEST(SynchronizedMap, EmplaceUnderTheLockFromFind)
 {
-  struct Immovable {
-    explicit Immovable(int v) : value(v) {}
-    Immovable(Immovable const &) = delete;
-    Immovable &operator=(Immovable const &) = delete;
-    int value;
-  };
   SynchronizedMap<int, Immovable> map;
 
   {
@@ -114,16 +115,10 @@ template<typename T> struct CountingAllocator {
   size_t *live_;
 };
 
-// unsafe_reset() returns everything the map took from its allocator, bucket
-// arrays included, and the map can be filled again.
-TEST(SynchronizedMap, UnsafeResetReturnsEverythingToTheAllocator)
+// unsafe_clear_and_release() returns everything the map took from its
+// allocator, bucket arrays included, and the map can be filled again.
+TEST(SynchronizedMap, ClearAndReleaseReturnsEverythingToTheAllocator)
 {
-  struct Immovable {
-    explicit Immovable(int v) : value(v) {}
-    Immovable(Immovable const &) = delete;
-    Immovable &operator=(Immovable const &) = delete;
-    int value;
-  };
   size_t live = 0;
   using Alloc = CountingAllocator<std::pair<const int, Immovable>>;
   SynchronizedMap<int, Immovable, std::hash<int>, std::equal_to<>, Alloc> map{
@@ -142,7 +137,7 @@ TEST(SynchronizedMap, UnsafeResetReturnsEverythingToTheAllocator)
       EXPECT_EQ(found->value, kEntries - 1 + round);
     }
 
-    map.unsafe_reset();
+    map.unsafe_clear_and_release();
     EXPECT_EQ(live, 0U);
     EXPECT_EQ(map.size(), 0U);
   }
