@@ -86,6 +86,7 @@ public:
   }
 
   // Returns true if the value should be destroyed.
+  // NOLINTNEXTLINE(bugprone-exception-escape)
   bool release_reference() noexcept
   {
     // The fast path: Decrease the current threadlocal count by 1.
