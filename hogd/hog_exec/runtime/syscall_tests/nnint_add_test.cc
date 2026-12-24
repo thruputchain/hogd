@@ -246,9 +246,6 @@ TEST_F(NNIntAddTest, ReadWriteAddOverwritesSetAdd)
 
 TEST_F(NNIntAddTest, SetAddWithAdd)
 {
-  // Method 0 calls set_add(0, 200) and method 1 calls add(-100). In one block,
-  // the add conflicts with the set_add committed before it.
-
   auto make_context = [&]() -> std::unique_ptr<RuntimeContext> {
     std::unordered_map<Runtime::MethodID, NativeContract::function_t> fns;
     fns.emplace(
