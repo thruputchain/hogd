@@ -153,10 +153,8 @@ derive_bootstrap_account_address(Ed25519PublicKey const &public_key)
   key.ed25519() = public_key;
   auto address =
       pubkey_auth_address(make_pubkey_account_preimage(key, /*nonce=*/0));
-  if (!address.has_value()) {
-    panic("native bootstrap address derivation failed");
-  }
-  return *address;
+  CHECK(address.has_value());
+  return *address; // NOLINT(bugprone-unchecked-optional-access)
 }
 
 std::vector<BootstrapAccountMetadata>
