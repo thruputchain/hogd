@@ -54,12 +54,8 @@ TEST(AliasGuardTest, AdjacentRangesSucceed)
   EXPECT_TRUE(guard.check_and_register_output(116, 16));
 }
 
-// Zero-length ranges under the half-open overlap predicate
-// (start < prev.end && prev.start < end): a zero-length range strictly
-// inside a prior range aliases; at the prior range's exact start or end it
-// does not. The same holds with the registration order reversed. These
-// semantics are guest-reachable (any zero-length span argument), so they are
-// consensus-observable and must not drift.
+// Zero-length ranges follow the half-open predicate in alias_guard.h, in
+// either registration order.
 TEST(AliasGuardTest, ZeroLengthInsidePriorRangeFails)
 {
   AliasGuard guard;

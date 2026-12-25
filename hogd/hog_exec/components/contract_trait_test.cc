@@ -70,9 +70,6 @@ TEST(ContractTraitTest, EntrypointFromMethodID)
 using fibonacci_client_t = ContractTraitMeta<fibonacci::Fibonacci>;
 static_assert(
     std::same_as<fibonacci_client_t::return_t<u8"fibonacci">, uint32_t>);
-// static_assert that "invalid_fibonacci" is not a valid method name
-// static_assert(!std::same_as<fibonacci_client_t::return_t<u8"invalid_fibonacci">,
-// uint32_t>);
 
 // #2898: generated trait metadata must be u8"" so entrypoint-id derivation
 // hashes UTF-8 bytes independent of -fexec-charset. Pin the type here; a
@@ -84,11 +81,8 @@ static_assert(
                  const std::array<std::u8string_view,
                                   fibonacci::Fibonacci::kExportNames.size()>>);
 
-// Regression for #2898: the entrypoint() debug cross-check has the host
-// independently re-derive from the trait's u8"" metadata and match the
-// generated kEntrypoints. Because the metadata is u8"" (not ordinary literals)
-// the hashed bytes are UTF-8 regardless of -fexec-charset, so the two agree on
-// any execution charset instead of aborting on a non-UTF-8 build.
+// entrypoint()'s debug cross-check re-derives the id from the trait's u8""
+// metadata, so it matches kEntrypoints under any -fexec-charset (#2898).
 namespace {
 struct Utf8CrossCheckTrait {
   constexpr static std::u8string_view kTraitName = u8"ERC20";
@@ -119,16 +113,11 @@ TEST(ContractTraitTest, EntrypointDebugCrossCheckDerivesFromUtf8Metadata)
   auto canonical =
       entrypoint_from_method_id(Utf8CrossCheckTrait::kEntrypoints[0]);
 
-  // The host independently re-derives from the u8"" metadata and reproduces the
-  // generated kEntrypoints -- charset-independent because the inputs are u8"".
   ASSERT_EQ(canonical,
             sdk_entrypoint_derivation(Utf8CrossCheckTrait::kTraitName,
                                       Utf8CrossCheckTrait::kVersion,
                                       Utf8CrossCheckTrait::kExportNames[0]));
 
-  // So the entrypoint() cross-check holds and returns the canonical id. Against
-  // the pre-#2898 code (ordinary literals) this diverged and aborted under a
-  // non-UTF-8 -fexec-charset.
   ASSERT_EQ(meta::entrypoint<u8"transfer">(), canonical);
 }
 

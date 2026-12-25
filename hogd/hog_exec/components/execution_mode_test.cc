@@ -11,8 +11,7 @@
 
 namespace hogd {
 
-// check is simple but checks for an obvious mistake I made
-// in an earlier version
+// Bits keep their values and order past the first byte.
 TEST(ExecutionModeTest, ProposalBitStoredCorrectly)
 {
   ProposalModeData proposal;
@@ -296,7 +295,7 @@ TEST(ExecutionModeTest, ViewingModeConsumesTryInvokeBitWhenSupplied)
   EXPECT_TRUE(defaulted.get());
 }
 
-// Guard against an overflow in bit count bug in an earlier version of hogd.
+// 256 bytes' worth of bits does not overflow the bit count.
 TEST(ExecutionModeTest, NondeterministicBitOverflowGuard)
 {
   ProposalModeData proposal;
@@ -328,11 +327,8 @@ TEST(ExecutionModeTest, ProposalObservationCapFlagsAndStopsRecording)
             kMaxConcurrentRcqReadsPerTx);
 }
 
-// #3043 follow-up: log_queue_entry_observation RETURNS a pointer to the
-// recorded entry (nullptr at the cap), so the RCQ read path can only return an
-// entry it actually recorded within the cap -- making a proposal-only
-// cap-crossing consume structurally unrepresentable rather than merely guarded
-// against.
+// log_queue_entry_observation returns the entry it recorded, or nullptr at the
+// cap, so a caller can only consume a recorded entry (#3043).
 TEST(ExecutionModeTest, ProposalObservationReturnsRecordedEntryThenNullAtCap)
 {
   ProposalModeData proposal;

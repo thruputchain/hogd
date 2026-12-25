@@ -86,12 +86,9 @@ ProposalModeData::log_queue_entry_observation(AddressAndKey const &addrkey,
     assert(it->second[index] == entry);
     return &it->second[index];
   }
-  // A new observation appends to observed_queue_entry_sequence, which is
-  // XDR-bounded at kMaxConcurrentRcqReadsPerTx. If it is full, flag the tx and
-  // record nothing (no map insert, no append) -- and return nullptr so the
-  // caller applies no consume: the RCQ read syscall surfaces this as a
-  // deterministic read-limit error rather than overflowing the vector across
-  // the noexcept syscall boundary (#2894).
+  // observed_queue_entry_sequence is XDR-bounded at
+  // kMaxConcurrentRcqReadsPerTx. When it is full, flag the tx and record
+  // nothing.
   if (proposal_data_.observed_queue_entry_sequence.size() >=
       kMaxConcurrentRcqReadsPerTx) {
     observation_cap_exceeded_ = true;

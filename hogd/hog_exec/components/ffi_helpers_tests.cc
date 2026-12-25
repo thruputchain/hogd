@@ -184,12 +184,8 @@ TEST(FFIHelpers, AuthClaimInvalidTags)
   }
 }
 
-// GetAuthClaim hands the contract every byte of generated::AuthClaim, so every
-// byte must be a function of the auth claim.  The bytes that hold no payload --
-// the gap between a variant's tag and its 8-aligned payload, and the tail of
-// the union left over by the shorter variant -- are
-// named `reserved` fields, so initializing the claim zeroes them.  They must
-// reach the contract as zeros, not as whatever the host stack last held.
+// The `reserved` bytes of generated::AuthClaim reach the contract as zeros, not
+// as whatever the host stack last held (see ffi_types.h).
 
 TEST(FFIHelpers, PubkeySignatureClaimExposesNoStackBytes)
 {

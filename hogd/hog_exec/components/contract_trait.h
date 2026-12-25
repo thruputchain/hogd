@@ -76,8 +76,6 @@ template<typename R, typename... Args> struct CalldataArgs<R (*&&)(Args...)> {
 
 template<typename T>
 concept is_contract_trait = requires {
-  // Trait metadata is u8"" so entrypoint-id derivation is charset-independent
-  // (see #2898).
   { T::kTraitName } -> std::convertible_to<std::u8string_view>;
   { T::kVersion } -> std::convertible_to<std::u8string_view>;
   {
@@ -116,7 +114,7 @@ template<is_contract_trait ContractTrait> class ContractTraitMeta {
       }
     }
     // Not found: constant-evaluating std::unreachable() is ill-formed, so an
-    // unknown method name is a compile error (as with the previous throw).
+    // unknown method name is a compile error.
     std::unreachable();
   }();
 
@@ -181,7 +179,6 @@ public:
   }
 
   // Returns nullopt if decoding fails.
-  // Currently only used via invoke_opt (tests).
   // Error messages are at error level to make test failures clear.
   template<StringLiteral Name>
   static auto decode_return(std::span<const std::byte> data,
@@ -192,9 +189,8 @@ public:
     return [data, manually_reverted] -> std::optional<return_type> {
       if constexpr (is_contract_result_type<return_type>) {
         if (manually_reverted) {
-          // New format: abort buffer contains CXS-encoded (u64 selector, Buf
-          // body). ContractErrorType parses selector+body and dispatches
-          // internally.
+          // The abort buffer holds a CXS selector and body, which
+          // ContractErrorType parses.
           ReturnBuffer abort_buf(
               reinterpret_cast<const uint8_t *>(data.data()),
               reinterpret_cast<const uint8_t *>(data.data()) + data.size());
