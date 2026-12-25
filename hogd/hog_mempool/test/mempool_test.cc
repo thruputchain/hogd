@@ -45,6 +45,7 @@
 #include "hogd/base/daemon_process_test.h"
 #include "hogd/base/log.h"
 #include "hogd/base/network_hash.h"
+#include "hogd/base/rpc_message_size.h"
 #include "hogd/base/rpc_server.h"
 #include "hogd/base/string.h"
 #include "hogd/base/test.h"
