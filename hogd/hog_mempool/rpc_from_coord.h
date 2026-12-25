@@ -63,10 +63,8 @@
 
 namespace hogd {
 
-// Inbound cap for the servers that feed [submit_unvetted()] (#5015). It
-// re-encodes admitted transactions into up to [kNumThreadsForParallelBatch]
-// segments for the coordinator's [kBulkRpcMaxMessageSize] link, and each extra
-// segment adds a [uint32] to both [segment_bytes] and [segment_tokens].
+// Re-segmenting for the coordinator's bulk link adds a [uint32] per extra
+// segment to [segment_bytes] and [segment_tokens]; leave that room (#5015).
 inline constexpr size_t kMempoolSubmitRpcMaxMessageSize =
     kBulkRpcMaxMessageSize -
     (2 * sizeof(uint32_t) * (kNumThreadsForParallelBatch - 1));
