@@ -252,8 +252,9 @@ main(int argc, char *argv[]) // NOLINT(bugprone-exception-escape)
         options.config.write_coordinator_genesis(*options.coordinator_out);
   }
   else if (options.genesis_out && options.metadata_out) {
-    generated = hogd::write_hosted_bootstrap_artifact(
-        options.config, *options.genesis_out, *options.metadata_out);
+    generated = hogd::write_hosted_bootstrap_artifact(options.config,
+                                                      *options.genesis_out,
+                                                      *options.metadata_out);
   }
   else {
     hogd::arg_error(

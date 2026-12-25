@@ -411,9 +411,9 @@ write_file_if_absent_or_same(std::filesystem::path const &path,
   if (!path.parent_path().empty()) {
     std::filesystem::create_directories(path.parent_path(), ec);
     if (ec) {
-      return std::unexpected(
-          std::format("could not create directory '{}': {}",
-                      path.parent_path().string(), ec.message()));
+      return std::unexpected(std::format("could not create directory '{}': {}",
+                                         path.parent_path().string(),
+                                         ec.message()));
     }
   }
 
@@ -527,8 +527,7 @@ write_hosted_bootstrap_artifact(HostedBootstrapGeneratorConfig const &config,
                                 std::filesystem::path const &metadata_out)
 {
   if (genesis_out.empty()) {
-    return std::unexpected<std::string>(
-        "--genesis-out path must not be empty");
+    return std::unexpected<std::string>("--genesis-out path must not be empty");
   }
   if (metadata_out.empty()) {
     return std::unexpected<std::string>(
@@ -540,8 +539,9 @@ write_hosted_bootstrap_artifact(HostedBootstrapGeneratorConfig const &config,
   if (!artifact) {
     return std::unexpected(std::move(artifact.error()));
   }
-  if (auto written = write_file_if_absent_or_same(
-          genesis_out, artifact->genesis_json, kDefaultMode);
+  if (auto written =
+          write_file_if_absent_or_same(genesis_out, artifact->genesis_json,
+                                       kDefaultMode);
       !written) {
     return written;
   }
