@@ -230,9 +230,9 @@ TEST(ConcurrentMap, SubmitForEachSkipsEmptyGroups)
       1,
       kGroup - 1, // group 0
       2 * kGroup,
-      3 * kGroup + 7,
-      5 * kGroup,       // groups 2, 3 and 5
-      7 * kGroup + 255, // group 7
+      (3 * kGroup) + 7,
+      5 * kGroup,         // groups 2, 3 and 5
+      (7 * kGroup) + 255, // group 7
   };
   // With two occupied groups per job: {0, 2}, {3, 5} and the remainder {7}.
   constexpr int kWorkers = 1;
