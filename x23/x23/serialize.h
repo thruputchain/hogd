@@ -892,14 +892,14 @@ struct Deserializer
         std::min<uint32_t>(size, 0x1'0000 / sizeof(typename X::value_type)));
     if (!Safe ||
         unsafe_ok(xdr_size_bounds<typename X::value_type>().zero_to(size)))
-      for (size_t i = 0; i < size; ++i) {
-        x.resize_uninitialized(i + 1);
-        go<false>(x[i]);
+      for (; size; --size) {
+        x.resize_uninitialized(x.size() + 1);
+        go<false>(x.back());
       }
     else
-      for (size_t i = 0; i < size; ++i) {
-        x.resize_uninitialized(i + 1);
-        go<true>(x[i]);
+      for (; size; --size) {
+        x.resize_uninitialized(x.size() + 1);
+        go<true>(x.back());
       }
   }
   template<bool Safe, is_xdr_cat<XdrCategory::kPtr> X> void go(X &x)
