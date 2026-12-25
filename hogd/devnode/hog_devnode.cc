@@ -36,6 +36,7 @@
 #include "hogd/devnode/hog_devnode_node.h"
 #include "hogd/devnode/hog_devnode_tmp_dir.h"
 #include "hogd/devnode/runtime_manifest.h"
+#include "hogd/hog_db/hog_db_dao.h"
 #include "hogd/hog_db/rust_ramdb.h"
 #include "hogd/hog_exec/shared.h"
 #include "hogd/init.h"
@@ -167,12 +168,20 @@ hog_devnode_init(std::string listen_host,
     error("hog-devnode failed before readiness: {}", directories.error());
     return EXIT_FAILURE;
   }
+  std::expected<HogDbDAO, std::string> db =
+      HogDevnodeNode::open_storage(*directories, data_dir, bootstrap_config,
+                                   runtime_network_hash, ramdb_bytes,
+                                   storage_engine);
+  if (!db) {
+    error("hog-devnode failed before readiness: {}", db.error());
+    return EXIT_FAILURE;
+  }
 
   std::chrono::steady_clock::time_point teardown_started;
   {
     HogDevnodeNode node(std::move(listen_host), requested_scheduler_port,
-                        std::move(*directories), bootstrap_config, data_dir,
-                        runtime_network_hash, ramdb_bytes, storage_engine);
+                        std::move(*directories), std::move(*db),
+                        bootstrap_config, data_dir, runtime_network_hash);
     if (auto ready = emit_readiness(node, readiness_sink, runtime_network_hash);
         !ready) {
       error("hog-devnode failed before readiness: {}", ready.error());
