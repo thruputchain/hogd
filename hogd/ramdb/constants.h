@@ -2,6 +2,8 @@
 
 #pragma once
 
+#include <string_view>
+
 #include "hogd/base/types.h"
 
 namespace hogd {
@@ -16,6 +18,11 @@ inline constexpr size_t kDiskLogFileThreshold = 128_MiB;
 // Ratio to size of kDiskLogFileThreshold that combined set of log files can
 // reach before snapshot/cleanup occurs.
 inline constexpr size_t kDiskLogCleanupRatio = 4;
+// A snapshot's file name, from its begin and end LSNs.
+inline constexpr std::string_view kSnapshotFileFormat = "{}-{}.snap";
+// A snapshot is written to its file name between these, then renamed.
+inline constexpr std::string_view kSnapshotTmpPrefix = "__";
+inline constexpr std::string_view kSnapshotTmpSuffix = ".tmp";
 // The min fraction of available memory before compaction is automatically run.
 inline constexpr float kLowMemoryRatio = 0.1F;
 // the min fraction of a loglet's memory utilization before it can be compacted.
