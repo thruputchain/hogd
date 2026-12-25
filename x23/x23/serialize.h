@@ -819,10 +819,7 @@ struct Deserializer
   void go(X &x)
   {
     uint32_t size = get32<Safe>();
-    if (size > x.max_size()) [[unlikely]]
-      raise("length {} exceeds maximum deserializing {}", size,
-            xdr_type_name<X>());
-    check_decode_limit<X>(size);
+    check_length(x, size);
     size_t rem = size % 4;
     if (rem == 0) {
       if constexpr (Safe)
@@ -860,8 +857,13 @@ struct Deserializer
     }
   }
 
-  template<typename X> void check_decode_limit(size_t size) const
+  // Rejects a count past the type's bound or its runtime decode limit, so bad
+  // input never depends on the container to stop it.
+  template<typename X> void check_length(const X &x, size_t size) const
   {
+    if (size > x.max_size()) [[unlikely]]
+      raise("length {} exceeds maximum deserializing {}", size,
+            xdr_type_name<X>());
     if constexpr (requires { decode_limits<X>::max_len(); })
       if (uint32_t limit = decode_limits<X>::max_len(); size > limit)
           [[unlikely]]
@@ -884,11 +886,7 @@ struct Deserializer
   template<bool Safe, is_xdr_cat<XdrCategory::kVec> X> void go(X &x)
   {
     size_t size = get32<Safe>();
-    // Reject the count here, so bad input never depends on Vec::check_size.
-    if (size > x.max_size()) [[unlikely]]
-      raise("length {} exceeds maximum deserializing {}", size,
-            xdr_type_name<X>());
-    check_decode_limit<X>(size);
+    check_length(x, size);
     x.resize(0);
     // Don't let bad input exhaust memory, but 64kB usually enough.
     x.reserve(
