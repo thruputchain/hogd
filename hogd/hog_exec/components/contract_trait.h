@@ -177,7 +177,7 @@ public:
     return Invocation{.invoked_address = contract_address,
                       .entrypoint = entrypoint<Name>(),
                       .gas_limit = gas_amount,
-                      .calldata = calldata};
+                      .calldata = std::move(calldata)};
   }
 
   // Returns nullopt if decoding fails.
@@ -207,7 +207,7 @@ public:
           error("Decode Return Failed: Failed to deserialize return ok type");
           return std::nullopt;
         }
-        return return_type::make_ok(*out);
+        return return_type::make_ok(std::move(*out));
       }
       else {
         // not using the manual revert path
@@ -243,7 +243,7 @@ private:
     if (!out.has_value()) {
       panic("Failed to encode calldata");
     }
-    return *out;
+    return std::move(*out);
   }
 };
 
