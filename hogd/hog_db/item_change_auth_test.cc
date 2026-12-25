@@ -4,6 +4,7 @@
 
 #include "address_auth.hh"
 #include "auth_claim.hh"
+#include "hogd/base/types.h"
 #include "hogd/crypto/crypto.h"
 #include "hogd/hog_db/hog_db_dao.h"
 #include "hogd/hog_db/hog_types.h"
@@ -69,6 +70,12 @@ protected:
                                  }};
   }
 
+  // An ItemLock snapshot whose committed auth row is base_data_.
+  std::pair<int128_t, ItemLockCacheData> snapshot() const
+  {
+    return {0, ItemLockCacheData::from_auth_row(base_data_)};
+  }
+
   AddressAuthData base_data_;
   StorageCostModel cost_model_ = StorageCostModel(StorageCostModelXdr{
       .ext = ExtensionPoint(0),
@@ -102,76 +109,6 @@ TEST_F(ItemChangeAuthTest, MergeConflict)
 }
 
 */
-
-TEST_F(ItemChangeAuthTest, Narrow)
-{
-  AuthDataItem auth_data_item(base_data_);
-
-  AuthDataItem auth_data_2(base_data_);
-  auto pk_1 = make_pk_config(Weight{10});
-  auth_data_2.set_new_pk(0, pk_1);
-
-  EXPECT_TRUE(auth_data_item.narrow(auth_data_2).value());
-  EXPECT_TRUE(auth_data_item.narrow(auth_data_2).value());
-
-  AuthDataItem auth_data_3(base_data_);
-  auth_data_3.set_new_pk(0, nullptr);
-
-  EXPECT_TRUE(auth_data_item.narrow(auth_data_3).value());
-
-  ItemLock lock(0);
-  ItemChange change = ItemChange(std::move(auth_data_item));
-
-  auto r = lock.try_atomic_change_lock(nullptr, &change,
-                                       make_dummy_context(cost_model_));
-  ASSERT_TRUE(r.has_value());
-  EXPECT_EQ(r.value(), cost_model_.get_auth_data_cost(3));
-
-  EXPECT_EQ(lock.commit_change(change, make_dummy_context(cost_model_)),
-            cost_model_.get_auth_data_cost(3));
-
-  auto const *inner = lock.get_inner<PointerLock<AuthLock>>();
-  ASSERT_TRUE(inner != nullptr);
-  auto res = inner->get()->build_result(/*block_height=*/0);
-
-  EXPECT_FALSE(res.public_keys[0]);
-  EXPECT_FALSE(res.public_keys[1]);
-  EXPECT_FALSE(res.public_keys[2]);
-}
-
-TEST_F(ItemChangeAuthTest, NarrowUncommitted)
-{
-  AuthDataItem auth_data_item(base_data_);
-  auth_data_item.set_new_pk(0, make_pk_config(Weight{10}));
-
-  // This is a write over a key that already exists in the base data,
-  // and a write over a key that doesn't exist in the base data.
-  AuthDataItem auth_data_2(base_data_);
-  auth_data_2.set_new_pk(1, make_pk_config(Weight{10}));
-  auth_data_2.set_new_pk(3, make_pk_config(Weight{10}));
-
-  AuthDataItem narrowed = auth_data_item;
-  EXPECT_TRUE(narrowed.narrow(auth_data_2).value());
-
-  ItemChange change = ItemChange(std::move(narrowed));
-
-  ItemLock lock(0);
-  auto r = lock.try_atomic_change_lock(nullptr, &change,
-                                       make_dummy_context(cost_model_));
-  ASSERT_TRUE(r.has_value());
-  EXPECT_EQ(r.value(), cost_model_.get_auth_data_cost(3));
-
-  EXPECT_EQ(lock.commit_change(change, make_dummy_context(cost_model_)),
-            cost_model_.get_auth_data_cost(3));
-
-  auto const *inner = lock.get_inner<PointerLock<AuthLock>>();
-  ASSERT_TRUE(inner != nullptr);
-  auto res = inner->get()->build_result(/*block_height=*/0);
-
-  EXPECT_TRUE(res.public_keys[0]);
-  EXPECT_FALSE(res.public_keys[1]);
-  EXPECT_TRUE(res.public_keys[3]);
-}
 
 /*
 
@@ -213,13 +150,13 @@ TEST_F(ItemChangeAuthTest, MergeAndUndo)
 
 TEST_F(ItemChangeAuthTest, CommitAndBuild)
 {
-  AuthDataItem auth_data_item(base_data_);
+  AuthDataItem auth_data_item;
 
   auto pk_1 = make_pk_config(Weight{10});
   auth_data_item.set_new_pk(0, pk_1);
   auth_data_item.set_new_pk(1, nullptr);
 
-  ItemLock lock(0);
+  ItemLock lock(snapshot());
   ItemChange change = ItemChange(std::move(auth_data_item));
   auto r = lock.try_atomic_change_lock(nullptr, &change,
                                        make_dummy_context(cost_model_));
@@ -239,11 +176,11 @@ TEST_F(ItemChangeAuthTest, CommitAndBuild)
 
 TEST_F(ItemChangeAuthTest, DeleteKey)
 {
-  AuthDataItem auth_data_item(base_data_);
+  AuthDataItem auth_data_item;
 
   auth_data_item.set_new_pk(3, nullptr);
 
-  ItemLock lock(0);
+  ItemLock lock(snapshot());
   ItemChange change = ItemChange(std::move(auth_data_item));
   auto r = lock.try_atomic_change_lock(nullptr, &change,
                                        make_dummy_context(cost_model_));

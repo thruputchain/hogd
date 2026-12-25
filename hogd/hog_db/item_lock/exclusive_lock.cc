@@ -3,6 +3,7 @@
 #include <cassert>
 #include <set>
 
+#include "address_auth.hh"
 #include "db_conflict.hh"
 #include "hogd/base/log.h"
 #include "hogd/base/types.h"
@@ -19,6 +20,7 @@ namespace hogd {
 HogDbStatus<int128_t>
 ExclusiveLock::try_atomic_change_lock(const ItemChange * /*unused*/,
                                       const ItemChange *after,
+                                      const AddressAuthData *committed_auth_row,
                                       const LockContext &ctx)
 {
   assert(after != nullptr);
@@ -58,14 +60,15 @@ ExclusiveLock::try_atomic_change_lock(const ItemChange * /*unused*/,
     // Refused here, at reservation: the AuthLock admission that commit_change
     // runs comes after the transaction's balance changes are committed, and
     // a conflict there poisons the block.
-    if (item.introduces_duplicate_signer()) {
+    if (item.introduces_duplicate_signer(committed_auth_row)) {
       return ctx.conflict(DbConflictCode::DuplicateSigner);
     }
     // A change that leaves no row reserves nothing, as AuthLock charges it.
-    if (!item.writes_row()) {
+    if (!item.writes_row(committed_auth_row)) {
       return 0;
     }
-    return ctx.cost_model->get_auth_data_cost(item.count_active_keys());
+    return ctx.cost_model->get_auth_data_cost(
+        item.count_active_keys(committed_auth_row));
   }
   if (after->is_retrocausal_queue()) {
     // Delegate validation and consume-counting to RetrocausalQueueLock.

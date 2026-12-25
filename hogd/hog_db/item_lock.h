@@ -5,6 +5,7 @@
 #include <concepts>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <type_traits>
@@ -62,6 +63,13 @@ public:
       return;
     }
     set_snapshot_data(*status);
+  }
+
+  ~ItemLock()
+  {
+    if (snapshot_type_ == kItemLockCacheDataAuthRow) {
+      std::destroy_at(&auth_row_);
+    }
   }
 
   // If after!=nullptr, returns a deterministic upper bound on the storage cost
@@ -165,6 +173,10 @@ private:
     else if (snapshot.second.is_rcq()) {
       snapshot_type_ = kItemLockCacheDataRCQ;
     }
+    else if (snapshot.second.is_cached_auth_row()) {
+      snapshot_type_ = kItemLockCacheDataAuthRow;
+      std::construct_at(&auth_row_, snapshot.second.get_cached_auth_row());
+    }
     else {
       CHECK(snapshot.second.is_none());
     }
@@ -204,6 +216,13 @@ private:
     return snapshot_type_ == kItemLockCacheDataRCQ;
   }
 
+  // The committed auth row of an auth data key, or nullptr if it has none.
+  AddressAuthData const *snapshot_auth_row() const
+  {
+    return snapshot_type_ == kItemLockCacheDataAuthRow ? auth_row_.get()
+                                                       : nullptr;
+  }
+
   // snapshot_cost_ and snapshot_type_ are readonly fields: set during the
   // constructor.
   // TODO(geoff): These are only modified during the constructor;
@@ -221,12 +240,16 @@ private:
     kItemLockCacheDataNNInt128BaseValue = 1,
     kItemLockCacheDataBalance = 2,
     kItemLockCacheDataRCQ = 3,
+    kItemLockCacheDataAuthRow = 4,
   };
 
   union {
     std::monostate padding_none_;
     int128_t nnint_base_;
     int128_t balance_base_;
+    // Destroyed by ~ItemLock(). Never set in addr_balance_locks_, which skips
+    // destructors.
+    std::shared_ptr<const AddressAuthData> auth_row_;
   };
   uint8_t snapshot_type_ = kItemLockCacheDataTypeNone;
 

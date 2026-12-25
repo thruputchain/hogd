@@ -323,8 +323,9 @@ ItemLock::handle_try_atomic_from_pending(
     CHECK_PTR(after);
 
     if (after->is_exclusive()) {
-      auto res = std::get<ExclusiveLock>(lock_contents_)
-                     .try_atomic_change_lock(before, after, ctx);
+      auto res =
+          std::get<ExclusiveLock>(lock_contents_)
+              .try_atomic_change_lock(before, after, snapshot_auth_row(), ctx);
       if (!res.has_value()) {
         return res;
       }
@@ -400,7 +401,8 @@ ItemLock::handle_try_atomic_from_pending(
                   "ExclusiveLock must stay stateless for the failure-atomic "
                   "exclusive upgrade to validate on a temporary; see #3152");
     ExclusiveLock exclusive_lock;
-    auto res = exclusive_lock.try_atomic_change_lock(before, after, ctx);
+    auto res = exclusive_lock.try_atomic_change_lock(before, after,
+                                                     snapshot_auth_row(), ctx);
     if (!res.has_value()) {
       return res;
     }
@@ -576,12 +578,7 @@ ItemLock::prepare_lock_contents(const ItemChange *after,
   }
 
   if (after->is_auth_data()) {
-    // Read the change in place: to_auth_data() would copy the whole auth
-    // table into an optional before AuthLock copies its base again.
-    auto const *auth_data = after->get_inner<PointerItem<AuthDataItem>>();
-    CHECK_PTR(auth_data);
-    lock_contents_.emplace<PointerLock<AuthLock>>(
-        (*auth_data)->base_auth_data(), (*auth_data)->row_exists());
+    lock_contents_.emplace<PointerLock<AuthLock>>(snapshot_auth_row());
     return;
   }
 

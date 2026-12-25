@@ -4764,56 +4764,46 @@ TEST_F(HogDbTest, FreshBalanceGuardDeterministicAcrossCommitOrder)
   }
 }
 
-TEST_F(HogDbTest, AuthDataNarrowReturnsStaleBlockOnBaseMismatch)
+// Auth requests build on the row the item lock read when it was created, and
+// do not read it again: a row rewritten underneath does not change them.
+TEST_F(HogDbTest, AuthDataRequestsReadTheRowOncePerLock)
 {
-  Address addr = make_address(kAddress + 300);
+  Address addr = make_address(kAddress + 307);
   ASSERT_TRUE(db_.write_address_balance(addr, 10'000'000));
+  ASSERT_TRUE(
+      db_.write_address_auth_data(addr, AddressAuthData{.required_weight =
+                                                            Weight{1}}));
 
-  PerThreadARC<BlockTX> block_tx_a(
+  PerThreadARC<BlockTX> block_tx(
       db_, cost_model_, background_commit_worker_, 1,
       BlockExecutionMode::kBlockExecutionModeProposal, NetworkConfigParams{});
-  ASSERT_TRUE(block_tx_a.try_acquire_reference());
-  InvokeTX itx_a(block_tx_a);
+  ASSERT_TRUE(block_tx.try_acquire_reference());
+  InvokeTX itx(block_tx);
 
-  AuthDataChangeArgs first_args{};
-  first_args.new_required_weight = Weight{0};
+  AuthDataChangeArgs args{};
+  args.new_required_weight = Weight{2};
   ASSERT_TRUE(
-      itx_a.request_auth_data(addr, first_args,
-                              std::to_underlying(StorageDeltaFlags::None)));
-  ASSERT_TRUE(itx_a.sync_balance_locks());
+      itx.request_auth_data(addr, args,
+                            std::to_underlying(StorageDeltaFlags::None)));
 
-  {
-    PerThreadARC<BlockTX> block_tx_b(
-        db_, cost_model_, background_commit_worker_, 1,
-        BlockExecutionMode::kBlockExecutionModeProposal, NetworkConfigParams{});
-    ASSERT_TRUE(block_tx_b.try_acquire_reference());
-    InvokeTX itx_b(block_tx_b);
+  AddressAuthData rewritten{.required_weight = Weight{9}};
+  rewritten.public_keys[0] = make_key_registration(0, 0x13).public_key;
+  ASSERT_TRUE(db_.write_address_auth_data(addr, rewritten));
+  itx.create_savepoint();
+  args.new_required_weight = Weight{3};
+  ASSERT_TRUE(
+      itx.request_auth_data(addr, args,
+                            std::to_underlying(StorageDeltaFlags::None)));
 
-    AuthDataChangeArgs sibling_args{};
-    PublicKey key;
-    key.ed25519().fill(0xBB);
-    sibling_args.auth_data_change_signers.push_back(AuthDataChangeSigner{
-        .public_key_id = 0,
-        .public_key = x23::Ptr<PublicKeyConfig>(
-            new PublicKeyConfig{.key = key, .max_weight = 100})});
-    ASSERT_TRUE(
-        itx_b.request_auth_data(addr, sibling_args,
-                                std::to_underlying(StorageDeltaFlags::None)));
-    ASSERT_TRUE(itx_b.sync_balance_locks());
-    ASSERT_TRUE(itx_b.commit());
-    ASSERT_TRUE(block_tx_b.get().close(StorageLongHash{}));
-    ASSERT_TRUE(block_tx_b.get().commit());
-  }
+  ASSERT_TRUE(itx.sync_balance_locks());
+  ASSERT_TRUE(itx.commit());
+  ASSERT_TRUE(block_tx.get().close(StorageLongHash{}));
+  ASSERT_TRUE(block_tx.get().commit());
 
-  AuthDataChangeArgs second_args{};
-  second_args.new_required_weight = Weight{1};
-  auto result =
-      itx_a.request_auth_data(addr, second_args,
-                              std::to_underlying(StorageDeltaFlags::None));
-  ASSERT_FALSE(result);
-  EXPECT_EQ(result.error().code(), HogDbCode::kStaleBlock);
-
-  itx_a.abort();
+  auto row = db_.read_address_auth_data(addr);
+  ASSERT_TRUE(row.has_value());
+  EXPECT_EQ(row->required_weight, Weight{3});
+  EXPECT_EQ(row->public_keys[0], nullptr);
 }
 
 // Regression test for #2759: a bytestring value-mismatch conflict must record

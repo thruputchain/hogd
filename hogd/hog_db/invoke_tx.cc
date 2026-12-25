@@ -532,14 +532,7 @@ InvokeTX::request_auth_data(Address const &addr,
                             const AuthDataChangeArgs &auth_data_change,
                             StorageDeltaFlagSet flags)
 {
-  auto base_auth_data = block_.get().get_db().read_address_auth_data(addr);
-  if (!base_auth_data && base_auth_data.error() != HogDbCode::kNotFound) {
-    return base_auth_data.error();
-  }
-
-  AuthDataItem auth_data_item = base_auth_data
-                                    ? AuthDataItem(std::move(*base_auth_data))
-                                    : AuthDataItem::for_missing_row();
+  AuthDataItem auth_data_item;
   for (const auto &signer : auth_data_change.auth_data_change_signers) {
     if (signer.public_key_id >= kMaxSigners) {
       last_conflict_reason_ = DbConflictCode::CapacityExceeded;
@@ -556,8 +549,8 @@ InvokeTX::request_auth_data(Address const &addr,
     change.set_permanent_exclusive();
   }
   // request_change can fail with kConflict (lock contention from another tx
-  // in the same block) or kStaleBlock (a sibling block committed and changed
-  // the auth base out from under us, detected in AuthDataItem::narrow()).
+  // in the same block) or kStaleBlock (a sibling block committed and
+  // invalidated this one).
   auto ret =
       request_change(make_address_auth_data_item_key(addr), std::move(change));
   if (!ret) {

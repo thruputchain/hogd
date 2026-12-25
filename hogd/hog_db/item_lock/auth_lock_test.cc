@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include <initializer_list>
 #include <optional>
 #include <utility>
 #include <vector>
@@ -62,10 +63,9 @@ make_base_auth_data(std::vector<uint8_t> const &key_ids = {})
 // Helper to create an AuthDataItem with specific key modifications
 PointerItem<AuthDataItem>
 make_auth_item(
-    AddressAuthData base,
     std::vector<std::pair<uint32_t, PublicKeyConfigOpt>> const &changes)
 {
-  PointerItem<AuthDataItem> item(std::move(base));
+  PointerItem<AuthDataItem> item;
   for (const auto &[key_id, pk] : changes) {
     item.get()->set_new_pk(key_id, pk);
   }
@@ -96,10 +96,10 @@ make_reason_context(std::optional<DbConflictCode> &reason)
 TEST(AuthLockTest, BasicAcquireAndRelease)
 {
   AddressAuthData base = make_base_auth_data();
-  AuthLock lock(base);
+  AuthLock lock(&base);
 
   // Acquire lock on key 0
-  auto item1 = make_auth_item(base, {{0, make_test_pk_config(1)}});
+  auto item1 = make_auth_item({{0, make_test_pk_config(1)}});
   auto status =
       lock.try_atomic_change_lock(nullptr, &item1, make_dummy_context());
   EXPECT_TRUE(status.has_value());
@@ -113,12 +113,12 @@ TEST(AuthLockTest, BasicAcquireAndRelease)
 TEST(AuthLockTest, MultipleKeysSameTransaction)
 {
   AddressAuthData base = make_base_auth_data();
-  AuthLock lock(base);
+  AuthLock lock(&base);
 
   // Acquire locks on keys 0, 1, 2
-  auto item1 = make_auth_item(base, {{0, make_test_pk_config(1)},
-                                     {1, make_test_pk_config(2)},
-                                     {2, make_test_pk_config(3)}});
+  auto item1 = make_auth_item({{0, make_test_pk_config(1)},
+                               {1, make_test_pk_config(2)},
+                               {2, make_test_pk_config(3)}});
   auto status =
       lock.try_atomic_change_lock(nullptr, &item1, make_dummy_context());
   EXPECT_TRUE(status.has_value());
@@ -132,16 +132,16 @@ TEST(AuthLockTest, MultipleKeysSameTransaction)
 TEST(AuthLockTest, DISABLED_ConcurrentNonConflicting)
 {
   AddressAuthData base = make_base_auth_data();
-  AuthLock lock(base);
+  AuthLock lock(&base);
 
   // Tx1 acquires lock on key 0
-  auto tx1_item = make_auth_item(base, {{0, make_test_pk_config(1)}});
+  auto tx1_item = make_auth_item({{0, make_test_pk_config(1)}});
   EXPECT_TRUE(
       lock.try_atomic_change_lock(nullptr, &tx1_item, make_dummy_context())
           .has_value());
 
   // Tx2 acquires lock on key 1 (different key, no conflict)
-  auto tx2_item = make_auth_item(base, {{1, make_test_pk_config(2)}});
+  auto tx2_item = make_auth_item({{1, make_test_pk_config(2)}});
   EXPECT_TRUE(
       lock.try_atomic_change_lock(nullptr, &tx2_item, make_dummy_context())
           .has_value());
@@ -158,18 +158,18 @@ TEST(AuthLockTest, DISABLED_ConcurrentNonConflicting)
 TEST(AuthLockTest, DISABLED_ConcurrentSameKeySameValue)
 {
   AddressAuthData base = make_base_auth_data();
-  AuthLock lock(base);
+  AuthLock lock(&base);
 
   auto pk = make_test_pk_config(1);
 
   // Tx1 acquires lock on key 0
-  auto tx1_item = make_auth_item(base, {{0, pk}});
+  auto tx1_item = make_auth_item({{0, pk}});
   EXPECT_TRUE(
       lock.try_atomic_change_lock(nullptr, &tx1_item, make_dummy_context())
           .has_value());
 
   // Tx2 tries to acquire lock on same key with same value (should succeed)
-  auto tx2_item = make_auth_item(base, {{0, pk}});
+  auto tx2_item = make_auth_item({{0, pk}});
   EXPECT_TRUE(
       lock.try_atomic_change_lock(nullptr, &tx2_item, make_dummy_context())
           .has_value());
@@ -186,16 +186,16 @@ TEST(AuthLockTest, DISABLED_ConcurrentSameKeySameValue)
 TEST(AuthLockTest, DISABLED_ConcurrentSameKeyDifferentValue)
 {
   AddressAuthData base = make_base_auth_data();
-  AuthLock lock(base);
+  AuthLock lock(&base);
 
   // Tx1 acquires lock on key 0
-  auto tx1_item = make_auth_item(base, {{0, make_test_pk_config(1)}});
+  auto tx1_item = make_auth_item({{0, make_test_pk_config(1)}});
   EXPECT_TRUE(
       lock.try_atomic_change_lock(nullptr, &tx1_item, make_dummy_context())
           .has_value());
 
   // Tx2 tries to acquire lock on same key with different value (should fail)
-  auto tx2_item = make_auth_item(base, {{0, make_test_pk_config(2)}});
+  auto tx2_item = make_auth_item({{0, make_test_pk_config(2)}});
   EXPECT_FALSE(
       lock.try_atomic_change_lock(nullptr, &tx2_item, make_dummy_context())
           .has_value());
@@ -214,18 +214,18 @@ TEST(AuthLockTest, DISABLED_ConcurrentSameKeyDifferentValue)
 TEST(AuthLockTest, DISABLED_ExclusiveLockBasic)
 {
   AddressAuthData base = make_base_auth_data();
-  AuthLock lock(base);
+  AuthLock lock(&base);
 
   // Acquire exclusive lock on key 0
-  auto item1 = make_auth_item(base, {{0, make_test_pk_config(1)}});
-  auto item1_narrow = make_auth_item(base, {{0, make_test_pk_config(2)}});
+  auto item1 = make_auth_item({{0, make_test_pk_config(1)}});
+  auto item1_narrow = make_auth_item({{0, make_test_pk_config(2)}});
   EXPECT_TRUE(item1.narrow(item1_narrow).has_value());
   auto status =
       lock.try_atomic_change_lock(nullptr, &item1, make_dummy_context());
   EXPECT_TRUE(status.has_value());
 
   // Another tx cannot acquire any lock on key 0
-  auto item2 = make_auth_item(base, {{0, make_test_pk_config(1)}});
+  auto item2 = make_auth_item({{0, make_test_pk_config(1)}});
   EXPECT_FALSE(
       lock.try_atomic_change_lock(nullptr, &item2, make_dummy_context())
           .has_value());
@@ -242,17 +242,17 @@ TEST(AuthLockTest, DISABLED_ExclusiveLockBasic)
 TEST(AuthLockTest, DISABLED_ExclusiveLockBlocksOthers)
 {
   AddressAuthData base = make_base_auth_data();
-  AuthLock lock(base);
+  AuthLock lock(&base);
 
   // Tx1 acquires non-exclusive lock
-  auto tx1_item = make_auth_item(base, {{0, make_test_pk_config(1)}});
+  auto tx1_item = make_auth_item({{0, make_test_pk_config(1)}});
   EXPECT_TRUE(
       lock.try_atomic_change_lock(nullptr, &tx1_item, make_dummy_context())
           .has_value());
 
   // Tx2 tries to acquire exclusive lock (should fail - someone else holds lock)
-  auto tx2_item = make_auth_item(base, {{0, make_test_pk_config(1)}});
-  auto tx2_item_narrow = make_auth_item(base, {{0, make_test_pk_config(2)}});
+  auto tx2_item = make_auth_item({{0, make_test_pk_config(1)}});
+  auto tx2_item_narrow = make_auth_item({{0, make_test_pk_config(2)}});
   EXPECT_TRUE(tx2_item.narrow(tx2_item_narrow).has_value());
   EXPECT_FALSE(
       lock.try_atomic_change_lock(nullptr, &tx2_item, make_dummy_context())
@@ -272,17 +272,17 @@ TEST(AuthLockTest, DISABLED_ExclusiveLockBlocksOthers)
 TEST(AuthLockTest, DISABLED_UpgradeToExclusive)
 {
   AddressAuthData base = make_base_auth_data();
-  AuthLock lock(base);
+  AuthLock lock(&base);
 
   auto pk = make_test_pk_config(1);
 
   // Acquire non-exclusive lock
-  auto item1 = make_auth_item(base, {{0, pk}});
+  auto item1 = make_auth_item({{0, pk}});
   EXPECT_TRUE(lock.try_atomic_change_lock(nullptr, &item1, make_dummy_context())
                   .has_value());
 
   // Upgrade to exclusive (should succeed since we're the only one)
-  auto item2 = make_auth_item(base, {{0, make_test_pk_config(2)}});
+  auto item2 = make_auth_item({{0, make_test_pk_config(2)}});
   EXPECT_TRUE(item2.narrow(item1).has_value());
   EXPECT_TRUE(lock.try_atomic_change_lock(&item1, &item2, make_dummy_context())
                   .has_value());
@@ -295,24 +295,24 @@ TEST(AuthLockTest, DISABLED_UpgradeToExclusive)
 TEST(AuthLockTest, DISABLED_CannotUpgradeToExclusiveWhenOthersHold)
 {
   AddressAuthData base = make_base_auth_data();
-  AuthLock lock(base);
+  AuthLock lock(&base);
 
   auto pk = make_test_pk_config(1);
 
   // Tx1 acquires non-exclusive lock
-  auto tx1_item = make_auth_item(base, {{0, pk}});
+  auto tx1_item = make_auth_item({{0, pk}});
   EXPECT_TRUE(
       lock.try_atomic_change_lock(nullptr, &tx1_item, make_dummy_context())
           .has_value());
 
   // Tx2 acquires non-exclusive lock
-  auto tx2_item = make_auth_item(base, {{0, pk}});
+  auto tx2_item = make_auth_item({{0, pk}});
   EXPECT_TRUE(
       lock.try_atomic_change_lock(nullptr, &tx2_item, make_dummy_context())
           .has_value());
 
   // Tx1 tries to upgrade to exclusive (should fail - Tx2 holds lock)
-  auto tx1_exclusive = make_auth_item(base, {{0, make_test_pk_config(2)}});
+  auto tx1_exclusive = make_auth_item({{0, make_test_pk_config(2)}});
   EXPECT_TRUE(tx1_exclusive.narrow(tx1_item).has_value());
   EXPECT_FALSE(lock.try_atomic_change_lock(&tx1_item, &tx1_exclusive,
                                            make_dummy_context())
@@ -322,24 +322,24 @@ TEST(AuthLockTest, DISABLED_CannotUpgradeToExclusiveWhenOthersHold)
 TEST(AuthLockTest, DISABLED_DowngradeFromExclusive)
 {
   AddressAuthData base = make_base_auth_data();
-  AuthLock lock(base);
+  AuthLock lock(&base);
 
   auto pk = make_test_pk_config(1);
 
   // Acquire exclusive lock
-  auto item1 = make_auth_item(base, {{0, pk}});
-  auto item1_narrow = make_auth_item(base, {{0, make_test_pk_config(2)}});
+  auto item1 = make_auth_item({{0, pk}});
+  auto item1_narrow = make_auth_item({{0, make_test_pk_config(2)}});
   EXPECT_TRUE(item1.narrow(item1_narrow).has_value());
   EXPECT_TRUE(lock.try_atomic_change_lock(nullptr, &item1, make_dummy_context())
                   .has_value());
 
   // Downgrade to non-exclusive
-  auto item2 = make_auth_item(base, {{0, pk}});
+  auto item2 = make_auth_item({{0, pk}});
   EXPECT_TRUE(lock.try_atomic_change_lock(&item1, &item2, make_dummy_context())
                   .has_value());
 
   // Now another tx can acquire non-exclusive lock
-  auto tx2_item = make_auth_item(base, {{0, pk}});
+  auto tx2_item = make_auth_item({{0, pk}});
   EXPECT_TRUE(
       lock.try_atomic_change_lock(nullptr, &tx2_item, make_dummy_context())
           .has_value());
@@ -348,10 +348,10 @@ TEST(AuthLockTest, DISABLED_DowngradeFromExclusive)
 TEST(AuthLockTest, CommitSingleKey)
 {
   AddressAuthData base = make_base_auth_data();
-  AuthLock lock(base);
+  AuthLock lock(&base);
 
   auto pk = make_test_pk_config(1);
-  auto item = make_auth_item(base, {{0, pk}});
+  auto item = make_auth_item({{0, pk}});
 
   // Acquire lock
   int128_t snapshot_cost = 0;
@@ -367,11 +367,11 @@ TEST(AuthLockTest, CommitSingleKey)
 TEST(AuthLockTest, CommitMultipleKeys)
 {
   AddressAuthData base = make_base_auth_data();
-  AuthLock lock(base);
+  AuthLock lock(&base);
 
-  auto item = make_auth_item(base, {{0, make_test_pk_config(1)},
-                                    {1, make_test_pk_config(2)},
-                                    {5, make_test_pk_config(3)}});
+  auto item = make_auth_item({{0, make_test_pk_config(1)},
+                              {1, make_test_pk_config(2)},
+                              {5, make_test_pk_config(3)}});
 
   // Acquire locks
   int128_t snapshot_cost = 0;
@@ -388,10 +388,10 @@ TEST(AuthLockTest, CommitWithBaseKeys)
 {
   // Start with 2 keys already in base
   AddressAuthData base = make_base_auth_data({0, 1});
-  AuthLock lock(base);
+  AuthLock lock(&base);
 
   // Add key 2
-  auto item = make_auth_item(base, {{2, make_test_pk_config(3)}});
+  auto item = make_auth_item({{2, make_test_pk_config(3)}});
 
   int128_t snapshot_cost = kTestCostModel.get_auth_data_cost(2);
   EXPECT_TRUE(lock.try_atomic_change_lock(nullptr, &item, make_dummy_context())
@@ -407,13 +407,13 @@ TEST(AuthLockTest, CommitWithBaseKeys)
 TEST(AuthLockTest, DISABLED_ExclusiveFlagClearedOnCommit)
 {
   AddressAuthData base = make_base_auth_data();
-  AuthLock lock(base);
+  AuthLock lock(&base);
 
   auto pk = make_test_pk_config(1);
 
   // Acquire exclusive lock
-  auto item1 = make_auth_item(base, {{0, pk}});
-  auto item1_narrow = make_auth_item(base, {{0, make_test_pk_config(2)}});
+  auto item1 = make_auth_item({{0, pk}});
+  auto item1_narrow = make_auth_item({{0, make_test_pk_config(2)}});
   EXPECT_TRUE(item1.narrow(item1_narrow).has_value());
   EXPECT_TRUE(lock.try_atomic_change_lock(nullptr, &item1, make_dummy_context())
                   .has_value());
@@ -422,7 +422,7 @@ TEST(AuthLockTest, DISABLED_ExclusiveFlagClearedOnCommit)
   lock.commit_change(true, 0, item1, make_dummy_context());
 
   // Now another tx can acquire a lock (exclusive flag was cleared)
-  auto item2 = make_auth_item(base, {{0, pk}});
+  auto item2 = make_auth_item({{0, pk}});
   EXPECT_TRUE(lock.try_atomic_change_lock(nullptr, &item2, make_dummy_context())
                   .has_value());
 }
@@ -430,10 +430,10 @@ TEST(AuthLockTest, DISABLED_ExclusiveFlagClearedOnCommit)
 TEST(AuthLockTest, StorageCostWithDeletedKey)
 {
   AddressAuthData base = make_base_auth_data({0, 1, 2});
-  AuthLock lock(base);
+  AuthLock lock(&base);
 
   // Delete key 1 (set to nullptr)
-  auto item = make_auth_item(base, {{1, nullptr}});
+  auto item = make_auth_item({{1, nullptr}});
 
   // Reserve should still account for all possible keys
   auto status =
@@ -455,16 +455,16 @@ TEST(AuthLockTest, StorageCostWithDeletedKey)
 TEST(AuthLockTest, DISABLED_PartialCommit)
 {
   AddressAuthData base = make_base_auth_data();
-  AuthLock lock(base);
+  AuthLock lock(&base);
 
   // Tx1 modifies key 0
-  auto tx1_item = make_auth_item(base, {{0, make_test_pk_config(1)}});
+  auto tx1_item = make_auth_item({{0, make_test_pk_config(1)}});
   EXPECT_TRUE(
       lock.try_atomic_change_lock(nullptr, &tx1_item, make_dummy_context())
           .has_value());
 
   // Tx2 modifies key 1
-  auto tx2_item = make_auth_item(base, {{1, make_test_pk_config(2)}});
+  auto tx2_item = make_auth_item({{1, make_test_pk_config(2)}});
   EXPECT_TRUE(
       lock.try_atomic_change_lock(nullptr, &tx2_item, make_dummy_context())
           .has_value());
@@ -481,26 +481,25 @@ TEST(AuthLockTest, DISABLED_PartialCommit)
 TEST(AuthLockTest, DISABLED_MultipleKeysPartialOverlap)
 {
   AddressAuthData base = make_base_auth_data();
-  AuthLock lock(base);
+  AuthLock lock(&base);
 
   auto pk = make_test_pk_config(1);
 
   // Tx1 modifies keys 0, 1
-  auto tx1_item = make_auth_item(base, {{0, pk}, {1, make_test_pk_config(2)}});
+  auto tx1_item = make_auth_item({{0, pk}, {1, make_test_pk_config(2)}});
   EXPECT_TRUE(
       lock.try_atomic_change_lock(nullptr, &tx1_item, make_dummy_context())
           .has_value());
 
   // Tx2 tries to modify keys 1, 2 (conflicts on key 1)
-  auto tx2_item = make_auth_item(base, {{1, make_test_pk_config(3)},
-                                        {2, make_test_pk_config(4)}});
+  auto tx2_item = make_auth_item(
+      {{1, make_test_pk_config(3)}, {2, make_test_pk_config(4)}});
   EXPECT_FALSE(
       lock.try_atomic_change_lock(nullptr, &tx2_item, make_dummy_context())
           .has_value());
 
   // Tx2 can modify just key 2 (no conflict)
-  auto tx2_item_no_conflict =
-      make_auth_item(base, {{2, make_test_pk_config(4)}});
+  auto tx2_item_no_conflict = make_auth_item({{2, make_test_pk_config(4)}});
   EXPECT_TRUE(lock.try_atomic_change_lock(nullptr, &tx2_item_no_conflict,
                                           make_dummy_context())
                   .has_value());
@@ -509,12 +508,12 @@ TEST(AuthLockTest, DISABLED_MultipleKeysPartialOverlap)
 TEST(AuthLockTest, DISABLED_KeepLockNoChange)
 {
   AddressAuthData base = make_base_auth_data();
-  AuthLock lock(base);
+  AuthLock lock(&base);
 
   auto pk = make_test_pk_config(1);
 
   // Acquire lock
-  auto item = make_auth_item(base, {{0, pk}});
+  auto item = make_auth_item({{0, pk}});
   EXPECT_TRUE(lock.try_atomic_change_lock(nullptr, &item, make_dummy_context())
                   .has_value());
 
@@ -530,13 +529,13 @@ TEST(AuthLockTest, DISABLED_KeepLockNoChange)
 TEST(AuthLockTest, DISABLED_ConcurrentExclusiveLocks)
 {
   AddressAuthData base = make_base_auth_data();
-  AuthLock lock(base);
+  AuthLock lock(&base);
 
-  auto item1 = make_auth_item(base, {{0, make_test_pk_config(1)}});
-  auto item2 = make_auth_item(base, {{1, make_test_pk_config(2)}});
-  auto item1_narrow = make_auth_item(base, {{0, make_test_pk_config(2)}});
+  auto item1 = make_auth_item({{0, make_test_pk_config(1)}});
+  auto item2 = make_auth_item({{1, make_test_pk_config(2)}});
+  auto item1_narrow = make_auth_item({{0, make_test_pk_config(2)}});
   EXPECT_TRUE(item1.narrow(item1_narrow).has_value());
-  auto item2_narrow = make_auth_item(base, {{1, make_test_pk_config(1)}});
+  auto item2_narrow = make_auth_item({{1, make_test_pk_config(1)}});
   EXPECT_TRUE(item2.narrow(item2_narrow).has_value());
 
   EXPECT_TRUE(lock.try_atomic_change_lock(nullptr, &item1, make_dummy_context())
@@ -555,11 +554,10 @@ TEST(AuthLockTest, AcquireCosts1)
 {
   // start with 3 keys in base
   const AddressAuthData base = make_base_auth_data({0, 1, 2});
-  AuthLock lock(base);
+  AuthLock lock(&base);
 
   auto item1 =
-      make_auth_item(base,
-                     {{0, make_test_pk_config(1)}, {1, nullptr}, {4, nullptr}});
+      make_auth_item({{0, make_test_pk_config(1)}, {1, nullptr}, {4, nullptr}});
 
   auto r1 = lock.try_atomic_change_lock(nullptr, &item1, make_dummy_context());
   ASSERT_TRUE(r1.has_value());
@@ -575,17 +573,15 @@ TEST(AuthLockTest, DISABLED_AcquireCosts2)
   // start with 1 key in base
   const AddressAuthData base = make_base_auth_data({0});
   const int128_t snapshot_cost = kTestCostModel.get_auth_data_cost(1);
-  AuthLock lock(base);
+  AuthLock lock(&base);
 
   // We can't refund deleting keys in auth data because we don't pass the
   // permanent exclusive lock flag into the auth data item. These two changes
   // are both valid, but if committed together with a tx-local refund would have
   // the possibility of double-refunding the deleted key.
 
-  auto item1 =
-      make_auth_item(base, {{0, nullptr}, {1, make_test_pk_config(2)}});
-  auto item2 =
-      make_auth_item(base, {{0, nullptr}, {2, make_test_pk_config(3)}});
+  auto item1 = make_auth_item({{0, nullptr}, {1, make_test_pk_config(2)}});
+  auto item2 = make_auth_item({{0, nullptr}, {2, make_test_pk_config(3)}});
 
   auto r1 = lock.try_atomic_change_lock(nullptr, &item1, make_dummy_context());
   ASSERT_TRUE(r1.has_value());
@@ -609,12 +605,12 @@ TEST(AuthLockTest, DISABLED_AcquireCosts2)
 TEST(AuthLockTest, DISABLED_SwapKeys)
 {
   AddressAuthData base = make_base_auth_data();
-  AuthLock lock(base);
+  AuthLock lock(&base);
 
   // Tx acquires key 0
-  auto item1 = make_auth_item(base, {{0, make_test_pk_config(1)}});
+  auto item1 = make_auth_item({{0, make_test_pk_config(1)}});
   // conflicts with item1 on key 0
-  auto other_tx = make_auth_item(base, {{0, make_test_pk_config(5)}});
+  auto other_tx = make_auth_item({{0, make_test_pk_config(5)}});
   EXPECT_TRUE(lock.try_atomic_change_lock(nullptr, &item1, make_dummy_context())
                   .has_value());
   EXPECT_FALSE(
@@ -622,7 +618,7 @@ TEST(AuthLockTest, DISABLED_SwapKeys)
           .has_value());
 
   // Tx changes to release key 0 and acquire key 1 instead
-  auto item2 = make_auth_item(base, {{1, make_test_pk_config(2)}});
+  auto item2 = make_auth_item({{1, make_test_pk_config(2)}});
   EXPECT_TRUE(lock.try_atomic_change_lock(&item1, &item2, make_dummy_context())
                   .has_value());
 
@@ -635,14 +631,14 @@ TEST(AuthLockTest, DISABLED_SwapKeys)
 TEST(AuthLockTest, DISABLED_ThreeConcurrentTransactionsSameKey)
 {
   AddressAuthData base = make_base_auth_data();
-  AuthLock lock(base);
+  AuthLock lock(&base);
 
   auto pk = make_test_pk_config(1);
 
   // Three transactions all acquire locks on same key with same value
-  auto tx1 = make_auth_item(base, {{0, pk}});
-  auto tx2 = make_auth_item(base, {{0, pk}});
-  auto tx3 = make_auth_item(base, {{0, pk}});
+  auto tx1 = make_auth_item({{0, pk}});
+  auto tx2 = make_auth_item({{0, pk}});
+  auto tx3 = make_auth_item({{0, pk}});
 
   EXPECT_TRUE(lock.try_atomic_change_lock(nullptr, &tx1, make_dummy_context())
                   .has_value());
@@ -652,7 +648,7 @@ TEST(AuthLockTest, DISABLED_ThreeConcurrentTransactionsSameKey)
                   .has_value());
 
   // None can upgrade to exclusive
-  auto tx1_excl = make_auth_item(base, {{0, make_test_pk_config(2)}});
+  auto tx1_excl = make_auth_item({{0, make_test_pk_config(2)}});
   EXPECT_TRUE(tx1_excl.narrow(tx1).has_value());
   EXPECT_FALSE(
       lock.try_atomic_change_lock(&tx1, &tx1_excl, make_dummy_context())
@@ -672,10 +668,10 @@ TEST(AuthLockTest, DISABLED_ThreeConcurrentTransactionsSameKey)
 TEST(AuthLockTest, SetRequiredWeight)
 {
   AddressAuthData base = make_base_auth_data({0, 1});
-  AuthLock lock(base);
+  AuthLock lock(&base);
 
   // Create an item that sets required weight
-  PointerItem<AuthDataItem> item(base);
+  PointerItem<AuthDataItem> item;
   item.get()->set_new_required_weight(Weight{2});
 
   // Acquire lock
@@ -698,10 +694,10 @@ TEST(AuthLockTest, SetRequiredWeight)
 TEST(AuthLockTest, RequiredWeightRollback)
 {
   AddressAuthData base = make_base_auth_data({0, 1});
-  AuthLock lock(base);
+  AuthLock lock(&base);
 
   // First change: set required weight
-  PointerItem<AuthDataItem> item1(base);
+  PointerItem<AuthDataItem> item1;
   item1.get()->set_new_required_weight(Weight{1});
 
   int128_t snapshot_cost = kTestCostModel.get_auth_data_cost(2);
@@ -710,14 +706,14 @@ TEST(AuthLockTest, RequiredWeightRollback)
 
   // Second change: change required weight (this is the "middle" state we'll
   // rollback to)
-  PointerItem<AuthDataItem> item2(base);
+  PointerItem<AuthDataItem> item2;
   item2.get()->set_new_required_weight(Weight{2});
 
   EXPECT_TRUE(lock.try_atomic_change_lock(&item1, &item2, make_dummy_context())
                   .has_value());
 
   // Third change: change required weight again
-  PointerItem<AuthDataItem> item3(base);
+  PointerItem<AuthDataItem> item3;
   item3.get()->set_new_required_weight(Weight{3});
 
   EXPECT_TRUE(lock.try_atomic_change_lock(&item2, &item3, make_dummy_context())
@@ -738,7 +734,7 @@ TEST(AuthLockTest, RequiredWeightRollback)
 TEST(AuthLockTest, AllKeysUsed)
 {
   AddressAuthData base = make_base_auth_data();
-  AuthLock lock(base);
+  AuthLock lock(&base);
 
   // Create a transaction that modifies all MAX_SIGNERS keys
   std::vector<std::pair<uint32_t, PublicKeyConfigOpt>> all_keys;
@@ -747,7 +743,7 @@ TEST(AuthLockTest, AllKeysUsed)
     all_keys.emplace_back(i, make_test_pk_config(static_cast<uint8_t>(i)));
   }
 
-  auto item = make_auth_item(base, all_keys);
+  auto item = make_auth_item(all_keys);
   auto status =
       lock.try_atomic_change_lock(nullptr, &item, make_dummy_context());
   EXPECT_TRUE(status.has_value());
@@ -761,34 +757,34 @@ TEST(AuthLockTest, AllKeysUsed)
 TEST(AuthLockTest, DISABLED_PartialRelease)
 {
   AddressAuthData base = make_base_auth_data();
-  AuthLock lock(base);
+  AuthLock lock(&base);
 
   // Tx acquires keys 0, 1, 2
-  auto item1 = make_auth_item(base, {{0, make_test_pk_config(1)},
-                                     {1, make_test_pk_config(2)},
-                                     {2, make_test_pk_config(3)}});
+  auto item1 = make_auth_item({{0, make_test_pk_config(1)},
+                               {1, make_test_pk_config(2)},
+                               {2, make_test_pk_config(3)}});
   EXPECT_TRUE(lock.try_atomic_change_lock(nullptr, &item1, make_dummy_context())
                   .has_value());
 
   // Tx releases keys 0 and 2, keeps key 1
-  auto item2 = make_auth_item(base, {{1, make_test_pk_config(2)}});
+  auto item2 = make_auth_item({{1, make_test_pk_config(2)}});
   EXPECT_TRUE(lock.try_atomic_change_lock(&item1, &item2, make_dummy_context())
                   .has_value());
 
   // Another tx can now acquire key 0
-  auto other_tx1 = make_auth_item(base, {{0, make_test_pk_config(1)}});
+  auto other_tx1 = make_auth_item({{0, make_test_pk_config(1)}});
   EXPECT_TRUE(
       lock.try_atomic_change_lock(nullptr, &other_tx1, make_dummy_context())
           .has_value());
 
   // And key 2
-  auto other_tx2 = make_auth_item(base, {{2, make_test_pk_config(3)}});
+  auto other_tx2 = make_auth_item({{2, make_test_pk_config(3)}});
   EXPECT_TRUE(
       lock.try_atomic_change_lock(nullptr, &other_tx2, make_dummy_context())
           .has_value());
 
   // But not key 1 with different value
-  auto conflicting_tx = make_auth_item(base, {{1, make_test_pk_config(99)}});
+  auto conflicting_tx = make_auth_item({{1, make_test_pk_config(99)}});
   EXPECT_FALSE(lock.try_atomic_change_lock(nullptr, &conflicting_tx,
                                            make_dummy_context())
                    .has_value());
@@ -800,19 +796,19 @@ TEST(AuthLockTest, DISABLED_PartialRelease)
 TEST(AuthLockTest, RefusesAKeyAnotherSlotHolds)
 {
   AddressAuthData base = make_base_auth_data({0});
-  AuthLock lock(base);
+  AuthLock lock(&base);
 
   std::optional<DbConflictCode> reason;
   LockContext ctx = make_reason_context(reason);
 
   // Same key as slot 0, at a different weight: the weight does not matter.
-  auto duplicate = make_auth_item(base, {{1, make_test_pk_config(0, 7)}});
+  auto duplicate = make_auth_item({{1, make_test_pk_config(0, 7)}});
   auto status = lock.try_atomic_change_lock(nullptr, &duplicate, ctx);
   ASSERT_FALSE(status.has_value());
   EXPECT_EQ(status.error(), HogDbError(HogDbCode::kConflict));
   EXPECT_EQ(reason, DbConflictCode::DuplicateSigner);
 
-  auto distinct = make_auth_item(base, {{1, make_test_pk_config(1)}});
+  auto distinct = make_auth_item({{1, make_test_pk_config(1)}});
   EXPECT_TRUE(
       lock.try_atomic_change_lock(nullptr, &distinct, make_dummy_context())
           .has_value());
@@ -822,13 +818,12 @@ TEST(AuthLockTest, RefusesAKeyAnotherSlotHolds)
 // a committed row.
 TEST(AuthLockTest, RefusesOneKeyInTwoSlotsOfOneChange)
 {
-  for (bool row_exists : {false, true}) {
-    // The lock sees the same table the change was built from: the empty
-    // committed row, or the defaults a missing row starts from.
-    PointerItem<AuthDataItem> duplicate =
-        row_exists ? make_auth_item(make_base_auth_data(), {})
-                   : PointerItem<AuthDataItem>(AuthDataItem::for_missing_row());
-    AuthLock lock(duplicate.get()->base_auth_data(), row_exists);
+  AddressAuthData const empty_row = make_base_auth_data();
+  for (AddressAuthData const *row :
+       std::initializer_list<AddressAuthData const *>{&empty_row, nullptr}) {
+    bool row_exists = row != nullptr;
+    AuthLock lock(row);
+    PointerItem<AuthDataItem> duplicate;
 
     std::optional<DbConflictCode> reason;
     LockContext ctx = make_reason_context(reason);
@@ -848,9 +843,9 @@ TEST(AuthLockTest, RefusesOneKeyInTwoSlotsOfOneChange)
 TEST(AuthLockTest, AllowsReweightingAndMovingAKey)
 {
   AddressAuthData base = make_base_auth_data({0});
-  AuthLock lock(base);
+  AuthLock lock(&base);
 
-  auto reweight = make_auth_item(base, {{0, make_test_pk_config(0, 250)}});
+  auto reweight = make_auth_item({{0, make_test_pk_config(0, 250)}});
   EXPECT_TRUE(
       lock.try_atomic_change_lock(nullptr, &reweight, make_dummy_context())
           .has_value());
@@ -858,7 +853,7 @@ TEST(AuthLockTest, AllowsReweightingAndMovingAKey)
       lock.try_atomic_change_lock(&reweight, nullptr, make_dummy_context())
           .has_value());
 
-  auto move = make_auth_item(base, {{0, nullptr}, {1, make_test_pk_config(0)}});
+  auto move = make_auth_item({{0, nullptr}, {1, make_test_pk_config(0)}});
   EXPECT_TRUE(lock.try_atomic_change_lock(nullptr, &move, make_dummy_context())
                   .has_value());
 }
@@ -870,9 +865,9 @@ TEST(AuthLockTest, CommittedDuplicateBlocksOnlyFurtherCopies)
   AddressAuthData base = make_base_auth_data();
   base.public_keys[0] = make_test_pk_config(3);
   base.public_keys[1] = make_test_pk_config(3);
-  AuthLock lock(base);
+  AuthLock lock(&base);
 
-  auto unrelated = make_auth_item(base, {{2, make_test_pk_config(4)}});
+  auto unrelated = make_auth_item({{2, make_test_pk_config(4)}});
   EXPECT_TRUE(
       lock.try_atomic_change_lock(nullptr, &unrelated, make_dummy_context())
           .has_value());
@@ -882,7 +877,7 @@ TEST(AuthLockTest, CommittedDuplicateBlocksOnlyFurtherCopies)
 
   std::optional<DbConflictCode> reason;
   LockContext ctx = make_reason_context(reason);
-  auto third = make_auth_item(base, {{2, make_test_pk_config(3)}});
+  auto third = make_auth_item({{2, make_test_pk_config(3)}});
   auto status = lock.try_atomic_change_lock(nullptr, &third, ctx);
   ASSERT_FALSE(status.has_value());
   EXPECT_EQ(reason, DbConflictCode::DuplicateSigner);
@@ -895,7 +890,7 @@ TEST(AuthLockTest, ExclusiveReservationRefusesADuplicateSigner)
 {
   AddressAuthData base = make_base_auth_data({0});
 
-  AuthDataItem duplicate(base);
+  AuthDataItem duplicate;
   duplicate.set_new_pk(1, make_test_pk_config(0, 7));
   ItemChange duplicate_change(std::move(duplicate));
   duplicate_change.set_permanent_exclusive();
@@ -903,16 +898,17 @@ TEST(AuthLockTest, ExclusiveReservationRefusesADuplicateSigner)
   std::optional<DbConflictCode> reason;
   LockContext ctx = make_reason_context(reason);
   ExclusiveLock lock;
-  auto status = lock.try_atomic_change_lock(nullptr, &duplicate_change, ctx);
+  auto status =
+      lock.try_atomic_change_lock(nullptr, &duplicate_change, &base, ctx);
   ASSERT_FALSE(status.has_value());
   EXPECT_EQ(status.error(), HogDbError(HogDbCode::kConflict));
   EXPECT_EQ(reason, DbConflictCode::DuplicateSigner);
 
-  AuthDataItem distinct(base);
+  AuthDataItem distinct;
   distinct.set_new_pk(1, make_test_pk_config(1));
   ItemChange distinct_change(std::move(distinct));
   distinct_change.set_permanent_exclusive();
-  auto cost = lock.try_atomic_change_lock(nullptr, &distinct_change,
+  auto cost = lock.try_atomic_change_lock(nullptr, &distinct_change, &base,
                                           make_dummy_context());
   ASSERT_TRUE(cost.has_value());
   EXPECT_EQ(*cost, kTestCostModel.get_auth_data_cost(2));
