@@ -819,10 +819,7 @@ struct Deserializer
   void go(X &x)
   {
     uint32_t size = get32<Safe>();
-    if (size > x.max_size()) [[unlikely]]
-      raise("length {} exceeds maximum deserializing {}", size,
-            xdr_type_name<X>());
-    check_decode_limit<X>(size);
+    check_length(x, size);
     size_t rem = size % 4;
     if (rem == 0) {
       if constexpr (Safe)
@@ -860,8 +857,13 @@ struct Deserializer
     }
   }
 
-  template<typename X> void check_decode_limit(size_t size) const
+  // Rejects a count past the type's bound or its runtime decode limit, so bad
+  // input never depends on the container to stop it.
+  template<typename X> void check_length(const X &x, size_t size) const
   {
+    if (size > x.max_size()) [[unlikely]]
+      raise("length {} exceeds maximum deserializing {}", size,
+            xdr_type_name<X>());
     if constexpr (requires { decode_limits<X>::max_len(); })
       if (uint32_t limit = decode_limits<X>::max_len(); size > limit)
           [[unlikely]]
@@ -884,29 +886,21 @@ struct Deserializer
   template<bool Safe, is_xdr_cat<XdrCategory::kVec> X> void go(X &x)
   {
     size_t size = get32<Safe>();
-    check_decode_limit<X>(size);
-    // TODO(geoff): the following code would standardize behavior on bad input
-    // vecs as throwing XdrBadInput, instead of the current behavior (throw
-    // XdrLengthError). Before making this change (an extra if statement), do a
-    // proper set of end to end benchmarks
-    //
-    // if (size > X::max_size()) [[unlikely]]
-    //   raise("length {} exceeds maximum deserializing {}", size,
-    //         xdr_type_name<X>());
+    check_length(x, size);
     x.resize(0);
     // Don't let bad input exhaust memory, but 64kB usually enough.
     x.reserve(
         std::min<uint32_t>(size, 0x1'0000 / sizeof(typename X::value_type)));
     if (!Safe ||
         unsafe_ok(xdr_size_bounds<typename X::value_type>().zero_to(size)))
-      for (size_t i = 0; i < size; ++i) {
-        x.resize_uninitialized(i + 1);
-        go<false>(x[i]);
+      for (; size; --size) {
+        x.resize_uninitialized(x.size() + 1);
+        go<false>(x.back());
       }
     else
-      for (size_t i = 0; i < size; ++i) {
-        x.resize_uninitialized(i + 1);
-        go<true>(x[i]);
+      for (; size; --size) {
+        x.resize_uninitialized(x.size() + 1);
+        go<true>(x.back());
       }
   }
   template<bool Safe, is_xdr_cat<XdrCategory::kPtr> X> void go(X &x)
