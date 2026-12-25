@@ -402,7 +402,8 @@ public:
 
   // low_mem_done() must be called by low_mem_observer_ when it is finished. If
   // success is false, out of memory errors will be returned to future and
-  // pending attempts to allocate loglets.
+  // pending attempts to allocate loglets, and low_mem_observer_ is not called
+  // again until the next alloc().
   void low_mem_done(bool success);
 
   // get_loglet returns the loget the item is stored in.

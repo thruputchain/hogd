@@ -175,8 +175,8 @@ LogletAllocator::low_mem_done(bool success)
     alloc_cv_.notify_all();
   }
 
-  // retrigger memory reclamation if still low.
-  if (mem_is_low()) {
+  // retrigger memory reclamation if still low and the pass made progress.
+  if (success && mem_is_low()) {
     ul.unlock();
     low_mem_observer_();
     return;
