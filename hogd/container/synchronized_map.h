@@ -78,8 +78,14 @@ public:
   SynchronizedMap(size_t count, const Hash &hash = Hash(),
                   const KeyEqual &equal = KeyEqual(),
                   const Allocator &alloc = Allocator())
-    : hash_fn_(hash), locks_(count), buckets_(count, Map(1, hash, equal, alloc))
-  {}
+    : hash_fn_(hash), locks_(count)
+  {
+    // Built in place: copying a map into each bucket needs a copyable T.
+    buckets_.reserve(count);
+    for (size_t i = 0; i < count; ++i) {
+      buckets_.emplace_back(1, hash, equal, alloc);
+    }
+  }
   template<std::input_iterator InputIt>
   SynchronizedMap(InputIt first, InputIt last,
                   size_t count = scalable_shard_size(),
@@ -297,6 +303,17 @@ public:
   {
     for (size_t i = 0; i < locks_.size(); ++i) {
       buckets_[i].clear();
+    }
+  }
+
+  // unsafe_clear that also returns each bucket's array to the allocator, for
+  // one whose memory is reclaimed all at once (ArenaAllocator).
+  void unsafe_clear_and_release()
+  {
+    for (Map &bucket : buckets_) {
+      Map empty(0, bucket.hash_function(), bucket.key_eq(),
+                bucket.get_allocator());
+      bucket.swap(empty);
     }
   }
 
