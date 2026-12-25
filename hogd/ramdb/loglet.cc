@@ -168,8 +168,7 @@ LogletAllocator::low_mem_done(bool success)
   std::unique_lock ul(lock_);
 
   // if reclamation was unsuccessful, trigger OOM failures.
-  if (free_loglets_.size() <= static_cast<size_t>(reserved_count_) &&
-      !success) {
+  if (!has_free_beyond_reserve() && !success) {
     error("out of loglet memory; allocations will now fail!");
     oom_ = true;
     alloc_cv_.notify_all();
@@ -192,27 +191,49 @@ LogletAllocator::alloc(LogletMode mode, bool use_reserved)
   assert(mode != LogletMode::kFree);
 
   std::unique_lock ul(lock_);
+  notify_low_mem(ul);
 
-  // provide low memory notifications (allow only one in flight at a time).
+  // wait for enough loglets to become available.
+  if (!use_reserved) {
+    alloc_cv_.wait(ul, [this] { return has_free_beyond_reserve() || oom_; });
+    if (unlikely(oom_))
+      return nullptr;
+  }
+
+  return take_free(ul, mode);
+}
+
+Loglet *
+LogletAllocator::try_alloc(LogletMode mode)
+{
+  assert(mode != LogletMode::kFree);
+
+  std::unique_lock ul(lock_);
+  notify_low_mem(ul);
+  if (!has_free_beyond_reserve())
+    return nullptr;
+  return take_free(ul, mode);
+}
+
+void
+LogletAllocator::notify_low_mem(std::unique_lock<std::mutex> &ul)
+{
+  // allow only one notification in flight at a time.
   if (!low_mem_in_service_ && mem_is_low()) {
     low_mem_in_service_ = true;
     ul.unlock();
     low_mem_observer_();
     ul.lock();
   }
+}
 
-  // wait for enough loglets to become available.
-  if (!use_reserved) {
-    alloc_cv_.wait(ul, [this] {
-      return free_loglets_.size() > static_cast<size_t>(reserved_count_) ||
-             oom_;
-    });
-    if (unlikely(oom_))
-      return nullptr;
-  }
-
-  // allocate a free loglet. Only the reserved path can find none; stop in
-  // every build type rather than pop an empty vector (#4891).
+Loglet *
+LogletAllocator::take_free(const std::unique_lock<std::mutex> &ul,
+                           LogletMode mode)
+{
+  assert(ul.owns_lock());
+  // Only the reserved path can find none; stop in every build type rather than
+  // pop an empty vector (#4891).
   CHECK(!free_loglets_.empty());
   Loglet *ll = free_loglets_.back();
   free_loglets_.pop_back();
@@ -234,7 +255,7 @@ LogletAllocator::free(Loglet *ll)
     std::lock_guard guard(lock_);
     oom_ = false;
     free_loglets_.push_back(ll);
-    if (free_loglets_.size() > static_cast<size_t>(reserved_count_))
+    if (has_free_beyond_reserve())
       alloc_cv_.notify_one();
   }
 }

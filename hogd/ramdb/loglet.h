@@ -388,6 +388,9 @@ public:
   // Otherwise, it could return nullptr if no loglets are available and
   // attempts to free loglets have failed.
   Loglet *alloc(LogletMode mode, bool use_reserved = false);
+  // try_alloc allocates a loglet without waiting: it returns nullptr unless a
+  // loglet beyond the reserve is free.
+  Loglet *try_alloc(LogletMode mode);
   // free frees a loglet, allowing it to be reused.
   void free(Loglet *ll);
   // print_stats prints loglet memory usage statistics, at most once a minute
@@ -469,6 +472,19 @@ private:
 
   // mem_is_low returns true if memory is low (and should be reclaimed).
   bool mem_is_low() const;
+  // has_free_beyond_reserve returns true if an ordinary allocation can get a
+  // free loglet without touching the reserve.
+  bool has_free_beyond_reserve() const
+  {
+    return free_loglets_.size() > static_cast<size_t>(reserved_count_);
+  }
+
+  // notify_low_mem tells low_mem_observer_ when memory is low; it unlocks ul
+  // while it does.
+  void notify_low_mem(std::unique_lock<std::mutex> &ul);
+  // take_free pops a loglet off the free list for mode. The list must not be
+  // empty.
+  Loglet *take_free(const std::unique_lock<std::mutex> &ul, LogletMode mode);
 };
 
 inline bool
@@ -477,7 +493,7 @@ LogletAllocator::mem_is_low() const
   // Check if below the reserved loglet threshold. If so, there are no
   // loglets that can be allocated for normal use, so we need to urgently
   // free more to continue making progress.
-  if (free_loglets_.size() <= static_cast<size_t>(reserved_count_))
+  if (!has_free_beyond_reserve())
     return true;
 
   // Check if below the free memory threshold. If so, memory is too fragmented
