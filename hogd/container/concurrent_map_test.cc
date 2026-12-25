@@ -44,17 +44,24 @@ TEST(ConcurrentMap, ValueBucketUsage)
 
   std::atomic<bucket_t *> value_bucket_ptr = nullptr;
   BumpAllocator<bucket_t> allocator;
+  std::atomic<uint8_t> occupied = 0;
 
-  bucket_t::insert(&value_bucket_ptr, allocator, std::vector<uint8_t>{1, 2, 3},
-                   4);
+  bucket_t::insert(&value_bucket_ptr, allocator, occupied,
+                   std::vector<uint8_t>{1, 2, 3}, 4);
+  EXPECT_EQ(occupied.load(), 1U);
 
-  bucket_t::insert(&value_bucket_ptr, allocator, std::vector<uint8_t>{1, 2}, 5);
-  bucket_t::insert(&value_bucket_ptr, allocator, std::vector<uint8_t>{1}, 6);
+  bucket_t::insert(&value_bucket_ptr, allocator, occupied,
+                   std::vector<uint8_t>{1, 2}, 5);
+  bucket_t::insert(&value_bucket_ptr, allocator, occupied,
+                   std::vector<uint8_t>{1}, 6);
 
   // double inserts don't change the data structure
-  bucket_t::insert(&value_bucket_ptr, allocator, std::vector<uint8_t>{1, 2}, 7);
-  bucket_t::insert(&value_bucket_ptr, allocator, std::vector<uint8_t>{1, 2, 3},
-                   8);
+  bucket_t::insert(&value_bucket_ptr, allocator, occupied,
+                   std::vector<uint8_t>{1, 2}, 7);
+  bucket_t::insert(&value_bucket_ptr, allocator, occupied,
+                   std::vector<uint8_t>{1, 2, 3}, 8);
+
+  EXPECT_EQ(occupied.load(), 1U);
 
   ASSERT_NE(value_bucket_ptr.load(), nullptr);
   ASSERT_EQ(value_bucket_ptr.load()->value_, 4);
@@ -213,21 +220,33 @@ TEST(ConcurrentMap, ForEachParallelDestructive)
   ASSERT_TRUE(values.contains(8));
 }
 
-TEST(ConcurrentMap, SubmitForEachSplitsTheBuckets)
+TEST(ConcurrentMap, SubmitForEachSkipsEmptyGroups)
 {
   using map_t = ConcurrentMap<uint64_t, int>;
+  constexpr size_t kGroup = map_t::kHeadsPerGroup;
   // std::hash<uint64_t> is the identity, so a key is its bucket index.
-  const std::set<uint64_t> keys = {0, 1, 255, 256, 700, 1023};
+  const std::set<uint64_t> keys = {
+      0,
+      1,
+      kGroup - 1, // group 0
+      2 * kGroup,
+      3 * kGroup + 7,
+      5 * kGroup,       // groups 2, 3 and 5
+      7 * kGroup + 255, // group 7
+  };
+  // With two occupied groups per job: {0, 2}, {3, 5} and the remainder {7}.
   constexpr int kWorkers = 1;
   WorkerPool pool(kWorkers);
 
-  // The second round's map recycles the first one's storage.
+  // The second round's map recycles the first one's storage, flags included.
   for (int round = 0; round < 2; ++round) {
-    map_t map(1024);
+    map_t map(8 * kGroup);
+    EXPECT_EQ(map.occupied_groups(), 0U);
     for (uint64_t key : keys) {
       map.insert_or_get(key, 0);
       map.insert_or_get(key, 0);
     }
+    EXPECT_EQ(map.occupied_groups(), 5U);
 
     std::multiset<uint64_t> visited;
     auto visit = [&visited](std::pair<const uint64_t &, int &> v) {
@@ -236,7 +255,7 @@ TEST(ConcurrentMap, SubmitForEachSplitsTheBuckets)
     // Hold the worker back so that every submitted job is still pending.
     pool.adjust_workers(0);
     WorkerPool::JobScope scope(pool);
-    map.submit_for_each(scope, visit, /*n_jobs=*/3);
+    map.submit_for_each(scope, visit, /*groups_per_job=*/2);
     EXPECT_EQ(pool.pending_jobs(), 3U);
     pool.adjust_workers(kWorkers);
     scope.wait();

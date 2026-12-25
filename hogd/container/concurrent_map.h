@@ -6,6 +6,7 @@
 #include <cassert>
 #include <concepts>
 #include <cstddef>
+#include <cstdint>
 #include <cstring>
 #include <functional>
 #include <future>
@@ -128,10 +129,14 @@ public:
     }
   }
 
+  // Sets group_occupied if this call inserts the entry. Loading first keeps a
+  // set flag's cache line shared rather than written by every insert.
   template<typename Allocator, typename... Args>
   requires std::constructible_from<Value, Args...>
   static Value *insert(std::atomic<value_bucket_t *> *scan_ptr,
-                       Allocator &allocator, const KeyType &key, Args &&...args)
+                       Allocator &allocator,
+                       std::atomic<uint8_t> &group_occupied, const KeyType &key,
+                       Args &&...args)
   {
     // The value bucket that we might create in this iteration of insert.
     // Starts as nullptr, instantiated if we try to insert.
@@ -159,6 +164,9 @@ public:
                                               new_value_bucket,
                                               std::memory_order_release,
                                               std::memory_order_acquire)) {
+          if (group_occupied.load(std::memory_order_relaxed) == 0) {
+            group_occupied.store(1, std::memory_order_relaxed);
+          }
           return &new_value_bucket->value_;
         }
 
@@ -211,6 +219,9 @@ public:
       std::vector<std::atomic<value_bucket_t *>, BucketAllocator>;
   using value_allocator_t = BumpAllocator<value_bucket_t, 8192>;
 
+  // Consecutive bucket heads that share one occupancy flag.
+  static constexpr size_t kHeadsPerGroup = 256;
+
   static constexpr bool kSkipsDestructors =
       Disposal == ValueDisposal::kSkipDestructors;
   static_assert(!kSkipsDestructors || std::is_trivially_destructible_v<KeyType>,
@@ -228,7 +239,8 @@ public:
 
   ~ConcurrentMap()
   {
-    Storage storage{std::move(buckets_), std::move(value_allocator_)};
+    Storage storage{std::move(buckets_), std::move(group_occupied_),
+                    std::move(value_allocator_)};
     if (cleared_) {
       recycle(std::move(storage));
       return;
@@ -280,26 +292,45 @@ public:
     assert(buckets_.size() > bucket_index);
 
     auto *bucket = &buckets_[bucket_index];
-    return value_bucket_t::insert(bucket, *value_allocator_, key,
-                                  std::forward<Args>(args)...);
+    return value_bucket_t::insert(
+        bucket, *value_allocator_,
+        group_occupied_[bucket_index / kHeadsPerGroup], key,
+        std::forward<Args>(args)...);
   }
 
-  // Submits n_jobs jobs to scope, each running f on the entries of an equal
-  // share of the buckets. f and the map must outlive the jobs, and nothing may
-  // insert until they finish.
-  template<typename Func>
-  requires std::invocable<Func &, std::pair<const KeyType &, Value &>>
-  void submit_for_each(WorkerPool::JobScope &scope, Func &f, size_t n_jobs)
+  // The number of groups of kHeadsPerGroup bucket heads that hold at least
+  // one entry. Do not call concurrently with an insert.
+  size_t occupied_groups() const
   {
     assert(!cleared_);
-    const size_t width = divide_up(buckets_.size(), n_jobs);
-    for (size_t begin = 0; begin < buckets_.size(); begin += width) {
-      const size_t end = std::min(begin + width, buckets_.size());
-      scope.submit([this, &f, begin, end] {
-        for (size_t i = begin; i < end; ++i) {
-          value_bucket_t::for_each(&buckets_[i], f);
-        }
-      });
+    size_t total = 0;
+    for (const auto &occupied : group_occupied_) {
+      total += occupied.load(std::memory_order_relaxed);
+    }
+    return total;
+  }
+
+  // Submits jobs that run f on every entry, each but the last covering at
+  // least groups_per_job occupied groups. f and the map must outlive the jobs,
+  // and nothing may insert until they finish.
+  template<typename Func>
+  requires std::invocable<Func &, std::pair<const KeyType &, Value &>>
+  void submit_for_each(WorkerPool::JobScope &scope, Func &f,
+                       size_t groups_per_job)
+  {
+    assert(!cleared_);
+    size_t begin = 0;
+    size_t occupied = 0;
+    for (size_t end = 1; end <= group_occupied_.size(); ++end) {
+      occupied += group_occupied_[end - 1].load(std::memory_order_relaxed);
+      if (occupied == 0 ||
+          (occupied < groups_per_job && end < group_occupied_.size())) {
+        continue;
+      }
+      scope.submit(
+          [this, &f, begin, end] { for_each_in_groups(begin, end, f); });
+      begin = end;
+      occupied = 0;
     }
   }
 
@@ -401,15 +432,21 @@ public:
   }
 
 private:
-  // The memory behind a map: the bucket-head array and the bump allocator
-  // that owns every value bucket.
+  // One flag per kHeadsPerGroup bucket heads. A byte rather than a bit, so
+  // that marking a group is a plain store, not a read-modify-write.
+  using group_flags_t = std::vector<std::atomic<uint8_t>>;
+
+  // The memory behind a map: the bucket-head array, its group occupancy flags
+  // and the bump allocator that owns every value bucket.
   struct Storage {
     bucket_array_t buckets;
+    group_flags_t group_occupied;
     std::unique_ptr<value_allocator_t> value_allocator;
   };
 
   ConcurrentMap(Storage storage, Hasher hasher)
     : buckets_(std::move(storage.buckets)),
+      group_occupied_(std::move(storage.group_occupied)),
       value_allocator_(std::move(storage.value_allocator)), hasher_(hasher)
   {}
 
@@ -449,12 +486,13 @@ private:
         }
       }
     }
-    // The vector value-initializes every head to nullptr.
+    // The vectors value-initialize every head to nullptr and every flag to 0.
     return Storage{bucket_array_t(n_buckets),
+                   group_flags_t(divide_up(n_buckets, kHeadsPerGroup)),
                    std::make_unique<value_allocator_t>()};
   }
 
-  // Requires all heads to be nullptr and the allocator to have been reset.
+  // Requires null heads, clear flags and a reset allocator.
   // Takes the storage by value so that it is freed here if the pool is full.
   //
   // Every storage released here was handed out by acquire_storage(), which
@@ -471,6 +509,21 @@ private:
     }
   }
 
+  template<typename Func>
+  void for_each_in_groups(size_t begin, size_t end, Func &f)
+  {
+    for (size_t group = begin; group < end; ++group) {
+      if (group_occupied_[group].load(std::memory_order_relaxed) == 0) {
+        continue;
+      }
+      const size_t first = group * kHeadsPerGroup;
+      const size_t last = std::min(first + kHeadsPerGroup, buckets_.size());
+      for (size_t i = first; i < last; ++i) {
+        value_bucket_t::for_each(&buckets_[i], f);
+      }
+    }
+  }
+
   size_t worker_width(WorkerPool &pool) const
   {
     return std::max<size_t>(1, buckets_.size() / pool.worker_count());
@@ -482,6 +535,9 @@ private:
   // from the start.
   static void recycle(Storage storage) noexcept
   {
+    for (auto &occupied : storage.group_occupied) {
+      occupied.store(0, std::memory_order_relaxed);
+    }
     storage.value_allocator->reset_all_regions();
     release_storage(std::move(storage));
   }
@@ -517,6 +573,9 @@ private:
   }
 
   bucket_array_t buckets_;
+  // Whether each kHeadsPerGroup heads hold an entry, so that a scan can skip
+  // empty stretches and size its jobs.
+  group_flags_t group_occupied_;
   std::unique_ptr<value_allocator_t> value_allocator_;
   Hasher hasher_;
   bool cleared_ = false;

@@ -11,6 +11,7 @@
 #include "address_auth.hh"
 #include "auth_rpc.hh"
 #include "db_conflict.hh"
+#include "hogd/base/bits.h"
 #include "hogd/base/compiler.h"
 #include "hogd/base/log.h"
 #include "hogd/base/perthread.h"
@@ -499,13 +500,17 @@ BlockTX::stage_locks(ChangeSet &changes, WorkerPool &pool)
       };
 
   // No two maps stage the same key, so their jobs can run together.
+  const size_t groups = item_locks_.occupied_groups() +
+                        addr_balance_locks_.occupied_groups() +
+                        contract_refcounts_.occupied_groups();
   // Entries differ in cost, so give each worker several jobs to balance them.
   constexpr size_t kJobsPerWorker = 4;
-  const size_t n_jobs = kJobsPerWorker * pool.worker_count();
+  const size_t groups_per_job =
+      divide_up(groups, kJobsPerWorker * pool.worker_count());
   WorkerPool::JobScope scope(pool);
-  item_locks_.submit_for_each(scope, stage_item, n_jobs);
-  addr_balance_locks_.submit_for_each(scope, stage_balance, n_jobs);
-  contract_refcounts_.submit_for_each(scope, stage_refcount, n_jobs);
+  item_locks_.submit_for_each(scope, stage_item, groups_per_job);
+  addr_balance_locks_.submit_for_each(scope, stage_balance, groups_per_job);
+  contract_refcounts_.submit_for_each(scope, stage_refcount, groups_per_job);
   scope.wait();
 
   return status;
