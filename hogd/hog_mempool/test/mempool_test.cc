@@ -1137,9 +1137,7 @@ TEST(Mempool, SubmitUnvetted)
   EXPECT_EQ(server.mempool_coord_rpc().scheduler()->size(), 1UL);
 }
 
-// #5015: a one-segment submission grows when [submit_unvetted()] re-encodes it
-// for [coordscheduler_notify_vetted()], so the submit servers' inbound cap must
-// leave exactly that much room under the coordinator client's cap.
+// The submit cap leaves exactly the room a re-segmented notify grows by.
 TEST(Mempool, SubmitRpcCapLeavesRoomForResegmentedNotify)
 {
   fib_client_t fib_client(MempoolTestInfra::kAccountAddresses[0]);
