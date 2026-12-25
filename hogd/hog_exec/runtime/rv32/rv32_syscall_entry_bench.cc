@@ -1562,7 +1562,7 @@ bm_hash_buffers_fill(benchmark::State &state, uint32_t occupancy)
   int64_t copies = 0;
   for (auto _ : state) {
     HashBuffers buffers(occupancy + 1);
-    auto seeded = buffers.update(0, data, /*reset=*/true);
+    auto seeded = buffers.reset(0, data);
     benchmark::DoNotOptimize(seeded);
     for (uint32_t slot = 1; slot <= occupancy; ++slot) {
       auto copied = buffers.copy(0, slot);
@@ -1584,7 +1584,7 @@ bm_hash_buffers_update_fill(benchmark::State &state, uint32_t occupancy)
   for (auto _ : state) {
     HashBuffers buffers(occupancy + 1);
     for (uint32_t slot = 0; slot < occupancy; ++slot) {
-      auto created = buffers.update(slot, data, /*reset=*/true);
+      auto created = buffers.reset(slot, data);
       benchmark::DoNotOptimize(created);
     }
     benchmark::ClobberMemory();

@@ -18,8 +18,12 @@ public:
   explicit HashBuffers(uint32_t max_buffers) : max_buffers_(max_buffers) {}
 
   [[nodiscard]] SyscallStatus<SHA256Hash> finalize(uint32_t index);
-  [[nodiscard]] SyscallStatus<void>
-  update(uint32_t index, std::span<const std::byte> data, bool reset);
+  // Starts the stream at `index` with `data`, replacing any stream there.
+  [[nodiscard]] SyscallStatus<void> reset(uint32_t index,
+                                          std::span<const std::byte> data);
+  // Appends `data` to the stream already at `index`.
+  [[nodiscard]] SyscallStatus<void> update(uint32_t index,
+                                           std::span<const std::byte> data);
   [[nodiscard]] SyscallStatus<void> copy(uint32_t src_index,
                                          uint32_t dst_index);
 
@@ -28,9 +32,6 @@ private:
   struct Stream {
     SHA256Hasher hasher;
   };
-
-  [[nodiscard]] SyscallStatus<void>
-  update_existing_stream(uint32_t index, std::span<const std::byte> data);
 
   // Contract-chosen indices are attacker-controlled, so the table hashes them
   // with the process-keyed SipHash24 (like the codebase's other attacker-keyed

@@ -2555,8 +2555,9 @@ SystemCallHandler::sha256_update(uint32_t input_index,
                                  bool input_reset)
 {
   assert(!invocation_frame_stack_.empty());
-  return invocation_frame_stack_.get_active_frame_hash_buffers().update(
-      input_index, input_buffer, input_reset);
+  auto &buffers = invocation_frame_stack_.get_active_frame_hash_buffers();
+  return input_reset ? buffers.reset(input_index, input_buffer)
+                     : buffers.update(input_index, input_buffer);
 }
 
 SyscallStatus<void>

@@ -23,14 +23,10 @@ TEST(HashBuffersTest, BasicUsage)
 {
   HashBuffers buffers(kMaxBuffers);
 
-  ASSERT_TRUE(buffers.update(0,
-                             std::as_bytes(std::span<const uint8_t>(
-                                 std::vector<uint8_t>{0, 1, 2, 3})),
-                             true));
-  ASSERT_TRUE(buffers.update(0,
-                             std::as_bytes(std::span<const uint8_t>(
-                                 std::vector<uint8_t>{4, 5, 6, 7})),
-                             false));
+  ASSERT_TRUE(buffers.reset(0, std::as_bytes(std::span<const uint8_t>(
+                                   std::vector<uint8_t>{0, 1, 2, 3}))));
+  ASSERT_TRUE(buffers.update(0, std::as_bytes(std::span<const uint8_t>(
+                                    std::vector<uint8_t>{4, 5, 6, 7}))));
 
   auto hash = buffers.finalize(0);
   ASSERT_TRUE(hash.has_value());
@@ -40,18 +36,12 @@ TEST(HashBuffersTest, BasicUsage)
 TEST(HashBuffersTest, ResetUsage)
 {
   HashBuffers buffers(kMaxBuffers);
-  ASSERT_TRUE(buffers.update(0,
-                             std::as_bytes(std::span<const uint8_t>(
-                                 std::vector<uint8_t>{0, 1, 2, 3})),
-                             true));
-  ASSERT_TRUE(buffers.update(0,
-                             std::as_bytes(std::span<const uint8_t>(
-                                 std::vector<uint8_t>{4, 5, 6, 7})),
-                             true));
-  ASSERT_TRUE(buffers.update(0,
-                             std::as_bytes(std::span<const uint8_t>(
-                                 std::vector<uint8_t>{8, 9, 10, 11})),
-                             false));
+  ASSERT_TRUE(buffers.reset(0, std::as_bytes(std::span<const uint8_t>(
+                                   std::vector<uint8_t>{0, 1, 2, 3}))));
+  ASSERT_TRUE(buffers.reset(0, std::as_bytes(std::span<const uint8_t>(
+                                   std::vector<uint8_t>{4, 5, 6, 7}))));
+  ASSERT_TRUE(buffers.update(0, std::as_bytes(std::span<const uint8_t>(
+                                    std::vector<uint8_t>{8, 9, 10, 11}))));
 
   auto hash = buffers.finalize(0);
   ASSERT_TRUE(hash.has_value());
@@ -64,25 +54,21 @@ TEST(HashBuffersTest, MaxBuffersUsage)
   HashBuffers buffers(kMaxBuffers);
   for (uint8_t i = 0; i < kMaxBuffers; i++) {
     ASSERT_TRUE(
-        buffers.update(i,
-                       std::as_bytes(std::span<const uint8_t>(
-                           std::vector<uint8_t>{static_cast<uint8_t>(i)})),
-                       true));
+        buffers.reset(i, std::as_bytes(std::span<const uint8_t>(
+                             std::vector<uint8_t>{static_cast<uint8_t>(i)}))));
   }
-  ASSERT_FALSE(buffers.update(
-      kMaxBuffers,
-      std::as_bytes(std::span<const uint8_t>(std::vector<uint8_t>{0})), true));
-  ASSERT_TRUE(buffers.update(
-      0, std::as_bytes(std::span<const uint8_t>(std::vector<uint8_t>{0})),
-      true));
+  ASSERT_FALSE(
+      buffers.reset(kMaxBuffers, std::as_bytes(std::span<const uint8_t>(
+                                     std::vector<uint8_t>{0}))));
+  ASSERT_TRUE(buffers.reset(0, std::as_bytes(std::span<const uint8_t>(
+                                   std::vector<uint8_t>{0}))));
 }
 
 TEST(HashBuffersTest, InvalidIndexUsage)
 {
   HashBuffers buffers(kMaxBuffers);
-  auto r = buffers.update(
-      0, std::as_bytes(std::span<const uint8_t>(std::vector<uint8_t>{0})),
-      false);
+  auto r = buffers.update(0, std::as_bytes(std::span<const uint8_t>(
+                                 std::vector<uint8_t>{0})));
   ASSERT_FALSE(r.has_value());
   ASSERT_EQ(r.error(), SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput);
 }
@@ -106,8 +92,8 @@ TEST(HashBuffersTest, BlockBoundaryChunkingMatchesOneShot)
     HashBuffers buffers(kMaxBuffers);
     std::vector<uint8_t> head(whole.begin(), whole.begin() + split);
     std::vector<uint8_t> tail(whole.begin() + split, whole.end());
-    ASSERT_TRUE(buffers.update(0, std::as_bytes(std::span(head)), true));
-    ASSERT_TRUE(buffers.update(0, std::as_bytes(std::span(tail)), false));
+    ASSERT_TRUE(buffers.reset(0, std::as_bytes(std::span(head))));
+    ASSERT_TRUE(buffers.update(0, std::as_bytes(std::span(tail))));
     auto hash = buffers.finalize(0);
     ASSERT_TRUE(hash.has_value());
     EXPECT_EQ(hash.value(), expected) << "split at " << split;
@@ -118,18 +104,18 @@ TEST(HashBuffersTest, FinalizeConsumesBuffer)
 {
   HashBuffers buffers(kMaxBuffers);
   std::vector<uint8_t> data = {1, 2, 3};
-  ASSERT_TRUE(buffers.update(0, std::as_bytes(std::span(data)), true));
+  ASSERT_TRUE(buffers.reset(0, std::as_bytes(std::span(data))));
   ASSERT_TRUE(buffers.finalize(0).has_value());
 
-  // The buffer is gone: a second finalize and a no-reset update both fail.
+  // The buffer is gone: a second finalize and an update both fail.
   auto again = buffers.finalize(0);
   ASSERT_FALSE(again.has_value());
   ASSERT_EQ(again.error(),
             SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput);
-  ASSERT_FALSE(buffers.update(0, std::as_bytes(std::span(data)), false));
+  ASSERT_FALSE(buffers.update(0, std::as_bytes(std::span(data))));
 
   // The index is reusable with a fresh reset.
-  ASSERT_TRUE(buffers.update(0, std::as_bytes(std::span(data)), true));
+  ASSERT_TRUE(buffers.reset(0, std::as_bytes(std::span(data))));
   auto hash = buffers.finalize(0);
   ASSERT_TRUE(hash.has_value());
   EXPECT_EQ(hash.value(), sha256(data));
@@ -147,11 +133,9 @@ TEST(HashBuffersTest, EmptyUpdatesDoNotChangeDigest)
 {
   HashBuffers buffers(kMaxBuffers);
   std::vector<uint8_t> data = {9, 8, 7};
-  ASSERT_TRUE(
-      buffers.update(0, std::as_bytes(std::span<const uint8_t>()), true));
-  ASSERT_TRUE(buffers.update(0, std::as_bytes(std::span(data)), false));
-  ASSERT_TRUE(
-      buffers.update(0, std::as_bytes(std::span<const uint8_t>()), false));
+  ASSERT_TRUE(buffers.reset(0, std::as_bytes(std::span<const uint8_t>())));
+  ASSERT_TRUE(buffers.update(0, std::as_bytes(std::span(data))));
+  ASSERT_TRUE(buffers.update(0, std::as_bytes(std::span<const uint8_t>())));
 
   auto hash = buffers.finalize(0);
   ASSERT_TRUE(hash.has_value());
@@ -167,10 +151,10 @@ TEST(HashBuffersTest, BeyondLegacySizeLimitMatchesOneShot)
 
   HashBuffers buffers(kMaxBuffers);
   const size_t half = whole.size() / 2;
-  ASSERT_TRUE(buffers.update(
-      0, std::as_bytes(std::span(whole.begin(), whole.begin() + half)), true));
-  ASSERT_TRUE(buffers.update(
-      0, std::as_bytes(std::span(whole.begin() + half, whole.end())), false));
+  ASSERT_TRUE(buffers.reset(0, std::as_bytes(std::span(whole.begin(),
+                                                       whole.begin() + half))));
+  ASSERT_TRUE(buffers.update(0, std::as_bytes(std::span(whole.begin() + half,
+                                                        whole.end()))));
 
   auto hash = buffers.finalize(0);
   ASSERT_TRUE(hash.has_value());
@@ -192,10 +176,10 @@ TEST(HashBuffersTest, CopyThenDivergeMatchesOneShot)
   whole_b.insert(whole_b.end(), suffix_b.begin(), suffix_b.end());
 
   HashBuffers buffers(kMaxBuffers);
-  ASSERT_TRUE(buffers.update(0, std::as_bytes(std::span(prefix)), true));
+  ASSERT_TRUE(buffers.reset(0, std::as_bytes(std::span(prefix))));
   ASSERT_TRUE(buffers.copy(0, 1));
-  ASSERT_TRUE(buffers.update(0, std::as_bytes(std::span(suffix_a)), false));
-  ASSERT_TRUE(buffers.update(1, std::as_bytes(std::span(suffix_b)), false));
+  ASSERT_TRUE(buffers.update(0, std::as_bytes(std::span(suffix_a))));
+  ASSERT_TRUE(buffers.update(1, std::as_bytes(std::span(suffix_b))));
 
   auto hash_a = buffers.finalize(0);
   ASSERT_TRUE(hash_a.has_value());
@@ -211,8 +195,8 @@ TEST(HashBuffersTest, CopyReplacesDestination)
   HashBuffers buffers(kMaxBuffers);
   const std::vector<uint8_t> src_data = {1, 2, 3};
   const std::vector<uint8_t> dst_data = {9, 9, 9, 9};
-  ASSERT_TRUE(buffers.update(0, std::as_bytes(std::span(src_data)), true));
-  ASSERT_TRUE(buffers.update(1, std::as_bytes(std::span(dst_data)), true));
+  ASSERT_TRUE(buffers.reset(0, std::as_bytes(std::span(src_data))));
+  ASSERT_TRUE(buffers.reset(1, std::as_bytes(std::span(dst_data))));
 
   ASSERT_TRUE(buffers.copy(0, 1));
 
@@ -225,7 +209,7 @@ TEST(HashBuffersTest, CopyMissingSourceFails)
 {
   HashBuffers buffers(kMaxBuffers);
   const std::vector<uint8_t> dst_data = {7, 7};
-  ASSERT_TRUE(buffers.update(1, std::as_bytes(std::span(dst_data)), true));
+  ASSERT_TRUE(buffers.reset(1, std::as_bytes(std::span(dst_data))));
 
   auto r = buffers.copy(0, 1);
   ASSERT_FALSE(r.has_value());
@@ -241,7 +225,7 @@ TEST(HashBuffersTest, CopyOntoSelfIsNoOp)
 {
   HashBuffers buffers(kMaxBuffers);
   const std::vector<uint8_t> data = {4, 5, 6};
-  ASSERT_TRUE(buffers.update(0, std::as_bytes(std::span(data)), true));
+  ASSERT_TRUE(buffers.reset(0, std::as_bytes(std::span(data))));
 
   ASSERT_TRUE(buffers.copy(0, 0));
 
@@ -255,7 +239,7 @@ TEST(HashBuffersTest, CopyRespectsBufferCap)
   HashBuffers buffers(kMaxBuffers);
   const std::vector<uint8_t> data = {1};
   for (uint32_t i = 0; i < kMaxBuffers; i++) {
-    ASSERT_TRUE(buffers.update(i, std::as_bytes(std::span(data)), true));
+    ASSERT_TRUE(buffers.reset(i, std::as_bytes(std::span(data))));
   }
 
   // A fresh destination would exceed the cap.
@@ -277,10 +261,10 @@ TEST(HashBuffersTest, IndependentIndexesInterleaved)
   std::vector<uint8_t> a1 = {1, 2}, a2 = {3, 4};
   std::vector<uint8_t> b1 = {5, 6}, b2 = {7, 8};
 
-  ASSERT_TRUE(buffers.update(0, std::as_bytes(std::span(a1)), true));
-  ASSERT_TRUE(buffers.update(1, std::as_bytes(std::span(b1)), true));
-  ASSERT_TRUE(buffers.update(0, std::as_bytes(std::span(a2)), false));
-  ASSERT_TRUE(buffers.update(1, std::as_bytes(std::span(b2)), false));
+  ASSERT_TRUE(buffers.reset(0, std::as_bytes(std::span(a1))));
+  ASSERT_TRUE(buffers.reset(1, std::as_bytes(std::span(b1))));
+  ASSERT_TRUE(buffers.update(0, std::as_bytes(std::span(a2))));
+  ASSERT_TRUE(buffers.update(1, std::as_bytes(std::span(b2))));
 
   auto hash_b = buffers.finalize(1);
   ASSERT_TRUE(hash_b.has_value());
@@ -300,11 +284,10 @@ TEST(HashBuffersTest, ConfiguredBufferLimitIsEnforced)
   const std::vector<uint8_t> data{0x01};
 
   for (uint32_t i = 0; i < kConfiguredMax; i++) {
-    ASSERT_TRUE(buffers.update(i, std::as_bytes(std::span(data)), true));
+    ASSERT_TRUE(buffers.reset(i, std::as_bytes(std::span(data))));
   }
 
-  auto beyond =
-      buffers.update(kConfiguredMax, std::as_bytes(std::span(data)), true);
+  auto beyond = buffers.reset(kConfiguredMax, std::as_bytes(std::span(data)));
   ASSERT_FALSE(beyond.has_value());
   EXPECT_EQ(beyond.error().code(),
             SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput);
@@ -317,10 +300,9 @@ TEST(HashBuffersTest, ConfiguredBufferLimitIsEnforced)
   // The same call a limit of 2 refused is admitted at a larger limit.
   HashBuffers larger(kConfiguredMax + 1);
   for (uint32_t i = 0; i < kConfiguredMax; i++) {
-    ASSERT_TRUE(larger.update(i, std::as_bytes(std::span(data)), true));
+    ASSERT_TRUE(larger.reset(i, std::as_bytes(std::span(data))));
   }
-  EXPECT_TRUE(
-      larger.update(kConfiguredMax, std::as_bytes(std::span(data)), true));
+  EXPECT_TRUE(larger.reset(kConfiguredMax, std::as_bytes(std::span(data))));
 }
 
 } // namespace hogd

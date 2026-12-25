@@ -24,12 +24,8 @@ HashBuffers::finalize(uint32_t index)
 }
 
 SyscallStatus<void>
-HashBuffers::update(uint32_t index, std::span<const std::byte> data, bool reset)
+HashBuffers::reset(uint32_t index, std::span<const std::byte> data)
 {
-  if (!reset) {
-    return update_existing_stream(index, data);
-  }
-
   // Each lookup costs a keyed SipHash24 of the index, so hash it once: below
   // the cap try_emplace both finds and inserts; at the cap only an existing
   // slot can be reset.
@@ -64,7 +60,7 @@ HashBuffers::copy(uint32_t src_index, uint32_t dst_index)
   if (src_index == dst_index) {
     return {};
   }
-  // Hash dst_index once, as in update(). A rehash inside try_emplace
+  // Hash dst_index once, as in reset(). A rehash inside try_emplace
   // invalidates iterators but not references to elements, so the copy source
   // stays valid while the new node is constructed from it.
   const Stream &src_stream = src->second;
@@ -84,8 +80,7 @@ HashBuffers::copy(uint32_t src_index, uint32_t dst_index)
 }
 
 SyscallStatus<void>
-HashBuffers::update_existing_stream(uint32_t index,
-                                    std::span<const std::byte> data)
+HashBuffers::update(uint32_t index, std::span<const std::byte> data)
 {
   auto it = streams_.find(index);
   if (it == streams_.end()) {
