@@ -240,8 +240,7 @@ TEST(Deserialize, VectorTooLarge)
   // valid encoding for a vector of length 2
   std::vector<uint8_t> input = {0x00, 0x00, 0x00, 0x02};
   input.insert(input.end(), {0, 1, 2, 3, 4, 5, 6, 7});
-  // LengthError not BadInput: see comment at serialize.h line 724
-  EXPECT_THROW(deserialize(&vec, BufView(input)), x23::XdrLengthError);
+  EXPECT_THROW(deserialize(&vec, BufView(input)), x23::XdrBadInput);
 }
 
 TEST(Deserialize, CxsVectorTooLarge)
@@ -771,12 +770,11 @@ TEST(Deserialize, BufViewSerializesLikeCalldata)
 // A vector of a zero-wire-size element (here an empty XDR struct) consumes no
 // input per element, so the per-element decode never runs short of input; the
 // only bound on the count is the vector's own maximum.  For a *bounded* such
-// vector the decoder's bounded reserve plus Vec::check_size still rejects a
-// count past the maximum (XdrLengthError) rather than materializing empty
-// elements until std::bad_alloc.  (An unbounded such vector has no wire-derived
-// limit; that case is contained at the SRPC boundary, which converts the
-// allocator failure into an error reply instead of crossing its noexcept input
-// boundary.)
+// vector the decoder rejects a count past the maximum (XdrBadInput) rather
+// than materializing empty elements until std::bad_alloc.  (An unbounded such
+// vector has no wire-derived limit; that case is contained at the SRPC
+// boundary, which converts the allocator failure into an error reply instead of
+// crossing its noexcept input boundary.)
 TEST(Deserialize, ZeroWireBoundedVectorRejectsOverflow)
 {
   static_assert(detail::xdr_size_bounds<std::tuple<>>().max_ == 0,
@@ -784,7 +782,7 @@ TEST(Deserialize, ZeroWireBoundedVectorRejectsOverflow)
   x23::Vec<std::tuple<>, 8> vec;
   uint8_t input[] = {0xff, 0xff, 0xff, 0xff}; // count 0xffffffff >> max_size 8
   EXPECT_THROW(x23::deserialize(&vec, x23::BufView(input, sizeof(input))),
-               x23::XdrLengthError);
+               x23::XdrBadInput);
 }
 
 // Same for the CXS decode pathway (a Vec<tuple<>> serializes to just its
@@ -898,7 +896,7 @@ TEST(Deserialize, VectorAllocatorSlackBypassesMaxSize)
 
   // The wire count is one past the vector's generated bound, so the decode has
   // to be rejected.  It currently succeeds and yields size() == max_size() + 1.
-  EXPECT_THROW(deserialize(&vec, BufView(input)), x23::XdrLengthError);
+  EXPECT_THROW(deserialize(&vec, BufView(input)), x23::XdrBadInput);
   EXPECT_LE(vec.size(), vec.max_size());
 }
 

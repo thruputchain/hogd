@@ -1373,8 +1373,7 @@ TEST_F(StrictIndexerTest, HistoryPagesFailClosedOnStoredRecordCorruption)
       const auto count = x23::serialize(uint32_t{kMaxEventsPerTransaction + 1});
       std::ranges::copy(count, encoded_log.begin() + count_offset);
       TxEventLog decoded;
-      EXPECT_THROW(x23::deserialize(&decoded, encoded_log),
-                   x23::XdrLengthError);
+      EXPECT_THROW(x23::deserialize(&decoded, encoded_log), x23::XdrBadInput);
     }
     stored.append(reinterpret_cast<const char *>(encoded_body.data()),
                   encoded_body.size());
