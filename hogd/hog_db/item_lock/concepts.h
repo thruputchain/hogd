@@ -8,6 +8,7 @@
 #include "db_conflict.hh"
 #include "hogd/base/network_config_params.h"
 #include "hogd/base/types.h"
+#include "hogd/container/merkle/allocator.h"
 #include "hogd/hog_db/hog_db_dao.h"
 #include "hogd/hog_db/hog_types.h"
 #include "hogd/hog_db/status.h"
@@ -25,9 +26,9 @@ class ChangeSet;
 struct LockContext {
   LockContext(HogDbDAO *dao, BlockHeight block_height, const ItemKey &key,
               const StorageCostModel *cost_model,
-              const NetworkConfigParams *params)
+              const NetworkConfigParams *params, ValueArena *arena = nullptr)
     : dao(dao), block_height(block_height), key(key), cost_model(cost_model),
-      params(params)
+      params(params), arena(arena)
   {}
 
   HogDbDAO *dao;
@@ -46,6 +47,10 @@ struct LockContext {
   // here before returning kConflict (#2759). Wired from InvokeTX through
   // BlockTX::lock/modify_lock.
   std::optional<DbConflictCode> *conflict_reason = nullptr;
+
+  // Where committed lock state keeps memory for as long as the block's lock
+  // map lasts (ConcurrentMap::value_arena()). Only a commit's context has one.
+  ValueArena *arena;
 
   // Code hashes whose refcounts the transaction's commit bumps. Each points
   // into a committed NewDeploymentLock, which lasts until the block closes.

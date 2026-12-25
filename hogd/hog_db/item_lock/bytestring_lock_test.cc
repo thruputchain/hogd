@@ -41,7 +41,8 @@ make_dummy_context()
 
 TEST(BytestringLockTest, BasicUsage)
 {
-  BytestringLock lock(make_owning_span({0, 1, 2, 3}));
+  BytestringLock lock(Bytes(make_owning_span({0, 1, 2, 3})),
+                      make_dummy_context());
 
   Bytes match(make_owning_span({0, 1, 2, 3}));
   Bytes nomatch(make_owning_span({4, 5, 6, 7}));
@@ -63,7 +64,8 @@ TEST(BytestringLockTest, BasicUsage)
 
 TEST(BytestringLockTest, CommitCost)
 {
-  BytestringLock lock(make_owning_span({0, 1, 2, 3}));
+  BytestringLock lock(Bytes(make_owning_span({0, 1, 2, 3})),
+                      make_dummy_context());
 
   Bytes item1(make_owning_span({0, 1, 2, 3}));
 

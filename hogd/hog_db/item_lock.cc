@@ -45,6 +45,15 @@ snapshot_cost_transform(int128_t local_cost, int128_t snapshot_cost,
   return std::max<int128_t>(local_cost - snapshot_cost, 0);
 }
 
+// Lock contents that move what they own into the block's arena on the lock's
+// first commit (see BytestringLock::copy_for_publication() and publish()).
+template<typename Contents>
+concept publishes_on_commit =
+    requires(Contents &contents, const typename Contents::change_type &change,
+             const LockContext &ctx) {
+      contents.publish(Contents::copy_for_publication(change, ctx));
+    };
+
 } // namespace
 
 HogDbStatus<int128_t>
@@ -147,8 +156,28 @@ try {
     did_finalize = true;
   }
   else {
-    auto old_state =
-        lock_state_.exchange(kFinalized, std::memory_order_acq_rel);
+    auto old_state = std::visit(
+        [&](auto &contents) -> uint32_t {
+          using contents_t = std::decay_t<decltype(contents)>;
+          if constexpr (publishes_on_commit<contents_t>) {
+            if (lock_state_.load(std::memory_order_acquire) == kUncommitted) {
+              auto const *inner =
+                  change.get_inner<typename contents_t::change_type>();
+              CHECK_PTR(inner);
+              auto committed = contents_t::copy_for_publication(*inner, ctx);
+              // Freed after lock_ is released.
+              decltype(contents.publish(committed)) released;
+              std::unique_lock<x23::TestLock> ul(lock_);
+              if (lock_state_.load(std::memory_order_relaxed) == kUncommitted) {
+                released = contents.publish(committed);
+              }
+              return lock_state_.exchange(kFinalized,
+                                          std::memory_order_acq_rel);
+            }
+          }
+          return lock_state_.exchange(kFinalized, std::memory_order_acq_rel);
+        },
+        lock_contents_);
     CHECK_NE(old_state, kFinalizedPermamentExclusiveLock);
     did_finalize = (old_state == kUncommitted);
   }
@@ -507,8 +536,7 @@ ItemLock::set_exclusive_lock(std::unique_lock<x23::TestLock> const &ul)
 }
 
 void
-ItemLock::prepare_lock_contents(const ItemChange *after,
-                                const LockContext & /*ctx*/,
+ItemLock::prepare_lock_contents(const ItemChange *after, const LockContext &ctx,
                                 std::unique_lock<x23::TestLock> const &ul)
 {
   CHECK((pending_refcount_ == 0 &&
@@ -520,7 +548,9 @@ ItemLock::prepare_lock_contents(const ItemChange *after,
   CHECK(ul.owns_lock());
 
   if (after->is_bytes()) {
-    lock_contents_.emplace<BytestringLock>(after->to_bytes());
+    auto const *bytes = after->get_inner<Bytes>();
+    CHECK_PTR(bytes);
+    lock_contents_.emplace<BytestringLock>(*bytes, ctx);
     return;
   }
 
