@@ -11,6 +11,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <stop_token>
 #include <string>
@@ -495,7 +496,15 @@ Database::write_snapshot(const std::string &path, uint64_t begin_lsn,
   // overwritten that should be part of the snapshot, it triggers
   // this callback to stuff a copy of the item in the snapshot's
   // disk-bound loglets.
-  map_.register_mutation_cb(add_item_to_snapshot);
+  // A failed copy aborts the snapshot below; the put() or remove() goes on.
+  map_.register_mutation_cb(
+      [&add_item_to_snapshot, &copy_failed](ItemHeader *item) {
+        try {
+          add_item_to_snapshot(item);
+        } catch (const std::bad_alloc &) {
+          copy_failed.store(true, std::memory_order_release);
+        }
+      });
 
   // disk writer and map are now set up, so unblock sync_and_snapshot()
   // so it can return to the user and they can resume db operations,

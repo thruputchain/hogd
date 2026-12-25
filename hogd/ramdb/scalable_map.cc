@@ -10,6 +10,7 @@
 #include <bit>
 #include <cassert>
 #include <cstddef>
+#include <exception>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -207,8 +208,7 @@ ScalableMap::put(std::span<const std::byte> key, uint8_t type,
       // ongoing snapshot, make sure the snapshot gets a copy of the item.
       // This must be done under the bucket lock because we must ensure the
       // snapshotter doesn't copy an old value for this key into the snapshot.
-      if (mutation_cb_)
-        mutation_cb_(*bu);
+      notify_mutation(ul, *bu);
 
       // Is the item size unchanged? Update in place.
       if ((*bu)->get_value().size() == val.size()) {
@@ -253,8 +253,7 @@ ScalableMap::remove(std::span<const std::byte> key)
     if ((*bu)->get_key() == key) {
       // See comment in put(). Forwards the item to an ongoing snapshot
       // that should include it before removing it.
-      if (mutation_cb_)
-        mutation_cb_(*bu);
+      notify_mutation(ul, *bu);
 
       unlink(bu);
       counter_dec(cnt);
@@ -431,6 +430,25 @@ ScalableMap::modify_locked(
     }
   }
   return false;
+}
+
+// panic() is not noexcept; a throw while it formats still terminates.
+// NOLINTNEXTLINE(bugprone-exception-escape)
+void
+ScalableMap::notify_mutation(
+    [[maybe_unused]] const std::unique_lock<std::mutex> &bucket_lock,
+    ItemHeader *item) noexcept
+{
+  assert(bucket_lock.owns_lock());
+  if (!mutation_cb_)
+    return;
+  try {
+    mutation_cb_(item);
+  } catch (const std::exception &e) {
+    panic("mutation callback threw after the log append: {}", e.what());
+  } catch (...) {
+    panic("mutation callback threw after the log append");
+  }
 }
 
 void
