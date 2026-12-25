@@ -893,12 +893,12 @@ struct Deserializer
         std::min<uint32_t>(size, 0x1'0000 / sizeof(typename X::value_type)));
     if (!Safe ||
         unsafe_ok(xdr_size_bounds<typename X::value_type>().zero_to(size)))
-      for (size_t i = 0; i < size; ++i) {
+      for (; size; --size) {
         x.resize_uninitialized(x.size() + 1);
         go<false>(x.back());
       }
     else
-      for (size_t i = 0; i < size; ++i) {
+      for (; size; --size) {
         x.resize_uninitialized(x.size() + 1);
         go<true>(x.back());
       }
