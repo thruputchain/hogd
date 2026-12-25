@@ -45,6 +45,7 @@
 #include "hogd/base/daemon_process_test.h"
 #include "hogd/base/log.h"
 #include "hogd/base/network_hash.h"
+#include "hogd/base/rpc_message_size.h"
 #include "hogd/base/rpc_server.h"
 #include "hogd/base/string.h"
 #include "hogd/base/test.h"
@@ -1134,6 +1135,27 @@ TEST(Mempool, SubmitUnvetted)
   server.mempool_coord_rpc().schedulercoord_submit_unvetted(
       t_to_parallel_batch(SignedTransactionBatch{txs[0]})())();
   EXPECT_EQ(server.mempool_coord_rpc().scheduler()->size(), 1UL);
+}
+
+// The submit cap leaves exactly the room a re-segmented notify grows by.
+TEST(Mempool, SubmitRpcCapLeavesRoomForResegmentedNotify)
+{
+  fib_client_t fib_client(MempoolTestInfra::kAccountAddresses[0]);
+  const SignedTransaction tx = generate_unsigned_txs(fib_client, 1)[0];
+  SignedTransactionBatch txs;
+  ParallelSignedTransactionBatch one_segment;
+  for (size_t i = 0; i < kNumThreadsForParallelBatch; i++) {
+    txs.push_back(tx);
+    one_segment.xdr += x23::serialize(tx);
+  }
+  one_segment.segment_bytes = {static_cast<uint32_t>(one_segment.xdr.size())};
+  one_segment.segment_tokens = {static_cast<uint32_t>(txs.size())};
+
+  const ParallelSignedTransactionBatch notify = t_to_parallel_batch(txs)();
+  ASSERT_EQ(notify.segment_tokens.size(), kNumThreadsForParallelBatch);
+  ASSERT_EQ(notify.xdr, one_segment.xdr);
+  EXPECT_EQ(x23::serialize(notify).size() - x23::serialize(one_segment).size(),
+            kBulkRpcMaxMessageSize - kMempoolSubmitRpcMaxMessageSize);
 }
 
 // This submits duplicate txs at the same block height, which tests that the

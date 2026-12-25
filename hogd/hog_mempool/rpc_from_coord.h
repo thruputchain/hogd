@@ -63,6 +63,12 @@
 
 namespace hogd {
 
+// Re-segmenting for the coordinator's bulk link adds a [uint32] per extra
+// segment to [segment_bytes] and [segment_tokens]; leave that room.
+inline constexpr size_t kMempoolSubmitRpcMaxMessageSize =
+    kBulkRpcMaxMessageSize -
+    (2 * sizeof(uint32_t) * (kNumThreadsForParallelBatch - 1));
+
 // The mempool accepts transactions from the coordinator along with block
 // nomination and validation requests.
 class MempoolCoordinatorRpc {
