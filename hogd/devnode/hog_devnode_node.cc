@@ -21,6 +21,7 @@
 #include <sys/socket.h>
 #include <system_error>
 #include <thread>
+#include <type_traits>
 #include <utility>
 
 #include "auth_card.hh"
@@ -186,175 +187,199 @@ build_data_dir_metadata_json(LocalBootstrapConfig const &config)
   return buffer;
 }
 
-std::string
+std::unexpected<std::string>
+io_error(std::string_view operation, Errno const &error)
+{
+  return std::unexpected(std::format("{} failed: {}", operation, error));
+}
+
+std::expected<std::string, std::string>
 read_metadata_file(std::filesystem::path const &path)
 {
   std::error_code ec;
   if (!std::filesystem::is_regular_file(path, ec)) {
     if (ec) {
-      throw std::runtime_error(
+      return std::unexpected(
           std::format("could not inspect hog-devnode data metadata '{}': {}",
                       path.string(), ec.message()));
     }
-    throw std::runtime_error(
+    return std::unexpected(
         std::format("hog-devnode data metadata file is missing: {}",
                     path.string()));
   }
 
   const std::uintmax_t size = std::filesystem::file_size(path, ec);
   if (ec) {
-    throw std::runtime_error(
+    return std::unexpected(
         std::format("could not size hog-devnode data metadata '{}': {}",
                     path.string(), ec.message()));
   }
   if (size > kMaxDataDirMetadataBytes) {
-    throw std::runtime_error(
+    return std::unexpected(
         std::format("hog-devnode data metadata exceeds {} bytes",
                     kMaxDataDirMetadataBytes));
   }
 
-  File file = require_io(File::open(path.string(),
-                                    O_RDONLY), // NOLINT(misc-include-cleaner)
-                         "open hog-devnode data metadata");
+  ErrnoStatus<File> file =
+      File::open(path.string(), O_RDONLY); // NOLINT(misc-include-cleaner)
+  if (!file) {
+    return io_error("open hog-devnode data metadata", file.error());
+  }
 
   std::string bytes(size, '\0');
   std::span<std::byte> remaining = std::as_writable_bytes(std::span(bytes));
   while (!remaining.empty()) {
-    std::size_t count =
-        require_io(file.read(remaining), "read hog-devnode data metadata");
-    if (count == 0) {
+    ErrnoStatus<std::size_t> count = file->read(remaining);
+    if (!count) {
+      return io_error("read hog-devnode data metadata", count.error());
+    }
+    if (*count == 0) {
       break;
     }
-    remaining = remaining.subspan(count);
+    remaining = remaining.subspan(*count);
   }
   bytes.resize(bytes.size() - remaining.size());
   return bytes;
 }
 
-const json::Value &
+std::expected<const json::Value *, std::string>
 require_object_field(const json::Value &parent, std::string_view key,
                      std::string_view context)
 {
   const json::Value *field = parent.find(key);
   if (field == nullptr) {
-    throw std::runtime_error(
+    return std::unexpected(
         std::format("hog-devnode data metadata missing {}.{}", context, key));
   }
   if (field->type() != json::Value::Type::kObject) {
-    throw std::runtime_error(
+    return std::unexpected(
         std::format("hog-devnode data metadata field {}.{} is not an object",
                     context, key));
   }
-  return *field;
+  return field;
 }
 
-std::string_view
+std::expected<std::string_view, std::string>
 require_string_field(const json::Value &parent, std::string_view key,
                      std::string_view context)
 {
   const json::Value *field = parent.find(key);
   if (field == nullptr) {
-    throw std::runtime_error(
+    return std::unexpected(
         std::format("hog-devnode data metadata missing {}.{}", context, key));
   }
   std::optional<std::string_view> value = field->as_string();
   if (!value.has_value()) {
-    throw std::runtime_error(
+    return std::unexpected(
         std::format("hog-devnode data metadata field {}.{} is not a string",
                     context, key));
   }
   return *value;
 }
 
-std::int64_t
+std::expected<std::int64_t, std::string>
 require_integer_field(const json::Value &parent, std::string_view key,
                       std::string_view context)
 {
   const json::Value *field = parent.find(key);
   if (field == nullptr) {
-    throw std::runtime_error(
+    return std::unexpected(
         std::format("hog-devnode data metadata missing {}.{}", context, key));
   }
   std::optional<std::int64_t> value = field->as_integer();
   if (!value.has_value()) {
-    throw std::runtime_error(
+    return std::unexpected(
         std::format("hog-devnode data metadata field {}.{} is not an integer",
                     context, key));
   }
   return *value;
 }
 
-void
+std::expected<void, std::string>
 require_string_value(std::string_view actual, std::string_view expected,
                      std::string_view field)
 {
   if (actual != expected) {
-    throw std::runtime_error(std::format(
+    return std::unexpected(std::format(
         "unsupported hog-devnode data metadata {} '{}', expected '{}'", field,
         actual, expected));
   }
+  return {};
 }
 
-LocalBootstrapConfig
+std::expected<LocalBootstrapConfig, std::string>
 parse_data_dir_metadata(std::string_view bytes)
 {
   std::expected<json::Value, json::ParseError> parsed = json::parse(bytes);
   if (!parsed.has_value()) {
-    throw std::runtime_error(
+    return std::unexpected(
         std::format("hog-devnode data metadata JSON parse failed at {}: {}",
                     parsed.error().offset, parsed.error().message));
   }
   if (parsed->type() != json::Value::Type::kObject) {
-    throw std::runtime_error("hog-devnode data metadata root is not an object");
+    return std::unexpected<std::string>(
+        "hog-devnode data metadata root is not an object");
   }
 
-  const std::int64_t schema_version =
+  std::expected<std::int64_t, std::string> schema_version =
       require_integer_field(*parsed, "schemaVersion", "root");
-  if (schema_version >= 1 && schema_version <= 4) {
-    throw std::runtime_error(
+  if (!schema_version) {
+    return std::unexpected(std::move(schema_version.error()));
+  }
+  if (*schema_version >= 1 && *schema_version <= 4) {
+    return std::unexpected<std::string>(
         "hog-devnode data metadata uses legacy bootstrap accounts or "
         "identifier encoding; use the "
         "original "
         "runtime for this data directory or choose a new data directory");
   }
-  if (schema_version != 5) {
-    throw std::runtime_error(std::format(
+  if (*schema_version != 5) {
+    return std::unexpected(std::format(
         "unsupported hog-devnode data metadata schemaVersion {}, expected 5",
-        schema_version));
+        *schema_version));
   }
   std::set<std::string_view> root_fields;
   for (auto const &[name, unused] : parsed->as_object()) {
     if ((name != "schemaVersion" && name != "kind" &&
          name != "bootstrapConfig") ||
         !root_fields.insert(name).second) {
-      throw std::runtime_error(
+      return std::unexpected(
           std::format("unknown or duplicate data metadata field '{}'", name));
     }
   }
-  require_string_value(require_string_field(*parsed, "kind", "root"),
-                       "hog-devnode-data", "kind");
+  std::expected<std::string_view, std::string> kind =
+      require_string_field(*parsed, "kind", "root");
+  if (!kind) {
+    return std::unexpected(std::move(kind.error()));
+  }
+  if (auto supported = require_string_value(*kind, "hog-devnode-data", "kind");
+      !supported) {
+    return std::unexpected(std::move(supported.error()));
+  }
 
-  const json::Value &config_json =
+  std::expected<const json::Value *, std::string> config_json =
       require_object_field(*parsed, "bootstrapConfig", "root");
+  if (!config_json) {
+    return std::unexpected(std::move(config_json.error()));
+  }
   std::set<std::string_view> config_fields;
-  for (auto const &[name, unused] : config_json.as_object()) {
+  for (auto const &[name, unused] : (*config_json)->as_object()) {
     if ((name != "bootstrapFaucet" && name != "bootstrapAccounts" &&
          name != "networkConfigOverrides") ||
         !config_fields.insert(name).second) {
-      throw std::runtime_error(
+      return std::unexpected(
           std::format("unknown bootstrapConfig field '{}'", name));
     }
   }
-  auto allocations = parse_local_bootstrap_accounts(config_json);
+  auto allocations = parse_local_bootstrap_accounts(**config_json);
   if (!allocations) {
-    throw std::runtime_error(
-        std::format("invalid hog-devnode data metadata: {}",
-                    allocations.error()));
+    return std::unexpected(std::format("invalid hog-devnode data metadata: {}",
+                                       allocations.error()));
   }
   LocalBootstrapConfig config = std::move(*allocations);
-  if (const auto *overrides = config_json.find("networkConfigOverrides")) {
+  if (const auto *overrides = (*config_json)->find("networkConfigOverrides")) {
     if (overrides->type() != json::Value::Type::kObject) {
-      throw std::runtime_error(
+      return std::unexpected<std::string>(
           "data metadata networkConfigOverrides must be an object");
     }
     // The override parser bounds each value by its parameter's width.
@@ -367,52 +392,54 @@ parse_data_dir_metadata(std::string_view bytes)
         raw = std::string(*text);
       }
       else {
-        throw std::runtime_error("data metadata network override must be a "
-                                 "non-negative integer or decimal string");
+        return std::unexpected<std::string>(
+            "data metadata network override must be a "
+            "non-negative integer or decimal string");
       }
       if (auto added = add_local_network_config_override(
               config.network_config_overrides, std::format("{}={}", name, raw));
           !added) {
-        throw std::runtime_error(added.error());
+        return std::unexpected(std::move(added.error()));
       }
     }
   }
   return config;
 }
 
-void
+std::expected<void, std::string>
 require_matching_bootstrap_config(LocalBootstrapConfig const &persisted,
                                   LocalBootstrapConfig const &requested)
 {
   if (persisted.faucet_public_key != requested.faucet_public_key ||
       persisted.accounts != requested.accounts) {
-    throw std::runtime_error(
+    return std::unexpected<std::string>(
         "hog-devnode data dir was initialized with different bootstrap "
         "accounts; "
         "reuse the original public allocations or choose a new data directory");
   }
   if (persisted.network_config_overrides !=
       requested.network_config_overrides) {
-    throw std::runtime_error(
+    return std::unexpected<std::string>(
         "hog-devnode data dir was initialized with different --network-config "
         "overrides; reuse the original overrides or choose a fresh data "
         "directory");
   }
+  return {};
 }
 
-void
+std::expected<void, std::string>
 preflight_data_dir_metadata(
     std::optional<std::filesystem::path> const &data_dir,
     LocalBootstrapConfig const &requested_config)
 {
   if (!data_dir.has_value()) {
-    return;
+    return {};
   }
   std::error_code ec;
   const std::filesystem::path path = metadata_path(*data_dir);
   if (!std::filesystem::exists(path, ec)) {
     if (ec) {
-      throw std::runtime_error(std::format(
+      return std::unexpected(std::format(
           "could not inspect hog-devnode data dir metadata '{}': {}",
           path.string(), ec.message()));
     }
@@ -422,27 +449,41 @@ preflight_data_dir_metadata(
       const auto subsystem = *data_dir / name;
       if (!std::filesystem::exists(subsystem, ec)) {
         if (ec) {
-          throw std::runtime_error(
+          return std::unexpected(
               std::format("could not inspect data directory: {}",
                           ec.message()));
         }
         continue;
       }
-      for (const auto &entry :
-           std::filesystem::recursive_directory_iterator(subsystem)) {
-        if (!entry.is_directory()) {
-          throw std::runtime_error(
+      std::filesystem::recursive_directory_iterator entry(subsystem, ec);
+      while (!ec && entry != std::filesystem::recursive_directory_iterator()) {
+        if (!entry->is_directory(ec) && !ec) {
+          return std::unexpected<std::string>(
               "hog-devnode data directory has persisted state but no bootstrap "
               "metadata; "
               "use the original runtime or choose a new data directory");
         }
+        if (!ec) {
+          entry.increment(ec);
+        }
+      }
+      if (ec) {
+        return std::unexpected(
+            std::format("could not inspect data directory: {}", ec.message()));
       }
     }
-    return;
+    return {};
   }
-  LocalBootstrapConfig persisted_config =
-      parse_data_dir_metadata(read_metadata_file(path));
-  require_matching_bootstrap_config(persisted_config, requested_config);
+  std::expected<std::string, std::string> bytes = read_metadata_file(path);
+  if (!bytes) {
+    return std::unexpected(std::move(bytes.error()));
+  }
+  std::expected<LocalBootstrapConfig, std::string> persisted_config =
+      parse_data_dir_metadata(*bytes);
+  if (!persisted_config) {
+    return std::unexpected(std::move(persisted_config.error()));
+  }
+  return require_matching_bootstrap_config(*persisted_config, requested_config);
 }
 
 void
@@ -492,19 +533,19 @@ ramdb_reserve_failure_message(std::size_t ramdb_bytes, std::string_view detail)
 // run_ramdb_open translates the std::system_error that the Database
 // constructor throws when the ramdb arena mmap is refused (ENOMEM under the
 // kernel's overcommit accounting) into an actionable startup error. Other
-// system errors pass through unchanged.
+// system errors keep their own message.
 template<typename Fn>
-auto
+std::expected<std::invoke_result_t<Fn>, std::string>
 run_ramdb_open(std::size_t ramdb_bytes, Fn &&fn)
 {
   try {
     return fn();
   } catch (const std::system_error &e) {
     if (e.code() == std::errc::not_enough_memory) {
-      throw std::runtime_error(
+      return std::unexpected(
           ramdb_reserve_failure_message(ramdb_bytes, e.code().message()));
     }
-    throw;
+    return std::unexpected<std::string>(e.what());
   }
 }
 
@@ -512,29 +553,20 @@ run_ramdb_open(std::size_t ramdb_bytes, Fn &&fn)
 
 HogDevnodeNode::HogDevnodeNode(
     std::string bind_host, std::uint16_t requested_scheduler_port,
-    HogDevnodeDirectories directories,
-    LocalBootstrapConfig const &bootstrap_config,
+    HogDevnodeDirectories directories, HogDbDAO db,
+    LocalBootstrapConfig bootstrap_config,
     std::optional<std::filesystem::path> const &data_dir,
-    NetworkHash network_hash, std::size_t ramdb_bytes,
-    RamdbBackend storage_engine)
+    NetworkHash network_hash)
   : bind_host_(std::move(bind_host)), network_hash_(network_hash),
-    data_dir_(data_dir), bootstrap_config_(bootstrap_config),
-    ramdb_bytes_(ramdb_bytes), storage_engine_(storage_engine),
-    dirs_(std::move(directories)), opened_db_([this] {
-      // Reject incompatible bootstrap intent before opening or migrating any
-      // persisted chain state.
-      preflight_data_dir_metadata(data_dir_, bootstrap_config_);
-      return open_db_backend();
-    }()),
-    event_ctx_(dirs_.event.directory()), event_sched_server_(event_ctx_),
-    event_exec_server_(event_ctx_), event_indexer_server_(event_ctx_)
+    data_dir_(data_dir), bootstrap_config_(std::move(bootstrap_config)),
+    dirs_(std::move(directories)), event_ctx_(dirs_.event.directory()),
+    event_sched_server_(event_ctx_), event_exec_server_(event_ctx_),
+    event_indexer_server_(event_ctx_)
 {
   try {
     // A composed devnode exclusively owns the process-wide registration
     // namespace, so discard stale in-process state before startup.
     Registration::registration().clear();
-    HogDbDAO db = std::move(*opened_db_);
-    opened_db_.reset();
 
     // Genesis bootstrap payloads can be larger than the transport default.
     mempool_coord_server_->max_message_size_ = kDevRpcMaxMessageSize;
@@ -660,11 +692,9 @@ HogDevnodeNode::HogDevnodeNode(
       start_indexer_pull();
       register_executor_with_mempool();
       maybe_inject_post_executor_failure();
-      bootstrap_config_ = validate_recovered_data_dir(bootstrap_config);
       load_recovered_bootstrap_metadata(bootstrap_config_);
     }
     else {
-      bootstrap_config_ = validate_fresh_data_dir(bootstrap_config);
       write_data_dir_metadata();
       materialize_bootstrap_accounts(bootstrap_config_)();
     }
@@ -884,54 +914,6 @@ HogDevnodeNode::start_indexer_pull()
   indexer_pull_controller_->wait_until_caught_up();
 }
 
-LocalBootstrapConfig
-HogDevnodeNode::validate_fresh_data_dir(
-    LocalBootstrapConfig const &requested_config) const
-{
-  if (!data_dir_.has_value()) {
-    return requested_config;
-  }
-  std::error_code ec;
-  if (std::filesystem::exists(metadata_path(*data_dir_), ec)) {
-    LocalBootstrapConfig persisted_config =
-        parse_data_dir_metadata(read_metadata_file(metadata_path(*data_dir_)));
-    require_matching_bootstrap_config(persisted_config, requested_config);
-    return persisted_config;
-  }
-  if (ec) {
-    throw std::runtime_error(
-        std::format("could not inspect hog-devnode data dir metadata '{}': {}",
-                    metadata_path(*data_dir_).string(), ec.message()));
-  }
-  return requested_config;
-}
-
-LocalBootstrapConfig
-HogDevnodeNode::validate_recovered_data_dir(
-    LocalBootstrapConfig const &requested_config)
-{
-  if (!data_dir_.has_value()) {
-    return requested_config;
-  }
-
-  std::error_code ec;
-  if (!std::filesystem::exists(metadata_path(*data_dir_), ec)) {
-    if (ec) {
-      throw std::runtime_error(std::format(
-          "could not inspect hog-devnode data dir metadata '{}': {}",
-          metadata_path(*data_dir_).string(), ec.message()));
-    }
-    throw std::runtime_error(
-        "hog-devnode data dir has committed chain state but no bootstrap "
-        "metadata; use the original runtime or choose a new data directory");
-  }
-
-  LocalBootstrapConfig persisted_config =
-      parse_data_dir_metadata(read_metadata_file(metadata_path(*data_dir_)));
-  require_matching_bootstrap_config(persisted_config, requested_config);
-  return persisted_config;
-}
-
 void
 HogDevnodeNode::write_data_dir_metadata() const
 {
@@ -1068,54 +1050,74 @@ HogDevnodeNode::refresh_bootstrap_account_balances()
   }
 }
 
-HogDbDAO
-HogDevnodeNode::open_db_backend() const
+std::expected<HogDbDAO, std::string>
+HogDevnodeNode::open_storage(
+    HogDevnodeDirectories const &dirs,
+    std::optional<std::filesystem::path> const &data_dir,
+    LocalBootstrapConfig const &bootstrap_config,
+    NetworkHash const &network_hash, std::size_t ramdb_bytes,
+    RamdbBackend storage_engine)
 {
-  info("devnode storage engine: {}", RustRamdb::backend_name(storage_engine_));
-  RustRamdb::warn_if_unbounded_memory(storage_engine_, ramdb_bytes_);
-
-  HogDbStatus<RAMDB> ramdb = run_ramdb_open(ramdb_bytes_, [&] {
-    return RAMDB::open_writable(dirs_.db.directory(), ramdb_bytes_, 0,
-                                kDiskLogFileThreshold, storage_engine_);
-  });
-  if (!ramdb.has_value()) {
-    ramdb.error().raise("ramdb open failed for '{}'", dirs_.db.directory());
+  // Reject incompatible bootstrap intent before opening or migrating any
+  // persisted chain state.
+  if (auto compatible = preflight_data_dir_metadata(data_dir, bootstrap_config);
+      !compatible) {
+    return std::unexpected(std::move(compatible.error()));
   }
 
-  HogDbDAO db(std::move(*ramdb));
+  info("devnode storage engine: {}", RustRamdb::backend_name(storage_engine));
+  RustRamdb::warn_if_unbounded_memory(storage_engine, ramdb_bytes);
+
+  std::expected<HogDbStatus<RAMDB>, std::string> ramdb =
+      run_ramdb_open(ramdb_bytes, [&] {
+        return RAMDB::open_writable(dirs.db.directory(), ramdb_bytes, 0,
+                                    kDiskLogFileThreshold, storage_engine);
+      });
+  if (!ramdb) {
+    return std::unexpected(std::move(ramdb.error()));
+  }
+  if (!ramdb->has_value()) {
+    return std::unexpected(std::format("ramdb open failed for '{}': {}",
+                                       dirs.db.directory(),
+                                       ramdb->error().error_code().message()));
+  }
+
+  HogDbDAO db(std::move(**ramdb));
   HogDbStatus<DbTip> recovered_tip = db.read_dbtip();
   if (!recovered_tip && recovered_tip.error().code() != HogDbCode::kNotFound) {
-    throw std::runtime_error(std::format("failed to read recovered DbTip: {}",
-                                         recovered_tip.error()));
+    return std::unexpected(std::format("failed to read recovered DbTip: {}",
+                                       recovered_tip.error()));
   }
 
   StorageLongHash full_hash = db.compute_full_db_hash();
   if (!recovered_tip) {
     if (full_hash != StorageLongHash{}) {
-      throw std::runtime_error("recovered database has state but no DbTip");
+      return std::unexpected<std::string>(
+          "recovered database has state but no DbTip");
     }
     return db;
   }
   if (full_hash != recovered_tip->storage_long_hash) {
-    throw std::runtime_error(
+    return std::unexpected<std::string>(
         "recovered database storage hash does not match DbTip");
   }
   if (RPCContext::has_committed_tip(*recovered_tip) &&
-      recovered_tip->value.proposal_header.network_hash != network_hash_) {
-    throw std::runtime_error(std::format(
+      recovered_tip->value.proposal_header.network_hash != network_hash) {
+    return std::unexpected(std::format(
         "unsupported hog-devnode data directory: recovered chain network "
         "hash {} does not match requested network hash {}",
         format_network_hash(recovered_tip->value.proposal_header.network_hash),
-        format_network_hash(network_hash_)));
+        format_network_hash(network_hash)));
   }
   HogDbStatus<StorageCostModel> cost_model = db.read_cost_model();
   if (!cost_model) {
-    throw std::runtime_error(
+    return std::unexpected(
         std::format("failed to read recovered cost model: {}",
                     cost_model.error()));
   }
   if (!StartupValidation::tip_is_servable(db, *recovered_tip, *cost_model)) {
-    throw std::runtime_error("recovered DbTip failed startup validation");
+    return std::unexpected<std::string>(
+        "recovered DbTip failed startup validation");
   }
   return db;
 }

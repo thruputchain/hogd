@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <expected>
 #include <filesystem>
 #include <memory>
 #include <optional>
@@ -46,14 +47,22 @@ public:
   // RAMDB maps this capacity but does not consume it as steady-state RSS.
   static constexpr std::size_t kDefaultRamDbBytes = 15UL * 1024 * 1024 * 1024;
 
+  // Checks the data dir's bootstrap metadata against [bootstrap_config], then
+  // opens and validates the persisted HogDB, before any service starts.
+  static std::expected<HogDbDAO, std::string>
+  open_storage(HogDevnodeDirectories const &dirs,
+               std::optional<std::filesystem::path> const &data_dir,
+               LocalBootstrapConfig const &bootstrap_config,
+               NetworkHash const &network_hash, std::size_t ramdb_bytes,
+               RamdbBackend storage_engine);
+
+  // [db] comes from open_storage().
   HogDevnodeNode(
       std::string bind_host, std::uint16_t requested_scheduler_port,
-      HogDevnodeDirectories directories,
-      LocalBootstrapConfig const &bootstrap_config,
+      HogDevnodeDirectories directories, HogDbDAO db,
+      LocalBootstrapConfig bootstrap_config,
       std::optional<std::filesystem::path> const &data_dir = std::nullopt,
-      NetworkHash network_hash = {},
-      std::size_t ramdb_bytes = kDefaultRamDbBytes,
-      RamdbBackend storage_engine = RustRamdb::default_backend());
+      NetworkHash network_hash = {});
   ~HogDevnodeNode();
 
   HogDevnodeNode(HogDevnodeNode const &) = delete;
@@ -104,7 +113,6 @@ private:
   // ONC RPC single-fragment record limit; x23 cannot frame a larger message.
   static constexpr std::size_t kDevRpcMaxMessageSize = 0x7fffffff;
 
-  HogDbDAO open_db_backend() const;
   void init_db_backend(HogDbDAO db,
                        std::unique_ptr<sched_db_client_t> sched_db_client);
   void init_indexer_backend();
@@ -118,10 +126,6 @@ private:
   void register_auth_with_mempool();
   void register_executor_with_mempool();
   x23::Async<void> register_coordinator_with_mempool();
-  LocalBootstrapConfig
-  validate_fresh_data_dir(LocalBootstrapConfig const &requested_config) const;
-  LocalBootstrapConfig
-  validate_recovered_data_dir(LocalBootstrapConfig const &requested_config);
   void write_data_dir_metadata() const;
   void load_recovered_bootstrap_metadata(LocalBootstrapConfig const &config);
   x23::Async<void>
@@ -135,8 +139,6 @@ private:
   const NetworkHash network_hash_;
   std::optional<std::filesystem::path> data_dir_;
   LocalBootstrapConfig bootstrap_config_;
-  const std::size_t ramdb_bytes_;
-  const RamdbBackend storage_engine_;
   GenesisConfiguration genesis_configuration_;
   std::vector<BootstrapAccountMetadata> bootstrap_accounts_;
   bool recovered_existing_chain_ = false;
@@ -144,9 +146,6 @@ private:
   // Declaration order matters: event_ctx_ borrows dirs_.event.directory(),
   // and the event RPC servers below borrow event_ctx_.
   HogDevnodeDirectories dirs_;
-  // Validate persistent HogDb before constructing runtime services. A corrupt
-  // DbTip must not unwind partially constructed RPC/executor lifetimes.
-  std::optional<HogDbDAO> opened_db_;
   std::unique_ptr<IndexDB> indexer_db_;
   // Declaration order matters: the indexer services below borrow
   // indexer_failure_cache_ by reference, so it must be declared before (and
