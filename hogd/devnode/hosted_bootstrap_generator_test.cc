@@ -650,6 +650,27 @@ TEST(HostedBootstrapGenerator, WriteArtifactRejectsExistingEmptyFile)
       write_hosted_bootstrap_artifact(config, genesis, metadata).has_value());
 }
 
+// A directory opens but fails to read; libstdc++'s ifstream threw there.
+TEST(HostedBootstrapGenerator, WriteArtifactRejectsDirectoryOutputPath)
+{
+  std::filesystem::path dir = unique_test_dir("directory");
+  Defer cleanup([&] {
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+  });
+  std::filesystem::path genesis = dir / "genesis.json";
+  std::filesystem::create_directories(genesis);
+
+  HostedBootstrapGeneratorConfig config;
+  config.bootstrap_config.count = 1;
+
+  auto written =
+      write_hosted_bootstrap_artifact(config, genesis, dir / "metadata.json");
+  ASSERT_FALSE(written.has_value());
+  EXPECT_NE(written.error().find(genesis.string()), std::string::npos)
+      << written.error();
+}
+
 TEST(HostedBootstrapGenerator, WriteArtifactDoesNotClobberTmpLikeOutputPath)
 {
   std::filesystem::path dir = unique_test_dir("tmp-collision");

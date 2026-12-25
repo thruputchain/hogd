@@ -12,9 +12,6 @@
 #include <fcntl.h>
 #include <filesystem>
 #include <format>
-#include <fstream>
-#include <ios>
-#include <iterator>
 #include <limits>
 #include <optional>
 #include <span>
@@ -312,6 +309,12 @@ build_metadata_json(HostedBootstrapGeneratorConfig const &config,
   return buffer;
 }
 
+std::unexpected<std::string>
+io_error(std::string_view operation, Errno const &error)
+{
+  return std::unexpected(std::format("{} failed: {}", operation, error));
+}
+
 std::expected<std::optional<std::string>, std::string>
 read_file_if_exists(std::filesystem::path const &path)
 {
@@ -324,18 +327,25 @@ read_file_if_exists(std::filesystem::path const &path)
   if (!exists) {
     return std::nullopt;
   }
-  std::ifstream input(path, std::ios::binary);
-  if (!input) {
+  ErrnoStatus<File> file = File::open(path.string(), O_RDONLY | O_CLOEXEC);
+  if (!file) {
     return std::unexpected(std::format("failed to open {}", path.string()));
   }
-  return std::string(std::istreambuf_iterator<char>(input),
-                     std::istreambuf_iterator<char>());
-}
-
-std::unexpected<std::string>
-io_error(std::string_view operation, Errno const &error)
-{
-  return std::unexpected(std::format("{} failed: {}", operation, error));
+  // A directory opens but fails to read, so read errors are reported too.
+  std::string contents;
+  for (;;) {
+    const std::size_t size = contents.size();
+    contents.resize(size + 4096);
+    const ErrnoStatus<std::size_t> count =
+        file->read(std::as_writable_bytes(std::span(contents).subspan(size)));
+    if (!count) {
+      return io_error(std::format("read {}", path.string()), count.error());
+    }
+    contents.resize(size + *count);
+    if (*count == 0) {
+      return contents;
+    }
+  }
 }
 
 std::expected<void, std::string>
@@ -368,10 +378,7 @@ write_file_atomically(std::filesystem::path const &path,
     if (!count) {
       return io_error("write hosted bootstrap temp file", count.error());
     }
-    if (*count == 0) {
-      return std::unexpected<std::string>(
-          "write hosted bootstrap temp file wrote 0 bytes");
-    }
+    CHECK_NE(*count, 0U);
     remaining = remaining.subspan(*count);
   }
   if (auto synced = file->sync(); !synced) {
