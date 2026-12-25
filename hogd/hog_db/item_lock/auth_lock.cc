@@ -59,6 +59,15 @@ AuthLock::writes_row() const
   });
 }
 
+bool
+AuthLock::changes_auth_data() const
+{
+  if (!row_exists_) {
+    return writes_row();
+  }
+  return build_result(base_auth_data_.last_written_height) != base_auth_data_;
+}
+
 int128_t
 AuthLock::committed_cost(const StorageCostModel &cost_model) const
 {
