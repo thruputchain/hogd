@@ -3,6 +3,7 @@
 #include <cassert>
 #include <cstddef>
 #include <exception>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
@@ -162,7 +163,8 @@ public:
   [[nodiscard]] x23::MaybeAsync<SystemStatus<std::pair<InvokeResult, bool>>>
   finish_frame(
       InvokeStatus<void> result,
-      std::unique_ptr<InvocationFrameTrace> stashed_parent_trace) noexcept;
+      std::unique_ptr<InvocationFrameTrace> stashed_parent_trace,
+      GasAmount gas_remaining = std::numeric_limits<GasAmount>::max()) noexcept;
 
   InvocationFrameOutput get_most_recent_frame_output() const;
   TxEmissions get_most_recent_frame_emissions() const;
@@ -678,7 +680,8 @@ private:
   // allocation is what finish_frame() catches on its behalf.
   [[nodiscard]] x23::Async<SystemStatus<std::pair<InvokeResult, bool>>>
   finish_frame_impl(InvokeStatus<void> result,
-                    std::unique_ptr<InvocationFrameTrace> stashed_parent_trace);
+                    std::unique_ptr<InvocationFrameTrace> stashed_parent_trace,
+                    GasAmount gas_remaining);
 
   // Resolve the Runtime associated with the queried address.
   // Creates a new runtime if contract is deployed at
