@@ -3,12 +3,13 @@
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
+#include <expected>
 #include <format>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <set>
 #include <span>
-#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -28,16 +29,6 @@
 namespace hogd {
 
 namespace {
-
-ConfigParamID
-local_parameter_id(std::string_view name)
-{
-  if (const auto id = config_param_id(name)) {
-    return *id;
-  }
-  throw std::runtime_error(
-      std::format("unknown network configuration parameter '{}'", name));
-}
 
 SHA256Hash
 derive_labeled_hash(std::string_view seed, std::string_view label)
@@ -76,7 +67,7 @@ append_bootstrap_account(GenesisConfigurationBuilder &builder,
   };
 }
 
-BootstrapAccountArtifact
+std::expected<BootstrapAccountArtifact, std::string>
 finish_bootstrap_artifact(GenesisConfigurationBuilder &builder,
                           std::vector<BootstrapAccountMetadata> accounts,
                           NetworkHash const &network_hash,
@@ -86,7 +77,7 @@ finish_bootstrap_artifact(GenesisConfigurationBuilder &builder,
   auto initialization_txs =
       builder.try_make_genesis_ceremony_transactions(cost_model);
   if (!initialization_txs.has_value()) {
-    throw std::runtime_error(
+    return std::unexpected<std::string>(
         "bootstrap accounts and ceremony funding exceed the native token "
         "supply");
   }
@@ -101,32 +92,37 @@ finish_bootstrap_artifact(GenesisConfigurationBuilder &builder,
 
 } // namespace
 
-void
+std::expected<void, std::string>
 add_local_network_config_override(LocalNetworkConfigOverrides &overrides,
                                   std::string_view assignment)
 {
   const auto separator = assignment.find('=');
   if (separator == std::string_view::npos) {
-    throw std::runtime_error("--network-config expects NAME=VALUE");
+    return std::unexpected<std::string>("--network-config expects NAME=VALUE");
   }
   const auto name = assignment.substr(0, separator);
   const auto raw = assignment.substr(separator + 1);
-  const ConfigParamID id = local_parameter_id(name);
-  const std::uint64_t min_value = config_param_min_value(id);
-  const std::uint64_t max_value = config_param_max_value(id);
+  const std::optional<ConfigParamID> id = config_param_id(name);
+  if (!id.has_value()) {
+    return std::unexpected(
+        std::format("unknown network configuration parameter '{}'", name));
+  }
+  const std::uint64_t min_value = config_param_min_value(*id);
+  const std::uint64_t max_value = config_param_max_value(*id);
   std::uint64_t value = 0;
   const auto [end, error] =
       std::from_chars(raw.data(), raw.data() + raw.size(), value);
   if (error != std::errc{} || end != raw.data() + raw.size() ||
       value < min_value || value > max_value) {
-    throw std::runtime_error(std::format(
+    return std::unexpected(std::format(
         "network parameter '{}' requires a decimal value from {} to {}", name,
         min_value, max_value));
   }
   if (!overrides.emplace(std::string(name), value).second) {
-    throw std::runtime_error(
+    return std::unexpected(
         std::format("network parameter '{}' specified more than once", name));
   }
+  return {};
 }
 
 NetworkConfig
@@ -134,7 +130,10 @@ local_network_config(LocalNetworkConfigOverrides const &overrides)
 {
   auto config = stock_network_config();
   for (auto const &[name, value] : overrides) {
-    NetworkConfigParams::set_param(config, local_parameter_id(name), value);
+    const std::optional<ConfigParamID> id = config_param_id(name);
+    CHECK(id.has_value());
+    // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
+    NetworkConfigParams::set_param(config, *id, value);
   }
   return config;
 }
@@ -175,7 +174,7 @@ append_bootstrap_accounts(GenesisConfigurationBuilder &builder,
   return accounts;
 }
 
-BootstrapAccountArtifact
+std::expected<BootstrapAccountArtifact, std::string>
 build_local_bootstrap_account_artifact(LocalBootstrapConfig const &config,
                                        NetworkHash const &network_hash,
                                        StorageCostModel const &cost_model)

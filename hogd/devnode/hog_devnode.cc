@@ -510,8 +510,12 @@ parse_args(int argc, char *argv[])
       continue;
     }
     if (arg == "--network-config" && i + 1 < argc) {
-      hogd::add_local_network_config_override(network_config_overrides,
-                                              argv[++i]);
+      if (auto added =
+              hogd::add_local_network_config_override(network_config_overrides,
+                                                      argv[++i]);
+          !added) {
+        hogd::arg_error(added.error(), argv, usage);
+      }
       continue;
     }
     if (arg == "--bootstrap-manifest" && i + 1 < argc) {
@@ -578,14 +582,7 @@ main(int argc, char *argv[]) // NOLINT(bugprone-exception-escape)
   if (hogd::print_version_and_exit_if_requested(argc, argv)) {
     return EXIT_SUCCESS;
   }
-  HogDevnodeOptions options;
-  try {
-    options = parse_args(argc, argv);
-  } catch (const std::exception &error) {
-    std::println(stderr, "error: {}", error.what());
-    print_usage(stderr, argv);
-    return EXIT_FAILURE;
-  }
+  HogDevnodeOptions options = parse_args(argc, argv);
 
   // No binary hash: the readiness manifest already records version and commit,
   // and the tests spawn ~85 nodes per run that would each hash the executable.
