@@ -56,13 +56,14 @@ public:
                NetworkHash const &network_hash, std::size_t ramdb_bytes,
                RamdbBackend storage_engine);
 
-  // [db] comes from open_storage().
-  HogDevnodeNode(
-      std::string bind_host, std::uint16_t requested_scheduler_port,
-      HogDevnodeDirectories directories, HogDbDAO db,
-      LocalBootstrapConfig bootstrap_config,
-      std::optional<std::filesystem::path> const &data_dir = std::nullopt,
-      NetworkHash network_hash = {});
+  // Starts every service on [db], from open_storage(), then recovers or
+  // bootstraps the chain.
+  static std::expected<std::unique_ptr<HogDevnodeNode>, std::string>
+  start(std::string bind_host, std::uint16_t requested_scheduler_port,
+        HogDevnodeDirectories directories, HogDbDAO db,
+        LocalBootstrapConfig bootstrap_config,
+        std::optional<std::filesystem::path> const &data_dir,
+        NetworkHash network_hash);
   ~HogDevnodeNode();
 
   HogDevnodeNode(HogDevnodeNode const &) = delete;
@@ -113,27 +114,38 @@ private:
   // ONC RPC single-fragment record limit; x23 cannot frame a larger message.
   static constexpr std::size_t kDevRpcMaxMessageSize = 0x7fffffff;
 
-  void init_db_backend(HogDbDAO db,
-                       std::unique_ptr<sched_db_client_t> sched_db_client);
+  HogDevnodeNode(std::string bind_host, HogDevnodeDirectories directories,
+                 LocalBootstrapConfig bootstrap_config,
+                 std::optional<std::filesystem::path> const &data_dir,
+                 NetworkHash network_hash);
+
+  std::expected<void, std::string>
+  start_services(std::uint16_t requested_scheduler_port, HogDbDAO db);
+  std::expected<void, std::string>
+  init_db_backend(HogDbDAO db,
+                  std::unique_ptr<sched_db_client_t> sched_db_client);
   void init_indexer_backend();
   void start_indexer_servers();
-  void reconcile_event_outbox_with_recovered_tip();
-  void validate_event_outbox_against_recovered_tip() const;
-  void reconcile_indexer_with_recovered_tip();
+  std::expected<void, std::string> reconcile_event_outbox_with_recovered_tip();
+  std::expected<void, std::string>
+  validate_event_outbox_against_recovered_tip() const;
+  std::expected<void, std::string> reconcile_indexer_with_recovered_tip();
   void start_indexer_pull();
   void register_db_with_mempool();
   void register_event_with_mempool();
   void register_auth_with_mempool();
   void register_executor_with_mempool();
   x23::Async<void> register_coordinator_with_mempool();
-  void write_data_dir_metadata() const;
-  void load_recovered_bootstrap_metadata(LocalBootstrapConfig const &config);
-  x23::Async<void>
+  std::expected<void, std::string> write_data_dir_metadata() const;
+  std::expected<void, std::string>
+  load_recovered_bootstrap_metadata(LocalBootstrapConfig const &config);
+  x23::Async<std::expected<void, std::string>>
   materialize_bootstrap_accounts(LocalBootstrapConfig const &config);
-  x23::Async<void> initialize_fresh_event_outbox_origin();
+  x23::Async<std::expected<void, std::string>>
+  initialize_fresh_event_outbox_origin();
   void commit_initialization_batch(SignedTransactionBatch const &txs);
-  void refresh_bootstrap_account_balances();
-  void prepare_for_failed_construction() noexcept;
+  std::expected<void, std::string> refresh_bootstrap_account_balances();
+  void prepare_for_failed_start() noexcept;
 
   std::string bind_host_;
   const NetworkHash network_hash_;
@@ -142,6 +154,8 @@ private:
   GenesisConfiguration genesis_configuration_;
   std::vector<BootstrapAccountMetadata> bootstrap_accounts_;
   bool recovered_existing_chain_ = false;
+  // Set once start_services() succeeds; picks the destructor's teardown.
+  bool started_ = false;
 
   // Declaration order matters: event_ctx_ borrows dirs_.event.directory(),
   // and the event RPC servers below borrow event_ctx_.
@@ -180,9 +194,9 @@ private:
   // [mempool_auth_server_->impl()], so it must be declared first and would
   // otherwise be destroyed last -- after the coordinator -- letting an
   // in-flight callback race the coordinator's destructor. Hold it behind a
-  // pointer so failed-construction cleanup can disconnect the coordinator's
+  // pointer so failed-start cleanup can disconnect the coordinator's
   // callback and close this server before member destruction reaches the
-  // coordinator. See [prepare_for_failed_construction]. (The normal
+  // coordinator. See [prepare_for_failed_start]. (The normal
   // ~HogDevnodeNode path instead drains DB forwards via the subscription
   // manager in [ctx_.reset()] before the coordinator disconnects the callback
   // during member destruction.)
