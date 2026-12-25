@@ -3,7 +3,9 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <expected>
 #include <stop_token>
+#include <string>
 
 #include "hogd/base/rpc_client.h"
 #include "sched_coord.hh"
@@ -18,9 +20,11 @@ public:
     : scheduler_(scheduler)
   {}
 
-  std::size_t produce_block();
-  void run(std::chrono::steady_clock::time_point epoch,
-           std::chrono::milliseconds interval, const std::stop_token &stop);
+  // Errors name the scheduler call that failed.
+  std::expected<std::size_t, std::string> produce_block();
+  std::expected<void, std::string>
+  run(std::chrono::steady_clock::time_point epoch,
+      std::chrono::milliseconds interval, const std::stop_token &stop);
 
   std::uint64_t blocks() const { return blocks_; }
   std::uint64_t transactions() const { return transactions_; }
