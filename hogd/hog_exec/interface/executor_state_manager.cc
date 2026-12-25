@@ -8,6 +8,7 @@
 
 #include "exec_result.hh"
 #include "ffi_enums.hh"
+#include "hogd/base/coropoll.h"
 #include "hogd/base/log.h"
 #include "hogd/base/perthread_arc.h"
 #include "hogd/hog_exec/common/status.h"
@@ -47,7 +48,7 @@ ExecutorStateManager::open_block(BlockID new_block_id, ExecutionMode mode,
   if (!load_db_tip_res.has_value()) [[unlikely]] {
     error("Failed to load db tip for block {}: {}", new_block_id,
           load_db_tip_res.error());
-    recycle_snapshot_cache(std::move(snapshot_cache));
+    recycle_snapshot_cache(*free_snapshot_caches_, std::move(snapshot_cache));
     co_return ExecResult::ExecResultSystemError;
   }
 
@@ -55,7 +56,7 @@ ExecutorStateManager::open_block(BlockID new_block_id, ExecutionMode mode,
   auto open_res = co_await event_server_proxy_.open_block(new_block_id);
   if (!open_res.has_value()) [[unlikely]] {
     error("Failed to notify event server of block open: {}", new_block_id);
-    recycle_snapshot_cache(std::move(snapshot_cache));
+    recycle_snapshot_cache(*free_snapshot_caches_, std::move(snapshot_cache));
     co_return ExecResult::ExecResultSystemError;
   }
 
@@ -189,14 +190,18 @@ ExecutorStateManager::gc_executor_context(BlockID block_id)
     active_blocks_.erase(it);
   }
 
-  // The block is gone from active_blocks_ and nothing else holds its cache, so
-  // freeing what it loaded holds up no other block.
+  // Nothing else holds the block's cache now. A pool worker frees what it
+  // loaded, so the caller's reply does not wait for that.
   CHECK(snapshot_cache != nullptr);
-  const auto recycle_start = std::chrono::steady_clock::now();
-  recycle_snapshot_cache(std::move(snapshot_cache));
-  const std::chrono::duration<double> recycle_seconds =
-      std::chrono::steady_clock::now() - recycle_start;
-  snapshot_cache_reset_seconds_metric.record(recycle_seconds.count());
+  default_threadpool().spawn(
+      [free_caches = free_snapshot_caches_,
+       snapshot_cache = std::move(snapshot_cache)]() mutable {
+        const auto recycle_start = std::chrono::steady_clock::now();
+        recycle_snapshot_cache(*free_caches, std::move(snapshot_cache));
+        const std::chrono::duration<double> recycle_seconds =
+            std::chrono::steady_clock::now() - recycle_start;
+        snapshot_cache_reset_seconds_metric.record(recycle_seconds.count());
+      });
 
   // Abandon here is working-as-intended: this drain runs after close_block()
   // has been sent, so a straggler emit rejected with BadBlockID is expected.
@@ -215,14 +220,14 @@ ExecutorStateManager::gc_executor_context(BlockID block_id)
 
 void
 ExecutorStateManager::recycle_snapshot_cache(
+    FreeSnapshotCaches &free_caches,
     std::unique_ptr<StorageSnapshotCache> snapshot_cache)
 {
   CHECK(snapshot_cache != nullptr);
   // NOLINTNEXTLINE(readability-ambiguous-smartptr-reset-call)
   snapshot_cache->reset();
 
-  if (auto pool = free_snapshot_caches_.take();
-      pool->size() < kMaxCachedSnapshotCaches) {
+  if (auto pool = free_caches.take(); pool->size() < kMaxCachedSnapshotCaches) {
     pool->emplace_back(std::move(snapshot_cache));
   }
 }
@@ -232,7 +237,7 @@ ExecutorStateManager::get_snapshot_cache(
     BlockID block_id, BlockExecutionContext const &block_execution)
 {
   std::unique_ptr<StorageSnapshotCache> out;
-  if (auto pool = free_snapshot_caches_.take(); !pool->empty()) {
+  if (auto pool = free_snapshot_caches_->take(); !pool->empty()) {
     out = std::move(pool->back());
     pool->pop_back();
   }

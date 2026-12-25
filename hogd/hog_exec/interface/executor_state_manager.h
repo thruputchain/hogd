@@ -63,10 +63,14 @@ private:
 
   PerThreadARC<ExecutorContext> *get_executor_context_slow(BlockID block_id);
 
-  // Resets the cache, freeing each entry the block loaded, and keeps it for a
-  // later block. Must not run under active_blocks_lock_.
-  void
-  recycle_snapshot_cache(std::unique_ptr<StorageSnapshotCache> snapshot_cache);
+  using FreeSnapshotCaches =
+      x23::MVar<std::vector<std::unique_ptr<StorageSnapshotCache>>>;
+
+  // Resets the cache, freeing each entry the block loaded, and keeps it in
+  // [free_caches] for a later block. Must not run under active_blocks_lock_.
+  static void
+  recycle_snapshot_cache(FreeSnapshotCaches &free_caches,
+                         std::unique_ptr<StorageSnapshotCache> snapshot_cache);
   // A cache for [block_id]: a recycled one if any is free, else a new one.
   std::unique_ptr<StorageSnapshotCache>
   get_snapshot_cache(BlockID block_id,
@@ -96,10 +100,10 @@ private:
 
   std::unordered_map<BlockID, ActiveBlock> active_blocks_;
   constexpr static size_t kMaxCachedSnapshotCaches = 16;
-  // Not under active_blocks_lock_, so a cache can be returned without
-  // queueing behind block opens.
-  x23::MVar<std::vector<std::unique_ptr<StorageSnapshotCache>>>
-      free_snapshot_caches_;
+  // Not under active_blocks_lock_, so returning a cache does not queue behind
+  // block opens. Shared: a pool worker can return one after this is destroyed.
+  std::shared_ptr<FreeSnapshotCaches> free_snapshot_caches_ =
+      std::make_shared<FreeSnapshotCaches>();
 
   PerThreadARCCache<BlockID, ExecutorContext> context_cache_;
 
