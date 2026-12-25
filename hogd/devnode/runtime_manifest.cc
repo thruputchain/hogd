@@ -18,6 +18,7 @@
 #include "hogd/base/cleanup.h"
 #include "hogd/base/io.h"
 #include "hogd/base/json.h"
+#include "hogd/base/log.h"
 #include "hogd/base/network.h"
 #include "hogd/base/status.h"
 #include "hogd/base/types.h"
@@ -221,10 +222,7 @@ write_manifest_atomically(std::filesystem::path const &path,
     if (!count) {
       return io_error("write runtime manifest temp file", count.error());
     }
-    if (*count == 0) {
-      return std::unexpected<std::string>(
-          "write runtime manifest temp file wrote 0 bytes");
-    }
+    CHECK_NE(*count, 0U);
     remaining = remaining.subspan(*count);
   }
   if (auto synced = file->sync(); !synced) {
