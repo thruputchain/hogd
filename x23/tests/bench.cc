@@ -48,6 +48,24 @@ BENCHMARK(deserialize_xdr<std::tuple<>>);
 BENCHMARK(deserialize_xdr<fix_4>);
 BENCHMARK(deserialize_xdr<fix_4_100>);
 BENCHMARK(deserialize_xdr<u_4_12>);
+BENCHMARK(deserialize_xdr<x23::Vec<std::uint32_t, 64>>);
+
+// A full bounded vector, the case the decoder's length check guards.
+template<x23::is_xdr_type X>
+void
+deserialize_full_vec(benchmark::State &state)
+{
+  X x;
+  x.resize(x.max_size());
+  x23::Buf b = x23::serialize(x);
+  for (auto _ : state) {
+    benchmark::DoNotOptimize(b);
+    x23::deserialize(&x, b);
+    benchmark::DoNotOptimize(x);
+  }
+}
+BENCHMARK(deserialize_full_vec<x23::Vec<std::uint32_t, 64>>);
+BENCHMARK(deserialize_full_vec<x23::Vec<fix_4, 100>>);
 
 void
 serialize_cxs_integers(benchmark::State &state)
