@@ -5,6 +5,7 @@
 
 #include <gtest/gtest.h>
 
+#include "death_test.h"
 #include "tests/xdrtest.hh"
 #include "x23/serialize.h"
 
@@ -70,7 +71,7 @@ TEST(Serialize, InvalidUnionIsRejected)
   uunion value;
   union_set_discriminant(value, 99U);
   ASSERT_FALSE(union_valid(value));
-  EXPECT_THROW(serialize(value), XdrBadUnionAccess);
+  X23_EXPECT_DEATH(serialize(value), "invalid discriminant 99");
 }
 
 TEST(Deserialize, InvalidBooleanAndTrailingData)

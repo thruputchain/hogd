@@ -154,8 +154,6 @@ IndexerPullController::pull_tx_failures(event_indexer_client_t &client)
     return true;
   } catch (const x23::XdrBadInput &e) {
     panic("malformed indexer tx-failure pull reply: {}", e.what());
-  } catch (const x23::XdrLengthError &e) {
-    panic("malformed indexer tx-failure pull reply: {}", e.what());
   } catch (const x23::XdrException &e) {
     if (!stopping_.load(std::memory_order_acquire)) {
       warn("indexer tx-failure pull transport failed: {}", e.what());
@@ -333,8 +331,6 @@ IndexerPullController::run(const std::stop_token &stop)
       }
       panic("event rejected indexer pull RPC: {}", e.what());
     } catch (const x23::XdrBadInput &e) {
-      panic("malformed indexer pull reply: {}", e.what());
-    } catch (const x23::XdrLengthError &e) {
       panic("malformed indexer pull reply: {}", e.what());
     } catch (const x23::XdrException &e) {
       if (stopping_.load(std::memory_order_acquire)) {

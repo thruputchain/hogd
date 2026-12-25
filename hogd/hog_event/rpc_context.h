@@ -130,6 +130,8 @@ public:
     outbox_sync_test_hook_ = std::move(hook);
   }
   static constexpr size_t kMaxTxFailureNotices = 256;
+  static_assert(kMaxTxFailureNotices <=
+                IndexerTxFailureNoticeBatch::max_size());
 
 private:
   enum class BlockOperation { kOpening, kClosing, kCommitting, kAbandoning };

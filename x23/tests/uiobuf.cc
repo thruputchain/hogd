@@ -11,6 +11,8 @@
 #include <ranges>
 #include <utility>
 
+#include "death_test.h"
+
 #include <x23/cleanup.h>
 #include <x23/debug.h>
 #include <x23/err.h>
@@ -355,7 +357,7 @@ TEST(VecQ, SwapPreservesOffsets)
   EXPECT_EQ(a.front(), 5);
   EXPECT_EQ(a.at(0), 5);
   EXPECT_EQ(std::as_const(a)[0], 5);
-  EXPECT_THROW(a.at(1), std::out_of_range);
+  X23_EXPECT_DEATH(a.at(1), "at\\(1\\) exceeds size 1");
   EXPECT_EQ(*b.begin(), 3);
 }
 

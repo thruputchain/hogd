@@ -52,7 +52,6 @@
 #include <memory>
 #include <ranges>
 #include <span>
-#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -82,10 +81,6 @@ struct XdrException : std::exception {
   {}
 
   const char *what() const noexcept override { return what_.c_str(); }
-};
-
-struct XdrLengthError : XdrException {
-  using XdrException::XdrException;
 };
 
 namespace detail {
@@ -446,8 +441,7 @@ public:
   constexpr decltype(auto) at(this auto &&self, size_type i)
   {
     if (i >= self.size())
-      throw std::out_of_range(std::format("at({}) exceeds size {} in {} Vec", i,
-                                          self.size(), tname()));
+      panic("at({}) exceeds size {} in {} Vec", i, self.size(), tname());
     return (self.data()[i]);
   }
   constexpr decltype(auto) operator[](this auto &&self, size_type i) noexcept
@@ -617,9 +611,8 @@ public:
     size_type rsz = std::ranges::size(rg);
     size_type nsz = size() + rsz;
     if (nsz < rsz) [[unlikely]]
-      throw XdrLengthError{std::format("Cannot append_range {} elements in "
-                                       "Vec<{}, {}> of size {}",
-                                       rsz, tname(), max_size(), size())};
+      panic("Cannot append_range {} elements in Vec<{}, {}> of size {}", rsz,
+            tname(), max_size(), size());
     // In case we are appending ourselves, reserve space first, then
     // reacquire iterators that may have been invalidated.
     reserve(nsz);
@@ -863,8 +856,7 @@ protected:
   constexpr void check_size(size_type n)
   {
     if (n > max_size()) [[unlikely]]
-      throw XdrLengthError{std::format("{} exceeds max size in Vec<{}, {}>", n,
-                                       tname(), max_size())};
+      panic("{} exceeds max size in Vec<{}, {}>", n, tname(), max_size());
   }
 };
 

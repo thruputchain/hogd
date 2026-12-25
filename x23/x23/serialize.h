@@ -346,9 +346,8 @@ struct Serializer {
   template<is_xdr_union X> void operator()(const X &u)
   {
     if (!union_valid(u)) [[unlikely]]
-      throw XdrBadUnionAccess(
-          "Attempt to serialize {} with invalid discriminant {}",
-          xdr_meta<X>::type_name, get<0>(u));
+      panic("Attempt to serialize {} with invalid discriminant {}",
+            xdr_meta<X>::type_name, get<0>(u));
     put32(uint32_t(get<0>(u)));
     union_visit_arm(*this, u);
   }

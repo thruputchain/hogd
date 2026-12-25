@@ -34,12 +34,7 @@ template<> struct Serializer<SerializationFormat::kTxs> {
   template<typename... Args>
   static std::optional<Calldata> serialize(Args const &...args)
   {
-    try {
-      return x23::serialize(args...);
-    } catch (const x23::XdrException &e) {
-      trace("TXS Serialize failed: {}", e.what());
-      return std::nullopt;
-    }
+    return x23::serialize(args...);
   }
 
   template<typename... Args>
