@@ -4,7 +4,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
-#include <exception>
+#include <expected>
 #include <filesystem>
 #include <format>
 #include <optional>
@@ -239,30 +239,30 @@ main(int argc, char *argv[]) // NOLINT(bugprone-exception-escape)
     return ret;
   }
 
-  try {
-    hogd::set_contract_artifact_directories(
-        options.contract_artifact_directories);
-    if (options.coordinator_out) {
-      if (options.genesis_out || options.metadata_out) {
-        hogd::arg_error(
-            "--coordinator-out replaces --genesis-out and --metadata-out", argv,
-            usage);
-      }
-      options.config.write_coordinator_genesis(*options.coordinator_out);
-    }
-    else if (options.genesis_out && options.metadata_out) {
-      hogd::write_hosted_bootstrap_artifact(options.config,
-                                            *options.genesis_out,
-                                            *options.metadata_out);
-    }
-    else {
+  hogd::set_contract_artifact_directories(
+      options.contract_artifact_directories);
+  std::expected<void, std::string> generated;
+  if (options.coordinator_out) {
+    if (options.genesis_out || options.metadata_out) {
       hogd::arg_error(
-          "specify --coordinator-out or both --genesis-out and --metadata-out",
-          argv, usage);
+          "--coordinator-out replaces --genesis-out and --metadata-out", argv,
+          usage);
     }
-    return EXIT_SUCCESS;
-  } catch (const std::exception &error) {
-    hogd::error("hog-hosted-bootstrap generate failed: {}", error.what());
+    generated =
+        options.config.write_coordinator_genesis(*options.coordinator_out);
+  }
+  else if (options.genesis_out && options.metadata_out) {
+    generated = hogd::write_hosted_bootstrap_artifact(
+        options.config, *options.genesis_out, *options.metadata_out);
+  }
+  else {
+    hogd::arg_error(
+        "specify --coordinator-out or both --genesis-out and --metadata-out",
+        argv, usage);
+  }
+  if (!generated) {
+    hogd::error("hog-hosted-bootstrap generate failed: {}", generated.error());
     return EXIT_FAILURE;
   }
+  return EXIT_SUCCESS;
 }

@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <expected>
 #include <fcntl.h>
 #include <filesystem>
 #include <format>
@@ -17,7 +18,6 @@
 #include <limits>
 #include <optional>
 #include <span>
-#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <sys/types.h>
@@ -312,13 +312,13 @@ build_metadata_json(HostedBootstrapGeneratorConfig const &config,
   return buffer;
 }
 
-std::optional<std::string>
+std::expected<std::optional<std::string>, std::string>
 read_file_if_exists(std::filesystem::path const &path)
 {
   std::error_code ec;
   const bool exists = std::filesystem::exists(path, ec);
   if (ec) {
-    throw std::runtime_error(
+    return std::unexpected(
         std::format("could not inspect '{}': {}", path.string(), ec.message()));
   }
   if (!exists) {
@@ -326,37 +326,19 @@ read_file_if_exists(std::filesystem::path const &path)
   }
   std::ifstream input(path, std::ios::binary);
   if (!input) {
-    throw std::runtime_error(std::format("failed to open {}", path.string()));
+    return std::unexpected(std::format("failed to open {}", path.string()));
   }
   return std::string(std::istreambuf_iterator<char>(input),
                      std::istreambuf_iterator<char>());
 }
 
-[[noreturn]] void
-throw_io_error(std::string_view operation, Errno const &error)
+std::unexpected<std::string>
+io_error(std::string_view operation, Errno const &error)
 {
-  throw std::runtime_error(std::format("{} failed: {}", operation, error));
+  return std::unexpected(std::format("{} failed: {}", operation, error));
 }
 
-template<typename T>
-T
-require_io(ErrnoStatus<T> status, std::string_view operation)
-{
-  if (!status.has_value()) {
-    throw_io_error(operation, status.error());
-  }
-  return std::move(*status);
-}
-
-void
-require_io(ErrnoStatus<void> status, std::string_view operation)
-{
-  if (!status.has_value()) {
-    throw_io_error(operation, status.error());
-  }
-}
-
-void
+std::expected<void, std::string>
 write_file_atomically(std::filesystem::path const &path,
                       std::string_view contents, mode_t mode)
 {
@@ -365,61 +347,80 @@ write_file_atomically(std::filesystem::path const &path,
     parent = ".";
   }
 
-  Directory dir = require_io(Directory::open(parent.string(), /*create=*/false),
-                             "open hosted bootstrap output directory");
+  ErrnoStatus<Directory> dir =
+      Directory::open(parent.string(), /*create=*/false);
+  if (!dir) {
+    return io_error("open hosted bootstrap output directory", dir.error());
+  }
   const std::string filename = path.filename().string();
   const std::string tmp_filename = unique_temp_filename(filename);
-  Defer cleanup_tmp([&] { std::ignore = dir.unlink(tmp_filename); });
-  File file =
-      require_io(dir.openat(tmp_filename, kHostedBootstrapTempOpenFlags, mode),
-                 "open hosted bootstrap temp file");
+  Defer cleanup_tmp([&] { std::ignore = dir->unlink(tmp_filename); });
+  ErrnoStatus<File> file =
+      dir->openat(tmp_filename, kHostedBootstrapTempOpenFlags, mode);
+  if (!file) {
+    return io_error("open hosted bootstrap temp file", file.error());
+  }
 
   std::span<const std::byte> remaining =
       std::as_bytes(std::span(contents.data(), contents.size()));
   while (!remaining.empty()) {
-    const std::size_t count =
-        require_io(file.write(remaining), "write hosted bootstrap temp file");
-    if (count == 0) {
-      throw std::runtime_error(
+    const ErrnoStatus<std::size_t> count = file->write(remaining);
+    if (!count) {
+      return io_error("write hosted bootstrap temp file", count.error());
+    }
+    if (*count == 0) {
+      return std::unexpected<std::string>(
           "write hosted bootstrap temp file wrote 0 bytes");
     }
-    remaining = remaining.subspan(count);
+    remaining = remaining.subspan(*count);
   }
-  require_io(file.sync(), "fsync hosted bootstrap temp file");
-  require_io(file.close(), "close hosted bootstrap temp file");
-  require_io(dir.rename(tmp_filename, filename),
-             "rename hosted bootstrap file");
-  require_io(dir.sync(), "fsync hosted bootstrap output directory");
+  if (auto synced = file->sync(); !synced) {
+    return io_error("fsync hosted bootstrap temp file", synced.error());
+  }
+  if (auto closed = file->close(); !closed) {
+    return io_error("close hosted bootstrap temp file", closed.error());
+  }
+  if (auto moved = dir->rename(tmp_filename, filename); !moved) {
+    return io_error("rename hosted bootstrap file", moved.error());
+  }
+  if (auto synced = dir->sync(); !synced) {
+    return io_error("fsync hosted bootstrap output directory", synced.error());
+  }
+  return {};
 }
 
-void
+std::expected<void, std::string>
 write_file_if_absent_or_same(std::filesystem::path const &path,
                              std::string_view contents, mode_t mode)
 {
-  std::optional<std::string> existing = read_file_if_exists(path);
-  if (existing.has_value()) {
-    if (*existing != contents) {
-      throw std::runtime_error(std::format(
+  std::expected<std::optional<std::string>, std::string> existing =
+      read_file_if_exists(path);
+  if (!existing) {
+    return std::unexpected(std::move(existing.error()));
+  }
+  if (existing->has_value()) {
+    if (**existing != contents) {
+      return std::unexpected(std::format(
           "refusing to overwrite mismatched hosted bootstrap file: {}",
           path.string()));
     }
-    return;
+    return {};
   }
 
   std::error_code ec;
   if (!path.parent_path().empty()) {
     std::filesystem::create_directories(path.parent_path(), ec);
     if (ec) {
-      throw std::runtime_error(
+      return std::unexpected(
           std::format("could not create directory '{}': {}",
                       path.parent_path().string(), ec.message()));
     }
   }
 
-  write_file_atomically(path, contents, mode);
+  return write_file_atomically(path, contents, mode);
 }
 
-HostedBootstrapArtifact
+std::expected<HostedBootstrapArtifact, std::string>
 build_ceremony(HostedBootstrapGeneratorConfig const &config)
 {
   CHECK(!config.bootstrap_config.seed.empty());
@@ -432,18 +433,18 @@ build_ceremony(HostedBootstrapGeneratorConfig const &config)
   std::optional<HostedFaucetMetadata> faucet;
   if (config.faucet.has_value()) {
     if (config.faucet->storage_tokens == 0) {
-      throw std::runtime_error(
+      return std::unexpected<std::string>(
           "hosted bootstrap faucet tokens must be greater than zero");
     }
     if (std::ranges::all_of(config.faucet->public_key,
                             [](std::uint8_t byte) { return byte == 0; })) {
-      throw std::runtime_error(
+      return std::unexpected<std::string>(
           "hosted bootstrap faucet public key must not be all zeroes");
     }
     for (std::uint32_t index = 0; index < kMaxBootstrapAccounts; ++index) {
       if (derive_bootstrap_account_keypair(config.bootstrap_config.seed, index)
               .first == config.faucet->public_key) {
-        throw std::runtime_error(
+        return std::unexpected<std::string>(
             "hosted bootstrap faucet public key is derived from the published "
             "dev account seed");
       }
@@ -470,7 +471,7 @@ build_ceremony(HostedBootstrapGeneratorConfig const &config)
   auto initialization_txs =
       builder.try_make_genesis_ceremony_transactions(cost_model);
   if (!initialization_txs.has_value()) {
-    throw std::runtime_error(
+    return std::unexpected<std::string>(
         "hosted bootstrap accounts, faucet, and ceremony funding exceed the "
         "native token supply");
   }
@@ -488,50 +489,65 @@ build_ceremony(HostedBootstrapGeneratorConfig const &config)
 
 } // namespace
 
-void
+std::expected<void, std::string>
 HostedBootstrapGeneratorConfig::write_coordinator_genesis(
     std::filesystem::path const &path) const
 {
   const auto artifact = build_ceremony(*this);
-  write_file_if_absent_or_same(path,
-                               build_metadata_json(*this, artifact,
-                                                   HostedFormat::kCoordinator),
-                               0600);
+  if (!artifact) {
+    return std::unexpected(artifact.error());
+  }
+  return write_file_if_absent_or_same(
+      path, build_metadata_json(*this, *artifact, HostedFormat::kCoordinator),
+      0600);
 }
 
-HostedBootstrapArtifact
+std::expected<HostedBootstrapArtifact, std::string>
 build_hosted_bootstrap_artifact(HostedBootstrapGeneratorConfig const &config)
 {
   auto artifact = build_ceremony(config);
+  if (!artifact) {
+    return artifact;
+  }
   // Chuckd verifies a single-transaction ceremony commitment.
-  if (artifact.initialization_txs.size() != 1) {
-    throw std::runtime_error(
+  if (artifact->initialization_txs.size() != 1) {
+    return std::unexpected<std::string>(
         "hosted bootstrap allocations exceed the single-transaction ceremony "
         "limit; reduce the dev account count");
   }
-  artifact.genesis_json = build_genesis_json(artifact.genesis_configuration);
-  artifact.metadata_json =
-      build_metadata_json(config, artifact, HostedFormat::kChuckd);
+  artifact->genesis_json = build_genesis_json(artifact->genesis_configuration);
+  artifact->metadata_json =
+      build_metadata_json(config, *artifact, HostedFormat::kChuckd);
   return artifact;
 }
 
-void
+std::expected<void, std::string>
 write_hosted_bootstrap_artifact(HostedBootstrapGeneratorConfig const &config,
                                 std::filesystem::path const &genesis_out,
                                 std::filesystem::path const &metadata_out)
 {
   if (genesis_out.empty()) {
-    throw std::runtime_error("--genesis-out path must not be empty");
+    return std::unexpected<std::string>(
+        "--genesis-out path must not be empty");
   }
   if (metadata_out.empty()) {
-    throw std::runtime_error("--metadata-out path must not be empty");
+    return std::unexpected<std::string>(
+        "--metadata-out path must not be empty");
   }
 
-  HostedBootstrapArtifact artifact = build_hosted_bootstrap_artifact(config);
-  write_file_if_absent_or_same(genesis_out, artifact.genesis_json,
-                               kDefaultMode);
+  std::expected<HostedBootstrapArtifact, std::string> artifact =
+      build_hosted_bootstrap_artifact(config);
+  if (!artifact) {
+    return std::unexpected(std::move(artifact.error()));
+  }
+  if (auto written = write_file_if_absent_or_same(
+          genesis_out, artifact->genesis_json, kDefaultMode);
+      !written) {
+    return written;
+  }
   // Local Docker runs chuckd with the generator's group but a different uid.
-  write_file_if_absent_or_same(metadata_out, artifact.metadata_json, 0640);
+  return write_file_if_absent_or_same(metadata_out, artifact->metadata_json,
+                                      0640);
 }
 
 } // namespace hogd
