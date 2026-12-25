@@ -1,6 +1,5 @@
 #include <gtest/gtest.h>
 
-#include <cstdint>
 #include <print>
 #include <string>
 #include <string_view>
@@ -28,11 +27,6 @@ using namespace std::string_literals;
 class DirectBytestringTest : public ::testing::Test,
                              public NativeContractTestFramework {
 public:
-  DirectBytestringTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
   void SetUp() override { cost_model_ = get_default_cost_model(); }
 
   static auto make_addrkey(ContractAddress contract_addr, std::string_view key)
@@ -58,11 +52,6 @@ public:
 
     EXPECT_EQ(bal_int, bal_ref_int);
     EXPECT_EQ(bal_int, expected_balance);
-  }
-
-  auto make_new_per_tx_db_proxy()
-  {
-    return NativeContractTestFramework::make_new_per_tx_db_proxy(UINT64_MAX);
   }
 
   const StorageCostModel *cost_model_;
@@ -1885,8 +1874,9 @@ TEST_F(DirectBytestringTest, ConfiguredOutputLimitBoundsPush)
 }
 
 // Pins the push gate's boundary under the protocol default: exactly the budget
-// is pushed, one XDR word more is rejected. An off-by-one would abort
-// transactions other validators accept.
+// is pushed, one XDR word more is rejected. Beside the batch's length prefix
+// the push sends its root flag. An off-by-one would abort transactions other
+// validators accept.
 TEST_F(DirectBytestringTest, DeltaBatchFootprintCapExactBoundary)
 {
   constexpr size_t kWord = 4;
@@ -1897,7 +1887,7 @@ TEST_F(DirectBytestringTest, DeltaBatchFootprintCapExactBoundary)
   constexpr size_t kOverhead = kXdrMaxOf(std::type_identity<x23::rpc_msg>{}) +
                                kXdrMaxOf(std::type_identity<BlockID>{}) +
                                kXdrMaxOf(std::type_identity<TransactionID>{}) +
-                               kWord;
+                               (2 * kWord);
   constexpr size_t kBudget = kCap - kOverhead;
   constexpr size_t kFraming =
       kXdrMaxOf(std::type_identity<AddressAndKey>{}) +

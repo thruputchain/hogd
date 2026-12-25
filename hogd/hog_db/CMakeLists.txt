@@ -6,6 +6,7 @@ add_library(hog_db_objects OBJECT
   block_tx.cc
   change_set.cc
   block_id_manager.cc
+  contract_refcount.cc
   item_lock/auth_lock.cc
   item_lock/balance_lock.cc
   item_lock/bytestring_lock.cc
@@ -14,9 +15,11 @@ add_library(hog_db_objects OBJECT
   item_lock/new_contract_lock.cc
   item_lock/new_deployment_lock.cc
   item_lock/nnint128_lock.cc
+  item_lock/outbox_lock.cc
   item_lock/replay_cache_lock.cc
   item_lock/retrocausal_queue_lock.cc
   item_lock.cc
+  invariant_contract_refcount.cc
   invariant_native_token_age.cc
   invariant_native_token_conservation.cc
   invariant_shard_ownership.cc
@@ -24,14 +27,17 @@ add_library(hog_db_objects OBJECT
   item_change.cc
   hog_db_dao.cc
   native_token_age_reconciliation.cc
+  recover_to_height.cc
   rpc_context.cc
   rpc_from_auth.cc
   rpc_from_exec.cc
   rpc_from_gateway.cc
   rpc_from_sched.cc
+  rust_ramdb.cc
   startup_validation.cc
   status.cc
 )
+add_dependencies(hog_db_objects generate_ramdb_ffi_h)
 target_link_libraries(
   hog_db_objects
   hogd_interface
@@ -41,10 +47,12 @@ add_library(
   hog_db
   $<TARGET_OBJECTS:hog_db_objects>
 )
+add_dependencies(hog_db generate_ramdb_ffi_h)
 
 target_link_libraries(
   hog_db
   ramdb
+  unified_lib
   hogd
   metrics
   genesis
@@ -62,7 +70,7 @@ target_link_libraries(
   metrics
   http
 )
-add_dependencies(hog-db all_riscv_contracts)
+add_dependencies(hog-db core_riscv_contracts)
 
 if(BUILD_BENCHMARKS)
   # Build the hog_db_bench executable
@@ -82,6 +90,7 @@ add_executable(
   $<TARGET_OBJECTS:alloc_fault_test_support>
   auth_subscription_test.cc
   background_commit_worker_test.cc
+  commit_sync_boundary_test.cc
   db_tip_serving_test.cc
   genesis_config_validation_test.cc
   hog_db_test.cc
@@ -92,10 +101,12 @@ add_executable(
   item_lock/balance_lock_test.cc
   item_lock/bytestring_lock_test.cc
   item_lock/nnint128_lock_test.cc
+  item_lock/outbox_lock_test.cc
   item_lock/replay_cache_lock_test.cc
   item_lock/retrocausal_queue_lock_test.cc
   mock_authdb_rpc.cc
   permanent_exclusive_narrow_wai_test.cc
+  recover_to_height_test.cc
   recovery_tests.cc
   rpc_context_lifetime_test.cc
   rpc_from_exec_test.cc
@@ -115,3 +126,4 @@ add_dependencies(hog_db_test all_riscv_contracts)
 hogd_discover_tests(
   hog_db_test
 )
+

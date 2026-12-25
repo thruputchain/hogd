@@ -24,7 +24,7 @@ static_assert(std::is_trivially_copyable_v<ContractAddress>);
 template<typename T> struct FFIHelperType;
 
 template<> struct FFIHelperType<generated::PubkeyAccountPreimage> {
-  static std::optional<PubkeyAccountPreimage>
+  static PubkeyAccountPreimage
   to_cpp(generated::PubkeyAccountPreimage const &ffi_pubkey_account_preimage)
   {
     return PubkeyAccountPreimage{
@@ -68,13 +68,9 @@ template<> struct FFIHelperType<generated::AuthClaim> {
     case generated::AuthClaim::AuthClaim_kPubkeySignature:
     {
       auth_claim.claim_type(AuthClaimType::kPubkeySignature);
-      auto cpp_pubkey_preimage =
+      auth_claim.pubkey_preimage() =
           FFIHelperType<generated::PubkeyAccountPreimage>::to_cpp(
               ffi_auth_claim.k_pubkey_signature.pubkey_preimage);
-      if (!cpp_pubkey_preimage) {
-        return std::nullopt;
-      }
-      auth_claim.pubkey_preimage() = *cpp_pubkey_preimage;
       return auth_claim;
     }
     }

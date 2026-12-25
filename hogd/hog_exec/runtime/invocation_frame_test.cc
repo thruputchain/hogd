@@ -3,13 +3,12 @@
 #include <algorithm>
 #include <memory>
 #include <span>
-#include <string>
 #include <utility>
 #include <vector>
 
 #include "auth_token.hh"
+#include "event.hh"
 #include "ffi_enums.hh"
-#include "hog_exec_constants.hh"
 #include "hogd/base/network_config_params.h"
 #include "hogd/base/types.h"
 #include "hogd/hog_exec/common/status.h"
@@ -20,12 +19,12 @@
 #include "hogd/hog_exec/runtime/item/database_proxy.h"
 #include "hogd/hog_exec/runtime/item/item_view.h"
 #include "hogd/hog_exec/runtime/test_util/block_snapshot_server.h"
-#include "invoke_flag.hh"
 #include "rpc_types.hh"
 #include "storage_item.hh"
 #include "transaction.hh"
 #include "types.hh"
 #include "x23/serialize.h"
+#include "x23/vec.h"
 
 namespace hogd {
 
@@ -115,6 +114,37 @@ protected:
         stack.finish_frame(InvokeStatus<void>{}, execution_mode_data_)();
     ASSERT_TRUE(result.has_value());
     ASSERT_EQ(result.value().second, expect_revert);
+  }
+
+  // Ends the active frame with a fault, as a frame that runs out of gas does.
+  void fail_frame(InvocationFrameStack &stack)
+  {
+    stack.set_active_frame_return(
+        InvocationFrameOutput(InvocationFrameStatusCode::Fault));
+    auto result =
+        stack.finish_frame(InvokeError{InvokeErrorCode::Deterministic},
+                           execution_mode_data_)();
+    ASSERT_TRUE(result.has_value());
+    ASSERT_FALSE(result.value().first.result_.has_value());
+  }
+
+  // Logs an event of the active frame whose only byte is tag.
+  static void log_tagged_event(InvocationFrameStack &stack, uint8_t tag)
+  {
+    stack.log_event(
+        TxEmittedEvent{.contract_address = stack.get_current_address(),
+                       .num_topics = 0,
+                       .serialized_event = {tag}});
+  }
+
+  // The byte each of events was logged with, in order.
+  static std::vector<uint8_t> tags(x23::Vec<TxEmittedEvent> const &events)
+  {
+    std::vector<uint8_t> out;
+    for (auto const &event : events) {
+      out.push_back(event.serialized_event.at(0));
+    }
+    return out;
   }
 };
 
@@ -279,105 +309,6 @@ TEST_F(InvocationFrameTest, ManualRevertReclaims)
       stack.check_auth_tokens_owned(std::span<uint32_t>{&token_id.value(), 1}));
   ASSERT_NE(stack.lookup_auth_token(token_id.value()), nullptr);
 }
-
-// The ExecutionModeData arms the depth-cap test is parameterized over.
-namespace {
-
-enum class ModeDataArm : uint8_t { kProposal, kValidation, kViewing };
-
-constexpr const char *
-mode_data_arm_name(ModeDataArm arm)
-{
-  switch (arm) {
-  case ModeDataArm::kProposal:
-    return "Proposal";
-  case ModeDataArm::kValidation:
-    return "Validation";
-  case ModeDataArm::kViewing:
-    return "Viewing";
-  }
-  return "Unknown";
-}
-
-} // namespace
-
-// The child TryInvoke depth cap is a deterministic rule of the frame stack, so
-// it must hold identically in every execution mode. Each mode takes its own
-// arm in finish_frame to decide whether a child succeeded, and a bump missed
-// in one arm lets that mode run past the cap (viewing did, #3943 audit).
-class InvocationFrameDepthCapTest
-  : public InvocationFrameTest,
-    public ::testing::WithParamInterface<ModeDataArm> {
-protected:
-  // One slot is reserved for root commit, so the child cap is
-  // kMaxSavepointDepth - 1.
-  static constexpr uint32_t kChildCap = kMaxSavepointDepth - 1;
-
-  static NondeterministicProposalData all_true_bits(uint32_t count)
-  {
-    NondeterministicProposalData ndet{};
-    for (uint32_t i = 0; i < (count + 7) / 8; i++) {
-      ndet.nondeterministic_bits.push_back(0xff);
-    }
-    ndet.nondeterministic_bit_count = count;
-    return ndet;
-  }
-
-  // Mode data under which every child TryInvoke that reaches the mode's arm
-  // succeeds: proposal probes locks nothing contends for, validation replays
-  // a true bit per child, and viewing is left to its default of true. Only
-  // the depth cap can then fail a child.
-  static ExecutionModeData make_mode_data(ModeDataArm arm)
-  {
-    if (arm == ModeDataArm::kValidation) {
-      return ExecutionModeData{std::in_place_type<ValidationModeData>,
-                               all_true_bits(kChildCap + 1)};
-    }
-    if (arm == ModeDataArm::kViewing) {
-      ViewingModeCtor ctor{.proposal_data_segment_ = {}};
-      return ExecutionModeData{std::in_place_type<ViewingModeData>, ctor};
-    }
-    return ProposalModeData{};
-  }
-};
-
-TEST_P(InvocationFrameDepthCapTest, TryInvokeHitsSavepointDepthLimit)
-{
-  ExecutionModeData mode_data = make_mode_data(GetParam());
-
-  InvocationFrameStack stack(nullptr, *per_tx_db_proxy_, kConfigParams);
-  ASSERT_TRUE(
-      stack.start_frame(make_test_address(0), Calldata{}, 0, {}).has_value());
-
-  for (uint32_t i = 0; i < kChildCap; i++) {
-    ASSERT_TRUE(stack
-                    .start_frame(make_test_address(1), Calldata{},
-                                 std::to_underlying(InvokeFlag::TryInvoke), {})
-                    .has_value());
-    auto result = stack.finish_frame(InvokeStatus<void>{}, mode_data)();
-    ASSERT_TRUE(result.has_value()) << "iteration " << i;
-    ASSERT_TRUE(result.value().first.result_.has_value()) << "iteration " << i;
-    ASSERT_EQ(result.value().second, false);
-  }
-
-  ASSERT_TRUE(stack
-                  .start_frame(make_test_address(1), Calldata{},
-                               std::to_underlying(InvokeFlag::TryInvoke), {})
-                  .has_value());
-  auto result = stack.finish_frame(InvokeStatus<void>{}, mode_data)();
-  ASSERT_TRUE(result.has_value());
-  ASSERT_FALSE(result.value().first.result_.has_value())
-      << "child TryInvoke past the cap must fail deterministically in "
-      << mode_data_arm_name(GetParam());
-}
-
-INSTANTIATE_TEST_SUITE_P(
-    ExecutionModes, InvocationFrameDepthCapTest,
-    ::testing::Values(ModeDataArm::kProposal, ModeDataArm::kValidation,
-                      ModeDataArm::kViewing),
-    [](::testing::TestParamInfo<ModeDataArm> const &info) -> std::string {
-      return mode_data_arm_name(info.param);
-    });
 
 TEST_F(InvocationFrameTest, StartFrameReportsSuccess)
 {
@@ -650,6 +581,157 @@ TEST_F(InvocationFrameTest, RevertedConsumeLeavesNoTrace)
   auto minted = mint(stack, make_token(2));
   ASSERT_TRUE(minted.has_value());
   EXPECT_EQ(minted.value(), 1U);
+}
+
+// A root frame that finishes leaves the stack as a RootFrameResult holding
+// its output and events, and saying whether it reverted itself.
+TEST_F(InvocationFrameTest, RootFrameLeavesItsResult)
+{
+  for (auto status :
+       {InvocationFrameStatusCode::Return, InvocationFrameStatusCode::Abort}) {
+    const bool reverts = status == InvocationFrameStatusCode::Abort;
+    std::unique_ptr<RootFrameResult> result;
+    InvocationFrameStack stack(
+        [&](RootFrameResult &&r) {
+          result = std::make_unique<RootFrameResult>(std::move(r));
+        },
+        *per_tx_db_proxy_, kConfigParams);
+    ASSERT_TRUE(
+        stack.start_frame(make_test_address(0), Calldata{}, 0, {}).has_value());
+    stack.log_event(TxEmittedEvent{.contract_address = make_test_address(0),
+                                   .num_topics = 0,
+                                   .serialized_event = {7}});
+    stack.set_active_frame_return(InvocationFrameOutput(status));
+    finish_child(stack, reverts);
+
+    ASSERT_TRUE(stack.empty());
+    ASSERT_NE(result, nullptr);
+    EXPECT_EQ(result->should_revert(), reverts);
+    EXPECT_EQ(result->get_frame_output().status_code(), status);
+    ASSERT_EQ(result->get_emissions().events.size(), 1U);
+    EXPECT_EQ(result->get_emissions().events[0].serialized_event.at(0), 7);
+    EXPECT_EQ(result->get_try_invoke_frame_count(), 0U);
+    EXPECT_TRUE(result->get_committed_contracts().empty());
+
+    // Handing the output and events off does not change the verdict.
+    EXPECT_EQ(result->extract_frame_output().status_code(), status);
+    EXPECT_EQ(result->extract_emissions().events.size(), 1U);
+    EXPECT_TRUE(result->get_emissions().events.empty());
+    EXPECT_EQ(result->should_revert(), reverts);
+  }
+}
+
+// The frames share one vector of events. A child that commits leaves its
+// events where it logged them, between its parent's.
+TEST_F(InvocationFrameTest, CommittedChildEventsStayInLoggingOrder)
+{
+  InvocationFrameStack stack(nullptr, *per_tx_db_proxy_, kConfigParams);
+  ASSERT_TRUE(
+      stack.start_frame(make_test_address(0), Calldata{}, 0, {}).has_value());
+  log_tagged_event(stack, 1);
+
+  ASSERT_TRUE(
+      stack.start_frame(make_test_address(1), Calldata{}, 0, {}).has_value());
+  log_tagged_event(stack, 2);
+  log_tagged_event(stack, 3);
+  // A frame's own events are the ones logged since it started, but the limit
+  // on events counts the whole transaction's.
+  EXPECT_EQ(tags(stack.copy_active_frame_emissions().events),
+            (std::vector<uint8_t>{2, 3}));
+  EXPECT_EQ(stack.event_count(), 3U);
+  finish_child(stack);
+
+  log_tagged_event(stack, 4);
+  auto events = stack.copy_active_frame_emissions().events;
+  EXPECT_EQ(tags(events), (std::vector<uint8_t>{1, 2, 3, 4}));
+  EXPECT_EQ(events[1].contract_address, make_test_address(1));
+  EXPECT_EQ(events[3].contract_address, make_test_address(0));
+}
+
+// A frame that fails, or returns but reverts itself, takes back what it
+// logged and what the children that committed into it logged. Its parent's
+// events on either side are untouched.
+TEST_F(InvocationFrameTest, FailedOrRevertedFrameDropsItsEvents)
+{
+  for (bool fail : {true, false}) {
+    InvocationFrameStack stack(nullptr, *per_tx_db_proxy_, kConfigParams);
+    ASSERT_TRUE(
+        stack.start_frame(make_test_address(0), Calldata{}, 0, {}).has_value());
+    log_tagged_event(stack, 1);
+
+    ASSERT_TRUE(
+        stack.start_frame(make_test_address(1), Calldata{}, 0, {}).has_value());
+    log_tagged_event(stack, 2);
+    ASSERT_TRUE(
+        stack.start_frame(make_test_address(2), Calldata{}, 0, {}).has_value());
+    log_tagged_event(stack, 3);
+    finish_child(stack);
+    log_tagged_event(stack, 4);
+    EXPECT_EQ(stack.event_count(), 4U);
+
+    if (fail) {
+      fail_frame(stack);
+    }
+    else {
+      stack.set_active_frame_return(
+          InvocationFrameOutput(InvocationFrameStatusCode::Abort));
+      finish_child(stack, /*expect_revert=*/true);
+    }
+    EXPECT_EQ(stack.event_count(), 1U);
+
+    log_tagged_event(stack, 5);
+    EXPECT_EQ(tags(stack.copy_active_frame_emissions().events),
+              (std::vector<uint8_t>{1, 5}));
+  }
+}
+
+// The root frame's result gets the transaction's events: the root's own and
+// those of the children that committed.
+TEST_F(InvocationFrameTest, RootFrameResultHoldsTheTransactionsEvents)
+{
+  std::unique_ptr<RootFrameResult> result;
+  InvocationFrameStack stack(
+      [&](RootFrameResult &&r) {
+        result = std::make_unique<RootFrameResult>(std::move(r));
+      },
+      *per_tx_db_proxy_, kConfigParams);
+  ASSERT_TRUE(
+      stack.start_frame(make_test_address(0), Calldata{}, 0, {}).has_value());
+  log_tagged_event(stack, 1);
+
+  ASSERT_TRUE(
+      stack.start_frame(make_test_address(1), Calldata{}, 0, {}).has_value());
+  log_tagged_event(stack, 2);
+  finish_child(stack);
+
+  ASSERT_TRUE(
+      stack.start_frame(make_test_address(1), Calldata{}, 0, {}).has_value());
+  log_tagged_event(stack, 3);
+  fail_frame(stack);
+
+  log_tagged_event(stack, 4);
+  finish_child(stack);
+
+  ASSERT_NE(result, nullptr);
+  EXPECT_EQ(tags(result->get_emissions().events),
+            (std::vector<uint8_t>{1, 2, 4}));
+}
+
+// A root frame that fails leaves none.
+TEST_F(InvocationFrameTest, FailedRootFrameLeavesNoResult)
+{
+  bool left_result = false;
+  InvocationFrameStack stack([&](RootFrameResult &&) { left_result = true; },
+                             *per_tx_db_proxy_, kConfigParams);
+  ASSERT_TRUE(
+      stack.start_frame(make_test_address(0), Calldata{}, 0, {}).has_value());
+  stack.set_active_frame_return(
+      InvocationFrameOutput(InvocationFrameStatusCode::Fault));
+  auto result = stack.finish_frame(InvokeError{InvokeErrorCode::Deterministic},
+                                   execution_mode_data_)();
+  ASSERT_TRUE(result.has_value());
+  EXPECT_TRUE(stack.empty());
+  EXPECT_FALSE(left_result);
 }
 
 } // namespace hogd

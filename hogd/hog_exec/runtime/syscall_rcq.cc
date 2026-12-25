@@ -29,14 +29,14 @@ syscall_RetrocausalQueueInsert_inner(
     co_return SyscallInnerResult{status.error().to_host_fn_error(),
                                  WrappedGasAmount{0}};
   }
-  auto &rcq_syscall_status = *status;
-  if (!rcq_syscall_status) {
-    co_return SyscallInnerResult{rcq_syscall_status.error().code(),
-                                 WrappedGasAmount{0}};
+  auto const &[result, load_gas] = *status;
+  if (!result) {
+    co_return SyscallInnerResult{result.error().code(),
+                                 WrappedGasAmount{load_gas}};
   }
 
   co_return SyscallInnerResult{SyscallErrorCode::kSyscallErrorCodeNone,
-                               WrappedGasAmount{0}};
+                               WrappedGasAmount{load_gas}};
 };
 
 MaybeAsyncSyscallInnerResult
@@ -52,13 +52,13 @@ syscall_RetrocausalQueueConsume_inner(SystemCallHandler &syscall_handler,
     co_return SyscallInnerResult{status.error().to_host_fn_error(),
                                  WrappedGasAmount{0}};
   }
-  auto &rcq_syscall_status = *status;
-  if (!rcq_syscall_status) {
-    co_return SyscallInnerResult{rcq_syscall_status.error().code(),
-                                 WrappedGasAmount{0}};
+  auto const &[result, load_gas] = *status;
+  if (!result) {
+    co_return SyscallInnerResult{result.error().code(),
+                                 WrappedGasAmount{load_gas}};
   }
 
-  auto const &queue_entry = *rcq_syscall_status;
+  auto const &queue_entry = *result;
   output_written_len =
       copy_to_guest_buffer(output_queue_entry,
                            std::as_bytes(std::span(queue_entry.data(),
@@ -72,7 +72,7 @@ syscall_RetrocausalQueueConsume_inner(SystemCallHandler &syscall_handler,
   }
 
   co_return SyscallInnerResult{SyscallErrorCode::kSyscallErrorCodeNone,
-                               WrappedGasAmount{0}};
+                               WrappedGasAmount{load_gas}};
 }
 
 MaybeAsyncSyscallInnerResult
@@ -88,13 +88,13 @@ syscall_RetrocausalQueuePeekLen_inner(SystemCallHandler &syscall_handler,
     co_return SyscallInnerResult{status.error().to_host_fn_error(),
                                  WrappedGasAmount{0}};
   }
-  auto &rcq_syscall_status = *status;
-  if (!rcq_syscall_status) {
-    co_return SyscallInnerResult{rcq_syscall_status.error().code(),
-                                 WrappedGasAmount{0}};
+  auto const &[result, load_gas] = *status;
+  if (!result) {
+    co_return SyscallInnerResult{result.error().code(),
+                                 WrappedGasAmount{load_gas}};
   }
 
-  auto const &queue_entry = *rcq_syscall_status;
+  auto const &queue_entry = *result;
   output_len = queue_entry.size();
 
   if (auto *trace_data =
@@ -105,7 +105,7 @@ syscall_RetrocausalQueuePeekLen_inner(SystemCallHandler &syscall_handler,
   }
 
   co_return SyscallInnerResult{SyscallErrorCode::kSyscallErrorCodeNone,
-                               WrappedGasAmount{0}};
+                               WrappedGasAmount{load_gas}};
 }
 
 } // namespace hogd

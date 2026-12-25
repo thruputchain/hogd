@@ -64,7 +64,7 @@ enum class HogDbCode : uint8_t {
   // a dishonest block; an honest executor never triggers this.
   kInvalidExecutorBehavior,
 
-  // The block snapshot is stale — a sibling block committed and
+  // The block snapshot is stale: a sibling block committed and
   // changed state that this block already read. The block should
   // be abandoned.
   kStaleBlock,

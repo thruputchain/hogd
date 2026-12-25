@@ -12,6 +12,7 @@
 #include <string>
 #include <type_traits>
 
+#include <x23/blocking_lock.h>
 #include <x23/config.h>
 #include <x23/debug.h>
 #include <x23/utility.h>
@@ -23,8 +24,8 @@ using std::source_location;
 // Work around GCC bug #104177: coroutine frames are allocated via
 // default operator new (16-byte aligned on x86-64) but may contain
 // locals with stricter alignment (e.g., alignas(64)).  GCC never
-// calls the aligned overload (size_t, align_val_t) — that IS the
-// bug — so we override the unaligned overload to always return
+// calls the aligned overload (size_t, align_val_t); that IS the
+// bug, so we override the unaligned overload to always return
 // cache-line-aligned memory.  This doesn't help alignas(N) for
 // N > hardware_destructive_interference_size, but nothing in
 // practice needs that.  On ARM the bug is latent (misaligned
@@ -78,7 +79,7 @@ struct FramePromiseAlloc {
 #define SLOC_VAR sloc
 #define SLOC_COMMA_VAR , SLOC_VAR
 
-struct PromiseBase : FramePromiseAlloc {
+struct PromiseBase : FramePromiseAlloc, AwaitLockCheck {
   source_location creation_{};
   source_location suspension_{};
   PromiseBase *waiter_{}; // non-NULL if another coro is co_awaiting us
@@ -152,7 +153,7 @@ private:
 #define SLOC_VAR
 #define SLOC_COMMA_VAR
 
-struct PromiseBase : FramePromiseAlloc {
+struct PromiseBase : FramePromiseAlloc, AwaitLockCheck {
   PromiseBase() noexcept = default;
   PromiseBase(source_location) noexcept {}
   PromiseBase *waiter() const noexcept { return nullptr; }

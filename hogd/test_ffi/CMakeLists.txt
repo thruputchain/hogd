@@ -34,7 +34,7 @@ target_link_libraries(
 
 # Hide all C++ symbols; only the extern "C" API in test_bindings.h is public.
 # For the test executable (which also links these objects) visibility is
-# irrelevant — executables don't have a symbol export table.
+# irrelevant: executables don't have a symbol export table.
 set_target_properties(test_ffi_objects PROPERTIES
   CXX_VISIBILITY_PRESET hidden
   VISIBILITY_INLINES_HIDDEN ON

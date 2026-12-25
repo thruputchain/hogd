@@ -192,6 +192,8 @@ TEST_F(NativeContractTest, BasicInstantiate)
       .contract_type = ContractType::kNative,
   };
 
+  // Built directly, not through an invoke, so record the load it makes.
+  handler.note_code_load(deployed_contract_hash.hash);
   auto runtime_res =
       context->make_new_runtime(deployed_contract_hash, &handler)();
   ASSERT_TRUE(runtime_res.has_value());
@@ -1015,7 +1017,7 @@ TEST_F(NativeContractTest, ManualRevertTryInvokeDoesNotProbeLocks)
   banned_full_key.contract_data_key() = kBannedDataKey;
   AddressAndKey banned_addrkey{.address = kAddrChild, .key = banned_full_key};
 
-  // Ban the child's key in the subtransaction path — any lock probe touching
+  // Ban the child's key in the subtransaction path: any lock probe touching
   // this key will return kRPCUnrecoverable.
   snapshot_server_->impl()->setup_ban_subtransaction_key(banned_addrkey);
 

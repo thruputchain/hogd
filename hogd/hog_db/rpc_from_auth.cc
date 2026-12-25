@@ -10,7 +10,6 @@
 #include "hogd/hog_db/status.h"
 #include "rpc_types.hh"
 #include "types.hh"
-#include "x23/async.h"
 
 namespace hogd {
 
@@ -21,23 +20,23 @@ HogDbAuthRpc::get_expected_query_height()
   return ctx_.get_height_threadsafe();
 }
 
-x23::Async<DBAuthResult>
+DBAuthResult
 HogDbAuthRpc::authdb_get_auth_data(BlockHeight height, ContractAddress address)
 {
   if (height != get_expected_query_height()) {
     info("Auth data is stale at height {}, expected height {}, returning stale "
          "block height error",
          height, get_expected_query_height());
-    co_return DBAuthResult(DBAuthError::kDBAuthStaleBlockHeight);
+    return DBAuthResult(DBAuthError::kDBAuthStaleBlockHeight);
   }
 
   HogDbDAO &db = ctx_.get_db();
   HogDbStatus<AddressAuthData> status = db.read_address_auth_data(address);
   if (!status.has_value()) {
     if (status.error().code() == HogDbCode::kNotFound) {
-      co_return DBAuthResult(DBAuthError::kDBAuthNotFound);
+      return DBAuthResult(DBAuthError::kDBAuthNotFound);
     }
-    co_return DBAuthResult(DBAuthError::kDBAuthInternal);
+    return DBAuthResult(DBAuthError::kDBAuthInternal);
   }
 
   // The height check above is against current_committed_height_, which the
@@ -46,17 +45,17 @@ HogDbAuthRpc::authdb_get_auth_data(BlockHeight height, ContractAddress address)
   // height+1, even though the query was accepted for [height]. Reject rather
   // than return a not-yet-published auth row (issue #1725).
   if (status->last_written_height > height) {
-    co_return DBAuthResult(DBAuthError::kDBAuthStaleBlockHeight);
+    return DBAuthResult(DBAuthError::kDBAuthStaleBlockHeight);
   }
 
   DBAuthResult result(DBAuthError::kDBAuthSuccess);
   result.auth_data() = std::move(*status);
-  co_return result;
+  return result;
 }
 
-x23::Async<DBAuthResultBatch>
+DBAuthResultBatch
 HogDbAuthRpc::authdb_get_auth_data_batch(BlockHeight height,
-                                         ContractAddressBatch addresses)
+                                         const ContractAddressBatch &addresses)
 {
   DBAuthResultBatch result;
   result.reserve(addresses.size());
@@ -65,7 +64,7 @@ HogDbAuthRpc::authdb_get_auth_data_batch(BlockHeight height,
     for (size_t i = 0; i < addresses.size(); i++) {
       result.emplace_back(DBAuthError::kDBAuthStaleBlockHeight);
     }
-    co_return result;
+    return result;
   }
 
   auto &db = ctx_.get_db();
@@ -88,7 +87,7 @@ HogDbAuthRpc::authdb_get_auth_data_batch(BlockHeight height,
     }
     result.back().auth_data() = std::move(*status);
   }
-  co_return result;
+  return result;
 }
 
 } // namespace hogd

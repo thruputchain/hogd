@@ -2,9 +2,7 @@
 
 #include <cstddef>
 #include <cstring>
-#include <utility>
 
-#include "hogd/hog_exec/common/status.h"
 #include "hogd/hog_exec/runtime/syscall_handler.h"
 #include "hogd/hog_exec/runtime/syscall_types.h"
 #include "syscall.hh"
@@ -14,7 +12,7 @@
 
 namespace hogd {
 
-std::pair<HostFnStatus<SyscallErrorCode>, WrappedGasAmount>
+SyscallInnerResult
 syscall_GetBlockHeight_inner(SystemCallHandler &syscall_handler,
                              BlockHeight &output_result)
 {
@@ -29,7 +27,7 @@ syscall_GetBlockHeight_inner(SystemCallHandler &syscall_handler,
                             WrappedGasAmount{0}};
 }
 
-std::pair<HostFnStatus<SyscallErrorCode>, WrappedGasAmount>
+SyscallInnerResult
 syscall_GetNetworkHash_inner(SystemCallHandler &syscall_handler,
                              NetworkHash &output_network_hash)
 {
@@ -43,7 +41,7 @@ syscall_GetNetworkHash_inner(SystemCallHandler &syscall_handler,
   return {SyscallErrorCode::kSyscallErrorCodeNone, WrappedGasAmount{0}};
 }
 
-std::pair<HostFnStatus<SyscallErrorCode>, WrappedGasAmount>
+SyscallInnerResult
 syscall_GetBlockTimepoint_inner(SystemCallHandler &syscall_handler,
                                 TimePoint &output_block_timepoint)
 {

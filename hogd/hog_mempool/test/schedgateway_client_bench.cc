@@ -336,19 +336,24 @@ caller(rpc_client_t<SchedGateway1> &client, x23::ThreadPool &pool,
       require(outcomes.size() == sizes[n], "wrong outcome count");
       int64_t admitted = 0;
       for (auto outcome : outcomes) {
-        if (outcome == SchedGatewaySubmitOutcome::SchedGatewaySubmitAdmitted)
+        if (outcome == SchedGatewaySubmitOutcome::SchedGatewaySubmitAdmitted) {
           ++admitted;
+        }
         else if (outcome ==
-                 SchedGatewaySubmitOutcome::SchedGatewaySubmitRetryable)
+                 SchedGatewaySubmitOutcome::SchedGatewaySubmitRetryable) {
           ++r.retryable;
-        else
+        }
+        else {
           throw std::runtime_error("submission rejected");
+        }
       }
       // Only calls wholly inside the window contribute rate/latency.
-      if (started < window.measured_start)
+      if (started < window.measured_start) {
         r.warmup += admitted;
-      else if (completed > window.end)
+      }
+      else if (completed > window.end) {
         r.drain += admitted;
+      }
       else {
         r.measured += admitted;
         r.last_measured = std::max(r.last_measured, completed);
@@ -395,11 +400,11 @@ run_load(const Config &config,
                                                           config.duration)};
   std::jthread driver([&](const std::stop_token &token) {
     std::stop_callback cancel(token, [&] { stop.request_stop(); });
-    try {
-      block_driver.run(epoch, std::chrono::milliseconds(config.block_ms),
-                       stop.get_token());
-    } catch (const std::exception &e) {
-      driver_error = e.what();
+    if (auto ran =
+            block_driver.run(epoch, std::chrono::milliseconds(config.block_ms),
+                             stop.get_token());
+        !ran) {
+      driver_error = std::move(ran.error());
       stop.request_stop();
     }
   });
@@ -408,9 +413,10 @@ run_load(const Config &config,
     // it; with one, each call's full cost is exposed.
     std::atomic<size_t> remaining{callers};
     auto [async, done] = x23::make_async<void>();
-    for (size_t i = 0; i < callers; ++i)
+    for (size_t i = 0; i < callers; ++i) {
       caller(clients[i % clients.size()], pool, corpus, sizes, next, window,
              stop, exhausted, results[i], remaining, done);
+    }
     async();
   }
   stop.request_stop();
@@ -432,11 +438,13 @@ run_load(const Config &config,
   auto measured = std::chrono::duration_cast<std::chrono::microseconds>(
       window.end - window.measured_start);
   if (exhausted) {
-    if (total.measured == 0)
+    if (total.measured == 0) {
       total.error += "corpus exhausted before the measured window; ";
-    else
+    }
+    else {
       measured = std::chrono::duration_cast<std::chrono::microseconds>(
           total.last_measured - window.measured_start);
+    }
   }
   const auto admitted =
       static_cast<uint64_t>(total.measured + total.warmup + total.drain);
@@ -446,9 +454,12 @@ run_load(const Config &config,
       Clock::now() + std::chrono::seconds(30) +
       std::chrono::microseconds(static_cast<int64_t>(admitted) * 50);
   while (total.error.empty() && block_driver.transactions() < admitted) {
-    block_driver.produce_block();
-    if (Clock::now() >= drain_deadline)
+    if (auto produced = block_driver.produce_block(); !produced) {
+      total.error = std::move(produced.error());
+    }
+    else if (Clock::now() >= drain_deadline) {
       total.error = "block drain timeout";
+    }
   }
   // A worker that stopped early left the load unfinished, so the counts are
   // expected to disagree; reporting that on top of its error only buries it.
@@ -607,7 +618,7 @@ run_benchmark(int argc, char **argv)
       std::atomic<size_t> next_call{1};
       std::vector<std::jthread> signers;
       signers.reserve(available_parallelism());
-      for (size_t t = 0; t < available_parallelism(); ++t)
+      for (size_t t = 0; t < available_parallelism(); ++t) {
         signers.emplace_back([&] {
           for (size_t k = next_call.fetch_add(1); k <= calls;
                k = next_call.fetch_add(1)) {
@@ -621,10 +632,13 @@ run_benchmark(int argc, char **argv)
             corpus[k] = t_to_parallel_batch(txs)();
           }
         });
+      }
     }
     submit(clients[0], corpus[0]);
-    require(BlockDriver(scheduler).produce_block() == 1,
-            "preflight block must contain one tx");
+    auto produced = BlockDriver(scheduler).produce_block();
+    if (!produced)
+      throw std::runtime_error(produced.error());
+    require(*produced == 1, "preflight block must contain one tx");
     auto indexer = connect<IndexerBlockExplorer1>(manifest, "indexer", cp);
     require(indexer.indexer_block_explorer_intro(protocol)() ==
                 IndexerBlockExplorerIntroOutcome::IntroSuccess,

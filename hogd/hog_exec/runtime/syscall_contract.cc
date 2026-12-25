@@ -1,7 +1,5 @@
 #include "hogd/hog_exec/runtime/syscall_inner.h"
 
-#include <utility>
-
 #include "hogd/hog_exec/common/status.h"
 #include "hogd/hog_exec/runtime/syscall_handler.h"
 #include "hogd/hog_exec/runtime/syscall_types.h"
@@ -12,7 +10,7 @@
 
 namespace hogd {
 
-std::pair<HostFnStatus<SyscallErrorCode>, WrappedGasAmount>
+SyscallInnerResult
 syscall_GetDeployAddress_inner(
     SystemCallHandler &syscall_handler,
     const ContractAddress *optional_input_caller_address,

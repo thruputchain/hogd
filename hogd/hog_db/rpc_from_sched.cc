@@ -8,7 +8,6 @@
 #include <mutex>
 #include <optional>
 #include <span>
-#include <sys/socket.h>
 #include <utility>
 
 // generated x23 headers
@@ -32,7 +31,6 @@
 #include "types.hh"
 
 #include "hogd/base/log.h"
-#include "hogd/base/status.h"
 #include "hogd/base/types.h"
 #include "hogd/base/xdr_util.h" // IWYU pragma: keep
 #include "hogd/container/merkle/hex_array.h"
@@ -69,7 +67,7 @@ to_db_result(HogDbStatus<T> ret)
 
 } // namespace
 
-x23::Async<NativeTokenAgeResults>
+NativeTokenAgeResults
 HogDbSchedRpc::dbsched_get_native_token_ages(
     const ContractAddressBatch &addresses)
 {
@@ -80,20 +78,27 @@ HogDbSchedRpc::dbsched_get_native_token_ages(
   for (const ContractAddress &address : addresses) {
     HogDbStatus<NativeTokenAge> status =
         db.read_address_average_native_token_age(address);
-    if (!status) {
-      warn("Failed to read native-token age for address {}: {}",
-           HexArray(address).str(), status.error());
-      ret.push_back(NativeTokenAgeResult(DbSchedResult::DbSchedResultError));
+    if (status) {
+      ret.emplace_back(DbSchedResult::DbSchedResultOK);
+      ret.back().native_token_age() = status.value();
       continue;
     }
-    ret.push_back(NativeTokenAgeResult(DbSchedResult::DbSchedResultOK));
-    ret.back().native_token_age() = status.value();
+
+    // Each balance has a matching age record. Startup reconciliation checks
+    // that both records exist before serving reads.
+    if (status.error() == HogDbCode::kNotFound) {
+      ret.emplace_back(DbSchedResult::DbSchedResultUnfunded);
+      continue;
+    }
+    warn("Failed to read native-token age for address {}: {}",
+         HexArray(address).str(), status.error());
+    ret.emplace_back(DbSchedResult::DbSchedResultError);
   }
-  co_return ret;
+  return ret;
 }
 
 DbSchedResult
-HogDbSchedRpc::write_native_token_ages_locked(const NativeTokenAgeBatch &ages)
+HogDbSchedRpc::dbsched_write_native_token_ages(const NativeTokenAgeBatch &ages)
 {
   // A ramdb write pass: must not overlap commit_block()'s sync (#3397).
   std::scoped_lock write_pass(ctx_.ramdb_write_pass_lock());
@@ -107,15 +112,9 @@ HogDbSchedRpc::write_native_token_ages_locked(const NativeTokenAgeBatch &ages)
   return DbSchedResult::DbSchedResultOK;
 }
 
-x23::Async<DbSchedResult>
-HogDbSchedRpc::dbsched_write_native_token_ages(const NativeTokenAgeBatch &ages)
-{
-  co_return write_native_token_ages_locked(ages);
-}
-
-x23::Async<DbAddressAuthDataBatchResult>
-HogDbSchedRpc::dbsched_get_address_auth_data(BlockID block_id,
-                                             ContractAddressBatch accounts)
+DbAddressAuthDataBatchResult
+HogDbSchedRpc::dbsched_get_address_auth_data(
+    BlockID block_id, const ContractAddressBatch &accounts)
 {
   HogDbDAO &db = ctx_.get_db();
 
@@ -124,7 +123,7 @@ HogDbSchedRpc::dbsched_get_address_auth_data(BlockID block_id,
   // other.
   HogDbStatus<DbTip> tip = db.read_dbtip();
   if (!tip || tip->id != block_id) {
-    co_return DbAddressAuthDataBatchResult(DbSchedResult::DbSchedResultError);
+    return DbAddressAuthDataBatchResult(DbSchedResult::DbSchedResultError);
   }
   const BlockHeight committed_height = tip->value.proposal_header.block_height;
 
@@ -134,7 +133,7 @@ HogDbSchedRpc::dbsched_get_address_auth_data(BlockID block_id,
   for (const ContractAddress &account : accounts) {
     HogDbStatus<AddressAuthData> status = db.read_address_auth_data(account);
     if (!status) {
-      co_return DbAddressAuthDataBatchResult(DbSchedResult::DbSchedResultError);
+      return DbAddressAuthDataBatchResult(DbSchedResult::DbSchedResultError);
     }
     // The dbtip id guard above has the same commit-window race as the AuthDB
     // height check: BlockTX::commit() applies the block to the live DAO before
@@ -143,11 +142,11 @@ HogDbSchedRpc::dbsched_get_address_auth_data(BlockID block_id,
     // Reject if the row is newer than the committed tip we validated against
     // (issue #1725).
     if (status.value().last_written_height > committed_height) {
-      co_return DbAddressAuthDataBatchResult(DbSchedResult::DbSchedResultError);
+      return DbAddressAuthDataBatchResult(DbSchedResult::DbSchedResultError);
     }
     ret.address_auth_data_batch().push_back(status.value());
   }
-  co_return ret;
+  return ret;
 }
 
 HogDbStatus<void>
@@ -198,23 +197,24 @@ HogDbSchedRpc::commit_block(BlockID id, ConsensusValue value,
   {
     RPCContext::CommitPublicationGuard publication_guard(ctx_, id);
 
+    // Once btx->get().commit() begins mutating live RAMDB state (and
+    // CommitPublicationGuard invalidates sibling blocks), any apply, invariant,
+    // tip-update, or sync failure leaves live memory diverged from durable disk
+    // state. Fail-stop so readers cannot observe non-durable state.
     HogDbStatus<void> ret = btx->get().commit();
     if (!ret) {
-      // Cleanup the block tx if commit failed.
-      return ret.error();
+      panic("failed to apply block {} to RAMDB: {}", id, ret.error());
     }
 
     if (!ctx_.get_db().check_invariants()) {
-      error("invariants check failed!!!");
-      // TODO(geoff): Figure out if there's a way to rollback the block tx,
-      // in ramdb; otherwise, the state is in some kind of corrupted version
-      // where some core invariant is violated.
-      return HogDbError(HogDbCode::kInternal);
+      panic("invariants check failed after applying block {}", id);
     }
 
     ret = ctx_.update_dbtip(id, std::move(value), db_hash);
-    if (!ret)
-      return ret.error();
+    if (!ret) {
+      panic("failed to update DbTip after applying block {}: {}", id,
+            ret.error());
+    }
   }
 
   // persist everything to the ramdb. Writes have quiesced here (sync()'s
@@ -225,8 +225,9 @@ HogDbSchedRpc::commit_block(BlockID id, ConsensusValue value,
   HogDbStatus<uint64_t> lsn = ctx_.get_db().snapshot_recommended()
                                   ? ctx_.get_db().commit_and_snapshot()
                                   : ctx_.get_db().commit();
-  if (!lsn)
-    return lsn.error();
+  if (!lsn) {
+    panic("failed to sync committed block {}: {}", id, lsn.error());
+  }
 
   DbTip committed_tip = ctx_.get_tip();
   auto committed_txs_hash = committed_tip.value.proposal_header.txs_hash;
@@ -238,6 +239,12 @@ HogDbSchedRpc::commit_block(BlockID id, ConsensusValue value,
        encode_base64(std::as_bytes(std::span(committed_tip.storage_long_hash))),
        committed_tip.value.proposal_header.block_height, *lsn);
   CHECK_NE(committed_tip.value.proposal_header.block_height, -1);
+  // recover_to_height finds the block at height h as the commit with LSN h, so
+  // each block, starting with genesis at height 0, must make exactly one
+  // commit.
+  CHECK_EQ(*lsn, static_cast<uint64_t>(
+                     committed_tip.value.proposal_header.block_height) +
+                     1);
   return {};
 }
 
@@ -293,7 +300,7 @@ HogDbSchedRpc::dbsched_commit_snapshot(BlockID id, ConsensusValue value)
   co_return result;
 }
 
-x23::Async<DbSchedResult>
+DbSchedResult
 HogDbSchedRpc::dbsched_abandon_snapshot(BlockID id)
 {
   if constexpr (is_debug_build()) {
@@ -301,7 +308,7 @@ HogDbSchedRpc::dbsched_abandon_snapshot(BlockID id)
   }
   auto *ret = ctx_.get_block_tx(id, false);
   if (!ret) {
-    co_return DbSchedResult::DbSchedResultError;
+    return DbSchedResult::DbSchedResultError;
   }
 
   if (ret->initiate_shutdown()) {
@@ -309,10 +316,10 @@ HogDbSchedRpc::dbsched_abandon_snapshot(BlockID id)
     ctx_.remove_shutdown_block_tx(id);
   }
 
-  co_return DbSchedResult::DbSchedResultOK;
+  return DbSchedResult::DbSchedResultOK;
 }
 
-x23::Async<DbBlockResult>
+DbBlockResult
 HogDbSchedRpc::dbsched_close_snapshot(BlockID id) // NOLINT
 {
   if constexpr (is_debug_build()) {
@@ -325,13 +332,13 @@ HogDbSchedRpc::dbsched_close_snapshot(BlockID id) // NOLINT
   // TODO(abelay): we could potential free memory here too.
   PerThreadARC<BlockTX> *btx = ctx_.get_block_tx(id, false);
   if (btx == nullptr) [[unlikely]] {
-    co_return DbBlockResult(DbSchedResult::DbSchedResultError);
+    return DbBlockResult(DbSchedResult::DbSchedResultError);
   }
 
   auto db_hash_result =
       btx->get().close(/*base_hash=*/ctx_.get_tip().storage_long_hash);
   if (!db_hash_result) [[unlikely]] {
-    co_return DbBlockResult(DbSchedResult::DbSchedResultError);
+    return DbBlockResult(DbSchedResult::DbSchedResultError);
   }
   DbBlockResult ret(DbSchedResult::DbSchedResultOK);
   ctx_.cache_db_hash(id, *db_hash_result);
@@ -341,21 +348,8 @@ HogDbSchedRpc::dbsched_close_snapshot(BlockID id) // NOLINT
       make_config_hash_preimage(ctx_.get_cost_model(),
                                 ctx_.get_tip().network_config,
                                 ctx_.get_tip().default_wallet);
-  co_return ret;
+  return ret;
 }
-
-namespace {
-
-template<typename T> requires std::is_trivially_copyable_v<T>
-inline ErrnoStatus<void>
-sys_getsockname(int sockfd, T &val)
-{
-  socklen_t len = sizeof(val); // NOLINT(misc-include-cleaner)
-  return make_errno_status<void>(
-      getsockname(sockfd, reinterpret_cast<sockaddr *>(&val), &len));
-}
-
-} // namespace
 
 x23::Async<DbSchedResult>
 HogDbSchedRpc::dbsched_load_genesis_configuration(
@@ -497,6 +491,21 @@ HogDbSchedRpc::dbsched_load_genesis_configuration(
         if (auto r = ctx_.get_db().write_address_metadata(address, hash); !r) {
           error("failed to write genesis deployment: {}", r.error());
           failure = true;
+          return;
+        }
+        // These deployments are written outside any block, so count them here
+        // the way BlockTX counts a block's deployments.
+        auto count = ctx_.get_db().read_contract_refcount(hash.hash);
+        if (!count) {
+          error("failed to read genesis contract refcount: {}", count.error());
+          failure = true;
+          return;
+        }
+        if (auto r =
+                ctx_.get_db().write_contract_refcount(hash.hash, *count + 1);
+            !r) {
+          error("failed to write genesis contract refcount: {}", r.error());
+          failure = true;
         }
       },
       [&](ContractAddress const &address, AddressAuthData const &auth) {
@@ -506,6 +515,23 @@ HogDbSchedRpc::dbsched_load_genesis_configuration(
         }
       });
   if (failure) {
+    co_return DbSchedResult::DbSchedResultError;
+  }
+
+  // The root must pass ordinary transaction admission before its first
+  // invocation can mint tokens. Install the balance and its matching age
+  // together, as BalanceLock does for accounts created by transactions.
+  if (auto r =
+          ctx_.get_db().write_address_balance(kGenesisRootContractAddress, 0);
+      !r) {
+    error("failed to write genesis root balance: {}", r.error());
+    co_return DbSchedResult::DbSchedResultError;
+  }
+  NativeTokenAge root_age{};
+  root_age.address = kGenesisRootContractAddress;
+  if (auto r = ctx_.get_db().write_address_average_native_token_age(root_age);
+      !r) {
+    error("failed to write genesis root native-token age: {}", r.error());
     co_return DbSchedResult::DbSchedResultError;
   }
 
@@ -550,10 +576,10 @@ HogDbSchedRpc::dbsched_load_genesis_configuration(
   co_return result;
 }
 
-x23::Async<DbShardResult>
-HogDbSchedRpc::dbsched_shard_restore(BlockHeight height)
+DbShardResult
+HogDbSchedRpc::dbsched_shard_restore(BlockHeight /*height*/)
 {
-  co_return DbShardResult::ShardOK;
+  return DbShardResult::ShardOK;
 }
 
 } // namespace hogd

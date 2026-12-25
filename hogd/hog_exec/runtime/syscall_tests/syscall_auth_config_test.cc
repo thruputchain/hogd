@@ -24,7 +24,6 @@
 #include "hogd/hog_exec/runtime/native_syscall_context.h"
 #include "hogd/hog_exec/runtime/syscall_handler.h"
 #include "hogd/hog_exec/runtime/syscall_inner.h"
-#include "rpc_types.hh"
 #include "syscall.hh"
 #include "syscall_error.hh"
 #include "transaction.hh"
@@ -38,13 +37,7 @@ namespace hogd {
 
 // NOLINTNEXTLINE(misc-use-internal-linkage)
 class SyscallAuthConfigTest : public ::testing::Test,
-                              public NativeContractTestFramework {
-public:
-  SyscallAuthConfigTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-};
+                              public NativeContractTestFramework {};
 
 // Test WriteAddressRequiredWeight with a valid weight value
 TEST_F(SyscallAuthConfigTest, WriteAddressRequiredWeightSuccess)
@@ -205,7 +198,7 @@ TEST_F(SyscallAuthConfigTest, ChangePublicKeyRegistrationMixedNullSchemeNull)
   std::unordered_map<Runtime::MethodID, NativeContract::function_t> fns;
   fns.emplace(
       0, [](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
-        // scheme=null, weight!=null — should be rejected
+        // scheme=null, weight!=null: should be rejected
         uint32_t key_weight = 5;
         auto status =
             co_await ctx.syscall<SyscallNo::kChangePublicKeyRegistration>(
@@ -260,7 +253,7 @@ TEST_F(SyscallAuthConfigTest, ChangePublicKeyRegistrationMixedNullBytesNotEmpty)
       0,
       [public_key](
           NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
-        // scheme=null, bytes not empty — should be rejected
+        // scheme=null, bytes not empty: should be rejected
         std::span<const std::byte> key_bytes(
             reinterpret_cast<const std::byte *>(public_key.data()),
             public_key.size());

@@ -46,8 +46,6 @@ struct BlockValidationQueue {
     : txs_(txs->data(), txs->size()), batch_size(batch_size)
   {}
 
-  void reset_offset() { offset.store(0); }
-
   const std::span<const SignedTransaction> txs_;
   const size_t batch_size;
   std::atomic<uint64_t> offset{0};
@@ -90,7 +88,8 @@ connection_coro(exec_client_t &exec_client, BlockValidationQueue *queue,
       for (size_t i = 0; i < r.size(); ++i) {
         const ExecProposeResult &result = r[i];
         if (result.result() != ExecResult::ExecResultOK) {
-          panic("Failed to propose batch");
+          panic("Failed to propose batch for block {}: {}", block_number,
+                result.result());
         }
         (*nominations)[batch.start + i] = result.proposal_data();
       }
@@ -108,6 +107,7 @@ run_block(x23::XdrVec<SignedTransaction> const *txs,
           bench_db_sched_client_t &db_sched_client,
           bench_event_sched_client_t &event_sched_client,
           std::vector<exec_client_t> &exec_clients,
+          std::span<exec_client_t> one_client_per_executor,
           size_t n_coros_per_connection, size_t n_connections,
           size_t batch_size, uint64_t parent_block_number,
           uint64_t current_block_number, ConsensusValue &prev_value,
@@ -117,7 +117,7 @@ run_block(x23::XdrVec<SignedTransaction> const *txs,
 
   std::atomic<size_t> n_total_coros = n_coros_per_connection * n_connections;
   // Height comes off the previous committed value, never off a block number.
-  open_block(db_sched_client, event_sched_client, exec_clients,
+  open_block(db_sched_client, event_sched_client, one_client_per_executor,
              parent_block_number, current_block_number,
              prev_value.proposal_header.block_height + 1);
 
@@ -140,7 +140,7 @@ run_block(x23::XdrVec<SignedTransaction> const *txs,
   auto end_coros_time = x23::fastclock::now();
   double elapsed_time = (end_coros_time - start_coros_time).count();
   auto inner_tps = txs->size() * 1'000'000'000.0 / elapsed_time;
-  close_block(db_sched_client, event_sched_client, exec_clients,
+  close_block(db_sched_client, event_sched_client, one_client_per_executor,
               current_block_number, prev_value, indexer_probe);
 
   auto end_block_time = x23::fastclock::now();
@@ -175,7 +175,7 @@ run_multiexec_bench(const std::vector<std::string> &server_addrs,
   };
 
   LoadgenRpc loadgen;
-  auto loadgen_result = loadgen.generate_experiment(config)();
+  auto loadgen_result = loadgen.generate_experiment(config);
   if (loadgen_result.error() != LoadgenRPCError::kLoadgenRPCErrorOK) {
     panic("Failed to generate loadgen experiment");
   }
@@ -186,18 +186,22 @@ run_multiexec_bench(const std::vector<std::string> &server_addrs,
       n_connections_per_executor * cluster.num_executors();
   std::vector<exec_client_t> coro_exec_clients =
       cluster.connect_exec_clients(n_connections_per_executor);
+  const std::span<exec_client_t> one_client_per_executor =
+      cluster.one_client_per_executor(coro_exec_clients);
 
   run_block(&loadgen_result.success().genesis_ceremony_txs, db_sched_client,
-            event_sched_client, coro_exec_clients, n_coros_per_connection,
-            n_connections, batch_size, parent_block_number,
-            current_block_number, prev_value, &indexer_probe);
+            event_sched_client, coro_exec_clients, one_client_per_executor,
+            n_coros_per_connection, n_connections, batch_size,
+            parent_block_number, current_block_number, prev_value,
+            &indexer_probe);
   parent_block_number = current_block_number;
   current_block_number++;
 
   for (auto const &init_block : loadgen_result.success().initialization_txs) {
     run_block(&init_block, db_sched_client, event_sched_client,
-              coro_exec_clients, n_coros_per_connection, n_connections,
-              batch_size, parent_block_number, current_block_number, prev_value,
+              coro_exec_clients, one_client_per_executor,
+              n_coros_per_connection, n_connections, batch_size,
+              parent_block_number, current_block_number, prev_value,
               &indexer_probe);
     parent_block_number = current_block_number;
     current_block_number++;
@@ -242,8 +246,8 @@ run_multiexec_bench(const std::vector<std::string> &server_addrs,
                  n_coros_per_connection, num_accounts, batch_size);
     auto ts = x23::fastclock::now();
     run_block(&work_txs, db_sched_client, event_sched_client, coro_exec_clients,
-              n_coros_per_connection, n_connections, batch_size,
-              parent_block_number, current_block_number, prev_value,
+              one_client_per_executor, n_coros_per_connection, n_connections,
+              batch_size, parent_block_number, current_block_number, prev_value,
               &indexer_probe);
     auto end_time = x23::fastclock::now();
     double elapsed_time = (end_time - ts).count();

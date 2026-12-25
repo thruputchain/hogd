@@ -17,7 +17,6 @@
 #include "hogd/hog_exec/runtime/native_syscall_context.h"
 #include "hogd/hog_exec/runtime/runtime.h"
 #include "hogd/hog_exec/runtime/syscall_handler.h"
-#include "rpc_types.hh"
 #include "syscall.hh"
 #include "syscall_error.hh"
 #include "transaction.hh"
@@ -32,13 +31,7 @@ namespace hogd {
 // no report may be sent.
 // NOLINTNEXTLINE(misc-use-internal-linkage)
 class TxFailureReportTest : public ::testing::Test,
-                            public NativeContractTestFramework {
-public:
-  TxFailureReportTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-};
+                            public NativeContractTestFramework {};
 
 TEST_F(TxFailureReportTest, NonDeterministicFailureForwardsOneReport)
 {

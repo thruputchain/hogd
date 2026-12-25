@@ -302,11 +302,11 @@ build_syscall_kernel(const SyscallKernelSpec &spec)
     return std::unexpected(prologue_gas.error());
   }
   const uint64_t loop_gas =
-      scheduled_gas_for(Op::kAddi) + scheduled_gas_for(Op::kBeq);
+      gas_cost_for_op(Op::kAddi) + gas_cost_for_op(Op::kBeq);
   kernel.scheduled_gas =
       *prologue_gas + (uint64_t{spec.trip_count} * (*body_gas + loop_gas)) +
-      ((uint64_t{spec.trip_count} - 1) * scheduled_gas_for(Op::kJal)) +
-      scheduled_gas_for(Op::kAddi) + scheduled_gas_for(Op::kEcall);
+      ((uint64_t{spec.trip_count} - 1) * gas_cost_for_op(Op::kJal)) +
+      gas_cost_for_op(Op::kAddi) + gas_cost_for_op(Op::kEcall);
   return kernel;
 }
 

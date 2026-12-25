@@ -1,0 +1,9 @@
+[workspaces]
+include = [
+	"built_contracts",
+	"hogd/rust",
+]
+ignore = [
+	# No dependencies; rebuilt by hand with regenerate.sh.
+	"hogd/hog_exec/runtime/rv32/fixtures/compiled_sha256_return",
+]

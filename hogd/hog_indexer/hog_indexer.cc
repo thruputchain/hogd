@@ -19,6 +19,7 @@
 #include "hogd/hog_indexer/status.h"
 #include "hogd/http/http.h"
 #include "hogd/init.h"
+#include "hogd/metrics/operator_rpc.h"
 #include "hogd/metrics/shared.h"
 #include "types.hh"
 
@@ -28,15 +29,23 @@ namespace {
 int
 indexer_init(const std::string &path, const std::string &event_server_addr,
              const std::string &bind_ip, uint16_t block_explorer_port,
-             uint16_t metrics_port)
+             uint16_t metrics_port, uint16_t operator_port)
 {
   init_indexer_metrics();
 
+  Health::instance().set_role("indexer", /*main_position=*/"indexed")();
   HttpServer metrics_server;
   add_health_metrics_routes(metrics_server);
   const uint16_t actual_metrics_port =
       metrics_server.start_server(make_bind_host_port(bind_ip, metrics_port));
   info("PORT indexer.metrics={}", actual_metrics_port);
+
+  // Opens before startup replay, so an operator sees STARTING over x23, not
+  // a refused connection.
+  RpcServer<OperatorRpc> operator_server;
+  const uint16_t actual_operator_port =
+      operator_server.start_server(make_bind_host_port(bind_ip, operator_port));
+  info("PORT indexer.operator={}", actual_operator_port);
 
   IndexerStatus<IndexDB> db_status = IndexDB::open_or_make_new(path);
   if (!db_status) {
@@ -61,6 +70,7 @@ indexer_init(const std::string &path, const std::string &event_server_addr,
       make_bind_host_port(bind_ip, block_explorer_port));
   CHECK(actual_block_explorer_port == block_explorer_port ||
         block_explorer_port == 0);
+  pull_controller.mark_serving();
   info("PORT indexer.block_explorer={}", actual_block_explorer_port);
 
   // The indexer is initialized. Now block forever.
@@ -81,7 +91,8 @@ print_usage(char *argv[])
   std::println("usage: {} --event-addr <host:port> --db-path <path> "
                "--bind-ip <ip> [--event-port <port>] "
                "[--block-explorer-port <port>] "
-               "[--metrics-port <port>] [-h|--help] [--version]",
+               "[--metrics-port <port>] [--operator-port <port>] "
+               "[-h|--help] [--version]",
                argv[0]);
 }
 
@@ -115,9 +126,15 @@ main(int argc, char *argv[]) // NOLINT(bugprone-exception-escape)
   std::string bind_ip;
   uint16_t block_explorer_port = 0;
   uint16_t metrics_port = 0;
+  uint16_t operator_port = 0;
 
   for (int i = 1; i < argc; ++i) {
     const std::string arg = argv[i];
+    if (arg == "--operator-port" && i + 1 < argc) {
+      operator_port =
+          hogd::parse_port_arg("--operator-port", argv[++i], argv, usage);
+      continue;
+    }
     if (arg == "--metrics-port" && i + 1 < argc) {
       metrics_port =
           hogd::parse_port_arg("--metrics-port", argv[++i], argv, usage);
@@ -152,5 +169,5 @@ main(int argc, char *argv[]) // NOLINT(bugprone-exception-escape)
     usage(argv);
   }
   return hogd::indexer_init(path, event_server_addr, bind_ip,
-                            block_explorer_port, metrics_port);
+                            block_explorer_port, metrics_port, operator_port);
 };

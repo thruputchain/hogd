@@ -1,9 +1,9 @@
 #pragma once
 
+#include <algorithm>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
-#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
@@ -34,7 +34,7 @@ namespace hogd {
 class NativeSyscallContext {
 public:
   NativeSyscallContext(SystemCallHandler &h, GasAmount gas_limit)
-    : handler_(h), initial_gas_amount_(gas_limit)
+    : handler_(h), initial_gas_amount_(gas_limit), gas_remaining_(gas_limit)
   {}
 
   // For a native contract body to co_await. A syscall whose body never waits
@@ -52,7 +52,7 @@ public:
       AliasGuard guard;
       auto parsed = parse_args<Syscall>(guard, std::forward<Args>(args)...);
       return finish_awaited_syscall(
-          wrap_after_parse<Meta>(guard.check(), handler_, gas_remaining(),
+          wrap_after_parse<Meta>(guard.check(), &handler_, gas_remaining(),
                                  Meta::kSyscallNo, std::move(parsed)));
     }
   }
@@ -71,7 +71,7 @@ public:
                   "co_await syscall() for this one");
     AliasGuard guard;
     auto parsed = parse_args<Syscall>(guard, std::forward<Args>(args)...);
-    auto ran = wrap_after_parse<Meta>(guard.check(), handler_, gas_remaining(),
+    auto ran = wrap_after_parse<Meta>(guard.check(), &handler_, gas_remaining(),
                                       Meta::kSyscallNo, std::move(parsed));
     assert(ran.has_value());
     auto [res, gas_consumed] = ran();
@@ -90,51 +90,38 @@ public:
   // directly instead of going through syscall(), so this is where that load
   // gets billed; call it rather than the handler's method.
   //
-  // Out of line: an inline coroutine here would emit a body referencing the
-  // handler into every translation unit that includes this header, including
-  // ones whose libraries do not link the runtime.
-  [[nodiscard]] x23::Async<SystemStatus<SyscallStatus<int128_t>>>
+  // Out of line: its slow path is a coroutine, and an inline one here would
+  // emit a body referencing the handler into every translation unit that
+  // includes this header, including ones whose libraries do not link the
+  // runtime.
+  [[nodiscard]] x23::MaybeAsync<SystemStatus<SyscallStatus<int128_t>>>
   native_token_balance(ContractAddress const &address);
 
   // Apply [amount] to [address]'s native token balance, charging this context
   // a flat write cost up front; see native_token_balance above. A write only
   // changes the frame's item view, so this never waits.
-  [[nodiscard]] SystemStatus<SyscallStatus<void>>
+  [[nodiscard]] SyscallStatus<void>
   modify_native_token_balance(ContractAddress const &address, int128_t amount);
 
-  GasAmount gas_remaining() const
-  {
-    if (gas_consumed_ > initial_gas_amount_) {
-      return 0;
-    }
-    return initial_gas_amount_ - gas_consumed_;
-  }
+  GasAmount gas_remaining() const { return gas_remaining_; }
 
   GasAmount total_gas_consumed() const
   {
-    return initial_gas_amount_ - gas_remaining();
+    return initial_gas_amount_ - gas_remaining_;
   }
 
   // Debits [amount], saturating at the limit. False once nothing is left: a
   // caller that goes on to do more work must stop there.
   [[nodiscard]] bool consume_gas(GasAmount amount)
   {
-    auto [sum, of] = overflowing_add(amount, gas_consumed_);
-
-    if (of) {
-      gas_consumed_ = std::numeric_limits<GasAmount>::max();
-    }
-    else {
-      gas_consumed_ = sum;
-    }
-
-    return initial_gas_amount_ > gas_consumed_;
+    gas_remaining_ -= std::min(amount, gas_remaining_);
+    return gas_remaining_ > 0;
   }
 
 private:
   SystemCallHandler &handler_;
   const GasAmount initial_gas_amount_;
-  GasAmount gas_consumed_ = 0;
+  GasAmount gas_remaining_;
 
   // Awaits a syscall that might wait, then charges what it consumed. Out of
   // line for the reason native_token_balance is.
@@ -146,8 +133,7 @@ private:
   template<SyscallNo Syscall, typename... Args>
   static auto parse_args(AliasGuard &guard, Args &&...args)
   {
-    using syscall_t = SyscallTypes<
-        std::remove_const_t<decltype(SyscallMeta<Syscall>::kInnerFunc)>>;
+    using syscall_t = SyscallTypesOf<SyscallMeta<Syscall>>;
     static_assert(sizeof...(Args) == syscall_t::kNumArgs);
     return [&]<size_t... Is>(std::index_sequence<Is...>) {
       // Braced so the arguments register with the guard left to right, as

@@ -64,11 +64,7 @@ public:
         });
   }
 
-  ~Scheduler()
-  {
-    stop_native_token_age_writer();
-    wait_for_pending_detached_coroutines();
-  }
+  ~Scheduler() { shut_down(); }
 
   // Which submission path a batch for [add_txs()] came from, which decides
   // what happens to a submission whose body is already cached under a
@@ -83,12 +79,11 @@ public:
     kSubmitVetted,
   };
 
-  x23::Async<void> shut_down()
+  void shut_down()
   {
     // The writer sends RPCs to hog_db, so stop it before hog_db goes away.
     stop_native_token_age_writer();
     wait_for_pending_detached_coroutines();
-    co_return;
   }
 
   // Adds txs to the scheduler and returns one admission outcome per tx, in
@@ -128,14 +123,13 @@ public:
   // Appends each scheduled tx to [txs], its [TransactionHash] to [tx_hashes]
   // and the [SignedTransactionHash] of its cached encoding to
   // [signed_tx_hashes], keeping the three aligned.
-  x23::Async<void> schedule(size_t num_txs,
-                            x23::XdrVec<TransactionHash> &tx_hashes,
-                            SignedTransactionHashBatch &signed_tx_hashes,
-                            x23::XdrVec<SignedTransaction> &txs);
+  void schedule(size_t num_txs, x23::XdrVec<TransactionHash> &tx_hashes,
+                SignedTransactionHashBatch &signed_tx_hashes,
+                x23::XdrVec<SignedTransaction> &txs);
 
   void start_pending_nomination(BlockID block_id);
-  x23::Async<void> commit_pending_nomination(BlockID block_id);
-  x23::Async<void> abandon_pending_nomination(BlockID block_id);
+  void commit_pending_nomination(BlockID block_id);
+  void abandon_pending_nomination(BlockID block_id);
   x23::Async<void> apply_committed_block_native_token_ages(
       const x23::XdrVec<SignedTransaction> &txs, BlockHeight block_height);
 
@@ -169,10 +163,10 @@ public:
     return {};
   }
 
-  x23::Async<SchedulerTransactionOutcome>
+  SchedulerTransactionOutcome
   lookup_transaction_outcome(const TransactionHash &tx_hash);
 
-  x23::Async<void> record_transaction_outcome(
+  void record_transaction_outcome(
       const TransactionHash &tx_hash, SchedulerTransactionStatus status,
       BlockHeight height,
       SchedulerTransactionErrorSource error_source =
@@ -185,7 +179,7 @@ public:
   x23::Async<void> record_committed_transaction_outcomes(
       x23::span<const TransactionHash> tx_hashes, BlockHeight height);
 
-  x23::Async<void> clear_transaction_outcome_if_not_already_committed(
+  void clear_transaction_outcome_if_not_already_committed(
       const TransactionHash &tx_hash);
 
   void get_txs_for_account(const ContractAddress &address,
@@ -282,7 +276,7 @@ public:
 
   struct ReadAverageNativeTokenAgesResult {
     std::unordered_set<ContractAddress, SipHash24Hasher> found;
-    std::unordered_set<ContractAddress, SipHash24Hasher> missing;
+    std::unordered_map<ContractAddress, DbSchedResult, SipHash24Hasher> missing;
   };
   x23::Async<ReadAverageNativeTokenAgesResult>
   read_average_native_token_ages(const x23::XdrVec<ContractAddress> &accounts);
@@ -379,7 +373,9 @@ private:
       kMaxTransactionOutcomes / kTransactionOutcomeShards;
   static constexpr size_t kTransactionOutcomeChunkSize = 4096;
   struct TransactionOutcomeShard {
-    x23::CoroLock lock;
+    // Not a [CoroLock]: callers hold an account mutex, so this must not
+    // suspend. Never hold it across a [co_await].
+    std::mutex lock;
     std::list<TransactionOutcomeEntry> order;
     std::unordered_map<TransactionOutcomeKey,
                        std::list<TransactionOutcomeEntry>::iterator,
@@ -473,8 +469,8 @@ private:
 
   AccountKey get_account_key(const ContractAddress &account);
 
-  x23::Async<bool> account_is_ready(const ContractAddress &account,
-                                    bool remove_expired_txs);
+  bool account_is_ready(const ContractAddress &account,
+                        bool remove_expired_txs);
 
   bool add_txs_helper(const SignedTransaction &tx,
                       const TransactionHash &tx_hash,
@@ -486,7 +482,7 @@ private:
   // current.
   void erase_cached_tx(const TransactionHash &tx_hash);
   // TODO(jhumphri): Give this a better name.
-  x23::Async<void> cycle_accounts_during_schedule_helper(
+  void cycle_accounts_during_schedule_helper(
       const std::unordered_set<ContractAddress, SipHash24Hasher> &accounts,
       const TxKey &lower_bound);
 
@@ -519,9 +515,9 @@ private:
       AccountState &account_state, const ContractAddress &account);
   const NativeTokenAge &get_native_token_age_from_pending_nomination_if_exists(
       const AccountState &account_state, const ContractAddress &account) const;
-  x23::Async<void> refresh_ready_accounts(
+  void refresh_ready_accounts(
       const std::unordered_set<ContractAddress, SipHash24Hasher> &accounts);
-  x23::Async<void> refresh_accounts_excluded_from_block();
+  void refresh_accounts_excluded_from_block();
   bool account_excluded_from_block(const ContractAddress &account) const;
   void erase_ready_account(const ContractAddress &account);
   x23::Async<void> prune_transaction_outcomes();

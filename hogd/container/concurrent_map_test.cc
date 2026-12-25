@@ -5,6 +5,7 @@
 #include <atomic>
 #include <bit>
 #include <chrono>
+#include <cstddef>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -212,6 +213,40 @@ TEST(ConcurrentMap, ForEachParallelDestructive)
   ASSERT_TRUE(values.contains(8));
 }
 
+TEST(ConcurrentMap, SubmitForEachSplitsTheBuckets)
+{
+  using map_t = ConcurrentMap<uint64_t, int>;
+  // std::hash<uint64_t> is the identity, so a key is its bucket index.
+  const std::set<uint64_t> keys = {0, 1, 255, 256, 700, 1023};
+  constexpr int kWorkers = 1;
+  WorkerPool pool(kWorkers);
+
+  // The second round's map recycles the first one's storage.
+  for (int round = 0; round < 2; ++round) {
+    map_t map(1024);
+    for (uint64_t key : keys) {
+      map.insert_or_get(key, 0);
+      map.insert_or_get(key, 0);
+    }
+
+    std::multiset<uint64_t> visited;
+    auto visit = [&visited](std::pair<const uint64_t &, int &> v) {
+      visited.insert(v.first);
+    };
+    // Hold the worker back so that every submitted job is still pending.
+    pool.adjust_workers(0);
+    WorkerPool::JobScope scope(pool);
+    map.submit_for_each(scope, visit, /*n_jobs=*/3);
+    EXPECT_EQ(pool.pending_jobs(), 3U);
+    pool.adjust_workers(kWorkers);
+    scope.wait();
+    EXPECT_TRUE(std::ranges::equal(visited, keys));
+    while (pool.pending_jobs() != 0) {
+      std::this_thread::yield();
+    }
+  }
+}
+
 struct TsanPatternValue {
   explicit TsanPatternValue(uint64_t seed) : seed_(seed), inverse_(~seed)
   {
@@ -274,6 +309,11 @@ TEST(ConcurrentMap, InsertOrGetMissingAcquireTsanRace)
     for (auto &thread : threads) {
       thread.join();
     }
+
+    std::atomic<size_t> entries = 0;
+    map.for_each_parallel(
+        [&entries](auto) { entries.fetch_add(1, std::memory_order_relaxed); });
+    EXPECT_EQ(entries.load(std::memory_order_relaxed), 1U);
   }
 
   EXPECT_FALSE(observed_invalid.load(std::memory_order_relaxed));

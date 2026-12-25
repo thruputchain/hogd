@@ -23,7 +23,6 @@
 #include "hogd/hog_exec/runtime/syscall_handler.h"
 #include "hogd/storage_cost/storage_cost_model.h"
 #include "retrocausal_queue.hh"
-#include "rpc_types.hh"
 #include "storage_item.hh"
 #include "syscall.hh"
 #include "syscall_error.hh"
@@ -39,11 +38,6 @@ namespace hogd {
 // NOLINTNEXTLINE(misc-use-internal-linkage)
 class RCQTest : public ::testing::Test, public NativeContractTestFramework {
 protected:
-  RCQTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
   std::vector<uint8_t> last_consumed_values_;
 
   std::unique_ptr<RuntimeContext> make_context()
@@ -1003,7 +997,7 @@ TEST_F(RCQTest, MaxEntrySizeBoundary)
 {
   setup_grant_storage_token(contract_address_, 1'000'000'000);
 
-  // 256 bytes: exactly at the limit — should succeed.
+  // 256 bytes: exactly at the limit, should succeed.
   // Use method 4 which inserts the entire calldata as one entry.
   std::vector<uint8_t> at_limit(256, 0xAA);
   ASSERT_TRUE(invoke_contract(4, at_limit));
@@ -1016,7 +1010,7 @@ TEST_F(RCQTest, MaxEntrySizeBoundary)
   ASSERT_TRUE(queue.has_value());
   ASSERT_EQ(queue->metadata().live_entries, 1);
 
-  // 257 bytes: one past the limit — should fail.
+  // 257 bytes: one past the limit, should fail.
   std::vector<uint8_t> over_limit(257, 0xBB);
   ASSERT_FALSE(invoke_contract(4, over_limit));
 }
@@ -1109,7 +1103,7 @@ TEST_F(RCQTest, CrossBlockTypeChangeBytestringToRCQCostTracking)
   auto context = make_context();
   // The fuzz crash starts with 1B tokens granted once at init. After
   // many blocks of operations, the balance is partially consumed. Grant
-  // a large amount — the bug is in cost *tracking*, not insufficient funds.
+  // a large amount: the bug is in cost *tracking*, not insufficient funds.
   setup_grant_storage_token(contract_address_, 1'000'000'000);
 
   // Block 1: set bytestring on "rcq0" key.
@@ -1180,10 +1174,10 @@ TEST_F(RCQTest, EmptyConsumeOnAbsentKeyDoesNotPinType)
 {
   setup_grant_storage_token(contract_address_, 1'000'000'000);
 
-  // Transaction A: non-peek consume on absent key — no entry found, commits ok.
+  // Transaction A: non-peek consume on absent key; no entry found, commits ok.
   ASSERT_TRUE(invoke_contract(1, {1}));
 
-  // Transaction B (same block): write bytestring to same key — must not
+  // Transaction B (same block): write bytestring to same key; must not
   // conflict against the empty RCQ delta from transaction A.
   ASSERT_TRUE(invoke_contract(5, {0xAA}));
 }
@@ -1199,7 +1193,7 @@ TEST_F(RCQTest, EmptyConsumeOnDeletedKeyDoesNotPinType)
   // Transaction A: delete + consume(nothing) in one transaction.
   ASSERT_TRUE(invoke_contract(7, {}));
 
-  // Transaction B (same block): plain delete of same key — must not
+  // Transaction B (same block): plain delete of same key; must not
   // conflict against the delete + empty consume from transaction A.
   ASSERT_TRUE(invoke_contract(6, {}));
 }

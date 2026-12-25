@@ -66,6 +66,12 @@ template<is_syscall_meta SyscallMeta>
 constexpr bool kSyscallBodyIsDirect =
     !syscall_meta_detail::is_coroutine_return<SyscallBodyResult<SyscallMeta>>;
 
+// Whether the syscall can run with no SystemCallHandler. False for a
+// SyscallMeta that does not declare kIsStateless.
+template<is_syscall_meta SyscallMeta>
+constexpr bool kSyscallIsStateless =
+    requires { requires SyscallMeta::kIsStateless; };
+
 class SyscallAllowedErrors {
 public:
   SyscallAllowedErrors() = delete;

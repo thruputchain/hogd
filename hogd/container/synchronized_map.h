@@ -185,6 +185,27 @@ public:
     return &it->second;
   }
 
+  // Constructs the value for [key] in place from [args], under the bucket lock
+  // the caller already holds (from find()). Returns nullptr if [key] is
+  // present.
+  template<typename... Args> requires std::constructible_from<T, Args...>
+  T *emplace(const Key &key, const std::unique_lock<lock_type> &ul,
+             Args &&...args)
+  {
+    assert(std::has_single_bit(locks_.size()));
+    assert(locks_.size() == buckets_.size());
+    assert(ul.owns_lock());
+
+    size_t idx = hash_fn_(key) & (buckets_.size() - 1);
+    if (ul.mutex() != std::addressof(locks_[idx])) [[unlikely]]
+      panic("Wrong lock.");
+    auto [it, inserted] =
+        buckets_[idx].try_emplace(key, std::forward<Args>(args)...);
+    if (!inserted)
+      return nullptr;
+    return &it->second;
+  }
+
   std::tuple<T *, std::unique_lock<lock_type>, bool>
   find_or_insert(const Key &k, const T &obj)
   {

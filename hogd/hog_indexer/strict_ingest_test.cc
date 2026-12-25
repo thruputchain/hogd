@@ -33,6 +33,7 @@
 #include "hogd/base/test.h"
 #include "hogd/base/types.h"
 #include "hogd/base/xdr_util.h"
+#include "hogd/container/merkle/outbound_tree.h"
 #include "hogd/crypto/crypto.h"
 #include "hogd/hog_indexer/db.h"
 #include "hogd/hog_indexer/event_cursor.h"
@@ -138,6 +139,7 @@ make_block(BlockHeight height, ConsensusValueHash prev_hash,
   auto txs_root = compute_indexer_txs_root(canonical_bodies);
   EXPECT_TRUE(txs_root.has_value()) << txs_root.error();
   value.proposal_header.txs_hash = *txs_root;
+  value.proposal_header.outbound_hash = OutboundTree().root_hash(1);
   value.proposal_txs_hash = proposal_txs_compatibility_hash(proposal);
   IndexerCommittedBlockPayload payload{
       .format_version = kIndexerOutboxFormatVersion,
@@ -145,7 +147,7 @@ make_block(BlockHeight height, ConsensusValueHash prev_hash,
       .event_logs = std::move(logs),
       .tx_bodies = std::move(bodies),
   };
-  auto block = make_indexer_committed_block(payload)();
+  auto block = make_indexer_committed_block(payload);
   EXPECT_TRUE(block.has_value()) << block.error();
   return std::move(*block);
 }
@@ -234,7 +236,7 @@ TEST_F(StrictIndexerTest, FreshOriginExactRepeatAndBoundaryTransition)
             IndexerEpochOutcome::IndexerEpochConflict);
 
   IndexerCommittedBlock first = make_block(1, origin.first_prev_hash);
-  ASSERT_EQ(db_->apply_committed_block(origin, first)().outcome(),
+  ASSERT_EQ(db_->apply_committed_block(origin, first).outcome(),
             IndexerBlockApplyOutcome::IndexerBlockApplied);
   IndexerOutboxOrigin next =
       make_origin("hogp/next", 2, first.identity.consensus_hash, 1);
@@ -245,7 +247,7 @@ TEST_F(StrictIndexerTest, FreshOriginExactRepeatAndBoundaryTransition)
   EXPECT_EQ(transitioned.progress().last_consensus_hash,
             first.identity.consensus_hash);
 
-  EXPECT_EQ(db_->apply_committed_block(origin, first)().outcome(),
+  EXPECT_EQ(db_->apply_committed_block(origin, first).outcome(),
             IndexerBlockApplyOutcome::IndexerBlockOriginMismatch);
 
   IndexerOutboxOrigin reused =
@@ -254,7 +256,7 @@ TEST_F(StrictIndexerTest, FreshOriginExactRepeatAndBoundaryTransition)
             IndexerEpochOutcome::IndexerEpochConflict);
 }
 
-TEST_F(StrictIndexerTest, CommittedValidationAwaitsBeforeIngestMutex)
+TEST_F(StrictIndexerTest, CommittedBlockAppliesFromPoolWorker)
 {
   IndexerOutboxOrigin origin = make_origin();
   ASSERT_EQ(db_->initialize_epoch(origin).outcome(),
@@ -264,7 +266,7 @@ TEST_F(StrictIndexerTest, CommittedValidationAwaitsBeforeIngestMutex)
 
   auto apply_from_pool = [&]() -> x23::Async<IndexerBlockApplyResult> {
     co_await default_threadpool().bg();
-    co_return co_await db_->apply_committed_block(origin, block);
+    co_return db_->apply_committed_block(origin, block);
   };
 
   EXPECT_EQ(apply_from_pool()().outcome(),
@@ -284,7 +286,7 @@ TEST_F(StrictIndexerTest, ConcurrentValidationSerializesDurableMutation)
     validation_ready.wait();
   });
   auto apply = [&] {
-    return db_->apply_committed_block(origin, block)().outcome();
+    return db_->apply_committed_block(origin, block).outcome();
   };
   auto first = std::async(std::launch::async, apply);
   auto second = std::async(std::launch::async, apply);
@@ -316,7 +318,7 @@ TEST_F(StrictIndexerTest, TransitionReopensBeforeFirstNewProtocolBlock)
   ASSERT_EQ(db_->initialize_epoch(first_origin).outcome(),
             IndexerEpochOutcome::IndexerEpochInitialized);
   IndexerCommittedBlock first = make_block(1, first_origin.first_prev_hash);
-  ASSERT_EQ(db_->apply_committed_block(first_origin, first)().outcome(),
+  ASSERT_EQ(db_->apply_committed_block(first_origin, first).outcome(),
             IndexerBlockApplyOutcome::IndexerBlockApplied);
   IndexerOutboxOrigin second_origin =
       make_origin("hogp/b", 2, first.identity.consensus_hash, 1);
@@ -334,12 +336,12 @@ TEST_F(StrictIndexerTest, TransitionReopensBeforeFirstNewProtocolBlock)
             first.identity.consensus_hash);
 
   IndexerCommittedBlock second = make_block(2, first.identity.consensus_hash);
-  EXPECT_EQ(reopened->apply_committed_block(second_origin, second)().outcome(),
+  EXPECT_EQ(reopened->apply_committed_block(second_origin, second).outcome(),
             IndexerBlockApplyOutcome::IndexerBlockApplied);
   auto historical = reopened->get_block_by_height(1);
   ASSERT_TRUE(historical);
   if (const auto &value = *historical; value.has_value()) {
-    EXPECT_EQ(sha256(*value), first.identity.consensus_hash);
+    EXPECT_EQ(sha256(value->value), first.identity.consensus_hash);
   }
   else {
     FAIL() << "historical block is missing after protocol transition";
@@ -347,7 +349,7 @@ TEST_F(StrictIndexerTest, TransitionReopensBeforeFirstNewProtocolBlock)
   auto current = reopened->get_block_by_height(2);
   ASSERT_TRUE(current);
   if (const auto &value = *current; value.has_value()) {
-    EXPECT_EQ(sha256(*value), second.identity.consensus_hash);
+    EXPECT_EQ(sha256(value->value), second.identity.consensus_hash);
   }
   else {
     FAIL() << "current block is missing after protocol transition";
@@ -404,9 +406,9 @@ TEST_F(StrictIndexerTest,
             IndexerEpochOutcome::IndexerEpochInitialized);
 
   IndexerCommittedBlock first = make_block(1, boundary);
-  EXPECT_EQ(db_->apply_committed_block(epoch_a, first)().outcome(),
+  EXPECT_EQ(db_->apply_committed_block(epoch_a, first).outcome(),
             IndexerBlockApplyOutcome::IndexerBlockOriginMismatch);
-  EXPECT_EQ(db_->apply_committed_block(epoch_b, first)().outcome(),
+  EXPECT_EQ(db_->apply_committed_block(epoch_b, first).outcome(),
             IndexerBlockApplyOutcome::IndexerBlockOriginMismatch);
 
   db_.reset();
@@ -415,7 +417,7 @@ TEST_F(StrictIndexerTest,
   ASSERT_EQ(reopened->durable_progress().state(),
             IndexerProgressState::IndexerProgressInitialized);
   EXPECT_EQ(reopened->durable_progress().initialized().origin, epoch_c);
-  EXPECT_EQ(reopened->apply_committed_block(epoch_c, first)().outcome(),
+  EXPECT_EQ(reopened->apply_committed_block(epoch_c, first).outcome(),
             IndexerBlockApplyOutcome::IndexerBlockApplied);
 }
 
@@ -428,7 +430,7 @@ TEST_F(StrictIndexerTest, OrderedApplySupportsEventlessRootAndEmptyBlock)
   IndexerCommittedBlock first =
       make_block(1, origin.first_prev_hash,
                  ProposedTransactionBatch{make_body(6, 0xBB), eventless});
-  ASSERT_EQ(db_->apply_committed_block(origin, first)().outcome(),
+  ASSERT_EQ(db_->apply_committed_block(origin, first).outcome(),
             IndexerBlockApplyOutcome::IndexerBlockApplied);
 
   const TransactionHash eventless_hash = sha256(eventless.signed_tx.tx);
@@ -445,7 +447,7 @@ TEST_F(StrictIndexerTest, OrderedApplySupportsEventlessRootAndEmptyBlock)
   EXPECT_EQ(page->refs[0].tx_hash, eventless_hash);
 
   IndexerCommittedBlock empty = make_block(2, first.identity.consensus_hash);
-  ASSERT_EQ(db_->apply_committed_block(origin, empty)().outcome(),
+  ASSERT_EQ(db_->apply_committed_block(origin, empty).outcome(),
             IndexerBlockApplyOutcome::IndexerBlockApplied);
   IndexerProgress progress = db_->durable_progress();
   ASSERT_EQ(progress.state(), IndexerProgressState::IndexerProgressInitialized);
@@ -462,27 +464,27 @@ TEST_F(StrictIndexerTest, DuplicateLedgerAndFutureGapWriteNothing)
   ProposedTransaction future_body = make_body(9, 0xD0);
   IndexerCommittedBlock future =
       make_block(2, {}, ProposedTransactionBatch{future_body});
-  IndexerBlockApplyResult gap = db_->apply_committed_block(origin, future)();
+  IndexerBlockApplyResult gap = db_->apply_committed_block(origin, future);
   ASSERT_EQ(gap.outcome(), IndexerBlockApplyOutcome::IndexerBlockGap);
   EXPECT_EQ(gap.gap().expected_height, 1);
   EXPECT_FALSE(
       db_->get_tx_record(sha256(future_body.signed_tx.tx)).has_value());
 
   IndexerCommittedBlock first = make_block(1, origin.first_prev_hash);
-  ASSERT_EQ(db_->apply_committed_block(origin, first)().outcome(),
+  ASSERT_EQ(db_->apply_committed_block(origin, first).outcome(),
             IndexerBlockApplyOutcome::IndexerBlockApplied);
   IndexerCommittedBlock second = make_block(2, first.identity.consensus_hash);
-  ASSERT_EQ(db_->apply_committed_block(origin, second)().outcome(),
+  ASSERT_EQ(db_->apply_committed_block(origin, second).outcome(),
             IndexerBlockApplyOutcome::IndexerBlockApplied);
-  EXPECT_EQ(db_->apply_committed_block(origin, second)().outcome(),
+  EXPECT_EQ(db_->apply_committed_block(origin, second).outcome(),
             IndexerBlockApplyOutcome::IndexerBlockDuplicate);
-  EXPECT_EQ(db_->apply_committed_block(origin, first)().outcome(),
+  EXPECT_EQ(db_->apply_committed_block(origin, first).outcome(),
             IndexerBlockApplyOutcome::IndexerBlockDuplicate);
 
   IndexerCommittedBlock conflict = first;
   conflict.payload.consensus_value.proposal_header.block_timepoint++;
   refresh_identity(conflict);
-  EXPECT_EQ(db_->apply_committed_block(origin, conflict)().outcome(),
+  EXPECT_EQ(db_->apply_committed_block(origin, conflict).outcome(),
             IndexerBlockApplyOutcome::IndexerBlockContentConflict);
 }
 
@@ -501,7 +503,7 @@ TEST_F(StrictIndexerTest, RejectsPrevHashIdentityAndPairingConflicts)
       make_block(1, origin.first_prev_hash, ProposedTransactionBatch{body});
 
   auto expect_conflict = [&](const IndexerCommittedBlock &block) {
-    EXPECT_EQ(db_->apply_committed_block(origin, block)().outcome(),
+    EXPECT_EQ(db_->apply_committed_block(origin, block).outcome(),
               IndexerBlockApplyOutcome::IndexerBlockContentConflict);
     EXPECT_EQ(db_->durable_progress().initialized().contiguous_height, 0);
   };
@@ -531,7 +533,7 @@ TEST_F(StrictIndexerTest, ReopenRestoresExactProgressAndRejectsCorruption)
   ASSERT_EQ(db_->initialize_epoch(origin).outcome(),
             IndexerEpochOutcome::IndexerEpochInitialized);
   IndexerCommittedBlock first = make_block(1, origin.first_prev_hash);
-  ASSERT_EQ(db_->apply_committed_block(origin, first)().outcome(),
+  ASSERT_EQ(db_->apply_committed_block(origin, first).outcome(),
             IndexerBlockApplyOutcome::IndexerBlockApplied);
   const IndexerInitializedProgress before =
       db_->durable_progress().initialized();
@@ -554,7 +556,7 @@ TEST_F(StrictIndexerTest, ReopenRejectsMalformedPerHeightIdentity)
   ASSERT_EQ(db_->initialize_epoch(origin).outcome(),
             IndexerEpochOutcome::IndexerEpochInitialized);
   IndexerCommittedBlock first = make_block(1, origin.first_prev_hash);
-  ASSERT_EQ(db_->apply_committed_block(origin, first)().outcome(),
+  ASSERT_EQ(db_->apply_committed_block(origin, first).outcome(),
             IndexerBlockApplyOutcome::IndexerBlockApplied);
   db_.reset();
 
@@ -740,7 +742,7 @@ TEST_F(StrictIndexerTest, HistoricalIdentitiesAreValidatedLazily)
   IndexerCommittedBlock first;
   for (BlockHeight height = 1; height <= 100; ++height) {
     IndexerCommittedBlock block = make_block(height, previous);
-    ASSERT_EQ(db_->apply_committed_block(origin, block)().outcome(),
+    ASSERT_EQ(db_->apply_committed_block(origin, block).outcome(),
               IndexerBlockApplyOutcome::IndexerBlockApplied);
     previous = block.identity.consensus_hash;
     if (height == 1) {
@@ -755,7 +757,7 @@ TEST_F(StrictIndexerTest, HistoricalIdentitiesAreValidatedLazily)
   auto reopened = IndexDB::open(path_);
   ASSERT_TRUE(reopened.has_value());
   EXPECT_EQ(reopened->durable_progress().initialized().contiguous_height, 100);
-  EXPECT_EQ(reopened->apply_committed_block(origin, first)().outcome(),
+  EXPECT_EQ(reopened->apply_committed_block(origin, first).outcome(),
             IndexerBlockApplyOutcome::IndexerBlockInternalFailure);
 }
 
@@ -774,7 +776,7 @@ TEST_F(StrictIndexerTest, AtomicBatchNeverMakesOnePointRowVisibleAlone)
       make_block(1, origin.first_prev_hash, std::move(bodies));
   std::atomic<bool> done = false;
   std::thread writer([&] {
-    EXPECT_EQ(db_->apply_committed_block(origin, block)().outcome(),
+    EXPECT_EQ(db_->apply_committed_block(origin, block).outcome(),
               IndexerBlockApplyOutcome::IndexerBlockApplied);
     done.store(true, std::memory_order_release);
   });
@@ -827,7 +829,7 @@ TEST_F(StrictIndexerTest,
   }
   const IndexerCommittedBlock block =
       make_block(1, origin.first_prev_hash, std::move(bodies), std::move(logs));
-  ASSERT_EQ(db_->apply_committed_block(origin, block)().outcome(),
+  ASSERT_EQ(db_->apply_committed_block(origin, block).outcome(),
             IndexerBlockApplyOutcome::IndexerBlockApplied);
 
   // Indexed rows and durable progress must reopen at the same committed height.
@@ -959,13 +961,13 @@ TEST_F(StrictIndexerTest, BlockQueriesRequireCompleteHistory)
   EXPECT_FALSE(db_->get_block_by_height(1));
 
   const auto block = make_block(1, origin.first_prev_hash);
-  ASSERT_EQ(db_->apply_committed_block(origin, block)().outcome(),
+  ASSERT_EQ(db_->apply_committed_block(origin, block).outcome(),
             IndexerBlockApplyOutcome::IndexerBlockApplied);
   auto found = db_->get_block_by_height(1);
   ASSERT_TRUE(found);
   const auto &value = *found;
   if (value) {
-    EXPECT_EQ(sha256(*value), block.identity.consensus_hash);
+    EXPECT_EQ(sha256(value->value), block.identity.consensus_hash);
   }
   else {
     FAIL() << "committed block metadata is missing";
@@ -989,9 +991,9 @@ TEST_F(StrictIndexerTest, BlockQueriesRequireCompleteHistory)
 
   RecentTxFailureCache failures;
   IndexerBlockExplorerRpc rpc(*db_, failures);
-  EXPECT_EQ(rpc.get_block_by_height(1)().outcome(),
+  EXPECT_EQ(rpc.get_block_by_height(1).outcome(),
             BlockLookupOutcome::BlockFound);
-  EXPECT_EQ(rpc.get_block_by_height(0)().outcome(),
+  EXPECT_EQ(rpc.get_block_by_height(0).outcome(),
             BlockLookupOutcome::BlockNotFound);
 }
 
@@ -1008,7 +1010,7 @@ TEST_F(StrictIndexerTest, BlockPagesResumeAcrossRestartAndChainAdvance)
   }
   std::ranges::sort(expected);
   const auto block = make_block(1, origin.first_prev_hash, bodies);
-  ASSERT_EQ(db_->apply_committed_block(origin, block)().outcome(),
+  ASSERT_EQ(db_->apply_committed_block(origin, block).outcome(),
             IndexerBlockApplyOutcome::IndexerBlockApplied);
 
   for (const auto order : {IterationOrder::IterationOrderAscending,
@@ -1038,7 +1040,7 @@ TEST_F(StrictIndexerTest, BlockPagesResumeAcrossRestartAndChainAdvance)
     const auto later =
         make_block(2, block.identity.consensus_hash,
                    ProposedTransactionBatch{make_body(9999, 0xCC)});
-    const auto applied = db_->apply_committed_block(origin, later)().outcome();
+    const auto applied = db_->apply_committed_block(origin, later).outcome();
     EXPECT_TRUE(applied == IndexerBlockApplyOutcome::IndexerBlockApplied ||
                 applied == IndexerBlockApplyOutcome::IndexerBlockDuplicate);
     for (unsigned pages = 0; !query.cursor.empty() && pages < 20; ++pages) {
@@ -1061,13 +1063,18 @@ TEST_F(StrictIndexerTest, BlockPagesResumeAcrossRestartAndChainAdvance)
       std::ranges::reverse(ordered);
     }
     EXPECT_EQ(observed, ordered);
+    RecentTxFailureCache failures;
+    IndexerBlockExplorerRpc rpc(*db_, failures);
+    auto walked = rpc.get_block_by_height(1);
+    ASSERT_EQ(walked.outcome(), BlockLookupOutcome::BlockFound);
+    EXPECT_EQ(walked.block().transaction_count, observed.size());
     query.cursor.clear();
     query.limit = UINT32_MAX;
     auto capped = db_->get_transactions_by_block(query);
     ASSERT_TRUE(capped);
     EXPECT_EQ(capped->refs.size(), 200);
   }
-  EXPECT_EQ(db_->apply_committed_block(origin, block)().outcome(),
+  EXPECT_EQ(db_->apply_committed_block(origin, block).outcome(),
             IndexerBlockApplyOutcome::IndexerBlockDuplicate);
 }
 
@@ -1085,7 +1092,7 @@ TEST_F(StrictIndexerTest, BlockPageIteratorWorkIgnoresUnrelatedHistory)
                                  static_cast<uint8_t>(height)));
     }
     const auto block = make_block(height, previous, bodies);
-    ASSERT_EQ(db_->apply_committed_block(origin, block)().outcome(),
+    ASSERT_EQ(db_->apply_committed_block(origin, block).outcome(),
               IndexerBlockApplyOutcome::IndexerBlockApplied);
     previous = block.identity.consensus_hash;
   }
@@ -1130,9 +1137,9 @@ TEST_F(StrictIndexerTest, ContinuationWaitsForReplacementIndexToCatchUp)
   const auto second =
       make_block(2, first.identity.consensus_hash,
                  ProposedTransactionBatch{make_body(1, 1), make_body(2, 2)});
-  ASSERT_EQ(db_->apply_committed_block(origin, first)().outcome(),
+  ASSERT_EQ(db_->apply_committed_block(origin, first).outcome(),
             IndexerBlockApplyOutcome::IndexerBlockApplied);
-  ASSERT_EQ(db_->apply_committed_block(origin, second)().outcome(),
+  ASSERT_EQ(db_->apply_committed_block(origin, second).outcome(),
             IndexerBlockApplyOutcome::IndexerBlockApplied);
   BlockTransactionQuery query{};
   query.height = 2;
@@ -1144,7 +1151,7 @@ TEST_F(StrictIndexerTest, ContinuationWaitsForReplacementIndexToCatchUp)
   ASSERT_TRUE(replacement);
   ASSERT_EQ(replacement->initialize_epoch(origin).outcome(),
             IndexerEpochOutcome::IndexerEpochInitialized);
-  ASSERT_EQ(replacement->apply_committed_block(origin, first)().outcome(),
+  ASSERT_EQ(replacement->apply_committed_block(origin, first).outcome(),
             IndexerBlockApplyOutcome::IndexerBlockApplied);
   auto initial = replacement->get_transactions_by_block(query);
   ASSERT_TRUE(initial);
@@ -1155,9 +1162,9 @@ TEST_F(StrictIndexerTest, ContinuationWaitsForReplacementIndexToCatchUp)
   EXPECT_EQ(waiting.error().code(), IndexerErrorCode::kHistoryUnavailable);
   RecentTxFailureCache failures;
   IndexerBlockExplorerRpc rpc(*replacement, failures);
-  EXPECT_EQ(rpc.get_transactions_by_block(query)().outcome(),
+  EXPECT_EQ(rpc.get_transactions_by_block(query).outcome(),
             IndexerQueryOutcome::IndexerQueryHistoryUnavailable);
-  ASSERT_EQ(replacement->apply_committed_block(origin, second)().outcome(),
+  ASSERT_EQ(replacement->apply_committed_block(origin, second).outcome(),
             IndexerBlockApplyOutcome::IndexerBlockApplied);
   auto resumed = replacement->get_transactions_by_block(query);
   ASSERT_TRUE(resumed);
@@ -1173,10 +1180,10 @@ TEST_F(StrictIndexerTest, BlockCursorCannotChangeHeightOrBlockIdentity)
   const auto block =
       make_block(1, origin.first_prev_hash,
                  ProposedTransactionBatch{make_body(1, 1), make_body(2, 2)});
-  ASSERT_EQ(db_->apply_committed_block(origin, block)().outcome(),
+  ASSERT_EQ(db_->apply_committed_block(origin, block).outcome(),
             IndexerBlockApplyOutcome::IndexerBlockApplied);
   const auto second = make_block(2, block.identity.consensus_hash);
-  ASSERT_EQ(db_->apply_committed_block(origin, second)().outcome(),
+  ASSERT_EQ(db_->apply_committed_block(origin, second).outcome(),
             IndexerBlockApplyOutcome::IndexerBlockApplied);
   BlockTransactionQuery query{};
   query.height = 1;
@@ -1274,7 +1281,7 @@ TEST_F(StrictIndexerTest, BlockCursorCannotChangeHeightOrBlockIdentity)
   EXPECT_EQ(cross_query.error().code(), IndexerErrorCode::kInvalidCursor);
   RecentTxFailureCache failures;
   IndexerBlockExplorerRpc rpc(*db_, failures);
-  EXPECT_EQ(rpc.get_transactions_by_block(query)().outcome(),
+  EXPECT_EQ(rpc.get_transactions_by_block(query).outcome(),
             IndexerQueryOutcome::IndexerQueryInvalidCursor);
 }
 
@@ -1318,7 +1325,7 @@ TEST_F(StrictIndexerTest, HistoryPagesFailClosedOnStoredRecordCorruption)
       const auto block =
           make_block(height, previous,
                      ProposedTransactionBatch{make_body(height, 0xA0)});
-      ASSERT_EQ(db_->apply_committed_block(origin, block)().outcome(),
+      ASSERT_EQ(db_->apply_committed_block(origin, block).outcome(),
                 IndexerBlockApplyOutcome::IndexerBlockApplied);
       previous = block.identity.consensus_hash;
     }
@@ -1410,7 +1417,7 @@ TEST_F(StrictIndexerTest, HistoryPagesFailClosedOnStoredRecordCorruption)
         events.filters[0].topics.topic0.push_back(topic);
       }
       if (damage != Damage::kBodyHash) {
-        EXPECT_EQ(rpc.get_events(events)().outcome(),
+        EXPECT_EQ(rpc.get_events(events).outcome(),
                   IndexerQueryOutcome::IndexerQueryInternalFailure);
         // A budget cut before the damaged candidate can return a cursor,
         // but resuming into corruption must fail without a partial page or a
@@ -1430,7 +1437,7 @@ TEST_F(StrictIndexerTest, HistoryPagesFailClosedOnStoredRecordCorruption)
       else {
         // Event-only legacy ingestion has no body; event reads depend on the
         // receipt identity and emitter projection, not the transaction body.
-        const auto event_page = rpc.get_events(events)();
+        const auto event_page = rpc.get_events(events);
         ASSERT_EQ(event_page.outcome(), IndexerQueryOutcome::IndexerQueryOk);
         EXPECT_EQ(event_page.page().events.size(), 3);
       }
@@ -1446,7 +1453,7 @@ TEST_F(StrictIndexerTest, HistoryPagesFailClosedOnStoredRecordCorruption)
         root.address = address;
         root.order = order;
         root.anchor = anchor;
-        const auto page = rpc.get_transactions_by_address(root)();
+        const auto page = rpc.get_transactions_by_address(root);
         ASSERT_EQ(page.outcome(), IndexerQueryOutcome::IndexerQueryOk);
         ASSERT_EQ(page.page().refs.size(), 3);
         EXPECT_EQ(page.page().refs[1].tx_hash, hash);
@@ -1459,20 +1466,20 @@ TEST_F(StrictIndexerTest, HistoryPagesFailClosedOnStoredRecordCorruption)
         TransactionQuery transactions{};
         transactions.order = order;
         transactions.anchor = anchor;
-        EXPECT_EQ(rpc.get_transactions(transactions)().outcome(),
+        EXPECT_EQ(rpc.get_transactions(transactions).outcome(),
                   IndexerQueryOutcome::IndexerQueryInternalFailure);
         if (damage != Damage::kShort && damage != Damage::kNegativeHeight) {
           // Only the requested page is hydrated. A later damaged payload
           // cannot prevent the intact first page from being read.
           transactions.limit = 1;
-          const auto first = rpc.get_transactions(transactions)();
+          const auto first = rpc.get_transactions(transactions);
           ASSERT_EQ(first.outcome(), IndexerQueryOutcome::IndexerQueryOk);
           ASSERT_EQ(first.page().transactions.size(), 1);
           EXPECT_EQ(first.page().transactions[0].height,
                     order == IterationOrder::IterationOrderAscending ? 1 : 3);
           ASSERT_FALSE(first.page().cursor.empty());
           transactions.cursor = first.page().cursor;
-          EXPECT_EQ(rpc.get_transactions(transactions)().outcome(),
+          EXPECT_EQ(rpc.get_transactions(transactions).outcome(),
                     IndexerQueryOutcome::IndexerQueryInternalFailure);
         }
       }
@@ -1497,7 +1504,7 @@ TEST_F(StrictIndexerTest, HistoryContractKeysMustBeWellFormedAndMatchRootBody)
     const auto body = make_body(1, 0xA0);
     const auto block =
         make_block(1, origin.first_prev_hash, ProposedTransactionBatch{body});
-    ASSERT_EQ(opened->apply_committed_block(origin, block)().outcome(),
+    ASSERT_EQ(opened->apply_committed_block(origin, block).outcome(),
               IndexerBlockApplyOutcome::IndexerBlockApplied);
     db_ = std::make_unique<IndexDB>(std::move(*opened));
     db_.reset();
@@ -1546,7 +1553,7 @@ TEST_F(StrictIndexerTest, HistoryContractKeysMustBeWellFormedAndMatchRootBody)
       root.anchor = anchor;
       root.limit = 1;
       // A well-formed ROOT_TX key is served without reading its body.
-      EXPECT_EQ(rpc.get_transactions_by_address(root)().outcome(),
+      EXPECT_EQ(rpc.get_transactions_by_address(root).outcome(),
                 damage == 0 ? IndexerQueryOutcome::IndexerQueryOk
                             : IndexerQueryOutcome::IndexerQueryInternalFailure);
       if (malformed || damage == 3) {
@@ -1556,7 +1563,7 @@ TEST_F(StrictIndexerTest, HistoryContractKeysMustBeWellFormedAndMatchRootBody)
         events.limit = 1;
         events.filters.push_back(
             EventFilter{.contract_addresses = {address}, .topics = {}});
-        EXPECT_EQ(rpc.get_events(events)().outcome(),
+        EXPECT_EQ(rpc.get_events(events).outcome(),
                   IndexerQueryOutcome::IndexerQueryInternalFailure);
       }
     }
@@ -1583,7 +1590,7 @@ TEST_F(StrictIndexerTest,
       const auto block =
           make_block(height, previous,
                      ProposedTransactionBatch{make_body(height, 0xA0)});
-      ASSERT_EQ(db_->apply_committed_block(origin, block)().outcome(),
+      ASSERT_EQ(db_->apply_committed_block(origin, block).outcome(),
                 IndexerBlockApplyOutcome::IndexerBlockApplied);
       previous = block.identity.consensus_hash;
     }
@@ -1643,9 +1650,9 @@ TEST_F(StrictIndexerTest,
     RecentTxFailureCache failures;
     {
       IndexerBlockExplorerRpc rpc(*db_, failures);
-      EXPECT_EQ(rpc.get_events(forged_events)().outcome(),
+      EXPECT_EQ(rpc.get_events(forged_events).outcome(),
                 IndexerQueryOutcome::IndexerQueryInvalidCursor);
-      EXPECT_EQ(rpc.get_transactions(forged_transactions)().outcome(),
+      EXPECT_EQ(rpc.get_transactions(forged_transactions).outcome(),
                 IndexerQueryOutcome::IndexerQueryInvalidCursor);
       auto wrong_height = transactions;
       auto wrong_position =
@@ -1662,9 +1669,9 @@ TEST_F(StrictIndexerTest,
       wrong_height.cursor.append_range(std::span<const uint8_t>(
           reinterpret_cast<const uint8_t *>(wrong_encoding.data()),
           wrong_encoding.size()));
-      EXPECT_EQ(rpc.get_transactions(wrong_height)().outcome(),
+      EXPECT_EQ(rpc.get_transactions(wrong_height).outcome(),
                 IndexerQueryOutcome::IndexerQueryInvalidCursor);
-      EXPECT_EQ(rpc.get_transactions_by_address(forged_root)().outcome(),
+      EXPECT_EQ(rpc.get_transactions_by_address(forged_root).outcome(),
                 IndexerQueryOutcome::IndexerQueryInvalidCursor);
       // A bounded scan may resume from its last validated candidate even
       // when that event did not match the topic filter.
@@ -1685,7 +1692,7 @@ TEST_F(StrictIndexerTest,
       filtered.cursor.clear();
       filtered.cursor.append_range(std::span<const uint8_t>(
           reinterpret_cast<const uint8_t *>(encoded.data()), encoded.size()));
-      const auto filtered_page = rpc.get_events(filtered)();
+      const auto filtered_page = rpc.get_events(filtered);
       ASSERT_EQ(filtered_page.outcome(), IndexerQueryOutcome::IndexerQueryOk);
       EXPECT_TRUE(filtered_page.page().events.empty());
       EXPECT_TRUE(filtered_page.page().cursor.empty());
@@ -1701,12 +1708,12 @@ TEST_F(StrictIndexerTest,
     db_ = std::make_unique<IndexDB>(std::move(*opened));
     {
       IndexerBlockExplorerRpc rpc(*db_, failures);
-      EXPECT_EQ(rpc.get_events(events)().outcome(),
+      EXPECT_EQ(rpc.get_events(events).outcome(),
                 IndexerQueryOutcome::IndexerQueryInternalFailure);
-      EXPECT_EQ(rpc.get_transactions(transactions)().outcome(),
+      EXPECT_EQ(rpc.get_transactions(transactions).outcome(),
                 IndexerQueryOutcome::IndexerQueryInternalFailure);
       // Address refs never read tx_index rows.
-      EXPECT_EQ(rpc.get_transactions_by_address(root)().outcome(),
+      EXPECT_EQ(rpc.get_transactions_by_address(root).outcome(),
                 IndexerQueryOutcome::IndexerQueryOk);
     }
     db_.reset();
@@ -1717,11 +1724,11 @@ TEST_F(StrictIndexerTest,
     db_ = std::make_unique<IndexDB>(std::move(*opened));
     IndexerBlockExplorerRpc rpc(*db_, failures);
     // Event references still prove that their hydration row is missing.
-    EXPECT_EQ(rpc.get_events(events)().outcome(),
+    EXPECT_EQ(rpc.get_events(events).outcome(),
               IndexerQueryOutcome::IndexerQueryInternalFailure);
-    EXPECT_EQ(rpc.get_transactions_by_address(root)().outcome(),
+    EXPECT_EQ(rpc.get_transactions_by_address(root).outcome(),
               IndexerQueryOutcome::IndexerQueryOk);
-    EXPECT_EQ(rpc.get_transactions(transactions)().outcome(),
+    EXPECT_EQ(rpc.get_transactions(transactions).outcome(),
               IndexerQueryOutcome::IndexerQueryInvalidCursor);
   }
 }
@@ -1734,7 +1741,7 @@ TEST_F(StrictIndexerTest, BlockQueryCorruptionIsNotAnEmptyResult)
   const auto body = make_body(1, 1);
   const auto block =
       make_block(1, origin.first_prev_hash, ProposedTransactionBatch{body});
-  ASSERT_EQ(db_->apply_committed_block(origin, block)().outcome(),
+  ASSERT_EQ(db_->apply_committed_block(origin, block).outcome(),
             IndexerBlockApplyOutcome::IndexerBlockApplied);
   db_.reset();
   overwrite_default_metadata(
@@ -1751,7 +1758,7 @@ TEST_F(StrictIndexerTest, BlockQueryCorruptionIsNotAnEmptyResult)
   EXPECT_EQ(page.error().code(), IndexerErrorCode::kInternal);
   RecentTxFailureCache failures;
   IndexerBlockExplorerRpc rpc(*db_, failures);
-  EXPECT_EQ(rpc.get_transactions_by_block(query)().outcome(),
+  EXPECT_EQ(rpc.get_transactions_by_block(query).outcome(),
             IndexerQueryOutcome::IndexerQueryInternalFailure);
 
   db_.reset();
@@ -1766,7 +1773,7 @@ TEST_F(StrictIndexerTest, BlockQueryCorruptionIsNotAnEmptyResult)
   ASSERT_FALSE(metadata);
   EXPECT_EQ(metadata.error().code(), IndexerErrorCode::kInternal);
   IndexerBlockExplorerRpc broken_rpc(*db_, failures);
-  EXPECT_THROW(broken_rpc.get_block_by_height(1)(), std::runtime_error);
+  EXPECT_THROW(broken_rpc.get_block_by_height(1), std::runtime_error);
 }
 
 TEST_F(StrictIndexerTest, BlockQueryFormatChangeRequiresExplicitRebuild)
@@ -1775,7 +1782,7 @@ TEST_F(StrictIndexerTest, BlockQueryFormatChangeRequiresExplicitRebuild)
   ASSERT_EQ(db_->initialize_epoch(origin).outcome(),
             IndexerEpochOutcome::IndexerEpochInitialized);
   const auto block = make_block(1, origin.first_prev_hash);
-  ASSERT_EQ(db_->apply_committed_block(origin, block)().outcome(),
+  ASSERT_EQ(db_->apply_committed_block(origin, block).outcome(),
             IndexerBlockApplyOutcome::IndexerBlockApplied);
   db_.reset();
   overwrite_default_metadata(path_, IndexerKeyFormat::kBlockQueryFormatKey,
@@ -1792,7 +1799,7 @@ TEST_F(StrictIndexerTest, OldStrictIndexRemainsAvailableWhileSourceCanReplay)
             IndexerEpochOutcome::IndexerEpochInitialized);
   const auto block = make_block(1, origin.first_prev_hash,
                                 ProposedTransactionBatch{make_body(1, 1)});
-  ASSERT_EQ(db_->apply_committed_block(origin, block)().outcome(),
+  ASSERT_EQ(db_->apply_committed_block(origin, block).outcome(),
             IndexerBlockApplyOutcome::IndexerBlockApplied);
   db_.reset();
   // Model a pre-feature strict database: its existing progress cannot prove
@@ -1807,7 +1814,7 @@ TEST_F(StrictIndexerTest, OldStrictIndexRemainsAvailableWhileSourceCanReplay)
   ASSERT_FALSE(unavailable);
   EXPECT_EQ(unavailable.error().code(), IndexerErrorCode::kQueryNotReady);
   const auto next = make_block(2, block.identity.consensus_hash);
-  EXPECT_EQ(old->apply_committed_block(origin, next)().outcome(),
+  EXPECT_EQ(old->apply_committed_block(origin, next).outcome(),
             IndexerBlockApplyOutcome::IndexerBlockApplied);
   ASSERT_TRUE(old->latest_block());
   EXPECT_EQ(*old->latest_block(), 2);
@@ -1820,18 +1827,18 @@ TEST_F(StrictIndexerTest, OldStrictIndexRemainsAvailableWhileSourceCanReplay)
     ASSERT_TRUE(rebuilt);
     EXPECT_EQ(rebuilt->initialize_epoch(origin).outcome(),
               IndexerEpochOutcome::IndexerEpochInitialized);
-    EXPECT_EQ(rebuilt->apply_committed_block(origin, block)().outcome(),
+    EXPECT_EQ(rebuilt->apply_committed_block(origin, block).outcome(),
               IndexerBlockApplyOutcome::IndexerBlockApplied);
   }
   auto rebuilt = IndexDB::open(rebuilt_path);
   ASSERT_TRUE(rebuilt);
-  EXPECT_EQ(rebuilt->apply_committed_block(origin, block)().outcome(),
+  EXPECT_EQ(rebuilt->apply_committed_block(origin, block).outcome(),
             IndexerBlockApplyOutcome::IndexerBlockDuplicate);
   auto metadata = rebuilt->get_block_by_height(1);
   ASSERT_TRUE(metadata);
   const auto &value = *metadata;
   if (value) {
-    EXPECT_EQ(sha256(*value), block.identity.consensus_hash);
+    EXPECT_EQ(sha256(value->value), block.identity.consensus_hash);
   }
   else {
     FAIL() << "rebuilt block metadata is missing";
@@ -1847,7 +1854,7 @@ TEST_F(StrictIndexerTest, MissingBlockReferencesCannotLookLikeAnEmptyBlock)
   const auto body = make_body(1, 1);
   const auto block =
       make_block(1, origin.first_prev_hash, ProposedTransactionBatch{body});
-  ASSERT_EQ(db_->apply_committed_block(origin, block)().outcome(),
+  ASSERT_EQ(db_->apply_committed_block(origin, block).outcome(),
             IndexerBlockApplyOutcome::IndexerBlockApplied);
   db_.reset();
   overwrite_column_family(
@@ -1884,7 +1891,7 @@ TEST_F(StrictIndexerTest, DuplicateHashesCannotCommitPartialBlockProjection)
     const auto event = block.payload.event_logs.front();
     block.payload.tx_bodies.push_back(body);
     block.payload.event_logs.push_back(event);
-    EXPECT_EQ(db_->apply_committed_block(origin, block)().outcome(),
+    EXPECT_EQ(db_->apply_committed_block(origin, block).outcome(),
               IndexerBlockApplyOutcome::IndexerBlockContentConflict);
     EXPECT_EQ(db_->durable_progress().initialized().contiguous_height, 0);
     EXPECT_FALSE(db_->get_tx_record(event.tx_hash));

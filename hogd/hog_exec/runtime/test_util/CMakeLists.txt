@@ -17,5 +17,6 @@ target_link_libraries(
   runtime_test_util
   hogd
   hog_db
+  merkle
 )
 

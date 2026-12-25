@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <exception>
 #include <optional>
 #include <utility>
 
@@ -72,23 +73,22 @@ public:
   // Registering is what lets the mempool start serving the coordinator, so an
   // auth server calls this only once it has subscribed to the db. Only one
   // auth server is supported, so a second registration fails.
-  static x23::Async<IntroAuthResult> mempoolauth_intro_auth(AuthCard card)
+  static IntroAuthResult mempoolauth_intro_auth(const AuthCard &card)
   {
     IntroAuthResult result = auth_info(card.protocol);
     if (result.outcome() == IntroAuthOutcome::kSuccess &&
         !Registration::registration().register_auth(card)) {
       warn("Rejecting auth registration: an auth server is already "
            "registered");
-      co_return IntroAuthResult(IntroAuthOutcome::kFailure);
+      return IntroAuthResult(IntroAuthOutcome::kFailure);
     }
-    co_return result;
+    return result;
   }
 
   // What an auth server needs to subscribe to the db before it registers.
-  static x23::Async<IntroAuthResult>
-  mempoolauth_get_auth_info(ProtocolCommit protocol)
+  static IntroAuthResult mempoolauth_get_auth_info(ProtocolCommit protocol)
   {
-    co_return auth_info(protocol);
+    return auth_info(protocol);
   }
 
   // Collects the run of chunks the auth server sends for a height and runs
@@ -125,7 +125,14 @@ public:
       break;
     }
 
-    co_await (*callback)(height, std::move(key_changes));
+    // Release the in-flight count even if the callback throws, so
+    // unregister_callback() does not wait forever.
+    std::exception_ptr failure;
+    try {
+      co_await (*callback)(height, std::move(key_changes));
+    } catch (...) {
+      failure = std::current_exception();
+    }
 
     {
       x23::CoroGuard cg;
@@ -137,6 +144,9 @@ public:
       });
       callbacks_in_flight_.broadcast(&default_threadpool());
     }
+    if (failure) {
+      std::rethrow_exception(failure);
+    }
   }
 
   static x23::Async<auth_sched_client_t> get_client()
@@ -147,9 +157,10 @@ public:
     auto ret = co_await create_client<AuthMempool1>(
         server_address_to_sockaddr(card.address_for_mempool), /*retry=*/false,
         /*max_message_size=*/kBulkRpcMaxMessageSize);
-    if (!ret)
+    if (!ret) {
       panic("rpc_from_auth get_client connect failed: {}",
             ret.error().error_code().message());
+    }
     co_return std::move(*ret);
   }
 
@@ -186,6 +197,6 @@ private:
   x23::CoroFutex<size_t> callbacks_in_flight_{0};
 };
 
-static_assert(is_MempoolAuth1<MempoolAuthRpc *, x23::Async>);
+static_assert(is_MempoolAuth1<MempoolAuthRpc *, x23::MaybeAsync>);
 
 } // namespace hogd

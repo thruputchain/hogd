@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <exception>
 #include <format>
+#include <numeric>
 #include <optional>
 #include <ranges>
 #include <span>
@@ -41,67 +42,22 @@
 
 namespace hogd {
 
-// Creates an index sequence for a given set of args, denoting
-// at what indices (into the list of uint64_t syscall inputs)
-// does each logical syscall argument start.
-//
-// For example, a syscall that takes a span argument (2 syscall uint64_t inputs)
-// and a SHA256Hash& (1 syscall uint64_t input)
-// would produce the index sequence <0, 2>; the first argument takes indices 0
-// and 1, and the second takes index 2.
-
-template<size_t Base, typename Arg, typename... Args>
-constexpr auto
-make_offset_seqs_internal()
-{
-  if constexpr (sizeof...(Args) == 0) {
-    return std::index_sequence<Base>{};
-  }
-  else {
-
-    // auto [... tail] =
-    //    make_offset_seqs<Base + SyscallArgParams<Arg>::kNumInputs, Args...>();
-    // return std::index_sequence<Base, tail...>{};
-    return []<size_t... Tail>(std::index_sequence<Tail...> /*unused*/) {
-      return std::index_sequence<Base, Tail...>{};
-    }(make_offset_seqs_internal<Base + SyscallArgParams<Arg>::kNumInputs,
-                                Args...>());
-  }
-}
-
-template<size_t Base, typename... Args>
-constexpr auto
-make_offset_seqs()
-{
-  if constexpr (sizeof...(Args) == 0) {
-    return std::index_sequence<>{};
-  }
-  else {
-    return make_offset_seqs_internal<Base, Args...>();
-  }
-}
-
-template<size_t I, typename T> struct TypeNum;
-
-template<size_t I, typename Arg, typename... Args>
-requires (I <= sizeof...(Args))
-struct TypeNum<I, std::tuple<Arg, Args...>> {
-  using type = TypeNum<I - 1, std::tuple<Args...>>::type;
-};
-
-template<typename Arg, typename... Args>
-struct TypeNum<0, std::tuple<Arg, Args...>> {
-  using type = Arg;
-};
-
-template<typename Ret, typename... Args>
-requires (is_syscall_arg_param<Args> && ...)
+template<typename... Args> requires (is_syscall_arg_param<Args> && ...)
 struct SyscallTypeParams {
-  using ret_t = Ret;
   using args_t = std::tuple<Args...>;
 
-  constexpr static auto kArgOffsetIndices = make_offset_seqs<0, Args...>();
-  constexpr static size_t kNumArgs = std::tuple_size<args_t>();
+  constexpr static size_t kNumArgs = sizeof...(Args);
+
+  // Where each argument starts in the syscall's input words. A span takes two
+  // words, so a syscall taking (span, SHA256Hash&) has offsets {0, 2}.
+  constexpr static std::array<size_t, kNumArgs> kArgOffsets = [] {
+    const std::array<size_t, kNumArgs> widths{
+        SyscallArgParams<Args>::kNumInputs...};
+    std::array<size_t, kNumArgs> offsets{};
+    std::exclusive_scan(widths.begin(), widths.end(), offsets.begin(),
+                        size_t{0});
+    return offsets;
+  }();
 
   // Total number of register argument words this syscall consumes (each arg
   // type contributes SyscallArgParams<Arg>::kNumInputs: scalars 1, spans 2,
@@ -111,19 +67,12 @@ struct SyscallTypeParams {
       (size_t{0} + ... + SyscallArgParams<Args>::kNumInputs);
 
   template<size_t I> requires (I < sizeof...(Args))
-  using arg_i = TypeNum<I, std::tuple<Args...>>::type;
+  using arg_i = std::tuple_element_t<I, args_t>;
 
   template<size_t I> requires (I < sizeof...(Args))
   constexpr static size_t offset_i()
   {
-    // with structured bindings for parameter packs (cpp26)
-
-    // auto [... offsets] = kArgOffsetIndices;
-    // return offsets...[I];
-
-    return []<size_t... Is>(std::index_sequence<Is...>) {
-      return std::array{Is...}[I];
-    }(kArgOffsetIndices);
+    return kArgOffsets[I];
   }
 };
 
@@ -133,12 +82,13 @@ class SystemCallHandler;
 
 template<typename> struct SyscallTypes;
 
+// stateless: true in hog_exec_syscalls.yaml. The handler may be null.
 template<typename Ret, typename... Args>
 requires (is_syscall_arg_param<Args> && ...)
-struct SyscallTypes<Ret (*)(SystemCallHandler &, WrappedGasAmount, Args...)>
-  : public SyscallTypeParams<Ret, Args...> {
-  constexpr static std::tuple<SystemCallHandler &, WrappedGasAmount>
-  extra_args(SystemCallHandler &handler, WrappedGasAmount total_available_gas)
+struct SyscallTypes<Ret (*)(SystemCallHandler *, WrappedGasAmount, Args...)>
+  : public SyscallTypeParams<Args...> {
+  constexpr static std::tuple<SystemCallHandler *, WrappedGasAmount>
+  extra_args(SystemCallHandler *handler, WrappedGasAmount total_available_gas)
   {
     return {handler, total_available_gas};
   }
@@ -146,12 +96,23 @@ struct SyscallTypes<Ret (*)(SystemCallHandler &, WrappedGasAmount, Args...)>
 
 template<typename Ret, typename... Args>
 requires (is_syscall_arg_param<Args> && ...)
-struct SyscallTypes<Ret (*)(SystemCallHandler &, Args...)>
-  : public SyscallTypeParams<Ret, Args...> {
-  constexpr static std::tuple<SystemCallHandler &>
-  extra_args(SystemCallHandler &handler, WrappedGasAmount /*unused*/)
+struct SyscallTypes<Ret (*)(SystemCallHandler &, WrappedGasAmount, Args...)>
+  : public SyscallTypeParams<Args...> {
+  constexpr static std::tuple<SystemCallHandler &, WrappedGasAmount>
+  extra_args(SystemCallHandler *handler, WrappedGasAmount total_available_gas)
   {
-    return {handler};
+    return {*handler, total_available_gas};
+  }
+};
+
+template<typename Ret, typename... Args>
+requires (is_syscall_arg_param<Args> && ...)
+struct SyscallTypes<Ret (*)(SystemCallHandler &, Args...)>
+  : public SyscallTypeParams<Args...> {
+  constexpr static std::tuple<SystemCallHandler &>
+  extra_args(SystemCallHandler *handler, WrappedGasAmount /*unused*/)
+  {
+    return {*handler};
   }
 };
 
@@ -160,9 +121,9 @@ struct SyscallTypes<Ret (*)(SystemCallHandler &, Args...)>
 template<typename Ret, typename... Args>
 requires (is_syscall_arg_param<Args> && ...)
 struct SyscallTypes<Ret (*)(WrappedGasAmount, Args...)>
-  : public SyscallTypeParams<Ret, Args...> {
+  : public SyscallTypeParams<Args...> {
   constexpr static std::tuple<WrappedGasAmount>
-  extra_args(SystemCallHandler & /*unused*/,
+  extra_args(SystemCallHandler * /*unused*/,
              WrappedGasAmount total_available_gas)
   {
     return {total_available_gas};
@@ -171,13 +132,18 @@ struct SyscallTypes<Ret (*)(WrappedGasAmount, Args...)>
 
 template<typename Ret, typename... Args>
 requires (is_syscall_arg_param<Args> && ...)
-struct SyscallTypes<Ret (*)(Args...)> : public SyscallTypeParams<Ret, Args...> {
-  constexpr static std::tuple<> extra_args(SystemCallHandler & /*unused*/,
+struct SyscallTypes<Ret (*)(Args...)> : public SyscallTypeParams<Args...> {
+  constexpr static std::tuple<> extra_args(SystemCallHandler * /*unused*/,
                                            WrappedGasAmount /*unused*/)
   {
     return {};
   }
 };
+
+// The SyscallTypes of the syscall SyscallMeta describes.
+template<typename SyscallMeta>
+using SyscallTypesOf =
+    SyscallTypes<std::remove_const_t<decltype(SyscallMeta::kInnerFunc)>>;
 
 template<size_t Offset, typename ArgToParse, typename Inputs>
 requires (is_syscall_arg_param<ArgToParse>)
@@ -224,9 +190,9 @@ parse_mock(AliasGuard &guard, Inputs const &tuple_args)
   }(std::make_index_sequence<arg_params::kNumInputs>{});
 }
 
-constexpr static std::pair<HostFnStatus<SyscallErrorCode>, WrappedGasAmount>
-    kFaultResult = {SyscallErrorCode::kSyscallErrorCodeFault,
-                    WrappedGasAmount{kGenericBadSyscallCost}};
+constexpr static SyscallInnerResult kFaultResult = {
+    SyscallErrorCode::kSyscallErrorCodeFault,
+    WrappedGasAmount{kGenericBadSyscallCost}};
 
 template<typename T>
 concept is_std_optional = requires {
@@ -276,46 +242,19 @@ make_msg(std::string_view name, T const &arg)
   return std::format("  {}: {}", name, show_type<T>(arg));
 }
 
-template<typename SyscallMeta, typename... T>
-auto
-make_syscall_input_message(std::tuple<T...> const &deferenced_args)
-    requires (sizeof...(T) >= SyscallMeta::kInputNames.size())
+// The trace-log listing "{\n  name: value\n...}" of args[First, First + N),
+// one per name.
+template<size_t First, size_t N, typename... T>
+std::string
+make_syscall_args_message(std::array<std::string_view, N> const &names,
+                          std::tuple<T...> const &args)
+    requires (First + N <= sizeof...(T))
 {
-  auto input_msgs = [&]<size_t... Is>(std::index_sequence<Is...> /*unused*/) {
-    return std::tuple{make_msg<
-        typename std::decay_t<decltype(std::get<Is>(deferenced_args))>>(
-        std::get<Is>(SyscallMeta::kInputNames),
-        std::get<Is>(deferenced_args))...};
-  }(std::make_index_sequence<SyscallMeta::kInputNames.size()>{});
-
-  std::string out;
+  std::string out = "{\n";
   [&]<size_t... Is>(std::index_sequence<Is...> /*unused*/) {
-    ((out += std::get<Is>(input_msgs) + "\n"), ...);
-  }(std::make_index_sequence<SyscallMeta::kInputNames.size()>{});
-
-  return "{\n" + out + "}";
-}
-
-template<typename SyscallMeta, typename... T>
-auto
-make_syscall_output_message(std::tuple<T...> const &deferenced_args)
-    requires (sizeof...(T) == SyscallMeta::kOutputNames.size() +
-                                  SyscallMeta::kInputNames.size())
-{
-  auto output_msgs = [&]<size_t... Is>(std::index_sequence<Is...> /*unused*/) {
-    return std::tuple{make_msg<typename std::decay_t<
-        decltype(std::get<SyscallMeta::kInputNames.size() + Is>(
-            deferenced_args))>>(std::get<Is>(SyscallMeta::kOutputNames),
-                                std::get<SyscallMeta::kInputNames.size() + Is>(
-                                    deferenced_args))...};
-  }(std::make_index_sequence<SyscallMeta::kOutputNames.size()>{});
-
-  std::string out;
-  [&]<size_t... Is>(std::index_sequence<Is...> /*unused*/) {
-    ((out += std::get<Is>(output_msgs) + "\n"), ...);
-  }(std::make_index_sequence<SyscallMeta::kOutputNames.size()>{});
-
-  return "{\n" + out + "}";
+    ((out += make_msg(names[Is], std::get<First + Is>(args)) + "\n"), ...);
+  }(std::make_index_sequence<N>{});
+  return out + "}";
 }
 
 inline std::string
@@ -427,17 +366,18 @@ translate_syscall_body_exception(std::tuple<Args...> &args) noexcept
 
 template<is_syscall_meta SyscallMeta, typename Args, size_t... Is>
 MaybeAsyncSyscallInnerResult
-run_syscall_body(SystemCallHandler &handler, WrappedGasAmount gas_remaining,
+run_syscall_body(SystemCallHandler *handler, WrappedGasAmount gas_remaining,
                  bool alias_check_passed, Args &args,
                  std::index_sequence<Is...> /*unused*/) noexcept
 {
-  using syscall_t =
-      SyscallTypes<std::remove_const_t<decltype(SyscallMeta::kInnerFunc)>>;
+  using syscall_t = SyscallTypesOf<SyscallMeta>;
   // check whether any loads failed
   if (!(SyscallArgParams<typename syscall_t::template arg_i<Is>>::validate(
             std::get<Is>(args)) &&
         ...)) {
-    if (auto *stats = handler.get_transaction_stats()) {
+    if (auto *stats = !kSyscallIsStateless<SyscallMeta> || handler
+                          ? handler->get_transaction_stats()
+                          : nullptr) {
       stats->syscall_fault_count++;
     }
     disarm_outputs(args);
@@ -446,7 +386,9 @@ run_syscall_body(SystemCallHandler &handler, WrappedGasAmount gas_remaining,
 
   // Check whether any inputs/outputs were aliased
   if (!alias_check_passed) {
-    if (auto *stats = handler.get_transaction_stats()) {
+    if (auto *stats = !kSyscallIsStateless<SyscallMeta> || handler
+                          ? handler->get_transaction_stats()
+                          : nullptr) {
       stats->syscall_fault_count++;
     }
     try {
@@ -460,7 +402,9 @@ run_syscall_body(SystemCallHandler &handler, WrappedGasAmount gas_remaining,
   }
 
   if constexpr (!SyscallMeta::kIsReadOnlySyscall) {
-    if (handler.is_read_only()) {
+    static_assert(!kSyscallIsStateless<SyscallMeta>,
+                  "a stateless syscall has no frame to check for read-only");
+    if (handler->is_read_only()) {
       try {
         trace("Syscall {} is not read-only, but called in read-only mode",
               SyscallMeta::kSyscallNo);
@@ -482,9 +426,10 @@ run_syscall_body(SystemCallHandler &handler, WrappedGasAmount gas_remaining,
     // (issue #2562).
     try {
       trace("Syscall {} Input: {}", SyscallMeta::kSyscallNo,
-            make_syscall_input_message<SyscallMeta>(std::tuple{
-                SyscallArgParams<typename syscall_t::template arg_i<Is>>::deref(
-                    std::get<Is>(args))...}));
+            make_syscall_args_message<0>(
+                SyscallMeta::kInputNames,
+                std::tuple{SyscallArgParams<typename syscall_t::template arg_i<
+                    Is>>::deref(std::get<Is>(args))...}));
     } catch (std::exception const &e) {
       report_dropped_syscall_trace(e.what());
     }
@@ -492,7 +437,9 @@ run_syscall_body(SystemCallHandler &handler, WrappedGasAmount gas_remaining,
 
   if constexpr (SyscallMeta::kSyscallNo != kNoTracingSyscall) {
     if (auto *trace_data =
-            handler.get_syscall_trace_data<SyscallMeta::kSyscallNo>()) {
+            !kSyscallIsStateless<SyscallMeta> || handler
+                ? handler->get_syscall_trace_data<SyscallMeta::kSyscallNo>()
+                : nullptr) {
       // Copying inputs into the XDR trace record allocates and can throw.
       // Keep it best-effort rather than panicking: this runs in the noexcept
       // syscall body, so a thrown std::bad_alloc would terminate an honest
@@ -554,11 +501,10 @@ run_syscall_body(SystemCallHandler &handler, WrappedGasAmount gas_remaining,
 
 template<is_syscall_meta SyscallMeta, typename Args>
 SyscallResult
-finish_syscall(SyscallInnerResult body_result, SystemCallHandler &handler,
+finish_syscall(SyscallInnerResult body_result, SystemCallHandler *handler,
                WrappedGasAmount gas_remaining, Args &args)
 {
-  using syscall_t =
-      SyscallTypes<std::remove_const_t<decltype(SyscallMeta::kInnerFunc)>>;
+  using syscall_t = SyscallTypesOf<SyscallMeta>;
 
   auto [syscall_result, gas_consumed] = std::move(body_result);
 
@@ -588,9 +534,11 @@ finish_syscall(SyscallInnerResult body_result, SystemCallHandler &handler,
         trace("Syscall {} Output: {}", SyscallMeta::kSyscallNo,
               is_syscall_error
                   ? syscall_error_message(syscall_result)
-                  : make_syscall_output_message<SyscallMeta>(std::tuple{
-                        SyscallArgParams<typename syscall_t::template arg_i<
-                            Is>>::deref(std::get<Is>(args))...}));
+                  : make_syscall_args_message<SyscallMeta::kInputNames.size()>(
+                        SyscallMeta::kOutputNames,
+                        std::tuple{
+                            SyscallArgParams<typename syscall_t::template arg_i<
+                                Is>>::deref(std::get<Is>(args))...}));
       } catch (std::exception const &e) {
         report_dropped_syscall_trace(e.what());
       }
@@ -672,8 +620,10 @@ finish_syscall(SyscallInnerResult body_result, SystemCallHandler &handler,
 
   GasAmount clamped_consume = std::min(gas_consumed.get(), gas_remaining.get());
 
-  handler.finish_syscall_trace(syscall_result,
-                               gas_remaining.get() - clamped_consume);
+  if (!kSyscallIsStateless<SyscallMeta> || handler) {
+    handler->finish_syscall_trace(syscall_result,
+                                  gas_remaining.get() - clamped_consume);
+  }
   return SyscallResult{std::move(syscall_result), clamped_consume};
 }
 
@@ -709,14 +659,15 @@ finish_syscall(SyscallInnerResult body_result, SystemCallHandler &handler,
 // epilogue included, is done by the time this returns.
 template<is_syscall_meta SyscallMeta, typename Args>
 SyscallResult
-wrap_after_parse_direct(bool alias_check_passed, SystemCallHandler &handler,
+wrap_after_parse_direct(bool alias_check_passed, SystemCallHandler *handler,
                         const GasAmount gas_remaining, SyscallNo syscall_no,
                         Args args)
 {
-  using syscall_t =
-      SyscallTypes<std::remove_const_t<decltype(SyscallMeta::kInnerFunc)>>;
+  using syscall_t = SyscallTypesOf<SyscallMeta>;
 
-  handler.start_syscall_trace(syscall_no, gas_remaining);
+  if (!kSyscallIsStateless<SyscallMeta> || handler) {
+    handler->start_syscall_trace(syscall_no, gas_remaining);
+  }
 
   auto body = run_syscall_body<SyscallMeta>(
       handler, WrappedGasAmount{gas_remaining}, alias_check_passed, args,
@@ -730,14 +681,15 @@ wrap_after_parse_direct(bool alias_check_passed, SystemCallHandler &handler,
 // For a body that might wait.
 template<is_syscall_meta SyscallMeta, typename Args>
 x23::Async<SyscallResult>
-wrap_after_parse_async(bool alias_check_passed, SystemCallHandler &handler,
+wrap_after_parse_async(bool alias_check_passed, SystemCallHandler *handler,
                        const GasAmount gas_remaining, SyscallNo syscall_no,
                        Args args)
 {
-  using syscall_t =
-      SyscallTypes<std::remove_const_t<decltype(SyscallMeta::kInnerFunc)>>;
+  using syscall_t = SyscallTypesOf<SyscallMeta>;
+  static_assert(!kSyscallIsStateless<SyscallMeta>,
+                "a stateless syscall never waits");
 
-  handler.start_syscall_trace(syscall_no, gas_remaining);
+  handler->start_syscall_trace(syscall_no, gas_remaining);
 
   auto body = run_syscall_body<SyscallMeta>(
       handler, WrappedGasAmount{gas_remaining}, alias_check_passed, args,
@@ -773,12 +725,22 @@ wrap_after_parse_async(bool alias_check_passed, SystemCallHandler &handler,
 // No disarm_outputs() here: args has already moved into the callee's
 // parameter, whose destructor flushes it during unwinding. Survivable only
 // because Unrecoverable discards the transaction.
+//
+// [handler] may be null only for a stateless syscall.
 template<is_syscall_meta SyscallMeta, typename Args>
 MaybeAsyncSyscallResult
-wrap_after_parse(bool alias_check_passed, SystemCallHandler &handler,
+wrap_after_parse(bool alias_check_passed, SystemCallHandler *handler,
                  const GasAmount gas_remaining, SyscallNo syscall_no,
                  Args &&args) noexcept
 {
+  if constexpr (!kSyscallIsStateless<SyscallMeta>) {
+    // Out of line, so the panic does not keep this from inlining.
+    if (handler == nullptr) [[unlikely]] {
+      [] [[gnu::noinline, gnu::cold]] (SyscallNo no) noexcept {
+        x23::panic("syscall {} given a null SystemCallHandler", no);
+      }(syscall_no);
+    }
+  }
   try {
     if constexpr (kSyscallBodyIsDirect<SyscallMeta>) {
       return wrap_after_parse_direct<SyscallMeta>(alias_check_passed, handler,
@@ -813,8 +775,7 @@ wrap_outer(SystemCallHandler &handler, ExecutionContext context,
            SyscallNo syscall_no, uint32_t arg1, uint32_t arg2, uint32_t arg3,
            uint32_t arg4, uint32_t arg5, uint32_t arg6, uint32_t arg7) noexcept
 {
-  using syscall_t =
-      SyscallTypes<std::remove_const_t<decltype(SyscallMeta::kInnerFunc)>>;
+  using syscall_t = SyscallTypesOf<SyscallMeta>;
 
   // syscall_entry carries arg0 (syscall number) plus seven argument words
   // (arg1..arg7) for the RV32 register-native bridge. A syscall that needs more
@@ -838,7 +799,7 @@ wrap_outer(SystemCallHandler &handler, ExecutionContext context,
 
     // wrap_after_parse() is noexcept and translates a failure to allocate the
     // coroutine frame, so nothing escapes into this noexcept lambda.
-    return wrap_after_parse<SyscallMeta>(guard.check(), handler,
+    return wrap_after_parse<SyscallMeta>(guard.check(), &handler,
                                          context.gas_remaining, syscall_no,
                                          std::move(parsed_args));
   }(std::make_index_sequence<syscall_t::kNumArgs>{});

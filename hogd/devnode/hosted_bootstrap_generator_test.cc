@@ -1,3 +1,4 @@
+#include <sys/stat.h>
 #include <sys/wait.h>
 
 #include <cerrno>
@@ -25,13 +26,20 @@
 #include "hogd/base/cleanup.h"
 #include "hogd/base/json.h"
 #include "hogd/base/network_config_params.h"
+#include "hogd/base/network_hash.h"
+#include "hogd/base/string.h"
+#include "hogd/crypto/crypto.h"
 #include "hogd/devnode/bootstrap_accounts.h"
 #include "hogd/devnode/hosted_bootstrap_generator.h"
 #include "hogd/devnode/manifest_hex.h"
 #include "hogd/genesis/genesis_configuration.h"
 #include "hogd/init.h"
+#include "hogd/storage_cost/storage_cost_model.h"
+#include "hogd/version.h"
+#include "hogd/xdr/protocol_token.h"
 #include "network_config.hh"
 #include "types.hh"
+#include "x23/serialize.h"
 
 #ifndef HOG_HOSTED_BOOTSTRAP_BINARY
 #error "HOG_HOSTED_BOOTSTRAP_BINARY must be defined by CMake"
@@ -96,6 +104,7 @@ run_hosted_bootstrap(std::vector<std::string> args)
     throw std::runtime_error("fork failed");
   }
   if (pid == 0) {
+    umask(0);
     execv(HOG_HOSTED_BOOTSTRAP_BINARY, argv.data());
     _exit(127);
   }
@@ -126,7 +135,9 @@ TEST(HostedBootstrapGenerator, GeneratesGenesisAndMetadata)
           },
   };
 
-  HostedBootstrapArtifact artifact = build_hosted_bootstrap_artifact(config);
+  auto built = build_hosted_bootstrap_artifact(config);
+  ASSERT_TRUE(built.has_value()) << built.error();
+  HostedBootstrapArtifact const &artifact = *built;
 
   EXPECT_EQ(artifact.accounts.size(), 2UL);
   EXPECT_EQ(artifact.initialization_txs.size(), 1UL);
@@ -225,7 +236,9 @@ TEST(HostedBootstrapGenerator, GeneratesGenesisAndMetadata)
 TEST(HostedBootstrapGenerator, DefaultRemainsHomogeneousWithoutFaucet)
 {
   HostedBootstrapGeneratorConfig config;
-  HostedBootstrapArtifact artifact = build_hosted_bootstrap_artifact(config);
+  auto built = build_hosted_bootstrap_artifact(config);
+  ASSERT_TRUE(built.has_value()) << built.error();
+  HostedBootstrapArtifact const &artifact = *built;
 
   ASSERT_EQ(artifact.accounts.size(), 10UL);
   for (std::uint32_t index = 0; index < artifact.accounts.size(); ++index) {
@@ -258,8 +271,12 @@ TEST(HostedBootstrapGenerator, GeneratesExplicitFaucetWallet)
       .storage_tokens = 987654321,
   };
 
-  HostedBootstrapArtifact first = build_hosted_bootstrap_artifact(config);
-  HostedBootstrapArtifact second = build_hosted_bootstrap_artifact(config);
+  auto built_first = build_hosted_bootstrap_artifact(config);
+  auto built_second = build_hosted_bootstrap_artifact(config);
+  ASSERT_TRUE(built_first.has_value()) << built_first.error();
+  ASSERT_TRUE(built_second.has_value()) << built_second.error();
+  HostedBootstrapArtifact const &first = *built_first;
+  HostedBootstrapArtifact const &second = *built_second;
 
   if (!first.faucet.has_value() || !second.faucet.has_value()) {
     ADD_FAILURE() << "expected faucet metadata";
@@ -301,35 +318,33 @@ TEST(HostedBootstrapGenerator, RejectsInvalidFaucetAllocation)
           derive_bootstrap_account_keypair("faucet-test-seed", 0).first,
       .storage_tokens = 0,
   };
-  EXPECT_THROW(build_hosted_bootstrap_artifact(config), std::runtime_error);
+  EXPECT_FALSE(build_hosted_bootstrap_artifact(config).has_value());
 
   config.faucet->storage_tokens = 1;
   config.faucet->public_key = {};
-  EXPECT_THROW(build_hosted_bootstrap_artifact(config), std::runtime_error);
+  EXPECT_FALSE(build_hosted_bootstrap_artifact(config).has_value());
 
   config.faucet->public_key =
       derive_bootstrap_account_keypair(config.bootstrap_config.seed, 0).first;
-  EXPECT_THROW(build_hosted_bootstrap_artifact(config), std::runtime_error);
+  EXPECT_FALSE(build_hosted_bootstrap_artifact(config).has_value());
 }
 
 TEST(HostedBootstrapGenerator, RejectsMoreThanOneHostedCeremonyTransaction)
 {
   HostedBootstrapGeneratorConfig config;
   config.bootstrap_config.count = 16;
-  EXPECT_NO_THROW(build_hosted_bootstrap_artifact(config));
+  auto built = build_hosted_bootstrap_artifact(config);
+  EXPECT_TRUE(built.has_value()) << built.error();
   config.faucet = HostedFaucetConfig{
       .public_key =
           derive_bootstrap_account_keypair("independent-faucet", 0).first,
       .storage_tokens = 1'000'000'000,
   };
-  try {
-    build_hosted_bootstrap_artifact(config);
-    FAIL()
-        << "expected the extra faucet allocation to exceed the ceremony limit";
-  } catch (std::runtime_error const &error) {
-    EXPECT_NE(std::string(error.what()).find("single-transaction ceremony"),
-              std::string::npos);
-  }
+  built = build_hosted_bootstrap_artifact(config);
+  ASSERT_FALSE(built.has_value())
+      << "expected the extra faucet allocation to exceed the ceremony limit";
+  EXPECT_NE(built.error().find("single-transaction ceremony"),
+            std::string::npos);
 }
 
 TEST(HostedBootstrapGenerator,
@@ -343,14 +358,14 @@ TEST(HostedBootstrapGenerator,
               .first,
       .storage_tokens = 1,
   };
-  EXPECT_THROW(build_hosted_bootstrap_artifact(config), std::runtime_error);
+  EXPECT_FALSE(build_hosted_bootstrap_artifact(config).has_value());
 
   config.bootstrap_config.count = 0;
   config.faucet->public_key =
       derive_bootstrap_account_keypair(config.bootstrap_config.seed,
                                        kMaxBootstrapAccounts - 1)
           .first;
-  EXPECT_THROW(build_hosted_bootstrap_artifact(config), std::runtime_error);
+  EXPECT_FALSE(build_hosted_bootstrap_artifact(config).has_value());
 }
 
 TEST(HostedBootstrapGenerator, CliRequiresCompleteFaucetConfiguration)
@@ -429,6 +444,9 @@ TEST(HostedBootstrapGenerator, CliGeneratesExplicitFaucetWallet)
 
   ASSERT_TRUE(WIFEXITED(status));
   ASSERT_EQ(WEXITSTATUS(status), EXIT_SUCCESS);
+  using std::filesystem::perms;
+  EXPECT_EQ(std::filesystem::status(dir / "metadata.json").permissions(),
+            perms::owner_read | perms::owner_write | perms::group_read);
   const std::string first_genesis = read_text_file(dir / "genesis.json");
   const std::string first_metadata = read_text_file(dir / "metadata.json");
 
@@ -446,12 +464,135 @@ TEST(HostedBootstrapGenerator, CliGeneratesExplicitFaucetWallet)
             encode_base58(faucet_public_key));
 }
 
+TEST(HostedBootstrapGenerator, CoordinatorIncludesEveryCeremonyTransaction)
+{
+  const auto dir = unique_test_dir("coordinator");
+  Defer cleanup([&] {
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+  });
+  const auto path = dir / "input.json";
+  NetworkHash network{};
+  network.back() = 1;
+  const BootstrapAccountConfig accounts{.count = 16, .seed = "hosted-test"};
+  const auto faucet =
+      derive_bootstrap_account_keypair("independent-faucet", 0).first;
+  constexpr std::uint64_t kFaucetTokens = 456789;
+  std::vector<std::string> args{
+      "generate",
+      "--coordinator-out",
+      path.string(),
+      "--network-hash",
+      format_network_hash(network),
+      "--faucet-public-key",
+      encode_base58(faucet),
+      "--faucet-tokens",
+      std::to_string(kFaucetTokens),
+      "--dev-accounts",
+      std::to_string(accounts.count),
+      "--dev-account-seed",
+      accounts.seed,
+  };
+  const int status = run_hosted_bootstrap(args);
+  ASSERT_TRUE(WIFEXITED(status));
+  ASSERT_EQ(WEXITSTATUS(status), EXIT_SUCCESS);
+  using std::filesystem::perms;
+  EXPECT_EQ(std::filesystem::status(path).permissions(),
+            perms::owner_read | perms::owner_write);
+  const auto contents = read_text_file(path);
+  const auto input = json::parse(contents);
+  ASSERT_TRUE(input.has_value()) << input.error().message;
+  EXPECT_EQ(require_string(require_field(*input, "kind")),
+            "hosted-coordinator-genesis");
+  EXPECT_EQ(require_field(*input, "schemaVersion").as_integer(), 1);
+  EXPECT_EQ(require_string(require_field(*input, "networkHash")),
+            format_network_hash(network));
+  EXPECT_EQ(require_string(require_field(*input, "protocol")),
+            protocol_text(version::kHogdProtocol()));
+  EXPECT_EQ(require_field(*input, "bootstrapAccounts").as_array().size(),
+            accounts.count);
+  EXPECT_EQ(require_string(
+                require_field(require_field(*input, "faucet"), "publicKey")),
+            encode_base58(faucet));
+
+  GenesisConfigurationBuilder builder;
+  append_bootstrap_accounts(builder, accounts);
+  builder.add_account_allocation(derive_bootstrap_account_address(faucet),
+                                 kFaucetTokens);
+  const auto model = StorageCostModel::default_cost_model();
+  const auto genesis =
+      builder.build(network, model, *load_stock_genesis_root_contract(),
+                    stock_network_config());
+  const auto ceremony = builder.make_genesis_ceremony_transactions(model);
+  const auto as_hex = [](const auto &value) {
+    const auto bytes = x23::serialize(value);
+    return encode_hex(std::as_bytes(std::span(bytes.data(), bytes.size())));
+  };
+  EXPECT_EQ(require_string(require_field(*input, "genesisConfigXdr")),
+            as_hex(genesis));
+  const auto txs =
+      require_field(*input, "initializationTransactions").as_array();
+  ASSERT_GT(txs.size(), 1U);
+  ASSERT_EQ(txs.size(), ceremony.size());
+  for (std::size_t i = 0; i < txs.size(); ++i) {
+    const auto &tx = ceremony[i];
+    EXPECT_EQ(require_field(txs[i], "index").as_integer(),
+              static_cast<std::int64_t>(i));
+    EXPECT_EQ(require_string(require_field(txs[i], "xdr")), as_hex(tx));
+    EXPECT_EQ(require_string(require_field(txs[i], "hash")),
+              encode_base58(sha256(tx.tx)));
+  }
+
+  const int rerun = run_hosted_bootstrap(args);
+  ASSERT_TRUE(WIFEXITED(rerun));
+  ASSERT_EQ(WEXITSTATUS(rerun), EXIT_SUCCESS);
+  args.insert(args.end(), {"--dev-account-tokens", "12345"});
+  const int changed = run_hosted_bootstrap(args);
+  ASSERT_TRUE(WIFEXITED(changed));
+  EXPECT_NE(WEXITSTATUS(changed), EXIT_SUCCESS);
+  EXPECT_EQ(read_text_file(path), contents);
+}
+
+TEST(HostedBootstrapGenerator, RejectsIncompleteOrMixedOutputsBeforeWriting)
+{
+  const auto dir = unique_test_dir("mixed-outputs");
+  Defer cleanup([&] {
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+  });
+  const auto reject = [&](const std::vector<std::string> &args) {
+    const int status = run_hosted_bootstrap(args);
+    ASSERT_TRUE(WIFEXITED(status));
+    EXPECT_EQ(WEXITSTATUS(status), EXIT_FAILURE);
+    EXPECT_FALSE(std::filesystem::exists(dir));
+  };
+  const auto input = (dir / "input.json").string();
+  const auto genesis = (dir / "genesis.json").string();
+  const auto metadata = (dir / "metadata.json").string();
+  reject({"generate"});
+  reject({"generate", "--genesis-out", genesis});
+  reject({"generate", "--metadata-out", metadata});
+  reject({"generate", "--coordinator-out", input, "--genesis-out", genesis});
+  reject({"generate", "--coordinator-out", input, "--metadata-out", metadata});
+  reject({
+      "generate",
+      "--genesis-out",
+      genesis,
+      "--metadata-out",
+      metadata,
+      "--coordinator-out",
+      input,
+  });
+}
+
 TEST(HostedBootstrapGenerator, AllowsZeroBootstrapAccounts)
 {
   HostedBootstrapGeneratorConfig config;
   config.bootstrap_config.count = 0;
 
-  HostedBootstrapArtifact artifact = build_hosted_bootstrap_artifact(config);
+  auto built = build_hosted_bootstrap_artifact(config);
+  ASSERT_TRUE(built.has_value()) << built.error();
+  HostedBootstrapArtifact const &artifact = *built;
 
   EXPECT_TRUE(artifact.accounts.empty());
   EXPECT_EQ(artifact.initialization_txs.size(), 1UL);
@@ -476,10 +617,12 @@ TEST(HostedBootstrapGenerator, WriteArtifactAllowsIdenticalRerun)
   HostedBootstrapGeneratorConfig config;
   config.bootstrap_config.count = 1;
 
-  write_hosted_bootstrap_artifact(config, genesis, metadata);
+  auto written = write_hosted_bootstrap_artifact(config, genesis, metadata);
+  ASSERT_TRUE(written.has_value()) << written.error();
   std::string first_genesis = read_text_file(genesis);
   std::string first_metadata = read_text_file(metadata);
-  write_hosted_bootstrap_artifact(config, genesis, metadata);
+  auto rewritten = write_hosted_bootstrap_artifact(config, genesis, metadata);
+  ASSERT_TRUE(rewritten.has_value()) << rewritten.error();
 
   EXPECT_EQ(read_text_file(genesis), first_genesis);
   EXPECT_EQ(read_text_file(metadata), first_metadata);
@@ -503,8 +646,29 @@ TEST(HostedBootstrapGenerator, WriteArtifactRejectsExistingEmptyFile)
   HostedBootstrapGeneratorConfig config;
   config.bootstrap_config.count = 1;
 
-  EXPECT_THROW(write_hosted_bootstrap_artifact(config, genesis, metadata),
-               std::runtime_error);
+  EXPECT_FALSE(
+      write_hosted_bootstrap_artifact(config, genesis, metadata).has_value());
+}
+
+// A directory opens but fails to read; libstdc++'s ifstream threw there.
+TEST(HostedBootstrapGenerator, WriteArtifactRejectsDirectoryOutputPath)
+{
+  std::filesystem::path dir = unique_test_dir("directory");
+  Defer cleanup([&] {
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+  });
+  std::filesystem::path genesis = dir / "genesis.json";
+  std::filesystem::create_directories(genesis);
+
+  HostedBootstrapGeneratorConfig config;
+  config.bootstrap_config.count = 1;
+
+  auto written =
+      write_hosted_bootstrap_artifact(config, genesis, dir / "metadata.json");
+  ASSERT_FALSE(written.has_value());
+  EXPECT_NE(written.error().find(genesis.string()), std::string::npos)
+      << written.error();
 }
 
 TEST(HostedBootstrapGenerator, WriteArtifactDoesNotClobberTmpLikeOutputPath)
@@ -520,7 +684,8 @@ TEST(HostedBootstrapGenerator, WriteArtifactDoesNotClobberTmpLikeOutputPath)
   HostedBootstrapGeneratorConfig config;
   config.bootstrap_config.count = 1;
 
-  write_hosted_bootstrap_artifact(config, genesis, metadata);
+  auto written = write_hosted_bootstrap_artifact(config, genesis, metadata);
+  ASSERT_TRUE(written.has_value()) << written.error();
 
   EXPECT_TRUE(std::filesystem::exists(genesis));
   EXPECT_TRUE(std::filesystem::exists(metadata));

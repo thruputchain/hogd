@@ -86,11 +86,6 @@ enum DriverMethod : Runtime::MethodID {
 class RcqPermanentExclusiveReadTest : public ::testing::TestWithParam<bool>,
                                       public NativeContractTestFramework {
 public:
-  RcqPermanentExclusiveReadTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
   void SetUp() override
   {
     auto owner_xdr = make_native_contract(0);

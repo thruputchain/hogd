@@ -60,10 +60,9 @@ public:
   x23::Async<ExecResult> validate_transaction(ProposedTransaction proposed_tx,
                                               TransactionID tx_id);
 
+  // Hands the block's cache back, unreset; the caller resets it.
   std::unique_ptr<StorageSnapshotCache> extract_snapshot_cache()
   {
-    // NOLINTNEXTLINE(readability-ambiguous-smartptr-reset-call)
-    snapshot_cache_->reset();
     return std::move(snapshot_cache_);
   }
 

@@ -22,6 +22,7 @@
 #include "hogd/base/types.h"
 #include "hogd/hog_exec/common/status.h"
 #include "hogd/hog_exec/components/contract_trait.h"
+#include "hogd/hog_exec/components/method_id.h"
 #include "hogd/hog_exec/components/serialize_calldata.h"
 #include "hogd/hog_exec/runtime/contract_trait_client.h"
 #include "hogd/hog_exec/runtime/multiplexed_context.h"
@@ -30,7 +31,6 @@
 #include "hogd/hog_exec/runtime/native_syscall_context.h"
 #include "hogd/hog_exec/runtime/runtime.h"
 #include "hogd/hog_exec/runtime/rv32/rv32_contract.h"
-#include "rpc_types.hh"
 #include "transaction.hh"
 #include "types.hh"
 #include "x23/async.h"
@@ -42,12 +42,6 @@ namespace hogd {
 // NOLINTNEXTLINE(misc-multiple-inheritance,misc-use-internal-linkage)
 class SerializeRoundtripTest : public ::testing::Test,
                                public NativeContractTestFramework {
-public:
-  SerializeRoundtripTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
 protected:
   void SetUp() override
   {
@@ -371,6 +365,25 @@ protected:
   }
   // NOLINTEND(bugprone-unchecked-optional-access)
 
+  // Runs native method `method_id`, which round-trips a value through both
+  // rv32 contracts, as a root transaction, then commits it.
+  void run_and_commit(MethodID method_id)
+  {
+    auto handler = make_new_system_call_handler(
+        Transaction{.invocation =
+                        Invocation{.invoked_address = native_contract_addr_,
+                                   .entrypoint =
+                                       entrypoint_from_method_id(method_id),
+                                   .gas_limit = kDefaultMaxTxGas,
+                                   .calldata = {}},
+                    .uniquifier = make_new_uniquifier()},
+        *multiplexed_context_);
+    auto res = handler.root_invoke()();
+    ASSERT_TRUE(res.is_root_success());
+    auto commit_res = handler.try_commit_transaction()();
+    ASSERT_EQ(commit_res, ExecResult::ExecResultOK);
+  }
+
   const ContractAddress cxs_contract_addr_ = make_contract_address(0);
   const ContractAddress txs_contract_addr_ = make_contract_address(1);
   const ContractAddress native_contract_addr_ = make_contract_address(2);
@@ -382,146 +395,42 @@ protected:
 // NOLINTBEGIN(bugprone-unchecked-optional-access)
 TEST_F(SerializeRoundtripTest, SerializeRoundtripFoo)
 {
-  auto handler = make_new_system_call_handler(
-      SignedTransaction{
-          .tx = Transaction{.invocation =
-                                Invocation{
-                                    .invoked_address = native_contract_addr_,
-                                    .entrypoint = entrypoint_from_method_id(0),
-                                    .gas_limit = kDefaultMaxTxGas,
-                                    .calldata = {}},
-                            .uniquifier = make_new_uniquifier()}},
-      *multiplexed_context_);
-  auto res = handler.root_invoke()();
-  ASSERT_TRUE(res.is_root_success());
-  auto commit_res = handler.try_commit_transaction()();
-  ASSERT_EQ(commit_res, ExecResult::ExecResultOK);
+  run_and_commit(0);
 }
 
 TEST_F(SerializeRoundtripTest, SerializeRoundtripSenum)
 {
-  auto handler = make_new_system_call_handler(
-      SignedTransaction{
-          .tx = Transaction{.invocation =
-                                Invocation{
-                                    .invoked_address = native_contract_addr_,
-                                    .entrypoint = entrypoint_from_method_id(1),
-                                    .gas_limit = kDefaultMaxTxGas,
-                                    .calldata = {}},
-                            .uniquifier = make_new_uniquifier()}},
-      *multiplexed_context_);
-  auto res = handler.root_invoke()();
-  ASSERT_TRUE(res.is_root_success());
-  auto commit_res = handler.try_commit_transaction()();
-  ASSERT_EQ(commit_res, ExecResult::ExecResultOK);
+  run_and_commit(1);
 }
 
 TEST_F(SerializeRoundtripTest, SerializeRoundtripSunion)
 {
-  auto handler = make_new_system_call_handler(
-      SignedTransaction{
-          .tx = Transaction{.invocation =
-                                Invocation{
-                                    .invoked_address = native_contract_addr_,
-                                    .entrypoint = entrypoint_from_method_id(2),
-                                    .gas_limit = kDefaultMaxTxGas,
-                                    .calldata = {}},
-                            .uniquifier = make_new_uniquifier()}},
-      *multiplexed_context_);
-  auto res = handler.root_invoke()();
-  ASSERT_TRUE(res.is_root_success());
-  auto commit_res = handler.try_commit_transaction()();
-  ASSERT_EQ(commit_res, ExecResult::ExecResultOK);
+  run_and_commit(2);
 }
 
 TEST_F(SerializeRoundtripTest, SerializeRoundtripI32)
 {
-  auto handler = make_new_system_call_handler(
-      SignedTransaction{
-          .tx = Transaction{.invocation =
-                                Invocation{
-                                    .invoked_address = native_contract_addr_,
-                                    .entrypoint = entrypoint_from_method_id(3),
-                                    .gas_limit = kDefaultMaxTxGas,
-                                    .calldata = {}},
-                            .uniquifier = make_new_uniquifier()}},
-      *multiplexed_context_);
-  auto res = handler.root_invoke()();
-  ASSERT_TRUE(res.is_root_success());
-  auto commit_res = handler.try_commit_transaction()();
-  ASSERT_EQ(commit_res, ExecResult::ExecResultOK);
+  run_and_commit(3);
 }
 
 TEST_F(SerializeRoundtripTest, SerializeRoundtripSunionNoVoid)
 {
-  auto handler = make_new_system_call_handler(
-      SignedTransaction{
-          .tx = Transaction{.invocation =
-                                Invocation{
-                                    .invoked_address = native_contract_addr_,
-                                    .entrypoint = entrypoint_from_method_id(4),
-                                    .gas_limit = kDefaultMaxTxGas,
-                                    .calldata = {}},
-                            .uniquifier = make_new_uniquifier()}},
-      *multiplexed_context_);
-  auto res = handler.root_invoke()();
-  ASSERT_TRUE(res.is_root_success());
-  auto commit_res = handler.try_commit_transaction()();
-  ASSERT_EQ(commit_res, ExecResult::ExecResultOK);
+  run_and_commit(4);
 }
 
 TEST_F(SerializeRoundtripTest, SerializeRoundtripUunion)
 {
-  auto handler = make_new_system_call_handler(
-      SignedTransaction{
-          .tx = Transaction{.invocation =
-                                Invocation{
-                                    .invoked_address = native_contract_addr_,
-                                    .entrypoint = entrypoint_from_method_id(5),
-                                    .gas_limit = kDefaultMaxTxGas,
-                                    .calldata = {}},
-                            .uniquifier = make_new_uniquifier()}},
-      *multiplexed_context_);
-  auto res = handler.root_invoke()();
-  ASSERT_TRUE(res.is_root_success());
-  auto commit_res = handler.try_commit_transaction()();
-  ASSERT_EQ(commit_res, ExecResult::ExecResultOK);
+  run_and_commit(5);
 }
 
 TEST_F(SerializeRoundtripTest, SerializeRoundtripUunionBool)
 {
-  auto handler = make_new_system_call_handler(
-      SignedTransaction{
-          .tx = Transaction{.invocation =
-                                Invocation{
-                                    .invoked_address = native_contract_addr_,
-                                    .entrypoint = entrypoint_from_method_id(6),
-                                    .gas_limit = kDefaultMaxTxGas,
-                                    .calldata = {}},
-                            .uniquifier = make_new_uniquifier()}},
-      *multiplexed_context_);
-  auto res = handler.root_invoke()();
-  ASSERT_TRUE(res.is_root_success());
-  auto commit_res = handler.try_commit_transaction()();
-  ASSERT_EQ(commit_res, ExecResult::ExecResultOK);
+  run_and_commit(6);
 }
 
 TEST_F(SerializeRoundtripTest, SerializeRoundtripTestRecursive)
 {
-  auto handler = make_new_system_call_handler(
-      SignedTransaction{
-          .tx = Transaction{.invocation =
-                                Invocation{
-                                    .invoked_address = native_contract_addr_,
-                                    .entrypoint = entrypoint_from_method_id(7),
-                                    .gas_limit = kDefaultMaxTxGas,
-                                    .calldata = {}},
-                            .uniquifier = make_new_uniquifier()}},
-      *multiplexed_context_);
-  auto res = handler.root_invoke()();
-  ASSERT_TRUE(res.is_root_success());
-  auto commit_res = handler.try_commit_transaction()();
-  ASSERT_EQ(commit_res, ExecResult::ExecResultOK);
+  run_and_commit(7);
 }
 
 // Tests for Error, ContractError, and StorageError roundtrips were removed.
@@ -529,38 +438,12 @@ TEST_F(SerializeRoundtripTest, SerializeRoundtripTestRecursive)
 
 TEST_F(SerializeRoundtripTest, SerializeRoundtripOpaqueVector)
 {
-  auto handler = make_new_system_call_handler(
-      SignedTransaction{
-          .tx = Transaction{.invocation =
-                                Invocation{
-                                    .invoked_address = native_contract_addr_,
-                                    .entrypoint = entrypoint_from_method_id(11),
-                                    .gas_limit = kDefaultMaxTxGas,
-                                    .calldata = {}},
-                            .uniquifier = make_new_uniquifier()}},
-      *multiplexed_context_);
-  auto res = handler.root_invoke()();
-  ASSERT_TRUE(res.is_root_success());
-  auto commit_res = handler.try_commit_transaction()();
-  ASSERT_EQ(commit_res, ExecResult::ExecResultOK);
+  run_and_commit(11);
 }
 
 TEST_F(SerializeRoundtripTest, SerializeRoundtripFloats)
 {
-  auto handler = make_new_system_call_handler(
-      SignedTransaction{
-          .tx = Transaction{.invocation =
-                                Invocation{
-                                    .invoked_address = native_contract_addr_,
-                                    .entrypoint = entrypoint_from_method_id(12),
-                                    .gas_limit = kDefaultMaxTxGas,
-                                    .calldata = {}},
-                            .uniquifier = make_new_uniquifier()}},
-      *multiplexed_context_);
-  auto res = handler.root_invoke()();
-  ASSERT_TRUE(res.is_root_success());
-  auto commit_res = handler.try_commit_transaction()();
-  ASSERT_EQ(commit_res, ExecResult::ExecResultOK);
+  run_and_commit(12);
 }
 
 namespace {

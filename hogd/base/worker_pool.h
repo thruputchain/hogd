@@ -14,7 +14,6 @@
 #include <future>
 #include <iterator>
 #include <mutex>
-#include <new>
 #include <queue>
 #include <ranges>
 #include <stop_token>
@@ -24,7 +23,6 @@
 #include <version>
 
 #include "hogd/base/bits.h"
-#include "hogd/base/cleanup.h"
 #include "hogd/base/compiler.h"
 #include "hogd/base/log.h"
 #include "hogd/base/os.h"
@@ -60,19 +58,17 @@ public:
     return pool;
   }
 
-  WorkerPool(int n = available_parallelism())
+  // Failing to start a worker terminates: unwinding would join workers that
+  // wait on cv_, not on their stop tokens.
+  // NOLINTNEXTLINE(bugprone-exception-escape)
+  WorkerPool(int n = available_parallelism()) noexcept
     : target_workers_(n), active_workers_(n)
   {
     CHECK_GT(n, 0);
-    try {
-      workers_.reserve(n);
-      for (int i = 0; i < n; ++i) {
-        workers_.emplace_back(
-            [this](const std::stop_token &stoken) { worker_loop(stoken); });
-      }
-    } catch (...) {
-      request_workers_stop();
-      throw;
+    workers_.reserve(n);
+    for (int i = 0; i < n; ++i) {
+      workers_.emplace_back(
+          [this](const std::stop_token &stoken) { worker_loop(stoken); });
     }
   }
   ~WorkerPool()
@@ -100,7 +96,6 @@ public:
     std::future<Ret> future = promise.get_future();
 
     std::scoped_lock g(lock_);
-    pending_jobs_.fetch_add(1, std::memory_order_relaxed);
     jobs_.emplace(
         [p = std::move(promise), fn = std::forward<Func>(func)] mutable {
           // handle void return values
@@ -127,6 +122,7 @@ public:
             p.set_value(ret);
           }
         });
+    pending_jobs_.fetch_add(1, std::memory_order_relaxed);
 
     // notify workers of the new job and return.
     if (active_workers_ < target_workers_)
@@ -137,13 +133,13 @@ public:
 
   // submit_detached enqueues a fire-and-forget job with no future/promise
   // overhead. The caller must not need the return value or exception
-  // propagation — if the lambda throws, it propagates to std::terminate().
+  // propagation: if the lambda throws, it propagates to std::terminate().
   template<typename Func> requires std::is_invocable_r_v<void, Func>
   void submit_detached(Func &&func)
   {
     std::scoped_lock g(lock_);
-    pending_jobs_.fetch_add(1, std::memory_order_relaxed);
     jobs_.emplace(std::forward<Func>(func));
+    pending_jobs_.fetch_add(1, std::memory_order_relaxed);
     if (active_workers_ < target_workers_)
       cv_.notify_one();
   }
@@ -159,59 +155,34 @@ public:
                          size_t width = kDefaultParallelRangeWidth,
                          Proj proj = {})
   {
-    std::vector<std::future<void>> completions;
-    completions.reserve(divide_up<size_t>(r.size(), width));
-    // Drain all in-flight futures on scope exit so workers never outlive
-    // the locals they capture by reference (r, f, proj).
-    Defer drain{[&completions] {
-      for (auto &f : completions)
-        f.wait();
-    }};
-    std::exception_ptr eptr;
-    // The chunk subranges captured in submit() lambdas contain
-    // transform_view iterators whose _M_parent points into |range|.
-    // |range| must therefore outlive the try block, because worker threads
-    // dereference those iterators while we wait on the futures below.
 #ifdef __cpp_lib_ranges_chunk
+    // Jobs hold iterators into [range], so it must outlive [scope].
     auto range = r | std::views::chunk(width);
 #endif
-    try {
+    JobScope scope(*this);
+    scope.reserve(divide_up<size_t>(r.size(), width));
 #ifdef __cpp_lib_ranges_chunk
-      std::ranges::for_each(range, [this, &f, proj, &completions](
-                                       std::ranges::viewable_range auto &&r) {
-        completions.emplace_back(
-            submit([proj, &f, r = std::forward<decltype(r)>(r)] {
-              for (auto &&v : r) {
-                f(std::invoke(proj, v));
-              }
-            }));
+    std::ranges::for_each(range, [&f, &proj, &scope](
+                                     std::ranges::viewable_range auto &&r) {
+      scope.submit([proj, &f, r = std::forward<decltype(r)>(r)] {
+        for (auto &&v : r) {
+          f(std::invoke(proj, v));
+        }
       });
+    });
 #else  // defined(__cpp_lib_ranges_chunk)
-      // LLVM doesn't support std::views::chunk yet.
-      for (size_t i = 0; i < r.size(); i += width) {
-        size_t end = std::min<size_t>(i + width, r.size());
+    // LLVM doesn't support std::views::chunk yet.
+    for (size_t i = 0; i < r.size(); i += width) {
+      size_t end = std::min<size_t>(i + width, r.size());
 
-        completions.emplace_back(submit([proj, &f, i, end, &r]() {
-          for (size_t j = i; j < end; ++j) {
-            f(std::invoke(proj, r[j]));
-          }
-        }));
-      }
+      scope.submit([proj, &f, i, end, &r]() {
+        for (size_t j = i; j < end; ++j) {
+          f(std::invoke(proj, r[j]));
+        }
+      });
+    }
 #endif // defined(__cpp_lib_ranges_chunk)
-    } catch (std::bad_alloc &e) {
-      eptr = std::current_exception();
-      error("Failed to allocate memory in worker_pool::for_each_parallel: {}",
-            e.what());
-    }
-
-    drain.reset();
-    for (std::future<void> &f : completions) {
-      // Rethrows the exception, if it exists.
-      f.get();
-    }
-    if (eptr) [[unlikely]] {
-      std::rethrow_exception(eptr);
-    }
+    scope.wait();
   }
 
   // JobScope collects the futures for jobs submitted to a WorkerPool and
@@ -224,8 +195,7 @@ public:
   // by submit() itself partway through a submit loop. A worker therefore can
   // never dereference a captured local after that local has left scope.
   //
-  // It is the reusable form of the scope-exit drain in for_each_parallel();
-  // prefer it over a hand-rolled vector<future<void>> + wait loop, which
+  // Prefer it over a hand-rolled vector<future<void>> + wait loop, which
   // leaves the captured locals exposed if an exception (e.g. an allocation
   // failure in submit()) escapes before the wait loop runs.
   //
@@ -287,28 +257,25 @@ public:
     // satisfied and the destructor drain becomes a no-op.
     void wait()
     {
-      std::exception_ptr eptr;
+#if __cpp_exceptions
+      // Join every job before a get() below can throw. Without exceptions the
+      // loop alone joins them.
+      drain();
+#endif
       for (std::future<void> &f : futures_) {
-        if (!f.valid())
-          continue;
-        try {
-          // Rethrows the worker's exception, if any.
+        // Rethrows the worker's exception, if any.
+        if (f.valid())
           f.get();
-        } catch (...) {
-          if (!eptr)
-            eptr = std::current_exception();
-        }
       }
-      if (eptr) [[unlikely]]
-        std::rethrow_exception(eptr);
     }
 
   private:
     void drain() noexcept
     {
-      for (std::future<void> &f : futures_)
+      for (std::future<void> &f : futures_) {
         if (f.valid())
           f.wait();
+      }
     }
 
     WorkerPool &pool_;
@@ -346,8 +313,7 @@ private:
   void request_workers_stop()
   {
     // Wake all workers before requesting jthread stop. The worker loop does not
-    // wait on the stop token, so this also prevents constructor failure from
-    // leaving already-started workers blocked during member unwinding.
+    // wait on the stop token.
     {
       std::scoped_lock g(lock_);
       stopping_ = true;

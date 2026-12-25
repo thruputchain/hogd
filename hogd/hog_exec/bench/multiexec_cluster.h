@@ -17,6 +17,7 @@
 #include <memory>
 #include <mutex>
 #include <print>
+#include <span>
 #include <string>
 #include <thread>
 #include <utility>
@@ -155,9 +156,10 @@ connect_to_event_sched_server(const ServerAddress &address)
   auto client =
       make_rpc_client<EventSched1>(host_port, false,
                                    kEventSchedulerRpcMaxMessageSize)();
-  if (!client)
+  if (!client) {
     panic("connect_to_event_sched_server failed: {}",
           client.error().error_code().message());
+  }
   return std::move(*client);
 }
 
@@ -179,9 +181,10 @@ connect_to_exec_server(const ExecCard &card)
     panic("Failed to parse exec server address");
   }
   auto client = make_rpc_client<ExecutorSched1>(host_port, false)();
-  if (!client)
+  if (!client) {
     panic("connect_to_exec_server failed: {}",
           client.error().error_code().message());
+  }
   return std::move(*client);
 }
 
@@ -198,15 +201,24 @@ using bench_event_sched_client_t =
     decltype(connect_to_event_sched_server("address"));
 using bench_db_sched_client_t = decltype(connect_to_db_server(ShardCard{}));
 
+// [exec_clients] holds one client per executor: the executor keeps one state
+// per block, so each executor is opened once.
 inline void
 open_block(bench_db_sched_client_t &db_sched_client,
            bench_event_sched_client_t &event_sched_client,
-           std::vector<exec_client_t> &exec_clients,
-           uint64_t parent_block_number, uint64_t block_number,
-           BlockHeight block_height)
+           std::span<exec_client_t> exec_clients, uint64_t parent_block_number,
+           uint64_t block_number, BlockHeight block_height)
 {
   info("opening block {}", block_number);
   auto start_time = x23::fastclock::now();
+
+  // An executor registers with the event server as it opens its block, and the
+  // event server rejects that with BadBlockID until the scheduler has opened
+  // the block. Open the event block first, as hog_mempool does.
+  if (auto event_res = event_sched_client.eventsched_open_block(block_number)();
+      event_res != RPCError::kRPCNone) {
+    panic("Failed to open event block {}: {}", block_number, event_res);
+  }
 
   auto [async, cb] = x23::make_async<void>();
   std::atomic<size_t> n_remaining_execs = exec_clients.size();
@@ -214,15 +226,19 @@ open_block(bench_db_sched_client_t &db_sched_client,
   for (auto &exec_client : exec_clients) {
     [](auto &exec_client, uint64_t block_number, BlockHeight block_height,
        std::atomic<size_t> &n_remaining_execs, auto &cb) -> x23::Detached {
-      co_await exec_client.executorsched_open_proposal_block(
-          block_number, test_block_execution(block_height));
+      const ExecResult res =
+          co_await exec_client.executorsched_open_proposal_block(
+              block_number, test_block_execution(block_height));
+      if (res != ExecResult::ExecResultOK) {
+        panic("Failed to open executor proposal block {}: {}", block_number,
+              res);
+      }
       if (n_remaining_execs.fetch_sub(1, std::memory_order_relaxed) == 1) {
         cb();
       }
     }(exec_client, block_number, block_height, n_remaining_execs, cb);
   }
 
-  auto event_async = event_sched_client.eventsched_open_block(block_number);
   auto issue_time = x23::fastclock::now();
   auto res = db_sched_client.dbsched_create_snapshot(
       parent_block_number, block_number,
@@ -232,7 +248,6 @@ open_block(bench_db_sched_client_t &db_sched_client,
   }
   auto create_time = x23::fastclock::now();
   async();
-  event_async();
   auto done_time = x23::fastclock::now();
 
   std::println("opening: issue_time {} create_time {} done_time {}",
@@ -243,11 +258,12 @@ open_block(bench_db_sched_client_t &db_sched_client,
 
 // [prev_value] chains the committed ConsensusValues: it enters holding the
 // previous block's committed value (the mock scheduler's genesis tip before
-// the first block) and leaves holding this block's.
+// the first block) and leaves holding this block's. [exec_clients] holds one
+// client per executor, as for open_block().
 inline void
 close_block(bench_db_sched_client_t &db_sched_client,
             bench_event_sched_client_t &event_sched_client,
-            std::vector<exec_client_t> &exec_clients, uint64_t block_number,
+            std::span<exec_client_t> exec_clients, uint64_t block_number,
             ConsensusValue &prev_value, IndexerLatencyProbe *indexer_probe)
 {
   auto start_time = x23::fastclock::now();
@@ -297,7 +313,7 @@ close_block(bench_db_sched_client_t &db_sched_client,
   ConsensusValue event_value{};
   event_value.prev_hash = sha256(prev_value);
   event_value.proposal_header.block_height = block_height;
-  event_value.proposal_header.events_hash = event_result.root_hash();
+  event_value.proposal_header.events_hash = event_result.roots().events_hash;
   auto event_commit_res =
       event_sched_client.eventsched_commit_block(block_number, event_value)();
   if (event_commit_res != RPCError::kRPCNone) {
@@ -465,6 +481,14 @@ public:
   }
 
   size_t num_executors() const { return exec_cards_.size(); }
+
+  // The clients of a connect_exec_clients() result that reach each executor
+  // once, for the per-block calls (open, finish).
+  std::span<exec_client_t>
+  one_client_per_executor(std::vector<exec_client_t> &exec_clients) const
+  {
+    return std::span(exec_clients).first(num_executors());
+  }
 
   // Where executors reach hog-db, for a client that wants to read from it
   // the way they do.

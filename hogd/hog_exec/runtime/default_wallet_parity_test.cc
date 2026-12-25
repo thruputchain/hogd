@@ -57,7 +57,6 @@
 #include "invoke_args.hh"
 #include "invoke_flag.hh"
 #include "precompiles.hh"
-#include "rpc_types.hh"
 #include "standard_asset_events.hh"
 #include "syscall.hh"
 #include "syscall_error.hh"
@@ -108,19 +107,13 @@ TEST(DefaultWalletPrecompile, ConstructsAndCoversAllEntrypoints)
 
 // Differential test: the native default_wallet precompile vs the rv32
 // reference build, driven through identical operations under the REAL cost
-// model. The reference contract's behavior is the spec, exactly as built —
+// model. The reference contract's behavior is the spec, exactly as built:
 // parity, not improvement. Records compare byte-for-byte:
 // [root_success, commit ExecResult, literal return/abort bytes (0xFF if
 // no buffer)]. Gas consumption is deliberately not compared.
 // NOLINTNEXTLINE(misc-use-internal-linkage)
 class DefaultWalletParityTest : public ::testing::Test,
                                 public NativeContractTestFramework {
-public:
-  DefaultWalletParityTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
 protected:
   static constexpr int32_t kNativeWalletId = 60;
   static constexpr int32_t kDriverBaseId = 61;
@@ -399,7 +392,7 @@ protected:
             calldata = std::move(calldata)](
                NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
       // Optionally mint an auth token and forward its handle: execute takes
-      // no Signer args, so the wallet must reject the unconsumed handle.
+      // no SignedToken args, so the wallet must reject the unconsumed handle.
       uint32_t token_id = 0;
       std::span<uint32_t> forwarded{};
       if (mint_and_forward_token) {
@@ -1074,7 +1067,7 @@ TEST_F(DefaultWalletParityTest, ReturnDataCumulativeOverflowOnLaterCall)
 }
 
 // CXS length-prefix width breakpoints: where cxs_u32_len(n) jumps 1->2 and
-// 2->3 — the spots where a hand-mirrored accounting would drift.
+// 2->3, the spots where a hand-mirrored accounting would drift.
 TEST_F(DefaultWalletParityTest, ReturnDataPrefixWidthBreakpoints)
 {
   setup_wallets_and_targets();
@@ -1673,7 +1666,7 @@ TEST_F(DefaultWalletParityTest, MalformedCalldataDeploy)
 }
 
 // The sdk rejects auth handles left unconsumed by argument decoding
-// (execute takes no Signer args), folding them into the same DecodingArgs
+// (execute takes no SignedToken args), folding them into the same DecodingArgs
 // abort. A driver mints a real token and forwards its handle to each
 // wallet; both backends must reject identically, before the method runs.
 TEST_F(DefaultWalletParityTest, ForwardedAuthHandleRejected)
@@ -1760,7 +1753,7 @@ TEST_F(DefaultWalletParityTest, ZeroByteChildReturn)
 }
 
 // A callee that returns a minted auth handle: the rv32 wallet fetches the
-// handle list and drops it, the native wallet passes an empty fetch span —
+// handle list and drops it, the native wallet passes an empty fetch span;
 // the observable wallet behavior must match regardless.
 TEST_F(DefaultWalletParityTest, CalleeReturnsAuthHandle)
 {

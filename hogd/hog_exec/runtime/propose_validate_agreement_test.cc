@@ -54,12 +54,6 @@ namespace hogd {
 // NOLINTNEXTLINE(misc-use-internal-linkage)
 class ProposeValidateAgreementTest : public ::testing::Test,
                                      public NativeContractTestFramework {
-public:
-  ProposeValidateAgreementTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
 protected:
   // The root frame of every transaction runs here. It stores nothing; it only
   // invokes the owner, and it pays for the replay nonce.

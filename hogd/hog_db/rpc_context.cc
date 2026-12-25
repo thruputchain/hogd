@@ -10,9 +10,8 @@
 
 #include "hogd/base/coropoll.h"
 #include "hogd/base/log.h"
-#include "hogd/base/perthread.h"
+#include "hogd/base/network_config_params.h"
 #include "hogd/base/perthread_arc.h"
-#include "hogd/base/types.h"
 #include "hogd/hog_db/block_tx.h"
 #include "hogd/hog_db/hog_types.h"
 #include "hogd/hog_db/status.h"
@@ -39,10 +38,10 @@ RPCContext::open_block_tx_locked(BlockTXID bid, BlockExecutionMode mode)
   // block exists at the maximum height; reject it before constructing a
   // BlockTX (issue #3955).
   BlockHeight parent_height = -1;
-  uint32_t max_savepoint_depth = 0;
+  NetworkConfigParams params;
   tip_.with([&](TipState const &state) {
     parent_height = state.tip.value.proposal_header.block_height;
-    max_savepoint_depth = state.params.max_savepoint_depth;
+    params = state.params;
   });
   if (parent_height == std::numeric_limits<BlockHeight>::max()) [[unlikely]] {
     error("Refusing to open block {}: tip height {} is the maximum "
@@ -57,7 +56,7 @@ RPCContext::open_block_tx_locked(BlockTXID bid, BlockExecutionMode mode)
                           std::forward_as_tuple(get_db(), get_cost_model(),
                                                 background_commit_worker_,
                                                 parent_height + 1, mode,
-                                                max_savepoint_depth));
+                                                params));
   if (!inserted) {
     warn("Attempt to open block tx {} that already exists", bid);
     return HogDbError(HogDbCode::kExists);
@@ -138,9 +137,7 @@ RPCContext::get_block_tx_slow(BlockTXID bid, bool acquire_reference)
     return nullptr;
 
   // then make sure it's in the cache so we can avoid this cost next time.
-  BlockCache &cache = *block_tx_cache_;
-  std::scoped_lock g2(cache.lock);
-  cache.blocks.insert(std::make_pair(bid, tx));
+  block_tx_cache_.insert(bid, tx);
   return tx;
 }
 
@@ -165,9 +162,7 @@ RPCContext::is_snapshot_read_stale_slow(BlockTXID bid)
   assert(tx);
 
   // then make sure it's in the cache so we can avoid this cost next time.
-  BlockCache &cache = *block_tx_cache_;
-  std::scoped_lock g2(cache.lock);
-  cache.blocks.insert(std::make_pair(bid, tx));
+  block_tx_cache_.insert(bid, tx);
   return tx->get().is_invalidated();
 }
 
@@ -176,11 +171,7 @@ RPCContext::remove_shutdown_block_tx(BlockTXID bid)
 {
   std::scoped_lock g(lock_);
   // remove each copy of the block tx that was cached.
-  std::unique_lock ul = block_tx_cache_.lock_threads();
-  block_tx_cache_.for_each(ul, [bid](BlockCache &cache) {
-    std::scoped_lock g(cache.lock);
-    cache.blocks.erase(bid);
-  });
+  block_tx_cache_.erase(bid);
 
   // remove the block tx.
   //

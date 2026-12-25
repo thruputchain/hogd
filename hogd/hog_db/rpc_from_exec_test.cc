@@ -26,6 +26,7 @@
 #include "hogd/base/compiler.h"
 #include "hogd/base/io.h"
 #include "hogd/base/log.h"
+#include "hogd/base/network_config_params.h"
 #include "hogd/base/span.h"
 #include "hogd/base/status.h"
 #include "hogd/base/types.h"
@@ -135,6 +136,19 @@ make_deploy_delta(ContractAddress const &addr, std::uint8_t hash_byte,
       .flags = flags};
 }
 
+FlaggedStorageDelta
+make_outbound_delta(ContractAddress const &addr, std::uint32_t inserts)
+{
+  StorageDelta delta(StorageDeltaType::kDeltaTypeOutboundQueueInsert);
+  delta.outbound_inserts() = inserts;
+  return FlaggedStorageDelta{
+      .addrkey =
+          AddressAndKey{.address = addr,
+                        .key = StorageKey(StorageKeyType::OutboundQueue)},
+      .delta = std::move(delta),
+      .flags = std::to_underlying(StorageDeltaFlags::None)};
+}
+
 class RpcFromExecDiagnosticsTest : public ::testing::Test {
 protected:
   void SetUp() override
@@ -158,7 +172,8 @@ protected:
   {
     StorageDeltaBatch batch;
     batch.push_back(make_bytes_delta(key, 0xAA));
-    auto r = rpc_->try_push_new_subtransaction(block, tx, batch);
+    auto r =
+        rpc_->try_push_new_subtransaction(block, tx, batch, /*root=*/false);
     ASSERT_EQ(r.error(), RPCError::kRPCNone);
   }
 
@@ -178,10 +193,42 @@ TEST_F(RpcFromExecDiagnosticsTest, ValidationModeReturnsNoDiagnostics)
 
   StorageDeltaBatch batch;
   batch.push_back(make_bytes_delta(key, 0xBB));
-  auto r =
-      rpc_->try_push_new_subtransaction(BlockID{2}, TransactionID{2}, batch);
+  auto r = rpc_->try_push_new_subtransaction(BlockID{2}, TransactionID{2},
+                                             batch, /*root=*/false);
   ASSERT_EQ(r.error(), RPCError::kRPCStorageWriteFailed);
   EXPECT_EQ(r.conflict().level(), DbDiagnosticLevel::kDbDiagnosticNone);
+}
+
+// A subtransaction push may not take the last savepoint the chain allows: it
+// fails as a storage write failure with no diagnostic, and only the root push
+// takes that savepoint.
+TEST_F(RpcFromExecDiagnosticsTest, LastSavepointIsLeftForTheRootPush)
+{
+  StorageDeltaBatch const empty;
+  ASSERT_EQ(rpc_->try_push_new_subtransaction(BlockID{1}, TransactionID{1},
+                                              empty, /*root=*/false)
+                .error(),
+            RPCError::kRPCNone);
+  InvokeTX *itx = ctx_->get_invoke_tx(BlockID{1}, TransactionID{1});
+  ASSERT_NE(itx, nullptr);
+  while (itx->get_savepoint_head() + 1 < itx->max_savepoint_depth()) {
+    ASSERT_EQ(rpc_->try_push_new_subtransaction(BlockID{1}, TransactionID{1},
+                                                empty, /*root=*/false)
+                  .error(),
+              RPCError::kRPCNone);
+  }
+
+  auto refused = rpc_->try_push_new_subtransaction(BlockID{1}, TransactionID{1},
+                                                   empty, /*root=*/false);
+  ASSERT_EQ(refused.error(), RPCError::kRPCStorageWriteFailed);
+  EXPECT_EQ(refused.conflict().level(), DbDiagnosticLevel::kDbDiagnosticNone);
+  EXPECT_EQ(itx->get_savepoint_head() + 1, itx->max_savepoint_depth());
+
+  EXPECT_EQ(rpc_->try_push_new_subtransaction(BlockID{1}, TransactionID{1},
+                                              empty, /*root=*/true)
+                .error(),
+            RPCError::kRPCNone);
+  EXPECT_EQ(itx->get_savepoint_head(), itx->max_savepoint_depth());
 }
 
 TEST_F(RpcFromExecDiagnosticsTest, ProposalModeReportsConflicts)
@@ -193,16 +240,16 @@ TEST_F(RpcFromExecDiagnosticsTest, ProposalModeReportsConflicts)
     // Second winner, separate tx, second key.
     StorageDeltaBatch batch;
     batch.push_back(make_bytes_delta(key_b, 0xAA));
-    auto r =
-        rpc_->try_push_new_subtransaction(BlockID{1}, TransactionID{2}, batch);
+    auto r = rpc_->try_push_new_subtransaction(BlockID{1}, TransactionID{2},
+                                               batch, /*root=*/false);
     ASSERT_EQ(r.error(), RPCError::kRPCNone);
   }
 
   StorageDeltaBatch batch;
   batch.push_back(make_bytes_delta(key_a, 0xBB));
   batch.push_back(make_bytes_delta(key_b, 0xBB));
-  auto r =
-      rpc_->try_push_new_subtransaction(BlockID{1}, TransactionID{3}, batch);
+  auto r = rpc_->try_push_new_subtransaction(BlockID{1}, TransactionID{3},
+                                             batch, /*root=*/false);
   ASSERT_EQ(r.error(), RPCError::kRPCStorageWriteFailed);
   if constexpr (is_debug_build()) {
     ASSERT_EQ(r.conflict().level(), DbDiagnosticLevel::kDbDiagnosticAll);
@@ -220,6 +267,45 @@ TEST_F(RpcFromExecDiagnosticsTest, ProposalModeReportsConflicts)
     EXPECT_EQ(r.conflict().first().addrkey, key_a);
     EXPECT_EQ(r.conflict().first().code, DbConflictCode::ValueMismatch);
   }
+}
+
+// An outbound insert count arrives as a StorageDelta. Each push carries the
+// transaction's count so far, held against the sender's block limit; popping
+// the subtransaction gives it back.
+TEST_F(RpcFromExecDiagnosticsTest, OutboundInsertsCountTowardTheBlockLimit)
+{
+  constexpr std::uint32_t kBlockLimit = kDefaultMaxOutboundQueueBlockEntries;
+  auto push = [this](TransactionID tx, std::uint32_t inserts) {
+    StorageDeltaBatch batch;
+    batch.push_back(make_outbound_delta(addr_, inserts));
+    return rpc_->try_push_new_subtransaction(BlockID{1}, tx, batch,
+                                             /*root=*/false);
+  };
+
+  ASSERT_EQ(push(TransactionID{1}, kBlockLimit - 1).error(),
+            RPCError::kRPCNone);
+  ASSERT_EQ(push(TransactionID{1}, kBlockLimit).error(), RPCError::kRPCNone);
+
+  auto refused = push(TransactionID{2}, 1);
+  ASSERT_EQ(refused.error(), RPCError::kRPCStorageWriteFailed);
+  auto const &conflict = is_debug_build() ? refused.conflict().conflicts().at(0)
+                                          : refused.conflict().first();
+  EXPECT_EQ(conflict.code, DbConflictCode::CapacityExceeded);
+  EXPECT_EQ(conflict.addrkey, make_outbound_delta(addr_, 1).addrkey);
+
+  // Popping transaction 1's second push leaves it holding kBlockLimit - 1.
+  ASSERT_EQ(rpc_->pop_subtransactions(BlockID{1}, TransactionID{1}, 1),
+            RPCError::kRPCNone);
+  EXPECT_EQ(push(TransactionID{2}, 1).error(), RPCError::kRPCNone);
+}
+
+// An executor never reads an outbound queue key: reading one is invalid
+// executor behavior.
+TEST_F(RpcFromExecDiagnosticsTest, OutboundQueueSnapshotReadIsInvalid)
+{
+  auto reply = rpc_->get_snapshot_item(BlockID{1},
+                                       make_outbound_delta(addr_, 1).addrkey);
+  EXPECT_EQ(reply.error(), RPCError::kRPCUnrecoverable);
 }
 
 TEST_F(RpcFromExecDiagnosticsTest, ProposalModeReportsAllBalanceConflicts)
@@ -242,8 +328,8 @@ TEST_F(RpcFromExecDiagnosticsTest, ProposalModeReportsAllBalanceConflicts)
   batch.push_back(make_consume_uniquifier_delta(
       addr_b, Uniquifier{.block_expiry_height = BlockHeight{100}, .nonce = 2}));
 
-  auto r =
-      rpc_->try_push_new_subtransaction(BlockID{1}, TransactionID{5}, batch);
+  auto r = rpc_->try_push_new_subtransaction(BlockID{1}, TransactionID{5},
+                                             batch, /*root=*/false);
   ASSERT_EQ(r.error(), RPCError::kRPCStorageWriteFailed);
 
   if constexpr (is_debug_build()) {
@@ -279,16 +365,16 @@ TEST_F(RpcFromExecDiagnosticsTest, FailedPushRollsBackRegardlessOfLevel)
   StorageDeltaBatch batch;
   batch.push_back(make_bytes_delta(key_b, 0xCC));
   batch.push_back(make_bytes_delta(key_a, 0xBB));
-  auto r =
-      rpc_->try_push_new_subtransaction(BlockID{1}, TransactionID{3}, batch);
+  auto r = rpc_->try_push_new_subtransaction(BlockID{1}, TransactionID{3},
+                                             batch, /*root=*/false);
   ASSERT_EQ(r.error(), RPCError::kRPCStorageWriteFailed);
 
   // The whole subtransaction rolled back: tx 4 can now claim key_b with
   // different bytes (no residue from tx 3's successful key_b delta).
   StorageDeltaBatch retry;
   retry.push_back(make_bytes_delta(key_b, 0xDD));
-  auto r2 =
-      rpc_->try_push_new_subtransaction(BlockID{1}, TransactionID{4}, retry);
+  auto r2 = rpc_->try_push_new_subtransaction(BlockID{1}, TransactionID{4},
+                                              retry, /*root=*/false);
   EXPECT_EQ(r2.error(), RPCError::kRPCNone);
 }
 
@@ -319,8 +405,8 @@ TEST_F(RpcFromExecDiagnosticsTest, FailedBalancePushRetainsNoEntries)
     batch.push_back(make_balance_delta(addr_, -kTransferAmount));
     batch.push_back(make_balance_delta(receiver, kTransferAmount));
 
-    auto r =
-        rpc_->try_push_new_subtransaction(BlockID{1}, TransactionID{9}, batch);
+    auto r = rpc_->try_push_new_subtransaction(BlockID{1}, TransactionID{9},
+                                               batch, /*root=*/false);
     ASSERT_EQ(r.error(), RPCError::kRPCStorageWriteFailed) << i;
 
     InvokeTX *itx = ctx_->get_invoke_tx(BlockID{1}, TransactionID{9});
@@ -343,8 +429,8 @@ TEST_F(RpcFromExecDiagnosticsTest, FailedDataPushRetainsNoEntries)
   StorageDeltaBatch batch;
   batch.push_back(make_bytes_delta(key_b, 0xCC));
   batch.push_back(make_bytes_delta(key_a, 0xBB));
-  auto r =
-      rpc_->try_push_new_subtransaction(BlockID{1}, TransactionID{3}, batch);
+  auto r = rpc_->try_push_new_subtransaction(BlockID{1}, TransactionID{3},
+                                             batch, /*root=*/false);
   ASSERT_EQ(r.error(), RPCError::kRPCStorageWriteFailed);
 
   InvokeTX *itx = ctx_->get_invoke_tx(BlockID{1}, TransactionID{3});
@@ -368,7 +454,7 @@ TEST_F(RpcFromExecDiagnosticsTest, DeployContractExclusiveFlagBlocksConcurrent)
       make_deploy_delta(addr_, 0xD1,
                         std::to_underlying(StorageDeltaFlags::ExclusiveLock)));
   auto r1 = rpc_->try_push_new_subtransaction(BlockID{1}, TransactionID{1},
-                                              exclusive);
+                                              exclusive, /*root=*/false);
   ASSERT_EQ(r1.error(), RPCError::kRPCNone);
 
   // Same address, same contract hash: without the exclusive lock this would
@@ -378,7 +464,7 @@ TEST_F(RpcFromExecDiagnosticsTest, DeployContractExclusiveFlagBlocksConcurrent)
       make_deploy_delta(addr_, 0xD1,
                         std::to_underlying(StorageDeltaFlags::None)));
   auto r2 = rpc_->try_push_new_subtransaction(BlockID{1}, TransactionID{2},
-                                              concurrent);
+                                              concurrent, /*root=*/false);
   ASSERT_EQ(r2.error(), RPCError::kRPCStorageWriteFailed);
 
   if constexpr (is_debug_build()) {
@@ -403,16 +489,16 @@ TEST_F(RpcFromExecDiagnosticsTest, DeployContractWithoutFlagAdmitsConcurrent)
   first.push_back(
       make_deploy_delta(addr_, 0xD2,
                         std::to_underlying(StorageDeltaFlags::None)));
-  auto r1 =
-      rpc_->try_push_new_subtransaction(BlockID{1}, TransactionID{1}, first);
+  auto r1 = rpc_->try_push_new_subtransaction(BlockID{1}, TransactionID{1},
+                                              first, /*root=*/false);
   ASSERT_EQ(r1.error(), RPCError::kRPCNone);
 
   StorageDeltaBatch second;
   second.push_back(
       make_deploy_delta(addr_, 0xD2,
                         std::to_underlying(StorageDeltaFlags::None)));
-  auto r2 =
-      rpc_->try_push_new_subtransaction(BlockID{1}, TransactionID{2}, second);
+  auto r2 = rpc_->try_push_new_subtransaction(BlockID{1}, TransactionID{2},
+                                              second, /*root=*/false);
   EXPECT_EQ(r2.error(), RPCError::kRPCNone);
 }
 

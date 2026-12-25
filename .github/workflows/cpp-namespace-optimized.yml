@@ -4,7 +4,8 @@ name: C++ CI (Namespace)
 # Requires: Configure namespace-profile-hogd-linux-2604 with .devcontainer/Dockerfile as custom base image.
 #
 # rust-dependencies checks every Rust workspace's dependencies first; then
-# format, gcc-debug, llvm-debug and gcc-release run in parallel.
+# format, gcc-debug, llvm-debug and gcc-release run in parallel. gcc-release is
+# skipped on pull requests.
 
 on:
   workflow_dispatch:
@@ -50,7 +51,7 @@ jobs:
         uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1.7.0
         with:
           cache: rust
-          # ~/.cache/rustup holds the toolchains (1.93.0, 1.96.0, the contracts
+          # ~/.cache/rustup holds the toolchains (1.96.0, the contracts
           # nightly; see .github/actions/cached-rustup-home). Uncached, every
           # job downloaded them again (~20s of each Cargo Fetch).
           path: |
@@ -173,12 +174,15 @@ jobs:
           chmod u+x ./scripts/conf.sh
 
           # This job has its own cache volume (see runs-on). One full build
-          # is 1-2 GB of ccache (gcc-debug 2.2 GB, llvm-debug 1.0 GB), so
-          # 10G keeps several generations of main and open PRs.
+          # is 1-2 GB of ccache (gcc-debug 2.2 GB, llvm-debug 1.0 GB). At 10G
+          # gcc-debug sat at the cap and evicted during builds (55 cleanups
+          # in one run), and gcc-release snapshots also filled to 9.9G. The
+          # volume is ~110G with ~5G used by everything else, so 40G keeps
+          # far more generations of main and open PRs without filling it.
           {
             echo "CCACHE_DIR=$HOME/.cache/ccache"
             echo "CCACHE_NAMESPACE=gcc-debug"
-            echo "CCACHE_MAXSIZE=10G"
+            echo "CCACHE_MAXSIZE=40G"
           } >> "$GITHUB_ENV"
           # Zero the persisted counters so "Show ccache stats" reports this
           # run, not totals accumulated over every run on the volume.
@@ -314,12 +318,15 @@ jobs:
           chmod u+x ./scripts/conf.sh
 
           # This job has its own cache volume (see runs-on). One full build
-          # is 1-2 GB of ccache (gcc-debug 2.2 GB, llvm-debug 1.0 GB), so
-          # 10G keeps several generations of main and open PRs.
+          # is 1-2 GB of ccache (gcc-debug 2.2 GB, llvm-debug 1.0 GB). At 10G
+          # gcc-debug sat at the cap and evicted during builds (55 cleanups
+          # in one run), and gcc-release snapshots also filled to 9.9G. The
+          # volume is ~110G with ~5G used by everything else, so 40G keeps
+          # far more generations of main and open PRs without filling it.
           {
             echo "CCACHE_DIR=$HOME/.cache/ccache"
             echo "CCACHE_NAMESPACE=llvm-debug"
-            echo "CCACHE_MAXSIZE=10G"
+            echo "CCACHE_MAXSIZE=40G"
           } >> "$GITHUB_ENV"
           # Zero the persisted counters so "Show ccache stats" reports this
           # run, not totals accumulated over every run on the volume.
@@ -351,6 +358,7 @@ jobs:
 
   # GCC Release build (parallel with debug builds)
   gcc-release:
+    if: github.event_name != 'pull_request'
     needs: rust-dependencies
     runs-on: namespace-profile-hogd-linux-2604;overrides.cache-tag=hogd-gcc-release
     permissions:
@@ -426,12 +434,15 @@ jobs:
           chmod u+x ./scripts/conf.sh
 
           # This job has its own cache volume (see runs-on). One full build
-          # is 1-2 GB of ccache (gcc-debug 2.2 GB, llvm-debug 1.0 GB), so
-          # 10G keeps several generations of main and open PRs.
+          # is 1-2 GB of ccache (gcc-debug 2.2 GB, llvm-debug 1.0 GB). At 10G
+          # gcc-debug sat at the cap and evicted during builds (55 cleanups
+          # in one run), and gcc-release snapshots also filled to 9.9G. The
+          # volume is ~110G with ~5G used by everything else, so 40G keeps
+          # far more generations of main and open PRs without filling it.
           {
             echo "CCACHE_DIR=$HOME/.cache/ccache"
             echo "CCACHE_NAMESPACE=gcc-release"
-            echo "CCACHE_MAXSIZE=10G"
+            echo "CCACHE_MAXSIZE=40G"
           } >> "$GITHUB_ENV"
           # Zero the persisted counters so "Show ccache stats" reports this
           # run, not totals accumulated over every run on the volume.

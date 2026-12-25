@@ -4,12 +4,6 @@ on:
   workflow_dispatch:
   push:
     branches: ["main"]
-  pull_request:
-    branches: ["main"]
-
-concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_NET_GIT_FETCH_WITH_CLI: "true"
@@ -125,9 +119,10 @@ jobs:
       - name: Setup Environment
         run: |
           ./scripts/macos-setup.sh
-          # ccache is not in the runner image; macos-setup.sh installs it via
-          # Homebrew, so this is the first point it can run. Zero the persisted
-          # counters so "Show ccache stats" reports this run only.
+          # ccache is not in the runner image; macos-setup.sh installs its
+          # release binary into $CARGO_INSTALL_ROOT/bin (cached), so this is the
+          # first point it can run. Zero the persisted counters so "Show ccache
+          # stats" reports this run only.
           ccache -z
 
       - name: Build Clang Debug

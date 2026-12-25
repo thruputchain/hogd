@@ -26,13 +26,7 @@
 namespace hogd {
 
 class SyscallBlockDataTest : public ::testing::Test,
-                             public NativeContractTestFramework {
-public:
-  SyscallBlockDataTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-};
+                             public NativeContractTestFramework {};
 
 // NOLINTBEGIN(bugprone-unchecked-optional-access)
 

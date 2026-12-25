@@ -46,8 +46,11 @@ public:
                               .event = event_card};
   }
 
+  // Connects [connections_per_executor] clients to each registered executor.
+  // Client [i] reaches executor [i % n] of the n registered, so the first n
+  // clients reach every executor exactly once.
   static x23::Async<x23::Vec<exec_sched_client_t>>
-  get_clients(size_t expected_executors)
+  get_clients(size_t expected_executors, size_t connections_per_executor)
   {
     // Suspending, not blocking, matters here: executors register from
     // [schedexec_intro_exec()], which the pool has to run. See [Registration].
@@ -64,16 +67,19 @@ public:
     reg.executors_registered(&cards);
 
     x23::Vec<exec_sched_client_t> ret;
-    ret.reserve(cards.size());
+    ret.reserve(cards.size() * connections_per_executor);
 
-    for (const ExecCard &card : cards) {
-      auto client = co_await create_client<ExecutorSched1>(
-          server_address_to_sockaddr(card.address), /*retry=*/false,
-          /*max_message_size=*/Executor::kMessageSize);
-      if (!client)
-        panic("rpc_from_exec get_clients connect failed: {}",
-              client.error().error_code().message());
-      ret.push_back(std::move(*client));
+    for (size_t i = 0; i < connections_per_executor; ++i) {
+      for (const ExecCard &card : cards) {
+        auto client = co_await create_client<ExecutorSched1>(
+            server_address_to_sockaddr(card.address), /*retry=*/false,
+            /*max_message_size=*/Executor::kMessageSize);
+        if (!client) {
+          panic("rpc_from_exec get_clients connect failed: {}",
+                client.error().error_code().message());
+        }
+        ret.push_back(std::move(*client));
+      }
     }
     co_return ret;
   }

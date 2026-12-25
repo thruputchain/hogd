@@ -143,7 +143,7 @@ make_dummy_context()
   // These are never dereferenced in most lock implementations
   static HogDbDAO *dummy_dao = nullptr;
   static ItemKey dummy_key = make_item_key(make_address(0), 0);
-  return LockContext(dummy_dao, 0, dummy_key, &kTestCostModel);
+  return LockContext(dummy_dao, 0, dummy_key, &kTestCostModel, nullptr);
 }
 
 inline LockContext
@@ -152,7 +152,7 @@ make_balance_context()
   static HogDbDAO *dummy_dao = nullptr;
   static ItemKey balance_key =
       make_address_balance_item_key(make_address(3809));
-  return LockContext(dummy_dao, 0, balance_key, &kTestCostModel);
+  return LockContext(dummy_dao, 0, balance_key, &kTestCostModel, nullptr);
 }
 
 // A real DAO over a temporary RAMDB, for lock types that read storage during
@@ -180,14 +180,23 @@ inline LockContext
 make_rcq_context()
 {
   static ItemKey dummy_key = make_item_key(make_address(0), 0);
-  return LockContext(test_dao(), 0, dummy_key, &kTestCostModel);
+  return LockContext(test_dao(), 0, dummy_key, &kTestCostModel, nullptr);
 }
 
 inline LockContext
 make_replay_cache_context()
 {
   static ItemKey replay_key = make_replay_cache_item_key(make_address(0));
-  return LockContext(test_dao(), 0, replay_key, &kTestCostModel);
+  return LockContext(test_dao(), 0, replay_key, &kTestCostModel, nullptr);
+}
+
+// A deployment's first commit appends its code hash to [refcount_bumps].
+inline LockContext
+make_deploy_context(std::vector<const SHA256Hash *> &refcount_bumps)
+{
+  auto ctx = make_dummy_context();
+  ctx.refcount_bumps = &refcount_bumps;
+  return ctx;
 }
 
 } // namespace
@@ -1094,6 +1103,73 @@ TEST(ItemLockTest, RCQNarrowAcceptsShrinkToEmpty)
   EXPECT_TRUE(result.has_value());
 }
 
+TEST(ItemLockTest, RCQNarrowAcceptsReplaceAfterPastConsume)
+{
+  // Sub1 consumed past entries; sub2 deleted and recreated the queue. The
+  // replacement subsumes the past consume and may carry no consume itself.
+  RetrocausalQueueDelta delta1;
+  delta1.consume.status(RetrocausalQueueConsume::kRcqConsume);
+  delta1.consume.delta()->past_block_consume.max_fully_consumed_block_number =
+      3;
+  delta1.consume.delta()->past_block_consume.partial_consumed_number = 1;
+  auto first = ItemChange(RetrocausalQueueIt(std::move(delta1)));
+
+  RetrocausalQueueDelta delta2;
+  delta2.consume.status(RetrocausalQueueConsume::kRcqReplace);
+  delta2.insert.added_entries.push_back(QueueEntry{0x0A});
+  auto second = ItemChange(RetrocausalQueueIt(std::move(delta2)));
+
+  auto result = second.narrow(first);
+  EXPECT_TRUE(result.has_value());
+}
+
+TEST(ItemLockTest, RCQNarrowAcceptsReplaceDroppingSelfConsume)
+{
+  // A replacement that self-consumed is replaced again: the second has no
+  // consume of its own.
+  RetrocausalQueueDelta delta1;
+  delta1.consume.status(RetrocausalQueueConsume::kRcqReplaceConsume);
+  auto first = ItemChange(RetrocausalQueueIt(std::move(delta1)));
+
+  RetrocausalQueueDelta delta2;
+  delta2.consume.status(RetrocausalQueueConsume::kRcqReplace);
+  auto second = ItemChange(RetrocausalQueueIt(std::move(delta2)));
+
+  auto result = second.narrow(first);
+  EXPECT_TRUE(result.has_value());
+}
+
+TEST(ItemLockTest, RCQNarrowRejectsUndoingReplace)
+{
+  RetrocausalQueueDelta delta1;
+  delta1.consume.status(RetrocausalQueueConsume::kRcqReplace);
+  auto first = ItemChange(RetrocausalQueueIt(std::move(delta1)));
+
+  RetrocausalQueueDelta delta2;
+  auto second = ItemChange(RetrocausalQueueIt(std::move(delta2)));
+
+  auto result = second.narrow(first);
+  ASSERT_FALSE(result.has_value());
+  EXPECT_EQ(result.error().code(), HogDbCode::kInvalidExecutorBehavior);
+}
+
+TEST(ItemLockTest, RCQNarrowRejectsReplaceDroppingConcurrentConsumes)
+{
+  // Concurrent entries consumed before the replacement carry into it.
+  RetrocausalQueueDelta delta1;
+  delta1.consume.status(RetrocausalQueueConsume::kRcqConsume);
+  delta1.consume.delta()->current_block_consumed.push_back(QueueEntry{0x0A});
+  auto first = ItemChange(RetrocausalQueueIt(std::move(delta1)));
+
+  RetrocausalQueueDelta delta2;
+  delta2.consume.status(RetrocausalQueueConsume::kRcqReplace);
+  auto second = ItemChange(RetrocausalQueueIt(std::move(delta2)));
+
+  auto result = second.narrow(first);
+  ASSERT_FALSE(result.has_value());
+  EXPECT_EQ(result.error().code(), HogDbCode::kInvalidExecutorBehavior);
+}
+
 TEST(ItemLockTest, RCQNarrowMaxInsertCountTracksAcrossMultipleNarrows)
 {
   // Sub1: 3 inserts, Sub2: 1 insert (shrink), Sub3: 4 inserts (grow past peak).
@@ -1129,11 +1205,12 @@ TEST(ItemLockTest, RCQNarrowMaxInsertCountTracksAcrossMultipleNarrows)
 TEST(ItemLockTest, RCQNarrowAcceptsDroppingAConsumeOfNoCurrentBlockEntries)
 {
   RetrocausalQueueDelta d1;
-  d1.consume.emplace(RetrocausalQueueConsumeDelta{
-      .past_block_consume = {.max_fully_consumed_block_number = 0,
-                             .partial_consumed_number = 0},
-      .current_block_consumed = {},
-  });
+  d1.consume.status(RetrocausalQueueConsume::kRcqConsume).delta() =
+      RetrocausalQueueConsumeDelta{
+          .past_block_consume = {.max_fully_consumed_block_number = 0,
+                                 .partial_consumed_number = 0},
+          .current_block_consumed = {},
+      };
   auto first = ItemChange(RetrocausalQueueIt(std::move(d1)));
 
   RetrocausalQueueDelta d2;
@@ -1151,12 +1228,13 @@ TEST(ItemLockTest, RCQNarrowAcceptsDroppingAConsumeOfNoCurrentBlockEntries)
 TEST(ItemLockTest, RCQNarrowRejectsDroppingCurrentBlockConsumes)
 {
   RetrocausalQueueDelta d1;
-  d1.consume.emplace(RetrocausalQueueConsumeDelta{
-      .past_block_consume = {.max_fully_consumed_block_number = 0,
-                             .partial_consumed_number = 0},
-      .current_block_consumed = {},
-  });
-  d1.consume->current_block_consumed.push_back(QueueEntry{0x0A});
+  d1.consume.status(RetrocausalQueueConsume::kRcqConsume).delta() =
+      RetrocausalQueueConsumeDelta{
+          .past_block_consume = {.max_fully_consumed_block_number = 0,
+                                 .partial_consumed_number = 0},
+          .current_block_consumed = {},
+      };
+  d1.consume.delta()->current_block_consumed.push_back(QueueEntry{0x0A});
   auto first = ItemChange(RetrocausalQueueIt(std::move(d1)));
 
   RetrocausalQueueDelta d2;
@@ -1175,8 +1253,8 @@ TEST(ItemLockTest, RCQDroppedConsumeKeepsConsumerSlotUntilCommit)
 {
   auto make_consume = [] {
     RetrocausalQueueDelta delta;
-    delta.consume = x23::Ptr<RetrocausalQueueConsumeDelta>(
-        new RetrocausalQueueConsumeDelta{});
+    delta.consume.status(RetrocausalQueueConsume::kRcqConsume).delta() =
+        RetrocausalQueueConsumeDelta{};
     return ItemChange(RetrocausalQueueIt(std::move(delta)));
   };
   auto make_dropped = [](ItemChange const &earlier) {
@@ -1488,7 +1566,7 @@ TEST(ItemLockTest, FailedRCQExclusiveUpgradeIsFailureAtomic)
   ASSERT_TRUE(dao.commit().has_value());
 
   const int128_t snapshot_cost = kTestCostModel.get_retrocausal_queue_cost(1);
-  LockContext ctx(&dao, 1, key, &kTestCostModel);
+  LockContext ctx(&dao, 1, key, &kTestCostModel, nullptr);
 
   ItemLock lock({snapshot_cost, ItemLockCacheData::from_rcq()});
   auto deletion = make_deletion_change();
@@ -1501,11 +1579,11 @@ TEST(ItemLockTest, FailedRCQExclusiveUpgradeIsFailureAtomic)
   // priced as on a shared lock).
   RetrocausalQueueDelta delta;
   delta.insert.added_entries.push_back(inserted_entry);
-  delta.consume =
-      x23::Ptr<RetrocausalQueueConsumeDelta>(new RetrocausalQueueConsumeDelta{
+  delta.consume.status(RetrocausalQueueConsume::kRcqConsume).delta() =
+      RetrocausalQueueConsumeDelta{
           .past_block_consume = {.max_fully_consumed_block_number = 1,
                                  .partial_consumed_number = 0},
-          .current_block_consumed = {consumed_entry}});
+          .current_block_consumed = {consumed_entry}};
 
   ItemChange recreated_rcq(RetrocausalQueueIt(std::move(delta)));
   recreated_rcq.set_permanent_exclusive();
@@ -1677,14 +1755,14 @@ TEST(ItemLockTest, ExclusiveNNIntDowngradeToRegularRevalidates)
 TEST(ItemLockTest, ExclusiveDeployContractIsPricedAndBlocksPeers)
 {
   constexpr uint32_t kContractSize = 40;
-  const int128_t kDeployCost = kTestCostModel.get_deployment_cost(
-      make_deployed_hash(0xD0, kContractSize));
+  const auto deployed = make_deployed_hash(0xD0, kContractSize);
+  const int128_t kDeployCost = kTestCostModel.get_deployment_cost(deployed);
   // Guard the fixture rather than the code under test: a free deployment
   // would make the cost assertions below vacuous.
   ASSERT_GT(kDeployCost, 0);
 
   ItemLock lock(0);
-  auto exclusive = make_deploy_change(0xD0, kContractSize);
+  ItemChange exclusive = DeployedContractData(deployed);
   exclusive.set_permanent_exclusive();
 
   auto acquired =
@@ -1706,11 +1784,15 @@ TEST(ItemLockTest, ExclusiveDeployContractIsPricedAndBlocksPeers)
   }
 
   // Committing installs a real NewDeploymentLock and finalizes permanently.
-  auto committed = lock.commit_change(exclusive, make_dummy_context());
+  std::vector<const SHA256Hash *> refcount_bumps;
+  auto committed =
+      lock.commit_change(exclusive, make_deploy_context(refcount_bumps));
   ASSERT_TRUE(committed.has_value());
   EXPECT_EQ(committed.value(), kDeployCost);
   EXPECT_TRUE(lock.is_finalized());
   ASSERT_TRUE(lock.get_inner<NewDeploymentLock>() != nullptr);
+  ASSERT_EQ(refcount_bumps.size(), 1U);
+  EXPECT_EQ(*refcount_bumps[0], deployed.hash);
 
   // The permanent exclusive lock outlives the commit: nothing else in the
   // block may touch the key, not even an identical deploy.
@@ -1745,7 +1827,9 @@ TEST(ItemLockTest, ExclusiveDeployContractBlockedByExistingHolder)
   EXPECT_EQ(reason, DbConflictCode::ExclusiveLockDenied);
 
   // The refusal is a no-op: the original holder still commits normally.
-  auto committed = lock.commit_change(held, make_dummy_context());
+  std::vector<const SHA256Hash *> refcount_bumps;
+  auto committed =
+      lock.commit_change(held, make_deploy_context(refcount_bumps));
   ASSERT_TRUE(committed.has_value());
   EXPECT_TRUE(lock.is_finalized());
 }
@@ -1770,7 +1854,9 @@ TEST(ItemLockTest, ExclusiveDeployContractReportsRefundAgainstSnapshotCost)
   ASSERT_TRUE(acquired.has_value());
   EXPECT_EQ(acquired.value(), -5000);
 
-  auto committed = lock.commit_change(exclusive, make_dummy_context());
+  std::vector<const SHA256Hash *> refcount_bumps;
+  auto committed =
+      lock.commit_change(exclusive, make_deploy_context(refcount_bumps));
   ASSERT_TRUE(committed.has_value());
   EXPECT_EQ(committed.value(), -5000);
 }
@@ -1857,8 +1943,8 @@ TEST(ItemLockTest, RCQConsumeAllocationFailureWithSiblingLeavesConsumerFree)
 #else
   auto make_consume = [] {
     RetrocausalQueueDelta delta;
-    delta.consume = x23::Ptr<RetrocausalQueueConsumeDelta>(
-        new RetrocausalQueueConsumeDelta{});
+    delta.consume.status(RetrocausalQueueConsume::kRcqConsume).delta() =
+        RetrocausalQueueConsumeDelta{};
     return ItemChange(RetrocausalQueueIt(std::move(delta)));
   };
 
@@ -1926,7 +2012,9 @@ TEST(ItemLockTest, ExclusiveCommitIsFirstOnTheTypedLock)
 
   static const ItemKey key = make_item_key(make_address(4983), 0);
   auto *dao = test_dao();
-  auto make_context = [dao] { return LockContext(dao, 0, key, &kCostModel); };
+  auto make_context = [dao] {
+    return LockContext(dao, 0, key, &kCostModel, nullptr);
+  };
 
   // The other transaction: waits for each lock to be finalized, then takes it
   // and commits at once.
@@ -2023,7 +2111,7 @@ TEST(ItemLockTest, ExclusiveCommitAllocationFailureLeavesLockUnpublished)
   constexpr int128_t kExclusiveCharge = 12008 - 12400;
 
   static const ItemKey key = make_item_key(make_address(4987), 0);
-  const LockContext ctx(test_dao(), 0, key, &kCostModel);
+  const LockContext ctx(test_dao(), 0, key, &kCostModel, nullptr);
 
   int faulted = 0;
   for (int nth = 0;; nth++) {

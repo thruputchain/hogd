@@ -46,12 +46,6 @@ namespace {
 
 constexpr auto kRefreshProbeInterval = std::chrono::milliseconds(100);
 
-ViewGatewayResult
-make_view_gateway_result(ViewGatewayOutcome outcome)
-{
-  return ViewGatewayResult(outcome);
-}
-
 DatabaseIdentifier
 make_view_database_identifier(std::string const &db_executor_address)
 {
@@ -73,8 +67,10 @@ make_view_database_identifier(std::string const &db_executor_address)
 
 ViewGatewayRpc::ViewGatewayRpc(std::string const &db_executor_address,
                                std::string const &event_host,
-                               std::uint16_t event_exec_port)
-  : db_proxy_(make_view_database_identifier(db_executor_address)),
+                               std::uint16_t event_exec_port,
+                               View::Traces view_traces)
+  : view_traces_(view_traces),
+    db_proxy_(make_view_database_identifier(db_executor_address)),
     event_server_proxy_(x23::HostPort{event_host, event_exec_port})
 {
   refresh_thread_ = std::jthread(
@@ -172,7 +168,8 @@ ViewGatewayRpc::run_batch_attempt(ViewGatewayBatchQuery const &query,
     auto &payload = result.payload();
     TransactionViewResult call_result{.output = std::move(payload.output),
                                       .gas_consumed = payload.gas_consumed,
-                                      .events = std::move(payload.events)};
+                                      .events = std::move(payload.events),
+                                      .trace = std::move(payload.trace)};
     const auto call_bytes = x23::xdr_size(call_result);
     if (call_bytes > response_limit - response_bytes) {
       co_return ViewGatewayBatchResult(
@@ -247,7 +244,6 @@ void
 ViewGatewayRpc::shut_down()
 {
   shutdown_flag_ = true;
-  shutdown_flag_.notify_all();
   refresh_thread_.request_stop();
 
   // Called from the node's control path on its own thread, never an x23
@@ -512,47 +508,40 @@ ViewGatewayRpc::run_view_with_retries(TransactionViewQuery const &query)
   for (std::uint32_t attempt = 0; attempt < kMaxViewAttempts; ++attempt) {
     if (shutdown_flag_.load(std::memory_order_relaxed)) {
       warn("viewgateway: shutdown requested before view attempt");
-      co_return make_view_gateway_result(
-          ViewGatewayOutcome::ViewGatewayInternalError);
+      co_return ViewGatewayResult(ViewGatewayOutcome::ViewGatewayInternalError);
     }
 
     auto *state = co_await get_current_view_state();
     if (!state) {
-      co_return make_view_gateway_result(
-          ViewGatewayOutcome::ViewGatewayInternalError);
+      co_return ViewGatewayResult(ViewGatewayOutcome::ViewGatewayInternalError);
     }
 
     BlockID state_block_id = state->get().block_id;
     ViewGatewayResult result =
         co_await run_view_attempt(query, state->get().tip, state->get());
-
-    if (result.outcome() != ViewGatewayOutcome::ViewGatewayAbandoned) {
-      if (state->release_reference()) {
-        co_await gc_view_state(state_block_id);
-      }
-      co_return result;
-    }
-
-    if (!co_await rotate_view_state(state_block_id)) {
-      if (state->release_reference()) {
-        co_await gc_view_state(state_block_id);
-      }
-      co_return make_view_gateway_result(
-          ViewGatewayOutcome::ViewGatewayInternalError);
-    }
-
+    bool const abandoned =
+        result.outcome() == ViewGatewayOutcome::ViewGatewayAbandoned;
+    // Rotate while still holding the stale state, then release it.
+    bool const rotated =
+        abandoned && co_await rotate_view_state(state_block_id);
     if (state->release_reference()) {
       co_await gc_view_state(state_block_id);
     }
 
+    if (!abandoned) {
+      co_return result;
+    }
+    if (!rotated) {
+      co_return ViewGatewayResult(ViewGatewayOutcome::ViewGatewayInternalError);
+    }
+
     if (shutdown_flag_.load(std::memory_order_relaxed)) {
       warn("viewgateway: shutdown requested after abandoned view attempt");
-      co_return make_view_gateway_result(
-          ViewGatewayOutcome::ViewGatewayInternalError);
+      co_return ViewGatewayResult(ViewGatewayOutcome::ViewGatewayInternalError);
     }
   }
 
-  co_return make_view_gateway_result(ViewGatewayOutcome::ViewGatewayAbandoned);
+  co_return ViewGatewayResult(ViewGatewayOutcome::ViewGatewayAbandoned);
 }
 
 x23::Async<ViewGatewayResult>
@@ -583,7 +572,7 @@ ViewGatewayRpc::run_view_attempt(TransactionViewQuery const &query,
   }
 
   // WAI: empty nondeterministic data causes ViewingModeData to default
-  // TryInvoke outcomes to success. This is deliberate — see the comment on
+  // TryInvoke outcomes to success. This is deliberate; see the comment on
   // ViewingModeData::view_try_invoke_bit() in execution_mode.h.
   ExpectedViewResult raw = co_await View::run_view_transaction(
       view_state.snapshot_cache,
@@ -592,7 +581,7 @@ ViewGatewayRpc::run_view_attempt(TransactionViewQuery const &query,
                                   params),
       PerTransactionEventServerProxy(event_server_proxy_, view_state.block_id,
                                      std::numeric_limits<TransactionID>::max()),
-      query, *context, {});
+      query, *context, {}, view_traces_);
   co_return view_gateway_result_from_raw_view_result(
       tip.value.proposal_header.block_height, std::move(raw));
 }
@@ -609,6 +598,7 @@ view_gateway_result_from_raw_view_result(BlockHeight height,
     result.payload().output = std::move(raw.result().output);
     result.payload().gas_consumed = raw.result().gas_consumed;
     result.payload().events = std::move(raw.result().events);
+    result.payload().trace = std::move(raw.result().trace);
     return result;
   }
   case TransactionViewStatus::InvalidInput:
@@ -621,14 +611,13 @@ view_gateway_result_from_raw_view_result(BlockHeight height,
     return result;
   }
   case TransactionViewStatus::Abandoned:
-    return make_view_gateway_result(ViewGatewayOutcome::ViewGatewayAbandoned);
+    return ViewGatewayResult(ViewGatewayOutcome::ViewGatewayAbandoned);
   case TransactionViewStatus::InternalError:
   case TransactionViewStatus::NondeterministicDataValidationFailure:
-    return make_view_gateway_result(
-        ViewGatewayOutcome::ViewGatewayInternalError);
+    return ViewGatewayResult(ViewGatewayOutcome::ViewGatewayInternalError);
   }
 
-  return make_view_gateway_result(ViewGatewayOutcome::ViewGatewayInternalError);
+  return ViewGatewayResult(ViewGatewayOutcome::ViewGatewayInternalError);
 }
 
 // Views assume auth without signature checks and never commit writes.

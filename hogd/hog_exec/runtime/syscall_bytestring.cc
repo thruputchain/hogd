@@ -5,7 +5,6 @@
 #include <cstddef>
 #include <cstring>
 #include <span>
-#include <utility>
 
 #include "ffi_enums.hh"
 #include "hogd/base/log.h"
@@ -103,7 +102,7 @@ syscall_BytestringGetLen_inner(SystemCallHandler &syscall_handler,
                                WrappedGasAmount{kStorageAccessCost + load_gas}};
 };
 
-std::pair<HostFnStatus<SyscallErrorCode>, WrappedGasAmount>
+SyscallInnerResult
 syscall_BytestringSet_inner(SystemCallHandler &syscall_handler,
                             WrappedGasAmount remaining_gas,
                             const StorageKeyContractData &input_key,
@@ -119,12 +118,7 @@ syscall_BytestringSet_inner(SystemCallHandler &syscall_handler,
   }
   auto status = syscall_handler.set_bytestring(input_key, input_bytestring);
   if (!status) {
-    return SyscallInnerResult{status.error().to_host_fn_error(),
-                              WrappedGasAmount{0}};
-  }
-  auto &set_status = *status;
-  if (!set_status) {
-    return SyscallInnerResult{set_status.error().code(), WrappedGasAmount{0}};
+    return SyscallInnerResult{status.error().code(), WrappedGasAmount{0}};
   }
 
   return SyscallInnerResult{SyscallErrorCode::kSyscallErrorCodeNone,

@@ -168,7 +168,7 @@ bm_scheduler_record_transaction_outcomes(benchmark::State &state)
     lookup_reader = std::jthread([&](const std::stop_token &stop) {
       while (!stop.stop_requested()) {
         benchmark::DoNotOptimize(
-            scheduler.lookup_transaction_outcome(hashes.back())());
+            scheduler.lookup_transaction_outcome(hashes.back()));
       }
     });
   }
@@ -182,7 +182,7 @@ bm_scheduler_record_transaction_outcomes(benchmark::State &state)
       }
       else {
         for (const TransactionHash &hash : hashes) {
-          co_await scheduler.record_transaction_outcome(
+          scheduler.record_transaction_outcome(
               hash, SchedulerTransactionStatus::SchedulerTransactionSucceeded,
               height);
         }

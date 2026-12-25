@@ -1,6 +1,7 @@
 #include "hogd/hog_db/block_tx.h"
 
 #include <cassert>
+#include <cstddef>
 #include <exception>
 #include <mutex>
 #include <optional>
@@ -17,6 +18,7 @@
 #include "hogd/base/worker_pool.h"
 #include "hogd/base/xdr_util.h"
 #include "hogd/crypto/lthash16.h"
+#include "hogd/hog_db/contract_refcount.h"
 #include "hogd/hog_db/db_hash.h"
 #include "hogd/hog_db/hog_db_dao.h"
 #include "hogd/hog_db/hog_types.h"
@@ -80,7 +82,7 @@ BlockTX::release_balance(const Address &addr, int128_t delta)
   // nothing on this balance, so what it gives back is snapshot storage, and
   // you can't have snapshot storage items without a snapshot balance. The
   // credit is refused only if it takes that balance past INT128_MAX.
-  LockContext ctx(&db_, block_height_, key, &cost_model_);
+  LockContext ctx = lock_context(key);
   auto r = lock->commit_balance_credit(delta, ctx);
   if (!r && is_invalidated()) [[unlikely]] {
     // A sibling may have already published this refund, so the duplicate
@@ -118,8 +120,9 @@ BlockTX::lock(const ItemKey &key, ItemChange &change,
 {
   if (auto s = check_stale();
       !s || mode_ == BlockExecutionMode::kBlockExecutionModeViewing)
-      [[unlikely]]
+      [[unlikely]] {
     return s ? HogDbError(HogDbCode::kInvalidExecutorBehavior) : s.error();
+  }
   // no storage cost for address balances.
   if (key.is_address_balance()) {
 
@@ -128,7 +131,7 @@ BlockTX::lock(const ItemKey &key, ItemChange &change,
           make_address_balance_item_key(key.get_address()));
     });
 
-    LockContext ctx(&db_, block_height_, key, &cost_model_);
+    LockContext ctx = lock_context(key);
     ctx.conflict_reason = conflict_reason;
     auto storage_cost = do_lock(*lock, change, ctx);
     if (!storage_cost) {
@@ -143,7 +146,7 @@ BlockTX::lock(const ItemKey &key, ItemChange &change,
 
   assert(item != nullptr);
 
-  LockContext ctx(&db_, block_height_, key, &cost_model_);
+  LockContext ctx = lock_context(key);
   ctx.conflict_reason = conflict_reason;
   auto storage_cost = do_lock(*item, change, ctx);
   if (!storage_cost) {
@@ -159,13 +162,13 @@ BlockTX::modify_lock(ItemLock &lock, const ItemKey &key,
 {
   // no storage cost for address balances.
   if (key.is_address_balance()) {
-    LockContext ctx(&db_, block_height_, key, &cost_model_);
+    LockContext ctx = lock_context(key);
     ctx.conflict_reason = conflict_reason;
     return do_modify_lock(lock, old_change, new_change, ctx)
         .and_then([](auto /*unused*/) -> HogDbStatus<int128_t> { return 0; });
   }
 
-  LockContext ctx(&db_, block_height_, key, &cost_model_);
+  LockContext ctx = lock_context(key);
   ctx.conflict_reason = conflict_reason;
   auto r = do_modify_lock(lock, old_change, new_change, ctx);
   if (!r && is_invalidated()) [[unlikely]] {
@@ -185,25 +188,27 @@ BlockTX::modify_lock(ItemLock &lock, const ItemKey &key,
 void
 BlockTX::unlock(ItemLock &lock, const ItemKey &key, ItemChange &change)
 {
-  LockContext ctx(&db_, block_height_, key, &cost_model_);
+  LockContext ctx = lock_context(key);
   do_unlock_item(lock, change, ctx);
 }
 
 HogDbStatus<int128_t>
-BlockTX::commit_change(ItemLock &lock, const ItemKey &key, ItemChange change)
+BlockTX::commit_change(ItemLock &lock, const ItemKey &key, ItemChange change,
+                       std::vector<const SHA256Hash *> *refcount_bumps)
 {
   // TODO(geoff): In many cases we can evaluate here whether or not the item
   // change commit_change is a no-op.  In such cases, we can avoid acquiring the
   // lock.
   if (key.is_address_balance()) {
-    LockContext ctx(&db_, block_height_, key, &cost_model_);
+    LockContext ctx = lock_context(key);
     auto r = lock.commit_change(std::move(change), ctx);
     if (!r.has_value()) {
       return r.error();
     }
     return 0;
   }
-  LockContext ctx(&db_, block_height_, key, &cost_model_);
+  LockContext ctx = lock_context(key);
+  ctx.refcount_bumps = refcount_bumps;
   auto r = lock.commit_change(std::move(change), ctx);
 
   // Reject the commit if a sibling invalidated this block. An exclusive RCQ
@@ -220,6 +225,39 @@ BlockTX::commit_change(ItemLock &lock, const ItemKey &key, ItemChange change)
     return HogDbError(HogDbCode::kStaleBlock);
   }
   return r;
+}
+
+HogDbStatus<void>
+BlockTX::bump_contract_refcount(const SHA256Hash &hash) noexcept
+try {
+  auto *refcount = contract_refcounts_.get(hash);
+  if (refcount == nullptr) {
+    // Racing first bumps read the same parent count, and one insert wins.
+    auto base = db_.read_contract_refcount(hash);
+    if (!base) {
+      // Only hog_db writes refcount rows. noexcept, so a throw while panic()
+      // formats terminates rather than reaching the handler below.
+      [&]() noexcept {
+        panic("corrupt contract refcount for code hash {}: {}", hash,
+              base.error());
+      }();
+    }
+    refcount = contract_refcounts_.insert_or_get(hash, *base);
+  }
+  CHECK_PTR(refcount);
+  refcount->add(1);
+  return {};
+} catch (const std::exception &e) {
+  // Inserting a hash's refcount can allocate. Fail as ItemLock::commit_change
+  // does (#2266); if logging throws too, noexcept terminates.
+  try {
+    error("BlockTX::bump_contract_refcount: allocation/internal failure: {}",
+          e.what());
+  } catch (...) {
+    error("BlockTX::bump_contract_refcount: allocation/internal failure "
+          "(detail unavailable under memory pressure)");
+  }
+  return HogDbError{HogDbCode::kInternal};
 }
 
 HogDbStatus<std::optional<x23::BufView>>
@@ -297,7 +335,7 @@ BlockTX::commit(WorkerPool &pool)
   // rollback, and once it succeeds the changeset is consumed. An exception
   // escaping commit() (e.g. std::bad_alloc while copying auth notifications
   // after the apply) would unwind into the RPC dispatch layer, which turns it
-  // into an ordinary error reply — leaving this process alive with RAMDB ahead
+  // into an ordinary error reply, leaving this process alive with RAMDB ahead
   // of the published DbTip and no auth/balance fanout for the applied block
   // (issue #2378). Fail stop instead: the durable commit has not run yet, so a
   // restart recovers cleanly at the parent block.
@@ -361,13 +399,11 @@ BlockTX::commit(WorkerPool &pool)
 
           // Forward the committed delta (which accounts for the storage cost
           // charged when a balance is created for the first time), not the raw
-          // delta — otherwise the scheduler would observe a value larger than
+          // delta; otherwise the scheduler would observe a value larger than
           // the balance actually committed to the DB by the balance creation
           // cost.
           auto value = inner->get_committed_delta(
-              LockContext(&db_, block_height_,
-                          make_address_balance_item_key(v.first),
-                          &cost_model_));
+              lock_context(make_address_balance_item_key(v.first)));
 
           if (value == 0) {
             return;
@@ -377,6 +413,8 @@ BlockTX::commit(WorkerPool &pool)
                                           .native_token_delta = to_xdr(value)});
         },
         pool);
+
+    contract_refcounts_.clear(pool);
 
     background_commit_worker_.submit_job(block_height_, std::move(key_changes),
                                          std::move(balance_deltas));
@@ -439,39 +477,36 @@ BlockTX::stage_locks(ChangeSet &changes, WorkerPool &pool)
   std::mutex err_lock;
   HogDbStatus<void> status;
 
-  item_locks_.for_each_parallel_among_workers(
-      [&](std::pair<const ItemKey &, ItemLock &> v) {
-        if (!v.second.is_finalized()) {
-          return;
-        }
-        auto r = v.second.stage_committed_changes(
-            LockContext(&db_, block_height_, v.first, &cost_model_), changes);
-        if (!r) [[unlikely]] {
-          std::scoped_lock guard(err_lock);
-          status = r;
-        }
-      },
-      pool);
+  auto stage = [&](ItemLock &lock, const ItemKey &key) {
+    if (!lock.is_finalized()) {
+      return;
+    }
+    auto r = lock.stage_committed_changes(lock_context(key), changes);
+    if (!r) [[unlikely]] {
+      std::scoped_lock guard(err_lock);
+      status = r;
+    }
+  };
+  auto stage_item = [&](std::pair<const ItemKey &, ItemLock &> v) {
+    stage(v.second, v.first);
+  };
+  auto stage_balance = [&](std::pair<const Address &, ItemLock &> v) {
+    stage(v.second, make_address_balance_item_key(v.first));
+  };
+  auto stage_refcount =
+      [&](std::pair<const SHA256Hash &, ContractRefcount &> v) {
+        v.second.stage(v.first, changes);
+      };
 
-  if (!status) {
-    return status;
-  }
-
-  addr_balance_locks_.for_each_parallel_among_workers(
-      [&](std::pair<const Address &, ItemLock &> v) {
-        if (!v.second.is_finalized()) {
-          return;
-        }
-        auto r = v.second.stage_committed_changes(
-            LockContext(&db_, block_height_,
-                        make_address_balance_item_key(v.first), &cost_model_),
-            changes);
-        if (!r) [[unlikely]] {
-          std::scoped_lock guard(err_lock);
-          status = r;
-        }
-      },
-      pool);
+  // No two maps stage the same key, so their jobs can run together.
+  // Entries differ in cost, so give each worker several jobs to balance them.
+  constexpr size_t kJobsPerWorker = 4;
+  const size_t n_jobs = kJobsPerWorker * pool.worker_count();
+  WorkerPool::JobScope scope(pool);
+  item_locks_.submit_for_each(scope, stage_item, n_jobs);
+  addr_balance_locks_.submit_for_each(scope, stage_balance, n_jobs);
+  contract_refcounts_.submit_for_each(scope, stage_refcount, n_jobs);
+  scope.wait();
 
   return status;
 }

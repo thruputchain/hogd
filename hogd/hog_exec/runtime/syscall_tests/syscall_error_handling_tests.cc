@@ -28,7 +28,6 @@
 #include "hogd/hog_exec/runtime/syscall_meta_concept.h"
 #include "hogd/hog_exec/runtime/syscall_types.h"
 #include "invoke_flag.hh"
-#include "rpc_types.hh"
 #include "syscall.hh"
 #include "syscall_error.hh"
 #include "transaction.hh"
@@ -41,7 +40,7 @@ namespace hogd {
 namespace {
 
 template<HostFnErrorCode Code>
-std::pair<HostFnStatus<SyscallErrorCode>, WrappedGasAmount>
+SyscallInnerResult
 error_syscall_func()
 {
   return {HostFnError{Code}, WrappedGasAmount{1000}};
@@ -73,11 +72,6 @@ static_assert(
 class SyscallErrorHandlingTest : public ::testing::Test,
                                  public NativeContractTestFramework {
 public:
-  SyscallErrorHandlingTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
   constexpr static Invocation kPlaceholderInvocation = {
       .invoked_address = make_contract_address(0),
       .entrypoint = ContractEntrypointID{},
@@ -207,7 +201,7 @@ TEST_F(SyscallErrorHandlingTest, GasLimitOverridesExit)
 }
 
 namespace {
-std::pair<HostFnStatus<SyscallErrorCode>, WrappedGasAmount>
+SyscallInnerResult
 noreturn_failing_syscall_func()
 {
   return {HostFnError{HostFnErrorCode::Unrecoverable}, WrappedGasAmount{1000}};
@@ -249,7 +243,7 @@ TEST_F(SyscallErrorHandlingTest, NoreturnFailingSyscallOverridesGasLimit)
 
 namespace {
 
-std::pair<HostFnStatus<SyscallErrorCode>, WrappedGasAmount>
+SyscallInnerResult
 noerror_syscall_func()
 {
   return {SyscallErrorCode::kSyscallErrorCodeStorageKeyNotExist,
@@ -458,13 +452,13 @@ TEST_F(SyscallErrorHandlingTest, ReturnValidBufferGasIsZero)
 
 namespace {
 
-std::pair<HostFnStatus<SyscallErrorCode>, WrappedGasAmount>
+SyscallInnerResult
 bad_alloc_syscall_func()
 {
   throw std::bad_alloc{};
 }
 
-std::pair<HostFnStatus<SyscallErrorCode>, WrappedGasAmount>
+SyscallInnerResult
 non_std_exception_syscall_func()
 {
   throw 42; // NOLINT(hicpp-exception-baseclass)
@@ -628,7 +622,7 @@ TEST_F(SyscallErrorHandlingTest,
 // backstop -- it rewrites any handleable syscall result to OutOfGas once the
 // syscall's cost meets or exceeds the gas remaining at entry.
 //
-// The comparison is `>=`, and that is load-bearing. Under `>`, a syscall whose
+// The comparison is `>=`, and that matters. Under `>`, a syscall whose
 // gas cost is zero -- MintAuthToken and Return both are -- would succeed at
 // zero remaining gas, which is the shape reported in #1759: mint a fresh auth
 // token in a frame that should already have failed out-of-gas, hand it back
@@ -640,7 +634,7 @@ namespace {
 
 // The shape of a zero-cost syscall (MintAuthToken, Return, ...): succeeds, and
 // reports no gas. This is the case that `>` would let through.
-std::pair<HostFnStatus<SyscallErrorCode>, WrappedGasAmount>
+SyscallInnerResult
 free_success_syscall_func()
 {
   return {SyscallErrorCode::kSyscallErrorCodeNone, WrappedGasAmount{0}};
@@ -648,7 +642,7 @@ free_success_syscall_func()
 
 // The shape of syscall_Return_inner: reports no gas, and signals a successful
 // frame return through the error channel.
-std::pair<HostFnStatus<SyscallErrorCode>, WrappedGasAmount>
+SyscallInnerResult
 free_return_syscall_func()
 {
   return {HostFnError{HostFnErrorCode::Return}, WrappedGasAmount{0}};
@@ -656,7 +650,7 @@ free_return_syscall_func()
 
 constexpr GasAmount kFixedSyscallCost = 100;
 
-std::pair<HostFnStatus<SyscallErrorCode>, WrappedGasAmount>
+SyscallInnerResult
 fixed_cost_syscall_func()
 {
   return {SyscallErrorCode::kSyscallErrorCodeNone,
@@ -976,7 +970,8 @@ TEST_F(SyscallErrorHandlingTest, ReturnAtZeroGasIsOutOfGas)
   std::array<std::byte, 4> ret_buf{};
   auto ret_res =
       ctx.syscall<SyscallNo::kReturn>(std::span<const std::byte>{ret_buf},
-                                      false, std::span<const std::byte>{})();
+                                      /*revert_frame=*/false,
+                                      std::span<const std::byte>{})();
 
   // OutOfGas, not Return: Return is what commits the frame to its parent.
   ASSERT_FALSE(ret_res.has_value());

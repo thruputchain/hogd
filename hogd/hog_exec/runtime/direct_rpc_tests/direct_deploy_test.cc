@@ -1,6 +1,5 @@
 #include <gtest/gtest.h>
 
-#include <cstdint>
 #include <utility>
 
 #include "contract.hh"
@@ -8,7 +7,6 @@
 #include "hogd/base/xdr_util.h" // IWYU pragma: keep
 #include "hogd/hog_exec/runtime/item/database_proxy.h"
 #include "hogd/hog_exec/runtime/native_contract_test_framework.h"
-#include "rpc_types.hh"
 #include "storage_item.hh"
 #include "types.hh"
 
@@ -17,16 +15,6 @@ namespace hogd {
 class DirectDeployTest : public ::testing::Test,
                          public NativeContractTestFramework {
 public:
-  DirectDeployTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
-  auto make_new_per_tx_db_proxy()
-  {
-    return NativeContractTestFramework::make_new_per_tx_db_proxy(UINT64_MAX);
-  }
-
   static AddressAndKey metadata_key(ContractAddress const &addr)
   {
     return AddressAndKey{.address = addr,

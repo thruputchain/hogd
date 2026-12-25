@@ -11,6 +11,7 @@
 #include "hogd/base/rpc_client.h"
 #include "hogd/base/types.h"
 #include "hogd/hog_exec/common/status.h"
+#include "outbound_queue.hh"
 #include "rpc_types.hh"
 #include "transaction.hh"
 #include "x23/async.h"
@@ -43,53 +44,49 @@ PerTransactionEventServerProxy::PerTransactionEventServerProxy(
   : event_server_proxy_(event_server_proxy), block_id_(block_id), tx_id_(tx_id)
 {}
 
+SystemStatus<void>
+EventServerProxy::rpc_status(char const *method, RPCError r)
+{
+  if (r != RPCError::kRPCNone) {
+    error("{} failed: {}", method, r);
+  }
+  switch (r) {
+  case RPCError::kRPCNone:
+    return {};
+  case RPCError::kRPCBadBlockID:
+    return SystemError{SystemErrorCode::Abandon};
+  default:
+    error("Unrecoverable: Received unhandled error type from event server: {}",
+          r);
+    return SystemError{SystemErrorCode::Unrecoverable};
+  }
+}
+
 x23::Async<SystemStatus<void>>
 EventServerProxy::open_block(BlockID block_id)
 {
   auto r = co_await client_.eventexecutor_open_block(block_id);
-  if (r != RPCError::kRPCNone) {
-    error("open_block failed: {}", r);
-  }
-  switch (r) {
-  case RPCError::kRPCNone:
-    co_return SystemStatus<void>{};
-  case RPCError::kRPCBadBlockID:
-    co_return SystemStatus<void>{SystemError{SystemErrorCode::Abandon}};
-  default:
-    error("Unrecoverable: Received unhandled error type from event server: {}",
-          r);
-    co_return SystemStatus<void>{SystemError{SystemErrorCode::Unrecoverable}};
-  }
+  co_return rpc_status("open_block", r);
 }
 
 x23::Async<SystemStatus<void>>
 EventServerProxy::close_block(BlockID block_id)
 {
   auto r = co_await client_.eventexecutor_close_block(block_id);
-  if (r != RPCError::kRPCNone) {
-    error("close_block failed: {}", r);
-  }
-  switch (r) {
-  case RPCError::kRPCNone:
-    co_return SystemStatus<void>{};
-  case RPCError::kRPCBadBlockID:
-    co_return SystemStatus<void>{SystemError{SystemErrorCode::Abandon}};
-  default:
-    error("Unrecoverable: Received unhandled error type from event server: {}",
-          r);
-    co_return SystemStatus<void>{SystemError{SystemErrorCode::Unrecoverable}};
-  }
+  co_return rpc_status("close_block", r);
 }
 
 x23::Async<SystemStatus<void>>
 EventServerProxy::emit_event(BlockID block_id, TransactionID tx_id,
                              TxEventLog const &tx_event_log,
-                             ProposedTransaction const &proposed_tx)
+                             ProposedTransaction const &proposed_tx,
+                             OutboundMessageBatch const &outbound_messages)
 {
   RPCError r = RPCError::kRPCNone;
   try {
     r = co_await client_.eventexecutor_emit_event(block_id, tx_id, tx_event_log,
-                                                  proposed_tx);
+                                                  proposed_tx,
+                                                  outbound_messages);
   } catch (std::exception const &e) {
     // Contain any throw (RPC error or bad_alloc): on this detached coroutine an
     // uncaught throw would terminate the executor (#2857). The diagnostic can
@@ -102,31 +99,21 @@ EventServerProxy::emit_event(BlockID block_id, TransactionID tx_id,
     }
     co_return SystemStatus<void>{SystemError{SystemErrorCode::Unrecoverable}};
   }
-  if (r != RPCError::kRPCNone) {
-    error("emit_event failed: {}", r);
-  }
-  switch (r) {
-  case RPCError::kRPCNone:
-    co_return SystemStatus<void>{};
-  case RPCError::kRPCBadBlockID:
-    co_return SystemStatus<void>{SystemError{SystemErrorCode::Abandon}};
-  default:
-    error("Unrecoverable: Received unhandled error type from event server: {}",
-          r);
-    co_return SystemStatus<void>{SystemError{SystemErrorCode::Unrecoverable}};
-  }
+  co_return rpc_status("emit_event", r);
 }
 
 x23::Async<SystemStatus<void>>
 PerTransactionEventServerProxy::emit_events(
-    TxEventLog const &tx_event_log, ProposedTransaction const &proposed_tx)
+    TxEventLog const &tx_event_log, ProposedTransaction const &proposed_tx,
+    OutboundMessageBatch const &outbound_messages)
 {
   if (emitted_event_) {
     co_return SystemStatus<void>{SystemError{SystemErrorCode::Unrecoverable}};
   }
   emitted_event_ = true;
   co_return co_await event_server_proxy_.emit_event(block_id_, tx_id_,
-                                                    tx_event_log, proposed_tx);
+                                                    tx_event_log, proposed_tx,
+                                                    outbound_messages);
 }
 
 x23::Detached

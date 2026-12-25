@@ -30,6 +30,7 @@
 #include "hogd/hog_exec/components/transaction_stats.h"
 #include "hogd/hog_exec/runtime/event_server_proxy.h"
 #include "hogd/hog_exec/runtime/invocation_frame.h"
+#include "hogd/hog_exec/runtime/item/contract_load_key.h"
 #include "hogd/hog_exec/runtime/item/database_proxy.h"
 #include "hogd/hog_exec/runtime/item/frame_item_key.h"
 #include "hogd/hog_exec/runtime/prepared_contract.h"
@@ -37,6 +38,7 @@
 #include "hogd/hog_exec/runtime/rv32/stack_usage.h"
 #include "hogd/hog_exec/runtime/syscall_meta_concept.h"
 #include "invoke_flag.hh"
+#include "outbound_queue.hh"
 #include "retrocausal_queue.hh"
 #include "rpc_types.hh"
 #include "storage_item.hh"
@@ -163,15 +165,18 @@ public:
       std::unique_ptr<InvocationFrameTrace> stashed_parent_trace) noexcept;
 
   InvocationFrameOutput get_most_recent_frame_output() const;
-  x23::Vec<TxEmittedEvent> get_most_recent_frame_events() const;
+  TxEmissions get_most_recent_frame_emissions() const;
   // As above, but move the output and events out instead of copying them (the
   // return buffer and event payloads can be large). For a caller that is done
   // with the handler: afterwards the getters above return unspecified values.
   InvocationFrameOutput extract_most_recent_frame_output();
-  x23::Vec<TxEmittedEvent> extract_most_recent_frame_events();
+  TxEmissions extract_most_recent_frame_emissions();
 
   void enable_tracing();
   InvocationFrameTrace const *get_trace() const;
+  // Moves the trace out; null if tracing was not enabled or the trace was
+  // dropped after an allocation failure.
+  std::unique_ptr<InvocationFrameTrace> extract_trace();
 
   void start_syscall_trace(SyscallNo syscall_number,
                            GasAmount current_gas_remaining);
@@ -202,19 +207,19 @@ public:
   validate_new_invocation(ContractAddress const &address, InvokeFlagSet flags,
                           ValidatedAuthTokens const &owned_auth_tokens) const;
 
-  // Copy events from the currently active invocation frame.
-  x23::Vec<TxEmittedEvent> copy_active_frame_events() const
+  // Copy what the currently active invocation frame emitted.
+  TxEmissions copy_active_frame_emissions() const
   {
     CHECK(!invocation_frame_stack_.empty());
-    return invocation_frame_stack_.copy_active_frame_events();
+    return invocation_frame_stack_.copy_active_frame_emissions();
   }
 
-  // Copy events from the last (root) frame after it has finished.
-  x23::Vec<TxEmittedEvent> copy_last_frame_events() const
+  // Copy what the last (root) frame emitted, after it has finished.
+  TxEmissions copy_last_frame_emissions() const
   {
     CHECK(last_frame_.has_value());
     // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
-    return (*last_frame_).get_events();
+    return (*last_frame_).get_emissions();
   }
   // Called after the root invocation completes (by root_invoke or the mock
   // path) with the root frame's result. Stores it as root_invoke_result_
@@ -262,7 +267,7 @@ public:
   // Intended for SDK / test surfacing. Note: on outcomes that abort without a
   // commit push (System/Unrecoverable errors, or an expired-uniquifier
   // ValidationFailure), this may reflect an earlier in-body try_invoke conflict
-  // rather than None — abort_transaction() does not reset it, so consumers
+  // rather than None: abort_transaction() does not reset it, so consumers
   // should key on the returned ExecResult (a genuine commit conflict is
   // ExecResultTxNonDeterministicError) before interpreting this value.
   DbConflictResult const &last_commit_conflict() const;
@@ -344,8 +349,8 @@ public:
          GasAmount gas_limit, Calldata calldata, InvokeFlagSet flags,
          ValidatedAuthTokens owned_auth_tokens);
 
-  // syscall methods: can only be called when call_frame_stack_ is nonempty
-  // (i.e. while at least one invoke() is running)
+  // syscall methods: can only be called when invocation_frame_stack_ is
+  // nonempty (i.e. while at least one invoke() is running)
   const ContractAddress &get_current_address() const;
 
   [[nodiscard]] SyscallStatus<ContractAddress> get_msg_sender() const;
@@ -358,7 +363,6 @@ public:
 
   // Get the auth tokens supplied by the parent frame.
   // Incorrect to call method when no invocation is running.
-  // Span invalidated when call frame changes.
   // The active frame's forwarded tokens are its ids 0..N-1.
   uint32_t get_parent_supplied_auth_token_count() const;
 
@@ -381,8 +385,6 @@ public:
   [[nodiscard]] SyscallStatus<void> log_event(Topic const *topic0,
                                               Topic const *topic1,
                                               Topic const *topic2,
-                                              std::span<const std::byte> data);
-  [[nodiscard]] SyscallStatus<void> log_event(uint32_t num_topics,
                                               std::span<const std::byte> data);
 
   static ContractAddress
@@ -413,9 +415,11 @@ public:
 
   // === Bytestring syscalls ===
   // The returned span is only valid until another storage item is accessed.
-  [[nodiscard]] x23::Async<SystemStatus<StorageRead<std::span<const uint8_t>>>>
+  // Answers without a coroutine frame unless the snapshot cache misses.
+  [[nodiscard]] x23::MaybeAsync<
+      SystemStatus<StorageRead<std::span<const uint8_t>>>>
   get_bytestring(StorageKeyContractData const &storage_key);
-  [[nodiscard]] SystemStatus<SyscallStatus<void>>
+  [[nodiscard]] SyscallStatus<void>
   set_bytestring(StorageKeyContractData const &storage_key,
                  std::span<const std::byte> input_bytestring);
 
@@ -423,17 +427,18 @@ public:
   // get_nnint returns the base value and the add value.
   // Returns the base value from the snapshot if load_from_snapshot is true.
   // Otherwise, returns a tx-local written set value, if one exists,
-  // or nullopt if not.
-  x23::Async<
+  // or nullopt if not. Answers without a coroutine frame unless the snapshot
+  // cache misses.
+  x23::MaybeAsync<
       SystemStatus<StorageRead<std::pair<std::optional<int128_t>, int128_t>>>>
   get_nnint(StorageKeyContractData const &storage_key, bool load_from_snapshot);
 
-  [[nodiscard]] SystemStatus<SyscallStatus<void>>
+  [[nodiscard]] SyscallStatus<void>
   set_nnint(StorageKeyContractData const &storage_key,
             std::optional<int128_t> set_value, const int128_t &add_value);
 
   // === Delete syscall ===
-  [[nodiscard]] SystemStatus<SyscallStatus<void>>
+  [[nodiscard]] SyscallStatus<void>
   delete_object(StorageKeyContractData const &storage_key);
 
   // === Storage flags syscalls ===
@@ -450,20 +455,25 @@ public:
   void clear_storage_flags(StorageKeyContractData const &storage_key);
 
   // === Retrocausal Queue syscalls ===
-  [[nodiscard]] x23::Async<SystemStatus<SyscallStatus<void>>>
+  // Both report the load gas of the key's committed item, as get_bytestring()
+  // does.
+  [[nodiscard]] x23::Async<SystemStatus<StorageRead<void>>>
   retrocausal_queue_insert(StorageKeyContractData const &key,
                            std::span<const std::byte> queue_entry);
-  [[nodiscard]] x23::Async<SystemStatus<SyscallStatus<QueueEntry>>>
+  [[nodiscard]] x23::Async<SystemStatus<StorageRead<QueueEntry>>>
   retrocausal_queue_consume(StorageKeyContractData const &key, bool peek);
 
   // == Native token syscalls ==
+  // Both take FrameItemKey::native_token_balance(address), so a caller that
+  // peeks and then reads lays out and hashes the key once.
   // The load cost get_native_token_balance() would charge now, without loading.
   // The two must agree on what counts as a cold touch.
   [[nodiscard]] GasAmount
-  peek_native_token_balance_load_gas(ContractAddress const &contract_address);
-  [[nodiscard]] x23::Async<SystemStatus<StorageRead<int128_t>>>
-  get_native_token_balance(ContractAddress const &contract_address);
-  [[nodiscard]] SystemStatus<SyscallStatus<void>>
+  peek_native_token_balance_load_gas(FrameItemKey const &item_key);
+  // Answers without a coroutine frame unless the snapshot cache misses.
+  [[nodiscard]] x23::MaybeAsync<SystemStatus<StorageRead<int128_t>>>
+  get_native_token_balance(FrameItemKey const &item_key);
+  [[nodiscard]] SyscallStatus<void>
   modify_native_token_balance(ContractAddress const &contract_address,
                               int128_t transfer_amount);
 
@@ -475,11 +485,18 @@ public:
   [[nodiscard]] SystemStatus<SyscallStatus<void>>
   set_address_required_weight(Weight required_weight);
 
+  // == Outbound queue ==
+  // Counts one more insert into the current contract's outbound queue (see
+  // OutboundQueueItem), or fails with InvalidSyscallInput once the contract
+  // has made max_outbound_queue_block_entries in this transaction.
+  [[nodiscard]] SyscallStatus<void>
+  insert_outbound_message(OutboundMessageId const &message_id);
+
   // Auth token syscalls
   [[nodiscard]] SyscallStatus<uint32_t>
   mint_auth_token(RegisteredAuthToken token);
   [[nodiscard]] SyscallStatus<InvocationFrameStack::ConsumeAuthTokenResult>
-  consume_auth_token(uint32_t token_id, BlockHeight current_height);
+  consume_auth_token(uint32_t token_id);
 
   // == Block statistics syscalls ==
   // Served off the tip the snapshot cache loaded when the block was opened,
@@ -493,17 +510,22 @@ public:
 
   // == General access methods ==
   //
-  // returns nullptr if the contract does not exist
-  [[nodiscard]] x23::Async<SystemStatus<const Contract *>>
+  // returns nullptr if the contract does not exist. The load must have been
+  // recorded with note_code_load() first.
+  [[nodiscard]] x23::MaybeAsync<SystemStatus<const Contract *>>
   resolve_contract(SHA256Hash const &hash) const;
+
+  // Record that this transaction is loading the code whose hash is [hash], as
+  // note_item_load() records an item. Nothing is charged for these loads.
+  void note_code_load(SHA256Hash const &hash);
 
   // Returns the image already built for `hash`: by perform_initial_validation
   // for an attachment, or by the block-scoped snapshot cache when it loaded an
   // already-committed contract. Never builds a second one. The result is
   // borrowed -- both owners are node-stable and outlive this transaction's
   // runtimes. Returns nullptr (wrapped) if `hash` names no contract.
-  [[nodiscard]] x23::Async<SystemStatus<const PreparedContract *>>
-  resolve_prepared_contract(SHA256Hash hash);
+  [[nodiscard]] x23::MaybeAsync<SystemStatus<const PreparedContract *>>
+  resolve_prepared_contract(SHA256Hash const &hash);
 
   // The parameters this transaction's chain puts in force.
   NetworkConfigParams const &config_params() const;
@@ -533,10 +555,13 @@ private:
   std::optional<Invocation> root_invocation_;
 
   // The transaction's replay-protection uniquifier and the root invoked address
-  // it is consumed against. Both empty for the test-harness constructor (no
+  // it is consumed against. Empty for the test-harness constructor (no
   // Transaction), in which case no replay nonce is consumed.
-  const std::optional<Uniquifier> tx_uniquifier_;
-  const std::optional<ContractAddress> root_invoked_address_;
+  struct ReplayNonce {
+    Uniquifier uniquifier;
+    ContractAddress address;
+  };
+  const std::optional<ReplayNonce> replay_nonce_;
 
   ExecutionModeData execution_mode_data_;
 
@@ -560,7 +585,7 @@ private:
   std::unique_ptr<TransactionStats> stats_ = nullptr;
 
   // only set at the end of the transaction
-  std::optional<InvocationFrame> last_frame_;
+  std::optional<RootFrameResult> last_frame_;
   InvokeResult root_invoke_result_ =
       InvokeResult{.result_ = {}, .gas_consumed_ = 0};
   // perform_initial_validation() rejected the transaction (expired replay
@@ -571,7 +596,6 @@ private:
   bool finalized_{false};
   bool last_frame_finished_{false};
   bool transaction_committed_or_aborted_{false};
-  bool two_phase_commit_failed_{false};
 
   StorageSnapshotCache &snapshot_cache_;
 
@@ -582,6 +606,10 @@ private:
   // Keys this transaction has loaded, rolled-back frames included. See
   // note_item_load().
   FlatKeySet<FrameItemKey> loaded_keys_;
+  // Likewise the contract deployments and code it has loaded. See
+  // note_deployment_load() and
+  // StorageSnapshotCache::try_get_deployed_contract().
+  FlatKeySet<ContractLoadKey> loaded_contracts_;
 
   inline static bool debug_force_commit_abort_{false};
 
@@ -596,10 +624,22 @@ private:
   // second database read and must not be charged as one.
   [[nodiscard]] GasAmount note_item_load(FrameItemKey const &key);
 
-  // True if the given replay uniquifier has already expired at the executing
-  // block height -- i.e. the HogDb replay cache would reject it as a conflict.
-  static bool replay_uniquifier_expired(Uniquifier const &uniquifier,
-                                        BlockHeight executing_height);
+  // The load gas of getting a queue for [key] whose frame holds [item_view]:
+  // an in-frame queue fetches nothing, an unmodified key fetches its committed
+  // item unless already loaded, and a deleted or overwritten key fetches it
+  // only to recover concurrent entries consumed before it was replaced.
+  [[nodiscard]] GasAmount queue_load_gas(ItemView &item_view,
+                                         FrameItemKey const &key);
+
+  // Record that this transaction is loading the deployment at [addr], as
+  // note_code_load() records code.
+  void note_deployment_load(ContractAddress const &addr);
+
+  // [base] plus an in-transaction [add], or InvalidSyscallInput if the sum
+  // overflows or goes negative.
+  static SyscallStatus<int128_t> native_token_balance_with_add(int128_t base,
+                                                               int128_t add);
+
   // Whether this handler's transaction has an already-expired replay uniquifier
   // (reads the executing height off the pinned tip). Returns false for the
   // test-harness constructor (no uniquifier). Used by
@@ -611,9 +651,9 @@ private:
   // Validate that the transaction can be run safely.
   // Ensures, for example, that the contracts are valid, and that the replay
   // uniquifier has not already expired.
-  // Returns the appropriate error on a deterministic validation failure;
-  // a system error (e.g. an unreadable db tip) comes back through the
-  // SystemStatus so the caller can surface it rather than drop it.
+  // The status is ValidationFailure for a deterministic rejection, or the
+  // node's own error (e.g. Unrecoverable) on a node fault. The gas is what
+  // verification consumed.
   std::pair<InvokeStatus<void>, GasAmount> perform_initial_validation();
 
   // check the validation data at the end of a transaction, if in validation
@@ -651,7 +691,7 @@ private:
   // Commit the last call frame, if the last call frame succeeds.
   // Extracts relevant data structures, to prepare for committing the
   // transaction.
-  void commit_last_call_frame_success(InvocationFrame &&frame);
+  void commit_last_call_frame_success(RootFrameResult &&frame);
 
   // Shared failure epilogue for the two-phase-commit push/commit sites in
   // try_commit_transaction() and commit_body_discarded(): records the 2pc
@@ -661,16 +701,9 @@ private:
   x23::Async<ExecResult> abort_after_commit_failure(ExecResult failure_result,
                                                     bool report_diagnostic);
 
-  // On a failed 2pc push: trace-logs db_proxy_'s last_push_conflict() and
-  // fire-and-forgets a best-effort TxFailureDiagnostic (first conflict +
-  // executing block height) to the event server, which relays it to the
-  // indexers so clients can learn why the tx was excluded.
-  // A no-op when hog_db captured no diagnostics (kDbDiagnosticNone, e.g.
-  // validation/viewing blocks) -- hog_db selects the level from the block's
-  // execution mode, so there is no seam to configure here. Called right
-  // after each 2pc push failure site sets two_phase_commit_failed_. Never
-  // fails and never suspends: the attempt height is a plain read off the
-  // pinned tip, and the send runs in its own detached coroutine.
+  // On a failed 2pc push, sends db_proxy_'s last_push_conflict() to the event
+  // server as a best-effort TxFailureDiagnostic (a no-op when hog_db captured
+  // none). Never fails and never suspends.
   void report_db_conflict_diagnostic() const;
 
   // Proposal mode only: fire-and-forgets `rejection` as this transaction's

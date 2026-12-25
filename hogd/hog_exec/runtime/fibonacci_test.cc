@@ -23,7 +23,6 @@
 #include "hogd/hog_exec/runtime/native_syscall_context.h"
 #include "hogd/hog_exec/runtime/runtime.h"
 #include "hogd/hog_exec/runtime/rv32/rv32_contract.h"
-#include "rpc_types.hh"
 #include "transaction.hh"
 #include "types.hh"
 #include "x23/async.h"
@@ -32,12 +31,6 @@ namespace hogd {
 
 class FibonacciTest : public ::testing::Test,
                       public NativeContractTestFramework {
-public:
-  FibonacciTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
 protected:
   static std::unique_ptr<RuntimeContext> make_context()
   {

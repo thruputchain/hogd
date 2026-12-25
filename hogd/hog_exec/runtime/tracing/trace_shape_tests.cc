@@ -26,7 +26,6 @@
 #include "hogd/hog_exec/runtime/native_contract_test_framework.h"
 #include "hogd/hog_exec/runtime/rv32/rv32_contract.h"
 #include "invoke_flag.hh"
-#include "rpc_types.hh"
 #include "storage_item.hh"
 #include "syscall.hh"
 #include "syscall_error.hh"
@@ -251,12 +250,6 @@ from_hex(std::string_view hex)
 // NOLINTNEXTLINE(misc-use-internal-linkage)
 class TraceShapeTest : public ::testing::Test,
                        public NativeContractTestFramework {
-public:
-  TraceShapeTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
 protected:
   Rv32Context runtime_context_;
 
@@ -295,7 +288,7 @@ TEST_F(TraceShapeTest, Sha256WrapperTraceIsExact)
   const auto output = handler.get_most_recent_frame_output();
   ASSERT_EQ(output.status_code(), InvocationFrameStatusCode::Return);
   EXPECT_TRUE(std::ranges::equal(output.return_buffer(), expected_hash));
-  EXPECT_TRUE(handler.get_most_recent_frame_events().empty());
+  EXPECT_TRUE(handler.get_most_recent_frame_emissions().events.empty());
 
   SyscallTraceVec expected;
   expected.push_back(get_calldata_len_entry(
@@ -400,7 +393,7 @@ TEST_F(TraceShapeTest, StorageWriteAndLogEventTraceIsExact)
   handler.enable_transaction_stats();
 
   ASSERT_TRUE(handler.root_invoke()().is_root_success());
-  const auto events = handler.get_most_recent_frame_events();
+  const auto events = handler.get_most_recent_frame_emissions().events;
   ASSERT_NE(handler.get_trace(), nullptr);
   auto const &trace = *handler.get_trace();
 

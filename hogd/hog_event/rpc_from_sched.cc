@@ -90,7 +90,7 @@ EventMempoolRpc::eventsched_close_block(BlockID block_id,
   }
   debug("eventsched_close_block: block_id={} done", block_id);
   EventBlockResult result(RPCError::kRPCNone);
-  result.root_hash() = r.value();
+  result.roots() = r.value();
   co_return result;
 }
 

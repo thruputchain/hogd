@@ -500,13 +500,17 @@ TEST_F(ReaderTest, BoundsReadAheadAfterLargeRecord)
 
   Pair p;
   OrderingServer server;
+  rpc_stream(cp_, p.stream_fd)->server(&server);
   // The socket must hold both later calls while the reader is held,
-  // which is more than its default buffers do on macOS.
+  // which is more than its default buffers do on macOS.  The replies
+  // must also fit, since the large call's handler blocks a pool thread
+  // that the stream's background writer may need.  Set the sizes only
+  // after rpc_stream(), whose set_nonblock() applies X23_SNDBUF and
+  // X23_RCVBUF in debug builds and would otherwise shrink them.
   constexpr int kSockBuf = 1 << 19;
   for (int fd : {p.stream_fd, p.peer.get()})
     for (int opt : {SO_SNDBUF, SO_RCVBUF})
       setsockopt(fd, SOL_SOCKET, opt, &kSockBuf, sizeof(kSockBuf));
-  rpc_stream(cp_, p.stream_fd)->server(&server);
 
   ASSERT_TRUE(fullwrite(p.peer, echo_call(1, pattern(kGrow, 1))));
   server.grown_.acquire();

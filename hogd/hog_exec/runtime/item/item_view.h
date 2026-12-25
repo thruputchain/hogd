@@ -12,6 +12,7 @@
 #include "address_auth.hh"
 #include "auth_claim.hh"
 #include "hogd/base/log.h"
+#include "hogd/base/rc.h"
 #include "hogd/base/rc_bytes.h"
 #include "hogd/base/types.h"
 #include "hogd/hog_exec/common/status.h"
@@ -24,6 +25,7 @@
 #include "types.hh"
 #include "x23/async.h"
 #include "x23/vec.h"
+#include "x23/x23.h"
 
 namespace hogd {
 
@@ -86,11 +88,68 @@ public:
   [[nodiscard]] constexpr static SyscallStatus<void> validate() { return {}; }
 };
 
+// Represent state of an ItemView that has not been modified during
+// the current transaction.
+// Should never be created outside of ItemView, but might be
+// read outside.
+class UnmodifiedItem {
+public:
+  UnmodifiedItem() = default;
+  explicit UnmodifiedItem(const SnapshotStorageItem &base_item)
+    : base_item_(&base_item)
+  {}
+
+  UnmodifiedItem(UnmodifiedItem &&other) noexcept = default;
+  UnmodifiedItem &operator=(UnmodifiedItem &&other) noexcept = default;
+  UnmodifiedItem(UnmodifiedItem const &other) = default;
+  UnmodifiedItem &operator=(UnmodifiedItem const &other) = default;
+
+  static std::optional<StorageDelta>
+  get_delta(std::span<QueueEntry const> observed_entries = {})
+  {
+    if (!observed_entries.empty()) {
+      StorageDelta delta(StorageDeltaType::kDeltaTypeRetrocausalQueue);
+      delta.retrocausal_queue().observed_concurrent_entries = {
+          observed_entries.begin(), observed_entries.end()};
+      return delta;
+    }
+    return std::nullopt;
+  }
+
+  // Populates base_item_ from the snapshot cache.  Answers with no coroutine
+  // frame on a cache hit; only a miss allocates and suspends on the database.
+  // Takes the frame key the caller already built and hashed for its frame
+  // probe, so the cache probe reuses that hash rather than computing another.
+  [[nodiscard]] x23::MaybeAsync<SystemStatus<void>>
+  load(StorageSnapshotCache &snapshot_cache, FrameItemKey const &key) const;
+
+private:
+  // Miss path for load(): awaits the pending cache fill, then stores it.
+  x23::Async<SystemStatus<void>> load_slow(
+      x23::MaybeAsync<SystemStatus<const SnapshotStorageItem *>> pending) const;
+  // Shared tail of both load() paths.
+  [[nodiscard]] SystemStatus<void>
+  store_loaded(SystemStatus<const SnapshotStorageItem *> const &r) const;
+
+public:
+  bool is_loaded() const { return base_item_ != nullptr; }
+
+  const SnapshotStorageItem &base_item() const
+  {
+    CHECK_PTR(base_item_);
+    return *base_item_;
+  }
+
+private:
+  // Null until load() succeeds. A successful snapshot lookup is never null (a
+  // negative lookup is an item with no type), so null means only "not loaded".
+  mutable const SnapshotStorageItem *base_item_ = nullptr;
+};
+
 // Represent state of an item that is a retrocausal queue.
 class RetrocausalQueueItem {
 public:
-  RetrocausalQueueItem(const SnapshotStorageItem &base_item)
-    : base_item_(&base_item)
+  RetrocausalQueueItem(const SnapshotStorageItem &base_item) : base_(base_item)
   {}
 
   RetrocausalQueueItem(RetrocausalQueueItem &&other) noexcept = default;
@@ -99,9 +158,27 @@ public:
   RetrocausalQueueItem(RetrocausalQueueItem const &other) = default;
   RetrocausalQueueItem &operator=(RetrocausalQueueItem const &other) = default;
 
+  // A queue for a key this transaction deleted or overwrote. It starts empty
+  // and sets replace on its delta, so HogDb consumes the committed queue's
+  // past-block entries; that needs no snapshot here. [consumed_entries] are
+  // the concurrent entries consumed before the key was replaced, which a
+  // replacement must keep so they are not consumed twice. [base] need not be
+  // loaded; load it before a read that next_read_needs_base_item().
   static RetrocausalQueueItem
-  make_fully_consumed_item(const SnapshotStorageItem &base_item,
-                           x23::Vec<QueueEntry> consumed_entries);
+  make_replacement_item(UnmodifiedItem base,
+                        x23::Vec<QueueEntry> consumed_entries);
+
+  // The key's committed item, which a replacement loads only when needed.
+  UnmodifiedItem const &base() const { return base_; }
+
+  // Whether the next read reaches concurrent entries without the snapshot
+  // they come from. A replacement queue reads its own inserts before
+  // concurrent entries, so it needs the snapshot only once those run out.
+  bool next_read_needs_base_item() const
+  {
+    return !base_.is_loaded() &&
+           get_next_self_entry(self_consumed_index_) == nullptr;
+  }
 
   StorageDelta
   get_delta(std::span<QueueEntry const> observed_entries = {}) const;
@@ -117,7 +194,7 @@ public:
   [[nodiscard]] x23::Async<SystemStatus<const QueueEntry *>>
   get_next_item(ExecutionModeData &execution_mode_data, bool advance_cursor);
 
-  [[nodiscard]] SyscallStatus<void> insert_entry(QueueEntry const &entry);
+  [[nodiscard]] SyscallStatus<void> insert_entry(QueueEntry entry);
 
   uint32_t get_retrocausally_consumed_count() const
   {
@@ -125,6 +202,8 @@ public:
   }
 
 private:
+  explicit RetrocausalQueueItem(UnmodifiedItem base) : base_(std::move(base)) {}
+
   x23::MaybeAsync<SystemStatus<const RetrocausalQueueBlock *>>
   get_next_block(uint64_t search_start_index) const;
 
@@ -143,7 +222,16 @@ private:
 
   void construct_consume_delta();
 
-  RetrocausalQueueDelta queue_delta_{};
+  // The delta under construction. get_delta() encodes consume and replace as
+  // the wire's RetrocausalQueueConsume.
+  struct QueueDelta {
+    x23::Ptr<RetrocausalQueueConsumeDelta> consume;
+    RetrocausalQueueInsertDelta insert;
+    // Set for a key this transaction deleted or overwrote; consume then holds
+    // only current-block entries.
+    bool replace = false;
+  };
+  QueueDelta queue_delta_{};
 
   // Can't overflow locally_consumed_index_ in a uint16
   static_assert(std::numeric_limits<uint16_t>::max() >=
@@ -157,7 +245,8 @@ private:
   // For (in future PR) tracking storage costs
   uint32_t past_block_consumed_count_ = 0;
 
-  const SnapshotStorageItem *base_item_;
+  // Always loaded, except for a replacement whose reads have not yet needed it.
+  UnmodifiedItem base_;
 };
 
 class ReplayCacheItem {
@@ -203,7 +292,17 @@ public:
   void change_public_key(uint32_t key_index, PublicKeyConfigOpt new_key)
   {
     assert(internal_auth_data_);
-    internal_auth_data_->pk_changes_[key_index] = std::move(new_key);
+    internal_auth_data_->pk_changes_[key_index] =
+        make_rc<const PublicKeyConfigOpt>(std::move(new_key));
+  }
+
+  // The pending change to signer key_index, or nullptr if there is none.
+  PublicKeyConfigOpt const *public_key_change(uint32_t key_index) const
+  {
+    assert(internal_auth_data_);
+    auto it = internal_auth_data_->pk_changes_.find(key_index);
+    return it == internal_auth_data_->pk_changes_.end() ? nullptr
+                                                        : it->second.get();
   }
 
   void set_required_weight(Weight w)
@@ -214,68 +313,29 @@ public:
 
 private:
   struct InternalAuthData {
-    std::unordered_map<uint32_t, PublicKeyConfigOpt> pk_changes_;
+    // Frame copies share the keys (#5111). Safe: they are never changed in
+    // place.
+    std::unordered_map<uint32_t, Rc<const PublicKeyConfigOpt>> pk_changes_;
     std::optional<Weight> required_weight_;
   };
   std::unique_ptr<InternalAuthData> internal_auth_data_;
 };
 
-// Represent state of an ItemView that has not been modified during
-// the current transaction.
-// Should never be created outside of ItemView, but might be
-// read outside.
-class UnmodifiedItem {
+// The OutboundQueueInsert calls a contract has made in the transaction so far
+// and not discarded. The delta carries this running total: each push replaces
+// the previous one, and a frame that aborts takes its inserts with it.
+class OutboundQueueItem {
 public:
-  UnmodifiedItem() : base_item_(std::nullopt) {}
+  explicit OutboundQueueItem(uint32_t inserts) : inserts_(inserts) {}
 
-  UnmodifiedItem(UnmodifiedItem &&other) noexcept = default;
-  UnmodifiedItem &operator=(UnmodifiedItem &&other) noexcept = default;
-  UnmodifiedItem(UnmodifiedItem const &other) = default;
-  UnmodifiedItem &operator=(UnmodifiedItem const &other) = default;
+  uint32_t inserts() const { return inserts_; }
 
-  static std::optional<StorageDelta>
-  get_delta(std::span<QueueEntry const> observed_entries = {})
-  {
-    if (!observed_entries.empty()) {
-      StorageDelta delta(StorageDeltaType::kDeltaTypeRetrocausalQueue);
-      delta.retrocausal_queue().observed_concurrent_entries = {
-          observed_entries.begin(), observed_entries.end()};
-      return delta;
-    }
-    return std::nullopt;
-  }
+  StorageDelta get_delta() const;
 
-  std::optional<ItemViewType> get_item_type() const;
-
-  // Populates base_item_ from the snapshot cache.  Answers with no coroutine
-  // frame on a cache hit; only a miss allocates and suspends on the database.
-  // Takes the frame key the caller already built and hashed for its frame
-  // probe, so the cache probe reuses that hash rather than computing another.
-  [[nodiscard]] x23::MaybeAsync<SystemStatus<void>>
-  load(StorageSnapshotCache &snapshot_cache, FrameItemKey const &key) const;
+  constexpr static ItemViewType kItemType = ItemViewType::kOutboundQueue;
 
 private:
-  // Miss path for load(): awaits the pending cache fill, then stores it.
-  x23::Async<SystemStatus<void>> load_slow(
-      x23::MaybeAsync<SystemStatus<const SnapshotStorageItem *>> pending) const;
-  // Shared tail of both load() paths.
-  [[nodiscard]] SystemStatus<void>
-  store_loaded(SystemStatus<const SnapshotStorageItem *> const &r) const;
-
-public:
-  bool is_loaded() const { return base_item_.has_value(); }
-
-  const SnapshotStorageItem &base_item() const
-  {
-    CHECK(base_item_.has_value());
-    // NOLINTBEGIN(bugprone-unchecked-optional-access)
-    CHECK_PTR(*base_item_);
-    return **base_item_;
-    // NOLINTEND(bugprone-unchecked-optional-access)
-  }
-
-private:
-  mutable std::optional<const SnapshotStorageItem *> base_item_;
+  uint32_t inserts_;
 };
 
 // Maintain the modifications of one InvocationFrame to one address.
@@ -325,10 +385,10 @@ public:
   // Replaces the pending write. The view's storage flags are left as they
   // are: only set_flags() changes them.
   template<typename ItemType>
-  [[nodiscard]] SyscallStatus<void> set(ItemType const &type)
+  [[nodiscard]] SyscallStatus<void> set(ItemType item)
   {
-    if constexpr (requires(ItemType const &item) { item.validate(); }) {
-      if (auto validate_result = type.validate(); !validate_result) {
+    if constexpr (requires(ItemType const &i) { i.validate(); }) {
+      if (auto validate_result = item.validate(); !validate_result) {
         // Validation check asserts that the written item type is well-formed.
         return validate_result;
       }
@@ -347,7 +407,7 @@ public:
     // snapshot. (following the principle of "sequential contracts should look
     // as normal as possible" when running in a try_invoke/queue loop)
 
-    delta_args_.emplace<ItemType>(type);
+    delta_args_.emplace<ItemType>(std::move(item));
     return {};
   }
 
@@ -393,7 +453,7 @@ public:
 private:
   std::variant<UnmodifiedItem, DeletedItem, BytestringItem, NNIntItem,
                NativeTokenBalanceItem, RetrocausalQueueItem, ReplayCacheItem,
-               AddressAuthDataItem>
+               AddressAuthDataItem, OutboundQueueItem>
       delta_args_;
   StorageDeltaFlagSet flags_ = std::to_underlying(StorageDeltaFlags::None);
 

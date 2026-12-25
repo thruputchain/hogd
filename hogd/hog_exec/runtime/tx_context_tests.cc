@@ -31,12 +31,6 @@ namespace hogd {
 // NOLINTNEXTLINE(misc-use-internal-linkage)
 class TxContextTests : public ::testing::Test,
                        public NativeContractTestFramework {
-public:
-  TxContextTests()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
 protected:
   using tx_context_test_meta =
       ContractTraitMeta<tx_context_test::TxContextTest>;

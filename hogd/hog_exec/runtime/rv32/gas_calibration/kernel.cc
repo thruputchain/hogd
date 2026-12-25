@@ -794,16 +794,6 @@ magnitude_name(OperandMagnitude magnitude)
   }
 }
 
-uint64_t
-scheduled_gas_for(Op op)
-{
-  const auto index = static_cast<size_t>(op);
-  if (index >= kInstructionGasSchedule.size()) {
-    return 0;
-  }
-  return kInstructionGasSchedule[index].cost;
-}
-
 std::expected<Kernel, KernelError>
 build_kernel(const KernelSpec &spec)
 {
@@ -971,11 +961,11 @@ build_kernel(const KernelSpec &spec)
   // charged separately because the final iteration takes the branch instead,
   // so it executes one time fewer than the loop runs.
   const uint64_t loop_gas =
-      scheduled_gas_for(Op::kAddi) + scheduled_gas_for(Op::kBeq);
+      gas_cost_for_op(Op::kAddi) + gas_cost_for_op(Op::kBeq);
   kernel.scheduled_gas =
       *prologue_gas + (uint64_t{spec.trip_count} * (*body_gas + loop_gas)) +
-      ((uint64_t{spec.trip_count} - 1) * scheduled_gas_for(Op::kJal)) +
-      scheduled_gas_for(Op::kEcall);
+      ((uint64_t{spec.trip_count} - 1) * gas_cost_for_op(Op::kJal)) +
+      gas_cost_for_op(Op::kEcall);
   return kernel;
 }
 
@@ -1165,8 +1155,7 @@ build_jump_kernel(const JumpSpec &spec)
   uint64_t prefix_gas = 0;
   uint64_t iteration_gas = 0;
   const auto gas_at = [&](uint32_t pc) {
-    return decode_instruction(words[pc / kInstructionBytes])
-        .instruction.gas_cost;
+    return decode_instruction(words[pc / kInstructionBytes]).value().gas_cost;
   };
   for (uint32_t pc = 0; pc < out.loop_pc; pc += kInstructionBytes) {
     prefix_gas += gas_at(pc);

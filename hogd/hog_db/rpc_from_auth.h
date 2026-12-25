@@ -20,12 +20,12 @@ public:
   using rpc_service = DBAuth1;
   explicit HogDbAuthRpc(RPCContext &ctx) : ctx_(ctx) {}
 
-  x23::Async<DBAuthResult> authdb_get_auth_data(BlockHeight height,
-                                                ContractAddress address);
+  DBAuthResult authdb_get_auth_data(BlockHeight height,
+                                    ContractAddress address);
 
-  x23::Async<DBAuthResultBatch>
+  DBAuthResultBatch
   authdb_get_auth_data_batch(BlockHeight height,
-                             ContractAddressBatch addresses);
+                             const ContractAddressBatch &addresses);
 
   x23::Async<DBAuthIntroResult> dbauth_intro(AuthCard card)
   {
@@ -55,7 +55,7 @@ private:
   RPCContext &ctx_;
 };
 
-static_assert(is_DBAuth1<HogDbAuthRpc *, x23::Async>);
+static_assert(is_DBAuth1<HogDbAuthRpc *, x23::MaybeAsync>);
 
 class HogDbAuthServer : public RpcServer<HogDbAuthRpc> {
 public:

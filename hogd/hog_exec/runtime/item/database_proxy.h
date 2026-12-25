@@ -107,9 +107,12 @@ public:
   //
   // A batch whose request would exceed [max_message_bytes] is rejected as a
   // conflict without being sent.
+  //
+  // [root] marks the root commit's push, the only one hog_db lets take the
+  // last savepoint.
   [[nodiscard]] x23::Async<SystemStatus<bool>> try_push_new_subtransaction(
       BlockID block_id, TransactionID tx_id,
-      StorageDeltaBatch const &delta_batch,
+      StorageDeltaBatch const &delta_batch, bool root,
       DbConflictResult *conflict_out = nullptr,
       size_t max_message_bytes = kDefaultMaxSubtransactionOutputBytes);
 
@@ -187,14 +190,19 @@ public:
     return last_push_conflict_;
   }
 
-  // Coroutine: the staged batch stays owned by this object across the
-  // suspension, and is cleared only once hog_db has answered.
-  //
-  // Defined out of line: GCC emits an inline coroutine's ramp even where it is
-  // unused, so a header definition would make every includer's link need
-  // DatabaseProxy.
-  [[nodiscard]] x23::Async<SystemStatus<bool>>
-  try_push_current_subtransaction();
+  // The staged batch stays owned by this object across the suspension, and
+  // is cleared only once hog_db has answered.
+  [[nodiscard]] x23::Async<SystemStatus<bool>> try_push_current_subtransaction()
+  {
+    return push_current_subtransaction(/*root=*/false);
+  }
+
+  // As above, for the root commit's push, the only one hog_db lets take the
+  // last savepoint.
+  [[nodiscard]] x23::Async<SystemStatus<bool>> try_push_root_subtransaction()
+  {
+    return push_current_subtransaction(/*root=*/true);
+  }
 
   [[nodiscard]] x23::Async<SystemStatus<void>>
   pop_subtransactions(uint32_t count)
@@ -225,6 +233,12 @@ public:
   }
 
 private:
+  // Defined out of line: GCC emits an inline coroutine's ramp even where it is
+  // unused, so a header definition would make every includer's link need
+  // DatabaseProxy.
+  [[nodiscard]] x23::Async<SystemStatus<bool>>
+  push_current_subtransaction(bool root);
+
   // Deltas staged for the next try_push_current_subtransaction().
   //
   // This used to be a `static thread_local`, which reuses one heap buffer for

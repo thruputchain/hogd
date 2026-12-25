@@ -3,6 +3,7 @@
 #include <atomic>
 #include <chrono>
 #include <future>
+#include <new>
 #include <stdexcept>
 #include <thread>
 #include <vector>
@@ -56,6 +57,24 @@ TEST(WorkerPoolTest, Exceptions)
   WorkerPool &pool = WorkerPool::get_default_pool();
   std::future<void> f = pool.submit([] { throw std::invalid_argument("foo"); });
   EXPECT_THROW(f.get(), std::invalid_argument);
+}
+
+TEST(WorkerPoolTest, FailedSubmissionsLeaveNoPendingJobs)
+{
+  struct ThrowOnMove {
+    ThrowOnMove() = default;
+    ThrowOnMove(ThrowOnMove && /*other*/) noexcept(false)
+    {
+      throw std::bad_alloc{};
+    }
+    void operator()() const {}
+  };
+
+  WorkerPool pool(1);
+  ASSERT_THROW(pool.submit(ThrowOnMove{}), std::bad_alloc);
+  EXPECT_EQ(pool.pending_jobs(), 0U);
+  ASSERT_THROW(pool.submit_detached(ThrowOnMove{}), std::bad_alloc);
+  EXPECT_EQ(pool.pending_jobs(), 0U);
 }
 
 TEST(WorkerPoolTest, SubmitDetached)

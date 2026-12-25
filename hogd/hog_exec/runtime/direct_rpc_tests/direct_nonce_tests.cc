@@ -8,7 +8,6 @@
 #include "hogd/base/xdr_util.h"
 #include "hogd/hog_exec/runtime/native_contract_test_framework.h"
 #include "hogd/storage_cost/storage_cost_model.h"
-#include "rpc_types.hh"
 #include "storage_item.hh"
 #include "transaction.hh"
 #include "types.hh"
@@ -19,19 +18,9 @@ namespace hogd {
 class DirectNonceTests : public ::testing::Test,
                          public NativeContractTestFramework {
 public:
-  DirectNonceTests()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
   void SetUp() override { cost_model_ = get_default_cost_model(); }
 
   StorageCostModel const *cost_model_;
-
-  auto make_new_per_tx_db_proxy()
-  {
-    return NativeContractTestFramework::make_new_per_tx_db_proxy(UINT64_MAX);
-  }
 
   static auto make_nonce_delta(Uniquifier nonce)
   {

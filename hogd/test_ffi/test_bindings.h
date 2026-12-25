@@ -9,8 +9,8 @@ extern "C" {
 // Version constants for test_ffi library
 // These are checked against release tags in CI
 #define TEST_FFI_VERSION_MAJOR 0
-#define TEST_FFI_VERSION_MINOR 45
-#define TEST_FFI_VERSION_PATCH 1
+#define TEST_FFI_VERSION_MINOR 46
+#define TEST_FFI_VERSION_PATCH 3
 
 // THREADING CONTRACT
 // ==================
@@ -110,7 +110,8 @@ struct ForeignInvokeResult {
 };
 
 // FFI-safe type corresponding to the result of an invocation.
-// InvocationFrameOutput, gas consumed, trace(optional), and events emitted
+// InvocationFrameOutput, gas consumed, trace(optional), and events and
+// outbound messages emitted
 struct ForeignTracedInvokeResult {
   // Serialization of InvocationFrameOutpput
   struct FFIDataBuffer serialized_output;
@@ -121,6 +122,10 @@ struct ForeignTracedInvokeResult {
 
   // Serialized events emitted during this frame (Vec<TxEmittedEvent>)
   struct FFIDataBuffer serialized_events;
+
+  // Serialized outbound messages this frame inserted with OutboundQueueInsert
+  // (Vec<OutboundMessage>). Kept and dropped exactly as the events are.
+  struct FFIDataBuffer serialized_outbound_messages;
 
   // Errors that arise from the FFI bindings, and NOT from the regular operation
   // of hog_exec.
@@ -364,6 +369,8 @@ enum TestFFIErrorCode pop_context();
 
 enum TestFFIErrorCode close_syscall_handler(void *syscall_handler);
 
+// Only a stateless syscall (hog_exec_syscalls.yaml) can be made with no context
+// pushed; nothing is charged for it. Any other is Unrecoverable.
 struct ForeignHostFnResult mock_syscall_entrypoint(int32_t syscall,
                                                    uint64_t arg1, uint64_t arg2,
                                                    uint64_t arg3, uint64_t arg4,

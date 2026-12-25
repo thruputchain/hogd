@@ -87,14 +87,6 @@ check_untraced_final_state(const Machine &cmachine, ThreadedMachine &umachine,
   }
 }
 
-bool
-same_call_log(const std::vector<hogd::rv32::EcallArgs> &a,
-              const std::vector<hogd::rv32::EcallArgs> &b)
-{
-  return a.size() == b.size() &&
-         std::ranges::equal(a, b, fuzz::ecall_args_equal);
-}
-
 } // namespace
 
 extern "C" int
@@ -169,8 +161,7 @@ LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 
   // The scripted schedule is a pure function of (seed, call index), so every
   // engine must have driven its host through the same call sequence.
-  if (!same_call_log(chost.calls(), thost.calls()) ||
-      !same_call_log(chost.calls(), uhost.calls())) {
+  if (chost.calls() != thost.calls() || chost.calls() != uhost.calls()) {
     fail("host call log mismatch", *in);
   }
 
@@ -194,9 +185,6 @@ LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
       describe_trace_divergence(cstripped, tstripped);
   if (!divergence.empty()) {
     fail(divergence.c_str(), *in);
-  }
-  if (cstripped.steps.size() != tstripped.steps.size()) {
-    fail("step count mismatch", *in);
   }
   for (std::size_t i = 0; i < cstripped.steps.size(); ++i) {
     if (cstripped.steps[i].state_before != tstripped.steps[i].state_before) {

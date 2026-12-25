@@ -106,12 +106,9 @@ has_valid_pubkey_auth(NativeSyscallContext &ctx)
   if (ffi_claim.tag() != generated::AuthClaim::AuthClaim_kPubkeySignature) {
     return false;
   }
-  auto preimage = FFIHelperType<generated::PubkeyAccountPreimage>::to_cpp(
-      ffi_claim.k_pubkey_signature.pubkey_preimage);
-  if (!preimage) {
-    return false;
-  }
-  auto derived = pubkey_auth_address(*preimage);
+  auto derived = pubkey_auth_address(
+      FFIHelperType<generated::PubkeyAccountPreimage>::to_cpp(
+          ffi_claim.k_pubkey_signature.pubkey_preimage));
   if (!derived) {
     return false;
   }

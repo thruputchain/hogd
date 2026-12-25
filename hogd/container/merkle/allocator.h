@@ -1,10 +1,13 @@
 #pragma once
 
 #include <atomic>
+#include <cstddef>
+#include <cstring>
 #include <memory>
 #include <mutex>
 #include <new>
 #include <optional>
+#include <span>
 #include <sys/mman.h>
 #include <vector>
 
@@ -48,6 +51,37 @@ public:
     T *ret = reinterpret_cast<T *>(region.region_);
     region.region_ += sizeof(T);
     return ret;
+  }
+
+  // For a byte allocator (see ValueArena): returns n bytes aligned to align,
+  // a power of two, from the calling thread's chunk. The request must fit in
+  // one chunk.
+  void *alloc_bytes(size_t n, size_t align) requires (sizeof(T) == 1)
+  {
+    CHECK_LE(n + align - 1, kPerThreadAllocLength);
+    PrivateRegion &region = *private_region_;
+    void *p = region.region_;
+    size_t space = region.num_elements_;
+    if (p == nullptr || std::align(align, n, p, space) == nullptr) {
+      region.region_ = alloc_from_pool();
+      p = region.region_;
+      space = PerThreadNumElementsPerChunk;
+      CHECK_PTR(std::align(align, n, p, space));
+    }
+    region.region_ = static_cast<unsigned char *>(p) + n;
+    region.num_elements_ = space - n;
+    return p;
+  }
+
+  std::span<const std::byte> alloc_copy(std::span<const std::byte> bytes)
+      requires (sizeof(T) == 1)
+  {
+    if (bytes.empty()) {
+      return {};
+    }
+    auto *dest = static_cast<std::byte *>(alloc_bytes(bytes.size(), 1));
+    std::memcpy(dest, bytes.data(), bytes.size());
+    return {dest, bytes.size()};
   }
 
   void reset_all_regions()
@@ -179,6 +213,10 @@ private:
   std::vector<unsigned char *> allocated_regions_;
   PerThread<PrivateRegion> private_region_;
 };
+
+// Memory for state a ConcurrentMap's values own; see
+// ConcurrentMap::value_arena().
+using ValueArena = BumpAllocator<std::byte, 64 * 1024>;
 
 template<typename T> class Allocator {
 public:

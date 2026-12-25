@@ -55,13 +55,7 @@ namespace hogd {
 
 // NOLINTNEXTLINE(misc-use-internal-linkage)
 class SelectiveDeploymentTest : public ::testing::Test,
-                                public NativeContractTestFramework {
-public:
-  SelectiveDeploymentTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-};
+                                public NativeContractTestFramework {};
 
 namespace {
 
@@ -1433,7 +1427,7 @@ TEST_F(SelectiveDeploymentTest, RejectsAttachedContractAboveSizeLimit)
   auto handler = make_new_system_call_handler(handler_tx, context);
 
   auto res = handler.root_invoke()();
-  EXPECT_FALSE(res.is_root_success());
+  ASSERT_FALSE(res.is_root_success());
   EXPECT_EQ(res.result_.error(),
             InvokeError{InvokeErrorCode::ValidationFailure});
   EXPECT_EQ(handler.try_commit_transaction()(),
@@ -1497,7 +1491,7 @@ TEST_F(SelectiveDeploymentTest, RejectsMoreAttachedContractsThanChainAdmits)
   auto handler = make_new_system_call_handler(handler_tx, context);
 
   auto res = handler.root_invoke()();
-  EXPECT_FALSE(res.is_root_success());
+  ASSERT_FALSE(res.is_root_success());
   EXPECT_EQ(res.result_.error(),
             InvokeError{InvokeErrorCode::ValidationFailure});
   EXPECT_EQ(handler.try_commit_transaction()(),
@@ -1550,7 +1544,7 @@ TEST_F(SelectiveDeploymentTest, RejectsDuplicateAttachedContract)
   auto handler = make_new_system_call_handler(handler_tx, context);
 
   auto res = handler.root_invoke()();
-  EXPECT_FALSE(res.is_root_success());
+  ASSERT_FALSE(res.is_root_success());
   EXPECT_EQ(res.result_.error(),
             InvokeError{InvokeErrorCode::ValidationFailure});
   EXPECT_EQ(handler.try_commit_transaction()(),
@@ -1674,7 +1668,7 @@ TEST_F(SelectiveDeploymentTest, RejectsAttachedNativeContract)
   auto handler = make_new_system_call_handler(handler_tx, context);
 
   auto res = handler.root_invoke()();
-  EXPECT_FALSE(res.is_root_success());
+  ASSERT_FALSE(res.is_root_success());
   EXPECT_EQ(res.result_.error(),
             InvokeError{InvokeErrorCode::ValidationFailure});
   EXPECT_EQ(handler.try_commit_transaction()(),

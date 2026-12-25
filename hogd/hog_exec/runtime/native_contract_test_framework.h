@@ -46,6 +46,7 @@
 #include "hogd/hog_mempool/config_hash.h"
 #include "hogd/storage_cost/storage_cost_model.h"
 #include "hogd/version.h"
+#include "outbound_queue.hh"
 #include "precompiles.hh"
 #include "rpc_types.hh"
 #include "sched_event.hh"
@@ -141,6 +142,12 @@ public:
     return event_server_.get_events(block_id, tx_id);
   }
 
+  x23::Async<std::optional<OutboundMessageBatch>>
+  get_outbound_messages(BlockID block_id, TransactionID tx_id)
+  {
+    return event_server_.get_outbound_messages(block_id, tx_id);
+  }
+
   x23::Async<std::optional<TxEventLog>>
   get_events_by_hash(BlockID block_id, SHA256Hash const &tx_hash)
   {
@@ -234,7 +241,7 @@ public:
                         BlockExecutionMode::kBlockExecutionModeProposal);
 
   // Closes the current block expecting prepare_committed_changes to fail,
-  // then abandons (never commits). Asserts the DAO db hash is unchanged —
+  // then abandons (never commits). Asserts the DAO db hash is unchanged,
   // proving that block rejection before any DAO mutation is safe.
   void reject_block(BlockExecutionMode mode =
                         BlockExecutionMode::kBlockExecutionModeProposal);
@@ -342,6 +349,32 @@ public:
     contract->native_contract_id() =
         static_cast<HogexecPrecompiledNativeContracts>(contract_id);
     return contract;
+  }
+
+  static Topic expected_event_signature(std::u8string_view name)
+  {
+    SHA256Hasher hasher;
+    hasher.update(std::as_bytes(std::span(name)));
+    return hasher.finalize();
+  }
+
+  static constexpr std::u8string_view kErc20TransferEvent =
+      u8"0.1::thruput-erc20-if::TransferEvent";
+
+  static Topic native_token_transfer_event_signature()
+  {
+    return expected_event_signature(kErc20TransferEvent);
+  }
+
+  static Topic native_token_mint_event_signature()
+  {
+    return expected_event_signature(u8"0.1::thruput-erc20-if::MintEvent");
+  }
+
+  static Topic native_token_allowance_delete_event_signature()
+  {
+    return expected_event_signature(
+        u8"0.1::thruput-erc20-if::AllowanceDeleteEvent");
   }
 
   static constexpr ContractAddress make_contract_address(uint8_t id)
@@ -496,12 +529,14 @@ public:
     };
   }
 
+  PerTransactionDatabaseProxy make_new_per_tx_db_proxy()
+  {
+    return make_new_per_tx_db_proxy(allocate_txid());
+  }
+
   PerTransactionDatabaseProxy make_new_per_tx_db_proxy(TransactionID tx_id)
   {
     assert(db_proxy_);
-    if (tx_id == std::numeric_limits<TransactionID>::max()) {
-      tx_id = allocate_txid();
-    }
     return PerTransactionDatabaseProxy(*db_proxy_, block_number_, tx_id,
                                        network_config_params_);
   }
@@ -592,6 +627,13 @@ public:
     return event_server_wrapper_.get_events(tx_id.block_id, tx_id.tx_id);
   }
 
+  x23::Async<std::optional<OutboundMessageBatch>>
+  get_tx_outbound_messages(EphemeralTxIdentifier const &tx_id)
+  {
+    return event_server_wrapper_.get_outbound_messages(tx_id.block_id,
+                                                       tx_id.tx_id);
+  }
+
   std::map<ContractAddress, int128_t>
   get_native_tokens_transferred(BlockHeight height)
   {
@@ -602,10 +644,6 @@ public:
   HogDbDAO &get_hog_db_dao() { return db_wrapper_.get_db(); }
 
 private:
-  void write_deployment(ContractAddress const &addr,
-                        DeployedContractHash const &deployment,
-                        StorageCostModel const *cost_model);
-
   void open_block(BlockExecutionMode mode)
   {
     block_number_++;
@@ -646,30 +684,17 @@ private:
       return;
     }
 
-    {
-      auto root_contract = load_stock_genesis_root_contract();
-      GenesisConfiguration genesis_configuration{
-          .storage_cost_model =
-              genesis_cost_model.value_or(get_default_cost_model()->to_xdr()),
-          .network_config =
-              genesis_network_config.value_or(stock_network_config()),
-          .root_contract = *root_contract,
-          .default_wallet = native_default_wallet_hash(),
-      };
-      ConsensusValue genesis_value{};
-      genesis_value.proposal_header.block_height = 0;
-      genesis_value.proposal_header.config_hash =
-          compute_config_hash(genesis_configuration);
-      network_config_params_ =
-          NetworkConfigParams(genesis_configuration.network_config.v0());
-      auto r = coord_wrapper_->client().dbsched_load_genesis_configuration(
-          genesis_configuration, genesis_value);
-      if (r != DbSchedResult::DbSchedResultOK) {
-        panic("initialize: dbsched_load_genesis_configuration failed: {}", r);
-      }
-    }
-
-    open_block(mode);
+    auto root_contract = load_stock_genesis_root_contract();
+    run_genesis_initialization(
+        GenesisConfiguration{
+            .storage_cost_model =
+                genesis_cost_model.value_or(get_default_cost_model()->to_xdr()),
+            .network_config =
+                genesis_network_config.value_or(stock_network_config()),
+            .root_contract = *root_contract,
+            .default_wallet = native_default_wallet_hash(),
+        },
+        mode);
   }
 
   TransactionID allocate_txid() { return next_tx_id_++; }
