@@ -513,8 +513,17 @@ load_log_file(
   }
 eof:
 
-  if (!uncommitted_records)
+  if (!uncommitted_records) {
+    // The crashed writer may not have synced its last commit, and new commits
+    // go into the next file, so make this one durable first.
+    if (is_last_file && truncate_tail) {
+      if (ErrnoStatus<void> ret = f->sync(); !ret) {
+        error("failed to sync {}: {}", file.path_, ret.error());
+        return DBError(DBCode::kIO);
+      }
+    }
     return {};
+  }
 
   if (is_last_file) {
     if (!truncate_tail) {
