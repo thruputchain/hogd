@@ -466,7 +466,7 @@ mock_syscall_parser(SyscallNo syscall_no, uint64_t arg1, uint64_t arg2,
   using syscall_t = SyscallTypesOf<SyscallMeta>;
 
   auto *handler = SyscallHandlerContext::get_context();
-  if (!handler && !syscall_t::kIsStateless) {
+  if (!handler && !kSyscallIsStateless<SyscallMeta>) {
     error("Unrecoverable: mock_syscall_parser got null "
           "SyscallHandlerContext for syscall {}",
           std::to_underlying(syscall_no));

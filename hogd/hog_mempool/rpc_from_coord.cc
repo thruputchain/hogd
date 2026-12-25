@@ -751,9 +751,7 @@ MempoolCoordinatorRpc::schedulercoord_submit_vetted(
 {
   // Catch-up submits before the runtime is ready; dropping the batch would
   // fail its validation on missing transactions, so wait as proposal does.
-  while (!ready()) {
-    co_await ready_waiters_.wait(false);
-  }
+  co_await startup_.wait_for(StartupPhase::kReady);
   ElapsedTimer timer;
   x23::Defer record_duration([&] {
     record_metric_cleanup([&] {
@@ -1720,9 +1718,7 @@ MempoolCoordinatorRpc::schedulercoord_propose_block(BlockID parent_id,
                                                     ProposalContext context)
 {
   IngestionInterval ingestion_interval("propose", false);
-  while (!ready()) {
-    co_await ready_waiters_.wait(false);
-  }
+  co_await startup_.wait_for(StartupPhase::kReady);
   if (context.protocol != 0) {
     co_return SchedulerProposalResult(
         SchedulerProposalOutcome::SchedulerProposalError);
@@ -2186,9 +2182,7 @@ MempoolCoordinatorRpc::schedulercoord_validate_block(
   IngestionInterval ingestion_interval("validate", false);
   // "Too late" is reserved for committed heights, so wait for the runtime as
   // proposal does rather than answer early.
-  while (!ready()) {
-    co_await ready_waiters_.wait(false);
-  }
+  co_await startup_.wait_for(StartupPhase::kReady);
 
   ElapsedTimer timer;
   SchedulerValidationOutcome validation_outcome =
@@ -2205,11 +2199,14 @@ MempoolCoordinatorRpc::schedulercoord_validate_block(
   while (!increment_num_validations_in_progress()) {
     co_await wait_for_validation_gate_open();
   }
+  // Every exit, including a throw, releases the gate; a leaked increment would
+  // leave [close_validation_gate()], and so every commit, waiting forever.
+  x23::Defer release_validation_gate(
+      [this] { decrement_num_validations_in_progress(); });
   const BlockHeight committed_height =
       last_committed_block_.value.proposal_header.block_height;
   if (input.block_height <= committed_height) {
     // This block's height is committed: it is too late to validate it.
-    decrement_num_validations_in_progress();
     validation_outcome =
         SchedulerValidationOutcome::SchedulerValidationTooLateToValidate;
     debug("schedulercoord_validate ret");
@@ -2217,7 +2214,6 @@ MempoolCoordinatorRpc::schedulercoord_validate_block(
         SchedulerValidationOutcome::SchedulerValidationTooLateToValidate);
   }
   if (input.block_height < 1 || input.context.protocol != 0) {
-    decrement_num_validations_in_progress();
     validation_outcome = SchedulerValidationOutcome::SchedulerValidationInvalid;
     debug("schedulercoord_validate ret");
     co_return SchedulerValidationResult(
@@ -2226,7 +2222,6 @@ MempoolCoordinatorRpc::schedulercoord_validate_block(
   if (input.block_height > committed_height + 1) {
     // The parent is above the committed tip, so answer at once instead of
     // waiting: a waiting call would pin a coordinator connection.
-    decrement_num_validations_in_progress();
     validation_outcome =
         SchedulerValidationOutcome::SchedulerValidationUnknownParentBlock;
     debug("schedulercoord_validate ret");
@@ -2236,12 +2231,6 @@ MempoolCoordinatorRpc::schedulercoord_validate_block(
   CHECK_EQ(input.block_height, committed_height + 1);
 
   if (last_committed_block_.id != parent_id) {
-    // Release the validation-gate increment taken above.
-    // Without this, the increment leaks: [close_validation_gate()] then waits
-    // forever for the count to reach zero, and every subsequent
-    // [schedulercoord_commit_block()] wedges. (The bench harness maps a
-    // timeout to success, so a wedged validator is silently masked in CI.)
-    decrement_num_validations_in_progress();
     validation_outcome =
         SchedulerValidationOutcome::SchedulerValidationUnknownParentBlock;
     debug("schedulercoord_validate ret");
@@ -2249,7 +2238,6 @@ MempoolCoordinatorRpc::schedulercoord_validate_block(
         SchedulerValidationOutcome::SchedulerValidationUnknownParentBlock);
   }
   if (input.network_hash != network_hash_) {
-    decrement_num_validations_in_progress();
     validation_outcome = SchedulerValidationOutcome::SchedulerValidationInvalid;
     debug("schedulercoord_validate ret");
     co_return SchedulerValidationResult(
@@ -2260,7 +2248,6 @@ MempoolCoordinatorRpc::schedulercoord_validate_block(
   // The next block must have a [block_timepoint] that is >= the last committed
   // block's timepoint.
   if (input.context.block_timepoint < committed_timepoint) {
-    decrement_num_validations_in_progress();
     validation_outcome = SchedulerValidationOutcome::SchedulerValidationInvalid;
     error("Rejecting block at height {}: timepoint {} predates the committed "
           "tip's {}",
@@ -2360,14 +2347,6 @@ MempoolCoordinatorRpc::schedulercoord_validate_block(
 
   auto decode_node = validation_dag.async<void>(
       "decode nomination batches", [&]() -> x23::Async<void> {
-        // We call [reserve] here to avoid racing with accesses to
-        // [cache.signed_tx_hashes] in [parallel_batch_to_t()] below.
-        cache.txs.reserve(kMaxBlockSize);
-        cache.tx_hashes.reserve(kMaxBlockSize);
-        cache.signed_tx_hashes.reserve(kMaxBlockSize);
-        cache.result_tx_hashes.reserve(kMaxBlockSize);
-        cache.result_tx_nominations.reserve(kMaxBlockSize);
-
         // The coordinator RPC runs with [kBulkRpcMaxMessageSize], so a peer
         // can claim far more transactions than a block holds.  Each claimed
         // hash costs an allocation and a [find_signed_tx] lookup before
@@ -2715,7 +2694,6 @@ MempoolCoordinatorRpc::schedulercoord_validate_block(
       });
 
   co_await validation_dag.run();
-  decrement_num_validations_in_progress();
   validation_outcome = dag_outcome;
   if (!validation_dag.ok() && validation_dag.failure().exception) {
     std::rethrow_exception(validation_dag.failure().exception);
@@ -3320,7 +3298,7 @@ MempoolCoordinatorRpc::auth_data_changed(
     pending_detached_coroutines_.fetch_sub(1, std::memory_order_release);
   });
 
-  CHECK(initialized_.load(std::memory_order_acquire));
+  CHECK(startup_.reached(StartupPhase::kInitialized));
   // The auth server forwards heights concurrently, so a height can arrive
   // while an earlier height's callback is still re-verifying. Wait for the
   // earlier height to be applied first. Once [disconnect_auth_callback] stops

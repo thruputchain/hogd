@@ -2139,20 +2139,23 @@ TEST(HogDevnode, BootstrapAccountDerivationMatchesRustGoldens)
 TEST(HogDevnode, NamedNetworkConfigOverridesAreCanonical)
 {
   LocalBootstrapConfig config;
-  add_local_network_config_override(config.network_config_overrides,
-                                    "max_rv32_memory_bytes=16777216");
-  add_local_network_config_override(config.network_config_overrides,
-                                    "max_rv32_code_bytes=1048576");
-  add_local_network_config_override(config.network_config_overrides,
-                                    "max_contract_size_bytes=1048576");
-  add_local_network_config_override(config.network_config_overrides,
-                                    "max_bytestring_len=32768");
-  add_local_network_config_override(config.network_config_overrides,
-                                    "min_rv32_artifact_version=6");
-  add_local_network_config_override(config.network_config_overrides,
-                                    "max_syscall_api_minor=0");
+  ASSERT_TRUE(
+      add_local_network_config_override(config.network_config_overrides,
+                                        "max_rv32_memory_bytes=16777216"));
+  ASSERT_TRUE(add_local_network_config_override(config.network_config_overrides,
+                                                "max_rv32_code_bytes=1048576"));
+  ASSERT_TRUE(
+      add_local_network_config_override(config.network_config_overrides,
+                                        "max_contract_size_bytes=1048576"));
+  ASSERT_TRUE(add_local_network_config_override(config.network_config_overrides,
+                                                "max_bytestring_len=32768"));
+  ASSERT_TRUE(add_local_network_config_override(config.network_config_overrides,
+                                                "min_rv32_artifact_version=6"));
+  ASSERT_TRUE(add_local_network_config_override(config.network_config_overrides,
+                                                "max_syscall_api_minor=0"));
   auto artifact = build_local_bootstrap_account_artifact(config);
-  auto const &network = artifact.genesis_configuration.network_config;
+  ASSERT_TRUE(artifact.has_value()) << artifact.error();
+  auto const &network = artifact->genesis_configuration.network_config;
   EXPECT_TRUE(NetworkConfigParams::is_canonical(network.v0()));
   const NetworkConfigParams params(network.v0());
   EXPECT_EQ(params.max_rv32_memory_bytes, 16 * 1024 * 1024U);
@@ -2182,14 +2185,13 @@ TEST(HogDevnode, NetworkOverridesRejectUnknownDuplicateAndInvalidValues)
         "max_bytestring_len=-1", "max_bytestring_len=4294967296",
         "max_bytestring_len=1x", "min_rv32_artifact_version=4",
         "max_rv32_artifact_version=8", "max_syscall_api_minor=4294967295"}) {
-    EXPECT_THROW(add_local_network_config_override(overrides, bad),
-                 std::runtime_error);
+    EXPECT_FALSE(add_local_network_config_override(overrides, bad)) << bad;
     EXPECT_TRUE(overrides.empty());
   }
-  add_local_network_config_override(overrides, "max_bytestring_len=32768");
-  EXPECT_THROW(add_local_network_config_override(overrides,
-                                                 "max_bytestring_len=65536"),
-               std::runtime_error);
+  ASSERT_TRUE(
+      add_local_network_config_override(overrides, "max_bytestring_len=32768"));
+  EXPECT_FALSE(
+      add_local_network_config_override(overrides, "max_bytestring_len=65536"));
   EXPECT_EQ(overrides.at("max_bytestring_len"), 32768U);
 }
 
@@ -2197,10 +2199,11 @@ TEST(HogDevnode, NetworkOverridesRejectUnknownDuplicateAndInvalidValues)
 TEST(HogDevnode, NetworkOverridesAcceptAFullGasBudget)
 {
   LocalNetworkConfigOverrides overrides;
-  EXPECT_THROW(add_local_network_config_override(
-                   overrides, "max_tx_gas=18446744073709551616"),
-               std::runtime_error);
-  add_local_network_config_override(overrides, "max_tx_gas=4294967296");
+  EXPECT_FALSE(
+      add_local_network_config_override(overrides,
+                                        "max_tx_gas=18446744073709551616"));
+  ASSERT_TRUE(
+      add_local_network_config_override(overrides, "max_tx_gas=4294967296"));
   EXPECT_EQ(overrides.at("max_tx_gas"), 4294967296ULL);
 
   const NetworkConfigParams params(local_network_config(overrides).v0());
@@ -2211,10 +2214,12 @@ TEST(HogDevnode, BootstrapArtifactBuildsStableAccounts)
 {
   LocalBootstrapConfig config = fixture_config(3);
 
-  BootstrapAccountArtifact first =
-      build_local_bootstrap_account_artifact(config);
-  BootstrapAccountArtifact second =
-      build_local_bootstrap_account_artifact(config);
+  auto built_first = build_local_bootstrap_account_artifact(config);
+  auto built_second = build_local_bootstrap_account_artifact(config);
+  ASSERT_TRUE(built_first.has_value()) << built_first.error();
+  ASSERT_TRUE(built_second.has_value()) << built_second.error();
+  BootstrapAccountArtifact const &first = *built_first;
+  BootstrapAccountArtifact const &second = *built_second;
 
   const NetworkConfigParams params(
       first.genesis_configuration.network_config.v0());
@@ -2244,12 +2249,12 @@ TEST(HogDevnode, LocalUserDefaultRemainsOneHundredNativeTokens)
   LocalBootstrapConfig config = fixture_config(1);
   EXPECT_EQ(config.accounts[0].storage_tokens, 1'000'000'000ULL);
 
-  BootstrapAccountArtifact artifact =
-      build_local_bootstrap_account_artifact(config);
-  ASSERT_EQ(artifact.accounts.size(), 2UL);
-  EXPECT_EQ(artifact.accounts[0].initial_storage_tokens,
+  auto artifact = build_local_bootstrap_account_artifact(config);
+  ASSERT_TRUE(artifact.has_value()) << artifact.error();
+  ASSERT_EQ(artifact->accounts.size(), 2UL);
+  EXPECT_EQ(artifact->accounts[0].initial_storage_tokens,
             kLocalFaucetStorageTokens);
-  EXPECT_EQ(artifact.accounts[1].initial_storage_tokens, 1'000'000'000ULL);
+  EXPECT_EQ(artifact->accounts[1].initial_storage_tokens, 1'000'000'000ULL);
 }
 
 TEST(HogDevnode, BootstrapManifestAdvertisesAccountMetadata)
@@ -2580,6 +2585,7 @@ TEST(HogDevnode, ViewGatewayViewsCommittedBootstrapWallet)
     using wallet_meta = ContractTraitMeta<default_wallet::DefaultWallet>;
     const ContractAddress wallet_address =
         build_local_bootstrap_account_artifact(fixture_config(1))
+            .value()
             .accounts[1]
             .address;
     EXPECT_EQ(encode_base58(wallet_address),
@@ -2652,7 +2658,9 @@ protected:
     using wallet_meta = ContractTraitMeta<default_wallet::DefaultWallet>;
     using erc20_meta = ContractTraitMeta<itc_erc20::ERC20>;
     auto const accounts =
-        build_local_bootstrap_account_artifact(fixture_config(1)).accounts;
+        build_local_bootstrap_account_artifact(fixture_config(1))
+            .value()
+            .accounts;
     TransactionViewQuery query{
         .invocation =
             Invocation{
@@ -2715,7 +2723,9 @@ TEST_F(HogDevnodeViewTraceTest, TracesViewWithParentAddress)
                       .value();
     using erc20_meta = ContractTraitMeta<itc_erc20::ERC20>;
     auto const accounts =
-        build_local_bootstrap_account_artifact(fixture_config(1)).accounts;
+        build_local_bootstrap_account_artifact(fixture_config(1))
+            .value()
+            .accounts;
     // The wallet is the native token's caller, so it pays for the transfer.
     TransactionViewQuery query{
         .invocation =
@@ -2836,6 +2846,7 @@ TEST(HogDevnode, CommittedTransactionsPopulateIndexerEndpoint)
     using wallet_meta = ContractTraitMeta<default_wallet::DefaultWallet>;
     const ContractAddress wallet_address =
         build_local_bootstrap_account_artifact(fixture_config(1))
+            .value()
             .accounts[1]
             .address;
 
@@ -2905,6 +2916,7 @@ TEST(HogDevnode, MultiHeightIndexerGapReplaysThroughPull)
   std::optional<TxEventLog> expected_event_log;
   const ContractAddress wallet_address =
       build_local_bootstrap_account_artifact(fixture_config(1))
+          .value()
           .accounts[1]
           .address;
 
@@ -3592,6 +3604,27 @@ TEST(HogDevnode, DataDirRejectsMismatchedStorageHash)
       "recovered database storage hash does not match DbTip");
 }
 
+TEST(HogDevnode, DataDirRejectsRewrittenDefaultWallet)
+{
+  std::filesystem::path data_dir = make_test_data_dir();
+  Defer cleanup_data_dir([&] { std::filesystem::remove_all(data_dir); });
+  initialize_persistent_data_dir(data_dir);
+
+  {
+    HogDbDAO db = open_persistent_hog_db(data_dir);
+    HogDbStatus<DbTip> tip = db.read_dbtip();
+    ASSERT_TRUE(tip.has_value());
+    tip->default_wallet.hash[0] ^= 1;
+    ASSERT_TRUE(db.write_dbtip(*tip).has_value());
+    ASSERT_TRUE(db.commit().has_value());
+  }
+
+  expect_startup_failure({"--data-dir", data_dir.string(), "--fixture-accounts",
+                          "1", "--fixture-seed", "thruput-dev-accounts",
+                          "--fixture-tokens", "1000000000"},
+                         "does not hash to its committed config hash");
+}
+
 TEST(HogDevnode, NetworkOverridesSurviveRestartAndRejectChangedIntent)
 {
   const auto data_dir = make_test_data_dir();
@@ -4014,6 +4047,7 @@ TEST(HogDevnode, BootstrapAccountCanDeployCliShapedTransactionAtStockCodeLimit)
     using wallet_meta = ContractTraitMeta<default_wallet::DefaultWallet>;
     const ContractAddress wallet_address =
         build_local_bootstrap_account_artifact(fixture_config(1))
+            .value()
             .accounts[1]
             .address;
     EXPECT_EQ(encode_base58(wallet_address),
@@ -4131,6 +4165,7 @@ TEST(HogDevnode, MlDsa65PubkeyAccountTransactionIsCommittedAndIndexed)
       derive_bootstrap_account_keypair("thruput-dev-accounts", /*index=*/1);
   const ContractAddress sponsor_wallet_address =
       build_local_bootstrap_account_artifact(fixture_config(1))
+          .value()
           .accounts[1]
           .address;
   using wallet_meta = ContractTraitMeta<default_wallet::DefaultWallet>;
@@ -4367,6 +4402,7 @@ TEST(HogDevnode, RegisteredMlDsa65KeyAuthorizesSourceAddressClaim)
       derive_bootstrap_account_keypair("thruput-dev-accounts", /*index=*/1);
   const ContractAddress sponsor_wallet_address =
       build_local_bootstrap_account_artifact(fixture_config(1))
+          .value()
           .accounts[1]
           .address;
   using wallet_meta = ContractTraitMeta<default_wallet::DefaultWallet>;
@@ -4583,6 +4619,7 @@ make_wallet_deploy_tx(Readiness const &readiness, std::uint64_t nonce)
   using wallet_meta = ContractTraitMeta<default_wallet::DefaultWallet>;
   const ContractAddress wallet_address =
       build_local_bootstrap_account_artifact(fixture_config(1))
+          .value()
           .accounts[1]
           .address;
 
@@ -4695,7 +4732,7 @@ std::vector<ContractAddress>
 single_dev_account_addresses()
 {
   BootstrapAccountArtifact artifact =
-      build_local_bootstrap_account_artifact(fixture_config(1));
+      build_local_bootstrap_account_artifact(fixture_config(1)).value();
   return {artifact.accounts[0].address, artifact.accounts[1].address};
 }
 

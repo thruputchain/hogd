@@ -57,6 +57,7 @@
 #include "hogd/hog_db/rpc_from_gateway.h"
 #include "hogd/hog_db/rpc_from_sched.h"
 #include "hogd/hog_db/rust_ramdb.h"
+#include "hogd/hog_db/startup_validation.h"
 #include "hogd/hog_db/status.h"
 #include "hogd/hog_exec/interface/rpc_from_view_gateway.h"
 #include "hogd/hog_exec/runtime/view/view.h"
@@ -369,8 +370,11 @@ parse_data_dir_metadata(std::string_view bytes)
         throw std::runtime_error("data metadata network override must be a "
                                  "non-negative integer or decimal string");
       }
-      add_local_network_config_override(config.network_config_overrides,
-                                        std::format("{}={}", name, raw));
+      if (auto added = add_local_network_config_override(
+              config.network_config_overrides, std::format("{}={}", name, raw));
+          !added) {
+        throw std::runtime_error(added.error());
+      }
     }
   }
   return config;
@@ -943,15 +947,18 @@ void
 HogDevnodeNode::load_recovered_bootstrap_metadata(
     LocalBootstrapConfig const &config)
 {
-  BootstrapAccountArtifact artifact =
+  std::expected<BootstrapAccountArtifact, std::string> artifact =
       build_local_bootstrap_account_artifact(config, network_hash_,
                                              ctx_->get_cost_model());
-  genesis_configuration_ = std::move(artifact.genesis_configuration);
+  if (!artifact) {
+    throw std::runtime_error(artifact.error());
+  }
+  genesis_configuration_ = std::move(artifact->genesis_configuration);
   genesis_configuration_.storage_cost_model = ctx_->get_cost_model().to_xdr();
   // The chain keeps the network config it was created with, which can differ
   // from this build's stock config.
   genesis_configuration_.network_config = ctx_->get_tip().network_config;
-  bootstrap_accounts_ = std::move(artifact.accounts);
+  bootstrap_accounts_ = std::move(artifact->accounts);
   if (ctx_->get_tip().value.proposal_header.block_height == 0) {
     throw std::runtime_error(
         "hog-devnode data dir has bootstrap genesis but no initialization "
@@ -972,12 +979,15 @@ HogDevnodeNode::materialize_bootstrap_accounts(
           client_res.error().error_code().message());
   }
   auto client = std::move(*client_res);
-  BootstrapAccountArtifact artifact =
+  std::expected<BootstrapAccountArtifact, std::string> artifact =
       build_local_bootstrap_account_artifact(config, network_hash_,
                                              ctx_->get_cost_model());
-  genesis_configuration_ = artifact.genesis_configuration;
+  if (!artifact) {
+    throw std::runtime_error(artifact.error());
+  }
+  genesis_configuration_ = artifact->genesis_configuration;
   const auto genesis_result = client.schedcoord_load_genesis_configuration(
-      std::move(artifact.genesis_configuration))();
+      std::move(artifact->genesis_configuration))();
   if (genesis_result != DbSchedResult::DbSchedResultOK) {
     panic("devnode could not load the genesis configuration: {}. A "
           "--network-config override is likely outside the bounds this build "
@@ -993,11 +1003,11 @@ HogDevnodeNode::materialize_bootstrap_accounts(
   maybe_inject_post_genesis_failure();
 
   SignedTransactionBatch batch;
-  batch.append_range(artifact.initialization_txs);
+  batch.append_range(artifact->initialization_txs);
   commit_initialization_batch(batch);
   start_indexer_pull();
 
-  bootstrap_accounts_ = std::move(artifact.accounts);
+  bootstrap_accounts_ = std::move(artifact->accounts);
   refresh_bootstrap_account_balances();
   co_return;
 }
@@ -1006,10 +1016,7 @@ x23::Async<void>
 HogDevnodeNode::initialize_fresh_event_outbox_origin()
 {
   const DbTip genesis_tip = ctx_->get_tip();
-  if (genesis_tip.value.proposal_header.block_height != 0) {
-    throw std::runtime_error(
-        "fresh devnode genesis did not establish canonical height 0");
-  }
+  CHECK_EQ(genesis_tip.value.proposal_header.block_height, 0);
   auto initialized =
       co_await event_ctx_.indexer_outbox_store()
           .initialize_current_epoch_origin(1, sha256(genesis_tip.value));
@@ -1041,11 +1048,8 @@ void
 HogDevnodeNode::refresh_bootstrap_account_balances()
 {
   for (BootstrapAccountMetadata &account : bootstrap_accounts_) {
-    if (account.address !=
-        derive_bootstrap_account_address(account.public_key)) {
-      throw std::runtime_error(
-          "bootstrap account address does not match derived native account");
-    }
+    CHECK(account.address ==
+          derive_bootstrap_account_address(account.public_key));
 
     HogDbStatus<int128_t> balance =
         ctx_->get_db().read_address_balance(account.address);
@@ -1103,6 +1107,15 @@ HogDevnodeNode::open_db_backend() const
         "hash {} does not match requested network hash {}",
         format_network_hash(recovered_tip->value.proposal_header.network_hash),
         format_network_hash(network_hash_)));
+  }
+  HogDbStatus<StorageCostModel> cost_model = db.read_cost_model();
+  if (!cost_model) {
+    throw std::runtime_error(
+        std::format("failed to read recovered cost model: {}",
+                    cost_model.error()));
+  }
+  if (!StartupValidation::tip_is_servable(db, *recovered_tip, *cost_model)) {
+    throw std::runtime_error("recovered DbTip failed startup validation");
   }
   return db;
 }

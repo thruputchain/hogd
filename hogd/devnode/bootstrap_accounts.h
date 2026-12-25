@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <expected>
 #include <map>
 #include <string>
 #include <string_view>
@@ -34,11 +35,13 @@ using LocalNetworkConfigOverrides = std::map<std::string, std::uint64_t>;
 
 // Parse a named decimal override that fits the parameter's type (uint32 for
 // most, uint64 for max_tx_gas). Reject unknown names and duplicates.
-void add_local_network_config_override(LocalNetworkConfigOverrides &overrides,
-                                       std::string_view assignment);
+std::expected<void, std::string>
+add_local_network_config_override(LocalNetworkConfigOverrides &overrides,
+                                  std::string_view assignment);
 
-// Apply overrides through the canonical config builder; database genesis
-// validation remains authoritative for build-specific ceilings.
+// Apply overrides added by add_local_network_config_override through the
+// canonical config builder; database genesis validation remains authoritative
+// for build-specific ceilings.
 NetworkConfig
 local_network_config(LocalNetworkConfigOverrides const &overrides);
 
@@ -88,13 +91,9 @@ derive_bootstrap_account_keypair(std::string_view seed, std::uint32_t index);
 ContractAddress
 derive_bootstrap_account_address(Ed25519PublicKey const &public_key);
 
-BootstrapAccountArtifact
-build_bootstrap_account_artifact(BootstrapAccountConfig const &config,
-                                 NetworkHash const &network_hash = {},
-                                 StorageCostModel const &cost_model =
-                                     StorageCostModel::default_cost_model());
-
-BootstrapAccountArtifact build_local_bootstrap_account_artifact(
+// Fails when the allocations exceed the native token supply.
+std::expected<BootstrapAccountArtifact, std::string>
+build_local_bootstrap_account_artifact(
     LocalBootstrapConfig const &config, NetworkHash const &network_hash = {},
     StorageCostModel const &cost_model =
         StorageCostModel::default_cost_model());

@@ -63,7 +63,10 @@ TEST(WorkerPoolTest, FailedSubmissionsLeaveNoPendingJobs)
 {
   struct ThrowOnMove {
     ThrowOnMove() = default;
-    ThrowOnMove(ThrowOnMove &&) noexcept(false) { throw std::bad_alloc{}; }
+    ThrowOnMove(ThrowOnMove && /*other*/) noexcept(false)
+    {
+      throw std::bad_alloc{};
+    }
     void operator()() const {}
   };
 

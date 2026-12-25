@@ -21,7 +21,7 @@ class ReturnFaultTestRv32Test : public ::testing::Test,
 public:
   ReturnFaultTestRv32Test()
     : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal),
+          /*log=*/false, BlockExecutionMode::kBlockExecutionModeProposal),
       runtime_context_(make_hog_exec_context())
   {}
 

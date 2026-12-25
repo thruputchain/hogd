@@ -424,7 +424,10 @@ dependencies = [
  "thruput-erc165-if",
  "thruput-erc20-if",
  "thruput-erc20-permit-if",
+ "thruput-interface-discovery-if",
  "thruput-sdk",
+ "thruput-token-if",
+ "thruput-token-permit-if",
 ]
 
 [[package]]
@@ -889,6 +892,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "thruput-interface-discovery-if"
+version = "0.1.85-rc.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "84c7a8b1f9968d912bb5b38db31286e126f89bc61611bfa298d1c148b2292303"
+dependencies = [
+ "heapless",
+ "thruput-sdk",
+]
+
+[[package]]
 name = "thruput-macros"
 version = "0.68.0-rc.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -988,6 +1001,28 @@ name = "thruput-syscall"
 version = "0.80.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fd85ca2a340ee7c4b5a4fbf0dcd26055fc07aa9dea86f5319c1caa7a0d3c2201"
+
+[[package]]
+name = "thruput-token-if"
+version = "0.1.85-rc.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f3c88c674eeb53bd61fc84024f581428cc4de0a59aad23fd56f05020a93ef23b"
+dependencies = [
+ "thiserror",
+ "thruput-sdk",
+ "thruput-xdr",
+]
+
+[[package]]
+name = "thruput-token-permit-if"
+version = "0.1.85-rc.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dfbf70e461625bc2d6d2ec542d1561ffb9a140a9d31f2cbef1e261e80e65cfd7"
+dependencies = [
+ "thiserror",
+ "thruput-sdk",
+ "thruput-token-if",
+]
 
 [[package]]
 name = "thruput-trace"
