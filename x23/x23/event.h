@@ -173,29 +173,54 @@ struct WriteBuffer : RefCount {
 
   Errno write(CoroPoll &cp, BorrowedFd fd, Buf buf)
   {
-    writer_->append(std::move(buf));
+    auto ptr = writer_.take();
+    append(ptr, std::move(buf));
+    ptr.reset();
     return flush(cp, fd);
   }
   Errno buffer(CoroPoll &cp, BorrowedFd fd, Buf buf)
   {
     if (auto bufsz = buf.size(); bufsz < kFlushThreshold)
       if (auto ptr = writer_.take(); ptr->nbytes() < kFlushThreshold - bufsz) {
-        ptr->append(std::move(buf));
+        append(ptr, std::move(buf));
         return 0;
       }
     return write(cp, fd, std::move(buf));
   }
   inline Errno flush(CoroPoll &cp, BorrowedFd fd);
 
+  // Bytes appended and not yet taken by the kernel.
+  size_t queued() const noexcept
+  {
+    const size_t taken = taken_.load(std::memory_order_acquire);
+    return appended_.load(std::memory_order_relaxed) - taken;
+  }
+  // Wait until at most limit bytes are queued, or fd fails.
+  Async<Errno> drain(CoroPoll &cp, BorrowedFd fd, size_t limit);
+
 private:
   std::atomic_bool want_write_{false};
   TestLock service_lock_;
   MVar<BufVec> writer_;
+  // Only the writer_ lock holder changes appended_, so it needs no RMW.
+  // The writer bumps taken_ per writev, so it gets its own cache line.
+  std::atomic_size_t appended_{0};
+  alignas(64) std::atomic_size_t taken_{0};
+  // Changes whenever taken_ does, but only while drainers_ counts
+  // coroutines waiting in drain().
+  CoroFutex<std::uint64_t> drained_{0};
+  std::atomic_uint drainers_{0};
   // Only the service lock holder touches work_.  Swapping it with writer_
   // returns the drained batch's capacity to producers.
   BufVec work_;
 
   class Service;
+  void append(MVar<BufVec>::Ptr &writer, Buf buf)
+  {
+    appended_.store(appended_.load(std::memory_order_relaxed) + buf.size(),
+                    std::memory_order_relaxed);
+    writer->append(std::move(buf));
+  }
 };
 
 struct BufHolder {
@@ -543,6 +568,8 @@ public:
   // call this function simultaneously.
   Errno dwrite(BorrowedFd fd, Buf data);
 
+  using CoroPollImpl::get_writer;
+
   // Accept a new connection on a listening file descriptor lfd,
   // suspending the coroutine if no incoming connection is available.
   template<typename Addr = std::nullptr_t>
@@ -690,6 +717,7 @@ private:
     wb_->writer_->swap(wb_->work_);
   }
   Errno write(BufVec &work);
+  void dequeue(size_t n);
   static Detached worker(Service self);
 };
 

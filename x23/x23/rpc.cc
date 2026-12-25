@@ -100,6 +100,12 @@ RpcStreamImpl::reader(SLOC_ARG0)
 {
   using enum msg_type;
   RefPtr<RpcStreamImpl> _r = *this;
+  // Safe to keep: only ~RpcStreamImpl resets fd_ and drops its WriteBuffer.
+  RefPtr<WriteBuffer> out = cp_->get_writer(fd_);
+  if (!out) {
+    fail();
+    co_return;
+  }
   RecvBuf in;
   // Earlier fragments of a multi-fragment record.  We never send
   // these ourselves, but ONC RPC allows them.
@@ -205,6 +211,13 @@ RpcStreamImpl::reader(SLOC_ARG0)
       cb(RecordRef{whole ? whole : in.chunk(), b});
     }
     else if (msg.body.mtype() == CALL) {
+      // Wait while a peer leaves a record's worth of replies unread.
+      // Streams with clients must keep reading replies, so skip it.
+      if (!nclients_ && out->queued() > max_message_size &&
+          co_await out->drain(*cp_, fd_, max_message_size)) {
+        fail();
+        co_return;
+      }
       rpc_msg res;
       if (RpcService *s = srvmap_.lookup(msg, &res)) {
         auto awaitable = s->serve(msg, {b.subspan(hdrbytes), bufend});

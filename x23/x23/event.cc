@@ -34,16 +34,49 @@ Errno
 WriteBuffer::Service::write(BufVec &work)
 {
   tok_ = cp_->write_clear(fd_);
+  const size_t before = work.nbytes();
   auto res = work.write(fd_);
-  if (res) {
-    if (*res != IoResult::kAgain)
-      tok_.reset();
-  }
-  else {
+  // Poison first, so that drain() sees the failure when it wakes.
+  if (!res)
     cp_->poison(fd_);
+  dequeue(before - work.nbytes());
+  if (!res)
     return res.error();
-  }
+  if (*res != IoResult::kAgain)
+    tok_.reset();
   return 0;
+}
+
+void
+WriteBuffer::Service::dequeue(size_t n)
+{
+  wb_->taken_ += n;
+  if (wb_->drainers_) {
+    wb_->drained_.rmw([](auto &gen) { ++gen; });
+    wb_->drained_.broadcast(&cp_->pool_);
+  }
+}
+
+Async<Errno>
+WriteBuffer::drain(CoroPoll &cp, BorrowedFd fd, size_t limit)
+{
+  // Register before reading taken_: a writer that misses us has
+  // already updated it, and poisoned the fd if it gave up.
+  ++drainers_;
+  Defer _done([this] { --drainers_; });
+  for (;;) {
+    auto gen = drained_.load();
+    const size_t taken = taken_;
+    const size_t queued = appended_.load(std::memory_order_relaxed) - taken;
+    if (cp.poisoned(fd))
+      co_return EBADF;
+    if (queued <= limit)
+      co_return 0;
+    // Bytes dwrite delayed have no writer to wake us.
+    if (Errno err = flush(cp, fd))
+      co_return err;
+    co_await drained_.wait(gen);
+  }
 }
 
 Errno
@@ -75,6 +108,7 @@ WriteBuffer::Service::worker(Service self)
   for (;;) {
     while (!work.empty()) {
       if (self.tok_ && co_await self.cp_->write_wait(self.tok_)) {
+        self.dequeue(work.nbytes());
         work.clear();
         co_return;
       }

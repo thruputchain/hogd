@@ -469,6 +469,46 @@ TEST_F(ReaderTest, PoisonStopsBufferedCalls)
   EXPECT_EQ(server.calls_, 1U);
 }
 
+// A peer that sends calls without reading the replies stops getting
+// them served, and is served again once it reads.
+TEST_F(ReaderTest, SlowReaderStopsCalls)
+{
+  constexpr size_t kReply = 64 * 1024;
+  constexpr uint32_t kCalls = 64;
+  struct CountingServer {
+    using rpc_service = blank_rpc_v1;
+    std::atomic<unsigned> calls_{0};
+
+    void null() {}
+    Data echo(Data)
+    {
+      ++calls_;
+      return pattern(kReply, 7);
+    }
+  };
+
+  Pair p;
+  CountingServer server;
+  {
+    auto stream = rpc_stream(cp_, p.stream_fd);
+    stream->max_message_size = 4 * kReply;
+    stream->server(&server);
+  }
+
+  Buf calls;
+  for (uint32_t i = 0; i < kCalls; ++i)
+    append(&calls, echo_call(i + 1, Data{}));
+  ASSERT_TRUE(fullwrite(p.peer, calls));
+  std::this_thread::sleep_for(std::chrono::milliseconds{500});
+  EXPECT_LT(server.calls_, kCalls);
+
+  for (uint32_t i = 0; i < kCalls; ++i) {
+    auto [xid, data] = read_echo_reply(p.peer);
+    EXPECT_EQ(xid, i + 1);
+    EXPECT_EQ(data, pattern(kReply, 7));
+  }
+}
+
 // Replies are only flushed when the reader goes back to the kernel for
 // input.  Once a large record has grown the reader's chunk, a single
 // read must still not take in so much that the reply to a small call
