@@ -15,7 +15,6 @@
 #include <optional>
 #include <set>
 #include <span>
-#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <sys/socket.h>
@@ -92,23 +91,27 @@ constexpr std::size_t kMaxDataDirMetadataBytes = 256 * 1024;
 constexpr int kMetadataTempOpenFlags =
     O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC; // NOLINT(misc-include-cleaner)
 
-void
+std::expected<void, std::string>
 maybe_inject_post_executor_failure()
 {
   const char *value =
       std::getenv("HOG_DEVNODE_TEST_THROW_AFTER_EXECUTOR_START");
   if (value != nullptr && std::string_view(value) == "1") {
-    throw std::runtime_error("injected hog-devnode constructor failure");
+    return std::unexpected<std::string>(
+        "injected hog-devnode constructor failure");
   }
+  return {};
 }
 
-void
+std::expected<void, std::string>
 maybe_inject_post_genesis_failure()
 {
   const char *value = std::getenv("HOG_DEVNODE_TEST_THROW_AFTER_GENESIS_LOAD");
   if (value != nullptr && std::string_view(value) == "1") {
-    throw std::runtime_error("injected hog-devnode post-genesis failure");
+    return std::unexpected<std::string>(
+        "injected hog-devnode post-genesis failure");
   }
+  return {};
 }
 
 bool
@@ -116,26 +119,6 @@ withhold_indexer_pull_for_test()
 {
   const char *value = std::getenv("HOG_DEVNODE_TEST_WITHHOLD_INDEXER_PULL");
   return value != nullptr && std::string_view(value) == "1";
-}
-
-template<typename T>
-T
-require_io(ErrnoStatus<T> status, std::string_view operation)
-{
-  if (!status.has_value()) {
-    throw std::runtime_error(
-        std::format("{} failed: {}", operation, status.error()));
-  }
-  return std::move(*status);
-}
-
-void
-require_io(ErrnoStatus<void> status, std::string_view operation)
-{
-  if (!status.has_value()) {
-    throw std::runtime_error(
-        std::format("{} failed: {}", operation, status.error()));
-  }
 }
 
 std::filesystem::path
@@ -486,33 +469,50 @@ preflight_data_dir_metadata(
   return require_matching_bootstrap_config(*persisted_config, requested_config);
 }
 
-void
+std::expected<void, std::string>
 write_metadata_atomically(std::filesystem::path const &path,
                           std::string_view bytes)
 {
-  Directory dir = require_io(Directory::open(path.parent_path().string(),
-                                             /*create=*/false),
-                             "open hog-devnode data metadata directory");
+  ErrnoStatus<Directory> dir =
+      Directory::open(path.parent_path().string(), /*create=*/false);
+  if (!dir) {
+    return io_error("open hog-devnode data metadata directory", dir.error());
+  }
   const std::string filename = path.filename().string();
   const std::string tmp_filename = std::format("{}.tmp", filename);
-  Defer cleanup_tmp([&] { std::ignore = dir.unlink(tmp_filename); });
-  File file = require_io(dir.openat(tmp_filename, kMetadataTempOpenFlags, 0600),
-                         "open hog-devnode data metadata temp file");
+  Defer cleanup_tmp([&] { std::ignore = dir->unlink(tmp_filename); });
+  ErrnoStatus<File> file =
+      dir->openat(tmp_filename, kMetadataTempOpenFlags, 0600);
+  if (!file) {
+    return io_error("open hog-devnode data metadata temp file", file.error());
+  }
   std::span<const std::byte> remaining =
       std::as_bytes(std::span(bytes.data(), bytes.size()));
   while (!remaining.empty()) {
-    std::size_t count = require_io(file.write(remaining),
-                                   "write hog-devnode data metadata temp file");
-    if (count == 0) {
-      throw std::runtime_error("write hog-devnode data metadata wrote 0 bytes");
+    ErrnoStatus<std::size_t> count = file->write(remaining);
+    if (!count) {
+      return io_error("write hog-devnode data metadata temp file",
+                      count.error());
     }
-    remaining = remaining.subspan(count);
+    CHECK_NE(*count, 0U);
+    remaining = remaining.subspan(*count);
   }
-  require_io(file.sync(), "fsync hog-devnode data metadata temp file");
-  require_io(file.close(), "close hog-devnode data metadata temp file");
-  require_io(dir.rename(tmp_filename, filename),
-             "rename hog-devnode data metadata");
-  require_io(dir.sync(), "fsync hog-devnode data metadata directory");
+  if (auto synced = file->sync(); !synced) {
+    return io_error("fsync hog-devnode data metadata temp file",
+                    synced.error());
+  }
+  if (auto closed = file->close(); !closed) {
+    return io_error("close hog-devnode data metadata temp file",
+                    closed.error());
+  }
+  if (auto moved = dir->rename(tmp_filename, filename); !moved) {
+    return io_error("rename hog-devnode data metadata", moved.error());
+  }
+  if (auto synced = dir->sync(); !synced) {
+    return io_error("fsync hog-devnode data metadata directory",
+                    synced.error());
+  }
+  return {};
 }
 
 std::string
@@ -552,8 +552,7 @@ run_ramdb_open(std::size_t ramdb_bytes, Fn &&fn)
 } // namespace
 
 HogDevnodeNode::HogDevnodeNode(
-    std::string bind_host, std::uint16_t requested_scheduler_port,
-    HogDevnodeDirectories directories, HogDbDAO db,
+    std::string bind_host, HogDevnodeDirectories directories,
     LocalBootstrapConfig bootstrap_config,
     std::optional<std::filesystem::path> const &data_dir,
     NetworkHash network_hash)
@@ -562,156 +561,194 @@ HogDevnodeNode::HogDevnodeNode(
     dirs_(std::move(directories)), event_ctx_(dirs_.event.directory()),
     event_sched_server_(event_ctx_), event_exec_server_(event_ctx_),
     event_indexer_server_(event_ctx_)
+{}
+
+std::expected<std::unique_ptr<HogDevnodeNode>, std::string>
+HogDevnodeNode::start(std::string bind_host,
+                      std::uint16_t requested_scheduler_port,
+                      HogDevnodeDirectories directories, HogDbDAO db,
+                      LocalBootstrapConfig bootstrap_config,
+                      std::optional<std::filesystem::path> const &data_dir,
+                      NetworkHash network_hash)
 {
-  try {
-    // A composed devnode exclusively owns the process-wide registration
-    // namespace, so discard stale in-process state before startup.
-    Registration::registration().clear();
-
-    // Genesis bootstrap payloads can be larger than the transport default.
-    mempool_coord_server_->max_message_size_ = kDevRpcMaxMessageSize;
-    mempool_gateway_server_->max_message_size_ = kDevRpcMaxMessageSize;
-    mempool_auth_server_->max_message_size_ = kDevRpcMaxMessageSize;
-
-    // Start the mempool RPC servers. All of the subsystems register with the
-    // mempool, so the mempool RPC servers need to start first.
-    sched_db_server_.start_server(make_bind_host_port(bind_host_, /*port=*/0));
-    sched_event_server_.start_server(
-        make_bind_host_port(bind_host_, /*port=*/0));
-    sched_exec_server_.start_server(
-        make_bind_host_port(bind_host_, /*port=*/0));
-    // The scheduler port is the one the user picks, so it is the one that can
-    // be taken. Throw instead of letting bind_server exit, so a busy port
-    // unwinds through hog-devnode's "failed before readiness" cleanup.
-    const auto scheduler_addr =
-        make_bind_host_port(bind_host_, requested_scheduler_port);
-    auto scheduler = mempool_coord_server_.try_bind_server(scheduler_addr);
-    if (!scheduler)
-      scheduler.error().raise("listen on {}", scheduler_addr);
-    mempool_coord_server_.start_accepting(std::move(scheduler->second));
-    mempool_gateway_server_.start_server(
-        make_bind_host_port(bind_host_, /*port=*/0));
-    mempool_auth_server_->start_server(
-        make_bind_host_port(bind_host_, /*port=*/0));
-
-    auto sched_db_client_res =
-        create_client<SchedDb1>(bind_host_, sched_db_server_.port())();
-    if (!sched_db_client_res) {
-      panic("devnode connect to sched_db failed: {}",
-            sched_db_client_res.error().error_code().message());
-    }
-    auto sched_db_client =
-        std::make_unique<sched_db_client_t>(std::move(*sched_db_client_res));
-    init_db_backend(std::move(db), std::move(sched_db_client));
-
-    // [db_executor_server_] handles RPCs from the executor.
-    db_executor_server_ = std::make_unique<HogDbExecutorServer>(*ctx_);
-    db_executor_server_->start_server(
-        make_bind_host_port(bind_host_, /*port=*/0));
-    // [db_scheduler_server_] handles RPCs from the mempool.
-    db_scheduler_server_ = std::make_unique<HogDbSchedServer>(*ctx_);
-    (*db_scheduler_server_)->max_message_size_ = kDevRpcMaxMessageSize;
-    db_scheduler_server_->start_server(make_bind_host_port(bind_host_,
-                                                           /*port=*/0));
-    db_auth_server_ = std::make_unique<HogDbAuthServer>(*ctx_);
-    db_auth_server_->start_server(make_bind_host_port(bind_host_, /*port=*/0));
-    // Read-only state reads served to the public RPC gateway over x23.
-    db_gateway_server_ = std::make_unique<HogDbGatewayServer>(*ctx_);
-    db_gateway_server_->start_server(
-        make_bind_host_port(bind_host_, /*port=*/0));
-
-    std::string dbauth_address =
-        format_advertised_address(bind_host_, db_auth_server_->port());
-    auto dbauth_res = make_dbauth_client(dbauth_address)();
-    if (!dbauth_res) {
-      panic("devnode connect to dbauth failed: {}",
-            dbauth_res.error().error_code().message());
-    }
-    dbauth_client_t dbauth_client = std::move(*dbauth_res);
-    auth_server_ =
-        std::make_unique<AuthServer>(std::move(dbauth_client), network_hash_);
-
-    auth_db_server_->max_message_size_ = kDevRpcMaxMessageSize;
-    auth_mempool_server_->max_message_size_ = kDevRpcMaxMessageSize;
-    auth_db_server_.start_server(make_bind_host_port(bind_host_, /*port=*/0));
-    auth_mempool_server_.start_server(make_bind_host_port(bind_host_,
-                                                          /*port=*/0));
-    auth_db_server_->impl()->set_auth_server(*auth_server_);
-    auth_mempool_server_->impl()->set_auth_server(*auth_server_);
-
-    event_sched_server_.max_message_size_ = kEventSchedulerRpcMaxMessageSize;
-    event_exec_server_.max_message_size_ = kDevRpcMaxMessageSize;
-    event_indexer_server_.max_message_size_ = kIndexerRpcMaxMessageSize;
-    event_sched_server_.start_server(make_bind_host_port(bind_host_,
-                                                         /*port=*/0));
-    event_exec_server_.start_server(make_bind_host_port(bind_host_,
-                                                        /*port=*/0));
-    event_indexer_server_.start_server(make_bind_host_port(bind_host_,
-                                                           /*port=*/0));
-
-    view_gateway_server_ = std::make_unique<ViewGatewayServer>(
-        format_advertised_address(bind_host_, db_executor_server_->port()),
-        bind_host_, event_exec_server_.port(), View::Traces::kIncluded);
-    view_gateway_server_->start_server(make_bind_host_port(bind_host_,
-                                                           /*port=*/0));
-
-    init_indexer_backend();
-    if (recovered_existing_chain_) {
-      auto origin =
-          event_ctx_.indexer_outbox_store().load_current_epoch_origin();
-      if (!origin) {
-        throw std::runtime_error(
-            "failed to inspect recovered event outbox epoch origin");
-      }
-      if (!*origin) {
-        throw std::runtime_error(
-            "recovered devnode chain has no durable outbox origin; clean chain "
-            "rollout required");
-      }
-      reconcile_event_outbox_with_recovered_tip();
-      validate_event_outbox_against_recovered_tip();
-    }
-    reconcile_indexer_with_recovered_tip();
-    start_indexer_servers();
-
-    // We start the executor server in [register_executor_with_mempool()].
-
-    // Start the fake coordinator. The real coordinator lives in chuckd, but
-    // hog-devnode only needs the scheduler back-channel that the mempool
-    // requires during startup.
-    coordinator_sched_server_->max_message_size_ = kDevRpcMaxMessageSize;
-    coordinator_sched_server_.start_server(make_bind_host_port(bind_host_,
-                                                               /*port=*/0));
-
-    // Now have all of the subsystems register themselves with the mempool.
-    register_db_with_mempool();
-    register_auth_with_mempool();
-    register_coordinator_with_mempool()();
-    if (recovered_existing_chain_) {
-      register_event_with_mempool();
-      start_indexer_pull();
-      register_executor_with_mempool();
-      maybe_inject_post_executor_failure();
-      load_recovered_bootstrap_metadata(bootstrap_config_);
-    }
-    else {
-      write_data_dir_metadata();
-      materialize_bootstrap_accounts(bootstrap_config_)();
-    }
-  } catch (...) {
-    prepare_for_failed_construction();
-    throw;
+  // A node that fails to start is destroyed here, and its destructor runs the
+  // failed-start cleanup.
+  std::unique_ptr<HogDevnodeNode> node(
+      new HogDevnodeNode(std::move(bind_host), std::move(directories),
+                         std::move(bootstrap_config), data_dir, network_hash));
+  if (auto started =
+          node->start_services(requested_scheduler_port, std::move(db));
+      !started) {
+    return std::unexpected(std::move(started.error()));
   }
+  node->started_ = true;
+  return node;
+}
+
+std::expected<void, std::string>
+HogDevnodeNode::start_services(std::uint16_t requested_scheduler_port,
+                               HogDbDAO db)
+{
+  // A composed devnode exclusively owns the process-wide registration
+  // namespace, so discard stale in-process state before startup.
+  Registration::registration().clear();
+
+  // Genesis bootstrap payloads can be larger than the transport default.
+  mempool_coord_server_->max_message_size_ = kDevRpcMaxMessageSize;
+  mempool_gateway_server_->max_message_size_ = kDevRpcMaxMessageSize;
+  mempool_auth_server_->max_message_size_ = kDevRpcMaxMessageSize;
+
+  // Start the mempool RPC servers. All of the subsystems register with the
+  // mempool, so the mempool RPC servers need to start first.
+  sched_db_server_.start_server(make_bind_host_port(bind_host_, /*port=*/0));
+  sched_event_server_.start_server(make_bind_host_port(bind_host_, /*port=*/0));
+  sched_exec_server_.start_server(make_bind_host_port(bind_host_, /*port=*/0));
+  // The scheduler port is the one the user picks, so it is the one that can
+  // be taken. Return instead of letting bind_server exit, so a busy port goes
+  // through hog-devnode's "failed before readiness" cleanup.
+  const auto scheduler_addr =
+      make_bind_host_port(bind_host_, requested_scheduler_port);
+  auto scheduler = mempool_coord_server_.try_bind_server(scheduler_addr);
+  if (!scheduler) {
+    return std::unexpected(
+        std::format("listen on {}: {}", scheduler_addr,
+                    scheduler.error().error_code().message()));
+  }
+  mempool_coord_server_.start_accepting(std::move(scheduler->second));
+  mempool_gateway_server_.start_server(
+      make_bind_host_port(bind_host_, /*port=*/0));
+  mempool_auth_server_->start_server(
+      make_bind_host_port(bind_host_, /*port=*/0));
+
+  auto sched_db_client_res =
+      create_client<SchedDb1>(bind_host_, sched_db_server_.port())();
+  if (!sched_db_client_res) {
+    panic("devnode connect to sched_db failed: {}",
+          sched_db_client_res.error().error_code().message());
+  }
+  auto sched_db_client =
+      std::make_unique<sched_db_client_t>(std::move(*sched_db_client_res));
+  if (auto initialized =
+          init_db_backend(std::move(db), std::move(sched_db_client));
+      !initialized) {
+    return std::unexpected(std::move(initialized.error()));
+  }
+
+  // [db_executor_server_] handles RPCs from the executor.
+  db_executor_server_ = std::make_unique<HogDbExecutorServer>(*ctx_);
+  db_executor_server_->start_server(
+      make_bind_host_port(bind_host_, /*port=*/0));
+  // [db_scheduler_server_] handles RPCs from the mempool.
+  db_scheduler_server_ = std::make_unique<HogDbSchedServer>(*ctx_);
+  (*db_scheduler_server_)->max_message_size_ = kDevRpcMaxMessageSize;
+  db_scheduler_server_->start_server(make_bind_host_port(bind_host_,
+                                                         /*port=*/0));
+  db_auth_server_ = std::make_unique<HogDbAuthServer>(*ctx_);
+  db_auth_server_->start_server(make_bind_host_port(bind_host_, /*port=*/0));
+  // Read-only state reads served to the public RPC gateway over x23.
+  db_gateway_server_ = std::make_unique<HogDbGatewayServer>(*ctx_);
+  db_gateway_server_->start_server(make_bind_host_port(bind_host_, /*port=*/0));
+
+  std::string dbauth_address =
+      format_advertised_address(bind_host_, db_auth_server_->port());
+  auto dbauth_res = make_dbauth_client(dbauth_address)();
+  if (!dbauth_res) {
+    panic("devnode connect to dbauth failed: {}",
+          dbauth_res.error().error_code().message());
+  }
+  dbauth_client_t dbauth_client = std::move(*dbauth_res);
+  auth_server_ =
+      std::make_unique<AuthServer>(std::move(dbauth_client), network_hash_);
+
+  auth_db_server_->max_message_size_ = kDevRpcMaxMessageSize;
+  auth_mempool_server_->max_message_size_ = kDevRpcMaxMessageSize;
+  auth_db_server_.start_server(make_bind_host_port(bind_host_, /*port=*/0));
+  auth_mempool_server_.start_server(make_bind_host_port(bind_host_,
+                                                        /*port=*/0));
+  auth_db_server_->impl()->set_auth_server(*auth_server_);
+  auth_mempool_server_->impl()->set_auth_server(*auth_server_);
+
+  event_sched_server_.max_message_size_ = kEventSchedulerRpcMaxMessageSize;
+  event_exec_server_.max_message_size_ = kDevRpcMaxMessageSize;
+  event_indexer_server_.max_message_size_ = kIndexerRpcMaxMessageSize;
+  event_sched_server_.start_server(make_bind_host_port(bind_host_,
+                                                       /*port=*/0));
+  event_exec_server_.start_server(make_bind_host_port(bind_host_,
+                                                      /*port=*/0));
+  event_indexer_server_.start_server(make_bind_host_port(bind_host_,
+                                                         /*port=*/0));
+
+  view_gateway_server_ = std::make_unique<ViewGatewayServer>(
+      format_advertised_address(bind_host_, db_executor_server_->port()),
+      bind_host_, event_exec_server_.port(), View::Traces::kIncluded);
+  view_gateway_server_->start_server(make_bind_host_port(bind_host_,
+                                                         /*port=*/0));
+
+  init_indexer_backend();
+  if (recovered_existing_chain_) {
+    auto origin = event_ctx_.indexer_outbox_store().load_current_epoch_origin();
+    if (!origin) {
+      return std::unexpected<std::string>(
+          "failed to inspect recovered event outbox epoch origin");
+    }
+    if (!*origin) {
+      return std::unexpected<std::string>(
+          "recovered devnode chain has no durable outbox origin; clean chain "
+          "rollout required");
+    }
+    if (auto reconciled = reconcile_event_outbox_with_recovered_tip();
+        !reconciled) {
+      return std::unexpected(std::move(reconciled.error()));
+    }
+    if (auto valid = validate_event_outbox_against_recovered_tip(); !valid) {
+      return std::unexpected(std::move(valid.error()));
+    }
+  }
+  if (auto reconciled = reconcile_indexer_with_recovered_tip(); !reconciled) {
+    return std::unexpected(std::move(reconciled.error()));
+  }
+  start_indexer_servers();
+
+  // We start the executor server in [register_executor_with_mempool()].
+
+  // Start the fake coordinator. The real coordinator lives in chuckd, but
+  // hog-devnode only needs the scheduler back-channel that the mempool
+  // requires during startup.
+  coordinator_sched_server_->max_message_size_ = kDevRpcMaxMessageSize;
+  coordinator_sched_server_.start_server(make_bind_host_port(bind_host_,
+                                                             /*port=*/0));
+
+  // Now have all of the subsystems register themselves with the mempool.
+  register_db_with_mempool();
+  register_auth_with_mempool();
+  register_coordinator_with_mempool()();
+  if (recovered_existing_chain_) {
+    register_event_with_mempool();
+    start_indexer_pull();
+    register_executor_with_mempool();
+    if (auto injected = maybe_inject_post_executor_failure(); !injected) {
+      return injected;
+    }
+    return load_recovered_bootstrap_metadata(bootstrap_config_);
+  }
+  if (auto written = write_data_dir_metadata(); !written) {
+    return written;
+  }
+  return materialize_bootstrap_accounts(bootstrap_config_)();
 }
 
 HogDevnodeNode::~HogDevnodeNode()
 {
+  if (!started_) {
+    prepare_for_failed_start();
+    return;
+  }
   try {
     // The controller borrows the event endpoint, failure cache, and IndexDB.
     indexer_pull_controller_.reset();
     // Shutdown is intentionally loud while this topology is still mirroring the
     // fragile MempoolTestInfra lifecycle; unexpected exceptions here are bugs.
-    // Note: unlike prepare_for_failed_construction(), we do not need to drain
+    // Note: unlike prepare_for_failed_start(), we do not need to drain
     // [mempool_auth_server_] here. [ctx_.reset()] below tears down the DB's
     // auth-change subscription manager, whose destructor waits for in-flight
     // [authdb_forward_key_changes_chunk] forwards -- and thus the downstream
@@ -752,7 +789,7 @@ HogDevnodeNode::~HogDevnodeNode()
 }
 
 void
-HogDevnodeNode::prepare_for_failed_construction() noexcept
+HogDevnodeNode::prepare_for_failed_start() noexcept
 {
   try {
     indexer_pull_controller_.reset();
@@ -760,21 +797,21 @@ HogDevnodeNode::prepare_for_failed_construction() noexcept
     // the coordinator. First stop callback admission and drain callbacks that
     // already captured coordinator state; this also clears the coordinator's
     // borrowed auth pointer before the server is destroyed. This is also safe
-    // when construction failed before a callback was registered.
+    // when start failed before a callback was registered.
     [](RpcServer<MempoolCoordinatorRpc> &mempool_coord_server)
         -> x23::Async<void> {
       co_await default_threadpool().bg();
       co_await mempool_coord_server.impl()->disconnect_auth_callback();
     }(mempool_coord_server_)();
     mempool_auth_server_.reset();
-    // Mirror ~HogDevnodeNode's scheduler teardown. If construction failed after
-    // the coordinator registered the scheduler (e.g. the post-genesis failure
+    // Mirror ~HogDevnodeNode's scheduler teardown. If start failed after the
+    // coordinator registered the scheduler (e.g. the post-genesis failure
     // injection), the scheduler is running a detached coroutine that sends RPCs
-    // to [db_scheduler_server_]. The member destructors that run after we
-    // rethrow will tear down [db_scheduler_server_], so shut the scheduler down
-    // first or the detached coroutine may send on an invalid file descriptor.
-    // The scheduler is only registered once register_coordinator_with_mempool()
-    // has run, so skip this when construction failed before then.
+    // to [db_scheduler_server_]. The member destructors that run after this
+    // will tear down [db_scheduler_server_], so shut the scheduler down first
+    // or the detached coroutine may send on an invalid file descriptor. The
+    // scheduler is only registered once register_coordinator_with_mempool()
+    // has run, so skip this when start failed before then.
     std::shared_ptr<Scheduler> scheduler =
         mempool_coord_server_.impl()->scheduler();
     if (scheduler != nullptr) {
@@ -817,25 +854,26 @@ HogDevnodeNode::start_indexer_servers()
       make_bind_host_port(bind_host_, /*port=*/0));
 }
 
-void
+std::expected<void, std::string>
 HogDevnodeNode::reconcile_event_outbox_with_recovered_tip()
 {
   const DbTip tip = ctx_->get_tip();
   auto reconciled = event_ctx_.reconcile_outbox_tip(tip.id, tip.value)();
   if (!reconciled) {
-    throw std::runtime_error(
+    return std::unexpected<std::string>(
         "recovered event outbox does not reconcile with HogDB tip");
   }
+  return {};
 }
 
-void
+std::expected<void, std::string>
 HogDevnodeNode::validate_event_outbox_against_recovered_tip() const
 {
   const DbTip tip = ctx_->get_tip();
   const BlockHeight tip_height = tip.value.proposal_header.block_height;
   auto latest = event_ctx_.indexer_outbox_store().latest_committed_record_raw();
   if (!latest) {
-    throw std::runtime_error(
+    return std::unexpected<std::string>(
         "failed to inspect recovered event outbox latest record");
   }
   if (*latest && tip_height != std::numeric_limits<BlockHeight>::max() &&
@@ -843,10 +881,10 @@ HogDevnodeNode::validate_event_outbox_against_recovered_tip() const
       (*latest)->prev_hash == sha256(tip.value)) {
     // Event publication and HogDB commit are concurrent. The event commit is
     // called only after finalization, so this expected crash window is safe.
-    return;
+    return {};
   }
   if (*latest && (*latest)->block_height > tip_height) {
-    throw std::runtime_error(std::format(
+    return std::unexpected(std::format(
         "recovered event outbox latest height {} is ahead of HogDB tip {}",
         (*latest)->block_height, tip_height));
   }
@@ -855,28 +893,29 @@ HogDevnodeNode::validate_event_outbox_against_recovered_tip() const
     auto origin = event_ctx_.indexer_outbox_store().load_current_epoch_origin();
     if (!origin || !*origin || (*origin)->origin.first_height != 1 ||
         (*origin)->origin.first_prev_hash != sha256(tip.value) || *latest) {
-      throw std::runtime_error(
+      return std::unexpected<std::string>(
           "recovered genesis requires an empty outbox prepared at height 1");
     }
-    return;
+    return {};
   }
 
   if (!*latest || (*latest)->block_height != tip_height) {
-    throw std::runtime_error(std::format(
+    return std::unexpected(std::format(
         "recovered event outbox is missing canonical HogDB tip height {}",
         tip_height));
   }
   if ((*latest)->consensus_hash != sha256(tip.value)) {
-    throw std::runtime_error(
+    return std::unexpected<std::string>(
         "recovered event outbox latest consensus does not match HogDB tip");
   }
+  return {};
 }
 
-void
+std::expected<void, std::string>
 HogDevnodeNode::reconcile_indexer_with_recovered_tip()
 {
   if (!recovered_existing_chain_) {
-    return;
+    return {};
   }
 
   const DbTip tip = ctx_->get_tip();
@@ -884,22 +923,23 @@ HogDevnodeNode::reconcile_indexer_with_recovered_tip()
   IndexerStatus<BlockHeight> indexed_height_status =
       indexer_db_->latest_block();
   if (!indexed_height_status) {
-    throw std::runtime_error("failed to read indexer watermark");
+    return std::unexpected<std::string>("failed to read indexer watermark");
   }
   const BlockHeight indexed_height = *indexed_height_status;
   auto latest = event_ctx_.indexer_outbox_store().latest_committed_record_raw();
   if (!latest) {
-    throw std::runtime_error(
+    return std::unexpected<std::string>(
         "failed to inspect recovered event outbox latest record");
   }
   const BlockHeight finalized_height =
       *latest ? std::max(tip_height, (*latest)->block_height) : tip_height;
   if (indexed_height > finalized_height) {
-    throw std::runtime_error(std::format(
+    return std::unexpected(std::format(
         "recovered hog-devnode indexer is ahead of finalized event outbox: "
         "indexed height {}, finalized height {}",
         indexed_height, finalized_height));
   }
+  return {};
 }
 
 void
@@ -914,18 +954,19 @@ HogDevnodeNode::start_indexer_pull()
   indexer_pull_controller_->wait_until_caught_up();
 }
 
-void
+std::expected<void, std::string>
 HogDevnodeNode::write_data_dir_metadata() const
 {
   if (!data_dir_.has_value()) {
-    return;
+    return {};
   }
 
-  write_metadata_atomically(metadata_path(*data_dir_),
-                            build_data_dir_metadata_json(bootstrap_config_));
+  return write_metadata_atomically(metadata_path(*data_dir_),
+                                   build_data_dir_metadata_json(
+                                       bootstrap_config_));
 }
 
-void
+std::expected<void, std::string>
 HogDevnodeNode::load_recovered_bootstrap_metadata(
     LocalBootstrapConfig const &config)
 {
@@ -933,7 +974,7 @@ HogDevnodeNode::load_recovered_bootstrap_metadata(
       build_local_bootstrap_account_artifact(config, network_hash_,
                                              ctx_->get_cost_model());
   if (!artifact) {
-    throw std::runtime_error(artifact.error());
+    return std::unexpected(std::move(artifact.error()));
   }
   genesis_configuration_ = std::move(artifact->genesis_configuration);
   genesis_configuration_.storage_cost_model = ctx_->get_cost_model().to_xdr();
@@ -942,14 +983,14 @@ HogDevnodeNode::load_recovered_bootstrap_metadata(
   genesis_configuration_.network_config = ctx_->get_tip().network_config;
   bootstrap_accounts_ = std::move(artifact->accounts);
   if (ctx_->get_tip().value.proposal_header.block_height == 0) {
-    throw std::runtime_error(
+    return std::unexpected<std::string>(
         "hog-devnode data dir has bootstrap genesis but no initialization "
         "block; reinitialize the data dir");
   }
-  refresh_bootstrap_account_balances();
+  return refresh_bootstrap_account_balances();
 }
 
-x23::Async<void>
+x23::Async<std::expected<void, std::string>>
 HogDevnodeNode::materialize_bootstrap_accounts(
     LocalBootstrapConfig const &config)
 {
@@ -965,7 +1006,7 @@ HogDevnodeNode::materialize_bootstrap_accounts(
       build_local_bootstrap_account_artifact(config, network_hash_,
                                              ctx_->get_cost_model());
   if (!artifact) {
-    throw std::runtime_error(artifact.error());
+    co_return std::unexpected(std::move(artifact.error()));
   }
   genesis_configuration_ = artifact->genesis_configuration;
   const auto genesis_result = client.schedcoord_load_genesis_configuration(
@@ -978,11 +1019,18 @@ HogDevnodeNode::materialize_bootstrap_accounts(
           "fresh data directory.",
           genesis_result);
   }
-  co_await initialize_fresh_event_outbox_origin();
+  if (auto initialized = co_await initialize_fresh_event_outbox_origin();
+      !initialized) {
+    co_return initialized;
+  }
   register_event_with_mempool();
   register_executor_with_mempool();
-  maybe_inject_post_executor_failure();
-  maybe_inject_post_genesis_failure();
+  if (auto injected = maybe_inject_post_executor_failure(); !injected) {
+    co_return injected;
+  }
+  if (auto injected = maybe_inject_post_genesis_failure(); !injected) {
+    co_return injected;
+  }
 
   SignedTransactionBatch batch;
   batch.append_range(artifact->initialization_txs);
@@ -990,11 +1038,10 @@ HogDevnodeNode::materialize_bootstrap_accounts(
   start_indexer_pull();
 
   bootstrap_accounts_ = std::move(artifact->accounts);
-  refresh_bootstrap_account_balances();
-  co_return;
+  co_return refresh_bootstrap_account_balances();
 }
 
-x23::Async<void>
+x23::Async<std::expected<void, std::string>>
 HogDevnodeNode::initialize_fresh_event_outbox_origin()
 {
   const DbTip genesis_tip = ctx_->get_tip();
@@ -1003,11 +1050,11 @@ HogDevnodeNode::initialize_fresh_event_outbox_origin()
       co_await event_ctx_.indexer_outbox_store()
           .initialize_current_epoch_origin(1, sha256(genesis_tip.value));
   if (!initialized) {
-    throw std::runtime_error(
+    co_return std::unexpected(
         std::format("failed to initialize fresh devnode outbox origin: {}",
                     initialized.error()));
   }
-  co_return;
+  co_return std::expected<void, std::string>{};
 }
 
 void
@@ -1026,7 +1073,7 @@ HogDevnodeNode::commit_initialization_batch(SignedTransactionBatch const &txs)
   GenesisBlock::execute_and_commit(client, tip.db_tip(), txs);
 }
 
-void
+std::expected<void, std::string>
 HogDevnodeNode::refresh_bootstrap_account_balances()
 {
   for (BootstrapAccountMetadata &account : bootstrap_accounts_) {
@@ -1036,18 +1083,19 @@ HogDevnodeNode::refresh_bootstrap_account_balances()
     HogDbStatus<int128_t> balance =
         ctx_->get_db().read_address_balance(account.address);
     if (!balance.has_value()) {
-      throw std::runtime_error(
+      return std::unexpected<std::string>(
           "bootstrap account metadata does not match recovered chain: missing "
           "balance");
     }
     if (*balance < 0 ||
         std::cmp_greater(*balance, std::numeric_limits<std::uint64_t>::max())) {
-      throw std::runtime_error(
+      return std::unexpected<std::string>(
           "bootstrap account metadata does not match recovered chain: invalid "
           "balance");
     }
     account.storage_tokens = static_cast<std::uint64_t>(*balance);
   }
+  return {};
 }
 
 std::expected<HogDbDAO, std::string>
@@ -1122,7 +1170,7 @@ HogDevnodeNode::open_storage(
   return db;
 }
 
-void
+std::expected<void, std::string>
 HogDevnodeNode::init_db_backend(
     HogDbDAO db, std::unique_ptr<sched_db_client_t> sched_db_client)
 {
@@ -1145,10 +1193,11 @@ HogDevnodeNode::init_db_backend(
   HogDbStatus<void> reconciled = reconcile_startup_native_token_ages(
       ctx_->get_db(), ctx_->get_tip().value.proposal_header.block_height);
   if (!reconciled.has_value()) {
-    throw std::runtime_error(
+    return std::unexpected(
         std::format("failed to reconcile startup native-token ages: {}",
                     reconciled.error()));
   }
+  return {};
 }
 
 void

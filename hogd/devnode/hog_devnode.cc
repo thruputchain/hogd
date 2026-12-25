@@ -16,6 +16,7 @@
 #include <expected>
 #include <filesystem>
 #include <format>
+#include <memory>
 #include <optional>
 #include <print>
 // NOLINTNEXTLINE(modernize-deprecated-headers)
@@ -179,10 +180,16 @@ hog_devnode_init(std::string listen_host,
 
   std::chrono::steady_clock::time_point teardown_started;
   {
-    HogDevnodeNode node(std::move(listen_host), requested_scheduler_port,
-                        std::move(*directories), std::move(*db),
-                        bootstrap_config, data_dir, runtime_network_hash);
-    if (auto ready = emit_readiness(node, readiness_sink, runtime_network_hash);
+    std::expected<std::unique_ptr<HogDevnodeNode>, std::string> node =
+        HogDevnodeNode::start(std::move(listen_host), requested_scheduler_port,
+                              std::move(*directories), std::move(*db),
+                              bootstrap_config, data_dir, runtime_network_hash);
+    if (!node) {
+      error("hog-devnode failed before readiness: {}", node.error());
+      return EXIT_FAILURE;
+    }
+    if (auto ready =
+            emit_readiness(**node, readiness_sink, runtime_network_hash);
         !ready) {
       error("hog-devnode failed before readiness: {}", ready.error());
       return EXIT_FAILURE;
