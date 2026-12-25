@@ -1,6 +1,7 @@
 #pragma once
 
 #include "types.hh"
+#include <expected>
 #include <filesystem>
 #include <string>
 
@@ -16,7 +17,7 @@ struct RuntimeManifestPointer {
 
 std::string format_manifest_hash(SHA256Hash const &hash);
 
-RuntimeManifestPointer
+std::expected<RuntimeManifestPointer, std::string>
 write_hog_devnode_runtime_manifest(HogDevnodeNode const &node,
                                    NetworkHash const &network_hash);
 
