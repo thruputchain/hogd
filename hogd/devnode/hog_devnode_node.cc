@@ -370,8 +370,11 @@ parse_data_dir_metadata(std::string_view bytes)
         throw std::runtime_error("data metadata network override must be a "
                                  "non-negative integer or decimal string");
       }
-      add_local_network_config_override(config.network_config_overrides,
-                                        std::format("{}={}", name, raw));
+      if (auto added = add_local_network_config_override(
+              config.network_config_overrides, std::format("{}={}", name, raw));
+          !added) {
+        throw std::runtime_error(added.error());
+      }
     }
   }
   return config;
@@ -944,15 +947,18 @@ void
 HogDevnodeNode::load_recovered_bootstrap_metadata(
     LocalBootstrapConfig const &config)
 {
-  BootstrapAccountArtifact artifact =
+  std::expected<BootstrapAccountArtifact, std::string> artifact =
       build_local_bootstrap_account_artifact(config, network_hash_,
                                              ctx_->get_cost_model());
-  genesis_configuration_ = std::move(artifact.genesis_configuration);
+  if (!artifact) {
+    throw std::runtime_error(artifact.error());
+  }
+  genesis_configuration_ = std::move(artifact->genesis_configuration);
   genesis_configuration_.storage_cost_model = ctx_->get_cost_model().to_xdr();
   // The chain keeps the network config it was created with, which can differ
   // from this build's stock config.
   genesis_configuration_.network_config = ctx_->get_tip().network_config;
-  bootstrap_accounts_ = std::move(artifact.accounts);
+  bootstrap_accounts_ = std::move(artifact->accounts);
   if (ctx_->get_tip().value.proposal_header.block_height == 0) {
     throw std::runtime_error(
         "hog-devnode data dir has bootstrap genesis but no initialization "
@@ -973,12 +979,15 @@ HogDevnodeNode::materialize_bootstrap_accounts(
           client_res.error().error_code().message());
   }
   auto client = std::move(*client_res);
-  BootstrapAccountArtifact artifact =
+  std::expected<BootstrapAccountArtifact, std::string> artifact =
       build_local_bootstrap_account_artifact(config, network_hash_,
                                              ctx_->get_cost_model());
-  genesis_configuration_ = artifact.genesis_configuration;
+  if (!artifact) {
+    throw std::runtime_error(artifact.error());
+  }
+  genesis_configuration_ = artifact->genesis_configuration;
   const auto genesis_result = client.schedcoord_load_genesis_configuration(
-      std::move(artifact.genesis_configuration))();
+      std::move(artifact->genesis_configuration))();
   if (genesis_result != DbSchedResult::DbSchedResultOK) {
     panic("devnode could not load the genesis configuration: {}. A "
           "--network-config override is likely outside the bounds this build "
@@ -994,11 +1003,11 @@ HogDevnodeNode::materialize_bootstrap_accounts(
   maybe_inject_post_genesis_failure();
 
   SignedTransactionBatch batch;
-  batch.append_range(artifact.initialization_txs);
+  batch.append_range(artifact->initialization_txs);
   commit_initialization_batch(batch);
   start_indexer_pull();
 
-  bootstrap_accounts_ = std::move(artifact.accounts);
+  bootstrap_accounts_ = std::move(artifact->accounts);
   refresh_bootstrap_account_balances();
   co_return;
 }
