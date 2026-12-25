@@ -18,6 +18,7 @@
 #include <thread>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 #include <x23/async.h>
 #include <x23/cleanup.h>
@@ -95,7 +96,7 @@ public:
     }
     return ret;
   }
-  void reset() { t_.store(nullptr); }
+  RefPtr<T> reset() { return t_.exchange(nullptr); }
 
 private:
   AtomicRefPtr<T> t_;
@@ -167,6 +168,8 @@ struct WriteBuffer : RefCount {
   static constexpr bool kAllowRefPtrConversion = true;
   static constexpr size_t kFlushThreshold = ReadBuffer::kStructSize;
 
+  ~WriteBuffer();
+
   // This is true if we are waiting for a read, in which case don't
   // buffer writes.
   std::atomic_bool waiting_for_read_{false};
@@ -194,8 +197,13 @@ private:
   // Only the service lock holder touches work_.  Swapping it with writer_
   // returns the drained batch's capacity to producers.
   BufVec work_;
+  // Set by CoroPollImpl::close(): reset and close this fd once the last
+  // reference (a write worker's) is dropped.
+  RefPtr<DestroyInhibit> close_cp_{nullptr};
+  UniqueFd close_fd_;
 
   class Service;
+  friend class CoroPollImpl;
 };
 
 struct BufHolder {
@@ -204,10 +212,10 @@ struct BufHolder {
 
   auto reader() { return reader_.get(); }
   auto writer() { return writer_.get(); }
-  auto buf_clear()
+  RefPtr<WriteBuffer> buf_clear()
   {
     reader_.reset();
-    writer_.reset();
+    return writer_.reset();
   }
 };
 
@@ -314,15 +322,12 @@ public:
   // required to remove any epoll events.  If you don't call reset,
   // there could still be epoll events registered, or if you called
   // poison(), the file descriptor number could still be poisoned when
-  // it is recycled by another socket.
-  void reset(BorrowedFd fd);
+  // it is recycled by another socket.  Returns the fd's WriteBuffer, if any.
+  RefPtr<WriteBuffer> reset(BorrowedFd fd);
 
-  // Reset and close a file descriptor
-  void close(BorrowedFd fd)
-  {
-    reset(fd);
-    ::close(fd.get());
-  }
+  // Reset and close fd; required if it ever had awrite() or dwrite() data,
+  // since a write worker still holding its WriteBuffer closes it when done.
+  void close(BorrowedFd fd);
 
   // The generation number (if non-zero) changes every time a file
   // descriptor is recycled.  If a file descriptor is in a reset state
@@ -371,6 +376,9 @@ protected:
 
 private:
   std::stop_source ss_;
+  // Fds closed after ~CoroPoll's reset() dropped their WriteBuffers.
+  // Closing them only once the pool drains keeps workers off them.
+  MVar<std::vector<UniqueFd>> shutdown_fds_;
   void clear(BorrowedFd fd, bool write);
   void setcb(BorrowedFd fd, bool write, WorkItem h);
 

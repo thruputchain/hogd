@@ -33,7 +33,7 @@ RpcStreamImpl::RpcStreamImpl(CoroPoll &cp, UniqueFd fd)
 
 RpcStreamImpl::~RpcStreamImpl()
 {
-  cp_->reset(fd_);
+  cp_->close(fd_.release());
 }
 
 void

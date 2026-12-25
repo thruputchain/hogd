@@ -88,6 +88,28 @@ WriteBuffer::Service::worker(Service self)
   }
 }
 
+WriteBuffer::~WriteBuffer()
+{
+  if (close_fd_)
+    static_cast<CoroPollImpl *>(close_cp_.get())->reset(close_fd_);
+}
+
+void
+CoroPollImpl::close(BorrowedFd fd)
+{
+  UniqueFd ufd(fd.get());
+  // Until the worker is done, keep the fd number from being recycled,
+  // and poison it so the worker stops at its next write_wait.
+  auto w = reset(fd);
+  if (w && w->refcount() > 1) {
+    poison(fd);
+    w->close_cp_ = *this;
+    w->close_fd_ = std::move(ufd);
+  }
+  else if (!w && stop_requested())
+    shutdown_fds_.take()->push_back(std::move(ufd));
+}
+
 } // namespace detail
 
 CoroPoll::CoroPoll(ThreadPool &pool) : CoroPoll(pool, no_loop_thread{})

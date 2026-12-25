@@ -216,12 +216,14 @@ CoroPollImpl::poison(BorrowedFd fd, uint64_t genno)
   pool_.go(std::move(work));
 }
 
-void
+RefPtr<WriteBuffer>
 CoroPollImpl::reset(BorrowedFd fd)
 {
+  RefPtr<WriteBuffer> w{nullptr};
   auto ptr = state_.take();
   if (auto it = ptr->find(fd.get()); it != ptr->end()) {
     auto work = report_badfd(it->second);
+    w = it->second.buf_clear();
     ptr->erase(it);
     // Note we must always wake, even when the events are not empty
     // and no stop is requested.  The reason is that poll keeps a
@@ -233,6 +235,7 @@ CoroPollImpl::reset(BorrowedFd fd)
     ptr.reset();
     pool_.go(std::move(work));
   }
+  return w;
 }
 
 uint64_t
