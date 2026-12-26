@@ -836,8 +836,9 @@ struct SerializationSizer {
 
 // Length errors leave the output unchanged. Allocation failures still throw;
 // invalid union state is a programmer error. Custom serializers run twice.
+// Keep fresh destinations visible through the allocation path.
 template<size_t N>
-[[nodiscard]] inline XdrStatus<void>
+[[nodiscard, gnu::always_inline]] inline XdrStatus<void>
 try_serialize_to(Vec<uint8_t, N> *bufp, const is_xdr_serializable auto &...x)
 {
   detail::SerializationSizer size{bufp->max_size() - bufp->size()};
@@ -868,7 +869,7 @@ serialize_to(Buf *bufp, const is_xdr_serializable auto &x)
     throw XdrLengthError("{}", status.error());
 }
 
-inline Buf
+[[gnu::always_inline]] inline Buf
 serialize(const is_xdr_serializable auto &...x)
 {
   Buf ret;
