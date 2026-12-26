@@ -124,6 +124,13 @@ public:
   constexpr static SerializationFormat kSerializationFormat =
       ContractTrait::kSerializationFormat;
 
+  template<StringLiteral Name>
+  using args_t =
+      typename detail::CalldataArgs<signature<kLookupIndex<Name>>>::args_t;
+  template<StringLiteral Name>
+  using return_t =
+      typename detail::CalldataArgs<signature<kLookupIndex<Name>>>::return_t;
+
   // Loads the contract's compiled RV32 artifact (<name>.rv32a, derived from
   // kRv32File) as a kRv32 contract.
   static std::shared_ptr<Contract> load_rv32() requires requires {
@@ -157,14 +164,10 @@ public:
   }
 
   template<StringLiteral Name, typename... Args>
-  static Calldata make_calldata(Args const &...args) requires (
-      std::same_as<
-          std::tuple<Args...>,
-          typename detail::CalldataArgs<signature<kLookupIndex<Name>>>::args_t>)
+  static Calldata make_calldata(Args const &...args)
+      requires (std::same_as<std::tuple<Args...>, args_t<Name>>)
   {
-    using args_t =
-        typename detail::CalldataArgs<signature<kLookupIndex<Name>>>::args_t;
-    return make_encoding(args_t{args...});
+    return make_encoding(args_t<Name>{args...});
   }
 
   // An invocation of the named entrypoint of the contract at
@@ -187,8 +190,7 @@ public:
   static auto decode_return(std::span<const std::byte> data,
                             bool manually_reverted)
   {
-    using return_type =
-        typename detail::CalldataArgs<signature<kLookupIndex<Name>>>::return_t;
+    using return_type = return_t<Name>;
     return [data, manually_reverted] -> std::optional<return_type> {
       if constexpr (is_contract_result_type<return_type>) {
         if (manually_reverted) {
@@ -227,13 +229,6 @@ public:
       }
     }();
   }
-
-  template<StringLiteral Name>
-  using args_t =
-      typename detail::CalldataArgs<signature<kLookupIndex<Name>>>::args_t;
-  template<StringLiteral Name>
-  using return_t =
-      typename detail::CalldataArgs<signature<kLookupIndex<Name>>>::return_t;
 
 private:
   template<typename... Args>
