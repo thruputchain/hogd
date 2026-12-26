@@ -700,6 +700,14 @@ struct SerializationSizer {
   [[gnu::noinline]] static XdrStatus<size_t>
   opaque_elements_size(std::span<const X> r, size_t limit)
   {
+    if constexpr (can_use_xdr_size<X>()) {
+      if (r.size() <= limit / xdr_size_bounds<X>().max_) {
+        size_t size = 0;
+        for (const auto &e : r)
+          size += xdr_size(e);
+        return size;
+      }
+    }
     size_t size = 0;
     // Bound rejection latency and keep each valid batch's sum in size_t.
     constexpr size_t kBatchSize = 64;

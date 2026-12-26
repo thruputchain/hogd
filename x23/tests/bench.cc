@@ -69,6 +69,7 @@ serialize_full_vec(benchmark::State &state)
 }
 BENCHMARK(serialize_full_vec<x23::Vec<uint32_t, 64>>);
 BENCHMARK(serialize_full_vec<x23::Vec<fix_4, 100>>);
+BENCHMARK(serialize_full_vec<x23::Vec<u_4_12, 64>>);
 
 template<x23::is_xdr_type X>
 void
@@ -90,6 +91,7 @@ try_serialize_full_vec(benchmark::State &state)
 }
 BENCHMARK(try_serialize_full_vec<x23::Vec<uint32_t, 64>>);
 BENCHMARK(try_serialize_full_vec<x23::Vec<fix_4, 100>>);
+BENCHMARK(try_serialize_full_vec<x23::Vec<u_4_12, 64>>);
 
 template<typename Bytes>
 void

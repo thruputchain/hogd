@@ -201,6 +201,34 @@ TEST(Serialize, HonorsDestinationBoundIncludingPadding)
   EXPECT_EQ(unaligned.capacity(), 0U);
 }
 
+TEST(Serialize, BoundedByteRangesUseActualSizeForTightDestinations)
+{
+  auto check = []<typename X>() {
+    const std::array values{X(3, 'a'), X(4, 'b')};
+    const Buf expected{0xa5, 0, 0, 0, 3,   'a', 'a', 'a', 0,
+                       0,    0, 0, 4, 'b', 'b', 'b', 'b'};
+    Vec<uint8_t, 17> output{0xa5};
+    ASSERT_TRUE(try_serialize_to(&output, values));
+    EXPECT_TRUE(std::ranges::equal(output, expected));
+
+    Vec<uint8_t, 16> too_small{0xa5};
+    auto *data = too_small.data();
+    auto capacity = too_small.capacity();
+    int visits = 0;
+    auto status = try_serialize_to(&too_small, values, CountVisits{&visits});
+    ASSERT_FALSE(status);
+    EXPECT_EQ(status.error(), XdrErrorCode::kLengthExceeded);
+    EXPECT_EQ(too_small, (Vec<uint8_t, 16>{0xa5}));
+    EXPECT_EQ(too_small.data(), data);
+    EXPECT_EQ(too_small.capacity(), capacity);
+    EXPECT_EQ(visits, 0);
+  };
+  check.template operator()<Vec<uint8_t, 8>>();
+  check.template operator()<BoundedStr<8>>();
+  check.template operator()<Vec<uint8_t, kMaxXdrSize>>();
+  check.template operator()<BoundedStr<kMaxXdrSize>>();
+}
+
 TEST(Serialize, ByteVectorsRespectWireBounds)
 {
   EXPECT_EQ(detail::xdr_size_bounds<Buf>(),
