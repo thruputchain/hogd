@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cstdint>
 #include <future>
+#include <latch>
 #include <limits>
 #include <memory>
 #include <type_traits>
@@ -935,9 +936,12 @@ TEST(ReplayCacheLockConcurrency, NewHeightWaitsForSharedReaders)
   PointerItem<ReplayCacheIt> item(u(11, 1));
 
   auto reader = ReplayCacheLockTestHelper::hold_bases_shared(lock);
+  std::latch started(1);
   auto writer = std::async(std::launch::async, [&] {
+    started.count_down();
     return lock.try_atomic_change_lock(nullptr, &item, ctx).has_value();
   });
+  started.wait();
   EXPECT_EQ(std::future_status::timeout,
             writer.wait_for(std::chrono::milliseconds(100)));
   reader.reset();
