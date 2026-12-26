@@ -327,14 +327,12 @@ struct Serializer {
   void put_size(size_t n) { put32(n); }
   void putbytes(const void *buf, size_t len)
   {
-    if (size_t rem = len % 4) {
-      putbe(p + len - rem, uint32_t{0});
+    if (len) {
+      size_t padded = (len + 3) & ~3UZ;
+      // Zero the final word first so padding needs no separate copy path.
+      putbe(p + padded - 4, uint32_t{0});
       memcpy(p, buf, len);
-      p += len + (4 - rem);
-    }
-    else if (len) {
-      memcpy(p, buf, len);
-      p += len;
+      p += padded;
     }
   }
 
@@ -355,8 +353,9 @@ struct Serializer {
   void operator()(const X &s)
   {
     size_t len = s.size();
+    const auto *data = s.data();
     put32(len);
-    putbytes(s.data(), len);
+    putbytes(data, len);
   }
   template<is_xdr_cat<XdrCategory::kOpaqueArray> X> void operator()(const X &s)
   {

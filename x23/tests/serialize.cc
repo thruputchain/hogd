@@ -320,6 +320,8 @@ TEST(Serialize, EmptyAndByteViews)
     auto encoded = serialize(BufView(bytes));
     EXPECT_EQ(encoded, serialize(bytes));
     EXPECT_EQ(encoded.size(), (size + 7) & ~3UZ);
+    for (size_t i = 4 + size; i < encoded.size(); ++i)
+      EXPECT_EQ(encoded[i], 0);
     BufView view;
     deserialize(&view, BufView(encoded));
     EXPECT_EQ(view.size(), size);
