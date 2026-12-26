@@ -1,7 +1,9 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
+#include <future>
 #include <limits>
 #include <memory>
 #include <type_traits>
@@ -109,6 +111,11 @@ public:
     }
     std::ranges::sort(all_additions);
     return lock.build_result(ctx, height, all_additions);
+  }
+
+  static x23::SharedLock::SharedHolder hold_bases_shared(ReplayCacheLock &lock)
+  {
+    return lock.bases_lock_.hold_shared();
   }
 };
 
@@ -908,6 +915,32 @@ TEST(ReplayConflictSetTraitsTest, HashMixesExpiryLimb)
 
   // Stable within a process (same key hashes the same).
   EXPECT_EQ(h50, ReplayConflictSetTraits::hash(packed(50, kNonce)));
+}
+
+// Inserting a new height into bases_ must wait for
+// readers holding bases_lock_ in shared mode.
+TEST(ReplayCacheLockConcurrency, NewHeightWaitsForSharedReaders)
+{
+  auto dir = Directory::open_temporary();
+  ASSERT_TRUE(static_cast<bool>(dir));
+  auto db =
+      Database::open(dir->get_path(), Database::estimate_heap_size(10_MiB), 0);
+  ASSERT_TRUE(db);
+  HogDbDAO dao(RAMDB(std::move(*db)));
+
+  ReplayCacheLock lock;
+  ItemKey key = make_replay_cache_item_key(make_address(0x5327));
+  LockContext ctx(&dao, 10, key, &kTestCostModel, nullptr);
+  PointerItem<ReplayCacheIt> item(u(11, 1));
+
+  auto reader = ReplayCacheLockTestHelper::hold_bases_shared(lock);
+  auto writer = std::async(std::launch::async, [&] {
+    return lock.try_atomic_change_lock(nullptr, &item, ctx).has_value();
+  });
+  EXPECT_EQ(std::future_status::timeout,
+            writer.wait_for(std::chrono::milliseconds(100)));
+  reader.reset();
+  EXPECT_TRUE(writer.get());
 }
 
 } // namespace hogd
