@@ -18,6 +18,7 @@ namespace hogd {
 // which are NOT TRUSTED.  Therefore, any possibly fallible method
 // that converts to C++ types must be infallible.
 
+static_assert(std::is_trivially_copyable_v<generated::AuthClaim>);
 static_assert(std::is_trivially_copyable_v<ContractAddress>);
 
 template<typename T> struct FFIHelperType;
@@ -43,6 +44,10 @@ template<> struct FFIHelperType<generated::PubkeyAccountPreimage> {
 
   constexpr static bool kFFIHelperRequired = true;
 };
+
+static_assert(std::is_trivially_copyable_v<generated::PubkeyAccountPreimage>);
+static_assert(sizeof(generated::PubkeyAccountPreimage) ==
+              sizeof(PubkeyAccountPreimage));
 
 template<> struct FFIHelperType<generated::AuthClaim> {
   static std::optional<AuthClaim>
@@ -104,6 +109,8 @@ template<> struct FFIHelperType<generated::AuthClaim> {
 
   constexpr static bool kFFIHelperRequired = true;
 };
+
+static_assert(std::is_trivially_copyable_v<generated::AuthClaim>);
 
 template<typename T>
 concept is_ffi_helper_required = FFIHelperType<T>::kFFIHelperRequired;
