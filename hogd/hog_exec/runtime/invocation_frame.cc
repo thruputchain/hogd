@@ -65,8 +65,6 @@ InvocationFrame::commit_successful_child_frame(InvocationFrame &&frame)
 {
   child_return_output_ = std::move(frame.to_return_output_);
 
-  new_contract_deployments_.reserve(new_contract_deployments_.size() +
-                                    frame.new_contract_deployments_.size());
   for (auto const &[addr, hash] : frame.new_contract_deployments_) {
     [[maybe_unused]] auto [_, inserted_new] =
         new_contract_deployments_.emplace(addr, hash);
@@ -74,8 +72,6 @@ InvocationFrame::commit_successful_child_frame(InvocationFrame &&frame)
   }
 
   // transfer modified items from child frame to current frame
-  modified_items_.reserve(modified_items_.size() +
-                          frame.modified_items_.size());
   for (auto &[key, item] : frame.modified_items_) {
     modified_items_.insert_or_assign(key, std::move(item));
   }
