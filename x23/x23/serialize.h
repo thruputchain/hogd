@@ -15,6 +15,7 @@
 #include <format>
 #include <initializer_list>
 #include <limits>
+#include <ranges>
 #include <span>
 #include <string>
 #include <system_error>
@@ -316,6 +317,7 @@ struct Serializer {
     putbe(p, v);
     p += 8;
   }
+  void put_size(size_t n) { put32(n); }
   void putbytes(const void *buf, size_t len)
   {
     if (size_t rem = len % 4) {
@@ -357,8 +359,7 @@ struct Serializer {
   template<is_xdr_cat<XdrCategory::kVec> X> void operator()(const X &v)
   {
     put32(v.size());
-    for (const auto &e : v)
-      (*this)(e);
+    put_elements(v);
   }
   template<is_xdr_cat<XdrCategory::kPtr> X> void operator()(const X &v)
   {
@@ -371,7 +372,12 @@ struct Serializer {
   }
   void operator()(const is_xdr_cat<XdrCategory::kArray> auto &a)
   {
-    for (const auto &e : a)
+    put_elements(a);
+  }
+
+  template<typename Range> void put_elements(const Range &r)
+  {
+    for (const auto &e : r)
       (*this)(e);
   }
 
@@ -387,9 +393,8 @@ struct Serializer {
   template<is_xdr_union X> void operator()(const X &u)
   {
     if (!union_valid(u)) [[unlikely]]
-      throw XdrBadUnionAccess(
-          "Attempt to serialize {} with invalid discriminant {}",
-          xdr_meta<X>::type_name, get<0>(u));
+      panic("Attempt to serialize {} with invalid discriminant {}",
+            xdr_meta<X>::type_name, get<0>(u));
     put32(uint32_t(get<0>(u)));
     union_visit_arm(*this, u);
   }
@@ -429,9 +434,8 @@ void
 xdr_serialize(auto &serializer, span<X, E> s)
 {
   if constexpr (E == std::dynamic_extent)
-    serializer.put32(s.size());
-  for (const auto &e : s)
-    serializer(e);
+    serializer.put_size(s.size());
+  serializer.put_elements(s);
 }
 
 static_assert(is_xdr_serializable<span<int32_t>>);
@@ -447,7 +451,7 @@ inline void
 xdr_serialize(auto &serializer, BufView v)
 {
   size_t len = v.size();
-  serializer.put32(len);
+  serializer.put_size(len);
   serializer.putbytes(v.data(), len);
 }
 
@@ -575,7 +579,7 @@ void
 xdr_serialize(auto &serializer, const ProjectedView<C, M, E> &ps)
 {
   if constexpr (E == std::dynamic_extent)
-    serializer.put32(ps.size());
+    serializer.put_size(ps.size());
   for (const auto &e : ps.data_)
     serializer(e.*M);
 }
@@ -589,22 +593,221 @@ requires serializes_like<typename ProjectedView<C, M, N>::projected_type, X>
 struct serialize_equiv<std::array<X, N>, ProjectedView<C, M, N>>
   : std::true_type {};
 
-void
-serialize_to(Buf *bufp, const is_xdr_serializable auto &x)
+namespace detail {
+
+// Trust xdr_size only when the type bounds cover wire counts and arithmetic.
+template<typename X>
+consteval bool
+can_use_xdr_size()
 {
-  size_t old_size = bufp->size(), xsize = xdr_size(x);
-  bufp->resize_uninitialized(old_size + xsize);
-  detail::Serializer{bufp->data() + old_size}(x);
+  using enum XdrCategory;
+  if constexpr (!is_xdr_type<X> || std::same_as<std::remove_cv_t<X>, BufView> ||
+                xdr_size_bounds<X>().max_ == kNoBound)
+    return false;
+  else if constexpr (is_boxed_leaf<X>)
+    return can_use_xdr_size<typename X::value_type>();
+  else if constexpr (is_xdr_cat<X, kString, kOpaqueVec>)
+    return X::max_size() <= kMaxXdrSize;
+  else if constexpr (is_xdr_cat<X, kVec>)
+    return X::max_size() <= kMaxXdrSize &&
+           can_use_xdr_size<typename X::value_type>();
+  else if constexpr (is_xdr_cat<X, kArray, kPtr>)
+    return can_use_xdr_size<typename X::value_type>();
+  else if constexpr (is_xdr_struct<X>)
+    return []<size_t... I>(std::index_sequence<I...>) {
+      return (can_use_xdr_size<std::tuple_element_t<I, X>>() && ...);
+    }(std::make_index_sequence<std::tuple_size_v<X>>{});
+  else if constexpr (is_xdr_union<X>) {
+    using ops = union_ops<X>;
+    return []<size_t... I>(std::index_sequence<I...>) {
+      return (
+          can_use_xdr_size<typename ops::template union_element_t<I + 1>>() &&
+          ...);
+    }(std::make_index_sequence<ops::union_size - 1>{});
+  }
+  else
+    return true;
 }
 
-Buf
+// Counts the same writes as Serializer, checking lengths before allocation.
+struct SerializationSizer {
+  size_t size_ = 0;
+  size_t limit_;
+  bool valid_ = true;
+
+  explicit SerializationSizer(size_t limit) : limit_(limit) {}
+
+  void add(size_t n)
+  {
+    if (!valid_)
+      return;
+    if (n > limit_ - size_) [[unlikely]]
+      valid_ = false;
+    else
+      size_ += n;
+  }
+
+  void put32(uint32_t) { add(4); }
+  void put64(uint64_t) { add(8); }
+  void put_size(size_t n)
+  {
+    if (n > kMaxXdrSize) [[unlikely]]
+      valid_ = false;
+    else
+      add(4);
+  }
+  void putbytes(const void *, size_t n)
+  {
+    add(n);
+    add((4 - n % 4) % 4);
+  }
+  void opaque(size_t n)
+  {
+    if (n > std::min(kMaxXdrSize, SIZE_MAX - 7)) [[unlikely]]
+      valid_ = false;
+    else
+      add((n + 7) & ~3UZ);
+  }
+
+  template<typename X> void add_fixed(size_t count)
+  {
+    constexpr size_t kSize = size_of_fixed<X>();
+    if constexpr (kSize != 0) {
+      if (count > (limit_ - size_) / kSize) [[unlikely]]
+        valid_ = false;
+      else
+        add(count * kSize);
+    }
+  }
+
+  template<typename Range> void put_elements(const Range &r)
+  {
+    if (!valid_)
+      return;
+    using X = std::ranges::range_value_t<Range>;
+    if constexpr (can_use_xdr_size<X>() && has_fixed_size<X>())
+      add_fixed<X>(r.size());
+    else
+      for (const auto &e : r) {
+        (*this)(e);
+        if (!valid_) [[unlikely]]
+          break;
+      }
+  }
+
+  template<is_xdr_type X> void operator()(const X &x)
+  {
+    using enum XdrCategory;
+    if (!valid_)
+      return;
+    if constexpr (can_use_xdr_size<X>())
+      add(xdr_size(x));
+    else if constexpr (is_boxed_leaf<X>)
+      (*this)(*x);
+    else if constexpr (is_xdr_cat<X, kString, kOpaqueVec>) {
+      opaque(x.size());
+    }
+    else if constexpr (is_xdr_cat<X, kVec, kPtr, kArray>) {
+      if constexpr (!is_xdr_cat<X, kArray>) {
+        if constexpr (X::max_size() <= kMaxXdrSize)
+          add(4);
+        else
+          put_size(x.size());
+      }
+      put_elements(x);
+    }
+    else if constexpr (is_xdr_struct<X>)
+      visit_fields(*this, x);
+    else if constexpr (is_xdr_union<X>) {
+      add(4);
+      union_visit_arm(*this, x);
+    }
+  }
+
+  void operator()(BufView x) { opaque(x.size()); }
+
+  template<is_xdr_serializable X, size_t E> void operator()(span<X, E> x)
+  {
+    if constexpr (E == std::dynamic_extent)
+      put_size(x.size());
+    put_elements(x);
+  }
+
+  template<typename C, auto M, size_t E>
+  void operator()(const ProjectedView<C, M, E> &x)
+  {
+    if constexpr (E == std::dynamic_extent)
+      put_size(x.size());
+    if (!valid_)
+      return;
+    using X = typename ProjectedView<C, M, E>::projected_type;
+    if constexpr (can_use_xdr_size<X>() && has_fixed_size<X>())
+      add_fixed<X>(x.size());
+    else
+      for (const auto &e : x.data_) {
+        (*this)(e.*M);
+        if (!valid_) [[unlikely]]
+          break;
+      }
+  }
+
+  template<has_custom_serializer X> requires (!is_xdr_type<X>)
+  void operator()(const X &x)
+  {
+    if (valid_)
+      xdr_serialize(*this, x);
+  }
+
+  [[nodiscard]] XdrStatus<size_t> result() const
+  {
+    if (!valid_) [[unlikely]]
+      return XdrError{XdrErrorCode::kLengthExceeded};
+    return size_;
+  }
+};
+
+} // namespace detail
+
+// Length errors leave the output unchanged. Allocation failures still throw;
+// invalid union state is a programmer error. Custom serializers run twice.
+template<size_t N>
+[[nodiscard]] inline XdrStatus<void>
+try_serialize_to(Vec<uint8_t, N> *bufp, const is_xdr_serializable auto &...x)
+{
+  detail::SerializationSizer size{bufp->max_size() - bufp->size()};
+  (size(x), ...);
+  auto xsize = size.result();
+  if (!xsize) [[unlikely]]
+    return xsize.error();
+  size_t old_size = bufp->size();
+  bufp->resize_uninitialized(old_size + *xsize);
+  detail::Serializer s{bufp->data() + old_size};
+  (s(x), ...);
+  return {};
+}
+
+[[nodiscard]] inline XdrStatus<Buf>
+try_serialize(const is_xdr_serializable auto &...x)
+{
+  XdrStatus<Buf> ret;
+  if (auto status = try_serialize_to(&*ret, x...); !status) [[unlikely]]
+    ret = status.error();
+  return ret;
+}
+
+inline void
+serialize_to(Buf *bufp, const is_xdr_serializable auto &x)
+{
+  if (auto status = try_serialize_to(bufp, x); !status) [[unlikely]]
+    throw XdrLengthError("{}", status.error());
+}
+
+inline Buf
 serialize(const is_xdr_serializable auto &...x)
 {
-  // One allocation for all the arguments rather than one for each.
   Buf ret;
-  ret.resize_uninitialized((0UZ + ... + xdr_size(x)));
-  detail::Serializer s{ret.data()};
-  (s(x), ...);
+  if (auto status = try_serialize_to(&ret, x...); !status) [[unlikely]]
+    throw XdrLengthError("{}", status.error());
   return ret;
 }
 

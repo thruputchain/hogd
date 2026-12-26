@@ -34,6 +34,100 @@ BENCHMARK(serialize_xdr<u_4_12>);
 
 template<x23::is_xdr_type X>
 void
+try_serialize_xdr(benchmark::State &state)
+{
+  X x{};
+  for (auto _ : state) {
+    benchmark::DoNotOptimize(x);
+    auto b = x23::try_serialize(x);
+    benchmark::DoNotOptimize(b.has_value());
+    if (!b) {
+      state.SkipWithError("XDR serialization failed");
+      break;
+    }
+    benchmark::DoNotOptimize(b->data());
+    benchmark::ClobberMemory();
+  }
+}
+BENCHMARK(try_serialize_xdr<std::tuple<>>);
+BENCHMARK(try_serialize_xdr<fix_4>);
+BENCHMARK(try_serialize_xdr<fix_4_100>);
+BENCHMARK(try_serialize_xdr<u_4_12>);
+
+template<x23::is_xdr_type X>
+void
+serialize_full_vec(benchmark::State &state)
+{
+  X x;
+  x.resize(x.max_size());
+  for (auto _ : state) {
+    benchmark::DoNotOptimize(x);
+    auto b = x23::serialize(x);
+    benchmark::DoNotOptimize(b.data());
+    benchmark::ClobberMemory();
+  }
+}
+BENCHMARK(serialize_full_vec<x23::Vec<uint32_t, 64>>);
+BENCHMARK(serialize_full_vec<x23::Vec<fix_4, 100>>);
+
+template<x23::is_xdr_type X>
+void
+try_serialize_full_vec(benchmark::State &state)
+{
+  X x;
+  x.resize(x.max_size());
+  for (auto _ : state) {
+    benchmark::DoNotOptimize(x);
+    auto b = x23::try_serialize(x);
+    benchmark::DoNotOptimize(b.has_value());
+    if (!b) {
+      state.SkipWithError("XDR serialization failed");
+      break;
+    }
+    benchmark::DoNotOptimize(b->data());
+    benchmark::ClobberMemory();
+  }
+}
+BENCHMARK(try_serialize_full_vec<x23::Vec<uint32_t, 64>>);
+BENCHMARK(try_serialize_full_vec<x23::Vec<fix_4, 100>>);
+
+template<typename Str>
+void
+serialize_strings(benchmark::State &state)
+{
+  x23::Vec<Str, 64> values(64, Str(16, 'a'));
+  for (auto _ : state) {
+    benchmark::DoNotOptimize(values);
+    auto b = x23::serialize(values);
+    benchmark::DoNotOptimize(b.data());
+    benchmark::ClobberMemory();
+  }
+}
+BENCHMARK(serialize_strings<x23::Str>);
+BENCHMARK(serialize_strings<x23::BoundedStr<1024>>);
+
+template<typename Str>
+void
+try_serialize_strings(benchmark::State &state)
+{
+  x23::Vec<Str, 64> values(64, Str(16, 'a'));
+  for (auto _ : state) {
+    benchmark::DoNotOptimize(values);
+    auto b = x23::try_serialize(values);
+    benchmark::DoNotOptimize(b.has_value());
+    if (!b) {
+      state.SkipWithError("XDR serialization failed");
+      break;
+    }
+    benchmark::DoNotOptimize(b->data());
+    benchmark::ClobberMemory();
+  }
+}
+BENCHMARK(try_serialize_strings<x23::Str>);
+BENCHMARK(try_serialize_strings<x23::BoundedStr<1024>>);
+
+template<x23::is_xdr_type X>
+void
 deserialize_xdr(benchmark::State &state)
 {
   X x{};

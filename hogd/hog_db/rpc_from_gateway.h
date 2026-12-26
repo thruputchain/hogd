@@ -117,7 +117,7 @@ xdr_serialize(auto &serializer, const DbGatewayItemsReply &reply)
     return;
   }
   serializer(reply.block_height());
-  serializer.put32(static_cast<uint32_t>(reply.items().size()));
+  serializer.put_size(reply.items().size());
   for (auto const &item : reply.items()) {
     serializer(item);
   }

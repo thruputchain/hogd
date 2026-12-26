@@ -1,5 +1,7 @@
 #include <array>
 #include <cstdint>
+#include <limits>
+#include <ranges>
 #include <tuple>
 #include <variant>
 
@@ -9,6 +11,165 @@
 #include "x23/serialize.h"
 
 using namespace x23;
+
+namespace {
+
+struct WireCount {
+  size_t count;
+};
+
+[[maybe_unused]] size_t
+xdr_size(const WireCount &)
+{
+  return 4;
+}
+
+void
+xdr_serialize(auto &s, const WireCount &x)
+{
+  s.put_size(x.count);
+}
+
+// Repeated values exercise enormous output sizes without enormous inputs.
+struct HugeChunks {
+  std::array<size_t, 2> counts;
+};
+
+[[maybe_unused]] size_t
+xdr_size(const HugeChunks &x)
+{
+  return (x.counts[0] + x.counts[1]) * sizeof(uint64_t);
+}
+
+void
+xdr_serialize(auto &s, const HugeChunks &x)
+{
+  for (size_t count : x.counts)
+    s.put_elements(std::views::repeat(uint64_t{}, count));
+}
+
+struct RepeatedEmpty {
+  using value_type = std::tuple<>;
+  std::ranges::repeat_view<value_type, size_t> values;
+
+  static constexpr size_t max_size() { return Buf::max_size(); }
+  auto size() const { return values.size(); }
+  auto begin() const { return values.begin(); }
+  auto end() const { return values.end(); }
+};
+
+struct CountVisits {
+  int *visits;
+};
+
+[[maybe_unused]] size_t
+xdr_size(const CountVisits &)
+{
+  return 4;
+}
+
+void
+xdr_serialize(auto &s, const CountVisits &x)
+{
+  ++*x.visits;
+  s.put32(1);
+}
+
+} // namespace
+
+template<> struct x23::xdr_meta<RepeatedEmpty> {
+  static constexpr XdrCategory category = XdrCategory::kVec;
+};
+
+TEST(Serialize, ExpectedBytesAndAppend)
+{
+  auto encoded = try_serialize(uint32_t{0x12345678}, Str("abc"));
+  ASSERT_TRUE(encoded);
+  const Buf expected{0x12, 0x34, 0x56, 0x78, 0, 0, 0, 3, 'a', 'b', 'c', 0};
+  EXPECT_EQ(*encoded, expected);
+
+  Buf appended{0xa5};
+  ASSERT_TRUE(try_serialize_to(&appended,
+                               std::tuple{uint32_t{0x12345678}, Str("abc")}));
+  EXPECT_EQ(appended.front(), 0xa5);
+  EXPECT_TRUE(std::ranges::equal(appended.subspan(1), expected));
+  auto empty = try_serialize();
+  ASSERT_TRUE(empty);
+  EXPECT_TRUE(empty->empty());
+}
+
+TEST(Serialize, RejectsWireCountOverflowAndStops)
+{
+  auto boundary = try_serialize(WireCount{kMaxXdrSize});
+  ASSERT_TRUE(boundary);
+  EXPECT_EQ(*boundary, (Buf{0xff, 0xff, 0xff, 0xff}));
+  if constexpr (SIZE_MAX > kMaxXdrSize) {
+    int visits = 0;
+    auto result =
+        try_serialize(WireCount{kMaxXdrSize + 1}, CountVisits{&visits});
+    ASSERT_FALSE(result);
+    EXPECT_EQ(result.error(), XdrErrorCode::kLengthExceeded);
+    EXPECT_EQ(visits, 0);
+    EXPECT_THROW(serialize(WireCount{kMaxXdrSize + 1}), XdrLengthError);
+    auto nested = try_serialize(std::tuple{
+        RepeatedEmpty{std::views::repeat(std::tuple{}, kMaxXdrSize + 1)}});
+    ASSERT_FALSE(nested);
+    EXPECT_EQ(nested.error(), XdrErrorCode::kLengthExceeded);
+  }
+}
+
+TEST(Serialize, RejectsOutputSizeOverflowBeforeAllocation)
+{
+  for (const auto &counts :
+       {std::array{Buf::max_size() / sizeof(uint64_t) + 1, 0UZ},
+        std::array{Buf::max_size() / sizeof(uint64_t), 1UZ},
+        std::array{std::numeric_limits<size_t>::max() / sizeof(uint64_t) + 1,
+                   0UZ}}) {
+    auto result = try_serialize(HugeChunks{counts});
+    ASSERT_FALSE(result);
+    EXPECT_EQ(result.error(), XdrErrorCode::kLengthExceeded);
+  }
+  auto padded =
+      try_serialize(HugeChunks{{Buf::max_size() / sizeof(uint64_t), 0}},
+                    BufView("abc", 3));
+  ASSERT_FALSE(padded);
+  EXPECT_EQ(padded.error(), XdrErrorCode::kLengthExceeded);
+}
+
+TEST(Serialize, AppendLengthFailureLeavesBufferUnchanged)
+{
+  const Buf prefix{1, 2, 3, 4, 5, 6, 7, 8};
+  Buf output = prefix;
+  auto *data = output.data();
+  const HugeChunks value{{Buf::max_size() / sizeof(uint64_t), 0}};
+  auto status = try_serialize_to(&output, value);
+  ASSERT_FALSE(status);
+  EXPECT_EQ(status.error(), XdrErrorCode::kLengthExceeded);
+  EXPECT_EQ(output, prefix);
+  EXPECT_EQ(output.data(), data);
+  EXPECT_THROW(serialize_to(&output, value), XdrLengthError);
+  EXPECT_EQ(output, prefix);
+}
+
+TEST(Serialize, HonorsDestinationBoundIncludingPadding)
+{
+  Vec<uint8_t, 12> output;
+  ASSERT_TRUE(try_serialize_to(&output, uint32_t{7}, BufView("abc", 3)));
+  EXPECT_EQ(output,
+            (Vec<uint8_t, 12>{0, 0, 0, 7, 0, 0, 0, 3, 'a', 'b', 'c', 0}));
+  const auto saved = output;
+  auto result = try_serialize_to(&output, uint32_t{});
+  ASSERT_FALSE(result);
+  EXPECT_EQ(result.error(), XdrErrorCode::kLengthExceeded);
+  EXPECT_EQ(output, saved);
+
+  Vec<uint8_t, 7> unaligned;
+  result = try_serialize_to(&unaligned, BufView("abc", 3));
+  ASSERT_FALSE(result);
+  EXPECT_EQ(result.error(), XdrErrorCode::kLengthExceeded);
+  EXPECT_TRUE(unaligned.empty());
+  EXPECT_EQ(unaligned.capacity(), 0U);
+}
 
 TEST(Serialize, SizeBoundsSaturate)
 {
@@ -65,12 +226,13 @@ TEST(Serialize, VariableSizeSpansAndProjections)
   EXPECT_EQ(xdr_size(projected_fixed), 20UZ);
 }
 
-TEST(Serialize, InvalidUnionIsRejected)
+TEST(SerializeDeathTest, InvalidUnionIsRejected)
 {
   uunion value;
   union_set_discriminant(value, 99U);
   ASSERT_FALSE(union_valid(value));
-  EXPECT_THROW(serialize(value), XdrBadUnionAccess);
+  EXPECT_DEATH((void)try_serialize(value), "invalid discriminant");
+  EXPECT_DEATH(serialize(value), "invalid discriminant");
 }
 
 TEST(Deserialize, InvalidBooleanAndTrailingData)
@@ -124,5 +286,5 @@ TEST(DeserializeDeathTest, CheckDetectsDecoderOverrunWithoutReadingMemory)
                                       storage.data() + 4,
                                       deserialization_recursion_limit);
   decoder.p = storage.data() + 8;
-  EXPECT_DEATH(decoder.check(), "buffer overrun");
+  EXPECT_DEATH((void)decoder.check(), "buffer overrun");
 }
