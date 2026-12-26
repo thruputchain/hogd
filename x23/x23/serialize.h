@@ -775,14 +775,15 @@ struct SerializationSizer {
 
 } // namespace detail
 
-// Length errors leave the output unchanged. Allocation failures still throw;
-// invalid union state is a programmer error. Custom serializers run twice.
-// Keep fresh destinations visible through the allocation path.
-template<size_t N>
+// Length errors leave output unchanged. MaxBytes bounds appended bytes.
+// Allocation failures still throw; bad union state is a programmer error.
+// Custom serializers run twice. Keep fresh destinations visible to allocation.
+template<size_t N, size_t MaxBytes = SIZE_MAX>
 [[nodiscard, gnu::always_inline]] inline XdrStatus<void>
 try_serialize_to(Vec<uint8_t, N> *bufp, const is_xdr_serializable auto &...x)
 {
-  detail::SerializationSizer size{bufp->max_size() - bufp->size()};
+  detail::SerializationSizer size{
+      std::min(MaxBytes, bufp->max_size() - bufp->size())};
   (size(x), ...);
   auto xsize = size.result();
   if (!xsize) [[unlikely]]

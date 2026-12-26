@@ -1,5 +1,6 @@
 #include <atomic>
 #include <cstdint>
+#include <ranges>
 #include <stdexcept>
 #include <tuple>
 #include <utility>
@@ -11,6 +12,23 @@
 #include "x23/srpc.h"
 
 using namespace x23;
+
+namespace {
+
+struct ZeroData {
+  size_t words;
+};
+
+void
+xdr_serialize(auto &s, const ZeroData &data)
+{
+  s.put32(data.words * sizeof(uint32_t));
+  s.put_elements(std::views::repeat(uint32_t{}, data.words));
+}
+
+} // namespace
+
+template<> struct x23::serialize_equiv<Data, ZeroData> : std::true_type {};
 
 namespace {
 
@@ -317,4 +335,85 @@ TEST(SrpcDispatch, AllocationFailureDuringDecodeReturnsSystemError)
   EXPECT_EQ(context.calls, 0U);
   EXPECT_EQ(logs.calls, 1U);
   EXPECT_EQ(logs.replies, 1U);
+}
+
+namespace {
+
+struct LargeReplyServer {
+  using rpc_service = blank_rpc_v1;
+  size_t words = kMaxRecordPayloadSize / sizeof(uint32_t);
+
+  void null() {}
+  ZeroData echo(Data) { return {words}; }
+};
+
+struct ReadyLargeReplyServer : LargeReplyServer {
+  MaybeAsync<ZeroData> echo(Data) { return ZeroData{words}; }
+};
+
+struct SuspendedLargeReplyServer : LargeReplyServer {
+  Awaitable<void> gate_;
+  CoroCB<void> resume_{gate_};
+
+  Async<ZeroData> echo(Data)
+  {
+    co_await gate_;
+    co_return ZeroData{words};
+  }
+};
+
+void
+check_large_reply(auto &dispatcher, auto &server)
+{
+  auto call = call_msg<EchoMeta>();
+  call.xid = 789;
+  auto args = serialize(Data{});
+  auto serve = [&] {
+    auto reply = dispatcher.serve(call, args);
+    if constexpr (is_awaitable<decltype(reply)>) {
+      if constexpr (requires { server.resume_(); })
+        if (!reply.await_ready())
+          server.resume_();
+      return reply();
+    }
+    else
+      return reply;
+  };
+  auto reply = serve();
+  EXPECT_TRUE(check_reply(reply, call.xid, accept_stat::SYSTEM_ERR).empty());
+  server.words = 1;
+  reply = serve();
+  Data out;
+  deserialize(&out, check_reply(reply, call.xid, accept_stat::SUCCESS));
+  EXPECT_EQ(out, (Data{0, 0, 0, 0}));
+}
+
+} // namespace
+
+TEST(RpcDispatch, OversizedRepliesReturnSystemError)
+{
+  auto check = []<typename Server> {
+    Server server;
+    LogCounts logs;
+    RpcDispatcher<blank_rpc_v1, Server *, TestLogger> dispatcher(&server,
+                                                                 TestLogger{
+                                                                     &logs});
+    check_large_reply(dispatcher, server);
+    EXPECT_EQ(logs.calls, 2U);
+    EXPECT_EQ(logs.replies, 3U);
+  };
+  check.template operator()<LargeReplyServer>();
+  check.template operator()<ReadyLargeReplyServer>();
+  check.template operator()<SuspendedLargeReplyServer>();
+}
+
+TEST(SrpcDispatch, OversizedRepliesReturnSystemError)
+{
+  LargeReplyServer server;
+  LogCounts logs;
+  SRpcDispatcher<blank_rpc_v1, LargeReplyServer *, TestLogger> dispatcher(
+      &server, TestLogger{&logs});
+  check_large_reply(dispatcher, server);
+  EXPECT_EQ(logs.calls, 2U);
+  EXPECT_EQ(logs.replies, 3U);
 }

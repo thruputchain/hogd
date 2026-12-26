@@ -204,14 +204,14 @@ private:
         if constexpr (returns_void) {
           dispatch(std::move(args));
           d_.logger_.template log_server<ProcMeta>(rmsg);
-          return make_record(rmsg);
+          return result(rmsg);
         }
         else {
           // res outlives make_record, so a reply may borrow bytes it guards.
           static_assert(serializes_like<dispatch_t, return_type>);
           decltype(auto) res = dispatch(std::move(args));
           d_.logger_.template log_server<ProcMeta>(rmsg, res);
-          return make_record(rmsg, res);
+          return result(rmsg, res);
         }
       }
       else {
@@ -221,12 +221,12 @@ private:
           if constexpr (returns_void) {
             awaiter.await_resume();
             d_.logger_.template log_server<ProcMeta>(rmsg);
-            return make_record(rmsg);
+            return result(rmsg);
           }
           else {
             serializes_like<return_type> auto res = awaiter.await_resume();
             d_.logger_.template log_server<ProcMeta>(rmsg, res);
-            return make_record(rmsg, res);
+            return result(rmsg, res);
           }
         }
 
@@ -240,12 +240,12 @@ private:
             if constexpr (returns_void) {
               co_await awaitable;
               self.d_.logger_.template log_server<ProcMeta>(rmsg);
-              co_return make_record(rmsg);
+              co_return self.result(rmsg);
             }
             else {
               serializes_like<return_type> auto res = co_await awaitable;
               self.d_.logger_.template log_server<ProcMeta>(rmsg, res);
-              co_return make_record(rmsg, res);
+              co_return self.result(rmsg, res);
             }
           } catch (const std::exception &e) {
             co_return self.error(e.what());
@@ -265,20 +265,14 @@ private:
           d_.ea_);
     }
 
-    Buf result(const typename ProcMeta::return_wire_type &res) const noexcept
+    Buf result(const rpc_msg &rmsg,
+               const is_xdr_serializable auto &...res) const
     {
-      rpc_msg rmsg{.xid = xid_};
-      msg_set_reply_stat(&rmsg, SUCCESS);
-      d_.logger_.template log_server<ProcMeta>(rmsg, res);
-      try {
-        return make_record(rmsg, res);
-      } catch (const std::exception &e) {
-        return error(e.what());
-      }
-    }
-    Buf result() const noexcept
-    {
-      return reply(typename ProcMeta::return_wire_type{});
+      Buf ret;
+      if (auto status = try_make_record_to(&ret, rmsg, res...); !status)
+          [[unlikely]]
+        ret = error(status.error());
+      return ret;
     }
     Buf error(const auto &message) const
     {

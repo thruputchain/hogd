@@ -244,6 +244,15 @@ private:
         return make_record(rmsg);
       }
       d_.logger_.template log_server<ProcMeta>(callmsg_, args);
+      auto error = [&](const auto &message) {
+        msg_set_reply_stat(&rmsg, SYSTEM_ERR);
+        std::println(stderr, "{}::{}: {}", ProcMeta::version_meta::version_name,
+                     ProcMeta::proc_name, message);
+        if constexpr (!std::same_as<Logger, RpcNoLogger>)
+          d_.logger_.template log_server<ProcMeta>(rmsg,
+                                                   uformat(" {}", message));
+        return make_record(rmsg);
+      };
       try {
         auto res = detail::void_to_0tuple([&] {
           return std::apply(
@@ -254,15 +263,13 @@ private:
         });
         msg_set_reply_stat(&rmsg, SUCCESS);
         d_.logger_.template log_server<ProcMeta>(rmsg, res);
-        return make_record(rmsg, res);
+        Buf ret;
+        if (auto status = try_make_record_to(&ret, rmsg, res); !status)
+            [[unlikely]]
+          ret = error(status.error());
+        return ret;
       } catch (const std::exception &e) {
-        msg_set_reply_stat(&rmsg, SYSTEM_ERR);
-        std::println(stderr, "{}::{}: {}", ProcMeta::version_meta::version_name,
-                     ProcMeta::proc_name, e.what());
-        if constexpr (!std::same_as<Logger, RpcNoLogger>)
-          d_.logger_.template log_server<ProcMeta>(rmsg,
-                                                   uformat(" {}", e.what()));
-        return make_record(rmsg);
+        return error(e.what());
       }
     }
   };
