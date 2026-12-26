@@ -312,6 +312,9 @@ ExecutorContext::await_event_return()
       co_await default_threadpool().bg();
     }
   }
+  // A late validation can register a new event call after the count reads
+  // zero, so its callback may still write event_error_ concurrently.
+  std::scoped_lock lock(event_accumulate_mutex_);
   co_return event_error_;
 }
 
