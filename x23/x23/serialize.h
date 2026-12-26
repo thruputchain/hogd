@@ -101,17 +101,11 @@ template<std::integral T>
 inline void
 putbe(void *p, T val)
 {
-  if constexpr (std::endian::native == std::endian::little) {
+  static_assert(std::endian::native == std::endian::little ||
+                std::endian::native == std::endian::big);
+  if constexpr (std::endian::native == std::endian::little)
     val = std::byteswap(val);
-    memcpy(p, &val, sizeof(val));
-  }
-  else if constexpr (std::endian::native == std::endian::big)
-    memcpy(p, &val, sizeof(val));
-  else
-    [val, p = static_cast<uint8_t *>(p)]<std::size_t... I>(
-        std::index_sequence<I...>) {
-      ((p[I] = val >> 8 * (sizeof(T) - I - 1)), ...);
-    }(std::make_index_sequence<sizeof(T)>{});
+  memcpy(p, &val, sizeof(val));
 }
 
 namespace detail {
