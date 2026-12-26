@@ -4,7 +4,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -19,6 +18,8 @@
 #include <utility>
 #include <vector>
 
+#include "hogd/base/log.h"
+#include "hogd/base/types.h"
 #include "hogd/hog_exec/runtime/rv32/gas_calibration/kernel.h"
 #include "hogd/hog_exec/runtime/rv32/gas_calibration/lowering_audit.h"
 #include "hogd/hog_exec/runtime/rv32/gas_calibration/measure.h"
@@ -1039,14 +1040,11 @@ run_jump_sweep(JumpSpec spec, const Options &options)
   }
   spec.trip_count =
       tune_trip_count(*seed, host, spec.trip_count, options.target_ns);
+  // The tuned count still loads with one addi, so the layout is unchanged.
   kernel = build_jump_kernel(spec);
-  if (!kernel) {
-    return std::unexpected<std::string>("tuned jump kernel did not build");
-  }
+  CHECK(kernel.has_value());
   auto program = lower(kernel->kernel);
-  if (!program) {
-    return std::unexpected<std::string>("tuned jump kernel did not lower");
-  }
+  CHECK(program.has_value());
   std::vector<MeasurementPoint> points{
       {.label = result.op + "/" + result.context,
        .x = 0.0,

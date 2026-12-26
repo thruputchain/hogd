@@ -374,8 +374,12 @@ TEST(Rv32GasCalibrationMeasurement, RejectsWrongGasAndRecoversOnRemeasurement)
 
 TEST(Rv32GasCalibrationWorkloads, RequiresRepeatedSuccessfulMeasurements)
 {
-  EXPECT_FALSE(measure_workloads(0, 0, 1000.0).has_value());
-  EXPECT_FALSE(measure_workloads(2, 0, 1000.0).has_value());
+  for (const uint32_t repeats : {0U, 2U}) {
+    const auto rejected = measure_workloads(repeats, 0, 1000.0);
+    ASSERT_FALSE(rejected.has_value());
+    EXPECT_TRUE(rejected.error().contains("at least 3 repeats"))
+        << rejected.error();
+  }
   const auto workloads = measure_workloads(3, 0, 1000.0);
   ASSERT_TRUE(workloads.has_value()) << workloads.error();
   ASSERT_EQ(workloads->size(), 11U);

@@ -2,7 +2,6 @@
 
 #include <array>
 #include <cstddef>
-#include <cstdint>
 #include <expected>
 #include <map>
 #include <memory>
@@ -11,6 +10,8 @@
 #include <utility>
 #include <vector>
 
+#include "hogd/base/log.h"
+#include "hogd/base/types.h"
 #include "hogd/hog_exec/runtime/rv32/gas_calibration/kernel.h"
 #include "hogd/hog_exec/runtime/rv32/gas_calibration/lowering_audit.h"
 #include "hogd/hog_exec/runtime/rv32/gas_calibration/measure.h"
@@ -356,9 +357,7 @@ measure_workloads(uint32_t repeats, uint32_t warmup_runs, double target_ns)
   std::vector<uint32_t> measured_trip_counts;
   for (const Workload &workload : workload_table()) {
     const auto trip = trip_counts.find(workload.name);
-    if (trip == trip_counts.end()) {
-      return std::unexpected("missing workload trip count: " + workload.name);
-    }
+    CHECK(trip != trip_counts.end());
     const std::optional<BuiltWorkload> tuned =
         build_workload(workload, trip->second);
     if (!tuned.has_value()) {
