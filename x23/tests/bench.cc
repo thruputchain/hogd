@@ -67,6 +67,42 @@ deserialize_full_vec(benchmark::State &state)
 BENCHMARK(deserialize_full_vec<x23::Vec<std::uint32_t, 64>>);
 BENCHMARK(deserialize_full_vec<x23::Vec<fix_4, 100>>);
 
+template<x23::is_xdr_type X>
+void
+try_deserialize_xdr(benchmark::State &state)
+{
+  X x{};
+  x23::Buf b = x23::serialize(x);
+  for (auto _ : state) {
+    benchmark::DoNotOptimize(b);
+    auto status = x23::try_deserialize(&x, b);
+    benchmark::DoNotOptimize(status);
+    benchmark::DoNotOptimize(x);
+  }
+}
+BENCHMARK(try_deserialize_xdr<std::tuple<>>);
+BENCHMARK(try_deserialize_xdr<fix_4>);
+BENCHMARK(try_deserialize_xdr<fix_4_100>);
+BENCHMARK(try_deserialize_xdr<u_4_12>);
+BENCHMARK(try_deserialize_xdr<x23::Vec<std::uint32_t, 64>>);
+
+template<x23::is_xdr_type X>
+void
+try_deserialize_full_vec(benchmark::State &state)
+{
+  X x;
+  x.resize(x.max_size());
+  x23::Buf b = x23::serialize(x);
+  for (auto _ : state) {
+    benchmark::DoNotOptimize(b);
+    auto status = x23::try_deserialize(&x, b);
+    benchmark::DoNotOptimize(status);
+    benchmark::DoNotOptimize(x);
+  }
+}
+BENCHMARK(try_deserialize_full_vec<x23::Vec<std::uint32_t, 64>>);
+BENCHMARK(try_deserialize_full_vec<x23::Vec<fix_4, 100>>);
+
 void
 serialize_cxs_integers(benchmark::State &state)
 {

@@ -47,10 +47,9 @@ template<> struct Serializer<SerializationFormat::kTxs> {
       -> detail::deserialize_return_t<Args...>
   {
     auto args = std::tuple<std::remove_cvref_t<Args>...>{};
-    try {
-      x23::deserialize(&args, x23::BufView{data});
-    } catch (const x23::XdrException &e) {
-      trace("TXS Deserialize failed: {}", e.what());
+    if (auto status = x23::try_deserialize(&args, x23::BufView{data});
+        !status) {
+      trace("TXS Deserialize failed: {}", status.error());
       return std::nullopt;
     }
 
