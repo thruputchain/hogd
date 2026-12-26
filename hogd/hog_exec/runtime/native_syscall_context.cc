@@ -66,13 +66,4 @@ NativeSyscallContext::modify_native_token_balance(
   return handler_.modify_native_token_balance(address, amount);
 }
 
-x23::Async<HostFnStatus<SyscallErrorCode>>
-NativeSyscallContext::finish_awaited_syscall(MaybeAsyncSyscallResult pending)
-{
-  auto [res, gas_consumed] = co_await pending;
-  // As in direct_syscall().
-  std::ignore = consume_gas(gas_consumed);
-  co_return res;
-}
-
 } // namespace hogd

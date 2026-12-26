@@ -51,9 +51,7 @@ public:
     else {
       AliasGuard guard;
       auto parsed = parse_args<Syscall>(guard, std::forward<Args>(args)...);
-      return finish_awaited_syscall(
-          wrap_after_parse<Meta>(guard.check(), &handler_, gas_remaining(),
-                                 Meta::kSyscallNo, std::move(parsed)));
+      return finish_awaited_syscall<Meta>(guard.check(), std::move(parsed));
     }
   }
 
@@ -123,10 +121,19 @@ private:
   const GasAmount initial_gas_amount_;
   GasAmount gas_remaining_;
 
-  // Awaits a syscall that might wait, then charges what it consumed. Out of
-  // line for the reason native_token_balance is.
+  // Runs a syscall that might wait, then charges what it consumed. The body
+  // starts inside this frame, so a failed frame allocation starts nothing.
+  template<typename Meta, typename Parsed>
   x23::Async<HostFnStatus<SyscallErrorCode>>
-  finish_awaited_syscall(MaybeAsyncSyscallResult pending);
+  finish_awaited_syscall(bool args_ok, Parsed parsed)
+  {
+    auto [res, gas_consumed] =
+        co_await wrap_after_parse<Meta>(args_ok, &handler_, gas_remaining(),
+                                        Meta::kSyscallNo, std::move(parsed));
+    // As in direct_syscall().
+    std::ignore = consume_gas(gas_consumed);
+    co_return res;
+  }
 
   // The arguments in the parsed form wrap_after_parse expects, registered
   // with [guard].
