@@ -52,7 +52,7 @@ struct RepeatedEmpty {
   using value_type = std::tuple<>;
   std::ranges::repeat_view<value_type, size_t> values;
 
-  static constexpr size_t max_size() { return Buf::max_size(); }
+  static constexpr size_t max_size() { return kMaxXdrSize; }
   auto size() const { return values.size(); }
   auto begin() const { return values.begin(); }
   auto end() const { return values.end(); }

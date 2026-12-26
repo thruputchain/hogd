@@ -606,10 +606,13 @@ can_use_xdr_size()
     return false;
   else if constexpr (is_boxed_leaf<X>)
     return can_use_xdr_size<typename X::value_type>();
-  else if constexpr (is_xdr_cat<X, kString, kOpaqueVec>)
-    return X::max_size() <= kMaxXdrSize;
+  else if constexpr (is_xdr_cat<X, kString>)
+    return std::same_as<std::remove_cv_t<X>, BoundedStr<X::kMaxSize>> &&
+           X::max_size() <= kMaxXdrSize;
+  else if constexpr (is_xdr_cat<X, kOpaqueVec>)
+    return is_vec<std::remove_cv_t<X>> && X::max_size() <= kMaxXdrSize;
   else if constexpr (is_xdr_cat<X, kVec>)
-    return X::max_size() <= kMaxXdrSize &&
+    return is_vec<std::remove_cv_t<X>> && X::max_size() <= kMaxXdrSize &&
            can_use_xdr_size<typename X::value_type>();
   else if constexpr (is_xdr_cat<X, kArray, kPtr>)
     return can_use_xdr_size<typename X::value_type>();
@@ -708,12 +711,8 @@ struct SerializationSizer {
       opaque(x.size());
     }
     else if constexpr (is_xdr_cat<X, kVec, kPtr, kArray>) {
-      if constexpr (!is_xdr_cat<X, kArray>) {
-        if constexpr (X::max_size() <= kMaxXdrSize)
-          add(4);
-        else
-          put_size(x.size());
-      }
+      if constexpr (!is_xdr_cat<X, kArray>)
+        put_size(x.size());
       put_elements(x);
     }
     else if constexpr (is_xdr_struct<X>)
