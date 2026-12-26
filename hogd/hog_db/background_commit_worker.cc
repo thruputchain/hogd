@@ -51,7 +51,7 @@ struct TransferChunkView {
   ChunkItems<Delta> deltas;
 };
 
-size_t
+[[maybe_unused]] size_t
 xdr_size(const TransferChunkView &view)
 {
   return x23::xdr_size(view.block) + x23::xdr_size(view.chunk_index) +

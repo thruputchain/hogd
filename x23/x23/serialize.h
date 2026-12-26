@@ -14,8 +14,8 @@
 #include <expected>
 #include <format>
 #include <initializer_list>
+#include <iterator>
 #include <limits>
-#include <ranges>
 #include <span>
 #include <string>
 #include <system_error>
@@ -684,7 +684,7 @@ struct SerializationSizer {
   {
     if (!valid_)
       return;
-    using X = std::ranges::range_value_t<Range>;
+    using X = std::remove_cvref_t<decltype(*std::begin(r))>;
     if constexpr (can_use_xdr_size<X>() && has_fixed_size<X>())
       add_fixed<X>(r.size());
     else
