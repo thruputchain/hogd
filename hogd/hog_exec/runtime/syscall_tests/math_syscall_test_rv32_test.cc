@@ -242,9 +242,7 @@ TEST_F(MathSyscallTestRv32Test, U256SqrtRoots)
   EXPECT_EQ(u256_sqrt(u256_le(0x8000'0000'0000'0000, 0, 0, 0)),
             u128(0xb504'f333'f9de'6484, 0x597d'89b3'754a'be9f));
   // The largest value has the largest root.
-  EXPECT_EQ(u256_sqrt(u256_le(~uint64_t{0}, ~uint64_t{0}, ~uint64_t{0},
-                              ~uint64_t{0})),
-            u128(~uint64_t{0}, ~uint64_t{0}));
+  EXPECT_EQ(u256_sqrt(u256_le(kOnes, kOnes, kOnes, kOnes)), u128(kOnes, kOnes));
 
   // The square of 0xfedcba98765432100123456789abcdef, and the value below
   // it, whose root is one less.
