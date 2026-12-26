@@ -142,7 +142,7 @@ show(const X0 &x, size_t indent = 0, Out ret = {})
       }
     }
     else
-      panic("Cannot format xdr_type of unknown catetory");
+      throw XdrException("Cannot format xdr_type of unknown catetory");
   };
 
   go(&ret, x, indent);

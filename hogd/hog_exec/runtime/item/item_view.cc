@@ -165,8 +165,8 @@ RetrocausalQueueItem::make_replacement_item(
   // bounded by kRetrocausalQueueBlockEntriesMaxLen (see the static_assert in
   // the header). Narrow explicitly so the conversion is intentional, not an
   // implicit uint32 -> uint16 truncation.
-  CHECK_LE(consumed_entries.size(),
-           static_cast<size_t>(kRetrocausalQueueBlockEntriesMaxLen));
+  assert(consumed_entries.size() <=
+         static_cast<size_t>(kRetrocausalQueueBlockEntriesMaxLen));
   auto retrocausally_consumed_count =
       static_cast<uint16_t>(consumed_entries.size());
 

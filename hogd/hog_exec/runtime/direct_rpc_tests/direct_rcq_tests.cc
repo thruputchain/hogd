@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include <cstdint>
+#include <exception>
 #include <optional>
 #include <utility>
 #include <vector>
@@ -5015,12 +5016,13 @@ TEST_F(DirectRCQTests, RCQBlockEntryCapFitsRamdbItemLimit)
     ASSERT_TRUE(tx.commit_transaction()().has_value());
   }
 
-  // One past the cap is not representable: added_entries is wire-bounded at
-  // kRetrocausalQueueBlockEntriesMaxLen, so a Byzantine executor's over-cap
-  // push fails to deserialize at HogDb rather than reach commit.
-  static_assert(
-      decltype(RetrocausalQueueInsertDelta::added_entries)::max_size() ==
-      kRetrocausalQueueBlockEntriesMaxLen);
+  // One past the cap is not constructable: added_entries is wire-bounded at
+  // kRetrocausalQueueBlockEntriesMaxLen, so building an over-cap delta throws.
+  // This is the same type-level enforcement that makes a Byzantine executor's
+  // over-cap push fail to deserialize at HogDb rather than reach commit.
+  EXPECT_THROW(make_rcq_insert_delta(
+                   make_entries(kRetrocausalQueueBlockEntriesMaxLen + 1, 256)),
+               std::exception);
 }
 
 // NOLINTEND(bugprone-unchecked-optional-access)

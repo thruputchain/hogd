@@ -379,11 +379,12 @@ template<typename Logger = RpcNoLogger> struct SRpcStream : public SRpcFd {
             logger_.template log_client<ProcMeta>(*msg, ret.value());
           }
         } catch (XdrException &e) {
-          // Catch the XdrException base, not just XdrBadInput: letting a
-          // sibling escape this callback would cross the noexcept boundary in
-          // SRpcFd::input and call std::terminate.  Hand the caught exception
-          // back to the blocked caller as-is; callers catch the generic
-          // XdrException base.
+          // Catch the XdrException base, not just XdrBadInput: a malformed
+          // reply body can also throw XdrLengthError (e.g. an oversized
+          // bounded vector count), and letting a sibling escape this callback
+          // would cross the noexcept boundary in SRpcFd::input and call
+          // std::terminate.  Hand the caught exception back to the blocked
+          // caller as-is; callers catch the generic XdrException base.
           if (logging)
             logger_.template log_client<ProcMeta>(
                 *msg, uformat("deserializion error: {}", e.what()));

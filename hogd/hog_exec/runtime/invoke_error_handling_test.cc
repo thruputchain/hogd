@@ -806,9 +806,10 @@ TEST_F(InvokeErrorHandlingTest, RejectedInvokeIsNoOpOnPriorReturnBuffer)
 //
 // Statement order is not otherwise observable, so the probe is a calldata span
 // the host cannot possibly copy: one byte longer than Calldata's maximum size.
-// Reaching the copy panics in x23::Vec's bound check, so the pre-fix ordering
-// fails this test by crashing it, and the span itself is never read either
-// way. Only a native caller can build a span
+// Reaching the copy throws x23::XdrLengthError out of the syscall body, which
+// wrap_after_parse turns into HostFnErrorCode::Unrecoverable -- so the pre-fix
+// ordering fails this test with a structured error rather than a crash, and the
+// span itself is never read either way. Only a native caller can build a span
 // that long (rv32 spans are u32-bounded), which is exactly why it
 // works as an ordering probe rather than as a reachable guest input.
 //

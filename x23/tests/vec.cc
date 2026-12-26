@@ -1,7 +1,6 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
-#include <cstdlib>
 #include <memory>
 #include <new>
 #include <ranges>
@@ -13,7 +12,6 @@
 
 #include <gtest/gtest.h>
 
-#include "death_test.h"
 #include "x23/vec.h"
 
 using namespace x23;
@@ -38,7 +36,11 @@ TEST(VecBounds, NarrowingMoveRejectsOversize)
 {
   Vec<int, 2> dest{9};
   Vec<int, 4> source{1, 2, 3};
-  X23_EXPECT_DEATH(dest = std::move(source), "3 exceeds max size");
+  auto *data = source.data();
+  EXPECT_THROW(dest = std::move(source), XdrLengthError);
+  EXPECT_EQ(dest, (Vec<int, 2>{9}));
+  EXPECT_EQ(source, (Vec<int, 4>{1, 2, 3}));
+  EXPECT_EQ(source.data(), data);
 }
 
 TEST(VecBounds, MoveBetweenBounds)
@@ -56,10 +58,11 @@ TEST(VecBounds, MoveBetweenBounds)
   EXPECT_EQ(small, (Vec<int, 2>{1, 2}));
 }
 
-TEST(VecBounds, NarrowingConstructorRejectsOversize)
+TEST(VecBounds, NarrowingConstructorPreservesSourceOnFailure)
 {
   Vec<int, 4> source{1, 2, 3};
-  X23_EXPECT_DEATH((Vec<int, 2>{std::move(source)}), "3 exceeds max size");
+  EXPECT_THROW((Vec<int, 2>{std::move(source)}), XdrLengthError);
+  EXPECT_EQ(source, (Vec<int, 4>{1, 2, 3}));
 }
 
 TEST(VecBounds, OverwriteAtMaximumSize)
@@ -107,12 +110,15 @@ TEST(VecBounds, OverwriteEmptyAndShrink)
 TEST(VecBounds, OverwriteRejectsOversizeBeforeCallback)
 {
   Vec<uint8_t, 4> bytes{1, 2};
-  // A clean exit from the callback fails the death test.
-  X23_EXPECT_DEATH(bytes.resize_and_overwrite(5,
-                                              [](uint8_t *, size_t) -> size_t {
-                                                std::_Exit(0);
-                                              }),
-                   "5 exceeds max size");
+  bool called = false;
+  EXPECT_THROW(bytes.resize_and_overwrite(5,
+                                          [&](uint8_t *, size_t) {
+                                            called = true;
+                                            return 0;
+                                          }),
+               XdrLengthError);
+  EXPECT_FALSE(called);
+  EXPECT_EQ(bytes, (Vec<uint8_t, 4>{1, 2}));
 }
 
 TEST(VecAlias, CopyElementDuringGrowth)
@@ -219,12 +225,15 @@ TEST(VecAlias, FailedConstructionPreservesElements)
   EXPECT_EQ(values.front(), std::string(128, 'z'));
 }
 
-TEST(VecBounds, GrowthPastBoundPanics)
+TEST(VecBounds, FailedGrowthDoesNotMoveArgument)
 {
   Vec<std::unique_ptr<int>, 1> values;
   values.push_back(std::make_unique<int>(42));
-  X23_EXPECT_DEATH(values.push_back(std::move(values.front())),
-                   "2 exceeds max size");
+  auto *ptr = values.front().get();
+  EXPECT_THROW(values.push_back(std::move(values.front())), XdrLengthError);
+  ASSERT_EQ(values.size(), 1UZ);
+  EXPECT_EQ(values.front().get(), ptr);
+  EXPECT_EQ(*values.front(), 42);
 }
 
 TEST(StrValueCategory, BoundedResultsRetainBound)
@@ -233,7 +242,8 @@ TEST(StrValueCategory, BoundedResultsRetainBound)
   auto sub = text.substr(1, 2);
   static_assert(std::same_as<decltype(sub), BoundedStr<4>>);
   EXPECT_EQ(std::string_view(sub), "bc");
-  X23_EXPECT_DEATH(text + std::string_view("e"), "5 exceeds max size");
+  EXPECT_THROW(text + std::string_view("e"), XdrLengthError);
+  EXPECT_EQ(std::string_view(text), "abcd");
 }
 
 TEST(StrValueCategory, MoveTransfersStorage)
@@ -406,10 +416,11 @@ TEST(VecCopy, FailedRangeConstructionDestroysPartialCopy)
   EXPECT_EQ(CopyFailure::live_, 0);
 }
 
-TEST(VecBounds, AppendSizeOverflowPanics)
+TEST(VecBounds, AppendSizeOverflowPreservesContents)
 {
   Vec<int> values{1};
-  X23_EXPECT_DEATH(values.append_range(HugeRange{}), "Cannot append_range");
+  EXPECT_THROW(values.append_range(HugeRange{}), XdrLengthError);
+  EXPECT_EQ(values, (Vec<int>{1}));
 }
 
 TEST(VecViews, ByteViewAndStringUtilities)

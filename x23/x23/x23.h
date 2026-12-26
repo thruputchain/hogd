@@ -24,6 +24,10 @@
 
 namespace x23 {
 
+struct XdrBadUnionAccess : XdrException {
+  using XdrException::XdrException;
+};
+
 enum class XdrCategory {
   kInvalid = 0,
   kPrimitive = 1 << 1,
@@ -227,7 +231,7 @@ template<typename T> struct Ptr : std::unique_ptr<T> {
       emplace();
       break;
     default:
-      [[unlikely]] panic("Attempt to resize Ptr to more than 1");
+      [[unlikely]] throw XdrLengthError("Attempt to resize Ptr to more than 1");
     }
   }
   static void reserve(size_t /*unused*/) {}
@@ -512,13 +516,15 @@ public:
   static constexpr decltype(auto) get(U &&u)
   {
     if (int n = index(u); n < 0)
-      panic("attempt to access field {} in {} with invalid discriminant {}",
-            I > 0 ? meta::field_names[I] : "void", meta::type_name,
-            get_discriminant(u));
+      throw XdrBadUnionAccess(
+          "attempt to access field {} in {} with invalid discriminant {}",
+          I > 0 ? meta::field_names[I] : "void", meta::type_name,
+          get_discriminant(u));
     else if (n != I)
-      panic("attempt to access field {} in {} when {} is selected",
-            I > 0 ? meta::field_names[I] : "void", meta::type_name,
-            n > 0 ? meta::field_names[n] : "void");
+      throw XdrBadUnionAccess(
+          "attempt to access field {} in {} when {} is selected",
+          I > 0 ? meta::field_names[I] : "void", meta::type_name,
+          n > 0 ? meta::field_names[n] : "void");
     return unsafe_get<I>(std::forward<U>(u));
   }
 
@@ -582,16 +588,18 @@ private:
   {
     if (int n = index(d); n <= 0) {
       if constexpr (sizeof...(Args) > 0)
-        panic("constructor arguments supplied for {} discriminant {} in {}",
-              n == 0 ? "void" : "invalid", d, meta::type_name);
+        throw XdrBadUnionAccess(
+            "constructor arguments supplied for {} discriminant {} in {}",
+            n == 0 ? "void" : "invalid", d, meta::type_name);
     }
     else
       with_n<union_size, 1>(n, [&u, &args...](auto n) {
         if constexpr (std::constructible_from<union_element_t<n>, Args...>)
           do_construct<n>(u, std::forward<Args>(args)...);
         else
-          panic("{} invalid constructor arguments for field {} in {}",
-                sizeof...(Args), meta::field_names[n], meta::type_name);
+          throw XdrBadUnionAccess(
+              "{} invalid constructor arguments for field {} in {}",
+              sizeof...(Args), meta::field_names[n], meta::type_name);
       });
     u.*fieldptr<0>() = d;
   }
