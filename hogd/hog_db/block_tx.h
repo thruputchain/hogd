@@ -169,11 +169,12 @@ private:
                 ValueDisposal::kSkipDestructors>
       addr_balance_locks_;
   ConcurrentMap<ItemKey, ItemLock, SipHash24Hasher> item_locks_;
-  // The refcounts that bump_contract_refcount moves, by code hash. Deploys are
-  // rare, so a small table.
+  // The refcounts that bump_contract_refcount moves, by code hash. Chains
+  // never split, so the table must hold a block of many deploys; commit clears
+  // and scans every head, so it stays far smaller than item_locks_.
   ConcurrentMap<SHA256Hash, ContractRefcount, SipHash24Hasher,
                 ValueDisposal::kSkipDestructors>
-      contract_refcounts_{1024};
+      contract_refcounts_{65'536};
   BackgroundCommitWorker &background_commit_worker_;
   BlockHeight block_height_;
   std::optional<ChangeSet> changeset_;
