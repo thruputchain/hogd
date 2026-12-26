@@ -46,13 +46,16 @@ hex(auto const &bytes)
 {
   return "0x" + encode_hex(std::as_bytes(std::span(bytes)));
 }
-void
+std::expected<void, std::string>
 write_bytes(const std::filesystem::path &path, auto const &value)
 {
   auto bytes = x23::serialize(value);
   std::ofstream out(path, std::ios::binary);
-  out.exceptions(std::ios::failbit | std::ios::badbit);
   out.write(reinterpret_cast<const char *>(bytes.data()), bytes.size());
+  out.close();
+  if (!out)
+    return std::unexpected("cannot write " + path.string());
+  return {};
 }
 struct Corpus {
   NetworkHash network{};
@@ -233,11 +236,13 @@ generate(int argc, char **argv)
     c.sign(tx, i % nusers);
     init.initialization_txs.back().push_back(std::move(tx));
   }
-  write_bytes(out / "genesis.xdr", init);
+  if (auto written = write_bytes(out / "genesis.xdr", init); !written)
+    return written;
   std::filesystem::copy_file(artifacts / "artifacts.json",
-                             out / "artifacts.json");
+                             out / "artifacts.json", ec);
+  if (ec)
+    return std::unexpected("cannot copy artifacts.json: " + ec.message());
   std::ofstream txout(out / "transactions.jsonl");
-  txout.exceptions(std::ios::failbit | std::ios::badbit);
   auto emit = [&](const SignedTransaction &tx, uint64_t due, int phase,
                   const char *kind, size_t app, size_t user, int dependency) {
     std::string json;
@@ -320,6 +325,9 @@ generate(int argc, char **argv)
       ++offset;
     }
   }
+  txout.close();
+  if (!txout)
+    return std::unexpected<std::string>("cannot write transactions.jsonl");
   std::string metadata;
   json::Writer(metadata).object([&](json::Writer &w) {
     w.field("schemaVersion", int64_t(2));
@@ -358,7 +366,7 @@ generate(int argc, char **argv)
 } // namespace
 } // namespace hogd
 int
-main(int argc, char **argv)
+main(int argc, char **argv) // NOLINT(bugprone-exception-escape)
 {
   if (hogd::hogd_init(argc, argv, false))
     return 1;
