@@ -353,10 +353,11 @@ struct ReadyLargeReplyServer : LargeReplyServer {
 
 struct SuspendedLargeReplyServer : LargeReplyServer {
   Awaitable<void> gate_;
-  CoroCB<void> resume_{gate_};
+  CoroCB<void> resume_;
 
   Async<ZeroData> echo(Data)
   {
+    resume_ = CoroCB{gate_};
     co_await gate_;
     co_return ZeroData{words};
   }

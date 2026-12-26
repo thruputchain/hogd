@@ -76,9 +76,9 @@ TEST(RpcMessage, CallAndRecord)
   EXPECT_EQ(getbe<uint32_t>(record.data()), 0x80000000U | (record.size() - 4));
   auto expected = serialize(msg, payload);
   EXPECT_TRUE(std::ranges::equal(record.subspan(4), expected));
-  auto checked = try_make_record(msg, payload);
-  ASSERT_TRUE(checked);
-  EXPECT_EQ(*checked, record);
+  Buf checked;
+  ASSERT_TRUE(try_make_record_to(&checked, msg, payload));
+  EXPECT_EQ(checked, record);
 }
 
 TEST(RpcMessage, RejectsOversizedRecordsBeforeAllocation)
@@ -87,14 +87,19 @@ TEST(RpcMessage, RejectsOversizedRecordsBeforeAllocation)
   const size_t words = (kMaxRecordPayloadSize - xdr_size(msg)) / 4;
   for (size_t count : {words + 1, kMaxRecordPayloadSize / 4 + 1,
                        std::numeric_limits<size_t>::max() / 4 + 1}) {
-    auto record = try_make_record(msg, RepeatedWords{count});
-    ASSERT_FALSE(record);
-    EXPECT_EQ(record.error(), XdrErrorCode::kLengthExceeded);
+    Buf record;
+    auto status = try_make_record_to(&record, msg, RepeatedWords{count});
+    ASSERT_FALSE(status);
+    EXPECT_EQ(status.error(), XdrErrorCode::kLengthExceeded);
+    EXPECT_TRUE(record.empty());
     EXPECT_THROW(make_record(msg, RepeatedWords{count}), XdrLengthError);
   }
-  auto padded = try_make_record(msg, RepeatedWords{words}, BufView("a", 1));
-  ASSERT_FALSE(padded);
-  EXPECT_EQ(padded.error(), XdrErrorCode::kLengthExceeded);
+  Buf padded;
+  auto status =
+      try_make_record_to(&padded, msg, RepeatedWords{words}, BufView("a", 1));
+  ASSERT_FALSE(status);
+  EXPECT_EQ(status.error(), XdrErrorCode::kLengthExceeded);
+  EXPECT_TRUE(padded.empty());
 }
 
 TEST(RpcMessage, AppendsRecordsAndPreservesBufferOnLengthError)

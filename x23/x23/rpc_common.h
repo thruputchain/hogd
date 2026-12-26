@@ -146,16 +146,6 @@ try_make_record_to(Vec<uint8_t, N> *bufp, const rpc_msg &msg, const X &...x)
 }
 
 template<is_xdr_serializable... X>
-[[nodiscard]] XdrStatus<Buf>
-try_make_record(const rpc_msg &msg, const X &...x)
-{
-  XdrStatus<Buf> ret;
-  if (auto status = try_make_record_to(&*ret, msg, x...); !status) [[unlikely]]
-    ret = status.error();
-  return ret;
-}
-
-template<is_xdr_serializable... X>
 Buf
 make_record(const rpc_msg &msg, const X &...x)
 {
