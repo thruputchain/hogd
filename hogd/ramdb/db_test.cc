@@ -883,6 +883,45 @@ TEST_F(DatabaseTest, CheckLeavesUncommittedTailInPlace)
   EXPECT_EQ(file_size(), committed_size);
 }
 
+// hog_db starts with check() and then open_lsn() at the LSN check() returned.
+// The next start's check() must still pass.
+TEST_F(DatabaseTest, OpenLsnAtLastCommitTruncatesUncommittedTail)
+{
+  auto file_size = [this] { return dir_.stat("0.log").value().st_size; };
+  const size_t heap_size =
+      Database::estimate_heap_size(kInsertions * 2, kKeySize, kValueSize);
+
+  insert_n(kInsertions);
+  DBStatus<uint64_t> lsn = db_->sync();
+  ASSERT_TRUE(lsn);
+  const off_t committed_size = file_size(); // NOLINT(misc-include-cleaner)
+  const Oracle committed = oracle_;
+  // A crash between a batch's records and its commit record leaves this.
+  insert_n(kInsertions);
+  ASSERT_TRUE(db_->sync());
+  db_.reset();
+  {
+    ErrnoStatus<File> f = dir_.openat("0.log", O_WRONLY);
+    ASSERT_TRUE(static_cast<bool>(f));
+    constexpr off_t kCommitRecordBytes = sizeof(ItemHeader) + sizeof(uint32_t);
+    ASSERT_TRUE(
+        static_cast<bool>(f->ftruncate(file_size() - kCommitRecordBytes)));
+  }
+
+  DBStatus<uint64_t> checked = Database::check(dir_.get_path(), heap_size);
+  ASSERT_TRUE(checked);
+  ASSERT_EQ(*checked, *lsn);
+  ASSERT_TRUE(static_cast<bool>(open_db(*checked)));
+  oracle_ = committed;
+  check_integrity();
+  db_.reset();
+
+  EXPECT_EQ(file_size(), committed_size);
+  DBStatus<uint64_t> next = Database::check(dir_.get_path(), heap_size);
+  ASSERT_TRUE(next) << next.error();
+  EXPECT_EQ(*next, *lsn);
+}
+
 // Recovery must reject a WAL whose final commit marker's LSN was tampered below
 // cur_lsn to skip (and silently drop) its buffered durable batch (#4320).
 TEST_F(DatabaseTest, RecoveryRejectsSkippedWalCommitMarker)
