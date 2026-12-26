@@ -217,6 +217,22 @@ TEST(Serialize, HonorsDestinationBoundIncludingPadding)
   EXPECT_EQ(view_output, (Vec<uint8_t, 12>{0xa5}));
 }
 
+TEST(Serialize, LimitsAppendedBytesIndependentlyOfDestinationCapacity)
+{
+  Buf output{1, 2, 3, 4, 5, 6, 7, 8};
+  const auto prefix = output;
+  ASSERT_TRUE((try_serialize_to<Buf::kMaxSize, 8>(&output, uint64_t{42})));
+  EXPECT_TRUE(std::ranges::equal(output.subspan(0, prefix.size()), prefix));
+  EXPECT_EQ(output.size(), prefix.size() + 8);
+  EXPECT_EQ(getbe<uint64_t>(output.data() + prefix.size()), 42U);
+  const auto saved = output;
+  auto status =
+      try_serialize_to<Buf::kMaxSize, 8>(&output, uint64_t{42}, uint32_t{7});
+  ASSERT_FALSE(status);
+  EXPECT_EQ(status.error(), XdrErrorCode::kLengthExceeded);
+  EXPECT_EQ(output, saved);
+}
+
 TEST(Serialize, BoundedByteRangesUseActualSizeForTightDestinations)
 {
   auto check = []<typename X>() {
