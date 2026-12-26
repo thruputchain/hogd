@@ -92,10 +92,7 @@ run_gas_usage_metric(uint32_t num_accounts)
   SignedTransactionBatch work_txs;
   parallel_batch_to_t(extend_result.value().work_txs, work_txs,
                       kNoBatchSizeLimit)();
-  if (work_txs.empty()) {
-    return std::unexpected<std::string>(
-        "No transactions generated from extend");
-  }
+  CHECK(!work_txs.empty());
 
   // Execute the first transaction from extend()
   auto const &tx = work_txs[0];

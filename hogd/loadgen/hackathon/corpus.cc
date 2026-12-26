@@ -7,6 +7,7 @@
 #include <iostream>
 #include <limits>
 #include <map>
+#include <optional>
 #include <random>
 #include <span>
 #include <string>
@@ -118,26 +119,25 @@ generate(int argc, char **argv)
       return std::unexpected<std::string>("arguments require values");
     args[argv[i]] = argv[i + 1];
   }
+  std::map<std::string, uint64_t> numbers;
   for (const auto &[name, value] : args) {
-    if (name != "--out" && name != "--artifacts" && name != "--apps" &&
-        name != "--users" && name != "--wallets" && name != "--seed" &&
-        name != "--stage-seconds" && name != "--warmup-seconds" &&
-        name != "--shared-code" && name != "--rate-divisor" &&
-        name != "--rate-multiplier")
+    if (name == "--out" || name == "--artifacts")
+      continue;
+    if (name != "--apps" && name != "--users" && name != "--wallets" &&
+        name != "--seed" && name != "--stage-seconds" &&
+        name != "--warmup-seconds" && name != "--shared-code" &&
+        name != "--rate-divisor" && name != "--rate-multiplier")
       return std::unexpected("unknown argument " + name);
-    if (name != "--out" && name != "--artifacts" &&
-        !try_parse_integer<uint64_t>(value))
+    std::optional<uint64_t> parsed = try_parse_integer<uint64_t>(value);
+    if (!parsed)
       return std::unexpected<std::string>("invalid number");
+    numbers.emplace(name, *parsed);
   }
   if (!args.contains("--out") || !args.contains("--artifacts"))
     return std::unexpected<std::string>("--out and --artifacts are required");
-  // Every number was parsed above.
   const auto number = [&](const char *key, uint64_t fallback) {
-    const auto found = args.find(key);
-    if (found == args.end())
-      return fallback;
-    // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
-    return *try_parse_integer<uint64_t>(found->second);
+    const auto found = numbers.find(key);
+    return found == numbers.end() ? fallback : found->second;
   };
   const size_t count = number("--apps", 500), nusers = number("--users", 100);
   const size_t nwallets = number("--wallets", 5);
