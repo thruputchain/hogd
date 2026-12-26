@@ -4,7 +4,6 @@
 #include <cstdio>
 #include <memory>
 #include <set>
-#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -375,11 +374,12 @@ TEST(Rv32GasCalibrationMeasurement, RejectsWrongGasAndRecoversOnRemeasurement)
 
 TEST(Rv32GasCalibrationWorkloads, RequiresRepeatedSuccessfulMeasurements)
 {
-  EXPECT_THROW((void)measure_workloads(0, 0, 1000.0), std::runtime_error);
-  EXPECT_THROW((void)measure_workloads(2, 0, 1000.0), std::runtime_error);
+  EXPECT_FALSE(measure_workloads(0, 0, 1000.0).has_value());
+  EXPECT_FALSE(measure_workloads(2, 0, 1000.0).has_value());
   const auto workloads = measure_workloads(3, 0, 1000.0);
-  ASSERT_EQ(workloads.size(), 11U);
-  for (const auto &workload : workloads) {
+  ASSERT_TRUE(workloads.has_value()) << workloads.error();
+  ASSERT_EQ(workloads->size(), 11U);
+  for (const auto &workload : *workloads) {
     EXPECT_EQ(workload.samples, 3U);
     EXPECT_GT(workload.scheduled_gas_per_iteration, 0U);
   }
