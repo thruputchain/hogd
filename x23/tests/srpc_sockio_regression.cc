@@ -186,11 +186,11 @@ write_all(int fd, BufView bytes)
 } // namespace
 
 // Regression test for issue #3091: a SUCCESS reply whose bounded-vector result
-// declares more elements than the type permits throws XdrLengthError during
-// decode.  The SRPC client callback must catch the XdrException base (not just
-// XdrBadInput) so the exception does not escape SRpcFd::input(BufView) noexcept
-// and call std::terminate.  Expected behaviour: the blocked caller is released
-// with a translated XdrBadInput and the process survives.
+// declares more elements than the type permits throws during decode.  The SRPC
+// client callback must catch the XdrException base (not just XdrBadInput) so
+// the exception does not escape SRpcFd::input(BufView) noexcept and call
+// std::terminate.  Expected behaviour: the blocked caller is released with a
+// translated XdrBadInput and the process survives.
 TEST(SrpcRegression, OversizedBoundedVecReplyIsDecodeError)
 {
   auto bind_addr = HostPort{"127.0.0.1", 0}.to_addr();

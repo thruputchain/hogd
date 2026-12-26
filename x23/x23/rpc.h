@@ -187,39 +187,46 @@ private:
 
     MaybeAsync<Buf> operator()(BufViewEnd argbytes)
     try {
+      arg_type args;
+      if (auto status = try_deserialize(&args, argbytes); !status)
+        return error(status.error());
+      d_.logger_.template log_server<ProcMeta>(*callmsg_, args);
+      // Argument errors retain callmsg_; handler failures do not. The
+      // reader's call message does not outlive coroutine suspension.
+      callmsg_ = nullptr;
       // NOLINTNEXTLINE(readability-identifier-naming)
       constexpr bool returns_void = std::is_void_v<return_type>;
-      using dispatch_t = decltype(dispatch(argbytes));
+      using dispatch_t = decltype(dispatch(std::move(args)));
       rpc_msg rmsg{.xid = xid_};
       msg_set_reply_stat(&rmsg, SUCCESS);
 
       if constexpr (!is_awaitable<dispatch_t>) {
         if constexpr (returns_void) {
-          dispatch(argbytes);
+          dispatch(std::move(args));
           d_.logger_.template log_server<ProcMeta>(rmsg);
-          return make_record(rmsg);
+          return result(rmsg);
         }
         else {
           // res outlives make_record, so a reply may borrow bytes it guards.
           static_assert(serializes_like<dispatch_t, return_type>);
-          decltype(auto) res = dispatch(argbytes);
+          decltype(auto) res = dispatch(std::move(args));
           d_.logger_.template log_server<ProcMeta>(rmsg, res);
-          return make_record(rmsg, res);
+          return result(rmsg, res);
         }
       }
       else {
-        auto awaitable = dispatch(argbytes);
+        auto awaitable = dispatch(std::move(args));
         decltype(auto) awaiter = detail::get_awaiter(awaitable);
         if (awaiter.await_ready()) {
           if constexpr (returns_void) {
             awaiter.await_resume();
             d_.logger_.template log_server<ProcMeta>(rmsg);
-            return make_record(rmsg);
+            return result(rmsg);
           }
           else {
             serializes_like<return_type> auto res = awaiter.await_resume();
             d_.logger_.template log_server<ProcMeta>(rmsg, res);
-            return make_record(rmsg, res);
+            return result(rmsg, res);
           }
         }
 
@@ -233,59 +240,41 @@ private:
             if constexpr (returns_void) {
               co_await awaitable;
               self.d_.logger_.template log_server<ProcMeta>(rmsg);
-              co_return make_record(rmsg);
+              co_return self.result(rmsg);
             }
             else {
               serializes_like<return_type> auto res = co_await awaitable;
               self.d_.logger_.template log_server<ProcMeta>(rmsg, res);
-              co_return make_record(rmsg, res);
+              co_return self.result(rmsg, res);
             }
           } catch (const std::exception &e) {
-            co_return self.error(e);
+            co_return self.error(e.what());
           }
         }(*this, std::move(awaitable));
       }
     } catch (std::exception &e) {
-      return error(e);
+      return error(e.what());
     }
 
-    decltype(auto) dispatch(BufViewEnd argbytes)
+    decltype(auto) dispatch(arg_type &&args)
     {
       return std::apply(
           [&](auto &...ea) {
-            return ProcMeta::dispatch(*d_.impl_, args(argbytes), ea...);
+            return ProcMeta::dispatch(*d_.impl_, std::move(args), ea...);
           },
           d_.ea_);
     }
 
-    arg_type args(BufViewEnd argbytes)
+    Buf result(const rpc_msg &rmsg,
+               const is_xdr_serializable auto &...res) const
     {
-      arg_type args;
-      deserialize(&args, argbytes);
-      d_.logger_.template log_server<ProcMeta>(*callmsg_, args);
-      // callmsg_ non-null is used to detect that an exception was
-      // thrown during deserialization of arguments.  Also, if we
-      // suspend a coroutine, callmsg_ will no longer be valid anyway.
-      callmsg_ = nullptr;
-      return args;
+      Buf ret;
+      if (auto status = try_make_record_to(&ret, rmsg, res...); !status)
+          [[unlikely]]
+        ret = error(status.error());
+      return ret;
     }
-
-    Buf result(const typename ProcMeta::return_wire_type &res) const noexcept
-    {
-      rpc_msg rmsg{.xid = xid_};
-      msg_set_reply_stat(&rmsg, SUCCESS);
-      d_.logger_.template log_server<ProcMeta>(rmsg, res);
-      try {
-        return make_record(rmsg, res);
-      } catch (const std::exception &e) {
-        return error(e);
-      }
-    }
-    Buf result() const noexcept
-    {
-      return reply(typename ProcMeta::return_wire_type{});
-    }
-    Buf error(const std::exception &e) const
+    Buf error(const auto &message) const
     {
       rpc_msg rmsg{.xid = xid_};
       if (callmsg_) {
@@ -293,16 +282,16 @@ private:
         if constexpr (!std::same_as<Logger, RpcNoLogger>) {
           d_.logger_.template log_server<ProcMeta>(*callmsg_);
           d_.logger_.template log_server<ProcMeta>(
-              rmsg, uformat(" deserialization error: {}", e.what()));
+              rmsg, uformat(" deserialization error: {}", message));
         }
       }
       else {
         msg_set_reply_stat(&rmsg, SYSTEM_ERR);
         std::println(stderr, "{}::{}: {}", ProcMeta::version_meta::version_name,
-                     ProcMeta::proc_name, e.what());
+                     ProcMeta::proc_name, message);
         if constexpr (!std::same_as<Logger, RpcNoLogger>)
           d_.logger_.template log_server<ProcMeta>(rmsg,
-                                                   uformat(" {}", e.what()));
+                                                   uformat(" {}", message));
       }
       return make_record(rmsg);
     }

@@ -498,14 +498,13 @@ BlockTX::stage_locks(ChangeSet &changes, WorkerPool &pool)
         v.second.stage(v.first, changes);
       };
 
-  // No two maps stage the same key, so their jobs can run together.
-  // Entries differ in cost, so give each worker several jobs to balance them.
-  constexpr size_t kJobsPerWorker = 4;
-  const size_t n_jobs = kJobsPerWorker * pool.worker_count();
+  // No two maps stage the same key, so their jobs can run together. Each lock
+  // map's scan splits evenly over the workers; the refcount map is small.
+  const size_t n_jobs = pool.worker_count();
   WorkerPool::JobScope scope(pool);
   item_locks_.submit_for_each(scope, stage_item, n_jobs);
   addr_balance_locks_.submit_for_each(scope, stage_balance, n_jobs);
-  contract_refcounts_.submit_for_each(scope, stage_refcount, n_jobs);
+  contract_refcounts_.submit_for_each(scope, stage_refcount, /*n_jobs=*/1);
   scope.wait();
 
   return status;

@@ -224,21 +224,17 @@ private:
       typename ProcMeta::arg_type args;
       rpc_msg rmsg{.xid = callmsg_.xid};
       try {
-        deserialize(&args, argbytes_);
-      } catch (const XdrException &e) {
-        msg_set_reply_stat(&rmsg, GARBAGE_ARGS);
-        if constexpr (!std::same_as<Logger, RpcNoLogger>) {
-          d_.logger_.template log_server<ProcMeta>(callmsg_);
-          d_.logger_.template log_server<ProcMeta>(
-              rmsg, uformat(" deserialization error: {}", e.what()));
+        if (auto status = try_deserialize(&args, argbytes_); !status) {
+          msg_set_reply_stat(&rmsg, GARBAGE_ARGS);
+          if constexpr (!std::same_as<Logger, RpcNoLogger>) {
+            d_.logger_.template log_server<ProcMeta>(callmsg_);
+            d_.logger_.template log_server<ProcMeta>(
+                rmsg, uformat(" deserialization error: {}", status.error()));
+          }
+          return make_record(rmsg);
         }
-        return make_record(rmsg);
       } catch (const std::exception &e) {
-        // Argument decode can throw exceptions other than XdrException --
-        // notably std::bad_alloc when an unbounded vector of zero-wire-size
-        // elements is decoded with a huge count.  Convert them to SYSTEM_ERR
-        // rather than letting them cross the noexcept SRpcFd::input boundary
-        // and terminate the process.
+        // Storage exceptions must not escape the noexcept input boundary.
         msg_set_reply_stat(&rmsg, SYSTEM_ERR);
         if constexpr (!std::same_as<Logger, RpcNoLogger>) {
           d_.logger_.template log_server<ProcMeta>(callmsg_);
@@ -248,6 +244,15 @@ private:
         return make_record(rmsg);
       }
       d_.logger_.template log_server<ProcMeta>(callmsg_, args);
+      auto error = [&](const auto &message) {
+        msg_set_reply_stat(&rmsg, SYSTEM_ERR);
+        std::println(stderr, "{}::{}: {}", ProcMeta::version_meta::version_name,
+                     ProcMeta::proc_name, message);
+        if constexpr (!std::same_as<Logger, RpcNoLogger>)
+          d_.logger_.template log_server<ProcMeta>(rmsg,
+                                                   uformat(" {}", message));
+        return make_record(rmsg);
+      };
       try {
         auto res = detail::void_to_0tuple([&] {
           return std::apply(
@@ -258,15 +263,13 @@ private:
         });
         msg_set_reply_stat(&rmsg, SUCCESS);
         d_.logger_.template log_server<ProcMeta>(rmsg, res);
-        return make_record(rmsg, res);
+        Buf ret;
+        if (auto status = try_make_record_to(&ret, rmsg, res); !status)
+            [[unlikely]]
+          ret = error(status.error());
+        return ret;
       } catch (const std::exception &e) {
-        msg_set_reply_stat(&rmsg, SYSTEM_ERR);
-        std::println(stderr, "{}::{}: {}", ProcMeta::version_meta::version_name,
-                     ProcMeta::proc_name, e.what());
-        if constexpr (!std::same_as<Logger, RpcNoLogger>)
-          d_.logger_.template log_server<ProcMeta>(rmsg,
-                                                   uformat(" {}", e.what()));
-        return make_record(rmsg);
+        return error(e.what());
       }
     }
   };
@@ -368,36 +371,26 @@ template<typename Logger = RpcNoLogger> struct SRpcStream : public SRpcFd {
       }
       else
         try {
+          XdrStatus<void> status;
           if constexpr (std::is_void_v<typename decltype(ret)::value_type>) {
-            if (!res.empty())
-              throw XdrBadInput("Received bytes for void result of {}::{}",
-                                ProcMeta::version_meta::version_name,
-                                ProcMeta::proc_name);
+            std::tuple<> empty;
+            status = try_deserialize(&empty, res);
           }
-          else {
-            deserialize(&ret.value(), res);
-            logger_.template log_client<ProcMeta>(*msg, ret.value());
+          else
+            status = try_deserialize(&*ret, res);
+          if (!status) {
+            if (logging)
+              logger_.template log_client<ProcMeta>(
+                  *msg, uformat("deserialization error: {}", status.error()));
+            ret = std::unexpected{
+                XdrException("{}::{}: {}", ProcMeta::version_meta::version_name,
+                             ProcMeta::proc_name, status.error())};
           }
-        } catch (XdrException &e) {
-          // Catch the XdrException base, not just XdrBadInput: a malformed
-          // reply body can also throw XdrLengthError (e.g. an oversized
-          // bounded vector count), and letting a sibling escape this callback
-          // would cross the noexcept boundary in SRpcFd::input and call
-          // std::terminate.  Hand the caught exception back to the blocked
-          // caller as-is; callers catch the generic XdrException base.
-          if (logging)
-            logger_.template log_client<ProcMeta>(
-                *msg, uformat("deserializion error: {}", e.what()));
-          e.what_ =
-              std::format("{}::{}: {}", ProcMeta::version_meta::version_name,
-                          ProcMeta::proc_name, e.what_);
-          ret = std::unexpected{std::move(e)};
+          else if constexpr (!std::is_void_v<
+                                 typename decltype(ret)::value_type>)
+            logger_.template log_client<ProcMeta>(*msg, *ret);
         } catch (const std::exception &e) {
-          // A non-XdrException here (notably std::bad_alloc from decoding a
-          // reply that contains an unbounded vector of zero-wire-size
-          // elements) must likewise not escape this callback and cross the
-          // noexcept SRpcFd::input boundary.  Surface it to the caller as an
-          // XdrException, symmetric with the SRPC server argument-decode path.
+          // Hand storage exceptions back to the blocked caller.
           if (logging)
             logger_.template log_client<ProcMeta>(
                 *msg, uformat("deserializion error: {}", e.what()));

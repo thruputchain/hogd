@@ -129,13 +129,29 @@ check_max_message_size(size_t max_message_size)
                       max_message_size, kMaxRecordPayloadSize);
 }
 
+// Append one record; length errors leave the destination unchanged.
+template<size_t N, is_xdr_serializable... X>
+[[nodiscard, gnu::always_inline]] inline XdrStatus<void>
+try_make_record_to(Vec<uint8_t, N> *bufp, const rpc_msg &msg, const X &...x)
+{
+  size_t old_size = bufp->size();
+  if (auto status =
+          try_serialize_to<N, kMaxRecordPayloadSize + sizeof(uint32_t)>(
+              bufp, std::uint32_t{}, msg, x...);
+      !status) [[unlikely]]
+    return status;
+  putbe<std::uint32_t>(bufp->data() + old_size,
+                       kLastFragment | (bufp->size() - old_size - 4));
+  return {};
+}
+
 template<is_xdr_serializable... X>
 Buf
 make_record(const rpc_msg &msg, const X &...x)
 {
-  Buf ret = serialize(std::uint32_t{}, msg, x...);
-  x23assert(ret.size() <= 0x80000003UZ);
-  putbe<std::uint32_t>(ret.data(), kLastFragment | (ret.size() - 4));
+  Buf ret;
+  if (auto status = try_make_record_to(&ret, msg, x...); !status) [[unlikely]]
+    throw XdrLengthError("{}", status.error());
   return ret;
 }
 

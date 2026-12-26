@@ -34,10 +34,8 @@ public:
 
     Contract const &operator*() const
     {
-      auto found = map_->find(*it_);
-      assert(found != map_->end());
-      assert(found->second != nullptr);
-      return *found->second;
+      assert(contract_ != nullptr);
+      return *contract_;
     }
     const_iterator &operator++()
     {
@@ -52,16 +50,23 @@ public:
     }
 
   private:
+    // Moves to the first hash at or after it_ that the map holds.
     void skip_missing()
     {
-      while (it_ != end_ && !map_->contains(*it_)) {
-        ++it_;
+      for (; it_ != end_; ++it_) {
+        if (auto found = map_->find(*it_); found != map_->end()) {
+          contract_ = found->second;
+          return;
+        }
       }
+      contract_ = nullptr;
     }
 
     hash_iterator it_;
     hash_iterator end_;
     contract_map_t const *map_ = nullptr;
+    // The contract at it_, or nullptr at the end.
+    Contract const *contract_ = nullptr;
   };
 
   BorrowedContractBatch(hash_set_t const &hashes,

@@ -364,7 +364,19 @@ public:
     terminate();
   }
 
-  constexpr ~Vec() { realloc(0); }
+  constexpr ~Vec()
+  {
+    if consteval {
+      realloc(0);
+    }
+    else {
+      if (b_.begin) {
+        std::destroy(b_.begin, b_.end);
+        a_.deallocate(reinterpret_cast<allocator_type::value_type *>(b_.begin),
+                      capacity() + ExtraAlloc);
+      }
+    }
+  }
 
   constexpr Vec &operator=(Vec &&other) noexcept
   {
@@ -748,7 +760,7 @@ protected:
   // Pointer subtraction on null ptrs is well-defined: [expr.add]/5.1
   constexpr void ensure(size_type n = 1)
   {
-    if (size_type(b_.bufend - b_.end) >= n + kExtraAlloc)
+    if (size_type(b_.bufend - b_.end) >= n + kExtraAlloc) [[likely]]
       return;
     size_type old_cap = capacity();
     size_type new_cap = std::max(size() + n, std::min(2 * old_cap, max_size()));

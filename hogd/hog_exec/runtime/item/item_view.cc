@@ -12,6 +12,7 @@
 #include "ffi_enums.hh"
 #include "hogd/base/compiler.h"
 #include "hogd/base/log.h"
+#include "hogd/base/rc.h"
 #include "hogd/base/types.h"
 #include "hogd/base/xdr_util.h"
 #include "hogd/hog_exec/common/status.h"
@@ -179,10 +180,11 @@ RetrocausalQueueItem::make_replacement_item(
   // this transaction is the block's consumer); only the concurrent entries
   // consumed before the key was replaced are carried here.
   if (retrocausally_consumed_count > 0) {
-    item.queue_delta_.consume.emplace(RetrocausalQueueConsumeDelta{
-        .past_block_consume = {},
-        .current_block_consumed = std::move(consumed_entries),
-    });
+    item.queue_delta_.consume.emplace();
+    for (auto &entry : consumed_entries) {
+      item.queue_delta_.consume->current_block_consumed.push_back(
+          make_rc<const QueueEntry>(std::move(entry)));
+    }
   }
 
   return item;
@@ -203,7 +205,7 @@ RetrocausalQueueItem::construct_consume_delta()
     past_consume = base_.base_item().retrocausal_queue_metadata().consume_state;
   }
 
-  queue_delta_.consume.emplace(RetrocausalQueueConsumeDelta{
+  queue_delta_.consume.emplace(ConsumeDelta{
       .past_block_consume = past_consume,
       .current_block_consumed = {},
   });
@@ -345,7 +347,8 @@ RetrocausalQueueItem::get_next_item(ExecutionModeData &execution_mode_data,
       }
       // Copies into the consume delta (a distinct buffer from the observation
       // storage the pointer aliases, so this does not invalidate it).
-      queue_delta_.consume->current_block_consumed.push_back(*concurrent_ptr);
+      queue_delta_.consume->current_block_consumed.push_back(
+          make_rc<const QueueEntry>(*concurrent_ptr));
     }
 
     co_return concurrent_ptr;
@@ -368,7 +371,13 @@ RetrocausalQueueItem::get_delta(
     // TODO(geoff): In proposal mode, we could reduce some copying in the
     // ItemView by loading this list of consumed entries from the snapshot base
     // item.
-    RetrocausalQueueConsumeDelta consume_delta = *queue_delta_.consume;
+    RetrocausalQueueConsumeDelta consume_delta{
+        .past_block_consume = queue_delta_.consume->past_block_consume,
+        .current_block_consumed = {},
+    };
+    for (auto const &entry : queue_delta_.consume->current_block_consumed) {
+      consume_delta.current_block_consumed.push_back(*entry);
+    }
 
     // In debug builds, we shuffle the order of entries in the concurrent
     // consumes, as these are not supposed to affect the result of the db
@@ -394,10 +403,11 @@ RetrocausalQueueItem::get_delta(
   else if (queue_delta_.replace) {
     consume.status(RetrocausalQueueConsume::kRcqReplace);
   }
-  CHECK_LE(self_consumed_index_, queue_delta_.insert.added_entries.size());
-  delta.retrocausal_queue().insert.added_entries.append(
-      queue_delta_.insert.added_entries.begin() + self_consumed_index_,
-      queue_delta_.insert.added_entries.end());
+  CHECK_LE(self_consumed_index_, queue_delta_.added_entries.size());
+  for (auto const &entry :
+       std::span(queue_delta_.added_entries).subspan(self_consumed_index_)) {
+    delta.retrocausal_queue().insert.added_entries.push_back(*entry);
+  }
 
   if (!observed_entries.empty()) {
     delta.retrocausal_queue().observed_concurrent_entries = {
@@ -412,11 +422,12 @@ RetrocausalQueueItem::get_delta(
 SyscallStatus<void>
 RetrocausalQueueItem::insert_entry(QueueEntry entry)
 {
-  if (queue_delta_.insert.added_entries.size() >=
+  if (queue_delta_.added_entries.size() >=
       kRetrocausalQueueBlockEntriesMaxLen) {
     return SyscallError{SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput};
   }
-  queue_delta_.insert.added_entries.push_back(std::move(entry));
+  queue_delta_.added_entries.push_back(
+      make_rc<const QueueEntry>(std::move(entry)));
   return {};
 }
 
@@ -546,8 +557,8 @@ RetrocausalQueueItem::get_next_concurrent_entry_proposing(
 const QueueEntry *
 RetrocausalQueueItem::get_next_self_entry(uint32_t index) const
 {
-  if (index < queue_delta_.insert.added_entries.size()) {
-    return &queue_delta_.insert.added_entries[index];
+  if (index < queue_delta_.added_entries.size()) {
+    return queue_delta_.added_entries[index].get();
   }
   return nullptr;
 }
