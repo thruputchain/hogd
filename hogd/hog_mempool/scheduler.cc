@@ -1261,7 +1261,9 @@ Scheduler::refresh_accounts_excluded_from_block()
   for (const ContractAddress &account :
        pending_nomination_.accounts_excluded_from_block) {
     erase_ready_account(account);
-    if (account_is_ready(account, /*remove_expired_txs=*/false)) {
+    // Vetted submission can add txs to an excluded account that expire before
+    // [schedule()] visits it again, so purge them here.
+    if (account_is_ready(account, /*remove_expired_txs=*/true)) {
       ready_accounts_.insert(get_account_key(account));
     }
   }

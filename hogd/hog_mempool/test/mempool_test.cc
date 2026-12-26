@@ -1963,6 +1963,48 @@ TEST(Mempool, ValidatedCommitOfExcludedAccountTxSucceeds)
   EXPECT_EQ(nominated_hashes[0], sha256(txs[2]));
 }
 
+// An expired tx that reaches an account while it is excluded from the pending
+// nomination is purged when that nomination commits.
+TEST(Mempool, CommitPurgesExpiredTxOfExcludedAccount)
+{
+  fib_client_t fib_client(MempoolTestInfra::kAccountAddresses[0]);
+  SignedTransactionBatch txs = generate_unsigned_txs(fib_client, 3);
+  txs[0].tx.uniquifier.block_expiry_height = 10; // affordable, scheduled first
+  txs[1].tx.uniquifier.block_expiry_height = 11;
+  // Over budget: 20x the default tx gas is 2x the account's funded balance.
+  txs[1].tx.invocation.gas_limit = txs[0].tx.invocation.gas_limit * 20;
+  txs[2].tx.uniquifier.block_expiry_height = 0; // already expired
+
+  MempoolTestInfra server;
+  std::shared_ptr<Scheduler> scheduler = server.mempool_coord_rpc().scheduler();
+
+  SchedulerGetTipResult get_tip =
+      server.mempool_coord_rpc().schedcoord_get_tip()();
+  ASSERT_EQ(get_tip.outcome(), SchedulerGetTipOutcome::SchedulerGetTipOK);
+  const DbTip db_tip = get_tip.db_tip();
+
+  // txs[1] excludes the account from the nomination below.
+  server.mempool_coord_rpc().schedulercoord_submit_unvetted(
+      t_to_parallel_batch(SignedTransactionBatch{txs[0], txs[1]})())();
+  auto res_nominate = propose_block(server, db_tip);
+  ASSERT_EQ(res_nominate.outcome(),
+            SchedulerProposalOutcome::SchedulerProposalOK);
+
+  server.mempool_coord_rpc().schedulercoord_submit_vetted(
+      ValidatorID{}, t_to_parallel_batch(SignedTransactionBatch{txs[2]})())();
+  ASSERT_EQ(scheduler->size(), 1UL);
+  ASSERT_NE(scheduler->find_tx(sha256(txs[2].tx)), nullptr);
+
+  auto res_commit = commit_block(server, db_tip, res_nominate.proposed_block());
+  ASSERT_EQ(res_commit, SchedulerCommitOutcome::SchedulerCommitOK);
+  server.mempool_coord_rpc().wait_for_block_commit(
+      db_tip.value.proposal_header.block_height + 1)();
+  EXPECT_EQ(scheduler->size(), 0UL);
+  EXPECT_EQ(scheduler->tx_cache_size(), 0UL);
+  EXPECT_EQ(scheduler->find_tx(sha256(txs[2].tx)), nullptr);
+  EXPECT_TRUE(cache_matches_runqueue(*scheduler, /*nominated=*/0));
+}
+
 TEST(Mempool, BlockHeightsIncrement)
 {
   MempoolTestInfra server;
