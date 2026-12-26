@@ -563,10 +563,18 @@ public:
   }
 
 private:
-  template<size_t I, references<union_type> U> requires (I < union_size)
+  // Visitors have already selected the active arm from the discriminant.
+  template<typename F, is_xdr_union U>
+  friend constexpr void union_visit_arm(F &&f, U &&u);
+  template<typename R, typename F, is_xdr_union U>
+  friend constexpr R union_visit_arm(F &&f, U &&u, R void_result);
+
+  template<size_t I, is_xdr_union U> requires (I < union_size)
   static constexpr decltype(auto) unsafe_get(U &&u)
   {
-    if constexpr (I != 0)
+    if constexpr (!std::same_as<std::remove_cvref_t<U>, union_type>)
+      return unsafe_get<I>(std::forward_like<U>(*u));
+    else if constexpr (I != 0)
       return std::forward_like<U>(u.*fieldptr<I>());
   }
 
@@ -705,7 +713,7 @@ union_visit_arm(F &&f, U &&u)
   using ops = union_ops<std::remove_cvref_t<U>>;
   if (int n = ops::index(u); n > 0)
     with_n<ops::union_size, 1>(n, [&](auto i) {
-      f(std::forward_like<U>(get<i>(u)));
+      f(ops::template unsafe_get<i>(std::forward<U>(u)));
     });
 }
 
@@ -718,7 +726,7 @@ union_visit_arm(F &&f, U &&u, R void_result)
   using ops = union_ops<std::remove_cvref_t<U>>;
   if (int n = ops::index(u); n > 0)
     return with_n<ops::union_size, 1, R>(n, [&](auto i) -> R {
-      return f(std::forward_like<U>(get<i>(u)));
+      return f(ops::template unsafe_get<i>(std::forward<U>(u)));
     });
   return void_result;
 }

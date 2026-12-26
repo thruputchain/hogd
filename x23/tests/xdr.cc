@@ -167,6 +167,68 @@ TEST(UnionAssign, BasicAssertion)
   EXPECT_EQ(d.type(), dv.back().type());
 }
 
+TEST(UnionVisit, ActiveArmAndReferences)
+{
+  auto check = []<typename U>(U &u) {
+    for (int tag : {4, 12}) {
+      x23::union_set_discriminant(u, tag);
+      x23::union_visit_arm([](auto &arm) { arm.i = 42; }, u);
+      auto visit = []<typename T>(T &&value) {
+        int calls = 0;
+        auto read = [&]<typename A>(A &&arm) {
+          static_assert(std::is_const_v<std::remove_reference_t<T>> ==
+                        std::is_const_v<std::remove_reference_t<A>>);
+          static_assert(std::is_lvalue_reference_v<T> ==
+                        std::is_lvalue_reference_v<A>);
+          ++calls;
+          EXPECT_EQ(arm.i, 42);
+          return arm.i;
+        };
+        x23::union_visit_arm(read, std::forward<T>(value));
+        EXPECT_EQ(x23::union_visit_arm(read, std::forward<T>(value), -1), 42);
+        EXPECT_EQ(calls, 2);
+      };
+      visit(u);
+      visit(std::as_const(u));
+      visit(std::move(u));
+      visit(std::move(std::as_const(u)));
+    }
+  };
+  u_4_12 plain;
+  x23::Box<u_4_12> boxed;
+  x23::Box<x23::Box<u_4_12>> nested;
+  check(plain);
+  check(boxed);
+  check(nested);
+}
+
+TEST(UnionVisit, EmptyBoxAndInactiveArms)
+{
+  const x23::Box<u_4_12> active;
+  int calls = 0;
+  auto read = [&](const auto &arm) {
+    ++calls;
+    return arm.i;
+  };
+  x23::union_visit_arm(read, active);
+  EXPECT_EQ(x23::union_visit_arm(read, active, -1), 0);
+  EXPECT_EQ(calls, 2);
+  EXPECT_FALSE(active.has_value());
+
+  x23::Box<uptr> empty;
+  auto unexpected = [](auto &) {
+    ADD_FAILURE() << "visited an inactive union arm";
+    return 1;
+  };
+  x23::union_visit_arm(unexpected, empty);
+  EXPECT_EQ(x23::union_visit_arm(unexpected, empty, -1), -1);
+  EXPECT_FALSE(empty.has_value());
+
+  u_4_12 invalid(99);
+  x23::union_visit_arm(unexpected, invalid);
+  EXPECT_EQ(x23::union_visit_arm(unexpected, invalid, -1), -1);
+}
+
 TEST(CoReturnCompile, UniquePtr)
 {
   auto x = [](int x) -> x23::Async<std::unique_ptr<int>> {

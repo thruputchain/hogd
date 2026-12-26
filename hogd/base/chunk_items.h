@@ -59,11 +59,9 @@ template<x23::is_xdr_serializable T>
 void
 xdr_serialize(auto &serializer, const ChunkItems<T> &items)
 {
-  serializer.put32(static_cast<std::uint32_t>(items.size()));
+  serializer.put_size(items.size());
   for (const std::span<const T> &piece : items.pieces()) {
-    for (const T &item : piece) {
-      serializer(item);
-    }
+    serializer.put_elements(piece);
   }
 }
 
