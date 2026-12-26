@@ -495,6 +495,28 @@ TEST_F(ItemViewTest, FrameCopiesShareAuthKeys)
 }
 
 // NOLINTBEGIN(bugprone-unchecked-optional-access)
+TEST_F(ItemViewTest, FrameCopiesShareQueueEntries)
+{
+  // #5312: a frame's copy of its parent's queue shares the inserted entries.
+  auto item = make_rcq_item();
+  auto parent = RetrocausalQueueItem(*item);
+  ASSERT_TRUE(parent.insert_entry(make_test_queue_entry(1)).has_value());
+  ExecutionModeData mode = ProposalModeData();
+  auto parent_entry = parent.get_next_item(mode, /*advance_cursor=*/false)();
+  ASSERT_TRUE(parent_entry.has_value() && parent_entry.value() != nullptr);
+
+  auto child = parent;
+  auto child_entry = child.get_next_item(mode, /*advance_cursor=*/false)();
+  ASSERT_TRUE(child_entry.has_value());
+  EXPECT_EQ(child_entry.value(), parent_entry.value());
+
+  // The child's inserts leave the parent's alone.
+  ASSERT_TRUE(child.insert_entry(make_test_queue_entry(2)).has_value());
+  EXPECT_EQ(read_entries(
+                parent.get_delta().retrocausal_queue().insert.added_entries),
+            (std::vector<uint32_t>{1}));
+}
+
 TEST_F(ItemViewTest, RCQInsertOverflow)
 {
   auto item = make_rcq_item();
