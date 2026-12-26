@@ -31,7 +31,6 @@ protected:
     using return_fault_test_meta =
         ContractTraitMeta<return_fault_test::ReturnFaultTest>;
 
-    // Load contract
     auto contract = return_fault_test_meta::load_rv32();
 
     // Deploy contract, plus a second copy for the caller to invoke. The two
@@ -42,7 +41,6 @@ protected:
     write_deployment(kContractAddress, contract);
     write_deployment(kCalleeAddress, contract);
 
-    // Grant storage tokens
     setup_grant_storage_token(kContractAddress, 1'000'000'000);
     setup_grant_storage_token(kCalleeAddress, 1'000'000'000);
   }
@@ -58,7 +56,6 @@ protected:
 
 TEST_F(ReturnFaultTestRv32Test, InvokeRunTest)
 {
-  // Invoke the run_test method
   auto handler = make_new_system_call_handler(
       Transaction{.invocation =
                       client_.make_invocation<u8"run_test">(kDefaultMaxTxGas,
