@@ -8,6 +8,7 @@
 #include <unordered_map>
 #include <utility>
 #include <variant>
+#include <vector>
 
 #include "address_auth.hh"
 #include "auth_claim.hh"
@@ -222,11 +223,19 @@ private:
 
   void construct_consume_delta();
 
+  // Frame copies share the entries (#5312). Safe: an entry never changes once
+  // added.
+  using SharedEntries = std::vector<Rc<const QueueEntry>>;
+  struct ConsumeDelta {
+    RetrocausalQueuePastBlockConsumeDelta past_block_consume;
+    SharedEntries current_block_consumed;
+  };
+
   // The delta under construction. get_delta() encodes consume and replace as
   // the wire's RetrocausalQueueConsume.
   struct QueueDelta {
-    x23::Ptr<RetrocausalQueueConsumeDelta> consume;
-    RetrocausalQueueInsertDelta insert;
+    x23::Ptr<ConsumeDelta> consume;
+    SharedEntries added_entries;
     // Set for a key this transaction deleted or overwrote; consume then holds
     // only current-block entries.
     bool replace = false;
