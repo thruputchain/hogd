@@ -79,10 +79,16 @@ public:
     const size_t worker_count = std::min(chunk_count_, max_in_flight);
     std::vector<x23::Async<void>> workers;
     workers.reserve(worker_count);
-    for (size_t i = 0; i < worker_count; ++i) {
-      workers.push_back(worker());
-    }
     std::exception_ptr failure;
+    try {
+      for (size_t i = 0; i < worker_count; ++i) {
+        workers.push_back(worker());
+      }
+    } catch (...) {
+      // A worker frame failed to allocate; drain the ones already running.
+      failure = std::current_exception();
+      failed_.store(true, std::memory_order_relaxed);
+    }
     for (x23::Async<void> &worker : workers) {
       try {
         co_await worker;
