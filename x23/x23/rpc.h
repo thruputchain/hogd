@@ -430,6 +430,7 @@ protected:
   RpcStreamImpl(CoroPoll &cp, UniqueFd fd);
   virtual ~RpcStreamImpl();
   [[nodiscard]] std::uint32_t gen_call_xid(Awaitable<RecordRef> &);
+  void abort_call(std::uint32_t xid);
   Detached reader(SLOC_DECL0);
   virtual void log_message(std::string msg) = 0;
 
@@ -551,14 +552,24 @@ struct RpcStream : public detail::RpcStreamImpl {
     Awaitable<detail::RecordRef> a;
     putbe(record.data() + 4, msg.xid = gen_call_xid(a));
 
-    logger_.template log_client<ProcMeta>(msg, std::forward_as_tuple(args...));
-    cp_->awrite(fd_, std::move(record));
+    // a is in the XID map, so it must complete before this frame unwinds.
+    std::exception_ptr send_error;
+    try {
+      logger_.template log_client<ProcMeta>(msg,
+                                            std::forward_as_tuple(args...));
+      cp_->awrite(fd_, std::move(record));
+    } catch (...) {
+      send_error = std::current_exception();
+      abort_call(msg.xid);
+    }
 
     // The reply stays in the reader's chunk, which rbuf keeps alive.
     detail::RecordRef rbuf;
     BufView rv;
     try {
       rbuf = co_await a;
+      if (send_error)
+        std::rethrow_exception(send_error);
       if (rbuf.empty()) {
         throw XdrException("RPC connection closed before reply");
       }
