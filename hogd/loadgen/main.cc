@@ -2,8 +2,10 @@
 #include <cstdlib>
 #include <format>
 #include <future>
+#include <optional>
 #include <print>
 #include <string>
+#include <string_view>
 
 #include "hogd/base/cli.h"
 #include "hogd/base/log.h"
@@ -38,14 +40,13 @@ usage(const char *progname, int exit_code = EXIT_FAILURE)
 }
 
 uint16_t
-parse_port(const std::string &value)
+parse_port(std::string_view value)
 {
-  size_t pos = 0;
-  uint64_t port = std::stoul(value, &pos, 10);
-  if (pos != value.size() || port > 65535) {
+  std::optional<uint16_t> port = hogd::try_parse_port(value);
+  if (!port) {
     hogd::panic("Invalid port: {}", value);
   }
-  return static_cast<uint16_t>(port);
+  return *port;
 }
 
 } // namespace

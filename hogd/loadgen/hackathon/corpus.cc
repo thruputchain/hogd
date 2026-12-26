@@ -1,6 +1,7 @@
 // Offline signed corpus generation: no compilation or signing in measured runs.
 #include <algorithm>
 #include <array>
+#include <expected>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -8,8 +9,8 @@
 #include <map>
 #include <random>
 #include <span>
-#include <stdexcept>
 #include <string>
+#include <system_error>
 #include <vector>
 
 #include "built_contracts/contract_loader.h"
@@ -17,6 +18,7 @@
 #include "hackathon_wallet.h"
 #include "hogd/auth_claim/signature_preimage.h"
 #include "hogd/base/base58.h"
+#include "hogd/base/cli.h"
 #include "hogd/base/json.h"
 #include "hogd/base/string.h"
 #include "hogd/crypto/crypto.h"
@@ -104,13 +106,13 @@ struct Corpus {
     return tx;
   }
 };
-void
+std::expected<void, std::string>
 generate(int argc, char **argv)
 {
   std::map<std::string, std::string> args;
   for (int i = 1; i < argc; i += 2) {
     if (i + 1 >= argc)
-      throw std::runtime_error("arguments require values");
+      return std::unexpected<std::string>("arguments require values");
     args[argv[i]] = argv[i + 1];
   }
   for (const auto &[name, value] : args) {
@@ -119,16 +121,20 @@ generate(int argc, char **argv)
         name != "--stage-seconds" && name != "--warmup-seconds" &&
         name != "--shared-code" && name != "--rate-divisor" &&
         name != "--rate-multiplier")
-      throw std::runtime_error("unknown argument " + name);
+      return std::unexpected("unknown argument " + name);
+    if (name != "--out" && name != "--artifacts" &&
+        !try_parse_integer<uint64_t>(value))
+      return std::unexpected<std::string>("invalid number");
   }
+  if (!args.contains("--out") || !args.contains("--artifacts"))
+    return std::unexpected<std::string>("--out and --artifacts are required");
+  // Every number was parsed above.
   const auto number = [&](const char *key, uint64_t fallback) {
-    if (!args.contains(key))
+    const auto found = args.find(key);
+    if (found == args.end())
       return fallback;
-    size_t end = 0;
-    auto n = std::stoull(args.at(key), &end);
-    if (end != args.at(key).size() || args.at(key).starts_with('-'))
-      throw std::runtime_error("invalid number");
-    return uint64_t(n);
+    // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
+    return *try_parse_integer<uint64_t>(found->second);
   };
   const size_t count = number("--apps", 500), nusers = number("--users", 100);
   const size_t nwallets = number("--wallets", 5);
@@ -141,12 +147,15 @@ generate(int argc, char **argv)
       nwallets < 1 || nwallets > 5 || stage < 2 || stage > 3600 ||
       warmup > 3600 || divisor < 1 || divisor > 100 || multiplier < 1 ||
       multiplier > 100)
-    throw std::runtime_error("invalid corpus size or duration");
+    return std::unexpected<std::string>("invalid corpus size or duration");
   std::filesystem::path out = args.at("--out"),
                         artifacts = args.at("--artifacts");
-  if (std::filesystem::exists(out))
-    throw std::runtime_error("output directory already exists");
-  std::filesystem::create_directories(out);
+  std::error_code ec;
+  if (std::filesystem::exists(out, ec))
+    return std::unexpected<std::string>("output directory already exists");
+  std::filesystem::create_directories(out, ec);
+  if (ec)
+    return std::unexpected("cannot create output directory: " + ec.message());
   set_contract_artifact_directories({artifacts});
   Corpus c{.seed = number("--seed", 1)};
   c.network.back() = 1;
@@ -193,7 +202,8 @@ generate(int argc, char **argv)
     auto transactions =
         builders[variant].try_make_genesis_ceremony_transactions(cost);
     if (!transactions)
-      throw std::runtime_error("cannot generate wallet genesis ceremony");
+      return std::unexpected<std::string>(
+          "cannot generate wallet genesis ceremony");
     for (auto &tx : *transactions) {
       // Each builder starts at nonce zero. Preserve unique root invocations
       // across the combined, unsigned genesis ceremony.
@@ -343,6 +353,7 @@ generate(int argc, char **argv)
   });
   std::ofstream(out / "manifest.json") << metadata << '\n';
   std::cout << "Wrote " << operations << " operations to " << out << '\n';
+  return {};
 }
 } // namespace
 } // namespace hogd
@@ -351,11 +362,9 @@ main(int argc, char **argv)
 {
   if (hogd::hogd_init(argc, argv, false))
     return 1;
-  try {
-    hogd::generate(argc, argv);
-    return 0;
-  } catch (const std::exception &e) {
-    std::cerr << e.what() << '\n';
+  if (auto generated = hogd::generate(argc, argv); !generated) {
+    std::cerr << generated.error() << '\n';
     return 1;
   }
+  return 0;
 }
