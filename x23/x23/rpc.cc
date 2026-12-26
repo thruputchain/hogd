@@ -95,6 +95,17 @@ RpcStreamImpl::gen_call_xid(Awaitable<RecordRef> &a)
   return cs->xidmap_.insert(a);
 }
 
+void
+RpcStreamImpl::abort_call(std::uint32_t xid)
+{
+  auto cs = cstate_.take();
+  auto cb = cs->xidmap_.take(xid);
+  cs.reset();
+  // If fail() or a reply already took the callback, it completes the call.
+  if (cb)
+    cb(RecordRef{});
+}
+
 Detached
 RpcStreamImpl::reader(SLOC_ARG0)
 {

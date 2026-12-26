@@ -6,9 +6,11 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <concepts>
 #include <cstdint>
 #include <cstring>
 #include <semaphore>
+#include <stdexcept>
 #include <string_view>
 #include <thread>
 #include <utility>
@@ -617,6 +619,32 @@ TEST_F(ReaderTest, GarbledReplyHeaderFailsStream)
   }
   // The other call learns that the stream is gone.
   EXPECT_THROW(second(), XdrException);
+}
+
+// Throws while logging an outgoing echo call, after it has an xid.
+struct ThrowingEchoLogger : RpcNoLogger {
+  template<typename ProcMeta = void>
+  void log_client(const rpc_msg &msg, const auto &...pl)
+      requires (sizeof...(pl) <= 1)
+  {
+    if (std::same_as<ProcMeta, EchoMeta> && msg.body.mtype() == msg_type::CALL)
+      throw std::runtime_error("log failed");
+  }
+};
+
+TEST_F(ReaderTest, FailedSendDropsCallback)
+{
+  Pair p;
+  auto stream = rpc_stream(cp_, p.stream_fd, ThrowingEchoLogger{});
+  auto client = stream->client(blank_rpc_v1{});
+
+  EXPECT_THROW(client.echo(Data{})(), XdrException);
+
+  // Failing the stream must not invoke the failed echo's callback.
+  auto live = client.null();
+  read_call_xid(p.peer);
+  p.peer.reset();
+  EXPECT_THROW(live(), XdrException);
 }
 
 } // namespace
