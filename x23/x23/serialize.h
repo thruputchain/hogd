@@ -99,12 +99,19 @@ getbe(const void *p)
 // assumptions about pointer alignment.  See the comment on getbe.
 template<std::integral T>
 inline void
-putbe(void *p, T val)
+putbe(void *p, T val) noexcept
 {
-  [val,
-   p = static_cast<uint8_t *>(p)]<std::size_t... I>(std::index_sequence<I...>) {
-    ((p[I] = val >> 8 * (sizeof(T) - I - 1)), ...);
-  }(std::make_index_sequence<sizeof(T)>{});
+  if constexpr (std::endian::native == std::endian::little) {
+    val = std::byteswap(val);
+    memcpy(p, &val, sizeof(val));
+  }
+  else if constexpr (std::endian::native == std::endian::big)
+    memcpy(p, &val, sizeof(val));
+  else
+    [val, p = static_cast<uint8_t *>(p)]<std::size_t... I>(
+        std::index_sequence<I...>) {
+      ((p[I] = val >> 8 * (sizeof(T) - I - 1)), ...);
+    }(std::make_index_sequence<sizeof(T)>{});
 }
 
 namespace detail {

@@ -84,6 +84,33 @@ template<> struct x23::xdr_meta<RepeatedEmpty> {
   static constexpr XdrCategory category = XdrCategory::kVec;
 };
 
+TEST(Serialize, IntegerStoresRespectByteOrderAndAlignment)
+{
+  auto check = []<typename T>(T value,
+                              const std::array<uint8_t, sizeof(T)> &expected) {
+    for (size_t offset = 1; offset <= sizeof(T); ++offset) {
+      std::array<uint8_t, 2 * sizeof(T) + 1> storage;
+      storage.fill(0xa5);
+      putbe(storage.data() + offset, value);
+      EXPECT_TRUE(
+          std::ranges::equal(std::span(storage).subspan(offset, sizeof(T)),
+                             expected));
+      EXPECT_TRUE(std::ranges::all_of(std::span(storage).first(offset),
+                                      [](uint8_t b) { return b == 0xa5; }));
+      EXPECT_TRUE(
+          std::ranges::all_of(std::span(storage).subspan(offset + sizeof(T)),
+                              [](uint8_t b) { return b == 0xa5; }));
+    }
+  };
+  check(uint8_t{0x81}, {0x81});
+  check(uint16_t{0x1234}, {0x12, 0x34});
+  check(uint32_t{0x89abcdef}, {0x89, 0xab, 0xcd, 0xef});
+  check(int32_t{-2}, {0xff, 0xff, 0xff, 0xfe});
+  check(uint64_t{0x0123456789abcdef},
+        {0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef});
+  check(int64_t{-2}, {0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe});
+}
+
 TEST(Serialize, ExpectedBytesAndAppend)
 {
   auto encoded = try_serialize(uint32_t{0x12345678}, Str("abc"));
