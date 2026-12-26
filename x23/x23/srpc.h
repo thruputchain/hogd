@@ -216,7 +216,9 @@ private:
       msg_set_reply_stat(&err, PROC_UNAVAIL);
       d_.logger_.template log_server<VersMeta>(callmsg_);
       d_.logger_.template log_server<VersMeta>(err);
-      return make_record(err);
+      Buf ret;
+      detail::make_error_record_to(&ret, err);
+      return ret;
     }
     template<typename ProcMeta> Buf operator()() const
     {
@@ -231,7 +233,9 @@ private:
             d_.logger_.template log_server<ProcMeta>(
                 rmsg, uformat(" deserialization error: {}", status.error()));
           }
-          return make_record(rmsg);
+          Buf ret;
+          detail::make_error_record_to(&ret, rmsg);
+          return ret;
         }
       } catch (const std::exception &e) {
         // Storage exceptions must not escape the noexcept input boundary.
@@ -241,7 +245,9 @@ private:
           d_.logger_.template log_server<ProcMeta>(
               rmsg, uformat(" deserialization error: {}", e.what()));
         }
-        return make_record(rmsg);
+        Buf ret;
+        detail::make_error_record_to(&ret, rmsg);
+        return ret;
       }
       d_.logger_.template log_server<ProcMeta>(callmsg_, args);
       auto error = [&](const auto &message) {
@@ -251,7 +257,9 @@ private:
         if constexpr (!std::same_as<Logger, RpcNoLogger>)
           d_.logger_.template log_server<ProcMeta>(rmsg,
                                                    uformat(" {}", message));
-        return make_record(rmsg);
+        Buf ret;
+        detail::make_error_record_to(&ret, rmsg);
+        return ret;
       };
       try {
         auto res = detail::void_to_0tuple([&] {
@@ -341,7 +349,10 @@ template<typename Logger = RpcNoLogger> struct SRpcStream : public SRpcFd {
     const bool logging = logger_.active();
     Xid xid = logging ? genxid() : 0;
     msg.xid = xid;
-    Buf record = make_record(msg, args...);
+    Buf record;
+    if (auto status = try_make_record_to(&record, msg, args...); !status)
+        [[unlikely]]
+      throw XdrLengthError("{}", status.error());
 
     if (record.size() - 4 > max_message_size_) [[unlikely]]
       throw XdrBadInput("{}::{}: message size {} exceeds maximum {}",

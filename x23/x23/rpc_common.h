@@ -145,15 +145,10 @@ try_make_record_to(Vec<uint8_t, N> *bufp, const rpc_msg &msg, const X &...x)
   return {};
 }
 
-template<is_xdr_serializable... X>
-Buf
-make_record(const rpc_msg &msg, const X &...x)
-{
-  Buf ret;
-  if (auto status = try_make_record_to(&ret, msg, x...); !status) [[unlikely]]
-    throw XdrLengthError("{}", status.error());
-  return ret;
-}
+namespace detail {
+// Error replies have only bounded header fields and always fit one record.
+void make_error_record_to(Buf *bufp, const rpc_msg &msg);
+} // namespace detail
 
 inline bool
 rpc_is_success(const rpc_msg &m)

@@ -168,7 +168,9 @@ private:
     msg_set_reply_stat(&err, PROC_UNAVAIL);
     logger_.template log_server<VersMeta>(callmsg);
     logger_.template log_server<VersMeta>(err);
-    return make_record(err);
+    Buf ret;
+    detail::make_error_record_to(&ret, err);
+    return ret;
   }
 
   template<typename ProcMeta> struct ProcHandler {
@@ -207,7 +209,7 @@ private:
           return result(rmsg);
         }
         else {
-          // res outlives make_record, so a reply may borrow bytes it guards.
+          // res outlives serialization, so a reply may borrow bytes it guards.
           static_assert(serializes_like<dispatch_t, return_type>);
           decltype(auto) res = dispatch(std::move(args));
           d_.logger_.template log_server<ProcMeta>(rmsg, res);
@@ -293,7 +295,9 @@ private:
           d_.logger_.template log_server<ProcMeta>(rmsg,
                                                    uformat(" {}", message));
       }
-      return make_record(rmsg);
+      Buf ret;
+      detail::make_error_record_to(&ret, rmsg);
+      return ret;
     }
   };
 };
@@ -428,9 +432,11 @@ private:
   };
   MVar<ClientState> cstate_;
 
-  void send_msg(const rpc_msg &msg, const is_xdr_type auto &...x)
+  void send_msg(const rpc_msg &msg)
   {
-    cp_->awrite(fd_, make_record(msg, x...));
+    Buf record;
+    detail::make_error_record_to(&record, msg);
+    cp_->awrite(fd_, std::move(record));
   }
 
   friend class RefCount;
@@ -526,7 +532,10 @@ struct RpcStream : public detail::RpcStreamImpl {
   send_call(const is_xdr_serializable auto &...args)
   {
     auto msg = call_msg<ProcMeta>();
-    Buf record = make_record(msg, args...);
+    Buf record;
+    if (auto status = try_make_record_to(&record, msg, args...); !status)
+        [[unlikely]]
+      throw XdrLengthError("{}", status.error());
 
     if (record.size() - 4 > max_message_size) [[unlikely]]
       throw XdrBadInput("{}::{}: message size {} exceeds maximum {}",
@@ -534,9 +543,7 @@ struct RpcStream : public detail::RpcStreamImpl {
                         ProcMeta::proc_name, record.size() - 4,
                         max_message_size);
 
-    // Note we generate the xid after calling make_record just in case
-    // make_record throws because of illegal XDR values (such as an
-    // invalid union discriminant).
+    // Register the call only after serialization succeeds.
     Awaitable<detail::RecordRef> a;
     putbe(record.data() + 4, msg.xid = gen_call_xid(a));
 
