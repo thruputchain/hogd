@@ -30,15 +30,17 @@ TEST(DecodeLimits, VectorIsCheckedAgainstTheCurrentLimit)
 {
   limit = 2;
   Tokens out;
-  deserialize(&out, BufViewEnd(serialize(Tokens(2))));
+  EXPECT_TRUE(try_deserialize(&out, BufViewEnd(serialize(Tokens(2)))));
   EXPECT_EQ(out.size(), 2U);
 
   // Rejected from the length prefix alone: no element bytes follow it.
-  EXPECT_THROW(deserialize(&out, BufViewEnd(serialize(std::uint32_t{3}))),
-               XdrBadInput);
+  auto status = try_deserialize(&out, BufViewEnd(serialize(std::uint32_t{3})));
+  ASSERT_FALSE(status);
+  EXPECT_EQ(status.error(), XdrErrorCode::kLengthExceeded);
+  EXPECT_EQ(out.size(), 2U);
 
   limit = 3;
-  deserialize(&out, BufViewEnd(serialize(Tokens(3))));
+  EXPECT_TRUE(try_deserialize(&out, BufViewEnd(serialize(Tokens(3)))));
   EXPECT_EQ(out.size(), 3U);
 }
 
@@ -48,10 +50,10 @@ TEST(DecodeLimits, AppliesInsideAStruct)
   using Query = std::tuple<std::uint32_t, Tokens>;
   Query in{7, Tokens(3)};
   Query out;
-  EXPECT_THROW(deserialize(&out, BufViewEnd(serialize(in))), XdrBadInput);
+  EXPECT_FALSE(try_deserialize(&out, BufViewEnd(serialize(in))));
 
   limit = 3;
-  deserialize(&out, BufViewEnd(serialize(in)));
+  EXPECT_TRUE(try_deserialize(&out, BufViewEnd(serialize(in))));
   EXPECT_EQ(serialize(out), serialize(in));
 }
 
@@ -59,7 +61,7 @@ TEST(DecodeLimits, LeavesOtherTypesWithTheSameEncodingUnbounded)
 {
   limit = 2;
   XdrVec<Bytes> out;
-  deserialize(&out, BufViewEnd(serialize(Tokens(3))));
+  EXPECT_TRUE(try_deserialize(&out, BufViewEnd(serialize(Tokens(3)))));
   EXPECT_EQ(out.size(), 3U);
 }
 

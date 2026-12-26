@@ -52,7 +52,7 @@ TEST(Deserialize, Vector)
       0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x01, 0x02, 0x03, 0x00,
   };
 
-  EXPECT_THROW(deserialize(&vec, BufView(buf)), x23::XdrBadInput);
+  EXPECT_FALSE(try_deserialize(&vec, BufView(buf)));
 }
 
 // Issue #3971: a vector of a zero-wire-size element (an empty struct decodes to
@@ -74,14 +74,14 @@ TEST(Deserialize, ZeroWireVectorRoundTrips)
   EXPECT_EQ(body.size(), 4U); // count only; the elements occupy no wire bytes
 
   XdrVec<VoidCheck> dst;
-  ASSERT_NO_THROW(deserialize(&dst, BufView(body)));
+  ASSERT_TRUE(try_deserialize(&dst, BufView(body)));
   EXPECT_EQ(dst.size(), 5U);
 
   // The empty vector round-trips too.
   XdrVec<VoidCheck> empty;
   x23::Buf empty_body = serialize(empty);
   XdrVec<VoidCheck> empty_dst;
-  ASSERT_NO_THROW(deserialize(&empty_dst, BufView(empty_body)));
+  ASSERT_TRUE(try_deserialize(&empty_dst, BufView(empty_body)));
   EXPECT_TRUE(empty_dst.empty());
 }
 
@@ -155,7 +155,7 @@ TEST(Deserialize, BoolUnionDiscriminantMustBeCanonical)
   {
     x23::Vec<uint8_t> buf{0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0};
     bool_both_arms v;
-    x23::deserialize(&v, buf);
+    EXPECT_TRUE(x23::try_deserialize(&v, buf));
     EXPECT_TRUE(v.b());
   }
   // RFC4506 4.4: a bool is enum { FALSE = 0, TRUE = 1 }.  Any other value
@@ -163,19 +163,19 @@ TEST(Deserialize, BoolUnionDiscriminantMustBeCanonical)
   for (uint8_t d : {2, 0xff}) {
     x23::Vec<uint8_t> buf{0, 0, 0, d, 0, 0, 0, 0, 0, 0, 0, 0};
     bool_both_arms v;
-    EXPECT_THROW(x23::deserialize(&v, buf), XdrBadInput) << int(d);
+    EXPECT_FALSE(x23::try_deserialize(&v, buf)) << int(d);
   }
   // uptr's TRUE arm is an optional int, so a trailing 0 is a valid null
   // pointer and rejection must come from the discriminant itself.
   {
     x23::Vec<uint8_t> buf{0x80, 0, 0, 1, 0, 0, 0, 0};
     uptr v;
-    EXPECT_THROW(x23::deserialize(&v, buf), XdrBadInput);
+    EXPECT_FALSE(x23::try_deserialize(&v, buf));
   }
   {
     x23::Vec<uint8_t> buf{0, 0, 0, 2, 0, 0, 0, 0};
     uptr v;
-    EXPECT_THROW(x23::deserialize(&v, buf), XdrBadInput);
+    EXPECT_FALSE(x23::try_deserialize(&v, buf));
   }
 }
 
@@ -190,7 +190,7 @@ TYPED_TEST(BoolUnionDefaultArm, TakesOnlyTheUnnamedValue)
   {
     x23::Vec<uint8_t> buf{0, 0, 0, 0, 0, 0, 0, 2, 'h', 'i', 0, 0};
     TypeParam v;
-    x23::deserialize(&v, buf);
+    EXPECT_TRUE(x23::try_deserialize(&v, buf));
     EXPECT_FALSE(v.ok());
     EXPECT_EQ(std::string_view(v.message()), "hi");
     EXPECT_EQ(x23::serialize(v), buf);
@@ -200,7 +200,7 @@ TYPED_TEST(BoolUnionDefaultArm, TakesOnlyTheUnnamedValue)
   {
     x23::Vec<uint8_t> buf{0, 0, 0, 2, 0, 0, 0, 0};
     TypeParam v;
-    EXPECT_THROW(x23::deserialize(&v, buf), XdrBadInput);
+    EXPECT_FALSE(x23::try_deserialize(&v, buf));
   }
 }
 
@@ -224,13 +224,13 @@ TEST(Deserialize, OpaqueVectorTooLarge)
 
   std::vector<uint8_t> input = {0x00, 0x00, 0x00, 0x09};
   input.insert(input.end(), {0, 1, 2, 3, 4, 5, 6, 7, 8});
-  EXPECT_THROW(deserialize(&vec, BufView(input)), x23::XdrBadInput);
+  EXPECT_FALSE(try_deserialize(&vec, BufView(input)));
 
   x23::Vec<uint8_t, 4> vec2;
 
   std::vector<uint8_t> input2 = {0x00, 0x00, 0x00, 0x08};
   input2.insert(input2.end(), {0, 1, 2, 3, 4, 5, 6, 7});
-  EXPECT_THROW(deserialize(&vec2, BufView(input2)), x23::XdrBadInput);
+  EXPECT_FALSE(try_deserialize(&vec2, BufView(input2)));
 }
 
 TEST(Deserialize, VectorTooLarge)
@@ -240,7 +240,7 @@ TEST(Deserialize, VectorTooLarge)
   // valid encoding for a vector of length 2
   std::vector<uint8_t> input = {0x00, 0x00, 0x00, 0x02};
   input.insert(input.end(), {0, 1, 2, 3, 4, 5, 6, 7});
-  EXPECT_THROW(deserialize(&vec, BufView(input)), x23::XdrBadInput);
+  EXPECT_FALSE(try_deserialize(&vec, BufView(input)));
 }
 
 TEST(Deserialize, CxsVectorTooLarge)
@@ -316,7 +316,7 @@ TEST(Deserialize, XdrRecursionLimit)
     auto chain = make_recursive_chain(limit);
     auto buf = serialize(chain);
     test_recursive out;
-    EXPECT_NO_THROW(deserialize(&out, BufView(buf)));
+    EXPECT_TRUE(try_deserialize(&out, BufView(buf)));
   }
 
   // One beyond the limit, deserialization should throw.
@@ -324,7 +324,7 @@ TEST(Deserialize, XdrRecursionLimit)
     auto chain = make_recursive_chain(limit + 1);
     auto buf = serialize(chain);
     test_recursive out;
-    EXPECT_THROW(deserialize(&out, BufView(buf)), XdrBadInput);
+    EXPECT_FALSE(try_deserialize(&out, BufView(buf)));
   }
 }
 
@@ -337,8 +337,8 @@ TEST(Deserialize, ExplicitRecursionLimit)
     auto cxs_buf = serialize_cxs_for_test(chain);
     test_recursive out;
 
-    EXPECT_THROW(deserialize(&out, BufView(xdr_buf), limit), XdrBadInput);
-    EXPECT_THROW(deserialize_from(&out, BufView(xdr_buf), limit), XdrBadInput);
+    EXPECT_FALSE(try_deserialize(&out, BufView(xdr_buf), limit));
+    EXPECT_FALSE(try_deserialize_from(&out, BufView(xdr_buf), limit));
     auto status = deserialize_cxs(&out, BufView(cxs_buf), limit);
     ASSERT_FALSE(status);
     EXPECT_EQ(status.error(), CxsErrorCode::kRecursionLimit);
@@ -346,9 +346,9 @@ TEST(Deserialize, ExplicitRecursionLimit)
     ASSERT_FALSE(from_status);
     EXPECT_EQ(from_status.error(), CxsErrorCode::kRecursionLimit);
 
-    EXPECT_NO_THROW(deserialize(&out, BufView(xdr_buf), limit + 1));
+    EXPECT_TRUE(try_deserialize(&out, BufView(xdr_buf), limit + 1));
     EXPECT_EQ(out, chain);
-    EXPECT_EQ(deserialize_from(&out, BufView(xdr_buf), limit + 1),
+    EXPECT_EQ(try_deserialize_from(&out, BufView(xdr_buf), limit + 1),
               xdr_buf.size());
     EXPECT_EQ(out, chain);
     ASSERT_TRUE(deserialize_cxs(&out, BufView(cxs_buf), limit + 1));
@@ -365,7 +365,7 @@ TEST(Deserialize, ExplicitRecursionLimit)
   auto xdr_buf = serialize(chain);
   auto cxs_buf = serialize_cxs_for_test(chain);
   test_recursive out;
-  EXPECT_THROW(deserialize(&out, BufView(xdr_buf)), XdrBadInput);
+  EXPECT_FALSE(try_deserialize(&out, BufView(xdr_buf)));
   auto status = deserialize_cxs(&out, BufView(cxs_buf));
   ASSERT_FALSE(status);
   EXPECT_EQ(status.error(), CxsErrorCode::kRecursionLimit);
@@ -375,12 +375,9 @@ TEST(Deserialize, ExplicitRecursionLimitDiagnostic)
 {
   auto buf = serialize(make_recursive_chain(3));
   test_recursive out;
-  try {
-    deserialize(&out, BufView(buf), 2);
-    FAIL() << "expected the explicit limit to reject the chain";
-  } catch (const XdrBadInput &e) {
-    EXPECT_STREQ(e.what(), "x23::Deserializer: exceeded recursion limit of 2");
-  }
+  auto status = try_deserialize(&out, BufView(buf), 2);
+  ASSERT_FALSE(status);
+  EXPECT_EQ(status.error(), XdrErrorCode::kRecursionLimit);
 }
 
 TEST(Deserialize, ExplicitRecursionLimitCountsDepth)
@@ -391,11 +388,11 @@ TEST(Deserialize, ExplicitRecursionLimitCountsDepth)
   auto xdr_buf = serialize(value);
   auto cxs_buf = serialize_cxs_for_test(value);
   contains_test_recursive out;
-  EXPECT_THROW(deserialize(&out, BufView(xdr_buf), 1), XdrBadInput);
-  EXPECT_THROW(deserialize_from(&out, BufView(xdr_buf), 1), XdrBadInput);
-  EXPECT_NO_THROW(deserialize(&out, BufView(xdr_buf), 2));
+  EXPECT_FALSE(try_deserialize(&out, BufView(xdr_buf), 1));
+  EXPECT_FALSE(try_deserialize_from(&out, BufView(xdr_buf), 1));
+  EXPECT_TRUE(try_deserialize(&out, BufView(xdr_buf), 2));
   EXPECT_EQ(out, value);
-  EXPECT_EQ(deserialize_from(&out, BufView(xdr_buf), 2), xdr_buf.size());
+  EXPECT_EQ(try_deserialize_from(&out, BufView(xdr_buf), 2), xdr_buf.size());
   EXPECT_EQ(out, value);
   auto status = deserialize_cxs(&out, BufView(cxs_buf), 1);
   ASSERT_FALSE(status);
@@ -417,10 +414,10 @@ TEST(Deserialize, ZeroRecursionLimitAllowsNonRecursiveTypes)
   auto xdr_buf = serialize(value);
   auto cxs_buf = serialize_cxs_for_test(value);
   uint32_t out = 0;
-  EXPECT_NO_THROW(deserialize(&out, BufView(xdr_buf), 0));
+  EXPECT_TRUE(try_deserialize(&out, BufView(xdr_buf), 0));
   EXPECT_EQ(out, value);
   out = 0;
-  EXPECT_EQ(deserialize_from(&out, BufView(xdr_buf), 0), xdr_buf.size());
+  EXPECT_EQ(try_deserialize_from(&out, BufView(xdr_buf), 0), xdr_buf.size());
   EXPECT_EQ(out, value);
   out = 0;
   ASSERT_TRUE(deserialize_cxs(&out, BufView(cxs_buf), 0));
@@ -445,7 +442,7 @@ TEST(Deserialize, NonRecursiveRoundtrip)
 
     auto xdr_buf = serialize(f);
     fix_12 xdr_out;
-    EXPECT_NO_THROW(deserialize(&xdr_out, BufView(xdr_buf)));
+    EXPECT_TRUE(try_deserialize(&xdr_out, BufView(xdr_buf)));
     EXPECT_EQ(f, xdr_out);
   }
   // Union with data arm
@@ -460,7 +457,7 @@ TEST(Deserialize, NonRecursiveRoundtrip)
 
     auto xdr_buf = serialize(sd);
     StorageDelta xdr_out;
-    EXPECT_NO_THROW(deserialize(&xdr_out, BufView(xdr_buf)));
+    EXPECT_TRUE(try_deserialize(&xdr_out, BufView(xdr_buf)));
     EXPECT_EQ(sd, xdr_out);
   }
   // Nested non-recursive struct
@@ -477,7 +474,7 @@ TEST(Deserialize, NonRecursiveRoundtrip)
 
     auto xdr_buf = serialize(os);
     outer_struct xdr_out;
-    EXPECT_NO_THROW(deserialize(&xdr_out, BufView(xdr_buf)));
+    EXPECT_TRUE(try_deserialize(&xdr_out, BufView(xdr_buf)));
     EXPECT_EQ(os, xdr_out);
   }
 }
@@ -498,7 +495,7 @@ TEST(Deserialize, ContainsRecursiveLimit)
 
     auto xdr_buf = serialize(ct);
     contains_test_recursive xdr_out;
-    EXPECT_NO_THROW(deserialize(&xdr_out, BufView(xdr_buf)));
+    EXPECT_TRUE(try_deserialize(&xdr_out, BufView(xdr_buf)));
   }
   // One beyond the limit.
   {
@@ -512,7 +509,7 @@ TEST(Deserialize, ContainsRecursiveLimit)
 
     auto xdr_buf = serialize(ct);
     contains_test_recursive xdr_out;
-    EXPECT_THROW(deserialize(&xdr_out, BufView(xdr_buf)), XdrBadInput);
+    EXPECT_FALSE(try_deserialize(&xdr_out, BufView(xdr_buf)));
   }
 }
 
@@ -536,7 +533,7 @@ TEST(Deserialize, BranchingRecursionLimit)
 
   auto xdr_buf = serialize(root);
   test_recursive xdr_out;
-  EXPECT_NO_THROW(deserialize(&xdr_out, BufView(xdr_buf)));
+  EXPECT_TRUE(try_deserialize(&xdr_out, BufView(xdr_buf)));
   EXPECT_EQ(xdr_out, root);
 
   // An over-deep branch must fail regardless of its position among siblings.
@@ -548,7 +545,7 @@ TEST(Deserialize, BranchingRecursionLimit)
     EXPECT_EQ(status.error(), CxsErrorCode::kRecursionLimit);
 
     xdr_buf = serialize(root);
-    EXPECT_THROW(deserialize(&xdr_out, BufView(xdr_buf)), XdrBadInput);
+    EXPECT_FALSE(try_deserialize(&xdr_out, BufView(xdr_buf)));
     root.nextvec[i] = make_recursive_chain(limit - 1);
   }
 }
@@ -565,8 +562,8 @@ TEST(Deserialize, RecursiveUnionSiblingDepth)
     }
     auto xdr_buf = serialize(value);
     decltype(value) out;
-    EXPECT_THROW(deserialize(&out, BufView(xdr_buf), depth - 1), XdrBadInput);
-    EXPECT_NO_THROW(deserialize(&out, BufView(xdr_buf), depth));
+    EXPECT_FALSE(try_deserialize(&out, BufView(xdr_buf), depth - 1));
+    EXPECT_TRUE(try_deserialize(&out, BufView(xdr_buf), depth));
     EXPECT_EQ(out, value);
 
     auto cxs_buf = serialize_cxs_for_test(value);
@@ -611,7 +608,7 @@ TEST(Deserialize, MutuallyRecursiveLimit)
 
     auto xdr_buf = serialize(chain);
     MutualFrame xdr_out;
-    EXPECT_NO_THROW(deserialize(&xdr_out, BufView(xdr_buf)));
+    EXPECT_TRUE(try_deserialize(&xdr_out, BufView(xdr_buf)));
   }
   // One too many should fail.
   {
@@ -624,7 +621,7 @@ TEST(Deserialize, MutuallyRecursiveLimit)
 
     auto xdr_buf = serialize(chain);
     MutualFrame xdr_out;
-    EXPECT_THROW(deserialize(&xdr_out, BufView(xdr_buf)), XdrBadInput);
+    EXPECT_FALSE(try_deserialize(&xdr_out, BufView(xdr_buf)));
   }
 }
 
@@ -635,7 +632,7 @@ TEST(Deserialize, OpaqueVecRoundtrip4Bytes)
   // 4 data bytes → rem=0, no padding, no check_trailing_zeros
   x23::Vec<uint8_t, 16> vec;
   std::vector<uint8_t> input = {0, 0, 0, 4, 0xaa, 0xbb, 0xcc, 0xdd};
-  EXPECT_NO_THROW(deserialize(&vec, BufView(input)));
+  EXPECT_TRUE(try_deserialize(&vec, BufView(input)));
   ASSERT_EQ(vec.size(), 4UZ);
   EXPECT_EQ(vec[0], 0xaa);
   EXPECT_EQ(vec[3], 0xdd);
@@ -646,7 +643,7 @@ TEST(Deserialize, OpaqueVecRoundtrip3Bytes)
   // 3 data bytes → rem=3, 1 padding byte must be zero
   x23::Vec<uint8_t, 16> vec;
   std::vector<uint8_t> input = {0, 0, 0, 3, 0xaa, 0xbb, 0xcc, 0x00};
-  EXPECT_NO_THROW(deserialize(&vec, BufView(input)));
+  EXPECT_TRUE(try_deserialize(&vec, BufView(input)));
   ASSERT_EQ(vec.size(), 3UZ);
   EXPECT_EQ(vec[0], 0xaa);
   EXPECT_EQ(vec[2], 0xcc);
@@ -657,7 +654,7 @@ TEST(Deserialize, OpaqueVecBadPad3Bytes)
   // 3 data bytes with non-zero padding → must reject
   x23::Vec<uint8_t, 16> vec;
   std::vector<uint8_t> input = {0, 0, 0, 3, 0xaa, 0xbb, 0xcc, 0x01};
-  EXPECT_THROW(deserialize(&vec, BufView(input)), x23::XdrBadInput);
+  EXPECT_FALSE(try_deserialize(&vec, BufView(input)));
 }
 
 TEST(Deserialize, OpaqueVecRoundtrip2Bytes)
@@ -665,7 +662,7 @@ TEST(Deserialize, OpaqueVecRoundtrip2Bytes)
   // 2 data bytes → rem=2, 2 padding bytes must be zero
   x23::Vec<uint8_t, 16> vec;
   std::vector<uint8_t> input = {0, 0, 0, 2, 0xaa, 0xbb, 0x00, 0x00};
-  EXPECT_NO_THROW(deserialize(&vec, BufView(input)));
+  EXPECT_TRUE(try_deserialize(&vec, BufView(input)));
   ASSERT_EQ(vec.size(), 2UZ);
   EXPECT_EQ(vec[0], 0xaa);
   EXPECT_EQ(vec[1], 0xbb);
@@ -676,7 +673,7 @@ TEST(Deserialize, OpaqueVecBadPad2Bytes)
   // 2 data bytes with non-zero padding → must reject
   x23::Vec<uint8_t, 16> vec;
   std::vector<uint8_t> input = {0, 0, 0, 2, 0xaa, 0xbb, 0x00, 0x01};
-  EXPECT_THROW(deserialize(&vec, BufView(input)), x23::XdrBadInput);
+  EXPECT_FALSE(try_deserialize(&vec, BufView(input)));
 }
 
 TEST(Deserialize, OpaqueVecRoundtrip1Byte)
@@ -684,7 +681,7 @@ TEST(Deserialize, OpaqueVecRoundtrip1Byte)
   // 1 data byte → rem=1, 3 padding bytes must be zero
   x23::Vec<uint8_t, 16> vec;
   std::vector<uint8_t> input = {0, 0, 0, 1, 0xaa, 0x00, 0x00, 0x00};
-  EXPECT_NO_THROW(deserialize(&vec, BufView(input)));
+  EXPECT_TRUE(try_deserialize(&vec, BufView(input)));
   ASSERT_EQ(vec.size(), 1UZ);
   EXPECT_EQ(vec[0], 0xaa);
 }
@@ -694,7 +691,7 @@ TEST(Deserialize, OpaqueVecBadPad1Byte)
   // 1 data byte with non-zero padding → must reject
   x23::Vec<uint8_t, 16> vec;
   std::vector<uint8_t> input = {0, 0, 0, 1, 0xaa, 0x01, 0x00, 0x00};
-  EXPECT_THROW(deserialize(&vec, BufView(input)), x23::XdrBadInput);
+  EXPECT_FALSE(try_deserialize(&vec, BufView(input)));
 }
 
 TEST(Deserialize, BufViewOpaqueRoundTrip)
@@ -705,7 +702,7 @@ TEST(Deserialize, BufViewOpaqueRoundTrip)
 
   // Deserialize into a BufView (zero-copy)
   x23::BufView view;
-  x23::deserialize(&view, x23::BufView(buf));
+  EXPECT_TRUE(x23::try_deserialize(&view, x23::BufView(buf)));
 
   EXPECT_EQ(view.size(), 5U);
   EXPECT_EQ(view[0], 0x01);
@@ -718,7 +715,7 @@ TEST(Deserialize, BufViewEmptyOpaque)
   auto buf = x23::serialize(src);
 
   x23::BufView view;
-  x23::deserialize(&view, x23::BufView(buf));
+  EXPECT_TRUE(x23::try_deserialize(&view, x23::BufView(buf)));
   EXPECT_EQ(view.size(), 0U);
 }
 
@@ -729,7 +726,7 @@ TEST(Deserialize, BufViewInTuple)
   auto buf = x23::serialize(std::make_tuple(src_u32, src_opaque));
 
   std::tuple<uint32_t, x23::BufView> out;
-  x23::deserialize(&out, x23::BufView(buf));
+  EXPECT_TRUE(x23::try_deserialize(&out, x23::BufView(buf)));
   EXPECT_EQ(std::get<0>(out), 42U);
   EXPECT_EQ(std::get<1>(out).size(), 3U);
   EXPECT_EQ(std::get<1>(out)[0], 0xAA);
@@ -741,7 +738,7 @@ TEST(Deserialize, BufViewPointsIntoInputBuffer)
   auto buf = x23::serialize(src);
 
   x23::BufView view;
-  x23::deserialize(&view, x23::BufView(buf));
+  EXPECT_TRUE(x23::try_deserialize(&view, x23::BufView(buf)));
 
   // BufView data pointer should be inside the buf memory region
   EXPECT_GE(view.data(), buf.data());
@@ -754,9 +751,8 @@ TEST(Deserialize, BufViewRejectsTruncatedInput)
   uint8_t bad_input[] = {0x00, 0x00, 0x00, 0x64,  // length = 100
                          0x01, 0x02, 0x03, 0x04}; // only 4 bytes of data
   x23::BufView view;
-  EXPECT_THROW(x23::deserialize(&view,
-                                x23::BufView(bad_input, sizeof(bad_input))),
-               x23::XdrBadInput);
+  EXPECT_FALSE(
+      x23::try_deserialize(&view, x23::BufView(bad_input, sizeof(bad_input))));
 }
 
 TEST(Deserialize, BufViewSerializesLikeCalldata)
@@ -770,7 +766,7 @@ TEST(Deserialize, BufViewSerializesLikeCalldata)
 // A vector of a zero-wire-size element (here an empty XDR struct) consumes no
 // input per element, so the per-element decode never runs short of input; the
 // only bound on the count is the vector's own maximum.  For a *bounded* such
-// vector the decoder rejects a count past the maximum (XdrBadInput) rather
+// vector the decoder rejects a count past the maximum (kLengthExceeded) rather
 // than materializing empty elements until std::bad_alloc.  (An unbounded such
 // vector has no wire-derived limit; that case is contained at the SRPC
 // boundary, which converts the allocator failure into an error reply instead of
@@ -781,8 +777,7 @@ TEST(Deserialize, ZeroWireBoundedVectorRejectsOverflow)
                 "test relies on the empty struct being zero-wire-size");
   x23::Vec<std::tuple<>, 8> vec;
   uint8_t input[] = {0xff, 0xff, 0xff, 0xff}; // count 0xffffffff >> max_size 8
-  EXPECT_THROW(x23::deserialize(&vec, x23::BufView(input, sizeof(input))),
-               x23::XdrBadInput);
+  EXPECT_FALSE(x23::try_deserialize(&vec, x23::BufView(input, sizeof(input))));
 }
 
 // Same for the CXS decode pathway (a Vec<tuple<>> serializes to just its
@@ -896,7 +891,7 @@ TEST(Deserialize, VectorAllocatorSlackBypassesMaxSize)
 
   // The wire count is one past the vector's generated bound, so the decode has
   // to be rejected.  It currently succeeds and yields size() == max_size() + 1.
-  EXPECT_THROW(deserialize(&vec, BufView(input)), x23::XdrBadInput);
+  EXPECT_FALSE(try_deserialize(&vec, BufView(input)));
   EXPECT_LE(vec.size(), vec.max_size());
 }
 
@@ -908,6 +903,92 @@ TEST(Deserialize, VectorAllocatorSlackExceedsCapacityBound)
   slack_alloc_test::SlackVec vec;
   vec.reserve(slack_alloc_test::kMaxElts);
   EXPECT_LE(vec.capacity(), vec.max_size());
+}
+
+TEST(Deserialize, BadBooleanStopsBeforeLaterFields)
+{
+  const auto bytes = serialize(uint32_t{2}, uint32_t{42});
+  std::tuple<bool, uint32_t> out{false, 99};
+  auto status = try_deserialize(&out, bytes);
+  ASSERT_FALSE(status);
+  EXPECT_EQ(status.error(), XdrErrorCode::kNonCanonical);
+  EXPECT_FALSE(std::get<0>(out));
+  EXPECT_EQ(std::get<1>(out), 99U);
+}
+
+TEST(Deserialize, BadPrefixStopsBeforeVariableField)
+{
+  const auto bytes = serialize(uint32_t{2}, uint32_t{1});
+  std::tuple<bool, XdrVec<uint32_t>> out{false, {99}};
+  auto status = try_deserialize(&out, BufView(bytes));
+  ASSERT_FALSE(status);
+  EXPECT_EQ(status.error(), XdrErrorCode::kNonCanonical);
+  EXPECT_EQ(std::get<1>(out), XdrVec<uint32_t>{99});
+}
+
+TEST(Deserialize, BadVariableFieldStopsBeforeLaterFields)
+{
+  const auto bytes = serialize(uint32_t{3}, uint32_t{42});
+  std::tuple<Vec<uint32_t, 2>, uint32_t> out{{99}, 99};
+  auto status = try_deserialize(&out, BufView(bytes));
+  ASSERT_FALSE(status);
+  EXPECT_EQ(status.error(), XdrErrorCode::kLengthExceeded);
+  EXPECT_EQ(std::get<0>(out).size(), 1U);
+  EXPECT_EQ(std::get<0>(out).front(), 99U);
+  EXPECT_EQ(std::get<1>(out), 99U);
+}
+
+TEST(Deserialize, BadElementStopsVector)
+{
+  const auto bytes =
+      serialize(uint32_t{3}, uint32_t{1}, uint32_t{2}, uint32_t{1});
+  Vec<bool, 3> out;
+  auto status = try_deserialize(&out, bytes);
+  ASSERT_FALSE(status);
+  EXPECT_EQ(status.error(), XdrErrorCode::kNonCanonical);
+  EXPECT_EQ(out.size(), 2U);
+}
+
+TEST(Deserialize, ReportsTruncationBeforeErrorsInReadableTail)
+{
+  const auto bytes = serialize(uint32_t{42}, uint32_t{2});
+  std::tuple<uint32_t, bool> out;
+  auto status =
+      try_deserialize(&out, BufViewEnd(BufView(bytes).first(4), bytes));
+  ASSERT_FALSE(status);
+  EXPECT_EQ(status.error(), XdrErrorCode::kTruncated);
+}
+
+TEST(Deserialize, ReportsInvalidTagAndTrailingData)
+{
+  u_4_12 out;
+  auto bad_tag = try_deserialize(&out, serialize(uint32_t{99}));
+  ASSERT_FALSE(bad_tag);
+  EXPECT_EQ(bad_tag.error(), XdrErrorCode::kBadDiscriminant);
+
+  uint32_t value;
+  auto trailing = try_deserialize(&value, serialize(uint32_t{1}, uint32_t{2}));
+  ASSERT_FALSE(trailing);
+  EXPECT_EQ(trailing.error(), XdrErrorCode::kTrailingData);
+}
+
+TEST(Deserialize, ThrowingWrappersRemainAvailable)
+{
+  bool value = false;
+  auto bytes = serialize(uint32_t{1}, uint32_t{2});
+  EXPECT_EQ(deserialize_from(&value, bytes), 4U);
+  EXPECT_TRUE(value);
+  EXPECT_THROW(deserialize(&value, bytes), XdrBadInput);
+  EXPECT_THROW(deserialize(&value, serialize(uint32_t{2})), XdrBadInput);
+
+  auto chain = serialize(make_recursive_chain(3));
+  test_recursive out;
+  try {
+    deserialize(&out, chain, 2);
+    FAIL() << "expected the explicit limit to reject the chain";
+  } catch (const XdrBadInput &e) {
+    EXPECT_STREQ(e.what(), "x23::Deserializer: exceeded recursion limit of 2");
+  }
 }
 
 // NOLINTEND(modernize-type-traits)
