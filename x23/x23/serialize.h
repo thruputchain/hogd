@@ -182,15 +182,25 @@ xdr_size_bounds()
     return (std::tuple_size<X>::value + 3UZ) & ~3UZ;
   else if constexpr (is_xdr_cat<X, kString, kOpaqueVec>) {
     constexpr size_t kMaxSize = std::min(X::kMaxSize, kMaxXdrSize);
+    if constexpr (!is_vec<std::remove_cv_t<X>> &&
+                  !std::same_as<std::remove_cv_t<X>, BoundedStr<X::kMaxSize>>)
+      return {4, kNoBound};
     return {4, kMaxSize > kNoBound - 7 ? kNoBound : (kMaxSize + 7UZ) & ~3UZ};
   }
   else if constexpr (is_xdr_cat<X, kArray>)
     return xdr_size_bounds<typename X::value_type, Blacklist..., X>() *
            std::tuple_size<X>::value;
-  else if constexpr (is_xdr_cat<X, kVec, kPtr>)
-    return xdr_size_bounds<typename X::value_type, Blacklist..., X>().zero_to(
-               X::max_size()) +
-           4;
+  else if constexpr (is_xdr_cat<X, kVec, kPtr>) {
+    auto b = xdr_size_bounds<typename X::value_type, Blacklist..., X>().zero_to(
+                 X::max_size()) +
+             4;
+    // Unbounded storage and views need count checks even for zero-byte
+    // elements.
+    if constexpr (is_xdr_cat<X, kVec> &&
+                  (!is_vec<std::remove_cv_t<X>> || X::max_size() > kMaxXdrSize))
+      b.max_ = kNoBound;
+    return b;
+  }
   else if constexpr (is_xdr_struct<X>)
     return []<size_t... I>(std::index_sequence<I...>) {
       return (SizeBounds{0} + ... +
@@ -324,7 +334,6 @@ struct Serializer {
     putbe(p, v);
     p += 8;
   }
-  void put_size(size_t n) { put32(n); }
   void putbytes(const void *buf, size_t len)
   {
     if (len) {
@@ -365,7 +374,8 @@ struct Serializer {
   template<is_xdr_cat<XdrCategory::kVec> X> void operator()(const X &v)
   {
     put32(v.size());
-    put_elements(v);
+    for (const auto &e : v)
+      (*this)(e);
   }
   template<is_xdr_cat<XdrCategory::kPtr> X> void operator()(const X &v)
   {
@@ -378,7 +388,8 @@ struct Serializer {
   }
   void operator()(const is_xdr_cat<XdrCategory::kArray> auto &a)
   {
-    put_elements(a);
+    for (const auto &e : a)
+      (*this)(e);
   }
 
   template<typename Range> void put_elements(const Range &r)
@@ -440,7 +451,7 @@ void
 xdr_serialize(auto &serializer, span<X, E> s)
 {
   if constexpr (E == std::dynamic_extent)
-    serializer.put_size(s.size());
+    serializer.put32(s.size());
   serializer.put_elements(s);
 }
 
@@ -457,7 +468,7 @@ inline void
 xdr_serialize(auto &serializer, BufView v)
 {
   size_t len = v.size();
-  serializer.put_size(len);
+  serializer.put32(len);
   serializer.putbytes(v.data(), len);
 }
 
@@ -585,9 +596,10 @@ void
 xdr_serialize(auto &serializer, const ProjectedView<C, M, E> &ps)
 {
   if constexpr (E == std::dynamic_extent)
-    serializer.put_size(ps.size());
-  for (const auto &e : ps.data_)
-    serializer(e.*M);
+    serializer.put32(ps.size());
+  serializer.put_elements(
+      ps.data_ | std::views::transform(
+                     [](const C &e) -> decltype(auto) { return (e.*M); }));
 }
 
 template<typename X, size_t N, typename C, auto M>
@@ -601,53 +613,12 @@ struct serialize_equiv<std::array<X, N>, ProjectedView<C, M, N>>
 
 namespace detail {
 
-// Trust xdr_size only when the type bounds cover wire counts and arithmetic.
-template<typename X>
-consteval bool
-can_use_xdr_size()
-{
-  using enum XdrCategory;
-  if constexpr (!is_xdr_type<X> || std::same_as<std::remove_cv_t<X>, BufView> ||
-                xdr_size_bounds<X>().max_ == kNoBound)
-    return false;
-  else if constexpr (is_boxed_leaf<X>)
-    return can_use_xdr_size<typename X::value_type>();
-  else if constexpr (is_xdr_cat<X, kString>)
-    return std::same_as<std::remove_cv_t<X>, BoundedStr<X::kMaxSize>> &&
-           X::max_size() <= kMaxXdrSize;
-  else if constexpr (is_xdr_cat<X, kOpaqueVec>)
-    return is_vec<std::remove_cv_t<X>> && X::max_size() <= kMaxXdrSize;
-  // Keep byte ranges on the outlined, vectorizable sizing path.
-  else if constexpr (is_xdr_cat<X, kVec>)
-    return is_vec<std::remove_cv_t<X>> && X::max_size() <= kMaxXdrSize &&
-           !is_xdr_cat<typename X::value_type, kString, kOpaqueVec> &&
-           can_use_xdr_size<typename X::value_type>();
-  else if constexpr (is_xdr_cat<X, kArray>)
-    return !is_xdr_cat<typename X::value_type, kString, kOpaqueVec> &&
-           can_use_xdr_size<typename X::value_type>();
-  else if constexpr (is_xdr_cat<X, kPtr>)
-    return can_use_xdr_size<typename X::value_type>();
-  else if constexpr (is_xdr_struct<X>)
-    return []<size_t... I>(std::index_sequence<I...>) {
-      return (can_use_xdr_size<std::tuple_element_t<I, X>>() && ...);
-    }(std::make_index_sequence<std::tuple_size_v<X>>{});
-  else if constexpr (is_xdr_union<X>) {
-    using ops = union_ops<X>;
-    return []<size_t... I>(std::index_sequence<I...>) {
-      return (
-          can_use_xdr_size<typename ops::template union_element_t<I + 1>>() &&
-          ...);
-    }(std::make_index_sequence<ops::union_size - 1>{});
-  }
-  else
-    return true;
-}
-
 // Counts the same writes as Serializer, checking lengths before allocation.
 struct SerializationSizer {
   size_t size_ = 0;
   size_t limit_;
   bool valid_ = true;
+  bool check_limit_ = true;
 
   explicit SerializationSizer(size_t limit) : limit_(limit) {}
 
@@ -655,7 +626,7 @@ struct SerializationSizer {
   {
     if (!valid_)
       return;
-    if (n > limit_ - size_) [[unlikely]]
+    if (check_limit_ && n > limit_ - size_) [[unlikely]]
       valid_ = false;
     else
       size_ += n;
@@ -663,7 +634,8 @@ struct SerializationSizer {
 
   void put32(uint32_t) { add(4); }
   void put64(uint64_t) { add(8); }
-  void put_size(size_t n)
+  void put32(std::unsigned_integral auto n)
+      requires (sizeof(n) > sizeof(uint32_t))
   {
     if (n > kMaxXdrSize) [[unlikely]]
       valid_ = false;
@@ -690,7 +662,7 @@ struct SerializationSizer {
       if (count > (limit_ - size_) / kSize) [[unlikely]]
         valid_ = false;
       else
-        add(count * kSize);
+        size_ += count * kSize;
     }
   }
 
@@ -699,7 +671,8 @@ struct SerializationSizer {
   [[gnu::noinline]] static XdrStatus<size_t>
   opaque_elements_size(std::span<const X> r, size_t limit)
   {
-    if constexpr (can_use_xdr_size<X>()) {
+    if constexpr ((is_vec<X> || std::same_as<X, BoundedStr<X::kMaxSize>>) &&
+                  X::kMaxSize <= kMaxXdrSize) {
       if (r.size() <= limit / xdr_size_bounds<X>().max_) {
         size_t size = 0;
         for (const auto &e : r)
@@ -733,7 +706,8 @@ struct SerializationSizer {
       return;
     using X = std::remove_cvref_t<decltype(*std::begin(r))>;
     if constexpr (is_xdr_cat<X, XdrCategory::kString,
-                             XdrCategory::kOpaqueVec>) {
+                             XdrCategory::kOpaqueVec> &&
+                  !is_boxed_leaf<X>) {
       if constexpr (sizeof(size_t) > sizeof(uint32_t) && !has_fixed_size<X>() &&
                     std::ranges::contiguous_range<const Range> &&
                     (is_vec<X> || std::same_as<X, BufView> ||
@@ -749,14 +723,22 @@ struct SerializationSizer {
         return;
       }
     }
-    if constexpr (can_use_xdr_size<X>() && has_fixed_size<X>())
+    if constexpr (has_fixed_size<X>())
       add_fixed<X>(r.size());
-    else
+    else {
+      bool check_limit = check_limit_;
+      constexpr size_t kMaxSize = xdr_size_bounds<X>().max_;
+      // Proving capacity does not bypass individual length checks.
+      if constexpr (kMaxSize != kNoBound && kMaxSize != 0)
+        if (r.size() <= (limit_ - size_) / kMaxSize)
+          check_limit_ = false;
       for (const auto &e : r) {
         (*this)(e);
         if (!valid_) [[unlikely]]
           break;
       }
+      check_limit_ = check_limit;
+    }
   }
 
   template<is_xdr_type X> void operator()(const X &x)
@@ -764,13 +746,8 @@ struct SerializationSizer {
     using enum XdrCategory;
     if (!valid_)
       return;
-    if constexpr (can_use_xdr_size<X>()) {
-      size_t n = xdr_size(x);
-      if (xdr_size_bounds<X>().max_ <= limit_ - size_)
-        size_ += n;
-      else
-        add(n);
-    }
+    if constexpr (has_fixed_size<X>())
+      add(size_of_fixed<X>());
     else if constexpr (is_boxed_leaf<X>)
       (*this)(*x);
     else if constexpr (is_xdr_cat<X, kString, kOpaqueVec>) {
@@ -778,7 +755,7 @@ struct SerializationSizer {
     }
     else if constexpr (is_xdr_cat<X, kVec, kPtr, kArray>) {
       if constexpr (!is_xdr_cat<X, kArray>)
-        put_size(x.size());
+        put32(x.size());
       put_elements(x);
     }
     else if constexpr (is_xdr_struct<X>)
@@ -787,33 +764,6 @@ struct SerializationSizer {
       add(4);
       union_visit_arm(*this, x);
     }
-  }
-
-  void operator()(BufView x) { opaque(x.size()); }
-
-  template<is_xdr_serializable X, size_t E> void operator()(span<X, E> x)
-  {
-    if constexpr (E == std::dynamic_extent)
-      put_size(x.size());
-    put_elements(x);
-  }
-
-  template<typename C, auto M, size_t E>
-  void operator()(const ProjectedView<C, M, E> &x)
-  {
-    if constexpr (E == std::dynamic_extent)
-      put_size(x.size());
-    if (!valid_)
-      return;
-    using X = typename ProjectedView<C, M, E>::projected_type;
-    if constexpr (can_use_xdr_size<X>() && has_fixed_size<X>())
-      add_fixed<X>(x.size());
-    else
-      for (const auto &e : x.data_) {
-        (*this)(e.*M);
-        if (!valid_) [[unlikely]]
-          break;
-      }
   }
 
   template<has_custom_serializer X> requires (!is_xdr_type<X>)

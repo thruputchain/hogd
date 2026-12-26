@@ -95,25 +95,6 @@ BENCHMARK(try_serialize_full_vec<x23::Vec<u_4_12, 64>>);
 
 template<typename Bytes>
 void
-serialize_byte_vectors(benchmark::State &state)
-{
-  x23::Vec<Bytes, 64> values(64, Bytes(16, 'a'));
-  for (auto _ : state) {
-    benchmark::DoNotOptimize(values);
-    auto b = x23::serialize(values);
-    benchmark::DoNotOptimize(b.data());
-    benchmark::ClobberMemory();
-  }
-}
-BENCHMARK(serialize_byte_vectors<x23::Str>);
-BENCHMARK(serialize_byte_vectors<x23::BoundedStr<1024>>);
-BENCHMARK(serialize_byte_vectors<x23::BoundedStr<x23::kMaxXdrSize>>);
-BENCHMARK(serialize_byte_vectors<x23::Buf>);
-BENCHMARK(serialize_byte_vectors<x23::Vec<uint8_t, 1024>>);
-BENCHMARK(serialize_byte_vectors<x23::Vec<uint8_t, x23::kMaxXdrSize>>);
-
-template<typename Bytes>
-void
 try_serialize_byte_vectors(benchmark::State &state)
 {
   x23::Vec<Bytes, 64> values(64, Bytes(16, 'a'));

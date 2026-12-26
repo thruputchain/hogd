@@ -30,7 +30,7 @@ xdr_size(const WireCount &)
 void
 xdr_serialize(auto &s, const WireCount &x)
 {
-  s.put_size(x.count);
+  s.put32(x.count);
 }
 
 // Repeated values exercise enormous output sizes without enormous inputs.
@@ -61,6 +61,10 @@ struct RepeatedEmpty {
   auto end() const { return values.end(); }
 };
 
+template<size_t N> struct DeclaredBytes : BufView {
+  static constexpr size_t kMaxSize = N;
+};
+
 struct CountVisits {
   int *visits;
 };
@@ -75,13 +79,17 @@ void
 xdr_serialize(auto &s, const CountVisits &x)
 {
   ++*x.visits;
-  s.put32(1);
+  s.put32(-1);
 }
 
 } // namespace
 
 template<> struct x23::xdr_meta<RepeatedEmpty> {
   static constexpr XdrCategory category = XdrCategory::kVec;
+};
+
+template<size_t N> struct x23::xdr_meta<DeclaredBytes<N>> {
+  static constexpr XdrCategory category = XdrCategory::kOpaqueVec;
 };
 
 TEST(Serialize, IntegerStoresRespectByteOrderAndAlignment)
@@ -126,6 +134,15 @@ TEST(Serialize, ExpectedBytesAndAppend)
   auto empty = try_serialize();
   ASSERT_TRUE(empty);
   EXPECT_TRUE(empty->empty());
+
+  int visits = 0;
+  auto negative = try_serialize(CountVisits{&visits});
+  ASSERT_TRUE(negative);
+  EXPECT_EQ(*negative, (Buf{0xff, 0xff, 0xff, 0xff}));
+
+  auto view = try_serialize(std::array{DeclaredBytes<0>{BufView("abc", 3)}});
+  ASSERT_TRUE(view);
+  EXPECT_EQ(*view, (Buf{0, 0, 0, 3, 'a', 'b', 'c', 0}));
 }
 
 TEST(Serialize, RejectsWireCountOverflowAndStops)
@@ -199,6 +216,23 @@ TEST(Serialize, HonorsDestinationBoundIncludingPadding)
   EXPECT_EQ(result.error(), XdrErrorCode::kLengthExceeded);
   EXPECT_TRUE(unaligned.empty());
   EXPECT_EQ(unaligned.capacity(), 0U);
+
+  Vec<uint8_t, 40> after_range{0xa5};
+  const Vec<u_4_12, 2> unions(2);
+  result = try_serialize_to(&after_range, unions, std::array<uint64_t, 3>{});
+  ASSERT_FALSE(result);
+  EXPECT_EQ(result.error(), XdrErrorCode::kLengthExceeded);
+  EXPECT_EQ(after_range, (Vec<uint8_t, 40>{0xa5}));
+  ASSERT_TRUE(
+      try_serialize_to(&after_range, unions, std::array<uint64_t, 2>{}));
+  EXPECT_EQ(after_range.size(), 37U);
+
+  Vec<uint8_t, 12> view_output{0xa5};
+  const std::array views{DeclaredBytes<4>{BufView("abcdefghi", 9)}};
+  result = try_serialize_to(&view_output, views);
+  ASSERT_FALSE(result);
+  EXPECT_EQ(result.error(), XdrErrorCode::kLengthExceeded);
+  EXPECT_EQ(view_output, (Vec<uint8_t, 12>{0xa5}));
 }
 
 TEST(Serialize, BoundedByteRangesUseActualSizeForTightDestinations)
@@ -242,10 +276,12 @@ TEST(Serialize, ByteVectorsRespectWireBounds)
   EXPECT_EQ(serialize(Vec<BoundedStr<0>, 64>(64)), serialize(Vec<Buf, 64>(64)));
   Vec<Str, 100> strings;
   Vec<Buf, 100> buffers;
+  Vec<Box<Buf>, 100> boxed_buffers;
   Vec<Vec<uint8_t, kMaxXdrSize>, 100> wire_buffers;
   for (size_t i = 0; i < 99; ++i) {
     strings.emplace_back(i % 7, 'a' + i % 26);
     buffers.emplace_back(std::from_range, strings.back());
+    boxed_buffers.emplace_back(buffers.back());
     wire_buffers.emplace_back(std::from_range, strings.back());
   }
   auto encoded = try_serialize(strings);
@@ -253,6 +289,7 @@ TEST(Serialize, ByteVectorsRespectWireBounds)
   auto bytes = try_serialize(buffers);
   ASSERT_TRUE(bytes);
   EXPECT_EQ(*bytes, *encoded);
+  EXPECT_EQ(serialize(boxed_buffers), *encoded);
   auto bounded = try_serialize(wire_buffers);
   ASSERT_TRUE(bounded);
   EXPECT_EQ(*bounded, *encoded);
