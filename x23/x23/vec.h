@@ -364,7 +364,19 @@ public:
     terminate();
   }
 
-  constexpr ~Vec() { realloc(0); }
+  constexpr ~Vec()
+  {
+    if consteval {
+      realloc(0);
+    }
+    else {
+      if (b_.begin) {
+        std::destroy(b_.begin, b_.end);
+        a_.deallocate(reinterpret_cast<allocator_type::value_type *>(b_.begin),
+                      capacity() + ExtraAlloc);
+      }
+    }
+  }
 
   constexpr Vec &operator=(Vec &&other) noexcept
   {
