@@ -21,12 +21,6 @@ struct WireCount {
   size_t count;
 };
 
-[[maybe_unused]] size_t
-xdr_size(const WireCount &)
-{
-  return 4;
-}
-
 void
 xdr_serialize(auto &s, const WireCount &x)
 {
@@ -37,12 +31,6 @@ xdr_serialize(auto &s, const WireCount &x)
 struct HugeChunks {
   std::array<size_t, 2> counts;
 };
-
-[[maybe_unused]] size_t
-xdr_size(const HugeChunks &x)
-{
-  return (x.counts[0] + x.counts[1]) * sizeof(uint64_t);
-}
 
 void
 xdr_serialize(auto &s, const HugeChunks &x)
@@ -68,12 +56,6 @@ template<size_t N> struct DeclaredBytes : BufView {
 struct CountVisits {
   int *visits;
 };
-
-[[maybe_unused]] size_t
-xdr_size(const CountVisits &)
-{
-  return 4;
-}
 
 void
 xdr_serialize(auto &s, const CountVisits &x)

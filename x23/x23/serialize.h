@@ -99,7 +99,7 @@ getbe(const void *p)
 // assumptions about pointer alignment.  See the comment on getbe.
 template<std::integral T>
 inline void
-putbe(void *p, T val) noexcept
+putbe(void *p, T val)
 {
   if constexpr (std::endian::native == std::endian::little) {
     val = std::byteswap(val);
@@ -313,10 +313,8 @@ namespace detail {
 struct Serializer;
 
 template<typename T>
-concept has_custom_serializer = requires(Serializer s, const T t) {
-  { xdr_size(t) } -> std::same_as<size_t>;
-  xdr_serialize(s, t);
-};
+concept has_custom_serializer =
+    requires(Serializer s, const T t) { xdr_serialize(s, t); };
 
 struct Serializer {
   uint8_t *p;
