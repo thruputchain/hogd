@@ -748,7 +748,7 @@ protected:
   // Pointer subtraction on null ptrs is well-defined: [expr.add]/5.1
   constexpr void ensure(size_type n = 1)
   {
-    if (size_type(b_.bufend - b_.end) >= n + kExtraAlloc)
+    if (size_type(b_.bufend - b_.end) >= n + kExtraAlloc) [[likely]]
       return;
     size_type old_cap = capacity();
     size_type new_cap = std::max(size() + n, std::min(2 * old_cap, max_size()));
