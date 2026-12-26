@@ -1,0 +1,57 @@
+cabal-version:      3.0
+name:               x23
+version:            0.1.0
+synopsis:           XDR and ONC RPC, wire-compatible with the C++ x23 library
+description:
+  An XDR runtime, a compiler from the x23 dialect of the XDR language to
+  Haskell declarations (run at compile time through Template Haskell), and
+  an ONC RPC (RFC 5531) client and server over record-marked TCP.  Decoding
+  and RPC error behaviour follow the C++ x23 library so that Haskell and
+  C++ peers interoperate.
+license:            Apache-2.0
+build-type:         Simple
+
+common shared
+  default-language:   GHC2021
+  default-extensions: LambdaCase
+                      OverloadedStrings
+  ghc-options:        -Wall -Wcompat -Wincomplete-uni-patterns
+                      -Wincomplete-record-updates -Wredundant-constraints
+
+library
+  import:           shared
+  hs-source-dirs:   src
+  exposed-modules:  X23.Xdr
+                    X23.Xdr.Syntax
+                    X23.Xdr.TH
+                    X23.Rpc
+                    X23.Rpc.Msg
+                    X23.Rpc.Stream
+                    X23.Rpc.Types
+  build-depends:    base              >=4.16 && <5
+                  , bytestring        >=0.11 && <0.13
+                  , containers        >=0.6 && <0.8
+                  , directory         >=1.3 && <1.4
+                  , filepath          >=1.4 && <1.6
+                  , hogd-base
+                  , network           >=3.1 && <3.3
+                  , stm               >=2.5 && <2.6
+                  , template-haskell  >=2.18 && <2.24
+                  , vector            >=0.12 && <0.14
+
+test-suite x23-test
+  import:           shared
+  type:             exitcode-stdio-1.0
+  hs-source-dirs:   test
+  main-is:          Main.hs
+  other-modules:    TestProtocol
+  build-depends:    base
+                  , bytestring
+                  , hogd-base
+                  , network
+                  , tasty             >=1.4 && <1.6
+                  , tasty-hunit       >=0.10 && <0.11
+                  , tasty-quickcheck  >=0.10 && <0.12
+                  , vector
+                  , x23
+  ghc-options:      -threaded -rtsopts "-with-rtsopts=-N4"

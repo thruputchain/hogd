@@ -1,0 +1,37 @@
+cabal-version:      3.0
+name:               hogd-base
+version:            0.1.0
+synopsis:           Logging, panics and fixed-width helpers shared by the Haskell hogd packages
+license:            Apache-2.0
+build-type:         Simple
+
+common shared
+  default-language:   GHC2021
+  default-extensions: LambdaCase
+                      OverloadedStrings
+  ghc-options:        -Wall -Wcompat -Wincomplete-uni-patterns
+                      -Wincomplete-record-updates -Wredundant-constraints
+
+library
+  import:           shared
+  hs-source-dirs:   src
+  exposed-modules:  Hogd.Base.Bytes
+                    Hogd.Base.Int128
+                    Hogd.Base.Log
+                    Hogd.Base.Panic
+  build-depends:    base        >=4.16 && <5
+                  , bytestring  >=0.11 && <0.13
+                  , time        >=1.11 && <1.15
+
+test-suite hogd-base-test
+  import:           shared
+  type:             exitcode-stdio-1.0
+  hs-source-dirs:   test
+  main-is:          Main.hs
+  build-depends:    base
+                  , bytestring
+                  , hogd-base
+                  , time
+                  , tasty             >=1.4 && <1.6
+                  , tasty-hunit       >=0.10 && <0.11
+                  , tasty-quickcheck  >=0.10 && <0.12

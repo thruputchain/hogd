@@ -1,0 +1,172 @@
+cabal-version:      3.0
+name:               hogdb
+version:            0.1.0
+synopsis:           hog-db, the Thruput state database, in Haskell
+description:
+  A rewrite of @hogd/hog_db@: the database process of a Thruput node.  It
+  serves the executor, scheduler, auth and gateway RPC programs, runs the
+  per-block optimistic concurrency control (item locks, block and invocation
+  transactions), and keeps the chain state in ramdb, in the wire and disk
+  formats of the C++ implementation.
+license:            Apache-2.0
+build-type:         Simple
+
+common shared
+  default-language:   GHC2021
+  default-extensions: DataKinds
+                      DuplicateRecordFields
+                      LambdaCase
+                      MultiWayIf
+                      OverloadedRecordDot
+                      OverloadedStrings
+                      PatternSynonyms
+  ghc-options:        -Wall -Wcompat -Wincomplete-uni-patterns
+                      -Wincomplete-record-updates -Wredundant-constraints
+  build-depends:      base                  >=4.16 && <5
+                    , bytestring            >=0.11 && <0.13
+                    , containers            >=0.6 && <0.8
+                    , hashable              >=1.3 && <1.6
+                    , hogd-base
+                    , hogd-crypto
+                    , hogd-protocol
+                    , hogd-telemetry
+                    , ramdb
+                    , stm                   >=2.5 && <2.6
+                    , transformers          >=0.5 && <0.7
+                    , unordered-containers  >=0.2.17 && <0.3
+                    , vector                >=0.12 && <0.14
+                    , x23
+
+library
+  import:           shared
+  hs-source-dirs:   src
+  build-depends:    time  >=1.11 && <1.15
+  exposed-modules:  Hogdb.ChangeSet
+                    Hogdb.AuthSubscriptions
+                    Hogdb.BackgroundCommit
+                    Hogdb.BlockIdManager
+                    Hogdb.BlockTx
+                    Hogdb.ChunkRun
+                    Hogdb.InvokeTx
+                    Hogdb.Rpc.Auth
+                    Hogdb.Rpc.Common
+                    Hogdb.Rpc.Exec
+                    Hogdb.Rpc.Gateway
+                    Hogdb.Rpc.Sched
+                    Hogdb.RpcContext
+                    Hogdb.Server
+                    Hogdb.ConcurrentMap
+                    Hogdb.Dao
+                    Hogdb.Debug
+                    Hogdb.Genesis
+                    Hogdb.Invariant
+                    Hogdb.Invariant.NativeTokenAge
+                    Hogdb.Invariant.NativeTokenConservation
+                    Hogdb.Invariant.ShardOwnership
+                    Hogdb.ItemChange
+                    Hogdb.ItemLock
+                    Hogdb.ItemLock.Auth
+                    Hogdb.ItemLock.Balance
+                    Hogdb.ItemLock.Bytestring
+                    Hogdb.ItemLock.Context
+                    Hogdb.ItemLock.Deletion
+                    Hogdb.ItemLock.Exclusive
+                    Hogdb.ItemLock.NNInt128
+                    Hogdb.ItemLock.NewContract
+                    Hogdb.ItemLock.NewDeployment
+                    Hogdb.ItemLock.Outbox
+                    Hogdb.ItemLock.ReplayCache
+                    Hogdb.ItemLock.RetrocausalQueue
+                    Hogdb.NativeTokenAgeReconciliation
+                    Hogdb.RecoverToHeight
+                    Hogdb.StartupValidation
+                    Hogdb.NetworkConfigParams
+                    Hogdb.Status
+                    Hogdb.StorageCost
+                    Hogdb.Store
+                    Hogdb.Types
+                    Hogdb.XdrUtil
+
+executable hog-db
+  import:           shared
+  hs-source-dirs:   app
+  main-is:          Main.hs
+  ghc-options:      -threaded -rtsopts "-with-rtsopts=-N -A64m"
+  build-depends:    hogdb
+                  , unix  >=2.7 && <2.9
+
+test-suite hogdb-test
+  import:           shared
+  type:             exitcode-stdio-1.0
+  hs-source-dirs:   test
+  main-is:          Main.hs
+  other-modules:    Test.AcctSupport
+                    Test.AuthSubscription
+                    Test.BackgroundCommit
+                    Test.BlockReplay
+                    Test.DbTipServing
+                    Test.Genesis
+                    Test.GenesisConfigValidation
+                    Test.HogDb.AuthAndTypeChange
+                    Test.HogDb.Balance1
+                    Test.HogDb.BalanceSync
+                    Test.HogDb.ConflictReasons
+                    Test.HogDb.Dao1
+                    Test.HogDb.DaoSnapshot
+                    Test.HogDb.Hash1
+                    Test.HogDb.InvokeTxLifetime
+                    Test.HogDb.Rcq1
+                    Test.HogDb.Rcq2
+                    Test.HogDb.ReplayCache1
+                    Test.HogDb.ReplayCacheGc
+                    Test.HogDb.StaleBlocks
+                    Test.HogDb.Support1
+                    Test.HogDb.Support2
+                    Test.Invariant
+                    Test.ItemChange
+                    Test.ItemLock
+                    Test.ItemLock.Auth
+                    Test.ItemLock.Balance
+                    Test.ItemLock.Bytestring
+                    Test.ItemLock.NNInt128
+                    Test.ItemLock.Outbox
+                    Test.ItemLock.ReplayCache
+                    Test.ItemLock.RetrocausalQueue
+                    Test.LockSupport
+                    Test.NativeTokenAgeReconciliation
+                    Test.PermanentExclusiveNarrow
+                    Test.RecoverToHeight
+                    Test.Recovery
+                    Test.Rpc.Exec
+                    Test.Rpc.Gateway
+                    Test.RpcContextLifetime
+                    Test.RpcSupport
+                    Test.StartupValidation
+                    Test.StorageCostAccounting
+                    Test.TempDao
+  ghc-options:      -threaded -rtsopts "-with-rtsopts=-N4"
+  build-depends:    directory         >=1.3 && <1.4
+                  , filepath          >=1.4 && <1.6
+                  , hogdb
+                  , network           >=3.1 && <3.3
+                  , tasty             >=1.4 && <1.6
+                  , tasty-hunit       >=0.10 && <0.11
+                  , tasty-quickcheck  >=0.10 && <0.12
+                  , unix              >=2.7 && <2.9
+
+-- The same traffic against the C++ hog-db and this one; skipped when the
+-- C++ binary has not been built.
+test-suite hogdb-differential
+  import:             shared
+  type:               exitcode-stdio-1.0
+  hs-source-dirs:     test-differential
+  main-is:            Main.hs
+  other-modules:      Node
+  ghc-options:        -threaded -rtsopts "-with-rtsopts=-N4"
+  build-tool-depends: hogdb:hog-db
+  build-depends:      directory    >=1.3 && <1.4
+                    , filepath     >=1.4 && <1.6
+                    , hogdb
+                    , process      >=1.6 && <1.7
+                    , tasty        >=1.4 && <1.6
+                    , tasty-hunit  >=0.10 && <0.11
