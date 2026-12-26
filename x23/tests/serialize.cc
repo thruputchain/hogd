@@ -5,9 +5,12 @@
 #include <tuple>
 #include <variant>
 
+#include <sys/mman.h>
+
 #include <gtest/gtest.h>
 
 #include "tests/xdrtest.hh"
+#include "x23/cleanup.h"
 #include "x23/serialize.h"
 
 using namespace x23;
@@ -169,6 +172,74 @@ TEST(Serialize, HonorsDestinationBoundIncludingPadding)
   EXPECT_EQ(result.error(), XdrErrorCode::kLengthExceeded);
   EXPECT_TRUE(unaligned.empty());
   EXPECT_EQ(unaligned.capacity(), 0U);
+}
+
+TEST(Serialize, ByteVectorsRespectWireBounds)
+{
+  EXPECT_EQ(detail::xdr_size_bounds<Buf>(),
+            (detail::xdr_size_bounds<Vec<uint8_t, kMaxXdrSize>>()));
+  EXPECT_EQ(detail::xdr_size_bounds<Str>(),
+            detail::xdr_size_bounds<BoundedStr<kMaxXdrSize>>());
+  if constexpr (SIZE_MAX > kMaxXdrSize) {
+    EXPECT_EQ(detail::xdr_size_bounds<Buf>(),
+              (detail::SizeBounds{4, kMaxXdrSize + 5}));
+  }
+  EXPECT_EQ(serialize(Vec<BoundedStr<0>, 64>(64)), serialize(Vec<Buf, 64>(64)));
+  Vec<Str, 100> strings;
+  Vec<Buf, 100> buffers;
+  Vec<Vec<uint8_t, kMaxXdrSize>, 100> wire_buffers;
+  for (size_t i = 0; i < 99; ++i) {
+    strings.emplace_back(i % 7, 'a' + i % 26);
+    buffers.emplace_back(std::from_range, strings.back());
+    wire_buffers.emplace_back(std::from_range, strings.back());
+  }
+  auto encoded = try_serialize(strings);
+  ASSERT_TRUE(encoded);
+  auto bytes = try_serialize(buffers);
+  ASSERT_TRUE(bytes);
+  EXPECT_EQ(*bytes, *encoded);
+  auto bounded = try_serialize(wire_buffers);
+  ASSERT_TRUE(bounded);
+  EXPECT_EQ(*bounded, *encoded);
+  Vec<Str, 100> decoded;
+  ASSERT_TRUE(try_deserialize(&decoded, *encoded));
+  EXPECT_EQ(decoded, strings);
+}
+
+TEST(Serialize, ByteVectorLengthErrorsPrecedePayloadAccess)
+{
+  if constexpr (SIZE_MAX > kMaxXdrSize) {
+    const size_t length = kMaxXdrSize + 1;
+    // Reserve real address space without committing or reading payload pages.
+    void *mapping =
+        mmap(nullptr, length, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (mapping == MAP_FAILED)
+      GTEST_SKIP() << "could not reserve address space for oversized view";
+    Defer unmap([&] { munmap(mapping, length); });
+    const Buf prefix{0xa5};
+    for (size_t index : {0UZ, 31UZ, 32UZ, 63UZ, 64UZ, 129UZ}) {
+      std::array<BufView, 130> values;
+      values.fill(BufView("x", 1));
+      values[index] = BufView(mapping, length);
+      Buf output = prefix;
+      auto *data = output.data();
+      int visits = 0;
+      auto status = try_serialize_to(&output, values, CountVisits{&visits});
+      ASSERT_FALSE(status);
+      EXPECT_EQ(status.error(), XdrErrorCode::kLengthExceeded);
+      EXPECT_EQ(output, prefix);
+      EXPECT_EQ(output.data(), data);
+      EXPECT_EQ(visits, 0);
+    }
+    Vec<uint8_t, 16> output;
+    std::array values{BufView(mapping, kMaxXdrSize),
+                      BufView(mapping, kMaxXdrSize)};
+    auto status = try_serialize_to(&output, values);
+    ASSERT_FALSE(status);
+    EXPECT_EQ(status.error(), XdrErrorCode::kLengthExceeded);
+    EXPECT_TRUE(output.empty());
+    EXPECT_EQ(output.capacity(), 0U);
+  }
 }
 
 TEST(Serialize, SizeBoundsSaturate)

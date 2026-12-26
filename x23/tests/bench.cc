@@ -91,11 +91,11 @@ try_serialize_full_vec(benchmark::State &state)
 BENCHMARK(try_serialize_full_vec<x23::Vec<uint32_t, 64>>);
 BENCHMARK(try_serialize_full_vec<x23::Vec<fix_4, 100>>);
 
-template<typename Str>
+template<typename Bytes>
 void
-serialize_strings(benchmark::State &state)
+serialize_byte_vectors(benchmark::State &state)
 {
-  x23::Vec<Str, 64> values(64, Str(16, 'a'));
+  x23::Vec<Bytes, 64> values(64, Bytes(16, 'a'));
   for (auto _ : state) {
     benchmark::DoNotOptimize(values);
     auto b = x23::serialize(values);
@@ -103,14 +103,18 @@ serialize_strings(benchmark::State &state)
     benchmark::ClobberMemory();
   }
 }
-BENCHMARK(serialize_strings<x23::Str>);
-BENCHMARK(serialize_strings<x23::BoundedStr<1024>>);
+BENCHMARK(serialize_byte_vectors<x23::Str>);
+BENCHMARK(serialize_byte_vectors<x23::BoundedStr<1024>>);
+BENCHMARK(serialize_byte_vectors<x23::BoundedStr<x23::kMaxXdrSize>>);
+BENCHMARK(serialize_byte_vectors<x23::Buf>);
+BENCHMARK(serialize_byte_vectors<x23::Vec<uint8_t, 1024>>);
+BENCHMARK(serialize_byte_vectors<x23::Vec<uint8_t, x23::kMaxXdrSize>>);
 
-template<typename Str>
+template<typename Bytes>
 void
-try_serialize_strings(benchmark::State &state)
+try_serialize_byte_vectors(benchmark::State &state)
 {
-  x23::Vec<Str, 64> values(64, Str(16, 'a'));
+  x23::Vec<Bytes, 64> values(64, Bytes(16, 'a'));
   for (auto _ : state) {
     benchmark::DoNotOptimize(values);
     auto b = x23::try_serialize(values);
@@ -123,8 +127,12 @@ try_serialize_strings(benchmark::State &state)
     benchmark::ClobberMemory();
   }
 }
-BENCHMARK(try_serialize_strings<x23::Str>);
-BENCHMARK(try_serialize_strings<x23::BoundedStr<1024>>);
+BENCHMARK(try_serialize_byte_vectors<x23::Str>);
+BENCHMARK(try_serialize_byte_vectors<x23::BoundedStr<1024>>);
+BENCHMARK(try_serialize_byte_vectors<x23::BoundedStr<x23::kMaxXdrSize>>);
+BENCHMARK(try_serialize_byte_vectors<x23::Buf>);
+BENCHMARK(try_serialize_byte_vectors<x23::Vec<uint8_t, 1024>>);
+BENCHMARK(try_serialize_byte_vectors<x23::Vec<uint8_t, x23::kMaxXdrSize>>);
 
 template<x23::is_xdr_type X>
 void

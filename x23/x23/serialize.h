@@ -16,6 +16,7 @@
 #include <initializer_list>
 #include <iterator>
 #include <limits>
+#include <ranges>
 #include <span>
 #include <string>
 #include <system_error>
@@ -172,11 +173,10 @@ xdr_size_bounds()
     return sizeof(X) <= 4 ? 4 : 8;
   else if constexpr (is_xdr_cat<X, kOpaqueArray>)
     return (std::tuple_size<X>::value + 3UZ) & ~3UZ;
-  else if constexpr (is_xdr_cat<X, kString, kOpaqueVec>)
-    return SizeBounds{0, X::kMaxSize >= std::min<size_t>(0xfffffffd, kNoBound)
-                             ? kNoBound
-                             : (X::kMaxSize + 3UZ) & ~3UZ} +
-           4;
+  else if constexpr (is_xdr_cat<X, kString, kOpaqueVec>) {
+    constexpr size_t kMaxSize = std::min(X::kMaxSize, kMaxXdrSize);
+    return {4, kMaxSize > kNoBound - 7 ? kNoBound : (kMaxSize + 7UZ) & ~3UZ};
+  }
   else if constexpr (is_xdr_cat<X, kArray>)
     return xdr_size_bounds<typename X::value_type, Blacklist..., X>() *
            std::tuple_size<X>::value;
@@ -611,10 +611,15 @@ can_use_xdr_size()
            X::max_size() <= kMaxXdrSize;
   else if constexpr (is_xdr_cat<X, kOpaqueVec>)
     return is_vec<std::remove_cv_t<X>> && X::max_size() <= kMaxXdrSize;
+  // Keep byte ranges on the outlined, vectorizable sizing path.
   else if constexpr (is_xdr_cat<X, kVec>)
     return is_vec<std::remove_cv_t<X>> && X::max_size() <= kMaxXdrSize &&
+           !is_xdr_cat<typename X::value_type, kString, kOpaqueVec> &&
            can_use_xdr_size<typename X::value_type>();
-  else if constexpr (is_xdr_cat<X, kArray, kPtr>)
+  else if constexpr (is_xdr_cat<X, kArray>)
+    return !is_xdr_cat<typename X::value_type, kString, kOpaqueVec> &&
+           can_use_xdr_size<typename X::value_type>();
+  else if constexpr (is_xdr_cat<X, kPtr>)
     return can_use_xdr_size<typename X::value_type>();
   else if constexpr (is_xdr_struct<X>)
     return []<size_t... I>(std::index_sequence<I...>) {
@@ -683,11 +688,53 @@ struct SerializationSizer {
     }
   }
 
+  // Keep SIMD sizing constants out of the subsequent payload-copy loop.
+  template<typename X>
+  [[gnu::noinline]] static XdrStatus<size_t>
+  opaque_elements_size(std::span<const X> r, size_t limit)
+  {
+    size_t size = 0;
+    // Bound rejection latency and keep each valid batch's sum in size_t.
+    constexpr size_t kBatchSize = 64;
+    auto rest = r;
+    while (!rest.empty()) {
+      auto batch = rest.first(std::min(rest.size(), kBatchSize));
+      size_t bytes = 0, lengths = 0;
+      for (const auto &e : batch) {
+        size_t n = e.size();
+        lengths |= n;
+        bytes += (n + 7UZ) & ~3UZ;
+      }
+      if (lengths > kMaxXdrSize || bytes > limit - size) [[unlikely]]
+        return XdrError{XdrErrorCode::kLengthExceeded};
+      size += bytes;
+      rest = rest.subspan(batch.size());
+    }
+    return size;
+  }
+
   template<typename Range> void put_elements(const Range &r)
   {
     if (!valid_)
       return;
     using X = std::remove_cvref_t<decltype(*std::begin(r))>;
+    if constexpr (is_xdr_cat<X, XdrCategory::kString,
+                             XdrCategory::kOpaqueVec>) {
+      if constexpr (sizeof(size_t) > sizeof(uint32_t) && !has_fixed_size<X>() &&
+                    std::ranges::contiguous_range<const Range> &&
+                    (is_vec<X> || std::same_as<X, BufView> ||
+                     std::same_as<X, BoundedStr<X::kMaxSize>>)) {
+        auto size =
+            opaque_elements_size(std::span<const X>(std::ranges::data(r),
+                                                    std::ranges::size(r)),
+                                 limit_ - size_);
+        if (size)
+          size_ += *size;
+        else
+          valid_ = false;
+        return;
+      }
+    }
     if constexpr (can_use_xdr_size<X>() && has_fixed_size<X>())
       add_fixed<X>(r.size());
     else
@@ -703,8 +750,13 @@ struct SerializationSizer {
     using enum XdrCategory;
     if (!valid_)
       return;
-    if constexpr (can_use_xdr_size<X>())
-      add(xdr_size(x));
+    if constexpr (can_use_xdr_size<X>()) {
+      size_t n = xdr_size(x);
+      if (xdr_size_bounds<X>().max_ <= limit_ - size_)
+        size_ += n;
+      else
+        add(n);
+    }
     else if constexpr (is_boxed_leaf<X>)
       (*this)(*x);
     else if constexpr (is_xdr_cat<X, kString, kOpaqueVec>) {
