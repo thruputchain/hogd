@@ -146,16 +146,34 @@ check_dispatch(Dispatcher &dispatcher, Context &context, LogCounts &logs)
   EXPECT_TRUE(check_reply(reply, call.xid, accept_stat::GARBAGE_ARGS).empty());
   EXPECT_EQ(context.calls, 2U);
 
+  for (const auto &malformed :
+       {serialize(uint32_t{kMaxXdrSize}), serialize(Data{}, uint32_t{})}) {
+    reply = serve(malformed);
+    EXPECT_TRUE(
+        check_reply(reply, call.xid, accept_stat::GARBAGE_ARGS).empty());
+    EXPECT_EQ(context.calls, 2U);
+  }
+  call = call_msg<NullMeta>();
+  reply = serve(serialize(uint32_t{}));
+  EXPECT_TRUE(check_reply(reply, call.xid, accept_stat::GARBAGE_ARGS).empty());
+  EXPECT_EQ(context.calls, 2U);
+
+  call = call_msg<EchoMeta>();
+  reply = serve(args);
+  deserialize(&out, check_reply(reply, call.xid, accept_stat::SUCCESS));
+  EXPECT_EQ(out, (Data{1, 2, 3, 42}));
+  EXPECT_EQ(context.calls, 3U);
+
   context.fail = true;
   reply = serve(args);
   EXPECT_TRUE(check_reply(reply, call.xid, accept_stat::SYSTEM_ERR).empty());
-  EXPECT_EQ(context.calls, 3U);
+  EXPECT_EQ(context.calls, 4U);
   call = call_msg<NullMeta>();
   reply = serve({});
   EXPECT_TRUE(check_reply(reply, call.xid, accept_stat::SYSTEM_ERR).empty());
-  EXPECT_EQ(context.calls, 4U);
-  EXPECT_EQ(logs.calls, 6U);
-  EXPECT_EQ(logs.replies, 6U);
+  EXPECT_EQ(context.calls, 5U);
+  EXPECT_EQ(logs.calls, 10U);
+  EXPECT_EQ(logs.replies, 10U);
 }
 
 } // namespace

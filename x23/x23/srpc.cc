@@ -171,18 +171,16 @@ void
 SRpcFd::input(BufView bytes) noexcept
 {
   rpc_msg msg;
-  size_t n;
-  try {
-    n = deserialize_from(&msg, bytes);
-  } catch (const XdrException &e) {
-    fail("input fd: {}", e.what());
+  auto n = try_deserialize_from(&msg, bytes);
+  if (!n) {
+    fail("input fd: {}", n.error());
     return;
   }
 
   if (msg.body.mtype() == CALL) {
     Buf resp;
     if (SRpcService *s = srvmap_.lookup(msg, &msg))
-      resp = s->serve(msg, bytes.subspan(n));
+      resp = s->serve(msg, bytes.subspan(*n));
     else
       resp = make_record(msg);
     auto q = write_queue_.take();
@@ -198,7 +196,7 @@ SRpcFd::input(BufView bytes) noexcept
     auto cb{std::move(pc->second)};
     cs->cbmap_.erase(pc);
     cs.reset();
-    cb(&msg, bytes.subspan(n));
+    cb(&msg, bytes.subspan(*n));
   }
   else {
     cs.reset();
