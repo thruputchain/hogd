@@ -8,7 +8,6 @@ extern "C" {
 }
 
 #include <openssl/rand.h> // NOLINT(misc-include-cleaner)
-#include <openssl/sha.h>  // NOLINT(misc-include-cleaner)
 
 #include <crc32c/crc32c.h>
 
@@ -16,7 +15,9 @@ extern "C" {
 #include <bit>
 #include <cassert>
 #include <cstddef>
+#include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <optional>
 #include <span>
 #include <utility>
@@ -29,47 +30,36 @@ extern "C" {
 
 #include "hogd/base/compiler.h"
 #include "hogd/base/types.h"
+#include "hogd/crypto/sha256.h"
 #include "hogd/rust/crypto/bindings.h"
 #include "types.hh"
 
 namespace hogd {
 
+inline SHA256Hash
+to_sha256_hash(const Sha256::Digest &digest)
+{
+  SHA256Hash out;
+  static_assert(sizeof(out) == Sha256::kDigestBytes);
+  std::memcpy(out.data(), digest.data(), digest.size());
+  return out;
+}
+
 class SHA256Hasher {
 public:
-  SHA256Hasher()
-  {
-#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
-    SHA256_Init(&ctx_);
-  }
-
-  void update(std::span<const std::byte> buf)
-  {
-    if (buf.empty()) {
-      return;
-    }
-#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
-    SHA256_Update(&ctx_, buf.data(), buf.size());
-  }
+  void update(std::span<const std::byte> buf) { sha256_.update(buf); }
 
   void update(x23::BufView buf)
   {
-    if (buf.empty()) {
-      return;
-    }
-#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
-    SHA256_Update(&ctx_, buf.data(), buf.size());
+    sha256_.update(
+        std::span<const uint8_t>(reinterpret_cast<const uint8_t *>(buf.data()),
+                                 buf.size()));
   }
 
-  SHA256Hash finalize()
-  {
-#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
-    SHA256Hash out;
-    SHA256_Final(out.data(), &ctx_);
-    return out;
-  }
+  SHA256Hash finalize() { return to_sha256_hash(sha256_.finalize()); }
 
 private:
-  SHA256_CTX ctx_;
+  Sha256 sha256_;
 };
 
 // read_random fills buf with high-quality random bytes (e.g., /dev/urandom)
@@ -87,9 +77,7 @@ read_random(std::span<std::byte> buf)
 inline SHA256Hash
 sha256(x23::BufView buf)
 {
-  SHA256Hasher hasher;
-  hasher.update(buf);
-  return hasher.finalize();
+  return to_sha256_hash(Sha256::digest(buf));
 }
 
 template<x23::is_xdr_type T> requires (!x23::is_bytespan<T>)
