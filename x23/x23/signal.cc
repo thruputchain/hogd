@@ -32,6 +32,7 @@ namespace x23 {
 #endif
 
 static_assert(std::atomic<sig_atomic_t>::is_always_lock_free);
+static_assert(std::atomic<int>::is_always_lock_free);
 
 namespace {
 
@@ -60,6 +61,7 @@ struct SigCB {
 
 // ID of dedicated service thread
 std::thread::id sig_service_thread_id;
+std::atomic<int> sig_pipe_write_fd{kInvalidFd};
 
 // Even when the service thread is quiescent, odd when it is making
 // callbacks.
@@ -76,23 +78,6 @@ take_sig_cbs()
 {
   static NoDestroy<MVar<std::multimap<int, SigCB>>> sig_cbs;
   return sig_cbs->take();
-}
-
-// We wake up the service loop by writing to a pipe.  This function
-// allocates the pipe the first time it is invoked.
-const std::array<int, 2> &
-get_sig_pipe()
-{
-  static const auto fds = [] {
-    std::array<int, 2> fds{-1, -1};
-    if (pipe(fds.data()))
-      Errno{}.raise("pipe");
-    for (const auto &f : fds)
-      fcntl(f, F_SETFD, 1);
-    set_nonblock(fds[1]);
-    return fds;
-  }();
-  return fds;
 }
 
 void
@@ -127,9 +112,8 @@ service_once()
 }
 
 void
-service_loop()
+service_loop(int fd)
 {
-  const int fd = get_sig_pipe()[0];
   for (;;) {
     std::array<char, 64> buf;
     ::read(fd, buf.data(), buf.size());
@@ -147,32 +131,58 @@ signal_handler(int sig)
 {
   if (sig > 0 && size_t(sig) < sig_state.size())
     sig_state[sig].flag.store(1);
-  write(get_sig_pipe()[1], "", 1);
+  if (int fd = sig_pipe_write_fd.load(std::memory_order_relaxed); fd >= 0)
+    write(fd, "", 1);
+}
+
+std::expected<RawSignalCbHandle, Errno>
+try_signal_cb(int sig, std::function<void()> cb)
+{
+  x23assert(sig > 0 && size_t(sig) < sig_state.size());
+
+  auto ptr = take_sig_cbs();
+  if (sig_pipe_write_fd.load(std::memory_order_relaxed) < 0) {
+    std::array<int, 2> fds;
+    if (pipe(fds.data()))
+      return Errno{};
+    UniqueFd read_fd(fds[0]), write_fd(fds[1]);
+    for (int fd : fds)
+      if (fcntl(fd, F_SETFD, FD_CLOEXEC) == -1)
+        return Errno{};
+    if (auto err = try_set_nonblock(write_fd))
+      return err;
+    std::thread service_thread(service_loop, read_fd.get());
+    sig_service_thread_id = service_thread.get_id();
+    service_thread.detach();
+    read_fd.release();
+    sig_pipe_write_fd.store(write_fd.release(), std::memory_order_relaxed);
+  }
+
+  auto it = ptr->emplace(sig, std::move(cb));
+  if (!sig_state[sig].numcb) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = signal_handler;
+    sa.sa_flags = SA_RESTART;
+    if (sigaction(sig, &sa, nullptr) == -1) {
+      Errno err;
+      // Destroy rejected callbacks after releasing the registration lock.
+      auto rejected = ptr->extract(it);
+      ptr.reset();
+      return err;
+    }
+  }
+  ++sig_state[sig].numcb;
+  return RawSignalCbHandle(&it->second.deleted);
 }
 
 RawSignalCbHandle
 signal_cb(int sig, std::function<void()> cb)
 {
-  x23assert(sig > 0 && size_t(sig) < sig_state.size());
-
-  static std::atomic_flag init{};
-  if (!init.test_and_set(std::memory_order_relaxed)) {
-    std::thread service_thread(service_loop);
-    sig_service_thread_id = service_thread.get_id();
-    service_thread.detach();
-  }
-
-  auto ptr = take_sig_cbs();
-  auto it = ptr->emplace(sig, std::move(cb));
-  if (!sig_state[sig].numcb++) {
-    struct sigaction sa;
-    memset(&sa, 0, sizeof(sa));
-    sa.sa_handler = signal_handler;
-    sa.sa_flags = SA_RESTART;
-    if (sigaction(sig, &sa, nullptr) == -1)
-      Errno{}.raise("sigaction({})", sig);
-  }
-  return &it->second.deleted;
+  auto result = try_signal_cb(sig, std::move(cb));
+  if (!result)
+    result.error().raise("signal_cb({})", sig);
+  return *std::move(result);
 }
 
 void
