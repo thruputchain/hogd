@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <cerrno>
 #include <cstdint>
 #include <cstdlib>
 #include <format>
@@ -6,6 +7,7 @@
 #include <memory>
 #include <ranges>
 #include <string>
+#include <system_error>
 #include <type_traits>
 #include <utility>
 
@@ -307,4 +309,14 @@ TEST_F(RpcLog, PeerLookupFailure)
   EXPECT_TRUE(contents().contains("still usable\n"));
   RpcCsvLogger disabled(-1, -1);
   EXPECT_FALSE(disabled.active());
+}
+
+TEST_F(RpcLog, CsvConstructorPreservesSystemError)
+{
+  try {
+    RpcCsvLogger logger(-1, fd_.get());
+    FAIL() << "invalid descriptor accepted";
+  } catch (const std::system_error &error) {
+    EXPECT_EQ(error.code().value(), EBADF);
+  }
 }
