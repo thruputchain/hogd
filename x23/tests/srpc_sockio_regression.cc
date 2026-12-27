@@ -231,10 +231,12 @@ TEST(SrpcRegression, OversizedBoundedVecReplyIsDecodeError)
   rpc_msg reply{};
   reply.xid = getbe<std::uint32_t>(request.data());
   msg_set_reply_stat(&reply, accept_stat::SUCCESS);
-  Buf response = make_record(reply, std::uint32_t{9}, std::int32_t{0},
-                             std::int32_t{1}, std::int32_t{2}, std::int32_t{3},
-                             std::int32_t{4}, std::int32_t{5}, std::int32_t{6},
-                             std::int32_t{7}, std::int32_t{8});
+  Buf response;
+  ASSERT_TRUE(
+      try_make_record_to(&response, reply, std::uint32_t{9}, std::int32_t{0},
+                         std::int32_t{1}, std::int32_t{2}, std::int32_t{3},
+                         std::int32_t{4}, std::int32_t{5}, std::int32_t{6},
+                         std::int32_t{7}, std::int32_t{8}));
   ASSERT_TRUE(write_all(peer_fd.get(), response));
 
   caller.join();
@@ -346,12 +348,13 @@ TEST(SrpcRegression, StopCompletesQueuedClientCallback)
   std::atomic<bool> reported_failure{false};
   std::binary_semaphore callback_done{0};
 
-  stream.write_call(make_record(call_msg<queued_callback_proc>()),
-                    [&](rpc_msg *msg, BufView) {
-                      reported_failure = msg == nullptr;
-                      ++callback_count;
-                      callback_done.release();
-                    });
+  Buf record;
+  ASSERT_TRUE(try_make_record_to(&record, call_msg<queued_callback_proc>()));
+  stream.write_call(std::move(record), [&](rpc_msg *msg, BufView) {
+    reported_failure = msg == nullptr;
+    ++callback_count;
+    callback_done.release();
+  });
 
   stream.stop();
 

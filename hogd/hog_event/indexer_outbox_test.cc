@@ -1754,7 +1754,8 @@ TEST_F(IndexerOutboxTest,
   };
   x23::rpc_msg reply{};
   x23::msg_set_reply_stat(&reply, x23::accept_stat::SUCCESS);
-  const x23::Buf actual_record = x23::make_record(reply, result);
+  x23::Buf actual_record;
+  ASSERT_TRUE(x23::try_make_record_to(&actual_record, reply, result));
   auto measured = indexer_event_pull_rpc_record_size_for_parts(
       x23::xdr_size(payload.consensus_value), x23::xdr_size(payload.event_logs),
       x23::xdr_size(payload.tx_bodies),

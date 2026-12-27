@@ -182,7 +182,7 @@ SRpcFd::input(BufView bytes) noexcept
     if (SRpcService *s = srvmap_.lookup(msg, &msg))
       resp = s->serve(msg, bytes.subspan(*n));
     else
-      resp = make_record(msg);
+      detail::make_error_record_to(&resp, msg);
     auto q = write_queue_.take();
     bool need_wake = q->empty();
     q->emplace_back(std::move(resp), nullptr);

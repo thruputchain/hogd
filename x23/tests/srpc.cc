@@ -271,9 +271,13 @@ TEST_F(Srpc, ScriptedRepliesReachClientErrors)
       msg_set_reply_stat(&msg, mode == Reply::kRejected
                                    ? accept_stat::PROC_UNAVAIL
                                    : accept_stat::SUCCESS);
-      auto record = mode == Reply::kSuccess    ? make_record(msg, Data{8, 9})
-                    : mode == Reply::kRejected ? make_record(msg)
-                                               : make_record(msg, uint32_t{8});
+      Buf record;
+      if (mode == Reply::kSuccess)
+        ASSERT_TRUE(try_make_record_to(&record, msg, Data{8, 9}));
+      else if (mode == Reply::kRejected)
+        ASSERT_TRUE(try_make_record_to(&record, msg));
+      else
+        ASSERT_TRUE(try_make_record_to(&record, msg, uint32_t{8}));
       EXPECT_TRUE(fullwrite(fd, record));
     });
     if (mode == Reply::kSuccess)
@@ -320,7 +324,9 @@ TEST_F(Srpc, ReplyAllocationFailureIsTranslatedToXdrException)
   std::jthread peer([fd = std::move(sockets.peer)] {
     auto msg = read_call(fd);
     msg_set_reply_stat(&msg, accept_stat::SUCCESS);
-    EXPECT_TRUE(fullwrite(fd, make_record(msg, Data{1})));
+    Buf record;
+    ASSERT_TRUE(try_make_record_to(&record, msg, Data{1}));
+    EXPECT_TRUE(fullwrite(fd, record));
   });
   EXPECT_THROW(stream->send_call<AllocationReply>(Data{}), XdrException);
   stream->stop();
@@ -390,13 +396,19 @@ TEST_F(Srpc, QueuedAndSubsequentCallsCompleteWhenStopped)
     ++callbacks;
   };
   auto call = call_msg<NullMeta>();
-  stream->write_call(make_record(call), cb);
-  stream->write_call(make_record(call), cb);
+  Buf record;
+  ASSERT_TRUE(try_make_record_to(&record, call));
+  stream->write_call(record, cb);
+  stream->write_call(std::move(record), cb);
   msg_set_reply_stat(&call, accept_stat::SUCCESS);
-  stream->write_call(make_record(call), {});
+  record.clear();
+  ASSERT_TRUE(try_make_record_to(&record, call));
+  stream->write_call(std::move(record), {});
   stream->stop();
   EXPECT_EQ(callbacks, 2U);
-  stream->write_call(make_record(call_msg<NullMeta>()), cb);
+  record.clear();
+  ASSERT_TRUE(try_make_record_to(&record, call_msg<NullMeta>()));
+  stream->write_call(std::move(record), cb);
   EXPECT_EQ(callbacks, 3U);
   stream->stop();
   EXPECT_EQ(callbacks, 3U);
@@ -418,7 +430,9 @@ TEST_F(Srpc, UnknownProgramsReceiveAnErrorReply)
   stream->go();
   auto call = call_msg<NullMeta>();
   call.xid = 123;
-  ASSERT_TRUE(fullwrite(sockets.peer, make_record(call)));
+  Buf record;
+  ASSERT_TRUE(try_make_record_to(&record, call));
+  ASSERT_TRUE(fullwrite(sockets.peer, record));
   rpc_msg reply;
   deserialize(&reply, read_record(sockets.peer));
   EXPECT_EQ(reply.xid, call.xid);
@@ -436,13 +450,16 @@ TEST_F(Srpc, DuplicateXidsAreReassignedAndUnknownRepliesIgnored)
   std::array<uint32_t, 2> replies{};
   auto call = call_msg<NullMeta>();
   call.xid = 50;
-  for (size_t i = 0; i < replies.size(); ++i)
-    stream->write_call(make_record(call), [&, i](rpc_msg *reply, BufView) {
+  for (size_t i = 0; i < replies.size(); ++i) {
+    Buf record;
+    ASSERT_TRUE(try_make_record_to(&record, call));
+    stream->write_call(std::move(record), [&, i](rpc_msg *reply, BufView) {
       EXPECT_NE(reply, nullptr);
       if (reply)
         replies[i] = reply->xid;
       done.release();
     });
+  }
   stream->go();
   stream->go(); // Starting a running stream must not create more workers.
   auto first = read_call(sockets.peer);
@@ -454,9 +471,10 @@ TEST_F(Srpc, DuplicateXidsAreReassignedAndUnknownRepliesIgnored)
   msg_set_reply_stat(&unknown, accept_stat::SUCCESS);
   msg_set_reply_stat(&first, accept_stat::SUCCESS);
   msg_set_reply_stat(&second, accept_stat::SUCCESS);
-  auto records = make_record(unknown);
-  records.append_range(make_record(second));
-  records.append_range(make_record(first));
+  Buf records;
+  ASSERT_TRUE(try_make_record_to(&records, unknown));
+  ASSERT_TRUE(try_make_record_to(&records, second));
+  ASSERT_TRUE(try_make_record_to(&records, first));
   ASSERT_TRUE(fullwrite(sockets.peer, records));
   done.acquire();
   done.acquire();

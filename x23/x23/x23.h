@@ -251,8 +251,7 @@ template<typename T> Ptr(T &&) -> Ptr<T>;
 // which is how a lookup into a shared cache hands one back -- that copy buys
 // nothing.  Holding the [std::shared_ptr] in the reply keeps the object alive
 // on its own, and x23 serializes a handler's return value while it is still in
-// scope (the [make_record] calls in x23/rpc.h), so the reference outlives the
-// bytes being written.
+// scope in x23/rpc.h, so the reference outlives the bytes being written.
 //
 // The pointee must not be mutated while a reply holding it is in flight.
 template<typename T> struct XdrSharedPtr : std::shared_ptr<const T> {

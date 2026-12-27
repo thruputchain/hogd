@@ -1,5 +1,7 @@
 #include <array>
+#include <cerrno>
 #include <cstdint>
+#include <ranges>
 #include <string_view>
 #include <utility>
 
@@ -11,10 +13,19 @@
 #include "tests/xdrtest.hh"
 #include "x23/fileio.h"
 #include "x23/rpc.h"
+#include "x23/srpc.h"
 
 using namespace x23;
 
 namespace {
+
+struct OversizedArgs {};
+
+void
+xdr_serialize(auto &s, const OversizedArgs &)
+{
+  s.put_elements(std::views::repeat(uint32_t{}, kMaxRecordPayloadSize / 4));
+}
 
 rpc_msg
 read_call(BorrowedFd peer)
@@ -35,6 +46,43 @@ read_call(BorrowedFd peer)
 }
 
 } // namespace
+
+TEST(RpcClient, RecordLengthFailureDoesNotWriteRequests)
+{
+  ThreadPool pool(8);
+  CoroPoll cp(pool);
+  using EchoMeta = blank_rpc_v1::proc_meta<1>;
+  {
+    int fds[2];
+    ASSERT_EQ(socketpair(AF_UNIX, SOCK_STREAM, 0, fds), 0);
+    UniqueFd peer(fds[1]);
+    auto stream = rpc_stream(cp, fds[0]);
+    for (unsigned i = 0; i < 2; ++i)
+      EXPECT_THROW(stream->send_call<EchoMeta>(OversizedArgs{})(),
+                   XdrLengthError);
+    char byte;
+    EXPECT_EQ(recv(peer.get(), &byte, 1, MSG_DONTWAIT), -1);
+    EXPECT_EQ(errno, EAGAIN);
+    stream->fail();
+  }
+  {
+    auto address = HostPort{"127.0.0.1", 0}.to_addr();
+    ASSERT_TRUE(address);
+    UniqueFd listener = stcplisten(*address);
+    auto connection = tcpconnect(local_addr(listener));
+    ASSERT_TRUE(connection);
+    UniqueFd peer(accept(listener.get(), nullptr, nullptr));
+    ASSERT_TRUE(peer);
+    RefPtr stream(*new SRpcStream<>(std::move(*connection)));
+    for (unsigned i = 0; i < 2; ++i)
+      EXPECT_THROW(stream->send_call<EchoMeta>(OversizedArgs{}),
+                   XdrLengthError);
+    char byte;
+    EXPECT_EQ(recv(peer.get(), &byte, 1, MSG_DONTWAIT), -1);
+    EXPECT_EQ(errno, EAGAIN);
+    stream->stop();
+  }
+}
 
 TEST(RpcClient, ReplyFailuresAndCopiedClientLifetime)
 {
@@ -63,11 +111,11 @@ TEST(RpcClient, ReplyFailuresAndCopiedClientLifetime)
                                     : accept_stat::SUCCESS);
       Buf response;
       if (mode == Reply::kSuccess)
-        response = make_record(call, Data{3, 4});
+        ASSERT_TRUE(try_make_record_to(&response, call, Data{3, 4}));
       else if (mode == Reply::kTruncated)
-        response = make_record(call, uint32_t{8});
+        ASSERT_TRUE(try_make_record_to(&response, call, uint32_t{8}));
       else
-        response = make_record(call);
+        ASSERT_TRUE(try_make_record_to(&response, call));
       ASSERT_TRUE(fullwrite(peer, response));
     }
     if (mode == Reply::kSuccess)
@@ -102,8 +150,9 @@ TEST(RpcClient, VoidReplyRejectsUnexpectedBody)
     auto pending = client.null();
     auto call = read_call(peer);
     msg_set_reply_stat(&call, accept_stat::SUCCESS);
-    auto response =
-        malformed ? make_record(call, uint32_t{1}) : make_record(call);
+    Buf response;
+    ASSERT_TRUE(malformed ? try_make_record_to(&response, call, uint32_t{1})
+                          : try_make_record_to(&response, call));
     ASSERT_TRUE(fullwrite(peer, response));
     if (malformed)
       EXPECT_THROW(pending(), XdrException);

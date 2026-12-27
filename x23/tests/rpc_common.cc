@@ -72,13 +72,11 @@ TEST(RpcMessage, CallAndRecord)
   EXPECT_EQ(msg_show_stat(msg), "CALL");
 
   Data payload{1, 2, 3};
-  auto record = make_record(msg, payload);
+  Buf record;
+  ASSERT_TRUE(try_make_record_to(&record, msg, payload));
   EXPECT_EQ(getbe<uint32_t>(record.data()), 0x80000000U | (record.size() - 4));
   auto expected = serialize(msg, payload);
   EXPECT_TRUE(std::ranges::equal(record.subspan(4), expected));
-  Buf checked;
-  ASSERT_TRUE(try_make_record_to(&checked, msg, payload));
-  EXPECT_EQ(checked, record);
 }
 
 TEST(RpcMessage, RejectsOversizedRecordsBeforeAllocation)
@@ -92,7 +90,6 @@ TEST(RpcMessage, RejectsOversizedRecordsBeforeAllocation)
     ASSERT_FALSE(status);
     EXPECT_EQ(status.error(), XdrErrorCode::kLengthExceeded);
     EXPECT_TRUE(record.empty());
-    EXPECT_THROW(make_record(msg, RepeatedWords{count}), XdrLengthError);
   }
   Buf padded;
   auto status =
