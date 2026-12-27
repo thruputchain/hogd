@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <exception>
 #include <optional>
 #include <utility>
 
@@ -124,7 +125,14 @@ public:
       break;
     }
 
-    co_await (*callback)(height, std::move(key_changes));
+    // Release the in-flight count even if the callback throws, so
+    // unregister_callback() does not wait forever.
+    std::exception_ptr failure;
+    try {
+      co_await (*callback)(height, std::move(key_changes));
+    } catch (...) {
+      failure = std::current_exception();
+    }
 
     {
       x23::CoroGuard cg;
@@ -135,6 +143,9 @@ public:
         --count;
       });
       callbacks_in_flight_.broadcast(&default_threadpool());
+    }
+    if (failure) {
+      std::rethrow_exception(failure);
     }
   }
 

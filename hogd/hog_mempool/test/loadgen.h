@@ -13,6 +13,7 @@
 #include "hogd/base/log.h"
 #include "hogd/base/time.h"
 #include "hogd/base/types.h"
+#include "hogd/genesis/genesis_block.h"
 #include "hogd/hog_mempool/rpc_from_coord.h"
 #include "hogd/hog_mempool/shared.h"
 #include "hogd/hog_mempool/test/coordinator.h"
@@ -71,20 +72,11 @@ public:
     SchedulerGetTipResult tip_result =
         sched_coord_client.schedcoord_get_tip()();
     CHECK_EQ(tip_result.outcome(), SchedulerGetTipOutcome::SchedulerGetTipOK);
+    GenesisBlock::execute_and_commit(sched_coord_client, tip_result.db_tip(),
+                                     result.success().genesis_ceremony_txs);
+    tip_result = sched_coord_client.schedcoord_get_tip()();
+    CHECK_EQ(tip_result.outcome(), SchedulerGetTipOutcome::SchedulerGetTipOK);
     DbTip ret = tip_result.db_tip();
-
-    GenesisCeremonyResult ceremony_result =
-        sched_coord_client.schedulercoord_commit_genesis_ceremony(
-            GenesisCeremonyRequest{
-                .expected_parent_height = 0,
-                .expected_parent_value_hash = sha256(ret.value),
-                .context = ProposalContext{.protocol = 0},
-                .transactions = t_to_parallel_batch(
-                    result.success().genesis_ceremony_txs)(),
-            })();
-    CHECK_EQ(ceremony_result.outcome(),
-             GenesisCeremonyOutcome::GenesisCeremonyCommitted);
-    ret = ceremony_result.commit().db_tip;
 
     // We need to nominate and commit the initialization transactions. So first,
     // we start by adding them to the mempool with

@@ -22,7 +22,6 @@
 #include "sched_db.hh"
 #include "types.hh"
 #include "x23/async.h"
-#include "x23/serialize.h"
 #include "x23/x23.h"
 
 namespace hogd {
@@ -50,13 +49,6 @@ struct TransferChunkView {
   std::uint32_t chunk_count;
   ChunkItems<Delta> deltas;
 };
-
-size_t
-xdr_size(const TransferChunkView &view)
-{
-  return x23::xdr_size(view.block) + x23::xdr_size(view.chunk_index) +
-         x23::xdr_size(view.chunk_count) + xdr_size(view.deltas);
-}
 
 void
 xdr_serialize(auto &serializer, const TransferChunkView &view)

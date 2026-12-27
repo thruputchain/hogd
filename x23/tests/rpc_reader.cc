@@ -71,7 +71,9 @@ echo_call(uint32_t xid, const Data &data)
 {
   auto msg = call_msg<EchoMeta>();
   msg.xid = xid;
-  return make_record(msg, data);
+  Buf ret;
+  EXPECT_TRUE(try_make_record_to(&ret, msg, data));
+  return ret;
 }
 
 Buf
@@ -79,7 +81,9 @@ echo_reply(uint32_t xid, const Data &data)
 {
   rpc_msg msg{.xid = xid};
   msg_set_reply_stat(&msg, accept_stat::SUCCESS);
-  return make_record(msg, data);
+  Buf ret;
+  EXPECT_TRUE(try_make_record_to(&ret, msg, data));
+  return ret;
 }
 
 void

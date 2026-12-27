@@ -570,8 +570,8 @@ public:
 
   using CoroPollImpl::get_writer;
 
-  // Accept a new connection on a listening file descriptor lfd,
-  // suspending the coroutine if no incoming connection is available.
+  // Accept a connection, suspending until one is available.
+  // Close connections whose socket setup fails and keep accepting.
   template<typename Addr = std::nullptr_t>
   Async<std::expected<int, Errno>> accept(BorrowedFd lfd, Addr *addr = nullptr,
                                           socklen_t *addrlen = nullptr,
@@ -586,26 +586,25 @@ public:
       }
       auto tok = read_clear(lfd);
 #if HAVE_ACCEPT4
-      int fd =
-          accept4(lfd.get(), reinterpret_cast<sockaddr *>(addr), addrlen,
-                  close_on_exec ? SOCK_NONBLOCK | SOCK_CLOEXEC : SOCK_NONBLOCK);
+      UniqueFd fd(accept4(lfd.get(), reinterpret_cast<sockaddr *>(addr),
+                          addrlen,
+                          close_on_exec ? SOCK_NONBLOCK | SOCK_CLOEXEC
+                                        : SOCK_NONBLOCK));
 #else  // !HAVE_ACCEPT4
-      int fd = ::accept(lfd.get(), reinterpret_cast<sockaddr *>(addr), addrlen);
-      if (fd >= 0) {
-        try {
-          set_nonblock(fd);
-        } catch (...) {
-          close(fd);
-          throw;
-        }
-        if (close_on_exec)
-          fcntl(fd, F_SETFD, 1);
-      }
+      UniqueFd fd(
+          ::accept(lfd.get(), reinterpret_cast<sockaddr *>(addr), addrlen));
 #endif // !HAVE_ACCEPT4
-      if (fd >= 0) {
-        set_nodelay(fd);
+      if (fd) {
+#if !HAVE_ACCEPT4
+        if (try_set_nonblock(fd))
+          continue;
+        if (close_on_exec && fcntl(fd.get(), F_SETFD, FD_CLOEXEC) == -1)
+          continue;
+#endif
+        if (try_set_nodelay(fd))
+          continue;
         reset(fd);
-        co_return fd;
+        co_return fd.release();
       }
       if (Errno err{}; err != EAGAIN)
         co_return err;

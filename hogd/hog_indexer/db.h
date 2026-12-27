@@ -148,7 +148,7 @@ public:
 
   // Exact-height reads over the complete strict-ingestion projection.
   // Genesis is outside coverage: the event outbox starts at height 1.
-  IndexerStatus<std::optional<ConsensusValue>>
+  IndexerStatus<std::optional<IndexedBlock>>
   get_block_by_height(BlockHeight height) const;
   IndexerStatus<TransactionRefPage>
   get_transactions_by_block(const BlockTransactionQuery &query) const;

@@ -122,7 +122,7 @@ public:
     return ScalableMap::item_fits(key_len, value_len);
   }
 
-  // put inserts an item.
+  // put inserts an item. key must not be empty: recovery rejects such records.
   //
   // Concurrent put()/remove() calls are safe, but a put() must never overlap a
   // sync(): doing so is a data race / undefined behavior. See sync().
@@ -130,7 +130,7 @@ public:
                      std::span<const std::byte> val);
 
   // remove deletes an item. It is not considered an error if the item does not
-  // exist.
+  // exist. As with put(), key must not be empty.
   //
   // Same concurrency rules as put(): concurrent put()/remove() are safe, but a
   // remove() must never overlap a sync() (data race / undefined behavior). See

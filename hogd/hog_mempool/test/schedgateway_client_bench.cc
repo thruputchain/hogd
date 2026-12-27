@@ -400,11 +400,11 @@ run_load(const Config &config,
                                                           config.duration)};
   std::jthread driver([&](const std::stop_token &token) {
     std::stop_callback cancel(token, [&] { stop.request_stop(); });
-    try {
-      block_driver.run(epoch, std::chrono::milliseconds(config.block_ms),
-                       stop.get_token());
-    } catch (const std::exception &e) {
-      driver_error = e.what();
+    if (auto ran =
+            block_driver.run(epoch, std::chrono::milliseconds(config.block_ms),
+                             stop.get_token());
+        !ran) {
+      driver_error = std::move(ran.error());
       stop.request_stop();
     }
   });
@@ -454,9 +454,12 @@ run_load(const Config &config,
       Clock::now() + std::chrono::seconds(30) +
       std::chrono::microseconds(static_cast<int64_t>(admitted) * 50);
   while (total.error.empty() && block_driver.transactions() < admitted) {
-    block_driver.produce_block();
-    if (Clock::now() >= drain_deadline)
+    if (auto produced = block_driver.produce_block(); !produced) {
+      total.error = std::move(produced.error());
+    }
+    else if (Clock::now() >= drain_deadline) {
       total.error = "block drain timeout";
+    }
   }
   // A worker that stopped early left the load unfinished, so the counts are
   // expected to disagree; reporting that on top of its error only buries it.
@@ -632,8 +635,10 @@ run_benchmark(int argc, char **argv)
       }
     }
     submit(clients[0], corpus[0]);
-    require(BlockDriver(scheduler).produce_block() == 1,
-            "preflight block must contain one tx");
+    auto produced = BlockDriver(scheduler).produce_block();
+    if (!produced)
+      throw std::runtime_error(produced.error());
+    require(*produced == 1, "preflight block must contain one tx");
     auto indexer = connect<IndexerBlockExplorer1>(manifest, "indexer", cp);
     require(indexer.indexer_block_explorer_intro(protocol)() ==
                 IndexerBlockExplorerIntroOutcome::IntroSuccess,

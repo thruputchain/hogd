@@ -125,7 +125,7 @@ private:
     std::remove_cvref_t<decltype(std::declval<U>().exn)> exn{};
     if (auto status = x23::deserialize_cxs(&exn, body); !status)
       return status.error();
-    variant_ = U{exn};
+    variant_ = U{std::move(exn)};
     return true;
   }
 

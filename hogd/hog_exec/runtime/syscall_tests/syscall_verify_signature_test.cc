@@ -179,8 +179,7 @@ TEST_F(MlDsa65VerifySignatureTest, RunsOutOfGasBeforeVerifying)
 }
 
 // Pins the calibrated price: with the shared syscall base, each length bills
-// at least what RV32 Gas Calibration run 39809791818 measured on hog10. The
-// billed column carries today's 60-gas base; the price was set against 50.
+// at least what RV32 Gas Calibration run 39809791818 measured on hog10.
 TEST(MlDsa65VerifySignaturePriceTest, CoversTheCalibratedMeasurement)
 {
   EXPECT_EQ(kVerifySignatureMlDsa65BaseCost, 46592U);
@@ -234,7 +233,8 @@ class VerifySignatureEntryTest : public ::testing::Test,
 public:
   VerifySignatureEntryTest()
     : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal, true)
+          /*log=*/false, BlockExecutionMode::kBlockExecutionModeProposal,
+          /*empty_genesis=*/true)
   {}
 };
 

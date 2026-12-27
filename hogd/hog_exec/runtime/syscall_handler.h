@@ -174,6 +174,9 @@ public:
 
   void enable_tracing();
   InvocationFrameTrace const *get_trace() const;
+  // Moves the trace out; null if tracing was not enabled or the trace was
+  // dropped after an allocation failure.
+  std::unique_ptr<InvocationFrameTrace> extract_trace();
 
   void start_syscall_trace(SyscallNo syscall_number,
                            GasAmount current_gas_remaining);

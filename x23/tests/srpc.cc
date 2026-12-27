@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <ranges>
 #include <semaphore>
 #include <string>
 #include <system_error>
@@ -271,9 +272,13 @@ TEST_F(Srpc, ScriptedRepliesReachClientErrors)
       msg_set_reply_stat(&msg, mode == Reply::kRejected
                                    ? accept_stat::PROC_UNAVAIL
                                    : accept_stat::SUCCESS);
-      auto record = mode == Reply::kSuccess    ? make_record(msg, Data{8, 9})
-                    : mode == Reply::kRejected ? make_record(msg)
-                                               : make_record(msg, uint32_t{8});
+      Buf record;
+      if (mode == Reply::kSuccess)
+        ASSERT_TRUE(try_make_record_to(&record, msg, Data{8, 9}));
+      else if (mode == Reply::kRejected)
+        ASSERT_TRUE(try_make_record_to(&record, msg));
+      else
+        ASSERT_TRUE(try_make_record_to(&record, msg, uint32_t{8}));
       EXPECT_TRUE(fullwrite(fd, record));
     });
     if (mode == Reply::kSuccess)
@@ -296,6 +301,68 @@ TEST_F(Srpc, ScriptedRepliesReachClientErrors)
   }
 }
 
+TEST_F(Srpc, CheckedClientReturnsReplyErrors)
+{
+  enum class Reply { kSuccess, kVoid, kRejected, kTruncated, kVoidBytes, kEof };
+  for (auto mode : {Reply::kSuccess, Reply::kVoid, Reply::kRejected,
+                    Reply::kTruncated, Reply::kVoidBytes, Reply::kEof}) {
+    SocketPair sockets;
+    RefPtr stream(*new SRpcStream<>(std::move(sockets.stream)));
+    auto client = stream->try_client(blank_rpc_v1{});
+    static_assert(std::same_as<decltype(client.echo(Data{})), XdrStatus<Data>>);
+    auto copy = client;
+    stream->go();
+    std::jthread peer([fd = std::move(sockets.peer), mode] {
+      auto msg = read_call(fd);
+      if (mode == Reply::kEof)
+        return;
+      msg_set_reply_stat(&msg, mode == Reply::kRejected
+                                   ? accept_stat::PROC_UNAVAIL
+                                   : accept_stat::SUCCESS);
+      Buf record;
+      if (mode == Reply::kSuccess)
+        ASSERT_TRUE(try_make_record_to(&record, msg, Data{8, 9}));
+      else if (mode == Reply::kVoid || mode == Reply::kRejected)
+        ASSERT_TRUE(try_make_record_to(&record, msg));
+      else
+        ASSERT_TRUE(try_make_record_to(&record, msg, uint32_t{8}));
+      EXPECT_TRUE(fullwrite(fd, record));
+    });
+    if (mode == Reply::kVoid || mode == Reply::kVoidBytes) {
+      auto result = copy.null();
+      if (mode == Reply::kVoid)
+        EXPECT_TRUE(result);
+      else {
+        ASSERT_FALSE(result);
+        EXPECT_EQ(result.error(), XdrErrorCode::kTrailingData);
+      }
+    }
+    else {
+      rpc_msg error_reply;
+      auto result = mode == Reply::kRejected
+                        ? stream->try_send_call<EchoMeta>(&error_reply, Data{1})
+                        : copy.echo(Data{1});
+      if (mode == Reply::kSuccess) {
+        ASSERT_TRUE(result);
+        EXPECT_EQ(*result, (Data{8, 9}));
+      }
+      else {
+        ASSERT_FALSE(result);
+        if (mode == Reply::kRejected) {
+          EXPECT_EQ(result.error(), XdrErrorCode::kRpcFailed);
+          EXPECT_EQ(error_reply.body.rbody().areply().reply_data.stat(),
+                    accept_stat::PROC_UNAVAIL);
+        }
+        else if (mode == Reply::kTruncated)
+          EXPECT_EQ(result.error(), XdrErrorCode::kTruncated);
+        else
+          EXPECT_EQ(result.error(), XdrErrorCode::kConnectionClosed);
+      }
+    }
+    stream->stop();
+  }
+}
+
 namespace {
 
 template<typename T> struct FailingAllocator {
@@ -308,7 +375,35 @@ struct AllocationReply : EchoMeta {
   using return_type = Vec<uint8_t, 8, FailingAllocator<uint8_t>>;
 };
 
+struct OversizedArgs {};
+
+void
+xdr_serialize(auto &s, const OversizedArgs &)
+{
+  s.put_elements(std::views::repeat(uint32_t{}, kMaxRecordPayloadSize / 4));
+}
+
 } // namespace
+
+TEST_F(Srpc, CheckedCallLengthFailuresDoNotWriteRequests)
+{
+  SocketPair sockets;
+  RefPtr stream(*new SRpcStream<>(std::move(sockets.stream)));
+  for (unsigned i = 0; i < 2; ++i) {
+    auto result = stream->try_send_call<EchoMeta>(OversizedArgs{});
+    ASSERT_FALSE(result);
+    EXPECT_EQ(result.error(), XdrErrorCode::kRecordTooLarge);
+  }
+  stream->max_message_size_ = 64;
+  auto client = stream->try_client(blank_rpc_v1{});
+  auto result = client.echo(Data(64, 0));
+  ASSERT_FALSE(result);
+  EXPECT_EQ(result.error(), XdrErrorCode::kMessageTooLarge);
+  EXPECT_THROW(stream->send_call<EchoMeta>(Data(64, 0)), XdrBadInput);
+  char byte;
+  EXPECT_EQ(recv(sockets.peer.get(), &byte, 1, MSG_DONTWAIT), -1);
+  EXPECT_EQ(errno, EAGAIN);
+}
 
 TEST_F(Srpc, ReplyAllocationFailureIsTranslatedToXdrException)
 {
@@ -320,7 +415,9 @@ TEST_F(Srpc, ReplyAllocationFailureIsTranslatedToXdrException)
   std::jthread peer([fd = std::move(sockets.peer)] {
     auto msg = read_call(fd);
     msg_set_reply_stat(&msg, accept_stat::SUCCESS);
-    EXPECT_TRUE(fullwrite(fd, make_record(msg, Data{1})));
+    Buf record;
+    ASSERT_TRUE(try_make_record_to(&record, msg, Data{1}));
+    EXPECT_TRUE(fullwrite(fd, record));
   });
   EXPECT_THROW(stream->send_call<AllocationReply>(Data{}), XdrException);
   stream->stop();
@@ -390,13 +487,19 @@ TEST_F(Srpc, QueuedAndSubsequentCallsCompleteWhenStopped)
     ++callbacks;
   };
   auto call = call_msg<NullMeta>();
-  stream->write_call(make_record(call), cb);
-  stream->write_call(make_record(call), cb);
+  Buf record;
+  ASSERT_TRUE(try_make_record_to(&record, call));
+  stream->write_call(record, cb);
+  stream->write_call(std::move(record), cb);
   msg_set_reply_stat(&call, accept_stat::SUCCESS);
-  stream->write_call(make_record(call), {});
+  record.clear();
+  ASSERT_TRUE(try_make_record_to(&record, call));
+  stream->write_call(std::move(record), {});
   stream->stop();
   EXPECT_EQ(callbacks, 2U);
-  stream->write_call(make_record(call_msg<NullMeta>()), cb);
+  record.clear();
+  ASSERT_TRUE(try_make_record_to(&record, call_msg<NullMeta>()));
+  stream->write_call(std::move(record), cb);
   EXPECT_EQ(callbacks, 3U);
   stream->stop();
   EXPECT_EQ(callbacks, 3U);
@@ -418,7 +521,9 @@ TEST_F(Srpc, UnknownProgramsReceiveAnErrorReply)
   stream->go();
   auto call = call_msg<NullMeta>();
   call.xid = 123;
-  ASSERT_TRUE(fullwrite(sockets.peer, make_record(call)));
+  Buf record;
+  ASSERT_TRUE(try_make_record_to(&record, call));
+  ASSERT_TRUE(fullwrite(sockets.peer, record));
   rpc_msg reply;
   deserialize(&reply, read_record(sockets.peer));
   EXPECT_EQ(reply.xid, call.xid);
@@ -436,13 +541,16 @@ TEST_F(Srpc, DuplicateXidsAreReassignedAndUnknownRepliesIgnored)
   std::array<uint32_t, 2> replies{};
   auto call = call_msg<NullMeta>();
   call.xid = 50;
-  for (size_t i = 0; i < replies.size(); ++i)
-    stream->write_call(make_record(call), [&, i](rpc_msg *reply, BufView) {
+  for (size_t i = 0; i < replies.size(); ++i) {
+    Buf record;
+    ASSERT_TRUE(try_make_record_to(&record, call));
+    stream->write_call(std::move(record), [&, i](rpc_msg *reply, BufView) {
       EXPECT_NE(reply, nullptr);
       if (reply)
         replies[i] = reply->xid;
       done.release();
     });
+  }
   stream->go();
   stream->go(); // Starting a running stream must not create more workers.
   auto first = read_call(sockets.peer);
@@ -454,9 +562,10 @@ TEST_F(Srpc, DuplicateXidsAreReassignedAndUnknownRepliesIgnored)
   msg_set_reply_stat(&unknown, accept_stat::SUCCESS);
   msg_set_reply_stat(&first, accept_stat::SUCCESS);
   msg_set_reply_stat(&second, accept_stat::SUCCESS);
-  auto records = make_record(unknown);
-  records.append_range(make_record(second));
-  records.append_range(make_record(first));
+  Buf records;
+  ASSERT_TRUE(try_make_record_to(&records, unknown));
+  ASSERT_TRUE(try_make_record_to(&records, second));
+  ASSERT_TRUE(try_make_record_to(&records, first));
   ASSERT_TRUE(fullwrite(sockets.peer, records));
   done.acquire();
   done.acquire();
@@ -489,9 +598,61 @@ TEST_F(Srpc, MulticlientUsesConfiguredCpuBuckets)
     auto client = multi->client(blank_rpc_v1{});
     client.null();
     EXPECT_EQ(client.echo(Data{4, 5}), (Data{4, 5}));
+    auto checked = multi->try_client(blank_rpc_v1{});
+    EXPECT_TRUE(checked.null());
+    auto result = checked.echo(Data{6, 7});
+    ASSERT_TRUE(result);
+    EXPECT_EQ(*result, (Data{6, 7}));
     server->stop();
   }
   connect_error = ECONNREFUSED;
   EXPECT_THROW(SRpcMulticlient<RpcNoLogger>::make(address, map),
                std::system_error);
+}
+
+TEST_F(Srpc, CheckedTypedArguments)
+{
+  struct Server {
+    using rpc_service = bounded_args_v1;
+    bounded_string echo(bounded_string value) { return value; }
+    void consume(bounded_string, bounded_string) {}
+    int32_t number(int32_t value) { return value; }
+  };
+  SocketPair sockets;
+  UniqueFd log(open("/dev/null", O_WRONLY | O_CLOEXEC));
+  ASSERT_TRUE(log);
+  RefPtr stream(*new SRpcStream<RpcLogger>(std::move(sockets.stream),
+                                           RpcLogger{-1, log.get()}));
+  auto client = stream->try_client(bounded_args_v1{});
+  const char *too_long = "0123456789abcdefg";
+  auto throwing = stream->client(bounded_args_v1{});
+  EXPECT_THROW(throwing.echo(too_long), XdrLengthError);
+  char byte;
+  EXPECT_EQ(recv(sockets.peer.get(), &byte, 1, MSG_DONTWAIT), -1);
+  EXPECT_EQ(errno, EAGAIN);
+
+  RefPtr server(*new SRpcStream<>(std::move(sockets.peer)));
+  server->server(std::make_unique<Server>());
+  server->go();
+  stream->go();
+  rpc_msg error_reply;
+  bounded_args_v1::try_client<decltype(client.__send_call), rpc_msg *>
+      with_header{client.__send_call};
+  auto result =
+      with_header.echo(bounded_string{"0123456789abcdef"}, &error_reply);
+  ASSERT_TRUE(result);
+  EXPECT_EQ(*result, bounded_string{"0123456789abcdef"});
+  bounded_string value{"typed"};
+  result = client.echo(value);
+  ASSERT_TRUE(result);
+  EXPECT_EQ(*result, value);
+  result = client.echo(std::as_const(value));
+  ASSERT_TRUE(result);
+  EXPECT_EQ(*result, value);
+  auto number = client.number(int32_t{123});
+  ASSERT_TRUE(number);
+  EXPECT_EQ(*number, 123);
+  EXPECT_TRUE(client.consume(bounded_string{}, bounded_string{"ok"}));
+  stream->stop();
+  server->stop();
 }

@@ -725,7 +725,7 @@ TEST_F(SyscallErrorHandlingTest, ZeroCostSyscallAtZeroGasIsOutOfGas)
 }
 
 // Just under what the call costs. A zero-cost body still owes the crossing, so
-// there is now a band between zero gas and affording the call at all, and the
+// there is a band between zero gas and affording the call at all, and the
 // same `>=` has to reject all of it. gas_consumed is clamped to the budget:
 // the frame cannot be billed for more than it had.
 TEST_F(SyscallErrorHandlingTest, ZeroCostSyscallBelowCrossingIsOutOfGas)
@@ -806,7 +806,7 @@ TEST_F(SyscallErrorHandlingTest, ZeroCostReturnAtZeroGasIsOutOfGas)
 // The other side of the boundary: the rewrite must not swallow syscalls the
 // frame can actually afford, or every zero-cost syscall becomes unusable.
 //
-// "Zero-cost" is now about the body: it bills nothing, but the call still pays
+// "Zero-cost" is about the body: it bills nothing, but the call still pays
 // kSyscallBaseCost for the crossing, which wrap_after_parse adds
 // centrally. So the affordable case is one gas above what the call costs, not
 // one gas above zero.
@@ -970,7 +970,8 @@ TEST_F(SyscallErrorHandlingTest, ReturnAtZeroGasIsOutOfGas)
   std::array<std::byte, 4> ret_buf{};
   auto ret_res =
       ctx.syscall<SyscallNo::kReturn>(std::span<const std::byte>{ret_buf},
-                                      false, std::span<const std::byte>{})();
+                                      /*revert_frame=*/false,
+                                      std::span<const std::byte>{})();
 
   // OutOfGas, not Return: Return is what commits the frame to its parent.
   ASSERT_FALSE(ret_res.has_value());

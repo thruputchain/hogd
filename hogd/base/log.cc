@@ -1,17 +1,19 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <exception>
 #include <format>
 #include <iostream>
 #include <iterator>
 #include <memory>
-// NOLINTNEXTLINE(misc-include-cleaner)
-#include <ranges>
 #include <source_location>
+#include <span>
 #include <string>
 #include <string_view>
 #include <syncstream>
+#include <tuple>
+#include <unistd.h>
 
 #include "hogd/config.h"
 
@@ -23,6 +25,8 @@
 #include "hogd/base/json.h"
 #include "hogd/base/log.h"
 #include "hogd/base/time.h"
+#include "x23/fileio.h"
+#include "x23/vec.h"
 
 namespace hogd {
 
@@ -33,24 +37,21 @@ std::unique_ptr<Logger> logger;
 
 [[noreturn]] void
 do_panic(std::string_view fmt, const std::source_location &loc,
-         std::format_args args)
+         std::format_args args) noexcept
 {
-  std::string buf;
-  std::vformat_to(std::back_inserter(buf), fmt, args);
-
-#if HAVE_CXX_STACKTRACE
-  auto trace = std::stacktrace::current();
-  std::format_to(std::back_inserter(buf), "\n{}",
-                 ansi_color(Style::kNormal, Color::kGreen));
-  for (const auto &entry : trace | std::views::drop(2)) {
-    std::format_to(std::back_inserter(buf), "{}\n", entry);
-  }
-  std::format_to(std::back_inserter(buf), "{}", ansi_reset());
-#endif // HAVE_CXX_STACKTRACE
-
   // If you are segfaulting on the line below, it is likely because you have not
   // called [log_init()], so [logger] is a [nullptr].
-  logger->vlog(LogLevel::kCritical, "{}", loc, std::make_format_args(buf));
+  logger->vlog(LogLevel::kCritical, fmt, loc, args);
+
+#if HAVE_CXX_STACKTRACE
+  // The trace allocates, so it goes out after the message.
+  auto trace = std::stacktrace::current(2);
+  auto green = AnsiColor::color<Style::kNormal, Color::kGreen>();
+  auto reset = AnsiColor::reset();
+  logger->vlog(LogLevel::kCritical, "\n{}{}{}", loc,
+               std::make_format_args(green, trace, reset));
+#endif // HAVE_CXX_STACKTRACE
+
   detail::logger->flush();
   // TODO(amb): do more to cleanup safely (e.g., flush to disk?)
   std::terminate();
@@ -59,6 +60,63 @@ do_panic(std::string_view fmt, const std::source_location &loc,
 } // namespace detail
 
 namespace {
+
+thread_local char log_storage[16 * 1024];
+
+// Formats text into caller-provided storage without allocating.  Text
+// that does not fit is dropped and marked with "...".
+class FormatBuf {
+  static constexpr std::string_view kCut = "...";
+  // Room kept for kCut and a newline.
+  static constexpr std::size_t kReserve = kCut.size() + 1;
+
+  struct Out {
+    using difference_type = std::ptrdiff_t;
+    FormatBuf *buf;
+    Out &operator*() { return *this; }
+    Out &operator++() { return *this; }
+    Out operator++(int) { return *this; }
+    Out &operator=(char c)
+    {
+      if (buf->len_ + kReserve < buf->storage_.size()) {
+        buf->storage_[buf->len_++] = c;
+      }
+      else {
+        buf->cut_ = true;
+      }
+      return *this;
+    }
+  };
+
+  std::span<char> storage_;
+  std::size_t len_ = 0;
+  bool cut_ = false;
+
+public:
+  template<std::size_t N> requires (N > kReserve)
+  explicit FormatBuf(char (&storage)[N]) : storage_(storage)
+  {}
+
+  void vformat(std::string_view fmt, std::format_args args)
+  {
+    std::vformat_to(Out{this}, fmt, args);
+  }
+  template<typename... Args>
+  void format(std::format_string<Args...> fmt, Args &&...args)
+  {
+    vformat(fmt.get(), std::make_format_args(args...));
+  }
+
+  // The text so far, ending in a newline.
+  std::string_view line()
+  {
+    std::size_t n = len_;
+    if (cut_)
+      n += kCut.copy(storage_.data() + n, kCut.size());
+    storage_[n] = '\n';
+    return {storage_.data(), n + 1};
+  }
+};
 
 constexpr std::string_view
 log_level_to_string(LogLevel level)
@@ -117,27 +175,20 @@ ConsoleLogger::vlog(LogLevel level, std::string_view fmt,
   if (level > max_level_)
     return;
 
-  // record the current timestamp
-  const auto now = std::chrono::system_clock::now();
-
-  // extract the filename
+  const UtcTime utc(std::chrono::system_clock::now());
   std::string_view filename = detail::source_basename(loc.file_name());
 
-  // generate the log message
-  std::string buf;
-  const UtcTime utc(now);
-  std::format_to(std::back_inserter(buf),
-                 "{}{}{}[{:02}{:02} {:02}:{:02}:{:02} {}:{}]{} ",
-                 ansi_color(Style::kBold), log_level_to_char(level),
-                 ansi_color(Style::kNormal, Color::kBlue), utc.month, utc.day,
-                 utc.hours, utc.minutes, utc.seconds, filename, loc.line(),
-                 ansi_reset());
-  std::vformat_to(std::back_inserter(buf), fmt, args);
-  std::format_to(std::back_inserter(buf), "\n");
+  FormatBuf buf(log_storage);
+  buf.format("{}{}{}[{:02}{:02} {:02}:{:02}:{:02} {}:{}]{} ",
+             AnsiColor::color<Style::kBold>(), log_level_to_char(level),
+             AnsiColor::color<Style::kNormal, Color::kBlue>(), utc.month,
+             utc.day, utc.hours, utc.minutes, utc.seconds, filename, loc.line(),
+             AnsiColor::reset());
+  buf.vformat(fmt, args);
 
-  // write to stderr
-  // todo(amb): maybe write to the fd directly.
-  std::osyncstream(std::cerr) << buf;
+  ::flockfile(stderr); // NOLINT(misc-include-cleaner)
+  std::ignore = x23::fullwrite(STDERR_FILENO, x23::BufView(buf.line()));
+  ::funlockfile(stderr); // NOLINT(misc-include-cleaner)
 }
 
 void

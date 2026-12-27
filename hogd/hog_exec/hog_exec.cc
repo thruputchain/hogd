@@ -16,6 +16,7 @@
 #include "hogd/base/types.h"
 #include "hogd/hog_exec/interface/executor.h"
 #include "hogd/hog_exec/interface/rpc_from_view_gateway.h"
+#include "hogd/hog_exec/runtime/view/view.h"
 #include "hogd/hog_exec/shared.h"
 #include "hogd/http/http.h"
 #include "hogd/init.h"
@@ -90,7 +91,8 @@ hog_exec_init(const std::string &coordinator_addr, const std::string &bind_ip,
     view_gateway_server =
         std::make_unique<ViewGatewayServer>(*db_executor_addr,
                                             event_executor.host,
-                                            event_executor.port);
+                                            event_executor.port,
+                                            View::Traces::kOmitted);
     const uint16_t actual_view_gateway_port = view_gateway_server->start_server(
         make_bind_host_port(bind_ip, *view_gateway_port));
     CHECK(actual_view_gateway_port == *view_gateway_port ||

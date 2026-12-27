@@ -177,8 +177,7 @@ TEST(RpcDispatcherLifetime, SuspendedHandlerSurvivesStreamFail)
 // A single ONC RPC record marker leaves 31 bits for the payload length, so a
 // message-size cap above kMaxRecordPayloadSize cannot be framed in one
 // fragment.  Creating a client with such a cap must fail loudly at setup
-// rather than let make_record() later truncate the marker and desync the
-// stream (issue #3275).
+// rather than wait until a call exceeds the record limit (issue #3275).
 TEST(MaxMessageSize, ClientCreationRejectsCapAboveRecordLimit)
 {
   ThreadPool pool(2);

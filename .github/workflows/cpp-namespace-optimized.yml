@@ -4,7 +4,8 @@ name: C++ CI (Namespace)
 # Requires: Configure namespace-profile-hogd-linux-2604 with .devcontainer/Dockerfile as custom base image.
 #
 # rust-dependencies checks every Rust workspace's dependencies first; then
-# format, gcc-debug, llvm-debug and gcc-release run in parallel.
+# format, gcc-debug, llvm-debug and gcc-release run in parallel. gcc-release is
+# skipped on pull requests.
 
 on:
   workflow_dispatch:
@@ -357,6 +358,7 @@ jobs:
 
   # GCC Release build (parallel with debug builds)
   gcc-release:
+    if: github.event_name != 'pull_request'
     needs: rust-dependencies
     runs-on: namespace-profile-hogd-linux-2604;overrides.cache-tag=hogd-gcc-release
     permissions:

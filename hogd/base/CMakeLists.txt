@@ -24,6 +24,7 @@ target_link_libraries(
 )
 
 add_library(base_test_objects OBJECT
+  ansi_color_test.cc
   arc_test.cc
   atomic_test.cc
   base_test.cc
@@ -38,6 +39,7 @@ add_library(base_test_objects OBJECT
   cpputil_test.cc
   io_test.cc
   json_test.cc
+  log_test.cc
   network_config_params_test.cc
   os_test.cc
   perthread_arc_test.cc

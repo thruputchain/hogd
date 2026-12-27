@@ -122,17 +122,29 @@ add_x23_gtest(deserialize)
 add_x23_gtest(decode_limits)
 add_x23_gtest(recursion_composition)
 add_x23_gtest(serialize)
+add_x23_gtest(no_exceptions)
+if(TARGET test_no_exceptions)
+  target_compile_options(test_no_exceptions PRIVATE -fno-exceptions)
+  target_sources(test_no_exceptions PRIVATE
+    ${X23_SOURCE_DIR}/x23/serialize.cc
+    ${X23_SOURCE_DIR}/x23/serialize_cxs.cc)
+endif()
 add_x23_gtest(event_edges)
 if(GOOGLETEST_PATH AND USE_EPOLL)
   add_x23_gtest(event_faults)
   target_link_options(test_event_faults PRIVATE
     -Wl,--wrap=epoll_create1 -Wl,--wrap=eventfd
-    -Wl,--wrap=epoll_ctl -Wl,--wrap=epoll_wait)
+    -Wl,--wrap=epoll_ctl -Wl,--wrap=epoll_wait
+    -Wl,--wrap=fcntl -Wl,--wrap=setsockopt
+    -Wl,--wrap=getsockopt -Wl,--wrap=getpeername)
   set_tests_properties(event_faults PROPERTIES TIMEOUT 30)
 endif()
 add_x23_gtest(err)
 add_x23_gtest(fileio)
 add_x23_gtest(sockio)
+if(GOOGLETEST_PATH AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  target_link_options(test_sockio PRIVATE -Wl,--wrap=fcntl)
+endif()
 add_x23_gtest(multiclient)
 add_x23_gtest(nmvec)
 add_x23_gtest(max_message_size)

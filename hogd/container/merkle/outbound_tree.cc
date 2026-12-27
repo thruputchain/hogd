@@ -150,10 +150,10 @@ OutboundTree::insert(const OutboundMessage &message)
   }
 }
 
-std::vector<const OutboundTree::Leaf *>
-OutboundTree::sorted_leaves() const
+template<typename F>
+void
+OutboundTree::for_each_leaf(F &&visit) const
 {
-  std::vector<const Leaf *> leaves;
   // Right-hand children still to visit: at most one per bit of the key.
   std::array<const Node *, kKeyBits> pending;
   size_t num_pending = 0;
@@ -165,10 +165,9 @@ OutboundTree::sorted_leaves() const
       pending[num_pending++] = inner->child[1].load(std::memory_order_acquire);
       node = inner->child[0].load(std::memory_order_acquire);
     }
-    leaves.push_back(static_cast<const Leaf *>(node));
+    visit(*static_cast<const Leaf *>(node));
     node = num_pending != 0 ? pending[--num_pending] : nullptr;
   }
-  return leaves;
 }
 
 OutboundHash
@@ -177,9 +176,7 @@ OutboundTree::root_hash(size_t num_threads) const
   // The leaf hashes are read out before any hashing, which would keep the
   // walk's cache misses from overlapping.
   std::vector<SHA256Hash> leaf_hashes;
-  for (const Leaf *leaf : sorted_leaves()) {
-    leaf_hashes.push_back(leaf->hash);
-  }
+  for_each_leaf([&](const Leaf &leaf) { leaf_hashes.push_back(leaf.hash); });
   return Rfc6962::root(leaf_hashes, num_threads);
 }
 
@@ -202,9 +199,8 @@ OutboundMessageBatch
 OutboundTree::leaves() const
 {
   OutboundMessageBatch messages;
-  for (const Leaf *leaf : sorted_leaves()) {
-    messages.push_back(to_message(leaf->key));
-  }
+  for_each_leaf(
+      [&](const Leaf &leaf) { messages.push_back(to_message(leaf.key)); });
   return messages;
 }
 

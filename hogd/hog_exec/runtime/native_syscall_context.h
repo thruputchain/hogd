@@ -52,7 +52,7 @@ public:
       AliasGuard guard;
       auto parsed = parse_args<Syscall>(guard, std::forward<Args>(args)...);
       return finish_awaited_syscall(
-          wrap_after_parse<Meta>(guard.check(), handler_, gas_remaining(),
+          wrap_after_parse<Meta>(guard.check(), &handler_, gas_remaining(),
                                  Meta::kSyscallNo, std::move(parsed)));
     }
   }
@@ -71,7 +71,7 @@ public:
                   "co_await syscall() for this one");
     AliasGuard guard;
     auto parsed = parse_args<Syscall>(guard, std::forward<Args>(args)...);
-    auto ran = wrap_after_parse<Meta>(guard.check(), handler_, gas_remaining(),
+    auto ran = wrap_after_parse<Meta>(guard.check(), &handler_, gas_remaining(),
                                       Meta::kSyscallNo, std::move(parsed));
     assert(ran.has_value());
     auto [res, gas_consumed] = ran();

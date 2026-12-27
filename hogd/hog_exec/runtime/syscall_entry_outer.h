@@ -82,14 +82,26 @@ class SystemCallHandler;
 
 template<typename> struct SyscallTypes;
 
+// stateless: true in hog_exec_syscalls.yaml. The handler may be null.
+template<typename Ret, typename... Args>
+requires (is_syscall_arg_param<Args> && ...)
+struct SyscallTypes<Ret (*)(SystemCallHandler *, WrappedGasAmount, Args...)>
+  : public SyscallTypeParams<Args...> {
+  constexpr static std::tuple<SystemCallHandler *, WrappedGasAmount>
+  extra_args(SystemCallHandler *handler, WrappedGasAmount total_available_gas)
+  {
+    return {handler, total_available_gas};
+  }
+};
+
 template<typename Ret, typename... Args>
 requires (is_syscall_arg_param<Args> && ...)
 struct SyscallTypes<Ret (*)(SystemCallHandler &, WrappedGasAmount, Args...)>
   : public SyscallTypeParams<Args...> {
   constexpr static std::tuple<SystemCallHandler &, WrappedGasAmount>
-  extra_args(SystemCallHandler &handler, WrappedGasAmount total_available_gas)
+  extra_args(SystemCallHandler *handler, WrappedGasAmount total_available_gas)
   {
-    return {handler, total_available_gas};
+    return {*handler, total_available_gas};
   }
 };
 
@@ -98,9 +110,9 @@ requires (is_syscall_arg_param<Args> && ...)
 struct SyscallTypes<Ret (*)(SystemCallHandler &, Args...)>
   : public SyscallTypeParams<Args...> {
   constexpr static std::tuple<SystemCallHandler &>
-  extra_args(SystemCallHandler &handler, WrappedGasAmount /*unused*/)
+  extra_args(SystemCallHandler *handler, WrappedGasAmount /*unused*/)
   {
-    return {handler};
+    return {*handler};
   }
 };
 
@@ -111,7 +123,7 @@ requires (is_syscall_arg_param<Args> && ...)
 struct SyscallTypes<Ret (*)(WrappedGasAmount, Args...)>
   : public SyscallTypeParams<Args...> {
   constexpr static std::tuple<WrappedGasAmount>
-  extra_args(SystemCallHandler & /*unused*/,
+  extra_args(SystemCallHandler * /*unused*/,
              WrappedGasAmount total_available_gas)
   {
     return {total_available_gas};
@@ -121,7 +133,7 @@ struct SyscallTypes<Ret (*)(WrappedGasAmount, Args...)>
 template<typename Ret, typename... Args>
 requires (is_syscall_arg_param<Args> && ...)
 struct SyscallTypes<Ret (*)(Args...)> : public SyscallTypeParams<Args...> {
-  constexpr static std::tuple<> extra_args(SystemCallHandler & /*unused*/,
+  constexpr static std::tuple<> extra_args(SystemCallHandler * /*unused*/,
                                            WrappedGasAmount /*unused*/)
   {
     return {};
@@ -354,7 +366,7 @@ translate_syscall_body_exception(std::tuple<Args...> &args) noexcept
 
 template<is_syscall_meta SyscallMeta, typename Args, size_t... Is>
 MaybeAsyncSyscallInnerResult
-run_syscall_body(SystemCallHandler &handler, WrappedGasAmount gas_remaining,
+run_syscall_body(SystemCallHandler *handler, WrappedGasAmount gas_remaining,
                  bool alias_check_passed, Args &args,
                  std::index_sequence<Is...> /*unused*/) noexcept
 {
@@ -363,7 +375,9 @@ run_syscall_body(SystemCallHandler &handler, WrappedGasAmount gas_remaining,
   if (!(SyscallArgParams<typename syscall_t::template arg_i<Is>>::validate(
             std::get<Is>(args)) &&
         ...)) {
-    if (auto *stats = handler.get_transaction_stats()) {
+    if (auto *stats = !kSyscallIsStateless<SyscallMeta> || handler
+                          ? handler->get_transaction_stats()
+                          : nullptr) {
       stats->syscall_fault_count++;
     }
     disarm_outputs(args);
@@ -372,7 +386,9 @@ run_syscall_body(SystemCallHandler &handler, WrappedGasAmount gas_remaining,
 
   // Check whether any inputs/outputs were aliased
   if (!alias_check_passed) {
-    if (auto *stats = handler.get_transaction_stats()) {
+    if (auto *stats = !kSyscallIsStateless<SyscallMeta> || handler
+                          ? handler->get_transaction_stats()
+                          : nullptr) {
       stats->syscall_fault_count++;
     }
     try {
@@ -386,7 +402,9 @@ run_syscall_body(SystemCallHandler &handler, WrappedGasAmount gas_remaining,
   }
 
   if constexpr (!SyscallMeta::kIsReadOnlySyscall) {
-    if (handler.is_read_only()) {
+    static_assert(!kSyscallIsStateless<SyscallMeta>,
+                  "a stateless syscall has no frame to check for read-only");
+    if (handler->is_read_only()) {
       try {
         trace("Syscall {} is not read-only, but called in read-only mode",
               SyscallMeta::kSyscallNo);
@@ -419,7 +437,9 @@ run_syscall_body(SystemCallHandler &handler, WrappedGasAmount gas_remaining,
 
   if constexpr (SyscallMeta::kSyscallNo != kNoTracingSyscall) {
     if (auto *trace_data =
-            handler.get_syscall_trace_data<SyscallMeta::kSyscallNo>()) {
+            !kSyscallIsStateless<SyscallMeta> || handler
+                ? handler->get_syscall_trace_data<SyscallMeta::kSyscallNo>()
+                : nullptr) {
       // Copying inputs into the XDR trace record allocates and can throw.
       // Keep it best-effort rather than panicking: this runs in the noexcept
       // syscall body, so a thrown std::bad_alloc would terminate an honest
@@ -481,7 +501,7 @@ run_syscall_body(SystemCallHandler &handler, WrappedGasAmount gas_remaining,
 
 template<is_syscall_meta SyscallMeta, typename Args>
 SyscallResult
-finish_syscall(SyscallInnerResult body_result, SystemCallHandler &handler,
+finish_syscall(SyscallInnerResult body_result, SystemCallHandler *handler,
                WrappedGasAmount gas_remaining, Args &args)
 {
   using syscall_t = SyscallTypesOf<SyscallMeta>;
@@ -600,8 +620,10 @@ finish_syscall(SyscallInnerResult body_result, SystemCallHandler &handler,
 
   GasAmount clamped_consume = std::min(gas_consumed.get(), gas_remaining.get());
 
-  handler.finish_syscall_trace(syscall_result,
-                               gas_remaining.get() - clamped_consume);
+  if (!kSyscallIsStateless<SyscallMeta> || handler) {
+    handler->finish_syscall_trace(syscall_result,
+                                  gas_remaining.get() - clamped_consume);
+  }
   return SyscallResult{std::move(syscall_result), clamped_consume};
 }
 
@@ -637,13 +659,15 @@ finish_syscall(SyscallInnerResult body_result, SystemCallHandler &handler,
 // epilogue included, is done by the time this returns.
 template<is_syscall_meta SyscallMeta, typename Args>
 SyscallResult
-wrap_after_parse_direct(bool alias_check_passed, SystemCallHandler &handler,
+wrap_after_parse_direct(bool alias_check_passed, SystemCallHandler *handler,
                         const GasAmount gas_remaining, SyscallNo syscall_no,
                         Args args)
 {
   using syscall_t = SyscallTypesOf<SyscallMeta>;
 
-  handler.start_syscall_trace(syscall_no, gas_remaining);
+  if (!kSyscallIsStateless<SyscallMeta> || handler) {
+    handler->start_syscall_trace(syscall_no, gas_remaining);
+  }
 
   auto body = run_syscall_body<SyscallMeta>(
       handler, WrappedGasAmount{gas_remaining}, alias_check_passed, args,
@@ -657,13 +681,15 @@ wrap_after_parse_direct(bool alias_check_passed, SystemCallHandler &handler,
 // For a body that might wait.
 template<is_syscall_meta SyscallMeta, typename Args>
 x23::Async<SyscallResult>
-wrap_after_parse_async(bool alias_check_passed, SystemCallHandler &handler,
+wrap_after_parse_async(bool alias_check_passed, SystemCallHandler *handler,
                        const GasAmount gas_remaining, SyscallNo syscall_no,
                        Args args)
 {
   using syscall_t = SyscallTypesOf<SyscallMeta>;
+  static_assert(!kSyscallIsStateless<SyscallMeta>,
+                "a stateless syscall never waits");
 
-  handler.start_syscall_trace(syscall_no, gas_remaining);
+  handler->start_syscall_trace(syscall_no, gas_remaining);
 
   auto body = run_syscall_body<SyscallMeta>(
       handler, WrappedGasAmount{gas_remaining}, alias_check_passed, args,
@@ -699,12 +725,22 @@ wrap_after_parse_async(bool alias_check_passed, SystemCallHandler &handler,
 // No disarm_outputs() here: args has already moved into the callee's
 // parameter, whose destructor flushes it during unwinding. Survivable only
 // because Unrecoverable discards the transaction.
+//
+// [handler] may be null only for a stateless syscall.
 template<is_syscall_meta SyscallMeta, typename Args>
 MaybeAsyncSyscallResult
-wrap_after_parse(bool alias_check_passed, SystemCallHandler &handler,
+wrap_after_parse(bool alias_check_passed, SystemCallHandler *handler,
                  const GasAmount gas_remaining, SyscallNo syscall_no,
                  Args &&args) noexcept
 {
+  if constexpr (!kSyscallIsStateless<SyscallMeta>) {
+    // Out of line, so the panic does not keep this from inlining.
+    if (handler == nullptr) [[unlikely]] {
+      [] [[gnu::noinline, gnu::cold]] (SyscallNo no) noexcept {
+        x23::panic("syscall {} given a null SystemCallHandler", no);
+      }(syscall_no);
+    }
+  }
   try {
     if constexpr (kSyscallBodyIsDirect<SyscallMeta>) {
       return wrap_after_parse_direct<SyscallMeta>(alias_check_passed, handler,
@@ -763,7 +799,7 @@ wrap_outer(SystemCallHandler &handler, ExecutionContext context,
 
     // wrap_after_parse() is noexcept and translates a failure to allocate the
     // coroutine frame, so nothing escapes into this noexcept lambda.
-    return wrap_after_parse<SyscallMeta>(guard.check(), handler,
+    return wrap_after_parse<SyscallMeta>(guard.check(), &handler,
                                          context.gas_remaining, syscall_no,
                                          std::move(parsed_args));
   }(std::make_index_sequence<syscall_t::kNumArgs>{});

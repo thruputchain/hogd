@@ -184,8 +184,6 @@ struct BufVec {
   void clear()
   {
     data_.clear();
-    for (auto &s : storage_)
-      recycle(s.bytes_);
     storage_.clear();
     nconsumed_ = 0;
     nbytes_ = 0;
@@ -198,7 +196,6 @@ struct BufVec {
     using std::swap;
     swap(storage_, other.storage_);
     swap(data_, other.data_);
-    swap(spare_, other.spare_);
     swap(nconsumed_, other.nconsumed_);
     swap(nbytes_, other.nbytes_);
   }
@@ -211,11 +208,8 @@ struct BufVec {
     const size_t nbytes = b.size() - offset;
     if (!nbytes)
       return;
-    if (storage_.empty()) {
-      auto &bytes = storage_.emplace_back().bytes_;
-      bytes.swap(spare_);
-      bytes.reserve(std::max(kStagingSize, nbytes));
-    }
+    if (storage_.empty())
+      storage_.emplace_back().bytes_.reserve(std::max(kStagingSize, nbytes));
     else if (storage_.back().room() < nbytes) {
       // Read the capacity before emplace_back() changes back().
       const size_t cap = storage_.back().bytes_.capacity();
@@ -293,10 +287,8 @@ struct BufVec {
       return;
     }
     size_t nfree = 0, e = storage_.size();
-    while (nfree < e && storage_[nfree].iovnum_ < nconsumed_) {
-      recycle(storage_[nfree].bytes_);
+    while (nfree < e && storage_[nfree].iovnum_ < nconsumed_)
       ++nfree;
-    }
     storage_.pop_front(nfree);
   }
 
@@ -321,17 +313,6 @@ struct BufVec {
   }
 
 private:
-  // Keep one small staging buffer without retaining large RPC payloads.
-  Buf spare_;
-
-  void recycle(Buf &bytes)
-  {
-    if (!spare_.capacity() && bytes.capacity() == kStagingSize) {
-      bytes.clear();
-      bytes.swap(spare_);
-    }
-  }
-
   size_t iovnum() const { return nconsumed_ + data_.size(); }
 };
 

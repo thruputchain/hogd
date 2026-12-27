@@ -310,8 +310,10 @@ CoroPoll::connect(BorrowedFd fd, const sockaddr *sa, socklen_t len SLOC_ARG)
 {
   if (stop_requested())
     co_return Errno{EBADF};
-  set_nonblock(fd);
-  set_nodelay(fd);
+  if (auto err = try_set_nonblock(fd))
+    co_return err;
+  if (auto err = try_set_nodelay(fd))
+    co_return err;
 
   int err = 0;
   reset(fd);
@@ -334,15 +336,13 @@ CoroPoll::connect(BorrowedFd fd, const sockaddr *sa, socklen_t len SLOC_ARG)
 
     len = sizeof(err);
     if (getsockopt(fd.get(), SOL_SOCKET, SO_ERROR, &err, &len) == -1)
-      Errno{}.raise("SO_ERROR");
+      err = errno;
     if (!err) {
       sockaddr_storage peer;
       len = sizeof(peer);
       if (getpeername(fd.get(), reinterpret_cast<sockaddr *>(&peer), &len) ==
           -1) {
-        if (errno != ENOTCONN)
-          Errno{}.raise("getpeername({}): after SO_ERROR 0", fd.get());
-        err = EINPROGRESS;
+        err = errno == ENOTCONN ? EINPROGRESS : errno;
       }
     }
   }
