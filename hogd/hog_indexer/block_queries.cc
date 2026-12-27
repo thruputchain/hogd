@@ -3,7 +3,6 @@
 #include <atomic>
 #include <bit>
 #include <cstring>
-#include <exception>
 #include <memory>
 #include <optional>
 #include <rocksdb/db.h> // NOLINT(misc-header-include-cycle)
@@ -99,23 +98,27 @@ IndexDB::read_block_query_record(BlockHeight height) const
   if (!identity_status.ok()) {
     return IndexerError(IndexerErrorCode::kInternal);
   }
-  try {
-    BlockQueryRecord record;
-    IndexerCommittedBlockIdentity identity;
-    x23::deserialize(&record, bytes(stored));
-    x23::deserialize(&identity, bytes(identity_bytes));
-    const auto hash = sha256(record.value);
-    if (record.value.proposal_header.block_height != height ||
-        hash != identity.consensus_hash) {
-      error("block query metadata at {} disagrees with its committed identity",
-            height);
-      return IndexerError(IndexerErrorCode::kInternal);
-    }
-    return VerifiedBlockQueryRecord{.record = std::move(record), .hash = hash};
-  } catch (const std::exception &e) {
-    error("cannot decode block query metadata at {}: {}", height, e.what());
+  BlockQueryRecord record;
+  IndexerCommittedBlockIdentity identity;
+  if (auto decoded = x23::try_deserialize(&record, bytes(stored)); !decoded) {
+    error("cannot decode block query metadata at {}: {}", height,
+          decoded.error());
     return IndexerError(IndexerErrorCode::kInternal);
   }
+  if (auto decoded = x23::try_deserialize(&identity, bytes(identity_bytes));
+      !decoded) {
+    error("cannot decode block query metadata at {}: {}", height,
+          decoded.error());
+    return IndexerError(IndexerErrorCode::kInternal);
+  }
+  const auto hash = sha256(record.value);
+  if (record.value.proposal_header.block_height != height ||
+      hash != identity.consensus_hash) {
+    error("block query metadata at {} disagrees with its committed identity",
+          height);
+    return IndexerError(IndexerErrorCode::kInternal);
+  }
+  return VerifiedBlockQueryRecord{.record = std::move(record), .hash = hash};
 }
 
 IndexerStatus<std::optional<IndexedBlock>>
@@ -152,11 +155,9 @@ IndexDB::get_transactions_by_block(const BlockTransactionQuery &query) const
     if (query.cursor.size() > kMaxBlockCursorBytes) {
       return IndexerError(IndexerErrorCode::kInvalidCursor);
     }
-    try {
-      cursor.emplace();
-      x23::deserialize(&*cursor,
-                       x23::BufView(query.cursor.data(), query.cursor.size()));
-    } catch (const x23::XdrException &) {
+    if (!x23::try_deserialize(&cursor.emplace(),
+                              x23::BufView(query.cursor.data(),
+                                           query.cursor.size()))) {
       return IndexerError(IndexerErrorCode::kInvalidCursor);
     }
     if (cursor->format != kBlockCursorFormat ||
