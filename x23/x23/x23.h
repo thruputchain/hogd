@@ -880,6 +880,9 @@ template<typename X, size_t NX, serializes_like<X> T, size_t TX>
 requires (NX >= std::min(TX, kMaxXdrSize))
 struct serialize_equiv<Vec<X, NX>, Vec<T, TX>> : std::true_type {};
 
+template<size_t NX, size_t TX> requires (NX >= std::min(TX, kMaxXdrSize))
+struct serialize_equiv<BoundedStr<NX>, BoundedStr<TX>> : std::true_type {};
+
 template<typename X, size_t N, serializes_like<X> T>
 struct serialize_equiv<std::array<X, N>, std::array<T, N>> : std::true_type {};
 
