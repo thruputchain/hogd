@@ -23,7 +23,7 @@ using namespace x23;
 #error This test requires exceptions to be disabled.
 #endif
 
-static_assert(!std::constructible_from<RpcCsvLogger, int, int>);
+static_assert(std::constructible_from<RpcCsvLogger, int, int>);
 
 namespace {
 

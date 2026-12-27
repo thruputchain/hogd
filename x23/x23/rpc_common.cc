@@ -59,13 +59,11 @@ RpcLogger::RpcLogger(int peerfd, int logfd) noexcept : logfd_(logfd)
     peername_ = std::format("(fd {}, peer lookup failed: {})", peerfd, err);
 }
 
-#ifdef __cpp_exceptions
 RpcCsvLogger::RpcCsvLogger(int peerfd, int logfd)
 {
   if (auto err = try_assign(peerfd, logfd))
     err.raise("RpcCsvLogger(fd {})", peerfd);
 }
-#endif
 
 Errno
 RpcCsvLogger::try_assign(int peerfd, int logfd)

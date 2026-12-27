@@ -10,6 +10,7 @@
 
 #include <gtest/gtest.h>
 
+#include "death_test.h"
 #include "tests/xdrtest.hh"
 #include "x23/fileio.h"
 #include "x23/rpc.h"
@@ -20,8 +21,8 @@ using namespace x23;
 #error This test requires exceptions to be disabled.
 #endif
 
-static_assert(!std::constructible_from<ThreadPool, size_t>);
-static_assert(!std::constructible_from<CoroPoll, ThreadPool &>);
+static_assert(std::constructible_from<ThreadPool, size_t>);
+static_assert(std::constructible_from<CoroPoll, ThreadPool &>);
 static_assert(
     !std::constructible_from<RpcStream<>, CoroPoll &, UniqueFd, RpcNoLogger>);
 
@@ -78,6 +79,22 @@ __wrap_fcntl(int fd, int command, ...)
   return -1;
 }
 #endif
+
+TEST(SetupNoExceptions, ConstructorsStartAndStop)
+{
+  ThreadPool pool(2);
+  CoroPoll cp(pool);
+  auto listener = stcplisten(0);
+  HostPort addr(local_addr(listener));
+  EXPECT_FALSE(addr.port.empty());
+}
+
+TEST(SetupNoExceptions, RaisePanicsWithErrorContext)
+{
+  X23_EXPECT_DEATH(Errno{EINVAL}.raise(), "Invalid argument");
+  X23_EXPECT_DEATH(Errno{EINVAL}.raise("setup {}", 7), "setup 7");
+  X23_EXPECT_DEATH(set_nonblock(BorrowedFd{-1}), "set_nonblock");
+}
 
 TEST_F(RpcSetupNoExceptions, InvalidDescriptorReturnsError)
 {

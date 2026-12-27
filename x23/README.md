@@ -45,7 +45,9 @@ GCC's `libstdc++` or `g++` with LLVM's `libc++`.)
 
 Build libx23 and every translation unit using its headers with the same
 exception mode. Mixing modes within one binary is unsupported because shared
-inline definitions differ.
+inline definitions differ. Setup constructors and convenience wrappers throw
+on failure with exceptions enabled and panic otherwise. Use checked APIs for
+recoverable errors, including serialization and RPC calls.
 
 ### Test coverage
 
