@@ -231,7 +231,8 @@ template<typename T> struct Ptr : std::unique_ptr<T> {
       emplace();
       break;
     default:
-      [[unlikely]] throw XdrLengthError("Attempt to resize Ptr to more than 1");
+      [[unlikely]] X23_THROW_OR_ABORT(
+          XdrLengthError("Attempt to resize Ptr to more than 1"));
     }
   }
   static void reserve(size_t /*unused*/) {}
@@ -515,15 +516,15 @@ public:
   static constexpr decltype(auto) get(U &&u)
   {
     if (int n = index(u); n < 0)
-      throw XdrBadUnionAccess(
+      X23_THROW_OR_ABORT(XdrBadUnionAccess(
           "attempt to access field {} in {} with invalid discriminant {}",
           I > 0 ? meta::field_names[I] : "void", meta::type_name,
-          get_discriminant(u));
+          get_discriminant(u)));
     else if (n != I)
-      throw XdrBadUnionAccess(
+      X23_THROW_OR_ABORT(XdrBadUnionAccess(
           "attempt to access field {} in {} when {} is selected",
           I > 0 ? meta::field_names[I] : "void", meta::type_name,
-          n > 0 ? meta::field_names[n] : "void");
+          n > 0 ? meta::field_names[n] : "void"));
     return unsafe_get<I>(std::forward<U>(u));
   }
 
@@ -595,18 +596,18 @@ private:
   {
     if (int n = index(d); n <= 0) {
       if constexpr (sizeof...(Args) > 0)
-        throw XdrBadUnionAccess(
+        X23_THROW_OR_ABORT(XdrBadUnionAccess(
             "constructor arguments supplied for {} discriminant {} in {}",
-            n == 0 ? "void" : "invalid", d, meta::type_name);
+            n == 0 ? "void" : "invalid", d, meta::type_name));
     }
     else
       with_n<union_size, 1>(n, [&u, &args...](auto n) {
         if constexpr (std::constructible_from<union_element_t<n>, Args...>)
           do_construct<n>(u, std::forward<Args>(args)...);
         else
-          throw XdrBadUnionAccess(
+          X23_THROW_OR_ABORT(XdrBadUnionAccess(
               "{} invalid constructor arguments for field {} in {}",
-              sizeof...(Args), meta::field_names[n], meta::type_name);
+              sizeof...(Args), meta::field_names[n], meta::type_name));
       });
     u.*fieldptr<0>() = d;
   }
@@ -641,8 +642,11 @@ private:
     int n = index(d);
     if (n != index(u)) {
       destroy(u);
+#ifdef __cpp_exceptions
       try {
+#endif
         construct(u, std::forward<U>(other));
+#ifdef __cpp_exceptions
       } catch (...) {
         // We have to leave the object in a state where it can safely
         // be destroyed, which won't be the case after destroy(u).
@@ -652,6 +656,7 @@ private:
         construct(u, discriminant_type(0x80000000));
         throw;
       }
+#endif
       return;
     }
     u.*fieldptr<0>() = d;
@@ -816,10 +821,7 @@ enum EmptyEnum {};
 // Used to check version concepts
 struct VacuousSendCall {
   template<typename ProcMeta>
-  typename ProcMeta::return_type send_call(auto &&.../*unused*/)
-  {
-    throw;
-  }
+  typename ProcMeta::return_type send_call(auto &&.../*unused*/);
 };
 
 // The code generator doesn't necessarily know what is and is not an

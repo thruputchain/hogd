@@ -42,6 +42,7 @@
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
@@ -89,6 +90,19 @@ struct XdrLengthError : XdrException {
 };
 
 namespace detail {
+
+#ifdef __cpp_exceptions
+#define X23_THROW_OR_ABORT(...) throw __VA_ARGS__
+#else
+[[noreturn]] inline void
+abort_exception(const std::exception &error)
+{
+  std::fputs(error.what(), stderr);
+  std::fputc('\n', stderr);
+  std::abort();
+}
+#define X23_THROW_OR_ABORT(...) ::x23::detail::abort_exception(__VA_ARGS__)
+#endif
 
 // We'd like to use the same allocator for types with the same size
 // and alignment requirements, so that, for instance, we can
@@ -345,12 +359,16 @@ public:
   template<std::ranges::range R>
   constexpr Vec(std::from_range_t /*unused*/, R &&r)
   {
+#ifdef __cpp_exceptions
     try {
+#endif
       append_range(std::forward<R>(r));
+#ifdef __cpp_exceptions
     } catch (...) {
       realloc(0);
       throw;
     }
+#endif
   }
 
   // Note we deduce the type of a because it really has to match
@@ -458,8 +476,9 @@ public:
   constexpr decltype(auto) at(this auto &&self, size_type i)
   {
     if (i >= self.size())
-      throw std::out_of_range(std::format("at({}) exceeds size {} in {} Vec", i,
-                                          self.size(), tname()));
+      X23_THROW_OR_ABORT(
+          std::out_of_range(std::format("at({}) exceeds size {} in {} Vec", i,
+                                        self.size(), tname())));
     return (self.data()[i]);
   }
   constexpr decltype(auto) operator[](this auto &&self, size_type i) noexcept
@@ -629,9 +648,10 @@ public:
     size_type rsz = std::ranges::size(rg);
     size_type nsz = size() + rsz;
     if (nsz < rsz) [[unlikely]]
-      throw XdrLengthError{std::format("Cannot append_range {} elements in "
-                                       "Vec<{}, {}> of size {}",
-                                       rsz, tname(), max_size(), size())};
+      X23_THROW_OR_ABORT(
+          XdrLengthError{std::format("Cannot append_range {} elements in "
+                                     "Vec<{}, {}> of size {}",
+                                     rsz, tname(), max_size(), size())});
     // In case we are appending ourselves, reserve space first, then
     // reacquire iterators that may have been invalidated.
     reserve(nsz);
@@ -875,8 +895,9 @@ protected:
   constexpr void check_size(size_type n)
   {
     if (n > max_size()) [[unlikely]]
-      throw XdrLengthError{std::format("{} exceeds max size in Vec<{}, {}>", n,
-                                       tname(), max_size())};
+      X23_THROW_OR_ABORT(
+          XdrLengthError{std::format("{} exceeds max size in Vec<{}, {}>", n,
+                                     tname(), max_size())});
   }
 };
 
