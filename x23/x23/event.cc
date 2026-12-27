@@ -2,6 +2,7 @@
 #include <cerrno>
 #include <csignal>
 #include <cstring>
+#include <exception>
 #include <expected>
 #include <fcntl.h>
 #include <mutex>
@@ -91,6 +92,13 @@ WriteBuffer::Service::worker(Service self)
 } // namespace detail
 
 #ifdef __cpp_exceptions
+void
+detail::CoroPollImpl::check(int timeout)
+{
+  if (auto err = try_check(timeout))
+    err.raise("CoroPoll::check");
+}
+
 CoroPoll::CoroPoll(ThreadPool &pool) : CoroPoll(pool, no_loop_thread{})
 {
   pollthread_ = std::thread(&CoroPoll::loop, this);
@@ -150,7 +158,14 @@ void
 CoroPoll::loop()
 {
   while (!time_to_stop())
+#ifdef __cpp_exceptions
     check();
+#else
+    if (auto err = try_check()) [[unlikely]] {
+      debug.err("CoroPoll::check: {}", err);
+      std::terminate();
+    }
+#endif
 }
 
 Async<std::expected<size_t, Errno>>

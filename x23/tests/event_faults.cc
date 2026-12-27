@@ -1,7 +1,11 @@
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cstdarg>
+#include <cstdlib>
+#include <exception>
 #include <system_error>
+#include <thread>
 #include <utility>
 
 #include <netinet/tcp.h>
@@ -174,6 +178,32 @@ TEST(EventFaults, PollInterruptionIsRetriedButOtherErrorsPropagate)
     EXPECT_EQ(err.code().value(), EBADF);
   }
   EXPECT_NO_THROW(cp.check(0));
+}
+
+TEST(EventFaults, BackgroundLoopPreservesExceptionAtTermination)
+{
+  GTEST_FLAG_SET(death_test_style, "threadsafe");
+  ASSERT_EXIT(
+      {
+        std::set_terminate(+[] {
+          auto error = std::current_exception();
+          if (!error)
+            std::_Exit(1);
+          try {
+            std::rethrow_exception(error);
+          } catch (const std::system_error &e) {
+            std::_Exit(e.code().value() == EBADF ? 0 : 2);
+          } catch (...) {
+            std::_Exit(3);
+          }
+        });
+        ThreadPool pool(8);
+        wait_error = EBADF;
+        CoroPoll cp(pool);
+        std::this_thread::sleep_for(std::chrono::seconds(5));
+        std::_Exit(4);
+      },
+      ::testing::ExitedWithCode(0), "");
 }
 
 TEST(EventFaults, DeleteFailureStillCompletesPendingWait)

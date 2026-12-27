@@ -353,7 +353,10 @@ public:
 
 protected:
   Errno try_init();
+  [[nodiscard]] Errno try_check(int timeout = -1);
+#ifdef __cpp_exceptions
   void check(int timeout = -1);
+#endif
   bool stop_requested() { return ss_.stop_requested(); }
   void request_stop()
   {
@@ -621,7 +624,6 @@ protected:
 
   void loop();
 
-private:
   struct Unstarted {};
   CoroPoll(ThreadPool &pool, Unstarted) : CoroPollImpl(pool) {}
   Errno try_init();
