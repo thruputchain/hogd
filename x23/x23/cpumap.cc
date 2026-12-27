@@ -173,8 +173,7 @@ make_cpu_map(std::string_view path)
   Vec<int> ret;
 
   std::error_code err;
-  for (auto cpudir =
-           std::filesystem::directory_iterator("/sys/devices/system/cpu", err);
+  for (auto cpudir = std::filesystem::directory_iterator(kCpuRoot, err);
        !err && cpudir != std::filesystem::directory_iterator{};
        cpudir.increment(err)) {
     std::string name = cpudir->path().filename();
@@ -215,7 +214,7 @@ make_llc_map()
   int last = -1;
   std::error_code err;
   for (auto cachedir = std::filesystem::directory_iterator(
-           "/sys/devices/system/cpu/cpu0/cache", err);
+           std::filesystem::path{kCpuRoot} / "cpu0/cache", err);
        !err && cachedir != std::filesystem::directory_iterator{};
        cachedir.increment(err)) {
     std::string name = cachedir->path().filename();

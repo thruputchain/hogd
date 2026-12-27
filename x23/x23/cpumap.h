@@ -419,6 +419,8 @@ private:
   }
 };
 
+constexpr inline std::string_view kCpuRoot = "/sys/devices/system/cpu";
+
 // Return a mapping of CPU numbers to buckets on linux.  For a given
 // argument PATH, iterates over the following file for each CPU N:
 //

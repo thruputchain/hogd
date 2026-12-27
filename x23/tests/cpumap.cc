@@ -2,6 +2,7 @@
 #include <cstdarg>
 #include <cstdlib>
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -18,9 +19,8 @@ using namespace x23;
 
 namespace {
 
-constexpr std::string_view kCpuRoot = "/sys/devices/system/cpu";
 const char *fixture_root;
-int reads_before_failure = -1;
+std::optional<int> reads_before_failure;
 
 class CpuTopology : public testing::Test {
 public:
@@ -45,7 +45,7 @@ protected:
   void TearDown() override
   {
     fixture_root = nullptr;
-    reads_before_failure = -1;
+    reads_before_failure.reset();
     if (!root_.empty()) {
       std::error_code err;
       std::filesystem::remove_all(root_, err);
@@ -78,9 +78,13 @@ readdir(DIR *dir)
 {
   static const auto real =
       reinterpret_cast<decltype(&readdir)>(dlsym(RTLD_NEXT, "readdir"));
-  if (reads_before_failure >= 0 && !reads_before_failure--) {
-    errno = EIO;
-    return nullptr;
+  if (reads_before_failure) {
+    if (*reads_before_failure == 0) {
+      reads_before_failure.reset();
+      errno = EIO;
+      return nullptr;
+    }
+    --*reads_before_failure;
   }
   return real(dir);
 }
@@ -210,14 +214,14 @@ TEST_F(CpuTopology, DirectoryReadFailuresDiscardPartialResults)
   ASSERT_TRUE(put("cpu1/topology/core_id", "1"));
   reads_before_failure = 4;
   EXPECT_EQ(make_cpu_map("topology/core_id").get_map(), (Vec{0}));
-  EXPECT_EQ(reads_before_failure, -1);
+  EXPECT_FALSE(reads_before_failure);
   EXPECT_EQ(make_cpu_map("topology/core_id").nbuckets(), 2U);
 
   ASSERT_TRUE(put("cpu0/cache/index2/shared_cpu_map", "1"));
   ASSERT_TRUE(put("cpu1/cache/index2/shared_cpu_map", "2"));
   reads_before_failure = 3;
   EXPECT_EQ(make_llc_map().get_map(), (Vec{0}));
-  EXPECT_EQ(reads_before_failure, -1);
+  EXPECT_FALSE(reads_before_failure);
   EXPECT_EQ(make_llc_map().nbuckets(), 2U);
 }
 

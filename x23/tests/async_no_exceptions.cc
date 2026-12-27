@@ -110,12 +110,14 @@ TEST(AsyncNoExceptions, MaybeAsyncMovesResultsAcrossWorkers)
   auto &pool = **result;
   constexpr int kTasks = 2048;
   std::vector<MaybeAsync<std::unique_ptr<int>>> pending;
+  std::vector<std::unique_ptr<int>> results(kTasks);
   for (int i = 0; i < kTasks; ++i)
     pending.push_back(move_only_result(pool, i));
+  for (int i = 0; i < kTasks; ++i)
+    results[i] = pending[i]();
   for (int i = 0; i < kTasks; ++i) {
-    auto result = pending[i]();
-    ASSERT_TRUE(result);
-    EXPECT_EQ(*result, i);
+    ASSERT_TRUE(results[i]);
+    EXPECT_EQ(*results[i], i);
   }
   MaybeAsync<std::unique_ptr<int>> ready(std::make_unique<int>(42));
   EXPECT_EQ(*ready(), 42);
