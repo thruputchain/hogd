@@ -161,3 +161,107 @@ TEST(RpcClient, VoidReplyRejectsUnexpectedBody)
     stream->fail();
   }
 }
+
+TEST(RpcClient, CheckedCallsReturnReplyErrors)
+{
+  enum class Reply { kSuccess, kVoid, kRejected, kTruncated, kVoidBytes, kEof };
+  ThreadPool pool(8);
+  CoroPoll cp(pool);
+  UniqueFd log(open("/dev/null", O_WRONLY | O_CLOEXEC));
+  ASSERT_TRUE(log);
+  for (auto mode : {Reply::kSuccess, Reply::kVoid, Reply::kRejected,
+                    Reply::kTruncated, Reply::kVoidBytes, Reply::kEof}) {
+    int fds[2];
+    ASSERT_EQ(socketpair(AF_UNIX, SOCK_STREAM, 0, fds), 0);
+    UniqueFd peer(fds[1]);
+    auto stream = rpc_stream_logged(cp, fds[0], log.get());
+    auto client = stream->try_client(blank_rpc_v1{});
+    static_assert(
+        std::same_as<decltype(client.echo(Data{})), Async<XdrStatus<Data>>>);
+    auto copy = client;
+    auto reply = [&] {
+      auto call = read_call(peer);
+      if (mode == Reply::kEof) {
+        peer.reset();
+        return;
+      }
+      msg_set_reply_stat(&call, mode == Reply::kRejected
+                                    ? accept_stat::SYSTEM_ERR
+                                    : accept_stat::SUCCESS);
+      Buf response;
+      if (mode == Reply::kSuccess)
+        ASSERT_TRUE(try_make_record_to(&response, call, Data{3, 4}));
+      else if (mode == Reply::kTruncated || mode == Reply::kVoidBytes)
+        ASSERT_TRUE(try_make_record_to(&response, call, uint32_t{8}));
+      else
+        ASSERT_TRUE(try_make_record_to(&response, call));
+      ASSERT_TRUE(fullwrite(peer, response));
+    };
+    if (mode == Reply::kVoid || mode == Reply::kVoidBytes) {
+      auto pending = copy.null();
+      reply();
+      auto result = pending();
+      if (mode == Reply::kVoid)
+        EXPECT_TRUE(result);
+      else {
+        ASSERT_FALSE(result);
+        EXPECT_EQ(result.error(), XdrErrorCode::kTrailingData);
+      }
+    }
+    else {
+      rpc_msg error_reply;
+      auto pending =
+          mode == Reply::kRejected
+              ? stream->try_send_call<blank_rpc_v1::proc_meta<1>>(&error_reply,
+                                                                  Data{1, 2})
+              : copy.echo(Data{1, 2});
+      reply();
+      auto result = pending();
+      if (mode == Reply::kSuccess) {
+        ASSERT_TRUE(result);
+        EXPECT_EQ(*result, (Data{3, 4}));
+      }
+      else {
+        ASSERT_FALSE(result);
+        if (mode == Reply::kRejected) {
+          EXPECT_EQ(result.error(), XdrErrorCode::kRpcFailed);
+          EXPECT_EQ(error_reply.body.rbody().areply().reply_data.stat(),
+                    accept_stat::SYSTEM_ERR);
+        }
+        else if (mode == Reply::kTruncated)
+          EXPECT_EQ(result.error(), XdrErrorCode::kTruncated);
+        else
+          EXPECT_EQ(result.error(), XdrErrorCode::kConnectionClosed);
+      }
+    }
+    stream->fail();
+    auto result = copy.echo(Data{})();
+    ASSERT_FALSE(result);
+    EXPECT_EQ(result.error(), XdrErrorCode::kConnectionClosed);
+  }
+}
+
+TEST(RpcClient, CheckedLengthFailuresDoNotWriteRequests)
+{
+  ThreadPool pool(8);
+  CoroPoll cp(pool);
+  int fds[2];
+  ASSERT_EQ(socketpair(AF_UNIX, SOCK_STREAM, 0, fds), 0);
+  UniqueFd peer(fds[1]);
+  auto stream = rpc_stream(cp, fds[0]);
+  using Meta = blank_rpc_v1::proc_meta<1>;
+  for (unsigned i = 0; i < 2; ++i) {
+    auto result = stream->try_send_call<Meta>(OversizedArgs{})();
+    ASSERT_FALSE(result);
+    EXPECT_EQ(result.error(), XdrErrorCode::kRecordTooLarge);
+  }
+  stream->max_message_size = 64;
+  auto client = stream->try_client(blank_rpc_v1{});
+  auto result = client.echo(Data(64, 0))();
+  ASSERT_FALSE(result);
+  EXPECT_EQ(result.error(), XdrErrorCode::kMessageTooLarge);
+  char byte;
+  EXPECT_EQ(recv(peer.get(), &byte, 1, MSG_DONTWAIT), -1);
+  EXPECT_EQ(errno, EAGAIN);
+  stream->fail();
+}
