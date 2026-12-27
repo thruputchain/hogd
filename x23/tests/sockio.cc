@@ -23,6 +23,28 @@ namespace {
 
 #ifdef __linux__
 std::atomic<int> fail_fcntl_command{-1}, failed_fcntl_fd{-1};
+enum class ListenFault {
+  kNone,
+  kSocket,
+  kIpv6Only,
+  kReuseaddr,
+  kBind,
+  kListen
+};
+ListenFault listen_fault = ListenFault::kNone;
+bool ipv4_only = false;
+int failed_listen_fd = -1, socket_calls = 0;
+
+bool
+fail_listen_call(ListenFault fault, int fd)
+{
+  if (listen_fault != fault)
+    return false;
+  listen_fault = ListenFault::kNone;
+  failed_listen_fd = fd;
+  errno = EIO;
+  return true;
+}
 #endif
 
 sockaddr_storage
@@ -50,6 +72,52 @@ numeric_addr(const char *host, uint16_t port)
 
 #ifdef __linux__
 extern "C" int __real_fcntl(int, int, ...);
+extern "C" int __real_socket(int, int, int);
+extern "C" int __real_setsockopt(int, int, int, const void *, socklen_t);
+extern "C" int __real_bind(int, const sockaddr *, socklen_t);
+extern "C" int __real_listen(int, int);
+
+extern "C" int
+__wrap_socket(int family, int type, int protocol)
+{
+  ++socket_calls;
+  if (ipv4_only && family == AF_INET6) {
+    errno = EAFNOSUPPORT;
+    return -1;
+  }
+  if (fail_listen_call(ListenFault::kSocket, -1))
+    return -1;
+  return __real_socket(family, type, protocol);
+}
+
+extern "C" int
+__wrap_setsockopt(int fd, int level, int option, const void *value,
+                  socklen_t len)
+{
+  if ((level == IPPROTO_IPV6 && option == IPV6_V6ONLY &&
+       fail_listen_call(ListenFault::kIpv6Only, fd)) ||
+      (level == SOL_SOCKET && option == SO_REUSEADDR &&
+       fail_listen_call(ListenFault::kReuseaddr, fd)))
+    return -1;
+  return __real_setsockopt(fd, level, option, value, len);
+}
+
+extern "C" int
+__wrap_bind(int fd, const sockaddr *addr, socklen_t len)
+{
+  if (fail_listen_call(ListenFault::kBind, fd))
+    return -1;
+  return __real_bind(fd, addr, len);
+}
+
+extern "C" int
+__wrap_listen(int fd, int backlog)
+{
+  if (fail_listen_call(ListenFault::kListen, fd))
+    return -1;
+  return __real_listen(fd, backlog);
+}
+
 extern "C" int
 __wrap_fcntl(int fd, int command, ...)
 {
@@ -240,7 +308,139 @@ TEST(TcpListen, CheckedListenerSetsFlags)
   EXPECT_NE(fcntl(fd->get(), F_GETFD) & FD_CLOEXEC, 0);
 }
 
+TEST(TcpListen, CheckedBlockingListenerAcceptsConnections)
+{
+  auto listener = try_stcplisten(numeric_addr("127.0.0.1", 0));
+  ASSERT_TRUE(listener);
+  EXPECT_EQ(fcntl(listener->get(), F_GETFL) & O_NONBLOCK, 0);
+  EXPECT_NE(fcntl(listener->get(), F_GETFD) & FD_CLOEXEC, 0);
+  auto client = tcpconnect(local_addr(*listener));
+  ASSERT_TRUE(client);
+  UniqueFd server(accept(listener->get(), nullptr, nullptr));
+  EXPECT_TRUE(server);
+  auto second = try_stcplisten(local_addr(*listener));
+  ASSERT_FALSE(second);
+  EXPECT_EQ(second.error(), EADDRINUSE);
+}
+
+TEST(TcpListen, CheckedListenerRejectsNonIpAddress)
+{
+  sockaddr_storage addr{};
+  addr.ss_family = AF_UNIX;
+  auto result = try_stcplisten(addr);
+  ASSERT_FALSE(result);
+  EXPECT_EQ(result.error(), EINVAL);
+}
+
+TEST(TcpListen, CheckedPortListenerAcceptsIpv4)
+{
+  for (bool nonblock : {false, true}) {
+    auto listener =
+        nonblock ? try_tcplisten(uint16_t{0}) : try_stcplisten(uint16_t{0});
+    ASSERT_TRUE(listener);
+    EXPECT_EQ((fcntl(listener->get(), F_GETFL) & O_NONBLOCK) != 0, nonblock);
+    EXPECT_NE(fcntl(listener->get(), F_GETFD) & FD_CLOEXEC, 0);
+    auto bound = local_addr(*listener);
+    if (bound.ss_family == AF_INET6) {
+      int v6only = -1;
+      socklen_t len = sizeof(v6only);
+      ASSERT_EQ(getsockopt(listener->get(), IPPROTO_IPV6, IPV6_V6ONLY, &v6only,
+                           &len),
+                0);
+      EXPECT_EQ(v6only, 0);
+    }
+    auto client = tcpconnect(numeric_addr("127.0.0.1", get_port(bound)));
+    ASSERT_TRUE(client);
+    UniqueFd server(accept(listener->get(), nullptr, nullptr));
+    EXPECT_TRUE(server);
+  }
+}
+
 #ifdef __linux__
+TEST(TcpListen, CheckedPortListenerFallsBackToIpv4)
+{
+  ipv4_only = true;
+  Defer reset([] { ipv4_only = false; });
+  for (bool nonblock : {false, true}) {
+    socket_calls = 0;
+    auto listener =
+        nonblock ? try_tcplisten(uint16_t{0}) : try_stcplisten(uint16_t{0});
+    ASSERT_TRUE(listener);
+    EXPECT_EQ(socket_calls, 2);
+    EXPECT_EQ((fcntl(listener->get(), F_GETFL) & O_NONBLOCK) != 0, nonblock);
+    EXPECT_NE(fcntl(listener->get(), F_GETFD) & FD_CLOEXEC, 0);
+    auto bound = local_addr(*listener);
+    EXPECT_EQ(bound.ss_family, AF_INET);
+    auto client = tcpconnect(numeric_addr("127.0.0.1", get_port(bound)));
+    ASSERT_TRUE(client);
+    UniqueFd server(accept(listener->get(), nullptr, nullptr));
+    EXPECT_TRUE(server);
+  }
+}
+
+TEST(TcpListen, PortSetupFailuresReturnErrorAndCloseSocket)
+{
+  Defer reset([] {
+    ipv4_only = false;
+    listen_fault = ListenFault::kNone;
+    fail_fcntl_command = -1;
+  });
+  UniqueFd ipv6(socket(AF_INET6, SOCK_STREAM, 0));
+  ASSERT_TRUE(ipv6 || errno == EAFNOSUPPORT);
+  auto reserved = stcplisten(uint16_t{0});
+  const auto port = get_port(local_addr(reserved));
+  for (bool fallback : {false, true}) {
+    if (!fallback && !ipv6)
+      continue;
+    ipv4_only = fallback;
+    for (auto fault :
+         {ListenFault::kSocket, ListenFault::kIpv6Only, ListenFault::kReuseaddr,
+          ListenFault::kBind, ListenFault::kListen}) {
+      if (fallback && fault == ListenFault::kIpv6Only)
+        continue;
+      SCOPED_TRACE(std::format("fallback {} fault {}", fallback, int(fault)));
+      listen_fault = fault;
+      socket_calls = 0;
+      auto result = try_stcplisten(fault == ListenFault::kReuseaddr ? port : 0);
+      ASSERT_FALSE(result);
+      EXPECT_EQ(result.error(), EIO);
+      ASSERT_EQ(listen_fault, ListenFault::kNone);
+      EXPECT_EQ(socket_calls, fallback ? 2 : 1);
+      if (fault != ListenFault::kSocket) {
+        ASSERT_GE(failed_listen_fd, 0);
+        EXPECT_EQ(fcntl(failed_listen_fd, F_GETFD), -1);
+        EXPECT_EQ(errno, EBADF);
+      }
+    }
+    for (int command : {F_GETFD, F_SETFD, F_GETFL, F_SETFL}) {
+      fail_fcntl_command = command;
+      auto result = try_tcplisten(uint16_t{0});
+      ASSERT_FALSE(result);
+      EXPECT_EQ(result.error(), EIO);
+      EXPECT_EQ(fail_fcntl_command.load(), -1);
+      ASSERT_GE(failed_fcntl_fd.load(), 0);
+      EXPECT_EQ(fcntl(failed_fcntl_fd, F_GETFD), -1);
+      EXPECT_EQ(errno, EBADF);
+    }
+  }
+}
+
+TEST(TcpListen, ThrowingPortWrapperPreservesErrorCode)
+{
+  listen_fault = ListenFault::kBind;
+  Defer reset([] { listen_fault = ListenFault::kNone; });
+  try {
+    stcplisten(uint16_t{0});
+    ADD_FAILURE() << "stcplisten ignored bind failure";
+  } catch (const std::system_error &err) {
+    EXPECT_EQ(err.code().value(), EIO);
+  }
+  EXPECT_EQ(listen_fault, ListenFault::kNone);
+  ASSERT_GE(failed_listen_fd, 0);
+  EXPECT_EQ(fcntl(failed_listen_fd, F_GETFD), -1);
+  EXPECT_EQ(errno, EBADF);
+}
+
 TEST(SocketOptions, FcntlFailures)
 {
   UniqueFd fd(socket(AF_INET, SOCK_STREAM, 0));
