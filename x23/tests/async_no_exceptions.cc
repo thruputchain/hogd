@@ -105,7 +105,9 @@ TEST(AsyncNoExceptions, CallbackCompletesSuspendedVoid)
 
 TEST(AsyncNoExceptions, MaybeAsyncMovesResultsAcrossWorkers)
 {
-  ThreadPool pool(8);
+  auto result = ThreadPool::try_make(8);
+  ASSERT_TRUE(result);
+  auto &pool = **result;
   constexpr int kTasks = 2048;
   std::vector<MaybeAsync<std::unique_ptr<int>>> pending;
   for (int i = 0; i < kTasks; ++i)
@@ -121,7 +123,9 @@ TEST(AsyncNoExceptions, MaybeAsyncMovesResultsAcrossWorkers)
 
 TEST(AsyncNoExceptions, DetachedFramesFinishAcrossWorkers)
 {
-  ThreadPool pool(8);
+  auto result = ThreadPool::try_make(8);
+  ASSERT_TRUE(result);
+  auto &pool = **result;
   std::atomic_int completed{};
   constexpr int kTasks = 2048;
   for (int i = 0; i < kTasks; ++i)
@@ -135,7 +139,9 @@ TEST(AsyncNoExceptions, DetachedFramesFinishAcrossWorkers)
 
 TEST(AsyncNoExceptions, DagDependenciesProduceResults)
 {
-  ThreadPool pool(8);
+  auto result = ThreadPool::try_make(8);
+  ASSERT_TRUE(result);
+  auto &pool = **result;
   Dag dag("results", pool);
   auto first = dag.cpu<int>("first", [] { return 7; });
   auto second = dag.async<int>("second", dag.after(first), [&]() -> Async<int> {
@@ -150,7 +156,9 @@ TEST(AsyncNoExceptions, DagDependenciesProduceResults)
 
 TEST(AsyncNoExceptions, DagCancellationRunsCleanupAndSkipsDependents)
 {
-  ThreadPool pool(8);
+  auto result = ThreadPool::try_make(8);
+  ASSERT_TRUE(result);
+  auto &pool = **result;
   Dag dag("cancel", pool);
   std::atomic_int cleaned{};
   bool downstream = false;

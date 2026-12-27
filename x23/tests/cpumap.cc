@@ -135,7 +135,7 @@ TEST_F(CpuTopology, EqualIdsShareBuckets)
   ASSERT_TRUE(put("cpu3/topology/core_id", "11\n"));
   auto map = make_cpu_map("topology/core_id");
   ASSERT_EQ(map.get_map().size(), 4UZ);
-  EXPECT_EQ(map.nbuckets(), 3);
+  EXPECT_EQ(map.nbuckets(), 3U);
   EXPECT_EQ(map.bucket(0), map.bucket(2));
   EXPECT_NE(map.bucket(0), map.bucket(1));
   EXPECT_NE(map.bucket(0), map.bucket(3));
@@ -156,7 +156,7 @@ TEST_F(CpuTopology, MalformedDirectoryNamesAreIgnored)
   }
   auto map = make_cpu_map("topology/core_id");
   EXPECT_EQ(map.get_map().size(), 2UZ);
-  EXPECT_EQ(map.nbuckets(), 2);
+  EXPECT_EQ(map.nbuckets(), 2U);
 }
 
 TEST_F(CpuTopology, MissingOrEmptyInventoryFallsBack)
@@ -179,7 +179,7 @@ TEST_F(CpuTopology, CpuNumberGapsAndUnsupportedNumbersFallBack)
   ASSERT_TRUE(put("cpu2/topology/core_id", "1"));
   EXPECT_EQ(make_cpu_map("topology/core_id").get_map(), (Vec{0}));
   ASSERT_TRUE(put("cpu1/topology/core_id", "1"));
-  ASSERT_EQ(make_cpu_map("topology/core_id").nbuckets(), 2);
+  ASSERT_EQ(make_cpu_map("topology/core_id").nbuckets(), 2U);
   ASSERT_TRUE(put(std::format("cpu{}/topology/core_id", CpuSet::kNCPUs), "2"));
   EXPECT_EQ(make_cpu_map("topology/core_id").get_map(), (Vec{0}));
 }
@@ -200,7 +200,7 @@ TEST_F(CpuTopology, HighestCacheIndexDeterminesBuckets)
   }
   auto map = make_llc_map();
   ASSERT_EQ(map.get_map().size(), 2UZ);
-  EXPECT_EQ(map.nbuckets(), 2);
+  EXPECT_EQ(map.nbuckets(), 2U);
   EXPECT_NE(map.bucket(0), map.bucket(1));
 }
 
@@ -211,14 +211,14 @@ TEST_F(CpuTopology, DirectoryReadFailuresDiscardPartialResults)
   reads_before_failure = 4;
   EXPECT_EQ(make_cpu_map("topology/core_id").get_map(), (Vec{0}));
   EXPECT_EQ(reads_before_failure, -1);
-  EXPECT_EQ(make_cpu_map("topology/core_id").nbuckets(), 2);
+  EXPECT_EQ(make_cpu_map("topology/core_id").nbuckets(), 2U);
 
   ASSERT_TRUE(put("cpu0/cache/index2/shared_cpu_map", "1"));
   ASSERT_TRUE(put("cpu1/cache/index2/shared_cpu_map", "2"));
   reads_before_failure = 3;
   EXPECT_EQ(make_llc_map().get_map(), (Vec{0}));
   EXPECT_EQ(reads_before_failure, -1);
-  EXPECT_EQ(make_llc_map().nbuckets(), 2);
+  EXPECT_EQ(make_llc_map().nbuckets(), 2U);
 }
 
 TEST_F(CpuTopology, MissingOrEmptyCacheInventoryFallsBack)

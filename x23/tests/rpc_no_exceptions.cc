@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <memory>
 #include <ranges>
 #include <type_traits>
 #include <utility>
@@ -86,8 +87,18 @@ struct SuspendedServer : SyncServer {
 
 class RpcNoExceptions : public ::testing::Test {
 protected:
-  ThreadPool pool_{8};
-  CoroPoll cp_{pool_};
+  std::unique_ptr<ThreadPool> pool_;
+  std::unique_ptr<CoroPoll> cp_;
+
+  void SetUp() override
+  {
+    auto pool = ThreadPool::try_make(8);
+    ASSERT_TRUE(pool);
+    pool_ = *std::move(pool);
+    auto cp = CoroPoll::try_make(*pool_);
+    ASSERT_TRUE(cp);
+    cp_ = *std::move(cp);
+  }
 
   static void check_reply(const Buf &record, uint32_t xid, accept_stat status,
                           const auto &...values)
@@ -160,9 +171,9 @@ TEST_F(RpcNoExceptions, CheckedClientsCompleteRequestsAndReturnRejections)
   int fds[2];
   ASSERT_EQ(socketpair(AF_UNIX, SOCK_STREAM, 0, fds), 0);
   UniqueFd client_fd(fds[0]), server_fd(fds[1]);
-  auto stream = RpcStream<>::try_make(cp_, std::move(client_fd));
+  auto stream = RpcStream<>::try_make(*cp_, std::move(client_fd));
   ASSERT_TRUE(stream);
-  auto server = RpcStream<>::try_make(cp_, std::move(server_fd));
+  auto server = RpcStream<>::try_make(*cp_, std::move(server_fd));
   ASSERT_TRUE(server);
   Defer stop([&] {
     (*stream)->fail();
@@ -210,7 +221,7 @@ TEST_F(RpcNoExceptions, ReplyErrorsPropagateWithEveryLogger)
       ASSERT_EQ(socketpair(AF_UNIX, SOCK_STREAM, 0, fds), 0);
       UniqueFd client_fd(fds[0]), peer(fds[1]);
       auto stream =
-          RpcStream<Logger>::try_make(cp_, std::move(client_fd), logger);
+          RpcStream<Logger>::try_make(*cp_, std::move(client_fd), logger);
       ASSERT_TRUE(stream);
       Defer stop([&] { (*stream)->fail(); });
       auto client = (*stream)->try_client(blank_rpc_v1{});
