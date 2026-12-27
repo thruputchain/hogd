@@ -62,6 +62,10 @@ void enable_abortive_close(BorrowedFd fd);
 // In IPv4-only environments where AF_INET6 sockets are unavailable,
 // falls back to an IPv4-only listener.
 // stcplisten does not make the socket non-blocking
+[[nodiscard]] std::expected<UniqueFd, Errno> try_stcplisten(std::uint16_t port,
+                                                            int backlog = 5);
+[[nodiscard]] std::expected<UniqueFd, Errno>
+try_stcplisten(const sockaddr_storage &bind_addr, int backlog = 5);
 UniqueFd stcplisten(std::uint16_t port, int backlog = 5);
 UniqueFd stcplisten(const sockaddr_storage &bind_addr, int backlog = 5);
 
@@ -81,11 +85,11 @@ tcplisten(const sockaddr_storage &bind_addr, int backlog = 5)
   return fd;
 }
 
-// Like tcplisten(bind_addr), but returns a failure to listen (the address
-// already in use, say) rather than throwing it, for callers whose listen
-// address is configuration they can report.
-std::expected<UniqueFd, Errno> try_tcplisten(const sockaddr_storage &bind_addr,
-                                             int backlog = 5);
+// Like tcplisten, but return setup errors instead of throwing.
+[[nodiscard]] std::expected<UniqueFd, Errno> try_tcplisten(std::uint16_t port,
+                                                           int backlog = 5);
+[[nodiscard]] std::expected<UniqueFd, Errno>
+try_tcplisten(const sockaddr_storage &bind_addr, int backlog = 5);
 
 constexpr socklen_t
 sockaddr_len(const sockaddr_storage &ss)

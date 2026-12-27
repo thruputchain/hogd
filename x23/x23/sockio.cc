@@ -86,14 +86,15 @@ try_set_cloexec(BorrowedFd fd)
   return 0;
 }
 
-void
-enable_reuseaddr_if_needed(BorrowedFd fd, std::uint16_t port)
+Errno
+try_enable_reuseaddr_if_needed(BorrowedFd fd, std::uint16_t port)
 {
   if (!port)
-    return;
+    return 0;
   int opt = 1;
   if (setsockopt(fd.get(), SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt)) < 0)
-    Errno{}.raise("SO_REUSEADDR");
+    return Errno{};
+  return 0;
 }
 
 } // namespace
@@ -156,15 +157,16 @@ enable_abortive_close(BorrowedFd fd)
 
 namespace {
 
-UniqueFd
-stcplisten4(std::uint16_t port, int backlog)
+std::expected<UniqueFd, Errno>
+try_stcplisten4(std::uint16_t port, int backlog)
 {
   UniqueFd lfd(socket(AF_INET, SOCK_STREAM, 0));
   if (!lfd)
-    Errno{}.raise("socket");
+    return Errno{};
   if (auto err = try_set_cloexec(lfd))
-    err.raise("F_SETFD");
-  enable_reuseaddr_if_needed(lfd, port);
+    return err;
+  if (auto err = try_enable_reuseaddr_if_needed(lfd, port))
+    return err;
 
   struct sockaddr_in addr;
   memset(&addr, 0, sizeof(addr));
@@ -173,33 +175,34 @@ stcplisten4(std::uint16_t port, int backlog)
   addr.sin_addr.s_addr = htonl(INADDR_ANY);
   if (bind(lfd.get(), reinterpret_cast<struct sockaddr *>(&addr),
            sizeof(addr)) < 0)
-    Errno{}.raise("bind INADDR_ANY");
+    return Errno{};
 
   if (listen(lfd.get(), backlog) < 0)
-    Errno{}.raise("listen");
+    return Errno{};
   return lfd;
 }
 
 } // namespace
 
-UniqueFd
-stcplisten(std::uint16_t port, int backlog)
+std::expected<UniqueFd, Errno>
+try_stcplisten(std::uint16_t port, int backlog)
 {
   UniqueFd lfd(socket(AF_INET6, SOCK_STREAM, 0));
   if (!lfd) {
     // IPv4-only environments (containers/CI sandboxes without IPv6)
     // reject AF_INET6 sockets outright.
     if (errno == EAFNOSUPPORT)
-      return stcplisten4(port, backlog);
-    Errno{}.raise("socket");
+      return try_stcplisten4(port, backlog);
+    return Errno{};
   }
   if (auto err = try_set_cloexec(lfd))
-    err.raise("F_SETFD");
+    return err;
 
   int opt = 0;
   if (setsockopt(lfd.get(), IPPROTO_IPV6, IPV6_V6ONLY, &opt, sizeof(opt)) < 0)
-    Errno{}.raise("IPV6_V6ONLY");
-  enable_reuseaddr_if_needed(lfd, port);
+    return Errno{};
+  if (auto err = try_enable_reuseaddr_if_needed(lfd, port))
+    return err;
 
   struct sockaddr_in6 addr;
   memset(&addr, 0, sizeof(addr));
@@ -208,14 +211,12 @@ stcplisten(std::uint16_t port, int backlog)
   addr.sin6_addr = in6addr_any;
   if (bind(lfd.get(), reinterpret_cast<struct sockaddr *>(&addr),
            sizeof(addr)) < 0)
-    Errno{}.raise("bind in6addr_any");
+    return Errno{};
 
   if (listen(lfd.get(), backlog) < 0)
-    Errno{}.raise("listen");
+    return Errno{};
   return lfd;
 }
-
-namespace {
 
 std::expected<UniqueFd, Errno>
 try_stcplisten(const sockaddr_storage &bind_addr, int backlog)
@@ -246,7 +247,14 @@ try_stcplisten(const sockaddr_storage &bind_addr, int backlog)
   return lfd;
 }
 
-} // namespace
+UniqueFd
+stcplisten(std::uint16_t port, int backlog)
+{
+  auto lfd = try_stcplisten(port, backlog);
+  if (!lfd)
+    lfd.error().raise("listen on port {}", port);
+  return std::move(*lfd);
+}
 
 UniqueFd
 stcplisten(const sockaddr_storage &bind_addr, int backlog)
@@ -255,6 +263,16 @@ stcplisten(const sockaddr_storage &bind_addr, int backlog)
   if (!lfd)
     lfd.error().raise("listen on {}", HostPort(bind_addr));
   return std::move(*lfd);
+}
+
+std::expected<UniqueFd, Errno>
+try_tcplisten(std::uint16_t port, int backlog)
+{
+  auto lfd = try_stcplisten(port, backlog);
+  if (lfd)
+    if (auto err = try_set_nonblock(*lfd))
+      return err;
+  return lfd;
 }
 
 std::expected<UniqueFd, Errno>

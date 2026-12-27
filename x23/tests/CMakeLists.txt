@@ -150,7 +150,9 @@ add_x23_gtest(err)
 add_x23_gtest(fileio)
 add_x23_gtest(sockio)
 if(GOOGLETEST_PATH AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
-  target_link_options(test_sockio PRIVATE -Wl,--wrap=fcntl)
+  target_link_options(test_sockio PRIVATE
+    -Wl,--wrap=fcntl -Wl,--wrap=socket -Wl,--wrap=setsockopt
+    -Wl,--wrap=bind -Wl,--wrap=listen)
 endif()
 add_x23_gtest(multiclient)
 add_x23_gtest(nmvec)
