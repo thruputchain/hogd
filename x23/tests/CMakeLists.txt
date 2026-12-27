@@ -134,7 +134,9 @@ if(GOOGLETEST_PATH AND USE_EPOLL)
   add_x23_gtest(event_faults)
   target_link_options(test_event_faults PRIVATE
     -Wl,--wrap=epoll_create1 -Wl,--wrap=eventfd
-    -Wl,--wrap=epoll_ctl -Wl,--wrap=epoll_wait)
+    -Wl,--wrap=epoll_ctl -Wl,--wrap=epoll_wait
+    -Wl,--wrap=fcntl -Wl,--wrap=setsockopt
+    -Wl,--wrap=getsockopt -Wl,--wrap=getpeername)
   set_tests_properties(event_faults PROPERTIES TIMEOUT 30)
 endif()
 add_x23_gtest(err)
