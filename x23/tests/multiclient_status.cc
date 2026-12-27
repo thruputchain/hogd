@@ -229,10 +229,10 @@ protected:
 #endif
 };
 
-using Modes =
-    ::testing::Types<Mode<RpcNoLogger, false>, Mode<RpcLogger, false>,
-                     Mode<RpcCsvLogger, false>, Mode<RpcNoLogger, true>,
-                     Mode<RpcLogger, true>, Mode<RpcCsvLogger, true>>;
+using Modes = ::testing::Types<
+    Mode<RpcNoLogger, /*sync=*/false>, Mode<RpcLogger, /*sync=*/false>,
+    Mode<RpcCsvLogger, /*sync=*/false>, Mode<RpcNoLogger, /*sync=*/true>,
+    Mode<RpcLogger, /*sync=*/true>, Mode<RpcCsvLogger, /*sync=*/true>>;
 TYPED_TEST_SUITE(MulticlientStatus, Modes);
 
 } // namespace
