@@ -99,9 +99,12 @@ detail::CoroPollImpl::check(int timeout)
     err.raise("CoroPoll::check");
 }
 
-CoroPoll::CoroPoll(ThreadPool &pool) : CoroPoll(pool, no_loop_thread{})
+CoroPoll::CoroPoll(ThreadPool &pool) : CoroPoll(pool, Unstarted{})
 {
+  if (auto err = try_init())
+    err.raise("CoroPoll");
   pollthread_ = std::thread(&CoroPoll::loop, this);
+  initialized_ = true;
 }
 
 CoroPoll::CoroPoll(ThreadPool &pool, no_loop_thread /*unused*/)
@@ -109,6 +112,7 @@ CoroPoll::CoroPoll(ThreadPool &pool, no_loop_thread /*unused*/)
 {
   if (auto err = try_init())
     err.raise("CoroPoll");
+  initialized_ = true;
 }
 #endif
 
@@ -130,11 +134,15 @@ CoroPoll::try_make(ThreadPool &pool)
   if (auto err = cp->try_init())
     return err;
   cp->pollthread_ = std::thread(&CoroPoll::loop, cp.get());
+  cp->initialized_ = true;
   return cp;
 }
 
 CoroPoll::~CoroPoll()
 {
+  // Failed setup has not submitted poller work to the pool.
+  if (!initialized_)
+    return;
   request_stop();
   for (int i = 0, e = get_max_fd(); i < e; ++i)
     reset(i);
