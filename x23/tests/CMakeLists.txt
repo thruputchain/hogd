@@ -130,6 +130,13 @@ if(TARGET test_no_exceptions)
     ${X23_SOURCE_DIR}/x23/serialize_cxs.cc)
 endif()
 add_x23_gtest(event_edges)
+if(GOOGLETEST_PATH AND CMAKE_SYSTEM_NAME STREQUAL "Linux"
+    AND HAVE_SCHED_GETCPU AND HAVE_SCHED_SETAFFINITY)
+  add_x23_gtest(cpumap)
+  target_sources(test_cpumap PRIVATE ${X23_SOURCE_DIR}/x23/cpumap.cc)
+  target_compile_options(test_cpumap PRIVATE -fno-exceptions)
+  target_link_libraries(test_cpumap ${CMAKE_DL_LIBS})
+endif()
 if(GOOGLETEST_PATH AND USE_EPOLL)
   add_x23_gtest(event_faults)
   target_link_options(test_event_faults PRIVATE
