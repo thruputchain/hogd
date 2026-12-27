@@ -90,6 +90,7 @@ WriteBuffer::Service::worker(Service self)
 
 } // namespace detail
 
+#ifdef __cpp_exceptions
 CoroPoll::CoroPoll(ThreadPool &pool) : CoroPoll(pool, no_loop_thread{})
 {
   pollthread_ = std::thread(&CoroPoll::loop, this);
@@ -98,9 +99,30 @@ CoroPoll::CoroPoll(ThreadPool &pool) : CoroPoll(pool, no_loop_thread{})
 CoroPoll::CoroPoll(ThreadPool &pool, no_loop_thread /*unused*/)
   : CoroPollImpl(pool)
 {
+  if (auto err = try_init())
+    err.raise("CoroPoll");
+}
+#endif
+
+Errno
+CoroPoll::try_init()
+{
+  if (auto err = CoroPollImpl::try_init())
+    return err;
   if (ignore_sigpipe.exchange(false, std::memory_order_relaxed)) {
     std::signal(SIGPIPE, SIG_IGN);
   }
+  return 0;
+}
+
+std::expected<std::unique_ptr<CoroPoll>, Errno>
+CoroPoll::try_make(ThreadPool &pool)
+{
+  auto cp = std::unique_ptr<CoroPoll>(new CoroPoll(pool, Unstarted{}));
+  if (auto err = cp->try_init())
+    return err;
+  cp->pollthread_ = std::thread(&CoroPoll::loop, cp.get());
+  return cp;
 }
 
 CoroPoll::~CoroPoll()
@@ -108,9 +130,10 @@ CoroPoll::~CoroPoll()
   request_stop();
   for (int i = 0, e = get_max_fd(); i < e; ++i)
     reset(i);
-  wake();
-  if (pollthread_.joinable())
+  if (pollthread_.joinable()) {
+    wake();
     pollthread_.join();
+  }
   destroy_wait();
   // It could be that some coroutines were woken up by the reset
   // calls, which cause read_wait/write_wait to return EBADF.  If

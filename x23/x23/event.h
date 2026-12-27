@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <memory>
 #include <mutex>
 #include <stop_token>
 #include <string>
@@ -263,7 +264,7 @@ public:
   using ReadToken = WaitToken<false>;
   using WriteToken = WaitToken<true>;
 
-  CoroPollImpl(ThreadPool &pool);
+  CoroPollImpl(ThreadPool &pool) : pool_(pool) {}
   ~CoroPollImpl();
 
   ReadToken read_clear(BorrowedFd fd)
@@ -351,6 +352,7 @@ public:
   void abort(BorrowedFd fd, bool write, int err = ETIMEDOUT);
 
 protected:
+  Errno try_init();
   void check(int timeout = -1);
   bool stop_requested() { return ss_.stop_requested(); }
   void request_stop()
@@ -501,6 +503,8 @@ public:
   static inline std::atomic<bool> ignore_sigpipe{true};
 
   CoroPoll(ThreadPool &pool);
+  [[nodiscard]] static std::expected<std::unique_ptr<CoroPoll>, Errno>
+  try_make(ThreadPool &pool);
   ~CoroPoll();
 
   // Read len bytes from fd and append them to *out.  If full is true,
@@ -616,6 +620,11 @@ protected:
   CoroPoll(ThreadPool &pool, no_loop_thread);
 
   void loop();
+
+private:
+  struct Unstarted {};
+  CoroPoll(ThreadPool &pool, Unstarted) : CoroPollImpl(pool) {}
+  Errno try_init();
 };
 
 // Awaiter returned by CoroPoll::read_some().

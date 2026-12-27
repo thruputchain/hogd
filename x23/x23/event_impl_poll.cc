@@ -19,18 +19,21 @@
 
 namespace x23::detail {
 
-CoroPollImpl::CoroPollImpl(ThreadPool &pool_) : pool_(pool_)
+Errno
+CoroPollImpl::try_init()
 {
   int fds[2];
   if (pipe(fds))
-    Errno{}.raise("pipe");
-  for (int i = 0; i < 2; ++i) {
-    fcntl(fds[i], F_SETFD, 1);
-    selfpipe_[i].reset(fds[i]);
-  }
-  // Don't combine loops; set_nonblock might throw.
+    return Errno{};
   for (int i = 0; i < 2; ++i)
-    set_nonblock(selfpipe_[i].get());
+    selfpipe_[i].reset(fds[i]);
+  for (auto &fd : selfpipe_) {
+    if (fcntl(fd.get(), F_SETFD, FD_CLOEXEC) == -1)
+      return Errno{};
+    if (auto err = try_set_nonblock(fd))
+      return err;
+  }
+  return 0;
 }
 
 CoroPollImpl::~CoroPollImpl()
