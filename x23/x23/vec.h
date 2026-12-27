@@ -42,8 +42,6 @@
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
-#include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <format>
@@ -94,14 +92,7 @@ namespace detail {
 #ifdef __cpp_exceptions
 #define X23_THROW_OR_ABORT(...) throw __VA_ARGS__
 #else
-[[noreturn]] inline void
-abort_exception(const std::exception &error)
-{
-  std::fputs(error.what(), stderr);
-  std::fputc('\n', stderr);
-  std::abort();
-}
-#define X23_THROW_OR_ABORT(...) ::x23::detail::abort_exception(__VA_ARGS__)
+#define X23_THROW_OR_ABORT(...) ::x23::panic("{}", (__VA_ARGS__).what())
 #endif
 
 // We'd like to use the same allocator for types with the same size
