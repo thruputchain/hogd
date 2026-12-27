@@ -320,6 +320,7 @@ template<typename Logger = RpcNoLogger> struct SRpcStream : public SRpcFd {
 
   using ClientRef = RefPtr<SRpcStream>;
 
+#ifdef __cpp_exceptions
   template<typename VersMeta>
   requires requires { typename VersMeta::template client<ClientRef>; }
   typename VersMeta::template client<ClientRef> client(VersMeta /*unused*/ = {})
@@ -327,6 +328,7 @@ template<typename Logger = RpcNoLogger> struct SRpcStream : public SRpcFd {
     check_max_message_size(max_message_size_);
     return typename VersMeta::template client<ClientRef>{ClientRef{*this}};
   }
+#endif
 
   struct Configurator {
     SRpcStream *s_;
@@ -337,10 +339,14 @@ template<typename Logger = RpcNoLogger> struct SRpcStream : public SRpcFd {
     ~Configurator() { s_->go(cpus_); }
   };
 
-  template<typename VersMeta> auto try_client(VersMeta /*unused*/ = {})
+  template<typename VersMeta>
+  [[nodiscard]] XdrStatus<typename VersMeta::template try_client<ClientRef>>
+  try_client(VersMeta /*unused*/ = {})
   {
-    check_max_message_size(max_message_size_);
-    return typename VersMeta::template try_client<ClientRef>{ClientRef{*this}};
+    if (auto status = try_check_max_message_size(max_message_size_); !status)
+      return status.error();
+    return XdrStatus<typename VersMeta::template try_client<ClientRef>>{
+        std::in_place, *this};
   }
 
   template<typename ProcMeta>
