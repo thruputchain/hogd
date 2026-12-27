@@ -46,6 +46,11 @@ enum class XdrErrorCode {
   kLengthExceeded,
   kRecursionLimit,
   kTrailingData,
+  kRecordTooLarge,
+  kMessageTooLarge,
+  kRpcFailed,
+  kConnectionClosed,
+  kSystemError,
 };
 
 class XdrErrorCategory : public std::error_category {

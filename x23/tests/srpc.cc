@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <ranges>
 #include <semaphore>
 #include <string>
 #include <system_error>
@@ -300,6 +301,68 @@ TEST_F(Srpc, ScriptedRepliesReachClientErrors)
   }
 }
 
+TEST_F(Srpc, CheckedClientReturnsReplyErrors)
+{
+  enum class Reply { kSuccess, kVoid, kRejected, kTruncated, kVoidBytes, kEof };
+  for (auto mode : {Reply::kSuccess, Reply::kVoid, Reply::kRejected,
+                    Reply::kTruncated, Reply::kVoidBytes, Reply::kEof}) {
+    SocketPair sockets;
+    RefPtr stream(*new SRpcStream<>(std::move(sockets.stream)));
+    auto client = stream->try_client(blank_rpc_v1{});
+    static_assert(std::same_as<decltype(client.echo(Data{})), XdrStatus<Data>>);
+    auto copy = client;
+    stream->go();
+    std::jthread peer([fd = std::move(sockets.peer), mode] {
+      auto msg = read_call(fd);
+      if (mode == Reply::kEof)
+        return;
+      msg_set_reply_stat(&msg, mode == Reply::kRejected
+                                   ? accept_stat::PROC_UNAVAIL
+                                   : accept_stat::SUCCESS);
+      Buf record;
+      if (mode == Reply::kSuccess)
+        ASSERT_TRUE(try_make_record_to(&record, msg, Data{8, 9}));
+      else if (mode == Reply::kVoid || mode == Reply::kRejected)
+        ASSERT_TRUE(try_make_record_to(&record, msg));
+      else
+        ASSERT_TRUE(try_make_record_to(&record, msg, uint32_t{8}));
+      EXPECT_TRUE(fullwrite(fd, record));
+    });
+    if (mode == Reply::kVoid || mode == Reply::kVoidBytes) {
+      auto result = copy.null();
+      if (mode == Reply::kVoid)
+        EXPECT_TRUE(result);
+      else {
+        ASSERT_FALSE(result);
+        EXPECT_EQ(result.error(), XdrErrorCode::kTrailingData);
+      }
+    }
+    else {
+      rpc_msg error_reply;
+      auto result = mode == Reply::kRejected
+                        ? stream->try_send_call<EchoMeta>(&error_reply, Data{1})
+                        : copy.echo(Data{1});
+      if (mode == Reply::kSuccess) {
+        ASSERT_TRUE(result);
+        EXPECT_EQ(*result, (Data{8, 9}));
+      }
+      else {
+        ASSERT_FALSE(result);
+        if (mode == Reply::kRejected) {
+          EXPECT_EQ(result.error(), XdrErrorCode::kRpcFailed);
+          EXPECT_EQ(error_reply.body.rbody().areply().reply_data.stat(),
+                    accept_stat::PROC_UNAVAIL);
+        }
+        else if (mode == Reply::kTruncated)
+          EXPECT_EQ(result.error(), XdrErrorCode::kTruncated);
+        else
+          EXPECT_EQ(result.error(), XdrErrorCode::kConnectionClosed);
+      }
+    }
+    stream->stop();
+  }
+}
+
 namespace {
 
 template<typename T> struct FailingAllocator {
@@ -312,7 +375,35 @@ struct AllocationReply : EchoMeta {
   using return_type = Vec<uint8_t, 8, FailingAllocator<uint8_t>>;
 };
 
+struct OversizedArgs {};
+
+void
+xdr_serialize(auto &s, const OversizedArgs &)
+{
+  s.put_elements(std::views::repeat(uint32_t{}, kMaxRecordPayloadSize / 4));
+}
+
 } // namespace
+
+TEST_F(Srpc, CheckedCallLengthFailuresDoNotWriteRequests)
+{
+  SocketPair sockets;
+  RefPtr stream(*new SRpcStream<>(std::move(sockets.stream)));
+  for (unsigned i = 0; i < 2; ++i) {
+    auto result = stream->try_send_call<EchoMeta>(OversizedArgs{});
+    ASSERT_FALSE(result);
+    EXPECT_EQ(result.error(), XdrErrorCode::kRecordTooLarge);
+  }
+  stream->max_message_size_ = 64;
+  auto client = stream->try_client(blank_rpc_v1{});
+  auto result = client.echo(Data(64, 0));
+  ASSERT_FALSE(result);
+  EXPECT_EQ(result.error(), XdrErrorCode::kMessageTooLarge);
+  EXPECT_THROW(stream->send_call<EchoMeta>(Data(64, 0)), XdrBadInput);
+  char byte;
+  EXPECT_EQ(recv(sockets.peer.get(), &byte, 1, MSG_DONTWAIT), -1);
+  EXPECT_EQ(errno, EAGAIN);
+}
 
 TEST_F(Srpc, ReplyAllocationFailureIsTranslatedToXdrException)
 {
@@ -507,6 +598,11 @@ TEST_F(Srpc, MulticlientUsesConfiguredCpuBuckets)
     auto client = multi->client(blank_rpc_v1{});
     client.null();
     EXPECT_EQ(client.echo(Data{4, 5}), (Data{4, 5}));
+    auto checked = multi->try_client(blank_rpc_v1{});
+    EXPECT_TRUE(checked.null());
+    auto result = checked.echo(Data{6, 7});
+    ASSERT_TRUE(result);
+    EXPECT_EQ(*result, (Data{6, 7}));
     server->stop();
   }
   connect_error = ECONNREFUSED;
