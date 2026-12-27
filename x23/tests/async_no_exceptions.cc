@@ -2,11 +2,13 @@
 #include <exception>
 #include <expected>
 #include <memory>
+#include <string>
 #include <utility>
 #include <vector>
 
 #include <gtest/gtest.h>
 
+#include "death_test.h"
 #include "x23/async.h"
 #include "x23/cleanup.h"
 #include "x23/dag.h"
@@ -47,6 +49,14 @@ move_only_result(ThreadPool &pool, int value)
 }
 
 } // namespace
+
+TEST(AsyncNoExceptionsDeathTest, ResumeWithoutResultPanics)
+{
+  constexpr auto kMessage = "without a result";
+  X23_EXPECT_DEATH(Awaitable<long>{}.await_resume(), kMessage);
+  X23_EXPECT_DEATH(Awaitable<std::string>{}.await_resume(), kMessage);
+  X23_EXPECT_DEATH(Awaitable<void>{}.await_resume(), kMessage);
+}
 
 TEST(AsyncNoExceptions, ExpectedErrorsReturnEarlyAndCleanUp)
 {
