@@ -2,6 +2,7 @@
 #include <cerrno>
 #include <csignal>
 #include <cstring>
+#include <exception>
 #include <expected>
 #include <fcntl.h>
 #include <mutex>
@@ -157,8 +158,14 @@ void
 CoroPoll::loop()
 {
   while (!time_to_stop())
-    if (auto err = try_check()) [[unlikely]]
-      panic("CoroPoll::check: {}", err);
+#ifdef __cpp_exceptions
+    check();
+#else
+    if (auto err = try_check()) [[unlikely]] {
+      debug.err("CoroPoll::check: {}", err);
+      std::terminate();
+    }
+#endif
 }
 
 Async<std::expected<size_t, Errno>>

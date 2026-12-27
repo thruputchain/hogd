@@ -93,7 +93,6 @@ TEST(PollStatus, InterruptedAndFailedWaitsCanBeRetried)
   finish.release();
 }
 
-#ifndef X23_NDEBUG
 TEST(PollStatus, BackgroundLoopReportsFatalWaitFailure)
 {
   GTEST_FLAG_SET(death_test_style, "threadsafe");
@@ -110,7 +109,6 @@ TEST(PollStatus, BackgroundLoopReportsFatalWaitFailure)
       },
       "CoroPoll::check");
 }
-#endif
 #endif
 
 TEST(PollStatus, PeerHangupAndBrokenPipeReturnIoResults)
