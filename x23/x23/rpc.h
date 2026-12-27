@@ -189,7 +189,10 @@ private:
     using enum accept_stat;
 
     MaybeAsync<Buf> operator()(BufViewEnd argbytes)
-    try {
+#ifdef __cpp_exceptions
+    try
+#endif
+    {
       arg_type args;
       if (auto status = try_deserialize(&args, argbytes); !status)
         return error(status.error());
@@ -237,7 +240,10 @@ private:
         // so here we actually need to allocate a new coroutine frame.
         return [](ProcHandler self /* copy *this into coroutine */,
                   auto awaitable) noexcept -> Async<Buf> {
-          try {
+#ifdef __cpp_exceptions
+          try
+#endif
+          {
             rpc_msg rmsg{.xid = self.xid_};
             msg_set_reply_stat(&rmsg, SUCCESS);
             if constexpr (returns_void) {
@@ -250,14 +256,20 @@ private:
               self.d_.logger_.template log_server<ProcMeta>(rmsg, res);
               co_return self.result(rmsg, res);
             }
-          } catch (const std::exception &e) {
+          }
+#ifdef __cpp_exceptions
+          catch (const std::exception &e) {
             co_return self.error(e.what());
           }
+#endif
         }(*this, std::move(awaitable));
       }
-    } catch (std::exception &e) {
+    }
+#ifdef __cpp_exceptions
+    catch (std::exception &e) {
       return error(e.what());
     }
+#endif
 
     decltype(auto) dispatch(arg_type &&args)
     {
@@ -589,7 +601,10 @@ struct RpcStream : public detail::RpcStreamImpl {
     // The reply stays in the reader's chunk, which rbuf keeps alive.
     detail::RecordRef rbuf;
     BufView rv;
-    try {
+#ifdef __cpp_exceptions
+    try
+#endif
+    {
       rbuf = co_await a;
       if (rbuf.empty())
         co_return XdrError{XdrErrorCode::kConnectionClosed};
@@ -597,10 +612,13 @@ struct RpcStream : public detail::RpcStreamImpl {
       if (!used)
         co_return used.error();
       rv = rbuf.bytes().subspan(*used);
-    } catch (const std::exception &e) {
+    }
+#ifdef __cpp_exceptions
+    catch (const std::exception &e) {
       logger_.log_client_fail(msg.xid, e.what());
       co_return XdrError{XdrErrorCode::kSystemError};
     }
+#endif
 
     if (!rpc_is_success(msg)) {
       logger_.template log_client<ProcMeta>(msg);
@@ -610,7 +628,10 @@ struct RpcStream : public detail::RpcStreamImpl {
     }
 
     typename ProcMeta::return_wire_type ret;
-    try {
+#ifdef __cpp_exceptions
+    try
+#endif
+    {
       if (auto status = try_deserialize(&ret, rv); !status) {
         if constexpr (!std::same_as<Logger, RpcNoLogger>)
           logger_.template log_client<ProcMeta>(
@@ -618,7 +639,9 @@ struct RpcStream : public detail::RpcStreamImpl {
                            ProcMeta::proc_name, status.error()));
         co_return status.error();
       }
-    } catch (const std::exception &e) {
+    }
+#ifdef __cpp_exceptions
+    catch (const std::exception &e) {
       // Match reply-header decoding when storage allocation fails.
       if constexpr (!std::same_as<Logger, RpcNoLogger>)
         logger_.template log_client<ProcMeta>(
@@ -626,6 +649,7 @@ struct RpcStream : public detail::RpcStreamImpl {
                          ProcMeta::proc_name, e.what()));
       co_return XdrError{XdrErrorCode::kSystemError};
     }
+#endif
 
     logger_.template log_client<ProcMeta>(msg, ret);
     if constexpr (std::is_void_v<typename ProcMeta::return_type>)
@@ -634,6 +658,7 @@ struct RpcStream : public detail::RpcStreamImpl {
       co_return ret;
   }
 
+#ifdef __cpp_exceptions
   template<typename ProcMeta>
   Async<typename ProcMeta::return_type>
   send_call(const is_xdr_serializable auto &...args)
@@ -664,6 +689,7 @@ struct RpcStream : public detail::RpcStreamImpl {
     else
       co_return *std::move(result);
   }
+#endif
 
   [[nodiscard]] static std::expected<Configurator, Errno>
   try_make(CoroPoll &cp, UniqueFd fd, Logger logger = {})
