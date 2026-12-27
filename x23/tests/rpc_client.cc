@@ -175,7 +175,9 @@ TEST(RpcClient, CheckedCallsReturnReplyErrors)
     ASSERT_EQ(socketpair(AF_UNIX, SOCK_STREAM, 0, fds), 0);
     UniqueFd peer(fds[1]);
     auto stream = rpc_stream_logged(cp, fds[0], log.get());
-    auto client = stream->try_client(blank_rpc_v1{});
+    auto client_status = stream->try_client(blank_rpc_v1{});
+    ASSERT_TRUE(client_status);
+    auto client = *std::move(client_status);
     static_assert(
         std::same_as<decltype(client.echo(Data{})), Async<XdrStatus<Data>>>);
     auto copy = client;
@@ -256,7 +258,9 @@ TEST(RpcClient, CheckedLengthFailuresDoNotWriteRequests)
     EXPECT_EQ(result.error(), XdrErrorCode::kRecordTooLarge);
   }
   stream->max_message_size = 64;
-  auto client = stream->try_client(blank_rpc_v1{});
+  auto client_status = stream->try_client(blank_rpc_v1{});
+  ASSERT_TRUE(client_status);
+  auto client = *std::move(client_status);
   auto result = client.echo(Data(64, 0))();
   ASSERT_FALSE(result);
   EXPECT_EQ(result.error(), XdrErrorCode::kMessageTooLarge);
@@ -315,7 +319,9 @@ TEST(RpcClient, CheckedTypedArguments)
   UniqueFd log(open("/dev/null", O_WRONLY | O_CLOEXEC));
   ASSERT_TRUE(log);
   auto stream = rpc_stream_logged(cp, fds[0], log.get());
-  auto client = stream->try_client(bounded_args_v1{});
+  auto client_status = stream->try_client(bounded_args_v1{});
+  ASSERT_TRUE(client_status);
+  auto client = *std::move(client_status);
   const char *too_long = "0123456789abcdefg";
   auto throwing = stream->client(bounded_args_v1{});
   EXPECT_THROW(throwing.echo(too_long)(), XdrLengthError);

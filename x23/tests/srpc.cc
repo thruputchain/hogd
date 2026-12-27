@@ -308,7 +308,9 @@ TEST_F(Srpc, CheckedClientReturnsReplyErrors)
                     Reply::kTruncated, Reply::kVoidBytes, Reply::kEof}) {
     SocketPair sockets;
     RefPtr stream(*new SRpcStream<>(std::move(sockets.stream)));
-    auto client = stream->try_client(blank_rpc_v1{});
+    auto client_status = stream->try_client(blank_rpc_v1{});
+    ASSERT_TRUE(client_status);
+    auto client = *std::move(client_status);
     static_assert(std::same_as<decltype(client.echo(Data{})), XdrStatus<Data>>);
     auto copy = client;
     stream->go();
@@ -395,7 +397,9 @@ TEST_F(Srpc, CheckedCallLengthFailuresDoNotWriteRequests)
     EXPECT_EQ(result.error(), XdrErrorCode::kRecordTooLarge);
   }
   stream->max_message_size_ = 64;
-  auto client = stream->try_client(blank_rpc_v1{});
+  auto client_status = stream->try_client(blank_rpc_v1{});
+  ASSERT_TRUE(client_status);
+  auto client = *std::move(client_status);
   auto result = client.echo(Data(64, 0));
   ASSERT_FALSE(result);
   EXPECT_EQ(result.error(), XdrErrorCode::kMessageTooLarge);
@@ -623,7 +627,9 @@ TEST_F(Srpc, CheckedTypedArguments)
   ASSERT_TRUE(log);
   RefPtr stream(*new SRpcStream<RpcLogger>(std::move(sockets.stream),
                                            RpcLogger{-1, log.get()}));
-  auto client = stream->try_client(bounded_args_v1{});
+  auto client_status = stream->try_client(bounded_args_v1{});
+  ASSERT_TRUE(client_status);
+  auto client = *std::move(client_status);
   const char *too_long = "0123456789abcdefg";
   auto throwing = stream->client(bounded_args_v1{});
   EXPECT_THROW(throwing.echo(too_long), XdrLengthError);

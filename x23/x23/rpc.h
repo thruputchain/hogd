@@ -480,6 +480,7 @@ struct RpcStream : public detail::RpcStreamImpl {
     }
   };
 
+#ifdef __cpp_exceptions
   template<typename VersMeta>
   requires requires { typename VersMeta::template client<ClientRef>; }
   typename VersMeta::template client<ClientRef> client(VersMeta /*unused*/ = {})
@@ -488,12 +489,17 @@ struct RpcStream : public detail::RpcStreamImpl {
     go();
     return typename VersMeta::template client<ClientRef>{ClientRef{*this}};
   }
+#endif
 
-  template<typename VersMeta> auto try_client(VersMeta /*unused*/ = {})
+  template<typename VersMeta>
+  [[nodiscard]] XdrStatus<typename VersMeta::template try_client<ClientRef>>
+  try_client(VersMeta /*unused*/ = {})
   {
-    check_max_message_size(max_message_size);
+    if (auto status = try_check_max_message_size(max_message_size); !status)
+      return status.error();
     go();
-    return typename VersMeta::template try_client<ClientRef>{ClientRef{*this}};
+    return XdrStatus<typename VersMeta::template try_client<ClientRef>>{
+        std::in_place, *this};
   }
 
   template<typename Server,

@@ -120,14 +120,24 @@ constexpr inline std::uint32_t kLastFragment = 0x8000'0000U;
 // represent.  Checked once when a stream/client is created (not on the hot
 // path) so an unsupported cap fails loudly at setup rather than silently
 // truncating a record marker at send time.
+[[nodiscard]] inline XdrStatus<void>
+try_check_max_message_size(size_t max_message_size)
+{
+  if (max_message_size > kMaxRecordPayloadSize) [[unlikely]]
+    return XdrError{XdrErrorCode::kRecordTooLarge};
+  return {};
+}
+
+#ifdef __cpp_exceptions
 inline void
 check_max_message_size(size_t max_message_size)
 {
-  if (max_message_size > kMaxRecordPayloadSize) [[unlikely]]
+  if (!try_check_max_message_size(max_message_size)) [[unlikely]]
     throw XdrBadInput("max_message_size {} exceeds ONC RPC single-fragment "
                       "record limit {}",
                       max_message_size, kMaxRecordPayloadSize);
 }
+#endif
 
 // Append one record; length errors leave the destination unchanged.
 template<size_t N, is_xdr_serializable... X>
