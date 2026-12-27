@@ -257,7 +257,8 @@ concept is_{0} =)",
 
       for (const auto &proc : vers.procs) {
         top_ += '\n';
-        for (int round = 0; round < 1 + !proc.arg_types.empty(); round++) {
+        for (int round = checked && !proc.arg_types.empty();
+             round < 1 + !proc.arg_types.empty(); round++) {
           if (checked)
             top_ += "    [[nodiscard]]\n";
           top_ += std::format("    decltype(auto) // {0}\n"
@@ -272,8 +273,9 @@ concept is_{0} =)",
                                   map_type(proc.arg_types[i]), i);
             else
               top_ +=
-                  std::format("{}x23::satisfies_rpc_arg<{}> auto &&__a{}",
-                              commanl.get(), map_type(proc.arg_types[i]), i);
+                  std::format("{}x23::{}<{}> auto &&__a{}", commanl.get(),
+                              checked ? "serializes_like" : "satisfies_rpc_arg",
+                              map_type(proc.arg_types[i]), i);
 
           top_ += std::format("{}__ExtraArgs...__ea)\n", commanl.get());
           top_ += "    {\n";
@@ -282,7 +284,7 @@ concept is_{0} =)",
                               "          __ea...",
                               proc.val, prefix);
           for (int i = 0, n = proc.arg_types.size(); i < n; ++i)
-            if (round == 0)
+            if (round == 0 || checked)
               top_ += std::format(", __a{}", i);
             else
               top_ +=
