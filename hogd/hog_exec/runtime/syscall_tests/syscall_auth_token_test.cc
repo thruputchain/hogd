@@ -418,7 +418,7 @@ TEST_F(SyscallAuthTokenExpiryTest, ExpiryAtParentTipRejectedForExecutingBlock)
   advance_block();
 
   // Executing height is the block being built (parent tip + 1). The harness
-  // knows both independently of the (previously buggy) GetBlockHeight syscall.
+  // knows both independently of the GetBlockHeight syscall.
   const BlockHeight executing_height = get_block_number();
   const auto parent_tip = BlockHeight{executing_height - 1};
 

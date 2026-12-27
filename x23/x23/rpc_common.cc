@@ -15,6 +15,17 @@
 
 namespace x23 {
 
+void
+detail::make_error_record_to(Buf *bufp, const rpc_msg &msg)
+{
+  static_assert(xdr_size_bounds<rpc_msg>().max_ <= kMaxRecordPayloadSize);
+  size_t size = xdr_size(msg);
+  bufp->resize_uninitialized(sizeof(uint32_t) + size);
+  Serializer s{bufp->data()};
+  s(kLastFragment | uint32_t(size));
+  s(msg);
+}
+
 size_t default_max_message_size = 0x100'0000;
 
 int RpcLogger::default_logfd = -1;

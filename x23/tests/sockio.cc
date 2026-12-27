@@ -1,4 +1,6 @@
+#include <atomic>
 #include <cerrno>
+#include <cstdarg>
 #include <cstdint>
 #include <cstring>
 #include <format>
@@ -18,6 +20,10 @@
 using namespace x23;
 
 namespace {
+
+#ifdef __linux__
+std::atomic<int> fail_fcntl_command{-1}, failed_fcntl_fd{-1};
+#endif
 
 sockaddr_storage
 numeric_addr(const char *host, uint16_t port)
@@ -41,6 +47,32 @@ numeric_addr(const char *host, uint16_t port)
 }
 
 } // namespace
+
+#ifdef __linux__
+extern "C" int __real_fcntl(int, int, ...);
+extern "C" int
+__wrap_fcntl(int fd, int command, ...)
+{
+  int expected = command;
+  if (fail_fcntl_command.compare_exchange_strong(expected, -1)) {
+    failed_fcntl_fd = fd;
+    errno = EIO;
+    return -1;
+  }
+  if (command == F_GETFD || command == F_GETFL)
+    return __real_fcntl(fd, command);
+  if (command == F_SETFD || command == F_SETFL) {
+    va_list args;
+    va_start(args, command);
+    int value = va_arg(args, int);
+    va_end(args);
+    return __real_fcntl(fd, command, value);
+  }
+  ADD_FAILURE() << "unexpected fcntl command " << command;
+  errno = EINVAL;
+  return -1;
+}
+#endif
 
 TEST(HostPort, ParseAndFormat)
 {
@@ -125,30 +157,46 @@ TEST(SocketOptions, NonblockPreservesFlags)
   ASSERT_TRUE(fd);
   int flags = fcntl(fd.get(), F_GETFL);
   ASSERT_NE(flags, -1);
-  for (bool on : {false, true, true, false, false}) {
-    set_nonblock(fd, on);
-    EXPECT_EQ(fcntl(fd.get(), F_GETFL), on ? flags | O_NONBLOCK : flags);
-  }
+  for (bool checked : {false, true})
+    for (bool on : {false, true, true, false, false}) {
+      errno = EIO;
+      if (checked)
+        EXPECT_EQ(try_set_nonblock(fd, on), 0);
+      else
+        set_nonblock(fd, on);
+      EXPECT_EQ(fcntl(fd.get(), F_GETFL), on ? flags | O_NONBLOCK : flags);
+    }
 }
 
 TEST(SocketOptions, NoDelayAndAbortiveClose)
 {
-  UniqueFd fd(socket(AF_INET, SOCK_STREAM, 0));
-  ASSERT_TRUE(fd);
-  for (bool on : {true, false}) {
-    set_nodelay(fd, on);
-    int value = -1;
+  for (bool checked : {false, true}) {
+    UniqueFd fd(socket(AF_INET, SOCK_STREAM, 0));
+    ASSERT_TRUE(fd);
+    for (bool on : {true, false}) {
+      errno = EIO;
+      if (checked)
+        EXPECT_EQ(try_set_nodelay(fd, on), 0);
+      else
+        set_nodelay(fd, on);
+      int value = -1;
+      socklen_t len = sizeof(value);
+      ASSERT_EQ(getsockopt(fd.get(), IPPROTO_TCP, TCP_NODELAY, &value, &len),
+                0);
+      // Enabled boolean socket options need not read back as exactly 1.
+      EXPECT_EQ(value != 0, on);
+    }
+    errno = EIO;
+    if (checked)
+      EXPECT_EQ(try_enable_abortive_close(fd), 0);
+    else
+      enable_abortive_close(fd);
+    linger value{};
     socklen_t len = sizeof(value);
-    ASSERT_EQ(getsockopt(fd.get(), IPPROTO_TCP, TCP_NODELAY, &value, &len), 0);
-    // Enabled boolean socket options need not read back as exactly 1.
-    EXPECT_EQ(value != 0, on);
+    ASSERT_EQ(getsockopt(fd.get(), SOL_SOCKET, SO_LINGER, &value, &len), 0);
+    EXPECT_NE(value.l_onoff, 0);
+    EXPECT_EQ(value.l_linger, 0);
   }
-  enable_abortive_close(fd);
-  linger value{};
-  socklen_t len = sizeof(value);
-  ASSERT_EQ(getsockopt(fd.get(), SOL_SOCKET, SO_LINGER, &value, &len), 0);
-  EXPECT_NE(value.l_onoff, 0);
-  EXPECT_EQ(value.l_linger, 0);
 }
 
 TEST(TcpListen, AddressInUse)
@@ -174,9 +222,74 @@ TEST(TcpListen, AddressInUse)
 TEST(SocketOptions, InvalidDescriptor)
 {
   BorrowedFd fd(-1);
+  EXPECT_EQ(try_set_nonblock(fd), EBADF);
+  EXPECT_EQ(try_set_nodelay(fd), EBADF);
+  EXPECT_EQ(try_enable_abortive_close(fd), EBADF);
   EXPECT_THROW(set_nonblock(fd), std::system_error);
   EXPECT_THROW(set_nodelay(fd), std::system_error);
   EXPECT_THROW(enable_abortive_close(fd), std::system_error);
   EXPECT_THROW(local_addr(fd), std::system_error);
   EXPECT_THROW(remote_addr(fd), std::system_error);
 }
+
+TEST(TcpListen, CheckedListenerSetsFlags)
+{
+  auto fd = try_tcplisten(numeric_addr("127.0.0.1", 0));
+  ASSERT_TRUE(fd);
+  EXPECT_NE(fcntl(fd->get(), F_GETFL) & O_NONBLOCK, 0);
+  EXPECT_NE(fcntl(fd->get(), F_GETFD) & FD_CLOEXEC, 0);
+}
+
+#ifdef __linux__
+TEST(SocketOptions, FcntlFailures)
+{
+  UniqueFd fd(socket(AF_INET, SOCK_STREAM, 0));
+  ASSERT_TRUE(fd);
+  for (int command : {F_GETFL, F_SETFL}) {
+    SCOPED_TRACE(command);
+    fail_fcntl_command = command;
+    EXPECT_EQ(try_set_nonblock(fd), EIO);
+    EXPECT_EQ(fail_fcntl_command.load(), -1);
+    EXPECT_EQ(fcntl(fd.get(), F_GETFL) & O_NONBLOCK, 0);
+    fail_fcntl_command = command;
+    try {
+      set_nonblock(fd);
+      ADD_FAILURE() << "set_nonblock ignored fcntl failure";
+    } catch (const std::system_error &err) {
+      EXPECT_EQ(err.code().value(), EIO);
+    }
+    EXPECT_EQ(fail_fcntl_command.load(), -1);
+  }
+}
+
+TEST(TcpListen, NonblockFailureClosesListener)
+{
+  for (int command : {F_GETFL, F_SETFL}) {
+    SCOPED_TRACE(command);
+    fail_fcntl_command = command;
+    auto fd = try_tcplisten(numeric_addr("127.0.0.1", 0));
+    ASSERT_FALSE(fd);
+    EXPECT_EQ(fd.error(), EIO);
+    EXPECT_EQ(fail_fcntl_command.load(), -1);
+    ASSERT_GE(failed_fcntl_fd.load(), 0);
+    EXPECT_EQ(fcntl(failed_fcntl_fd, F_GETFD), -1);
+    EXPECT_EQ(errno, EBADF);
+  }
+}
+
+#ifndef SOCK_CLOEXEC
+TEST(SocketOptions, CloexecFailureClosesSocketAndPreservesErrno)
+{
+  for (int command : {F_GETFD, F_SETFD}) {
+    fail_fcntl_command = command;
+    auto fd = cloexec_stream_socket(AF_INET);
+    EXPECT_FALSE(fd);
+    EXPECT_EQ(errno, EIO);
+    EXPECT_EQ(fail_fcntl_command.load(), -1);
+    ASSERT_GE(failed_fcntl_fd.load(), 0);
+    EXPECT_EQ(fcntl(failed_fcntl_fd, F_GETFD), -1);
+    EXPECT_EQ(errno, EBADF);
+  }
+}
+#endif
+#endif

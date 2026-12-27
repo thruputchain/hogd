@@ -24,6 +24,16 @@ XdrErrorCategory::message(int code) const
     return "recursion limit exceeded";
   case kTrailingData:
     return "trailing data after value";
+  case kRecordTooLarge:
+    return "RPC request exceeds record limits";
+  case kMessageTooLarge:
+    return "RPC request exceeds message size limit";
+  case kRpcFailed:
+    return "RPC call rejected";
+  case kConnectionClosed:
+    return "RPC connection closed";
+  case kSystemError:
+    return "RPC system error";
   default:
     return "unknown xdr error";
   }

@@ -138,8 +138,6 @@ ReplayCacheLock::get_base(const LockContext &ctx,
     }
   }
 
-  // Must be typed as SharedLock: TestLock::try_lock only waits for shared
-  // holders to drain when it sees the derived type.
   std::unique_lock<x23::SharedLock> ul(bases_lock_);
 
   // Seems dumb to double check, but x23::SharedLock doesn't support upgrades,
