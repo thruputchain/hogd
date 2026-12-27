@@ -100,7 +100,9 @@ public:
   size_t max_message_size_;
   SrvMap<SRpcService> srvmap_{};
 
+#ifdef __cpp_exceptions
   SRpcFd(UniqueFd fd);
+#endif
   SRpcFd(const SRpcFd &) = delete;
 
   template<typename... Args>
@@ -119,6 +121,8 @@ public:
 protected:
   using Xid = std::uint32_t;
 
+  struct BlockingFd {};
+  SRpcFd(UniqueFd fd, BlockingFd);
   virtual ~SRpcFd();
 
   // Enqueue a serialized call. record must be a complete RPC record
@@ -225,7 +229,10 @@ private:
       using enum accept_stat;
       typename ProcMeta::arg_type args;
       rpc_msg rmsg{.xid = callmsg_.xid};
-      try {
+#ifdef __cpp_exceptions
+      try
+#endif
+      {
         if (auto status = try_deserialize(&args, argbytes_); !status) {
           msg_set_reply_stat(&rmsg, GARBAGE_ARGS);
           if constexpr (!std::same_as<Logger, RpcNoLogger>) {
@@ -237,7 +244,9 @@ private:
           detail::make_error_record_to(&ret, rmsg);
           return ret;
         }
-      } catch (const std::exception &e) {
+      }
+#ifdef __cpp_exceptions
+      catch (const std::exception &e) {
         // Storage exceptions must not escape the noexcept input boundary.
         msg_set_reply_stat(&rmsg, SYSTEM_ERR);
         if constexpr (!std::same_as<Logger, RpcNoLogger>) {
@@ -249,6 +258,7 @@ private:
         detail::make_error_record_to(&ret, rmsg);
         return ret;
       }
+#endif
       d_.logger_.template log_server<ProcMeta>(callmsg_, args);
       auto error = [&](const auto &message) {
         msg_set_reply_stat(&rmsg, SYSTEM_ERR);
@@ -261,7 +271,10 @@ private:
         detail::make_error_record_to(&ret, rmsg);
         return ret;
       };
-      try {
+#ifdef __cpp_exceptions
+      try
+#endif
+      {
         auto res = detail::void_to_0tuple([&] {
           return std::apply(
               [&](auto &...ea) {
@@ -276,9 +289,12 @@ private:
             [[unlikely]]
           ret = error(status.error());
         return ret;
-      } catch (const std::exception &e) {
+      }
+#ifdef __cpp_exceptions
+      catch (const std::exception &e) {
         return error(e.what());
       }
+#endif
     }
   };
 };
@@ -293,9 +309,11 @@ template<typename Logger = RpcNoLogger> struct SRpcStream : public SRpcFd {
 
   Logger logger_;
 
+#ifdef __cpp_exceptions
   SRpcStream(UniqueFd fd, Logger logger = {})
     : SRpcFd(std::move(fd)), logger_(std::move(logger))
   {}
+#endif
 
   template<typename Server,
            typename VersMeta = typename std::remove_cvref_t<
@@ -334,10 +352,30 @@ template<typename Logger = RpcNoLogger> struct SRpcStream : public SRpcFd {
     SRpcStream *s_;
     const CpuSet *cpus_{};
     Configurator(SRpcStream *s) : s_(s) {}
+    Configurator(Configurator &&other)
+      : s_(std::exchange(other.s_, nullptr)), cpus_(other.cpus_)
+    {}
+    Configurator(const Configurator &) = delete;
     void set_affinity(const CpuSet *cpus) { cpus_ = cpus; }
     SRpcStream *operator->() const { return s_; }
-    ~Configurator() { s_->go(cpus_); }
+    ~Configurator()
+    {
+      if (s_)
+        s_->go(cpus_);
+    }
   };
+
+  [[nodiscard]] static std::expected<Configurator, Errno>
+  try_make(UniqueFd fd, Logger logger = {})
+  {
+    if (auto err = try_set_nodelay(fd))
+      return std::unexpected{err};
+    if (auto err = try_set_nonblock(fd, /*on=*/false))
+      return std::unexpected{err};
+    return std::expected<Configurator, Errno>{
+        std::in_place,
+        new SRpcStream(std::move(fd), std::move(logger), super::BlockingFd{})};
+  }
 
   template<typename VersMeta>
   [[nodiscard]] XdrStatus<typename VersMeta::template try_client<ClientRef>>
@@ -356,6 +394,7 @@ template<typename Logger = RpcNoLogger> struct SRpcStream : public SRpcFd {
     return try_send_call<ProcMeta>(nullptr, args...);
   }
 
+#ifdef __cpp_exceptions
   template<typename ProcMeta>
   ProcMeta::return_type send_call(const is_xdr_serializable auto &...args)
   {
@@ -377,6 +416,7 @@ template<typename Logger = RpcNoLogger> struct SRpcStream : public SRpcFd {
     }
     return *std::move(ret);
   }
+#endif
 
   // On kRpcFailed, error_reply receives the decoded rejection header.
   template<typename ProcMeta>
@@ -419,7 +459,10 @@ template<typename Logger = RpcNoLogger> struct SRpcStream : public SRpcFd {
         ret = XdrError{XdrErrorCode::kRpcFailed};
       }
       else
-        try {
+#ifdef __cpp_exceptions
+        try
+#endif
+        {
           XdrStatus<void> status;
           if constexpr (std::is_void_v<typename decltype(ret)::value_type>) {
             std::tuple<> empty;
@@ -436,13 +479,16 @@ template<typename Logger = RpcNoLogger> struct SRpcStream : public SRpcFd {
           else if constexpr (!std::is_void_v<
                                  typename decltype(ret)::value_type>)
             logger_.template log_client<ProcMeta>(*msg, *ret);
-        } catch (const std::exception &e) {
+        }
+#ifdef __cpp_exceptions
+        catch (const std::exception &e) {
           // Hand storage exceptions back to the blocked caller.
           if (logging)
             logger_.template log_client<ProcMeta>(
                 *msg, uformat("deserializion error: {}", e.what()));
           ret = XdrError{XdrErrorCode::kSystemError};
         }
+#endif
       done.release();
     });
     logger_.template log_client<ProcMeta>(msg, std::forward_as_tuple(args...));
@@ -450,21 +496,31 @@ template<typename Logger = RpcNoLogger> struct SRpcStream : public SRpcFd {
     done.acquire();
     return ret;
   }
+
+private:
+  SRpcStream(UniqueFd fd, Logger logger, super::BlockingFd ready)
+    : super(std::move(fd), ready), logger_(std::move(logger))
+  {}
 };
 
+#ifdef __cpp_exceptions
 template<typename Logger = RpcNoLogger>
 typename SRpcStream<Logger>::Configurator
 srpc_stream(int fd, Logger logger = {})
 {
-  return new SRpcStream(UniqueFd{fd}, std::move(logger));
+  auto result = SRpcStream<Logger>::try_make(UniqueFd{fd}, std::move(logger));
+  if (!result)
+    result.error().raise("srpc_stream");
+  return *std::move(result);
 }
 
 template<typename Logger = RpcLogger>
 inline SRpcStream<Logger>::Configurator
 srpc_stream_logged(int fd, int logfd = RpcLogger::default_logfd)
 {
-  return new SRpcStream<Logger>(UniqueFd{fd}, Logger(fd, logfd));
+  return srpc_stream(fd, Logger(fd, logfd));
 }
+#endif
 
 template<typename Logger>
 struct SRpcMulticlient : RefCount, PerCpuSet<RefPtr<SRpcStream<Logger>>, true> {
@@ -497,6 +553,7 @@ struct SRpcMulticlient : RefCount, PerCpuSet<RefPtr<SRpcStream<Logger>>, true> {
     return this->lookup()->template send_call<ProcMeta>(args...);
   }
 
+#ifdef __cpp_exceptions
   static ClientRef make(const struct sockaddr_storage &ss,
                         const CpuMap &map = *llc_map,
                         int logfd = RpcLogger::default_logfd)
@@ -522,6 +579,7 @@ protected:
           return ret;
         });
   }
+#endif
 };
 
 } // namespace x23

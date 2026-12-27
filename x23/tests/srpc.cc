@@ -229,6 +229,19 @@ TEST_F(Srpc, ConfiguratorsStartLoggedServerAndClient)
   server->stop();
 }
 
+TEST_F(Srpc, SetupPreservesSystemError)
+{
+  for (auto create : {+[] { auto config = srpc_stream(-1); },
+                      +[] { SRpcStream<> stream(UniqueFd{}); }}) {
+    try {
+      create();
+      FAIL() << "invalid descriptor accepted";
+    } catch (const std::system_error &error) {
+      EXPECT_EQ(error.code().value(), EBADF);
+    }
+  }
+}
+
 TEST_F(Srpc, UnloggedRoundTripAndFragmentedReads)
 {
   SocketPair sockets;

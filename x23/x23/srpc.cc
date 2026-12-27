@@ -30,12 +30,18 @@ namespace {
 using enum msg_type;
 } // namespace
 
+SRpcFd::SRpcFd(UniqueFd fd, BlockingFd)
+  : max_message_size_(default_max_message_size), fd_(std::move(fd))
+{}
+
+#ifdef __cpp_exceptions
 SRpcFd::SRpcFd(UniqueFd fd)
   : max_message_size_(default_max_message_size), fd_(std::move(fd))
 {
   set_nodelay(fd_);
   set_nonblock(fd_, false);
 }
+#endif
 
 SRpcFd::~SRpcFd()
 {
