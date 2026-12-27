@@ -39,12 +39,20 @@ gai_category()
   return (cat);
 }
 
-void
-set_nodelay(BorrowedFd fd, bool on)
+Errno
+try_set_nodelay(BorrowedFd fd, bool on)
 {
   int val = on;
   if (setsockopt(fd.get(), IPPROTO_TCP, TCP_NODELAY, &val, sizeof(int)) == -1)
-    Errno{}.raise("TCP_NODELAY");
+    return Errno{};
+  return 0;
+}
+
+void
+set_nodelay(BorrowedFd fd, bool on)
+{
+  if (auto err = try_set_nodelay(fd, on))
+    err.raise("TCP_NODELAY");
 }
 
 // Refactor env2int calls to avoid a tsan false positive
@@ -69,12 +77,13 @@ get_send_recv_buf_sizes()
 }
 #endif
 
-void
-set_cloexec(BorrowedFd fd)
+Errno
+try_set_cloexec(BorrowedFd fd)
 {
   if (int flags = fcntl(fd.get(), F_GETFD);
       flags == -1 || fcntl(fd.get(), F_SETFD, flags | FD_CLOEXEC) == -1)
-    Errno{}.raise("F_SETFD");
+    return Errno{};
+  return 0;
 }
 
 void
@@ -89,23 +98,23 @@ enable_reuseaddr_if_needed(BorrowedFd fd, std::uint16_t port)
 
 } // namespace
 
-void
-set_nonblock(BorrowedFd fd, bool on)
+Errno
+try_set_nonblock(BorrowedFd fd, bool on)
 {
   int n = fcntl(fd.get(), F_GETFL);
   if (n == -1)
-    Errno{}.raise("F_GETFL");
+    return Errno{};
   if (bool(n & O_NONBLOCK) == on)
-    return;
+    return 0;
   if (on)
     n |= O_NONBLOCK;
   else
     n &= ~O_NONBLOCK;
   if (fcntl(fd.get(), F_SETFL, n) == -1)
-    Errno{}.raise("F_SETFL");
+    return Errno{};
 #ifndef NDEBUG
   if (ignore_debug_env)
-    return;
+    return 0;
 
   if (on) {
     // For an async-IO torture test set the X23_SNDBUF and X23_RCVBUF
@@ -117,16 +126,32 @@ set_nonblock(BorrowedFd fd, bool on)
       setsockopt(fd.get(), SOL_SOCKET, SO_RCVBUF, &rcvsize, sizeof(rcvsize));
   }
 #endif // NDEBUG
+  return 0;
 }
 
 void
-enable_abortive_close(BorrowedFd fd)
+set_nonblock(BorrowedFd fd, bool on)
+{
+  if (auto err = try_set_nonblock(fd, on))
+    err.raise("set_nonblock");
+}
+
+Errno
+try_enable_abortive_close(BorrowedFd fd)
 {
   struct linger lin;
   lin.l_onoff = 1;
   lin.l_linger = 0;
   if (setsockopt(fd.get(), SOL_SOCKET, SO_LINGER, &lin, sizeof(lin)) < 0)
-    Errno{}.raise("SO_LINGER");
+    return Errno{};
+  return 0;
+}
+
+void
+enable_abortive_close(BorrowedFd fd)
+{
+  if (auto err = try_enable_abortive_close(fd))
+    err.raise("SO_LINGER");
 }
 
 namespace {
@@ -137,7 +162,8 @@ stcplisten4(std::uint16_t port, int backlog)
   UniqueFd lfd(socket(AF_INET, SOCK_STREAM, 0));
   if (!lfd)
     Errno{}.raise("socket");
-  set_cloexec(lfd);
+  if (auto err = try_set_cloexec(lfd))
+    err.raise("F_SETFD");
   enable_reuseaddr_if_needed(lfd, port);
 
   struct sockaddr_in addr;
@@ -167,7 +193,8 @@ stcplisten(std::uint16_t port, int backlog)
       return stcplisten4(port, backlog);
     Errno{}.raise("socket");
   }
-  set_cloexec(lfd);
+  if (auto err = try_set_cloexec(lfd))
+    err.raise("F_SETFD");
 
   int opt = 0;
   if (setsockopt(lfd.get(), IPPROTO_IPV6, IPV6_V6ONLY, &opt, sizeof(opt)) < 0)
@@ -235,7 +262,8 @@ try_tcplisten(const sockaddr_storage &bind_addr, int backlog)
 {
   std::expected<UniqueFd, Errno> lfd = try_stcplisten(bind_addr, backlog);
   if (lfd)
-    set_nonblock(*lfd);
+    if (auto err = try_set_nonblock(*lfd))
+      return err;
   return lfd;
 }
 
@@ -247,7 +275,10 @@ cloexec_stream_socket(int family)
 #else  // !SOCK_CLOEXEC
   UniqueFd fd(socket(family, SOCK_STREAM, 0));
   if (fd)
-    set_cloexec(fd);
+    if (auto err = try_set_cloexec(fd)) {
+      fd.reset();
+      errno = err.raw_code();
+    }
   return fd;
 #endif // !SOCK_CLOEXEC
 }

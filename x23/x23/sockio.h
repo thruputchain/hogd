@@ -39,20 +39,23 @@ private:
 };
 
 // Set or clear the TCP nodelay flag
+[[nodiscard]] Errno try_set_nodelay(BorrowedFd fd, bool on = true);
 void set_nodelay(BorrowedFd fd, bool on = true);
 
 // Set (on) or clear (!on) the O_NONBLOCK flag on a file descriptor
+[[nodiscard]] Errno try_set_nonblock(BorrowedFd fd, bool on = true);
 void set_nonblock(BorrowedFd fd, bool on = true);
 
 // Create a SOCK_STREAM socket with the close-on-exec flag set.  Uses
 // SOCK_CLOEXEC where available; otherwise (e.g., macOS) sets
 // FD_CLOEXEC with fcntl after socket creation.  Returns a null
-// UniqueFd with errno set if socket creation fails.
+// UniqueFd with errno set on failure.
 UniqueFd cloexec_stream_socket(int family);
 
 // After calling this function, closing fd (which must be a TCP
 // socket) will send a RST segment instead of a FIN segment, thereby
 // avoiding TIME_WAIT on the active closer.
+[[nodiscard]] Errno try_enable_abortive_close(BorrowedFd fd);
 void enable_abortive_close(BorrowedFd fd);
 
 // Listen on a TCP port on any IP address (allowing IPv4 and IPv6).
