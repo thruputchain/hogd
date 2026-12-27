@@ -433,8 +433,7 @@ protected:
   std::atomic<unsigned> nclients_{0};
   SrvMap<RpcService> srvmap_;
 
-  struct NonblockingFd {};
-  RpcStreamImpl(CoroPoll &cp, UniqueFd fd, NonblockingFd);
+  RpcStreamImpl(CoroPoll &cp, UniqueFd fd);
   virtual ~RpcStreamImpl();
   [[nodiscard, gnu::always_inline]] XdrStatus<std::uint32_t>
   gen_call_xid(Awaitable<RecordRef> &a)
@@ -688,8 +687,7 @@ struct RpcStream : public detail::RpcStreamImpl {
     if (auto err = try_set_nonblock(fd))
       return std::unexpected{err};
     return std::expected<Configurator, Errno>{
-        std::in_place, *new RpcStream(cp, std::move(fd), std::move(logger),
-                                      super::NonblockingFd{})};
+        std::in_place, *new RpcStream(cp, std::move(fd), std::move(logger))};
   }
 
 #ifdef __cpp_exceptions
@@ -706,9 +704,8 @@ struct RpcStream : public detail::RpcStreamImpl {
   void log_message(std::string msg) override { logger_.log_message("{}", msg); }
 
 private:
-  RpcStream(CoroPoll &cp, UniqueFd fd, Logger logger,
-            super::NonblockingFd ready)
-    : super(cp, std::move(fd), ready), logger_(std::move(logger))
+  RpcStream(CoroPoll &cp, UniqueFd fd, Logger logger)
+    : super(cp, std::move(fd)), logger_(std::move(logger))
   {}
 };
 

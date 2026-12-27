@@ -166,7 +166,7 @@ struct HostPort {
   [[nodiscard]] Errno try_assign(const sockaddr_storage &ss);
 
   // Parse a joined HostPort, returns false if it fails to parse.
-  bool parse(std::string_view s);
+  [[nodiscard]] bool parse(std::string_view s);
 
   // Join host and port with a colon (putting brackets around an IPv6
   // host address).
@@ -175,8 +175,10 @@ struct HostPort {
   // Convert to socket address.  If dns is true, will use domain name
   // system to resolve host names and might block.  Otherwise, if dns
   // is false, the host must be numeric.
-  std::expected<sockaddr_storage, GaiError> to_addr(bool dns = false);
-  std::expected<sockaddr_storage, GaiError> to_addr(bool dns) const;
+  [[nodiscard]] std::expected<sockaddr_storage, GaiError>
+  to_addr(bool dns = false);
+  [[nodiscard]] std::expected<sockaddr_storage, GaiError>
+  to_addr(bool dns) const;
 };
 
 [[nodiscard]] Errno try_show_addr_to(Str *out, const sockaddr *sa);
@@ -213,14 +215,12 @@ namespace x23 {
 // Create a TCP connection.  You can bind the socket or make the file
 // descriptor non-blocking in prep_fd.
 //
-// The sockaddr_storage overload reports failure through std::expected and
-// does not throw.  The host/port overload resolves the address first and
-// throws on failure: the GaiError from address resolution, or the connect
-// error re-raised as a std::system_error.
-std::expected<UniqueFd, Errno>
+// Returns connection errors through std::expected.  The host/port overload
+// also returns GaiError on address resolution failure.
+[[nodiscard]] std::expected<UniqueFd, Errno>
 tcpconnect(const sockaddr_storage &ss,
            std::function<void(int)> prep_fd = nullptr);
-inline std::expected<UniqueFd, MultiError<Errno, GaiError>>
+[[nodiscard]] inline std::expected<UniqueFd, MultiError<Errno, GaiError>>
 tcpconnect(auto host, auto port, std::function<void(int)> prep_fd = nullptr)
     requires requires { HostPort{std::move(host), std::move(port)}; }
 {
