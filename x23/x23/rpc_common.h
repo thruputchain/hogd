@@ -9,6 +9,7 @@
 #include <compare>
 #include <concepts>
 #include <cstdint>
+#include <expected>
 #include <format>
 #include <map>
 #include <memory>
@@ -241,6 +242,23 @@ struct RpcLogger {
     : logfd_(logfd), peername_(std::move(peername))
   {}
   RpcLogger(int peerfd, int logfd = default_logfd) noexcept;
+
+  template<typename Logger>
+  [[nodiscard]] static std::expected<Logger, Errno> try_make(int peerfd,
+                                                             int logfd)
+  {
+    if constexpr (requires(Logger &logger) {
+                    { logger.try_assign(peerfd, logfd) } -> std::same_as<Errno>;
+                  }) {
+      Logger logger;
+      if (auto err = logger.try_assign(peerfd, logfd))
+        return err;
+      return logger;
+    }
+    else
+      return Logger{peerfd, logfd};
+  }
+
   bool active() const { return logfd_ >= 0; }
 
   template<typename Meta>

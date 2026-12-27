@@ -580,20 +580,7 @@ struct SRpcMulticlient : RefCount, PerCpuSet<RefPtr<SRpcStream<Logger>>, true> {
           auto conn = tcpconnect(ss);
           if (!conn)
             return conn.error();
-          auto logger = [&]() -> std::expected<Logger, Errno> {
-            if constexpr (requires(Logger &l) {
-                            {
-                              l.try_assign(conn->get(), logfd)
-                            } -> std::same_as<Errno>;
-                          }) {
-              Logger value;
-              if (auto err = value.try_assign(conn->get(), logfd))
-                return err;
-              return value;
-            }
-            else
-              return Logger{conn->get(), logfd};
-          }();
+          auto logger = RpcLogger::try_make<Logger>(conn->get(), logfd);
           if (!logger)
             return logger.error();
           auto config = SRpcStream<Logger>::try_make(*std::move(conn),
