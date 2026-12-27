@@ -79,7 +79,9 @@ public:
 // will all run.  However, signal_cb does not compose with other uses
 // of the signal or sigaction system call--it assumes it is the only
 // software installing a handler for any signals it is managing.
+#ifdef __cpp_exceptions
 RawSignalCbHandle signal_cb(int signal, std::function<void()> cb);
+#endif
 [[nodiscard]] std::expected<RawSignalCbHandle, Errno>
 try_signal_cb(int signal, std::function<void()> cb);
 

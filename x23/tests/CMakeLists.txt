@@ -134,8 +134,27 @@ add_x23_test(event_setup_no_exceptions)
 target_compile_options(test_event_setup_no_exceptions PRIVATE -fno-exceptions)
 target_sources(test_event_setup_no_exceptions PRIVATE
   ${X23_SOURCE_DIR}/x23/event.cc
+  ${X23_SOURCE_DIR}/x23/event_impl.cc
+  ${X23_SOURCE_DIR}/x23/signal.cc
   ${X23_SOURCE_DIR}/x23/threadpool.cc)
 set_tests_properties(event_setup_no_exceptions PROPERTIES TIMEOUT 30)
+add_x23_gtest(poll_status)
+if(TARGET test_poll_status)
+  target_compile_options(test_poll_status PRIVATE -fno-exceptions)
+  target_sources(test_poll_status PRIVATE
+    ${X23_SOURCE_DIR}/x23/event.cc
+    ${X23_SOURCE_DIR}/x23/event_impl.cc
+    ${X23_SOURCE_DIR}/x23/signal.cc
+    ${X23_SOURCE_DIR}/x23/threadpool.cc)
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    if(USE_EPOLL)
+      target_link_options(test_poll_status PRIVATE -Wl,--wrap=epoll_wait)
+    else()
+      target_link_options(test_poll_status PRIVATE -Wl,--wrap=poll)
+    endif()
+  endif()
+  set_tests_properties(poll_status PROPERTIES TIMEOUT 30)
+endif()
 if(GOOGLETEST_PATH AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
   add_x23_gtest(event_setup)
   target_link_libraries(test_event_setup ${CMAKE_DL_LIBS})

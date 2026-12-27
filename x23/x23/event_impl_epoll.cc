@@ -263,15 +263,15 @@ CoroPollImpl::get_rw(BorrowedFd fd)
   return ret;
 }
 
-void
-CoroPollImpl::check(int timeout)
+Errno
+CoroPollImpl::try_check(int timeout)
 {
   std::array<struct epoll_event, 128> evs;
   int n = epoll_wait(epollfd_.get(), evs.data(), evs.size(), timeout);
   if (n == -1) {
     if (errno == EINTR)
-      return;
-    Errno{}.raise("epoll_wait failed");
+      return 0;
+    return Errno{};
   }
 
   auto lk = resize_lock_.hold_shared();
@@ -306,6 +306,7 @@ CoroPollImpl::check(int timeout)
   lk.reset();
 
   pool_.go(std::move(coroqueue));
+  return 0;
 }
 
 void

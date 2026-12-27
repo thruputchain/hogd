@@ -84,8 +84,8 @@ CoroPollImpl::get_rw(BorrowedFd fd)
   return {f.reader(), f.writer()};
 }
 
-void
-CoroPollImpl::check(int timeout)
+Errno
+CoroPollImpl::try_check(int timeout)
 {
   std::vector<struct pollfd> pollfds;
   {
@@ -104,15 +104,15 @@ CoroPollImpl::check(int timeout)
   int n = poll(pollfds.data(), pollfds.size(), timeout);
   if (n <= 0) {
     if (n < 0 && errno != EINTR)
-      Errno{}.raise("poll");
-    return;
+      return Errno{};
+    return 0;
   }
   if (pollfds[0].revents) {
     char buf[64];
     while (::read(selfpipe_[0].get(), &buf, sizeof(buf)) == sizeof(buf))
       ;
     if (!--n)
-      return;
+      return 0;
   }
 
   auto ptr = state_.take();
@@ -132,6 +132,7 @@ CoroPollImpl::check(int timeout)
   }
   ptr.reset();
   pool_.go(std::move(cbs));
+  return 0;
 }
 
 int

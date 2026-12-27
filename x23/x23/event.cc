@@ -91,6 +91,13 @@ WriteBuffer::Service::worker(Service self)
 } // namespace detail
 
 #ifdef __cpp_exceptions
+void
+detail::CoroPollImpl::check(int timeout)
+{
+  if (auto err = try_check(timeout))
+    err.raise("CoroPoll::check");
+}
+
 CoroPoll::CoroPoll(ThreadPool &pool) : CoroPoll(pool, no_loop_thread{})
 {
   pollthread_ = std::thread(&CoroPoll::loop, this);
@@ -150,7 +157,8 @@ void
 CoroPoll::loop()
 {
   while (!time_to_stop())
-    check();
+    if (auto err = try_check()) [[unlikely]]
+      panic("CoroPoll::check: {}", err);
 }
 
 Async<std::expected<size_t, Errno>>

@@ -176,6 +176,7 @@ try_signal_cb(int sig, std::function<void()> cb)
   return RawSignalCbHandle(&it->second.deleted);
 }
 
+#ifdef __cpp_exceptions
 RawSignalCbHandle
 signal_cb(int sig, std::function<void()> cb)
 {
@@ -184,6 +185,7 @@ signal_cb(int sig, std::function<void()> cb)
     result.error().raise("signal_cb({})", sig);
   return *std::move(result);
 }
+#endif
 
 void
 RawSignalCbHandle::cancel()
