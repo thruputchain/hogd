@@ -405,61 +405,6 @@ TEST_F(Srpc, CheckedCallLengthFailuresDoNotWriteRequests)
   EXPECT_EQ(errno, EAGAIN);
 }
 
-TEST_F(Srpc, CheckedArgumentConversions)
-{
-  struct Server {
-    using rpc_service = bounded_args_v1;
-    bounded_string echo(bounded_string value) { return value; }
-    void consume(bounded_string, bounded_string) {}
-    int32_t number(int32_t value) { return value; }
-  };
-  SocketPair sockets;
-  UniqueFd log(open("/dev/null", O_WRONLY | O_CLOEXEC));
-  ASSERT_TRUE(log);
-  RefPtr stream(*new SRpcStream<RpcLogger>(std::move(sockets.stream),
-                                           RpcLogger{-1, log.get()}));
-  auto client = stream->try_client(bounded_args_v1{});
-  const char *too_long = "0123456789abcdefg";
-  auto result = client.echo(too_long);
-  ASSERT_FALSE(result);
-  EXPECT_EQ(result.error(), XdrErrorCode::kLengthExceeded);
-  auto first = client.consume(too_long, "ok");
-  ASSERT_FALSE(first);
-  EXPECT_EQ(first.error(), XdrErrorCode::kLengthExceeded);
-  auto second = client.consume("ok", too_long);
-  ASSERT_FALSE(second);
-  EXPECT_EQ(second.error(), XdrErrorCode::kLengthExceeded);
-  auto throwing = stream->client(bounded_args_v1{});
-  EXPECT_THROW(throwing.echo(too_long), XdrLengthError);
-  char byte;
-  EXPECT_EQ(recv(sockets.peer.get(), &byte, 1, MSG_DONTWAIT), -1);
-  EXPECT_EQ(errno, EAGAIN);
-
-  RefPtr server(*new SRpcStream<>(std::move(sockets.peer)));
-  server->server(std::make_unique<Server>());
-  server->go();
-  stream->go();
-  rpc_msg error_reply;
-  bounded_args_v1::try_client<decltype(client.__send_call), rpc_msg *>
-      with_header{client.__send_call};
-  result = with_header.echo("0123456789abcdef", &error_reply);
-  ASSERT_TRUE(result);
-  EXPECT_EQ(*result, bounded_string{"0123456789abcdef"});
-  bounded_string value{"typed"};
-  result = client.echo(value);
-  ASSERT_TRUE(result);
-  EXPECT_EQ(*result, value);
-  result = client.echo(std::as_const(value));
-  ASSERT_TRUE(result);
-  EXPECT_EQ(*result, value);
-  auto number = client.number(int16_t{123});
-  ASSERT_TRUE(number);
-  EXPECT_EQ(*number, 123);
-  EXPECT_TRUE(client.consume("", "ok"));
-  stream->stop();
-  server->stop();
-}
-
 TEST_F(Srpc, ReplyAllocationFailureIsTranslatedToXdrException)
 {
   SocketPair sockets;
@@ -663,4 +608,51 @@ TEST_F(Srpc, MulticlientUsesConfiguredCpuBuckets)
   connect_error = ECONNREFUSED;
   EXPECT_THROW(SRpcMulticlient<RpcNoLogger>::make(address, map),
                std::system_error);
+}
+
+TEST_F(Srpc, CheckedTypedArguments)
+{
+  struct Server {
+    using rpc_service = bounded_args_v1;
+    bounded_string echo(bounded_string value) { return value; }
+    void consume(bounded_string, bounded_string) {}
+    int32_t number(int32_t value) { return value; }
+  };
+  SocketPair sockets;
+  UniqueFd log(open("/dev/null", O_WRONLY | O_CLOEXEC));
+  ASSERT_TRUE(log);
+  RefPtr stream(*new SRpcStream<RpcLogger>(std::move(sockets.stream),
+                                           RpcLogger{-1, log.get()}));
+  auto client = stream->try_client(bounded_args_v1{});
+  const char *too_long = "0123456789abcdefg";
+  auto throwing = stream->client(bounded_args_v1{});
+  EXPECT_THROW(throwing.echo(too_long), XdrLengthError);
+  char byte;
+  EXPECT_EQ(recv(sockets.peer.get(), &byte, 1, MSG_DONTWAIT), -1);
+  EXPECT_EQ(errno, EAGAIN);
+
+  RefPtr server(*new SRpcStream<>(std::move(sockets.peer)));
+  server->server(std::make_unique<Server>());
+  server->go();
+  stream->go();
+  rpc_msg error_reply;
+  bounded_args_v1::try_client<decltype(client.__send_call), rpc_msg *>
+      with_header{client.__send_call};
+  auto result =
+      with_header.echo(bounded_string{"0123456789abcdef"}, &error_reply);
+  ASSERT_TRUE(result);
+  EXPECT_EQ(*result, bounded_string{"0123456789abcdef"});
+  bounded_string value{"typed"};
+  result = client.echo(value);
+  ASSERT_TRUE(result);
+  EXPECT_EQ(*result, value);
+  result = client.echo(std::as_const(value));
+  ASSERT_TRUE(result);
+  EXPECT_EQ(*result, value);
+  auto number = client.number(int32_t{123});
+  ASSERT_TRUE(number);
+  EXPECT_EQ(*number, 123);
+  EXPECT_TRUE(client.consume(bounded_string{}, bounded_string{"ok"}));
+  stream->stop();
+  server->stop();
 }

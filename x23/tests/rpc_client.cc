@@ -266,7 +266,40 @@ TEST(RpcClient, CheckedLengthFailuresDoNotWriteRequests)
   stream->fail();
 }
 
-TEST(RpcClient, CheckedArgumentConversions)
+TEST(RpcClient, CheckedArgumentsRequireSerializationEquivalentTypes)
+{
+  struct ConvertsToString {
+    operator bounded_string() const { return {}; }
+  };
+  auto check = []<typename Client>() {
+    static_assert(requires(Client &c, bounded_string &s) {
+      c.echo(s);
+      c.echo(std::as_const(s));
+      c.echo(std::move(s));
+      c.consume(s, s);
+      c.number(int32_t{123});
+    });
+    static_assert(!requires(Client &c, const char *s) { c.echo(s); });
+    static_assert(!requires(Client &c, char *s) { c.echo(s); });
+    static_assert(!requires(Client &c) { c.echo("literal"); });
+    static_assert(!requires(Client &c, ConvertsToString s) { c.echo(s); });
+    static_assert(
+        !requires(Client &c, bounded_string &s) { c.consume("literal", s); });
+    static_assert(
+        !requires(Client &c, bounded_string &s) { c.consume(s, "literal"); });
+    static_assert(!requires(Client &c) { c.number(int16_t{123}); });
+  };
+  check.template
+  operator()<bounded_args_v1::try_client<RpcStream<>::ClientRef>>();
+  check.template
+  operator()<bounded_args_v1::try_client<SRpcStream<>::ClientRef>>();
+  check.template operator()<
+      bounded_args_v1::try_client<RpcMulticlient<RpcNoLogger>::ClientRef>>();
+  check.template operator()<
+      bounded_args_v1::try_client<SRpcMulticlient<RpcNoLogger>::ClientRef>>();
+}
+
+TEST(RpcClient, CheckedTypedArguments)
 {
   struct Server {
     using rpc_service = bounded_args_v1;
@@ -284,15 +317,6 @@ TEST(RpcClient, CheckedArgumentConversions)
   auto stream = rpc_stream_logged(cp, fds[0], log.get());
   auto client = stream->try_client(bounded_args_v1{});
   const char *too_long = "0123456789abcdefg";
-  auto result = client.echo(too_long)();
-  ASSERT_FALSE(result);
-  EXPECT_EQ(result.error(), XdrErrorCode::kLengthExceeded);
-  auto first = client.consume(too_long, "ok")();
-  ASSERT_FALSE(first);
-  EXPECT_EQ(first.error(), XdrErrorCode::kLengthExceeded);
-  auto second = client.consume("ok", too_long)();
-  ASSERT_FALSE(second);
-  EXPECT_EQ(second.error(), XdrErrorCode::kLengthExceeded);
   auto throwing = stream->client(bounded_args_v1{});
   EXPECT_THROW(throwing.echo(too_long)(), XdrLengthError);
   char byte;
@@ -305,7 +329,8 @@ TEST(RpcClient, CheckedArgumentConversions)
   rpc_msg error_reply;
   bounded_args_v1::try_client<decltype(client.__send_call), rpc_msg *>
       with_header{client.__send_call};
-  result = with_header.echo("0123456789abcdef", &error_reply)();
+  auto result =
+      with_header.echo(bounded_string{"0123456789abcdef"}, &error_reply)();
   ASSERT_TRUE(result);
   EXPECT_EQ(*result, bounded_string{"0123456789abcdef"});
   bounded_string value{"typed"};
@@ -315,10 +340,10 @@ TEST(RpcClient, CheckedArgumentConversions)
   result = client.echo(std::as_const(value))();
   ASSERT_TRUE(result);
   EXPECT_EQ(*result, value);
-  auto number = client.number(int16_t{123})();
+  auto number = client.number(int32_t{123})();
   ASSERT_TRUE(number);
   EXPECT_EQ(*number, 123);
-  EXPECT_TRUE(client.consume("", "ok")());
+  EXPECT_TRUE(client.consume(bounded_string{}, bounded_string{"ok"})());
   stream->fail();
   server->fail();
 }

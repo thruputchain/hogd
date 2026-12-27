@@ -897,22 +897,6 @@ struct serialize_equiv<Ptr<X>, XdrSharedPtr<X>> : std::true_type {};
 template<typename T, typename X>
 concept satisfies_rpc_arg = serializes_like<T, X> || std::convertible_to<T, X>;
 
-namespace detail {
-
-template<typename X, typename T>
-bool
-rpc_arg_fits(const T &t)
-{
-  if constexpr (is_xdr_cat<X, XdrCategory::kString> &&
-                (std::is_pointer_v<T> || std::is_array_v<T>) &&
-                std::convertible_to<const T &, const char *>)
-    return std::strlen(t) <= X::max_size();
-  else
-    return true;
-}
-
-} // namespace detail
-
 // Convert arguments that need to be converted to RPC type X.  Note
 // the result will have reference semantics, so should not be used
 // after the arguments are destroyed.  Specifically:
