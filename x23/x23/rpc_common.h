@@ -432,6 +432,26 @@ struct RpcTraceMode {
   Mode mode{kNone};
   int fd{-1};
 
+  [[nodiscard]] auto try_with_logger(BorrowedFd peerfd, auto fn)
+      -> std::invoke_result_t<decltype(fn), RpcNoLogger>
+      requires std::convertible_to<
+          Errno, std::invoke_result_t<decltype(fn), RpcNoLogger>>
+  {
+    switch (mode) {
+    case kTrace:
+      return std::invoke(std::move(fn), RpcLogger{peerfd.get(), fd});
+    case kCsv:
+    {
+      RpcCsvLogger logger;
+      if (auto err = logger.try_assign(peerfd.get(), fd))
+        return err;
+      return std::invoke(std::move(fn), std::move(logger));
+    }
+    default:
+      return std::invoke(std::move(fn), RpcNoLogger{peerfd.get(), fd});
+    }
+  }
+
 #ifdef __cpp_exceptions
   decltype(auto) with_logger(BorrowedFd peerfd, auto fn)
       requires std::invocable<decltype(fn), RpcNoLogger>
