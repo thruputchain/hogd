@@ -46,6 +46,7 @@ add_library(base_test_objects OBJECT
   perthread_test.cc
   rc_bytes_test.cc
   rc_test.cc
+  rpc_client_test.cc
   status_test.cc
   string_test.cc
   thread_checked_mutex_test.cc
@@ -75,6 +76,9 @@ target_link_libraries(
   hogd
   GTest::gtest
 )
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  target_link_options(base_test PRIVATE -Wl,--wrap=connect)
+endif()
 hogd_discover_tests(base_test)
 
 if(BUILD_BENCHMARKS AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
