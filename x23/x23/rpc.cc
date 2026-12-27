@@ -86,15 +86,6 @@ RecvBuf::make_room(size_t more)
   wpos_ = n;
 }
 
-XdrStatus<std::uint32_t>
-RpcStreamImpl::gen_call_xid(Awaitable<RecordRef> &a)
-{
-  auto cs = cstate_.take();
-  if (ss_.stop_requested())
-    return XdrError{XdrErrorCode::kConnectionClosed};
-  return cs->xidmap_.insert(a);
-}
-
 Detached
 RpcStreamImpl::reader(SLOC_ARG0)
 {

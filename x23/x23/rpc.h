@@ -423,7 +423,14 @@ protected:
 
   RpcStreamImpl(CoroPoll &cp, UniqueFd fd);
   virtual ~RpcStreamImpl();
-  [[nodiscard]] XdrStatus<std::uint32_t> gen_call_xid(Awaitable<RecordRef> &);
+  [[nodiscard, gnu::always_inline]] XdrStatus<std::uint32_t>
+  gen_call_xid(Awaitable<RecordRef> &a)
+  {
+    auto cs = cstate_.take();
+    if (ss_.stop_requested()) [[unlikely]]
+      return XdrError{XdrErrorCode::kConnectionClosed};
+    return cs->xidmap_.insert(a);
+  }
   Detached reader(SLOC_DECL0);
   virtual void log_message(std::string msg) = 0;
 
@@ -560,7 +567,7 @@ struct RpcStream : public detail::RpcStreamImpl {
     // Register the call only after serialization succeeds.
     Awaitable<detail::RecordRef> a;
     auto xid = gen_call_xid(a);
-    if (!xid)
+    if (!xid) [[unlikely]]
       co_return xid.error();
     putbe(record.data() + 4, msg.xid = *xid);
 
