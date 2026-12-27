@@ -23,6 +23,16 @@
 using namespace x23;
 using namespace std::chrono;
 
+struct DataView {
+  const Data &data;
+  friend void xdr_serialize(auto &serializer, const DataView &view)
+  {
+    serializer(BufView(view.data));
+  }
+};
+
+template<> struct x23::serialize_equiv<Data, DataView> : std::true_type {};
+
 namespace {
 
 enum class Fault { kNone, kConnect, kNoDelay, kLogger, kStream };
@@ -305,6 +315,34 @@ TYPED_TEST(MulticlientStatus, CheckedFactoryServesEveryCpuBucket)
   auto result = this->make();
   ASSERT_TRUE(result);
   this->verify(*result);
+}
+
+TYPED_TEST(MulticlientStatus, SerializesCustomArgumentViews)
+{
+  this->serve();
+  auto result = this->make();
+  ASSERT_TRUE(result);
+  Data payload{1, 2, 3};
+  DataView view{payload};
+  auto client = (*result)->try_client(blank_rpc_v1{});
+  auto reply = [&] {
+    if constexpr (TypeParam::kSync)
+      return client.echo(view);
+    else
+      return client.echo(view)();
+  }();
+  ASSERT_TRUE(reply);
+  EXPECT_EQ(*reply, payload);
+#ifdef __cpp_exceptions
+  auto throwing_client = (*result)->client(blank_rpc_v1{});
+  auto value = [&] {
+    if constexpr (TypeParam::kSync)
+      return throwing_client.echo(view);
+    else
+      return throwing_client.echo(view)();
+  }();
+  EXPECT_EQ(value, payload);
+#endif
 }
 
 TYPED_TEST(MulticlientStatus, InvalidMessageLimitFailsBeforeConnecting)
