@@ -325,6 +325,16 @@ if(BUILD_FUZZERS)
   target_link_options(fuzz_deserialize PRIVATE -fsanitize=fuzzer,address -nostdlib++ -lc++ -lstdc++)
 endif()
 
+add_x23_gtest(rpc_server_status)
+if(TARGET test_rpc_server_status)
+  set_tests_properties(rpc_server_status PROPERTIES TIMEOUT 60)
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_link_options(test_rpc_server_status PRIVATE
+      -Wl,--wrap=getpeername -Wl,--wrap=getsockname -Wl,--wrap=setsockopt
+      -Wl,--wrap=fcntl -Wl,--wrap=listen)
+  endif()
+endif()
+
 add_custom_target(build_tests DEPENDS ${TEST_EXECUTABLES})
 
 add_test(NAME compiler

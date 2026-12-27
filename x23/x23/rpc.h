@@ -824,6 +824,8 @@ rpc_stream_logged(CoroPoll &cp, int fd, int logfd = RpcLogger::default_logfd)
   return RpcStream<Logger>::make(cp, UniqueFd{fd}, Logger(fd, logfd));
 }
 
+#endif
+
 inline void
 start_listening(CoroPoll &cp, UniqueFd &lfd, auto cb)
 {
@@ -831,10 +833,17 @@ start_listening(CoroPoll &cp, UniqueFd &lfd, auto cb)
    cb = std::move(cb)](this auto /*copy*/) -> Detached {
     Defer _resetfd{[&lfd, &cp] { cp.reset(lfd); }};
     while (auto c = co_await (cp.accept(lfd))) {
-      server_trace().with_logger(*c, [&](auto logger) {
-        std::invoke(cb, RpcStream<decltype(logger)>::make(cp, UniqueFd{*c},
-                                                          std::move(logger)));
+      UniqueFd fd{*c};
+      auto err = server_trace().try_with_logger(fd, [&](auto logger) -> Errno {
+        auto stream = RpcStream<decltype(logger)>::try_make(cp, std::move(fd),
+                                                            std::move(logger));
+        if (!stream)
+          return stream.error();
+        std::invoke(cb, *std::move(stream));
+        return 0;
       });
+      if (err) [[unlikely]]
+        debug("start_listening: {}", err);
     }
   }();
 }
@@ -856,19 +865,95 @@ start_listening(CoroPoll &cp, UniqueFd &lfd, auto cb)
 //   // ...
 //   // later on to shut down server
 //   cp.poison(fd);
-std::pair<uint16_t, BorrowedFd>
-tcp_rpc_server(CoroPoll &cp, uint16_t port, auto cb, int backlog = -1)
+[[nodiscard]] std::expected<std::pair<uint16_t, BorrowedFd>, Errno>
+try_tcp_rpc_server(CoroPoll &cp, uint16_t port, auto cb, int backlog = -1)
     requires std::invocable<decltype(cb), RpcStream<RpcNoLogger>::Configurator>
 {
   if (backlog < 0)
     backlog = 5 + cp.pool_.nthreads_;
-  auto lfd = tcplisten(port, backlog);
-  int rawfd = lfd.get();
-  if (port == 0)
-    port = get_port(local_addr(lfd));
-
-  start_listening(cp, lfd, std::move(cb));
+  auto lfd = try_tcplisten(port, backlog);
+  if (!lfd)
+    return lfd.error();
+  if (port == 0) {
+    sockaddr_storage bound;
+    if (auto err = try_local_addr_to(&bound, *lfd))
+      return err;
+    auto actual = try_get_port(bound);
+    if (!actual)
+      return actual.error();
+    port = *actual;
+  }
+  BorrowedFd rawfd = *lfd;
+  start_listening(cp, *lfd, std::move(cb));
   return std::pair{port, rawfd};
+}
+
+[[nodiscard]] std::expected<std::pair<uint16_t, BorrowedFd>, Errno>
+try_tcp_rpc_server(CoroPoll &cp, const sockaddr_storage &bind_addr, auto cb,
+                   int backlog = -1)
+    requires std::invocable<decltype(cb), RpcStream<RpcNoLogger>::Configurator>
+{
+  if (backlog < 0)
+    backlog = 5 + cp.pool_.nthreads_;
+  auto lfd = try_tcplisten(bind_addr, backlog);
+  if (!lfd)
+    return lfd.error();
+  sockaddr_storage bound;
+  if (auto err = try_local_addr_to(&bound, *lfd))
+    return err;
+  auto port = try_get_port(bound);
+  if (!port)
+    return port.error();
+  BorrowedFd rawfd = *lfd;
+  start_listening(cp, *lfd, std::move(cb));
+  return std::pair{*port, rawfd};
+}
+
+// Returns setup errors, otherwise waits until the listener stops.
+[[nodiscard]] Errno
+try_tcp_rpc_server_wait(CoroPoll &cp, uint16_t port, auto cb, int backlog = -1)
+    requires std::invocable<decltype(cb), RpcStream<RpcNoLogger>::Configurator>
+{
+  DestroyInhibit di;
+  auto result = try_tcp_rpc_server(
+      cp, port,
+      [cb = std::move(cb), _di = RefPtr(di)](auto configurator) {
+        std::invoke(cb, std::move(configurator));
+      },
+      backlog);
+  if (!result)
+    return result.error();
+  di.destroy_wait();
+  return 0;
+}
+
+[[nodiscard]] Errno
+try_tcp_rpc_server_wait(CoroPoll &cp, const sockaddr_storage &bind_addr,
+                        auto cb, int backlog = -1)
+    requires std::invocable<decltype(cb), RpcStream<RpcNoLogger>::Configurator>
+{
+  DestroyInhibit di;
+  auto result = try_tcp_rpc_server(
+      cp, bind_addr,
+      [cb = std::move(cb), _di = RefPtr(di)](auto configurator) {
+        std::invoke(cb, std::move(configurator));
+      },
+      backlog);
+  if (!result)
+    return result.error();
+  di.destroy_wait();
+  return 0;
+}
+
+#ifdef __cpp_exceptions
+std::pair<uint16_t, BorrowedFd>
+tcp_rpc_server(CoroPoll &cp, uint16_t port, auto cb, int backlog = -1)
+    requires std::invocable<decltype(cb), RpcStream<RpcNoLogger>::Configurator>
+{
+  auto result = try_tcp_rpc_server(cp, port, std::move(cb), backlog);
+  if (!result)
+    result.error().raise("tcp_rpc_server");
+  return *result;
 }
 
 std::pair<uint16_t, BorrowedFd>
@@ -876,30 +961,19 @@ tcp_rpc_server(CoroPoll &cp, const sockaddr_storage &bind_addr, auto cb,
                int backlog = -1)
     requires std::invocable<decltype(cb), RpcStream<RpcNoLogger>::Configurator>
 {
-  if (backlog < 0)
-    backlog = 5 + cp.pool_.nthreads_;
-  auto lfd = tcplisten(bind_addr, backlog);
-  int rawfd = lfd.get();
-  uint16_t port = get_port(local_addr(lfd));
-
-  start_listening(cp, lfd, std::move(cb));
-  return std::pair{port, rawfd};
+  auto result = try_tcp_rpc_server(cp, bind_addr, std::move(cb), backlog);
+  if (!result)
+    result.error().raise("tcp_rpc_server");
+  return *result;
 }
 
-// Similar to tcp_rpc_server, but doesn't return unless/until accept
-// returns an error or the CoroPoll is destroyed.
+// Similar to tcp_rpc_server, but waits until the listener stops.
 void
 tcp_rpc_server_wait(CoroPoll &cp, uint16_t port, auto cb, int backlog = -1)
     requires std::invocable<decltype(cb), RpcStream<RpcNoLogger>::Configurator>
 {
-  DestroyInhibit di;
-  tcp_rpc_server(
-      cp, port,
-      [cb = std::move(cb), _di = RefPtr(di)](auto configurator) {
-        std::invoke(cb, std::move(configurator));
-      },
-      backlog);
-  di.destroy_wait();
+  if (auto err = try_tcp_rpc_server_wait(cp, port, std::move(cb), backlog))
+    err.raise("tcp_rpc_server_wait");
 }
 
 void
@@ -907,16 +981,9 @@ tcp_rpc_server_wait(CoroPoll &cp, const sockaddr_storage &bind_addr, auto cb,
                     int backlog = -1)
     requires std::invocable<decltype(cb), RpcStream<RpcNoLogger>::Configurator>
 {
-  DestroyInhibit di;
-  tcp_rpc_server(
-      cp, bind_addr,
-      [cb = std::move(cb), _di = RefPtr(di)](auto configurator) {
-        std::invoke(cb, std::move(configurator));
-      },
-      backlog);
-  di.destroy_wait();
+  if (auto err = try_tcp_rpc_server_wait(cp, bind_addr, std::move(cb), backlog))
+    err.raise("tcp_rpc_server_wait");
 }
-
 #endif
 
 } // namespace x23
