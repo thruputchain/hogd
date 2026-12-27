@@ -204,7 +204,9 @@ public:
   const size_t nthreads_;
   const size_t nqueues_;
 
+#ifdef __cpp_exceptions
   ThreadPool(size_t nthreads = nproc());
+#endif
   [[nodiscard]] static std::expected<std::unique_ptr<ThreadPool>, Errno>
   try_make(size_t nthreads = nproc());
   // Stop independent producers before destruction.  Waits for async()

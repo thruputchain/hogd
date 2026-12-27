@@ -2,6 +2,7 @@
 #include <concepts>
 #include <cstdarg>
 #include <cstdint>
+#include <memory>
 #include <utility>
 
 #include <fcntl.h>
@@ -19,6 +20,8 @@ using namespace x23;
 #error This test requires exceptions to be disabled.
 #endif
 
+static_assert(!std::constructible_from<ThreadPool, size_t>);
+static_assert(!std::constructible_from<CoroPoll, ThreadPool &>);
 static_assert(
     !std::constructible_from<RpcStream<>, CoroPoll &, UniqueFd, RpcNoLogger>);
 
@@ -26,12 +29,18 @@ namespace {
 
 class RpcSetupNoExceptions : public ::testing::Test {
 protected:
-  ThreadPool pool_{8};
-  CoroPoll cp_{pool_};
+  std::unique_ptr<ThreadPool> pool_;
+  std::unique_ptr<CoroPoll> cp_;
   UniqueFd client_, peer_;
 
   void SetUp() override
   {
+    auto pool = ThreadPool::try_make(8);
+    ASSERT_TRUE(pool);
+    pool_ = *std::move(pool);
+    auto cp = CoroPoll::try_make(*pool_);
+    ASSERT_TRUE(cp);
+    cp_ = *std::move(cp);
     int fds[2];
     ASSERT_EQ(socketpair(AF_UNIX, SOCK_STREAM, 0, fds), 0);
     client_.reset(fds[0]);
@@ -72,7 +81,7 @@ __wrap_fcntl(int fd, int command, ...)
 
 TEST_F(RpcSetupNoExceptions, InvalidDescriptorReturnsError)
 {
-  auto result = RpcStream<>::try_make(cp_, UniqueFd{});
+  auto result = RpcStream<>::try_make(*cp_, UniqueFd{});
   ASSERT_FALSE(result);
   EXPECT_EQ(result.error(), EBADF);
 }
@@ -83,7 +92,7 @@ TEST_F(RpcSetupNoExceptions, ConfiguratorStartsReaderWhenItsOwnerIsDestroyed)
   ASSERT_EQ(fcntl(fd, F_SETFD, FD_CLOEXEC), 0);
   RefPtr<RpcStream<>> stream{nullptr};
   {
-    auto result = RpcStream<>::try_make(cp_, std::move(client_));
+    auto result = RpcStream<>::try_make(*cp_, std::move(client_));
     ASSERT_TRUE(result);
     stream = RefPtr{**result};
     EXPECT_EQ(stream->get_fd(), fd);
@@ -129,7 +138,7 @@ TEST_F(RpcSetupNoExceptions, SocketSetupFailuresCloseTheOwnedDescriptor)
     UniqueFd peer(fds[1]);
     fail_fd = fds[0];
     fail_command = command;
-    auto result = RpcStream<>::try_make(cp_, UniqueFd{fds[0]});
+    auto result = RpcStream<>::try_make(*cp_, UniqueFd{fds[0]});
     ASSERT_FALSE(result);
     EXPECT_EQ(result.error(), EIO);
     EXPECT_EQ(fcntl(fds[0], F_GETFD), -1);
