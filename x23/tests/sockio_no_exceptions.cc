@@ -64,6 +64,8 @@ __wrap_inet_ntop(int family, const void *src, char *dst, socklen_t len)
 TEST(SocketNoExceptions, FormatsAddressesIntoReusedStorage)
 {
   Str ip, joined;
+  joined.reserve(INET6_ADDRSTRLEN + sizeof("[]:65535") - 1);
+  const auto *storage = joined.data();
   HostPort hp;
   for (auto host : {"ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", "192.0.2.1",
                     "2001:db8::1", "::1"}) {
@@ -79,6 +81,7 @@ TEST(SocketNoExceptions, FormatsAddressesIntoReusedStorage)
       EXPECT_EQ(std::string_view(hp.host), host);
       EXPECT_EQ(std::string_view(hp.port), std::to_string(port));
       ASSERT_EQ(try_show_addr_to(&joined, addr), 0);
+      EXPECT_EQ(joined.data(), storage);
       EXPECT_EQ(std::string_view(joined), std::string_view(hp.show()));
     }
   }
@@ -86,6 +89,7 @@ TEST(SocketNoExceptions, FormatsAddressesIntoReusedStorage)
   ASSERT_EQ(try_show_ipaddr_to(&ip, mapped), 0);
   EXPECT_EQ(std::string_view(ip), "192.0.2.1");
   ASSERT_EQ(try_show_addr_to(&joined, mapped), 0);
+  EXPECT_EQ(joined.data(), storage);
   EXPECT_EQ(std::string_view(joined), "192.0.2.1:80");
 }
 

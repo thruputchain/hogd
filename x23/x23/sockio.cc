@@ -476,11 +476,25 @@ try_show_addr_to(Str *out, const sockaddr *sa)
   case AF_INET:
   case AF_INET6:
   {
-    HostPort hp;
-    if (auto err =
-            hp.try_assign(*reinterpret_cast<const sockaddr_storage *>(sa)))
+    const auto &ss = *reinterpret_cast<const sockaddr_storage *>(sa);
+    if (auto err = show_ipaddr_to(out, ss))
       return err;
-    *out = hp.show();
+    if (out->find(':') != Str::npos) {
+      size_t size = out->size();
+      out->resize_uninitialized(size + 2);
+      memmove(out->data() + 1, out->data(), size);
+      out->front() = '[';
+      out->back() = ']';
+    }
+    out->push_back(':');
+    size_t offset = out->size();
+    out->resize_uninitialized(offset + std::numeric_limits<uint16_t>::digits10 +
+                              1);
+    auto [end, ec] =
+        std::to_chars(out->data() + offset, out->data() + out->size(),
+                      *try_get_port(ss));
+    x23assert(ec == std::errc{});
+    out->resize(end - out->data());
     break;
   }
   case AF_UNIX:
