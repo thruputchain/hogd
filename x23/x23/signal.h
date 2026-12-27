@@ -4,8 +4,11 @@
 
 #include <atomic>
 #include <cassert>
+#include <expected>
 #include <functional>
 #include <utility>
+
+#include <x23/err.h>
 
 namespace x23 {
 
@@ -20,7 +23,8 @@ protected:
   void cancel();
 
   friend class AutoSignalCbHandle;
-  friend RawSignalCbHandle signal_cb(int, std::function<void()>);
+  friend std::expected<RawSignalCbHandle, Errno>
+  try_signal_cb(int, std::function<void()>);
 };
 
 // A reference to a signal callback that cancels the callback when the
@@ -76,6 +80,8 @@ public:
 // of the signal or sigaction system call--it assumes it is the only
 // software installing a handler for any signals it is managing.
 RawSignalCbHandle signal_cb(int signal, std::function<void()> cb);
+[[nodiscard]] std::expected<RawSignalCbHandle, Errno>
+try_signal_cb(int signal, std::function<void()> cb);
 
 // Function actually called to handle signal.  You can call this to
 // emulate a signal.
