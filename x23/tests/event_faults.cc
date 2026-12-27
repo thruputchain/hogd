@@ -268,7 +268,7 @@ TEST(EventFaults, ConnectRetriesPeerNotYetConnected)
   cp.reset(client);
 }
 
-TEST(EventFaults, AcceptFailureClosesConnectionAndListenerRemainsUsable)
+TEST(EventFaults, AcceptRetriesConnectionSetupFailures)
 {
   ThreadPool pool(8);
   CoroPoll cp(pool);
@@ -293,9 +293,14 @@ TEST(EventFaults, AcceptFailureClosesConnectionAndListenerRemainsUsable)
               0);
     failed_socket_fd = -1;
     *fault = value;
-    auto result = cp.accept(*listener)();
-    ASSERT_FALSE(result);
-    EXPECT_EQ(result.error(), EIO);
+    auto accepting = cp.accept(*listener);
+    Defer finish([&] {
+      cp.poison(*listener);
+      if (auto result = accepting()) {
+        UniqueFd fd(*result);
+      }
+    });
+    ASSERT_FALSE(accepting.operator co_await().await_ready());
     ASSERT_GE(failed_socket_fd.load(), 0);
     EXPECT_EQ(fcntl(failed_socket_fd, F_GETFD), -1);
     EXPECT_EQ(errno, EBADF);
@@ -305,7 +310,8 @@ TEST(EventFaults, AcceptFailureClosesConnectionAndListenerRemainsUsable)
     ASSERT_EQ(::connect(client.get(), reinterpret_cast<sockaddr *>(&bound),
                         sockaddr_len(bound)),
               0);
-    auto recovered = cp.accept(*listener)();
+    auto recovered = accepting();
+    finish.release();
     ASSERT_TRUE(recovered);
     UniqueFd server(*recovered);
     EXPECT_NE(fcntl(server.get(), F_GETFL) & O_NONBLOCK, 0);

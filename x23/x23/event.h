@@ -543,8 +543,8 @@ public:
   // call this function simultaneously.
   Errno dwrite(BorrowedFd fd, Buf data);
 
-  // Accept a new connection on a listening file descriptor lfd,
-  // suspending the coroutine if no incoming connection is available.
+  // Accept a connection, suspending until one is available.
+  // Close connections whose socket setup fails and keep accepting.
   template<typename Addr = std::nullptr_t>
   Async<std::expected<int, Errno>> accept(BorrowedFd lfd, Addr *addr = nullptr,
                                           socklen_t *addrlen = nullptr,
@@ -569,13 +569,13 @@ public:
 #endif // !HAVE_ACCEPT4
       if (fd) {
 #if !HAVE_ACCEPT4
-        if (auto err = try_set_nonblock(fd))
-          co_return err;
+        if (try_set_nonblock(fd))
+          continue;
         if (close_on_exec && fcntl(fd.get(), F_SETFD, FD_CLOEXEC) == -1)
-          co_return Errno{};
+          continue;
 #endif
-        if (auto err = try_set_nodelay(fd))
-          co_return err;
+        if (try_set_nodelay(fd))
+          continue;
         reset(fd);
         co_return fd.release();
       }
