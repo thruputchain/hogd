@@ -203,6 +203,7 @@ get_allowed_cpus()
 class CpuSet {
 public:
   static constexpr unsigned kNCPUs = 1;
+  static constexpr unsigned num_cpus() noexcept { return kNCPUs; }
   // NOLINTBEGIN(readability-convert-member-functions-to-static)
   bool valid() const noexcept { return true; }
   Errno set_affinity() const { return 0; }
