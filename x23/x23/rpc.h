@@ -88,7 +88,6 @@
 #include <exception>
 #include <expected>
 #include <new>
-#include <optional>
 #include <print>
 #include <stop_token>
 #include <string>
@@ -424,8 +423,7 @@ protected:
 
   RpcStreamImpl(CoroPoll &cp, UniqueFd fd);
   virtual ~RpcStreamImpl();
-  [[nodiscard]] std::optional<std::uint32_t>
-  gen_call_xid(Awaitable<RecordRef> &);
+  [[nodiscard]] XdrStatus<std::uint32_t> gen_call_xid(Awaitable<RecordRef> &);
   Detached reader(SLOC_DECL0);
   virtual void log_message(std::string msg) = 0;
 
@@ -563,7 +561,7 @@ struct RpcStream : public detail::RpcStreamImpl {
     Awaitable<detail::RecordRef> a;
     auto xid = gen_call_xid(a);
     if (!xid)
-      co_return XdrError{XdrErrorCode::kConnectionClosed};
+      co_return xid.error();
     putbe(record.data() + 4, msg.xid = *xid);
 
     logger_.template log_client<ProcMeta>(msg, std::forward_as_tuple(args...));
