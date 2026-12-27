@@ -544,6 +544,30 @@ struct RpcStream : public detail::RpcStreamImpl {
 
   template<typename ProcMeta>
   Async<XdrStatus<typename ProcMeta::return_type>>
+  try_send_call_args(auto &&...args)
+  {
+    return try_send_call_args<ProcMeta>(static_cast<rpc_msg *>(nullptr),
+                                        args...);
+  }
+
+  template<typename ProcMeta>
+  Async<XdrStatus<typename ProcMeta::return_type>>
+  try_send_call_args(rpc_msg *error_reply, auto &&...args)
+  {
+    return [&]<size_t... I>(std::index_sequence<I...>)
+               -> Async<XdrStatus<typename ProcMeta::return_type>> {
+      using Args = typename ProcMeta::arg_type;
+      if (!(detail::rpc_arg_fits<std::tuple_element_t<I, Args>>(args) && ...))
+          [[unlikely]]
+        return async_return(XdrStatus<typename ProcMeta::return_type>{
+            std::unexpected{XdrError{XdrErrorCode::kLengthExceeded}}});
+      return try_send_call<ProcMeta>(
+          error_reply, convert_rpc_arg<std::tuple_element_t<I, Args>>(args)...);
+    }(std::index_sequence_for<decltype(args)...>{});
+  }
+
+  template<typename ProcMeta>
+  Async<XdrStatus<typename ProcMeta::return_type>>
   try_send_call(const is_xdr_serializable auto &...args)
   {
     return try_send_call<ProcMeta>(nullptr, args...);
@@ -676,6 +700,13 @@ struct RpcMulticlient : RefCount,
   using super1 = RefCount;
   using super2 = PerCpuSet<typename RpcStream<Logger>::ClientRef, true>;
   using ClientRef = RefPtr<RpcMulticlient>;
+
+  template<typename ProcMeta>
+  Async<XdrStatus<typename ProcMeta::return_type>>
+  try_send_call_args(auto &&...args)
+  {
+    return this->lookup()->template try_send_call_args<ProcMeta>(args...);
+  }
 
   template<typename VersMeta>
   requires requires { typename VersMeta::template client<ClientRef>; }
