@@ -279,6 +279,14 @@ TEST(RpcClient, CheckedArgumentsRequireSerializationEquivalentTypes)
       c.consume(s, s);
       c.number(int32_t{123});
     });
+    static_assert(requires(Client &c, BoundedStr<8> &s) {
+      c.echo(s);
+      c.echo(std::as_const(s));
+      c.echo(std::move(s));
+      c.consume(s, bounded_string{});
+    });
+    static_assert(!requires(Client &c, BoundedStr<17> &s) { c.echo(s); });
+    static_assert(!requires(Client &c, Str &s) { c.echo(s); });
     static_assert(!requires(Client &c, const char *s) { c.echo(s); });
     static_assert(!requires(Client &c, char *s) { c.echo(s); });
     static_assert(!requires(Client &c) { c.echo("literal"); });
@@ -340,6 +348,11 @@ TEST(RpcClient, CheckedTypedArguments)
   result = client.echo(std::as_const(value))();
   ASSERT_TRUE(result);
   EXPECT_EQ(*result, value);
+  result = client.echo(BoundedStr<8>{"narrower"})();
+  ASSERT_TRUE(result);
+  EXPECT_EQ(*result, bounded_string{"narrower"});
+  EXPECT_EQ(throwing.echo(BoundedStr<8>{"narrower"})(),
+            bounded_string{"narrower"});
   auto number = client.number(int32_t{123})();
   ASSERT_TRUE(number);
   EXPECT_EQ(*number, 123);
