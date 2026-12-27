@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <ranges>
 #include <string_view>
+#include <system_error>
 #include <utility>
 
 #include <fcntl.h>
@@ -16,6 +17,25 @@
 #include "x23/srpc.h"
 
 using namespace x23;
+
+TEST(RpcClient, StreamSetupPreservesSystemError)
+{
+  ThreadPool pool(8);
+  CoroPoll cp(pool);
+  for (auto create : {+[](CoroPoll &poll) {
+                        auto stream = RpcStream<>::make(poll, UniqueFd{});
+                      },
+                      +[](CoroPoll &poll) {
+                        RpcStream<> stream(poll, UniqueFd{}, RpcNoLogger{});
+                      }}) {
+    try {
+      create(cp);
+      FAIL() << "invalid descriptor accepted";
+    } catch (const std::system_error &error) {
+      EXPECT_EQ(error.code().value(), EBADF);
+    }
+  }
+}
 
 namespace {
 
