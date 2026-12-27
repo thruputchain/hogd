@@ -421,7 +421,11 @@ protected:
   std::atomic<unsigned> nclients_{0};
   SrvMap<RpcService> srvmap_;
 
+  struct NonblockingFd {};
+  RpcStreamImpl(CoroPoll &cp, UniqueFd fd, NonblockingFd);
+#ifdef __cpp_exceptions
   RpcStreamImpl(CoroPoll &cp, UniqueFd fd);
+#endif
   virtual ~RpcStreamImpl();
   [[nodiscard, gnu::always_inline]] XdrStatus<std::uint32_t>
   gen_call_xid(Awaitable<RecordRef> &a)
@@ -458,9 +462,11 @@ struct RpcStream : public detail::RpcStreamImpl {
   Logger logger_;
   bool reader_running_{false};
 
+#ifdef __cpp_exceptions
   RpcStream(CoroPoll &cp, UniqueFd fd, Logger logger)
     : super(cp, std::move(fd)), logger_(std::move(logger))
   {}
+#endif
 
   struct ClientRef : RefPtr<RpcStream> {
     using super = RefPtr<RpcStream>;
@@ -659,13 +665,34 @@ struct RpcStream : public detail::RpcStreamImpl {
       co_return *std::move(result);
   }
 
+  [[nodiscard]] static std::expected<Configurator, Errno>
+  try_make(CoroPoll &cp, UniqueFd fd, Logger logger = {})
+  {
+    if (auto err = try_set_nonblock(fd))
+      return std::unexpected{err};
+    return std::expected<Configurator, Errno>{
+        std::in_place, *new RpcStream(cp, std::move(fd), std::move(logger),
+                                      super::NonblockingFd{})};
+  }
+
+#ifdef __cpp_exceptions
   static Configurator make(CoroPoll &cp, UniqueFd fd, Logger logger = {})
   {
-    return *new RpcStream(cp, std::move(fd), std::move(logger));
+    auto result = try_make(cp, std::move(fd), std::move(logger));
+    if (!result)
+      result.error().raise("RpcStream::make");
+    return *std::move(result);
   }
+#endif
 
   // NOLINTNEXTLINE(portability-template-virtual-member-function)
   void log_message(std::string msg) override { logger_.log_message("{}", msg); }
+
+private:
+  RpcStream(CoroPoll &cp, UniqueFd fd, Logger logger,
+            super::NonblockingFd ready)
+    : super(cp, std::move(fd), ready), logger_(std::move(logger))
+  {}
 };
 
 // The return type of RpcStream<Logger>::client<VersMeta>, for
@@ -709,6 +736,7 @@ struct RpcMulticlient : RefCount,
     return this->lookup()->template send_call<ProcMeta>(args...);
   }
 
+#ifdef __cpp_exceptions
   static ClientRef make(CoroPoll &cp, const struct sockaddr_storage &ss,
                         const CpuMap &map = *llc_map,
                         int logfd = RpcLogger::default_logfd,
@@ -738,8 +766,10 @@ protected:
           return stream;
         });
   }
+#endif
 };
 
+#ifdef __cpp_exceptions
 // Create an RPC Stream attached to a file descriptor.  Returns a
 // Configurator object with which you can add servers and create
 // clients, e.g.,
@@ -860,5 +890,7 @@ tcp_rpc_server_wait(CoroPoll &cp, const sockaddr_storage &bind_addr, auto cb,
       backlog);
   di.destroy_wait();
 }
+
+#endif
 
 } // namespace x23
