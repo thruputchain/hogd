@@ -29,14 +29,6 @@ RpcStreamImpl::RpcStreamImpl(CoroPoll &cp, UniqueFd fd, NonblockingFd)
   : cp_(cp), fd_(std::move(fd))
 {}
 
-#ifdef __cpp_exceptions
-RpcStreamImpl::RpcStreamImpl(CoroPoll &cp, UniqueFd fd)
-  : cp_(cp), fd_(std::move(fd))
-{
-  set_nonblock(fd_);
-}
-#endif
-
 RpcStreamImpl::~RpcStreamImpl()
 {
   cp_->reset(fd_);

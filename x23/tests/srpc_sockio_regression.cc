@@ -252,8 +252,7 @@ TEST(RpcRegression, InFlightDisconnectIsTransportException)
   UniqueFd peer_fd{fds[1]};
   ThreadPool thread_pool(2);
   CoroPoll poll(thread_pool);
-  RefPtr<RpcStream<>> client_stream{
-      *new RpcStream<>(poll, UniqueFd{fds[0]}, RpcNoLogger{})};
+  auto client_stream = RpcStream<>::make(poll, UniqueFd{fds[0]});
   auto client = client_stream->client(blank_rpc_v1{});
 
   std::atomic<bool> request_read{false};

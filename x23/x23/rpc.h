@@ -435,9 +435,6 @@ protected:
 
   struct NonblockingFd {};
   RpcStreamImpl(CoroPoll &cp, UniqueFd fd, NonblockingFd);
-#ifdef __cpp_exceptions
-  RpcStreamImpl(CoroPoll &cp, UniqueFd fd);
-#endif
   virtual ~RpcStreamImpl();
   [[nodiscard, gnu::always_inline]] XdrStatus<std::uint32_t>
   gen_call_xid(Awaitable<RecordRef> &a)
@@ -473,12 +470,6 @@ struct RpcStream : public detail::RpcStreamImpl {
 
   Logger logger_;
   bool reader_running_{false};
-
-#ifdef __cpp_exceptions
-  RpcStream(CoroPoll &cp, UniqueFd fd, Logger logger)
-    : super(cp, std::move(fd)), logger_(std::move(logger))
-  {}
-#endif
 
   struct ClientRef : RefPtr<RpcStream> {
     using super = RefPtr<RpcStream>;
