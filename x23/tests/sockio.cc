@@ -10,6 +10,7 @@
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 
@@ -351,6 +352,9 @@ TEST(TcpListen, CheckedPortListenerAcceptsIpv4)
     }
     auto client = tcpconnect(numeric_addr("127.0.0.1", get_port(bound)));
     ASSERT_TRUE(client);
+    // connect can return before the listener has queued the connection.
+    pollfd pfd{.fd = listener->get(), .events = POLLIN, .revents = 0};
+    ASSERT_EQ(poll(&pfd, 1, 10'000), 1);
     UniqueFd server(accept(listener->get(), nullptr, nullptr));
     EXPECT_TRUE(server);
   }
@@ -373,6 +377,8 @@ TEST(TcpListen, CheckedPortListenerFallsBackToIpv4)
     EXPECT_EQ(bound.ss_family, AF_INET);
     auto client = tcpconnect(numeric_addr("127.0.0.1", get_port(bound)));
     ASSERT_TRUE(client);
+    pollfd pfd{.fd = listener->get(), .events = POLLIN, .revents = 0};
+    ASSERT_EQ(poll(&pfd, 1, 10'000), 1);
     UniqueFd server(accept(listener->get(), nullptr, nullptr));
     EXPECT_TRUE(server);
   }
