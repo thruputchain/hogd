@@ -4,13 +4,13 @@
 #include <cstdarg>
 #include <system_error>
 
-#include <dlfcn.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <unistd.h>
 
 #include <gtest/gtest.h>
 
+#include "next_pthread.h"
 #include "x23/event.h"
 
 #if USE_EPOLL
@@ -223,8 +223,7 @@ int
 pthread_create(pthread_t *thread, const pthread_attr_t *attr,
                void *(*start)(void *), void *arg) noexcept
 {
-  static const auto real = reinterpret_cast<decltype(&pthread_create)>(
-      dlsym(RTLD_NEXT, "pthread_create"));
+  static const auto real = x23::test::next_pthread_create();
   if (EventSetup::reject(EventSetup::kThread))
     return EAGAIN;
   return real(thread, attr, start, arg);

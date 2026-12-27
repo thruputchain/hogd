@@ -6,12 +6,12 @@
 #include <system_error>
 #include <utility>
 
-#include <dlfcn.h>
 #include <pthread.h>
 #include <unistd.h>
 
 #include <gtest/gtest.h>
 
+#include "next_pthread.h"
 #include "x23/threadpool.h"
 
 using namespace x23;
@@ -57,8 +57,7 @@ extern "C" int
 pthread_create(pthread_t *thread, const pthread_attr_t *attr,
                void *(*start)(void *), void *arg) noexcept
 {
-  static const auto real = reinterpret_cast<decltype(&pthread_create)>(
-      dlsym(RTLD_NEXT, "pthread_create"));
+  static const auto real = x23::test::next_pthread_create();
   if (++creates == fail_create)
     return EAGAIN;
   return real(thread, attr, start, arg);
@@ -67,8 +66,7 @@ pthread_create(pthread_t *thread, const pthread_attr_t *attr,
 extern "C" int
 pthread_join(pthread_t thread, void **value)
 {
-  static const auto real = reinterpret_cast<decltype(&pthread_join)>(
-      dlsym(RTLD_NEXT, "pthread_join"));
+  static const auto real = x23::test::next_pthread_join();
   int result = real(thread, value);
   if (!result)
     ++joins;
