@@ -122,6 +122,13 @@ add_x23_gtest(deserialize)
 add_x23_gtest(decode_limits)
 add_x23_gtest(recursion_composition)
 add_x23_gtest(serialize)
+add_x23_gtest(no_exceptions)
+if(TARGET test_no_exceptions)
+  target_compile_options(test_no_exceptions PRIVATE -fno-exceptions)
+  target_sources(test_no_exceptions PRIVATE
+    ${X23_SOURCE_DIR}/x23/serialize.cc
+    ${X23_SOURCE_DIR}/x23/serialize_cxs.cc)
+endif()
 add_x23_gtest(event_edges)
 if(GOOGLETEST_PATH AND USE_EPOLL)
   add_x23_gtest(event_faults)
