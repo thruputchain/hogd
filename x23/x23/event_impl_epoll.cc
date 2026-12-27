@@ -9,20 +9,24 @@
 
 namespace x23::detail {
 
-CoroPollImpl::CoroPollImpl(ThreadPool &pool)
-  : pool_(pool), epollfd_(epoll_create1(EPOLL_CLOEXEC))
+Errno
+CoroPollImpl::try_init()
 {
+  epollfd_.reset(epoll_create1(EPOLL_CLOEXEC));
   if (!epollfd_)
-    Errno{}.raise("epoll_create1 failed");
+    return Errno{};
   eventfd_.reset(eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK));
   if (!eventfd_)
-    Errno{}.raise("eventfd failed");
-  set_nonblock(eventfd_);
+    return Errno{};
   epoll_event ev{.events = EPOLLIN, .data = {.fd = eventfd_.get()}};
   if (epoll_ctl(epollfd_.get(), EPOLL_CTL_ADD, eventfd_.get(), &ev))
-    Errno{}.raise("EPOLL_CTL_ADD(eventfd)");
-  sigcb_ = signal_cb(SIGUSR1, [this] { debug_dump(); });
-};
+    return Errno{};
+  auto cb = try_signal_cb(SIGUSR1, [this] { debug_dump(); });
+  if (!cb)
+    return cb.error();
+  sigcb_ = *std::move(cb);
+  return 0;
+}
 
 CoroPollImpl::~CoroPollImpl()
 {

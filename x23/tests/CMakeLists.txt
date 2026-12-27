@@ -130,6 +130,23 @@ if(TARGET test_no_exceptions)
     ${X23_SOURCE_DIR}/x23/serialize_cxs.cc)
 endif()
 add_x23_gtest(event_edges)
+add_x23_test(event_setup_no_exceptions)
+target_compile_options(test_event_setup_no_exceptions PRIVATE -fno-exceptions)
+target_sources(test_event_setup_no_exceptions PRIVATE
+  ${X23_SOURCE_DIR}/x23/event.cc
+  ${X23_SOURCE_DIR}/x23/threadpool.cc)
+set_tests_properties(event_setup_no_exceptions PROPERTIES TIMEOUT 30)
+if(GOOGLETEST_PATH AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_x23_gtest(event_setup)
+  target_link_libraries(test_event_setup ${CMAKE_DL_LIBS})
+  if(USE_EPOLL)
+    target_link_options(test_event_setup PRIVATE
+      -Wl,--wrap=epoll_create1 -Wl,--wrap=eventfd -Wl,--wrap=epoll_ctl)
+  else()
+    target_link_options(test_event_setup PRIVATE -Wl,--wrap=pipe -Wl,--wrap=fcntl)
+  endif()
+  set_tests_properties(event_setup PROPERTIES TIMEOUT 30)
+endif()
 if(GOOGLETEST_PATH AND CMAKE_SYSTEM_NAME STREQUAL "Linux"
     AND HAVE_SCHED_GETCPU AND HAVE_SCHED_SETAFFINITY)
   add_x23_gtest(cpumap)
