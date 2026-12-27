@@ -339,7 +339,11 @@ struct RpcCsvLogger {
   std::string srcdest_;
 
   RpcCsvLogger() noexcept = default;
+#ifdef __cpp_exceptions
   RpcCsvLogger(int peerfd, int = RpcLogger::default_logfd);
+#endif
+  // Disables logging on failure.
+  [[nodiscard]] Errno try_assign(int peerfd, int = RpcLogger::default_logfd);
   bool active() const { return logfd_ >= 0; }
 
   static double timestamp()
@@ -428,6 +432,7 @@ struct RpcTraceMode {
   Mode mode{kNone};
   int fd{-1};
 
+#ifdef __cpp_exceptions
   decltype(auto) with_logger(BorrowedFd peerfd, auto fn)
       requires std::invocable<decltype(fn), RpcNoLogger>
   {
@@ -440,6 +445,7 @@ struct RpcTraceMode {
       return std::invoke(std::move(fn), RpcNoLogger{peerfd.get(), fd});
     }
   }
+#endif
 
   // Parses environment variables to set the RPC connection tracing
   // mode.  If env_var is "ENV_VAR" and the name of the program is
