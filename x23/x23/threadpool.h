@@ -236,7 +236,7 @@ public:
 private:
   struct Unstarted {};
   ThreadPool(size_t nthreads, Unstarted);
-  Errno try_start();
+  [[nodiscard]] Errno try_start();
 
   struct [[nodiscard]] AwaitBackground {
     ThreadPool &pool;

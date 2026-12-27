@@ -292,7 +292,7 @@ struct BufVec {
     storage_.pop_front(nfree);
   }
 
-  std::expected<IoResult, Errno> write(BorrowedFd fd)
+  [[nodiscard]] std::expected<IoResult, Errno> write(BorrowedFd fd)
   {
     using enum IoResult;
     while (!data_.empty()) {

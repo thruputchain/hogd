@@ -156,8 +156,8 @@ template<std::size_t StructSize> struct GenReadBuffer : RefCount {
     return len;
   }
 
-  std::expected<size_t, Errno> read(BorrowedFd fd, is_bytevec auto *buf,
-                                    size_t len)
+  [[nodiscard]] std::expected<size_t, Errno>
+  read(BorrowedFd fd, is_bytevec auto *buf, size_t len)
   {
     return x23::read(fd, buf, len, this);
   }
@@ -352,7 +352,7 @@ public:
   void abort(BorrowedFd fd, bool write, int err = ETIMEDOUT);
 
 protected:
-  Errno try_init();
+  [[nodiscard]] Errno try_init();
   [[nodiscard]] Errno try_check(int timeout = -1);
 #ifdef __cpp_exceptions
   void check(int timeout = -1);
@@ -631,7 +631,7 @@ protected:
 
   struct Unstarted {};
   CoroPoll(ThreadPool &pool, Unstarted) : CoroPollImpl(pool) {}
-  Errno try_init();
+  [[nodiscard]] Errno try_init();
 };
 
 // Awaiter returned by CoroPoll::read_some().

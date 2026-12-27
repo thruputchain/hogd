@@ -783,7 +783,7 @@ using void_variant =
 // dynamic memory allocation in the event that you produce it with a
 // simple return value.
 template<typename T, is_awaitable Awaitable = Async<T>>
-struct MaybeAsync : void_variant<Awaitable, T> {
+struct [[nodiscard]] MaybeAsync : void_variant<Awaitable, T> {
   using super = void_variant<Awaitable, T>;
   using value_type = T;
   using awaitable_type = Awaitable;

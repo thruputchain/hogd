@@ -25,7 +25,7 @@
 
 namespace x23::detail {
 
-RpcStreamImpl::RpcStreamImpl(CoroPoll &cp, UniqueFd fd, NonblockingFd)
+RpcStreamImpl::RpcStreamImpl(CoroPoll &cp, UniqueFd fd)
   : cp_(cp), fd_(std::move(fd))
 {}
 
