@@ -752,7 +752,7 @@ struct RpcMulticlient : RefCount,
 
   template<typename ProcMeta>
   Async<XdrStatus<typename ProcMeta::return_type>>
-  try_send_call(const is_xdr_type auto &...args)
+  try_send_call(const is_xdr_serializable auto &...args)
   {
     return this->lookup()->template try_send_call<ProcMeta>(args...);
   }
@@ -760,7 +760,7 @@ struct RpcMulticlient : RefCount,
 #ifdef __cpp_exceptions
   template<typename ProcMeta>
   Async<typename ProcMeta::return_type>
-  send_call(const is_xdr_type auto &...args)
+  send_call(const is_xdr_serializable auto &...args)
   {
     return this->lookup()->template send_call<ProcMeta>(args...);
   }
