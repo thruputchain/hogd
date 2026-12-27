@@ -354,9 +354,7 @@ public:
 protected:
   [[nodiscard]] Errno try_init();
   [[nodiscard]] Errno try_check(int timeout = -1);
-#ifdef __cpp_exceptions
   void check(int timeout = -1);
-#endif
   bool stop_requested() { return ss_.stop_requested(); }
   void request_stop()
   {
@@ -505,9 +503,7 @@ public:
   static constexpr bool kAllowRefPtrConversion = true;
   static inline std::atomic<bool> ignore_sigpipe{true};
 
-#ifdef __cpp_exceptions
   CoroPoll(ThreadPool &pool);
-#endif
   [[nodiscard]] static std::expected<std::unique_ptr<CoroPoll>, Errno>
   try_make(ThreadPool &pool);
   ~CoroPoll();
@@ -623,9 +619,7 @@ protected:
   bool initialized_{};
 
   struct no_loop_thread {};
-#ifdef __cpp_exceptions
   CoroPoll(ThreadPool &pool, no_loop_thread);
-#endif
 
   void loop();
 

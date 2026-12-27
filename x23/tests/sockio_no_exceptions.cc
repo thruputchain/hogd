@@ -17,7 +17,7 @@
 
 using namespace x23;
 
-static_assert(!std::constructible_from<HostPort, const sockaddr_storage &>);
+static_assert(std::constructible_from<HostPort, const sockaddr_storage &>);
 
 namespace {
 

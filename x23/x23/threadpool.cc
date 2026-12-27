@@ -52,13 +52,11 @@ ThreadPool::try_start()
   return 0;
 }
 
-#ifdef __cpp_exceptions
 ThreadPool::ThreadPool(size_t nthreads) : ThreadPool(nthreads, Unstarted{})
 {
   if (auto err = try_start())
     err.raise("ThreadPool");
 }
-#endif
 
 std::expected<std::unique_ptr<ThreadPool>, Errno>
 ThreadPool::try_make(size_t nthreads)

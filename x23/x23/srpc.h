@@ -100,9 +100,7 @@ public:
   size_t max_message_size_;
   SrvMap<SRpcService> srvmap_{};
 
-#ifdef __cpp_exceptions
   SRpcFd(UniqueFd fd);
-#endif
   SRpcFd(const SRpcFd &) = delete;
 
   template<typename... Args>
@@ -309,11 +307,9 @@ template<typename Logger = RpcNoLogger> struct SRpcStream : public SRpcFd {
 
   Logger logger_;
 
-#ifdef __cpp_exceptions
   SRpcStream(UniqueFd fd, Logger logger = {})
     : SRpcFd(std::move(fd)), logger_(std::move(logger))
   {}
-#endif
 
   template<typename Server,
            typename VersMeta = typename std::remove_cvref_t<
@@ -338,7 +334,6 @@ template<typename Logger = RpcNoLogger> struct SRpcStream : public SRpcFd {
 
   using ClientRef = RefPtr<SRpcStream>;
 
-#ifdef __cpp_exceptions
   template<typename VersMeta>
   requires requires { typename VersMeta::template client<ClientRef>; }
   typename VersMeta::template client<ClientRef> client(VersMeta /*unused*/ = {})
@@ -346,7 +341,6 @@ template<typename Logger = RpcNoLogger> struct SRpcStream : public SRpcFd {
     check_max_message_size(max_message_size_);
     return typename VersMeta::template client<ClientRef>{ClientRef{*this}};
   }
-#endif
 
   struct Configurator {
     SRpcStream *s_;
@@ -503,7 +497,6 @@ private:
   {}
 };
 
-#ifdef __cpp_exceptions
 template<typename Logger = RpcNoLogger>
 typename SRpcStream<Logger>::Configurator
 srpc_stream(int fd, Logger logger = {})
@@ -520,7 +513,6 @@ srpc_stream_logged(int fd, int logfd = RpcLogger::default_logfd)
 {
   return srpc_stream(fd, Logger(fd, logfd));
 }
-#endif
 
 template<typename Logger>
 struct SRpcMulticlient : RefCount, PerCpuSet<RefPtr<SRpcStream<Logger>>, true> {
@@ -528,14 +520,12 @@ struct SRpcMulticlient : RefCount, PerCpuSet<RefPtr<SRpcStream<Logger>>, true> {
   using super2 = PerCpuSet<RefPtr<SRpcStream<Logger>>, true>;
   using ClientRef = RefPtr<SRpcMulticlient>;
 
-#ifdef __cpp_exceptions
   template<typename VersMeta>
   requires requires { typename VersMeta::template client<ClientRef>; }
   typename VersMeta::template client<ClientRef> client(VersMeta /*unused*/ = {})
   {
     return typename VersMeta::template client<ClientRef>{ClientRef{*this}};
   }
-#endif
 
   template<typename VersMeta> auto try_client(VersMeta /*unused*/ = {})
   {
@@ -555,6 +545,7 @@ struct SRpcMulticlient : RefCount, PerCpuSet<RefPtr<SRpcStream<Logger>>, true> {
   {
     return this->lookup()->template send_call<ProcMeta>(args...);
   }
+#endif
 
   static ClientRef make(const struct sockaddr_storage &ss,
                         const CpuMap &map = *llc_map,
@@ -565,7 +556,6 @@ struct SRpcMulticlient : RefCount, PerCpuSet<RefPtr<SRpcStream<Logger>>, true> {
       result.error().raise("SRpcMulticlient::make({})", HostPort(ss));
     return *std::move(result);
   }
-#endif
 
   [[nodiscard]] static std::expected<ClientRef, Errno>
   try_make(const struct sockaddr_storage &ss, const CpuMap &map = *llc_map,

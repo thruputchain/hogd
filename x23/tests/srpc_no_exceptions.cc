@@ -24,7 +24,7 @@ using namespace x23;
 #error This test requires exceptions to be disabled.
 #endif
 
-static_assert(!std::constructible_from<SRpcStream<>, UniqueFd>);
+static_assert(std::constructible_from<SRpcStream<>, UniqueFd>);
 
 namespace {
 

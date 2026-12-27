@@ -91,7 +91,6 @@ WriteBuffer::Service::worker(Service self)
 
 } // namespace detail
 
-#ifdef __cpp_exceptions
 void
 detail::CoroPollImpl::check(int timeout)
 {
@@ -114,7 +113,6 @@ CoroPoll::CoroPoll(ThreadPool &pool, no_loop_thread /*unused*/)
     err.raise("CoroPoll");
   initialized_ = true;
 }
-#endif
 
 Errno
 CoroPoll::try_init()

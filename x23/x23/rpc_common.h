@@ -129,16 +129,14 @@ try_check_max_message_size(size_t max_message_size)
   return {};
 }
 
-#ifdef __cpp_exceptions
 inline void
 check_max_message_size(size_t max_message_size)
 {
   if (!try_check_max_message_size(max_message_size)) [[unlikely]]
-    throw XdrBadInput("max_message_size {} exceeds ONC RPC single-fragment "
-                      "record limit {}",
-                      max_message_size, kMaxRecordPayloadSize);
+    X23_THROW_OR_ABORT(XdrBadInput(
+        "max_message_size {} exceeds ONC RPC single-fragment record limit {}",
+        max_message_size, kMaxRecordPayloadSize));
 }
-#endif
 
 // Append one record; length errors leave the destination unchanged.
 template<size_t N, is_xdr_serializable... X>
@@ -357,9 +355,7 @@ struct RpcCsvLogger {
   std::string srcdest_;
 
   RpcCsvLogger() noexcept = default;
-#ifdef __cpp_exceptions
   RpcCsvLogger(int peerfd, int = RpcLogger::default_logfd);
-#endif
   // Disables logging on failure.
   [[nodiscard]] Errno try_assign(int peerfd, int = RpcLogger::default_logfd);
   bool active() const { return logfd_ >= 0; }
@@ -470,7 +466,6 @@ struct RpcTraceMode {
     }
   }
 
-#ifdef __cpp_exceptions
   decltype(auto) with_logger(BorrowedFd peerfd, auto fn)
       requires std::invocable<decltype(fn), RpcNoLogger>
   {
@@ -483,7 +478,6 @@ struct RpcTraceMode {
       return std::invoke(std::move(fn), RpcNoLogger{peerfd.get(), fd});
     }
   }
-#endif
 
   // Parses environment variables to set the RPC connection tracing
   // mode.  If env_var is "ENV_VAR" and the name of the program is

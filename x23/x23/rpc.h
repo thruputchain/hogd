@@ -488,7 +488,6 @@ struct RpcStream : public detail::RpcStreamImpl {
     }
   };
 
-#ifdef __cpp_exceptions
   template<typename VersMeta>
   requires requires { typename VersMeta::template client<ClientRef>; }
   typename VersMeta::template client<ClientRef> client(VersMeta /*unused*/ = {})
@@ -497,7 +496,6 @@ struct RpcStream : public detail::RpcStreamImpl {
     go();
     return typename VersMeta::template client<ClientRef>{ClientRef{*this}};
   }
-#endif
 
   template<typename VersMeta>
   [[nodiscard]] XdrStatus<typename VersMeta::template try_client<ClientRef>>
@@ -690,7 +688,6 @@ struct RpcStream : public detail::RpcStreamImpl {
         std::in_place, *new RpcStream(cp, std::move(fd), std::move(logger))};
   }
 
-#ifdef __cpp_exceptions
   static Configurator make(CoroPoll &cp, UniqueFd fd, Logger logger = {})
   {
     auto result = try_make(cp, std::move(fd), std::move(logger));
@@ -698,7 +695,6 @@ struct RpcStream : public detail::RpcStreamImpl {
       result.error().raise("RpcStream::make");
     return *std::move(result);
   }
-#endif
 
   // NOLINTNEXTLINE(portability-template-virtual-member-function)
   void log_message(std::string msg) override { logger_.log_message("{}", msg); }
@@ -724,14 +720,12 @@ struct RpcMulticlient : RefCount,
   using super2 = PerCpuSet<typename RpcStream<Logger>::ClientRef, true>;
   using ClientRef = RefPtr<RpcMulticlient>;
 
-#ifdef __cpp_exceptions
   template<typename VersMeta>
   requires requires { typename VersMeta::template client<ClientRef>; }
   typename VersMeta::template client<ClientRef> client(VersMeta /*unused*/ = {})
   {
     return typename VersMeta::template client<ClientRef>{ClientRef{*this}};
   }
-#endif
 
   template<typename VersMeta> auto try_client(VersMeta /*unused*/ = {})
   {
@@ -752,6 +746,7 @@ struct RpcMulticlient : RefCount,
   {
     return this->lookup()->template send_call<ProcMeta>(args...);
   }
+#endif
 
   static ClientRef make(CoroPoll &cp, const struct sockaddr_storage &ss,
                         const CpuMap &map = *llc_map,
@@ -763,7 +758,6 @@ struct RpcMulticlient : RefCount,
       result.error().raise("RpcMulticlient::make({})", HostPort(ss));
     return *std::move(result);
   }
-#endif
 
   [[nodiscard]] static std::expected<ClientRef, Errno>
   try_make(CoroPoll &cp, const struct sockaddr_storage &ss,
@@ -798,7 +792,6 @@ protected:
   explicit RpcMulticlient(const CpuMap &map) : super2(map) {}
 };
 
-#ifdef __cpp_exceptions
 // Create an RPC Stream attached to a file descriptor.  Returns a
 // Configurator object with which you can add servers and create
 // clients, e.g.,
@@ -826,8 +819,6 @@ rpc_stream_logged(CoroPoll &cp, int fd, int logfd = RpcLogger::default_logfd)
 {
   return RpcStream<Logger>::make(cp, UniqueFd{fd}, Logger(fd, logfd));
 }
-
-#endif
 
 inline void
 start_listening(CoroPoll &cp, UniqueFd &lfd, auto cb)
@@ -948,7 +939,6 @@ try_tcp_rpc_server_wait(CoroPoll &cp, const sockaddr_storage &bind_addr,
   return 0;
 }
 
-#ifdef __cpp_exceptions
 std::pair<uint16_t, BorrowedFd>
 tcp_rpc_server(CoroPoll &cp, uint16_t port, auto cb, int backlog = -1)
     requires std::invocable<decltype(cb), RpcStream<RpcNoLogger>::Configurator>
@@ -987,6 +977,5 @@ tcp_rpc_server_wait(CoroPoll &cp, const sockaddr_storage &bind_addr, auto cb,
   if (auto err = try_tcp_rpc_server_wait(cp, bind_addr, std::move(cb), backlog))
     err.raise("tcp_rpc_server_wait");
 }
-#endif
 
 } // namespace x23

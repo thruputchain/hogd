@@ -40,15 +40,11 @@ private:
 
 // Set or clear the TCP nodelay flag
 [[nodiscard]] Errno try_set_nodelay(BorrowedFd fd, bool on = true);
-#ifdef __cpp_exceptions
 void set_nodelay(BorrowedFd fd, bool on = true);
-#endif
 
 // Set (on) or clear (!on) the O_NONBLOCK flag on a file descriptor
 [[nodiscard]] Errno try_set_nonblock(BorrowedFd fd, bool on = true);
-#ifdef __cpp_exceptions
 void set_nonblock(BorrowedFd fd, bool on = true);
-#endif
 
 // Create a SOCK_STREAM socket with the close-on-exec flag set.  Uses
 // SOCK_CLOEXEC where available; otherwise (e.g., macOS) sets
@@ -60,9 +56,7 @@ UniqueFd cloexec_stream_socket(int family);
 // socket) will send a RST segment instead of a FIN segment, thereby
 // avoiding TIME_WAIT on the active closer.
 [[nodiscard]] Errno try_enable_abortive_close(BorrowedFd fd);
-#ifdef __cpp_exceptions
 void enable_abortive_close(BorrowedFd fd);
-#endif
 
 // Listen on a TCP port on any IP address (allowing IPv4 and IPv6).
 // In IPv4-only environments where AF_INET6 sockets are unavailable,
@@ -72,7 +66,6 @@ void enable_abortive_close(BorrowedFd fd);
                                                             int backlog = 5);
 [[nodiscard]] std::expected<UniqueFd, Errno>
 try_stcplisten(const sockaddr_storage &bind_addr, int backlog = 5);
-#ifdef __cpp_exceptions
 UniqueFd stcplisten(std::uint16_t port, int backlog = 5);
 UniqueFd stcplisten(const sockaddr_storage &bind_addr, int backlog = 5);
 
@@ -91,7 +84,6 @@ tcplisten(const sockaddr_storage &bind_addr, int backlog = 5)
   set_nonblock(fd);
   return fd;
 }
-#endif
 
 // Like tcplisten, but return setup errors instead of throwing.
 [[nodiscard]] std::expected<UniqueFd, Errno> try_tcplisten(std::uint16_t port,
@@ -120,11 +112,9 @@ sockaddr_len(const sockaddr_storage &ss)
 [[nodiscard]] std::expected<std::uint16_t, Errno>
 try_get_port(const sockaddr_storage &ss);
 
-#ifdef __cpp_exceptions
 sockaddr_storage local_addr(BorrowedFd s);
 sockaddr_storage remote_addr(BorrowedFd s);
 std::uint16_t get_port(const sockaddr_storage &ss);
-#endif
 
 // Returns true if ss has an IPv4 or IPv6 loopback address.  Ignores port.
 bool is_loopback(const sockaddr_storage &ss);
@@ -137,9 +127,7 @@ Str join_addr(std::string_view host, std::string_view port);
 } // namespace detail
 
 [[nodiscard]] Errno try_show_ipaddr_to(Str *out, const sockaddr_storage &ss);
-#ifdef __cpp_exceptions
 Str show_ipaddr(const sockaddr_storage &ss);
-#endif
 
 struct HostPort {
   Str host;
@@ -152,7 +140,6 @@ struct HostPort {
   HostPort(const std::string &h, uint16_t p)
     : HostPort(Str(std::from_range, h), p)
   {}
-#ifdef __cpp_exceptions
   HostPort(const sockaddr_storage &ss)
   {
     if (auto err = try_assign(ss))
@@ -161,7 +148,6 @@ struct HostPort {
   HostPort(const sockaddr *sa)
     : HostPort(*reinterpret_cast<const sockaddr_storage *>(sa))
   {}
-#endif
 
   [[nodiscard]] Errno try_assign(const sockaddr_storage &ss);
 
@@ -190,14 +176,12 @@ try_show_addr_to(
   return try_show_addr_to(out, reinterpret_cast<const sockaddr *>(&s));
 }
 
-#ifdef __cpp_exceptions
 Str show_addr(const sockaddr *);
 inline Str
 show_addr(const is_one_of<sockaddr_storage, sockaddr_in, sockaddr_in6> auto &s)
 {
   return show_addr(reinterpret_cast<const sockaddr *>(&s));
 }
-#endif
 
 } // namespace x23
 

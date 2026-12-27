@@ -50,14 +50,12 @@ try_set_nodelay(BorrowedFd fd, bool on)
   return 0;
 }
 
-#ifdef __cpp_exceptions
 void
 set_nodelay(BorrowedFd fd, bool on)
 {
   if (auto err = try_set_nodelay(fd, on))
     err.raise("TCP_NODELAY");
 }
-#endif
 
 // Refactor env2int calls to avoid a tsan false positive
 namespace {
@@ -134,14 +132,12 @@ try_set_nonblock(BorrowedFd fd, bool on)
   return 0;
 }
 
-#ifdef __cpp_exceptions
 void
 set_nonblock(BorrowedFd fd, bool on)
 {
   if (auto err = try_set_nonblock(fd, on))
     err.raise("set_nonblock");
 }
-#endif
 
 Errno
 try_enable_abortive_close(BorrowedFd fd)
@@ -154,14 +150,12 @@ try_enable_abortive_close(BorrowedFd fd)
   return 0;
 }
 
-#ifdef __cpp_exceptions
 void
 enable_abortive_close(BorrowedFd fd)
 {
   if (auto err = try_enable_abortive_close(fd))
     err.raise("SO_LINGER");
 }
-#endif
 
 namespace {
 
@@ -251,7 +245,6 @@ try_stcplisten(const sockaddr_storage &bind_addr, int backlog)
   return lfd;
 }
 
-#ifdef __cpp_exceptions
 UniqueFd
 stcplisten(std::uint16_t port, int backlog)
 {
@@ -269,7 +262,6 @@ stcplisten(const sockaddr_storage &bind_addr, int backlog)
     lfd.error().raise("listen on {}", HostPort(bind_addr));
   return std::move(*lfd);
 }
-#endif
 
 std::expected<UniqueFd, Errno>
 try_tcplisten(std::uint16_t port, int backlog)
@@ -355,7 +347,6 @@ try_get_port(const sockaddr_storage &ss)
   }
 }
 
-#ifdef __cpp_exceptions
 sockaddr_storage
 local_addr(BorrowedFd s)
 {
@@ -383,7 +374,6 @@ get_port(const sockaddr_storage &ss)
                        ss.ss_family);
   return *port;
 }
-#endif
 
 bool
 is_loopback(const sockaddr_storage &ss)
@@ -492,7 +482,6 @@ try_show_addr_to(Str *out, const sockaddr *sa)
   return 0;
 }
 
-#ifdef __cpp_exceptions
 Str
 show_ipaddr(const sockaddr_storage &ss)
 {
@@ -510,7 +499,6 @@ show_addr(const sockaddr *sa)
     err.raise("socket address (family {})", sa->sa_family);
   return result;
 }
-#endif
 
 namespace detail {
 Str
