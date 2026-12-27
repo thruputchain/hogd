@@ -335,6 +335,16 @@ if(TARGET test_rpc_server_status)
   endif()
 endif()
 
+add_x23_gtest(multiclient_status)
+if(TARGET test_multiclient_status)
+  set_tests_properties(multiclient_status PROPERTIES TIMEOUT 60)
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_link_options(test_multiclient_status PRIVATE
+      -Wl,--wrap=socket -Wl,--wrap=connect -Wl,--wrap=setsockopt
+      -Wl,--wrap=getpeername -Wl,--wrap=fcntl)
+  endif()
+endif()
+
 add_custom_target(build_tests DEPENDS ${TEST_EXECUTABLES})
 
 add_test(NAME compiler

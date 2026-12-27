@@ -528,12 +528,14 @@ struct SRpcMulticlient : RefCount, PerCpuSet<RefPtr<SRpcStream<Logger>>, true> {
   using super2 = PerCpuSet<RefPtr<SRpcStream<Logger>>, true>;
   using ClientRef = RefPtr<SRpcMulticlient>;
 
+#ifdef __cpp_exceptions
   template<typename VersMeta>
   requires requires { typename VersMeta::template client<ClientRef>; }
   typename VersMeta::template client<ClientRef> client(VersMeta /*unused*/ = {})
   {
     return typename VersMeta::template client<ClientRef>{ClientRef{*this}};
   }
+#endif
 
   template<typename VersMeta> auto try_client(VersMeta /*unused*/ = {})
   {
@@ -547,39 +549,67 @@ struct SRpcMulticlient : RefCount, PerCpuSet<RefPtr<SRpcStream<Logger>>, true> {
     return this->lookup()->template try_send_call<ProcMeta>(args...);
   }
 
+#ifdef __cpp_exceptions
   template<typename ProcMeta>
   ProcMeta::return_type send_call(const is_xdr_serializable auto &...args)
   {
     return this->lookup()->template send_call<ProcMeta>(args...);
   }
 
-#ifdef __cpp_exceptions
   static ClientRef make(const struct sockaddr_storage &ss,
                         const CpuMap &map = *llc_map,
                         int logfd = RpcLogger::default_logfd)
   {
-    return *new SRpcMulticlient(ss, map, logfd);
+    auto result = try_make(ss, map, logfd);
+    if (!result)
+      result.error().raise("SRpcMulticlient::make({})", HostPort(ss));
+    return *std::move(result);
+  }
+#endif
+
+  [[nodiscard]] static std::expected<ClientRef, Errno>
+  try_make(const struct sockaddr_storage &ss, const CpuMap &map = *llc_map,
+           int logfd = RpcLogger::default_logfd)
+  {
+    if (!try_check_max_message_size(default_max_message_size))
+      return Errno{EINVAL};
+    ClientRef ret = *new SRpcMulticlient(map);
+    auto status = ret->try_populate(
+        [&](const CpuSet &set)
+            -> std::expected<typename super2::value_type, Errno> {
+          auto conn = tcpconnect(ss);
+          if (!conn)
+            return conn.error();
+          auto logger = [&]() -> std::expected<Logger, Errno> {
+            if constexpr (requires(Logger &l) {
+                            {
+                              l.try_assign(conn->get(), logfd)
+                            } -> std::same_as<Errno>;
+                          }) {
+              Logger value;
+              if (auto err = value.try_assign(conn->get(), logfd))
+                return err;
+              return value;
+            }
+            else
+              return Logger{conn->get(), logfd};
+          }();
+          if (!logger)
+            return logger.error();
+          auto config = SRpcStream<Logger>::try_make(*std::move(conn),
+                                                     *std::move(logger));
+          if (!config)
+            return config.error();
+          config->set_affinity(&set);
+          return *config->operator->();
+        });
+    if (!status)
+      return status.error();
+    return ret;
   }
 
 protected:
-  SRpcMulticlient(const struct sockaddr_storage &ss, const CpuMap &map,
-                  int logfd)
-    : super2(map)
-  {
-    super2::populate(
-        [&ss, logfd](const CpuSet &set) -> SRpcStream<Logger>::ClientRef {
-          auto conn = tcpconnect(ss);
-          if (!conn)
-            conn.error().raise("connect({})", HostPort(ss));
-          int fd = conn->release();
-          set_nodelay(fd);
-          typename super2::value_type ret =
-              *new SRpcStream<Logger>(UniqueFd{fd}, Logger{fd, logfd});
-          ret->go(&set);
-          return ret;
-        });
-  }
-#endif
+  explicit SRpcMulticlient(const CpuMap &map) : super2(map) {}
 };
 
 } // namespace x23

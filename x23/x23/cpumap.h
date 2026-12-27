@@ -7,6 +7,7 @@
 #include <concepts>
 #include <cstddef>
 #include <cstring>
+#include <expected>
 #include <filesystem>
 #include <functional>
 #include <memory>
@@ -324,6 +325,26 @@ public:
       if (!ValidOnly || s.valid())
         construct(i, std::forward<Args>(args)...);
     }
+  }
+
+  // On failure, constructed entries remain owned by this container.
+  template<typename F>
+  [[nodiscard]] auto try_populate(F &&fn) -> std::expected<
+      void, typename std::invoke_result_t<F, const CpuSet &>::error_type>
+  {
+    assert(!valid_indices_.size());
+    for (unsigned i = 0; i < map_.nbuckets(); ++i) {
+      const auto &set = map_.cpuset(i);
+      if (ValidOnly && !set.valid())
+        continue;
+      auto value = std::invoke(std::forward<F>(fn), set);
+      if (!value)
+        return std::unexpected{std::move(value).error()};
+      construct(i, *std::move(value));
+      if constexpr (!ValidOnly)
+        valid_indices_ = decltype(valid_indices_)(0, i + 1);
+    }
+    return {};
   }
 
   value_type &lookup() { return lookup(map_.bucket()); }
