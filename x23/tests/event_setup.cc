@@ -109,6 +109,18 @@ protected:
 #endif
   }
 
+  Async<std::expected<std::unique_ptr<CoroPoll>, Errno>> make_on_worker()
+  {
+    co_await pool_.bg();
+    co_return CoroPoll::try_make(pool_);
+  }
+
+  Async<std::unique_ptr<CoroPoll>> make_throwing_on_worker()
+  {
+    co_await pool_.bg();
+    co_return std::make_unique<CoroPoll>(pool_);
+  }
+
   static void read_byte(CoroPoll &cp)
   {
     int fds[2];
@@ -234,6 +246,68 @@ TEST_F(EventSetup, CheckedFailuresCloseDescriptorsAndRetry)
     ASSERT_NO_FATAL_FAILURE(flags());
     ASSERT_NO_FATAL_FAILURE(read_byte(**retry));
   }
+}
+
+TEST_F(EventSetup, WorkerSetupFailuresReturnAndCloseDescriptors)
+{
+  for (auto next : faults) {
+    SCOPED_TRACE(next);
+    arm(next);
+    auto failed = make_on_worker()();
+    ASSERT_FALSE(failed);
+    EXPECT_EQ(failed.error(), EIO);
+    ASSERT_NO_FATAL_FAILURE(closed());
+    arm(kNone);
+    auto retry = make_on_worker()();
+    ASSERT_TRUE(retry);
+    ASSERT_NO_FATAL_FAILURE(flags());
+    ASSERT_NO_FATAL_FAILURE(read_byte(**retry));
+  }
+}
+
+TEST_F(EventSetup, WorkerThreadFailureClosesDescriptors)
+{
+  arm(kThread);
+  EXPECT_THROW(make_on_worker()(), std::system_error);
+  ASSERT_NO_FATAL_FAILURE(closed());
+  arm(kNone);
+  auto retry = make_on_worker()();
+  ASSERT_TRUE(retry);
+  ASSERT_NO_FATAL_FAILURE(read_byte(**retry));
+}
+
+TEST_F(EventSetup, WorkerConstructorFailuresCloseDescriptorsAndRetry)
+{
+  for (auto next : faults) {
+    SCOPED_TRACE(next);
+    arm(next);
+    try {
+      auto failed = make_throwing_on_worker()();
+      FAIL() << "setup failure accepted";
+    } catch (const std::system_error &error) {
+      EXPECT_EQ(error.code().value(), EIO);
+    }
+    ASSERT_NO_FATAL_FAILURE(closed());
+    arm(kNone);
+    auto retry = make_throwing_on_worker()();
+    ASSERT_NO_FATAL_FAILURE(flags());
+    ASSERT_NO_FATAL_FAILURE(read_byte(*retry));
+  }
+}
+
+TEST_F(EventSetup, WorkerConstructorThreadFailureClosesDescriptors)
+{
+  arm(kThread);
+  try {
+    auto failed = make_throwing_on_worker()();
+    FAIL() << "thread creation failure accepted";
+  } catch (const std::system_error &error) {
+    EXPECT_EQ(error.code().value(), EAGAIN);
+  }
+  ASSERT_NO_FATAL_FAILURE(closed());
+  arm(kNone);
+  auto retry = make_throwing_on_worker()();
+  ASSERT_NO_FATAL_FAILURE(read_byte(*retry));
 }
 
 TEST_F(EventSetup, ConstructorFailuresCloseDescriptorsAndRetry)

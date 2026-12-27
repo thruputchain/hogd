@@ -620,6 +620,7 @@ public:
 
 protected:
   std::thread pollthread_;
+  bool initialized_{};
 
   struct no_loop_thread {};
 #ifdef __cpp_exceptions

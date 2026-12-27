@@ -22,9 +22,16 @@ main()
   if (setrlimit(RLIMIT_NOFILE, &limited))
     return 3;
   auto failed = CoroPoll::try_make(**pool);
+  auto worker_failure =
+      [&](this auto) -> Async<std::expected<std::unique_ptr<CoroPoll>, Errno>> {
+    co_await (*pool)->bg();
+    co_return CoroPoll::try_make(**pool);
+  }();
+  auto from_worker = worker_failure();
   if (setrlimit(RLIMIT_NOFILE, &original))
     return 4;
-  if (failed || failed.error() != EMFILE)
+  if (failed || failed.error() != EMFILE || from_worker ||
+      from_worker.error() != EMFILE)
     return 5;
 
   auto result = CoroPoll::try_make(**pool);
