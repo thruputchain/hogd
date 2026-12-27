@@ -410,7 +410,8 @@ public:
 #ifdef __cpp_exceptions
     if (f & kResult) [[likely]] {
 #else
-    x23assert(f & kResult);
+    if (!(f & kResult)) [[unlikely]]
+      panic("Awaitable resumed without a result");
     {
 #endif
       Defer _c{[this] { std::destroy_at(&result_); }};
