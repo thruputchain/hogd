@@ -219,6 +219,17 @@ if(TARGET test_rpc_setup_no_exceptions)
   endif()
 endif()
 add_x23_gtest(rpc_reader)
+add_x23_gtest(srpc_no_exceptions)
+if(TARGET test_srpc_no_exceptions)
+  target_compile_options(test_srpc_no_exceptions PRIVATE -fno-exceptions)
+  target_sources(test_srpc_no_exceptions PRIVATE
+    ${X23_SOURCE_DIR}/x23/srpc.cc ${X23_SOURCE_DIR}/x23/rpc_common.cc)
+  set_tests_properties(srpc_no_exceptions PROPERTIES TIMEOUT 60)
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_link_options(test_srpc_no_exceptions PRIVATE
+      -Wl,--wrap=fcntl -Wl,--wrap=setsockopt)
+  endif()
+endif()
 if(GOOGLETEST_PATH AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
   add_x23_gtest(srpc)
   target_link_options(test_srpc PRIVATE
