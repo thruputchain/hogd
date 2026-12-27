@@ -2,11 +2,13 @@
 #include <arpa/inet.h>
 #include <cassert>
 #include <cerrno>
+#include <charconv>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <expected>
 #include <functional>
+#include <limits>
 #include <ranges>
 #include <string>
 #include <string_view>
@@ -48,12 +50,14 @@ try_set_nodelay(BorrowedFd fd, bool on)
   return 0;
 }
 
+#ifdef __cpp_exceptions
 void
 set_nodelay(BorrowedFd fd, bool on)
 {
   if (auto err = try_set_nodelay(fd, on))
     err.raise("TCP_NODELAY");
 }
+#endif
 
 // Refactor env2int calls to avoid a tsan false positive
 namespace {
@@ -130,12 +134,14 @@ try_set_nonblock(BorrowedFd fd, bool on)
   return 0;
 }
 
+#ifdef __cpp_exceptions
 void
 set_nonblock(BorrowedFd fd, bool on)
 {
   if (auto err = try_set_nonblock(fd, on))
     err.raise("set_nonblock");
 }
+#endif
 
 Errno
 try_enable_abortive_close(BorrowedFd fd)
@@ -148,12 +154,14 @@ try_enable_abortive_close(BorrowedFd fd)
   return 0;
 }
 
+#ifdef __cpp_exceptions
 void
 enable_abortive_close(BorrowedFd fd)
 {
   if (auto err = try_enable_abortive_close(fd))
     err.raise("SO_LINGER");
 }
+#endif
 
 namespace {
 
@@ -225,18 +233,14 @@ try_stcplisten(const sockaddr_storage &bind_addr, int backlog)
   if (!lfd)
     return Errno{};
 
+  auto port = try_get_port(bind_addr);
+  if (!port)
+    return port.error();
   int opt = 1;
-  switch (bind_addr.ss_family) {
-  case AF_INET:
-    break;
-  case AF_INET6:
+  if (bind_addr.ss_family == AF_INET6)
     if (setsockopt(lfd.get(), IPPROTO_IPV6, IPV6_V6ONLY, &opt, sizeof(opt)) < 0)
       return Errno{};
-    break;
-  default:
-    return Errno(EINVAL);
-  }
-  if (get_port(bind_addr) &&
+  if (*port &&
       setsockopt(lfd.get(), SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt)) < 0)
     return Errno{};
 
@@ -247,6 +251,7 @@ try_stcplisten(const sockaddr_storage &bind_addr, int backlog)
   return lfd;
 }
 
+#ifdef __cpp_exceptions
 UniqueFd
 stcplisten(std::uint16_t port, int backlog)
 {
@@ -264,6 +269,7 @@ stcplisten(const sockaddr_storage &bind_addr, int backlog)
     lfd.error().raise("listen on {}", HostPort(bind_addr));
   return std::move(*lfd);
 }
+#endif
 
 std::expected<UniqueFd, Errno>
 try_tcplisten(std::uint16_t port, int backlog)
@@ -318,28 +324,26 @@ tcpconnect(const sockaddr_storage &ss, std::function<void(int)> prep_fd)
   return fd;
 }
 
-sockaddr_storage
-local_addr(BorrowedFd s)
+Errno
+try_local_addr_to(sockaddr_storage *out, BorrowedFd s)
 {
-  sockaddr_storage ss;
-  socklen_t len{sizeof(ss)};
-  if (getsockname(s.get(), reinterpret_cast<sockaddr *>(&ss), &len) == -1)
-    Errno{}.raise("getsockname({})", s.get());
-  return ss;
+  socklen_t len{sizeof(*out)};
+  if (getsockname(s.get(), reinterpret_cast<sockaddr *>(out), &len) == -1)
+    return Errno{};
+  return 0;
 }
 
-sockaddr_storage
-remote_addr(BorrowedFd s)
+Errno
+try_remote_addr_to(sockaddr_storage *out, BorrowedFd s)
 {
-  sockaddr_storage ss;
-  socklen_t len{sizeof(ss)};
-  if (getpeername(s.get(), reinterpret_cast<sockaddr *>(&ss), &len) == -1)
-    Errno{}.raise("getpeername({})", s.get());
-  return ss;
+  socklen_t len{sizeof(*out)};
+  if (getpeername(s.get(), reinterpret_cast<sockaddr *>(out), &len) == -1)
+    return Errno{};
+  return 0;
 }
 
-std::uint16_t
-get_port(const sockaddr_storage &ss)
+std::expected<std::uint16_t, Errno>
+try_get_port(const sockaddr_storage &ss)
 {
   switch (ss.ss_family) {
   case AF_INET:
@@ -347,10 +351,39 @@ get_port(const sockaddr_storage &ss)
   case AF_INET6:
     return ntohs(reinterpret_cast<const sockaddr_in6 *>(&ss)->sin6_port);
   default:
-    Errno(EINVAL).raise("Invalid address family {} does not have port number",
-                        ss.ss_family);
+    return Errno(EINVAL);
   }
 }
+
+#ifdef __cpp_exceptions
+sockaddr_storage
+local_addr(BorrowedFd s)
+{
+  sockaddr_storage ss;
+  if (auto err = try_local_addr_to(&ss, s))
+    err.raise("getsockname({})", s.get());
+  return ss;
+}
+
+sockaddr_storage
+remote_addr(BorrowedFd s)
+{
+  sockaddr_storage ss;
+  if (auto err = try_remote_addr_to(&ss, s))
+    err.raise("getpeername({})", s.get());
+  return ss;
+}
+
+std::uint16_t
+get_port(const sockaddr_storage &ss)
+{
+  auto port = try_get_port(ss);
+  if (!port)
+    port.error().raise("Invalid address family {} does not have port number",
+                       ss.ss_family);
+  return *port;
+}
+#endif
 
 bool
 is_loopback(const sockaddr_storage &ss)
@@ -377,52 +410,107 @@ is_loopback(const sockaddr_storage &ss)
   }
 }
 
-Str
-show_ipaddr(const sockaddr_storage &ss)
-{
-  auto ntop = []<int AF>(const void *in) -> Str {
-    Str ret;
-    ret.resize_uninitialized(AF == AF_INET ? INET_ADDRSTRLEN
-                                           : INET6_ADDRSTRLEN);
-    if (!inet_ntop(AF, in, ret.data(), ret.size()))
-      Errno{}.raise("inet_ntop(family {})", AF);
-    ret.resize(ret.find('\0'));
-    return ret;
-  };
+namespace {
 
-  Str ret;
-  switch (ss.ss_family) {
+[[gnu::always_inline]] inline Errno
+show_ipaddr_to(Str *out, const sockaddr_storage &ss)
+{
+  const void *addr;
+  int family = ss.ss_family;
+  switch (family) {
   case AF_INET6:
   {
     const auto *sin6 = reinterpret_cast<const sockaddr_in6 *>(&ss);
-    if (IN6_IS_ADDR_V4MAPPED(&sin6->sin6_addr))
-      return ntop.operator()<AF_INET>(&sin6->sin6_addr.s6_addr[12]);
-    return ntop.operator()<AF_INET6>(&sin6->sin6_addr);
+    if (IN6_IS_ADDR_V4MAPPED(&sin6->sin6_addr)) {
+      family = AF_INET;
+      addr = &sin6->sin6_addr.s6_addr[12];
+    }
+    else
+      addr = &sin6->sin6_addr;
+    break;
   }
   case AF_INET:
   {
     const auto *sin = reinterpret_cast<const sockaddr_in *>(&ss);
-    return ntop.operator()<AF_INET>(&sin->sin_addr);
+    addr = &sin->sin_addr;
+    break;
   }
   default:
-    Errno(EINVAL).raise("Invalid address family {} does not have IP address",
-                        ss.ss_family);
+    return Errno(EINVAL);
   }
+  out->resize_uninitialized(family == AF_INET ? INET_ADDRSTRLEN
+                                              : INET6_ADDRSTRLEN);
+  if (!inet_ntop(family, addr, out->data(), out->size()))
+    return Errno{};
+  out->resize(out->find('\0'));
+  return 0;
+}
+
+} // namespace
+
+Errno
+try_show_ipaddr_to(Str *out, const sockaddr_storage &ss)
+{
+  return show_ipaddr_to(out, ss);
+}
+
+Errno
+HostPort::try_assign(const sockaddr_storage &ss)
+{
+  auto p = try_get_port(ss);
+  if (!p)
+    return p.error();
+  if (auto err = show_ipaddr_to(&host, ss))
+    return err;
+  port.resize_uninitialized(std::numeric_limits<uint16_t>::digits10 + 1);
+  auto [end, ec] = std::to_chars(port.data(), port.data() + port.size(), *p);
+  x23assert(ec == std::errc{});
+  port.resize(end - port.data());
+  return 0;
+}
+
+Errno
+try_show_addr_to(Str *out, const sockaddr *sa)
+{
+  switch (sa->sa_family) {
+  case AF_INET:
+  case AF_INET6:
+  {
+    HostPort hp;
+    if (auto err =
+            hp.try_assign(*reinterpret_cast<const sockaddr_storage *>(sa)))
+      return err;
+    *out = hp.show();
+    break;
+  }
+  case AF_UNIX:
+    *out = "AF_UNIX";
+    break;
+  default:
+    *out = uformat("sa_family {}", sa->sa_family);
+  }
+  return 0;
+}
+
+#ifdef __cpp_exceptions
+Str
+show_ipaddr(const sockaddr_storage &ss)
+{
+  Str result;
+  if (auto err = show_ipaddr_to(&result, ss))
+    err.raise("IP address (family {})", ss.ss_family);
+  return result;
 }
 
 Str
 show_addr(const sockaddr *sa)
 {
-  switch (sa->sa_family) {
-  case AF_INET:
-  case AF_INET6:
-    return HostPort(*reinterpret_cast<const sockaddr_storage *>(sa)).show();
-  case AF_UNIX:
-    return "AF_UNIX";
-  default:
-    return uformat("sa_family {}", sa->sa_family);
-  }
+  Str result;
+  if (auto err = try_show_addr_to(&result, sa))
+    err.raise("socket address (family {})", sa->sa_family);
+  return result;
 }
+#endif
 
 namespace detail {
 Str
