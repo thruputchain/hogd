@@ -195,8 +195,10 @@ TEST(ParallelBatchToTTest, AppendPreservesWireSegmentsAcrossParallelThreshold)
     for (size_t hint : {kUnknownEncodedBytes, size_t{0}}) {
       SCOPED_TRACE(hint);
       auto appended = actual;
-      append_to_parallel_batch(x23::span<const SignedTransaction>(txs),
-                               appended, hint)();
+      ASSERT_TRUE(
+          append_to_parallel_batch(x23::span<const SignedTransaction>(txs),
+                                   appended, hint)()
+              .has_value());
       EXPECT_EQ(appended, expected);
       SignedTransactionBatch decoded;
       ASSERT_TRUE(parallel_batch_to_t(appended, decoded, num_txs + 1)());
