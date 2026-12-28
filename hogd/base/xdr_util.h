@@ -292,21 +292,20 @@ parallel_batch_to_t(const ParallelBatch &parallel, x23::XdrVec<T> &objs,
             co_return false;
           }
 
-          try {
-            const size_t obj_idx = obj_offsets[i] + inner_obj_offset;
-            size_t num_consumed = x23::deserialize_from(
-                &objs[obj_idx],
-                x23::BufView(&parallel.xdr[byte_offsets[i] + inner_xdr_offset],
-                             num_segment_bytes - inner_xdr_offset));
-            inner_obj_offset++;
-            inner_xdr_offset += num_consumed;
-            // if inner_xdr_offset > num_segment_bytes, then deserialize_from
-            // would have read beyond the end of the supplied buffer.
-            CHECK_LE(inner_xdr_offset, num_segment_bytes);
-          } catch (const x23::XdrException &e) {
-            info("failed to deserialize: {}", e.what());
+          const size_t obj_idx = obj_offsets[i] + inner_obj_offset;
+          auto num_consumed = x23::try_deserialize_from(
+              &objs[obj_idx],
+              x23::BufView(&parallel.xdr[byte_offsets[i] + inner_xdr_offset],
+                           num_segment_bytes - inner_xdr_offset));
+          if (!num_consumed) [[unlikely]] {
+            info("failed to deserialize: {}", num_consumed.error());
             co_return false;
           }
+          inner_obj_offset++;
+          inner_xdr_offset += *num_consumed;
+          // if inner_xdr_offset > num_segment_bytes, then try_deserialize_from
+          // would have read beyond the end of the supplied buffer.
+          CHECK_LE(inner_xdr_offset, num_segment_bytes);
         }
 
         if (inner_xdr_offset != num_segment_bytes) {
