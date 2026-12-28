@@ -143,7 +143,7 @@ read_one_item(HogDbDAO &db, AddressAndKey const &addrkey)
     out.type(StorageItemType::kItemTypeRetrocausalQueue);
     if (auto decoded =
             x23::try_deserialize(&out.metadata(), x23::BufViewEnd(item->value));
-        !decoded) {
+        !decoded) [[unlikely]] {
       error("dbgateway: failed to deserialize rcq metadata: {}",
             decoded.error());
       return Reply(to_rpc_error(HogDbError(HogDbCode::kInternal)));
