@@ -14,7 +14,6 @@
 #include <iterator>
 #include <optional>
 #include <span>
-#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -25,6 +24,7 @@
 #include "hogd/base/base58.h"
 #include "hogd/base/cleanup.h"
 #include "hogd/base/json.h"
+#include "hogd/base/log.h"
 #include "hogd/base/network_config_params.h"
 #include "hogd/base/network_hash.h"
 #include "hogd/base/string.h"
@@ -53,7 +53,7 @@ require_field(json::Value const &parent, std::string_view key)
 {
   const json::Value *field = parent.find(key);
   if (field == nullptr) {
-    throw std::runtime_error(std::format("missing field {}", key));
+    panic("missing field {}", key);
   }
   return *field;
 }
@@ -63,7 +63,7 @@ require_string(json::Value const &value)
 {
   std::optional<std::string_view> string = value.as_string();
   if (!string.has_value()) {
-    throw std::runtime_error("expected JSON string");
+    panic("expected JSON string");
   }
   return *string;
 }
@@ -82,7 +82,7 @@ read_text_file(std::filesystem::path const &path)
 {
   std::ifstream input(path, std::ios::binary);
   if (!input) {
-    throw std::runtime_error(std::format("failed to read {}", path.string()));
+    panic("failed to read {}", path.string());
   }
   return std::string(std::istreambuf_iterator<char>(input),
                      std::istreambuf_iterator<char>());
@@ -101,7 +101,7 @@ run_hosted_bootstrap(std::vector<std::string> args)
 
   const auto pid = fork();
   if (pid < 0) {
-    throw std::runtime_error("fork failed");
+    panic("fork failed");
   }
   if (pid == 0) {
     umask(0);
@@ -112,7 +112,7 @@ run_hosted_bootstrap(std::vector<std::string> args)
   int status = 0;
   while (waitpid(pid, &status, 0) < 0) {
     if (errno != EINTR) {
-      throw std::runtime_error("waitpid failed");
+      panic("waitpid failed");
     }
   }
   return status;
