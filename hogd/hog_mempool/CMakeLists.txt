@@ -28,10 +28,15 @@ target_link_libraries(
   hog_mempool
 )
 
-# Link the allocator directly so it precedes libc in the executable's lookup order.
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND WITH_JEMALLOC
    AND NOT HOGD_SANITIZER_FLAGS MATCHES "-fsanitize=")
-  target_link_libraries(hog-mempool ${JeMalloc_LIBRARIES})
+  get_filename_component(jemalloc_dir "${JeMalloc_LIBRARIES}" DIRECTORY)
+  set(jemalloc_pic "${jemalloc_dir}/libjemalloc_pic.a")
+  if(EXISTS "${jemalloc_pic}")
+    target_link_libraries(hog-mempool "${jemalloc_pic}")
+  else()
+    target_link_libraries(hog-mempool ${JeMalloc_LIBRARIES})
+  endif()
 endif()
 
 if(CMAKE_BUILD_TYPE MATCHES "^(Release|RelWithDebInfo|MinSizeRel)$")
