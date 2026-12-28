@@ -388,7 +388,6 @@ template<typename Logger = RpcNoLogger> struct SRpcStream : public SRpcFd {
     return try_send_call<ProcMeta>(nullptr, args...);
   }
 
-#ifdef __cpp_exceptions
   template<typename ProcMeta>
   ProcMeta::return_type send_call(const is_xdr_serializable auto &...args)
   {
@@ -399,18 +398,18 @@ template<typename Logger = RpcNoLogger> struct SRpcStream : public SRpcFd {
                               ProcMeta::proc_name);
       switch (ret.error().code()) {
       case XdrErrorCode::kRecordTooLarge:
-        throw XdrLengthError("{}: {}", name, ret.error());
+        X23_THROW_OR_ABORT(XdrLengthError("{}: {}", name, ret.error()));
       case XdrErrorCode::kMessageTooLarge:
-        throw XdrBadInput("{}: {}", name, ret.error());
+        X23_THROW_OR_ABORT(XdrBadInput("{}: {}", name, ret.error()));
       case XdrErrorCode::kRpcFailed:
-        throw XdrCallFailed(std::move(error_reply), std::move(name));
+        X23_THROW_OR_ABORT(
+            XdrCallFailed(std::move(error_reply), std::move(name)));
       default:
-        throw XdrException("{}: {}", name, ret.error());
+        X23_THROW_OR_ABORT(XdrException("{}: {}", name, ret.error()));
       }
     }
     return *std::move(ret);
   }
-#endif
 
   // On kRpcFailed, error_reply receives the decoded rejection header.
   template<typename ProcMeta>
@@ -539,13 +538,11 @@ struct SRpcMulticlient : RefCount, PerCpuSet<RefPtr<SRpcStream<Logger>>, true> {
     return this->lookup()->template try_send_call<ProcMeta>(args...);
   }
 
-#ifdef __cpp_exceptions
   template<typename ProcMeta>
   ProcMeta::return_type send_call(const is_xdr_serializable auto &...args)
   {
     return this->lookup()->template send_call<ProcMeta>(args...);
   }
-#endif
 
   static ClientRef make(const struct sockaddr_storage &ss,
                         const CpuMap &map = *llc_map,

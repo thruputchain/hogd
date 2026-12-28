@@ -646,7 +646,6 @@ struct RpcStream : public detail::RpcStreamImpl {
       co_return ret;
   }
 
-#ifdef __cpp_exceptions
   template<typename ProcMeta>
   Async<typename ProcMeta::return_type>
   send_call(const is_xdr_serializable auto &...args)
@@ -657,19 +656,22 @@ struct RpcStream : public detail::RpcStreamImpl {
       auto error = result.error();
       switch (error.code()) {
       case XdrErrorCode::kRecordTooLarge:
-        throw XdrLengthError("{}: {}", ProcMeta::proc_name, error);
+        X23_THROW_OR_ABORT(
+            XdrLengthError("{}: {}", ProcMeta::proc_name, error));
       case XdrErrorCode::kMessageTooLarge:
-        throw XdrBadInput("{}: {}", ProcMeta::proc_name, error);
+        X23_THROW_OR_ABORT(XdrBadInput("{}: {}", ProcMeta::proc_name, error));
       case XdrErrorCode::kRpcFailed:
-        throw XdrCallFailed(std::move(error_reply), ProcMeta::proc_name);
+        X23_THROW_OR_ABORT(
+            XdrCallFailed(std::move(error_reply), ProcMeta::proc_name));
       case XdrErrorCode::kConnectionClosed:
       case XdrErrorCode::kSystemError:
-        throw XdrException("{}: {}", ProcMeta::proc_name, error);
+        X23_THROW_OR_ABORT(XdrException("{}: {}", ProcMeta::proc_name, error));
       case XdrErrorCode::kRecursionLimit:
-        throw XdrBadInput("x23::Deserializer: exceeded recursion limit of {}",
-                          deserialization_recursion_limit);
+        X23_THROW_OR_ABORT(
+            XdrBadInput("x23::Deserializer: exceeded recursion limit of {}",
+                        deserialization_recursion_limit));
       default:
-        throw XdrBadInput("x23::Deserializer: {}", error);
+        X23_THROW_OR_ABORT(XdrBadInput("x23::Deserializer: {}", error));
       }
     }
     if constexpr (std::is_void_v<typename ProcMeta::return_type>)
@@ -677,7 +679,6 @@ struct RpcStream : public detail::RpcStreamImpl {
     else
       co_return *std::move(result);
   }
-#endif
 
   [[nodiscard]] static std::expected<Configurator, Errno>
   try_make(CoroPoll &cp, UniqueFd fd, Logger logger = {})
@@ -739,14 +740,12 @@ struct RpcMulticlient : RefCount,
     return this->lookup()->template try_send_call<ProcMeta>(args...);
   }
 
-#ifdef __cpp_exceptions
   template<typename ProcMeta>
   Async<typename ProcMeta::return_type>
   send_call(const is_xdr_serializable auto &...args)
   {
     return this->lookup()->template send_call<ProcMeta>(args...);
   }
-#endif
 
   static ClientRef make(CoroPoll &cp, const struct sockaddr_storage &ss,
                         const CpuMap &map = *llc_map,
