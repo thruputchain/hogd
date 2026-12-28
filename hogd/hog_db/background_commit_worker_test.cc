@@ -23,6 +23,7 @@
 #include "x23/rpc_common.h"
 #include "x23/serialize.h"
 #include "x23/sockio.h"
+#include "x23/tests/death_test.h"
 
 namespace hogd {
 namespace {
@@ -199,6 +200,15 @@ TEST(BackgroundCommitWorker, EmptyBlockStillSendsOneLastChunk)
   EXPECT_EQ(chunks[0].chunk_index, 0U);
   EXPECT_EQ(chunks[0].chunk_count, 1U);
   EXPECT_TRUE(chunks[0].deltas.empty());
+}
+
+TEST(BackgroundCommitWorker, OversizedChunkFailsWithBlockAndCause)
+{
+  GTEST_FLAG_SET(death_test_style, "threadsafe");
+  X23_EXPECT_DEATH(
+      (void)run_block(/*num_deltas=*/1, /*max_deltas_per_chunk=*/1,
+                      /*expected_chunks=*/1, /*max_message_size=*/64),
+      "background commit of block 9 failed.*exceeds message size limit");
 }
 
 } // namespace hogd

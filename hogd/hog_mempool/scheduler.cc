@@ -177,7 +177,10 @@ Scheduler::write_dirty_native_token_ages_to_db()
   ChunkRunSender sender(parts, max_native_token_ages_per_record_,
                         WriteNativeTokenAgeRecord{.client =
                                                       db_sched_client_.get()});
-  co_await sender.send();
+  if (auto status = co_await sender.try_send(); !status) {
+    panic("writing native-token ages to the database failed: {}",
+          status.error());
+  }
 }
 
 void
