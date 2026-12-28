@@ -49,6 +49,11 @@ inline definitions differ. Setup constructors and convenience wrappers throw
 on failure with exceptions enabled and panic otherwise. Use checked APIs for
 recoverable errors, including serialization and RPC calls.
 
+RPC handlers may return `XdrStatus<T>` (or an awaitable of it) in place of
+their usual `T`, including `void`. A failed status sends a `SYSTEM_ERR` reply;
+a successful status serializes its value normally. This lets a handler forward
+a checked client call without throwing to report an RPC failure.
+
 ### Test coverage
 
 Use Clang with matching `llvm-cov` and `llvm-profdata` tools to build

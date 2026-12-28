@@ -207,7 +207,10 @@ private:
       msg_set_reply_stat(&rmsg, SUCCESS);
 
       if constexpr (!is_awaitable<dispatch_t>) {
-        if constexpr (returns_void) {
+        if constexpr (std::same_as<dispatch_t, XdrStatus<return_type>>) {
+          return checked_result(rmsg, dispatch(std::move(args)));
+        }
+        else if constexpr (returns_void) {
           dispatch(std::move(args));
           d_.logger_.template log_server<ProcMeta>(rmsg);
           return result(rmsg);
@@ -223,8 +226,14 @@ private:
       else {
         auto awaitable = dispatch(std::move(args));
         decltype(auto) awaiter = detail::get_awaiter(awaitable);
+        constexpr bool returns_status =
+            std::same_as<std::remove_cvref_t<decltype(awaiter.await_resume())>,
+                         XdrStatus<return_type>>;
         if (awaiter.await_ready()) {
-          if constexpr (returns_void) {
+          if constexpr (returns_status) {
+            return checked_result(rmsg, awaiter.await_resume());
+          }
+          else if constexpr (returns_void) {
             awaiter.await_resume();
             d_.logger_.template log_server<ProcMeta>(rmsg);
             return result(rmsg);
@@ -246,7 +255,11 @@ private:
           {
             rpc_msg rmsg{.xid = self.xid_};
             msg_set_reply_stat(&rmsg, SUCCESS);
-            if constexpr (returns_void) {
+            if constexpr (returns_status) {
+              auto res = co_await awaitable;
+              co_return self.checked_result(rmsg, res);
+            }
+            else if constexpr (returns_void) {
               co_await awaitable;
               self.d_.logger_.template log_server<ProcMeta>(rmsg);
               co_return self.result(rmsg);
@@ -278,6 +291,21 @@ private:
             return ProcMeta::dispatch(*d_.impl_, std::move(args), ea...);
           },
           d_.ea_);
+    }
+
+    Buf checked_result(const rpc_msg &rmsg,
+                       const XdrStatus<return_type> &res) const
+    {
+      if (!res)
+        return error(res.error());
+      if constexpr (std::is_void_v<return_type>) {
+        d_.logger_.template log_server<ProcMeta>(rmsg);
+        return result(rmsg);
+      }
+      else {
+        d_.logger_.template log_server<ProcMeta>(rmsg, *res);
+        return result(rmsg, *res);
+      }
     }
 
     Buf result(const rpc_msg &rmsg,

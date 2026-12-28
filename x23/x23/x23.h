@@ -8,6 +8,7 @@
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
+#include <expected>
 #include <format>
 #include <initializer_list>
 #include <memory>
@@ -23,6 +24,8 @@
 #include <x23/vec.h>
 
 namespace x23 {
+
+struct XdrError;
 
 struct XdrBadUnionAccess : XdrException {
   using XdrException::XdrException;
@@ -964,6 +967,7 @@ template<typename T, typename Xdr,
          template<typename> typename RetTrans = std::type_identity_t>
 concept satisfies_rpc_return =
     std::convertible_to<T, RetTrans<Xdr>> ||
+    std::convertible_to<T, RetTrans<std::expected<Xdr, XdrError>>> ||
     // A wire-equivalent plain return, e.g. a reply borrowing bytes it already
     // holds, but only where the transform admits an untransformed value:
     // RetTrans = Async must still reject one.

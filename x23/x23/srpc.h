@@ -281,12 +281,33 @@ private:
               d_.ea_);
         });
         msg_set_reply_stat(&rmsg, SUCCESS);
-        d_.logger_.template log_server<ProcMeta>(rmsg, res);
-        Buf ret;
-        if (auto status = try_make_record_to(&ret, rmsg, res); !status)
-            [[unlikely]]
-          ret = error(status.error());
-        return ret;
+        if constexpr (std::same_as<decltype(res),
+                                   XdrStatus<typename ProcMeta::return_type>>) {
+          if (!res)
+            return error(res.error());
+          Buf ret;
+          if constexpr (std::is_void_v<typename ProcMeta::return_type>) {
+            d_.logger_.template log_server<ProcMeta>(rmsg);
+            if (auto status = try_make_record_to(&ret, rmsg); !status)
+                [[unlikely]]
+              ret = error(status.error());
+          }
+          else {
+            d_.logger_.template log_server<ProcMeta>(rmsg, *res);
+            if (auto status = try_make_record_to(&ret, rmsg, *res); !status)
+                [[unlikely]]
+              ret = error(status.error());
+          }
+          return ret;
+        }
+        else {
+          d_.logger_.template log_server<ProcMeta>(rmsg, res);
+          Buf ret;
+          if (auto status = try_make_record_to(&ret, rmsg, res); !status)
+              [[unlikely]]
+            ret = error(status.error());
+          return ret;
+        }
       }
 #ifdef __cpp_exceptions
       catch (const std::exception &e) {
