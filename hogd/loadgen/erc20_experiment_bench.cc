@@ -69,8 +69,7 @@ bm_erc20_extend_experiment(benchmark::State &state)
   for (auto _ : state) {
     auto result = exp.extend_experiment(num_txs, 100)();
     if (!result.has_value()) {
-      state.SkipWithError("Failed to extend ERC20 experiment");
-      return;
+      panic("Failed to extend ERC20 experiment");
     }
 
     state.PauseTiming();
