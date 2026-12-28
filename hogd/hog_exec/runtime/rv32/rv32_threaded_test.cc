@@ -3198,7 +3198,7 @@ TEST(Rv32ThreadedMemoryRunGas, faultAtEveryPositionOfLoadStoreRunEveryBudget)
   };
 
   {
-    const MemoryRunProgram program = build(std::nullopt);
+    const MemoryRunProgram program = build(/*fault_at=*/std::nullopt);
     const MemoryRunHarness clean(program);
     ASSERT_TRUE(clean.ok());
     EXPECT_TRUE(clean.fusion_engaged());
@@ -3256,7 +3256,7 @@ TEST(Rv32ThreadedMemoryRunGas, faultsAroundProductionChunkSeamOfLongCopyRun)
     return program;
   };
 
-  const MemoryRunProgram clean_program = build(std::nullopt);
+  const MemoryRunProgram clean_program = build(/*fault_at=*/std::nullopt);
   const std::span<const uint32_t> words(clean_program.words);
   const size_t n = words.size();
   // Lowering splits greedily from the tail: the last chunk is the longest
@@ -4102,24 +4102,24 @@ TEST(Rv32ThreadedLoadRun, loweringEndsRunsAtASlotItDidNotSee)
   }
   {
     MemoryRunLowering runs(256, /*trace=*/false);
-    EXPECT_EQ(runs.lower(3, d[3], true), nullptr);
-    EXPECT_EQ(runs.lower(2, d[2], true), nullptr);
-    EXPECT_EQ(runs.lower(1, d[1], true), nullptr);
-    EXPECT_EQ(runs.lower(0, d[0], true), run_of(2));
+    EXPECT_EQ(runs.lower(3, d[3], /*joinable=*/true), nullptr);
+    EXPECT_EQ(runs.lower(2, d[2], /*joinable=*/true), nullptr);
+    EXPECT_EQ(runs.lower(1, d[1], /*joinable=*/true), nullptr);
+    EXPECT_EQ(runs.lower(0, d[0], /*joinable=*/true), run_of(2));
   }
   {
     // Slot 2 skipped, as if another rule had taken it. Slot 1 must not link
     // to slot 3: that run would execute slot 2 as a load.
     MemoryRunLowering runs(256, /*trace=*/false);
-    EXPECT_EQ(runs.lower(3, d[3], true), nullptr);
-    EXPECT_EQ(runs.lower(1, d[1], true), nullptr);
-    EXPECT_EQ(runs.lower(0, d[0], true), run_of(2));
+    EXPECT_EQ(runs.lower(3, d[3], /*joinable=*/true), nullptr);
+    EXPECT_EQ(runs.lower(1, d[1], /*joinable=*/true), nullptr);
+    EXPECT_EQ(runs.lower(0, d[0], /*joinable=*/true), run_of(2));
   }
   {
     // A slot that may not join (a break carrier) ends runs before it.
     MemoryRunLowering runs(256, /*trace=*/false);
-    EXPECT_EQ(runs.lower(1, d[1], false), nullptr);
-    EXPECT_EQ(runs.lower(0, d[0], true), nullptr);
+    EXPECT_EQ(runs.lower(1, d[1], /*joinable=*/false), nullptr);
+    EXPECT_EQ(runs.lower(0, d[0], /*joinable=*/true), nullptr);
   }
 }
 
@@ -4134,7 +4134,8 @@ TEST(Rv32ThreadedLoadRun, runTakesALastLoadThatHeadsALoadUsePair)
   const auto h = handlers_of(words);
   EXPECT_EQ(h[0], run_of(3));
   EXPECT_EQ(h[1], run_of(2));
-  EXPECT_EQ(h[2], (fused_load_handler<false>(Op::kLw, Op::kAdd, true)));
+  EXPECT_EQ(h[2], (fused_load_handler<false>(Op::kLw, Op::kAdd,
+                                             /*loaded_is_rs1=*/true)));
   EXPECT_EQ(expect_matches_canonical(words, 256, 100), Trap::kNone);
 }
 
@@ -4595,9 +4596,9 @@ TEST(Rv32ThreadedStoreRun, loweringNeverMixesLoadsAndStores)
     d.push_back(program->instruction_at(i).value());
   }
   MemoryRunLowering runs(256, /*trace=*/false);
-  EXPECT_EQ(runs.lower(3, d[3], true), nullptr);
-  EXPECT_EQ(runs.lower(1, d[1], true), nullptr); // slot 2 skipped
-  EXPECT_EQ(runs.lower(0, d[0], true), store_run_of(2));
+  EXPECT_EQ(runs.lower(3, d[3], /*joinable=*/true), nullptr);
+  EXPECT_EQ(runs.lower(1, d[1], /*joinable=*/true), nullptr); // slot 2 skipped
+  EXPECT_EQ(runs.lower(0, d[0], /*joinable=*/true), store_run_of(2));
 }
 
 TEST(Rv32ThreadedStoreRun, inBoundsRunsMatchCanonical)
@@ -4819,11 +4820,13 @@ TEST(Rv32ThreadedStoreRun, randomProgramsMatchCanonical)
     words.insert(words.end(), 3, kEcallWord);
     for (const Handler h : handlers_of(words, memory_bytes)) {
       for (uint32_t n = 2; n <= kMaxStoreRun; ++n) {
-        if (h == store_run_of(n) || h == store_run_of(n, true)) {
+        if (h == store_run_of(n) || h == store_run_of(n, /*descending=*/true)) {
           ++store_runs;
         }
-        if (h == byte_store_run_handler(n, false, false) ||
-            h == byte_store_run_handler(n, true, false)) {
+        if (h == byte_store_run_handler(n, /*descending=*/false,
+                                        /*trace=*/false) ||
+            h == byte_store_run_handler(n, /*descending=*/true,
+                                        /*trace=*/false)) {
           ++byte_store_runs;
         }
       }

@@ -735,8 +735,8 @@ TEST_F(Rv32ProductionMappingTest,
     return std::pair{std::move(program), std::move(memory)};
   };
 
-  auto [same_program, same_memory] = make_program(false);
-  auto [distinct_program, distinct_memory] = make_program(true);
+  auto [same_program, same_memory] = make_program(/*distinct=*/false);
+  auto [distinct_program, distinct_memory] = make_program(/*distinct=*/true);
   const auto same_addr = deploy_words(same_program, 0, same_memory);
   const auto distinct_addr = deploy_words(distinct_program, 1, distinct_memory);
 
