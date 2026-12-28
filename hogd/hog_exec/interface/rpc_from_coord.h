@@ -112,7 +112,7 @@ private:
   }
 
   // A reference to a block's context, to be handed to release_context().
-  using ContextRef = ExecutorStateManager::ContextRef;
+  using ContextRef = PerThreadARCRef<ExecutorContext>;
   using ContextStatus = SystemStatus<ContextRef>;
 
   // Acquires a reference to the context for block_id in the given mode. A null

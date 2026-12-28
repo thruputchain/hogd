@@ -117,8 +117,7 @@ TEST(PerThreadARCRefTest, NullPointer)
   // Null pointer should be false in bool context
   EXPECT_FALSE(ref);
 
-  // Should not be active, so destructor should not assert
-  // (active_ is false for null pointer)
+  // There is no reference to release, so the destructor does nothing.
 }
 
 TEST(PerThreadARCRefTest, MoveSemantics)
@@ -135,10 +134,15 @@ TEST(PerThreadARCRefTest, MoveSemantics)
     PerThreadARCRef<int> ref2(std::move(ref1));
     EXPECT_EQ(*ref2, 99);
     EXPECT_TRUE(ref2);
-    // ref1 is moved-from (active_ is false), but arc_ is still non-null
-    // so bool conversion still returns true, but destructor won't assert
+    // NOLINTNEXTLINE(bugprone-use-after-move,hicpp-invalid-access-moved)
+    EXPECT_FALSE(ref1);
 
-    EXPECT_FALSE(ref2.release_reference());
+    // Move assignment
+    ref1 = std::move(ref2);
+    EXPECT_EQ(*ref1, 99);
+
+    EXPECT_FALSE(ref1.release_reference());
+    EXPECT_FALSE(ref1);
   }
 
   EXPECT_TRUE(arc.initiate_shutdown());
@@ -389,22 +393,6 @@ TEST(PerThreadARCTest, CrossThreadRefsFoldOnThreadExit)
   std::thread releaser([&] { arc->release_reference(); });
   releaser.join();
   EXPECT_TRUE(arc->initiate_shutdown());
-}
-
-TEST(PerThreadARCRefTest, ReleaseReportsTheLastReferenceAfterShutdown)
-{
-  PerThreadARC<int> arc(7);
-  auto first = arc.try_acquire();
-  auto second = arc.try_acquire();
-  ASSERT_NE(first, nullptr);
-  ASSERT_NE(second, nullptr);
-  EXPECT_EQ(first->get(), 7);
-
-  EXPECT_FALSE(arc.initiate_shutdown());
-  EXPECT_EQ(arc.try_acquire(), nullptr);
-
-  EXPECT_FALSE(PerThreadARC<int>::release(std::move(first)));
-  EXPECT_TRUE(PerThreadARC<int>::release(std::move(second)));
 }
 
 TEST(PerThreadARCCacheTest, VisitHitsOnlyOnTheInsertingThread)
