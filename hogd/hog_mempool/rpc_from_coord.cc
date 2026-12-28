@@ -1998,20 +1998,21 @@ MempoolCoordinatorRpc::schedulercoord_propose_block(BlockID parent_id,
 SchedulerProposalResult
 MempoolCoordinatorRpc::PendingBlock::take_proposal_reply()
 {
-  SchedulerProposalResult reply = std::move(proposal_result);
+  // Copy with the payloads set aside, so the copy stays cheap. If it throws,
+  // the segment sizes are still here and a retry can rebuild the reply.
+  SchedulerProposedBlock &kept = proposal_result.proposed_block();
+  ProposalTxs &kept_txs = kept.proposal.transactions;
+  auto txs_xdr = std::move(kept.txs.xdr);
+  auto hashes_xdr = std::move(kept_txs.signed_hash.xdr);
+  auto data_xdr = std::move(kept_txs.nondeterministic_data.xdr);
+  kept.txs.xdr = {};
+  kept_txs.signed_hash.xdr = {};
+  kept_txs.nondeterministic_data.xdr = {};
+  SchedulerProposalResult reply = proposal_result;
   SchedulerProposedBlock &block = reply.proposed_block();
-  ProposalTxs &proposal_txs = block.proposal.transactions;
-  // Set the payloads aside so that copying the rest stays cheap.
-  auto txs_xdr = std::move(block.txs.xdr);
-  auto hashes_xdr = std::move(proposal_txs.signed_hash.xdr);
-  auto data_xdr = std::move(proposal_txs.nondeterministic_data.xdr);
-  block.txs.xdr = {};
-  proposal_txs.signed_hash.xdr = {};
-  proposal_txs.nondeterministic_data.xdr = {};
-  proposal_result = reply;
   block.txs.xdr = std::move(txs_xdr);
-  proposal_txs.signed_hash.xdr = std::move(hashes_xdr);
-  proposal_txs.nondeterministic_data.xdr = std::move(data_xdr);
+  block.proposal.transactions.signed_hash.xdr = std::move(hashes_xdr);
+  block.proposal.transactions.nondeterministic_data.xdr = std::move(data_xdr);
   return reply;
 }
 
