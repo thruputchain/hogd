@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "hogd/base/bits.h"
+#include "hogd/base/cleanup.h"
 #include "hogd/base/io.h"
 #include "hogd/base/log.h"
 #include "hogd/base/os.h"
@@ -258,6 +259,10 @@ Database::background_worker(const std::stop_token &stoken)
         freed_bytes = item_allocator_.compact(1.0F);
       }
       bool not_oom = freed_bytes > 0 || disk_writer_.bytes_buffered() > 0;
+      if (!not_oom) {
+        auto snap_writer = snap_writer_.take();
+        not_oom = *snap_writer && (*snap_writer)->bytes_buffered() > 0;
+      }
       loglet_allocator_->low_mem_done(not_oom);
     }
 
@@ -465,6 +470,8 @@ Database::write_snapshot(const std::string &path, uint64_t begin_lsn,
   // start snap writer bg thread; this also configures writer so that
   // sync() at end of snapshotting writes a commit record for end_lsn - 1.
   snap_writer.init(end_lsn - 1, tmp_path, kMaxFileSize);
+  *snap_writer_.take() = &snap_writer;
+  Defer clear_snap_writer{[this] { *snap_writer_.take() = nullptr; }};
 
   // Atomic: the mutation callback runs on concurrent put()/remove() threads.
   std::atomic<bool> copy_failed{false};

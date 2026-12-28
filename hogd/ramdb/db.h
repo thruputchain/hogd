@@ -30,6 +30,7 @@
 #include "hogd/ramdb/item_allocator.h"
 #include "hogd/ramdb/loglet.h"
 #include "hogd/ramdb/scalable_map.h"
+#include "x23/mvar.h"
 
 namespace hogd {
 
@@ -271,6 +272,10 @@ private:
   // before publishing its result, so a caller that claims it (acquire) also
   // observes the thread's max_snapshot_end_lsn_ update.
   std::atomic<bool> snapshot_running_{false};
+
+  // The running snapshot's writer, or null. Its queued buffers return memory
+  // to loglet_allocator_, so the low-memory check counts them.
+  x23::MVar<DiskWriter *> snap_writer_{nullptr};
 
   // WAL bytes already on disk when the database was opened. Counted as
   // uncovered until a snapshot completes; cleanup may not yet have removed
