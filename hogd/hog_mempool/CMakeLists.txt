@@ -38,6 +38,12 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND WITH_JEMALLOC
   if(NOT EXISTS "${jemalloc_archive}")
     message(FATAL_ERROR "hog-mempool requires libjemalloc_pic.a or libjemalloc.a in ${jemalloc_dir}")
   endif()
+  if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+    # Resolve new/delete in libc++ before jemalloc's libstdc++ wrappers.
+    # Pull in jemalloc's malloc even when only libc++ references it.
+    target_link_libraries(hog-mempool c++)
+    target_link_options(hog-mempool PRIVATE "LINKER:-u,malloc")
+  endif()
   target_link_libraries(hog-mempool "${jemalloc_archive}")
 endif()
 
