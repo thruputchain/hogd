@@ -265,7 +265,9 @@ TEST_P(RpcServerModes, CheckedServerCompletesRequests)
 
 TEST_F(RpcServerStatus, SetupErrorsReturnWithoutStartingOrWaiting)
 {
-  auto occupied = try_tcplisten(address_);
+  // On macOS a wildcard listener can share a port with a loopback listener, so
+  // occupy the wildcard address.
+  auto occupied = try_tcplisten(uint16_t{0});
   ASSERT_TRUE(occupied);
   sockaddr_storage bound;
   ASSERT_FALSE(try_local_addr_to(&bound, *occupied));
