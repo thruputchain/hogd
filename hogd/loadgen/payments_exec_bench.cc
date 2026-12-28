@@ -1,10 +1,9 @@
 #include <benchmark/benchmark.h>
 
-#include <expected>
 #include <memory>
-#include <string>
 
 #include "exec_result.hh"
+#include "hogd/base/log.h"
 #include "hogd/base/types.h"
 #include "hogd/hog_exec/precompiles/context.h"
 #include "hogd/hog_exec/runtime/native_contract_test_framework.h"
@@ -36,26 +35,6 @@ public:
   void SetUp(benchmark::State &state) override
   {
     const auto num_accounts = static_cast<uint32_t>(state.range(0));
-    if (auto ready = set_up_workload(num_accounts); !ready) {
-      state.SkipWithError(ready.error());
-    }
-  }
-
-  void TearDown(benchmark::State & /*state*/) override
-  {
-    work_txs_ = SignedTransactionBatch{};
-    context_.reset();
-    framework_.reset();
-  }
-
-protected:
-  std::unique_ptr<NativeContractTestFramework> framework_;
-  std::unique_ptr<RuntimeContext> context_;
-  SignedTransactionBatch work_txs_;
-
-private:
-  std::expected<void, std::string> set_up_workload(uint32_t num_accounts)
-  {
     // A pool of distinct work txs to cycle through; abort keeps them reusable.
     constexpr uint64_t kPoolTxs = 1000;
 
@@ -69,67 +48,51 @@ private:
     });
 
     auto init_result = exp.generate_experiment();
-    if (!init_result.has_value()) {
-      return std::unexpected<std::string>(
-          "failed to generate erc20 experiment");
-    }
+    CHECK(init_result.has_value());
     framework_->run_genesis_initialization(
         init_result.value().genesis_configuration);
-    auto run_initialization_block =
-        [&](auto const &init_block) -> std::expected<void, std::string> {
+    auto run_initialization_block = [&](auto const &init_block) {
       for (auto const &tx : init_block) {
         auto handler =
             framework_->make_new_system_call_handler(tx.tx, *context_);
-        if (!handler.root_invoke()().is_root_success()) {
-          return std::unexpected<std::string>(
-              "initialization transaction failed");
-        }
-        if (handler.try_commit_transaction()() != ExecResult::ExecResultOK) {
-          return std::unexpected<std::string>(
-              "failed to commit init transaction");
-        }
+        CHECK(handler.root_invoke()().is_root_success());
+        CHECK_EQ(handler.try_commit_transaction()(), ExecResult::ExecResultOK);
         // mint/initialize emit events; drain them so the committed handler
         // isn't destroyed with events still pending.
-        if (!handler
-                 .emit_events(ExecResult::ExecResultOK,
-                              ProposedTransaction{.signed_tx = tx})()
-                 .has_value()) {
-          return std::unexpected<std::string>("failed to emit init events");
-        }
+        CHECK(handler
+                  .emit_events(ExecResult::ExecResultOK,
+                               ProposedTransaction{.signed_tx = tx})()
+                  .has_value());
       }
       framework_->advance_block();
-      return {};
     };
-    if (auto ran =
-            run_initialization_block(init_result.value().genesis_ceremony_txs);
-        !ran) {
-      return ran;
-    }
+    run_initialization_block(init_result.value().genesis_ceremony_txs);
     for (auto const &init_block : init_result.value().initialization_txs) {
-      if (auto ran = run_initialization_block(init_block); !ran) {
-        return ran;
-      }
+      run_initialization_block(init_block);
     }
 
     auto extend_result = exp.extend_experiment(kPoolTxs, 1'000'000)();
-    if (!extend_result.has_value()) {
-      return std::unexpected<std::string>("failed to extend erc20 experiment");
-    }
+    CHECK(extend_result.has_value());
     parallel_batch_to_t(extend_result.value().work_txs, work_txs_,
                         kNoBatchSizeLimit)();
-    if (work_txs_.empty()) {
-      return std::unexpected<std::string>("no work transactions generated");
-    }
-    return {};
+    CHECK(!work_txs_.empty());
   }
+
+  void TearDown(benchmark::State & /*state*/) override
+  {
+    work_txs_ = SignedTransactionBatch{};
+    context_.reset();
+    framework_.reset();
+  }
+
+protected:
+  std::unique_ptr<NativeContractTestFramework> framework_;
+  std::unique_ptr<RuntimeContext> context_;
+  SignedTransactionBatch work_txs_;
 };
 
 BENCHMARK_DEFINE_F(PaymentsExecBench, transfer)(benchmark::State &state)
 {
-  if (work_txs_.empty()) {
-    return; // SetUp already called SkipWithError.
-  }
-
   uint64_t gas_per_tx = 0;
   size_t i = 0;
   for (auto _ : state) {
