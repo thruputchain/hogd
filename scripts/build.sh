@@ -154,7 +154,7 @@ CC="${CC}" CXX="${CXX}" $CMAKE -DCMAKE_CXX_FLAGS="${CXX_FLAGS}" \
   "${GENERATOR_FLAGS[@]}" \
   "${CMAKE_INJECT[@]}" \
   "${CMAKE_FLAGS[@]}" \
-  "$ROOT_DIR" || exit $?
+  "$ROOT_DIR"
 
 if test -z "$NO_BUILD"; then
   if test -z "$BUILD_JOBS"; then
