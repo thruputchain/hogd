@@ -88,6 +88,7 @@ endif()
 add_executable(
   hog_db_test
   $<TARGET_OBJECTS:alloc_fault_test_support>
+  auth_change_subscription_manager_test.cc
   auth_subscription_test.cc
   background_commit_worker_test.cc
   commit_sync_boundary_test.cc
