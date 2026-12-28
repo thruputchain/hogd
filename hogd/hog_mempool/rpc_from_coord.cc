@@ -1801,7 +1801,7 @@ MempoolCoordinatorRpc::schedulercoord_propose_block(BlockID parent_id,
          "{} at timepoint {}",
          nominated_block_cache_.block_id, parent_id, context.block_timepoint);
     nomination_telemetry.retry = true;
-    co_return cached;
+    co_return nominated_block_cache_.rebuild_proposal_reply();
   }
 
   std::atomic<BlockID> proposal_block_id{0};
@@ -1992,9 +1992,52 @@ MempoolCoordinatorRpc::schedulercoord_propose_block(BlockID parent_id,
       .default_wallet = last_committed_block_.default_wallet,
       .network_config = last_committed_block_.network_config};
   debug("schedulercoord_nominate ret");
-  // Return a copy: an identical retry replays the cached reply until a commit
-  // clears the nomination.
-  co_return nominated_block_cache_.proposal_result;
+  co_return nominated_block_cache_.take_proposal_reply();
+}
+
+SchedulerProposalResult
+MempoolCoordinatorRpc::PendingBlock::take_proposal_reply()
+{
+  SchedulerProposalResult reply = std::move(proposal_result);
+  SchedulerProposedBlock &block = reply.proposed_block();
+  ProposalTxs &proposal_txs = block.proposal.transactions;
+  // Set the payloads aside so that copying the rest stays cheap.
+  auto txs_xdr = std::move(block.txs.xdr);
+  auto hashes_xdr = std::move(proposal_txs.signed_hash.xdr);
+  auto data_xdr = std::move(proposal_txs.nondeterministic_data.xdr);
+  block.txs.xdr = {};
+  proposal_txs.signed_hash.xdr = {};
+  proposal_txs.nondeterministic_data.xdr = {};
+  proposal_result = reply;
+  block.txs.xdr = std::move(txs_xdr);
+  proposal_txs.signed_hash.xdr = std::move(hashes_xdr);
+  proposal_txs.nondeterministic_data.xdr = std::move(data_xdr);
+  return reply;
+}
+
+SchedulerProposalResult
+MempoolCoordinatorRpc::PendingBlock::rebuild_proposal_reply() const
+{
+  SchedulerProposalResult reply = proposal_result;
+  SchedulerProposedBlock &block = reply.proposed_block();
+  // A batch's payload is its objects' encodings in order, however they are
+  // split into segments, so the kept segment sizes still describe it.
+  auto encode = [](const auto &objs, auto &batch) {
+    size_t num_bytes = 0;
+    for (const uint32_t segment_bytes : batch.segment_bytes) {
+      num_bytes += segment_bytes;
+    }
+    batch.xdr.reserve(num_bytes);
+    for (const auto &obj : objs) {
+      CHECK(x23::try_serialize_to(&batch.xdr, obj).has_value());
+    }
+    CHECK_EQ(batch.xdr.size(), num_bytes);
+  };
+  encode(txs, block.txs);
+  encode(result_signed_tx_hashes, block.proposal.transactions.signed_hash);
+  encode(result_tx_nominations,
+         block.proposal.transactions.nondeterministic_data);
+  return reply;
 }
 
 x23::Async<SchedulerValidationOutcome>

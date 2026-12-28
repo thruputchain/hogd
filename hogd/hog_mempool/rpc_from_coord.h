@@ -545,9 +545,16 @@ private:
     void clear_nomination()
     {
       block_id = 0;
-      // Switching to the void arm releases the cached reply and its tx batches.
       proposal_result.outcome(SchedulerProposalOutcome::SchedulerProposalError);
     }
+
+    // Move the finished reply out, keeping everything but the batch payloads,
+    // so the usual case does not copy a block-sized reply.
+    SchedulerProposalResult take_proposal_reply();
+
+    // The reply [take_proposal_reply] returned, byte for byte, with the
+    // payloads encoded again from the transactions kept for the commit.
+    SchedulerProposalResult rebuild_proposal_reply() const;
 
     x23::Vec<ExecResult> statuses =
         x23::Vec<ExecResult>(kMaxBlockSize, ExecResult::ExecResultSystemError);

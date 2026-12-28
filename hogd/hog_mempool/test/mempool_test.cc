@@ -1632,14 +1632,15 @@ TEST(Mempool, ReproposeReturnsPendingBlock)
   MempoolTestInfra server;
   auto &coord = server.mempool_coord_rpc();
   fib_client_t fib_client(MempoolTestInfra::kAccountAddresses[0]);
-  const SignedTransactionBatch txs = generate_unsigned_txs(fib_client, 1);
+  // Enough transactions that the reply's batches have several segments.
+  const SignedTransactionBatch txs = generate_unsigned_txs(fib_client, kNumTxs);
   coord.schedulercoord_submit_vetted({}, t_to_parallel_batch(txs)())();
   const DbTip parent = coord.schedcoord_get_tip()().db_tip();
   ProposalContext context{.block_timepoint =
                               parent.value.proposal_header.block_timepoint + 1};
   const auto first = propose_block(server, parent, context);
   ASSERT_EQ(first.outcome(), SchedulerProposalOutcome::SchedulerProposalOK);
-  ASSERT_FALSE(first.proposed_block().txs.xdr.empty());
+  ASSERT_GT(first.proposed_block().txs.segment_tokens.size(), 1UL);
 
   // The next event open must still be pending after all of the retries.
   server.event_aggregator().fail_next_open_block();
