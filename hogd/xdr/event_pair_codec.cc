@@ -1,7 +1,5 @@
 #include "hogd/xdr/event_pair_codec.h"
 
-#include <cstddef>
-#include <cstdint>
 #include <expected>
 #include <format>
 #include <span>
@@ -11,6 +9,7 @@
 
 #include "event.hh"
 #include "event_rpc.hh"
+#include "hogd/base/types.h"
 #include "indexer.hh"
 #include "transaction.hh"
 #include "x23/serialize.h"

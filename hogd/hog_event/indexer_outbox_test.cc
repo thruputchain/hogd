@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <future>
 #include <latch>
+#include <ranges>
 #include <span>
 #include <string>
 #include <string_view>
