@@ -193,7 +193,7 @@ AuthServer::register_auth_data_updates(
   co_await forward_key_changes(height, key_changes);
 }
 
-x23::Async<void>
+x23::Async<x23::XdrStatus<void>>
 AuthServer::ForwardKeyChangeChunk::operator()(ChunkPosition position,
                                               ChunkItems<KeyChange> changes)
 {
@@ -203,7 +203,8 @@ AuthServer::ForwardKeyChangeChunk::operator()(ChunkPosition position,
                                 .chunk_index = position.index,
                                 .chunk_count = position.count,
                                 .changes = changes};
-  co_await client.mempoolauth_auth_data_changed_chunk(view);
+  return MempoolAuth1::try_client{client.__send_call}
+      .mempoolauth_auth_data_changed_chunk(view);
 }
 
 x23::Async<void>

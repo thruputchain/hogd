@@ -24,12 +24,13 @@
 #include "x23/corosync.h"
 #include "x23/format.h"
 #include "x23/refcnt.h"
+#include "x23/serialize.h"
 #include "x23/sockio.h"
 #include "x23/vec.h"
 
 namespace hogd {
 
-x23::Async<void>
+x23::Async<x23::XdrStatus<void>>
 AuthChangeSubscriptionManager::ForwardKeyChangeChunk::operator()(
     ChunkPosition position, ChunkItems<KeyChange> changes)
 {
@@ -39,7 +40,8 @@ AuthChangeSubscriptionManager::ForwardKeyChangeChunk::operator()(
                                 .chunk_index = position.index,
                                 .chunk_count = position.count,
                                 .changes = changes};
-  co_await client.authdb_forward_key_changes_chunk(view);
+  return AuthDB1::try_client{client.__send_call}
+      .authdb_forward_key_changes_chunk(view);
 }
 
 x23::Detached
