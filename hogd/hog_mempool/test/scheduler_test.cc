@@ -648,6 +648,11 @@ TEST(Scheduler, SignedVariantsShareHashSetLifetime)
   scheduler->add_txs({a}, {tx_hash})();
   auto held_a = scheduler->find_signed_tx(sha256(a));
 
+  {
+    auto [entry, lock] = scheduler->txs_.find(sha256(a));
+    ASSERT_NE(entry, nullptr);
+    ASSERT_EQ((*entry)->signed_tx_hashes, nullptr);
+  }
   scheduler->add_txs({b}, {tx_hash}, {sha256(b)},
                      Scheduler::CachedVariant::kSubmitVetted)();
   std::weak_ptr<Scheduler::TxValue::SignedHashes> shared_hashes;
