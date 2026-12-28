@@ -193,10 +193,8 @@ xdr_cpu_to_be(T value)
 // to/from a parallel batch.
 constexpr size_t kNumThreadsForParallelBatch = 20;
 
-// Batch helpers run a batch on the calling thread, instead of dispatching
-// chunks to the pool, when it holds fewer than kMinParallelBatchSize objects
-// and, where its encoded size is known, at most kMaxInlineBatchBytes. The byte
-// bound keeps a few large transactions from tying up an RPC read loop.
+// Run a batch on the calling thread only if it is small; the byte bound keeps
+// a few large transactions from tying up an RPC read loop.
 inline constexpr size_t kMinParallelBatchSize = 32;
 inline constexpr size_t kMaxInlineBatchBytes = 64 * 1024;
 

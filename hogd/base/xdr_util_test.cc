@@ -296,11 +296,8 @@ TEST(ParallelBatchToTTest, RejectsSegmentBytesLargerThanXdr)
   EXPECT_FALSE(parallel_batch_to_t(batch, parsed, kNoBatchSizeLimit)());
 }
 
-// The cases above decode on the calling thread (fewer than
-// kMinParallelBatchSize objects). This one is large enough to take the pooled
-// path. A trailing byte in the first segment passes the aggregate token and
-// byte checks, so only that segment's pooled worker can reject it, and the
-// valid segments after it must not mask the failure.
+// The trailing byte passes the aggregate checks, so only the first segment's
+// pooled worker can reject it, and later valid segments must not mask that.
 TEST(ParallelBatchToTTest, PooledPathRejectsTrailingByteInEarlySegment)
 {
   SignedTransactionBatch txs(kMinParallelBatchSize,

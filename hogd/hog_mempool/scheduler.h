@@ -82,11 +82,9 @@ public:
   // [signed_tx_hashes] holds each tx's [SignedTransactionHash], aligned with
   // [txs] and [tx_hashes]. [on_variant] decides between a submission and a
   // different signed encoding of its body that is already cached.
+  // [encoded_bytes] bounds the txs' total encoded size; small batches are added
+  // on the calling thread (see [run_batch_inline]).
   x23::Async<SchedGatewaySubmitOutcomeBatch>
-  //
-  // [encoded_bytes] bounds the txs' total encoded size. A small batch within
-  // [kMaxInlineBatchBytes] is added on the calling thread; an unknown size
-  // keeps the pool dispatch.
   add_txs(const x23::XdrVec<SignedTransaction> &txs,
           const x23::XdrVec<TransactionHash> &tx_hashes,
           const SignedTransactionHashBatch &signed_tx_hashes,
