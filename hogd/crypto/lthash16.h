@@ -39,19 +39,19 @@ public:
   LtHash16() { state_.fill(0); }
   explicit LtHash16(const State &state) : state_(state) {}
 
-  void add(x23::BufView element) { apply(element, false); }
-  void remove(x23::BufView element) { apply(element, true); }
+  void add(x23::BufView element) { apply(element, /*negate=*/false); }
+  void remove(x23::BufView element) { apply(element, /*negate=*/true); }
 
   // Piecewise overloads: hash the element [key_len + key + type_byte + value]
   // (the key length frames the key/value boundary; see apply_pieces) without
   // requiring a contiguous buffer.
   void add(x23::BufView key, uint8_t type, x23::BufView value)
   {
-    apply_pieces(key, type, value, false);
+    apply_pieces(key, type, value, /*negate=*/false);
   }
   void remove(x23::BufView key, uint8_t type, x23::BufView value)
   {
-    apply_pieces(key, type, value, true);
+    apply_pieces(key, type, value, /*negate=*/true);
   }
 
   void reset() { state_.fill(0); }

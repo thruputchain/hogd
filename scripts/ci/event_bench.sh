@@ -48,3 +48,11 @@ echo 'clone metrics history' # This is idempotent
 
 echo 'log event server metrics'
 ./scripts/log_metric.sh event_server_bench event_server_bench_log
+
+# The block's tree of outbound messages (OutboundTree). It runs on this host
+# alone, not against the event server above, so it is its own metric.
+echo 'run outbound tree benchmark'
+./$BUILD_DIR/hogd/container/merkle/outbound_tree_bench --benchmark_format=json >outbound_tree_bench_log
+
+echo 'log outbound tree metrics'
+./scripts/log_metric.sh outbound_tree_bench outbound_tree_bench_log

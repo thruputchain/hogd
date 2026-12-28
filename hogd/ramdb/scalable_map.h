@@ -72,7 +72,7 @@ public:
   DBStatus<uint8_t> get_type(std::span<const std::byte> key);
 
   // item_fits reports whether an item with the given key and value lengths is
-  // within RAMDB's storage limits — exactly the predicate put() enforces with
+  // within RAMDB's storage limits, exactly the predicate put() enforces with
   // DBCode::kTooBig. Exposed so callers staging a write can reject an oversized
   // item up front (per transaction) instead of failing at write-back.
   static constexpr bool item_fits(size_t key_len, size_t value_len)
@@ -124,6 +124,9 @@ public:
           return sum + cnt.load(std::memory_order_relaxed);
         });
   }
+
+  // bucket_count returns the current number of buckets.
+  size_t bucket_count() const { return buckets_.size(); }
 
   // for_each executes func on each element.
   void for_each(std::invocable<ItemHeader *> auto func)

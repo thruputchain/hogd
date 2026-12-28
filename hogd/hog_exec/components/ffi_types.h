@@ -39,7 +39,7 @@ namespace hogd::generated {
 // one after a variant body was written is undefined behavior (the
 // common-initial-sequence rule only covers struct members). Use the tag()
 // accessor, which reads the discriminant out of the object representation
-// with memcpy — well-defined for these trivially copyable types no matter
+// with memcpy, well-defined for these trivially copyable types no matter
 // which variant body is active or whether the value was copied in as raw
 // bytes from guest memory.
 //
@@ -48,9 +48,9 @@ namespace hogd::generated {
 // over by a variant shorter than the union, are spelled out as `reserved`
 // members rather than left as implicit padding.
 //
-// This is load-bearing, not cosmetic. GetAuthClaim writes the whole object
+// This is required, not cosmetic. GetAuthClaim writes the whole object
 // representation back into contract memory, and implicit padding bytes are
-// indeterminate — they hold whatever the host stack last left there. Writing
+// indeterminate: they hold whatever the host stack last left there. Writing
 // them back would leak host memory to an untrusted contract, and would make
 // the bytes a contract observes depend on the compiler rather than on the
 // value, so two honest validators could hand the same contract different

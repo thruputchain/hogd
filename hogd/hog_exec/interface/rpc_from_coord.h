@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <atomic>
-#include <cassert>
 #include <limits>
 #include <memory>
 #include <utility>
@@ -43,13 +42,9 @@ public:
     }
     self_executor_id_ = exec_result.exec_id;
 
-    DatabaseIdentifier identifier{ShardedDB(exec_result)};
-    auto db_proxy = std::make_unique<DatabaseProxy>(std::move(identifier));
-    auto event_server_proxy = std::make_unique<EventServerProxy>(
+    executor_states_ = std::make_unique<ExecutorStateManager>(
+        DatabaseIdentifier{ShardedDB(exec_result)},
         EventServerProxy::make_from_exec_result(exec_result.event));
-    executor_states_ =
-        std::make_unique<ExecutorStateManager>(std::move(db_proxy),
-                                               std::move(event_server_proxy));
     ready_flag_ = true;
   }
 
@@ -66,7 +61,7 @@ public:
   ExecutorMempoolRpc(ExecutorMempoolRpc &&) = delete;
   ExecutorMempoolRpc &operator=(ExecutorMempoolRpc &&) = delete;
 
-  static x23::Async<void> executorsched_null() { co_return; }
+  static void executorsched_null() {}
 
   x23::Async<ExecProposeResult>
   executorsched_propose_transaction(BlockID block_id,
@@ -95,7 +90,7 @@ public:
 
   // It is an error to shut down the executor while there are transactions
   // that are still running.
-  x23::Async<void> executorsched_shutdown();
+  void executorsched_shutdown();
 
   void shut_down()
   {
@@ -116,12 +111,18 @@ private:
     return executor_states_ != nullptr;
   }
 
+  using ContextStatus = SystemStatus<PerThreadARC<ExecutorContext> *>;
+
   // Acquires a reference to the context for block_id in the given mode. A null
   // value means there is no usable context (not initialized, not found, or a
   // mode mismatch); an error means a late event-server error surfaced while
   // releasing during a mode-mismatch cleanup and must be propagated.
-  [[nodiscard]] x23::Async<SystemStatus<PerThreadARC<ExecutorContext> *>>
+  [[nodiscard]] x23::MaybeAsync<ContextStatus>
   try_get_context(BlockID block_id, ExecutionMode mode);
+  // Drops a context found in the wrong mode.
+  [[nodiscard]] x23::Async<ContextStatus>
+  release_mismatched_context(BlockID block_id,
+                             PerThreadARC<ExecutorContext> *ctx);
   // Releases the caller's reference. If this was the last reference, runs the
   // deferred gc and returns its result so a late event-server error can be
   // folded into the in-flight transaction's result.
@@ -131,15 +132,12 @@ private:
   struct TxIDAllocator {
     uint64_t value_ = 0;
     uint64_t limit_ = 0;
-    std::atomic<uint64_t> *base_pool_ = nullptr;
 
-    uint64_t allocate(uint32_t count)
+    uint64_t allocate(std::atomic<uint64_t> &base_pool, uint32_t count)
     {
-      assert(base_pool_ != nullptr);
       if (value_ + count > limit_) {
-        value_ =
-            base_pool_->fetch_add(std::max<uint64_t>(kBaseAllocSize, count),
-                                  std::memory_order_relaxed);
+        value_ = base_pool.fetch_add(std::max<uint64_t>(kBaseAllocSize, count),
+                                     std::memory_order_relaxed);
         limit_ = value_ + std::max<uint64_t>(kBaseAllocSize, count);
       }
       uint64_t result = value_;

@@ -3,6 +3,7 @@ add_subdirectory(base)
 add_subdirectory(container)
 add_subdirectory(rust)
 add_subdirectory(crypto)
+add_subdirectory(db_shard_routing)
 add_subdirectory(hog_event)
 add_subdirectory(http)
 add_subdirectory(metrics)
@@ -91,6 +92,7 @@ add_dependencies(
   generate_syscall_inner_h
   generate_syscall_meta_h
   generate_crypto_ffi_h
+  generate_ramdb_ffi_h
   roundtrip_hh
   xdrtest
 )

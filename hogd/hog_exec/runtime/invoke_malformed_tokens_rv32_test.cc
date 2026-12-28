@@ -28,14 +28,13 @@
 #include "built_contracts/invoke_malformed_tokens_test.h"
 #include "ffi_enums.hh"
 #include "hogd/base/types.h"
+#include "hogd/hog_exec/components/contract_trait.h"
 #include "hogd/hog_exec/precompiles/context.h"
-#include "hogd/hog_exec/runtime/contract_trait.h"
 #include "hogd/hog_exec/runtime/contract_trait_client.h"
 #include "hogd/hog_exec/runtime/gas_cost_table.h"
 #include "hogd/hog_exec/runtime/native_contract_test_framework.h"
 #include "hogd/hog_exec/runtime/runtime.h"
 #include "hogd/hog_exec/runtime/rv32/rv32_contract.h"
-#include "rpc_types.hh"
 #include "syscall.hh"
 #include "syscall_error.hh"
 #include "transaction.hh"
@@ -107,12 +106,6 @@ expect_rejected_before_child_frame(SyscallTrace const &record,
 // NOLINTNEXTLINE(misc-use-internal-linkage)
 class InvokeMalformedTokensRv32Test : public ::testing::Test,
                                       public NativeContractTestFramework {
-public:
-  InvokeMalformedTokensRv32Test()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
 protected:
   using contract_meta = ContractTraitMeta<
       invoke_malformed_tokens_test::InvokeMalformedTokensTest>;

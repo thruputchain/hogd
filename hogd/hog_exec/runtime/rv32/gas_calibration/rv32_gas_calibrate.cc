@@ -4,23 +4,22 @@
 
 #include <algorithm>
 #include <cmath>
-#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
-#include <exception>
 #include <expected>
 #include <format>
 #include <memory>
 #include <print>
 #include <span>
-#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
 
+#include "hogd/base/log.h"
+#include "hogd/base/types.h"
 #include "hogd/hog_exec/runtime/rv32/gas_calibration/kernel.h"
 #include "hogd/hog_exec/runtime/rv32/gas_calibration/lowering_audit.h"
 #include "hogd/hog_exec/runtime/rv32/gas_calibration/measure.h"
@@ -212,10 +211,10 @@ run_sweep(const KernelSpec &base, const Options &options, double filler_ns,
   if (result.is_pair) {
     const auto [first, second] = pair_components(base.pair);
     result.pair_ops = {op_name(first), op_name(second)};
-    result.scheduled_gas = scheduled_gas_for(first) + scheduled_gas_for(second);
+    result.scheduled_gas = gas_cost_for_op(first) + gas_cost_for_op(second);
   }
   else {
-    result.scheduled_gas = scheduled_gas_for(base.target);
+    result.scheduled_gas = gas_cost_for_op(base.target);
   }
 
   const std::vector<uint32_t> counts =
@@ -666,8 +665,8 @@ run_syscall_sweep(SyscallShape shape, const Options &options, double filler_ns)
   result.guest_slots_per_call = syscall_shape_slots(shape);
   result.output_bytes = syscall_shape_output_bytes(shape);
   result.scheduled_gas_per_call =
-      scheduled_gas_for(Op::kEcall) +
-      ((result.guest_slots_per_call - 1) * scheduled_gas_for(Op::kAddi));
+      gas_cost_for_op(Op::kEcall) +
+      ((result.guest_slots_per_call - 1) * gas_cost_for_op(Op::kAddi));
 
   const std::vector<uint32_t> counts =
       syscall_sweep_counts(options.body_slots, options.quick, shape);
@@ -1009,7 +1008,7 @@ plan_jumps(const Options &options)
   return plans;
 }
 
-SweepResult
+std::expected<SweepResult, std::string>
 run_jump_sweep(JumpSpec spec, const Options &options)
 {
   SweepResult result;
@@ -1018,7 +1017,7 @@ run_jump_sweep(JumpSpec spec, const Options &options)
   result.context = jump_context_name(spec);
   result.working_set = "none";
   result.magnitude = "default";
-  result.scheduled_gas = scheduled_gas_for(spec.target);
+  result.scheduled_gas = gas_cost_for_op(spec.target);
   result.saturated_note =
       spec.context == OperandContext::kTargetChase
           ? "sequence validation: 2 LW + JALR + JAL per dispatch, including "
@@ -1028,8 +1027,7 @@ run_jump_sweep(JumpSpec spec, const Options &options)
   HaltHost host;
   auto kernel = build_jump_kernel(spec);
   if (!kernel) {
-    throw std::runtime_error("jump kernel: " +
-                             kernel_error_name(kernel.error()));
+    return std::unexpected("jump kernel: " + kernel_error_name(kernel.error()));
   }
   const auto lower = [](const Kernel &k) {
     return ThreadedMachinePreInstantiation::create(k.code, k.initial_memory, 0,
@@ -1038,18 +1036,15 @@ run_jump_sweep(JumpSpec spec, const Options &options)
   };
   auto seed = lower(kernel->kernel);
   if (!seed) {
-    throw std::runtime_error("jump probe did not lower");
+    return std::unexpected<std::string>("jump probe did not lower");
   }
   spec.trip_count =
       tune_trip_count(*seed, host, spec.trip_count, options.target_ns);
+  // The tuned count still loads with one addi, so the layout is unchanged.
   kernel = build_jump_kernel(spec);
-  if (!kernel) {
-    throw std::runtime_error("tuned jump kernel did not build");
-  }
+  CHECK(kernel.has_value());
   auto program = lower(kernel->kernel);
-  if (!program) {
-    throw std::runtime_error("tuned jump kernel did not lower");
-  }
+  CHECK(program.has_value());
   std::vector<MeasurementPoint> points{
       {.label = result.op + "/" + result.context,
        .x = 0.0,
@@ -1063,7 +1058,7 @@ run_jump_sweep(JumpSpec spec, const Options &options)
   if (!point.ran_clean || point.samples.size() != options.repeats ||
       point.samples.size() < 3 || !std::isfinite(point.median()) ||
       point.median() <= 0) {
-    throw std::runtime_error("invalid jump measurement: " + result.context);
+    return std::unexpected("invalid jump measurement: " + result.context);
   }
   result.ns_upper_bound = point.median() / kernel->kernel.target_units;
   result.ns_per_instruction = result.ns_upper_bound;
@@ -1203,7 +1198,7 @@ emit_json(std::FILE *out, const Options &options, const Provenance &provenance,
   std::println(out, "  ]\n}}");
 }
 
-int
+std::expected<int, std::string>
 main_impl(int argc, char **argv)
 {
   Options options;
@@ -1344,7 +1339,12 @@ main_impl(int argc, char **argv)
     for (const JumpSpec &spec : plan_jumps(options)) {
       std::println(stderr, "jump {} {}", op_name(spec.target),
                    jump_context_name(spec));
-      sweeps.push_back(run_jump_sweep(spec, options));
+      std::expected<SweepResult, std::string> sweep =
+          run_jump_sweep(spec, options);
+      if (!sweep) {
+        return std::unexpected(std::move(sweep.error()));
+      }
+      sweeps.push_back(std::move(*sweep));
       if (spec.context == OperandContext::kTargetChase) {
         std::println(stderr, "  {:.4f} ns/sequence (2 LW + JALR + JAL)",
                      sweeps.back().ns_upper_bound);
@@ -1387,11 +1387,16 @@ main_impl(int argc, char **argv)
   }
 
   std::println(stderr, "measuring validation workloads...");
-  const std::vector<WorkloadResult> workloads =
-      options.syscalls_only
-          ? std::vector<WorkloadResult>{}
-          : measure_workloads(options.repeats, options.warmup_runs,
-                              options.target_ns);
+  std::vector<WorkloadResult> workloads;
+  if (!options.syscalls_only) {
+    std::expected<std::vector<WorkloadResult>, std::string> measured =
+        measure_workloads(options.repeats, options.warmup_runs,
+                          options.target_ns);
+    if (!measured) {
+      return std::unexpected(std::move(measured.error()));
+    }
+    workloads = std::move(*measured);
+  }
 
   std::FILE *out = stdout;
   if (!options.out_path.empty()) {
@@ -1413,20 +1418,14 @@ main_impl(int argc, char **argv)
 } // namespace
 } // namespace hogd::rv32::gas_calibration
 
-// The handlers below format, and so can themselves throw, which the check
-// counts as an escape. They still turn every other failure into a readable
-// line, which is what matters for a harness that runs unattended from a
-// periodic job.
 int
 main(int argc, char **argv) // NOLINT(bugprone-exception-escape)
 {
-  try {
-    return hogd::rv32::gas_calibration::main_impl(argc, argv);
-  } catch (const std::exception &error) {
-    std::println(stderr, "rv32_gas_calibrate failed: {}", error.what());
-    return 1;
-  } catch (...) {
-    std::println(stderr, "rv32_gas_calibrate failed with an unknown exception");
+  std::expected<int, std::string> status =
+      hogd::rv32::gas_calibration::main_impl(argc, argv);
+  if (!status) {
+    std::println(stderr, "rv32_gas_calibrate failed: {}", status.error());
     return 1;
   }
+  return *status;
 }

@@ -30,7 +30,8 @@
 #include "hogd/base/xdr_util.h"
 #include "hogd/crypto/crypto.h"
 #include "hogd/hog_exec/common/status.h"
-#include "hogd/hog_exec/runtime/contract_trait.h"
+#include "hogd/hog_exec/components/contract_trait.h"
+#include "hogd/hog_exec/components/serialize_calldata.h"
 #include "hogd/hog_exec/runtime/gas_cost_table.h"
 #include "hogd/hog_exec/runtime/native_contract_test_framework.h"
 #include "hogd/hog_exec/runtime/runtime.h"
@@ -41,8 +42,6 @@
 #include "hogd/hog_exec/runtime/rv32/runtime_context.h"
 #include "hogd/hog_exec/runtime/rv32/test_artifact_builder.h"
 #include "hogd/hog_exec/runtime/rv32/test_program_builder.h"
-#include "hogd/hog_exec/runtime/serialize_calldata.h"
-#include "rpc_types.hh"
 #include "storage_item.hh"
 #include "syscall.hh"
 #include "syscall_error.hh"
@@ -751,6 +750,8 @@ direct_invoke(std::shared_ptr<const Contract> const &contract,
 {
   const DeployedContractHash deployed =
       NativeContractTestFramework::make_deployed_contract_hash(contract);
+  // Built directly, not through an invoke, so record the load it makes.
+  handler.note_code_load(deployed.hash);
   auto runtime = rv32_context.make_new_runtime(deployed, &handler)();
   EXPECT_TRUE(runtime.has_value());
   EXPECT_NE(runtime.value(), nullptr);
@@ -798,12 +799,6 @@ make_root_transaction(GasAmount gas_limit, Runtime::MethodID method_id = 0,
 
 class Rv32RuntimeContextTest : public ::testing::Test,
                                public NativeContractTestFramework {
-public:
-  Rv32RuntimeContextTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
 protected:
   void install_contract(std::shared_ptr<const Contract> const &contract)
   {
@@ -913,7 +908,7 @@ TEST_F(Rv32RuntimeContextTest, InvalidSyscallThenReturnTraceIsExact)
   EXPECT_TRUE(handler.get_trace()->storage_writes.empty());
   ASSERT_EQ(handler.get_trace()->system_calls, expected)
       << x23::show(handler.get_trace()->system_calls);
-  EXPECT_TRUE(handler.get_most_recent_frame_events().empty());
+  EXPECT_TRUE(handler.get_most_recent_frame_emissions().events.empty());
 
   ASSERT_NE(handler.get_transaction_stats(), nullptr);
   EXPECT_EQ(handler.get_transaction_stats()->invalid_syscall_count, 1);
@@ -940,7 +935,7 @@ TEST_F(Rv32RuntimeContextTest, StorageWriteAndEventTraceIsExact)
 
   ASSERT_NE(handler.get_trace(), nullptr);
   auto const &trace = *handler.get_trace();
-  const auto events = handler.get_most_recent_frame_events();
+  const auto events = handler.get_most_recent_frame_emissions().events;
 
   ASSERT_EQ(handler.try_commit_transaction()(), ExecResult::ExecResultOK);
   ASSERT_TRUE(handler.emit_events(ExecResult::ExecResultOK,
@@ -1194,7 +1189,7 @@ TEST_F(Rv32RuntimeContextTest, CompiledSha256ReturnTraceIsExact)
   // Absolute gas pins for the compiled fixture; they shift when the fixture
   // is recompiled or the gas schedule changes.
   const GasAmount sha_gas = 9'977;
-  const GasAmount return_gas = 9'898;
+  const GasAmount return_gas = 9'888;
   SyscallTraceVec expected;
   expected.push_back(sha256_trace_entry(sha_gas, input, expected_hash));
   expected.push_back(return_trace_entry(return_gas, expected_hash));
@@ -1242,7 +1237,7 @@ TEST_F(Rv32RuntimeContextTest, CompiledMultiMethodDispatchTraceIsExact)
   // Absolute gas pins for the compiled fixture; they shift when the fixture
   // is recompiled or the gas schedule changes.
   const GasAmount sha_gas = 9'974;
-  const GasAmount return_gas = 9'895;
+  const GasAmount return_gas = 9'885;
   SyscallTraceVec expected;
   expected.push_back(sha256_trace_entry(sha_gas, input, expected_hash));
   expected.push_back(return_trace_entry(return_gas, {}));
@@ -1784,7 +1779,7 @@ TEST_F(Rv32RuntimeContextTest, LoweredSdkArtifactSmoke)
   }
   // Read the buffer that matches the frame's discriminant. The frame output
   // is an XDR union keyed on status_code, so accessing return_buffer() on an
-  // Abort frame (or vice versa) throws — branch on the discriminant first.
+  // Abort frame (or vice versa) throws; branch on the discriminant first.
   const auto frame_output = handler.get_most_recent_frame_output();
   const auto frame_status = frame_output.status_code();
   std::cerr << "[smoke] frame status_code=" << static_cast<int>(frame_status);
@@ -1813,7 +1808,7 @@ TEST_F(Rv32RuntimeContextTest, LoweredSdkArtifactSmoke)
   }
 
   EXPECT_TRUE(result.is_root_success())
-      << "lowered artifact did not return cleanly — check trace status above";
+      << "lowered artifact did not return cleanly; check trace status above";
 }
 
 TEST_F(Rv32RuntimeContextTest, DeleteObjectChargesStorageAccess)

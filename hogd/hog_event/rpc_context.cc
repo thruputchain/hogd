@@ -22,12 +22,14 @@
 #include <tuple>
 #include <type_traits>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
 #include "consensus.hh"
 #include "db_conflict.hh"
 #include "event_outbox_internal.hh"
+#include "event_rpc.hh"
 #include "hogd/base/coropoll.h"
 #include "hogd/base/log.h"
 #include "hogd/base/perthread_arc.h"
@@ -119,8 +121,9 @@ carries_cursor(const IndexerProgress &progress)
 
 } // namespace
 
-EventRPCContext::EventRPCContext(std::string_view work_directory)
-  : work_directory_(work_directory),
+EventRPCContext::EventRPCContext(std::string_view work_directory,
+                                 EventsFileSweep sweep)
+  : work_directory_(work_directory), sweep_(sweep),
     indexer_outbox_store_(open_indexer_outbox_store(work_directory))
 {
   tx_failure_mailbox_.reserve(kMaxTxFailureNotices);
@@ -233,8 +236,7 @@ EventRPCContext::open_block(BlockID block_id)
   std::int64_t lock_wait_ns;
   debug("EventRPCContext::open_block: block_id={} acquiring lock", block_id);
   {
-    x23::CoroGuard g;
-    co_await g(lock_);
+    std::scoped_lock g(lock_);
     lock_wait_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
                        std::chrono::steady_clock::now() - lock_start)
                        .count();
@@ -261,8 +263,7 @@ EventRPCContext::open_block(BlockID block_id)
   x23::UniqueFd events_file =
       EventBlockContext::create_events_file(work_directory_, block_id);
 
-  x23::CoroGuard g;
-  co_await g(lock_);
+  std::scoped_lock g(lock_);
   // try_emplace, not emplace: emplace may construct the context node before
   // discovering the key exists (libstdc++ does), and destroying that
   // still-kActive context trips the assert in ~EventBlockContext. try_emplace
@@ -293,10 +294,10 @@ EventRPCContext::open_block(BlockID block_id)
   co_return EventStatus<void>();
 }
 
-x23::Async<EventStatus<SHA256Hash>>
+x23::Async<EventStatus<EventBlockRoots>>
 EventRPCContext::close_block(BlockID block_id, BlockHeight block_height)
 {
-  if (!co_await reserve_block_operation(block_id, BlockOperation::kClosing)) {
+  if (!reserve_block_operation(block_id, BlockOperation::kClosing)) {
     co_return EventError{EventErrorCode::kBadBlockID};
   }
   if (close_reserved_test_hook_) {
@@ -319,8 +320,7 @@ EventRPCContext::close_block(BlockID block_id, BlockHeight block_height)
 
   PerThreadARC<EventBlockContext> *context = nullptr;
   {
-    x23::CoroGuard g;
-    co_await g(lock_);
+    std::scoped_lock g(lock_);
     auto it = event_block_contexts_.find(block_id);
     if (it == event_block_contexts_.end() ||
         !it->second.try_acquire_reference()) {
@@ -336,15 +336,14 @@ EventRPCContext::close_block(BlockID block_id, BlockHeight block_height)
                                      static_cast<std::int64_t>(
                                          stage_wait_executors_closed * 1e9));
   if (!executors_closed) {
-    co_await finish_block_operation(block_id, context, false);
+    finish_block_operation(block_id, context, false);
     co_return EventError{EventErrorCode::kBadBlockID};
   }
 
   std::int64_t close_lock_wait_ns;
   {
     const auto lock_start = std::chrono::steady_clock::now();
-    x23::CoroGuard g;
-    co_await g(lock_);
+    std::scoped_lock g(lock_);
     close_lock_wait_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
                              std::chrono::steady_clock::now() - lock_start)
                              .count();
@@ -356,15 +355,15 @@ EventRPCContext::close_block(BlockID block_id, BlockHeight block_height)
     context->get().set_closing();
   }
 
-  SHA256Hash out_hash;
+  EventBlockRoots roots;
   try {
     // Overlap the events-file drain with root-hash computation. Neither
     // depends on the other: await_all_executors_closed() has already returned
     // and add_event() refuses once the last executor handle is gone, so no
-    // further events can arrive and the trie is already final.
-    // finish_file_write() is I/O bound (it flushes the residual per-thread
-    // buffers and fsyncs the events file) while get_root_hash() is CPU-bound
-    // parallel Merkle hashing.
+    // further events can arrive and the trie and outbound tree are already
+    // final. finish_file_write() is I/O bound (it flushes the residual
+    // per-thread buffers and fsyncs the events file) while the roots are
+    // CPU-bound parallel Merkle hashing.
     //
     // The bg() hop is what makes the overlap real. x23::Async is eager, so
     // without it finish_file_write() would run inline on this thread through
@@ -384,7 +383,8 @@ EventRPCContext::close_block(BlockID block_id, BlockHeight block_height)
     // fire during unwinding would mask the real hashing failure.
     std::exception_ptr hash_ex;
     try {
-      out_hash = context->get().get_root_hash();
+      roots.events_hash = context->get().get_root_hash();
+      roots.outbound_hash = context->get().get_outbound_hash();
     } catch (...) {
       hash_ex = std::current_exception();
     }
@@ -409,11 +409,10 @@ EventRPCContext::close_block(BlockID block_id, BlockHeight block_height)
     // on at commit.  Claiming first means the count never reaches zero while
     // this block still needs the name.
     {
-      x23::CoroGuard g;
-      co_await g(lock_);
-      retain_events_file(out_hash);
+      std::scoped_lock g(lock_);
+      retain_events_file(g, roots.events_hash);
     }
-    co_await context->get().finish_file(out_hash);
+    co_await context->get().finish_file(roots.events_hash);
   } catch (const std::exception &e) {
     panic("failed to durably close event block {}: {}", block_id, e.what());
   } catch (...) {
@@ -441,16 +440,15 @@ EventRPCContext::close_block(BlockID block_id, BlockHeight block_height)
         "outcome={}, block_id={}",
         stage_wait_executors_closed, stage_wait_lock,
         stage_prepare_context_and_async, timer.elapsed(), "ok", block_id);
-  co_await finish_block_operation(block_id, context, false);
-  co_return out_hash;
+  finish_block_operation(block_id, context, false);
+  co_return roots;
 }
 
 x23::Async<EventStatus<BlockHeight>>
 EventRPCContext::commit_block(BlockID block_id, ConsensusValue consensus_value)
 {
   ElapsedTimer commit_timer;
-  if (!co_await reserve_block_operation(block_id,
-                                        BlockOperation::kCommitting)) {
+  if (!reserve_block_operation(block_id, BlockOperation::kCommitting)) {
     co_return EventError{EventErrorCode::kBadBlockID};
   }
 
@@ -459,8 +457,7 @@ EventRPCContext::commit_block(BlockID block_id, ConsensusValue consensus_value)
   debug("EventRPCContext::commit_block: block_id={} acquiring lock", block_id);
   PerThreadARC<EventBlockContext> *context_ptr = nullptr;
   {
-    x23::CoroGuard g;
-    co_await g(lock_);
+    std::scoped_lock g(lock_);
     lock_wait_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
                        std::chrono::steady_clock::now() - lock_start)
                        .count();
@@ -492,7 +489,7 @@ EventRPCContext::commit_block(BlockID block_id, ConsensusValue consensus_value)
   if (!committed_exists) {
     error("failed to inspect committed indexer outbox record at height {}: {}",
           block_height, committed_exists.error());
-    co_await finish_block_operation(block_id, context_ptr, false);
+    finish_block_operation(block_id, context_ptr, false);
     co_return EventError{EventErrorCode::kInternal};
   }
   if (*committed_exists) {
@@ -503,11 +500,11 @@ EventRPCContext::commit_block(BlockID block_id, ConsensusValue consensus_value)
     if (!info) {
       error("failed to load committed indexer outbox record at height {}: {}",
             block_height, info.error());
-      co_await finish_block_operation(block_id, context_ptr, false);
+      finish_block_operation(block_id, context_ptr, false);
       co_return EventError{EventErrorCode::kInternal};
     }
     if (info->consensus_hash != sha256(consensus_value)) {
-      co_await finish_block_operation(block_id, context_ptr, false);
+      finish_block_operation(block_id, context_ptr, false);
       co_return EventError{EventErrorCode::kBadBlockID};
     }
   }
@@ -523,7 +520,7 @@ EventRPCContext::commit_block(BlockID block_id, ConsensusValue consensus_value)
             consensus_value.proposal_header.events_hash) {
       error("commit_block: block {} root does not match finalized events_hash",
             block_id);
-      co_await finish_block_operation(block_id, context_ptr, false);
+      finish_block_operation(block_id, context_ptr, false);
       co_return EventError{EventErrorCode::kBadBlockID};
     }
     const IndexerOutboxCommittedStoredPayload stored{
@@ -545,7 +542,7 @@ EventRPCContext::commit_block(BlockID block_id, ConsensusValue consensus_value)
                 static_cast<std::int64_t>(block_height), synced.error());
         }
       }
-      co_await finish_block_operation(block_id, context_ptr, false);
+      finish_block_operation(block_id, context_ptr, false);
       co_return EventError{EventErrorCode::kInternal};
     }
     // The record is linked but not durable, so its sync is owed from here on
@@ -565,7 +562,15 @@ EventRPCContext::commit_block(BlockID block_id, ConsensusValue consensus_value)
     if (!pairs) {
       error("failed to read events file for committed height {}: {}",
             block_height, pairs.error());
-      co_await finish_block_operation(block_id, context_ptr, false);
+      finish_block_operation(block_id, context_ptr, false);
+      co_return EventError{EventErrorCode::kInternal};
+    }
+    auto outbound_messages = indexer_outbox_store_.load_outbound_file(
+        consensus_value.proposal_header.events_hash);
+    if (!outbound_messages) {
+      error("failed to read outbound file for committed height {}: {}",
+            block_height, outbound_messages.error());
+      finish_block_operation(block_id, context_ptr, false);
       co_return EventError{EventErrorCode::kInternal};
     }
     IndexerOutboxCommittedPayload committed{
@@ -573,6 +578,7 @@ EventRPCContext::commit_block(BlockID block_id, ConsensusValue consensus_value)
         .consensus_value = consensus_value,
         .event_logs = std::move(pairs->event_logs),
         .tx_bodies = std::move(pairs->tx_bodies),
+        .outbound_messages = std::move(*outbound_messages),
     };
     if (auto published =
             co_await indexer_outbox_store_.publish_committed(committed);
@@ -580,7 +586,7 @@ EventRPCContext::commit_block(BlockID block_id, ConsensusValue consensus_value)
       error("failed to publish committed indexer outbox record for block {}: "
             "{}",
             block_id, published.error());
-      co_await finish_block_operation(block_id, context_ptr, false);
+      finish_block_operation(block_id, context_ptr, false);
       co_return EventError{EventErrorCode::kInternal};
     }
   }
@@ -590,7 +596,7 @@ EventRPCContext::commit_block(BlockID block_id, ConsensusValue consensus_value)
   if (finalized_indexer_tail_ && block_height < *finalized_indexer_tail_) {
     error("stale indexer publication at height {} below tail {}", block_height,
           *finalized_indexer_tail_);
-    co_await finish_block_operation(block_id, context_ptr, false);
+    finish_block_operation(block_id, context_ptr, false);
     co_return EventError{EventErrorCode::kInternal};
   }
   if (finalized_indexer_tail_ && block_height != *finalized_indexer_tail_ &&
@@ -598,7 +604,7 @@ EventRPCContext::commit_block(BlockID block_id, ConsensusValue consensus_value)
        block_height != *finalized_indexer_tail_ + 1)) {
     error("indexer publication skipped from height {} to {}",
           *finalized_indexer_tail_, block_height);
-    co_await finish_block_operation(block_id, context_ptr, false);
+    finish_block_operation(block_id, context_ptr, false);
     co_return EventError{EventErrorCode::kInternal};
   }
   // A record may have been durably written by an earlier attempt that failed
@@ -627,9 +633,8 @@ EventRPCContext::commit_block(BlockID block_id, ConsensusValue consensus_value)
   // record's own retention. finish_block_operation below then releases the
   // block's claim without the count reaching zero.
   {
-    x23::CoroGuard g;
-    co_await g(lock_);
-    retain_events_file(consensus_value.proposal_header.events_hash);
+    std::scoped_lock g(lock_);
+    retain_events_file(g, consensus_value.proposal_header.events_hash);
   }
 
   EventBlockContext::warn_slow_phase("commit", block_id,
@@ -677,8 +682,7 @@ EventRPCContext::commit_block(BlockID block_id, ConsensusValue consensus_value)
   }
   debug("EventRPCContext::commit_block: block_id={} height={} done, gc",
         block_id, static_cast<std::int64_t>(block_height));
-  co_await finish_block_operation(block_id, context_ptr,
-                                  context_ptr != nullptr);
+  finish_block_operation(block_id, context_ptr, context_ptr != nullptr);
   co_return block_height;
 }
 
@@ -741,6 +745,13 @@ EventRPCContext::reconcile_outbox_tip(BlockID block_id,
           !pairs) {
         error("canonical events file for tip height {} is unreadable: {}",
               tip_height, pairs.error());
+        co_return EventError{EventErrorCode::kInternal};
+      }
+      if (auto outbound = indexer_outbox_store_.load_outbound_file(
+              consensus_value.proposal_header.events_hash);
+          !outbound) {
+        error("canonical outbound file for tip height {} is unreadable: {}",
+              tip_height, outbound.error());
         co_return EventError{EventErrorCode::kInternal};
       }
       promotion_needed = true;
@@ -878,10 +889,9 @@ EventRPCContext::reconcile_outbox_tip(BlockID block_id,
   // does) from unlinking a record's payload when it is abandoned. Records
   // committed after this point take their claim in commit_block.
   {
-    x23::CoroGuard g;
-    co_await g(lock_);
+    std::scoped_lock g(lock_);
     for (const auto &record : *records) {
-      retain_events_file(record.event_root);
+      retain_events_file(g, record.event_root);
     }
   }
 
@@ -947,6 +957,28 @@ EventRPCContext::reconcile_outbox_tip(BlockID block_id,
   if (!stable) {
     error("committed indexer outbox advanced during reconciliation: {}",
           stable.error());
+    co_return EventError{EventErrorCode::kInternal};
+  }
+
+  // Every file still needed has a claim: retained records', the promoted tip's
+  // and in-flight blocks', which claim before publishing. outbox_commit_lock_
+  // holds off new records, and lock_ holds blocks still, while this sweeps.
+  IndexerOutboxStatus<void> swept;
+  if (sweep_ == EventsFileSweep::kOn) {
+    std::scoped_lock g(lock_);
+    std::unordered_set<BlockID> live_blocks;
+    for (const auto &entry : event_block_contexts_) {
+      live_blocks.insert(entry.first);
+    }
+    for (const auto &entry : block_operations_) {
+      live_blocks.insert(entry.first);
+    }
+    swept =
+        indexer_outbox_store_.remove_unclaimed_events_files(events_file_refs_,
+                                                            live_blocks);
+  }
+  if (!swept) {
+    error("failed to remove unclaimed events files: {}", swept.error());
     co_return EventError{EventErrorCode::kInternal};
   }
 
@@ -1315,8 +1347,7 @@ EventRPCContext::pull_tx_failures()
 x23::Async<EventStatus<void>>
 EventRPCContext::abandon_block(BlockID block_id)
 {
-  if (!co_await reserve_block_operation(block_id,
-                                        BlockOperation::kAbandoning)) {
+  if (!reserve_block_operation(block_id, BlockOperation::kAbandoning)) {
     co_return EventError{EventErrorCode::kBadBlockID};
   }
   info("EventRPCContext::abandon_block: block_id={} acquiring lock", block_id);
@@ -1324,8 +1355,7 @@ EventRPCContext::abandon_block(BlockID block_id)
   PerThreadARC<EventBlockContext> *context_ptr = nullptr;
   bool closing = false;
   {
-    x23::CoroGuard g;
-    co_await g(lock_);
+    std::scoped_lock g(lock_);
     info("EventRPCContext::abandon_block: block_id={} lock acquired", block_id);
 
     auto it = event_block_contexts_.find(block_id);
@@ -1341,7 +1371,7 @@ EventRPCContext::abandon_block(BlockID block_id)
   }
 
   if (context_ptr == nullptr) {
-    co_await finish_block_operation(block_id, nullptr, false);
+    finish_block_operation(block_id, nullptr, false);
     co_return EventError{EventErrorCode::kBadBlockID};
   }
 
@@ -1357,34 +1387,32 @@ EventRPCContext::abandon_block(BlockID block_id)
 
   info("EventRPCContext::abandon_block: block_id={} done (post-close), gc",
        block_id);
-  co_await finish_block_operation(block_id, context_ptr, true);
+  finish_block_operation(block_id, context_ptr, true);
   co_return EventStatus<void>();
 }
 
-x23::Async<bool>
+bool
 EventRPCContext::reserve_block_operation(BlockID block_id,
                                          BlockOperation operation)
 {
-  x23::CoroGuard g;
-  co_await g(lock_);
-  co_return block_operations_.try_emplace(block_id, operation).second;
+  std::scoped_lock g(lock_);
+  return block_operations_.try_emplace(block_id, operation).second;
 }
 
-x23::Async<void>
+void
 EventRPCContext::finish_block_operation(
     BlockID block_id, PerThreadARC<EventBlockContext> *context, bool shutdown)
 {
   x23::UniqueFd events_file;
   {
-    x23::CoroGuard g;
-    co_await g(lock_);
+    std::scoped_lock g(lock_);
     if (context != nullptr) {
       auto it = event_block_contexts_.find(block_id);
       CHECK(it != event_block_contexts_.end());
       CHECK(&it->second == context);
       bool released = context->release_reference();
       if (released || (shutdown && context->initiate_shutdown())) {
-        events_file = gc_context_internal(it);
+        events_file = gc_context_internal(g, it);
       }
     }
     block_operations_.erase(block_id);
@@ -1394,17 +1422,16 @@ EventRPCContext::finish_block_operation(
   }
 }
 
-x23::Async<void>
+void
 EventRPCContext::gc_context(BlockID block_id)
 {
   x23::UniqueFd events_file;
   {
-    x23::CoroGuard g;
-    co_await g(lock_);
+    std::scoped_lock g(lock_);
 
     auto it = event_block_contexts_.find(block_id);
     assert(it != event_block_contexts_.end());
-    events_file = gc_context_internal(it);
+    events_file = gc_context_internal(g, it);
   }
   if (events_file) {
     close_events_file_async(std::move(events_file));
@@ -1428,13 +1455,15 @@ EventRPCContext::close_events_file_async(x23::UniqueFd events_file)
 }
 
 void
-EventRPCContext::retain_events_file(SHA256Hash const &hash)
+EventRPCContext::retain_events_file(
+    std::scoped_lock<mutex_type> const & /*unused*/, SHA256Hash const &hash)
 {
   ++events_file_refs_[hash];
 }
 
 void
-EventRPCContext::release_events_file(SHA256Hash const &hash)
+EventRPCContext::release_events_file(
+    std::scoped_lock<mutex_type> const & /*unused*/, SHA256Hash const &hash)
 {
   auto it = events_file_refs_.find(hash);
   CHECK(it != events_file_refs_.end());
@@ -1443,14 +1472,18 @@ EventRPCContext::release_events_file(SHA256Hash const &hash)
     return;
   }
   events_file_refs_.erase(it);
-  auto name = EventBlockContext::final_events_filename(work_directory_, hash);
-  if (std::remove(name.c_str()) != 0) {
-    warn("failed to remove events file '{}': {}", name, strerror(errno));
+  for (const std::string &name :
+       {EventBlockContext::final_events_filename(work_directory_, hash),
+        EventBlockContext::final_outbound_filename(work_directory_, hash)}) {
+    if (std::remove(name.c_str()) != 0) {
+      warn("failed to remove '{}': {}", name, strerror(errno));
+    }
   }
 }
 
 x23::UniqueFd
 EventRPCContext::gc_context_internal(
+    std::scoped_lock<mutex_type> const &held,
     std::unordered_map<BlockID, PerThreadARC<EventBlockContext>>::iterator it)
 {
   // the block must already have been shutdown by this point,
@@ -1463,14 +1496,10 @@ EventRPCContext::gc_context_internal(
   // the file's name may still be needed for is some *other* live block that
   // shares the same event root, which is what the refcount tracks.
   if (it->second.get().has_root_hash()) {
-    release_events_file(it->second.get().root_hash());
+    release_events_file(held, it->second.get().root_hash());
   }
 
-  auto thread_ul = cache_.lock_threads();
-  cache_.for_each(thread_ul, [&](ContextCache &cache) {
-    std::lock_guard g(cache.mtx_);
-    cache.contexts_.erase(it->first);
-  });
+  cache_.erase(it->first);
 
   // Take the descriptor before the context is destroyed: ~EventBlockContext
   // would otherwise close it here, under lock_.  See the declaration.
@@ -1483,63 +1512,26 @@ EventRPCContext::gc_context_internal(
   return events_file;
 }
 
-x23::Async<PerThreadARCRef<EventBlockContext>>
+PerThreadARCRef<EventBlockContext>
 EventRPCContext::get_context(BlockID block_id)
 {
-  {
-    PerThreadARC<EventBlockContext> *ctx = nullptr;
-    bool found = false;
-    {
-      std::scoped_lock g(cache_->mtx_);
-      if (auto it = cache_->contexts_.find(block_id);
-          it != cache_->contexts_.end()) {
-        found = true;
-        if (it->second->try_acquire_reference()) {
-          ctx = it->second;
-        }
-        // else ctx = nullptr; we found the context in the cache,
-        // but it was already closed/closing, so we do not return a reference to
-        // it.
-      }
-    }
-    // Return after releasing cache_->mtx_.
-    if (found) {
-      co_return PerThreadARCRef<EventBlockContext>(ctx);
-    }
+  if (auto cached =
+          cache_.visit(block_id, [](PerThreadARC<EventBlockContext> &ctx) {
+            // A context found closed/closing yields a null reference.
+            return ctx.try_acquire_reference() ? &ctx : nullptr;
+          })) {
+    return PerThreadARCRef<EventBlockContext>(*cached);
   }
-  auto *ctx = co_await get_context_slow(block_id);
-  co_return PerThreadARCRef<EventBlockContext>(ctx);
-}
 
-x23::Async<PerThreadARC<EventBlockContext> *>
-EventRPCContext::get_context_slow(BlockID block_id)
-{
-  x23::CoroGuard g;
-  co_await g(lock_);
-
+  std::scoped_lock g(lock_);
   auto it = event_block_contexts_.find(block_id);
-  if (it == event_block_contexts_.end()) {
-    // Avoid building an unbounded unlock->resume recursion chain under heavy
-    // lock contention when many coroutines miss in the per-thread cache.
-    // Prefer resuming the awaiting caller inline so this hot path avoids an
-    // extra thread-pool handoff on return.
-    co_await g.reset_and_return_prefer_caller(nullptr);
-    panic("unreachable");
+  if (it == event_block_contexts_.end() ||
+      !it->second.try_acquire_reference()) {
+    return PerThreadARCRef<EventBlockContext>(nullptr);
   }
-
-  if (!it->second.try_acquire_reference()) {
-    co_await g.reset_and_return_prefer_caller(nullptr);
-    panic("unreachable");
-  }
-
-  // put the context in the threadlocal cache so we do not pay this cost next
-  // time.
-  {
-    std::scoped_lock g(cache_->mtx_);
-    cache_->contexts_.emplace(block_id, &it->second);
-  }
-  co_await g.reset_and_return_prefer_caller(&it->second);
-  panic("unreachable");
+  // Put the context in this thread's cache so the next lookup skips lock_.
+  cache_.insert(block_id, &it->second);
+  return PerThreadARCRef<EventBlockContext>(&it->second);
 }
 
 } // namespace hogd

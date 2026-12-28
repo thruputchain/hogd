@@ -1,6 +1,7 @@
 [package]
 name = "invoke_malformed_tokens_test"
 version = "0.2.0"
+publish = false
 edition = "2021"
 
 [dependencies]

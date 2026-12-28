@@ -10,7 +10,7 @@
 #include "contract.hh"
 #include "ffi_enums.hh"
 #include "hogd/base/types.h"
-#include "hogd/hog_exec/runtime/contract_trait.h"
+#include "hogd/hog_exec/components/contract_trait.h"
 #include "hogd/hog_exec/runtime/native_contract_test_framework.h"
 #include "hogd/hog_exec/runtime/runtime.h"
 #include "hogd/hog_exec/runtime/rv32/artifact.h"
@@ -18,7 +18,6 @@
 #include "hogd/hog_exec/runtime/rv32/runtime_context.h"
 #include "hogd/hog_exec/runtime/rv32/test_artifact_builder.h"
 #include "hogd/hog_exec/runtime/rv32/test_program_builder.h"
-#include "rpc_types.hh"
 #include "syscall.hh"
 #include "transaction.hh"
 #include "types.hh"
@@ -205,12 +204,6 @@ make_root_transaction(GasAmount gas_limit)
 class Rv32UpstreamArtifactTest
   : public ::testing::TestWithParam<UpstreamArtifactCase>,
     public NativeContractTestFramework {
-public:
-  Rv32UpstreamArtifactTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
 protected:
   void install_contract(std::shared_ptr<const Contract> const &contract)
   {

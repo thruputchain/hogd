@@ -7,7 +7,7 @@ runs:
   steps:
     - name: Point RUSTUP_HOME at the cache volume
       shell: bash
-      run: |
+      run: | # zizmor: ignore[github-env] exporting RUSTUP_HOME is this action's job
         # rustup keeps its toolchains in RUSTUP_HOME (~/.rustup), which is not
         # on the cache volume, so every job downloaded the toolchains that the
         # rust-toolchain.toml files pin all over again. Caching ~/.rustup in

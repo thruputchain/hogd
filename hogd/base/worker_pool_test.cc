@@ -3,6 +3,7 @@
 #include <atomic>
 #include <chrono>
 #include <future>
+#include <new>
 #include <stdexcept>
 #include <thread>
 #include <vector>
@@ -30,6 +31,13 @@ TEST(WorkerPoolTest, SubmitWork)
   EXPECT_EQ(count, kJobs);
 }
 
+TEST(WorkerPoolTest, SubmitValue)
+{
+  WorkerPool pool(1);
+  auto future = pool.submit([] { return 42; });
+  EXPECT_EQ(future.get(), 42);
+}
+
 TEST(WorkerPoolTest, AdjustWorkers)
 {
   constexpr int kJobs = 10'000;
@@ -51,12 +59,32 @@ TEST(WorkerPoolTest, AdjustWorkers)
   EXPECT_EQ(count, kJobs);
 }
 
+#ifdef __cpp_exceptions
 TEST(WorkerPoolTest, Exceptions)
 {
   WorkerPool &pool = WorkerPool::get_default_pool();
   std::future<void> f = pool.submit([] { throw std::invalid_argument("foo"); });
   EXPECT_THROW(f.get(), std::invalid_argument);
 }
+
+TEST(WorkerPoolTest, FailedSubmissionsLeaveNoPendingJobs)
+{
+  struct ThrowOnMove {
+    ThrowOnMove() = default;
+    ThrowOnMove(ThrowOnMove && /*other*/) noexcept(false)
+    {
+      throw std::bad_alloc{};
+    }
+    void operator()() const {}
+  };
+
+  WorkerPool pool(1);
+  ASSERT_THROW(pool.submit(ThrowOnMove{}), std::bad_alloc);
+  EXPECT_EQ(pool.pending_jobs(), 0U);
+  ASSERT_THROW(pool.submit_detached(ThrowOnMove{}), std::bad_alloc);
+  EXPECT_EQ(pool.pending_jobs(), 0U);
+}
+#endif
 
 TEST(WorkerPoolTest, SubmitDetached)
 {
@@ -92,6 +120,7 @@ TEST(WorkerPoolTest, JobScopeWaitRunsAllJobs)
   EXPECT_EQ(count, kJobs);
 }
 
+#ifdef __cpp_exceptions
 TEST(WorkerPoolTest, JobScopeWaitRethrows)
 {
   WorkerPool &pool = WorkerPool::get_default_pool();
@@ -99,6 +128,7 @@ TEST(WorkerPoolTest, JobScopeWaitRethrows)
   scope.submit([] { throw std::invalid_argument("foo"); });
   EXPECT_THROW(scope.wait(), std::invalid_argument);
 }
+#endif
 
 // Even when wait() is never called (e.g. an early return), the destructor
 // must join every submitted job before the captured local leaves scope.
@@ -123,6 +153,7 @@ TEST(WorkerPoolTest, JobScopeDestructorDrainsWithoutWait)
 
 // An exception unwinding through the scope (after some jobs are queued) must
 // still drain every job before the captured locals are destroyed.
+#ifdef __cpp_exceptions
 TEST(WorkerPoolTest, JobScopeDrainsWhileUnwinding)
 {
   WorkerPool &pool = WorkerPool::get_default_pool();
@@ -140,6 +171,7 @@ TEST(WorkerPoolTest, JobScopeDrainsWhileUnwinding)
     EXPECT_TRUE(job_done.load(std::memory_order_acquire));
   }
 }
+#endif
 
 TEST(WorkerPoolTest, ParallelForEach)
 {

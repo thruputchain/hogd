@@ -1,15 +1,17 @@
 // Offline signed corpus generation: no compilation or signing in measured runs.
 #include <algorithm>
 #include <array>
+#include <expected>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <limits>
 #include <map>
+#include <optional>
 #include <random>
 #include <span>
-#include <stdexcept>
 #include <string>
+#include <system_error>
 #include <vector>
 
 #include "built_contracts/contract_loader.h"
@@ -17,11 +19,12 @@
 #include "hackathon_wallet.h"
 #include "hogd/auth_claim/signature_preimage.h"
 #include "hogd/base/base58.h"
+#include "hogd/base/cli.h"
 #include "hogd/base/json.h"
 #include "hogd/base/string.h"
 #include "hogd/crypto/crypto.h"
 #include "hogd/genesis/genesis_configuration.h"
-#include "hogd/hog_exec/runtime/contract_trait.h"
+#include "hogd/hog_exec/components/contract_trait.h"
 #include "hogd/init.h"
 #include "hogd/storage_cost/storage_cost_model.h"
 #include "loadgen.hh"
@@ -44,13 +47,16 @@ hex(auto const &bytes)
 {
   return "0x" + encode_hex(std::as_bytes(std::span(bytes)));
 }
-void
+std::expected<void, std::string>
 write_bytes(const std::filesystem::path &path, auto const &value)
 {
   auto bytes = x23::serialize(value);
   std::ofstream out(path, std::ios::binary);
-  out.exceptions(std::ios::failbit | std::ios::badbit);
   out.write(reinterpret_cast<const char *>(bytes.data()), bytes.size());
+  out.close();
+  if (!out)
+    return std::unexpected("cannot write " + path.string());
+  return {};
 }
 struct Corpus {
   NetworkHash network{};
@@ -104,31 +110,34 @@ struct Corpus {
     return tx;
   }
 };
-void
+std::expected<void, std::string>
 generate(int argc, char **argv)
 {
   std::map<std::string, std::string> args;
   for (int i = 1; i < argc; i += 2) {
     if (i + 1 >= argc)
-      throw std::runtime_error("arguments require values");
+      return std::unexpected<std::string>("arguments require values");
     args[argv[i]] = argv[i + 1];
   }
+  std::map<std::string, uint64_t> numbers;
   for (const auto &[name, value] : args) {
-    if (name != "--out" && name != "--artifacts" && name != "--apps" &&
-        name != "--users" && name != "--wallets" && name != "--seed" &&
-        name != "--stage-seconds" && name != "--warmup-seconds" &&
-        name != "--shared-code" && name != "--rate-divisor" &&
-        name != "--rate-multiplier")
-      throw std::runtime_error("unknown argument " + name);
+    if (name == "--out" || name == "--artifacts")
+      continue;
+    if (name != "--apps" && name != "--users" && name != "--wallets" &&
+        name != "--seed" && name != "--stage-seconds" &&
+        name != "--warmup-seconds" && name != "--shared-code" &&
+        name != "--rate-divisor" && name != "--rate-multiplier")
+      return std::unexpected("unknown argument " + name);
+    std::optional<uint64_t> parsed = try_parse_integer<uint64_t>(value);
+    if (!parsed)
+      return std::unexpected<std::string>("invalid number");
+    numbers.emplace(name, *parsed);
   }
+  if (!args.contains("--out") || !args.contains("--artifacts"))
+    return std::unexpected<std::string>("--out and --artifacts are required");
   const auto number = [&](const char *key, uint64_t fallback) {
-    if (!args.contains(key))
-      return fallback;
-    size_t end = 0;
-    auto n = std::stoull(args.at(key), &end);
-    if (end != args.at(key).size() || args.at(key).starts_with('-'))
-      throw std::runtime_error("invalid number");
-    return uint64_t(n);
+    const auto found = numbers.find(key);
+    return found == numbers.end() ? fallback : found->second;
   };
   const size_t count = number("--apps", 500), nusers = number("--users", 100);
   const size_t nwallets = number("--wallets", 5);
@@ -141,12 +150,15 @@ generate(int argc, char **argv)
       nwallets < 1 || nwallets > 5 || stage < 2 || stage > 3600 ||
       warmup > 3600 || divisor < 1 || divisor > 100 || multiplier < 1 ||
       multiplier > 100)
-    throw std::runtime_error("invalid corpus size or duration");
+    return std::unexpected<std::string>("invalid corpus size or duration");
   std::filesystem::path out = args.at("--out"),
                         artifacts = args.at("--artifacts");
-  if (std::filesystem::exists(out))
-    throw std::runtime_error("output directory already exists");
-  std::filesystem::create_directories(out);
+  std::error_code ec;
+  if (std::filesystem::exists(out, ec))
+    return std::unexpected<std::string>("output directory already exists");
+  std::filesystem::create_directories(out, ec);
+  if (ec)
+    return std::unexpected("cannot create output directory: " + ec.message());
   set_contract_artifact_directories({artifacts});
   Corpus c{.seed = number("--seed", 1)};
   c.network.back() = 1;
@@ -193,7 +205,8 @@ generate(int argc, char **argv)
     auto transactions =
         builders[variant].try_make_genesis_ceremony_transactions(cost);
     if (!transactions)
-      throw std::runtime_error("cannot generate wallet genesis ceremony");
+      return std::unexpected<std::string>(
+          "cannot generate wallet genesis ceremony");
     for (auto &tx : *transactions) {
       // Each builder starts at nonce zero. Preserve unique root invocations
       // across the combined, unsigned genesis ceremony.
@@ -223,11 +236,13 @@ generate(int argc, char **argv)
     c.sign(tx, i % nusers);
     init.initialization_txs.back().push_back(std::move(tx));
   }
-  write_bytes(out / "genesis.xdr", init);
+  if (auto written = write_bytes(out / "genesis.xdr", init); !written)
+    return written;
   std::filesystem::copy_file(artifacts / "artifacts.json",
-                             out / "artifacts.json");
+                             out / "artifacts.json", ec);
+  if (ec)
+    return std::unexpected("cannot copy artifacts.json: " + ec.message());
   std::ofstream txout(out / "transactions.jsonl");
-  txout.exceptions(std::ios::failbit | std::ios::badbit);
   auto emit = [&](const SignedTransaction &tx, uint64_t due, int phase,
                   const char *kind, size_t app, size_t user, int dependency) {
     std::string json;
@@ -310,6 +325,9 @@ generate(int argc, char **argv)
       ++offset;
     }
   }
+  txout.close();
+  if (!txout)
+    return std::unexpected<std::string>("cannot write transactions.jsonl");
   std::string metadata;
   json::Writer(metadata).object([&](json::Writer &w) {
     w.field("schemaVersion", int64_t(2));
@@ -343,19 +361,18 @@ generate(int argc, char **argv)
   });
   std::ofstream(out / "manifest.json") << metadata << '\n';
   std::cout << "Wrote " << operations << " operations to " << out << '\n';
+  return {};
 }
 } // namespace
 } // namespace hogd
 int
-main(int argc, char **argv)
+main(int argc, char **argv) // NOLINT(bugprone-exception-escape)
 {
   if (hogd::hogd_init(argc, argv, false))
     return 1;
-  try {
-    hogd::generate(argc, argv);
-    return 0;
-  } catch (const std::exception &e) {
-    std::cerr << e.what() << '\n';
+  if (auto generated = hogd::generate(argc, argv); !generated) {
+    std::cerr << generated.error() << '\n';
     return 1;
   }
+  return 0;
 }

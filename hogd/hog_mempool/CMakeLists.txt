@@ -28,6 +28,24 @@ target_link_libraries(
   hog_mempool
 )
 
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND WITH_JEMALLOC
+   AND NOT HOGD_SANITIZER_FLAGS MATCHES "-fsanitize=")
+  get_directory_property(jemalloc_library DIRECTORY "${PROJECT_SOURCE_DIR}/external/rocksdb"
+                         DEFINITION JeMalloc_LIBRARIES)
+  get_filename_component(jemalloc_dir "${jemalloc_library}" DIRECTORY)
+  set(jemalloc_archive "${jemalloc_dir}/libjemalloc_pic.a")
+  if(NOT EXISTS "${jemalloc_archive}")
+    set(jemalloc_archive "${jemalloc_dir}/libjemalloc.a")
+  endif()
+  if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+    # Resolve new/delete in libc++ before jemalloc's libstdc++ wrappers.
+    # Pull in jemalloc's malloc even when only libc++ references it.
+    target_link_libraries(hog-mempool c++)
+    target_link_options(hog-mempool PRIVATE "LINKER:-u,malloc")
+  endif()
+  target_link_libraries(hog-mempool "${jemalloc_archive}")
+endif()
+
 if(CMAKE_BUILD_TYPE MATCHES "^(Release|RelWithDebInfo|MinSizeRel)$")
   set_property(TARGET hog-mempool PROPERTY INTERPROCEDURAL_OPTIMIZATION TRUE)
 endif()

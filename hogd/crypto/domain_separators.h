@@ -3,10 +3,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
-#include <stdexcept>
 
 #include "auth_claim.hh"
 #include "hogd/base/cpputil.h"
+#include "hogd/base/log.h"
 #include "hogd/crypto/crypto.h"
 #include "preimage.hh"
 #include "types.hh"
@@ -58,6 +58,11 @@ constexpr static auto kProposalTxsDomainSeparatorCxs =
 constexpr static auto kParallelBatchDomainSeparatorCxs =
     domain_separator_cxs<u8"ParallelBatch">();
 
+// Prefixes each leaf of a block's tree of outbound messages (see
+// hogd/container/merkle/outbound_tree.h).
+constexpr static auto kOutboundMessageDomainSeparatorCxs =
+    domain_separator_cxs<u8"OutboundMessage">();
+
 // Hashes a public key, scheme included, into the PublicKeyHash that names it
 // in a PubkeyAccountPreimage: SHA256(domain_separator || cxs(key)). Returns
 // std::nullopt if the key cannot be CXS-serialized (e.g. an unrecognized
@@ -78,16 +83,14 @@ public_key_hash(PublicKey const &key)
 }
 
 // Builds the PubkeyAccountPreimage naming key, which must be of a known scheme
-// (a trusted key, not one from a transaction): an unknown one throws
-// std::logic_error.
+// (a trusted key, not one from a transaction).
 inline PubkeyAccountPreimage
 make_pubkey_account_preimage(PublicKey const &key, uint64_t nonce)
 {
   std::optional<PublicKeyHash> hash = public_key_hash(key);
-  if (!hash.has_value()) {
-    throw std::logic_error("public key of an unknown scheme");
-  }
-  return {.pubkey_hash = *hash, .nonce = nonce};
+  CHECK(hash.has_value());
+  return {.pubkey_hash = *hash, // NOLINT(bugprone-unchecked-optional-access)
+          .nonce = nonce};
 }
 
 // Derives the address of a standalone-pubkey account:

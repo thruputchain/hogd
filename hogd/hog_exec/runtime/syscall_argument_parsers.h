@@ -39,15 +39,13 @@ template<typename T> class WritableOutput {
                 "gaps as reserved fields (see ffi_types.h)");
 
 public:
-  WritableOutput(void *ptr) : value_(T{}), original_pointer_(ptr) {}
+  WritableOutput(void *ptr) : original_pointer_(ptr) {}
 
-  WritableOutput() : value_(std::nullopt), original_pointer_(nullptr) {}
+  WritableOutput() = default;
 
   WritableOutput(WritableOutput &&other) noexcept
-    : value_(std::move(other.value_)),
-      original_pointer_(other.original_pointer_)
+    : value_(other.value_), original_pointer_(other.original_pointer_)
   {
-    other.value_ = std::nullopt;
     other.original_pointer_ = nullptr;
   }
   WritableOutput(const WritableOutput &) = delete;
@@ -56,39 +54,33 @@ public:
 
   T &get()
   {
-    CHECK(value_.has_value());
-    // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
-    return *value_;
+    CHECK_PTR(original_pointer_);
+    return value_;
   }
 
-  bool has_value() const noexcept { return value_.has_value(); }
+  bool has_value() const noexcept { return original_pointer_ != nullptr; }
 
-  const void *target_ptr() const noexcept { return original_pointer_; }
-  static constexpr size_t kWriteSize = sizeof(T);
-
-  void disarm() noexcept
-  {
-    value_ = std::nullopt;
-    original_pointer_ = nullptr;
-  }
+  void disarm() noexcept { original_pointer_ = nullptr; }
 
   ~WritableOutput()
   {
-    if (!value_.has_value())
+    if (!has_value())
       return;
 
     if constexpr (std::is_same_v<T, bool>) {
-      uint8_t canonical = (*value_) ? 1 : 0;
+      uint8_t canonical = value_ ? 1 : 0;
       std::memcpy(original_pointer_, &canonical, 1);
     }
     else {
-      std::memcpy(original_pointer_, &(*value_), sizeof(T));
+      std::memcpy(original_pointer_, &value_, sizeof(T));
     }
   }
 
 private:
-  std::optional<T> value_;
-  void *original_pointer_;
+  T value_{};
+  // Null when there is nothing to write back: the default-constructed output
+  // (out of range or absent) and a disarmed or moved-from one.
+  void *original_pointer_ = nullptr;
 };
 
 // check [base, base + len) \subseteq [0, memory_len)
@@ -129,7 +121,7 @@ WritableOutput<T>
 check_user_argument(AliasGuard &guard, std::span<std::byte> contract_memory,
                     uint64_t user_offset)
 {
-  guard.check_and_register(user_offset, sizeof(T));
+  guard.check_and_register_output(user_offset, sizeof(T));
   if (!check_memory_range(contract_memory.size(), user_offset, sizeof(T))) {
     return WritableOutput<T>();
   }
@@ -145,7 +137,7 @@ check_user_argument_mock(AliasGuard &guard, uint64_t user_offset)
     // nullptr
     return WritableOutput<T>();
   }
-  guard.check_and_register(user_offset, sizeof(T));
+  guard.check_and_register_output(user_offset, sizeof(T));
   // NOLINTNEXTLINE(performance-no-int-to-ptr)
   auto *ptr = reinterpret_cast<void *>(user_offset);
   return WritableOutput<T>(ptr);
@@ -158,7 +150,7 @@ check_user_argument(AliasGuard &guard,
                     std::span<const std::byte> contract_memory,
                     uint64_t user_offset)
 {
-  guard.check_and_register(user_offset, sizeof(T));
+  guard.check_and_register_input(user_offset, sizeof(T));
   if (!check_memory_range(contract_memory.size(), user_offset, sizeof(T))) {
     return std::nullopt;
   }
@@ -176,19 +168,33 @@ check_user_argument_mock(AliasGuard &guard, uint64_t user_offset)
     std::optional<T> result = std::nullopt;
     return result;
   }
-  guard.check_and_register(user_offset, sizeof(T));
+  guard.check_and_register_input(user_offset, sizeof(T));
   // NOLINTBEGIN(performance-no-int-to-ptr)
   return read_unaligned<std::remove_cvref_t<T>>(
       reinterpret_cast<void *>(user_offset));
   // NOLINTEND(performance-no-int-to-ptr)
 }
 
+// A span the syscall writes into.
 inline std::optional<std::span<std::byte>>
-check_user_span_argument(AliasGuard &guard,
-                         std::span<std::byte> contract_memory,
-                         uint64_t user_offset, uint64_t user_len)
+check_user_output_span_argument(AliasGuard &guard,
+                                std::span<std::byte> contract_memory,
+                                uint64_t user_offset, uint64_t user_len)
 {
-  guard.check_and_register(user_offset, user_len);
+  guard.check_and_register_output(user_offset, user_len);
+  if (!check_memory_range(contract_memory.size(), user_offset, user_len)) {
+    return std::nullopt;
+  }
+  return contract_memory.subspan(user_offset, user_len);
+}
+
+// A span the syscall only reads.
+inline std::optional<std::span<const std::byte>>
+check_user_input_span_argument(AliasGuard &guard,
+                               std::span<const std::byte> contract_memory,
+                               uint64_t user_offset, uint64_t user_len)
+{
+  guard.check_and_register_input(user_offset, user_len);
   if (!check_memory_range(contract_memory.size(), user_offset, user_len)) {
     return std::nullopt;
   }

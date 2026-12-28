@@ -11,6 +11,8 @@
 
 #include "auth_claim.hh"
 #include "hogd/base/coropoll.h"
+#include "hogd/base/log.h"
+#include "hogd/base/test_support/parallel_batch.h"
 #include "hogd/base/types.h"
 #include "hogd/base/xdr_util.h" // IWYU pragma: keep
 #include "parallel.hh"
@@ -125,7 +127,7 @@ TEST(ParallelBatchToTTest, AppendToEmptyMatchesTToParallelBatch)
   const SignedTransaction tx = make_minimal_signed_transaction();
   SignedTransactionBatch txs{tx};
   ParallelSignedTransactionBatch appended;
-  append_to_parallel_batch(txs, appended)();
+  CHECK(append_to_parallel_batch(txs, appended)().has_value());
   ParallelSignedTransactionBatch replaced = t_to_parallel_batch(txs)();
 
   EXPECT_EQ(appended, replaced);
@@ -142,7 +144,8 @@ TEST(ParallelBatchToTTest, AppendPreservesExistingDataAndOrder)
   const size_t initial_num_segments = batch.segment_tokens.size();
   const size_t initial_num_bytes = batch.xdr.size();
 
-  append_to_parallel_batch(SignedTransactionBatch{tx1}, batch)();
+  CHECK(append_to_parallel_batch(SignedTransactionBatch{tx1}, batch)()
+            .has_value());
 
   EXPECT_EQ(batch.segment_tokens.size(), initial_num_segments + 1);
   EXPECT_GT(batch.xdr.size(), initial_num_bytes);

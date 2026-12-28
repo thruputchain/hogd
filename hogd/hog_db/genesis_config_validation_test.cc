@@ -3,8 +3,12 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <span>
+#include <unordered_map>
 #include <utility>
+#include <vector>
 
+#include "address_auth.hh"
 #include "built_contracts/contract_loader.h"
 #include "consensus.hh"
 #include "contract.hh"
@@ -15,9 +19,11 @@
 #include "hogd/base/network_config_params.h"
 #include "hogd/base/rpc_message_size.h"
 #include "hogd/base/status.h"
+#include "hogd/base/string.h"
 #include "hogd/base/types.h"
 #include "hogd/crypto/crypto.h"
 #include "hogd/genesis/genesis_configuration.h"
+#include "hogd/genesis/genesis_test_util.h"
 #include "hogd/hog_db/hog_db_dao.h"
 #include "hogd/hog_db/rpc_context.h"
 #include "hogd/hog_db/rpc_from_sched.h"
@@ -30,7 +36,9 @@
 #include "network_config.hh"
 #include "storage_item.hh"
 #include "syscall.hh"
+#include "transaction.hh"
 #include "types.hh"
+#include "x23/tests/death_test.h"
 
 namespace hogd {
 
@@ -123,6 +131,17 @@ protected:
 
   std::optional<RPCContext> ctx_opt_;
 };
+
+// recover_to_height finds the block at height h as the commit with LSN h, so
+// genesis must be the first commit in the database.
+TEST_F(GenesisConfigValidationTest, DiesIfGenesisIsNotTheFirstCommit)
+{
+  // RPCContext starts a thread, so the child must re-exec instead of fork.
+  GTEST_FLAG_SET(death_test_style, "threadsafe");
+  ASSERT_TRUE(ctx_opt_->get_db().commit().has_value());
+  X23_EXPECT_DEATH((void)load(stock_network_config(), std::nullopt),
+                   "CHECK FAILED");
+}
 
 // The ceiling itself is admissible: it is the largest bytestring the wire
 // format carries, so a chain may configure exactly it.
@@ -322,6 +341,48 @@ TEST_F(GenesisConfigValidationTest, AcceptsOnlyTheOldestRv32ArtifactVersion)
   EXPECT_EQ(load(config, std::nullopt), DbSchedResult::DbSchedResultOK);
 }
 
+// Genesis writes its deployments' refcounts itself. The default wallet's code
+// is written but deployed to no address, so it stays at zero.
+TEST_F(GenesisConfigValidationTest, WritesRefcountsForGenesisDeployments)
+{
+  ASSERT_EQ(load(stock_network_config(), std::nullopt),
+            DbSchedResult::DbSchedResultOK);
+
+  GenesisConfiguration genesis = GenesisConfigurationBuilder().build(
+      NetworkHash{}, StorageCostModel::default_cost_model(),
+      *load_stock_genesis_root_contract(), stock_network_config());
+  std::unordered_map<SHA256Hash, uint64_t, SipHash24Hasher> deployed;
+  std::vector<SHA256Hash> written;
+  visit_genesis_execution_prerequisites(
+      genesis,
+      [&written](std::shared_ptr<const Contract> const &contract) {
+        written.push_back(sha256(*contract));
+      },
+      [&deployed](ContractAddress const & /*address*/,
+                  DeployedContractHash const &hash) { ++deployed[hash.hash]; },
+      [](ContractAddress const & /*address*/,
+         AddressAuthData const & /*auth*/) {});
+  ASSERT_FALSE(deployed.empty());
+
+  HogDbDAO &db = ctx_opt_->get_db();
+  for (auto const &[hash, count] : deployed) {
+    auto stored = db.read_contract_refcount(hash);
+    ASSERT_TRUE(stored);
+    EXPECT_EQ(*stored, count);
+  }
+  for (auto const &hash : written) {
+    if (deployed.contains(hash)) {
+      continue;
+    }
+    auto stored = db.read_contract_refcount(hash);
+    ASSERT_TRUE(stored);
+    EXPECT_EQ(*stored, 0U);
+  }
+  auto wallet = db.read_contract_refcount(native_default_wallet_hash().hash);
+  ASSERT_TRUE(wallet);
+  EXPECT_EQ(*wallet, 0U);
+}
+
 // The stock wallet is written among the genesis prerequisites, so a genesis
 // that does not override it loads.
 TEST_F(GenesisConfigValidationTest, AcceptsStockDefaultWallet)
@@ -356,9 +417,8 @@ TEST(GenesisCeremonyBuilder, DirectAllocationsRejectNegativeAndExcessSupply)
             GenesisCeremonyError::kNegativeDistribution);
 
   const int128_t supply = std::numeric_limits<int128_t>::max();
-  const int128_t ceremony_funding = (2 * cost_model.get_balance_cost()) +
-                                    cost_model.get_replay_cache_cost(1) +
-                                    cost_model.get_nnint_cost();
+  const int128_t ceremony_funding =
+      GenesisTestUtil::funding_per_transaction(cost_model);
   GenesisConfigurationBuilder excessive;
   excessive.add_account_allocation(account, supply - ceremony_funding + 1);
   auto excessive_result =
@@ -379,9 +439,8 @@ TEST(GenesisCeremonyBuilder,
 {
   const auto cost_model = StorageCostModel::default_cost_model();
   const int128_t supply = std::numeric_limits<int128_t>::max();
-  const int128_t ceremony_funding = (2 * cost_model.get_balance_cost()) +
-                                    cost_model.get_replay_cache_cost(1) +
-                                    cost_model.get_nnint_cost();
+  const int128_t ceremony_funding =
+      GenesisTestUtil::funding_per_transaction(cost_model);
   auto contract = std::make_shared<Contract>(ContractType::kRv32);
   contract->rv32_contract() = load_contract_blob("fibonacci.rv32a");
   GenesisConfigurationBuilder builder;
@@ -408,6 +467,109 @@ TEST(GenesisCeremonyBuilder,
   auto excessive = builder.try_make_genesis_ceremony_transactions(cost_model);
   ASSERT_FALSE(excessive.has_value());
   EXPECT_EQ(excessive.error(), GenesisCeremonyError::kSupplyExceeded);
+}
+
+// Initializers with large calldata, such as wallets that take an ML-DSA-65
+// public key, split the ceremony by calldata bytes before the per-transaction
+// count does: the distributor contract has a 64 KiB address space.
+TEST(GenesisCeremonyBuilder, LargeInitializerCalldataSplitsByBytes)
+{
+  const auto cost_model = StorageCostModel::default_cost_model();
+  auto contract = std::make_shared<Contract>(ContractType::kRv32);
+  contract->rv32_contract() = load_contract_blob("fibonacci.rv32a");
+
+  // 2,000 + 2,000 bytes fit one transaction's 4,096-byte budget; the third
+  // entry starts a second transaction.
+  GenesisConfigurationBuilder builder;
+  for (uint64_t index = 0; index < 3; ++index) {
+    builder.add_distribution(contract, sha256(index), {},
+                             Calldata(2'000, uint8_t{0}), 0);
+  }
+  auto result = builder.try_make_genesis_ceremony_transactions(cost_model);
+  ASSERT_TRUE(result.has_value());
+  ASSERT_EQ(result->size(), 2);
+  EXPECT_EQ((*result)[0].tx.uniquifier.nonce, 0);
+  EXPECT_EQ((*result)[1].tx.uniquifier.nonce, 1);
+
+  // An initializer of exactly the budget fills a transaction: a 1-byte one
+  // after it starts the next. One byte more is an error at build time.
+  GenesisConfigurationBuilder at_budget;
+  at_budget.add_distribution(contract, sha256(uint64_t{10}), {},
+                             Calldata(4'096, uint8_t{0}), 0);
+  at_budget.add_distribution(contract, sha256(uint64_t{11}), {},
+                             Calldata(1, uint8_t{0}), 0);
+  auto at_budget_result =
+      at_budget.try_make_genesis_ceremony_transactions(cost_model);
+  ASSERT_TRUE(at_budget_result.has_value());
+  EXPECT_EQ(at_budget_result->size(), 2);
+
+  GenesisConfigurationBuilder oversized;
+  oversized.add_distribution(contract, sha256(uint64_t{12}), {},
+                             Calldata(4'097, uint8_t{0}), 0);
+  auto oversized_result =
+      oversized.try_make_genesis_ceremony_transactions(cost_model);
+  ASSERT_FALSE(oversized_result.has_value());
+  EXPECT_EQ(oversized_result.error(),
+            GenesisCeremonyError::kInitializerTooLarge);
+
+  // Initializers up to 256 bytes still pack 16 to a transaction.
+  GenesisConfigurationBuilder small;
+  for (uint64_t index = 0; index < 17; ++index) {
+    small.add_distribution(contract, sha256(index + 100), {},
+                           Calldata(256, uint8_t{0}), 0);
+  }
+  auto small_result = small.try_make_genesis_ceremony_transactions(cost_model);
+  ASSERT_TRUE(small_result.has_value());
+  EXPECT_EQ(small_result->size(), 2);
+}
+
+// Every ceremony transaction invokes the root, so past
+// kReplayCacheNoncesMaxLen of them the uniquifiers move to the next expiry
+// height down. Smaller ceremonies keep the maximum height.
+TEST(GenesisCeremonyBuilder, LargeCeremoniesSpreadOverExpiryHeights)
+{
+  const auto cost_model = StorageCostModel::default_cost_model();
+  GenesisConfigurationBuilder builder;
+  const uint64_t txs = kReplayCacheNoncesMaxLen + 1;
+  for (uint64_t index = 0; index < txs * 16; ++index) {
+    builder.add_account_allocation(sha256(index), 0);
+  }
+  auto result = builder.try_make_genesis_ceremony_transactions(cost_model);
+  ASSERT_TRUE(result.has_value());
+  ASSERT_EQ(result->size(), txs);
+  constexpr BlockHeight kMax = std::numeric_limits<BlockHeight>::max();
+  EXPECT_EQ((*result)[0].tx.uniquifier.block_expiry_height, kMax);
+  EXPECT_EQ((*result)[txs - 2].tx.uniquifier.block_expiry_height, kMax);
+  EXPECT_EQ((*result)[txs - 1].tx.uniquifier.block_expiry_height, kMax - 1);
+  EXPECT_EQ((*result)[txs - 1].tx.uniquifier.nonce, txs - 1);
+}
+
+// Pin the transaction encoding for small initializers that split by count.
+// The digest includes the Fibonacci contract built with SDK 0.68.0-rc.3
+// and the funding for a root whose balance already exists at height zero.
+TEST(GenesisCeremonyBuilder, SmallCeremoniesKeepTheirBytes)
+{
+  const auto cost_model = StorageCostModel::default_cost_model();
+  auto contract = std::make_shared<Contract>(ContractType::kRv32);
+  contract->rv32_contract() = load_contract_blob("fibonacci.rv32a");
+
+  GenesisConfigurationBuilder builder;
+  for (uint64_t index = 0; index < 40; ++index) {
+    builder.add_account_allocation(sha256(index), 1'000 + index);
+  }
+  for (uint64_t index = 0; index < 20; ++index) {
+    builder.add_distribution(contract, sha256(index + 1'000), {},
+                             Calldata(index * 12, static_cast<uint8_t>(index)),
+                             5 + index);
+  }
+  auto result = builder.try_make_genesis_ceremony_transactions(cost_model);
+  ASSERT_TRUE(result.has_value());
+  EXPECT_EQ(result->size(), 4);
+  SignedTransactionBatch batch;
+  batch.append(result->begin(), result->end());
+  const SHA256Hash digest = sha256(batch);
+  EXPECT_EQ(encode_hex(std::as_bytes(std::span(digest))),
+            "5ef8a41a7bacd75db22addc2ad4e2d52453117c3f362fdf1a06bc9a4b8a7cbee");
 }
 
 // NOLINTEND(bugprone-unchecked-optional-access)

@@ -4,7 +4,7 @@
 // No linearizable execution order exists: TX_A needs TX_B's insert to
 // observe, and TX_B needs TX_A's insert.  But crafted nondeterministic
 // proposal data can make both succeed because value-based reconciliation
-// only checks that each observed value was inserted somewhere in the block —
+// only checks that each observed value was inserted somewhere in the block;
 // it does not enforce a causal ordering between transactions.
 //
 // Why this is tolerated:
@@ -37,8 +37,8 @@
 #include "hogd/base/network_config_params.h"
 #include "hogd/base/types.h"
 #include "hogd/hog_exec/common/status.h"
+#include "hogd/hog_exec/components/contract_trait.h"
 #include "hogd/hog_exec/precompiles/native_contract_builder.h"
-#include "hogd/hog_exec/runtime/contract_trait.h"
 #include "hogd/hog_exec/runtime/native_contract_test_framework.h"
 #include "hogd/hog_exec/runtime/native_runtime.h"
 #include "hogd/hog_exec/runtime/native_syscall_context.h"
@@ -60,11 +60,6 @@ namespace hogd {
 class RCQCyclicCrossQueueTest : public ::testing::Test,
                                 public NativeContractTestFramework {
 public:
-  RCQCyclicCrossQueueTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
   void SetUp() override
   {
     auto contract_xdr = make_native_contract(0);
@@ -122,9 +117,10 @@ TEST_F(RCQCyclicCrossQueueTest, CyclicCrossQueueObservationsSucceed)
             co_await ctx.syscall<SyscallNo::kRetrocausalQueueConsume>(
                 key_a, true, std::as_writable_bytes(std::span(&entry, 1)),
                 entry_len);
-        if (!peek_res.has_value())
+        if (!peek_res.has_value()) {
           co_return NativeContractBuilder::host_fn_error_conversion(
               peek_res.error());
+        }
         if (peek_res.value() != SyscallErrorCode::kSyscallErrorCodeNone)
           co_return InvokeError{InvokeErrorCode::Deterministic};
 
@@ -135,9 +131,10 @@ TEST_F(RCQCyclicCrossQueueTest, CyclicCrossQueueObservationsSucceed)
         auto key_b = make_storage_key("queue_b");
         auto ins = co_await ctx.syscall<SyscallNo::kRetrocausalQueueInsert>(
             key_b, std::as_bytes(std::span(&val, 1)));
-        if (!ins.has_value())
+        if (!ins.has_value()) {
           co_return NativeContractBuilder::host_fn_error_conversion(
               ins.error());
+        }
 
         auto ws = co_await ctx.syscall<SyscallNo::kBytestringSet>(
             make_storage_key("marker_a"),
@@ -157,9 +154,10 @@ TEST_F(RCQCyclicCrossQueueTest, CyclicCrossQueueObservationsSucceed)
             co_await ctx.syscall<SyscallNo::kRetrocausalQueueConsume>(
                 key_b, true, std::as_writable_bytes(std::span(&entry, 1)),
                 entry_len);
-        if (!peek_res.has_value())
+        if (!peek_res.has_value()) {
           co_return NativeContractBuilder::host_fn_error_conversion(
               peek_res.error());
+        }
         if (peek_res.value() != SyscallErrorCode::kSyscallErrorCodeNone)
           co_return InvokeError{InvokeErrorCode::Deterministic};
 
@@ -170,9 +168,10 @@ TEST_F(RCQCyclicCrossQueueTest, CyclicCrossQueueObservationsSucceed)
         auto key_a = make_storage_key("queue_a");
         auto ins = co_await ctx.syscall<SyscallNo::kRetrocausalQueueInsert>(
             key_a, std::as_bytes(std::span(&val, 1)));
-        if (!ins.has_value())
+        if (!ins.has_value()) {
           co_return NativeContractBuilder::host_fn_error_conversion(
               ins.error());
+        }
 
         auto ws = co_await ctx.syscall<SyscallNo::kBytestringSet>(
             make_storage_key("marker_b"),
@@ -235,10 +234,10 @@ TEST_F(RCQCyclicCrossQueueTest, CyclicCrossQueueObservationsSucceed)
     ASSERT_EQ(hb.try_commit_transaction()(), ExecResult::ExecResultOK);
   }
 
-  ASSERT_NO_THROW(
-      advance_block(BlockExecutionMode::kBlockExecutionModeValidation))
+  ASSERT_TRUE(
+      try_advance_block(BlockExecutionMode::kBlockExecutionModeValidation))
       << "block closes: queue_a has {kValA} inserted by TX_B, queue_b has "
-         "{kValB} inserted by TX_A — each observation is matched";
+         "{kValB} inserted by TX_A; each observation is matched";
 
   auto marker_a = lookup_storage_item_from_db(
       make_contract_data_addrkey(kAddr, "marker_a"));

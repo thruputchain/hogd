@@ -20,13 +20,12 @@
 #include "hogd/base/cpputil.h"
 #include "hogd/base/network_config_params.h"
 #include "hogd/genesis/genesis_constants.h"
+#include "hogd/hog_exec/components/contract_trait.h"
 #include "hogd/hog_exec/precompiles/context.h"
-#include "hogd/hog_exec/runtime/contract_trait.h"
 #include "hogd/hog_exec/runtime/contract_trait_client.h"
 #include "hogd/hog_exec/runtime/native_contract_test_framework.h"
 #include "hogd/hog_exec/runtime/runtime.h"
 #include "hogd/hog_exec/runtime/rv32/rv32_contract.h"
-#include "rpc_types.hh"
 #include "transaction.hh"
 #include "types.hh"
 
@@ -48,12 +47,6 @@ interface_id_of()
 // NOLINTNEXTLINE(misc-use-internal-linkage)
 class Erc165ProbeTest : public ::testing::Test,
                         public NativeContractTestFramework {
-public:
-  Erc165ProbeTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
 protected:
   using probe_meta = ContractTraitMeta<erc165_probe::Erc165Probe>;
 

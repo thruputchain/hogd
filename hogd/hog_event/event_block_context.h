@@ -7,12 +7,14 @@
 #include <cstring>
 #include <expected>
 #include <fcntl.h>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
 #include <sys/fcntl.h>
+#include <sys/types.h>
 #include <utility>
 #include <vector>
 
@@ -25,7 +27,9 @@
 #include "hogd/container/merkle/allocator.h"
 #include "hogd/container/merkle/merkle_trie.h"
 #include "hogd/container/merkle/node.h"
+#include "hogd/container/merkle/outbound_tree.h"
 #include "indexer.hh"
+#include "outbound_queue.hh"
 #include "rpc_types.hh"
 #include "transaction.hh"
 #include "types.hh"
@@ -59,11 +63,14 @@ using EventWithBodyBatch = std::vector<detail::EventWithBody>;
 
 struct ReusableEventBlockContextData {
   ReusableEventBlockContextData(std::unique_ptr<MerkleTriePrefix> trie,
+                                std::unique_ptr<OutboundTree> outbound_tree,
                                 PerThread<detail::EventContext> buffers)
-    : trie(std::move(trie)), buffers(std::move(buffers))
+    : trie(std::move(trie)), outbound_tree(std::move(outbound_tree)),
+      buffers(std::move(buffers))
   {}
 
   std::unique_ptr<MerkleTriePrefix> trie;
+  std::unique_ptr<OutboundTree> outbound_tree;
   PerThread<detail::EventContext> buffers;
 
   ReusableEventBlockContextData(
@@ -115,6 +122,11 @@ public:
     // Bytes in the close-time residual write; earlier buffer flushes are
     // not counted (the old "total bytes at end" value).
     std::optional<size_t> residual_bytes;
+    uint64_t payload_bytes = 0;
+    size_t writeback_count = 0;
+    uint64_t writeback_bytes = 0;
+    uint64_t writeback_ns = 0;
+    bool writeback_unsupported = false;
     std::optional<std::int64_t> sync_ns;
     std::optional<std::int64_t> publish_ns;
     std::optional<double> wait_executors_closed_s;
@@ -123,6 +135,17 @@ public:
     std::optional<double> close_total_s;
     std::optional<std::int64_t> close_total_ns;
   } log_stats;
+
+#ifdef __linux__
+  // Test-only syscall replacement. Install before opening executor handles.
+  // Return zero on success, otherwise an errno value.
+  void
+  set_stream_writeback_test_hook(std::function<int(int, off_t, off_t)> hook)
+  {
+    writeback_enabled_ = true;
+    writeback_test_hook_ = std::move(hook);
+  }
+#endif
 
   static void warn_slow_phase(std::string_view phase, BlockID block_id,
                               std::int64_t elapsed_ns);
@@ -137,6 +160,20 @@ public:
   {
     return std::string(work_directory) + "/" +
            encode_hex(std::as_bytes(std::span(hash))) + ".events";
+  }
+  static std::string temp_outbound_filename(std::string_view work_directory,
+                                            BlockID block_id)
+  {
+    return std::string(work_directory) + "/" + std::to_string(block_id) +
+           ".outbound_temp";
+  }
+  // The block's outbound messages, beside its events file and under the same
+  // event root.
+  static std::string final_outbound_filename(std::string_view work_directory,
+                                             SHA256Hash hash)
+  {
+    return std::string(work_directory) + "/" +
+           encode_hex(std::as_bytes(std::span(hash))) + ".outbound";
   }
 
   // Creates this block's temp events file, <block_id>.events_temp, and
@@ -164,6 +201,7 @@ public:
                     x23::UniqueFd events_file)
     : trie_(std::make_unique<MerkleTriePrefix>(
           /*alocator_type=*/Allocator<Node>::Type::kBump)),
+      outbound_tree_(std::make_unique<OutboundTree>()),
       work_directory_(work_directory), block_id_(block_id),
       events_file_(std::move(events_file))
   {
@@ -196,8 +234,16 @@ public:
   // Keep [body] paired with its event log for the durable indexer outbox. Its
   // nondeterministic proposal data, but not its signature wrapper, is hashed
   // into the consensus event trie.
-  x23::Async<bool> add_event(TxEventLog event, ProposedTransaction body);
+  //
+  // [outbound] is the transaction's outbound messages, for the block's
+  // outbound tree, which finish_file() writes beside the events file.
+  x23::MaybeAsync<bool> add_event(const TxEventLog &event,
+                                  const ProposedTransaction &body,
+                                  std::span<const OutboundMessage> outbound);
   SHA256Hash get_root_hash();
+  // The root of the block's outbound tree (ProposalHeader::outbound_hash):
+  // every message add_event() was given, each once.
+  OutboundHash get_outbound_hash() const;
   x23::Async<void> finish_file_write();
   x23::Async<void> finish_file(SHA256Hash const &hash);
 
@@ -247,7 +293,11 @@ public:
   bool closing() { return closing_.load(std::memory_order_acquire); }
 
 private:
-  x23::Async<void> write_event(std::span<const uint8_t> data);
+  // Appends [data] to this thread's staging buffer. Comes back in the value
+  // arm unless the buffer reached kBufferThreshold, in which case the full
+  // buffer has already been taken from the slot and the Async arm flushes it.
+  x23::MaybeAsync<void> write_event(std::span<const uint8_t> data);
+  x23::Async<void> flush_full_buffer(std::vector<uint8_t> buf);
 
   // Flush the current thread's buffer to the file.
   // WILL PANIC if the block has begun shutting down
@@ -277,6 +327,10 @@ private:
   // authority.  EventRPCContext refcounts the name across live block contexts
   // and reclaims it when the last holder is torn down.
   void publish_file(x23::CoroGuard const & /*unused*/, SHA256Hash const &hash);
+  // Writes the outbound tree's leaves as <event root>.outbound the same way: a
+  // temp file of this block's, then a link that keeps a file already there.
+  void publish_outbound_file(x23::CoroGuard const & /*unused*/,
+                             SHA256Hash const &hash);
 
   static x23::ThreadPool &get_threadpool()
   {
@@ -292,6 +346,7 @@ private:
   x23::Async<void> await_pending_writes_done();
 
   std::unique_ptr<MerkleTriePrefix> trie_;
+  std::unique_ptr<OutboundTree> outbound_tree_;
   std::string work_directory_;
   BlockID block_id_;
 
@@ -321,6 +376,15 @@ private:
   x23::CoroFutex<bool> all_executors_closed_ = false;
 
   x23::UniqueFd events_file_;
+  // Protected by lock_. Never substitutes for final file fsync.
+  uint64_t streamed_bytes_ = 0;
+#ifdef __linux__
+  static bool stream_writeback_enabled();
+  bool writeback_enabled_ = stream_writeback_enabled();
+  uint64_t hinted_bytes_ = 0;
+  bool writeback_active_ = false;
+  std::function<int(int, off_t, off_t)> writeback_test_hook_;
+#endif
   BlockHeight block_height_ = -1;
   SHA256Hash root_hash_{};
   bool has_root_hash_ = false;

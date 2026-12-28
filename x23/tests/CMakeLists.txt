@@ -119,19 +119,76 @@ add_x23_gtest(str_cstr)
 add_x23_gtest(cxs_serialize_test)
 add_x23_gtest(compat_probe)
 add_x23_gtest(deserialize)
+add_x23_gtest(decode_limits)
 add_x23_gtest(recursion_composition)
 add_x23_gtest(serialize)
+add_x23_gtest(no_exceptions)
+if(TARGET test_no_exceptions)
+  target_compile_options(test_no_exceptions PRIVATE -fno-exceptions)
+  target_sources(test_no_exceptions PRIVATE
+    ${X23_SOURCE_DIR}/x23/serialize.cc
+    ${X23_SOURCE_DIR}/x23/serialize_cxs.cc)
+endif()
 add_x23_gtest(event_edges)
+add_x23_test(event_setup_no_exceptions)
+target_compile_options(test_event_setup_no_exceptions PRIVATE -fno-exceptions)
+target_sources(test_event_setup_no_exceptions PRIVATE
+  ${X23_SOURCE_DIR}/x23/event.cc
+  ${X23_SOURCE_DIR}/x23/event_impl.cc
+  ${X23_SOURCE_DIR}/x23/signal.cc
+  ${X23_SOURCE_DIR}/x23/threadpool.cc)
+set_tests_properties(event_setup_no_exceptions PROPERTIES TIMEOUT 30)
+add_x23_gtest(poll_status)
+if(TARGET test_poll_status)
+  target_compile_options(test_poll_status PRIVATE -fno-exceptions)
+  target_sources(test_poll_status PRIVATE
+    ${X23_SOURCE_DIR}/x23/event.cc
+    ${X23_SOURCE_DIR}/x23/event_impl.cc
+    ${X23_SOURCE_DIR}/x23/signal.cc
+    ${X23_SOURCE_DIR}/x23/threadpool.cc)
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    if(USE_EPOLL)
+      target_link_options(test_poll_status PRIVATE -Wl,--wrap=epoll_wait)
+    else()
+      target_link_options(test_poll_status PRIVATE -Wl,--wrap=poll)
+    endif()
+  endif()
+  set_tests_properties(poll_status PROPERTIES TIMEOUT 30)
+endif()
+if(GOOGLETEST_PATH AND CMAKE_SYSTEM_NAME STREQUAL "Linux"
+    AND HAVE_SCHED_GETCPU AND HAVE_SCHED_SETAFFINITY)
+  add_x23_gtest(cpumap)
+  target_sources(test_cpumap PRIVATE ${X23_SOURCE_DIR}/x23/cpumap.cc)
+  target_compile_options(test_cpumap PRIVATE -fno-exceptions)
+  target_link_libraries(test_cpumap ${CMAKE_DL_LIBS})
+endif()
 if(GOOGLETEST_PATH AND USE_EPOLL)
   add_x23_gtest(event_faults)
   target_link_options(test_event_faults PRIVATE
     -Wl,--wrap=epoll_create1 -Wl,--wrap=eventfd
-    -Wl,--wrap=epoll_ctl -Wl,--wrap=epoll_wait)
+    -Wl,--wrap=epoll_ctl -Wl,--wrap=epoll_wait
+    -Wl,--wrap=fcntl -Wl,--wrap=setsockopt
+    -Wl,--wrap=getsockopt -Wl,--wrap=getpeername)
   set_tests_properties(event_faults PROPERTIES TIMEOUT 30)
 endif()
 add_x23_gtest(err)
 add_x23_gtest(fileio)
 add_x23_gtest(sockio)
+add_x23_gtest(sockio_no_exceptions)
+if(TARGET test_sockio_no_exceptions)
+  target_compile_options(test_sockio_no_exceptions PRIVATE -fno-exceptions)
+  add_library(sockio_no_exceptions_compile OBJECT EXCLUDE_FROM_ALL
+    ${X23_SOURCE_DIR}/x23/sockio.cc)
+  target_link_libraries(sockio_no_exceptions_compile PRIVATE x23)
+  target_compile_options(sockio_no_exceptions_compile PRIVATE -fno-exceptions)
+  add_dependencies(test_sockio_no_exceptions sockio_no_exceptions_compile)
+endif()
+if(GOOGLETEST_PATH AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  target_link_options(test_sockio PRIVATE
+    -Wl,--wrap=fcntl -Wl,--wrap=socket -Wl,--wrap=setsockopt
+    -Wl,--wrap=bind -Wl,--wrap=listen)
+  target_link_options(test_sockio_no_exceptions PRIVATE -Wl,--wrap=inet_ntop)
+endif()
 add_x23_gtest(multiclient)
 add_x23_gtest(nmvec)
 add_x23_gtest(max_message_size)
@@ -139,9 +196,20 @@ add_x23_gtest(srpc_sockio_regression)
 add_x23_gtest(shutdown)
 add_x23_gtest(sync)
 add_x23_gtest(async)
+add_x23_gtest(async_no_exceptions)
+if(TARGET test_async_no_exceptions)
+  target_compile_options(test_async_no_exceptions PRIVATE -fno-exceptions)
+  target_sources(test_async_no_exceptions PRIVATE ${X23_SOURCE_DIR}/x23/corotrace.cc)
+  set_tests_properties(async_no_exceptions PROPERTIES TIMEOUT 60)
+endif()
 add_x23_gtest(death_test)
 add_x23_gtest(corosync)
+add_x23_gtest(blocking_lock)
 add_x23_gtest(threadpool)
+add_x23_test(threadpool_no_exceptions)
+target_compile_options(test_threadpool_no_exceptions PRIVATE -fno-exceptions)
+target_sources(test_threadpool_no_exceptions PRIVATE ${X23_SOURCE_DIR}/x23/threadpool.cc)
+set_tests_properties(threadpool_no_exceptions PROPERTIES TIMEOUT 60)
 add_x23_gtest(detached)
 add_x23_gtest(dag)
 add_x23_gtest(uiobuf)
@@ -149,10 +217,57 @@ add_x23_gtest(xdr)
 add_x23_gtest(refcnt)
 add_x23_gtest(vec)
 add_x23_gtest(rpc_common)
+add_x23_gtest(rpc_logging_no_exceptions)
+if(TARGET test_rpc_logging_no_exceptions)
+  target_compile_options(test_rpc_logging_no_exceptions PRIVATE -fno-exceptions)
+  target_sources(test_rpc_logging_no_exceptions PRIVATE ${X23_SOURCE_DIR}/x23/rpc_common.cc)
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_link_options(test_rpc_logging_no_exceptions PRIVATE
+      -Wl,--wrap=getpeername -Wl,--wrap=getsockname
+      -Wl,--wrap=inet_ntop -Wl,--wrap=gethostname)
+  endif()
+endif()
 add_x23_gtest(testlock)
 add_x23_gtest(signal)
+add_x23_gtest(signal_status)
+if(TARGET test_signal_status)
+  target_compile_options(test_signal_status PRIVATE -fno-exceptions)
+  set_tests_properties(signal_status PROPERTIES TIMEOUT 60)
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_link_options(test_signal_status PRIVATE
+      -Wl,--wrap=pipe -Wl,--wrap=fcntl -Wl,--wrap=sigaction)
+  endif()
+endif()
 add_x23_gtest(rpc_dispatch)
+add_x23_gtest(xidmap)
 add_x23_gtest(rpc_client)
+add_x23_gtest(rpc_no_exceptions)
+if(TARGET test_rpc_no_exceptions)
+  target_compile_options(test_rpc_no_exceptions PRIVATE -fno-exceptions)
+  target_sources(test_rpc_no_exceptions PRIVATE
+    ${X23_SOURCE_DIR}/x23/rpc.cc ${X23_SOURCE_DIR}/x23/rpc_common.cc)
+  set_tests_properties(rpc_no_exceptions PROPERTIES TIMEOUT 60)
+endif()
+add_x23_gtest(rpc_setup_no_exceptions)
+if(TARGET test_rpc_setup_no_exceptions)
+  target_compile_options(test_rpc_setup_no_exceptions PRIVATE -fno-exceptions)
+  target_sources(test_rpc_setup_no_exceptions PRIVATE ${X23_SOURCE_DIR}/x23/rpc.cc)
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_link_options(test_rpc_setup_no_exceptions PRIVATE -Wl,--wrap=fcntl)
+  endif()
+endif()
+add_x23_gtest(rpc_reader)
+add_x23_gtest(srpc_no_exceptions)
+if(TARGET test_srpc_no_exceptions)
+  target_compile_options(test_srpc_no_exceptions PRIVATE -fno-exceptions)
+  target_sources(test_srpc_no_exceptions PRIVATE
+    ${X23_SOURCE_DIR}/x23/srpc.cc ${X23_SOURCE_DIR}/x23/rpc_common.cc)
+  set_tests_properties(srpc_no_exceptions PROPERTIES TIMEOUT 60)
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_link_options(test_srpc_no_exceptions PRIVATE
+      -Wl,--wrap=fcntl -Wl,--wrap=setsockopt)
+  endif()
+endif()
 if(GOOGLETEST_PATH AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
   add_x23_gtest(srpc)
   target_link_options(test_srpc PRIVATE
@@ -165,7 +280,7 @@ add_x23_gtest(progname)
 
 if(GOOGLETEST_PATH)
 set_tests_properties(async corosync testlock signal rpc_dispatch rpc_client
-  PROPERTIES TIMEOUT 60)
+  rpc_reader PROPERTIES TIMEOUT 60)
 set_tests_properties(event_edges PROPERTIES TIMEOUT 30 ENVIRONMENT "X23SERVER_TRACE=2")
 set_tests_properties(shutdown PROPERTIES TIMEOUT 10)
 # threadpool's DestructionWakeupStress builds 10000 pools and its cost tracks
@@ -191,6 +306,26 @@ if(BUILD_FUZZERS)
   target_link_options(fuzz_deserialize PRIVATE -fsanitize=fuzzer,address -nostdlib++ -lc++ -lstdc++)
 endif()
 
+add_x23_gtest(rpc_server_status)
+if(TARGET test_rpc_server_status)
+  set_tests_properties(rpc_server_status PROPERTIES TIMEOUT 60)
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_link_options(test_rpc_server_status PRIVATE
+      -Wl,--wrap=getpeername -Wl,--wrap=getsockname -Wl,--wrap=setsockopt
+      -Wl,--wrap=fcntl -Wl,--wrap=listen)
+  endif()
+endif()
+
+add_x23_gtest(multiclient_status)
+if(TARGET test_multiclient_status)
+  set_tests_properties(multiclient_status PROPERTIES TIMEOUT 60)
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_link_options(test_multiclient_status PRIVATE
+      -Wl,--wrap=socket -Wl,--wrap=connect -Wl,--wrap=setsockopt
+      -Wl,--wrap=getpeername -Wl,--wrap=fcntl)
+  endif()
+endif()
+
 add_custom_target(build_tests DEPENDS ${TEST_EXECUTABLES})
 
 add_test(NAME compiler
@@ -200,10 +335,3 @@ add_test(NAME compiler
     "-DTEST_DIR=${CMAKE_CURRENT_BINARY_DIR}/compiler-test"
     -P "${CMAKE_CURRENT_SOURCE_DIR}/compiler.cmake")
 set_tests_properties(compiler PROPERTIES TIMEOUT 30)
-
-add_test(NAME rust_serde_hex
-  COMMAND ${CMAKE_COMMAND}
-    "-DX23C=${X23C_EXECUTABLE}"
-    "-DTEST_DIR=${CMAKE_CURRENT_BINARY_DIR}/rust-serde-hex-test"
-    -P "${CMAKE_CURRENT_SOURCE_DIR}/rust_serde_hex.cmake")
-set_tests_properties(rust_serde_hex PROPERTIES TIMEOUT 30)

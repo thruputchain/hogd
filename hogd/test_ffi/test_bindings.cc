@@ -799,6 +799,7 @@ constexpr ForeignTracedInvokeResult kUnrecoverableError = {
     .gas_consumed = 0,
     .serialized_trace = kNullBuffer,
     .serialized_events = kNullBuffer,
+    .serialized_outbound_messages = kNullBuffer,
     .ffi_error_code = kTestFFIErrorCodeUnrecoverableError};
 
 ForeignTracedInvokeResult
@@ -1170,8 +1171,6 @@ get_rv32_stack_usage(void *syscall_handler) noexcept
 #endif
 }
 
-constexpr StorageCostModel kCostModel(12000, 1, 5, 5, 1234);
-
 TestFFIErrorCode
 setup_grant_contract_storage_tokens(void *db, const uint8_t *contract_addr,
                                     int64_t tokens) noexcept
@@ -1254,7 +1253,7 @@ setup_create_contract(void *context, void *db, uint8_t const *contract_bytes,
       return kTestFFIErrorCodeUnrecoverableError;
     }
 
-    // Verify runtime-backed contracts before storing — reject contracts that
+    // Verify runtime-backed contracts before storing: reject contracts that
     // would fail during instantiation (e.g., an RV32 artifact that cannot be
     // translated, or an unknown native id).
     // kMockTest is excluded because it has no production runtime to verify
@@ -1363,11 +1362,9 @@ setup_deploy_contract(void *db, const uint8_t *deployment_addr,
     // structured error instead of letting it cross the noexcept FFI boundary
     // and terminate the process (issue #2480).
     db_cast->get_base_db().write_deployment(
-        addr,
-        DeployedContractHash{.hash = h,
-                             .contract_size = contract_size,
-                             .contract_type = contract.contract_type()},
-        &kCostModel);
+        addr, DeployedContractHash{.hash = h,
+                                   .contract_size = contract_size,
+                                   .contract_type = contract.contract_type()});
   } catch (std::exception const &e) {
     log_error("error writing contract deployment: {}", e);
     return kTestFFIErrorCodeUnrecoverableError;
@@ -2008,7 +2005,7 @@ free_ffi_data_buffer(struct FFIDataBuffer buffer)
 {
   hogd::do_ffi_trace("FFI (start): free_ffi_data_buffer(buffer={})", buffer);
   auto result = hogd::free_ffi_data_buffer(buffer);
-  // Log pointer address and length only — buffer.data has been freed, so the
+  // Log pointer address and length only: buffer.data has been freed, so the
   // FFIDataBuffer formatter must not dereference it.
   hogd::do_ffi_trace(
       "FFI (end): free_ffi_data_buffer(data=<freed>, len={}) -> {}", buffer.len,

@@ -211,8 +211,9 @@ LogletAllocator::alloc(LogletMode mode, bool use_reserved)
       return nullptr;
   }
 
-  // allocate a free loglet.
-  assert(!free_loglets_.empty());
+  // allocate a free loglet. Only the reserved path can find none; stop in
+  // every build type rather than pop an empty vector (#4891).
+  CHECK(!free_loglets_.empty());
   Loglet *ll = free_loglets_.back();
   free_loglets_.pop_back();
   if constexpr (is_debug_build())
@@ -297,9 +298,10 @@ LogletAllocator::reclaim_idle_memory()
   // below the watermark; the i < min_free_loglets_ guard makes that a no-op.
   assert(min_free_loglets_ <= free_loglets_.size());
 
-  if (min_free_loglets_ > not_needed_loglets_)
+  if (min_free_loglets_ > not_needed_loglets_) {
     debug("giving back {} loglets to the OS",
           min_free_loglets_ - not_needed_loglets_);
+  }
 
   for (size_t i = not_needed_loglets_; i < min_free_loglets_; ++i) {
     Loglet *ll = free_loglets_[i];

@@ -4,22 +4,22 @@
 //
 // Four scenarios, run sequentially (or pick one with -s):
 //
-//   fanout    — Server fans out K coroutines per RPC (vector<Async<void>>
+//   fanout:     Server fans out K coroutines per RPC (vector<Async<void>>
 //               with randomized immediate/yield/double-yield modes).
 //               Targets the coroutine frame lifetime bug seen in hogd's
 //               process_transfers.
 //
-//   teardown  — Long-lived clients + churning clients (connect, 1-50
+//   teardown:   Long-lived clients + churning clients (connect, 1-50
 //               RPCs, abrupt close) against a server that randomly
 //               yields mid-handler.  Targets CoroPoll::poison() racing
 //               with read/write and RpcStream destruction.
 //
-//   writebuf  — Single connection shared by many coroutines with varied
+//   writebuf:   Single connection shared by many coroutines with varied
 //               payload sizes (4B/32KB/256KB) and periodic thundering-herd
 //               spikes.  Verifies data integrity (echo size mismatch =
 //               abort) and targets WriteBuffer concurrent flush.
 //
-//   shutdown  — Rapid create-work-destroy cycles with varied destruction
+//   shutdown:   Rapid create-work-destroy cycles with varied destruction
 //               ordering (pool first, CoroPoll first, or clean).  Targets
 //               ThreadPool/CoroPoll shutdown races.
 //
@@ -124,7 +124,7 @@ struct Rng {
   }
 };
 
-// Plain echo server — returns data as-is. Used by teardown + writebuf.
+// Plain echo server: returns data as-is. Used by teardown + writebuf.
 struct EchoServer {
   using rpc_service = blank_rpc_v1;
   void null() {}
@@ -132,7 +132,7 @@ struct EchoServer {
 };
 static_assert(is_blank_rpc_v1<EchoServer *, MaybeAsync>);
 
-// Fan-out echo server — spawns K coroutines per request. Used by fanout.
+// Fan-out echo server: spawns K coroutines per request. Used by fanout.
 struct FanoutServer {
   using rpc_service = blank_rpc_v1;
 
@@ -158,16 +158,16 @@ struct FanoutServer {
       unsigned mode = rng.range(0, 2);
       handles.push_back([](ThreadPool &pool, unsigned mode) -> Async<void> {
         if (mode == 0) {
-          // Immediate return — tests await_ready fast path
+          // Immediate return: tests await_ready fast path
           co_return;
         }
         else if (mode == 1) {
-          // Yield then return — tests suspend/resume path
+          // Yield then return: tests suspend/resume path
           co_await pool.bg();
           co_return;
         }
         else {
-          // Yield twice — more scheduling pressure
+          // Yield twice: more scheduling pressure
           co_await pool.bg();
           co_await pool.bg();
           co_return;
@@ -184,7 +184,7 @@ struct FanoutServer {
 };
 static_assert(is_blank_rpc_v1<FanoutServer *, MaybeAsync>);
 
-// Slow echo server — random delay. Used by teardown.
+// Slow echo server: random delay. Used by teardown.
 struct SlowEchoServer {
   using rpc_service = blank_rpc_v1;
 
@@ -216,7 +216,7 @@ rpc_loop(RefPtr<DestroyInhibit> di, auto client, std::atomic<uint64_t> &count,
       count.fetch_add(1, std::memory_order_relaxed);
     }
   } catch (const std::exception &) {
-    // Connection closed or error — expected during teardown
+    // Connection closed or error, expected during teardown
   }
 }
 
@@ -224,7 +224,7 @@ rpc_loop(RefPtr<DestroyInhibit> di, auto client, std::atomic<uint64_t> &count,
 // Stress test scenarios
 // ============================================================
 
-// Bare coroutine + threadpool test — no RPC layer at all.
+// Bare coroutine + threadpool test: no RPC layer at all.
 // If this crashes, the bug is in coroutine/threadpool machinery.
 int
 stress_bare(unsigned threads, unsigned seconds, bool verbose)
@@ -408,7 +408,7 @@ stress_teardown(unsigned threads, unsigned seconds, bool verbose)
           }
         } catch (const std::exception &) {
         }
-        // Client goes out of scope — abrupt close
+        // Client goes out of scope: abrupt close
       }
     }(cp, addr, di, rpc_count, connect_count, stop, payload);
   }
@@ -619,7 +619,7 @@ stress_shutdown(unsigned threads, unsigned seconds, bool verbose)
       pool.reset();
     }
     else {
-      // No listen-fd poison — rely solely on the stop flag for drain.
+      // No listen-fd poison; rely solely on the stop flag for drain.
       // rpc_loops check stop and exit naturally after their current
       // RPC completes.  The accept loop keeps running until ~CoroPoll.
       di.destroy_wait();
