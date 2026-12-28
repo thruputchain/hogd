@@ -29,6 +29,7 @@
 #include "hogd/hog_exec/runtime/rv32/machine.h"
 #include "hogd/hog_exec/runtime/rv32/program.h"
 #include "hogd/hog_exec/runtime/rv32/syscall_bridge.h"
+#include "hogd/hog_exec/runtime/rv32/test_program_builder.h"
 #include "hogd/hog_exec/runtime/rv32/threaded_machine.h"
 #include "hogd/hog_exec/runtime/syscall_entry.h"
 #include "hogd/hog_exec/runtime/syscall_inner.h"
@@ -81,53 +82,12 @@ make_ecall_args(std::span<const uint32_t> words)
 namespace hogd {
 namespace {
 
-void
-append_u32(std::vector<uint8_t> &code, uint32_t word)
-{
-  code.push_back(static_cast<uint8_t>(word));
-  code.push_back(static_cast<uint8_t>(word >> 8));
-  code.push_back(static_cast<uint8_t>(word >> 16));
-  code.push_back(static_cast<uint8_t>(word >> 24));
-}
-
-uint32_t
-i_type(uint32_t opcode, uint8_t rd, uint8_t funct3, uint8_t rs1, int32_t imm)
-{
-  return (static_cast<uint32_t>(imm) & 0xfffU) << 20 | uint32_t{rs1} << 15 |
-         uint32_t{funct3} << 12 | uint32_t{rd} << 7 | opcode;
-}
-
-uint32_t
-addi(uint8_t rd, uint8_t rs1, int32_t imm)
-{
-  return i_type(0x13, rd, 0, rs1, imm);
-}
-
-uint32_t
-ecall()
-{
-  return 0x00000073U;
-}
-
-// Build a program that loads the syscall number and arguments into a0.. via
-// addi (immediates must fit a signed 12-bit field) and then executes ecall.
 std::shared_ptr<const rv32::Program>
-make_syscall_program(std::initializer_list<int32_t> arg_regs)
+make_syscall_program(std::initializer_list<int32_t> args)
 {
-  std::vector<uint8_t> code;
-  uint8_t reg = 10; // a0
-  for (const int32_t imm : arg_regs) {
-    append_u32(code, addi(reg, 0, imm));
-    ++reg;
-  }
-  append_u32(code, ecall());
-  auto result =
-      rv32::Program::create(std::span<const uint8_t>(code.data(), code.size()));
-  if (!result.has_value()) {
-    ADD_FAILURE() << "failed to create test program";
-    return {};
-  }
-  return std::make_shared<rv32::Program>(std::move(*result));
+  std::vector<uint32_t> words;
+  rv32::test_program::append_syscall(words, args);
+  return rv32::test_program::make_program(words);
 }
 
 // NOLINTNEXTLINE(misc-multiple-inheritance)
@@ -887,27 +847,21 @@ TEST_F(Rv32SyscallEntryBridgeTest,
                                     kSyscallBaseCost +
                                     GasCost::sha256_hash(input.size());
 
-  std::vector<uint8_t> code;
-  uint8_t reg = 10; // a0
-  for (const int32_t imm :
-       {static_cast<int32_t>(SyscallNo::kSHA256),
-        static_cast<int32_t>(kInputAddress), static_cast<int32_t>(input.size()),
-        static_cast<int32_t>(kOutputAddress)}) {
-    append_u32(code, addi(reg, 0, imm));
-    ++reg;
-  }
-  append_u32(code, ecall());
+  std::vector<uint32_t> words;
+  rv32::test_program::append_syscall(words,
+                                     {static_cast<int32_t>(SyscallNo::kSHA256),
+                                      static_cast<int32_t>(kInputAddress),
+                                      static_cast<int32_t>(input.size()),
+                                      static_cast<int32_t>(kOutputAddress)});
 
   std::vector<uint8_t> initial_memory(256, 0xCC);
   std::ranges::copy(input, initial_memory.begin() + kInputAddress);
 
   // Canonical per-instruction Machine driven through the scratch-buffer bridge.
-  auto canonical_program =
-      rv32::Program::create(std::span<const uint8_t>(code.data(), code.size()));
-  ASSERT_TRUE(canonical_program.has_value());
-  rv32::Machine canonical(std::make_shared<rv32::Program>(
-                              std::move(*canonical_program)),
-                          initial_memory.size(), kExactBudget);
+  const auto canonical_program = rv32::test_program::make_program(words);
+  ASSERT_NE(canonical_program, nullptr);
+  rv32::Machine canonical(canonical_program, initial_memory.size(),
+                          kExactBudget);
   ASSERT_TRUE(canonical.view().write_memory(0, initial_memory));
   auto canonical_handler = make_handler();
   rv32::SyscallBridgeHost canonical_bridge(&canonical_handler, &syscall_entry);
@@ -919,8 +873,8 @@ TEST_F(Rv32SyscallEntryBridgeTest,
   // Threaded interpreter driven against live guest memory, exactly as
   // Rv32Runtime::invoke_internal does.
   auto pre_instantiation = rv32::ThreadedMachinePreInstantiation::create(
-      std::span<const uint8_t>(code.data(), code.size()), initial_memory, 0,
-      initial_memory.size(), false);
+      rv32::test_program::code_from_words(words), initial_memory, 0,
+      initial_memory.size(), /*trace=*/false);
   ASSERT_TRUE(pre_instantiation.has_value());
   rv32::ThreadedMachine threaded(*pre_instantiation, kExactBudget);
   auto threaded_handler = make_handler();

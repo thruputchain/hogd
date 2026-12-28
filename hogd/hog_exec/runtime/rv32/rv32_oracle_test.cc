@@ -20,11 +20,11 @@ namespace {
 
 using test_program::addi;
 using test_program::branch;
+using test_program::kEcall;
 using test_program::load;
 using test_program::op;
 using test_program::store;
 
-constexpr uint32_t kEcall = 0x00000073U;
 constexpr uint8_t kAddFunct7 = 0x00;
 constexpr uint8_t kSubFunct7 = 0x20;
 constexpr uint8_t kMulDivFunct7 = 0x01;

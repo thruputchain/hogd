@@ -22,13 +22,13 @@ namespace {
 
 using test_program::i_type;
 using test_program::j_type;
+using test_program::kEcall;
 using test_program::load;
 using test_program::make_program;
 using test_program::r_type;
 using test_program::s_type;
 using test_program::u_type;
 
-constexpr uint32_t kEcall = 0x00000073U;
 constexpr uint32_t kDataAddress = 64;
 constexpr uint8_t kSentinelByte = 0xeeU;
 

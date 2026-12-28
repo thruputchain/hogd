@@ -21,10 +21,9 @@ namespace hogd::rv32 {
 namespace {
 
 using test_program::addi;
+using test_program::kEcall;
 using test_program::make_program;
 using test_program::op;
-
-constexpr uint32_t kEcall = 0x00000073U;
 
 TEST(Rv32ArchTrace, captureReflectsMachineState)
 {

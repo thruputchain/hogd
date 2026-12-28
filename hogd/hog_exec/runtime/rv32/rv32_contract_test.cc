@@ -45,6 +45,8 @@
 
 namespace hogd {
 
+using rv32::test_program::append_syscall;
+
 // End-to-end tests for the threaded RV32 runtime: load a real compiled contract
 // artifact (.rv32a) as a kRv32 contract, resolve + translate it through
 // Rv32Context, and invoke it through Rv32Runtime. Mirrors the fibonacci
@@ -72,6 +74,24 @@ protected:
     write_deployment(addr, contract);
     setup_grant_storage_token(addr, 1'000'000'000);
     return addr;
+  }
+
+  // Stores the fibonacci contract's address in the caller's state, and advances
+  // a block so that later calls see it.
+  void initialize_caller(
+      ContractTraitClient<fibonacci_call::FibonacciCaller> &caller,
+      ContractAddress const &fibonacci_addr)
+  {
+    auto handler = make_new_system_call_handler(
+        SignedTransaction{
+            .tx = Transaction{.invocation =
+                                  caller.make_invocation<u8"initialize">(
+                                      kDefaultMaxTxGas, fibonacci_addr),
+                              .uniquifier = make_new_uniquifier()}},
+        runtime_context_);
+    ASSERT_TRUE(handler.root_invoke()().is_root_success());
+    ASSERT_EQ(handler.try_commit_transaction()(), ExecResult::ExecResultOK);
+    advance_block();
   }
 };
 
@@ -194,18 +214,7 @@ TEST_F(Rv32FibonacciTest, CrossCallLowInnerGasReverts)
   auto caller_addr = deploy_rv32("fibonacci_call.rv32a", 1);
   ContractTraitClient<fibonacci_call::FibonacciCaller> caller(caller_addr);
 
-  {
-    auto handler = make_new_system_call_handler(
-        SignedTransaction{
-            .tx = Transaction{.invocation =
-                                  caller.make_invocation<u8"initialize">(
-                                      kDefaultMaxTxGas, fibonacci_addr),
-                              .uniquifier = make_new_uniquifier()}},
-        runtime_context_);
-    ASSERT_TRUE(handler.root_invoke()().is_root_success());
-    ASSERT_EQ(handler.try_commit_transaction()(), ExecResult::ExecResultOK);
-    advance_block();
-  }
+  ASSERT_NO_FATAL_FAILURE(initialize_caller(caller, fibonacci_addr));
 
   {
     auto handler = make_new_system_call_handler(
@@ -228,18 +237,7 @@ TEST_F(Rv32FibonacciTest, CrossCallExpectOutOfGas)
   auto caller_addr = deploy_rv32("fibonacci_call.rv32a", 1);
   ContractTraitClient<fibonacci_call::FibonacciCaller> caller(caller_addr);
 
-  {
-    auto handler = make_new_system_call_handler(
-        SignedTransaction{
-            .tx = Transaction{.invocation =
-                                  caller.make_invocation<u8"initialize">(
-                                      kDefaultMaxTxGas, fibonacci_addr),
-                              .uniquifier = make_new_uniquifier()}},
-        runtime_context_);
-    ASSERT_TRUE(handler.root_invoke()().is_root_success());
-    ASSERT_EQ(handler.try_commit_transaction()(), ExecResult::ExecResultOK);
-    advance_block();
-  }
+  ASSERT_NO_FATAL_FAILURE(initialize_caller(caller, fibonacci_addr));
 
   {
     auto handler = make_new_system_call_handler(
@@ -267,20 +265,7 @@ TEST_F(Rv32FibonacciTest, CrossCallFibonacci)
 
   ContractTraitClient<fibonacci_call::FibonacciCaller> caller(caller_addr);
 
-  // initialize() stores the fibonacci contract address in the caller's state;
-  // it writes state, so commit and advance to a new block before calling.
-  {
-    auto handler = make_new_system_call_handler(
-        SignedTransaction{
-            .tx = Transaction{.invocation =
-                                  caller.make_invocation<u8"initialize">(
-                                      kDefaultMaxTxGas, fibonacci_addr),
-                              .uniquifier = make_new_uniquifier()}},
-        runtime_context_);
-    ASSERT_TRUE(handler.root_invoke()().is_root_success());
-    ASSERT_EQ(handler.try_commit_transaction()(), ExecResult::ExecResultOK);
-    advance_block();
-  }
+  ASSERT_NO_FATAL_FAILURE(initialize_caller(caller, fibonacci_addr));
 
   // call_fibonacci() cross-calls fibonacci(5) on the stored address.
   {
@@ -306,15 +291,18 @@ class Rv32ProductionMappingTest : public ::testing::Test,
 protected:
   Rv32Context runtime_context_;
 
-  constexpr static uint32_t kEcall = 0x00000073U;
-  constexpr static uint32_t kEbreak = 0x00100073U;
-  constexpr static uint32_t kCanonicalUnimp = 0xC0001073U;
-
-  constexpr static int32_t kSha256SyscallNo = 0;
-  constexpr static int32_t kReturnSyscallNo = 6;
-  constexpr static int32_t kExitSyscallNo = 8;
-  constexpr static int32_t kBytestringGetLenSyscallNo = 13;
-  constexpr static int32_t kBytestringSetSyscallNo = 15;
+  constexpr static int32_t kSha256SyscallNo =
+      std::to_underlying(SyscallNo::kSHA256);
+  constexpr static int32_t kReturnSyscallNo =
+      std::to_underlying(SyscallNo::kReturn);
+  constexpr static int32_t kInvokeSyscallNo =
+      std::to_underlying(SyscallNo::kInvoke);
+  constexpr static int32_t kExitSyscallNo =
+      std::to_underlying(SyscallNo::kExit);
+  constexpr static int32_t kBytestringGetLenSyscallNo =
+      std::to_underlying(SyscallNo::kBytestringGetLen);
+  constexpr static int32_t kBytestringSetSyscallNo =
+      std::to_underlying(SyscallNo::kBytestringSet);
 
   ContractAddress
   deploy_words(std::vector<uint32_t> const &words, uint64_t addr_seed,
@@ -330,21 +318,10 @@ protected:
     return addr;
   }
 
-  // Sets a0..aN then ecalls, mirroring the register-native syscall ABI.
-  static void append_syscall(std::vector<uint32_t> &program,
-                             std::initializer_list<int32_t> arg_regs)
+  SystemCallHandler make_handler(ContractAddress const &addr,
+                                 GasAmount gas_limit)
   {
-    uint8_t reg = 10;
-    for (const int32_t imm : arg_regs) {
-      program.push_back(rv32::test_program::addi(reg, 0, imm));
-      ++reg;
-    }
-    program.push_back(kEcall);
-  }
-
-  InvokeResult invoke_deployed(ContractAddress const &addr, GasAmount gas_limit)
-  {
-    auto handler = make_new_system_call_handler(
+    return make_new_system_call_handler(
         SignedTransaction{
             .tx =
                 Transaction{.invocation =
@@ -356,7 +333,11 @@ protected:
                                 },
                             .uniquifier = make_new_uniquifier()}},
         runtime_context_);
-    return handler.root_invoke()();
+  }
+
+  InvokeResult invoke_deployed(ContractAddress const &addr, GasAmount gas_limit)
+  {
+    return make_handler(addr, gas_limit).root_invoke()();
   }
 };
 
@@ -372,8 +353,8 @@ TEST_F(Rv32ProductionMappingTest, GuestTrapsMapToDeterministic)
     EXPECT_LT(result.gas_consumed_, kGas);
   };
 
-  expect_deterministic({kEbreak});
-  expect_deterministic({kCanonicalUnimp});
+  expect_deterministic({rv32::test_program::kEbreak});
+  expect_deterministic({rv32::test_program::kUnimp});
   expect_deterministic({rv32::test_program::j_type(0, 4096)});
   expect_deterministic({rv32::test_program::store(0, 0, 1024, 2)});
   expect_deterministic({rv32::test_program::addi(1, 0, 1)});
@@ -465,17 +446,7 @@ TEST_F(Rv32ProductionMappingTest, SyscallAfterBlockCancelMapsToAbandon)
                            /*out_len_ptr=*/32});
   auto addr = deploy_words(program, 0);
 
-  auto handler = make_new_system_call_handler(
-      SignedTransaction{
-          .tx = Transaction{.invocation =
-                                Invocation{
-                                    .invoked_address = addr,
-                                    .entrypoint = entrypoint_from_method_id(0),
-                                    .gas_limit = 1'000'000,
-                                    .calldata = Calldata{},
-                                },
-                            .uniquifier = make_new_uniquifier()}},
-      runtime_context_);
+  auto handler = make_handler(addr, 1'000'000);
 
   auto storage_snapshot_cache = get_storage_snapshot_cache();
   discard_block();
@@ -491,7 +462,6 @@ TEST_F(Rv32ProductionMappingTest,
   // In validation mode, a successfully-returning TryInvoke child must consume
   // a nondeterministic proposal bit; with none supplied the frame finish fails
   // ValidationFailure, which the production runtime must surface unchanged.
-  constexpr int32_t kInvokeSyscallNo = 5;
   std::vector<uint32_t> target_program;
   append_syscall(target_program, {kReturnSyscallNo, 0, 0, 0, 0, 0});
   auto target = deploy_words(target_program, 1);
@@ -562,8 +532,8 @@ TEST_F(Rv32ProductionMappingTest, SelfInvokeIsRejectedAsReentrance)
   };
   std::memcpy(&initial_memory[64], &inputs, sizeof(inputs));
 
-  constexpr int32_t kGetCurrentAddressSyscallNo = 19;
-  constexpr int32_t kInvokeSyscallNo = 5;
+  constexpr int32_t kGetCurrentAddressSyscallNo =
+      std::to_underlying(SyscallNo::kGetCurrentAddress);
   std::vector<uint32_t> program;
   append_syscall(program, {kGetCurrentAddressSyscallNo, /*out_ptr=*/0});
   append_syscall(program, {kInvokeSyscallNo, /*address_ptr=*/0,
@@ -574,17 +544,7 @@ TEST_F(Rv32ProductionMappingTest, SelfInvokeIsRejectedAsReentrance)
   append_syscall(program, {kReturnSyscallNo, 128, 4, 0, 0, 0});
   auto addr = deploy_words(program, 0, std::move(initial_memory));
 
-  auto handler = make_new_system_call_handler(
-      SignedTransaction{
-          .tx = Transaction{.invocation =
-                                Invocation{
-                                    .invoked_address = addr,
-                                    .entrypoint = entrypoint_from_method_id(0),
-                                    .gas_limit = 100'000,
-                                    .calldata = Calldata{},
-                                },
-                            .uniquifier = make_new_uniquifier()}},
-      runtime_context_);
+  auto handler = make_handler(addr, 100'000);
   ASSERT_TRUE(handler.root_invoke()().is_root_success());
   const auto output = handler.get_most_recent_frame_output();
   ASSERT_EQ(output.return_buffer().size(), 4U);
@@ -599,7 +559,7 @@ TEST_F(Rv32ProductionMappingTest, FailedChildFramesDoNotPoisonLaterInvokes)
   // Two try-invokes of a child that faults deterministically, then a clean
   // Return from the caller. Both
   // child outputs report Fault and the transaction still succeeds.
-  auto trap_addr = deploy_words({kEbreak}, 1);
+  auto trap_addr = deploy_words({rv32::test_program::kEbreak}, 1);
 
   std::vector<uint8_t> initial_memory(256);
   for (size_t i = 0; i < trap_addr.size(); ++i) {
@@ -612,7 +572,6 @@ TEST_F(Rv32ProductionMappingTest, FailedChildFramesDoNotPoisonLaterInvokes)
   };
   std::memcpy(&initial_memory[64], &inputs, sizeof(inputs));
 
-  constexpr int32_t kInvokeSyscallNo = 5;
   std::vector<uint32_t> program;
   append_syscall(program, {kInvokeSyscallNo, 0, 0, 0, 0, 0, /*inputs=*/64,
                            /*outputs=*/96});
@@ -622,17 +581,7 @@ TEST_F(Rv32ProductionMappingTest, FailedChildFramesDoNotPoisonLaterInvokes)
                  {kReturnSyscallNo, /*buffer=*/96, /*len=*/24, 0, 0, 0});
   auto addr = deploy_words(program, 0, std::move(initial_memory));
 
-  auto handler = make_new_system_call_handler(
-      SignedTransaction{
-          .tx = Transaction{.invocation =
-                                Invocation{
-                                    .invoked_address = addr,
-                                    .entrypoint = entrypoint_from_method_id(0),
-                                    .gas_limit = 100'000,
-                                    .calldata = Calldata{},
-                                },
-                            .uniquifier = make_new_uniquifier()}},
-      runtime_context_);
+  auto handler = make_handler(addr, 100'000);
   ASSERT_TRUE(handler.root_invoke()().is_root_success());
 
   const auto output = handler.get_most_recent_frame_output();
@@ -653,7 +602,8 @@ TEST_F(Rv32ProductionMappingTest,
   // contract-attributable fault.
   auto contract = std::make_shared<Contract>(ContractType::kRv32);
   contract->rv32_contract().data.append_range(
-      rv32::test_artifact::build_artifact({kEbreak}, std::vector<uint8_t>{0}));
+      rv32::test_artifact::build_artifact({rv32::test_program::kEbreak},
+                                          std::vector<uint8_t>{0}));
   auto addr = make_contract_address(0);
   write_deployment(addr, contract);
 

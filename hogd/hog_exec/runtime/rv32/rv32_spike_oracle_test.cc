@@ -22,12 +22,12 @@ namespace {
 using test_program::addi;
 using test_program::branch;
 using test_program::j_type;
+using test_program::kEcall;
 using test_program::load;
 using test_program::op;
 using test_program::store;
 using test_program::u_type;
 
-constexpr uint32_t kEcall = 0x00000073U;
 constexpr uint8_t kF7Base = 0x00;   // add, sll, xor, srl, or, and
 constexpr uint8_t kF7Alt = 0x20;    // sub, sra
 constexpr uint8_t kF7MulDiv = 0x01; // mul, div, rem
@@ -164,12 +164,14 @@ TEST(Rv32SpikeOracle, rejectsUnsupportedPrograms)
 
   // Contains ebreak -> deterministic trap, outside this adapter's synthetic
   // terminal-ecall reconstruction.
-  EXPECT_TRUE(spike.run(reg_program({0x00100073U, kEcall})).steps.empty());
+  EXPECT_TRUE(
+      spike.run(reg_program({test_program::kEbreak, kEcall})).steps.empty());
 
   // Canonical unimp (csrrw x0, cycle, x0) likewise: deterministic
   // illegal-instruction trap, outside this adapter's synthetic stream
   // contract -- rejected statically, never shipped to spike.
-  EXPECT_TRUE(spike.run(reg_program({0xc0001073U, kEcall})).steps.empty());
+  EXPECT_TRUE(
+      spike.run(reg_program({test_program::kUnimp, kEcall})).steps.empty());
 
   // No terminal ecall.
   EXPECT_TRUE(spike.run(reg_program({addi(1, 0, 5)})).steps.empty());

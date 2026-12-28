@@ -6,7 +6,6 @@
 #include <cstdint>
 #include <initializer_list>
 #include <limits>
-#include <memory>
 #include <optional>
 #include <span>
 #include <utility>
@@ -16,10 +15,12 @@
 #include "hogd/hog_exec/common/status.h"
 #include "hogd/hog_exec/components/alias_guard.h"
 #include "hogd/hog_exec/runtime/runtime_exports.h"
+#include "hogd/hog_exec/runtime/rv32/encoding.h"
 #include "hogd/hog_exec/runtime/rv32/host.h"
 #include "hogd/hog_exec/runtime/rv32/machine.h"
 #include "hogd/hog_exec/runtime/rv32/program.h"
 #include "hogd/hog_exec/runtime/rv32/syscall_bridge.h"
+#include "hogd/hog_exec/runtime/rv32/test_program_builder.h"
 #include "hogd/hog_exec/runtime/syscall_arg_params.h"
 #include "syscall_error.hh"
 #include "types.hh"
@@ -37,58 +38,9 @@ using std::uint8_t;
 
 namespace {
 
-void
-append_u32(std::vector<uint8_t> &code, uint32_t word)
-{
-  code.push_back(static_cast<uint8_t>(word));
-  code.push_back(static_cast<uint8_t>(word >> 8));
-  code.push_back(static_cast<uint8_t>(word >> 16));
-  code.push_back(static_cast<uint8_t>(word >> 24));
-}
-
-void
-store_le64(std::vector<uint8_t> &memory, uint32_t address, uint64_t value)
-{
-  for (uint32_t i = 0; i < sizeof(uint64_t); ++i) {
-    memory[address + i] = static_cast<uint8_t>(value >> (i * 8));
-  }
-}
-
-std::shared_ptr<const Program>
-make_program(std::initializer_list<uint32_t> words)
-{
-  std::vector<uint8_t> code;
-  code.reserve(words.size() * kInstructionBytes);
-  for (const uint32_t word : words) {
-    append_u32(code, word);
-  }
-  auto result =
-      Program::create(std::span<const uint8_t>(code.data(), code.size()));
-  if (!result.has_value()) {
-    ADD_FAILURE() << "failed to create test program";
-    return {};
-  }
-  return std::make_shared<Program>(std::move(*result));
-}
-
-uint32_t
-i_type(uint32_t opcode, uint8_t rd, uint8_t funct3, uint8_t rs1, int32_t imm)
-{
-  return (static_cast<uint32_t>(imm) & 0xfffU) << 20 | uint32_t{rs1} << 15 |
-         uint32_t{funct3} << 12 | uint32_t{rd} << 7 | opcode;
-}
-
-uint32_t
-addi(uint8_t rd, uint8_t rs1, int32_t imm)
-{
-  return i_type(0x13, rd, 0, rs1, imm);
-}
-
-uint32_t
-ecall()
-{
-  return 0x00000073U;
-}
+using test_program::addi;
+using test_program::kEcall;
+using test_program::make_program;
 
 // Build EcallArgs (a0..a7) from up to eight raw register values.
 EcallArgs
@@ -418,8 +370,8 @@ TEST(Rv32SyscallBridgeTest, parserProbeOptionalPointerSentinelFromAllOnesReg)
 {
   std::vector<uint8_t> memory(180);
   constexpr uint32_t kValueAddress = 120;
-  store_le64(memory, kValueAddress, 37);
-  store_le64(memory, 0, 5);
+  store_u64_le(memory, kValueAddress, 37);
+  store_u64_le(memory, 0, 5);
 
   // UINT32_MAX is the parser's optional-pointer null sentinel, so the optional
   // argument resolves to None (probe returns 1).
@@ -578,7 +530,7 @@ TEST(Rv32SyscallBridgeTest, machineCompletesEcallThroughBridge)
   const auto program = make_program({
       addi(10, 0, 1), // a0 = syscall number 1
       addi(11, 0, 2), // a1 = argument 2
-      ecall(),
+      kEcall,
   });
   Machine machine(program, 160, 20);
 
@@ -637,9 +589,9 @@ TEST(Rv32SyscallBridgeTest, hostGasIsCumulativeAndSecondEcallWritePersists)
 {
   const auto program = make_program({
       addi(10, 0, 0),
-      ecall(),
+      kEcall,
       addi(10, 0, 0),
-      ecall(),
+      kEcall,
   });
   Machine machine(program, 64, 9);
   SequencedGasCall captured{.gas_consumed = 3};

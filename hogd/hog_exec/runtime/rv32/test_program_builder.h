@@ -13,6 +13,10 @@
 
 namespace hogd::rv32::test_program {
 
+inline constexpr uint32_t kEcall = 0x00000073U;
+inline constexpr uint32_t kEbreak = 0x00100073U;
+inline constexpr uint32_t kUnimp = 0xc0001073U;
+
 inline void
 require_valid_field(bool condition)
 {
@@ -75,9 +79,7 @@ inline std::shared_ptr<const Program>
 make_program(std::span<const uint32_t> words)
 {
   auto program = create_program(words);
-  if (!program.has_value()) {
-    return {};
-  }
+  require_valid_field(program.has_value());
   return std::make_shared<Program>(std::move(*program));
 }
 
@@ -191,6 +193,20 @@ inline uint32_t
 store(uint8_t rs1, uint8_t rs2, int32_t imm, uint8_t funct3)
 {
   return s_type(funct3, rs1, rs2, imm);
+}
+
+// Loads `args` into a0, a1, ... (a0 is the syscall number), then ecalls. Each
+// must fit addi's 12-bit immediate; -1 is the null optional pointer.
+inline void
+append_syscall(std::vector<uint32_t> &program,
+               std::initializer_list<int32_t> args)
+{
+  uint8_t reg = 10; // a0
+  for (const int32_t arg : args) {
+    program.push_back(addi(reg, 0, arg));
+    ++reg;
+  }
+  program.push_back(kEcall);
 }
 
 } // namespace hogd::rv32::test_program
