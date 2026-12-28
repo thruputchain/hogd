@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <atomic>
-#include <cstddef>
 #include <limits>
 #include <memory>
 #include <utility>
@@ -112,37 +111,17 @@ private:
     return executor_states_ != nullptr;
   }
 
-  // A reference to a block's context, null if there is none. The holder must
-  // release() it: that can wait and can fail, so the destructor only CHECKs
-  // that it happened. An exception that skips it ends the process.
-  class ContextRef {
-  public:
-    ContextRef(std::nullptr_t) noexcept {}
-    ContextRef(ExecutorStateManager &states, BlockID block_id,
-               PerThreadARC<ExecutorContext> *ctx)
-      : states_(&states), block_id_(block_id), ctx_(ctx)
-    {}
-    ContextRef(ContextRef &&other) noexcept
-      : states_(other.states_), block_id_(other.block_id_),
-        ctx_(std::exchange(other.ctx_, nullptr))
-    {}
-    ContextRef &operator=(ContextRef &&) = delete;
-    ~ContextRef() { CHECK_NULL(ctx_); }
-
-    explicit operator bool() const { return ctx_ != nullptr; }
-    ExecutorContext *operator->() const { return &ctx_->get(); }
-
-    // If this was the last reference, runs the deferred gc and returns its
-    // result so a late event-server error can be folded into the in-flight
-    // transaction's result.
-    [[nodiscard]] x23::MaybeAsync<SystemStatus<void>> release() &&;
-
-  private:
-    ExecutorStateManager *states_ = nullptr;
-    BlockID block_id_ = 0;
-    PerThreadARC<ExecutorContext> *ctx_ = nullptr;
+  // A reference to a block's context, to be handed to release_context(). That
+  // can wait and can fail, so the deleter does not release: it only runs if the
+  // holder never did, on an exception say, and ends the process.
+  struct MustRelease {
+    void operator()(PerThreadARC<ExecutorContext> * /*unused*/) const
+    {
+      panic("ExecutorContext reference was never released");
+    }
   };
-
+  using ContextRef =
+      std::unique_ptr<PerThreadARC<ExecutorContext>, MustRelease>;
   using ContextStatus = SystemStatus<ContextRef>;
 
   // Acquires a reference to the context for block_id in the given mode. A null
@@ -152,8 +131,13 @@ private:
   [[nodiscard]] x23::MaybeAsync<ContextStatus>
   try_get_context(BlockID block_id, ExecutionMode mode);
   // Drops a context found in the wrong mode.
-  [[nodiscard]] static x23::Async<ContextStatus>
-  release_mismatched_context(ContextRef ctx);
+  [[nodiscard]] x23::Async<ContextStatus>
+  release_mismatched_context(BlockID block_id, ContextRef ctx);
+  // Releases the caller's reference. If this was the last reference, runs the
+  // deferred gc and returns its result so a late event-server error can be
+  // folded into the in-flight transaction's result.
+  [[nodiscard]] x23::MaybeAsync<SystemStatus<void>>
+  release_context(BlockID block_id, ContextRef ctx);
 
   struct TxIDAllocator {
     uint64_t value_ = 0;
