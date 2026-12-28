@@ -43,6 +43,7 @@
 #include "transaction.hh"
 #include "types.hh"
 #include "x23/corosync.h"
+#include "x23/serialize.h"
 #include "x23/vec.h"
 #include "x23/x23/async.h"
 
@@ -111,11 +112,16 @@ try_move_native_tokens_to_already_scheduled_group(
 struct WriteNativeTokenAgeRecord {
   db_sched_client_t *client;
 
-  x23::Async<void> operator()(ChunkPosition /*position*/,
-                              ChunkItems<NativeTokenAge> ages) const
+  [[nodiscard]] x23::Async<x23::XdrStatus<void>>
+  operator()(ChunkPosition /*position*/, ChunkItems<NativeTokenAge> ages) const
   {
-    CHECK_EQ(co_await client->dbsched_write_native_token_ages(ages),
-             DbSchedResult::DbSchedResultOK);
+    auto result = co_await DbSched1::try_client{client->__send_call}
+                      .dbsched_write_native_token_ages(ages);
+    if (!result) {
+      co_return result.error();
+    }
+    CHECK_EQ(*result, DbSchedResult::DbSchedResultOK);
+    co_return x23::XdrStatus<void>{};
   }
 };
 
