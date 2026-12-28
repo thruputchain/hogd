@@ -6,6 +6,10 @@
 #include <gtest/gtest.h>
 
 #include "tests/xdrtest.hh"
+
+// Service concepts must also work with only the generated header included.
+static_assert(!x23::satisfies_rpc_return<int32_t, Data>);
+
 #include "x23/rpc.h"
 #include "x23/srpc.h"
 

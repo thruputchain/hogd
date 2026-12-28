@@ -967,7 +967,10 @@ template<typename T, typename Xdr,
          template<typename> typename RetTrans = std::type_identity_t>
 concept satisfies_rpc_return =
     std::convertible_to<T, RetTrans<Xdr>> ||
-    std::convertible_to<T, RetTrans<std::expected<Xdr, XdrError>>> ||
+    // Generated headers can check plain handlers before XdrError is defined.
+    ((std::same_as<T, std::expected<Xdr, XdrError>> ||
+      std::same_as<untransform_auto_t<T>, std::expected<Xdr, XdrError>>) &&
+     std::convertible_to<T, RetTrans<std::expected<Xdr, XdrError>>>) ||
     // A wire-equivalent plain return, e.g. a reply borrowing bytes it already
     // holds, but only where the transform admits an untransformed value:
     // RetTrans = Async must still reject one.
