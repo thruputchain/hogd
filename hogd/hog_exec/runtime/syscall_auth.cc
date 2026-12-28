@@ -169,7 +169,14 @@ syscall_MintAuthToken_inner(
   if (auto status = x23::try_deserialize(
           &auth_token.root_node, x23::BufView{input_serialized_auth_token},
           size_t{syscall_handler.config_params().max_auth_token_depth});
-      !status) {
+      !status) [[unlikely]] {
+    const auto code = status.error().code();
+    CHECK(code == x23::XdrErrorCode::kTruncated ||
+          code == x23::XdrErrorCode::kNonCanonical ||
+          code == x23::XdrErrorCode::kBadDiscriminant ||
+          code == x23::XdrErrorCode::kLengthExceeded ||
+          code == x23::XdrErrorCode::kRecursionLimit ||
+          code == x23::XdrErrorCode::kTrailingData);
     return SyscallInnerResult{
         SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput,
         WrappedGasAmount{0}};
