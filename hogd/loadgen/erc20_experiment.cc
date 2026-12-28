@@ -335,8 +335,11 @@ ERC20ExperimentState::extend_experiment(uint64_t num_txs,
   jobs.wait();
 
   LoadgenExtension ret;
-  co_await t_to_parallel_batch(x23::span<const SignedTransaction>(work_txs),
-                               ret.work_txs);
+  if (auto status = co_await t_to_parallel_batch(work_txs, ret.work_txs);
+      !status) {
+    error("failed to encode loadgen transactions: {}", status.error());
+    co_return LoadgenError{LoadgenRPCError::kLoadgenRPCErrorInvalidConfig};
+  }
   co_return ret;
 }
 

@@ -54,9 +54,11 @@ empty_proposal_txs()
   SignedTransactionHashBatch signed_hashes;
   x23::XdrVec<NondeterministicProposalData> nondeterministic_data;
   ProposalTxs proposal_txs;
-  append_to_parallel_batch(signed_hashes, proposal_txs.signed_hash)();
-  append_to_parallel_batch(nondeterministic_data,
-                           proposal_txs.nondeterministic_data)();
+  CHECK(append_to_parallel_batch(signed_hashes, proposal_txs.signed_hash)()
+            .has_value());
+  CHECK(append_to_parallel_batch(nondeterministic_data,
+                                 proposal_txs.nondeterministic_data)()
+            .has_value());
   return proposal_txs;
 }
 
