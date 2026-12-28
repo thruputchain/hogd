@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <array>
-#include <exception>
 #include <memory>
 #include <optional>
 #include <span>
@@ -353,19 +352,8 @@ AuthServer::gather_missing_auth_data(BlockHeight height,
   auto fetch_missing = [&](ContractAddressBatch addresses,
                            std::vector<AuthStatus<AuthCacheEntry> *> entries)
       -> x23::Async<void> {
-    std::vector<AuthStatus<std::optional<AddressAuthData>>> replies;
-    try {
-      replies =
-          co_await dbauth_client_.lookup_auth_data_batch(height, addresses);
-    } catch (const std::exception &e) {
-      // Convert a failed RPC to per-address outcomes so the other in-flight
-      // lookups are still joined before their destination entries are freed.
-      warn("DB auth lookup batch failed: {}", e.what());
-      for (auto *entry : entries) {
-        *entry = AuthError(AuthErrorCode::kAuthInternal);
-      }
-      co_return;
-    }
+    auto replies =
+        co_await dbauth_client_.lookup_auth_data_batch(height, addresses);
     for (size_t i = 0; i < replies.size(); ++i) {
       if (!replies[i].has_value()) {
         *entries[i] = replies[i].error();
