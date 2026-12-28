@@ -271,7 +271,7 @@ SystemCallHandler::perform_initial_validation()
       return {InvokeError{InvokeErrorCode::ValidationFailure}, 0};
     }
     // Nor may it budget less than the replay-nonce charge charged below.
-    if (tx_uniquifier_.has_value() &&
+    if (replay_nonce_.has_value() &&
         root_invocation_->gas_limit < kReplayNonceCost) {
       return {InvokeError{InvokeErrorCode::ValidationFailure}, 0};
     }
@@ -322,7 +322,7 @@ SystemCallHandler::perform_initial_validation()
 
   // Every admitted transaction consumes its nonce, even if its body fails,
   // so it prepays that nonce's eventual replay-cache prune here.
-  if (tx_uniquifier_.has_value()) {
+  if (replay_nonce_.has_value()) {
     gas_consumed += kReplayNonceCost;
   }
   return {InvokeStatus<void>{}, gas_consumed};
