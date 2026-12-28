@@ -2,11 +2,11 @@
 
 #include <algorithm>
 #include <array>
-#include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
 #include <format>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -177,24 +177,11 @@ struct ExecTrace {
 
 // TraceObserver records instruction observations in ExecTrace. Threaded
 // preparation selects handlers templated on a Trace boolean; untraced
-// production handlers omit observation. NullObserver is not used by the
-// threaded engine.
-struct NullObserver {
-  static constexpr bool kEnabled = false;
-  void on_initial(const ArchState & /*state*/) {}
-  void on_retire(const ArchState & /*state*/, StepResult /*result*/) {}
-};
-
+// production handlers omit observation.
 class TraceObserver {
 public:
-  static constexpr bool kEnabled = true;
-
   // Architectural state before the first instruction -> step[0].state_before.
-  void on_initial(const ArchState &state)
-  {
-    pending_before_ = state;
-    initialized_ = true;
-  }
+  void on_initial(const ArchState &state) { pending_before_ = state; }
 
   // Architectural state after a retired instruction. Chains so that
   // step[i].state_before == step[i-1].state, matching trace_execution. The
@@ -203,10 +190,12 @@ public:
   // terminal final_result), exactly as trace_execution never stores kEcall.
   void on_retire(const ArchState &state, StepResult result)
   {
-    // The traced run() overload initializes observation before the first step.
-    assert(initialized_ && "on_initial() must be called before on_retire()");
+    // The traced run() overload calls on_initial() before the first step.
+    if (!pending_before_.has_value()) {
+      std::terminate();
+    }
     trace_.steps.push_back(TraceStep{.result = result,
-                                     .state_before = pending_before_,
+                                     .state_before = *pending_before_,
                                      .state = state});
     if (result != StepResult::kContinue) {
       trace_.final_result = result;
@@ -217,10 +206,10 @@ public:
   [[nodiscard]] const ExecTrace &trace() const { return trace_; }
 
 private:
-  ArchState pending_before_;
-  bool initialized_ = false; // set by on_initial(); guards on_retire() ordering
-  ExecTrace
-      trace_; // final_result defaults to kTrap (truncation), as in ExecTrace.
+  // Unset until on_initial().
+  std::optional<ArchState> pending_before_;
+  // final_result defaults to kTrap (truncation), as in ExecTrace.
+  ExecTrace trace_;
 };
 
 // Run `machine` one instruction at a time -- dispatching any ecall through

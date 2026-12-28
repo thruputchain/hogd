@@ -7,6 +7,7 @@
 #include <concepts>
 #include <cstddef>
 #include <cstring>
+#include <expected>
 #include <filesystem>
 #include <functional>
 #include <memory>
@@ -202,6 +203,7 @@ get_allowed_cpus()
 class CpuSet {
 public:
   static constexpr unsigned kNCPUs = 1;
+  static constexpr unsigned num_cpus() noexcept { return kNCPUs; }
   // NOLINTBEGIN(readability-convert-member-functions-to-static)
   bool valid() const noexcept { return true; }
   Errno set_affinity() const { return 0; }
@@ -228,7 +230,7 @@ public:
   explicit constexpr CpuMap(std::nullptr_t) : nbuckets_(-1) {}
 
   // Number of distinct buckets in this mapping.
-  int nbuckets() const { return nbuckets_; }
+  unsigned nbuckets() const { return nbuckets_; }
   // Get the raw CPU-to-bucket mapping vector.
   const Vec<int> &get_map() const { return map_; }
   // Get the bucket ID for a given CPU (defaults to current CPU).
@@ -311,7 +313,7 @@ public:
   {
     // If this assert fails, you probably tried to populate twice
     assert(!valid_indices_.size());
-    int i;
+    unsigned i;
     [[maybe_unused]] auto _d = [&] {
       if constexpr (ValidOnly)
         return std::tuple{};
@@ -326,10 +328,30 @@ public:
     }
   }
 
+  // On failure, constructed entries remain owned by this container.
+  template<typename F>
+  [[nodiscard]] auto try_populate(F &&fn) -> std::expected<
+      void, typename std::invoke_result_t<F, const CpuSet &>::error_type>
+  {
+    assert(!valid_indices_.size());
+    for (unsigned i = 0; i < map_.nbuckets(); ++i) {
+      const auto &set = map_.cpuset(i);
+      if (ValidOnly && !set.valid())
+        continue;
+      auto value = std::invoke(std::forward<F>(fn), set);
+      if (!value)
+        return std::unexpected{std::move(value).error()};
+      construct(i, *std::move(value));
+      if constexpr (!ValidOnly)
+        valid_indices_ = decltype(valid_indices_)(0, i + 1);
+    }
+    return {};
+  }
+
   value_type &lookup() { return lookup(map_.bucket()); }
   value_type &lookup(int bucket)
   {
-    assert(bucket < map_.nbuckets());
+    assert(unsigned(bucket) < map_.nbuckets());
     if constexpr (ValidOnly)
       if (!constructed_[bucket]) {
         assert(valid_indices_.size());
@@ -397,6 +419,8 @@ private:
     valid_indices_.push_back(i);
   }
 };
+
+constexpr inline std::string_view kCpuRoot = "/sys/devices/system/cpu";
 
 // Return a mapping of CPU numbers to buckets on linux.  For a given
 // argument PATH, iterates over the following file for each CPU N:

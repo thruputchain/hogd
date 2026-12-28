@@ -29,6 +29,7 @@
 #include "hogd/hog_auth/auth_server.h"
 #include "hogd/hog_db/hog_db_dao.h"
 #include "hogd/hog_db/hog_types.h"
+#include "hogd/hog_db/native_token_age_reconciliation.h"
 #include "hogd/hog_db/rpc_context.h"
 #include "hogd/hog_db/rpc_from_auth.h"
 #include "hogd/hog_db/rpc_from_exec.h"
@@ -132,7 +133,7 @@ public:
       // coroutines to complete. Otherwise, if we destroy [db_scheduler_server_]
       // first, the detached coroutines may attempt to send RPCs on an invalid
       // file descriptor, which will cause an exception to be thrown.
-      mempool_coord_server_.impl()->scheduler()->shut_down()();
+      mempool_coord_server_.impl()->scheduler()->shut_down();
       // mempool_coord_server_.shut_down();
 
       // TODO(jhumphri): Implement clean shutdown for all RPC servers.
@@ -231,9 +232,34 @@ public:
     grant_initial_tokens_for_account(address);
   }
 
+  void write_invalid_age(const ContractAddress &address, uint8_t row_type)
+  {
+    const auto key = make_address_key(address, Prefix::kNativeTokenAge);
+    const std::array<std::byte, 1> truncated{};
+    CHECK(get_db()
+              .get_ramdb()
+              .put(std::as_bytes(std::span(key)), row_type, truncated)
+              .has_value());
+  }
+
   HogDbStatus<int128_t> read_address_balance(const ContractAddress &address)
   {
     return get_db().read_address_balance(address);
+  }
+
+  HogDbStatus<NativeTokenAge>
+  read_address_average_native_token_age(const ContractAddress &address)
+  {
+    return get_db().read_address_average_native_token_age(address);
+  }
+
+  // Mirrors the startup reconciliation hog-db and hog-devnode run; the stack
+  // skips it because seeded accounts hold more scheduling tokens than balance.
+  HogDbStatus<void> reconcile_native_token_ages_at_recovered_tip()
+  {
+    CHECK(ctx_->has_committed_tip());
+    return reconcile_startup_native_token_ages(
+        get_db(), ctx_->get_tip().value.proposal_header.block_height);
   }
 
   HogDbStatus<DeployedContractHash>
@@ -258,6 +284,8 @@ public:
   {
     return get_db().read_nnint128(key);
   }
+
+  RPCContext &db_context() { return *ctx_; }
 
   // This getter is used by [auth_test.cc].
   MempoolCoordinatorRpc &mempool_coord_rpc()

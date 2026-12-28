@@ -44,11 +44,11 @@ PYTHON3_SHIM
   export PATH="$HOGD_PYTHON_SHIM_DIR:$PATH"
 fi
 
-# Add Homebrew LLVM to PATH (clang-21)
-export PATH="/opt/homebrew/opt/llvm/bin:$PATH"
+# Add Homebrew LLVM to PATH (llvm@21: clang-21)
+export PATH="/opt/homebrew/opt/llvm@21/bin:$PATH"
 
-# Add Homebrew LLD linker to PATH
-export PATH="/opt/homebrew/opt/lld/bin:$PATH"
+# Add Homebrew LLD linker to PATH (lld@21, matching llvm@21)
+export PATH="/opt/homebrew/opt/lld@21/bin:$PATH"
 
 # Add Homebrew bison to PATH (newer than macOS version)
 export PATH="/opt/homebrew/opt/bison/bin:$PATH"
@@ -57,13 +57,13 @@ export PATH="/opt/homebrew/opt/bison/bin:$PATH"
 export PATH="$VENV_DIR/bin:$PATH"
 
 # Set compiler flags for LLVM
-export CC="/opt/homebrew/opt/llvm/bin/clang"
-export CXX="/opt/homebrew/opt/llvm/bin/clang++"
-export LDFLAGS="-L/opt/homebrew/opt/llvm/lib/c++ -L/opt/homebrew/opt/llvm/lib"
-export CPPFLAGS="-I/opt/homebrew/opt/llvm/include"
+export CC="/opt/homebrew/opt/llvm@21/bin/clang"
+export CXX="/opt/homebrew/opt/llvm@21/bin/clang++"
+export LDFLAGS="-L/opt/homebrew/opt/llvm@21/lib/c++ -L/opt/homebrew/opt/llvm@21/lib"
+export CPPFLAGS="-I/opt/homebrew/opt/llvm@21/include"
 
 # For cmake to find packages
-export CMAKE_PREFIX_PATH="/opt/homebrew/opt/llvm:/opt/homebrew/opt/openssl@3:/opt/homebrew/opt/zlib:/opt/homebrew/opt/bzip2:/opt/homebrew/opt/lz4:/opt/homebrew/opt/zstd:/opt/homebrew/opt/snappy:/opt/homebrew/opt/jemalloc"
+export CMAKE_PREFIX_PATH="/opt/homebrew/opt/llvm@21:/opt/homebrew/opt/openssl@3:/opt/homebrew/opt/zlib:/opt/homebrew/opt/bzip2:/opt/homebrew/opt/lz4:/opt/homebrew/opt/zstd:/opt/homebrew/opt/snappy:/opt/homebrew/opt/jemalloc"
 
 # Default build parallelism, derived from performance cores and RAM. Raw core
 # count oversubscribes Apple silicon (efficiency cores) and RAM (~0.9 GB per

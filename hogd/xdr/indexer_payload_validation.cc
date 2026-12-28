@@ -12,11 +12,12 @@
 #include "hogd/container/merkle/hex_array.h"
 #include "hogd/container/merkle/merkle_trie.h"
 #include "hogd/container/merkle/node.h"
+#include "hogd/container/merkle/outbound_tree.h"
 #include "hogd/crypto/crypto.h"
 #include "indexer.hh"
+#include "outbound_queue.hh"
 #include "transaction.hh"
 #include "types.hh"
-#include "x23/async.h"
 #include "x23/serialize.h"
 #include "x23/vec.h"
 
@@ -99,40 +100,47 @@ compute_indexer_txs_root(const ProposedTransactionBatch &tx_bodies)
   return trie.get_root_hash();
 }
 
-x23::Async<IndexerPayloadStatus<void>>
+IndexerPayloadStatus<void>
 validate_indexer_committed_payload(const IndexerCommittedBlockPayload &payload)
 {
   if (payload.format_version != kIndexerOutboxFormatVersion) {
-    co_return std::unexpected(
+    return std::unexpected(
         std::format("unknown committed outbox format version {}",
                     payload.format_version));
   }
   if (payload.consensus_value.proposal_header.block_height < 0) {
-    co_return std::unexpected("committed outbox height is negative");
+    return std::unexpected("committed outbox height is negative");
   }
   auto roots =
       compute_indexer_payload_roots(payload.event_logs, payload.tx_bodies);
   if (!roots) {
-    co_return std::unexpected(roots.error());
+    return std::unexpected(roots.error());
   }
   if (roots->events_hash !=
       payload.consensus_value.proposal_header.events_hash) {
-    co_return std::unexpected("event root differs from ProposalHeader");
+    return std::unexpected("event root differs from ProposalHeader");
   }
   if (roots->txs_hash != payload.consensus_value.proposal_header.txs_hash) {
-    co_return std::unexpected("transaction root differs from ProposalHeader");
+    return std::unexpected("transaction root differs from ProposalHeader");
   }
-  co_return IndexerPayloadStatus<void>{};
+  OutboundTree outbound_tree;
+  for (const OutboundMessage &message : payload.outbound_messages) {
+    outbound_tree.insert(message);
+  }
+  if (outbound_tree.root_hash(/*num_threads=*/1) !=
+      payload.consensus_value.proposal_header.outbound_hash) {
+    return std::unexpected("outbound root differs from ProposalHeader");
+  }
+  return IndexerPayloadStatus<void>{};
 }
 
-x23::Async<IndexerPayloadStatus<IndexerCommittedBlock>>
+IndexerPayloadStatus<IndexerCommittedBlock>
 make_indexer_committed_block(const IndexerCommittedBlockPayload &payload)
 {
-  if (auto valid = co_await validate_indexer_committed_payload(payload);
-      !valid) {
-    co_return std::unexpected(valid.error());
+  if (auto valid = validate_indexer_committed_payload(payload); !valid) {
+    return std::unexpected(valid.error());
   }
-  co_return IndexerCommittedBlock{
+  return IndexerCommittedBlock{
       .payload = payload,
       .identity =
           IndexerCommittedBlockIdentity{
@@ -141,18 +149,17 @@ make_indexer_committed_block(const IndexerCommittedBlockPayload &payload)
   };
 }
 
-x23::Async<IndexerPayloadStatus<void>>
+IndexerPayloadStatus<void>
 validate_indexer_committed_block(const IndexerCommittedBlock &block)
 {
-  if (auto valid = co_await validate_indexer_committed_payload(block.payload);
-      !valid) {
-    co_return valid;
+  if (auto valid = validate_indexer_committed_payload(block.payload); !valid) {
+    return valid;
   }
   if (block.identity.consensus_hash != sha256(block.payload.consensus_value)) {
-    co_return std::unexpected(
+    return std::unexpected(
         "committed block identity differs from canonical payload");
   }
-  co_return IndexerPayloadStatus<void>{};
+  return IndexerPayloadStatus<void>{};
 }
 
 } // namespace hogd

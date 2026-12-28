@@ -1,0 +1,577 @@
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cstddef>
+#include <latch>
+#include <random>
+#include <set>
+#include <span>
+#include <string_view>
+#include <thread>
+#include <vector>
+
+#include "hogd/base/log.h"
+#include "hogd/base/string.h"
+#include "hogd/base/types.h"
+#include "hogd/container/merkle/outbound_tree.h"
+#include "hogd/container/merkle/outbound_tree_test_util.h"
+#include "hogd/container/merkle/rfc6962_test_util.h"
+#include "hogd/crypto/crypto.h"
+#include "hogd/crypto/domain_separators.h"
+#include "outbound_queue.hh"
+#include "types.hh"
+#include "x23/serialize_cxs.h"
+#include "x23/vec.h"
+
+namespace hogd {
+
+namespace {
+
+constexpr size_t kNumThreads = 8;
+
+OutboundMessage
+random_message(std::mt19937_64 &rng)
+{
+  OutboundMessage message;
+  for (uint8_t &b : message.sender) {
+    b = static_cast<uint8_t>(rng());
+  }
+  for (uint8_t &b : message.message_id) {
+    b = static_cast<uint8_t>(rng());
+  }
+  return message;
+}
+
+std::vector<OutboundMessage>
+random_messages(size_t n, uint64_t seed)
+{
+  std::mt19937_64 rng(seed);
+  std::vector<OutboundMessage> messages;
+  messages.reserve(n);
+  for (size_t i = 0; i < n; ++i) {
+    messages.push_back(random_message(rng));
+  }
+  return messages;
+}
+
+// The 64 bytes of a message with only bit pos set, counted from the most
+// significant bit of the first byte.
+OutboundMessage
+one_bit_message(size_t pos)
+{
+  OutboundMessage message{};
+  const auto mask = static_cast<uint8_t>(0x80U >> (pos % 8));
+  if (pos < 256) {
+    message.sender[pos / 8] = mask;
+  }
+  else {
+    message.message_id[(pos - 256) / 8] = mask;
+  }
+  return message;
+}
+
+// cxs(DomainSeparator("OutboundMessage")): the ext, 0, in one byte, then the
+// name's length, 15, in one byte, then the name.
+constexpr std::string_view kDomainSeparatorHex =
+    "000f4f7574626f756e644d657373616765";
+
+// The 64 bytes the serializer gives a message.
+std::vector<std::byte>
+cxs_bytes(const OutboundMessage &message)
+{
+  const auto cxs = x23::serialize_cxs(message);
+  CHECK(cxs.has_value());
+  // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
+  const std::span<const std::byte> bytes = std::as_bytes(std::span(*cxs));
+  return {bytes.begin(), bytes.end()};
+}
+
+// OutboundHash as protocol/outbound_queue.x specifies it, computed without
+// OutboundTree: from the serializer's encoding of each message and the
+// definition of the RFC's tree.
+SHA256Hash
+reference_leaf_hash(const OutboundMessage &message)
+{
+  std::vector<std::byte> leaf = decode_hex(kDomainSeparatorHex);
+  const std::vector<std::byte> cxs = cxs_bytes(message);
+  leaf.insert(leaf.end(), cxs.begin(), cxs.end());
+  return Rfc6962TestUtil::reference_leaf_hash(leaf);
+}
+
+SHA256Hash
+reference_root(const std::set<OutboundMessage> &messages)
+{
+  std::vector<SHA256Hash> leaf_hashes;
+  leaf_hashes.reserve(messages.size());
+  for (const OutboundMessage &message : messages) {
+    leaf_hashes.push_back(reference_leaf_hash(message));
+  }
+  return Rfc6962TestUtil::reference_root(leaf_hashes);
+}
+
+// The root commits to every leaf and its position, so a tree with this root
+// holds exactly these messages, each once, in order.
+void
+expect_tree_holds(const OutboundTree &tree,
+                  const std::set<OutboundMessage> &expected)
+{
+  const SHA256Hash root = reference_root(expected);
+  EXPECT_EQ(tree.root_hash(/*num_threads=*/1), root);
+  EXPECT_EQ(tree.root_hash(kNumThreads), root);
+  OutboundMessageBatch leaves;
+  for (const OutboundMessage &message : expected) {
+    leaves.push_back(message);
+  }
+  EXPECT_EQ(tree.leaves(), leaves);
+}
+
+// Runs func(thread_index) on num_threads threads that all start together.
+template<typename F>
+void
+run_threads(size_t num_threads, F func)
+{
+  std::latch start(1);
+  std::vector<std::jthread> threads;
+  threads.reserve(num_threads);
+  for (size_t t = 0; t < num_threads; ++t) {
+    threads.emplace_back([&start, &func, t] {
+      start.wait();
+      func(t);
+    });
+  }
+  start.count_down();
+}
+
+TEST(OutboundTree, DomainSeparator)
+{
+  EXPECT_EQ(encode_hex(
+                std::as_bytes(std::span(kOutboundMessageDomainSeparatorCxs))),
+            kDomainSeparatorHex);
+}
+
+TEST(OutboundTree, Empty)
+{
+  const OutboundTree tree;
+  // SHA-256 of the empty string.
+  const SHA256Hash expected = Rfc6962TestUtil::hash_from_hex(
+      "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+  EXPECT_EQ(tree.root_hash(/*num_threads=*/1), expected);
+  EXPECT_EQ(tree.root_hash(kNumThreads), expected);
+}
+
+// The expected values in the three tests below come from a transcription of
+// the protocol's definition into Python (hashlib and the RFC's recursion),
+// not from this code.
+
+TEST(OutboundTree, OneMessage)
+{
+  const OutboundMessage message = filled_message(0x01, 0xa0);
+  // The root of a tree of one leaf is that leaf's hash.
+  const SHA256Hash expected = Rfc6962TestUtil::hash_from_hex(
+      "60af80df7a0668bad1951dd857c98de678cd0fc1bbeaefa1cb3e86026af02f30");
+  EXPECT_EQ(reference_leaf_hash(message), expected);
+
+  OutboundTree tree;
+  EXPECT_TRUE(tree.insert(message));
+  EXPECT_EQ(tree.root_hash(/*num_threads=*/1), expected);
+  EXPECT_FALSE(tree.insert(message));
+  EXPECT_EQ(tree.root_hash(/*num_threads=*/1), expected);
+}
+
+TEST(OutboundTree, FiveMessages)
+{
+  OutboundTree tree;
+  // Not in ascending order, and two senders with several messages each.
+  EXPECT_TRUE(tree.insert(filled_message(0x02, 0xa1)));
+  EXPECT_TRUE(tree.insert(filled_message(0x01, 0xa3)));
+  EXPECT_TRUE(tree.insert(filled_message(0x01, 0xa0)));
+  EXPECT_TRUE(tree.insert(filled_message(0x03, 0xa0)));
+  EXPECT_TRUE(tree.insert(filled_message(0x02, 0xa0)));
+
+  EXPECT_EQ(tree.root_hash(/*num_threads=*/1),
+            Rfc6962TestUtil::hash_from_hex("193a63f5825532e17305e3fa4572dda0"
+                                           "f3ced9b8ef795ebe54c1017c07ad1d50"));
+}
+
+TEST(OutboundTree, ThousandMessages)
+{
+  // Message i is from sender SHA-256("s" || be32(i % 37)) with id
+  // SHA-256("m" || be32(i)).
+  const auto digest = [](char tag, uint32_t i) {
+    const std::array<uint8_t, 5> preimage = {static_cast<uint8_t>(tag),
+                                             static_cast<uint8_t>(i >> 24),
+                                             static_cast<uint8_t>(i >> 16),
+                                             static_cast<uint8_t>(i >> 8),
+                                             static_cast<uint8_t>(i)};
+    return sha256(x23::BufView(preimage));
+  };
+  OutboundTree tree;
+  std::set<OutboundMessage> expected;
+  for (uint32_t i = 0; i < 1000; ++i) {
+    const OutboundMessage message{.sender = digest('s', i % 37),
+                                  .message_id = digest('m', i)};
+    EXPECT_TRUE(tree.insert(message));
+    expected.insert(message);
+  }
+  EXPECT_EQ(tree.root_hash(/*num_threads=*/1),
+            Rfc6962TestUtil::hash_from_hex("5b88301c97f7e612826586dbb9198a94"
+                                           "fd98b2d7a720ef3d62adc00025b42047"));
+  expect_tree_holds(tree, expected);
+}
+
+// Leaves are in ascending order of the bytes the serializer gives a message:
+// sender, then message_id. Two messages that differ in one byte, at each
+// position in turn, must come out in the order of that byte.
+TEST(OutboundTree, LeafOrderIsTheOrderOfTheEncoding)
+{
+  std::mt19937_64 rng(7);
+  for (size_t pos = 0; pos < 64; ++pos) {
+    for (size_t round = 0; round < 4; ++round) {
+      const OutboundMessage a = random_message(rng);
+      OutboundMessage b = a;
+      uint8_t &byte = pos < 32 ? b.sender[pos] : b.message_id[pos - 32];
+      byte ^= static_cast<uint8_t>(1 + (rng() % 255));
+
+      const bool a_first =
+          std::ranges::lexicographical_compare(cxs_bytes(a), cxs_bytes(b));
+      const std::array<SHA256Hash, 2> leaf_hashes = {
+          reference_leaf_hash(a_first ? a : b),
+          reference_leaf_hash(a_first ? b : a)};
+
+      OutboundTree tree;
+      EXPECT_TRUE(tree.insert(a));
+      EXPECT_TRUE(tree.insert(b));
+      EXPECT_EQ(tree.root_hash(/*num_threads=*/1),
+                Rfc6962TestUtil::reference_root(leaf_hashes))
+          << "byte " << pos;
+    }
+  }
+}
+
+TEST(OutboundTree, RepeatedMessageHasOneLeaf)
+{
+  OutboundTree tree;
+  std::set<OutboundMessage> expected;
+  for (const OutboundMessage &message : random_messages(200, /*seed=*/1)) {
+    EXPECT_TRUE(tree.insert(message));
+    expected.insert(message);
+  }
+  const SHA256Hash root = tree.root_hash(/*num_threads=*/1);
+
+  for (const OutboundMessage &message : expected) {
+    EXPECT_FALSE(tree.insert(message));
+  }
+  EXPECT_EQ(tree.root_hash(/*num_threads=*/1), root);
+  expect_tree_holds(tree, expected);
+
+  // The same id from another sender, and another id from the same sender,
+  // are other messages.
+  const OutboundMessage &first = *expected.begin();
+  OutboundMessage other_sender = first;
+  other_sender.sender[31] ^= 0x01;
+  OutboundMessage other_id = first;
+  other_id.message_id[31] ^= 0x01;
+  EXPECT_TRUE(tree.insert(other_sender));
+  EXPECT_TRUE(tree.insert(other_id));
+  expected.insert(other_sender);
+  expected.insert(other_id);
+  EXPECT_NE(tree.root_hash(/*num_threads=*/1), root);
+  expect_tree_holds(tree, expected);
+}
+
+TEST(OutboundTree, RootDoesNotDependOnInsertOrder)
+{
+  std::vector<OutboundMessage> messages = random_messages(500, /*seed=*/2);
+  // Several messages per sender.
+  for (size_t i = 0; i < messages.size(); ++i) {
+    messages[i].sender = messages[i % 20].sender;
+  }
+  const std::set<OutboundMessage> expected(messages.begin(), messages.end());
+
+  std::mt19937_64 rng(3);
+  for (size_t round = 0; round < 10; ++round) {
+    std::ranges::shuffle(messages, rng);
+    OutboundTree tree;
+    for (const OutboundMessage &message : messages) {
+      tree.insert(message);
+    }
+    expect_tree_holds(tree, expected);
+  }
+
+  std::ranges::sort(messages);
+  OutboundTree ascending;
+  for (const OutboundMessage &message : messages) {
+    ascending.insert(message);
+  }
+  expect_tree_holds(ascending, expected);
+
+  std::ranges::reverse(messages);
+  OutboundTree descending;
+  for (const OutboundMessage &message : messages) {
+    descending.insert(message);
+  }
+  expect_tree_holds(descending, expected);
+}
+
+TEST(OutboundTree, RandomInsertsMatchASet)
+{
+  std::mt19937_64 rng(4);
+  // Drawn from a small pool, so that most inserts repeat a message.
+  const std::vector<OutboundMessage> pool = random_messages(300, /*seed=*/5);
+  OutboundTree tree;
+  std::set<OutboundMessage> expected;
+  for (size_t i = 0; i < 5000; ++i) {
+    const OutboundMessage &message = pool[rng() % pool.size()];
+    EXPECT_EQ(tree.insert(message), expected.insert(message).second);
+  }
+  expect_tree_holds(tree, expected);
+}
+
+// The longest path the tree can have: the message of all zero bits and the
+// 512 messages with one bit set. Each of those shares a different number of
+// leading bits with the zero message, so every inner node is on one path.
+TEST(OutboundTree, LongestPath)
+{
+  std::vector<OutboundMessage> messages;
+  messages.push_back(OutboundMessage{});
+  for (size_t pos = 0; pos < 512; ++pos) {
+    messages.push_back(one_bit_message(pos));
+  }
+  const std::set<OutboundMessage> expected(messages.begin(), messages.end());
+  ASSERT_EQ(expected.size(), 513UL);
+
+  // The path grows from the bottom, from the top, and from the middle.
+  std::mt19937_64 rng(6);
+  for (size_t round = 0; round < 4; ++round) {
+    if (round == 1) {
+      std::ranges::reverse(messages);
+    }
+    else if (round > 1) {
+      std::ranges::shuffle(messages, rng);
+    }
+    OutboundTree tree;
+    for (const OutboundMessage &message : messages) {
+      EXPECT_TRUE(tree.insert(message));
+    }
+    for (const OutboundMessage &message : messages) {
+      EXPECT_FALSE(tree.insert(message));
+    }
+    expect_tree_holds(tree, expected);
+  }
+}
+
+TEST(OutboundTree, MessagesThatDifferInOneBit)
+{
+  std::mt19937_64 rng(8);
+  const OutboundMessage base = random_message(rng);
+  OutboundTree tree;
+  std::set<OutboundMessage> expected;
+  EXPECT_TRUE(tree.insert(base));
+  expected.insert(base);
+  for (size_t pos = 0; pos < 512; ++pos) {
+    OutboundMessage message = base;
+    const OutboundMessage flip = one_bit_message(pos);
+    for (size_t i = 0; i < 32; ++i) {
+      message.sender[i] ^= flip.sender[i];
+      message.message_id[i] ^= flip.message_id[i];
+    }
+    EXPECT_TRUE(tree.insert(message));
+    expected.insert(message);
+  }
+  expect_tree_holds(tree, expected);
+}
+
+TEST(OutboundTree, ClearStartsANewBlock)
+{
+  OutboundTree tree;
+  const SHA256Hash empty_root = tree.root_hash(/*num_threads=*/1);
+
+  // More messages than one thread's allocator chunk holds, so that later
+  // blocks reuse memory from earlier ones.
+  for (size_t block = 0; block < 5; ++block) {
+    const std::vector<OutboundMessage> messages =
+        random_messages(3000, /*seed=*/300 + block);
+    const std::set<OutboundMessage> expected(messages.begin(), messages.end());
+    for (const OutboundMessage &message : messages) {
+      EXPECT_TRUE(tree.insert(message));
+    }
+    expect_tree_holds(tree, expected);
+
+    tree.clear();
+    EXPECT_EQ(tree.root_hash(/*num_threads=*/1), empty_root);
+  }
+}
+
+TEST(OutboundTree, LargeBlockHashesInParallel)
+{
+  // Enough leaves for the hashing to be split across threads.
+  const std::vector<OutboundMessage> messages =
+      random_messages(20'000, /*seed=*/9);
+  const std::set<OutboundMessage> expected(messages.begin(), messages.end());
+  OutboundTree tree;
+  for (const OutboundMessage &message : messages) {
+    EXPECT_TRUE(tree.insert(message));
+  }
+  const SHA256Hash root = reference_root(expected);
+  for (size_t num_threads : {0, 1, 2, 3, 16}) {
+    EXPECT_EQ(tree.root_hash(num_threads), root) << num_threads;
+  }
+}
+
+TEST(OutboundTree, ConcurrentInsertsOfDifferentMessages)
+{
+  constexpr size_t kPerThread = 20'000;
+  const std::vector<OutboundMessage> messages =
+      random_messages(kNumThreads * kPerThread, /*seed=*/10);
+  const std::set<OutboundMessage> expected(messages.begin(), messages.end());
+  ASSERT_EQ(expected.size(), messages.size());
+
+  OutboundTree tree;
+  std::atomic<size_t> failed = 0;
+  run_threads(kNumThreads, [&](size_t t) {
+    for (size_t i = t * kPerThread; i < (t + 1) * kPerThread; ++i) {
+      if (!tree.insert(messages[i])) {
+        failed.fetch_add(1, std::memory_order_relaxed);
+      }
+    }
+  });
+  EXPECT_EQ(failed.load(), 0UL);
+  expect_tree_holds(tree, expected);
+}
+
+// Every thread inserts every message, so each message is raced for.
+TEST(OutboundTree, ConcurrentInsertsOfTheSameMessages)
+{
+  constexpr size_t kNumMessages = 20'000;
+  const std::vector<OutboundMessage> messages =
+      random_messages(kNumMessages, /*seed=*/11);
+  const std::set<OutboundMessage> expected(messages.begin(), messages.end());
+
+  OutboundTree tree;
+  std::vector<std::atomic<uint32_t>> added(kNumMessages);
+  run_threads(kNumThreads, [&](size_t t) {
+    // Each thread goes through the messages from a different starting point,
+    // half of them backwards.
+    const size_t start = t * kNumMessages / kNumThreads;
+    for (size_t i = 0; i < kNumMessages; ++i) {
+      const size_t step = (t % 2 == 0) ? i : kNumMessages - i;
+      const size_t index = (start + step) % kNumMessages;
+      if (tree.insert(messages[index])) {
+        added[index].fetch_add(1, std::memory_order_relaxed);
+      }
+    }
+  });
+  // Exactly one insert of each message reported adding it.
+  for (size_t i = 0; i < kNumMessages; ++i) {
+    ASSERT_EQ(added[i].load(), 1U) << i;
+  }
+  expect_tree_holds(tree, expected);
+}
+
+// One sender whose message ids differ only in their last two bytes: every
+// insert goes down the same long path and competes for the pointers at its
+// end.
+TEST(OutboundTree, ConcurrentInsertsBelowOneLongPrefix)
+{
+  constexpr size_t kPerThread = 30'000;
+  std::mt19937_64 rng(12);
+  const OutboundMessage base = random_message(rng);
+  const auto message_at = [&base](uint16_t suffix) {
+    OutboundMessage message = base;
+    message.message_id[30] = static_cast<uint8_t>(suffix >> 8);
+    message.message_id[31] = static_cast<uint8_t>(suffix);
+    return message;
+  };
+
+  OutboundTree tree;
+  std::vector<std::atomic<uint32_t>> added(1 << 16);
+  run_threads(kNumThreads, [&](size_t t) {
+    std::mt19937_64 thread_rng(1000 + t);
+    for (size_t i = 0; i < kPerThread; ++i) {
+      const auto suffix = static_cast<uint16_t>(thread_rng());
+      if (tree.insert(message_at(suffix))) {
+        added[suffix].fetch_add(1, std::memory_order_relaxed);
+      }
+    }
+  });
+
+  // What was reported added is what the tree must hold.
+  std::set<OutboundMessage> expected;
+  for (size_t suffix = 0; suffix < added.size(); ++suffix) {
+    ASSERT_LE(added[suffix].load(), 1U) << suffix;
+    if (added[suffix].load() == 1) {
+      expected.insert(message_at(static_cast<uint16_t>(suffix)));
+    }
+  }
+  expect_tree_holds(tree, expected);
+}
+
+// The longest path, built by threads that each extend it at different
+// depths.
+TEST(OutboundTree, ConcurrentInsertsOnTheLongestPath)
+{
+  std::vector<OutboundMessage> messages;
+  messages.push_back(OutboundMessage{});
+  for (size_t pos = 0; pos < 512; ++pos) {
+    messages.push_back(one_bit_message(pos));
+  }
+  const std::set<OutboundMessage> expected(messages.begin(), messages.end());
+
+  for (size_t round = 0; round < 20; ++round) {
+    OutboundTree tree;
+    std::vector<std::atomic<uint32_t>> added(messages.size());
+    run_threads(kNumThreads, [&](size_t t) {
+      std::vector<size_t> order(messages.size());
+      for (size_t i = 0; i < order.size(); ++i) {
+        order[i] = i;
+      }
+      std::mt19937_64 thread_rng((round * 100) + t);
+      std::ranges::shuffle(order, thread_rng);
+      for (size_t index : order) {
+        if (tree.insert(messages[index])) {
+          added[index].fetch_add(1, std::memory_order_relaxed);
+        }
+      }
+    });
+    for (size_t i = 0; i < messages.size(); ++i) {
+      ASSERT_EQ(added[i].load(), 1U) << i;
+    }
+    expect_tree_holds(tree, expected);
+  }
+}
+
+// Hashing a tree that is still growing is safe, whatever root it returns.
+TEST(OutboundTree, RootHashDuringInserts)
+{
+  constexpr size_t kPerThread = 20'000;
+  constexpr size_t kWriters = 6;
+  const std::vector<OutboundMessage> messages =
+      random_messages(kWriters * kPerThread, /*seed=*/13);
+  const std::set<OutboundMessage> expected(messages.begin(), messages.end());
+
+  OutboundTree tree;
+  std::atomic<size_t> writers_done = 0;
+  std::atomic<size_t> failed = 0;
+  run_threads(kWriters + 2, [&](size_t t) {
+    if (t >= kWriters) {
+      while (writers_done.load(std::memory_order_acquire) < kWriters) {
+        tree.root_hash(/*num_threads=*/1);
+      }
+      return;
+    }
+    for (size_t i = t * kPerThread; i < (t + 1) * kPerThread; ++i) {
+      if (!tree.insert(messages[i])) {
+        failed.fetch_add(1, std::memory_order_relaxed);
+      }
+    }
+    writers_done.fetch_add(1, std::memory_order_release);
+  });
+  EXPECT_EQ(failed.load(), 0UL);
+  expect_tree_holds(tree, expected);
+}
+
+} // namespace
+
+} // namespace hogd

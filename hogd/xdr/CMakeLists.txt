@@ -27,6 +27,7 @@ add_xdr(
   ../../protocol/loadgen.x
   ../../protocol/network.x
   ../../protocol/network_config.x
+  ../../protocol/operator.x
   ../../protocol/pagination.x
   ../../protocol/parallel.x
   ../../protocol/precompiles.x
@@ -52,6 +53,7 @@ add_xdr(
   ../../protocol/db_gateway.x
   ../../protocol/view_gateway.x
   ../../protocol/retrocausal_queue.x
+  ../../protocol/outbound_queue.x
   ../../protocol/syscall_error.x
   block_query_internal.x
   ci_server.x

@@ -29,10 +29,10 @@
 #include "hogd/hog_event/utilities.h"
 #include "hogd/hog_exec/common/status.h"
 #include "hogd/hog_exec/components/contract_result.h"
+#include "hogd/hog_exec/components/contract_trait.h"
 #include "hogd/hog_exec/components/library_exception.hh"
 #include "hogd/hog_exec/precompiles/precompile_default_wallet.h"
 #include "hogd/hog_exec/precompiles/precompile_native_token.h"
-#include "hogd/hog_exec/runtime/contract_trait.h"
 #include "hogd/hog_exec/runtime/contract_trait_client.h"
 #include "hogd/hog_exec/runtime/multiplexed_context.h"
 #include "hogd/hog_exec/runtime/native_contract_test_framework.h"
@@ -69,14 +69,8 @@ using wallet_calls_t = x23::Vec<WalletCall, 4294967295>;
 // NOLINTNEXTLINE(misc-use-internal-linkage)
 class DefaultWalletFallbackTest : public ::testing::Test,
                                   public NativeContractTestFramework {
-public:
-  DefaultWalletFallbackTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
 protected:
-  // Production native contract id — the key genesis writes and the key
+  // Production native contract id: the key genesis writes and the key
   // resolve_runtime's root fallback resolves against in NativeContext.
   static constexpr int32_t kNativeWalletId = std::to_underlying(
       HogexecPrecompiledNativeContracts::kNativeContractDefaultWallet);
@@ -122,7 +116,7 @@ protected:
   }
 
   // Writes the wallet contract record and the echo target. Does NOT
-  // write_deployment for wallet_ — resolution exercises the undeployed path.
+  // write_deployment for wallet_; resolution exercises the undeployed path.
   void setup_wallet_and_echo()
   {
     preimage_ = make_preimage(1);
@@ -194,9 +188,12 @@ protected:
                  std::optional<AuthClaim> claim_override = std::nullopt)
   {
     ContractTraitClient<default_wallet::DefaultWallet> client(wallet_);
-    return run_wallet_root_tx(
-        client.make_invocation<u8"execute">(kDefaultMaxTxGas, calls),
-        claim_override ? *claim_override : make_pubkey_claim(preimage_));
+    return run_wallet_root_tx(client.make_invocation<u8"execute">(
+                                  kDefaultMaxTxGas,
+                                  x23::Vec<x23::Vec<uint8_t, 4294967295>, 16>{},
+                                  calls),
+                              claim_override ? *claim_override
+                                             : make_pubkey_claim(preimage_));
   }
 
   CapturedRecord run_deploy_tx(
@@ -247,7 +244,7 @@ protected:
   }
 
   // cxs(kLibraryExceptionSelector, LibraryExn::Syscall{call, err}): the abort
-  // payload the sdk emits on syscall_throw() — matches the native builder's
+  // payload the sdk emits on syscall_throw(); matches the native builder's
   // deploy redeploy-ban encoding.
   static std::vector<uint8_t> syscall_exn_abort_bytes(SyscallNo call_number,
                                                       SyscallErrorCode err_code)
@@ -274,7 +271,7 @@ TEST_F(DefaultWalletFallbackTest, RootFallbackExecutesWallet)
   calls.push_back(echo_call(4));
   auto rec = run_execute_tx(calls);
 
-  // Echo returns CXS of Vec<u8>(payload) — same encoding as make_calldata.
+  // Echo returns CXS of Vec<u8>(payload), same encoding as make_calldata.
   x23::Vec<uint8_t, 4294967295> payload;
   payload.resize(4, 0xAB);
   auto echo_inner = echo_meta::make_calldata<u8"echo">(payload);
@@ -604,7 +601,7 @@ TEST_F(DefaultWalletFallbackTest, RootFallbackEmptyCallListReverts)
 // wallet whose contract record was never written (the native wallet hash with
 // one byte flipped). Genesis must still run (cost model required). With no
 // record behind the configured hash, the root fallback sets local_hash
-// unconditionally and NativeContext::make_new_runtime fails Unrecoverable —
+// unconditionally and NativeContext::make_new_runtime fails Unrecoverable,
 // the expected hard-failure behavior for broken chain state.
 // NOLINTNEXTLINE(misc-use-internal-linkage)
 class DefaultWalletFallbackNoRecordTest : public ::testing::Test,
@@ -705,9 +702,12 @@ protected:
                  std::optional<AuthClaim> claim_override = std::nullopt)
   {
     ContractTraitClient<default_wallet::DefaultWallet> client(wallet_);
-    return run_wallet_root_tx(
-        client.make_invocation<u8"execute">(kDefaultMaxTxGas, calls),
-        claim_override ? *claim_override : make_pubkey_claim(preimage_));
+    return run_wallet_root_tx(client.make_invocation<u8"execute">(
+                                  kDefaultMaxTxGas,
+                                  x23::Vec<x23::Vec<uint8_t, 4294967295>, 16>{},
+                                  calls),
+                              claim_override ? *claim_override
+                                             : make_pubkey_claim(preimage_));
   }
 };
 
@@ -776,7 +776,7 @@ TEST_F(DefaultWalletFallbackTest, UnknownEntrypointFaults)
 //
 // Discrimination: if the invocation_frame_stack_.empty() guard were removed,
 // the nested kInvoke would set local_hash unconditionally, NativeContext would
-// find the wallet record (it is in the snapshot — written by
+// find the wallet record (it is in the snapshot, written by
 // setup_wallet_and_echo) and instantiate the wallet for undeployed2, executing
 // a second wallet invocation that violates the root-only invariant. The test
 // asserts the tx REVERTS via the wallet (CallFaulted abort), not that a nested
@@ -892,7 +892,7 @@ TEST_F(CustomDefaultWalletTest, RootFallbackResolvesConfiguredContract)
 
 // Same fallback with the configured kRv32 wallet's code record absent:
 // Rv32Context::make_new_runtime sees resolve_contract return null (not an
-// error) and must fail Unrecoverable — broken chain state fails loudly.
+// error) and must fail Unrecoverable: broken chain state fails loudly.
 TEST_F(CustomDefaultWalletTest, AbsentRv32RecordIsUnrecoverable)
 {
   auto echo_obj = echo_meta::load_rv32();

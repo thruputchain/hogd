@@ -17,12 +17,12 @@
 #include "hogd/base/types.h"
 #include "hogd/hog_exec/common/status.h"
 #include "hogd/hog_exec/components/contract_result.h"
+#include "hogd/hog_exec/components/contract_trait.h"
 #include "hogd/hog_exec/components/library_exception.hh"
-#include "hogd/hog_exec/runtime/contract_trait.h"
+#include "hogd/hog_exec/components/serialize_calldata.h"
 #include "hogd/hog_exec/runtime/native_runtime.h"
 #include "hogd/hog_exec/runtime/native_syscall_context.h"
 #include "hogd/hog_exec/runtime/runtime.h"
-#include "hogd/hog_exec/runtime/serialize_calldata.h"
 #include "syscall.hh"
 #include "syscall_error.hh"
 #include "transaction.hh"
@@ -206,8 +206,14 @@ public:
 
   // Charged before decoding a frame's calldata, at or above what RV32 glue pays
   // to decode the same argument (#4236). add() rejects dense-vector arguments.
-  constexpr static GasAmount kDecodeBaseGas = 600;
-  constexpr static GasAmount kDecodeByteGas = 8;
+  // What the RV32 glue pays includes the syscall base for each billed syscall
+  // it makes before rejecting the calldata, and this charge has no such part,
+  // so it is raised by hand when the syscall base rises. It was 750 when that
+  // base was 50. At 60 the RV32 wallet spends 1230 gas rejecting a 46-byte
+  // call, 20 more than 750 + 10 * 46, so this must be at least 770. 800 leaves
+  // 30 over.
+  constexpr static GasAmount kDecodeBaseGas = 800;
+  constexpr static GasAmount kDecodeByteGas = 10;
 
   static constexpr GasAmount decode_gas(size_t calldata_len)
   {
@@ -247,10 +253,8 @@ public:
                     "Return type mismatch");
     }
 
-    // Key the native function table off the canonical method id (the generated
-    // numeric `kEntrypoints` constant when available) rather than re-hashing
-    // ordinary string literals, whose bytes depend on `-fexec-charset`. See
-    // hogd issue #2579.
+    // Key the table off the canonical method id, not charset-dependent string
+    // literals (#2579).
     Runtime::MethodID id = meta_t::template method_id<Name>();
 
     constexpr auto kFormat = meta_t::kSerializationFormat;
@@ -283,7 +287,7 @@ public:
         // error, trailing bytes) or a forwarded auth-handle count that does
         // not match the method's SignedToken arguments aborts the frame with
         // LibraryExn::Handling(DecodingArgs), byte-identical to an RV32
-        // contract's wrapper — not a plain frame fault. See
+        // contract's wrapper, not a plain frame fault. See
         // default_wallet_parity_test.cc's malformed-calldata cases.
         auto decoding_args_abort = [&ctx]() -> InvokeStatus<void> {
           LibraryExn exn(LibraryExn::kLibraryExnHandling);
@@ -323,7 +327,10 @@ public:
             co_await [&]<size_t... Is>(std::index_sequence<Is...>)
             -> x23::Async<InvokeStatus<return_t>> {
           return [&]<size_t... ExtraIs>(std::index_sequence<ExtraIs...>) {
-            return f(std::get<ExtraIs>(extra_args)..., std::get<Is>(*args)...);
+            // The decoded arguments are not used after the call, so the
+            // by-value parameters take them by move.
+            return f(std::get<ExtraIs>(extra_args)...,
+                     std::move(std::get<Is>(*args))...);
           }(std::make_index_sequence<
                      std::tuple_size_v<decltype(extra_args)>>());
         }(std::make_index_sequence<std::tuple_size_v<args_t>>());
@@ -392,29 +399,11 @@ public:
 
   template<is_contract_trait ContractTrait> bool check_methods()
   {
-    // Check against the canonical method ids (see `add`), not ids re-hashed
-    // from ordinary string literals; otherwise a divergent `-fexec-charset`
-    // build would spuriously fail this check rather than expose the real
-    // dispatch-key mismatch. See hogd issue #2579.
-    if constexpr (requires { ContractTrait::kEntrypoints; }) {
-      return std::ranges::all_of(ContractTrait::kEntrypoints,
-                                 [this](Runtime::MethodID id) {
-                                   return functions_.contains(id);
-                                 });
-    }
-    else {
-      for (size_t i = 0; i < ContractTrait::kExportNames.size(); ++i) {
-        ContractEntrypointID entrypoint =
-            sdk_entrypoint_derivation(ContractTrait::kTraitName,
-                                      ContractTrait::kVersion,
-                                      ContractTrait::kExportNames[i]);
-
-        if (!functions_.contains(sdk_method_id(entrypoint))) {
-          return false;
-        }
-      }
-      return true;
-    }
+    // kEntrypoints holds the canonical ids that `add` keys on (#2579).
+    return std::ranges::all_of(ContractTrait::kEntrypoints,
+                               [this](Runtime::MethodID id) {
+                                 return functions_.contains(id);
+                               });
   }
 
   static InvokeError host_fn_error_conversion(HostFnError const &err)

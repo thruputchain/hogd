@@ -11,12 +11,12 @@
 #include "hogd/base/log.h"
 #include "hogd/base/types.h"
 #include "hogd/hog_exec/common/status.h"
+#include "hogd/hog_exec/components/validated_auth_tokens.h"
 #include "hogd/hog_exec/runtime/gas_cost_table.h"
 #include "hogd/hog_exec/runtime/syscall_buffer.h"
 #include "hogd/hog_exec/runtime/syscall_entry_outer.h"
 #include "hogd/hog_exec/runtime/syscall_handler.h"
 #include "hogd/hog_exec/runtime/syscall_types.h"
-#include "hogd/hog_exec/runtime/validated_auth_tokens.h"
 #include "invoke_args.hh"
 #include "syscall.hh"
 #include "syscall_error.hh"
@@ -27,7 +27,7 @@
 
 namespace hogd {
 
-std::pair<HostFnStatus<SyscallErrorCode>, WrappedGasAmount>
+SyscallInnerResult
 syscall_GetMsgSender_inner(SystemCallHandler &syscall_handler,
                            ContractAddress &output_sender)
 {
@@ -45,7 +45,7 @@ syscall_GetMsgSender_inner(SystemCallHandler &syscall_handler,
   return {SyscallErrorCode::kSyscallErrorCodeNone, WrappedGasAmount{0}};
 }
 
-std::pair<HostFnStatus<SyscallErrorCode>, WrappedGasAmount>
+SyscallInnerResult
 syscall_GetCurrentAddress_inner(SystemCallHandler &syscall_handler,
                                 ContractAddress &output_address)
 {
@@ -59,7 +59,7 @@ syscall_GetCurrentAddress_inner(SystemCallHandler &syscall_handler,
   return {SyscallErrorCode::kSyscallErrorCodeNone, WrappedGasAmount{0}};
 }
 
-std::pair<HostFnStatus<SyscallErrorCode>, WrappedGasAmount>
+SyscallInnerResult
 syscall_GetSourceTransactionHash_inner(SystemCallHandler &syscall_handler,
                                        SHA256Hash &output_source_tx_hash)
 {
@@ -73,7 +73,7 @@ syscall_GetSourceTransactionHash_inner(SystemCallHandler &syscall_handler,
   return {SyscallErrorCode::kSyscallErrorCodeNone, WrappedGasAmount{0}};
 }
 
-std::pair<HostFnStatus<SyscallErrorCode>, WrappedGasAmount>
+SyscallInnerResult
 syscall_GetCalldataLen_inner(SystemCallHandler &syscall_handler,
                              RuntimeMemoryLength &output_len,
                              uint32_t &output_auth_token_count)
@@ -90,7 +90,7 @@ syscall_GetCalldataLen_inner(SystemCallHandler &syscall_handler,
   return {SyscallErrorCode::kSyscallErrorCodeNone, WrappedGasAmount{0}};
 }
 
-std::pair<HostFnStatus<SyscallErrorCode>, WrappedGasAmount>
+SyscallInnerResult
 syscall_GetCalldata_inner(SystemCallHandler &syscall_handler,
                           std::span<std::byte> output_buffer,
                           RuntimeMemoryLength &output_written_len,
@@ -228,7 +228,7 @@ syscall_Invoke_inner(SystemCallHandler &syscall_handler,
                                WrappedGasAmount{gas_amount}};
 }
 
-std::pair<HostFnStatus<SyscallErrorCode>, WrappedGasAmount>
+SyscallInnerResult
 syscall_Return_inner(SystemCallHandler &syscall_handler,
                      std::span<const std::byte> input_buffer,
                      bool input_revert_frame,
@@ -293,7 +293,7 @@ syscall_Return_inner(SystemCallHandler &syscall_handler,
   return {HostFnError{HostFnErrorCode::Return}, WrappedGasAmount{0}};
 }
 
-std::pair<HostFnStatus<SyscallErrorCode>, WrappedGasAmount>
+SyscallInnerResult
 syscall_GetReturnedBuffer_inner(SystemCallHandler &syscall_handler,
                                 std::span<std::byte> output_buffer,
                                 RuntimeMemoryLength &output_written_len,
@@ -323,7 +323,7 @@ syscall_GetReturnedBuffer_inner(SystemCallHandler &syscall_handler,
           syscall_handler
               .get_syscall_trace_data<SyscallNo::kGetReturnedBuffer>()) {
     // Trace the full return buffer (pre-truncation), regardless of how much
-    // fit in the contract's buffer — consistent with the other
+    // fit in the contract's buffer, consistent with the other
     // buffer-writing syscalls, which trace their full output.
     trace_data->outputs.emplace(SyscallGetReturnedBufferOutputs{
         .buffer = return_buffer,
@@ -338,7 +338,7 @@ syscall_GetReturnedBuffer_inner(SystemCallHandler &syscall_handler,
               std::min(output_buffer.size(), return_buffer.size()))}};
 }
 
-std::pair<HostFnStatus<SyscallErrorCode>, WrappedGasAmount>
+SyscallInnerResult
 syscall_Exit_inner()
 {
   return {HostFnError{HostFnErrorCode::Exit}, WrappedGasAmount{0}};

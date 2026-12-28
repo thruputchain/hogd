@@ -14,7 +14,7 @@
 #include "hogd/base/types.h"
 #include "hogd/genesis/genesis_configuration.h"
 #include "hogd/hog_exec/common/status.h"
-#include "hogd/hog_exec/runtime/contract_trait.h"
+#include "hogd/hog_exec/components/contract_trait.h"
 #include "hogd/hog_exec/runtime/native_contract_test_framework.h"
 #include "hogd/hog_exec/runtime/native_runtime.h"
 #include "hogd/hog_exec/runtime/native_syscall_context.h"
@@ -376,7 +376,7 @@ TEST_F(CrossInvokeDepthOneTest, InvalidFlagsBeatDepth)
                    SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput));
 }
 
-// The load-bearing direction: resolve_runtime sits *after* the depth guard, so
+// The direction that matters: resolve_runtime sits *after* the depth guard, so
 // a target that is not deployed still reports the bound. Hoisting deployment
 // resolution above the guard would silently change this to
 // kInvalidSyscallInput.

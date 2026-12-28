@@ -11,13 +11,12 @@
 #include "built_contracts/auth_weight_test.h"
 #include "exec_result.hh"
 #include "hogd/base/network_config_params.h"
+#include "hogd/hog_exec/components/contract_trait.h"
 #include "hogd/hog_exec/precompiles/context.h"
-#include "hogd/hog_exec/runtime/contract_trait.h"
 #include "hogd/hog_exec/runtime/contract_trait_client.h"
 #include "hogd/hog_exec/runtime/native_contract_test_framework.h"
 #include "hogd/hog_exec/runtime/runtime.h"
 #include "hogd/hog_exec/runtime/rv32/rv32_contract.h"
-#include "rpc_types.hh"
 #include "transaction.hh"
 #include "types.hh"
 
@@ -28,12 +27,6 @@ namespace hogd {
 // NOLINTNEXTLINE(misc-use-internal-linkage)
 class AuthWeightTests : public ::testing::Test,
                         public NativeContractTestFramework {
-public:
-  AuthWeightTests()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
 protected:
   using auth_weight_test_meta =
       ContractTraitMeta<auth_weight_test::AuthWeightTest>;

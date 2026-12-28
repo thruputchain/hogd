@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <cassert>
+#include <cstdlib>
 #include <format>
 #include <memory>
 #include <regex>
@@ -49,6 +50,13 @@
 
 namespace hogd {
 
+inline bool
+uses_ci_container_network()
+{
+  const char *container = std::getenv("HOGD_CI_CONTAINER");
+  return container != nullptr && std::string_view(container) == "1";
+}
+
 inline std::string
 hog_ip(std::string_view host)
 {
@@ -58,8 +66,35 @@ hog_ip(std::string_view host)
     panic("invalid hog host: {}", host);
   }
 
+  if (uses_ci_container_network()) {
+    // Container host aliases resolve to addresses in this run's network.
+    const x23::HostPort host_port{std::string(host), uint16_t{0}};
+    const auto addr = host_port.to_addr(/*dns=*/true);
+    if (!addr) {
+      exit_cannot_resolve(host_port, addr.error());
+    }
+    return std::string(x23::show_ipaddr(*addr));
+  }
+
   unsigned int hog_num = std::stoul(match[1].str());
   return std::format("10.100.0.{}", 100 + hog_num);
+}
+
+inline std::string
+local_hog_ip()
+{
+  if (uses_ci_container_network()) {
+    // The container's kernel hostname is independent of its network alias.
+    const char *host = std::getenv("HOG_HOST");
+    if (host == nullptr || *host == '\0') {
+      panic("HOG_HOST is required in container benchmark mode");
+    }
+    return hog_ip(host);
+  }
+
+  std::string hostname;
+  CHECK_EQ(get_hostname(hostname), 0);
+  return hog_ip(hostname);
 }
 
 class CommonBenchState {
@@ -117,9 +152,6 @@ public:
 
   void run_genesis_configuration(
       GenesisConfigurationBuilder const &genesis_configuration_builder);
-  void run_genesis_configuration(
-      GenesisConfiguration const &genesis_configuration,
-      x23::XdrVec<InitializationBlock> const &initialization_txs);
   void run_genesis_configuration(
       GenesisConfiguration const &genesis_configuration,
       InitializationBlock const &genesis_ceremony_txs,
@@ -229,16 +261,15 @@ private:
 
   EventCard start_event_server(uint16_t event_server_port)
   {
-    std::string hostname;
-    CHECK_EQ(get_hostname(hostname), 0);
-    std::string mempool_ip = hog_ip(hostname);
+    const std::string mempool_ip = local_hog_ip();
 
     auto work_dir = event_server_handle_->ci_client.query_work_dir();
 
     event_server_handle_->ci_client.start_server(
         "hogd/hog_event/hog-event",
-        {"--mempool-addr", std::format("{}:{}", mempool_ip, event_server_port),
-         "--bind-ip", hog_ip(event_server_addr()), "--work-dir",
+        {"--mempool-addr",
+         format_advertised_address(mempool_ip, event_server_port), "--bind-ip",
+         hog_ip(event_server_addr()), "--work-dir",
          std::string(work_dir.work_dir().begin(), work_dir.work_dir().end())});
 
     return mock_sched_event_server_->impl()->await_event_card();
@@ -362,68 +393,6 @@ CommonBenchState::run_genesis_configuration(
                                           *root_contract,
                                           stock_network_config()),
       InitializationBlock{ceremony_txs.begin(), ceremony_txs.end()}, {});
-}
-
-inline void
-CommonBenchState::run_genesis_configuration(
-    GenesisConfiguration const &genesis_configuration,
-    x23::XdrVec<InitializationBlock> const &initialization_txs)
-{
-
-  assert(block_number_ == 0);
-  {
-    ConsensusValue genesis_value{};
-    genesis_value.proposal_header.block_height = 0;
-    genesis_value.proposal_header.config_hash =
-        compute_config_hash(genesis_configuration);
-    auto r =
-        coord_client_->dbsched_load_genesis_configuration(genesis_configuration,
-                                                          genesis_value);
-    if (r != DbSchedResult::DbSchedResultOK) {
-      panic("Failed to write genesis configuration");
-    }
-  }
-
-  {
-    auto r = coord_client_->dbsched_create_snapshot(
-        0, 1, BlockExecutionMode::kBlockExecutionModeProposal);
-    if (r != DbSchedResult::DbSchedResultOK) {
-      panic("Failed to create snapshot");
-    }
-  }
-
-  block_number_++;
-  snapshot_cache_ =
-      std::make_unique<StorageSnapshotCache>(block_number_,
-                                             get_block_execution_context(),
-                                             *db_proxy_);
-  {
-    auto res = snapshot_cache_->load_db_tip()();
-    if (!res.has_value()) [[unlikely]] {
-      panic("Failed to load db tip for block {}: {}", block_number_,
-            res.error());
-    }
-  }
-
-  open_event_block(block_number_);
-
-  auto runtime_context = make_hog_exec_context();
-
-  // The bench harness drives execution from its own thread, never an x23
-  // ThreadPool worker, so it blocks on these coroutines rather than awaiting
-  // them (Async::operator() asserts it is off the pool).
-  for (auto const &block : initialization_txs) {
-    for (auto const &tx : block) {
-      auto handler = make_handler(tx, allocate_txid(), *runtime_context);
-      if (!handler.root_invoke()().is_root_success()) {
-        panic("Failed to invoke transaction");
-      }
-      if (handler.try_commit_transaction()() != ExecResult::ExecResultOK) {
-        panic("failed to perform commit operation");
-      }
-    }
-    advance_block();
-  }
 }
 
 inline void

@@ -13,15 +13,17 @@
 #include "hogd/base/types.h"
 #include "hogd/hog_exec/common/status.h"
 #include "hogd/hog_exec/components/auth_subtoken.h"
+#include "hogd/hog_exec/components/contract_trait.h"
 #include "hogd/hog_exec/components/execution_mode.h"
-#include "hogd/hog_exec/runtime/contract_trait.h"
+#include "hogd/hog_exec/components/validated_auth_tokens.h"
 #include "hogd/hog_exec/runtime/event_server_proxy.h"
 #include "hogd/hog_exec/runtime/item/database_proxy.h"
 #include "hogd/hog_exec/runtime/runtime.h"
 #include "hogd/hog_exec/runtime/syscall_handler.h"
-#include "hogd/hog_exec/runtime/validated_auth_tokens.h"
+#include "syscall.hh"
 #include "syscall_error.hh"
 #include "transaction.hh"
+#include "transaction_trace.hh"
 #include "types.hh"
 #include "view.hh"
 #include "x23/async.h"
@@ -36,14 +38,18 @@ View::run_view_transaction(StorageSnapshotCache &snapshot_cache,
                            PerTransactionEventServerProxy event_proxy,
                            TransactionViewQuery const &query,
                            RuntimeContext &context,
-                           NondeterministicProposalData ndet)
+                           NondeterministicProposalData ndet, Traces traces)
 {
   ViewingModeCtor ctor{.proposal_data_segment_ = std::move(ndet)};
   SystemCallHandler syscall_handler(snapshot_cache, std::move(proxy),
                                     std::move(event_proxy), std::move(ctor),
-                                    context, query.auth_claim, SHA256Hash{});
+                                    context, query.auth_claim, SHA256Hash{},
+                                    query.block_timepoint);
 
   assert(!syscall_handler.is_running());
+  if (traces == Traces::kIncluded) {
+    syscall_handler.enable_tracing();
+  }
 
   if (!query.forwarded_tokens.empty() && !query.parent_address) {
     ExpectedViewResult result(TransactionViewStatus::InvalidInput);
@@ -72,10 +78,10 @@ View::run_view_transaction(StorageSnapshotCache &snapshot_cache,
   // limit, as MintAuthToken decodes the tokens it mints.
   std::vector<RegisteredAuthToken> forwarded_tokens;
   try {
-    for (auto const &bytes : query.forwarded_tokens) {
+    for (auto const &token : query.forwarded_tokens) {
       x23::deserialize(
           &forwarded_tokens.emplace_back(),
-          x23::BufView{bytes.data(), bytes.size()},
+          x23::BufView{token.bytes.data(), token.bytes.size()},
           size_t{syscall_handler.config_params().max_auth_token_depth});
     }
   } catch (x23::XdrException const &) {
@@ -122,6 +128,11 @@ View::run_view_transaction(StorageSnapshotCache &snapshot_cache,
     co_return result;
   }
 
+  // The parent frame makes no Invoke syscall, so record one for the
+  // invocation's trace to attach to, as the test FFI does for mock frames.
+  if (traces == Traces::kIncluded && query.parent_address) {
+    syscall_handler.start_syscall_trace(SyscallNo::kInvoke, UINT64_MAX);
+  }
   auto [res, gas_consumed] = co_await syscall_handler.invoke(
       query.invocation.invoked_address,
       sdk_method_id(query.invocation.entrypoint), query.invocation.gas_limit,
@@ -160,7 +171,25 @@ View::run_view_transaction(StorageSnapshotCache &snapshot_cache,
   // The handler is discarded after this, so move rather than copy.
   result.result().output = syscall_handler.extract_most_recent_frame_output();
   result.result().gas_consumed = gas_consumed;
-  result.result().events = syscall_handler.extract_most_recent_frame_events();
+  auto emissions = syscall_handler.extract_most_recent_frame_emissions();
+  result.result().events = std::move(emissions.events);
+  result.result().outbound_messages = std::move(emissions.outbound_messages);
+  if (traces == Traces::kIncluded) {
+    auto root = syscall_handler.extract_trace();
+    InvocationFrameTrace *trace = root.get();
+    // With a parent frame, the root is the parent's and the invocation's trace
+    // hangs off its Invoke.
+    if (trace != nullptr && query.parent_address) {
+      auto &invoke_outputs = trace->system_calls.back().body.invoke().outputs;
+      trace = invoke_outputs && invoke_outputs->child_trace
+                  ? &*invoke_outputs->child_trace
+                  : nullptr;
+    }
+    if (trace == nullptr) {
+      co_return ExpectedViewResult{TransactionViewStatus::InternalError};
+    }
+    result.result().trace = std::move(*trace);
+  }
   co_return result;
 }
 

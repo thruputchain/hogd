@@ -67,7 +67,7 @@
 #include "hogd/hog_exec/bench/common_bench_state.h"
 #include "hogd/hog_exec/bench/mock_scheduler.h"
 #include "hogd/hog_exec/bench/multiexec_cluster.h"
-#include "hogd/hog_exec/runtime/contract_trait.h"
+#include "hogd/hog_exec/components/contract_trait.h"
 #include "hogd/hog_exec/runtime/contract_trait_client.h"
 #include "hogd/hog_exec/runtime/item/db_connection_map.h"
 #include "hogd/init.h"
@@ -501,7 +501,8 @@ private:
   std::vector<UnitTiming> run_block(const Block &block)
   {
     open_block(cluster_.db_sched_client(), cluster_.event_sched_client(),
-               exec_clients_, parent_block_number_, current_block_number_,
+               cluster_.one_client_per_executor(exec_clients_),
+               parent_block_number_, current_block_number_,
                next_block_height());
 
     auto [async, cb] = x23::make_async<void>();
@@ -525,7 +526,8 @@ private:
     async();
 
     close_block(cluster_.db_sched_client(), cluster_.event_sched_client(),
-                exec_clients_, current_block_number_, prev_value_,
+                cluster_.one_client_per_executor(exec_clients_),
+                current_block_number_, prev_value_,
                 /*indexer_probe=*/nullptr);
     parent_block_number_ = current_block_number_;
     current_block_number_++;
@@ -572,7 +574,8 @@ private:
     }
 
     open_block(cluster_.db_sched_client(), cluster_.event_sched_client(),
-               exec_clients_, parent_block_number_, current_block_number_,
+               cluster_.one_client_per_executor(exec_clients_),
+               parent_block_number_, current_block_number_,
                next_block_height());
     for (const auto [inflight, connections] : levels) {
       int64_t n_reads = 1'000'000;
@@ -624,7 +627,8 @@ private:
       std::fflush(stdout);
     }
     close_block(cluster_.db_sched_client(), cluster_.event_sched_client(),
-                exec_clients_, current_block_number_, prev_value_,
+                cluster_.one_client_per_executor(exec_clients_),
+                current_block_number_, prev_value_,
                 /*indexer_probe=*/nullptr);
     parent_block_number_ = current_block_number_;
     current_block_number_++;

@@ -108,6 +108,27 @@ runs, and fuses selected instruction pairs. A fused pair retains the tail's
 standalone handler so a branch can enter it directly. Traced handlers preserve
 individual instruction observations for differential tests.
 
+It also fuses lw runs: up to 16 consecutive `lw` on one base register at
+consecutive words, ascending or descending, inside one charged chunk, with
+only the last load allowed to overwrite the base. Compilers emit these to copy
+multi-word values and to restore saved registers. `op_load_run` checks the
+run's whole byte range once, loads the words in program order, and dispatches
+once. A run that fails the check executes its first `lw` as a plain load and
+continues with the next slot's handler, so a fault traps at the same
+instruction, with the same gas, as per-instruction execution. Every member slot
+heads the run starting at it, so a branch into a run still runs fused.
+
+`sw` runs work the same way through `op_store_run`: up to 16 consecutive `sw`
+on one base register at consecutive words, stored in program order. Compilers
+emit these to save registers in prologues and to write multi-word values. `sb`
+runs use the same handler one byte wide, at consecutive bytes; compilers emit
+these to serialize a value byte by byte. A store writes no register, so any
+store may name the base as its value. A failing run executes its stores one at
+a time, so the stores before a fault land exactly as they would per
+instruction. The lowering never mixes `lw`, `sw` and `sb` in one run, and it
+extends a run only into the slot it lowered just before, so a slot that another
+rule took first ends every run in front of it.
+
 Dispatch requires the `musttail` attribute. [musttail.h](musttail.h) rejects
 unsupported compilers because ordinary recursive calls would grow the host
 stack with guest execution. The `rv32_isa_core` target has no artifact, crypto,

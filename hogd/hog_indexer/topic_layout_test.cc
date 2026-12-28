@@ -83,7 +83,7 @@ TEST(TopicLayoutTest, TopicViewIndexPastNumTopicsReturnsNullopt)
 TEST(TopicLayoutTest, TopicViewMalformedEventReturnsNullopt)
 {
   // num_topics claims 3 but serialized_event is only one topic
-  // worth of bytes — defensive guard should treat as missing.
+  // worth of bytes; defensive guard should treat as missing.
   TxEmittedEvent e;
   e.num_topics = 3;
   e.serialized_event.resize(kTopicSizeBytes); // only one topic of bytes
