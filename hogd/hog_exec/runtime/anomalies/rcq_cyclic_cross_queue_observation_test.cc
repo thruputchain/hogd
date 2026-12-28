@@ -234,8 +234,8 @@ TEST_F(RCQCyclicCrossQueueTest, CyclicCrossQueueObservationsSucceed)
     ASSERT_EQ(hb.try_commit_transaction()(), ExecResult::ExecResultOK);
   }
 
-  ASSERT_NO_THROW(
-      advance_block(BlockExecutionMode::kBlockExecutionModeValidation))
+  ASSERT_TRUE(
+      try_advance_block(BlockExecutionMode::kBlockExecutionModeValidation))
       << "block closes: queue_a has {kValA} inserted by TX_B, queue_b has "
          "{kValB} inserted by TX_A; each observation is matched";
 
