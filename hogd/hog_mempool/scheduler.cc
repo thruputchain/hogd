@@ -812,7 +812,8 @@ Scheduler::erase_cached_tx(const TransactionHash &tx_hash)
     tx_cache_size_.fetch_sub(1, std::memory_order_relaxed);
     CHECK_EQ(txs_by_body_.remove(tx_hash, txs_lock), 1UL);
   }
-  // Without a set, only one signed encoding is cached. Remove it by its hash.
+  // No set means we cached only one signed encoding of this transaction.
+  // The [txs_] cache stores its hash as the key for that encoding.
   if (!tx_value->signed_tx_hashes) {
     CHECK_EQ(txs_.remove(tx_value->signed_tx_hash), 1UL);
     return;
