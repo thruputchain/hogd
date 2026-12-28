@@ -268,8 +268,7 @@ read_to_end(int fd)
     if (errno == EINTR) {
       continue;
     }
-    ADD_FAILURE() << errno_message("read", errno);
-    return output;
+    panic("{}", errno_message("read", errno));
   }
 }
 
