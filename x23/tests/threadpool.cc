@@ -453,7 +453,8 @@ TEST(ThreadPool, WorkerSpawnsAcrossQueues)
   // the worker that runs their parent, including when a parent is stolen.
   std::vector<unsigned> hints;
   const auto &map = llc_map->get_map();
-  for (int bucket = 0; bucket < llc_map->nbuckets(); ++bucket) {
+  for (decltype(llc_map->nbuckets()) bucket = 0; bucket < llc_map->nbuckets();
+       ++bucket) {
     auto it = std::ranges::find(map, bucket);
     if (it != map.end())
       hints.push_back(it - map.begin());
