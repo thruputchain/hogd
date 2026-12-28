@@ -115,11 +115,11 @@ NativeTokenConservationInvariant::handle_address_metadata_item_change(
     }
     assert(item.value().type == 0);
     DeployedContractHash deployed_contract_hash;
-    try {
-      x23::deserialize(&deployed_contract_hash,
-                       x23::BufViewEnd(item.value().value));
-    } catch (x23::XdrException &e) {
-      warn("failed to deserialize deployed contract hash: {}", e.what());
+    if (auto decoded =
+            x23::try_deserialize(&deployed_contract_hash,
+                                 x23::BufViewEnd(item.value().value));
+        !decoded) {
+      warn("failed to deserialize deployed contract hash: {}", decoded.error());
       assert(false);
       return 0;
     }
@@ -148,10 +148,12 @@ NativeTokenConservationInvariant::handle_contract_data_item_change(
       return cost_model_.get_bytestring_cost(item.value().value.size());
     case kRetrocausalQueue:
       RetrocausalQueueMetadata metadata;
-      try {
-        x23::deserialize(&metadata, x23::BufViewEnd(item.value().value));
-      } catch (x23::XdrException &e) {
-        warn("failed to deserialize retrocausal queue metadata: {}", e.what());
+      if (auto decoded =
+              x23::try_deserialize(&metadata,
+                                   x23::BufViewEnd(item.value().value));
+          !decoded) {
+        warn("failed to deserialize retrocausal queue metadata: {}",
+             decoded.error());
         assert(false);
         return 0;
       }
@@ -200,10 +202,11 @@ NativeTokenConservationInvariant::handle_address_auth_data_item_change(
     }
     assert(item.value().type == 0);
     AddressAuthData auth_data;
-    try {
-      x23::deserialize(&auth_data, x23::BufViewEnd(item.value().value));
-    } catch (x23::XdrException &e) {
-      warn("failed to deserialize address auth data: {}", e.what());
+    if (auto decoded =
+            x23::try_deserialize(&auth_data,
+                                 x23::BufViewEnd(item.value().value));
+        !decoded) {
+      warn("failed to deserialize address auth data: {}", decoded.error());
       assert(false);
       return 0;
     }
@@ -242,10 +245,10 @@ NativeTokenConservationInvariant::handle_replay_cache_item_change(
     }
     assert(item.value().type == 0);
     ReplayCacheMetadata meta;
-    try {
-      x23::deserialize(&meta, x23::BufViewEnd(item.value().value));
-    } catch (x23::XdrException &e) {
-      warn("failed to deserialize replay cache metadata: {}", e.what());
+    if (auto decoded =
+            x23::try_deserialize(&meta, x23::BufViewEnd(item.value().value));
+        !decoded) {
+      warn("failed to deserialize replay cache metadata: {}", decoded.error());
       assert(false);
       return 0;
     }
