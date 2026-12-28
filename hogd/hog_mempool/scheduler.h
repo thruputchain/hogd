@@ -418,10 +418,10 @@ private:
     TransactionHash tx_hash;
     // The hash of [tx]'s exact signed encoding, its key in [txs_].
     SignedTransactionHash signed_tx_hash;
-    // The first variant uses signed_tx_hash alone. A second creates a set
-    // shared by every encoding so eviction can remove all of them.
     using SignedHashes =
         std::unordered_set<SignedTransactionHash, SipHash24Hasher>;
+    // Null when the cache holds one signed encoding of this body. With two
+    // or more, eviction uses this shared set to remove every encoding.
     std::shared_ptr<SignedHashes> signed_tx_hashes;
   };
 
