@@ -100,11 +100,13 @@ struct Rv32StackUsageRecord {
 //   Not implemented to be threadsafe.
 class SystemCallHandler {
 public:
+  // noexcept, as is perform_initial_validation(): an exception would skip
+  // releasing the block's ExecutorContext on its way out of the RPC.
   SystemCallHandler(Transaction const &tx, StorageSnapshotCache &snapshot_cache,
                     PerTransactionDatabaseProxy db_proxy,
                     PerTransactionEventServerProxy event_server_proxy,
                     ExecutionModeCtor execution_mode_ctor,
-                    RuntimeContext &runtime_context);
+                    RuntimeContext &runtime_context) noexcept;
 
   // The handler borrows tx.contracts_to_deploy for its whole lifetime (see
   // contracts_to_deploy_ below), so a temporary Transaction would dangle
@@ -654,7 +656,8 @@ private:
   // The status is ValidationFailure for a deterministic rejection, or the
   // node's own error (e.g. Unrecoverable) on a node fault. The gas is what
   // verification consumed.
-  std::pair<InvokeStatus<void>, GasAmount> perform_initial_validation();
+  std::pair<InvokeStatus<void>, GasAmount>
+  perform_initial_validation() noexcept;
 
   // check the validation data at the end of a transaction, if in validation
   // mode

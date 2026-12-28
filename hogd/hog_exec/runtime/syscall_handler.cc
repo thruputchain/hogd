@@ -9,7 +9,6 @@
 #include <limits>
 #include <map>
 #include <memory>
-#include <new>
 #include <optional>
 #include <span>
 #include <utility>
@@ -189,7 +188,8 @@ SystemCallHandler::SystemCallHandler(
     Transaction const &tx, StorageSnapshotCache &snapshot_cache,
     PerTransactionDatabaseProxy db_proxy,
     PerTransactionEventServerProxy event_server_proxy,
-    ExecutionModeCtor execution_mode_ctor, RuntimeContext &runtime_context)
+    ExecutionModeCtor execution_mode_ctor,
+    RuntimeContext &runtime_context) noexcept
   : runtime_context_(runtime_context), db_proxy_(std::move(db_proxy)),
     event_server_proxy_(std::move(event_server_proxy)),
     invocation_frame_stack_(
@@ -234,7 +234,7 @@ SystemCallHandler::SystemCallHandler(
 {}
 
 std::pair<InvokeStatus<void>, GasAmount>
-SystemCallHandler::perform_initial_validation()
+SystemCallHandler::perform_initial_validation() noexcept
 {
   // Reject a transaction whose replay uniquifier has already expired before any
   // attached-contract verification or body execution runs (#2568). Without this
@@ -253,11 +253,10 @@ SystemCallHandler::perform_initial_validation()
   // Validate the proposal data structure before execution begins.
   // This checks well-formedness (e.g. bit count matches byte count,
   // no entropy grinding via padding bits).
-  if (std::holds_alternative<ValidationModeData>(execution_mode_data_)) {
-    auto &validation_data = std::get<ValidationModeData>(execution_mode_data_);
-    if (!validation_data.validate()) {
-      return {InvokeError{InvokeErrorCode::ValidationFailure}, 0};
-    }
+  if (auto *validation_data =
+          std::get_if<ValidationModeData>(&execution_mode_data_);
+      validation_data && !validation_data->validate()) {
+    return {InvokeError{InvokeErrorCode::ValidationFailure}, 0};
   }
 
   // The budget is the chain's to bound. Refused rather than clamped: a
@@ -301,33 +300,22 @@ SystemCallHandler::perform_initial_validation()
     }
   }
 
-  // make() allocates proportional to attacker-influenced input (the maps and
-  // each rv32 translation), and this runs inside an x23 coroutine where an
-  // escaping throw is fatal. The old attachment deep copy ran in the ctor
-  // under executor_context's bad_alloc containment; that containment moves
-  // here with the work. Contain bad_alloc only -- allocation-free, so the
-  // handler itself cannot rethrow -- and keep anything else terminating,
-  // since it is a genuine bug.
-  try {
-    std::optional<ContractRejectDiagnostic> rejection;
-    auto [res, gas_consumed] =
-        NewContractSet::make(contracts_to_deploy_, runtime_context_,
-                             config_params(), rejection);
-    if (!res.has_value()) {
-      if (rejection.has_value()) {
-        warn("tx {}: refusing attached contract {}: {}",
-             show_byte_array(get_source_tx_hash()), rejection->contract_index,
-             x23::show(rejection->code));
-        report_contract_rejection(*rejection);
-      }
-      return {res.error(), gas_consumed};
+  std::optional<ContractRejectDiagnostic> rejection;
+  auto [res, gas_consumed] =
+      NewContractSet::make(contracts_to_deploy_, runtime_context_,
+                           config_params(), rejection);
+  if (!res.has_value()) {
+    if (rejection.has_value()) {
+      warn("tx {}: refusing attached contract {}: {}",
+           show_byte_array(get_source_tx_hash()), rejection->contract_index,
+           x23::show(rejection->code));
+      report_contract_rejection(*rejection);
     }
-    newly_created_contracts_ = std::move(*res);
-
-    return {InvokeStatus<void>{}, gas_consumed};
-  } catch (std::bad_alloc const &) {
-    return {InvokeError{InvokeErrorCode::Unrecoverable}, 0};
+    return {res.error(), gas_consumed};
   }
+  newly_created_contracts_ = std::move(*res);
+
+  return {InvokeStatus<void>{}, gas_consumed};
 }
 
 bool
