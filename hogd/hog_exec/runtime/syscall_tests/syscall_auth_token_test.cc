@@ -668,11 +668,8 @@ TEST_F(SyscallAuthTokenExpiryTest, MintAuthTokenExpiryBoundary)
   ASSERT_TRUE(res.is_root_success());
   ASSERT_EQ(handler.try_commit_transaction()(), ExecResult::ExecResultOK);
 }
-// MintAuthToken bytes that fail x23 deserialization (not a serialized
-// AuthTokenNode) are rejected as kInvalidSyscallInput -- the XdrException
-// catch arm. Every other mint in the suite serializes a valid node, so this
-// is the only pin on the malformed-bytes arm. A valid mint afterwards
-// proves the handler survives the rejected call.
+// Malformed token bytes are invalid input. A valid mint afterwards proves
+// the handler survives the rejected call.
 TEST_F(SyscallAuthTokenExpiryTest, MintAuthTokenRejectsUndeserializableBytes)
 {
   constexpr ContractAddress kAddr = make_contract_address(0);

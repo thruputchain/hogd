@@ -77,21 +77,17 @@ View::run_view_transaction(StorageSnapshotCache &snapshot_cache,
   // Forwarded tokens arrive serialized; decode them under the chain's depth
   // limit, as MintAuthToken decodes the tokens it mints.
   std::vector<RegisteredAuthToken> forwarded_tokens;
-  try {
-    for (auto const &token : query.forwarded_tokens) {
-      x23::deserialize(
-          &forwarded_tokens.emplace_back(),
-          x23::BufView{token.bytes.data(), token.bytes.size()},
-          size_t{syscall_handler.config_params().max_auth_token_depth});
+  for (auto const &token : query.forwarded_tokens) {
+    if (auto status = x23::try_deserialize(
+            &forwarded_tokens.emplace_back(),
+            x23::BufView{token.bytes.data(), token.bytes.size()},
+            size_t{syscall_handler.config_params().max_auth_token_depth});
+        !status) {
+      ExpectedViewResult result(TransactionViewStatus::InvalidInput);
+      result.error_code() =
+          SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput;
+      co_return result;
     }
-  } catch (x23::XdrException const &) {
-    ExpectedViewResult result(TransactionViewStatus::InvalidInput);
-    result.error_code() =
-        SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput;
-    co_return result;
-  } catch (...) {
-    error("unrecoverable: failed to decode forwarded auth tokens");
-    co_return ExpectedViewResult{TransactionViewStatus::InternalError};
   }
 
   // No expiry_height validation here: a token that expired before the current
