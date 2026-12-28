@@ -46,16 +46,26 @@ public:
   }
   void reset()
   {
+    release([this] { guard_.reset(); });
+  }
+  // Resume the next waiter on [pool] rather than on this stack.
+  void reset_no_yield(x23::ThreadPool &pool)
+  {
+    release([&] { guard_.reset_no_yield(&pool); });
+  }
+
+private:
+  void release(auto unlock)
+  {
     // Capture before unlock: a resumed coroutine may run before unlock returns.
     const double duration = held_ ? held_->elapsed() : 0;
     const bool record = held_.has_value();
     held_.reset();
-    guard_.reset();
+    unlock();
     if (record)
       hold_.record(duration);
   }
 
-private:
   x23::CoroGuard guard_;
   Metrics::Histogram &wait_;
   Metrics::Histogram &hold_;

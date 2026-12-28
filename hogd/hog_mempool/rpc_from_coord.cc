@@ -659,11 +659,9 @@ MempoolCoordinatorRpc::submit_unvetted(ParallelSignedTransactionBatch batch,
         *txs = std::move(admitted_txs);
         MempoolMetrics::instance().accepted_unvetted_tx_count.increment(
             txs->size());
-        // [commit_guard] is a smart pointer that has a [reset()] method just
-        // like [x23::CoroGuard]. clang-tidy prefers that we dereference
-        // [commit_guard] with [*] below rather than write
-        // [commit_guard->reset()], just so that this is more readable.
-        (*commit_guard).reset();
+        // An inline add never leaves this stack, so resuming the next waiter
+        // here would nest one admission per queued submission.
+        commit_guard->reset_no_yield(default_threadpool());
         co_return;
       });
 
@@ -811,11 +809,9 @@ MempoolCoordinatorRpc::schedulercoord_submit_vetted(
                                      batch_bytes);
         MempoolMetrics::instance().accepted_vetted_tx_count.increment(
             txs->size());
-        // [commit_guard] is a smart pointer that has a [reset()] method just
-        // like [x23::CoroGuard]. clang-tidy prefers that we dereference
-        // [commit_guard] with [*] below rather than write
-        // [commit_guard->reset()], just so that this is more readable.
-        (*commit_guard).reset();
+        // An inline add never leaves this stack, so resuming the next waiter
+        // here would nest one admission per queued submission.
+        commit_guard->reset_no_yield(default_threadpool());
         co_return;
       });
 
