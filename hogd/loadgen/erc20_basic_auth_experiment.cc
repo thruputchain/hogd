@@ -12,6 +12,7 @@
 #include "built_contracts/itc_erc20.h"
 #include "built_contracts/simple_wallet_authclaim.h"
 #include "hogd/auth_claim/signature_preimage.h"
+#include "hogd/base/log.h"
 #include "hogd/base/types.h"
 #include "hogd/base/worker_pool.h"
 #include "hogd/base/xdr_util.h"
@@ -303,8 +304,11 @@ ERC20BasicAuthExperimentState::extend_experiment(
   jobs.wait();
 
   LoadgenExtension ret;
-  co_await t_to_parallel_batch(x23::span<const SignedTransaction>(work_txs),
-                               ret.work_txs);
+  if (auto status = co_await t_to_parallel_batch(work_txs, ret.work_txs);
+      !status) {
+    error("failed to encode loadgen transactions: {}", status.error());
+    co_return LoadgenError{LoadgenRPCError::kLoadgenRPCErrorInvalidConfig};
+  }
   co_return ret;
 }
 

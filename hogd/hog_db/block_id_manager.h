@@ -21,7 +21,7 @@ public:
   void log_block_commit(BlockID block_id);
   void log_block_abandon(BlockID block_id);
 
-  inline static bool throw_on_error_ = false;
+  inline static bool panic_on_error_ = false;
 
 private:
   enum class BlockIDState { kOpened, kClosed, kAbandoned };

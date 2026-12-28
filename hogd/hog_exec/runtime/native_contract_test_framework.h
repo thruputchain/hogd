@@ -194,7 +194,7 @@ public:
     if (logging_enabled) {
       enable_logging();
     }
-    BlockIDStateManager::throw_on_error_ = true;
+    BlockIDStateManager::panic_on_error_ = true;
     initialize(mode, empty_genesis, genesis_cost_model, genesis_network_config,
                db_max_message_size);
     if (logging_enabled) {

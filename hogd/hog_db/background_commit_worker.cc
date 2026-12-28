@@ -51,13 +51,6 @@ struct TransferChunkView {
   ChunkItems<Delta> deltas;
 };
 
-size_t
-xdr_size(const TransferChunkView &view)
-{
-  return x23::xdr_size(view.block) + x23::xdr_size(view.chunk_index) +
-         x23::xdr_size(view.chunk_count) + xdr_size(view.deltas);
-}
-
 void
 xdr_serialize(auto &serializer, const TransferChunkView &view)
 {
@@ -77,7 +70,7 @@ namespace hogd {
 namespace {
 // Issues one chunk of [block_height]'s run. The record is serialized from
 // [deltas] in place, before the call first suspends.
-x23::Async<void>
+[[nodiscard]] x23::Async<x23::XdrStatus<void>>
 send_transfer_chunk(BackgroundCommitWorker::sched_db_client_t *sched_db_client,
                     BlockHeight block_height, ChunkPosition position,
                     ChunkItems<Delta> deltas)
@@ -86,7 +79,8 @@ send_transfer_chunk(BackgroundCommitWorker::sched_db_client_t *sched_db_client,
                                .chunk_index = position.index,
                                .chunk_count = position.count,
                                .deltas = deltas};
-  co_await sched_db_client->scheddb_native_tokens_transferred_chunk(view);
+  return SchedDb1::try_client{sched_db_client->__send_call}
+      .scheddb_native_tokens_transferred_chunk(view);
 }
 
 // Sends a committed block's balance deltas to the scheduler as a run of

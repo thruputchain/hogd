@@ -18,6 +18,8 @@
 #include "hogd/base/os.h"
 #include "hogd/base/types.h"
 #include "x23/async.h"
+#include "x23/cleanup.h"
+#include "x23/serialize.h"
 
 namespace hogd {
 
@@ -40,7 +42,7 @@ concept parts_of =
 // chunk, so an empty message makes one call with no items. The sender views
 // the parts rather than owning them, so they must outlive the send and one
 // message's parts can feed a sender per subscriber. [call](ChunkPosition,
-// ChunkItems<T>) returns the x23::Async<void> that issues one chunk's call. It
+// ChunkItems<T>) returns Async<XdrStatus<void>>. It
 // runs on pool threads, several at a time, and its items are spans into the
 // parts, valid until that Async resolves, so a call serializes them in place.
 template<typename T, typename Call> class ChunkRunSender {
@@ -68,38 +70,66 @@ public:
 
   // Issues every chunk's call from coroutines on the thread pool, at most
   // [max_in_flight] at once. Resolves once every call has replied, or fails
-  // with a call's exception once the other calls in flight have settled. A
+  // with a call's error once the other calls in flight have settled. A
   // failure stops the workers from taking further chunks; a chunk a worker had
   // already started still goes out. A run is sent once, and the sender must
   // outlive the returned Async.
-  x23::Async<void> send(size_t max_in_flight = available_parallelism())
+  [[nodiscard]] x23::Async<x23::XdrStatus<void>>
+  try_send(size_t max_in_flight = available_parallelism())
   {
     CHECK_GT(max_in_flight, 0UL);
     CHECK_EQ(next_chunk_.load(std::memory_order_relaxed), 0UL);
     const size_t worker_count = std::min(chunk_count_, max_in_flight);
-    std::vector<x23::Async<void>> workers;
+    std::vector<x23::Async<x23::XdrStatus<void>>> workers;
     workers.reserve(worker_count);
+    x23::XdrStatus<void> result;
+#ifdef __cpp_exceptions
     std::exception_ptr failure;
     try {
+#endif
       for (size_t i = 0; i < worker_count; ++i) {
         workers.push_back(worker());
       }
+#ifdef __cpp_exceptions
     } catch (...) {
       // A worker frame failed to allocate; drain the ones already running.
       failure = std::current_exception();
       failed_.store(true, std::memory_order_relaxed);
     }
-    for (x23::Async<void> &worker : workers) {
+#endif
+    for (auto &worker : workers) {
+#ifdef __cpp_exceptions
       try {
-        co_await worker;
+#endif
+        auto status = co_await worker;
+        if (result && !status) {
+          result = status;
+        }
+#ifdef __cpp_exceptions
       } catch (...) {
         if (!failure) {
           failure = std::current_exception();
         }
       }
+#endif
     }
+#ifdef __cpp_exceptions
     if (failure) {
       std::rethrow_exception(failure);
+    }
+#endif
+    co_return result;
+  }
+
+  [[nodiscard]] x23::Async<void>
+  send(size_t max_in_flight = available_parallelism())
+  {
+    if (auto status = co_await try_send(max_in_flight); !status) {
+#ifdef __cpp_exceptions
+      throw x23::XdrBadInput("{}", status.error());
+#else
+      x23::panic("ChunkRunSender::send: {}", status.error());
+#endif
     }
   }
 
@@ -109,9 +139,10 @@ private:
   // failed. A reply resumes this coroutine on the thread that read it, a
   // connection's reader, so it hops back to the pool before every chunk:
   // serializing there would stall every other reply on that connection. A
-  // call's exception is the worker's result.
-  x23::Async<void> worker()
+  // call's error is the worker's result.
+  x23::Async<x23::XdrStatus<void>> worker()
   {
+    x23::Defer fail{[this] { failed_.store(true, std::memory_order_relaxed); }};
     for (size_t index = next_chunk_.fetch_add(1, std::memory_order_relaxed);
          index < chunk_count_ && !failed_.load(std::memory_order_relaxed);
          index = next_chunk_.fetch_add(1, std::memory_order_relaxed)) {
@@ -120,13 +151,13 @@ private:
       const ChunkPosition position{.index = static_cast<std::uint32_t>(index),
                                    .count = static_cast<std::uint32_t>(
                                        chunk_count_)};
-      try {
-        co_await call_(position, ChunkItems<T>(pieces));
-      } catch (...) {
-        failed_.store(true, std::memory_order_relaxed);
-        throw;
+      if (auto status = co_await call_(position, ChunkItems<T>(pieces));
+          !status) {
+        co_return status;
       }
     }
+    fail.release();
+    co_return x23::XdrStatus<void>{};
   }
 
   // The pieces of the parts that hold chunk [index]'s items: the items at
