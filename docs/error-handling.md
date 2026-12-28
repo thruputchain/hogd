@@ -33,8 +33,8 @@ between processes when one of them stops.
    place that knows the cause. Code that only passes it on does not log it.
 6. **Mark failure branches `[[unlikely]]`** when they mean a fault rather than
    an ordinary outcome.
-7. **Hold a `PerThreadARC` reference in a `Ref`**, so that a path which forgets
-   to release it stops the process instead of leaking the block.
+7. **Hold a `PerThreadARC` reference in a `PerThreadARCRef`**, so that a path
+   which forgets to release it stops the process instead of leaking the block.
 
 ## What Each System Error Means
 
