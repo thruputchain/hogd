@@ -59,6 +59,22 @@ struct SuspendedServer : Server<std::type_identity_t> {
   }
 };
 
+struct RefServer : Server<std::type_identity_t> {
+  XdrStatus<void> void_result_;
+  XdrStatus<Data> value_result_;
+
+  const XdrStatus<void> &null()
+  {
+    void_result_ = Server::null();
+    return void_result_;
+  }
+  const XdrStatus<Data> &echo(Data data)
+  {
+    value_result_ = Server::echo(std::move(data));
+    return value_result_;
+  }
+};
+
 static_assert(
     is_blank_rpc_v1<Server<std::type_identity_t> *, std::type_identity_t>);
 static_assert(is_blank_rpc_v1<Server<MaybeAsync> *, MaybeAsync>);
@@ -145,10 +161,14 @@ TEST(RpcDispatchStatus, SyncReadyAndSuspendedHandlers)
   check_dispatch<RpcDispatcher>(ready);
   SuspendedServer suspended;
   check_dispatch<RpcDispatcher>(suspended);
+  RefServer ref;
+  check_dispatch<RpcDispatcher>(ref);
 }
 
 TEST(RpcDispatchStatus, SynchronousDispatcher)
 {
   Server<std::type_identity_t> server;
   check_dispatch<SRpcDispatcher>(server);
+  RefServer ref;
+  check_dispatch<SRpcDispatcher>(ref);
 }

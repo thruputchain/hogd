@@ -207,7 +207,8 @@ private:
       msg_set_reply_stat(&rmsg, SUCCESS);
 
       if constexpr (!is_awaitable<dispatch_t>) {
-        if constexpr (std::same_as<dispatch_t, XdrStatus<return_type>>) {
+        if constexpr (std::same_as<std::remove_cvref_t<dispatch_t>,
+                                   XdrStatus<return_type>>) {
           return checked_result(rmsg, dispatch(std::move(args)));
         }
         else if constexpr (returns_void) {
