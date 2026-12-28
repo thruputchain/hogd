@@ -131,6 +131,14 @@ public:
     return bytes_in_ - bytes_out_.load(std::memory_order_acquire);
   }
 
+  // draining returns true while buffers are queued and the writer thread, which
+  // stops on an I/O error, will still write and free them.
+  bool draining()
+  {
+    std::scoped_lock guard(to_disk_lock_);
+    return !io_error_ && bytes_in_ > bytes_out_.load(std::memory_order_acquire);
+  }
+
   // Returns the last successful sync's stats if collection was enabled.
   std::optional<SyncStats> last_sync_stats()
   {

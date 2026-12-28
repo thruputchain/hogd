@@ -629,6 +629,47 @@ TEST(DiskWriterTest, SyncStatsEarlyLoglets)
   EXPECT_EQ(st.loglets_synced, 0U);
 }
 
+// A writer is draining while it has queued buffers it can still write, which
+// stops when an I/O error ends its thread.
+TEST(DiskWriterTest, DrainingStopsOnIOError)
+{
+  ErrnoStatus<Directory> dir = Directory::open_temporary();
+  ASSERT_TRUE(static_cast<bool>(dir));
+  std::unique_ptr<LogletAllocator> la =
+      LogletAllocator::create(16 * kLogletRegionSize, kCompactionThreads,
+                              [] {});
+  std::vector<std::byte> key(2048);
+  auto write = [&key](DiskWriter &dw, int records) {
+    for (int i = 0; i < records; ++i) {
+      std::ranges::copy(byte_view(static_cast<uint64_t>(i)), key.begin());
+      ASSERT_TRUE(static_cast<bool>(dw.write_record(0).remove(key)));
+    }
+  };
+
+  // The writer thread waits in the observer after creating its file, so the
+  // full loglet these records queue stays queued until it is released.
+  std::latch release{1};
+  DiskWriter dw(*la, *dir, 0, [&release] { release.wait(); });
+  dw.init(0, "{}.log", std::numeric_limits<size_t>::max());
+  write(dw, 2'500);
+  EXPECT_TRUE(dw.draining());
+  release.count_down();
+  for (int i = 0; i < 10'000 && dw.bytes_buffered() > 0; ++i)
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  EXPECT_EQ(dw.bytes_buffered(), 0U);
+  EXPECT_FALSE(dw.draining());
+
+  // This writer cannot create its file, so its thread stops at once.
+  DiskWriter failed(*la, *dir, 0);
+  failed.init(0, "missing/{}.log", std::numeric_limits<size_t>::max());
+  write(failed, 1);
+  DBStatus<uint64_t> lsn = failed.sync();
+  ASSERT_FALSE(lsn);
+  EXPECT_EQ(lsn.error().code(), DBCode::kIO);
+  EXPECT_GT(failed.bytes_buffered(), 0U);
+  EXPECT_FALSE(failed.draining());
+}
+
 TEST_F(DatabaseTest, SyncAndLoad)
 {
   // make changes to items.
