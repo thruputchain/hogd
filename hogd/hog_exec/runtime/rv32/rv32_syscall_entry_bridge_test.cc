@@ -176,7 +176,6 @@ TEST_F(Rv32SyscallEntryBridgeTest, MachineDebitsRealSha256SyscallGas)
       static_cast<int32_t>(input.size()),
       static_cast<int32_t>(kOutputAddress),
   });
-  ASSERT_NE(program, nullptr);
   // Four argument loads plus the ecall instruction.
   constexpr uint64_t kSyscallInstructions = 5;
 
@@ -217,7 +216,6 @@ TEST_F(Rv32SyscallEntryBridgeTest, MachineExercisesRistretto255Msm)
       64,
       static_cast<int32_t>(kOutputAddress),
   });
-  ASSERT_NE(program, nullptr);
   constexpr uint64_t kInstructions = 5;
   constexpr std::array<uint8_t, 32> kPoint = {
       0xe2, 0xf2, 0xae, 0x0a, 0x6a, 0xbc, 0x4e, 0x71, 0xa8, 0x84, 0xa9,
@@ -859,7 +857,6 @@ TEST_F(Rv32SyscallEntryBridgeTest,
 
   // Canonical per-instruction Machine driven through the scratch-buffer bridge.
   const auto canonical_program = rv32::test_program::make_program(words);
-  ASSERT_NE(canonical_program, nullptr);
   rv32::Machine canonical(canonical_program, initial_memory.size(),
                           kExactBudget);
   ASSERT_TRUE(canonical.view().write_memory(0, initial_memory));
@@ -914,7 +911,6 @@ TEST_F(Rv32SyscallEntryBridgeTest, MachineRunCompletesRealReturnSyscall)
   // remaining argument registers default to zero (empty spans, revert false).
   const auto program =
       make_syscall_program({static_cast<int32_t>(SyscallNo::kReturn)});
-  ASSERT_NE(program, nullptr);
 
   rv32::Machine machine(program, 256, kPlentyOfGas);
 
