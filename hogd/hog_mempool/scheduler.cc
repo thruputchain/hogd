@@ -756,6 +756,8 @@ Scheduler::add_txs_helper(const SignedTransaction &tx,
         (*tx_ptr)->signed_tx_hash == signed_tx_hash) {
       return false;
     }
+    // When a second signed encoding arrives, start the set with the first
+    // encoding's hash. We add each incoming hash below.
     if (!(*tx_ptr)->signed_tx_hashes) {
       auto hashes = std::make_shared<TxValue::SignedHashes>();
       hashes->insert((*tx_ptr)->signed_tx_hash);
