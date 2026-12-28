@@ -33,9 +33,8 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND WITH_JEMALLOC
   get_directory_property(jemalloc_library DIRECTORY "${PROJECT_SOURCE_DIR}/external/rocksdb"
                          DEFINITION JeMalloc_LIBRARIES)
   get_filename_component(jemalloc_dir "${jemalloc_library}" DIRECTORY)
-  # Prefer a static archive next to the library RocksDB found. Some distros
-  # (e.g. Arch, which the cluster CI image uses) ship only the shared library;
-  # link that instead of naming an archive that does not exist.
+  # Prefer a static archive next to RocksDB's jemalloc, else link that library
+  # itself (Arch, used by the cluster CI image, ships only the shared one).
   set(jemalloc_archive "${jemalloc_library}")
   foreach(candidate libjemalloc_pic.a libjemalloc.a)
     if(jemalloc_dir AND EXISTS "${jemalloc_dir}/${candidate}")
