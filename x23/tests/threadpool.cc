@@ -347,10 +347,8 @@ void
 run_bursts(bool batch, unsigned rounds, bool vary_gap = false)
 {
 #if HAVE_SCHED_SETAFFINITY
-  // Park all workers on the submitting LLC. Workers parked indefinitely
-  // on other queues aren't expected to steal a burst from this one.
-  // Pinning is optional on this host (as in affinity.cc): skip rather than
-  // fail when the sandbox denies it.
+  // Park workers on the submitting LLC; pinning is optional here, so skip
+  // rather than fail.
   const bool pin = llc_map->nbuckets() > 1;
   CpuSet saved;
   if (pin) {

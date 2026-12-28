@@ -160,9 +160,8 @@ ThreadPool::unlock_and_wake(QPtr &lq, size_t added)
     wakes = queued > ready ? std::min(wakes, queued - ready) : 0;
     lq->signalled += wakes;
   }
-  // Signal after unlocking, one notify_one per reservation. A broadcast
-  // here would be unbounded: by the time it runs, other workers may have
-  // drained the jobs and parked again.
+  // Signal after unlocking, one notify_one per reservation: a broadcast
+  // could wake workers whose jobs are already gone.
   auto &nonempty = lq->nonempty;
   lq.reset();
   for (size_t i = 0; i < wakes; ++i)
