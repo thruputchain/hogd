@@ -1707,13 +1707,9 @@ MempoolCoordinatorRpc::schedulercoord_propose_block(BlockID parent_id,
         SchedulerProposalOutcome::SchedulerProposalError);
   }
   if (nominated_block_cache_.block_id) {
-    // A retry of the identical request (same parent, proposer and timepoint)
-    // gets the block this node already nominated, so a lost reply does not
-    // wedge a node that has no other validator to abandon the nomination.
-    // Anything else, including a reply not fully built, keeps the old answer
-    // until a commit clears the nomination. The proposer matters because peers
-    // fetch missing block data from it; the timepoint because a caller asking
-    // for a new time must not get a block executed at another.
+    // An identical retry (same parent, proposer and timepoint) replays the
+    // cached nomination until a commit clears it, so a lost reply does not
+    // wedge a lone validator. Anything else is refused.
     const SchedulerProposalResult &cached =
         nominated_block_cache_.proposal_result;
     if (cached.outcome() != SchedulerProposalOutcome::SchedulerProposalOK ||
