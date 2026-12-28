@@ -10,6 +10,7 @@
 #include <thread>
 
 #include "hogd/hog_indexer/shared.h"
+#include "indexer.hh"
 
 namespace hogd {
 
@@ -47,6 +48,8 @@ public:
 
 private:
   void run(const std::stop_token &stop);
+  // Moves the block out of [pulled], leaving its origin.
+  static IndexerCommittedBlock decode_block(EventIndexerPulledBlock &pulled);
   bool connect_once();
   bool pull_tx_failures(event_indexer_client_t &client);
   bool initialize_origin_if_needed(const IndexerOutboxOrigin &origin);

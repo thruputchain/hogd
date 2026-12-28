@@ -19,9 +19,11 @@
 #include "hogd/xdr/indexer_payload_validation.h"
 #include "hogd/xdr/protocol_token.h"
 #include "indexer.hh"
+#include "outbound_queue.hh"
 #include "types.hh"
 #include "x23/async.h"
 #include "x23/corosync.h"
+#include "x23/vec.h"
 
 namespace hogd {
 
@@ -83,7 +85,10 @@ struct IndexerOutboxCanonicalBoundary {
 
 struct IndexerOutboxLoadedCommittedRecord {
   IndexerOutboxCommittedRecordInfo info;
-  IndexerOutboxCommittedPayload payload;
+  IndexerOutboxCommittedStoredPayload stored;
+  // The bytes of the block's events file.
+  x23::Buf events_file;
+  OutboundMessageBatch outbound_messages;
 };
 
 // Generated XDR members confuse clang-tidy's exception propagation.
@@ -114,9 +119,10 @@ void fail_next_indexer_outbox_operation_for_test(IndexerOutboxFaultPoint point);
 IndexerOutboxStatus<size_t>
 indexer_outbox_file_size_for_payload(size_t payload_size);
 IndexerOutboxStatus<void> validate_indexer_outbox_file_size(size_t file_size);
-IndexerOutboxStatus<size_t> indexer_event_pull_rpc_record_size_for_parts(
-    size_t consensus_value_xdr_size, size_t event_logs_xdr_size,
-    size_t tx_bodies_xdr_size, size_t outbound_messages_xdr_size);
+IndexerOutboxStatus<size_t>
+indexer_event_pull_rpc_record_size_for_parts(size_t consensus_value_xdr_size,
+                                             size_t events_file_size,
+                                             size_t outbound_messages_xdr_size);
 
 // The outbox directory is private, operator-owned state. open() requires an
 // existing 0700 directory. open_or_create_in() creates indexer-outbox beneath
@@ -198,6 +204,8 @@ public:
   load_outbound_file(const EventsHash &event_root) const;
   x23::Async<IndexerOutboxStatus<IndexerOutboxCommittedPayload>>
   load_committed(BlockHeight block_height) const;
+  // Leaves the event pairs encoded: damage to a file this process has
+  // established surfaces where they are decoded.
   x23::Async<IndexerOutboxStatus<IndexerOutboxLoadedCommittedRecord>>
   load_committed_record(BlockHeight block_height,
                         const ProtocolCommit &expected_protocol) const;
@@ -307,7 +315,7 @@ private:
                           const IndexerOutboxRecordHeader &header) const;
   IndexerOutboxStatus<bool> has_regular_file(std::string_view filename) const;
   // The whole of [name] in the events directory, bounded by the replay limit.
-  IndexerOutboxStatus<std::vector<uint8_t>>
+  IndexerOutboxStatus<x23::Buf>
   read_payload_file(const std::string &name) const;
   // Writes [bytes] durably as [name] in the events directory unless a file
   // already has that name.
@@ -315,11 +323,13 @@ private:
   publish_payload_file(const std::string &name,
                        std::span<const uint8_t> bytes) const;
   // Reads <event_root>.events and <event_root>.outbound from the events
-  // directory and reassembles the full committed payload the stored record
-  // references.
-  IndexerOutboxStatus<IndexerOutboxCommittedPayload>
-  assemble_committed_payload(const IndexerOutboxRecordHeader &header,
-                             std::span<const uint8_t> stored_bytes) const;
+  // directory, without decoding the event pairs.
+  IndexerOutboxStatus<IndexerOutboxLoadedCommittedRecord>
+  read_committed_record_files(const IndexerOutboxRecordHeader &header,
+                              std::span<const uint8_t> stored_bytes) const;
+  // Decodes a loaded record's event pairs.
+  static IndexerOutboxStatus<IndexerOutboxCommittedPayload>
+  decode_committed_payload(const IndexerOutboxLoadedCommittedRecord &record);
   // Publishes the payload's pairs as <event_root>.events if that file does not
   // already exist, first writer wins. The production commit path streamed the
   // file at close, so this is a stat; synthetic publishers get the file
@@ -375,7 +385,7 @@ private:
   mutable std::optional<CommittedAppendCache> committed_append_cache_;
   // Event roots whose files this process has established: streamed by one of
   // its own blocks, validated in full at promotion, or recomputed once on
-  // first load. A load of an established file is a parse and nothing more;
+  // first load. A load of an established file does not decode its pairs;
   // a file first seen after a restart gets the full root recomputation once.
   // Guarded by committed_publication_lock_.
   mutable std::unordered_set<SHA256Hash, SipHash24Hasher>

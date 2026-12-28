@@ -3,8 +3,9 @@
 #include <utility>
 
 #include "db_conflict.hh"
-#include "event.hh"
+#include "event_rpc.hh"
 #include "hogd/base/log.h"
+#include "hogd/xdr/event_pair_codec.h"
 #include "outbound_queue.hh"
 #include "rpc_types.hh"
 #include "transaction.hh"
@@ -55,10 +56,13 @@ EventExecRpc::eventexecutor_close_block(BlockID block_id)
 x23::MaybeAsync<RPCError>
 EventExecRpc::eventexecutor_emit_event(BlockID block_id,
                                        TransactionID /*unused*/,
-                                       const TxEventLog &event_log,
-                                       const ProposedTransaction &proposed_tx,
+                                       const EncodedTxEvent &event,
                                        const OutboundMessageBatch &outbound)
 {
+  if (!EventPairCodec::lengths_fit(event)) {
+    error("eventexecutor_emit_event: block_id={} lengths do not fit", block_id);
+    return RPCError::kRPCUnrecoverable;
+  }
   auto context = ctx_.get_context(block_id);
   if (!context) {
     return RPCError::kRPCBadBlockID;
@@ -67,7 +71,7 @@ EventExecRpc::eventexecutor_emit_event(BlockID block_id,
   // The body is accumulated alongside the event log and forwarded to the
   // indexer when it pulls the durable committed record. add_event() is done
   // with its arguments by the time it returns, whichever arm it returns.
-  auto added = context->add_event(event_log, proposed_tx, outbound);
+  auto added = context->add_event(event, outbound);
   if (!added.has_value()) [[unlikely]] {
     // `this auto` puts the closure, captures and all, in the coroutine frame.
     // Sigh: noexcept, or a failed frame alloc would destroy a live Async.

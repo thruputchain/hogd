@@ -24,6 +24,7 @@
 #include "hogd/crypto/crypto.h"
 #include "hogd/hog_event/utilities.h"
 #include "hogd/init.h"
+#include "hogd/xdr/event_pair_codec.h"
 #include "outbound_queue.hh"
 #include "rpc_types.hh"
 #include "sched_event.hh"
@@ -170,10 +171,9 @@ event_sender_coro(event_exec_client_t &exec_client, x23::CoroCB<void> &cb,
     for (size_t i = start; i < end; i++) {
       auto event_log = create_fake_event_log(i);
       auto body = create_fake_body(i);
-      auto res =
-          co_await exec_client.eventexecutor_emit_event(block_number, i,
-                                                        event_log, body,
-                                                        OutboundMessageBatch{});
+      auto res = co_await exec_client.eventexecutor_emit_event(
+          block_number, i, EventPairCodec::encode(event_log, body),
+          OutboundMessageBatch{});
       if (res != RPCError::kRPCNone) {
         panic("Failed to emit event {}: error code {}", i,
               static_cast<int>(res));

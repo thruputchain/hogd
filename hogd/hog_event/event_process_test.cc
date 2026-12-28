@@ -93,9 +93,8 @@ progress_at(const EventIndexerPulledBlock &pulled)
   IndexerProgress progress(IndexerProgressState::IndexerProgressInitialized);
   progress.initialized() = {
       .origin = pulled.origin,
-      .contiguous_height =
-          pulled.block.payload.consensus_value.proposal_header.block_height,
-      .last_consensus_hash = pulled.block.identity.consensus_hash,
+      .contiguous_height = pulled.consensus_value.proposal_header.block_height,
+      .last_consensus_hash = pulled.identity.consensus_hash,
   };
   return progress;
 }
@@ -337,7 +336,7 @@ TEST(HogEventProcess, RecoversCommittedOutboxAfterUncleanKill)
           pull_committed_block(indexer, uninitialized_pull());
       ASSERT_EQ(pulled.outcome(),
                 EventIndexerPullOutcome::EventIndexerPullBlock);
-      EXPECT_EQ(pulled.pulled_block().block.payload.consensus_value, block_one);
+      EXPECT_EQ(pulled.pulled_block().consensus_value, block_one);
     }
 
     registration.publish_event_canonical_tip(
@@ -376,7 +375,7 @@ TEST(HogEventProcess, RecoversCommittedOutboxAfterUncleanKill)
   EventIndexerPullResult first =
       indexer.event_indexer_pull_next(uninitialized_pull())();
   ASSERT_EQ(first.outcome(), EventIndexerPullOutcome::EventIndexerPullBlock);
-  EXPECT_EQ(first.pulled_block().block.payload.consensus_value, block_one);
+  EXPECT_EQ(first.pulled_block().consensus_value, block_one);
 
   event_sched_client sched = connect_event_sched(event_mempool_port);
   ConsensusValue block_two =
@@ -386,7 +385,7 @@ TEST(HogEventProcess, RecoversCommittedOutboxAfterUncleanKill)
                                            progress_at(first.pulled_block())};
   EventIndexerPullResult second = pull_committed_block(indexer, next_request);
   ASSERT_EQ(second.outcome(), EventIndexerPullOutcome::EventIndexerPullBlock);
-  EXPECT_EQ(second.pulled_block().block.payload.consensus_value, block_two);
+  EXPECT_EQ(second.pulled_block().consensus_value, block_two);
 
   ASSERT_TRUE(restarted->kill_unclean());
 }

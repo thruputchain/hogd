@@ -10,8 +10,10 @@
 #include "event.hh"
 #include "event_rpc.hh"
 #include "hogd/base/coropoll.h"
+#include "hogd/base/log.h"
 #include "hogd/base/rpc_server.h"
 #include "hogd/base/types.h"
+#include "hogd/xdr/event_pair_codec.h"
 #include "outbound_queue.hh"
 #include "rpc_types.hh"
 #include "transaction.hh"
@@ -148,11 +150,15 @@ struct TestEventAggregatorExecRpc {
 
   x23::Async<RPCError>
   eventexecutor_emit_event(BlockID block_id, TransactionID tx_id,
-                           TxEventLog const &event_log,
-                           ProposedTransaction const & /*proposed_tx*/,
+                           EncodedTxEvent const &event,
                            OutboundMessageBatch const &outbound)
   {
-    return event_aggregator_.emit_event(block_id, tx_id, event_log, outbound);
+    auto pairs = EventPairCodec::decode(event.bytes, "emit_event");
+    CHECK(pairs.has_value());
+    CHECK_EQ(pairs->event_logs.size(), 1UL);
+    return event_aggregator_.emit_event(block_id, tx_id,
+                                        std::move(pairs->event_logs[0]),
+                                        outbound);
   }
 
   x23::Async<RPCError> eventexecutor_report_tx_failure(TransactionHash tx_hash,

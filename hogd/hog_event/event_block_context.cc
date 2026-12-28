@@ -26,7 +26,7 @@
 #include <vector>
 #include <version>
 
-#include "event.hh"
+#include "event_rpc.hh"
 #include "hogd/base/coropoll.h"
 #include "hogd/base/io.h"
 #include "hogd/base/log.h"
@@ -34,7 +34,7 @@
 #include "hogd/base/perthread.h"
 #include "hogd/base/types.h"
 #include "hogd/container/merkle/merkle_trie.h"
-#include "indexer_payload_validation.h"
+#include "hogd/xdr/event_pair_codec.h"
 #include "outbound_queue.hh"
 #include "rpc_types.hh"
 #include "transaction.hh"
@@ -131,33 +131,30 @@ EventBlockContext::extract_data()
 }
 
 x23::MaybeAsync<bool>
-EventBlockContext::add_event(const TxEventLog &event,
-                             const ProposedTransaction &body,
+EventBlockContext::add_event(const EncodedTxEvent &event,
                              std::span<const OutboundMessage> outbound)
 {
+  assert(EventPairCodec::lengths_fit(event));
   if (open_executor_handles_.load(std::memory_order_acquire) == 0) {
     return false;
   }
 
-  static PerThread<x23::Buf> serialize_buf;
-  const size_t event_xdr_size =
-      serialize_event_commitment_leaf(*serialize_buf, event,
-                                      body.nondeterministic_proposal_data);
+  // The commitment leaf is the event log, whose tx_hash is the key, followed
+  // by the nondeterministic data: the pair without its SignedTransaction.
+  const std::span<const uint8_t> pair(event.bytes);
+  const auto event_log = pair.first(event.event_log_length);
+  constexpr size_t kKeyBytes = TransactionHash{}.size();
+  static PerThread<x23::Buf> leaf_value;
+  leaf_value->resize_uninitialized(0);
+  leaf_value->append_range(event_log.subspan(kKeyBytes));
+  leaf_value->append_range(
+      pair.subspan(event_log.size() + event.signed_tx_length));
 
-  auto data = std::as_bytes(std::span(*serialize_buf));
-  // The commitment leaf is key || value.
-  assert(data.size() >= 32);
-
-  auto key = data.subspan(0, 32);
-  auto value = data.subspan(32);
-
-  // WARNING: insert must happen BEFORE write_event.  write_event may hand off
-  // to a coroutine that waits, which can resume on a different thread. key and
-  // value are spans into the static PerThread serialize_buf for this thread --
-  // if we waited first, another coroutine on the original thread could
-  // overwrite serialize_buf, leaving key/value pointing at stale or freed
-  // memory.
-  CHECK(trie_->insert(key, value));
+  // WARNING: insert must happen BEFORE write_event, which may hand off to a
+  // coroutine that waits and resumes on another thread, leaving this thread's
+  // leaf_value for another call to overwrite.
+  CHECK(trie_->insert(std::as_bytes(event_log.first(kKeyBytes)),
+                      std::as_bytes(std::span(*leaf_value))));
 
   // Also before write_event: the caller's messages may not outlive this call's
   // return. A message the block already has adds nothing to the tree.
@@ -165,26 +162,17 @@ EventBlockContext::add_event(const TxEventLog &event,
     outbound_tree_->insert(message);
   }
 
-  // Stream the event log and its body to the events file as one pair. The pair
-  // is what the indexer consumes and what restart promotion reads back, so this
-  // one file is the block's whole durable record.
+  // The pair is what the indexer consumes and what restart promotion reads
+  // back, so this one file is the block's whole durable record.
   //
-  // Both halves go out in a single write_event() call. The staging buffer is
-  // only ever flushed between calls, so a flushed chunk always holds whole
-  // pairs -- which is what keeps each body associated with its event even
-  // though chunks from different threads interleave in the file (#2826).
+  // It goes out in a single write_event() call. The staging buffer is only
+  // ever flushed between calls, so a flushed chunk always holds whole pairs,
+  // which is what keeps each body associated with its event even though chunks
+  // from different threads interleave in the file (#2826).
   //
-  // The event half costs nothing to produce: serialize_buf already holds its
-  // canonical encoding. The body is encoded once, here, rather than again when
-  // the block closes.
-  static PerThread<x23::Buf> pair_buf;
-  pair_buf->resize_uninitialized(0);
-  pair_buf->append_range(std::span(*serialize_buf).first(event_xdr_size));
-  x23::serialize_to(&*pair_buf, body);
-
-  // write_event() copies pair_buf into this thread's staging buffer before it
-  // returns, so pair_buf is free for reuse whichever arm comes back.
-  auto written = write_event(std::span(*pair_buf));
+  // write_event() copies the pair into this thread's staging buffer before it
+  // returns, so the caller may free it whichever arm comes back.
+  auto written = write_event(pair);
   if (written.has_value()) {
     return true;
   }
@@ -619,45 +607,6 @@ EventBlockContext::await_all_executors_closed()
 }
 
 std::expected<EventBlockPairs, std::string>
-parse_events_file_pairs(std::span<const uint8_t> bytes, std::string_view name)
-{
-  // The file is a flat run of [TxEventLog][ProposedTransaction] pairs.
-  // Each decoder reports how many bytes it consumed.
-  EventBlockPairs pairs;
-  size_t offset = 0;
-  while (offset < bytes.size()) {
-    TxEventLog event;
-    ProposedTransaction body;
-    auto used = x23::try_deserialize_from(
-        &event, x23::BufViewEnd(x23::BufView(bytes.data() + offset,
-                                             bytes.size() - offset)));
-    if (!used) [[unlikely]] {
-      return std::unexpected(
-          std::format("malformed events file {}: {}", name, used.error()));
-    }
-    offset += *used;
-    if (offset >= bytes.size()) {
-      return std::unexpected(
-          std::format("events file {} ends with an event log that has no "
-                      "transaction body",
-                      name));
-    }
-    used = x23::try_deserialize_from(&body,
-                                     x23::BufViewEnd(
-                                         x23::BufView(bytes.data() + offset,
-                                                      bytes.size() - offset)));
-    if (!used) [[unlikely]] {
-      return std::unexpected(
-          std::format("malformed events file {}: {}", name, used.error()));
-    }
-    offset += *used;
-    pairs.event_logs.push_back(std::move(event));
-    pairs.tx_bodies.push_back(std::move(body));
-  }
-  return pairs;
-}
-
-std::expected<EventBlockPairs, std::string>
 read_final_events_file(std::string_view work_directory, SHA256Hash const &hash)
 {
   const std::string name =
@@ -683,7 +632,7 @@ read_final_events_file(std::string_view work_directory, SHA256Hash const &hash)
   if (size > 0 && !file.read(reinterpret_cast<char *>(bytes.data()), size)) {
     return std::unexpected(std::format("failed to read events file {}", name));
   }
-  return parse_events_file_pairs(bytes, name);
+  return EventPairCodec::decode(bytes, name);
 }
 
 } // namespace hogd

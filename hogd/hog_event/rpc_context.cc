@@ -88,12 +88,19 @@ pull_caught_up(const IndexerOutboxOrigin &origin)
 }
 
 EventIndexerPullResult
-pull_block(IndexerOutboxOrigin origin, IndexerCommittedBlock block)
+pull_block(IndexerOutboxOrigin origin,
+           IndexerOutboxLoadedCommittedRecord record)
 {
   EventIndexerPullResult result(EventIndexerPullOutcome::EventIndexerPullBlock);
   result.pulled_block() = EventIndexerPulledBlock{
       .origin = std::move(origin),
-      .block = std::move(block),
+      .format_version = record.stored.format_version,
+      .consensus_value = std::move(record.stored.consensus_value),
+      .events_file = std::move(record.events_file),
+      .outbound_messages = std::move(record.outbound_messages),
+      // Loading the record validated its header's consensus_hash, so preserve
+      // that durable identity instead of hashing the consensus value again.
+      .identity = {.consensus_hash = std::move(record.info.consensus_hash)},
   };
   return result;
 }
@@ -1284,17 +1291,6 @@ EventRPCContext::pull_indexer_next(const EventIndexerPullRequest &request,
     co_return pull_failure(EventIndexerPullInternalFailure,
                            "pullable durable outbox identity is invalid");
   }
-  // The loaded record validated the header's consensus_hash, and the store
-  // has established the file's roots -- when it published or promoted the
-  // record, or once on this process's first load -- so preserve that durable
-  // identity instead of hashing the consensus value again.
-  IndexerCommittedBlock block{
-      .payload = std::move(loaded->payload),
-      .identity =
-          IndexerCommittedBlockIdentity{
-              .consensus_hash = loaded->info.consensus_hash,
-          },
-  };
 
   {
     x23::CoroGuard guard;
@@ -1307,7 +1303,7 @@ EventRPCContext::pull_indexer_next(const EventIndexerPullRequest &request,
                              "event outbox state changed during pull");
     }
   }
-  co_return pull_block(std::move(response_origin), std::move(block));
+  co_return pull_block(std::move(response_origin), std::move(*loaded));
 }
 
 void

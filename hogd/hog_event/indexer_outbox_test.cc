@@ -34,6 +34,7 @@
 #include "hogd/hog_event/event_block_context.h"
 #include "hogd/hog_event/indexer_outbox.h"
 #include "hogd/version.h"
+#include "hogd/xdr/event_pair_codec.h"
 #include "hogd/xdr/protocol_token.h"
 #include "indexer.hh"
 #include "indexer_payload_validation.h"
@@ -599,7 +600,7 @@ TEST_F(IndexerOutboxTest, RecognizedNamespaceIncludesCandidatesAndOrigins)
 
 // A committed file's roots are recomputed once per process, and only by a
 // store that did not establish the file itself. The store that published it
-// trusts it for the life of the process: a load is a parse and nothing more.
+// trusts it for the life of the process.
 // A store opened afterwards recomputes on its first load and refuses a file
 // whose pairs no longer match the header.
 TEST_F(IndexerOutboxTest, RootsAreRecomputedOncePerProcessForUnestablishedFiles)
@@ -1750,36 +1751,36 @@ TEST_F(IndexerOutboxTest,
   OutboundTree tree;
   tree.insert(payload.outbound_messages[0]);
   payload.consensus_value.proposal_header.outbound_hash = tree.root_hash(1);
-  IndexerCommittedBlock block = *make_indexer_committed_block(payload);
+  const x23::Buf events_file =
+      x23::serialize(payload.event_logs[0], payload.tx_bodies[0]);
   IndexerOutboxOrigin origin{.protocol = version::kHogdProtocol(),
                              .first_height = 1};
   EventIndexerPullResult result(EventIndexerPullOutcome::EventIndexerPullBlock);
   result.pulled_block() = {
       .origin = std::move(origin),
-      .block = std::move(block),
+      .format_version = payload.format_version,
+      .consensus_value = payload.consensus_value,
+      .events_file = {std::from_range, events_file},
+      .outbound_messages = payload.outbound_messages,
   };
   x23::rpc_msg reply{};
   x23::msg_set_reply_stat(&reply, x23::accept_stat::SUCCESS);
   x23::Buf actual_record;
   ASSERT_TRUE(x23::try_make_record_to(&actual_record, reply, result));
   auto measured = indexer_event_pull_rpc_record_size_for_parts(
-      x23::xdr_size(payload.consensus_value), x23::xdr_size(payload.event_logs),
-      x23::xdr_size(payload.tx_bodies),
+      x23::xdr_size(payload.consensus_value), events_file.size(),
       x23::xdr_size(payload.outbound_messages));
   ASSERT_TRUE(measured.has_value()) << measured.error();
   EXPECT_EQ(*measured, actual_record.size());
 
-  const size_t fixed =
-      *indexer_event_pull_rpc_record_size_for_parts(0, 0, 0, 0);
+  const size_t fixed = *indexer_event_pull_rpc_record_size_for_parts(0, 0, 0);
   const size_t large_event_bytes = kMaxIndexerEventPullRpcRecordBytes - fixed;
   auto max_minus_one =
-      indexer_event_pull_rpc_record_size_for_parts(0, large_event_bytes - 1, 0,
-                                                   0);
+      indexer_event_pull_rpc_record_size_for_parts(0, large_event_bytes - 1, 0);
   auto at_max =
-      indexer_event_pull_rpc_record_size_for_parts(0, large_event_bytes, 0, 0);
+      indexer_event_pull_rpc_record_size_for_parts(0, large_event_bytes, 0);
   auto overflow =
-      indexer_event_pull_rpc_record_size_for_parts(0, large_event_bytes + 1, 0,
-                                                   0);
+      indexer_event_pull_rpc_record_size_for_parts(0, large_event_bytes + 1, 0);
   ASSERT_TRUE(max_minus_one.has_value()) << max_minus_one.error();
   ASSERT_TRUE(at_max.has_value()) << at_max.error();
   EXPECT_EQ(*max_minus_one, kMaxIndexerEventPullRpcRecordBytes - 1);
@@ -1853,8 +1854,8 @@ TEST_F(IndexerOutboxTest, EventRootMatchesEventBlockContext)
       dir_.directory(), 100,
       EventBlockContext::create_events_file(dir_.directory(), 100));
   context.executor_open_block();
-  ASSERT_TRUE(context.add_event(event_a, body_a, {})());
-  ASSERT_TRUE(context.add_event(event_b, body_b, {})());
+  ASSERT_TRUE(context.add_event(EventPairCodec::encode(event_a, body_a), {})());
+  ASSERT_TRUE(context.add_event(EventPairCodec::encode(event_b, body_b), {})());
   context.executor_close_block();
   context.finish_file_write()();
   const SHA256Hash production_root = context.get_root_hash();
@@ -1911,12 +1912,10 @@ TEST_F(IndexerOutboxTest, EventLeafSerializesEventBeforeNondeterministicData)
   ProposedTransaction body = make_body(11);
   TxEventLog event = make_event(body, 0xaa);
   x23::Buf actual;
-  const size_t event_xdr_size =
-      serialize_event_commitment_leaf(actual, event,
-                                      body.nondeterministic_proposal_data);
+  serialize_event_commitment_leaf(actual, event,
+                                  body.nondeterministic_proposal_data);
 
   x23::Buf expected = x23::serialize(event);
-  ASSERT_EQ(event_xdr_size, expected.size());
   x23::serialize_to(&expected, body.nondeterministic_proposal_data);
   EXPECT_EQ(actual, expected);
 }

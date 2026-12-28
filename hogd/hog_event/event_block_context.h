@@ -20,6 +20,7 @@
 
 #include "event.hh"
 #include "event_outbox_internal.hh"
+#include "event_rpc.hh"
 #include "hogd/base/coropoll.h"
 #include "hogd/base/perthread.h"
 #include "hogd/base/string.h"
@@ -28,6 +29,7 @@
 #include "hogd/container/merkle/merkle_trie.h"
 #include "hogd/container/merkle/node.h"
 #include "hogd/container/merkle/outbound_tree.h"
+#include "hogd/xdr/event_pair_codec.h"
 #include "indexer.hh"
 #include "outbound_queue.hh"
 #include "rpc_types.hh"
@@ -82,18 +84,6 @@ struct ReusableEventBlockContextData {
   ReusableEventBlockContextData &
   operator=(ReusableEventBlockContextData const &) = delete;
 };
-
-// The event logs and transaction bodies a block streamed to its events file.
-struct EventBlockPairs {
-  TxEventLogBatch event_logs;
-  ProposedTransactionBatch tx_bodies;
-};
-
-// Parses the byte contents of a finalized events file: a flat sequence of
-// [TxEventLog][ProposedTransaction] pairs with no header or counts. [name] is
-// used in diagnostics only.
-std::expected<EventBlockPairs, std::string>
-parse_events_file_pairs(std::span<const uint8_t> bytes, std::string_view name);
 
 // Reads back a finalized events file, which is a flat sequence of
 // [TxEventLog][ProposedTransaction] pairs.
@@ -231,14 +221,13 @@ public:
   // was not called). Events must only be emitted while an executor handle is
   // held.
   //
-  // Keep [body] paired with its event log for the durable indexer outbox. Its
-  // nondeterministic proposal data, but not its signature wrapper, is hashed
-  // into the consensus event trie.
+  // [event]'s lengths must fit its bytes, which go to the events file as they
+  // are. Its nondeterministic proposal data, but not its signature wrapper, is
+  // hashed into the consensus event trie.
   //
   // [outbound] is the transaction's outbound messages, for the block's
   // outbound tree, which finish_file() writes beside the events file.
-  x23::MaybeAsync<bool> add_event(const TxEventLog &event,
-                                  const ProposedTransaction &body,
+  x23::MaybeAsync<bool> add_event(const EncodedTxEvent &event,
                                   std::span<const OutboundMessage> outbound);
   SHA256Hash get_root_hash();
   // The root of the block's outbound tree (ProposalHeader::outbound_hash):

@@ -11,6 +11,7 @@
 #include "hogd/base/rpc_client.h"
 #include "hogd/base/types.h"
 #include "hogd/hog_exec/common/status.h"
+#include "hogd/xdr/event_pair_codec.h"
 #include "outbound_queue.hh"
 #include "rpc_types.hh"
 #include "transaction.hh"
@@ -84,8 +85,9 @@ EventServerProxy::emit_event(BlockID block_id, TransactionID tx_id,
 {
   RPCError r = RPCError::kRPCNone;
   try {
-    r = co_await client_.eventexecutor_emit_event(block_id, tx_id, tx_event_log,
-                                                  proposed_tx,
+    const EncodedTxEvent event =
+        EventPairCodec::encode(tx_event_log, proposed_tx);
+    r = co_await client_.eventexecutor_emit_event(block_id, tx_id, event,
                                                   outbound_messages);
   } catch (std::exception const &e) {
     // Contain any throw (RPC error or bad_alloc): on this detached coroutine an

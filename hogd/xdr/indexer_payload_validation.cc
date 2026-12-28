@@ -22,16 +22,14 @@
 #include "x23/vec.h"
 
 namespace hogd {
-size_t
+void
 serialize_event_commitment_leaf(
     x23::Buf &buf, const TxEventLog &event,
     const NondeterministicProposalData &nondeterministic_data)
 {
   buf.resize_uninitialized(0);
   x23::serialize_to(&buf, event);
-  const size_t event_xdr_size = buf.size();
   x23::serialize_to(&buf, nondeterministic_data);
-  return event_xdr_size;
 }
 
 IndexerPayloadStatus<IndexerPayloadRoots>
