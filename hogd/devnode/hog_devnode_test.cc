@@ -1,4 +1,5 @@
 #include "hogd/base/base58.h"
+#include "hogd/base/test_support/parallel_batch.h"
 
 #include <fcntl.h>
 #include <poll.h>

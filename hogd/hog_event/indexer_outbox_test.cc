@@ -95,22 +95,28 @@ make_canonical_proposal_txs(const ProposedTransactionBatch &proposal_bodies)
   ProposalTxs proposal_txs;
   const size_t split = std::min<size_t>(2, signed_hashes.size());
   if (split != 0) {
-    append_to_parallel_batch(
-        x23::span<const SignedTransactionHash>(signed_hashes.data(), split),
-        proposal_txs.signed_hash)();
-    append_to_parallel_batch(x23::span<const NondeterministicProposalData>(
-                                 nondeterministic_data.data(), split),
-                             proposal_txs.nondeterministic_data)();
+    CHECK(append_to_parallel_batch(x23::span<const SignedTransactionHash>(
+                                       signed_hashes.data(), split),
+                                   proposal_txs.signed_hash)()
+              .has_value());
+    CHECK(
+        append_to_parallel_batch(x23::span<const NondeterministicProposalData>(
+                                     nondeterministic_data.data(), split),
+                                 proposal_txs.nondeterministic_data)()
+            .has_value());
   }
   if (split != signed_hashes.size()) {
-    append_to_parallel_batch(
-        x23::span<const SignedTransactionHash>(signed_hashes.data() + split,
-                                               signed_hashes.size() - split),
-        proposal_txs.signed_hash)();
-    append_to_parallel_batch(x23::span<const NondeterministicProposalData>(
-                                 nondeterministic_data.data() + split,
-                                 nondeterministic_data.size() - split),
-                             proposal_txs.nondeterministic_data)();
+    CHECK(append_to_parallel_batch(x23::span<const SignedTransactionHash>(
+                                       signed_hashes.data() + split,
+                                       signed_hashes.size() - split),
+                                   proposal_txs.signed_hash)()
+              .has_value());
+    CHECK(
+        append_to_parallel_batch(x23::span<const NondeterministicProposalData>(
+                                     nondeterministic_data.data() + split,
+                                     nondeterministic_data.size() - split),
+                                 proposal_txs.nondeterministic_data)()
+            .has_value());
   }
   return proposal_txs;
 }

@@ -105,12 +105,14 @@ make_proposal_txs(const ProposedTransactionBatch &bodies)
     nondeterministic_data.push_back(body.nondeterministic_proposal_data);
   }
   ProposalTxs proposal_txs;
-  append_to_parallel_batch(x23::span<const SignedTransactionHash>(
-                               signed_hashes),
-                           proposal_txs.signed_hash)();
-  append_to_parallel_batch(x23::span<const NondeterministicProposalData>(
-                               nondeterministic_data),
-                           proposal_txs.nondeterministic_data)();
+  CHECK(append_to_parallel_batch(x23::span<const SignedTransactionHash>(
+                                     signed_hashes),
+                                 proposal_txs.signed_hash)()
+            .has_value());
+  CHECK(append_to_parallel_batch(x23::span<const NondeterministicProposalData>(
+                                     nondeterministic_data),
+                                 proposal_txs.nondeterministic_data)()
+            .has_value());
   return proposal_txs;
 }
 
