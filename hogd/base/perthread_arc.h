@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <exception>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <type_traits>
@@ -49,6 +50,17 @@ public:
   PerThreadARC(Args &&...args) : value_(std::forward<Args>(args)...)
   {}
 
+  // One reference, to be ended with release(). The holder may then have to
+  // destroy the value, so the deleter does not release: it only runs if the
+  // holder never did, on an exception say, and ends the process.
+  struct MustRelease {
+    void operator()(PerThreadARC * /*unused*/) const
+    {
+      panic("PerThreadARC reference was never released");
+    }
+  };
+  using Ref = std::unique_ptr<PerThreadARC, MustRelease>;
+
   T &get(this auto &self) { return self.value_; }
 
   PerThreadARC(PerThreadARC &&other) noexcept = delete;
@@ -83,6 +95,18 @@ public:
     // r > 0 if the refcount was near kInitializedValue, and r < 0 if the
     // refcount was near kShutdownValue.
     return r >= 0;
+  }
+
+  // Null if the value is currently being destroyed.
+  [[nodiscard]] Ref try_acquire()
+  {
+    return Ref(try_acquire_reference() ? this : nullptr);
+  }
+
+  // Returns true if the value should be destroyed.
+  [[nodiscard]] static bool release(Ref ref) noexcept
+  {
+    return ref.release()->release_reference();
   }
 
   // Returns true if the value should be destroyed.

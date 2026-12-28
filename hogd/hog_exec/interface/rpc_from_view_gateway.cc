@@ -197,7 +197,7 @@ ViewGatewayRpc::run_batch_with_retries(ViewGatewayBatchQuery const &query,
     if (shutdown_flag_.load(std::memory_order_relaxed)) {
       co_return ViewGatewayBatchResult(Outcome::ViewGatewayBatchInternalError);
     }
-    auto *state = co_await get_current_view_state();
+    ViewStateRef state = co_await get_current_view_state();
     if (!state) {
       co_return ViewGatewayBatchResult(Outcome::ViewGatewayBatchInternalError);
     }
@@ -227,7 +227,7 @@ ViewGatewayRpc::run_batch_with_retries(ViewGatewayBatchQuery const &query,
       result.outcome(Outcome::ViewGatewayBatchInternalError);
       warn("viewgateway: batch failed: {}", error.what());
     }
-    if (state->release_reference()) {
+    if (PerThreadARC<ViewState>::release(std::move(state))) {
       co_await gc_view_state(id);
     }
     if (result.outcome() != Outcome::ViewGatewayBatchAbandoned) {
@@ -391,15 +391,14 @@ ViewGatewayRpc::probe_refresh_tip()
   panic("unreachable");
 }
 
-// Returns the pinned view state with a reference acquired, or nullptr.
+// Returns a reference to the pinned view state, or null.
 //
 // Holds view_state_lock_ across the HogDb snapshot open/close below, which is
 // exactly why that lock is a CoroLock; every exit goes through
 // reset_and_return.
-x23::Async<PerThreadARC<ViewGatewayRpc::ViewState> *>
+x23::Async<ViewGatewayRpc::ViewStateRef>
 ViewGatewayRpc::get_current_view_state()
 {
-  using result_t = PerThreadARC<ViewState> *;
   x23::CoroGuard g;
   co_await g(view_state_lock_);
 
@@ -442,13 +441,13 @@ ViewGatewayRpc::get_current_view_state()
 
   if (current_view_block_id_ == 0) {
     if (shutdown_flag_.load(std::memory_order_relaxed)) {
-      co_await g.reset_and_return(result_t{nullptr});
+      co_await g.reset_and_return(ViewStateRef{});
       panic("unreachable");
     }
     auto res = co_await db_proxy_.open_viewing_snapshot();
     if (!res.has_value()) {
       warn("viewgateway: failed to open viewing snapshot");
-      co_await g.reset_and_return(result_t{nullptr});
+      co_await g.reset_and_return(ViewStateRef{});
       panic("unreachable");
     }
     auto &snapshot = res.value();
@@ -461,15 +460,10 @@ ViewGatewayRpc::get_current_view_state()
   if (cur_it == view_states_.end()) [[unlikely]] {
     warn("viewgateway: current view {} missing from view_states_",
          current_view_block_id_);
-    co_await g.reset_and_return(result_t{nullptr});
+    co_await g.reset_and_return(ViewStateRef{});
     panic("unreachable");
   }
-  auto *state = &cur_it->second;
-  if (!state->try_acquire_reference()) {
-    co_await g.reset_and_return(result_t{nullptr});
-    panic("unreachable");
-  }
-  co_await g.reset_and_return(result_t{state});
+  co_await g.reset_and_return(cur_it->second.try_acquire());
   panic("unreachable");
 }
 
@@ -511,7 +505,7 @@ ViewGatewayRpc::run_view_with_retries(TransactionViewQuery const &query)
       co_return ViewGatewayResult(ViewGatewayOutcome::ViewGatewayInternalError);
     }
 
-    auto *state = co_await get_current_view_state();
+    ViewStateRef state = co_await get_current_view_state();
     if (!state) {
       co_return ViewGatewayResult(ViewGatewayOutcome::ViewGatewayInternalError);
     }
@@ -524,7 +518,7 @@ ViewGatewayRpc::run_view_with_retries(TransactionViewQuery const &query)
     // Rotate while still holding the stale state, then release it.
     bool const rotated =
         abandoned && co_await rotate_view_state(state_block_id);
-    if (state->release_reference()) {
+    if (PerThreadARC<ViewState>::release(std::move(state))) {
       co_await gc_view_state(state_block_id);
     }
 

@@ -391,6 +391,22 @@ TEST(PerThreadARCTest, CrossThreadRefsFoldOnThreadExit)
   EXPECT_TRUE(arc->initiate_shutdown());
 }
 
+TEST(PerThreadARCRefTest, ReleaseReportsTheLastReferenceAfterShutdown)
+{
+  PerThreadARC<int> arc(7);
+  auto first = arc.try_acquire();
+  auto second = arc.try_acquire();
+  ASSERT_NE(first, nullptr);
+  ASSERT_NE(second, nullptr);
+  EXPECT_EQ(first->get(), 7);
+
+  EXPECT_FALSE(arc.initiate_shutdown());
+  EXPECT_EQ(arc.try_acquire(), nullptr);
+
+  EXPECT_FALSE(PerThreadARC<int>::release(std::move(first)));
+  EXPECT_TRUE(PerThreadARC<int>::release(std::move(second)));
+}
+
 TEST(PerThreadARCCacheTest, VisitHitsOnlyOnTheInsertingThread)
 {
   PerThreadARC<int> arc(7);

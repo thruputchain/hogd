@@ -20,18 +20,21 @@
 
 namespace hogd {
 
-PerThreadARC<ExecutorContext> *
+ExecutorStateManager::ContextRef
 ExecutorStateManager::get_executor_context_slow(BlockID block_id)
 {
   std::scoped_lock g(active_blocks_lock_);
   auto it = active_blocks_.find(block_id);
-  if (it == active_blocks_.end() ||
-      !it->second.context.try_acquire_reference()) {
+  if (it == active_blocks_.end()) {
+    return nullptr;
+  }
+  auto ctx = it->second.context.try_acquire();
+  if (!ctx) {
     return nullptr;
   }
   // cache in threadlocal so we avoid contention on the active_blocks_ map
-  context_cache_.insert(block_id, &it->second.context);
-  return &it->second.context;
+  context_cache_.insert(block_id, ctx.get());
+  return ctx;
 }
 
 x23::Async<ExecResult>
@@ -94,7 +97,7 @@ x23::Async<ExecResult>
 ExecutorStateManager::remove_block(BlockID block_id)
 {
   trace("Removing block {}", block_id);
-  PerThreadARC<ExecutorContext> *ctx = nullptr;
+  ContextRef ctx;
   {
     std::scoped_lock g(active_blocks_lock_);
     auto it = active_blocks_.find(block_id);
@@ -109,9 +112,8 @@ ExecutorStateManager::remove_block(BlockID block_id)
     it->second.closing = true;
     // Hold a reference so the context survives the close and gc does not run
     // first.
-    ctx = &it->second.context;
-    const bool acquired = ctx->try_acquire_reference();
-    CHECK(acquired);
+    ctx = it->second.context.try_acquire();
+    CHECK(ctx != nullptr);
     const bool unreferenced = ctx->initiate_shutdown();
     CHECK(!unreferenced);
   }
@@ -148,7 +150,7 @@ ExecutorStateManager::remove_block(BlockID block_id)
     }
   }
 
-  if (ctx->release_reference()) {
+  if (PerThreadARC<ExecutorContext>::release(std::move(ctx))) {
     // We held the last reference, so gc runs here before we return: a late
     // event error from a straggler callback can still be folded into the
     // finish_block result.

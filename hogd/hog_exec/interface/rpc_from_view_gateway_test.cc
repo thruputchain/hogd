@@ -862,13 +862,13 @@ public:
                          TransactionViewQuery const &query,
                          TimePoint tip_timepoint)
   {
-    auto *state = gateway.get_current_view_state()();
+    auto state = gateway.get_current_view_state()();
     CHECK(static_cast<bool>(state));
     const auto id = state->get().block_id;
     DbTip tip = state->get().tip;
     tip.value.proposal_header.block_timepoint = tip_timepoint;
     auto result = gateway.run_view_attempt(query, tip, state->get())();
-    if (state->release_reference()) {
+    if (PerThreadARC<ViewGatewayRpc::ViewState>::release(std::move(state))) {
       gateway.gc_view_state(id)();
     }
     return result;
@@ -878,7 +878,7 @@ public:
                                         ViewGatewayBatchQuery const &query,
                                         bool commit, bool expired)
   {
-    auto *state = gateway.get_current_view_state()();
+    auto state = gateway.get_current_view_state()();
     CHECK(static_cast<bool>(state));
     const auto id = state->get().block_id;
     if (commit) {
@@ -889,7 +889,7 @@ public:
         std::chrono::steady_clock::now() +
         (expired ? std::chrono::seconds(-1) : std::chrono::seconds(30));
     auto result = gateway.run_batch_attempt(query, state->get(), deadline)();
-    if (state->release_reference()) {
+    if (PerThreadARC<ViewGatewayRpc::ViewState>::release(std::move(state))) {
       gateway.gc_view_state(id)();
     }
     return result;

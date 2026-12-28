@@ -112,10 +112,12 @@ private:
   run_batch_attempt(ViewGatewayBatchQuery const &query, ViewState &state,
                     ViewDeadline deadline);
 
-  // Returns a pointer to the current view state with a reference acquired,
-  // or nullptr if shutdown is in progress. Lazy-initializes the first
-  // viewing block tx. Caller must eventually call release_reference().
-  x23::Async<PerThreadARC<ViewState> *> get_current_view_state();
+  using ViewStateRef = PerThreadARC<ViewState>::Ref;
+
+  // Returns a reference to the current view state, or null if shutdown is in
+  // progress. Lazy-initializes the first viewing block tx. The caller must
+  // release the reference and, if it was the last one, call gc_view_state().
+  x23::Async<ViewStateRef> get_current_view_state();
 
   // Rotates the current view state after an Abandon. Initiates shutdown on
   // the old state and opens a new viewing block tx. Returns false if the

@@ -28,7 +28,7 @@ ExecutorMempoolRpc::try_get_context(BlockID block_id, ExecutionMode mode)
     return ContextStatus{nullptr};
   }
 
-  ContextRef ctx(executor_states_->get_executor_context(block_id));
+  ContextRef ctx = executor_states_->get_executor_context(block_id);
   if (!ctx) {
     return ContextStatus{nullptr};
   }
