@@ -24,9 +24,9 @@ fn window_capacity() -> CapacityConstraint {
 }
 
 fn current_block_height() -> i64 {
-    let mut height: BlockHeight = 0.into();
+    let mut height = BlockHeight::ZERO;
     sys::raw_GetBlockHeight(&mut height).unwrap();
-    height.into_inner()
+    height.as_blocks()
 }
 
 pub struct DripFaucetContract;

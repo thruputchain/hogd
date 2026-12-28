@@ -1,6 +1,6 @@
 [package]
 name = "itc_erc20_permit"
-description = "itc_erc20 plus the ERC20Permit and ERC165 interfaces: the RV32 reference for the native token's permit and ERC-165 surfaces"
+description = "RV32 reference for the native token's ERC20 and ThruputToken interfaces"
 version.workspace = true
 authors.workspace = true
 license.workspace = true
@@ -16,6 +16,9 @@ thruput-sdk = { workspace = true }
 thruput-erc20-if = { workspace = true }
 thruput-erc20-permit-if = { workspace = true }
 thruput-erc165-if = { workspace = true }
+thruput-token-if = { workspace = true }
+thruput-token-permit-if = { workspace = true }
+thruput-interface-discovery-if = { workspace = true }
 
 [lib]
 crate-type = ["rlib"]
@@ -28,6 +31,9 @@ dev = [
     "thruput-erc20-if/dev",
     "thruput-erc20-permit-if/dev",
     "thruput-erc165-if/dev",
+    "thruput-token-if/dev",
+    "thruput-token-permit-if/dev",
+    "thruput-interface-discovery-if/dev",
 ]
 
 [[bin]]

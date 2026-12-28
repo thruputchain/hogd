@@ -1,6 +1,7 @@
 #include <cstddef>
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstring>
@@ -36,11 +37,13 @@
 #include "hogd/hog_exec/runtime/view/view.h"
 #include "invoke_args.hh"
 #include "invoke_flag.hh"
+#include "outbound_queue.hh"
 #include "retrocausal_queue.hh"
 #include "rpc_types.hh"
 #include "syscall.hh"
 #include "syscall_error.hh"
 #include "transaction.hh"
+#include "transaction_trace.hh"
 #include "types.hh"
 #include "view.hh"
 #include "x23/async.h"
@@ -84,16 +87,16 @@ protected:
 
   ExpectedViewResult run_view(TransactionViewQuery const &query,
                               RuntimeContext &context,
-                              NondeterministicProposalData ndet = {})
+                              NondeterministicProposalData ndet = {},
+                              View::Traces traces = View::Traces::kOmitted)
   {
     framework_.ensure_db_tip_loaded();
     return View::run_view_transaction(
         *framework_.get_storage_snapshot_cache(),
-        framework_.make_new_per_tx_db_proxy(
-            std::numeric_limits<TransactionID>::max()),
+        framework_.make_new_per_tx_db_proxy(),
         framework_.make_new_per_tx_event_server_proxy(
             std::numeric_limits<TransactionID>::max()),
-        query, context, std::move(ndet))();
+        query, context, std::move(ndet), traces)();
   }
 
   static TransactionViewQuery make_query(Invocation invocation,
@@ -709,12 +712,11 @@ TEST_F(ViewTest, ViewTryInvokeFailsWhenSuppliedFalse)
             InvocationFrameStatusCode::Return);
 }
 
-// The child TryInvoke depth cap holds in a view exactly as it does in
-// proposal and validation: with every TryInvoke bit defaulting to true, a
-// view still admits only kMaxSavepointDepth - 1 successful children, and the
-// next one fails deterministically. The same looper runs under proposal in
-// TryInvokeTest.TryInvokeHitsSavepointDepthLimit.
-TEST_F(ViewTest, ViewTryInvokeHitsSavepointDepthLimit)
+// The child TryInvoke depth cap bounds what proposal pushes to HogDb, and a
+// view pushes nothing: with every TryInvoke bit defaulting to true, a view
+// admits a child past the cap that proposal would fail. The same looper runs
+// under proposal in TryInvokeTest.TryInvokeHitsSavepointDepthLimit.
+TEST_F(ViewTest, ViewTryInvokeIgnoresSavepointDepthLimit)
 {
   static constexpr uint32_t kChildCap = kMaxSavepointDepth - 1;
   static constexpr ContractAddress kCallerAddr =
@@ -744,10 +746,7 @@ TEST_F(ViewTest, ViewTryInvokeHitsSavepointDepthLimit)
           if (!r.has_value()) {
             co_return InvokeError{InvokeErrorCode::Deterministic};
           }
-          // Every child runs (the depth-cap overflow is converted to a
-          // deterministic failure, so the syscall still returns
-          // kSyscallErrorCodeNone); a child committed only when its
-          // frame_status is Return.
+          // A child committed only when its frame_status is Return.
           if (r.value() == SyscallErrorCode::kSyscallErrorCodeNone &&
               outputs.frame_status == InvocationFrameStatusCode::Return) {
             successes++;
@@ -780,14 +779,14 @@ TEST_F(ViewTest, ViewTryInvokeHitsSavepointDepthLimit)
   ASSERT_EQ(buf.size(), sizeof(uint32_t));
   uint32_t successes = 0;
   std::memcpy(&successes, buf.data(), sizeof(successes));
-  EXPECT_EQ(successes, kChildCap)
-      << "a view must admit exactly kMaxSavepointDepth - 1 child TryInvokes";
+  EXPECT_EQ(successes, kChildCap + 1)
+      << "a view must admit every child TryInvoke its bits allow";
 }
 
 // WAI: view mode defaults missing TryInvoke bits to true, so a caller that
 // branches on the TryInvoke status sees the success branch by default and the
 // failure branch only with an explicit false bit. This divergence is deliberate
-// — see ViewingModeData::view_try_invoke_bit() in execution_mode.h.
+// (see ViewingModeData::view_try_invoke_bit() in execution_mode.h).
 TEST_F(ViewTest, ViewTryInvokeDefaultReturnsDifferentBranchThanExplicitFalse)
 {
   static constexpr ContractAddress kCallerAddr =
@@ -1117,6 +1116,40 @@ TEST_F(ViewTest, ViewSingleFrameEmitsMultipleEvents)
   EXPECT_EQ(events[2].serialized_event, make_event_vec("third"));
 }
 
+TEST_F(ViewTest, ViewReturnsOutboundMessages)
+{
+  static constexpr ContractAddress kNativeAddr =
+      NativeContractTestFramework::make_contract_address(10);
+  static constexpr OutboundMessageId kId{0x42};
+
+  NativeViewSetup setup(
+      0, [](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
+        auto r = co_await ctx.syscall<SyscallNo::kOutboundQueueInsert>(kId);
+        if (!r.has_value() ||
+            r.value() != SyscallErrorCode::kSyscallErrorCodeNone) {
+          co_return InvokeError{InvokeErrorCode::Deterministic};
+        }
+        co_return InvokeStatus<void>{};
+      });
+
+  deploy_native(kNativeAddr);
+
+  Invocation invocation{
+      .invoked_address = kNativeAddr,
+      .entrypoint = entrypoint_from_method_id(0),
+      .gas_limit = UINT64_MAX,
+      .calldata = {},
+  };
+
+  auto result = run_view(make_query(invocation), *setup.context);
+  ASSERT_EQ(result.status(), TransactionViewStatus::Ok);
+  EXPECT_EQ(result.result().output.status_code(),
+            InvocationFrameStatusCode::Return);
+  EXPECT_EQ(result.result().outbound_messages,
+            (OutboundMessageBatch{
+                OutboundMessage{.sender = kNativeAddr, .message_id = kId}}));
+}
+
 TEST_F(ViewTest, ViewNestedFrameEventsCombinedInOrder)
 {
   // Caller (method 1) emits "outer_before", invokes callee (method 0) which
@@ -1180,6 +1213,65 @@ TEST_F(ViewTest, ViewNestedFrameEventsCombinedInOrder)
   EXPECT_EQ(events[1].serialized_event, make_event_vec("inner_leaf"));
   EXPECT_EQ(events[2].contract_address, kCallerAddr);
   EXPECT_EQ(events[2].serialized_event, make_event_vec("outer_after"));
+}
+
+TEST_F(ViewTest, TracedViewWithParentTracesTheInvocationAndItsCallee)
+{
+  static constexpr ContractAddress kParentAddr =
+      NativeContractTestFramework::make_contract_address(9);
+  static constexpr ContractAddress kCallerAddr =
+      NativeContractTestFramework::make_contract_address(10);
+  static constexpr ContractAddress kCalleeAddr =
+      NativeContractTestFramework::make_contract_address(11);
+
+  std::unordered_map<Runtime::MethodID, NativeContract::function_t> fns_setup;
+  fns_setup.emplace(
+      0, [](NativeSyscallContext &) -> x23::Async<InvokeStatus<void>> {
+        co_return InvokeStatus<void>{};
+      });
+  fns_setup.emplace(
+      1, [](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
+        CopyableInvokeInputs inputs{
+            .entrypoint_id = 0,
+            .gas_limit = UINT64_MAX,
+            .flags = std::to_underlying(InvokeFlag::None),
+        };
+        auto r = co_await ctx.syscall<SyscallNo::kInvoke>(
+            kCalleeAddr, std::span<const std::byte>{}, std::span<uint32_t>{},
+            inputs, CopyableInvokeOutputs{});
+        if (!r.has_value()) {
+          co_return InvokeError{InvokeErrorCode::Unrecoverable};
+        }
+        co_return InvokeStatus<void>{};
+      });
+  NativeViewSetup setup(std::move(fns_setup));
+  deploy_native(kCallerAddr);
+  deploy_native(kCalleeAddr);
+
+  Invocation invocation{
+      .invoked_address = kCallerAddr,
+      .entrypoint = entrypoint_from_method_id(1),
+      .gas_limit = UINT64_MAX,
+      .calldata = {},
+  };
+  auto result = run_view(make_query_with_parent(invocation, kParentAddr),
+                         *setup.context, {}, View::Traces::kIncluded);
+  ASSERT_EQ(result.status(), TransactionViewStatus::Ok);
+  ASSERT_TRUE(result.result().trace);
+  InvocationFrameTrace const &trace = *result.result().trace;
+
+  // The parent frame is the view's caller, not part of the trace.
+  EXPECT_EQ(trace.invocation.invoked_address, kCallerAddr);
+  EXPECT_EQ(trace.status.status_code(), InvocationFrameStatusCode::Return);
+  auto invoke = std::ranges::find_if(trace.system_calls, [](auto const &call) {
+    return call.body.syscall_number() == SyscallNo::kInvoke;
+  });
+  ASSERT_NE(invoke, trace.system_calls.end());
+  ASSERT_TRUE(invoke->body.invoke().outputs);
+  ASSERT_TRUE(invoke->body.invoke().outputs->child_trace);
+  EXPECT_EQ(
+      invoke->body.invoke().outputs->child_trace->invocation.invoked_address,
+      kCalleeAddr);
 }
 
 TEST_F(ViewTest, ViewDeeplyNestedFrameEventsCombinedInOrder)
@@ -1357,7 +1449,7 @@ TEST_F(ViewTest, ViewForwardedTokenWithoutParentReturnsInvalidInput)
   auto invocation =
       client.make_invocation<u8"fibonacci">(kDefaultMaxTxGas, 10U);
   auto query = make_query(invocation);
-  query.forwarded_tokens.push_back(
+  query.forwarded_tokens.emplace_back(
       x23::serialize(AuthToken{.mint_address = kFibAddress,
                                .expiry_height = 100,
                                .root_node = {.consumer_address = kFibAddress,
@@ -1412,7 +1504,7 @@ TEST_F(ViewTest, ViewForwardedTokenWithParentSucceeds)
   };
 
   auto query = make_query_with_parent(invocation, kParentAddr);
-  query.forwarded_tokens.push_back(
+  query.forwarded_tokens.emplace_back(
       x23::serialize(AuthToken{.mint_address = kParentAddr,
                                .expiry_height = 1'000'000,
                                .root_node = {.consumer_address = kCalleeAddr,
@@ -1458,7 +1550,7 @@ TEST_F(ViewTest, ViewForwardedTokenExceedingMaxDepthReturnsInvalidInput)
   };
 
   auto query = make_query_with_parent(invocation, kParentAddr);
-  query.forwarded_tokens.push_back(
+  query.forwarded_tokens.emplace_back(
       x23::serialize(AuthToken{.mint_address = kParentAddr,
                                .expiry_height = 1'000'000,
                                .root_node = node}));
@@ -1514,7 +1606,7 @@ TEST_F(ViewTest, ViewForwardedTokenAtMaxDepthSucceeds)
   };
 
   auto query = make_query_with_parent(invocation, kParentAddr);
-  query.forwarded_tokens.push_back(
+  query.forwarded_tokens.emplace_back(
       x23::serialize(AuthToken{.mint_address = kParentAddr,
                                .expiry_height = 1'000'000,
                                .root_node = node}));
@@ -1558,7 +1650,7 @@ TEST_F(ViewTest, ViewForwardedTokenThatDoesNotDecodeReturnsInvalidInput)
   truncated.resize(truncated.size() - 4);
 
   auto query = make_query_with_parent(invocation, kParentAddr);
-  query.forwarded_tokens.push_back(std::move(truncated));
+  query.forwarded_tokens.emplace_back(std::move(truncated));
 
   auto result = run_view(query, *setup.context);
   EXPECT_EQ(result.status(), TransactionViewStatus::InvalidInput);
@@ -1669,7 +1761,7 @@ TEST_F(ViewTest, ViewForwardedExpiredTokenConsumeReturnsError)
   };
 
   auto query = make_query_with_parent(invocation, kParentAddr);
-  query.forwarded_tokens.push_back(
+  query.forwarded_tokens.emplace_back(
       x23::serialize(AuthToken{.mint_address = kParentAddr,
                                .expiry_height = expired_height,
                                .root_node = {.consumer_address = kCalleeAddr,
@@ -1727,7 +1819,7 @@ TEST_F(ViewTest, GetBlockHeightSucceedsInViewingBlockTx)
                                   snapshot_cache.get_network_config_params()),
       framework_.make_new_per_tx_event_server_proxy(
           std::numeric_limits<TransactionID>::max()),
-      make_query(invocation), *setup.context, {})();
+      make_query(invocation), *setup.context, {}, View::Traces::kOmitted)();
 
   EXPECT_EQ(result.status(), TransactionViewStatus::Ok);
 
@@ -1827,7 +1919,7 @@ TEST_F(ViewTest, ViewingSnapshotGoesStaleAfterBlockAdvance)
                                   snapshot_cache.get_network_config_params()),
       framework_.make_new_per_tx_event_server_proxy(
           std::numeric_limits<TransactionID>::max()),
-      make_query(invocation), *setup.context, {})();
+      make_query(invocation), *setup.context, {}, View::Traces::kOmitted)();
 
   EXPECT_EQ(result.status(), TransactionViewStatus::Abandoned);
 
@@ -1912,7 +2004,7 @@ TEST_F(ViewTest, ViewReadOnlyInvokeDropsUnreturnedForwardedAuthTokens)
   };
 
   auto query = make_query_with_parent(invocation, kParentAddr);
-  query.forwarded_tokens.push_back(
+  query.forwarded_tokens.emplace_back(
       x23::serialize(AuthToken{.mint_address = kParentAddr,
                                .expiry_height = 1'000'000,
                                .root_node = {.consumer_address = kChildAddr,

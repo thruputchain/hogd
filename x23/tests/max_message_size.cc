@@ -4,7 +4,9 @@
 
 #include <atomic>
 #include <chrono>
+#include <limits>
 #include <thread>
+#include <utility>
 
 #include "tests/xdrtest.hh"
 #include "x23/async.h"
@@ -177,8 +179,7 @@ TEST(RpcDispatcherLifetime, SuspendedHandlerSurvivesStreamFail)
 // A single ONC RPC record marker leaves 31 bits for the payload length, so a
 // message-size cap above kMaxRecordPayloadSize cannot be framed in one
 // fragment.  Creating a client with such a cap must fail loudly at setup
-// rather than let make_record() later truncate the marker and desync the
-// stream (issue #3275).
+// rather than wait until a call exceeds the record limit (issue #3275).
 TEST(MaxMessageSize, ClientCreationRejectsCapAboveRecordLimit)
 {
   ThreadPool pool(2);
@@ -191,6 +192,67 @@ TEST(MaxMessageSize, ClientCreationRejectsCapAboveRecordLimit)
   auto cc = rpc_stream(cp, fds[0]);
   cc->max_message_size = kMaxRecordPayloadSize + 1;
   EXPECT_THROW(cc->client<blank_rpc_v1>(), XdrBadInput);
+}
+
+TEST(MaxMessageSize, CheckedAsyncClientCreationReturnsCapErrors)
+{
+  AsyncServer server;
+  ThreadPool pool(8);
+  CoroPoll cp(pool);
+  int fds[2];
+  ASSERT_EQ(socketpair(AF_UNIX, SOCK_STREAM, 0, fds), 0);
+  rpc_stream(cp, fds[1])->server(&server);
+  auto stream = rpc_stream(cp, fds[0]);
+  for (auto cap :
+       {kMaxRecordPayloadSize + 1, std::numeric_limits<size_t>::max()}) {
+    stream->max_message_size = cap;
+    auto client = stream->try_client(blank_rpc_v1{});
+    ASSERT_FALSE(client);
+    EXPECT_EQ(client.error(), XdrErrorCode::kRecordTooLarge);
+    EXPECT_THROW(stream->client(blank_rpc_v1{}), XdrBadInput);
+  }
+  stream->max_message_size = 0;
+  auto zero = stream->try_client(blank_rpc_v1{});
+  ASSERT_TRUE(zero);
+  auto result = zero->null()();
+  ASSERT_FALSE(result);
+  EXPECT_EQ(result.error(), XdrErrorCode::kMessageTooLarge);
+  stream->max_message_size = kMaxRecordPayloadSize;
+  auto client = stream->try_client(blank_rpc_v1{});
+  ASSERT_TRUE(client);
+  EXPECT_TRUE(client->null()());
+}
+
+TEST(MaxMessageSize, CheckedSrpcClientCreationReturnsCapErrors)
+{
+  SyncServer server;
+  auto listener = stcplisten(0);
+  auto fd = tcpconnect("127.0.0.1", get_port(local_addr(listener)));
+  ASSERT_TRUE(fd);
+  UniqueFd peer(accept(listener.get(), nullptr, nullptr));
+  ASSERT_TRUE(peer);
+  srpc_stream(peer.release())->server(&server);
+  RefPtr stream(*new SRpcStream<>(std::move(*fd)));
+  for (auto cap :
+       {kMaxRecordPayloadSize + 1, std::numeric_limits<size_t>::max()}) {
+    stream->max_message_size_ = cap;
+    auto client = stream->try_client(blank_rpc_v1{});
+    ASSERT_FALSE(client);
+    EXPECT_EQ(client.error(), XdrErrorCode::kRecordTooLarge);
+    EXPECT_THROW(stream->client(blank_rpc_v1{}), XdrBadInput);
+  }
+  stream->max_message_size_ = 0;
+  auto zero = stream->try_client(blank_rpc_v1{});
+  ASSERT_TRUE(zero);
+  auto result = zero->null();
+  ASSERT_FALSE(result);
+  EXPECT_EQ(result.error(), XdrErrorCode::kMessageTooLarge);
+  stream->max_message_size_ = kMaxRecordPayloadSize;
+  auto client = stream->try_client(blank_rpc_v1{});
+  ASSERT_TRUE(client);
+  stream->go();
+  EXPECT_TRUE(client->null());
+  stream->stop();
 }
 
 } // namespace x23

@@ -10,6 +10,7 @@
 #include "hogd/base/types.h"
 #include "hogd/hog_exec/components/contract_trait.h"
 #include "hogd/hog_exec/components/method_id.h"
+#include "hogd/hog_exec/components/serialize_calldata.h"
 
 namespace hogd {
 
@@ -98,9 +99,18 @@ struct Utf8CrossCheckTrait {
   // UTF-8-derived source of truth: sha256("ERC20::0.1::transfer")[:8].
   constexpr static auto kEntrypoints =
       std::array<uint64_t, 1>{0x63285b3523f9dc3fULL};
+  constexpr static SerializationFormat kSerializationFormat =
+      SerializationFormat::kCxs;
 
   using export_types = std::tuple<void (*)()>;
 };
+
+// A trait must declare one export type per export name.
+struct MismatchedExportsTrait : Utf8CrossCheckTrait {
+  using export_types = std::tuple<void (*)(), void (*)()>;
+};
+static_assert(is_contract_trait<Utf8CrossCheckTrait>);
+static_assert(!is_contract_trait<MismatchedExportsTrait>);
 } // namespace
 
 TEST(ContractTraitTest, EntrypointDebugCrossCheckDerivesFromUtf8Metadata)

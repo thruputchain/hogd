@@ -3,7 +3,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <limits>
 #include <memory>
 
 #include "built_contracts/htlc.h"
@@ -120,8 +119,6 @@ protected:
   Ed25519PublicKey wallet_public_key_;
   Ed25519SecretKey wallet_secret_key_;
 
-  uint64_t nonce_ = 0;
-
   static std::tuple<int64_t, uint64_t> make_amount(int128_t amount)
   {
     return std::make_tuple(amount >> 64, amount & 0xffffffffffffffffULL);
@@ -146,13 +143,10 @@ protected:
         ed25519_sign(wallet_secret_key_, mint_calldata).value();
 
     auto handler_tx = SignedTransaction{
-        .tx = Transaction{
-            .invocation = wallet_client_.make_invocation<u8"do_action">(
-                kDefaultMaxTxGas, mint_sig, mint_calldata),
-            .uniquifier =
-                Uniquifier{.block_expiry_height =
-                               std::numeric_limits<BlockHeight>::max(),
-                           .nonce = nonce_++}}};
+        .tx = Transaction{.invocation =
+                              wallet_client_.make_invocation<u8"do_action">(
+                                  kDefaultMaxTxGas, mint_sig, mint_calldata),
+                          .uniquifier = make_new_uniquifier()}};
     auto handler =
         make_new_system_call_handler(handler_tx, *rv32_runtime_context_);
     auto res = handler.root_invoke()();
@@ -180,13 +174,11 @@ protected:
         ed25519_sign(wallet_secret_key_, allowance_calldata).value();
 
     auto handler_tx = SignedTransaction{
-        .tx = Transaction{
-            .invocation = wallet_client_.make_invocation<u8"do_action">(
-                kDefaultMaxTxGas, allowance_sig, allowance_calldata),
-            .uniquifier =
-                Uniquifier{.block_expiry_height =
-                               std::numeric_limits<BlockHeight>::max(),
-                           .nonce = nonce_++}}};
+        .tx = Transaction{.invocation =
+                              wallet_client_.make_invocation<u8"do_action">(
+                                  kDefaultMaxTxGas, allowance_sig,
+                                  allowance_calldata),
+                          .uniquifier = make_new_uniquifier()}};
     auto handler =
         make_new_system_call_handler(handler_tx, *rv32_runtime_context_);
     auto res = handler.root_invoke()();
@@ -216,13 +208,11 @@ protected:
         ed25519_sign(wallet_secret_key_, create_htlc_calldata).value();
 
     auto handler_tx = SignedTransaction{
-        .tx = Transaction{
-            .invocation = wallet_client_.make_invocation<u8"do_action">(
-                kDefaultMaxTxGas, create_sig, create_htlc_calldata),
-            .uniquifier =
-                Uniquifier{.block_expiry_height =
-                               std::numeric_limits<BlockHeight>::max(),
-                           .nonce = nonce_++}}};
+        .tx = Transaction{.invocation =
+                              wallet_client_.make_invocation<u8"do_action">(
+                                  kDefaultMaxTxGas, create_sig,
+                                  create_htlc_calldata),
+                          .uniquifier = make_new_uniquifier()}};
     auto handler =
         make_new_system_call_handler(handler_tx, *rv32_runtime_context_);
     auto res = handler.root_invoke()();
@@ -240,14 +230,10 @@ protected:
                         bool advance_after = true)
   {
     auto handler_tx = SignedTransaction{
-        .tx = Transaction{
-            .invocation =
-                htlc_client_.make_invocation<u8"claim_htlc">(kDefaultMaxTxGas,
-                                                             hash, preimage),
-            .uniquifier =
-                Uniquifier{.block_expiry_height =
-                               std::numeric_limits<BlockHeight>::max(),
-                           .nonce = nonce_++}}};
+        .tx = Transaction{.invocation =
+                              htlc_client_.make_invocation<u8"claim_htlc">(
+                                  kDefaultMaxTxGas, hash, preimage),
+                          .uniquifier = make_new_uniquifier()}};
     auto handler =
         make_new_system_call_handler(handler_tx, *rv32_runtime_context_);
     auto res = handler.root_invoke()();
@@ -270,14 +256,10 @@ protected:
   ExecResult refund_htlc(const SHA256Hash &hash, bool advance_after = true)
   {
     auto handler_tx = SignedTransaction{
-        .tx = Transaction{
-            .invocation =
-                htlc_client_.make_invocation<u8"refund_htlc">(kDefaultMaxTxGas,
-                                                              hash),
-            .uniquifier =
-                Uniquifier{.block_expiry_height =
-                               std::numeric_limits<BlockHeight>::max(),
-                           .nonce = nonce_++}}};
+        .tx = Transaction{.invocation =
+                              htlc_client_.make_invocation<u8"refund_htlc">(
+                                  kDefaultMaxTxGas, hash),
+                          .uniquifier = make_new_uniquifier()}};
     auto handler =
         make_new_system_call_handler(handler_tx, *rv32_runtime_context_);
     auto res = handler.root_invoke()();
@@ -308,13 +290,10 @@ protected:
   void initialize_htlc()
   {
     auto handler_tx = SignedTransaction{
-        .tx = Transaction{
-            .invocation =
-                htlc_client_.make_invocation<u8"initialize">(kDefaultMaxTxGas),
-            .uniquifier =
-                Uniquifier{.block_expiry_height =
-                               std::numeric_limits<BlockHeight>::max(),
-                           .nonce = nonce_++}}};
+        .tx = Transaction{.invocation =
+                              htlc_client_.make_invocation<u8"initialize">(
+                                  kDefaultMaxTxGas),
+                          .uniquifier = make_new_uniquifier()}};
     auto handler =
         make_new_system_call_handler(handler_tx, *rv32_runtime_context_);
     auto res = handler.root_invoke()();
@@ -330,13 +309,10 @@ protected:
     // wallet contract is set as owner of the ERC20 contract
     // This gives the wallet contract address minting privileges
     auto handler_tx = SignedTransaction{
-        .tx = Transaction{
-            .invocation = erc20_client_.make_invocation<u8"initialize">(
-                kDefaultMaxTxGas, kWalletContractAddress),
-            .uniquifier =
-                Uniquifier{.block_expiry_height =
-                               std::numeric_limits<BlockHeight>::max(),
-                           .nonce = nonce_++}}};
+        .tx = Transaction{.invocation =
+                              erc20_client_.make_invocation<u8"initialize">(
+                                  kDefaultMaxTxGas, kWalletContractAddress),
+                          .uniquifier = make_new_uniquifier()}};
     auto handler =
         make_new_system_call_handler(handler_tx, *rv32_runtime_context_);
     auto res = handler.root_invoke()();
@@ -350,13 +326,10 @@ protected:
   void initialize_wallet()
   {
     auto handler_tx = SignedTransaction{
-        .tx = Transaction{
-            .invocation = wallet_client_.make_invocation<u8"initialize">(
-                kDefaultMaxTxGas, wallet_public_key_),
-            .uniquifier =
-                Uniquifier{.block_expiry_height =
-                               std::numeric_limits<BlockHeight>::max(),
-                           .nonce = nonce_++}}};
+        .tx = Transaction{.invocation =
+                              wallet_client_.make_invocation<u8"initialize">(
+                                  kDefaultMaxTxGas, wallet_public_key_),
+                          .uniquifier = make_new_uniquifier()}};
     auto handler =
         make_new_system_call_handler(handler_tx, *rv32_runtime_context_);
     auto res = handler.root_invoke()();
@@ -433,9 +406,7 @@ TEST_F(HTLCIntegrationTest, CreateAndClaimHTLC)
     auto native_runtime_context =
         std::make_unique<NativeContext>(std::move(native_contract_map));
 
-    // Get RV32 context and precompiles context
     auto rv32_context = std::make_unique<Rv32Context>();
-    auto precompiles_context = make_hog_exec_precompiles_context();
 
     // Create MultiplexedContext with our native contract and RV32 context
     auto balance_check_context = std::make_unique<MultiplexedContext>(
@@ -464,10 +435,7 @@ TEST_F(HTLCIntegrationTest, CreateAndClaimHTLC)
                            .gas_limit = kDefaultMaxTxGas,
                            .calldata =
                                x23::serialize(to_xdr(uint128_t{htlc_amount}))},
-            .uniquifier =
-                Uniquifier{.block_expiry_height =
-                               std::numeric_limits<BlockHeight>::max(),
-                           .nonce = nonce_++}}};
+            .uniquifier = make_new_uniquifier()}};
     auto handler =
         make_new_system_call_handler(handler_tx.tx, *balance_check_context);
     auto res = handler.root_invoke()();

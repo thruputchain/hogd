@@ -15,6 +15,17 @@
 
 namespace x23 {
 
+void
+detail::make_error_record_to(Buf *bufp, const rpc_msg &msg)
+{
+  static_assert(xdr_size_bounds<rpc_msg>().max_ <= kMaxRecordPayloadSize);
+  size_t size = xdr_size(msg);
+  bufp->resize_uninitialized(sizeof(uint32_t) + size);
+  Serializer s{bufp->data()};
+  s(kLastFragment | uint32_t(size));
+  s(msg);
+}
+
 size_t default_max_message_size = 0x100'0000;
 
 int RpcLogger::default_logfd = -1;
@@ -29,27 +40,47 @@ static const auto _init = ([] {
 
 RpcLogger::RpcLogger(int peerfd, int logfd) noexcept : logfd_(logfd)
 {
-  try {
-    peername_ =
-        std::format("{} (fd {})", show_addr(remote_addr(peerfd)), peerfd);
-    if (active())
-      log_message("local address {}", show_addr(local_addr(peerfd)));
-  } catch (const std::exception &e) {
-    peername_ =
-        std::format("(fd {}, peer lookup failed: {})", peerfd, e.what());
-  } catch (...) {
-    peername_ = std::format("(fd {}, peer lookup failed)", peerfd);
+  sockaddr_storage ss;
+  Str addr;
+  auto err = try_remote_addr_to(&ss, peerfd);
+  if (!err)
+    err = try_show_addr_to(&addr, ss);
+  if (!err) {
+    peername_ = std::format("{} (fd {})", addr, peerfd);
+    if (active()) {
+      err = try_local_addr_to(&ss, peerfd);
+      if (!err)
+        err = try_show_addr_to(&addr, ss);
+      if (!err)
+        log_message("local address {}", addr);
+    }
   }
+  if (err)
+    peername_ = std::format("(fd {}, peer lookup failed: {})", peerfd, err);
 }
 
-RpcCsvLogger::RpcCsvLogger(int peerfd, int logfd) : logfd_(logfd)
+RpcCsvLogger::RpcCsvLogger(int peerfd, int logfd)
 {
-  if (logfd_ < 0)
-    return;
+  if (auto err = try_assign(peerfd, logfd))
+    err.raise("RpcCsvLogger(fd {})", peerfd);
+}
+
+Errno
+RpcCsvLogger::try_assign(int peerfd, int logfd)
+{
+  logfd_ = -1;
+  srcdest_.clear();
+  if (logfd < 0)
+    return 0;
   srcdest_ = ",";
-  for (auto getter : {remote_addr, local_addr}) {
+  for (auto getter : {try_remote_addr_to, try_local_addr_to}) {
+    sockaddr_storage ss;
+    if (auto err = getter(&ss, peerfd))
+      return err;
+    HostPort hp;
+    if (auto err = hp.try_assign(ss))
+      return err;
     char name[NI_MAXHOST];
-    sockaddr_storage ss = getter(peerfd);
     int err;
     if (is_loopback(ss)) {
       name[sizeof(name) - 1] = '\0';
@@ -60,10 +91,12 @@ RpcCsvLogger::RpcCsvLogger(int peerfd, int logfd) : logfd_(logfd)
           getnameinfo(reinterpret_cast<const sockaddr *>(&ss), sockaddr_len(ss),
                       name, sizeof(name), nullptr, 0, NI_NOFQDN | NI_NAMEREQD);
     if (err)
-      uformat_to(&srcdest_, "{},", HostPort{ss});
+      uformat_to(&srcdest_, "{},", hp);
     else
-      uformat_to(&srcdest_, "{}/{},", auto{name}, HostPort{ss});
+      uformat_to(&srcdest_, "{}/{},", auto{name}, hp);
   }
+  logfd_ = logfd;
+  return 0;
 }
 
 std::string

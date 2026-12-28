@@ -1,7 +1,10 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
+#include <future>
+#include <latch>
 #include <limits>
 #include <memory>
 #include <type_traits>
@@ -21,6 +24,7 @@
 #include "storage_item.hh"
 #include "transaction.hh"
 #include "types.hh"
+#include "x23/testlock.h"
 #include "x23/vec.h"
 
 namespace hogd {
@@ -43,7 +47,8 @@ make_dummy_context(BlockHeight block_height = 0)
   static HogDbDAO *dummy_dao = nullptr;
   static Address dummy_addr = make_address(0);
   static ItemKey dummy_key = make_replay_cache_item_key(dummy_addr);
-  return LockContext(dummy_dao, block_height, dummy_key, &kTestCostModel);
+  return LockContext(dummy_dao, block_height, dummy_key, &kTestCostModel,
+                     nullptr);
 }
 
 } // namespace
@@ -108,6 +113,11 @@ public:
     }
     std::ranges::sort(all_additions);
     return lock.build_result(ctx, height, all_additions);
+  }
+
+  static x23::SharedLock::SharedHolder hold_bases_shared(ReplayCacheLock &lock)
+  {
+    return lock.bases_lock_.hold_shared();
   }
 };
 
@@ -726,7 +736,7 @@ TEST(ReplayCacheLockHeightCap, RejectsNewHeightWhenMetadataAlreadyAtCap)
   ReplayCacheLock lock;
   ItemKey rckey = make_replay_cache_item_key(addr);
   BlockHeight current_height = 50;
-  LockContext ctx(&dao, current_height, rckey, &kTestCostModel);
+  LockContext ctx(&dao, current_height, rckey, &kTestCostModel, nullptr);
 
   // Attempt a consume_uniquifier at a NEW height that is strictly greater
   // than every seeded height (so it will miss in bases_ and in the DAO).
@@ -784,7 +794,7 @@ TEST(ReplayCacheLockHeightCap, AdmitsNewHeightWhenMetadataIsAllExpiredAtCap)
   // Current height sits above every seeded height: all are expired.
   BlockHeight current_height =
       kSeedBase + static_cast<BlockHeight>(kReplayCacheHeightsMaxLen) + 1;
-  LockContext ctx(&dao, current_height, rckey, &kTestCostModel);
+  LockContext ctx(&dao, current_height, rckey, &kTestCostModel, nullptr);
 
   // A fresh, unexpired height (>= current_height). Pre-fix this is rejected
   // because the 4000 expired snapshot heights fill the budget.
@@ -820,7 +830,7 @@ TEST_F(ReplayCacheLockTest, MaxExpiryHeightBuildResult)
   EXPECT_EQ(100U, out->nonces[1]);
 }
 
-// ReplayCacheData::nonces must be unsigned — Uniquifier::nonce is uint64_t
+// ReplayCacheData::nonces must be unsigned: Uniquifier::nonce is uint64_t
 // and binary_search / set_union rely on matching sort semantics.
 static_assert(
     std::is_unsigned_v<decltype(ReplayCacheData{}.nonces)::value_type>,
@@ -907,6 +917,35 @@ TEST(ReplayConflictSetTraitsTest, HashMixesExpiryLimb)
 
   // Stable within a process (same key hashes the same).
   EXPECT_EQ(h50, ReplayConflictSetTraits::hash(packed(50, kNonce)));
+}
+
+// Inserting a new height into bases_ must wait for
+// readers holding bases_lock_ in shared mode.
+TEST(ReplayCacheLockConcurrency, NewHeightWaitsForSharedReaders)
+{
+  auto dir = Directory::open_temporary();
+  ASSERT_TRUE(static_cast<bool>(dir));
+  auto db =
+      Database::open(dir->get_path(), Database::estimate_heap_size(10_MiB), 0);
+  ASSERT_TRUE(db);
+  HogDbDAO dao(RAMDB(std::move(*db)));
+
+  ReplayCacheLock lock;
+  ItemKey key = make_replay_cache_item_key(make_address(0x5327));
+  LockContext ctx(&dao, 10, key, &kTestCostModel, nullptr);
+  PointerItem<ReplayCacheIt> item(u(11, 1));
+
+  auto reader = ReplayCacheLockTestHelper::hold_bases_shared(lock);
+  std::latch started(1);
+  auto writer = std::async(std::launch::async, [&] {
+    started.count_down();
+    return lock.try_atomic_change_lock(nullptr, &item, ctx).has_value();
+  });
+  started.wait();
+  EXPECT_EQ(std::future_status::timeout,
+            writer.wait_for(std::chrono::milliseconds(100)));
+  reader.reset();
+  EXPECT_TRUE(writer.get());
 }
 
 } // namespace hogd

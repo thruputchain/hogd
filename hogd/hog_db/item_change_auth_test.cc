@@ -36,7 +36,7 @@ make_dummy_context(const StorageCostModel &cost_model)
   // These are never dereferenced in most lock implementations
   static HogDbDAO *dummy_dao = nullptr;
   static ItemKey dummy_key = make_item_key(make_address(0), 0);
-  return LockContext(dummy_dao, 0, dummy_key, &cost_model);
+  return LockContext(dummy_dao, 0, dummy_key, &cost_model, nullptr);
 }
 
 } // namespace

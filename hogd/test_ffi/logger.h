@@ -25,6 +25,8 @@ public:
 
 private:
   std::atomic<LogLevel> max_level_;
+  // Logs every level; max_level_ does the filtering.
+  ConsoleLogger console_{LogLevel::kTrace};
 };
 
 } // namespace hogd

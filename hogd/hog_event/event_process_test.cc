@@ -2,19 +2,16 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <expected>
 #include <format>
 #include <fstream>
-#include <optional>
-#include <stdexcept>
 #include <string>
-#include <system_error>
 #include <thread>
-// NOLINTNEXTLINE(modernize-deprecated-headers)
-#include <signal.h>
 #include <unistd.h>
 #include <utility>
 #include <vector>
@@ -42,6 +39,7 @@
 #include "transaction.hh"
 #include "types.hh"
 #include "x23/cleanup.h"
+#include "x23/err.h"
 #include "x23/sockio.h"
 #include "x23/vec.h"
 
@@ -58,19 +56,22 @@ empty_proposal_txs()
   SignedTransactionHashBatch signed_hashes;
   x23::XdrVec<NondeterministicProposalData> nondeterministic_data;
   ProposalTxs proposal_txs;
-  append_to_parallel_batch(signed_hashes, proposal_txs.signed_hash)();
-  append_to_parallel_batch(nondeterministic_data,
-                           proposal_txs.nondeterministic_data)();
+  CHECK(append_to_parallel_batch(signed_hashes, proposal_txs.signed_hash)()
+            .has_value());
+  CHECK(append_to_parallel_batch(nondeterministic_data,
+                                 proposal_txs.nondeterministic_data)()
+            .has_value());
   return proposal_txs;
 }
 
 ConsensusValue
-make_consensus_value(BlockHeight height, SHA256Hash event_root)
+make_consensus_value(BlockHeight height, const EventBlockRoots &roots)
 {
   ProposalTxs proposal_txs = empty_proposal_txs();
   ConsensusValue value{};
   value.proposal_header.block_height = height;
-  value.proposal_header.events_hash = event_root;
+  value.proposal_header.events_hash = roots.events_hash;
+  value.proposal_header.outbound_hash = roots.outbound_hash;
   auto txs_root = compute_indexer_txs_root(/*tx_bodies=*/{});
   CHECK(txs_root.has_value());
   value.proposal_header.txs_hash = *txs_root;
@@ -148,7 +149,7 @@ commit_empty_block(event_sched_client &rpc, BlockID block_id,
   CHECK_EQ(rpc.eventsched_open_block(block_id)(), RPCError::kRPCNone);
   EventBlockResult closed = rpc.eventsched_close_block(block_id, height)();
   CHECK_EQ(closed.error(), RPCError::kRPCNone);
-  ConsensusValue value = make_consensus_value(height, closed.root_hash());
+  ConsensusValue value = make_consensus_value(height, closed.roots());
   value.prev_hash = std::move(prev_hash);
   CHECK_EQ(rpc.eventsched_commit_block(block_id, value)(), RPCError::kRPCNone);
   return value;
@@ -168,15 +169,13 @@ event_args(const std::string &mempool_addr, const std::string &work_dir,
           "--metrics-port",  std::to_string(metrics_port)};
 }
 
-x23::UniqueFd
+std::expected<x23::UniqueFd, x23::Errno>
 listen_loopback(std::uint16_t port)
 {
   CHECK_NE(port, std::uint16_t{0});
   auto bind_addr = x23::HostPort{"127.0.0.1", port}.to_addr();
   CHECK(bind_addr.has_value());
-  x23::UniqueFd listener = x23::stcplisten(*bind_addr);
-  CHECK(static_cast<bool>(listener));
-  return listener;
+  return x23::try_stcplisten(*bind_addr);
 }
 
 // exec, indexer, mempool, metrics -- in the order event_args() takes them.
@@ -220,39 +219,19 @@ non_ephemeral_window()
   return PortWindow{.first = 1024, .last = 65535};
 }
 
-std::optional<std::vector<x23::UniqueFd>>
-try_hold_loopback_ports(const EventPorts &ports)
+std::expected<std::vector<x23::UniqueFd>, x23::Errno>
+hold_loopback_ports(const EventPorts &ports)
 {
   std::vector<x23::UniqueFd> holders;
   holders.reserve(ports.size());
   for (const std::uint16_t port : ports) {
-    try {
-      holders.push_back(listen_loopback(port));
-    } catch (const std::system_error &error) {
-      // Only a collision means "try the next block". Anything else -- fd
-      // exhaustion, a permission problem -- is an infrastructure failure, and
-      // reporting it as a port hunt that ran out would bury it.
-      if (error.code() != std::errc::address_in_use) {
-        throw;
-      }
-      return std::nullopt;
+    auto listener = listen_loopback(port);
+    if (!listener) {
+      return std::unexpected(listener.error());
     }
+    holders.push_back(std::move(*listener));
   }
   return holders;
-}
-
-std::vector<x23::UniqueFd>
-hold_loopback_ports(const EventPorts &ports)
-{
-  std::optional<std::vector<x23::UniqueFd>> holders =
-      try_hold_loopback_ports(ports);
-  if (!holders) {
-    throw std::runtime_error(
-        std::format("lost reserved hog-event ports {}..{} while no hog-event "
-                    "owned them",
-                    ports.front(), ports.back()));
-  }
-  return std::move(*holders);
 }
 
 struct ReservedEventPorts {
@@ -262,7 +241,7 @@ struct ReservedEventPorts {
 
 // Reserves a block of consecutive loopback ports outside the ephemeral range,
 // returning them along with the listeners that hold them.
-ReservedEventPorts
+std::expected<ReservedEventPorts, std::string>
 reserve_event_ports()
 {
   const PortWindow window = non_ephemeral_window();
@@ -278,14 +257,21 @@ reserve_event_ports()
     for (std::size_t i = 0; i < kEventPortCount; ++i) {
       ports[i] = static_cast<std::uint16_t>(base + i);
     }
-    if (std::optional<std::vector<x23::UniqueFd>> holders =
-            try_hold_loopback_ports(ports);
-        holders) {
+    auto holders = hold_loopback_ports(ports);
+    if (holders) {
       return ReservedEventPorts{.ports = ports, .holders = std::move(*holders)};
+    }
+    // Only a collision means "try the next block". Anything else -- fd
+    // exhaustion, a permission problem -- is an infrastructure failure, and
+    // reporting it as a port hunt that ran out would bury it.
+    if (holders.error() != EADDRINUSE) {
+      return std::unexpected(std::format("listen on loopback ports {}..{}: {}",
+                                         ports.front(), ports.back(),
+                                         holders.error()));
     }
     slot = (slot + 1) % slots;
   }
-  throw std::runtime_error(
+  return std::unexpected(
       std::format("no free block of {} loopback ports in {}..{}",
                   kEventPortCount, window.first, window.last));
 }
@@ -316,24 +302,32 @@ TEST(HogEventProcess, RecoversCommittedOutboxAfterUncleanKill)
   // sockets, and a kernel-assigned ephemeral port is up for grabs the instant
   // the killed process releases it -- any connect() or bind(0) on the machine
   // can be handed it, and then the restart cannot rebind.
-  ReservedEventPorts reserved = reserve_event_ports();
-  const std::uint16_t event_exec_port = reserved.ports[0];
-  const std::uint16_t event_indexer_port = reserved.ports[1];
-  const std::uint16_t event_mempool_port = reserved.ports[2];
-  const std::uint16_t event_metrics_port = reserved.ports[3];
+  auto reserved = reserve_event_ports();
+  ASSERT_TRUE(reserved) << reserved.error();
+  const std::uint16_t event_exec_port = reserved->ports[0];
+  const std::uint16_t event_indexer_port = reserved->ports[1];
+  const std::uint16_t event_mempool_port = reserved->ports[2];
+  const std::uint16_t event_metrics_port = reserved->ports[3];
 
   ConsensusValue block_one;
   {
-    reserved.holders.clear();
-    DaemonProcess event = DaemonProcess::start(
+    reserved->holders.clear();
+    auto event = DaemonProcess::start(
         HOG_EVENT_BINARY,
         event_args(mempool_addr, work_dir.directory(), event_exec_port,
                    event_indexer_port, event_mempool_port, event_metrics_port));
-    event.wait_until_log_contains("event initialization complete.");
-    ASSERT_EQ(event.require_port("event.exec"), event_exec_port);
-    ASSERT_EQ(event.require_port("event.indexer"), event_indexer_port);
-    ASSERT_EQ(event.require_port("event.mempool"), event_mempool_port);
-    ASSERT_EQ(event.require_port("event.metrics"), event_metrics_port);
+    ASSERT_TRUE(event) << event.error();
+    ASSERT_TRUE(
+        event->wait_until_log_contains("event initialization complete."));
+    for (const auto &[key, expected] :
+         {std::pair{"event.exec", event_exec_port},
+          {"event.indexer", event_indexer_port},
+          {"event.mempool", event_mempool_port},
+          {"event.metrics", event_metrics_port}}) {
+      const auto port = event->require_port(key);
+      ASSERT_TRUE(port) << port.error();
+      ASSERT_EQ(*port, expected) << key;
+    }
 
     {
       event_sched_client sched = connect_event_sched(event_mempool_port);
@@ -349,9 +343,14 @@ TEST(HogEventProcess, RecoversCommittedOutboxAfterUncleanKill)
     registration.publish_event_canonical_tip(
         EventCanonicalTip{.block_id = 11, .consensus_value = block_one});
 
-    EXPECT_EQ(event.kill_unclean(), SIGKILL);
+    ASSERT_TRUE(event->kill_unclean());
     // Take the ports back until the restart execs.
-    reserved.holders = hold_loopback_ports(reserved.ports);
+    auto holders = hold_loopback_ports(reserved->ports);
+    ASSERT_TRUE(holders) << std::format(
+        "lost reserved hog-event ports {}..{} while no hog-event owned them: "
+        "{}",
+        reserved->ports.front(), reserved->ports.back(), holders.error());
+    reserved->holders = std::move(*holders);
   }
 
   {
@@ -363,13 +362,15 @@ TEST(HogEventProcess, RecoversCommittedOutboxAfterUncleanKill)
     EXPECT_EQ(committed->consensus_value, block_one);
   }
 
-  reserved.holders.clear();
-  DaemonProcess restarted =
+  reserved->holders.clear();
+  auto restarted =
       DaemonProcess::start(HOG_EVENT_BINARY,
                            event_args(mempool_addr, work_dir.directory(),
                                       event_exec_port, event_indexer_port,
                                       event_mempool_port, event_metrics_port));
-  restarted.wait_until_log_contains("event initialization complete.");
+  ASSERT_TRUE(restarted) << restarted.error();
+  ASSERT_TRUE(
+      restarted->wait_until_log_contains("event initialization complete."));
 
   event_indexer_client indexer = connect_event_indexer(event_indexer_port);
   EventIndexerPullResult first =
@@ -387,7 +388,7 @@ TEST(HogEventProcess, RecoversCommittedOutboxAfterUncleanKill)
   ASSERT_EQ(second.outcome(), EventIndexerPullOutcome::EventIndexerPullBlock);
   EXPECT_EQ(second.pulled_block().block.payload.consensus_value, block_two);
 
-  EXPECT_EQ(restarted.kill_unclean(), SIGKILL);
+  ASSERT_TRUE(restarted->kill_unclean());
 }
 
 // A port that is already taken must make hog-event say so and exit, not abort
@@ -408,13 +409,14 @@ TEST(HogEventProcess, ExitsCleanlyWhenAPortIsTaken)
   // RpcServer.
   for (const bool metrics : {true, false}) {
     SCOPED_TRACE(metrics ? "metrics port" : "executor port");
-    DaemonProcess event = DaemonProcess::start(
+    auto event = DaemonProcess::start(
         HOG_EVENT_BINARY,
         event_args("127.0.0.1:1", work_dir.directory(),
                    /*exec_port=*/metrics ? 0 : taken_port, 0, 0,
                    /*metrics_port=*/metrics ? taken_port : 0));
-    event.wait_until_log_contains(expected);
-    EXPECT_EQ(event.wait_for_exit_code(), EXIT_FAILURE);
+    ASSERT_TRUE(event) << event.error();
+    ASSERT_TRUE(event->wait_until_log_contains(expected));
+    ASSERT_TRUE(event->exits_with(EXIT_FAILURE));
   }
 }
 
@@ -422,12 +424,14 @@ TEST(HogEventProcess, ExitsCleanlyWhenAPortIsTaken)
 TEST(HogEventProcess, ExitsCleanlyWhenTheMempoolAddressDoesNotResolve)
 {
   TmpDir work_dir;
-  DaemonProcess event =
+  auto event =
       DaemonProcess::start(HOG_EVENT_BINARY,
                            event_args("unresolvable.invalid:1",
                                       work_dir.directory(), 0, 0, 0, 0));
-  event.wait_until_log_contains("cannot resolve unresolvable.invalid:1");
-  EXPECT_EQ(event.wait_for_exit_code(), EXIT_FAILURE);
+  ASSERT_TRUE(event) << event.error();
+  ASSERT_TRUE(
+      event->wait_until_log_contains("cannot resolve unresolvable.invalid:1"));
+  ASSERT_TRUE(event->exits_with(EXIT_FAILURE));
 }
 
 } // namespace

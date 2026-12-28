@@ -30,7 +30,6 @@
 #include "hogd/hog_exec/runtime/runtime.h"
 #include "invoke_args.hh"
 #include "invoke_flag.hh"
-#include "rpc_types.hh"
 #include "storage_item.hh"
 #include "syscall.hh"
 #include "syscall_error.hh"
@@ -133,7 +132,8 @@ consume_expecting(NativeSyscallContext &ctx, uint8_t expected)
   uint8_t entry = 0;
   RuntimeMemoryLength written_len = 0;
   auto res = co_await ctx.syscall<SyscallNo::kRetrocausalQueueConsume>(
-      key, false, std::as_writable_bytes(std::span(&entry, 1)), written_len);
+      key, /*peek=*/false, std::as_writable_bytes(std::span(&entry, 1)),
+      written_len);
   if (!res.has_value() ||
       res.value() != SyscallErrorCode::kSyscallErrorCodeNone ||
       written_len != 1 || entry != expected) {
@@ -410,12 +410,6 @@ run_step(NativeSyscallContext &ctx, Step const &step)
 // NOLINTNEXTLINE(misc-use-internal-linkage)
 class StorageFlagsTest : public ::testing::Test,
                          public NativeContractTestFramework {
-public:
-  StorageFlagsTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
 protected:
   void SetUp() override
   {

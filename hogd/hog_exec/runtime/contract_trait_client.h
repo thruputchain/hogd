@@ -49,12 +49,14 @@ public:
   {
     auto calldata = trait_meta_t::template make_calldata<Name>(
         std::forward<decltype(args)>(args)...);
-    trace("Invoke method {} (Name {}) calldata: {}",
-          encode_hex(std::as_bytes(
-              std::span(trait_meta_t::template entrypoint<Name>().data(), 8))),
-          std::string_view(reinterpret_cast<const char *>(Name.get().data()),
-                           Name.get().size()),
-          x23::show(calldata));
+    if constexpr (should_log(LogLevel::kTrace)) {
+      trace("Invoke method {} (Name {}) calldata: {}",
+            encode_hex(std::as_bytes(std::span(
+                trait_meta_t::template entrypoint<Name>().data(), 8))),
+            std::string_view(reinterpret_cast<const char *>(Name.get().data()),
+                             Name.get().size()),
+            x23::show(calldata));
+    }
 
     CopyableInvokeOutputs outputs{};
     CopyableInvokeInputs inputs{
@@ -108,7 +110,9 @@ public:
         std::as_bytes(std::span(unwrapped_return_buffer->data(),
                                 unwrapped_return_buffer->size()));
 
-    trace("Received return buffer: {}", x23::show(*unwrapped_return_buffer));
+    if constexpr (should_log(LogLevel::kTrace)) {
+      trace("Received return buffer: {}", x23::show(*unwrapped_return_buffer));
+    }
 
     bool manually_reverted =
         outputs.frame_status == InvocationFrameStatusCode::Abort;

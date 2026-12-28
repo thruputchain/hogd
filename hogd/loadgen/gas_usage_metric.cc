@@ -1,11 +1,11 @@
 #include <cstdint>
 #include <cstdlib>
-#include <exception>
+#include <expected>
 #include <print>
-#include <stdexcept>
 #include <string>
 
 #include "exec_result.hh"
+#include "hogd/base/cli.h"
 #include "hogd/base/log.h"
 #include "hogd/base/types.h"
 #include "hogd/base/xdr_util.h"
@@ -23,12 +23,13 @@
 namespace hogd {
 namespace {
 
-void
+std::expected<void, std::string>
 run_gas_usage_metric(uint32_t num_accounts)
 {
   // Set up test framework (spins up DB server, executor, etc. in-process)
   NativeContractTestFramework framework(
-      /*log=*/false, BlockExecutionMode::kBlockExecutionModeProposal, false);
+      /*log=*/false, BlockExecutionMode::kBlockExecutionModeProposal,
+      /*empty_genesis=*/false);
 
   // Create ERC20 experiment
   auto exp = ERC20ExperimentState(ERC20PaymentsConfig{
@@ -38,52 +39,60 @@ run_gas_usage_metric(uint32_t num_accounts)
   auto context = make_hog_exec_context();
 
   // Generate experiment (creates genesis configuration and init txs)
-  auto init_result = exp.generate_experiment()();
+  auto init_result = exp.generate_experiment();
   if (!init_result.has_value()) {
-    throw std::runtime_error("Failed to generate ERC20 experiment");
+    return std::unexpected<std::string>("Failed to generate ERC20 experiment");
   }
 
   // Run genesis configuration initialization
   framework.run_genesis_initialization(
       init_result.value().genesis_configuration);
 
-  auto run_initialization_block = [&](auto const &init_block) {
+  auto run_initialization_block =
+      [&](auto const &init_block) -> std::expected<void, std::string> {
     for (auto const &tx : init_block) {
       // Create a new runtime context for each transaction (it's moved into
       // handler)
       auto handler = framework.make_new_system_call_handler(tx, *context);
       auto invoke_result = handler.root_invoke()();
       if (!invoke_result.is_root_success()) {
-        throw std::runtime_error("Initialization transaction execution failed");
+        return std::unexpected<std::string>(
+            "Initialization transaction execution failed");
       }
       if (auto r = handler.try_commit_transaction()();
           r != ExecResult::ExecResultOK) {
-        throw std::runtime_error("Failed to commit initialization transaction");
+        return std::unexpected<std::string>(
+            "Failed to commit initialization transaction");
       }
     }
     framework.advance_block();
+    return {};
   };
 
   // The ceremony deploys the configured contracts before the regular
   // initialization transactions mint the benchmark balances.
-  run_initialization_block(init_result.value().genesis_ceremony_txs);
+  if (auto ran =
+          run_initialization_block(init_result.value().genesis_ceremony_txs);
+      !ran) {
+    return ran;
+  }
   for (auto const &init_block : init_result.value().initialization_txs) {
-    run_initialization_block(init_block);
+    if (auto ran = run_initialization_block(init_block); !ran) {
+      return ran;
+    }
   }
 
   // Extend experiment to get one work transaction
   const BlockHeight expiry_height = 1'000'000;
   auto extend_result = exp.extend_experiment(1, expiry_height)();
   if (!extend_result.has_value()) {
-    throw std::runtime_error("Failed to extend ERC20 experiment");
+    return std::unexpected<std::string>("Failed to extend ERC20 experiment");
   }
 
   SignedTransactionBatch work_txs;
   parallel_batch_to_t(extend_result.value().work_txs, work_txs,
                       kNoBatchSizeLimit)();
-  if (work_txs.empty()) {
-    throw std::runtime_error("No transactions generated from extend");
-  }
+  CHECK(!work_txs.empty());
 
   // Execute the first transaction from extend()
   auto const &tx = work_txs[0];
@@ -94,18 +103,19 @@ run_gas_usage_metric(uint32_t num_accounts)
   auto invoke_result = handler.root_invoke()();
 
   if (!invoke_result.is_root_success()) {
-    throw std::runtime_error("Transaction execution failed");
+    return std::unexpected<std::string>("Transaction execution failed");
   }
 
   // Commit the transaction
   if (auto r = handler.try_commit_transaction()();
       r != ExecResult::ExecResultOK) {
-    throw std::runtime_error("Failed to commit transaction");
+    return std::unexpected<std::string>("Failed to commit transaction");
   }
 
   // Print gas consumption
   std::println("ERC20 Payment Experiment: Gas consumed: {}",
                invoke_result.gas_consumed_);
+  return {};
 }
 
 } // namespace
@@ -139,7 +149,8 @@ main(int argc, char *argv[]) // NOLINT(bugprone-exception-escape)
   while ((opt = getopt(argc, argv, "a:h")) != -1) {
     switch (opt) {
     case 'a':
-      num_accounts = std::stoi(optarg);
+      num_accounts =
+          hogd::parse_integer_arg<uint32_t>("-a", optarg, argv, usage);
       break;
     case 'h':
       usage(argv);
@@ -150,10 +161,8 @@ main(int argc, char *argv[]) // NOLINT(bugprone-exception-escape)
   }
   // NOLINTEND(misc-include-cleaner)
 
-  try {
-    hogd::run_gas_usage_metric(num_accounts);
-  } catch (std::exception const &e) {
-    hogd::error("{}", e.what());
+  if (auto ran = hogd::run_gas_usage_metric(num_accounts); !ran) {
+    hogd::error("{}", ran.error());
     return EXIT_FAILURE;
   }
 

@@ -8,7 +8,6 @@
 #include "event.hh"
 #include "indexer.hh"
 #include "types.hh"
-#include "x23/async.h"
 #include "x23/vec.h"
 
 namespace hogd {
@@ -42,11 +41,11 @@ compute_indexer_outbox_event_root(const TxEventLogBatch &event_logs,
 // txs by [SignedTransactionHash], so this root is not recomputable from it.
 IndexerPayloadStatus<TxsHash>
 compute_indexer_txs_root(const ProposedTransactionBatch &tx_bodies);
-x23::Async<IndexerPayloadStatus<void>>
+IndexerPayloadStatus<void>
 validate_indexer_committed_payload(const IndexerCommittedBlockPayload &payload);
-x23::Async<IndexerPayloadStatus<IndexerCommittedBlock>>
+IndexerPayloadStatus<IndexerCommittedBlock>
 make_indexer_committed_block(const IndexerCommittedBlockPayload &payload);
-x23::Async<IndexerPayloadStatus<void>>
+IndexerPayloadStatus<void>
 validate_indexer_committed_block(const IndexerCommittedBlock &block);
 
 } // namespace hogd

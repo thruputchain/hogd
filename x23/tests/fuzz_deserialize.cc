@@ -22,29 +22,21 @@ void
 try_xdr(const uint8_t *data, size_t size)
 {
   T val{};
-  try {
-    x23::Buf buf(data, data + size);
-    x23::BufViewEnd view(buf);
-    x23::deserialize_from(&val, view);
-  } catch (const x23::XdrException &) {
-    // Expected for invalid input
-  }
+  x23::Buf buf(data, data + size);
+  x23::BufViewEnd view(buf);
+  (void)x23::try_deserialize_from(&val, view);
 }
 
 // Strict XDR deserialization: rejects trailing data and non-4-aligned input.
-// Exercises different error paths than deserialize_from.
+// Exercises different error paths than try_deserialize_from.
 template<typename T>
 void
 try_xdr_strict(const uint8_t *data, size_t size)
 {
   T val{};
-  try {
-    x23::Buf buf(data, data + size);
-    x23::BufViewEnd view(buf);
-    x23::deserialize(&val, view);
-  } catch (const x23::XdrException &) {
-    // Expected for invalid input
-  }
+  x23::Buf buf(data, data + size);
+  x23::BufViewEnd view(buf);
+  (void)x23::try_deserialize(&val, view);
 }
 
 template<typename T>

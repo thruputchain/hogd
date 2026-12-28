@@ -5,8 +5,6 @@
 #include <atomic>
 #include <cassert>
 #include <cerrno>
-#include <concepts>
-#include <coroutine>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -37,6 +35,7 @@
 #include "hogd/base/types.h"
 #include "hogd/container/merkle/merkle_trie.h"
 #include "indexer_payload_validation.h"
+#include "outbound_queue.hh"
 #include "rpc_types.hh"
 #include "transaction.hh"
 #include "types.hh"
@@ -107,12 +106,13 @@ EventBlockContext::EventBlockContext(std::string_view work_directory,
                                      BlockID block_id,
                                      ReusableEventBlockContextData data,
                                      x23::UniqueFd events_file)
-  : trie_(std::move(data.trie)), work_directory_(work_directory),
-    block_id_(block_id), buffers_(std::move(data.buffers)),
-    events_file_(std::move(events_file))
+  : trie_(std::move(data.trie)), outbound_tree_(std::move(data.outbound_tree)),
+    work_directory_(work_directory), block_id_(block_id),
+    buffers_(std::move(data.buffers)), events_file_(std::move(events_file))
 {
   CHECK(static_cast<bool>(events_file_));
   trie_->clear();
+  outbound_tree_->clear();
   {
     auto ul = buffers_.lock_threads();
     buffers_.for_each(ul, [](detail::EventContext &ctx) {
@@ -125,14 +125,18 @@ EventBlockContext::EventBlockContext(std::string_view work_directory,
 ReusableEventBlockContextData
 EventBlockContext::extract_data()
 {
-  return ReusableEventBlockContextData(std::move(trie_), std::move(buffers_));
+  return ReusableEventBlockContextData(std::move(trie_),
+                                       std::move(outbound_tree_),
+                                       std::move(buffers_));
 }
 
-x23::Async<bool>
-EventBlockContext::add_event(TxEventLog event, ProposedTransaction body)
+x23::MaybeAsync<bool>
+EventBlockContext::add_event(const TxEventLog &event,
+                             const ProposedTransaction &body,
+                             std::span<const OutboundMessage> outbound)
 {
   if (open_executor_handles_.load(std::memory_order_acquire) == 0) {
-    co_return false;
+    return false;
   }
 
   static PerThread<x23::Buf> serialize_buf;
@@ -147,13 +151,19 @@ EventBlockContext::add_event(TxEventLog event, ProposedTransaction body)
   auto key = data.subspan(0, 32);
   auto value = data.subspan(32);
 
-  // WARNING: insert must happen BEFORE write_event.  write_event may
-  // co_await internally, which can resume the coroutine on a different thread.
-  // key and value are spans into the static PerThread serialize_buf for this
-  // thread — if we co_await first, another coroutine on the original thread
-  // could overwrite serialize_buf, leaving key/value pointing at stale or freed
+  // WARNING: insert must happen BEFORE write_event.  write_event may hand off
+  // to a coroutine that waits, which can resume on a different thread. key and
+  // value are spans into the static PerThread serialize_buf for this thread --
+  // if we waited first, another coroutine on the original thread could
+  // overwrite serialize_buf, leaving key/value pointing at stale or freed
   // memory.
   CHECK(trie_->insert(key, value));
+
+  // Also before write_event: the caller's messages may not outlive this call's
+  // return. A message the block already has adds nothing to the tree.
+  for (const OutboundMessage &message : outbound) {
+    outbound_tree_->insert(message);
+  }
 
   // Stream the event log and its body to the events file as one pair. The pair
   // is what the indexer consumes and what restart promotion reads back, so this
@@ -172,15 +182,17 @@ EventBlockContext::add_event(TxEventLog event, ProposedTransaction body)
   pair_buf->append_range(std::span(*serialize_buf).first(event_xdr_size));
   x23::serialize_to(&*pair_buf, body);
 
-  using write_event_result_t =
-      decltype(std::declval<EventBlockContext &>().write_event(
-          std::declval<std::span<const uint8_t>>()));
-  static_assert(
-      std::same_as<decltype(std::declval<write_event_result_t::promise_type &>()
-                                .initial_suspend()),
-                   std::suspend_never>);
-  co_await write_event(std::span(*pair_buf));
-  co_return true;
+  // write_event() copies pair_buf into this thread's staging buffer before it
+  // returns, so pair_buf is free for reuse whichever arm comes back.
+  auto written = write_event(std::span(*pair_buf));
+  if (written.has_value()) {
+    return true;
+  }
+  // Sigh: noexcept, or a failed frame alloc would destroy a live Async.
+  return [](x23::MaybeAsync<void> pending) noexcept -> x23::Async<bool> {
+    co_await pending;
+    co_return true;
+  }(std::move(written));
 }
 
 SHA256Hash
@@ -188,6 +200,12 @@ EventBlockContext::get_root_hash()
 {
   trie_->generate_all_hashes(available_parallelism());
   return trie_->get_root_hash();
+}
+
+OutboundHash
+EventBlockContext::get_outbound_hash() const
+{
+  return outbound_tree_->root_hash(available_parallelism());
 }
 
 void
@@ -215,6 +233,41 @@ EventBlockContext::publish_file(x23::CoroGuard const & /*unused*/,
   }
   if (std::remove(old_name.c_str()) != 0) {
     panic("failed to remove temp events file '{}': {}", old_name,
+          strerror(errno));
+  }
+}
+
+void
+EventBlockContext::publish_outbound_file(x23::CoroGuard const & /*unused*/,
+                                         SHA256Hash const &hash)
+{
+  auto temp_name = temp_outbound_filename(work_directory_, block_id_);
+  // A crash can leave the temp name linked to a published file, so it is
+  // unlinked rather than written in place; see create_events_file().
+  if (unlink(temp_name.c_str()) != 0 && errno != ENOENT) {
+    panic("failed to unlink stale temp outbound file '{}': {}", temp_name,
+          strerror(errno));
+  }
+  // NOLINTNEXTLINE(misc-include-cleaner)
+  x23::UniqueFd file(
+      open(temp_name.c_str(), O_CREAT | O_EXCL | O_WRONLY, 0666));
+  if (!file) {
+    panic("failed to open outbound file '{}': {}", temp_name, strerror(errno));
+  }
+  const x23::Buf bytes = x23::serialize(outbound_tree_->leaves());
+  if (auto written = x23::fullwrite(file, x23::BufView(bytes)); !written) {
+    panic("failed to write outbound file '{}': {}", temp_name, written.error());
+  }
+  if (fsync(file.get()) != 0) {
+    panic("failed to fsync outbound file '{}': {}", temp_name, strerror(errno));
+  }
+  auto final_name = final_outbound_filename(work_directory_, hash);
+  if (link(temp_name.c_str(), final_name.c_str()) != 0 && errno != EEXIST) {
+    panic("failed to link outbound file '{}' to '{}': {}", temp_name,
+          final_name, strerror(errno));
+  }
+  if (std::remove(temp_name.c_str()) != 0) {
+    panic("failed to remove temp outbound file '{}': {}", temp_name,
           strerror(errno));
   }
 }
@@ -314,11 +367,11 @@ EventBlockContext::flush_buffer_async(std::vector<uint8_t> buf)
   co_return;
 }
 
-x23::Async<void>
+x23::MaybeAsync<void>
 EventBlockContext::write_event(std::span<const uint8_t> data)
 {
-  // DO NOT SUSPEND while still using the data parameter!  That would hold a
-  // reference to PerThread data across a coroutine suspend point!
+  // This part never waits, so it may use data, which can point at PerThread
+  // storage: nothing here can resume on another thread.
 #if __cpp_lib_containers_ranges >= 202202L
   buffers_->buf.append_range(data);
 #else
@@ -326,42 +379,40 @@ EventBlockContext::write_event(std::span<const uint8_t> data)
 #endif
   buffers_->event_count++;
 
-  // data is no longer used; clear the reference to the span just to be
-  // defensive.
-  data = {};
-
-  if (buffers_->buf.size() >= kBufferThreshold) {
-    // Extract the buffer from the current thread's PerThread slot BEFORE the
-    // co_await.  After co_await, the coroutine may resume on a different
-    // thread, so buffers_-> would resolve to that thread's slot instead of the
-    // one that exceeded the threshold.
-    using buf_t = std::decay_t<decltype(buffers_->buf)>;
-    buf_t buf = std::move(buffers_->buf);
-    buffers_->buf.clear();
-    {
-      // By the time this coroutine returns, pending_write_count_ will have been
-      // incremented or the state_ has already been set as kAbandoned or
-      // kFinishing and we do not spawn a new detached coroutine
-      x23::CoroGuard g;
-      co_await g(lock_);
-      if (state_ != BlockState::kActive) {
-        x23assert(state_ == BlockState::kAbandoned ||
-                  state_ == BlockState::kFinishing);
-        if (state_ == BlockState::kFinishing) {
-          // Insert into the current thread's PerThread slot (which may differ
-          // from the slot we extracted from before co_await).
-          // finish_file_write() drains every slot via for_each(), so the data
-          // will be captured regardless of which slot holds it.  We hold lock_,
-          // so finish_file_write() cannot iterate until we release.
-          buffers_->buf.insert(buffers_->buf.end(), buf.begin(), buf.end());
-        }
-        co_return;
-      }
-      pending_write_count_++;
-    }
-
-    flush_buffer_async(std::move(buf));
+  if (buffers_->buf.size() < kBufferThreshold) {
+    return {};
   }
+
+  // Take the buffer from this thread's slot now; the flush may resume
+  // elsewhere.
+  std::vector<uint8_t> buf = std::move(buffers_->buf);
+  buffers_->buf.clear();
+  return flush_full_buffer(std::move(buf));
+}
+
+x23::Async<void>
+EventBlockContext::flush_full_buffer(std::vector<uint8_t> buf)
+{
+  {
+    // By the time this coroutine returns, pending_write_count_ will have been
+    // incremented or the state_ has already been set as kAbandoned or
+    // kFinishing and we do not spawn a new detached coroutine
+    x23::CoroGuard g;
+    co_await g(lock_);
+    if (state_ != BlockState::kActive) {
+      x23assert(state_ == BlockState::kAbandoned ||
+                state_ == BlockState::kFinishing);
+      if (state_ == BlockState::kFinishing) {
+        // finish_file_write() drains every slot under lock_, which we hold, so
+        // any thread's slot will do.
+        buffers_->buf.insert(buffers_->buf.end(), buf.begin(), buf.end());
+      }
+      co_return;
+    }
+    pending_write_count_++;
+  }
+
+  flush_buffer_async(std::move(buf));
 }
 
 x23::Async<void>
@@ -452,6 +503,9 @@ EventBlockContext::finish_file(SHA256Hash const &hash)
   root_hash_ = hash;
   has_root_hash_ = true;
   auto ts4 = x23::fastclock::now();
+  // Before the events file, so that an events file under its final name means
+  // the block's outbound file is there too.
+  publish_outbound_file(g, hash);
   publish_file(g, hash);
   auto ts5 = x23::fastclock::now();
   log_stats.publish_ns = (ts5 - ts4).count();

@@ -113,8 +113,11 @@ fi
 # Build chatter to stderr: with no --out the benchmark writes to stdout, and
 # configure/build output mixed in would produce a file that is not JSON.
 echo "building rv32_syscall_entry_bench (Release) in ${BUILD_DIR}..." >&2
+# ML-DSA gas must cover the slowest verifier hogd ships, its portable C code
+# (hogd/crypto/CMakeLists.txt), so measure that one even on an AVX2 host.
 "${REPO_ROOT}/scripts/build.sh" -d "${BUILD_DIR}" -t Release \
-  -x "-DBUILD_BENCHMARKS=ON" rv32_syscall_entry_bench >&2
+  -x "-DBUILD_BENCHMARKS=ON" -x "-DHOGD_MLDSA_NATIVE=OFF" \
+  rv32_syscall_entry_bench >&2
 
 BINARY="${BUILD_DIR}/hogd/hog_exec/runtime/rv32_syscall_entry_bench"
 if [[ ! -x "${BINARY}" ]]; then

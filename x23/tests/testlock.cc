@@ -1,6 +1,7 @@
 #include <atomic>
 #include <mutex>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -8,6 +9,8 @@
 #include "x23/testlock.h"
 
 using namespace x23;
+
+static_assert(!std::is_convertible_v<SharedLock &, TestLock &>);
 
 TEST(TestLock, TryLockBusyAndCrossThreadUnlock)
 {

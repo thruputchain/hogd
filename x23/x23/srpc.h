@@ -119,6 +119,8 @@ public:
 protected:
   using Xid = std::uint32_t;
 
+  struct BlockingFd {};
+  SRpcFd(UniqueFd fd, BlockingFd);
   virtual ~SRpcFd();
 
   // Enqueue a serialized call. record must be a complete RPC record
@@ -216,39 +218,61 @@ private:
       msg_set_reply_stat(&err, PROC_UNAVAIL);
       d_.logger_.template log_server<VersMeta>(callmsg_);
       d_.logger_.template log_server<VersMeta>(err);
-      return make_record(err);
+      Buf ret;
+      detail::make_error_record_to(&ret, err);
+      return ret;
     }
     template<typename ProcMeta> Buf operator()() const
     {
       using enum accept_stat;
       typename ProcMeta::arg_type args;
       rpc_msg rmsg{.xid = callmsg_.xid};
-      try {
-        deserialize(&args, argbytes_);
-      } catch (const XdrException &e) {
-        msg_set_reply_stat(&rmsg, GARBAGE_ARGS);
-        if constexpr (!std::same_as<Logger, RpcNoLogger>) {
-          d_.logger_.template log_server<ProcMeta>(callmsg_);
-          d_.logger_.template log_server<ProcMeta>(
-              rmsg, uformat(" deserialization error: {}", e.what()));
+#ifdef __cpp_exceptions
+      try
+#endif
+      {
+        if (auto status = try_deserialize(&args, argbytes_); !status) {
+          msg_set_reply_stat(&rmsg, GARBAGE_ARGS);
+          if constexpr (!std::same_as<Logger, RpcNoLogger>) {
+            d_.logger_.template log_server<ProcMeta>(callmsg_);
+            d_.logger_.template log_server<ProcMeta>(
+                rmsg, uformat(" deserialization error: {}", status.error()));
+          }
+          Buf ret;
+          detail::make_error_record_to(&ret, rmsg);
+          return ret;
         }
-        return make_record(rmsg);
-      } catch (const std::exception &e) {
-        // Argument decode can throw exceptions other than XdrException --
-        // notably std::bad_alloc when an unbounded vector of zero-wire-size
-        // elements is decoded with a huge count.  Convert them to SYSTEM_ERR
-        // rather than letting them cross the noexcept SRpcFd::input boundary
-        // and terminate the process.
+      }
+#ifdef __cpp_exceptions
+      catch (const std::exception &e) {
+        // Storage exceptions must not escape the noexcept input boundary.
         msg_set_reply_stat(&rmsg, SYSTEM_ERR);
         if constexpr (!std::same_as<Logger, RpcNoLogger>) {
           d_.logger_.template log_server<ProcMeta>(callmsg_);
           d_.logger_.template log_server<ProcMeta>(
               rmsg, uformat(" deserialization error: {}", e.what()));
         }
-        return make_record(rmsg);
+        Buf ret;
+        detail::make_error_record_to(&ret, rmsg);
+        return ret;
       }
+#endif
       d_.logger_.template log_server<ProcMeta>(callmsg_, args);
-      try {
+      auto error = [&](const auto &message) {
+        msg_set_reply_stat(&rmsg, SYSTEM_ERR);
+        std::println(stderr, "{}::{}: {}", ProcMeta::version_meta::version_name,
+                     ProcMeta::proc_name, message);
+        if constexpr (!std::same_as<Logger, RpcNoLogger>)
+          d_.logger_.template log_server<ProcMeta>(rmsg,
+                                                   uformat(" {}", message));
+        Buf ret;
+        detail::make_error_record_to(&ret, rmsg);
+        return ret;
+      };
+#ifdef __cpp_exceptions
+      try
+#endif
+      {
         auto res = detail::void_to_0tuple([&] {
           return std::apply(
               [&](auto &...ea) {
@@ -258,16 +282,17 @@ private:
         });
         msg_set_reply_stat(&rmsg, SUCCESS);
         d_.logger_.template log_server<ProcMeta>(rmsg, res);
-        return make_record(rmsg, res);
-      } catch (const std::exception &e) {
-        msg_set_reply_stat(&rmsg, SYSTEM_ERR);
-        std::println(stderr, "{}::{}: {}", ProcMeta::version_meta::version_name,
-                     ProcMeta::proc_name, e.what());
-        if constexpr (!std::same_as<Logger, RpcNoLogger>)
-          d_.logger_.template log_server<ProcMeta>(rmsg,
-                                                   uformat(" {}", e.what()));
-        return make_record(rmsg);
+        Buf ret;
+        if (auto status = try_make_record_to(&ret, rmsg, res); !status)
+            [[unlikely]]
+          ret = error(status.error());
+        return ret;
       }
+#ifdef __cpp_exceptions
+      catch (const std::exception &e) {
+        return error(e.what());
+      }
+#endif
     }
   };
 };
@@ -321,13 +346,75 @@ template<typename Logger = RpcNoLogger> struct SRpcStream : public SRpcFd {
     SRpcStream *s_;
     const CpuSet *cpus_{};
     Configurator(SRpcStream *s) : s_(s) {}
+    Configurator(Configurator &&other)
+      : s_(std::exchange(other.s_, nullptr)), cpus_(other.cpus_)
+    {}
+    Configurator(const Configurator &) = delete;
     void set_affinity(const CpuSet *cpus) { cpus_ = cpus; }
     SRpcStream *operator->() const { return s_; }
-    ~Configurator() { s_->go(cpus_); }
+    ~Configurator()
+    {
+      if (s_)
+        s_->go(cpus_);
+    }
   };
+
+  [[nodiscard]] static std::expected<Configurator, Errno>
+  try_make(UniqueFd fd, Logger logger = {})
+  {
+    if (auto err = try_set_nodelay(fd))
+      return std::unexpected{err};
+    if (auto err = try_set_nonblock(fd, /*on=*/false))
+      return std::unexpected{err};
+    return std::expected<Configurator, Errno>{
+        std::in_place,
+        new SRpcStream(std::move(fd), std::move(logger), super::BlockingFd{})};
+  }
+
+  template<typename VersMeta>
+  [[nodiscard]] XdrStatus<typename VersMeta::template try_client<ClientRef>>
+  try_client(VersMeta /*unused*/ = {})
+  {
+    if (auto status = try_check_max_message_size(max_message_size_); !status)
+      return status.error();
+    return XdrStatus<typename VersMeta::template try_client<ClientRef>>{
+        std::in_place, *this};
+  }
+
+  template<typename ProcMeta>
+  [[nodiscard]] XdrStatus<typename ProcMeta::return_type>
+  try_send_call(const is_xdr_serializable auto &...args)
+  {
+    return try_send_call<ProcMeta>(nullptr, args...);
+  }
 
   template<typename ProcMeta>
   ProcMeta::return_type send_call(const is_xdr_serializable auto &...args)
+  {
+    rpc_msg error_reply;
+    auto ret = try_send_call<ProcMeta>(&error_reply, args...);
+    if (!ret) [[unlikely]] {
+      auto name = std::format("{}::{}", ProcMeta::version_meta::version_name,
+                              ProcMeta::proc_name);
+      switch (ret.error().code()) {
+      case XdrErrorCode::kRecordTooLarge:
+        X23_THROW_OR_ABORT(XdrLengthError("{}: {}", name, ret.error()));
+      case XdrErrorCode::kMessageTooLarge:
+        X23_THROW_OR_ABORT(XdrBadInput("{}: {}", name, ret.error()));
+      case XdrErrorCode::kRpcFailed:
+        X23_THROW_OR_ABORT(
+            XdrCallFailed(std::move(error_reply), std::move(name)));
+      default:
+        X23_THROW_OR_ABORT(XdrException("{}: {}", name, ret.error()));
+      }
+    }
+    return *std::move(ret);
+  }
+
+  // On kRpcFailed, error_reply receives the decoded rejection header.
+  template<typename ProcMeta>
+  [[nodiscard]] XdrStatus<typename ProcMeta::return_type>
+  try_send_call(rpc_msg *error_reply, const is_xdr_serializable auto &...args)
   {
     // If this fails, you tried to make a blocking RPC call from
     // within a coroutine, which can cause deadlock.
@@ -338,97 +425,92 @@ template<typename Logger = RpcNoLogger> struct SRpcStream : public SRpcFd {
     const bool logging = logger_.active();
     Xid xid = logging ? genxid() : 0;
     msg.xid = xid;
-    Buf record = make_record(msg, args...);
+    Buf record;
+    if (auto status = try_make_record_to(&record, msg, args...); !status)
+        [[unlikely]]
+      return XdrError{XdrErrorCode::kRecordTooLarge};
 
     if (record.size() - 4 > max_message_size_) [[unlikely]]
-      throw XdrBadInput("{}::{}: message size {} exceeds maximum {}",
-                        ProcMeta::version_meta::version_name,
-                        ProcMeta::proc_name, record.size() - 4,
-                        max_message_size_);
+      return XdrError{XdrErrorCode::kMessageTooLarge};
 
-    using ErrType = std::variant<XdrException, XdrCallFailed>;
-    std::expected<typename ProcMeta::return_type, ErrType> ret;
+    XdrStatus<typename ProcMeta::return_type> ret;
     std::binary_semaphore done{0};
 
-    write_call(record, [&](rpc_msg *msg, BufView res) {
+    write_call(std::move(record), [&](rpc_msg *msg, BufView res) {
       if (!msg) {
-        auto err = std::format("EOF waiting for result of {}::{}",
+        if (logging)
+          logger_.log_client_fail(
+              xid, std::format("EOF waiting for result of {}::{}",
                                ProcMeta::version_meta::version_name,
-                               ProcMeta::proc_name);
-        logger_.log_client_fail(xid, err);
-        ret = std::unexpected{XdrException(err)};
+                               ProcMeta::proc_name));
+        ret = XdrError{XdrErrorCode::kConnectionClosed};
       }
       else if (!rpc_is_success(*msg)) {
         logger_.template log_client<ProcMeta>(*msg);
-        XdrCallFailed err(std::move(*msg));
-        err.what_ =
-            std::format("{}::{}: {}", ProcMeta::version_meta::version_name,
-                        ProcMeta::proc_name, err.what_);
-        ret = std::unexpected{std::move(err)};
+        if (error_reply)
+          *error_reply = std::move(*msg);
+        ret = XdrError{XdrErrorCode::kRpcFailed};
       }
       else
-        try {
+#ifdef __cpp_exceptions
+        try
+#endif
+        {
+          XdrStatus<void> status;
           if constexpr (std::is_void_v<typename decltype(ret)::value_type>) {
-            if (!res.empty())
-              throw XdrBadInput("Received bytes for void result of {}::{}",
-                                ProcMeta::version_meta::version_name,
-                                ProcMeta::proc_name);
+            std::tuple<> empty;
+            status = try_deserialize(&empty, res);
           }
-          else {
-            deserialize(&ret.value(), res);
-            logger_.template log_client<ProcMeta>(*msg, ret.value());
+          else
+            status = try_deserialize(&*ret, res);
+          if (!status) {
+            if (logging)
+              logger_.template log_client<ProcMeta>(
+                  *msg, uformat("deserialization error: {}", status.error()));
+            ret = status.error();
           }
-        } catch (XdrException &e) {
-          // Catch the XdrException base, not just XdrBadInput: a malformed
-          // reply body can also throw XdrLengthError (e.g. an oversized
-          // bounded vector count), and letting a sibling escape this callback
-          // would cross the noexcept boundary in SRpcFd::input and call
-          // std::terminate.  Hand the caught exception back to the blocked
-          // caller as-is; callers catch the generic XdrException base.
-          if (logging)
-            logger_.template log_client<ProcMeta>(
-                *msg, uformat("deserializion error: {}", e.what()));
-          e.what_ =
-              std::format("{}::{}: {}", ProcMeta::version_meta::version_name,
-                          ProcMeta::proc_name, e.what_);
-          ret = std::unexpected{std::move(e)};
-        } catch (const std::exception &e) {
-          // A non-XdrException here (notably std::bad_alloc from decoding a
-          // reply that contains an unbounded vector of zero-wire-size
-          // elements) must likewise not escape this callback and cross the
-          // noexcept SRpcFd::input boundary.  Surface it to the caller as an
-          // XdrException, symmetric with the SRPC server argument-decode path.
-          if (logging)
-            logger_.template log_client<ProcMeta>(
-                *msg, uformat("deserializion error: {}", e.what()));
-          ret = std::unexpected{XdrException(
-              std::format("{}::{}: {}", ProcMeta::version_meta::version_name,
-                          ProcMeta::proc_name, e.what()))};
+          else if constexpr (!std::is_void_v<
+                                 typename decltype(ret)::value_type>)
+            logger_.template log_client<ProcMeta>(*msg, *ret);
         }
+#ifdef __cpp_exceptions
+        catch (const std::exception &e) {
+          // Hand storage exceptions back to the blocked caller.
+          if (logging)
+            logger_.template log_client<ProcMeta>(
+                *msg, uformat("deserializion error: {}", e.what()));
+          ret = XdrError{XdrErrorCode::kSystemError};
+        }
+#endif
       done.release();
     });
     logger_.template log_client<ProcMeta>(msg, std::forward_as_tuple(args...));
 
     done.acquire();
-
-    if (!ret)
-      std::visit([&](auto e) { throw e; }, ret.error());
-    return *std::move(ret);
+    return ret;
   }
+
+private:
+  SRpcStream(UniqueFd fd, Logger logger, super::BlockingFd ready)
+    : super(std::move(fd), ready), logger_(std::move(logger))
+  {}
 };
 
 template<typename Logger = RpcNoLogger>
 typename SRpcStream<Logger>::Configurator
 srpc_stream(int fd, Logger logger = {})
 {
-  return new SRpcStream(UniqueFd{fd}, std::move(logger));
+  auto result = SRpcStream<Logger>::try_make(UniqueFd{fd}, std::move(logger));
+  if (!result)
+    result.error().raise("srpc_stream");
+  return *std::move(result);
 }
 
 template<typename Logger = RpcLogger>
 inline SRpcStream<Logger>::Configurator
 srpc_stream_logged(int fd, int logfd = RpcLogger::default_logfd)
 {
-  return new SRpcStream<Logger>(UniqueFd{fd}, Logger(fd, logfd));
+  return srpc_stream(fd, Logger(fd, logfd));
 }
 
 template<typename Logger>
@@ -444,6 +526,18 @@ struct SRpcMulticlient : RefCount, PerCpuSet<RefPtr<SRpcStream<Logger>>, true> {
     return typename VersMeta::template client<ClientRef>{ClientRef{*this}};
   }
 
+  template<typename VersMeta> auto try_client(VersMeta /*unused*/ = {})
+  {
+    return typename VersMeta::template try_client<ClientRef>{ClientRef{*this}};
+  }
+
+  template<typename ProcMeta>
+  [[nodiscard]] XdrStatus<typename ProcMeta::return_type>
+  try_send_call(const is_xdr_serializable auto &...args)
+  {
+    return this->lookup()->template try_send_call<ProcMeta>(args...);
+  }
+
   template<typename ProcMeta>
   ProcMeta::return_type send_call(const is_xdr_serializable auto &...args)
   {
@@ -454,27 +548,42 @@ struct SRpcMulticlient : RefCount, PerCpuSet<RefPtr<SRpcStream<Logger>>, true> {
                         const CpuMap &map = *llc_map,
                         int logfd = RpcLogger::default_logfd)
   {
-    return *new SRpcMulticlient(ss, map, logfd);
+    auto result = try_make(ss, map, logfd);
+    if (!result)
+      result.error().raise("SRpcMulticlient::make({})", HostPort(ss));
+    return *std::move(result);
+  }
+
+  [[nodiscard]] static std::expected<ClientRef, Errno>
+  try_make(const struct sockaddr_storage &ss, const CpuMap &map = *llc_map,
+           int logfd = RpcLogger::default_logfd)
+  {
+    if (!try_check_max_message_size(default_max_message_size))
+      return Errno{EINVAL};
+    ClientRef ret = *new SRpcMulticlient(map);
+    auto status = ret->try_populate(
+        [&](const CpuSet &set)
+            -> std::expected<typename super2::value_type, Errno> {
+          auto conn = tcpconnect(ss);
+          if (!conn)
+            return conn.error();
+          auto logger = RpcLogger::try_make<Logger>(conn->get(), logfd);
+          if (!logger)
+            return logger.error();
+          auto config = SRpcStream<Logger>::try_make(*std::move(conn),
+                                                     *std::move(logger));
+          if (!config)
+            return config.error();
+          config->set_affinity(&set);
+          return *config->operator->();
+        });
+    if (!status)
+      return status.error();
+    return ret;
   }
 
 protected:
-  SRpcMulticlient(const struct sockaddr_storage &ss, const CpuMap &map,
-                  int logfd)
-    : super2(map)
-  {
-    super2::populate(
-        [&ss, logfd](const CpuSet &set) -> SRpcStream<Logger>::ClientRef {
-          auto conn = tcpconnect(ss);
-          if (!conn)
-            conn.error().raise("connect({})", HostPort(ss));
-          int fd = conn->release();
-          set_nodelay(fd);
-          typename super2::value_type ret =
-              *new SRpcStream<Logger>(UniqueFd{fd}, Logger{fd, logfd});
-          ret->go(&set);
-          return ret;
-        });
-  }
+  explicit SRpcMulticlient(const CpuMap &map) : super2(map) {}
 };
 
 } // namespace x23

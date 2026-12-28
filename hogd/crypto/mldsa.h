@@ -4,7 +4,9 @@
 // its ML-DSA-65 parameter set. The implementation is mldsa-native (the
 // external/mldsa-native submodule), built for production without key
 // generation or signing; tests that need to make signatures use
-// mldsa_signer.h.
+// mldsa_signer.h. On x86_64 targets with AVX2 it uses mldsa-native's AVX2
+// backends, elsewhere its portable C code (see CMakeLists.txt). The results
+// are the same.
 
 #pragma once
 

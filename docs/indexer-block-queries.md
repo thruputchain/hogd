@@ -4,7 +4,7 @@
 
 | Method | Result |
 | --- | --- |
-| `get_block_by_height` | Canonical committed `ConsensusValue` |
+| `get_block_by_height` | Canonical committed `ConsensusValue` and the block's transaction count |
 | `get_transactions_by_block` | Paginated transaction hash and height references |
 
 The event service is the authoritative committed-block source. The indexer stores consensus metadata without duplicating transaction bodies or execution logs in a block archive.
@@ -59,7 +59,7 @@ To rebuild:
 
 1. Keep the old database and binary; record their protocol token and indexed tip.
 2. Confirm the event source can replay every height from 1 with compatible schemas. Resolve any gap before proceeding.
-3. Start a separate indexer with a fresh `--db-path`, the same `--event-addr`, and distinct `--block-explorer-port` and `--metrics-port` values.
+3. Start a separate indexer with a fresh `--db-path`, the same `--event-addr`, and distinct `--block-explorer-port`, `--metrics-port`, and `--operator-port` values.
 4. After catch-up, verify metadata hashes, reference membership against known receipts, empty blocks and bounds. Restart and repeat. Interrupted replay resumes from committed progress; repeated delivery is idempotent.
 5. Switch the gateway through the normal deployment procedure. Retain the old index. Switching back requires its matching binary and a compatible source protocol.
 

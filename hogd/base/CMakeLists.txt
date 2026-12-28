@@ -24,6 +24,7 @@ target_link_libraries(
 )
 
 add_library(base_test_objects OBJECT
+  ansi_color_test.cc
   arc_test.cc
   atomic_test.cc
   base_test.cc
@@ -38,14 +39,17 @@ add_library(base_test_objects OBJECT
   cpputil_test.cc
   io_test.cc
   json_test.cc
+  log_test.cc
   network_config_params_test.cc
   os_test.cc
+  parallel_batch_status_test.cc
   perthread_arc_test.cc
   perthread_test.cc
   rc_bytes_test.cc
   rc_test.cc
   status_test.cc
   string_test.cc
+  thread_checked_mutex_test.cc
   time_test.cc
   unique_function_test.cc
   wide_integral_test.cc
@@ -64,6 +68,7 @@ target_link_libraries(
 add_executable(
   base_test
   $<TARGET_OBJECTS:base_test_objects>
+  $<TARGET_OBJECTS:alloc_fault_test_support>
 )
 
 target_link_libraries(

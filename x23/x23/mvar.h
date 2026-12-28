@@ -238,7 +238,7 @@ private:
   Lock m_;
 };
 
-// MVar must not exceed default new alignment — over-aligned MVars
+// MVar must not exceed default new alignment: over-aligned MVars
 // crash in coroutine frames on GCC (bug #104177).  Use alignas on
 // the containing type (e.g. RunQueue) if cache-line alignment is needed.
 static_assert(alignof(MVar<int>) <= __STDCPP_DEFAULT_NEW_ALIGNMENT__);

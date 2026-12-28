@@ -1,5 +1,5 @@
 name: File Failure Issue
-description: Files a GitHub issue linking to the failed run so a human or agent can start diagnosing
+description: Files a GitHub issue linking to the failed run so a human or agent can start diagnosing, unless the workflow already has one open
 
 inputs:
   label:
@@ -42,6 +42,19 @@ runs:
                 '{name: $name, color: "b60205", description: "Auto-filed CI failure needing diagnosis"}')" \
             > /dev/null || true
 
+        TITLE_PREFIX="[${LABEL}] ${WORKFLOW_NAME}: "
+
+        # One open issue per workflow, so a broken main doesn't file one per push.
+        OPEN_ISSUE=$(api -G "https://api.github.com/repos/${REPO}/issues" \
+            -d state=open -d per_page=100 --data-urlencode "labels=${LABEL}" \
+            | jq -r --arg prefix "$TITLE_PREFIX" \
+                'map(select(.title | startswith($prefix)))[0].html_url // empty' \
+            || true)
+        if [ -n "$OPEN_ISSUE" ]; then
+            echo "Failure issue already open: ${OPEN_ISSUE}"
+            exit 0
+        fi
+
         RUN_URL="${SERVER_URL}/${REPO}/actions/runs/${RUN_ID}/attempts/${RUN_ATTEMPT}"
 
         JOBS_JSON=$(api "https://api.github.com/repos/${REPO}/actions/runs/${RUN_ID}/jobs?per_page=100" || echo '{}')
@@ -59,7 +72,7 @@ runs:
             FAILED_JOBS="(could not determine failed jobs; see the run link above)"
         fi
 
-        TITLE="[${LABEL}] ${WORKFLOW_NAME}: run #${RUN_NUMBER} failed"
+        TITLE="${TITLE_PREFIX}run #${RUN_NUMBER} failed"
         BODY="Workflow **${WORKFLOW_NAME}** failed.
 
         - **Run:** ${RUN_URL}

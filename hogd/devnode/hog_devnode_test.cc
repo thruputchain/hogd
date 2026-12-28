@@ -1,4 +1,5 @@
 #include "hogd/base/base58.h"
+#include "hogd/base/test_support/parallel_batch.h"
 
 #include <fcntl.h>
 #include <poll.h>
@@ -17,6 +18,7 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -35,7 +37,6 @@
 #include <mutex>
 #include <optional>
 #include <span>
-#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -68,6 +69,7 @@
 #include "hogd/base/string.h"
 #include "hogd/base/types.h"
 #include "hogd/base/xdr_util.h"
+#include "hogd/container/merkle/outbound_tree.h"
 #include "hogd/crypto/crypto.h"
 #include "hogd/crypto/domain_separators.h"
 #include "hogd/crypto/mldsa.h"
@@ -87,8 +89,6 @@
 #include "hogd/hog_exec/runtime/rv32/test_program_builder.h"
 #include "hogd/hog_mempool/shared.h"
 #include "hogd/init.h"
-#include "hogd/ramdb/db.h"
-#include "hogd/ramdb/db_status.h"
 #include "hogd/version.h"
 #include "hogd/xdr/protocol_token.h"
 #include "indexer.hh"
@@ -100,7 +100,9 @@
 #include "rpc_types.hh"
 #include "sched_coord.hh"
 #include "sched_gateway.hh"
+#include "syscall.hh"
 #include "transaction.hh"
+#include "transaction_trace.hh"
 #include "types.hh"
 #include "view.hh"
 #include "view_gateway.hh"
@@ -182,7 +184,7 @@ timeout_from_env(const char *name, std::chrono::seconds fallback)
   std::uint64_t seconds = std::strtoull(value, &end, 10);
   if (errno != 0 || end == value || *end != '\0' || seconds == 0 ||
       seconds > static_cast<std::uint64_t>(std::numeric_limits<int>::max())) {
-    throw std::runtime_error(std::format("invalid {} value", name));
+    panic("invalid {} value", name);
   }
   return std::chrono::seconds(static_cast<int>(seconds));
 }
@@ -266,7 +268,7 @@ read_to_end(int fd)
     if (errno == EINTR) {
       continue;
     }
-    throw std::runtime_error(errno_message("read", errno));
+    panic("{}", errno_message("read", errno));
   }
 }
 
@@ -358,12 +360,13 @@ capture_command_output(std::vector<std::string> args,
   return output;
 }
 
-std::string
+std::optional<std::string>
 read_file(std::filesystem::path const &path)
 {
   std::ifstream input(path, std::ios::binary);
   if (!input) {
-    throw std::runtime_error(std::format("failed to open {}", path.string()));
+    ADD_FAILURE() << std::format("failed to open {}", path.string());
+    return std::nullopt;
   }
   return std::string(std::istreambuf_iterator<char>(input),
                      std::istreambuf_iterator<char>());
@@ -377,17 +380,18 @@ hash_string(std::string_view bytes)
   return hasher.finalize();
 }
 
-int
+std::optional<int>
 path_mode(std::filesystem::path const &path)
 {
   struct stat stat_buffer{};
   if (::stat(path.c_str(), &stat_buffer) != 0) {
-    throw std::runtime_error(errno_message("stat", errno));
+    ADD_FAILURE() << errno_message("stat", errno);
+    return std::nullopt;
   }
   return static_cast<int>(stat_buffer.st_mode & 0777);
 }
 
-Readiness::Endpoint
+std::optional<Readiness::Endpoint>
 parse_endpoint(std::string_view endpoint, std::string_view name,
                std::string_view line)
 {
@@ -398,8 +402,9 @@ parse_endpoint(std::string_view endpoint, std::string_view name,
     if (close_bracket == std::string_view::npos ||
         close_bracket + 1 >= endpoint.size() ||
         endpoint[close_bracket + 1] != ':') {
-      throw std::runtime_error(
-          std::format("unexpected {} endpoint in readiness: {}", name, line));
+      ADD_FAILURE() << std::format("unexpected {} endpoint in readiness: {}",
+                                   name, line);
+      return std::nullopt;
     }
     host = endpoint.substr(1, close_bracket - 1);
     port_text = endpoint.substr(close_bracket + 2);
@@ -407,71 +412,76 @@ parse_endpoint(std::string_view endpoint, std::string_view name,
   else {
     std::size_t colon = endpoint.rfind(':');
     if (colon == std::string_view::npos) {
-      throw std::runtime_error(
-          std::format("unexpected {} endpoint in readiness: {}", name, line));
+      ADD_FAILURE() << std::format("unexpected {} endpoint in readiness: {}",
+                                   name, line);
+      return std::nullopt;
     }
     host = endpoint.substr(0, colon);
     port_text = endpoint.substr(colon + 1);
   }
 
-  std::size_t pos = 0;
-  std::uint64_t port = std::stoul(port_text, &pos, 10);
-  if (pos != port_text.size() || port == 0 || port > 65535) {
-    throw std::runtime_error(
-        std::format("unexpected {} port in readiness: {}", name, line));
+  std::uint16_t port = 0;
+  const char *const port_end = port_text.data() + port_text.size();
+  const auto parsed = std::from_chars(port_text.data(), port_end, port);
+  if (parsed.ec != std::errc{} || parsed.ptr != port_end || port == 0) {
+    ADD_FAILURE() << std::format("unexpected {} port in readiness: {}", name,
+                                 line);
+    return std::nullopt;
   }
 
-  return {.host = std::move(host), .port = static_cast<std::uint16_t>(port)};
+  return Readiness::Endpoint{.host = std::move(host), .port = port};
 }
 
-std::string_view
+std::optional<std::string_view>
 require_string_field(const json::Value &parent, std::string_view key,
                      std::string_view line)
 {
   const json::Value *field = parent.find(key);
   if (field == nullptr) {
-    throw std::runtime_error(
-        std::format("readiness missing field '{}': {}", key, line));
+    ADD_FAILURE() << std::format("readiness missing field '{}': {}", key, line);
+    return std::nullopt;
   }
   std::optional<std::string_view> value = field->as_string();
   if (!value.has_value()) {
-    throw std::runtime_error(
-        std::format("readiness field '{}' is not a string: {}", key, line));
+    ADD_FAILURE() << std::format("readiness field '{}' is not a string: {}",
+                                 key, line);
+    return std::nullopt;
   }
-  return *value;
+  return value;
 }
 
-std::int64_t
+std::optional<std::int64_t>
 require_integer_field(const json::Value &parent, std::string_view key,
                       std::string_view line)
 {
   const json::Value *field = parent.find(key);
   if (field == nullptr) {
-    throw std::runtime_error(
-        std::format("readiness missing field '{}': {}", key, line));
+    ADD_FAILURE() << std::format("readiness missing field '{}': {}", key, line);
+    return std::nullopt;
   }
   std::optional<std::int64_t> value = field->as_integer();
   if (!value.has_value()) {
-    throw std::runtime_error(
-        std::format("readiness field '{}' is not an integer: {}", key, line));
+    ADD_FAILURE() << std::format("readiness field '{}' is not an integer: {}",
+                                 key, line);
+    return std::nullopt;
   }
-  return *value;
+  return value;
 }
 
-void
-require_exact_object_keys(const json::Value &parent,
-                          std::initializer_list<std::string_view> keys,
-                          std::string_view name, std::string_view line)
+bool
+has_exact_object_keys(const json::Value &parent,
+                      std::initializer_list<std::string_view> keys,
+                      std::string_view name, std::string_view line)
 {
   if (parent.type() != json::Value::Type::kObject) {
-    throw std::runtime_error(
-        std::format("{} is not an object: {}", name, line));
+    ADD_FAILURE() << std::format("{} is not an object: {}", name, line);
+    return false;
   }
   const auto fields = parent.as_object();
   if (fields.size() != keys.size()) {
-    throw std::runtime_error(std::format("{} has {} fields; expected {}: {}",
-                                         name, fields.size(), keys.size(),
-                                         line));
+    ADD_FAILURE() << std::format("{} has {} fields; expected {}: {}", name,
+                                 fields.size(), keys.size(), line);
+    return false;
   }
   for (const auto &[field, _] : fields) {
     bool expected = false;
@@ -482,48 +492,56 @@ require_exact_object_keys(const json::Value &parent,
       }
     }
     if (!expected) {
-      throw std::runtime_error(
-          std::format("{} has unexpected field '{}': {}", name, field, line));
+      ADD_FAILURE() << std::format("{} has unexpected field '{}': {}", name,
+                                   field, line);
+      return false;
     }
   }
+  return true;
 }
 
-std::vector<Readiness::BootstrapAccount>
+std::optional<std::vector<Readiness::BootstrapAccount>>
 parse_bootstrap_accounts(const json::Value &manifest, std::string_view line)
 {
   const json::Value *bootstrap_accounts = manifest.find("bootstrapAccounts");
   if (bootstrap_accounts == nullptr) {
-    return {};
+    return std::vector<Readiness::BootstrapAccount>{};
   }
   if (bootstrap_accounts->type() != json::Value::Type::kArray) {
-    throw std::runtime_error(
-        std::format("manifest bootstrapAccounts is not an array: {}", line));
+    ADD_FAILURE() << std::format(
+        "manifest bootstrapAccounts is not an array: {}", line);
+    return std::nullopt;
   }
 
   std::vector<Readiness::BootstrapAccount> out;
   for (const json::Value &account : bootstrap_accounts->as_array()) {
     if (account.type() != json::Value::Type::kObject) {
-      throw std::runtime_error(
-          std::format("manifest bootstrapAccounts entry is not an object: {}",
-                      line));
+      ADD_FAILURE() << std::format(
+          "manifest bootstrapAccounts entry is not an object: {}", line);
+      return std::nullopt;
     }
     EXPECT_EQ(account.find("index"), nullptr);
+    const auto role = require_string_field(account, "role", line);
+    const auto address = require_string_field(account, "walletAddress", line);
+    const auto public_key = require_string_field(account, "publicKey", line);
+    const auto storage_tokens =
+        require_string_field(account, "initialStorageTokens", line);
+    if (!role || !address || !public_key || !storage_tokens) {
+      return std::nullopt;
+    }
     const auto index = out.size();
     out.push_back(Readiness::BootstrapAccount{
         .index = static_cast<std::uint32_t>(index),
-        .role = std::string(require_string_field(account, "role", line)),
-        .address =
-            std::string(require_string_field(account, "walletAddress", line)),
-        .public_key =
-            std::string(require_string_field(account, "publicKey", line)),
-        .initial_storage_tokens = std::string(
-            require_string_field(account, "initialStorageTokens", line)),
+        .role = std::string(*role),
+        .address = std::string(*address),
+        .public_key = std::string(*public_key),
+        .initial_storage_tokens = std::string(*storage_tokens),
     });
   }
   return out;
 }
 
-Readiness
+std::optional<Readiness>
 parse_readiness(std::string line)
 {
   if (!line.empty() && line.back() == '\n') {
@@ -532,108 +550,133 @@ parse_readiness(std::string line)
 
   std::expected<json::Value, json::ParseError> parsed = json::parse(line);
   if (!parsed.has_value()) {
-    throw std::runtime_error(std::format("readiness JSON parse failed at {}: "
-                                         "{}: {}",
-                                         parsed.error().offset,
-                                         parsed.error().message, line));
+    ADD_FAILURE() << std::format("readiness JSON parse failed at {}: "
+                                 "{}: {}",
+                                 parsed.error().offset, parsed.error().message,
+                                 line);
+    return std::nullopt;
   }
-  require_exact_object_keys(*parsed,
-                            {"schemaVersion", "status", "manifestPath",
-                             "manifestHash"},
-                            "readiness pointer", line);
+  if (!has_exact_object_keys(*parsed,
+                             {"schemaVersion", "status", "manifestPath",
+                              "manifestHash"},
+                             "readiness pointer", line)) {
+    return std::nullopt;
+  }
 
-  const std::int64_t schema_version =
+  const auto schema_version =
       require_integer_field(*parsed, "schemaVersion", line);
-  if (schema_version != 4) {
-    throw std::runtime_error(
-        std::format("unexpected readiness schemaVersion {}: {}", schema_version,
-                    line));
+  const auto status = require_string_field(*parsed, "status", line);
+  const auto stated_hash = require_string_field(*parsed, "manifestHash", line);
+  const auto stated_path = require_string_field(*parsed, "manifestPath", line);
+  if (!schema_version || !status || !stated_hash || !stated_path) {
+    return std::nullopt;
+  }
+  if (*schema_version != 4) {
+    ADD_FAILURE() << std::format("unexpected readiness schemaVersion {}: {}",
+                                 *schema_version, line);
+    return std::nullopt;
+  }
+  if (*status != "ready") {
+    ADD_FAILURE() << std::format("unexpected readiness status '{}': {}",
+                                 *status, line);
+    return std::nullopt;
   }
 
-  std::string_view status = require_string_field(*parsed, "status", line);
-  if (status != "ready") {
-    throw std::runtime_error(
-        std::format("unexpected readiness status '{}': {}", status, line));
+  std::string manifest_hash(*stated_hash);
+  std::filesystem::path manifest_path(*stated_path);
+  const auto manifest_file = read_file(manifest_path);
+  if (!manifest_file) {
+    return std::nullopt;
   }
-
-  std::string manifest_hash =
-      std::string(require_string_field(*parsed, "manifestHash", line));
-  std::filesystem::path manifest_path(
-      std::string(require_string_field(*parsed, "manifestPath", line)));
-  std::string manifest_bytes = read_file(manifest_path);
+  const std::string &manifest_bytes = *manifest_file;
   std::string actual_hash = format_manifest_hash(hash_string(manifest_bytes));
   if (actual_hash != manifest_hash) {
-    throw std::runtime_error(
-        std::format("manifest hash mismatch: expected {}, got {}",
-                    manifest_hash, actual_hash));
+    ADD_FAILURE() << std::format("manifest hash mismatch: expected {}, got {}",
+                                 manifest_hash, actual_hash);
+    return std::nullopt;
   }
 
   std::expected<json::Value, json::ParseError> manifest =
       json::parse(manifest_bytes);
   if (!manifest.has_value()) {
-    throw std::runtime_error(std::format("manifest JSON parse failed at {}: "
-                                         "{}: {}",
-                                         manifest.error().offset,
-                                         manifest.error().message,
-                                         manifest_bytes));
+    ADD_FAILURE() << std::format("manifest JSON parse failed at {}: "
+                                 "{}: {}",
+                                 manifest.error().offset,
+                                 manifest.error().message, manifest_bytes);
+    return std::nullopt;
   }
 
-  const std::int64_t manifest_schema_version =
+  const auto manifest_schema_version =
       require_integer_field(*manifest, "schemaVersion", manifest_bytes);
-  if (manifest_schema_version != 5) {
-    throw std::runtime_error(std::format("unexpected manifest schemaVersion {}",
-                                         manifest_schema_version));
-  }
-  std::string_view kind =
-      require_string_field(*manifest, "kind", manifest_bytes);
-  if (kind != "hogd-dev-runtime") {
-    throw std::runtime_error(
-        std::format("unexpected manifest kind '{}'", kind));
-  }
-  std::string chain_state = std::string(
-      require_string_field(*manifest, "chainState", manifest_bytes));
-  if (chain_state != "fresh" && chain_state != "recovered") {
-    throw std::runtime_error(
-        std::format("unexpected manifest chainState '{}'", chain_state));
-  }
-  std::string_view network_hash =
+  const auto kind = require_string_field(*manifest, "kind", manifest_bytes);
+  const auto chain_state =
+      require_string_field(*manifest, "chainState", manifest_bytes);
+  const auto network_hash =
       require_string_field(*manifest, "networkHash", manifest_bytes);
-  if (network_hash.empty()) {
-    throw std::runtime_error("manifest networkHash is empty");
+  if (!manifest_schema_version || !kind || !chain_state || !network_hash) {
+    return std::nullopt;
+  }
+  if (*manifest_schema_version != 5) {
+    ADD_FAILURE() << std::format("unexpected manifest schemaVersion {}",
+                                 *manifest_schema_version);
+    return std::nullopt;
+  }
+  if (*kind != "hogd-dev-runtime") {
+    ADD_FAILURE() << std::format("unexpected manifest kind '{}'", *kind);
+    return std::nullopt;
+  }
+  if (*chain_state != "fresh" && *chain_state != "recovered") {
+    ADD_FAILURE() << std::format("unexpected manifest chainState '{}'",
+                                 *chain_state);
+    return std::nullopt;
+  }
+  if (!parse_network_hash(*network_hash)) {
+    ADD_FAILURE() << std::format("unparseable manifest networkHash '{}'",
+                                 *network_hash);
+    return std::nullopt;
   }
 
   const json::Value *endpoints = manifest->find("endpoints");
   if (endpoints == nullptr || endpoints->type() != json::Value::Type::kObject) {
-    throw std::runtime_error(
-        std::format("manifest missing endpoints object: {}", manifest_bytes));
+    ADD_FAILURE() << std::format("manifest missing endpoints object: {}",
+                                 manifest_bytes);
+    return std::nullopt;
   }
-  std::vector<Readiness::BootstrapAccount> bootstrap_accounts =
-      parse_bootstrap_accounts(*manifest, manifest_bytes);
+  auto bootstrap_accounts = parse_bootstrap_accounts(*manifest, manifest_bytes);
+  if (!bootstrap_accounts) {
+    return std::nullopt;
+  }
 
-  return {
-      .scheduler = parse_endpoint(require_string_field(*endpoints, "scheduler",
-                                                       manifest_bytes),
-                                  "scheduler", manifest_bytes),
-      .scheduler_gateway =
-          parse_endpoint(require_string_field(*endpoints, "schedulerGateway",
-                                              manifest_bytes),
-                         "schedulerGateway", manifest_bytes),
-      .indexer = parse_endpoint(require_string_field(*endpoints, "indexer",
-                                                     manifest_bytes),
-                                "indexer", manifest_bytes),
-      .db_gateway = parse_endpoint(require_string_field(*endpoints, "dbGateway",
-                                                        manifest_bytes),
-                                   "dbGateway", manifest_bytes),
-      .view_gateway =
-          parse_endpoint(require_string_field(*endpoints, "viewGateway",
-                                              manifest_bytes),
-                         "viewGateway", manifest_bytes),
-      .chain_state = std::move(chain_state),
-      .network_hash = std::string(network_hash),
+  auto endpoint =
+      [&](std::string_view name) -> std::optional<Readiness::Endpoint> {
+    const auto text = require_string_field(*endpoints, name, manifest_bytes);
+    if (!text) {
+      return std::nullopt;
+    }
+    return parse_endpoint(*text, name, manifest_bytes);
+  };
+  auto scheduler = endpoint("scheduler");
+  auto scheduler_gateway = endpoint("schedulerGateway");
+  auto indexer = endpoint("indexer");
+  auto db_gateway = endpoint("dbGateway");
+  auto view_gateway = endpoint("viewGateway");
+  if (!scheduler || !scheduler_gateway || !indexer || !db_gateway ||
+      !view_gateway) {
+    return std::nullopt;
+  }
+
+  return Readiness{
+      .scheduler = std::move(*scheduler),
+      .scheduler_gateway = std::move(*scheduler_gateway),
+      .indexer = std::move(*indexer),
+      .db_gateway = std::move(*db_gateway),
+      .view_gateway = std::move(*view_gateway),
+      .chain_state = std::string(*chain_state),
+      .network_hash = std::string(*network_hash),
       .manifest_path = std::move(manifest_path),
       .manifest_hash = std::move(manifest_hash),
       .manifest = std::move(*manifest),
-      .bootstrap_accounts = std::move(bootstrap_accounts),
+      .bootstrap_accounts = std::move(*bootstrap_accounts),
   };
 }
 
@@ -672,17 +715,15 @@ native_account_auth_claim(std::uint32_t index = 1)
   return claim;
 }
 
+// NOLINTBEGIN(bugprone-unchecked-optional-access)
+
 // The network a node is serving, as clients learn it: from the networkHash
 // field of the runtime manifest the node emits when it becomes ready.
 NetworkHash
 readiness_network_hash(Readiness const &readiness)
 {
   std::optional<NetworkHash> hash = parse_network_hash(readiness.network_hash);
-  if (!hash.has_value()) {
-    throw std::runtime_error(
-        std::format("readiness reported an unparseable network hash '{}'",
-                    readiness.network_hash));
-  }
+  CHECK(hash.has_value());
   return *hash;
 }
 
@@ -695,9 +736,7 @@ sign_transaction(Transaction tx,
   auto signed_bytes =
       ed25519_sign(keypair.second,
                    transaction_signature_preimage(network_hash, tx));
-  if (!signed_bytes.has_value()) {
-    throw std::runtime_error("failed to sign test transaction");
-  }
+  CHECK(signed_bytes.has_value());
   signature.ed25519() = std::move(*signed_bytes);
   return SignedTransaction{
       .tx = std::move(tx),
@@ -726,9 +765,7 @@ sign_transaction(Transaction tx, MlDsa65SigningKey const &key,
   Signature signature(CryptographicScheme::MlDsa65);
   auto signed_bytes =
       key.sign(transaction_signature_preimage(network_hash, tx));
-  if (!signed_bytes.has_value()) {
-    throw std::runtime_error("failed to sign test transaction");
-  }
+  CHECK(signed_bytes.has_value());
   signature.mldsa65() = std::move(*signed_bytes);
   return SignedTransaction{
       .tx = std::move(tx),
@@ -815,6 +852,10 @@ public:
         const std::vector<std::pair<std::string, std::string>> &extra_env = {},
         bool include_default_args = true)
   {
+    // These panic on a bad value, so do it before there is a child to orphan.
+    startup_timeout();
+    exit_timeout();
+    shutdown_timeout();
     std::optional<std::filesystem::path> fixture_manifest;
     std::uint32_t fixture_count = 0;
     std::string fixture_seed = "thruput-dev-accounts";
@@ -827,8 +868,10 @@ public:
         continue;
       }
       if (name == "--fixture-accounts") {
-        fixture_count =
-            static_cast<std::uint32_t>(std::stoul(extra_args[i + 1]));
+        const std::string &count = extra_args[i + 1];
+        CHECK(std::from_chars(count.data(), count.data() + count.size(),
+                              fixture_count)
+                  .ec == std::errc{});
       }
       if (name == "--fixture-seed") {
         fixture_seed = extra_args[i + 1];
@@ -852,23 +895,15 @@ public:
     int stdout_pipe[2];
     int stderr_pipe[2];
     if (pipe(stdout_pipe) != 0) {
-      throw std::runtime_error(errno_message("pipe stdout", errno));
+      panic("{}", errno_message("pipe stdout", errno));
     }
     if (pipe(stderr_pipe) != 0) {
-      int saved_errno = errno;
-      close(stdout_pipe[0]);
-      close(stdout_pipe[1]);
-      throw std::runtime_error(errno_message("pipe stderr", saved_errno));
+      panic("{}", errno_message("pipe stderr", errno));
     }
 
     auto pid = fork();
     if (pid < 0) {
-      int saved_errno = errno;
-      close(stdout_pipe[0]);
-      close(stdout_pipe[1]);
-      close(stderr_pipe[0]);
-      close(stderr_pipe[1]);
-      throw std::runtime_error(errno_message("fork", saved_errno));
+      panic("{}", errno_message("fork", errno));
     }
 
     if (pid == 0) {
@@ -966,9 +1001,14 @@ public:
     }
   }
 
-  Readiness wait_for_readiness()
+  // Reports why as a test failure when it returns nullopt.
+  std::optional<Readiness> wait_for_readiness()
   {
-    return parse_readiness(read_stdout_line(startup_timeout()));
+    std::optional<std::string> line = read_stdout_line(startup_timeout());
+    if (!line) {
+      return std::nullopt;
+    }
+    return parse_readiness(std::move(*line));
   }
 
   std::optional<int> wait_for_exit_for_test(std::chrono::milliseconds timeout)
@@ -978,11 +1018,9 @@ public:
 
   int terminate()
   {
-    if (pid_ <= 0) {
-      throw std::runtime_error("hog-devnode process already reaped");
-    }
+    CHECK_GT(pid_, 0);
     if (kill(pid_, SIGTERM) != 0 && errno != ESRCH) {
-      throw std::runtime_error(errno_message("kill SIGTERM", errno));
+      panic("{}", errno_message("kill SIGTERM", errno));
     }
 
     const std::chrono::seconds grace = shutdown_timeout();
@@ -1007,16 +1045,14 @@ public:
   // SIGKILL cannot be caught, so a process that fails to die is a test bug.
   int kill_ungracefully()
   {
-    if (pid_ <= 0) {
-      throw std::runtime_error("hog-devnode process already reaped");
-    }
+    CHECK_GT(pid_, 0);
     // NOLINTNEXTLINE(misc-include-cleaner)
     if (kill(pid_, SIGKILL) != 0 && errno != ESRCH) {
-      throw std::runtime_error(errno_message("kill SIGKILL", errno));
+      panic("{}", errno_message("kill SIGKILL", errno));
     }
     std::optional<int> status = wait_for_exit(kKillTimeout);
     if (!status.has_value()) {
-      throw std::runtime_error("hog-devnode did not exit after SIGKILL");
+      panic("hog-devnode did not exit after SIGKILL");
     }
     return *status;
   }
@@ -1080,7 +1116,7 @@ private:
     });
   }
 
-  std::string read_stdout_line(std::chrono::milliseconds timeout)
+  std::optional<std::string> read_stdout_line(std::chrono::milliseconds timeout)
   {
     const auto deadline = std::chrono::steady_clock::now() + timeout;
     for (;;) {
@@ -1091,12 +1127,14 @@ private:
         return line;
       }
       if (stdout_buffer_.size() > kMaxReadinessBytes) {
-        throw std::runtime_error("hog-devnode readiness line exceeded limit");
+        ADD_FAILURE() << "hog-devnode readiness line exceeded limit";
+        return std::nullopt;
       }
 
       auto now = std::chrono::steady_clock::now();
       if (now >= deadline) {
-        throw std::runtime_error("timed out waiting for hog-devnode readiness");
+        ADD_FAILURE() << "timed out waiting for hog-devnode readiness";
+        return std::nullopt;
       }
       auto remaining =
           std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now);
@@ -1109,10 +1147,12 @@ private:
         if (errno == EINTR) {
           continue;
         }
-        throw std::runtime_error(errno_message("poll stdout", errno));
+        ADD_FAILURE() << errno_message("poll stdout", errno);
+        return std::nullopt;
       }
       if (ready == 0) {
-        throw std::runtime_error("timed out waiting for hog-devnode readiness");
+        ADD_FAILURE() << "timed out waiting for hog-devnode readiness";
+        return std::nullopt;
       }
 
       char buffer[1024];
@@ -1122,14 +1162,16 @@ private:
         continue;
       }
       if (count == 0) {
-        throw std::runtime_error(
-            std::format("hog-devnode stdout closed before readiness: {}",
-                        read_remaining_stderr()));
+        ADD_FAILURE() << std::format(
+            "hog-devnode stdout closed before readiness: {}",
+            read_remaining_stderr());
+        return std::nullopt;
       }
       if (errno == EINTR) {
         continue;
       }
-      throw std::runtime_error(errno_message("read stdout", errno));
+      ADD_FAILURE() << errno_message("read stdout", errno);
+      return std::nullopt;
     }
   }
 
@@ -1147,7 +1189,7 @@ private:
         if (errno == EINTR) {
           continue;
         }
-        throw std::runtime_error(errno_message("waitpid", errno));
+        panic("{}", errno_message("waitpid", errno));
       }
       if (std::chrono::steady_clock::now() >= deadline) {
         return std::nullopt;
@@ -1203,7 +1245,7 @@ private:
     kill(pid_, SIGKILL);
     status = wait_for_exit(kKillTimeout);
     if (!status.has_value()) {
-      throw std::runtime_error("hog-devnode did not exit after SIGKILL");
+      panic("hog-devnode did not exit after SIGKILL");
     }
     return *status;
   }
@@ -1303,7 +1345,7 @@ write_test_bootstrap_manifest(std::string_view contents)
                   std::chrono::steady_clock::now().time_since_epoch().count());
   std::ofstream output(path, std::ios::binary);
   if (!output) {
-    throw std::runtime_error(std::format("failed to write {}", path.string()));
+    panic("failed to write {}", path.string());
   }
   output << contents;
   return path;
@@ -1334,16 +1376,17 @@ HogDbDAO
 open_persistent_hog_db(std::filesystem::path const &data_dir)
 {
   const std::string db_path = (data_dir / "ramdb").string();
-  DBStatus<std::uint64_t> lsn = Database::check(db_path, kTestRamDbBytes);
+  HogDbStatus<std::uint64_t> lsn =
+      RAMDB::verify_recoverable(db_path, kTestRamDbBytes);
   if (!lsn.has_value()) {
     lsn.error().raise("failed to check test hog_db");
   }
-  DBStatus<std::unique_ptr<Database>> db =
-      Database::open_lsn(db_path, *lsn, kTestRamDbBytes);
+  HogDbStatus<RAMDB> db =
+      RAMDB::open_writable_at_verified_lsn(db_path, *lsn, kTestRamDbBytes);
   if (!db.has_value()) {
     db.error().raise("failed to open test hog_db");
   }
-  return HogDbDAO(RAMDB(std::move(*db)));
+  return HogDbDAO(std::move(*db));
 }
 
 void
@@ -1360,8 +1403,9 @@ initialize_persistent_data_dir(std::filesystem::path const &data_dir,
       "--fixture-tokens",
       "1000000000",
   });
-  Readiness readiness = process.wait_for_readiness();
-  ASSERT_EQ(readiness.bootstrap_accounts.size(), dev_accounts + 1UL);
+  auto readiness = process.wait_for_readiness();
+  ASSERT_TRUE(readiness);
+  ASSERT_EQ(readiness->bootstrap_accounts.size(), dev_accounts + 1UL);
   expect_clean_exit(process);
 }
 
@@ -1369,7 +1413,7 @@ TEST(HogDevnode, FreshDataDirOutboxOriginLinksCommittedGenesis)
 {
   std::filesystem::path data_dir = make_test_data_dir();
   Defer cleanup_data_dir([&] { std::filesystem::remove_all(data_dir); });
-  initialize_persistent_data_dir(data_dir, 0);
+  ASSERT_NO_FATAL_FAILURE(initialize_persistent_data_dir(data_dir, 0));
 
   HogDbDAO db = open_persistent_hog_db(data_dir);
   HogDbStatus<DbTip> tip = db.read_dbtip();
@@ -1406,6 +1450,7 @@ make_empty_outbox_append(BlockHeight height, ConsensusValueHash prev_hash)
   auto txs_root = compute_indexer_txs_root(/*tx_bodies=*/{});
   CHECK(txs_root.has_value());
   value.proposal_header.txs_hash = *txs_root;
+  value.proposal_header.outbound_hash = OutboundTree().root_hash(1);
   value.proposal_txs_hash = proposal_txs_compatibility_hash(proposal_txs);
   return {.format_version = kIndexerOutboxFormatVersion,
           .consensus_value = std::move(value),
@@ -1447,15 +1492,16 @@ advance_persistent_data_dir(std::filesystem::path const &data_dir)
       "--fixture-tokens",
       "1000000000",
   });
-  Readiness readiness = process.wait_for_readiness();
-  ASSERT_EQ(readiness.chain_state, "recovered");
-  ASSERT_EQ(readiness.bootstrap_accounts.size(), 2UL);
-  EXPECT_EQ(readiness.bootstrap_accounts[0].role, "faucet");
-  EXPECT_EQ(readiness.bootstrap_accounts[1].role, "local_user");
+  auto readiness = process.wait_for_readiness();
+  ASSERT_TRUE(readiness);
+  ASSERT_EQ(readiness->chain_state, "recovered");
+  ASSERT_EQ(readiness->bootstrap_accounts.size(), 2UL);
+  EXPECT_EQ(readiness->bootstrap_accounts[0].role, "faucet");
+  EXPECT_EQ(readiness->bootstrap_accounts[1].role, "local_user");
 
   sched_coord_client_t scheduler =
-      create_client<SchedulerCoord1>(readiness.scheduler.host,
-                                     readiness.scheduler.port,
+      create_client<SchedulerCoord1>(readiness->scheduler.host,
+                                     readiness->scheduler.port,
                                      /*retry=*/true)()
           .value();
   EXPECT_TRUE(submit_and_commit(scheduler, {}).empty());
@@ -1463,8 +1509,8 @@ advance_persistent_data_dir(std::filesystem::path const &data_dir)
   ASSERT_EQ(tip.outcome(), SchedulerGetTipOutcome::SchedulerGetTipOK);
   ASSERT_EQ(tip.db_tip().value.proposal_header.block_height, 2);
 
-  auto reader = create_client<IndexerBlockExplorer1>(readiness.indexer.host,
-                                                     readiness.indexer.port,
+  auto reader = create_client<IndexerBlockExplorer1>(readiness->indexer.host,
+                                                     readiness->indexer.port,
                                                      /*retry=*/true)()
                     .value();
   AddressTransactionQuery query{};
@@ -1539,42 +1585,44 @@ expect_startup_failure(std::vector<std::string> args,
 TEST(HogDevnode, EmitsOneReadinessLineAndStopsOnSigterm)
 {
   HogDevnodeProcess process = HogDevnodeProcess::start();
-  Readiness readiness = process.wait_for_readiness();
+  auto readiness = process.wait_for_readiness();
+  ASSERT_TRUE(readiness);
 
-  EXPECT_EQ(readiness.network_hash, std::string(32, '1'));
-  EXPECT_EQ(readiness.scheduler.host, "127.0.0.1");
-  EXPECT_GT(readiness.scheduler.port, 0);
-  EXPECT_EQ(readiness.scheduler_gateway.host, "127.0.0.1");
-  EXPECT_GT(readiness.scheduler_gateway.port, 0);
-  EXPECT_NE(readiness.scheduler_gateway.port, readiness.scheduler.port);
-  EXPECT_EQ(readiness.indexer.host, "127.0.0.1");
-  EXPECT_GT(readiness.indexer.port, 0);
-  EXPECT_EQ(readiness.db_gateway.host, "127.0.0.1");
-  EXPECT_GT(readiness.db_gateway.port, 0);
-  EXPECT_EQ(readiness.view_gateway.host, "127.0.0.1");
-  EXPECT_GT(readiness.view_gateway.port, 0);
-  ASSERT_EQ(readiness.bootstrap_accounts.size(), 1UL);
-  EXPECT_EQ(readiness.bootstrap_accounts[0].index, 0U);
-  EXPECT_EQ(readiness.bootstrap_accounts[0].role, "faucet");
-  EXPECT_EQ(readiness.bootstrap_accounts[0].initial_storage_tokens,
+  EXPECT_EQ(readiness->network_hash, std::string(32, '1'));
+  EXPECT_EQ(readiness->scheduler.host, "127.0.0.1");
+  EXPECT_GT(readiness->scheduler.port, 0);
+  EXPECT_EQ(readiness->scheduler_gateway.host, "127.0.0.1");
+  EXPECT_GT(readiness->scheduler_gateway.port, 0);
+  EXPECT_NE(readiness->scheduler_gateway.port, readiness->scheduler.port);
+  EXPECT_EQ(readiness->indexer.host, "127.0.0.1");
+  EXPECT_GT(readiness->indexer.port, 0);
+  EXPECT_EQ(readiness->db_gateway.host, "127.0.0.1");
+  EXPECT_GT(readiness->db_gateway.port, 0);
+  EXPECT_EQ(readiness->view_gateway.host, "127.0.0.1");
+  EXPECT_GT(readiness->view_gateway.port, 0);
+  ASSERT_EQ(readiness->bootstrap_accounts.size(), 1UL);
+  EXPECT_EQ(readiness->bootstrap_accounts[0].index, 0U);
+  EXPECT_EQ(readiness->bootstrap_accounts[0].role, "faucet");
+  EXPECT_EQ(readiness->bootstrap_accounts[0].initial_storage_tokens,
             "10000000000000");
-  EXPECT_TRUE(readiness.manifest_path.is_absolute());
-  EXPECT_TRUE(std::filesystem::exists(readiness.manifest_path));
-  EXPECT_EQ(path_mode(readiness.manifest_path), 0600);
-  EXPECT_EQ(path_mode(readiness.manifest_path.parent_path()), 0700);
+  EXPECT_TRUE(readiness->manifest_path.is_absolute());
+  EXPECT_TRUE(std::filesystem::exists(readiness->manifest_path));
+  EXPECT_EQ(path_mode(readiness->manifest_path), 0600);
+  EXPECT_EQ(path_mode(readiness->manifest_path.parent_path()), 0700);
   EXPECT_FALSE(std::filesystem::exists(
-      readiness.manifest_path.parent_path() /
-      std::format("{}{}", readiness.manifest_path.filename().string(),
+      readiness->manifest_path.parent_path() /
+      std::format("{}{}", readiness->manifest_path.filename().string(),
                   ".tmp")));
-  EXPECT_EQ(readiness.manifest_hash,
-            encode_base58(hash_string(read_file(readiness.manifest_path))));
-  EXPECT_EQ(require_string_field(readiness.manifest, "protocol", ""),
+  const auto manifest_bytes = read_file(readiness->manifest_path);
+  ASSERT_TRUE(manifest_bytes);
+  EXPECT_EQ(readiness->manifest_hash,
+            encode_base58(hash_string(*manifest_bytes)));
+  EXPECT_EQ(require_string_field(readiness->manifest, "protocol", ""),
             protocol_text(version::kHogdProtocol()));
-  const json::Value *producer = readiness.manifest.find("producer");
+  const json::Value *producer = readiness->manifest.find("producer");
   ASSERT_NE(producer, nullptr);
   EXPECT_EQ(require_string_field(*producer, "binary", ""), "hog-devnode");
-  const std::string_view producer_version =
-      require_string_field(*producer, "version", "");
+  const auto producer_version = require_string_field(*producer, "version", "");
   EXPECT_EQ(producer_version, version::kHogdVersion);
   EXPECT_NE(producer_version, "0.0.1");
   std::string_view git_hash = version::kHogdGitHash;
@@ -1583,14 +1631,14 @@ TEST(HogDevnode, EmitsOneReadinessLineAndStopsOnSigterm)
   }
 
   auto scheduler_gateway =
-      create_client<SchedGateway1>(readiness.scheduler_gateway.host,
-                                   readiness.scheduler_gateway.port,
+      create_client<SchedGateway1>(readiness->scheduler_gateway.host,
+                                   readiness->scheduler_gateway.port,
                                    /*retry=*/true)()
           .value();
   EXPECT_EQ(scheduler_gateway.schedgateway_intro(version::kHogdProtocol())(),
             SchedGatewayIntroOutcome::SchedGatewayIntroSuccess);
 
-  const json::Value *bootstrap = readiness.manifest.find("bootstrap");
+  const json::Value *bootstrap = readiness->manifest.find("bootstrap");
   ASSERT_NE(bootstrap, nullptr);
   EXPECT_EQ(bootstrap->find("devWallet"), nullptr);
 
@@ -1609,9 +1657,9 @@ TEST(HogDevnode, EmitsOneReadinessLineAndStopsOnSigterm)
   EXPECT_EQ(require_string_field(*cost_model, "replayCacheCostPerEntry", ""),
             "7");
   EXPECT_EQ(require_string_field(*cost_model, "balanceCost", ""), "1234");
-  EXPECT_TRUE(
-      decode_base58_fixed<32>(require_string_field(*cost_model, "hash", ""))
-          .has_value());
+  const auto cost_model_hash = require_string_field(*cost_model, "hash", "");
+  ASSERT_TRUE(cost_model_hash);
+  EXPECT_TRUE(decode_base58_fixed<32>(*cost_model_hash).has_value());
 
   expect_clean_exit(process);
 }
@@ -1704,14 +1752,49 @@ TEST(HogDevnode, RamdbReservationFailurePrintsDiagnostic)
   // 1 EiB cannot be reserved on any host; the failure must name the size and
   // point at the flag instead of the bare "Cannot allocate memory" it used
   // to print.
-  expect_startup_failure({"--ramdb-bytes", "1152921504606846976"},
+  expect_startup_failure({"--storage-engine", "cpp", "--ramdb-bytes",
+                          "1152921504606846976"},
                          "ramdb failed to reserve 1073741824.0 GiB");
 }
 
 TEST(HogDevnode, RamdbReservationFailureReferencesFlag)
 {
-  expect_startup_failure({"--ramdb-bytes", "1152921504606846976"},
+  expect_startup_failure({"--storage-engine", "cpp", "--ramdb-bytes",
+                          "1152921504606846976"},
                          "Reduce capacity with --ramdb-bytes.");
+}
+
+TEST(HogDevnode, InvalidStorageEnginePrintsFriendlyUsageBeforeInitialization)
+{
+  expect_startup_failure({"--storage-engine", "invalid"},
+                         "--storage-engine must be 'cpp' or 'rust'");
+}
+
+TEST(HogDevnode, RustStorageEngineStartsPersistsAndRestarts)
+{
+  const std::filesystem::path data_dir = make_test_data_dir();
+  Defer cleanup([&data_dir] {
+    std::error_code ec;
+    std::filesystem::remove_all(data_dir, ec);
+  });
+
+  {
+    HogDevnodeProcess process = HogDevnodeProcess::start(
+        {"--data-dir", data_dir.string(), "--storage-engine", "rust"});
+    auto ready = process.wait_for_readiness();
+    ASSERT_TRUE(ready);
+    EXPECT_EQ(ready->chain_state, "fresh");
+    expect_clean_exit(process);
+  }
+
+  {
+    HogDevnodeProcess process = HogDevnodeProcess::start(
+        {"--data-dir", data_dir.string(), "--storage-engine", "rust"});
+    auto ready = process.wait_for_readiness();
+    ASSERT_TRUE(ready);
+    EXPECT_EQ(ready->chain_state, "recovered");
+    expect_clean_exit(process);
+  }
 }
 
 TEST(HogDevnode, ReducedRamdbBytesReachesReadiness)
@@ -1720,7 +1803,7 @@ TEST(HogDevnode, ReducedRamdbBytesReachesReadiness)
   // (e.g. WSL) configuration the flag exists for.
   HogDevnodeProcess process =
       HogDevnodeProcess::start({"--ramdb-bytes", "1073741824"});
-  process.wait_for_readiness();
+  ASSERT_TRUE(process.wait_for_readiness());
   expect_clean_exit(process);
 }
 
@@ -1776,9 +1859,10 @@ TEST(HogDevnode, ContractArtifactDirectoryPrependsAndFallsBackToDefaults)
                   std::chrono::steady_clock::now().time_since_epoch().count());
   HogDevnodeProcess process = HogDevnodeProcess::start(
       {"--contract-artifacts-dir", missing_dir.string()});
-  Readiness readiness = process.wait_for_readiness();
+  auto readiness = process.wait_for_readiness();
+  ASSERT_TRUE(readiness);
 
-  const json::Value *bootstrap = readiness.manifest.find("bootstrap");
+  const json::Value *bootstrap = readiness->manifest.find("bootstrap");
   ASSERT_NE(bootstrap, nullptr);
   EXPECT_EQ(bootstrap->find("devWallet"), nullptr);
 
@@ -1942,9 +2026,10 @@ TEST(HogDevnode, JsonLogFormatKeepsReadinessOnStdoutAndLogsJsonToStderr)
   HogDevnodeProcess process =
       HogDevnodeProcess::start({}, {{"HOGD_LOG_FORMAT", "json"},
                                     {"LSAN_OPTIONS", "detect_leaks=0"}});
-  Readiness readiness = process.wait_for_readiness();
+  auto readiness = process.wait_for_readiness();
+  ASSERT_TRUE(readiness);
 
-  EXPECT_EQ(readiness.scheduler.host, "127.0.0.1");
+  EXPECT_EQ(readiness->scheduler.host, "127.0.0.1");
   int status = process.terminate();
   std::string stderr_output = process.read_remaining_stderr();
   ASSERT_TRUE(WIFEXITED(status)) << stderr_output;
@@ -2031,6 +2116,9 @@ TEST(HogDevnode, ConstructorFailureAfterExecutorStartExitsBeforeReadiness)
 TEST(HogDevnode, FormatsSchedulerEndpointAsCanonicalHostPort)
 {
   EXPECT_EQ(format_advertised_address("127.0.0.1", 12345), "127.0.0.1:12345");
+  if (!x23::HostPort{"::1", 0}.to_addr().has_value()) {
+    GTEST_SKIP() << "IPv6 loopback is unavailable";
+  }
   EXPECT_EQ(format_advertised_address("::1", 12345), "[::1]:12345");
 }
 
@@ -2057,22 +2145,23 @@ TEST(HogDevnode, ReadinessParserAcceptsBracketedIpv6Endpoints)
     std::ofstream output(manifest_path, std::ios::binary);
     output << manifest;
   }
-  Readiness readiness = parse_readiness(
+  auto readiness = parse_readiness(
       std::format(R"({{"schemaVersion":4,"status":"ready",)"
                   R"("manifestPath":"{}","manifestHash":"{}"}})",
                   manifest_path.string(),
                   encode_base58(hash_string(manifest))));
-  EXPECT_EQ(readiness.scheduler_gateway.host, "::1");
-  EXPECT_EQ(readiness.scheduler_gateway.port, 22345);
+  ASSERT_TRUE(readiness);
+  EXPECT_EQ(readiness->scheduler_gateway.host, "::1");
+  EXPECT_EQ(readiness->scheduler_gateway.port, 22345);
 
-  EXPECT_EQ(readiness.scheduler.host, "::1");
-  EXPECT_EQ(readiness.scheduler.port, 12345);
-  EXPECT_EQ(readiness.indexer.host, "::1");
-  EXPECT_EQ(readiness.indexer.port, 23456);
-  EXPECT_EQ(readiness.db_gateway.host, "::1");
-  EXPECT_EQ(readiness.db_gateway.port, 34567);
-  EXPECT_EQ(readiness.view_gateway.host, "::1");
-  EXPECT_EQ(readiness.view_gateway.port, 45678);
+  EXPECT_EQ(readiness->scheduler.host, "::1");
+  EXPECT_EQ(readiness->scheduler.port, 12345);
+  EXPECT_EQ(readiness->indexer.host, "::1");
+  EXPECT_EQ(readiness->indexer.port, 23456);
+  EXPECT_EQ(readiness->db_gateway.host, "::1");
+  EXPECT_EQ(readiness->db_gateway.port, 34567);
+  EXPECT_EQ(readiness->view_gateway.host, "::1");
+  EXPECT_EQ(readiness->view_gateway.port, 45678);
 }
 
 TEST(HogDevnode, BootstrapAccountDerivationMatchesRustGoldens)
@@ -2100,20 +2189,23 @@ TEST(HogDevnode, BootstrapAccountDerivationMatchesRustGoldens)
 TEST(HogDevnode, NamedNetworkConfigOverridesAreCanonical)
 {
   LocalBootstrapConfig config;
-  add_local_network_config_override(config.network_config_overrides,
-                                    "max_rv32_memory_bytes=16777216");
-  add_local_network_config_override(config.network_config_overrides,
-                                    "max_rv32_code_bytes=1048576");
-  add_local_network_config_override(config.network_config_overrides,
-                                    "max_contract_size_bytes=1048576");
-  add_local_network_config_override(config.network_config_overrides,
-                                    "max_bytestring_len=32768");
-  add_local_network_config_override(config.network_config_overrides,
-                                    "min_rv32_artifact_version=6");
-  add_local_network_config_override(config.network_config_overrides,
-                                    "max_syscall_api_minor=0");
+  ASSERT_TRUE(
+      add_local_network_config_override(config.network_config_overrides,
+                                        "max_rv32_memory_bytes=16777216"));
+  ASSERT_TRUE(add_local_network_config_override(config.network_config_overrides,
+                                                "max_rv32_code_bytes=1048576"));
+  ASSERT_TRUE(
+      add_local_network_config_override(config.network_config_overrides,
+                                        "max_contract_size_bytes=1048576"));
+  ASSERT_TRUE(add_local_network_config_override(config.network_config_overrides,
+                                                "max_bytestring_len=32768"));
+  ASSERT_TRUE(add_local_network_config_override(config.network_config_overrides,
+                                                "min_rv32_artifact_version=6"));
+  ASSERT_TRUE(add_local_network_config_override(config.network_config_overrides,
+                                                "max_syscall_api_minor=0"));
   auto artifact = build_local_bootstrap_account_artifact(config);
-  auto const &network = artifact.genesis_configuration.network_config;
+  ASSERT_TRUE(artifact.has_value()) << artifact.error();
+  auto const &network = artifact->genesis_configuration.network_config;
   EXPECT_TRUE(NetworkConfigParams::is_canonical(network.v0()));
   const NetworkConfigParams params(network.v0());
   EXPECT_EQ(params.max_rv32_memory_bytes, 16 * 1024 * 1024U);
@@ -2143,14 +2235,13 @@ TEST(HogDevnode, NetworkOverridesRejectUnknownDuplicateAndInvalidValues)
         "max_bytestring_len=-1", "max_bytestring_len=4294967296",
         "max_bytestring_len=1x", "min_rv32_artifact_version=4",
         "max_rv32_artifact_version=8", "max_syscall_api_minor=4294967295"}) {
-    EXPECT_THROW(add_local_network_config_override(overrides, bad),
-                 std::runtime_error);
+    EXPECT_FALSE(add_local_network_config_override(overrides, bad)) << bad;
     EXPECT_TRUE(overrides.empty());
   }
-  add_local_network_config_override(overrides, "max_bytestring_len=32768");
-  EXPECT_THROW(add_local_network_config_override(overrides,
-                                                 "max_bytestring_len=65536"),
-               std::runtime_error);
+  ASSERT_TRUE(
+      add_local_network_config_override(overrides, "max_bytestring_len=32768"));
+  EXPECT_FALSE(
+      add_local_network_config_override(overrides, "max_bytestring_len=65536"));
   EXPECT_EQ(overrides.at("max_bytestring_len"), 32768U);
 }
 
@@ -2158,10 +2249,11 @@ TEST(HogDevnode, NetworkOverridesRejectUnknownDuplicateAndInvalidValues)
 TEST(HogDevnode, NetworkOverridesAcceptAFullGasBudget)
 {
   LocalNetworkConfigOverrides overrides;
-  EXPECT_THROW(add_local_network_config_override(
-                   overrides, "max_tx_gas=18446744073709551616"),
-               std::runtime_error);
-  add_local_network_config_override(overrides, "max_tx_gas=4294967296");
+  EXPECT_FALSE(
+      add_local_network_config_override(overrides,
+                                        "max_tx_gas=18446744073709551616"));
+  ASSERT_TRUE(
+      add_local_network_config_override(overrides, "max_tx_gas=4294967296"));
   EXPECT_EQ(overrides.at("max_tx_gas"), 4294967296ULL);
 
   const NetworkConfigParams params(local_network_config(overrides).v0());
@@ -2172,10 +2264,12 @@ TEST(HogDevnode, BootstrapArtifactBuildsStableAccounts)
 {
   LocalBootstrapConfig config = fixture_config(3);
 
-  BootstrapAccountArtifact first =
-      build_local_bootstrap_account_artifact(config);
-  BootstrapAccountArtifact second =
-      build_local_bootstrap_account_artifact(config);
+  auto built_first = build_local_bootstrap_account_artifact(config);
+  auto built_second = build_local_bootstrap_account_artifact(config);
+  ASSERT_TRUE(built_first.has_value()) << built_first.error();
+  ASSERT_TRUE(built_second.has_value()) << built_second.error();
+  BootstrapAccountArtifact const &first = *built_first;
+  BootstrapAccountArtifact const &second = *built_second;
 
   const NetworkConfigParams params(
       first.genesis_configuration.network_config.v0());
@@ -2205,12 +2299,12 @@ TEST(HogDevnode, LocalUserDefaultRemainsOneHundredNativeTokens)
   LocalBootstrapConfig config = fixture_config(1);
   EXPECT_EQ(config.accounts[0].storage_tokens, 1'000'000'000ULL);
 
-  BootstrapAccountArtifact artifact =
-      build_local_bootstrap_account_artifact(config);
-  ASSERT_EQ(artifact.accounts.size(), 2UL);
-  EXPECT_EQ(artifact.accounts[0].initial_storage_tokens,
+  auto artifact = build_local_bootstrap_account_artifact(config);
+  ASSERT_TRUE(artifact.has_value()) << artifact.error();
+  ASSERT_EQ(artifact->accounts.size(), 2UL);
+  EXPECT_EQ(artifact->accounts[0].initial_storage_tokens,
             kLocalFaucetStorageTokens);
-  EXPECT_EQ(artifact.accounts[1].initial_storage_tokens, 1'000'000'000ULL);
+  EXPECT_EQ(artifact->accounts[1].initial_storage_tokens, 1'000'000'000ULL);
 }
 
 TEST(HogDevnode, BootstrapManifestAdvertisesAccountMetadata)
@@ -2223,24 +2317,26 @@ TEST(HogDevnode, BootstrapManifestAdvertisesAccountMetadata)
       "--fixture-tokens",
       "1000000000",
   });
-  Readiness readiness = process.wait_for_readiness();
+  auto readiness = process.wait_for_readiness();
+  ASSERT_TRUE(readiness);
 
-  ASSERT_EQ(readiness.bootstrap_accounts.size(), 4UL);
+  ASSERT_EQ(readiness->bootstrap_accounts.size(), 4UL);
   const json::Value *derivation =
-      readiness.manifest.find("bootstrapAccountDerivation");
+      readiness->manifest.find("bootstrapAccountDerivation");
   EXPECT_EQ(derivation, nullptr);
-  for (std::uint32_t i = 0; i < readiness.bootstrap_accounts.size(); ++i) {
+  for (std::uint32_t i = 0; i < readiness->bootstrap_accounts.size(); ++i) {
     auto keypair = derive_bootstrap_account_keypair("thruput-dev-accounts", i);
-    EXPECT_EQ(readiness.bootstrap_accounts[i].index, i);
-    EXPECT_EQ(readiness.bootstrap_accounts[i].role,
+    EXPECT_EQ(readiness->bootstrap_accounts[i].index, i);
+    EXPECT_EQ(readiness->bootstrap_accounts[i].role,
               i == 0 ? "faucet" : "local_user");
-    EXPECT_EQ(readiness.bootstrap_accounts[i].public_key,
+    EXPECT_EQ(readiness->bootstrap_accounts[i].public_key,
               encode_base58(keypair.first));
-    EXPECT_EQ(readiness.bootstrap_accounts[i].address,
+    EXPECT_EQ(readiness->bootstrap_accounts[i].address,
               encode_base58(derive_bootstrap_account_address(keypair.first)));
-    EXPECT_TRUE(decode_base58_fixed<32>(readiness.bootstrap_accounts[i].address)
-                    .has_value());
-    EXPECT_EQ(readiness.bootstrap_accounts[i].initial_storage_tokens,
+    EXPECT_TRUE(
+        decode_base58_fixed<32>(readiness->bootstrap_accounts[i].address)
+            .has_value());
+    EXPECT_EQ(readiness->bootstrap_accounts[i].initial_storage_tokens,
               i == 0 ? "10000000000000" : "1000000000");
   }
 
@@ -2258,21 +2354,22 @@ TEST(HogDevnode, BootstrapManifestInputWithoutProtocolAdvertisesAccountMetadata)
       "--bootstrap-manifest",
       manifest_path.string(),
   });
-  Readiness readiness = process.wait_for_readiness();
+  auto readiness = process.wait_for_readiness();
+  ASSERT_TRUE(readiness);
 
-  EXPECT_EQ(readiness.network_hash, std::string(31, '1') + "3w");
-  ASSERT_EQ(readiness.bootstrap_accounts.size(), 3UL);
+  EXPECT_EQ(readiness->network_hash, std::string(31, '1') + "3w");
+  ASSERT_EQ(readiness->bootstrap_accounts.size(), 3UL);
   const json::Value *derivation =
-      readiness.manifest.find("bootstrapAccountDerivation");
+      readiness->manifest.find("bootstrapAccountDerivation");
   EXPECT_EQ(derivation, nullptr);
-  for (std::uint32_t i = 0; i < readiness.bootstrap_accounts.size(); ++i) {
+  for (std::uint32_t i = 0; i < readiness->bootstrap_accounts.size(); ++i) {
     auto keypair = derive_bootstrap_account_keypair("manifest-seed", i);
-    EXPECT_EQ(readiness.bootstrap_accounts[i].index, i);
-    EXPECT_EQ(readiness.bootstrap_accounts[i].role,
+    EXPECT_EQ(readiness->bootstrap_accounts[i].index, i);
+    EXPECT_EQ(readiness->bootstrap_accounts[i].role,
               i == 0 ? "faucet" : "local_user");
-    EXPECT_EQ(readiness.bootstrap_accounts[i].public_key,
+    EXPECT_EQ(readiness->bootstrap_accounts[i].public_key,
               encode_base58(keypair.first));
-    EXPECT_EQ(readiness.bootstrap_accounts[i].initial_storage_tokens,
+    EXPECT_EQ(readiness->bootstrap_accounts[i].initial_storage_tokens,
               i == 0 ? "10000000000000" : "1000000000");
   }
 
@@ -2434,12 +2531,13 @@ TEST(HogDevnode, RejectsBootstrapAccountCountAboveLimit)
 TEST(HogDevnode, SchedulerTipReportsFaucetInitializationAfterReadiness)
 {
   HogDevnodeProcess process = HogDevnodeProcess::start();
-  Readiness readiness = process.wait_for_readiness();
+  auto readiness = process.wait_for_readiness();
+  ASSERT_TRUE(readiness);
 
   {
     sched_coord_client_t client =
-        create_client<SchedulerCoord1>(readiness.scheduler.host,
-                                       readiness.scheduler.port,
+        create_client<SchedulerCoord1>(readiness->scheduler.host,
+                                       readiness->scheduler.port,
                                        /*retry=*/true)()
             .value();
 
@@ -2455,11 +2553,12 @@ TEST(HogDevnode, SchedulerTipReportsFaucetInitializationAfterReadiness)
 TEST(HogDevnode, GatewayEndpointAnswersIntroAndGetItems)
 {
   HogDevnodeProcess process = HogDevnodeProcess::start();
-  Readiness readiness = process.wait_for_readiness();
+  auto readiness = process.wait_for_readiness();
+  ASSERT_TRUE(readiness);
 
   {
-    auto client = create_client<DbGateway1>(readiness.db_gateway.host,
-                                            readiness.db_gateway.port,
+    auto client = create_client<DbGateway1>(readiness->db_gateway.host,
+                                            readiness->db_gateway.port,
                                             /*retry=*/true)()
                       .value();
 
@@ -2501,11 +2600,12 @@ TEST(HogDevnode, GatewayEndpointAnswersIntroAndGetItems)
 TEST(HogDevnode, ViewGatewayEndpointAnswersIntro)
 {
   HogDevnodeProcess process = HogDevnodeProcess::start();
-  Readiness readiness = process.wait_for_readiness();
+  auto readiness = process.wait_for_readiness();
+  ASSERT_TRUE(readiness);
 
   {
-    auto client = create_client<ViewGateway1>(readiness.view_gateway.host,
-                                              readiness.view_gateway.port,
+    auto client = create_client<ViewGateway1>(readiness->view_gateway.host,
+                                              readiness->view_gateway.port,
                                               /*retry=*/true)()
                       .value();
 
@@ -2526,12 +2626,13 @@ TEST(HogDevnode, ViewGatewayViewsCommittedBootstrapWallet)
       "--fixture-tokens",
       "1000000000",
   });
-  Readiness readiness = process.wait_for_readiness();
-  ASSERT_EQ(readiness.bootstrap_accounts.size(), 2UL);
+  auto readiness = process.wait_for_readiness();
+  ASSERT_TRUE(readiness);
+  ASSERT_EQ(readiness->bootstrap_accounts.size(), 2UL);
 
   {
-    auto client = create_client<ViewGateway1>(readiness.view_gateway.host,
-                                              readiness.view_gateway.port,
+    auto client = create_client<ViewGateway1>(readiness->view_gateway.host,
+                                              readiness->view_gateway.port,
                                               /*retry=*/true)()
                       .value();
 
@@ -2541,10 +2642,11 @@ TEST(HogDevnode, ViewGatewayViewsCommittedBootstrapWallet)
     using wallet_meta = ContractTraitMeta<default_wallet::DefaultWallet>;
     const ContractAddress wallet_address =
         build_local_bootstrap_account_artifact(fixture_config(1))
+            .value()
             .accounts[1]
             .address;
     EXPECT_EQ(encode_base58(wallet_address),
-              readiness.bootstrap_accounts[1].address);
+              readiness->bootstrap_accounts[1].address);
 
     TransactionViewQuery query{
         .invocation =
@@ -2571,14 +2673,185 @@ TEST(HogDevnode, ViewGatewayViewsCommittedBootstrapWallet)
   expect_clean_exit(process);
 }
 
+// Traces of views run through a hog-devnode's view gateway.
+class HogDevnodeViewTraceTest : public ::testing::Test {
+protected:
+  // One bootstrap account besides the faucet, as fixture_config(1) derives.
+  static HogDevnodeProcess start_devnode()
+  {
+    return HogDevnodeProcess::start({
+        "--fixture-accounts",
+        "1",
+        "--fixture-seed",
+        "thruput-dev-accounts",
+        "--fixture-tokens",
+        "1000000000",
+    });
+  }
+
+  // The trace of the frame a bootstrap wallet invokes in its first Invoke.
+  static InvocationFrameTrace const *
+  first_child_trace(InvocationFrameTrace const &trace)
+  {
+    for (SyscallTrace const &call : trace.system_calls) {
+      if (call.body.syscall_number() == SyscallNo::kInvoke &&
+          call.body.invoke().outputs &&
+          call.body.invoke().outputs->child_trace) {
+        return &*call.body.invoke().outputs->child_trace;
+      }
+    }
+    return nullptr;
+  }
+
+  // Views a bootstrap wallet transferring `amount` of the native token to the
+  // faucet.
+  static ViewGatewayResult
+  trace_native_transfer_view(Readiness const &readiness, int128_t amount)
+  {
+    auto client = create_client<ViewGateway1>(readiness.view_gateway.host,
+                                              readiness.view_gateway.port,
+                                              /*retry=*/true)()
+                      .value();
+    using wallet_meta = ContractTraitMeta<default_wallet::DefaultWallet>;
+    using erc20_meta = ContractTraitMeta<itc_erc20::ERC20>;
+    auto const accounts =
+        build_local_bootstrap_account_artifact(fixture_config(1))
+            .value()
+            .accounts;
+    TransactionViewQuery query{
+        .invocation =
+            Invocation{
+                .invoked_address = accounts[1].address,
+                .entrypoint = wallet_meta::entrypoint<u8"execute">(),
+                .gas_limit = GasAmount{10'000'000},
+                .calldata = wallet_meta::make_calldata<u8"execute">(
+                    x23::Vec<x23::Vec<uint8_t, UINT32_MAX>, 16>{},
+                    x23::Vec<default_wallet::WalletCall, UINT32_MAX>{
+                        default_wallet::WalletCall{
+                            .target = kNativeTokenContractAddress,
+                            .entrypoint =
+                                erc20_meta::entrypoint<u8"transfer">(),
+                            .gas_limit = 1'000'000,
+                            .calldata = erc20_meta::make_calldata<u8"transfer">(
+                                accounts[0].address, make_erc20_amount(amount)),
+                        }}),
+            },
+        .parent_address = {},
+        .auth_claim = native_account_auth_claim(),
+        .forwarded_tokens = {},
+        .invoke_flags = {},
+        .block_timepoint = view_timepoint_now(),
+    };
+    return client.viewgateway_view(query)();
+  }
+};
+
+TEST_F(HogDevnodeViewTraceTest, TracesNestedCall)
+{
+  HogDevnodeProcess process = start_devnode();
+  auto readiness = process.wait_for_readiness();
+  ASSERT_TRUE(readiness);
+
+  {
+    ViewGatewayResult result =
+        trace_native_transfer_view(*readiness, int128_t{1'000});
+    ASSERT_EQ(result.outcome(), ViewGatewayOutcome::ViewGatewayOk);
+    ASSERT_TRUE(result.payload().trace);
+    InvocationFrameTrace const &trace = *result.payload().trace;
+    EXPECT_EQ(trace.status, result.payload().output);
+    EXPECT_EQ(trace.status.status_code(), InvocationFrameStatusCode::Return);
+    InvocationFrameTrace const *child = first_child_trace(trace);
+    ASSERT_NE(child, nullptr);
+    EXPECT_EQ(child->invocation.invoked_address, kNativeTokenContractAddress);
+    EXPECT_EQ(child->status.status_code(), InvocationFrameStatusCode::Return);
+  }
+
+  expect_clean_exit(process);
+}
+
+TEST_F(HogDevnodeViewTraceTest, TracesViewWithParentAddress)
+{
+  HogDevnodeProcess process = start_devnode();
+  auto readiness = process.wait_for_readiness();
+  ASSERT_TRUE(readiness);
+
+  {
+    auto client = create_client<ViewGateway1>(readiness->view_gateway.host,
+                                              readiness->view_gateway.port,
+                                              /*retry=*/true)()
+                      .value();
+    using erc20_meta = ContractTraitMeta<itc_erc20::ERC20>;
+    auto const accounts =
+        build_local_bootstrap_account_artifact(fixture_config(1))
+            .value()
+            .accounts;
+    // The wallet is the native token's caller, so it pays for the transfer.
+    TransactionViewQuery query{
+        .invocation =
+            Invocation{
+                .invoked_address = kNativeTokenContractAddress,
+                .entrypoint = erc20_meta::entrypoint<u8"transfer">(),
+                .gas_limit = GasAmount{1'000'000},
+                .calldata = erc20_meta::make_calldata<u8"transfer">(
+                    accounts[0].address, make_erc20_amount(int128_t{1'000})),
+            },
+        .parent_address = accounts[1].address,
+        .auth_claim = native_account_auth_claim(),
+        .forwarded_tokens = {},
+        .invoke_flags = {},
+        .block_timepoint = view_timepoint_now(),
+    };
+    ViewGatewayResult result = client.viewgateway_view(query)();
+    ASSERT_EQ(result.outcome(), ViewGatewayOutcome::ViewGatewayOk);
+    ASSERT_TRUE(result.payload().trace);
+    InvocationFrameTrace const &trace = *result.payload().trace;
+    EXPECT_EQ(trace.invocation.invoked_address, kNativeTokenContractAddress);
+    EXPECT_EQ(trace.status, result.payload().output);
+    EXPECT_EQ(trace.status.status_code(), InvocationFrameStatusCode::Return);
+    auto sender =
+        std::ranges::find_if(trace.system_calls, [](auto const &call) {
+          return call.body.syscall_number() == SyscallNo::kGetMsgSender;
+        });
+    ASSERT_NE(sender, trace.system_calls.end());
+    ASSERT_TRUE(sender->body.get_msg_sender().outputs);
+    EXPECT_EQ(sender->body.get_msg_sender().outputs->sender,
+              accounts[1].address);
+  }
+
+  expect_clean_exit(process);
+}
+
+TEST_F(HogDevnodeViewTraceTest, TracesFailedNestedCall)
+{
+  HogDevnodeProcess process = start_devnode();
+  auto readiness = process.wait_for_readiness();
+  ASSERT_TRUE(readiness);
+
+  {
+    // More than the wallet holds, so the native token reverts the transfer.
+    ViewGatewayResult result =
+        trace_native_transfer_view(*readiness, int128_t{1} << 100);
+    ASSERT_EQ(result.outcome(), ViewGatewayOutcome::ViewGatewayOk);
+    ASSERT_TRUE(result.payload().trace);
+    InvocationFrameTrace const *child =
+        first_child_trace(*result.payload().trace);
+    ASSERT_NE(child, nullptr);
+    EXPECT_EQ(child->invocation.invoked_address, kNativeTokenContractAddress);
+    EXPECT_EQ(child->status.status_code(), InvocationFrameStatusCode::Abort);
+  }
+
+  expect_clean_exit(process);
+}
+
 TEST(HogDevnode, IndexerEndpointServesBlockExplorer)
 {
   HogDevnodeProcess process = HogDevnodeProcess::start();
-  Readiness readiness = process.wait_for_readiness();
+  auto readiness = process.wait_for_readiness();
+  ASSERT_TRUE(readiness);
 
   {
-    auto client = create_client<IndexerBlockExplorer1>(readiness.indexer.host,
-                                                       readiness.indexer.port,
+    auto client = create_client<IndexerBlockExplorer1>(readiness->indexer.host,
+                                                       readiness->indexer.port,
                                                        /*retry=*/true)()
                       .value();
 
@@ -2603,17 +2876,18 @@ TEST(HogDevnode, CommittedTransactionsPopulateIndexerEndpoint)
       "--fixture-tokens",
       "1000000000",
   });
-  Readiness readiness = process.wait_for_readiness();
-  ASSERT_EQ(readiness.bootstrap_accounts.size(), 2UL);
+  auto readiness = process.wait_for_readiness();
+  ASSERT_TRUE(readiness);
+  ASSERT_EQ(readiness->bootstrap_accounts.size(), 2UL);
 
   {
     sched_coord_client_t scheduler =
-        create_client<SchedulerCoord1>(readiness.scheduler.host,
-                                       readiness.scheduler.port,
+        create_client<SchedulerCoord1>(readiness->scheduler.host,
+                                       readiness->scheduler.port,
                                        /*retry=*/true)()
             .value();
-    auto reader = create_client<IndexerBlockExplorer1>(readiness.indexer.host,
-                                                       readiness.indexer.port,
+    auto reader = create_client<IndexerBlockExplorer1>(readiness->indexer.host,
+                                                       readiness->indexer.port,
                                                        /*retry=*/true)()
                       .value();
 
@@ -2634,6 +2908,7 @@ TEST(HogDevnode, CommittedTransactionsPopulateIndexerEndpoint)
     using wallet_meta = ContractTraitMeta<default_wallet::DefaultWallet>;
     const ContractAddress wallet_address =
         build_local_bootstrap_account_artifact(fixture_config(1))
+            .value()
             .accounts[1]
             .address;
 
@@ -2657,7 +2932,7 @@ TEST(HogDevnode, CommittedTransactionsPopulateIndexerEndpoint)
     Signature signature(CryptographicScheme::Ed25519);
     auto signed_bytes = ed25519_sign(
         keypair.second,
-        transaction_signature_preimage(readiness_network_hash(readiness), tx));
+        transaction_signature_preimage(readiness_network_hash(*readiness), tx));
     ASSERT_TRUE(signed_bytes.has_value());
     signature.ed25519() = signed_bytes.value_or(Ed25519Signature{});
     SignedTransaction signed_tx{
@@ -2703,6 +2978,7 @@ TEST(HogDevnode, MultiHeightIndexerGapReplaysThroughPull)
   std::optional<TxEventLog> expected_event_log;
   const ContractAddress wallet_address =
       build_local_bootstrap_account_artifact(fixture_config(1))
+          .value()
           .accounts[1]
           .address;
 
@@ -2748,20 +3024,21 @@ TEST(HogDevnode, MultiHeightIndexerGapReplaysThroughPull)
             "1000000000",
         },
         {{"HOG_DEVNODE_TEST_WITHHOLD_INDEXER_PULL", "1"}});
-    Readiness readiness = process.wait_for_readiness();
-    ASSERT_EQ(readiness.bootstrap_accounts.size(), 2UL);
-    EXPECT_EQ(readiness.chain_state, "fresh");
-    EXPECT_TRUE(readiness.manifest_path.string().starts_with(
+    auto readiness = process.wait_for_readiness();
+    ASSERT_TRUE(readiness);
+    ASSERT_EQ(readiness->bootstrap_accounts.size(), 2UL);
+    EXPECT_EQ(readiness->chain_state, "fresh");
+    EXPECT_TRUE(readiness->manifest_path.string().starts_with(
         (data_dir / "runtime").string()));
-    EXPECT_EQ(path_mode(readiness.manifest_path.parent_path()), 0700);
+    EXPECT_EQ(path_mode(readiness->manifest_path.parent_path()), 0700);
 
     sched_coord_client_t scheduler =
-        create_client<SchedulerCoord1>(readiness.scheduler.host,
-                                       readiness.scheduler.port,
+        create_client<SchedulerCoord1>(readiness->scheduler.host,
+                                       readiness->scheduler.port,
                                        /*retry=*/true)()
             .value();
-    auto reader = create_client<IndexerBlockExplorer1>(readiness.indexer.host,
-                                                       readiness.indexer.port,
+    auto reader = create_client<IndexerBlockExplorer1>(readiness->indexer.host,
+                                                       readiness->indexer.port,
                                                        /*retry=*/true)()
                       .value();
 
@@ -2791,7 +3068,7 @@ TEST(HogDevnode, MultiHeightIndexerGapReplaysThroughPull)
     Signature signature(CryptographicScheme::Ed25519);
     auto signed_bytes = ed25519_sign(
         keypair.second,
-        transaction_signature_preimage(readiness_network_hash(readiness), tx));
+        transaction_signature_preimage(readiness_network_hash(*readiness), tx));
     ASSERT_TRUE(signed_bytes.has_value());
     signature.ed25519() = signed_bytes.value_or(Ed25519Signature{});
     SignedTransaction signed_tx{
@@ -2846,21 +3123,22 @@ TEST(HogDevnode, MultiHeightIndexerGapReplaysThroughPull)
         "--fixture-tokens",
         "1000000000",
     });
-    Readiness readiness = process.wait_for_readiness();
-    ASSERT_EQ(readiness.bootstrap_accounts.size(), 2UL);
-    EXPECT_EQ(readiness.chain_state, "recovered");
+    auto readiness = process.wait_for_readiness();
+    ASSERT_TRUE(readiness);
+    ASSERT_EQ(readiness->bootstrap_accounts.size(), 2UL);
+    EXPECT_EQ(readiness->chain_state, "recovered");
 
     sched_coord_client_t scheduler =
-        create_client<SchedulerCoord1>(readiness.scheduler.host,
-                                       readiness.scheduler.port,
+        create_client<SchedulerCoord1>(readiness->scheduler.host,
+                                       readiness->scheduler.port,
                                        /*retry=*/true)()
             .value();
     SchedulerGetTipResult tip = scheduler.schedcoord_get_tip()();
     ASSERT_EQ(tip.outcome(), SchedulerGetTipOutcome::SchedulerGetTipOK);
     EXPECT_EQ(tip.db_tip().value.proposal_header.block_height, 3);
 
-    auto reader = create_client<IndexerBlockExplorer1>(readiness.indexer.host,
-                                                       readiness.indexer.port,
+    auto reader = create_client<IndexerBlockExplorer1>(readiness->indexer.host,
+                                                       readiness->indexer.port,
                                                        /*retry=*/true)()
                       .value();
     expect_recovered_index(reader, 3);
@@ -2884,21 +3162,22 @@ TEST(HogDevnode, MultiHeightIndexerGapReplaysThroughPull)
         "--fixture-tokens",
         "1000000000",
     });
-    Readiness readiness = process.wait_for_readiness();
-    ASSERT_EQ(readiness.bootstrap_accounts.size(), 2UL);
-    EXPECT_EQ(readiness.chain_state, "recovered");
+    auto readiness = process.wait_for_readiness();
+    ASSERT_TRUE(readiness);
+    ASSERT_EQ(readiness->bootstrap_accounts.size(), 2UL);
+    EXPECT_EQ(readiness->chain_state, "recovered");
 
     sched_coord_client_t scheduler =
-        create_client<SchedulerCoord1>(readiness.scheduler.host,
-                                       readiness.scheduler.port,
+        create_client<SchedulerCoord1>(readiness->scheduler.host,
+                                       readiness->scheduler.port,
                                        /*retry=*/true)()
             .value();
     SchedulerGetTipResult tip = scheduler.schedcoord_get_tip()();
     ASSERT_EQ(tip.outcome(), SchedulerGetTipOutcome::SchedulerGetTipOK);
     EXPECT_EQ(tip.db_tip().value.proposal_header.block_height, 4);
 
-    auto reader = create_client<IndexerBlockExplorer1>(readiness.indexer.host,
-                                                       readiness.indexer.port,
+    auto reader = create_client<IndexerBlockExplorer1>(readiness->indexer.host,
+                                                       readiness->indexer.port,
                                                        /*retry=*/true)()
                       .value();
     expect_recovered_index(reader, 4);
@@ -2923,13 +3202,14 @@ TEST(HogDevnode, DataDirRejectsLegacyNetworkHashAfterFaucetInitialization)
         "--bootstrap-manifest",
         manifest_path.string(),
     });
-    Readiness readiness = process.wait_for_readiness();
-    EXPECT_EQ(readiness.chain_state, "fresh");
-    EXPECT_EQ(readiness.network_hash, std::string(31, '1') + "3w");
+    auto readiness = process.wait_for_readiness();
+    ASSERT_TRUE(readiness);
+    EXPECT_EQ(readiness->chain_state, "fresh");
+    EXPECT_EQ(readiness->network_hash, std::string(31, '1') + "3w");
 
     sched_coord_client_t scheduler =
-        create_client<SchedulerCoord1>(readiness.scheduler.host,
-                                       readiness.scheduler.port,
+        create_client<SchedulerCoord1>(readiness->scheduler.host,
+                                       readiness->scheduler.port,
                                        /*retry=*/true)()
             .value();
     SchedulerGetTipResult tip = scheduler.schedcoord_get_tip()();
@@ -2937,7 +3217,7 @@ TEST(HogDevnode, DataDirRejectsLegacyNetworkHashAfterFaucetInitialization)
     EXPECT_EQ(tip.db_tip().value.proposal_header.block_height, 1);
     EXPECT_EQ(format_network_hash(
                   tip.db_tip().value.proposal_header.network_hash),
-              readiness.network_hash);
+              readiness->network_hash);
 
     expect_clean_exit(process);
   };
@@ -2965,7 +3245,7 @@ TEST(HogDevnode, DataDirRejectsRestartWithDifferentNetworkHash)
 {
   std::filesystem::path data_dir = make_test_data_dir();
   Defer cleanup_data_dir([&] { std::filesystem::remove_all(data_dir); });
-  initialize_persistent_data_dir(data_dir);
+  ASSERT_NO_FATAL_FAILURE(initialize_persistent_data_dir(data_dir));
 
   const std::string manifest =
       bootstrap_manifest_json(1, "thruput-dev-accounts", "1000000000");
@@ -2989,7 +3269,7 @@ TEST(HogDevnode, DataDirRejectsCandidateOnlyOutboxWithoutCurrentOrigin)
 {
   std::filesystem::path data_dir = make_test_data_dir();
   Defer cleanup_data_dir([&] { std::filesystem::remove_all(data_dir); });
-  initialize_persistent_data_dir(data_dir, 0);
+  ASSERT_NO_FATAL_FAILURE(initialize_persistent_data_dir(data_dir, 0));
 
   {
     auto store = IndexerOutboxStore::open(
@@ -3001,7 +3281,7 @@ TEST(HogDevnode, DataDirRejectsCandidateOnlyOutboxWithoutCurrentOrigin)
         .block_height = 1,
         .event_root = compute_indexer_outbox_event_root({}, {}),
     };
-    ASSERT_TRUE(store->publish_candidate(candidate)().has_value());
+    ASSERT_TRUE(store->publish_candidate(candidate).has_value());
   }
   ASSERT_TRUE(std::filesystem::remove(
       data_dir / "events" / "indexer-outbox" /
@@ -3019,7 +3299,7 @@ TEST(HogDevnode, DataDirRejectsArchivalOriginWithoutCurrentOrigin)
 {
   std::filesystem::path data_dir = make_test_data_dir();
   Defer cleanup_data_dir([&] { std::filesystem::remove_all(data_dir); });
-  initialize_persistent_data_dir(data_dir, 0);
+  ASSERT_NO_FATAL_FAILURE(initialize_persistent_data_dir(data_dir, 0));
   const std::filesystem::path outbox_dir =
       data_dir / "events" / "indexer-outbox";
 
@@ -3040,7 +3320,7 @@ TEST(HogDevnode, DataDirRejectsLegacyChainWithEmptyDurableOutbox)
 {
   std::filesystem::path data_dir = make_test_data_dir();
   Defer cleanup_data_dir([&] { std::filesystem::remove_all(data_dir); });
-  initialize_persistent_data_dir(data_dir);
+  ASSERT_NO_FATAL_FAILURE(initialize_persistent_data_dir(data_dir));
   ASSERT_GT(std::filesystem::remove_all(data_dir / "events" / "indexer-outbox"),
             0UL);
 
@@ -3059,10 +3339,10 @@ TEST(HogDevnode, DataDirAcceptsFinalizedOutboxAndIndexerAheadOfHogDb)
   std::filesystem::path ahead_data_dir = make_test_data_dir();
   Defer cleanup_ahead_data_dir(
       [&] { std::filesystem::remove_all(ahead_data_dir); });
-  initialize_persistent_data_dir(data_dir);
+  ASSERT_NO_FATAL_FAILURE(initialize_persistent_data_dir(data_dir));
   std::filesystem::copy(data_dir, ahead_data_dir,
                         std::filesystem::copy_options::recursive);
-  advance_persistent_data_dir(ahead_data_dir);
+  ASSERT_NO_FATAL_FAILURE(advance_persistent_data_dir(ahead_data_dir));
   // Carry the event service's whole durable directory, not just the outbox
   // inside it: a committed record stores its payload as the content-addressed
   // <event_root>.events file next to the outbox, and on a real node that file
@@ -3081,10 +3361,11 @@ TEST(HogDevnode, DataDirAcceptsFinalizedOutboxAndIndexerAheadOfHogDb)
       {"--data-dir", data_dir.string(), "--fixture-accounts", "1",
        "--fixture-seed", "thruput-dev-accounts", "--fixture-tokens",
        "1000000000"});
-  Readiness readiness = process.wait_for_readiness();
-  ASSERT_EQ(readiness.chain_state, "recovered");
-  auto reader = create_client<IndexerBlockExplorer1>(readiness.indexer.host,
-                                                     readiness.indexer.port,
+  auto readiness = process.wait_for_readiness();
+  ASSERT_TRUE(readiness);
+  ASSERT_EQ(readiness->chain_state, "recovered");
+  auto reader = create_client<IndexerBlockExplorer1>(readiness->indexer.host,
+                                                     readiness->indexer.port,
                                                      /*retry=*/true)()
                     .value();
   AddressTransactionQuery query{};
@@ -3103,10 +3384,10 @@ TEST(HogDevnode, DataDirPromotesFinalizedEventsFileAfterRestart)
   std::filesystem::path finalized_data_dir = make_test_data_dir();
   Defer cleanup_finalized_data_dir(
       [&] { std::filesystem::remove_all(finalized_data_dir); });
-  initialize_persistent_data_dir(data_dir);
+  ASSERT_NO_FATAL_FAILURE(initialize_persistent_data_dir(data_dir));
   std::filesystem::copy(data_dir, finalized_data_dir,
                         std::filesystem::copy_options::recursive);
-  advance_persistent_data_dir(finalized_data_dir);
+  ASSERT_NO_FATAL_FAILURE(advance_persistent_data_dir(finalized_data_dir));
 
   // Model a stop after HogDB finalized height two but before event promoted
   // the already-durable events file it wrote at close, or the indexer observed
@@ -3132,18 +3413,19 @@ TEST(HogDevnode, DataDirPromotesFinalizedEventsFileAfterRestart)
     ASSERT_TRUE(committed.has_value()) << committed.error();
     finalized = committed->consensus_value;
 
-    // Model what closing left behind: the block's events file, content
-    // addressed by its event root, with the height never promoted to a
-    // committed record. The finalized run retains it -- its committed record
-    // references it as its payload -- so copy it from there.
-    std::filesystem::copy_file(
-        EventBlockContext::final_events_filename(
-            (finalized_data_dir / "events").string(),
-            finalized.proposal_header.events_hash),
-        EventBlockContext::final_events_filename(
-            (data_dir / "events").string(),
-            finalized.proposal_header.events_hash),
-        std::filesystem::copy_options::overwrite_existing);
+    // Model what closing left behind: the block's events and outbound files,
+    // content addressed by its event root, with the height never promoted to a
+    // committed record. The finalized run retains them -- its committed record
+    // references them as its payload -- so copy them from there.
+    for (auto filename : {&EventBlockContext::final_events_filename,
+                          &EventBlockContext::final_outbound_filename}) {
+      std::filesystem::copy_file(
+          filename((finalized_data_dir / "events").string(),
+                   finalized.proposal_header.events_hash),
+          filename((data_dir / "events").string(),
+                   finalized.proposal_header.events_hash),
+          std::filesystem::copy_options::overwrite_existing);
+    }
 
     auto recovering_store = IndexerOutboxStore::open(
         (data_dir / "events" / "indexer-outbox").string());
@@ -3155,10 +3437,11 @@ TEST(HogDevnode, DataDirPromotesFinalizedEventsFileAfterRestart)
       {"--data-dir", data_dir.string(), "--fixture-accounts", "1",
        "--fixture-seed", "thruput-dev-accounts", "--fixture-tokens",
        "1000000000"});
-  Readiness readiness = process.wait_for_readiness();
-  ASSERT_EQ(readiness.chain_state, "recovered");
-  auto reader = create_client<IndexerBlockExplorer1>(readiness.indexer.host,
-                                                     readiness.indexer.port,
+  auto readiness = process.wait_for_readiness();
+  ASSERT_TRUE(readiness);
+  ASSERT_EQ(readiness->chain_state, "recovered");
+  auto reader = create_client<IndexerBlockExplorer1>(readiness->indexer.host,
+                                                     readiness->indexer.port,
                                                      /*retry=*/true)()
                     .value();
   AddressTransactionQuery query{};
@@ -3187,7 +3470,7 @@ TEST(HogDevnode, DataDirRecoversAfterUncleanKill)
 {
   std::filesystem::path data_dir = make_test_data_dir();
   Defer cleanup_data_dir([&] { std::filesystem::remove_all(data_dir); });
-  initialize_persistent_data_dir(data_dir);
+  ASSERT_NO_FATAL_FAILURE(initialize_persistent_data_dir(data_dir));
 
   {
     HogDevnodeProcess process = HogDevnodeProcess::start({
@@ -3200,11 +3483,12 @@ TEST(HogDevnode, DataDirRecoversAfterUncleanKill)
         "--fixture-tokens",
         "1000000000",
     });
-    Readiness readiness = process.wait_for_readiness();
-    ASSERT_EQ(readiness.chain_state, "recovered");
+    auto readiness = process.wait_for_readiness();
+    ASSERT_TRUE(readiness);
+    ASSERT_EQ(readiness->chain_state, "recovered");
     sched_coord_client_t scheduler =
-        create_client<SchedulerCoord1>(readiness.scheduler.host,
-                                       readiness.scheduler.port,
+        create_client<SchedulerCoord1>(readiness->scheduler.host,
+                                       readiness->scheduler.port,
                                        /*retry=*/true)()
             .value();
     EXPECT_TRUE(submit_and_commit(scheduler, {}).empty());
@@ -3224,19 +3508,20 @@ TEST(HogDevnode, DataDirRecoversAfterUncleanKill)
       "--fixture-tokens",
       "1000000000",
   });
-  Readiness readiness = process.wait_for_readiness();
-  ASSERT_EQ(readiness.chain_state, "recovered");
+  auto readiness = process.wait_for_readiness();
+  ASSERT_TRUE(readiness);
+  ASSERT_EQ(readiness->chain_state, "recovered");
   sched_coord_client_t scheduler =
-      create_client<SchedulerCoord1>(readiness.scheduler.host,
-                                     readiness.scheduler.port,
+      create_client<SchedulerCoord1>(readiness->scheduler.host,
+                                     readiness->scheduler.port,
                                      /*retry=*/true)()
           .value();
   SchedulerGetTipResult tip = scheduler.schedcoord_get_tip()();
   ASSERT_EQ(tip.outcome(), SchedulerGetTipOutcome::SchedulerGetTipOK);
   EXPECT_EQ(tip.db_tip().value.proposal_header.block_height, 2);
 
-  auto reader = create_client<IndexerBlockExplorer1>(readiness.indexer.host,
-                                                     readiness.indexer.port,
+  auto reader = create_client<IndexerBlockExplorer1>(readiness->indexer.host,
+                                                     readiness->indexer.port,
                                                      /*retry=*/true)()
                     .value();
   AddressTransactionQuery query{};
@@ -3264,18 +3549,19 @@ TEST(HogDevnode, DataDirPullReplaysFinalizedOutboxOneAheadOfHogDb)
 {
   std::filesystem::path data_dir = make_test_data_dir();
   Defer cleanup_data_dir([&] { std::filesystem::remove_all(data_dir); });
-  initialize_persistent_data_dir(data_dir);
+  ASSERT_NO_FATAL_FAILURE(initialize_persistent_data_dir(data_dir));
   std::ignore = append_next_test_outbox_record(data_dir);
 
   HogDevnodeProcess process = HogDevnodeProcess::start(
       {"--data-dir", data_dir.string(), "--fixture-accounts", "1",
        "--fixture-seed", "thruput-dev-accounts", "--fixture-tokens",
        "1000000000"});
-  Readiness readiness = process.wait_for_readiness();
-  ASSERT_EQ(readiness.chain_state, "recovered");
+  auto readiness = process.wait_for_readiness();
+  ASSERT_TRUE(readiness);
+  ASSERT_EQ(readiness->chain_state, "recovered");
 
-  auto reader = create_client<IndexerBlockExplorer1>(readiness.indexer.host,
-                                                     readiness.indexer.port,
+  auto reader = create_client<IndexerBlockExplorer1>(readiness->indexer.host,
+                                                     readiness->indexer.port,
                                                      /*retry=*/true)()
                     .value();
   AddressTransactionQuery query{};
@@ -3294,10 +3580,10 @@ TEST(HogDevnode, DataDirRejectsIndexerAheadOfHogDb)
   std::filesystem::path ahead_data_dir = make_test_data_dir();
   Defer cleanup_ahead_data_dir(
       [&] { std::filesystem::remove_all(ahead_data_dir); });
-  initialize_persistent_data_dir(data_dir);
+  ASSERT_NO_FATAL_FAILURE(initialize_persistent_data_dir(data_dir));
   std::filesystem::copy(data_dir, ahead_data_dir,
                         std::filesystem::copy_options::recursive);
-  advance_persistent_data_dir(ahead_data_dir);
+  ASSERT_NO_FATAL_FAILURE(advance_persistent_data_dir(ahead_data_dir));
   ASSERT_GT(std::filesystem::remove_all(data_dir / "indexer" / "indexer-db"),
             0UL);
   std::filesystem::copy(ahead_data_dir / "indexer" / "indexer-db",
@@ -3316,14 +3602,15 @@ TEST(HogDevnode, DataDirAcceptsMatchingOutboxIndexerAndHogDb)
 {
   std::filesystem::path data_dir = make_test_data_dir();
   Defer cleanup_data_dir([&] { std::filesystem::remove_all(data_dir); });
-  initialize_persistent_data_dir(data_dir);
+  ASSERT_NO_FATAL_FAILURE(initialize_persistent_data_dir(data_dir));
 
   HogDevnodeProcess process = HogDevnodeProcess::start(
       {"--data-dir", data_dir.string(), "--fixture-accounts", "1",
        "--fixture-seed", "thruput-dev-accounts", "--fixture-tokens",
        "1000000000"});
-  Readiness readiness = process.wait_for_readiness();
-  EXPECT_EQ(readiness.chain_state, "recovered");
+  auto readiness = process.wait_for_readiness();
+  ASSERT_TRUE(readiness);
+  EXPECT_EQ(readiness->chain_state, "recovered");
   expect_clean_exit(process);
 }
 
@@ -3331,7 +3618,7 @@ TEST(HogDevnode, DataDirRejectsUnreadableDbTip)
 {
   std::filesystem::path data_dir = make_test_data_dir();
   Defer cleanup_data_dir([&] { std::filesystem::remove_all(data_dir); });
-  initialize_persistent_data_dir(data_dir);
+  ASSERT_NO_FATAL_FAILURE(initialize_persistent_data_dir(data_dir));
 
   {
     HogDbDAO db = open_persistent_hog_db(data_dir);
@@ -3364,7 +3651,7 @@ TEST(HogDevnode, DataDirRejectsMismatchedStorageHash)
 {
   std::filesystem::path data_dir = make_test_data_dir();
   Defer cleanup_data_dir([&] { std::filesystem::remove_all(data_dir); });
-  initialize_persistent_data_dir(data_dir);
+  ASSERT_NO_FATAL_FAILURE(initialize_persistent_data_dir(data_dir));
 
   {
     HogDbDAO db = open_persistent_hog_db(data_dir);
@@ -3389,6 +3676,27 @@ TEST(HogDevnode, DataDirRejectsMismatchedStorageHash)
       "recovered database storage hash does not match DbTip");
 }
 
+TEST(HogDevnode, DataDirRejectsRewrittenDefaultWallet)
+{
+  std::filesystem::path data_dir = make_test_data_dir();
+  Defer cleanup_data_dir([&] { std::filesystem::remove_all(data_dir); });
+  ASSERT_NO_FATAL_FAILURE(initialize_persistent_data_dir(data_dir));
+
+  {
+    HogDbDAO db = open_persistent_hog_db(data_dir);
+    HogDbStatus<DbTip> tip = db.read_dbtip();
+    ASSERT_TRUE(tip.has_value());
+    tip->default_wallet.hash[0] ^= 1;
+    ASSERT_TRUE(db.write_dbtip(*tip).has_value());
+    ASSERT_TRUE(db.commit().has_value());
+  }
+
+  expect_startup_failure({"--data-dir", data_dir.string(), "--fixture-accounts",
+                          "1", "--fixture-seed", "thruput-dev-accounts",
+                          "--fixture-tokens", "1000000000"},
+                         "does not hash to its committed config hash");
+}
+
 TEST(HogDevnode, NetworkOverridesSurviveRestartAndRejectChangedIntent)
 {
   const auto data_dir = make_test_data_dir();
@@ -3397,10 +3705,11 @@ TEST(HogDevnode, NetworkOverridesSurviveRestartAndRejectChangedIntent)
     auto process = HogDevnodeProcess::start(
         {"--data-dir", data_dir.string(), "--fixture-accounts", "1",
          "--network-config", "max_bytestring_len=32768"});
-    const auto readiness = process.wait_for_readiness();
-    EXPECT_EQ(readiness.chain_state, expected_state);
-    auto scheduler = create_client<SchedulerCoord1>(readiness.scheduler.host,
-                                                    readiness.scheduler.port,
+    auto readiness = process.wait_for_readiness();
+    ASSERT_TRUE(readiness);
+    EXPECT_EQ(readiness->chain_state, expected_state);
+    auto scheduler = create_client<SchedulerCoord1>(readiness->scheduler.host,
+                                                    readiness->scheduler.port,
                                                     /*retry=*/true)()
                          .value();
     const auto tip = scheduler.schedcoord_get_tip()();
@@ -3430,10 +3739,11 @@ TEST(HogDevnode, TxGasCapSurvivesStartupAndRestart)
       auto process = HogDevnodeProcess::start({"--data-dir", data_dir.string(),
                                                "--fixture-accounts", "1",
                                                "--network-config", assignment});
-      const auto readiness = process.wait_for_readiness();
-      EXPECT_EQ(readiness.chain_state, expected_state) << cap;
-      auto scheduler = create_client<SchedulerCoord1>(readiness.scheduler.host,
-                                                      readiness.scheduler.port,
+      auto readiness = process.wait_for_readiness();
+      ASSERT_TRUE(readiness);
+      EXPECT_EQ(readiness->chain_state, expected_state) << cap;
+      auto scheduler = create_client<SchedulerCoord1>(readiness->scheduler.host,
+                                                      readiness->scheduler.port,
                                                       /*retry=*/true)()
                            .value();
       const auto tip = scheduler.schedcoord_get_tip()();
@@ -3451,7 +3761,7 @@ TEST(HogDevnode, DataDirRejectsRestartWithDifferentPublicKeys)
 {
   std::filesystem::path data_dir = make_test_data_dir();
   Defer cleanup_data_dir([&] { std::filesystem::remove_all(data_dir); });
-  initialize_persistent_data_dir(data_dir);
+  ASSERT_NO_FATAL_FAILURE(initialize_persistent_data_dir(data_dir));
 
   expect_startup_failure(
       {
@@ -3471,7 +3781,7 @@ TEST(HogDevnode, DataDirRejectsRestartWithOmittedAllocations)
 {
   std::filesystem::path data_dir = make_test_data_dir();
   Defer cleanup_data_dir([&] { std::filesystem::remove_all(data_dir); });
-  initialize_persistent_data_dir(data_dir);
+  ASSERT_NO_FATAL_FAILURE(initialize_persistent_data_dir(data_dir));
 
   expect_startup_failure(
       {
@@ -3485,7 +3795,7 @@ TEST(HogDevnode, DataDirRejectsRestartWithAdditionalAllocations)
 {
   std::filesystem::path data_dir = make_test_data_dir();
   Defer cleanup_data_dir([&] { std::filesystem::remove_all(data_dir); });
-  initialize_persistent_data_dir(data_dir);
+  ASSERT_NO_FATAL_FAILURE(initialize_persistent_data_dir(data_dir));
 
   expect_startup_failure(
       {
@@ -3505,7 +3815,7 @@ TEST(HogDevnode, DataDirRejectsRestartWithDifferentAllocations)
 {
   std::filesystem::path data_dir = make_test_data_dir();
   Defer cleanup_data_dir([&] { std::filesystem::remove_all(data_dir); });
-  initialize_persistent_data_dir(data_dir);
+  ASSERT_NO_FATAL_FAILURE(initialize_persistent_data_dir(data_dir));
 
   expect_startup_failure(
       {
@@ -3530,7 +3840,7 @@ TEST(HogDevnode, DataDirRejectsConcurrentSecondProcess)
       "--data-dir",
       data_dir.string(),
   });
-  first.wait_for_readiness();
+  ASSERT_TRUE(first.wait_for_readiness());
 
   expect_startup_failure(
       {
@@ -3582,7 +3892,7 @@ TEST(HogDevnode, DataDirRetainsInheritedLockAfterParentClosesDescriptor)
       HogDevnodeProcess::start({"--data-dir", data_dir.string()},
                                {{"HOG_DEVNODE_DATA_DIR_LOCK_FD",
                                  std::to_string(descriptor)}});
-  child.wait_for_readiness();
+  ASSERT_TRUE(child.wait_for_readiness());
   parent_lock.reset();
   expect_startup_failure({"--data-dir", data_dir.string()},
                          "already locked by another process");
@@ -3597,7 +3907,7 @@ TEST(HogDevnode, DataDirRejectsCommittedChainWhenMetadataMissing)
 {
   std::filesystem::path data_dir = make_test_data_dir();
   Defer cleanup_data_dir([&] { std::filesystem::remove_all(data_dir); });
-  initialize_persistent_data_dir(data_dir);
+  ASSERT_NO_FATAL_FAILURE(initialize_persistent_data_dir(data_dir));
   ASSERT_TRUE(std::filesystem::remove(data_dir / "hog-devnode-data.json"));
 
   expect_startup_failure(
@@ -3630,8 +3940,9 @@ TEST(HogDevnode, DataDirResumesMetadataWithoutCommittedChain)
       "--fixture-tokens",
       "1000000000",
   });
-  Readiness readiness = process.wait_for_readiness();
-  ASSERT_EQ(readiness.bootstrap_accounts.size(), 2UL);
+  auto readiness = process.wait_for_readiness();
+  ASSERT_TRUE(readiness);
+  ASSERT_EQ(readiness->bootstrap_accounts.size(), 2UL);
   expect_clean_exit(process);
 }
 
@@ -3739,7 +4050,7 @@ TEST(HogDevnode, DataDirRejectsCorruptMetadataOnRecovery)
 {
   std::filesystem::path data_dir = make_test_data_dir();
   Defer cleanup_data_dir([&] { std::filesystem::remove_all(data_dir); });
-  initialize_persistent_data_dir(data_dir);
+  ASSERT_NO_FATAL_FAILURE(initialize_persistent_data_dir(data_dir));
   {
     std::ofstream metadata(data_dir / "hog-devnode-data.json",
                            std::ios::binary | std::ios::trunc);
@@ -3771,17 +4082,18 @@ TEST(HogDevnode, BootstrapAccountCanDeployCliShapedTransactionAtStockCodeLimit)
       "--fixture-tokens",
       "1000000000",
   });
-  Readiness readiness = process.wait_for_readiness();
-  ASSERT_EQ(readiness.bootstrap_accounts.size(), 2UL);
+  auto readiness = process.wait_for_readiness();
+  ASSERT_TRUE(readiness);
+  ASSERT_EQ(readiness->bootstrap_accounts.size(), 2UL);
 
   {
     sched_coord_client_t scheduler =
-        create_client<SchedulerCoord1>(readiness.scheduler.host,
-                                       readiness.scheduler.port,
+        create_client<SchedulerCoord1>(readiness->scheduler.host,
+                                       readiness->scheduler.port,
                                        /*retry=*/true)()
             .value();
-    auto reader = create_client<IndexerBlockExplorer1>(readiness.indexer.host,
-                                                       readiness.indexer.port,
+    auto reader = create_client<IndexerBlockExplorer1>(readiness->indexer.host,
+                                                       readiness->indexer.port,
                                                        /*retry=*/true)()
                       .value();
 
@@ -3811,10 +4123,11 @@ TEST(HogDevnode, BootstrapAccountCanDeployCliShapedTransactionAtStockCodeLimit)
     using wallet_meta = ContractTraitMeta<default_wallet::DefaultWallet>;
     const ContractAddress wallet_address =
         build_local_bootstrap_account_artifact(fixture_config(1))
+            .value()
             .accounts[1]
             .address;
     EXPECT_EQ(encode_base58(wallet_address),
-              readiness.bootstrap_accounts[1].address);
+              readiness->bootstrap_accounts[1].address);
     const SHA256Hash deploy_nonce = make_nonce(7);
     const SHA256Hash contract_hash = sha256(large_contract);
 
@@ -3838,7 +4151,7 @@ TEST(HogDevnode, BootstrapAccountCanDeployCliShapedTransactionAtStockCodeLimit)
     Signature signature(CryptographicScheme::Ed25519);
     auto signed_bytes = ed25519_sign(
         keypair.second,
-        transaction_signature_preimage(readiness_network_hash(readiness), tx));
+        transaction_signature_preimage(readiness_network_hash(*readiness), tx));
     ASSERT_TRUE(signed_bytes.has_value());
     signature.ed25519() = signed_bytes.value_or(Ed25519Signature{});
     SignedTransaction signed_tx{
@@ -3880,8 +4193,8 @@ TEST(HogDevnode, BootstrapAccountCanDeployCliShapedTransactionAtStockCodeLimit)
         ContractDeploymentHashPreimage{.deployer_address = wallet_address,
                                        .nonce = deploy_nonce,
                                        .contract_hash = contract_hash});
-    auto view = create_client<ViewGateway1>(readiness.view_gateway.host,
-                                            readiness.view_gateway.port,
+    auto view = create_client<ViewGateway1>(readiness->view_gateway.host,
+                                            readiness->view_gateway.port,
                                             /*retry=*/true)()
                     .value();
     ASSERT_EQ(view.viewgateway_intro(version::kHogdProtocol())(),
@@ -3919,15 +4232,14 @@ TEST(HogDevnode, MlDsa65PubkeyAccountTransactionIsCommittedAndIndexed)
       make_pubkey_account_preimage(pq_public_key, /*nonce=*/0);
   const std::optional<ContractAddress> maybe_pq_address =
       pubkey_auth_address(pq_claim.pubkey_preimage());
-  if (!maybe_pq_address.has_value()) {
-    throw std::runtime_error("failed to derive ML-DSA-65 pubkey address");
-  }
+  ASSERT_TRUE(maybe_pq_address.has_value());
   const ContractAddress pq_address = *maybe_pq_address;
 
   auto sponsor_keypair =
       derive_bootstrap_account_keypair("thruput-dev-accounts", /*index=*/1);
   const ContractAddress sponsor_wallet_address =
       build_local_bootstrap_account_artifact(fixture_config(1))
+          .value()
           .accounts[1]
           .address;
   using wallet_meta = ContractTraitMeta<default_wallet::DefaultWallet>;
@@ -3974,17 +4286,18 @@ TEST(HogDevnode, MlDsa65PubkeyAccountTransactionIsCommittedAndIndexed)
         "--fixture-tokens",
         "1000000000",
     });
-    Readiness readiness = process.wait_for_readiness();
-    ASSERT_EQ(readiness.bootstrap_accounts.size(), 2UL);
-    const NetworkHash network_hash = readiness_network_hash(readiness);
+    auto readiness = process.wait_for_readiness();
+    ASSERT_TRUE(readiness);
+    ASSERT_EQ(readiness->bootstrap_accounts.size(), 2UL);
+    const NetworkHash network_hash = readiness_network_hash(*readiness);
 
     sched_coord_client_t scheduler =
-        create_client<SchedulerCoord1>(readiness.scheduler.host,
-                                       readiness.scheduler.port,
+        create_client<SchedulerCoord1>(readiness->scheduler.host,
+                                       readiness->scheduler.port,
                                        /*retry=*/true)()
             .value();
-    auto reader = create_client<IndexerBlockExplorer1>(readiness.indexer.host,
-                                                       readiness.indexer.port,
+    auto reader = create_client<IndexerBlockExplorer1>(readiness->indexer.host,
+                                                       readiness->indexer.port,
                                                        /*retry=*/true)()
                       .value();
     EXPECT_EQ(reader.indexer_block_explorer_intro(version::kHogdProtocol())(),
@@ -4115,17 +4428,18 @@ TEST(HogDevnode, RegisteredMlDsa65KeyAuthorizesSourceAddressClaim)
       "--fixture-tokens",
       "1000000000",
   });
-  Readiness readiness = process.wait_for_readiness();
-  ASSERT_EQ(readiness.bootstrap_accounts.size(), 2UL);
-  const NetworkHash network_hash = readiness_network_hash(readiness);
+  auto readiness = process.wait_for_readiness();
+  ASSERT_TRUE(readiness);
+  ASSERT_EQ(readiness->bootstrap_accounts.size(), 2UL);
+  const NetworkHash network_hash = readiness_network_hash(*readiness);
 
   sched_coord_client_t scheduler =
-      create_client<SchedulerCoord1>(readiness.scheduler.host,
-                                     readiness.scheduler.port,
+      create_client<SchedulerCoord1>(readiness->scheduler.host,
+                                     readiness->scheduler.port,
                                      /*retry=*/true)()
           .value();
-  auto reader = create_client<IndexerBlockExplorer1>(readiness.indexer.host,
-                                                     readiness.indexer.port,
+  auto reader = create_client<IndexerBlockExplorer1>(readiness->indexer.host,
+                                                     readiness->indexer.port,
                                                      /*retry=*/true)()
                     .value();
   EXPECT_EQ(reader.indexer_block_explorer_intro(version::kHogdProtocol())(),
@@ -4164,6 +4478,7 @@ TEST(HogDevnode, RegisteredMlDsa65KeyAuthorizesSourceAddressClaim)
       derive_bootstrap_account_keypair("thruput-dev-accounts", /*index=*/1);
   const ContractAddress sponsor_wallet_address =
       build_local_bootstrap_account_artifact(fixture_config(1))
+          .value()
           .accounts[1]
           .address;
   using wallet_meta = ContractTraitMeta<default_wallet::DefaultWallet>;
@@ -4172,9 +4487,7 @@ TEST(HogDevnode, RegisteredMlDsa65KeyAuthorizesSourceAddressClaim)
 
   std::shared_ptr<Contract> account_contract =
       load_rv32_contract("auth_weight_test.rv32a");
-  if (!account_contract) {
-    throw std::runtime_error("failed to load auth_weight_test.rv32a");
-  }
+  ASSERT_TRUE(account_contract) << "failed to load auth_weight_test.rv32a";
   const SHA256Hash account_hash = sha256(*account_contract);
   const SHA256Hash deploy_nonce = make_nonce(51);
   const ContractAddress account_address = sha256(
@@ -4380,6 +4693,7 @@ make_wallet_deploy_tx(Readiness const &readiness, std::uint64_t nonce)
   using wallet_meta = ContractTraitMeta<default_wallet::DefaultWallet>;
   const ContractAddress wallet_address =
       build_local_bootstrap_account_artifact(fixture_config(1))
+          .value()
           .accounts[1]
           .address;
 
@@ -4492,7 +4806,7 @@ std::vector<ContractAddress>
 single_dev_account_addresses()
 {
   BootstrapAccountArtifact artifact =
-      build_local_bootstrap_account_artifact(fixture_config(1));
+      build_local_bootstrap_account_artifact(fixture_config(1)).value();
   return {artifact.accounts[0].address, artifact.accounts[1].address};
 }
 
@@ -4507,19 +4821,20 @@ TEST(HogDevnode, DataDirServesIdenticalCommittedStateAfterCleanRestart)
   DbGatewayPayload committed_items;
   {
     HogDevnodeProcess process = HogDevnodeProcess::start(args);
-    Readiness readiness = process.wait_for_readiness();
-    ASSERT_EQ(readiness.chain_state, "fresh");
+    auto readiness = process.wait_for_readiness();
+    ASSERT_TRUE(readiness);
+    ASSERT_EQ(readiness->chain_state, "fresh");
 
     sched_coord_client_t scheduler =
-        create_client<SchedulerCoord1>(readiness.scheduler.host,
-                                       readiness.scheduler.port,
+        create_client<SchedulerCoord1>(readiness->scheduler.host,
+                                       readiness->scheduler.port,
                                        /*retry=*/true)()
             .value();
-    tx_hash = commit_wallet_deploy(scheduler, readiness, /*nonce=*/51);
+    tx_hash = commit_wallet_deploy(scheduler, *readiness, /*nonce=*/51);
     ASSERT_EQ(committed_tip_height(scheduler), 2);
 
-    auto gateway = create_client<DbGateway1>(readiness.db_gateway.host,
-                                             readiness.db_gateway.port,
+    auto gateway = create_client<DbGateway1>(readiness->db_gateway.host,
+                                             readiness->db_gateway.port,
                                              /*retry=*/true)()
                        .value();
     committed_items = read_account_gateway_items(gateway, addresses);
@@ -4535,25 +4850,26 @@ TEST(HogDevnode, DataDirServesIdenticalCommittedStateAfterCleanRestart)
 
   {
     HogDevnodeProcess process = HogDevnodeProcess::start(args);
-    Readiness readiness = process.wait_for_readiness();
-    ASSERT_EQ(readiness.chain_state, "recovered");
+    auto readiness = process.wait_for_readiness();
+    ASSERT_TRUE(readiness);
+    ASSERT_EQ(readiness->chain_state, "recovered");
 
     sched_coord_client_t scheduler =
-        create_client<SchedulerCoord1>(readiness.scheduler.host,
-                                       readiness.scheduler.port,
+        create_client<SchedulerCoord1>(readiness->scheduler.host,
+                                       readiness->scheduler.port,
                                        /*retry=*/true)()
             .value();
     EXPECT_EQ(committed_tip_height(scheduler), 2);
 
-    auto gateway = create_client<DbGateway1>(readiness.db_gateway.host,
-                                             readiness.db_gateway.port,
+    auto gateway = create_client<DbGateway1>(readiness->db_gateway.host,
+                                             readiness->db_gateway.port,
                                              /*retry=*/true)()
                        .value();
     // Same items, same height: the restart is invisible to a gateway client.
     EXPECT_EQ(read_account_gateway_items(gateway, addresses), committed_items);
 
-    auto reader = create_client<IndexerBlockExplorer1>(readiness.indexer.host,
-                                                       readiness.indexer.port,
+    auto reader = create_client<IndexerBlockExplorer1>(readiness->indexer.host,
+                                                       readiness->indexer.port,
                                                        /*retry=*/true)()
                       .value();
     EXPECT_EQ(poll_indexer_latest_block(reader, 2), 2);
@@ -4577,17 +4893,18 @@ TEST(HogDevnode, DataDirRecoversCommittedStateAfterUngracefulKill)
   DbGatewayPayload committed_items;
   {
     HogDevnodeProcess process = HogDevnodeProcess::start(args);
-    Readiness readiness = process.wait_for_readiness();
-    ASSERT_EQ(readiness.chain_state, "fresh");
+    auto readiness = process.wait_for_readiness();
+    ASSERT_TRUE(readiness);
+    ASSERT_EQ(readiness->chain_state, "fresh");
 
     sched_coord_client_t scheduler =
-        create_client<SchedulerCoord1>(readiness.scheduler.host,
-                                       readiness.scheduler.port,
+        create_client<SchedulerCoord1>(readiness->scheduler.host,
+                                       readiness->scheduler.port,
                                        /*retry=*/true)()
             .value();
-    tx_hash = commit_wallet_deploy(scheduler, readiness, /*nonce=*/61);
-    auto gateway = create_client<DbGateway1>(readiness.db_gateway.host,
-                                             readiness.db_gateway.port,
+    tx_hash = commit_wallet_deploy(scheduler, *readiness, /*nonce=*/61);
+    auto gateway = create_client<DbGateway1>(readiness->db_gateway.host,
+                                             readiness->db_gateway.port,
                                              /*retry=*/true)()
                        .value();
     committed_items = read_account_gateway_items(gateway, addresses);
@@ -4604,24 +4921,25 @@ TEST(HogDevnode, DataDirRecoversCommittedStateAfterUngracefulKill)
     // The killed node held an flock on the data dir; the kernel dropped it
     // when the process died, so a restart is not locked out by its corpse.
     HogDevnodeProcess process = HogDevnodeProcess::start(args);
-    Readiness readiness = process.wait_for_readiness();
-    ASSERT_EQ(readiness.chain_state, "recovered");
+    auto readiness = process.wait_for_readiness();
+    ASSERT_TRUE(readiness);
+    ASSERT_EQ(readiness->chain_state, "recovered");
 
     sched_coord_client_t scheduler =
-        create_client<SchedulerCoord1>(readiness.scheduler.host,
-                                       readiness.scheduler.port,
+        create_client<SchedulerCoord1>(readiness->scheduler.host,
+                                       readiness->scheduler.port,
                                        /*retry=*/true)()
             .value();
     EXPECT_EQ(committed_tip_height(scheduler), 2);
 
-    auto gateway = create_client<DbGateway1>(readiness.db_gateway.host,
-                                             readiness.db_gateway.port,
+    auto gateway = create_client<DbGateway1>(readiness->db_gateway.host,
+                                             readiness->db_gateway.port,
                                              /*retry=*/true)()
                        .value();
     EXPECT_EQ(read_account_gateway_items(gateway, addresses), committed_items);
 
-    auto reader = create_client<IndexerBlockExplorer1>(readiness.indexer.host,
-                                                       readiness.indexer.port,
+    auto reader = create_client<IndexerBlockExplorer1>(readiness->indexer.host,
+                                                       readiness->indexer.port,
                                                        /*retry=*/true)()
                       .value();
     EXPECT_EQ(poll_indexer_latest_block(reader, 2), 2);
@@ -4650,12 +4968,13 @@ TEST(HogDevnode, DataDirRecoversAcrossRepeatedUngracefulKills)
   for (int cycle = 0; cycle < kCrashCycles; ++cycle) {
     SCOPED_TRACE(std::format("crash cycle {}", cycle));
     HogDevnodeProcess process = HogDevnodeProcess::start(args);
-    Readiness readiness = process.wait_for_readiness();
-    ASSERT_EQ(readiness.chain_state, cycle == 0 ? "fresh" : "recovered");
+    auto readiness = process.wait_for_readiness();
+    ASSERT_TRUE(readiness);
+    ASSERT_EQ(readiness->chain_state, cycle == 0 ? "fresh" : "recovered");
 
     sched_coord_client_t scheduler =
-        create_client<SchedulerCoord1>(readiness.scheduler.host,
-                                       readiness.scheduler.port,
+        create_client<SchedulerCoord1>(readiness->scheduler.host,
+                                       readiness->scheduler.port,
                                        /*retry=*/true)()
             .value();
     ASSERT_EQ(committed_tip_height(scheduler), 1 + cycle);
@@ -4666,18 +4985,19 @@ TEST(HogDevnode, DataDirRecoversAcrossRepeatedUngracefulKills)
   }
 
   HogDevnodeProcess process = HogDevnodeProcess::start(args);
-  Readiness readiness = process.wait_for_readiness();
-  ASSERT_EQ(readiness.chain_state, "recovered");
+  auto readiness = process.wait_for_readiness();
+  ASSERT_TRUE(readiness);
+  ASSERT_EQ(readiness->chain_state, "recovered");
 
   sched_coord_client_t scheduler =
-      create_client<SchedulerCoord1>(readiness.scheduler.host,
-                                     readiness.scheduler.port,
+      create_client<SchedulerCoord1>(readiness->scheduler.host,
+                                     readiness->scheduler.port,
                                      /*retry=*/true)()
           .value();
   EXPECT_EQ(committed_tip_height(scheduler), 1 + kCrashCycles);
 
-  auto reader = create_client<IndexerBlockExplorer1>(readiness.indexer.host,
-                                                     readiness.indexer.port,
+  auto reader = create_client<IndexerBlockExplorer1>(readiness->indexer.host,
+                                                     readiness->indexer.port,
                                                      /*retry=*/true)()
                     .value();
   EXPECT_EQ(poll_indexer_latest_block(reader, 1 + kCrashCycles),
@@ -4690,7 +5010,7 @@ TEST(HogDevnode, DataDirRejectsOutboxTwoBlocksAheadOfHogDb)
 {
   std::filesystem::path data_dir = make_test_data_dir();
   Defer cleanup_data_dir([&] { std::filesystem::remove_all(data_dir); });
-  initialize_persistent_data_dir(data_dir);
+  ASSERT_NO_FATAL_FAILURE(initialize_persistent_data_dir(data_dir));
 
   // One outbox record ahead of HogDB is the ordinary crash window between the
   // event commit and the HogDB commit, and DataDirPullReplaysFinalizedOutbox-
@@ -4711,10 +5031,10 @@ TEST(HogDevnode, DataDirRejectsHogDbAheadWithoutFinalizedEventsFile)
   std::filesystem::path finalized_data_dir = make_test_data_dir();
   Defer cleanup_finalized_data_dir(
       [&] { std::filesystem::remove_all(finalized_data_dir); });
-  initialize_persistent_data_dir(data_dir);
+  ASSERT_NO_FATAL_FAILURE(initialize_persistent_data_dir(data_dir));
   std::filesystem::copy(data_dir, finalized_data_dir,
                         std::filesystem::copy_options::recursive);
-  advance_persistent_data_dir(finalized_data_dir);
+  ASSERT_NO_FATAL_FAILURE(advance_persistent_data_dir(finalized_data_dir));
 
   // Same stop as DataDirPromotesFinalizedEventsFileAfterRestart -- HogDB
   // finalized height two, the outbox never promoted it -- except that this
@@ -4861,20 +5181,21 @@ TEST(HogDevnode, DataDirAcceptsNewTransactionAfterRestart)
   std::filesystem::path data_dir = make_test_data_dir();
   Defer cleanup_data_dir([&] { std::filesystem::remove_all(data_dir); });
   const std::vector<std::string> args = persistent_data_dir_args(data_dir);
-  initialize_persistent_data_dir(data_dir);
+  ASSERT_NO_FATAL_FAILURE(initialize_persistent_data_dir(data_dir));
 
   HogDevnodeProcess process = HogDevnodeProcess::start(args);
-  Readiness readiness = process.wait_for_readiness();
-  ASSERT_EQ(readiness.chain_state, "recovered");
+  auto readiness = process.wait_for_readiness();
+  ASSERT_TRUE(readiness);
+  ASSERT_EQ(readiness->chain_state, "recovered");
 
   sched_coord_client_t scheduler =
-      create_client<SchedulerCoord1>(readiness.scheduler.host,
-                                     readiness.scheduler.port,
+      create_client<SchedulerCoord1>(readiness->scheduler.host,
+                                     readiness->scheduler.port,
                                      /*retry=*/true)()
           .value();
   ASSERT_EQ(committed_tip_height(scheduler), 1);
 
-  SignedTransaction deploy_tx = make_wallet_deploy_tx(readiness, /*nonce=*/91);
+  SignedTransaction deploy_tx = make_wallet_deploy_tx(*readiness, /*nonce=*/91);
   const TransactionHash tx_hash = sha256(deploy_tx.tx);
   TransactionHashBatch committed =
       submit_settle_and_commit(scheduler, deploy_tx);
@@ -4883,8 +5204,8 @@ TEST(HogDevnode, DataDirAcceptsNewTransactionAfterRestart)
   EXPECT_EQ(committed[0], tx_hash);
   EXPECT_EQ(committed_tip_height(scheduler), 2);
 
-  auto reader = create_client<IndexerBlockExplorer1>(readiness.indexer.host,
-                                                     readiness.indexer.port,
+  auto reader = create_client<IndexerBlockExplorer1>(readiness->indexer.host,
+                                                     readiness->indexer.port,
                                                      /*retry=*/true)()
                     .value();
   EXPECT_EQ(poll_indexer_latest_block(reader, 2), 2);
@@ -4906,15 +5227,16 @@ TEST(HogDevnode, DataDirRejectsReplayOfCommittedTransactionAfterRestart)
   TransactionHash tx_hash{};
   {
     HogDevnodeProcess process = HogDevnodeProcess::start(args);
-    Readiness readiness = process.wait_for_readiness();
-    ASSERT_EQ(readiness.chain_state, "fresh");
+    auto readiness = process.wait_for_readiness();
+    ASSERT_TRUE(readiness);
+    ASSERT_EQ(readiness->chain_state, "fresh");
 
     sched_coord_client_t scheduler =
-        create_client<SchedulerCoord1>(readiness.scheduler.host,
-                                       readiness.scheduler.port,
+        create_client<SchedulerCoord1>(readiness->scheduler.host,
+                                       readiness->scheduler.port,
                                        /*retry=*/true)()
             .value();
-    deploy_tx = make_wallet_deploy_tx(readiness, /*nonce=*/71);
+    deploy_tx = make_wallet_deploy_tx(*readiness, /*nonce=*/71);
     tx_hash = sha256(deploy_tx.tx);
     TransactionHashBatch committed =
         submit_and_commit(scheduler, SignedTransactionBatch{deploy_tx});
@@ -4927,12 +5249,13 @@ TEST(HogDevnode, DataDirRejectsReplayOfCommittedTransactionAfterRestart)
 
   {
     HogDevnodeProcess process = HogDevnodeProcess::start(args);
-    Readiness readiness = process.wait_for_readiness();
-    ASSERT_EQ(readiness.chain_state, "recovered");
+    auto readiness = process.wait_for_readiness();
+    ASSERT_TRUE(readiness);
+    ASSERT_EQ(readiness->chain_state, "recovered");
 
     sched_coord_client_t scheduler =
-        create_client<SchedulerCoord1>(readiness.scheduler.host,
-                                       readiness.scheduler.port,
+        create_client<SchedulerCoord1>(readiness->scheduler.host,
+                                       readiness->scheduler.port,
                                        /*retry=*/true)()
             .value();
     ASSERT_EQ(committed_tip_height(scheduler), 2);
@@ -4947,8 +5270,8 @@ TEST(HogDevnode, DataDirRejectsReplayOfCommittedTransactionAfterRestart)
     // A block really was committed; the transaction just was not in it.
     EXPECT_EQ(committed_tip_height(scheduler), 3);
 
-    auto reader = create_client<IndexerBlockExplorer1>(readiness.indexer.host,
-                                                       readiness.indexer.port,
+    auto reader = create_client<IndexerBlockExplorer1>(readiness->indexer.host,
+                                                       readiness->indexer.port,
                                                        /*retry=*/true)()
                       .value();
     // The height-two execution is still the only one on record. Waiting on
@@ -4980,15 +5303,16 @@ TEST(HogDevnode, DataDirReplaysTransactionWhoseBlockNeverCommitted)
   TransactionHash tx_hash{};
   {
     HogDevnodeProcess process = HogDevnodeProcess::start(args);
-    Readiness readiness = process.wait_for_readiness();
-    ASSERT_EQ(readiness.chain_state, "fresh");
+    auto readiness = process.wait_for_readiness();
+    ASSERT_TRUE(readiness);
+    ASSERT_EQ(readiness->chain_state, "fresh");
 
     sched_coord_client_t scheduler =
-        create_client<SchedulerCoord1>(readiness.scheduler.host,
-                                       readiness.scheduler.port,
+        create_client<SchedulerCoord1>(readiness->scheduler.host,
+                                       readiness->scheduler.port,
                                        /*retry=*/true)()
             .value();
-    deploy_tx = make_wallet_deploy_tx(readiness, /*nonce=*/81);
+    deploy_tx = make_wallet_deploy_tx(*readiness, /*nonce=*/81);
     tx_hash = sha256(deploy_tx.tx);
 
     // Propose a block carrying the transaction and crash before committing
@@ -5006,12 +5330,13 @@ TEST(HogDevnode, DataDirReplaysTransactionWhoseBlockNeverCommitted)
 
   {
     HogDevnodeProcess process = HogDevnodeProcess::start(args);
-    Readiness readiness = process.wait_for_readiness();
-    ASSERT_EQ(readiness.chain_state, "recovered");
+    auto readiness = process.wait_for_readiness();
+    ASSERT_TRUE(readiness);
+    ASSERT_EQ(readiness->chain_state, "recovered");
 
     sched_coord_client_t scheduler =
-        create_client<SchedulerCoord1>(readiness.scheduler.host,
-                                       readiness.scheduler.port,
+        create_client<SchedulerCoord1>(readiness->scheduler.host,
+                                       readiness->scheduler.port,
                                        /*retry=*/true)()
             .value();
     // The abandoned proposal left no trace: the chain is still at the height
@@ -5027,8 +5352,8 @@ TEST(HogDevnode, DataDirReplaysTransactionWhoseBlockNeverCommitted)
     EXPECT_EQ(committed[0], tx_hash);
     EXPECT_EQ(committed_tip_height(scheduler), 2);
 
-    auto reader = create_client<IndexerBlockExplorer1>(readiness.indexer.host,
-                                                       readiness.indexer.port,
+    auto reader = create_client<IndexerBlockExplorer1>(readiness->indexer.host,
+                                                       readiness->indexer.port,
                                                        /*retry=*/true)()
                       .value();
     EXPECT_EQ(poll_indexer_latest_block(reader, 2), 2);
@@ -5048,7 +5373,7 @@ TEST(HogDevnode, DataDirRejectsPreparedOriginWithoutCanonicalTipRecord)
 {
   std::filesystem::path data_dir = make_test_data_dir();
   Defer cleanup_data_dir([&] { std::filesystem::remove_all(data_dir); });
-  initialize_persistent_data_dir(data_dir, 0);
+  ASSERT_NO_FATAL_FAILURE(initialize_persistent_data_dir(data_dir, 0));
 
   const std::filesystem::path outbox_dir =
       data_dir / "events" / "indexer-outbox";
@@ -5081,6 +5406,8 @@ TEST(HogDevnode, DataDirRejectsPreparedOriginWithoutCanonicalTipRecord)
        "1000000000"},
       "recovered event outbox is missing canonical HogDB tip height 1");
 }
+
+// NOLINTEND(bugprone-unchecked-optional-access)
 
 } // namespace
 

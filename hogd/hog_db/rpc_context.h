@@ -21,7 +21,6 @@
 
 #include "hogd/base/log.h"
 #include "hogd/base/network_config_params.h"
-#include "hogd/base/perthread.h"
 #include "hogd/base/perthread_arc.h"
 #include "hogd/container/synchronized_map.h"
 #include "hogd/db_shard_routing/shard_routing.h"
@@ -118,9 +117,9 @@ public:
   }
 
   // Serializes ramdb write passes against each other and against the
-  // sync()/snapshot at block commit. hog_db writes in coarse passes — the
+  // sync()/snapshot at block commit. hog_db writes in coarse passes (the
   // per-block changeset apply plus dbtip update ending in commit(), and
-  // the per-block native-token-age batch — so each pass takes this once and
+  // the per-block native-token-age batch) so each pass takes this once and
   // Database::sync()'s no-concurrent-writes precondition (which ramdb's
   // write_record() CHECKs) holds by construction instead of by the
   // RPC-transport serialization described in #3397. The genesis-load
@@ -296,14 +295,6 @@ public:
   };
 
 private:
-  struct BlockCache {
-    std::mutex lock;
-    std::unordered_map<BlockTXID, PerThreadARC<BlockTX> *> blocks;
-
-    BlockCache() = default;
-    BlockCache(BlockCache &&cache) noexcept : blocks(std::move(cache.blocks)) {}
-  };
-
   // the database used to persist state.
   HogDbDAO db_;
   // The tip and the parameters its network config puts in force.
@@ -348,7 +339,7 @@ private:
   // shutdown and the reference closed is the last reference.
   std::unordered_map<BlockTXID, PerThreadARC<BlockTX>> block_txes_;
   // used to reduce contention in get_block_tx(), which is called often.
-  PerThread<BlockCache> block_tx_cache_;
+  PerThreadARCCache<BlockTXID, BlockTX> block_tx_cache_;
   // closed snapshot hashes waiting for commit.
   // Declared (with lock_, block_txes_, and block_tx_cache_) before
   // invoke_txes_: destroying an InvokeTX can garbage collect an abandoned
@@ -395,13 +386,10 @@ RPCContext::is_snapshot_read_stale(BlockTXID bid)
     return false;
   }
 
-  {
-    BlockCache &cache = *block_tx_cache_;
-    std::scoped_lock g(cache.lock);
-    auto it = cache.blocks.find(bid);
-    if (it != cache.blocks.end()) {
-      return it->second->get().is_invalidated();
-    }
+  if (auto stale = block_tx_cache_.visit(bid, [](PerThreadARC<BlockTX> &tx) {
+        return tx.get().is_invalidated();
+      })) {
+    return *stale;
   }
 
   return is_snapshot_read_stale_slow(bid);
@@ -410,16 +398,11 @@ RPCContext::is_snapshot_read_stale(BlockTXID bid)
 inline PerThreadARC<BlockTX> *
 RPCContext::get_block_tx(BlockTXID bid, bool acquire_reference)
 {
-  {
-    BlockCache &cache = *block_tx_cache_;
-    std::scoped_lock g(cache.lock); // NOTE: very low contention
-    auto it = cache.blocks.find(bid);
-    if (it != cache.blocks.end()) {
-      if (acquire_reference && !it->second->try_acquire_reference())
-          [[unlikely]]
-        return nullptr;
-      return (it->second);
-    }
+  if (auto cached = block_tx_cache_.visit(bid, [acquire_reference](
+                                                   PerThreadARC<BlockTX> &tx) {
+        return !acquire_reference || tx.try_acquire_reference() ? &tx : nullptr;
+      })) {
+    return *cached;
   }
 
   return get_block_tx_slow(bid, acquire_reference);

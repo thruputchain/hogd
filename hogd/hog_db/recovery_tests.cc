@@ -15,7 +15,6 @@
 #include "contract.hh"
 #include "db_conflict.hh"
 #include "db_sched.hh"
-#include "hog_exec_constants.hh"
 #include "hogd/base/io.h"
 #include "hogd/base/log.h"
 #include "hogd/base/network_config_params.h"
@@ -365,8 +364,7 @@ insert_into_recovered_rcq(uint64_t live_entries)
   StorageCostModel cost_model = StorageCostModel::default_cost_model();
   PerThreadARC<BlockTX> block_tx(
       dao, cost_model, background_commit_worker, 1,
-      BlockExecutionMode::kBlockExecutionModeProposal,
-      static_cast<uint32_t>(kMaxSavepointDepth));
+      BlockExecutionMode::kBlockExecutionModeProposal, NetworkConfigParams{});
   EXPECT_TRUE(block_tx.try_acquire_reference());
   InvokeTX invoke_tx(block_tx);
   invoke_tx.create_savepoint();
@@ -694,8 +692,7 @@ TEST(RecoveryTests, RecoveredCorruptRCQMetadataDiesOnFirstTouch)
   StorageCostModel cost_model = StorageCostModel::default_cost_model();
   PerThreadARC<BlockTX> block_tx(
       dao, cost_model, background_commit_worker, 1,
-      BlockExecutionMode::kBlockExecutionModeProposal,
-      static_cast<uint32_t>(kMaxSavepointDepth));
+      BlockExecutionMode::kBlockExecutionModeProposal, NetworkConfigParams{});
   ASSERT_TRUE(block_tx.try_acquire_reference());
   InvokeTX invoke_tx(block_tx);
   invoke_tx.create_savepoint();

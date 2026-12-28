@@ -75,8 +75,8 @@ See `docker/README.md` for detailed usage, including tidy checks and image build
     cargo install --force cbindgen
     ~~~~
 
-1. Fetch rust crate dependencies. They all come from crates.io, so this needs
-   no registry credentials.
+1. Fetch rust crate dependencies and install the pinned contract tools. They
+   all come from crates.io, so this needs no registry credentials.
     ~~~~ .sh
     ./scripts/fetch.sh
     ~~~~
@@ -103,6 +103,8 @@ See `docker/README.md` for detailed usage, including tidy checks and image build
     * clippy (for rust)
     * flake8 (for python)
     * shfmt
+    * thruput-xdr-fmt (for the protocol's `.x` files; `cargo install --locked
+      thruput-xdr-codegen`, which needs Rust 1.96 or later)
 
 ## Building `hog-devnode` for contract development
 

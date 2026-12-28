@@ -62,7 +62,6 @@
 #include "pagination.hh"
 #include "transaction.hh"
 #include "types.hh"
-#include "x23/async.h"
 #include "x23/fastclock.h"
 #include "x23/serialize.h"
 #include "x23/vec.h"
@@ -308,14 +307,13 @@ create_contract_index_sst_chunk(
 }
 
 // Parse a tx_index value: block_height || ProposedTransaction || TxEventLog.
-// Throws x23::XdrException if the body or event log is malformed.
-IndexDB::TxRecord
+x23::XdrStatus<IndexDB::TxRecord>
 parse_tx_value(std::string_view value)
 {
   // TODO(jhumphri): Support different endianness.
   static_assert(std::endian::native == std::endian::little);
   if (value.size() < sizeof(BlockHeight)) {
-    throw x23::XdrBadInput("tx_index value has no complete height");
+    return x23::XdrError{x23::XdrErrorCode::kTruncated};
   }
   IndexDB::TxRecord record;
   // value.data() is not guaranteed to be 8-byte aligned, so we memcpy.
@@ -323,10 +321,17 @@ parse_tx_value(std::string_view value)
   const auto *payload =
       reinterpret_cast<const uint8_t *>(value.data() + sizeof(BlockHeight));
   const size_t payload_len = value.size() - sizeof(BlockHeight);
-  const size_t body_len =
-      x23::deserialize_from(&record.tx, x23::BufView{payload, payload_len});
-  x23::deserialize(&record.events,
-                   x23::BufView{payload + body_len, payload_len - body_len});
+  const x23::XdrStatus<size_t> body_len =
+      x23::try_deserialize_from(&record.tx, x23::BufView{payload, payload_len});
+  if (!body_len) {
+    return body_len.error();
+  }
+  if (auto events = x23::try_deserialize(&record.events,
+                                         x23::BufView{payload + *body_len,
+                                                      payload_len - *body_len});
+      !events) {
+    return events.error();
+  }
   return record;
 }
 
@@ -1092,7 +1097,7 @@ IndexDB::record_height(int64_t h, std::unique_lock<std::mutex> const &g)
   int64_t latest = highest_indexed_block_.load(std::memory_order_relaxed);
   if (latest != kNoBlocksIndexed && h != latest + 1) {
     // Out-of-order arrival above a gap: ingested, but not servable
-    // until the gap fills.  Expected to be rare — commit-time fanout
+    // until the gap fills.  Expected to be rare: commit-time fanout
     // delivers heights in order.  No size cap: dropping entries
     // would silently lose blocks; the logged set size is the
     // operator's signal that a gap is stuck.
@@ -1291,22 +1296,21 @@ IndexDB::initialize_epoch(const IndexerOutboxOrigin &origin)
   return epoch_success(IndexerEpochOutcome::IndexerEpochInitialized, progress);
 }
 
-x23::Async<IndexerBlockApplyResult>
-IndexDB::apply_committed_block(IndexerOutboxOrigin origin,
-                               IndexerCommittedBlock block)
+IndexerBlockApplyResult
+IndexDB::apply_committed_block(const IndexerOutboxOrigin &origin,
+                               const IndexerCommittedBlock &block)
 {
   {
     std::lock_guard g(ingest_mutex_);
     if (!is_open()) {
-      co_return apply_failure(
+      return apply_failure(
           IndexerBlockApplyOutcome::IndexerBlockInternalFailure,
           "indexer database is not open");
     }
     if (!durable_progress_ || !xdr_equal(durable_progress_->origin, origin)) {
-      co_return apply_failure(
-          IndexerBlockApplyOutcome::IndexerBlockOriginMismatch,
-          durable_progress_ ? "outbox origin mismatch"
-                            : "outbox epoch is uninitialized");
+      return apply_failure(IndexerBlockApplyOutcome::IndexerBlockOriginMismatch,
+                           durable_progress_ ? "outbox origin mismatch"
+                                             : "outbox epoch is uninitialized");
     }
   }
   if (apply_validation_test_hook_) {
@@ -1314,15 +1318,14 @@ IndexDB::apply_committed_block(IndexerOutboxOrigin origin,
   }
   try {
     if (auto valid = check_committed_block_shape(block); !valid) {
-      co_return apply_failure(
+      return apply_failure(
           IndexerBlockApplyOutcome::IndexerBlockContentConflict, valid.error());
     }
-    co_return apply_validated_committed_block(origin, block);
+    return apply_validated_committed_block(origin, block);
   } catch (const std::exception &e) {
     error("failed to validate/apply committed indexer block: {}", e.what());
-    co_return apply_failure(
-        IndexerBlockApplyOutcome::IndexerBlockInternalFailure,
-        "internal committed block failure");
+    return apply_failure(IndexerBlockApplyOutcome::IndexerBlockInternalFailure,
+                         "internal committed block failure");
   }
 }
 
@@ -1374,12 +1377,10 @@ IndexDB::apply_validated_committed_block(const IndexerOutboxOrigin &origin,
             "failed to read durable block identity");
       }
       IndexerCommittedBlockIdentity persisted;
-      try {
-        x23::deserialize(&persisted,
-                         x23::BufView(reinterpret_cast<const uint8_t *>(
-                                          persisted_bytes.data()),
-                                      persisted_bytes.size()));
-      } catch (const x23::XdrBadInput &) {
+      if (!x23::try_deserialize(&persisted,
+                                x23::BufView(reinterpret_cast<const uint8_t *>(
+                                                 persisted_bytes.data()),
+                                             persisted_bytes.size()))) {
         return apply_failure(
             IndexerBlockApplyOutcome::IndexerBlockInternalFailure,
             "stored durable block identity is malformed");
@@ -1658,24 +1659,23 @@ IndexDB::get_tx_record(SHA256Hash const &tx_hash) const
     return IndexerError(IndexerErrorCode::kInternal);
   }
 
-  try {
-    TxRecord record = parse_tx_value(value.ToStringView());
-    if (!valid_tx_record(record, tx_hash, false)) {
-      error("tx_index key and receipt identity disagree for {}",
-            HexArray(tx_hash).str());
-      return IndexerError(IndexerErrorCode::kInternal);
-    }
-    const int64_t watermark =
-        highest_indexed_block_.load(std::memory_order_acquire);
-    if (watermark == kNoBlocksIndexed || record.height > watermark) {
-      return IndexerError(IndexerErrorCode::kDBNotFound);
-    }
-    return record;
-  } catch (const x23::XdrException &e) {
+  x23::XdrStatus<TxRecord> record = parse_tx_value(value.ToStringView());
+  if (!record) {
     error("Failed to deserialize tx_index value for {}: {}",
-          HexArray(tx_hash).str(), e.what());
+          HexArray(tx_hash).str(), record.error());
     return IndexerError(IndexerErrorCode::kInternal);
   }
+  if (!valid_tx_record(*record, tx_hash, false)) {
+    error("tx_index key and receipt identity disagree for {}",
+          HexArray(tx_hash).str());
+    return IndexerError(IndexerErrorCode::kInternal);
+  }
+  const int64_t watermark =
+      highest_indexed_block_.load(std::memory_order_acquire);
+  if (watermark == kNoBlocksIndexed || record->height > watermark) {
+    return IndexerError(IndexerErrorCode::kDBNotFound);
+  }
+  return std::move(*record);
 }
 
 IndexerStatus<std::pair<BlockHeight, TxEventLog>>
@@ -1788,12 +1788,12 @@ IndexDB::initialize_progress_from_db()
   block_queries_ready_.store(format_status.ok(), std::memory_order_release);
 
   IndexerInitializedProgress progress;
-  try {
-    x23::deserialize(&progress, x23::BufView(reinterpret_cast<const uint8_t *>(
-                                                 progress_bytes.data()),
-                                             progress_bytes.size()));
-  } catch (const x23::XdrBadInput &e) {
-    error("malformed durable indexer progress: {}", e.what());
+  if (auto decoded = x23::try_deserialize(
+          &progress,
+          x23::BufView(reinterpret_cast<const uint8_t *>(progress_bytes.data()),
+                       progress_bytes.size()));
+      !decoded) {
+    error("malformed durable indexer progress: {}", decoded.error());
     return IndexerError(IndexerErrorCode::kInternal);
   }
 
@@ -1829,13 +1829,13 @@ IndexDB::initialize_progress_from_db()
     return IndexerError(IndexerErrorCode::kInternal);
   }
   IndexerOutboxOrigin persisted_origin;
-  try {
-    x23::deserialize(&persisted_origin,
-                     x23::BufView(reinterpret_cast<const uint8_t *>(
-                                      epoch_bytes.data()),
-                                  epoch_bytes.size()));
-  } catch (const x23::XdrBadInput &e) {
-    error("malformed durable current epoch history marker: {}", e.what());
+  if (auto decoded = x23::try_deserialize(
+          &persisted_origin,
+          x23::BufView(reinterpret_cast<const uint8_t *>(epoch_bytes.data()),
+                       epoch_bytes.size()));
+      !decoded) {
+    error("malformed durable current epoch history marker: {}",
+          decoded.error());
     return IndexerError(IndexerErrorCode::kInternal);
   }
   if (!xdr_equal(persisted_origin, progress.origin)) {
@@ -1856,13 +1856,13 @@ IndexDB::initialize_progress_from_db()
       return IndexerError(IndexerErrorCode::kInternal);
     }
     IndexerCommittedBlockIdentity identity;
-    try {
-      x23::deserialize(&identity,
-                       x23::BufView(reinterpret_cast<const uint8_t *>(
-                                        identity_bytes.data()),
-                                    identity_bytes.size()));
-    } catch (const x23::XdrBadInput &e) {
-      error("malformed durable indexer boundary identity: {}", e.what());
+    if (auto decoded =
+            x23::try_deserialize(&identity,
+                                 x23::BufView(reinterpret_cast<const uint8_t *>(
+                                                  identity_bytes.data()),
+                                              identity_bytes.size()));
+        !decoded) {
+      error("malformed durable indexer boundary identity: {}", decoded.error());
       return IndexerError(IndexerErrorCode::kInternal);
     }
     if (identity.consensus_hash != progress.last_consensus_hash) {
@@ -1896,13 +1896,12 @@ IndexDB::initialize_progress_from_db()
         return IndexerError(IndexerErrorCode::kInternal);
       }
       IndexerCommittedBlockIdentity identity;
-      try {
-        x23::deserialize(&identity,
-                         x23::BufView(reinterpret_cast<const uint8_t *>(
+      if (auto decoded = x23::try_deserialize(
+              &identity, x23::BufView(reinterpret_cast<const uint8_t *>(
                                           identity_bytes.data()),
                                       identity_bytes.size()));
-      } catch (const x23::XdrBadInput &e) {
-        error("malformed prior epoch boundary identity: {}", e.what());
+          !decoded) {
+        error("malformed prior epoch boundary identity: {}", decoded.error());
         return IndexerError(IndexerErrorCode::kInternal);
       }
       if (identity.consensus_hash != progress.last_consensus_hash) {
@@ -1935,7 +1934,7 @@ IndexDB::latest_block() const
 
 namespace {
 
-// (block, tx, seq) — the lexicographic key of a single event in
+// (block, tx, seq): the lexicographic key of a single event in
 // the contract_index, modulo the contract prefix.  Default
 // `operator<=>` is the merge-order comparator used by the
 // per-contract walk in get_events.
@@ -2251,7 +2250,7 @@ IndexDB::get_events(EventQuery const &query,
   }
 
   // Dedupe contracts across all filters.  For each unique contract,
-  // remember which filter indices included it — we'll run topic
+  // remember which filter indices included it; we'll run topic
   // post-filter against each when a candidate surfaces.
   std::vector<ContractIter> iters;
   for (std::size_t fidx = 0; fidx < query.filters.size(); ++fidx) {
@@ -2329,7 +2328,7 @@ IndexDB::get_events(EventQuery const &query,
   uint32_t scanned = 0;
 
   while (page.events.size() < limit && scanned < budget) {
-    // Find the winner — the valid iterator whose current position
+    // Find the winner: the valid iterator whose current position
     // leads in the requested direction.
     auto leads = [order](Position const &lhs, Position const &rhs) {
       return order == IterationOrder::IterationOrderAscending ? lhs < rhs
@@ -2565,14 +2564,13 @@ IndexDB::get_transactions(TransactionQuery const &query) const
     if (page.transactions.size() >= limit) {
       break;
     }
-    TxRecord record;
-    try {
-      record = parse_tx_value(row.value);
-    } catch (const x23::XdrException &e) {
+    x23::XdrStatus<TxRecord> parsed = parse_tx_value(row.value);
+    if (!parsed) {
       error("get_transactions: failed to deserialize tx_index value for {}: {}",
-            HexArray(row.pos.tx).str(), e.what());
+            HexArray(row.pos.tx).str(), parsed.error());
       return IndexerError(IndexerErrorCode::kInternal);
     }
+    TxRecord &record = *parsed;
     if (!valid_transaction_record(record, row.pos.tx)) {
       error("get_transactions: inconsistent transaction record for {} at block "
             "{}",
@@ -2701,7 +2699,7 @@ IndexDB::get_transactions_by_address(AddressTransactionQuery const &query) const
     return IndexerError(IndexerErrorCode::kInternal);
   }
 
-  // More rows remain past the page — emit a continuation cursor.
+  // More rows remain past the page; emit a continuation cursor.
   if (any_emitted && iter.has_current()) {
     EventCursorPayload payload;
     payload.method = HistoryCursorMethod::CursorAddressTransactions;

@@ -10,6 +10,7 @@
 #include "hogd/base/chunk_items.h"
 #include "hogd/base/chunk_position.h"
 #include "hogd/base/chunk_run_sender.h"
+#include "hogd/base/key_change_chunk_view.h"
 #include "hogd/base/perthread.h"
 #include "hogd/base/rpc_client.h"
 #include "hogd/base/types.h"
@@ -19,17 +20,13 @@
 #include "x23/corosync.h"
 #include "x23/refcnt.h"
 #include "x23/rpc.h"
+#include "x23/serialize.h"
 #include "x23/sockio.h"
 
 namespace hogd {
 
 class AuthChangeSubscriptionManager {
 public:
-  // The most key changes one KeyChangeChunk carries. A KeyChange is 1.1 KB on
-  // the wire at most (21 signer slots), so a chunk stays under 9 MiB, below
-  // x23's 16 MiB default record cap.
-  static constexpr size_t kMaxKeyChangesPerChunk = size_t{1} << 13;
-
   // [max_key_changes_per_chunk] is a test seam; production uses the default.
   explicit AuthChangeSubscriptionManager(
       size_t max_key_changes_per_chunk = kMaxKeyChangesPerChunk)
@@ -46,7 +43,7 @@ public:
                                         PerThread<KeyChangeBatch> key_changes);
   // Adds a subscriber. Returns nullopt on failure. On success, returns the
   // highest auth-change height already dispatched to other subscribers at the
-  // moment this one was inserted (-1 if none) — the caller must report an intro
+  // moment this one was inserted (-1 if none); the caller must report an intro
   // height >= this value so the new subscriber doesn't park forever on a height
   // whose publish it missed (issue #2814).
   x23::Async<std::optional<BlockHeight>>
@@ -65,8 +62,8 @@ private:
     auth_db_client_t client;
     BlockHeight height;
 
-    x23::Async<void> operator()(ChunkPosition position,
-                                ChunkItems<KeyChange> changes);
+    [[nodiscard]] x23::Async<x23::XdrStatus<void>>
+    operator()(ChunkPosition position, ChunkItems<KeyChange> changes);
   };
   using KeyChangeRunSender = ChunkRunSender<KeyChange, ForwardKeyChangeChunk>;
 
@@ -77,7 +74,7 @@ private:
     AuthCard card;
     client_ref_t client_ref;
     std::unique_ptr<KeyChangeRunSender> sender;
-    x23::Async<void> future;
+    x23::Async<x23::XdrStatus<void>> future;
   };
 
   static x23::Async<std::optional<auth_db_client_t>>

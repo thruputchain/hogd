@@ -5,6 +5,7 @@
 #include "event_rpc.hh"
 #include "hogd/base/rpc_server.h"
 #include "hogd/hog_event/rpc_context.h"
+#include "outbound_queue.hh"
 #include "rpc_types.hh"
 #include "transaction.hh"
 #include "x23/async.h"
@@ -19,17 +20,17 @@ public:
 
   static void eventexecutor_null() {}
 
-  x23::Async<RPCError> eventexecutor_open_block(BlockID block_id);
-  x23::Async<RPCError> eventexecutor_close_block(BlockID block_id);
+  RPCError eventexecutor_open_block(BlockID block_id);
+  RPCError eventexecutor_close_block(BlockID block_id);
 
-  x23::Async<RPCError>
+  x23::MaybeAsync<RPCError>
   eventexecutor_emit_event(BlockID block_id, TransactionID tx_id,
-                           TxEventLog event_log,
-                           ProposedTransaction proposed_tx);
+                           const TxEventLog &event_log,
+                           const ProposedTransaction &proposed_tx,
+                           const OutboundMessageBatch &outbound);
 
-  x23::Async<RPCError>
-  eventexecutor_report_tx_failure(TransactionHash tx_hash,
-                                  TxFailureDiagnostic diag);
+  RPCError eventexecutor_report_tx_failure(TransactionHash tx_hash,
+                                           TxFailureDiagnostic diag);
 
 private:
   EventRPCContext &ctx_;
