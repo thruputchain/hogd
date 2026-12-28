@@ -38,7 +38,7 @@ DBAuthClient::decode_auth_data(DBAuthResult res)
 }
 
 DBAuthClient::DBAuthClient(dbauth_client_t &&client)
-  : client_(std::move(client))
+  : client_{std::move(client.__send_call)}
 {
   // Size the batch from this connection's message cap, allowing for the
   // reply envelope and fully populated ML-DSA key sets.
@@ -55,8 +55,7 @@ DBAuthClient::DBAuthClient(dbauth_client_t &&client)
 x23::Async<AuthStatus<std::optional<AddressAuthData>>>
 DBAuthClient::lookup_auth_data(BlockHeight height, ContractAddress address)
 {
-  auto result = co_await DBAuth1::try_client{client_.__send_call}
-                    .authdb_get_auth_data(height, address);
+  auto result = co_await client_.authdb_get_auth_data(height, address);
   if (!result) {
     warn("DB auth lookup failed: {}", result.error());
     co_return AuthError(AuthErrorCode::kAuthInternal);
@@ -73,20 +72,17 @@ DBAuthClient::lookup_auth_data_batch(BlockHeight height,
   if (addresses.empty()) {
     co_return result;
   }
-  auto replies = co_await DBAuth1::try_client{client_.__send_call}
-                     .authdb_get_auth_data_batch(height, addresses);
+  auto replies = co_await client_.authdb_get_auth_data_batch(height, addresses);
   result.reserve(addresses.size());
-  if (!replies) {
-    warn("DB auth lookup batch failed: {}", replies.error());
-    result.resize(addresses.size(), AuthError(AuthErrorCode::kAuthInternal));
-    co_return result;
-  }
-  if (replies->size() != addresses.size()) {
-    warn("DB auth batch returned {} results for {} addresses", replies->size(),
-         addresses.size());
-    for (size_t i = 0; i < addresses.size(); ++i) {
-      result.push_back(AuthError(AuthErrorCode::kAuthInternal));
+  if (!replies || replies->size() != addresses.size()) {
+    if (!replies) {
+      warn("DB auth lookup batch failed: {}", replies.error());
     }
+    else {
+      warn("DB auth batch returned {} results for {} addresses",
+           replies->size(), addresses.size());
+    }
+    result.resize(addresses.size(), AuthError(AuthErrorCode::kAuthInternal));
     co_return result;
   }
   for (auto &reply : *replies) {
@@ -98,9 +94,12 @@ DBAuthClient::lookup_auth_data_batch(BlockHeight height,
 x23::Async<BlockHeight>
 DBAuthClient::subscribe_to_auth_data_changes(AuthCard const &card)
 {
-  DBAuthIntroResult res = co_await client_.dbauth_intro(card);
-  CHECK_EQ(res.outcome(), DBAuthIntroOutcome::kIntroSuccess);
-  co_return res.current_height();
+  auto res = co_await client_.dbauth_intro(card);
+  if (!res) {
+    panic("DB auth subscription failed: {}", res.error());
+  }
+  CHECK_EQ(res->outcome(), DBAuthIntroOutcome::kIntroSuccess);
+  co_return res->current_height();
 }
 
 } // namespace hogd

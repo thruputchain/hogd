@@ -13,6 +13,7 @@
 #include "rpc_types.hh"
 #include "types.hh"
 #include "x23/async.h"
+#include "x23/rpc.h"
 #include "x23/sockio.h"
 
 namespace hogd {
@@ -54,7 +55,7 @@ private:
   decode_auth_data(DBAuthResult res);
 
   // Sharded DB is not yet implemented.
-  dbauth_client_t client_;
+  DBAuth1::try_client<x23::RpcStream<x23::RpcLogger>::ClientRef> client_;
   size_t max_lookup_batch_size_;
 };
 
