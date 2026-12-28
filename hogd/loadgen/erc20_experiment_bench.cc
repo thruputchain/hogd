@@ -2,7 +2,6 @@
 
 #include <cassert>
 #include <cstdlib>
-#include <stdexcept>
 
 #include "hogd/base/log.h"
 #include "hogd/base/types.h"
@@ -70,7 +69,8 @@ bm_erc20_extend_experiment(benchmark::State &state)
   for (auto _ : state) {
     auto result = exp.extend_experiment(num_txs, 100)();
     if (!result.has_value()) {
-      throw std::runtime_error("Failed to extend ERC20 experiment");
+      state.SkipWithError("Failed to extend ERC20 experiment");
+      return;
     }
 
     state.PauseTiming();
