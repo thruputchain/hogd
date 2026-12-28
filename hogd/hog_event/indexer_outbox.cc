@@ -399,11 +399,10 @@ IndexerOutboxStatus<Payload>
 decode_payload(std::span<const uint8_t> bytes, std::string_view kind)
 {
   Payload payload;
-  try {
-    x23::deserialize(&payload, x23::BufView(bytes));
-  } catch (const x23::XdrException &e) {
-    return std::unexpected(
-        std::format("malformed {} outbox payload XDR: {}", kind, e.what()));
+  if (auto status = x23::try_deserialize(&payload, x23::BufView(bytes));
+      !status) [[unlikely]] {
+    return std::unexpected(std::format("malformed {} outbox payload XDR: {}",
+                                       kind, status.error()));
   }
   if (x23::xdr_size(payload) != bytes.size()) {
     return std::unexpected(
@@ -2108,11 +2107,12 @@ IndexerOutboxStore::load_header(std::string_view filename) const
     return std::unexpected("failed to read indexer outbox header length");
   }
   uint32_t encoded_header_size = 0;
-  try {
-    x23::deserialize(&encoded_header_size, x23::BufView(length_bytes));
-  } catch (const x23::XdrException &e) {
+  if (auto status = x23::try_deserialize(&encoded_header_size,
+                                         x23::BufView(length_bytes));
+      !status) [[unlikely]] {
     return std::unexpected(
-        std::format("malformed indexer outbox header length: {}", e.what()));
+        std::format("malformed indexer outbox header length: {}",
+                    status.error()));
   }
   if (encoded_header_size > kMaxIndexerOutboxHeaderBytes ||
       file_size < 4 + encoded_header_size) {
@@ -2139,11 +2139,10 @@ IndexerOutboxStore::load_header(std::string_view filename) const
   }
 
   IndexerOutboxRecordHeader header;
-  try {
-    x23::deserialize(&header, x23::BufView(prefix));
-  } catch (const x23::XdrException &e) {
+  if (auto status = x23::try_deserialize(&header, x23::BufView(prefix));
+      !status) [[unlikely]] {
     return std::unexpected(
-        std::format("malformed indexer outbox header XDR: {}", e.what()));
+        std::format("malformed indexer outbox header XDR: {}", status.error()));
   }
   const size_t header_size = x23::xdr_size(header);
   if (header_size != encoded_header_size) {
