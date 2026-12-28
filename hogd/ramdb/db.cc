@@ -261,7 +261,8 @@ Database::background_worker(const std::stop_token &stoken)
       bool not_oom = freed_bytes > 0 || disk_writer_.bytes_buffered() > 0;
       if (!not_oom) {
         auto snap_writer = snap_writer_.take();
-        not_oom = *snap_writer && (*snap_writer)->bytes_buffered() > 0;
+        not_oom =
+            *snap_writer != nullptr && (*snap_writer)->bytes_buffered() > 0;
       }
       loglet_allocator_->low_mem_done(not_oom);
     }
