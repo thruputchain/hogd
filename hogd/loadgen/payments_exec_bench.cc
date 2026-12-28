@@ -1,7 +1,8 @@
 #include <benchmark/benchmark.h>
 
+#include <expected>
 #include <memory>
-#include <stdexcept>
+#include <string>
 
 #include "exec_result.hh"
 #include "hogd/base/types.h"
@@ -34,62 +35,8 @@ public:
   void SetUp(benchmark::State &state) override
   {
     const auto num_accounts = static_cast<uint32_t>(state.range(0));
-    // A pool of distinct work txs to cycle through; abort keeps them reusable.
-    constexpr uint64_t kPoolTxs = 1000;
-
-    try {
-      framework_ = std::make_unique<NativeContractTestFramework>(
-          /*log=*/false, BlockExecutionMode::kBlockExecutionModeProposal,
-          /*empty_genesis=*/false);
-      context_ = make_hog_exec_context();
-
-      ERC20ExperimentState exp(ERC20PaymentsConfig{
-          .num_addresses = num_accounts,
-      });
-
-      auto init_result = exp.generate_experiment();
-      if (!init_result.has_value()) {
-        throw std::runtime_error("failed to generate erc20 experiment");
-      }
-      framework_->run_genesis_initialization(
-          init_result.value().genesis_configuration);
-      auto run_initialization_block = [&](auto const &init_block) {
-        for (auto const &tx : init_block) {
-          auto handler =
-              framework_->make_new_system_call_handler(tx.tx, *context_);
-          if (!handler.root_invoke()().is_root_success()) {
-            throw std::runtime_error("initialization transaction failed");
-          }
-          if (handler.try_commit_transaction()() != ExecResult::ExecResultOK) {
-            throw std::runtime_error("failed to commit init transaction");
-          }
-          // mint/initialize emit events; drain them so the committed handler
-          // isn't destroyed with events still pending.
-          if (!handler
-                   .emit_events(ExecResult::ExecResultOK,
-                                ProposedTransaction{.signed_tx = tx})()
-                   .has_value()) {
-            throw std::runtime_error("failed to emit init events");
-          }
-        }
-        framework_->advance_block();
-      };
-      run_initialization_block(init_result.value().genesis_ceremony_txs);
-      for (auto const &init_block : init_result.value().initialization_txs) {
-        run_initialization_block(init_block);
-      }
-
-      auto extend_result = exp.extend_experiment(kPoolTxs, 1'000'000)();
-      if (!extend_result.has_value()) {
-        throw std::runtime_error("failed to extend erc20 experiment");
-      }
-      parallel_batch_to_t(extend_result.value().work_txs, work_txs_,
-                          kNoBatchSizeLimit)();
-      if (work_txs_.empty()) {
-        throw std::runtime_error("no work transactions generated");
-      }
-    } catch (std::exception const &e) {
-      state.SkipWithError(e.what());
+    if (auto ready = set_up_workload(num_accounts); !ready) {
+      state.SkipWithError(ready.error());
     }
   }
 
@@ -104,6 +51,76 @@ protected:
   std::unique_ptr<NativeContractTestFramework> framework_;
   std::unique_ptr<RuntimeContext> context_;
   SignedTransactionBatch work_txs_;
+
+private:
+  std::expected<void, std::string> set_up_workload(uint32_t num_accounts)
+  {
+    // A pool of distinct work txs to cycle through; abort keeps them reusable.
+    constexpr uint64_t kPoolTxs = 1000;
+
+    framework_ = std::make_unique<NativeContractTestFramework>(
+        /*log=*/false, BlockExecutionMode::kBlockExecutionModeProposal,
+        /*empty_genesis=*/false);
+    context_ = make_hog_exec_context();
+
+    ERC20ExperimentState exp(ERC20PaymentsConfig{
+        .num_addresses = num_accounts,
+    });
+
+    auto init_result = exp.generate_experiment();
+    if (!init_result.has_value()) {
+      return std::unexpected<std::string>(
+          "failed to generate erc20 experiment");
+    }
+    framework_->run_genesis_initialization(
+        init_result.value().genesis_configuration);
+    auto run_initialization_block =
+        [&](auto const &init_block) -> std::expected<void, std::string> {
+      for (auto const &tx : init_block) {
+        auto handler =
+            framework_->make_new_system_call_handler(tx.tx, *context_);
+        if (!handler.root_invoke()().is_root_success()) {
+          return std::unexpected<std::string>(
+              "initialization transaction failed");
+        }
+        if (handler.try_commit_transaction()() != ExecResult::ExecResultOK) {
+          return std::unexpected<std::string>(
+              "failed to commit init transaction");
+        }
+        // mint/initialize emit events; drain them so the committed handler
+        // isn't destroyed with events still pending.
+        if (!handler
+                 .emit_events(ExecResult::ExecResultOK,
+                              ProposedTransaction{.signed_tx = tx})()
+                 .has_value()) {
+          return std::unexpected<std::string>("failed to emit init events");
+        }
+      }
+      framework_->advance_block();
+      return {};
+    };
+    if (auto ran =
+            run_initialization_block(init_result.value().genesis_ceremony_txs);
+        !ran) {
+      return ran;
+    }
+    for (auto const &init_block : init_result.value().initialization_txs) {
+      if (auto ran = run_initialization_block(init_block); !ran) {
+        return ran;
+      }
+    }
+
+    auto extend_result = exp.extend_experiment(kPoolTxs, 1'000'000)();
+    if (!extend_result.has_value()) {
+      return std::unexpected<std::string>("failed to extend erc20 experiment");
+    }
+    parallel_batch_to_t(extend_result.value().work_txs, work_txs_,
+                        kNoBatchSizeLimit)();
+    if (work_txs_.empty()) {
+      return std::unexpected<std::string>("no work transactions generated");
+    }
+    return {};
+  }
 };
 
 BENCHMARK_DEFINE_F(PaymentsExecBench, transfer)(benchmark::State &state)
