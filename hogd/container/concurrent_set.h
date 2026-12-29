@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <functional>
 
+#include "hogd/base/cleanup.h"
 #include "hogd/base/compiler.h"
 #include "hogd/base/log.h"
 #include "hogd/base/types.h"
@@ -334,13 +335,17 @@ private:
     size_t cap = capacity;
     while (cap != kCapacityResizeLock) {
       if (capacity_.compare_exchange_strong(cap, kCapacityResizeLock)) {
+        // Release the lock on every exit, including a throwing allocation,
+        // or every later resize would spin on kCapacityResizeLock forever.
+        Defer _unlock(
+            [this, &cap] { capacity_.store(cap, std::memory_order_release); });
+
         // we are the ones who are going to resize, but first check to make sure
         // someone else didn't already acquire/release the resize lock to do the
         // resize.
         size_t inserts = inserts_.load(std::memory_order_relaxed);
         if (inserts < cap * kResizeLoadFactor) {
-          // resize not needed, release and return.
-          capacity_.store(cap, std::memory_order_release);
+          // resize not needed.
           return;
         }
 
@@ -348,7 +353,7 @@ private:
         size_t added_cap = entries_for_level(n_levels);
         extra_levels_.emplace_back(
             std::make_unique<std::atomic<T>[]>(added_cap));
-        capacity_.store(cap + added_cap, std::memory_order_release);
+        cap += added_cap;
         break;
       }
     }

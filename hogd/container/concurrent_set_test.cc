@@ -2,10 +2,12 @@
 #include <gtest/gtest.h>
 
 #include <atomic>
+#include <new>
 #include <set>
 #include <thread>
 #include <vector>
 
+#include "hogd/base/test_support/alloc_fault.h"
 #include "hogd/base/types.h"
 #include "hogd/container/concurrent_set.h"
 
@@ -257,6 +259,40 @@ TEST(ConcurrentSet, FullLevel0)
   // iteration is level-by-level. since most recent insert in the first in the
   // second level is should be iterated last.
   ASSERT_EQ(kInsertsUntilResize + 1, *pit);
+}
+
+// A resize whose level allocation throws releases the resize lock, so the set
+// stays usable instead of every later resize spinning on it (#5441).
+TEST(ConcurrentSet, FailedResizeAllocationReleasesResizeLock)
+{
+#if HOGD_SANITIZER_OWNS_OPERATOR_NEW
+  GTEST_SKIP() << "faulting an allocation means replacing the global operator "
+                  "new, which the sanitizer runtime already defines";
+#else
+  ConcurrentSet<uint128_t> s;
+  constexpr size_t kInsertsUntilResize = ConcurrentSetHelper::kInitialCapacity *
+                                         ConcurrentSetHelper::kResizeLoadFactor;
+  for (size_t i = 1; i < kInsertsUntilResize; ++i) {
+    ASSERT_EQ(InsertResult::kInserted, s.try_insert(i));
+  }
+
+  // This insert publishes its value, then the resize it triggers throws.
+  {
+    test::ScopedAllocationFailure fail_next_allocation(0);
+    EXPECT_THROW(s.try_insert(kInsertsUntilResize), std::bad_alloc);
+  }
+  // Asserted: with the lock still held, the insert below would spin forever.
+  ASSERT_EQ(ConcurrentSetHelper::kInitialCapacity,
+            ConcurrentSetHelper::capacity(s));
+  EXPECT_EQ(1, ConcurrentSetHelper::levels(s));
+
+  // The next insert retries the resize and completes it.
+  ASSERT_EQ(InsertResult::kInserted, s.try_insert(kInsertsUntilResize + 1));
+  EXPECT_EQ(2, ConcurrentSetHelper::levels(s));
+  for (size_t i = 1; i <= kInsertsUntilResize + 1; ++i) {
+    EXPECT_TRUE(s.contains(i));
+  }
+#endif
 }
 
 TEST(ConcurrentSet, FillAFewLevels)

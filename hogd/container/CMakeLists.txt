@@ -7,6 +7,7 @@ add_executable(
   synchronized_map_test.cc
   concurrent_map_test.cc
   concurrent_set_test.cc
+  $<TARGET_OBJECTS:alloc_fault_test_support>
 )
 target_link_libraries(
   container_test
