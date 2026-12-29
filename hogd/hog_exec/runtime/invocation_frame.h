@@ -426,10 +426,9 @@ public:
 
   // The tokens MUST be owned by the parent frame; the caller checks. Consumes
   // the list; the parent's owned set is untouched until the child commits.
-  // Admission failure is a clean no-op that returns Unrecoverable (#3058).
-  [[nodiscard]] SystemStatus<void>
-  start_frame(ContractAddress const &address, Calldata &&calldata,
-              InvokeFlagSet flags, ValidatedAuthTokens &&owned_auth_tokens);
+  void start_frame(ContractAddress const &address, Calldata &&calldata,
+                   InvokeFlagSet flags,
+                   ValidatedAuthTokens &&owned_auth_tokens);
   // Returns a pair of the InvokeResult and a bool indicating whether the frame
   // was manually reverted.
   // If try_invoke_conflict_out is non-null and this frame is a proposal-mode
@@ -437,11 +436,6 @@ public:
   // (kDbDiagnosticNone on a successful acquire).
   // gas_remaining is what the frame has left of its gas limit; a TryInvoke
   // child whose push costs more runs out of gas instead of pushing.
-  //
-  // On allocation failure while committing the child into its parent, the child
-  // is still popped and an Unrecoverable SystemError is returned, so the
-  // noexcept caller (SystemCallHandler::finish_frame) is never terminated
-  // (#3378).
   [[nodiscard]] x23::Async<SystemStatus<std::pair<InvokeResult, bool>>>
   finish_frame(InvokeStatus<void> result,
                ExecutionModeData &execution_mode_data,

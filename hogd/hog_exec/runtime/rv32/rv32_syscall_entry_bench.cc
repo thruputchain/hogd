@@ -435,21 +435,8 @@ public:
 
     // Use a child frame so address, calldata, and gas state exist and
     // GetMsgSender succeeds; the root frame has no sender.
-    auto outer = push_frame(inner_address_parent());
-    if (!outer.has_value()) {
-      setup_error_ = frame_push_error("outer", outer.error());
-      return;
-    }
-    outer_trace_ = std::move(outer).value();
-    auto inner = push_frame(inner_address());
-    if (!inner.has_value()) {
-      setup_error_ = frame_push_error("inner", inner.error());
-      // The outer frame is up and the dtor bails on a failed setup, so unwind
-      // it here rather than leaving it open on a dead fixture.
-      (void)pop_frame(std::move(outer_trace_), false);
-      return;
-    }
-    inner_trace_ = std::move(inner).value();
+    outer_trace_ = push_frame(inner_address_parent());
+    inner_trace_ = push_frame(inner_address());
 
     // Seed separate keys for warm Get and SetAdd rows. Missing keys would
     // measure a different result path.
@@ -461,13 +448,7 @@ public:
 
   ~SyscallBenchFixture()
   {
-    // Nothing to unwind when setup bailed: it pushed no frames, or unwound
-    // the ones it had pushed on its way out.
-    if (!setup_error_.empty()) {
-      return;
-    }
-    // Completed, not discarded: finish_frame() returns a MaybeAsync, and
-    // dropping one on its Async arm abandons the coroutine unrun.
+    // Run both completion coroutines before destroying the handler.
     (void)handler_.finish_frame(InvokeStatus<void>{},
                                 std::move(inner_trace_))();
     (void)handler_.finish_frame(InvokeStatus<void>{},
@@ -480,20 +461,6 @@ public:
   SyscallBenchFixture &operator=(SyscallBenchFixture &&) = delete;
 
   [[nodiscard]] SystemCallHandler &handler() { return handler_; }
-
-  // Why the fixture is unusable, if it is. Empty when setup completed. Every
-  // row checks this before touching the handler: a fixture that could not be
-  // built fails all of them by name instead of aborting the process partway
-  // through writing the JSON.
-  [[nodiscard]] const std::string &setup_error() const { return setup_error_; }
-
-  // Why a frame could not be pushed, named so a failed row says which one.
-  static std::string frame_push_error(std::string_view which,
-                                      const SystemError &error)
-  {
-    return std::format("could not push the {} frame: system error {}", which,
-                       error.raw_code());
-  }
 
   // Distinct, deterministic addresses so caller and callee differ.
   static ContractAddress make_address(uint8_t seed)
@@ -528,9 +495,7 @@ public:
   // leaves its return buffer in the fixture's inner frame.
   static ContractAddress copy_address() { return make_address(0x60); }
 
-  // Return admission failures to the benchmark so one invalid depth or
-  // reentrance case fails its row without truncating the whole JSON output.
-  [[nodiscard]] SystemStatus<std::unique_ptr<InvocationFrameTrace>>
+  [[nodiscard]] std::unique_ptr<InvocationFrameTrace>
   push_frame(ContractAddress address, Calldata calldata = {})
   {
     return handler_.start_frame(
@@ -655,7 +620,6 @@ private:
       framework_.make_new_system_call_handler(tx_, *runtime_context_);
   std::unique_ptr<InvocationFrameTrace> outer_trace_;
   std::unique_ptr<InvocationFrameTrace> inner_trace_;
-  std::string setup_error_;
   bool cold_pool_seeded_ = false;
   uint64_t next_cold_key_ = 0;
   uint64_t seeded_first_touch_keys_ = 0;
@@ -1106,21 +1070,6 @@ shared_fixture()
   return fixture;
 }
 
-// The fixture, or nullptr with this row already failed. Every benchmark starts
-// here: fixture construction is lazy and shared, so a setup step that could not
-// complete surfaces on whichever row ran first and would otherwise take the
-// process down with it.
-SyscallBenchFixture *
-fixture_or_fail(benchmark::State &state)
-{
-  SyscallBenchFixture &fixture = shared_fixture();
-  if (!fixture.setup_error().empty()) {
-    state.SkipWithError(fixture.setup_error());
-    return nullptr;
-  }
-  return &fixture;
-}
-
 // Fail one benchmark row, naming the syscall and the code, and leave the rest
 // of the run alone.
 void
@@ -1136,11 +1085,7 @@ fail_row(benchmark::State &state, const SyscallCall &call,
 void
 bm_syscall_entry(benchmark::State &state, SyscallCall call)
 {
-  SyscallBenchFixture *fixture_ptr = fixture_or_fail(state);
-  if (fixture_ptr == nullptr) {
-    return;
-  }
-  SyscallBenchFixture &fixture = *fixture_ptr;
+  SyscallBenchFixture &fixture = shared_fixture();
   std::vector<uint8_t> memory = make_guest_memory();
   const std::span<uint8_t> memory_span(memory);
   apply_row_key(memory_span, call);
@@ -1184,24 +1129,14 @@ bm_syscall_entry(benchmark::State &state, SyscallCall call)
 void
 bm_frame_payload_copy(benchmark::State &state, SyscallCall call)
 {
-  SyscallBenchFixture *fixture_ptr = fixture_or_fail(state);
-  if (fixture_ptr == nullptr) {
-    return;
-  }
-  SyscallBenchFixture &fixture = *fixture_ptr;
+  SyscallBenchFixture &fixture = shared_fixture();
   const bool calldata =
       call.words[0] == static_cast<uint32_t>(SyscallNo::kGetCalldata);
   Calldata payload;
   payload.resize_uninitialized(call.payload_bytes);
   std::ranges::fill(payload, uint8_t{0xAB});
-  auto pushed = fixture.push_frame(SyscallBenchFixture::copy_address(),
-                                   calldata ? std::move(payload) : Calldata{});
-  if (!pushed.has_value()) {
-    state.SkipWithError(
-        SyscallBenchFixture::frame_push_error("copy", pushed.error()));
-    return;
-  }
-  std::unique_ptr<InvocationFrameTrace> trace = std::move(pushed).value();
+  auto trace = fixture.push_frame(SyscallBenchFixture::copy_address(),
+                                  calldata ? std::move(payload) : Calldata{});
   if (!calldata) {
     ReturnBuffer returned;
     returned.resize_uninitialized(call.payload_bytes);
@@ -1230,13 +1165,7 @@ bm_frame_payload_copy(benchmark::State &state, SyscallCall call)
   // the reference check. A failed child leaves a Fault output with no buffer,
   // so every repetition then allocates against the same heap.
   auto discard = fixture.push_frame(SyscallBenchFixture::copy_address());
-  if (!discard.has_value()) {
-    state.SkipWithError(
-        SyscallBenchFixture::frame_push_error("copy", discard.error()));
-    return;
-  }
-  const std::string popped =
-      fixture.pop_frame(std::move(discard).value(), false);
+  const std::string popped = fixture.pop_frame(std::move(discard), false);
   if (!popped.empty()) {
     state.SkipWithError(popped);
   }
@@ -1295,10 +1224,7 @@ void
 bm_ristretto255_msm(benchmark::State &state, uint32_t count, uint8_t pattern,
                     MsmInvalid invalid)
 {
-  auto *fixture = fixture_or_fail(state);
-  if (fixture == nullptr) {
-    return;
-  }
+  auto *fixture = &shared_fixture();
   auto terms = make_msm_terms(count, pattern);
   const bool valid = invalid == MsmInvalid::None;
   if (!valid && invalid != MsmInvalid::OverLimit) {
@@ -1369,11 +1295,7 @@ bm_syscall_entry_sequence(benchmark::State &state,
                           std::vector<SyscallCall> setup,
                           std::vector<SyscallCall> timed)
 {
-  SyscallBenchFixture *fixture_ptr = fixture_or_fail(state);
-  if (fixture_ptr == nullptr) {
-    return;
-  }
-  SyscallBenchFixture &fixture = *fixture_ptr;
+  SyscallBenchFixture &fixture = shared_fixture();
   std::vector<uint8_t> memory = make_guest_memory();
   const std::span<uint8_t> memory_span(memory);
 
@@ -1475,14 +1397,7 @@ make_ecall_program(const SyscallCall &call, uint32_t iterations)
 void
 bm_syscall_vm(benchmark::State &state, SyscallCall call)
 {
-  // Its own fixture, not the shared one, so it needs its own setup check: a
-  // fixture whose tip did not pin has no frames either, and running the guest
-  // against it aborts in exactly the place this error path exists to contain.
   SyscallBenchFixture fixture;
-  if (!fixture.setup_error().empty()) {
-    state.SkipWithError(fixture.setup_error());
-    return;
-  }
   // Enough iterations per run that the program's fixed setup does not show, and
   // few enough that one run stays short next to the benchmark's own timing.
   constexpr uint32_t kIterationsPerRun = 512;
@@ -1610,29 +1525,16 @@ using FrameTraces = std::vector<std::unique_ptr<InvocationFrameTrace>>;
 
 // Push `depth` frames: spacers, then the leaf every sweep's syscalls run in.
 // `traces` is reused across iterations so its allocation is not in the loop.
-//
-// Returns why admission refused a frame, or an empty string. Frames pushed
-// before the refusal stay in `traces` for the caller to pop -- a partly built
-// stack still has to come down.
-std::string
+void
 push_frames(SyscallBenchFixture &fixture, uint32_t depth, FrameTraces &traces)
 {
   for (uint32_t i = 0; i + 1 < depth; ++i) {
-    auto spacer = fixture.push_frame(SyscallBenchFixture::spacer_address(i));
-    if (!spacer.has_value()) {
-      return SyscallBenchFixture::frame_push_error(std::format("spacer {}", i),
-                                                   spacer.error());
-    }
-    traces.push_back(std::move(spacer).value());
+    traces.push_back(
+        fixture.push_frame(SyscallBenchFixture::spacer_address(i)));
   }
   if (depth > 0) {
-    auto leaf = fixture.push_frame(SyscallBenchFixture::leaf_address());
-    if (!leaf.has_value()) {
-      return SyscallBenchFixture::frame_push_error("leaf", leaf.error());
-    }
-    traces.push_back(std::move(leaf).value());
+    traces.push_back(fixture.push_frame(SyscallBenchFixture::leaf_address()));
   }
-  return {};
 }
 
 // Pop everything push_frames pushed, innermost first. Every frame is failed --
@@ -1661,20 +1563,16 @@ pop_frames(SyscallBenchFixture &fixture, FrameTraces &traces,
 void
 bm_frame_push(benchmark::State &state, uint32_t depth)
 {
-  SyscallBenchFixture *fixture_ptr = fixture_or_fail(state);
-  if (fixture_ptr == nullptr) {
-    return;
-  }
-  SyscallBenchFixture &fixture = *fixture_ptr;
+  SyscallBenchFixture &fixture = shared_fixture();
   FrameTraces traces;
   traces.reserve(depth);
 
   int64_t frames = 0;
   for (auto _ : state) {
-    const std::string pushed = push_frames(fixture, depth, traces);
+    push_frames(fixture, depth, traces);
     const std::string popped = pop_frames(fixture, traces);
-    if (!pushed.empty() || !popped.empty()) {
-      state.SkipWithError(pushed.empty() ? popped : pushed);
+    if (!popped.empty()) {
+      state.SkipWithError(popped);
       return;
     }
     benchmark::ClobberMemory();
@@ -1692,11 +1590,7 @@ bm_frame_sweep(benchmark::State &state, uint32_t depth, uint64_t keys,
                SyscallCall call, KeySpace space, bool commit_innermost,
                bool needs_seeded_keys)
 {
-  SyscallBenchFixture *fixture_ptr = fixture_or_fail(state);
-  if (fixture_ptr == nullptr) {
-    return;
-  }
-  SyscallBenchFixture &fixture = *fixture_ptr;
+  SyscallBenchFixture &fixture = shared_fixture();
   // Seed only rows that load. The large fixture working set competes for
   // cache even when the measured path never accesses it.
   if (needs_seeded_keys) {
@@ -1731,11 +1625,11 @@ bm_frame_sweep(benchmark::State &state, uint32_t depth, uint64_t keys,
   // discard the timed iterations use, so the frame state it leaves is the
   // state they start from.
   uint64_t gas = 0;
-  std::string pushed = push_frames(fixture, depth, traces);
-  auto failure = pushed.empty() ? run_keys(&gas) : std::nullopt;
+  push_frames(fixture, depth, traces);
+  auto failure = run_keys(&gas);
   std::string popped = pop_frames(fixture, traces, commit_innermost);
-  if (!pushed.empty() || !popped.empty()) {
-    state.SkipWithError(pushed.empty() ? popped : pushed);
+  if (!popped.empty()) {
+    state.SkipWithError(popped);
     return;
   }
   if (failure) {
@@ -1745,11 +1639,11 @@ bm_frame_sweep(benchmark::State &state, uint32_t depth, uint64_t keys,
 
   int64_t touches = 0;
   for (auto _ : state) {
-    pushed = push_frames(fixture, depth, traces);
-    failure = pushed.empty() ? run_keys(nullptr) : std::nullopt;
+    push_frames(fixture, depth, traces);
+    failure = run_keys(nullptr);
     popped = pop_frames(fixture, traces, commit_innermost);
-    if (!pushed.empty() || !popped.empty()) {
-      state.SkipWithError(pushed.empty() ? popped : pushed);
+    if (!popped.empty()) {
+      state.SkipWithError(popped);
       return;
     }
     if (failure) {
@@ -1776,22 +1670,12 @@ bm_frame_sweep(benchmark::State &state, uint32_t depth, uint64_t keys,
 void
 bm_nnint_cold(benchmark::State &state)
 {
-  SyscallBenchFixture *fixture_ptr = fixture_or_fail(state);
-  if (fixture_ptr == nullptr) {
-    return;
-  }
-  SyscallBenchFixture &fixture = *fixture_ptr;
+  SyscallBenchFixture &fixture = shared_fixture();
   fixture.seed_cold_pool();
   std::vector<uint8_t> memory = make_guest_memory();
   const std::span<uint8_t> memory_span(memory);
   const SyscallCall call = nnint_get_call(/*force_load_from_snapshot=*/true);
-  auto pushed = fixture.push_frame(SyscallBenchFixture::cold_address());
-  if (!pushed.has_value()) {
-    state.SkipWithError(
-        SyscallBenchFixture::frame_push_error("cold", pushed.error()));
-    return;
-  }
-  auto trace = std::move(pushed).value();
+  auto trace = fixture.push_frame(SyscallBenchFixture::cold_address());
 
   const auto next_call = [&]() -> std::optional<SyscallOutcome> {
     const std::optional<uint64_t> index = fixture.take_cold_key();

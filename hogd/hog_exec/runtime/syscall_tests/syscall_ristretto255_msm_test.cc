@@ -45,14 +45,13 @@ public:
         framework_.make_new_system_call_handler(Transaction{}, *context);
     handler.enable_tracing();
     handler.enable_transaction_stats();
-    auto frame = handler.start_frame(
+    (void)handler.start_frame(
         Invocation{.invoked_address =
                        NativeContractTestFramework::make_contract_address(0),
                    .entrypoint = {},
                    .gas_limit = kPlentyOfGas,
                    .calldata = {}},
         std::to_underlying(InvokeFlag::None), ValidatedAuthTokens{});
-    EXPECT_TRUE(frame.has_value());
     auto result =
         syscall_entry(&handler,
                       ExecutionContext{.memory = memory, .gas_remaining = gas},
