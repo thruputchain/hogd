@@ -38,7 +38,6 @@
 #include "transaction.hh"
 #include "types.hh"
 #include "x23/rpc_msg.hh"
-#include "x23/serialize.h"
 #include "x23/vec.h"
 
 #ifndef HOG_INDEXER_BINARY
@@ -146,7 +145,8 @@ health_json(std::uint16_t port)
   return std::move(*parsed);
 }
 
-TEST(HogIndexerProcess, BlockLookupNotReadyIsATransportError)
+// NOLINTNEXTLINE(bugprone-throwing-static-initialization)
+TEST(HogIndexerProcess, BlockLookupNotReadyIsAnExplicitOutcome)
 {
   TmpDir event_dir;
   TmpDir indexer_dir;
@@ -177,11 +177,8 @@ TEST(HogIndexerProcess, BlockLookupNotReadyIsATransportError)
       checked_client{client->__send_call};
   const auto lookup =
       checked_client.get_block_by_height(BlockHeight{1}, &reply)();
-  ASSERT_FALSE(lookup) << "not-ready lookup returned a successful RPC reply";
-  ASSERT_EQ(lookup.error(), x23::XdrErrorCode::kRpcFailed);
-  ASSERT_EQ(reply.body.rbody().stat(), x23::reply_stat::MSG_ACCEPTED);
-  EXPECT_EQ(reply.body.rbody().areply().reply_data.stat(),
-            x23::accept_stat::SYSTEM_ERR);
+  ASSERT_TRUE(lookup) << lookup.error();
+  EXPECT_EQ(lookup->outcome(), BlockLookupOutcome::BlockNotReady);
   BlockTransactionQuery query{};
   query.height = 1;
   EXPECT_EQ(client->get_transactions_by_block(query)().outcome(),

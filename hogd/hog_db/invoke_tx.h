@@ -85,7 +85,8 @@ public:
   InvokeTX(InvokeTX &&other) noexcept = default;
 
   // commit commits pending changes to the BlockTX.
-  HogDbStatus<void> commit();
+  // noexcept: an exception partway would leave the block half-committed.
+  HogDbStatus<void> commit() noexcept;
   // abort rolls back pending changes to the BlockTX.
   void abort();
 
