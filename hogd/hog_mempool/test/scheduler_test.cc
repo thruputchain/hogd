@@ -706,9 +706,8 @@ TEST(Scheduler, VariantReplacedDuringNominationIsReenqueuedAfterAbandon)
   EXPECT_EQ(scheduled_signed_hashes.front(), sha256(a));
   EXPECT_TRUE(cache_matches_runqueue(*scheduler, /*nominated=*/1));
 
-  // Replacing a body the nomination holds swaps only the cache entry: the
-  // nomination retains the original encoding, and the body stays off the
-  // runqueue.
+  // Replacing the cached encoding keeps the body off the runqueue.
+  // The pending nomination retains the original encoding.
   scheduler->add_txs({b}, {tx_hash}, {sha256(b)},
                      Scheduler::CachedVariant::kSubmitVetted)();
   EXPECT_EQ(scheduler->size(), 0);

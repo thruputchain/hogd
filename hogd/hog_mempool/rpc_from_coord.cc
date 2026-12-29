@@ -2987,7 +2987,7 @@ MempoolCoordinatorRpc::schedulercoord_commit_block(
           tx_bytes += x23::xdr_size(tx);
         }
         for (const auto &tx : commit_plan.committed_cache->nominated_txs) {
-          tx_bytes += x23::xdr_size(*tx.value);
+          tx_bytes += xdr_size(tx);
         }
         return tx_bytes;
       });
