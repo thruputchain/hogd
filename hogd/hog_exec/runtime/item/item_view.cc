@@ -585,10 +585,13 @@ AddressAuthDataItem::get_delta() const
 {
   auto delta = StorageDelta(StorageDeltaType::kDeltaTypeAuthDataChange);
   assert(internal_auth_data_);
-  for (auto const &[key_index, new_key] : internal_auth_data_->pk_changes_) {
-    delta.auth_data_change().auth_data_change_signers.push_back(
-        AuthDataChangeSigner{.public_key_id = key_index,
-                             .public_key = *new_key});
+  auto const &pk_changes = internal_auth_data_->pk_changes_;
+  for (uint32_t key_index = 0; key_index < pk_changes.size(); ++key_index) {
+    if (auto const &new_key = pk_changes[key_index]) {
+      delta.auth_data_change().auth_data_change_signers.push_back(
+          AuthDataChangeSigner{.public_key_id = key_index,
+                               .public_key = *new_key});
+    }
   }
   if (internal_auth_data_->required_weight_.has_value()) {
     delta.auth_data_change().new_required_weight =
