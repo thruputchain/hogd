@@ -146,7 +146,7 @@ private:
   // serializes requests per connection, so a single connection would serialize
   // every DB read in the process.
   using base_client_t = x23::RpcMulticlient<x23::RpcLogger>::ClientRef;
-  using client_t = DatabaseToExecutorInterfaceV1::client<base_client_t>;
+  using client_t = DatabaseToExecutorInterfaceV1::try_client<base_client_t>;
   client_t client_;
 };
 

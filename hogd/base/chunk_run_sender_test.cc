@@ -223,7 +223,7 @@ TEST(ChunkRunSender, CheckedFailureStopsFurtherChunks)
                           ChunkItems<std::uint32_t> items)
       -> x23::Async<x23::XdrStatus<void>> {
     if (position.index == 1) {
-      co_return x23::XdrError{x23::XdrErrorCode::kLengthExceeded};
+      co_return x23::XdrError{x23::XdrErrorCode::kMalformed};
     }
     recorder.record(position, items);
     co_return x23::XdrStatus<void>{};
@@ -231,7 +231,7 @@ TEST(ChunkRunSender, CheckedFailureStopsFurtherChunks)
   ChunkRunSender sender(parts, /*max_items_per_chunk=*/1, call);
   auto result = sender.try_send(/*max_in_flight=*/1)();
   ASSERT_FALSE(result);
-  EXPECT_EQ(result.error(), x23::XdrErrorCode::kLengthExceeded);
+  EXPECT_EQ(result.error(), x23::XdrErrorCode::kMalformed);
   const auto sent = recorder.sent();
   ASSERT_EQ(sent.size(), 1U);
   expect_position(sent[0], 0, 3);

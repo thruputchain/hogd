@@ -180,7 +180,8 @@ EventBlockContext::add_event(const TxEventLog &event,
   static PerThread<x23::Buf> pair_buf;
   pair_buf->resize_uninitialized(0);
   pair_buf->append_range(std::span(*serialize_buf).first(event_xdr_size));
-  x23::serialize_to(&*pair_buf, body);
+  auto status = x23::try_serialize_to(&*pair_buf, body);
+  CHECK(status.has_value());
 
   // write_event() copies pair_buf into this thread's staging buffer before it
   // returns, so pair_buf is free for reuse whichever arm comes back.
@@ -254,7 +255,9 @@ EventBlockContext::publish_outbound_file(x23::CoroGuard const & /*unused*/,
   if (!file) {
     panic("failed to open outbound file '{}': {}", temp_name, strerror(errno));
   }
-  const x23::Buf bytes = x23::serialize(outbound_tree_->leaves());
+  x23::Buf bytes;
+  auto status = x23::try_serialize_to(&bytes, outbound_tree_->leaves());
+  CHECK(status.has_value());
   if (auto written = x23::fullwrite(file, x23::BufView(bytes)); !written) {
     panic("failed to write outbound file '{}': {}", temp_name, written.error());
   }
@@ -621,34 +624,36 @@ EventBlockContext::await_all_executors_closed()
 std::expected<EventBlockPairs, std::string>
 parse_events_file_pairs(std::span<const uint8_t> bytes, std::string_view name)
 {
-  // The file is a flat run of [TxEventLog][ProposedTransaction] pairs with no
-  // count: deserialize_from() reports how much each value consumed, so the run
-  // is walked to the end. It is bounds-checked, so a truncated or corrupt file
-  // throws rather than over-reading.
+  // The file is a flat run of [TxEventLog][ProposedTransaction] pairs.
+  // Each decoder reports how many bytes it consumed.
   EventBlockPairs pairs;
   size_t offset = 0;
   while (offset < bytes.size()) {
     TxEventLog event;
     ProposedTransaction body;
-    try {
-      offset += x23::deserialize_from(&event,
-                                      x23::BufViewEnd(
-                                          x23::BufView(bytes.data() + offset,
-                                                       bytes.size() - offset)));
-      if (offset >= bytes.size()) {
-        return std::unexpected(
-            std::format("events file {} ends with an event log that has no "
-                        "transaction body",
-                        name));
-      }
-      offset += x23::deserialize_from(&body,
-                                      x23::BufViewEnd(
-                                          x23::BufView(bytes.data() + offset,
-                                                       bytes.size() - offset)));
-    } catch (const x23::XdrException &e) {
+    auto used = x23::try_deserialize_from(
+        &event, x23::BufViewEnd(x23::BufView(bytes.data() + offset,
+                                             bytes.size() - offset)));
+    if (!used) [[unlikely]] {
       return std::unexpected(
-          std::format("malformed events file {}: {}", name, e.what()));
+          std::format("malformed events file {}: {}", name, used.error()));
     }
+    offset += *used;
+    if (offset >= bytes.size()) {
+      return std::unexpected(
+          std::format("events file {} ends with an event log that has no "
+                      "transaction body",
+                      name));
+    }
+    used = x23::try_deserialize_from(&body,
+                                     x23::BufViewEnd(
+                                         x23::BufView(bytes.data() + offset,
+                                                      bytes.size() - offset)));
+    if (!used) [[unlikely]] {
+      return std::unexpected(
+          std::format("malformed events file {}: {}", name, used.error()));
+    }
+    offset += *used;
     pairs.event_logs.push_back(std::move(event));
     pairs.tx_bodies.push_back(std::move(body));
   }

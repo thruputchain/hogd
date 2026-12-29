@@ -397,9 +397,7 @@ template<typename Logger = RpcNoLogger> struct SRpcStream : public SRpcFd {
       auto name = std::format("{}::{}", ProcMeta::version_meta::version_name,
                               ProcMeta::proc_name);
       switch (ret.error().code()) {
-      case XdrErrorCode::kRecordTooLarge:
-        X23_THROW_OR_ABORT(XdrLengthError("{}: {}", name, ret.error()));
-      case XdrErrorCode::kMessageTooLarge:
+      case XdrErrorCode::kMalformed:
         X23_THROW_OR_ABORT(XdrBadInput("{}: {}", name, ret.error()));
       case XdrErrorCode::kRpcFailed:
         X23_THROW_OR_ABORT(
@@ -428,10 +426,10 @@ template<typename Logger = RpcNoLogger> struct SRpcStream : public SRpcFd {
     Buf record;
     if (auto status = try_make_record_to(&record, msg, args...); !status)
         [[unlikely]]
-      return XdrError{XdrErrorCode::kRecordTooLarge};
+      return XdrError{XdrErrorCode::kMalformed};
 
     if (record.size() - 4 > max_message_size_) [[unlikely]]
-      return XdrError{XdrErrorCode::kMessageTooLarge};
+      return XdrError{XdrErrorCode::kMalformed};
 
     XdrStatus<typename ProcMeta::return_type> ret;
     std::binary_semaphore done{0};

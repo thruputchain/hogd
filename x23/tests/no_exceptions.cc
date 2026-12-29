@@ -73,7 +73,7 @@ TEST(NoExceptions, RoundTripsAndTruncatedInputs)
   test_recursive decoded;
   auto status = try_deserialize(&decoded, *wire, 0);
   ASSERT_FALSE(status);
-  EXPECT_EQ(status.error(), XdrErrorCode::kRecursionLimit);
+  EXPECT_EQ(status.error(), XdrErrorCode::kMalformed);
   auto compact = serialize_cxs(recursive);
   ASSERT_TRUE(compact);
   auto compact_status = deserialize_cxs(&decoded, *compact, 0);
@@ -93,7 +93,7 @@ TEST(NoExceptions, RejectsLengthsBeforeChangingContainers)
       const auto before = value;
       auto status = try_deserialize(&value, *wire);
       ASSERT_FALSE(status);
-      EXPECT_EQ(status.error(), XdrErrorCode::kLengthExceeded);
+      EXPECT_EQ(status.error(), XdrErrorCode::kMalformed);
       EXPECT_EQ(value, before);
       auto compact = serialize_cxs(count);
       ASSERT_TRUE(compact);
@@ -111,12 +111,12 @@ TEST(NoExceptions, RejectsLengthsBeforeChangingContainers)
   const auto before = output;
   auto status = try_serialize_to(&output, uint32_t{3});
   ASSERT_FALSE(status);
-  EXPECT_EQ(status.error(), XdrErrorCode::kLengthExceeded);
+  EXPECT_EQ(status.error(), XdrErrorCode::kMalformed);
   EXPECT_EQ(output, before);
   Buf unbounded(std::from_range, before);
   status = try_serialize_to(&unbounded, OversizedCount{});
   ASSERT_FALSE(status);
-  EXPECT_EQ(status.error(), XdrErrorCode::kLengthExceeded);
+  EXPECT_EQ(status.error(), XdrErrorCode::kMalformed);
   EXPECT_EQ(unbounded, Buf(std::from_range, before));
 }
 
@@ -127,7 +127,7 @@ TEST(NoExceptions, RejectsInvalidTagsPaddingAndTrailingData)
   Ptr<uint32_t> ptr;
   auto status = try_deserialize(&ptr, *wire);
   ASSERT_FALSE(status);
-  EXPECT_EQ(status.error(), XdrErrorCode::kNonCanonical);
+  EXPECT_EQ(status.error(), XdrErrorCode::kMalformed);
   auto compact = serialize_cxs(uint32_t{2});
   ASSERT_TRUE(compact);
   auto compact_status = deserialize_cxs(&ptr, *compact);
@@ -137,7 +137,7 @@ TEST(NoExceptions, RejectsInvalidTagsPaddingAndTrailingData)
   sunion_no_void value{senum::SE_POSITIVE};
   status = try_deserialize(&value, *wire);
   ASSERT_FALSE(status);
-  EXPECT_EQ(status.error(), XdrErrorCode::kBadDiscriminant);
+  EXPECT_EQ(status.error(), XdrErrorCode::kMalformed);
   compact = serialize_cxs(static_cast<senum>(2));
   ASSERT_TRUE(compact);
   compact_status = deserialize_cxs(&value, *compact);
@@ -150,10 +150,10 @@ TEST(NoExceptions, RejectsInvalidTagsPaddingAndTrailingData)
   Str str;
   status = try_deserialize(&str, *wire);
   ASSERT_FALSE(status);
-  EXPECT_EQ(status.error(), XdrErrorCode::kNonCanonical);
+  EXPECT_EQ(status.error(), XdrErrorCode::kMalformed);
   wire->back() = 0;
   ASSERT_TRUE(try_serialize_to(&*wire, uint32_t{0}));
   status = try_deserialize(&str, *wire);
   ASSERT_FALSE(status);
-  EXPECT_EQ(status.error(), XdrErrorCode::kTrailingData);
+  EXPECT_EQ(status.error(), XdrErrorCode::kMalformed);
 }

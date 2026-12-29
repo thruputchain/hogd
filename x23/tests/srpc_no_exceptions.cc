@@ -252,7 +252,7 @@ TEST_F(SRpcNoExceptions, CheckedCallsReturnValuesAndProtocolErrors)
   auto oversized = stream->try_send_call<EchoMeta>(
       ZeroData{kMaxRecordPayloadSize / sizeof(uint32_t)});
   ASSERT_FALSE(oversized);
-  EXPECT_EQ(oversized.error(), XdrErrorCode::kRecordTooLarge);
+  EXPECT_EQ(oversized.error(), XdrErrorCode::kMalformed);
   EXPECT_TRUE(client->null());
   stream->stop();
   auto closed = client->null();
@@ -291,7 +291,7 @@ TEST_F(SRpcNoExceptions, ReplyErrorsPropagateWithEveryLogger)
 {
   auto check = [&](auto logger) {
     using Logger = decltype(logger);
-    for (auto error : {XdrErrorCode::kTruncated, XdrErrorCode::kRpcFailed,
+    for (auto error : {XdrErrorCode::kMalformed, XdrErrorCode::kRpcFailed,
                        XdrErrorCode::kConnectionClosed}) {
       ASSERT_NO_FATAL_FAILURE(connect_pair());
       RefPtr<SRpcStream<Logger>> stream;
@@ -317,7 +317,7 @@ TEST_F(SRpcNoExceptions, ReplyErrorsPropagateWithEveryLogger)
                                       ? accept_stat::SYSTEM_ERR
                                       : accept_stat::SUCCESS);
         Buf response;
-        if (error == XdrErrorCode::kTruncated)
+        if (error == XdrErrorCode::kMalformed)
           ASSERT_TRUE(try_make_record_to(&response, call, uint32_t{8}));
         else
           ASSERT_TRUE(try_make_record_to(&response, call));

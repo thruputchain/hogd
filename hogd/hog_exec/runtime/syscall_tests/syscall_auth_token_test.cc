@@ -4,7 +4,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <format>
 #include <memory>
 #include <optional>
 #include <span>
@@ -1610,11 +1609,7 @@ decode_under_token_depth_bound(std::span<const uint8_t> bytes)
   try {
     x23::deserialize(&out, x23::BufView{bytes}, size_t{kAuthTokenMaxDepth});
   } catch (x23::XdrBadInput const &e) {
-    EXPECT_STREQ(
-        e.what(),
-        std::format("x23::Deserializer: exceeded recursion limit of {}",
-                    kAuthTokenMaxDepth)
-            .c_str());
+    EXPECT_STREQ(e.what(), "x23::Deserializer: malformed or oversized XDR");
     return std::nullopt;
   }
   return out;

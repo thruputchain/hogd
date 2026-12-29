@@ -1656,5 +1656,18 @@ TEST(EventServerProxyMapping, BadBlockIdIsAbandonAndDoubleEmitIsUnrecoverable)
   EXPECT_EQ(second.error().code(), SystemErrorCode::Unrecoverable);
 }
 
+// remove_block() holds a context reference across this call, so a lost
+// connection has to come back as a status.
+TEST(EventServerProxyMapping, CloseBlockAfterDisconnectIsUnrecoverable)
+{
+  auto event_server = std::make_unique<EventServerWrapper>();
+  EventServerProxy proxy(x23::HostPort{"localhost", event_server->exec_port()});
+  event_server.reset();
+
+  auto status = proxy.close_block(1)();
+  ASSERT_FALSE(status.has_value());
+  EXPECT_EQ(status.error().code(), SystemErrorCode::Unrecoverable);
+}
+
 // NOLINTEND(bugprone-exception-escape)
 } // namespace hogd

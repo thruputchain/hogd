@@ -111,17 +111,8 @@ private:
     return executor_states_ != nullptr;
   }
 
-  // A reference to a block's context, to be handed to release_context(). That
-  // can wait and can fail, so the deleter does not release: it only runs if the
-  // holder never did, on an exception say, and ends the process.
-  struct MustRelease {
-    void operator()(PerThreadARC<ExecutorContext> * /*unused*/) const
-    {
-      panic("ExecutorContext reference was never released");
-    }
-  };
-  using ContextRef =
-      std::unique_ptr<PerThreadARC<ExecutorContext>, MustRelease>;
+  // A reference to a block's context, to be handed to release_context().
+  using ContextRef = PerThreadARCRef<ExecutorContext>;
   using ContextStatus = SystemStatus<ContextRef>;
 
   // Acquires a reference to the context for block_id in the given mode. A null
