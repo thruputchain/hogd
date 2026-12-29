@@ -810,7 +810,7 @@ inline void
 serialize_to(Buf *bufp, const is_xdr_serializable auto &x)
 {
   if (auto status = try_serialize_to(bufp, x); !status) [[unlikely]]
-    throw XdrLengthError("{}", status.error());
+    X23_THROW_OR_ABORT(XdrLengthError("{}", status.error()));
 }
 
 [[gnu::always_inline]] inline Buf
@@ -818,7 +818,7 @@ serialize(const is_xdr_serializable auto &...x)
 {
   Buf ret;
   if (auto status = try_serialize_to(&ret, x...); !status) [[unlikely]]
-    throw XdrLengthError("{}", status.error());
+    X23_THROW_OR_ABORT(XdrLengthError("{}", status.error()));
   return ret;
 }
 
@@ -1333,7 +1333,7 @@ deserialize_from(Xout *out, BufViewEnd buf,
 {
   auto result = try_deserialize_from(out, buf, recursion_limit);
   if (!result)
-    throw XdrBadInput("x23::Deserializer: {}", result.error());
+    X23_THROW_OR_ABORT(XdrBadInput("x23::Deserializer: {}", result.error()));
   return *result;
 }
 
@@ -1343,7 +1343,7 @@ deserialize(Xout *out, BufViewEnd buf,
             size_t recursion_limit = deserialization_recursion_limit)
 {
   if (auto result = try_deserialize(out, buf, recursion_limit); !result)
-    throw XdrBadInput("x23::Deserializer: {}", result.error());
+    X23_THROW_OR_ABORT(XdrBadInput("x23::Deserializer: {}", result.error()));
 }
 
 } // namespace x23
