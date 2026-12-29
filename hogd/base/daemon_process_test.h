@@ -7,21 +7,25 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <expected>
 #include <format>
 #include <memory>
 #include <mutex>
-#include <optional>
-#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <system_error>
 #include <thread>
 #include <utility>
 #include <vector>
+
+#include <gtest/gtest.h>
+
+#include "hogd/base/log.h"
 
 namespace hogd {
 
@@ -33,8 +37,8 @@ public:
   static constexpr auto kDefaultStartupTimeout = std::chrono::seconds(30);
   static constexpr auto kShutdownTimeout = std::chrono::seconds(5);
 
-  static DaemonProcess start(const char *binary,
-                             const std::vector<std::string> &args)
+  [[nodiscard]] static std::expected<DaemonProcess, std::string>
+  start(const char *binary, const std::vector<std::string> &args)
   {
     // Build argv in the parent. After fork() in a multithreaded test
     // process (RpcServer worker threads), the child may only use
@@ -52,7 +56,7 @@ public:
 
     int log_pipe[2];
     if (pipe(log_pipe) != 0) {
-      throw std::runtime_error(errno_message("pipe", errno));
+      return std::unexpected(errno_message("pipe", errno));
     }
 
     const pid_t pid = fork();
@@ -60,7 +64,7 @@ public:
       const int saved = errno;
       close(log_pipe[0]);
       close(log_pipe[1]);
-      throw std::runtime_error(errno_message("fork", saved));
+      return std::unexpected(errno_message("fork", saved));
     }
     if (pid == 0) {
       close(log_pipe[0]);
@@ -99,94 +103,91 @@ public:
   DaemonProcess(const DaemonProcess &) = delete;
   DaemonProcess &operator=(const DaemonProcess &) = delete;
 
-  void wait_until_log_contains(
+  [[nodiscard]] testing::AssertionResult wait_until_log_contains(
       std::string_view needle,
       std::chrono::milliseconds timeout = kDefaultStartupTimeout)
   {
-    if (!logs_) {
-      throw std::runtime_error("process log reader is not running");
-    }
+    CHECK_PTR(logs_.get());
     const auto deadline = std::chrono::steady_clock::now() + timeout;
     std::unique_lock lock(logs_->mu);
     while (logs_->text.find(needle) == std::string::npos) {
       if (!logs_->error.empty()) {
-        throw std::runtime_error(logs_->error);
+        return testing::AssertionFailure() << logs_->error;
       }
       if (logs_->eof) {
-        throw std::runtime_error(
-            std::format("process exited before matching '{}': {}", needle,
-                        logs_->text));
+        return testing::AssertionFailure()
+               << std::format("process exited before matching '{}': {}", needle,
+                              logs_->text);
       }
       if (logs_->cv.wait_until(lock, deadline) == std::cv_status::timeout) {
         if (logs_->text.find(needle) != std::string::npos) {
-          return;
+          break;
         }
-        throw std::runtime_error(
-            std::format("timed out waiting for '{}': {}", needle, logs_->text));
+        return testing::AssertionFailure()
+               << std::format("timed out waiting for '{}': {}", needle,
+                              logs_->text);
       }
     }
+    return testing::AssertionSuccess();
   }
 
-  std::uint16_t require_port(std::string_view key) const
+  [[nodiscard]] std::expected<std::uint16_t, std::string>
+  require_port(std::string_view key) const
   {
-    if (!logs_) {
-      throw std::runtime_error("process log reader is not running");
-    }
+    CHECK_PTR(logs_.get());
     std::lock_guard lock(logs_->mu);
     const std::string marker = std::format("PORT {}=", key);
     const std::size_t pos = logs_->text.find(marker);
     if (pos == std::string::npos) {
-      throw std::runtime_error(
+      return std::unexpected(
           std::format("missing {} in process log: {}", marker, logs_->text));
     }
-    const std::size_t start = pos + marker.size();
-    const std::size_t end = logs_->text.find_first_not_of("0123456789", start);
-    const std::string digits = logs_->text.substr(
-        start, (end == std::string::npos ? logs_->text.size() : end) - start);
-    const std::uint64_t port = std::stoull(digits);
-    if (port == 0 || port > 65535) {
-      throw std::runtime_error(std::format("invalid port in {}", marker));
+    const char *const digits = logs_->text.data() + pos + marker.size();
+    std::uint16_t port = 0;
+    if (std::from_chars(digits, logs_->text.data() + logs_->text.size(), port)
+                .ec != std::errc{} ||
+        port == 0) {
+      return std::unexpected(std::format("invalid port in {}", marker));
     }
-    return static_cast<std::uint16_t>(port);
+    return port;
   }
 
-  int kill_unclean()
+  [[nodiscard]] testing::AssertionResult kill_unclean()
   {
-    if (pid_ <= 0) {
-      throw std::runtime_error("process already reaped");
-    }
+    CHECK_GT(pid_, 0);
     if (kill(pid_, SIGKILL) != 0 && errno != ESRCH) {
-      throw std::runtime_error(errno_message("kill SIGKILL", errno));
+      return testing::AssertionFailure()
+             << errno_message("kill SIGKILL", errno);
     }
-    std::optional<int> status = wait_for_exit(kShutdownTimeout);
-    if (!status.has_value()) {
-      throw std::runtime_error("process did not exit after SIGKILL");
+    const std::expected<int, std::string> status =
+        wait_for_exit(kShutdownTimeout);
+    if (!status) {
+      return testing::AssertionFailure() << status.error();
     }
-    if (!WIFSIGNALED(*status)) {
-      throw std::runtime_error(
-          std::format("process did not die from a signal (status={})",
-                      *status));
+    if (!WIFSIGNALED(*status) || WTERMSIG(*status) != SIGKILL) {
+      return testing::AssertionFailure()
+             << std::format("process did not die from SIGKILL (status={})",
+                            *status);
     }
-    return WTERMSIG(*status);
+    return testing::AssertionSuccess();
   }
 
-  // Waits for the process to exit on its own and returns its exit code.
-  // Throws if it was killed by a signal instead (an abort, say).
-  int
-  wait_for_exit_code(std::chrono::milliseconds timeout = kDefaultStartupTimeout)
+  // Waits for the process to exit on its own with this code. Fails if a signal
+  // killed it instead (an abort, say).
+  [[nodiscard]] testing::AssertionResult exits_with(int code)
   {
-    if (pid_ <= 0) {
-      throw std::runtime_error("process already reaped");
+    CHECK_GT(pid_, 0);
+    const std::expected<int, std::string> status =
+        wait_for_exit(kDefaultStartupTimeout);
+    if (!status) {
+      return testing::AssertionFailure() << status.error();
     }
-    std::optional<int> status = wait_for_exit(timeout);
-    if (!status.has_value()) {
-      throw std::runtime_error("process did not exit");
+    if (!WIFEXITED(*status) || WEXITSTATUS(*status) != code) {
+      return testing::AssertionFailure()
+             << std::format("process did not exit with code {} (status={})",
+                            code, *status);
     }
-    if (!WIFEXITED(*status)) {
-      throw std::runtime_error(
-          std::format("process did not exit normally (status={})", *status));
-    }
-    return WEXITSTATUS(*status);
+    return testing::AssertionSuccess();
   }
 
 private:
@@ -270,7 +271,8 @@ private:
     logs_.reset();
   }
 
-  std::optional<int> wait_for_exit(std::chrono::milliseconds timeout)
+  std::expected<int, std::string>
+  wait_for_exit(std::chrono::milliseconds timeout)
   {
     const auto deadline = std::chrono::steady_clock::now() + timeout;
     for (;;) {
@@ -287,10 +289,10 @@ private:
         if (errno == EINTR) {
           continue;
         }
-        throw std::runtime_error(errno_message("waitpid", errno));
+        return std::unexpected(errno_message("waitpid", errno));
       }
       if (std::chrono::steady_clock::now() >= deadline) {
-        return std::nullopt;
+        return std::unexpected<std::string>("process did not exit in time");
       }
       std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }

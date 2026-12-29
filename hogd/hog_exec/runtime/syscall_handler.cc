@@ -9,7 +9,6 @@
 #include <limits>
 #include <map>
 #include <memory>
-#include <new>
 #include <optional>
 #include <span>
 #include <utility>
@@ -301,33 +300,22 @@ SystemCallHandler::perform_initial_validation()
     }
   }
 
-  // make() allocates proportional to attacker-influenced input (the maps and
-  // each rv32 translation), and this runs inside an x23 coroutine where an
-  // escaping throw is fatal. The old attachment deep copy ran in the ctor
-  // under executor_context's bad_alloc containment; that containment moves
-  // here with the work. Contain bad_alloc only -- allocation-free, so the
-  // handler itself cannot rethrow -- and keep anything else terminating,
-  // since it is a genuine bug.
-  try {
-    std::optional<ContractRejectDiagnostic> rejection;
-    auto [res, gas_consumed] =
-        NewContractSet::make(contracts_to_deploy_, runtime_context_,
-                             config_params(), rejection);
-    if (!res.has_value()) {
-      if (rejection.has_value()) {
-        warn("tx {}: refusing attached contract {}: {}",
-             show_byte_array(get_source_tx_hash()), rejection->contract_index,
-             x23::show(rejection->code));
-        report_contract_rejection(*rejection);
-      }
-      return {res.error(), gas_consumed};
+  std::optional<ContractRejectDiagnostic> rejection;
+  auto [res, gas_consumed] =
+      NewContractSet::make(contracts_to_deploy_, runtime_context_,
+                           config_params(), rejection);
+  if (!res.has_value()) {
+    if (rejection.has_value()) {
+      warn("tx {}: refusing attached contract {}: {}",
+           show_byte_array(get_source_tx_hash()), rejection->contract_index,
+           x23::show(rejection->code));
+      report_contract_rejection(*rejection);
     }
-    newly_created_contracts_ = std::move(*res);
-
-    return {InvokeStatus<void>{}, gas_consumed};
-  } catch (std::bad_alloc const &) {
-    return {InvokeError{InvokeErrorCode::Unrecoverable}, 0};
+    return {res.error(), gas_consumed};
   }
+  newly_created_contracts_ = std::move(*res);
+
+  return {InvokeStatus<void>{}, gas_consumed};
 }
 
 bool
@@ -1257,6 +1245,12 @@ InvocationFrameTrace const *
 SystemCallHandler::get_trace() const
 {
   return invocation_frame_trace_.get();
+}
+
+std::unique_ptr<InvocationFrameTrace>
+SystemCallHandler::extract_trace()
+{
+  return std::move(invocation_frame_trace_);
 }
 
 DbConflictResult const &
@@ -2309,13 +2303,8 @@ SystemCallHandler::retrocausal_queue_consume(StorageKeyContractData const &key,
 
 GasAmount
 SystemCallHandler::peek_native_token_balance_load_gas(
-    ContractAddress const &contract_address)
+    FrameItemKey const &item_key)
 {
-  AddressAndKey addrkey{.address = contract_address,
-                        .key =
-                            StorageKey(StorageKeyType::FreeNativeTokenBalance)};
-  const FrameItemKey item_key = FrameItemKey::from(addrkey);
-
   auto *item_view = invocation_frame_stack_.get_item_view(item_key);
   assert(item_view);
 
@@ -2346,16 +2335,10 @@ SystemCallHandler::native_token_balance_with_add(int128_t base, int128_t add)
 }
 
 x23::MaybeAsync<SystemStatus<StorageRead<int128_t>>>
-SystemCallHandler::get_native_token_balance(
-    ContractAddress const &contract_address)
+SystemCallHandler::get_native_token_balance(FrameItemKey const &item_key)
 {
   using Read = StorageRead<int128_t>;
   using BalanceStatus = SystemStatus<Read>;
-
-  AddressAndKey addrkey{.address = contract_address,
-                        .key =
-                            StorageKey(StorageKeyType::FreeNativeTokenBalance)};
-  const FrameItemKey item_key = FrameItemKey::from(addrkey);
 
   auto *item_view = invocation_frame_stack_.get_item_view(item_key);
   assert(item_view);

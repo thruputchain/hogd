@@ -43,6 +43,7 @@
 #include "transaction.hh"
 #include "types.hh"
 #include "x23/corosync.h"
+#include "x23/serialize.h"
 #include "x23/vec.h"
 #include "x23/x23/async.h"
 
@@ -111,11 +112,16 @@ try_move_native_tokens_to_already_scheduled_group(
 struct WriteNativeTokenAgeRecord {
   db_sched_client_t *client;
 
-  x23::Async<void> operator()(ChunkPosition /*position*/,
-                              ChunkItems<NativeTokenAge> ages) const
+  [[nodiscard]] x23::Async<x23::XdrStatus<void>>
+  operator()(ChunkPosition /*position*/, ChunkItems<NativeTokenAge> ages) const
   {
-    CHECK_EQ(co_await client->dbsched_write_native_token_ages(ages),
-             DbSchedResult::DbSchedResultOK);
+    auto result = co_await DbSched1::try_client{client->__send_call}
+                      .dbsched_write_native_token_ages(ages);
+    if (!result) {
+      co_return result.error();
+    }
+    CHECK_EQ(*result, DbSchedResult::DbSchedResultOK);
+    co_return x23::XdrStatus<void>{};
   }
 };
 
@@ -171,7 +177,10 @@ Scheduler::write_dirty_native_token_ages_to_db()
   ChunkRunSender sender(parts, max_native_token_ages_per_record_,
                         WriteNativeTokenAgeRecord{.client =
                                                       db_sched_client_.get()});
-  co_await sender.send();
+  if (auto status = co_await sender.try_send(); !status) {
+    panic("writing native-token ages to the database failed: {}",
+          status.error());
+  }
 }
 
 void
@@ -761,6 +770,13 @@ Scheduler::add_txs_helper(SignedTransaction &&tx,
         (*tx_ptr)->signed_tx_hash == signed_tx_hash) {
       return false;
     }
+    // When a second signed encoding arrives, start the set with the first
+    // encoding's hash. We add each incoming hash below.
+    if (!(*tx_ptr)->signed_tx_hashes) {
+      auto hashes = std::make_shared<TxValue::SignedHashes>();
+      hashes->insert((*tx_ptr)->signed_tx_hash);
+      (*tx_ptr)->signed_tx_hashes = std::move(hashes);
+    }
     // Swap in the submitted encoding wherever the cached one is held. A
     // pending nomination retains the original encoding, and [reenqueue_txs()]
     // re-reads this cache, so an abandoned nomination restores this encoding.
@@ -783,7 +799,6 @@ Scheduler::add_txs_helper(SignedTransaction &&tx,
     txs_.insert_or_assign(signed_tx_hash, std::move(value));
     return false;
   }
-  (*tx_ptr)->signed_tx_hashes->insert(signed_tx_hash);
   CHECK_PTR(txs_.insert(signed_tx_hash, *tx_ptr).first);
   // [txs_by_body_.find_or_insert()] acquires a lock, so the increment to
   // [tx_cache_size_] happens after the tx is added to the cache from the
@@ -805,6 +820,12 @@ Scheduler::erase_cached_tx(const TransactionHash &tx_hash)
     // anyone accessing the tx in the cache.
     tx_cache_size_.fetch_sub(1, std::memory_order_relaxed);
     CHECK_EQ(txs_by_body_.remove(tx_hash, txs_lock), 1UL);
+  }
+  // No set means we cached only one signed encoding of this transaction.
+  // The [txs_] cache stores its hash as the key for that encoding.
+  if (!tx_value->signed_tx_hashes) {
+    CHECK_EQ(txs_.remove(tx_value->signed_tx_hash), 1UL);
+    return;
   }
   for (const SignedTransactionHash &signed_hash : *tx_value->signed_tx_hashes) {
     CHECK_EQ(txs_.remove(signed_hash), 1UL);

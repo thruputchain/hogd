@@ -13,7 +13,7 @@ llc_migrate()
 {
 #if HAVE_SCHED_SETAFFINITY
   const auto &cpumap = *x23::llc_map;
-  for (int i = 0; i < cpumap.nbuckets(); ++i) {
+  for (unsigned i = 0; i < cpumap.nbuckets(); ++i) {
     if (const auto &s = cpumap.cpuset(i); s.valid())
       if (!s.set_affinity()) {
         int cpuid = x23::cpuid();
@@ -34,7 +34,7 @@ main()
   for (size_t i = 0; i < cpumap.get_map().size(); ++i)
     std::println("CPU {} -> Bucket {}", i, cpumap.get_map()[i]);
 #if HAVE_SCHED_SETAFFINITY
-  for (int i = 0; i < cpumap.nbuckets(); ++i) {
+  for (unsigned i = 0; i < cpumap.nbuckets(); ++i) {
     auto allowed = cpumap.cpuset(i) & *x23::allowed_cpus;
     // auto allowed{*x23::allowed_cpus};
     // allowed &= cpumap.cpuset(i);

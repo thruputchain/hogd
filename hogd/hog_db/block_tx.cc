@@ -1,6 +1,7 @@
 #include "hogd/hog_db/block_tx.h"
 
 #include <cassert>
+#include <cstddef>
 #include <exception>
 #include <mutex>
 #include <optional>
@@ -17,6 +18,7 @@
 #include "hogd/base/worker_pool.h"
 #include "hogd/base/xdr_util.h"
 #include "hogd/crypto/lthash16.h"
+#include "hogd/hog_db/contract_refcount.h"
 #include "hogd/hog_db/db_hash.h"
 #include "hogd/hog_db/hog_db_dao.h"
 #include "hogd/hog_db/hog_types.h"
@@ -191,7 +193,8 @@ BlockTX::unlock(ItemLock &lock, const ItemKey &key, ItemChange &change)
 }
 
 HogDbStatus<int128_t>
-BlockTX::commit_change(ItemLock &lock, const ItemKey &key, ItemChange change)
+BlockTX::commit_change(ItemLock &lock, const ItemKey &key, ItemChange change,
+                       std::vector<const SHA256Hash *> *refcount_bumps)
 {
   // TODO(geoff): In many cases we can evaluate here whether or not the item
   // change commit_change is a no-op.  In such cases, we can avoid acquiring the
@@ -205,6 +208,7 @@ BlockTX::commit_change(ItemLock &lock, const ItemKey &key, ItemChange change)
     return 0;
   }
   LockContext ctx = lock_context(key);
+  ctx.refcount_bumps = refcount_bumps;
   auto r = lock.commit_change(std::move(change), ctx);
 
   // Reject the commit if a sibling invalidated this block. An exclusive RCQ
@@ -221,6 +225,39 @@ BlockTX::commit_change(ItemLock &lock, const ItemKey &key, ItemChange change)
     return HogDbError(HogDbCode::kStaleBlock);
   }
   return r;
+}
+
+HogDbStatus<void>
+BlockTX::bump_contract_refcount(const SHA256Hash &hash) noexcept
+try {
+  auto *refcount = contract_refcounts_.get(hash);
+  if (refcount == nullptr) {
+    // Racing first bumps read the same parent count, and one insert wins.
+    auto base = db_.read_contract_refcount(hash);
+    if (!base) {
+      // Only hog_db writes refcount rows. noexcept, so a throw while panic()
+      // formats terminates rather than reaching the handler below.
+      [&]() noexcept {
+        panic("corrupt contract refcount for code hash {}: {}", hash,
+              base.error());
+      }();
+    }
+    refcount = contract_refcounts_.insert_or_get(hash, *base);
+  }
+  CHECK_PTR(refcount);
+  refcount->add(1);
+  return {};
+} catch (const std::exception &e) {
+  // Inserting a hash's refcount can allocate. Fail as ItemLock::commit_change
+  // does (#2266); if logging throws too, noexcept terminates.
+  try {
+    error("BlockTX::bump_contract_refcount: allocation/internal failure: {}",
+          e.what());
+  } catch (...) {
+    error("BlockTX::bump_contract_refcount: allocation/internal failure "
+          "(detail unavailable under memory pressure)");
+  }
+  return HogDbError{HogDbCode::kInternal};
 }
 
 HogDbStatus<std::optional<x23::BufView>>
@@ -377,6 +414,8 @@ BlockTX::commit(WorkerPool &pool)
         },
         pool);
 
+    contract_refcounts_.clear(pool);
+
     background_commit_worker_.submit_job(block_height_, std::move(key_changes),
                                          std::move(balance_deltas));
   } catch (const std::exception &e) {
@@ -438,37 +477,35 @@ BlockTX::stage_locks(ChangeSet &changes, WorkerPool &pool)
   std::mutex err_lock;
   HogDbStatus<void> status;
 
-  item_locks_.for_each_parallel_among_workers(
-      [&](std::pair<const ItemKey &, ItemLock &> v) {
-        if (!v.second.is_finalized()) {
-          return;
-        }
-        LockContext ctx = lock_context(v.first);
-        auto r = v.second.stage_committed_changes(ctx, changes);
-        if (!r) [[unlikely]] {
-          std::scoped_lock guard(err_lock);
-          status = r;
-        }
-      },
-      pool);
+  auto stage = [&](ItemLock &lock, const ItemKey &key) {
+    if (!lock.is_finalized()) {
+      return;
+    }
+    auto r = lock.stage_committed_changes(lock_context(key), changes);
+    if (!r) [[unlikely]] {
+      std::scoped_lock guard(err_lock);
+      status = r;
+    }
+  };
+  auto stage_item = [&](std::pair<const ItemKey &, ItemLock &> v) {
+    stage(v.second, v.first);
+  };
+  auto stage_balance = [&](std::pair<const Address &, ItemLock &> v) {
+    stage(v.second, make_address_balance_item_key(v.first));
+  };
+  auto stage_refcount =
+      [&](std::pair<const SHA256Hash &, ContractRefcount &> v) {
+        v.second.stage(v.first, changes);
+      };
 
-  if (!status) {
-    return status;
-  }
-
-  addr_balance_locks_.for_each_parallel_among_workers(
-      [&](std::pair<const Address &, ItemLock &> v) {
-        if (!v.second.is_finalized()) {
-          return;
-        }
-        auto r = v.second.stage_committed_changes(
-            lock_context(make_address_balance_item_key(v.first)), changes);
-        if (!r) [[unlikely]] {
-          std::scoped_lock guard(err_lock);
-          status = r;
-        }
-      },
-      pool);
+  // No two maps stage the same key, so their jobs can run together. Each lock
+  // map's scan splits evenly over the workers; the refcount map is small.
+  const size_t n_jobs = pool.worker_count();
+  WorkerPool::JobScope scope(pool);
+  item_locks_.submit_for_each(scope, stage_item, n_jobs);
+  addr_balance_locks_.submit_for_each(scope, stage_balance, n_jobs);
+  contract_refcounts_.submit_for_each(scope, stage_refcount, /*n_jobs=*/1);
+  scope.wait();
 
   return status;
 }

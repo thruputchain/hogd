@@ -237,6 +237,41 @@ EventBlockContext::publish_file(x23::CoroGuard const & /*unused*/,
   }
 }
 
+void
+EventBlockContext::publish_outbound_file(x23::CoroGuard const & /*unused*/,
+                                         SHA256Hash const &hash)
+{
+  auto temp_name = temp_outbound_filename(work_directory_, block_id_);
+  // A crash can leave the temp name linked to a published file, so it is
+  // unlinked rather than written in place; see create_events_file().
+  if (unlink(temp_name.c_str()) != 0 && errno != ENOENT) {
+    panic("failed to unlink stale temp outbound file '{}': {}", temp_name,
+          strerror(errno));
+  }
+  // NOLINTNEXTLINE(misc-include-cleaner)
+  x23::UniqueFd file(
+      open(temp_name.c_str(), O_CREAT | O_EXCL | O_WRONLY, 0666));
+  if (!file) {
+    panic("failed to open outbound file '{}': {}", temp_name, strerror(errno));
+  }
+  const x23::Buf bytes = x23::serialize(outbound_tree_->leaves());
+  if (auto written = x23::fullwrite(file, x23::BufView(bytes)); !written) {
+    panic("failed to write outbound file '{}': {}", temp_name, written.error());
+  }
+  if (fsync(file.get()) != 0) {
+    panic("failed to fsync outbound file '{}': {}", temp_name, strerror(errno));
+  }
+  auto final_name = final_outbound_filename(work_directory_, hash);
+  if (link(temp_name.c_str(), final_name.c_str()) != 0 && errno != EEXIST) {
+    panic("failed to link outbound file '{}' to '{}': {}", temp_name,
+          final_name, strerror(errno));
+  }
+  if (std::remove(temp_name.c_str()) != 0) {
+    panic("failed to remove temp outbound file '{}': {}", temp_name,
+          strerror(errno));
+  }
+}
+
 x23::Detached
 EventBlockContext::flush_buffer_async(std::vector<uint8_t> buf)
 {
@@ -468,6 +503,9 @@ EventBlockContext::finish_file(SHA256Hash const &hash)
   root_hash_ = hash;
   has_root_hash_ = true;
   auto ts4 = x23::fastclock::now();
+  // Before the events file, so that an events file under its final name means
+  // the block's outbound file is there too.
+  publish_outbound_file(g, hash);
   publish_file(g, hash);
   auto ts5 = x23::fastclock::now();
   log_stats.publish_ns = (ts5 - ts4).count();
@@ -583,34 +621,36 @@ EventBlockContext::await_all_executors_closed()
 std::expected<EventBlockPairs, std::string>
 parse_events_file_pairs(std::span<const uint8_t> bytes, std::string_view name)
 {
-  // The file is a flat run of [TxEventLog][ProposedTransaction] pairs with no
-  // count: deserialize_from() reports how much each value consumed, so the run
-  // is walked to the end. It is bounds-checked, so a truncated or corrupt file
-  // throws rather than over-reading.
+  // The file is a flat run of [TxEventLog][ProposedTransaction] pairs.
+  // Each decoder reports how many bytes it consumed.
   EventBlockPairs pairs;
   size_t offset = 0;
   while (offset < bytes.size()) {
     TxEventLog event;
     ProposedTransaction body;
-    try {
-      offset += x23::deserialize_from(&event,
-                                      x23::BufViewEnd(
-                                          x23::BufView(bytes.data() + offset,
-                                                       bytes.size() - offset)));
-      if (offset >= bytes.size()) {
-        return std::unexpected(
-            std::format("events file {} ends with an event log that has no "
-                        "transaction body",
-                        name));
-      }
-      offset += x23::deserialize_from(&body,
-                                      x23::BufViewEnd(
-                                          x23::BufView(bytes.data() + offset,
-                                                       bytes.size() - offset)));
-    } catch (const x23::XdrException &e) {
+    auto used = x23::try_deserialize_from(
+        &event, x23::BufViewEnd(x23::BufView(bytes.data() + offset,
+                                             bytes.size() - offset)));
+    if (!used) [[unlikely]] {
       return std::unexpected(
-          std::format("malformed events file {}: {}", name, e.what()));
+          std::format("malformed events file {}: {}", name, used.error()));
     }
+    offset += *used;
+    if (offset >= bytes.size()) {
+      return std::unexpected(
+          std::format("events file {} ends with an event log that has no "
+                      "transaction body",
+                      name));
+    }
+    used = x23::try_deserialize_from(&body,
+                                     x23::BufViewEnd(
+                                         x23::BufView(bytes.data() + offset,
+                                                      bytes.size() - offset)));
+    if (!used) [[unlikely]] {
+      return std::unexpected(
+          std::format("malformed events file {}: {}", name, used.error()));
+    }
+    offset += *used;
     pairs.event_logs.push_back(std::move(event));
     pairs.tx_bodies.push_back(std::move(body));
   }

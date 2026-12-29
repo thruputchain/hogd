@@ -79,12 +79,8 @@ directories.
 - `storage_reads`: a transaction whose cost is HogDb round trips, not
   compute: `read_keys(seed, count)` reads `count` seed-derived keys one after
   another. Driven by `hogd/hog_exec/bench/makespan_runner.cc`.
-- `itc_erc20_permit`: `itc_erc20` with the `ERC20Permit` interface
-  (`thruput-erc20-permit-if`) implemented on top: the same storage keys,
-  strict updates and events, so it is the RV32 reference the native token's
-  `permit` and `transfer_from_signed` are held byte-identical to. It also
-  invokes `impl_erc165!()` (`thruput-erc165-if`), so it is the reference for
-  the native token's `supports_interface` / `supports_interfaces` answers.
+- `itc_erc20_permit`: RV32 reference for ERC20 and ThruputToken, including
+  mint, permits and interface discovery. Both interfaces share storage.
   Driven by `hogd/hog_exec/runtime/erc20_permit_parity_test.cc`.
 - `simple_wallet_mldsa`: `simple_wallet` (in `integration_test_contracts/`)
   with an ML-DSA-65 owner key: `do_action(signature, invocation_bytes)`

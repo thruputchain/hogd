@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <exception>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <type_traits>
@@ -86,8 +87,9 @@ public:
   }
 
   // Returns true if the value should be destroyed.
+  // NOLINTNEXTLINE(bugprone-exception-escape)
   bool release_reference() noexcept
-  try {
+  {
     // The fast path: Decrease the current threadlocal count by 1.
     // If the threadlocal count is still positive, then shutdown has not yet
     // been initiated.
@@ -134,9 +136,6 @@ public:
         shutdown_pending_refcount_.fetch_sub(1, std::memory_order_acq_rel);
     CHECK(prev > 0);
     return prev == 1;
-  } catch (const std::exception &e) {
-    panic("unhandled exception in PerThreadARC::release_reference: {}",
-          e.what());
   }
 
   // Initiates shutdown of the value.
@@ -293,31 +292,14 @@ private:
 // RAII wrapper on PerThreadARC references.
 // Used to make sure that the PerThreadARC reference is released and never
 // forgotten. Does not trigger release_reference() in the destructor; instead,
-// will debug assert if the reference is not released.
+// ends the process if the reference is not released.
 // (this is so that the release method can return the boolean regarding
 // whether other garbage collection should be triggered.)
 
 template<typename T> class PerThreadARCRef {
 public:
-  explicit PerThreadARCRef(PerThreadARC<T> *arc)
-    : arc_(arc), active_(arc != nullptr)
-  {}
-
-  // copy is disabled
-  PerThreadARCRef(const PerThreadARCRef &other) = delete;
-  PerThreadARCRef &operator=(const PerThreadARCRef &other) = delete;
-
-  // Move constructor
-  PerThreadARCRef(PerThreadARCRef &&other) noexcept
-    : arc_(other.arc_), active_(other.active_)
-  {
-    other.active_ = false;
-  }
-
-  // Move assignment
-  PerThreadARCRef &operator=(PerThreadARCRef &&other) = delete;
-
-  ~PerThreadARCRef() { assert(!active_); }
+  PerThreadARCRef() = default;
+  explicit PerThreadARCRef(PerThreadARC<T> *arc) : arc_(arc) {}
 
   // Pointer-like dereference operators
   T &operator*()
@@ -343,16 +325,24 @@ public:
 
   operator bool() const { return arc_ != nullptr; }
 
+  // Leaves this null.
   bool release_reference()
   {
     assert(arc_);
-    active_ = false;
-    return arc_->release_reference();
+    return arc_.release()->release_reference();
   }
 
 private:
-  PerThreadARC<T> *arc_;
-  bool active_;
+  struct MustRelease {
+    void operator()(PerThreadARC<T> * /*unused*/) const
+    {
+      panic("PerThreadARC reference was never released");
+    }
+  };
+
+  // Does not own the value: the deleter only runs if the reference was never
+  // released.
+  std::unique_ptr<PerThreadARC<T>, MustRelease> arc_;
 };
 
 // A per-thread cache in front of a map of PerThreadARC<T> values that their

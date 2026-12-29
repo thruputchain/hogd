@@ -1,6 +1,6 @@
 # AGENTS.md
 
-This file provides guidance to LLM agents like Codex and Claude Code when working with code in this repository.
+Guidance for coding agents working in `x23/`. The repo-wide rules in the root `AGENTS.md` apply too.
 
 ## What is x23
 
@@ -15,18 +15,7 @@ Requires CMake 3.28+, Flex, Bison, and either GCC 14.2+ or Clang with libc++ 21.
 
 ### macOS development
 
-AppleClang lacks the C++23 support this project needs. Use Homebrew LLVM (`brew install llvm@21 lld@21 bison`). Before building, set up the toolchain. The hogd repo has a convenience script, but the essential env vars are:
-
-```bash
-export PATH="/opt/homebrew/opt/llvm@21/bin:/opt/homebrew/opt/lld@21/bin:/opt/homebrew/opt/bison/bin:$PATH"
-export CC="/opt/homebrew/opt/llvm@21/bin/clang"
-export CXX="/opt/homebrew/opt/llvm@21/bin/clang++"
-export LDFLAGS="-L/opt/homebrew/opt/llvm@21/lib/c++ -L/opt/homebrew/opt/llvm@21/lib"
-export CPPFLAGS="-I/opt/homebrew/opt/llvm@21/include"
-export CMAKE_PREFIX_PATH="/opt/homebrew/opt/llvm@21"
-```
-
-Verify with `clang --version`: you need Homebrew clang (not Apple clang) before running cmake.
+AppleClang lacks the C++23 support this project needs. Run `scripts/macos-setup.sh` once to install the Homebrew toolchain, then `source scripts/macos-env.sh` (both at the hogd root) in each shell before running cmake.
 
 ### Build commands
 
@@ -124,17 +113,11 @@ Correct shutdown sequence (matches production `RpcServer` pattern):
 
 This is a bespoke, handcrafted, performance-critical C++23 codebase. Match the existing style exactly: do not modernize, reformat, or "improve" patterns that are already established. When in doubt, read the surrounding code and do what it does.
 
-### Formatting
-- Return type on its own line for function definitions (K&R style):
-  ```cpp
-  void
-  set_nodelay(BorrowedFd fd, bool on)
-  {
-  ```
-- Opening brace on same line for `if`/`for`/`while`/`switch`/lambdas, own line for function definitions.
-- 2-space indentation. No tabs.
-- `// -*-C++-*-` modeline at top of headers, then blank line, then `#pragma once`.
-- Standard library includes sorted alphabetically, then blank line, then POSIX includes, then blank line, then project includes (`<x23/...>` in headers, `"x23/..."` in .cc files).
+### Headers
+
+`.clang-format` handles layout but not these, so do them by hand:
+- A `// -*-C++-*-` modeline at the top of each header, then a blank line, then `#pragma once`.
+- Include groups in this order, separated by blank lines: standard library, POSIX, project (`<x23/...>` in headers, `"x23/..."` in .cc files). `.clang-format` sorts within a group but does not create the groups.
 
 ### Naming
 - Types: `PascalCase` (`ThreadPool`, `UniqueFd`, `HostPort`)
@@ -165,16 +148,11 @@ Prefer compiler type deduction over explicit template arguments. Getting explici
 
 ### Lint before PR
 
-Format and tidy checks run in CI (the "Tidy" workflow). Run locally before pushing:
+Run these from the hogd root before pushing:
 
 ```bash
-# Format check (dry-run; drop --dry-run to fix in place)
-find x23 tests -name '*.h' -o -name '*.cc' | xargs clang-format-21 --dry-run -Werror
-
-# Tidy (needs compile_commands.json from a build directory)
-find x23 tests -name '*.h' -o -name '*.cc' | \
-  xargs run-clang-tidy -j$(nproc) -use-color -p build \
-    -header-filter='.*' -quiet
+scripts/format.sh -c    # format and banned-words checks; drop -c to fix formatting in place
+scripts/tidy.sh         # clang-tidy and clippy
 ```
 
-Config lives in the repo root: `.clang-format` and `.clang-tidy`. Tidy treats all warnings as errors (`WarningsAsErrors: '*'`). Some pre-existing warnings in test files (e.g. `google-build-using-namespace`, `misc-use-internal-linkage` for test globals) match the established pattern and are not CI failures: CI only runs tidy on `hogd/` sources, not the `x23/` subtree directly.
+`scripts/tidy.sh` covers `hogd/` only, not `x23/`.

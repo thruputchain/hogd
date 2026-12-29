@@ -20,8 +20,10 @@
 #include "hogd/hog_exec/runtime/item/database_proxy.h"
 #include "hogd/hog_exec/runtime/runtime.h"
 #include "hogd/hog_exec/runtime/syscall_handler.h"
+#include "syscall.hh"
 #include "syscall_error.hh"
 #include "transaction.hh"
+#include "transaction_trace.hh"
 #include "types.hh"
 #include "view.hh"
 #include "x23/async.h"
@@ -36,7 +38,7 @@ View::run_view_transaction(StorageSnapshotCache &snapshot_cache,
                            PerTransactionEventServerProxy event_proxy,
                            TransactionViewQuery const &query,
                            RuntimeContext &context,
-                           NondeterministicProposalData ndet)
+                           NondeterministicProposalData ndet, Traces traces)
 {
   ViewingModeCtor ctor{.proposal_data_segment_ = std::move(ndet)};
   SystemCallHandler syscall_handler(snapshot_cache, std::move(proxy),
@@ -45,6 +47,9 @@ View::run_view_transaction(StorageSnapshotCache &snapshot_cache,
                                     query.block_timepoint);
 
   assert(!syscall_handler.is_running());
+  if (traces == Traces::kIncluded) {
+    syscall_handler.enable_tracing();
+  }
 
   if (!query.forwarded_tokens.empty() && !query.parent_address) {
     ExpectedViewResult result(TransactionViewStatus::InvalidInput);
@@ -72,21 +77,28 @@ View::run_view_transaction(StorageSnapshotCache &snapshot_cache,
   // Forwarded tokens arrive serialized; decode them under the chain's depth
   // limit, as MintAuthToken decodes the tokens it mints.
   std::vector<RegisteredAuthToken> forwarded_tokens;
-  try {
-    for (auto const &token : query.forwarded_tokens) {
-      x23::deserialize(
-          &forwarded_tokens.emplace_back(),
-          x23::BufView{token.bytes.data(), token.bytes.size()},
-          size_t{syscall_handler.config_params().max_auth_token_depth});
+  for (auto const &token : query.forwarded_tokens) {
+    if (auto status = x23::try_deserialize(
+            &forwarded_tokens.emplace_back(),
+            x23::BufView{token.bytes.data(), token.bytes.size()},
+            size_t{syscall_handler.config_params().max_auth_token_depth});
+        !status) [[unlikely]] {
+      switch (status.error().code()) {
+      case x23::XdrErrorCode::kTruncated:
+      case x23::XdrErrorCode::kNonCanonical:
+      case x23::XdrErrorCode::kBadDiscriminant:
+      case x23::XdrErrorCode::kLengthExceeded:
+      case x23::XdrErrorCode::kRecursionLimit:
+      case x23::XdrErrorCode::kTrailingData:
+        break;
+      default:
+        co_return ExpectedViewResult{TransactionViewStatus::InternalError};
+      }
+      ExpectedViewResult result(TransactionViewStatus::InvalidInput);
+      result.error_code() =
+          SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput;
+      co_return result;
     }
-  } catch (x23::XdrException const &) {
-    ExpectedViewResult result(TransactionViewStatus::InvalidInput);
-    result.error_code() =
-        SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput;
-    co_return result;
-  } catch (...) {
-    error("unrecoverable: failed to decode forwarded auth tokens");
-    co_return ExpectedViewResult{TransactionViewStatus::InternalError};
   }
 
   // No expiry_height validation here: a token that expired before the current
@@ -123,6 +135,11 @@ View::run_view_transaction(StorageSnapshotCache &snapshot_cache,
     co_return result;
   }
 
+  // The parent frame makes no Invoke syscall, so record one for the
+  // invocation's trace to attach to, as the test FFI does for mock frames.
+  if (traces == Traces::kIncluded && query.parent_address) {
+    syscall_handler.start_syscall_trace(SyscallNo::kInvoke, UINT64_MAX);
+  }
   auto [res, gas_consumed] = co_await syscall_handler.invoke(
       query.invocation.invoked_address,
       sdk_method_id(query.invocation.entrypoint), query.invocation.gas_limit,
@@ -164,6 +181,22 @@ View::run_view_transaction(StorageSnapshotCache &snapshot_cache,
   auto emissions = syscall_handler.extract_most_recent_frame_emissions();
   result.result().events = std::move(emissions.events);
   result.result().outbound_messages = std::move(emissions.outbound_messages);
+  if (traces == Traces::kIncluded) {
+    auto root = syscall_handler.extract_trace();
+    InvocationFrameTrace *trace = root.get();
+    // With a parent frame, the root is the parent's and the invocation's trace
+    // hangs off its Invoke.
+    if (trace != nullptr && query.parent_address) {
+      auto &invoke_outputs = trace->system_calls.back().body.invoke().outputs;
+      trace = invoke_outputs && invoke_outputs->child_trace
+                  ? &*invoke_outputs->child_trace
+                  : nullptr;
+    }
+    if (trace == nullptr) {
+      co_return ExpectedViewResult{TransactionViewStatus::InternalError};
+    }
+    result.result().trace = std::move(*trace);
+  }
   co_return result;
 }
 

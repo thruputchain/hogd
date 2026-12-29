@@ -67,8 +67,10 @@ make_view_database_identifier(std::string const &db_executor_address)
 
 ViewGatewayRpc::ViewGatewayRpc(std::string const &db_executor_address,
                                std::string const &event_host,
-                               std::uint16_t event_exec_port)
-  : db_proxy_(make_view_database_identifier(db_executor_address)),
+                               std::uint16_t event_exec_port,
+                               View::Traces view_traces)
+  : view_traces_(view_traces),
+    db_proxy_(make_view_database_identifier(db_executor_address)),
     event_server_proxy_(x23::HostPort{event_host, event_exec_port})
 {
   refresh_thread_ = std::jthread(
@@ -166,7 +168,8 @@ ViewGatewayRpc::run_batch_attempt(ViewGatewayBatchQuery const &query,
     auto &payload = result.payload();
     TransactionViewResult call_result{.output = std::move(payload.output),
                                       .gas_consumed = payload.gas_consumed,
-                                      .events = std::move(payload.events)};
+                                      .events = std::move(payload.events),
+                                      .trace = std::move(payload.trace)};
     const auto call_bytes = x23::xdr_size(call_result);
     if (call_bytes > response_limit - response_bytes) {
       co_return ViewGatewayBatchResult(
@@ -194,12 +197,12 @@ ViewGatewayRpc::run_batch_with_retries(ViewGatewayBatchQuery const &query,
     if (shutdown_flag_.load(std::memory_order_relaxed)) {
       co_return ViewGatewayBatchResult(Outcome::ViewGatewayBatchInternalError);
     }
-    auto *state = co_await get_current_view_state();
+    auto state = co_await get_current_view_state();
     if (!state) {
       co_return ViewGatewayBatchResult(Outcome::ViewGatewayBatchInternalError);
     }
-    const auto id = state->get().block_id;
-    const auto height = state->get().tip.value.proposal_header.block_height;
+    const auto id = state->block_id;
+    const auto height = state->tip.value.proposal_header.block_height;
     ViewGatewayBatchResult result(Outcome::ViewGatewayBatchInternalError);
     try {
       if (std::chrono::steady_clock::now() >= deadline) {
@@ -211,7 +214,7 @@ ViewGatewayRpc::run_batch_with_retries(ViewGatewayBatchQuery const &query,
                                        .observed = height};
       }
       else {
-        result = co_await run_batch_attempt(query, state->get(), deadline);
+        result = co_await run_batch_attempt(query, *state, deadline);
       }
       if (result.outcome() == Outcome::ViewGatewayBatchAbandoned &&
           attempt + 1 < kMaxViewAttempts &&
@@ -224,7 +227,7 @@ ViewGatewayRpc::run_batch_with_retries(ViewGatewayBatchQuery const &query,
       result.outcome(Outcome::ViewGatewayBatchInternalError);
       warn("viewgateway: batch failed: {}", error.what());
     }
-    if (state->release_reference()) {
+    if (state.release_reference()) {
       co_await gc_view_state(id);
     }
     if (result.outcome() != Outcome::ViewGatewayBatchAbandoned) {
@@ -393,10 +396,10 @@ ViewGatewayRpc::probe_refresh_tip()
 // Holds view_state_lock_ across the HogDb snapshot open/close below, which is
 // exactly why that lock is a CoroLock; every exit goes through
 // reset_and_return.
-x23::Async<PerThreadARC<ViewGatewayRpc::ViewState> *>
+x23::Async<PerThreadARCRef<ViewGatewayRpc::ViewState>>
 ViewGatewayRpc::get_current_view_state()
 {
-  using result_t = PerThreadARC<ViewState> *;
+  using result_t = PerThreadARCRef<ViewState>;
   x23::CoroGuard g;
   co_await g(view_state_lock_);
 
@@ -508,20 +511,20 @@ ViewGatewayRpc::run_view_with_retries(TransactionViewQuery const &query)
       co_return ViewGatewayResult(ViewGatewayOutcome::ViewGatewayInternalError);
     }
 
-    auto *state = co_await get_current_view_state();
+    auto state = co_await get_current_view_state();
     if (!state) {
       co_return ViewGatewayResult(ViewGatewayOutcome::ViewGatewayInternalError);
     }
 
-    BlockID state_block_id = state->get().block_id;
+    BlockID state_block_id = state->block_id;
     ViewGatewayResult result =
-        co_await run_view_attempt(query, state->get().tip, state->get());
+        co_await run_view_attempt(query, state->tip, *state);
     bool const abandoned =
         result.outcome() == ViewGatewayOutcome::ViewGatewayAbandoned;
     // Rotate while still holding the stale state, then release it.
     bool const rotated =
         abandoned && co_await rotate_view_state(state_block_id);
-    if (state->release_reference()) {
+    if (state.release_reference()) {
       co_await gc_view_state(state_block_id);
     }
 
@@ -578,7 +581,7 @@ ViewGatewayRpc::run_view_attempt(TransactionViewQuery const &query,
                                   params),
       PerTransactionEventServerProxy(event_server_proxy_, view_state.block_id,
                                      std::numeric_limits<TransactionID>::max()),
-      query, *context, {});
+      query, *context, {}, view_traces_);
   co_return view_gateway_result_from_raw_view_result(
       tip.value.proposal_header.block_height, std::move(raw));
 }
@@ -595,6 +598,7 @@ view_gateway_result_from_raw_view_result(BlockHeight height,
     result.payload().output = std::move(raw.result().output);
     result.payload().gas_consumed = raw.result().gas_consumed;
     result.payload().events = std::move(raw.result().events);
+    result.payload().trace = std::move(raw.result().trace);
     return result;
   }
   case TransactionViewStatus::InvalidInput:

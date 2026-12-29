@@ -10,7 +10,7 @@ extern "C" {
 // These are checked against release tags in CI
 #define TEST_FFI_VERSION_MAJOR 0
 #define TEST_FFI_VERSION_MINOR 46
-#define TEST_FFI_VERSION_PATCH 0
+#define TEST_FFI_VERSION_PATCH 3
 
 // THREADING CONTRACT
 // ==================
@@ -369,6 +369,8 @@ enum TestFFIErrorCode pop_context();
 
 enum TestFFIErrorCode close_syscall_handler(void *syscall_handler);
 
+// Only a stateless syscall (hog_exec_syscalls.yaml) can be made with no context
+// pushed; nothing is charged for it. Any other is Unrecoverable.
 struct ForeignHostFnResult mock_syscall_entrypoint(int32_t syscall,
                                                    uint64_t arg1, uint64_t arg2,
                                                    uint64_t arg3, uint64_t arg4,

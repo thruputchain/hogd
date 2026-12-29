@@ -95,6 +95,7 @@
 #include <tuple>
 #include <type_traits>
 #include <utility>
+#include <variant>
 
 #include <x23/async.h>
 #include <x23/cleanup.h>
@@ -168,7 +169,9 @@ private:
     msg_set_reply_stat(&err, PROC_UNAVAIL);
     logger_.template log_server<VersMeta>(callmsg);
     logger_.template log_server<VersMeta>(err);
-    return make_record(err);
+    Buf ret;
+    detail::make_error_record_to(&ret, err);
+    return ret;
   }
 
   template<typename ProcMeta> struct ProcHandler {
@@ -186,40 +189,50 @@ private:
     using enum accept_stat;
 
     MaybeAsync<Buf> operator()(BufViewEnd argbytes)
-    try {
+#ifdef __cpp_exceptions
+    try
+#endif
+    {
+      arg_type args;
+      if (auto status = try_deserialize(&args, argbytes); !status)
+        return error(status.error());
+      d_.logger_.template log_server<ProcMeta>(*callmsg_, args);
+      // Argument errors retain callmsg_; handler failures do not. The
+      // reader's call message does not outlive coroutine suspension.
+      callmsg_ = nullptr;
       // NOLINTNEXTLINE(readability-identifier-naming)
       constexpr bool returns_void = std::is_void_v<return_type>;
-      using dispatch_t = decltype(dispatch(argbytes));
+      using dispatch_t = decltype(dispatch(std::move(args)));
       rpc_msg rmsg{.xid = xid_};
       msg_set_reply_stat(&rmsg, SUCCESS);
 
       if constexpr (!is_awaitable<dispatch_t>) {
         if constexpr (returns_void) {
-          dispatch(argbytes);
+          dispatch(std::move(args));
           d_.logger_.template log_server<ProcMeta>(rmsg);
-          return make_record(rmsg);
+          return result(rmsg);
         }
         else {
-          // res outlives make_record, so a reply may borrow bytes it guards.
+          // res outlives serialization, so a reply may borrow bytes it guards.
           static_assert(serializes_like<dispatch_t, return_type>);
-          decltype(auto) res = dispatch(argbytes);
+          decltype(auto) res = dispatch(std::move(args));
           d_.logger_.template log_server<ProcMeta>(rmsg, res);
-          return make_record(rmsg, res);
+          return result(rmsg, res);
         }
       }
       else {
-        auto awaitable = dispatch(argbytes);
+        auto awaitable = dispatch(std::move(args));
         decltype(auto) awaiter = detail::get_awaiter(awaitable);
         if (awaiter.await_ready()) {
           if constexpr (returns_void) {
             awaiter.await_resume();
             d_.logger_.template log_server<ProcMeta>(rmsg);
-            return make_record(rmsg);
+            return result(rmsg);
           }
           else {
             serializes_like<return_type> auto res = awaiter.await_resume();
             d_.logger_.template log_server<ProcMeta>(rmsg, res);
-            return make_record(rmsg, res);
+            return result(rmsg, res);
           }
         }
 
@@ -227,65 +240,56 @@ private:
         // so here we actually need to allocate a new coroutine frame.
         return [](ProcHandler self /* copy *this into coroutine */,
                   auto awaitable) noexcept -> Async<Buf> {
-          try {
+#ifdef __cpp_exceptions
+          try
+#endif
+          {
             rpc_msg rmsg{.xid = self.xid_};
             msg_set_reply_stat(&rmsg, SUCCESS);
             if constexpr (returns_void) {
               co_await awaitable;
               self.d_.logger_.template log_server<ProcMeta>(rmsg);
-              co_return make_record(rmsg);
+              co_return self.result(rmsg);
             }
             else {
               serializes_like<return_type> auto res = co_await awaitable;
               self.d_.logger_.template log_server<ProcMeta>(rmsg, res);
-              co_return make_record(rmsg, res);
+              co_return self.result(rmsg, res);
             }
-          } catch (const std::exception &e) {
-            co_return self.error(e);
           }
+#ifdef __cpp_exceptions
+          catch (const std::exception &e) {
+            co_return self.error(e.what());
+          }
+#endif
         }(*this, std::move(awaitable));
       }
-    } catch (std::exception &e) {
-      return error(e);
     }
+#ifdef __cpp_exceptions
+    catch (std::exception &e) {
+      return error(e.what());
+    }
+#endif
 
-    decltype(auto) dispatch(BufViewEnd argbytes)
+    decltype(auto) dispatch(arg_type &&args)
     {
       return std::apply(
           [&](auto &...ea) {
-            return ProcMeta::dispatch(*d_.impl_, args(argbytes), ea...);
+            return ProcMeta::dispatch(*d_.impl_, std::move(args), ea...);
           },
           d_.ea_);
     }
 
-    arg_type args(BufViewEnd argbytes)
+    Buf result(const rpc_msg &rmsg,
+               const is_xdr_serializable auto &...res) const
     {
-      arg_type args;
-      deserialize(&args, argbytes);
-      d_.logger_.template log_server<ProcMeta>(*callmsg_, args);
-      // callmsg_ non-null is used to detect that an exception was
-      // thrown during deserialization of arguments.  Also, if we
-      // suspend a coroutine, callmsg_ will no longer be valid anyway.
-      callmsg_ = nullptr;
-      return args;
+      Buf ret;
+      if (auto status = try_make_record_to(&ret, rmsg, res...); !status)
+          [[unlikely]]
+        ret = error(status.error());
+      return ret;
     }
-
-    Buf result(const typename ProcMeta::return_wire_type &res) const noexcept
-    {
-      rpc_msg rmsg{.xid = xid_};
-      msg_set_reply_stat(&rmsg, SUCCESS);
-      d_.logger_.template log_server<ProcMeta>(rmsg, res);
-      try {
-        return make_record(rmsg, res);
-      } catch (const std::exception &e) {
-        return error(e);
-      }
-    }
-    Buf result() const noexcept
-    {
-      return reply(typename ProcMeta::return_wire_type{});
-    }
-    Buf error(const std::exception &e) const
+    Buf error(const auto &message) const
     {
       rpc_msg rmsg{.xid = xid_};
       if (callmsg_) {
@@ -293,18 +297,20 @@ private:
         if constexpr (!std::same_as<Logger, RpcNoLogger>) {
           d_.logger_.template log_server<ProcMeta>(*callmsg_);
           d_.logger_.template log_server<ProcMeta>(
-              rmsg, uformat(" deserialization error: {}", e.what()));
+              rmsg, uformat(" deserialization error: {}", message));
         }
       }
       else {
         msg_set_reply_stat(&rmsg, SYSTEM_ERR);
         std::println(stderr, "{}::{}: {}", ProcMeta::version_meta::version_name,
-                     ProcMeta::proc_name, e.what());
+                     ProcMeta::proc_name, message);
         if constexpr (!std::same_as<Logger, RpcNoLogger>)
           d_.logger_.template log_server<ProcMeta>(rmsg,
-                                                   uformat(" {}", e.what()));
+                                                   uformat(" {}", message));
       }
-      return make_record(rmsg);
+      Buf ret;
+      detail::make_error_record_to(&ret, rmsg);
+      return ret;
     }
   };
 };
@@ -429,7 +435,14 @@ protected:
 
   RpcStreamImpl(CoroPoll &cp, UniqueFd fd);
   virtual ~RpcStreamImpl();
-  [[nodiscard]] std::uint32_t gen_call_xid(Awaitable<RecordRef> &);
+  [[nodiscard, gnu::always_inline]] XdrStatus<std::uint32_t>
+  gen_call_xid(Awaitable<RecordRef> &a)
+  {
+    auto cs = cstate_.take();
+    if (ss_.stop_requested()) [[unlikely]]
+      return XdrError{XdrErrorCode::kConnectionClosed};
+    return cs->xidmap_.insert(a);
+  }
   Detached reader(SLOC_DECL0);
   virtual void log_message(std::string msg) = 0;
 
@@ -439,9 +452,11 @@ private:
   };
   MVar<ClientState> cstate_;
 
-  void send_msg(const rpc_msg &msg, const is_xdr_type auto &...x)
+  void send_msg(const rpc_msg &msg)
   {
-    cp_->awrite(fd_, make_record(msg, x...));
+    Buf record;
+    detail::make_error_record_to(&record, msg);
+    cp_->awrite(fd_, std::move(record));
   }
 
   friend class RefCount;
@@ -454,10 +469,6 @@ struct RpcStream : public detail::RpcStreamImpl {
 
   Logger logger_;
   bool reader_running_{false};
-
-  RpcStream(CoroPoll &cp, UniqueFd fd, Logger logger)
-    : super(cp, std::move(fd)), logger_(std::move(logger))
-  {}
 
   struct ClientRef : RefPtr<RpcStream> {
     using super = RefPtr<RpcStream>;
@@ -484,6 +495,17 @@ struct RpcStream : public detail::RpcStreamImpl {
     check_max_message_size(max_message_size);
     go();
     return typename VersMeta::template client<ClientRef>{ClientRef{*this}};
+  }
+
+  template<typename VersMeta>
+  [[nodiscard]] XdrStatus<typename VersMeta::template try_client<ClientRef>>
+  try_client(VersMeta /*unused*/ = {})
+  {
+    if (auto status = try_check_max_message_size(max_message_size); !status)
+      return status.error();
+    go();
+    return XdrStatus<typename VersMeta::template try_client<ClientRef>>{
+        std::in_place, *this};
   }
 
   template<typename Server,
@@ -533,23 +555,33 @@ struct RpcStream : public detail::RpcStreamImpl {
   };
 
   template<typename ProcMeta>
-  Async<typename ProcMeta::return_type>
-  send_call(const is_xdr_serializable auto &...args)
+  Async<XdrStatus<typename ProcMeta::return_type>>
+  try_send_call(const is_xdr_serializable auto &...args)
+  {
+    return try_send_call<ProcMeta>(nullptr, args...);
+  }
+
+  // On kRpcFailed, error_reply receives the rejection header. It must
+  // remain alive until the call completes.
+  template<typename ProcMeta>
+  Async<XdrStatus<typename ProcMeta::return_type>>
+  try_send_call(rpc_msg *error_reply, const is_xdr_serializable auto &...args)
   {
     auto msg = call_msg<ProcMeta>();
-    Buf record = make_record(msg, args...);
+    Buf record;
+    if (auto status = try_make_record_to(&record, msg, args...); !status)
+        [[unlikely]]
+      co_return XdrError{XdrErrorCode::kRecordTooLarge};
 
     if (record.size() - 4 > max_message_size) [[unlikely]]
-      throw XdrBadInput("{}::{}: message size {} exceeds maximum {}",
-                        ProcMeta::version_meta::version_name,
-                        ProcMeta::proc_name, record.size() - 4,
-                        max_message_size);
+      co_return XdrError{XdrErrorCode::kMessageTooLarge};
 
-    // Note we generate the xid after calling make_record just in case
-    // make_record throws because of illegal XDR values (such as an
-    // invalid union discriminant).
+    // Register the call only after serialization succeeds.
     Awaitable<detail::RecordRef> a;
-    putbe(record.data() + 4, msg.xid = gen_call_xid(a));
+    auto xid = gen_call_xid(a);
+    if (!xid) [[unlikely]]
+      co_return xid.error();
+    putbe(record.data() + 4, msg.xid = *xid);
 
     logger_.template log_client<ProcMeta>(msg, std::forward_as_tuple(args...));
     cp_->awrite(fd_, std::move(record));
@@ -557,60 +589,121 @@ struct RpcStream : public detail::RpcStreamImpl {
     // The reply stays in the reader's chunk, which rbuf keeps alive.
     detail::RecordRef rbuf;
     BufView rv;
-    try {
+#ifdef __cpp_exceptions
+    try
+#endif
+    {
       rbuf = co_await a;
-      if (rbuf.empty()) {
-        throw XdrException("RPC connection closed before reply");
-      }
-      rv = rbuf.bytes().subspan(deserialize_from(&msg, rbuf.bytes()));
-    } catch (const XdrBadInput &e) {
-      throw XdrBadInput("{}: {}", ProcMeta::proc_name, e.what());
-    } catch (const std::exception &e) {
-      // Throwing away some information about the exception type here,
-      // but it's more useful to know what function caused the error.
-      throw XdrException("{}: {}", ProcMeta::proc_name, e.what());
+      if (rbuf.empty())
+        co_return XdrError{XdrErrorCode::kConnectionClosed};
+      auto used = try_deserialize_from(&msg, rbuf.bytes());
+      if (!used)
+        co_return used.error();
+      rv = rbuf.bytes().subspan(*used);
     }
+#ifdef __cpp_exceptions
+    catch (const std::exception &e) {
+      logger_.log_client_fail(msg.xid, e.what());
+      co_return XdrError{XdrErrorCode::kSystemError};
+    }
+#endif
 
     if (!rpc_is_success(msg)) {
       logger_.template log_client<ProcMeta>(msg);
-      throw XdrCallFailed(msg, ProcMeta::proc_name);
+      if (error_reply)
+        *error_reply = std::move(msg);
+      co_return XdrError{XdrErrorCode::kRpcFailed};
     }
 
     typename ProcMeta::return_wire_type ret;
-    try {
-      deserialize(&ret, rv);
-    } catch (const XdrException &e) {
-      if constexpr (!std::same_as<Logger, RpcNoLogger>)
-        logger_.template log_client<ProcMeta>(
-            msg, uformat(" deserialization error in {}: {}",
-                         ProcMeta::proc_name, e.what()));
-      throw;
-    } catch (const std::exception &e) {
-      // A non-XdrException here (notably std::bad_alloc from decoding a reply
-      // that contains an unbounded vector of zero-wire-size elements) is
-      // surfaced as an XdrException, the same way the reply-header decode above
-      // wraps non-XDR failures, so it can't escape as an unexpected type.
-      if constexpr (!std::same_as<Logger, RpcNoLogger>)
-        logger_.template log_client<ProcMeta>(
-            msg, uformat(" deserialization error in {}: {}",
-                         ProcMeta::proc_name, e.what()));
-      throw XdrException("{}: {}", ProcMeta::proc_name, e.what());
+#ifdef __cpp_exceptions
+    try
+#endif
+    {
+      if (auto status = try_deserialize(&ret, rv); !status) {
+        if constexpr (!std::same_as<Logger, RpcNoLogger>)
+          logger_.template log_client<ProcMeta>(
+              msg, uformat(" deserialization error in {}: {}",
+                           ProcMeta::proc_name, status.error()));
+        co_return status.error();
+      }
     }
+#ifdef __cpp_exceptions
+    catch (const std::exception &e) {
+      // Match reply-header decoding when storage allocation fails.
+      if constexpr (!std::same_as<Logger, RpcNoLogger>)
+        logger_.template log_client<ProcMeta>(
+            msg, uformat(" deserialization error in {}: {}",
+                         ProcMeta::proc_name, e.what()));
+      co_return XdrError{XdrErrorCode::kSystemError};
+    }
+#endif
 
     logger_.template log_client<ProcMeta>(msg, ret);
     if constexpr (std::is_void_v<typename ProcMeta::return_type>)
-      co_return;
+      co_return XdrStatus<void>{};
     else
       co_return ret;
   }
 
+  template<typename ProcMeta>
+  Async<typename ProcMeta::return_type>
+  send_call(const is_xdr_serializable auto &...args)
+  {
+    rpc_msg error_reply;
+    auto result = co_await try_send_call<ProcMeta>(&error_reply, args...);
+    if (!result) [[unlikely]] {
+      auto error = result.error();
+      switch (error.code()) {
+      case XdrErrorCode::kRecordTooLarge:
+        X23_THROW_OR_ABORT(
+            XdrLengthError("{}: {}", ProcMeta::proc_name, error));
+      case XdrErrorCode::kMessageTooLarge:
+        X23_THROW_OR_ABORT(XdrBadInput("{}: {}", ProcMeta::proc_name, error));
+      case XdrErrorCode::kRpcFailed:
+        X23_THROW_OR_ABORT(
+            XdrCallFailed(std::move(error_reply), ProcMeta::proc_name));
+      case XdrErrorCode::kConnectionClosed:
+      case XdrErrorCode::kSystemError:
+        X23_THROW_OR_ABORT(XdrException("{}: {}", ProcMeta::proc_name, error));
+      case XdrErrorCode::kRecursionLimit:
+        X23_THROW_OR_ABORT(
+            XdrBadInput("x23::Deserializer: exceeded recursion limit of {}",
+                        deserialization_recursion_limit));
+      default:
+        X23_THROW_OR_ABORT(XdrBadInput("x23::Deserializer: {}", error));
+      }
+    }
+    if constexpr (std::is_void_v<typename ProcMeta::return_type>)
+      co_return;
+    else
+      co_return *std::move(result);
+  }
+
+  [[nodiscard]] static std::expected<Configurator, Errno>
+  try_make(CoroPoll &cp, UniqueFd fd, Logger logger = {})
+  {
+    if (auto err = try_set_nonblock(fd))
+      return std::unexpected{err};
+    return std::expected<Configurator, Errno>{
+        std::in_place, *new RpcStream(cp, std::move(fd), std::move(logger))};
+  }
+
   static Configurator make(CoroPoll &cp, UniqueFd fd, Logger logger = {})
   {
-    return *new RpcStream(cp, std::move(fd), std::move(logger));
+    auto result = try_make(cp, std::move(fd), std::move(logger));
+    if (!result)
+      result.error().raise("RpcStream::make");
+    return *std::move(result);
   }
 
   // NOLINTNEXTLINE(portability-template-virtual-member-function)
   void log_message(std::string msg) override { logger_.log_message("{}", msg); }
+
+private:
+  RpcStream(CoroPoll &cp, UniqueFd fd, Logger logger)
+    : super(cp, std::move(fd)), logger_(std::move(logger))
+  {}
 };
 
 // The return type of RpcStream<Logger>::client<VersMeta>, for
@@ -635,9 +728,21 @@ struct RpcMulticlient : RefCount,
     return typename VersMeta::template client<ClientRef>{ClientRef{*this}};
   }
 
+  template<typename VersMeta> auto try_client(VersMeta /*unused*/ = {})
+  {
+    return typename VersMeta::template try_client<ClientRef>{ClientRef{*this}};
+  }
+
+  template<typename ProcMeta>
+  Async<XdrStatus<typename ProcMeta::return_type>>
+  try_send_call(const is_xdr_serializable auto &...args)
+  {
+    return this->lookup()->template try_send_call<ProcMeta>(args...);
+  }
+
   template<typename ProcMeta>
   Async<typename ProcMeta::return_type>
-  send_call(const is_xdr_type auto &...args)
+  send_call(const is_xdr_serializable auto &...args)
   {
     return this->lookup()->template send_call<ProcMeta>(args...);
   }
@@ -647,30 +752,43 @@ struct RpcMulticlient : RefCount,
                         int logfd = RpcLogger::default_logfd,
                         size_t max_message_size = default_max_message_size)
   {
-    return *new RpcMulticlient(cp, ss, map, logfd, max_message_size);
+    auto result = try_make(cp, ss, map, logfd, max_message_size);
+    if (!result)
+      result.error().raise("RpcMulticlient::make({})", HostPort(ss));
+    return *std::move(result);
+  }
+
+  [[nodiscard]] static std::expected<ClientRef, Errno>
+  try_make(CoroPoll &cp, const struct sockaddr_storage &ss,
+           const CpuMap &map = *llc_map, int logfd = RpcLogger::default_logfd,
+           size_t max_message_size = default_max_message_size)
+  {
+    if (!try_check_max_message_size(max_message_size))
+      return Errno{EINVAL};
+    ClientRef ret = *new RpcMulticlient(map);
+    auto status = ret->try_populate(
+        [&](const CpuSet & /*unused*/)
+            -> std::expected<typename super2::value_type, Errno> {
+          auto conn = tcpconnect(ss);
+          if (!conn)
+            return conn.error();
+          auto logger = RpcLogger::try_make<Logger>(conn->get(), logfd);
+          if (!logger)
+            return logger.error();
+          auto config = RpcStream<Logger>::try_make(cp, *std::move(conn),
+                                                    *std::move(logger));
+          if (!config)
+            return config.error();
+          (*config)->max_message_size = max_message_size;
+          return **config;
+        });
+    if (!status)
+      return status.error();
+    return ret;
   }
 
 protected:
-  RpcMulticlient(CoroPoll &cp, const struct sockaddr_storage &ss,
-                 const CpuMap &map, int logfd, size_t max_message_size)
-    : super2(map)
-  {
-    super2::populate(
-        [&cp, &ss, logfd, max_message_size](
-            const CpuSet & /*unused*/) -> RpcStream<Logger>::ClientRef {
-          auto conn = tcpconnect(ss);
-          if (!conn)
-            conn.error().raise("connect({})", HostPort(ss));
-          UniqueFd fd = std::move(*conn);
-          int socketfd = fd.get();
-          typename super2::value_type stream =
-              *new RpcStream<Logger>(cp, std::move(fd),
-                                     Logger{socketfd, logfd});
-          stream->max_message_size = max_message_size;
-          stream->go();
-          return stream;
-        });
-  }
+  explicit RpcMulticlient(const CpuMap &map) : super2(map) {}
 };
 
 // Create an RPC Stream attached to a file descriptor.  Returns a
@@ -708,10 +826,17 @@ start_listening(CoroPoll &cp, UniqueFd &lfd, auto cb)
    cb = std::move(cb)](this auto /*copy*/) -> Detached {
     Defer _resetfd{[&lfd, &cp] { cp.reset(lfd); }};
     while (auto c = co_await (cp.accept(lfd))) {
-      server_trace().with_logger(*c, [&](auto logger) {
-        std::invoke(cb, RpcStream<decltype(logger)>::make(cp, UniqueFd{*c},
-                                                          std::move(logger)));
+      UniqueFd fd{*c};
+      auto err = server_trace().try_with_logger(fd, [&](auto logger) -> Errno {
+        auto stream = RpcStream<decltype(logger)>::try_make(cp, std::move(fd),
+                                                            std::move(logger));
+        if (!stream)
+          return stream.error();
+        std::invoke(cb, *std::move(stream));
+        return 0;
       });
+      if (err) [[unlikely]]
+        debug("start_listening: {}", err);
     }
   }();
 }
@@ -733,19 +858,94 @@ start_listening(CoroPoll &cp, UniqueFd &lfd, auto cb)
 //   // ...
 //   // later on to shut down server
 //   cp.poison(fd);
-std::pair<uint16_t, BorrowedFd>
-tcp_rpc_server(CoroPoll &cp, uint16_t port, auto cb, int backlog = -1)
+[[nodiscard]] std::expected<std::pair<uint16_t, BorrowedFd>, Errno>
+try_tcp_rpc_server(CoroPoll &cp, uint16_t port, auto cb, int backlog = -1)
     requires std::invocable<decltype(cb), RpcStream<RpcNoLogger>::Configurator>
 {
   if (backlog < 0)
     backlog = 5 + cp.pool_.nthreads_;
-  auto lfd = tcplisten(port, backlog);
-  int rawfd = lfd.get();
-  if (port == 0)
-    port = get_port(local_addr(lfd));
-
-  start_listening(cp, lfd, std::move(cb));
+  auto lfd = try_tcplisten(port, backlog);
+  if (!lfd)
+    return lfd.error();
+  if (port == 0) {
+    sockaddr_storage bound;
+    if (auto err = try_local_addr_to(&bound, *lfd))
+      return err;
+    auto actual = try_get_port(bound);
+    if (!actual)
+      return actual.error();
+    port = *actual;
+  }
+  BorrowedFd rawfd = *lfd;
+  start_listening(cp, *lfd, std::move(cb));
   return std::pair{port, rawfd};
+}
+
+[[nodiscard]] std::expected<std::pair<uint16_t, BorrowedFd>, Errno>
+try_tcp_rpc_server(CoroPoll &cp, const sockaddr_storage &bind_addr, auto cb,
+                   int backlog = -1)
+    requires std::invocable<decltype(cb), RpcStream<RpcNoLogger>::Configurator>
+{
+  if (backlog < 0)
+    backlog = 5 + cp.pool_.nthreads_;
+  auto lfd = try_tcplisten(bind_addr, backlog);
+  if (!lfd)
+    return lfd.error();
+  sockaddr_storage bound;
+  if (auto err = try_local_addr_to(&bound, *lfd))
+    return err;
+  auto port = try_get_port(bound);
+  if (!port)
+    return port.error();
+  BorrowedFd rawfd = *lfd;
+  start_listening(cp, *lfd, std::move(cb));
+  return std::pair{*port, rawfd};
+}
+
+// Returns setup errors, otherwise waits until the listener stops.
+[[nodiscard]] Errno
+try_tcp_rpc_server_wait(CoroPoll &cp, uint16_t port, auto cb, int backlog = -1)
+    requires std::invocable<decltype(cb), RpcStream<RpcNoLogger>::Configurator>
+{
+  DestroyInhibit di;
+  auto result = try_tcp_rpc_server(
+      cp, port,
+      [cb = std::move(cb), _di = RefPtr(di)](auto configurator) {
+        std::invoke(cb, std::move(configurator));
+      },
+      backlog);
+  if (!result)
+    return result.error();
+  di.destroy_wait();
+  return 0;
+}
+
+[[nodiscard]] Errno
+try_tcp_rpc_server_wait(CoroPoll &cp, const sockaddr_storage &bind_addr,
+                        auto cb, int backlog = -1)
+    requires std::invocable<decltype(cb), RpcStream<RpcNoLogger>::Configurator>
+{
+  DestroyInhibit di;
+  auto result = try_tcp_rpc_server(
+      cp, bind_addr,
+      [cb = std::move(cb), _di = RefPtr(di)](auto configurator) {
+        std::invoke(cb, std::move(configurator));
+      },
+      backlog);
+  if (!result)
+    return result.error();
+  di.destroy_wait();
+  return 0;
+}
+
+std::pair<uint16_t, BorrowedFd>
+tcp_rpc_server(CoroPoll &cp, uint16_t port, auto cb, int backlog = -1)
+    requires std::invocable<decltype(cb), RpcStream<RpcNoLogger>::Configurator>
+{
+  auto result = try_tcp_rpc_server(cp, port, std::move(cb), backlog);
+  if (!result)
+    result.error().raise("tcp_rpc_server");
+  return *result;
 }
 
 std::pair<uint16_t, BorrowedFd>
@@ -753,30 +953,19 @@ tcp_rpc_server(CoroPoll &cp, const sockaddr_storage &bind_addr, auto cb,
                int backlog = -1)
     requires std::invocable<decltype(cb), RpcStream<RpcNoLogger>::Configurator>
 {
-  if (backlog < 0)
-    backlog = 5 + cp.pool_.nthreads_;
-  auto lfd = tcplisten(bind_addr, backlog);
-  int rawfd = lfd.get();
-  uint16_t port = get_port(local_addr(lfd));
-
-  start_listening(cp, lfd, std::move(cb));
-  return std::pair{port, rawfd};
+  auto result = try_tcp_rpc_server(cp, bind_addr, std::move(cb), backlog);
+  if (!result)
+    result.error().raise("tcp_rpc_server");
+  return *result;
 }
 
-// Similar to tcp_rpc_server, but doesn't return unless/until accept
-// returns an error or the CoroPoll is destroyed.
+// Similar to tcp_rpc_server, but waits until the listener stops.
 void
 tcp_rpc_server_wait(CoroPoll &cp, uint16_t port, auto cb, int backlog = -1)
     requires std::invocable<decltype(cb), RpcStream<RpcNoLogger>::Configurator>
 {
-  DestroyInhibit di;
-  tcp_rpc_server(
-      cp, port,
-      [cb = std::move(cb), _di = RefPtr(di)](auto configurator) {
-        std::invoke(cb, std::move(configurator));
-      },
-      backlog);
-  di.destroy_wait();
+  if (auto err = try_tcp_rpc_server_wait(cp, port, std::move(cb), backlog))
+    err.raise("tcp_rpc_server_wait");
 }
 
 void
@@ -784,14 +973,8 @@ tcp_rpc_server_wait(CoroPoll &cp, const sockaddr_storage &bind_addr, auto cb,
                     int backlog = -1)
     requires std::invocable<decltype(cb), RpcStream<RpcNoLogger>::Configurator>
 {
-  DestroyInhibit di;
-  tcp_rpc_server(
-      cp, bind_addr,
-      [cb = std::move(cb), _di = RefPtr(di)](auto configurator) {
-        std::invoke(cb, std::move(configurator));
-      },
-      backlog);
-  di.destroy_wait();
+  if (auto err = try_tcp_rpc_server_wait(cp, bind_addr, std::move(cb), backlog))
+    err.raise("tcp_rpc_server_wait");
 }
 
 } // namespace x23

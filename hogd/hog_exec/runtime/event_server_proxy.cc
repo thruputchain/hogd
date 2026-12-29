@@ -72,8 +72,14 @@ EventServerProxy::open_block(BlockID block_id)
 x23::Async<SystemStatus<void>>
 EventServerProxy::close_block(BlockID block_id)
 {
-  auto r = co_await client_.eventexecutor_close_block(block_id);
-  co_return rpc_status("close_block", r);
+  auto r = co_await EventExecutor1::try_client{client_.__send_call}
+               .eventexecutor_close_block(block_id);
+  if (!r) [[unlikely]] {
+    error("Unrecoverable: close_block failed before an RPC status: {}",
+          r.error());
+    co_return SystemStatus<void>{SystemError{SystemErrorCode::Unrecoverable}};
+  }
+  co_return rpc_status("close_block", *r);
 }
 
 x23::Async<SystemStatus<void>>

@@ -30,6 +30,7 @@
 #include "hogd/base/rpc_server.h"
 #include "hogd/base/test.h"
 #include "hogd/base/xdr_util.h"
+#include "hogd/container/merkle/outbound_tree.h"
 #include "hogd/crypto/crypto.h"
 #include "hogd/hog_event/indexer_outbox.h"
 #include "hogd/hog_event/rpc_context.h"
@@ -104,12 +105,14 @@ make_proposal_txs(const ProposedTransactionBatch &bodies)
     nondeterministic_data.push_back(body.nondeterministic_proposal_data);
   }
   ProposalTxs proposal_txs;
-  append_to_parallel_batch(x23::span<const SignedTransactionHash>(
-                               signed_hashes),
-                           proposal_txs.signed_hash)();
-  append_to_parallel_batch(x23::span<const NondeterministicProposalData>(
-                               nondeterministic_data),
-                           proposal_txs.nondeterministic_data)();
+  CHECK(append_to_parallel_batch(x23::span<const SignedTransactionHash>(
+                                     signed_hashes),
+                                 proposal_txs.signed_hash)()
+            .has_value());
+  CHECK(append_to_parallel_batch(x23::span<const NondeterministicProposalData>(
+                                     nondeterministic_data),
+                                 proposal_txs.nondeterministic_data)()
+            .has_value());
   return proposal_txs;
 }
 
@@ -123,6 +126,7 @@ make_consensus_value(BlockHeight height, SHA256Hash event_root,
   auto txs_root = compute_indexer_txs_root(proposal_bodies);
   CHECK(txs_root.has_value());
   value.proposal_header.txs_hash = *txs_root;
+  value.proposal_header.outbound_hash = OutboundTree().root_hash(1);
   value.proposal_txs_hash =
       proposal_txs_compatibility_hash(make_proposal_txs(proposal_bodies));
   return value;
@@ -244,6 +248,7 @@ make_first_outbox_block()
   auto txs_root = compute_indexer_txs_root(/*tx_bodies=*/{});
   CHECK(txs_root.has_value());
   value.proposal_header.txs_hash = *txs_root;
+  value.proposal_header.outbound_hash = OutboundTree().root_hash(1);
   value.proposal_txs_hash = proposal_txs_compatibility_hash(proposal);
   IndexerCommittedBlockPayload payload{
       .format_version = kIndexerOutboxFormatVersion,

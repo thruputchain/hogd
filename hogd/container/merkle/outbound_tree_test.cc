@@ -120,6 +120,11 @@ expect_tree_holds(const OutboundTree &tree,
   const SHA256Hash root = reference_root(expected);
   EXPECT_EQ(tree.root_hash(/*num_threads=*/1), root);
   EXPECT_EQ(tree.root_hash(kNumThreads), root);
+  OutboundMessageBatch leaves;
+  for (const OutboundMessage &message : expected) {
+    leaves.push_back(message);
+  }
+  EXPECT_EQ(tree.leaves(), leaves);
 }
 
 // Runs func(thread_index) on num_threads threads that all start together.

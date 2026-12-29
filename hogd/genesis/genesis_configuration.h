@@ -114,9 +114,8 @@ DeployedContractHash native_default_wallet_hash();
 // to build() the same way it picks its own root contract.
 NetworkConfig stock_network_config();
 
-// Visit only the records required to execute the height-1 root ceremony.
-// Economic state (supply, balances, and replay metadata) is created lazily by
-// ordinary transaction execution.
+// Visit the contract code, deployments and auth data installed at height 0.
+// The database also initializes the root's zero balance and native-token age.
 void visit_genesis_execution_prerequisites(
     GenesisConfiguration const &config,
     std::function<void(std::shared_ptr<const Contract>)> const &visit_contract,

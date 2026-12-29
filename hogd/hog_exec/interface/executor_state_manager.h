@@ -35,7 +35,7 @@ public:
   // This acquires a reference to the executor context, if the returned value is
   // not null. The caller must eventually release the reference and, if
   // appropriate, call gc_executor_context().
-  PerThreadARC<ExecutorContext> *get_executor_context(BlockID block_id);
+  PerThreadARCRef<ExecutorContext> get_executor_context(BlockID block_id);
 
   // Return ExecResultOK if successful, or ExecResultSystemError if the open
   // fails. Each block is opened once; a second open panics.
@@ -61,7 +61,7 @@ private:
   x23::Async<ExecResult> open_block(BlockID block_id, ExecutionMode mode,
                                     BlockExecutionContext block_execution);
 
-  PerThreadARC<ExecutorContext> *get_executor_context_slow(BlockID block_id);
+  PerThreadARCRef<ExecutorContext> get_executor_context_slow(BlockID block_id);
 
   // Resets the cache, freeing each entry the block loaded, and keeps it for a
   // later block. Must not run under active_blocks_lock_.
@@ -107,7 +107,7 @@ private:
   EventServerProxy event_server_proxy_;
 };
 
-inline PerThreadARC<ExecutorContext> *
+inline PerThreadARCRef<ExecutorContext>
 ExecutorStateManager::get_executor_context(BlockID block_id)
 {
   if (auto cached =
@@ -116,7 +116,7 @@ ExecutorStateManager::get_executor_context(BlockID block_id)
                                  return ctx.try_acquire_reference() ? &ctx
                                                                     : nullptr;
                                })) {
-    return *cached;
+    return PerThreadARCRef<ExecutorContext>(*cached);
   }
   return get_executor_context_slow(block_id);
 }

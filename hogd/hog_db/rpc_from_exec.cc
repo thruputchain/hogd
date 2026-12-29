@@ -461,10 +461,10 @@ HogDbExecutorRpc::get_snapshot_item(BlockID block, AddressAndKey const &addrkey)
     case kRetrocausalQueue:
     {
       out.type(StorageItemType::kItemTypeRetrocausalQueue);
-      try {
-        x23::deserialize(&out.metadata(), x23::BufViewEnd(item->value));
-      } catch (x23::XdrException &e) {
-        error("failed to deserialize rcq metadata: {}", e.what());
+      if (auto decoded = x23::try_deserialize(&out.metadata(),
+                                              x23::BufViewEnd(item->value));
+          !decoded) [[unlikely]] {
+        error("failed to deserialize rcq metadata: {}", decoded.error());
         return Reply(to_rpc_error(HogDbError(HogDbCode::kInternal)));
       }
       break;

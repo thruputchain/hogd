@@ -43,6 +43,13 @@ either `g++ -std=c++23` or `clang++ -std=c++23 -stdlib=libc++
 -fexperimental-library`.  (It does not work to use `clang++` with
 GCC's `libstdc++` or `g++` with LLVM's `libc++`.)
 
+Build libx23 and every translation unit using its headers with the same
+exception mode. Mixing modes within one binary is unsupported because shared
+inline definitions differ. Setup constructors and convenience wrappers,
+including RPC `client()` calls, throw on failure with exceptions enabled and
+panic otherwise. Use checked APIs for recoverable errors, including
+serialization and `try_client()` RPC calls.
+
 ### Test coverage
 
 Use Clang with matching `llvm-cov` and `llvm-profdata` tools to build
