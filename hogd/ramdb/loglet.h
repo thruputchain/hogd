@@ -388,7 +388,7 @@ public:
   // attempts to free loglets have failed.
   Loglet *alloc(LogletMode mode, bool use_reserved = false);
   // free frees a loglet, allowing it to be reused.
-  void free(Loglet *ll) noexcept;
+  void free(Loglet *ll);
   // print_stats prints loglet memory usage statistics, at most once a minute
   // unless force is set (after compaction, which changes them materially).
   void print_stats(bool force = false) const;
@@ -497,12 +497,14 @@ public:
   UniqueLoglet(LogletAllocator &allocator, Loglet *ll)
     : allocator_(&allocator), ll_(ll)
   {}
+  // NOLINTNEXTLINE(bugprone-exception-escape)
   ~UniqueLoglet() { reset(); }
 
   // Enable move and disable copy.
   UniqueLoglet(UniqueLoglet &&ul) noexcept
     : allocator_(ul.allocator_), ll_(std::exchange(ul.ll_, nullptr))
   {}
+  // NOLINTNEXTLINE(bugprone-exception-escape)
   UniqueLoglet &operator=(UniqueLoglet &&ul) noexcept
   {
     if (this == &ul)
@@ -527,7 +529,7 @@ public:
 
   Loglet *release() noexcept { return std::exchange(ll_, nullptr); }
 
-  void reset(Loglet *ptr = nullptr) noexcept
+  void reset(Loglet *ptr = nullptr)
   {
     if (ll_)
       allocator_->free(ll_);

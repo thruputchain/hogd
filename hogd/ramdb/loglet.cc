@@ -224,8 +224,7 @@ LogletAllocator::alloc(LogletMode mode, bool use_reserved)
 }
 
 void
-// NOLINTNEXTLINE(bugprone-exception-escape)
-LogletAllocator::free(Loglet *ll) noexcept
+LogletAllocator::free(Loglet *ll)
 {
   // reset the loglet to empty.
   ll->reset();
@@ -234,7 +233,7 @@ LogletAllocator::free(Loglet *ll) noexcept
   {
     std::lock_guard guard(lock_);
     oom_ = false;
-    // Never allocates: free_loglets_ started out holding every loglet.
+    assert(free_loglets_.size() < free_loglets_.capacity());
     free_loglets_.push_back(ll);
     if (free_loglets_.size() > static_cast<size_t>(reserved_count_))
       alloc_cv_.notify_one();
