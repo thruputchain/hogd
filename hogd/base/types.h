@@ -41,25 +41,29 @@ static_assert(
       auto one = std::bit_cast<B16>(int128_t{1});
       if (one.b[0] != 1)
         return false;
-      for (int i = 1; i < 16; ++i)
+      for (int i = 1; i < 16; ++i) {
         if (one.b[i] != 0)
           return false;
+      }
       // two's complement: -1 is all-bits-set
       auto neg1 = std::bit_cast<B16>(int128_t{-1});
       // NOLINTNEXTLINE(modernize-loop-convert)
-      for (int i = 0; i < 16; ++i)
+      for (int i = 0; i < 16; ++i) {
         if (neg1.b[i] != 0xFF)
           return false;
+      }
       // high limb occupies bytes [8,15]
       auto high1 = std::bit_cast<B16>(int128_t{1} << 64);
       if (high1.b[8] != 1)
         return false;
-      for (int i = 0; i < 8; ++i)
+      for (int i = 0; i < 8; ++i) {
         if (high1.b[i] != 0)
           return false;
-      for (int i = 9; i < 16; ++i)
+      }
+      for (int i = 9; i < 16; ++i) {
         if (high1.b[i] != 0)
           return false;
+      }
       return true;
     }(),
     "int128_t must be little-endian two's complement");

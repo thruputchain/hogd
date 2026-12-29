@@ -59,7 +59,7 @@ TEST(Detached, MoveTransfersOwnership)
     Detached d2 = std::move(d);
     EXPECT_EQ(count.load(std::memory_order_relaxed), 0);
 
-    // Destroy d2 — this should resume the body.
+    // Destroy d2; this should resume the body.
     {
       Detached sink = std::move(d2);
     }
@@ -80,10 +80,10 @@ TEST(Detached, DeferredStart)
       co_return;
     }(phase);
 
-    // Coroutine suspended at initial_suspend — body hasn't run.
+    // Coroutine suspended at initial_suspend: body hasn't run.
     EXPECT_EQ(phase.load(std::memory_order_relaxed), 0);
 
-    // Explicitly destroy — body runs now.
+    // Explicitly destroy; body runs now.
     {
       Detached sink = std::move(d);
     }
@@ -271,7 +271,7 @@ TEST(AsyncCallback, VoidCompletionRacesTheRamp)
   }
 }
 
-// Multiple suspend points per coroutine — parameters intact after each.
+// Multiple suspend points per coroutine: parameters intact after each.
 TEST(Detached, MultipleSuspendPoints)
 {
   [] -> Async<void> {

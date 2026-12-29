@@ -14,6 +14,9 @@ class View {
 public:
   View() = delete;
 
+  // Whether an Ok result carries the trace of query.invocation's frame.
+  enum class Traces { kOmitted, kIncluded };
+
   // The syscalls the view runs read tip-derived values (executing height,
   // network hash, configuration parameters) off `snapshot_cache`, whose tip
   // the caller must have loaded or seeded before calling this. The block
@@ -24,7 +27,7 @@ public:
       StorageSnapshotCache &snapshot_cache, PerTransactionDatabaseProxy proxy,
       PerTransactionEventServerProxy event_proxy,
       TransactionViewQuery const &query, RuntimeContext &context,
-      NondeterministicProposalData ndet);
+      NondeterministicProposalData ndet, Traces traces);
 };
 
 } // namespace hogd

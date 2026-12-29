@@ -2,17 +2,13 @@
 
 #pragma once
 
-#include <format>
-#include <string>
+#include <array>
+#include <charconv>
+#include <cstddef>
+#include <string_view>
+#include <utility>
 
 namespace hogd {
-
-namespace detail {
-
-inline constexpr int kColorOffset = 30;
-inline constexpr int kBackgroundOffset = 40;
-
-} // namespace detail
 
 enum class Color {
   kBlack = 0,
@@ -40,39 +36,62 @@ enum class Style {
   kUnderline = 4,
 };
 
-// ansi_color returns an ansi code that sets a style.
-constexpr std::string
-ansi_color(Style style)
-{
-  auto style_n = static_cast<int>(style);
-  return std::format("\e[{}m", style_n);
-}
+// AnsiColor builds ANSI escape codes at compile time.
+class AnsiColor {
+public:
+  AnsiColor() = delete;
 
-// ansi_color returns an ansi code that sets a style and foreground color.
-constexpr std::string
-ansi_color(Style style, Color fg)
-{
-  auto style_n = static_cast<int>(style);
-  auto fg_n = static_cast<int>(fg) + detail::kColorOffset;
-  return std::format("\e[{};{}m", style_n, fg_n);
-}
+  // color returns an ansi code that sets a style.
+  template<Style S> static constexpr std::string_view color()
+  {
+    return code<static_cast<int>(S)>();
+  }
 
-// ansi_color returns an ansi code that sets a style, foreground color, and
-// background color.
-constexpr std::string
-ansi_color(Style style, Color fg, Color bg)
-{
-  auto style_n = static_cast<int>(style);
-  auto fg_n = static_cast<int>(fg) + detail::kColorOffset;
-  auto bg_n = static_cast<int>(bg) + detail::kBackgroundOffset;
-  return std::format("\e[{};{};{}m", style_n, fg_n, bg_n);
-}
+  // color returns an ansi code that sets a style and foreground color.
+  template<Style S, Color Fg> static constexpr std::string_view color()
+  {
+    return code<static_cast<int>(S), static_cast<int>(Fg) + kColorOffset>();
+  }
 
-// ansi_reset returns an ansi code that sets the style and color to normal.
-constexpr std::string
-ansi_reset()
-{
-  return "\e[0m";
-}
+  // color returns an ansi code that sets a style, foreground color, and
+  // background color.
+  template<Style S, Color Fg, Color Bg>
+  static constexpr std::string_view color()
+  {
+    return code<static_cast<int>(S), static_cast<int>(Fg) + kColorOffset,
+                static_cast<int>(Bg) + kBackgroundOffset>();
+  }
+
+  // reset returns an ansi code that sets the style and color to normal.
+  static constexpr std::string_view reset() { return "\e[0m"; }
+
+private:
+  static constexpr int kColorOffset = 30;
+  static constexpr int kBackgroundOffset = 40;
+
+  // The escape code "\e[P;...;Pm" for the parameters Ps.
+  template<int... Ps>
+  static constexpr auto kCode = [] {
+    // '\e' and 'm', plus a separator and up to three digits per parameter.
+    std::array<char, 2 + (4 * sizeof...(Ps))> text{};
+    std::size_t len = 0;
+    text[len++] = '\e';
+    char separator = '[';
+    for (int p : {Ps...}) {
+      text[len++] = separator;
+      separator = ';';
+      len = std::to_chars(text.data() + len, text.data() + text.size(), p).ptr -
+            text.data();
+    }
+    text[len++] = 'm';
+    return std::pair{text, len};
+  }();
+
+  template<int... Ps> static constexpr std::string_view code()
+  {
+    const auto &[text, len] = kCode<Ps...>;
+    return {text.data(), len};
+  }
+};
 
 } // namespace hogd

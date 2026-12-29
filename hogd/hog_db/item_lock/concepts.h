@@ -3,6 +3,7 @@
 #include <concepts>
 #include <optional>
 #include <utility>
+#include <vector>
 
 #include "db_conflict.hh"
 #include "hogd/base/network_config_params.h"
@@ -45,6 +46,10 @@ struct LockContext {
   // here before returning kConflict (#2759). Wired from InvokeTX through
   // BlockTX::lock/modify_lock.
   std::optional<DbConflictCode> *conflict_reason = nullptr;
+
+  // Code hashes whose refcounts the transaction's commit bumps. Each points
+  // into a committed NewDeploymentLock, which lasts until the block closes.
+  std::vector<const SHA256Hash *> *refcount_bumps = nullptr;
 
   // Records the conflict reason (if a sink is attached) and returns the
   // generic conflict error, so leaf sites stay one-liners:

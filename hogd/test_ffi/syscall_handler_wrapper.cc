@@ -32,6 +32,22 @@
 
 namespace hogd {
 
+template<typename Items>
+std::expected<void, TestFFIErrorCode>
+SyscallHandlerContext::serialize_unless_empty(Items const &items,
+                                              FFIDataBuffer &out) noexcept
+{
+  if (items.empty()) {
+    return {};
+  }
+  auto s = serialize_to_ffi_data_buffer(items);
+  if (!s.has_value()) {
+    return std::unexpected(s.error());
+  }
+  out = s.value();
+  return {};
+}
+
 // One definition for the whole program; see the declaration for why it is not
 // inline in the header.
 thread_local std::vector<SyscallHandlerContext *>
@@ -137,7 +153,7 @@ SyscallHandlerContext::root_invoke(bool enable_tracing)
     // finish_mock_invocation_frame(). The poison runs through this scope-exit
     // guard rather than only at the structured-error return sites so it also
     // fires when a by-value copy throws -- get_most_recent_frame_output() (the
-    // root output) or copy_last_frame_events() (the root event vector, #2699)
+    // root output) or copy_last_frame_emissions() (the root emissions, #2699)
     // -- not just on serialize_to_ffi_data_buffer() errors. root_invoke()
     // always finalizes before returning (finalize_after_root_frame owns
     // last_frame_finished_), so a completed root_invoke() always leaves a
@@ -167,12 +183,14 @@ SyscallHandlerContext::root_invoke(bool enable_tracing)
     // free the already-allocated buffers on those error paths.
     FFIDataBuffer serialized_trace = kNullBuffer;
     FFIDataBuffer serialized_events = kNullBuffer;
+    FFIDataBuffer serialized_outbound_messages = kNullBuffer;
     bool buffers_handed_off = false;
     x23::Defer free_buffers_on_error([&]() {
       if (!buffers_handed_off) {
         hogd::free_ffi_data_buffer(*serialized_output);
         hogd::free_ffi_data_buffer(serialized_trace);
         hogd::free_ffi_data_buffer(serialized_events);
+        hogd::free_ffi_data_buffer(serialized_outbound_messages);
       }
     });
 
@@ -185,17 +203,19 @@ SyscallHandlerContext::root_invoke(bool enable_tracing)
       serialized_trace = s.value();
     }
 
-    // Only return events when the invocation succeeded and the root frame
+    // Only return emissions when the invocation succeeded and the root frame
     // returned normally (not aborted/faulted).
     if (res.result_.has_value() && root_invocation_output.status_code() ==
                                        InvocationFrameStatusCode::Return) {
-      auto frame_events = to_handler().copy_last_frame_events();
-      if (!frame_events.empty()) {
-        auto s = serialize_to_ffi_data_buffer(frame_events);
-        if (!s.has_value()) {
-          return serialization_handoff_failure(s.error());
-        }
-        serialized_events = s.value();
+      auto emissions = to_handler().copy_last_frame_emissions();
+      if (auto s = serialize_unless_empty(emissions.events, serialized_events);
+          !s.has_value()) {
+        return serialization_handoff_failure(s.error());
+      }
+      if (auto s = serialize_unless_empty(emissions.outbound_messages,
+                                          serialized_outbound_messages);
+          !s.has_value()) {
+        return serialization_handoff_failure(s.error());
       }
     }
 
@@ -206,6 +226,7 @@ SyscallHandlerContext::root_invoke(bool enable_tracing)
         .gas_consumed = res.gas_consumed_,
         .serialized_trace = serialized_trace,
         .serialized_events = serialized_events,
+        .serialized_outbound_messages = serialized_outbound_messages,
         .ffi_error_code = kTestFFIErrorCodeNone,
     };
   }
@@ -430,7 +451,7 @@ SyscallHandlerContext::start_mock_invocation_frame(Invocation const &invocation,
   // finish pop and restore an ancestor's saved trace one frame too early, so a
   // later finish re-finalizes the same Invoke syscall record and aborts on the
   // gas_remaining_at_end guard in finish_syscall_trace() (#2948). The null
-  // placeholder is harmless — finish_frame() already tolerates a null stashed
+  // placeholder is harmless: finish_frame() already tolerates a null stashed
   // parent trace.
   invocation_frame_trace_stack_.push_back(
       std::move(stashed_parent_trace).value());
@@ -484,17 +505,17 @@ SyscallHandlerContext::finish_mock_invocation_frame(
                                        ? InvokeStatus<void>{}
                                        : InvokeError{invoke_error_code};
 
-  // Snapshot events from the frame about to finish BEFORE mutating any wrapper
-  // state. copy_active_frame_events() returns the active frame's event vector
-  // by value and allocates when the frame has events, so it can throw on
+  // Snapshot emissions from the frame about to finish BEFORE mutating any
+  // wrapper state. copy_active_frame_emissions() returns the active frame's
+  // emissions by value and allocates when the frame has any, so it can throw on
   // allocation failure. Taking the snapshot first keeps this finish
   // failure-atomic: a throw here leaves the mock runtime stack and active
   // invocation frame paired, so the caller can retry, instead of popping the
   // mock runtime out from under a still-running handler frame (which left
-  // can_be_closed() lying about an empty stack while is_running() stayed true —
+  // can_be_closed() lying about an empty stack while is_running() stayed true,
   // issue #2658). finish_frame() below merges these into the parent (success)
   // or discards them (failure).
-  auto frame_events = to_handler().copy_active_frame_events();
+  auto frame_emissions = to_handler().copy_active_frame_emissions();
 
   auto *runtime = pop_mock_runtime();
   CHECK(runtime != nullptr);
@@ -531,7 +552,7 @@ SyscallHandlerContext::finish_mock_invocation_frame(
   // start_mock_invocation_frame() pushes one slot per mock frame, so this stack
   // is in lockstep with the frames the harness still owes a finish (the same
   // frames mock_runtime_stack_ tracks, already checked non-empty above).
-  // Popping exactly one slot here restores the trace this frame stashed — never
+  // Popping exactly one slot here restores the trace this frame stashed, never
   // an ancestor's (#2948). The empty check stays as defensive
   // belt-and-suspenders.
   std::unique_ptr<InvocationFrameTrace> stashed_parent_trace = nullptr;
@@ -667,12 +688,14 @@ SyscallHandlerContext::finish_mock_invocation_frame(
   // free the already-allocated buffers on those error paths.
   FFIDataBuffer serialized_trace = kNullBuffer;
   FFIDataBuffer serialized_events = kNullBuffer;
+  FFIDataBuffer serialized_outbound_messages = kNullBuffer;
   bool buffers_handed_off = false;
   x23::Defer free_buffers_on_error([&]() {
     if (!buffers_handed_off) {
       hogd::free_ffi_data_buffer(serialized_output.value());
       hogd::free_ffi_data_buffer(serialized_trace);
       hogd::free_ffi_data_buffer(serialized_events);
+      hogd::free_ffi_data_buffer(serialized_outbound_messages);
     }
   });
 
@@ -685,16 +708,20 @@ SyscallHandlerContext::finish_mock_invocation_frame(
     serialized_trace = s.value();
   }
 
-  // Only return events when the frame succeeded — failed or reverted
-  // frames discard their events.
-  bool frame_succeeded =
-      invoke_error_code == InvokeErrorCode::None && !manually_reverted;
-  if (frame_succeeded && !frame_events.empty()) {
-    auto s = serialize_to_ffi_data_buffer(frame_events);
-    if (!s.has_value()) {
+  // Only return emissions when the frame succeeded; failed or reverted
+  // frames discard them.
+  bool frame_succeeded = status_code.has_value() && !manually_reverted;
+  if (frame_succeeded) {
+    if (auto s =
+            serialize_unless_empty(frame_emissions.events, serialized_events);
+        !s.has_value()) {
       return serialization_handoff_failure(s.error());
     }
-    serialized_events = s.value();
+    if (auto s = serialize_unless_empty(frame_emissions.outbound_messages,
+                                        serialized_outbound_messages);
+        !s.has_value()) {
+      return serialization_handoff_failure(s.error());
+    }
   }
 
   buffers_handed_off = true;
@@ -704,6 +731,7 @@ SyscallHandlerContext::finish_mock_invocation_frame(
       .gas_consumed = total_gas_consumed,
       .serialized_trace = serialized_trace,
       .serialized_events = serialized_events,
+      .serialized_outbound_messages = serialized_outbound_messages,
       .ffi_error_code = kTestFFIErrorCodeNone,
   };
 }

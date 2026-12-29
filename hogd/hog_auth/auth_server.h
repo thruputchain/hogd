@@ -29,6 +29,7 @@
 #include "x23/async.h"
 #include "x23/corosync.h"
 #include "x23/rpc.h"
+#include "x23/serialize.h"
 
 namespace hogd {
 
@@ -54,7 +55,8 @@ public:
   NetworkHash const &network_hash() const { return network_hash_; }
 
   // Fewest transactions in a verify_transactions() chunk; a call that fits in
-  // one chunk is verified on the calling coroutine, without a hop.
+  // one chunk is verified on the calling coroutine, without a hop. The mempool
+  // sends calls of MempoolCoordinatorRpc::kAuthRpcTxs transactions to match.
   static constexpr size_t kMinTxsPerVerifyChunk = 256;
 
   // The height supplied here should be the height returned by
@@ -137,8 +139,8 @@ private:
     sched_auth_client_t client;
     BlockHeight height;
 
-    x23::Async<void> operator()(ChunkPosition position,
-                                ChunkItems<KeyChange> changes);
+    [[nodiscard]] x23::Async<x23::XdrStatus<void>>
+    operator()(ChunkPosition position, ChunkItems<KeyChange> changes);
   };
 
   // Sends [height]'s changes to the mempool as a run of KeyChangeChunk

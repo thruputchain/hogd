@@ -289,11 +289,11 @@ requires x23::has_location<Args...> &&
          x23::detail::is_callback_like<
              x23::TypeNum<sizeof...(Args) - 2, Args...>>
 struct std::coroutine_traits<R, Args...> {
-  using promise_type = decltype([]<std::size_t... N>(std::index_sequence<N...>)
-                                    -> x23::detail::CallbackPromise<
-                                        R, x23::TypeNum<N, Args...>...> {
-    throw;
-  }(std::make_index_sequence<sizeof...(Args) - 1>{}));
+  using promise_type =
+      typename decltype([]<std::size_t... N>(std::index_sequence<N...>) {
+        return std::type_identity<
+            x23::detail::CallbackPromise<R, x23::TypeNum<N, Args...>...>>{};
+      }(std::make_index_sequence<sizeof...(Args) - 1>{}))::type;
 };
 
 namespace x23 {
@@ -347,16 +347,22 @@ public:
     do_return(std::forward<decltype(r)>(r)...);
     non_null_caller().resume();
   }
+#ifdef __cpp_exceptions
   void set_exception(std::exception_ptr p)
   {
     do_exception(std::move(p));
     non_null_caller().resume();
   }
+#endif
 
   std::suspend_never initial_suspend() const noexcept { return {}; }
   void unhandled_exception() noexcept
   {
+#ifdef __cpp_exceptions
     do_exception(std::current_exception());
+#else
+    trace_unhandled_exception(this);
+#endif
   }
   struct TailCoro {
     Awaitable *self_;
@@ -400,17 +406,25 @@ public:
   }
   auto await_resume()
   {
-    unsigned f = flags_.exchange(0, std::memory_order_relaxed);
+    [[maybe_unused]] unsigned f = flags_.exchange(0, std::memory_order_relaxed);
+#ifdef __cpp_exceptions
     if (f & kResult) [[likely]] {
+#else
+    if (!(f & kResult)) [[unlikely]]
+      panic("Awaitable resumed without a result");
+    {
+#endif
       Defer _c{[this] { std::destroy_at(&result_); }};
       if constexpr (kReturnValue)
         return std::move(result_);
       else
         return;
     }
+#ifdef __cpp_exceptions
     x23assert(f & kException);
     Defer _c{[this] { std::destroy_at(&exception_); }};
     std::rethrow_exception(std::move(exception_));
+#endif
   }
 
   //
@@ -424,12 +438,14 @@ public:
     std::construct_at(&result_, std::forward<decltype(r)>(r)...);
     flags_.fetch_or(kResult, std::memory_order_relaxed);
   }
+#ifdef __cpp_exceptions
   void do_exception(std::exception_ptr p)
   {
     x23assert((flags() & (kRunning | kResult | kException)) == kRunning);
     std::construct_at(&exception_, std::move(p));
     flags_.fetch_or(kException, std::memory_order_relaxed);
   }
+#endif
   std::coroutine_handle<> caller()
   {
     unsigned oldflags = flags_.fetch_or(kReturning, std::memory_order_acq_rel);
@@ -521,7 +537,9 @@ template<typename R> struct CoroCB {
   {
     resume_->set_result(std::forward<T>(t)...);
   }
+#ifdef __cpp_exceptions
   void raise(std::exception_ptr p) const { resume_->set_exception(p); }
+#endif
 
   // Low-level function to set the result without resuming the
   // coroutine.  This can be useful if you want to set the result
@@ -651,7 +669,8 @@ template<typename R> struct [[nodiscard]] Async {
     promise_type &p = callee_.promise();
     if (!p.await_ready()) {
       std::binary_semaphore wait(0);
-      auto h = [&wait](this auto) -> Suspended {
+      // noexcept: unwinding here would destroy the callee while it runs.
+      auto h = [&wait](this auto) noexcept -> Suspended {
         wait.release();
         co_return;
       }();
@@ -765,7 +784,7 @@ using void_variant =
 // dynamic memory allocation in the event that you produce it with a
 // simple return value.
 template<typename T, is_awaitable Awaitable = Async<T>>
-struct MaybeAsync : void_variant<Awaitable, T> {
+struct [[nodiscard]] MaybeAsync : void_variant<Awaitable, T> {
   using super = void_variant<Awaitable, T>;
   using value_type = T;
   using awaitable_type = Awaitable;

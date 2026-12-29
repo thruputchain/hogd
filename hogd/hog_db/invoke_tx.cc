@@ -169,12 +169,14 @@ InvokeTX::update_balance_lock(Address const &addr)
       ContractAddress contract_addr = addr.get_raw();
       // NOLINTBEGIN(bugprone-unchecked-optional-access)
       auto i = last.change.get_raw_nnint128();
-      if (i)
+      if (i) {
         trace("failed to modify lock for address {}: {}",
               x23::show(contract_addr), *i);
-      else
+      }
+      else {
         trace("failed to modify lock for address {}: nullopt",
               x23::show(contract_addr));
+      }
       // NOLINTEND(bugprone-unchecked-optional-access)
     }
     return status.error();
@@ -209,7 +211,8 @@ InvokeTX::lock_storage(Address const &addr, int128_t cost)
 }
 
 HogDbStatus<void>
-InvokeTX::commit()
+// NOLINTNEXTLINE(bugprone-exception-escape)
+InvokeTX::commit() noexcept
 {
   assert_is_valid();
 
@@ -217,17 +220,21 @@ InvokeTX::commit()
   // release_balance (called in phase 2) can apply post-commit credit.
   // TODO(geoff): Balance keys currently never produce refunds
   // (BalanceLock::commit_change returns 0, locked_storage_cost is 0).
-  // Account deletion will break this invariant — when it lands, this
+  // Account deletion will break this invariant; when it lands, this
   // loop will need refund handling and release_balance will need to
   // handle the case where the balance lock is not yet finalized.
   HogDbError commit_error{HogDbCode::kInternal};
   bool failed = false;
+  // The code hashes whose refcounts this transaction bumps: one per address
+  // whose deployment first commits in the block.
+  std::vector<const SHA256Hash *> refcount_bumps;
 
   for (auto &[key, vec] : changes_) {
     if (!vec.empty() && key.is_address_balance()) {
       auto cost_change =
           block_.get().commit_change(*vec.back().lock, key,
-                                     std::move(vec.back().change));
+                                     std::move(vec.back().change),
+                                     &refcount_bumps);
       if (!cost_change.has_value()) {
         commit_error = cost_change.error();
         failed = true;
@@ -245,7 +252,8 @@ InvokeTX::commit()
       if (!vec.empty() && !key.is_address_balance()) {
         auto cost_change =
             block_.get().commit_change(*vec.back().lock, key,
-                                       std::move(vec.back().change));
+                                       std::move(vec.back().change),
+                                       &refcount_bumps);
         if (!cost_change.has_value()) {
           commit_error = cost_change.error();
           failed = true;
@@ -267,6 +275,14 @@ InvokeTX::commit()
           }
         }
       }
+    }
+  }
+
+  // Phase 3: bump the refcounts. All are local for now; a sharded hog_db would
+  // bump the ones it holds and return the rest to the commit RPC's caller.
+  if (!failed) {
+    for (const auto *hash : refcount_bumps) {
+      block_.get().bump_contract_refcount(*hash);
     }
   }
 
@@ -513,14 +529,7 @@ InvokeTX::request_auth_data(Address const &addr,
                             const AuthDataChangeArgs &auth_data_change,
                             StorageDeltaFlagSet flags)
 {
-  auto base_auth_data = block_.get().get_db().read_address_auth_data(addr);
-  if (!base_auth_data && base_auth_data.error() != HogDbCode::kNotFound) {
-    return base_auth_data.error();
-  }
-
-  AuthDataItem auth_data_item = base_auth_data
-                                    ? AuthDataItem(std::move(*base_auth_data))
-                                    : AuthDataItem::for_missing_row();
+  AuthDataItem auth_data_item;
   for (const auto &signer : auth_data_change.auth_data_change_signers) {
     if (signer.public_key_id >= kMaxSigners) {
       last_conflict_reason_ = DbConflictCode::CapacityExceeded;
@@ -537,8 +546,8 @@ InvokeTX::request_auth_data(Address const &addr,
     change.set_permanent_exclusive();
   }
   // request_change can fail with kConflict (lock contention from another tx
-  // in the same block) or kStaleBlock (a sibling block committed and changed
-  // the auth base out from under us, detected in AuthDataItem::narrow()).
+  // in the same block) or kStaleBlock (a sibling block committed and
+  // invalidated this one).
   auto ret =
       request_change(make_address_auth_data_item_key(addr), std::move(change));
   if (!ret) {

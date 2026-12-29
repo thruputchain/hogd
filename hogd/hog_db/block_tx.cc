@@ -1,7 +1,7 @@
 #include "hogd/hog_db/block_tx.h"
 
 #include <cassert>
-#include <exception>
+#include <cstddef>
 #include <mutex>
 #include <optional>
 #include <utility>
@@ -17,6 +17,7 @@
 #include "hogd/base/worker_pool.h"
 #include "hogd/base/xdr_util.h"
 #include "hogd/crypto/lthash16.h"
+#include "hogd/hog_db/contract_refcount.h"
 #include "hogd/hog_db/db_hash.h"
 #include "hogd/hog_db/hog_db_dao.h"
 #include "hogd/hog_db/hog_types.h"
@@ -109,7 +110,7 @@ BlockTX::get_snapshot_cost_and_cache_data(const ItemKey &key)
 
     return std::make_pair(0, ItemLockCacheData::from_none());
   }
-  return *snapshot_cost;
+  return std::move(*snapshot_cost);
 }
 
 HogDbStatus<BlockTX::LockResult>
@@ -118,8 +119,9 @@ BlockTX::lock(const ItemKey &key, ItemChange &change,
 {
   if (auto s = check_stale();
       !s || mode_ == BlockExecutionMode::kBlockExecutionModeViewing)
-      [[unlikely]]
+      [[unlikely]] {
     return s ? HogDbError(HogDbCode::kInvalidExecutorBehavior) : s.error();
+  }
   // no storage cost for address balances.
   if (key.is_address_balance()) {
 
@@ -190,7 +192,8 @@ BlockTX::unlock(ItemLock &lock, const ItemKey &key, ItemChange &change)
 }
 
 HogDbStatus<int128_t>
-BlockTX::commit_change(ItemLock &lock, const ItemKey &key, ItemChange change)
+BlockTX::commit_change(ItemLock &lock, const ItemKey &key, ItemChange change,
+                       std::vector<const SHA256Hash *> *refcount_bumps)
 {
   // TODO(geoff): In many cases we can evaluate here whether or not the item
   // change commit_change is a no-op.  In such cases, we can avoid acquiring the
@@ -204,6 +207,7 @@ BlockTX::commit_change(ItemLock &lock, const ItemKey &key, ItemChange change)
     return 0;
   }
   LockContext ctx = lock_context(key);
+  ctx.refcount_bumps = refcount_bumps;
   auto r = lock.commit_change(std::move(change), ctx);
 
   // Reject the commit if a sibling invalidated this block. An exclusive RCQ
@@ -220,6 +224,25 @@ BlockTX::commit_change(ItemLock &lock, const ItemKey &key, ItemChange change)
     return HogDbError(HogDbCode::kStaleBlock);
   }
   return r;
+}
+
+void
+// NOLINTNEXTLINE(bugprone-exception-escape)
+BlockTX::bump_contract_refcount(const SHA256Hash &hash) noexcept
+{
+  auto *refcount = contract_refcounts_.get(hash);
+  if (refcount == nullptr) {
+    // Racing first bumps read the same parent count, and one insert wins.
+    auto base = db_.read_contract_refcount(hash);
+    if (!base) {
+      // Only hog_db writes refcount rows.
+      panic("corrupt contract refcount for code hash {}: {}", hash,
+            base.error());
+    }
+    refcount = contract_refcounts_.insert_or_get(hash, *base);
+  }
+  CHECK_PTR(refcount);
+  refcount->add(1);
 }
 
 HogDbStatus<std::optional<x23::BufView>>
@@ -257,7 +280,7 @@ BlockTX::read_nnint128_base(const ItemKey &key)
     if (!snapshot) {
       return snapshot.error();
     }
-    lock = item_locks_.insert_or_get(key, *snapshot);
+    lock = item_locks_.insert_or_get(key, std::move(*snapshot));
     CHECK_PTR(lock);
   }
 
@@ -282,7 +305,8 @@ BlockTX::read_balance_base(const Address &addr)
 }
 
 HogDbStatus<void>
-BlockTX::commit(WorkerPool &pool)
+// NOLINTNEXTLINE(bugprone-exception-escape)
+BlockTX::commit(WorkerPool &pool) noexcept
 {
   if (is_poisoned()) {
     return HogDbError(HogDbCode::kInternal);
@@ -294,107 +318,86 @@ BlockTX::commit(WorkerPool &pool)
                           : HogDbCode::kInternal);
   }
   // apply() is the point of no return: it mutates RAMDB in place with no
-  // rollback, and once it succeeds the changeset is consumed. An exception
-  // escaping commit() (e.g. std::bad_alloc while copying auth notifications
-  // after the apply) would unwind into the RPC dispatch layer, which turns it
-  // into an ordinary error reply — leaving this process alive with RAMDB ahead
-  // of the published DbTip and no auth/balance fanout for the applied block
-  // (issue #2378). Fail stop instead: the durable commit has not run yet, so a
-  // restart recovers cleanly at the parent block.
-  try {
-    if (auto r = db_.apply(*changeset_, pool); !r) {
-      // An error status has the same no-rollback consequence as an exception:
-      // a failure partway through a multi-key ChangeSet (e.g. an allocator
-      // kNoMemory after an earlier put is already live) leaves a prefix of this
-      // block's writes in the DAO while the published DbTip stays at the
-      // parent. Returning the error would let a later block close from that
-      // stale parent and compute a hash inconsistent with the live DAO (issue
-      // #3930). Fail stop just like the handlers below; a throw while panic()
-      // formats is caught by them and still terminates.
-      panic("BlockTX::commit(): db_.apply() failed ({}); RAMDB has no rollback "
-            "and may be ahead of the published DB tip",
-            r.error());
-    }
-    changeset_.reset();
-
-    // Extract auth/balance data (parallel destructive, no DAO writes).
-    PerThread<KeyChangeBatch> key_changes;
-
-    item_locks_.for_each_parallel_destructive_among_workers(
-        [&key_changes, this](std::pair<const ItemKey &, const ItemLock &> v) {
-          if (!v.second.is_finalized()) {
-            return;
-          }
-
-          if (v.first.is_address_auth_data()) {
-            if (auto const *inner =
-                    v.second.get_inner<PointerLock<AuthLock>>()) {
-              // A lock that wrote no row changed nothing auth can see.
-              if (inner->get()->writes_row()) {
-                key_changes->emplace_back(
-                    v.first.to_contract_address(),
-                    x23::Ptr<AddressAuthData>(new AddressAuthData(
-                        inner->get()->build_result(block_height_))));
-              }
-            }
-            else if (v.second.get_inner<DeletionLock>()) {
-              key_changes->emplace_back(v.first.to_contract_address(), nullptr);
-            }
-            else {
-              panic("unsupported type at auth data key: {}", v.first);
-            }
-          }
-        },
-        pool);
-
-    PerThread<std::vector<Delta>> balance_deltas;
-
-    addr_balance_locks_.for_each_parallel_destructive_among_workers(
-        [&balance_deltas,
-         this](std::pair<const Address &, const ItemLock &> v) {
-          if (!v.second.is_finalized()) {
-            return;
-          }
-
-          auto const *inner = v.second.get_inner<BalanceLock>();
-          CHECK(inner != nullptr);
-
-          // Forward the committed delta (which accounts for the storage cost
-          // charged when a balance is created for the first time), not the raw
-          // delta — otherwise the scheduler would observe a value larger than
-          // the balance actually committed to the DB by the balance creation
-          // cost.
-          auto value = inner->get_committed_delta(
-              lock_context(make_address_balance_item_key(v.first)));
-
-          if (value == 0) {
-            return;
-          }
-
-          balance_deltas->push_back(Delta{.address = v.first.get_raw(),
-                                          .native_token_delta = to_xdr(value)});
-        },
-        pool);
-
-    background_commit_worker_.submit_job(block_height_, std::move(key_changes),
-                                         std::move(balance_deltas));
-  } catch (const std::exception &e) {
-    // panic() formats its message with allocating calls and is not noexcept,
-    // so under the same memory pressure that got us here it could throw and
-    // escape this handler, defeating the fail stop. The noexcept wrapper
-    // turns any such throw into std::terminate().
-    [&e]() noexcept {
-      panic("exception during BlockTX::commit(); RAMDB has no rollback and "
-            "may be ahead of the published DB tip: {}",
-            e.what());
-    }();
-  } catch (...) {
-    []() noexcept {
-      panic("exception during BlockTX::commit(); RAMDB has no rollback and "
-            "may be ahead of the published DB tip");
-    }();
+  // rollback, and once it succeeds the changeset is consumed. An exception that
+  // reached the RPC dispatch layer would become an ordinary error reply,
+  // leaving this process alive with RAMDB ahead of the published DbTip and no
+  // auth/balance fanout for the applied block (issue #2378). So commit() is
+  // noexcept: the durable commit has not run yet, and a restart recovers
+  // cleanly at the parent block.
+  if (auto r = db_.apply(*changeset_, pool); !r) {
+    // A failure partway through a multi-key ChangeSet (e.g. an allocator
+    // kNoMemory after an earlier put is already live) leaves a prefix of this
+    // block's writes in the DAO while the published DbTip stays at the
+    // parent. Returning the error would let a later block close from that
+    // stale parent and compute a hash inconsistent with the live DAO (issue
+    // #3930).
+    panic("BlockTX::commit(): db_.apply() failed ({}); RAMDB has no rollback "
+          "and may be ahead of the published DB tip",
+          r.error());
   }
+  changeset_.reset();
 
+  // Extract auth/balance data (parallel destructive, no DAO writes).
+  PerThread<KeyChangeBatch> key_changes;
+
+  item_locks_.for_each_parallel_destructive_among_workers(
+      [&key_changes, this](std::pair<const ItemKey &, const ItemLock &> v) {
+        if (!v.second.is_finalized()) {
+          return;
+        }
+
+        if (v.first.is_address_auth_data()) {
+          if (auto const *inner = v.second.get_inner<PointerLock<AuthLock>>()) {
+            // A lock that wrote no row changed nothing auth can see.
+            if (inner->get()->writes_row()) {
+              key_changes->emplace_back(v.first.to_contract_address(),
+                                        x23::Ptr<AddressAuthData>(
+                                            inner->get()->build_result(
+                                                block_height_)));
+            }
+          }
+          else if (v.second.get_inner<DeletionLock>()) {
+            key_changes->emplace_back(v.first.to_contract_address(), nullptr);
+          }
+          else {
+            panic("unsupported type at auth data key: {}", v.first);
+          }
+        }
+      },
+      pool);
+
+  PerThread<std::vector<Delta>> balance_deltas;
+
+  addr_balance_locks_.for_each_parallel_destructive_among_workers(
+      [&balance_deltas, this](std::pair<const Address &, const ItemLock &> v) {
+        if (!v.second.is_finalized()) {
+          return;
+        }
+
+        auto const *inner = v.second.get_inner<BalanceLock>();
+        CHECK(inner != nullptr);
+
+        // Forward the committed delta (which accounts for the storage cost
+        // charged when a balance is created for the first time), not the raw
+        // delta; otherwise the scheduler would observe a value larger than
+        // the balance actually committed to the DB by the balance creation
+        // cost.
+        auto value = inner->get_committed_delta(
+            lock_context(make_address_balance_item_key(v.first)));
+
+        if (value == 0) {
+          return;
+        }
+
+        balance_deltas->push_back(Delta{.address = v.first.get_raw(),
+                                        .native_token_delta = to_xdr(value)});
+      },
+      pool);
+
+  contract_refcounts_.clear(pool);
+
+  background_commit_worker_.submit_job(block_height_, std::move(key_changes),
+                                       std::move(balance_deltas));
   return {};
 }
 
@@ -437,37 +440,35 @@ BlockTX::stage_locks(ChangeSet &changes, WorkerPool &pool)
   std::mutex err_lock;
   HogDbStatus<void> status;
 
-  item_locks_.for_each_parallel_among_workers(
-      [&](std::pair<const ItemKey &, ItemLock &> v) {
-        if (!v.second.is_finalized()) {
-          return;
-        }
-        LockContext ctx = lock_context(v.first);
-        auto r = v.second.stage_committed_changes(ctx, changes);
-        if (!r) [[unlikely]] {
-          std::scoped_lock guard(err_lock);
-          status = r;
-        }
-      },
-      pool);
+  auto stage = [&](ItemLock &lock, const ItemKey &key) {
+    if (!lock.is_finalized()) {
+      return;
+    }
+    auto r = lock.stage_committed_changes(lock_context(key), changes);
+    if (!r) [[unlikely]] {
+      std::scoped_lock guard(err_lock);
+      status = r;
+    }
+  };
+  auto stage_item = [&](std::pair<const ItemKey &, ItemLock &> v) {
+    stage(v.second, v.first);
+  };
+  auto stage_balance = [&](std::pair<const Address &, ItemLock &> v) {
+    stage(v.second, make_address_balance_item_key(v.first));
+  };
+  auto stage_refcount =
+      [&](std::pair<const SHA256Hash &, ContractRefcount &> v) {
+        v.second.stage(v.first, changes);
+      };
 
-  if (!status) {
-    return status;
-  }
-
-  addr_balance_locks_.for_each_parallel_among_workers(
-      [&](std::pair<const Address &, ItemLock &> v) {
-        if (!v.second.is_finalized()) {
-          return;
-        }
-        auto r = v.second.stage_committed_changes(
-            lock_context(make_address_balance_item_key(v.first)), changes);
-        if (!r) [[unlikely]] {
-          std::scoped_lock guard(err_lock);
-          status = r;
-        }
-      },
-      pool);
+  // No two maps stage the same key, so their jobs can run together. Each lock
+  // map's scan splits evenly over the workers; the refcount map is small.
+  const size_t n_jobs = pool.worker_count();
+  WorkerPool::JobScope scope(pool);
+  item_locks_.submit_for_each(scope, stage_item, n_jobs);
+  addr_balance_locks_.submit_for_each(scope, stage_balance, n_jobs);
+  contract_refcounts_.submit_for_each(scope, stage_refcount, /*n_jobs=*/1);
+  scope.wait();
 
   return status;
 }

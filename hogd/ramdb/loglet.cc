@@ -233,6 +233,7 @@ LogletAllocator::free(Loglet *ll)
   {
     std::lock_guard guard(lock_);
     oom_ = false;
+    assert(free_loglets_.size() < free_loglets_.capacity());
     free_loglets_.push_back(ll);
     if (free_loglets_.size() > static_cast<size_t>(reserved_count_))
       alloc_cv_.notify_one();
@@ -298,9 +299,10 @@ LogletAllocator::reclaim_idle_memory()
   // below the watermark; the i < min_free_loglets_ guard makes that a no-op.
   assert(min_free_loglets_ <= free_loglets_.size());
 
-  if (min_free_loglets_ > not_needed_loglets_)
+  if (min_free_loglets_ > not_needed_loglets_) {
     debug("giving back {} loglets to the OS",
           min_free_loglets_ - not_needed_loglets_);
+  }
 
   for (size_t i = not_needed_loglets_; i < min_free_loglets_; ++i) {
     Loglet *ll = free_loglets_[i];

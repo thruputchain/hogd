@@ -97,6 +97,7 @@ jobs:
         run: |
           if [ "$TIDY_SCOPE" = "changed" ] &&
             ! git diff --quiet "$TIDY_BASE_SHA" "$TIDY_HEAD_SHA" -- \
+              .clang-tidy \
               .github/workflows/tidy-namespace-optimized.yml \
               scripts/env.sh \
               scripts/filter_tidy_log.sh \

@@ -1,6 +1,4 @@
-//! `itc_erc20` with `ERC20Permit` and `ERC165` on top: the same storage keys,
-//! updates and events. The RV32 reference for the native token's permit and
-//! ERC-165 surfaces.
+//! RV32 reference for the native token's ERC20 and ThruputToken interfaces.
 
 #![no_std]
 
@@ -12,5 +10,6 @@ pub use permit_interface::{ERC20Permit, ERC20PermitClient};
 pub use thruput_erc165_if::{ERC165, ERC165Client};
 
 mod implementation;
+mod token;
 
 pub use implementation::Token;

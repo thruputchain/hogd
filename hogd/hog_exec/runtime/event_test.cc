@@ -24,6 +24,7 @@
 #include "hogd/hog_exec/runtime/runtime.h"
 #include "invoke_args.hh"
 #include "invoke_flag.hh"
+#include "outbound_queue.hh"
 #include "retrocausal_queue.hh"
 #include "rpc_types.hh"
 #include "syscall.hh"
@@ -1636,7 +1637,8 @@ TEST(EventServerProxyMapping, BadBlockIdIsAbandonAndDoubleEmitIsUnrecoverable)
   const BlockID unknown_block = 987654;
 
   auto emit_status =
-      proxy.emit_event(unknown_block, 0, TxEventLog{}, ProposedTransaction{})();
+      proxy.emit_event(unknown_block, 0, TxEventLog{}, ProposedTransaction{},
+                       OutboundMessageBatch{})();
   ASSERT_FALSE(emit_status.has_value());
   EXPECT_EQ(emit_status.error().code(), SystemErrorCode::Abandon);
 
@@ -1645,11 +1647,33 @@ TEST(EventServerProxyMapping, BadBlockIdIsAbandonAndDoubleEmitIsUnrecoverable)
   // Unrecoverable.
   PerTransactionEventServerProxy per_tx(proxy, fw.get_block_number(),
                                         /*tx_id=*/12345);
-  auto first = per_tx.emit_events(TxEventLog{}, ProposedTransaction{})();
+  auto first = per_tx.emit_events(TxEventLog{}, ProposedTransaction{},
+                                  OutboundMessageBatch{})();
   ASSERT_TRUE(first.has_value());
-  auto second = per_tx.emit_events(TxEventLog{}, ProposedTransaction{})();
+  auto second = per_tx.emit_events(TxEventLog{}, ProposedTransaction{},
+                                   OutboundMessageBatch{})();
   ASSERT_FALSE(second.has_value());
   EXPECT_EQ(second.error().code(), SystemErrorCode::Unrecoverable);
+}
+
+TEST(EventServerProxyMapping, LostConnectionIsUnrecoverable)
+{
+  auto event_server = std::make_unique<EventServerWrapper>();
+  EventServerProxy proxy(x23::HostPort{"localhost", event_server->exec_port()});
+  event_server.reset();
+
+  auto open = proxy.open_block(1)();
+  ASSERT_FALSE(open.has_value());
+  EXPECT_EQ(open.error().code(), SystemErrorCode::Unrecoverable);
+
+  auto emit = proxy.emit_event(1, 0, TxEventLog{}, ProposedTransaction{},
+                               OutboundMessageBatch{})();
+  ASSERT_FALSE(emit.has_value());
+  EXPECT_EQ(emit.error().code(), SystemErrorCode::Unrecoverable);
+
+  auto close = proxy.close_block(1)();
+  ASSERT_FALSE(close.has_value());
+  EXPECT_EQ(close.error().code(), SystemErrorCode::Unrecoverable);
 }
 
 // NOLINTEND(bugprone-exception-escape)

@@ -126,9 +126,10 @@ public:
           server_address_to_sockaddr(card.address_for_sched),
           /*retry=*/false,
           /*max_message_size=*/kBulkRpcMaxMessageSize);
-      if (!client)
+      if (!client) {
         panic("rpc_from_db get_clients connect failed: {}",
               client.error().error_code().message());
+      }
       ret.push_back(std::move(*client));
     }
     co_return ret;

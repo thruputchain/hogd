@@ -518,6 +518,19 @@ TEST_F(RpcFromExecDiagnosticsTest, MalformedContractRowReportsCorruption)
   EXPECT_EQ(result.error(), RPCError::kRPCUnrecoverable);
 }
 
+// Only storage corruption can put the wrong type under a deployment's key, so
+// the executor must not read it as a failure of its transaction.
+TEST_F(RpcFromExecDiagnosticsTest, WrongTypeDeploymentRowIsUnrecoverable)
+{
+  auto key = make_address_key(Address{addr_}, Prefix::kAddressMetadata);
+  constexpr uint8_t kWrongType = 1;
+  ASSERT_TRUE(ctx_->get_db().get_ramdb().put(std::as_bytes(std::span(key)),
+                                             kWrongType, {}));
+
+  auto result = rpc_->get_deployment(BlockID{1}, addr_);
+  EXPECT_EQ(result.error(), RPCError::kRPCUnrecoverable);
+}
+
 // BorrowedQueueEntryReply must put the same bytes on the wire as the
 // ExpectedQueueEntry it stands in for, on every arm and length (#2035).
 TEST(BorrowedQueueEntryReplyTest, MatchesExpectedQueueEntryOnTheWire)

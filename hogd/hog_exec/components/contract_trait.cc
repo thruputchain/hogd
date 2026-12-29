@@ -2,7 +2,6 @@
 
 #include <bit>
 #include <cstring>
-#include <string>
 #include <string_view>
 #include <utility>
 
@@ -11,6 +10,7 @@
 #include "hogd/crypto/crypto.h"
 #include "hogd/hog_exec/components/method_id.h"
 #include "x23/debug.h"
+#include "x23/vec.h"
 
 namespace hogd {
 
@@ -25,27 +25,19 @@ namespace {
 //     all three zero               -> the full original string (prerelease and
 //                                      build metadata included)
 //
-// The result is always a prefix slice of the input, and parsing keys only off
-// raw byte values (ASCII/UTF-8 digits 0x30..0x39 and '.' == 0x2e). It therefore
-// introduces no ordinary-literal bytes and folds identically regardless of the
-// translation unit's ordinary execution charset (`-fexec-charset`). An earlier
-// implementation compared against ordinary `"0"` literals and matched an
-// ordinary-literal `std::regex`, so under a non-UTF-8 charset it misfolded (or
-// aborted on) UTF-8 preimage bytes. See hogd issue #2898.
-std::string
-major_version(std::string_view version)
+// The result is a prefix of the input. char8_t literals keep the fold
+// independent of the ordinary execution charset (`-fexec-charset`, #2898).
+std::u8string_view
+major_version(std::u8string_view version)
 {
-  constexpr unsigned char kDot = 0x2e; // '.'
-
-  auto is_digit = [](unsigned char b) { return b >= 0x30 && b <= 0x39; };
+  auto is_digit = [](char8_t c) { return c >= u8'0' && c <= u8'9'; };
 
   // Consume a run of digits from `pos`; return {run_is_nonzero, end_pos}.
   auto scan_number = [&](size_t pos) -> std::pair<bool, size_t> {
     size_t start = pos;
     bool nonzero = false;
-    while (pos < version.size() &&
-           is_digit(static_cast<unsigned char>(version[pos]))) {
-      if (static_cast<unsigned char>(version[pos]) != 0x30) {
+    while (pos < version.size() && is_digit(version[pos])) {
+      if (version[pos] != u8'0') {
         nonzero = true;
       }
       ++pos;
@@ -56,25 +48,28 @@ major_version(std::string_view version)
 
   auto [major_nonzero, after_major] = scan_number(0);
   if (major_nonzero) {
-    return std::string(version.substr(0, after_major));
+    return version.substr(0, after_major);
   }
-  x23assert(after_major < version.size() &&
-            static_cast<unsigned char>(version[after_major]) == kDot);
+  x23assert(after_major < version.size() && version[after_major] == u8'.');
 
   auto [minor_nonzero, after_minor] = scan_number(after_major + 1);
   if (minor_nonzero) {
-    return std::string(version.substr(0, after_minor));
+    return version.substr(0, after_minor);
   }
-  x23assert(after_minor < version.size() &&
-            static_cast<unsigned char>(version[after_minor]) == kDot);
+  x23assert(after_minor < version.size() && version[after_minor] == u8'.');
 
   auto [patch_nonzero, after_patch] = scan_number(after_minor + 1);
   if (patch_nonzero) {
-    return std::string(version.substr(0, after_patch));
+    return version.substr(0, after_patch);
   }
 
-  return std::string(version);
+  return version;
 }
+
+// Separates the components of an id's preimage, so that distinct component
+// lists cannot collide on the same preimage (#2573).
+constexpr std::u8string_view kSeparator = u8"::";
+
 } // namespace
 
 ContractEntrypointID
@@ -82,28 +77,14 @@ sdk_entrypoint_derivation(std::u8string_view identifier_name,
                           std::u8string_view identifier_version,
                           std::u8string_view method_name)
 {
-  // Inputs are `u8""` bytes, so the preimage (and therefore the id) is the
-  // UTF-8 encoding independent of the ordinary execution charset
-  // (`-fexec-charset`). Reinterpreting to narrow bytes is byte-identical;
-  // major_version keys only off raw byte values. See hogd issue #2898.
-  auto as_bytes = [](std::u8string_view s) {
-    return std::string_view(reinterpret_cast<const char *>(s.data()), s.size());
-  };
+  x23::Buf preimage;
+  preimage.append_range(identifier_name);
+  preimage.append_range(kSeparator);
+  preimage.append_range(major_version(identifier_version));
+  preimage.append_range(kSeparator);
+  preimage.append_range(method_name);
 
-  // Components are joined with a "::" domain separator so that distinct
-  // (name, version, method) triples cannot collide on the same preimage. The
-  // separator bytes are the UTF-8 encoding (0x3a 0x3a), matching the SDK and
-  // generate_header.py. See hogd issue #2573.
-  constexpr std::u8string_view kSeparator = u8"::";
-
-  std::string method_name_preimage;
-  method_name_preimage.append(as_bytes(identifier_name));
-  method_name_preimage.append(as_bytes(kSeparator));
-  method_name_preimage.append(major_version(as_bytes(identifier_version)));
-  method_name_preimage.append(as_bytes(kSeparator));
-  method_name_preimage.append(as_bytes(method_name));
-
-  auto h = sha256(method_name_preimage);
+  auto h = sha256(preimage);
 
   ContractEntrypointID out{};
   auto *out_ptr = reinterpret_cast<uint8_t *>(&out);
@@ -116,21 +97,16 @@ InterfaceId
 sdk_interface_id_derivation(std::u8string_view identifier_name,
                             std::u8string_view identifier_version)
 {
-  auto as_bytes = [](std::u8string_view s) {
-    return std::string_view(reinterpret_cast<const char *>(s.data()), s.size());
-  };
-
   // The domain tag keeps interface ids apart from entrypoint ids, whose
   // preimage is otherwise the same name::major prefix.
   constexpr std::u8string_view kDomain = u8"thruput-interface";
-  constexpr std::u8string_view kSeparator = u8"::";
 
-  std::string preimage;
-  preimage.append(as_bytes(kDomain));
-  preimage.append(as_bytes(kSeparator));
-  preimage.append(as_bytes(identifier_name));
-  preimage.append(as_bytes(kSeparator));
-  preimage.append(major_version(as_bytes(identifier_version)));
+  x23::Buf preimage;
+  preimage.append_range(kDomain);
+  preimage.append_range(kSeparator);
+  preimage.append_range(identifier_name);
+  preimage.append_range(kSeparator);
+  preimage.append_range(major_version(identifier_version));
 
   auto h = sha256(preimage);
 

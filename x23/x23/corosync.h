@@ -390,7 +390,8 @@ struct CoroGuard : CoroLock::LockerState {
   ~CoroGuard() { reset(); }
 
   // Must be co_awaited and must be called on lvalue CoroGuard
-  [[nodiscard]] auto operator()(std::derived_from<CoroLock> auto &lk) &
+  template<typename Lock> requires std::is_base_of_v<CoroLock, Lock>
+  [[nodiscard]] auto operator()(Lock &lk) &
   {
     x23assert(!lkp_);
     lkp_ = &lk;
@@ -453,9 +454,19 @@ struct CoroGuard : CoroLock::LockerState {
 // CoroSharedLock is not optimized for exclusive locks, so is most
 // suitable for situations where you acquire the shared lock all the
 // time and rarely need an exclusive lock.
-template<typename ExLock = CoroLock> class CoroSharedLock : public ExLock {
+// ExLock is a protected base so that a CoroSharedLock can't bind to an
+// ExLock&, whose lock() would skip block_while_inhibited().
+template<typename ExLock = CoroLock> class CoroSharedLock : protected ExLock {
+  friend class TestLock;
+  friend CoroLock;
+  friend CoroGuard;
+
 public:
   ThreadPool &pool_;
+
+  using ExLock::busy;
+  using ExLock::lock;
+  using ExLock::unlock;
 
   template<typename... Args> requires std::constructible_from<ExLock, Args...>
   explicit CoroSharedLock(ThreadPool &pool, Args &&...args)
@@ -501,7 +512,7 @@ private:
       if constexpr (requires { this->await_free(); })
         co_await this->await_free();
       else
-        co_await pool_.async(&ExLock::block_until_free, this);
+        co_await pool_.async([this] { ExLock::block_until_free(); });
     }
   }
 };
@@ -615,7 +626,7 @@ private:
       // the __owns_ byte write lands AFTER the release on lk_.  Once lk_
       // is released a concurrent CoroSem::release() can pop this waiter
       // and resume the coroutine on another thread, and ~unique_lock on
-      // that thread reads __owns_ — a data race with no happens-before
+      // that thread reads __owns_: a data race with no happens-before
       // edge protecting it.  release()->unlock() reorders: __owns_=false
       // is sequenced before the release on lk_, so it rides along in the
       // release sequence and the resumer's acquire on lk_ makes it
@@ -748,7 +759,7 @@ private:
   MVar<std::vector<ThreadPool::Job>> waiters_;
 };
 
-// CoroFutex is used as a local inside coroutine frames — must not
+// CoroFutex is used as a local inside coroutine frames; must not
 // exceed default new alignment or GCC bug #104177 will SIGSEGV.
 static_assert(alignof(CoroFutex<int>) <= __STDCPP_DEFAULT_NEW_ALIGNMENT__);
 

@@ -5,7 +5,6 @@
 #include <cassert>
 #include <concepts>
 #include <cstddef>
-#include <exception>
 #include <format>
 #include <numeric>
 #include <optional>
@@ -82,14 +81,26 @@ class SystemCallHandler;
 
 template<typename> struct SyscallTypes;
 
+// stateless: true in hog_exec_syscalls.yaml. The handler may be null.
+template<typename Ret, typename... Args>
+requires (is_syscall_arg_param<Args> && ...)
+struct SyscallTypes<Ret (*)(SystemCallHandler *, WrappedGasAmount, Args...)>
+  : public SyscallTypeParams<Args...> {
+  constexpr static std::tuple<SystemCallHandler *, WrappedGasAmount>
+  extra_args(SystemCallHandler *handler, WrappedGasAmount total_available_gas)
+  {
+    return {handler, total_available_gas};
+  }
+};
+
 template<typename Ret, typename... Args>
 requires (is_syscall_arg_param<Args> && ...)
 struct SyscallTypes<Ret (*)(SystemCallHandler &, WrappedGasAmount, Args...)>
   : public SyscallTypeParams<Args...> {
   constexpr static std::tuple<SystemCallHandler &, WrappedGasAmount>
-  extra_args(SystemCallHandler &handler, WrappedGasAmount total_available_gas)
+  extra_args(SystemCallHandler *handler, WrappedGasAmount total_available_gas)
   {
-    return {handler, total_available_gas};
+    return {*handler, total_available_gas};
   }
 };
 
@@ -98,9 +109,9 @@ requires (is_syscall_arg_param<Args> && ...)
 struct SyscallTypes<Ret (*)(SystemCallHandler &, Args...)>
   : public SyscallTypeParams<Args...> {
   constexpr static std::tuple<SystemCallHandler &>
-  extra_args(SystemCallHandler &handler, WrappedGasAmount /*unused*/)
+  extra_args(SystemCallHandler *handler, WrappedGasAmount /*unused*/)
   {
-    return {handler};
+    return {*handler};
   }
 };
 
@@ -111,7 +122,7 @@ requires (is_syscall_arg_param<Args> && ...)
 struct SyscallTypes<Ret (*)(WrappedGasAmount, Args...)>
   : public SyscallTypeParams<Args...> {
   constexpr static std::tuple<WrappedGasAmount>
-  extra_args(SystemCallHandler & /*unused*/,
+  extra_args(SystemCallHandler * /*unused*/,
              WrappedGasAmount total_available_gas)
   {
     return {total_available_gas};
@@ -121,7 +132,7 @@ struct SyscallTypes<Ret (*)(WrappedGasAmount, Args...)>
 template<typename Ret, typename... Args>
 requires (is_syscall_arg_param<Args> && ...)
 struct SyscallTypes<Ret (*)(Args...)> : public SyscallTypeParams<Args...> {
-  constexpr static std::tuple<> extra_args(SystemCallHandler & /*unused*/,
+  constexpr static std::tuple<> extra_args(SystemCallHandler * /*unused*/,
                                            WrappedGasAmount /*unused*/)
   {
     return {};
@@ -328,33 +339,10 @@ disarm_outputs(std::tuple<Args...> &args)
   }(std::make_index_sequence<std::tuple_size_v<std::tuple<Args...>>>{});
 }
 
-// Translates the in-flight exception into an Unrecoverable result. Call only
-// from inside a catch handler; the bare throw rethrows to classify.
-template<SyscallNo Syscall, typename... Args>
-SyscallInnerResult
-translate_syscall_body_exception(std::tuple<Args...> &args) noexcept
-{
-  try {
-    throw;
-  } catch (std::exception const &e) {
-    // The diagnostic itself allocates and could throw again (issue #3372);
-    // report through the no-allocation fallback if it does.
-    try {
-      error("unrecoverable: syscall {} body threw: {}", Syscall, e.what());
-    } catch (...) {
-      report_dropped_syscall_trace("syscall-body exception diagnostic");
-    }
-  } catch (...) {
-    report_dropped_syscall_trace("non-std exception from syscall body");
-  }
-  disarm_outputs(args);
-  return SyscallInnerResult{HostFnError{HostFnErrorCode::Unrecoverable},
-                            WrappedGasAmount{0}};
-}
-
 template<is_syscall_meta SyscallMeta, typename Args, size_t... Is>
 MaybeAsyncSyscallInnerResult
-run_syscall_body(SystemCallHandler &handler, WrappedGasAmount gas_remaining,
+// NOLINTNEXTLINE(bugprone-exception-escape): unexpected exceptions are fatal.
+run_syscall_body(SystemCallHandler *handler, WrappedGasAmount gas_remaining,
                  bool alias_check_passed, Args &args,
                  std::index_sequence<Is...> /*unused*/) noexcept
 {
@@ -363,7 +351,9 @@ run_syscall_body(SystemCallHandler &handler, WrappedGasAmount gas_remaining,
   if (!(SyscallArgParams<typename syscall_t::template arg_i<Is>>::validate(
             std::get<Is>(args)) &&
         ...)) {
-    if (auto *stats = handler.get_transaction_stats()) {
+    if (auto *stats = !kSyscallIsStateless<SyscallMeta> || handler
+                          ? handler->get_transaction_stats()
+                          : nullptr) {
       stats->syscall_fault_count++;
     }
     disarm_outputs(args);
@@ -372,27 +362,23 @@ run_syscall_body(SystemCallHandler &handler, WrappedGasAmount gas_remaining,
 
   // Check whether any inputs/outputs were aliased
   if (!alias_check_passed) {
-    if (auto *stats = handler.get_transaction_stats()) {
+    if (auto *stats = !kSyscallIsStateless<SyscallMeta> || handler
+                          ? handler->get_transaction_stats()
+                          : nullptr) {
       stats->syscall_fault_count++;
     }
-    try {
-      trace("Syscall {} faulted due to aliased memory regions",
-            SyscallMeta::kSyscallNo);
-    } catch (std::exception const &e) {
-      report_dropped_syscall_trace(e.what());
-    }
+    trace("Syscall {} faulted due to aliased memory regions",
+          SyscallMeta::kSyscallNo);
     disarm_outputs(args);
     return kFaultResult;
   }
 
   if constexpr (!SyscallMeta::kIsReadOnlySyscall) {
-    if (handler.is_read_only()) {
-      try {
-        trace("Syscall {} is not read-only, but called in read-only mode",
-              SyscallMeta::kSyscallNo);
-      } catch (std::exception const &e) {
-        report_dropped_syscall_trace(e.what());
-      }
+    static_assert(!kSyscallIsStateless<SyscallMeta>,
+                  "a stateless syscall has no frame to check for read-only");
+    if (handler->is_read_only()) {
+      trace("Syscall {} is not read-only, but called in read-only mode",
+            SyscallMeta::kSyscallNo);
       disarm_outputs(args);
       return SyscallInnerResult{
           HostFnStatus<SyscallErrorCode>{
@@ -402,41 +388,28 @@ run_syscall_body(SystemCallHandler &handler, WrappedGasAmount gas_remaining,
   }
 
   if (runtime_log_level(LogLevel::kTrace)) {
-    // Once the syscall inputs are parsed, we can print them in a formatted
-    // log message. Formatting allocates, so keep it best-effort: this runs in
-    // the noexcept syscall body and must not crash on allocation failure
-    // (issue #2562).
-    try {
-      trace("Syscall {} Input: {}", SyscallMeta::kSyscallNo,
-            make_syscall_args_message<0>(
-                SyscallMeta::kInputNames,
-                std::tuple{SyscallArgParams<typename syscall_t::template arg_i<
-                    Is>>::deref(std::get<Is>(args))...}));
-    } catch (std::exception const &e) {
-      report_dropped_syscall_trace(e.what());
-    }
+    trace(
+        "Syscall {} Input: {}", SyscallMeta::kSyscallNo,
+        make_syscall_args_message<0>(
+            SyscallMeta::kInputNames,
+            std::tuple{
+                SyscallArgParams<typename syscall_t::template arg_i<Is>>::deref(
+                    std::get<Is>(args))...}));
   }
 
   if constexpr (SyscallMeta::kSyscallNo != kNoTracingSyscall) {
     if (auto *trace_data =
-            handler.get_syscall_trace_data<SyscallMeta::kSyscallNo>()) {
-      // Copying inputs into the XDR trace record allocates and can throw.
-      // Keep it best-effort rather than panicking: this runs in the noexcept
-      // syscall body, so a thrown std::bad_alloc would terminate an honest
-      // caller before the mock entrypoint's catch could translate it. Drop
-      // the trace inputs and continue (issue #2561).
-      try {
-        [&]<size_t... Inputs>(std::index_sequence<Inputs...> /*unused*/) {
-          set_syscall_trace_inputs(
-              trace_data->inputs,
-              std::tuple{
-                  SyscallArgParams<typename syscall_t::template arg_i<Inputs>>::
-                      deref(std::get<Inputs>(args))...});
-        }(std::make_index_sequence<
-            std::tuple_size_v<decltype(trace_data->inputs)>>{});
-      } catch (std::exception const &e) {
-        report_dropped_syscall_trace(e.what());
-      }
+            !kSyscallIsStateless<SyscallMeta> || handler
+                ? handler->get_syscall_trace_data<SyscallMeta::kSyscallNo>()
+                : nullptr) {
+      [&]<size_t... Inputs>(std::index_sequence<Inputs...> /*unused*/) {
+        set_syscall_trace_inputs(
+            trace_data->inputs,
+            std::tuple{
+                SyscallArgParams<typename syscall_t::template arg_i<Inputs>>::
+                    deref(std::get<Inputs>(args))...});
+      }(std::make_index_sequence<
+          std::tuple_size_v<decltype(trace_data->inputs)>>{});
     }
   }
 
@@ -454,34 +427,19 @@ run_syscall_body(SystemCallHandler &handler, WrappedGasAmount gas_remaining,
   // Invoke the inner syscall
   // template only required because we can't do auto [...handler] =
   // handler_pack; yet.  This would be so much cleaner in c++26.
-  //
-  // The inner syscall bodies run arbitrary allocating storage/cache/frame
-  // logic against attacker-controlled inputs, so this is the exception
-  // boundary for all of them: anything that escapes (most commonly
-  // std::bad_alloc under memory pressure) is translated into a structured
-  // Unrecoverable result here instead of terminating hogexec (issue #3400
-  // and siblings). The inner bodies are deliberately not noexcept so the
-  // translation happens here instead of at their own boundary via
-  // std::terminate(); this lambda is noexcept so that boundary is
-  // reestablished immediately around the catch.
-  auto res = [&]<size_t... ExtraArgs>(
-                 std::index_sequence<ExtraArgs...> /*unused*/) noexcept
-      -> MaybeAsyncSyscallInnerResult {
-    try {
-      return SyscallMeta::kInnerFunc(
-          std::get<ExtraArgs>(extra_args)...,
-          SyscallArgParams<typename syscall_t::template arg_i<Is>>::deref(
-              std::get<Is>(args))...);
-    } catch (...) {
-      return translate_syscall_body_exception<SyscallMeta::kSyscallNo>(args);
-    }
+  return [&]<size_t... ExtraArgs>(
+             std::index_sequence<ExtraArgs...> /*unused*/) noexcept
+             -> MaybeAsyncSyscallInnerResult {
+    return SyscallMeta::kInnerFunc(
+        std::get<ExtraArgs>(extra_args)...,
+        SyscallArgParams<typename syscall_t::template arg_i<Is>>::deref(
+            std::get<Is>(args))...);
   }(std::make_index_sequence<std::tuple_size_v<decltype(extra_args)>>{});
-  return res;
 }
 
 template<is_syscall_meta SyscallMeta, typename Args>
 SyscallResult
-finish_syscall(SyscallInnerResult body_result, SystemCallHandler &handler,
+finish_syscall(SyscallInnerResult body_result, SystemCallHandler *handler,
                WrappedGasAmount gas_remaining, Args &args)
 {
   using syscall_t = SyscallTypesOf<SyscallMeta>;
@@ -497,31 +455,24 @@ finish_syscall(SyscallInnerResult body_result, SystemCallHandler &handler,
   };
 
   // Account for the reserved crossing on every path, including rejected calls
-  // and bodies that suspended or threw. Saturate to avoid wrapping the charge.
+  // and bodies that suspended. Saturate to avoid wrapping the charge.
   gas_consumed =
       WrappedGasAmount{saturating_add(gas_consumed.get(), kSyscallBaseCost)};
 
   if (runtime_log_level(LogLevel::kTrace)) {
-    // The inner syscall has already run and written its outputs; formatting
-    // them for the trace log allocates. Keep it best-effort so an allocation
-    // failure here does not abandon the gas accounting below after a
-    // successful side effect (issue #2562).
+    // NOLINTNEXTLINE(bugprone-exception-escape): diagnostic OOM is fatal.
     [&]<size_t... Is>(std::index_sequence<Is...> /*unused*/) noexcept {
-      try {
-        bool is_syscall_error =
-            !syscall_result.has_value() ||
-            (*syscall_result) != SyscallErrorCode::kSyscallErrorCodeNone;
-        trace("Syscall {} Output: {}", SyscallMeta::kSyscallNo,
-              is_syscall_error
-                  ? syscall_error_message(syscall_result)
-                  : make_syscall_args_message<SyscallMeta::kInputNames.size()>(
-                        SyscallMeta::kOutputNames,
-                        std::tuple{
-                            SyscallArgParams<typename syscall_t::template arg_i<
-                                Is>>::deref(std::get<Is>(args))...}));
-      } catch (std::exception const &e) {
-        report_dropped_syscall_trace(e.what());
-      }
+      bool is_syscall_error =
+          !syscall_result.has_value() ||
+          (*syscall_result) != SyscallErrorCode::kSyscallErrorCodeNone;
+      trace("Syscall {} Output: {}", SyscallMeta::kSyscallNo,
+            is_syscall_error
+                ? syscall_error_message(syscall_result)
+                : make_syscall_args_message<SyscallMeta::kInputNames.size()>(
+                      SyscallMeta::kOutputNames,
+                      std::tuple{
+                          SyscallArgParams<typename syscall_t::template arg_i<
+                              Is>>::deref(std::get<Is>(args))...}));
     }(std::make_index_sequence<syscall_t::kNumArgs>{});
   }
 
@@ -548,11 +499,7 @@ finish_syscall(SyscallInnerResult body_result, SystemCallHandler &handler,
       case HostFnErrorCode::ValidationFailure:
         return false;
       case HostFnErrorCode::Unrecoverable:
-        try {
-          error("Unrecoverable: syscall_entry_outer got Unrecoverable");
-        } catch (std::exception const &e) {
-          report_dropped_syscall_trace(e.what());
-        }
+        error("Unrecoverable: syscall_entry_outer got Unrecoverable");
         return false;
       case HostFnErrorCode::OutOfGas:
       case HostFnErrorCode::Exit:
@@ -566,6 +513,7 @@ finish_syscall(SyscallInnerResult body_result, SystemCallHandler &handler,
     return true;
   }();
 
+  // NOLINTNEXTLINE(bugprone-exception-escape): diagnostic OOM is fatal.
   syscall_result = [&]() noexcept -> HostFnStatus<SyscallErrorCode> {
     if (is_handleable_error) {
       if (gas_consumed.get() >= gas_remaining.get()) {
@@ -580,13 +528,9 @@ finish_syscall(SyscallInnerResult body_result, SystemCallHandler &handler,
       // If the syscall cannot return to the guest environment but the syscall
       // tried to return an error code, abort the entire call frame.
       if (runtime_log_level(LogLevel::kTrace)) {
-        try {
-          trace("Syscall {} attempted to return an error code {} but cannot "
-                "return",
-                SyscallMeta::kSyscallNo, x23::show(*syscall_result));
-        } catch (std::exception const &e) {
-          report_dropped_syscall_trace(e.what());
-        }
+        trace("Syscall {} attempted to return an error code {} but cannot "
+              "return",
+              SyscallMeta::kSyscallNo, x23::show(*syscall_result));
       }
       return {HostFnError{HostFnErrorCode::Exit}};
     }
@@ -600,14 +544,12 @@ finish_syscall(SyscallInnerResult body_result, SystemCallHandler &handler,
 
   GasAmount clamped_consume = std::min(gas_consumed.get(), gas_remaining.get());
 
-  handler.finish_syscall_trace(syscall_result,
-                               gas_remaining.get() - clamped_consume);
+  if (!kSyscallIsStateless<SyscallMeta> || handler) {
+    handler->finish_syscall_trace(syscall_result,
+                                  gas_remaining.get() - clamped_consume);
+  }
   return SyscallResult{std::move(syscall_result), clamped_consume};
 }
-
-// report_dropped_syscall_trace() lives in syscall_types.h so the per-syscall
-// inner bodies (which also materialize optional XDR trace outputs and must not
-// panic on allocation failure) can share it.
 
 // This logic -- validating all of the syscall inputs, calling the inner
 // syscall, logging, read-only checks, and returning the result -- is common to
@@ -637,96 +579,75 @@ finish_syscall(SyscallInnerResult body_result, SystemCallHandler &handler,
 // epilogue included, is done by the time this returns.
 template<is_syscall_meta SyscallMeta, typename Args>
 SyscallResult
-wrap_after_parse_direct(bool alias_check_passed, SystemCallHandler &handler,
+wrap_after_parse_direct(bool alias_check_passed, SystemCallHandler *handler,
                         const GasAmount gas_remaining, SyscallNo syscall_no,
                         Args args)
 {
   using syscall_t = SyscallTypesOf<SyscallMeta>;
+  static_assert(kSyscallBodyIsDirect<SyscallMeta>);
 
-  handler.start_syscall_trace(syscall_no, gas_remaining);
+  if (!kSyscallIsStateless<SyscallMeta> || handler) {
+    handler->start_syscall_trace(syscall_no, gas_remaining);
+  }
 
-  auto body = run_syscall_body<SyscallMeta>(
+  // Destroy the MaybeAsync temporary before the epilogue needs to clean it up.
+  auto body_result = run_syscall_body<SyscallMeta>(
       handler, WrappedGasAmount{gas_remaining}, alias_check_passed, args,
-      std::make_index_sequence<syscall_t::kNumArgs>{});
-  assert(body.has_value());
+      std::make_index_sequence<syscall_t::kNumArgs>{})();
 
-  return finish_syscall<SyscallMeta>(body(), handler,
+  return finish_syscall<SyscallMeta>(body_result, handler,
                                      WrappedGasAmount{gas_remaining}, args);
 }
 
 // For a body that might wait.
 template<is_syscall_meta SyscallMeta, typename Args>
 x23::Async<SyscallResult>
-wrap_after_parse_async(bool alias_check_passed, SystemCallHandler &handler,
+wrap_after_parse_async(bool alias_check_passed, SystemCallHandler *handler,
                        const GasAmount gas_remaining, SyscallNo syscall_no,
                        Args args)
 {
   using syscall_t = SyscallTypesOf<SyscallMeta>;
+  static_assert(!kSyscallIsStateless<SyscallMeta>,
+                "a stateless syscall never waits");
 
-  handler.start_syscall_trace(syscall_no, gas_remaining);
+  handler->start_syscall_trace(syscall_no, gas_remaining);
 
   auto body = run_syscall_body<SyscallMeta>(
       handler, WrappedGasAmount{gas_remaining}, alias_check_passed, args,
       std::make_index_sequence<syscall_t::kNumArgs>{});
 
-  // A body that ran to completion is already here; one that had to wait
-  // suspends us until it is done. Either way nothing may escape: a body that
-  // completed its Async with an exception rethrows at this co_await rather
-  // than at the call above, so the same translation the direct call gets has
-  // to be repeated here (issue #3400 and siblings).
-  // Seeded only because SyscallInnerResult is not default-constructible.
-  SyscallInnerResult body_result{HostFnError{HostFnErrorCode::Unrecoverable},
-                                 WrappedGasAmount{0}};
-  try {
-    body_result = co_await body;
-  } catch (...) {
-    body_result =
-        translate_syscall_body_exception<SyscallMeta::kSyscallNo>(args);
-  }
+  auto body_result = co_await body;
 
   co_return std::move(
       finish_syscall<SyscallMeta>(body_result, handler,
                                   WrappedGasAmount{gas_remaining}, args));
 }
 
-// Runs a parsed syscall: directly when its body returns its result, as a
-// coroutine when it might wait. Whatever escapes either is translated here to
-// Unrecoverable: on the coroutine path, a failure to allocate the frame, which
-// x23's promises turn into a throw; on the direct path, the handler's trace
-// bookkeeping, the one part of it that is not noexcept. Two of the three
-// callers do not go through wrap_outer(), so this cannot live at a call site.
-//
-// No disarm_outputs() here: args has already moved into the callee's
-// parameter, whose destructor flushes it during unwinding. Survivable only
-// because Unrecoverable discards the transaction.
+// Runs a parsed syscall directly or through a coroutine when it may wait.
+// [handler] may be null only for a stateless syscall.
 template<is_syscall_meta SyscallMeta, typename Args>
 MaybeAsyncSyscallResult
-wrap_after_parse(bool alias_check_passed, SystemCallHandler &handler,
+wrap_after_parse(bool alias_check_passed, SystemCallHandler *handler,
                  const GasAmount gas_remaining, SyscallNo syscall_no,
                  Args &&args) noexcept
 {
-  try {
-    if constexpr (kSyscallBodyIsDirect<SyscallMeta>) {
-      return wrap_after_parse_direct<SyscallMeta>(alias_check_passed, handler,
-                                                  gas_remaining, syscall_no,
-                                                  std::forward<Args>(args));
+  if constexpr (!kSyscallIsStateless<SyscallMeta>) {
+    // Out of line, so the panic does not keep this from inlining.
+    if (handler == nullptr) [[unlikely]] {
+      [] [[gnu::noinline, gnu::cold]] (SyscallNo no) noexcept {
+        x23::panic("syscall {} given a null SystemCallHandler", no);
+      }(syscall_no);
     }
-    else {
-      return wrap_after_parse_async<SyscallMeta>(alias_check_passed, handler,
-                                                 gas_remaining, syscall_no,
-                                                 std::forward<Args>(args));
-    }
-  } catch (std::exception const &e) {
-    try {
-      error("unrecoverable: syscall {} could not run: {}", syscall_no,
-            e.what());
-    } catch (...) {
-      report_dropped_syscall_trace("syscall setup diagnostic");
-    }
-    return SyscallResult{HostFnError{HostFnErrorCode::Unrecoverable}, 0};
-  } catch (...) {
-    report_dropped_syscall_trace("non-std exception setting up syscall");
-    return SyscallResult{HostFnError{HostFnErrorCode::Unrecoverable}, 0};
+  }
+  if constexpr (kSyscallBodyIsDirect<SyscallMeta>) {
+    return wrap_after_parse_direct<SyscallMeta>(alias_check_passed, handler,
+                                                gas_remaining, syscall_no,
+                                                std::forward<Args>(args));
+  }
+  else {
+    return wrap_after_parse_async<SyscallMeta>(alias_check_passed, handler,
+                                               gas_remaining, syscall_no,
+                                               std::forward<Args>(args));
   }
 }
 
@@ -761,9 +682,7 @@ wrap_outer(SystemCallHandler &handler, ExecutionContext context,
               typename syscall_t::template arg_i<Is>>(guard, context.memory,
                                                       input_args)...};
 
-    // wrap_after_parse() is noexcept and translates a failure to allocate the
-    // coroutine frame, so nothing escapes into this noexcept lambda.
-    return wrap_after_parse<SyscallMeta>(guard.check(), handler,
+    return wrap_after_parse<SyscallMeta>(guard.check(), &handler,
                                          context.gas_remaining, syscall_no,
                                          std::move(parsed_args));
   }(std::make_index_sequence<syscall_t::kNumArgs>{});

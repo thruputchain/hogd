@@ -16,7 +16,6 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstring>
-#include <exception>
 #include <functional>
 #include <iterator>
 #include <memory>
@@ -334,7 +333,7 @@ Loglet::free(ItemHeader *item)
   //
   // This only is safe if the loglet is not yet given to the compactor.
   if constexpr (Rewind) {
-    // Byte-pointer subtraction within start_'s std::byte[] array — well-defined
+    // Byte-pointer subtraction within start_'s std::byte[] array: well-defined
     // and replaces the prior implementation-defined uintptr_t arithmetic.
     auto pos =
         static_cast<size_t>(reinterpret_cast<std::byte *>(item) - start_);
@@ -498,32 +497,20 @@ public:
   UniqueLoglet(LogletAllocator &allocator, Loglet *ll)
     : allocator_(&allocator), ll_(ll)
   {}
-  ~UniqueLoglet()
-  {
-    try {
-      reset();
-    } catch (const std::exception &e) {
-      error("Couldn't free UniqueLoglet: {}", e.what());
-    }
-  }
+  // NOLINTNEXTLINE(bugprone-exception-escape)
+  ~UniqueLoglet() { reset(); }
 
   // Enable move and disable copy.
   UniqueLoglet(UniqueLoglet &&ul) noexcept
     : allocator_(ul.allocator_), ll_(std::exchange(ul.ll_, nullptr))
   {}
+  // NOLINTNEXTLINE(bugprone-exception-escape)
   UniqueLoglet &operator=(UniqueLoglet &&ul) noexcept
   {
     if (this == &ul)
       return *this;
     allocator_ = ul.allocator_;
-    if (ll_) {
-      try {
-        allocator_->free(ll_);
-      } catch (const std::exception &e) {
-        error("Couldn't free UniqueLoglet: {}", e.what());
-      }
-    }
-    ll_ = std::exchange(ul.ll_, nullptr);
+    reset(std::exchange(ul.ll_, nullptr));
     return *this;
   }
   UniqueLoglet(const UniqueLoglet &ul) = delete;

@@ -2,6 +2,7 @@
 
 #include <chrono>
 #include <format>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -45,7 +46,8 @@ public:
 
   // Names what this process does and, when it has one, the position that
   // current_block_height reports. Call once at startup.
-  x23::Async<void> set_role(std::string role, std::string main_position = {});
+  x23::Async<void> set_role(std::string role, std::string main_position = {},
+                            std::optional<NetworkHash> network_hash = {});
   // [detail] says why the process is not ready; it is cleared on every call.
   x23::Async<void> set_status(Status status, std::string detail = {});
   x23::Async<void> set_current_block_height(BlockHeight current_block_height);
@@ -83,6 +85,7 @@ private:
   std::string executable_path_;
   std::string role_;
   std::string main_position_;
+  std::optional<NetworkHash> network_hash_;
   Status status_ = Status::kStarting;
   std::string status_detail_;
   Timestamp last_updated_timestamp_;

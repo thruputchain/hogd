@@ -67,9 +67,10 @@ protected:
           for (uint8_t val : cd) {
             auto res = co_await ctx.syscall<SyscallNo::kRetrocausalQueueInsert>(
                 key, std::as_bytes(std::span(&val, 1)));
-            if (!res.has_value())
+            if (!res.has_value()) {
               co_return NativeContractBuilder::host_fn_error_conversion(
                   res.error());
+            }
           }
           co_return InvokeStatus<void>{};
         });
@@ -83,9 +84,10 @@ protected:
             auto res =
                 co_await ctx.syscall<SyscallNo::kRetrocausalQueueConsume>(
                     key, false, std::span<std::byte>{}, entry_len);
-            if (!res.has_value())
+            if (!res.has_value()) {
               co_return NativeContractBuilder::host_fn_error_conversion(
                   res.error());
+            }
           }
           co_return InvokeStatus<void>{};
         });
@@ -94,9 +96,10 @@ protected:
         2, [](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
           auto key = make_storage_key("rcq0");
           auto res = co_await ctx.syscall<SyscallNo::kDeleteObject>(key);
-          if (!res.has_value())
+          if (!res.has_value()) {
             co_return NativeContractBuilder::host_fn_error_conversion(
                 res.error());
+          }
           co_return InvokeStatus<void>{};
         });
     // method 3: set bytestring (type change from RCQ)
@@ -106,9 +109,10 @@ protected:
           auto key = make_storage_key("rcq0");
           auto res = co_await ctx.syscall<SyscallNo::kBytestringSet>(
               key, std::as_bytes(std::span(cd)));
-          if (!res.has_value())
+          if (!res.has_value()) {
             co_return NativeContractBuilder::host_fn_error_conversion(
                 res.error());
+          }
           co_return InvokeStatus<void>{};
         });
     // method 4: delete + recreate (delete then insert)
@@ -117,17 +121,19 @@ protected:
           auto const &cd = ctx.handler().get_calldata();
           auto key = make_storage_key("rcq0");
           auto del = co_await ctx.syscall<SyscallNo::kDeleteObject>(key);
-          if (!del.has_value())
+          if (!del.has_value()) {
             co_return NativeContractBuilder::host_fn_error_conversion(
                 del.error());
+          }
           if (del.value() != SyscallErrorCode::kSyscallErrorCodeNone)
             co_return InvokeError{InvokeErrorCode::Deterministic};
           for (uint8_t val : cd) {
             auto ins = co_await ctx.syscall<SyscallNo::kRetrocausalQueueInsert>(
                 key, std::as_bytes(std::span(&val, 1)));
-            if (!ins.has_value())
+            if (!ins.has_value()) {
               co_return NativeContractBuilder::host_fn_error_conversion(
                   ins.error());
+            }
           }
           co_return InvokeStatus<void>{};
         });
@@ -183,11 +189,13 @@ protected:
            TxSlot &s) -> model::Async {
           co_await set.bg();
           auto handler = [&]() {
-            if constexpr (Proposal)
+            if constexpr (Proposal) {
               return self->make_new_system_call_handler(s.tx, *self->context_);
-            else
+            }
+            else {
               return self->make_new_system_call_handler_validation(
                   s.tx.tx, *self->context_, s.proposal);
+            }
           }();
           auto res = handler.root_invoke()();
           if (!res.is_root_success()) {

@@ -232,6 +232,16 @@ public:
     grant_initial_tokens_for_account(address);
   }
 
+  void write_invalid_age(const ContractAddress &address, uint8_t row_type)
+  {
+    const auto key = make_address_key(address, Prefix::kNativeTokenAge);
+    const std::array<std::byte, 1> truncated{};
+    CHECK(get_db()
+              .get_ramdb()
+              .put(std::as_bytes(std::span(key)), row_type, truncated)
+              .has_value());
+  }
+
   HogDbStatus<int128_t> read_address_balance(const ContractAddress &address)
   {
     return get_db().read_address_balance(address);
@@ -274,6 +284,8 @@ public:
   {
     return get_db().read_nnint128(key);
   }
+
+  RPCContext &db_context() { return *ctx_; }
 
   // This getter is used by [auth_test.cc].
   MempoolCoordinatorRpc &mempool_coord_rpc()

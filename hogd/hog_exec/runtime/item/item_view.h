@@ -8,6 +8,7 @@
 #include <unordered_map>
 #include <utility>
 #include <variant>
+#include <vector>
 
 #include "address_auth.hh"
 #include "auth_claim.hh"
@@ -194,7 +195,7 @@ public:
   [[nodiscard]] x23::Async<SystemStatus<const QueueEntry *>>
   get_next_item(ExecutionModeData &execution_mode_data, bool advance_cursor);
 
-  [[nodiscard]] SyscallStatus<void> insert_entry(QueueEntry const &entry);
+  [[nodiscard]] SyscallStatus<void> insert_entry(QueueEntry entry);
 
   // Bytes of queue entries get_delta() would copy, with no observations.
   size_t delta_payload_bytes() const;
@@ -225,11 +226,19 @@ private:
 
   void construct_consume_delta();
 
+  // Frame copies share the entries (#5312). Safe: an entry never changes once
+  // added.
+  using SharedEntries = std::vector<Rc<const QueueEntry>>;
+  struct ConsumeDelta {
+    RetrocausalQueuePastBlockConsumeDelta past_block_consume;
+    SharedEntries current_block_consumed;
+  };
+
   // The delta under construction. get_delta() encodes consume and replace as
   // the wire's RetrocausalQueueConsume.
   struct QueueDelta {
-    x23::Ptr<RetrocausalQueueConsumeDelta> consume;
-    RetrocausalQueueInsertDelta insert;
+    x23::Ptr<ConsumeDelta> consume;
+    SharedEntries added_entries;
     // Set for a key this transaction deleted or overwrote; consume then holds
     // only current-block entries.
     bool replace = false;
@@ -324,6 +333,23 @@ private:
   std::unique_ptr<InternalAuthData> internal_auth_data_;
 };
 
+// The OutboundQueueInsert calls a contract has made in the transaction so far
+// and not discarded. The delta carries this running total: each push replaces
+// the previous one, and a frame that aborts takes its inserts with it.
+class OutboundQueueItem {
+public:
+  explicit OutboundQueueItem(uint32_t inserts) : inserts_(inserts) {}
+
+  uint32_t inserts() const { return inserts_; }
+
+  StorageDelta get_delta() const;
+
+  constexpr static ItemViewType kItemType = ItemViewType::kOutboundQueue;
+
+private:
+  uint32_t inserts_;
+};
+
 // Maintain the modifications of one InvocationFrame to one address.
 // Provides for a transaction a locally consistent view of a storage item,
 // with modifications to the item up to that point in the transaction applied to
@@ -371,10 +397,10 @@ public:
   // Replaces the pending write. The view's storage flags are left as they
   // are: only set_flags() changes them.
   template<typename ItemType>
-  [[nodiscard]] SyscallStatus<void> set(ItemType const &type)
+  [[nodiscard]] SyscallStatus<void> set(ItemType item)
   {
-    if constexpr (requires(ItemType const &item) { item.validate(); }) {
-      if (auto validate_result = type.validate(); !validate_result) {
+    if constexpr (requires(ItemType const &i) { i.validate(); }) {
+      if (auto validate_result = item.validate(); !validate_result) {
         // Validation check asserts that the written item type is well-formed.
         return validate_result;
       }
@@ -393,7 +419,7 @@ public:
     // snapshot. (following the principle of "sequential contracts should look
     // as normal as possible" when running in a try_invoke/queue loop)
 
-    delta_args_.emplace<ItemType>(type);
+    delta_args_.emplace<ItemType>(std::move(item));
     return {};
   }
 
@@ -443,7 +469,7 @@ public:
 private:
   std::variant<UnmodifiedItem, DeletedItem, BytestringItem, NNIntItem,
                NativeTokenBalanceItem, RetrocausalQueueItem, ReplayCacheItem,
-               AddressAuthDataItem>
+               AddressAuthDataItem, OutboundQueueItem>
       delta_args_;
   StorageDeltaFlagSet flags_ = std::to_underlying(StorageDeltaFlags::None);
 

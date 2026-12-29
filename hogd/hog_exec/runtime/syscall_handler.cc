@@ -10,7 +10,6 @@
 #include <limits>
 #include <map>
 #include <memory>
-#include <new>
 #include <optional>
 #include <span>
 #include <utility>
@@ -32,7 +31,6 @@
 #include "hogd/base/xdr_util.h"
 #include "hogd/container/flat_key_set.h"
 #include "hogd/crypto/crypto.h"
-#include "hogd/hog_event/utilities.h"
 #include "hogd/hog_exec/common/status.h"
 #include "hogd/hog_exec/components/auth_subtoken.h"
 #include "hogd/hog_exec/components/contract_trait.h"
@@ -53,6 +51,7 @@
 #include "hogd/hog_exec/runtime/runtime.h"
 #include "hogd/hog_exec/runtime/rv32/stack_usage.h"
 #include "invoke_flag.hh"
+#include "outbound_queue.hh"
 #include "precompiles.hh"
 #include "retrocausal_queue.hh"
 #include "rpc_types.hh"
@@ -302,33 +301,22 @@ SystemCallHandler::perform_initial_validation()
     }
   }
 
-  // make() allocates proportional to attacker-influenced input (the maps and
-  // each rv32 translation), and this runs inside an x23 coroutine where an
-  // escaping throw is fatal. The old attachment deep copy ran in the ctor
-  // under executor_context's bad_alloc containment; that containment moves
-  // here with the work. Contain bad_alloc only -- allocation-free, so the
-  // handler itself cannot rethrow -- and keep anything else terminating,
-  // since it is a genuine bug.
-  try {
-    std::optional<ContractRejectDiagnostic> rejection;
-    auto [res, gas_consumed] =
-        NewContractSet::make(contracts_to_deploy_, runtime_context_,
-                             config_params(), rejection);
-    if (!res.has_value()) {
-      if (rejection.has_value()) {
-        warn("tx {}: refusing attached contract {}: {}",
-             show_byte_array(get_source_tx_hash()), rejection->contract_index,
-             x23::show(rejection->code));
-        report_contract_rejection(*rejection);
-      }
-      return {res.error(), gas_consumed};
+  std::optional<ContractRejectDiagnostic> rejection;
+  auto [res, gas_consumed] =
+      NewContractSet::make(contracts_to_deploy_, runtime_context_,
+                           config_params(), rejection);
+  if (!res.has_value()) {
+    if (rejection.has_value()) {
+      warn("tx {}: refusing attached contract {}: {}",
+           show_byte_array(get_source_tx_hash()), rejection->contract_index,
+           x23::show(rejection->code));
+      report_contract_rejection(*rejection);
     }
-    newly_created_contracts_ = std::move(*res);
-
-    return {InvokeStatus<void>{}, gas_consumed};
-  } catch (std::bad_alloc const &) {
-    return {InvokeError{InvokeErrorCode::Unrecoverable}, 0};
+    return {res.error(), gas_consumed};
   }
+  newly_created_contracts_ = std::move(*res);
+
+  return {InvokeStatus<void>{}, gas_consumed};
 }
 
 bool
@@ -458,28 +446,28 @@ SystemCallHandler::get_most_recent_frame_output() const
   return *invocation_frame_stack_.get_active_frame_child_return_output();
 }
 
-x23::Vec<TxEmittedEvent>
-SystemCallHandler::get_most_recent_frame_events() const
+TxEmissions
+SystemCallHandler::get_most_recent_frame_emissions() const
 {
   if (last_frame_finished_) {
     assert(invocation_frame_stack_.empty());
     if (!last_frame_.has_value()) {
-      return x23::Vec<TxEmittedEvent>();
+      return TxEmissions{};
     }
     // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
     if (last_frame_.value().should_revert()) {
-      return x23::Vec<TxEmittedEvent>();
+      return TxEmissions{};
     }
     // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
-    return last_frame_.value().get_events();
+    return last_frame_.value().get_emissions();
   }
   // No frame finished and none is active (invoke rejected before any frame
-  // started): there are no frame events to report. Kept symmetric with
+  // started): there are no frame emissions to report. Kept symmetric with
   // get_most_recent_frame_output() so both handle the pre-frame state.
   if (invocation_frame_stack_.empty()) {
-    return x23::Vec<TxEmittedEvent>();
+    return TxEmissions{};
   }
-  return invocation_frame_stack_.copy_active_frame_events();
+  return invocation_frame_stack_.copy_active_frame_emissions();
 }
 
 InvocationFrameOutput
@@ -503,23 +491,23 @@ SystemCallHandler::extract_most_recent_frame_output()
   return std::move(*output);
 }
 
-x23::Vec<TxEmittedEvent>
-SystemCallHandler::extract_most_recent_frame_events()
+TxEmissions
+SystemCallHandler::extract_most_recent_frame_emissions()
 {
-  // Mirrors get_most_recent_frame_events().
+  // Mirrors get_most_recent_frame_emissions().
   if (last_frame_finished_) {
     assert(invocation_frame_stack_.empty());
     // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
     if (!last_frame_.has_value() || last_frame_.value().should_revert()) {
-      return x23::Vec<TxEmittedEvent>();
+      return TxEmissions{};
     }
     // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
-    return last_frame_.value().extract_events();
+    return last_frame_.value().extract_emissions();
   }
   if (invocation_frame_stack_.empty()) {
-    return x23::Vec<TxEmittedEvent>();
+    return TxEmissions{};
   }
-  return invocation_frame_stack_.extract_active_frame_events();
+  return invocation_frame_stack_.extract_emissions();
 }
 
 InvokeStatus<void>
@@ -635,9 +623,9 @@ SystemCallHandler::try_commit_transaction()
   // transaction as a no-op: body effects are discarded, but RCQ observations
   // and the replay nonce are still committed (see commit_body_discarded).
   if (last_frame.should_revert()) {
-    // Extract the events so that the reverted transaction's events cannot be
-    // sent later to the event server.
-    last_frame.extract_events();
+    // Extract the emissions so that a reverted transaction's emissions cannot
+    // be sent later to the event server.
+    last_frame.extract_emissions();
     co_return co_await commit_body_discarded(
         ExecResult::ExecResultTxRootFrameReverted);
   }
@@ -646,7 +634,7 @@ SystemCallHandler::try_commit_transaction()
   // HogDb leaves the last savepoint for this push.
   //
   // Validation mode pushes no per-frame subtransactions, so the root frame's
-  // try_invoke_frame_count_ must still be 0 here. This is load-bearing: if a
+  // try_invoke_frame_count_ must still be 0 here. This matters: if a
   // future refactor bumps it in validation, mark_frame_as_failed on a later
   // failure path would pop_subtransactions a savepoint that was never pushed.
   assert(!std::holds_alternative<ValidationModeData>(execution_mode_data_) ||
@@ -723,7 +711,7 @@ SystemCallHandler::abort_transaction()
   // panic when an honest test FFI caller closes an uncommitted handler after an
   // event-emitting root_invoke (issue #2454).
   if (last_frame_.has_value()) {
-    last_frame_.value().extract_events();
+    last_frame_.value().extract_emissions();
   }
   HogexecMetrics::mark_tx_failed(root_invoke_result_,
                                  get_block_execution_mode());
@@ -1265,6 +1253,12 @@ SystemCallHandler::get_trace() const
   return invocation_frame_trace_.get();
 }
 
+std::unique_ptr<InvocationFrameTrace>
+SystemCallHandler::extract_trace()
+{
+  return std::move(invocation_frame_trace_);
+}
+
 DbConflictResult const &
 SystemCallHandler::last_commit_conflict() const
 {
@@ -1411,7 +1405,8 @@ SystemCallHandler::~SystemCallHandler()
               transaction_committed_or_aborted_);
       }
     }
-    if (last_frame_.has_value() && !last_frame_->extract_events().empty() &&
+    if (last_frame_.has_value() &&
+        !last_frame_->get_emissions().events.empty() &&
         root_invoke_succeeded()) {
       panic("SystemCallHandler destroyed with events to emit");
     }
@@ -1573,9 +1568,9 @@ SystemCallHandler::emit_events(ExecResult exec_result,
                                ProposedTransaction proposed_tx)
 {
   assert(exec_result != ExecResult::ExecResultOK || root_invoke_succeeded());
-  auto events = (root_invoke_succeeded() && last_frame_.has_value())
-                    ? last_frame_.value().extract_events()
-                    : x23::Vec<TxEmittedEvent>{};
+  auto emissions = (root_invoke_succeeded() && last_frame_.has_value())
+                       ? last_frame_.value().extract_emissions()
+                       : TxEmissions{};
   // The handler is finished once events are emitted, so move the root output
   // (which carries the return buffer) rather than copying it.
   auto root_output =
@@ -1589,9 +1584,9 @@ SystemCallHandler::emit_events(ExecResult exec_result,
           .exec_result = exec_result,
           .root_output = std::move(root_output),
           .gas_consumed = root_invoke_result_.gas_consumed_,
-          .events = std::move(events),
+          .events = std::move(emissions.events),
       },
-      std::move(proposed_tx));
+      std::move(proposed_tx), emissions.outbound_messages);
 }
 
 SyscallStatus<void>
@@ -1621,28 +1616,30 @@ SystemCallHandler::log_event(Topic const *topic0, Topic const *topic1,
     return SyscallError{SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput};
   }
 
-  x23::Buf buf;
-  uint32_t num_topics = 0;
+  // Build the bytes in the event itself, at their final size: one allocation.
+  TxEmittedEvent event{.contract_address = get_current_address(),
+                       .num_topics = 0,
+                       .serialized_event = {}};
+  auto &bytes = event.serialized_event;
+  bytes.reserve(serialized_size);
   if (topic0) {
-    buf.append_range(*topic0);
-    num_topics++;
+    bytes.append_range(*topic0);
+    event.num_topics++;
   }
   if (topic1) {
-    buf.append_range(*topic1);
-    num_topics++;
+    bytes.append_range(*topic1);
+    event.num_topics++;
   }
   if (topic2) {
-    buf.append_range(*topic2);
-    num_topics++;
+    bytes.append_range(*topic2);
+    event.num_topics++;
   }
 
-  buf.append_range(
+  bytes.append_range(
       std::span<const uint8_t>(reinterpret_cast<const uint8_t *>(data.data()),
                                data.size()));
 
-  invocation_frame_stack_.log_event(
-      make_tx_emitted_event(get_current_address(), num_topics,
-                            std::as_bytes(std::span(buf))));
+  invocation_frame_stack_.log_event(std::move(event));
   return {};
 }
 
@@ -2312,13 +2309,8 @@ SystemCallHandler::retrocausal_queue_consume(StorageKeyContractData const &key,
 
 GasAmount
 SystemCallHandler::peek_native_token_balance_load_gas(
-    ContractAddress const &contract_address)
+    FrameItemKey const &item_key)
 {
-  AddressAndKey addrkey{.address = contract_address,
-                        .key =
-                            StorageKey(StorageKeyType::FreeNativeTokenBalance)};
-  const FrameItemKey item_key = FrameItemKey::from(addrkey);
-
   auto *item_view = invocation_frame_stack_.get_item_view(item_key);
   assert(item_view);
 
@@ -2349,16 +2341,10 @@ SystemCallHandler::native_token_balance_with_add(int128_t base, int128_t add)
 }
 
 x23::MaybeAsync<SystemStatus<StorageRead<int128_t>>>
-SystemCallHandler::get_native_token_balance(
-    ContractAddress const &contract_address)
+SystemCallHandler::get_native_token_balance(FrameItemKey const &item_key)
 {
   using Read = StorageRead<int128_t>;
   using BalanceStatus = SystemStatus<Read>;
-
-  AddressAndKey addrkey{.address = contract_address,
-                        .key =
-                            StorageKey(StorageKeyType::FreeNativeTokenBalance)};
-  const FrameItemKey item_key = FrameItemKey::from(addrkey);
 
   auto *item_view = invocation_frame_stack_.get_item_view(item_key);
   assert(item_view);
@@ -2490,7 +2476,7 @@ modify_auth_data(InvocationFrameStack &invocation_frame_stack,
   assert(item_view->get<UnmodifiedItem>());
   AddressAuthDataItem new_item;
   mutate(new_item);
-  return item_view->set(new_item);
+  return item_view->set(std::move(new_item));
 }
 } // namespace
 
@@ -2517,6 +2503,36 @@ SystemCallHandler::set_address_required_weight(Weight required_weight)
                           [&](AddressAuthDataItem &item) {
                             item.set_required_weight(required_weight);
                           });
+}
+
+SyscallStatus<void>
+SystemCallHandler::insert_outbound_message(OutboundMessageId const &message_id)
+{
+  assert(!invocation_frame_stack_.empty());
+  auto *item_view = invocation_frame_stack_.get_item_view(
+      AddressAndKey{.address = get_current_address(),
+                    .key = StorageKey(StorageKeyType::OutboundQueue)});
+  assert(item_view);
+
+  uint32_t inserts = 0;
+  if (auto const *queue = item_view->get<OutboundQueueItem>()) {
+    inserts = queue->inserts();
+  }
+  else {
+    // Only this method writes an outbound queue key.
+    CHECK_PTR(item_view->get<UnmodifiedItem>());
+  }
+
+  if (inserts >= config_params().max_outbound_queue_block_entries) {
+    return SyscallError{SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput};
+  }
+  if (auto set = item_view->set(OutboundQueueItem{inserts + 1}); !set) {
+    return set;
+  }
+  invocation_frame_stack_.add_outbound_message(
+      OutboundMessage{.sender = get_current_address(),
+                      .message_id = message_id});
+  return SyscallStatus<void>{};
 }
 
 const AuthClaim &

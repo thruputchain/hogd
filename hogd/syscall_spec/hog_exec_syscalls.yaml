@@ -8,6 +8,8 @@
 #   needs_context: (default true) inner body is handed the SystemCallHandler&
 #              (syscall_handler). Set false for a syscall that needs nothing
 #              of the handler's state.
+#   stateless: (default false) can run outside a transaction, where the
+#              SystemCallHandler* handed to its body, if any, is null.
 #   needs_gas: (default false) inner body is handed the frame's remaining gas
 #              (WrappedGasAmount remaining_gas) to reserve variable,
 #              input-dependent costs.
@@ -21,12 +23,10 @@
 syscalls:
   SHA256:
     needs_gas: true
+    stateless: true
   ConsoleLog:
     needs_context: false
   Exit:
-    needs_context: false
-  # A no-op until outbound messages are recorded.
-  OutboundQueueInsert:
     needs_context: false
   SHA256Update:
     needs_gas: true
@@ -35,14 +35,18 @@ syscalls:
   VerifySignature:
     needs_context: false
     needs_gas: true
+    stateless: true
   Ristretto255Msm:
     needs_gas: true
   U256Sqrt:
     needs_gas: true
+    stateless: true
   U256MulDivRem:
     needs_gas: true
+    stateless: true
   U128MulDivRem:
     needs_gas: true
+    stateless: true
   Invoke:
     needs_gas: true
     # Invoke recurses into Runtime::invoke, so it suspends wherever the child

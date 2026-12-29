@@ -156,9 +156,10 @@ connect_to_event_sched_server(const ServerAddress &address)
   auto client =
       make_rpc_client<EventSched1>(host_port, false,
                                    kEventSchedulerRpcMaxMessageSize)();
-  if (!client)
+  if (!client) {
     panic("connect_to_event_sched_server failed: {}",
           client.error().error_code().message());
+  }
   return std::move(*client);
 }
 
@@ -180,9 +181,10 @@ connect_to_exec_server(const ExecCard &card)
     panic("Failed to parse exec server address");
   }
   auto client = make_rpc_client<ExecutorSched1>(host_port, false)();
-  if (!client)
+  if (!client) {
     panic("connect_to_exec_server failed: {}",
           client.error().error_code().message());
+  }
   return std::move(*client);
 }
 
@@ -210,21 +212,33 @@ open_block(bench_db_sched_client_t &db_sched_client,
   info("opening block {}", block_number);
   auto start_time = x23::fastclock::now();
 
+  // An executor registers with the event server as it opens its block, and the
+  // event server rejects that with BadBlockID until the scheduler has opened
+  // the block. Open the event block first, as hog_mempool does.
+  if (auto event_res = event_sched_client.eventsched_open_block(block_number)();
+      event_res != RPCError::kRPCNone) {
+    panic("Failed to open event block {}: {}", block_number, event_res);
+  }
+
   auto [async, cb] = x23::make_async<void>();
   std::atomic<size_t> n_remaining_execs = exec_clients.size();
 
   for (auto &exec_client : exec_clients) {
     [](auto &exec_client, uint64_t block_number, BlockHeight block_height,
        std::atomic<size_t> &n_remaining_execs, auto &cb) -> x23::Detached {
-      co_await exec_client.executorsched_open_proposal_block(
-          block_number, test_block_execution(block_height));
+      const ExecResult res =
+          co_await exec_client.executorsched_open_proposal_block(
+              block_number, test_block_execution(block_height));
+      if (res != ExecResult::ExecResultOK) {
+        panic("Failed to open executor proposal block {}: {}", block_number,
+              res);
+      }
       if (n_remaining_execs.fetch_sub(1, std::memory_order_relaxed) == 1) {
         cb();
       }
     }(exec_client, block_number, block_height, n_remaining_execs, cb);
   }
 
-  auto event_async = event_sched_client.eventsched_open_block(block_number);
   auto issue_time = x23::fastclock::now();
   auto res = db_sched_client.dbsched_create_snapshot(
       parent_block_number, block_number,
@@ -234,7 +248,6 @@ open_block(bench_db_sched_client_t &db_sched_client,
   }
   auto create_time = x23::fastclock::now();
   async();
-  event_async();
   auto done_time = x23::fastclock::now();
 
   std::println("opening: issue_time {} create_time {} done_time {}",
@@ -300,7 +313,7 @@ close_block(bench_db_sched_client_t &db_sched_client,
   ConsensusValue event_value{};
   event_value.prev_hash = sha256(prev_value);
   event_value.proposal_header.block_height = block_height;
-  event_value.proposal_header.events_hash = event_result.root_hash();
+  event_value.proposal_header.events_hash = event_result.roots().events_hash;
   auto event_commit_res =
       event_sched_client.eventsched_commit_block(block_number, event_value)();
   if (event_commit_res != RPCError::kRPCNone) {
