@@ -170,6 +170,7 @@ syscall_MintAuthToken_inner(
           &auth_token.root_node, x23::BufView{input_serialized_auth_token},
           size_t{syscall_handler.config_params().max_auth_token_depth});
       !status) [[unlikely]] {
+    CHECK(status.error() == x23::XdrErrorCode::kMalformed);
     return SyscallInnerResult{
         SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput,
         WrappedGasAmount{0}};
