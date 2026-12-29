@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "db_sched.hh"
+#include "hogd/base/async_join.h"
 #include "hogd/base/average_age.h"
 #include "hogd/base/chunk_items.h"
 #include "hogd/base/chunk_position.h"
@@ -521,9 +522,7 @@ Scheduler::prune_transaction_outcomes()
       prune_transaction_outcomes_locked(shard, scheduler.current_block());
     }(*this, shard));
   }
-  for (auto &handle : handles) {
-    co_await handle;
-  }
+  co_await AsyncJoin::all(handles);
 }
 
 void
@@ -610,9 +609,7 @@ Scheduler::record_committed_transaction_outcomes(
           }
         }(*this, transaction_outcome_shards_[i], batches[i], outcome));
   }
-  for (auto &handle : handles) {
-    co_await handle;
-  }
+  co_await AsyncJoin::all(handles);
 }
 
 void
@@ -923,9 +920,7 @@ Scheduler::add_txs(const x23::XdrVec<SignedTransaction> &txs,
     }(&chunk, txs, tx_hashes, signed_tx_hashes, on_variant, ages, outcomes,
                                                         *this));
   }
-  for (x23::Async<void> &handle : handles) {
-    co_await handle;
-  }
+  co_await AsyncJoin::all(handles);
 
   std::vector<AccountKey> account_keys;
   account_keys.reserve(ages.found.size());
@@ -1240,9 +1235,7 @@ Scheduler::process_transfers(const BlockTransfers &transfers)
       co_return;
     }(chunk, &transfers, this));
   }
-  for (x23::Async<void> &handle : handles) {
-    co_await handle;
-  }
+  co_await AsyncJoin::all(handles);
 }
 
 void
@@ -1639,13 +1632,8 @@ Scheduler::remove_from_scheduler(x23::span<const TransactionHash> tx_hashes)
         }(&chunks[i], tx_hashes, accounts, *this));
   }
   size_t total_removed_from_runqueue = 0;
-  // There may be fewer chunks that [kNumThreads], so we iterate through the
-  // number of chunks. If we were to iterate through all of the awaitables,
-  // we would deadlock waiting on awaitables for coroutines that do not have a
-  // chunk.
-  for (size_t i = 0; i < chunks.size(); i++) {
-    x23::Async<size_t> &handle = handles[i];
-    total_removed_from_runqueue += co_await handle;
+  for (const size_t removed : co_await AsyncJoin::all(handles)) {
+    total_removed_from_runqueue += removed;
   }
 
   // [accounts.for_each()] holds each shard's lock while it runs its callback,

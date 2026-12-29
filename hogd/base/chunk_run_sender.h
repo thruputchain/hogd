@@ -4,13 +4,13 @@
 #include <atomic>
 #include <concepts>
 #include <cstdint>
-#include <exception>
 #include <limits>
 #include <ranges>
 #include <span>
 #include <utility>
 #include <vector>
 
+#include "hogd/base/async_join.h"
 #include "hogd/base/chunk_items.h"
 #include "hogd/base/chunk_position.h"
 #include "hogd/base/coropoll.h"
@@ -85,32 +85,12 @@ public:
     for (size_t i = 0; i < worker_count; ++i) {
       workers.push_back(worker());
     }
-    x23::XdrStatus<void> result;
-#ifdef __cpp_exceptions
-    std::exception_ptr failure;
-#endif
-    for (auto &worker : workers) {
-#ifdef __cpp_exceptions
-      try {
-#endif
-        auto status = co_await worker;
-        if (result && !status) {
-          result = status;
-        }
-#ifdef __cpp_exceptions
-      } catch (...) {
-        if (!failure) {
-          failure = std::current_exception();
-        }
-      }
-#endif
-    }
-#ifdef __cpp_exceptions
-    if (failure) {
-      std::rethrow_exception(failure);
-    }
-#endif
-    co_return result;
+    const std::vector<x23::XdrStatus<void>> replies =
+        co_await AsyncJoin::all(workers);
+    const auto failed = std::ranges::find_if(replies, [](const auto &reply) {
+      return !reply.has_value();
+    });
+    co_return failed == replies.end() ? x23::XdrStatus<void>{} : *failed;
   }
 
   [[nodiscard]] x23::Async<void>
