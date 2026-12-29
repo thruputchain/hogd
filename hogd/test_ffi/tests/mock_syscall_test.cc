@@ -35,7 +35,7 @@ namespace hogd {
 
 namespace {
 
-std::pair<HostFnStatus<SyscallErrorCode>, WrappedGasAmount>
+SyscallInnerResult
 int_type_test(uint32_t inp_1, int128_t const &inp_128,
               int128_t const &inp_128_by_value, uint32_t &out_1,
               uint64_t &out_2, int128_t &out_128)
@@ -50,7 +50,7 @@ int_type_test(uint32_t inp_1, int128_t const &inp_128,
   return {SyscallErrorCode::kSyscallErrorCodeNone, WrappedGasAmount{0}};
 }
 
-std::pair<HostFnStatus<SyscallErrorCode>, WrappedGasAmount>
+SyscallInnerResult
 span_type_test(std::span<const std::byte> span_in,
                std::span<std::byte> span_out)
 {
@@ -68,20 +68,20 @@ span_type_test(std::span<const std::byte> span_in,
   return {SyscallErrorCode::kSyscallErrorCodeNone, WrappedGasAmount{0}};
 }
 
-std::pair<HostFnStatus<SyscallErrorCode>, WrappedGasAmount>
+SyscallInnerResult
 no_return_test()
 {
   return {SyscallErrorCode::kSyscallErrorCodeNone, WrappedGasAmount{0}};
 }
 
-std::pair<HostFnStatus<SyscallErrorCode>, WrappedGasAmount>
+SyscallInnerResult
 signed_i32_type_test(int32_t input_value)
 {
   EXPECT_EQ(input_value, -1);
   return {SyscallErrorCode::kSyscallErrorCodeNone, WrappedGasAmount{0}};
 }
 
-std::pair<HostFnStatus<SyscallErrorCode>, WrappedGasAmount>
+SyscallInnerResult
 unsigned_u32_type_test(uint32_t input_value)
 {
   // The inner syscall is only reached when the (by-value, non-pointer) slot
@@ -90,13 +90,13 @@ unsigned_u32_type_test(uint32_t input_value)
   return {SyscallErrorCode::kSyscallErrorCodeNone, WrappedGasAmount{0}};
 }
 
-std::pair<HostFnStatus<SyscallErrorCode>, WrappedGasAmount>
+SyscallInnerResult
 gas_metering_test()
 {
   return {SyscallErrorCode::kSyscallErrorCodeNone, WrappedGasAmount{5}};
 }
 
-std::pair<HostFnStatus<SyscallErrorCode>, WrappedGasAmount>
+SyscallInnerResult
 error_syscall_test()
 {
   return {SyscallErrorCode::kSyscallErrorCodeNoReturnBufferAvailable,

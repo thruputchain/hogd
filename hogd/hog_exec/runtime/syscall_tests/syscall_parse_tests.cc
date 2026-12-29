@@ -390,11 +390,12 @@ memory_parser(const char *name, bool is_output)
 }
 
 constexpr std::array kMemoryParsers = {
-    memory_parser<const int128_t &>("input reference", false),
-    memory_parser<const int128_t *>("optional input", false),
-    memory_parser<std::span<const std::byte>>("input span", false),
-    memory_parser<int128_t &>("output reference", true),
-    memory_parser<std::span<std::byte>>("output span", true),
+    memory_parser<const int128_t &>("input reference", /*is_output=*/false),
+    memory_parser<const int128_t *>("optional input", /*is_output=*/false),
+    memory_parser<std::span<const std::byte>>("input span",
+                                              /*is_output=*/false),
+    memory_parser<int128_t &>("output reference", /*is_output=*/true),
+    memory_parser<std::span<std::byte>>("output span", /*is_output=*/true),
 };
 
 // Where a second sixteen-byte argument goes relative to a first at 16: on

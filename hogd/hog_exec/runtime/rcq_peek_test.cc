@@ -34,11 +34,6 @@ namespace hogd {
 class SyscallRcqPeekTest : public ::testing::Test,
                            public NativeContractTestFramework {
 public:
-  SyscallRcqPeekTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
   static constexpr StorageKeyContractData kStorageKey =
       NativeContractTestFramework::make_storage_key("rcq_peek");
 

@@ -9,6 +9,7 @@
 #include <compare>
 #include <concepts>
 #include <cstdint>
+#include <expected>
 #include <format>
 #include <map>
 #include <memory>
@@ -113,28 +114,50 @@ std::string msg_show_stat(const rpc_msg &msg);
 // bytes.
 constexpr inline size_t kMaxRecordPayloadSize = 0x7fffffffUZ;
 
+// The high bit of a record marker, set on a record's final fragment.
+constexpr inline std::uint32_t kLastFragment = 0x8000'0000U;
+
 // Reject a message-size cap that a single-fragment record marker cannot
 // represent.  Checked once when a stream/client is created (not on the hot
 // path) so an unsupported cap fails loudly at setup rather than silently
 // truncating a record marker at send time.
+[[nodiscard]] inline XdrStatus<void>
+try_check_max_message_size(size_t max_message_size)
+{
+  if (max_message_size > kMaxRecordPayloadSize) [[unlikely]]
+    return XdrError{XdrErrorCode::kMalformed};
+  return {};
+}
+
 inline void
 check_max_message_size(size_t max_message_size)
 {
-  if (max_message_size > kMaxRecordPayloadSize) [[unlikely]]
-    throw XdrBadInput("max_message_size {} exceeds ONC RPC single-fragment "
-                      "record limit {}",
-                      max_message_size, kMaxRecordPayloadSize);
+  if (!try_check_max_message_size(max_message_size)) [[unlikely]]
+    X23_THROW_OR_ABORT(XdrBadInput(
+        "max_message_size {} exceeds ONC RPC single-fragment record limit {}",
+        max_message_size, kMaxRecordPayloadSize));
 }
 
-template<is_xdr_serializable... X>
-Buf
-make_record(const rpc_msg &msg, const X &...x)
+// Append one record; length errors leave the destination unchanged.
+template<size_t N, is_xdr_serializable... X>
+[[nodiscard, gnu::always_inline]] inline XdrStatus<void>
+try_make_record_to(Vec<uint8_t, N> *bufp, const rpc_msg &msg, const X &...x)
 {
-  Buf ret = serialize(std::uint32_t{}, msg, x...);
-  x23assert(ret.size() <= 0x80000003UZ);
-  putbe<std::uint32_t>(ret.data(), 0x80000000 | (ret.size() - 4));
-  return ret;
+  size_t old_size = bufp->size();
+  if (auto status =
+          try_serialize_to<N, kMaxRecordPayloadSize + sizeof(uint32_t)>(
+              bufp, std::uint32_t{}, msg, x...);
+      !status) [[unlikely]]
+    return status;
+  putbe<std::uint32_t>(bufp->data() + old_size,
+                       kLastFragment | (bufp->size() - old_size - 4));
+  return {};
 }
+
+namespace detail {
+// Error replies have only bounded header fields and always fit one record.
+void make_error_record_to(Buf *bufp, const rpc_msg &msg);
+} // namespace detail
 
 inline bool
 rpc_is_success(const rpc_msg &m)
@@ -217,6 +240,23 @@ struct RpcLogger {
     : logfd_(logfd), peername_(std::move(peername))
   {}
   RpcLogger(int peerfd, int logfd = default_logfd) noexcept;
+
+  template<typename Logger>
+  [[nodiscard]] static std::expected<Logger, Errno> try_make(int peerfd,
+                                                             int logfd)
+  {
+    if constexpr (requires(Logger &logger) {
+                    { logger.try_assign(peerfd, logfd) } -> std::same_as<Errno>;
+                  }) {
+      Logger logger;
+      if (auto err = logger.try_assign(peerfd, logfd))
+        return err;
+      return logger;
+    }
+    else
+      return Logger{peerfd, logfd};
+  }
+
   bool active() const { return logfd_ >= 0; }
 
   template<typename Meta>
@@ -316,6 +356,8 @@ struct RpcCsvLogger {
 
   RpcCsvLogger() noexcept = default;
   RpcCsvLogger(int peerfd, int = RpcLogger::default_logfd);
+  // Disables logging on failure.
+  [[nodiscard]] Errno try_assign(int peerfd, int = RpcLogger::default_logfd);
   bool active() const { return logfd_ >= 0; }
 
   static double timestamp()
@@ -403,6 +445,26 @@ struct RpcTraceMode {
 
   Mode mode{kNone};
   int fd{-1};
+
+  [[nodiscard]] auto try_with_logger(BorrowedFd peerfd, auto fn)
+      -> std::invoke_result_t<decltype(fn), RpcNoLogger>
+      requires std::convertible_to<
+          Errno, std::invoke_result_t<decltype(fn), RpcNoLogger>>
+  {
+    switch (mode) {
+    case kTrace:
+      return std::invoke(std::move(fn), RpcLogger{peerfd.get(), fd});
+    case kCsv:
+    {
+      RpcCsvLogger logger;
+      if (auto err = logger.try_assign(peerfd.get(), fd))
+        return err;
+      return std::invoke(std::move(fn), std::move(logger));
+    }
+    default:
+      return std::invoke(std::move(fn), RpcNoLogger{peerfd.get(), fd});
+    }
+  }
 
   decltype(auto) with_logger(BorrowedFd peerfd, auto fn)
       requires std::invocable<decltype(fn), RpcNoLogger>

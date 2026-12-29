@@ -11,57 +11,16 @@ permissions:
 
 jobs:
   dependency-policy:
-    name: dependency-policy (${{ matrix.workspace }})
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - workspace: hogd/rust
-          - workspace: built_contracts
-            # Its manifest uses cargo-features, so cargo must be nightly. Keep
-            # in sync with built_contracts/rust-toolchain.toml and audit.yml.
-            toolchain: nightly-2026-05-01
-            submodules: built_contracts/integration_test_contracts
-          - workspace: x23/tests/rust_check
     permissions:
       contents: read
-    uses: thruputchain/actions/.github/workflows/rust-dependency-policy.yml@1d443428ad57d036a8b8287c90b842ed212768c6
+    uses: thruputchain/actions/.github/workflows/rust-dependency-policy.yml@334358a82e2460e601b6e2734b7f42dc55dbe482
     with:
-      working-directory: ${{ matrix.workspace }}
-      toolchain: ${{ matrix.toolchain || 'stable' }}
-      submodules: ${{ matrix.submodules || '' }}
-
-  # Policy in each workspace's .cargo/cooldown.toml.
-  cooldown:
-    runs-on: namespace-profile-hogd-linux-2604;overrides.cache-tag=hogd-cooldown
-    permissions:
-      contents: read
-    steps:
-      - name: Checkout
-        uses: namespacelabs/nscloud-checkout-action@def520b6c21233362f09c9ceda4352c51cceca26 # v8.2.2
-        with:
-          persist-credentials: false
-          submodules: false
-
+      # hogd/rust's deny.toml applies to both workspaces, and each
+      # workspace's .cargo/cooldown*.toml to its own cooldown check.
+      working-directory: hogd/rust
+      manifest-paths: ../../built_contracts/Cargo.toml
+      # built_contracts' manifest uses cargo-features, so cargo must be
+      # nightly. Keep in sync with built_contracts/rust-toolchain.toml.
+      toolchain: nightly-2026-05-01
       # built_contracts has workspace members in this submodule.
-      - name: Initialize submodules
-        run: git submodule update --init --depth 1 -- built_contracts/integration_test_contracts
-
-      - name: Configure Namespace Cache
-        uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1.7.0
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            ~/.cargo/cooldown-check
-            ~/.cache/rustup
-
-      - name: Use Cached rustup Home
-        uses: ./.github/actions/cached-rustup-home
-
-      - uses: ./.github/actions/cooldown-check
-        with:
-          directories: |
-            hogd/rust
-            built_contracts
-            x23/tests/rust_check
+      submodules: built_contracts/integration_test_contracts

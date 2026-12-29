@@ -3,7 +3,6 @@
 #include <cstddef>
 #include <span>
 #include <string_view>
-#include <utility>
 
 #include "event.hh"
 #include "hogd/base/log.h"
@@ -14,7 +13,7 @@
 
 namespace hogd {
 
-std::pair<HostFnStatus<SyscallErrorCode>, WrappedGasAmount>
+SyscallInnerResult
 syscall_ConsoleLog_inner(std::span<const std::byte> input_buffer)
 {
   // Logging the contract-controlled payload formats into heap-backed buffers
@@ -30,7 +29,7 @@ syscall_ConsoleLog_inner(std::span<const std::byte> input_buffer)
   return {SyscallErrorCode::kSyscallErrorCodeNone, WrappedGasAmount{0}};
 };
 
-std::pair<HostFnStatus<SyscallErrorCode>, WrappedGasAmount>
+SyscallInnerResult
 syscall_LogEvent_inner(SystemCallHandler &syscall_handler, Topic const *topic0,
                        Topic const *topic1, Topic const *topic2,
                        std::span<const std::byte> data)

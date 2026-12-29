@@ -43,11 +43,11 @@ target_include_directories(components_test_objects PRIVATE ${CMAKE_BINARY_DIR})
 add_dependencies(components_test_objects all_contract_headers)
 
 add_executable(components_test
-  components_test_main.cc
   $<TARGET_OBJECTS:components_test_objects>
 )
 target_link_libraries(
   components_test
+  hog_exec_test_main
   components
   components_library_exception
   hog_exec_common

@@ -32,7 +32,6 @@
 #include "invoke_args.hh"
 #include "invoke_flag.hh"
 #include "retrocausal_queue.hh"
-#include "rpc_types.hh"
 #include "storage_item.hh"
 #include "syscall.hh"
 #include "syscall_error.hh"
@@ -48,12 +47,6 @@ namespace hogd {
 
 // NOLINTNEXTLINE(misc-use-internal-linkage)
 class TracingTest : public ::testing::Test, public NativeContractTestFramework {
-public:
-  TracingTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
 protected:
   std::unique_ptr<RuntimeContext> runtime_context_;
 
@@ -361,7 +354,7 @@ TEST_F(TracingTest, NestedInvokeDeploymentNotFound)
   ASSERT_EQ(invoke_syscall->status.syscall_return_code(),
             SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput);
 
-  // No child trace — invoke returned before start_frame
+  // No child trace: invoke returned before start_frame
   auto const &invoke_trace = invoke_syscall->body.invoke();
   ASSERT_EQ(invoke_trace.outputs, nullptr);
 }
@@ -556,7 +549,7 @@ TEST_F(TracingTest, TryInvokeLockAcquireFailure)
 
   auto res1 = handler1.root_invoke()();
   ASSERT_TRUE(res1.is_root_success());
-  // Don't commit — keeps the exclusive lock held
+  // Don't commit: keeps the exclusive lock held
 
   // Tx 2: same invocation with tracing (try_invoke fails due to lock)
   auto handler2 = make_new_system_call_handler(
@@ -607,7 +600,7 @@ TEST_F(TracingTest, TryInvokeLockAcquireFailure)
   // Child frame is the writer contract
   ASSERT_EQ(child_trace.invocation.invoked_address, addr_writer);
 
-  // Child trace shows Return — the child's deterministic execution succeeded,
+  // Child trace shows Return: the child's deterministic execution succeeded,
   // but the trace status is reported as the child's execution result, before
   // the lock acquisition check fails and converts the frame result to
   // Deterministic
@@ -663,7 +656,7 @@ TEST_F(TracingTest, RcqInsertOversizedEntryWithTracing)
 // A short (here, zero-length) contract output buffer must not affect the debug
 // trace: GetReturnedBuffer records the full pre-truncation return buffer
 // regardless of how much fit in the contract's buffer. This distinguishes the
-// new behavior — the old code recorded an empty buffer when nothing was copied.
+// new behavior: the old code recorded an empty buffer when nothing was copied.
 TEST_F(TracingTest, GetReturnedBufferTracesFullBufferDespiteShortOutput)
 {
   constexpr ContractAddress kCallerAddress = make_contract_address(0);

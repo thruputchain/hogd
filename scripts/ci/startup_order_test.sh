@@ -95,7 +95,7 @@ CHUCKD_BIN="${CHUCKD_BIN:-$BUILD_DIR/chuckd.dev}"
 SCPD_BIN="${SCPD_BIN:-$BUILD_DIR/scpd.dev}"
 SETTLE_SECS="${SETTLE_SECS:-25}"
 # Stagger launches by a few seconds so a service genuinely starts before the
-# next one — the launch order is then the actual wall-clock order, which is
+# next one; the launch order is then the actual wall-clock order, which is
 # what these scenarios are predicated on (e.g. coordinator-first needs the
 # coordinator to truly precede auth/hog-exec/hog-db).
 STAGGER_SECS="${STAGGER_SECS:-3}"
@@ -227,7 +227,7 @@ launch() {
     # num-blocks is deliberately huge: the loadgen drives one block per
     # loop iteration on demand (no upfront allocation), so a large count
     # just keeps the bench running well past the settle window. This is a
-    # startup-order test — we want every process up and busy at check time,
+    # startup-order test: we want every process up and busy at check time,
     # then killed by cleanup; we do not want the bench to run to completion
     # and tear the coordinator down mid-check.
     spawn chuckd "$CHUCKD_BIN" -l info --stack --config "$CHUCKD_CONFIG" \

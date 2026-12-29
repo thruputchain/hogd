@@ -215,7 +215,7 @@ load_cxs_integral_impl(std::span<const uint8_t> &data)
 // Load a uint64_t from a span of bytes.
 // Modifies the span to advance past the loaded value.
 template<std::unsigned_integral T>
-CxsStatus<T>
+[[nodiscard]] CxsStatus<T>
 load_cxs_uint(std::span<const uint8_t> &data)
 {
   if (auto status = check_size(data, 1); !status.has_value()) [[unlikely]] {
@@ -397,7 +397,7 @@ store_cxs_bool(x23::Buf &buf, bool value)
   store_cxs_uint<uint8_t>(buf, value ? 1 : 0);
 }
 
-inline CxsStatus<bool>
+[[nodiscard]] inline CxsStatus<bool>
 load_cxs_bool(std::span<const uint8_t> &data)
 {
   auto value = load_cxs_uint<uint8_t>(data);
@@ -411,7 +411,7 @@ load_cxs_bool(std::span<const uint8_t> &data)
 }
 
 template<std::signed_integral T>
-CxsStatus<T>
+[[nodiscard]] CxsStatus<T>
 load_cxs_int(std::span<const uint8_t> &data)
 {
   if (auto status = check_size(data, 1); !status.has_value()) [[unlikely]] {

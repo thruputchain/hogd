@@ -21,7 +21,6 @@
 #include "hogd/hog_exec/runtime/contract_trait_client.h"
 #include "hogd/hog_exec/runtime/native_contract_test_framework.h"
 #include "hogd/hog_exec/runtime/runtime.h"
-#include "rpc_types.hh"
 #include "transaction.hh"
 #include "types.hh"
 
@@ -89,12 +88,6 @@ u128_le(uint128_t value)
 // NOLINTNEXTLINE(misc-use-internal-linkage)
 class MathSyscallTestRv32Test : public ::testing::Test,
                                 public NativeContractTestFramework {
-public:
-  MathSyscallTestRv32Test()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
 protected:
   using math_syscall_test_meta =
       ContractTraitMeta<math_syscall_test::MathSyscallTest>;
@@ -149,8 +142,8 @@ protected:
     if (!returned.has_value()) {
       return std::nullopt;
     }
-    const auto decoded =
-        math_syscall_test_meta::decode_return<u8"u256_sqrt">(*returned, false);
+    const auto decoded = math_syscall_test_meta::decode_return<u8"u256_sqrt">(
+        *returned, /*manually_reverted=*/false);
     if (!decoded.has_value()) {
       ADD_FAILURE() << "u256_sqrt returned something that is not a root";
       return std::nullopt;
@@ -172,8 +165,9 @@ protected:
       return std::nullopt;
     }
     const auto decoded =
-        math_syscall_test_meta::decode_return<u8"u256_mul_div_rem">(*returned,
-                                                                    false);
+        math_syscall_test_meta::decode_return<u8"u256_mul_div_rem">(
+            *returned,
+            /*manually_reverted=*/false);
     if (!decoded.has_value()) {
       ADD_FAILURE() << "u256_mul_div_rem did not return three results";
       return std::nullopt;
@@ -197,8 +191,9 @@ protected:
       return std::nullopt;
     }
     const auto decoded =
-        math_syscall_test_meta::decode_return<u8"u128_mul_div_rem">(*returned,
-                                                                    false);
+        math_syscall_test_meta::decode_return<u8"u128_mul_div_rem">(
+            *returned,
+            /*manually_reverted=*/false);
     if (!decoded.has_value()) {
       ADD_FAILURE() << "u128_mul_div_rem did not return three results";
       return std::nullopt;

@@ -21,7 +21,7 @@
 namespace x23 {
 
 template<is_bytevec BufT, typename Read = decltype(&::read)>
-std::expected<size_t, Errno>
+[[nodiscard]] std::expected<size_t, Errno>
 read(BorrowedFd fd, BufT *buf, size_t len, Read readfn = &::read)
     requires requires(int f, void *b, size_t l) {
       { read(f, b, l) } -> std::convertible_to<ssize_t>;
@@ -45,7 +45,7 @@ read(BorrowedFd fd, BufT *buf, size_t len, Read readfn = &::read)
 // Keep reading until you have read len bytes.  Returns ECONNRESET on
 // a premature EOF.
 template<is_bytevec BufT>
-std::expected<size_t, Errno>
+[[nodiscard]] std::expected<size_t, Errno>
 fullread(BorrowedFd fd, BufT *buf, size_t len, bool eofok = false)
 {
   size_t nread = 0;
@@ -69,10 +69,10 @@ struct SeekBounds {
   off_t cur;
   off_t end;
 };
-std::expected<SeekBounds, Errno> seek_bounds(BorrowedFd fd);
+[[nodiscard]] std::expected<SeekBounds, Errno> seek_bounds(BorrowedFd fd);
 
 template<is_bytevec BufT>
-std::expected<size_t, Errno>
+[[nodiscard]] std::expected<size_t, Errno>
 readall(BorrowedFd fd, BufT *buf)
 {
   if (auto sb = seek_bounds(fd);
@@ -95,7 +95,7 @@ readall(BorrowedFd fd, BufT *buf)
 }
 
 template<is_bytevec BufT = Str>
-std::expected<BufT, Errno>
+[[nodiscard]] std::expected<BufT, Errno>
 readfile(std::filesystem::path p)
 {
   UniqueFd fd(open(p.c_str(), O_RDONLY));
@@ -105,15 +105,16 @@ readfile(std::filesystem::path p)
   return readall(fd, &buf).transform([&buf](size_t) { return std::move(buf); });
 }
 
-std::expected<void, Errno> fullwrite(BorrowedFd fd, BufView buf);
+[[nodiscard]] std::expected<void, Errno> fullwrite(BorrowedFd fd, BufView buf);
 
 // Writes every byte of `iov`, in order, with as few writev() calls as
 // IOV_MAX allows. Consumes `iov`: entries are advanced past what has been
 // written, so its contents are unspecified afterward.
-std::expected<void, Errno> fullwritev(BorrowedFd fd, std::span<iovec> iov);
+[[nodiscard]] std::expected<void, Errno> fullwritev(BorrowedFd fd,
+                                                    std::span<iovec> iov);
 
-std::expected<void, Errno> writefile(const std::filesystem::path &p,
-                                     BufView buf, bool sync = false,
-                                     int mode = 0666);
+[[nodiscard]] std::expected<void, Errno>
+writefile(const std::filesystem::path &p, BufView buf, bool sync = false,
+          int mode = 0666);
 
 } // namespace x23

@@ -809,6 +809,70 @@ class GateTests(unittest.TestCase):
                 entry["real_time"] *= 100
         self.assertNotIn("guard syscall/NNIntGet ", reference_text(run))
 
+    def noisy(self, run, name, cv):
+        """Set one row's stddev so its CV is `cv`, as one stalled repetition
+        does without moving the median."""
+        median = next(e["real_time"] for e in run["benchmarks"]
+                      if e["name"] == name
+                      and e.get("aggregate_name") == "median")
+        for entry in run["benchmarks"]:
+            if (entry["name"] == name
+                    and entry.get("aggregate_name") == "stddev"):
+                entry["real_time"] = median * cv
+        return run
+
+    def bytestring_run(self):
+        run = guardable_run()
+        for entry in stepped_bytestring_run()["benchmarks"]:
+            if entry["name"].startswith("entry/Bytestring"):
+                run["benchmarks"].append(entry)
+                run["benchmarks"].append(
+                    row(entry["name"], entry["real_time"] * 0.002,
+                        aggregate="stddev"))
+        return run
+
+    def test_a_referenced_row_with_one_bad_repetition_is_still_checked(self):
+        """hog10's BytestringGetLen/16384: median 136.5 ns, stddev 20.8 ns.
+
+        A 15% CV from one outlier is too noisy to admit a new guard, but the
+        median a committed guard checks did not move.
+        """
+        name = "entry/BytestringSet/16384"
+        path = write_reference(self, reference_text(self.bytestring_run()))
+        run = self.noisy(self.bytestring_run(), name, 0.15)
+        self.assertNotIn("guard bytestring/BytestringSet/16384 ",
+                         reference_text(run))
+        status, out = self.check(run, path)
+        self.assertEqual(status, 0, out)
+
+    def test_a_referenced_syscall_with_one_bad_repetition_is_still_checked(
+            self):
+        path = write_reference(self, reference_text(guardable_run()))
+        run = self.noisy(guardable_run(), "entry/NNIntGet", 0.15)
+        status, out = self.check(run, path)
+        self.assertEqual(status, 0, out)
+
+    def test_a_referenced_row_past_the_keep_cv_still_fails(self):
+        """The keep CV is looser, not absent."""
+        path = write_reference(self, reference_text(guardable_run()))
+        run = self.noisy(guardable_run(), "entry/NNIntGet",
+                         report.GUARD_KEEP_MAX_CV * 2)
+        status, out = self.check(run, path)
+        self.assertEqual(status, 1)
+        self.assertIn("syscall/NNIntGet: not measured", out)
+
+    def test_a_noisy_referenced_row_that_regressed_still_fails(self):
+        """Keeping a noisy row checked is what lets a regression in it show."""
+        path = write_reference(self, reference_text(guardable_run()))
+        run = self.noisy(guardable_run(), "entry/NNIntGet", 0.15)
+        for entry in run["benchmarks"]:
+            if entry["name"] == "entry/NNIntGet":
+                entry["real_time"] *= 3
+        status, out = self.check(run, path)
+        self.assertEqual(status, 1)
+        self.assertIn("syscall/NNIntGet: ", out)
+        self.assertNotIn("syscall/NNIntGet: not measured", out)
+
     def test_an_ill_conditioned_cell_is_not_guarded(self):
         """A cell whose frames dominate its own measurement.
 
@@ -859,6 +923,52 @@ class GateTests(unittest.TestCase):
             self.share_run(report.GUARD_MIN_SIGNAL_SHARE + 0.005)))
         status, out = self.check(
             self.share_run(report.GUARD_KEEP_SIGNAL_SHARE / 2), path)
+        self.assertEqual(status, 1)
+        self.assertIn("storage/NNIntGetFirstTouch/16/1: not measured", out)
+
+    def test_a_referenced_cell_with_one_bad_repetition_is_still_checked(self):
+        """A noisy referenced cell that is nearly all keys is still gated."""
+        cell = "frame/NNIntGetFirstTouch/16/4096"
+        key = "storage/NNIntGetFirstTouch/16/4096"
+        path = write_reference(self, reference_text(guardable_run()))
+        run = self.noisy(guardable_run(), cell, 0.144)
+        self.assertNotIn(f"guard {key} ", reference_text(run))
+        status, out = self.check(run, path)
+        self.assertEqual(status, 0, out)
+
+    def test_a_noisy_referenced_cell_that_regressed_still_fails(self):
+        cell = "frame/NNIntGetFirstTouch/16/4096"
+        path = write_reference(self, reference_text(guardable_run()))
+        run = self.noisy(guardable_run(), cell, 0.144)
+        for entry in run["benchmarks"]:
+            if entry["name"] == cell:
+                entry["real_time"] *= 4
+        status, out = self.check(run, path)
+        self.assertEqual(status, 1)
+        self.assertIn("storage/NNIntGetFirstTouch/16/4096: ", out)
+        self.assertNotIn("storage/NNIntGetFirstTouch/16/4096: not measured",
+                         out)
+
+    def test_a_noisy_referenced_cell_dominated_by_its_frames_fails(self):
+        """The keep bound is on the subtraction's error, not the row's CV."""
+        cell = "frame/NNIntGetFirstTouch/16/1"
+        text = reference_text(self.share_run(0.20))
+        self.assertIn("guard storage/NNIntGetFirstTouch/16/1 ", text)
+        path = write_reference(self, text)
+        run = self.noisy(self.share_run(0.20), cell, 0.08)
+        status, out = self.check(run, path)
+        self.assertEqual(status, 1)
+        self.assertIn("storage/NNIntGetFirstTouch/16/1: not measured", out)
+
+    def test_a_noisy_baseline_counts_against_a_referenced_cell(self):
+        """A noisy frames-only baseline counts against a quiet cell."""
+        text = reference_text(self.share_run(0.50))
+        self.assertIn("guard storage/NNIntGetFirstTouch/16/1 ", text)
+        path = write_reference(self, text)
+        status, out = self.check(self.share_run(0.50), path)
+        self.assertEqual(status, 0, out)
+        run = self.noisy(self.share_run(0.50), "frame/Push/16", 0.30)
+        status, out = self.check(run, path)
         self.assertEqual(status, 1)
         self.assertIn("storage/NNIntGetFirstTouch/16/1: not measured", out)
 

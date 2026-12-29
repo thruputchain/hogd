@@ -29,12 +29,12 @@ add_dependencies(
 
 add_executable(
   anomalies_test
-  anomalies_test_main.cc
   $<TARGET_OBJECTS:anomalies_test_objects>
 )
 
 target_link_libraries(
   anomalies_test
+  hog_exec_test_main
   precompiles
   runtime_test_lib
   storage_cost

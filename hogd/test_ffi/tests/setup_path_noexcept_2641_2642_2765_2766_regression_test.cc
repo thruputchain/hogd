@@ -8,8 +8,8 @@
 //   * #2641: create_db() runs a best-effort start trace before make_new_db().
 //     On a fresh process that lazily initializes x23::DebugFd, whose noexcept
 //     make_fd() assigned env_val = get_debug_env(...) (a std::string alloc)
-//     with no catch. make_fd() now guards the env lookup and disables the fd on
-//     failure, so create_db() stays best-effort.
+//     with no catch. make_fd() is noexcept, so running out of memory there
+//     terminates.
 //   * #2765: setup_deploy_contract() read the stored contract row
 //     (read_contract_code() -> RAMDB make_byte_buffer() allocates) before any
 //     catch.
@@ -42,7 +42,7 @@ namespace hogd {
 
 // #2641: make_db() is the first FFI call in this process-or-test, so it drives
 // create_db()'s start trace through x23::DebugFd::make_fd() on first use. The
-// guarded env lookup must not crash; the DB opens and frees cleanly.
+// env lookup must not crash; the DB opens and frees cleanly.
 TEST(TestBindingsTest, CreateDbFirstCallRunsStartTraceWithoutCrashing)
 {
   auto *db = make_db();

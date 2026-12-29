@@ -20,6 +20,7 @@
 #include "x23/corosync.h"
 #include "x23/refcnt.h"
 #include "x23/rpc.h"
+#include "x23/serialize.h"
 #include "x23/sockio.h"
 
 namespace hogd {
@@ -42,7 +43,7 @@ public:
                                         PerThread<KeyChangeBatch> key_changes);
   // Adds a subscriber. Returns nullopt on failure. On success, returns the
   // highest auth-change height already dispatched to other subscribers at the
-  // moment this one was inserted (-1 if none) — the caller must report an intro
+  // moment this one was inserted (-1 if none); the caller must report an intro
   // height >= this value so the new subscriber doesn't park forever on a height
   // whose publish it missed (issue #2814).
   x23::Async<std::optional<BlockHeight>>
@@ -61,8 +62,8 @@ private:
     auth_db_client_t client;
     BlockHeight height;
 
-    x23::Async<void> operator()(ChunkPosition position,
-                                ChunkItems<KeyChange> changes);
+    [[nodiscard]] x23::Async<x23::XdrStatus<void>>
+    operator()(ChunkPosition position, ChunkItems<KeyChange> changes);
   };
   using KeyChangeRunSender = ChunkRunSender<KeyChange, ForwardKeyChangeChunk>;
 
@@ -73,7 +74,7 @@ private:
     AuthCard card;
     client_ref_t client_ref;
     std::unique_ptr<KeyChangeRunSender> sender;
-    x23::Async<void> future;
+    x23::Async<x23::XdrStatus<void>> future;
   };
 
   static x23::Async<std::optional<auth_db_client_t>>

@@ -417,9 +417,10 @@ TEST(ConcurrentSet, ParallelInsert)
   threads.clear();
 
   std::set<__uint128_t> expected_keys{};
-  for (size_t i = 0; i < kNThreads; ++i)
+  for (size_t i = 0; i < kNThreads; ++i) {
     for (size_t j = 1; j <= kKeysPerThread; ++j)
       expected_keys.insert((i * kKeysPerThread) + j);
+  }
 
   std::set<__uint128_t> found_keys{};
   for (auto e : s)

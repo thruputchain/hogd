@@ -170,6 +170,15 @@ GUARD_TOLERANCE = 1.0
 # pool sits near 1% and the development container near 12%.
 GUARD_MAX_CV = 0.05
 
+# A row already in the reference is held to this looser CV, so one noisy run
+# reports the row's median rather than "not measured". The CV is stddev over
+# median, and stddev is not robust: one stalled repetition in nine can push a
+# row with a 0.2% CV to 14% while its median does not move. The median is what
+# is gated, and at this CV its error is a small fraction of GUARD_TOLERANCE.
+# A storage sweep cell is a subtraction, so for it the bound is applied to the
+# subtraction's error rather than to the row's CV: see storage_cell_error.
+GUARD_KEEP_MAX_CV = 0.25
+
 # The baseline every ratio is relative to: the median of the syscalls that do
 # nothing but cross the boundary. A median over several rather than one chosen
 # syscall, for the reason the opcode reference gives -- one row carrying every
@@ -1960,13 +1969,25 @@ def guard_cv(name, measured, sd):
     return dev.get("real_time", 0.0) / row["real_time"]
 
 
+def storage_cell_error(row_name, depth, signal, sd):
+    """Relative error of a sweep cell's keys-only cost `signal`: the row's and
+    its frames-only baseline's stddevs combined, over it. None if unreadable."""
+    dev = sd.get(row_name)
+    if not dev:
+        return None
+    push = sd.get(f"frame/Push/{depth}") or {}
+    return math.hypot(dev.get("real_time", 0.0),
+                      push.get("real_time", 0.0)) / signal
+
+
 def guardable(measured, sd, referenced=()):
     """Every quantity worth gating, as {key: ratio-to-baseline}.
 
     `referenced` is the set of guard keys a committed reference already
-    carries. A storage cell in it is held to GUARD_KEEP_SIGNAL_SHARE rather
-    than GUARD_MIN_SIGNAL_SHARE. A cell admitted just above the floor is then
-    not reported as unmeasured by a run that lands just below.
+    carries. A storage cell in it is held to GUARD_KEEP_SIGNAL_SHARE, and to
+    GUARD_KEEP_MAX_CV on its storage_cell_error; any other row in it to
+    GUARD_KEEP_MAX_CV rather than GUARD_MAX_CV. So a cell just under the floor,
+    or a single stalled repetition, does not drop a committed guard.
 
     Four families. `syscall/<name>` is an entry row: the production path for
     one call, which is what a contract pays. `storage/<family>/<depth>/<keys>`
@@ -1993,12 +2014,17 @@ def guardable(measured, sd, referenced=()):
     baseline = guard_baseline(measured, sd)
     if not baseline:
         return None, {}
+
+    def reproduces(row_name, key):
+        cv = guard_cv(row_name, measured, sd)
+        limit = GUARD_KEEP_MAX_CV if key in referenced else GUARD_MAX_CV
+        return cv is not None and cv <= limit
+
     guards = {}
     for name in syscall_names(measured):
         row_name = "entry/" + name
         row = measured.get(row_name)
-        cv = guard_cv(row_name, measured, sd)
-        if not row or cv is None or cv > GUARD_MAX_CV:
+        if not row or not reproduces(row_name, f"syscall/{name}"):
             continue
         guards[f"syscall/{name}"] = row["real_time"] / baseline
     summary = storage_summary(measured, sd)
@@ -2008,32 +2034,36 @@ def guardable(measured, sd, referenced=()):
                 if per_key <= 0:
                     continue
                 row_name = f"frame/{family}/{depth}/{keys}"
-                cv = guard_cv(row_name, measured, sd)
-                if cv is None or cv > GUARD_MAX_CV:
-                    continue
                 key = f"storage/{family}/{depth}/{keys}"
-                floor = (GUARD_KEEP_SIGNAL_SHARE if key in referenced
-                         else GUARD_MIN_SIGNAL_SHARE)
                 iteration = measured[row_name]["real_time"]
-                if (per_key * keys) / iteration < floor:
-                    continue
+                signal = per_key * keys
+                share = signal / iteration
+                if key in referenced:
+                    error = storage_cell_error(row_name, depth, signal, sd)
+                    if (error is None or error > GUARD_KEEP_MAX_CV
+                            or share < GUARD_KEEP_SIGNAL_SHARE):
+                        continue
+                else:
+                    cv = guard_cv(row_name, measured, sd)
+                    if (cv is None or cv > GUARD_MAX_CV
+                            or share < GUARD_MIN_SIGNAL_SHARE):
+                        continue
                 guards[key] = per_key / baseline
     for family, entry in sorted(bytestring_summary(measured, sd).items()):
         for size, ns in entry["points"]:
             row_name = f"entry/{family}/{size}"
-            cv = guard_cv(row_name, measured, sd)
-            if cv is None or cv > GUARD_MAX_CV:
+            key = f"bytestring/{family}/{size}"
+            if not reproduces(row_name, key):
                 continue
-            guards[f"bytestring/{family}/{size}"] = ns / baseline
+            guards[key] = ns / baseline
     for name, row in measured.items():
         match = FRAME_COPY_ROW.match(name)
         if not match or match.group(1) != "entry":
             continue
-        cv = guard_cv(name, measured, sd)
-        if cv is None or cv > GUARD_MAX_CV:
+        key = f"copy/{match.group(2)}/{match.group(3)}"
+        if not reproduces(name, key):
             continue
-        guards[f"copy/{match.group(2)}/{match.group(3)}"] = (
-            row["real_time"] / baseline)
+        guards[key] = row["real_time"] / baseline
     # ML-DSA-65 verify, at every length. Unlike a cold read it IS priced: a
     # contract can call it and pays GasCost::verify_signature_mldsa65. An
     # engine regression would open a gap between that price and the cost with
@@ -2045,11 +2075,10 @@ def guardable(measured, sd, referenced=()):
     # times the crossing anyway.
     for point in mldsa_verify_summary(measured, sd):
         row_name = f"entry/{MLDSA_VERIFY_FAMILY}/{point['bytes']}"
-        cv = guard_cv(row_name, measured, sd)
-        if cv is None or cv > GUARD_MAX_CV:
+        key = f"syscall/{MLDSA_VERIFY_FAMILY}/{point['bytes']}"
+        if not reproduces(row_name, key):
             continue
-        guards[f"syscall/{MLDSA_VERIFY_FAMILY}/{point['bytes']}"] = (
-            point["entry_ns"] / baseline)
+        guards[key] = point["entry_ns"] / baseline
     return baseline, guards
 
 

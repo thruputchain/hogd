@@ -1,77 +1,29 @@
-# Catches advisories filed against a Cargo.lock since it last changed, which
-# the per-PR checks in rust-dependencies.yml never see. Each workspace has its
-# own scan, so a failure files (or comments on) the tracking issue with that
-# workspace's reproduction command.
+# Catch advisories filed against dependencies since we last pushed.
+# Written by habitrail (`habitrail rust policy --fix`).
 name: Rust dependency audit
 
 on:
   schedule:
-    - cron: '50 8 * * *' # daily at 08:50 UTC
+    - cron: '0 8 * * *' # daily at 08:00 UTC
   workflow_dispatch: {}
 
 permissions:
   contents: read
 
 jobs:
-  scan-hogd-rust:
-    name: Check advisories (hogd/rust)
+  audit:
+    name: Dependency audit
     permissions:
       contents: read
-    uses: thruputchain/actions/.github/workflows/rust-dependency-policy.yml@1d443428ad57d036a8b8287c90b842ed212768c6
+      issues: write
+    uses: thruputchain/actions/.github/workflows/rust-audit.yml@334358a82e2460e601b6e2734b7f42dc55dbe482
     with:
+      # hogd/rust's deny.toml applies to both workspaces, and each
+      # workspace's .cargo/cooldown*.toml to its own cooldown check.
       working-directory: hogd/rust
-      checks: advisories
-
-  notify-hogd-rust:
-    name: Report advisory (hogd/rust)
-    needs: scan-hogd-rust
-    if: failure()
-    permissions:
-      contents: read
-      issues: write # files the advisory issue
-    uses: thruputchain/actions/.github/workflows/rust-advisory-issue.yml@1d443428ad57d036a8b8287c90b842ed212768c6
-    with:
-      working-directory: hogd/rust
-
-  scan-built-contracts:
-    name: Check advisories (built_contracts)
-    permissions:
-      contents: read
-    uses: thruputchain/actions/.github/workflows/rust-dependency-policy.yml@1d443428ad57d036a8b8287c90b842ed212768c6
-    with:
-      working-directory: built_contracts
-      checks: advisories
-      # As in rust-dependencies.yml.
+      manifest-paths: ../../built_contracts/Cargo.toml
+      # built_contracts' manifest uses cargo-features, so cargo must be
+      # nightly. Keep in sync with built_contracts/rust-toolchain.toml.
       toolchain: nightly-2026-05-01
+      # built_contracts has workspace members in this submodule.
       submodules: built_contracts/integration_test_contracts
-
-  notify-built-contracts:
-    name: Report advisory (built_contracts)
-    needs: scan-built-contracts
-    if: failure()
-    permissions:
-      contents: read
-      issues: write # files the advisory issue
-    uses: thruputchain/actions/.github/workflows/rust-advisory-issue.yml@1d443428ad57d036a8b8287c90b842ed212768c6
-    with:
-      working-directory: built_contracts
-
-  scan-x23-rust-check:
-    name: Check advisories (x23/tests/rust_check)
-    permissions:
-      contents: read
-    uses: thruputchain/actions/.github/workflows/rust-dependency-policy.yml@1d443428ad57d036a8b8287c90b842ed212768c6
-    with:
-      working-directory: x23/tests/rust_check
-      checks: advisories
-
-  notify-x23-rust-check:
-    name: Report advisory (x23/tests/rust_check)
-    needs: scan-x23-rust-check
-    if: failure()
-    permissions:
-      contents: read
-      issues: write # files the advisory issue
-    uses: thruputchain/actions/.github/workflows/rust-advisory-issue.yml@1d443428ad57d036a8b8287c90b842ed212768c6
-    with:
-      working-directory: x23/tests/rust_check

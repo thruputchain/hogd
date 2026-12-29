@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstring>
 #include <exception>
+#include <expected>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -328,9 +329,15 @@ private:
         .gas_consumed = 0,
         .serialized_trace = kNullBuffer,
         .serialized_events = kNullBuffer,
+        .serialized_outbound_messages = kNullBuffer,
         .ffi_error_code = code,
     };
   };
+
+  // Serializes [items] into [out], leaving it null when there are none.
+  template<typename Items>
+  static std::expected<void, TestFFIErrorCode>
+  serialize_unless_empty(Items const &items, FFIDataBuffer &out) noexcept;
 
   // A frame-open failure with no verdict: only validate_new_invocation()
   // produces one.
@@ -456,21 +463,24 @@ mock_syscall_parser(SyscallNo syscall_no, uint64_t arg1, uint64_t arg2,
                     uint64_t arg7)
 {
   auto input_args = std::tuple{arg1, arg2, arg3, arg4, arg5, arg6, arg7};
-  using syscall_t =
-      SyscallTypes<std::remove_const_t<decltype(SyscallMeta::kInnerFunc)>>;
+  using syscall_t = SyscallTypesOf<SyscallMeta>;
 
   auto *handler = SyscallHandlerContext::get_context();
-  if (!handler) {
+  if (!handler && !kSyscallIsStateless<SyscallMeta>) {
     error("Unrecoverable: mock_syscall_parser got null "
           "SyscallHandlerContext for syscall {}",
           std::to_underlying(syscall_no));
     return unrecoverable_error();
   }
 
-  auto *mock_runtime = handler->get_mock_runtime();
-  CHECK(mock_runtime != nullptr);
-  auto *gas_runtime = dynamic_cast<MockGasRuntime *>(mock_runtime);
-  CHECK(gas_runtime != nullptr);
+  // Null outside a transaction, where there is no frame to charge.
+  MockGasRuntime *gas_runtime = nullptr;
+  if (handler) {
+    auto *mock_runtime = handler->get_mock_runtime();
+    CHECK(mock_runtime != nullptr);
+    gas_runtime = dynamic_cast<MockGasRuntime *>(mock_runtime);
+    CHECK(gas_runtime != nullptr);
+  }
 
   // A *value* argument slot (a by-value integral/enum, as opposed to a memory
   // offset) whose value does not fit a 32-bit slot could never have been
@@ -510,11 +520,14 @@ mock_syscall_parser(SyscallNo syscall_no, uint64_t arg1, uint64_t arg2,
     // localhost socket, not an in-process fake -- but blocking is legal here
     // because the harness thread is never an x23 ThreadPool worker
     // (Async::operator() asserts exactly that).
-    auto [inner_res, gas] =
-        wrap_after_parse<SyscallMeta>(guard.check(), handler->to_handler(),
-                                      gas_runtime->gas_remaining(), syscall_no,
-                                      std::move(parsed_args))();
-    gas_runtime->consume_gas(gas);
+    auto [inner_res, gas] = wrap_after_parse<SyscallMeta>(
+        guard.check(), handler ? &handler->to_handler() : nullptr,
+        gas_runtime ? gas_runtime->gas_remaining()
+                    : std::numeric_limits<GasAmount>::max(),
+        syscall_no, std::move(parsed_args))();
+    if (gas_runtime) {
+      gas_runtime->consume_gas(gas);
+    }
 
     return from_status(inner_res);
   }(std::make_index_sequence<syscall_t::kNumArgs>{});

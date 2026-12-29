@@ -16,7 +16,6 @@
 #include <functional>
 #include <gtest/gtest.h>
 #include <ios>
-#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -24,6 +23,7 @@
 #include "hogd/base/base58.h"
 #include "hogd/base/cleanup.h"
 #include "hogd/base/json.h"
+#include "hogd/base/log.h"
 #include "hogd/base/network_hash.h"
 #include "hogd/devnode/bootstrap_accounts.h"
 #include "hogd/devnode/bootstrap_manifest.h"
@@ -136,7 +136,7 @@ write_temp_manifest(std::string_view contents)
                   std::chrono::steady_clock::now().time_since_epoch().count());
   std::ofstream output(path, std::ios::binary);
   if (!output) {
-    throw std::runtime_error(std::format("failed to write {}", path.string()));
+    panic("failed to write {}", path.string());
   }
   output << contents;
   return path;

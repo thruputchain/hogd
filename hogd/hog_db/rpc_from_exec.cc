@@ -46,42 +46,6 @@ namespace hogd {
 
 namespace {
 
-constexpr RPCError
-to_rpc_error(HogDbStatus<void> ret)
-{
-  // TODO(abelay): the RPC error codes ought to be the same as or similar to
-  // HogDbStatus; the current ones don't translate well.
-  if (ret)
-    return RPCError::kRPCNone;
-
-  switch (ret.error().code()) {
-  case HogDbCode::kNotFound:
-    return RPCError::kRPCNotFound;
-  case HogDbCode::kOverflow:
-  case HogDbCode::kConflict:
-    return RPCError::kRPCStorageWriteFailed;
-  case HogDbCode::kTooBig:
-    // A staged item exceeds RAMDB's size limit (e.g. an oversized
-    // bytestring); fail this transaction rather than the whole block.
-    // Contract code rows no longer produce kTooBig: they are chunked, and
-    // rows above the serialized bound are kInvalidExecutorBehavior (#2569).
-    return RPCError::kRPCTransactionFailed;
-  case HogDbCode::kStaleBlock:
-    return RPCError::kRPCBadBlockID;
-  case HogDbCode::kInvalidExecutorBehavior:
-  case HogDbCode::kInternal:
-  case HogDbCode::kCorruption:
-  case HogDbCode::kNoMemory:
-  case HogDbCode::kIO:
-    error("Unrecoverable: received Hogdb error: {}", ret.error().raw_code());
-    return RPCError::kRPCUnrecoverable;
-  default:
-    error("Received unhandled error type from RPC: {}", ret.error().raw_code());
-    return RPCError::kRPCTransactionFailed;
-    break;
-  }
-}
-
 std::span<const std::byte>
 to_span(const Bytestring &bs)
 {
@@ -111,7 +75,7 @@ HogDbExecutorRpc::request_one(InvokeTX &tx, AddressAndKey const &addrkey,
                               DbConflictCode *conflict_code)
 {
   auto finish = [&tx, conflict_code](HogDbStatus<void> ret) {
-    RPCError err = to_rpc_error(ret);
+    RPCError err = ret ? RPCError::kRPCNone : to_rpc_error(ret.error());
     if (err == RPCError::kRPCStorageWriteFailed && conflict_code != nullptr) {
       *conflict_code = tx.conflict_reason_for(ret.error().code());
     }
@@ -145,6 +109,9 @@ HogDbExecutorRpc::request_one(InvokeTX &tx, AddressAndKey const &addrkey,
     CHECK(addrkey.key.key_type() == StorageKeyType::ReplayCache);
     return finish(tx.request_consume_uniquifier(
         addrkey.address, delta.consume_uniquifier_args().uniquifier, flags));
+  case StorageDeltaType::kDeltaTypeOutboundQueueInsert:
+    return finish(tx.request_outbox(make_item_key(addrkey),
+                                    delta.outbound_inserts(), flags));
   case StorageDeltaType::kDeltaTypeRetrocausalQueue:
     // delta is a batch element we own (moved in from the deserialized RPC
     // args), so move its queue delta into the move-only request API instead of
@@ -229,7 +196,8 @@ HogDbExecutorRpc::abort_transaction(BlockID block, TransactionID tx)
 
 TryPushSubtransactionResult
 HogDbExecutorRpc::try_push_new_subtransaction(BlockID block, TransactionID tx,
-                                              StorageDeltaBatch batch)
+                                              StorageDeltaBatch batch,
+                                              bool root)
 {
   if constexpr (is_debug_build()) {
     trace("Trying to push new subtransaction for block {} and transaction {}",
@@ -240,9 +208,15 @@ HogDbExecutorRpc::try_push_new_subtransaction(BlockID block, TransactionID tx,
   if (!itx)
     return TryPushSubtransactionResult(RPCError::kRPCBadBlockID);
   const DbDiagnosticLevel level = diagnostic_level_for(itx->execution_mode());
-  // hog_exec enforces the depth cap first, so a push past it is misbehavior.
+  // Only the root push may take the last savepoint, so a push past the
+  // limit is misbehavior.
   if (itx->get_savepoint_head() >= itx->max_savepoint_depth()) [[unlikely]] {
     return TryPushSubtransactionResult(RPCError::kRPCUnrecoverable);
+  }
+  // Any other push that would take it fails like a lost lock conflict, with
+  // no diagnostic: the proposer's TryInvoke fails and validators replay that.
+  if (!root && itx->get_savepoint_head() + 1 >= itx->max_savepoint_depth()) {
+    return TryPushSubtransactionResult(RPCError::kRPCStorageWriteFailed);
   }
   int depth = itx->create_savepoint();
   itx->reserve_changes(batch.size());
@@ -308,7 +282,7 @@ HogDbExecutorRpc::try_push_new_subtransaction(BlockID block, TransactionID tx,
     if (level != DbDiagnosticLevel::kDbDiagnosticAll) {
       return fail(err);
     }
-    // kDbDiagnosticAll: best-effort — keep evaluating the remaining
+    // kDbDiagnosticAll: best-effort; keep evaluating the remaining
     // deltas against the surviving state; single rollback at the end.
     first_err = RPCError::kRPCStorageWriteFailed;
   }
@@ -324,7 +298,7 @@ HogDbExecutorRpc::try_push_new_subtransaction(BlockID block, TransactionID tx,
       trace("Failed to acquire balance locks after batch of deltas: {}",
             bal_req.error());
     }
-    RPCError err = to_rpc_error(bal_req);
+    RPCError err = to_rpc_error(bal_req.error());
     if (err != RPCError::kRPCStorageWriteFailed) {
       return fail(err);
     }
@@ -410,6 +384,13 @@ HogDbExecutorRpc::get_snapshot_item(BlockID block, AddressAndKey const &addrkey)
     ret.error(RPCError::kRPCNone);
     ret.item() = std::move(out);
   }
+  else if (key.is_outbox()) {
+    // Nothing is ever stored at an outbox key, and an executor never reads
+    // one.
+    if (ctx_.is_snapshot_read_stale(block)) [[unlikely]]
+      return Reply(RPCError::kRPCBadBlockID);
+    return Reply(to_rpc_error(HogDbError(HogDbCode::kInvalidExecutorBehavior)));
+  }
   else {
     HogDbStatus<DBItem> item = ctx_.get_db().read_contract_data_item(key);
 
@@ -444,10 +425,10 @@ HogDbExecutorRpc::get_snapshot_item(BlockID block, AddressAndKey const &addrkey)
     case kRetrocausalQueue:
     {
       out.type(StorageItemType::kItemTypeRetrocausalQueue);
-      try {
-        x23::deserialize(&out.metadata(), x23::BufViewEnd(item->value));
-      } catch (x23::XdrException &e) {
-        error("failed to deserialize rcq metadata: {}", e.what());
+      if (auto decoded = x23::try_deserialize(&out.metadata(),
+                                              x23::BufViewEnd(item->value));
+          !decoded) [[unlikely]] {
+        error("failed to deserialize rcq metadata: {}", decoded.error());
         return Reply(to_rpc_error(HogDbError(HogDbCode::kInternal)));
       }
       break;

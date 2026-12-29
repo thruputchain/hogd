@@ -4,7 +4,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <format>
 #include <memory>
 #include <optional>
 #include <span>
@@ -25,7 +24,6 @@
 #include "hogd/hog_exec/runtime/runtime.h"
 #include "invoke_args.hh"
 #include "invoke_flag.hh"
-#include "rpc_types.hh"
 #include "syscall.hh"
 #include "syscall_error.hh"
 #include "transaction.hh"
@@ -38,12 +36,6 @@ namespace hogd {
 
 class SyscallAuthTokenTest : public ::testing::Test,
                              public NativeContractTestFramework {
-public:
-  SyscallAuthTokenTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
 protected:
   void SetUp() override
   {
@@ -402,12 +394,6 @@ TEST_F(SyscallAuthTokenTest, ConsumeNestedAuthTokens)
 
 class SyscallAuthTokenExpiryTest : public ::testing::Test,
                                    public NativeContractTestFramework {
-public:
-  SyscallAuthTokenExpiryTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
 protected:
   void SetUp() override
   {
@@ -431,7 +417,7 @@ TEST_F(SyscallAuthTokenExpiryTest, ExpiryAtParentTipRejectedForExecutingBlock)
   advance_block();
 
   // Executing height is the block being built (parent tip + 1). The harness
-  // knows both independently of the (previously buggy) GetBlockHeight syscall.
+  // knows both independently of the GetBlockHeight syscall.
   const BlockHeight executing_height = get_block_number();
   const auto parent_tip = BlockHeight{executing_height - 1};
 
@@ -681,11 +667,8 @@ TEST_F(SyscallAuthTokenExpiryTest, MintAuthTokenExpiryBoundary)
   ASSERT_TRUE(res.is_root_success());
   ASSERT_EQ(handler.try_commit_transaction()(), ExecResult::ExecResultOK);
 }
-// MintAuthToken bytes that fail x23 deserialization (not a serialized
-// AuthTokenNode) are rejected as kInvalidSyscallInput -- the XdrException
-// catch arm. Every other mint in the suite serializes a valid node, so this
-// is the only pin on the malformed-bytes arm. A valid mint afterwards
-// proves the handler survives the rejected call.
+// Malformed token bytes are invalid input. A valid mint afterwards proves
+// the handler survives the rejected call.
 TEST_F(SyscallAuthTokenExpiryTest, MintAuthTokenRejectsUndeserializableBytes)
 {
   constexpr ContractAddress kAddr = make_contract_address(0);
@@ -808,7 +791,8 @@ TEST_F(SyscallAuthTokenTest, ReturnAuthTokensToParent)
         std::array<std::byte, 4> ret_buf{};
         std::memcpy(ret_buf.data(), "OK!!", 4);
         auto ret = co_await ctx.syscall<SyscallNo::kReturn>(
-            std::span<const std::byte>{ret_buf}, false, auth_bytes);
+            std::span<const std::byte>{ret_buf}, /*revert_frame=*/false,
+            auth_bytes);
         // Return always yields HostFnError::Return (non-recoverable)
         EXPECT_FALSE(ret.has_value());
 
@@ -964,9 +948,12 @@ TEST_F(SyscallAuthTokenTest, ReturnRejectsDuplicateAuthTokenIds)
             std::as_bytes(std::span<const uint32_t>{duplicate_ids});
         std::array<std::byte, 4> ret_buf{};
         auto ret = co_await ctx.syscall<SyscallNo::kReturn>(
-            std::span<const std::byte>{ret_buf}, false, auth_bytes);
+            std::span<const std::byte>{ret_buf}, /*revert_frame=*/false,
+            auth_bytes);
         EXPECT_FALSE(ret.has_value());
-        EXPECT_EQ(ret.error().code(), HostFnErrorCode::Exit);
+        if (!ret.has_value()) {
+          EXPECT_EQ(ret.error().code(), HostFnErrorCode::Exit);
+        }
 
         co_return InvokeError{InvokeErrorCode::Deterministic};
       });
@@ -1041,9 +1028,12 @@ TEST_F(SyscallAuthTokenTest, ReturnUnownedAuthTokensCausesExit)
 
         std::array<std::byte, 4> buf{};
         auto ret = co_await ctx.syscall<SyscallNo::kReturn>(
-            std::span<const std::byte>{buf}, false, auth_bytes);
+            std::span<const std::byte>{buf}, /*revert_frame=*/false,
+            auth_bytes);
         EXPECT_FALSE(ret.has_value());
-        EXPECT_EQ(ret.error().code(), HostFnErrorCode::Exit);
+        if (!ret.has_value()) {
+          EXPECT_EQ(ret.error().code(), HostFnErrorCode::Exit);
+        }
 
         co_return InvokeError{InvokeErrorCode::Deterministic};
       });
@@ -1110,7 +1100,7 @@ TEST_F(SyscallAuthTokenTest, ForwardUnownedAuthTokenAfterChildRevertIsRejected)
   constexpr ContractAddress kMinterAddress = make_contract_address(1);
   constexpr ContractAddress kConsumerAddress = make_contract_address(2);
 
-  // Consumer: no-op — should never execute.
+  // Consumer: no-op, should never execute.
   std::unordered_map<Runtime::MethodID, NativeContract::function_t>
       fns_consumer;
   fns_consumer.emplace(
@@ -1144,7 +1134,7 @@ TEST_F(SyscallAuthTokenTest, ForwardUnownedAuthTokenAfterChildRevertIsRejected)
         std::array<std::byte, sizeof(uint32_t)> ret_buf{};
         std::memcpy(ret_buf.data(), &token_id, sizeof(token_id));
         auto ret = co_await ctx.syscall<SyscallNo::kReturn>(
-            std::span<const std::byte>{ret_buf}, true,
+            std::span<const std::byte>{ret_buf}, /*revert_frame=*/true,
             std::span<const std::byte>{});
         EXPECT_FALSE(ret.has_value());
 
@@ -1159,7 +1149,7 @@ TEST_F(SyscallAuthTokenTest, ForwardUnownedAuthTokenAfterChildRevertIsRejected)
       fns_attacker;
   fns_attacker.emplace(
       0, [&](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
-        // Step 1: invoke minter with TryInvoke — it will mint and fault.
+        // Step 1: invoke minter with TryInvoke; it will mint and fault.
         CopyableInvokeInputs inputs{
             .entrypoint_id = 0,
             .gas_limit = UINT64_MAX,
@@ -1482,7 +1472,7 @@ TEST_F(SyscallAuthTokenTest, MiddleContractCannotForwardUnownedToken)
       std::make_unique<NativeContract>(std::move(fns_middle));
 
   // Caller: mints a token targeting the leaf, then invokes the middle
-  // WITHOUT forwarding the token — only passes the ID in calldata.
+  // WITHOUT forwarding the token: only passes the ID in calldata.
   std::unordered_map<Runtime::MethodID, NativeContract::function_t> fns_caller;
   fns_caller.emplace(
       0, [&](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
@@ -1619,11 +1609,7 @@ decode_under_token_depth_bound(std::span<const uint8_t> bytes)
   try {
     x23::deserialize(&out, x23::BufView{bytes}, size_t{kAuthTokenMaxDepth});
   } catch (x23::XdrBadInput const &e) {
-    EXPECT_STREQ(
-        e.what(),
-        std::format("x23::Deserializer: exceeded recursion limit of {}",
-                    kAuthTokenMaxDepth)
-            .c_str());
+    EXPECT_STREQ(e.what(), "x23::Deserializer: malformed or oversized XDR");
     return std::nullopt;
   }
   return out;
@@ -2058,7 +2044,7 @@ TEST_F(SyscallAuthTokenTest, ReadOnlyInvokeDropsUnreturnedForwardedAuthTokens)
         EXPECT_EQ(invoke_res.value(), SyscallErrorCode::kSyscallErrorCodeNone);
 
         // The token was dropped by the read-only child. Attempting to
-        // forward it again must fail — the caller no longer owns it.
+        // forward it again must fail: the caller no longer owns it.
         CopyableInvokeInputs inputs2{
             .entrypoint_id = 0,
             .gas_limit = UINT64_MAX,
@@ -2138,7 +2124,7 @@ TEST_F(SyscallAuthTokenTest, ReadOnlyChildReturnsForwardedAuthToken)
         auto auth_bytes =
             std::as_bytes(std::span<const uint32_t>{returned_ids});
         auto ret = co_await ctx.syscall<SyscallNo::kReturn>(
-            std::span<const std::byte>{}, false, auth_bytes);
+            std::span<const std::byte>{}, /*revert_frame=*/false, auth_bytes);
         EXPECT_FALSE(ret.has_value());
         co_return InvokeStatus<void>{};
       });
@@ -2482,7 +2468,7 @@ TEST_F(SyscallAuthTokenTest, ReadOnlyChildFaultRestoresForwardedTokens)
         EXPECT_EQ(invoke_outputs.frame_status,
                   InvocationFrameStatusCode::Fault);
 
-        // Token was restored after the fault — caller still owns it.
+        // Token was restored after the fault; caller still owns it.
         CopyableInvokeInputs inputs2{
             .entrypoint_id = 0,
             .gas_limit = UINT64_MAX,
@@ -2557,7 +2543,8 @@ TEST_F(SyscallAuthTokenTest, ReadOnlyChildManualRevertRestoresForwardedTokens)
   fns_child.emplace(
       0, [](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
         auto ret = co_await ctx.syscall<SyscallNo::kReturn>(
-            std::span<const std::byte>{}, true, std::span<const std::byte>{});
+            std::span<const std::byte>{}, /*revert_frame=*/true,
+            std::span<const std::byte>{});
         EXPECT_FALSE(ret.has_value());
         co_return InvokeStatus<void>{};
       });
@@ -2597,7 +2584,7 @@ TEST_F(SyscallAuthTokenTest, ReadOnlyChildManualRevertRestoresForwardedTokens)
         EXPECT_EQ(invoke_outputs.frame_status,
                   InvocationFrameStatusCode::Abort);
 
-        // Token was restored after the manual revert — caller still owns it.
+        // Token was restored after the manual revert; caller still owns it.
         CopyableInvokeInputs inputs2{
             .entrypoint_id = 0,
             .gas_limit = UINT64_MAX,
@@ -2673,9 +2660,11 @@ TEST_F(SyscallAuthTokenTest, ReturnRevertWithMintedAuthTokenCausesExit)
         auto auth_bytes =
             std::as_bytes(std::span<const uint32_t>{returned_ids});
         auto ret = co_await ctx.syscall<SyscallNo::kReturn>(
-            std::span<const std::byte>{}, true, auth_bytes);
+            std::span<const std::byte>{}, /*revert_frame=*/true, auth_bytes);
         EXPECT_FALSE(ret.has_value());
-        EXPECT_EQ(ret.error().code(), HostFnErrorCode::Exit);
+        if (!ret.has_value()) {
+          EXPECT_EQ(ret.error().code(), HostFnErrorCode::Exit);
+        }
         co_return InvokeError{InvokeErrorCode::Deterministic};
       });
   auto child_contract = std::make_unique<NativeContract>(std::move(fns_child));
@@ -2782,7 +2771,8 @@ TEST_F(SyscallAuthTokenTest, MintedTokenInRevertedChildNotOwnedByParent)
         child_minted_token_id = token_id;
 
         auto ret = co_await ctx.syscall<SyscallNo::kReturn>(
-            std::span<const std::byte>{}, true, std::span<const std::byte>{});
+            std::span<const std::byte>{}, /*revert_frame=*/true,
+            std::span<const std::byte>{});
         EXPECT_FALSE(ret.has_value());
         co_return InvokeStatus<void>{};
       });
@@ -2920,7 +2910,9 @@ TEST_F(SyscallAuthTokenTest, RevertedConsumeLeavesNoTraceOnAuthTokenIds)
             std::as_bytes(std::span<const uint32_t>{range_words}),
             revert_flag != 0, std::span<const std::byte>{});
         EXPECT_FALSE(ret.has_value());
-        EXPECT_EQ(ret.error().code(), HostFnErrorCode::Return);
+        if (!ret.has_value()) {
+          EXPECT_EQ(ret.error().code(), HostFnErrorCode::Return);
+        }
         co_return InvokeStatus<void>{};
       });
   auto child_contract = std::make_unique<NativeContract>(std::move(fns_child));
@@ -3013,7 +3005,7 @@ TEST_F(SyscallAuthTokenTest, RevertedConsumeLeavesNoTraceOnAuthTokenIds)
 
       if (do_reverted_consume) {
         scenario.did_reverted_consume = true;
-        if (!co_await invoke_child(scenario.root_id, true,
+        if (!co_await invoke_child(scenario.root_id, /*revert_frame=*/true,
                                    scenario.reverted_consume)) {
           co_return InvokeError{InvokeErrorCode::Deterministic};
         }
@@ -3029,7 +3021,7 @@ TEST_F(SyscallAuthTokenTest, RevertedConsumeLeavesNoTraceOnAuthTokenIds)
       // The caller's ids moved on by its own mint alone.
       EXPECT_EQ(scenario.intervening_token_id, scenario.root_id + 1);
 
-      if (!co_await invoke_child(scenario.root_id, false,
+      if (!co_await invoke_child(scenario.root_id, /*revert_frame=*/false,
                                  scenario.later_consume)) {
         co_return InvokeError{InvokeErrorCode::Deterministic};
       }
@@ -3040,8 +3032,8 @@ TEST_F(SyscallAuthTokenTest, RevertedConsumeLeavesNoTraceOnAuthTokenIds)
   };
 
   std::unordered_map<Runtime::MethodID, NativeContract::function_t> fns_caller;
-  fns_caller.emplace(0, make_caller(true, polluted));
-  fns_caller.emplace(1, make_caller(false, control));
+  fns_caller.emplace(0, make_caller(/*do_reverted_consume=*/true, polluted));
+  fns_caller.emplace(1, make_caller(/*do_reverted_consume=*/false, control));
   auto caller_contract =
       std::make_unique<NativeContract>(std::move(fns_caller));
 
@@ -3158,7 +3150,7 @@ TEST_F(SyscallAuthTokenTest, OutOfGasChildCannotReturnMintedAuthToken)
         std::array<uint32_t, 1> returned_ids{token_id};
         std::array<std::byte, 4> ret_buf{};
         auto ret_res = co_await ctx.syscall<SyscallNo::kReturn>(
-            std::span<const std::byte>{ret_buf}, false,
+            std::span<const std::byte>{ret_buf}, /*revert_frame=*/false,
             std::as_bytes(std::span<const uint32_t>{returned_ids}));
         // Return reports success through the error channel, as HostFnError.
         child_obs.return_succeeded =
@@ -3309,7 +3301,7 @@ TEST_F(SyscallAuthTokenTest,
 
         std::array<uint32_t, kTokenCount> returned{1, 2, 0};
         auto ret = co_await ctx.syscall<SyscallNo::kReturn>(
-            std::span<const std::byte>{}, false,
+            std::span<const std::byte>{}, /*revert_frame=*/false,
             std::as_bytes(std::span<const uint32_t>{returned}));
         EXPECT_FALSE(ret.has_value());
         co_return InvokeStatus<void>{};

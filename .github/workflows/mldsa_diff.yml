@@ -131,13 +131,20 @@ jobs:
           # Zero the persisted counters so "Show ccache stats" reports this run.
           CCACHE_DIR="$HOME/.cache/ccache" ccache -z
 
-      # A Release build, as shipped: the comparison is with the code validators
-      # run.
+      # A Release build for the runner's CPU, which has AVX2: the oracle
+      # verifies with the AVX2 code of the znver5 release, and checks each
+      # result against the portable code of the other builds.
       - name: Configure Build
         run: ./scripts/build.sh -d build -t Release -c gcc -n
 
       - name: Build mldsa_oracle
         run: cmake --build build --parallel "$(nproc)" --target mldsa_oracle
+
+      # Without AVX2 the test would compare the portable code with itself.
+      - name: Check the oracle uses the AVX2 backends
+        run: |
+          nm build/hogd/crypto/mldsa_oracle | grep ' T hogd_mldsa65_ntt_avx2_asm$' >/dev/null
+          nm build/hogd/crypto/mldsa_oracle | grep ' T hogd_mldsa65_keccak_f1600_x4_avx2_asm$' >/dev/null
 
       - name: Set up Go
         uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0

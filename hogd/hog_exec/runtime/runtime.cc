@@ -71,8 +71,8 @@ Runtime::invoke(MethodID method_id, uint64_t gas_limit)
   // charging for the entire gas limit, if we reach an OutOfGas error.
   //
   // This makes the behavior of the guest runtime consistent with the behavior
-  // of consume_gas (defined in this file), which is what we use to consume gas
-  // within syscalls.
+  // of consume_gas (rv32 Machine, NativeSyscallContext), which drains the
+  // remaining gas when a charge does not fit.
   if (!res.has_value() && res.error().code() == InvokeErrorCode::OutOfGas) {
     gas_consumed = gas_limit;
   }

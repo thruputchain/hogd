@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <memory>
 #include <mutex>
 #include <stop_token>
 #include <string>
@@ -155,8 +156,8 @@ template<std::size_t StructSize> struct GenReadBuffer : RefCount {
     return len;
   }
 
-  std::expected<size_t, Errno> read(BorrowedFd fd, is_bytevec auto *buf,
-                                    size_t len)
+  [[nodiscard]] std::expected<size_t, Errno>
+  read(BorrowedFd fd, is_bytevec auto *buf, size_t len)
   {
     return x23::read(fd, buf, len, this);
   }
@@ -191,6 +192,9 @@ private:
   std::atomic_bool want_write_{false};
   TestLock service_lock_;
   MVar<BufVec> writer_;
+  // Only the service lock holder touches work_.  Swapping it with writer_
+  // returns the drained batch's capacity to producers.
+  BufVec work_;
 
   class Service;
 };
@@ -260,7 +264,7 @@ public:
   using ReadToken = WaitToken<false>;
   using WriteToken = WaitToken<true>;
 
-  CoroPollImpl(ThreadPool &pool);
+  CoroPollImpl(ThreadPool &pool) : pool_(pool) {}
   ~CoroPollImpl();
 
   ReadToken read_clear(BorrowedFd fd)
@@ -278,6 +282,14 @@ public:
     auto [async, cb] = make_async<Errno>();
     setcb(fd, false, {cb, cpuid()});
     return std::move(async);
+  }
+
+  // Like read_wait(tok), but without the coroutine frame that
+  // make_async allocates: completes a caller-owned Awaitable, which
+  // the caller must then co_await.  Used by CoroPoll::ReadSome.
+  void read_wait(ReadToken fd, Awaitable<Errno> &a)
+  {
+    setcb(fd, false, {CoroCB<Errno>{a}, cpuid()});
   }
 
   WriteToken write_clear(BorrowedFd fd)
@@ -329,6 +341,10 @@ public:
   void poison(BorrowedFd fd);
   void poison(BorrowedFd fd, uint64_t generation_number);
 
+  // True if reads and writes on fd now fail with EBADF, because it
+  // was poisoned or the CoroPoll is shutting down.
+  bool poisoned(BorrowedFd fd);
+
   // If there's a callback for reading (write == false) or writing
   // (write == true) on file descriptor fd, then immediately make the
   // callback with condition err, even though the awaited condition
@@ -336,6 +352,8 @@ public:
   void abort(BorrowedFd fd, bool write, int err = ETIMEDOUT);
 
 protected:
+  [[nodiscard]] Errno try_init();
+  [[nodiscard]] Errno try_check(int timeout = -1);
   void check(int timeout = -1);
   bool stop_requested() { return ss_.stop_requested(); }
   void request_stop()
@@ -486,6 +504,8 @@ public:
   static inline std::atomic<bool> ignore_sigpipe{true};
 
   CoroPoll(ThreadPool &pool);
+  [[nodiscard]] static std::expected<std::unique_ptr<CoroPoll>, Errno>
+  try_make(ThreadPool &pool);
   ~CoroPoll();
 
   // Read len bytes from fd and append them to *out.  If full is true,
@@ -506,6 +526,14 @@ public:
   Async<std::expected<size_t, Errno>> write(BorrowedFd fd,
                                             BufView data SLOC_DECL);
 
+  // Read up to len bytes into a caller-owned buffer, returning as
+  // soon as any are available (0 means EOF).  Flushes delayed writes
+  // like read() with sync set.  Unlike read() this is not a coroutine,
+  // so awaiting it allocates nothing, but it cannot wait twice: after
+  // a spurious wakeup it returns EAGAIN and the caller tries again.
+  class ReadSome;
+  [[nodiscard]] ReadSome read_some(BorrowedFd fd, void *buf, size_t len);
+
   // Asynchronous write.  Writes data to fd, but returns immediately
   // if some or all of the data will continue to be written in the
   // background.  Returns EINVAL if the file descriptor is poisoned,
@@ -520,8 +548,8 @@ public:
   // call this function simultaneously.
   Errno dwrite(BorrowedFd fd, Buf data);
 
-  // Accept a new connection on a listening file descriptor lfd,
-  // suspending the coroutine if no incoming connection is available.
+  // Accept a connection, suspending until one is available.
+  // Close connections whose socket setup fails and keep accepting.
   template<typename Addr = std::nullptr_t>
   Async<std::expected<int, Errno>> accept(BorrowedFd lfd, Addr *addr = nullptr,
                                           socklen_t *addrlen = nullptr,
@@ -536,26 +564,25 @@ public:
       }
       auto tok = read_clear(lfd);
 #if HAVE_ACCEPT4
-      int fd =
-          accept4(lfd.get(), reinterpret_cast<sockaddr *>(addr), addrlen,
-                  close_on_exec ? SOCK_NONBLOCK | SOCK_CLOEXEC : SOCK_NONBLOCK);
+      UniqueFd fd(accept4(lfd.get(), reinterpret_cast<sockaddr *>(addr),
+                          addrlen,
+                          close_on_exec ? SOCK_NONBLOCK | SOCK_CLOEXEC
+                                        : SOCK_NONBLOCK));
 #else  // !HAVE_ACCEPT4
-      int fd = ::accept(lfd.get(), reinterpret_cast<sockaddr *>(addr), addrlen);
-      if (fd >= 0) {
-        try {
-          set_nonblock(fd);
-        } catch (...) {
-          close(fd);
-          throw;
-        }
-        if (close_on_exec)
-          fcntl(fd, F_SETFD, 1);
-      }
+      UniqueFd fd(
+          ::accept(lfd.get(), reinterpret_cast<sockaddr *>(addr), addrlen));
 #endif // !HAVE_ACCEPT4
-      if (fd >= 0) {
-        set_nodelay(fd);
+      if (fd) {
+#if !HAVE_ACCEPT4
+        if (try_set_nonblock(fd))
+          continue;
+        if (close_on_exec && fcntl(fd.get(), F_SETFD, FD_CLOEXEC) == -1)
+          continue;
+#endif
+        if (try_set_nodelay(fd))
+          continue;
         reset(fd);
-        co_return fd;
+        co_return fd.release();
       }
       if (Errno err{}; err != EAGAIN)
         co_return err;
@@ -589,12 +616,56 @@ public:
 
 protected:
   std::thread pollthread_;
+  bool initialized_{};
 
   struct no_loop_thread {};
   CoroPoll(ThreadPool &pool, no_loop_thread);
 
   void loop();
+
+  struct Unstarted {};
+  CoroPoll(ThreadPool &pool, Unstarted) : CoroPollImpl(pool) {}
+  [[nodiscard]] Errno try_init();
 };
+
+// Awaiter returned by CoroPoll::read_some().
+class CoroPoll::ReadSome {
+public:
+  ReadSome(CoroPoll &cp, BorrowedFd fd, void *buf, size_t len) noexcept
+    : cp_(cp), fd_(fd), buf_(buf), len_(len)
+  {}
+  ReadSome(const ReadSome &) = delete;
+
+  bool await_ready();
+  bool await_suspend(auto h SLOC_DECL)
+  {
+    suspended_ = true;
+    cp_.read_wait(tok_, readable_);
+    // Once readable_ knows about h, another thread can resume the
+    // coroutine, so we must not touch *this after this call.
+    return readable_.await_suspend(h SLOC_COMMA_VAR);
+  }
+  std::expected<size_t, Errno> await_resume();
+
+private:
+  std::expected<size_t, Errno> attempt();
+
+  CoroPoll &cp_;
+  BorrowedFd fd_;
+  void *buf_;
+  size_t len_;
+  ReadToken tok_;
+  RefPtr<detail::WriteBuffer> w_{nullptr};
+  std::expected<size_t, Errno> res_;
+  bool suspended_{false};
+  Awaitable<Errno> readable_;
+};
+
+inline CoroPoll::ReadSome
+CoroPoll::read_some(BorrowedFd fd, void *buf, size_t len)
+{
+  return ReadSome{*this, fd, buf, len};
+}
 
 namespace detail {
 class WriteBuffer::Service {
@@ -621,13 +692,14 @@ private:
     lk_.unlock();
     return wb_->want_write_ && lk_.try_lock();
   }
-  BufVec get_work()
+  void get_work()
   {
     wb_->want_write_ = false;
-    return wb_->writer_.exchange({});
+    x23assert(wb_->work_.empty());
+    wb_->writer_->swap(wb_->work_);
   }
   Errno write(BufVec &work);
-  static Detached worker(Service self, BufVec work);
+  static Detached worker(Service self);
 };
 
 inline Errno

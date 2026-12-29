@@ -50,11 +50,6 @@ namespace hogd {
 class RcqObservationOnFaultTest : public ::testing::Test,
                                   public NativeContractTestFramework {
 public:
-  RcqObservationOnFaultTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
   void SetUp() override
   {
     auto contract_xdr = make_native_contract(0);
@@ -161,8 +156,8 @@ TEST_F(RcqObservationOnFaultTest, HonestObservationOnFaultClosesBlock)
               ExecResult::ExecResultTxDeterministicError);
   }
 
-  ASSERT_NO_THROW(
-      advance_block(BlockExecutionMode::kBlockExecutionModeValidation));
+  ASSERT_TRUE(
+      try_advance_block(BlockExecutionMode::kBlockExecutionModeValidation));
 }
 
 // A forged observation (a value never inserted in the block) on a faulting

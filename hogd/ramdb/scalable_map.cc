@@ -172,6 +172,7 @@ DBStatus<void>
 ScalableMap::put(std::span<const std::byte> key, uint8_t type,
                  std::span<const std::byte> val)
 {
+  CHECK(!key.empty());
   if (!item_fits(key.size(), val.size())) [[unlikely]] {
     return DBError(DBCode::kTooBig);
   }
@@ -237,6 +238,7 @@ ScalableMap::put(std::span<const std::byte> key, uint8_t type,
 DBStatus<void>
 ScalableMap::remove(std::span<const std::byte> key)
 {
+  CHECK(!key.empty());
   // Write to the on-disk log first.
   size_t hash = calculate_hash(key);
   ScopedDiskWrite record = disk_writer_.write_record(hash);
@@ -278,7 +280,7 @@ ScalableMap::apply_change(ItemHeader *hdr)
   case kNormal: // handle put
   {
     // Allocate before taking the bucket lock: alloc() can block on the
-    // compactor, which also takes that lock — see put().
+    // compactor, which also takes that lock; see put().
     ItemHeader *item = allocator_.alloc(hdr->type, hdr->get_key().size(),
                                         hdr->get_value().size());
     if (!item) [[unlikely]]
@@ -359,7 +361,7 @@ ScalableMap::prepare_expand()
   // Hold every bucket mutex across the reallocation: resize() moves buckets_
   // (and we replace item_counts_), dangling any pointer/reference a thread got
   // from acquire_bucket(). Every bucket accessor holds its mutex while
-  // dereferencing, so locking all of them excludes them — notably the compactor
+  // dereferencing, so locking all of them excludes them, notably the compactor
   // during recovery. mutexes_ is never resized. (cf. register_mutation_cb)
   std::vector<std::unique_lock<std::mutex>> locks{mutexes_.begin(),
                                                   mutexes_.end()};

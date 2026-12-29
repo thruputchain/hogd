@@ -41,19 +41,18 @@ public:
   MempoolGatewayRpc(MempoolGatewayRpc &&) = delete;
   MempoolGatewayRpc &operator=(MempoolGatewayRpc &&) = delete;
 
-  static x23::Async<SchedGatewayIntroOutcome>
-  schedgateway_intro(ProtocolCommit protocol)
+  static SchedGatewayIntroOutcome schedgateway_intro(ProtocolCommit protocol)
   {
     if (protocol != version::kHogdProtocol()) {
-      co_return SchedGatewayIntroOutcome::SchedGatewayIntroMismatchedProtocol;
+      return SchedGatewayIntroOutcome::SchedGatewayIntroMismatchedProtocol;
     }
-    co_return SchedGatewayIntroOutcome::SchedGatewayIntroSuccess;
+    return SchedGatewayIntroOutcome::SchedGatewayIntroSuccess;
   }
 
   x23::Async<SchedGatewaySubmitOutcomeBatch>
   schedgateway_submit_tx_batch(ParallelSignedTransactionBatch batch)
   {
-    co_return co_await coord_->submit_unvetted_with_outcomes(std::move(batch));
+    return coord_->submit_unvetted_with_outcomes(std::move(batch));
   }
 
   x23::Async<ExpectedDBTip> schedgateway_get_tip()
@@ -69,24 +68,23 @@ public:
     co_return ExpectedDBTip(RPCError::kRPCNotFound);
   }
 
-  x23::Async<x23::XdrVec<x23::XdrSharedPtr<SignedTransaction>>>
-  schedgateway_lookup_tx(TransactionHashBatch tx_hashes)
+  x23::XdrVec<x23::XdrSharedPtr<SignedTransaction>>
+  schedgateway_lookup_tx(const TransactionHashBatch &tx_hashes)
   {
-    co_return co_await coord_->lookup_transactions_by_body(tx_hashes);
+    return coord_->lookup_transactions_by_body(tx_hashes);
   }
 
-  x23::Async<SchedulerTransactionOutcomeBatch>
-  schedgateway_lookup_transaction_outcomes(TransactionHashBatch tx_hashes)
+  SchedulerTransactionOutcomeBatch schedgateway_lookup_transaction_outcomes(
+      const TransactionHashBatch &tx_hashes)
   {
-    co_return co_await coord_->schedcoord_lookup_transaction_outcomes(
-        std::move(tx_hashes));
+    return coord_->schedcoord_lookup_transaction_outcomes(tx_hashes);
   }
 
-  x23::Async<PendingTxCount> schedgateway_pending_tx_count()
+  PendingTxCount schedgateway_pending_tx_count()
   {
-    // size() is the mempool runqueue + stranded count — the full
+    // size() is the mempool runqueue + stranded count: the full
     // "pending tx" view from the scheduler's perspective.
-    co_return coord_->scheduler()->size();
+    return coord_->scheduler()->size();
   }
 
   void shut_down() { shutdown_flag_ = true; }
@@ -97,7 +95,7 @@ private:
   MempoolCoordinatorRpc *coord_;
 };
 
-static_assert(is_SchedGateway1<MempoolGatewayRpc *, x23::Async>);
+static_assert(is_SchedGateway1<MempoolGatewayRpc *, x23::MaybeAsync>);
 
 class MempoolGatewayServer : public RpcServer<MempoolGatewayRpc> {
 public:

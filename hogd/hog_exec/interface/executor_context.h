@@ -60,10 +60,9 @@ public:
   x23::Async<ExecResult> validate_transaction(ProposedTransaction proposed_tx,
                                               TransactionID tx_id);
 
+  // Hands the block's cache back, unreset; the caller resets it.
   std::unique_ptr<StorageSnapshotCache> extract_snapshot_cache()
   {
-    // NOLINTNEXTLINE(readability-ambiguous-smartptr-reset-call)
-    snapshot_cache_->reset();
     return std::move(snapshot_cache_);
   }
 
@@ -80,8 +79,7 @@ private:
   x23::Async<ExecResult> run_validate_transaction(ProposedTransaction tx,
                                                   TransactionID tx_id);
 
-  // Bump pending_event_calls_ and spawn emit_and_release; on spawn-allocation
-  // failure, record a block-level event error and release the counter.
+  // Bump pending_event_calls_ and spawn emit_and_release.
   void spawn_event_emission(SystemCallHandler &handler, ExecResult exec_res,
                             ProposedTransaction proposed_tx);
 

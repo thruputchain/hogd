@@ -1,6 +1,5 @@
 #include "hogd/hog_exec/precompiles/precompile_default_wallet.h"
 
-#include <algorithm>
 #include <cassert>
 #include <cstddef>
 #include <expected>
@@ -107,12 +106,9 @@ has_valid_pubkey_auth(NativeSyscallContext &ctx)
   if (ffi_claim.tag() != generated::AuthClaim::AuthClaim_kPubkeySignature) {
     return false;
   }
-  auto preimage = FFIHelperType<generated::PubkeyAccountPreimage>::to_cpp(
-      ffi_claim.k_pubkey_signature.pubkey_preimage);
-  if (!preimage) {
-    return false;
-  }
-  auto derived = pubkey_auth_address(*preimage);
+  auto derived = pubkey_auth_address(
+      FFIHelperType<generated::PubkeyAccountPreimage>::to_cpp(
+          ffi_claim.k_pubkey_signature.pubkey_preimage));
   if (!derived) {
     return false;
   }
@@ -222,9 +218,11 @@ public:
   void add_minted(uint32_t token_id) { minted_.push_back(token_id); }
   void add_returned(AuthTokenIdRange tokens) { returned_.push_back(tokens); }
 
-  // Resolves `token` to the id of a token the wallet still holds and marks it
-  // forwarded, or returns the WalletError the reference throws.
-  std::expected<uint32_t, WalletError> take(WalletTokenRef const &token)
+  // Resolves `token` to the id of a token the batch minted or a call returned,
+  // or returns the WalletError the reference throws. The runtime rejects an
+  // invoke that forwards a token twice or one the wallet no longer holds, so
+  // this need not track what was forwarded.
+  std::expected<uint32_t, WalletError> take(WalletTokenRef const &token) const
   {
     std::optional<uint32_t> token_id;
     // Decoding admits no other kind.
@@ -249,10 +247,6 @@ public:
     if (!token_id) {
       return std::unexpected{WalletError::InvalidTokenRef};
     }
-    if (std::ranges::contains(forwarded_, *token_id)) {
-      return std::unexpected{WalletError::TokenAlreadyForwarded};
-    }
-    forwarded_.push_back(*token_id);
     return *token_id;
   }
 
@@ -260,9 +254,6 @@ private:
   std::vector<uint32_t> minted_;
   // Per completed call, the ids of the tokens it returned.
   std::vector<AuthTokenIdRange> returned_;
-  // Every id forwarded so far. A successful call takes the tokens it was
-  // forwarded and a failed one ends the batch, so none can go out twice.
-  std::vector<uint32_t> forwarded_;
 };
 
 // Mirrors thruput_sdk::block::get_block_height(): the height, or the syscall

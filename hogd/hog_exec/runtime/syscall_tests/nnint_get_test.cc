@@ -19,7 +19,6 @@
 #include "hogd/hog_exec/runtime/runtime.h"
 #include "hogd/hog_exec/runtime/syscall_handler.h"
 #include "hogd/hog_exec/runtime/test_util/wire_item.h"
-#include "rpc_types.hh"
 #include "storage_item.hh"
 #include "syscall.hh"
 #include "syscall_error.hh"
@@ -36,12 +35,6 @@ namespace hogd {
 
 class NNIntGetTest : public ::testing::Test,
                      public NativeContractTestFramework {
-public:
-  NNIntGetTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
 protected:
   static InvokeStatus<void>
   check_nnint_get_result(std::optional<int128_t> res_base, int128_t res_add,

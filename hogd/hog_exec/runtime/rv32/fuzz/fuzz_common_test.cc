@@ -242,7 +242,7 @@ TEST(Rv32FuzzCarveEngineDiff, SplitsImageAndCodeAtCarvedLength)
   EXPECT_EQ(input.memory_start, 8U);
   EXPECT_EQ(input.initial_memory,
             (std::vector<uint8_t>{0xAA, 0xBB, 0xCC, 0xDD}));
-  EXPECT_EQ(input.code.size(), 8U);
+  ASSERT_EQ(input.code.size(), 8U);
   EXPECT_EQ(input.code[0], 0x13U);
 }
 

@@ -1,18 +1,15 @@
 #include <gtest/gtest.h>
 
 #include <cstddef>
-#include <limits>
 #include <memory>
 
 #include "built_contracts/syscall_parse_hardening_test.h"
 #include "hogd/base/network_config_params.h"
-#include "hogd/base/types.h"
 #include "hogd/hog_exec/components/contract_trait.h"
 #include "hogd/hog_exec/precompiles/context.h"
 #include "hogd/hog_exec/runtime/contract_trait_client.h"
 #include "hogd/hog_exec/runtime/native_contract_test_framework.h"
 #include "hogd/hog_exec/runtime/runtime.h"
-#include "rpc_types.hh"
 #include "transaction.hh"
 #include "types.hh"
 
@@ -23,12 +20,6 @@ namespace hogd {
 
 class SyscallParseHardeningRv32Test : public ::testing::Test,
                                       public NativeContractTestFramework {
-public:
-  SyscallParseHardeningRv32Test()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
 protected:
   void SetUp() override
   {
@@ -51,8 +42,6 @@ protected:
           kContractAddress);
 
   std::unique_ptr<RuntimeContext> runtime_context_;
-
-  uint64_t nonce_ = 0;
 };
 
 // Can't turn value that doesn't fit into an int32_t into a CryptographicScheme
@@ -63,10 +52,7 @@ TEST_F(SyscallParseHardeningRv32Test, VerifySignatureRejectsNoncanonicalScheme)
       Transaction{.invocation = client_.make_invocation<
                       u8"test_verify_signature_noncanonical_scheme_fault">(
                       kDefaultMaxTxGas),
-                  .uniquifier =
-                      Uniquifier{.block_expiry_height =
-                                     std::numeric_limits<BlockHeight>::max(),
-                                 .nonce = nonce_++}},
+                  .uniquifier = make_new_uniquifier()},
       *runtime_context_);
   ASSERT_TRUE(handler.root_invoke()().is_root_success());
 }
@@ -75,12 +61,10 @@ TEST_F(SyscallParseHardeningRv32Test, VerifySignatureRejectsNoncanonicalScheme)
 TEST_F(SyscallParseHardeningRv32Test, ChangePubkeyOptionalPointerFaults)
 {
   auto handler = make_new_system_call_handler(
-      Transaction{
-          .invocation = client_.make_invocation<
-              u8"test_change_pubkey_optional_pointer_fault">(kDefaultMaxTxGas),
-          .uniquifier = Uniquifier{.block_expiry_height =
-                                       std::numeric_limits<BlockHeight>::max(),
-                                   .nonce = nonce_++}},
+      Transaction{.invocation = client_.make_invocation<
+                      u8"test_change_pubkey_optional_pointer_fault">(
+                      kDefaultMaxTxGas),
+                  .uniquifier = make_new_uniquifier()},
       *runtime_context_);
   ASSERT_TRUE(handler.root_invoke()().is_root_success());
 }
@@ -93,10 +77,7 @@ TEST_F(SyscallParseHardeningRv32Test,
       Transaction{.invocation = client_.make_invocation<
                       u8"test_get_deploy_address_optional_pointer_sentinel">(
                       kDefaultMaxTxGas),
-                  .uniquifier =
-                      Uniquifier{.block_expiry_height =
-                                     std::numeric_limits<BlockHeight>::max(),
-                                 .nonce = nonce_++}},
+                  .uniquifier = make_new_uniquifier()},
       *runtime_context_);
   ASSERT_TRUE(handler.root_invoke()().is_root_success());
 }
@@ -106,12 +87,10 @@ TEST_F(SyscallParseHardeningRv32Test,
 TEST_F(SyscallParseHardeningRv32Test, VerifySignatureRejectsWrongSizeSignature)
 {
   auto handler = make_new_system_call_handler(
-      Transaction{
-          .invocation = client_.make_invocation<
-              u8"test_verify_signature_wrong_size_signature">(kDefaultMaxTxGas),
-          .uniquifier = Uniquifier{.block_expiry_height =
-                                       std::numeric_limits<BlockHeight>::max(),
-                                   .nonce = nonce_++}},
+      Transaction{.invocation = client_.make_invocation<
+                      u8"test_verify_signature_wrong_size_signature">(
+                      kDefaultMaxTxGas),
+                  .uniquifier = make_new_uniquifier()},
       *runtime_context_);
   ASSERT_TRUE(handler.root_invoke()().is_root_success());
 }
@@ -125,9 +104,7 @@ TEST_F(SyscallParseHardeningRv32Test, ZeroLenSpanOobPointerFaults)
           .invocation =
               client_.make_invocation<u8"test_zero_len_span_oob_pointer_fault">(
                   kDefaultMaxTxGas),
-          .uniquifier = Uniquifier{.block_expiry_height =
-                                       std::numeric_limits<BlockHeight>::max(),
-                                   .nonce = nonce_++}},
+          .uniquifier = make_new_uniquifier()},
       *runtime_context_);
   ASSERT_TRUE(handler.root_invoke()().is_root_success());
 }
@@ -140,10 +117,7 @@ TEST_F(SyscallParseHardeningRv32Test, SpanEndU32WrapFaults)
       Transaction{.invocation =
                       client_.make_invocation<u8"test_span_end_u32_wrap_fault">(
                           kDefaultMaxTxGas),
-                  .uniquifier =
-                      Uniquifier{.block_expiry_height =
-                                     std::numeric_limits<BlockHeight>::max(),
-                                 .nonce = nonce_++}},
+                  .uniquifier = make_new_uniquifier()},
       *runtime_context_);
   ASSERT_TRUE(handler.root_invoke()().is_root_success());
 }

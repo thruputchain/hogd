@@ -8,6 +8,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -113,10 +114,9 @@ void fail_next_indexer_outbox_operation_for_test(IndexerOutboxFaultPoint point);
 IndexerOutboxStatus<size_t>
 indexer_outbox_file_size_for_payload(size_t payload_size);
 IndexerOutboxStatus<void> validate_indexer_outbox_file_size(size_t file_size);
-IndexerOutboxStatus<size_t>
-indexer_event_pull_rpc_record_size_for_parts(size_t consensus_value_xdr_size,
-                                             size_t event_logs_xdr_size,
-                                             size_t tx_bodies_xdr_size);
+IndexerOutboxStatus<size_t> indexer_event_pull_rpc_record_size_for_parts(
+    size_t consensus_value_xdr_size, size_t event_logs_xdr_size,
+    size_t tx_bodies_xdr_size, size_t outbound_messages_xdr_size);
 
 // The outbox directory is private, operator-owned state. open() requires an
 // existing 0700 directory. open_or_create_in() creates indexer-outbox beneath
@@ -146,7 +146,9 @@ public:
   // against the padded one its own header round-trips back.
   static std::string epoch_origin_filename(const ProtocolCommit &protocol);
   static std::string current_epoch_origin_filename();
-  x23::Async<IndexerOutboxStatus<void>>
+  // Suffix of the temp name a payload file is written under before its link.
+  static constexpr std::string_view kPayloadTempSuffix = "_outbox_temp";
+  IndexerOutboxStatus<void>
   publish_candidate(const IndexerOutboxCandidatePayload &payload) const;
   // publish_candidate() for a payload whose two vectors are already encoded,
   // as they are on the event ingest path. Writes the identical record without
@@ -158,7 +160,7 @@ public:
                             SHA256Hash event_root, uint32_t pair_count,
                             std::span<const x23::Buf> event_bufs,
                             std::span<const x23::Buf> body_bufs) const;
-  x23::Async<IndexerOutboxStatus<IndexerOutboxCandidatePayload>>
+  IndexerOutboxStatus<IndexerOutboxCandidatePayload>
   load_candidate(BlockID block_id) const;
   IndexerOutboxStatus<bool> has_candidate(BlockID block_id) const;
   IndexerOutboxStatus<void> remove_candidate(BlockID block_id) const;
@@ -186,6 +188,14 @@ public:
   // from any thread -- it touches only the record's own file and the directory
   // fd.
   IndexerOutboxStatus<void> sync_committed(BlockHeight block_height) const;
+  // Unlinks the events directory files that no claim and no live block needs.
+  IndexerOutboxStatus<void> remove_unclaimed_events_files(
+      const std::unordered_map<SHA256Hash, size_t, SipHash24Hasher> &claims,
+      const std::unordered_set<BlockID> &live_blocks) const;
+  // The outbound messages <event_root>.outbound holds. Their root is not
+  // recomputed.
+  IndexerOutboxStatus<OutboundMessageBatch>
+  load_outbound_file(const EventsHash &event_root) const;
   x23::Async<IndexerOutboxStatus<IndexerOutboxCommittedPayload>>
   load_committed(BlockHeight block_height) const;
   x23::Async<IndexerOutboxStatus<IndexerOutboxLoadedCommittedRecord>>
@@ -262,17 +272,16 @@ private:
   IndexerOutboxStatus<void>
   check_committed_record_intact(std::string_view filename,
                                 BlockHeight block_height) const;
-  x23::Async<IndexerOutboxStatus<void>>
-  initialize_current_epoch_origin_unlocked(
+  IndexerOutboxStatus<void> initialize_current_epoch_origin_unlocked(
       BlockHeight first_height, ConsensusValueHash first_prev_hash) const;
-  x23::Async<IndexerOutboxStatus<void>>
-  initialize_committed_append_cache_unlocked() const;
-  x23::Async<IndexerOutboxStatus<void>>
+  IndexerOutboxStatus<void> initialize_committed_append_cache_unlocked() const;
+  IndexerOutboxStatus<void>
   fail_committed_publication_unlocked(std::string error) const;
-  x23::Async<IndexerOutboxStatus<IndexerOutboxValidatedHistory>>
+  IndexerOutboxStatus<IndexerOutboxValidatedHistory>
   validate_committed_history_unlocked(
       std::optional<BlockHeight> max_height = std::nullopt) const;
-  IndexerOutboxStatus<std::vector<std::string>> list_names() const;
+  static IndexerOutboxStatus<std::vector<std::string>>
+  list_names(const UniqueFd &directory_fd);
   // kSynced is the crash-safe sequence: the bytes are fsynced before the final
   // name is linked, and the directory is fsynced after. kDeferred links the
   // name with neither fsync.
@@ -297,8 +306,17 @@ private:
   validate_payload_digest(std::string_view filename,
                           const IndexerOutboxRecordHeader &header) const;
   IndexerOutboxStatus<bool> has_regular_file(std::string_view filename) const;
-  // Reads <event_root>.events from the events directory and reassembles the
-  // full committed payload the stored record references.
+  // The whole of [name] in the events directory, bounded by the replay limit.
+  IndexerOutboxStatus<std::vector<uint8_t>>
+  read_payload_file(const std::string &name) const;
+  // Writes [bytes] durably as [name] in the events directory unless a file
+  // already has that name.
+  IndexerOutboxStatus<void>
+  publish_payload_file(const std::string &name,
+                       std::span<const uint8_t> bytes) const;
+  // Reads <event_root>.events and <event_root>.outbound from the events
+  // directory and reassembles the full committed payload the stored record
+  // references.
   IndexerOutboxStatus<IndexerOutboxCommittedPayload>
   assemble_committed_payload(const IndexerOutboxRecordHeader &header,
                              std::span<const uint8_t> stored_bytes) const;
@@ -312,6 +330,8 @@ private:
   // is missing or not a regular file.
   IndexerOutboxStatus<uint64_t>
   probe_events_file_size(const EventsHash &event_root) const;
+  IndexerOutboxStatus<uint64_t>
+  probe_outbound_file_size(const EventsHash &event_root) const;
   // Reconciliation-time validation of one current-protocol committed record:
   // decodes the record's own stored payload (a few hundred bytes) against its
   // header, and probes that the referenced events file exists and fits the
@@ -360,6 +380,7 @@ private:
   // Guarded by committed_publication_lock_.
   mutable std::unordered_set<SHA256Hash, SipHash24Hasher>
       established_event_roots_;
+
   mutable size_t committed_history_scan_count_ = 0;
 };
 

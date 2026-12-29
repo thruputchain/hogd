@@ -39,7 +39,6 @@
 #include "invoke_flag.hh"
 #include "model_checker/async.h"
 #include "model_checker/work_queue.h"
-#include "rpc_types.hh"
 #include "storage_item.hh"
 #include "syscall.hh"
 #include "syscall_error.hh"
@@ -54,12 +53,6 @@ namespace hogd {
 // NOLINTNEXTLINE(misc-use-internal-linkage)
 class TryInvokeTest : public ::testing::Test,
                       public NativeContractTestFramework {
-public:
-  TryInvokeTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
 protected:
   void SetUp() override {}
 
@@ -605,8 +598,8 @@ TEST_F(TryInvokeTest, TryInvokeHandleErrorsUnwindFrameWithTryInvoke)
   ASSERT_FALSE(read_res.has_value());
 }
 
-// Fault: 0 = same as orchestrator 1 (try_invoke writer 0, deterministic error)
-// — callee of a regular invoke from the bridge.
+// Fault: 0 = same as orchestrator 1 (try_invoke writer 0, deterministic error),
+// callee of a regular invoke from the bridge.
 // Bridge: 0 = regular invoke fault:0, then try_invoke writer 1.
 TEST_F(TryInvokeTest, TryInvokeHandleErrorsBridgeInvokeFaultThenTryInvokeWriter)
 {
@@ -661,10 +654,10 @@ TEST_F(TryInvokeTest, TryInvokeNNIntAdd)
 {
   // Test on try invoke with nnint_add.
   //
-  // Callee contract — method 0: loads the calldata, interprets it as one int8_t
+  // Callee contract, method 0: loads the calldata, interprets it as one int8_t
   // value [a], and performs an nnint_add of (a) on a storage key.
   //
-  // Caller contract — method 0: invokes callee method 0 in a try_invoke frame,
+  // Caller contract, method 0: invokes callee method 0 in a try_invoke frame,
   // with arguments [-5]. Check that that invocation failed, and then return a
   // deterministic error.
   //
@@ -802,7 +795,7 @@ TEST_F(TryInvokeTest, TryInvokeCrashWhileLocksHeld)
   // https://github.com/thruputchain/hogd/commit/f7a7b0f3737627a42814cea81923322c678df518
   // does not occur again.
   //
-  // Writer contract — method 0: loads the calldata, then performs a bytestring
+  // Writer contract, method 0: loads the calldata, then performs a bytestring
   // write of that calldata to a fixed key.
   //
   // Orchestrator contract:
@@ -824,8 +817,8 @@ TEST_F(TryInvokeTest, TryInvokeCrashWhileLocksHeld)
   static constexpr ContractAddress kAddressOrchestrator =
       make_contract_address(54);
 
-  // Writer: method 0 — write calldata as bytestring to storage.
-  // Orchestrator: 0 — try_invoke writer twice ("hello", "world"); 1 —
+  // Writer: method 0: write calldata as bytestring to storage.
+  // Orchestrator: 0: try_invoke writer twice ("hello", "world"); 1:
   // try_invoke writer with "foo" (exclusive lock), then return error.
   auto make_context = []() -> std::unique_ptr<RuntimeContext> {
     std::unordered_map<Runtime::MethodID, NativeContract::function_t> fns_w;
@@ -977,7 +970,7 @@ TEST_F(TryInvokeTest, TryInvokeOnExclusiveLock)
 {
   // Test on try invoke where a transaction fails after a try_invoke fails.
   //
-  // Writer contract — method 0: loads the calldata, then performs a bytestring
+  // Writer contract, method 0: loads the calldata, then performs a bytestring
   // write of that calldata to a fixed key.
   //
   // Orchestrator contract:
@@ -998,8 +991,8 @@ TEST_F(TryInvokeTest, TryInvokeOnExclusiveLock)
   static constexpr ContractAddress kAddressOrchestrator =
       make_contract_address(54);
 
-  // Writer: method 0 — write calldata as bytestring to storage.
-  // Orchestrator: 0 — try_invoke writer twice ("hello", "world"); 1 —
+  // Writer: method 0: write calldata as bytestring to storage.
+  // Orchestrator: 0: try_invoke writer twice ("hello", "world"); 1:
   // try_invoke writer with "foo" (exclusive lock), then return error.
   auto make_context = []() -> std::unique_ptr<RuntimeContext> {
     std::unordered_map<Runtime::MethodID, NativeContract::function_t> fns_w;
@@ -1211,7 +1204,7 @@ TEST_F(TryInvokeTest, TryInvokeNNIntAddThenAbort)
 {
   // Test on try invoke where a transaction fails after a try_invoke fails.
   //
-  // Writer contract — method 0: loads the calldata, interprets it as one int8_t
+  // Writer contract, method 0: loads the calldata, interprets it as one int8_t
   // value [a], and performs an nnint_add of (a) on a storage key.
   //
   // Orchestrator contract:
@@ -1230,8 +1223,8 @@ TEST_F(TryInvokeTest, TryInvokeNNIntAddThenAbort)
   static constexpr ContractAddress kAddressOrchestrator =
       make_contract_address(51);
 
-  // Writer: method 0 — nnint_add from one calldata byte.
-  // Orchestrator: 0 — try_invoke writer with [-5], then error; 1 — try_invoke
+  // Writer: method 0: nnint_add from one calldata byte.
+  // Orchestrator: 0: try_invoke writer with [-5], then error; 1: try_invoke
   // writer with [1], expect success.
   auto make_context = []() -> std::unique_ptr<RuntimeContext> {
     std::unordered_map<Runtime::MethodID, NativeContract::function_t> fns_w;
@@ -1402,7 +1395,7 @@ TEST_F(TryInvokeTest, TryInvokeHandleDBFailure)
 {
   // Test on try invoke responding to rejection from the database.
 
-  // Writer contract — method 0: loads the calldata as two int8_t values [a, b],
+  // Writer contract, method 0: loads the calldata as two int8_t values [a, b],
   // and performs an nnint_set_add of (a, b) on a storage key.
   //
   // Orchestrator (two native registrations, one per test case, each targeting
@@ -1751,8 +1744,8 @@ TEST_F(TryInvokeTest, StorageCostAccounting)
   // Cost for one bytestring write ("abc")
   int128_t one_write_cost = cost_model->get_bytestring_cost(str_abc.size());
 
-  // Writer: 0 — write "abc" to key0; 1 — write "abc" to key0 and "def" to key1.
-  // Orchestrator: 0 — try_invoke writer 1 (fails), then try_invoke writer 0
+  // Writer: 0: write "abc" to key0; 1: write "abc" to key0 and "def" to key1.
+  // Orchestrator: 0: try_invoke writer 1 (fails), then try_invoke writer 0
   // (succeeds).
   std::unordered_map<Runtime::MethodID, NativeContract::function_t> fns_w;
   fns_w.emplace(
@@ -1929,8 +1922,8 @@ TEST_F(TryInvokeTest, MarginalCostAccounting)
   int128_t half_write_cost = one_write_cost / 2;
   int128_t total_tokens = (one_write_cost * 2) + half_write_cost;
 
-  // Writer: 0 — "abc" to key0; 1 — "def" to key1; 2 — "ghi" to key2.
-  // Orchestrator: 0 — try_invoke writer 0, then 1, then 2 (third fails).
+  // Writer: 0: "abc" to key0; 1: "def" to key1; 2: "ghi" to key2.
+  // Orchestrator: 0: try_invoke writer 0, then 1, then 2 (third fails).
   std::unordered_map<Runtime::MethodID, NativeContract::function_t> fns_w;
   fns_w.emplace(0,
                 [str_abc](NativeSyscallContext &ctx)
@@ -2143,8 +2136,8 @@ TEST_F(TryInvokeTest, CostChangeAccounting)
   // the third
   int128_t total_tokens = cost_short + marginal_medium;
 
-  // Writer: 0 — short to key0; 1 — medium to key0; 2 — long to key0.
-  // Orchestrator: 0 — try_invoke writer 0, then 1, then 2 (third fails).
+  // Writer: 0: short to key0; 1: medium to key0; 2: long to key0.
+  // Orchestrator: 0: try_invoke writer 0, then 1, then 2 (third fails).
   std::unordered_map<Runtime::MethodID, NativeContract::function_t> fns_w;
   fns_w.emplace(
       0,
@@ -2341,8 +2334,8 @@ TEST_F(TryInvokeTest, CostChangeDecreaseSuccessCase)
   // Grant enough tokens for the long write.
   int128_t total_tokens = cost_long;
 
-  // Writer: 0 — long string to key0; 1 — short string to key0.
-  // Orchestrator: 0 — try_invoke writer 0 (long), then try_invoke writer 1
+  // Writer: 0: long string to key0; 1: short string to key0.
+  // Orchestrator: 0: try_invoke writer 0 (long), then try_invoke writer 1
   // (short).
   std::unordered_map<Runtime::MethodID, NativeContract::function_t> fns_w;
   fns_w.emplace(
@@ -2502,9 +2495,9 @@ TEST_F(TryInvokeTest, CostChangeDecreaseFailCase)
   // Grant enough tokens for the long write.
   int128_t total_tokens = cost_long;
 
-  // Writer: 0 — long string to key0; 1 — short string to key0.
-  // kAddressTryInvokeThenError: 0 — try_invoke writer 1, then error.
-  // Orchestrator: 0 — try_invoke writer 0, then regular invoke
+  // Writer: 0: long string to key0; 1: short string to key0.
+  // kAddressTryInvokeThenError: 0: try_invoke writer 1, then error.
+  // Orchestrator: 0: try_invoke writer 0, then regular invoke
   // kAddressTryInvokeThenError:0 (expects failure).
   std::unordered_map<Runtime::MethodID, NativeContract::function_t> fns_w;
   fns_w.emplace(
@@ -3365,10 +3358,10 @@ TEST_F(TryInvokeTest, ManualRevertUndoesTryInvokeLocks)
   auto str_hello = make_bytestring("hello");
   auto key = make_storage_key("test");
 
-  // Writer: 0 — write "hello"; 1 — verify key has no bytestring (for entry's
+  // Writer: 0: write "hello"; 1: verify key has no bytestring (for entry's
   // post-revert check on writer storage).
-  // Middle: 0 — try_invoke writer 0, then manually revert.
-  // Entry: 0 — try_invoke middle 0; try_invoke writer 1; return-buffer checks.
+  // Middle: 0: try_invoke writer 0, then manually revert.
+  // Entry: 0: try_invoke middle 0; try_invoke writer 1; return-buffer checks.
   std::unordered_map<Runtime::MethodID, NativeContract::function_t> fns_w;
   fns_w.emplace(0,
                 [str_hello, key](NativeSyscallContext &ctx)

@@ -79,10 +79,10 @@ inline std::optional<ProgramError>
 canonical_scan_error(std::span<const uint8_t> code)
 {
   const ProgramResult result = Program::validate(code);
-  if (result.ok) {
+  if (result.has_value()) {
     return std::nullopt;
   }
-  return result.error;
+  return result.error();
 }
 
 // First decode error over `code` per the threaded decoder, or nullopt. Note
@@ -203,13 +203,6 @@ splitmix64(uint64_t x)
   x = (x ^ (x >> 30)) * 0xbf58476d1ce4e9b5ULL;
   x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
   return x ^ (x >> 31);
-}
-
-inline bool
-ecall_args_equal(const EcallArgs &a, const EcallArgs &b)
-{
-  return a.a0 == b.a0 && a.a1 == b.a1 && a.a2 == b.a2 && a.a3 == b.a3 &&
-         a.a4 == b.a4 && a.a5 == b.a5 && a.a6 == b.a6 && a.a7 == b.a7;
 }
 
 // Results depend only on (seed, call index), so engine state cannot change

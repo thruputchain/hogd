@@ -196,9 +196,6 @@ enum class KernelError {
 [[nodiscard]] uint32_t max_target_slots(uint32_t body_slots,
                                         const KernelSpec &spec);
 
-// Gas the current in-tree schedule charges for one instance of `op`.
-[[nodiscard]] uint64_t scheduled_gas_for(Op op);
-
 // Total gas the current schedule charges for `code`, decoded with the same
 // production decoder the engine uses. Returns an error if decoding fails.
 [[nodiscard]] std::expected<uint64_t, KernelError>
