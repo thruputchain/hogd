@@ -562,7 +562,9 @@ public:
   ~MerkleTriePrefix()
   {
     if (tries_[0]->allocator_.type() != Allocator<Node>::Type::kBump) {
+#ifdef __cpp_exceptions
       try {
+#endif
         // JobScope drains all reset() jobs before tries_ is destroyed, on
         // every path -- including a submit() failure partway through the loop.
         WorkerPool::JobScope scope;
@@ -571,10 +573,12 @@ public:
           scope.submit([&trie] { trie.reset(); });
         }
         scope.wait();
+#ifdef __cpp_exceptions
       } catch (...) {
         // Unexpected exception thrown.
         CHECK(false);
       }
+#endif
     }
   }
 
