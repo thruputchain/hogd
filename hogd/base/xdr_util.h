@@ -15,6 +15,7 @@
 #include <vector>
 #include <version>
 
+#include "hogd/base/async_join.h"
 #include "hogd/base/bits.h"
 #include "hogd/base/coropoll.h"
 #include "hogd/base/log.h"
@@ -318,16 +319,8 @@ parallel_batch_to_t(const ParallelBatch &parallel, x23::XdrVec<T> &objs,
       co_return true;
     }(chunk, parallel, objs, byte_offsets, obj_offsets));
   }
-  bool ret = true;
-  for (x23::Async<bool> &handle : handles) {
-    // Careful, we deliberately have [co_await handle] as the first operand of
-    // the AND statement to avoid short-circuiting. If we did it the other way
-    // around ([ret && (co_await handle)]), then if any of the handles return
-    // false and we set [ret] to false, we would fail to [co_await] the
-    // remaining handles in [handles] due to short-circuiting.
-    ret = (co_await handle) && ret;
-  }
-  co_return ret;
+  const std::vector<bool> decoded = co_await AsyncJoin::all(handles);
+  co_return std::ranges::all_of(decoded, std::identity{});
 }
 
 // Length errors leave the destination unchanged; every started worker is
@@ -385,9 +378,11 @@ append_to_parallel_batch(const R &input, ParallelBatch &parallel)
       co_return x23::XdrStatus<void>{};
     }(chunks[i], xdrs[i], objs));
   }
+  const std::vector<x23::XdrStatus<void>> statuses =
+      co_await AsyncJoin::all(handles);
   x23::XdrStatus<void> result;
   for (size_t i = 0; i < chunks.size(); i++) {
-    auto status = co_await handles[i];
+    const x23::XdrStatus<void> &status = statuses[i];
     if (!result) {
       continue;
     }
