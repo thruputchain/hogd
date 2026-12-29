@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <cerrno>
 #include <cstdint>
 #include <cstdlib>
 #include <format>
@@ -6,6 +7,7 @@
 #include <memory>
 #include <ranges>
 #include <string>
+#include <system_error>
 #include <type_traits>
 #include <utility>
 
@@ -72,13 +74,11 @@ TEST(RpcMessage, CallAndRecord)
   EXPECT_EQ(msg_show_stat(msg), "CALL");
 
   Data payload{1, 2, 3};
-  auto record = make_record(msg, payload);
+  Buf record;
+  ASSERT_TRUE(try_make_record_to(&record, msg, payload));
   EXPECT_EQ(getbe<uint32_t>(record.data()), 0x80000000U | (record.size() - 4));
   auto expected = serialize(msg, payload);
   EXPECT_TRUE(std::ranges::equal(record.subspan(4), expected));
-  Buf checked;
-  ASSERT_TRUE(try_make_record_to(&checked, msg, payload));
-  EXPECT_EQ(checked, record);
 }
 
 TEST(RpcMessage, RejectsOversizedRecordsBeforeAllocation)
@@ -90,15 +90,14 @@ TEST(RpcMessage, RejectsOversizedRecordsBeforeAllocation)
     Buf record;
     auto status = try_make_record_to(&record, msg, RepeatedWords{count});
     ASSERT_FALSE(status);
-    EXPECT_EQ(status.error(), XdrErrorCode::kLengthExceeded);
+    EXPECT_EQ(status.error(), XdrErrorCode::kMalformed);
     EXPECT_TRUE(record.empty());
-    EXPECT_THROW(make_record(msg, RepeatedWords{count}), XdrLengthError);
   }
   Buf padded;
   auto status =
       try_make_record_to(&padded, msg, RepeatedWords{words}, BufView("a", 1));
   ASSERT_FALSE(status);
-  EXPECT_EQ(status.error(), XdrErrorCode::kLengthExceeded);
+  EXPECT_EQ(status.error(), XdrErrorCode::kMalformed);
   EXPECT_TRUE(padded.empty());
 }
 
@@ -120,14 +119,14 @@ TEST(RpcMessage, AppendsRecordsAndPreservesBufferOnLengthError)
   auto status = try_make_record_to(&output, msg,
                                    RepeatedWords{kMaxRecordPayloadSize / 4});
   ASSERT_FALSE(status);
-  EXPECT_EQ(status.error(), XdrErrorCode::kLengthExceeded);
+  EXPECT_EQ(status.error(), XdrErrorCode::kMalformed);
   EXPECT_EQ(output, saved);
   EXPECT_EQ(output.data(), data);
 
   Vec<uint8_t, 8> small{0xaa};
   status = try_make_record_to(&small, msg);
   ASSERT_FALSE(status);
-  EXPECT_EQ(status.error(), XdrErrorCode::kLengthExceeded);
+  EXPECT_EQ(status.error(), XdrErrorCode::kMalformed);
   EXPECT_EQ(small, (Vec<uint8_t, 8>{0xaa}));
 }
 
@@ -310,4 +309,14 @@ TEST_F(RpcLog, PeerLookupFailure)
   EXPECT_TRUE(contents().contains("still usable\n"));
   RpcCsvLogger disabled(-1, -1);
   EXPECT_FALSE(disabled.active());
+}
+
+TEST_F(RpcLog, CsvConstructorPreservesSystemError)
+{
+  try {
+    RpcCsvLogger logger(-1, fd_.get());
+    FAIL() << "invalid descriptor accepted";
+  } catch (const std::system_error &error) {
+    EXPECT_EQ(error.code().value(), EBADF);
+  }
 }

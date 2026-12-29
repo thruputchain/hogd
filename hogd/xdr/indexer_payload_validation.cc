@@ -28,9 +28,11 @@ serialize_event_commitment_leaf(
     const NondeterministicProposalData &nondeterministic_data)
 {
   buf.resize_uninitialized(0);
-  x23::serialize_to(&buf, event);
+  auto status = x23::try_serialize_to(&buf, event);
+  CHECK(status.has_value());
   const size_t event_xdr_size = buf.size();
-  x23::serialize_to(&buf, nondeterministic_data);
+  status = x23::try_serialize_to(&buf, nondeterministic_data);
+  CHECK(status.has_value());
   return event_xdr_size;
 }
 

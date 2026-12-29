@@ -174,11 +174,10 @@ create_tx_index_sst_chunk(
     std::string value(reinterpret_cast<const char *>(&block_height),
                       sizeof(block_height));
 
-    auto body_serialized = x23::serialize(body);
-    value.append(reinterpret_cast<const char *>(body_serialized.data()),
-                 body_serialized.size());
-
-    auto serialized = x23::serialize(event_log);
+    x23::Buf serialized;
+    const auto serialized_status =
+        x23::try_serialize_to(&serialized, body, event_log);
+    CHECK(serialized_status.has_value());
     value.append(reinterpret_cast<const char *>(serialized.data()),
                  serialized.size());
 
@@ -313,7 +312,7 @@ parse_tx_value(std::string_view value)
   // TODO(jhumphri): Support different endianness.
   static_assert(std::endian::native == std::endian::little);
   if (value.size() < sizeof(BlockHeight)) {
-    return x23::XdrError{x23::XdrErrorCode::kTruncated};
+    return x23::XdrError{x23::XdrErrorCode::kMalformed};
   }
   IndexDB::TxRecord record;
   // value.data() is not guaranteed to be 8-byte aligned, so we memcpy.
@@ -358,13 +357,6 @@ valid_transaction_record(const IndexDB::TxRecord &record,
 {
   return valid_tx_record(record, hash, true) &&
          std::ranges::all_of(record.events.events, valid_event);
-}
-
-template<typename T>
-bool
-xdr_equal(const T &lhs, const T &rhs)
-{
-  return x23::serialize(lhs) == x23::serialize(rhs);
 }
 
 std::string
@@ -444,12 +436,11 @@ make_tx_value(BlockHeight block_height, const ProposedTransaction &body,
   static_assert(std::endian::native == std::endian::little);
   std::string value(reinterpret_cast<const char *>(&block_height),
                     sizeof(block_height));
-  const x23::Buf body_bytes = x23::serialize(body);
-  value.append(reinterpret_cast<const char *>(body_bytes.data()),
-               body_bytes.size());
-  const x23::Buf event_bytes = x23::serialize(event_log);
-  value.append(reinterpret_cast<const char *>(event_bytes.data()),
-               event_bytes.size());
+  x23::Buf serialized;
+  const auto status = x23::try_serialize_to(&serialized, body, event_log);
+  CHECK(status.has_value());
+  value.append(reinterpret_cast<const char *>(serialized.data()),
+               serialized.size());
   return value;
 }
 
@@ -1162,7 +1153,7 @@ IndexDB::initialize_epoch(const IndexerOutboxOrigin &origin)
   }
 
   if (durable_progress_) {
-    if (xdr_equal(durable_progress_->origin, origin)) {
+    if (durable_progress_->origin == origin) {
       return epoch_success(IndexerEpochOutcome::IndexerEpochUnchanged,
                            *durable_progress_);
     }
@@ -1177,7 +1168,7 @@ IndexDB::initialize_epoch(const IndexerOutboxOrigin &origin)
     const BlockHeight expected_first_height =
         current_epoch_empty ? durable_progress_->origin.first_height
                             : durable_progress_->contiguous_height + 1;
-    if (xdr_equal(durable_progress_->origin.protocol, origin.protocol) ||
+    if (durable_progress_->origin.protocol == origin.protocol ||
         (!current_epoch_empty &&
          durable_progress_->contiguous_height == INT64_MAX) ||
         origin.first_height != expected_first_height ||
@@ -1256,8 +1247,13 @@ IndexDB::initialize_epoch(const IndexerOutboxOrigin &origin)
     progress.last_consensus_hash = durable_progress_->last_consensus_hash;
   }
 
-  const x23::Buf progress_bytes = x23::serialize(progress);
-  const x23::Buf origin_bytes = x23::serialize(origin);
+  x23::Buf progress_bytes;
+  const auto progress_bytes_status =
+      x23::try_serialize_to(&progress_bytes, progress);
+  CHECK(progress_bytes_status.has_value());
+  x23::Buf origin_bytes;
+  const auto origin_bytes_status = x23::try_serialize_to(&origin_bytes, origin);
+  CHECK(origin_bytes_status.has_value());
   const uint64_t encoded_watermark =
       std::byteswap(static_cast<uint64_t>(progress.contiguous_height));
   rocksdb::WriteBatch batch;
@@ -1307,7 +1303,7 @@ IndexDB::apply_committed_block(const IndexerOutboxOrigin &origin,
           IndexerBlockApplyOutcome::IndexerBlockInternalFailure,
           "indexer database is not open");
     }
-    if (!durable_progress_ || !xdr_equal(durable_progress_->origin, origin)) {
+    if (!durable_progress_ || durable_progress_->origin != origin) {
       return apply_failure(IndexerBlockApplyOutcome::IndexerBlockOriginMismatch,
                            durable_progress_ ? "outbox origin mismatch"
                                              : "outbox epoch is uninitialized");
@@ -1338,7 +1334,7 @@ IndexDB::apply_validated_committed_block(const IndexerOutboxOrigin &origin,
     return apply_failure(IndexerBlockApplyOutcome::IndexerBlockInternalFailure,
                          "indexer database is not open");
   }
-  if (!durable_progress_ || !xdr_equal(durable_progress_->origin, origin)) {
+  if (!durable_progress_ || durable_progress_->origin != origin) {
     return apply_failure(IndexerBlockApplyOutcome::IndexerBlockOriginMismatch,
                          durable_progress_ ? "outbox origin mismatch"
                                            : "outbox epoch is uninitialized");
@@ -1385,7 +1381,7 @@ IndexDB::apply_validated_committed_block(const IndexerOutboxOrigin &origin,
             IndexerBlockApplyOutcome::IndexerBlockInternalFailure,
             "stored durable block identity is malformed");
       }
-      if (xdr_equal(persisted, block.identity)) {
+      if (persisted == block.identity) {
         return apply_success(IndexerBlockApplyOutcome::IndexerBlockDuplicate,
                              *durable_progress_);
       }
@@ -1511,7 +1507,10 @@ IndexDB::apply_validated_committed_block(const IndexerOutboxOrigin &origin,
     // consensus metadata only; bodies and logs remain in tx_index.
     BlockQueryRecord record{.value = block.payload.consensus_value,
                             .transaction_count = events.size()};
-    const x23::Buf record_bytes = x23::serialize(record);
+    x23::Buf record_bytes;
+    const auto record_bytes_status =
+        x23::try_serialize_to(&record_bytes, record);
+    CHECK(record_bytes_status.has_value());
     batch.Put(db_->DefaultColumnFamily(),
               IndexerKeyFormat::make_block_query_key(
                   IndexerKeyFormat::kBlockQueryRecordPrefix, height),
@@ -1530,8 +1529,14 @@ IndexDB::apply_validated_committed_block(const IndexerOutboxOrigin &origin,
     IndexerInitializedProgress progress = *durable_progress_;
     progress.contiguous_height = height;
     progress.last_consensus_hash = block.identity.consensus_hash;
-    const x23::Buf identity_bytes = x23::serialize(block.identity);
-    const x23::Buf progress_bytes = x23::serialize(progress);
+    x23::Buf identity_bytes;
+    const auto identity_bytes_status =
+        x23::try_serialize_to(&identity_bytes, block.identity);
+    CHECK(identity_bytes_status.has_value());
+    x23::Buf progress_bytes;
+    const auto progress_bytes_status =
+        x23::try_serialize_to(&progress_bytes, progress);
+    CHECK(progress_bytes_status.has_value());
     const uint64_t encoded_watermark =
         std::byteswap(static_cast<uint64_t>(height));
     batch.Put(db_->DefaultColumnFamily(),
@@ -1838,7 +1843,7 @@ IndexDB::initialize_progress_from_db()
           decoded.error());
     return IndexerError(IndexerErrorCode::kInternal);
   }
-  if (!xdr_equal(persisted_origin, progress.origin)) {
+  if (persisted_origin != progress.origin) {
     error("durable current epoch history marker disagrees with progress");
     return IndexerError(IndexerErrorCode::kInternal);
   }

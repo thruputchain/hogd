@@ -392,6 +392,14 @@ typedef opaque opaque_33[33];
 // Bounded string (tests max-size rejection for string type, not just opaque)
 typedef string bounded_string<16>;
 
+program bounded_args_rpc {
+  version bounded_args_v1 {
+    bounded_string echo(bounded_string) = 0;
+    void consume(bounded_string, bounded_string) = 1;
+    int number(int) = 2;
+  } = 1;
+} = 3123125;
+
 // Union with default arm carrying data (not void)
 // RFC4506: "default: default-declaration" can have any type.
 union default_data_union switch (int tag)

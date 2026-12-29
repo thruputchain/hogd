@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cerrno>
 #include <chrono>
 #include <expected>
 #include <format>
@@ -105,7 +106,7 @@ make_srpc_client(sockaddr_storage &ss, bool retry = false,
       }
       error("could not connect to {}: {}", x23::show_ipaddr(ss),
             res.error().error_code().message());
-      res.error().raise("connect({})", x23::HostPort(ss));
+      panic("connect({}): {}", x23::HostPort(ss), res.error());
     }
     x23::UniqueFd fd = std::move(*res);
 
@@ -135,19 +136,17 @@ make_srpc_multiclient(sockaddr_storage &ss, bool retry = false,
                       x23::CpuMap const &map = *x23::llc_map)
 {
   while (true) {
-    try {
-      auto client = x23::SRpcMulticlient<x23::RpcLogger>::make(ss, map);
-      return client->template client<RpcService>();
-    } catch (const std::system_error &e) {
-      if (retry && e.code() == std::errc::connection_refused) {
+    auto client = x23::SRpcMulticlient<x23::RpcLogger>::try_make(ss, map);
+    if (!client) {
+      if (retry && client.error() == ECONNREFUSED) {
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
         warn_every_n_sec(5.0F, "RPC client on {} is not ready",
                          x23::show_ipaddr(ss));
         continue;
       }
-      error("caught system error: {} {}", e.what(), e.code().message());
-      throw;
+      panic("connect({}): {}", x23::HostPort(ss), client.error());
     }
+    return (*client)->template client<RpcService>();
   }
 }
 
@@ -170,20 +169,18 @@ make_rpc_multiclient(sockaddr_storage &ss, x23::CoroPoll &cp,
                      size_t max_message_size = x23::default_max_message_size)
 {
   while (true) {
-    try {
-      auto client = x23::RpcMulticlient<x23::RpcLogger>::make(
-          cp, ss, map, x23::RpcLogger::default_logfd, max_message_size);
-      return client->template client<RpcService>();
-    } catch (const std::system_error &e) {
-      if (retry && e.code() == std::errc::connection_refused) {
+    auto client = x23::RpcMulticlient<x23::RpcLogger>::try_make(
+        cp, ss, map, x23::RpcLogger::default_logfd, max_message_size);
+    if (!client) {
+      if (retry && client.error() == ECONNREFUSED) {
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
         warn_every_n_sec(5.0F, "RPC client on {} is not ready",
                          x23::show_ipaddr(ss));
         continue;
       }
-      error("caught system error: {} {}", e.what(), e.code().message());
-      throw;
+      panic("connect({}): {}", x23::HostPort(ss), client.error());
     }
+    return (*client)->template client<RpcService>();
   }
 }
 

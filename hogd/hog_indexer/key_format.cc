@@ -48,7 +48,9 @@ std::string
 IndexerKeyFormat::make_epoch_history_meta_key(const ProtocolCommit &protocol)
 {
   std::string key(kEpochHistoryMetaKeyPrefix);
-  const x23::Buf encoded = x23::serialize(protocol);
+  x23::Buf encoded;
+  const auto encoded_status = x23::try_serialize_to(&encoded, protocol);
+  CHECK(encoded_status.has_value());
   key.append(reinterpret_cast<const char *>(encoded.data()), encoded.size());
   return key;
 }

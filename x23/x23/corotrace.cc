@@ -33,6 +33,7 @@ void
 trace_unhandled_exception(const PromiseBase *pb) noexcept
 {
   std::string msg("Unhandled exception in coroutine:\n");
+#ifdef __cpp_exceptions
   std::exception_ptr p = std::current_exception();
   try {
     rethrow_exception(p);
@@ -41,6 +42,7 @@ trace_unhandled_exception(const PromiseBase *pb) noexcept
   } catch (...) {
     msg += "Exception type not derived from std::exception\n";
   }
+#endif
   {
     static const std::string stmsg("Stack trace:\n");
     msg += stmsg;
@@ -54,7 +56,11 @@ trace_unhandled_exception(const PromiseBase *pb) noexcept
   msg = trace(pb, 2, std::move(msg));
 #endif // X23_CORO_TRACE
   ::write(2, msg.data(), msg.size());
+#ifdef __cpp_exceptions
   rethrow_exception(p); // Will terminate since we are noexcept
+#else
+  std::terminate();
+#endif
 }
 
 } // namespace x23

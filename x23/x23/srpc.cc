@@ -30,6 +30,10 @@ namespace {
 using enum msg_type;
 } // namespace
 
+SRpcFd::SRpcFd(UniqueFd fd, BlockingFd)
+  : max_message_size_(default_max_message_size), fd_(std::move(fd))
+{}
+
 SRpcFd::SRpcFd(UniqueFd fd)
   : max_message_size_(default_max_message_size), fd_(std::move(fd))
 {
@@ -182,7 +186,7 @@ SRpcFd::input(BufView bytes) noexcept
     if (SRpcService *s = srvmap_.lookup(msg, &msg))
       resp = s->serve(msg, bytes.subspan(*n));
     else
-      resp = make_record(msg);
+      detail::make_error_record_to(&resp, msg);
     auto q = write_queue_.take();
     bool need_wake = q->empty();
     q->emplace_back(std::move(resp), nullptr);

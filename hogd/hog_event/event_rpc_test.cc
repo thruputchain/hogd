@@ -127,12 +127,14 @@ make_proposal_txs(const ProposedTransactionBatch &bodies)
     nondeterministic_data.push_back(body.nondeterministic_proposal_data);
   }
   ProposalTxs proposal_txs;
-  append_to_parallel_batch(x23::span<const SignedTransactionHash>(
-                               signed_hashes),
-                           proposal_txs.signed_hash)();
-  append_to_parallel_batch(x23::span<const NondeterministicProposalData>(
-                               nondeterministic_data),
-                           proposal_txs.nondeterministic_data)();
+  CHECK(append_to_parallel_batch(x23::span<const SignedTransactionHash>(
+                                     signed_hashes),
+                                 proposal_txs.signed_hash)()
+            .has_value());
+  CHECK(append_to_parallel_batch(x23::span<const NondeterministicProposalData>(
+                                     nondeterministic_data),
+                                 proposal_txs.nondeterministic_data)()
+            .has_value());
   return proposal_txs;
 }
 
@@ -3537,6 +3539,21 @@ TEST_F(EventRpcTest, ReconciliationRejectsCommittedRecordWithMissingEventsFile)
 
   EventRPCContext restarted(temp_dir());
   EXPECT_FALSE(restarted.reconcile_outbox_tip(215, value)().has_value());
+}
+
+TEST_F(EventRpcTest, ReconciliationReturnsInternalErrorForEventsFileStatFailure)
+{
+  EventRPCContext ctx(temp_dir());
+  ConsensusValue tip{};
+  const auto file = events_file(tip);
+  std::filesystem::create_symlink(file.filename(), file);
+
+  auto status = ctx.reconcile_outbox_tip(0, tip)();
+  ASSERT_FALSE(status.has_value());
+  EXPECT_EQ(status.error().code(), EventErrorCode::kInternal);
+
+  std::filesystem::remove(file);
+  EXPECT_TRUE(ctx.reconcile_outbox_tip(0, tip)().has_value());
 }
 
 TEST_F(EventRpcTest, ReconciliationRejectsMismatchedCommittedRecordAhead)

@@ -4,6 +4,7 @@
 #include <array>
 #include <bit>
 #include <cctype>
+#include <charconv>
 #include <filesystem>
 #include <string>
 #include <string_view>
@@ -158,7 +159,7 @@ nproc()
 #if HAVE_SCHED_GETCPU
 CpuMap
 make_cpu_map(std::string_view path)
-try {
+{
   // The buckets are unique numbers but not always contiguous, so map
   // them to a contiguous range of integers in [0,N).
   int nextbucket = 0;
@@ -171,21 +172,26 @@ try {
 
   Vec<int> ret;
 
-  for (const auto &cpudir :
-       std::filesystem::directory_iterator("/sys/devices/system/cpu")) {
-    std::string name = cpudir.path().filename();
+  std::error_code err;
+  for (auto cpudir = std::filesystem::directory_iterator(kCpuRoot, err);
+       !err && cpudir != std::filesystem::directory_iterator{};
+       cpudir.increment(err)) {
+    std::string name = cpudir->path().filename();
     if (!name.starts_with("cpu"))
       continue;
     int cpu;
-    try {
-      cpu = stoi(name.substr(3));
-    } catch (...) {
+    auto [end, ec] =
+        std::from_chars(name.data() + 3, name.data() + name.size(), cpu);
+    if (ec != std::errc{} || end != name.data() + name.size() || cpu < 0)
       continue;
-    }
+#if HAVE_SCHED_SETAFFINITY
+    if (unsigned(cpu) >= CpuSet::kNCPUs)
+      return CpuMap{Vec{0}};
+#endif
     if (unsigned(cpu) >= ret.size())
-      ret.resize(cpu + 1, -1);
+      ret.resize(size_t(cpu) + 1, -1);
 
-    std::filesystem::path idpath = cpudir.path() / path;
+    std::filesystem::path idpath = cpudir->path() / path;
     auto idstr = readfile<std::string>(idpath);
     if (!idstr) {
       debug("{}: {}", idpath.string(), idstr.error());
@@ -197,33 +203,33 @@ try {
     }
     ret[cpu] = bucket(std::move(*idstr));
   }
+  if (err || ret.empty() || std::ranges::find(ret, -1) != ret.end())
+    return CpuMap{Vec{0}};
   return CpuMap{ret};
-} catch (...) {
-  return CpuMap{Vec{0}};
 }
 
 CpuMap
 make_llc_map()
-try {
+{
   int last = -1;
-  for (const auto &cachedir : std::filesystem::directory_iterator(
-           "/sys/devices/system/cpu/cpu0/cache")) {
-    std::string name = cachedir.path().filename();
+  std::error_code err;
+  for (auto cachedir = std::filesystem::directory_iterator(
+           std::filesystem::path{kCpuRoot} / "cpu0/cache", err);
+       !err && cachedir != std::filesystem::directory_iterator{};
+       cachedir.increment(err)) {
+    std::string name = cachedir->path().filename();
     if (!name.starts_with("index"))
       continue;
     int index;
-    try {
-      index = stoi(name.substr(5));
-    } catch (...) {
+    auto [end, ec] =
+        std::from_chars(name.data() + 5, name.data() + name.size(), index);
+    if (ec != std::errc{} || end != name.data() + name.size() || index < 0)
       continue;
-    }
     last = std::max(last, index);
   }
 
-  if (last >= 0)
+  if (!err && last >= 0)
     return make_cpu_map(std::format("cache/index{}/shared_cpu_map", last));
-  return CpuMap{Vec{0}};
-} catch (...) {
   return CpuMap{Vec{0}};
 }
 

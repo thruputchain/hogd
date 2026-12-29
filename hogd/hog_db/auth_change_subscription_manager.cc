@@ -24,12 +24,12 @@
 #include "x23/corosync.h"
 #include "x23/format.h"
 #include "x23/refcnt.h"
+#include "x23/serialize.h"
 #include "x23/sockio.h"
-#include "x23/vec.h"
 
 namespace hogd {
 
-x23::Async<void>
+x23::Async<x23::XdrStatus<void>>
 AuthChangeSubscriptionManager::ForwardKeyChangeChunk::operator()(
     ChunkPosition position, ChunkItems<KeyChange> changes)
 {
@@ -39,7 +39,8 @@ AuthChangeSubscriptionManager::ForwardKeyChangeChunk::operator()(
                                 .chunk_index = position.index,
                                 .chunk_count = position.count,
                                 .changes = changes};
-  co_await client.authdb_forward_key_changes_chunk(view);
+  return AuthDB1::try_client{client.__send_call}
+      .authdb_forward_key_changes_chunk(view);
 }
 
 x23::Detached
@@ -69,22 +70,10 @@ AuthChangeSubscriptionManager::publish_auth_changes(
   auto pending = co_await start_forward_key_changes(height, parts);
 
   for (auto &[card, client_ref, sender, future] : pending) {
-    bool failed = false;
-    try {
-      co_await future;
-    } catch (const x23::XdrException &e) {
+    if (auto status = co_await future; !status) {
       error("AuthChangeSubscriptionManager: Bad response from auth server {}: "
             "{}.  Closing connection.",
-            x23::show(card), e.what());
-      failed = true;
-    }
-    if (failed) {
-      // Per-iteration erase matches the pre-fix cleanup timing: a known-bad
-      // client is removed before later iterations could dispatch to it
-      // (though re-dispatch within a single publish_auth_changes call is not
-      // actually possible, a concurrent caller could observe the bad client).
-      // client_ref holds the RpcStream alive; its address is a valid identity
-      // for the CAS check inside erase_client_if_stale.
+            x23::show(card), status.error());
       co_await erase_client_if_stale(card, client_ref.get());
     }
   }
@@ -164,7 +153,7 @@ AuthChangeSubscriptionManager::start_forward_key_changes(
     auto sender = std::make_unique<KeyChangeRunSender>(
         parts, max_key_changes_per_chunk_,
         ForwardKeyChangeChunk{.client = client, .height = height});
-    x23::Async<void> future = sender->send();
+    auto future = sender->try_send();
     pending.push_back(PendingPublish{.card = card,
                                      .client_ref = client.__send_call,
                                      .sender = std::move(sender),

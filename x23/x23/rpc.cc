@@ -27,9 +27,7 @@ namespace x23::detail {
 
 RpcStreamImpl::RpcStreamImpl(CoroPoll &cp, UniqueFd fd)
   : cp_(cp), fd_(std::move(fd))
-{
-  set_nonblock(fd_);
-}
+{}
 
 RpcStreamImpl::~RpcStreamImpl()
 {
@@ -84,15 +82,6 @@ RecvBuf::make_room(size_t more)
   chunk_ = std::move(fresh);
   rpos_ = 0;
   wpos_ = n;
-}
-
-std::uint32_t
-RpcStreamImpl::gen_call_xid(Awaitable<RecordRef> &a)
-{
-  auto cs = cstate_.take();
-  if (ss_.stop_requested())
-    throw XdrException("RPC call on failed file descriptor");
-  return cs->xidmap_.insert(a);
 }
 
 Detached

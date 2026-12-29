@@ -27,21 +27,45 @@
 
 namespace x23 {
 
-ThreadPool::ThreadPool(size_t nthreads)
+ThreadPool::ThreadPool(size_t nthreads, Unstarted)
   : nthreads_(nthreads), nqueues_((init_cpumaps(), llc_map->nbuckets())),
     queue_nthreads_(new std::atomic_uint[nqueues_]{}),
     runqueues_(std::make_unique<RunQueue[]>(nqueues_)),
-    tstate_(std::make_unique<ThreadState[]>(nthreads)),
-    qcbq_service_thread_(&ThreadPool::qcbq_service, this)
+    tstate_(std::make_unique<ThreadState[]>(nthreads))
+{}
+
+Errno
+ThreadPool::try_start()
 {
+  auto cb = try_signal_cb(SIGUSR1, [this] { debug_dump(); });
+  if (!cb)
+    return cb.error();
+  sigcb_ = *std::move(cb);
   fastclock::get_ns(); // Calibrate the clock early
   workers_.reserve(nthreads_);
   threads_.reserve(nthreads_);
+  qcbq_service_thread_ = std::jthread(&ThreadPool::qcbq_service, this);
   for (size_t i = 0; i < nthreads_; ++i) {
     workers_.push_back(std::make_unique<Worker>(this, i));
     threads_.emplace_back(&ThreadPool::Worker::work, workers_.back().get());
   }
-  sigcb_ = signal_cb(SIGUSR1, [this] { debug_dump(); });
+  return 0;
+}
+
+ThreadPool::ThreadPool(size_t nthreads) : ThreadPool(nthreads, Unstarted{})
+{
+  if (auto err = try_start())
+    err.raise("ThreadPool");
+}
+
+std::expected<std::unique_ptr<ThreadPool>, Errno>
+ThreadPool::try_make(size_t nthreads)
+{
+  auto pool =
+      std::unique_ptr<ThreadPool>(new ThreadPool(nthreads, Unstarted{}));
+  if (auto err = pool->try_start())
+    return err;
+  return pool;
 }
 
 ThreadPool::~ThreadPool()

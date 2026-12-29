@@ -12,18 +12,14 @@ XdrErrorCategory::message(int code) const
 {
   using enum XdrErrorCode;
   switch (static_cast<XdrErrorCode>(code)) {
-  case kTruncated:
-    return "truncated input";
-  case kNonCanonical:
-    return "non-canonical representation";
-  case kBadDiscriminant:
-    return "bad union discriminant";
-  case kLengthExceeded:
-    return "length exceeds maximum";
-  case kRecursionLimit:
-    return "recursion limit exceeded";
-  case kTrailingData:
-    return "trailing data after value";
+  case kMalformed:
+    return "malformed or oversized XDR";
+  case kRpcFailed:
+    return "RPC call rejected";
+  case kConnectionClosed:
+    return "RPC connection closed";
+  case kSystemError:
+    return "RPC system error";
   default:
     return "unknown xdr error";
   }

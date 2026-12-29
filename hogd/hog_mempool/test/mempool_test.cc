@@ -49,6 +49,7 @@
 #include "hogd/base/rpc_server.h"
 #include "hogd/base/string.h"
 #include "hogd/base/test.h"
+#include "hogd/base/test_support/parallel_batch.h"
 #include "hogd/base/types.h"
 #include "hogd/base/xdr_util.h"
 #include "hogd/crypto/crypto.h"
@@ -5667,12 +5668,13 @@ TEST(Mempool, OperatorStatusBeforeDatabaseRegistration)
                             format_network_hash(network_hash),
                             "--num-db-shards", "1", "--num-exec-shards", "1",
                             "--operator-port", "0"});
-  daemon.wait_until_log_contains("PORT mempool.db=");
-  const auto metrics = daemon.require_port("mempool.metrics");
-  auto client =
-      create_client<Operator1>("127.0.0.1",
-                               daemon.require_port("mempool.operator"))()
-          .value();
+  ASSERT_TRUE(daemon) << daemon.error();
+  ASSERT_TRUE(daemon->wait_until_log_contains("PORT mempool.db="));
+  const auto metrics = daemon->require_port("mempool.metrics");
+  ASSERT_TRUE(metrics) << metrics.error();
+  const auto operator_port = daemon->require_port("mempool.operator");
+  ASSERT_TRUE(operator_port) << operator_port.error();
+  auto client = create_client<Operator1>("127.0.0.1", *operator_port)().value();
   const auto status = client.operator_status()();
   EXPECT_EQ(std::string_view(status.role), "scheduler");
   EXPECT_EQ(status.readiness, OperatorReadiness::OPERATOR_STARTING);
@@ -5681,7 +5683,7 @@ TEST(Mempool, OperatorStatusBeforeDatabaseRegistration)
   EXPECT_TRUE(status.positions.empty());
 
   const auto health =
-      request(metrics, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+      request(*metrics, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
   EXPECT_NE(health.find("\"role\":\"scheduler\""), std::string::npos);
   EXPECT_NE(health.find("\"readiness\":\"starting\""), std::string::npos);
   const auto hex_hash = encode_hex(std::as_bytes(std::span(network_hash)));

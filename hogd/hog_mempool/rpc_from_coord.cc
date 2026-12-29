@@ -720,7 +720,13 @@ MempoolCoordinatorRpc::submit_unvetted(ParallelSignedTransactionBatch batch,
           // We serialize and send the response in a detached coroutine so that
           // the admission RPC does not wait on the coordinator notification.
           ParallelBatch response;
-          co_await t_to_parallel_batch(*txs, response);
+          if (auto status = co_await t_to_parallel_batch(*txs, response);
+              !status) {
+            error("failed to encode vetted transactions: {}", status.error());
+            coord.pending_detached_coroutines_.fetch_sub(
+                1, std::memory_order_release);
+            co_return;
+          }
           co_await coord.coord_client_->coordscheduler_notify_vetted(response);
           coord.pending_detached_coroutines_.fetch_sub(
               1, std::memory_order_release);
@@ -1524,8 +1530,13 @@ MempoolCoordinatorRpc::add_schedule_nodes(x23::Dag &dag, PendingBlock &cache,
           x23::span<const SignedTransactionHash> signed_tx_hashes_span(
               cache.result_signed_tx_hashes.begin() + start,
               cache.result_signed_tx_hashes.begin() + end);
-          co_await append_to_parallel_batch(signed_tx_hashes_span,
-                                            proposal.transactions.signed_hash);
+          if (auto status = co_await append_to_parallel_batch(
+                  signed_tx_hashes_span, proposal.transactions.signed_hash);
+              !status) {
+            error("failed to encode nomination tx hashes: {}", status.error());
+            dag.fail(x23::DagFailureKind::Cancelled,
+                     "serialize nomination tx hashes");
+          }
           co_return;
         });
     nodes.serialize_chunks.push_back(hash_serialize_node);
@@ -1551,8 +1562,14 @@ MempoolCoordinatorRpc::add_schedule_nodes(x23::Dag &dag, PendingBlock &cache,
           x23::span<const NondeterministicProposalData> nominations_span(
               cache.result_tx_nominations.begin() + start,
               cache.result_tx_nominations.begin() + end);
-          co_await append_to_parallel_batch(
-              nominations_span, proposal.transactions.nondeterministic_data);
+          if (auto status = co_await append_to_parallel_batch(
+                  nominations_span,
+                  proposal.transactions.nondeterministic_data);
+              !status) {
+            error("failed to encode nomination data: {}", status.error());
+            dag.fail(x23::DagFailureKind::Cancelled,
+                     "serialize nomination nondeterministic data");
+          }
           co_return;
         });
     nodes.serialize_chunks.push_back(nomination_serialize_node);
@@ -1574,8 +1591,12 @@ MempoolCoordinatorRpc::add_schedule_nodes(x23::Dag &dag, PendingBlock &cache,
           const size_t end = state->summarized_chunks[i].end;
           x23::span<const SignedTransaction> txs_span(cache.txs.begin() + start,
                                                       cache.txs.begin() + end);
-          co_await append_to_parallel_batch(
-              txs_span, cache.proposal_result.proposed_block().txs);
+          if (auto status = co_await append_to_parallel_batch(
+                  txs_span, cache.proposal_result.proposed_block().txs);
+              !status) {
+            error("failed to encode nominated txs: {}", status.error());
+            dag.fail(x23::DagFailureKind::Cancelled, "serialize nominated txs");
+          }
           co_return;
         });
     nodes.serialize_chunks.push_back(txs_serialize_node);
@@ -1916,8 +1937,7 @@ MempoolCoordinatorRpc::schedulercoord_propose_block(BlockID parent_id,
     graph_dot << nomination_dag.dot();
   }
 
-  const bool initialized_block = initialize_block_nodes.initialized.get();
-  if (!initialized_block) {
+  if (!nomination_dag.ok()) {
     debug("schedulercoord_nominate ret");
     co_return SchedulerProposalResult(
         SchedulerProposalOutcome::SchedulerProposalError);
@@ -2676,8 +2696,15 @@ MempoolCoordinatorRpc::schedulercoord_validate_block(
         result.block().header = cache.db_tip.value.proposal_header;
         result.block().block_id = cache.db_tip.id;
         result.block().signed_transactions = {};
-        co_await t_to_parallel_batch(cache.txs,
-                                     result.block().signed_transactions);
+        if (auto status = co_await t_to_parallel_batch(
+                cache.txs, result.block().signed_transactions);
+            !status) {
+          error("failed to encode validation transactions: {}", status.error());
+          co_await cancel_with_result(
+              SchedulerValidationOutcome::SchedulerValidationInvalid,
+              "build validation result");
+          co_return;
+        }
 
         const BlockID block_id = validation_block_id;
         {

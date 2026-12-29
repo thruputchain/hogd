@@ -17,7 +17,6 @@
 #include <rocksdb/perf_level.h>
 #include <rocksdb/utilities/options_util.h>
 #include <span>
-#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -31,8 +30,8 @@
 #include "event_cursor_internal.hh"
 #include "hogd/base/coropoll.h"
 #include "hogd/base/test.h"
+#include "hogd/base/test_support/parallel_batch.h"
 #include "hogd/base/types.h"
-#include "hogd/base/xdr_util.h"
 #include "hogd/container/merkle/outbound_tree.h"
 #include "hogd/crypto/crypto.h"
 #include "hogd/hog_indexer/db.h"
@@ -955,6 +954,10 @@ TEST_F(StrictIndexerTest, BlockQueriesRequireCompleteHistory)
   auto pending = db_->get_transactions_by_block(query);
   ASSERT_FALSE(pending);
   EXPECT_EQ(pending.error().code(), IndexerErrorCode::kQueryNotReady);
+  RecentTxFailureCache failures;
+  IndexerBlockExplorerRpc rpc(*db_, failures);
+  EXPECT_EQ(rpc.get_block_by_height(1).outcome(),
+            BlockLookupOutcome::BlockNotReady);
   const auto origin = make_origin();
   ASSERT_EQ(db_->initialize_epoch(origin).outcome(),
             IndexerEpochOutcome::IndexerEpochInitialized);
@@ -982,6 +985,8 @@ TEST_F(StrictIndexerTest, BlockQueriesRequireCompleteHistory)
     auto missing = db_->get_block_by_height(height);
     ASSERT_TRUE(missing);
     EXPECT_FALSE(*missing);
+    EXPECT_EQ(rpc.get_block_by_height(height).outcome(),
+              BlockLookupOutcome::BlockNotFound);
     query.height = height;
     auto page = db_->get_transactions_by_block(query);
     ASSERT_TRUE(page);
@@ -989,8 +994,6 @@ TEST_F(StrictIndexerTest, BlockQueriesRequireCompleteHistory)
     EXPECT_EQ(page->oldest_block, 1);
   }
 
-  RecentTxFailureCache failures;
-  IndexerBlockExplorerRpc rpc(*db_, failures);
   EXPECT_EQ(rpc.get_block_by_height(1).outcome(),
             BlockLookupOutcome::BlockFound);
   EXPECT_EQ(rpc.get_block_by_height(0).outcome(),
@@ -1772,7 +1775,8 @@ TEST_F(StrictIndexerTest, BlockQueryCorruptionIsNotAnEmptyResult)
   ASSERT_FALSE(metadata);
   EXPECT_EQ(metadata.error().code(), IndexerErrorCode::kInternal);
   IndexerBlockExplorerRpc broken_rpc(*db_, failures);
-  EXPECT_THROW(broken_rpc.get_block_by_height(1), std::runtime_error);
+  EXPECT_EQ(broken_rpc.get_block_by_height(1).outcome(),
+            BlockLookupOutcome::BlockInternalFailure);
 }
 
 TEST_F(StrictIndexerTest, BlockQueryFormatChangeRequiresExplicitRebuild)
@@ -1811,7 +1815,15 @@ TEST_F(StrictIndexerTest, OldStrictIndexRemainsAvailableWhileSourceCanReplay)
   EXPECT_EQ(*old->latest_block(), 1);
   auto unavailable = old->get_block_by_height(1);
   ASSERT_FALSE(unavailable);
-  EXPECT_EQ(unavailable.error().code(), IndexerErrorCode::kQueryNotReady);
+  EXPECT_EQ(unavailable.error().code(), IndexerErrorCode::kQueryNotSupported);
+  RecentTxFailureCache failures;
+  IndexerBlockExplorerRpc rpc(*old, failures);
+  EXPECT_EQ(rpc.get_block_by_height(1).outcome(),
+            BlockLookupOutcome::BlockQueryNotSupported);
+  BlockTransactionQuery query{};
+  query.height = 1;
+  EXPECT_EQ(rpc.get_transactions_by_block(query).outcome(),
+            IndexerQueryOutcome::IndexerQueryNotSupported);
   const auto next = make_block(2, block.identity.consensus_hash);
   EXPECT_EQ(old->apply_committed_block(origin, next).outcome(),
             IndexerBlockApplyOutcome::IndexerBlockApplied);
@@ -1819,7 +1831,7 @@ TEST_F(StrictIndexerTest, OldStrictIndexRemainsAvailableWhileSourceCanReplay)
   EXPECT_EQ(*old->latest_block(), 2);
   unavailable = old->get_block_by_height(2);
   ASSERT_FALSE(unavailable);
-  EXPECT_EQ(unavailable.error().code(), IndexerErrorCode::kQueryNotReady);
+  EXPECT_EQ(unavailable.error().code(), IndexerErrorCode::kQueryNotSupported);
   const auto rebuilt_path = path_.parent_path() / "rebuilt";
   {
     auto rebuilt = IndexDB::make_new(rebuilt_path);
