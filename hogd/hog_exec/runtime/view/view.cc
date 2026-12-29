@@ -83,15 +83,7 @@ View::run_view_transaction(StorageSnapshotCache &snapshot_cache,
             x23::BufView{token.bytes.data(), token.bytes.size()},
             size_t{syscall_handler.config_params().max_auth_token_depth});
         !status) [[unlikely]] {
-      switch (status.error().code()) {
-      case x23::XdrErrorCode::kTruncated:
-      case x23::XdrErrorCode::kNonCanonical:
-      case x23::XdrErrorCode::kBadDiscriminant:
-      case x23::XdrErrorCode::kLengthExceeded:
-      case x23::XdrErrorCode::kRecursionLimit:
-      case x23::XdrErrorCode::kTrailingData:
-        break;
-      default:
+      if (status.error() != x23::XdrErrorCode::kMalformed) {
         co_return ExpectedViewResult{TransactionViewStatus::InternalError};
       }
       ExpectedViewResult result(TransactionViewStatus::InvalidInput);

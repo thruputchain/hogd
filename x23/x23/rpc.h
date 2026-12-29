@@ -571,10 +571,10 @@ struct RpcStream : public detail::RpcStreamImpl {
     Buf record;
     if (auto status = try_make_record_to(&record, msg, args...); !status)
         [[unlikely]]
-      co_return XdrError{XdrErrorCode::kRecordTooLarge};
+      co_return XdrError{XdrErrorCode::kMalformed};
 
     if (record.size() - 4 > max_message_size) [[unlikely]]
-      co_return XdrError{XdrErrorCode::kMessageTooLarge};
+      co_return XdrError{XdrErrorCode::kMalformed};
 
     // Register the call only after serialization succeeds.
     Awaitable<detail::RecordRef> a;
@@ -655,10 +655,7 @@ struct RpcStream : public detail::RpcStreamImpl {
     if (!result) [[unlikely]] {
       auto error = result.error();
       switch (error.code()) {
-      case XdrErrorCode::kRecordTooLarge:
-        X23_THROW_OR_ABORT(
-            XdrLengthError("{}: {}", ProcMeta::proc_name, error));
-      case XdrErrorCode::kMessageTooLarge:
+      case XdrErrorCode::kMalformed:
         X23_THROW_OR_ABORT(XdrBadInput("{}: {}", ProcMeta::proc_name, error));
       case XdrErrorCode::kRpcFailed:
         X23_THROW_OR_ABORT(
@@ -666,12 +663,6 @@ struct RpcStream : public detail::RpcStreamImpl {
       case XdrErrorCode::kConnectionClosed:
       case XdrErrorCode::kSystemError:
         X23_THROW_OR_ABORT(XdrException("{}: {}", ProcMeta::proc_name, error));
-      case XdrErrorCode::kRecursionLimit:
-        X23_THROW_OR_ABORT(
-            XdrBadInput("x23::Deserializer: exceeded recursion limit of {}",
-                        deserialization_recursion_limit));
-      default:
-        X23_THROW_OR_ABORT(XdrBadInput("x23::Deserializer: {}", error));
       }
     }
     if constexpr (std::is_void_v<typename ProcMeta::return_type>)
