@@ -70,7 +70,7 @@ IndexDB::block_query_tip() const
   }
   if (!block_queries_ready_.load(std::memory_order_acquire)) {
     // Existing indexes without a complete projection remain unavailable.
-    return IndexerError(IndexerErrorCode::kQueryNotReady);
+    return IndexerError(IndexerErrorCode::kQueryNotSupported);
   }
   return tip;
 }
