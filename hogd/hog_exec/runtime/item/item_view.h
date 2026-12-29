@@ -8,6 +8,7 @@
 #include <unordered_map>
 #include <utility>
 #include <variant>
+#include <vector>
 
 #include "address_auth.hh"
 #include "auth_claim.hh"
@@ -222,11 +223,19 @@ private:
 
   void construct_consume_delta();
 
+  // Frame copies share the entries (#5312). Safe: an entry never changes once
+  // added.
+  using SharedEntries = std::vector<Rc<const QueueEntry>>;
+  struct ConsumeDelta {
+    RetrocausalQueuePastBlockConsumeDelta past_block_consume;
+    SharedEntries current_block_consumed;
+  };
+
   // The delta under construction. get_delta() encodes consume and replace as
   // the wire's RetrocausalQueueConsume.
   struct QueueDelta {
-    x23::Ptr<RetrocausalQueueConsumeDelta> consume;
-    RetrocausalQueueInsertDelta insert;
+    x23::Ptr<ConsumeDelta> consume;
+    SharedEntries added_entries;
     // Set for a key this transaction deleted or overwrote; consume then holds
     // only current-block entries.
     bool replace = false;
@@ -319,6 +328,23 @@ private:
     std::optional<Weight> required_weight_;
   };
   std::unique_ptr<InternalAuthData> internal_auth_data_;
+};
+
+// The OutboundQueueInsert calls a contract has made in the transaction so far
+// and not discarded. The delta carries this running total: each push replaces
+// the previous one, and a frame that aborts takes its inserts with it.
+class OutboundQueueItem {
+public:
+  explicit OutboundQueueItem(uint32_t inserts) : inserts_(inserts) {}
+
+  uint32_t inserts() const { return inserts_; }
+
+  StorageDelta get_delta() const;
+
+  constexpr static ItemViewType kItemType = ItemViewType::kOutboundQueue;
+
+private:
+  uint32_t inserts_;
 };
 
 // Maintain the modifications of one InvocationFrame to one address.
@@ -436,7 +462,7 @@ public:
 private:
   std::variant<UnmodifiedItem, DeletedItem, BytestringItem, NNIntItem,
                NativeTokenBalanceItem, RetrocausalQueueItem, ReplayCacheItem,
-               AddressAuthDataItem>
+               AddressAuthDataItem, OutboundQueueItem>
       delta_args_;
   StorageDeltaFlagSet flags_ = std::to_underlying(StorageDeltaFlags::None);
 

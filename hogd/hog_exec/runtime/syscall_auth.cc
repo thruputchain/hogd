@@ -167,12 +167,11 @@ syscall_MintAuthToken_inner(
   }
 
   // The wire type does not bound depth; decode under the chain's limit.
-  try {
-    x23::deserialize(&auth_token.root_node,
-                     x23::BufView{input_serialized_auth_token},
-                     size_t{
-                         syscall_handler.config_params().max_auth_token_depth});
-  } catch (x23::XdrException &e) {
+  if (auto status = x23::try_deserialize(
+          &auth_token.root_node, x23::BufView{input_serialized_auth_token},
+          size_t{syscall_handler.config_params().max_auth_token_depth});
+      !status) [[unlikely]] {
+    CHECK(status.error() == x23::XdrErrorCode::kMalformed);
     return SyscallInnerResult{
         SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput,
         WrappedGasAmount{0}};

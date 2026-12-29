@@ -32,7 +32,8 @@ constexpr GasAmount kPlentyOfGas = 100'000'000;
 
 class Ristretto255MsmEntryTest : public ::testing::Test {
   NativeContractTestFramework framework_{
-      false, BlockExecutionMode::kBlockExecutionModeProposal, true};
+      /*log=*/false, BlockExecutionMode::kBlockExecutionModeProposal,
+      /*empty_genesis=*/true};
 
 public:
   SyscallResult call(std::span<std::byte> memory, uint32_t input,
@@ -44,14 +45,13 @@ public:
         framework_.make_new_system_call_handler(Transaction{}, *context);
     handler.enable_tracing();
     handler.enable_transaction_stats();
-    auto frame = handler.start_frame(
+    (void)handler.start_frame(
         Invocation{.invoked_address =
                        NativeContractTestFramework::make_contract_address(0),
                    .entrypoint = {},
                    .gas_limit = kPlentyOfGas,
                    .calldata = {}},
         std::to_underlying(InvokeFlag::None), ValidatedAuthTokens{});
-    EXPECT_TRUE(frame.has_value());
     auto result =
         syscall_entry(&handler,
                       ExecutionContext{.memory = memory, .gas_remaining = gas},

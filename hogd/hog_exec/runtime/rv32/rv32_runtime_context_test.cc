@@ -314,14 +314,6 @@ abandon_entry(ExternHostCallContext /*unused*/, ExecutionContext /*unused*/,
 }
 
 MaybeAsyncSyscallResult
-throwing_entry(ExternHostCallContext /*unused*/, ExecutionContext /*unused*/,
-               uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
-               uint32_t, uint32_t)
-{
-  throw 1;
-}
-
-MaybeAsyncSyscallResult
 host_out_of_gas_entry(ExternHostCallContext /*unused*/,
                       ExecutionContext /*unused*/, uint32_t, uint32_t, uint32_t,
                       uint32_t, uint32_t, uint32_t, uint32_t, uint32_t)
@@ -908,7 +900,7 @@ TEST_F(Rv32RuntimeContextTest, InvalidSyscallThenReturnTraceIsExact)
   EXPECT_TRUE(handler.get_trace()->storage_writes.empty());
   ASSERT_EQ(handler.get_trace()->system_calls, expected)
       << x23::show(handler.get_trace()->system_calls);
-  EXPECT_TRUE(handler.get_most_recent_frame_events().empty());
+  EXPECT_TRUE(handler.get_most_recent_frame_emissions().events.empty());
 
   ASSERT_NE(handler.get_transaction_stats(), nullptr);
   EXPECT_EQ(handler.get_transaction_stats()->invalid_syscall_count, 1);
@@ -935,7 +927,7 @@ TEST_F(Rv32RuntimeContextTest, StorageWriteAndEventTraceIsExact)
 
   ASSERT_NE(handler.get_trace(), nullptr);
   auto const &trace = *handler.get_trace();
-  const auto events = handler.get_most_recent_frame_events();
+  const auto events = handler.get_most_recent_frame_emissions().events;
 
   ASSERT_EQ(handler.try_commit_transaction()(), ExecResult::ExecResultOK);
   ASSERT_TRUE(handler.emit_events(ExecResult::ExecResultOK,
@@ -1434,23 +1426,6 @@ TEST_F(Rv32RuntimeContextTest, HostTrapPanicCodesMapToInvokeOutcomes)
   expect_mapping(&abandon_entry, InvokeErrorCode::Abandon);
 }
 
-TEST_F(Rv32RuntimeContextTest, FatalCodeZeroHostTrapMapsToUnrecoverable)
-{
-  auto rv32_context = rv32::RuntimeContext(
-      {{kRv32ContractId, make_single_ecall_image(&throwing_entry)}});
-  auto contract = make_rv32_contract_xdr();
-  install_contract(contract);
-
-  auto handler = make_new_system_call_handler(make_root_transaction(kEnoughGas),
-                                              rv32_context);
-
-  auto result = direct_invoke(contract, rv32_context, handler, kEnoughGas);
-
-  ASSERT_FALSE(result.is_root_success());
-  EXPECT_EQ(result.result_.error().code(), InvokeErrorCode::Unrecoverable);
-  EXPECT_EQ(result.gas_consumed_, 3U * rv32::kBaseInstructionGas);
-}
-
 TEST_F(Rv32RuntimeContextTest, ZeroReturnHaltCodeMapsToSuccess)
 {
   auto rv32_context = rv32::RuntimeContext(
@@ -1779,7 +1754,7 @@ TEST_F(Rv32RuntimeContextTest, LoweredSdkArtifactSmoke)
   }
   // Read the buffer that matches the frame's discriminant. The frame output
   // is an XDR union keyed on status_code, so accessing return_buffer() on an
-  // Abort frame (or vice versa) throws — branch on the discriminant first.
+  // Abort frame (or vice versa) panics; branch on the discriminant first.
   const auto frame_output = handler.get_most_recent_frame_output();
   const auto frame_status = frame_output.status_code();
   std::cerr << "[smoke] frame status_code=" << static_cast<int>(frame_status);
@@ -1808,7 +1783,7 @@ TEST_F(Rv32RuntimeContextTest, LoweredSdkArtifactSmoke)
   }
 
   EXPECT_TRUE(result.is_root_success())
-      << "lowered artifact did not return cleanly — check trace status above";
+      << "lowered artifact did not return cleanly; check trace status above";
 }
 
 TEST_F(Rv32RuntimeContextTest, DeleteObjectChargesStorageAccess)

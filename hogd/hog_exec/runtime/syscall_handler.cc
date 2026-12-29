@@ -5,12 +5,10 @@
 #include <cassert>
 #include <cstddef>
 #include <cstring>
-#include <exception>
 #include <expected>
 #include <limits>
 #include <map>
 #include <memory>
-#include <new>
 #include <optional>
 #include <span>
 #include <utility>
@@ -52,6 +50,7 @@
 #include "hogd/hog_exec/runtime/runtime.h"
 #include "hogd/hog_exec/runtime/rv32/stack_usage.h"
 #include "invoke_flag.hh"
+#include "outbound_queue.hh"
 #include "precompiles.hh"
 #include "retrocausal_queue.hh"
 #include "rpc_types.hh"
@@ -99,22 +98,6 @@ make_execution_mode_data(ExecutionModeCtor execution_mode_ctor)
   return ExecutionModeData{std::in_place_type<ValidationModeData>,
                            std::get<ValidationModeCtor>(
                                std::move(execution_mode_ctor))};
-}
-
-// Run a logging statement that may itself throw (allocation or sink failure)
-// behind a noexcept boundary. Returns false if the log was dropped, in which
-// case dropped_desc reaches the no-allocation reporter instead.
-template<typename F>
-bool
-guarded_log(char const *dropped_desc, F &&log_fn) noexcept
-{
-  try {
-    std::forward<F>(log_fn)();
-    return true;
-  } catch (...) {
-    report_dropped_log(dropped_desc);
-    return false;
-  }
 }
 
 // Populate an UnmodifiedItem's base item from the snapshot cache if it has
@@ -301,33 +284,22 @@ SystemCallHandler::perform_initial_validation()
     }
   }
 
-  // make() allocates proportional to attacker-influenced input (the maps and
-  // each rv32 translation), and this runs inside an x23 coroutine where an
-  // escaping throw is fatal. The old attachment deep copy ran in the ctor
-  // under executor_context's bad_alloc containment; that containment moves
-  // here with the work. Contain bad_alloc only -- allocation-free, so the
-  // handler itself cannot rethrow -- and keep anything else terminating,
-  // since it is a genuine bug.
-  try {
-    std::optional<ContractRejectDiagnostic> rejection;
-    auto [res, gas_consumed] =
-        NewContractSet::make(contracts_to_deploy_, runtime_context_,
-                             config_params(), rejection);
-    if (!res.has_value()) {
-      if (rejection.has_value()) {
-        warn("tx {}: refusing attached contract {}: {}",
-             show_byte_array(get_source_tx_hash()), rejection->contract_index,
-             x23::show(rejection->code));
-        report_contract_rejection(*rejection);
-      }
-      return {res.error(), gas_consumed};
+  std::optional<ContractRejectDiagnostic> rejection;
+  auto [res, gas_consumed] =
+      NewContractSet::make(contracts_to_deploy_, runtime_context_,
+                           config_params(), rejection);
+  if (!res.has_value()) {
+    if (rejection.has_value()) {
+      warn("tx {}: refusing attached contract {}: {}",
+           show_byte_array(get_source_tx_hash()), rejection->contract_index,
+           x23::show(rejection->code));
+      report_contract_rejection(*rejection);
     }
-    newly_created_contracts_ = std::move(*res);
-
-    return {InvokeStatus<void>{}, gas_consumed};
-  } catch (std::bad_alloc const &) {
-    return {InvokeError{InvokeErrorCode::Unrecoverable}, 0};
+    return {res.error(), gas_consumed};
   }
+  newly_created_contracts_ = std::move(*res);
+
+  return {InvokeStatus<void>{}, gas_consumed};
 }
 
 bool
@@ -457,28 +429,28 @@ SystemCallHandler::get_most_recent_frame_output() const
   return *invocation_frame_stack_.get_active_frame_child_return_output();
 }
 
-x23::Vec<TxEmittedEvent>
-SystemCallHandler::get_most_recent_frame_events() const
+TxEmissions
+SystemCallHandler::get_most_recent_frame_emissions() const
 {
   if (last_frame_finished_) {
     assert(invocation_frame_stack_.empty());
     if (!last_frame_.has_value()) {
-      return x23::Vec<TxEmittedEvent>();
+      return TxEmissions{};
     }
     // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
     if (last_frame_.value().should_revert()) {
-      return x23::Vec<TxEmittedEvent>();
+      return TxEmissions{};
     }
     // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
-    return last_frame_.value().get_events();
+    return last_frame_.value().get_emissions();
   }
   // No frame finished and none is active (invoke rejected before any frame
-  // started): there are no frame events to report. Kept symmetric with
+  // started): there are no frame emissions to report. Kept symmetric with
   // get_most_recent_frame_output() so both handle the pre-frame state.
   if (invocation_frame_stack_.empty()) {
-    return x23::Vec<TxEmittedEvent>();
+    return TxEmissions{};
   }
-  return invocation_frame_stack_.copy_active_frame_events();
+  return invocation_frame_stack_.copy_active_frame_emissions();
 }
 
 InvocationFrameOutput
@@ -502,23 +474,23 @@ SystemCallHandler::extract_most_recent_frame_output()
   return std::move(*output);
 }
 
-x23::Vec<TxEmittedEvent>
-SystemCallHandler::extract_most_recent_frame_events()
+TxEmissions
+SystemCallHandler::extract_most_recent_frame_emissions()
 {
-  // Mirrors get_most_recent_frame_events().
+  // Mirrors get_most_recent_frame_emissions().
   if (last_frame_finished_) {
     assert(invocation_frame_stack_.empty());
     // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
     if (!last_frame_.has_value() || last_frame_.value().should_revert()) {
-      return x23::Vec<TxEmittedEvent>();
+      return TxEmissions{};
     }
     // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
-    return last_frame_.value().extract_events();
+    return last_frame_.value().extract_emissions();
   }
   if (invocation_frame_stack_.empty()) {
-    return x23::Vec<TxEmittedEvent>();
+    return TxEmissions{};
   }
-  return invocation_frame_stack_.extract_active_frame_events();
+  return invocation_frame_stack_.extract_emissions();
 }
 
 InvokeStatus<void>
@@ -634,9 +606,9 @@ SystemCallHandler::try_commit_transaction()
   // transaction as a no-op: body effects are discarded, but RCQ observations
   // and the replay nonce are still committed (see commit_body_discarded).
   if (last_frame.should_revert()) {
-    // Extract the events so that the reverted transaction's events cannot be
-    // sent later to the event server.
-    last_frame.extract_events();
+    // Extract the emissions so that a reverted transaction's emissions cannot
+    // be sent later to the event server.
+    last_frame.extract_emissions();
     co_return co_await commit_body_discarded(
         ExecResult::ExecResultTxRootFrameReverted);
   }
@@ -645,7 +617,7 @@ SystemCallHandler::try_commit_transaction()
   // HogDb leaves the last savepoint for this push.
   //
   // Validation mode pushes no per-frame subtransactions, so the root frame's
-  // try_invoke_frame_count_ must still be 0 here. This is load-bearing: if a
+  // try_invoke_frame_count_ must still be 0 here. This matters: if a
   // future refactor bumps it in validation, mark_frame_as_failed on a later
   // failure path would pop_subtransactions a savepoint that was never pushed.
   assert(!std::holds_alternative<ValidationModeData>(execution_mode_data_) ||
@@ -677,27 +649,12 @@ SystemCallHandler::try_commit_transaction()
         /*report_diagnostic=*/true);
   }
 
-  // Abort on a throw here rather than let it escape with the tx still open: a
-  // retry would re-push the replay-cache delta and hard-abort at narrow
-  // (#2595).
-  //
-  // The abort cannot run inside the catch handler -- co_await is illegal there
-  // -- so both failure paths record the outcome and the shared abort runs just
-  // below, still before anything else can observe the open transaction.
-  std::optional<ExecResult> commit_failure;
-  try {
-    auto new_contract_hashes = last_frame.get_committed_contracts();
-    auto res = co_await db_proxy_.commit_transaction(
-        newly_created_contracts_.borrow_contracts(new_contract_hashes));
-    if (!res.has_value()) {
-      commit_failure = to_exec_result(res.error().code());
-    }
-  } catch (std::exception const &e) {
-    error("try_commit_transaction: commit preparation threw: {}", e.what());
-    commit_failure = ExecResult::ExecResultUnrecoverable;
-  }
-  if (commit_failure.has_value()) {
-    co_return co_await abort_after_commit_failure(*commit_failure,
+  auto new_contract_hashes = last_frame.get_committed_contracts();
+  auto res = co_await db_proxy_.commit_transaction(
+      newly_created_contracts_.borrow_contracts(new_contract_hashes));
+  if (!res.has_value()) {
+    co_return co_await abort_after_commit_failure(to_exec_result(
+                                                      res.error().code()),
                                                   /*report_diagnostic=*/false);
   }
 
@@ -722,7 +679,7 @@ SystemCallHandler::abort_transaction()
   // panic when an honest test FFI caller closes an uncommitted handler after an
   // event-emitting root_invoke (issue #2454).
   if (last_frame_.has_value()) {
-    last_frame_.value().extract_events();
+    last_frame_.value().extract_emissions();
   }
   HogexecMetrics::mark_tx_failed(root_invoke_result_,
                                  get_block_execution_mode());
@@ -884,44 +841,14 @@ SystemCallHandler::invoke(ContractAddress const &address,
     flags |= std::to_underlying(InvokeFlag::ReadOnly);
   }
 
-  // resolve_runtime() reads the block-scoped deployment cache and, on a miss,
-  // inserts a fresh (possibly negative) entry; that unordered_map insert can
-  // throw std::bad_alloc under memory pressure. invoke() is reached from the
-  // noexcept syscall_Invoke_inner() body, so the exception must not unwind
-  // across that boundary and terminate the executor -- translate it into an
-  // unrecoverable system error instead (issue #3363).
-  //
-  // Seeded with the result the handlers used to return: co_await is illegal in
-  // a catch handler, so the arms below only log and leave this value in place.
-  SystemStatus<std::unique_ptr<Runtime>> runtime =
-      SystemError{SystemErrorCode::Unrecoverable};
-  try {
-    runtime = co_await resolve_runtime(address);
-  } catch (std::exception const &e) {
-    report_dropped_log(e.what());
-  } catch (...) {
-    report_dropped_log("unknown exception");
-  }
+  auto runtime = co_await resolve_runtime(address);
   if (!runtime) {
-    // invoke() is reached from the noexcept syscall_Invoke_inner() body. A
-    // logger allocation/sink failure (typically std::bad_alloc out of memory)
-    // must not throw across the noexcept boundary and terminate the caller;
-    // fail the invocation as unrecoverable instead (issue #2714).
-    if (!guarded_log("runtime-resolution failure diagnostic", [&] {
-          trace("SystemError: resolving runtime for address: {}, error {}",
-                x23::show(address), runtime.error());
-        })) {
-      co_return invoke_result_t{SystemError{SystemErrorCode::Unrecoverable}, 0};
-    }
+    trace("SystemError: resolving runtime for address: {}, error {}",
+          x23::show(address), runtime.error());
     co_return invoke_result_t{runtime.error(), 0};
   }
   if (!runtime.value()) {
-    if (!guarded_log("runtime-instantiation failure diagnostic", [&] {
-          trace("Failed to instantiate runtime for address: {}",
-                x23::show(address));
-        })) {
-      co_return invoke_result_t{SystemError{SystemErrorCode::Unrecoverable}, 0};
-    }
+    trace("Failed to instantiate runtime for address: {}", x23::show(address));
     co_return invoke_result_t{
         SyscallError{SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput},
         0};
@@ -932,22 +859,8 @@ SystemCallHandler::invoke(ContractAddress const &address,
                            .gas_limit = gas_limit,
                            .calldata = std::move(calldata)};
 
-  // Move (never copy) the Invocation into start_frame: copying its Calldata
-  // allocates, and the argument is constructed here in invoke() -- reachable
-  // from the noexcept syscall_Invoke_inner() -- before start_frame()'s
-  // protected body runs, so a copy could throw std::bad_alloc across that
-  // noexcept boundary and terminate the executor. The move is allocation-free
-  // and invocation is unused afterward (#3058).
-  auto start_status =
+  auto stashed_parent_trace =
       start_frame(std::move(invocation), flags, std::move(owned_auth_tokens));
-  if (!start_status.has_value()) {
-    // Child frame admission failed under memory pressure. start_frame() rolled
-    // back the invocation stack, so no child frame is present and
-    // finish_frame() must be skipped; surface the unrecoverable error (issue
-    // #3058).
-    co_return invoke_result_t{start_status.error(), 0};
-  }
-  auto stashed_parent_trace = std::move(start_status.value());
 
   InvokeResult cumulative_result =
       co_await runtime.value()->invoke(method, gas_limit);
@@ -982,159 +895,58 @@ SystemCallHandler::invoke(ContractAddress const &address,
   co_return invoke_result_t{status_code, gas_consumed};
 }
 
-SystemStatus<std::unique_ptr<InvocationFrameTrace>>
+std::unique_ptr<InvocationFrameTrace>
+// NOLINTNEXTLINE(bugprone-exception-escape): allocation failure is fatal.
 SystemCallHandler::start_frame(Invocation invocation, InvokeFlagSet flags,
                                ValidatedAuthTokens owned_auth_tokens) noexcept
 {
   assert(!last_frame_finished_);
-  std::unique_ptr<InvocationFrameTrace> stashed_parent_trace = nullptr;
+  std::unique_ptr<InvocationFrameTrace> stashed_parent_trace;
   if (invocation_frame_trace_ && !invocation_frame_stack_.empty()) {
     stashed_parent_trace = std::move(invocation_frame_trace_);
-    try {
-      invocation_frame_trace_ = std::make_unique<InvocationFrameTrace>();
-    } catch (std::exception &e) {
-      // Trace data is best-effort diagnostics. Under memory pressure, drop this
-      // frame's trace and continue as an untraced frame rather than calling
-      // panic(): start_frame() is noexcept and reachable from the test FFI mock
-      // frame path, where terminating would crash an honest caller (#2473). The
-      // parent trace is still restored by finish_frame() (which tolerates a
-      // null child trace) once stashed_parent_trace is handed back.
-      warn("dropping invocation frame trace after allocation failure: {}",
-           e.what());
-      invocation_frame_trace_ = nullptr;
-    }
+    invocation_frame_trace_ = std::make_unique<InvocationFrameTrace>();
   }
-  try {
-    if (invocation_frame_trace_) {
-      invocation_frame_trace_->invocation = invocation;
-    }
-  } catch (std::exception &e) {
-    warn("dropping invocation frame trace after setup failure: {}", e.what());
-    invocation_frame_trace_ = nullptr;
+  if (invocation_frame_trace_) {
+    invocation_frame_trace_->invocation = invocation;
   }
-  // Frame admission mutates the invocation frame stack and parent auth-token
-  // ownership through throwing STL allocations. Unlike the best-effort trace
-  // setup above, a failure here must not cross this noexcept boundary and
-  // terminate the executor (#3058). InvocationFrameStack::start_frame() is
-  // transactional: on failure it restores the state it touched and returns an
-  // error. Put the parent's stashed trace back so the surviving parent frame
-  // keeps its diagnostics, and report the failure as an unrecoverable error.
-  //
-  // The try/catch is a backstop for that transactional contract: if a future
-  // admission path throws instead of returning an error (#2974), translate it
-  // here rather than terminating through the noexcept boundary.
-  auto admitted = [&]() -> SystemStatus<void> {
-    try {
-      return invocation_frame_stack_.start_frame(invocation.invoked_address,
-                                                 std::move(invocation.calldata),
-                                                 flags,
-                                                 std::move(owned_auth_tokens));
-    } catch (std::exception const &e) {
-      guarded_log("frame-admission failure diagnostic", [&] {
-        error("unrecoverable: frame admission threw: {}", e.what());
-      });
-      return SystemError{SystemErrorCode::Unrecoverable};
-    } catch (...) {
-      report_dropped_log("non-std exception from frame admission");
-      return SystemError{SystemErrorCode::Unrecoverable};
-    }
-  }();
-  if (!admitted.has_value()) {
-    if (stashed_parent_trace) {
-      invocation_frame_trace_ = std::move(stashed_parent_trace);
-    }
-    return admitted.error();
-  }
+  invocation_frame_stack_.start_frame(invocation.invoked_address,
+                                      std::move(invocation.calldata), flags,
+                                      std::move(owned_auth_tokens));
   return stashed_parent_trace;
 }
 
-// Stays noexcept and is deliberately NOT a coroutine: creating one allocates
-// its frame in the ramp function, which can throw std::bad_alloc before the
-// body runs, and x23's promises define no
-// get_return_object_on_allocation_failure -- a noexcept coroutine would
-// std::terminate() exactly where this contract promises a structured
-// Unrecoverable. The body lives in finish_frame_impl() and the failure is
-// translated here, into MaybeAsync's value arm.
-x23::MaybeAsync<SystemStatus<std::pair<InvokeResult, bool>>>
+x23::Async<SystemStatus<std::pair<InvokeResult, bool>>>
 SystemCallHandler::finish_frame(
     InvokeStatus<void> result,
     std::unique_ptr<InvocationFrameTrace> stashed_parent_trace) noexcept
-{
-  try {
-    return finish_frame_impl(result, std::move(stashed_parent_trace));
-  } catch (std::exception const &e) {
-    guarded_log("frame-completion start failure diagnostic", [&] {
-      error("unrecoverable: could not start frame completion: {}", e.what());
-    });
-    return SystemStatus<std::pair<InvokeResult, bool>>{
-        SystemError{SystemErrorCode::Unrecoverable}};
-  } catch (...) {
-    report_dropped_log("non-std exception starting frame completion");
-    return SystemStatus<std::pair<InvokeResult, bool>>{
-        SystemError{SystemErrorCode::Unrecoverable}};
-  }
-}
-
-x23::Async<SystemStatus<std::pair<InvokeResult, bool>>>
-SystemCallHandler::finish_frame_impl(
-    InvokeStatus<void> result,
-    std::unique_ptr<InvocationFrameTrace> stashed_parent_trace)
 {
   assert(!invocation_frame_stack_.empty());
   assert(!last_frame_finished_);
 
   DbConflictResult try_invoke_conflict{DbDiagnosticLevel::kDbDiagnosticNone};
-  SystemStatus<std::pair<InvokeResult, bool>> res =
-      SystemError{SystemErrorCode::Unrecoverable};
-  // Frame completion mutates parent-frame state through throwing STL
-  // allocations: the successful-child merge (#3050, #3407), the manual-revert
-  // token restore (#3406), and proposal-bit logging (#3389). Unlike frame
-  // admission (#3058), completion is not transactional, so a throw can leave
-  // the stack partially merged; translating it to Unrecoverable here is still
-  // safe because that error ends the whole transaction, so nothing observes
-  // the partial state. What it must never do is cross this noexcept boundary
-  // and terminate the executor.
-  try {
-    if (!result.has_value()) {
-      invocation_frame_stack_.set_active_frame_return(
-          InvocationFrameOutput(InvocationFrameStatusCode::Fault), {});
-    }
+  if (!result.has_value()) {
+    invocation_frame_stack_.set_active_frame_return(
+        InvocationFrameOutput(InvocationFrameStatusCode::Fault), {});
+  }
 
-    if (invocation_frame_trace_) {
-      try {
-        invocation_frame_stack_.log_trace_finish(*invocation_frame_trace_);
-      } catch (std::exception &e) {
-        // Finish-time trace collection (collect_storage_deltas()) allocates
-        // and can throw std::bad_alloc after the real storage writes already
-        // succeeded; treat it as a best-effort trace drop rather than failing
-        // the frame (#2646), preserving the frame cleanup and parent-trace
-        // restoration below. The no-allocation reporter avoids throwing again.
-        report_dropped_log(e.what());
-      }
-    }
+  if (invocation_frame_trace_) {
+    invocation_frame_stack_.log_trace_finish(*invocation_frame_trace_);
+  }
 
-    // Finish the frame on the stack first, capturing any try_invoke two-phase-
-    // commit conflict. This must run after log_trace_finish() above (which
-    // reads the finishing frame) and before the parent-trace restore below, so
-    // the conflict can be recorded on this (still-current) child frame's
-    // trace.
-    [[maybe_unused]] size_t stack_size = invocation_frame_stack_.size();
-    res = co_await invocation_frame_stack_.finish_frame(result,
-                                                        execution_mode_data_,
-                                                        &try_invoke_conflict);
-    [[maybe_unused]] size_t stack_size_after = invocation_frame_stack_.size();
-    assert(stack_size_after == stack_size - 1);
-    if (invocation_frame_stack_.empty()) {
-      last_frame_finished_ = true;
-    }
-  } catch (std::exception const &e) {
-    guarded_log("frame-completion failure diagnostic", [&] {
-      error("unrecoverable: frame completion threw: {}", e.what());
-    });
-    co_return SystemError{SystemErrorCode::Unrecoverable};
-  } catch (...) {
-    report_dropped_log("non-std exception from frame completion");
-    co_return SystemError{SystemErrorCode::Unrecoverable};
+  // Finish the frame on the stack first, capturing any try_invoke two-phase-
+  // commit conflict. This must run after log_trace_finish() above (which
+  // reads the finishing frame) and before the parent-trace restore below, so
+  // the conflict can be recorded on this (still-current) child frame's
+  // trace.
+  [[maybe_unused]] size_t stack_size = invocation_frame_stack_.size();
+  auto res =
+      co_await invocation_frame_stack_.finish_frame(result,
+                                                    execution_mode_data_,
+                                                    &try_invoke_conflict);
+  [[maybe_unused]] size_t stack_size_after = invocation_frame_stack_.size();
+  assert(stack_size_after == stack_size - 1);
+  if (invocation_frame_stack_.empty()) {
+    last_frame_finished_ = true;
   }
 
   // Record the conflict on this frame's trace. The default-constructed field is
@@ -1150,28 +962,14 @@ SystemCallHandler::finish_frame_impl(
   if (stashed_parent_trace) {
     auto child_trace = std::move(invocation_frame_trace_);
     invocation_frame_trace_ = std::move(stashed_parent_trace);
-    // child_trace can be null when start_frame() dropped this frame's trace
-    // after an allocation failure (#2473); in that case there is nothing to
-    // attach and the parent's Invoke entry simply records no child trace.
     if (child_trace) {
       // Attach child_trace to parent's last syscall (the Invoke entry)
       assert(!invocation_frame_trace_->system_calls.empty());
       auto &invoke_body = invocation_frame_trace_->system_calls.back().body;
       CHECK(invoke_body.syscall_number() == SyscallNo::kInvoke);
-      try {
-        auto &out = invoke_body.invoke();
-        out.outputs.emplace(SyscallInvokeOutputs());
-        out.outputs->child_trace = std::move(*child_trace);
-      } catch (std::exception &e) {
-        // Child-trace attachment is best-effort diagnostics. finish_frame() is
-        // noexcept and reachable from the test FFI mock-frame path, so a
-        // std::bad_alloc while materializing the optional SyscallInvokeOutputs
-        // must drop the optional trace rather than panic()-terminate an honest
-        // caller (#2741), mirroring start_frame()'s drop-and-continue (#2473).
-        // A failed emplace() leaves out.outputs empty (no partial attachment),
-        // and the no-allocation reporter avoids throwing again from this catch.
-        report_dropped_log(e.what());
-      }
+      auto &out = invoke_body.invoke();
+      out.outputs.emplace(SyscallInvokeOutputs());
+      out.outputs->child_trace = std::move(*child_trace);
     }
   }
 
@@ -1188,29 +986,15 @@ SystemCallHandler::start_syscall_trace(SyscallNo syscall_number,
   }
 
   if (invocation_frame_trace_) {
-    try {
-      invocation_frame_trace_->system_calls.push_back(SyscallTrace{
-          .gas_remaining_at_start = current_gas_remaining,
-          // This field is filled in when the syscall finishes.
-          .gas_remaining_at_end = std::numeric_limits<GasAmount>::max(),
-          // This field is filled in by the individual syscall
-          .body = SyscallTraceBody(syscall_number),
-          // This field is filled in when the syscall finishes.
-          .status = HostFunctionStatusXdr(HostFnErrorCode::Unrecoverable),
-      });
-    } catch (std::exception &e) {
-      // Trace data is best-effort diagnostics. start_syscall_trace() runs from
-      // wrap_after_parse() just before the noexcept syscall body, and on the
-      // real RV32 path the syscall dispatches through wrap_outer() noexcept, so
-      // an escaping std::bad_alloc here would terminate an honest test FFI
-      // caller (#2644). Drop this frame's trace and continue untraced,
-      // mirroring start_frame()'s drop-and-continue (#2473).
-      // finish_syscall_trace() and get_syscall_trace_data() both tolerate a
-      // null trace, so no later step touches a stale system_calls.back(). The
-      // no-allocation reporter avoids throwing again from this catch.
-      report_dropped_log(e.what());
-      invocation_frame_trace_ = nullptr;
-    }
+    invocation_frame_trace_->system_calls.push_back(SyscallTrace{
+        .gas_remaining_at_start = current_gas_remaining,
+        // This field is filled in when the syscall finishes.
+        .gas_remaining_at_end = std::numeric_limits<GasAmount>::max(),
+        // This field is filled in by the individual syscall
+        .body = SyscallTraceBody(syscall_number),
+        // This field is filled in when the syscall finishes.
+        .status = HostFunctionStatusXdr(HostFnErrorCode::Unrecoverable),
+    });
   }
 }
 
@@ -1257,6 +1041,12 @@ InvocationFrameTrace const *
 SystemCallHandler::get_trace() const
 {
   return invocation_frame_trace_.get();
+}
+
+std::unique_ptr<InvocationFrameTrace>
+SystemCallHandler::extract_trace()
+{
+  return std::move(invocation_frame_trace_);
 }
 
 DbConflictResult const &
@@ -1405,7 +1195,8 @@ SystemCallHandler::~SystemCallHandler()
               transaction_committed_or_aborted_);
       }
     }
-    if (last_frame_.has_value() && !last_frame_->extract_events().empty() &&
+    if (last_frame_.has_value() &&
+        !last_frame_->get_emissions().events.empty() &&
         root_invoke_succeeded()) {
       panic("SystemCallHandler destroyed with events to emit");
     }
@@ -1511,18 +1302,8 @@ SystemCallHandler::get_contract_hash(ContractAddress const *addr)
   const ContractAddress lookup_addr = addr ? *addr : get_current_address();
   note_deployment_load(lookup_addr);
 
-  // resolve_runtime()'s lookups. Inserting into the block-scoped deployment
-  // cache can throw; treat that as Unrecoverable (#3363).
-  SystemStatus<const DeployedContractHash *> deployed_expect =
-      SystemError{SystemErrorCode::Unrecoverable};
-  try {
-    deployed_expect =
-        co_await snapshot_cache_.try_get_deployed_contract_hash(lookup_addr);
-  } catch (std::exception const &e) {
-    report_dropped_log(e.what());
-  } catch (...) {
-    report_dropped_log("unknown exception");
-  }
+  auto deployed_expect =
+      co_await snapshot_cache_.try_get_deployed_contract_hash(lookup_addr);
   if (!deployed_expect) {
     co_return deployed_expect.error();
   }
@@ -1567,9 +1348,9 @@ SystemCallHandler::emit_events(ExecResult exec_result,
                                ProposedTransaction proposed_tx)
 {
   assert(exec_result != ExecResult::ExecResultOK || root_invoke_succeeded());
-  auto events = (root_invoke_succeeded() && last_frame_.has_value())
-                    ? last_frame_.value().extract_events()
-                    : x23::Vec<TxEmittedEvent>{};
+  auto emissions = (root_invoke_succeeded() && last_frame_.has_value())
+                       ? last_frame_.value().extract_emissions()
+                       : TxEmissions{};
   // The handler is finished once events are emitted, so move the root output
   // (which carries the return buffer) rather than copying it.
   auto root_output =
@@ -1583,9 +1364,9 @@ SystemCallHandler::emit_events(ExecResult exec_result,
           .exec_result = exec_result,
           .root_output = std::move(root_output),
           .gas_consumed = root_invoke_result_.gas_consumed_,
-          .events = std::move(events),
+          .events = std::move(emissions.events),
       },
-      std::move(proposed_tx));
+      std::move(proposed_tx), emissions.outbound_messages);
 }
 
 SyscallStatus<void>
@@ -2308,13 +2089,8 @@ SystemCallHandler::retrocausal_queue_consume(StorageKeyContractData const &key,
 
 GasAmount
 SystemCallHandler::peek_native_token_balance_load_gas(
-    ContractAddress const &contract_address)
+    FrameItemKey const &item_key)
 {
-  AddressAndKey addrkey{.address = contract_address,
-                        .key =
-                            StorageKey(StorageKeyType::FreeNativeTokenBalance)};
-  const FrameItemKey item_key = FrameItemKey::from(addrkey);
-
   auto *item_view = invocation_frame_stack_.get_item_view(item_key);
   assert(item_view);
 
@@ -2345,16 +2121,10 @@ SystemCallHandler::native_token_balance_with_add(int128_t base, int128_t add)
 }
 
 x23::MaybeAsync<SystemStatus<StorageRead<int128_t>>>
-SystemCallHandler::get_native_token_balance(
-    ContractAddress const &contract_address)
+SystemCallHandler::get_native_token_balance(FrameItemKey const &item_key)
 {
   using Read = StorageRead<int128_t>;
   using BalanceStatus = SystemStatus<Read>;
-
-  AddressAndKey addrkey{.address = contract_address,
-                        .key =
-                            StorageKey(StorageKeyType::FreeNativeTokenBalance)};
-  const FrameItemKey item_key = FrameItemKey::from(addrkey);
 
   auto *item_view = invocation_frame_stack_.get_item_view(item_key);
   assert(item_view);
@@ -2520,6 +2290,36 @@ SystemCallHandler::set_address_required_weight(Weight required_weight)
                           [&](AddressAuthDataItem &item) {
                             item.set_required_weight(required_weight);
                           });
+}
+
+SyscallStatus<void>
+SystemCallHandler::insert_outbound_message(OutboundMessageId const &message_id)
+{
+  assert(!invocation_frame_stack_.empty());
+  auto *item_view = invocation_frame_stack_.get_item_view(
+      AddressAndKey{.address = get_current_address(),
+                    .key = StorageKey(StorageKeyType::OutboundQueue)});
+  assert(item_view);
+
+  uint32_t inserts = 0;
+  if (auto const *queue = item_view->get<OutboundQueueItem>()) {
+    inserts = queue->inserts();
+  }
+  else {
+    // Only this method writes an outbound queue key.
+    CHECK_PTR(item_view->get<UnmodifiedItem>());
+  }
+
+  if (inserts >= config_params().max_outbound_queue_block_entries) {
+    return SyscallError{SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput};
+  }
+  if (auto set = item_view->set(OutboundQueueItem{inserts + 1}); !set) {
+    return set;
+  }
+  invocation_frame_stack_.add_outbound_message(
+      OutboundMessage{.sender = get_current_address(),
+                      .message_id = message_id});
+  return SyscallStatus<void>{};
 }
 
 const AuthClaim &

@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <memory>
 #include <mutex>
 #include <stop_token>
 #include <string>
@@ -155,8 +156,8 @@ template<std::size_t StructSize> struct GenReadBuffer : RefCount {
     return len;
   }
 
-  std::expected<size_t, Errno> read(BorrowedFd fd, is_bytevec auto *buf,
-                                    size_t len)
+  [[nodiscard]] std::expected<size_t, Errno>
+  read(BorrowedFd fd, is_bytevec auto *buf, size_t len)
   {
     return x23::read(fd, buf, len, this);
   }
@@ -263,7 +264,7 @@ public:
   using ReadToken = WaitToken<false>;
   using WriteToken = WaitToken<true>;
 
-  CoroPollImpl(ThreadPool &pool);
+  CoroPollImpl(ThreadPool &pool) : pool_(pool) {}
   ~CoroPollImpl();
 
   ReadToken read_clear(BorrowedFd fd)
@@ -351,6 +352,8 @@ public:
   void abort(BorrowedFd fd, bool write, int err = ETIMEDOUT);
 
 protected:
+  [[nodiscard]] Errno try_init();
+  [[nodiscard]] Errno try_check(int timeout = -1);
   void check(int timeout = -1);
   bool stop_requested() { return ss_.stop_requested(); }
   void request_stop()
@@ -501,6 +504,8 @@ public:
   static inline std::atomic<bool> ignore_sigpipe{true};
 
   CoroPoll(ThreadPool &pool);
+  [[nodiscard]] static std::expected<std::unique_ptr<CoroPoll>, Errno>
+  try_make(ThreadPool &pool);
   ~CoroPoll();
 
   // Read len bytes from fd and append them to *out.  If full is true,
@@ -543,8 +548,8 @@ public:
   // call this function simultaneously.
   Errno dwrite(BorrowedFd fd, Buf data);
 
-  // Accept a new connection on a listening file descriptor lfd,
-  // suspending the coroutine if no incoming connection is available.
+  // Accept a connection, suspending until one is available.
+  // Close connections whose socket setup fails and keep accepting.
   template<typename Addr = std::nullptr_t>
   Async<std::expected<int, Errno>> accept(BorrowedFd lfd, Addr *addr = nullptr,
                                           socklen_t *addrlen = nullptr,
@@ -559,26 +564,25 @@ public:
       }
       auto tok = read_clear(lfd);
 #if HAVE_ACCEPT4
-      int fd =
-          accept4(lfd.get(), reinterpret_cast<sockaddr *>(addr), addrlen,
-                  close_on_exec ? SOCK_NONBLOCK | SOCK_CLOEXEC : SOCK_NONBLOCK);
+      UniqueFd fd(accept4(lfd.get(), reinterpret_cast<sockaddr *>(addr),
+                          addrlen,
+                          close_on_exec ? SOCK_NONBLOCK | SOCK_CLOEXEC
+                                        : SOCK_NONBLOCK));
 #else  // !HAVE_ACCEPT4
-      int fd = ::accept(lfd.get(), reinterpret_cast<sockaddr *>(addr), addrlen);
-      if (fd >= 0) {
-        try {
-          set_nonblock(fd);
-        } catch (...) {
-          close(fd);
-          throw;
-        }
-        if (close_on_exec)
-          fcntl(fd, F_SETFD, 1);
-      }
+      UniqueFd fd(
+          ::accept(lfd.get(), reinterpret_cast<sockaddr *>(addr), addrlen));
 #endif // !HAVE_ACCEPT4
-      if (fd >= 0) {
-        set_nodelay(fd);
+      if (fd) {
+#if !HAVE_ACCEPT4
+        if (try_set_nonblock(fd))
+          continue;
+        if (close_on_exec && fcntl(fd.get(), F_SETFD, FD_CLOEXEC) == -1)
+          continue;
+#endif
+        if (try_set_nodelay(fd))
+          continue;
         reset(fd);
-        co_return fd;
+        co_return fd.release();
       }
       if (Errno err{}; err != EAGAIN)
         co_return err;
@@ -612,11 +616,16 @@ public:
 
 protected:
   std::thread pollthread_;
+  bool initialized_{};
 
   struct no_loop_thread {};
   CoroPoll(ThreadPool &pool, no_loop_thread);
 
   void loop();
+
+  struct Unstarted {};
+  CoroPoll(ThreadPool &pool, Unstarted) : CoroPollImpl(pool) {}
+  [[nodiscard]] Errno try_init();
 };
 
 // Awaiter returned by CoroPoll::read_some().

@@ -107,6 +107,7 @@
 #include <coroutine>
 #include <cstddef>
 #include <deque>
+#include <expected>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -204,6 +205,8 @@ public:
   const size_t nqueues_;
 
   ThreadPool(size_t nthreads = nproc());
+  [[nodiscard]] static std::expected<std::unique_ptr<ThreadPool>, Errno>
+  try_make(size_t nthreads = nproc());
   // Stop independent producers before destruction.  Waits for async()
   // helpers and the tails of external submissions before stopping workers.
   ~ThreadPool();
@@ -229,6 +232,10 @@ public:
   }
 
 private:
+  struct Unstarted {};
+  ThreadPool(size_t nthreads, Unstarted);
+  [[nodiscard]] Errno try_start();
+
   struct [[nodiscard]] AwaitBackground {
     ThreadPool &pool;
     bool await_ready() const noexcept { return false; }

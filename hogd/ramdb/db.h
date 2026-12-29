@@ -122,7 +122,7 @@ public:
     return ScalableMap::item_fits(key_len, value_len);
   }
 
-  // put inserts an item.
+  // put inserts an item. key must not be empty: recovery rejects such records.
   //
   // Concurrent put()/remove() calls are safe, but a put() must never overlap a
   // sync(): doing so is a data race / undefined behavior. See sync().
@@ -130,7 +130,7 @@ public:
                      std::span<const std::byte> val);
 
   // remove deletes an item. It is not considered an error if the item does not
-  // exist.
+  // exist. As with put(), key must not be empty.
   //
   // Same concurrency rules as put(): concurrent put()/remove() are safe, but a
   // remove() must never overlap a sync() (data race / undefined behavior). See
@@ -294,7 +294,7 @@ private:
 
   // The highest end_lsn_exclusive of any snapshot loaded during recovery or
   // created by sync_and_snapshot(). Used to validate begin_lsn in
-  // sync_and_snapshot() — begin_lsn must be 0 or <= this value to avoid
+  // sync_and_snapshot(): begin_lsn must be 0 or <= this value to avoid
   // creating snapshot gaps that recovery cannot bridge.
   uint64_t max_snapshot_end_lsn_{0};
 
@@ -325,8 +325,8 @@ private:
                 size_t log_file_size_threshold, SyncStatsMode sync_stats);
 
   // The in-flight snapshot thread, if any. Assigning a new thread joins the
-  // previous, already-finished one. Declared last so destruction joins it —
-  // awaiting an in-flight snapshot — before the modules it uses are torn
+  // previous, already-finished one. Declared last so destruction joins it
+  // (awaiting an in-flight snapshot) before the modules it uses are torn
   // down.
   std::jthread snapshot_thread_;
 };

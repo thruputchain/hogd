@@ -3,10 +3,11 @@ name = "unified_lib"
 version = "0.1.0"
 publish = false
 edition = "2021"
-rust-version = "1.81"
+rust-version = "1.96"
 
 [dependencies]
 crypto_lib = { path = "../crypto" }
+ramdb_ffi = { path = "../ramdb_ffi" }
 
 [dev-dependencies]
 test_ffi_bindings = { path = "../test_ffi_bindings" }

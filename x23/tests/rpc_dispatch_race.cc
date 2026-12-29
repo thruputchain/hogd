@@ -70,11 +70,11 @@ struct AlwaysAsyncServer {
       }
     }
 
-    // Always yield — this is the key: we want every RPC to go through
+    // Always yield; this is the key: we want every RPC to go through
     // the Detached path at rpc.cc:167
     co_await pool_.bg();
 
-    // Verify payload after yield — if the coroutine frame was
+    // Verify payload after yield: if the coroutine frame was
     // corrupted during suspend, this data may be wrong
     for (size_t i = 0; i < sz; i++) {
       if (arg[i] != expected) {
@@ -171,7 +171,7 @@ main(int argc, char **argv)
   sockaddr_storage addr{};
   memcpy(&addr, &sin, sizeof(sin));
 
-  // Many connections, many coroutines per connection — maximize
+  // Many connections, many coroutines per connection: maximize
   // concurrent Detached dispatch creation
   unsigned nconns = threads * 2;
   unsigned coros_per_conn = 4;

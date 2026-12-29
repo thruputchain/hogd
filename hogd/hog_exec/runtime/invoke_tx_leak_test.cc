@@ -178,7 +178,7 @@ TEST(InvokeTxLeakTest, OversizedFinalCommitAbortsInvokeTx)
       NativeContractTestFramework::make_contract_data_addrkey(kDeployerAddr,
                                                               "leak_probe"))();
   EXPECT_FALSE(probe.has_value())
-      << "BlockTX should be gone after discard — leaked InvokeTX kept it alive";
+      << "BlockTX should be gone after discard; leaked InvokeTX kept it alive";
 }
 
 } // namespace hogd

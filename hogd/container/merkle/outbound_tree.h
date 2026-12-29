@@ -52,6 +52,10 @@ public:
   // default WorkerPool when num_threads is more than one.
   OutboundHash root_hash(size_t num_threads) const;
 
+  // The tree's leaves: every message, once, in ascending order. Nothing may
+  // insert during the call.
+  OutboundMessageBatch leaves() const;
+
   // Removes every message and keeps the memory. Nothing else may use the
   // tree during the call.
   void clear();
@@ -102,6 +106,11 @@ private:
 
   // Allocates the entry for message, with its leaf ready to publish.
   Entry *new_entry(const OutboundMessage &message, const Key &key);
+
+  // Calls visit(leaf) on each leaf, in ascending order of their messages.
+  template<typename F> void for_each_leaf(F &&visit) const;
+  // The message whose key is key.
+  static OutboundMessage to_message(const Key &key);
 
   BumpAllocator<Entry> allocator_;
   // Read by every insert and written by almost none, so kept off the lines

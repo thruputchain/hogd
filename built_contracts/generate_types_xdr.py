@@ -62,7 +62,7 @@ def map_xdr_type(ty: dict[str, Any]) -> tuple[str, str]:
             raise ValueError("nested vec/array requires a named typedef in XDR")
         return inner_type, f"[{length}]"
     elif kind == "u8":
-        raise ValueError("bare u8 cannot appear in XDR — must be inside vec/array as opaque")
+        raise ValueError("bare u8 cannot appear in XDR; must be inside vec/array as opaque")
     else:
         raise ValueError(f"unmapped XDR type kind '{kind}'")
 

@@ -44,7 +44,8 @@ connect_to_event_sched_server(std::string const &address)
 int
 event_init(const std::string &mempool_address, const std::string &bind_ip,
            const std::string &work_directory, uint16_t exec_port,
-           uint16_t indexer_port, uint16_t mempool_port, uint16_t metrics_port)
+           uint16_t indexer_port, uint16_t mempool_port, uint16_t metrics_port,
+           EventRPCContext::EventsFileSweep sweep)
 {
   init_event_metrics();
 
@@ -56,7 +57,7 @@ event_init(const std::string &mempool_address, const std::string &bind_ip,
   info("PORT event.metrics={}", actual_metrics_port);
 
   // Start the event servers.
-  EventRPCContext ctx(work_directory);
+  EventRPCContext ctx(work_directory, sweep);
   EventExecServer exec_server(ctx);
   exec_server.max_message_size_ = kEventExecutorRpcMaxMessageSize;
   EventIndexerServer indexer_server(ctx);
@@ -139,7 +140,8 @@ print_usage(char *argv[])
   std::println("usage: {} --mempool-addr <host:port> --work-dir <path> "
                "--bind-ip <ip> [--executor-port <port>] "
                "[--indexer-port <port>] [--mempool-port <port>] "
-               "[--metrics-port <port>] [-h|--help] [--version]",
+               "[--metrics-port <port>] [--sweep-events-files] [-h|--help] "
+               "[--version]",
                argv[0]);
 }
 
@@ -173,9 +175,14 @@ main(int argc, char *argv[]) // NOLINT(bugprone-exception-escape)
   uint16_t indexer_port = 0;
   uint16_t mempool_port = 0;
   uint16_t metrics_port = 0;
+  auto sweep = hogd::EventRPCContext::EventsFileSweep::kOff;
 
   for (int i = 1; i < argc; ++i) {
     const std::string arg = argv[i];
+    if (arg == "--sweep-events-files") {
+      sweep = hogd::EventRPCContext::EventsFileSweep::kOn;
+      continue;
+    }
     if (arg == "--metrics-port" && i + 1 < argc) {
       metrics_port =
           hogd::parse_port_arg("--metrics-port", argv[++i], argv, usage);
@@ -217,5 +224,5 @@ main(int argc, char *argv[]) // NOLINT(bugprone-exception-escape)
 
   hogd::info("starting event server!");
   return hogd::event_init(mempool_address, bind_ip, work_directory, exec_port,
-                          indexer_port, mempool_port, metrics_port);
+                          indexer_port, mempool_port, metrics_port, sweep);
 }

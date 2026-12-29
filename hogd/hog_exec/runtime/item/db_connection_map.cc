@@ -19,7 +19,7 @@ namespace hogd {
 int
 db_connection_count()
 {
-  return std::max(1, x23::core_map->nbuckets() / 2);
+  return std::max(1U, x23::core_map->nbuckets() / 2);
 }
 
 // Neither map x23 ships lands on the right count.  Measured on the bench

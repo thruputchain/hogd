@@ -246,49 +246,58 @@ concept is_{0} =)",
                                  : proc.return_type);
     }
 
-    top_ += R"(
+    for (bool checked : {false, true}) {
+      std::string_view prefix = checked ? "try_" : "";
+      top_ += std::format(R"(
   template<typename __SendCall, typename ...__ExtraArgs>
-  struct client {
+  struct {0}client {{
     __SendCall __send_call;
-)";
+  )",
+                          prefix);
 
-    for (const auto &proc : vers.procs) {
-      top_ += '\n';
-      for (int round = 0; round < 1 + !proc.arg_types.empty(); round++) {
-        top_ += std::format("    decltype(auto) // {0}\n"
-                            "    {1}(",
-                            map_type(proc.return_type), proc.id);
+      for (const auto &proc : vers.procs) {
+        top_ += '\n';
+        for (int round = checked && !proc.arg_types.empty();
+             round < 1 + !proc.arg_types.empty(); round++) {
+          if (checked)
+            top_ += "    [[nodiscard]]\n";
+          top_ += std::format("    decltype(auto) // {0}\n"
+                              "    {1}(",
+                              map_type(proc.return_type), proc.id);
 
-        Join commanl(std::format(",\n{:>{}}", "", 5 + proc.id.size()));
+          Join commanl(std::format(",\n{:>{}}", "", 5 + proc.id.size()));
 
-        for (int i = 0, n = proc.arg_types.size(); i < n; ++i)
-          if (round == 0)
-            top_ += std::format("{}const {} &__a{}", commanl.get(),
-                                map_type(proc.arg_types[i]), i);
-          else
-            top_ += std::format("{}x23::satisfies_rpc_arg<{}> auto &&__a{}",
-                                commanl.get(), map_type(proc.arg_types[i]), i);
+          for (int i = 0, n = proc.arg_types.size(); i < n; ++i)
+            if (round == 0)
+              top_ += std::format("{}const {} &__a{}", commanl.get(),
+                                  map_type(proc.arg_types[i]), i);
+            else
+              top_ +=
+                  std::format("{}x23::{}<{}> auto &&__a{}", commanl.get(),
+                              checked ? "serializes_like" : "satisfies_rpc_arg",
+                              map_type(proc.arg_types[i]), i);
 
-        top_ += std::format("{}__ExtraArgs...__ea)\n", commanl.get());
-        top_ += "    {\n";
-        top_ += std::format(
-            "      return __send_call->template send_call<proc_meta<{0}>>(\n"
-            "          __ea...",
-            proc.val);
-        for (int i = 0, n = proc.arg_types.size(); i < n; ++i)
-          if (round == 0)
-            top_ += std::format(", __a{}", i);
-          else
-            top_ += std::format(",\n          x23::convert_rpc_arg<{}>(__a{})",
-                                map_type(proc.arg_types[i]), i);
-        top_ += ");\n";
-        top_ += "    }\n";
+          top_ += std::format("{}__ExtraArgs...__ea)\n", commanl.get());
+          top_ += "    {\n";
+          top_ += std::format("      return __send_call->template "
+                              "{1}send_call<proc_meta<{0}>>(\n"
+                              "          __ea...",
+                              proc.val, prefix);
+          for (int i = 0, n = proc.arg_types.size(); i < n; ++i)
+            if (round == 0 || checked)
+              top_ += std::format(", __a{}", i);
+            else
+              top_ +=
+                  std::format(",\n          x23::convert_rpc_arg<{}>(__a{})",
+                              map_type(proc.arg_types[i]), i);
+          top_ += ");\n";
+          top_ += "    }\n";
+        }
       }
-    }
 
-    top_ += R"(  };
-};
-)";
+      top_ += "  };\n";
+    }
+    top_ += "};\n";
 
     bottom_ += std::format("static_assert(is_{0}<{0}::client<x23::"
                            "VacuousSendCall *>*, std::type_identity_t>);\n",

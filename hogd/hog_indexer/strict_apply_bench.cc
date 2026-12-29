@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "event.hh"
+#include "hogd/base/test_support/parallel_batch.h"
 #include "hogd/base/xdr_util.h"
 #include "hogd/crypto/crypto.h"
 #include "hogd/hog_indexer/db.h"

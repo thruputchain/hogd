@@ -144,7 +144,7 @@ protected:
   static std::unique_ptr<InvocationFrameTrace>
   start_frame(SystemCallHandler &handler)
   {
-    auto stashed = handler.start_frame(
+    return handler.start_frame(
         Invocation{
             .invoked_address = make_contract_address(0),
             .entrypoint = ContractEntrypointID{},
@@ -152,7 +152,6 @@ protected:
             .calldata = Calldata{},
         },
         std::to_underlying(InvokeFlag::None), ValidatedAuthTokens{});
-    return std::move(stashed).value();
   }
 
   static void
@@ -821,7 +820,6 @@ TEST_F(Rv32SyscallEntryBridgeTest, GetCalldataChargesForBytesCopied)
                                      .calldata = std::move(calldata)},
                           std::to_underlying(InvokeFlag::None),
                           ValidatedAuthTokens{});
-  ASSERT_TRUE(trace.has_value());
 
   // A guest buffer larger than the calldata, then the two outputs past it.
   constexpr uint32_t kGuestLen = 1536;
@@ -846,7 +844,7 @@ TEST_F(Rv32SyscallEntryBridgeTest, GetCalldataChargesForBytesCopied)
   EXPECT_EQ(get_calldata(kGuestLen),
             kSyscallBaseCost + GasCost::guest_buffer_copy(kCalldataLen));
 
-  finish_frame(handler, std::move(trace).value());
+  finish_frame(handler, std::move(trace));
 }
 
 TEST_F(Rv32SyscallEntryBridgeTest, OutOfGasDoesNotWriteBackGuestMemory)

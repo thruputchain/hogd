@@ -74,6 +74,8 @@ jobs:
 
       - name: Generate Rust Bindings
         run: |
+          # The runner's default toolchain has no rustfmt, which bindgen formats with.
+          rustup component add rustfmt
           cargo install --locked --version "$BINDGEN_CLI_VERSION" bindgen-cli
           mkdir -p release_artifacts
           hogd/test_ffi/run_bindgen.sh release_artifacts/bindings.rs
@@ -154,6 +156,8 @@ jobs:
 
       - name: Generate Rust Bindings
         run: |
+          # The runner's default toolchain has no rustfmt, which bindgen formats with.
+          rustup component add rustfmt
           cargo install --locked --version "$BINDGEN_CLI_VERSION" bindgen-cli
           mkdir -p release_artifacts
           hogd/test_ffi/run_bindgen.sh release_artifacts/bindings.rs

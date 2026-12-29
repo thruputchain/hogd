@@ -49,7 +49,7 @@ public:
     return SchedGatewayIntroOutcome::SchedGatewayIntroSuccess;
   }
 
-  x23::Async<SchedGatewaySubmitOutcomeBatch>
+  x23::Async<SchedGatewaySubmitBatchResult>
   schedgateway_submit_tx_batch(ParallelSignedTransactionBatch batch)
   {
     return coord_->submit_unvetted_with_outcomes(std::move(batch));
@@ -82,7 +82,7 @@ public:
 
   PendingTxCount schedgateway_pending_tx_count()
   {
-    // size() is the mempool runqueue + stranded count — the full
+    // size() is the mempool runqueue + stranded count: the full
     // "pending tx" view from the scheduler's perspective.
     return coord_->scheduler()->size();
   }

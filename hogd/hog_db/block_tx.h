@@ -15,6 +15,7 @@
 #include "hogd/crypto/crypto.h"
 #include "hogd/hog_db/background_commit_worker.h"
 #include "hogd/hog_db/change_set.h"
+#include "hogd/hog_db/contract_refcount.h"
 #include "hogd/hog_db/hog_db_dao.h"
 #include "hogd/hog_db/hog_types.h"
 #include "hogd/hog_db/item_change.h"
@@ -70,7 +71,8 @@ public:
 
   // commit applies the staged ChangeSet to the database.
   // Requires close() to have been called first.
-  HogDbStatus<void> commit(WorkerPool &pool = WorkerPool::get_default_pool());
+  HogDbStatus<void>
+  commit(WorkerPool &pool = WorkerPool::get_default_pool()) noexcept;
 
   // lock reserves the right to apply change to an item.
   // Lock returns the amount of storage tokens at least as large as what will
@@ -95,8 +97,15 @@ public:
   // returns the increase in committed storage cost.
   // Returns an error if the exclusive commit path reads a live DAO that was
   // mutated by a sibling block commit (stale block).
-  HogDbStatus<int128_t> commit_change(ItemLock &lock, const ItemKey &key,
-                                      ItemChange change);
+  // A deployment's first commit at its address appends its code hash to
+  // [refcount_bumps], which must then be non-null.
+  HogDbStatus<int128_t>
+  commit_change(ItemLock &lock, const ItemKey &key, ItemChange change,
+                std::vector<const SHA256Hash *> *refcount_bumps);
+
+  // Adds one to the block's refcount for code [hash]. noexcept because it runs
+  // after the transaction's other keys commit.
+  void bump_contract_refcount(const SHA256Hash &hash) noexcept;
 
   // Returns kStaleBlock if the credit cannot be admitted because a sibling
   // invalidated this block and published to the live balance.
@@ -120,7 +129,7 @@ public:
         WorkerPool &pool = WorkerPool::get_default_pool());
 
   // Test/benchmark only: stage changes without computing the hash.
-  // Do not use in production code — the db hash is required for consensus.
+  // Do not use in production code: the db hash is required for consensus.
   HogDbStatus<void> close_skip_hash_for_testing(
       WorkerPool &pool = WorkerPool::get_default_pool());
 
@@ -146,6 +155,11 @@ private:
     {
       return std::hash<ItemKey>{}(key);
     }
+    size_t operator()(const SHA256Hash &key) const
+    {
+      static SipHash24 hasher;
+      return hasher(std::as_bytes(std::span(key)));
+    }
   };
 
   HogDbDAO &db_;
@@ -156,6 +170,11 @@ private:
                 ValueDisposal::kSkipDestructors>
       addr_balance_locks_;
   ConcurrentMap<ItemKey, ItemLock, SipHash24Hasher> item_locks_;
+  // The refcounts that bump_contract_refcount moves, by code hash. Deploys are
+  // rare, so a small table.
+  ConcurrentMap<SHA256Hash, ContractRefcount, SipHash24Hasher,
+                ValueDisposal::kSkipDestructors>
+      contract_refcounts_{1024};
   BackgroundCommitWorker &background_commit_worker_;
   BlockHeight block_height_;
   std::optional<ChangeSet> changeset_;
@@ -188,5 +207,8 @@ static_assert(sizeof(ConcurrentMap<ItemKey, ItemLock>::value_bucket_t) <= 256);
 // addr_balance_locks_ never destroys the states a balance change installs.
 static_assert(std::is_trivially_destructible_v<BalanceLock>);
 static_assert(std::is_trivially_destructible_v<ExclusiveLock>);
+
+// contract_refcounts_ never destroys its refcounts either.
+static_assert(std::is_trivially_destructible_v<ContractRefcount>);
 
 } // namespace hogd

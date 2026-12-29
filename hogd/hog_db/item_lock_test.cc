@@ -108,11 +108,12 @@ make_base_auth_data(
   return base_auth_data;
 }
 
-AuthDataItem
-make_auth_data_change(
-    std::unordered_map<uint32_t, PublicKeyConfigOpt> const &public_keys)
+// An ItemLock snapshot of an auth row holding public_keys.
+std::pair<int128_t, ItemLockCacheData>
+make_auth_snapshot(std::unordered_map<uint32_t, PublicKeyConfigOpt> public_keys)
 {
-  return AuthDataItem(make_base_auth_data(public_keys));
+  return {0, ItemLockCacheData::from_auth_row(
+                 make_base_auth_data(std::move(public_keys)))};
 }
 
 // Helper to create a PublicKey
@@ -188,6 +189,15 @@ make_replay_cache_context()
 {
   static ItemKey replay_key = make_replay_cache_item_key(make_address(0));
   return LockContext(test_dao(), 0, replay_key, &kTestCostModel, nullptr);
+}
+
+// A deployment's first commit appends its code hash to [refcount_bumps].
+inline LockContext
+make_deploy_context(std::vector<const SHA256Hash *> &refcount_bumps)
+{
+  auto ctx = make_dummy_context();
+  ctx.refcount_bumps = &refcount_bumps;
+  return ctx;
 }
 
 } // namespace
@@ -556,36 +566,11 @@ TEST(ItemLockTest, DeletionChangePermamentExclusiveRelease)
   EXPECT_EQ(lock.commit_change(first, make_dummy_context()), -100);
 }
 
-TEST(ItemLockTest, BaseDataConflict)
-{
-  // In practice, auth data will always have the base data be from the previous
-  // snapshot, so it will always be the same. Still, worth checking to make sure
-  // we don't have some bizarre errors there.
-  ItemLock lock(0);
-  auto first = ItemChange(make_auth_data_change({{0, make_test_pk_config(1)}}));
-  auto second =
-      ItemChange(make_auth_data_change({{1, make_test_pk_config(2)}}));
-
-  auto r1 = lock.try_atomic_change_lock(nullptr, &first, make_dummy_context());
-  ASSERT_TRUE(r1.has_value());
-  EXPECT_EQ(r1.value(), kTestCostModel.get_auth_data_cost(1));
-
-  auto r2 = lock.try_atomic_change_lock(nullptr, &second, make_dummy_context());
-  ASSERT_FALSE(r2.has_value());
-
-  ASSERT_FALSE(
-      lock.try_atomic_change_lock(&first, &second, make_dummy_context())
-          .has_value());
-
-  EXPECT_EQ(lock.commit_change(first, make_dummy_context()),
-            kTestCostModel.get_auth_data_cost(1));
-}
-
 TEST(ItemLockTest, AuthAddKey)
 {
-  ItemLock lock(0);
   // start with 1 initial key
-  auto first = make_auth_data_change({{0, make_test_pk_config(1)}});
+  ItemLock lock(make_auth_snapshot({{0, make_test_pk_config(1)}}));
+  AuthDataItem first;
   first.set_new_pk(1, make_test_pk_config(2));
   ItemChange first_change(std::move(first));
 
@@ -600,8 +585,8 @@ TEST(ItemLockTest, AuthAddKey)
 
 TEST(ItemLockTest, ChangeKey)
 {
-  ItemLock lock(0);
-  auto first = make_auth_data_change({{0, make_test_pk_config(1)}});
+  ItemLock lock(make_auth_snapshot({{0, make_test_pk_config(1)}}));
+  AuthDataItem first;
   first.set_new_pk(0, make_test_pk_config(2));
   ItemChange first_change(std::move(first));
 
@@ -616,8 +601,8 @@ TEST(ItemLockTest, ChangeKey)
 
 TEST(ItemLockTest, DISABLED_AuthAddKeyMultiple)
 {
-  ItemLock lock(0);
-  auto first = make_auth_data_change({{0, make_test_pk_config(1)}});
+  ItemLock lock(make_auth_snapshot({{0, make_test_pk_config(1)}}));
+  AuthDataItem first;
   first.set_new_pk(1, make_test_pk_config(2));
   ItemChange first_change(std::move(first));
 
@@ -652,10 +637,10 @@ TEST(ItemLockTest, DISABLED_MoveKeys)
   // This test starts with 1 initial key.  Each transaction deletes that key and
   // creates another key elsewhere.
   auto pk = make_test_pk_config(1);
-  ItemLock lock(0);
-  auto first = make_auth_data_change({{0, pk}});
-  auto second = make_auth_data_change({{0, pk}});
-  auto third = make_auth_data_change({{0, pk}});
+  ItemLock lock(make_auth_snapshot({{0, pk}}));
+  AuthDataItem first;
+  AuthDataItem second;
+  AuthDataItem third;
 
   first.set_new_pk(0, nullptr);
   second.set_new_pk(0, nullptr);
@@ -1746,14 +1731,14 @@ TEST(ItemLockTest, ExclusiveNNIntDowngradeToRegularRevalidates)
 TEST(ItemLockTest, ExclusiveDeployContractIsPricedAndBlocksPeers)
 {
   constexpr uint32_t kContractSize = 40;
-  const int128_t kDeployCost = kTestCostModel.get_deployment_cost(
-      make_deployed_hash(0xD0, kContractSize));
+  const auto deployed = make_deployed_hash(0xD0, kContractSize);
+  const int128_t kDeployCost = kTestCostModel.get_deployment_cost(deployed);
   // Guard the fixture rather than the code under test: a free deployment
   // would make the cost assertions below vacuous.
   ASSERT_GT(kDeployCost, 0);
 
   ItemLock lock(0);
-  auto exclusive = make_deploy_change(0xD0, kContractSize);
+  ItemChange exclusive = DeployedContractData(deployed);
   exclusive.set_permanent_exclusive();
 
   auto acquired =
@@ -1775,11 +1760,15 @@ TEST(ItemLockTest, ExclusiveDeployContractIsPricedAndBlocksPeers)
   }
 
   // Committing installs a real NewDeploymentLock and finalizes permanently.
-  auto committed = lock.commit_change(exclusive, make_dummy_context());
+  std::vector<const SHA256Hash *> refcount_bumps;
+  auto committed =
+      lock.commit_change(exclusive, make_deploy_context(refcount_bumps));
   ASSERT_TRUE(committed.has_value());
   EXPECT_EQ(committed.value(), kDeployCost);
   EXPECT_TRUE(lock.is_finalized());
   ASSERT_TRUE(lock.get_inner<NewDeploymentLock>() != nullptr);
+  ASSERT_EQ(refcount_bumps.size(), 1U);
+  EXPECT_EQ(*refcount_bumps[0], deployed.hash);
 
   // The permanent exclusive lock outlives the commit: nothing else in the
   // block may touch the key, not even an identical deploy.
@@ -1814,7 +1803,9 @@ TEST(ItemLockTest, ExclusiveDeployContractBlockedByExistingHolder)
   EXPECT_EQ(reason, DbConflictCode::ExclusiveLockDenied);
 
   // The refusal is a no-op: the original holder still commits normally.
-  auto committed = lock.commit_change(held, make_dummy_context());
+  std::vector<const SHA256Hash *> refcount_bumps;
+  auto committed =
+      lock.commit_change(held, make_deploy_context(refcount_bumps));
   ASSERT_TRUE(committed.has_value());
   EXPECT_TRUE(lock.is_finalized());
 }
@@ -1839,7 +1830,9 @@ TEST(ItemLockTest, ExclusiveDeployContractReportsRefundAgainstSnapshotCost)
   ASSERT_TRUE(acquired.has_value());
   EXPECT_EQ(acquired.value(), -5000);
 
-  auto committed = lock.commit_change(exclusive, make_dummy_context());
+  std::vector<const SHA256Hash *> refcount_bumps;
+  auto committed =
+      lock.commit_change(exclusive, make_deploy_context(refcount_bumps));
   ASSERT_TRUE(committed.has_value());
   EXPECT_EQ(committed.value(), -5000);
 }
@@ -2109,21 +2102,18 @@ TEST(ItemLockTest, ExclusiveCommitAllocationFailureLeavesLockUnpublished)
     ASSERT_TRUE(
         lock.try_atomic_change_lock(&deletion, &inserted, ctx).has_value());
 
-    HogDbStatus<int128_t> charged = HogDbError{HogDbCode::kInternal};
-    {
+    try {
       test::ScopedAllocationFailure fail_nth_allocation(nth);
-      charged = lock.commit_change(std::move(inserted), ctx);
-    }
-    if (charged.has_value()) {
+      auto charged = lock.commit_change(std::move(inserted), ctx);
       // The commit made fewer than nth+1 allocations: each has now failed
       // once.
+      ASSERT_TRUE(charged.has_value());
       EXPECT_TRUE(lock.is_finalized());
       EXPECT_EQ(charged.value(), kExclusiveCharge);
       break;
+    } catch (const std::bad_alloc &) {
+      faulted++;
     }
-    faulted++;
-    EXPECT_TRUE(charged.error() == HogDbError{HogDbCode::kInternal})
-        << "allocation " << nth << ": " << charged.error();
     ASSERT_FALSE(lock.is_finalized()) << "the commit failed at allocation "
                                       << nth << " and left the lock published";
   }

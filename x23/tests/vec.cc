@@ -58,6 +58,20 @@ TEST(VecBounds, MoveBetweenBounds)
   EXPECT_EQ(small, (Vec<int, 2>{1, 2}));
 }
 
+TEST(VecLifetime, DestructionReleasesMovedElements)
+{
+  auto value = std::make_shared<int>(42);
+  {
+    Vec<std::shared_ptr<int>> source;
+    source.reserve(8);
+    source.push_back(value);
+    source.push_back(value);
+    auto dest = std::move(source);
+    EXPECT_EQ(value.use_count(), 3);
+  }
+  EXPECT_EQ(value.use_count(), 1);
+}
+
 TEST(VecBounds, NarrowingConstructorPreservesSourceOnFailure)
 {
   Vec<int, 4> source{1, 2, 3};

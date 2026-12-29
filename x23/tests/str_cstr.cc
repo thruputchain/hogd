@@ -225,7 +225,7 @@ TEST(StrCstr, ReinterpretRoundTrip)
   check_cstr(s2, 5);
 }
 
-// Reinterpret from a Vec<uint8_t> that was never a string — the byte
+// Reinterpret from a Vec<uint8_t> that was never a string: the byte
 // at *b_.end has no reason to be '\0' unless terminate() is called.
 TEST(StrCstr, ReinterpretFromVecU8)
 {

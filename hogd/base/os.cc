@@ -13,7 +13,6 @@ extern "C" {
 }
 
 #include <cerrno>
-#include <exception>
 #include <optional>
 #include <string>
 #include <thread>
@@ -35,14 +34,14 @@ get_constrained_threadpool_size()
   auto threadpool_size = x23::get_debug_env("DEFAULT_THREADPOOL_SIZE");
   if (threadpool_size.empty())
     return std::nullopt;
-  try {
-    return std::stoi(threadpool_size);
-  } catch (const std::exception &e) {
+  auto size = parse_integer<size_t>(threadpool_size);
+  if (!size) {
     // cannot necessarily call error() here because the logging library may not
     // have been initialized yet
-    std::println("Failed to parse DEFAULT_THREADPOOL_SIZE: {}", e.what());
-    return std::nullopt;
+    std::println("Failed to parse DEFAULT_THREADPOOL_SIZE: {}",
+                 threadpool_size);
   }
+  return size;
 }
 } // namespace
 
@@ -76,21 +75,25 @@ read_process_stats()
     return stat.error();
 
   std::vector<std::string_view> values = split(*stat);
-  auto parse = [&values](int idx) {
-    return parse_integer<size_t>(values.at(idx)).value();
+  bool parsed = true;
+  auto parse = [&values, &parsed](size_t idx) {
+    std::optional<size_t> value;
+    if (idx < values.size())
+      value = parse_integer<size_t>(values[idx]);
+    parsed = parsed && value.has_value();
+    return value.value_or(0);
   };
-  try {
-    return ProcessStats{
-        .utime = parse(13),
-        .stime = parse(14),
-        .iotime = parse(41),
-        .vsize = parse(22),
-        .rss = parse(23),
-        .nthreads = parse(19),
-    };
-  } catch (const std::exception &e) {
+  ProcessStats stats{
+      .utime = parse(13),
+      .stime = parse(14),
+      .iotime = parse(41),
+      .vsize = parse(22),
+      .rss = parse(23),
+      .nthreads = parse(19),
+  };
+  if (!parsed)
     return Errno(EINVAL);
-  }
+  return stats;
 #else  // defined(__linux__)
   return Errno(ENOENT);
 #endif // defined(__linux__)

@@ -18,6 +18,7 @@
 #include <x23/nodestroy.h>
 #include <x23/threadpool.h>
 
+#include "hogd/base/bits.h"
 #include "hogd/base/cleanup.h"
 #include "hogd/base/compiler.h"
 #include "hogd/base/coropoll.h"
@@ -283,6 +284,25 @@ public:
                                   std::forward<Args>(args)...);
   }
 
+  // Submits n_jobs jobs to scope, each running f on the entries of an equal
+  // share of the buckets. f and the map must outlive the jobs, and nothing may
+  // insert until they finish.
+  template<typename Func>
+  requires std::invocable<Func &, std::pair<const KeyType &, Value &>>
+  void submit_for_each(WorkerPool::JobScope &scope, Func &f, size_t n_jobs)
+  {
+    assert(!cleared_);
+    const size_t width = divide_up(buckets_.size(), n_jobs);
+    for (size_t begin = 0; begin < buckets_.size(); begin += width) {
+      const size_t end = std::min(begin + width, buckets_.size());
+      scope.submit([this, &f, begin, end] {
+        for (size_t i = begin; i < end; ++i) {
+          value_bucket_t::for_each(&buckets_[i], f);
+        }
+      });
+    }
+  }
+
   template<typename Func>
   requires std::invocable<Func, std::pair<const KeyType &, Value &>>
   void for_each_parallel(Func f, size_t width = 1024,
@@ -349,17 +369,9 @@ public:
     cleared_ = true;
   }
 
-  // Like for_each_parallel but computes width to produce roughly
+  // Like for_each_parallel_destructive but computes width to produce roughly
   // worker_count() jobs, avoiding excessive dispatch overhead when
   // scanning the full bucket array.
-  template<typename Func>
-  requires std::invocable<Func, std::pair<const KeyType &, Value &>>
-  void for_each_parallel_among_workers(
-      Func f, WorkerPool &pool = WorkerPool::get_default_pool())
-  {
-    for_each_parallel(std::move(f), worker_width(pool), pool);
-  }
-
   template<typename Func>
   requires std::invocable<Func, std::pair<const KeyType &, Value &>>
   void for_each_parallel_destructive_among_workers(

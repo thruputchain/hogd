@@ -8,7 +8,7 @@ add_library(item_objects OBJECT
 target_link_libraries(item_objects hogd_interface)
 target_include_directories(item_objects PRIVATE ${CMAKE_BINARY_DIR})
 
-# Standalone item tests — no syscall handlers, WASM runtimes, or precompiles
+# Standalone item tests: no syscall handlers, WASM runtimes, or precompiles
 add_library(item_test_objects OBJECT
   contract_load_key_test.cc
   db_connection_map_test.cc

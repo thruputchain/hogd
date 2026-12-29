@@ -42,7 +42,6 @@
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <format>
@@ -89,6 +88,12 @@ struct XdrLengthError : XdrException {
 };
 
 namespace detail {
+
+#ifdef __cpp_exceptions
+#define X23_THROW_OR_ABORT(...) throw __VA_ARGS__
+#else
+#define X23_THROW_OR_ABORT(...) ::x23::panic("{}", (__VA_ARGS__).what())
+#endif
 
 // We'd like to use the same allocator for types with the same size
 // and alignment requirements, so that, for instance, we can
@@ -345,12 +350,16 @@ public:
   template<std::ranges::range R>
   constexpr Vec(std::from_range_t /*unused*/, R &&r)
   {
+#ifdef __cpp_exceptions
     try {
+#endif
       append_range(std::forward<R>(r));
+#ifdef __cpp_exceptions
     } catch (...) {
       realloc(0);
       throw;
     }
+#endif
   }
 
   // Note we deduce the type of a because it really has to match
@@ -364,7 +373,19 @@ public:
     terminate();
   }
 
-  constexpr ~Vec() { realloc(0); }
+  constexpr ~Vec()
+  {
+    if consteval {
+      realloc(0);
+    }
+    else {
+      if (b_.begin) {
+        std::destroy(b_.begin, b_.end);
+        a_.deallocate(reinterpret_cast<allocator_type::value_type *>(b_.begin),
+                      capacity() + ExtraAlloc);
+      }
+    }
+  }
 
   constexpr Vec &operator=(Vec &&other) noexcept
   {
@@ -446,8 +467,9 @@ public:
   constexpr decltype(auto) at(this auto &&self, size_type i)
   {
     if (i >= self.size())
-      throw std::out_of_range(std::format("at({}) exceeds size {} in {} Vec", i,
-                                          self.size(), tname()));
+      X23_THROW_OR_ABORT(
+          std::out_of_range(std::format("at({}) exceeds size {} in {} Vec", i,
+                                        self.size(), tname())));
     return (self.data()[i]);
   }
   constexpr decltype(auto) operator[](this auto &&self, size_type i) noexcept
@@ -617,9 +639,10 @@ public:
     size_type rsz = std::ranges::size(rg);
     size_type nsz = size() + rsz;
     if (nsz < rsz) [[unlikely]]
-      throw XdrLengthError{std::format("Cannot append_range {} elements in "
-                                       "Vec<{}, {}> of size {}",
-                                       rsz, tname(), max_size(), size())};
+      X23_THROW_OR_ABORT(
+          XdrLengthError{std::format("Cannot append_range {} elements in "
+                                     "Vec<{}, {}> of size {}",
+                                     rsz, tname(), max_size(), size())});
     // In case we are appending ourselves, reserve space first, then
     // reacquire iterators that may have been invalidated.
     reserve(nsz);
@@ -748,7 +771,7 @@ protected:
   // Pointer subtraction on null ptrs is well-defined: [expr.add]/5.1
   constexpr void ensure(size_type n = 1)
   {
-    if (size_type(b_.bufend - b_.end) >= n + kExtraAlloc)
+    if (size_type(b_.bufend - b_.end) >= n + kExtraAlloc) [[likely]]
       return;
     size_type old_cap = capacity();
     size_type new_cap = std::max(size() + n, std::min(2 * old_cap, max_size()));
@@ -863,8 +886,9 @@ protected:
   constexpr void check_size(size_type n)
   {
     if (n > max_size()) [[unlikely]]
-      throw XdrLengthError{std::format("{} exceeds max size in Vec<{}, {}>", n,
-                                       tname(), max_size())};
+      X23_THROW_OR_ABORT(
+          XdrLengthError{std::format("{} exceeds max size in Vec<{}, {}>", n,
+                                     tname(), max_size())});
   }
 };
 

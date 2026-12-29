@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <expected>
 #include <filesystem>
 #include <optional>
 #include <string>
@@ -35,6 +36,9 @@ struct HostedBootstrapGeneratorConfig {
       .storage_tokens = 1'000'000'000,
   };
   std::optional<HostedFaucetConfig> faucet;
+
+  std::expected<void, std::string>
+  write_coordinator_genesis(std::filesystem::path const &path) const;
 };
 
 struct HostedBootstrapArtifact {
@@ -46,10 +50,10 @@ struct HostedBootstrapArtifact {
   std::string metadata_json;
 };
 
-HostedBootstrapArtifact
+std::expected<HostedBootstrapArtifact, std::string>
 build_hosted_bootstrap_artifact(HostedBootstrapGeneratorConfig const &config);
 
-void
+std::expected<void, std::string>
 write_hosted_bootstrap_artifact(HostedBootstrapGeneratorConfig const &config,
                                 std::filesystem::path const &genesis_out,
                                 std::filesystem::path const &metadata_out);

@@ -209,8 +209,8 @@ TEST_F(RCQObservationByValueTest, PeekObservationSwappedToAnotherInsertedValue)
   EXPECT_EQ(observed_values, (std::vector<uint8_t>{20}))
       << "known anomaly: validation replays the proposer-supplied observation "
          "for a peek, not the live index value (issue #2381)";
-  ASSERT_NO_THROW(
-      advance_block(BlockExecutionMode::kBlockExecutionModeValidation))
+  ASSERT_TRUE(
+      try_advance_block(BlockExecutionMode::kBlockExecutionModeValidation))
       << "value-based reconciliation accepts the swapped observation because "
          "{20} was inserted in the same block";
 
@@ -229,7 +229,7 @@ TEST_F(RCQObservationByValueTest, PeekObservationSwappedToAnotherInsertedValue)
 // closes: {20} was inserted in the same block, and value-based accounting
 // treats the consume of {20} as matched.
 //
-// WAI: same reasoning as the peek case — a different proposer could order the
+// WAI: same reasoning as the peek case; a different proposer could order the
 // inserts differently, making cursor index 0 yield {20} honestly.
 TEST_F(RCQObservationByValueTest,
        DestructiveConsumeSwappedToAnotherInsertedValue)
@@ -327,8 +327,8 @@ TEST_F(RCQObservationByValueTest,
   EXPECT_EQ(consumed_values, (std::vector<uint8_t>{20}))
       << "known anomaly: validation replays the proposer-supplied observation "
          "for a destructive consume, not the live index value (issue #2382)";
-  ASSERT_NO_THROW(
-      advance_block(BlockExecutionMode::kBlockExecutionModeValidation))
+  ASSERT_TRUE(
+      try_advance_block(BlockExecutionMode::kBlockExecutionModeValidation))
       << "value-based reconciliation accepts the swapped consume because "
          "{20} was inserted in the same block";
 
@@ -347,7 +347,7 @@ TEST_F(RCQObservationByValueTest,
 // the later self-insert satisfies the observation in value-based accounting.
 //
 // WAI: the RCQ invariant only requires that the observed value is inserted
-// *somewhere in the block* by a committing TX — it does not require temporal
+// *somewhere in the block* by a committing TX; it does not require temporal
 // ordering.  The observer and inserter can be the same transaction.
 TEST_F(RCQObservationByValueTest, ForgedPeekSatisfiedByLaterSelfInsert)
 {
@@ -424,8 +424,8 @@ TEST_F(RCQObservationByValueTest, ForgedPeekSatisfiedByLaterSelfInsert)
   EXPECT_EQ(handler.try_commit_transaction()(), ExecResult::ExecResultOK)
       << "known anomaly: the later self-insert satisfies the earlier "
          "observation in value-based accounting (issue #2359)";
-  ASSERT_NO_THROW(
-      advance_block(BlockExecutionMode::kBlockExecutionModeValidation));
+  ASSERT_TRUE(
+      try_advance_block(BlockExecutionMode::kBlockExecutionModeValidation));
 
   auto marker =
       lookup_storage_item_from_db(make_contract_data_addrkey(kAddr, "marker"));
@@ -440,7 +440,7 @@ TEST_F(RCQObservationByValueTest, ForgedPeekSatisfiedByLaterSelfInsert)
 // TX_B, which executes after TX_A, inserts {42}.  The block closes because
 // {42} was inserted by a committing TX in the same block.
 //
-// WAI: the RCQ invariant does not require linearizability — the observation
+// WAI: the RCQ invariant does not require linearizability; the observation
 // only needs a matching insert somewhere in the block, regardless of
 // transaction execution order.
 TEST_F(RCQObservationByValueTest, ObserverSeesLaterInserterEntry)
@@ -531,8 +531,8 @@ TEST_F(RCQObservationByValueTest, ObserverSeesLaterInserterEntry)
     ASSERT_EQ(hb.try_commit_transaction()(), ExecResult::ExecResultOK);
   }
 
-  ASSERT_NO_THROW(
-      advance_block(BlockExecutionMode::kBlockExecutionModeValidation))
+  ASSERT_TRUE(
+      try_advance_block(BlockExecutionMode::kBlockExecutionModeValidation))
       << "block closes because {42} was inserted by a committing TX, even "
          "though the insert happened after the observation";
 

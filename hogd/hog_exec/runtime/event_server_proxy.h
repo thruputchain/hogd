@@ -9,6 +9,7 @@
 #include "hogd/base/rpc_message_size.h"
 #include "hogd/base/types.h"
 #include "hogd/hog_exec/common/status.h"
+#include "outbound_queue.hh"
 #include "rpc_types.hh"
 #include "sched_event.hh"
 #include "transaction.hh"
@@ -16,6 +17,7 @@
 #include "x23/cpumap.h"
 #include "x23/format.h"
 #include "x23/rpc.h"
+#include "x23/serialize.h"
 #include "x23/sockio.h"
 #include "x23/srpc.h"
 
@@ -44,10 +46,13 @@ public:
   [[nodiscard]] x23::Async<SystemStatus<void>> open_block(BlockID block_id);
   [[nodiscard]] x23::Async<SystemStatus<void>> close_block(BlockID block_id);
 
+  // [outbound_messages] are the transaction's OutboundQueueInserts that were
+  // not discarded, which go to the event server with its events.
   [[nodiscard]] x23::Async<SystemStatus<void>>
   emit_event(BlockID block_id, TransactionID tx_id,
              TxEventLog const &tx_event_log,
-             ProposedTransaction const &proposed_tx);
+             ProposedTransaction const &proposed_tx,
+             OutboundMessageBatch const &outbound_messages);
 
   // Best-effort report that [tx_hash] was excluded from the proposal (a 2pc
   // conflict or a refused attachment). Sends detached; never fails.
@@ -55,12 +60,13 @@ public:
                                   TxFailureDiagnostic diag);
 
 private:
-  // Maps an event server RPC reply: a bad block id abandons, anything else
-  // that isn't kRPCNone is unrecoverable. Logs failures under [method].
-  static SystemStatus<void> rpc_status(char const *method, RPCError r);
+  // Maps an event server RPC reply: a bad block id abandons, any other failure
+  // is unrecoverable. Logs failures under [method].
+  static SystemStatus<void> rpc_status(char const *method,
+                                       x23::XdrStatus<RPCError> reply);
 
-  using client_t =
-      EventExecutor1::client<x23::RpcMulticlient<x23::RpcLogger>::ClientRef>;
+  using client_t = EventExecutor1::try_client<
+      x23::RpcMulticlient<x23::RpcLogger>::ClientRef>;
   client_t client_;
 };
 
@@ -81,7 +87,8 @@ public:
 
   [[nodiscard]] x23::Async<SystemStatus<void>>
   emit_events(TxEventLog const &tx_event_log,
-              ProposedTransaction const &proposed_tx);
+              ProposedTransaction const &proposed_tx,
+              OutboundMessageBatch const &outbound_messages);
 
   // See EventServerProxy::report_tx_failure.
   void report_tx_failure(TransactionHash tx_hash,

@@ -16,7 +16,7 @@
 namespace hogd {
 
 SyscallInnerResult
-syscall_U256Sqrt_inner(SystemCallHandler &syscall_handler,
+syscall_U256Sqrt_inner(SystemCallHandler *syscall_handler,
                        WrappedGasAmount remaining_gas,
                        const U256Le &input_value, uint128_t &output_root)
 {
@@ -29,7 +29,9 @@ syscall_U256Sqrt_inner(SystemCallHandler &syscall_handler,
   }
   output_root = limbs_to_u128(limbs_isqrt(limbs_from_le_bytes(input_value)));
   if (auto *trace_data =
-          syscall_handler.get_syscall_trace_data<SyscallNo::kU256Sqrt>()) {
+          syscall_handler
+              ? syscall_handler->get_syscall_trace_data<SyscallNo::kU256Sqrt>()
+              : nullptr) {
     trace_data->outputs.emplace(
         SyscallU256SqrtOutputs{.root = to_xdr(output_root)});
   }
@@ -43,7 +45,7 @@ syscall_U256Sqrt_inner(SystemCallHandler &syscall_handler,
 // arithmetic as U256Sqrt's is.
 
 SyscallInnerResult
-syscall_U256MulDivRem_inner(SystemCallHandler &syscall_handler,
+syscall_U256MulDivRem_inner(SystemCallHandler *syscall_handler,
                             WrappedGasAmount remaining_gas,
                             const U256Le &input_a, const U256Le &input_b,
                             const U256Le &input_divisor,
@@ -69,7 +71,10 @@ syscall_U256MulDivRem_inner(SystemCallHandler &syscall_handler,
   output_quotient_hi = limbs_to_le_bytes(result.quotient_hi);
   output_remainder = limbs_to_le_bytes(result.remainder);
   if (auto *trace_data =
-          syscall_handler.get_syscall_trace_data<SyscallNo::kU256MulDivRem>()) {
+          syscall_handler
+              ? syscall_handler
+                    ->get_syscall_trace_data<SyscallNo::kU256MulDivRem>()
+              : nullptr) {
     trace_data->outputs.emplace(
         SyscallU256MulDivRemOutputs{.quotient_lo = output_quotient_lo,
                                     .quotient_hi = output_quotient_hi,
@@ -79,7 +84,7 @@ syscall_U256MulDivRem_inner(SystemCallHandler &syscall_handler,
 }
 
 SyscallInnerResult
-syscall_U128MulDivRem_inner(SystemCallHandler &syscall_handler,
+syscall_U128MulDivRem_inner(SystemCallHandler *syscall_handler,
                             WrappedGasAmount remaining_gas,
                             const uint128_t &input_a, const uint128_t &input_b,
                             const uint128_t &input_divisor,
@@ -105,7 +110,10 @@ syscall_U128MulDivRem_inner(SystemCallHandler &syscall_handler,
   output_quotient_hi = limbs_to_u128(result.quotient_hi);
   output_remainder = limbs_to_u128(result.remainder);
   if (auto *trace_data =
-          syscall_handler.get_syscall_trace_data<SyscallNo::kU128MulDivRem>()) {
+          syscall_handler
+              ? syscall_handler
+                    ->get_syscall_trace_data<SyscallNo::kU128MulDivRem>()
+              : nullptr) {
     trace_data->outputs.emplace(
         SyscallU128MulDivRemOutputs{.quotient_lo = to_xdr(output_quotient_lo),
                                     .quotient_hi = to_xdr(output_quotient_hi),

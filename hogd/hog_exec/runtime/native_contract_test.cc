@@ -1017,7 +1017,7 @@ TEST_F(NativeContractTest, ManualRevertTryInvokeDoesNotProbeLocks)
   banned_full_key.contract_data_key() = kBannedDataKey;
   AddressAndKey banned_addrkey{.address = kAddrChild, .key = banned_full_key};
 
-  // Ban the child's key in the subtransaction path — any lock probe touching
+  // Ban the child's key in the subtransaction path: any lock probe touching
   // this key will return kRPCUnrecoverable.
   snapshot_server_->impl()->setup_ban_subtransaction_key(banned_addrkey);
 

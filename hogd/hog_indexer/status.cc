@@ -32,6 +32,8 @@ IndexerErrorCategory::message(int code) const
     return "Invalid history cursor";
   case kHistoryUnavailable:
     return "Continuation history is unavailable";
+  case kQueryNotSupported:
+    return "Block queries require rebuilding this index";
   }
   return "Unknown code: " + std::to_string(code);
 }

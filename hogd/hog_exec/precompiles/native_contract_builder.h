@@ -287,7 +287,7 @@ public:
         // error, trailing bytes) or a forwarded auth-handle count that does
         // not match the method's SignedToken arguments aborts the frame with
         // LibraryExn::Handling(DecodingArgs), byte-identical to an RV32
-        // contract's wrapper — not a plain frame fault. See
+        // contract's wrapper, not a plain frame fault. See
         // default_wallet_parity_test.cc's malformed-calldata cases.
         auto decoding_args_abort = [&ctx]() -> InvokeStatus<void> {
           LibraryExn exn(LibraryExn::kLibraryExnHandling);
