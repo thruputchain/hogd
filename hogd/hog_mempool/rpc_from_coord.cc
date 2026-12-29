@@ -16,7 +16,6 @@
 #include <memory>
 #include <optional>
 #include <span>
-#include <stdexcept>
 #include <string>
 #include <unordered_set>
 #include <utility>
@@ -189,17 +188,13 @@ merge_dag_deps(x23::DagDeps a, const x23::DagDeps &b)
   return a;
 }
 
-// clang tidy complains if the body of [x23::Defer()] can throw an exception, so
-// we wrap the body in this try/catch block.
+// Runs the body of an [x23::Defer] that records metrics.
 template<typename F>
 void
+// NOLINTNEXTLINE(bugprone-exception-escape)
 record_metric_cleanup(F &&f) noexcept
 {
-  try {
-    std::forward<F>(f)();
-  } catch (...) {
-    std::terminate();
-  }
+  std::forward<F>(f)();
 }
 
 SchedGatewaySubmitOutcome
@@ -529,10 +524,7 @@ MempoolCoordinatorRpc::submit_unvetted(ParallelSignedTransactionBatch batch)
         // Auth is a trusted component and must return exactly one result per
         // submitted transaction; otherwise we cannot attribute auth results to
         // transactions and must not admit the batch.
-        if (auth_ret.size() != txs->size()) {
-          throw std::runtime_error(
-              "authentication returned the wrong number of outcomes");
-        }
+        CHECK_EQ(auth_ret.size(), txs->size());
         SignedTransactionBatch authenticated_txs;
         x23::Vec<size_t> authenticated_indices;
         TransactionHashBatch authenticated_hashes;
@@ -927,27 +919,10 @@ MempoolCoordinatorRpc::commit_snapshot(BlockID block_id, ConsensusValue value)
 x23::Async<void>
 MempoolCoordinatorRpc::finish_block(BlockID block_id, size_t executor_idx)
 {
-  if (finish_executor_started_test_hook_) {
-    co_await default_threadpool().bg();
-    finish_executor_started_test_hook_(block_id, executor_idx);
-  }
   auto r = co_await one_client_per_executor()[executor_idx]
                .executorsched_finish_block(block_id);
   CHECK_EQ(r, ExecResult::ExecResultOK);
   co_return;
-}
-
-x23::Async<void>
-MempoolCoordinatorRpc::finish_all_executors(BlockID block_id)
-{
-  // Best-effort cleanup helper used when we need to shut down/finish a block
-  // across all executor clients in a uniform way.
-  x23::Vec<x23::Async<void>> handles;
-  handles.reserve(one_client_per_executor().size());
-  for (size_t i = 0; i < one_client_per_executor().size(); i++) {
-    handles.push_back(finish_block(block_id, /*executor_idx=*/i));
-  }
-  co_await AsyncJoin::all(handles);
 }
 
 x23::Vec<x23::DagNode<void>>
@@ -1842,14 +1817,8 @@ MempoolCoordinatorRpc::schedulercoord_propose_block(BlockID parent_id,
     event_cleanup.disarm();
   }
   for (const x23::DagFailure &failure : nomination_dag.cleanup_failures()) {
-    try {
-      std::rethrow_exception(failure.exception);
-    } catch (const std::exception &e) {
-      error("scheduler proposal cleanup '{}' failed: {}", failure.node,
-            e.what());
-    } catch (...) {
-      error("scheduler proposal cleanup '{}' failed", failure.node);
-    }
+    error("scheduler proposal cleanup '{}' failed: {}", failure.node,
+          failure.message());
   }
   if (!nomination_dag.ok() && nomination_dag.failure().exception) {
     std::rethrow_exception(nomination_dag.failure().exception);
@@ -2645,13 +2614,9 @@ MempoolCoordinatorRpc::schedulercoord_commit_block(
     co_return SchedulerCommitOutcome::SchedulerConcurrentCommit;
   }
 
-  x23::Defer reopen_validation_gate([this]() noexcept {
-    try {
-      open_validation_gate();
-    } catch (...) {
-      std::terminate();
-    }
-  });
+  // NOLINTNEXTLINE(bugprone-exception-escape)
+  x23::Defer reopen_validation_gate(
+      [this]() noexcept { open_validation_gate(); });
 
   // The tip committed again under the value it committed with is a retry of a
   // commit whose answer the coordinator did not see: it is done. The closed
@@ -2685,23 +2650,8 @@ MempoolCoordinatorRpc::schedulercoord_commit_block(
   x23::DagCleanup fatal_commit_cleanup = commit_dag.cleanup(
       "fail internal commit error", [&]() -> x23::Async<void> {
         const x23::DagFailure failure = commit_dag.failure();
-        // [failure.exception] is an [std::exception_ptr] which is an opaque
-        // type, so we throw it and then catch it below so that we can log
-        // details about the exception.
-        try {
-          if (failure.exception) {
-            std::rethrow_exception(failure.exception);
-          }
-          error("internal block {} commit failure in DAG node '{}'", block_id,
-                failure.node);
-        } catch (const std::exception &e) {
-          error("internal block {} commit failure in DAG node '{}': {}",
-                block_id, failure.node, e.what());
-        } catch (...) {
-          error("internal block {} commit failure in DAG node '{}': unknown "
-                "exception",
-                block_id, failure.node);
-        }
+        error("internal block {} commit failure in DAG node '{}': {}", block_id,
+              failure.node, failure.message());
         CHECK(false);
         co_return;
       });

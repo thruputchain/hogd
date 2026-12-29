@@ -4,7 +4,6 @@
 #include <chrono>
 #include <cstdint>
 #include <cstring>
-#include <exception>
 #include <format>
 #include <future>
 #include <gtest/gtest.h>
@@ -1080,49 +1079,6 @@ TEST(Mempool, DisconnectReleasesAuthDataCallbackWaitingForEarlierHeight)
   later_thread.join();
   EXPECT_EQ(coord.auth_data_height(), tip);
   coord.set_auth_data_wait_test_hook({});
-}
-
-TEST(Mempool, ExecutorCleanupRethrowsFinishException)
-{
-  MempoolTestInfra server;
-  constexpr BlockID kBlock = std::numeric_limits<BlockID>::max() - 6;
-  std::atomic_size_t started{0};
-  server.mempool_coord_rpc().set_finish_executor_started_test_hook(
-      [&](BlockID block_id, size_t /*executor_idx*/) {
-        EXPECT_EQ(block_id, kBlock);
-        started.fetch_add(1, std::memory_order_relaxed);
-        throw std::runtime_error("executor cleanup failure");
-      });
-
-  // Run the cleanup on an explicit thread rather than std::async: libc++
-  // detaches the std::async worker, so future::get() can return while the
-  // worker is still tearing down coroutine frames that hold references to the
-  // rethrown exception. That teardown frees the exception's what() buffer via
-  // libc++abi's (TSAN-uninstrumented) refcounting, which TSAN reports as a
-  // race against the EXPECT_STREQ below. Joining the thread before inspecting
-  // the exception makes the ordering explicit.
-  std::promise<void> cleanup_result;
-  std::future<void> cleanup = cleanup_result.get_future();
-  std::thread cleanup_thread([&] {
-    try {
-      server.mempool_coord_rpc().test_finish_all_executors(kBlock)();
-      cleanup_result.set_value();
-    } catch (...) {
-      cleanup_result.set_exception(std::current_exception());
-    }
-  });
-  cleanup_thread.join();
-  bool caught_exception = false;
-  try {
-    cleanup.get();
-  } catch (const std::runtime_error &e) {
-    caught_exception = true;
-    EXPECT_STREQ(e.what(), "executor cleanup failure");
-  }
-  EXPECT_TRUE(caught_exception);
-  // One finish per executor, and this stack registers one executor.
-  EXPECT_EQ(started.load(std::memory_order_relaxed), 1U);
-  server.mempool_coord_rpc().set_finish_executor_started_test_hook({});
 }
 
 // TODO(jhumphri): Update this test once we implement authentication and
