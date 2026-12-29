@@ -65,7 +65,17 @@ AuthLock::changes_auth_data() const
   if (!row_exists_) {
     return writes_row();
   }
-  return build_result(base_auth_data_.last_written_height) != base_auth_data_;
+  if (required_weight_change_.has_value() &&
+      *required_weight_change_ != base_auth_data_.required_weight) {
+    return true;
+  }
+  for (size_t i = 0; i < kMaxSigners; ++i) {
+    if (pk_changes_[i].has_value() &&
+        *pk_changes_[i] != base_auth_data_.public_keys[i]) {
+      return true;
+    }
+  }
+  return false;
 }
 
 int128_t
