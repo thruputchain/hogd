@@ -78,12 +78,10 @@ public:
   // Returns an error if the exclusive commit path re-validates against a
   // live DAO that was mutated by a sibling block commit.
   //
-  // noexcept: an allocation failure mid-commit can leave the lock partially
-  // mutated (see issue #2266).  Such failures are caught internally and
-  // surfaced as kInternal so the caller halts the node rather than acting on a
-  // half-committed lock; nothing is allowed to escape.
+  // An exception can leave the lock partially mutated (see issue #2266), so the
+  // caller must not let one escape.
   HogDbStatus<int128_t> commit_change(ItemChange change,
-                                      const LockContext &ctx) noexcept;
+                                      const LockContext &ctx);
 
   // Credits [delta] to the committed value of a balance: a storage refund.
   //

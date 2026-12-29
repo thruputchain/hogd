@@ -2126,21 +2126,18 @@ TEST(ItemLockTest, ExclusiveCommitAllocationFailureLeavesLockUnpublished)
     ASSERT_TRUE(
         lock.try_atomic_change_lock(&deletion, &inserted, ctx).has_value());
 
-    HogDbStatus<int128_t> charged = HogDbError{HogDbCode::kInternal};
-    {
+    try {
       test::ScopedAllocationFailure fail_nth_allocation(nth);
-      charged = lock.commit_change(std::move(inserted), ctx);
-    }
-    if (charged.has_value()) {
+      auto charged = lock.commit_change(std::move(inserted), ctx);
       // The commit made fewer than nth+1 allocations: each has now failed
       // once.
+      ASSERT_TRUE(charged.has_value());
       EXPECT_TRUE(lock.is_finalized());
       EXPECT_EQ(charged.value(), kExclusiveCharge);
       break;
+    } catch (const std::bad_alloc &) {
+      faulted++;
     }
-    faulted++;
-    EXPECT_TRUE(charged.error() == HogDbError{HogDbCode::kInternal})
-        << "allocation " << nth << ": " << charged.error();
     ASSERT_FALSE(lock.is_finalized()) << "the commit failed at allocation "
                                       << nth << " and left the lock published";
   }
