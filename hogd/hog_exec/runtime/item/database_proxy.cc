@@ -112,12 +112,11 @@ DatabaseProxy::DatabaseProxy(DatabaseIdentifier db_identifier,
   : client_([&] -> client_t {
       if (std::holds_alternative<LocalMockDB>(db_identifier)) {
         auto mock_db = std::get<LocalMockDB>(db_identifier);
-        return client_t{
-            make_rpc_multiclient<DatabaseToExecutorInterfaceV1>(
-                x23::HostPort{"localhost",
-                              x23::uformat("{}", mock_db.read_port_number_)},
-                false, *x23::single_bucket_map, max_message_size)
-                .__send_call};
+        return connect_rpc_multiclient(
+                   x23::HostPort{"localhost",
+                                 x23::uformat("{}", mock_db.read_port_number_)},
+                   false, *x23::single_bucket_map, max_message_size)
+            ->try_client<DatabaseToExecutorInterfaceV1>();
         // Uses just one client for local mock testing.
         // This avoids fd ulimit issues in sdk tests
       }
@@ -138,9 +137,9 @@ DatabaseProxy::DatabaseProxy(DatabaseIdentifier db_identifier,
              "{})",
              conn_map.nbuckets(), x23::llc_map->nbuckets(),
              x23::core_map->nbuckets());
-        return client_t{make_rpc_multiclient<DatabaseToExecutorInterfaceV1>(
-                            hostport, false, conn_map, max_message_size)
-                            .__send_call};
+        return connect_rpc_multiclient(hostport, false, conn_map,
+                                       max_message_size)
+            ->try_client<DatabaseToExecutorInterfaceV1>();
       }
       panic("unimplemented");
     }())

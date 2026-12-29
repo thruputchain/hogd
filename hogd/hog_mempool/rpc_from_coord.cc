@@ -318,12 +318,11 @@ MempoolCoordinatorRpc::schedulercoord_submit_unvetted(
         "submit_unvetted rejected txs as the mempool has too many pending txs");
     co_return;
   }
-  co_await submit_unvetted(std::move(batch),
-                           /*malformed_is_protocol_error=*/false);
+  co_await submit_unvetted(std::move(batch));
   co_return;
 }
 
-x23::Async<SchedGatewaySubmitOutcomeBatch>
+x23::Async<SchedGatewaySubmitBatchResult>
 MempoolCoordinatorRpc::submit_unvetted_with_outcomes(
     ParallelSignedTransactionBatch batch)
 {
@@ -338,8 +337,7 @@ MempoolCoordinatorRpc::submit_unvetted_with_outcomes(
           elapsed);
     });
   });
-  co_return co_await submit_unvetted(std::move(batch),
-                                     /*malformed_is_protocol_error=*/true);
+  co_return co_await submit_unvetted(std::move(batch));
 }
 
 namespace {
@@ -479,12 +477,12 @@ MempoolCoordinatorRpc::verify_submission(const SignedTransactionBatch &txs,
   }
 }
 
-x23::Async<SchedGatewaySubmitOutcomeBatch>
-MempoolCoordinatorRpc::submit_unvetted(ParallelSignedTransactionBatch batch,
-                                       bool malformed_is_protocol_error)
+x23::Async<SchedGatewaySubmitBatchResult>
+MempoolCoordinatorRpc::submit_unvetted(ParallelSignedTransactionBatch batch)
 {
   auto txs = std::make_shared<SignedTransactionBatch>();
   auto original_indices = std::make_shared<x23::Vec<size_t>>();
+  bool malformed = false;
   auto outcomes = std::make_shared<SchedGatewaySubmitOutcomeBatch>();
   auto tx_hashes = std::make_shared<TransactionHashBatch>();
   auto signed_tx_hashes = std::make_shared<SignedTransactionHashBatch>();
@@ -501,9 +499,7 @@ MempoolCoordinatorRpc::submit_unvetted(ParallelSignedTransactionBatch batch,
           MempoolMetrics::instance()
               .rejected_malformed_unvetted_rpc_count.increment();
           info("submit_unvetted rejected malformed transaction batch");
-          if (malformed_is_protocol_error) {
-            throw std::runtime_error("malformed unvetted transaction batch");
-          }
+          malformed = true;
           submit_dag.fail(x23::DagFailureKind::Cancelled, "decode batch");
           co_return;
         }
@@ -748,7 +744,14 @@ MempoolCoordinatorRpc::submit_unvetted(ParallelSignedTransactionBatch batch,
     std::ofstream graph_dot(dot_path, std::ios::out | std::ios::trunc);
     graph_dot << submit_dag.dot();
   }
-  co_return std::move(*outcomes);
+  if (malformed) {
+    co_return SchedGatewaySubmitBatchResult(
+        SchedGatewaySubmitBatchOutcome::SchedGatewaySubmitBatchMalformed);
+  }
+  SchedGatewaySubmitBatchResult result(
+      SchedGatewaySubmitBatchOutcome::SchedGatewaySubmitBatchOK);
+  result.outcomes() = std::move(*outcomes);
+  co_return result;
 }
 
 x23::Async<void>
