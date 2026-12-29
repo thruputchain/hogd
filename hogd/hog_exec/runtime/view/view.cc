@@ -83,7 +83,9 @@ View::run_view_transaction(StorageSnapshotCache &snapshot_cache,
             x23::BufView{token.bytes.data(), token.bytes.size()},
             size_t{syscall_handler.config_params().max_auth_token_depth});
         !status) [[unlikely]] {
-      CHECK(status.error() == x23::XdrErrorCode::kMalformed);
+      if (status.error() != x23::XdrErrorCode::kMalformed) {
+        co_return ExpectedViewResult{TransactionViewStatus::InternalError};
+      }
       ExpectedViewResult result(TransactionViewStatus::InvalidInput);
       result.error_code() =
           SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput;
