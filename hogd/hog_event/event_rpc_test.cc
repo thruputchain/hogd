@@ -3541,6 +3541,21 @@ TEST_F(EventRpcTest, ReconciliationRejectsCommittedRecordWithMissingEventsFile)
   EXPECT_FALSE(restarted.reconcile_outbox_tip(215, value)().has_value());
 }
 
+TEST_F(EventRpcTest, ReconciliationReturnsInternalErrorForEventsFileStatFailure)
+{
+  EventRPCContext ctx(temp_dir());
+  ConsensusValue tip{};
+  const auto file = events_file(tip);
+  std::filesystem::create_symlink(file.filename(), file);
+
+  auto status = ctx.reconcile_outbox_tip(0, tip)();
+  ASSERT_FALSE(status.has_value());
+  EXPECT_EQ(status.error().code(), EventErrorCode::kInternal);
+
+  std::filesystem::remove(file);
+  EXPECT_TRUE(ctx.reconcile_outbox_tip(0, tip)().has_value());
+}
+
 TEST_F(EventRpcTest, ReconciliationRejectsMismatchedCommittedRecordAhead)
 {
   EventRPCContext ctx(temp_dir());
