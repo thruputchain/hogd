@@ -70,7 +70,7 @@ IndexDB::block_query_tip() const
   }
   if (!block_queries_ready_.load(std::memory_order_acquire)) {
     // Existing indexes without a complete projection remain unavailable.
-    return IndexerError(IndexerErrorCode::kQueryNotReady);
+    return IndexerError(IndexerErrorCode::kQueryNotSupported);
   }
   return tip;
 }
@@ -277,7 +277,9 @@ IndexDB::get_transactions_by_block(const BlockTransactionQuery &query) const
                           .block_hash = block_hash,
                           .order = order,
                           .last_hash = page.refs.back().tx_hash};
-    const auto encoded = x23::serialize(next);
+    x23::Buf encoded;
+    const auto encoded_status = x23::try_serialize_to(&encoded, next);
+    CHECK(encoded_status.has_value());
     page.cursor.append_range(
         std::span<const uint8_t>(encoded.data(), encoded.size()));
   }
