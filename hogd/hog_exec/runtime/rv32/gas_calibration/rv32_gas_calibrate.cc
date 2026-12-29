@@ -393,7 +393,7 @@ run_sweep(const KernelSpec &base, const Options &options, double filler_ns,
           else {
             auto program = ThreadedMachinePreInstantiation::create(
                 kernel->code, kernel->initial_memory, 0, kernel->memory_bytes,
-                false, kMaxRunGas, sat_fuse);
+                /*trace=*/false, kMaxRunGas, sat_fuse);
             if (!program.has_value()) {
               result.saturated_note = "saturated kernel would not instantiate";
             }
@@ -1031,8 +1031,9 @@ run_jump_sweep(JumpSpec spec, const Options &options)
   }
   const auto lower = [](const Kernel &k) {
     return ThreadedMachinePreInstantiation::create(k.code, k.initial_memory, 0,
-                                                   k.memory_bytes, false,
-                                                   kMaxRunGas, false);
+                                                   k.memory_bytes,
+                                                   /*trace=*/false, kMaxRunGas,
+                                                   /*fuse=*/false);
   };
   auto seed = lower(kernel->kernel);
   if (!seed) {

@@ -737,7 +737,7 @@ TEST_F(Rv32SyscallEntryBridgeTest, GetReturnedBufferChargesForBytesCopied)
   ReturnBuffer returned;
   returned.resize_uninitialized(kReturnedLen);
   std::ranges::fill(std::span(returned.data(), returned.size()), uint8_t{0x5A});
-  handler.set_return_buffer(std::move(returned), false, {});
+  handler.set_return_buffer(std::move(returned), /*revert_frame=*/false, {});
   finish_frame(handler, std::move(child_trace));
 
   // A guest buffer larger than the saved output, then the three length/range

@@ -673,16 +673,16 @@ TEST(Rv32ArtifactTest, honorsZeroAndExactCallerLimits)
     }
   };
 
-  expect_both({.max_code_bytes = 0, .max_memory_bytes = memory_size}, false,
-              ArtifactError::kCodeSizeInvalid);
+  expect_both({.max_code_bytes = 0, .max_memory_bytes = memory_size},
+              /*accepted=*/false, ArtifactError::kCodeSizeInvalid);
   expect_both({.max_code_bytes = code_size - 1,
                .max_memory_bytes = memory_size},
-              false, ArtifactError::kCodeSizeInvalid);
+              /*accepted=*/false, ArtifactError::kCodeSizeInvalid);
   expect_both({.max_code_bytes = code_size,
                .max_memory_bytes = memory_size - 1},
-              false, ArtifactError::kMemorySizeInvalid);
+              /*accepted=*/false, ArtifactError::kMemorySizeInvalid);
   expect_both({.max_code_bytes = code_size, .max_memory_bytes = memory_size},
-              true, ArtifactError::kTooSmall);
+              /*accepted=*/true, ArtifactError::kTooSmall);
 
   const auto zero_memory =
       test_artifact::build_artifact({addi(0, 0, 0)},

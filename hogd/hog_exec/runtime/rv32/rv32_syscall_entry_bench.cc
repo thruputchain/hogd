@@ -446,7 +446,7 @@ public:
       setup_error_ = frame_push_error("inner", inner.error());
       // The outer frame is up and the dtor bails on a failed setup, so unwind
       // it here rather than leaving it open on a dead fixture.
-      (void)pop_frame(std::move(outer_trace_), false);
+      (void)pop_frame(std::move(outer_trace_), /*success=*/false);
       return;
     }
     inner_trace_ = std::move(inner).value();
@@ -1206,8 +1206,10 @@ bm_frame_payload_copy(benchmark::State &state, SyscallCall call)
     ReturnBuffer returned;
     returned.resize_uninitialized(call.payload_bytes);
     std::ranges::fill(returned, uint8_t{0xAB});
-    fixture.handler().set_return_buffer(std::move(returned), false, {});
-    const std::string popped = fixture.pop_frame(std::move(trace), true);
+    fixture.handler().set_return_buffer(std::move(returned),
+                                        /*revert_frame=*/false, {});
+    const std::string popped =
+        fixture.pop_frame(std::move(trace), /*success=*/true);
     if (!popped.empty()) {
       state.SkipWithError(popped);
       return;
@@ -1215,7 +1217,8 @@ bm_frame_payload_copy(benchmark::State &state, SyscallCall call)
   }
   bm_syscall_entry(state, std::move(call));
   if (calldata) {
-    const std::string popped = fixture.pop_frame(std::move(trace), false);
+    const std::string popped =
+        fixture.pop_frame(std::move(trace), /*success=*/false);
     if (!popped.empty()) {
       state.SkipWithError(popped);
     }
@@ -1236,7 +1239,7 @@ bm_frame_payload_copy(benchmark::State &state, SyscallCall call)
     return;
   }
   const std::string popped =
-      fixture.pop_frame(std::move(discard).value(), false);
+      fixture.pop_frame(std::move(discard).value(), /*success=*/false);
   if (!popped.empty()) {
     state.SkipWithError(popped);
   }
@@ -1808,12 +1811,12 @@ bm_nnint_cold(benchmark::State &state)
 
   const std::optional<SyscallOutcome> warm = next_call();
   if (!warm.has_value()) {
-    (void)fixture.pop_frame(std::move(trace), false);
+    (void)fixture.pop_frame(std::move(trace), /*success=*/false);
     return;
   }
   if (!warm->ok) {
     fail_row(state, call, *warm);
-    (void)fixture.pop_frame(std::move(trace), false);
+    (void)fixture.pop_frame(std::move(trace), /*success=*/false);
     return;
   }
 
@@ -1831,7 +1834,7 @@ bm_nnint_cold(benchmark::State &state)
     benchmark::ClobberMemory();
     ++calls;
   }
-  (void)fixture.pop_frame(std::move(trace), false);
+  (void)fixture.pop_frame(std::move(trace), /*success=*/false);
 
   state.SetItemsProcessed(calls);
   state.counters["gas"] = benchmark::Counter(static_cast<double>(warm->gas));
@@ -1965,11 +1968,14 @@ register_benchmarks()
   // NNInt, warm: the key's view is already in the active frame. The Get rows
   // read a view loaded from the snapshot; SetAdd overwrites a staged write.
   benchmark::RegisterBenchmark("entry/NNIntGet", bm_syscall_entry,
-                               nnint_get_call(true));
+                               nnint_get_call(
+                                   /*force_load_from_snapshot=*/true));
   benchmark::RegisterBenchmark("vm/NNIntGet", bm_syscall_vm,
-                               nnint_get_call(true));
+                               nnint_get_call(
+                                   /*force_load_from_snapshot=*/true));
   benchmark::RegisterBenchmark("entry/NNIntGetNoLoad", bm_syscall_entry,
-                               nnint_get_call(false));
+                               nnint_get_call(
+                                   /*force_load_from_snapshot=*/false));
   benchmark::RegisterBenchmark("entry/NNIntSetAdd", bm_syscall_entry,
                                nnint_set_add_call());
   benchmark::RegisterBenchmark("vm/NNIntSetAdd", bm_syscall_vm,
@@ -2039,7 +2045,9 @@ register_benchmarks()
   for (const uint64_t keys : deep_key_counts) {
     benchmark::RegisterBenchmark(
         std::format("frame/NNIntGetFirstTouchNoLoad/1/{}", keys),
-        bm_frame_sweep, 1U, keys, nnint_get_call(false), KeySpace::kFirstTouch,
+        bm_frame_sweep, 1U, keys,
+        nnint_get_call(/*force_load_from_snapshot=*/false),
+        KeySpace::kFirstTouch,
         /*commit_innermost=*/false, /*needs_seeded_keys=*/false);
     benchmark::RegisterBenchmark(std::format("frame/NNIntSetAddFirstTouch/1/{}",
                                              keys),
@@ -2071,12 +2079,13 @@ register_benchmarks()
   // Otherwise later depths inherit the large shared snapshot cache and its
   // lookup cost is misattributed to parent walking.
   auto register_loaded = [](uint32_t depth, uint64_t keys) {
-    benchmark::RegisterBenchmark(std::format("frame/NNIntGetFirstTouch/{}/{}",
-                                             depth, keys),
-                                 bm_frame_sweep, depth, keys,
-                                 nnint_get_call(true), KeySpace::kFirstTouch,
-                                 /*commit_innermost=*/false,
-                                 /*needs_seeded_keys=*/true);
+    benchmark::RegisterBenchmark(
+        std::format("frame/NNIntGetFirstTouch/{}/{}", depth, keys),
+        bm_frame_sweep, depth, keys,
+        nnint_get_call(/*force_load_from_snapshot=*/true),
+        KeySpace::kFirstTouch,
+        /*commit_innermost=*/false,
+        /*needs_seeded_keys=*/true);
   };
   for (const uint32_t depth : depths) {
     for (const uint64_t keys : key_counts) {
@@ -2158,7 +2167,8 @@ main(int argc, char **argv)
   // hogd/hog_exec/test_main.h). Not optional: the syscall handler reports
   // through the hog_exec metrics singletons, and without them the first call
   // dereferences a null registry.
-  if (const int ret = hogd::hogd_init(argc, argv, false); ret != 0) {
+  if (const int ret = hogd::hogd_init(argc, argv, /*do_print_version=*/false);
+      ret != 0) {
     return ret;
   }
   hogd::init_hog_exec_metrics();

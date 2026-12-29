@@ -252,11 +252,9 @@ TEST(Rv32GasCalibrationJump, ExecutesTheDeclaredPathAndTargetDependencies)
             EXPECT_EQ(sites.size(), spec.nodes);
           }
           for (const bool fuse : {false, true}) {
-            auto pre =
-                ThreadedMachinePreInstantiation::create(k.code,
-                                                        k.initial_memory, 0,
-                                                        k.memory_bytes, true,
-                                                        kMaxRunGas, fuse);
+            auto pre = ThreadedMachinePreInstantiation::create(
+                k.code, k.initial_memory, 0, k.memory_bytes, /*trace=*/true,
+                kMaxRunGas, fuse);
             ASSERT_TRUE(pre.has_value());
             ThreadedMachine machine(*pre, kGasLimit);
             TraceObserver observer;
@@ -292,8 +290,9 @@ TEST(Rv32GasCalibrationJump, LargeFootprintsAndUnrepresentableSpecs)
     for (const bool fuse : {false, true}) {
       auto pre =
           ThreadedMachinePreInstantiation::create(k.code, k.initial_memory, 0,
-                                                  k.memory_bytes, false,
-                                                  kMaxRunGas, fuse);
+                                                  k.memory_bytes,
+                                                  /*trace=*/false, kMaxRunGas,
+                                                  fuse);
       ASSERT_TRUE(pre.has_value());
       ThreadedMachine machine(*pre, kGasLimit);
       const auto outcome = run_once(machine, host);
@@ -356,7 +355,8 @@ TEST(Rv32GasCalibrationMeasurement, RejectsWrongGasAndRecoversOnRemeasurement)
   const auto program =
       ThreadedMachinePreInstantiation::create(kernel->code,
                                               kernel->initial_memory, 0,
-                                              kernel->memory_bytes, false);
+                                              kernel->memory_bytes,
+                                              /*trace=*/false);
   ASSERT_TRUE(program.has_value());
   HaltHost host;
   std::vector<MeasurementPoint> points{
