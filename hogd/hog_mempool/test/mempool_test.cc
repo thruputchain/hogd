@@ -395,7 +395,8 @@ TEST(Mempool, SubmitUnvettedWithOutcomesBeforeReadyPreservesCardinality)
   txs.resize(2);
 
   const SchedGatewaySubmitOutcomeBatch outcomes =
-      gateway.schedgateway_submit_tx_batch(t_to_parallel_batch(txs)())();
+      gateway.schedgateway_submit_tx_batch(t_to_parallel_batch(txs)())()
+          .outcomes();
 
   ASSERT_EQ(outcomes.size(), txs.size());
   EXPECT_EQ(outcomes[0],
@@ -415,7 +416,8 @@ TEST(Mempool, SubmitUnvettedWithOutcomesRejectsMalformedBatch)
   ASSERT_EQ(batch.segment_tokens.size(), 1UL);
   batch.segment_tokens[0]++;
 
-  EXPECT_TRUE(gateway.schedgateway_submit_tx_batch(std::move(batch))().empty());
+  EXPECT_EQ(gateway.schedgateway_submit_tx_batch(std::move(batch))().outcome(),
+            SchedGatewaySubmitBatchOutcome::SchedGatewaySubmitBatchMalformed);
 }
 
 TEST(Mempool, RejectsUnfundedPubkeyAccountAfterAuthentication)
@@ -449,8 +451,9 @@ TEST(Mempool, RejectsUnfundedPubkeyAccountAfterAuthentication)
       MempoolMetrics::instance().auth_failed_tx_count.value();
 
   const SchedGatewaySubmitOutcomeBatch outcomes =
-      gateway.schedgateway_submit_tx_batch(
-          t_to_parallel_batch(std::move(txs))())();
+      gateway
+          .schedgateway_submit_tx_batch(t_to_parallel_batch(std::move(txs))())()
+          .outcomes();
 
   ASSERT_EQ(outcomes.size(), 1UL);
   EXPECT_EQ(outcomes[0], SchedGatewaySubmitOutcome::SchedGatewaySubmitUnfunded);
@@ -1254,7 +1257,7 @@ TEST(Mempool, SubmitUnvettedMempoolMaxCapacityLimit)
       t_to_parallel_batch(SignedTransactionBatch{txs})();
   MempoolGatewayRpc gateway(&server.mempool_coord_rpc());
   const SchedGatewaySubmitOutcomeBatch outcomes =
-      gateway.schedgateway_submit_tx_batch(std::move(batch))();
+      gateway.schedgateway_submit_tx_batch(std::move(batch))().outcomes();
   ASSERT_EQ(outcomes.size(), txs.size());
   for (size_t i = 0; i < mempool_tx_size_limit; i++) {
     EXPECT_EQ(outcomes[i],
@@ -1286,8 +1289,10 @@ TEST(Mempool, SubmitUnvettedMempoolMaxCapacityLimit)
   // A valid duplicate is zero-growth and remains idempotently admitted even
   // when no capacity slots remain.
   const SchedGatewaySubmitOutcomeBatch duplicate =
-      gateway.schedgateway_submit_tx_batch(
-          t_to_parallel_batch(SignedTransactionBatch{txs[0]})())();
+      gateway
+          .schedgateway_submit_tx_batch(
+              t_to_parallel_batch(SignedTransactionBatch{txs[0]})())()
+          .outcomes();
   ASSERT_EQ(duplicate.size(), 1UL);
   EXPECT_EQ(duplicate[0],
             SchedGatewaySubmitOutcome::SchedGatewaySubmitAdmitted);
@@ -1304,14 +1309,18 @@ TEST(Mempool, SubmitUnvettedCapacityCountsOnlyDistinctNewBodies)
   MempoolGatewayRpc gateway(&server.mempool_coord_rpc());
 
   const SchedGatewaySubmitOutcomeBatch first =
-      gateway.schedgateway_submit_tx_batch(
-          t_to_parallel_batch(SignedTransactionBatch{txs[0]})())();
+      gateway
+          .schedgateway_submit_tx_batch(
+              t_to_parallel_batch(SignedTransactionBatch{txs[0]})())()
+          .outcomes();
   ASSERT_EQ(first.size(), 1UL);
   EXPECT_EQ(first[0], SchedGatewaySubmitOutcome::SchedGatewaySubmitAdmitted);
 
   const SchedGatewaySubmitOutcomeBatch outcomes =
-      gateway.schedgateway_submit_tx_batch(t_to_parallel_batch(
-          SignedTransactionBatch{txs[0], txs[1], txs[2]})())();
+      gateway
+          .schedgateway_submit_tx_batch(t_to_parallel_batch(
+              SignedTransactionBatch{txs[0], txs[1], txs[2]})())()
+          .outcomes();
   ASSERT_EQ(outcomes.size(), 3UL);
   EXPECT_EQ(outcomes[0], SchedGatewaySubmitOutcome::SchedGatewaySubmitAdmitted);
   EXPECT_EQ(outcomes[1], SchedGatewaySubmitOutcome::SchedGatewaySubmitAdmitted);
@@ -1329,8 +1338,10 @@ TEST(Mempool, SubmitUnvettedCapacityCountsSameRequestDuplicateOnce)
   MempoolGatewayRpc gateway(&server.mempool_coord_rpc());
 
   const SchedGatewaySubmitOutcomeBatch outcomes =
-      gateway.schedgateway_submit_tx_batch(
-          t_to_parallel_batch(SignedTransactionBatch{txs[0], txs[0]})())();
+      gateway
+          .schedgateway_submit_tx_batch(
+              t_to_parallel_batch(SignedTransactionBatch{txs[0], txs[0]})())()
+          .outcomes();
   ASSERT_EQ(outcomes.size(), 2UL);
   EXPECT_EQ(outcomes[0], SchedGatewaySubmitOutcome::SchedGatewaySubmitAdmitted);
   EXPECT_EQ(outcomes[1], SchedGatewaySubmitOutcome::SchedGatewaySubmitAdmitted);
@@ -1353,8 +1364,10 @@ TEST(Mempool, SubmitUnvettedCapacityAdmitsNominatedDuplicate)
 
   // Nominate txs[0]: scheduling takes it off the runqueue but keeps it cached.
   SchedGatewaySubmitOutcomeBatch outcomes =
-      gateway.schedgateway_submit_tx_batch(
-          t_to_parallel_batch(SignedTransactionBatch{txs[0]})())();
+      gateway
+          .schedgateway_submit_tx_batch(
+              t_to_parallel_batch(SignedTransactionBatch{txs[0]})())()
+          .outcomes();
   ASSERT_EQ(outcomes.size(), 1UL);
   EXPECT_EQ(outcomes[0], SchedGatewaySubmitOutcome::SchedGatewaySubmitAdmitted);
   SchedulerGetTipResult get_tip =
@@ -1368,16 +1381,20 @@ TEST(Mempool, SubmitUnvettedCapacityAdmitsNominatedDuplicate)
   EXPECT_EQ(scheduler->tx_cache_size(), 1UL);
 
   // Fill the runqueue slot that the nomination freed.
-  outcomes = gateway.schedgateway_submit_tx_batch(
-      t_to_parallel_batch(SignedTransactionBatch{txs[1]})())();
+  outcomes = gateway
+                 .schedgateway_submit_tx_batch(
+                     t_to_parallel_batch(SignedTransactionBatch{txs[1]})())()
+                 .outcomes();
   ASSERT_EQ(outcomes.size(), 1UL);
   EXPECT_EQ(outcomes[0], SchedGatewaySubmitOutcome::SchedGatewaySubmitAdmitted);
   EXPECT_EQ(scheduler->size(), 1UL);
 
   // No slots remain. The nominated duplicate is still pending, so it is
   // admitted without being requeued; the new tx is retryable.
-  outcomes = gateway.schedgateway_submit_tx_batch(
-      t_to_parallel_batch(SignedTransactionBatch{txs[0], txs[2]})())();
+  outcomes = gateway
+                 .schedgateway_submit_tx_batch(t_to_parallel_batch(
+                     SignedTransactionBatch{txs[0], txs[2]})())()
+                 .outcomes();
   ASSERT_EQ(outcomes.size(), 2UL);
   EXPECT_EQ(outcomes[0], SchedGatewaySubmitOutcome::SchedGatewaySubmitAdmitted);
   EXPECT_EQ(outcomes[1],
@@ -4103,8 +4120,9 @@ protected:
                                                                   batch))();
       return {};
     }
-    return server.mempool_coord_rpc().submit_unvetted_with_outcomes(
-        std::move(batch))();
+    return server.mempool_coord_rpc()
+        .submit_unvetted_with_outcomes(std::move(batch))()
+        .outcomes();
   }
 
   static x23::Async<void> commit_empty_block(MempoolTestInfra &server)
@@ -4456,7 +4474,8 @@ TEST(Mempool, SubmissionAcrossSeveralAuthCallsKeepsEachVerdict)
 
   MempoolGatewayRpc gateway(&server.mempool_coord_rpc());
   const SchedGatewaySubmitOutcomeBatch outcomes =
-      gateway.schedgateway_submit_tx_batch(t_to_parallel_batch(txs)())();
+      gateway.schedgateway_submit_tx_batch(t_to_parallel_batch(txs)())()
+          .outcomes();
   ASSERT_EQ(outcomes.size(), kMultiCallTxs);
   for (size_t i = 0; i < kMultiCallTxs; i++) {
     EXPECT_EQ(outcomes[i],
@@ -4771,8 +4790,9 @@ TEST(Mempool, AuthenticationFailureIsNotRecorded)
   const TransactionHash tx_hash = sha256(txs[0].tx);
 
   const SchedGatewaySubmitOutcomeBatch outcomes =
-      server.mempool_coord_rpc().submit_unvetted_with_outcomes(
-          t_to_parallel_batch(txs)())();
+      server.mempool_coord_rpc()
+          .submit_unvetted_with_outcomes(t_to_parallel_batch(txs)())()
+          .outcomes();
   ASSERT_EQ(outcomes.size(), 1UL);
   EXPECT_EQ(
       outcomes[0],
@@ -5232,8 +5252,10 @@ TEST(Mempool, RejectedSigningDoesNotBlockValidSigning)
   // exact signed encodings even though both entries share a transaction hash.
   MempoolGatewayRpc gateway(&server.mempool_coord_rpc());
   const SchedGatewaySubmitOutcomeBatch mixed_outcomes =
-      gateway.schedgateway_submit_tx_batch(t_to_parallel_batch(
-          SignedTransactionBatch{poisoned_tx, good_tx})())();
+      gateway
+          .schedgateway_submit_tx_batch(t_to_parallel_batch(
+              SignedTransactionBatch{poisoned_tx, good_tx})())()
+          .outcomes();
   ASSERT_EQ(mixed_outcomes.size(), 2UL);
   EXPECT_EQ(
       mixed_outcomes[0],
@@ -5244,8 +5266,10 @@ TEST(Mempool, RejectedSigningDoesNotBlockValidSigning)
 
   // Rejection is request-scoped rather than retained under the shared hash.
   const SchedGatewaySubmitOutcomeBatch rejected_again =
-      gateway.schedgateway_submit_tx_batch(
-          t_to_parallel_batch(SignedTransactionBatch{poisoned_tx})())();
+      gateway
+          .schedgateway_submit_tx_batch(
+              t_to_parallel_batch(SignedTransactionBatch{poisoned_tx})())()
+          .outcomes();
   ASSERT_EQ(rejected_again.size(), 1UL);
   EXPECT_EQ(
       rejected_again[0],
@@ -6187,8 +6211,10 @@ submit_through_gateway(MempoolTestInfra &server, const SignedTransaction &stx)
 {
   MempoolGatewayRpc gateway(&server.mempool_coord_rpc());
   const SchedGatewaySubmitOutcomeBatch outcomes =
-      gateway.schedgateway_submit_tx_batch(
-          t_to_parallel_batch(SignedTransactionBatch{stx})())();
+      gateway
+          .schedgateway_submit_tx_batch(
+              t_to_parallel_batch(SignedTransactionBatch{stx})())()
+          .outcomes();
   CHECK_EQ(outcomes.size(), 1UL);
   return outcomes[0];
 }

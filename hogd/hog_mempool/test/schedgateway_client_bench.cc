@@ -272,7 +272,7 @@ void
 submit(rpc_client_t<SchedGateway1> &client,
        const ParallelSignedTransactionBatch &batch)
 {
-  auto outcomes = client.schedgateway_submit_tx_batch(batch)();
+  auto outcomes = client.schedgateway_submit_tx_batch(batch)().outcomes();
   require(outcomes.size() == 1 &&
               outcomes[0] ==
                   SchedGatewaySubmitOutcome::SchedGatewaySubmitAdmitted,
@@ -331,7 +331,8 @@ caller(rpc_client_t<SchedGateway1> &client, x23::ThreadPool &pool,
         stop.request_stop();
         break;
       }
-      auto outcomes = co_await client.schedgateway_submit_tx_batch(corpus[n]);
+      auto outcomes =
+          (co_await client.schedgateway_submit_tx_batch(corpus[n])).outcomes();
       const auto completed = Clock::now();
       require(outcomes.size() == sizes[n], "wrong outcome count");
       int64_t admitted = 0;
