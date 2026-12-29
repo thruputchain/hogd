@@ -16,7 +16,6 @@
 #include <iterator>
 #include <mutex>
 #include <optional>
-#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -61,12 +60,7 @@ open_indexer_outbox_store(std::string_view work_directory)
 {
   auto store = IndexerOutboxStore::open_or_create_in(work_directory);
   if (!store) {
-#ifdef __cpp_exceptions
-    throw std::runtime_error(
-        std::format("failed to open indexer outbox: {}", store.error()));
-#else
     panic("failed to open indexer outbox: {}", store.error());
-#endif
   }
   return std::move(*store);
 }
