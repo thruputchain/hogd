@@ -281,11 +281,7 @@ InvokeTX::commit()
   // bump the ones it holds and return the rest to the commit RPC's caller.
   if (!failed) {
     for (const auto *hash : refcount_bumps) {
-      if (auto r = block_.get().bump_contract_refcount(*hash); !r) {
-        commit_error = r.error();
-        failed = true;
-        break;
-      }
+      block_.get().bump_contract_refcount(*hash);
     }
   }
 

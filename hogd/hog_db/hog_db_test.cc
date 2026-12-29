@@ -61,7 +61,6 @@
 #include "hogd/base/io.h"
 #include "hogd/base/span.h"
 #include "hogd/base/status.h"
-#include "hogd/base/test_support/alloc_fault.h"
 #include "hogd/base/types.h"
 #include "hogd/container/synchronized_map.h"
 #include "hogd/crypto/crypto.h"
@@ -5457,50 +5456,6 @@ TEST_F(HogDbTest, ContractRefcountIgnoresAbortedDeployment)
   EXPECT_EQ(contract_refcount(hash.hash), 1U);
   EXPECT_FALSE(db_.read_address_metadata(aborted));
   EXPECT_EQ(*incremental_hash, db_.compute_full_db_hash());
-}
-
-// A first bump allocates the hash's refcount entry. A failed allocation
-// returns kInternal, which poisons the block, rather than throwing.
-TEST_F(HogDbTest, ContractRefcountSetupAllocationFailureIsInternal)
-{
-#if HOGD_SANITIZER_OWNS_OPERATOR_NEW
-  GTEST_SKIP() << "faulting an allocation means replacing the global operator "
-                  "new, which the sanitizer runtime already defines";
-#else
-  auto hash = make_test_deployed_hash("refcount allocation fault", 32);
-
-  int failed_bumps = 0;
-  for (int nth = 0;; ++nth) {
-    PerThreadARC<BlockTX> block_tx(
-        db_, cost_model_, background_commit_worker_, 1,
-        BlockExecutionMode::kBlockExecutionModeProposal, NetworkConfigParams{});
-
-    std::optional<HogDbStatus<void>> bumped;
-    bool threw = false;
-    std::thread([&] {
-      try {
-        test::ScopedAllocationFailure fail_nth_allocation(nth);
-        bumped = block_tx.get().bump_contract_refcount(hash.hash);
-      } catch (...) {
-        threw = true;
-      }
-    }).join();
-    ASSERT_FALSE(threw) << "allocation " << nth << " escaped the bump";
-    if (!bumped.has_value()) {
-      FAIL() << "allocation " << nth << ": the bump did not return";
-    }
-    const HogDbStatus<void> &result = *bumped;
-    if (result) {
-      // The bump made fewer than nth+1 allocations: every one has now been
-      // faulted once.
-      break;
-    }
-    EXPECT_EQ(result.error().code(), HogDbCode::kInternal)
-        << "allocation " << nth;
-    ++failed_bumps;
-  }
-  EXPECT_GE(failed_bumps, 1);
-#endif
 }
 
 // Transactions on many threads deploy one hash to distinct addresses, so the

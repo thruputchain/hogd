@@ -71,7 +71,8 @@ public:
 
   // commit applies the staged ChangeSet to the database.
   // Requires close() to have been called first.
-  HogDbStatus<void> commit(WorkerPool &pool = WorkerPool::get_default_pool());
+  HogDbStatus<void>
+  commit(WorkerPool &pool = WorkerPool::get_default_pool()) noexcept;
 
   // lock reserves the right to apply change to an item.
   // Lock returns the amount of storage tokens at least as large as what will
@@ -102,9 +103,9 @@ public:
   commit_change(ItemLock &lock, const ItemKey &key, ItemChange change,
                 std::vector<const SHA256Hash *> *refcount_bumps);
 
-  // Adds one to the block's refcount for code [hash]. It runs after the
-  // transaction's other keys commit, so it fails with kInternal, never throws.
-  HogDbStatus<void> bump_contract_refcount(const SHA256Hash &hash) noexcept;
+  // Adds one to the block's refcount for code [hash]. noexcept because it runs
+  // after the transaction's other keys commit.
+  void bump_contract_refcount(const SHA256Hash &hash) noexcept;
 
   // Returns kStaleBlock if the credit cannot be admitted because a sibling
   // invalidated this block and published to the live balance.
