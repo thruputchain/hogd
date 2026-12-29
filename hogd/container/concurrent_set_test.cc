@@ -19,6 +19,9 @@ public:
       ConcurrentSet<uint128_t>::kInitialCapacity;
   static constexpr double kResizeLoadFactor =
       ConcurrentSet<uint128_t>::kResizeLoadFactor;
+  // Inserts into a fresh set before the one that triggers the first resize.
+  static constexpr size_t kInsertsUntilResize =
+      kInitialCapacity * kResizeLoadFactor;
   static constexpr uint128_t kTombstone =
       ConcurrentSet<uint128_t>::Traits::kTombstone;
   static constexpr uint128_t kEmpty = ConcurrentSet<uint128_t>::Traits::kEmpty;
@@ -222,8 +225,8 @@ TEST(ConcurrentSet, InsertEraseChurnAccumulatesTombstones)
 TEST(ConcurrentSet, FullLevel0)
 {
   ConcurrentSet<uint128_t> s;
-  constexpr size_t kInsertsUntilResize = ConcurrentSetHelper::kInitialCapacity *
-                                         ConcurrentSetHelper::kResizeLoadFactor;
+  constexpr size_t kInsertsUntilResize =
+      ConcurrentSetHelper::kInsertsUntilResize;
   ASSERT_EQ(kInsertsUntilResize, 4);
 
   for (size_t i = 1; i < kInsertsUntilResize; ++i) {
@@ -270,8 +273,8 @@ TEST(ConcurrentSet, FailedResizeAllocationReleasesResizeLock)
                   "new, which the sanitizer runtime already defines";
 #else
   ConcurrentSet<uint128_t> s;
-  constexpr size_t kInsertsUntilResize = ConcurrentSetHelper::kInitialCapacity *
-                                         ConcurrentSetHelper::kResizeLoadFactor;
+  constexpr size_t kInsertsUntilResize =
+      ConcurrentSetHelper::kInsertsUntilResize;
   for (size_t i = 1; i < kInsertsUntilResize; ++i) {
     ASSERT_EQ(InsertResult::kInserted, s.try_insert(i));
   }
