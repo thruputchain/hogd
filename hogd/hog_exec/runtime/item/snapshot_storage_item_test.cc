@@ -330,8 +330,6 @@ TEST(SnapshotStorageItemMakeVariant, RejectsUnsupportedWireTypes)
                    .has_value());
 }
 
-// Callers hold coroutine locks across these calls, so a lost connection has to
-// come back as a status.
 TEST(DatabaseProxyTest, LostConnectionIsUnrecoverable)
 {
   auto server = std::make_unique<BlockSnapshotServer>(/*block_id=*/1);
