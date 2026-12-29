@@ -6,7 +6,6 @@
 #include <bit>
 #include <cstdint>
 #include <cstring>
-#include <exception>
 #include <expected>
 #include <filesystem>
 #include <format>
@@ -49,7 +48,6 @@
 #include "hogd/base/log.h"
 #include "hogd/base/types.h"
 #include "hogd/base/worker_pool.h"
-#include "hogd/config.h"
 #include "hogd/container/merkle/hex_array.h"
 #include "hogd/crypto/crypto.h"
 #include "hogd/hog_indexer/event_cursor.h"
@@ -941,15 +939,11 @@ IndexDB::consume_events(BlockHeight block_height,
                                block_height, events_chunk, bodies_chunk,
                                &chunk_sst_path, &contract_sst_options,
                                &env_options, i]() -> IndexerStatus<bool> {
-      try {
-        return create_contract_index_sst_chunk(db, contract_cf, block_height,
-                                               events_chunk, bodies_chunk,
-                                               chunk_sst_path,
-                                               contract_sst_options,
-                                               env_options, i);
-      } catch (...) {
-        return IndexerError(IndexerErrorCode::kInternal);
-      }
+      return create_contract_index_sst_chunk(db, contract_cf, block_height,
+                                             events_chunk, bodies_chunk,
+                                             chunk_sst_path,
+                                             contract_sst_options, env_options,
+                                             i);
     });
 
     contract_futures.push_back(std::move(future));
@@ -991,10 +985,18 @@ IndexDB::consume_events(BlockHeight block_height,
   if (!sst_error.has_value()) {
     // clean up intermediate files
     for (const auto &file : tx_sst_paths) {
-      std::filesystem::remove(file);
+      std::error_code ec;
+      std::filesystem::remove(file, ec);
+      if (ec) {
+        error("failed to remove temporary SST file {}: {}", file, ec.message());
+      }
     }
     for (const auto &file : contract_sst_paths) {
-      std::filesystem::remove(file);
+      std::error_code ec;
+      std::filesystem::remove(file, ec);
+      if (ec) {
+        error("failed to remove temporary SST file {}: {}", file, ec.message());
+      }
     }
     return sst_error;
   }
@@ -1015,17 +1017,33 @@ IndexDB::consume_events(BlockHeight block_height,
     if (!status.ok()) {
       error("Failed to ingest tx_index SST files: {}", status.ToString());
       for (const auto &file : tx_sst_paths) {
-        std::filesystem::remove(file);
+        std::error_code ec;
+        std::filesystem::remove(file, ec);
+        if (ec) {
+          error("failed to remove temporary SST file {}: {}", file,
+                ec.message());
+        }
       }
       for (const auto &file : contract_sst_paths) {
-        std::filesystem::remove(file);
+        std::error_code ec;
+        std::filesystem::remove(file, ec);
+        if (ec) {
+          error("failed to remove temporary SST file {}: {}", file,
+                ec.message());
+        }
       }
       return IndexerError(IndexerErrorCode::kInternal);
     }
 
     // Verify files were moved (since move_files = true)
     for (const auto &file : created_tx_sst_paths) {
-      if (std::filesystem::exists(file)) {
+      std::error_code ec;
+      const bool exists = std::filesystem::exists(file, ec);
+      if (ec) {
+        error("failed to inspect ingested SST file {}: {}", file, ec.message());
+        return IndexerError(IndexerErrorCode::kInternal);
+      }
+      if (exists) {
         panic(
             "tx_index SST file {} still exists after ingestion (expected to be "
             "moved)",
@@ -1045,7 +1063,13 @@ IndexDB::consume_events(BlockHeight block_height,
     }
     // Verify files were moved (since move_files = true)
     for (const auto &file : created_contract_sst_paths) {
-      if (std::filesystem::exists(file)) {
+      std::error_code ec;
+      const bool exists = std::filesystem::exists(file, ec);
+      if (ec) {
+        error("failed to inspect ingested SST file {}: {}", file, ec.message());
+        return IndexerError(IndexerErrorCode::kInternal);
+      }
+      if (exists) {
         panic(
             "contract_index SST file {} still exists after ingestion (expected "
             "to be moved)",
@@ -1312,17 +1336,11 @@ IndexDB::apply_committed_block(const IndexerOutboxOrigin &origin,
   if (apply_validation_test_hook_) {
     apply_validation_test_hook_();
   }
-  try {
-    if (auto valid = check_committed_block_shape(block); !valid) {
-      return apply_failure(
-          IndexerBlockApplyOutcome::IndexerBlockContentConflict, valid.error());
-    }
-    return apply_validated_committed_block(origin, block);
-  } catch (const std::exception &e) {
-    error("failed to validate/apply committed indexer block: {}", e.what());
-    return apply_failure(IndexerBlockApplyOutcome::IndexerBlockInternalFailure,
-                         "internal committed block failure");
+  if (auto valid = check_committed_block_shape(block); !valid) {
+    return apply_failure(IndexerBlockApplyOutcome::IndexerBlockContentConflict,
+                         valid.error());
   }
+  return apply_validated_committed_block(origin, block);
 }
 
 IndexerBlockApplyResult
@@ -1340,240 +1358,225 @@ IndexDB::apply_validated_committed_block(const IndexerOutboxOrigin &origin,
                                            : "outbox epoch is uninitialized");
   }
 
-  try {
-    const BlockHeight height =
-        block.payload.consensus_value.proposal_header.block_height;
-    if (height < 0) {
-      return apply_failure(
-          IndexerBlockApplyOutcome::IndexerBlockContentConflict,
-          "committed block height is negative");
-    }
-    if (height < durable_progress_->origin.first_height) {
-      return apply_failure(
-          IndexerBlockApplyOutcome::IndexerBlockContentConflict,
-          "committed block predates the current outbox epoch");
-    }
+  const BlockHeight height =
+      block.payload.consensus_value.proposal_header.block_height;
+  if (height < 0) {
+    return apply_failure(IndexerBlockApplyOutcome::IndexerBlockContentConflict,
+                         "committed block height is negative");
+  }
+  if (height < durable_progress_->origin.first_height) {
+    return apply_failure(IndexerBlockApplyOutcome::IndexerBlockContentConflict,
+                         "committed block predates the current outbox epoch");
+  }
 
-    if (height <= durable_progress_->contiguous_height) {
-      std::string persisted_bytes;
-      const rocksdb::Status status =
-          db_->Get(rocksdb::ReadOptions(), db_->DefaultColumnFamily(),
-                   IndexerKeyFormat::make_block_identity_meta_key(height),
-                   &persisted_bytes);
-      if (status.IsNotFound()) {
-        return apply_failure(
-            IndexerBlockApplyOutcome::IndexerBlockContentConflict,
-            "no durable identity exists for the older height");
-      }
-      if (!status.ok()) {
-        error("failed to read durable block identity at {}: {}", height,
-              status.ToString());
-        return apply_failure(
-            IndexerBlockApplyOutcome::IndexerBlockInternalFailure,
-            "failed to read durable block identity");
-      }
-      IndexerCommittedBlockIdentity persisted;
-      if (!x23::try_deserialize(&persisted,
-                                x23::BufView(reinterpret_cast<const uint8_t *>(
-                                                 persisted_bytes.data()),
-                                             persisted_bytes.size()))) {
-        return apply_failure(
-            IndexerBlockApplyOutcome::IndexerBlockInternalFailure,
-            "stored durable block identity is malformed");
-      }
-      if (persisted == block.identity) {
-        return apply_success(IndexerBlockApplyOutcome::IndexerBlockDuplicate,
-                             *durable_progress_);
-      }
+  if (height <= durable_progress_->contiguous_height) {
+    std::string persisted_bytes;
+    const rocksdb::Status status =
+        db_->Get(rocksdb::ReadOptions(), db_->DefaultColumnFamily(),
+                 IndexerKeyFormat::make_block_identity_meta_key(height),
+                 &persisted_bytes);
+    if (status.IsNotFound()) {
       return apply_failure(
           IndexerBlockApplyOutcome::IndexerBlockContentConflict,
-          "committed block conflicts with the durable identity at its height");
+          "no durable identity exists for the older height");
     }
+    if (!status.ok()) {
+      error("failed to read durable block identity at {}: {}", height,
+            status.ToString());
+      return apply_failure(
+          IndexerBlockApplyOutcome::IndexerBlockInternalFailure,
+          "failed to read durable block identity");
+    }
+    IndexerCommittedBlockIdentity persisted;
+    if (!x23::try_deserialize(&persisted,
+                              x23::BufView(reinterpret_cast<const uint8_t *>(
+                                               persisted_bytes.data()),
+                                           persisted_bytes.size()))) {
+      return apply_failure(
+          IndexerBlockApplyOutcome::IndexerBlockInternalFailure,
+          "stored durable block identity is malformed");
+    }
+    if (persisted == block.identity) {
+      return apply_success(IndexerBlockApplyOutcome::IndexerBlockDuplicate,
+                           *durable_progress_);
+    }
+    return apply_failure(
+        IndexerBlockApplyOutcome::IndexerBlockContentConflict,
+        "committed block conflicts with the durable identity at its height");
+  }
 
-    if (durable_progress_->contiguous_height == INT64_MAX) {
-      return apply_failure(
-          IndexerBlockApplyOutcome::IndexerBlockContentConflict,
-          "durable indexer height is exhausted");
-    }
-    const BlockHeight expected_height =
-        durable_progress_->contiguous_height + 1;
-    if (height != expected_height) {
-      return apply_gap(expected_height);
-    }
-    if (block.payload.consensus_value.prev_hash !=
-        durable_progress_->last_consensus_hash) {
-      return apply_failure(
-          IndexerBlockApplyOutcome::IndexerBlockContentConflict,
-          "committed block previous hash does not match durable progress");
-    }
+  if (durable_progress_->contiguous_height == INT64_MAX) {
+    return apply_failure(IndexerBlockApplyOutcome::IndexerBlockContentConflict,
+                         "durable indexer height is exhausted");
+  }
+  const BlockHeight expected_height = durable_progress_->contiguous_height + 1;
+  if (height != expected_height) {
+    return apply_gap(expected_height);
+  }
+  if (block.payload.consensus_value.prev_hash !=
+      durable_progress_->last_consensus_hash) {
+    return apply_failure(
+        IndexerBlockApplyOutcome::IndexerBlockContentConflict,
+        "committed block previous hash does not match durable progress");
+  }
 
-    const auto &events = block.payload.event_logs;
-    const auto &bodies = block.payload.tx_bodies;
-    // Keep small batches in input order. On large blocks, increasing keys
-    // let RocksDB's skiplist reuse its previous insertion position.
-    constexpr size_t kMinOrderedTransactions = 128;
-    const bool order_puts = events.size() >= kMinOrderedTransactions;
-    rocksdb::WriteBatch batch;
-    std::string key;
-    struct ContractRow {
-      const ContractAddress *address;
-      const TransactionHash *hash;
-      IndexerKeyFormat::RecordKind kind;
-      uint32_t sequence;
-    };
-    const auto put_contract = [&](const ContractRow &row) {
-      IndexerKeyFormat::make_contract_key(key, *row.address, row.kind, height,
-                                          *row.hash, row.sequence);
-      batch.Put(contract_cf_handle_, key, rocksdb::Slice());
-    };
-    const auto visit_contract_rows = [&](size_t i, const auto &visit) {
-      const auto &event_log = events[i];
-      uint32_t sequence = 0;
-      for (const auto &event : event_log.events) {
-        visit(ContractRow{.address = &event.contract_address,
-                          .hash = &event_log.tx_hash,
-                          .kind = IndexerKeyFormat::kEvent,
-                          .sequence = sequence++});
-      }
-      visit(ContractRow{.address =
-                            &bodies[i].signed_tx.tx.invocation.invoked_address,
+  const auto &events = block.payload.event_logs;
+  const auto &bodies = block.payload.tx_bodies;
+  // Keep small batches in input order. On large blocks, increasing keys
+  // let RocksDB's skiplist reuse its previous insertion position.
+  constexpr size_t kMinOrderedTransactions = 128;
+  const bool order_puts = events.size() >= kMinOrderedTransactions;
+  rocksdb::WriteBatch batch;
+  std::string key;
+  struct ContractRow {
+    const ContractAddress *address;
+    const TransactionHash *hash;
+    IndexerKeyFormat::RecordKind kind;
+    uint32_t sequence;
+  };
+  const auto put_contract = [&](const ContractRow &row) {
+    IndexerKeyFormat::make_contract_key(key, *row.address, row.kind, height,
+                                        *row.hash, row.sequence);
+    batch.Put(contract_cf_handle_, key, rocksdb::Slice());
+  };
+  const auto visit_contract_rows = [&](size_t i, const auto &visit) {
+    const auto &event_log = events[i];
+    uint32_t sequence = 0;
+    for (const auto &event : event_log.events) {
+      visit(ContractRow{.address = &event.contract_address,
                         .hash = &event_log.tx_hash,
-                        .kind = IndexerKeyFormat::kRootTx,
-                        .sequence = 0});
-    };
-    // Committed tx hashes are unique: hog-db's replay cache consumes each
-    // uniquifier, and the block identity check above catches replayed heights.
-    if (!order_puts) {
-      for (size_t i = 0; i < events.size(); ++i) {
-        IndexerKeyFormat::make_tx_key(key, events[i].tx_hash);
-        batch.Put(tx_cf_handle_, key,
-                  make_tx_value(height, bodies[i], events[i]));
-        visit_contract_rows(i, put_contract);
-      }
+                        .kind = IndexerKeyFormat::kEvent,
+                        .sequence = sequence++});
     }
+    visit(ContractRow{.address =
+                          &bodies[i].signed_tx.tx.invocation.invoked_address,
+                      .hash = &event_log.tx_hash,
+                      .kind = IndexerKeyFormat::kRootTx,
+                      .sequence = 0});
+  };
+  // Committed tx hashes are unique: hog-db's replay cache consumes each
+  // uniquifier, and the block identity check above catches replayed heights.
+  if (!order_puts) {
+    for (size_t i = 0; i < events.size(); ++i) {
+      IndexerKeyFormat::make_tx_key(key, events[i].tx_hash);
+      batch.Put(tx_cf_handle_, key,
+                make_tx_value(height, bodies[i], events[i]));
+      visit_contract_rows(i, put_contract);
+    }
+  }
 
-    std::vector<size_t> ordered_txs(events.size());
-    std::ranges::iota(ordered_txs, size_t{0});
-    const auto tx_hash = [&](size_t i) -> const TransactionHash & {
-      return events[i].tx_hash;
-    };
-    std::ranges::sort(ordered_txs, {}, tx_hash);
-    if (std::ranges::adjacent_find(ordered_txs, {}, tx_hash) !=
-        ordered_txs.end()) {
+  std::vector<size_t> ordered_txs(events.size());
+  std::ranges::iota(ordered_txs, size_t{0});
+  const auto tx_hash = [&](size_t i) -> const TransactionHash & {
+    return events[i].tx_hash;
+  };
+  std::ranges::sort(ordered_txs, {}, tx_hash);
+  if (std::ranges::adjacent_find(ordered_txs, {}, tx_hash) !=
+      ordered_txs.end()) {
+    return apply_failure(IndexerBlockApplyOutcome::IndexerBlockContentConflict,
+                         "committed block repeats a transaction hash");
+  }
+
+  if (order_puts) {
+    // These rows use distinct keys. Only their order inside the same
+    // atomic batch changes; per-transaction event sequence is preserved.
+    std::vector<ContractRow> contract_rows;
+    size_t row_count = events.size(); // One root record per transaction.
+    if (row_count > contract_rows.max_size()) {
       return apply_failure(
-          IndexerBlockApplyOutcome::IndexerBlockContentConflict,
-          "committed block repeats a transaction hash");
+          IndexerBlockApplyOutcome::IndexerBlockInternalFailure,
+          "committed block has too many index rows");
     }
-
-    if (order_puts) {
-      // These rows use distinct keys. Only their order inside the same
-      // atomic batch changes; per-transaction event sequence is preserved.
-      std::vector<ContractRow> contract_rows;
-      size_t row_count = events.size(); // One root record per transaction.
-      if (row_count > contract_rows.max_size()) {
+    for (const auto &event_log : events) {
+      if (event_log.events.size() > contract_rows.max_size() - row_count) {
         return apply_failure(
             IndexerBlockApplyOutcome::IndexerBlockInternalFailure,
             "committed block has too many index rows");
       }
-      for (const auto &event_log : events) {
-        if (event_log.events.size() > contract_rows.max_size() - row_count) {
-          return apply_failure(
-              IndexerBlockApplyOutcome::IndexerBlockInternalFailure,
-              "committed block has too many index rows");
-        }
-        row_count += event_log.events.size();
-      }
-      contract_rows.reserve(row_count);
-      for (size_t i : ordered_txs) {
-        const auto &event_log = events[i];
-        IndexerKeyFormat::make_tx_key(key, event_log.tx_hash);
-        batch.Put(tx_cf_handle_, key,
-                  make_tx_value(height, bodies[i], event_log));
-        visit_contract_rows(i, [&](ContractRow row) {
-          contract_rows.push_back(row);
-        });
-      }
-      // Address, kind, constant height, hash, and big-endian sequence are
-      // precisely the bytewise components of make_contract_key.
-      std::ranges::sort(contract_rows, {}, [](const ContractRow &row) {
-        return std::tie(*row.address, row.kind, *row.hash, row.sequence);
+      row_count += event_log.events.size();
+    }
+    contract_rows.reserve(row_count);
+    for (size_t i : ordered_txs) {
+      const auto &event_log = events[i];
+      IndexerKeyFormat::make_tx_key(key, event_log.tx_hash);
+      batch.Put(tx_cf_handle_, key,
+                make_tx_value(height, bodies[i], event_log));
+      visit_contract_rows(i, [&](ContractRow row) {
+        contract_rows.push_back(row);
       });
-      for (const auto &row : contract_rows) {
-        put_contract(row);
-      }
     }
-
-    // The query projection is committed with rows and progress. It copies
-    // consensus metadata only; bodies and logs remain in tx_index.
-    BlockQueryRecord record{.value = block.payload.consensus_value,
-                            .transaction_count = events.size()};
-    x23::Buf record_bytes;
-    const auto record_bytes_status =
-        x23::try_serialize_to(&record_bytes, record);
-    CHECK(record_bytes_status.has_value());
-    batch.Put(db_->DefaultColumnFamily(),
-              IndexerKeyFormat::make_block_query_key(
-                  IndexerKeyFormat::kBlockQueryRecordPrefix, height),
-              rocksdb::Slice(reinterpret_cast<const char *>(
-                                 record_bytes.data()),
-                             record_bytes.size()));
-    for (size_t i = 0; i < ordered_txs.size(); ++i) {
-      const uint64_t ordinal = std::byteswap(static_cast<uint64_t>(i));
-      batch.Put(db_->DefaultColumnFamily(),
-                IndexerKeyFormat::make_block_ref_key(height,
-                                                     tx_hash(ordered_txs[i])),
-                rocksdb::Slice(reinterpret_cast<const char *>(&ordinal),
-                               sizeof(ordinal)));
+    // Address, kind, constant height, hash, and big-endian sequence are
+    // precisely the bytewise components of make_contract_key.
+    std::ranges::sort(contract_rows, {}, [](const ContractRow &row) {
+      return std::tie(*row.address, row.kind, *row.hash, row.sequence);
+    });
+    for (const auto &row : contract_rows) {
+      put_contract(row);
     }
-
-    IndexerInitializedProgress progress = *durable_progress_;
-    progress.contiguous_height = height;
-    progress.last_consensus_hash = block.identity.consensus_hash;
-    x23::Buf identity_bytes;
-    const auto identity_bytes_status =
-        x23::try_serialize_to(&identity_bytes, block.identity);
-    CHECK(identity_bytes_status.has_value());
-    x23::Buf progress_bytes;
-    const auto progress_bytes_status =
-        x23::try_serialize_to(&progress_bytes, progress);
-    CHECK(progress_bytes_status.has_value());
-    const uint64_t encoded_watermark =
-        std::byteswap(static_cast<uint64_t>(height));
-    batch.Put(db_->DefaultColumnFamily(),
-              IndexerKeyFormat::make_block_identity_meta_key(height),
-              rocksdb::Slice(reinterpret_cast<const char *>(
-                                 identity_bytes.data()),
-                             identity_bytes.size()));
-    batch.Put(db_->DefaultColumnFamily(),
-              rocksdb::Slice(IndexerKeyFormat::kDurableProgressMetaKey),
-              rocksdb::Slice(reinterpret_cast<const char *>(
-                                 progress_bytes.data()),
-                             progress_bytes.size()));
-    batch.Put(db_->DefaultColumnFamily(),
-              rocksdb::Slice(IndexerKeyFormat::kHighestIndexedBlockMetaKey),
-              rocksdb::Slice(reinterpret_cast<const char *>(&encoded_watermark),
-                             sizeof(encoded_watermark)));
-
-    rocksdb::WriteOptions options;
-    options.sync = true;
-    const rocksdb::Status status = db_->Write(options, &batch);
-    if (!status.ok()) {
-      error("failed to atomically apply committed indexer block {}: {}", height,
-            status.ToString());
-      return apply_failure(
-          IndexerBlockApplyOutcome::IndexerBlockInternalFailure,
-          "failed to persist committed block");
-    }
-
-    durable_progress_ = progress;
-    highest_indexed_block_.store(height, std::memory_order_release);
-    return apply_success(IndexerBlockApplyOutcome::IndexerBlockApplied,
-                         progress);
-  } catch (const std::exception &e) {
-    error("failed to validate/apply committed indexer block: {}", e.what());
-    return apply_failure(IndexerBlockApplyOutcome::IndexerBlockInternalFailure,
-                         "internal committed block failure");
   }
+
+  // The query projection is committed with rows and progress. It copies
+  // consensus metadata only; bodies and logs remain in tx_index.
+  BlockQueryRecord record{.value = block.payload.consensus_value,
+                          .transaction_count = events.size()};
+  x23::Buf record_bytes;
+  const auto record_bytes_status = x23::try_serialize_to(&record_bytes, record);
+  CHECK(record_bytes_status.has_value());
+  batch.Put(db_->DefaultColumnFamily(),
+            IndexerKeyFormat::make_block_query_key(
+                IndexerKeyFormat::kBlockQueryRecordPrefix, height),
+            rocksdb::Slice(reinterpret_cast<const char *>(record_bytes.data()),
+                           record_bytes.size()));
+  for (size_t i = 0; i < ordered_txs.size(); ++i) {
+    const uint64_t ordinal = std::byteswap(static_cast<uint64_t>(i));
+    batch.Put(db_->DefaultColumnFamily(),
+              IndexerKeyFormat::make_block_ref_key(height,
+                                                   tx_hash(ordered_txs[i])),
+              rocksdb::Slice(reinterpret_cast<const char *>(&ordinal),
+                             sizeof(ordinal)));
+  }
+
+  IndexerInitializedProgress progress = *durable_progress_;
+  progress.contiguous_height = height;
+  progress.last_consensus_hash = block.identity.consensus_hash;
+  x23::Buf identity_bytes;
+  const auto identity_bytes_status =
+      x23::try_serialize_to(&identity_bytes, block.identity);
+  CHECK(identity_bytes_status.has_value());
+  x23::Buf progress_bytes;
+  const auto progress_bytes_status =
+      x23::try_serialize_to(&progress_bytes, progress);
+  CHECK(progress_bytes_status.has_value());
+  const uint64_t encoded_watermark =
+      std::byteswap(static_cast<uint64_t>(height));
+  batch.Put(db_->DefaultColumnFamily(),
+            IndexerKeyFormat::make_block_identity_meta_key(height),
+            rocksdb::Slice(reinterpret_cast<const char *>(
+                               identity_bytes.data()),
+                           identity_bytes.size()));
+  batch.Put(db_->DefaultColumnFamily(),
+            rocksdb::Slice(IndexerKeyFormat::kDurableProgressMetaKey),
+            rocksdb::Slice(reinterpret_cast<const char *>(
+                               progress_bytes.data()),
+                           progress_bytes.size()));
+  batch.Put(db_->DefaultColumnFamily(),
+            rocksdb::Slice(IndexerKeyFormat::kHighestIndexedBlockMetaKey),
+            rocksdb::Slice(reinterpret_cast<const char *>(&encoded_watermark),
+                           sizeof(encoded_watermark)));
+
+  rocksdb::WriteOptions options;
+  options.sync = true;
+  const rocksdb::Status status = db_->Write(options, &batch);
+  if (!status.ok()) {
+    error("failed to atomically apply committed indexer block {}: {}", height,
+          status.ToString());
+    return apply_failure(IndexerBlockApplyOutcome::IndexerBlockInternalFailure,
+                         "failed to persist committed block");
+  }
+
+  durable_progress_ = progress;
+  highest_indexed_block_.store(height, std::memory_order_release);
+  return apply_success(IndexerBlockApplyOutcome::IndexerBlockApplied, progress);
 }
 
 void
