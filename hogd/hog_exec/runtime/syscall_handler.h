@@ -2,7 +2,6 @@
 
 #include <cassert>
 #include <cstddef>
-#include <exception>
 #include <memory>
 #include <optional>
 #include <span>
@@ -229,6 +228,7 @@ public:
   // argument they passed in, or they miss the rewrite.
   [[nodiscard]] InvokeResult finalize_after_root_frame(InvokeResult result);
 
+  // NOLINTNEXTLINE(bugprone-exception-escape): a wrong trace arm is fatal.
   template<SyscallNo Syscall> auto *get_syscall_trace_data() noexcept
   {
     if constexpr (Syscall == kNoTracingSyscall) {
@@ -243,12 +243,8 @@ public:
         return static_cast<return_t *>(nullptr);
       }
       assert(!invocation_frame_trace_->system_calls.empty());
-      try {
-        return &get<std::to_underlying(Syscall) + 1>(
-            invocation_frame_trace_->system_calls.back().body);
-      } catch (const std::exception &e) {
-        panic("Failed to get syscall trace data for {}: {}", Syscall, e.what());
-      }
+      return &get<std::to_underlying(Syscall) + 1>(
+          invocation_frame_trace_->system_calls.back().body);
     }
   }
   // Operations after root_invoke()

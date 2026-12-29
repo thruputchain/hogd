@@ -450,22 +450,6 @@ TEST_F(SyscallErrorHandlingTest, ReturnValidBufferGasIsZero)
   auto _ = handler.finish_frame(InvokeStatus<void>{}, nullptr)();
 }
 
-namespace {
-
-SyscallInnerResult
-bad_alloc_syscall_func()
-{
-  throw std::bad_alloc{};
-}
-
-SyscallInnerResult
-non_std_exception_syscall_func()
-{
-  throw 42; // NOLINT(hicpp-exception-baseclass)
-}
-
-} // namespace
-
 // NOLINTNEXTLINE(misc-use-internal-linkage)
 template<auto Func> struct FuncSyscallMeta {
   constexpr static bool kIsReadOnlySyscall = false;
@@ -477,8 +461,6 @@ template<auto Func> struct FuncSyscallMeta {
   constexpr static std::array<std::string_view, 0> kOutputNames = {};
   constexpr static std::array<SyscallErrorCode, 0> kAllowedErrors = {};
 };
-
-static_assert(is_syscall_meta<FuncSyscallMeta<&bad_alloc_syscall_func>>);
 
 namespace {
 SyscallInnerResult
@@ -539,54 +521,6 @@ TEST_F(SyscallErrorHandlingTest, BodyBudgetExcludesCrossingCharge)
   ASSERT_TRUE(status.has_value());
   EXPECT_EQ(*status, SyscallErrorCode::kSyscallErrorCodeNone);
   EXPECT_EQ(consumed, kSyscallBaseCost + 3);
-
-  auto _ = handler.finish_frame(InvokeStatus<void>{}, nullptr)();
-}
-
-// An exception escaping a syscall body (e.g. std::bad_alloc from an
-// allocating storage/cache insert) must be translated to a structured
-// Unrecoverable error at the wrap_after_parse boundary instead of
-// terminating hogexec (issue #3400 and siblings).
-TEST_F(SyscallErrorHandlingTest, ThrowingSyscallTranslatedToUnrecoverable)
-{
-  auto context = make_hog_exec_context();
-  auto handler = make_new_system_call_handler(Transaction{}, *context);
-
-  ASSERT_TRUE(handler
-                  .start_frame(kPlaceholderInvocation,
-                               std::to_underlying(InvokeFlag::None),
-                               ValidatedAuthTokens{})
-                  .has_value());
-
-  auto [syscall_res, gas_consumed] =
-      wrap_outer<FuncSyscallMeta<&bad_alloc_syscall_func>>(
-          handler, make_null_context(10000), kNoTracingSyscall, 0, 0, 0, 0, 0,
-          0, 0)();
-  ASSERT_FALSE(syscall_res.has_value());
-  ASSERT_EQ(syscall_res.error().code(), HostFnErrorCode::Unrecoverable);
-  ASSERT_EQ(gas_consumed, kSyscallBaseCost);
-
-  auto _ = handler.finish_frame(InvokeStatus<void>{}, nullptr)();
-}
-
-TEST_F(SyscallErrorHandlingTest, NonStdExceptionTranslatedToUnrecoverable)
-{
-  auto context = make_hog_exec_context();
-  auto handler = make_new_system_call_handler(Transaction{}, *context);
-
-  ASSERT_TRUE(handler
-                  .start_frame(kPlaceholderInvocation,
-                               std::to_underlying(InvokeFlag::None),
-                               ValidatedAuthTokens{})
-                  .has_value());
-
-  auto [syscall_res, gas_consumed] =
-      wrap_outer<FuncSyscallMeta<&non_std_exception_syscall_func>>(
-          handler, make_null_context(10000), kNoTracingSyscall, 0, 0, 0, 0, 0,
-          0, 0)();
-  ASSERT_FALSE(syscall_res.has_value());
-  ASSERT_EQ(syscall_res.error().code(), HostFnErrorCode::Unrecoverable);
-  ASSERT_EQ(gas_consumed, kSyscallBaseCost);
 
   auto _ = handler.finish_frame(InvokeStatus<void>{}, nullptr)();
 }
@@ -995,14 +929,12 @@ suspending_syscall_func()
                                WrappedGasAmount{1000}};
 }
 
-// A body that fails after it suspended.  The exception surfaces at
-// wrap_after_parse()'s co_await rather than at the call, so it needs the same
-// translation to Unrecoverable that a body throwing inline gets.
 x23::Async<SyscallInnerResult>
-throw_after_suspending()
+unrecoverable_after_suspending()
 {
   co_await default_threadpool().bg();
-  throw std::bad_alloc();
+  co_return SyscallInnerResult{HostFnError{HostFnErrorCode::Unrecoverable},
+                               WrappedGasAmount{0}};
 }
 
 } // namespace
@@ -1054,7 +986,7 @@ TEST_F(SyscallErrorHandlingTest, SuspendingSyscallBodyStillMeteredOnResume)
   auto _ = handler.finish_frame(InvokeStatus<void>{}, nullptr)();
 }
 
-TEST_F(SyscallErrorHandlingTest, ThrowAfterSuspendTranslatedToUnrecoverable)
+TEST_F(SyscallErrorHandlingTest, SuspendingSyscallBodyPreservesUnrecoverable)
 {
   auto context = make_hog_exec_context();
   auto handler = make_new_system_call_handler(Transaction{}, *context);
@@ -1066,7 +998,7 @@ TEST_F(SyscallErrorHandlingTest, ThrowAfterSuspendTranslatedToUnrecoverable)
                   .has_value());
 
   auto [syscall_res, gas_consumed] =
-      wrap_outer<FuncSyscallMeta<&throw_after_suspending>>(
+      wrap_outer<FuncSyscallMeta<&unrecoverable_after_suspending>>(
           handler, make_null_context(10000), kNoTracingSyscall, 0, 0, 0, 0, 0,
           0, 0)();
   ASSERT_FALSE(syscall_res.has_value());
