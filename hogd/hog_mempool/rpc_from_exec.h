@@ -71,8 +71,9 @@ public:
 
     for (size_t i = 0; i < connections_per_executor; ++i) {
       for (const ExecCard &card : cards) {
-        auto client = co_await create_client<ExecutorSched1>(
-            server_address_to_sockaddr(card.address), /*retry=*/false,
+        auto client = co_await make_rpc_try_client<ExecutorSched1>(
+            server_address_to_sockaddr(card.address), default_coropoll(),
+            /*retry=*/false,
             /*max_message_size=*/Executor::kMessageSize);
         if (!client) {
           panic("rpc_from_exec get_clients connect failed: {}",

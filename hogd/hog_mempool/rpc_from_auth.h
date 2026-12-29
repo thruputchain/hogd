@@ -154,8 +154,9 @@ public:
     AuthCard card;
     CHECK(Registration::registration().auth_registered(&card));
 
-    auto ret = co_await create_client<AuthMempool1>(
-        server_address_to_sockaddr(card.address_for_mempool), /*retry=*/false,
+    auto ret = co_await make_rpc_try_client<AuthMempool1>(
+        server_address_to_sockaddr(card.address_for_mempool),
+        default_coropoll(), /*retry=*/false,
         /*max_message_size=*/kBulkRpcMaxMessageSize);
     if (!ret) {
       panic("rpc_from_auth get_client connect failed: {}",

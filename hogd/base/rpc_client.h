@@ -28,14 +28,18 @@ template<typename RpcService>
 using rpc_client_t = typename RpcService::template client<
     x23::RpcStream<x23::RpcLogger>::ClientRef>;
 
+// Unlike rpc_client_t, its calls return a status instead of throwing.
 template<typename RpcService>
-x23::Async<hogd::ErrnoStatus<rpc_client_t<RpcService>>>
+using rpc_try_client_t = typename RpcService::template try_client<
+    x23::RpcStream<x23::RpcLogger>::ClientRef>;
+
+inline x23::Async<ErrnoStatus<x23::RpcStream<x23::RpcLogger>::Configurator>>
 // This function creates a coroutine, so be careful to only pass parameters by
 // reference if you know their lifetime will outlast the coroutine.
-make_rpc_client(sockaddr_storage ss, x23::CoroPoll &cp, bool retry = false,
-                size_t max_message_size = x23::default_max_message_size)
+connect_rpc(sockaddr_storage ss, x23::CoroPoll &cp, bool retry,
+            size_t max_message_size)
 {
-  info("make_rpc_client: connecting to {}", x23::HostPort(ss));
+  info("connect_rpc: connecting to {}", x23::HostPort(ss));
   while (true) {
     std::expected<int, x23::Errno> res = co_await cp.tcpconnect(&ss);
     if (!res) {
@@ -52,8 +56,34 @@ make_rpc_client(sockaddr_storage ss, x23::CoroPoll &cp, bool retry = false,
 
     auto client_config = x23::rpc_stream_logged(cp, fd.release());
     client_config->max_message_size = max_message_size;
-    co_return client_config->template client<RpcService>();
+    co_return client_config;
   }
+}
+
+template<typename RpcService>
+x23::Async<hogd::ErrnoStatus<rpc_client_t<RpcService>>>
+make_rpc_client(sockaddr_storage ss, x23::CoroPoll &cp, bool retry = false,
+                size_t max_message_size = x23::default_max_message_size)
+{
+  auto stream = co_await connect_rpc(ss, cp, retry, max_message_size);
+  if (!stream) {
+    co_return std::unexpected(stream.error());
+  }
+  co_return (*stream)->template client<RpcService>();
+}
+
+template<typename RpcService>
+x23::Async<hogd::ErrnoStatus<rpc_try_client_t<RpcService>>>
+make_rpc_try_client(sockaddr_storage ss, x23::CoroPoll &cp, bool retry = false,
+                    size_t max_message_size = x23::default_max_message_size)
+{
+  auto stream = co_await connect_rpc(ss, cp, retry, max_message_size);
+  if (!stream) {
+    co_return std::unexpected(stream.error());
+  }
+  auto client = (*stream)->template try_client<RpcService>();
+  CHECK(client.has_value());
+  co_return std::move(*client);
 }
 
 template<typename RpcService>

@@ -122,8 +122,9 @@ public:
     ret.reserve(cards.size());
 
     for (const ShardCard &card : cards) {
-      auto client = co_await create_client<DbSched1>(
+      auto client = co_await make_rpc_try_client<DbSched1>(
           server_address_to_sockaddr(card.address_for_sched),
+          default_coropoll(),
           /*retry=*/false,
           /*max_message_size=*/kBulkRpcMaxMessageSize);
       if (!client) {

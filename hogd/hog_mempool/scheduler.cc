@@ -115,8 +115,7 @@ struct WriteNativeTokenAgeRecord {
   [[nodiscard]] x23::Async<x23::XdrStatus<void>>
   operator()(ChunkPosition /*position*/, ChunkItems<NativeTokenAge> ages) const
   {
-    auto result = co_await DbSched1::try_client{client->__send_call}
-                      .dbsched_write_native_token_ages(ages);
+    auto result = co_await client->dbsched_write_native_token_ages(ages);
     if (!result) {
       co_return result.error();
     }
@@ -368,9 +367,9 @@ Scheduler::read_average_native_token_ages(
         all.subspan(begin, std::min(max_native_token_ages_per_record_,
                                     all.size() - begin));
     const std::array<std::span<const ContractAddress>, 1> pieces{batch};
-    NativeTokenAgeResults results =
+    NativeTokenAgeResults results = RequiredReply::get(
         co_await db_sched_client_->dbsched_get_native_token_ages(
-            ChunkItems<ContractAddress>(pieces));
+            ChunkItems<ContractAddress>(pieces)));
     CHECK_EQ(results.size(), batch.size());
     for (size_t i = 0; i < results.size(); i++) {
       const NativeTokenAgeResult &res = results[i];

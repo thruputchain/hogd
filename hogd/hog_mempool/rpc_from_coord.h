@@ -283,13 +283,15 @@ public:
       genesis_value.proposal_header.network_hash = network_hash_;
       genesis_value.proposal_header.config_hash =
           compute_config_hash(genesis_configuration);
-      ret = co_await db_sched_client_->dbsched_load_genesis_configuration(
-          genesis_configuration, genesis_value);
+      ret = RequiredReply::get(
+          co_await db_sched_client_->dbsched_load_genesis_configuration(
+              genesis_configuration, genesis_value));
       if (ret != DbSchedResult::DbSchedResultOK) {
         co_return ret;
       }
 
-      DbTipResult db_res = co_await db_sched_client_->dbsched_get_tip();
+      DbTipResult db_res =
+          RequiredReply::get(co_await db_sched_client_->dbsched_get_tip());
       CHECK_EQ(db_res.result(), DbSchedResult::DbSchedResultOK);
       last_committed_block_ = db_res.db_tip();
       CHECK_EQ(last_committed_block_.value.proposal_header.block_height, 0);
@@ -449,12 +451,6 @@ public:
     co_return;
   }
 
-  void set_finish_executor_started_test_hook(
-      std::function<void(BlockID, size_t)> hook)
-  {
-    finish_executor_started_test_hook_ = std::move(hook);
-  }
-
   void set_propose_batch_result_test_hook(
       std::function<void(ExecProposeBatchResult &)> hook)
   {
@@ -476,11 +472,6 @@ public:
   void set_auth_data_wait_test_hook(std::function<void(BlockHeight)> hook)
   {
     auth_data_wait_test_hook_ = std::move(hook);
-  }
-
-  x23::Async<void> test_finish_all_executors(BlockID block_id)
-  {
-    co_await finish_all_executors(block_id);
   }
 
 private:
@@ -645,7 +636,13 @@ private:
     db_sched_client_ = std::make_shared<db_sched_client_t>(
         std::move((co_await MempoolDbRpc::get_clients())[0]));
     {
-      DbTipResult db_res = co_await db_sched_client_->dbsched_get_tip();
+      x23::XdrStatus<DbTipResult> tip =
+          co_await db_sched_client_->dbsched_get_tip();
+      if (!tip) {
+        throw std::runtime_error(
+            std::format("dbsched_get_tip failed: {}", tip.error()));
+      }
+      const DbTipResult &db_res = *tip;
       if (db_res.result() == DbSchedResult::DbSchedResultOK) {
         const DbTip &recovered_tip = db_res.db_tip();
         CHECK_GE(recovered_tip.value.proposal_header.block_height, 0);
@@ -730,7 +727,6 @@ private:
   x23::Async<DbBlockResult> commit_snapshot(BlockID block_id,
                                             ConsensusValue value);
   x23::Async<void> finish_block(BlockID block_id, size_t executor_idx);
-  x23::Async<void> finish_all_executors(BlockID block_id);
   x23::Vec<x23::DagNode<void>>
   add_finish_all_executors_nodes(x23::Dag &dag, const PendingBlock &cache,
                                  const x23::DagDeps &deps,
@@ -932,7 +928,6 @@ private:
   // reaches executor [i % n]. Batches spread over all of them.
   x23::Vec<exec_sched_client_t> exec_clients_;
   std::unique_ptr<event_sched_client_t> event_sched_client_;
-  std::function<void(BlockID, size_t)> finish_executor_started_test_hook_;
   std::function<void(ExecProposeBatchResult &)> propose_batch_result_test_hook_;
   std::function<x23::Async<void>(BlockHeight, const SignedTransactionBatch &,
                                  bool)>

@@ -50,9 +50,9 @@ public:
     EventCard card;
     CHECK(Registration::registration().event_registered(&card));
 
-    auto ret = co_await create_client<EventSched1>(
-        server_address_to_sockaddr(card.address_for_sched), /*retry=*/false,
-        kEventSchedulerRpcMaxMessageSize);
+    auto ret = co_await make_rpc_try_client<EventSched1>(
+        server_address_to_sockaddr(card.address_for_sched), default_coropoll(),
+        /*retry=*/false, kEventSchedulerRpcMaxMessageSize);
     if (!ret) {
       panic("rpc_from_event get_client connect failed: {}",
             ret.error().error_code().message());

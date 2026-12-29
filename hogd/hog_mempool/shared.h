@@ -4,8 +4,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
+#include <source_location>
 #include <string>
 #include <sys/socket.h>
+#include <utility>
 #include <vector>
 
 #include "auth_rpc.hh"
@@ -37,20 +39,16 @@
 
 namespace hogd {
 
-using auth_sched_client_t =
-    AuthMempool1::client<x23::RpcStream<x23::RpcLogger>::ClientRef>;
+using auth_sched_client_t = rpc_try_client_t<AuthMempool1>;
 
 using coord_sched_client_t =
     CoordScheduler1::client<x23::RpcStream<x23::RpcLogger>::ClientRef>;
 
-using db_sched_client_t =
-    DbSched1::client<x23::RpcStream<x23::RpcLogger>::ClientRef>;
+using db_sched_client_t = rpc_try_client_t<DbSched1>;
 
-using event_sched_client_t =
-    EventSched1::client<x23::RpcStream<x23::RpcLogger>::ClientRef>;
+using event_sched_client_t = rpc_try_client_t<EventSched1>;
 
-using exec_sched_client_t =
-    ExecutorSched1::client<x23::RpcStream<x23::RpcLogger>::ClientRef>;
+using exec_sched_client_t = rpc_try_client_t<ExecutorSched1>;
 
 using loadgen_client_t =
     LoadgenInterfaceV1::client<x23::RpcStream<x23::RpcLogger>::ClientRef>;
@@ -60,6 +58,24 @@ using sched_coord_client_t =
 
 using sched_db_client_t =
     SchedDb1::client<x23::RpcStream<x23::RpcLogger>::ClientRef>;
+
+// Unwraps the replies of the services the mempool cannot run without: a call
+// that fails ends the process.
+class RequiredReply {
+public:
+  RequiredReply() = delete;
+
+  template<typename T>
+  static T get(x23::XdrStatus<T> reply,
+               std::source_location caller = std::source_location::current())
+  {
+    if (!reply) [[unlikely]] {
+      panic("RPC from {}:{} failed: {}", caller.file_name(), caller.line(),
+            reply.error());
+    }
+    return std::move(*reply);
+  }
+};
 
 template<typename T>
 inline auto
