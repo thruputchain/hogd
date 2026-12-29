@@ -1713,7 +1713,7 @@ bm_frame_sweep(benchmark::State &state, uint32_t depth, uint64_t keys,
       -> std::optional<std::pair<SyscallCall, SyscallOutcome>> {
     for (uint64_t index = 0; index < keys; ++index) {
       write_item_key(memory_span, call.key_address, space, index);
-      const SyscallOutcome outcome =
+      SyscallOutcome outcome =
           invoke_syscall_entry(fixture.handler(), memory_span, call);
       benchmark::DoNotOptimize(outcome.gas);
       if (!outcome.ok) {
@@ -1819,7 +1819,7 @@ bm_nnint_cold(benchmark::State &state)
 
   int64_t calls = 0;
   for (auto _ : state) {
-    const std::optional<SyscallOutcome> outcome = next_call();
+    std::optional<SyscallOutcome> outcome = next_call();
     if (!outcome.has_value()) {
       break;
     }

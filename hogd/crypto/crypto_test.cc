@@ -1,11 +1,14 @@
 #include <array>
 #include <cstddef>
 #include <gtest/gtest.h>
+#include <string>
 
 #include <span>
 #include <string_view>
+#include <utility>
 #include <vector>
 
+#include "hogd/base/string.h"
 #include "hogd/base/types.h"
 #include "hogd/crypto/crypto.h"
 #include "hogd/crypto/domain_separators.h"
@@ -104,6 +107,131 @@ TEST(SHA256, IncrementalConcatEquivalence)
   with_middle_empty.update(std::span<const std::byte>{});
   with_middle_empty.update(b_bytes);
   EXPECT_EQ(with_middle_empty.finalize(), sha256(ab_bytes));
+}
+
+namespace {
+
+std::string
+sha256_hex(std::string_view msg)
+{
+  const SHA256Hash digest = sha256(std::as_bytes(std::span(msg)));
+  return encode_hex(std::as_bytes(std::span(digest)));
+}
+
+} // namespace
+
+// FIPS 180-4 example vectors: empty, one block, and two blocks.
+TEST(SHA256, KnownAnswers)
+{
+  EXPECT_EQ(sha256_hex(""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+  EXPECT_EQ(sha256_hex("abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+  EXPECT_EQ(sha256_hex(
+                "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1");
+}
+
+namespace {
+
+// A message whose bytes differ at every position.
+std::vector<std::byte>
+sha256_pattern(size_t len)
+{
+  std::vector<std::byte> msg(len);
+  for (size_t i = 0; i < len; ++i) {
+    msg[i] = static_cast<std::byte>(i * 131 + 7);
+  }
+  return msg;
+}
+
+} // namespace
+
+// Digests from Python's hashlib, for lengths on both sides of each padding
+// boundary: the length field fits in the last block up to 55 bytes mod 64.
+TEST(SHA256, PaddingBoundaries)
+{
+  const std::pair<size_t, std::string_view> cases[] = {
+      {1, "ca358758f6d27e6cf45272937977a748fd88391db679ceda7dc7bf1f005ee879"},
+      {55, "16ed9c4697ca11d5f6fb25ea7900252dd4cb97215d7f6d0b2bb3e2a86ac0ec72"},
+      {56, "939ada93b2fe1e9c596d767bb408567c83e253667f0b25e5be8e16f35f2cbac9"},
+      {63, "6073f83b09ae82016cdbe24c18996c48f0eaa08ca675d0f6b90b807fc29e0149"},
+      {64, "b337ba9b0c69c391364e985fdcb23a889887e59800832c92fbfa22b8a3c40304"},
+      {65, "9d6a3fb113b586b4ab97bc11c993a27bd9b7bbcb756e0646083dc47a679600e6"},
+      {119, "9773fbac8194c3d789af101b49b6a26073076895ef6e0f658432849dd477a43f"},
+      {120, "070a538f085dd94821d4dc197c5c8b791051891d4fa2a1bf25d3c275236676f7"},
+      {128, "485a94e53eba9717a5d8b7b4489cad92a752f1c5722e7dfd29dd164b7c438d11"},
+      {1000,
+       "533b698850849b7908b20a22658f639c0b2a476f1791f85f50188287c31a9aba"},
+  };
+  for (const auto &[len, expected] : cases) {
+    const std::vector<std::byte> msg = sha256_pattern(len);
+    const SHA256Hash digest = sha256(std::span<const std::byte>(msg));
+    EXPECT_EQ(encode_hex(std::as_bytes(std::span(digest))), expected) << len;
+  }
+}
+
+// Every way of cutting a message into three updates gives the one-shot
+// digest, for every length up to three blocks.
+TEST(SHA256, EverySplitMatchesOneShot)
+{
+  const std::vector<std::byte> all = sha256_pattern(192);
+  for (size_t len = 0; len <= all.size(); ++len) {
+    const std::span<const std::byte> msg(all.data(), len);
+    const SHA256Hash expected = sha256(msg);
+    for (size_t first = 0; first <= len; ++first) {
+      for (size_t second = first; second <= len; ++second) {
+        SHA256Hasher hasher;
+        hasher.update(msg.subspan(0, first));
+        hasher.update(msg.subspan(first, second - first));
+        hasher.update(msg.subspan(second));
+        ASSERT_EQ(hasher.finalize(), expected)
+            << len << " " << first << " " << second;
+      }
+    }
+  }
+}
+
+TEST(SHA256, ByteAtATimeMatchesOneShot)
+{
+  const std::vector<std::byte> msg = sha256_pattern(300);
+  SHA256Hasher hasher;
+  for (const std::byte &b : msg) {
+    hasher.update(std::span<const std::byte>(&b, 1));
+  }
+  EXPECT_EQ(hasher.finalize(), sha256(std::span<const std::byte>(msg)));
+}
+
+// A copy carries the hash so far, and the two then diverge.
+TEST(SHA256, CopyForksTheHash)
+{
+  const std::vector<std::byte> msg = sha256_pattern(150);
+  const std::span<const std::byte> bytes(msg);
+  for (const size_t fork_at :
+       {size_t{0}, size_t{10}, size_t{64}, size_t{100}}) {
+    SHA256Hasher original;
+    original.update(bytes.subspan(0, fork_at));
+    SHA256Hasher copy = original;
+    copy.update(bytes.subspan(fork_at));
+    EXPECT_EQ(copy.finalize(), sha256(bytes)) << fork_at;
+    EXPECT_EQ(original.finalize(), sha256(bytes.subspan(0, fork_at)))
+        << fork_at;
+  }
+}
+
+// finalize leaves a fresh hasher behind, whatever was buffered.
+TEST(SHA256, FinalizeResets)
+{
+  const std::vector<std::byte> msg = sha256_pattern(130);
+  const std::span<const std::byte> bytes(msg);
+  for (const size_t len : {size_t{0}, size_t{55}, size_t{56}, size_t{130}}) {
+    SHA256Hasher hasher;
+    hasher.update(bytes.subspan(0, len));
+    EXPECT_EQ(hasher.finalize(), sha256(bytes.subspan(0, len))) << len;
+    EXPECT_EQ(hasher.finalize(), sha256(std::span<const std::byte>{})) << len;
+    hasher.update(bytes);
+    EXPECT_EQ(hasher.finalize(), sha256(bytes)) << len;
+  }
 }
 
 TEST(Blake3, BasicUsage)
