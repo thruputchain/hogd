@@ -137,6 +137,20 @@ path_holds_nothing(const std::filesystem::path &path)
   return empty && !ec;
 }
 
+// Stored values are the little-endian height followed by body and event XDR.
+void
+make_tx_value(x23::Buf &value_out, BlockHeight block_height,
+              const ProposedTransaction &body, const TxEventLog &event_log)
+{
+  static_assert(std::endian::native == std::endian::little);
+  value_out.clear();
+  const auto height_bytes =
+      std::bit_cast<std::array<uint8_t, sizeof(block_height)>>(block_height);
+  const auto status =
+      x23::try_serialize_to(&value_out, height_bytes, body, event_log);
+  CHECK(status.has_value());
+}
+
 // Helper function to create a tx_index SST file chunk
 IndexerStatus<bool>
 create_tx_index_sst_chunk(
@@ -152,11 +166,9 @@ create_tx_index_sst_chunk(
   }
 
   // Collect entries for this chunk
-  std::vector<std::pair<std::string, std::string>> entries;
+  std::vector<std::pair<std::string, x23::Buf>> entries;
   entries.reserve(events_chunk.size());
   std::string key_buffer; // Reusable buffer for key construction
-
-  static_assert(std::endian::native == std::endian::little);
 
   // [events_chunk] and [bodies_chunk] are index-aligned.  When no body is
   // available (e.g. tests that only exercise the event-log path) an empty
@@ -168,21 +180,10 @@ create_tx_index_sst_chunk(
     const ProposedTransaction &body =
         i < bodies_chunk.size() ? bodies_chunk[i] : empty_body;
 
-    // Value layout: block_height || serialized ProposedTransaction (the tx
-    // body) || serialized TxEventLog. parse_tx_value decodes both payloads.
-    std::string value(reinterpret_cast<const char *>(&block_height),
-                      sizeof(block_height));
-
-    x23::Buf serialized;
-    const auto serialized_status =
-        x23::try_serialize_to(&serialized, body, event_log);
-    CHECK(serialized_status.has_value());
-    value.append(reinterpret_cast<const char *>(serialized.data()),
-                 serialized.size());
-
     // Index by transaction (in tx_index column family)
     IndexerKeyFormat::make_tx_key(key_buffer, event_log.tx_hash);
-    entries.emplace_back(key_buffer, value);
+    auto &entry = entries.emplace_back(key_buffer, x23::Buf{});
+    make_tx_value(entry.second, block_height, body, event_log);
   }
 
   // Sort entries for this chunk
@@ -200,7 +201,9 @@ create_tx_index_sst_chunk(
   }
 
   for (const auto &[key, value] : entries) {
-    status = sst_writer.Put(key, value);
+    status = sst_writer.Put(key, rocksdb::Slice(reinterpret_cast<const char *>(
+                                                    value.data()),
+                                                value.size()));
     if (!status.ok()) {
       error("Failed to add key to tx_index SST file {}: {}", chunk_idx,
             status.ToString());
@@ -426,19 +429,6 @@ apply_gap(BlockHeight expected_height)
   IndexerBlockApplyResult result(IndexerBlockApplyOutcome::IndexerBlockGap);
   result.gap().expected_height = expected_height;
   return result;
-}
-
-void
-make_tx_value(x23::Buf &value_out, BlockHeight block_height,
-              const ProposedTransaction &body, const TxEventLog &event_log)
-{
-  static_assert(std::endian::native == std::endian::little);
-  value_out.clear();
-  const auto height_bytes =
-      std::bit_cast<std::array<uint8_t, sizeof(block_height)>>(block_height);
-  const auto status =
-      x23::try_serialize_to(&value_out, height_bytes, body, event_log);
-  CHECK(status.has_value());
 }
 
 IndexerStatus<bool>
@@ -972,22 +962,18 @@ IndexDB::consume_events(BlockHeight block_height,
     }
   }
 
+  const auto remove_sst_files = [](std::span<const std::string> paths) {
+    for (const auto &file : paths) {
+      std::error_code ec;
+      std::filesystem::remove(file, ec);
+      if (ec) {
+        error("failed to remove temporary SST file {}: {}", file, ec.message());
+      }
+    }
+  };
   if (!sst_error.has_value()) {
-    // clean up intermediate files
-    for (const auto &file : tx_sst_paths) {
-      std::error_code ec;
-      std::filesystem::remove(file, ec);
-      if (ec) {
-        error("failed to remove temporary SST file {}: {}", file, ec.message());
-      }
-    }
-    for (const auto &file : contract_sst_paths) {
-      std::error_code ec;
-      std::filesystem::remove(file, ec);
-      if (ec) {
-        error("failed to remove temporary SST file {}: {}", file, ec.message());
-      }
-    }
+    remove_sst_files(tx_sst_paths);
+    remove_sst_files(contract_sst_paths);
     return sst_error;
   }
 
@@ -999,6 +985,20 @@ IndexDB::consume_events(BlockHeight block_height,
   ingest_options.allow_global_seqno =
       true; // Allow global seqno assignment (default, but explicit)
 
+  const auto check_sst_files_moved = [](std::span<const std::string> paths) {
+    for (const auto &file : paths) {
+      std::error_code ec;
+      const bool exists = std::filesystem::exists(file, ec);
+      if (ec) {
+        panic("failed to inspect ingested SST file {}: {}", file, ec.message());
+      }
+      if (exists) {
+        panic("SST file {} still exists after ingestion (expected to be moved)",
+              file);
+      }
+    }
+  };
+
   // Ingest all tx_index SST files at once (only non-empty ones)
   if (!created_tx_sst_paths.empty()) {
     rocksdb::Status status =
@@ -1006,40 +1006,12 @@ IndexDB::consume_events(BlockHeight block_height,
                                 ingest_options);
     if (!status.ok()) {
       error("Failed to ingest tx_index SST files: {}", status.ToString());
-      for (const auto &file : tx_sst_paths) {
-        std::error_code ec;
-        std::filesystem::remove(file, ec);
-        if (ec) {
-          error("failed to remove temporary SST file {}: {}", file,
-                ec.message());
-        }
-      }
-      for (const auto &file : contract_sst_paths) {
-        std::error_code ec;
-        std::filesystem::remove(file, ec);
-        if (ec) {
-          error("failed to remove temporary SST file {}: {}", file,
-                ec.message());
-        }
-      }
+      remove_sst_files(tx_sst_paths);
+      remove_sst_files(contract_sst_paths);
       return IndexerError(IndexerErrorCode::kInternal);
     }
 
-    // Verify files were moved (since move_files = true)
-    for (const auto &file : created_tx_sst_paths) {
-      std::error_code ec;
-      const bool exists = std::filesystem::exists(file, ec);
-      if (ec) {
-        error("failed to inspect ingested SST file {}: {}", file, ec.message());
-        return IndexerError(IndexerErrorCode::kInternal);
-      }
-      if (exists) {
-        panic(
-            "tx_index SST file {} still exists after ingestion (expected to be "
-            "moved)",
-            file);
-      }
-    }
+    check_sst_files_moved(created_tx_sst_paths);
   }
 
   // Ingest all contract index SST files at once (only non-empty ones)
@@ -1049,23 +1021,10 @@ IndexDB::consume_events(BlockHeight block_height,
                                 ingest_options);
     if (!status.ok()) {
       error("Failed to ingest contract_index SST files: {}", status.ToString());
+      remove_sst_files(contract_sst_paths);
       return IndexerError(IndexerErrorCode::kInternal);
     }
-    // Verify files were moved (since move_files = true)
-    for (const auto &file : created_contract_sst_paths) {
-      std::error_code ec;
-      const bool exists = std::filesystem::exists(file, ec);
-      if (ec) {
-        error("failed to inspect ingested SST file {}: {}", file, ec.message());
-        return IndexerError(IndexerErrorCode::kInternal);
-      }
-      if (exists) {
-        panic(
-            "contract_index SST file {} still exists after ingestion (expected "
-            "to be moved)",
-            file);
-      }
-    }
+    check_sst_files_moved(created_contract_sst_paths);
   }
 
   // Record the ingested height and advance the contiguous watermark.

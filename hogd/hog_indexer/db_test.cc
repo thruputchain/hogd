@@ -13,6 +13,7 @@
 #include <rocksdb/options.h>
 #include <rocksdb/perf_context.h>
 #include <rocksdb/perf_level.h>
+#include <rocksdb/status.h>
 #include <rocksdb/table.h>
 #include <span>
 #include <string_view>
@@ -58,6 +59,11 @@ protected:
   }
 
   TmpDir tmp_dir_;
+
+  static rocksdb::Status drop_contract_index(IndexDB &db)
+  {
+    return db.db_->DropColumnFamily(db.contract_cf_handle_);
+  }
 
   static void check_table_options(const IndexDB &db)
   {
@@ -291,6 +297,27 @@ TEST_F(IndexDBTest, ConsumeAndLookupTxEvents)
   auto included3 = db->get_tx_events(tx_hash3);
   ASSERT_FALSE(included3.has_value());
   EXPECT_EQ(included3.error(), IndexerErrorCode::kDBNotFound);
+}
+
+TEST_F(IndexDBTest, FailedContractIngestRemovesTemporaryFiles)
+{
+  auto db = IndexDB::make_new(tmp_dir_.directory());
+  ASSERT_TRUE(db.has_value());
+  const auto dropped = drop_contract_index(*db);
+  ASSERT_TRUE(dropped.ok()) << dropped.ToString();
+
+  TxEventLog log{};
+  log.events.emplace_back();
+  const auto consumed = db->consume_events(10, std::vector{log}, {});
+  ASSERT_FALSE(consumed.has_value());
+  EXPECT_EQ(consumed.error(), IndexerErrorCode::kInternal);
+  for (const auto &entry :
+       std::filesystem::directory_iterator(tmp_dir_.directory())) {
+    const auto name = entry.path().filename().string();
+    EXPECT_FALSE(name.starts_with("tx_index_") ||
+                 name.starts_with("contract_index_"))
+        << name;
+  }
 }
 
 // Read an SST-backed record, then check its payloads after the database closes.
