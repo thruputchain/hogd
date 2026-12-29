@@ -199,6 +199,8 @@ public:
 
   // Gateway-facing admission helper. This is deliberately not part of the
   // coordinator RPC service; MempoolGatewayRpc exposes it as SchedGateway1.
+  // Returns one outcome per transaction, or none if the batch is malformed. The
+  // gateway rejects a reply whose count does not match its request.
   x23::Async<SchedGatewaySubmitOutcomeBatch>
   submit_unvetted_with_outcomes(ParallelSignedTransactionBatch batch);
 
@@ -515,8 +517,7 @@ private:
                     InstrumentedCoroGuard &commit_guard);
 
   x23::Async<SchedGatewaySubmitOutcomeBatch>
-  submit_unvetted(ParallelSignedTransactionBatch batch,
-                  bool malformed_is_protocol_error);
+  submit_unvetted(ParallelSignedTransactionBatch batch);
 
   // clang-tidy complains that an exception may be thrown in the function
   // [operator=].

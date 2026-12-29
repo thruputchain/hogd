@@ -415,8 +415,7 @@ TEST(Mempool, SubmitUnvettedWithOutcomesRejectsMalformedBatch)
   ASSERT_EQ(batch.segment_tokens.size(), 1UL);
   batch.segment_tokens[0]++;
 
-  EXPECT_THROW(gateway.schedgateway_submit_tx_batch(std::move(batch))(),
-               std::runtime_error);
+  EXPECT_TRUE(gateway.schedgateway_submit_tx_batch(std::move(batch))().empty());
 }
 
 TEST(Mempool, RejectsUnfundedPubkeyAccountAfterAuthentication)

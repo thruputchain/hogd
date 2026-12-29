@@ -317,8 +317,7 @@ MempoolCoordinatorRpc::schedulercoord_submit_unvetted(
         "submit_unvetted rejected txs as the mempool has too many pending txs");
     co_return;
   }
-  co_await submit_unvetted(std::move(batch),
-                           /*malformed_is_protocol_error=*/false);
+  co_await submit_unvetted(std::move(batch));
   co_return;
 }
 
@@ -337,8 +336,7 @@ MempoolCoordinatorRpc::submit_unvetted_with_outcomes(
           elapsed);
     });
   });
-  co_return co_await submit_unvetted(std::move(batch),
-                                     /*malformed_is_protocol_error=*/true);
+  co_return co_await submit_unvetted(std::move(batch));
 }
 
 namespace {
@@ -479,8 +477,7 @@ MempoolCoordinatorRpc::verify_submission(const SignedTransactionBatch &txs,
 }
 
 x23::Async<SchedGatewaySubmitOutcomeBatch>
-MempoolCoordinatorRpc::submit_unvetted(ParallelSignedTransactionBatch batch,
-                                       bool malformed_is_protocol_error)
+MempoolCoordinatorRpc::submit_unvetted(ParallelSignedTransactionBatch batch)
 {
   auto txs = std::make_shared<SignedTransactionBatch>();
   auto original_indices = std::make_shared<x23::Vec<size_t>>();
@@ -500,9 +497,6 @@ MempoolCoordinatorRpc::submit_unvetted(ParallelSignedTransactionBatch batch,
           MempoolMetrics::instance()
               .rejected_malformed_unvetted_rpc_count.increment();
           info("submit_unvetted rejected malformed transaction batch");
-          if (malformed_is_protocol_error) {
-            throw std::runtime_error("malformed unvetted transaction batch");
-          }
           submit_dag.fail(x23::DagFailureKind::Cancelled, "decode batch");
           co_return;
         }
