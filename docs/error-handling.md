@@ -53,12 +53,11 @@ belongs to one transaction needs its own code.
   return `Unrecoverable` or `kInternal`. A `std::set_new_handler` that aborts,
   installed at startup, would end the process at the failed allocation and
   leave those catches with nothing to do.
-- **RPC failures:** each `DatabaseProxy` method that makes an RPC wraps the
-  throwing client in its own `catch`. `EventServerProxy::open_block` does not
-  catch at all.
-- **`HogDbCode` to `RPCError`:** there are two mappings, in `rpc_from_exec.cc`
-  and `rpc_from_gateway.cc`. The first sends four codes as
-  `kRPCTransactionFailed`, which hog-exec does not recognise. Only corruption or
-  a bug can produce them, so they should be `kRPCUnrecoverable`.
+- **RPC failures:** `EventServerProxy` still uses the throwing client in three
+  methods. `emit_event` and `report_tx_failure` wrap it in a `catch`, and
+  `open_block` does not catch at all.
+- **`RPCError` to `SystemErrorCode`:** hog-exec has two mappings,
+  `RpcReply::unexpected` in `database_proxy.cc` and
+  `EventServerProxy::rpc_status`.
 
 Delete each entry as it is fixed.
