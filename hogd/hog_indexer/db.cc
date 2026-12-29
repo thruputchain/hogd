@@ -10,7 +10,6 @@
 #include <expected>
 #include <filesystem>
 #include <format>
-#include <future>
 #include <memory>
 #include <numeric>
 #include <optional>
@@ -864,15 +863,15 @@ IndexDB::consume_events(BlockHeight block_height,
   // performance)
   env_options.allow_fallocate = true;
 
-  // Create worker pool and submit jobs for each column family
-  auto &pool = WorkerPool::get_default_pool();
+  // Results, paths, and options must outlive the jobs that borrow them.
+  std::array<IndexerStatus<bool>, kNumTxIndexChunks> tx_results{};
+  std::array<IndexerStatus<bool>, kNumContractIndexChunks> contract_results{};
+  WorkerPool::JobScope jobs;
+  jobs.reserve(kNumTxIndexChunks + kNumContractIndexChunks);
 
   // Create tx_index SST files in parallel (one per chunk)
   // Divide events into chunks first, then each thread collects, sorts, and
   // writes its chunk
-  std::vector<std::future<IndexerStatus<bool>>> tx_futures;
-  tx_futures.reserve(kNumTxIndexChunks);
-
   const auto tx_events_chunk_size =
       divide_up<size_t>(events.size(), kNumTxIndexChunks);
 
@@ -896,24 +895,19 @@ IndexDB::consume_events(BlockHeight block_height,
     auto *db_ptr = db_.get();
     CHECK_PTR(db_ptr);
 
-    auto future = pool.submit([db = db_ptr, tx_cf = tx_cf_handle_, block_height,
-                               events_chunk, bodies_chunk, &chunk_sst_path,
-                               &tx_sst_options, &env_options,
-                               i]() -> IndexerStatus<bool> {
-      return create_tx_index_sst_chunk(db, tx_cf, block_height, events_chunk,
-                                       bodies_chunk, chunk_sst_path,
-                                       tx_sst_options, env_options, i);
+    jobs.submit([db = db_ptr, tx_cf = tx_cf_handle_, block_height, events_chunk,
+                 bodies_chunk, &chunk_sst_path, &tx_sst_options, &env_options,
+                 &tx_results, i] {
+      tx_results[i] =
+          create_tx_index_sst_chunk(db, tx_cf, block_height, events_chunk,
+                                    bodies_chunk, chunk_sst_path,
+                                    tx_sst_options, env_options, i);
     });
-
-    tx_futures.push_back(std::move(future));
   }
 
   // Create contract_index SST files in parallel (one per chunk)
   // Divide events into chunks first, then each thread collects, sorts, and
   // writes its chunk
-  std::vector<std::future<IndexerStatus<bool>>> contract_futures;
-  contract_futures.reserve(kNumContractIndexChunks);
-
   const auto contract_events_chunk_size =
       divide_up<size_t>(events.size(), kNumContractIndexChunks);
 
@@ -935,30 +929,27 @@ IndexDB::consume_events(BlockHeight block_height,
     auto *db_ptr = db_.get();
     CHECK_PTR(db_ptr);
 
-    auto future = pool.submit([db = db_ptr, contract_cf = contract_cf_handle_,
-                               block_height, events_chunk, bodies_chunk,
-                               &chunk_sst_path, &contract_sst_options,
-                               &env_options, i]() -> IndexerStatus<bool> {
-      return create_contract_index_sst_chunk(db, contract_cf, block_height,
-                                             events_chunk, bodies_chunk,
-                                             chunk_sst_path,
-                                             contract_sst_options, env_options,
-                                             i);
+    jobs.submit([db = db_ptr, contract_cf = contract_cf_handle_, block_height,
+                 events_chunk, bodies_chunk, &chunk_sst_path,
+                 &contract_sst_options, &env_options, &contract_results, i] {
+      contract_results[i] =
+          create_contract_index_sst_chunk(db, contract_cf, block_height,
+                                          events_chunk, bodies_chunk,
+                                          chunk_sst_path, contract_sst_options,
+                                          env_options, i);
     });
-
-    contract_futures.push_back(std::move(future));
   }
 
   // wait for all SST files to be created
+  jobs.wait();
   IndexerStatus<void> sst_error = {};
 
   // Collect only filenames for SST files that were actually created
   std::vector<std::string> created_tx_sst_paths;
   std::vector<std::string> created_contract_sst_paths;
 
-  // Wait for all tx_index SST files to be created
-  for (size_t i = 0; i < tx_futures.size(); i++) {
-    auto result = tx_futures[i].get();
+  for (size_t i = 0; i < tx_results.size(); i++) {
+    const auto &result = tx_results[i];
     if (!result.has_value()) {
       sst_error = result.error();
       continue;
@@ -969,9 +960,8 @@ IndexDB::consume_events(BlockHeight block_height,
     }
   }
 
-  // Wait for all contract index chunks
-  for (size_t i = 0; i < contract_futures.size(); i++) {
-    auto result = contract_futures[i].get();
+  for (size_t i = 0; i < contract_results.size(); i++) {
+    const auto &result = contract_results[i];
     if (!result.has_value()) {
       sst_error = result.error();
       continue;
