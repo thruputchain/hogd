@@ -421,20 +421,6 @@ SyscallHandlerContext::start_mock_invocation_frame(Invocation const &invocation,
   auto stashed_parent_trace =
       to_handler().start_frame(std::move(frame_invocation), frame_flags,
                                ValidatedAuthTokens{});
-  if (!stashed_parent_trace.has_value()) {
-    // Child frame admission failed under memory pressure. start_frame() rolled
-    // back, so the handler has no new frame; skip publishing the mock-runtime
-    // and trace bookkeeping (which would otherwise leave an active frame with
-    // no backing mock runtime, #2507) and surface an unrecoverable FFI error
-    // (#3058). The reserved capacity and unreleased mock_runtime above are
-    // harmless.
-    // The parent is still running; close its kInvoke the way production does,
-    // via to_host_fn_error() with no gas consumed.
-    finish_pending_trace(stashed_parent_trace.error().to_host_fn_error());
-    error("unrecoverable: frame admission allocation failed in "
-          "start_mock_invocation_frame");
-    return kMakeFrameOpenError(kTestFFIErrorCodeUnrecoverableError);
-  }
 
   // finish_mock_invocation_frame() owns the record now. Must disarm: the
   // child's trace is active from here, and finishing against its empty
@@ -444,17 +430,8 @@ SyscallHandlerContext::start_mock_invocation_frame(Invocation const &invocation,
   // Push exactly one slot per mock frame so this stack stays in lockstep with
   // the handler's invocation-frame depth, and finish_mock_invocation_frame()
   // restores only the trace the finishing frame actually stashed. The slot may
-  // be null: the root frame has no parent trace to stash, and a best-effort
-  // trace drop (start_syscall_trace()/start_frame() clearing the active trace
-  // after an allocation failure, #2644/#2473) leaves start_frame() with nothing
-  // to hand back. Pushing conditionally would let a deeper untraced frame's
-  // finish pop and restore an ancestor's saved trace one frame too early, so a
-  // later finish re-finalizes the same Invoke syscall record and aborts on the
-  // gas_remaining_at_end guard in finish_syscall_trace() (#2948). The null
-  // placeholder is harmless: finish_frame() already tolerates a null stashed
-  // parent trace.
-  invocation_frame_trace_stack_.push_back(
-      std::move(stashed_parent_trace).value());
+  // be null when tracing is disabled or the frame has no parent.
+  invocation_frame_trace_stack_.push_back(std::move(stashed_parent_trace));
 
   // Capacity was reserved above, so this push_back cannot reallocate or throw.
   push_mock_runtime(mock_runtime.release());
