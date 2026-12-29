@@ -2650,9 +2650,8 @@ MempoolCoordinatorRpc::schedulercoord_commit_block(
   x23::DagCleanup fatal_commit_cleanup = commit_dag.cleanup(
       "fail internal commit error", [&]() -> x23::Async<void> {
         const x23::DagFailure failure = commit_dag.failure();
-        error("internal block {} commit failure in DAG node '{}': {}", block_id,
+        panic("internal block {} commit failure in DAG node '{}': {}", block_id,
               failure.node, failure.message());
-        CHECK(false);
         co_return;
       });
   fatal_commit_cleanup.arm();
