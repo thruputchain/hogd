@@ -38,13 +38,6 @@ namespace {
 constexpr std::string_view kLostEventServer =
     "lost the event server connection";
 
-template<typename T>
-bool
-xdr_equal(const T &lhs, const T &rhs)
-{
-  return x23::serialize(lhs) == x23::serialize(rhs);
-}
-
 } // namespace
 
 IndexerPullController::IndexerPullController(
@@ -115,7 +108,7 @@ IndexerPullController::initialize_origin_if_needed(
 {
   const IndexerProgress before = db_.durable_progress();
   if (before.state() == IndexerProgressState::IndexerProgressInitialized &&
-      xdr_equal(before.initialized().origin, origin)) {
+      before.initialized().origin == origin) {
     return false;
   }
 
@@ -127,12 +120,12 @@ IndexerPullController::initialize_origin_if_needed(
   }
   const IndexerProgress after = db_.durable_progress();
   if (after.state() != IndexerProgressState::IndexerProgressInitialized ||
-      !xdr_equal(after.initialized(), initialized.progress()) ||
-      !xdr_equal(after.initialized().origin, origin)) {
+      after.initialized() != initialized.progress() ||
+      after.initialized().origin != origin) {
     panic(
         "indexer epoch initialization returned inconsistent durable progress");
   }
-  return !xdr_equal(before, after);
+  return before != after;
 }
 
 bool
@@ -255,8 +248,8 @@ IndexerPullController::run(const std::stop_token &stop)
         const IndexerProgress durable = db_.durable_progress();
         if (durable.state() !=
                 IndexerProgressState::IndexerProgressInitialized ||
-            !xdr_equal(durable.initialized(), applied.progress()) ||
-            !xdr_equal(applied.progress().origin, pulled.origin) ||
+            durable.initialized() != applied.progress() ||
+            applied.progress().origin != pulled.origin ||
             applied.progress().contiguous_height != pulled_height ||
             applied.progress().last_consensus_hash !=
                 pulled_identity.consensus_hash) {
@@ -301,10 +294,10 @@ IndexerPullController::run(const std::stop_token &stop)
           mark_behind();
           break;
         }
-        if (!xdr_equal(durable, requested_progress) ||
+        if (durable != requested_progress ||
             durable.state() !=
                 IndexerProgressState::IndexerProgressInitialized ||
-            !xdr_equal(durable.initialized().origin, result.origin())) {
+            durable.initialized().origin != result.origin()) {
           panic("caught-up reply disagrees with current durable progress");
         }
         mark_caught_up();

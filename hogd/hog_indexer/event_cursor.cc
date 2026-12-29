@@ -7,6 +7,7 @@
 #include <string_view>
 
 #include "event_cursor_internal.hh"
+#include "hogd/base/log.h"
 #include "hogd/crypto/crypto.h"
 #include "indexer.hh"
 #include "pagination.hh"
@@ -51,7 +52,9 @@ std::string
 encode(EventCursorPayload payload)
 {
   payload.schema_version = kCursorVersion;
-  auto buf = x23::serialize(payload);
+  x23::Buf buf;
+  const auto buf_status = x23::try_serialize_to(&buf, payload);
+  CHECK(buf_status.has_value());
   return std::string(reinterpret_cast<const char *>(buf.data()), buf.size());
 }
 
