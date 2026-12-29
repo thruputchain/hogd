@@ -25,6 +25,7 @@
 #include "hogd/hog_exec/runtime/item/database_proxy.h"
 #include "hogd/hog_exec/runtime/item/storage_snapshot_cache.h"
 #include "hogd/hog_exec/runtime/view/view.h"
+#include "hogd/hog_exec/shared.h"
 #include "hogd/version.h"
 #include "invoke_flag.hh"
 #include "network.hh"
