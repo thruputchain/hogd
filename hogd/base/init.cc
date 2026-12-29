@@ -2,6 +2,7 @@
 
 #include <cerrno>
 #include <cstring>
+#include <new>
 #include <sys/resource.h>
 #include <sys/utsname.h>
 #include <unistd.h>
@@ -49,6 +50,10 @@ raise_nofile_soft_limit()
 GStatus<void>
 base_init()
 {
+  // A failed allocation ends the process here, before std::bad_alloc can unwind
+  // past operations still in flight.
+  std::set_new_handler([] { panic("out of memory"); });
+
   struct utsname buf;
   int cret = uname(&buf);
   if (cret < 0)
