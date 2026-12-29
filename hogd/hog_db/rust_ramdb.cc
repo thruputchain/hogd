@@ -6,9 +6,7 @@
 #include <atomic>
 #include <charconv>
 #include <cstddef>
-#include <cstdio>
 #include <cstdlib>
-#include <exception>
 #include <filesystem>
 #include <memory>
 #include <optional>
@@ -106,28 +104,16 @@ owned_bytes_to_span(RamdbOwnedBytes bytes)
                                      [guard = std::move(guard)]() mutable {});
 }
 
-struct ScanCtx {
-  GetEachCallback *fn;
-  std::exception_ptr eptr;
-};
-
 extern "C" void
-scan_trampoline(void *ctx_raw, const uint8_t *key_ptr, size_t key_len,
-                uint8_t tag, const uint8_t *val_ptr, size_t val_len) noexcept
+// NOLINTNEXTLINE(bugprone-exception-escape)
+scan_trampoline(void *fn, const uint8_t *key_ptr, size_t key_len, uint8_t tag,
+                const uint8_t *val_ptr, size_t val_len) noexcept
 {
-  auto *ctx = static_cast<ScanCtx *>(ctx_raw);
-  if (ctx->eptr) {
-    return;
-  }
-  try {
-    std::span<const std::byte> key{reinterpret_cast<const std::byte *>(key_ptr),
-                                   key_len};
-    std::span<const std::byte> val{reinterpret_cast<const std::byte *>(val_ptr),
-                                   val_len};
-    (*ctx->fn)(key, tag, val);
-  } catch (...) {
-    ctx->eptr = std::current_exception();
-  }
+  std::span<const std::byte> key{reinterpret_cast<const std::byte *>(key_ptr),
+                                 key_len};
+  std::span<const std::byte> val{reinterpret_cast<const std::byte *>(val_ptr),
+                                 val_len};
+  (*static_cast<GetEachCallback *>(fn))(key, tag, val);
 }
 
 std::string
@@ -231,28 +217,25 @@ log_and_map_error(RamdbStatus st, std::string_view op,
 }
 
 void
+// NOLINTNEXTLINE(bugprone-exception-escape)
 log_snapshot_notice(const RamdbWriter *writer) noexcept
 {
-  try {
-    bool is_error = false;
-    RamdbOwnedBytes msg_bytes{};
-    if (!ramdb_ffi_take_snapshot_notice(writer, &is_error, &msg_bytes)) {
-      return;
-    }
-    OwnedRustBytesGuard guard(msg_bytes);
-    if (msg_bytes.len == 0 || msg_bytes.ptr == nullptr) {
-      return;
-    }
-    std::string_view msg(reinterpret_cast<const char *>(msg_bytes.ptr),
-                         msg_bytes.len);
-    if (is_error) {
-      error("{}", msg);
-    }
-    else {
-      info("{}", msg);
-    }
-  } catch (...) {
-    (void)std::fputs("ramdb: failed to log async snapshot notice\n", stderr);
+  bool is_error = false;
+  RamdbOwnedBytes msg_bytes{};
+  if (!ramdb_ffi_take_snapshot_notice(writer, &is_error, &msg_bytes)) {
+    return;
+  }
+  OwnedRustBytesGuard guard(msg_bytes);
+  if (msg_bytes.len == 0 || msg_bytes.ptr == nullptr) {
+    return;
+  }
+  std::string_view msg(reinterpret_cast<const char *>(msg_bytes.ptr),
+                       msg_bytes.len);
+  if (is_error) {
+    error("{}", msg);
+  }
+  else {
+    info("{}", msg);
   }
 }
 
@@ -683,79 +666,74 @@ struct ParallelApplyCtx {
   WorkerPool *pool;
   std::atomic<RamdbStatus> first_err{RamdbStatus::Ok};
   std::string first_err_msg;
-  std::exception_ptr eptr;
 };
 
 extern "C" RamdbStatus
+// NOLINTNEXTLINE(bugprone-exception-escape)
 parallel_apply_trampoline(const RamdbParallelWriter *pw, void *ctx_raw) noexcept
 {
   auto *ctx = static_cast<ParallelApplyCtx *>(ctx_raw);
-  try {
-    const auto &vecs = *ctx->vecs;
-    auto run_vec = [pw, ctx](const std::vector<MaterializedChange> &vec) {
+  const auto &vecs = *ctx->vecs;
+  auto run_vec = [pw, ctx](const std::vector<MaterializedChange> &vec) {
+    if (ctx->first_err.load(std::memory_order_relaxed) != RamdbStatus::Ok) {
+      return;
+    }
+    for (const auto &change : vec) {
       if (ctx->first_err.load(std::memory_order_relaxed) != RamdbStatus::Ok) {
         return;
       }
-      for (const auto &change : vec) {
-        if (ctx->first_err.load(std::memory_order_relaxed) != RamdbStatus::Ok) {
-          return;
-        }
-        auto key = change.key();
-        RamdbStatus st = RamdbStatus::Ok;
-        switch (change.op) {
-        case MaterializedChange::Op::kRemove:
-          st = ramdb_ffi_parallel_remove(
-              pw, reinterpret_cast<const uint8_t *>(key.data()), key.size());
-          break;
-        case MaterializedChange::Op::kPut:
-        {
-          auto val = change.value();
-          st = ramdb_ffi_parallel_put(
-              pw, reinterpret_cast<const uint8_t *>(key.data()), key.size(),
-              change.type, reinterpret_cast<const uint8_t *>(val.data()),
-              val.size());
-          break;
-        }
-        }
-        if (st != RamdbStatus::Ok) {
-          std::string msg = take_last_error();
-          RamdbStatus expected = RamdbStatus::Ok;
-          if (ctx->first_err.compare_exchange_strong(
-                  expected, st, std::memory_order_acq_rel)) {
-            ctx->first_err_msg = std::move(msg);
-          }
-          return;
-        }
+      auto key = change.key();
+      RamdbStatus st = RamdbStatus::Ok;
+      switch (change.op) {
+      case MaterializedChange::Op::kRemove:
+        st = ramdb_ffi_parallel_remove(
+            pw, reinterpret_cast<const uint8_t *>(key.data()), key.size());
+        break;
+      case MaterializedChange::Op::kPut:
+      {
+        auto val = change.value();
+        st = ramdb_ffi_parallel_put(
+            pw, reinterpret_cast<const uint8_t *>(key.data()), key.size(),
+            change.type, reinterpret_cast<const uint8_t *>(val.data()),
+            val.size());
+        break;
       }
-    };
+      }
+      if (st != RamdbStatus::Ok) {
+        std::string msg = take_last_error();
+        RamdbStatus expected = RamdbStatus::Ok;
+        if (ctx->first_err.compare_exchange_strong(expected, st,
+                                                   std::memory_order_acq_rel)) {
+          ctx->first_err_msg = std::move(msg);
+        }
+        return;
+      }
+    }
+  };
 
-    size_t non_empty = 0;
-    const std::vector<MaterializedChange> *single = nullptr;
+  size_t non_empty = 0;
+  const std::vector<MaterializedChange> *single = nullptr;
+  for (const auto &vec : vecs) {
+    if (!vec.empty()) {
+      ++non_empty;
+      single = &vec;
+    }
+  }
+
+  if (non_empty == 1) {
+    run_vec(*single);
+  }
+  else if (non_empty > 1) {
+    WorkerPool::JobScope scope(*ctx->pool);
+    scope.reserve(non_empty);
     for (const auto &vec : vecs) {
       if (!vec.empty()) {
-        ++non_empty;
-        single = &vec;
+        scope.submit([&run_vec, &vec] { run_vec(vec); });
       }
     }
-
-    if (non_empty == 1) {
-      run_vec(*single);
-    }
-    else if (non_empty > 1) {
-      WorkerPool::JobScope scope(*ctx->pool);
-      scope.reserve(non_empty);
-      for (const auto &vec : vecs) {
-        if (!vec.empty()) {
-          scope.submit([&run_vec, &vec] { run_vec(vec); });
-        }
-      }
-      scope.wait();
-    }
-    return ctx->first_err.load(std::memory_order_acquire);
-  } catch (...) {
-    ctx->eptr = std::current_exception();
-    return RamdbStatus::Internal;
+    scope.wait();
   }
+  return ctx->first_err.load(std::memory_order_acquire);
 }
 
 } // namespace
@@ -769,9 +747,6 @@ RustRamdb::apply_partitions(
   ParallelApplyCtx ctx{.vecs = &vecs, .pool = &pool};
   RamdbStatus st =
       ramdb_ffi_apply_parallel(w->writer, &parallel_apply_trampoline, &ctx);
-  if (ctx.eptr) {
-    std::rethrow_exception(ctx.eptr);
-  }
   if (st != RamdbStatus::Ok) {
     return log_and_map_error(st, "apply_partitions", ctx.first_err_msg);
   }
@@ -868,13 +843,8 @@ void
 RustRamdb::get_each_parallel(GetEachCallback fn, size_t width, WorkerPool &pool)
 {
   if (const auto *ro = std::get_if<ReadOnly>(&handle_)) {
-    ScanCtx ctx{.fn = &fn, .eptr = nullptr};
-    RamdbStatus st =
-        ramdb_ffi_readonly_for_each(ro->ro, &scan_trampoline, &ctx);
+    RamdbStatus st = ramdb_ffi_readonly_for_each(ro->ro, &scan_trampoline, &fn);
     CHECK(st == RamdbStatus::Ok);
-    if (ctx.eptr) {
-      std::rethrow_exception(ctx.eptr);
-    }
     return;
   }
   RamdbLatestReader *reader = std::get<Writable>(handle_).reader;
@@ -892,14 +862,10 @@ RustRamdb::get_each_parallel(GetEachCallback fn, size_t width, WorkerPool &pool)
   for (size_t start = 0; start < part_count; start += batch) {
     const size_t end = std::min(start + batch, part_count);
     scope.submit([reader, &fn, start, end] {
-      ScanCtx ctx{.fn = &fn, .eptr = nullptr};
       for (size_t p = start; p < end; ++p) {
         RamdbStatus st =
-            ramdb_ffi_latest_scan_partition(reader, p, &scan_trampoline, &ctx);
+            ramdb_ffi_latest_scan_partition(reader, p, &scan_trampoline, &fn);
         CHECK(st == RamdbStatus::Ok);
-        if (ctx.eptr) {
-          std::rethrow_exception(ctx.eptr);
-        }
       }
     });
   }

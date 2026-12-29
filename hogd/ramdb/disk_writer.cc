@@ -10,7 +10,6 @@
 #include <cstring>
 #include <format>
 #include <mutex>
-#include <new>
 #include <span>
 #include <stop_token>
 #include <string>
@@ -255,17 +254,9 @@ DiskWriter::sync()
 
   std::unique_lock ul(to_disk_lock_);
 
-  // Reserve the queue slots (one per dirty head plus the commit marker) before
-  // draining any head, so an allocation failure here leaves the heads and
-  // to_disk_ untouched: the sync fails atomically and is retryable instead of
-  // stranding drained loglets with no following commit marker (#2657).
-  try {
-    to_disk_.reserve(to_disk_.size() + heads_.size() + 1);
-  } catch (const std::bad_alloc &) {
-    return DBError(DBCode::kNoMemory);
-  }
+  // One slot per dirty head plus the commit marker.
+  to_disk_.reserve(to_disk_.size() + heads_.size() + 1);
 
-  // Set the writer's timing cutoff after the queue reservation succeeds.
   if (collect_sync_stats_) {
     sync_begin_.store(clock::now().time_since_epoch().count(),
                       std::memory_order_relaxed);
