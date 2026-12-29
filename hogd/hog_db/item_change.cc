@@ -105,7 +105,7 @@ AuthDataItem::count_active_keys() const
 }
 
 bool
-AuthDataItem::introduces_duplicate_signer() const
+AuthDataItem::introduces_duplicate_signer(AuthDataItem const *checked) const
 {
   // The key a slot holds once this change is applied: its change where it
   // has one, the committed key otherwise. Null for an empty slot.
@@ -117,8 +117,17 @@ AuthDataItem::introduces_duplicate_signer() const
     return base_auth_data_.public_keys[slot].get();
   };
 
+  // checked passed against the same table, so only a pair including a slot
+  // whose change differs from checked's can be a new duplicate.
+  if (checked != nullptr && (checked->row_exists_ != row_exists_ ||
+                             checked->base_auth_data_ != base_auth_data_)) {
+    checked = nullptr;
+  }
   for (size_t slot = 0; slot < kMaxSigners; ++slot) {
-    if (!pk_changes_[slot].has_value()) {
+    bool const recheck = checked != nullptr
+                             ? pk_changes_[slot] != checked->pk_changes_[slot]
+                             : pk_changes_[slot].has_value();
+    if (!recheck) {
       continue;
     }
     PublicKeyConfig const *registered = effective(slot);
@@ -126,7 +135,9 @@ AuthDataItem::introduces_duplicate_signer() const
       continue; // a clear introduces nothing
     }
     for (size_t other = 0; other < kMaxSigners; ++other) {
-      if (other == slot) {
+      // A pair neither slot changes is a committed duplicate.
+      if (other == slot ||
+          (!pk_changes_[slot].has_value() && !pk_changes_[other].has_value())) {
         continue;
       }
       PublicKeyConfig const *held = effective(other);

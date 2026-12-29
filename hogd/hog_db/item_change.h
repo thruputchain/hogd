@@ -409,8 +409,10 @@ public:
   // reservation path refuses the change with DuplicateSigner. Only slots the
   // change sets are checked: a duplicate already committed does not block
   // changes that leave it alone, and a change that clears one copy while
-  // keeping the other is a move, not a duplicate.
-  bool introduces_duplicate_signer() const;
+  // keeping the other is a move, not a duplicate. checked, if not null, is a
+  // change the check already passed; only slots that differ from it are
+  // compared.
+  bool introduces_duplicate_signer(AuthDataItem const *checked) const;
 
 private:
   std::array<std::optional<PublicKeyConfigOpt>, kMaxSigners> pk_changes_;

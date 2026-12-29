@@ -888,6 +888,38 @@ TEST(AuthLockTest, CommittedDuplicateBlocksOnlyFurtherCopies)
   EXPECT_EQ(reason, DbConflictCode::DuplicateSigner);
 }
 
+// Modifying a held change refuses a key it adds to a second slot and a
+// dropped clear that restores a committed copy of a pending key, and allows
+// a threshold-only update.
+TEST(AuthLockTest, ModifyRefusesANewDuplicate)
+{
+  AddressAuthData base = make_base_auth_data({0});
+  AuthLock lock(base);
+
+  auto move = make_auth_item(base, {{0, nullptr}, {1, make_test_pk_config(0)}});
+  ASSERT_TRUE(lock.try_atomic_change_lock(nullptr, &move, make_dummy_context())
+                  .has_value());
+
+  for (auto const &modified :
+       {make_auth_item(base, {{0, nullptr},
+                              {1, make_test_pk_config(0)},
+                              {2, make_test_pk_config(0)}}),
+        make_auth_item(base, {{1, make_test_pk_config(0)}})}) {
+    std::optional<DbConflictCode> reason;
+    LockContext ctx = make_reason_context(reason);
+    auto status = lock.try_atomic_change_lock(&move, &modified, ctx);
+    ASSERT_FALSE(status.has_value());
+    EXPECT_EQ(reason, DbConflictCode::DuplicateSigner);
+  }
+
+  auto threshold =
+      make_auth_item(base, {{0, nullptr}, {1, make_test_pk_config(0)}});
+  threshold.get()->set_new_required_weight(Weight{7});
+  EXPECT_TRUE(
+      lock.try_atomic_change_lock(&move, &threshold, make_dummy_context())
+          .has_value());
+}
+
 // An exclusive reservation refuses a duplicate too: ExclusiveLock prices the
 // change without an AuthLock, and a refusal left to the commit's admission
 // would come after the transaction's balance changes committed.
