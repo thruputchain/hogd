@@ -669,7 +669,8 @@ template<typename R> struct [[nodiscard]] Async {
     promise_type &p = callee_.promise();
     if (!p.await_ready()) {
       std::binary_semaphore wait(0);
-      auto h = [&wait](this auto) -> Suspended {
+      // noexcept: unwinding here would destroy the callee while it runs.
+      auto h = [&wait](this auto) noexcept -> Suspended {
         wait.release();
         co_return;
       }();
