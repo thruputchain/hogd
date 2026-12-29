@@ -282,109 +282,101 @@ public:
     auto wrapped_f =
         [f = std::forward<decltype(lambda)>(lambda)](
             NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
-      try {
-        // Mirror the sdk entrypoint glue: an args-decode failure (parse
-        // error, trailing bytes) or a forwarded auth-handle count that does
-        // not match the method's SignedToken arguments aborts the frame with
-        // LibraryExn::Handling(DecodingArgs), byte-identical to an RV32
-        // contract's wrapper, not a plain frame fault. See
-        // default_wallet_parity_test.cc's malformed-calldata cases.
-        auto decoding_args_abort = [&ctx]() -> InvokeStatus<void> {
-          LibraryExn exn(LibraryExn::kLibraryExnHandling);
-          exn.handling() = HandlingError(HandlingError::kHandlingDecodingArgs);
-          auto buf = x23::serialize_cxs(kLibraryExceptionSelector, exn);
-          if (!buf) {
-            return InvokeError{InvokeErrorCode::Deterministic};
-          }
-          ctx.handler().set_return_buffer(ReturnBuffer(buf->begin(),
-                                                       buf->end()),
-                                          true, {});
-          return {};
-        };
-
-        // Charge the decode before doing it, so a frame that cannot pay runs
-        // out of gas without materializing anything.
-        auto const &calldata = ctx.handler().get_calldata();
-        if (!ctx.consume_gas(decode_gas(calldata.size()))) {
-          co_return InvokeError{InvokeErrorCode::OutOfGas};
+      // Mirror the sdk entrypoint glue: an args-decode failure (parse
+      // error, trailing bytes) or a forwarded auth-handle count that does
+      // not match the method's SignedToken arguments aborts the frame with
+      // LibraryExn::Handling(DecodingArgs), byte-identical to an RV32
+      // contract's wrapper, not a plain frame fault. See
+      // default_wallet_parity_test.cc's malformed-calldata cases.
+      auto decoding_args_abort = [&ctx] -> InvokeStatus<void> {
+        LibraryExn exn(LibraryExn::kLibraryExnHandling);
+        exn.handling() = HandlingError(HandlingError::kHandlingDecodingArgs);
+        auto buf = x23::serialize_cxs(kLibraryExceptionSelector, exn);
+        if (!buf) {
+          return InvokeError{InvokeErrorCode::Deterministic};
         }
-        auto args = Serializer<Format>::template deserialize<args_t>(
-            std::as_bytes(std::span(calldata)));
-        if (!args.has_value()) {
-          co_return decoding_args_abort();
+        ctx.handler().set_return_buffer(ReturnBuffer(buf->begin(), buf->end()),
+                                        true, {});
+        return {};
+      };
+
+      // Charge the decode before doing it, so a frame that cannot pay runs
+      // out of gas without materializing anything.
+      auto const &calldata = ctx.handler().get_calldata();
+      if (!ctx.consume_gas(decode_gas(calldata.size()))) {
+        co_return InvokeError{InvokeErrorCode::OutOfGas};
+      }
+      auto args = Serializer<Format>::template deserialize<args_t>(
+          std::as_bytes(std::span(calldata)));
+      if (!args.has_value()) {
+        co_return decoding_args_abort();
+      }
+      if (!detail::assign_auth_handles(
+              *args, ctx.handler().get_parent_supplied_auth_token_count())) {
+        co_return decoding_args_abort();
+      }
+
+      // Invoke the body and await it. extra_args is hoisted into this
+      // frame because the body holds references into it across suspensions;
+      // the inner lambda only forwards the call, so it is not itself a
+      // coroutine.
+      auto extra_args = detail::NativeContractArgs<fn_t>::extra_args(ctx);
+      auto return_value = co_await [&]<size_t... Is>(std::index_sequence<Is...>)
+          -> x23::Async<InvokeStatus<return_t>> {
+        return [&]<size_t... ExtraIs>(std::index_sequence<ExtraIs...>) {
+          // The decoded arguments are not used after the call, so the
+          // by-value parameters take them by move.
+          return f(std::get<ExtraIs>(extra_args)...,
+                   std::move(std::get<Is>(*args))...);
+        }(std::make_index_sequence<std::tuple_size_v<decltype(extra_args)>>());
+      }(std::make_index_sequence<std::tuple_size_v<args_t>>());
+      if (!return_value.has_value()) {
+        co_return return_value.error();
+      }
+
+      // Now we check whether the return value is a plain value,
+      // or a variant of Result<T,E>
+
+      auto do_return = [&ctx](auto const &r) -> InvokeStatus<void> {
+        auto return_buffer = Serializer<Format>::serialize(r);
+        if (!return_buffer.has_value()) {
+          return InvokeError{InvokeErrorCode::Deterministic};
         }
-        if (!detail::assign_auth_handles(
-                *args, ctx.handler().get_parent_supplied_auth_token_count())) {
-          co_return decoding_args_abort();
-        }
+        ctx.handler().set_return_buffer(std::move(*return_buffer), false, {});
+        return {};
+      };
 
-        // Invoke the body and await it. extra_args is hoisted into this
-        // frame because the body holds references into it across suspensions;
-        // the inner lambda only forwards the call, so it is not itself a
-        // coroutine.
-        auto extra_args = detail::NativeContractArgs<fn_t>::extra_args(ctx);
-        auto return_value =
-            co_await [&]<size_t... Is>(std::index_sequence<Is...>)
-            -> x23::Async<InvokeStatus<return_t>> {
-          return [&]<size_t... ExtraIs>(std::index_sequence<ExtraIs...>) {
-            // The decoded arguments are not used after the call, so the
-            // by-value parameters take them by move.
-            return f(std::get<ExtraIs>(extra_args)...,
-                     std::move(std::get<Is>(*args))...);
-          }(std::make_index_sequence<
-                     std::tuple_size_v<decltype(extra_args)>>());
-        }(std::make_index_sequence<std::tuple_size_v<args_t>>());
-        if (!return_value.has_value()) {
-          co_return return_value.error();
-        }
+      // Serialize error as (u64 selector, CXS body) and set as revert buffer.
+      auto do_revert = [&ctx](auto const &err_value) -> InvokeStatus<void> {
+        auto buf = err_value.serialize();
+        if (!buf)
+          return InvokeError{InvokeErrorCode::Deterministic};
+        ctx.handler().set_return_buffer(std::move(*buf), true, {});
+        return {};
+      };
 
-        // Now we check whether the return value is a plain value,
-        // or a variant of Result<T,E>
+      if constexpr (is_contract_result_type<return_t>) {
+        auto const &r = *return_value;
 
-        auto do_return = [&ctx](auto const &r) -> InvokeStatus<void> {
-          auto return_buffer = Serializer<Format>::serialize(r);
-          if (!return_buffer.has_value()) {
-            return InvokeError{InvokeErrorCode::Deterministic};
-          }
-          ctx.handler().set_return_buffer(std::move(*return_buffer), false, {});
-          return {};
-        };
-
-        // Serialize error as (u64 selector, CXS body) and set as revert buffer.
-        auto do_revert = [&ctx](auto const &err_value) -> InvokeStatus<void> {
-          auto buf = err_value.serialize();
-          if (!buf)
-            return InvokeError{InvokeErrorCode::Deterministic};
-          ctx.handler().set_return_buffer(std::move(*buf), true, {});
-          return {};
-        };
-
-        if constexpr (is_contract_result_type<return_t>) {
-          auto const &r = *return_value;
-
-          if (r.is_ok()) {
-            // void is so annoying
-            if constexpr (std::is_same_v<decltype(r.ok()), void>) {
-              co_return do_return(std::tuple<>{});
-            }
-            else {
-              co_return do_return(r.ok());
-            }
-          }
-          co_return do_revert(r.err());
-        }
-        else {
-          // otherwise, return the received value
-          if constexpr (std::is_same_v<decltype(*return_value), void>) {
+        if (r.is_ok()) {
+          // void is so annoying
+          if constexpr (std::is_same_v<decltype(r.ok()), void>) {
             co_return do_return(std::tuple<>{});
           }
           else {
-            co_return do_return(*return_value);
+            co_return do_return(r.ok());
           }
         }
-      } catch (...) {
-        error("unrecoverable: unexpected exception in native contract");
-        co_return InvokeError{InvokeErrorCode::Unrecoverable};
+        co_return do_revert(r.err());
+      }
+      else {
+        // otherwise, return the received value
+        if constexpr (std::is_same_v<decltype(*return_value), void>) {
+          co_return do_return(std::tuple<>{});
+        }
+        else {
+          co_return do_return(*return_value);
+        }
       }
     };
 
