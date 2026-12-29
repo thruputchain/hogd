@@ -2,6 +2,7 @@
 #include "block_query_internal.hh"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <cstdint>
@@ -428,19 +429,18 @@ apply_gap(BlockHeight expected_height)
   return result;
 }
 
-std::string
-make_tx_value(BlockHeight block_height, const ProposedTransaction &body,
-              const TxEventLog &event_log)
+rocksdb::Slice
+make_tx_value(x23::Buf &value, BlockHeight block_height,
+              const ProposedTransaction &body, const TxEventLog &event_log)
 {
   static_assert(std::endian::native == std::endian::little);
-  std::string value(reinterpret_cast<const char *>(&block_height),
-                    sizeof(block_height));
-  x23::Buf serialized;
-  const auto status = x23::try_serialize_to(&serialized, body, event_log);
+  value.clear();
+  const auto height_bytes =
+      std::bit_cast<std::array<uint8_t, sizeof(block_height)>>(block_height);
+  const auto status =
+      x23::try_serialize_to(&value, height_bytes, body, event_log);
   CHECK(status.has_value());
-  value.append(reinterpret_cast<const char *>(serialized.data()),
-               serialized.size());
-  return value;
+  return {reinterpret_cast<const char *>(value.data()), value.size()};
 }
 
 IndexerStatus<bool>
@@ -1429,6 +1429,7 @@ IndexDB::apply_validated_committed_block(const IndexerOutboxOrigin &origin,
   const bool order_puts = events.size() >= kMinOrderedTransactions;
   rocksdb::WriteBatch batch;
   std::string key;
+  x23::Buf value;
   struct ContractRow {
     const ContractAddress *address;
     const TransactionHash *hash;
@@ -1461,7 +1462,7 @@ IndexDB::apply_validated_committed_block(const IndexerOutboxOrigin &origin,
     for (size_t i = 0; i < events.size(); ++i) {
       IndexerKeyFormat::make_tx_key(key, events[i].tx_hash);
       batch.Put(tx_cf_handle_, key,
-                make_tx_value(height, bodies[i], events[i]));
+                make_tx_value(value, height, bodies[i], events[i]));
       visit_contract_rows(i, put_contract);
     }
   }
@@ -1501,7 +1502,7 @@ IndexDB::apply_validated_committed_block(const IndexerOutboxOrigin &origin,
       const auto &event_log = events[i];
       IndexerKeyFormat::make_tx_key(key, event_log.tx_hash);
       batch.Put(tx_cf_handle_, key,
-                make_tx_value(height, bodies[i], event_log));
+                make_tx_value(value, height, bodies[i], event_log));
       visit_contract_rows(i, [&](ContractRow row) {
         contract_rows.push_back(row);
       });
