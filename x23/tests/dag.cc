@@ -171,6 +171,7 @@ TEST(Dag, ExceptionFailsGraphAndSuppressesDownstreamNodes)
   EXPECT_EQ(dag.failure().node, "a");
   EXPECT_FALSE(a.ready());
   EXPECT_FALSE(downstream_ran.load(std::memory_order_relaxed));
+  EXPECT_EQ(dag.failure().message(), "boom");
 }
 
 TEST(Dag, ExplicitFailureSuppressesDownstreamNodes)
@@ -192,6 +193,7 @@ TEST(Dag, ExplicitFailureSuppressesDownstreamNodes)
   EXPECT_EQ(dag.failure().node, "a");
   EXPECT_TRUE(a.ready());
   EXPECT_FALSE(downstream_ran.load(std::memory_order_relaxed));
+  EXPECT_EQ(dag.failure().message(), "cancelled");
 }
 
 TEST(Dag, RunningSiblingsDrainAfterFailure)

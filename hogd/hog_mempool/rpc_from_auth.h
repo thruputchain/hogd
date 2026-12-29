@@ -127,12 +127,16 @@ public:
 
     // Release the in-flight count even if the callback throws, so
     // unregister_callback() does not wait forever.
+#ifdef __cpp_exceptions
     std::exception_ptr failure;
     try {
+#endif
       co_await (*callback)(height, std::move(key_changes));
+#ifdef __cpp_exceptions
     } catch (...) {
       failure = std::current_exception();
     }
+#endif
 
     {
       x23::CoroGuard cg;
@@ -144,9 +148,11 @@ public:
       });
       callbacks_in_flight_.broadcast(&default_threadpool());
     }
+#ifdef __cpp_exceptions
     if (failure) {
       std::rethrow_exception(failure);
     }
+#endif
   }
 
   static x23::Async<auth_sched_client_t> get_client()
