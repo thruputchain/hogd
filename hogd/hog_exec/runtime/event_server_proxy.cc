@@ -25,8 +25,8 @@ connect_to_event_server(x23::HostPort const &host_port, x23::CpuMap const &map,
                         size_t max_message_size)
 {
   info("Connecting to event server on host port {}", host_port.show());
-  return make_rpc_multiclient<EventExecutor1>(host_port, true, map,
-                                              max_message_size);
+  return connect_rpc_multiclient(host_port, true, map, max_message_size)
+      ->try_client<EventExecutor1>();
 }
 
 } // namespace
@@ -34,8 +34,7 @@ connect_to_event_server(x23::HostPort const &host_port, x23::CpuMap const &map,
 EventServerProxy::EventServerProxy(x23::HostPort const &host_port,
                                    x23::CpuMap const &map,
                                    size_t max_message_size)
-  : client_{
-        connect_to_event_server(host_port, map, max_message_size).__send_call}
+  : client_(connect_to_event_server(host_port, map, max_message_size))
 {}
 
 PerTransactionEventServerProxy::PerTransactionEventServerProxy(
