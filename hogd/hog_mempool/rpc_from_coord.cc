@@ -1,6 +1,7 @@
 #include "hogd/hog_mempool/rpc_from_coord.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cassert>
 #include <chrono>
@@ -29,6 +30,7 @@
 #include "exec_result.hh"
 #include "exec_sched.hh"
 #include "header.hh"
+#include "hogd/base/async_join.h"
 #include "hogd/base/block_id.h"
 #include "hogd/base/chunked_vector.h"
 #include "hogd/base/coropoll.h"
@@ -115,9 +117,7 @@ hash_transactions(const SignedTransactionBatch &txs,
       co_return;
     }(&chunk, txs, tx_hashes, signed_tx_hashes));
   }
-  for (x23::Async<void> &handle : handles) {
-    co_await handle;
-  }
+  co_await AsyncJoin::all(handles);
   co_return;
 }
 
@@ -317,12 +317,11 @@ MempoolCoordinatorRpc::schedulercoord_submit_unvetted(
         "submit_unvetted rejected txs as the mempool has too many pending txs");
     co_return;
   }
-  co_await submit_unvetted(std::move(batch),
-                           /*malformed_is_protocol_error=*/false);
+  co_await submit_unvetted(std::move(batch));
   co_return;
 }
 
-x23::Async<SchedGatewaySubmitOutcomeBatch>
+x23::Async<SchedGatewaySubmitBatchResult>
 MempoolCoordinatorRpc::submit_unvetted_with_outcomes(
     ParallelSignedTransactionBatch batch)
 {
@@ -337,8 +336,7 @@ MempoolCoordinatorRpc::submit_unvetted_with_outcomes(
           elapsed);
     });
   });
-  co_return co_await submit_unvetted(std::move(batch),
-                                     /*malformed_is_protocol_error=*/true);
+  co_return co_await submit_unvetted(std::move(batch));
 }
 
 namespace {
@@ -377,21 +375,7 @@ MempoolCoordinatorRpc::verify_in_auth_rpcs(BlockHeight height,
                                                            end - start),
                         results, start));
   }
-  // Wait for every call before rethrowing. Unwinding early would destroy
-  // calls whose RPCs are still pending and that write into [results].
-  std::exception_ptr first_exception;
-  for (x23::Async<void> &call : calls) {
-    try {
-      co_await call;
-    } catch (...) {
-      if (!first_exception) {
-        first_exception = std::current_exception();
-      }
-    }
-  }
-  if (first_exception) {
-    std::rethrow_exception(first_exception);
-  }
+  co_await AsyncJoin::all(calls);
   co_return results;
 }
 
@@ -478,12 +462,12 @@ MempoolCoordinatorRpc::verify_submission(const SignedTransactionBatch &txs,
   }
 }
 
-x23::Async<SchedGatewaySubmitOutcomeBatch>
-MempoolCoordinatorRpc::submit_unvetted(ParallelSignedTransactionBatch batch,
-                                       bool malformed_is_protocol_error)
+x23::Async<SchedGatewaySubmitBatchResult>
+MempoolCoordinatorRpc::submit_unvetted(ParallelSignedTransactionBatch batch)
 {
   auto txs = std::make_shared<SignedTransactionBatch>();
   auto original_indices = std::make_shared<x23::Vec<size_t>>();
+  bool malformed = false;
   auto outcomes = std::make_shared<SchedGatewaySubmitOutcomeBatch>();
   auto tx_hashes = std::make_shared<TransactionHashBatch>();
   auto signed_tx_hashes = std::make_shared<SignedTransactionHashBatch>();
@@ -500,9 +484,7 @@ MempoolCoordinatorRpc::submit_unvetted(ParallelSignedTransactionBatch batch,
           MempoolMetrics::instance()
               .rejected_malformed_unvetted_rpc_count.increment();
           info("submit_unvetted rejected malformed transaction batch");
-          if (malformed_is_protocol_error) {
-            throw std::runtime_error("malformed unvetted transaction batch");
-          }
+          malformed = true;
           submit_dag.fail(x23::DagFailureKind::Cancelled, "decode batch");
           co_return;
         }
@@ -747,7 +729,14 @@ MempoolCoordinatorRpc::submit_unvetted(ParallelSignedTransactionBatch batch,
     std::ofstream graph_dot(dot_path, std::ios::out | std::ios::trunc);
     graph_dot << submit_dag.dot();
   }
-  co_return std::move(*outcomes);
+  if (malformed) {
+    co_return SchedGatewaySubmitBatchResult(
+        SchedGatewaySubmitBatchOutcome::SchedGatewaySubmitBatchMalformed);
+  }
+  SchedGatewaySubmitBatchResult result(
+      SchedGatewaySubmitBatchOutcome::SchedGatewaySubmitBatchOK);
+  result.outcomes() = std::move(*outcomes);
+  co_return result;
 }
 
 x23::Async<void>
@@ -958,19 +947,7 @@ MempoolCoordinatorRpc::finish_all_executors(BlockID block_id)
   for (size_t i = 0; i < one_client_per_executor().size(); i++) {
     handles.push_back(finish_block(block_id, /*executor_idx=*/i));
   }
-  std::exception_ptr first_exception;
-  for (x23::Async<void> &handle : handles) {
-    try {
-      co_await handle;
-    } catch (...) {
-      if (!first_exception) {
-        first_exception = std::current_exception();
-      }
-    }
-  }
-  if (first_exception) {
-    std::rethrow_exception(first_exception);
-  }
+  co_await AsyncJoin::all(handles);
 }
 
 x23::Vec<x23::DagNode<void>>
@@ -1113,19 +1090,7 @@ MempoolCoordinatorRpc::multiplex_large_chunk_across_executors(
   }
 
   // Wait for the executor to finish executing the txs.
-  std::exception_ptr first_exception;
-  for (size_t i = 0; i < chunks.size(); i++) {
-    try {
-      co_await handles[i];
-    } catch (...) {
-      if (!first_exception) {
-        first_exception = std::current_exception();
-      }
-    }
-  }
-  if (first_exception) {
-    std::rethrow_exception(first_exception);
-  }
+  co_await AsyncJoin::all(handles);
 }
 
 x23::Async<void>
@@ -1166,21 +1131,7 @@ MempoolCoordinatorRpc::propose_batch_in_chunks(
   }
 
   transaction_nominations.reserve(txs.size());
-  // Wait for all RPC responses before reading their output buffers. If one
-  // fails, the other coroutines still reference those buffers and spans.
-  std::exception_ptr first_exception;
-  for (size_t i = 0; i < large_chunks.size(); i++) {
-    try {
-      co_await handles[i];
-    } catch (...) {
-      if (!first_exception) {
-        first_exception = std::current_exception();
-      }
-    }
-  }
-  if (first_exception) {
-    std::rethrow_exception(first_exception);
-  }
+  co_await AsyncJoin::all(handles);
   for (const auto &chunks : nomination_chunks) {
     for (const x23::XdrVec<NondeterministicProposalData> &nominated_txs :
          chunks) {
@@ -1698,38 +1649,16 @@ MempoolCoordinatorRpc::abandon_block(const PendingBlock &cache)
 x23::Async<MempoolCoordinatorRpc::JointCommitResult>
 MempoolCoordinatorRpc::commit_block(const PendingBlock &cache)
 {
-  x23::Async<DbBlockResult> commit_snapshot_handle =
-      commit_snapshot(cache.block_id, cache.db_tip.value);
-  std::optional<x23::Async<RPCError>> event_commit_handle;
-  std::exception_ptr first_exception;
-  try {
-    event_commit_handle.emplace(
-        eventsched_commit_block(cache.block_id, cache.db_tip.value));
-  } catch (...) {
-    first_exception = std::current_exception();
-  }
   JointCommitResult result;
-  // Keep launch and awaits separate so a failure cannot skip draining a
-  // sibling operation that has already started.
-  try {
-    result.db = co_await commit_snapshot_handle;
-  } catch (...) {
-    if (!first_exception) {
-      first_exception = std::current_exception();
-    }
-  }
-  if (event_commit_handle) {
-    try {
-      result.event_commit = co_await *event_commit_handle;
-    } catch (...) {
-      if (!first_exception) {
-        first_exception = std::current_exception();
-      }
-    }
-  }
-  if (first_exception) {
-    std::rethrow_exception(first_exception);
-  }
+  auto commit_db = [&]() -> x23::Async<void> {
+    result.db = co_await commit_snapshot(cache.block_id, cache.db_tip.value);
+  };
+  auto commit_event = [&]() -> x23::Async<void> {
+    result.event_commit =
+        co_await eventsched_commit_block(cache.block_id, cache.db_tip.value);
+  };
+  std::array<x23::Async<void>, 2> commits{commit_db(), commit_event()};
+  co_await AsyncJoin::all(commits);
   co_return result;
 }
 
@@ -2048,19 +1977,7 @@ MempoolCoordinatorRpc::prepare_validation_chunk(
                                                           tx_found,
                                                           scheduler_));
   }
-  std::exception_ptr first_exception;
-  for (x23::Async<void> &handle : lookup_handles) {
-    try {
-      co_await handle;
-    } catch (...) {
-      if (!first_exception) {
-        first_exception = std::current_exception();
-      }
-    }
-  }
-  if (first_exception) {
-    std::rethrow_exception(first_exception);
-  }
+  co_await AsyncJoin::all(lookup_handles);
 
   for (size_t i = 0; i < tx_found.size(); i++) {
     if (!tx_found[i]) {
@@ -2124,21 +2041,8 @@ MempoolCoordinatorRpc::validate_batch(BlockID block_id,
         multiplex_large_validation_chunk_across_executors(block_id, tx_chunk));
   }
 
-  x23::Vec<SchedulerValidationOutcome> results(
-      large_chunks.size(), SchedulerValidationOutcome::SchedulerValidationOK);
-  std::exception_ptr first_exception;
-  for (size_t i = 0; i < handles.size(); ++i) {
-    try {
-      results[i] = co_await handles[i];
-    } catch (...) {
-      if (!first_exception) {
-        first_exception = std::current_exception();
-      }
-    }
-  }
-  if (first_exception) {
-    std::rethrow_exception(first_exception);
-  }
+  const std::vector<SchedulerValidationOutcome> results =
+      co_await AsyncJoin::all(handles);
   co_return std::ranges::fold_left(
       results, SchedulerValidationOutcome::SchedulerValidationOK,
       combine_batch_outcomes);
@@ -2165,21 +2069,8 @@ MempoolCoordinatorRpc::multiplex_large_validation_chunk_across_executors(
                              /*executor_idx=*/i % exec_clients_.size()));
   }
 
-  x23::Vec<SchedulerValidationOutcome> results(
-      chunks.size(), SchedulerValidationOutcome::SchedulerValidationOK);
-  std::exception_ptr first_exception;
-  for (size_t i = 0; i < handles.size(); ++i) {
-    try {
-      results[i] = co_await handles[i];
-    } catch (...) {
-      if (!first_exception) {
-        first_exception = std::current_exception();
-      }
-    }
-  }
-  if (first_exception) {
-    std::rethrow_exception(first_exception);
-  }
+  const std::vector<SchedulerValidationOutcome> results =
+      co_await AsyncJoin::all(handles);
   co_return std::ranges::fold_left(
       results, SchedulerValidationOutcome::SchedulerValidationOK,
       combine_batch_outcomes);
@@ -2353,33 +2244,13 @@ MempoolCoordinatorRpc::schedulercoord_validate_block(
         // can claim far more transactions than a block holds.  Each claimed
         // hash costs an allocation and a [find_signed_tx] lookup before
         // anything rejects it, and any that resolve go on to the executors.
-        x23::Async<bool> tx_nondeterministic_data_handle =
+        std::array<x23::Async<bool>, 2> decodes{
             parallel_batch_to_t(input.transactions.nondeterministic_data,
-                                tx_nominations, kMaxBlockSize);
-        x23::Async<bool> tx_hash_handle =
+                                tx_nominations, kMaxBlockSize),
             parallel_batch_to_t(input.transactions.signed_hash,
-                                cache.signed_tx_hashes, kMaxBlockSize);
-
-        std::exception_ptr first_exception;
-        bool decoded_tx_nominations = false;
-        bool decoded_tx_hashes = false;
-        // Await both spawned decodes even if either one throws.
-        try {
-          decoded_tx_nominations = co_await tx_nondeterministic_data_handle;
-        } catch (...) {
-          first_exception = std::current_exception();
-        }
-        try {
-          decoded_tx_hashes = co_await tx_hash_handle;
-        } catch (...) {
-          if (!first_exception) {
-            first_exception = std::current_exception();
-          }
-        }
-        if (first_exception) {
-          std::rethrow_exception(first_exception);
-        }
-        if (!decoded_tx_nominations || !decoded_tx_hashes) {
+                                cache.signed_tx_hashes, kMaxBlockSize)};
+        const std::vector<bool> decoded = co_await AsyncJoin::all(decodes);
+        if (!decoded[0] || !decoded[1]) {
           info("schedulercoord_validate rejected malformed nomination batch");
           log_validation_return = false;
           co_await cancel_with_result(
@@ -2515,27 +2386,9 @@ MempoolCoordinatorRpc::schedulercoord_validate_block(
                                          tx_nominations_span, tx_hashes_span));
         }
 
-        x23::Vec<std::optional<PreparedAndValidatedChunk>> chunk_results(
-            chunk_handles.size());
-        std::exception_ptr first_exception;
-        for (size_t i = 0; i < chunk_handles.size(); ++i) {
-          try {
-            chunk_results[i].emplace(co_await chunk_handles[i]);
-          } catch (...) {
-            if (!first_exception) {
-              first_exception = std::current_exception();
-            }
-          }
-        }
-        if (first_exception) {
-          std::rethrow_exception(first_exception);
-        }
-        for (std::optional<PreparedAndValidatedChunk> &settled :
-             chunk_results) {
-          if (!settled) {
-            panic("validation result missing without a captured exception");
-          }
-          PreparedAndValidatedChunk &chunk_result = *settled;
+        std::vector<PreparedAndValidatedChunk> chunk_results =
+            co_await AsyncJoin::all(chunk_handles);
+        for (PreparedAndValidatedChunk &chunk_result : chunk_results) {
           batch_outcome =
               combine_batch_outcomes(batch_outcome, chunk_result.outcome);
           missing_signed_tx_hashes += chunk_result.missing_signed_tx_hashes;
@@ -2992,26 +2845,13 @@ MempoolCoordinatorRpc::schedulercoord_commit_block(
         if (invalid_consensus_value) {
           co_return;
         }
-        x23::Vec<DbSchedResult> results(commit_plan.abandon_block_ids.size(),
-                                        DbSchedResult::DbSchedResultError);
         x23::Vec<x23::Async<DbSchedResult>> snapshot_handles;
         snapshot_handles.reserve(commit_plan.abandon_block_ids.size());
         for (const BlockID id : commit_plan.abandon_block_ids) {
           snapshot_handles.push_back(abandon_snapshot(id));
         }
-        std::exception_ptr first_exception;
-        for (size_t i = 0; i < snapshot_handles.size(); ++i) {
-          try {
-            results[i] = co_await snapshot_handles[i];
-          } catch (...) {
-            if (!first_exception) {
-              first_exception = std::current_exception();
-            }
-          }
-        }
-        if (first_exception) {
-          std::rethrow_exception(first_exception);
-        }
+        const std::vector<DbSchedResult> results =
+            co_await AsyncJoin::all(snapshot_handles);
         for (const DbSchedResult result : results) {
           CHECK_EQ(result, DbSchedResult::DbSchedResultOK);
         }
@@ -3024,26 +2864,13 @@ MempoolCoordinatorRpc::schedulercoord_commit_block(
         if (invalid_consensus_value) {
           co_return;
         }
-        x23::Vec<RPCError> results(commit_plan.abandon_block_ids.size(),
-                                   RPCError::kRPCUnrecoverable);
         x23::Vec<x23::Async<RPCError>> event_handles;
         event_handles.reserve(commit_plan.abandon_block_ids.size());
         for (const BlockID id : commit_plan.abandon_block_ids) {
           event_handles.push_back(eventsched_abandon_block(id));
         }
-        std::exception_ptr first_exception;
-        for (size_t i = 0; i < event_handles.size(); ++i) {
-          try {
-            results[i] = co_await event_handles[i];
-          } catch (...) {
-            if (!first_exception) {
-              first_exception = std::current_exception();
-            }
-          }
-        }
-        if (first_exception) {
-          std::rethrow_exception(first_exception);
-        }
+        const std::vector<RPCError> results =
+            co_await AsyncJoin::all(event_handles);
         for (const RPCError result : results) {
           CHECK_EQ(result, RPCError::kRPCNone);
         }

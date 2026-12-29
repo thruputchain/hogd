@@ -16,9 +16,9 @@
 #include <iterator>
 #include <mutex>
 #include <optional>
-#include <stdexcept>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <tuple>
 #include <type_traits>
 #include <unordered_map>
@@ -60,8 +60,7 @@ open_indexer_outbox_store(std::string_view work_directory)
 {
   auto store = IndexerOutboxStore::open_or_create_in(work_directory);
   if (!store) {
-    throw std::runtime_error(
-        std::format("failed to open indexer outbox: {}", store.error()));
+    panic("failed to open indexer outbox: {}", store.error());
   }
   return std::move(*store);
 }
@@ -356,7 +355,10 @@ EventRPCContext::close_block(BlockID block_id, BlockHeight block_height)
   }
 
   EventBlockRoots roots;
-  try {
+#ifdef __cpp_exceptions
+  try
+#endif
+  {
     // Overlap the events-file drain with root-hash computation. Neither
     // depends on the other: await_all_executors_closed() has already returned
     // and add_event() refuses once the last executor handle is gone, so no
@@ -381,17 +383,23 @@ EventRPCContext::close_block(BlockID block_id, BlockHeight block_height)
     // Always drain file_write before leaving this scope: an in-flight
     // x23::Async must not be destroyed un-awaited, and letting that assert
     // fire during unwinding would mask the real hashing failure.
+#ifdef __cpp_exceptions
     std::exception_ptr hash_ex;
     try {
+#endif
       roots.events_hash = context->get().get_root_hash();
       roots.outbound_hash = context->get().get_outbound_hash();
+#ifdef __cpp_exceptions
     } catch (...) {
       hash_ex = std::current_exception();
     }
+#endif
     co_await file_write;
+#ifdef __cpp_exceptions
     if (hash_ex) {
       std::rethrow_exception(hash_ex);
     }
+#endif
 
     // add_event() streamed every event/body pair as it ingested them, so by now
     // the block's payload is already on disk. All that is left is to make it
@@ -413,12 +421,15 @@ EventRPCContext::close_block(BlockID block_id, BlockHeight block_height)
       retain_events_file(g, roots.events_hash);
     }
     co_await context->get().finish_file(roots.events_hash);
-  } catch (const std::exception &e) {
+  }
+#ifdef __cpp_exceptions
+  catch (const std::exception &e) {
     panic("failed to durably close event block {}: {}", block_id, e.what());
   } catch (...) {
     panic("failed to durably close event block {} with unknown exception",
           block_id);
   }
+#endif
   record_stage(stage_prepare_context_and_async);
   // Complete diagnostics before releasing the reservation/reference: commit
   // may start and destroy the context as soon as it is released.
@@ -739,7 +750,14 @@ EventRPCContext::reconcile_outbox_tip(BlockID block_id,
   if (!committed_under_any_protocol && tip_height >= 0) {
     const std::string events_file = EventBlockContext::final_events_filename(
         work_directory_, consensus_value.proposal_header.events_hash);
-    if (std::filesystem::exists(events_file)) {
+    std::error_code ec;
+    const bool exists = std::filesystem::exists(events_file, ec);
+    if (ec) {
+      error("failed to inspect canonical events file {}: {}", events_file,
+            ec.message());
+      co_return EventError{EventErrorCode::kInternal};
+    }
+    if (exists) {
       if (auto pairs = read_final_events_file(
               work_directory_, consensus_value.proposal_header.events_hash);
           !pairs) {

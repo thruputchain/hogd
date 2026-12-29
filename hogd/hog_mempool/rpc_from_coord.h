@@ -78,7 +78,7 @@ public:
   static constexpr size_t kNumTxsPerNominationChunk =
       kMaxBlockSize / kNumSchedulerIterations;
 
-  static constexpr size_t kChunkSize = 10;
+  static constexpr size_t kChunkSize = 40;
   static constexpr size_t kNumClientsPerExecutor = 10;
 
   MempoolCoordinatorRpc(MempoolDbRpc *db_rpc, MempoolAuthRpc *auth_rpc,
@@ -199,7 +199,7 @@ public:
 
   // Gateway-facing admission helper. This is deliberately not part of the
   // coordinator RPC service; MempoolGatewayRpc exposes it as SchedGateway1.
-  x23::Async<SchedGatewaySubmitOutcomeBatch>
+  x23::Async<SchedGatewaySubmitBatchResult>
   submit_unvetted_with_outcomes(ParallelSignedTransactionBatch batch);
 
   // Submit a vetted tx.
@@ -514,9 +514,8 @@ private:
   verify_submission(const SignedTransactionBatch &txs,
                     InstrumentedCoroGuard &commit_guard);
 
-  x23::Async<SchedGatewaySubmitOutcomeBatch>
-  submit_unvetted(ParallelSignedTransactionBatch batch,
-                  bool malformed_is_protocol_error);
+  x23::Async<SchedGatewaySubmitBatchResult>
+  submit_unvetted(ParallelSignedTransactionBatch batch);
 
   // clang-tidy complains that an exception may be thrown in the function
   // [operator=].

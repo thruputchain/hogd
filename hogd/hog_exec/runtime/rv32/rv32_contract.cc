@@ -3,7 +3,6 @@
 #include "hogd/hog_exec/runtime/rv32/program.h"
 
 #include <cassert>
-#include <exception>
 #include <expected>
 #include <memory>
 #include <optional>
@@ -79,36 +78,12 @@ Rv32Contract::instantiate(uint64_t gas) const
 }
 
 x23::MaybeAsync<std::pair<InvokeStatus<void>, GasAmount>>
+// NOLINTNEXTLINE(bugprone-exception-escape): allocation failure is fatal.
 Rv32Runtime::invoke_internal(MethodID method_id, uint64_t gas_limit) noexcept
 {
-  using result_t = std::pair<InvokeStatus<void>, GasAmount>;
-  auto machine_noexcept =
-      [&]() noexcept -> InvokeStatus<rv32::ThreadedMachine> {
-    try {
-      rv32::ThreadedMachine machine = contract_->instantiate(gas_limit);
-      machine.seed_method_id(method_id);
-      return machine;
-    } catch (std::exception const &e) {
-      error("Unrecoverable: std::exception: {}", e.what());
-      return InvokeError{InvokeErrorCode::Unrecoverable};
-    }
-  }();
-  if (!machine_noexcept.has_value()) {
-    return result_t{machine_noexcept.error(), 0};
-  }
-
-  // Creating the loop coroutine allocates its frame and can throw; this
-  // function is noexcept, so translate that the same way an instantiation
-  // failure is translated above.
-  try {
-    return run_ecall_loop(std::move(*machine_noexcept), method_id, gas_limit);
-  } catch (std::exception const &e) {
-    error("Unrecoverable: could not start rv32 ecall loop: {}", e.what());
-    return result_t{InvokeError{InvokeErrorCode::Unrecoverable}, 0};
-  } catch (...) {
-    report_dropped_log("non-std exception starting rv32 ecall loop");
-    return result_t{InvokeError{InvokeErrorCode::Unrecoverable}, 0};
-  }
+  auto machine = contract_->instantiate(gas_limit);
+  machine.seed_method_id(method_id);
+  return run_ecall_loop(std::move(machine), method_id, gas_limit);
 }
 
 #if HOGD_RV32_STACK_USAGE_ENABLED
@@ -133,15 +108,10 @@ public:
 
   ~StackUsageReport()
   {
-    // Appending allocates, and nothing may escape a destructor.
-    try {
-      handler_.record_rv32_stack_usage({.address = address_,
-                                        .method_id = method_id_,
-                                        .sp_initial = machine_.sp_initial(),
-                                        .sp_min = machine_.sp_min()});
-    } catch (...) {
-      report_dropped_log("rv32 stack usage record");
-    }
+    handler_.record_rv32_stack_usage({.address = address_,
+                                      .method_id = method_id_,
+                                      .sp_initial = machine_.sp_initial(),
+                                      .sp_min = machine_.sp_min()});
   }
 
 private:

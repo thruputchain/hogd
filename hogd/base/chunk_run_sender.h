@@ -11,6 +11,7 @@
 #include <utility>
 #include <vector>
 
+#include "hogd/base/async_join.h"
 #include "hogd/base/chunk_items.h"
 #include "hogd/base/chunk_position.h"
 #include "hogd/base/coropoll.h"
@@ -82,7 +83,6 @@ public:
     const size_t worker_count = std::min(chunk_count_, max_in_flight);
     std::vector<x23::Async<x23::XdrStatus<void>>> workers;
     workers.reserve(worker_count);
-    x23::XdrStatus<void> result;
 #ifdef __cpp_exceptions
     std::exception_ptr failure;
     try {
@@ -97,28 +97,17 @@ public:
       failed_.store(true, std::memory_order_relaxed);
     }
 #endif
-    for (auto &worker : workers) {
-#ifdef __cpp_exceptions
-      try {
-#endif
-        auto status = co_await worker;
-        if (result && !status) {
-          result = status;
-        }
-#ifdef __cpp_exceptions
-      } catch (...) {
-        if (!failure) {
-          failure = std::current_exception();
-        }
-      }
-#endif
-    }
+    const std::vector<x23::XdrStatus<void>> replies =
+        co_await AsyncJoin::all(workers);
 #ifdef __cpp_exceptions
     if (failure) {
       std::rethrow_exception(failure);
     }
 #endif
-    co_return result;
+    const auto failed = std::ranges::find_if(replies, [](const auto &reply) {
+      return !reply.has_value();
+    });
+    co_return failed == replies.end() ? x23::XdrStatus<void>{} : *failed;
   }
 
   [[nodiscard]] x23::Async<void>

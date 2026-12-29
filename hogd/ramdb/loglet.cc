@@ -233,6 +233,7 @@ LogletAllocator::free(Loglet *ll)
   {
     std::lock_guard guard(lock_);
     oom_ = false;
+    assert(free_loglets_.size() < free_loglets_.capacity());
     free_loglets_.push_back(ll);
     if (free_loglets_.size() > static_cast<size_t>(reserved_count_))
       alloc_cv_.notify_one();
