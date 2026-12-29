@@ -76,8 +76,8 @@ AuthLock::changes_auth_data() const
     return true;
   }
   for (size_t i = 0; i < kMaxSigners; ++i) {
-    if (pk_changes_[i].has_value() &&
-        *pk_changes_[i] != committed_row_->public_keys[i]) {
+    auto const &change = pk_changes_[i];
+    if (change.has_value() && *change != committed_row_->public_keys[i]) {
       return true;
     }
   }
