@@ -57,10 +57,8 @@ belongs to one transaction needs its own code.
   throwing client in its own `catch`. `EventServerProxy::open_block` does not
   catch at all.
 - **`HogDbCode` to `RPCError`:** there are two mappings, in `rpc_from_exec.cc`
-  and `rpc_from_gateway.cc`. The first has a `default:`, which sends
-  `kTypeMismatch`, `kExists` and `kBusy` as `kRPCTransactionFailed`.
-- **`kRPCTransactionFailed`:** hog-db sends it to fail one transaction and not
-  the whole block. hog-exec does not recognise it and returns `Unrecoverable`,
-  which stops the node.
+  and `rpc_from_gateway.cc`. The first sends four codes as
+  `kRPCTransactionFailed`, which hog-exec does not recognise. Only corruption or
+  a bug can produce them, so they should be `kRPCUnrecoverable`.
 
 Delete each entry as it is fixed.
