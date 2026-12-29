@@ -3,7 +3,6 @@
 
 #include <algorithm>
 #include <cassert>
-#include <exception>
 #include <functional>
 #include <memory>
 #include <utility>
@@ -41,18 +40,7 @@ NativeContract::invoke(Runtime::MethodID method,
   const auto *fn = find_function(method);
   if (fn == nullptr)
     return result_t{InvokeError{InvokeErrorCode::Deterministic}, 0};
-  // Creating the body coroutine allocates its frame and can throw; this
-  // function is noexcept, so translate that into the same structured failure
-  // the body itself would report.
-  try {
-    return invoke_impl(*fn, syscall_handler, gas_limit);
-  } catch (std::exception const &e) {
-    error("Unrecoverable: could not start native contract body: {}", e.what());
-    return result_t{InvokeError{InvokeErrorCode::Unrecoverable}, 0};
-  } catch (...) {
-    report_dropped_log("non-std exception starting native contract body");
-    return result_t{InvokeError{InvokeErrorCode::Unrecoverable}, 0};
-  }
+  return invoke_impl(*fn, syscall_handler, gas_limit);
 }
 
 x23::Async<std::pair<InvokeStatus<void>, GasAmount>>
