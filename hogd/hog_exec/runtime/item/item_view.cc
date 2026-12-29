@@ -445,12 +445,12 @@ RetrocausalQueueItem::delta_payload_bytes() const
   size_t bytes = 0;
   if (queue_delta_.consume) {
     for (auto const &entry : queue_delta_.consume->current_block_consumed) {
-      bytes += entry.size();
+      bytes += entry->size();
     }
   }
-  for (auto const &entry : std::span(queue_delta_.insert.added_entries)
-                               .subspan(self_consumed_index_)) {
-    bytes += entry.size();
+  for (auto const &entry :
+       std::span(queue_delta_.added_entries).subspan(self_consumed_index_)) {
+    bytes += entry->size();
   }
   return bytes;
 }
