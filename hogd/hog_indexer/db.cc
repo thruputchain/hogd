@@ -313,7 +313,7 @@ parse_tx_value(std::string_view value)
   // TODO(jhumphri): Support different endianness.
   static_assert(std::endian::native == std::endian::little);
   if (value.size() < sizeof(BlockHeight)) {
-    return x23::XdrError{x23::XdrErrorCode::kTruncated};
+    return x23::XdrError{x23::XdrErrorCode::kMalformed};
   }
   IndexDB::TxRecord record;
   // value.data() is not guaranteed to be 8-byte aligned, so we memcpy.

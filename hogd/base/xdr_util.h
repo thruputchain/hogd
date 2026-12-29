@@ -345,11 +345,11 @@ append_to_parallel_batch(const R &input, ParallelBatch &parallel)
   const size_t segment_offset = parallel.segment_tokens.size();
   if (chunks.size() >
       decltype(parallel.segment_tokens)::max_size() - segment_offset) {
-    co_return x23::XdrError{x23::XdrErrorCode::kLengthExceeded};
+    co_return x23::XdrError{x23::XdrErrorCode::kTooLarge};
   }
   for (const ChunkRange &chunk : chunks) {
     if (chunk.end - chunk.start > UINT32_MAX) {
-      co_return x23::XdrError{x23::XdrErrorCode::kLengthExceeded};
+      co_return x23::XdrError{x23::XdrErrorCode::kTooLarge};
     }
   }
   x23::Vec<x23::Async<x23::XdrStatus<void>>> handles;
@@ -396,7 +396,7 @@ append_to_parallel_batch(const R &input, ParallelBatch &parallel)
     }
     else if (xdrs[i].size() >
              decltype(parallel.xdr)::max_size() - parallel.xdr.size()) {
-      result = x23::XdrError{x23::XdrErrorCode::kLengthExceeded};
+      result = x23::XdrError{x23::XdrErrorCode::kTooLarge};
     }
     else {
       parallel.segment_tokens[segment_offset + i] =

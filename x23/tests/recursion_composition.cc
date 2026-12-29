@@ -6,7 +6,6 @@
 #include <optional>
 #include <span>
 #include <string>
-#include <string_view>
 #include <tuple>
 #include <utility>
 
@@ -90,8 +89,7 @@ protected:
         deserialize(&out, BufView(bytes), limit);
         return bytes.size();
       } catch (const XdrBadInput &e) {
-        EXPECT_TRUE(std::string_view(e.what()).starts_with(
-            "x23::Deserializer: exceeded recursion limit"));
+        EXPECT_STREQ(e.what(), "x23::Deserializer: malformed input");
       }
     }
     return std::nullopt;

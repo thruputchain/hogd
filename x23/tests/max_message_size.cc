@@ -52,7 +52,7 @@ TEST(MaxMessageSize, SrpcClientRejectsOversizedMessage)
   auto client = client_stream->client(blank_rpc_v1{});
 
   Data big(200, 0xaa);
-  EXPECT_THROW(client.echo(big), XdrBadInput);
+  EXPECT_THROW(client.echo(big), XdrLengthError);
 
   Data small{1, 2, 3};
   EXPECT_EQ(client.echo(small), small);
@@ -74,7 +74,7 @@ TEST(MaxMessageSize, AsyncRpcClientRejectsOversizedMessage)
   auto client = cc->client<blank_rpc_v1>();
 
   Data big(200, 0xaa);
-  EXPECT_THROW(client.echo(big)(), XdrBadInput);
+  EXPECT_THROW(client.echo(big)(), XdrLengthError);
 
   Data small{1, 2, 3};
   EXPECT_EQ(client.echo(small)(), small);
@@ -208,7 +208,7 @@ TEST(MaxMessageSize, CheckedAsyncClientCreationReturnsCapErrors)
     stream->max_message_size = cap;
     auto client = stream->try_client(blank_rpc_v1{});
     ASSERT_FALSE(client);
-    EXPECT_EQ(client.error(), XdrErrorCode::kRecordTooLarge);
+    EXPECT_EQ(client.error(), XdrErrorCode::kTooLarge);
     EXPECT_THROW(stream->client(blank_rpc_v1{}), XdrBadInput);
   }
   stream->max_message_size = 0;
@@ -216,7 +216,7 @@ TEST(MaxMessageSize, CheckedAsyncClientCreationReturnsCapErrors)
   ASSERT_TRUE(zero);
   auto result = zero->null()();
   ASSERT_FALSE(result);
-  EXPECT_EQ(result.error(), XdrErrorCode::kMessageTooLarge);
+  EXPECT_EQ(result.error(), XdrErrorCode::kTooLarge);
   stream->max_message_size = kMaxRecordPayloadSize;
   auto client = stream->try_client(blank_rpc_v1{});
   ASSERT_TRUE(client);
@@ -238,7 +238,7 @@ TEST(MaxMessageSize, CheckedSrpcClientCreationReturnsCapErrors)
     stream->max_message_size_ = cap;
     auto client = stream->try_client(blank_rpc_v1{});
     ASSERT_FALSE(client);
-    EXPECT_EQ(client.error(), XdrErrorCode::kRecordTooLarge);
+    EXPECT_EQ(client.error(), XdrErrorCode::kTooLarge);
     EXPECT_THROW(stream->client(blank_rpc_v1{}), XdrBadInput);
   }
   stream->max_message_size_ = 0;
@@ -246,7 +246,7 @@ TEST(MaxMessageSize, CheckedSrpcClientCreationReturnsCapErrors)
   ASSERT_TRUE(zero);
   auto result = zero->null();
   ASSERT_FALSE(result);
-  EXPECT_EQ(result.error(), XdrErrorCode::kMessageTooLarge);
+  EXPECT_EQ(result.error(), XdrErrorCode::kTooLarge);
   stream->max_message_size_ = kMaxRecordPayloadSize;
   auto client = stream->try_client(blank_rpc_v1{});
   ASSERT_TRUE(client);

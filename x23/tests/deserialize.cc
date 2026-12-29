@@ -377,7 +377,7 @@ TEST(Deserialize, ExplicitRecursionLimitDiagnostic)
   test_recursive out;
   auto status = try_deserialize(&out, BufView(buf), 2);
   ASSERT_FALSE(status);
-  EXPECT_EQ(status.error(), XdrErrorCode::kRecursionLimit);
+  EXPECT_EQ(status.error(), XdrErrorCode::kMalformed);
 }
 
 TEST(Deserialize, ExplicitRecursionLimitCountsDepth)
@@ -911,7 +911,7 @@ TEST(Deserialize, BadBooleanStopsBeforeLaterFields)
   std::tuple<bool, uint32_t> out{false, 99};
   auto status = try_deserialize(&out, bytes);
   ASSERT_FALSE(status);
-  EXPECT_EQ(status.error(), XdrErrorCode::kNonCanonical);
+  EXPECT_EQ(status.error(), XdrErrorCode::kMalformed);
   EXPECT_FALSE(std::get<0>(out));
   EXPECT_EQ(std::get<1>(out), 99U);
 }
@@ -922,7 +922,7 @@ TEST(Deserialize, BadPrefixStopsBeforeVariableField)
   std::tuple<bool, XdrVec<uint32_t>> out{false, {99}};
   auto status = try_deserialize(&out, BufView(bytes));
   ASSERT_FALSE(status);
-  EXPECT_EQ(status.error(), XdrErrorCode::kNonCanonical);
+  EXPECT_EQ(status.error(), XdrErrorCode::kMalformed);
   EXPECT_EQ(std::get<1>(out), XdrVec<uint32_t>{99});
 }
 
@@ -932,7 +932,7 @@ TEST(Deserialize, BadVariableFieldStopsBeforeLaterFields)
   std::tuple<Vec<uint32_t, 2>, uint32_t> out{{99}, 99};
   auto status = try_deserialize(&out, BufView(bytes));
   ASSERT_FALSE(status);
-  EXPECT_EQ(status.error(), XdrErrorCode::kLengthExceeded);
+  EXPECT_EQ(status.error(), XdrErrorCode::kMalformed);
   EXPECT_EQ(std::get<0>(out).size(), 1U);
   EXPECT_EQ(std::get<0>(out).front(), 99U);
   EXPECT_EQ(std::get<1>(out), 99U);
@@ -945,7 +945,7 @@ TEST(Deserialize, BadElementStopsVector)
   Vec<bool, 3> out;
   auto status = try_deserialize(&out, bytes);
   ASSERT_FALSE(status);
-  EXPECT_EQ(status.error(), XdrErrorCode::kNonCanonical);
+  EXPECT_EQ(status.error(), XdrErrorCode::kMalformed);
   EXPECT_EQ(out.size(), 2U);
 }
 
@@ -956,7 +956,7 @@ TEST(Deserialize, ReportsTruncationBeforeErrorsInReadableTail)
   auto status =
       try_deserialize(&out, BufViewEnd(BufView(bytes).first(4), bytes));
   ASSERT_FALSE(status);
-  EXPECT_EQ(status.error(), XdrErrorCode::kTruncated);
+  EXPECT_EQ(status.error(), XdrErrorCode::kMalformed);
 }
 
 TEST(Deserialize, ReportsInvalidTagAndTrailingData)
@@ -964,12 +964,12 @@ TEST(Deserialize, ReportsInvalidTagAndTrailingData)
   u_4_12 out;
   auto bad_tag = try_deserialize(&out, serialize(uint32_t{99}));
   ASSERT_FALSE(bad_tag);
-  EXPECT_EQ(bad_tag.error(), XdrErrorCode::kBadDiscriminant);
+  EXPECT_EQ(bad_tag.error(), XdrErrorCode::kMalformed);
 
   uint32_t value;
   auto trailing = try_deserialize(&value, serialize(uint32_t{1}, uint32_t{2}));
   ASSERT_FALSE(trailing);
-  EXPECT_EQ(trailing.error(), XdrErrorCode::kTrailingData);
+  EXPECT_EQ(trailing.error(), XdrErrorCode::kMalformed);
 }
 
 TEST(Deserialize, ThrowingWrappersRemainAvailable)
@@ -987,7 +987,7 @@ TEST(Deserialize, ThrowingWrappersRemainAvailable)
     deserialize(&out, chain, 2);
     FAIL() << "expected the explicit limit to reject the chain";
   } catch (const XdrBadInput &e) {
-    EXPECT_STREQ(e.what(), "x23::Deserializer: exceeded recursion limit of 2");
+    EXPECT_STREQ(e.what(), "x23::Deserializer: malformed input");
   }
 }
 

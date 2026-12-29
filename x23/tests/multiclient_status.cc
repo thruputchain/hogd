@@ -425,7 +425,7 @@ TYPED_TEST(MulticlientStatus, MessageLimitIsAppliedToCalls)
       return client.echo(payload)();
   }();
   ASSERT_FALSE(reply);
-  EXPECT_EQ(reply.error(), XdrErrorCode::kMessageTooLarge);
+  EXPECT_EQ(reply.error(), XdrErrorCode::kTooLarge);
   this->roundtrip(client);
 }
 

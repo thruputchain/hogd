@@ -137,13 +137,13 @@ TEST(Serialize, RejectsWireCountOverflowAndStops)
     auto result =
         try_serialize(WireCount{kMaxXdrSize + 1}, CountVisits{&visits});
     ASSERT_FALSE(result);
-    EXPECT_EQ(result.error(), XdrErrorCode::kLengthExceeded);
+    EXPECT_EQ(result.error(), XdrErrorCode::kTooLarge);
     EXPECT_EQ(visits, 0);
     EXPECT_THROW(serialize(WireCount{kMaxXdrSize + 1}), XdrLengthError);
     auto nested = try_serialize(std::tuple{
         RepeatedEmpty{std::views::repeat(std::tuple{}, kMaxXdrSize + 1)}});
     ASSERT_FALSE(nested);
-    EXPECT_EQ(nested.error(), XdrErrorCode::kLengthExceeded);
+    EXPECT_EQ(nested.error(), XdrErrorCode::kTooLarge);
   }
 }
 
@@ -156,13 +156,13 @@ TEST(Serialize, RejectsOutputSizeOverflowBeforeAllocation)
                    0UZ}}) {
     auto result = try_serialize(HugeChunks{counts});
     ASSERT_FALSE(result);
-    EXPECT_EQ(result.error(), XdrErrorCode::kLengthExceeded);
+    EXPECT_EQ(result.error(), XdrErrorCode::kTooLarge);
   }
   auto padded =
       try_serialize(HugeChunks{{Buf::max_size() / sizeof(uint64_t), 0}},
                     BufView("abc", 3));
   ASSERT_FALSE(padded);
-  EXPECT_EQ(padded.error(), XdrErrorCode::kLengthExceeded);
+  EXPECT_EQ(padded.error(), XdrErrorCode::kTooLarge);
 }
 
 TEST(Serialize, AppendLengthFailureLeavesBufferUnchanged)
@@ -173,7 +173,7 @@ TEST(Serialize, AppendLengthFailureLeavesBufferUnchanged)
   const HugeChunks value{{Buf::max_size() / sizeof(uint64_t), 0}};
   auto status = try_serialize_to(&output, value);
   ASSERT_FALSE(status);
-  EXPECT_EQ(status.error(), XdrErrorCode::kLengthExceeded);
+  EXPECT_EQ(status.error(), XdrErrorCode::kTooLarge);
   EXPECT_EQ(output, prefix);
   EXPECT_EQ(output.data(), data);
   EXPECT_THROW(serialize_to(&output, value), XdrLengthError);
@@ -189,13 +189,13 @@ TEST(Serialize, HonorsDestinationBoundIncludingPadding)
   const auto saved = output;
   auto result = try_serialize_to(&output, uint32_t{});
   ASSERT_FALSE(result);
-  EXPECT_EQ(result.error(), XdrErrorCode::kLengthExceeded);
+  EXPECT_EQ(result.error(), XdrErrorCode::kTooLarge);
   EXPECT_EQ(output, saved);
 
   Vec<uint8_t, 7> unaligned;
   result = try_serialize_to(&unaligned, BufView("abc", 3));
   ASSERT_FALSE(result);
-  EXPECT_EQ(result.error(), XdrErrorCode::kLengthExceeded);
+  EXPECT_EQ(result.error(), XdrErrorCode::kTooLarge);
   EXPECT_TRUE(unaligned.empty());
   EXPECT_EQ(unaligned.capacity(), 0U);
 
@@ -203,7 +203,7 @@ TEST(Serialize, HonorsDestinationBoundIncludingPadding)
   const Vec<u_4_12, 2> unions(2);
   result = try_serialize_to(&after_range, unions, std::array<uint64_t, 3>{});
   ASSERT_FALSE(result);
-  EXPECT_EQ(result.error(), XdrErrorCode::kLengthExceeded);
+  EXPECT_EQ(result.error(), XdrErrorCode::kTooLarge);
   EXPECT_EQ(after_range, (Vec<uint8_t, 40>{0xa5}));
   ASSERT_TRUE(
       try_serialize_to(&after_range, unions, std::array<uint64_t, 2>{}));
@@ -213,7 +213,7 @@ TEST(Serialize, HonorsDestinationBoundIncludingPadding)
   const std::array views{DeclaredBytes<4>{BufView("abcdefghi", 9)}};
   result = try_serialize_to(&view_output, views);
   ASSERT_FALSE(result);
-  EXPECT_EQ(result.error(), XdrErrorCode::kLengthExceeded);
+  EXPECT_EQ(result.error(), XdrErrorCode::kTooLarge);
   EXPECT_EQ(view_output, (Vec<uint8_t, 12>{0xa5}));
 }
 
@@ -229,7 +229,7 @@ TEST(Serialize, LimitsAppendedBytesIndependentlyOfDestinationCapacity)
   auto status =
       try_serialize_to<Buf::kMaxSize, 8>(&output, uint64_t{42}, uint32_t{7});
   ASSERT_FALSE(status);
-  EXPECT_EQ(status.error(), XdrErrorCode::kLengthExceeded);
+  EXPECT_EQ(status.error(), XdrErrorCode::kTooLarge);
   EXPECT_EQ(output, saved);
 }
 
@@ -249,7 +249,7 @@ TEST(Serialize, BoundedByteRangesUseActualSizeForTightDestinations)
     int visits = 0;
     auto status = try_serialize_to(&too_small, values, CountVisits{&visits});
     ASSERT_FALSE(status);
-    EXPECT_EQ(status.error(), XdrErrorCode::kLengthExceeded);
+    EXPECT_EQ(status.error(), XdrErrorCode::kTooLarge);
     EXPECT_EQ(too_small, (Vec<uint8_t, 16>{0xa5}));
     EXPECT_EQ(too_small.data(), data);
     EXPECT_EQ(too_small.capacity(), capacity);
@@ -316,7 +316,7 @@ TEST(Serialize, ByteVectorLengthErrorsPrecedePayloadAccess)
       int visits = 0;
       auto status = try_serialize_to(&output, values, CountVisits{&visits});
       ASSERT_FALSE(status);
-      EXPECT_EQ(status.error(), XdrErrorCode::kLengthExceeded);
+      EXPECT_EQ(status.error(), XdrErrorCode::kTooLarge);
       EXPECT_EQ(output, prefix);
       EXPECT_EQ(output.data(), data);
       EXPECT_EQ(visits, 0);
@@ -326,7 +326,7 @@ TEST(Serialize, ByteVectorLengthErrorsPrecedePayloadAccess)
                       BufView(mapping, kMaxXdrSize)};
     auto status = try_serialize_to(&output, values);
     ASSERT_FALSE(status);
-    EXPECT_EQ(status.error(), XdrErrorCode::kLengthExceeded);
+    EXPECT_EQ(status.error(), XdrErrorCode::kTooLarge);
     EXPECT_TRUE(output.empty());
     EXPECT_EQ(output.capacity(), 0U);
   }
