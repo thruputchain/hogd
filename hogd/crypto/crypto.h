@@ -23,6 +23,7 @@ extern "C" {
 #include <vector>
 #include <version>
 
+#include "x23/debug.h"
 #include "x23/serialize.h"
 #include "x23/vec.h"
 #include "x23/x23.h"
@@ -96,7 +97,12 @@ template<x23::is_xdr_type T> requires (!x23::is_bytespan<T>)
 inline SHA256Hash
 sha256(const T &value)
 {
-  return sha256(x23::serialize(value));
+  x23::Buf bytes;
+  if (auto status = x23::try_serialize_to(&bytes, value); !status)
+      [[unlikely]] {
+    x23::panic("sha256: {}", status.error());
+  }
+  return sha256(bytes);
 }
 
 using Blake3Hash = std::array<unsigned char, BLAKE3_OUT_LEN>;
@@ -116,7 +122,12 @@ template<x23::is_xdr_type T> requires (!x23::is_bytespan<T>)
 inline Blake3Hash
 blake3(const T &value)
 {
-  return blake3(x23::serialize(value));
+  x23::Buf bytes;
+  if (auto status = x23::try_serialize_to(&bytes, value); !status)
+      [[unlikely]] {
+    x23::panic("blake3: {}", status.error());
+  }
+  return blake3(bytes);
 }
 
 namespace detail {
