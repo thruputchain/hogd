@@ -42,9 +42,9 @@ static_assert(sizeof(OutboxLock) <= sizeof(NNInt128Lock));
 class ItemLock {
 public:
   ItemLock(int128_t snapshot_cost) : snapshot_cost_(snapshot_cost) {}
-  explicit ItemLock(std::pair<int128_t, ItemLockCacheData> const &snapshot)
+  explicit ItemLock(std::pair<int128_t, ItemLockCacheData> snapshot)
   {
-    set_snapshot_data(snapshot);
+    set_snapshot_data(std::move(snapshot));
   }
   ItemLock(auto const &lambda)
       requires std::invocable<decltype(lambda)> &&
@@ -62,7 +62,7 @@ public:
       snapshot_cost_ = std::numeric_limits<int128_t>::min();
       return;
     }
-    set_snapshot_data(*status);
+    set_snapshot_data(std::move(*status));
   }
 
   ~ItemLock()
@@ -156,7 +156,7 @@ private:
                                   const LockContext &ctx,
                                   std::unique_lock<x23::TestLock> const &ul);
 
-  void set_snapshot_data(std::pair<int128_t, ItemLockCacheData> const &snapshot)
+  void set_snapshot_data(std::pair<int128_t, ItemLockCacheData> &&snapshot)
   {
     snapshot_cost_ = snapshot.first;
 
@@ -175,7 +175,7 @@ private:
     }
     else if (snapshot.second.is_cached_auth_row()) {
       snapshot_type_ = kItemLockCacheDataAuthRow;
-      std::construct_at(&auth_row_, snapshot.second.get_cached_auth_row());
+      std::construct_at(&auth_row_, snapshot.second.take_cached_auth_row());
     }
     else {
       CHECK(snapshot.second.is_none());
@@ -249,7 +249,7 @@ private:
     int128_t balance_base_;
     // Destroyed by ~ItemLock(). Never set in addr_balance_locks_, which skips
     // destructors.
-    std::shared_ptr<const AddressAuthData> auth_row_;
+    std::unique_ptr<const AddressAuthData> auth_row_;
   };
   uint8_t snapshot_type_ = kItemLockCacheDataTypeNone;
 

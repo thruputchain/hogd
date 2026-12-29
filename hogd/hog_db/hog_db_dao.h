@@ -446,7 +446,7 @@ public:
   static ItemLockCacheData from_auth_row(AddressAuthData row)
   {
     return ItemLockCacheData(
-        CachedAuthRow{std::make_shared<const AddressAuthData>(std::move(row))});
+        CachedAuthRow{std::make_unique<const AddressAuthData>(std::move(row))});
   }
 
   static ItemLockCacheData from_none() { return ItemLockCacheData(); }
@@ -482,10 +482,10 @@ public:
     return std::get<CachedNNInt128Base>(data_).base_value;
   }
 
-  std::shared_ptr<const AddressAuthData> const &get_cached_auth_row() const
+  std::unique_ptr<const AddressAuthData> take_cached_auth_row()
   {
     assert(std::holds_alternative<CachedAuthRow>(data_));
-    return std::get<CachedAuthRow>(data_).row;
+    return std::move(std::get<CachedAuthRow>(data_).row);
   }
 
 private:
@@ -498,7 +498,7 @@ private:
   };
 
   struct CachedAuthRow {
-    std::shared_ptr<const AddressAuthData> row;
+    std::unique_ptr<const AddressAuthData> row;
   };
 
   // Tag-only: no cached data. RCQ metadata is loaded lazily by
