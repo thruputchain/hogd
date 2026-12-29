@@ -162,11 +162,13 @@ make_srpc_multiclient(x23::HostPort host_port, bool retry = false,
   return make_srpc_multiclient<RpcService>(*ss, retry, map);
 }
 
-template<typename RpcService>
-auto
-make_rpc_multiclient(sockaddr_storage &ss, x23::CoroPoll &cp,
-                     bool retry = false, x23::CpuMap const &map = *x23::llc_map,
-                     size_t max_message_size = x23::default_max_message_size)
+// The result's client<RpcService>() throws when a call fails; try_client
+// returns a status.
+inline x23::RpcMulticlient<x23::RpcLogger>::ClientRef
+connect_rpc_multiclient(sockaddr_storage &ss, x23::CoroPoll &cp,
+                        bool retry = false,
+                        x23::CpuMap const &map = *x23::llc_map,
+                        size_t max_message_size = x23::default_max_message_size)
 {
   while (true) {
     auto client = x23::RpcMulticlient<x23::RpcLogger>::try_make(
@@ -180,22 +182,21 @@ make_rpc_multiclient(sockaddr_storage &ss, x23::CoroPoll &cp,
       }
       panic("connect({}): {}", x23::HostPort(ss), client.error());
     }
-    return (*client)->template client<RpcService>();
+    return *std::move(client);
   }
 }
 
-template<typename RpcService>
-auto
-make_rpc_multiclient(x23::HostPort host_port, bool retry = false,
-                     x23::CpuMap const &map = *x23::llc_map,
-                     size_t max_message_size = x23::default_max_message_size)
+inline x23::RpcMulticlient<x23::RpcLogger>::ClientRef
+connect_rpc_multiclient(x23::HostPort host_port, bool retry = false,
+                        x23::CpuMap const &map = *x23::llc_map,
+                        size_t max_message_size = x23::default_max_message_size)
 {
   auto ss = host_port.to_addr(true);
   if (!ss) {
     exit_cannot_resolve(host_port, ss.error());
   }
-  return make_rpc_multiclient<RpcService>(*ss, default_coropoll(), retry, map,
-                                          max_message_size);
+  return connect_rpc_multiclient(*ss, default_coropoll(), retry, map,
+                                 max_message_size);
 }
 
 } // namespace hogd

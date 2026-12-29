@@ -110,7 +110,7 @@ BlockTX::get_snapshot_cost_and_cache_data(const ItemKey &key)
 
     return std::make_pair(0, ItemLockCacheData::from_none());
   }
-  return *snapshot_cost;
+  return std::move(*snapshot_cost);
 }
 
 HogDbStatus<BlockTX::LockResult>
@@ -280,7 +280,7 @@ BlockTX::read_nnint128_base(const ItemKey &key)
     if (!snapshot) {
       return snapshot.error();
     }
-    lock = item_locks_.insert_or_get(key, *snapshot);
+    lock = item_locks_.insert_or_get(key, std::move(*snapshot));
     CHECK_PTR(lock);
   }
 

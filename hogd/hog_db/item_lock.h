@@ -5,6 +5,7 @@
 #include <concepts>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <type_traits>
@@ -41,9 +42,9 @@ static_assert(sizeof(OutboxLock) <= sizeof(NNInt128Lock));
 class ItemLock {
 public:
   ItemLock(int128_t snapshot_cost) : snapshot_cost_(snapshot_cost) {}
-  explicit ItemLock(std::pair<int128_t, ItemLockCacheData> const &snapshot)
+  explicit ItemLock(std::pair<int128_t, ItemLockCacheData> snapshot)
   {
-    set_snapshot_data(snapshot);
+    set_snapshot_data(std::move(snapshot));
   }
   ItemLock(auto const &lambda)
       requires std::invocable<decltype(lambda)> &&
@@ -61,7 +62,14 @@ public:
       snapshot_cost_ = std::numeric_limits<int128_t>::min();
       return;
     }
-    set_snapshot_data(*status);
+    set_snapshot_data(std::move(*status));
+  }
+
+  ~ItemLock()
+  {
+    if (snapshot_type_ == kItemLockCacheDataAuthRow) {
+      std::destroy_at(&auth_row_);
+    }
   }
 
   // If after!=nullptr, returns a deterministic upper bound on the storage cost
@@ -78,12 +86,10 @@ public:
   // Returns an error if the exclusive commit path re-validates against a
   // live DAO that was mutated by a sibling block commit.
   //
-  // noexcept: an allocation failure mid-commit can leave the lock partially
-  // mutated (see issue #2266).  Such failures are caught internally and
-  // surfaced as kInternal so the caller halts the node rather than acting on a
-  // half-committed lock; nothing is allowed to escape.
+  // An exception can leave the lock partially mutated (see issue #2266), so the
+  // caller must not let one escape.
   HogDbStatus<int128_t> commit_change(ItemChange change,
-                                      const LockContext &ctx) noexcept;
+                                      const LockContext &ctx);
 
   // Credits [delta] to the committed value of a balance: a storage refund.
   //
@@ -148,7 +154,7 @@ private:
                                   const LockContext &ctx,
                                   std::unique_lock<x23::TestLock> const &ul);
 
-  void set_snapshot_data(std::pair<int128_t, ItemLockCacheData> const &snapshot)
+  void set_snapshot_data(std::pair<int128_t, ItemLockCacheData> &&snapshot)
   {
     snapshot_cost_ = snapshot.first;
 
@@ -164,6 +170,10 @@ private:
     }
     else if (snapshot.second.is_rcq()) {
       snapshot_type_ = kItemLockCacheDataRCQ;
+    }
+    else if (snapshot.second.is_cached_auth_row()) {
+      snapshot_type_ = kItemLockCacheDataAuthRow;
+      std::construct_at(&auth_row_, snapshot.second.take_cached_auth_row());
     }
     else {
       CHECK(snapshot.second.is_none());
@@ -204,6 +214,13 @@ private:
     return snapshot_type_ == kItemLockCacheDataRCQ;
   }
 
+  // The committed auth row of an auth data key, or nullptr if it has none.
+  AddressAuthData const *snapshot_auth_row() const
+  {
+    return snapshot_type_ == kItemLockCacheDataAuthRow ? auth_row_.get()
+                                                       : nullptr;
+  }
+
   // snapshot_cost_ and snapshot_type_ are readonly fields: set during the
   // constructor.
   // TODO(geoff): These are only modified during the constructor;
@@ -221,12 +238,16 @@ private:
     kItemLockCacheDataNNInt128BaseValue = 1,
     kItemLockCacheDataBalance = 2,
     kItemLockCacheDataRCQ = 3,
+    kItemLockCacheDataAuthRow = 4,
   };
 
   union {
     std::monostate padding_none_;
     int128_t nnint_base_;
     int128_t balance_base_;
+    // Destroyed by ~ItemLock(). Never set in addr_balance_locks_, which skips
+    // destructors.
+    std::unique_ptr<const AddressAuthData> auth_row_;
   };
   uint8_t snapshot_type_ = kItemLockCacheDataTypeNone;
 

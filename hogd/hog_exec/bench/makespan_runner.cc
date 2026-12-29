@@ -569,8 +569,9 @@ private:
     std::vector<db_probe_client_t> clients;
     clients.reserve(max_connections);
     for (size_t i = 0; i < max_connections; i++) {
-      clients.push_back(make_rpc_multiclient<DatabaseToExecutorInterfaceV1>(
-          cluster_.db_exec_addr(), false, *x23::single_bucket_map));
+      clients.push_back(connect_rpc_multiclient(cluster_.db_exec_addr(), false,
+                                                *x23::single_bucket_map)
+                            ->client<DatabaseToExecutorInterfaceV1>());
     }
 
     open_block(cluster_.db_sched_client(), cluster_.event_sched_client(),
