@@ -6,7 +6,6 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
-#include <exception>
 #include <limits>
 #include <mutex>
 #include <optional>
@@ -204,28 +203,24 @@ ViewGatewayRpc::run_batch_with_retries(ViewGatewayBatchQuery const &query,
     const auto id = state->block_id;
     const auto height = state->tip.value.proposal_header.block_height;
     ViewGatewayBatchResult result(Outcome::ViewGatewayBatchInternalError);
-    try {
-      if (std::chrono::steady_clock::now() >= deadline) {
-        result.outcome(Outcome::ViewGatewayBatchDeadlineExceeded);
-      }
-      else if (query.min_height && height < *query.min_height) {
-        result.outcome(Outcome::ViewGatewayBatchHeightUnavailable);
-        result.height_unavailable() = {.requested = *query.min_height,
-                                       .observed = height};
-      }
-      else {
-        result = co_await run_batch_attempt(query, *state, deadline);
-      }
-      if (result.outcome() == Outcome::ViewGatewayBatchAbandoned &&
-          attempt + 1 < kMaxViewAttempts &&
-          std::chrono::steady_clock::now() < deadline) {
-        if (!co_await rotate_view_state(id)) {
-          result.outcome(Outcome::ViewGatewayBatchInternalError);
-        }
-      }
-    } catch (std::exception const &error) {
+    if (std::chrono::steady_clock::now() >= deadline) {
+      result.outcome(Outcome::ViewGatewayBatchDeadlineExceeded);
+    }
+    else if (query.min_height && height < *query.min_height) {
+      result.outcome(Outcome::ViewGatewayBatchHeightUnavailable);
+      result.height_unavailable() = {
+          .requested = *query.min_height,
+          .observed = height,
+      };
+    }
+    else {
+      result = co_await run_batch_attempt(query, *state, deadline);
+    }
+    if (result.outcome() == Outcome::ViewGatewayBatchAbandoned &&
+        attempt + 1 < kMaxViewAttempts &&
+        std::chrono::steady_clock::now() < deadline &&
+        !co_await rotate_view_state(id)) {
       result.outcome(Outcome::ViewGatewayBatchInternalError);
-      warn("viewgateway: batch failed: {}", error.what());
     }
     if (state.release_reference()) {
       co_await gc_view_state(id);
