@@ -329,4 +329,23 @@ TEST(SnapshotStorageItemMakeVariant, RejectsUnsupportedWireTypes)
                    std::nullopt, StorageKey(StorageKeyType::Metadata), arena)
                    .has_value());
 }
+
+// Callers hold coroutine locks across these calls, so a lost connection has to
+// come back as a status.
+TEST(DatabaseProxyTest, LostConnectionIsUnrecoverable)
+{
+  auto server = std::make_unique<BlockSnapshotServer>(/*block_id=*/1);
+  server->start_server(/*port=*/0);
+  DatabaseProxy proxy(LocalMockDB{.read_port_number_ = server->port()});
+  server.reset();
+
+  auto deployment = proxy.get_deployment(1, ContractAddress{})();
+  ASSERT_FALSE(deployment.has_value());
+  EXPECT_EQ(deployment.error().code(), SystemErrorCode::Unrecoverable);
+
+  auto push = proxy.try_push_new_subtransaction(1, 1, {}, /*root=*/true)();
+  ASSERT_FALSE(push.has_value());
+  EXPECT_EQ(push.error().code(), SystemErrorCode::Unrecoverable);
+}
+
 } // namespace hogd
