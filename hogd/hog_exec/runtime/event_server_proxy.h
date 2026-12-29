@@ -60,9 +60,8 @@ public:
                                   TxFailureDiagnostic diag);
 
 private:
-  // Maps an event server RPC reply: a bad block id abandons, anything else
-  // that isn't kRPCNone is unrecoverable, as is an RPC that got no reply. Logs
-  // failures under [method].
+  // Maps an event server RPC reply: a bad block id abandons, any other failure
+  // is unrecoverable. Logs failures under [method].
   static SystemStatus<void> rpc_status(char const *method,
                                        x23::XdrStatus<RPCError> reply);
 
