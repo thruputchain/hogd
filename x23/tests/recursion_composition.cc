@@ -89,7 +89,7 @@ protected:
         deserialize(&out, BufView(bytes), limit);
         return bytes.size();
       } catch (const XdrBadInput &e) {
-        EXPECT_STREQ(e.what(), "x23::Deserializer: malformed input");
+        EXPECT_STREQ(e.what(), "x23::Deserializer: malformed or oversized XDR");
       }
     }
     return std::nullopt;

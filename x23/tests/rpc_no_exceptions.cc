@@ -204,7 +204,7 @@ TEST_F(RpcNoExceptions, CheckedClientsCompleteRequestsAndReturnRejections)
   auto oversized = (*stream)->try_send_call<EchoMeta>(
       ZeroData{kMaxRecordPayloadSize / sizeof(uint32_t)})();
   ASSERT_FALSE(oversized);
-  EXPECT_EQ(oversized.error(), XdrErrorCode::kTooLarge);
+  EXPECT_EQ(oversized.error(), XdrErrorCode::kMalformed);
   (*stream)->fail();
   auto closed = copy.null()();
   ASSERT_FALSE(closed);

@@ -111,12 +111,12 @@ TEST(NoExceptions, RejectsLengthsBeforeChangingContainers)
   const auto before = output;
   auto status = try_serialize_to(&output, uint32_t{3});
   ASSERT_FALSE(status);
-  EXPECT_EQ(status.error(), XdrErrorCode::kTooLarge);
+  EXPECT_EQ(status.error(), XdrErrorCode::kMalformed);
   EXPECT_EQ(output, before);
   Buf unbounded(std::from_range, before);
   status = try_serialize_to(&unbounded, OversizedCount{});
   ASSERT_FALSE(status);
-  EXPECT_EQ(status.error(), XdrErrorCode::kTooLarge);
+  EXPECT_EQ(status.error(), XdrErrorCode::kMalformed);
   EXPECT_EQ(unbounded, Buf(std::from_range, before));
 }
 

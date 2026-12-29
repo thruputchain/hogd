@@ -407,7 +407,7 @@ TEST_F(Srpc, CheckedCallLengthFailuresDoNotWriteRequests)
   for (unsigned i = 0; i < 2; ++i) {
     auto result = stream->try_send_call<EchoMeta>(OversizedArgs{});
     ASSERT_FALSE(result);
-    EXPECT_EQ(result.error(), XdrErrorCode::kTooLarge);
+    EXPECT_EQ(result.error(), XdrErrorCode::kMalformed);
   }
   stream->max_message_size_ = 64;
   auto client_status = stream->try_client(blank_rpc_v1{});
@@ -415,8 +415,8 @@ TEST_F(Srpc, CheckedCallLengthFailuresDoNotWriteRequests)
   auto client = *std::move(client_status);
   auto result = client.echo(Data(64, 0));
   ASSERT_FALSE(result);
-  EXPECT_EQ(result.error(), XdrErrorCode::kTooLarge);
-  EXPECT_THROW(stream->send_call<EchoMeta>(Data(64, 0)), XdrLengthError);
+  EXPECT_EQ(result.error(), XdrErrorCode::kMalformed);
+  EXPECT_THROW(stream->send_call<EchoMeta>(Data(64, 0)), XdrBadInput);
   char byte;
   EXPECT_EQ(recv(sockets.peer.get(), &byte, 1, MSG_DONTWAIT), -1);
   EXPECT_EQ(errno, EAGAIN);
@@ -528,7 +528,7 @@ TEST_F(Srpc, OversizedCallsAreRejectedBeforeQueueing)
   RefPtr stream(*new SRpcStream<>(std::move(sockets.stream)));
   auto client = stream->client(blank_rpc_v1{});
   stream->max_message_size_ = 64;
-  EXPECT_THROW(client.echo(Data(100, 42)), XdrLengthError);
+  EXPECT_THROW(client.echo(Data(100, 42)), XdrBadInput);
 }
 
 TEST_F(Srpc, UnknownProgramsReceiveAnErrorReply)

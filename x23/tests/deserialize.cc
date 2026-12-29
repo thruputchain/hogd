@@ -987,7 +987,7 @@ TEST(Deserialize, ThrowingWrappersRemainAvailable)
     deserialize(&out, chain, 2);
     FAIL() << "expected the explicit limit to reject the chain";
   } catch (const XdrBadInput &e) {
-    EXPECT_STREQ(e.what(), "x23::Deserializer: malformed input");
+    EXPECT_STREQ(e.what(), "x23::Deserializer: malformed or oversized XDR");
   }
 }
 

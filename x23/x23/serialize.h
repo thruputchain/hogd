@@ -40,10 +40,9 @@ struct XdrBadInput : XdrException {
 };
 
 enum class XdrErrorCode {
-  // The input is not a valid encoding.
+  // The input is not a valid encoding, or the value is too big to encode or
+  // send.
   kMalformed = 1,
-  // The value is too big to encode or send.
-  kTooLarge,
   // The server rejected the call.
   kRpcFailed,
   kConnectionClosed,
@@ -688,7 +687,7 @@ struct SerializationSizer {
         bytes += (n + 7UZ) & ~3UZ;
       }
       if (lengths > kMaxXdrSize || bytes > limit - size) [[unlikely]]
-        return XdrError{XdrErrorCode::kTooLarge};
+        return XdrError{XdrErrorCode::kMalformed};
       size += bytes;
       rest = rest.subspan(batch.size());
     }
@@ -771,7 +770,7 @@ struct SerializationSizer {
   [[nodiscard]] XdrStatus<size_t> result() const
   {
     if (!valid_) [[unlikely]]
-      return XdrError{XdrErrorCode::kTooLarge};
+      return XdrError{XdrErrorCode::kMalformed};
     return size_;
   }
 };

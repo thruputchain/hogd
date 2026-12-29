@@ -90,14 +90,14 @@ TEST(RpcMessage, RejectsOversizedRecordsBeforeAllocation)
     Buf record;
     auto status = try_make_record_to(&record, msg, RepeatedWords{count});
     ASSERT_FALSE(status);
-    EXPECT_EQ(status.error(), XdrErrorCode::kTooLarge);
+    EXPECT_EQ(status.error(), XdrErrorCode::kMalformed);
     EXPECT_TRUE(record.empty());
   }
   Buf padded;
   auto status =
       try_make_record_to(&padded, msg, RepeatedWords{words}, BufView("a", 1));
   ASSERT_FALSE(status);
-  EXPECT_EQ(status.error(), XdrErrorCode::kTooLarge);
+  EXPECT_EQ(status.error(), XdrErrorCode::kMalformed);
   EXPECT_TRUE(padded.empty());
 }
 
@@ -119,14 +119,14 @@ TEST(RpcMessage, AppendsRecordsAndPreservesBufferOnLengthError)
   auto status = try_make_record_to(&output, msg,
                                    RepeatedWords{kMaxRecordPayloadSize / 4});
   ASSERT_FALSE(status);
-  EXPECT_EQ(status.error(), XdrErrorCode::kTooLarge);
+  EXPECT_EQ(status.error(), XdrErrorCode::kMalformed);
   EXPECT_EQ(output, saved);
   EXPECT_EQ(output.data(), data);
 
   Vec<uint8_t, 8> small{0xaa};
   status = try_make_record_to(&small, msg);
   ASSERT_FALSE(status);
-  EXPECT_EQ(status.error(), XdrErrorCode::kTooLarge);
+  EXPECT_EQ(status.error(), XdrErrorCode::kMalformed);
   EXPECT_EQ(small, (Vec<uint8_t, 8>{0xaa}));
 }
 

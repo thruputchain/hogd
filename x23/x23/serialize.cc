@@ -13,9 +13,7 @@ XdrErrorCategory::message(int code) const
   using enum XdrErrorCode;
   switch (static_cast<XdrErrorCode>(code)) {
   case kMalformed:
-    return "malformed input";
-  case kTooLarge:
-    return "value too large";
+    return "malformed or oversized XDR";
   case kRpcFailed:
     return "RPC call rejected";
   case kConnectionClosed:
