@@ -180,7 +180,8 @@ EventBlockContext::add_event(const TxEventLog &event,
   static PerThread<x23::Buf> pair_buf;
   pair_buf->resize_uninitialized(0);
   pair_buf->append_range(std::span(*serialize_buf).first(event_xdr_size));
-  x23::serialize_to(&*pair_buf, body);
+  auto status = x23::try_serialize_to(&*pair_buf, body);
+  CHECK(status.has_value());
 
   // write_event() copies pair_buf into this thread's staging buffer before it
   // returns, so pair_buf is free for reuse whichever arm comes back.
@@ -254,7 +255,9 @@ EventBlockContext::publish_outbound_file(x23::CoroGuard const & /*unused*/,
   if (!file) {
     panic("failed to open outbound file '{}': {}", temp_name, strerror(errno));
   }
-  const x23::Buf bytes = x23::serialize(outbound_tree_->leaves());
+  x23::Buf bytes;
+  auto status = x23::try_serialize_to(&bytes, outbound_tree_->leaves());
+  CHECK(status.has_value());
   if (auto written = x23::fullwrite(file, x23::BufView(bytes)); !written) {
     panic("failed to write outbound file '{}': {}", temp_name, written.error());
   }
