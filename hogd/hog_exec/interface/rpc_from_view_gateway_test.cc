@@ -2,12 +2,15 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <format>
 #include <functional>
+#include <future>
+#include <latch>
 #include <limits>
 #include <optional>
 #include <string>
@@ -841,15 +844,21 @@ public:
     gateway.refresh_thread_.join();
   }
 
+  static TransactionViewQuery view_of(std::string_view key)
+  {
+    auto query = normalize_public_view_query(make_read_query());
+    query.invocation =
+        ContractTraitClient<view_gateway_test::ViewGatewayTest>(kAddr)
+            .make_invocation<u8"read_value">(
+                10'000'000, NativeContractTestFramework::make_storage_key(key));
+    return query;
+  }
+
   static ViewGatewayBatchQuery batch()
   {
     auto first = normalize_public_view_query(make_read_query());
     first.invocation.gas_limit = 10'000'000;
-    auto second = first;
-    ContractTraitClient<view_gateway_test::ViewGatewayTest> client(kAddr);
-    second.invocation = client.make_invocation<u8"read_value">(
-        10'000'000, NativeContractTestFramework::make_storage_key("other_key"));
-    return ViewGatewayBatchQuery{.calls = {first, second},
+    return ViewGatewayBatchQuery{.calls = {first, view_of("other_key")},
                                  .min_height = {},
                                  .budget_millis = 30'000,
                                  .max_response_bytes = 1'048'576};
@@ -1427,6 +1436,106 @@ TEST_F(ViewGatewayBatchTest, PublicBatchStopsWhenBudgetExpiresAfterFirstCall)
   proxy.impl()->before_read = {};
   EXPECT_EQ(gateway.viewgateway_view_batch(batch())().outcome(),
             ViewGatewayBatchOutcome::ViewGatewayBatchOk);
+}
+
+TEST_F(ViewGatewayBatchTest, RefusesViewsPastTheWaitingLimit)
+{
+  commit_bytestring("value");
+  framework_.advance_block();
+  RpcServer<ControlledViewDb> proxy(framework_.get_db_exec_port());
+  proxy.start_server(0);
+  std::latch reading(1);
+  std::latch release(1);
+  proxy.impl()->before_read = [&](BlockID, AddressAndKey const &key) {
+    if (key ==
+        NativeContractTestFramework::make_contract_data_addrkey(kAddr,
+                                                                "blocked")) {
+      reading.count_down();
+      release.wait();
+    }
+  };
+  ViewGatewayRpc gateway(std::format("localhost:{}", proxy.port()), "localhost",
+                         framework_.get_event_exec_port(),
+                         View::Traces::kOmitted,
+                         {.max_running = 1, .max_waiting = 1});
+  x23::Defer cleanup([&] { gateway.shut_down(); });
+
+  auto view = [&](std::string_view key) {
+    return std::async(std::launch::async, [&gateway, key] {
+      return gateway.viewgateway_view(view_of(key))().outcome();
+    });
+  };
+  auto running = view("blocked");
+  reading.wait();
+
+  // One of these takes the waiting place, and the other is refused at once.
+  std::array contenders{view("a"), view("b")};
+  auto done = [](auto &f) {
+    return f.wait_for(std::chrono::milliseconds(1)) ==
+           std::future_status::ready;
+  };
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(30);
+  while (!done(contenders[0]) && !done(contenders[1]) &&
+         std::chrono::steady_clock::now() < deadline) {
+  }
+  const std::size_t refused = done(contenders[0]) ? 0 : 1;
+  EXPECT_TRUE(done(contenders[refused]));
+  EXPECT_FALSE(done(contenders[1 - refused]));
+  EXPECT_EQ(gateway.viewgateway_view_batch(batch())().outcome(),
+            ViewGatewayBatchOutcome::ViewGatewayBatchAbandoned);
+
+  release.count_down();
+  EXPECT_EQ(contenders[refused].get(),
+            ViewGatewayOutcome::ViewGatewayAbandoned);
+  EXPECT_EQ(running.get(), ViewGatewayOutcome::ViewGatewayOk);
+  EXPECT_EQ(contenders[1 - refused].get(), ViewGatewayOutcome::ViewGatewayOk);
+  // A later batch still gets in.
+  EXPECT_EQ(gateway.viewgateway_view_batch(batch())().outcome(),
+            ViewGatewayBatchOutcome::ViewGatewayBatchOk);
+}
+
+TEST_F(ViewGatewayBatchTest, RunsNoMoreThanTheLimitAtOnce)
+{
+  commit_bytestring("value");
+  framework_.advance_block();
+  RpcServer<ControlledViewDb> proxy(framework_.get_db_exec_port());
+  proxy.start_server(0);
+  std::atomic<std::uint32_t> reading = 0;
+  std::atomic<std::uint32_t> most_reading = 0;
+  proxy.impl()->before_read = [&](BlockID, AddressAndKey const &) {
+    const std::uint32_t now = ++reading;
+    std::uint32_t most = most_reading.load();
+    while (most < now && !most_reading.compare_exchange_weak(most, now)) {
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    --reading;
+  };
+  constexpr std::uint32_t kMaxRunning = 2;
+  ViewGatewayRpc gateway(std::format("localhost:{}", proxy.port()), "localhost",
+                         framework_.get_event_exec_port(),
+                         View::Traces::kOmitted, {.max_running = kMaxRunning});
+  x23::Defer cleanup([&] { gateway.shut_down(); });
+
+  std::vector<std::future<bool>> views;
+  for (int i = 0; i < 12; ++i) {
+    views.push_back(std::async(std::launch::async, [&gateway, i] {
+      const auto query = view_of(std::format("key-{}", i));
+      if (i % 2 == 0) {
+        return gateway.viewgateway_view(query)().outcome() ==
+               ViewGatewayOutcome::ViewGatewayOk;
+      }
+      auto group = batch();
+      group.calls = {query};
+      return gateway.viewgateway_view_batch(group)().outcome() ==
+             ViewGatewayBatchOutcome::ViewGatewayBatchOk;
+    }));
+  }
+  for (auto &view : views) {
+    EXPECT_TRUE(view.get());
+  }
+  // Fewer would mean the views never overlapped.
+  EXPECT_EQ(most_reading.load(), kMaxRunning);
 }
 
 } // namespace hogd

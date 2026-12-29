@@ -2,6 +2,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -14,6 +15,7 @@
 
 #include "hogd/base/perthread_arc.h"
 #include "hogd/base/rpc_server.h"
+#include "hogd/base/types.h"
 #include "hogd/hog_exec/runtime/event_server_proxy.h"
 #include "hogd/hog_exec/runtime/item/database_proxy.h"
 #include "hogd/hog_exec/runtime/item/storage_snapshot_cache.h"
@@ -21,6 +23,7 @@
 #include "view.hh"
 #include "view_gateway.hh"
 #include "x23/async.h"
+#include "x23/cleanup.h"
 #include "x23/corosync.h"
 
 namespace hogd {
@@ -34,6 +37,16 @@ view_block_timepoint_admissible(TimePoint tip_timepoint, TimePoint stated)
   return stated >= tip_timepoint;
 }
 
+// How much view work one server takes on. A batch counts as one view.
+struct ViewLimits {
+  // A running view holds at most one pool worker, so with three or more
+  // workers the default leaves most of them to block execution.
+  std::uint32_t max_running = static_cast<std::uint32_t>(
+      std::max<std::size_t>(available_parallelism() / 4, 1));
+  // Views past this many waiting to run are refused as Abandoned.
+  std::uint32_t max_waiting = 64;
+};
+
 // Executor-owned read-only invocation server exposed to the public RPC gateway.
 // The response height is captured from the DbTip used to construct the
 // execution snapshot for the successful attempt.
@@ -45,7 +58,7 @@ public:
   // them.
   ViewGatewayRpc(std::string const &db_executor_address,
                  std::string const &event_host, std::uint16_t event_exec_port,
-                 View::Traces view_traces);
+                 View::Traces view_traces, ViewLimits limits = {});
 
   static ViewGatewayIntroOutcome
   viewgateway_intro(ProtocolCommit const &protocol);
@@ -99,6 +112,10 @@ private:
     }
   };
 
+  // Counts a view against the limits until the result is destroyed. Null if
+  // the server is full.
+  [[nodiscard]] x23::Defer<> try_admit_view();
+
   x23::Async<ViewGatewayResult>
   run_view_with_retries(TransactionViewQuery const &query);
   x23::Async<ViewGatewayResult>
@@ -130,6 +147,11 @@ private:
   x23::Async<std::optional<std::pair<BlockID, BlockHeight>>> current_view_pin();
 
   const View::Traces view_traces_;
+  const std::uint64_t max_admitted_views_;
+  std::atomic<std::uint64_t> admitted_views_ = 0;
+  // Resumes a waiter inside release(), so a view that acquires it moves to
+  // the pool before doing any work.
+  x23::CoroSem running_views_;
   std::atomic<bool> shutdown_flag_ = false;
   std::atomic<bool> refresh_flag_ = false;
   DatabaseProxy db_proxy_;
@@ -154,8 +176,10 @@ class ViewGatewayServer : public RpcServer<ViewGatewayRpc> {
 public:
   ViewGatewayServer(std::string const &db_executor_address,
                     std::string const &event_host,
-                    std::uint16_t event_exec_port, View::Traces view_traces)
-    : RpcServer(db_executor_address, event_host, event_exec_port, view_traces)
+                    std::uint16_t event_exec_port, View::Traces view_traces,
+                    ViewLimits limits = {})
+    : RpcServer(db_executor_address, event_host, event_exec_port, view_traces,
+                limits)
   {}
 };
 

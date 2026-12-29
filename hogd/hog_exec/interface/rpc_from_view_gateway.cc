@@ -68,11 +68,14 @@ make_view_database_identifier(std::string const &db_executor_address)
 ViewGatewayRpc::ViewGatewayRpc(std::string const &db_executor_address,
                                std::string const &event_host,
                                std::uint16_t event_exec_port,
-                               View::Traces view_traces)
+                               View::Traces view_traces, ViewLimits limits)
   : view_traces_(view_traces),
+    max_admitted_views_(std::uint64_t{limits.max_running} + limits.max_waiting),
+    running_views_(static_cast<int>(limits.max_running)),
     db_proxy_(make_view_database_identifier(db_executor_address)),
     event_server_proxy_(x23::HostPort{event_host, event_exec_port})
 {
+  CHECK_GT(limits.max_running, 0U);
   refresh_thread_ = std::jthread(
       [this](std::stop_token const &stoken) { refresh_worker(stoken); });
 }
@@ -86,9 +89,27 @@ ViewGatewayRpc::viewgateway_intro(ProtocolCommit const &protocol)
   return ViewGatewayIntroOutcome::ViewGatewayIntroSuccess;
 }
 
+x23::Defer<>
+ViewGatewayRpc::try_admit_view()
+{
+  if (admitted_views_.fetch_add(1, std::memory_order_relaxed) >=
+      max_admitted_views_) {
+    admitted_views_.fetch_sub(1, std::memory_order_relaxed);
+    refused_view_count_metric.increment();
+    return {};
+  }
+  return {[this] { admitted_views_.fetch_sub(1, std::memory_order_relaxed); }};
+}
+
 x23::Async<ViewGatewayResult>
 ViewGatewayRpc::viewgateway_view(TransactionViewQuery query)
 {
+  auto admitted = try_admit_view();
+  if (!admitted) {
+    co_return ViewGatewayResult(ViewGatewayOutcome::ViewGatewayAbandoned);
+  }
+  co_await running_views_.acquire();
+  x23::Defer running([this] { running_views_.release(); });
   // Same handoff the executor's entry points make, and for the same reason:
   // x23's reader calls serve() inline, so without this the view runs on the
   // reader up to its first database read and every other request on that
@@ -105,6 +126,13 @@ x23::Async<ViewGatewayBatchResult>
 ViewGatewayRpc::viewgateway_view_batch(ViewGatewayBatchQuery query)
 {
   const auto received = std::chrono::steady_clock::now();
+  auto admitted = try_admit_view();
+  if (!admitted) {
+    co_return ViewGatewayBatchResult(
+        ViewGatewayBatchOutcome::ViewGatewayBatchAbandoned);
+  }
+  co_await running_views_.acquire();
+  x23::Defer running([this] { running_views_.release(); });
   co_await default_threadpool().bg();
   if (query.calls.empty() || query.budget_millis == 0 ||
       query.max_response_bytes == 0 ||

@@ -54,7 +54,7 @@ hog_exec_init(const std::string &coordinator_addr, const std::string &bind_ip,
               uint16_t mempool_port, uint16_t metrics_port,
               const std::optional<std::string> &db_executor_addr,
               const std::optional<std::string> &event_executor_addr,
-              std::optional<uint16_t> view_gateway_port)
+              std::optional<uint16_t> view_gateway_port, ViewLimits view_limits)
 {
   init_hog_exec_metrics();
 
@@ -88,11 +88,9 @@ hog_exec_init(const std::string &coordinator_addr, const std::string &bind_ip,
   if (view_gateway_configured) {
     const ParsedHostPort event_executor =
         parse_host_port("event executor address", *event_executor_addr);
-    view_gateway_server =
-        std::make_unique<ViewGatewayServer>(*db_executor_addr,
-                                            event_executor.host,
-                                            event_executor.port,
-                                            View::Traces::kOmitted);
+    view_gateway_server = std::make_unique<ViewGatewayServer>(
+        *db_executor_addr, event_executor.host, event_executor.port,
+        View::Traces::kOmitted, view_limits);
     const uint16_t actual_view_gateway_port = view_gateway_server->start_server(
         make_bind_host_port(bind_ip, *view_gateway_port));
     CHECK(actual_view_gateway_port == *view_gateway_port ||
@@ -122,7 +120,9 @@ print_usage(char *argv[])
                "[--metrics-port <port>] "
                "[--db-executor-addr <host:port> "
                "--event-executor-addr <host:port> "
-               "--view-gateway-port <port>] [-h|--help] [--version]",
+               "--view-gateway-port <port> "
+               "[--max-running-views <n>] [--max-waiting-views <n>]] "
+               "[-h|--help] [--version]",
                argv[0]);
 }
 
@@ -157,6 +157,7 @@ main(int argc, char *argv[]) // NOLINT(bugprone-exception-escape)
   std::optional<std::string> db_executor_addr;
   std::optional<std::string> event_executor_addr;
   std::optional<uint16_t> view_gateway_port;
+  hogd::ViewLimits view_limits;
 
   for (int i = 1; i < argc; ++i) {
     const std::string arg = argv[i];
@@ -191,6 +192,21 @@ main(int argc, char *argv[]) // NOLINT(bugprone-exception-escape)
           hogd::parse_port_arg("--view-gateway-port", argv[++i], argv, usage);
       continue;
     }
+    if (arg == "--max-running-views" && i + 1 < argc) {
+      view_limits.max_running =
+          hogd::parse_integer_arg<uint16_t>("--max-running-views", argv[++i],
+                                            argv, usage);
+      if (view_limits.max_running == 0) {
+        hogd::arg_error("--max-running-views must be positive", argv, usage);
+      }
+      continue;
+    }
+    if (arg == "--max-waiting-views" && i + 1 < argc) {
+      view_limits.max_waiting =
+          hogd::parse_integer_arg<uint32_t>("--max-waiting-views", argv[++i],
+                                            argv, usage);
+      continue;
+    }
     if (arg == "-p" && i + 1 < argc) {
       mempool_port = hogd::parse_port_arg("-p", argv[++i], argv, usage);
       continue;
@@ -207,5 +223,5 @@ main(int argc, char *argv[]) // NOLINT(bugprone-exception-escape)
 
   return hogd::hog_exec_init(coord_address, bind_ip, mempool_port, metrics_port,
                              db_executor_addr, event_executor_addr,
-                             view_gateway_port);
+                             view_gateway_port, view_limits);
 }

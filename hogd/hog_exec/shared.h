@@ -12,6 +12,8 @@ inline Metrics::Counter successful_validation_tx_count_metric;
 inline Metrics::Counter failed_validation_tx_count_metric;
 inline Metrics::Counter gas_consumed_metric;
 
+inline Metrics::Counter refused_view_count_metric;
+
 // What snapshot caches load. A key or contract counts once per cache that
 // loads it, however many transactions then read it.
 inline Metrics::Counter snapshot_cache_item_load_count_metric;
@@ -48,6 +50,9 @@ init_hog_exec_metrics()
       "Transactions that failed validation-path execution.");
   gas_consumed_metric =
       metrics.per_thread_counter(kComponent, "gas_consumed", "");
+  refused_view_count_metric = metrics.per_thread_counter(
+      kComponent, "refused_view_count",
+      "Views and view batches refused because the view gateway was full.");
   snapshot_cache_item_load_count_metric = metrics.per_thread_counter(
       kComponent, "snapshot_cache_item_load_count",
       "Storage keys loaded into a block's or view's snapshot cache. A key "
