@@ -429,18 +429,17 @@ apply_gap(BlockHeight expected_height)
   return result;
 }
 
-rocksdb::Slice
-make_tx_value(x23::Buf &value, BlockHeight block_height,
+void
+make_tx_value(x23::Buf &value_out, BlockHeight block_height,
               const ProposedTransaction &body, const TxEventLog &event_log)
 {
   static_assert(std::endian::native == std::endian::little);
-  value.clear();
+  value_out.clear();
   const auto height_bytes =
       std::bit_cast<std::array<uint8_t, sizeof(block_height)>>(block_height);
   const auto status =
-      x23::try_serialize_to(&value, height_bytes, body, event_log);
+      x23::try_serialize_to(&value_out, height_bytes, body, event_log);
   CHECK(status.has_value());
-  return {reinterpret_cast<const char *>(value.data()), value.size()};
 }
 
 IndexerStatus<bool>
@@ -1461,8 +1460,10 @@ IndexDB::apply_validated_committed_block(const IndexerOutboxOrigin &origin,
   if (!order_puts) {
     for (size_t i = 0; i < events.size(); ++i) {
       IndexerKeyFormat::make_tx_key(key, events[i].tx_hash);
+      make_tx_value(value, height, bodies[i], events[i]);
       batch.Put(tx_cf_handle_, key,
-                make_tx_value(value, height, bodies[i], events[i]));
+                rocksdb::Slice(reinterpret_cast<const char *>(value.data()),
+                               value.size()));
       visit_contract_rows(i, put_contract);
     }
   }
@@ -1501,8 +1502,10 @@ IndexDB::apply_validated_committed_block(const IndexerOutboxOrigin &origin,
     for (size_t i : ordered_txs) {
       const auto &event_log = events[i];
       IndexerKeyFormat::make_tx_key(key, event_log.tx_hash);
+      make_tx_value(value, height, bodies[i], event_log);
       batch.Put(tx_cf_handle_, key,
-                make_tx_value(value, height, bodies[i], event_log));
+                rocksdb::Slice(reinterpret_cast<const char *>(value.data()),
+                               value.size()));
       visit_contract_rows(i, [&](ContractRow row) {
         contract_rows.push_back(row);
       });
