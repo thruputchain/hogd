@@ -211,7 +211,8 @@ InvokeTX::lock_storage(Address const &addr, int128_t cost)
 }
 
 HogDbStatus<void>
-InvokeTX::commit()
+// NOLINTNEXTLINE(bugprone-exception-escape)
+InvokeTX::commit() noexcept
 {
   assert_is_valid();
 
