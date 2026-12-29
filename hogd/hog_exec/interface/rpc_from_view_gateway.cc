@@ -309,14 +309,14 @@ ViewGatewayRpc::refresh_worker(std::stop_token const &stoken)
   }
 }
 
-// Reads the block id and height the view path is currently pinned to, or
+// Reads the snapshot the view path is currently pinned to, or
 // nullopt when there is nothing pinned (or we are shutting down). Split out so
 // this guarded region can leave through reset_and_return -- see the note on
 // view_state_lock_.
-x23::Async<std::optional<std::pair<BlockID, BlockHeight>>>
+x23::Async<std::optional<ViewGatewayRpc::ViewPin>>
 ViewGatewayRpc::current_view_pin()
 {
-  using result_t = std::optional<std::pair<BlockID, BlockHeight>>;
+  using result_t = std::optional<ViewPin>;
   x23::CoroGuard g;
   co_await g(view_state_lock_);
   if (current_view_block_id_ == 0 ||
@@ -337,8 +337,9 @@ ViewGatewayRpc::current_view_pin()
   }
   ViewState const &current_state = it->second.get();
   co_await g.reset_and_return(result_t{
-      std::pair{current_state.block_id,
-                current_state.tip.value.proposal_header.block_height}});
+      ViewPin{.block_id = current_state.block_id,
+              .height = current_state.tip.value.proposal_header.block_height,
+              .opened = current_state.opened}});
   panic("unreachable");
 }
 
@@ -349,7 +350,9 @@ ViewGatewayRpc::probe_refresh_tip()
   if (!pin.has_value()) {
     co_return;
   }
-  auto [block_id, view_height] = *pin;
+  auto [block_id, view_height, opened] = *pin;
+  const bool expired =
+      std::chrono::steady_clock::now() - opened >= kMaxSnapshotAge;
 
   // view_height is the pinned tip's height, so the view executes at
   // view_height + 1 -- which is what the read must state: served while the
@@ -357,7 +360,7 @@ ViewGatewayRpc::probe_refresh_tip()
   // arms of should_refresh below.
   auto tip_res = co_await db_proxy_.get_db_tip(block_id, view_height + 1);
   bool should_refresh =
-      !tip_res.has_value() ||
+      expired || !tip_res.has_value() ||
       tip_res.value().value.proposal_header.block_height > view_height;
   if (!should_refresh) {
     co_return;
@@ -377,7 +380,7 @@ ViewGatewayRpc::probe_refresh_tip()
     panic("unreachable");
   }
   ViewState const &current_state = it->second.get();
-  if (!tip_res.has_value() ||
+  if (expired || !tip_res.has_value() ||
       tip_res.value().value.proposal_header.block_height >
           current_state.tip.value.proposal_header.block_height) {
     refresh_flag_.store(true, std::memory_order_release);
@@ -402,8 +405,9 @@ ViewGatewayRpc::get_current_view_state()
       refresh_flag_.exchange(false, std::memory_order_acquire)) {
     // The background refresh worker probes HogDb at a bounded cadence and sets
     // refresh_flag_ when the cached viewing snapshot falls behind the committed
-    // tip.  The hot view path only consumes that flag so repeated views can
-    // keep reusing the snapshot without polling HogDb on every request.
+    // tip or grows too old.  The hot view path only consumes that flag so
+    // repeated views can keep reusing the snapshot without polling HogDb on
+    // every request.
     auto res = co_await db_proxy_.open_viewing_snapshot();
     if (res.has_value() &&
         res.value().viewing_block_id != current_view_block_id_) {

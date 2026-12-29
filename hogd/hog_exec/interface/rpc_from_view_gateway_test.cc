@@ -841,6 +841,16 @@ public:
     gateway.refresh_thread_.join();
   }
 
+  static void probe(ViewGatewayRpc &gateway) { gateway.probe_refresh_tip()(); }
+
+  static void expire_snapshot(ViewGatewayRpc &gateway)
+  {
+    auto state = gateway.get_current_view_state()();
+    CHECK(static_cast<bool>(state));
+    state->opened -= ViewGatewayRpc::kMaxSnapshotAge;
+    CHECK(!state.release_reference());
+  }
+
   static ViewGatewayBatchQuery batch()
   {
     auto first = normalize_public_view_query(make_read_query());
@@ -1427,6 +1437,32 @@ TEST_F(ViewGatewayBatchTest, PublicBatchStopsWhenBudgetExpiresAfterFirstCall)
   proxy.impl()->before_read = {};
   EXPECT_EQ(gateway.viewgateway_view_batch(batch())().outcome(),
             ViewGatewayBatchOutcome::ViewGatewayBatchOk);
+}
+
+TEST_F(ViewGatewayBatchTest, ReplacesAnOldSnapshotWithoutANewBlock)
+{
+  commit_bytestring("value");
+  framework_.advance_block();
+  RpcServer<ControlledViewDb> proxy(framework_.get_db_exec_port());
+  proxy.start_server(0);
+  ViewGatewayRpc gateway(std::format("localhost:{}", proxy.port()), "localhost",
+                         framework_.get_event_exec_port(),
+                         View::Traces::kOmitted);
+  x23::Defer cleanup([&] { gateway.shut_down(); });
+  stop_refresh_worker(gateway);
+
+  auto first = gateway.viewgateway_view(make_read_query())();
+  ASSERT_EQ(first.outcome(), ViewGatewayOutcome::ViewGatewayOk);
+  probe(gateway);
+  EXPECT_EQ(gateway.viewgateway_view(make_read_query())().payload(),
+            first.payload());
+  EXPECT_EQ(proxy.impl()->snapshots_opened.load(), 1U);
+
+  expire_snapshot(gateway);
+  probe(gateway);
+  EXPECT_EQ(gateway.viewgateway_view(make_read_query())().payload(),
+            first.payload());
+  EXPECT_EQ(proxy.impl()->snapshots_opened.load(), 2U);
 }
 
 } // namespace hogd
