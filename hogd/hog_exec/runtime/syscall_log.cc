@@ -16,10 +16,6 @@ namespace hogd {
 SyscallInnerResult
 syscall_ConsoleLog_inner(std::span<const std::byte> input_buffer)
 {
-  // Logging the contract-controlled payload formats into heap-backed buffers
-  // and can throw (typically std::bad_alloc out of memory); wrap_after_parse's
-  // exception boundary translates that to Unrecoverable instead of pretending
-  // the syscall succeeded (issue #2717).
   trace("ConsoleLog: {}",
         std::string_view(reinterpret_cast<const char *>(input_buffer.data()),
                          input_buffer.size()));
