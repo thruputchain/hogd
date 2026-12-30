@@ -1258,7 +1258,7 @@ MempoolCoordinatorRpc::add_schedule_nodes(x23::Dag &dag, PendingBlock &cache,
           co_await scheduler_guard(scheduler_->global_lock_);
           scheduler_->abandon_pending_nomination(cache.block_id);
         }
-        cache.block_id = 0;
+        cache.clear_nomination();
         co_return;
       });
   const x23::DagCleanup nomination_cleanup = nodes.nomination_cleanup;
@@ -1651,6 +1651,9 @@ MempoolCoordinatorRpc::schedulercoord_propose_block(BlockID parent_id,
   ElapsedTimer timer;
   NominationTelemetry nomination_telemetry;
   x23::Defer record_nomination_stats([&] {
+    if (nomination_telemetry.retry) {
+      return;
+    }
     nomination_telemetry.duration = timer.elapsed();
     record_metric_cleanup(
         [&] { record_nomination_attempt(nomination_telemetry); });
@@ -1681,19 +1684,35 @@ MempoolCoordinatorRpc::schedulercoord_propose_block(BlockID parent_id,
         SchedulerProposalOutcome::SchedulerProposalError);
   }
   if (nominated_block_cache_.block_id) {
-    // A block was nominated by this node and not yet committed or abandoned.
-    // [schedulercoord_commit_block()] needs to be called before this node can
-    // nominate another block.
-    debug("schedulercoord_nominate ret");
-    co_return SchedulerProposalResult(
-        SchedulerProposalOutcome::SchedulerProposalError);
+    // An identical retry (same parent, proposer and timepoint) replays the
+    // cached nomination until a commit clears it, so a lost reply does not
+    // wedge a lone validator. Anything else is refused.
+    const SchedulerProposalResult &cached =
+        nominated_block_cache_.proposal_result;
+    if (cached.outcome() != SchedulerProposalOutcome::SchedulerProposalOK ||
+        cached.proposed_block().block_id != nominated_block_cache_.block_id ||
+        nominated_block_cache_.db_tip.id != nominated_block_cache_.block_id ||
+        cached.proposed_block().proposal.header.proposer != context.proposer ||
+        cached.proposed_block().proposal.header.block_timepoint !=
+            context.block_timepoint) {
+      debug("schedulercoord_nominate ret");
+      co_return SchedulerProposalResult(
+          SchedulerProposalOutcome::SchedulerProposalError);
+    }
+    // Visible in the log: a recovered lost reply looks like one of these, and
+    // a reply that can never be delivered repeats it every tick.
+    info("schedulercoord_propose_block returning pending block {} for parent "
+         "{} at timepoint {}",
+         nominated_block_cache_.block_id, parent_id, context.block_timepoint);
+    nomination_telemetry.retry = true;
+    co_return nominated_block_cache_.rebuild_proposal_reply();
   }
 
   std::atomic<BlockID> proposal_block_id{0};
   x23::Dag nomination_dag("schedulercoord_nominate", default_threadpool());
   x23::DagCleanup cache_cleanup =
       nomination_dag.cleanup("clear proposal cache", [&]() -> x23::Async<void> {
-        nominated_block_cache_.block_id = 0;
+        nominated_block_cache_.clear_nomination();
         co_return;
       });
   x23::DagCleanup snapshot_cleanup = nomination_dag.cleanup(
@@ -1871,9 +1890,53 @@ MempoolCoordinatorRpc::schedulercoord_propose_block(BlockID parent_id,
       .default_wallet = last_committed_block_.default_wallet,
       .network_config = last_committed_block_.network_config};
   debug("schedulercoord_nominate ret");
-  // The reply owns its encoded batches. Commit retains its own transactions
-  // and DB tip, and the next nomination reconstructs the cached reply.
-  co_return std::move(nominated_block_cache_.proposal_result);
+  co_return nominated_block_cache_.take_proposal_reply();
+}
+
+SchedulerProposalResult
+MempoolCoordinatorRpc::PendingBlock::take_proposal_reply()
+{
+  // Copy with the payloads set aside, so the copy stays cheap. If it throws,
+  // the segment sizes are still here and a retry can rebuild the reply.
+  SchedulerProposedBlock &kept = proposal_result.proposed_block();
+  ProposalTxs &kept_txs = kept.proposal.transactions;
+  auto txs_xdr = std::move(kept.txs.xdr);
+  auto hashes_xdr = std::move(kept_txs.signed_hash.xdr);
+  auto data_xdr = std::move(kept_txs.nondeterministic_data.xdr);
+  kept.txs.xdr = {};
+  kept_txs.signed_hash.xdr = {};
+  kept_txs.nondeterministic_data.xdr = {};
+  SchedulerProposalResult reply = proposal_result;
+  SchedulerProposedBlock &block = reply.proposed_block();
+  block.txs.xdr = std::move(txs_xdr);
+  block.proposal.transactions.signed_hash.xdr = std::move(hashes_xdr);
+  block.proposal.transactions.nondeterministic_data.xdr = std::move(data_xdr);
+  return reply;
+}
+
+SchedulerProposalResult
+MempoolCoordinatorRpc::PendingBlock::rebuild_proposal_reply() const
+{
+  SchedulerProposalResult reply = proposal_result;
+  SchedulerProposedBlock &block = reply.proposed_block();
+  // A batch's payload is its objects' encodings in order, however they are
+  // split into segments, so the kept segment sizes still describe it.
+  auto encode = [](const auto &objs, auto &batch) {
+    size_t num_bytes = 0;
+    for (const uint32_t segment_bytes : batch.segment_bytes) {
+      num_bytes += segment_bytes;
+    }
+    batch.xdr.reserve(num_bytes);
+    for (const auto &obj : objs) {
+      CHECK(x23::try_serialize_to(&batch.xdr, obj).has_value());
+    }
+    CHECK_EQ(batch.xdr.size(), num_bytes);
+  };
+  encode(txs, block.txs);
+  encode(result_signed_tx_hashes, block.proposal.transactions.signed_hash);
+  encode(result_tx_nominations,
+         block.proposal.transactions.nondeterministic_data);
+  return reply;
 }
 
 x23::Async<SchedulerValidationOutcome>
@@ -2983,7 +3046,7 @@ MempoolCoordinatorRpc::schedulercoord_commit_block(
         // elements in the vectors in [nominated_block_cache_], so if we clear
         // those vectors, we will experience segfaults because we will later
         // attempt to read/write indices that do not exist.
-        nominated_block_cache_.block_id = 0;
+        nominated_block_cache_.clear_nomination();
         validated_block_cache_.clear();
 
         co_await scheduler_->increment_current_block();
