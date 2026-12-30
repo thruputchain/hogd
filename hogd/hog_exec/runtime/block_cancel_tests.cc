@@ -93,22 +93,12 @@ TEST_F(BlockCancelTest, CancelBlockBeforeCommit)
   ASSERT_EQ(commit_res, ExecResult::ExecResultSystemError);
 }
 
-// Companion to CancelBlockBeforeCommit, but the root frame faults
-// (Deterministic) so the transaction takes the body-discarded commit path
-// (commit_body_discarded) instead of the success commit. Advancing the block
-// here surfaces the staleness at the subtransaction *push* step
-// (try_push_current_subtransaction), which already aborts the open HogDb
-// InvokeTX. The force_commit_or_abort guard escalates the destructor's
-// committed-or-aborted invariant to a hard panic, so any InvokeTX leak on this
-// path fails the test loudly.
-//
-// Note: this does NOT cover the commit_transaction() failure branch in
-// commit_body_discarded -- that branch only fires when the block is cancelled
-// in the narrow window *between* a successful push and the commit (a concurrent
-// consensus race), which is not reproducible in this single-threaded harness.
-// That branch's fix mirrors the verified push-failure and success-commit paths.
+// As CancelBlockBeforeCommit, but the root frame faults, so the stale block is
+// found by the push in commit_body_discarded(). A cancellation between that
+// push and its commit is not covered: one thread cannot reproduce it.
 TEST_F(BlockCancelTest, CancelBlockBeforeCommitDiscardedBody)
 {
+  // Makes the handler's destructor panic if the InvokeTX leaks.
   x23::Defer<> force_commit_guard = SystemCallHandler::force_commit_or_abort();
 
   // A native contract whose root entrypoint faults deterministically.
@@ -151,9 +141,6 @@ TEST_F(BlockCancelTest, CancelBlockBeforeCommitDiscardedBody)
   // Advance the block so the discarded-body commit hits a stale block.
   advance_block();
 
-  // The stale-block commit failure must surface as a system error and leave
-  // the handler cleanly aborted (enforced by the destructor invariant under
-  // the force_commit_or_abort guard).
   auto commit_res = handler.try_commit_transaction()();
   ASSERT_EQ(commit_res, ExecResult::ExecResultSystemError);
 }

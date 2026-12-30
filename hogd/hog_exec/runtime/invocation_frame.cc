@@ -54,9 +54,6 @@ InvocationFrame::commit_manually_reverted_frame(InvocationFrame &&frame)
   assert(frame.should_revert());
   child_return_output_ = std::move(frame.to_return_output_);
   child_returned_auth_tokens_ = {};
-
-  // The forwarded tokens never left this frame, so a reverted child has
-  // nothing to give back.
   child_forwarded_auth_tokens_.clear();
 }
 
@@ -117,8 +114,6 @@ InvocationFrame::commit_failed_child_frame()
   child_return_output_ =
       InvocationFrameOutput{InvocationFrameStatusCode::Fault};
   child_returned_auth_tokens_ = {};
-  // The forwarded tokens never left this frame, so a failed child has nothing
-  // to give back.
   child_forwarded_auth_tokens_.clear();
 }
 
@@ -323,12 +318,8 @@ InvocationFrameStack::finish_frame(InvokeStatus<void> result,
 
   // handle the try_invoke data
   if (frame_stack_.back().is_try_invoke()) {
-    // Only relevant in the case where the deterministic part of the frame
-    // succeeds AND the frame is not manually reverting. A manually-reverted
-    // frame discards its writes, so probing locks for those writes is
-    // incorrect: it would consume a nondeterministic bit that should not
-    // exist, and a lock conflict or DB error would wrongly rewrite the
-    // result.
+    // A frame that failed or reverted itself discards its writes, so it takes
+    // no locks for them and consumes no nondeterministic bit.
     if (frame_result.is_frame_success() && !manually_reverted) {
       bool acq_success = false;
 
@@ -395,7 +386,6 @@ InvocationFrameStack::finish_frame(InvokeStatus<void> result,
         };
       }
     }
-    // otherwise nothing to do here with try_invoke
   }
 
   if (frame_result.should_frame_revert() || manually_reverted) {
@@ -425,8 +415,7 @@ InvocationFrameStack::finish_frame(InvokeStatus<void> result,
 
   size_t stack_size = frame_stack_.size();
   if (stack_size >= 2) {
-    // Commit the frame to it's parent
-    // Accounts for whether or not the frame is set to manually revert.
+    // Commit the frame to its parent.
     if (frame_stack_.back().should_revert()) {
       drop_active_frame_emissions();
       frame_stack_[stack_size - 2].commit_manually_reverted_frame(
@@ -499,7 +488,6 @@ InvocationFrameStack::get_item_view(FrameItemKey const &key)
 
   auto &active_frame = frame_stack_.back();
 
-  // do we already have a frame in the top active frame
   if (auto *active_frame_view = active_frame.get_item_view(key)) {
     return active_frame_view;
   }

@@ -284,9 +284,7 @@ protected:
   std::unique_ptr<RuntimeContext> context_;
 };
 
-// Two concurrent inserters.  Insert-insert never conflicts (no
-// nondeterministic bits), so both always commit.  Baseline sanity
-// check for the interleaving framework on RCQ.
+// Two concurrent inserters never conflict, so both always commit.
 TEST_F(RCQInterleavingTest, TwoInserters)
 {
   check_interleavings({
@@ -295,9 +293,8 @@ TEST_F(RCQInterleavingTest, TwoInserters)
   });
 }
 
-// Inserter + concurrent consumer.  Exercises consumed_but_not_inserted
-// reconciliation when validation commits the consumer before its
-// corresponding inserter.
+// Validation may commit the consumer before the inserter whose entry it
+// consumed, which consumed_but_not_inserted reconciles.
 TEST_F(RCQInterleavingTest, InserterAndConcurrentConsumer)
 {
   check_interleavings({
@@ -306,8 +303,7 @@ TEST_F(RCQInterleavingTest, InserterAndConcurrentConsumer)
   });
 }
 
-// Two inserters + one consumer.  Multi-source concurrent entry
-// reconciliation across all 3-TX commit orderings.
+// One consumer takes entries from two concurrent inserters.
 TEST_F(RCQInterleavingTest, TwoInsertersOneConsumer)
 {
   check_interleavings({
@@ -317,9 +313,8 @@ TEST_F(RCQInterleavingTest, TwoInsertersOneConsumer)
   });
 }
 
-// Same topology as TwoInsertersOneConsumer but with identical entry
-// values.  Targets L13 audit finding: consumed_but_not_inserted must
-// use multiset (not set) semantics to handle duplicate values.
+// As TwoInsertersOneConsumer, but with equal entries, which
+// consumed_but_not_inserted must count as a multiset, not a set.
 TEST_F(RCQInterleavingTest, DuplicateEntryValues)
 {
   check_interleavings({
@@ -329,10 +324,6 @@ TEST_F(RCQInterleavingTest, DuplicateEntryValues)
   });
 }
 
-// Insert + delete.  Tests whether delete always wins and whether
-// insert conflicts with a concurrent delete.  The model checker
-// enumerates all orderings so we verify both insert-before-delete
-// and delete-before-insert commit sets match across proposal/validation.
 TEST_F(RCQInterleavingTest, InsertAndConcurrentDelete)
 {
   // Seed the RCQ with an entry so delete has something to act on.
@@ -347,10 +338,8 @@ TEST_F(RCQInterleavingTest, InsertAndConcurrentDelete)
   });
 }
 
-// Delete+recreate + concurrent insert.  One TX deletes the RCQ and
-// immediately recreates it with new entries.  A concurrent TX inserts
-// independently.  Verifies proposal/validation agreement under all
-// orderings of these two TXs.
+// One TX deletes the RCQ and recreates it with new entries while another
+// inserts.
 TEST_F(RCQInterleavingTest, DeleteRecreateAndConcurrentInsert)
 {
   // Seed the RCQ so the delete+recreate has something to delete.
@@ -365,9 +354,7 @@ TEST_F(RCQInterleavingTest, DeleteRecreateAndConcurrentInsert)
   });
 }
 
-// Type-change (bytestring set) + concurrent RCQ insert.  One TX
-// overwrites the RCQ with a bytestring; the other inserts into it.
-// Exercises type-transition conflict detection across all orderings.
+// One TX overwrites the RCQ with a bytestring while another inserts into it.
 TEST_F(RCQInterleavingTest, TypeChangeAndConcurrentInsert)
 {
   // Seed the RCQ.

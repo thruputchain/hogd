@@ -75,11 +75,8 @@ invoke_expecting(ContractAddress const &next,
 // An entrypoint that invokes `next` forwarding `tokens` with `flags`, and
 // requires the syscall itself to report `expected`.
 //
-// Every rejection pinned through this helper happens before a child frame is
-// created, so each is a complete no-op: the outputs are seeded with values the
-// syscall could not produce on that path -- nothing is written on a rejection,
-// and an admitted call would write Return or Fault, never Abort -- so any
-// write at all fails the test.
+// A rejection creates no child frame and writes nothing, so the outputs are
+// seeded with values the syscall never writes here, and any write fails.
 NativeContract::function_t
 invoke_expecting_rejection(ContractAddress const &next, InvokeFlagSet flags,
                            std::vector<uint32_t> tokens,
@@ -128,15 +125,8 @@ invoke_expecting_depth_refusal(ContractAddress const &next)
       SyscallErrorCode::kSyscallErrorCodeInvokeDepthExceeded);
 }
 
-// An entrypoint on a contract the bound must keep unreachable. Deployed and
-// named as an invoke target so the refusal is observed at the call, but
-// running its body is the failure these tests look for.
-//
-// It returns successfully so that entering it is caught by the caller's own
-// assertion and not only by the ADD_FAILURE below: a body that faulted would
-// leave the deepest frame of a chain reaching the root as a failure, which is
-// also what a broken bound produces, whereas returning success makes the two
-// outcomes differ.
+// An entrypoint on a contract the bound must keep unreachable. It returns
+// success, so a caller that expected a refusal also sees that it was entered.
 NativeContract::function_t
 unreachable_entrypoint()
 {
@@ -148,9 +138,8 @@ unreachable_entrypoint()
 
 } // namespace
 
-// kConfigParamMaxCrossInvokeDepth bounds how many invocation frames one
-// transaction may hold open. It is read off the DbTip, so these cover both the
-// enforcement and the parameter reaching the executor as genesis set it.
+// kConfigParamMaxCrossInvokeDepth, as genesis sets it, bounds how many
+// invocation frames one transaction may hold open.
 class CrossInvokeDepthTestBase : public ::testing::Test,
                                  public NativeContractTestFramework {
 protected:
@@ -181,10 +170,8 @@ protected:
         runtime_context);
   }
 
-  // Deploys `deployed` contracts and runs `probe` as contract 0's entrypoint.
-  // Contracts 1.. are deployed but must not be entered. The probe reports
-  // through ADD_FAILURE and by failing its own frame, so a successful root is
-  // the pass condition.
+  // Deploys `deployed` contracts and runs `probe` as contract 0's entrypoint,
+  // which must succeed. The other contracts must not be entered.
   void run_probe(int32_t deployed, NativeContract::function_t probe)
   {
     std::unordered_map<int32_t, std::unique_ptr<NativeContract>> contract_map;
@@ -245,11 +232,8 @@ TEST_F(CrossInvokeDepthTest, GenesisValueBoundsOpenFrames)
       fns.emplace(0, unreachable_entrypoint());
     }
     else {
-      // Contract i runs with i + 1 frames open (the root frame plus one per
-      // contract entered), so contract kMaxCrossInvokeDepth - 1 is the first
-      // whose invoke the bound refuses. The refusal is a syscall error the
-      // caller can handle, so it keeps running and the transaction still
-      // commits.
+      // Contract i runs with i + 1 frames open, so contract
+      // kMaxCrossInvokeDepth - 1 is the first whose invoke is refused.
       const bool expect_refused =
           i == static_cast<int32_t>(kMaxCrossInvokeDepth) - 1;
       fns.emplace(0, expect_refused
@@ -271,8 +255,6 @@ TEST_F(CrossInvokeDepthTest, GenesisValueBoundsOpenFrames)
 
 TEST_F(CrossInvokeDepthZeroTest, RootInvocationIsRefused)
 {
-  // Deployed, callable, and reached by a well-formed transaction: only the
-  // bound stops it.
   std::unordered_map<int32_t, std::unique_ptr<NativeContract>> contract_map;
   std::unordered_map<Runtime::MethodID, NativeContract::function_t> fns;
   fns.emplace(0, unreachable_entrypoint());
@@ -284,10 +266,8 @@ TEST_F(CrossInvokeDepthZeroTest, RootInvocationIsRefused)
 
   auto res = handler.root_invoke()();
 
-  // No frame is admitted, and there is no caller frame to receive the syscall
-  // error, so the refusal surfaces as a deterministic failure of the whole
-  // transaction. handle_root_host_fn_status maps every pre-frame rejection
-  // that way, so this is unchanged by the refusal carrying its own code.
+  // No caller frame receives the syscall error, so the refusal fails the whole
+  // transaction deterministically.
   ASSERT_FALSE(res.result_);
   EXPECT_EQ(res.result_.error(), InvokeErrorCode::Deterministic);
   EXPECT_EQ(handler.get_most_recent_frame_output().status_code(),
@@ -315,28 +295,16 @@ TEST_F(CrossInvokeDepthOneTest, RootInvocationRunsWithNoCrossInvokes)
 
   auto res = handler.root_invoke()();
 
-  // The root frame fits under the bound, and the refusal it sees is a syscall
-  // error rather than a failed frame, so it runs to completion and the
-  // transaction succeeds -- the callee simply never runs.
+  // The refusal is a syscall error, not a failed frame, so the root completes.
   ASSERT_TRUE(res.result_);
   EXPECT_EQ(handler.get_most_recent_frame_output().status_code(),
             InvocationFrameStatusCode::Return);
 }
 
-// The order in which invoke() rejects a call is observable: a contract sees
-// exactly one error code, so which check wins is part of the syscall contract.
-// These pin that order around the depth bound, so a refactor that reorders the
-// checks fails here rather than silently changing what contracts observe.
-//
-// Every case runs under CrossInvokeDepthOneTest, where the root frame alone
-// fills the bound, so each invoke below would be depth-refused if nothing else
-// rejected it first. The one ordering not pinned here is the misaligned
-// auth-token span: it is a check on the raw byte span, and the native syscall
-// entry takes a typed span<uint32_t> that cannot express it.
+// A contract sees one error code per rejected call, so which check wins is
+// part of the syscall contract. The tests below pin that order around the
+// bound. Under CrossInvokeDepthOneTest every invoke exceeds it.
 
-// Reentrance and the depth bound are both conditions of the calling frame, and
-// reentrance is checked first: it says the call can never succeed anywhere in
-// this chain, where the bound says only that a shallower frame would admit it.
 TEST_F(CrossInvokeDepthOneTest, ReentranceBeatsDepth)
 {
   run_probe(1,
@@ -345,10 +313,7 @@ TEST_F(CrossInvokeDepthOneTest, ReentranceBeatsDepth)
                 {}, SyscallErrorCode::kSyscallErrorCodeReentrance));
 }
 
-// The other side of that grouping: the depth bound outranks auth-token
-// ownership, which is a question about the request rather than about the frame
-// making it. The target is a different contract so reentrance does not win
-// first.
+// The target is a different contract, so reentrance does not win first.
 TEST_F(CrossInvokeDepthOneTest, DepthBeatsUnownedAuthToken)
 {
   run_probe(2, invoke_expecting_rejection(
@@ -357,8 +322,7 @@ TEST_F(CrossInvokeDepthOneTest, DepthBeatsUnownedAuthToken)
                    SyscallErrorCode::kSyscallErrorCodeInvokeDepthExceeded));
 }
 
-// Duplicate ids are rejected by syscall_Invoke_inner before the handler is
-// reached at all.
+// syscall_Invoke_inner rejects duplicate ids before the handler is reached.
 TEST_F(CrossInvokeDepthOneTest, DuplicateAuthTokenIdsBeatDepth)
 {
   run_probe(2, invoke_expecting_rejection(
@@ -376,20 +340,14 @@ TEST_F(CrossInvokeDepthOneTest, InvalidFlagsBeatDepth)
                    SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput));
 }
 
-// The direction that matters: resolve_runtime sits *after* the depth guard, so
-// a target that is not deployed still reports the bound. Hoisting deployment
-// resolution above the guard would silently change this to
-// kInvalidSyscallInput.
+// The bound is checked before the target's deployment is resolved.
 TEST_F(CrossInvokeDepthOneTest, DepthBeatsUnresolvableTarget)
 {
   run_probe(1, invoke_expecting_depth_refusal(make_contract_address(9)));
 }
 
-// Control for DepthBeatsUnresolvableTarget. This fixture leaves room under the
-// bound, so the same invoke of an undeployed address gets past the depth guard
-// and reports the missing deployment instead. Without it that test would still
-// pass if the guard swallowed every call, and the ordering it claims to pin
-// would not be pinned at all.
+// Control for DepthBeatsUnresolvableTarget: with room under the bound, the same
+// invoke reports the missing deployment.
 TEST_F(CrossInvokeDepthTest, UnresolvableTargetReportedWhenDepthAllows)
 {
   run_probe(1,

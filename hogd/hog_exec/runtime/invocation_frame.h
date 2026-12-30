@@ -126,7 +126,7 @@ public:
   // merge child invocation frame into self
   void commit_successful_child_frame(InvocationFrame &&frame);
 
-  // merge child invocation frame into self
+  // Takes the output of a child that reverted itself, and none of its writes.
   void commit_manually_reverted_frame(InvocationFrame &&frame);
 
   // revert the child invocation frame.
