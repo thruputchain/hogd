@@ -1,10 +1,12 @@
 #include <algorithm>
 #include <cctype>
 #include <cstddef>
+#include <cstdio>
+#include <cstdlib>
 #include <format>
 #include <map>
+#include <print>
 #include <set>
-#include <stdexcept>
 #include <string>
 #include <type_traits>
 #include <utility>
@@ -99,10 +101,13 @@ struct GenTs {
   // All codecs live in proto.codec.X (the codec namespace object).
   static string codec_ref(const string &t)
   {
-    if (is_primitive_type(t))
-      throw std::runtime_error(
-          "codec_ref called on primitive type \"" + t +
-          "\"; use proc_codec_ref for compound codecs that wrap primitives");
+    if (is_primitive_type(t)) {
+      std::println(stderr,
+                   "codec_ref called on primitive type \"{}\"; use "
+                   "proc_codec_ref for compound codecs that wrap primitives",
+                   t);
+      std::abort();
+    }
     return "proto.codec." + t;
   }
 
@@ -287,13 +292,10 @@ GenTs::const_fits_u32(const string &val)
 {
   string v = val;
   std::erase(v, '\'');
-  try {
-    size_t pos = 0;
-    unsigned long long n = std::stoull(v, &pos, 0);
-    return pos == v.size() && n <= 0xFFFFFFFFULL;
-  } catch (const std::exception &) {
-    return false; // negative, overflowing, or malformed
-  }
+  // Negative values wrap and overflowing ones saturate, both above u32.
+  char *end = nullptr;
+  unsigned long long n = std::strtoull(v.c_str(), &end, 0);
+  return !v.empty() && *end == '\0' && n <= 0xFFFFFFFFULL;
 }
 
 // One-line JSDoc echoing the XDR declaration for length-carrying decls
@@ -1064,8 +1066,9 @@ GenTs::ts_field_type(const Declaration &d, const string &parent_name)
   case Declaration::kVoid:
     return "void";
   }
-  throw std::runtime_error(
-      std::format("Unknown declaration qual: {}", std::to_underlying(d.qual)));
+  std::println(stderr, "Unknown declaration qual: {}",
+               std::to_underlying(d.qual));
+  std::abort();
 }
 
 // ---- Field encode/decode ----
