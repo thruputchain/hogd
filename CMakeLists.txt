@@ -443,10 +443,7 @@ target_compile_definitions(rocksdb PRIVATE LZ4_DISABLE_DEPRECATE_WARNINGS)
 set_property(GLOBAL PROPERTY RULE_LAUNCH_COMPILE "${HOGD_RULE_LAUNCH_COMPILE}")
 set_property(GLOBAL PROPERTY RULE_LAUNCH_LINK "${HOGD_RULE_LAUNCH_LINK}")
 set(ROCKSDB_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/external/rocksdb/include")
-# The first directory stands in for a RocksDB header that throws.
-include_directories(
-  ${CMAKE_CURRENT_SOURCE_DIR}/cmake/rocksdb_no_exceptions
-  ${ROCKSDB_SOURCE_DIR})
+include_directories(${ROCKSDB_SOURCE_DIR})
 
 configure_file(
   ${CMAKE_CURRENT_SOURCE_DIR}/cmake/config.h.in
