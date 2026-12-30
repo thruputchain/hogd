@@ -2,12 +2,10 @@
 // the client prepares its own signed workload and drives periodic blocks.
 #include <algorithm>
 #include <atomic>
-#include <charconv>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
-#include <format>
 #include <fstream>
 #include <ios>
 #include <iterator>
@@ -18,7 +16,6 @@
 #include <stop_token>
 #include <string>
 #include <string_view>
-#include <system_error>
 #include <thread>
 #include <tuple>
 #include <utility>
@@ -63,7 +60,7 @@ namespace {
 using Clock = std::chrono::steady_clock;
 
 void
-require(bool condition, std::string_view message)
+require(bool condition, const char *message)
 {
   if (!condition)
     panic("{}", message);
@@ -89,10 +86,8 @@ str(const json::Value &v)
 json::Value
 read_manifest(const char *path)
 {
-  std::error_code ec;
-  const auto size = std::filesystem::file_size(path, ec);
-  require(!ec, "cannot open manifest");
-  require(size <= 2 * 1024 * 1024, "manifest exceeds 2 MiB");
+  require(std::filesystem::file_size(path) <= 2 * 1024 * 1024,
+          "manifest exceeds 2 MiB");
   std::ifstream in(path);
   require(in.good(), "cannot open manifest");
   std::string bytes{std::istreambuf_iterator<char>(in), {}};
@@ -105,12 +100,10 @@ read_manifest(const char *path)
 int
 number(const char *s, int max)
 {
-  const std::string_view value(s);
-  int n = 0;
-  const auto [end, ec] =
-      std::from_chars(value.data(), value.data() + value.size(), n);
-  require(ec == std::errc() && end == value.data() + value.size() && n >= 1 &&
-              n <= max,
+  std::string value(s);
+  size_t used = 0;
+  int n = std::stoi(value, &used);
+  require(used == value.size() && n >= 1 && n <= max,
           "invalid numeric argument");
   return n;
 }
@@ -324,7 +317,6 @@ caller(rpc_client_t<SchedGateway1> &client, x23::ThreadPool &pool,
        std::atomic<size_t> &remaining, x23::CoroCB<void> done)
 {
   co_await pool.bg();
-  auto gateway = SchedGateway1::try_client{client.__send_call};
   while (!stop.stop_requested()) {
     const auto started = Clock::now();
     if (started >= window.end)
@@ -336,22 +328,10 @@ caller(rpc_client_t<SchedGateway1> &client, x23::ThreadPool &pool,
       stop.request_stop();
       break;
     }
-    const auto reply = co_await gateway.schedgateway_submit_tx_batch(corpus[n]);
+    auto outcomes =
+        (co_await client.schedgateway_submit_tx_batch(corpus[n])).outcomes();
     const auto completed = Clock::now();
-    if (!reply) {
-      r.error = std::format("submission failed: {}", reply.error());
-      break;
-    }
-    if (reply->outcome() !=
-        SchedGatewaySubmitBatchOutcome::SchedGatewaySubmitBatchOK) {
-      r.error = "malformed batch";
-      break;
-    }
-    const auto &outcomes = reply->outcomes();
-    if (outcomes.size() != sizes[n]) {
-      r.error = "wrong outcome count";
-      break;
-    }
+    require(outcomes.size() == sizes[n], "wrong outcome count");
     int64_t admitted = 0;
     for (auto outcome : outcomes) {
       if (outcome == SchedGatewaySubmitOutcome::SchedGatewaySubmitAdmitted) {
@@ -362,12 +342,9 @@ caller(rpc_client_t<SchedGateway1> &client, x23::ThreadPool &pool,
         ++r.retryable;
       }
       else {
-        r.error = "submission rejected";
-        break;
+        panic("submission rejected");
       }
     }
-    if (!r.error.empty())
-      break;
     // Only calls wholly inside the window contribute rate/latency.
     if (started < window.measured_start) {
       r.warmup += admitted;
@@ -384,8 +361,6 @@ caller(rpc_client_t<SchedGateway1> &client, x23::ThreadPool &pool,
               .count());
     }
   }
-  if (!r.error.empty())
-    stop.request_stop();
   if (remaining.fetch_sub(1) == 1)
     done();
 }
@@ -450,8 +425,6 @@ run_load(const Config &config,
     total.drain += r.drain;
     total.retryable += r.retryable;
     total.last_measured = std::max(total.last_measured, r.last_measured);
-    if (!r.error.empty())
-      total.error += r.error + "; ";
   }
   // A run the corpus cut short is measured up to its last measured call.
   auto measured = std::chrono::duration_cast<std::chrono::microseconds>(
