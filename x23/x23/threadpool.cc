@@ -174,21 +174,11 @@ ThreadPool::enqueue(QPtr &lq, const Job &job, uint64_t now)
 void
 ThreadPool::unlock_and_wake(QPtr &lq, size_t added)
 {
-  size_t wakes = std::min(added, lq->waiters - lq->signalled);
-  if (wakes) {
-    // A registered worker can only withdraw under this lock, where it
-    // checks for work. Workers executing jobs cannot cover this backlog.
-    auto *rq = static_cast<RunQueue *>(lq.get_mvar());
-    auto ready = lq->signalled + rq->incoming_.load(std::memory_order_relaxed);
-    auto queued = lq->q.size();
-    wakes = queued > ready ? std::min(wakes, queued - ready) : 0;
-    lq->signalled += wakes;
-  }
-  // Signal after unlocking, one notify_one per reservation: a broadcast
-  // could wake workers whose jobs are already gone.
+  // Signal once per job, not only when the queue becomes nonempty: otherwise
+  // a second job could wait behind a busy worker while another one sleeps.
   auto &nonempty = lq->nonempty;
   lq.reset();
-  for (size_t i = 0; i < wakes; ++i)
+  for (size_t i = 0, n = std::min(added, nthreads_); i < n; ++i)
     nonempty.notify_one();
 }
 
@@ -327,18 +317,9 @@ ThreadPool::Worker::Worker(ThreadPool *pool, size_t threadno) noexcept
 {}
 
 void
-ThreadPool::Worker::lock_for_work(QPtr &ptr, int bucket) noexcept
-{
-  if (pool_->qno(ptr) != bucket) {
-    ptr.reset();
-    ptr = pool_->runqueues_[bucket].take_for_work();
-  }
-}
-
-void
 ThreadPool::Worker::lock_affinity_queue(QPtr &ptr) noexcept
 {
-  Defer _relock{[this, &ptr] { lock_for_work(ptr, bucket_); }};
+  Defer _relock{[this, &ptr] { pool_->relock(ptr, bucket_); }};
 
   cpu_ = cpuid();
   auto newbucket = llc_map->bucket(cpu_);
@@ -378,7 +359,6 @@ ThreadPool::Worker::getq() noexcept
     if (pool_->ss_.stop_requested())
       return {};
     bool timed_out = false;
-    ++ptr->waiters;
     if (count >= kTimeouts.size() || nqueues == 1)
       ptr.wait(ptr->nonempty);
     else {
@@ -387,11 +367,8 @@ ThreadPool::Worker::getq() noexcept
         return ptr->nonempty.wait_for(ul, delay);
       }) == std::cv_status::timeout;
     }
-    --ptr->waiters;
-    if (ptr->signalled)
-      --ptr->signalled;
-    // A timeout or spurious wake can also claim a reservation. Service
-    // this queue under the same lock before migrating or trying to steal.
+    // Even a wait that timed out may have used up a job's only signal, so
+    // check this queue before migrating or stealing, or the job is stranded.
     if (!ptr->q.empty()) {
       cpu_ = cpuid();
       return ptr;
@@ -416,7 +393,7 @@ ThreadPool::Worker::getq() noexcept
 
     // Don't bother with mutex if probably empty
     if (qt[i] != kEmpty) {
-      lock_for_work(ptr, qn[i]);
+      pool_->relock(ptr, qn[i]);
       if (!ptr->q.empty())
         return ptr;
     }
