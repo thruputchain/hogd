@@ -17,6 +17,7 @@
 #include <set>
 #include <span>
 #include <stdexcept>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -52,6 +53,7 @@
 #include "hogd/base/xdr_util.h"
 #include "hogd/crypto/crypto.h"
 #include "hogd/crypto/domain_separators.h"
+#include "hogd/devnode/block_driver.h"
 #include "hogd/genesis/genesis_block.h"
 #include "hogd/genesis/genesis_configuration.h"
 #include "hogd/genesis/genesis_constants.h"
@@ -2501,6 +2503,155 @@ TEST(Mempool, CommitBlockNotFound)
   EXPECT_EQ(res_commit, SchedulerCommitOutcome::SchedulerCommitBlockNotFound);
 }
 
+TEST(Mempool, ProducesSuccessorDuringParentSync)
+{
+  MempoolTestInfra server;
+  auto client = server.mempool_coord_client();
+  auto &rpc = server.mempool_coord_rpc();
+  fib_client_t fib(MempoolTestInfra::kAccountAddresses[0]);
+  const auto txs = generate_unsigned_txs(fib, 2);
+  const auto before = client.schedcoord_get_tip()();
+  ASSERT_EQ(before.outcome(), SchedulerGetTipOutcome::SchedulerGetTipOK);
+  client.schedulercoord_submit_unvetted(
+      t_to_parallel_batch(SignedTransactionBatch{txs[0]})())();
+  const auto parent = client.schedulercoord_propose_block(
+      before.db_tip().id, ProposalContext{.block_timepoint = 10})();
+  ASSERT_EQ(parent.outcome(), SchedulerProposalOutcome::SchedulerProposalOK);
+  const auto &block = parent.proposed_block();
+  // Select a validated candidate so the local nomination also needs cleanup.
+  const auto winner = validate_block(rpc, before.db_tip().id, block.proposal);
+  ASSERT_EQ(winner.outcome(),
+            SchedulerValidationOutcome::SchedulerValidationOK);
+  const BlockID parent_id = winner.block().block_id;
+  ASSERT_NE(parent_id, block.block_id);
+  const auto value = consensus_value(before.db_tip(), block.proposal);
+  client.schedulercoord_submit_unvetted(
+      t_to_parallel_batch(SignedTransactionBatch{txs[1]})())();
+
+  std::promise<void> syncing;
+  std::latch resume(1);
+  auto &db = server.db_context().get_db().get_ramdb();
+  db.set_sync_hook_for_test([&]() -> std::optional<HogDbStatus<uint64_t>> {
+    syncing.set_value();
+    resume.wait();
+    return std::nullopt;
+  });
+
+  // Send both calls on one connection, without a tip read between them.
+  auto commit = client.schedulercoord_commit_block(parent_id, value);
+  auto proposal = std::async(std::launch::async, [&] {
+    return client.schedulercoord_propose_block(parent_id,
+                                               ProposalContext{
+                                                   .block_timepoint = 11})();
+  });
+  constexpr auto kTimeout = std::chrono::seconds(10);
+  const auto entered = syncing.get_future().wait_for(kTimeout);
+  const auto produced = proposal.wait_for(kTimeout);
+  const auto during = rpc.schedcoord_get_tip()();
+  const auto event_tip = Registration::registration().event_canonical_tip();
+  const auto concurrent = rpc.schedulercoord_commit_block(parent_id, value)();
+  resume.count_down();
+  ASSERT_EQ(commit(), SchedulerCommitOutcome::SchedulerCommitOK);
+  db.set_sync_hook_for_test({});
+
+  ASSERT_EQ(entered, std::future_status::ready);
+  ASSERT_EQ(produced, std::future_status::ready);
+  ASSERT_EQ(during.outcome(), SchedulerGetTipOutcome::SchedulerGetTipOK);
+  EXPECT_EQ(during.db_tip().id, before.db_tip().id);
+  ASSERT_TRUE(event_tip.has_value());
+  EXPECT_EQ(event_tip->block_id, before.db_tip().id);
+  EXPECT_EQ(concurrent, SchedulerCommitOutcome::SchedulerConcurrentCommit);
+
+  const auto child = proposal.get();
+  ASSERT_EQ(child.outcome(), SchedulerProposalOutcome::SchedulerProposalOK);
+  const auto &next = child.proposed_block();
+  EXPECT_EQ(next.proposal.header.block_height,
+            value.proposal_header.block_height + 1);
+  SignedTransactionBatch included;
+  ASSERT_TRUE(parallel_batch_to_t(next.txs, included, kNoBatchSizeLimit)());
+  EXPECT_EQ(included, SignedTransactionBatch{txs[1]});
+  const auto tip = rpc.schedcoord_get_tip()();
+  ASSERT_EQ(tip.outcome(), SchedulerGetTipOutcome::SchedulerGetTipOK);
+  ASSERT_EQ(tip.db_tip().value, value);
+  EXPECT_EQ(client.schedulercoord_commit_block(parent_id, value)(),
+            SchedulerCommitOutcome::SchedulerCommitOK);
+  ASSERT_EQ(commit_block(server, tip.db_tip(), next),
+            SchedulerCommitOutcome::SchedulerCommitOK);
+  const auto after = rpc.schedcoord_get_tip()();
+  ASSERT_EQ(after.outcome(), SchedulerGetTipOutcome::SchedulerGetTipOK);
+  EXPECT_EQ(after.db_tip().id, next.block_id);
+  EXPECT_EQ(after.db_tip().value.prev_hash, sha256(value));
+  const auto outcomes = rpc.schedcoord_lookup_transaction_outcomes(
+      {sha256(txs[0].tx), sha256(txs[1].tx)});
+  ASSERT_EQ(outcomes.size(), txs.size());
+  EXPECT_EQ(outcomes[0].height, value.proposal_header.block_height);
+  EXPECT_EQ(outcomes[1].height, next.proposal.header.block_height);
+}
+
+TEST(Mempool, BlockDriverDrainsPipelinedProposalOnStop)
+{
+  MempoolTestInfra server;
+  auto client = server.mempool_coord_client();
+  BlockDriver driver(client);
+  auto before = client.schedcoord_get_tip()();
+  ASSERT_EQ(before.outcome(), SchedulerGetTipOutcome::SchedulerGetTipOK);
+  fib_client_t fib(MempoolTestInfra::kAccountAddresses[0]);
+  client.schedulercoord_submit_unvetted(
+      t_to_parallel_batch(generate_unsigned_txs(fib, 1))())();
+
+  auto &nominations = MempoolMetrics::instance().nomination_success_count;
+  const auto target = nominations.value() + 2;
+  std::stop_source stop;
+  auto &db = server.db_context().get_db().get_ramdb();
+  db.set_sync_hook_for_test([&]() -> std::optional<HogDbStatus<uint64_t>> {
+    // Hold the first commit until the second proposal has finished.
+    if (!stop.stop_requested()) {
+      const auto deadline =
+          std::chrono::steady_clock::now() + std::chrono::seconds(10);
+      while (nominations.value() < target &&
+             std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      }
+      stop.request_stop();
+    }
+    return std::nullopt;
+  });
+  auto result = driver.run(std::chrono::steady_clock::now(),
+                           std::chrono::milliseconds(1), stop.get_token());
+  db.set_sync_hook_for_test({});
+  ASSERT_TRUE(result.has_value()) << result.error();
+  EXPECT_EQ(driver.blocks(), 2U);
+  EXPECT_EQ(driver.transactions(), 1U);
+  const auto after = client.schedcoord_get_tip()();
+  ASSERT_EQ(after.outcome(), SchedulerGetTipOutcome::SchedulerGetTipOK);
+  EXPECT_EQ(after.db_tip().value.proposal_header.block_height,
+            before.db_tip().value.proposal_header.block_height + 2);
+  EXPECT_EQ(driver.produce_block(), 0U);
+  EXPECT_EQ(driver.blocks(), 3U);
+}
+
+TEST(Mempool, RejectedCommitDoesNotAdmitSuccessor)
+{
+  MempoolTestInfra server;
+  auto &rpc = server.mempool_coord_rpc();
+  const auto before = rpc.schedcoord_get_tip()();
+  ASSERT_EQ(before.outcome(), SchedulerGetTipOutcome::SchedulerGetTipOK);
+  const auto nomination = propose_block(server, before.db_tip());
+  ASSERT_EQ(nomination.outcome(),
+            SchedulerProposalOutcome::SchedulerProposalOK);
+  const auto &block = nomination.proposed_block();
+  auto wrong = consensus_value(before.db_tip(), block.proposal);
+  wrong.prev_hash[0] ^= 1;
+  auto commit = rpc.schedulercoord_commit_block(block.block_id, wrong);
+  auto proposal = rpc.schedulercoord_propose_block(block.block_id, {});
+  EXPECT_EQ(commit(),
+            SchedulerCommitOutcome::SchedulerCommitInvalidConsensusValue);
+  EXPECT_EQ(proposal().outcome(),
+            SchedulerProposalOutcome::SchedulerProposalError);
+  EXPECT_EQ(commit_block(server, before.db_tip(), block),
+            SchedulerCommitOutcome::SchedulerCommitOK);
+}
+
 TEST(Mempool, ConcurrentCommitRejected)
 {
   MempoolTestInfra server;
@@ -3394,7 +3545,7 @@ TEST(Mempool, ValidateCommit)
 // [SchedulerValidationUnknownParentBlock] early return in
 // [schedulercoord_validate_block()] used to skip
 // [decrement_num_validations_in_progress()], leaking the gate increment.
-// [close_validation_gate()] then waits forever for the count to reach zero,
+// The commit then waits forever for the count to reach zero,
 // so every subsequent [schedulercoord_commit_block()] wedges. (The bench
 // harness maps a timeout to success, so a wedged validator is silently
 // masked in CI.) Without the fix this test HANGS at the commit below; with
