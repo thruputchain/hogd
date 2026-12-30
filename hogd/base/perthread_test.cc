@@ -2,7 +2,7 @@
 
 #include <latch>
 #include <mutex>
-#include <new>
+#include <new> // NOLINT(misc-include-cleaner)
 #include <thread>
 #include <vector>
 

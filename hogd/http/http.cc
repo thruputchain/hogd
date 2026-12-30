@@ -1,7 +1,7 @@
 #include "hogd/http/http.h"
 
 #include <atomic>
-#include <exception>
+#include <exception> // NOLINT(misc-include-cleaner)
 #include <expected>
 #include <format>
 #include <mutex>

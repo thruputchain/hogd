@@ -6,7 +6,7 @@
 #include <cstdint>
 #include <mutex>
 #include <span>
-#include <stdexcept>
+#include <stdexcept> // NOLINT(misc-include-cleaner)
 #include <thread>
 #include <type_traits>
 #include <utility>

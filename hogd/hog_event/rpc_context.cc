@@ -8,7 +8,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
-#include <exception>
+#include <exception> // NOLINT(misc-include-cleaner)
 #include <expected>
 #include <filesystem>
 #include <format>

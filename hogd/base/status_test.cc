@@ -2,7 +2,7 @@
 
 #include <cerrno>
 #include <format>
-#include <system_error>
+#include <system_error> // NOLINT(misc-include-cleaner)
 
 #include <fcntl.h>
 
