@@ -35,8 +35,8 @@ ScopedAllocationFailure::ScopedAllocationFailure(int allocations_before_failure)
   t_allocation_failure_countdown = allocations_before_failure;
 }
 
-// NOLINTNEXTLINE(readability-convert-member-functions-to-static)
 bool
+// NOLINTNEXTLINE(readability-convert-member-functions-to-static)
 ScopedAllocationFailure::is_armed() const noexcept
 {
   return t_allocation_failure_countdown >= 0;

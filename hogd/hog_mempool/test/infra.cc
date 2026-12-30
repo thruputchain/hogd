@@ -1,6 +1,5 @@
 #include "hogd/hog_mempool/test/infra.h"
 
-#include <exception>
 #include <limits>
 #include <memory>
 #include <string>
@@ -31,6 +30,7 @@
 #include "sched_db.hh"
 #include "sched_event.hh"
 #include "transaction.hh"
+#include "x23/cleanup.h"
 
 namespace hogd {
 

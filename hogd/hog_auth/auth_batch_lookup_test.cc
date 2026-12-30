@@ -33,6 +33,7 @@
 #include "x23/corosync.h"
 #include "x23/serialize.h"
 #include "x23/sockio.h"
+#include "x23/vec.h"
 #include "x23/x23.h"
 
 namespace hogd {
