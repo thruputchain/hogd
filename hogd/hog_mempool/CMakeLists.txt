@@ -7,6 +7,7 @@ add_library(
 )
 target_link_libraries(
   hog_mempool
+  auth_claim
   base
   crypto
   exec_interface

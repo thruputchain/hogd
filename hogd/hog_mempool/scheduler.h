@@ -202,6 +202,19 @@ public:
     }
   }
 
+  // Requires global_lock_. Detached nominations have no pending age
+  // update to refresh these accounts when their reservations are returned.
+  void restore_reservations(const auto &hashes)
+  {
+    reenqueue_txs(hashes.begin(), hashes.end());
+    std::unordered_set<ContractAddress, SipHash24Hasher> touched;
+    for (const auto &hash : hashes) {
+      if (auto tx = find_tx(hash))
+        touched.insert(tx->tx.invocation.invoked_address);
+    }
+    refresh_ready_accounts(touched);
+  }
+
   void reenqueue_txs(const auto &begin, const auto &end)
   {
     size_t num_inserted = 0;

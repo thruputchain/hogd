@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <deque>
 #include <format>
 #include <functional>
 #include <limits>
@@ -508,7 +509,10 @@ private:
   // NOLINTNEXTLINE(bugprone-exception-escape)
   struct PendingBlock {
     DbTip db_tip;
-    BlockID block_id;
+    BlockID block_id = 0;
+    BlockID parent_id = 0;
+    bool ages_pending = false;
+    TransactionHashBatch deferred;
     // Handed to every executor opening the block: from the coordinator's
     // ProposalContext when proposing, from the proposal's header when
     // validating.
@@ -526,8 +530,7 @@ private:
     x23::XdrVec<NondeterministicProposalData> result_tx_nominations;
     SchedulerProposalResult proposal_result;
 
-    x23::Vec<ExecResult> statuses =
-        x23::Vec<ExecResult>(kMaxBlockSize, ExecResult::ExecResultSystemError);
+    x23::Vec<ExecResult> statuses;
     x23::Vec<x23::XdrVec<NondeterministicProposalData>>
         transaction_nomination_chunks;
     x23::XdrVec<TransactionHash> failed_tx_hashes;
@@ -771,6 +774,7 @@ private:
       const x23::DagCleanup &snapshot_cleanup,
       const x23::DagCleanup &event_cleanup,
       const x23::Vec<x23::DagCleanup> &executor_cleanups);
+  x23::Async<bool> check_parent_auth(PendingBlock &cache, size_t start);
   ScheduleNodes add_schedule_nodes(x23::Dag &dag, PendingBlock &cache,
                                    x23::DagDeps scheduling_deps,
                                    const x23::DagDeps &proposal_deps);
@@ -923,7 +927,10 @@ private:
   // authentication without requiring asynchronous cleanup.
   std::vector<std::weak_ptr<SubmissionAuth>> submission_auth_;
   x23::CoroFutex<ValidationGate> validation_gate_{ValidationGate{}};
-  PendingBlock nominated_block_cache_ = {};
+  // Oldest first. Each entry reserves its attempted bodies off the runqueue.
+  std::deque<PendingBlock> nominations_;
+  // Cached signatures can outlive a committed auth change while reserved.
+  std::atomic<bool> pipelining_{false};
   std::unordered_map<BlockID, PendingBlock> validated_block_cache_;
   // Parent for execution. Can lead the published tip by one during commit.
   DbTip last_committed_block_{};
