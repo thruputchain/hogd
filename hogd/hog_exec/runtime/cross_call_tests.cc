@@ -1,17 +1,21 @@
 #include <gtest/gtest.h>
 
+#include <array>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 
 #include "built_contracts/contract_loader.h"
 #include "built_contracts/fibonacci_call.h"
 #include "exec_result.hh"
+#include "hogd/base/cpputil.h"
 #include "hogd/base/network_config_params.h"
 #include "hogd/base/types.h"
 #include "hogd/hog_exec/precompiles/context.h"
 #include "hogd/hog_exec/runtime/contract_trait_client.h"
 #include "hogd/hog_exec/runtime/native_contract_test_framework.h"
 #include "hogd/hog_exec/runtime/runtime.h"
+#include "hogd/hog_exec/runtime/syscall_handler.h"
 #include "transaction.hh"
 #include "types.hh"
 
@@ -48,62 +52,40 @@ protected:
 
   std::unique_ptr<RuntimeContext> runtime_context_ = make_hog_exec_context();
 
+  // A handler for a transaction that calls Method of the caller contract with
+  // the default gas limit.
+  template<StringLiteral Method> SystemCallHandler make_handler(auto... args)
+  {
+    return make_new_system_call_handler(
+        Transaction{.invocation =
+                        fibonacci_caller_client_.make_invocation<Method>(
+                            kDefaultMaxTxGas, args...),
+                    .uniquifier = make_new_uniquifier()},
+        *runtime_context_);
+  }
+
+  // Runs and commits that transaction.
+  template<StringLiteral Method> void call_and_commit(auto... args)
+  {
+    auto handler = make_handler<Method>(args...);
+    ASSERT_TRUE(handler.root_invoke()().is_root_success());
+    ASSERT_EQ(handler.try_commit_transaction()(), ExecResult::ExecResultOK);
+  }
+
   void initialize_fibonacci_caller()
   {
-    auto handler = make_new_system_call_handler(
-        SignedTransaction{
-            .tx =
-                Transaction{.invocation = fibonacci_caller_client_
-                                              .make_invocation<u8"initialize">(
-                                                  kDefaultMaxTxGas,
-                                                  fibonacci_contract_address_),
-                            .uniquifier = make_new_uniquifier()}},
-        *runtime_context_);
-    auto res = handler.root_invoke()();
-    ASSERT_TRUE(res.is_root_success());
-    auto commit_res = handler.try_commit_transaction()();
-    ASSERT_EQ(commit_res, ExecResult::ExecResultOK);
-
+    ASSERT_NO_FATAL_FAILURE(
+        call_and_commit<u8"initialize">(fibonacci_contract_address_));
     advance_block();
   }
 };
 
 TEST_F(CrossCallTests, CrossCallNoGasLimit)
 {
-
   initialize_fibonacci_caller();
 
-  {
-    auto handler = make_new_system_call_handler(
-        SignedTransaction{
-            .tx = Transaction{.invocation =
-                                  fibonacci_caller_client_
-                                      .make_invocation<u8"call_fibonacci">(
-                                          kDefaultMaxTxGas, uint32_t{5},
-                                          UINT64_MAX),
-                              .uniquifier = make_new_uniquifier()}},
-        *runtime_context_);
-    auto res = handler.root_invoke()();
-    ASSERT_TRUE(res.is_root_success());
-    auto commit_res = handler.try_commit_transaction()();
-    ASSERT_EQ(commit_res, ExecResult::ExecResultOK);
-  }
-
-  {
-    // try again with larger number
-    auto handler = make_new_system_call_handler(
-        SignedTransaction{
-            .tx = Transaction{.invocation =
-                                  fibonacci_caller_client_
-                                      .make_invocation<u8"call_fibonacci">(
-                                          kDefaultMaxTxGas, uint32_t{20},
-                                          UINT64_MAX),
-                              .uniquifier = make_new_uniquifier()}},
-        *runtime_context_);
-    auto res = handler.root_invoke()();
-    ASSERT_TRUE(res.is_root_success());
-    auto commit_res = handler.try_commit_transaction()();
-    ASSERT_EQ(commit_res, ExecResult::ExecResultOK);
+  for (uint32_t n : {5, 20}) {
+    ASSERT_NO_FATAL_FAILURE(call_and_commit<u8"call_fibonacci">(n, UINT64_MAX));
   }
 }
 
@@ -111,20 +93,9 @@ TEST_F(CrossCallTests, LowGasCausesDeterministicRevert)
 {
   initialize_fibonacci_caller();
 
-  {
-    auto handler = make_new_system_call_handler(
-        SignedTransaction{
-            .tx = Transaction{.invocation =
-                                  fibonacci_caller_client_
-                                      .make_invocation<u8"call_fibonacci">(
-                                          kDefaultMaxTxGas, uint32_t{20},
-                                          uint64_t{1000}),
-                              .uniquifier = make_new_uniquifier()}},
-        *runtime_context_);
-    auto res = handler.root_invoke()();
-    // inner call OOG => caller using the non-try client hits unreachable
-    ASSERT_FALSE(res.is_root_success());
-  }
+  auto handler = make_handler<u8"call_fibonacci">(uint32_t{20}, uint64_t{1000});
+  // inner call OOG => caller using the non-try client hits unreachable
+  ASSERT_FALSE(handler.root_invoke()().is_root_success());
 }
 
 TEST_F(CrossCallTests, LowOverallGasPropagates)
@@ -150,45 +121,21 @@ TEST_F(CrossCallTests, ExpectOutOfGas)
 {
   initialize_fibonacci_caller();
 
-  uint64_t gas_consumed_1 = 0, gas_consumed_2 = 0;
-
-  {
-    auto handler = make_new_system_call_handler(
-        SignedTransaction{
-            .tx = Transaction{.invocation =
-                                  fibonacci_caller_client_.make_invocation<
-                                      u8"call_fibonacci_expect_out_of_gas">(
-                                      kDefaultMaxTxGas, uint32_t{20},
-                                      uint64_t{1000}),
-                              .uniquifier = make_new_uniquifier()}},
-        *runtime_context_);
+  constexpr std::array<uint64_t, 2> kChildGasLimits{1000, 1010};
+  std::array<GasAmount, 2> gas_consumed{};
+  for (size_t i = 0; i < kChildGasLimits.size(); ++i) {
+    auto handler =
+        make_handler<u8"call_fibonacci_expect_out_of_gas">(uint32_t{20},
+                                                           kChildGasLimits[i]);
     auto res = handler.root_invoke()();
     ASSERT_TRUE(res.is_root_success());
-    auto commit_res = handler.try_commit_transaction()();
-    ASSERT_EQ(commit_res, ExecResult::ExecResultOK);
-    ASSERT_GE(res.gas_consumed_, 1000);
-    gas_consumed_1 = res.gas_consumed_;
+    ASSERT_EQ(handler.try_commit_transaction()(), ExecResult::ExecResultOK);
+    ASSERT_GE(res.gas_consumed_, kChildGasLimits[i]);
+    gas_consumed[i] = res.gas_consumed_;
   }
 
-  {
-    auto handler = make_new_system_call_handler(
-        SignedTransaction{
-            .tx = Transaction{.invocation =
-                                  fibonacci_caller_client_.make_invocation<
-                                      u8"call_fibonacci_expect_out_of_gas">(
-                                      kDefaultMaxTxGas, uint32_t{20},
-                                      uint64_t{1010}),
-                              .uniquifier = make_new_uniquifier()}},
-        *runtime_context_);
-    auto res = handler.root_invoke()();
-    ASSERT_TRUE(res.is_root_success());
-    auto commit_res = handler.try_commit_transaction()();
-    ASSERT_EQ(commit_res, ExecResult::ExecResultOK);
-    ASSERT_GE(res.gas_consumed_, 1010);
-    gas_consumed_2 = res.gas_consumed_;
-  }
-
-  ASSERT_EQ(gas_consumed_1 + 10, gas_consumed_2);
+  ASSERT_EQ(gas_consumed[1] - gas_consumed[0],
+            kChildGasLimits[1] - kChildGasLimits[0]);
 }
 
 } // namespace hogd
