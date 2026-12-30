@@ -510,6 +510,51 @@ AuthServer::verify_transactions(BlockHeight height,
   co_return results;
 }
 
+x23::Async<AuthErrorCodeBatch>
+AuthServer::verify_snapshot_transactions(BlockID parent,
+                                         std::span<const SignedTransaction> txs)
+{
+  co_await default_coropoll().pool_.bg();
+  AuthErrorCodeBatch results(txs.size(), AuthErrorCode::kAuthInternal);
+  // A speculative row belongs only to this call. Never install it in
+  // the committed cache or wait for its height to commit.
+  std::unordered_map<ContractAddress, size_t, SipHash24Hasher> indices;
+  ContractAddressBatch accounts;
+  for (const auto &tx : txs) {
+    const auto &account = tx.tx.invocation.invoked_address;
+    if (indices.try_emplace(account, indices.size()).second)
+      accounts.push_back(account);
+  }
+  DBAuthResultBatch rows;
+  for (size_t start = 0; start < accounts.size();) {
+    const auto end = std::min(accounts.size(),
+                              start + dbauth_client_.max_lookup_batch_size());
+    ContractAddressBatch part;
+    part.append(accounts.begin() + start, accounts.begin() + end);
+    auto reply = co_await dbauth_client_.snapshot_auth_rows(parent, part);
+    if (reply.size() != part.size())
+      co_return results;
+    rows += std::move(reply);
+    start = end;
+  }
+  co_await default_coropoll().pool_.bg();
+  x23::Buf preimage;
+  for (size_t i = 0; i < txs.size(); ++i) {
+    const auto &tx = txs[i];
+    const auto &row = rows[indices.at(tx.tx.invocation.invoked_address)];
+    const AddressAuthData *data = nullptr;
+    if (row.error() == DBAuthError::kDBAuthSuccess)
+      data = &row.auth_data();
+    else if (row.error() != DBAuthError::kDBAuthNotFound)
+      continue;
+    results[i] =
+        !wrapper_over_cap(tx) && verify_auth(tx, data, network_hash_, preimage)
+            ? AuthErrorCode::kAuthSuccess
+            : AuthErrorCode::kAuthFailed;
+  }
+  co_return results;
+}
+
 x23::Async<AuthErrorCode>
 AuthServer::verify_batch(BlockHeight height, SignedTransactionBatch txs)
 {

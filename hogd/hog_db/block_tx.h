@@ -25,6 +25,7 @@
 #include "hogd/hog_db/item_lock/concepts.h"
 #include "hogd/hog_db/status.h"
 #include "hogd/storage_cost/storage_cost_model.h"
+#include "rpc_types.hh"
 #include "types.hh"
 #include "x23/vec.h"
 
@@ -141,6 +142,11 @@ public:
   HogDbStatus<StorageLongHash>
   close(const StorageLongHash &base_hash,
         WorkerPool &pool = WorkerPool::get_default_pool());
+
+  ContractAddressBatch changed_auth_accounts()
+  {
+    return changeset_->changed_auth_accounts();
+  }
 
   // Test/benchmark only: stage changes without computing the hash.
   // Do not use in production code: the db hash is required for consensus.

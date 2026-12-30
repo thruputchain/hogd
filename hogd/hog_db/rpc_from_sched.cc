@@ -118,38 +118,20 @@ HogDbSchedRpc::dbsched_get_address_auth_data(
     BlockID block_id, const ContractAddressBatch &accounts)
 {
   const auto tip = ctx_.get_tip();
-  const bool speculative = tip.id != block_id;
-  auto closed = speculative ? ctx_.closed_view(block_id) : std::nullopt;
-  if (speculative && !closed) {
+  if (tip.id != block_id || !ctx_.has_committed_tip(tip))
     return DbAddressAuthDataBatchResult(DbSchedResult::DbSchedResultError);
-  }
-  HogDbDAO &db = closed ? *closed->db : ctx_.get_db();
-  const auto height =
-      closed ? closed->height : tip.value.proposal_header.block_height;
 
   DbAddressAuthDataBatchResult ret(DbSchedResult::DbSchedResultOK);
   ret.address_auth_data_batch().reserve(accounts.size());
-
   for (const ContractAddress &account : accounts) {
-    HogDbStatus<AddressAuthData> status = db.read_address_auth_data(account);
-    // A standalone pubkey claim requires proven absence. This RPC has no
-    // optional arm, so reserve height -1 for a closed snapshot's missing row.
-    if (closed && !status && status.error() == HogDbCode::kNotFound) {
-      AddressAuthData absent{};
-      absent.last_written_height = -1;
-      ret.address_auth_data_batch().push_back(std::move(absent));
-      continue;
-    }
-    if (!status || status->last_written_height < 0 ||
-        status->last_written_height > height) {
+    auto row = ctx_.get_db().read_address_auth_data(account);
+    if (!row || row->last_written_height < 0 ||
+        row->last_written_height > tip.value.proposal_header.block_height)
       return DbAddressAuthDataBatchResult(DbSchedResult::DbSchedResultError);
-    }
-    ret.address_auth_data_batch().push_back(std::move(*status));
+    ret.address_auth_data_batch().push_back(std::move(*row));
   }
-  if (ctx_.is_committed_read_stale(tip) ||
-      (closed && ctx_.is_snapshot_read_stale(block_id))) {
+  if (ctx_.is_committed_read_stale(tip))
     return DbAddressAuthDataBatchResult(DbSchedResult::DbSchedResultError);
-  }
   return ret;
 }
 
@@ -330,8 +312,25 @@ HogDbSchedRpc::dbsched_abandon_snapshot(BlockID id)
   return DbSchedResult::DbSchedResultOK;
 }
 
+SnapshotCloseResult
+HogDbSchedRpc::close_snapshot_with_auth(BlockID id)
+{
+  SnapshotCloseResult result;
+  result.closed = close_snapshot(id, &result.accounts);
+  // An incomplete change list must never authorize a descendant.
+  if (x23::xdr_size(result) + 1024 > x23::default_max_message_size)
+    return {.closed = DbBlockResult(DbSchedResult::DbSchedResultError)};
+  return result;
+}
+
 DbBlockResult
-HogDbSchedRpc::dbsched_close_snapshot(BlockID id) // NOLINT
+HogDbSchedRpc::dbsched_close_snapshot(BlockID id)
+{
+  return close_snapshot(id, nullptr);
+}
+
+DbBlockResult
+HogDbSchedRpc::close_snapshot(BlockID id, ContractAddressBatch *accounts)
 {
   if constexpr (is_debug_build()) {
     block_id_state_manager_.log_block_close(id);
@@ -354,6 +353,8 @@ HogDbSchedRpc::dbsched_close_snapshot(BlockID id) // NOLINT
     return DbBlockResult(DbSchedResult::DbSchedResultError);
   }
   DbBlockResult ret(DbSchedResult::DbSchedResultOK);
+  if (accounts)
+    *accounts = btx->get().changed_auth_accounts();
   ctx_.cache_db_hash(id, *db_hash_result);
   ret.block().storage_hash = sha256(std::as_bytes(std::span(*db_hash_result)));
   ret.block().storage_long_hash = *db_hash_result;

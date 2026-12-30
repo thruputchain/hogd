@@ -751,11 +751,14 @@ Scheduler::add_txs_helper(const SignedTransaction &tx,
   // [txs_by_body_] admits one encoding per body. The [txs_] lock nests inside
   // its lock here; lookups take one map's lock at a time, so this cannot
   // deadlock.
+  if (!account_state->auth_epoch)
+    account_state->auth_epoch = std::make_shared<AuthEpoch>();
   const auto [tx_ptr, txs_lock, inserted] = txs_by_body_.find_or_insert(
-      tx_hash,
-      std::make_shared<TxValue>(TxValue{.tx = tx,
-                                        .tx_hash = tx_hash,
-                                        .signed_tx_hash = signed_tx_hash}));
+      tx_hash, std::make_shared<TxValue>(
+                   TxValue{.tx = tx,
+                           .tx_hash = tx_hash,
+                           .signed_tx_hash = signed_tx_hash,
+                           .auth_epoch = account_state->auth_epoch}));
   CHECK_PTR(tx_ptr);
   if (!inserted) {
     if (on_variant == CachedVariant::kSubmitUnvetted ||
@@ -785,7 +788,8 @@ Scheduler::add_txs_helper(const SignedTransaction &tx,
         TxValue{.tx = tx,
                 .tx_hash = tx_hash,
                 .signed_tx_hash = signed_tx_hash,
-                .signed_tx_hashes = (*tx_ptr)->signed_tx_hashes});
+                .signed_tx_hashes = (*tx_ptr)->signed_tx_hashes,
+                .auth_epoch = account_state->auth_epoch});
     replacement->signed_tx_hashes->insert(signed_tx_hash);
 
     *tx_ptr = replacement;
@@ -1360,10 +1364,30 @@ Scheduler::cycle_accounts_during_schedule_helper(
 }
 
 void
+Scheduler::AuthChecks::include(const ContractAddressBatch &accounts)
+{
+  for (const auto &account : accounts)
+    ++changed_accounts[account];
+}
+
+void
+Scheduler::AuthChecks::release(const ContractAddressBatch &accounts)
+{
+  for (const auto &account : accounts) {
+    auto it = changed_accounts.find(account);
+    CHECK(it != changed_accounts.end());
+    if (--it->second == 0)
+      changed_accounts.erase(it);
+  }
+}
+
+void
 Scheduler::schedule(size_t num_txs, x23::XdrVec<TransactionHash> &tx_hashes,
                     SignedTransactionHashBatch &signed_tx_hashes,
-                    x23::XdrVec<SignedTransaction> &txs)
+                    x23::XdrVec<SignedTransaction> &txs, AuthChecks *checks)
 {
+  if (checks)
+    checks->positions.clear();
   size_t num_scheduled = 0;
   static std::unordered_set<ContractAddress, SipHash24Hasher> removed_accounts;
   static std::unordered_set<ContractAddress, SipHash24Hasher>
@@ -1401,6 +1425,8 @@ Scheduler::schedule(size_t num_txs, x23::XdrVec<TransactionHash> &tx_hashes,
             *account_state, account);
     std::map<TxKey, std::shared_ptr<TxValue>> &txs_to_schedule =
         account_state->txs;
+    const bool changed = checks && !checks->changed_accounts.empty() &&
+                         checks->changed_accounts.contains(account);
     uint128_t native_tokens_spent_by_account = 0;
     while (num_scheduled < num_txs && size_.load(std::memory_order_relaxed)) {
       auto it = txs_to_schedule.lower_bound(lower_bound);
@@ -1439,6 +1465,8 @@ Scheduler::schedule(size_t num_txs, x23::XdrVec<TransactionHash> &tx_hashes,
             to_xdr(native_tokens_available - tx.tx.invocation.gas_limit);
         native_tokens_spent_by_account += tx.tx.invocation.gas_limit;
 
+        if (checks && (changed || it->second->auth_epoch.expired()))
+          checks->positions.push_back(txs.size());
         tx_hashes.push_back(tx_hash);
         signed_tx_hashes.push_back(it->second->signed_tx_hash);
         txs.push_back(tx);

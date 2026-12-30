@@ -24,6 +24,7 @@
 #include "hogd/hog_mempool/block_transfers.h"
 #include "hogd/hog_mempool/shared.h"
 #include "hogd/xdr/signed_transaction_hash.h"
+#include "rpc_types.hh"
 #include "sched_db.hh"
 #include "sched_gateway.hh"
 #include "transaction.hh"
@@ -115,6 +116,17 @@ public:
 
   x23::Async<void> process_transfers(const BlockTransfers &transfer);
 
+  struct AuthChecks {
+    // Count writes across pending blocks. Committing the front or dropping
+    // the tail must preserve a second write to the same account.
+    std::unordered_map<ContractAddress, size_t, SipHash24Hasher>
+        changed_accounts;
+    std::vector<size_t> positions;
+
+    void include(const ContractAddressBatch &accounts);
+    void release(const ContractAddressBatch &accounts);
+  };
+
   // Chooses txs to schedule in the next block. [block_height] is the height of
   // the block that is being scheduled. [block_size] is the maximum number of
   // txs that will be included in the next block, though fewer txs than
@@ -125,7 +137,8 @@ public:
   // [signed_tx_hashes], keeping the three aligned.
   void schedule(size_t num_txs, x23::XdrVec<TransactionHash> &tx_hashes,
                 SignedTransactionHashBatch &signed_tx_hashes,
-                x23::XdrVec<SignedTransaction> &txs);
+                x23::XdrVec<SignedTransaction> &txs,
+                AuthChecks *checks = nullptr);
 
   void start_pending_nomination(BlockID block_id);
   void commit_pending_nomination(BlockID block_id);
@@ -150,10 +163,12 @@ public:
   // [tx_hash] is non-null, sets [*tx_hash] to the tx's [TransactionHash].
   std::shared_ptr<const SignedTransaction>
   find_signed_tx(const SignedTransactionHash &signed_tx_hash,
-                 TransactionHash *tx_hash = nullptr)
+                 TransactionHash *tx_hash = nullptr, bool *needs_auth = nullptr)
   {
     auto [tx_value_ptr, _] = txs_.find(signed_tx_hash);
     if (tx_value_ptr) {
+      if (needs_auth)
+        *needs_auth = (*tx_value_ptr)->auth_epoch.expired();
       if (tx_hash) {
         *tx_hash = (*tx_value_ptr)->tx_hash;
       }
@@ -182,9 +197,10 @@ public:
   void clear_transaction_outcome_if_not_already_committed(
       const TransactionHash &tx_hash);
 
-  void get_txs_for_account(const ContractAddress &address,
-                           TransactionHashBatch &tx_hashes,
-                           SignedTransactionBatch &txs)
+  void invalidate_account_auth(const ContractAddress &address,
+                               TransactionHashBatch &tx_hashes,
+                               SignedTransactionHashBatch &signed_hashes,
+                               SignedTransactionBatch &txs)
   {
     // The method is called by [MempoolCoordinatorRpc], which may try to find
     // txs associated with an account that the scheduler does not know about. In
@@ -194,12 +210,29 @@ public:
       return;
     }
 
-    tx_hashes.reserve(account_state->txs.size());
-    txs.reserve(account_state->txs.size());
+    // Invalidate reserved bodies and displaced signed variants too.
+    account_state->auth_epoch.reset();
     for (const auto &[tx_key, tx_value] : account_state->txs) {
       tx_hashes.push_back(tx_key.tx_hash);
+      signed_hashes.push_back(tx_value->signed_tx_hash);
       txs.push_back(tx_value->tx);
     }
+  }
+
+  // Only for successful checks against the committed tip. Hold both locks
+  // since schedule() reads through the account and validation by signed hash.
+  void confirm_committed_auth(const ContractAddress &account,
+                              const SignedTransactionHash &hash)
+  {
+    auto [state, account_lock] = accounts_.find(account);
+    if (!state)
+      return;
+    auto [value, signed_lock] = txs_.find(hash);
+    if (!value)
+      return;
+    if (!state->auth_epoch)
+      state->auth_epoch = std::make_shared<AuthEpoch>();
+    (*value)->auth_epoch = state->auth_epoch;
   }
 
   // Requires global_lock_. Detached nominations have no pending age
@@ -215,7 +248,8 @@ public:
     refresh_ready_accounts(touched);
   }
 
-  void reenqueue_txs(const auto &begin, const auto &end)
+  void reenqueue_txs(const auto &begin, const auto &end,
+                     bool rejected_at_tip = false)
   {
     size_t num_inserted = 0;
     for (auto it = begin; it != end; it++) {
@@ -241,11 +275,18 @@ public:
       // its cache entry. Use the newly cached signed tx value because a
       // replacement signed tx may carry different signatures for the same
       // transaction hash.
-      const auto [cached_value, txs_lock] = txs_by_body_.find(tx_hash);
-      if (cached_value &&
-          account_state->txs.insert({key, *cached_value}).second) {
-        num_inserted++;
+      {
+        const auto [cached_value, txs_lock] = txs_by_body_.find(tx_hash);
+        if (!cached_value)
+          continue;
+        if (!rejected_at_tip || !(*cached_value)->auth_epoch.expired()) {
+          if (account_state->txs.insert({key, *cached_value}).second)
+            num_inserted++;
+          continue;
+        }
       }
+      // Only evict a canonical reject if no newly vetted signing replaced it.
+      erase_cached_tx(tx_hash);
     }
     size_.fetch_add(num_inserted, std::memory_order_release);
     MempoolMetrics::instance().scheduler_pending_tx_count.record(size());
@@ -424,6 +465,10 @@ private:
     }
   };
 
+  // Only the account owns its current authorization epoch. A committed
+  // key change expires every cached signing that depended on it.
+  struct AuthEpoch {};
+
   struct TxValue {
     // The tx itself.
     SignedTransaction tx;
@@ -436,6 +481,7 @@ private:
     // Null when the cache holds one signed encoding of this body. With two
     // or more, eviction uses this shared set to remove every encoding.
     std::shared_ptr<SignedHashes> signed_tx_hashes;
+    std::weak_ptr<AuthEpoch> auth_epoch;
   };
 
   struct AccountState {
@@ -444,6 +490,7 @@ private:
     // background writer clears it when it copies the age out for hog_db.
     bool native_token_age_dirty = false;
     std::map<TxKey, std::shared_ptr<TxValue>> txs;
+    std::shared_ptr<AuthEpoch> auth_epoch;
   };
 
   struct PendingNominationState {

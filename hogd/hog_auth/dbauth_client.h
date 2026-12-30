@@ -48,6 +48,9 @@ public:
   lookup_auth_data_batch(BlockHeight height,
                          const ContractAddressBatch &addresses);
 
+  x23::Async<DBAuthResultBatch>
+  snapshot_auth_rows(BlockID parent, const ContractAddressBatch &addresses);
+
   x23::Async<BlockHeight> subscribe_to_auth_data_changes(AuthCard const &card);
 
 private:

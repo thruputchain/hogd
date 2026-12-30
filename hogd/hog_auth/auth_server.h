@@ -24,6 +24,7 @@
 #include "hogd/hog_auth/auth_data_cache.h"
 #include "hogd/hog_auth/dbauth_client.h"
 #include "hogd/hog_auth/status.h"
+#include "snapshot_auth.hh"
 #include "transaction.hh"
 #include "types.hh"
 #include "x23/async.h"
@@ -66,6 +67,9 @@ public:
   verify_transactions(BlockHeight height,
                       std::span<const SignedTransaction> txs,
                       size_t max_parallelism = 1);
+  x23::Async<AuthErrorCodeBatch>
+  verify_snapshot_transactions(BlockID parent,
+                               std::span<const SignedTransaction> txs);
   x23::Async<AuthErrorCode> verify_batch(BlockHeight height,
                                          SignedTransactionBatch txs);
 
@@ -221,6 +225,15 @@ static_assert(is_AuthDB1<AuthDBRpc *, x23::Async>);
 class AuthMempoolRpc {
 public:
   using rpc_service = AuthMempool1;
+  using additional_rpc_service = SnapshotAuth1;
+
+  x23::Async<AuthErrorCodeBatch>
+  verify_snapshot_transactions(BlockID parent, SignedTransactionBatch txs)
+  {
+    CHECK_PTR(auth_server_);
+    co_return co_await auth_server_->verify_snapshot_transactions(
+        parent, std::span<const SignedTransaction>(txs.data(), txs.size()));
+  }
 
   AuthMempoolRpc() = default;
 

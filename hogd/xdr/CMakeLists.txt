@@ -60,6 +60,7 @@ add_xdr(
   event_cursor_internal.x
   event_outbox_internal.x
   hog_exec_constants.x
+  snapshot_auth.x
   syscall.x
 )
 target_include_directories(protocol INTERFACE "${CMAKE_SOURCE_DIR}")

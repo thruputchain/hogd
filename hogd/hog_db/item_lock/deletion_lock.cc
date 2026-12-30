@@ -17,9 +17,7 @@ DeletionLock::stage_committed_changes(const LockContext &ctx,
                                       ChangeSet &changes)
 {
   if (ctx.key.is_address_auth_data()) {
-    auto key =
-        make_address_key(ctx.key.get_address(), Prefix::kAddressAuthData);
-    changes.remove(key);
+    changes.stage_auth({ctx.key.to_contract_address(), nullptr});
     return {};
   }
 

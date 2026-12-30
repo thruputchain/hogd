@@ -12,6 +12,7 @@
 #include "hogd/hog_db/block_id_manager.h"
 #include "hogd/hog_db/block_tx.h"
 #include "rpc_types.hh"
+#include "snapshot_auth.hh"
 #include "types.hh"
 
 #include "hogd/base/rpc_server.h"
@@ -25,6 +26,9 @@ namespace hogd {
 class HogDbSchedRpc {
 public:
   using rpc_service = DbSched1;
+  using additional_rpc_service = SnapshotClose1;
+
+  SnapshotCloseResult close_snapshot_with_auth(BlockID id);
 
   // TODO(geoff): Some kind of check on ctx, to determine whether
   // the ledger has been initialized or do we have a truly empty database
@@ -78,6 +82,7 @@ public:
   }
 
 private:
+  DbBlockResult close_snapshot(BlockID id, ContractAddressBatch *accounts);
   RPCContext &ctx_;
 
   std::conditional_t<is_debug_build(), BlockIDStateManager,

@@ -14,6 +14,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "auth_card.hh"
@@ -491,10 +492,11 @@ private:
     std::unordered_set<ContractAddress, SipHash24Hasher> dirty;
   };
 
-  // Verifies [txs] at [height] with auth in kAuthRpcTxs-transaction RPCs,
+  // Verify at a committed height or a closed snapshot ID in bounded batches,
   // all in flight at once and dealt round robin over [auth_clients_].
   x23::Async<AuthErrorCodeBatch>
-  verify_in_auth_rpcs(BlockHeight height, const SignedTransactionBatch &txs);
+  verify_in_auth_rpcs(std::variant<BlockHeight, BlockID> parent,
+                      const SignedTransactionBatch &txs);
 
   // Returns with [commit_guard] held, so results stay valid through admission.
   x23::Async<AuthErrorCodeBatch>
@@ -513,6 +515,7 @@ private:
     BlockID parent_id = 0;
     bool ages_pending = false;
     TransactionHashBatch deferred;
+    ContractAddressBatch auth_writes;
     // Handed to every executor opening the block: from the coordinator's
     // ProposalContext when proposing, from the proposal's header when
     // validating.
@@ -774,7 +777,8 @@ private:
       const x23::DagCleanup &snapshot_cleanup,
       const x23::DagCleanup &event_cleanup,
       const x23::Vec<x23::DagCleanup> &executor_cleanups);
-  x23::Async<bool> check_parent_auth(PendingBlock &cache, size_t start);
+  x23::Async<bool> check_parent_auth(PendingBlock &cache,
+                                     const std::vector<size_t> &positions);
   ScheduleNodes add_schedule_nodes(x23::Dag &dag, PendingBlock &cache,
                                    x23::DagDeps scheduling_deps,
                                    const x23::DagDeps &proposal_deps);
@@ -929,8 +933,8 @@ private:
   x23::CoroFutex<ValidationGate> validation_gate_{ValidationGate{}};
   // Oldest first. Each entry reserves its attempted bodies off the runqueue.
   std::deque<PendingBlock> nominations_;
-  // Cached signatures can outlive a committed auth change while reserved.
-  std::atomic<bool> pipelining_{false};
+  // Protected with the deque by [nominated_block_cache_lock_].
+  Scheduler::AuthChecks pending_auth_;
   std::unordered_map<BlockID, PendingBlock> validated_block_cache_;
   // Parent for execution. Can lead the published tip by one during commit.
   DbTip last_committed_block_{};

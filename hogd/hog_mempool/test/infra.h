@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <cassert>
 #include <cstring>
 #include <exception>
@@ -81,6 +82,28 @@ make_account_address(uint8_t i)
   addr[0] = i;
   return addr;
 }
+
+class CountingAuthMempoolRpc : public AuthMempoolRpc {
+public:
+  std::atomic<size_t> committed{0};
+  std::atomic<size_t> speculative{0};
+
+  x23::Async<AuthErrorCodeBatch>
+  authmempool_verify_transactions(BlockHeight height,
+                                  SignedTransactionBatch txs)
+  {
+    committed.fetch_add(txs.size());
+    return AuthMempoolRpc::authmempool_verify_transactions(height,
+                                                           std::move(txs));
+  }
+
+  x23::Async<AuthErrorCodeBatch>
+  verify_snapshot_transactions(BlockID parent, SignedTransactionBatch txs)
+  {
+    speculative.fetch_add(txs.size());
+    return AuthMempoolRpc::verify_snapshot_transactions(parent, std::move(txs));
+  }
+};
 
 class MempoolTestInfra {
 public:
@@ -286,6 +309,11 @@ public:
   }
 
   RPCContext &db_context() { return *ctx_; }
+
+  const CountingAuthMempoolRpc &auth_checks()
+  {
+    return *auth_mempool_server_.impl();
+  }
 
   // This getter is used by [auth_test.cc].
   MempoolCoordinatorRpc &mempool_coord_rpc()
@@ -564,7 +592,7 @@ private:
 
   std::unique_ptr<AuthServer> auth_server_;
   RpcServer<AuthDBRpc> auth_db_server_;
-  RpcServer<AuthMempoolRpc> auth_mempool_server_;
+  RpcServer<CountingAuthMempoolRpc> auth_mempool_server_;
 };
 
 } // namespace hogd

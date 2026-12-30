@@ -6346,6 +6346,7 @@ TEST(Mempool, ProducesThreeNonemptyHeightsBeforeAnyCommit)
   fib_client_t fib(MempoolTestInfra::kAccountAddresses[0]);
   const auto txs = generate_unsigned_txs(fib, 4);
   const auto base = client.schedcoord_get_tip()().db_tip();
+  const auto initial = server.auth_checks().committed.load();
   std::vector<DbTip> parents{base};
   std::vector<SchedulerProposedBlock> blocks;
   for (size_t i = 0; i < 3; ++i) {
@@ -6397,6 +6398,8 @@ TEST(Mempool, ProducesThreeNonemptyHeightsBeforeAnyCommit)
     }
   }
   EXPECT_EQ(rpc.scheduler()->tx_cache_size(), 0UL);
+  EXPECT_EQ(server.auth_checks().committed.load() - initial, txs.size());
+  EXPECT_EQ(server.auth_checks().speculative.load(), 0UL);
 }
 
 TEST(Mempool, DiscardSuffixAndReplaceHeadRestoreReservations)
@@ -6457,8 +6460,14 @@ TEST(Mempool, FailedParentAuthLookupKeepsParentAndRestoresChild)
   rpc.schedulercoord_submit_unvetted(t_to_parallel_batch(txs)())();
   ASSERT_EQ(rpc.scheduler()->size(), 1UL);
 
-  // Simulate a row read from beyond the parent. The committed auth cache
-  // has already accepted this signing, but cannot stand in for the lookup.
+  // Expire the admission proof, then simulate a row from beyond the
+  // snapshot. A lookup failure must never fall back to the committed cache.
+  TransactionHashBatch hashes;
+  SignedTransactionBatch queued;
+  SignedTransactionHashBatch signed_hashes;
+  rpc.scheduler()->invalidate_account_auth(account, hashes, signed_hashes,
+                                           queued);
+  ASSERT_EQ(queued.size(), 1UL);
   auto original = server.read_address_auth_data(account);
   ASSERT_TRUE(original.has_value());
   auto future = *original;
@@ -6477,10 +6486,10 @@ TEST(Mempool, FailedParentAuthLookupKeepsParentAndRestoresChild)
   rpc.schedulercoord_discard_block(id)();
 }
 
-TEST(Mempool, SpeculativeAuthUsesClosedParentAndRollsBack)
+namespace {
+SignedTransactionBatch
+threshold_change_txs(MempoolTestInfra &server)
 {
-  MempoolTestInfra server;
-  auto &rpc = server.mempool_coord_rpc();
   const auto account = MempoolTestInfra::kAccountAddresses[0];
   fib_client_t fib(account);
   auto auth = get_default_account();
@@ -6490,9 +6499,11 @@ TEST(Mempool, SpeculativeAuthUsesClosedParentAndRollsBack)
   auth.last_written_height = 1;
   auth.required_weight = 1;
   server.set_address_auth_data(account, auth);
-  auto txs = generate_unsigned_txs(fib, 3);
+  auto txs = generate_unsigned_txs(fib, 4);
   txs[0].tx.invocation =
       fib.make_invocation<u8"change_nonce_config">(5'000'000'000, uint32_t{2});
+  txs[3].tx.invocation =
+      fib.make_invocation<u8"change_nonce_config">(5'000'000'000, uint32_t{1});
   for (size_t i = 0; i < txs.size(); ++i) {
     auto &tx = txs[i];
     tx.tx.auth_claim = AuthClaim(AuthClaimType::kSourceAddressAuthData);
@@ -6504,32 +6515,183 @@ TEST(Mempool, SpeculativeAuthUsesClosedParentAndRollsBack)
       tx.signatures.push_back(
           make_signature(b, tx.tx, 1, MempoolTestInfra::kNetworkHash));
   }
+  return txs;
+}
+} // namespace
+
+TEST(Mempool, SpeculativeAuthUsesClosedParentAndRollsBack)
+{
+  MempoolTestInfra server;
+  auto &rpc = server.mempool_coord_rpc();
+  auto txs = threshold_change_txs(server);
   const auto base = rpc.schedcoord_get_tip()().db_tip();
   rpc.schedulercoord_submit_unvetted(
       t_to_parallel_batch(SignedTransactionBatch{txs[0]})())();
   auto root = propose_block(server, base);
   ASSERT_EQ(root.outcome(), SchedulerProposalOutcome::SchedulerProposalOK);
   ASSERT_EQ(nominated_hashes(root.proposed_block().proposal).size(), 1UL);
-  rpc.schedulercoord_submit_unvetted(
-      t_to_parallel_batch(SignedTransactionBatch{txs[1], txs[2]})())();
-  ASSERT_EQ(rpc.scheduler()->size(), 2UL);
+  fib_client_t other(MempoolTestInfra::kAccountAddresses[1]);
+  const auto unrelated = generate_unsigned_txs(other, 1);
+  rpc.schedulercoord_submit_unvetted(t_to_parallel_batch(
+      SignedTransactionBatch{txs[1], txs[2], unrelated[0]})())();
+  ASSERT_EQ(rpc.scheduler()->size(), 3UL);
   const auto root_id = root.proposed_block().block_id;
   auto child = rpc.schedulercoord_propose_block(root_id, {})();
   ASSERT_EQ(child.outcome(), SchedulerProposalOutcome::SchedulerProposalOK);
-  EXPECT_EQ(nominated_hashes(child.proposed_block().proposal),
-            SignedTransactionHashBatch{sha256(txs[2])});
+  const auto included = nominated_hashes(child.proposed_block().proposal);
+  ASSERT_EQ(included.size(), 2UL);
+  EXPECT_TRUE(std::ranges::contains(included, sha256(txs[2])));
+  EXPECT_TRUE(std::ranges::contains(included, sha256(unrelated[0])));
+  EXPECT_EQ(server.auth_checks().speculative.load(), 2UL);
   auto grandchild =
       rpc.schedulercoord_propose_block(child.proposed_block().block_id, {})();
   ASSERT_EQ(grandchild.outcome(),
             SchedulerProposalOutcome::SchedulerProposalOK);
   EXPECT_TRUE(nominated_hashes(grandchild.proposed_block().proposal).empty());
-  ASSERT_EQ(server.read_address_auth_data(account)->required_weight, 1U);
+  EXPECT_EQ(server.auth_checks().speculative.load(), 3UL);
+  ASSERT_EQ(server
+                .read_address_auth_data(MempoolTestInfra::kAccountAddresses[0])
+                ->required_weight,
+            1U);
   EXPECT_EQ(rpc.scheduler()->size(), 1UL);
   rpc.schedulercoord_discard_block(root_id)();
-  EXPECT_EQ(rpc.scheduler()->size(), 3UL);
+  EXPECT_EQ(rpc.scheduler()->size(), 4UL);
   auto retry = propose_block(server, base);
   ASSERT_EQ(retry.outcome(), SchedulerProposalOutcome::SchedulerProposalOK);
-  EXPECT_EQ(nominated_hashes(retry.proposed_block().proposal).size(), 3UL);
+  EXPECT_EQ(nominated_hashes(retry.proposed_block().proposal).size(), 4UL);
+}
+
+TEST(Mempool, SpeculativeAuthRetainsRepeatedWritesAcrossDiscardAndCommit)
+{
+  MempoolTestInfra server;
+  auto &rpc = server.mempool_coord_rpc();
+  const auto txs = threshold_change_txs(server);
+  const auto base = rpc.schedcoord_get_tip()().db_tip();
+  auto submit = [&](size_t i) {
+    rpc.schedulercoord_submit_unvetted(
+        t_to_parallel_batch(SignedTransactionBatch{txs[i]})())();
+  };
+
+  // Close two blocks that first raise and then lower the same threshold.
+  submit(0);
+  auto root = propose_block(server, base);
+  ASSERT_EQ(root.outcome(), SchedulerProposalOutcome::SchedulerProposalOK);
+  const BlockID id = root.proposed_block().block_id;
+  submit(3);
+  auto child = rpc.schedulercoord_propose_block(id, {})();
+  ASSERT_EQ(child.outcome(), SchedulerProposalOutcome::SchedulerProposalOK);
+  ASSERT_EQ(nominated_hashes(child.proposed_block().proposal),
+            SignedTransactionHashBatch{sha256(txs[3])});
+  submit(1);
+  auto tail =
+      rpc.schedulercoord_propose_block(child.proposed_block().block_id, {})();
+  ASSERT_EQ(tail.outcome(), SchedulerProposalOutcome::SchedulerProposalOK);
+  EXPECT_EQ(nominated_hashes(tail.proposed_block().proposal),
+            SignedTransactionHashBatch{sha256(txs[1])});
+
+  // Discarding the second write leaves the first in force. The weak
+  // signing must wait until the new child closes again.
+  rpc.schedulercoord_discard_block(child.proposed_block().block_id)();
+  auto retry = rpc.schedulercoord_propose_block(id, {})();
+  ASSERT_EQ(retry.outcome(), SchedulerProposalOutcome::SchedulerProposalOK);
+  ASSERT_EQ(nominated_hashes(retry.proposed_block().proposal),
+            SignedTransactionHashBatch{sha256(txs[3])});
+
+  // Promoting the first write leaves the second speculative.
+  ASSERT_EQ(commit_block(server, base, root.proposed_block()),
+            SchedulerCommitOutcome::SchedulerCommitOK);
+  rpc.wait_for_block_commit(
+      root.proposed_block().proposal.header.block_height)();
+  ASSERT_EQ(rpc.scheduler()->size(), 0UL);
+  const auto before = server.auth_checks().speculative.load();
+  submit(2);
+  auto next =
+      rpc.schedulercoord_propose_block(retry.proposed_block().block_id, {})();
+  ASSERT_EQ(next.outcome(), SchedulerProposalOutcome::SchedulerProposalOK);
+  EXPECT_EQ(nominated_hashes(next.proposed_block().proposal),
+            SignedTransactionHashBatch{sha256(txs[2])});
+  EXPECT_EQ(server.auth_checks().speculative.load() - before, 1UL);
+}
+
+TEST(Mempool, CommittedChangeRechecksQueuedSigningsOnlyOnce)
+{
+  MempoolTestInfra server;
+  auto &rpc = server.mempool_coord_rpc();
+  const auto txs = threshold_change_txs(server);
+  const auto base = rpc.schedcoord_get_tip()().db_tip();
+  rpc.schedulercoord_submit_unvetted(
+      t_to_parallel_batch(SignedTransactionBatch{txs[0]})())();
+  auto root = propose_block(server, base);
+  ASSERT_EQ(root.outcome(), SchedulerProposalOutcome::SchedulerProposalOK);
+  rpc.schedulercoord_submit_unvetted(
+      t_to_parallel_batch(SignedTransactionBatch{txs[1], txs[2]})())();
+  ASSERT_EQ(rpc.scheduler()->size(), 2UL);
+  const auto before = server.auth_checks().committed.load();
+  ASSERT_EQ(commit_block(server, base, root.proposed_block()),
+            SchedulerCommitOutcome::SchedulerCommitOK);
+  rpc.wait_for_block_commit(
+      root.proposed_block().proposal.header.block_height)();
+  ASSERT_EQ(rpc.scheduler()->size(), 1UL);
+  const auto id = root.proposed_block().block_id;
+  auto child = rpc.schedulercoord_propose_block(id, {})();
+  ASSERT_EQ(child.outcome(), SchedulerProposalOutcome::SchedulerProposalOK);
+  EXPECT_EQ(nominated_hashes(child.proposed_block().proposal),
+            SignedTransactionHashBatch{sha256(txs[2])});
+  EXPECT_EQ(validate_block(rpc, id, child.proposed_block().proposal).outcome(),
+            SchedulerValidationOutcome::SchedulerValidationOK);
+  EXPECT_EQ(server.auth_checks().committed.load() - before, 2UL);
+  EXPECT_EQ(server.auth_checks().speculative.load(), 0UL);
+}
+
+TEST(Mempool, CommittedChangeInvalidatesReservedSignedVariants)
+{
+  MempoolTestInfra server;
+  auto &rpc = server.mempool_coord_rpc();
+  const auto txs = threshold_change_txs(server);
+  const auto base = rpc.schedcoord_get_tip()().db_tip();
+  rpc.schedulercoord_submit_unvetted(
+      t_to_parallel_batch(SignedTransactionBatch{txs[0]})())();
+  auto root = propose_block(server, base);
+  ASSERT_EQ(root.outcome(), SchedulerProposalOutcome::SchedulerProposalOK);
+  const auto id = root.proposed_block().block_id;
+  rpc.schedulercoord_submit_unvetted(
+      t_to_parallel_batch(SignedTransactionBatch{txs[2]})())();
+  auto child = rpc.schedulercoord_propose_block(id, {})();
+  ASSERT_EQ(child.outcome(), SchedulerProposalOutcome::SchedulerProposalOK);
+  ASSERT_EQ(nominated_hashes(child.proposed_block().proposal),
+            SignedTransactionHashBatch{sha256(txs[2])});
+
+  // A different signing of the reserved body passes committed admission
+  // while the threshold is one. The runqueue callback cannot see it.
+  auto weak = txs[2];
+  weak.signatures.pop_back();
+  rpc.schedulercoord_submit_vetted(ValidatorID{},
+                                   t_to_parallel_batch(
+                                       SignedTransactionBatch{weak})())();
+  ASSERT_NE(rpc.scheduler()->find_signed_tx(sha256(weak)), nullptr);
+  ASSERT_EQ(rpc.scheduler()->size(), 0UL);
+  ASSERT_EQ(commit_block(server, base, root.proposed_block()),
+            SchedulerCommitOutcome::SchedulerCommitOK);
+  rpc.wait_for_block_commit(
+      root.proposed_block().proposal.header.block_height)();
+  const auto before = server.auth_checks().committed.load();
+
+  auto proposal = child.proposed_block().proposal;
+  proposal.transactions.signed_hash =
+      t_to_parallel_batch(SignedTransactionHashBatch{sha256(weak)})();
+  auto validation = validate_block(rpc, id, proposal);
+  ASSERT_EQ(validation.outcome(),
+            SchedulerValidationOutcome::SchedulerValidationMissingTxs);
+  EXPECT_EQ(validation.missing_signed_tx_hashes(),
+            SignedTransactionHashBatch{sha256(weak)});
+
+  rpc.schedulercoord_discard_block(child.proposed_block().block_id)();
+  auto retry = rpc.schedulercoord_propose_block(id, {})();
+  ASSERT_EQ(retry.outcome(), SchedulerProposalOutcome::SchedulerProposalOK);
+  EXPECT_TRUE(nominated_hashes(retry.proposed_block().proposal).empty());
+  EXPECT_EQ(server.auth_checks().committed.load() - before, 2UL);
+  EXPECT_EQ(rpc.scheduler()->size(), 0UL);
+  EXPECT_EQ(rpc.scheduler()->find_signed_tx(sha256(weak)), nullptr);
 }
 
 // #3844: proposer and validator may hold different-sized wrappers for one hash.

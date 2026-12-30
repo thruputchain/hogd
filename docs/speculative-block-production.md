@@ -88,48 +88,67 @@ loses speculative work. Resume from the recovered committed tip.
 
 ## Authorization
 
-An admission check at height 40 cannot authorize transactions at 42. For
-example, a contract can raise its signing threshold from one to two in 41.
-The committed auth service still accepts a single signature. Using its
-height-40 cache for 42 would allow a transaction that fails on replay.
+Suppose an account raises its signing threshold from one to two in block
+41. While 41 is tentative, a transaction with one signature can still pass
+admission at height 40. It must stay out of 42. Transactions from accounts
+whose authorization has stayed the same can reuse their admission result.
 
-1. Admission continues to use the committed auth service. Speculation never
-   advances its watermark or installs a tentative key in its cache.
-2. Before dispatching a speculative chunk, look up each invoked account at
-   the **closed parent ID**. Re-run `verify_auth` on the exact signed bytes
-   with the chain's network hash. A child and a sibling at the same height
-   can require different signers. Missing registered auth and a failed
-   lookup must be distinguishable because a standalone pubkey claim
-   requires a proven absence.
-3. Keep unauthorized transactions out of execution, the proposed hashes,
-   events and canonical failure outcomes. Return them to the runqueue
-   after the attempt. They may still be valid on a competing branch.
-4. The committed key-change callback scans queued bodies. Reservations
-   can miss that scan. Once pipelining has been used, recheck committed
-   proposals and validation against the committed auth service too,
-   including the exact signed variant fetched from the repair cache.
-   Drain the preceding committed auth and transfer callbacks before
-   advancing the scheduler again.
+**Only `hog_auth` verifies transaction signatures.** It uses its existing
+committed cache for admission. For speculative checks, it reads from
+`hog_db` on demand. This gives the node one owner for speculative state
+and rollback. The auth server never promotes speculative rows into its
+committed cache or advances its watermark for an uncommitted block.
 
-This is conservative. Transactions that need a **new** signer or account
-created by an uncommitted ancestor cannot enter through ordinary admission
-until that ancestor commits. Supporting those transactions requires a
-branch-scoped admission pool and repair protocol. An auth cache shared
-across branches would need a key that includes the parent state identity,
-network and exact signed transaction.
+1. At **close**, the DB stages each changed auth row or deletion alongside
+   its notification. The proposal close reply carries just the addresses
+   written in that block. The scheduler counts writes per account across
+   its pending deque. Committing the front or discarding a suffix removes
+   those blocks' contributions. A second pending write to the same account
+   keeps it marked. Starting a child requires no extra DB request.
+2. For each chunk the scheduler sends `hog_auth` only the exact signed
+   transactions from those accounts or whose committed check has expired.
+   If none qualify, there is no verification RPC.
+3. For a speculative parent, `hog_auth` groups the lookups by account and
+   asks the DB for rows at the **local parent block ID**. Siblings at the
+   same height can have different signers. Only an explicit
+   `kDBAuthNotFound` proves absence for a standalone pubkey claim. A stale
+   snapshot, malformed reply or RPC failure aborts the proposal. A bad
+   signature excludes that transaction before execution. The scheduler
+   requeues it because a different branch might accept it.
+4. At **commit**, the DB sends the already staged full changes through
+   the existing subscriber stream. Only then can admission use the new
+   keys. The scheduler waits for the committed auth and transfer callbacks
+   before selecting work. A committed change expires the account's
+   previous checks, including reserved bodies and alternate signings.
+   The existing committed callback rechecks queued transactions and drops
+   rejects. A success renews the check for that exact signed hash. A
+   reserved or displaced signing that missed the callback gets checked
+   on demand before proposal or validation. A speculative success never
+   renews a committed check.
+
+A transaction signed only by a newly installed key must still wait for that
+key to commit before admission. Letting it in earlier would require branch
+identity in admission and transaction repair. A deferred signing can also
+be checked again at each descendant while its account remains changed. If
+that proves expensive, cache results at `hog_auth` keyed by the exact signed
+hash, network and effective auth row, including the absence case.
 
 ## Wire and production work
 
-This branch changes hogd only. The current XDR layouts can carry the
-experiment. Several method contracts change, so run matching builds of the
-services. The protocol repository still documents the old behavior.
+The coordinator and consensus formats are unchanged. Three hogd-local
+RPC programs in [snapshot_auth.x](../hogd/xdr/snapshot_auth.x) share the
+existing service connections. Run matching builds of the scheduler, auth
+server and DB. The shared protocol repository does not advertise these
+extensions.
 
 | Interface | Prototype behavior | Production change |
 | --- | --- | --- |
 | Scheduler proposal and discard | Extend the local tail or truncate a nominated suffix by ID | Advertise support and depth limits. Add a way to enumerate or reset pending work after a coordinator reconnect. |
 | DB snapshot lifecycle | Open on a closed parent, commit direct children, invalidate losing subtrees | Specify snapshot leases and memory limits. Tie a closed parent to its full consensus value or digest. |
 | Executor `get_db_tip` | The child ID selects an execution view. For uncommitted parents only identity, height, long hash and immutable network fields are supplied. | Give execution a dedicated parent context or register the full value at close. Do not use the partial value for consensus hashing. |
-| Scheduler auth batch | A closed ID selects the parent branch. Height -1 in an otherwise empty row represents a confirmed missing account. RPC failure aborts the nomination. | Return an explicit per-account optional row and error. Prefer a snapshot-aware batched auth service with branch-local caches. |
+| Scheduler to DB | `close_snapshot_with_auth(id)` returns the normal close result and the addresses written by this block. An oversized reply fails the proposal. | Stream large change lists and negotiate limits. |
+| Scheduler to auth | `verify_snapshot_transactions(parent, txs)` checks the affected subset in batches. | Register the extension in the shared protocol and negotiate support. |
+| Auth to DB | `snapshot_auth_rows(parent, accounts)` returns a result per address, including explicit absence. | Define snapshot lifetime across batched reads. |
 | Peer validation | Peers replay once the parent commits | Carry a stable parent value hash across nodes, resolve it to a local snapshot and authenticate repair traffic against that branch before validating ahead. |
 
 The scheduler uses committed balances and age priorities to select work.
@@ -141,8 +160,9 @@ must also version eligibility, balances, age charges and expiry decisions.
 
 There is no automatic fork choice, speculative recovery or throughput
 claim. The prototype indexes each layer separately, can search up to K
-layers per read, and repeats signature verification. Measure retained
-bytes, rollback work and time waiting for consensus before choosing K.
+layers per read, and retains the staged key changes until commit or
+discard. Measure retained bytes, auth traffic, rollback work and time
+waiting for consensus before choosing K.
 
 ## Reproducing the experiment
 
@@ -150,7 +170,7 @@ After the normal test build, run these filters from the repository root.
 
 ```sh
 build/hogd/hog_mempool/test/mempool_test \
-  --gtest_filter='Mempool.ProducesThree*:Mempool.DiscardSuffix*:Mempool.*Speculative*:Mempool.FailedParent*'
+  --gtest_filter='Mempool.ProducesThree*:Mempool.DiscardSuffix*:Mempool.*Speculative*:Mempool.FailedParent*:Mempool.CommittedChange*'
 build/hogd/hog_db/hog_db_test \
   --gtest_filter='*SpeculativeReadsFollowParentAndSurvivePromotion*'
 ```
@@ -158,8 +178,9 @@ build/hogd/hog_db/hog_db_test \
 The three-height test checks both published tips before the first commit,
 tries an out-of-order commit and extends the tail as the front advances.
 It runs each proposal again through validation on the committed parent
-and compares the **whole header**, including the storage hash. The auth
-test changes a real contract's signing threshold, submits both signings
-while the old threshold still applies, and discards the branch. The DB
-test forks two parents at the same height and spends a balance available
-on only one of them.
+and compares the **whole header**, including the storage hash. The tests count
+transactions sent to the auth service, including zero speculative checks
+on an unchanged chain. They also exercise a real threshold increase,
+rollback, stale reads and a weaker alternate signing of a reserved body.
+The DB test forks two parents at the same height and compares their
+balances, changed addresses and authorization rows before promotion.

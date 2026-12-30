@@ -54,6 +54,36 @@ HogDbAuthRpc::authdb_get_auth_data(BlockHeight height, ContractAddress address)
 }
 
 DBAuthResultBatch
+HogDbAuthRpc::snapshot_auth_rows(BlockID parent,
+                                 const ContractAddressBatch &addresses)
+{
+  auto view = ctx_.closed_view(parent);
+  if (!view)
+    return {};
+  DBAuthResultBatch result;
+  result.reserve(addresses.size());
+  for (const auto &address : addresses) {
+    auto row = view->db->read_address_auth_data(address);
+    if (!row) {
+      result.emplace_back(row.error() == HogDbCode::kNotFound
+                              ? DBAuthError::kDBAuthNotFound
+                              : DBAuthError::kDBAuthInternal);
+    }
+    else if (row->last_written_height < 0 ||
+             row->last_written_height > view->height) {
+      result.emplace_back(DBAuthError::kDBAuthStaleBlockHeight);
+    }
+    else {
+      result.emplace_back(DBAuthError::kDBAuthSuccess);
+      result.back().auth_data() = std::move(*row);
+    }
+  }
+  if (ctx_.is_snapshot_read_stale(parent))
+    return {};
+  return result;
+}
+
+DBAuthResultBatch
 HogDbAuthRpc::authdb_get_auth_data_batch(BlockHeight height,
                                          const ContractAddressBatch &addresses)
 {
