@@ -68,8 +68,10 @@ protected:
   template<StringLiteral Method> void call_and_commit(auto... args)
   {
     auto handler = make_handler<Method>(args...);
-    ASSERT_TRUE(handler.root_invoke()().is_root_success());
-    ASSERT_EQ(handler.try_commit_transaction()(), ExecResult::ExecResultOK);
+    auto res = handler.root_invoke()();
+    ASSERT_TRUE(res.is_root_success());
+    auto commit_res = handler.try_commit_transaction()();
+    ASSERT_EQ(commit_res, ExecResult::ExecResultOK);
   }
 
   void initialize_fibonacci_caller()
@@ -95,7 +97,8 @@ TEST_F(CrossCallTests, LowGasCausesDeterministicRevert)
 
   auto handler = make_handler<u8"call_fibonacci">(uint32_t{20}, uint64_t{1000});
   // inner call OOG => caller using the non-try client hits unreachable
-  ASSERT_FALSE(handler.root_invoke()().is_root_success());
+  auto res = handler.root_invoke()();
+  ASSERT_FALSE(res.is_root_success());
 }
 
 TEST_F(CrossCallTests, LowOverallGasPropagates)
@@ -129,7 +132,8 @@ TEST_F(CrossCallTests, ExpectOutOfGas)
                                                            kChildGasLimits[i]);
     auto res = handler.root_invoke()();
     ASSERT_TRUE(res.is_root_success());
-    ASSERT_EQ(handler.try_commit_transaction()(), ExecResult::ExecResultOK);
+    auto commit_res = handler.try_commit_transaction()();
+    ASSERT_EQ(commit_res, ExecResult::ExecResultOK);
     ASSERT_GE(res.gas_consumed_, kChildGasLimits[i]);
     gas_consumed[i] = res.gas_consumed_;
   }

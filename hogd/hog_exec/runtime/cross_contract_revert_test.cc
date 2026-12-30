@@ -109,8 +109,10 @@ protected:
   void run_and_commit()
   {
     auto handler = make_handler(kA);
-    ASSERT_TRUE(handler.root_invoke()().is_root_success());
-    ASSERT_EQ(handler.try_commit_transaction()(), ExecResult::ExecResultOK);
+    auto res = handler.root_invoke()();
+    ASSERT_TRUE(res.is_root_success());
+    auto commit_res = handler.try_commit_transaction()();
+    ASSERT_EQ(commit_res, ExecResult::ExecResultOK);
     advance_block();
   }
 
