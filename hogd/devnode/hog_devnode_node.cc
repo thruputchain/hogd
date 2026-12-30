@@ -16,7 +16,6 @@
 #include <span>
 #include <string>
 #include <string_view>
-#include <sys/mman.h>
 #include <sys/socket.h>
 #include <system_error>
 #include <thread>
@@ -69,6 +68,7 @@
 #include "hogd/hog_mempool/scheduler.h"
 #include "hogd/hog_mempool/shared.h"
 #include "hogd/ramdb/constants.h"
+#include "hogd/ramdb/loglet.h"
 #include "hogd/storage_cost/storage_cost_model.h"
 #include "hogd/version.h"
 #include "hogd/xdr/indexer_payload_validation.h"
@@ -527,22 +527,6 @@ ramdb_reserve_failure_message(std::size_t ramdb_bytes, std::string_view detail)
   }
   message += ". Reduce capacity with --ramdb-bytes.";
   return message;
-}
-
-// Reports a ramdb capacity that this host cannot map. The C++ ramdb ends the
-// process when it cannot map its heap, so ask before opening it.
-std::expected<void, std::string>
-probe_ramdb_reservation(std::size_t ramdb_bytes)
-{
-  void *addr = mmap(nullptr, ramdb_bytes, PROT_READ | PROT_WRITE,
-                    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-  if (addr == MAP_FAILED) {
-    return std::unexpected(
-        ramdb_reserve_failure_message(ramdb_bytes,
-                                      Errno().error_code().message()));
-  }
-  CHECK_EQ(munmap(addr, ramdb_bytes), 0);
-  return {};
 }
 
 } // namespace
@@ -1098,8 +1082,9 @@ HogDevnodeNode::open_storage(
   RustRamdb::warn_if_unbounded_memory(storage_engine, ramdb_bytes);
 
   if (storage_engine == RamdbBackend::kCpp) {
-    if (auto reserved = probe_ramdb_reservation(ramdb_bytes); !reserved) {
-      return std::unexpected(std::move(reserved.error()));
+    if (auto reserved = LogletAllocator::probe(ramdb_bytes); !reserved) {
+      return std::unexpected(ramdb_reserve_failure_message(
+          ramdb_bytes, reserved.error().error_code().message()));
     }
   }
   HogDbStatus<RAMDB> ramdb =
