@@ -1631,9 +1631,8 @@ Scheduler::remove_from_scheduler(x23::span<const TransactionHash> tx_hashes)
           co_return num_removed_from_runqueue;
         }(&chunks[i], tx_hashes, accounts, *this));
   }
-  // Name the joined results instead of iterating over the co_await directly:
-  // GCC 15 miscompiles a co_await in a range-for initializer, whose
-  // temporaries C++23 keeps alive for the whole loop, and crashes on resume.
+  // GCC 15 miscompiles a co_await in a range-for initializer and crashes on
+  // resume.
   const std::vector<size_t> removed_per_chunk =
       co_await AsyncJoin::all(handles);
   size_t total_removed_from_runqueue = 0;
