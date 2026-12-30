@@ -261,7 +261,8 @@ private:
   public:
     explicit OpenHandlerGuard(DBContext &db) : db_(db)
     {
-      CHECK(db_.try_register_open_handler());
+      const bool registered = db_.try_register_open_handler();
+      CHECK(registered);
     }
     ~OpenHandlerGuard() { db_.unregister_open_handler(); }
     OpenHandlerGuard(OpenHandlerGuard const &) = delete;
