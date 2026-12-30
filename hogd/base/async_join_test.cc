@@ -1,13 +1,13 @@
 #include "hogd/base/async_join.h"
 
 #include <array>
-#include <atomic>
-#include <chrono>
+#include <atomic> // NOLINT(misc-include-cleaner)
+#include <chrono> // NOLINT(misc-include-cleaner)
 #include <gtest/gtest.h>
 #include <latch>
-#include <stdexcept>
-#include <string>
-#include <thread>
+#include <stdexcept> // NOLINT(misc-include-cleaner)
+#include <string>    // NOLINT(misc-include-cleaner)
+#include <thread>    // NOLINT(misc-include-cleaner)
 #include <vector>
 
 #include "hogd/base/coropoll.h"

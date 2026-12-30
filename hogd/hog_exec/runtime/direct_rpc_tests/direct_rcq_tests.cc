@@ -1,7 +1,7 @@
 #include <gtest/gtest.h>
 
 #include <cstdint>
-#include <exception>
+#include <exception> // NOLINT(misc-include-cleaner)
 #include <optional>
 #include <utility>
 #include <vector>

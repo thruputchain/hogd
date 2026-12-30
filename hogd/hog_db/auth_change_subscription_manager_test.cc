@@ -10,7 +10,7 @@
 #include "hogd/base/rpc_server.h"
 #include "hogd/base/types.h"
 #include "hogd/hog_db/auth_change_subscription_manager.h"
-#include "x23/serialize.h"
+#include "x23/serialize.h" // NOLINT(misc-include-cleaner)
 
 namespace hogd {
 namespace {

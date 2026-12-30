@@ -7,7 +7,7 @@
 #include <memory>
 #include <span>
 #include <string_view>
-#include <system_error>
+#include <system_error> // NOLINT(misc-include-cleaner)
 #include <tuple>
 #include <utility>
 

@@ -7,7 +7,7 @@
 #include <cstddef>
 #include <format>
 #include <limits>
-#include <new>
+#include <new> // NOLINT(misc-include-cleaner)
 #include <optional>
 #include <span>
 #include <string>
@@ -37,7 +37,7 @@
 #include "hogd/ramdb/db.h"
 #include "hogd/storage_cost/storage_cost_model.h"
 #include "retrocausal_queue.hh"
-#include "transaction.hh"
+#include "transaction.hh" // NOLINT(misc-include-cleaner)
 #include "types.hh"
 #include "x23/cleanup.h"
 #include "x23/vec.h"
@@ -184,7 +184,7 @@ make_rcq_context()
   return LockContext(test_dao(), 0, dummy_key, &kTestCostModel, nullptr);
 }
 
-inline LockContext
+[[maybe_unused]] inline LockContext
 make_replay_cache_context()
 {
   static ItemKey replay_key = make_replay_cache_item_key(make_address(0));

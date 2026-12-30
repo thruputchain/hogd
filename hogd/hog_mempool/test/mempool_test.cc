@@ -99,7 +99,7 @@
 #include "x23/async.h"
 #include "x23/cleanup.h"
 #include "x23/corosync.h"
-#include "x23/rpc_common.h"
+#include "x23/rpc_common.h" // NOLINT(misc-include-cleaner)
 #include "x23/serialize.h"
 #include "x23/tests/death_test.h"
 #include "x23/vec.h"
