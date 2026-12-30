@@ -1622,15 +1622,15 @@ MempoolCoordinatorRpc::abandon_block(const PendingBlock &cache)
 }
 
 x23::Async<MempoolCoordinatorRpc::JointCommitResult>
-MempoolCoordinatorRpc::commit_block(const PendingBlock &cache)
+MempoolCoordinatorRpc::commit_block(BlockID block_id,
+                                    const ConsensusValue &value)
 {
   JointCommitResult result;
   auto commit_db = [&]() -> x23::Async<void> {
-    result.db = co_await commit_snapshot(cache.block_id, cache.db_tip.value);
+    result.db = co_await commit_snapshot(block_id, value);
   };
   auto commit_event = [&]() -> x23::Async<void> {
-    result.event_commit =
-        co_await eventsched_commit_block(cache.block_id, cache.db_tip.value);
+    result.event_commit = co_await eventsched_commit_block(block_id, value);
   };
   std::array<x23::Async<void>, 2> commits{commit_db(), commit_event()};
   co_await AsyncJoin::all(commits);
@@ -2075,11 +2075,8 @@ MempoolCoordinatorRpc::schedulercoord_validate_block(
   });
   // The open validation gate keeps commits, and so [last_committed_block_],
   // still from here on.
-  while (!increment_num_validations_in_progress()) {
-    co_await wait_for_validation_gate_open();
-  }
-  // Every exit, including a throw, releases the gate; a leaked increment would
-  // leave [close_validation_gate()], and so every commit, waiting forever.
+  co_await enter_validation_gate();
+  // Release on every exit so a commit waiting for validators can advance.
   x23::Defer release_validation_gate(
       [this] { decrement_num_validations_in_progress(); });
   const BlockHeight committed_height =
@@ -2558,11 +2555,6 @@ MempoolCoordinatorRpc::schedulercoord_discard_block(BlockID block_id)
   }
 }
 
-// TODO(jhumphri): We could livelock in this method if we continue to receive
-// blocks to validate. We do not pause validations once
-// [schedulercoord_commit_block()] starts. If this becomes an issue (such as due
-// to a malicious node that keeps sending blocks to validate), we will need to
-// stop validations once a commit starts.
 x23::Async<SchedulerCommitOutcome>
 MempoolCoordinatorRpc::schedulercoord_commit_block(
     BlockID block_id, ConsensusValue expected_value)
@@ -2605,7 +2597,7 @@ MempoolCoordinatorRpc::schedulercoord_commit_block(
         remove_from_scheduler_size);
   };
 
-  if (!(co_await close_validation_gate())) {
+  if (!close_validation_gate()) {
     // This is a concurrent call to [close_validation_gate()], so there must be
     // another RPC that is already trying to commit the block.
     emit_commit_stats(CommitMetricsOutcome::kConcurrent,
@@ -2617,6 +2609,14 @@ MempoolCoordinatorRpc::schedulercoord_commit_block(
   // NOLINTNEXTLINE(bugprone-exception-escape)
   x23::Defer reopen_validation_gate(
       [this]() noexcept { open_validation_gate(); });
+
+  // Queue behind any active proposal before a successor can take its place.
+  x23::CoroGuard nominated_guard;
+  co_await nominated_guard(nominated_block_cache_lock_);
+  for (auto gate = validation_gate_.load(); gate.active != 0;
+       gate = validation_gate_.load()) {
+    co_await validation_gate_.wait(gate);
+  }
 
   // The tip committed again under the value it committed with is a retry of a
   // commit whose answer the coordinator did not see: it is done. The closed
@@ -2640,12 +2640,20 @@ MempoolCoordinatorRpc::schedulercoord_commit_block(
   size_t reenqueue_size = 0;
   size_t remove_from_scheduler_size = 0;
 
-  auto nominated_guard = std::make_shared<x23::CoroGuard>();
-  auto validated_guard = std::make_shared<x23::CoroGuard>();
-  auto commit_guard = std::make_shared<InstrumentedCoroGuard>(
+  x23::CoroGuard validated_guard;
+  co_await validated_guard(validated_block_cache_lock_);
+  if ((!nominated_block_cache_.block_id ||
+       nominated_block_cache_.block_id != block_id) &&
+      !validated_block_cache_.contains(block_id)) {
+    emit_commit_stats(CommitMetricsOutcome::kBlockNotFound,
+                      /*reenqueue_size=*/0, /*remove_from_scheduler_size=*/0);
+    co_return SchedulerCommitOutcome::SchedulerCommitBlockNotFound;
+  }
+
+  InstrumentedCoroGuard commit_guard(
       MempoolMetrics::instance().block_commit_lock_wait_seconds,
       MempoolMetrics::instance().block_commit_lock_hold_seconds);
-  auto native_token_age_guard = std::make_shared<x23::CoroGuard>();
+  x23::CoroGuard native_token_age_guard;
   x23::Dag commit_dag("schedulercoord_commit_block", default_threadpool());
   x23::DagCleanup fatal_commit_cleanup = commit_dag.cleanup(
       "fail internal commit error", [&]() -> x23::Async<void> {
@@ -2656,45 +2664,10 @@ MempoolCoordinatorRpc::schedulercoord_commit_block(
       });
   fatal_commit_cleanup.arm();
 
-  auto lock_nominated_node = commit_dag.async<void>(
-      "lock nominated block cache", [&, nominated_guard]() -> x23::Async<void> {
-        co_await (*nominated_guard)(nominated_block_cache_lock_);
-        co_return;
-      });
-
-  auto lock_validated_node = commit_dag.async<void>(
-      "lock validated block cache", [&, validated_guard]() -> x23::Async<void> {
-        co_await (*validated_guard)(validated_block_cache_lock_);
-        co_return;
-      });
-
-  auto check_block_node = commit_dag.async<void>(
-      "check block exists",
-      commit_dag.after(lock_nominated_node, lock_validated_node),
-      [&]() -> x23::Async<void> {
-        if ((!nominated_block_cache_.block_id ||
-             nominated_block_cache_.block_id != block_id) &&
-            !validated_block_cache_.contains(block_id)) {
-          emit_commit_stats(CommitMetricsOutcome::kBlockNotFound,
-                            /*reenqueue_size=*/0,
-                            /*remove_from_scheduler_size=*/0);
-          // A block with ID [block_id] was neither nominated nor validated, so
-          // it cannot be committed.
-          debug("schedulercoord_commit_block ret");
-          // This is a failure caused by an external user, not an internal
-          // commit failure.
-          fatal_commit_cleanup.disarm();
-          commit_dag.fail(x23::DagFailureKind::Cancelled, "check block exists");
-        }
-        co_return;
-      });
-
   auto lock_commit_node =
-      commit_dag.async<void>("lock commit", commit_dag.after(check_block_node),
-                             [&, commit_guard]() -> x23::Async<void> {
-                               co_await (*commit_guard)(commit_lock_);
-                               co_return;
-                             });
+      commit_dag.async<void>("lock commit", [&]() -> x23::Async<void> {
+        co_await commit_guard(commit_lock_);
+      });
 
   // We use [scheduler_->pending_native_token_age_update_lock_] to synchronize
   // native-token age updates with [MempoolDbRpc], which calls
@@ -2707,17 +2680,14 @@ MempoolCoordinatorRpc::schedulercoord_commit_block(
   // between scheduler groups for an account that no longer has any native
   // tokens.
   auto lock_native_token_age_node = commit_dag.async<void>(
-      "lock pending native-token age update",
-      commit_dag.after(check_block_node),
-      [&, native_token_age_guard]() -> x23::Async<void> {
-        co_await (*native_token_age_guard)(
+      "lock pending native-token age update", [&]() -> x23::Async<void> {
+        co_await native_token_age_guard(
             scheduler_->pending_native_token_age_update_lock_);
         co_return;
       });
 
   auto prepare_node = commit_dag.async<void>(
-      "prepare commit plan",
-      commit_dag.after(check_block_node, lock_commit_node),
+      "prepare commit plan", commit_dag.after(lock_commit_node),
       [&]() -> x23::Async<void> {
         commit_plan.abandon_block_ids.clear();
         if (nominated_block_cache_.block_id &&
@@ -2762,17 +2732,12 @@ MempoolCoordinatorRpc::schedulercoord_commit_block(
         if (invalid_consensus_value) {
           co_return JointCommitResult{};
         }
-        CHECK_PTR(commit_plan.committed_cache);
-        co_return co_await commit_block(*commit_plan.committed_cache);
+        // Only the checked value and id outlive the nomination cache.
+        co_return co_await commit_block(block_id, expected_value);
       });
 
-  // Size the committed block while the commit RPCs are in flight, so
-  // finalize only records it. Finalize must depend on this node: it clears
-  // [validated_block_cache_], which [committed_cache] may point into.
-  // [committed_cache->txs] is exactly the committed set in both branches: a
-  // nominated block's txs are compacted to the successful ones (its
-  // [tx_hashes] also holds nomination failures), and a validated block holds
-  // every tx of the block.
+  // The cache's compacted txs exclude failed nominations. Measure them
+  // before handing the cache to the next producer.
   auto measure_block_node =
       commit_dag.cpu<size_t>("measure committed block",
                              commit_dag.after(prepare_node), [&]() -> size_t {
@@ -2948,23 +2913,33 @@ MempoolCoordinatorRpc::schedulercoord_commit_block(
         co_return;
       });
 
-  // HogDb commit publishes transfer deltas, and MempoolDbRpc writes average
-  // native-token ages to DB after processing those deltas. Keep this lock held
-  // until the scheduler has applied pending native-token ages and DB commit is
-  // complete, matching the synchronization the pre-DAG code relied on.
-  auto release_native_token_age_node =
-      commit_dag.async<void>("release pending native-token age update",
-                             commit_dag.after(scheduler_update_node,
-                                              commit_block_node),
-                             [native_token_age_guard]() -> x23::Async<void> {
-                               (*native_token_age_guard).reset();
-                               co_return;
-                             });
+  auto advance_node = commit_dag.async<size_t>(
+      "advance scheduler for next proposal",
+      commit_dag.after(scheduler_update_node, measure_block_node),
+      [&]() -> x23::Async<size_t> {
+        if (invalid_consensus_value) {
+          co_return 0;
+        }
+        CHECK_PTR(commit_plan.committed_cache);
+        const size_t tx_count = commit_plan.committed_cache->txs.size();
+        last_committed_block_ = commit_plan.committed_cache->db_tip;
+        commit_plan.committed_cache = nullptr;
+        nominated_block_cache_.block_id = 0;
+        validated_block_cache_.clear();
+        co_await scheduler_->increment_current_block();
+
+        // The next proposal waits for this height's auth and transfers.
+        // Let both callbacks run during DB sync and event commit.
+        native_token_age_guard.reset();
+        commit_guard.reset();
+        nominated_guard.reset();
+        co_return tx_count;
+      });
 
   commit_dag.async<void>(
       "finalize commit",
-      commit_dag.after(release_native_token_age_node, abandon_snapshots_node,
-                       abandon_events_node, measure_block_node),
+      commit_dag.after(advance_node, abandon_snapshots_node,
+                       abandon_events_node, commit_block_node),
       [&]() -> x23::Async<void> {
         if (invalid_consensus_value) {
           co_return;
@@ -2972,21 +2947,6 @@ MempoolCoordinatorRpc::schedulercoord_commit_block(
         const JointCommitResult &joint_commit = commit_block_node.get();
         CHECK_EQ(joint_commit.db.result(), DbSchedResult::DbSchedResultOK);
         CHECK_EQ(joint_commit.event_commit, RPCError::kRPCNone);
-        // Do not publish the tip until both subsystems have committed it. Copy
-        // before clearing the caches because [committed_cache] may point into
-        // [validated_block_cache_].
-        CHECK_PTR(commit_plan.committed_cache);
-        last_committed_block_ = commit_plan.committed_cache->db_tip;
-        const size_t committed_tx_count =
-            commit_plan.committed_cache->txs.size();
-        // Be careful to not do [nominated_block_cache_ = {}]. We pre-allocate
-        // elements in the vectors in [nominated_block_cache_], so if we clear
-        // those vectors, we will experience segfaults because we will later
-        // attempt to read/write indices that do not exist.
-        nominated_block_cache_.block_id = 0;
-        validated_block_cache_.clear();
-
-        co_await scheduler_->increment_current_block();
         co_await Health::instance().set_current_block_height(
             last_committed_block_.value.proposal_header.block_height);
         MempoolMetrics::instance().current_block_height.record(
@@ -3002,12 +2962,11 @@ MempoolCoordinatorRpc::schedulercoord_commit_block(
                           remove_from_scheduler_size);
         debug("schedulercoord_commit_block ret");
         MempoolMetrics::instance().block_transactions.record(
-            static_cast<double>(committed_tx_count));
+            static_cast<double>(advance_node.get()));
         MempoolMetrics::instance().block_transaction_bytes.record(
             static_cast<double>(measure_block_node.get()));
-        // Read [last_commit_] only here, under [commit_lock_]: an attempt that
-        // reads it before closing the validation gate races the previous
-        // commit's write below, and only a commit has an interval to record.
+        // The validation gate serializes successful commits through
+        // publication.
         MempoolMetrics::instance().last_commit_interval_ms.record(
             std::chrono::duration_cast<std::chrono::milliseconds>(
                 commit_started_at - last_commit_)
@@ -3112,7 +3071,7 @@ MempoolCoordinatorRpc::auth_data_changed(
     co_return;
   }
 
-  // Held through re-verification; block production waits on the same lock.
+  // The producer waits for the auth watermark before scheduling.
   InstrumentedCoroGuard cg(
       MempoolMetrics::instance().auth_changed_commit_lock_wait_seconds,
       MempoolMetrics::instance().auth_changed_commit_lock_hold_seconds);

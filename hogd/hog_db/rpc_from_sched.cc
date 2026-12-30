@@ -19,6 +19,7 @@
 #include "storage_item.hh"
 
 #include "hogd/base/compiler.h"
+#include "hogd/base/coropoll.h"
 #include "hogd/base/network_config_params.h"
 #include "hogd/base/perthread_arc.h"
 #include "hogd/base/rpc_message_size.h"
@@ -32,6 +33,7 @@
 
 #include "hogd/base/log.h"
 #include "hogd/base/types.h"
+#include "hogd/base/worker_pool.h"
 #include "hogd/base/xdr_util.h" // IWYU pragma: keep
 #include "hogd/container/merkle/hex_array.h"
 #include "hogd/crypto/crypto.h"
@@ -201,19 +203,19 @@ HogDbSchedRpc::commit_block(BlockID id, ConsensusValue value,
     // CommitPublicationGuard invalidates sibling blocks), any apply, invariant,
     // tip-update, or sync failure leaves live memory diverged from durable disk
     // state. Fail-stop so readers cannot observe non-durable state.
-    HogDbStatus<void> ret = btx->get().commit();
+    // Subscribers can start work at this height while RAMDB is syncing.
+    auto publish_tip = [&] {
+      if (!ctx_.get_db().check_invariants()) {
+        panic("invariants check failed after applying block {}", id);
+      }
+      if (auto ret = ctx_.update_dbtip(id, std::move(value), db_hash); !ret) {
+        panic("failed to update DbTip after applying block {}: {}", id,
+              ret.error());
+      }
+    };
+    auto ret = btx->get().commit(WorkerPool::get_default_pool(), publish_tip);
     if (!ret) {
       panic("failed to apply block {} to RAMDB: {}", id, ret.error());
-    }
-
-    if (!ctx_.get_db().check_invariants()) {
-      panic("invariants check failed after applying block {}", id);
-    }
-
-    ret = ctx_.update_dbtip(id, std::move(value), db_hash);
-    if (!ret) {
-      panic("failed to update DbTip after applying block {}: {}", id,
-            ret.error());
     }
   }
 
@@ -268,6 +270,8 @@ HogDbSchedRpc::dbsched_create_snapshot(BlockID parent_id, BlockID new_id,
 x23::Async<DbBlockResult>
 HogDbSchedRpc::dbsched_commit_snapshot(BlockID id, ConsensusValue value)
 {
+  // Keep the RPC reader free to open the next snapshot during sync.
+  co_await default_threadpool().bg();
   if constexpr (is_debug_build()) {
     block_id_state_manager_.log_block_commit(id);
   }
