@@ -363,6 +363,7 @@ caller(rpc_client_t<SchedGateway1> &client, x23::ThreadPool &pool,
       }
       else {
         r.error = "submission rejected";
+        break;
       }
     }
     if (!r.error.empty())
