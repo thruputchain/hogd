@@ -33,8 +33,7 @@
 #include "hogd/base/os.h"
 #include "hogd/base/perthread.h"
 #include "hogd/base/types.h"
-#include "hogd/container/merkle/merkle_trie.h"
-#include "indexer_payload_validation.h"
+#include "hogd/xdr/events_hasher.h"
 #include "outbound_queue.hh"
 #include "rpc_types.hh"
 #include "transaction.hh"
@@ -106,13 +105,17 @@ EventBlockContext::EventBlockContext(std::string_view work_directory,
                                      BlockID block_id,
                                      ReusableEventBlockContextData data,
                                      x23::UniqueFd events_file)
-  : trie_(std::move(data.trie)), outbound_tree_(std::move(data.outbound_tree)),
+  : events_hasher_(std::move(data.events_hasher)),
+    outbound_tree_(std::move(data.outbound_tree)),
     work_directory_(work_directory), block_id_(block_id),
     buffers_(std::move(data.buffers)), events_file_(std::move(events_file))
 {
   CHECK(static_cast<bool>(events_file_));
-  trie_->clear();
   outbound_tree_->clear();
+  {
+    auto ul = events_hasher_.lock_threads();
+    events_hasher_.for_each(ul, [](EventsHasher &hasher) { hasher.reset(); });
+  }
   {
     auto ul = buffers_.lock_threads();
     buffers_.for_each(ul, [](detail::EventContext &ctx) {
@@ -125,7 +128,7 @@ EventBlockContext::EventBlockContext(std::string_view work_directory,
 ReusableEventBlockContextData
 EventBlockContext::extract_data()
 {
-  return ReusableEventBlockContextData(std::move(trie_),
+  return ReusableEventBlockContextData(std::move(events_hasher_),
                                        std::move(outbound_tree_),
                                        std::move(buffers_));
 }
@@ -139,53 +142,35 @@ EventBlockContext::add_event(const TxEventLog &event,
     return false;
   }
 
-  static PerThread<x23::Buf> serialize_buf;
-  const size_t event_xdr_size =
-      serialize_event_commitment_leaf(*serialize_buf, event,
-                                      body.nondeterministic_proposal_data);
-
-  auto data = std::as_bytes(std::span(*serialize_buf));
-  // The commitment leaf is key || value.
-  assert(data.size() >= 32);
-
-  auto key = data.subspan(0, 32);
-  auto value = data.subspan(32);
-
-  // WARNING: insert must happen BEFORE write_event.  write_event may hand off
-  // to a coroutine that waits, which can resume on a different thread. key and
-  // value are spans into the static PerThread serialize_buf for this thread --
-  // if we waited first, another coroutine on the original thread could
-  // overwrite serialize_buf, leaving key/value pointing at stale or freed
-  // memory.
-  CHECK(trie_->insert(key, value));
-
-  // Also before write_event: the caller's messages may not outlive this call's
-  // return. A message the block already has adds nothing to the tree.
-  for (const OutboundMessage &message : outbound) {
-    outbound_tree_->insert(message);
-  }
-
   // Stream the event log and its body to the events file as one pair. The pair
   // is what the indexer consumes and what restart promotion reads back, so this
   // one file is the block's whole durable record.
   //
   // Both halves go out in a single write_event() call. The staging buffer is
   // only ever flushed between calls, so a flushed chunk always holds whole
-  // pairs -- which is what keeps each body associated with its event even
-  // though chunks from different threads interleave in the file (#2826).
-  //
-  // The event half costs nothing to produce: serialize_buf already holds its
-  // canonical encoding. The body is encoded once, here, rather than again when
-  // the block closes.
+  // pairs, which is what keeps each body associated with its event even though
+  // chunks from different threads interleave in the file (#2826).
   static PerThread<x23::Buf> pair_buf;
   pair_buf->resize_uninitialized(0);
-  pair_buf->append_range(std::span(*serialize_buf).first(event_xdr_size));
-  auto status = x23::try_serialize_to(&*pair_buf, body);
+  auto status = x23::try_serialize_to(&*pair_buf, event, body);
   CHECK(status.has_value());
+
+  // The nondeterministic data is the body's last field, so the hashed parts are
+  // the two ends of the pair.
+  const std::span<const uint8_t> pair(*pair_buf);
+  events_hasher_->add(pair.first(x23::xdr_size(event)),
+                      pair.last(
+                          x23::xdr_size(body.nondeterministic_proposal_data)));
+
+  // Before write_event: the caller's messages may not outlive this call's
+  // return. A message the block already has adds nothing to the tree.
+  for (const OutboundMessage &message : outbound) {
+    outbound_tree_->insert(message);
+  }
 
   // write_event() copies pair_buf into this thread's staging buffer before it
   // returns, so pair_buf is free for reuse whichever arm comes back.
-  auto written = write_event(std::span(*pair_buf));
+  auto written = write_event(pair);
   if (written.has_value()) {
     return true;
   }
@@ -196,11 +181,15 @@ EventBlockContext::add_event(const TxEventLog &event,
   }(std::move(written));
 }
 
-SHA256Hash
-EventBlockContext::get_root_hash()
+EventsHash
+EventBlockContext::get_events_hash()
 {
-  trie_->generate_all_hashes(available_parallelism());
-  return trie_->get_root_hash();
+  EventsHasher total;
+  auto ul = events_hasher_.lock_threads();
+  events_hasher_.for_each(ul, [&total](const EventsHasher &partial) {
+    total += partial;
+  });
+  return total.digest();
 }
 
 OutboundHash
@@ -575,8 +564,6 @@ EventBlockContext::~EventBlockContext()
 {
   assert(state_ != BlockState::kActive);
   assert(pending_write_count_ == 0);
-
-  trie_.reset();
 }
 
 void

@@ -362,15 +362,14 @@ EventRPCContext::close_block(BlockID block_id, BlockHeight block_height)
     // Overlap the events-file drain with root-hash computation. Neither
     // depends on the other: await_all_executors_closed() has already returned
     // and add_event() refuses once the last executor handle is gone, so no
-    // further events can arrive and the trie and outbound tree are already
+    // further events can arrive and the events hash and outbound tree are
     // final. finish_file_write() is I/O bound (it flushes the residual
-    // per-thread buffers and fsyncs the events file) while the roots are
-    // CPU-bound parallel Merkle hashing.
+    // per-thread buffers and fsyncs the events file) while the hashes are CPU
+    // bound.
     //
     // The bg() hop is what makes the overlap real. x23::Async is eager, so
     // without it finish_file_write() would run inline on this thread through
-    // its fsync before get_root_hash() ever started -- which is what the
-    // straight-line version did.
+    // its fsync before get_events_hash() ever started.
     auto file_write = [](EventBlockContext &ctx) -> x23::Async<void> {
       auto *pool = x23::ThreadPool::get_thread_pool();
       if (pool == nullptr) {
@@ -387,7 +386,7 @@ EventRPCContext::close_block(BlockID block_id, BlockHeight block_height)
     std::exception_ptr hash_ex;
     try {
 #endif
-      roots.events_hash = context->get().get_root_hash();
+      roots.events_hash = context->get().get_events_hash();
       roots.outbound_hash = context->get().get_outbound_hash();
 #ifdef __cpp_exceptions
     } catch (...) {
