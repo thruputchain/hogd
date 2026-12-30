@@ -112,7 +112,8 @@ DBContext::DBContext(StorageCostModelXdr const &cost_model,
     return;
   }
 
-  CHECK(advance_new_block() == kTestFFIErrorCodeNone);
+  const TestFFIErrorCode advanced = advance_new_block();
+  CHECK(advanced == kTestFFIErrorCodeNone);
   initialized_ = true;
 }
 
