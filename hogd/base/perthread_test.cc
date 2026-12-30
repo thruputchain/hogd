@@ -104,7 +104,7 @@ struct FaultedValue {
 // thread had gone.
 TEST(PerThreadTest, FailedFirstTouchLeavesNoRegistration)
 {
-#if HOGD_SANITIZER_OWNS_OPERATOR_NEW
+#if HOGD_SANITIZER_OWNS_OPERATOR_NEW || !defined(__cpp_exceptions)
   GTEST_SKIP() << "faulting an allocation means replacing the global operator "
                   "new, which the sanitizer runtime already defines";
 #else

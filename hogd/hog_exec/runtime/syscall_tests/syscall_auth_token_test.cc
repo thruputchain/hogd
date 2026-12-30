@@ -1606,10 +1606,10 @@ std::optional<AuthTokenNode>
 decode_under_token_depth_bound(std::span<const uint8_t> bytes)
 {
   AuthTokenNode out;
-  try {
-    x23::deserialize(&out, x23::BufView{bytes}, size_t{kAuthTokenMaxDepth});
-  } catch (x23::XdrBadInput const &e) {
-    EXPECT_STREQ(e.what(), "x23::Deserializer: malformed or oversized XDR");
+  if (auto status = x23::try_deserialize(&out, x23::BufView{bytes},
+                                         size_t{kAuthTokenMaxDepth});
+      !status) {
+    EXPECT_EQ(status.error(), x23::XdrErrorCode::kMalformed);
     return std::nullopt;
   }
   return out;

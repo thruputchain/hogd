@@ -4,6 +4,8 @@
 #include <cstdlib>
 #include <new>
 
+#include "x23/vec.h"
+
 namespace {
 
 thread_local int t_allocation_failure_countdown = -1;
@@ -33,6 +35,13 @@ ScopedAllocationFailure::ScopedAllocationFailure(int allocations_before_failure)
   t_allocation_failure_countdown = allocations_before_failure;
 }
 
+// NOLINTNEXTLINE(readability-convert-member-functions-to-static)
+bool
+ScopedAllocationFailure::is_armed() const noexcept
+{
+  return t_allocation_failure_countdown >= 0;
+}
+
 ScopedAllocationFailure::~ScopedAllocationFailure()
 {
   t_allocation_failure_countdown = -1;
@@ -46,12 +55,12 @@ void *
 operator new(std::size_t size)
 {
   if (should_fail_allocation()) {
-    throw std::bad_alloc();
+    X23_THROW_OR_ABORT(std::bad_alloc());
   }
   if (void *ptr = std::malloc(size == 0 ? 1 : size)) {
     return ptr;
   }
-  throw std::bad_alloc();
+  X23_THROW_OR_ABORT(std::bad_alloc());
 }
 
 void *
@@ -65,14 +74,14 @@ void *
 operator new(std::size_t size, std::align_val_t alignment)
 {
   if (should_fail_allocation()) {
-    throw std::bad_alloc();
+    X23_THROW_OR_ABORT(std::bad_alloc());
   }
   const auto align = static_cast<std::size_t>(alignment);
   const std::size_t rounded = (size + align - 1) / align * align;
   if (void *ptr = std::aligned_alloc(align, rounded == 0 ? align : rounded)) {
     return ptr;
   }
-  throw std::bad_alloc();
+  X23_THROW_OR_ABORT(std::bad_alloc());
 }
 
 void *

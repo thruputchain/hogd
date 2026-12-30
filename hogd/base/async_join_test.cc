@@ -32,6 +32,7 @@ TEST(AsyncJoin, ReturnsResultsInOrder)
   EXPECT_EQ(AsyncJoin::all(calls)(), (std::vector<int>{1, 2}));
 }
 
+#ifdef __cpp_exceptions
 TEST(AsyncJoin, WaitsForRunningCallsBeforeRethrowingTheFirstException)
 {
   std::latch release(1);
@@ -62,6 +63,7 @@ TEST(AsyncJoin, WaitsForRunningCallsBeforeRethrowingTheFirstException)
   EXPECT_EQ(caught, "first");
   EXPECT_TRUE(finished);
 }
+#endif // __cpp_exceptions
 
 } // namespace
 } // namespace hogd
