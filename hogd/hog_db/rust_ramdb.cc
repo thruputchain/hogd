@@ -105,7 +105,6 @@ owned_bytes_to_span(RamdbOwnedBytes bytes)
 }
 
 extern "C" void
-// NOLINTNEXTLINE(bugprone-exception-escape)
 scan_trampoline(void *fn, const uint8_t *key_ptr, size_t key_len, uint8_t tag,
                 const uint8_t *val_ptr, size_t val_len) noexcept
 {
