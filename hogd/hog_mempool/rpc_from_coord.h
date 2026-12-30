@@ -526,7 +526,22 @@ private:
     x23::XdrVec<TransactionHash> result_tx_hashes;
     SignedTransactionHashBatch result_signed_tx_hashes;
     x23::XdrVec<NondeterministicProposalData> result_tx_nominations;
-    SchedulerProposalResult proposal_result;
+    SchedulerProposalResult proposal_result{
+        SchedulerProposalOutcome::SchedulerProposalError};
+
+    void clear_nomination()
+    {
+      block_id = 0;
+      proposal_result.outcome(SchedulerProposalOutcome::SchedulerProposalError);
+    }
+
+    // Move the finished reply out, keeping everything but the batch payloads,
+    // so the usual case does not copy a block-sized reply.
+    SchedulerProposalResult take_proposal_reply();
+
+    // The reply [take_proposal_reply] returned, byte for byte, with the
+    // payloads encoded again from the transactions kept for the commit.
+    SchedulerProposalResult rebuild_proposal_reply() const;
 
     x23::Vec<ExecResult> statuses =
         x23::Vec<ExecResult>(kMaxBlockSize, ExecResult::ExecResultSystemError);
@@ -541,6 +556,8 @@ private:
   };
 
   struct NominationTelemetry {
+    // A retry answered from the cached nomination; not a new nomination.
+    bool retry = false;
     bool succeeded = false;
     double duration = 0.0;
     size_t scheduled_tx_count = 0;

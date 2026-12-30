@@ -3996,9 +3996,9 @@ TEST_F(EventRpcTest, ReusedBlockIdWithLinkedTempDoesNotTruncatePublishedFile)
 
 TEST_F(EventRpcTest, EmptyBlocksShareOneEventsFileAcrossHeights)
 {
-  // Every empty block has the same event root, the hash of no events, so
-  // they all publish under one content-addressed name.  That name is therefore
-  // not one block's property: it has to survive until the last block holding it
+  // Every empty block has the same event root, the hash of no events, so they
+  // all publish under one content-addressed name.  That name is therefore not
+  // one block's property: it has to survive until the last block holding it
   // has settled, whatever order they close and commit in.
   EventRPCContext ctx(temp_dir());
   EventMempoolRpc rpc(ctx);

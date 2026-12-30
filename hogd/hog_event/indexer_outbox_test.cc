@@ -1222,11 +1222,11 @@ TEST_F(IndexerOutboxTest, CommittedPayloadXdrMatchesCrossLanguageGolden)
   // XDR and the fixture's events_hash and proposal_txs_hash, so it moves when
   // any of them does.
   constexpr size_t kExpectedByteLength = 624;
-  const SHA256Hash kExpectedDigest{0x0a, 0xdf, 0x93, 0xb4, 0x31, 0x62, 0x87,
-                                   0x8b, 0x95, 0x89, 0xc4, 0x8b, 0x2d, 0x5e,
-                                   0xe5, 0xcf, 0xea, 0x62, 0x8b, 0x84, 0x52,
-                                   0xdd, 0xcd, 0x7a, 0xa0, 0xda, 0xf6, 0xa7,
-                                   0x06, 0x7f, 0xba, 0x75};
+  const SHA256Hash kExpectedDigest{0x77, 0x18, 0x1c, 0x88, 0xb4, 0x96, 0xc3,
+                                   0x14, 0x12, 0xf5, 0xbb, 0x26, 0xda, 0x5a,
+                                   0xaa, 0x96, 0xa8, 0xb9, 0x35, 0xa7, 0xbc,
+                                   0x66, 0x25, 0xcc, 0xc7, 0xdc, 0x51, 0x9b,
+                                   0x9f, 0x15, 0x8a, 0xfb};
 
   EXPECT_EQ(encoded.size(), kExpectedByteLength);
   EXPECT_EQ(sha256(encoded), kExpectedDigest);
@@ -1910,7 +1910,7 @@ TEST_F(IndexerOutboxTest, EventRootBindsGasConsumed)
   EXPECT_NE(compute_indexer_outbox_event_root({changed_gas}, {body}), baseline);
 }
 
-// The definition of EventsHash in types.x, spelled out.
+// The definition of EventsHash, spelled out.
 TEST_F(IndexerOutboxTest, EventsHashIsTheDigestOfTheSummedElements)
 {
   const ProposedTransaction body_a = make_body(11);

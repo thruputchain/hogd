@@ -13,8 +13,9 @@
 
 namespace hogd {
 
-// Computes a block's EventsHash. Transactions may be added in any order, and
-// partial hashers summed.
+// Computes a block's EventsHash: the SHA-256 of an LtHash16 over an element
+// XDR(TxEventLog) || XDR(NondeterministicProposalData) for each transaction.
+// Transactions may be added in any order, and partial hashers summed.
 class EventsHasher {
 public:
   // Adds one transaction by its XDR(TxEventLog) and

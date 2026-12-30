@@ -8,11 +8,10 @@
 #include "event.hh"
 #include "indexer.hh"
 #include "types.hh"
-#include "x23/vec.h"
 
 namespace hogd {
 
-inline constexpr uint32_t kIndexerOutboxFormatVersion = 3;
+inline constexpr uint32_t kIndexerOutboxFormatVersion = 2;
 // x23's unchunked record marker has 31 payload-length bits. Keep this limit
 // local to the indexer replay path instead of narrowing unrelated bulk RPCs.
 inline constexpr size_t kIndexerRpcMaxMessageSize = kMaxEventsFileBytes;

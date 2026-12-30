@@ -7,7 +7,7 @@ allowed-tools: Bash
 # Bump thruput-go
 
 Propagate the latest `protocol` repo `main` up through thruput-go's nested
-submodules and push. `thruput-go` (a submodule of hogd) contains `protocol-go`,
+submodules, committing at each level. `thruput-go` (a submodule of hogd) contains `protocol-go`,
 which contains `protocol`, the SAME protocol repo hogd uses, nested two levels
 deep.
 
