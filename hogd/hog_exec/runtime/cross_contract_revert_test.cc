@@ -22,6 +22,7 @@
 #include "invoke_flag.hh"
 #include "syscall.hh"
 #include "syscall_error.hh"
+#include "transaction.hh"
 #include "types.hh"
 #include "x23/async.h"
 
