@@ -1,11 +1,11 @@
 #include <cstddef>
 #include <cstdint>
-#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <span>
 #include <string>
+#include <system_error>
 #include <vector>
 
 #include "hogd/hog_exec/runtime/rv32/artifact.h"
@@ -61,7 +61,7 @@ engine_diff_seed(const std::vector<uint32_t> &words, uint32_t run_cap_knob = 0,
 
 int
 main(int argc, char **argv)
-try {
+{
   if (argc != 2) {
     std::cerr << "usage: " << argv[0] << " <corpus-root>\n";
     return 2;
@@ -69,8 +69,15 @@ try {
   const std::filesystem::path root(argv[1]);
   const std::filesystem::path artifact_dir = root / "artifact";
   const std::filesystem::path engine_dir = root / "engine_diff";
-  std::filesystem::create_directories(artifact_dir);
-  std::filesystem::create_directories(engine_dir);
+  for (const std::filesystem::path &dir : {artifact_dir, engine_dir}) {
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    if (ec) {
+      std::cerr << "rv32_emit_seeds: cannot create " << dir << ": "
+                << ec.message() << "\n";
+      return 1;
+    }
+  }
 
   // Artifact seeds: one valid, plus two near-misses.
   const std::vector<uint8_t> valid_memory = {0};
@@ -118,10 +125,4 @@ try {
 
   std::cerr << "wrote seeds under " << root << "\n";
   return 0;
-} catch (const std::exception &e) {
-  std::cerr << "rv32_emit_seeds: " << e.what() << "\n";
-  return 1;
-} catch (...) {
-  std::cerr << "rv32_emit_seeds: unknown error\n";
-  return 1;
 }
