@@ -5,7 +5,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
-#include <exception>
 #include <expected>
 #include <fcntl.h>
 #include <filesystem>
@@ -20,7 +19,6 @@
 #include <sys/socket.h>
 #include <system_error>
 #include <thread>
-#include <type_traits>
 #include <utility>
 
 #include "auth_card.hh"
@@ -70,6 +68,7 @@
 #include "hogd/hog_mempool/scheduler.h"
 #include "hogd/hog_mempool/shared.h"
 #include "hogd/ramdb/constants.h"
+#include "hogd/ramdb/loglet.h"
 #include "hogd/storage_cost/storage_cost_model.h"
 #include "hogd/version.h"
 #include "hogd/xdr/indexer_payload_validation.h"
@@ -530,25 +529,6 @@ ramdb_reserve_failure_message(std::size_t ramdb_bytes, std::string_view detail)
   return message;
 }
 
-// run_ramdb_open translates the std::system_error that the Database
-// constructor throws when the ramdb arena mmap is refused (ENOMEM under the
-// kernel's overcommit accounting) into an actionable startup error. Other
-// system errors keep their own message.
-template<typename Fn>
-std::expected<std::invoke_result_t<Fn>, std::string>
-run_ramdb_open(std::size_t ramdb_bytes, Fn &&fn)
-{
-  try {
-    return fn();
-  } catch (const std::system_error &e) {
-    if (e.code() == std::errc::not_enough_memory) {
-      return std::unexpected(
-          ramdb_reserve_failure_message(ramdb_bytes, e.code().message()));
-    }
-    return std::unexpected<std::string>(e.what());
-  }
-}
-
 } // namespace
 
 HogDevnodeNode::HogDevnodeNode(
@@ -743,90 +723,75 @@ HogDevnodeNode::~HogDevnodeNode()
     prepare_for_failed_start();
     return;
   }
-  try {
-    // The controller borrows the event endpoint, failure cache, and IndexDB.
-    indexer_pull_controller_.reset();
-    // Shutdown is intentionally loud while this topology is still mirroring the
-    // fragile MempoolTestInfra lifecycle; unexpected exceptions here are bugs.
-    // Note: unlike prepare_for_failed_start(), we do not need to drain
-    // [mempool_auth_server_] here. [ctx_.reset()] below tears down the DB's
-    // auth-change subscription manager, whose destructor waits for in-flight
-    // [authdb_forward_key_changes_chunk] forwards -- and thus the downstream
-    // [auth_data_changed] callbacks -- to finish, before the member destructors
-    // tear down [mempool_coord_server_]. Draining the auth server here would
-    // instead close it while the subscription manager is still forwarding,
-    // surfacing spurious "input too short" RPC errors on shutdown.
-    // [sched_db_server_] sends RPCs to [db_scheduler_server_] (via the
-    // scheduler). Reset the scheduler pointer before destructing
-    // [db_scheduler_server_] so that [sched_db_server_] does not send an RPC to
-    // a stopped server.
-    sched_db_server_.impl()->reset_scheduler()();
-    // The scheduler sends RPCs to [db_scheduler_server_] in a detached
-    // coroutine. Shut it down before destroying [db_scheduler_server_], or the
-    // detached coroutine may send on an invalid file descriptor.
-    mempool_coord_server_.impl()->scheduler()->shut_down();
-    // This mirrors MempoolTestInfra's current shutdown assumption: the RPC
-    // servers do not yet have a coordinated clean-shutdown API, but executor
-    // shutdown is required so the [Executor] destructor does not block.
-    executor_.shut_down();
+  // The controller borrows the event endpoint, failure cache, and IndexDB.
+  indexer_pull_controller_.reset();
+  // Shutdown is intentionally loud while this topology is still mirroring the
+  // fragile MempoolTestInfra lifecycle; unexpected exceptions here are bugs.
+  // Note: unlike prepare_for_failed_start(), we do not need to drain
+  // [mempool_auth_server_] here. [ctx_.reset()] below tears down the DB's
+  // auth-change subscription manager, whose destructor waits for in-flight
+  // [authdb_forward_key_changes_chunk] forwards -- and thus the downstream
+  // [auth_data_changed] callbacks -- to finish, before the member destructors
+  // tear down [mempool_coord_server_]. Draining the auth server here would
+  // instead close it while the subscription manager is still forwarding,
+  // surfacing spurious "input too short" RPC errors on shutdown.
+  // [sched_db_server_] sends RPCs to [db_scheduler_server_] (via the
+  // scheduler). Reset the scheduler pointer before destructing
+  // [db_scheduler_server_] so that [sched_db_server_] does not send an RPC to
+  // a stopped server.
+  sched_db_server_.impl()->reset_scheduler()();
+  // The scheduler sends RPCs to [db_scheduler_server_] in a detached
+  // coroutine. Shut it down before destroying [db_scheduler_server_], or the
+  // detached coroutine may send on an invalid file descriptor.
+  mempool_coord_server_.impl()->scheduler()->shut_down();
+  // This mirrors MempoolTestInfra's current shutdown assumption: the RPC
+  // servers do not yet have a coordinated clean-shutdown API, but executor
+  // shutdown is required so the [Executor] destructor does not block.
+  executor_.shut_down();
 
-    view_gateway_server_->impl()->shut_down();
-    view_gateway_server_.reset();
-    db_gateway_server_.reset();
-    db_auth_server_.reset();
-    db_scheduler_server_.reset();
-    db_executor_server_.reset();
-    // [ctx_] holds a sched_db_client, so destroy it after the scheduler-facing
-    // database servers are gone.
-    ctx_.reset();
-  } catch (const std::exception &e) {
-    error("~HogDevnodeNode received exception: {}", e.what());
-    CHECK(false);
-  } catch (...) {
-    error("~HogDevnodeNode received exception");
-    CHECK(false);
-  }
+  view_gateway_server_->impl()->shut_down();
+  view_gateway_server_.reset();
+  db_gateway_server_.reset();
+  db_auth_server_.reset();
+  db_scheduler_server_.reset();
+  db_executor_server_.reset();
+  // [ctx_] holds a sched_db_client, so destroy it after the scheduler-facing
+  // database servers are gone.
+  ctx_.reset();
 }
 
 void
 HogDevnodeNode::prepare_for_failed_start() noexcept
 {
-  try {
-    indexer_pull_controller_.reset();
-    // This cleanup closes the auth server before member destruction reaches
-    // the coordinator. First stop callback admission and drain callbacks that
-    // already captured coordinator state; this also clears the coordinator's
-    // borrowed auth pointer before the server is destroyed. This is also safe
-    // when start failed before a callback was registered.
-    [](RpcServer<MempoolCoordinatorRpc> &mempool_coord_server)
-        -> x23::Async<void> {
-      co_await default_threadpool().bg();
-      co_await mempool_coord_server.impl()->disconnect_auth_callback();
-    }(mempool_coord_server_)();
-    mempool_auth_server_.reset();
-    // Mirror ~HogDevnodeNode's scheduler teardown. If start failed after the
-    // coordinator registered the scheduler (e.g. the post-genesis failure
-    // injection), the scheduler is running a detached coroutine that sends RPCs
-    // to [db_scheduler_server_]. The member destructors that run after this
-    // will tear down [db_scheduler_server_], so shut the scheduler down first
-    // or the detached coroutine may send on an invalid file descriptor. The
-    // scheduler is only registered once register_coordinator_with_mempool()
-    // has run, so skip this when start failed before then.
-    std::shared_ptr<Scheduler> scheduler =
-        mempool_coord_server_.impl()->scheduler();
-    if (scheduler != nullptr) {
-      sched_db_server_.impl()->reset_scheduler()();
-      scheduler->shut_down();
-    }
-    executor_.shut_down();
-    if (view_gateway_server_ != nullptr) {
-      view_gateway_server_->impl()->shut_down();
-    }
-  } catch (const std::exception &e) {
-    error("HogDevnodeNode failed-start cleanup received exception: {}",
-          e.what());
-  } catch (...) {
-    error("HogDevnodeNode failed-start cleanup received exception");
+  indexer_pull_controller_.reset();
+  // This cleanup closes the auth server before member destruction reaches
+  // the coordinator. First stop callback admission and drain callbacks that
+  // already captured coordinator state; this also clears the coordinator's
+  // borrowed auth pointer before the server is destroyed. This is also safe
+  // when start failed before a callback was registered.
+  [](RpcServer<MempoolCoordinatorRpc> &mempool_coord_server)
+      -> x23::Async<void> {
+    co_await default_threadpool().bg();
+    co_await mempool_coord_server.impl()->disconnect_auth_callback();
+  }(mempool_coord_server_)();
+  mempool_auth_server_.reset();
+  // Mirror ~HogDevnodeNode's scheduler teardown. If start failed after the
+  // coordinator registered the scheduler (e.g. the post-genesis failure
+  // injection), the scheduler is running a detached coroutine that sends RPCs
+  // to [db_scheduler_server_]. The member destructors that run after this
+  // will tear down [db_scheduler_server_], so shut the scheduler down first
+  // or the detached coroutine may send on an invalid file descriptor. The
+  // scheduler is only registered once register_coordinator_with_mempool()
+  // has run, so skip this when start failed before then.
+  std::shared_ptr<Scheduler> scheduler =
+      mempool_coord_server_.impl()->scheduler();
+  if (scheduler != nullptr) {
+    sched_db_server_.impl()->reset_scheduler()();
+    scheduler->shut_down();
+  }
+  executor_.shut_down();
+  if (view_gateway_server_ != nullptr) {
+    view_gateway_server_->impl()->shut_down();
   }
 }
 
@@ -1116,21 +1081,22 @@ HogDevnodeNode::open_storage(
   info("devnode storage engine: {}", RustRamdb::backend_name(storage_engine));
   RustRamdb::warn_if_unbounded_memory(storage_engine, ramdb_bytes);
 
-  std::expected<HogDbStatus<RAMDB>, std::string> ramdb =
-      run_ramdb_open(ramdb_bytes, [&] {
-        return RAMDB::open_writable(dirs.db.directory(), ramdb_bytes, 0,
-                                    kDiskLogFileThreshold, storage_engine);
-      });
-  if (!ramdb) {
-    return std::unexpected(std::move(ramdb.error()));
+  if (storage_engine == RamdbBackend::kCpp) {
+    if (auto reserved = LogletAllocator::probe(ramdb_bytes); !reserved) {
+      return std::unexpected(ramdb_reserve_failure_message(
+          ramdb_bytes, reserved.error().error_code().message()));
+    }
   }
-  if (!ramdb->has_value()) {
+  HogDbStatus<RAMDB> ramdb =
+      RAMDB::open_writable(dirs.db.directory(), ramdb_bytes, 0,
+                           kDiskLogFileThreshold, storage_engine);
+  if (!ramdb) {
     return std::unexpected(std::format("ramdb open failed for '{}': {}",
                                        dirs.db.directory(),
-                                       ramdb->error().error_code().message()));
+                                       ramdb.error().error_code().message()));
   }
 
-  HogDbDAO db(std::move(**ramdb));
+  HogDbDAO db(std::move(*ramdb));
   HogDbStatus<DbTip> recovered_tip = db.read_dbtip();
   if (!recovered_tip && recovered_tip.error().code() != HogDbCode::kNotFound) {
     return std::unexpected(std::format("failed to read recovered DbTip: {}",
