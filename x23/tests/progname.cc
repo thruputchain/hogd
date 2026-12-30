@@ -1,5 +1,6 @@
 #include <cstdlib>
 #include <filesystem>
+#include <latch>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -131,9 +132,13 @@ TEST_F(Progname, ConcurrentLazyInit)
 {
   // An empty argv0 clears both names, so the next calls recompute them.
   setprogpath("");
+  constexpr int kThreads = 8;
+  // Hold every worker until all are running, so the first calls compete.
+  std::latch start(kThreads);
   std::vector<std::thread> threads;
-  for (int i = 0; i < 8; ++i)
-    threads.emplace_back([i] {
+  for (int i = 0; i < kThreads; ++i)
+    threads.emplace_back([i, &start] {
+      start.arrive_and_wait();
       if (i % 2)
         EXPECT_FALSE(getprogpath().empty());
       else
