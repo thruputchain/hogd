@@ -155,7 +155,8 @@ struct TestEventAggregatorExecRpc {
   {
     TxEventLog event_log;
     auto status =
-        x23::try_deserialize(&event_log, x23::BufView(event.event_log));
+        x23::try_deserialize(&event_log, x23::BufView(event.pair.data(),
+                                                      event.event_log_length));
     CHECK(status.has_value());
     return event_aggregator_.emit_event(block_id, tx_id, std::move(event_log),
                                         outbound);

@@ -29,6 +29,9 @@ public:
   static EncodedTxEvent encode(const TxEventLog &event,
                                const ProposedTransaction &body);
 
+  // Whether the lengths in [encoded] fit its pair. Does not check the encoding.
+  static bool lengths_fit(const EncodedTxEvent &encoded);
+
   // The size of the events file that holds these batches.
   static size_t encoded_size(const TxEventLogBatch &event_logs,
                              const ProposedTransactionBatch &tx_bodies);

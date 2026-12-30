@@ -4,6 +4,7 @@
 #include <array>
 #include <atomic>
 #include <chrono> // IWYU pragma: keep
+#include <cstdint>
 #include <fcntl.h>
 #include <filesystem>
 #include <format>
@@ -1240,6 +1241,29 @@ TEST_F(EventRpcTest, BasicUsage)
                 EventPairCodec::encode(TxEventLog{}, ProposedTransaction{}),
                 {})(),
             RPCError::kRPCNone);
+  EXPECT_EQ(mempool_rpc.eventsched_abandon_block(1)(), RPCError::kRPCNone);
+}
+
+TEST_F(EventRpcTest, EmitRejectsLengthsThatDoNotFit)
+{
+  EventRPCContext ctx(temp_dir());
+  EventExecRpc exec_rpc(ctx);
+  EventMempoolRpc mempool_rpc(ctx);
+  ASSERT_EQ(mempool_rpc.eventsched_open_block(1)(), RPCError::kRPCNone);
+  ASSERT_EQ(exec_rpc.eventexecutor_open_block(1), RPCError::kRPCNone);
+
+  const ProposedTransaction body = make_body(1);
+  EncodedTxEvent past_end = EventPairCodec::encode(make_event(body, 1), body);
+  past_end.event_log_length =
+      past_end.pair.size() - past_end.nondeterministic_data_length + 1;
+  // The lengths' sum does not fit in 32 bits.
+  EncodedTxEvent wraps = past_end;
+  wraps.event_log_length = UINT32_MAX;
+  for (const EncodedTxEvent &invalid : {past_end, wraps}) {
+    EXPECT_EQ(exec_rpc.eventexecutor_emit_event(1, 1, invalid, {})(),
+              RPCError::kRPCUnrecoverable);
+  }
+  EXPECT_EQ(exec_rpc.eventexecutor_close_block(1), RPCError::kRPCNone);
   EXPECT_EQ(mempool_rpc.eventsched_abandon_block(1)(), RPCError::kRPCNone);
 }
 

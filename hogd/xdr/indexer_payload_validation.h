@@ -7,6 +7,7 @@
 
 #include "event.hh"
 #include "indexer.hh"
+#include "integration.hh"
 #include "types.hh"
 
 namespace hogd {
@@ -14,7 +15,7 @@ namespace hogd {
 inline constexpr uint32_t kIndexerOutboxFormatVersion = 2;
 // x23's unchunked record marker has 31 payload-length bits. Keep this limit
 // local to the indexer replay path instead of narrowing unrelated bulk RPCs.
-inline constexpr size_t kIndexerRpcMaxMessageSize = kMaxEventsFileBytes;
+inline constexpr size_t kIndexerRpcMaxMessageSize = kRPCRecordMaxBytes;
 template<typename T> using IndexerPayloadStatus = std::expected<T, std::string>;
 
 struct IndexerPayloadRoots {

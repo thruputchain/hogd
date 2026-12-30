@@ -141,7 +141,10 @@ EventBlockContext::add_event(const EncodedTxEvent &event,
     return false;
   }
 
-  events_hasher_->add(event.event_log, event.nondeterministic_data);
+  assert(EventPairCodec::lengths_fit(event));
+  const std::span<const uint8_t> pair(event.pair);
+  events_hasher_->add(pair.first(event.event_log_length),
+                      pair.last(event.nondeterministic_data_length));
 
   // Before write_event: the caller's messages may not outlive this call's
   // return. A message the block already has adds nothing to the tree.
@@ -159,7 +162,7 @@ EventBlockContext::add_event(const EncodedTxEvent &event,
   //
   // write_event() copies the pair into this thread's staging buffer before it
   // returns, so the caller may free it whichever arm comes back.
-  auto written = write_event(event);
+  auto written = write_event(pair);
   if (written.has_value()) {
     return true;
   }
@@ -349,18 +352,15 @@ EventBlockContext::flush_buffer_async(std::vector<uint8_t> buf)
 }
 
 x23::MaybeAsync<void>
-EventBlockContext::write_event(const EncodedTxEvent &event)
+EventBlockContext::write_event(std::span<const uint8_t> data)
 {
-  // This part never waits: nothing here can resume on another thread.
-  for (const x23::BufView &piece :
-       {x23::BufView(event.event_log), x23::BufView(event.signed_tx),
-        x23::BufView(event.nondeterministic_data)}) {
+  // This part never waits, so it may use data, which can point at PerThread
+  // storage: nothing here can resume on another thread.
 #if __cpp_lib_containers_ranges >= 202202L
-    buffers_->buf.append_range(piece);
+  buffers_->buf.append_range(data);
 #else
-    buffers_->buf.insert(buffers_->buf.end(), piece.begin(), piece.end());
+  buffers_->buf.insert(buffers_->buf.end(), data.begin(), data.end());
 #endif
-  }
   buffers_->event_count++;
 
   if (buffers_->buf.size() < kBufferThreshold) {

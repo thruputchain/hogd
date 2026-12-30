@@ -217,8 +217,8 @@ public:
   // was not called). Events must only be emitted while an executor handle is
   // held.
   //
-  // [event] goes to the events file as it is. Its nondeterministic proposal
-  // data, but not its signed transaction, is hashed into the events hash.
+  // [event]'s lengths must fit its pair, which goes to the events file as it
+  // is.
   //
   // [outbound] is the transaction's outbound messages, for the block's
   // outbound tree, which finish_file() writes beside the events file.
@@ -278,10 +278,10 @@ public:
   bool closing() { return closing_.load(std::memory_order_acquire); }
 
 private:
-  // Appends [event] to this thread's staging buffer. Comes back in the value
+  // Appends [data] to this thread's staging buffer. Comes back in the value
   // arm unless the buffer reached kBufferThreshold, in which case the full
   // buffer has already been taken from the slot and the Async arm flushes it.
-  x23::MaybeAsync<void> write_event(const EncodedTxEvent &event);
+  x23::MaybeAsync<void> write_event(std::span<const uint8_t> data);
   x23::Async<void> flush_full_buffer(std::vector<uint8_t> buf);
 
   // Flush the current thread's buffer to the file.
