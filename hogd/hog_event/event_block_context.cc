@@ -352,7 +352,7 @@ x23::MaybeAsync<void>
 EventBlockContext::write_event(const EncodedTxEvent &event)
 {
   // This part never waits: nothing here can resume on another thread.
-  for (const x23::BufView piece :
+  for (const x23::BufView &piece :
        {x23::BufView(event.event_log), x23::BufView(event.signed_tx),
         x23::BufView(event.nondeterministic_data)}) {
 #if __cpp_lib_containers_ranges >= 202202L
