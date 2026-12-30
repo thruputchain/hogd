@@ -12,6 +12,7 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <future>
 #include <ios>
 #include <latch>
 #include <memory>
@@ -368,6 +369,18 @@ TEST_P(CommitSyncBoundaryTest, PausedSyncServesPublishedHeightAndLiveRows)
     ASSERT_EQ(ages[0].result(), DbSchedResult::DbSchedResultOK);
     EXPECT_EQ(ages[0].native_token_age().address, funded_in_b1);
 
+    // An age write queued behind sync must return control to the RPC reader
+    // immediately, while the row stays unchanged until sync completes.
+    auto updated = ages[0].native_token_age();
+    ++updated.average_ages[kNativeTokenAgeGroupToSchedule];
+    auto writer = std::async(std::launch::async, [&] {
+      return h.sched->dbsched_write_native_token_ages(
+          NativeTokenAgeBatch{updated});
+    });
+    EXPECT_EQ(writer.wait_for(std::chrono::seconds(5)),
+              std::future_status::ready);
+    EXPECT_EQ(h.sched->dbsched_get_native_token_ages(new_age_addrs), ages);
+
     const BlockID block2_id = 102;
     auto create_b2 = h.sched->dbsched_create_snapshot(
         block1_id, block2_id,
@@ -375,11 +388,17 @@ TEST_P(CommitSyncBoundaryTest, PausedSyncServesPublishedHeightAndLiveRows)
     EXPECT_EQ(create_b2, DbSchedResult::DbSchedResultOK);
     EXPECT_EQ(h.sched->dbsched_abandon_snapshot(block2_id),
               DbSchedResult::DbSchedResultOK);
+
+    sync_released = true;
+    release_sync.count_down();
+    committer.join();
+    EXPECT_EQ(writer.get()(), DbSchedResult::DbSchedResultOK);
+    const auto after = h.sched->dbsched_get_native_token_ages(new_age_addrs);
+    ASSERT_EQ(after.size(), 1U);
+    ASSERT_EQ(after[0].result(), DbSchedResult::DbSchedResultOK);
+    EXPECT_EQ(after[0].native_token_age(), updated);
   }
 
-  sync_released = true;
-  release_sync.count_down();
-  committer.join();
   EXPECT_EQ(commit_res.result(), DbSchedResult::DbSchedResultOK);
 }
 
@@ -461,7 +480,7 @@ TEST_P(CommitSyncBoundaryTest, UnsyncedAgeWritesVisibleImmediatelyWithoutCommit)
     CommitHarness h(GetParam());
     h.commit_genesis(addr, 1000);
     EXPECT_EQ(h.sched->dbsched_write_native_token_ages(
-                  NativeTokenAgeBatch{updated}),
+                  NativeTokenAgeBatch{updated})(),
               DbSchedResult::DbSchedResultOK);
 
     auto ages =
@@ -495,7 +514,7 @@ TEST_P(CommitSyncBoundaryTest, UnsyncedAgeWritesVisibleImmediatelyWithoutCommit)
     CommitHarness h(GetParam());
     h.commit_genesis(addr, 1000);
     EXPECT_EQ(h.sched->dbsched_write_native_token_ages(
-                  NativeTokenAgeBatch{updated}),
+                  NativeTokenAgeBatch{updated})(),
               DbSchedResult::DbSchedResultOK);
     const BlockID block1_id = h.prepare_block1(addr, 1500);
     auto commit_res =
