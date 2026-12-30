@@ -6,7 +6,6 @@
 #include <cstdlib>
 #include <memory>
 #include <optional>
-#include <stdexcept>
 
 #include "auth_rpc.hh"
 #include "contract.hh"
@@ -20,6 +19,7 @@
 #include "hogd/hog_exec/runtime/item/storage_snapshot_cache.h"
 #include "hogd/hog_exec/runtime/test_util/hog_db_wrapper.h"
 #include "hogd/hog_exec/runtime/test_util/test_event_aggregator.h"
+#include "hogd/test_ffi/test_bindings.h"
 #include "network_config.hh"
 #include "rpc_types.hh"
 #include "storage_cost.hh"
@@ -30,14 +30,6 @@
 #include "x23/vec.h"
 
 namespace hogd {
-
-// A block was advanced with a timepoint earlier than the block it follows.
-// Its own type so the FFI layer can report a caller's bad argument as one,
-// rather than folding it in with the internal failures advancing can hit.
-class BackwardsTimepointError : public std::runtime_error {
-public:
-  using std::runtime_error::runtime_error;
-};
 
 // Database-related context for the test environment.
 // Provides appropriate methods for manipulating the evolution
@@ -57,6 +49,10 @@ public:
             Contract const &genesis_root_contract,
             NetworkConfig const &network_config);
 
+  // False if the database rejected the genesis configuration. Only
+  // destruction is valid then.
+  bool is_initialized() const { return initialized_; }
+
   // Height is the tip's plus one, read off the tip rather than a block id.
   // The timepoint is whatever the advance that opened this block was given;
   // unlike the height it is not derivable from the chain.
@@ -70,13 +66,13 @@ public:
   // expiry, vesting, rate limits.
   //
   // A block may not be older than the one it follows: a timepoint earlier
-  // than the open block's throws BackwardsTimepointError and advances
+  // than the open block's returns kTestFFIErrorCodeInvalidArgument and advances
   // nothing, so a refused advance leaves the DB exactly as it was. Equal is
   // allowed -- two blocks sharing a nanosecond is implausible rather than
   // incoherent. The wall clock is checked the same way as a pinned value; it
   // is not normally capable of going backwards, and quietly clamping it would
   // hide the clock stepping under a running test.
-  void advance_new_block(
+  [[nodiscard]] TestFFIErrorCode advance_new_block(
       BlockExecutionMode mode = BlockExecutionMode::kBlockExecutionModeProposal,
       std::optional<TimePoint> block_timepoint = std::nullopt);
 
@@ -155,8 +151,7 @@ public:
   // Scoped borrow for an entry point that touches DB state without owning a
   // handler: a snapshot read, a setup_* write (a base-DB put() must not overlap
   // the sync() an advance commits with), or a handler open ahead of its guard.
-  // Non-throwing, so a noexcept FFI entry point can turn a refusal into a
-  // structured error.
+  // An FFI entry point can turn a refusal into a structured error.
   class Borrow {
   public:
     explicit Borrow(DBContext &db)
@@ -245,7 +240,7 @@ public:
     return dbtip->network_config;
   }
 
-  std::optional<WireStorageItem>
+  SystemStatus<std::optional<WireStorageItem>>
   get_snapshot_item(AddressAndKey const &addrkey);
 
   AuthErrorCode run_auth_checks(SignedTransaction const &tx)
@@ -306,6 +301,7 @@ private:
   RpcServer<AuthDBRpc> auth_db_server_;
 
   db_sched_client_t db_sched_client_;
+  bool initialized_ = false;
 
   TestEventAggregator event_server_;
   TestEventAggregatorExecServer event_exec_server_ =

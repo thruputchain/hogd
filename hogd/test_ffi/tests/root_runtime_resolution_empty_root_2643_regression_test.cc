@@ -3,7 +3,7 @@
 //
 // SystemCallHandler::root_invoke() moves the root invocation out of
 // root_invocation_ before resolving the target runtime. If runtime creation
-// throws after that point but before any frame starts, the FFI wrapper returns
+// fails after that point but before any frame starts, the FFI wrapper returns
 // a structured error while leaving the handler live and last_frame_finished_
 // false. A second root_invoke() must also be rejected with a structured error
 // rather than reaching the core CHECK(root_invocation_.has_value()).
@@ -11,7 +11,6 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
-#include <new>
 #include <utility>
 
 #include <gtest/gtest.h>
@@ -54,10 +53,10 @@ make_mock_root_transaction(ContractAddress const &deployment_addr)
   };
 }
 
-// A runtime context that throws std::bad_alloc the first time it resolves a
-// mock-test runtime, modeling an allocation failure at the MockRuntime
-// construction point after contract lookup has already succeeded.
-class RuntimeResolutionThrowingMockRuntimeContext final
+// A runtime context that fails the first time it resolves a mock-test runtime,
+// at the MockRuntime construction point after contract lookup has already
+// succeeded.
+class RuntimeResolutionFailingMockRuntimeContext final
   : public MockRuntimeContext {
 public:
   using MockRuntimeContext::MockRuntimeContext;
@@ -66,7 +65,7 @@ public:
   make_new_runtime(DeployedContract const &deployed_contract,
                    SystemCallHandler *syscall_handler) const override
   {
-    if (throw_after_mock_lookup_ &&
+    if (fail_after_mock_lookup_ &&
         deployed_contract.hash.contract_type == ContractType::kMockTest) {
       auto contract = co_await syscall_handler->resolve_contract(
           deployed_contract.hash.hash);
@@ -77,20 +76,20 @@ public:
           contract.value()->contract_type() != ContractType::kMockTest) {
         co_return SystemError{SystemErrorCode::Unrecoverable};
       }
-      throw_after_mock_lookup_ = false;
-      throw std::bad_alloc();
+      fail_after_mock_lookup_ = false;
+      co_return SystemError{SystemErrorCode::Unrecoverable};
     }
     co_return co_await MockRuntimeContext::make_new_runtime(deployed_contract,
                                                             syscall_handler);
   }
 
-  void throw_after_mock_lookup_once() { throw_after_mock_lookup_ = true; }
+  void fail_after_mock_lookup_once() { fail_after_mock_lookup_ = true; }
 
 private:
   // Fault-injection latch, not logical state: make_new_runtime() is const on
   // RuntimeContext (a shared sub-context must not mutate through it), and this
-  // test-only context arms itself for exactly one throw.
-  mutable bool throw_after_mock_lookup_ = false;
+  // test-only context arms itself for exactly one failure.
+  mutable bool fail_after_mock_lookup_ = false;
 };
 
 } // namespace
@@ -103,7 +102,7 @@ TEST(TestBindingsTest,
   x23::Defer free_db_defer([db] { free_db(db); });
 
   auto runtime_context =
-      std::make_shared<RuntimeResolutionThrowingMockRuntimeContext>(
+      std::make_shared<RuntimeResolutionFailingMockRuntimeContext>(
           make_hog_exec_context());
   std::shared_ptr<MockRuntimeContext> runtime_context_handle = runtime_context;
   auto *rc = &runtime_context_handle;
@@ -132,7 +131,7 @@ TEST(TestBindingsTest,
   x23::Defer close_faulted(
       [syscall_handler] { close_syscall_handler(syscall_handler); });
 
-  runtime_context->throw_after_mock_lookup_once();
+  runtime_context->fail_after_mock_lookup_once();
   auto first = root_invoke(syscall_handler, 0);
   EXPECT_EQ(first.ffi_error_code, kTestFFIErrorCodeUnrecoverableError);
   EXPECT_EQ(first.serialized_output.data, nullptr);
