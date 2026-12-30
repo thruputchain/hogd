@@ -26,7 +26,6 @@
 #include <rocksdb/compression_type.h>
 #include <rocksdb/filter_policy.h>
 // NOLINTNEXTLINE(misc-header-include-cycle)
-#include <rocksdb/db.h>
 #include <rocksdb/env.h>
 #include <rocksdb/iterator.h>
 #include <rocksdb/options.h>
@@ -53,6 +52,7 @@
 #include "hogd/crypto/crypto.h"
 #include "hogd/hog_indexer/event_cursor.h"
 #include "hogd/hog_indexer/key_format.h"
+#include "hogd/hog_indexer/rocks_db.h"
 #include "hogd/hog_indexer/status.h"
 #include "hogd/hog_indexer/topic_layout.h"
 #include "hogd/xdr/indexer_payload_validation.h"
@@ -154,7 +154,7 @@ make_tx_value(x23::Buf &value_out, BlockHeight block_height,
 // Helper function to create a tx_index SST file chunk
 IndexerStatus<bool>
 create_tx_index_sst_chunk(
-    rocksdb::DB * /*db*/, rocksdb::ColumnFamilyHandle *tx_cf_handle,
+    RocksDb * /*db*/, rocksdb::ColumnFamilyHandle *tx_cf_handle,
     BlockHeight block_height, std::span<const TxEventLog> events_chunk,
     std::span<const ProposedTransaction> bodies_chunk,
     const std::string &sst_path, const rocksdb::Options &sst_options,
@@ -224,7 +224,7 @@ create_tx_index_sst_chunk(
 // Helper function to create a contract_index SST file chunk
 IndexerStatus<bool>
 create_contract_index_sst_chunk(
-    rocksdb::DB * /*db*/, rocksdb::ColumnFamilyHandle *contract_cf_handle,
+    RocksDb * /*db*/, rocksdb::ColumnFamilyHandle *contract_cf_handle,
     BlockHeight block_height, std::span<const TxEventLog> events_chunk,
     std::span<const ProposedTransaction> bodies_chunk,
     const std::string &sst_path, const rocksdb::Options &sst_options,
@@ -432,25 +432,25 @@ apply_gap(BlockHeight expected_height)
 }
 
 IndexerStatus<bool>
-column_family_has_rows(rocksdb::DB *db, rocksdb::ColumnFamilyHandle *handle)
+column_family_has_rows(RocksDb *db, rocksdb::ColumnFamilyHandle *handle)
 {
-  std::unique_ptr<rocksdb::Iterator> iterator(
-      db->NewIterator(rocksdb::ReadOptions(), handle));
+  std::unique_ptr<rocksdb::Iterator> iterator =
+      db->NewIterator(rocksdb::ReadOptions(), handle);
   iterator->SeekToFirst();
   if (!iterator->status().ok()) {
-    error("failed to inspect indexer column family {}: {}", handle->GetName(),
-          iterator->status().ToString());
+    error("failed to inspect indexer column family {}: {}",
+          RocksDb::GetColumnFamilyName(*handle), iterator->status().ToString());
     return IndexerError(IndexerErrorCode::kInternal);
   }
   return iterator->Valid();
 }
 
 IndexerStatus<bool>
-column_family_has_prefix(rocksdb::DB *db, rocksdb::ColumnFamilyHandle *handle,
+column_family_has_prefix(RocksDb *db, rocksdb::ColumnFamilyHandle *handle,
                          std::string_view prefix)
 {
-  std::unique_ptr<rocksdb::Iterator> iterator(
-      db->NewIterator(rocksdb::ReadOptions(), handle));
+  std::unique_ptr<rocksdb::Iterator> iterator =
+      db->NewIterator(rocksdb::ReadOptions(), handle);
   iterator->Seek(rocksdb::Slice(prefix.data(), prefix.size()));
   if (!iterator->status().ok()) {
     error("failed to inspect indexer metadata prefix: {}",
@@ -464,7 +464,7 @@ column_family_has_prefix(rocksdb::DB *db, rocksdb::ColumnFamilyHandle *handle,
 } // namespace
 
 void
-RocksDBDeleter::operator()(rocksdb::DB *db) const
+RocksDBDeleter::operator()(RocksDb *db) const
 {
   delete db;
 }
@@ -505,8 +505,8 @@ IndexDB::make_new(const std::filesystem::path &path,
   check_options.create_if_missing = false;
   std::vector<std::string> existing_column_families;
   rocksdb::Status list_status =
-      rocksdb::DB::ListColumnFamilies(check_options, path.string(),
-                                      &existing_column_families);
+      RocksDb::ListColumnFamilies(check_options, path.string(),
+                                  &existing_column_families);
 
   if (list_status.ok()) {
     // Database already exists
@@ -526,14 +526,14 @@ IndexDB::make_new(const std::filesystem::path &path,
   auto options = indexer_options(compression_algorithm);
   options.create_if_missing = true;
 
-  rocksdb::DB *db_ptr = nullptr;
+  std::unique_ptr<RocksDb> db_ptr;
 
   info("Making new indexer database at '{}'\nRocksDB build config: {}",
        path.string(), get_build_config());
 
   // First, open the database with just the default column family
   // This creates the database
-  rocksdb::Status status = rocksdb::DB::Open(options, path.string(), &db_ptr);
+  rocksdb::Status status = RocksDb::Open(options, path.string(), &db_ptr);
 
   if (!status.ok()) {
     error("Failed to create database: {} ", status.ToString());
@@ -550,7 +550,6 @@ IndexDB::make_new(const std::filesystem::path &path,
                                       &tx_cf);
   if (!status.ok()) {
     error("Failed to create tx_index column family: {} ", status.ToString());
-    delete db_ptr;
     return IndexerError(IndexerErrorCode::kInternal);
   }
 
@@ -562,11 +561,10 @@ IndexDB::make_new(const std::filesystem::path &path,
     error("Failed to create contract_index column family: {} ",
           status.ToString());
     db_ptr->DestroyColumnFamilyHandle(tx_cf);
-    delete db_ptr;
     return IndexerError(IndexerErrorCode::kInternal);
   }
 
-  return IndexDB(db_ptr, tx_cf, contract_cf);
+  return IndexDB(db_ptr.release(), tx_cf, contract_cf);
 }
 
 IndexerStatus<IndexDB>
@@ -583,8 +581,7 @@ IndexDB::open(const std::filesystem::path &path,
   // List existing column families
   std::vector<std::string> column_family_names;
   rocksdb::Status status =
-      rocksdb::DB::ListColumnFamilies(options, path.string(),
-                                      &column_family_names);
+      RocksDb::ListColumnFamilies(options, path.string(), &column_family_names);
 
   if (!status.ok()) {
     error("Failed to list column families: {} ", status.ToString());
@@ -596,20 +593,21 @@ IndexDB::open(const std::filesystem::path &path,
   }
 
   // Open all column families
-  std::vector<rocksdb::ColumnFamilyDescriptor> column_families;
+  std::vector<RocksDb::ColumnFamily> column_families;
   column_families.reserve(column_family_names.size());
   for (const auto &name : column_family_names) {
-    column_families.emplace_back(name, rocksdb::ColumnFamilyOptions(options));
+    column_families.push_back(
+        {.name = name, .options = rocksdb::ColumnFamilyOptions(options)});
   }
 
   std::vector<rocksdb::ColumnFamilyHandle *> handles;
-  rocksdb::DB *db_ptr = nullptr;
+  std::unique_ptr<RocksDb> db_ptr;
 
   info("Opening indexer database at '{}'\nRocksDB build config: {}",
        path.string(), get_build_config());
 
-  status = rocksdb::DB::Open(options, path.string(), column_families, &handles,
-                             &db_ptr);
+  status =
+      RocksDb::Open(options, path.string(), column_families, &handles, &db_ptr);
 
   if (!status.ok()) {
     error("Failed to open database: {} ", status.ToString());
@@ -639,11 +637,10 @@ IndexDB::open(const std::filesystem::path &path,
 
   if (tx_cf == nullptr || contract_cf == nullptr) {
     error("Missing required column families");
-    delete db_ptr;
     return IndexerError(IndexerErrorCode::kInternal);
   }
 
-  IndexDB idx(db_ptr, tx_cf, contract_cf);
+  IndexDB idx(db_ptr.release(), tx_cf, contract_cf);
   auto initialized = idx.initialize_progress_from_db();
   if (!initialized) {
     return initialized.error();
@@ -1566,32 +1563,32 @@ IndexDB::log_stats() const
   }
 
   uint64_t value;
-  if (db_->GetAggregatedIntProperty(rocksdb::DB::Properties::kTotalSstFilesSize,
+  if (db_->GetAggregatedIntProperty(RocksDb::Properties::kTotalSstFilesSize,
                                     &value)) {
     info("RocksDB total SST files size: {} bytes ({:.2f} MB)", value,
          value / (1024.0 * 1024.0));
   }
-  if (db_->GetAggregatedIntProperty(rocksdb::DB::Properties::kLiveSstFilesSize,
+  if (db_->GetAggregatedIntProperty(RocksDb::Properties::kLiveSstFilesSize,
                                     &value)) {
     info("RocksDB live SST files size: {} bytes ({:.2f} MB)", value,
          value / (1024.0 * 1024.0));
   }
-  if (db_->GetAggregatedIntProperty(rocksdb::DB::Properties::kSizeAllMemTables,
+  if (db_->GetAggregatedIntProperty(RocksDb::Properties::kSizeAllMemTables,
                                     &value)) {
     info("RocksDB total memtable size: {} bytes ({:.2f} MB)", value,
          value / (1024.0 * 1024.0));
   }
-  if (db_->GetAggregatedIntProperty(
-          rocksdb::DB::Properties::kCurSizeAllMemTables, &value)) {
+  if (db_->GetAggregatedIntProperty(RocksDb::Properties::kCurSizeAllMemTables,
+                                    &value)) {
     info("RocksDB unflushed memtable size: {} bytes ({:.2f} MB)", value,
          value / (1024.0 * 1024.0));
   }
   if (db_->GetAggregatedIntProperty(
-          rocksdb::DB::Properties::kEstimateTableReadersMem, &value)) {
+          RocksDb::Properties::kEstimateTableReadersMem, &value)) {
     info("RocksDB table readers memory: {} bytes ({:.2f} MB)", value,
          value / (1024.0 * 1024.0));
   }
-  if (db_->GetAggregatedIntProperty(rocksdb::DB::Properties::kEstimateNumKeys,
+  if (db_->GetAggregatedIntProperty(RocksDb::Properties::kEstimateNumKeys,
                                     &value)) {
     info("RocksDB estimated number of keys: {}", value);
   }
@@ -1912,7 +1909,7 @@ struct Position {
 // a single contract address in the requested direction.
 class ContractIter {
 public:
-  ContractIter(rocksdb::DB *db, rocksdb::ColumnFamilyHandle *cf,
+  ContractIter(RocksDb *db, rocksdb::ColumnFamilyHandle *cf,
                ContractAddress addr, IterationOrder order,
                BlockHeight max_block, IndexerKeyFormat::RecordKind kind)
     : contract_(addr), order_(order), max_block_(max_block), kind_(kind),
@@ -2053,7 +2050,7 @@ private:
 };
 
 IndexerStatus<bool>
-contract_position_exists(rocksdb::DB *db, rocksdb::ColumnFamilyHandle *cf,
+contract_position_exists(RocksDb *db, rocksdb::ColumnFamilyHandle *cf,
                          const ContractAddress &address,
                          IndexerKeyFormat::RecordKind kind,
                          const Position &position)
@@ -2455,8 +2452,8 @@ IndexDB::get_transactions(TransactionQuery const &query) const
   std::vector<TransactionRow> rows;
 
   rocksdb::ReadOptions read_options;
-  std::unique_ptr<rocksdb::Iterator> iter(
-      db_->NewIterator(read_options, tx_cf_handle_));
+  std::unique_ptr<rocksdb::Iterator> iter =
+      db_->NewIterator(read_options, tx_cf_handle_);
   for (iter->SeekToFirst(); iter->Valid(); iter->Next()) {
     rocksdb::Slice key = iter->key();
     if (key.size() != IndexerKeyFormat::kTxKeySize) {
