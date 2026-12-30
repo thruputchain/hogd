@@ -4,6 +4,8 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <thread>
+#include <vector>
 
 #include <gtest/gtest.h>
 
@@ -123,4 +125,20 @@ TEST_F(Progname, ExplicitAndSearchedProgramNames)
   setprogpath("program");
   EXPECT_EQ(x23::getprogname(), "program");
   EXPECT_EQ(getprogpath(), program.string());
+}
+
+TEST_F(Progname, ConcurrentLazyInit)
+{
+  // An empty argv0 clears both names, so the next calls recompute them.
+  setprogpath("");
+  std::vector<std::thread> threads;
+  for (int i = 0; i < 8; ++i)
+    threads.emplace_back([i] {
+      if (i % 2)
+        EXPECT_FALSE(getprogpath().empty());
+      else
+        EXPECT_FALSE(x23::getprogname().empty());
+    });
+  for (auto &t : threads)
+    t.join();
 }

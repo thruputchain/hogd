@@ -2,6 +2,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <iterator>
+#include <mutex>
 #include <ranges>
 #include <string>
 #include <string_view>
@@ -19,6 +20,9 @@
 
 namespace x23 {
 
+// Guards the lazy initialization below: test_ffi entry points can reach
+// getprogname() (via DebugFd) on several threads at once.
+static std::mutex progname_mutex;
 static std::string progpath;
 static std::string progname;
 
@@ -81,6 +85,7 @@ get_executable_path()
 void
 setprogpath(std::string_view argv0)
 {
+  std::lock_guard lock(progname_mutex);
   if (auto p = argv0.find_last_of('/'); p != argv0.npos) {
     progpath = argv0;
     progname = std::string(argv0.begin() + p + 1, argv0.end());
@@ -91,8 +96,8 @@ setprogpath(std::string_view argv0)
   }
 }
 
-const std::string &
-getprogpath()
+static const std::string &
+getprogpath_locked()
 {
   if (progpath.empty()) {
 #ifdef __APPLE__
@@ -117,10 +122,18 @@ getprogpath()
 }
 
 const std::string &
+getprogpath()
+{
+  std::lock_guard lock(progname_mutex);
+  return getprogpath_locked();
+}
+
+const std::string &
 getprogname()
 {
+  std::lock_guard lock(progname_mutex);
   if (progname.empty())
-    progname = std::filesystem::path(getprogpath()).filename().string();
+    progname = std::filesystem::path(getprogpath_locked()).filename().string();
   return progname;
 }
 
