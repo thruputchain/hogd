@@ -188,7 +188,7 @@ db_size(hogd::Database &db)
 {
   size_t size = 0;
   db.get_each([&size](std::span<const std::byte>, uint8_t,
-                      std::span<const std::byte>) { size++; });
+                      std::span<const std::byte>) noexcept { size++; });
   return size;
 }
 

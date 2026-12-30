@@ -447,7 +447,7 @@ DatabaseTest::check_integrity()
 {
   std::unordered_map<std::string, std::string> tmp;
   db_->get_each([&tmp](std::span<const std::byte> key, int type,
-                       std::span<const std::byte> val) {
+                       std::span<const std::byte> val) noexcept {
     auto [it, inserted] = tmp.insert({to_string(key), to_string(val)});
     ASSERT_TRUE(inserted); // checks for duplicates
     ASSERT_EQ(type, 0);    // type should always be 0
@@ -698,7 +698,7 @@ TEST_F(DatabaseTest, ReadsDuringSync)
               // one reader walks the whole map.
               size_t n = 0;
               db_->get_each([&](std::span<const std::byte> key, int,
-                                std::span<const std::byte> val) {
+                                std::span<const std::byte> val) noexcept {
                 auto it = oracle_.find(to_string(key));
                 if (it == oracle_.end() || it->second != to_string(val))
                   errors.fetch_add(1);
@@ -1156,7 +1156,7 @@ TEST_F(DatabaseTest, IgnoresNonCanonicalSnapshotAlias)
   ASSERT_TRUE(static_cast<bool>(open_db()));
   size_t count = 0;
   db_->get_each([&count](std::span<const std::byte>, int,
-                         std::span<const std::byte>) { ++count; });
+                         std::span<const std::byte>) noexcept { ++count; });
   EXPECT_EQ(count, 0U);
 }
 
