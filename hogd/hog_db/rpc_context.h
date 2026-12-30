@@ -168,10 +168,9 @@ public:
   HogDbStatus<PerThreadARC<BlockTX> *> open_block_tx(BlockTXID bid,
                                                      BlockExecutionMode mode);
 
-  // Opens a new block transaction only if parent_id is still the committed
-  // tip. If a commit is currently being published, suspends until the tip
-  // and committed data are consistent before checking parent_id (a
-  // coroutine, never a parked worker -- see
+  // Open on the committed tip or a closed descendant. If a commit is currently
+  // being published, suspends until the tip and committed data are consistent
+  // before checking parent_id (a coroutine, never a parked worker -- see
   // co_wait_for_no_commit_publishing()).
   x23::Async<HogDbStatus<PerThreadARC<BlockTX> *>>
   open_block_tx_at_parent(BlockTXID parent_id, BlockTXID bid,
@@ -202,6 +201,17 @@ public:
   // a commit that does not change them leaves them in force.
   HogDbStatus<void> update_dbtip(BlockTXID bid, ConsensusValue value,
                                  const StorageLongHash &db_hash);
+
+  // Executor reads use the state before this block's writes. Scheduler
+  // auth reads use the state after a closed parent's writes.
+  std::shared_ptr<HogDbDAO> snapshot_db(BlockTXID bid);
+  struct ClosedView {
+    BlockHeight height;
+    std::shared_ptr<HogDbDAO> db;
+  };
+  std::optional<ClosedView> closed_view(BlockTXID bid);
+  std::optional<DbTip> execution_parent(BlockTXID bid);
+  void invalidate_subtree(BlockTXID bid);
 
   void cache_db_hash(BlockTXID bid, const StorageLongHash &db_hash)
   {
@@ -353,7 +363,10 @@ private:
   bool is_snapshot_read_stale_slow(BlockTXID bid);
 
   HogDbStatus<PerThreadARC<BlockTX> *>
-  open_block_tx_locked(BlockTXID bid, BlockExecutionMode mode);
+  open_block_tx_locked(BlockTXID bid, BlockExecutionMode mode,
+                       std::optional<BlockTXID> parent = {});
+  std::optional<ClosedView> closed_view_locked(BlockTXID bid);
+  bool descends_from_locked(BlockTXID bid, BlockTXID ancestor);
 
   void invalidate_siblings_locked(BlockTXID committer);
   void begin_commit_publication(BlockTXID committer);

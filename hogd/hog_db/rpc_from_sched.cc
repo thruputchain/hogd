@@ -117,35 +117,38 @@ DbAddressAuthDataBatchResult
 HogDbSchedRpc::dbsched_get_address_auth_data(
     BlockID block_id, const ContractAddressBatch &accounts)
 {
-  HogDbDAO &db = ctx_.get_db();
-
-  // Check that [block_id] is the last committed block observed by hog_db. We do
-  // this check to ensure that the scheduler and hog_db are in sync with each
-  // other.
-  HogDbStatus<DbTip> tip = db.read_dbtip();
-  if (!tip || tip->id != block_id) {
+  const auto tip = ctx_.get_tip();
+  const bool speculative = tip.id != block_id;
+  auto closed = speculative ? ctx_.closed_view(block_id) : std::nullopt;
+  if (speculative && !closed) {
     return DbAddressAuthDataBatchResult(DbSchedResult::DbSchedResultError);
   }
-  const BlockHeight committed_height = tip->value.proposal_header.block_height;
+  HogDbDAO &db = closed ? *closed->db : ctx_.get_db();
+  const auto height =
+      closed ? closed->height : tip.value.proposal_header.block_height;
 
   DbAddressAuthDataBatchResult ret(DbSchedResult::DbSchedResultOK);
   ret.address_auth_data_batch().reserve(accounts.size());
 
   for (const ContractAddress &account : accounts) {
     HogDbStatus<AddressAuthData> status = db.read_address_auth_data(account);
-    if (!status) {
+    // A standalone pubkey claim requires proven absence. This RPC has no
+    // optional arm, so reserve height -1 for a closed snapshot's missing row.
+    if (closed && !status && status.error() == HogDbCode::kNotFound) {
+      AddressAuthData absent{};
+      absent.last_written_height = -1;
+      ret.address_auth_data_batch().push_back(std::move(absent));
+      continue;
+    }
+    if (!status || status->last_written_height < 0 ||
+        status->last_written_height > height) {
       return DbAddressAuthDataBatchResult(DbSchedResult::DbSchedResultError);
     }
-    // The dbtip id guard above has the same commit-window race as the AuthDB
-    // height check: BlockTX::commit() applies the block to the live DAO before
-    // update_dbtip() writes the new tip, so a row already written by the next
-    // block can be read here while read_dbtip() still reports [block_id].
-    // Reject if the row is newer than the committed tip we validated against
-    // (issue #1725).
-    if (status.value().last_written_height > committed_height) {
-      return DbAddressAuthDataBatchResult(DbSchedResult::DbSchedResultError);
-    }
-    ret.address_auth_data_batch().push_back(status.value());
+    ret.address_auth_data_batch().push_back(std::move(*status));
+  }
+  if (ctx_.is_committed_read_stale(tip) ||
+      (closed && ctx_.is_snapshot_read_stale(block_id))) {
+    return DbAddressAuthDataBatchResult(DbSchedResult::DbSchedResultError);
   }
   return ret;
 }
@@ -246,15 +249,14 @@ x23::Async<DbSchedResult>
 HogDbSchedRpc::dbsched_create_snapshot(BlockID parent_id, BlockID new_id,
                                        BlockExecutionMode mode)
 {
-  if constexpr (is_debug_build()) {
-    block_id_state_manager_.log_block_open(parent_id, new_id);
-  }
-  // TODO(abelay): the parent_id must be last committed snapshot. We could
-  // check that here if we had the block height rather than the ID.
   auto res = co_await ctx_.open_block_tx_at_parent(parent_id, new_id, mode);
   if (!res && res.error() == HogDbCode::kStaleBlock) {
-    error("parent_id {} is not the last committed block", parent_id);
+    error("parent_id {} is not a live closed snapshot or tip", parent_id);
     co_return DbSchedResult::DbSchedResultInvalidParentId;
+  }
+  if constexpr (is_debug_build()) {
+    if (res)
+      block_id_state_manager_.log_block_open(parent_id, new_id);
   }
   co_return to_db_result(res);
 }
@@ -262,10 +264,6 @@ HogDbSchedRpc::dbsched_create_snapshot(BlockID parent_id, BlockID new_id,
 x23::Async<DbBlockResult>
 HogDbSchedRpc::dbsched_commit_snapshot(BlockID id, ConsensusValue value)
 {
-  if constexpr (is_debug_build()) {
-    block_id_state_manager_.log_block_commit(id);
-  }
-
   // Keep the entire synchronous write pass off the RPC pool. Even a single
   // worker must be free to open the successor snapshot during disk sync.
   auto *pool = x23::ThreadPool::get_thread_pool();
@@ -279,10 +277,17 @@ HogDbSchedRpc::dbsched_commit_snapshot(BlockID id, ConsensusValue value)
     if (btx == nullptr) [[unlikely]] {
       return false;
     }
+    if (btx->get().parent() != ctx_.get_tip().id ||
+        btx->get().is_invalidated() ||
+        value.proposal_header.block_height != btx->get().get_height())
+      return false;
     auto db_hash = ctx_.take_db_hash(id);
     if (!db_hash) {
       error("dbsched_commit_snapshot called before close for block {}", id);
       return false;
+    }
+    if constexpr (is_debug_build()) {
+      block_id_state_manager_.log_block_commit(id);
     }
     return commit_block(id, std::move(value), btx, *db_hash).has_value();
   });
@@ -316,6 +321,7 @@ HogDbSchedRpc::dbsched_abandon_snapshot(BlockID id)
     return DbSchedResult::DbSchedResultError;
   }
 
+  ctx_.invalidate_subtree(id);
   if (ret->initiate_shutdown()) {
     // remove_shutdown_block_tx() also drops any cached db hash for this block.
     ctx_.remove_shutdown_block_tx(id);
@@ -340,8 +346,10 @@ HogDbSchedRpc::dbsched_close_snapshot(BlockID id) // NOLINT
     return DbBlockResult(DbSchedResult::DbSchedResultError);
   }
 
-  auto db_hash_result =
-      btx->get().close(/*base_hash=*/ctx_.get_tip().storage_long_hash);
+  auto parent = ctx_.execution_parent(id);
+  if (!parent)
+    return DbBlockResult(DbSchedResult::DbSchedResultError);
+  auto db_hash_result = btx->get().close(parent->storage_long_hash);
   if (!db_hash_result) [[unlikely]] {
     return DbBlockResult(DbSchedResult::DbSchedResultError);
   }

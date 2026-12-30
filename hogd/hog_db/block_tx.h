@@ -4,6 +4,7 @@
 
 #include <atomic>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <type_traits>
 #include <utility>
@@ -43,8 +44,10 @@ public:
   BlockTX(HogDbDAO &db, const StorageCostModel &cost_model,
           BackgroundCommitWorker &background_commit_worker,
           BlockHeight block_height, BlockExecutionMode mode,
-          NetworkConfigParams const &params)
-    : db_(db), cost_model_(cost_model),
+          NetworkConfigParams const &params, BlockTXID parent = 0,
+          std::shared_ptr<HogDbDAO> view = {})
+    : root_(db), parent_(parent), view_(std::move(view)),
+      db_(view_ ? *view_ : db), cost_model_(cost_model),
       background_commit_worker_(background_commit_worker),
       block_height_(block_height), mode_(mode), params_(params)
   {}
@@ -52,6 +55,15 @@ public:
 
   // getters
   HogDbDAO &get_db() const { return db_; }
+  BlockTXID parent() const { return parent_; }
+  std::shared_ptr<HogDbDAO> view() const { return view_; }
+  // Called under RPCContext::lock_ only while closed and unpublished.
+  std::shared_ptr<const RAMDB::Layer> layer()
+  {
+    if (!layer_)
+      layer_ = RAMDB::index(changeset_);
+    return layer_;
+  }
   BlockHeight get_height() const { return block_height_; }
   BlockExecutionMode mode() const { return mode_; }
   NetworkConfigParams const &params() const { return params_; }
@@ -164,6 +176,10 @@ private:
     }
   };
 
+  HogDbDAO &root_;
+  BlockTXID parent_;
+  std::shared_ptr<HogDbDAO> view_;
+  std::shared_ptr<const RAMDB::Layer> layer_;
   HogDbDAO &db_;
   StorageCostModel cost_model_;
   // Skips ItemLock destructors: only balance locks, which own nothing, reach
@@ -179,7 +195,7 @@ private:
       contract_refcounts_{1024};
   BackgroundCommitWorker &background_commit_worker_;
   BlockHeight block_height_;
-  std::optional<ChangeSet> changeset_;
+  std::shared_ptr<ChangeSet> changeset_;
   std::atomic<bool> invalidated_{false};
   std::atomic<bool> poisoned_{false};
   const BlockExecutionMode mode_;
