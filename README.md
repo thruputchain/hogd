@@ -143,6 +143,33 @@ that error unless you intend to discard its chain state. Deterministic signing
 keys remain the same, but fresh native account addresses differ from the old
 contract-wallet addresses.
 
+## Pipelined block production
+
+After the genesis ceremony, a coordinator can overlap production of one
+successor with the parent block's database sync and event commit. Once
+consensus has selected a block, send these existing `SchedulerCoord1` RPCs
+in order on **one connection**. Both calls use the selected block's ID.
+
+```cpp
+SchedulerCoord1::try_client rpc{client.__send_call};
+auto commit = rpc.schedulercoord_commit_block(parent_id, selected_value);
+auto propose = rpc.schedulercoord_propose_block(parent_id, next_context);
+auto committed = co_await commit;
+auto proposed = co_await propose;
+```
+
+The scheduler builds the successor on the applied parent state after
+processing the parent's auth and balance changes. A tip read can still
+return the previous block until both commit replies arrive and the
+scheduler finishes cleaning up competing candidates.
+
+Check both results before using the proposal. A second simultaneous commit
+returns `SchedulerConcurrentCommit`. If commit succeeds but the proposal
+fails, retry the proposal against the committed parent. After an uncertain
+commit result, check the tip and retry the same commit if necessary.
+Serial coordinators can continue waiting for each reply. The development
+block driver and load-generator coordinator use the pipelined sequence.
+
 ## Update instructions
 
 To update to the latest version in the upstream git repository, do the

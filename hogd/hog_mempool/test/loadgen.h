@@ -4,6 +4,7 @@
 #include <chrono>
 #include <format>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -175,20 +176,21 @@ public:
                                                               txs);
 
     size_t block_iteration_count = 0;
-    while (!shutdown_flag_.load(std::memory_order_acquire)) {
+    std::optional<x23::Async<SchedulerProposalResult>> propose_handle;
+    propose_handle.emplace(
+        sched_coord_client_.schedulercoord_propose_block(db_tip.id,
+                                                         ProposalContext{}));
+    while (propose_handle) {
       block_iteration_count++;
       const std::chrono::steady_clock::time_point block_start =
           std::chrono::steady_clock::now();
-
-      x23::Async<SchedulerProposalResult> propose_handle =
-          sched_coord_client_.schedulercoord_propose_block(db_tip.id,
-                                                           ProposalContext{});
 
       txs = co_await loadgen_client_.get_transactions(kLoadgenTxBatchSize);
       x23::Async<void> submit_vetted_handle =
           sched_coord_client_.schedulercoord_submit_vetted(kValidatorId, txs);
 
-      SchedulerProposalResult res_propose = co_await propose_handle;
+      SchedulerProposalResult res_propose = co_await *propose_handle;
+      propose_handle.reset();
       CHECK_EQ(res_propose.outcome(),
                SchedulerProposalOutcome::SchedulerProposalOK);
       const SchedulerProposedBlock &proposed = res_propose.proposed_block();
@@ -197,15 +199,22 @@ public:
       value.proposal_header = proposed.proposal.header;
       value.proposal_txs_hash =
           proposal_txs_compatibility_hash(proposed.proposal.transactions);
-      x23::Async<SchedulerCommitOutcome> commit_handle =
-          sched_coord_client_.schedulercoord_commit_block(proposed.block_id,
-                                                          value);
+      auto commit_handle =
+          SchedulerCoord1::try_client{sched_coord_client_.__send_call}
+              .schedulercoord_commit_block(proposed.block_id, value);
 
       co_await submit_vetted_handle;
 
+      // Start the next proposal on the same stream, then drain the parent
+      // before committing its child. Finish any started proposal on shutdown.
+      if (!shutdown_flag_.load(std::memory_order_acquire)) {
+        propose_handle.emplace(sched_coord_client_.schedulercoord_propose_block(
+            proposed.block_id, ProposalContext{}));
+      }
       ElapsedTimer timer;
-      CHECK_EQ(co_await commit_handle,
-               SchedulerCommitOutcome::SchedulerCommitOK);
+      auto committed = co_await commit_handle;
+      CHECK(committed.has_value());
+      CHECK_EQ(*committed, SchedulerCommitOutcome::SchedulerCommitOK);
       info("commit handle took {} seconds", timer.elapsed());
 
       size_t num_txs = 0;
