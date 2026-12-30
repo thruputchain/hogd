@@ -89,12 +89,10 @@ protected:
     co_return InvokeStatus<void>{};
   }
 
-  static InvokeStatus<void> revert_with(NativeSyscallContext &ctx,
-                                        std::string_view data)
+  static void revert_with(NativeSyscallContext &ctx, std::string_view data)
   {
     ctx.handler().set_return_buffer(ReturnBuffer(data.begin(), data.end()),
                                     /*revert_frame=*/true);
-    return {};
   }
 
   // A writes its state, then calls B.
@@ -137,7 +135,8 @@ TEST_F(CrossContractRevertTest, BasicCrossContractRevert)
            if (auto st = co_await write_state(ctx); !st) {
              co_return st;
            }
-           co_return revert_with(ctx, kBError);
+           revert_with(ctx, kBError);
+           co_return InvokeStatus<void>{};
          });
   ASSERT_NO_FATAL_FAILURE(run_and_commit());
 
@@ -160,13 +159,15 @@ TEST_F(CrossContractRevertTest, DeepNestedRevertPropagation)
         if (auto st = co_await call_expecting_revert(ctx, kC, kCError); !st) {
           co_return st;
         }
-        co_return revert_with(ctx, kBError);
+        revert_with(ctx, kBError);
+        co_return InvokeStatus<void>{};
       },
       [](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
         if (auto st = co_await write_state(ctx); !st) {
           co_return st;
         }
-        co_return revert_with(ctx, kCError);
+        revert_with(ctx, kCError);
+        co_return InvokeStatus<void>{};
       });
   ASSERT_NO_FATAL_FAILURE(run_and_commit());
 
@@ -180,7 +181,8 @@ TEST_F(CrossContractRevertTest, RevertWithReturnData)
 {
   deploy(contract_a,
          [](NativeSyscallContext &ctx) -> x23::Async<InvokeStatus<void>> {
-           co_return revert_with(ctx, kBError);
+           revert_with(ctx, kBError);
+           co_return InvokeStatus<void>{};
          });
   ASSERT_NO_FATAL_FAILURE(run_and_commit());
 
