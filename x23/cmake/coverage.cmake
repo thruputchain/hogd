@@ -45,7 +45,7 @@ if(X23_COVERAGE_CONTINUOUS)
 endif()
 get_directory_property(coverage_tests DIRECTORY tests DEFINITION TEST_EXECUTABLES)
 set(coverage_objects)
-foreach(target x23 x23c ${coverage_tests})
+foreach(target x23_exceptions x23c ${coverage_tests})
   target_compile_options(${target} PRIVATE -O0 -g -UNDEBUG
     ${coverage_continuous_flags}
     "-fprofile-instr-generate=${coverage_dir}/raw/%m-%p.profraw"
@@ -55,7 +55,7 @@ foreach(target x23 x23c ${coverage_tests})
   list(APPEND coverage_objects "$<TARGET_FILE:${target}>")
 endforeach()
 # Consumers of the instrumented library need the profiling runtime too.
-target_link_options(x23 INTERFACE $<BUILD_INTERFACE:-fprofile-instr-generate>)
+target_link_options(x23_exceptions INTERFACE $<BUILD_INTERFACE:-fprofile-instr-generate>)
 
 # Limit reports to maintained sources, excluding tests, dependencies and
 # generated files. Including the library archive also counts unlinked code.

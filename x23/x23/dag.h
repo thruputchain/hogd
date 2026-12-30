@@ -36,6 +36,23 @@ struct DagFailure {
   DagFailureKind kind{DagFailureKind::None};
   std::string node;
   std::exception_ptr exception;
+
+  // Describes the failure for a log line, using what() if a node threw.
+  std::string message() const
+  {
+#ifdef __cpp_exceptions
+    if (exception) {
+      try {
+        std::rethrow_exception(exception);
+      } catch (const std::exception &e) {
+        return e.what();
+      } catch (...) {
+        return "unknown exception";
+      }
+    }
+#endif
+    return "cancelled";
+  }
 };
 
 // Timing and lifecycle information for one node. queued_at is set for every
@@ -589,8 +606,11 @@ private:
     // drained. The ids are captured while holding mutex_ and executed here
     // without the graph lock so cleanup coroutines can await and call out.
     for (const size_t cleanup_id : cleanup_ids) {
+#ifdef __cpp_exceptions
       try {
+#endif
         co_await cleanups_[cleanup_id]->run();
+#ifdef __cpp_exceptions
       } catch (...) {
         // Preserve the original graph failure in failure_. Cleanup exceptions
         // are diagnostic follow-on failures and should not decide dag.ok().
@@ -601,6 +621,7 @@ private:
             .exception = std::current_exception(),
         });
       }
+#endif
     }
 
     CoroCB<void> done_cb;
@@ -736,14 +757,18 @@ private:
   Detached run_node(size_t id)
   {
     bool failed = false;
+#ifdef __cpp_exceptions
     try {
+#endif
       co_await nodes_[id]->run(id);
+#ifdef __cpp_exceptions
     } catch (...) {
       failed = true;
       std::lock_guard lock(mutex_);
       fail_locked(DagFailureKind::Exception, nodes_[id]->name,
                   std::current_exception());
     }
+#endif
     finish_node(id, failed);
   }
 

@@ -15,7 +15,7 @@
 #include "hogd/base/network_config_params.h"
 #include "hogd/base/types.h"
 #include "hogd/hog_exec/common/status.h"
-#include "hogd/hog_exec/runtime/contract_trait.h"
+#include "hogd/hog_exec/components/contract_trait.h"
 #include "hogd/hog_exec/runtime/native_contract_test_framework.h"
 #include "hogd/hog_exec/runtime/native_runtime.h"
 #include "hogd/hog_exec/runtime/native_syscall_context.h"
@@ -24,7 +24,6 @@
 #include "hogd/hog_exec/runtime/syscall_handler.h"
 #include "invoke_args.hh"
 #include "invoke_flag.hh"
-#include "rpc_types.hh"
 #include "syscall.hh"
 #include "syscall_error.hh"
 #include "transaction.hh"
@@ -52,13 +51,7 @@ namespace hogd {
 
 // NOLINTNEXTLINE(misc-use-internal-linkage)
 class ManualRevertTest : public ::testing::Test,
-                         public NativeContractTestFramework {
-public:
-  ManualRevertTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-};
+                         public NativeContractTestFramework {};
 
 // NOLINTBEGIN(bugprone-unchecked-optional-access)
 
@@ -892,7 +885,7 @@ TEST_F(ManualRevertTest, ErrorTypeManualReverts)
 // - Parent's state persists (parent_key on parent's address)
 // - Child's state is reverted (child_key absent on child's address)
 // - Grandchild's state is reverted (grandchild_key absent on grandchild's
-//   address — nested under reverted child frame)
+//   address, nested under reverted child frame)
 // - Return data from child is available to parent
 //
 TEST_F(ManualRevertTest, ManualRevertWithSuccessfulTryInvokeChildren)

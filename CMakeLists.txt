@@ -134,7 +134,10 @@ if(HOGD_STATIC_DEPS)
     message(FATAL_ERROR "HOGD_STATIC_DEPS requires GCC on Linux and CMake 3.24 or later")
   endif()
   set(CMAKE_FIND_LIBRARY_SUFFIXES .a)
-  add_link_options(-static-libstdc++ -static-libgcc)
+  # --gc-sections drops unused code from the Rust standard library. Without
+  # LTO, as in Debug builds, its process spawning stays in and requires
+  # glibc 2.39 (pidfd_spawnp, pidfd_getpid).
+  add_link_options(-static-libstdc++ -static-libgcc -Wl,--gc-sections)
 
   # RocksDB looks for Snappy's package config first, whose Snappy::snappy is
   # the shared library. Redirect the package to the static library.
@@ -146,13 +149,23 @@ if(HOGD_STATIC_DEPS)
     "    IMPORTED_LOCATION \"${HOGD_SNAPPY_LIBRARY}\")\n"
     "endif()\n")
 
-  # Subdirectories reuse this OpenSSL::Crypto. The static libcrypto also needs
-  # the libraries `pkg-config --static --libs libcrypto` lists.
+  # Subdirectories reuse these OpenSSL targets. The static libcrypto also needs
+  # the libraries `pkg-config --static --libs libcrypto` lists. FindOpenSSL
+  # adds some of them to both targets by bare name, and the linker resolves a
+  # bare zstd to libzstd.so, so replace it with the static library.
   set(OPENSSL_USE_STATIC_LIBS TRUE)
   find_package(OpenSSL REQUIRED)
   find_package(ZLIB REQUIRED)
   find_library(HOGD_ZSTD_LIBRARY zstd REQUIRED)
   find_library(HOGD_JITTERENTROPY_LIBRARY jitterentropy REQUIRED)
+  foreach(hogd_openssl_target IN ITEMS OpenSSL::SSL OpenSSL::Crypto)
+    get_target_property(hogd_openssl_deps ${hogd_openssl_target} INTERFACE_LINK_LIBRARIES)
+    if(hogd_openssl_deps)
+      list(TRANSFORM hogd_openssl_deps REPLACE "^zstd$" "${HOGD_ZSTD_LIBRARY}")
+      set_property(TARGET ${hogd_openssl_target}
+        PROPERTY INTERFACE_LINK_LIBRARIES ${hogd_openssl_deps})
+    endif()
+  endforeach()
   set_property(TARGET OpenSSL::Crypto APPEND PROPERTY INTERFACE_LINK_LIBRARIES
     ZLIB::ZLIB "${HOGD_ZSTD_LIBRARY}" "${HOGD_JITTERENTROPY_LIBRARY}")
 endif()
@@ -221,6 +234,11 @@ check_ipo_supported()
 set(gtest_force_shared_crt ON CACHE BOOL "" FORCE)
 option(INSTALL_GTEST "" OFF)
 add_subdirectory(external/googletest)
+# Otherwise gtest could catch an exception that had already passed through hogd
+# code without running its destructors.
+foreach(target gtest gtest_main gmock gmock_main)
+  target_compile_options(${target} PRIVATE -fno-exceptions)
+endforeach()
 set(GOOGLETEST_PATH "${CMAKE_CURRENT_SOURCE_DIR}/external/googletest"
   CACHE PATH "Path to googletest" FORCE)
 enable_testing()
@@ -249,7 +267,7 @@ endif()
 # Enable performance (Google's benchmarking library)
 # BENCHMARK_ENABLE_TESTING enables the tests on the google benchmark library.
 option(BENCHMARK_ENABLE_TESTING "" OFF)
-# Disable -Werror inside benchmark — newer Clang emits -Wc2y-extensions for
+# Disable -Werror inside benchmark: newer Clang emits -Wc2y-extensions for
 # __COUNTER__ which is outside our control.
 option(BENCHMARK_ENABLE_WERROR "" OFF)
 
@@ -329,7 +347,7 @@ if(RUST_TSAN)
     set(Rust_TOOLCHAIN "nightly" CACHE STRING "Rust toolchain to use" FORCE)
     message(STATUS "RUST_TSAN=ON: forcing Rust_TOOLCHAIN=nightly")
 endif()
-set(Rust_TOOLCHAIN "1.93.0" CACHE STRING "Rust toolchain to use")
+set(Rust_TOOLCHAIN "1.96.0" CACHE STRING "Rust toolchain to use")
 add_subdirectory(external/corrosion)
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/external/corrosion/cmake")
 include(Corrosion)
@@ -404,6 +422,10 @@ if(APPLE)
     DIRECTORY external/rocksdb APPEND PROPERTY COMPILE_OPTIONS
     -include "${CMAKE_CURRENT_SOURCE_DIR}/cmake/rocksdb_stdlib.h")
 endif()
+# The pinned RocksDB calls LZ4_resetStreamHC, which lz4 1.11 deprecates (an
+# error under -Werror). This is lz4's own switch for dropping the attribute;
+# remove it once RocksDB stops calling LZ4_resetStreamHC.
+target_compile_definitions(rocksdb PRIVATE LZ4_DISABLE_DEPRECATE_WARNINGS)
 # RocksDB's CMakeLists globally installs ccache as RULE_LAUNCH_* when ccache is
 # present. The wrapper already configures ccache through CMAKE_*_COMPILER_LAUNCHER,
 # and leaving both enabled generates nested `ccache ccache ...` Ninja commands.
@@ -422,6 +444,8 @@ configure_file(
   ${HOGD_BUILT_HEADERS_DIR}/build_config.h
   @ONLY
 )
+
+add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions>)
 
 add_subdirectory(built_contracts)
 

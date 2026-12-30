@@ -4,9 +4,7 @@ add_library(genesis
 
 add_dependencies(
   genesis
-  all_contract_headers
-  generate_syscall_inner_h
-  generate_syscall_meta_h
+  core_contract_headers
 )
 
 target_link_libraries(genesis

@@ -17,7 +17,7 @@
 #include "hogd/base/network_config_params.h"
 #include "hogd/base/types.h"
 #include "hogd/hog_exec/common/status.h"
-#include "hogd/hog_exec/runtime/contract_trait.h"
+#include "hogd/hog_exec/components/contract_trait.h"
 #include "hogd/hog_exec/runtime/gas_cost_table.h"
 #include "hogd/hog_exec/runtime/native_contract_test_framework.h"
 #include "hogd/hog_exec/runtime/native_runtime.h"
@@ -25,7 +25,6 @@
 #include "hogd/hog_exec/runtime/runtime.h"
 #include "invoke_args.hh"
 #include "invoke_flag.hh"
-#include "rpc_types.hh"
 #include "syscall.hh"
 #include "syscall_error.hh"
 #include "transaction.hh"
@@ -39,12 +38,6 @@ namespace hogd {
 // NOLINTNEXTLINE(misc-use-internal-linkage)
 class InvokeErrorHandlingTest : public ::testing::Test,
                                 public NativeContractTestFramework {
-public:
-  InvokeErrorHandlingTest()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
 protected:
   void SetUp() override {}
 };
@@ -813,10 +806,7 @@ TEST_F(InvokeErrorHandlingTest, RejectedInvokeIsNoOpOnPriorReturnBuffer)
 //
 // Statement order is not otherwise observable, so the probe is a calldata span
 // the host cannot possibly copy: one byte longer than Calldata's maximum size.
-// Reaching the copy throws x23::XdrLengthError out of the syscall body, which
-// wrap_after_parse turns into HostFnErrorCode::Unrecoverable -- so the pre-fix
-// ordering fails this test with a structured error rather than a crash, and the
-// span itself is never read either way. Only a native caller can build a span
+// The span itself is never read. Only a native caller can build a span
 // that long (rv32 spans are u32-bounded), which is exactly why it
 // works as an ordering probe rather than as a reachable guest input.
 //

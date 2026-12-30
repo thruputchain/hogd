@@ -89,3 +89,13 @@ TEST(SignalHandle, RawAssignmentReplacesCallbackAndReclaimsReleasedHandle)
   EXPECT_EQ(first_calls.load(), first_before);
   EXPECT_GT(second_calls.load(), second_before);
 }
+
+TEST(SignalHandle, RegistrationFailurePreservesSystemError)
+{
+  try {
+    signal_cb(SIGKILL, [] {});
+    FAIL() << "SIGKILL registration accepted";
+  } catch (const std::system_error &error) {
+    EXPECT_EQ(error.code().value(), EINVAL);
+  }
+}

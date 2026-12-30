@@ -75,6 +75,38 @@ The metrics scripts in `scripts/` still clone `groundhogchain/metrics_history`;
 they run only from `thruputchain/benchmarks`, which supplies its own
 credentials.
 
+## Dependency and workflow checks
+
+hogd builds two Rust workspaces with their own lockfiles: `hogd/rust` and
+`built_contracts`. `rust-dependencies.yml` checks both, and every workflow
+that builds Rust (the C++ CI, macOS, tidy, test_bindings, mldsa_diff) calls
+it and waits for it before building anything:
+
+- `dependency-policy` (the shared `rust-dependency-policy` workflow) runs
+  cargo-deny against both workspaces with `hogd/rust/deny.toml` (advisories,
+  licenses, sources, bans), and the release cooldown check against each.
+  `audit.yml` repeats the advisory check daily and files a tracking issue
+  when it fails.
+- The cooldown check fails when a lockfile takes a crate release younger than
+  the 8 days in the workspace's `.cargo/cooldown.toml`. To take a release
+  sooner (a security fix), add an `[[allow.exact]]` entry with a removal date
+  to its `.cargo/cooldown-allowlist.toml`. First-party `thruput-*` crates are
+  exempt, as in thruput-sdk-rs; `habitrail rust policy --fix` (rusthog)
+  keeps that block in step with each Cargo.lock.
+
+`built_contracts` needs its `integration_test_contracts` submodule and its
+nightly toolchain for either check.
+
+Dependabot proposes grouped weekly updates for `hogd/rust`, `built_contracts`
+and the Actions used here, after the same cooldown, which first-party
+`thruput-*` crates skip. `built_contracts` still moves to each SDK release as
+it ships; Dependabot keeps the rest of its lockfile from going stale.
+
+`workflow-lint.yml` runs actionlint (with shellcheck), pyflakes and zizmor.
+Every external action is pinned to a commit SHA. Exceptions go in
+`.github/actionlint.yaml`, `.github/zizmor.yml`, or an inline
+`# zizmor: ignore[<audit>]` comment that says why.
+
 ## Cluster workflows
 
 Nothing in this repository runs on the self-hosted hog runners. Everything
@@ -95,6 +127,22 @@ The suites, build and publish scripts the schedules run stay here
 code they exercise. Credential handling for the schedules lives in benchmarks,
 never in the commit being run; benchmarks' `hogd/README.md` covers the setup
 and `hogd/launch.sh` for manual launches.
+
+## Containerized cluster jobs
+
+The cluster implementation in `thruputchain/benchmarks` uses a dedicated pinned
+image and an encrypted, internal Swarm overlay per run. Job containers have no
+LAN or internet access, SSH credentials, host home directories, or Docker socket.
+Source and dependency downloads are staged by the trusted controller before
+execution; peer commands and file copies use run-scoped mTLS HTTPS. The controller
+publishes collected metrics after execution. Namespace jobs are unchanged.
+
+Cluster setup, image qualification and recovery are documented in
+[`hogd/containers/README.md`](https://github.com/thruputchain/benchmarks/blob/main/hogd/containers/README.md).
+The requested hogd revision must include the `HOGD_CI_OFFLINE` branches in the
+shared scripts. These branches use image toolchains and staged caches; ordinary
+host and Namespace calls retain their existing behavior. Run
+`python3 -m unittest discover -s scripts/ci -p test_offline_env.py` to check them.
 
 ## Runner provisioning
 - Create the hogci home directory on the machine in question. You should create it at `/home/local/hogci` and then create a symlink from `/home/hogci` to `/home/local/hogci`: `ln -s /home/hogci /home/local/hogci`.
@@ -138,9 +186,9 @@ artifact to the GitHub Actions run. It contains `hackathon-results.tar.gz`, with
 results and signed corpora retained even after a replay fails. A copy also stays
 under `WORK_DIR` and, when set, the worker's `HOG_DUMP_DIR`; the exact paths
 appear in the job log.
-This job does not publish to `metrics_history`. Like every cluster job it still
-forwards that repository's deploy key: the hosts read hogd's public submodules
-over SSH.
+This job does not publish to `metrics_history`.
+The trusted controller stages public sources and dependencies before execution.
+The workload containers receive no deploy key or SSH access.
 The gateway source and qualified hogd protocol revision are pinned together.
 The schedule fails before building if the protocol pin no longer matches hogd;
 update both pins after checking wire compatibility. The qualified pin uses

@@ -27,6 +27,8 @@
 #include "hogd/hog_mempool/shared.h"
 #include "hogd/http/http.h"
 #include "hogd/init.h"
+#include "hogd/metrics/health.h"
+#include "hogd/metrics/operator_rpc.h"
 #include "hogd/metrics/shared.h"
 #include "types.hh"
 
@@ -39,7 +41,8 @@ mempool_init(size_t num_db_shards, size_t num_exec_shards,
              NetworkHash network_hash, std::string_view bind_ip,
              uint16_t db_port, uint16_t event_port, uint16_t executor_port,
              uint16_t auth_port, uint16_t coordinator_port,
-             uint16_t gateway_port, uint16_t metrics_port)
+             uint16_t gateway_port, uint16_t metrics_port,
+             uint16_t operator_port)
 {
   Registration &registration = Registration::registration();
 
@@ -52,11 +55,18 @@ mempool_init(size_t num_db_shards, size_t num_exec_shards,
   // instance() is otherwise lazy on the first RPC, which would hide
   // resident_bytes on an idle mempool.
   MempoolMetrics::instance();
+  Health::instance().set_role(kSchedulerRole, kSchedulerCommittedPosition,
+                              network_hash)();
   HttpServer metrics_server;
   add_health_metrics_routes(metrics_server);
   const uint16_t actual_metrics_port =
       metrics_server.start_server(make_bind_host_port(bind_ip, metrics_port));
   info("PORT mempool.metrics={}", actual_metrics_port);
+
+  RpcServer<OperatorRpc> operator_server;
+  const uint16_t actual_operator_port =
+      operator_server.start_server(make_bind_host_port(bind_ip, operator_port));
+  info("PORT mempool.operator={}", actual_operator_port);
 
   // Wait for the db shards to connect.
   RpcServer<MempoolDbRpc> db;
@@ -110,9 +120,8 @@ mempool_init(size_t num_db_shards, size_t num_exec_shards,
   CHECK(actual_coordinator_port == coordinator_port || coordinator_port == 0);
   info("PORT mempool.coordinator={}", actual_coordinator_port);
 
-  // Coordinator/database/genesis initialization is independent of event and
-  // executor registration. Readiness is published only after both runtime
-  // services have activated through the shared barrier.
+  // Coordinator RPCs can proceed once event and the executors register.
+  // Operator readiness also requires the gateway listener.
   coord->impl()->finish_runtime_init()();
   CHECK(coord->impl()->ready());
 
@@ -125,6 +134,7 @@ mempool_init(size_t num_db_shards, size_t num_exec_shards,
   uint16_t actual_gateway_port =
       gateway.start_server(make_bind_host_port(bind_ip, gateway_port));
   CHECK(actual_gateway_port == gateway_port || gateway_port == 0);
+  Health::instance().set_status(Health::Status::kOk)();
   info("PORT mempool.gateway={}", actual_gateway_port);
 
   // The mempool is initialized. Now block forever.
@@ -154,7 +164,8 @@ print_usage(char *argv[])
       "--network-hash <base58> [--db-port <port>] [--event-port <port>] "
       "[--executor-port <port>] [--auth-port <port>] "
       "[--coordinator-port <port>] [--gateway-port <port>] "
-      "[--metrics-port <port>] [-h|--help] [--version]",
+      "[--metrics-port <port>] [--operator-port <port>] [-h|--help] "
+      "[--version]",
       argv[0]);
 }
 
@@ -193,12 +204,18 @@ main(int argc, char *argv[]) // NOLINT(bugprone-exception-escape)
   uint16_t coordinator_port = 0;
   uint16_t gateway_port = 0;
   uint16_t metrics_port = 0;
+  uint16_t operator_port = 0;
 
   for (int i = 1; i < argc; ++i) {
     const std::string arg = argv[i];
     if (arg == "--metrics-port" && i + 1 < argc) {
       metrics_port =
           hogd::parse_port_arg("--metrics-port", argv[++i], argv, usage);
+      continue;
+    }
+    if (arg == "--operator-port" && i + 1 < argc) {
+      operator_port =
+          hogd::parse_port_arg("--operator-port", argv[++i], argv, usage);
       continue;
     }
     if (arg == "--bind-ip" && i + 1 < argc) {
@@ -270,5 +287,6 @@ main(int argc, char *argv[]) // NOLINT(bugprone-exception-escape)
   return hogd::mempool_init(*num_db_shards, *num_exec_shards,
                             std::move(*network_hash), bind_ip, db_port,
                             event_port, executor_port, auth_port,
-                            coordinator_port, gateway_port, metrics_port);
+                            coordinator_port, gateway_port, metrics_port,
+                            operator_port);
 }

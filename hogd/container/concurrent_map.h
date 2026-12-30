@@ -11,12 +11,14 @@
 #include <future>
 #include <memory>
 #include <mutex>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
 #include <x23/nodestroy.h>
 #include <x23/threadpool.h>
 
+#include "hogd/base/bits.h"
 #include "hogd/base/cleanup.h"
 #include "hogd/base/compiler.h"
 #include "hogd/base/coropoll.h"
@@ -90,14 +92,8 @@ public:
     while (value_bucket != nullptr) {
       auto *next_bucket =
           value_bucket->next_ptr_.load(std::memory_order_acquire);
-      try {
-        f(std::make_pair(std::cref(value_bucket->key_),
-                         std::ref(value_bucket->value_)));
-      } catch (...) {
-        value_bucket->~value_bucket_t();
-        clear(next_bucket);
-        throw;
-      }
+      f(std::make_pair(std::cref(value_bucket->key_),
+                       std::ref(value_bucket->value_)));
       value_bucket->~value_bucket_t();
       value_bucket = next_bucket;
     }
@@ -185,9 +181,20 @@ public:
 
 } // namespace detail
 
+// How a ConcurrentMap disposes of its values once it is cleared or destroyed.
+enum class ValueDisposal {
+  // Destroy every value.
+  kDestroy,
+  // Never destroy values; disposal only leaves every head nullptr. The owner
+  // guarantees no value in the map owns anything outside the map's storage.
+  // Keys must be trivially destructible.
+  kSkipDestructors,
+};
+
 // BucketAllocator allocates the bucket-head array; it exists so tests can
 // account for those allocations.
 template<typename KeyType, typename Value, typename Hasher = std::hash<KeyType>,
+         ValueDisposal Disposal = ValueDisposal::kDestroy,
          typename BucketAllocator =
              std::allocator<std::atomic<detail::ValueBucket<KeyType, Value> *>>>
 class ConcurrentMap {
@@ -197,6 +204,11 @@ public:
   using bucket_array_t =
       std::vector<std::atomic<value_bucket_t *>, BucketAllocator>;
   using value_allocator_t = BumpAllocator<value_bucket_t, 8192>;
+
+  static constexpr bool kSkipsDestructors =
+      Disposal == ValueDisposal::kSkipDestructors;
+  static_assert(!kSkipsDestructors || std::is_trivially_destructible_v<KeyType>,
+                "kSkipDestructors never destroys keys either");
 
   // Upper bound on the cleared storages (bucket array + value allocator)
   // retained for reuse by maps of this type; see StoragePool below.
@@ -219,12 +231,12 @@ public:
     // it to another worker via spawn() rather than stalling; any other thread
     // clears inline, which keeps static teardown synchronous.
     if (x23::ThreadPool::get_thread_pool() == nullptr) {
-      clear_heads(storage.buckets);
+      dispose_heads(storage.buckets);
       recycle(std::move(storage));
       return;
     }
     default_threadpool().spawn([storage = std::move(storage)]() mutable {
-      clear_heads(storage.buckets);
+      dispose_heads(storage.buckets);
       recycle(std::move(storage));
     });
   }
@@ -266,6 +278,25 @@ public:
                                   std::forward<Args>(args)...);
   }
 
+  // Submits n_jobs jobs to scope, each running f on the entries of an equal
+  // share of the buckets. f and the map must outlive the jobs, and nothing may
+  // insert until they finish.
+  template<typename Func>
+  requires std::invocable<Func &, std::pair<const KeyType &, Value &>>
+  void submit_for_each(WorkerPool::JobScope &scope, Func &f, size_t n_jobs)
+  {
+    assert(!cleared_);
+    const size_t width = divide_up(buckets_.size(), n_jobs);
+    for (size_t begin = 0; begin < buckets_.size(); begin += width) {
+      const size_t end = std::min(begin + width, buckets_.size());
+      scope.submit([this, &f, begin, end] {
+        for (size_t i = begin; i < end; ++i) {
+          value_bucket_t::for_each(&buckets_[i], f);
+        }
+      });
+    }
+  }
+
   template<typename Func>
   requires std::invocable<Func, std::pair<const KeyType &, Value &>>
   void for_each_parallel(Func f, size_t width = 1024,
@@ -281,7 +312,8 @@ public:
   }
 
   // This variant clears the associated value buckets in the map as
-  // it performs the iteration.
+  // it performs the iteration. With kSkipDestructors it destroys nothing and
+  // only nulls each non-empty head once it has visited it.
   template<typename Func>
   requires std::invocable<Func, std::pair<const KeyType &, Value &>>
   void for_each_parallel_destructive(
@@ -303,9 +335,19 @@ public:
               cleared_count.fetch_add(width, std::memory_order_relaxed);
           size_t end = std::min<size_t>(start + width, buckets_.size());
           for (size_t i = start; i < end; i++) {
-            value_bucket_t *bucket =
-                buckets_[i].exchange(nullptr, std::memory_order_acquire);
-            value_bucket_t::for_each_destructive(bucket, f);
+            if constexpr (kSkipsDestructors) {
+              // No concurrent inserts, so a load and store replace exchange().
+              auto &head = buckets_[i];
+              if (head.load(std::memory_order_relaxed) != nullptr) {
+                value_bucket_t::for_each(&head, f);
+                head.store(nullptr, std::memory_order_relaxed);
+              }
+            }
+            else {
+              value_bucket_t *bucket =
+                  buckets_[i].exchange(nullptr, std::memory_order_acquire);
+              value_bucket_t::for_each_destructive(bucket, f);
+            }
           }
           if (start + width >= buckets_.size()) {
             return;
@@ -321,17 +363,9 @@ public:
     cleared_ = true;
   }
 
-  // Like for_each_parallel but computes width to produce roughly
+  // Like for_each_parallel_destructive but computes width to produce roughly
   // worker_count() jobs, avoiding excessive dispatch overhead when
   // scanning the full bucket array.
-  template<typename Func>
-  requires std::invocable<Func, std::pair<const KeyType &, Value &>>
-  void for_each_parallel_among_workers(
-      Func f, WorkerPool &pool = WorkerPool::get_default_pool())
-  {
-    for_each_parallel(std::move(f), worker_width(pool), pool);
-  }
-
   template<typename Func>
   requires std::invocable<Func, std::pair<const KeyType &, Value &>>
   void for_each_parallel_destructive_among_workers(
@@ -340,10 +374,16 @@ public:
     for_each_parallel_destructive(std::move(f), worker_width(pool), pool);
   }
 
+  // With kSkipDestructors this only zeroes the heads, on the calling thread.
   void clear(WorkerPool &pool = WorkerPool::get_default_pool(),
              size_t width = 1024)
   {
     assert(!cleared_);
+    if constexpr (kSkipsDestructors) {
+      zero_heads(buckets_);
+      cleared_ = true;
+      return;
+    }
     pool.for_each_parallel(
         buckets_,
         [](std::atomic<value_bucket_t *> &bucket) {
@@ -431,12 +471,24 @@ private:
   }
 
   // Recycles storage whose heads are all nullptr and whose values have all
-  // been destroyed: the bucket array can be reused as-is and the allocator's
-  // regions can be handed out again from the start.
+  // been destroyed (or, with kSkipDestructors, abandoned): the bucket array
+  // can be reused as-is and the allocator's regions can be handed out again
+  // from the start.
   static void recycle(Storage storage) noexcept
   {
     storage.value_allocator->reset_all_regions();
     release_storage(std::move(storage));
+  }
+
+  // Leaves every head nullptr, destroying values unless kSkipDestructors.
+  static void dispose_heads(bucket_array_t &buckets) noexcept
+  {
+    if constexpr (kSkipsDestructors) {
+      zero_heads(buckets);
+    }
+    else {
+      clear_heads(buckets);
+    }
   }
 
   static void clear_heads(bucket_array_t &buckets) noexcept
@@ -446,6 +498,15 @@ private:
       // every head must be nullptr afterwards.
       value_bucket_t::clear(
           bucket.exchange(nullptr, std::memory_order_acquire));
+    }
+  }
+
+  // Nulls every head without following it; the storage pool's mutex publishes
+  // the stores.
+  static void zero_heads(bucket_array_t &buckets) noexcept
+  {
+    for (auto &bucket : buckets) {
+      bucket.store(nullptr, std::memory_order_relaxed);
     }
   }
 

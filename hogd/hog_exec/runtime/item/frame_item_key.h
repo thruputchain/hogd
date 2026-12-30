@@ -53,6 +53,12 @@ public:
     return lay_out(address, StorageKeyType::ContractData, &key);
   }
 
+  // The native token balance key of `address`, likewise without the XDR union.
+  static FrameItemKey native_token_balance(ContractAddress const &address)
+  {
+    return lay_out(address, StorageKeyType::FreeNativeTokenBalance, nullptr);
+  }
+
   // The XDR form, for a delta or a lookup in a structure keyed by it.
   AddressAndKey to_address_and_key() const
   {

@@ -1,6 +1,5 @@
 #include "hogd/hog_mempool/test/infra.h"
 
-#include <exception>
 #include <limits>
 #include <memory>
 #include <string>
@@ -13,8 +12,7 @@
 #include "hogd/base/rpc_message_size.h"
 #include "hogd/base/rpc_server.h"
 #include "hogd/base/test.h"
-#include "hogd/base/xdr_util.h"
-#include "hogd/crypto/crypto.h"
+#include "hogd/genesis/genesis_block.h"
 #include "hogd/genesis/genesis_configuration.h"
 #include "hogd/hog_auth/auth_server.h"
 #include "hogd/hog_auth/dbauth_client.h"
@@ -32,6 +30,7 @@
 #include "sched_db.hh"
 #include "sched_event.hh"
 #include "transaction.hh"
+#include "x23/cleanup.h"
 
 namespace hogd {
 
@@ -44,12 +43,9 @@ MempoolTestInfra::MempoolTestInfra(const Options &options)
         sched_db_server_->impl(), mempool_auth_server_->impl(),
         options.network_hash, options.mempool_tx_size_limit))
 {
-  try {
-    start(options);
-  } catch (...) {
-    prepare_for_failed_construction();
-    throw;
-  }
+  x23::Defer cleanup([this] { prepare_for_failed_construction(); });
+  start(options);
+  cleanup.release();
 }
 
 void
@@ -151,38 +147,23 @@ MempoolTestInfra::start(const Options &options)
     SignedTransactionBatch ceremony_txs;
     ceremony_txs.append_range(
         builder.make_genesis_ceremony_transactions(cost_model));
-    GenesisCeremonyRequest request{
-        .expected_parent_height = 0,
-        .expected_parent_value_hash = sha256(parent.db_tip().value),
-        .context = ProposalContext{.protocol = 0},
-        .transactions = t_to_parallel_batch(ceremony_txs)(),
-    };
-    CHECK_EQ(mempool_coord_server_->impl()
-                 ->schedulercoord_commit_genesis_ceremony(std::move(request))()
-                 .outcome(),
-             GenesisCeremonyOutcome::GenesisCeremonyCommitted);
+    GenesisBlock::execute_and_commit(*mempool_coord_server_->impl(),
+                                     parent.db_tip(), ceremony_txs);
   }
 }
 
 void
 MempoolTestInfra::prepare_for_failed_construction() noexcept
 {
-  try {
-    // The scheduler only exists once the coordinator intro completed the
-    // mempool's finish_init(); a rejected intro never registers one.
-    std::shared_ptr<Scheduler> scheduler =
-        mempool_coord_server_.impl()->scheduler();
-    if (scheduler != nullptr) {
-      sched_db_server_.impl()->reset_scheduler()();
-      scheduler->shut_down()();
-    }
-    executor_.shut_down();
-  } catch (const std::exception &e) {
-    error("MempoolTestInfra failed-start cleanup received exception: {}",
-          e.what());
-  } catch (...) {
-    error("MempoolTestInfra failed-start cleanup received exception");
+  // The scheduler only exists once the coordinator intro completed the
+  // mempool's finish_init(); a rejected intro never registers one.
+  std::shared_ptr<Scheduler> scheduler =
+      mempool_coord_server_.impl()->scheduler();
+  if (scheduler != nullptr) {
+    sched_db_server_.impl()->reset_scheduler()();
+    scheduler->shut_down();
   }
+  executor_.shut_down();
 }
 
 } // namespace hogd

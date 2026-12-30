@@ -4,13 +4,11 @@
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
-#include <cstdio>
 #include <cstring>
-#include <exception>
+#include <expected>
 #include <limits>
 #include <memory>
 #include <optional>
-#include <stdexcept>
 #include <tuple>
 #include <type_traits>
 #include <unistd.h>
@@ -56,9 +54,8 @@ public:
   {
     // The transaction must have been explicitly committed or aborted before the
     // handler is destroyed. We deliberately do NOT abort here: the abort path
-    // issues a DB RPC that can throw, and the destructor runs at an implicit
-    // noexcept boundary, so a throwing abort would terminate the process
-    // instead of surfacing a structured error (issue #2488). close_syscall_
+    // issues a DB RPC that can fail, and a destructor cannot return the
+    // structured error (issue #2488). close_syscall_
     // handler() aborts any still-open transaction before deleting the handler,
     // so reaching this point uncommitted is a programming error.
     CHECK(transaction_committed_or_aborted_);
@@ -132,16 +129,9 @@ public:
   // that entered the FFI call.
   class ScopedContext {
   public:
-    explicit ScopedContext(SyscallHandlerContext *ctx) noexcept : pushed_(ctx)
+    explicit ScopedContext(SyscallHandlerContext *ctx) : pushed_(ctx)
     {
-      try {
-        context_stack_.push_back(ctx);
-      } catch (std::exception const &e) {
-        std::fputs("ScopedContext: cannot grow the context stack: ", stderr);
-        std::fputs(e.what(), stderr);
-        std::fputc('\n', stderr);
-        std::terminate(); // noexcept: the reason is already reported
-      }
+      context_stack_.push_back(ctx);
     }
     ~ScopedContext()
     {
@@ -158,39 +148,15 @@ public:
     SyscallHandlerContext *pushed_;
   };
 
-  // noexcept because this is reachable through the exported C entry point,
-  // where a throw would unwind across the ABI into Rust. Growing the stack can
-  // fail; making that an explicit std::terminate() is the defined behavior, and
-  // the diagnostic below is allocation-free so the reason still lands (same
-  // reasoning as the guard logging, issue #2559).
   [[nodiscard]]
-  bool push_context() noexcept
+  bool push_context()
   {
     if (get_context() != nullptr) {
-      // error() formats and allocates, so this diagnostic can throw. That must
-      // not escape: this function is noexcept and has a structured rejection to
-      // report, which a terminate would throw away. Keep it best-effort and
-      // report a logging failure via fputs (no allocation) rather than silently
-      // dropping it, so the guard still returns false (issue #2559).
-      try {
-        error("push_context error: threadlocal SyscallHandlerContext already "
-              "exists");
-      } catch (std::exception const &e) {
-        std::fputs("error logging push_context guard: ", stderr);
-        std::fputs(e.what(), stderr);
-        std::fputc('\n', stderr);
-      }
+      error("push_context error: threadlocal SyscallHandlerContext already "
+            "exists");
       return false;
     }
-
-    try {
-      context_stack_.push_back(this);
-    } catch (std::exception const &e) {
-      std::fputs("push_context: cannot grow the context stack: ", stderr);
-      std::fputs(e.what(), stderr);
-      std::fputc('\n', stderr);
-      std::terminate(); // noexcept: the reason is already reported
-    }
+    context_stack_.push_back(this);
     return true;
   }
 
@@ -237,14 +203,8 @@ public:
   // all frames off of the transaction.
   //
   // This intentionally keys off mock_runtime_stack_ rather than the lower
-  // invocation-frame stack (to_handler().is_running()): a mock callback that
-  // throws unwinds before finish_frame() pops the lower frame, so the
-  // invocation-frame stack can legitimately retain a dangling frame on a
-  // handler that must still close cleanly (#2470). mock_runtime_stack_ is
-  // RAII-managed, so it is the signal for "frames the harness still owes a
-  // finish". The half-open-frame window where the two stacks could diverge
-  // during open is closed by making start_mock_invocation_frame()
-  // exception-atomic (#2507, #2560).
+  // invocation-frame stack (to_handler().is_running()): it is RAII-managed, so
+  // it is the signal for "frames the harness still owes a finish" (#2470).
   [[nodiscard]] bool can_be_closed() const
   {
     return mock_runtime_stack_.empty();
@@ -294,21 +254,15 @@ private:
   // (issue #2572). Released in the destructor (members destroyed in reverse
   // declaration order, so after handler_).
   //
-  // Admission can be refused: a DB lifecycle transition (advance_new_block(),
-  // free_db()) already in flight is about to replace or destroy the state this
-  // handler would borrow, so there is nothing valid to bind to (issue #3049).
-  // Throwing from the guard aborts construction before any DB state is
-  // borrowed; the FFI entry points turn that into
-  // kTestFFIErrorCodeUnrecoverableError.
+  // Admission is refused while a DB lifecycle transition (advance_new_block(),
+  // free_db()) is in flight (issue #3049). The FFI entry points hold a
+  // DBContext::Borrow here, which keeps one from starting.
   class OpenHandlerGuard {
   public:
     explicit OpenHandlerGuard(DBContext &db) : db_(db)
     {
-      if (!db_.try_register_open_handler()) {
-        throw std::runtime_error(
-            "cannot open a syscall handler while a DB lifecycle operation is "
-            "in flight");
-      }
+      const bool registered = db_.try_register_open_handler();
+      CHECK(registered);
     }
     ~OpenHandlerGuard() { db_.unregister_open_handler(); }
     OpenHandlerGuard(OpenHandlerGuard const &) = delete;
@@ -328,9 +282,15 @@ private:
         .gas_consumed = 0,
         .serialized_trace = kNullBuffer,
         .serialized_events = kNullBuffer,
+        .serialized_outbound_messages = kNullBuffer,
         .ffi_error_code = code,
     };
   };
+
+  // Serializes [items] into [out], leaving it null when there are none.
+  template<typename Items>
+  static std::expected<void, TestFFIErrorCode>
+  serialize_unless_empty(Items const &items, FFIDataBuffer &out) noexcept;
 
   // A frame-open failure with no verdict: only validate_new_invocation()
   // produces one.
@@ -413,7 +373,7 @@ private:
   bool root_invoke_owns_context_ = false;
   // Set immediately before SystemCallHandler::root_invoke() is entered.
   // root_invoke() consumes root_invocation_ early (before any frame starts), so
-  // a pre-frame setup throw -- e.g. a runtime-resolution allocation failure --
+  // a pre-frame setup error -- e.g. a failure to resolve the runtime --
   // leaves the handler live with last_frame_finished_ still false. A retry
   // would then re-enter the core CHECK(root_invocation_.has_value()); this flag
   // lets the wrapper reject the retry with a structured error instead (issue
@@ -456,21 +416,24 @@ mock_syscall_parser(SyscallNo syscall_no, uint64_t arg1, uint64_t arg2,
                     uint64_t arg7)
 {
   auto input_args = std::tuple{arg1, arg2, arg3, arg4, arg5, arg6, arg7};
-  using syscall_t =
-      SyscallTypes<std::remove_const_t<decltype(SyscallMeta::kInnerFunc)>>;
+  using syscall_t = SyscallTypesOf<SyscallMeta>;
 
   auto *handler = SyscallHandlerContext::get_context();
-  if (!handler) {
+  if (!handler && !kSyscallIsStateless<SyscallMeta>) {
     error("Unrecoverable: mock_syscall_parser got null "
           "SyscallHandlerContext for syscall {}",
           std::to_underlying(syscall_no));
     return unrecoverable_error();
   }
 
-  auto *mock_runtime = handler->get_mock_runtime();
-  CHECK(mock_runtime != nullptr);
-  auto *gas_runtime = dynamic_cast<MockGasRuntime *>(mock_runtime);
-  CHECK(gas_runtime != nullptr);
+  // Null outside a transaction, where there is no frame to charge.
+  MockGasRuntime *gas_runtime = nullptr;
+  if (handler) {
+    auto *mock_runtime = handler->get_mock_runtime();
+    CHECK(mock_runtime != nullptr);
+    gas_runtime = dynamic_cast<MockGasRuntime *>(mock_runtime);
+    CHECK(gas_runtime != nullptr);
+  }
 
   // A *value* argument slot (a by-value integral/enum, as opposed to a memory
   // offset) whose value does not fit a 32-bit slot could never have been
@@ -481,13 +444,13 @@ mock_syscall_parser(SyscallNo syscall_no, uint64_t arg1, uint64_t arg2,
   // references, optional pointers) legitimately carry full 64-bit host pointers
   // and the all-ones null sentinel, so they are excluded from this check.
   const bool value_slot_overflow =
-      [&]<size_t... Is>(TupleIndexSequence<Is...> /*unused*/) -> bool {
+      [&]<size_t... Is>(std::index_sequence<Is...> /*unused*/) -> bool {
     return (((std::integral<typename syscall_t::template arg_i<Is>> ||
               std::is_enum_v<typename syscall_t::template arg_i<Is>>) &&
              std::get<syscall_t::template offset_i<Is>()>(input_args) >
                  std::numeric_limits<uint32_t>::max()) ||
             ... || false);
-  }(from_index_sequence(std::make_index_sequence<syscall_t::kNumArgs>{}));
+  }(std::make_index_sequence<syscall_t::kNumArgs>{});
   if (value_slot_overflow) {
     return unrecoverable_error();
   }
@@ -495,7 +458,7 @@ mock_syscall_parser(SyscallNo syscall_no, uint64_t arg1, uint64_t arg2,
   // Again, parameter packs as structured bindings gets rid of the annoying
   // lambda context
   return [&]<size_t... Is>(
-             TupleIndexSequence<Is...> /*unused*/) -> ForeignHostFnResult {
+             std::index_sequence<Is...> /*unused*/) -> ForeignHostFnResult {
     AliasGuard guard;
     // Attempt to load syscall arguments from regular machine, not contract)
     // memory.
@@ -510,14 +473,17 @@ mock_syscall_parser(SyscallNo syscall_no, uint64_t arg1, uint64_t arg2,
     // localhost socket, not an in-process fake -- but blocking is legal here
     // because the harness thread is never an x23 ThreadPool worker
     // (Async::operator() asserts exactly that).
-    auto [inner_res, gas] =
-        wrap_after_parse<SyscallMeta>(guard.check(), handler->to_handler(),
-                                      gas_runtime->gas_remaining(), syscall_no,
-                                      std::move(parsed_args))();
-    gas_runtime->consume_gas(gas);
+    auto [inner_res, gas] = wrap_after_parse<SyscallMeta>(
+        guard.check(), handler ? &handler->to_handler() : nullptr,
+        gas_runtime ? gas_runtime->gas_remaining()
+                    : std::numeric_limits<GasAmount>::max(),
+        syscall_no, std::move(parsed_args))();
+    if (gas_runtime) {
+      gas_runtime->consume_gas(gas);
+    }
 
     return from_status(inner_res);
-  }(from_index_sequence(std::make_index_sequence<syscall_t::kNumArgs>{}));
+  }(std::make_index_sequence<syscall_t::kNumArgs>{});
 }
 
 } // namespace hogd

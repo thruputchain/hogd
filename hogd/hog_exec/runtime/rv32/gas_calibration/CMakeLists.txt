@@ -11,9 +11,11 @@ add_library(
   workloads.cc
 )
 
+# x23 supplies CHECK().
 target_link_libraries(
   rv32_gas_calibration
   rv32_isa_core
+  x23
 )
 
 target_include_directories(

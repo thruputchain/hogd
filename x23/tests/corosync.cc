@@ -18,6 +18,9 @@
 
 using namespace x23;
 
+static_assert(!std::is_convertible_v<CoroSharedLock<> &, CoroLock &>);
+static_assert(!std::is_convertible_v<CoroSharedLock<TestLock> &, TestLock &>);
+
 namespace {
 
 template<bool Prefer, typename T>
@@ -105,7 +108,8 @@ struct InhibitedLock : CoroLock {
 };
 
 struct BlockingLock : TestLock {
-  std::binary_semaphore waiting_{0};
+  std::binary_semaphore &waiting_;
+  explicit BlockingLock(std::binary_semaphore &waiting) : waiting_(waiting) {}
   void block_until_free()
   {
     waiting_.release();
@@ -114,7 +118,8 @@ struct BlockingLock : TestLock {
 };
 
 struct SharedBase : TestLock {
-  int calls_ = 0;
+  int &calls_;
+  explicit SharedBase(int &calls) : calls_(calls) {}
   void block_while_inhibited() { ++calls_; }
 };
 
@@ -267,20 +272,22 @@ TEST(CoroSharedLock, ReadersBeforeAndAfterExclusiveLock)
 TEST(CoroSharedLock, BlockingBaseAndInheritedInhibitionHook)
 {
   ThreadPool pool(4);
-  CoroSharedLock<BlockingLock> lock(pool);
+  std::binary_semaphore waiting{0};
+  CoroSharedLock<BlockingLock> lock(pool, waiting);
   lock.lock();
   auto reader = [&](this auto) -> Async<int> {
     auto holder = co_await lock.coro_lock_shared();
     co_return 31;
   }();
-  lock.waiting_.acquire();
+  waiting.acquire();
   lock.unlock();
   EXPECT_EQ(reader(), 31);
   pool.drain();
 
-  CoroSharedLock<SharedBase> inherited(pool);
+  int calls = 0;
+  CoroSharedLock<SharedBase> inherited(pool, calls);
   inherited.lock();
-  EXPECT_EQ(inherited.calls_, 1);
+  EXPECT_EQ(calls, 1);
   inherited.unlock();
 }
 

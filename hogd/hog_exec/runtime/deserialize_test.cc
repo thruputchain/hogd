@@ -194,7 +194,7 @@ template<x23::is_xdr_struct T> struct DeserializeBranch<T> {
 };
 
 // Required so the is_xdr_struct specialization above can recurse
-// through a struct containing a union field — without this, the
+// through a struct containing a union field; without this, the
 // nested DeserializeBranch<UnionType> instantiation has no
 // definition and the struct case fails to compile.  Emits only a
 // valid encoding of the default-constructed value; the union's
@@ -231,12 +231,12 @@ run_deserialize_test(std::vector<uint8_t> const &choices = {})
                   auto data = DeserializeBranch<T>::branch(set, exists_failure);
 
                   T value;
-                  try {
-                    x23::deserialize(&value, x23::BufView(data));
-                  } catch (const x23::XdrException &e) {
+                  if (auto status =
+                          x23::try_deserialize(&value, x23::BufView(data));
+                      !status) {
                     found_failure = true;
                     if (found_failure != exists_failure) {
-                      warn("got unexpected error: {}", e.what());
+                      warn("got unexpected error: {}", status.error());
                     }
                   }
 

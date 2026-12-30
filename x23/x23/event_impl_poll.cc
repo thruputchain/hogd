@@ -19,18 +19,21 @@
 
 namespace x23::detail {
 
-CoroPollImpl::CoroPollImpl(ThreadPool &pool_) : pool_(pool_)
+Errno
+CoroPollImpl::try_init()
 {
   int fds[2];
   if (pipe(fds))
-    Errno{}.raise("pipe");
-  for (int i = 0; i < 2; ++i) {
-    fcntl(fds[i], F_SETFD, 1);
-    selfpipe_[i].reset(fds[i]);
-  }
-  // Don't combine loops; set_nonblock might throw.
+    return Errno{};
   for (int i = 0; i < 2; ++i)
-    set_nonblock(selfpipe_[i].get());
+    selfpipe_[i].reset(fds[i]);
+  for (auto &fd : selfpipe_) {
+    if (fcntl(fd.get(), F_SETFD, FD_CLOEXEC) == -1)
+      return Errno{};
+    if (auto err = try_set_nonblock(fd))
+      return err;
+  }
+  return 0;
 }
 
 CoroPollImpl::~CoroPollImpl()
@@ -81,8 +84,8 @@ CoroPollImpl::get_rw(BorrowedFd fd)
   return {f.reader(), f.writer()};
 }
 
-void
-CoroPollImpl::check(int timeout)
+Errno
+CoroPollImpl::try_check(int timeout)
 {
   std::vector<struct pollfd> pollfds;
   {
@@ -101,15 +104,15 @@ CoroPollImpl::check(int timeout)
   int n = poll(pollfds.data(), pollfds.size(), timeout);
   if (n <= 0) {
     if (n < 0 && errno != EINTR)
-      Errno{}.raise("poll");
-    return;
+      return Errno{};
+    return 0;
   }
   if (pollfds[0].revents) {
     char buf[64];
     while (::read(selfpipe_[0].get(), &buf, sizeof(buf)) == sizeof(buf))
       ;
     if (!--n)
-      return;
+      return 0;
   }
 
   auto ptr = state_.take();
@@ -129,6 +132,7 @@ CoroPollImpl::check(int timeout)
   }
   ptr.reset();
   pool_.go(std::move(cbs));
+  return 0;
 }
 
 int
@@ -185,6 +189,16 @@ CoroPollImpl::poison(BorrowedFd fd)
   auto work = report_badfd(f);
   s.reset();
   pool_.go(std::move(work));
+}
+
+bool
+CoroPollImpl::poisoned(BorrowedFd fd)
+{
+  auto s = state_.take();
+  if (stop_requested())
+    return true;
+  auto it = s->find(fd.get());
+  return it != s->end() && it->second.poisoned;
 }
 
 void

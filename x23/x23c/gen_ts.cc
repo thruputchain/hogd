@@ -1,10 +1,12 @@
 #include <algorithm>
 #include <cctype>
 #include <cstddef>
+#include <cstdio>
+#include <cstdlib>
 #include <format>
 #include <map>
+#include <print>
 #include <set>
-#include <stdexcept>
 #include <string>
 #include <type_traits>
 #include <utility>
@@ -99,10 +101,13 @@ struct GenTs {
   // All codecs live in proto.codec.X (the codec namespace object).
   static string codec_ref(const string &t)
   {
-    if (is_primitive_type(t))
-      throw std::runtime_error(
-          "codec_ref called on primitive type \"" + t +
-          "\"; use proc_codec_ref for compound codecs that wrap primitives");
+    if (is_primitive_type(t)) {
+      std::println(stderr,
+                   "codec_ref called on primitive type \"{}\"; use "
+                   "proc_codec_ref for compound codecs that wrap primitives",
+                   t);
+      std::abort();
+    }
     return "proto.codec." + t;
   }
 
@@ -184,13 +189,13 @@ GenTs::proc_codec_ref(const string &type)
     return it->second;
   }
 
-  // Local codec — reference the private const directly.
+  // Local codec: reference the private const directly.
   // NOTE: This relies on XDR convention that type definitions precede program
   // definitions.  Types declared after a program block will not yet be in
   // codec_names_ and will fall through to the external-reference path below.
   if (std::ranges::find(codec_names_, type) != codec_names_.end())
     return "_" + type;
-  // External type — reference via proto.codec with cast
+  // External type: reference via proto.codec with cast
   return std::format("proto.codec.{0} as XdrCodec<proto.{0}>", type);
 }
 
@@ -258,7 +263,7 @@ GenTs::map_bound(const string &b)
 // Bound in a TYPE position (FixedBytes<N>, VarArray<T, N>, ...). Numeric
 // literals pass through; named constants resolve via their @hidden same-name
 // type companion on the proto barrel. Empty (unbounded vec/string) returns
-// "" — callers fall back to the un-annotated type.
+// "", and callers fall back to the un-annotated type.
 string
 GenTs::map_bound_type(const string &b)
 {
@@ -287,13 +292,10 @@ GenTs::const_fits_u32(const string &val)
 {
   string v = val;
   std::erase(v, '\'');
-  try {
-    size_t pos = 0;
-    unsigned long long n = std::stoull(v, &pos, 0);
-    return pos == v.size() && n <= 0xFFFFFFFFULL;
-  } catch (const std::exception &) {
-    return false; // negative, overflowing, or malformed
-  }
+  // Negative values wrap and overflowing ones saturate, both above u32.
+  char *end = nullptr;
+  unsigned long long n = std::strtoull(v.c_str(), &end, 0);
+  return !v.empty() && *end == '\0' && n <= 0xFFFFFFFFULL;
 }
 
 // One-line JSDoc echoing the XDR declaration for length-carrying decls
@@ -315,17 +317,17 @@ GenTs::xdr_doc(const Declaration &d, const string &base, bool is_typedef)
   switch (d.qual) {
   case Declaration::kArray:
     decl = std::format("{} {}[{}]", base, d.id, d.bound);
-    suffix = std::format(" — exactly {} {}", linked_bound, unit);
+    suffix = std::format(" (exactly {} {})", linked_bound, unit);
     break;
   case Declaration::kVec:
     decl = std::format("{} {}<{}>", base, d.id, d.bound);
     if (!d.bound.empty())
-      suffix = std::format(" — max {} {}", linked_bound, unit);
+      suffix = std::format(" (max {} {})", linked_bound, unit);
     break;
   case Declaration::kString:
     decl = std::format("string {}<{}>", d.id, d.bound);
     if (!d.bound.empty())
-      suffix = std::format(" — max {} {}", linked_bound, unit);
+      suffix = std::format(" (max {} {})", linked_bound, unit);
     break;
   default:
     return {};
@@ -357,7 +359,7 @@ GenTs::show_def(const ConstDef &c)
   // Type-level companion: a same-name type alias carrying the value as a
   // numeric literal type, so the const can parameterize array-bound types
   // (e.g. FixedArray<T, proto.kMaxSigners>). Emitted only for values that
-  // fit in u32 — XDR bounds are u32, and number literals at or above 2^53
+  // fit in u32: XDR bounds are u32, and number literals at or above 2^53
   // silently lose precision. @hidden keeps the alias out of TypeDoc output.
   if (const_fits_u32(c.val)) {
     prtop("/**\n");
@@ -424,7 +426,7 @@ GenTs::show_def(const Typedef &d)
       prbottom("}};\n");
     }
     else {
-      // Branded alias of user type — intersect with base type, delegate
+      // Branded alias of user type: intersect with base type, delegate
       // codec.  The base may itself be a nullable (pointer) typedef, possibly
       // from another file, so brand only the non-null part and carry the
       // base's null arm (Extract yields never for non-nullable bases).
@@ -473,7 +475,7 @@ GenTs::show_def(const Typedef &d)
       prbottom("}};\n");
     }
     else {
-      // Fixed-size array of user type — branded, length-typed
+      // Fixed-size array of user type: branded, length-typed
       string tref = ts_ref(base);
       string cref = codec_ref(base);
       string factory = to_camel_case(d.id);
@@ -527,7 +529,7 @@ GenTs::show_def(const Typedef &d)
       prbottom("}};\n");
     }
     else {
-      // Variable-length array of user type — branded, carrying its max_length
+      // Variable-length array of user type: branded, carrying its max_length
       string tref = ts_ref(base);
       string cref = codec_ref(base);
       string factory = to_camel_case(d.id);
@@ -638,7 +640,7 @@ GenTs::show_def(const ProgDef &prog)
 
     // Generate multi-arg request structs for procedures with >1 arg.
     // Save codec_names_ size so args structs don't leak into the public
-    // codec namespace — they are internal to the RpcProgramMeta block.
+    // codec namespace; they are internal to the RpcProgramMeta block.
     auto codec_names_before = codec_names_.size();
     for (const auto &proc : vers.procs) {
       vector<string> real_args;
@@ -936,7 +938,7 @@ GenTs::gen_union_codec(const UnionBody &body, const string &name)
         prbottom("        break;\n");
         prbottom("      }}\n");
       }
-      // default: void — nothing to encode, omit from switch
+      // default: void, so nothing to encode; omit from switch
       continue;
     }
 
@@ -945,7 +947,7 @@ GenTs::gen_union_codec(const UnionBody &body, const string &name)
 
     if (arm.decl.qual != Declaration::kVoid) {
       if (has_default_arm) {
-        // { disc: number } overlaps — cast to inline variant type
+        // { disc: number } overlaps: cast to inline variant type
         string ftype = ts_field_type(arm.decl, name);
         prbottom("      {{\n");
         prbottom("        const v = val as {{ {0}: number; {1}: {2} }};\n",
@@ -1000,7 +1002,7 @@ GenTs::gen_union_codec(const UnionBody &body, const string &name)
       if (has_default_arm && arm.cases.size() > 1) {
         // Multiple case labels narrow the discriminant to a union of literals,
         // which tsc cannot match against a single variant while the catch-all
-        // { disc: number } variant also accepts those literals — cast instead.
+        // { disc: number } variant also accepts those literals; cast instead.
         prbottom("        return {{ {0}, {1} }} as {2};\n", body.switch_id,
                  arm.decl.id, name);
       }
@@ -1010,11 +1012,11 @@ GenTs::gen_union_codec(const UnionBody &body, const string &name)
       }
     }
     else if (!has_default_arm) {
-      // No catch-all variant — need cast for void arms
+      // No catch-all variant: need cast for void arms
       prbottom("        return {{ {0} }} as {1};\n", body.switch_id, name);
     }
     else {
-      // Catch-all { disc: number } absorbs — no cast needed
+      // Catch-all { disc: number } absorbs: no cast needed
       prbottom("        return {{ {0} }};\n", body.switch_id);
     }
   }
@@ -1064,8 +1066,9 @@ GenTs::ts_field_type(const Declaration &d, const string &parent_name)
   case Declaration::kVoid:
     return "void";
   }
-  throw std::runtime_error(
-      std::format("Unknown declaration qual: {}", std::to_underlying(d.qual)));
+  std::println(stderr, "Unknown declaration qual: {}",
+               std::to_underlying(d.qual));
+  std::abort();
 }
 
 // ---- Field encode/decode ----

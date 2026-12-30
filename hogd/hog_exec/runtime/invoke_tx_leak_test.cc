@@ -15,8 +15,8 @@
 #include "hogd/base/types.h"
 #include "hogd/crypto/crypto.h"
 #include "hogd/hog_exec/common/status.h"
+#include "hogd/hog_exec/components/contract_trait.h"
 #include "hogd/hog_exec/precompiles/native_contract_builder.h"
-#include "hogd/hog_exec/runtime/contract_trait.h"
 #include "hogd/hog_exec/runtime/item/deployed_contract.h"
 #include "hogd/hog_exec/runtime/multiplexed_context.h"
 #include "hogd/hog_exec/runtime/native_contract_test_framework.h"
@@ -118,9 +118,10 @@ TEST(InvokeTxLeakTest, OversizedFinalCommitAbortsInvokeTx)
                 ContractAddress deployed{};
                 auto r = co_await ctx.syscall<SyscallNo::kDeployContract>(
                     kDeployNonce, contract_hash, deployed);
-                if (!r.has_value())
+                if (!r.has_value()) {
                   co_return NativeContractBuilder::host_fn_error_conversion(
                       r.error());
+                }
                 if (r.value() != SyscallErrorCode::kSyscallErrorCodeNone)
                   co_return InvokeError{InvokeErrorCode::Deterministic};
                 co_return InvokeStatus<void>{};
@@ -177,7 +178,7 @@ TEST(InvokeTxLeakTest, OversizedFinalCommitAbortsInvokeTx)
       NativeContractTestFramework::make_contract_data_addrkey(kDeployerAddr,
                                                               "leak_probe"))();
   EXPECT_FALSE(probe.has_value())
-      << "BlockTX should be gone after discard — leaked InvokeTX kept it alive";
+      << "BlockTX should be gone after discard; leaked InvokeTX kept it alive";
 }
 
 } // namespace hogd

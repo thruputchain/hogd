@@ -265,19 +265,18 @@ private:
     query.height = 0;
     query.order = IterationOrder::IterationOrderAscending;
     query.limit = 1;
-    try {
-      const TransactionRefPageResult result =
-          client_.get_transactions_by_block(query)();
-      if (result.outcome() != IndexerQueryOutcome::IndexerQueryOk) {
-        // Expected while the indexer is still opening its database.
-        return -1;
-      }
-      return result.page().latest_block;
-    } catch (const std::exception &e) {
+    const auto result = IndexerBlockExplorer1::try_client{client_.__send_call}
+                            .get_transactions_by_block(query)();
+    if (!result) {
       warn_every_n_sec(1.0, "indexer latency probe: watermark read failed: {}",
-                       e.what());
+                       result.error());
       return -1;
     }
+    if (result->outcome() != IndexerQueryOutcome::IndexerQueryOk) {
+      // Expected while the indexer is still opening its database.
+      return -1;
+    }
+    return result->page().latest_block;
   }
 
   indexer_block_explorer_client_t client_;

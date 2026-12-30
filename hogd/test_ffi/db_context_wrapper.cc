@@ -6,7 +6,6 @@
 #include <format>
 #include <memory>
 #include <optional>
-#include <stdexcept>
 #include <string>
 
 #include "auth_card.hh"
@@ -14,16 +13,19 @@
 #include "consensus.hh"
 #include "db_sched.hh"
 #include "genesis.hh"
+#include "hogd/base/log.h"
 #include "hogd/base/rpc_client.h"
 #include "hogd/base/rpc_message_size.h"
 #include "hogd/genesis/genesis_configuration.h"
 #include "hogd/hog_auth/auth_server.h"
 #include "hogd/hog_auth/dbauth_client.h"
+#include "hogd/hog_exec/common/status.h"
 #include "hogd/hog_exec/runtime/event_server_proxy.h"
 #include "hogd/hog_exec/runtime/item/database_proxy.h"
 #include "hogd/hog_exec/runtime/item/storage_snapshot_cache.h"
 #include "hogd/hog_mempool/config_hash.h"
 #include "hogd/storage_cost/storage_cost_model.h"
+#include "hogd/test_ffi/test_bindings.h"
 #include "hogd/version.h"
 #include "rpc_types.hh"
 #include "storage_cost.hh"
@@ -106,11 +108,13 @@ DBContext::DBContext(StorageCostModelXdr const &cost_model,
       db_sched_client_.dbsched_load_genesis_configuration(genesis_configuration,
                                                           genesis_value);
   if (res != DbSchedResult::DbSchedResultOK) {
-    throw std::runtime_error(
-        "DBContext: dbsched_load_genesis_configuration failed");
+    error("DBContext: dbsched_load_genesis_configuration failed");
+    return;
   }
 
-  advance_new_block();
+  const TestFFIErrorCode advanced = advance_new_block();
+  CHECK(advanced == kTestFFIErrorCodeNone);
+  initialized_ = true;
 }
 
 BlockExecutionContext
@@ -122,7 +126,7 @@ DBContext::block_execution_context() const
   };
 }
 
-void
+TestFFIErrorCode
 DBContext::advance_new_block(BlockExecutionMode mode,
                              std::optional<TimePoint> block_timepoint)
 {
@@ -131,18 +135,15 @@ DBContext::advance_new_block(BlockExecutionMode mode,
   const TimePoint next_timepoint =
       block_timepoint.value_or(wall_clock_timepoint());
   if (next_timepoint < block_timepoint_) {
-    throw BackwardsTimepointError(
-        std::format("advance_new_block: block timepoint {} is earlier than "
-                    "the block it follows ({})",
-                    next_timepoint, block_timepoint_));
+    error("advance_new_block: block timepoint {} is earlier than the block it "
+          "follows ({})",
+          next_timepoint, block_timepoint_);
+    return kTestFFIErrorCodeInvalidArgument;
   }
 
   if (current_block_id_ > 0) {
     auto res = db_sched_client_.dbsched_close_snapshot(current_block_id_);
-    if (res.result() != DbSchedResult::DbSchedResultOK) {
-      throw std::runtime_error(
-          "advance_new_block: dbsched_close_snapshot failed");
-    }
+    CHECK(res.result() == DbSchedResult::DbSchedResultOK);
 
     // block_timepoint_ still holds the outgoing block's value here; the new
     // block's is assigned below. Without this the committed header records 0
@@ -153,10 +154,7 @@ DBContext::advance_new_block(BlockExecutionMode mode,
     value.proposal_header.network_hash = network_hash_;
     value.proposal_header.block_timepoint = block_timepoint_;
     res = db_sched_client_.dbsched_commit_snapshot(current_block_id_, value);
-    if (res.result() != DbSchedResult::DbSchedResultOK) {
-      throw std::runtime_error(
-          "advance_new_block: dbsched_commit_block failed");
-    }
+    CHECK(res.result() == DbSchedResult::DbSchedResultOK);
     committed_height_++;
 
     event_server_.close_block(current_block_id_, current_block_id_)();
@@ -165,9 +163,7 @@ DBContext::advance_new_block(BlockExecutionMode mode,
   auto res =
       db_sched_client_.dbsched_create_snapshot(current_block_id_,
                                                current_block_id_ + 1, mode);
-  if (res != DbSchedResult::DbSchedResultOK) {
-    throw std::runtime_error("advance_new_block: dbsched_open_snapshot failed");
-  }
+  CHECK(res == DbSchedResult::DbSchedResultOK);
 
   current_block_id_++;
   block_timepoint_ = next_timepoint;
@@ -178,21 +174,15 @@ DBContext::advance_new_block(BlockExecutionMode mode,
   // Blocking is legal here: the FFI entrypoint is not an x23 ThreadPool
   // worker, which Async::operator() asserts.
   auto load_res = snapshot_cache_->load_db_tip()();
-  if (!load_res.has_value()) {
-    throw std::runtime_error("advance_new_block: load_db_tip failed");
-  }
+  CHECK(load_res.has_value());
   event_server_.open_block(current_block_id_)();
+  return kTestFFIErrorCodeNone;
 }
 
-std::optional<WireStorageItem>
+SystemStatus<std::optional<WireStorageItem>>
 DBContext::get_snapshot_item(AddressAndKey const &addrkey)
 {
-  auto res = db_proxy_->get_snapshot_item(current_block_id_, addrkey)();
-  if (!res) {
-    throw std::runtime_error("get_snapshot_item failed");
-  }
-
-  return res.value();
+  return db_proxy_->get_snapshot_item(current_block_id_, addrkey)();
 }
 
 } // namespace hogd

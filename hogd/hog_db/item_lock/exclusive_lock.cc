@@ -3,6 +3,7 @@
 #include <cassert>
 #include <set>
 
+#include "address_auth.hh"
 #include "db_conflict.hh"
 #include "hogd/base/log.h"
 #include "hogd/base/types.h"
@@ -19,6 +20,7 @@ namespace hogd {
 HogDbStatus<int128_t>
 ExclusiveLock::try_atomic_change_lock(const ItemChange * /*unused*/,
                                       const ItemChange *after,
+                                      const AddressAuthData *committed_auth_row,
                                       const LockContext &ctx)
 {
   assert(after != nullptr);
@@ -58,20 +60,18 @@ ExclusiveLock::try_atomic_change_lock(const ItemChange * /*unused*/,
     // Refused here, at reservation: the AuthLock admission that commit_change
     // runs comes after the transaction's balance changes are committed, and
     // a conflict there poisons the block.
-    if (item.introduces_duplicate_signer()) {
+    if (item.introduces_duplicate_signer(committed_auth_row)) {
       return ctx.conflict(DbConflictCode::DuplicateSigner);
     }
     // A change that leaves no row reserves nothing, as AuthLock charges it.
-    if (!item.writes_row()) {
+    if (!item.writes_row(committed_auth_row)) {
       return 0;
     }
-    return ctx.cost_model->get_auth_data_cost(item.count_active_keys());
+    return ctx.cost_model->get_auth_data_cost(
+        item.count_active_keys(committed_auth_row));
   }
   if (after->is_retrocausal_queue()) {
     // Delegate validation and consume-counting to RetrocausalQueueLock.
-    // We intentionally discard its returned cost and compute our own tight
-    // cost that accounts for consumes immediately, since there is no
-    // concurrency concern under an exclusive lock.
     // Read the change in place rather than via to_retrocausal_queue(), which
     // would deep-copy the entire typed cumulative delta (nested QueueEntry
     // buffers and payloads) into an optional just to validate it. Mirrors the
@@ -85,12 +85,18 @@ ExclusiveLock::try_atomic_change_lock(const ItemChange * /*unused*/,
       return cost;
     }
 
+    // A change that is exclusive only by ItemChange::narrow() reserves the
+    // shared-lock price: a validator takes a shared lock for the same change
+    // and has to afford it. Only a permanently exclusive change, which no
+    // other transaction can join, gets the tight price computed below.
+    if (!after->is_permanent_exclusive()) {
+      return cost;
+    }
+
     // Under exclusive lock there is no concurrency, so every
     // current-block consumed entry must have been added by this same TX.
     // Verify identity: each consumed entry exists in added_entries.
-    if (inner->delta().consume &&
-        !inner->delta().consume->current_block_consumed.empty()) {
-      auto const &consumed = inner->delta().consume->current_block_consumed;
+    if (auto consumed = inner->current_block_consumed(); !consumed.empty()) {
       auto const &added = inner->delta().insert.added_entries;
 
       std::multiset<QueueEntry> added_set(added.begin(), added.end());
@@ -112,9 +118,7 @@ ExclusiveLock::try_atomic_change_lock(const ItemChange * /*unused*/,
     uint64_t live = (*meta)->live_entries;
     uint64_t added = inner->delta().insert.added_entries.size();
     uint64_t consumed = inner->consumed_past_entries_;
-    if (inner->delta().consume) {
-      consumed += inner->delta().consume->current_block_consumed.size();
-    }
+    consumed += inner->current_block_consumed().size();
 
     if (consumed > live + added) {
       return HogDbError{HogDbCode::kInvalidExecutorBehavior};

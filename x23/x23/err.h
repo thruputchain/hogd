@@ -11,6 +11,8 @@
 #include <type_traits>
 #include <variant>
 
+#include <x23/debug.h>
+
 namespace x23 {
 
 // ErrorBase provides a wrapper for all error types. It provides
@@ -48,21 +50,31 @@ public:
     return std::error_code(self.raw_code(), self.category());
   }
 
-  // raise converts the derived error to a system error and throws it.
+  // raise throws a system error, or panics when exceptions are disabled.
   [[noreturn]] void raise(this const auto &self)
   {
+#ifdef __cpp_exceptions
     throw std::system_error(self.error_code());
+#else
+    panic("{}", self.error_code().message());
+    std::unreachable();
+#endif
   }
 
-  // raise converts the derived error to a system error that includes additional
-  // text and throws it.
+  // Include additional context in the system error or panic.
   template<typename... Args>
   [[noreturn]] void raise(this const auto &self,
                           std::format_string<Args...> fmt, Args &&...args)
   {
+#ifdef __cpp_exceptions
     throw std::system_error{self.error_code(),
                             std::vformat(fmt.get(),
                                          std::make_format_args(args...))};
+#else
+    panic("{}: {}", std::vformat(fmt.get(), std::make_format_args(args...)),
+          self.error_code().message());
+    std::unreachable();
+#endif
   }
 
 protected:

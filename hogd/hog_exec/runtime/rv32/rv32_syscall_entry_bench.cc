@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "db_conflict.hh"
+#include "hogd/base/bits.h"
 #include "hogd/base/network_config_params.h"
 #include "hogd/base/types.h"
 #include "hogd/crypto/crypto.h"
@@ -72,6 +73,10 @@ constexpr uint32_t kOutputAddressA = 0x0400;
 constexpr uint32_t kOutputAddressB = 0x0800;
 // Input buffer for the hashing syscalls, past both output pointers.
 constexpr uint32_t kInputAddress = 0x1000;
+// The registration row reuses one signer slot and a full ML-DSA key.
+constexpr uint32_t kRegistrationSchemeAddress = 0x0100;
+constexpr uint32_t kRegistrationWeightAddress = 0x0104;
+constexpr uint32_t kRegistrationKeyAddress = kInputAddress;
 // Place each signature and its public key/message below the hashing input.
 // Derive addresses from the swept lengths to prevent overlap.
 constexpr uint32_t kSignatureAddress = 0x0900;
@@ -142,6 +147,112 @@ static_assert(kBytestringWrittenLenAddress + sizeof(RuntimeMemoryLength) <=
                   kInputAddress,
               "bytestring arguments must not run into the payload buffer");
 
+// U256Sqrt operands, above the bytestring block. The routine's time moves
+// with the value, so three are measured and the price covers the dearest: a
+// small one, the largest, and a hash. Zero would return before any work.
+constexpr uint32_t kU256RegionAddress = kBytestringRegionAddress + 0x60;
+static_assert(kU256RegionAddress >=
+                  kBytestringWrittenLenAddress + sizeof(RuntimeMemoryLength),
+              "U256 operands must not overlap the bytestring block");
+constexpr uint32_t kU256SmallAddress = kU256RegionAddress;
+constexpr uint32_t kU256OnesAddress = kU256RegionAddress + 0x20;
+constexpr uint32_t kU256MixedAddress = kU256RegionAddress + 0x40;
+static_assert(sizeof(U256Le) == 32);
+static_assert(kU256MixedAddress + sizeof(U256Le) <= kInputAddress,
+              "U256 operands must not run into the hashing input");
+
+// MulDivRem operands and results, in the room between the two output pointers.
+//
+// A division's time moves with how many limbs the divisor has, and with two
+// branches that follow the operands: the test that takes one off a digit's
+// estimate, and the add-back. So each width is measured at every divisor
+// length. From two limbs up the operands were found by search, and take one
+// off the estimate twice for nearly every digit; AddBack's add the divisor
+// back for four digits of five. The Limbs1 and Mixed operands are SHA-256
+// output, bits that follow no pattern. The price covers the dearest row.
+struct MulDivRemRow {
+  std::string_view name;
+  SyscallNo syscall;
+  // 64-bit limbs, least significant first. A 128-bit row uses the low two.
+  std::array<uint64_t, 4> a;
+  std::array<uint64_t, 4> b;
+  std::array<uint64_t, 4> divisor;
+};
+
+constexpr std::array<MulDivRemRow, 9> kMulDivRemRows = {{
+    {.name = "U256MulDivRemLimbs1",
+     .syscall = SyscallNo::kU256MulDivRem,
+     .a = {0x5ce29d936b98978a, 0x114c52c0886df2e4, 0xe9b170cdd3ae528d,
+           0x096290eecbf2d545},
+     .b = {0xabeead39c6949bd1, 0xffcb3adf4e32a886, 0xae3e5a21a5dc2b88,
+           0x0dc67306e3b909df},
+     .divisor = {0x1b560fb9cbfd55b1, 0, 0, 0}},
+    {.name = "U256MulDivRemLimbs2",
+     .syscall = SyscallNo::kU256MulDivRem,
+     .a = {0xfffffffffffffffe, 0x8000000000000000, 0x8000000000000000,
+           0x8000000000000000},
+     .b = {0x00000000ffffffff, 2, 1, 0xfffffffffffffffe},
+     .divisor = {0x00000000ffffffff, 2, 0, 0}},
+    {.name = "U256MulDivRemLimbs3",
+     .syscall = SyscallNo::kU256MulDivRem,
+     .a = {0x00000000ffffffff, 1, 0xe8ea0ff0ba84880e, 0xbbac448e01611c15},
+     .b = {0x8000000000000000, 0, 0x7fffffffffffffff, 0xfffffffffffffffe},
+     .divisor = {0xffffffffffffffff, 0x00000000ffffffff, 1, 0}},
+    {.name = "U256MulDivRemLimbs4",
+     .syscall = SyscallNo::kU256MulDivRem,
+     .a = {1, 0xfffffffffffffffe, 0xc1ba6a26af1f249f, 0xfffffffffffffffe},
+     .b = {0xcaf97bdc90737abd, 0xf7013f3608eacd67, 0xffffffffffffffff,
+           0xfffffffffffffffe},
+     .divisor = {0x8000000000000001, 0xfffffffffffffffe, 0x00000000ffffffff,
+                 1}},
+    {.name = "U256MulDivRemAddBack",
+     .syscall = SyscallNo::kU256MulDivRem,
+     .a = {0x7ffffffffffffffe, 0xffffffffffffffff, 2, 0x8000000000000000},
+     .b = {0, 0xffffffffffffffff, 0xfffffffffffffffe, 0x8000000000000000},
+     .divisor = {0x7fffffffffffffff, 0xffffffffffffffff, 2,
+                 0x8000000000000000}},
+    {.name = "U256MulDivRemMixed",
+     .syscall = SyscallNo::kU256MulDivRem,
+     .a = {0x5ce29d936b98978a, 0x114c52c0886df2e4, 0xe9b170cdd3ae528d,
+           0x096290eecbf2d545},
+     .b = {0xabeead39c6949bd1, 0xffcb3adf4e32a886, 0xae3e5a21a5dc2b88,
+           0x0dc67306e3b909df},
+     .divisor = {0x1b560fb9cbfd55b1, 0xae74dffb78dd1c14, 0xc092243df3e8a35c,
+                 0xb6852a8de045d4e6}},
+    {.name = "U128MulDivRemLimbs1",
+     .syscall = SyscallNo::kU128MulDivRem,
+     .a = {0x5ce29d936b98978a, 0x114c52c0886df2e4, 0, 0},
+     .b = {0xabeead39c6949bd1, 0xffcb3adf4e32a886, 0, 0},
+     .divisor = {0x1b560fb9cbfd55b1, 0, 0, 0}},
+    {.name = "U128MulDivRemLimbs2",
+     .syscall = SyscallNo::kU128MulDivRem,
+     .a = {0x7fffffffffffffff, 0xffffffffffffffff, 0, 0},
+     .b = {0x8000000000000000, 0xfffffffffffffffe, 0, 0},
+     .divisor = {0xfffffffffffffffe, 0x0000000100000000, 0, 0}},
+    {.name = "U128MulDivRemMixed",
+     .syscall = SyscallNo::kU128MulDivRem,
+     .a = {0x5ce29d936b98978a, 0x114c52c0886df2e4, 0, 0},
+     .b = {0xabeead39c6949bd1, 0xffcb3adf4e32a886, 0, 0},
+     .divisor = {0x1b560fb9cbfd55b1, 0xae74dffb78dd1c14, 0, 0}},
+}};
+
+constexpr uint32_t kMulDivRemRegionAddress = kOutputAddressA + 0x40;
+// The three results, shared by every row.
+constexpr uint32_t kMulDivRemQuotientLoAddress = kMulDivRemRegionAddress;
+constexpr uint32_t kMulDivRemQuotientHiAddress = kMulDivRemRegionAddress + 0x20;
+constexpr uint32_t kMulDivRemRemainderAddress = kMulDivRemRegionAddress + 0x40;
+
+// A row's three operands, a then b then the divisor, 32 bytes apart.
+constexpr uint32_t
+mul_div_rem_operand_address(size_t row, size_t operand)
+{
+  return kMulDivRemRegionAddress + 0x60 +
+         (static_cast<uint32_t>((3 * row) + operand) * 0x20);
+}
+static_assert(mul_div_rem_operand_address(kMulDivRemRows.size(), 0) <=
+                  kOutputAddressB,
+              "MulDivRem operands must not run into the second output");
+
 // The value a Set writes and the buffer a Get fills, both at the hashing
 // input's address: no row issues a hash and a bytestring call, and the region
 // is already seeded with a nonzero pattern.
@@ -156,7 +267,7 @@ constexpr uint32_t kMaxBytestringBytes = kBytestringBytes.back();
 // The length the ecall-crossing rows use: the stock configured limit, so the
 // one length driven end to end is the largest a chain running this repo's
 // parameters would actually admit.
-constexpr size_t kBytestringVmRow = 3;
+constexpr size_t kBytestringVmRow = 4;
 static_assert(kBytestringVmRow < kBytestringBytes.size());
 static_assert(kBytestringBytes[kBytestringVmRow] == kDefaultMaxBytestringLen);
 static_assert(kBytestringPayloadAddress + kMaxBytestringBytes <=
@@ -324,21 +435,8 @@ public:
 
     // Use a child frame so address, calldata, and gas state exist and
     // GetMsgSender succeeds; the root frame has no sender.
-    auto outer = push_frame(inner_address_parent());
-    if (!outer.has_value()) {
-      setup_error_ = frame_push_error("outer", outer.error());
-      return;
-    }
-    outer_trace_ = std::move(outer).value();
-    auto inner = push_frame(inner_address());
-    if (!inner.has_value()) {
-      setup_error_ = frame_push_error("inner", inner.error());
-      // The outer frame is up and the dtor bails on a failed setup, so unwind
-      // it here rather than leaving it open on a dead fixture.
-      (void)pop_frame(std::move(outer_trace_), false);
-      return;
-    }
-    inner_trace_ = std::move(inner).value();
+    outer_trace_ = push_frame(inner_address_parent());
+    inner_trace_ = push_frame(inner_address());
 
     // Seed separate keys for warm Get and SetAdd rows. Missing keys would
     // measure a different result path.
@@ -350,13 +448,7 @@ public:
 
   ~SyscallBenchFixture()
   {
-    // Nothing to unwind when setup bailed: it pushed no frames, or unwound
-    // the ones it had pushed on its way out.
-    if (!setup_error_.empty()) {
-      return;
-    }
-    // Completed, not discarded: finish_frame() returns a MaybeAsync, and
-    // dropping one on its Async arm abandons the coroutine unrun.
+    // Run both completion coroutines before destroying the handler.
     (void)handler_.finish_frame(InvokeStatus<void>{},
                                 std::move(inner_trace_))();
     (void)handler_.finish_frame(InvokeStatus<void>{},
@@ -369,20 +461,6 @@ public:
   SyscallBenchFixture &operator=(SyscallBenchFixture &&) = delete;
 
   [[nodiscard]] SystemCallHandler &handler() { return handler_; }
-
-  // Why the fixture is unusable, if it is. Empty when setup completed. Every
-  // row checks this before touching the handler: a fixture that could not be
-  // built fails all of them by name instead of aborting the process partway
-  // through writing the JSON.
-  [[nodiscard]] const std::string &setup_error() const { return setup_error_; }
-
-  // Why a frame could not be pushed, named so a failed row says which one.
-  static std::string frame_push_error(std::string_view which,
-                                      const SystemError &error)
-  {
-    return std::format("could not push the {} frame: system error {}", which,
-                       error.raw_code());
-  }
 
   // Distinct, deterministic addresses so caller and callee differ.
   static ContractAddress make_address(uint8_t seed)
@@ -417,9 +495,7 @@ public:
   // leaves its return buffer in the fixture's inner frame.
   static ContractAddress copy_address() { return make_address(0x60); }
 
-  // Return admission failures to the benchmark so one invalid depth or
-  // reentrance case fails its row without truncating the whole JSON output.
-  [[nodiscard]] SystemStatus<std::unique_ptr<InvocationFrameTrace>>
+  [[nodiscard]] std::unique_ptr<InvocationFrameTrace>
   push_frame(ContractAddress address, Calldata calldata = {})
   {
     return handler_.start_frame(
@@ -544,7 +620,6 @@ private:
       framework_.make_new_system_call_handler(tx_, *runtime_context_);
   std::unique_ptr<InvocationFrameTrace> outer_trace_;
   std::unique_ptr<InvocationFrameTrace> inner_trace_;
-  std::string setup_error_;
   bool cold_pool_seeded_ = false;
   uint64_t next_cold_key_ = 0;
   uint64_t seeded_first_touch_keys_ = 0;
@@ -612,6 +687,39 @@ stateless_calls()
       make_call("GetCalldataLen", SyscallNo::kGetCalldataLen,
                 {kOutputAddressA, kOutputAddressB}),
   };
+}
+
+// U256Sqrt at the three values make_guest_memory places. No storage and no
+// frame state: what these cost beyond the crossing is the arithmetic.
+std::vector<SyscallCall>
+u256_sqrt_calls()
+{
+  return {
+      make_call("U256SqrtSmall", SyscallNo::kU256Sqrt,
+                {kU256SmallAddress, kOutputAddressA}),
+      make_call("U256SqrtOnes", SyscallNo::kU256Sqrt,
+                {kU256OnesAddress, kOutputAddressA}),
+      make_call("U256SqrtMixed", SyscallNo::kU256Sqrt,
+                {kU256MixedAddress, kOutputAddressA}),
+  };
+}
+
+// The MulDivRem rows, on the operands make_guest_memory places. Like
+// U256Sqrt's, what they cost beyond the crossing is the arithmetic.
+std::vector<SyscallCall>
+mul_div_rem_calls()
+{
+  std::vector<SyscallCall> calls;
+  calls.reserve(kMulDivRemRows.size());
+  for (size_t row = 0; row < kMulDivRemRows.size(); ++row) {
+    calls.push_back(make_call(
+        std::string(kMulDivRemRows[row].name), kMulDivRemRows[row].syscall,
+        {mul_div_rem_operand_address(row, 0),
+         mul_div_rem_operand_address(row, 1),
+         mul_div_rem_operand_address(row, 2), kMulDivRemQuotientLoAddress,
+         kMulDivRemQuotientHiAddress, kMulDivRemRemainderAddress}));
+  }
+  return calls;
 }
 
 // Sweep SHA256 input size to check the compression-block cost model.
@@ -703,6 +811,19 @@ verify_signature_mldsa65_call(size_t index)
                  static_cast<uint32_t>(sizeof(MlDsa65PublicKey)),
                  kMessageAddress, message_bytes});
   call.payload_bytes = message_bytes;
+  return call;
+}
+
+SyscallCall
+change_public_key_registration_mldsa65_call()
+{
+  SyscallCall call =
+      make_call("ChangePublicKeyRegistrationMlDsa65",
+                SyscallNo::kChangePublicKeyRegistration,
+                {1, kRegistrationSchemeAddress, kRegistrationKeyAddress,
+                 static_cast<uint32_t>(sizeof(MlDsa65PublicKey)),
+                 kRegistrationWeightAddress});
+  call.payload_bytes = sizeof(MlDsa65PublicKey);
   return call;
 }
 
@@ -862,6 +983,14 @@ make_guest_memory()
   std::ranges::copy(mldsa_key.public_key(),
                     memory.begin() + kMlDsaPublicKeyAddress);
 
+  const int32_t registration_scheme =
+      std::to_underlying(CryptographicScheme::MlDsa65);
+  const uint32_t registration_weight = 3;
+  std::memcpy(memory.data() + kRegistrationSchemeAddress, &registration_scheme,
+              sizeof(registration_scheme));
+  std::memcpy(memory.data() + kRegistrationWeightAddress, &registration_weight,
+              sizeof(registration_weight));
+
   // The NNInt block: the warm keys, and SetAdd's two operands. The sweep rows
   // overwrite the key per call; the operands stay.
   write_item_key(memory, kNNIntGetKeyAddress, KeySpace::kWarm, 0);
@@ -870,6 +999,27 @@ make_guest_memory()
               sizeof(kNNIntSetValue));
   std::memcpy(memory.data() + kNNIntAddValueAddress, &kNNIntAddValue,
               sizeof(kNNIntAddValue));
+
+  // The U256Sqrt operands. The mixed one is a hash, so that its bits follow
+  // no pattern.
+  memory[kU256SmallAddress] = 3;
+  std::fill_n(memory.begin() + kU256OnesAddress, sizeof(U256Le), 0xff);
+  std::ranges::copy(sha256(std::string_view("U256Sqrt")),
+                    memory.begin() + kU256MixedAddress);
+
+  // The MulDivRem operands, each limb least significant byte first.
+  for (size_t row = 0; row < kMulDivRemRows.size(); ++row) {
+    const MulDivRemRow &operands = kMulDivRemRows[row];
+    size_t operand = 0;
+    for (const auto &limbs : {operands.a, operands.b, operands.divisor}) {
+      uint8_t *at = memory.data() + mul_div_rem_operand_address(row, operand++);
+      for (const uint64_t limb : limbs) {
+        const uint64_t stored = cpu_to_le(limb);
+        std::memcpy(at, &stored, sizeof(stored));
+        at += sizeof(stored);
+      }
+    }
+  }
   return memory;
 }
 
@@ -920,21 +1070,6 @@ shared_fixture()
   return fixture;
 }
 
-// The fixture, or nullptr with this row already failed. Every benchmark starts
-// here: fixture construction is lazy and shared, so a setup step that could not
-// complete surfaces on whichever row ran first and would otherwise take the
-// process down with it.
-SyscallBenchFixture *
-fixture_or_fail(benchmark::State &state)
-{
-  SyscallBenchFixture &fixture = shared_fixture();
-  if (!fixture.setup_error().empty()) {
-    state.SkipWithError(fixture.setup_error());
-    return nullptr;
-  }
-  return &fixture;
-}
-
 // Fail one benchmark row, naming the syscall and the code, and leave the rest
 // of the run alone.
 void
@@ -950,11 +1085,7 @@ fail_row(benchmark::State &state, const SyscallCall &call,
 void
 bm_syscall_entry(benchmark::State &state, SyscallCall call)
 {
-  SyscallBenchFixture *fixture_ptr = fixture_or_fail(state);
-  if (fixture_ptr == nullptr) {
-    return;
-  }
-  SyscallBenchFixture &fixture = *fixture_ptr;
+  SyscallBenchFixture &fixture = shared_fixture();
   std::vector<uint8_t> memory = make_guest_memory();
   const std::span<uint8_t> memory_span(memory);
   apply_row_key(memory_span, call);
@@ -992,29 +1123,20 @@ bm_syscall_entry(benchmark::State &state, SyscallCall call)
 // The frame-payload copies, swept on length. GetCalldata runs in a child
 // frame pushed with that much calldata and discarded afterwards. For
 // GetReturnedBuffer a child returns that many bytes and commits, leaving its
-// output in the fixture's inner frame, where the row then reads it; the next
-// row's child replaces it.
+// output in the fixture's inner frame, where the row then reads it; a failed
+// child then clears it, so the inner frame holds no saved output between
+// rows or repetitions.
 void
 bm_frame_payload_copy(benchmark::State &state, SyscallCall call)
 {
-  SyscallBenchFixture *fixture_ptr = fixture_or_fail(state);
-  if (fixture_ptr == nullptr) {
-    return;
-  }
-  SyscallBenchFixture &fixture = *fixture_ptr;
+  SyscallBenchFixture &fixture = shared_fixture();
   const bool calldata =
       call.words[0] == static_cast<uint32_t>(SyscallNo::kGetCalldata);
   Calldata payload;
   payload.resize_uninitialized(call.payload_bytes);
   std::ranges::fill(payload, uint8_t{0xAB});
-  auto pushed = fixture.push_frame(SyscallBenchFixture::copy_address(),
-                                   calldata ? std::move(payload) : Calldata{});
-  if (!pushed.has_value()) {
-    state.SkipWithError(
-        SyscallBenchFixture::frame_push_error("copy", pushed.error()));
-    return;
-  }
-  std::unique_ptr<InvocationFrameTrace> trace = std::move(pushed).value();
+  auto trace = fixture.push_frame(SyscallBenchFixture::copy_address(),
+                                  calldata ? std::move(payload) : Calldata{});
   if (!calldata) {
     ReturnBuffer returned;
     returned.resize_uninitialized(call.payload_bytes);
@@ -1032,6 +1154,20 @@ bm_frame_payload_copy(benchmark::State &state, SyscallCall call)
     if (!popped.empty()) {
       state.SkipWithError(popped);
     }
+    return;
+  }
+  // Free the saved output now that the row has read it. Left in place, it is
+  // still alive when the next repetition allocates its replacement, so
+  // successive repetitions alternate between two heap blocks, each at its own
+  // offset from the guest buffer the copy writes into. At 16 KiB one offset
+  // copied ~40% slower than the other, and a 5/4 split of nine repetitions put
+  // the row's CV at 19%, past GUARD_MAX_CV, which drops its guard and fails
+  // the reference check. A failed child leaves a Fault output with no buffer,
+  // so every repetition then allocates against the same heap.
+  auto discard = fixture.push_frame(SyscallBenchFixture::copy_address());
+  const std::string popped = fixture.pop_frame(std::move(discard), false);
+  if (!popped.empty()) {
+    state.SkipWithError(popped);
   }
 }
 
@@ -1088,10 +1224,7 @@ void
 bm_ristretto255_msm(benchmark::State &state, uint32_t count, uint8_t pattern,
                     MsmInvalid invalid)
 {
-  auto *fixture = fixture_or_fail(state);
-  if (fixture == nullptr) {
-    return;
-  }
+  auto *fixture = &shared_fixture();
   auto terms = make_msm_terms(count, pattern);
   const bool valid = invalid == MsmInvalid::None;
   if (!valid && invalid != MsmInvalid::OverLimit) {
@@ -1162,11 +1295,7 @@ bm_syscall_entry_sequence(benchmark::State &state,
                           std::vector<SyscallCall> setup,
                           std::vector<SyscallCall> timed)
 {
-  SyscallBenchFixture *fixture_ptr = fixture_or_fail(state);
-  if (fixture_ptr == nullptr) {
-    return;
-  }
-  SyscallBenchFixture &fixture = *fixture_ptr;
+  SyscallBenchFixture &fixture = shared_fixture();
   std::vector<uint8_t> memory = make_guest_memory();
   const std::span<uint8_t> memory_span(memory);
 
@@ -1268,14 +1397,7 @@ make_ecall_program(const SyscallCall &call, uint32_t iterations)
 void
 bm_syscall_vm(benchmark::State &state, SyscallCall call)
 {
-  // Its own fixture, not the shared one, so it needs its own setup check: a
-  // fixture whose tip did not pin has no frames either, and running the guest
-  // against it aborts in exactly the place this error path exists to contain.
   SyscallBenchFixture fixture;
-  if (!fixture.setup_error().empty()) {
-    state.SkipWithError(fixture.setup_error());
-    return;
-  }
   // Enough iterations per run that the program's fixed setup does not show, and
   // few enough that one run stays short next to the benchmark's own timing.
   constexpr uint32_t kIterationsPerRun = 512;
@@ -1403,29 +1525,16 @@ using FrameTraces = std::vector<std::unique_ptr<InvocationFrameTrace>>;
 
 // Push `depth` frames: spacers, then the leaf every sweep's syscalls run in.
 // `traces` is reused across iterations so its allocation is not in the loop.
-//
-// Returns why admission refused a frame, or an empty string. Frames pushed
-// before the refusal stay in `traces` for the caller to pop -- a partly built
-// stack still has to come down.
-std::string
+void
 push_frames(SyscallBenchFixture &fixture, uint32_t depth, FrameTraces &traces)
 {
   for (uint32_t i = 0; i + 1 < depth; ++i) {
-    auto spacer = fixture.push_frame(SyscallBenchFixture::spacer_address(i));
-    if (!spacer.has_value()) {
-      return SyscallBenchFixture::frame_push_error(std::format("spacer {}", i),
-                                                   spacer.error());
-    }
-    traces.push_back(std::move(spacer).value());
+    traces.push_back(
+        fixture.push_frame(SyscallBenchFixture::spacer_address(i)));
   }
   if (depth > 0) {
-    auto leaf = fixture.push_frame(SyscallBenchFixture::leaf_address());
-    if (!leaf.has_value()) {
-      return SyscallBenchFixture::frame_push_error("leaf", leaf.error());
-    }
-    traces.push_back(std::move(leaf).value());
+    traces.push_back(fixture.push_frame(SyscallBenchFixture::leaf_address()));
   }
-  return {};
 }
 
 // Pop everything push_frames pushed, innermost first. Every frame is failed --
@@ -1454,20 +1563,16 @@ pop_frames(SyscallBenchFixture &fixture, FrameTraces &traces,
 void
 bm_frame_push(benchmark::State &state, uint32_t depth)
 {
-  SyscallBenchFixture *fixture_ptr = fixture_or_fail(state);
-  if (fixture_ptr == nullptr) {
-    return;
-  }
-  SyscallBenchFixture &fixture = *fixture_ptr;
+  SyscallBenchFixture &fixture = shared_fixture();
   FrameTraces traces;
   traces.reserve(depth);
 
   int64_t frames = 0;
   for (auto _ : state) {
-    const std::string pushed = push_frames(fixture, depth, traces);
+    push_frames(fixture, depth, traces);
     const std::string popped = pop_frames(fixture, traces);
-    if (!pushed.empty() || !popped.empty()) {
-      state.SkipWithError(pushed.empty() ? popped : pushed);
+    if (!popped.empty()) {
+      state.SkipWithError(popped);
       return;
     }
     benchmark::ClobberMemory();
@@ -1485,11 +1590,7 @@ bm_frame_sweep(benchmark::State &state, uint32_t depth, uint64_t keys,
                SyscallCall call, KeySpace space, bool commit_innermost,
                bool needs_seeded_keys)
 {
-  SyscallBenchFixture *fixture_ptr = fixture_or_fail(state);
-  if (fixture_ptr == nullptr) {
-    return;
-  }
-  SyscallBenchFixture &fixture = *fixture_ptr;
+  SyscallBenchFixture &fixture = shared_fixture();
   // Seed only rows that load. The large fixture working set competes for
   // cache even when the measured path never accesses it.
   if (needs_seeded_keys) {
@@ -1524,11 +1625,11 @@ bm_frame_sweep(benchmark::State &state, uint32_t depth, uint64_t keys,
   // discard the timed iterations use, so the frame state it leaves is the
   // state they start from.
   uint64_t gas = 0;
-  std::string pushed = push_frames(fixture, depth, traces);
-  auto failure = pushed.empty() ? run_keys(&gas) : std::nullopt;
+  push_frames(fixture, depth, traces);
+  auto failure = run_keys(&gas);
   std::string popped = pop_frames(fixture, traces, commit_innermost);
-  if (!pushed.empty() || !popped.empty()) {
-    state.SkipWithError(pushed.empty() ? popped : pushed);
+  if (!popped.empty()) {
+    state.SkipWithError(popped);
     return;
   }
   if (failure) {
@@ -1538,11 +1639,11 @@ bm_frame_sweep(benchmark::State &state, uint32_t depth, uint64_t keys,
 
   int64_t touches = 0;
   for (auto _ : state) {
-    pushed = push_frames(fixture, depth, traces);
-    failure = pushed.empty() ? run_keys(nullptr) : std::nullopt;
+    push_frames(fixture, depth, traces);
+    failure = run_keys(nullptr);
     popped = pop_frames(fixture, traces, commit_innermost);
-    if (!pushed.empty() || !popped.empty()) {
-      state.SkipWithError(pushed.empty() ? popped : pushed);
+    if (!popped.empty()) {
+      state.SkipWithError(popped);
       return;
     }
     if (failure) {
@@ -1569,22 +1670,12 @@ bm_frame_sweep(benchmark::State &state, uint32_t depth, uint64_t keys,
 void
 bm_nnint_cold(benchmark::State &state)
 {
-  SyscallBenchFixture *fixture_ptr = fixture_or_fail(state);
-  if (fixture_ptr == nullptr) {
-    return;
-  }
-  SyscallBenchFixture &fixture = *fixture_ptr;
+  SyscallBenchFixture &fixture = shared_fixture();
   fixture.seed_cold_pool();
   std::vector<uint8_t> memory = make_guest_memory();
   const std::span<uint8_t> memory_span(memory);
   const SyscallCall call = nnint_get_call(/*force_load_from_snapshot=*/true);
-  auto pushed = fixture.push_frame(SyscallBenchFixture::cold_address());
-  if (!pushed.has_value()) {
-    state.SkipWithError(
-        SyscallBenchFixture::frame_push_error("cold", pushed.error()));
-    return;
-  }
-  auto trace = std::move(pushed).value();
+  auto trace = fixture.push_frame(SyscallBenchFixture::cold_address());
 
   const auto next_call = [&]() -> std::optional<SyscallOutcome> {
     const std::optional<uint64_t> index = fixture.take_cold_key();
@@ -1664,6 +1755,18 @@ register_benchmarks()
     benchmark::RegisterBenchmark(("vm/" + call.name).c_str(), bm_syscall_vm,
                                  call);
   }
+  for (const SyscallCall &call : u256_sqrt_calls()) {
+    benchmark::RegisterBenchmark(("entry/" + call.name).c_str(),
+                                 bm_syscall_entry, call);
+    benchmark::RegisterBenchmark(("vm/" + call.name).c_str(), bm_syscall_vm,
+                                 call);
+  }
+  for (const SyscallCall &call : mul_div_rem_calls()) {
+    benchmark::RegisterBenchmark(("entry/" + call.name).c_str(),
+                                 bm_syscall_entry, call);
+    benchmark::RegisterBenchmark(("vm/" + call.name).c_str(), bm_syscall_vm,
+                                 call);
+  }
   // Zero-byte SHA256 still compresses a padding block. Include it to check
   // the fixed crossing plus minimum hash work against larger inputs.
   for (const uint32_t bytes : {0U, 32U, 256U, 1024U, 4096U, 16384U, 32768U}) {
@@ -1735,6 +1838,13 @@ register_benchmarks()
                                    .c_str(),
                                bm_syscall_vm,
                                verify_signature_mldsa65_call(kVerifyVmRow));
+
+  const SyscallCall registration =
+      change_public_key_registration_mldsa65_call();
+  benchmark::RegisterBenchmark("entry/ChangePublicKeyRegistrationMlDsa65",
+                               bm_syscall_entry, registration);
+  benchmark::RegisterBenchmark("vm/ChangePublicKeyRegistrationMlDsa65",
+                               bm_syscall_vm, registration);
 
   // NNInt, warm: the key's view is already in the active frame. The Get rows
   // read a view loaded from the snapshot; SetAdd overwrites a staged write.

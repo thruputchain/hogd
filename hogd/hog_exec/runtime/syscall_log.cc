@@ -3,7 +3,6 @@
 #include <cstddef>
 #include <span>
 #include <string_view>
-#include <utility>
 
 #include "event.hh"
 #include "hogd/base/log.h"
@@ -14,13 +13,9 @@
 
 namespace hogd {
 
-std::pair<HostFnStatus<SyscallErrorCode>, WrappedGasAmount>
+SyscallInnerResult
 syscall_ConsoleLog_inner(std::span<const std::byte> input_buffer)
 {
-  // Logging the contract-controlled payload formats into heap-backed buffers
-  // and can throw (typically std::bad_alloc out of memory); wrap_after_parse's
-  // exception boundary translates that to Unrecoverable instead of pretending
-  // the syscall succeeded (issue #2717).
   trace("ConsoleLog: {}",
         std::string_view(reinterpret_cast<const char *>(input_buffer.data()),
                          input_buffer.size()));
@@ -30,7 +25,7 @@ syscall_ConsoleLog_inner(std::span<const std::byte> input_buffer)
   return {SyscallErrorCode::kSyscallErrorCodeNone, WrappedGasAmount{0}};
 };
 
-std::pair<HostFnStatus<SyscallErrorCode>, WrappedGasAmount>
+SyscallInnerResult
 syscall_LogEvent_inner(SystemCallHandler &syscall_handler, Topic const *topic0,
                        Topic const *topic1, Topic const *topic2,
                        std::span<const std::byte> data)

@@ -9,11 +9,13 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <ranges>
 #include <span>
 #include <type_traits>
 #include <vector>
 #include <version>
 
+#include "hogd/base/async_join.h"
 #include "hogd/base/bits.h"
 #include "hogd/base/coropoll.h"
 #include "hogd/base/log.h"
@@ -292,21 +294,20 @@ parallel_batch_to_t(const ParallelBatch &parallel, x23::XdrVec<T> &objs,
             co_return false;
           }
 
-          try {
-            const size_t obj_idx = obj_offsets[i] + inner_obj_offset;
-            size_t num_consumed = x23::deserialize_from(
-                &objs[obj_idx],
-                x23::BufView(&parallel.xdr[byte_offsets[i] + inner_xdr_offset],
-                             num_segment_bytes - inner_xdr_offset));
-            inner_obj_offset++;
-            inner_xdr_offset += num_consumed;
-            // if inner_xdr_offset > num_segment_bytes, then deserialize_from
-            // would have read beyond the end of the supplied buffer.
-            CHECK_LE(inner_xdr_offset, num_segment_bytes);
-          } catch (const x23::XdrException &e) {
-            info("failed to deserialize: {}", e.what());
+          const size_t obj_idx = obj_offsets[i] + inner_obj_offset;
+          auto num_consumed = x23::try_deserialize_from(
+              &objs[obj_idx],
+              x23::BufView(&parallel.xdr[byte_offsets[i] + inner_xdr_offset],
+                           num_segment_bytes - inner_xdr_offset));
+          if (!num_consumed) [[unlikely]] {
+            info("failed to deserialize: {}", num_consumed.error());
             co_return false;
           }
+          inner_obj_offset++;
+          inner_xdr_offset += *num_consumed;
+          // if inner_xdr_offset > num_segment_bytes, then try_deserialize_from
+          // would have read beyond the end of the supplied buffer.
+          CHECK_LE(inner_xdr_offset, num_segment_bytes);
         }
 
         if (inner_xdr_offset != num_segment_bytes) {
@@ -318,106 +319,101 @@ parallel_batch_to_t(const ParallelBatch &parallel, x23::XdrVec<T> &objs,
       co_return true;
     }(chunk, parallel, objs, byte_offsets, obj_offsets));
   }
-  bool ret = true;
-  for (x23::Async<bool> &handle : handles) {
-    // Careful, we deliberately have [co_await handle] as the first operand of
-    // the AND statement to avoid short-circuiting. If we did it the other way
-    // around ([ret && (co_await handle)]), then if any of the handles return
-    // false and we set [ret] to false, we would fail to [co_await] the
-    // remaining handles in [handles] due to short-circuiting.
-    ret = (co_await handle) && ret;
-  }
-  co_return ret;
+  const std::vector<bool> decoded = co_await AsyncJoin::all(handles);
+  co_return std::ranges::all_of(decoded, std::identity{});
 }
 
-template<typename T>
-inline x23::Async<void>
-append_to_parallel_batch(x23::span<T> objs, ParallelBatch &parallel)
+// Length errors leave the destination unchanged; every started worker is
+// joined.
+template<std::ranges::contiguous_range R>
+[[nodiscard]] inline x23::Async<x23::XdrStatus<void>>
+append_to_parallel_batch(const R &input, ParallelBatch &parallel)
 {
+  using T = std::ranges::range_value_t<R>;
+  const x23::span<const T> objs(input);
   // [t] and [{t}] (i.e., a vector with [t]) serialize differently. Thus, we
   // serialize each object individually rather than serialize [objs] once.
   const std::vector<ChunkRange> chunks =
       make_chunks(objs.size(), kNumThreadsForParallelBatch);
   const size_t segment_offset = parallel.segment_tokens.size();
-  x23::Vec<x23::Async<void>> handles;
+  if (chunks.size() >
+      decltype(parallel.segment_tokens)::max_size() - segment_offset) {
+    co_return x23::XdrError{x23::XdrErrorCode::kMalformed};
+  }
+  for (const ChunkRange &chunk : chunks) {
+    if (chunk.end - chunk.start > UINT32_MAX) {
+      co_return x23::XdrError{x23::XdrErrorCode::kMalformed};
+    }
+  }
+  x23::Vec<x23::Async<x23::XdrStatus<void>>> handles;
   handles.reserve(chunks.size());
   x23::Vec<x23::XdrVec<std::uint8_t>> xdrs;
   xdrs.resize(chunks.size(), {});
+  const size_t byte_offset = parallel.xdr.size();
   parallel.segment_bytes.resize(segment_offset + chunks.size(), 0);
   parallel.segment_tokens.resize(segment_offset + chunks.size(), 0);
+  parallel.xdr.reserve(
+      byte_offset + (std::min(objs.size(), (decltype(parallel.xdr)::max_size() -
+                                            byte_offset) /
+                                               sizeof(T) / 3) *
+                     sizeof(T) * 3));
   for (size_t i = 0; i < chunks.size(); i++) {
-    const ChunkRange &chunk = chunks[i];
-    handles.push_back([](const ChunkRange &chunk, size_t i,
-                         size_t segment_offset, ParallelBatch &parallel,
-                         x23::Vec<x23::XdrVec<std::uint8_t>> &xdrs,
-                         x23::span<T> &objs) noexcept -> x23::Async<void> {
+    handles.push_back([](const ChunkRange &chunk,
+                         x23::XdrVec<std::uint8_t> &xdr,
+                         x23::span<const T> objs) noexcept
+                          -> x23::Async<x23::XdrStatus<void>> {
       co_await default_coropoll().pool_.bg();
 
-      const size_t segment_idx = segment_offset + i;
-      parallel.segment_tokens[segment_idx] = chunk.end - chunk.start;
-      // This is just an educated guess, but hopefully it lowers/eliminates the
-      // resize overhead of the vector.
-      xdrs[i].reserve(parallel.segment_tokens[segment_idx] * sizeof(T) * 3);
+      // Cap the allocation hint so it cannot reject an otherwise valid
+      // batch.
+      xdr.reserve(std::min(chunk.end - chunk.start,
+                           x23::XdrVec<uint8_t>::max_size() / sizeof(T) / 3) *
+                  sizeof(T) * 3);
       for (size_t j = chunk.start; j < chunk.end; j++) {
-        xdrs[i] += x23::serialize(objs[j]);
+        if (auto status = x23::try_serialize_to(&xdr, objs[j]); !status)
+            [[unlikely]] {
+          co_return status;
+        }
       }
-      parallel.segment_bytes[segment_idx] = xdrs[i].size();
-      co_return;
-    }(chunk, i, segment_offset, parallel, xdrs, objs));
+      co_return x23::XdrStatus<void>{};
+    }(chunks[i], xdrs[i], objs));
   }
-  // This is just an educated guess, but hopefully it lowers/eliminates the
-  // resize overhead of the vector.
-  parallel.xdr.reserve(parallel.xdr.size() + (objs.size() * sizeof(T) * 3));
+  const std::vector<x23::XdrStatus<void>> statuses =
+      co_await AsyncJoin::all(handles);
+  x23::XdrStatus<void> result;
   for (size_t i = 0; i < chunks.size(); i++) {
-    co_await handles[i];
-    parallel.xdr += xdrs[i];
+    const x23::XdrStatus<void> &status = statuses[i];
+    if (!result) {
+      continue;
+    }
+    if (!status) {
+      result = status;
+    }
+    else if (xdrs[i].size() >
+             decltype(parallel.xdr)::max_size() - parallel.xdr.size()) {
+      result = x23::XdrError{x23::XdrErrorCode::kMalformed};
+    }
+    else {
+      parallel.segment_tokens[segment_offset + i] =
+          chunks[i].end - chunks[i].start;
+      parallel.segment_bytes[segment_offset + i] = xdrs[i].size();
+      parallel.xdr += xdrs[i];
+    }
   }
-  co_return;
+  if (!result) {
+    parallel.segment_bytes.resize(segment_offset);
+    parallel.segment_tokens.resize(segment_offset);
+    parallel.xdr.resize(byte_offset);
+  }
+  co_return result;
 }
 
-template<typename T>
-inline x23::Async<void>
-t_to_parallel_batch(x23::span<T> objs, ParallelBatch &parallel)
+template<std::ranges::contiguous_range R>
+[[nodiscard]] inline x23::Async<x23::XdrStatus<void>>
+t_to_parallel_batch(const R &objs, ParallelBatch &parallel)
 {
-  // [ParallelBatch] is a struct, and the caller likely allocated it without
-  // zeroing it out. Thus, we zero it out here.
   parallel = {};
-  co_await append_to_parallel_batch(objs, parallel);
-  co_return;
-}
-
-template<typename T>
-inline x23::Async<ParallelBatch>
-t_to_parallel_batch(x23::span<T> objs)
-{
-  ParallelBatch parallel;
-  co_await t_to_parallel_batch(objs, parallel);
-  co_return parallel;
-}
-
-template<typename T>
-inline x23::Async<void>
-append_to_parallel_batch(const x23::XdrVec<T> &objs, ParallelBatch &parallel)
-{
-  co_await append_to_parallel_batch(x23::span<const T>(objs), parallel);
-  co_return;
-}
-
-template<typename T>
-inline x23::Async<void>
-t_to_parallel_batch(const x23::XdrVec<T> &objs, ParallelBatch &parallel)
-{
-  co_await t_to_parallel_batch(x23::span<const T>(objs), parallel);
-  co_return;
-}
-
-template<typename T>
-inline x23::Async<ParallelBatch>
-t_to_parallel_batch(const x23::XdrVec<T> &objs)
-{
-  ParallelBatch parallel;
-  co_await t_to_parallel_batch(x23::span<const T>(objs), parallel);
-  co_return parallel;
+  return append_to_parallel_batch(objs, parallel);
 }
 
 template<std::size_t N>
@@ -462,7 +458,8 @@ template<> struct std::hash<hogd::AddressAndKey> {
       CHECK(key_disc == hogd::StorageKeyType::FreeNativeTokenBalance ||
             key_disc == hogd::StorageKeyType::AuthData ||
             key_disc == hogd::StorageKeyType::Metadata ||
-            key_disc == hogd::StorageKeyType::ReplayCache);
+            key_disc == hogd::StorageKeyType::ReplayCache ||
+            key_disc == hogd::StorageKeyType::OutboundQueue);
     }
 
     return hogd::SipHash24::get_default()(

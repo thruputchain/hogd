@@ -6,7 +6,6 @@
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
-#include <exception>
 #include <filesystem>
 #include <memory>
 #include <mutex>
@@ -16,6 +15,7 @@
 #include <string>
 #include <string_view>
 #include <sys/wait.h>
+#include <system_error>
 #include <thread>
 #include <type_traits>
 #include <unistd.h>
@@ -103,19 +103,6 @@ public:
     std::string stdout_path;
     std::string stderr_path;
   };
-
-  std::optional<pid_t>
-  launch_process(std::string const &program_name,
-                 std::vector<std::string> const &program_args,
-                 std::string const &cpu_affinity)
-  {
-    auto metadata =
-        launch_process_with_metadata(program_name, program_args, cpu_affinity);
-    if (!metadata) {
-      return std::nullopt;
-    }
-    return metadata->pid;
-  }
 
   std::optional<LaunchMetadata>
   launch_process_with_metadata(std::string const &program_name,
@@ -445,12 +432,13 @@ public:
     }
     info("clearing work directory: {}", work_dir_);
     // Clear the contents while keeping the configured work directory usable.
-    try {
-      std::filesystem::path dir_path(work_dir_);
-      std::filesystem::remove_all(dir_path);
-      std::filesystem::create_directories(dir_path);
-    } catch (const std::exception &e) {
-      error("Exception clearing work directory {}: {}", work_dir_, e.what());
+    std::error_code ec;
+    std::filesystem::remove_all(work_dir_, ec);
+    if (!ec) {
+      std::filesystem::create_directories(work_dir_, ec);
+    }
+    if (ec) {
+      error("Failed to clear work directory {}: {}", work_dir_, ec.message());
       return CIServerErrorCode::kCIServerErrorCodeInternal;
     }
 

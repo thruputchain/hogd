@@ -76,6 +76,13 @@ public:
     return 0;
   }
 
+  // Whether [delta] can be the first change to commit on this balance, as a
+  // credit that reserved nothing (see add_committed_credit). Decided by the
+  // snapshot alone, not by what transactions hold on the lock: the snapshot
+  // balance with the credit stays within INT128_MAX.
+  HogDbStatus<void> admit_first_committed_credit(int128_t delta,
+                                                 const LockContext &ctx) const;
+
   void add_committed_credit(int128_t delta);
 
   HogDbStatus<void> stage_committed_changes(const LockContext &ctx,
@@ -89,7 +96,7 @@ public:
 
   int128_t build_result(LockContext const &ctx) const;
 
-  // The net change to the committed balance value — i.e. the value forwarded to
+  // The net change to the committed balance value, i.e. the value forwarded to
   // the scheduler. Equals build_result (the value written to the DB) minus the
   // snapshot value, so it accounts for the storage cost charged when a balance
   // is created for the first time. The raw delta (get_delta) does not.

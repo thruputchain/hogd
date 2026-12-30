@@ -2,22 +2,23 @@
 #include "block_query_internal.hh"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <cstdint>
 #include <cstring>
-#include <exception>
 #include <expected>
 #include <filesystem>
 #include <format>
-#include <future>
 #include <memory>
+#include <numeric>
 #include <optional>
 #include <rocksdb/version.h>
 #include <span>
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -25,7 +26,6 @@
 #include <rocksdb/compression_type.h>
 #include <rocksdb/filter_policy.h>
 // NOLINTNEXTLINE(misc-header-include-cycle)
-#include <rocksdb/db.h>
 #include <rocksdb/env.h>
 #include <rocksdb/iterator.h>
 #include <rocksdb/options.h>
@@ -52,6 +52,7 @@
 #include "hogd/crypto/crypto.h"
 #include "hogd/hog_indexer/event_cursor.h"
 #include "hogd/hog_indexer/key_format.h"
+#include "hogd/hog_indexer/rocks_db.h"
 #include "hogd/hog_indexer/status.h"
 #include "hogd/hog_indexer/topic_layout.h"
 #include "hogd/xdr/indexer_payload_validation.h"
@@ -60,7 +61,6 @@
 #include "pagination.hh"
 #include "transaction.hh"
 #include "types.hh"
-#include "x23/async.h"
 #include "x23/fastclock.h"
 #include "x23/serialize.h"
 #include "x23/vec.h"
@@ -87,6 +87,11 @@ indexer_options(rocksdb::CompressionType compression_algorithm)
   table_options.cache_index_and_filter_blocks = false;
   options.table_factory.reset(
       rocksdb::NewBlockBasedTableFactory(table_options));
+
+  // One large block is a single huge WriteBatch; create and reopen share these.
+  options.write_buffer_size = 256_MiB;
+  options.max_write_buffer_number = 6;
+  options.target_file_size_base = 256_MiB;
   return options;
 }
 
@@ -132,10 +137,24 @@ path_holds_nothing(const std::filesystem::path &path)
   return empty && !ec;
 }
 
+// Stored values are the little-endian height followed by body and event XDR.
+void
+make_tx_value(x23::Buf &value_out, BlockHeight block_height,
+              const ProposedTransaction &body, const TxEventLog &event_log)
+{
+  static_assert(std::endian::native == std::endian::little);
+  value_out.clear();
+  const auto height_bytes =
+      std::bit_cast<std::array<uint8_t, sizeof(block_height)>>(block_height);
+  const auto status =
+      x23::try_serialize_to(&value_out, height_bytes, body, event_log);
+  CHECK(status.has_value());
+}
+
 // Helper function to create a tx_index SST file chunk
 IndexerStatus<bool>
 create_tx_index_sst_chunk(
-    rocksdb::DB * /*db*/, rocksdb::ColumnFamilyHandle *tx_cf_handle,
+    RocksDb * /*db*/, rocksdb::ColumnFamilyHandle *tx_cf_handle,
     BlockHeight block_height, std::span<const TxEventLog> events_chunk,
     std::span<const ProposedTransaction> bodies_chunk,
     const std::string &sst_path, const rocksdb::Options &sst_options,
@@ -147,11 +166,9 @@ create_tx_index_sst_chunk(
   }
 
   // Collect entries for this chunk
-  std::vector<std::pair<std::string, std::string>> entries;
+  std::vector<std::pair<std::string, x23::Buf>> entries;
   entries.reserve(events_chunk.size());
   std::string key_buffer; // Reusable buffer for key construction
-
-  static_assert(std::endian::native == std::endian::little);
 
   // [events_chunk] and [bodies_chunk] are index-aligned.  When no body is
   // available (e.g. tests that only exercise the event-log path) an empty
@@ -163,22 +180,10 @@ create_tx_index_sst_chunk(
     const ProposedTransaction &body =
         i < bodies_chunk.size() ? bodies_chunk[i] : empty_body;
 
-    // Value layout: block_height || serialized ProposedTransaction (the tx
-    // body) || serialized TxEventLog. parse_tx_value decodes both payloads.
-    std::string value(reinterpret_cast<const char *>(&block_height),
-                      sizeof(block_height));
-
-    auto body_serialized = x23::serialize(body);
-    value.append(reinterpret_cast<const char *>(body_serialized.data()),
-                 body_serialized.size());
-
-    auto serialized = x23::serialize(event_log);
-    value.append(reinterpret_cast<const char *>(serialized.data()),
-                 serialized.size());
-
     // Index by transaction (in tx_index column family)
     IndexerKeyFormat::make_tx_key(key_buffer, event_log.tx_hash);
-    entries.emplace_back(key_buffer, value);
+    auto &entry = entries.emplace_back(key_buffer, x23::Buf{});
+    make_tx_value(entry.second, block_height, body, event_log);
   }
 
   // Sort entries for this chunk
@@ -196,7 +201,9 @@ create_tx_index_sst_chunk(
   }
 
   for (const auto &[key, value] : entries) {
-    status = sst_writer.Put(key, value);
+    status = sst_writer.Put(key, rocksdb::Slice(reinterpret_cast<const char *>(
+                                                    value.data()),
+                                                value.size()));
     if (!status.ok()) {
       error("Failed to add key to tx_index SST file {}: {}", chunk_idx,
             status.ToString());
@@ -217,7 +224,7 @@ create_tx_index_sst_chunk(
 // Helper function to create a contract_index SST file chunk
 IndexerStatus<bool>
 create_contract_index_sst_chunk(
-    rocksdb::DB * /*db*/, rocksdb::ColumnFamilyHandle *contract_cf_handle,
+    RocksDb * /*db*/, rocksdb::ColumnFamilyHandle *contract_cf_handle,
     BlockHeight block_height, std::span<const TxEventLog> events_chunk,
     std::span<const ProposedTransaction> bodies_chunk,
     const std::string &sst_path, const rocksdb::Options &sst_options,
@@ -301,14 +308,13 @@ create_contract_index_sst_chunk(
 }
 
 // Parse a tx_index value: block_height || ProposedTransaction || TxEventLog.
-// Throws x23::XdrException if the body or event log is malformed.
-IndexDB::TxRecord
+x23::XdrStatus<IndexDB::TxRecord>
 parse_tx_value(std::string_view value)
 {
   // TODO(jhumphri): Support different endianness.
   static_assert(std::endian::native == std::endian::little);
   if (value.size() < sizeof(BlockHeight)) {
-    throw x23::XdrBadInput("tx_index value has no complete height");
+    return x23::XdrError{x23::XdrErrorCode::kMalformed};
   }
   IndexDB::TxRecord record;
   // value.data() is not guaranteed to be 8-byte aligned, so we memcpy.
@@ -316,10 +322,17 @@ parse_tx_value(std::string_view value)
   const auto *payload =
       reinterpret_cast<const uint8_t *>(value.data() + sizeof(BlockHeight));
   const size_t payload_len = value.size() - sizeof(BlockHeight);
-  const size_t body_len =
-      x23::deserialize_from(&record.tx, x23::BufView{payload, payload_len});
-  x23::deserialize(&record.events,
-                   x23::BufView{payload + body_len, payload_len - body_len});
+  const x23::XdrStatus<size_t> body_len =
+      x23::try_deserialize_from(&record.tx, x23::BufView{payload, payload_len});
+  if (!body_len) {
+    return body_len.error();
+  }
+  if (auto events = x23::try_deserialize(&record.events,
+                                         x23::BufView{payload + *body_len,
+                                                      payload_len - *body_len});
+      !events) {
+    return events.error();
+  }
   return record;
 }
 
@@ -346,13 +359,6 @@ valid_transaction_record(const IndexDB::TxRecord &record,
 {
   return valid_tx_record(record, hash, true) &&
          std::ranges::all_of(record.events.events, valid_event);
-}
-
-template<typename T>
-bool
-xdr_equal(const T &lhs, const T &rhs)
-{
-  return x23::serialize(lhs) == x23::serialize(rhs);
 }
 
 std::string
@@ -425,42 +431,26 @@ apply_gap(BlockHeight expected_height)
   return result;
 }
 
-std::string
-make_tx_value(BlockHeight block_height, const ProposedTransaction &body,
-              const TxEventLog &event_log)
-{
-  static_assert(std::endian::native == std::endian::little);
-  std::string value(reinterpret_cast<const char *>(&block_height),
-                    sizeof(block_height));
-  const x23::Buf body_bytes = x23::serialize(body);
-  value.append(reinterpret_cast<const char *>(body_bytes.data()),
-               body_bytes.size());
-  const x23::Buf event_bytes = x23::serialize(event_log);
-  value.append(reinterpret_cast<const char *>(event_bytes.data()),
-               event_bytes.size());
-  return value;
-}
-
 IndexerStatus<bool>
-column_family_has_rows(rocksdb::DB *db, rocksdb::ColumnFamilyHandle *handle)
+column_family_has_rows(RocksDb *db, rocksdb::ColumnFamilyHandle *handle)
 {
-  std::unique_ptr<rocksdb::Iterator> iterator(
-      db->NewIterator(rocksdb::ReadOptions(), handle));
+  std::unique_ptr<rocksdb::Iterator> iterator =
+      db->NewIterator(rocksdb::ReadOptions(), handle);
   iterator->SeekToFirst();
   if (!iterator->status().ok()) {
-    error("failed to inspect indexer column family {}: {}", handle->GetName(),
-          iterator->status().ToString());
+    error("failed to inspect indexer column family {}: {}",
+          RocksDb::GetColumnFamilyName(*handle), iterator->status().ToString());
     return IndexerError(IndexerErrorCode::kInternal);
   }
   return iterator->Valid();
 }
 
 IndexerStatus<bool>
-column_family_has_prefix(rocksdb::DB *db, rocksdb::ColumnFamilyHandle *handle,
+column_family_has_prefix(RocksDb *db, rocksdb::ColumnFamilyHandle *handle,
                          std::string_view prefix)
 {
-  std::unique_ptr<rocksdb::Iterator> iterator(
-      db->NewIterator(rocksdb::ReadOptions(), handle));
+  std::unique_ptr<rocksdb::Iterator> iterator =
+      db->NewIterator(rocksdb::ReadOptions(), handle);
   iterator->Seek(rocksdb::Slice(prefix.data(), prefix.size()));
   if (!iterator->status().ok()) {
     error("failed to inspect indexer metadata prefix: {}",
@@ -474,7 +464,7 @@ column_family_has_prefix(rocksdb::DB *db, rocksdb::ColumnFamilyHandle *handle,
 } // namespace
 
 void
-RocksDBDeleter::operator()(rocksdb::DB *db) const
+RocksDBDeleter::operator()(RocksDb *db) const
 {
   delete db;
 }
@@ -515,8 +505,8 @@ IndexDB::make_new(const std::filesystem::path &path,
   check_options.create_if_missing = false;
   std::vector<std::string> existing_column_families;
   rocksdb::Status list_status =
-      rocksdb::DB::ListColumnFamilies(check_options, path.string(),
-                                      &existing_column_families);
+      RocksDb::ListColumnFamilies(check_options, path.string(),
+                                  &existing_column_families);
 
   if (list_status.ok()) {
     // Database already exists
@@ -536,22 +526,14 @@ IndexDB::make_new(const std::filesystem::path &path,
   auto options = indexer_options(compression_algorithm);
   options.create_if_missing = true;
 
-  // Performance optimizations for bulk loading
-  // Increase write buffer size for better SST file writing performance
-  options.write_buffer_size = 256_MiB; // 256 MB (default is 64 MB)
-  // Increase target file size for larger SST files (better for bulk loading)
-  options.target_file_size_base = 256_MiB; // 256 MB (default is 64 MB)
-  // Allow more write buffers in memory
-  options.max_write_buffer_number = 6; // default is 2
-
-  rocksdb::DB *db_ptr = nullptr;
+  std::unique_ptr<RocksDb> db_ptr;
 
   info("Making new indexer database at '{}'\nRocksDB build config: {}",
        path.string(), get_build_config());
 
   // First, open the database with just the default column family
   // This creates the database
-  rocksdb::Status status = rocksdb::DB::Open(options, path.string(), &db_ptr);
+  rocksdb::Status status = RocksDb::Open(options, path.string(), &db_ptr);
 
   if (!status.ok()) {
     error("Failed to create database: {} ", status.ToString());
@@ -568,7 +550,6 @@ IndexDB::make_new(const std::filesystem::path &path,
                                       &tx_cf);
   if (!status.ok()) {
     error("Failed to create tx_index column family: {} ", status.ToString());
-    delete db_ptr;
     return IndexerError(IndexerErrorCode::kInternal);
   }
 
@@ -580,11 +561,10 @@ IndexDB::make_new(const std::filesystem::path &path,
     error("Failed to create contract_index column family: {} ",
           status.ToString());
     db_ptr->DestroyColumnFamilyHandle(tx_cf);
-    delete db_ptr;
     return IndexerError(IndexerErrorCode::kInternal);
   }
 
-  return IndexDB(db_ptr, tx_cf, contract_cf);
+  return IndexDB(db_ptr.release(), tx_cf, contract_cf);
 }
 
 IndexerStatus<IndexDB>
@@ -601,8 +581,7 @@ IndexDB::open(const std::filesystem::path &path,
   // List existing column families
   std::vector<std::string> column_family_names;
   rocksdb::Status status =
-      rocksdb::DB::ListColumnFamilies(options, path.string(),
-                                      &column_family_names);
+      RocksDb::ListColumnFamilies(options, path.string(), &column_family_names);
 
   if (!status.ok()) {
     error("Failed to list column families: {} ", status.ToString());
@@ -614,20 +593,21 @@ IndexDB::open(const std::filesystem::path &path,
   }
 
   // Open all column families
-  std::vector<rocksdb::ColumnFamilyDescriptor> column_families;
+  std::vector<RocksDb::ColumnFamily> column_families;
   column_families.reserve(column_family_names.size());
   for (const auto &name : column_family_names) {
-    column_families.emplace_back(name, rocksdb::ColumnFamilyOptions(options));
+    column_families.push_back(
+        {.name = name, .options = rocksdb::ColumnFamilyOptions(options)});
   }
 
   std::vector<rocksdb::ColumnFamilyHandle *> handles;
-  rocksdb::DB *db_ptr = nullptr;
+  std::unique_ptr<RocksDb> db_ptr;
 
   info("Opening indexer database at '{}'\nRocksDB build config: {}",
        path.string(), get_build_config());
 
-  status = rocksdb::DB::Open(options, path.string(), column_families, &handles,
-                             &db_ptr);
+  status =
+      RocksDb::Open(options, path.string(), column_families, &handles, &db_ptr);
 
   if (!status.ok()) {
     error("Failed to open database: {} ", status.ToString());
@@ -657,11 +637,10 @@ IndexDB::open(const std::filesystem::path &path,
 
   if (tx_cf == nullptr || contract_cf == nullptr) {
     error("Missing required column families");
-    delete db_ptr;
     return IndexerError(IndexerErrorCode::kInternal);
   }
 
-  IndexDB idx(db_ptr, tx_cf, contract_cf);
+  IndexDB idx(db_ptr.release(), tx_cf, contract_cf);
   auto initialized = idx.initialize_progress_from_db();
   if (!initialized) {
     return initialized.error();
@@ -871,15 +850,15 @@ IndexDB::consume_events(BlockHeight block_height,
   // performance)
   env_options.allow_fallocate = true;
 
-  // Create worker pool and submit jobs for each column family
-  auto &pool = WorkerPool::get_default_pool();
+  // Results, paths, and options must outlive the jobs that borrow them.
+  std::array<IndexerStatus<bool>, kNumTxIndexChunks> tx_results{};
+  std::array<IndexerStatus<bool>, kNumContractIndexChunks> contract_results{};
+  WorkerPool::JobScope jobs;
+  jobs.reserve(kNumTxIndexChunks + kNumContractIndexChunks);
 
   // Create tx_index SST files in parallel (one per chunk)
   // Divide events into chunks first, then each thread collects, sorts, and
   // writes its chunk
-  std::vector<std::future<IndexerStatus<bool>>> tx_futures;
-  tx_futures.reserve(kNumTxIndexChunks);
-
   const auto tx_events_chunk_size =
       divide_up<size_t>(events.size(), kNumTxIndexChunks);
 
@@ -903,24 +882,19 @@ IndexDB::consume_events(BlockHeight block_height,
     auto *db_ptr = db_.get();
     CHECK_PTR(db_ptr);
 
-    auto future = pool.submit([db = db_ptr, tx_cf = tx_cf_handle_, block_height,
-                               events_chunk, bodies_chunk, &chunk_sst_path,
-                               &tx_sst_options, &env_options,
-                               i]() -> IndexerStatus<bool> {
-      return create_tx_index_sst_chunk(db, tx_cf, block_height, events_chunk,
-                                       bodies_chunk, chunk_sst_path,
-                                       tx_sst_options, env_options, i);
+    jobs.submit([db = db_ptr, tx_cf = tx_cf_handle_, block_height, events_chunk,
+                 bodies_chunk, &chunk_sst_path, &tx_sst_options, &env_options,
+                 &tx_results, i] {
+      tx_results[i] =
+          create_tx_index_sst_chunk(db, tx_cf, block_height, events_chunk,
+                                    bodies_chunk, chunk_sst_path,
+                                    tx_sst_options, env_options, i);
     });
-
-    tx_futures.push_back(std::move(future));
   }
 
   // Create contract_index SST files in parallel (one per chunk)
   // Divide events into chunks first, then each thread collects, sorts, and
   // writes its chunk
-  std::vector<std::future<IndexerStatus<bool>>> contract_futures;
-  contract_futures.reserve(kNumContractIndexChunks);
-
   const auto contract_events_chunk_size =
       divide_up<size_t>(events.size(), kNumContractIndexChunks);
 
@@ -942,34 +916,27 @@ IndexDB::consume_events(BlockHeight block_height,
     auto *db_ptr = db_.get();
     CHECK_PTR(db_ptr);
 
-    auto future = pool.submit([db = db_ptr, contract_cf = contract_cf_handle_,
-                               block_height, events_chunk, bodies_chunk,
-                               &chunk_sst_path, &contract_sst_options,
-                               &env_options, i]() -> IndexerStatus<bool> {
-      try {
-        return create_contract_index_sst_chunk(db, contract_cf, block_height,
-                                               events_chunk, bodies_chunk,
-                                               chunk_sst_path,
-                                               contract_sst_options,
-                                               env_options, i);
-      } catch (...) {
-        return IndexerError(IndexerErrorCode::kInternal);
-      }
+    jobs.submit([db = db_ptr, contract_cf = contract_cf_handle_, block_height,
+                 events_chunk, bodies_chunk, &chunk_sst_path,
+                 &contract_sst_options, &env_options, &contract_results, i] {
+      contract_results[i] =
+          create_contract_index_sst_chunk(db, contract_cf, block_height,
+                                          events_chunk, bodies_chunk,
+                                          chunk_sst_path, contract_sst_options,
+                                          env_options, i);
     });
-
-    contract_futures.push_back(std::move(future));
   }
 
   // wait for all SST files to be created
+  jobs.wait();
   IndexerStatus<void> sst_error = {};
 
   // Collect only filenames for SST files that were actually created
   std::vector<std::string> created_tx_sst_paths;
   std::vector<std::string> created_contract_sst_paths;
 
-  // Wait for all tx_index SST files to be created
-  for (size_t i = 0; i < tx_futures.size(); i++) {
-    auto result = tx_futures[i].get();
+  for (size_t i = 0; i < tx_results.size(); i++) {
+    const auto &result = tx_results[i];
     if (!result.has_value()) {
       sst_error = result.error();
       continue;
@@ -980,9 +947,8 @@ IndexDB::consume_events(BlockHeight block_height,
     }
   }
 
-  // Wait for all contract index chunks
-  for (size_t i = 0; i < contract_futures.size(); i++) {
-    auto result = contract_futures[i].get();
+  for (size_t i = 0; i < contract_results.size(); i++) {
+    const auto &result = contract_results[i];
     if (!result.has_value()) {
       sst_error = result.error();
       continue;
@@ -993,14 +959,18 @@ IndexDB::consume_events(BlockHeight block_height,
     }
   }
 
+  const auto remove_sst_files = [](std::span<const std::string> paths) {
+    for (const auto &file : paths) {
+      std::error_code ec;
+      std::filesystem::remove(file, ec);
+      if (ec) {
+        error("failed to remove temporary SST file {}: {}", file, ec.message());
+      }
+    }
+  };
   if (!sst_error.has_value()) {
-    // clean up intermediate files
-    for (const auto &file : tx_sst_paths) {
-      std::filesystem::remove(file);
-    }
-    for (const auto &file : contract_sst_paths) {
-      std::filesystem::remove(file);
-    }
+    remove_sst_files(tx_sst_paths);
+    remove_sst_files(contract_sst_paths);
     return sst_error;
   }
 
@@ -1012,6 +982,20 @@ IndexDB::consume_events(BlockHeight block_height,
   ingest_options.allow_global_seqno =
       true; // Allow global seqno assignment (default, but explicit)
 
+  const auto check_sst_files_moved = [](std::span<const std::string> paths) {
+    for (const auto &file : paths) {
+      std::error_code ec;
+      const bool exists = std::filesystem::exists(file, ec);
+      if (ec) {
+        panic("failed to inspect ingested SST file {}: {}", file, ec.message());
+      }
+      if (exists) {
+        panic("SST file {} still exists after ingestion (expected to be moved)",
+              file);
+      }
+    }
+  };
+
   // Ingest all tx_index SST files at once (only non-empty ones)
   if (!created_tx_sst_paths.empty()) {
     rocksdb::Status status =
@@ -1019,24 +1003,12 @@ IndexDB::consume_events(BlockHeight block_height,
                                 ingest_options);
     if (!status.ok()) {
       error("Failed to ingest tx_index SST files: {}", status.ToString());
-      for (const auto &file : tx_sst_paths) {
-        std::filesystem::remove(file);
-      }
-      for (const auto &file : contract_sst_paths) {
-        std::filesystem::remove(file);
-      }
+      remove_sst_files(tx_sst_paths);
+      remove_sst_files(contract_sst_paths);
       return IndexerError(IndexerErrorCode::kInternal);
     }
 
-    // Verify files were moved (since move_files = true)
-    for (const auto &file : created_tx_sst_paths) {
-      if (std::filesystem::exists(file)) {
-        panic(
-            "tx_index SST file {} still exists after ingestion (expected to be "
-            "moved)",
-            file);
-      }
-    }
+    check_sst_files_moved(created_tx_sst_paths);
   }
 
   // Ingest all contract index SST files at once (only non-empty ones)
@@ -1046,17 +1018,10 @@ IndexDB::consume_events(BlockHeight block_height,
                                 ingest_options);
     if (!status.ok()) {
       error("Failed to ingest contract_index SST files: {}", status.ToString());
+      remove_sst_files(contract_sst_paths);
       return IndexerError(IndexerErrorCode::kInternal);
     }
-    // Verify files were moved (since move_files = true)
-    for (const auto &file : created_contract_sst_paths) {
-      if (std::filesystem::exists(file)) {
-        panic(
-            "contract_index SST file {} still exists after ingestion (expected "
-            "to be moved)",
-            file);
-      }
-    }
+    check_sst_files_moved(created_contract_sst_paths);
   }
 
   // Record the ingested height and advance the contiguous watermark.
@@ -1093,7 +1058,7 @@ IndexDB::record_height(int64_t h, std::unique_lock<std::mutex> const &g)
   int64_t latest = highest_indexed_block_.load(std::memory_order_relaxed);
   if (latest != kNoBlocksIndexed && h != latest + 1) {
     // Out-of-order arrival above a gap: ingested, but not servable
-    // until the gap fills.  Expected to be rare — commit-time fanout
+    // until the gap fills.  Expected to be rare: commit-time fanout
     // delivers heights in order.  No size cap: dropping entries
     // would silently lose blocks; the logged set size is the
     // operator's signal that a gap is stuck.
@@ -1158,7 +1123,7 @@ IndexDB::initialize_epoch(const IndexerOutboxOrigin &origin)
   }
 
   if (durable_progress_) {
-    if (xdr_equal(durable_progress_->origin, origin)) {
+    if (durable_progress_->origin == origin) {
       return epoch_success(IndexerEpochOutcome::IndexerEpochUnchanged,
                            *durable_progress_);
     }
@@ -1173,7 +1138,7 @@ IndexDB::initialize_epoch(const IndexerOutboxOrigin &origin)
     const BlockHeight expected_first_height =
         current_epoch_empty ? durable_progress_->origin.first_height
                             : durable_progress_->contiguous_height + 1;
-    if (xdr_equal(durable_progress_->origin.protocol, origin.protocol) ||
+    if (durable_progress_->origin.protocol == origin.protocol ||
         (!current_epoch_empty &&
          durable_progress_->contiguous_height == INT64_MAX) ||
         origin.first_height != expected_first_height ||
@@ -1252,8 +1217,13 @@ IndexDB::initialize_epoch(const IndexerOutboxOrigin &origin)
     progress.last_consensus_hash = durable_progress_->last_consensus_hash;
   }
 
-  const x23::Buf progress_bytes = x23::serialize(progress);
-  const x23::Buf origin_bytes = x23::serialize(origin);
+  x23::Buf progress_bytes;
+  const auto progress_bytes_status =
+      x23::try_serialize_to(&progress_bytes, progress);
+  CHECK(progress_bytes_status.has_value());
+  x23::Buf origin_bytes;
+  const auto origin_bytes_status = x23::try_serialize_to(&origin_bytes, origin);
+  CHECK(origin_bytes_status.has_value());
   const uint64_t encoded_watermark =
       std::byteswap(static_cast<uint64_t>(progress.contiguous_height));
   rocksdb::WriteBatch batch;
@@ -1292,39 +1262,31 @@ IndexDB::initialize_epoch(const IndexerOutboxOrigin &origin)
   return epoch_success(IndexerEpochOutcome::IndexerEpochInitialized, progress);
 }
 
-x23::Async<IndexerBlockApplyResult>
-IndexDB::apply_committed_block(IndexerOutboxOrigin origin,
-                               IndexerCommittedBlock block)
+IndexerBlockApplyResult
+IndexDB::apply_committed_block(const IndexerOutboxOrigin &origin,
+                               const IndexerCommittedBlock &block)
 {
   {
     std::lock_guard g(ingest_mutex_);
     if (!is_open()) {
-      co_return apply_failure(
+      return apply_failure(
           IndexerBlockApplyOutcome::IndexerBlockInternalFailure,
           "indexer database is not open");
     }
-    if (!durable_progress_ || !xdr_equal(durable_progress_->origin, origin)) {
-      co_return apply_failure(
-          IndexerBlockApplyOutcome::IndexerBlockOriginMismatch,
-          durable_progress_ ? "outbox origin mismatch"
-                            : "outbox epoch is uninitialized");
+    if (!durable_progress_ || durable_progress_->origin != origin) {
+      return apply_failure(IndexerBlockApplyOutcome::IndexerBlockOriginMismatch,
+                           durable_progress_ ? "outbox origin mismatch"
+                                             : "outbox epoch is uninitialized");
     }
   }
   if (apply_validation_test_hook_) {
     apply_validation_test_hook_();
   }
-  try {
-    if (auto valid = check_committed_block_shape(block); !valid) {
-      co_return apply_failure(
-          IndexerBlockApplyOutcome::IndexerBlockContentConflict, valid.error());
-    }
-    co_return apply_validated_committed_block(origin, block);
-  } catch (const std::exception &e) {
-    error("failed to validate/apply committed indexer block: {}", e.what());
-    co_return apply_failure(
-        IndexerBlockApplyOutcome::IndexerBlockInternalFailure,
-        "internal committed block failure");
+  if (auto valid = check_committed_block_shape(block); !valid) {
+    return apply_failure(IndexerBlockApplyOutcome::IndexerBlockContentConflict,
+                         valid.error());
   }
+  return apply_validated_committed_block(origin, block);
 }
 
 IndexerBlockApplyResult
@@ -1336,193 +1298,236 @@ IndexDB::apply_validated_committed_block(const IndexerOutboxOrigin &origin,
     return apply_failure(IndexerBlockApplyOutcome::IndexerBlockInternalFailure,
                          "indexer database is not open");
   }
-  if (!durable_progress_ || !xdr_equal(durable_progress_->origin, origin)) {
+  if (!durable_progress_ || durable_progress_->origin != origin) {
     return apply_failure(IndexerBlockApplyOutcome::IndexerBlockOriginMismatch,
                          durable_progress_ ? "outbox origin mismatch"
                                            : "outbox epoch is uninitialized");
   }
 
-  try {
-    const BlockHeight height =
-        block.payload.consensus_value.proposal_header.block_height;
-    if (height < 0) {
+  const BlockHeight height =
+      block.payload.consensus_value.proposal_header.block_height;
+  if (height < 0) {
+    return apply_failure(IndexerBlockApplyOutcome::IndexerBlockContentConflict,
+                         "committed block height is negative");
+  }
+  if (height < durable_progress_->origin.first_height) {
+    return apply_failure(IndexerBlockApplyOutcome::IndexerBlockContentConflict,
+                         "committed block predates the current outbox epoch");
+  }
+
+  if (height <= durable_progress_->contiguous_height) {
+    std::string persisted_bytes;
+    const rocksdb::Status status =
+        db_->Get(rocksdb::ReadOptions(), db_->DefaultColumnFamily(),
+                 IndexerKeyFormat::make_block_identity_meta_key(height),
+                 &persisted_bytes);
+    if (status.IsNotFound()) {
       return apply_failure(
           IndexerBlockApplyOutcome::IndexerBlockContentConflict,
-          "committed block height is negative");
+          "no durable identity exists for the older height");
     }
-    if (height < durable_progress_->origin.first_height) {
-      return apply_failure(
-          IndexerBlockApplyOutcome::IndexerBlockContentConflict,
-          "committed block predates the current outbox epoch");
-    }
-
-    if (height <= durable_progress_->contiguous_height) {
-      std::string persisted_bytes;
-      const rocksdb::Status status =
-          db_->Get(rocksdb::ReadOptions(), db_->DefaultColumnFamily(),
-                   IndexerKeyFormat::make_block_identity_meta_key(height),
-                   &persisted_bytes);
-      if (status.IsNotFound()) {
-        return apply_failure(
-            IndexerBlockApplyOutcome::IndexerBlockContentConflict,
-            "no durable identity exists for the older height");
-      }
-      if (!status.ok()) {
-        error("failed to read durable block identity at {}: {}", height,
-              status.ToString());
-        return apply_failure(
-            IndexerBlockApplyOutcome::IndexerBlockInternalFailure,
-            "failed to read durable block identity");
-      }
-      IndexerCommittedBlockIdentity persisted;
-      try {
-        x23::deserialize(&persisted,
-                         x23::BufView(reinterpret_cast<const uint8_t *>(
-                                          persisted_bytes.data()),
-                                      persisted_bytes.size()));
-      } catch (const x23::XdrBadInput &) {
-        return apply_failure(
-            IndexerBlockApplyOutcome::IndexerBlockInternalFailure,
-            "stored durable block identity is malformed");
-      }
-      if (xdr_equal(persisted, block.identity)) {
-        return apply_success(IndexerBlockApplyOutcome::IndexerBlockDuplicate,
-                             *durable_progress_);
-      }
-      return apply_failure(
-          IndexerBlockApplyOutcome::IndexerBlockContentConflict,
-          "committed block conflicts with the durable identity at its height");
-    }
-
-    if (durable_progress_->contiguous_height == INT64_MAX) {
-      return apply_failure(
-          IndexerBlockApplyOutcome::IndexerBlockContentConflict,
-          "durable indexer height is exhausted");
-    }
-    const BlockHeight expected_height =
-        durable_progress_->contiguous_height + 1;
-    if (height != expected_height) {
-      return apply_gap(expected_height);
-    }
-    if (block.payload.consensus_value.prev_hash !=
-        durable_progress_->last_consensus_hash) {
-      return apply_failure(
-          IndexerBlockApplyOutcome::IndexerBlockContentConflict,
-          "committed block previous hash does not match durable progress");
-    }
-
-    const auto &events = block.payload.event_logs;
-    const auto &bodies = block.payload.tx_bodies;
-    rocksdb::WriteBatch batch;
-    std::string key;
-    for (size_t i = 0; i < events.size(); ++i) {
-      const TxEventLog &event_log = events[i];
-      const ProposedTransaction &body = bodies[i];
-      IndexerKeyFormat::make_tx_key(key, event_log.tx_hash);
-
-      std::string existing;
-      const rocksdb::Status existing_status =
-          db_->Get(rocksdb::ReadOptions(), tx_cf_handle_, key, &existing);
-      if (!existing_status.IsNotFound()) {
-        if (!existing_status.ok()) {
-          error("failed to check existing transaction row: {}",
-                existing_status.ToString());
-          return apply_failure(
-              IndexerBlockApplyOutcome::IndexerBlockInternalFailure,
-              "failed to inspect transaction index");
-        }
-        return apply_failure(
-            IndexerBlockApplyOutcome::IndexerBlockContentConflict,
-            "committed transaction hash already exists at another height");
-      }
-
-      batch.Put(tx_cf_handle_, key, make_tx_value(height, body, event_log));
-      uint32_t sequence_number = 0;
-      for (const TxEmittedEvent &emitted_event : event_log.events) {
-        IndexerKeyFormat::make_contract_key(key, emitted_event.contract_address,
-                                            IndexerKeyFormat::kEvent, height,
-                                            event_log.tx_hash,
-                                            sequence_number++);
-        batch.Put(contract_cf_handle_, key, rocksdb::Slice());
-      }
-      IndexerKeyFormat::make_contract_key(
-          key, body.signed_tx.tx.invocation.invoked_address,
-          IndexerKeyFormat::kRootTx, height, event_log.tx_hash, 0);
-      batch.Put(contract_cf_handle_, key, rocksdb::Slice());
-    }
-
-    // The query projection is committed with rows and progress. It copies
-    // consensus metadata only; bodies and logs remain in tx_index.
-    BlockQueryRecord record{.value = block.payload.consensus_value,
-                            .transaction_count = events.size()};
-    const x23::Buf record_bytes = x23::serialize(record);
-    batch.Put(db_->DefaultColumnFamily(),
-              IndexerKeyFormat::make_block_query_key(
-                  IndexerKeyFormat::kBlockQueryRecordPrefix, height),
-              rocksdb::Slice(reinterpret_cast<const char *>(
-                                 record_bytes.data()),
-                             record_bytes.size()));
-    std::vector<TransactionHash> hashes;
-    hashes.reserve(events.size());
-    for (const auto &event : events) {
-      hashes.push_back(event.tx_hash);
-    }
-    std::ranges::sort(hashes);
-    if (std::ranges::adjacent_find(hashes) != hashes.end()) {
-      return apply_failure(
-          IndexerBlockApplyOutcome::IndexerBlockContentConflict,
-          "committed block repeats a transaction hash");
-    }
-    for (size_t i = 0; i < hashes.size(); ++i) {
-      const uint64_t ordinal = std::byteswap(static_cast<uint64_t>(i));
-      batch.Put(db_->DefaultColumnFamily(),
-                IndexerKeyFormat::make_block_ref_key(height, hashes[i]),
-                rocksdb::Slice(reinterpret_cast<const char *>(&ordinal),
-                               sizeof(ordinal)));
-    }
-
-    IndexerInitializedProgress progress = *durable_progress_;
-    progress.contiguous_height = height;
-    progress.last_consensus_hash = block.identity.consensus_hash;
-    const x23::Buf identity_bytes = x23::serialize(block.identity);
-    const x23::Buf progress_bytes = x23::serialize(progress);
-    const uint64_t encoded_watermark =
-        std::byteswap(static_cast<uint64_t>(height));
-    batch.Put(db_->DefaultColumnFamily(),
-              IndexerKeyFormat::make_block_identity_meta_key(height),
-              rocksdb::Slice(reinterpret_cast<const char *>(
-                                 identity_bytes.data()),
-                             identity_bytes.size()));
-    batch.Put(db_->DefaultColumnFamily(),
-              rocksdb::Slice(IndexerKeyFormat::kDurableProgressMetaKey),
-              rocksdb::Slice(reinterpret_cast<const char *>(
-                                 progress_bytes.data()),
-                             progress_bytes.size()));
-    batch.Put(db_->DefaultColumnFamily(),
-              rocksdb::Slice(IndexerKeyFormat::kHighestIndexedBlockMetaKey),
-              rocksdb::Slice(reinterpret_cast<const char *>(&encoded_watermark),
-                             sizeof(encoded_watermark)));
-
-    rocksdb::WriteOptions options;
-    options.sync = true;
-    const rocksdb::Status status = db_->Write(options, &batch);
     if (!status.ok()) {
-      error("failed to atomically apply committed indexer block {}: {}", height,
+      error("failed to read durable block identity at {}: {}", height,
             status.ToString());
       return apply_failure(
           IndexerBlockApplyOutcome::IndexerBlockInternalFailure,
-          "failed to persist committed block");
+          "failed to read durable block identity");
     }
-
-    durable_progress_ = progress;
-    highest_indexed_block_.store(height, std::memory_order_release);
-    return apply_success(IndexerBlockApplyOutcome::IndexerBlockApplied,
-                         progress);
-  } catch (const std::exception &e) {
-    error("failed to validate/apply committed indexer block: {}", e.what());
-    return apply_failure(IndexerBlockApplyOutcome::IndexerBlockInternalFailure,
-                         "internal committed block failure");
+    IndexerCommittedBlockIdentity persisted;
+    if (!x23::try_deserialize(&persisted,
+                              x23::BufView(reinterpret_cast<const uint8_t *>(
+                                               persisted_bytes.data()),
+                                           persisted_bytes.size()))) {
+      return apply_failure(
+          IndexerBlockApplyOutcome::IndexerBlockInternalFailure,
+          "stored durable block identity is malformed");
+    }
+    if (persisted == block.identity) {
+      return apply_success(IndexerBlockApplyOutcome::IndexerBlockDuplicate,
+                           *durable_progress_);
+    }
+    return apply_failure(
+        IndexerBlockApplyOutcome::IndexerBlockContentConflict,
+        "committed block conflicts with the durable identity at its height");
   }
+
+  if (durable_progress_->contiguous_height == INT64_MAX) {
+    return apply_failure(IndexerBlockApplyOutcome::IndexerBlockContentConflict,
+                         "durable indexer height is exhausted");
+  }
+  const BlockHeight expected_height = durable_progress_->contiguous_height + 1;
+  if (height != expected_height) {
+    return apply_gap(expected_height);
+  }
+  if (block.payload.consensus_value.prev_hash !=
+      durable_progress_->last_consensus_hash) {
+    return apply_failure(
+        IndexerBlockApplyOutcome::IndexerBlockContentConflict,
+        "committed block previous hash does not match durable progress");
+  }
+
+  const auto &events = block.payload.event_logs;
+  const auto &bodies = block.payload.tx_bodies;
+  // Keep small batches in input order. On large blocks, increasing keys
+  // let RocksDB's skiplist reuse its previous insertion position.
+  constexpr size_t kMinOrderedTransactions = 128;
+  const bool order_puts = events.size() >= kMinOrderedTransactions;
+  rocksdb::WriteBatch batch;
+  std::string key;
+  x23::Buf value;
+  struct ContractRow {
+    const ContractAddress *address;
+    const TransactionHash *hash;
+    IndexerKeyFormat::RecordKind kind;
+    uint32_t sequence;
+  };
+  const auto put_contract = [&](const ContractRow &row) {
+    IndexerKeyFormat::make_contract_key(key, *row.address, row.kind, height,
+                                        *row.hash, row.sequence);
+    batch.Put(contract_cf_handle_, key, rocksdb::Slice());
+  };
+  const auto visit_contract_rows = [&](size_t i, const auto &visit) {
+    const auto &event_log = events[i];
+    uint32_t sequence = 0;
+    for (const auto &event : event_log.events) {
+      visit(ContractRow{.address = &event.contract_address,
+                        .hash = &event_log.tx_hash,
+                        .kind = IndexerKeyFormat::kEvent,
+                        .sequence = sequence++});
+    }
+    visit(ContractRow{.address =
+                          &bodies[i].signed_tx.tx.invocation.invoked_address,
+                      .hash = &event_log.tx_hash,
+                      .kind = IndexerKeyFormat::kRootTx,
+                      .sequence = 0});
+  };
+  // Committed tx hashes are unique: hog-db's replay cache consumes each
+  // uniquifier, and the block identity check above catches replayed heights.
+  if (!order_puts) {
+    for (size_t i = 0; i < events.size(); ++i) {
+      IndexerKeyFormat::make_tx_key(key, events[i].tx_hash);
+      make_tx_value(value, height, bodies[i], events[i]);
+      batch.Put(tx_cf_handle_, key,
+                rocksdb::Slice(reinterpret_cast<const char *>(value.data()),
+                               value.size()));
+      visit_contract_rows(i, put_contract);
+    }
+  }
+
+  std::vector<size_t> ordered_txs(events.size());
+  std::ranges::iota(ordered_txs, size_t{0});
+  const auto tx_hash = [&](size_t i) -> const TransactionHash & {
+    return events[i].tx_hash;
+  };
+  std::ranges::sort(ordered_txs, {}, tx_hash);
+  if (std::ranges::adjacent_find(ordered_txs, {}, tx_hash) !=
+      ordered_txs.end()) {
+    return apply_failure(IndexerBlockApplyOutcome::IndexerBlockContentConflict,
+                         "committed block repeats a transaction hash");
+  }
+
+  if (order_puts) {
+    // These rows use distinct keys. Only their order inside the same
+    // atomic batch changes; per-transaction event sequence is preserved.
+    std::vector<ContractRow> contract_rows;
+    size_t row_count = events.size(); // One root record per transaction.
+    if (row_count > contract_rows.max_size()) {
+      return apply_failure(
+          IndexerBlockApplyOutcome::IndexerBlockInternalFailure,
+          "committed block has too many index rows");
+    }
+    for (const auto &event_log : events) {
+      if (event_log.events.size() > contract_rows.max_size() - row_count) {
+        return apply_failure(
+            IndexerBlockApplyOutcome::IndexerBlockInternalFailure,
+            "committed block has too many index rows");
+      }
+      row_count += event_log.events.size();
+    }
+    contract_rows.reserve(row_count);
+    for (size_t i : ordered_txs) {
+      const auto &event_log = events[i];
+      IndexerKeyFormat::make_tx_key(key, event_log.tx_hash);
+      make_tx_value(value, height, bodies[i], event_log);
+      batch.Put(tx_cf_handle_, key,
+                rocksdb::Slice(reinterpret_cast<const char *>(value.data()),
+                               value.size()));
+      visit_contract_rows(i, [&](ContractRow row) {
+        contract_rows.push_back(row);
+      });
+    }
+    // Address, kind, constant height, hash, and big-endian sequence are
+    // precisely the bytewise components of make_contract_key.
+    std::ranges::sort(contract_rows, {}, [](const ContractRow &row) {
+      return std::tie(*row.address, row.kind, *row.hash, row.sequence);
+    });
+    for (const auto &row : contract_rows) {
+      put_contract(row);
+    }
+  }
+
+  // The query projection is committed with rows and progress. It copies
+  // consensus metadata only; bodies and logs remain in tx_index.
+  BlockQueryRecord record{.value = block.payload.consensus_value,
+                          .transaction_count = events.size()};
+  x23::Buf record_bytes;
+  const auto record_bytes_status = x23::try_serialize_to(&record_bytes, record);
+  CHECK(record_bytes_status.has_value());
+  batch.Put(db_->DefaultColumnFamily(),
+            IndexerKeyFormat::make_block_query_key(
+                IndexerKeyFormat::kBlockQueryRecordPrefix, height),
+            rocksdb::Slice(reinterpret_cast<const char *>(record_bytes.data()),
+                           record_bytes.size()));
+  for (size_t i = 0; i < ordered_txs.size(); ++i) {
+    const uint64_t ordinal = std::byteswap(static_cast<uint64_t>(i));
+    batch.Put(db_->DefaultColumnFamily(),
+              IndexerKeyFormat::make_block_ref_key(height,
+                                                   tx_hash(ordered_txs[i])),
+              rocksdb::Slice(reinterpret_cast<const char *>(&ordinal),
+                             sizeof(ordinal)));
+  }
+
+  IndexerInitializedProgress progress = *durable_progress_;
+  progress.contiguous_height = height;
+  progress.last_consensus_hash = block.identity.consensus_hash;
+  x23::Buf identity_bytes;
+  const auto identity_bytes_status =
+      x23::try_serialize_to(&identity_bytes, block.identity);
+  CHECK(identity_bytes_status.has_value());
+  x23::Buf progress_bytes;
+  const auto progress_bytes_status =
+      x23::try_serialize_to(&progress_bytes, progress);
+  CHECK(progress_bytes_status.has_value());
+  const uint64_t encoded_watermark =
+      std::byteswap(static_cast<uint64_t>(height));
+  batch.Put(db_->DefaultColumnFamily(),
+            IndexerKeyFormat::make_block_identity_meta_key(height),
+            rocksdb::Slice(reinterpret_cast<const char *>(
+                               identity_bytes.data()),
+                           identity_bytes.size()));
+  batch.Put(db_->DefaultColumnFamily(),
+            rocksdb::Slice(IndexerKeyFormat::kDurableProgressMetaKey),
+            rocksdb::Slice(reinterpret_cast<const char *>(
+                               progress_bytes.data()),
+                           progress_bytes.size()));
+  batch.Put(db_->DefaultColumnFamily(),
+            rocksdb::Slice(IndexerKeyFormat::kHighestIndexedBlockMetaKey),
+            rocksdb::Slice(reinterpret_cast<const char *>(&encoded_watermark),
+                           sizeof(encoded_watermark)));
+
+  rocksdb::WriteOptions options;
+  options.sync = true;
+  const rocksdb::Status status = db_->Write(options, &batch);
+  if (!status.ok()) {
+    error("failed to atomically apply committed indexer block {}: {}", height,
+          status.ToString());
+    return apply_failure(IndexerBlockApplyOutcome::IndexerBlockInternalFailure,
+                         "failed to persist committed block");
+  }
+
+  durable_progress_ = progress;
+  highest_indexed_block_.store(height, std::memory_order_release);
+  return apply_success(IndexerBlockApplyOutcome::IndexerBlockApplied, progress);
 }
 
 void
@@ -1558,32 +1563,32 @@ IndexDB::log_stats() const
   }
 
   uint64_t value;
-  if (db_->GetAggregatedIntProperty(rocksdb::DB::Properties::kTotalSstFilesSize,
+  if (db_->GetAggregatedIntProperty(RocksDb::Properties::kTotalSstFilesSize,
                                     &value)) {
     info("RocksDB total SST files size: {} bytes ({:.2f} MB)", value,
          value / (1024.0 * 1024.0));
   }
-  if (db_->GetAggregatedIntProperty(rocksdb::DB::Properties::kLiveSstFilesSize,
+  if (db_->GetAggregatedIntProperty(RocksDb::Properties::kLiveSstFilesSize,
                                     &value)) {
     info("RocksDB live SST files size: {} bytes ({:.2f} MB)", value,
          value / (1024.0 * 1024.0));
   }
-  if (db_->GetAggregatedIntProperty(rocksdb::DB::Properties::kSizeAllMemTables,
+  if (db_->GetAggregatedIntProperty(RocksDb::Properties::kSizeAllMemTables,
                                     &value)) {
     info("RocksDB total memtable size: {} bytes ({:.2f} MB)", value,
          value / (1024.0 * 1024.0));
   }
-  if (db_->GetAggregatedIntProperty(
-          rocksdb::DB::Properties::kCurSizeAllMemTables, &value)) {
+  if (db_->GetAggregatedIntProperty(RocksDb::Properties::kCurSizeAllMemTables,
+                                    &value)) {
     info("RocksDB unflushed memtable size: {} bytes ({:.2f} MB)", value,
          value / (1024.0 * 1024.0));
   }
   if (db_->GetAggregatedIntProperty(
-          rocksdb::DB::Properties::kEstimateTableReadersMem, &value)) {
+          RocksDb::Properties::kEstimateTableReadersMem, &value)) {
     info("RocksDB table readers memory: {} bytes ({:.2f} MB)", value,
          value / (1024.0 * 1024.0));
   }
-  if (db_->GetAggregatedIntProperty(rocksdb::DB::Properties::kEstimateNumKeys,
+  if (db_->GetAggregatedIntProperty(RocksDb::Properties::kEstimateNumKeys,
                                     &value)) {
     info("RocksDB estimated number of keys: {}", value);
   }
@@ -1613,24 +1618,23 @@ IndexDB::get_tx_record(SHA256Hash const &tx_hash) const
     return IndexerError(IndexerErrorCode::kInternal);
   }
 
-  try {
-    TxRecord record = parse_tx_value(value.ToStringView());
-    if (!valid_tx_record(record, tx_hash, false)) {
-      error("tx_index key and receipt identity disagree for {}",
-            HexArray(tx_hash).str());
-      return IndexerError(IndexerErrorCode::kInternal);
-    }
-    const int64_t watermark =
-        highest_indexed_block_.load(std::memory_order_acquire);
-    if (watermark == kNoBlocksIndexed || record.height > watermark) {
-      return IndexerError(IndexerErrorCode::kDBNotFound);
-    }
-    return record;
-  } catch (const x23::XdrException &e) {
+  x23::XdrStatus<TxRecord> record = parse_tx_value(value.ToStringView());
+  if (!record) {
     error("Failed to deserialize tx_index value for {}: {}",
-          HexArray(tx_hash).str(), e.what());
+          HexArray(tx_hash).str(), record.error());
     return IndexerError(IndexerErrorCode::kInternal);
   }
+  if (!valid_tx_record(*record, tx_hash, false)) {
+    error("tx_index key and receipt identity disagree for {}",
+          HexArray(tx_hash).str());
+    return IndexerError(IndexerErrorCode::kInternal);
+  }
+  const int64_t watermark =
+      highest_indexed_block_.load(std::memory_order_acquire);
+  if (watermark == kNoBlocksIndexed || record->height > watermark) {
+    return IndexerError(IndexerErrorCode::kDBNotFound);
+  }
+  return std::move(*record);
 }
 
 IndexerStatus<std::pair<BlockHeight, TxEventLog>>
@@ -1743,12 +1747,12 @@ IndexDB::initialize_progress_from_db()
   block_queries_ready_.store(format_status.ok(), std::memory_order_release);
 
   IndexerInitializedProgress progress;
-  try {
-    x23::deserialize(&progress, x23::BufView(reinterpret_cast<const uint8_t *>(
-                                                 progress_bytes.data()),
-                                             progress_bytes.size()));
-  } catch (const x23::XdrBadInput &e) {
-    error("malformed durable indexer progress: {}", e.what());
+  if (auto decoded = x23::try_deserialize(
+          &progress,
+          x23::BufView(reinterpret_cast<const uint8_t *>(progress_bytes.data()),
+                       progress_bytes.size()));
+      !decoded) {
+    error("malformed durable indexer progress: {}", decoded.error());
     return IndexerError(IndexerErrorCode::kInternal);
   }
 
@@ -1784,16 +1788,16 @@ IndexDB::initialize_progress_from_db()
     return IndexerError(IndexerErrorCode::kInternal);
   }
   IndexerOutboxOrigin persisted_origin;
-  try {
-    x23::deserialize(&persisted_origin,
-                     x23::BufView(reinterpret_cast<const uint8_t *>(
-                                      epoch_bytes.data()),
-                                  epoch_bytes.size()));
-  } catch (const x23::XdrBadInput &e) {
-    error("malformed durable current epoch history marker: {}", e.what());
+  if (auto decoded = x23::try_deserialize(
+          &persisted_origin,
+          x23::BufView(reinterpret_cast<const uint8_t *>(epoch_bytes.data()),
+                       epoch_bytes.size()));
+      !decoded) {
+    error("malformed durable current epoch history marker: {}",
+          decoded.error());
     return IndexerError(IndexerErrorCode::kInternal);
   }
-  if (!xdr_equal(persisted_origin, progress.origin)) {
+  if (persisted_origin != progress.origin) {
     error("durable current epoch history marker disagrees with progress");
     return IndexerError(IndexerErrorCode::kInternal);
   }
@@ -1811,13 +1815,13 @@ IndexDB::initialize_progress_from_db()
       return IndexerError(IndexerErrorCode::kInternal);
     }
     IndexerCommittedBlockIdentity identity;
-    try {
-      x23::deserialize(&identity,
-                       x23::BufView(reinterpret_cast<const uint8_t *>(
-                                        identity_bytes.data()),
-                                    identity_bytes.size()));
-    } catch (const x23::XdrBadInput &e) {
-      error("malformed durable indexer boundary identity: {}", e.what());
+    if (auto decoded =
+            x23::try_deserialize(&identity,
+                                 x23::BufView(reinterpret_cast<const uint8_t *>(
+                                                  identity_bytes.data()),
+                                              identity_bytes.size()));
+        !decoded) {
+      error("malformed durable indexer boundary identity: {}", decoded.error());
       return IndexerError(IndexerErrorCode::kInternal);
     }
     if (identity.consensus_hash != progress.last_consensus_hash) {
@@ -1851,13 +1855,12 @@ IndexDB::initialize_progress_from_db()
         return IndexerError(IndexerErrorCode::kInternal);
       }
       IndexerCommittedBlockIdentity identity;
-      try {
-        x23::deserialize(&identity,
-                         x23::BufView(reinterpret_cast<const uint8_t *>(
+      if (auto decoded = x23::try_deserialize(
+              &identity, x23::BufView(reinterpret_cast<const uint8_t *>(
                                           identity_bytes.data()),
                                       identity_bytes.size()));
-      } catch (const x23::XdrBadInput &e) {
-        error("malformed prior epoch boundary identity: {}", e.what());
+          !decoded) {
+        error("malformed prior epoch boundary identity: {}", decoded.error());
         return IndexerError(IndexerErrorCode::kInternal);
       }
       if (identity.consensus_hash != progress.last_consensus_hash) {
@@ -1890,7 +1893,7 @@ IndexDB::latest_block() const
 
 namespace {
 
-// (block, tx, seq) — the lexicographic key of a single event in
+// (block, tx, seq): the lexicographic key of a single event in
 // the contract_index, modulo the contract prefix.  Default
 // `operator<=>` is the merge-order comparator used by the
 // per-contract walk in get_events.
@@ -1906,7 +1909,7 @@ struct Position {
 // a single contract address in the requested direction.
 class ContractIter {
 public:
-  ContractIter(rocksdb::DB *db, rocksdb::ColumnFamilyHandle *cf,
+  ContractIter(RocksDb *db, rocksdb::ColumnFamilyHandle *cf,
                ContractAddress addr, IterationOrder order,
                BlockHeight max_block, IndexerKeyFormat::RecordKind kind)
     : contract_(addr), order_(order), max_block_(max_block), kind_(kind),
@@ -2047,7 +2050,7 @@ private:
 };
 
 IndexerStatus<bool>
-contract_position_exists(rocksdb::DB *db, rocksdb::ColumnFamilyHandle *cf,
+contract_position_exists(RocksDb *db, rocksdb::ColumnFamilyHandle *cf,
                          const ContractAddress &address,
                          IndexerKeyFormat::RecordKind kind,
                          const Position &position)
@@ -2075,15 +2078,6 @@ valid_event_position(const IndexDB::TxRecord &record, const Position &position,
          position.seq < record.events.events.size() &&
          record.events.events[position.seq].contract_address == address &&
          valid_event(record.events.events[position.seq]);
-}
-
-bool
-valid_root_position(const IndexDB::TxRecord &record, const Position &position,
-                    const ContractAddress &address)
-{
-  return position.seq == 0 && record.height == position.block &&
-         valid_tx_record(record, position.tx, true) &&
-         record.tx.signed_tx.tx.invocation.invoked_address == address;
 }
 
 // Resolves a query's anchor to the block height a scan starts from, or
@@ -2215,7 +2209,7 @@ IndexDB::get_events(EventQuery const &query,
   }
 
   // Dedupe contracts across all filters.  For each unique contract,
-  // remember which filter indices included it — we'll run topic
+  // remember which filter indices included it; we'll run topic
   // post-filter against each when a candidate surfaces.
   std::vector<ContractIter> iters;
   for (std::size_t fidx = 0; fidx < query.filters.size(); ++fidx) {
@@ -2293,7 +2287,7 @@ IndexDB::get_events(EventQuery const &query,
   uint32_t scanned = 0;
 
   while (page.events.size() < limit && scanned < budget) {
-    // Find the winner — the valid iterator whose current position
+    // Find the winner: the valid iterator whose current position
     // leads in the requested direction.
     auto leads = [order](Position const &lhs, Position const &rhs) {
       return order == IterationOrder::IterationOrderAscending ? lhs < rhs
@@ -2458,8 +2452,8 @@ IndexDB::get_transactions(TransactionQuery const &query) const
   std::vector<TransactionRow> rows;
 
   rocksdb::ReadOptions read_options;
-  std::unique_ptr<rocksdb::Iterator> iter(
-      db_->NewIterator(read_options, tx_cf_handle_));
+  std::unique_ptr<rocksdb::Iterator> iter =
+      db_->NewIterator(read_options, tx_cf_handle_);
   for (iter->SeekToFirst(); iter->Valid(); iter->Next()) {
     rocksdb::Slice key = iter->key();
     if (key.size() != IndexerKeyFormat::kTxKeySize) {
@@ -2529,14 +2523,13 @@ IndexDB::get_transactions(TransactionQuery const &query) const
     if (page.transactions.size() >= limit) {
       break;
     }
-    TxRecord record;
-    try {
-      record = parse_tx_value(row.value);
-    } catch (const x23::XdrException &e) {
+    x23::XdrStatus<TxRecord> parsed = parse_tx_value(row.value);
+    if (!parsed) {
       error("get_transactions: failed to deserialize tx_index value for {}: {}",
-            HexArray(row.pos.tx).str(), e.what());
+            HexArray(row.pos.tx).str(), parsed.error());
       return IndexerError(IndexerErrorCode::kInternal);
     }
+    TxRecord &record = *parsed;
     if (!valid_transaction_record(record, row.pos.tx)) {
       error("get_transactions: inconsistent transaction record for {} at block "
             "{}",
@@ -2638,10 +2631,6 @@ IndexDB::get_transactions_by_address(AddressTransactionQuery const &query) const
     if (!*exists) {
       return IndexerError(IndexerErrorCode::kInvalidCursor);
     }
-    auto record = get_tx_record(cursor_pos.tx);
-    if (!record || !valid_root_position(*record, cursor_pos, query.address)) {
-      return IndexerError(IndexerErrorCode::kInternal);
-    }
   }
 
   ContractIter iter(db_.get(), contract_cf_handle_, query.address, order,
@@ -2654,14 +2643,8 @@ IndexDB::get_transactions_by_address(AddressTransactionQuery const &query) const
   Position last_emitted{};
   bool any_emitted = false;
   while (page.refs.size() < limit && iter.has_current()) {
+    // Refs come from the ROOT_TX key; tx_index rows are never read here.
     Position const pos = iter.current();
-    auto record = get_tx_record(pos.tx);
-    if (!record || !valid_root_position(*record, pos, query.address)) {
-      error("get_transactions_by_address: inconsistent root projection for {} "
-            "at block {}",
-            HexArray(pos.tx).str(), static_cast<int64_t>(pos.block));
-      return IndexerError(IndexerErrorCode::kInternal);
-    }
     TransactionRef ref;
     ref.tx_hash = pos.tx;
     ref.height = pos.block;
@@ -2675,7 +2658,7 @@ IndexDB::get_transactions_by_address(AddressTransactionQuery const &query) const
     return IndexerError(IndexerErrorCode::kInternal);
   }
 
-  // More rows remain past the page — emit a continuation cursor.
+  // More rows remain past the page; emit a continuation cursor.
   if (any_emitted && iter.has_current()) {
     EventCursorPayload payload;
     payload.method = HistoryCursorMethod::CursorAddressTransactions;

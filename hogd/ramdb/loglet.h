@@ -16,7 +16,6 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstring>
-#include <exception>
 #include <functional>
 #include <iterator>
 #include <memory>
@@ -29,6 +28,7 @@
 #include "hogd/base/bits.h"
 #include "hogd/base/log.h"
 #include "hogd/base/span.h"
+#include "hogd/base/status.h"
 #include "hogd/base/types.h"
 #include "hogd/ramdb/constants.h"
 
@@ -334,7 +334,7 @@ Loglet::free(ItemHeader *item)
   //
   // This only is safe if the loglet is not yet given to the compactor.
   if constexpr (Rewind) {
-    // Byte-pointer subtraction within start_'s std::byte[] array — well-defined
+    // Byte-pointer subtraction within start_'s std::byte[] array: well-defined
     // and replaces the prior implementation-defined uintptr_t arithmetic.
     auto pos =
         static_cast<size_t>(reinterpret_cast<std::byte *>(item) - start_);
@@ -344,11 +344,12 @@ Loglet::free(ItemHeader *item)
     }
   }
 
-  // mark the item free.
+  // mark the item free. The tombstone store must be the last access to the
+  // loglet: once the compactor sees it, it may free the loglet without taking
+  // the item's bucket lock (#4891).
+  free_len_.fetch_add(item->total_bytes(), std::memory_order_release);
   auto storage = std::atomic_ref<ItemStorage>(item->storage);
   storage.store(ItemStorage::kTombstone, std::memory_order_release);
-  size_t bytes_fragmented = item->total_bytes();
-  free_len_.fetch_add(bytes_fragmented, std::memory_order_release);
 }
 
 // Counts from LogletAllocator::usage_stats(). region_bytes is the mapping
@@ -363,7 +364,11 @@ struct LogletUsageStats {
 // LogletAllocator manages the allocation of loglets.
 class LogletAllocator {
 public:
-  // create is a factory method to construct a log allocator.
+  // probe reports whether create can map len bytes.
+  static ErrnoStatus<void> probe(size_t len);
+
+  // create is a factory method to construct a log allocator. It panics if it
+  // cannot map len bytes.
   static std::unique_ptr<LogletAllocator>
   create(size_t len, size_t reserved_count,
          std::function<void()> low_mem_observer);
@@ -497,32 +502,20 @@ public:
   UniqueLoglet(LogletAllocator &allocator, Loglet *ll)
     : allocator_(&allocator), ll_(ll)
   {}
-  ~UniqueLoglet()
-  {
-    try {
-      reset();
-    } catch (const std::exception &e) {
-      error("Couldn't free UniqueLoglet: {}", e.what());
-    }
-  }
+  // NOLINTNEXTLINE(bugprone-exception-escape)
+  ~UniqueLoglet() { reset(); }
 
   // Enable move and disable copy.
   UniqueLoglet(UniqueLoglet &&ul) noexcept
     : allocator_(ul.allocator_), ll_(std::exchange(ul.ll_, nullptr))
   {}
+  // NOLINTNEXTLINE(bugprone-exception-escape)
   UniqueLoglet &operator=(UniqueLoglet &&ul) noexcept
   {
     if (this == &ul)
       return *this;
     allocator_ = ul.allocator_;
-    if (ll_) {
-      try {
-        allocator_->free(ll_);
-      } catch (const std::exception &e) {
-        error("Couldn't free UniqueLoglet: {}", e.what());
-      }
-    }
-    ll_ = std::exchange(ul.ll_, nullptr);
+    reset(std::exchange(ul.ll_, nullptr));
     return *this;
   }
   UniqueLoglet(const UniqueLoglet &ul) = delete;

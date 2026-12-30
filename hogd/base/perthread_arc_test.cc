@@ -1,7 +1,9 @@
 #include <gtest/gtest.h>
 
 #include <atomic>
+#include <latch>
 #include <memory>
+#include <optional>
 #include <thread>
 #include <utility>
 
@@ -115,8 +117,7 @@ TEST(PerThreadARCRefTest, NullPointer)
   // Null pointer should be false in bool context
   EXPECT_FALSE(ref);
 
-  // Should not be active, so destructor should not assert
-  // (active_ is false for null pointer)
+  // There is no reference to release, so the destructor does nothing.
 }
 
 TEST(PerThreadARCRefTest, MoveSemantics)
@@ -133,10 +134,15 @@ TEST(PerThreadARCRefTest, MoveSemantics)
     PerThreadARCRef<int> ref2(std::move(ref1));
     EXPECT_EQ(*ref2, 99);
     EXPECT_TRUE(ref2);
-    // ref1 is moved-from (active_ is false), but arc_ is still non-null
-    // so bool conversion still returns true, but destructor won't assert
+    // NOLINTNEXTLINE(bugprone-use-after-move,hicpp-invalid-access-moved)
+    EXPECT_FALSE(ref1);
 
-    EXPECT_FALSE(ref2.release_reference());
+    // Move assignment
+    ref1 = std::move(ref2);
+    EXPECT_EQ(*ref1, 99);
+
+    EXPECT_FALSE(ref1.release_reference());
+    EXPECT_FALSE(ref1);
   }
 
   EXPECT_TRUE(arc.initiate_shutdown());
@@ -387,6 +393,49 @@ TEST(PerThreadARCTest, CrossThreadRefsFoldOnThreadExit)
   std::thread releaser([&] { arc->release_reference(); });
   releaser.join();
   EXPECT_TRUE(arc->initiate_shutdown());
+}
+
+TEST(PerThreadARCCacheTest, VisitHitsOnlyOnTheInsertingThread)
+{
+  PerThreadARC<int> arc(7);
+  PerThreadARCCache<int, int> cache;
+  auto read = [](PerThreadARC<int> &value) { return value.get(); };
+
+  EXPECT_EQ(cache.visit(1, read), std::nullopt);
+  cache.insert(1, &arc);
+  EXPECT_EQ(cache.visit(1, read), 7);
+
+  std::optional<int> other_thread_saw = 0;
+  std::thread other([&] { other_thread_saw = cache.visit(1, read); });
+  other.join();
+  EXPECT_EQ(other_thread_saw, std::nullopt);
+}
+
+TEST(PerThreadARCCacheTest, EraseDropsTheKeyFromEveryThread)
+{
+  PerThreadARC<int> arc(7);
+  PerThreadARCCache<int, int> cache;
+  auto read = [](PerThreadARC<int> &value) { return value.get(); };
+  cache.insert(1, &arc);
+
+  // The other thread stays alive across the erase, so its own cache entry is
+  // the one checked.
+  std::latch inserted(1);
+  std::latch erased(1);
+  std::optional<int> other_thread_saw = 0;
+  std::thread other([&] {
+    cache.insert(1, &arc);
+    inserted.count_down();
+    erased.wait();
+    other_thread_saw = cache.visit(1, read);
+  });
+  inserted.wait();
+  cache.erase(1);
+  erased.count_down();
+  other.join();
+
+  EXPECT_EQ(cache.visit(1, read), std::nullopt);
+  EXPECT_EQ(other_thread_saw, std::nullopt);
 }
 
 } // namespace hogd

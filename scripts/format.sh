@@ -50,7 +50,14 @@ SH_FLAGS+=" -i 2"
 find "${SH_DIR}" -name '*.sh' |
   xargs ${SH_FORMAT} ${SH_FLAGS}
 
-# xdr format
-if test OFF = "$CHECK"; then
-  ${X23_DIR}/misc/xdrformat "${ROOT_DIR}/protocol"/*.x
+# Banned words, in check mode only: nothing here can fix them.
+if test ON = "$CHECK"; then
+  "${SH_DIR}/check-banned-words.sh"
+fi
+
+# xdr format, if the protocol submodule is checked out. The protocol
+# repository's own CI checks it, so --check doesn't.
+X_FILES=("${ROOT_DIR}/protocol"/*.x)
+if test OFF = "$CHECK" && test -e "${X_FILES[0]}"; then
+  ${XDR_FORMAT} "${X_FILES[@]}"
 fi

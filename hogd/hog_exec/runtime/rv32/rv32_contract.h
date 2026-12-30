@@ -49,9 +49,6 @@ public:
 private:
   Rv32Contract const *contract_;
 
-  // This noexcept wrapper is not a coroutine: creating run_ecall_loop() can
-  // throw before its body starts. The wrapper catches frame-allocation failure
-  // and returns Unrecoverable.
   x23::MaybeAsync<std::pair<InvokeStatus<void>, GasAmount>>
   invoke_internal(MethodID method_id, uint64_t gas_limit) noexcept override;
 

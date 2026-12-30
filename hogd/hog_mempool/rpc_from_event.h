@@ -53,9 +53,10 @@ public:
     auto ret = co_await create_client<EventSched1>(
         server_address_to_sockaddr(card.address_for_sched), /*retry=*/false,
         kEventSchedulerRpcMaxMessageSize);
-    if (!ret)
+    if (!ret) {
       panic("rpc_from_event get_client connect failed: {}",
             ret.error().error_code().message());
+    }
     co_return std::move(*ret);
   }
 

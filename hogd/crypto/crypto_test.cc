@@ -4,6 +4,7 @@
 
 #include <span>
 #include <string_view>
+#include <tuple>
 #include <vector>
 
 #include "hogd/base/types.h"
@@ -12,6 +13,7 @@
 #include "hogd/crypto/lthash16.h"
 #include "hogd/init.h"
 #include "types.hh"
+#include "x23/vec.h"
 
 namespace hogd {
 
@@ -114,6 +116,15 @@ TEST(Blake3, BasicUsage)
 
   EXPECT_EQ(blake3(a), blake3(a_same));
   EXPECT_NE(blake3(a), blake3(b));
+}
+
+TEST(Crypto, XdrHashesUseCanonicalEncoding)
+{
+  const auto value = std::tuple(uint32_t{0x01020304}, x23::Str("abc"));
+  const std::array<uint8_t, 12> encoded{1, 2, 3,   4,   0,   0,
+                                        0, 3, 'a', 'b', 'c', 0};
+  EXPECT_EQ(sha256(value), sha256(encoded));
+  EXPECT_EQ(blake3(value), blake3(encoded));
 }
 
 TEST(CRC32C, BasicUsage)
@@ -451,7 +462,7 @@ TEST(LtHash16, PiecewiseEqualsContiguousEmptyPieces)
 int
 main(int argc, char *argv[])
 {
-  auto ret = hogd::hogd_init(argc, argv, false);
+  auto ret = hogd::hogd_init(argc, argv, /*do_print_version=*/false);
   if (ret != 0)
     return ret;
   testing::InitGoogleTest(&argc, argv);

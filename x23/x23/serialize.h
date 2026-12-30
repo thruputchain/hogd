@@ -11,11 +11,15 @@
 #include <cstdint>
 #include <cstring>
 #include <exception>
+#include <expected>
 #include <format>
 #include <initializer_list>
+#include <iterator>
 #include <limits>
+#include <ranges>
 #include <span>
 #include <string>
+#include <system_error>
 #include <tuple>
 #include <type_traits>
 #include <unistd.h>
@@ -23,6 +27,7 @@
 #include <variant>
 
 #include <x23/debug.h>
+#include <x23/err.h>
 #include <x23/utility.h>
 #include <x23/vec.h>
 #include <x23/x23.h>
@@ -33,6 +38,46 @@ namespace x23 {
 struct XdrBadInput : XdrException {
   using XdrException::XdrException;
 };
+
+enum class XdrErrorCode {
+  // The input is not a valid encoding, or the value is too big to encode or
+  // send.
+  kMalformed = 1,
+  // The server rejected the call.
+  kRpcFailed,
+  kConnectionClosed,
+  // Handling the reply threw.
+  kSystemError,
+};
+
+class XdrErrorCategory : public std::error_category {
+public:
+  const char *name() const noexcept override { return "xdr"; }
+  std::string message(int code) const override;
+};
+
+struct XdrError : public ErrorBase {
+  constexpr explicit XdrError(XdrErrorCode code) : code_(code) {}
+
+  constexpr XdrErrorCode code() const { return code_; }
+  constexpr int raw_code() const { return std::to_underlying(code_); }
+  static const std::error_category &category()
+  {
+    static const XdrErrorCategory cat;
+    return cat;
+  }
+
+private:
+  XdrErrorCode code_;
+};
+
+constexpr bool
+operator==(const XdrError &lhs, XdrErrorCode rhs)
+{
+  return lhs.code() == rhs;
+}
+
+template<typename T> using XdrStatus = std::expected<T, XdrError>;
 
 // Load an integral from memory in big-endian order.  Makes no
 // assumptions about the alignment of p.  gcc and clang can often
@@ -58,10 +103,11 @@ template<std::integral T>
 inline void
 putbe(void *p, T val)
 {
-  [val,
-   p = static_cast<uint8_t *>(p)]<std::size_t... I>(std::index_sequence<I...>) {
-    ((p[I] = val >> 8 * (sizeof(T) - I - 1)), ...);
-  }(std::make_index_sequence<sizeof(T)>{});
+  static_assert(std::endian::native == std::endian::little ||
+                std::endian::native == std::endian::big);
+  if constexpr (std::endian::native == std::endian::little)
+    val = std::byteswap(val);
+  memcpy(p, &val, sizeof(val));
 }
 
 namespace detail {
@@ -130,18 +176,27 @@ xdr_size_bounds()
     return sizeof(X) <= 4 ? 4 : 8;
   else if constexpr (is_xdr_cat<X, kOpaqueArray>)
     return (std::tuple_size<X>::value + 3UZ) & ~3UZ;
-  else if constexpr (is_xdr_cat<X, kString, kOpaqueVec>)
-    return SizeBounds{0, X::kMaxSize >= std::min<size_t>(0xfffffffd, kNoBound)
-                             ? kNoBound
-                             : (X::kMaxSize + 3UZ) & ~3UZ} +
-           4;
+  else if constexpr (is_xdr_cat<X, kString, kOpaqueVec>) {
+    constexpr size_t kMaxSize = std::min(X::kMaxSize, kMaxXdrSize);
+    if constexpr (!is_vec<std::remove_cv_t<X>> &&
+                  !std::same_as<std::remove_cv_t<X>, BoundedStr<X::kMaxSize>>)
+      return {4, kNoBound};
+    return {4, kMaxSize > kNoBound - 7 ? kNoBound : (kMaxSize + 7UZ) & ~3UZ};
+  }
   else if constexpr (is_xdr_cat<X, kArray>)
     return xdr_size_bounds<typename X::value_type, Blacklist..., X>() *
            std::tuple_size<X>::value;
-  else if constexpr (is_xdr_cat<X, kVec, kPtr>)
-    return xdr_size_bounds<typename X::value_type, Blacklist..., X>().zero_to(
-               X::max_size()) +
-           4;
+  else if constexpr (is_xdr_cat<X, kVec, kPtr>) {
+    auto b = xdr_size_bounds<typename X::value_type, Blacklist..., X>().zero_to(
+                 X::max_size()) +
+             4;
+    // Unbounded storage and views need count checks even for zero-byte
+    // elements.
+    if constexpr (is_xdr_cat<X, kVec> &&
+                  (!is_vec<std::remove_cv_t<X>> || X::max_size() > kMaxXdrSize))
+      b.max_ = kNoBound;
+    return b;
+  }
   else if constexpr (is_xdr_struct<X>)
     return []<size_t... I>(std::index_sequence<I...>) {
       return (SizeBounds{0} + ... +
@@ -254,10 +309,8 @@ namespace detail {
 struct Serializer;
 
 template<typename T>
-concept has_custom_serializer = requires(Serializer s, const T t) {
-  { xdr_size(t) } -> std::same_as<size_t>;
-  xdr_serialize(s, t);
-};
+concept has_custom_serializer =
+    requires(Serializer s, const T t) { xdr_serialize(s, t); };
 
 struct Serializer {
   uint8_t *p;
@@ -277,14 +330,12 @@ struct Serializer {
   }
   void putbytes(const void *buf, size_t len)
   {
-    if (size_t rem = len % 4) {
-      putbe(p + len - rem, uint32_t{0});
+    if (len) {
+      size_t padded = (len + 3) & ~3UZ;
+      // Zero the final word first so padding needs no separate copy path.
+      putbe(p + padded - 4, uint32_t{0});
       memcpy(p, buf, len);
-      p += len + (4 - rem);
-    }
-    else if (len) {
-      memcpy(p, buf, len);
-      p += len;
+      p += padded;
     }
   }
 
@@ -305,8 +356,9 @@ struct Serializer {
   void operator()(const X &s)
   {
     size_t len = s.size();
+    const auto *data = s.data();
     put32(len);
-    putbytes(s.data(), len);
+    putbytes(data, len);
   }
   template<is_xdr_cat<XdrCategory::kOpaqueArray> X> void operator()(const X &s)
   {
@@ -334,6 +386,12 @@ struct Serializer {
       (*this)(e);
   }
 
+  template<typename Range> void put_elements(const Range &r)
+  {
+    for (const auto &e : r)
+      (*this)(e);
+  }
+
   template<is_xdr_struct X> void operator()(const X &x)
   {
     visit_fields(*this, x);
@@ -346,9 +404,8 @@ struct Serializer {
   template<is_xdr_union X> void operator()(const X &u)
   {
     if (!union_valid(u)) [[unlikely]]
-      throw XdrBadUnionAccess(
-          "Attempt to serialize {} with invalid discriminant {}",
-          xdr_meta<X>::type_name, get<0>(u));
+      panic("Attempt to serialize {} with invalid discriminant {}",
+            xdr_meta<X>::type_name, get<0>(u));
     put32(uint32_t(get<0>(u)));
     union_visit_arm(*this, u);
   }
@@ -389,8 +446,7 @@ xdr_serialize(auto &serializer, span<X, E> s)
 {
   if constexpr (E == std::dynamic_extent)
     serializer.put32(s.size());
-  for (const auto &e : s)
-    serializer(e);
+  serializer.put_elements(s);
 }
 
 static_assert(is_xdr_serializable<span<int32_t>>);
@@ -535,8 +591,9 @@ xdr_serialize(auto &serializer, const ProjectedView<C, M, E> &ps)
 {
   if constexpr (E == std::dynamic_extent)
     serializer.put32(ps.size());
-  for (const auto &e : ps.data_)
-    serializer(e.*M);
+  serializer.put_elements(
+      ps.data_ | std::views::transform(
+                     [](const C &e) -> decltype(auto) { return (e.*M); }));
 }
 
 template<typename X, size_t N, typename C, auto M>
@@ -548,19 +605,220 @@ requires serializes_like<typename ProjectedView<C, M, N>::projected_type, X>
 struct serialize_equiv<std::array<X, N>, ProjectedView<C, M, N>>
   : std::true_type {};
 
-void
-serialize_to(Buf *bufp, const is_xdr_serializable auto &x)
+namespace detail {
+
+// Counts the same writes as Serializer, checking lengths before allocation.
+struct SerializationSizer {
+  size_t size_ = 0;
+  size_t limit_;
+  bool valid_ = true;
+  bool check_limit_ = true;
+
+  explicit SerializationSizer(size_t limit) : limit_(limit) {}
+
+  void add(size_t n)
+  {
+    if (!valid_)
+      return;
+    if (check_limit_ && n > limit_ - size_) [[unlikely]]
+      valid_ = false;
+    else
+      size_ += n;
+  }
+
+  void put32(uint32_t) { add(4); }
+  void put64(uint64_t) { add(8); }
+  void put32(std::unsigned_integral auto n)
+      requires (sizeof(n) > sizeof(uint32_t))
+  {
+    if (n > kMaxXdrSize) [[unlikely]]
+      valid_ = false;
+    else
+      add(4);
+  }
+  void putbytes(const void *, size_t n)
+  {
+    add(n);
+    add((4 - n % 4) % 4);
+  }
+  void opaque(size_t n)
+  {
+    if (n > std::min(kMaxXdrSize, SIZE_MAX - 7)) [[unlikely]]
+      valid_ = false;
+    else
+      add((n + 7) & ~3UZ);
+  }
+
+  template<typename X> void add_fixed(size_t count)
+  {
+    constexpr size_t kSize = size_of_fixed<X>();
+    if constexpr (kSize != 0) {
+      if (count > (limit_ - size_) / kSize) [[unlikely]]
+        valid_ = false;
+      else
+        size_ += count * kSize;
+    }
+  }
+
+  // Keep SIMD sizing constants out of the subsequent payload-copy loop.
+  template<typename X>
+  [[gnu::noinline]] static XdrStatus<size_t>
+  opaque_elements_size(std::span<const X> r, size_t limit)
+  {
+    if constexpr ((is_vec<X> || std::same_as<X, BoundedStr<X::kMaxSize>>) &&
+                  X::kMaxSize <= kMaxXdrSize) {
+      if (r.size() <= limit / xdr_size_bounds<X>().max_) {
+        size_t size = 0;
+        for (const auto &e : r)
+          size += xdr_size(e);
+        return size;
+      }
+    }
+    size_t size = 0;
+    // Bound rejection latency and keep each valid batch's sum in size_t.
+    constexpr size_t kBatchSize = 64;
+    auto rest = r;
+    while (!rest.empty()) {
+      auto batch = rest.first(std::min(rest.size(), kBatchSize));
+      size_t bytes = 0, lengths = 0;
+      for (const auto &e : batch) {
+        size_t n = e.size();
+        lengths |= n;
+        bytes += (n + 7UZ) & ~3UZ;
+      }
+      if (lengths > kMaxXdrSize || bytes > limit - size) [[unlikely]]
+        return XdrError{XdrErrorCode::kMalformed};
+      size += bytes;
+      rest = rest.subspan(batch.size());
+    }
+    return size;
+  }
+
+  template<typename Range> void put_elements(const Range &r)
+  {
+    if (!valid_)
+      return;
+    using X = std::remove_cvref_t<decltype(*std::begin(r))>;
+    if constexpr (is_xdr_cat<X, XdrCategory::kString,
+                             XdrCategory::kOpaqueVec> &&
+                  !is_boxed_leaf<X>) {
+      if constexpr (sizeof(size_t) > sizeof(uint32_t) && !has_fixed_size<X>() &&
+                    std::ranges::contiguous_range<const Range> &&
+                    (is_vec<X> || std::same_as<X, BufView> ||
+                     std::same_as<X, BoundedStr<X::kMaxSize>>)) {
+        auto size =
+            opaque_elements_size(std::span<const X>(std::ranges::data(r),
+                                                    std::ranges::size(r)),
+                                 limit_ - size_);
+        if (size)
+          size_ += *size;
+        else
+          valid_ = false;
+        return;
+      }
+    }
+    if constexpr (has_fixed_size<X>())
+      add_fixed<X>(r.size());
+    else {
+      bool check_limit = check_limit_;
+      constexpr size_t kMaxSize = xdr_size_bounds<X>().max_;
+      // Proving capacity does not bypass individual length checks.
+      if constexpr (kMaxSize != kNoBound && kMaxSize != 0)
+        if (r.size() <= (limit_ - size_) / kMaxSize)
+          check_limit_ = false;
+      for (const auto &e : r) {
+        (*this)(e);
+        if (!valid_) [[unlikely]]
+          break;
+      }
+      check_limit_ = check_limit;
+    }
+  }
+
+  template<is_xdr_type X> void operator()(const X &x)
+  {
+    using enum XdrCategory;
+    if (!valid_)
+      return;
+    if constexpr (has_fixed_size<X>())
+      add(size_of_fixed<X>());
+    else if constexpr (is_boxed_leaf<X>)
+      (*this)(*x);
+    else if constexpr (is_xdr_cat<X, kString, kOpaqueVec>) {
+      opaque(x.size());
+    }
+    else if constexpr (is_xdr_cat<X, kVec, kPtr, kArray>) {
+      if constexpr (!is_xdr_cat<X, kArray>)
+        put32(x.size());
+      put_elements(x);
+    }
+    else if constexpr (is_xdr_struct<X>)
+      visit_fields(*this, x);
+    else if constexpr (is_xdr_union<X>) {
+      add(4);
+      union_visit_arm(*this, x);
+    }
+  }
+
+  template<has_custom_serializer X> requires (!is_xdr_type<X>)
+  void operator()(const X &x)
+  {
+    if (valid_)
+      xdr_serialize(*this, x);
+  }
+
+  [[nodiscard]] XdrStatus<size_t> result() const
+  {
+    if (!valid_) [[unlikely]]
+      return XdrError{XdrErrorCode::kMalformed};
+    return size_;
+  }
+};
+
+} // namespace detail
+
+// Length errors leave output unchanged. MaxBytes bounds appended bytes.
+// Allocation failures still throw; bad union state is a programmer error.
+// Custom serializers run twice. Keep fresh destinations visible to allocation.
+template<size_t N, size_t MaxBytes = SIZE_MAX>
+[[nodiscard, gnu::always_inline]] inline XdrStatus<void>
+try_serialize_to(Vec<uint8_t, N> *bufp, const is_xdr_serializable auto &...x)
 {
-  size_t old_size = bufp->size(), xsize = xdr_size(x);
-  bufp->resize_uninitialized(old_size + xsize);
-  detail::Serializer{bufp->data() + old_size}(x);
+  detail::SerializationSizer size{
+      std::min(MaxBytes, bufp->max_size() - bufp->size())};
+  (size(x), ...);
+  auto xsize = size.result();
+  if (!xsize) [[unlikely]]
+    return xsize.error();
+  size_t old_size = bufp->size();
+  bufp->resize_uninitialized(old_size + *xsize);
+  detail::Serializer s{bufp->data() + old_size};
+  (s(x), ...);
+  return {};
 }
 
-Buf
+[[nodiscard]] inline XdrStatus<Buf>
+try_serialize(const is_xdr_serializable auto &...x)
+{
+  XdrStatus<Buf> ret;
+  if (auto status = try_serialize_to(&*ret, x...); !status) [[unlikely]]
+    ret = status.error();
+  return ret;
+}
+
+inline void
+serialize_to(Buf *bufp, const is_xdr_serializable auto &x)
+{
+  if (auto status = try_serialize_to(bufp, x); !status) [[unlikely]]
+    X23_THROW_OR_ABORT(XdrLengthError("{}", status.error()));
+}
+
+[[gnu::always_inline]] inline Buf
 serialize(const is_xdr_serializable auto &...x)
 {
   Buf ret;
-  (serialize_to(&ret, x), ...);
+  if (auto status = try_serialize_to(&ret, x...); !status) [[unlikely]]
+    X23_THROW_OR_ABORT(XdrLengthError("{}", status.error()));
   return ret;
 }
 
@@ -669,17 +927,27 @@ concept contains_recursive_xdr =
 // to this process-wide default must not race with deserialization.
 extern size_t deserialization_recursion_limit;
 
+// Specialize for a vector, string or opaque type to bound its length at decode
+// time by a runtime value: the length prefix is checked against max_len()
+// before anything is allocated.  Key it on a type no other field shares, and
+// make sure every translation unit decoding that type sees the
+// specialization.
+//
+//   template<> struct x23::decode_limits<x23::XdrVec<Token>> {
+//     static std::uint32_t max_len();
+//   };
+template<typename X> struct decode_limits {};
+
 namespace detail {
 
 struct DeserializationRecursionChecker {
   size_t recursion_limit_;
-  size_t initial_recursion_limit_;
-  void recurse(this auto &&self)
+  XdrStatus<void> recurse(this auto &&self)
   {
     if (!self.recursion_limit_) [[unlikely]]
-      self.raise("x23::Deserializer: exceeded recursion limit of {}",
-                 self.initial_recursion_limit_);
+      return self.fail();
     --self.recursion_limit_;
+    return {};
   }
 };
 
@@ -698,76 +966,89 @@ struct Deserializer
                size_t recursion_limit) noexcept
     : p(p0), e(e0), ee(ee0)
   {
-    if constexpr (CheckRecursion) {
+    if constexpr (CheckRecursion)
       this->recursion_limit_ = recursion_limit;
-      this->initial_recursion_limit_ = recursion_limit;
-    }
   }
 
-  // Check for buffer overrun at end of deserialization--must not use
-  // Deserializer without eventually calling this.  (Since it throws,
-  // we don't want to put it in the destructor.)
-  void check() const
+  // Speculative reads can use the readable tail, but success requires all
+  // consumed bytes to belong to the logical input.
+  XdrStatus<void> check() const
   {
     if (p > e) [[unlikely]] {
       if (p > ee) {
-        // We may have read beyond the buffer, crash whole program
         static const char msg[] = "x23::Deserializer: buffer overrun";
         [[maybe_unused]] size_t r = write(2, msg, sizeof(msg) - 1);
         assert(r == sizeof(msg) - 1);
         std::terminate();
       }
-      throw XdrBadInput("x23::Deserializer: input too short");
+      return XdrError{XdrErrorCode::kMalformed};
     }
+    return {};
   }
 
-  void need(size_t n) const
+  XdrStatus<void> need(size_t n) const
   {
     if constexpr (sizeof(size_t) == 4) {
       if (n > PTRDIFF_MAX)
-        throw XdrBadInput("x23::Deserializer: size too large");
+        return XdrError{XdrErrorCode::kMalformed};
     }
     if (e - p < std::ptrdiff_t(n)) [[unlikely]]
-      throw XdrBadInput("x23::Deserializer: input too short");
+      return XdrError{XdrErrorCode::kMalformed};
+    return {};
   }
 
-  template<bool Safe> uint32_t get32()
+  template<bool Safe> XdrStatus<uint32_t> get32()
   {
     if constexpr (Safe)
-      need(4);
+      if (auto status = need(4); !status) [[unlikely]]
+        return status.error();
     auto ret = getbe<uint32_t>(p);
     p += 4;
     return ret;
   }
-  template<bool Safe> uint64_t get64()
+  template<bool Safe> XdrStatus<uint64_t> get64()
   {
     if constexpr (Safe)
-      need(8);
+      if (auto status = need(8); !status) [[unlikely]]
+        return status.error();
     auto ret = getbe<uint64_t>(p);
     p += 8;
     return ret;
   }
 
-  template<bool Safe> void go(bool &b)
+  template<bool Safe> XdrStatus<void> go(bool &b)
   {
-    if (auto val = get32<Safe>(); val > 1)
-      throw XdrBadInput("illegal bool value {} in deserialization", val);
-    else
-      b = val;
+    auto val = get32<Safe>();
+    if (!val) [[unlikely]]
+      return val.error();
+    if (*val > 1) [[unlikely]]
+      return fail();
+    b = *val;
+    return {};
   }
   template<bool Safe, is_xdr_cat<XdrCategory::kPrimitive, XdrCategory::kEnum> X>
-  void go(X &x)
+  XdrStatus<void> go(X &x)
   {
     static_assert(sizeof(x) == 4 || sizeof(x) == 8);
-    if constexpr (is_xdr_cat<X, XdrCategory::kEnum>)
-      x = static_cast<X>(get32<Safe>());
-    else if constexpr (sizeof(x) == 4)
-      x = std::bit_cast<X>(get32<Safe>());
-    else
-      x = std::bit_cast<X>(get64<Safe>());
+    if constexpr (sizeof(x) == 4) {
+      auto val = get32<Safe>();
+      if (!val) [[unlikely]]
+        return val.error();
+      if constexpr (is_xdr_cat<X, XdrCategory::kEnum>)
+        x = static_cast<X>(*val);
+      else
+        x = std::bit_cast<X>(*val);
+    }
+    else {
+      auto val = get64<Safe>();
+      if (!val) [[unlikely]]
+        return val.error();
+      x = std::bit_cast<X>(*val);
+    }
+    return {};
   }
 
-  void check_trailing_zeros(size_t rem) const
+  XdrStatus<void> check_trailing_zeros(size_t rem) const
   {
     constexpr auto swaple = [](uint32_t v) consteval -> uint32_t {
       return std::endian::native == std::endian::little ? std::byteswap(v) : v;
@@ -777,14 +1058,17 @@ struct Deserializer
     uint32_t w;
     std::memcpy(&w, p - 4, 4);
     if (w & masks[rem]) [[unlikely]]
-      raise("padding bytes are not zero deserializing XDR");
+      return fail();
+    return {};
   }
-  template<bool Safe, is_xdr_cat<XdrCategory::kOpaqueArray> X> void go(X &x)
+  template<bool Safe, is_xdr_cat<XdrCategory::kOpaqueArray> X>
+  XdrStatus<void> go(X &x)
   {
     constexpr size_t size = std::tuple_size_v<X>, rem = size % 4;
     if constexpr (rem == 0) {
       if constexpr (Safe)
-        need(x.size());
+        if (auto status = need(x.size()); !status) [[unlikely]]
+          return status;
       if constexpr (size > 0) {
         memcpy(x.data(), p, size);
         p += size;
@@ -794,24 +1078,29 @@ struct Deserializer
       constexpr size_t binlen = (x.size() + 3UZ) & ~3UZ;
       static_assert(binlen > 0);
       if constexpr (Safe)
-        need(binlen);
+        if (auto status = need(binlen); !status) [[unlikely]]
+          return status;
       memcpy(x.data(), p, size);
       p += binlen;
-      check_trailing_zeros(rem);
+      return check_trailing_zeros(rem);
     }
+    return {};
   }
   template<bool Safe,
            is_xdr_cat<XdrCategory::kString, XdrCategory::kOpaqueVec> X>
-  void go(X &x)
+  XdrStatus<void> go(X &x)
   {
-    uint32_t size = get32<Safe>();
-    if (size > x.max_size()) [[unlikely]]
-      raise("length {} exceeds maximum deserializing {}", size,
-            xdr_type_name<X>());
+    auto count = get32<Safe>();
+    if (!count) [[unlikely]]
+      return count.error();
+    uint32_t size = *count;
+    if (auto status = check_length(x, size); !status) [[unlikely]]
+      return status;
     size_t rem = size % 4;
     if (rem == 0) {
       if constexpr (Safe)
-        need(size);
+        if (auto status = need(size); !status) [[unlikely]]
+          return status;
       if constexpr (requires { x.resize_uninitialized(size); }) {
         x.resize_uninitialized(size);
         if (size) {
@@ -829,8 +1118,9 @@ struct Deserializer
     }
     else {
       std::size_t binlen = (size + 3UZ) & ~3UZ;
-      if (Safe)
-        need(binlen);
+      if constexpr (Safe)
+        if (auto status = need(binlen); !status) [[unlikely]]
+          return status;
       if constexpr (requires { x.resize_uninitialized(size); }) {
         x.resize_uninitialized(size);
         memcpy(x.data(), p, size);
@@ -841,138 +1131,210 @@ struct Deserializer
         x = X(p, size);
       }
       p += binlen;
-      check_trailing_zeros(rem);
+      return check_trailing_zeros(rem);
     }
+    return {};
+  }
+
+  // Reject the count before allocating or changing the destination.
+  template<typename X>
+  XdrStatus<void> check_length(const X &x, size_t size) const
+  {
+    if (size > x.max_size()) [[unlikely]]
+      return fail();
+    if constexpr (requires { decode_limits<X>::max_len(); })
+      if (size > decode_limits<X>::max_len()) [[unlikely]]
+        return fail();
+    return {};
   }
 
   bool unsafe_ok(SizeBounds b) const { return ee - p >= ptrdiff_t(b.max_); }
 
-  template<bool Safe, is_xdr_cat<XdrCategory::kArray> X> void go(X &x)
+  template<bool Safe, is_xdr_cat<XdrCategory::kArray> X>
+  XdrStatus<void> go(X &x)
   {
-    if (!Safe || unsafe_ok(xdr_size_bounds<X>()))
+    if (!Safe || unsafe_ok(xdr_size_bounds<X>())) {
       for (auto &e : x)
-        go<false>(e);
-    else
+        if (auto status = go<false>(e); !status) [[unlikely]]
+          return status;
+    }
+    else {
       for (auto &e : x)
-        go<true>(e);
+        if (auto status = go<true>(e); !status) [[unlikely]]
+          return status;
+    }
+    return {};
   }
 
-  template<bool Safe, is_xdr_cat<XdrCategory::kVec> X> void go(X &x)
+  template<bool Safe, is_xdr_cat<XdrCategory::kVec> X> XdrStatus<void> go(X &x)
   {
-    size_t size = get32<Safe>();
-    // TODO(geoff): the following code would standardize behavior on bad input
-    // vecs as throwing XdrBadInput, instead of the current behavior (throw
-    // XdrLengthError). Before making this change (an extra if statement), do a
-    // proper set of end to end benchmarks
-    //
-    // if (size > X::max_size()) [[unlikely]]
-    //   raise("length {} exceeds maximum deserializing {}", size,
-    //         xdr_type_name<X>());
+    auto count = get32<Safe>();
+    if (!count) [[unlikely]]
+      return count.error();
+    size_t size = *count;
+    if (auto status = check_length(x, size); !status) [[unlikely]]
+      return status;
     x.resize(0);
     // Don't let bad input exhaust memory, but 64kB usually enough.
     x.reserve(
         std::min<uint32_t>(size, 0x1'0000 / sizeof(typename X::value_type)));
     if (!Safe ||
-        unsafe_ok(xdr_size_bounds<typename X::value_type>().zero_to(size)))
-      for (size_t i = 0; i < size; ++i) {
-        x.resize_uninitialized(i + 1);
-        go<false>(x[i]);
+        unsafe_ok(xdr_size_bounds<typename X::value_type>().zero_to(size))) {
+      for (; size; --size) {
+        x.resize_uninitialized(x.size() + 1);
+        if (auto status = go<false>(x.back()); !status) [[unlikely]]
+          return status;
       }
-    else
-      for (size_t i = 0; i < size; ++i) {
-        x.resize_uninitialized(i + 1);
-        go<true>(x[i]);
+    }
+    else {
+      for (; size; --size) {
+        x.resize_uninitialized(x.size() + 1);
+        if (auto status = go<true>(x.back()); !status) [[unlikely]]
+          return status;
       }
+    }
+    return {};
   }
-  template<bool Safe, is_xdr_cat<XdrCategory::kPtr> X> void go(X &x)
+  template<bool Safe, is_xdr_cat<XdrCategory::kPtr> X> XdrStatus<void> go(X &x)
   {
     bool b;
-    go<Safe>(b);
+    if (auto status = go<Safe>(b); !status) [[unlikely]]
+      return status;
     x.resize(b);
     if (b)
-      go<Safe>(*x);
+      return go<Safe>(*x);
+    return {};
   }
 
   template<bool Safe, typename T> requires is_boxed_leaf<Box<T>>
-  void go(Box<T> &b)
+  XdrStatus<void> go(Box<T> &b)
   {
-    go<Safe>(*b);
+    return go<Safe>(*b);
   }
 
-  template<bool Safe, is_xdr_struct X> void go(X &x)
+  template<bool Safe, is_xdr_struct X> XdrStatus<void> go(X &x)
   {
     constexpr SizeBounds kSB = xdr_size_bounds<X>();
     if constexpr (std::tuple_size_v<X> == 0)
-      return;
+      return {};
     else {
       if constexpr (CheckRecursion && is_recursive_xdr<X>)
-        this->recurse();
+        if (auto status = this->recurse(); !status) [[unlikely]]
+          return status;
+      XdrStatus<void> status;
       if (!Safe || unsafe_ok(kSB))
-        visit_fields([this](auto &x) { this->go<false>(x); }, x);
+        visit_fields(
+            [this, &status](auto &field) {
+              if (status)
+                status = this->go<false>(field);
+            },
+            x);
       else if constexpr (kSB.min_ <
                          xdr_size_bounds<std::tuple_element_t<0, X>>().max_)
-        visit_fields([this](auto &x) { this->go<true>(x); }, x);
+        visit_fields(
+            [this, &status](auto &field) {
+              if (status)
+                status = this->go<true>(field);
+            },
+            x);
       // If we are Safe, but the minimum size of the whole structure is
       // greater than the maximum size of field 0, then we might as well
       // check once against the minimum size of the structure and then
       // unmarshal the first few fields unsafely.  That optimizes the
       // case of a structure that starts with a bunch of integers and
       // ends with a vector, like call_body.
-      else if (ee - p < ptrdiff_t(xdr_size_bounds<X>().min_))
-        throw XdrBadInput("x23::Deserializer: input too short");
+      else if (ee - p < ptrdiff_t(kSB.min_))
+        return XdrError{XdrErrorCode::kMalformed};
       else {
-        constexpr auto kUF = first_unsafe_field<X>(xdr_size_bounds<X>().min_);
-        [this, &x]<size_t... I>(std::index_sequence<I...>) {
-          (this->go<(I >= kUF)>(get<I>(x)), ...);
+        constexpr auto kUF = first_unsafe_field<X>(kSB.min_);
+        [this, &x, &status]<size_t... I>(std::index_sequence<I...>) {
+          ((status = this->go<(I >= kUF)>(get<I>(x))) && ...);
         }(std::make_index_sequence<std::tuple_size_v<X>>{});
       }
       if constexpr (CheckRecursion && is_recursive_xdr<X>)
         this->recursion_limit_++;
+      return status;
     }
   }
-  template<bool Safe, is_xdr_union X> void go(X &x)
+  template<bool Safe, is_xdr_union X> XdrStatus<void> go(X &x)
   {
     if constexpr (CheckRecursion && is_recursive_xdr<X>)
-      this->recurse();
+      if (auto status = this->recurse(); !status) [[unlikely]]
+        return status;
     using ops = union_ops<X>;
     typename ops::discriminant_type d;
     // go(bool&) rejects values other than 0 and 1; a static_cast would
     // collapse every nonzero value to true.
-    if constexpr (std::is_same_v<decltype(d), bool>)
-      go<Safe>(d);
-    else
-      d = static_cast<decltype(d)>(get32<Safe>());
+    if constexpr (std::is_same_v<decltype(d), bool>) {
+      if (auto status = go<Safe>(d); !status) [[unlikely]]
+        return status;
+    }
+    else {
+      auto val = get32<Safe>();
+      if (!val) [[unlikely]]
+        return val.error();
+      d = static_cast<decltype(d)>(*val);
+    }
     union_set_discriminant(x, d);
     if (ops::index(x) == -1) [[unlikely]]
-      raise("Bad discriminant {} deserializing {}", get<0>(x),
-            ops::meta::type_name);
-    union_visit_arm([this](auto &x) { this->go<Safe>(x); }, x);
+      return fail();
+    auto status =
+        union_visit_arm([this](auto &arm) { return this->go<Safe>(arm); }, x,
+                        XdrStatus<void>{});
     if constexpr (CheckRecursion && is_recursive_xdr<X>)
       this->recursion_limit_++;
+    return status;
   }
 
-  template<typename... Args>
-  [[noreturn]] void raise(std::format_string<Args...> fmt, Args &&...args) const
+  XdrError fail() const
   {
-    // If we went beyond the buffer end, we will have read garbage, so
-    // preferentially throw an input too short error.
-    check();
-    std::string msg = std::vformat(fmt.get(), std::make_format_args(args...));
-    throw XdrBadInput{std::move(msg)};
+    // Terminates if speculative reads left the buffer.
+    static_cast<void>(check());
+    return XdrError{XdrErrorCode::kMalformed};
   }
 };
 
 } // namespace detail
+
+// The destination may be partially updated on failure. Invalid input returns
+// an error; allocation failures still propagate from the destination's storage.
+template<is_xdr_type Xout>
+[[nodiscard]] inline XdrStatus<size_t>
+try_deserialize_from(Xout *out, BufViewEnd buf,
+                     size_t recursion_limit = deserialization_recursion_limit)
+{
+  detail::Deserializer<contains_recursive_xdr<Xout>> d(buf, recursion_limit);
+  if (auto status = d.template go<true>(*out); !status) [[unlikely]]
+    return status.error();
+  if (auto status = d.check(); !status) [[unlikely]]
+    return status.error();
+  return d.p - buf.data();
+}
+
+template<is_xdr_type Xout>
+[[nodiscard]] inline XdrStatus<void>
+try_deserialize(Xout *out, BufViewEnd buf,
+                size_t recursion_limit = deserialization_recursion_limit)
+{
+  if (buf.size() % 4)
+    return XdrError{XdrErrorCode::kMalformed};
+  auto used = try_deserialize_from(out, buf, recursion_limit);
+  if (!used) [[unlikely]]
+    return used.error();
+  if (*used != buf.size())
+    return XdrError{XdrErrorCode::kMalformed};
+  return {};
+}
 
 template<is_xdr_type Xout>
 size_t
 deserialize_from(Xout *out, BufViewEnd buf,
                  size_t recursion_limit = deserialization_recursion_limit)
 {
-  detail::Deserializer<contains_recursive_xdr<Xout>> d(buf, recursion_limit);
-  d.template go<true>(*out);
-  d.check();
-  return d.p - buf.data();
+  auto result = try_deserialize_from(out, buf, recursion_limit);
+  if (!result)
+    X23_THROW_OR_ABORT(XdrBadInput("x23::Deserializer: {}", result.error()));
+  return *result;
 }
 
 template<is_xdr_type Xout>
@@ -980,11 +1342,8 @@ inline void
 deserialize(Xout *out, BufViewEnd buf,
             size_t recursion_limit = deserialization_recursion_limit)
 {
-  if (buf.size() % 4)
-    throw XdrBadInput("input not multiple of 4 bytes deserializing {}",
-                      xdr_type_name<Xout>());
-  if (deserialize_from(out, buf, recursion_limit) != buf.size())
-    throw XdrBadInput("leftover bytes deserializing {}", xdr_type_name<Xout>());
+  if (auto result = try_deserialize(out, buf, recursion_limit); !result)
+    X23_THROW_OR_ABORT(XdrBadInput("x23::Deserializer: {}", result.error()));
 }
 
 } // namespace x23

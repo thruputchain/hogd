@@ -1,0 +1,25 @@
+[package]
+name = "simple_wallet_mldsa"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+publish = false
+
+[dependencies]
+thruput-sdk = { workspace = true, features = ["alloc"] }
+
+[lib]
+crate-type = ["rlib"]
+doctest = false
+test = false
+
+[features]
+entrypoints = []
+dev = ["thruput-sdk/dev", "thruput-sdk/std"]
+std = ["thruput-sdk/std"]
+logging = ["thruput-sdk/logging"]
+
+[[bin]]
+name = "simple_wallet_mldsa"
+path = "src/main.rs"
+required-features = ["entrypoints"]

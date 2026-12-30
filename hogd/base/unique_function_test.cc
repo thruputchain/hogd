@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include <string>
+#include <type_traits>
 #include <utility>
 
 #include "hogd/base/unique_function.h"
@@ -29,6 +30,17 @@ TEST(UniqueFunction, Basics)
   UniqueFunction<void(int)> fn2 = [&foo](int n) { foo += n; };
   fn2(10);
   EXPECT_EQ(foo, 14);
+}
+
+TEST(UniqueFunction, NoexceptSignatureRejectsThrowingCallable)
+{
+  using Fn = UniqueFunction<int(int) const noexcept>;
+  auto may_throw = [](int n) { return n; };
+  static_assert(!std::is_constructible_v<Fn, decltype(may_throw)>);
+
+  const Fn fn = [](int n) noexcept { return n; };
+  int arg = 7;
+  EXPECT_EQ(fn(arg), 7);
 }
 
 TEST(UniqueFunction, NullptrComparison)

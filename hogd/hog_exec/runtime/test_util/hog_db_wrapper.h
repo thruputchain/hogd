@@ -47,8 +47,7 @@ public:
   void write_contract(ContractAddress const &addr,
                       std::shared_ptr<const Contract> const &contract);
   void write_deployment(ContractAddress const &addr,
-                        DeployedContractHash const &deployment,
-                        StorageCostModel const *cost_model);
+                        DeployedContractHash const &deployment);
 
   std::map<ContractAddress, int128_t>
   get_native_tokens_transferred(BlockHeight height)

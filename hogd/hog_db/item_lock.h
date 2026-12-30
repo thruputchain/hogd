@@ -5,6 +5,7 @@
 #include <concepts>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <type_traits>
@@ -24,6 +25,7 @@
 #include "hogd/hog_db/item_lock/new_contract_lock.h"
 #include "hogd/hog_db/item_lock/new_deployment_lock.h"
 #include "hogd/hog_db/item_lock/nnint128_lock.h"
+#include "hogd/hog_db/item_lock/outbox_lock.h"
 #include "hogd/hog_db/item_lock/pointer_lock.h"
 #include "hogd/hog_db/item_lock/replay_cache_lock.h"
 #include "hogd/hog_db/item_lock/retrocausal_queue_lock.h"
@@ -33,12 +35,16 @@
 
 namespace hogd {
 
+// OutboxLock is held inline in ItemLock, so it must be no bigger than the
+// largest inline lock, or it would widen every ItemLock.
+static_assert(sizeof(OutboxLock) <= sizeof(NNInt128Lock));
+
 class ItemLock {
 public:
   ItemLock(int128_t snapshot_cost) : snapshot_cost_(snapshot_cost) {}
-  explicit ItemLock(std::pair<int128_t, ItemLockCacheData> const &snapshot)
+  explicit ItemLock(std::pair<int128_t, ItemLockCacheData> snapshot)
   {
-    set_snapshot_data(snapshot);
+    set_snapshot_data(std::move(snapshot));
   }
   ItemLock(auto const &lambda)
       requires std::invocable<decltype(lambda)> &&
@@ -56,7 +62,14 @@ public:
       snapshot_cost_ = std::numeric_limits<int128_t>::min();
       return;
     }
-    set_snapshot_data(*status);
+    set_snapshot_data(std::move(*status));
+  }
+
+  ~ItemLock()
+  {
+    if (snapshot_type_ == kItemLockCacheDataAuthRow) {
+      std::destroy_at(&auth_row_);
+    }
   }
 
   // If after!=nullptr, returns a deterministic upper bound on the storage cost
@@ -73,21 +86,30 @@ public:
   // Returns an error if the exclusive commit path re-validates against a
   // live DAO that was mutated by a sibling block commit.
   //
-  // noexcept: an allocation failure mid-commit can leave the lock partially
-  // mutated (see issue #2266).  Such failures are caught internally and
-  // surfaced as kInternal so the caller halts the node rather than acting on a
-  // half-committed lock; nothing is allowed to escape.
+  // An exception can leave the lock partially mutated (see issue #2266), so the
+  // caller must not let one escape.
   HogDbStatus<int128_t> commit_change(ItemChange change,
-                                      const LockContext &ctx) noexcept;
+                                      const LockContext &ctx);
 
-  void add_committed_balance_credit(int128_t delta);
+  // Credits [delta] to the committed value of a balance: a storage refund.
+  //
+  // A refund is not a reservation (#4095). It is not admitted against what
+  // other transactions hold on this lock, and it takes no add-capacity from
+  // them. If no change has committed on the lock yet, the credit is its first
+  // commit, whether or not other transactions hold the lock, and it is refused
+  // only if it would take the snapshot balance past INT128_MAX. A lock that
+  // holds something other than a balance refuses the credit in any state. A
+  // refused credit changes nothing.
+  HogDbStatus<void> commit_balance_credit(int128_t delta,
+                                          const LockContext &ctx);
 
   HogDbStatus<void> stage_committed_changes(const LockContext &ctx,
                                             ChangeSet &changes) const;
 
   // A view of the concurrently-inserted entry at [index], or nullopt if this
-  // lock is unfinalized or holds no RCQ.  See
-  // RetrocausalQueueLock::get_concurrent_entry.
+  // lock is unfinalized, holds no RCQ, or was committed permanently exclusive
+  // (no later transaction in the block can lock the queue to observe the
+  // entry).  See RetrocausalQueueLock::get_concurrent_entry.
   std::optional<x23::BufView> get_concurrent_entry(uint32_t index) const;
 
   bool is_finalized() const
@@ -132,7 +154,7 @@ private:
                                   const LockContext &ctx,
                                   std::unique_lock<x23::TestLock> const &ul);
 
-  void set_snapshot_data(std::pair<int128_t, ItemLockCacheData> const &snapshot)
+  void set_snapshot_data(std::pair<int128_t, ItemLockCacheData> &&snapshot)
   {
     snapshot_cost_ = snapshot.first;
 
@@ -148,6 +170,10 @@ private:
     }
     else if (snapshot.second.is_rcq()) {
       snapshot_type_ = kItemLockCacheDataRCQ;
+    }
+    else if (snapshot.second.is_cached_auth_row()) {
+      snapshot_type_ = kItemLockCacheDataAuthRow;
+      std::construct_at(&auth_row_, snapshot.second.take_cached_auth_row());
     }
     else {
       CHECK(snapshot.second.is_none());
@@ -178,7 +204,7 @@ private:
   std::variant<std::monostate, ExclusiveLock, BytestringLock, NNInt128Lock,
                BalanceLock, DeletionLock, NewContractLock, NewDeploymentLock,
                PointerLock<AuthLock>, PointerLock<ReplayCacheLock>,
-               PointerLock<RetrocausalQueueLock>>
+               PointerLock<RetrocausalQueueLock>, OutboxLock>
       lock_contents_ = std::monostate{};
   // Returns true if the snapshot type has auxiliary keys that need cleanup
   // when the committed type differs. Currently only RCQ qualifies (it has
@@ -186,6 +212,13 @@ private:
   bool snapshot_has_auxiliary_keys() const
   {
     return snapshot_type_ == kItemLockCacheDataRCQ;
+  }
+
+  // The committed auth row of an auth data key, or nullptr if it has none.
+  AddressAuthData const *snapshot_auth_row() const
+  {
+    return snapshot_type_ == kItemLockCacheDataAuthRow ? auth_row_.get()
+                                                       : nullptr;
   }
 
   // snapshot_cost_ and snapshot_type_ are readonly fields: set during the
@@ -205,24 +238,40 @@ private:
     kItemLockCacheDataNNInt128BaseValue = 1,
     kItemLockCacheDataBalance = 2,
     kItemLockCacheDataRCQ = 3,
+    kItemLockCacheDataAuthRow = 4,
   };
 
   union {
     std::monostate padding_none_;
     int128_t nnint_base_;
     int128_t balance_base_;
+    // Destroyed by ~ItemLock(). Never set in addr_balance_locks_, which skips
+    // destructors.
+    std::unique_ptr<const AddressAuthData> auth_row_;
   };
   uint8_t snapshot_type_ = kItemLockCacheDataTypeNone;
 
   // This version of the implementation uses the mutex up until the first
   // transaction commits. Concurrent-entry readers must treat kUncommitted as
   // not yet published and return std::nullopt without inspecting
-  // lock_contents_. After publication, lock_contents_ no longer changes
+  // lock_contents_; they also return std::nullopt for
+  // kFinalizedPermamentExclusiveLock (see get_concurrent_entry). After
+  // publication, lock_contents_ no longer changes
   // between variants, and the contents of the variant can be operated on
   // directly.
   std::atomic<uint32_t> lock_state_ = kUncommitted;
   uint32_t pending_refcount_ = 0;
   x23::TestLock lock_;
+
+  // New members must be trivially destructible (snapshot_cost_ also covers
+  // the union's int128_t members).
+  static_assert(
+      std::is_trivially_destructible_v<decltype(snapshot_cost_)> &&
+          std::is_trivially_destructible_v<decltype(snapshot_type_)> &&
+          std::is_trivially_destructible_v<decltype(lock_state_)> &&
+          std::is_trivially_destructible_v<decltype(pending_refcount_)> &&
+          std::is_trivially_destructible_v<decltype(lock_)>,
+      "BlockTX::addr_balance_locks_ never destroys its ItemLocks");
 };
 
 // should be less than two cache lines.

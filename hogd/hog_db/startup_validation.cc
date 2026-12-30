@@ -94,11 +94,10 @@ StartupValidation::tip_is_servable(HogDbDAO &db, const DbTip &tip,
     // The tip row is outside the state hash, so a tamper can keep the code hash
     // while rewriting the claimed type (#4306); bind it to the decoded row.
     Contract contract;
-    try {
-      x23::deserialize(&contract, x23::BufView{*code});
-    } catch (const x23::XdrException &e) {
+    if (auto decoded = x23::try_deserialize(&contract, x23::BufView{*code});
+        !decoded) {
       critical("tip default wallet code row does not decode as a contract: {}",
-               e.what());
+               decoded.error());
       return false;
     }
     if (contract.contract_type() != tip.default_wallet.contract_type) {

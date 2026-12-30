@@ -55,8 +55,10 @@
 #include "transaction.hh"
 #include "types.hh"
 #include "x23/async.h"
+#include "x23/cleanup.h"
 #include "x23/corosync.h"
 #include "x23/dag.h"
+#include "x23/mvar.h"
 #include "x23/vec.h"
 #include "x23/x23.h"
 
@@ -77,7 +79,7 @@ public:
   static constexpr size_t kNumTxsPerNominationChunk =
       kMaxBlockSize / kNumSchedulerIterations;
 
-  static constexpr size_t kChunkSize = 10;
+  static constexpr size_t kChunkSize = 40;
   static constexpr size_t kNumClientsPerExecutor = 10;
 
   MempoolCoordinatorRpc(MempoolDbRpc *db_rpc, MempoolAuthRpc *auth_rpc,
@@ -132,22 +134,14 @@ public:
       co_return;
     }
     // Both waits suspend rather than block a pool worker; see [Registration].
-    while (!initialized_waiters_.load()) {
-      co_await initialized_waiters_.wait(false);
-    }
+    co_await startup_.wait_for(StartupPhase::kInitialized);
     std::ignore = co_await MempoolEventRpc::wait_for_registration();
     event_sched_client_ = std::make_unique<event_sched_client_t>(
         co_await MempoolEventRpc::get_client());
-    for (size_t i = 0; i < kNumClientsPerExecutor; ++i) {
-      auto clients = co_await MempoolExecutorRpc::get_clients(num_exec_shards_);
-      for (auto &client : clients) {
-        exec_clients_.push_back(std::move(client));
-      }
-    }
-    co_await Health::instance().set_status(Health::Status::kOk);
-    ready_.store(true, std::memory_order_release);
-    ready_waiters_.store(true);
-    ready_waiters_.broadcast(&default_threadpool());
+    exec_clients_ =
+        co_await MempoolExecutorRpc::get_clients(num_exec_shards_,
+                                                 kNumClientsPerExecutor);
+    startup_.enter(StartupPhase::kReady);
   }
 
   static x23::Async<coord_sched_client_t> get_client()
@@ -159,13 +153,14 @@ public:
         server_address_to_sockaddr(card.address_for_sched),
         /*retry=*/false,
         /*max_message_size=*/kBulkRpcMaxMessageSize);
-    if (!ret)
+    if (!ret) {
       panic("rpc_from_coord get_client connect failed: {}",
             ret.error().error_code().message());
+    }
     co_return std::move(*ret);
   }
 
-  static x23::Async<void> schedulercoord_null() { co_return; }
+  static void schedulercoord_null() {}
 
   x23::Async<CoordinatorRegistrationOutcome>
   schedulercoord_intro_coord(CoordCard card)
@@ -177,24 +172,22 @@ public:
           CoordinatorRegistrationInvalidProtocol;
     }
 
-    // Only one coordinator is allowed to register with the mempool.
-    size_t expected_coordinators_registered = 0;
-    if (!num_coordinators_registered_.compare_exchange_strong(
-            /*expected=*/expected_coordinators_registered, /*desired=*/1,
-            /*order=*/std::memory_order_relaxed)) {
-      co_return CoordinatorRegistrationOutcome::
-          CoordinatorRegistrationAlreadyRegistered;
+    // Only one coordinator is allowed to register with the mempool. A duplicate
+    // waits out the first intro, and takes over if that one fails.
+    while (!startup_.try_begin_initializing()) {
+      if (co_await startup_.wait_while_initializing() >=
+          StartupPhase::kInitialized) {
+        co_return CoordinatorRegistrationOutcome::
+            CoordinatorRegistrationAlreadyRegistered;
+      }
     }
-    CHECK(!ready());
 
     Registration::registration().register_coordinator(card);
-    try {
-      co_await finish_init();
-    } catch (...) {
-      num_coordinators_registered_.store(0, std::memory_order_relaxed);
-      throw;
-    }
-    CHECK(initialized_.load(std::memory_order_acquire));
+    x23::Defer allow_retry(
+        [this] { startup_.enter(StartupPhase::kUninitialized); });
+    co_await finish_init();
+    allow_retry.release();
+    CHECK(startup_.reached(StartupPhase::kInitialized));
 
     co_return CoordinatorRegistrationOutcome::CoordinatorRegistrationOK;
   }
@@ -205,7 +198,7 @@ public:
 
   // Gateway-facing admission helper. This is deliberately not part of the
   // coordinator RPC service; MempoolGatewayRpc exposes it as SchedGateway1.
-  x23::Async<SchedGatewaySubmitOutcomeBatch>
+  x23::Async<SchedGatewaySubmitBatchResult>
   submit_unvetted_with_outcomes(ParallelSignedTransactionBatch batch);
 
   // Submit a vetted tx.
@@ -217,50 +210,54 @@ public:
   schedulercoord_propose_block(BlockID parent_id, ProposalContext context);
 
   x23::Async<SchedulerValidationResult>
-  schedulercoord_validate_block(BlockID parent_id, Proposal proposal);
+  schedulercoord_validate_block(BlockID parent_id,
+                                SchedulerValidationInput input);
+
+  x23::Async<void> schedulercoord_discard_block(BlockID block_id);
 
   x23::Async<SchedulerCommitOutcome>
   schedulercoord_commit_block(BlockID block_id, ConsensusValue value);
 
-  x23::Async<GenesisCeremonyResult>
-  schedulercoord_commit_genesis_ceremony(GenesisCeremonyRequest request);
-
   // Returns the db tip of the last committed block.
   x23::Async<SchedulerGetTipResult> schedcoord_get_tip()
   {
-    CHECK(initialized_.load(std::memory_order_acquire));
+    // Without an intro in progress there is no tip to wait for.
+    if (co_await startup_.wait_while_initializing() <
+        StartupPhase::kInitialized) {
+      co_return SchedulerGetTipResult(
+          SchedulerGetTipOutcome::SchedulerGetTipNoGenesisBlock);
+    }
 
-    // [last_committed_block_] is updated by [schedulercoord_commit_block()]
-    // under the [commit_lock_] lock.
-    x23::CoroGuard cg;
-    co_await cg(commit_lock_);
-
-    if (last_committed_block_.value.proposal_header.block_height == -1) {
+    const std::shared_ptr<const DbTip> tip = get_published_tip();
+    CHECK_PTR(tip.get());
+    if (tip->value.proposal_header.block_height == -1) {
       co_return SchedulerGetTipResult(
           SchedulerGetTipOutcome::SchedulerGetTipNoGenesisBlock);
     }
 
     SchedulerGetTipResult ret(SchedulerGetTipOutcome::SchedulerGetTipOK);
-    ret.db_tip() = last_committed_block_;
+    ret.db_tip() = *tip;
     co_return ret;
   }
 
   // It is an error to shut down the mempool while there are transactions that
   // are still running.
-  x23::Async<void> schedulercoord_shutdown() const
+  void schedulercoord_shutdown() const
   {
     if (!ready()) {
-      co_return;
+      return;
     }
 
     // TODO(jhumphri): Implement.
-    co_return;
   }
 
   x23::Async<DbSchedResult> schedcoord_load_genesis_configuration(
       GenesisConfiguration genesis_configuration)
   {
-    CHECK(initialized_.load(std::memory_order_acquire));
+    // No database client or scheduler to load genesis into yet.
+    if (!startup_.reached(StartupPhase::kInitialized)) {
+      co_return DbSchedResult::DbSchedResultError;
+    }
 
     DbSchedResult ret;
     {
@@ -307,26 +304,27 @@ public:
       MempoolMetrics::instance().scheduler_tx_cache_size.record(
           scheduler_->tx_cache_size());
       scheduler_->transfer_finished_.store(0);
+      publish_tip();
     }
 
     // The database's height-0 notification reaches us through the auth server,
     // whose callback also takes commit_lock_.  Release that lock explicitly
     // before waiting, and do not acknowledge the genesis load until the
-    // downstream auth state is usable by the ceremony RPC.
+    // downstream auth state is ready for the first block.
     co_await wait_for_auth_data(/*expected_height=*/0);
     co_return ret;
   }
 
   // Looks up in-flight txs by their exact signed encoding, for repair: a body
   // cached under a different signing is not found.
-  x23::Async<x23::XdrVec<x23::XdrSharedPtr<SignedTransaction>>>
+  x23::XdrVec<x23::XdrSharedPtr<SignedTransaction>>
   schedcoord_lookup_transactions(
       const SignedTransactionHashBatch &signed_tx_hashes)
   {
     x23::XdrVec<x23::XdrSharedPtr<SignedTransaction>> ret;
     if (!ready()) {
       ret.resize(signed_tx_hashes.size());
-      co_return ret;
+      return ret;
     }
     ret.reserve(signed_tx_hashes.size());
     for (const SignedTransactionHash &signed_tx_hash : signed_tx_hashes) {
@@ -344,18 +342,18 @@ public:
           scheduler_->find_signed_tx(signed_tx_hash)));
     }
 
-    co_return ret;
+    return ret;
   }
 
   // Looks up in-flight txs by [TransactionHash], returning whichever signing
   // of each body is cached. Serves the gateway's [schedgateway_lookup_tx].
-  x23::Async<x23::XdrVec<x23::XdrSharedPtr<SignedTransaction>>>
+  x23::XdrVec<x23::XdrSharedPtr<SignedTransaction>>
   lookup_transactions_by_body(const TransactionHashBatch &tx_hashes)
   {
     x23::XdrVec<x23::XdrSharedPtr<SignedTransaction>> ret;
     if (!ready()) {
       ret.resize(tx_hashes.size());
-      co_return ret;
+      return ret;
     }
     ret.reserve(tx_hashes.size());
     for (const TransactionHash &tx_hash : tx_hashes) {
@@ -365,13 +363,11 @@ public:
           x23::XdrSharedPtr<SignedTransaction>(scheduler_->find_tx(tx_hash)));
     }
 
-    co_return ret;
+    return ret;
   }
 
-  // Takes [tx_hashes] by value: the loop below suspends on each lookup, and
-  // the RPC dispatcher frees its decoded arguments at the first suspension.
-  x23::Async<SchedulerTransactionOutcomeBatch>
-  schedcoord_lookup_transaction_outcomes(TransactionHashBatch tx_hashes)
+  SchedulerTransactionOutcomeBatch
+  schedcoord_lookup_transaction_outcomes(const TransactionHashBatch &tx_hashes)
   {
     SchedulerTransactionOutcomeBatch ret;
     ret.reserve(tx_hashes.size());
@@ -386,12 +382,12 @@ public:
               .error_code = 0,
               .height = 0,
           });
-      co_return ret;
+      return ret;
     }
     for (const TransactionHash &tx_hash : tx_hashes) {
-      ret.push_back(co_await scheduler_->lookup_transaction_outcome(tx_hash));
+      ret.push_back(scheduler_->lookup_transaction_outcome(tx_hash));
     }
-    co_return ret;
+    return ret;
   }
 
   // Hashes a txset this node built itself. Fatal if [hashes] repeats a
@@ -403,7 +399,7 @@ public:
   static std::optional<SHA256Hash>
   try_get_txset_hash(const x23::XdrVec<TransactionHash> &hashes);
 
-  bool ready() const { return ready_.load(std::memory_order_acquire); }
+  bool ready() const { return startup_.reached(StartupPhase::kReady); }
 
   BlockHeight auth_data_height() { return auth_data_height_.load(); }
 
@@ -429,8 +425,7 @@ public:
   // the parent of the block they build or check, and commit takes
   // [nominated_block_cache_lock_] and closes the validation gate before the DB
   // commits the next height, so that height's auth data cannot arrive while
-  // they wait. The genesis ceremony waits without the nomination lock; that
-  // relies on there being a single ceremony.
+  // they wait.
   x23::Async<void> wait_for_auth_data(BlockHeight expected_height)
   {
     int64_t current_height;
@@ -451,12 +446,6 @@ public:
       co_await scheduler_->transfer_finished_.wait(current_height);
     }
     co_return;
-  }
-
-  void set_finish_executor_started_test_hook(
-      std::function<void(BlockID, size_t)> hook)
-  {
-    finish_executor_started_test_hook_ = std::move(hook);
   }
 
   void set_propose_batch_result_test_hook(
@@ -482,13 +471,20 @@ public:
     auth_data_wait_test_hook_ = std::move(hook);
   }
 
-  x23::Async<void> test_finish_all_executors(BlockID block_id)
-  {
-    co_await finish_all_executors(block_id);
-  }
-
 private:
   friend class MempoolValidationExecutorResultTest;
+
+  // Callers hold [commit_lock_] or run before init, so the copy is stable.
+  void publish_tip()
+  {
+    published_tip_.exchange(
+        std::make_shared<const DbTip>(last_committed_block_));
+  }
+
+  std::shared_ptr<const DbTip> get_published_tip()
+  {
+    return *published_tip_.take();
+  }
 
   struct SubmissionAuth {
     std::unordered_map<ContractAddress, x23::Vec<size_t>, SipHash24Hasher>
@@ -496,14 +492,18 @@ private:
     std::unordered_set<ContractAddress, SipHash24Hasher> dirty;
   };
 
+  // Verifies [txs] at [height] with auth in kAuthRpcTxs-transaction RPCs,
+  // all in flight at once and dealt round robin over [auth_clients_].
+  x23::Async<AuthErrorCodeBatch>
+  verify_in_auth_rpcs(BlockHeight height, const SignedTransactionBatch &txs);
+
   // Returns with [commit_guard] held, so results stay valid through admission.
   x23::Async<AuthErrorCodeBatch>
   verify_submission(const SignedTransactionBatch &txs,
                     InstrumentedCoroGuard &commit_guard);
 
-  x23::Async<SchedGatewaySubmitOutcomeBatch>
-  submit_unvetted(ParallelSignedTransactionBatch batch,
-                  bool malformed_is_protocol_error);
+  x23::Async<SchedGatewaySubmitBatchResult>
+  submit_unvetted(ParallelSignedTransactionBatch batch);
 
   // clang-tidy complains that an exception may be thrown in the function
   // [operator=].
@@ -560,6 +560,69 @@ private:
         SchedulerValidationOutcome::SchedulerValidationOK;
   };
 
+  // Ordered. A failed intro goes from [kInitializing] to [kUninitialized].
+  enum class StartupPhase {
+    kUninitialized, // no intro in progress
+    kInitializing,  // an intro is recovering the tip
+    kInitialized,   // the tip, clients and [scheduler_] are set
+    kReady,         // the event and executor clients are set too
+  };
+
+  // Observing a phase also observes the members set before it was entered.
+  class Startup {
+  public:
+    bool reached(StartupPhase phase) const
+    {
+      return phase_.load(std::memory_order_acquire) >= phase;
+    }
+
+    // Whether the caller now owns initialization.
+    bool try_begin_initializing()
+    {
+      StartupPhase expected = StartupPhase::kUninitialized;
+      return phase_.compare_exchange_strong(expected,
+                                            StartupPhase::kInitializing,
+                                            std::memory_order_acq_rel);
+    }
+
+    void enter(StartupPhase phase)
+    {
+      phase_.store(phase, std::memory_order_release);
+      changed_.broadcast(&default_threadpool());
+    }
+
+    x23::Async<StartupPhase> wait_for(StartupPhase phase)
+    {
+      return wait_until([phase](StartupPhase now) { return now >= phase; });
+    }
+
+    // Returns the phase that initialization ended in, or the current one if it
+    // is not in progress.
+    x23::Async<StartupPhase> wait_while_initializing()
+    {
+      return wait_until(
+          [](StartupPhase now) { return now != StartupPhase::kInitializing; });
+    }
+
+  private:
+    template<typename Done> x23::Async<StartupPhase> wait_until(Done done)
+    {
+      StartupPhase phase;
+      while (!done(phase = phase_.load(std::memory_order_acquire))) {
+        auto awaiter = changed_.wait();
+        // [awaiter] holds the lock that [broadcast()] takes, so a change is
+        // either seen here or wakes us.
+        if (phase_.load(std::memory_order_acquire) == phase) {
+          co_await awaiter;
+        }
+      }
+      co_return phase;
+    }
+
+    std::atomic<StartupPhase> phase_ = StartupPhase::kUninitialized;
+    x23::CoroFutex<> changed_;
+  };
+
   x23::Async<void> finish_init()
   {
     coord_client_ =
@@ -580,12 +643,12 @@ private:
         // is published, seeds the scheduler, and reaches every executor. The
         // failure surfaces to the coordinator as a rejected intro.
         if (recovered_tip.value.proposal_header.network_hash != network_hash_) {
-          throw std::runtime_error(std::format(
+          X23_THROW_OR_ABORT(std::runtime_error(std::format(
               "recovered chain network hash {} does not match requested "
               "network hash {}",
               format_network_hash(
                   recovered_tip.value.proposal_header.network_hash),
-              format_network_hash(network_hash_)));
+              format_network_hash(network_hash_))));
         }
         last_committed_block_ = recovered_tip;
         auth_data_height_.store(
@@ -601,6 +664,7 @@ private:
                                       .value = std::move(value)};
         auth_data_height_.store(-1);
       }
+      publish_tip();
     }
     info("finish_init(), system starting with db tip: height = {}, id = {}, "
          "block_hash = {}, events_hash = {}, db_hash = {}",
@@ -628,16 +692,16 @@ private:
         scheduler_->tx_cache_size());
     scheduler_->transfer_finished_.store(
         last_committed_block_.value.proposal_header.block_height);
-    auth_client_ = std::make_unique<auth_sched_client_t>(
-        co_await MempoolAuthRpc::get_client());
+    for (size_t i = 0; i < kAuthConnections; i++) {
+      auth_clients_.push_back(std::make_unique<auth_sched_client_t>(
+          co_await MempoolAuthRpc::get_client()));
+    }
     co_await db_rpc_->register_scheduler(scheduler_);
     co_await auth_rpc_->register_callback(
         [this](BlockHeight height, ChunkedVector<KeyChangeBatch> key_changes) {
           return auth_data_changed(height, std::move(key_changes));
         },
-        [this] { initialized_.store(true, std::memory_order_release); });
-    initialized_waiters_.store(true);
-    initialized_waiters_.broadcast(&default_threadpool());
+        [this] { startup_.enter(StartupPhase::kInitialized); });
   }
 
   x23::Async<DbSchedResult> create_snapshot(BlockID prev_block_id,
@@ -654,7 +718,6 @@ private:
   x23::Async<DbBlockResult> commit_snapshot(BlockID block_id,
                                             ConsensusValue value);
   x23::Async<void> finish_block(BlockID block_id, size_t executor_idx);
-  x23::Async<void> finish_all_executors(BlockID block_id);
   x23::Vec<x23::DagNode<void>>
   add_finish_all_executors_nodes(x23::Dag &dag, const PendingBlock &cache,
                                  const x23::DagDeps &deps,
@@ -723,10 +786,6 @@ private:
   x23::Async<void> abandon_block(const PendingBlock &cache);
   x23::Async<JointCommitResult> commit_block(const PendingBlock &cache);
 
-  x23::Async<SchedulerCommitOutcome>
-  schedulercoord_commit_block_impl(BlockID block_id,
-                                   ConsensusValue expected_value);
-
   // Returns [SchedulerValidationOK], [SchedulerValidationInvalid], or
   // [SchedulerValidationExecutorFailed] when an executor could not run a tx.
   x23::Async<SchedulerValidationOutcome>
@@ -764,7 +823,7 @@ private:
   static void record_validation_attempt(SchedulerValidationOutcome outcome,
                                         double duration, size_t tx_count);
 
-  x23::Async<bool> increment_num_validations_in_progress()
+  bool increment_num_validations_in_progress()
   {
     bool admitted = false;
     num_validations_in_progress_.rmw([&admitted](int64_t &count) {
@@ -778,7 +837,7 @@ private:
       MempoolMetrics::instance().validation_in_progress_count.record(
           num_validations_in_progress_.load());
     }
-    co_return admitted;
+    return admitted;
   }
 
   x23::Async<void> wait_for_validation_gate_open()
@@ -793,7 +852,7 @@ private:
     }
   }
 
-  x23::Async<void> decrement_num_validations_in_progress()
+  void decrement_num_validations_in_progress()
   {
     num_validations_in_progress_.rmw([](int64_t &count) {
       CHECK_GT(count, 0L);
@@ -802,7 +861,6 @@ private:
     MempoolMetrics::instance().validation_in_progress_count.record(
         num_validations_in_progress_.load());
     num_validations_in_progress_.broadcast(&default_threadpool());
-    co_return;
   }
 
   x23::Async<bool> close_validation_gate()
@@ -840,6 +898,15 @@ private:
     num_validations_in_progress_.broadcast(&default_threadpool());
   }
 
+  // The first client to each executor, for the per-block calls (open,
+  // finish): the executor keeps one state per block, whichever connection a
+  // call came on, so each executor gets each of those once.
+  x23::span<exec_sched_client_t> one_client_per_executor()
+  {
+    return x23::span<exec_sched_client_t>(exec_clients_)
+        .first(exec_clients_.size() / kNumClientsPerExecutor);
+  }
+
   MempoolDbRpc *db_rpc_;
   MempoolAuthRpc *auth_rpc_;
   const NetworkHash network_hash_;
@@ -848,15 +915,22 @@ private:
 
   std::unique_ptr<coord_sched_client_t> coord_client_;
   std::shared_ptr<db_sched_client_t> db_sched_client_;
+  // [kNumClientsPerExecutor] connections to each of n executors; client [i]
+  // reaches executor [i % n]. Batches spread over all of them.
   x23::Vec<exec_sched_client_t> exec_clients_;
   std::unique_ptr<event_sched_client_t> event_sched_client_;
-  std::function<void(BlockID, size_t)> finish_executor_started_test_hook_;
   std::function<void(ExecProposeBatchResult &)> propose_batch_result_test_hook_;
   std::function<x23::Async<void>(BlockHeight, const SignedTransactionBatch &,
                                  bool)>
       submission_auth_test_hook_;
   std::function<void(BlockHeight)> auth_data_wait_test_hook_;
-  std::unique_ptr<auth_sched_client_t> auth_client_;
+  // Batches go to auth as many small calls, so its reads, decodes and
+  // verifies overlap. Matches AuthServer::kMinTxsPerVerifyChunk, so auth
+  // verifies each call as one chunk on the calling coroutine.
+  static constexpr size_t kAuthRpcTxs = 256;
+  // Connections to auth, so that calls are read and answered in parallel.
+  static constexpr size_t kAuthConnections = 16;
+  std::vector<std::unique_ptr<auth_sched_client_t>> auth_clients_;
 
   std::shared_ptr<Scheduler> scheduler_;
 
@@ -878,6 +952,9 @@ private:
   PendingBlock nominated_block_cache_ = {};
   std::unordered_map<BlockID, PendingBlock> validated_block_cache_;
   DbTip last_committed_block_{};
+  // Snapshot of [last_committed_block_] for [schedcoord_get_tip()], published
+  // once each tip is fully applied. Null until [finish_init()].
+  x23::MVar<std::shared_ptr<const DbTip>> published_tip_;
   x23::CoroFutex<int64_t> auth_data_height_{-1};
   // Set by [disconnect_auth_callback] to release [auth_data_changed] callbacks
   // waiting on [auth_data_height_] for an earlier height.
@@ -885,17 +962,13 @@ private:
 
   std::atomic<ssize_t> pending_detached_coroutines_ = 0;
 
-  std::atomic<size_t> num_coordinators_registered_ = 0;
-  std::atomic<bool> ready_ = false;
-  x23::CoroFutex<bool> ready_waiters_{false};
-  std::atomic<bool> initialized_ = false;
-  x23::CoroFutex<bool> initialized_waiters_{false};
+  Startup startup_;
 
   std::chrono::steady_clock::time_point last_commit_ =
       std::chrono::steady_clock::now();
   // Start of the last successful commit; empty until the first one.
   std::optional<std::chrono::steady_clock::time_point> last_commit_started_;
 };
-static_assert(is_SchedulerCoord1<MempoolCoordinatorRpc *, x23::Async>);
+static_assert(is_SchedulerCoord1<MempoolCoordinatorRpc *, x23::MaybeAsync>);
 
 } // namespace hogd

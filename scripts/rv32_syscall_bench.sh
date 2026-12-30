@@ -113,8 +113,11 @@ fi
 # Build chatter to stderr: with no --out the benchmark writes to stdout, and
 # configure/build output mixed in would produce a file that is not JSON.
 echo "building rv32_syscall_entry_bench (Release) in ${BUILD_DIR}..." >&2
+# ML-DSA gas must cover the slowest verifier hogd ships, its portable C code
+# (hogd/crypto/CMakeLists.txt), so measure that one even on an AVX2 host.
 "${REPO_ROOT}/scripts/build.sh" -d "${BUILD_DIR}" -t Release \
-  -x "-DBUILD_BENCHMARKS=ON" rv32_syscall_entry_bench >&2
+  -x "-DBUILD_BENCHMARKS=ON" -x "-DHOGD_MLDSA_NATIVE=OFF" \
+  rv32_syscall_entry_bench >&2
 
 BINARY="${BUILD_DIR}/hogd/hog_exec/runtime/rv32_syscall_entry_bench"
 if [[ ! -x "${BINARY}" ]]; then
@@ -136,18 +139,15 @@ fi
 # Pin to one core. The syscall path is a single thread of work and migrating
 # between cores mid-run adds cache-cold samples no amount of repetitions
 # removes.
-RUNNER=()
-if command -v taskset >/dev/null 2>&1; then
-  RUNNER=(taskset -c 0)
-fi
-
+#
 # Pin the code layout. ASLR moves indirect-branch aliasing, which the
 # calibration harness measured as worth up to 2x on a direct-threaded dispatch;
 # the syscall path is less sensitive but there is no reason to leave it in.
-if command -v setarch >/dev/null 2>&1 &&
-  setarch "$(uname -m)" -R true >/dev/null 2>&1; then
-  RUNNER+=(setarch "$(uname -m)" -R)
-fi
+#
+# Either one missing is an error rather than a quieter run; see
+# rv32_pin_runner.sh.
+source "${REPO_ROOT}/scripts/rv32_pin_runner.sh"
+rv32_pin_runner
 
 # Aggregates only: the report reads medians, and the per-repetition rows are
 # noise in a file meant to be committed to a metrics history.

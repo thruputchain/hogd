@@ -28,7 +28,7 @@ namespace hogd {
 
 namespace {
 
-inline void *
+inline ErrnoStatus<void *>
 map_segment(size_t len)
 {
   constexpr int kPermissions = PROT_READ | PROT_WRITE;
@@ -47,11 +47,8 @@ map_segment(size_t len)
 
   // then fallback to a standard mapping.
   addr = mmap(nullptr, len, kPermissions, kFlags, -1, 0);
-  if (addr == MAP_FAILED) {
-    Errno e;
-    error("Couldn't mmap segment: {}", e);
-    e.raise();
-  }
+  if (addr == MAP_FAILED)
+    return Errno();
   return addr;
 }
 
@@ -135,7 +132,9 @@ LogletAllocator::create(size_t len, size_t reserved_count,
                         std::function<void()> low_mem_observer)
 {
   len = align_up(len, kLogletRegionSize);
-  void *raw = map_segment(len);
+  ErrnoStatus<void *> raw = map_segment(len);
+  if (!raw)
+    panic("Couldn't mmap segment: {}", raw.error());
   // Start the lifetime of a std::byte[len] array over the raw mmap region.
   // This anchors every later start_+offset / base_addr_+offset operation as
   // well-defined byte-pointer arithmetic within one C++ array object instead
@@ -144,7 +143,7 @@ LogletAllocator::create(size_t len, size_t reserved_count,
   // for this but isn't shipped in our libstdc++/libc++ yet; placement array-
   // new of a trivial implicit-lifetime type is the portable equivalent and
   // emits no array cookie.)
-  auto *base = new (raw) std::byte[len];
+  auto *base = new (*raw) std::byte[len];
   auto log = std::make_unique<LogletAllocator>(base, len, reserved_count,
                                                std::move(low_mem_observer));
   std::byte *pos = base;
@@ -155,6 +154,17 @@ LogletAllocator::create(size_t len, size_t reserved_count,
   }
   log->min_free_loglets_ = log->not_needed_loglets_ = log->free_loglets_.size();
   return log;
+}
+
+ErrnoStatus<void>
+LogletAllocator::probe(size_t len)
+{
+  len = align_up(len, kLogletRegionSize);
+  ErrnoStatus<void *> addr = map_segment(len);
+  if (!addr)
+    return addr.error();
+  unmap_segment(*addr, len);
+  return {};
 }
 
 LogletAllocator::~LogletAllocator()
@@ -211,8 +221,9 @@ LogletAllocator::alloc(LogletMode mode, bool use_reserved)
       return nullptr;
   }
 
-  // allocate a free loglet.
-  assert(!free_loglets_.empty());
+  // allocate a free loglet. Only the reserved path can find none; stop in
+  // every build type rather than pop an empty vector (#4891).
+  CHECK(!free_loglets_.empty());
   Loglet *ll = free_loglets_.back();
   free_loglets_.pop_back();
   if constexpr (is_debug_build())
@@ -232,6 +243,7 @@ LogletAllocator::free(Loglet *ll)
   {
     std::lock_guard guard(lock_);
     oom_ = false;
+    assert(free_loglets_.size() < free_loglets_.capacity());
     free_loglets_.push_back(ll);
     if (free_loglets_.size() > static_cast<size_t>(reserved_count_))
       alloc_cv_.notify_one();
@@ -297,9 +309,10 @@ LogletAllocator::reclaim_idle_memory()
   // below the watermark; the i < min_free_loglets_ guard makes that a no-op.
   assert(min_free_loglets_ <= free_loglets_.size());
 
-  if (min_free_loglets_ > not_needed_loglets_)
+  if (min_free_loglets_ > not_needed_loglets_) {
     debug("giving back {} loglets to the OS",
           min_free_loglets_ - not_needed_loglets_);
+  }
 
   for (size_t i = not_needed_loglets_; i < min_free_loglets_; ++i) {
     Loglet *ll = free_loglets_[i];

@@ -3,11 +3,8 @@
 #include <cassert>
 #include <concepts>
 #include <cstdint>
-#include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <exception>
-#include <expected>
 #include <format>
 #include <memory>
 #include <mutex>
@@ -38,7 +35,6 @@
 #include "hogd/storage_cost/storage_cost_model.h"
 #include "hogd/test_ffi/db_context_wrapper.h"
 #include "hogd/test_ffi/ffi_data_buffer.h"
-#include "hogd/test_ffi/ffi_error.h"
 #include "hogd/test_ffi/formatter.h" // IWYU pragma: keep
 #include "hogd/test_ffi/logger.h"
 #include "hogd/test_ffi/mock_runtime.h"
@@ -57,12 +53,8 @@ namespace hogd {
 
 namespace {
 
-// The functions here generally log the caught errors and return
-// appropriate TestFFIErrorCodes.
-// All of the FFI functions are additionally marked noexcept, in case
-// there are additional unhandled exceptions.
-// Unhandled exception types, if thrown, are considered a bug in these
-// FFI bindings, and the bindings should be updated.
+// The functions here generally log errors and return the appropriate
+// TestFFIErrorCode.
 
 template<typename FFIResultType>
 concept ffi_result_type = requires(FFIResultType result) {
@@ -83,45 +75,7 @@ template<typename... Args>
 void
 do_ffi_trace(std::format_string<Args...> fmt, Args &&...args) noexcept
 {
-  try {
-    ffi_trace(fmt, std::forward<Args>(args)...);
-  } catch (std::exception const &e) {
-    // FFI tracing is best-effort diagnostics, and the start-of-call trace in
-    // each exported wrapper runs before the first-use helper reaches
-    // lazy_init(). Routing this through error() would dereference the still-
-    // null process logger and terminate an honest caller (issue #2478), so
-    // report the failure straight to stderr without allocating.
-    std::fputs("error tracing ffi: ", stderr);
-    std::fputs(e.what(), stderr);
-    std::fputc('\n', stderr);
-  }
-}
-
-// Run a best-effort diagnostic log step; on failure report to stderr without
-// allocating rather than letting the exception escape.
-//
-// Several exported FFI helpers are noexcept and reject misuse (a still-open
-// handler, an already-finalized transaction, a null handle) with a structured
-// TestFFIErrorCode. Those rejection paths log via error() *before* the
-// function's try/catch boundary, and error() routes into the process logger,
-// which allocates a token vector and an output string while formatting the
-// message. A std::bad_alloc there would otherwise cross the noexcept boundary
-// and terminate an honest caller instead of returning the structured error
-// (issue #2559). Wrapping the guard diagnostic keeps it best-effort: the
-// message is emitted when memory allows, and a logging failure is reported via
-// fputs (no allocation -- same fallback as do_ffi_trace) so it is never
-// silently dropped while still letting the guard return its FFI error code.
-template<typename Fn>
-void
-best_effort_log(Fn &&fn) noexcept
-{
-  try {
-    std::forward<Fn>(fn)();
-  } catch (std::exception const &e) {
-    std::fputs("error emitting test FFI guard diagnostic: ", stderr);
-    std::fputs(e.what(), stderr);
-    std::fputc('\n', stderr);
-  }
+  ffi_trace(fmt, std::forward<Args>(args)...);
 }
 
 // The refusal an entry point reports when it goes to borrow the DB and finds a
@@ -130,73 +84,37 @@ best_effort_log(Fn &&fn) noexcept
 void
 log_lifecycle_transition_refusal(char const *entry_point) noexcept
 {
-  best_effort_log([entry_point] {
-    error("{} called while a DB lifecycle operation (advance_new_block or "
-          "free_db) is in flight on this DB; retry once it returns",
-          entry_point);
-  });
+  error("{} called while a DB lifecycle operation (advance_new_block or "
+        "free_db) is in flight on this DB; retry once it returns",
+        entry_point);
 }
 
 // First-use initialization for the test_ffi entry points: runs hogd_init(),
 // allocates the ThreadsafeLogger, and swaps it in as the process logger. Every
 // exported entry point calls this on first use.
-//
-// Those steps allocate, so they can throw std::bad_alloc. Several entry points
-// reach lazy_init() from a noexcept helper, before their own try/catch
-// boundary; a throw there would cross the noexcept boundary and terminate an
-// honest caller instead of returning a structured error (issues #2441, #2464,
-// #2514, #2575). So lazy_init() is itself noexcept and reports failure via its
-// bool return -- callers translate false into their own
-// kTestFFIErrorCodeUnrecoverableError. Failure is reported best-effort to
-// stderr because the process logger does not exist yet: error() would
-// dereference a still-null logger.
-[[nodiscard]] bool
-lazy_init() noexcept
+void
+lazy_init()
 {
-  try {
-    static std::mutex init_mutex;
-    std::lock_guard lock(init_mutex);
-    static bool initialized = false;
-    // init_hog_exec_metrics() registers several metrics and is not atomic: if
-    // it throws partway (e.g. bad_alloc mid-registration) it leaves the
-    // executor component partially populated with done_with_init still false. A
-    // naive retry would re-register a duplicate name and trip init_metric()'s
-    // CHECK (an abort, defeating this noexcept initializer's structured-error
-    // contract). Latch that as a permanent failure and keep reporting it
-    // instead of retrying into the abort.
-    static bool metrics_init_failed = false;
-    if (metrics_init_failed) {
-      std::fputs("test_ffi: executor metrics initialization previously failed; "
-                 "the library is unusable\n",
-                 stderr);
-      return false;
+  static std::mutex init_mutex;
+  std::lock_guard lock(init_mutex);
+  static bool initialized = false;
+  ffi_trace("lazy_init: initialized={}", initialized);
+  if (!initialized) {
+    hogd_init(0, nullptr, false, LogLevel::kCritical);
+    auto logger = std::make_unique<ThreadsafeLogger>(LogLevel::kCritical);
+    global_logger = logger.get();
+    hogd::swap_logger(std::move(logger));
+    // The runtime records executor metrics during transaction commit
+    // (HogexecMetrics::mark_tx_*), so a committing entry point trips Metrics'
+    // done_with_init CHECK unless those metrics are registered first. Guarded
+    // because a host that already initialized them (e.g. a test main calling
+    // init_hog_exec_metrics()) must not double-initialize: init_metric()
+    // asserts the component is not yet marked done.
+    if (!Metrics::instance().done_with_init(
+            Metrics::ComponentName::kExecutor)) {
+      init_hog_exec_metrics();
     }
-    ffi_trace("lazy_init: initialized={}", initialized);
-    if (!initialized) {
-      hogd_init(0, nullptr, false, LogLevel::kCritical);
-      auto logger = std::make_unique<ThreadsafeLogger>(LogLevel::kCritical);
-      global_logger = logger.get();
-      hogd::swap_logger(std::move(logger));
-      // The runtime records executor metrics during transaction commit
-      // (HogexecMetrics::mark_tx_*), so a committing entry point trips Metrics'
-      // done_with_init CHECK unless those metrics are registered first. Guarded
-      // because a host that already initialized them (e.g. a test main calling
-      // init_hog_exec_metrics()) must not double-initialize: init_metric()
-      // asserts the component is not yet marked done.
-      if (!Metrics::instance().done_with_init(
-              Metrics::ComponentName::kExecutor)) {
-        metrics_init_failed = true; // pessimistic; cleared only on full success
-        init_hog_exec_metrics();
-        metrics_init_failed = false;
-      }
-      initialized = true;
-    }
-    return true;
-  } catch (std::exception const &e) {
-    std::fputs("error initializing test_ffi logging: ", stderr);
-    std::fputs(e.what(), stderr);
-    std::fputc('\n', stderr);
-    return false;
+    initialized = true;
   }
 }
 
@@ -244,12 +162,7 @@ enable_syscall_logging(int32_t level) noexcept
     break;
   }
 
-  // First-use init can fail (allocation failure); lazy_init() reports it to
-  // stderr and returns false. This helper has no status return, so just leave
-  // logging unchanged (issue #2441).
-  if (!lazy_init()) {
-    return;
-  }
+  lazy_init();
   assert(global_logger != nullptr);
   global_logger->set_log_level(log_level);
 }
@@ -263,69 +176,61 @@ make_new_db(const uint8_t *serialized_cost_model,
             const uint8_t *serialized_network_config,
             uint32_t serialized_network_config_len) noexcept
 {
-  // First-use init can fail (allocation failure); return a structured error
-  // rather than letting it cross this noexcept boundary (issue #2575).
-  if (!lazy_init()) {
-    return {.db = nullptr,
-            .ffi_error_code = kTestFFIErrorCodeUnrecoverableError};
+  lazy_init();
+  static_assert(sizeof(NetworkHash) == 32);
+  NetworkHash network_hash{};
+  if (serialized_network_hash == nullptr) {
+    return {.db = nullptr, .ffi_error_code = kTestFFIErrorCodeInvalidPointer};
   }
-  try {
-    static_assert(sizeof(NetworkHash) == 32);
-    NetworkHash network_hash{};
-    if (serialized_network_hash == nullptr) {
-      return {.db = nullptr, .ffi_error_code = kTestFFIErrorCodeInvalidPointer};
-    }
-    std::memcpy(network_hash.data(), serialized_network_hash,
-                network_hash.size());
+  std::memcpy(network_hash.data(), serialized_network_hash,
+              network_hash.size());
 
-    if (serialized_genesis_root_contract == nullptr) {
-      return {.db = nullptr, .ffi_error_code = kTestFFIErrorCodeInvalidPointer};
-    }
-    Contract genesis_root_contract;
-    try {
-      x23::deserialize(&genesis_root_contract,
-                       x23::BufView{serialized_genesis_root_contract,
-                                    serialized_genesis_root_contract_len});
-    } catch (x23::XdrException const &e) {
-      log_error("error deserializing genesis root contract: {}", e);
+  if (serialized_genesis_root_contract == nullptr) {
+    return {.db = nullptr, .ffi_error_code = kTestFFIErrorCodeInvalidPointer};
+  }
+  Contract genesis_root_contract;
+  if (auto status = x23::try_deserialize(
+          &genesis_root_contract,
+          x23::BufView{serialized_genesis_root_contract,
+                       serialized_genesis_root_contract_len});
+      !status) {
+    error("error deserializing genesis root contract: {}", status.error());
+    return {.db = nullptr, .ffi_error_code = kTestFFIErrorCodeDeserializeError};
+  }
+
+  StorageCostModelXdr cost_model_xdr =
+      StorageCostModel::default_cost_model().to_xdr();
+  if (serialized_cost_model != nullptr) {
+    if (auto status =
+            x23::try_deserialize(&cost_model_xdr,
+                                 x23::BufView{serialized_cost_model,
+                                              serialized_cost_model_len});
+        !status) {
+      error("error deserializing cost model: {}", status.error());
       return {.db = nullptr,
               .ffi_error_code = kTestFFIErrorCodeDeserializeError};
     }
-
-    StorageCostModelXdr cost_model_xdr =
-        StorageCostModel::default_cost_model().to_xdr();
-    if (serialized_cost_model != nullptr) {
-      try {
-        x23::deserialize(&cost_model_xdr,
-                         x23::BufView{serialized_cost_model,
-                                      serialized_cost_model_len});
-      } catch (x23::XdrException const &e) {
-        log_error("error deserializing cost model: {}", e);
-        return {.db = nullptr,
-                .ffi_error_code = kTestFFIErrorCodeDeserializeError};
-      }
+  }
+  NetworkConfig network_config = stock_network_config();
+  if (serialized_network_config != nullptr) {
+    if (auto status =
+            x23::try_deserialize(&network_config,
+                                 x23::BufView{serialized_network_config,
+                                              serialized_network_config_len});
+        !status) {
+      error("error deserializing network config: {}", status.error());
+      return {.db = nullptr,
+              .ffi_error_code = kTestFFIErrorCodeDeserializeError};
     }
-    NetworkConfig network_config = stock_network_config();
-    if (serialized_network_config != nullptr) {
-      try {
-        x23::deserialize(&network_config,
-                         x23::BufView{serialized_network_config,
-                                      serialized_network_config_len});
-      } catch (x23::XdrException const &e) {
-        log_error("error deserializing network config: {}", e);
-        return {.db = nullptr,
-                .ffi_error_code = kTestFFIErrorCodeDeserializeError};
-      }
-    }
+  }
 
-    auto *db = new DBContext(cost_model_xdr, network_hash,
-                             genesis_root_contract, network_config);
-    return {.db = db, .ffi_error_code = kTestFFIErrorCodeNone};
-  } catch (std::exception const &e) {
-    log_error("error creating db context: {}", e);
+  auto db = std::make_unique<DBContext>(cost_model_xdr, network_hash,
+                                        genesis_root_contract, network_config);
+  if (!db->is_initialized()) {
     return {.db = nullptr,
             .ffi_error_code = kTestFFIErrorCodeUnrecoverableError};
   }
+  return {.db = db.release(), .ffi_error_code = kTestFFIErrorCodeNone};
 }
 
 GetCostModelResult
@@ -337,25 +242,12 @@ get_cost_model(void *db) noexcept
             .ffi_error_code = kTestFFIErrorCodeInvalidPointer};
   }
 
-  try {
-    // Reading the cost model copies the persisted RAMDB row, which allocates
-    // and can throw std::bad_alloc. Keep it inside the catch boundary so it is
-    // converted to a structured FFI error instead of crossing the noexcept
-    // helper and terminating the process (issue #2513).
-    auto cost_model = db_context->get_base_db().get_cost_model().to_xdr();
-    auto serialized = x23::serialize(cost_model);
-
-    auto buffer = make_new_data_buffer(serialized.size());
-    if (!buffer.has_value()) {
-      return {.data = kNullBuffer, .ffi_error_code = buffer.error()};
-    }
-    std::memcpy(buffer.value().data, serialized.data(), serialized.size());
-    return {.data = buffer.value(), .ffi_error_code = kTestFFIErrorCodeNone};
-  } catch (std::exception const &e) {
-    log_error("error serializing cost model: {}", e);
-    return {.data = kNullBuffer,
-            .ffi_error_code = kTestFFIErrorCodeUnrecoverableError};
+  auto data = serialize_to_ffi_data_buffer(
+      db_context->get_base_db().get_cost_model().to_xdr());
+  if (!data.has_value()) {
+    return {.data = kNullBuffer, .ffi_error_code = data.error()};
   }
+  return {.data = *data, .ffi_error_code = kTestFFIErrorCodeNone};
 }
 
 GetNetworkConfigResult
@@ -367,23 +259,11 @@ get_network_config(void *db) noexcept
             .ffi_error_code = kTestFFIErrorCodeInvalidPointer};
   }
 
-  try {
-    // Reading the tip and serializing both allocate; keep them inside the
-    // catch boundary so a std::bad_alloc becomes a structured FFI error
-    // instead of crossing this noexcept helper (issue #2513).
-    auto serialized = x23::serialize(db_context->get_network_config());
-
-    auto buffer = make_new_data_buffer(serialized.size());
-    if (!buffer.has_value()) {
-      return {.data = kNullBuffer, .ffi_error_code = buffer.error()};
-    }
-    std::memcpy(buffer.value().data, serialized.data(), serialized.size());
-    return {.data = buffer.value(), .ffi_error_code = kTestFFIErrorCodeNone};
-  } catch (std::exception const &e) {
-    log_error("error serializing network config: {}", e);
-    return {.data = kNullBuffer,
-            .ffi_error_code = kTestFFIErrorCodeUnrecoverableError};
+  auto data = serialize_to_ffi_data_buffer(db_context->get_network_config());
+  if (!data.has_value()) {
+    return {.data = kNullBuffer, .ffi_error_code = data.error()};
   }
+  return {.data = *data, .ffi_error_code = kTestFFIErrorCodeNone};
 }
 
 GetSnapshotStorageItemResult
@@ -395,43 +275,42 @@ get_snapshot_storage_item(void *db, FFISerializedAddressAndKey addrkey) noexcept
             .ffi_error_code = kTestFFIErrorCodeInvalidPointer};
   }
 
-  try {
-    AddressAndKey deserialized_addrkey;
-    try {
-      x23::deserialize(&deserialized_addrkey,
-                       x23::BufView{addrkey.data, addrkey.len});
-    } catch (x23::XdrException const &e) {
-      log_error("error deserializing address and key: {}", e);
-      return {.data = kNullBuffer,
-              .ffi_error_code = kTestFFIErrorCodeDeserializeError};
-    }
+  AddressAndKey deserialized_addrkey;
+  if (auto status =
+          x23::try_deserialize(&deserialized_addrkey,
+                               x23::BufView{addrkey.data, addrkey.len});
+      !status) {
+    error("error deserializing address and key: {}", status.error());
+    return {.data = kNullBuffer,
+            .ffi_error_code = kTestFFIErrorCodeDeserializeError};
+  }
 
-    // get_snapshot_item() reads current_block_id_ and queries the snapshot that
-    // id names; advance_new_block() changes both. Borrow across the read so the
-    // two cannot interleave (issue #2704).
-    DBContext::Borrow borrow(*db_context);
-    if (!borrow.held()) {
-      return {.data = kNullBuffer,
-              .ffi_error_code = kTestFFIErrorCodeUnrecoverableError};
-    }
-
-    auto item = db_context->get_snapshot_item(deserialized_addrkey);
-    if (!item.has_value()) {
-      return {.data = kNullBuffer, .ffi_error_code = kTestFFIErrorCodeNone};
-    }
-
-    auto serialized = serialize_to_ffi_data_buffer(item.value());
-    if (!serialized.has_value()) {
-      return {.data = kNullBuffer, .ffi_error_code = serialized.error()};
-    }
-
-    return {.data = serialized.value(),
-            .ffi_error_code = kTestFFIErrorCodeNone};
-  } catch (std::exception const &e) {
-    log_error("error getting snapshot storage item: {}", e);
+  // get_snapshot_item() reads current_block_id_ and queries the snapshot that
+  // id names; advance_new_block() changes both. Borrow across the read so the
+  // two cannot interleave (issue #2704).
+  DBContext::Borrow borrow(*db_context);
+  if (!borrow.held()) {
     return {.data = kNullBuffer,
             .ffi_error_code = kTestFFIErrorCodeUnrecoverableError};
   }
+
+  auto read = db_context->get_snapshot_item(deserialized_addrkey);
+  if (!read.has_value()) {
+    error("error getting snapshot storage item: {}", read.error());
+    return {.data = kNullBuffer,
+            .ffi_error_code = kTestFFIErrorCodeUnrecoverableError};
+  }
+  auto &item = *read;
+  if (!item.has_value()) {
+    return {.data = kNullBuffer, .ffi_error_code = kTestFFIErrorCodeNone};
+  }
+
+  auto serialized = serialize_to_ffi_data_buffer(item.value());
+  if (!serialized.has_value()) {
+    return {.data = kNullBuffer, .ffi_error_code = serialized.error()};
+  }
+
+  return {.data = serialized.value(), .ffi_error_code = kTestFFIErrorCodeNone};
 }
 
 TestFFIErrorCode
@@ -453,23 +332,16 @@ free_db(DBContext *ptr) noexcept
   // threading contract in test_bindings.h.
   DBContext::LifecycleTransition teardown(*ptr);
   if (!teardown.held()) {
-    best_effort_log([] {
-      error("free_db called while syscall handlers derived from this DB are "
-            "still open (or another DB lifecycle operation is in flight); "
-            "close them first");
-    });
+    error("free_db called while syscall handlers derived from this DB are "
+          "still open (or another DB lifecycle operation is in flight); "
+          "close them first");
     return kTestFFIErrorCodeUnrecoverableError;
   }
 
   // The DBContext is about to be destroyed, so there is nothing left to end
   // the transition on; it dies with the state it was protecting.
   teardown.release_without_ending();
-  try {
-    delete ptr;
-  } catch (std::exception const &e) {
-    log_error("error freeing db context: {}", e);
-    return kTestFFIErrorCodeUnrecoverableError;
-  }
+  delete ptr;
   return kTestFFIErrorCodeNone;
 }
 
@@ -491,11 +363,9 @@ advance_new_block(void *db, const uint64_t *block_timepoint) noexcept
   // #3049).
   DBContext::LifecycleTransition transition(*ptr);
   if (!transition.held()) {
-    best_effort_log([] {
-      error("advance_new_block called while syscall handlers derived from this "
-            "DB are still open (or another DB lifecycle operation is in "
-            "flight); close them first");
-    });
+    error("advance_new_block called while syscall handlers derived from this "
+          "DB are still open (or another DB lifecycle operation is in "
+          "flight); close them first");
     return kTestFFIErrorCodeUnrecoverableError;
   }
 
@@ -505,65 +375,31 @@ advance_new_block(void *db, const uint64_t *block_timepoint) noexcept
   // (which closes/commits the current snapshot and opens a new one) is unsafe.
   // Refuse it; free_db() remains the only safe operation on a poisoned DB.
   if (ptr->is_lifecycle_poisoned()) {
-    best_effort_log([] {
-      error("advance_new_block called on a DB poisoned by a failed handler "
-            "close; the DB can no longer be advanced and must be freed");
-    });
+    error("advance_new_block called on a DB poisoned by a failed handler "
+          "close; the DB can no longer be advanced and must be freed");
     return kTestFFIErrorCodeUnrecoverableError;
   }
 
-  try {
-    ptr->advance_new_block(BlockExecutionMode::kBlockExecutionModeProposal,
-                           block_timepoint
-                               ? std::optional<TimePoint>(*block_timepoint)
-                               : std::nullopt);
-    return kTestFFIErrorCodeNone;
-  } catch (BackwardsTimepointError const &e) {
-    // The caller's argument, not an internal failure: nothing was advanced, so
-    // the DB is still usable and the caller can retry with a sane timepoint.
-    log_error("error advancing new block: {}", e);
-    return kTestFFIErrorCodeInvalidArgument;
-  } catch (std::exception const &e) {
-    log_error("error advancing new block: {}", e);
-    return kTestFFIErrorCodeUnrecoverableError;
-  }
+  return ptr->advance_new_block(BlockExecutionMode::kBlockExecutionModeProposal,
+                                block_timepoint
+                                    ? std::optional<TimePoint>(*block_timepoint)
+                                    : std::nullopt);
 }
 
 OpenRuntimeContextResult
 open_runtime_context() noexcept
 {
-  // First-use init can fail (allocation failure); return a structured error
-  // rather than letting it cross this noexcept boundary (issue #2575).
-  if (!lazy_init()) {
-    return {.context = nullptr,
-            .ffi_error_code = kTestFFIErrorCodeUnrecoverableError};
-  }
-  try {
-    // Own the wrapper slot via unique_ptr until construction fully succeeds, so
-    // a throw from make_shared() (or make_hog_exec_context()) after the slot is
-    // allocated does not leak it. The honest C caller gets a null handle on
-    // failure and has no way to free the slot itself (issue #2506).
-    auto out = std::make_unique<std::shared_ptr<hogd::MockRuntimeContext>>();
-    *out = std::make_shared<hogd::MockRuntimeContext>(make_hog_exec_context());
-    CHECK(*out != nullptr);
-    return {.context = out.release(), .ffi_error_code = kTestFFIErrorCodeNone};
-  } catch (std::exception const &e) {
-    log_error("error creating runtime context: {}", e);
-    return {.context = nullptr,
-            .ffi_error_code = kTestFFIErrorCodeUnrecoverableError};
-  }
+  lazy_init();
+  auto *out = new std::shared_ptr<hogd::MockRuntimeContext>(
+      std::make_shared<hogd::MockRuntimeContext>(make_hog_exec_context()));
+  return {.context = out, .ffi_error_code = kTestFFIErrorCodeNone};
 }
 
 TestFFIErrorCode
 close_runtime_context(void *context) noexcept
 {
-  try {
-    delete static_cast<std::shared_ptr<hogd::MockRuntimeContext> *>(context);
-    return kTestFFIErrorCodeNone;
-  } catch (std::exception const &e) {
-    log_error("error closing runtime context: {}", e);
-    return kTestFFIErrorCodeUnrecoverableError;
-  }
+  delete static_cast<std::shared_ptr<hogd::MockRuntimeContext> *>(context);
+  return kTestFFIErrorCodeNone;
 }
 
 TestFFIErrorCode
@@ -579,15 +415,7 @@ register_new_contract(void *context, int32_t mock_contract_id,
     return kTestFFIErrorCodeInvalidPointer;
   CHECK(*c != nullptr);
 
-  try {
-    // set_trampoline() inserts into a heap-allocating std::map, which can throw
-    // std::bad_alloc. Without this boundary the exception would cross the
-    // noexcept FFI helper and terminate an honest caller (issue #2489).
-    (*c)->set_trampoline(mock_contract_id, entry_point, foreign_context);
-  } catch (std::exception const &e) {
-    log_error("error registering mock contract: {}", e);
-    return kTestFFIErrorCodeUnrecoverableError;
-  }
+  (*c)->set_trampoline(mock_contract_id, entry_point, foreign_context);
   return kTestFFIErrorCodeNone;
 }
 
@@ -613,29 +441,25 @@ open_syscall_handler(void *db, void *rc,
   if (!signed_tx.data) {
     return kNullptrError;
   }
-  try {
-    // Borrow before deserializing: the deserialize is caller-sized, and until
-    // the handler's guard registers nothing would hold the DB (issue #2667).
-    DBContext::Borrow entry_borrow(*db_context);
-    if (!entry_borrow.held()) {
-      log_lifecycle_transition_refusal("open_syscall_handler");
-      return make_ffi_result_type<OpenSyscallHandlerResult>(
-          kTestFFIErrorCodeUnrecoverableError);
-    }
-    hogd::SignedTransaction stx;
-    x23::deserialize(&stx, x23::BufView{signed_tx.data, signed_tx.len});
-    auto *out = static_cast<void *>(
-        new SyscallHandlerContext(*runtime_context, stx, *db_context));
-    return {.syscall_handler = out, .ffi_error_code = kTestFFIErrorCodeNone};
-  } catch (x23::XdrException const &e) {
-    log_error("error deserializing signed transaction: {}", e);
-    return make_ffi_result_type<OpenSyscallHandlerResult>(
-        kTestFFIErrorCodeDeserializeError);
-  } catch (std::exception const &e) {
-    log_error("error creating syscall handler context: {}", e);
+  // Borrow before deserializing: the deserialize is caller-sized, and until
+  // the handler's guard registers nothing would hold the DB (issue #2667).
+  DBContext::Borrow entry_borrow(*db_context);
+  if (!entry_borrow.held()) {
+    log_lifecycle_transition_refusal("open_syscall_handler");
     return make_ffi_result_type<OpenSyscallHandlerResult>(
         kTestFFIErrorCodeUnrecoverableError);
   }
+  hogd::SignedTransaction stx;
+  if (auto status = x23::try_deserialize(&stx, x23::BufView{signed_tx.data,
+                                                            signed_tx.len});
+      !status) {
+    error("error deserializing signed transaction: {}", status.error());
+    return make_ffi_result_type<OpenSyscallHandlerResult>(
+        kTestFFIErrorCodeDeserializeError);
+  }
+  auto *out = static_cast<void *>(
+      new SyscallHandlerContext(*runtime_context, stx, *db_context));
+  return {.syscall_handler = out, .ffi_error_code = kTestFFIErrorCodeNone};
 }
 
 OpenSyscallHandlerResult
@@ -662,72 +486,32 @@ open_mocked_syscall_handler(void *db, void *rc,
   if (!auth_claim_data.data || !source_tx_hash) {
     return kNullptrError;
   }
-  try {
-    // Borrow before deserializing; see open_syscall_handler() (issue #2667).
-    DBContext::Borrow entry_borrow(*db_context);
-    if (!entry_borrow.held()) {
-      log_lifecycle_transition_refusal("open_mocked_syscall_handler");
-      return make_ffi_result_type<OpenSyscallHandlerResult>(
-          kTestFFIErrorCodeUnrecoverableError);
-    }
-    hogd::AuthClaim auth_claim_xdr;
-    x23::deserialize(&auth_claim_xdr,
-                     x23::BufView{auth_claim_data.data, auth_claim_data.len});
-    SHA256Hash source_hash{};
-    std::memcpy(source_hash.data(), source_tx_hash, source_hash.size());
-    auto handler =
-        std::make_unique<SyscallHandlerContext>(*runtime_context, *db_context,
-                                                auth_claim_xdr, source_hash);
-    if (enable_tracing) {
-      // enable_tracing() allocates an InvocationFrameTrace and can throw. The
-      // SyscallHandlerContext constructor has already opened the transaction
-      // and registered an open-handler borrow on the DB, and
-      // ~SyscallHandlerContext CHECKs that the transaction was committed or
-      // aborted, so a leaked raw handler here would both pin the DB (blocking
-      // advance/free) and be unclosable by a caller who never received a handle
-      // (issue #2564). Tear the handler down through the same
-      // abort-then-destroy path as close_syscall_handler() before unwinding to
-      // a structured error.
-      try {
-        handler->to_handler().enable_tracing();
-      } catch (...) {
-        if (!handler->is_committed_or_aborted()) {
-          handler->mark_committed_or_aborted();
-          // Best-effort abort; we are already unwinding to an FFI error, and
-          // the destructor only requires the transaction be marked finalized.
-          // Report a failed abort -- whether it returns an error status or
-          // throws -- rather than silently dropping it.
-          try {
-            auto abort_res = handler->to_handler().abort_transaction()();
-            if (!abort_res.has_value()) {
-              best_effort_log([&] {
-                error("error aborting transaction during traced "
-                      "open_mocked_syscall_handler cleanup: {}",
-                      abort_res.error());
-              });
-            }
-          } catch (std::exception const &abort_err) {
-            std::fputs("error aborting transaction during traced "
-                       "open_mocked_syscall_handler cleanup: ",
-                       stderr);
-            std::fputs(abort_err.what(), stderr);
-            std::fputc('\n', stderr);
-          }
-        }
-        throw;
-      }
-    }
-    return {.syscall_handler = static_cast<void *>(handler.release()),
-            .ffi_error_code = kTestFFIErrorCodeNone};
-  } catch (x23::XdrException const &e) {
-    log_error("error deserializing signed transaction: {}", e);
-    return make_ffi_result_type<OpenSyscallHandlerResult>(
-        kTestFFIErrorCodeDeserializeError);
-  } catch (std::exception const &e) {
-    log_error("error creating syscall handler context: {}", e);
+  // Borrow before deserializing; see open_syscall_handler() (issue #2667).
+  DBContext::Borrow entry_borrow(*db_context);
+  if (!entry_borrow.held()) {
+    log_lifecycle_transition_refusal("open_mocked_syscall_handler");
     return make_ffi_result_type<OpenSyscallHandlerResult>(
         kTestFFIErrorCodeUnrecoverableError);
   }
+  hogd::AuthClaim auth_claim_xdr;
+  if (auto status = x23::try_deserialize(&auth_claim_xdr,
+                                         x23::BufView{auth_claim_data.data,
+                                                      auth_claim_data.len});
+      !status) {
+    error("error deserializing auth claim: {}", status.error());
+    return make_ffi_result_type<OpenSyscallHandlerResult>(
+        kTestFFIErrorCodeDeserializeError);
+  }
+  SHA256Hash source_hash{};
+  std::memcpy(source_hash.data(), source_tx_hash, source_hash.size());
+  auto handler =
+      std::make_unique<SyscallHandlerContext>(*runtime_context, *db_context,
+                                              auth_claim_xdr, source_hash);
+  if (enable_tracing) {
+    handler->to_handler().enable_tracing();
+  }
+  return {.syscall_handler = static_cast<void *>(handler.release()),
+          .ffi_error_code = kTestFFIErrorCodeNone};
 }
 
 TestFFIErrorCode
@@ -755,87 +539,51 @@ close_syscall_handler(void *syscall_handler) noexcept
   }
 
   // Reference the borrowed DB before taking ownership: if the implicit abort
-  // below fails (or throws), the handler -- and with it its open-handler guard
+  // below fails, the handler -- and with it its open-handler guard
   // -- is destroyed, but the HogDb InvokeTX may still be open. Poison the DB's
   // lifecycle through this reference so advance_new_block() cannot proceed past
   // the now-absent guard into the scheduler over orphaned transaction state
   // (issue #2596). The DBContext is owned by the caller and outlives the
-  // handler, so this reference stays valid after `owned` is destroyed,
-  // including during exception unwind.
+  // handler, so this reference stays valid after `owned` is destroyed.
   DBContext &db = context->borrowed_db();
 
   // Take ownership so the handler is freed on every path below, including when
-  // the abort reports an error or throws.
+  // the abort reports an error.
   std::unique_ptr<SyscallHandlerContext> owned(context);
 
-  try {
-    // The handler destructor requires the transaction to have been committed or
-    // aborted. Abort any still-open transaction here, inside this try/catch, so
-    // a throwing abort RPC becomes kTestFFIErrorCodeUnrecoverableError rather
-    // than terminating the process from the destructor's noexcept boundary
-    // (issue #2488). Mark aborted before issuing the RPC: the handler also
-    // marks itself aborted up front, so a retry after a thrown abort must not
-    // attempt a second abort.
-    if (!owned->is_committed_or_aborted()) {
-      owned->mark_committed_or_aborted();
-      auto res = owned->to_handler().abort_transaction()();
-      if (!res.has_value()) {
-        error("error aborting transaction during close: {}", res.error());
-        db.poison_lifecycle();
-        return kTestFFIErrorCodeUnrecoverableError;
-      }
+  // The handler destructor requires the transaction to have been committed or
+  // aborted. Abort any still-open transaction here, so a failed abort becomes
+  // kTestFFIErrorCodeUnrecoverableError (issue #2488).
+  if (!owned->is_committed_or_aborted()) {
+    owned->mark_committed_or_aborted();
+    auto res = owned->to_handler().abort_transaction()();
+    if (!res.has_value()) {
+      error("error aborting transaction during close: {}", res.error());
+      db.poison_lifecycle();
+      return kTestFFIErrorCodeUnrecoverableError;
     }
-
-    return kTestFFIErrorCodeNone;
-  } catch (std::exception const &e) {
-    log_error("error closing syscall handler: {}", e);
-    db.poison_lifecycle();
-    return kTestFFIErrorCodeUnrecoverableError;
   }
-}
 
-constexpr ForeignTracedInvokeResult kUnrecoverableError = {
-    .serialized_output = kNullBuffer,
-    .gas_consumed = 0,
-    .serialized_trace = kNullBuffer,
-    .serialized_events = kNullBuffer,
-    .ffi_error_code = kTestFFIErrorCodeUnrecoverableError};
+  return kTestFFIErrorCodeNone;
+}
 
 ForeignTracedInvokeResult
 root_invoke(void *syscall_handler, bool enable_tracing) noexcept
 {
   if (!syscall_handler) {
-    best_effort_log([] { error("root_invoke error: no syscall handler!"); });
+    error("root_invoke error: no syscall handler!");
     return make_ffi_result_type<ForeignTracedInvokeResult>(
         kTestFFIErrorCodeInvalidPointer);
   }
 
-  try {
-    auto *context = static_cast<SyscallHandlerContext *>(syscall_handler);
-    // Hand enable_tracing to root_invoke() rather than applying it here:
-    // SystemCallHandler::enable_tracing() asserts the invocation-frame stack is
-    // empty, but a mocked handler may already have a mock frame open. Enabling
-    // tracing before root_invoke()'s mocked-handler guard runs would trip that
-    // assert instead of returning the structured rejection (issue #2601).
-    auto res = context->root_invoke(enable_tracing);
-    return res;
-  } catch (std::exception const &e) {
-    log_error("unrecoverable: unhandled error during root_invoke: {}", e);
-    return kUnrecoverableError;
-  } catch (...) {
-    // A mock contract callback (ForeignEntryPoint) is not declared noexcept and
-    // is not restricted to std::exception throws. MockContract::invoke() now
-    // catches callback exceptions at the call itself (#2789), so this arm is a
-    // backstop for anything else that throws a non-std::exception below here --
-    // it must not escape this noexcept boundary and terminate an honest caller
-    // (#2693). Translate it to a structured error, as mock_syscall_entrypoint()
-    // already does. Report via fputs (no allocation), since there is no
-    // exception object to format.
-    std::fputs(
-        "test_ffi: unrecoverable: unknown exception during root_invoke\n",
-        stderr);
-    return kUnrecoverableError;
-  }
+  auto *context = static_cast<SyscallHandlerContext *>(syscall_handler);
+  // Hand enable_tracing to root_invoke() rather than applying it here:
+  // SystemCallHandler::enable_tracing() asserts the invocation-frame stack is
+  // empty, but a mocked handler may already have a mock frame open. Enabling
+  // tracing before root_invoke()'s mocked-handler guard runs would trip that
+  // assert instead of returning the structured rejection (issue #2601).
+  auto res = context->root_invoke(enable_tracing);
+  return res;
 }
 
 OpenMockInvocationFrameResult
@@ -844,40 +592,28 @@ open_mock_invocation_frame(void *syscall_handler,
                            uint32_t invoke_flags) noexcept
 {
   if (!syscall_handler) {
-    best_effort_log(
-        [] { error("open_mock_invocation_frame error: no syscall handler!"); });
+    error("open_mock_invocation_frame error: no syscall handler!");
     return make_ffi_result_type<OpenMockInvocationFrameResult>(
         kTestFFIErrorCodeInvalidPointer);
   }
   auto *context = static_cast<SyscallHandlerContext *>(syscall_handler);
 
   Invocation invocation_xdr;
-  try {
-    x23::deserialize(&invocation_xdr,
-                     x23::BufView{invocation.data, invocation.len});
-  } catch (x23::XdrException const &e) {
-    log_error("error deserializing invocation: {}", e);
+  if (auto status =
+          x23::try_deserialize(&invocation_xdr,
+                               x23::BufView{invocation.data, invocation.len});
+      !status) {
+    error("error deserializing invocation: {}", status.error());
     return make_ffi_result_type<OpenMockInvocationFrameResult>(
         kTestFFIErrorCodeDeserializeError);
-  } catch (std::exception const &e) {
-    log_error("unrecoverable: error during open_mock_invocation_frame: {}", e);
-    return make_ffi_result_type<OpenMockInvocationFrameResult>(
-        kTestFFIErrorCodeUnrecoverableError);
   }
 
-  try {
-    auto res =
-        context->start_mock_invocation_frame(invocation_xdr, invoke_flags);
-    if (res.ffi_error_code != kTestFFIErrorCodeNone) {
-      error("failed to start mock invocation frame: {}",
-            std::to_underlying(res.ffi_error_code));
-    }
-    return res;
-  } catch (std::exception const &e) {
-    log_error("unrecoverable: error during start_mock_invocation_frame: {}", e);
-    return make_ffi_result_type<OpenMockInvocationFrameResult>(
-        kTestFFIErrorCodeUnrecoverableError);
+  auto res = context->start_mock_invocation_frame(invocation_xdr, invoke_flags);
+  if (res.ffi_error_code != kTestFFIErrorCodeNone) {
+    error("failed to start mock invocation frame: {}",
+          std::to_underlying(res.ffi_error_code));
   }
+  return res;
 }
 
 ForeignTracedInvokeResult
@@ -885,35 +621,26 @@ finish_mock_invocation_frame(void *syscall_handler,
                              int32_t invoke_error_code) noexcept
 {
   if (!syscall_handler) {
-    best_effort_log([] {
-      error("finish_mock_invocation_frame error: no syscall handler!");
-    });
+    error("finish_mock_invocation_frame error: no syscall handler!");
     return make_ffi_result_type<ForeignTracedInvokeResult>(
         kTestFFIErrorCodeInvalidPointer);
   }
   auto *context = static_cast<SyscallHandlerContext *>(syscall_handler);
 
-  try {
-    return context->finish_mock_invocation_frame(
-        static_cast<InvokeErrorCode>(invoke_error_code));
-  } catch (std::exception const &e) {
-    log_error("unrecoverable: error during finish_mock_invocation_frame: {}",
-              e);
-    return make_ffi_result_type<ForeignTracedInvokeResult>(
-        kTestFFIErrorCodeUnrecoverableError);
-  }
+  return context->finish_mock_invocation_frame(
+      static_cast<InvokeErrorCode>(invoke_error_code));
 }
 
 TestFFIErrorCode
 push_context(void *syscall_handler)
 {
   if (!syscall_handler) {
-    best_effort_log([] { error("push_context error: no syscall handler!"); });
+    error("push_context error: no syscall handler!");
     return kTestFFIErrorCodeInvalidPointer;
   }
   auto *context = static_cast<SyscallHandlerContext *>(syscall_handler);
   if (!context->push_context()) {
-    best_effort_log([] { error("failed to push context"); });
+    error("failed to push context");
     return kTestFFIErrorCodeUnrecoverableError;
   }
   return kTestFFIErrorCodeNone;
@@ -924,17 +651,14 @@ pop_context()
 {
   auto *context = SyscallHandlerContext::get_context();
   if (!context) {
-    best_effort_log([] { error("pop_context error: no context!"); });
+    error("pop_context error: no context!");
     return kTestFFIErrorCodeUnrecoverableError;
   }
   // The thread-local context installed for a running root_invoke() is owned by
   // that call; a mock contract callback must not pop it, or root_invoke()'s
   // own deferred pop would CHECK-fail on the now-empty slot (issue #2510).
   if (context->root_invoke_owns_context()) {
-    best_effort_log([] {
-      error(
-          "pop_context error: context is owned by the running root invocation");
-    });
+    error("pop_context error: context is owned by the running root invocation");
     return kTestFFIErrorCodeUnrecoverableError;
   }
   context->pop_context();
@@ -945,28 +669,17 @@ pop_context()
 // returns whether it was published. This runs past the commit point, so a
 // failure here is a harness failure, which the caller reports on the FFI
 // channel with result_code still carrying the commit decision (issue #2823).
-// One caveat: an allocation failure for emit_events()'s own coroutine frame
-// leaves the events in the frame, and a debug build's destructor then panics
-// on the close that follows.
 [[nodiscard]] bool
 emit_committed_events(SyscallHandlerContext &context) noexcept
 {
-  try {
-    auto events_res = context.to_handler().emit_events(ExecResult::ExecResultOK,
-                                                       ProposedTransaction{})();
-    if (events_res.has_value()) {
-      return true;
-    }
-    best_effort_log([&] {
-      error("try_commit_transaction: transaction committed, but its events "
-            "were not emitted: {}",
-            events_res.error());
-    });
-  } catch (std::exception const &e) {
-    log_error("try_commit_transaction: transaction committed, but emitting "
-              "its events threw: {}",
-              e);
+  auto events_res = context.to_handler().emit_events(ExecResult::ExecResultOK,
+                                                     ProposedTransaction{})();
+  if (events_res.has_value()) {
+    return true;
   }
+  error("try_commit_transaction: transaction committed, but its events "
+        "were not emitted: {}",
+        events_res.error());
   return false;
 }
 
@@ -978,97 +691,83 @@ try_commit_transaction(void *syscall_handler) noexcept
           kTestFFIErrorCodeUnrecoverableError);
 
   if (!syscall_handler) {
-    best_effort_log(
-        [] { error("try_commit_transaction error: no syscall handler!"); });
+    error("try_commit_transaction error: no syscall handler!");
     return make_ffi_result_type<ForeignTryCommitResult>(
         kTestFFIErrorCodeInvalidPointer);
   }
 
   auto *context = static_cast<SyscallHandlerContext *>(syscall_handler);
 
-  // Hoisted before try{} so the catch block can free it if a later step throws.
   FFIDataBuffer serialized_conflict = kNullBuffer;
 
-  try {
-    // Reject a repeat commit (or a commit after a prior abort) on a still-live
-    // handle. Like the abort path, SystemCallHandler::try_commit_transaction()
-    // treats finalization as single-use and asserts
-    // !transaction_committed_or_aborted_, so re-entering it after the
-    // transaction is already terminal would crash assertion-enabled builds
-    // (issue #2518). The last_frame_finished() guard below does not cover this:
-    // it stays satisfied after a successful commit. Consult the wrapper's
-    // terminal flag first.
-    if (context->is_committed_or_aborted()) {
-      error("try_commit_transaction called on an already committed/aborted "
-            "transaction");
-      return kUnrecoverableError;
-    }
-    // try_commit_transaction() requires the root invocation (or, for a mocked
-    // handler, the root mock frame) to have finished first; otherwise the
-    // internal commit path asserts last_frame_.has_value() and aborts. Reject
-    // commit-before-root with a structured FFI error instead (issue #2437).
-    if (!context->to_handler().last_frame_finished()) {
-      error("try_commit_transaction called before root invocation finished");
-      return kUnrecoverableError;
-    }
-    // A prior finish_mock_invocation_frame() may have finalized the root frame
-    // but then failed to hand its result back to the caller (e.g. allocation
-    // failure during FFI serialization). Committing now would commit a result
-    // the caller never received, so reject it (issue #2508).
-    if (context->finish_result_handoff_failed()) {
-      error("try_commit_transaction after a failed finish-result handoff");
-      return kUnrecoverableError;
-    }
-    auto res = context->to_handler().try_commit_transaction()();
-    context->mark_committed_or_aborted();
-
-    // Always serialize the full DbConflictResult (including the None arm) so
-    // the caller gets a well-formed, self-describing value; a wrong
-    // discriminant or a format drift is then visible instead of masquerading as
-    // "no conflict". This is best-effort: a serialization failure degrades to a
-    // null buffer (reserved for "serialization failed", distinct from the None
-    // arm) rather than turning a real commit result into an FFI error.
-    {
-      auto s = serialize_to_ffi_data_buffer(
-          context->to_handler().last_commit_conflict());
-      if (s.has_value()) {
-        serialized_conflict = s.value();
-      }
-      else {
-        best_effort_log([] {
-          error("try_commit_transaction: failed to serialize conflict "
-                "diagnostic");
-        });
-      }
-    }
-
-    // Past the commit point: an emission failure goes on the FFI channel, not
-    // result_code (issue #2823).
-    if (res == ExecResult::ExecResultOK && !emit_committed_events(*context)) {
-      hogd::free_ffi_data_buffer(serialized_conflict);
-      return ForeignTryCommitResult{.result_code = std::to_underlying(res),
-                                    .serialized_conflict = kNullBuffer,
-                                    .ffi_error_code =
-                                        kTestFFIErrorCodeUnrecoverableError};
-    }
-    return ForeignTryCommitResult{.result_code = std::to_underlying(res),
-                                  .serialized_conflict = serialized_conflict};
-  } catch (std::exception const &e) {
-    hogd::free_ffi_data_buffer(serialized_conflict);
-    log_error("error during try_commit_transaction: {}", e);
-    // Backstop: mark the handle terminal so a retry can't re-enter the
-    // single-use core commit and re-push the replay-cache delta (#2595).
-    context->mark_committed_or_aborted();
+  // Reject a repeat commit (or a commit after a prior abort) on a still-live
+  // handle. Like the abort path, SystemCallHandler::try_commit_transaction()
+  // treats finalization as single-use and asserts
+  // !transaction_committed_or_aborted_, so re-entering it after the
+  // transaction is already terminal would crash assertion-enabled builds
+  // (issue #2518). The last_frame_finished() guard below does not cover this:
+  // it stays satisfied after a successful commit. Consult the wrapper's
+  // terminal flag first.
+  if (context->is_committed_or_aborted()) {
+    error("try_commit_transaction called on an already committed/aborted "
+          "transaction");
     return kUnrecoverableError;
   }
+  // try_commit_transaction() requires the root invocation (or, for a mocked
+  // handler, the root mock frame) to have finished first; otherwise the
+  // internal commit path asserts last_frame_.has_value() and aborts. Reject
+  // commit-before-root with a structured FFI error instead (issue #2437).
+  if (!context->to_handler().last_frame_finished()) {
+    error("try_commit_transaction called before root invocation finished");
+    return kUnrecoverableError;
+  }
+  // A prior finish_mock_invocation_frame() may have finalized the root frame
+  // but then failed to hand its result back to the caller (e.g. allocation
+  // failure during FFI serialization). Committing now would commit a result
+  // the caller never received, so reject it (issue #2508).
+  if (context->finish_result_handoff_failed()) {
+    error("try_commit_transaction after a failed finish-result handoff");
+    return kUnrecoverableError;
+  }
+  auto res = context->to_handler().try_commit_transaction()();
+  context->mark_committed_or_aborted();
+
+  // Always serialize the full DbConflictResult (including the None arm) so
+  // the caller gets a well-formed, self-describing value; a wrong
+  // discriminant or a format drift is then visible instead of masquerading as
+  // "no conflict". This is best-effort: a serialization failure degrades to a
+  // null buffer (reserved for "serialization failed", distinct from the None
+  // arm) rather than turning a real commit result into an FFI error.
+  {
+    auto s = serialize_to_ffi_data_buffer(
+        context->to_handler().last_commit_conflict());
+    if (s.has_value()) {
+      serialized_conflict = s.value();
+    }
+    else {
+      error("try_commit_transaction: failed to serialize conflict "
+            "diagnostic");
+    }
+  }
+
+  // Past the commit point: an emission failure goes on the FFI channel, not
+  // result_code (issue #2823).
+  if (res == ExecResult::ExecResultOK && !emit_committed_events(*context)) {
+    hogd::free_ffi_data_buffer(serialized_conflict);
+    return ForeignTryCommitResult{.result_code = std::to_underlying(res),
+                                  .serialized_conflict = kNullBuffer,
+                                  .ffi_error_code =
+                                      kTestFFIErrorCodeUnrecoverableError};
+  }
+  return ForeignTryCommitResult{.result_code = std::to_underlying(res),
+                                .serialized_conflict = serialized_conflict};
 }
 
 TestFFIErrorCode
 abort_transaction(void *syscall_handler) noexcept
 {
   if (!syscall_handler) {
-    best_effort_log(
-        [] { error("abort_transaction error: no syscall handler!"); });
+    error("abort_transaction error: no syscall handler!");
     return kTestFFIErrorCodeInvalidPointer;
   }
   auto *context = static_cast<SyscallHandlerContext *>(syscall_handler);
@@ -1080,10 +779,8 @@ abort_transaction(void *syscall_handler) noexcept
   // returning a structured error (issue #2518). The wrapper already tracks the
   // terminal state for destructor cleanup; consult it here before forwarding.
   if (context->is_committed_or_aborted()) {
-    best_effort_log([] {
-      error("abort_transaction called on an already committed/aborted "
-            "transaction");
-    });
+    error("abort_transaction called on an already committed/aborted "
+          "transaction");
     return kTestFFIErrorCodeUnrecoverableError;
   }
 
@@ -1096,33 +793,21 @@ abort_transaction(void *syscall_handler) noexcept
   // blocks close. Surface a structured error and leave the handler untouched so
   // the caller can finish its frames first.
   if (context->to_handler().is_running()) {
-    best_effort_log([] {
-      error(
-          "abort_transaction called while an invocation frame is still active");
-    });
+    error("abort_transaction called while an invocation frame is still active");
     return kTestFFIErrorCodeUnrecoverableError;
   }
 
-  try {
-    auto res = context->to_handler().abort_transaction()();
-    // SystemCallHandler::abort_transaction() marks its transaction aborted
-    // before issuing the abort RPC, so the context must record the abort even
-    // when the RPC reports or throws an error; otherwise the destructor in
-    // close_syscall_handler() would attempt a second abort.
-    context->mark_committed_or_aborted();
-    if (!res.has_value()) {
-      error("failed to abort transaction: {}", res.error());
-      return kTestFFIErrorCodeUnrecoverableError;
-    }
-    return kTestFFIErrorCodeNone;
-  } catch (std::exception const &e) {
-    // The abort RPC can throw (e.g. an SRPC XdrBadInput/XdrCallFailed on a bad
-    // reply); convert it to a structured error instead of letting it cross the
-    // noexcept FFI boundary and terminate the process (issue #2443).
-    context->mark_committed_or_aborted();
-    log_error("error during abort_transaction: {}", e);
+  auto res = context->to_handler().abort_transaction()();
+  // SystemCallHandler::abort_transaction() marks its transaction aborted
+  // before issuing the abort RPC, so the context must record the abort even
+  // when the RPC reports an error; otherwise the destructor in
+  // close_syscall_handler() would attempt a second abort.
+  context->mark_committed_or_aborted();
+  if (!res.has_value()) {
+    error("failed to abort transaction: {}", res.error());
     return kTestFFIErrorCodeUnrecoverableError;
   }
+  return kTestFFIErrorCodeNone;
 }
 
 GetRv32StackUsageResult
@@ -1138,39 +823,28 @@ get_rv32_stack_usage(void *syscall_handler) noexcept
   }
 #if HOGD_RV32_STACK_USAGE_ENABLED
   auto *context = static_cast<SyscallHandlerContext *>(syscall_handler);
-  try {
-    auto const &records = context->to_handler().rv32_stack_usage();
-    auto buffer =
-        make_new_data_buffer(records.size() * sizeof(FFIRv32StackUsage));
-    if (!buffer.has_value()) {
-      return {.records = kNullBuffer, .ffi_error_code = buffer.error()};
-    }
-    uint8_t *out = buffer.value().data;
-    for (auto const &record : records) {
-      FFIRv32StackUsage entry{};
-      assert(record.address.size() == sizeof(entry.contract_address));
-      std::memcpy(entry.contract_address, record.address.data(),
-                  sizeof(entry.contract_address));
-      entry.method_id = record.method_id;
-      entry.sp_initial = record.sp_initial;
-      entry.sp_min = record.sp_min;
-      std::memcpy(out, &entry, sizeof(entry));
-      out += sizeof(entry);
-    }
-    return {.records = buffer.value(), .ffi_error_code = kTestFFIErrorCodeNone};
-  } catch (std::exception const &e) {
-    log_error("error copying rv32 stack usage records: {}", e);
-    return {.records = kNullBuffer,
-            .ffi_error_code = kTestFFIErrorCodeUnrecoverableError};
+  auto const &records = context->to_handler().rv32_stack_usage();
+  auto buffer =
+      make_new_data_buffer(records.size() * sizeof(FFIRv32StackUsage));
+  uint8_t *out = buffer.data;
+  for (auto const &record : records) {
+    FFIRv32StackUsage entry{};
+    assert(record.address.size() == sizeof(entry.contract_address));
+    std::memcpy(entry.contract_address, record.address.data(),
+                sizeof(entry.contract_address));
+    entry.method_id = record.method_id;
+    entry.sp_initial = record.sp_initial;
+    entry.sp_min = record.sp_min;
+    std::memcpy(out, &entry, sizeof(entry));
+    out += sizeof(entry);
   }
+  return {.records = buffer, .ffi_error_code = kTestFFIErrorCodeNone};
 #else
   // Built without the diagnostic: the entry point exists so consumers link
   // against one API, and it reports no records.
   return {.records = kNullBuffer, .ffi_error_code = kTestFFIErrorCodeNone};
 #endif
 }
-
-constexpr StorageCostModel kCostModel(12000, 1, 5, 5, 1234);
 
 TestFFIErrorCode
 setup_grant_contract_storage_tokens(void *db, const uint8_t *contract_addr,
@@ -1180,31 +854,24 @@ setup_grant_contract_storage_tokens(void *db, const uint8_t *contract_addr,
     return kTestFFIErrorCodeInvalidPointer;
   }
   if (tokens < 0) {
-    best_effort_log([tokens] {
-      error("setup_grant_contract_storage_tokens: tokens must be nonnegative, "
-            "got {}",
-            tokens);
-    });
+    error("setup_grant_contract_storage_tokens: tokens must be nonnegative, "
+          "got {}",
+          tokens);
     return kTestFFIErrorCodeInvalidArgument;
   }
   auto *db_cast = static_cast<DBContext *>(db);
   hogd::ContractAddress addr;
   std::memcpy(addr.data(), contract_addr, addr.size());
 
-  try {
-    // A base-DB put() must not overlap the sync() an advance commits with, so
-    // the write holds a borrow (issue #2727); see DBContext::Borrow.
-    DBContext::Borrow borrow(*db_cast);
-    if (!borrow.held()) {
-      log_lifecycle_transition_refusal("setup_grant_contract_storage_tokens");
-      return kTestFFIErrorCodeUnrecoverableError;
-    }
-    trace("granting {} storage tokens for address {}", tokens, x23::show(addr));
-    db_cast->get_base_db().grant_storage_token(addr, tokens);
-  } catch (std::exception const &e) {
-    log_error("error granting storage tokens: {}", e);
+  // A base-DB put() must not overlap the sync() an advance commits with, so
+  // the write holds a borrow (issue #2727); see DBContext::Borrow.
+  DBContext::Borrow borrow(*db_cast);
+  if (!borrow.held()) {
+    log_lifecycle_transition_refusal("setup_grant_contract_storage_tokens");
     return kTestFFIErrorCodeUnrecoverableError;
   }
+  trace("granting {} storage tokens for address {}", tokens, x23::show(addr));
+  db_cast->get_base_db().grant_storage_token(addr, tokens);
 
   return kTestFFIErrorCodeNone;
 }
@@ -1221,66 +888,54 @@ setup_create_contract(void *context, void *db, uint8_t const *contract_bytes,
   auto *db_cast = static_cast<DBContext *>(db);
 
   Contract contract;
-  try {
-    x23::deserialize(&contract, x23::BufView{contract_bytes, contract_len});
-  } catch (x23::XdrException &e) {
-    log_error("error deserializing contract: {}", e);
+  if (auto status = x23::try_deserialize(&contract, x23::BufView{contract_bytes,
+                                                                 contract_len});
+      !status) {
+    error("error deserializing contract: {}", status.error());
     return kTestFFIErrorCodeDeserializeError;
-  } catch (std::exception const &e) {
-    // Deserializing a well-formed contract still allocates (e.g. resizing the
-    // ContractBlob::data vector), so std::bad_alloc can be thrown here on valid
-    // input. Catch it so it doesn't cross the noexcept FFI boundary (#2490).
-    log_error("unrecoverable: error deserializing contract: {}", e);
+  }
+
+  // make sure the contract has already been registered with the
+  // instantiation context
+  if (contract.contract_type() == ContractType::kMockTest) {
+    if (!((*context_cast)->has_mock_contract(contract.mock_contract_id()))) {
+      error("contract has not been registered with the instantiation context");
+      return kTestFFIErrorCodeCreateNonexistentMockContract;
+    }
+  }
+
+  // write_contract() is a base-DB put(); see DBContext::Borrow (issue #2727).
+  // Taken before verification too, so the config read off the tip below is
+  // not raced by an advance.
+  DBContext::Borrow borrow(*db_cast);
+  if (!borrow.held()) {
+    log_lifecycle_transition_refusal("setup_create_contract");
     return kTestFFIErrorCodeUnrecoverableError;
   }
 
-  try {
-    // make sure the contract has already been registered with the
-    // instantiation context
-    if (contract.contract_type() == ContractType::kMockTest) {
-      if (!((*context_cast)->has_mock_contract(contract.mock_contract_id()))) {
-        error(
-            "contract has not been registered with the instantiation context");
-        return kTestFFIErrorCodeCreateNonexistentMockContract;
-      }
-    }
-
-    // write_contract() is a base-DB put(); see DBContext::Borrow (issue #2727).
-    // Taken before verification too, so the config read off the tip below is
-    // not raced by an advance.
-    DBContext::Borrow borrow(*db_cast);
-    if (!borrow.held()) {
-      log_lifecycle_transition_refusal("setup_create_contract");
+  // Verify runtime-backed contracts before storing: reject contracts that
+  // would fail during instantiation (e.g., an RV32 artifact that cannot be
+  // translated, or an unknown native id).
+  // kMockTest is excluded because it has no production runtime to verify
+  // against (the base context only registers the real runtimes); its
+  // registration is checked above via has_mock_contract().
+  if (contract.contract_type() != ContractType::kMockTest) {
+    // Verify under the bounds this database's chain puts in force, as a
+    // transaction attaching the contract would be: a test environment that
+    // raises or lowers max_rv32_memory_bytes must see that here too.
+    const NetworkConfigParams params(db_cast->get_network_config().v0());
+    auto verify_result = (*context_cast)->verify_contract(contract, params);
+    if (verify_result == InvokeErrorCode::Unrecoverable) {
       return kTestFFIErrorCodeUnrecoverableError;
     }
-
-    // Verify runtime-backed contracts before storing — reject contracts that
-    // would fail during instantiation (e.g., an RV32 artifact that cannot be
-    // translated, or an unknown native id).
-    // kMockTest is excluded because it has no production runtime to verify
-    // against (the base context only registers the real runtimes); its
-    // registration is checked above via has_mock_contract().
-    if (contract.contract_type() != ContractType::kMockTest) {
-      // Verify under the bounds this database's chain puts in force, as a
-      // transaction attaching the contract would be: a test environment that
-      // raises or lowers max_rv32_memory_bytes must see that here too.
-      const NetworkConfigParams params(db_cast->get_network_config().v0());
-      auto verify_result = (*context_cast)->verify_contract(contract, params);
-      if (verify_result == InvokeErrorCode::Unrecoverable) {
-        return kTestFFIErrorCodeUnrecoverableError;
-      }
-      if (verify_result != InvokeErrorCode::None) {
-        return kTestFFIErrorCodeContractVerificationFailed;
-      }
+    if (verify_result != InvokeErrorCode::None) {
+      return kTestFFIErrorCodeContractVerificationFailed;
     }
-
-    auto h = sha256(contract);
-    db_cast->get_base_db().write_contract(h, std::make_shared<Contract>(
-                                                 std::move(contract)));
-  } catch (std::exception const &e) {
-    log_error("error creating contract: {}", e);
-    return kTestFFIErrorCodeUnrecoverableError;
   }
+
+  auto h = sha256(contract);
+  db_cast->get_base_db().write_contract(h, std::make_shared<Contract>(
+                                               std::move(contract)));
   return kTestFFIErrorCodeNone;
 }
 
@@ -1309,35 +964,18 @@ setup_deploy_contract(void *db, const uint8_t *deployment_addr,
 
   auto &dao = db_cast->get_base_db().get_db();
   Contract contract;
-  try {
-    // read_contract_code() copies the stored row out of RAMDB
-    // (make_byte_buffer()
-    // allocates the returned byte buffer, #2765) and x23::deserialize() resizes
-    // the opaque-vector destination (#2642/#2766); both can throw
-    // std::bad_alloc on a valid stored contract. setup_deploy_contract() is
-    // noexcept, so wrap the read and decode in one exception-translation
-    // boundary -- mirroring setup_create_contract() -- rather than letting an
-    // allocation failure cross the noexcept boundary and terminate an honest
-    // caller.
-    auto res = dao.read_contract_code(h);
-    if (!res) {
-      // best_effort_log keeps the not-found diagnostic non-throwing so it still
-      // returns the structured missing-contract code (#2584, same pattern as
-      // #2559) even under memory pressure.
-      best_effort_log([] {
-        error("Attempt to deploy contract that has not been created in the "
-              "database");
-      });
-      return kTestFFIErrorCodeDeployNonexistentContract;
-    }
-    x23::deserialize(&contract,
-                     x23::BufView{res.value().data(), res.value().size()});
-  } catch (x23::XdrException &e) {
-    log_error("unrecoverable: error deserializing contract from db: {}", e);
-    return kTestFFIErrorCodeUnrecoverableError;
-  } catch (std::exception const &e) {
-    log_error("unrecoverable: error reading/deserializing stored contract: {}",
-              e);
+  auto res = dao.read_contract_code(h);
+  if (!res) {
+    error("Attempt to deploy contract that has not been created in the "
+          "database");
+    return kTestFFIErrorCodeDeployNonexistentContract;
+  }
+  if (auto status =
+          x23::try_deserialize(&contract, x23::BufView{res.value().data(),
+                                                       res.value().size()});
+      !status) {
+    error("unrecoverable: error deserializing contract from db: {}",
+          status.error());
     return kTestFFIErrorCodeUnrecoverableError;
   }
 
@@ -1350,28 +988,15 @@ setup_deploy_contract(void *db, const uint8_t *deployment_addr,
   // returning a structured error (#3592). Every native id currently defined is
   // banned, so rejecting the type is sufficient.
   if (contract.contract_type() == ContractType::kNative) {
-    best_effort_log([] {
-      error("Attempt to deploy a native precompile contract, which is "
-            "installed at genesis and cannot be redeployed");
-    });
+    error("Attempt to deploy a native precompile contract, which is "
+          "installed at genesis and cannot be redeployed");
     return kTestFFIErrorCodeInvalidArgument;
   }
 
-  try {
-    // write_deployment() throws (e.g. std::runtime_error) when the underlying
-    // metadata write fails, such as RAMDB kNoMemory. Convert that to a
-    // structured error instead of letting it cross the noexcept FFI boundary
-    // and terminate the process (issue #2480).
-    db_cast->get_base_db().write_deployment(
-        addr,
-        DeployedContractHash{.hash = h,
-                             .contract_size = contract_size,
-                             .contract_type = contract.contract_type()},
-        &kCostModel);
-  } catch (std::exception const &e) {
-    log_error("error writing contract deployment: {}", e);
-    return kTestFFIErrorCodeUnrecoverableError;
-  }
+  db_cast->get_base_db().write_deployment(
+      addr, DeployedContractHash{.hash = h,
+                                 .contract_size = contract_size,
+                                 .contract_type = contract.contract_type()});
 
   return kTestFFIErrorCodeNone;
 }
@@ -1389,23 +1014,17 @@ deserialize_signed_transaction(FFISerializedSignedTransaction signed_tx,
     return std::nullopt;
   }
 
-  try {
-    SignedTransaction stx;
-    x23::deserialize(&stx, x23::BufView{signed_tx.data, signed_tx.len});
-    return stx;
-  } catch (x23::XdrException const &e) {
-    log_error("error deserializing signed transaction: {}", e);
+  SignedTransaction stx;
+  if (auto status = x23::try_deserialize(&stx, x23::BufView{signed_tx.data,
+                                                            signed_tx.len});
+      !status) {
+    error("error deserializing signed transaction: {}", status.error());
     if (error_out) {
       *error_out = make_ffi_result_type<T>(kTestFFIErrorCodeDeserializeError);
     }
     return std::nullopt;
-  } catch (std::exception const &e) {
-    log_error("unexpected error deserializing signed transaction: {}", e);
-    if (error_out) {
-      *error_out = make_ffi_result_type<T>(kTestFFIErrorCodeUnrecoverableError);
-    }
-    return std::nullopt;
   }
+  return stx;
 }
 
 VerifyAuthResult
@@ -1424,48 +1043,43 @@ verify_signed_transaction_auth_impl(
   }
   const SignedTransaction &stx = *stx_opt;
 
-  try {
-    // A null, empty buffer represents an address with no registered auth data.
-    // Pubkey claims require this state; source-address claims require a
-    // serialized AddressAuthData value.
-    if (!source_auth_data.data && source_auth_data.len != 0) {
-      return kNullptrError;
-    }
-
-    static_assert(sizeof(NetworkHash) == 32);
-    if (serialized_network_hash == nullptr) {
-      return kNullptrError;
-    }
-    NetworkHash network_hash{};
-    std::memcpy(network_hash.data(), serialized_network_hash,
-                network_hash.size());
-
-    std::optional<AddressAuthData> source_data;
-    if (source_auth_data.data) {
-      source_data.emplace();
-      x23::deserialize(&*source_data, x23::BufView{source_auth_data.data,
-                                                   source_auth_data.len});
-    }
-
-    // Perform the appropriate level of verification
-    AuthVerifyStatus<void> result =
-        verify_auth(stx, source_data ? &*source_data : nullptr, network_hash);
-
-    if (result.has_value()) {
-      return {.auth_error_code = 0, .ffi_error_code = kTestFFIErrorCodeNone};
-    }
-    return {.auth_error_code = std::to_underlying(result.error().code()),
-            .ffi_error_code = kTestFFIErrorCodeNone};
-
-  } catch (x23::XdrException const &e) {
-    log_error("error deserializing auth data: {}", e);
-    return make_ffi_result_type<VerifyAuthResult>(
-        kTestFFIErrorCodeDeserializeError);
-  } catch (std::exception const &e) {
-    log_error("error during verify_signed_transaction_auth: {}", e);
-    return make_ffi_result_type<VerifyAuthResult>(
-        kTestFFIErrorCodeUnrecoverableError);
+  // A null, empty buffer represents an address with no registered auth data.
+  // Pubkey claims require this state; source-address claims require a
+  // serialized AddressAuthData value.
+  if (!source_auth_data.data && source_auth_data.len != 0) {
+    return kNullptrError;
   }
+
+  static_assert(sizeof(NetworkHash) == 32);
+  if (serialized_network_hash == nullptr) {
+    return kNullptrError;
+  }
+  NetworkHash network_hash{};
+  std::memcpy(network_hash.data(), serialized_network_hash,
+              network_hash.size());
+
+  std::optional<AddressAuthData> source_data;
+  if (source_auth_data.data) {
+    source_data.emplace();
+    if (auto status = x23::try_deserialize(&*source_data,
+                                           x23::BufView{source_auth_data.data,
+                                                        source_auth_data.len});
+        !status) {
+      error("error deserializing auth data: {}", status.error());
+      return make_ffi_result_type<VerifyAuthResult>(
+          kTestFFIErrorCodeDeserializeError);
+    }
+  }
+
+  // Perform the appropriate level of verification
+  AuthVerifyStatus<void> result =
+      verify_auth(stx, source_data ? &*source_data : nullptr, network_hash);
+
+  if (result.has_value()) {
+    return {.auth_error_code = 0, .ffi_error_code = kTestFFIErrorCodeNone};
+  }
+  return {.auth_error_code = std::to_underlying(result.error().code()),
+          .ffi_error_code = kTestFFIErrorCodeNone};
 }
 
 VerifyAuthResultFromDBResult
@@ -1489,18 +1103,11 @@ verify_signed_transaction_auth_from_db_impl(
     return kNullptrError;
   }
 
-  try {
-    auto *db_context = reinterpret_cast<DBContext *>(db);
+  auto *db_context = reinterpret_cast<DBContext *>(db);
 
-    auto err_code = db_context->run_auth_checks(stx);
-    return {.auth_error_code = std::to_underlying(err_code),
-            .ffi_error_code = kTestFFIErrorCodeNone};
-
-  } catch (std::exception const &e) {
-    log_error("error during verify_signed_transaction_auth_from_db: {}", e);
-    return make_ffi_result_type<VerifyAuthResultFromDBResult>(
-        kTestFFIErrorCodeUnrecoverableError);
-  }
+  auto err_code = db_context->run_auth_checks(stx);
+  return {.auth_error_code = std::to_underlying(err_code),
+          .ffi_error_code = kTestFFIErrorCodeNone};
 }
 
 VerifyContractResult
@@ -1513,38 +1120,34 @@ do_verify_contract_impl(void *context, const uint8_t *contract_bytes,
                                     kTestFFIErrorCodeInvalidPointer};
   }
 
-  try {
-    auto *rc_ptr = static_cast<std::shared_ptr<MockRuntimeContext> *>(context);
-    CHECK(*rc_ptr != nullptr);
-    auto *rc = rc_ptr->get();
+  auto *rc_ptr = static_cast<std::shared_ptr<MockRuntimeContext> *>(context);
+  CHECK(*rc_ptr != nullptr);
+  auto *rc = rc_ptr->get();
 
-    Contract contract;
-    x23::deserialize(&contract, x23::BufView{contract_bytes, contract_len});
-
-    // No database is in hand here, so the protocol defaults stand in for a
-    // chain's configuration; setup_create_contract verifies under the
-    // database's own.
-    auto result = rc->verify_contract(contract, NetworkConfigParams{});
-    if (result == InvokeErrorCode::Unrecoverable) {
-      return VerifyContractResult{.success = 0,
-                                  .ffi_error_code =
-                                      kTestFFIErrorCodeUnrecoverableError};
-    }
-    return VerifyContractResult{.success = result == InvokeErrorCode::None
-                                               ? static_cast<uint8_t>(1)
-                                               : static_cast<uint8_t>(0),
-                                .ffi_error_code = kTestFFIErrorCodeNone};
-  } catch (x23::XdrException const &e) {
-    log_error("error deserializing contract in do_verify_contract: {}", e);
+  Contract contract;
+  if (auto status = x23::try_deserialize(&contract, x23::BufView{contract_bytes,
+                                                                 contract_len});
+      !status) {
+    error("error deserializing contract in do_verify_contract: {}",
+          status.error());
     return VerifyContractResult{.success = 0,
                                 .ffi_error_code =
                                     kTestFFIErrorCodeDeserializeError};
-  } catch (std::exception const &e) {
-    log_error("error in do_verify_contract: {}", e);
+  }
+
+  // No database is in hand here, so the protocol defaults stand in for a
+  // chain's configuration; setup_create_contract verifies under the
+  // database's own.
+  auto result = rc->verify_contract(contract, NetworkConfigParams{});
+  if (result == InvokeErrorCode::Unrecoverable) {
     return VerifyContractResult{.success = 0,
                                 .ffi_error_code =
                                     kTestFFIErrorCodeUnrecoverableError};
   }
+  return VerifyContractResult{.success = result == InvokeErrorCode::None
+                                             ? static_cast<uint8_t>(1)
+                                             : static_cast<uint8_t>(0),
+                              .ffi_error_code = kTestFFIErrorCodeNone};
 }
 
 } // namespace
@@ -1914,12 +1517,7 @@ mock_syscall_entrypoint(int32_t syscall, uint64_t arg1, uint64_t arg2,
       "FFI (start): mock_syscall_entrypoint(syscall={}, arg1={}, arg2={}, "
       "arg3={}, arg4={}, arg5={}, arg6={}, arg7={})",
       syscall, arg1, arg2, arg3, arg4, arg5, arg6, arg7);
-  // First-use init can fail (allocation failure); translate it into an
-  // unrecoverable host-function result rather than letting it escape this C ABI
-  // boundary. lazy_init() reports the failure to stderr.
-  if (!hogd::lazy_init()) {
-    return hogd::unrecoverable_error();
-  }
+  hogd::lazy_init();
   auto result = hogd::mock_syscall_entrypoint(syscall, arg1, arg2, arg3, arg4,
                                               arg5, arg6, arg7);
   hogd::do_ffi_trace("FFI (end): mock_syscall_entrypoint(syscall={}) -> {}",
@@ -1948,15 +1546,7 @@ verify_signed_transaction_auth(FFISerializedSignedTransaction signed_tx,
   // Install a logger before entering auth verification: an invalid signature
   // logs a debug-build trace() that would otherwise dereference a null logger
   // when this is the first test_ffi call in the process (issue #2464).
-  // First-use init can fail (allocation failure); translate it into a
-  // structured error rather than letting it escape this C ABI boundary, which
-  // runs before the impl's catch boundary (issue #2514). lazy_init() reports
-  // the failure to stderr.
-  if (!hogd::lazy_init()) {
-    return VerifyAuthResult{.auth_error_code = 0,
-                            .ffi_error_code =
-                                kTestFFIErrorCodeUnrecoverableError};
-  }
+  hogd::lazy_init();
   auto result =
       hogd::verify_signed_transaction_auth_impl(signed_tx, source_auth_data,
                                                 serialized_network_hash);
@@ -2008,7 +1598,7 @@ free_ffi_data_buffer(struct FFIDataBuffer buffer)
 {
   hogd::do_ffi_trace("FFI (start): free_ffi_data_buffer(buffer={})", buffer);
   auto result = hogd::free_ffi_data_buffer(buffer);
-  // Log pointer address and length only — buffer.data has been freed, so the
+  // Log pointer address and length only: buffer.data has been freed, so the
   // FFIDataBuffer formatter must not dereference it.
   hogd::do_ffi_trace(
       "FFI (end): free_ffi_data_buffer(data=<freed>, len={}) -> {}", buffer.len,

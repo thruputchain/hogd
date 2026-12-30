@@ -4,10 +4,27 @@
 #include <filesystem>
 #include <string>
 #include <system_error>
+#include <thread>
 
 #include "hogd/base/log.h"
 
 namespace hogd {
+
+// Polls [predicate] every millisecond until it is true or [timeout] passes.
+// Returns its last value.
+template<typename Predicate>
+bool
+wait_for_condition(Predicate &&predicate, std::chrono::milliseconds timeout)
+{
+  const auto deadline = std::chrono::steady_clock::now() + timeout;
+  while (!predicate()) {
+    if (std::chrono::steady_clock::now() >= deadline) {
+      return false;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  return true;
+}
 
 class TmpDir {
 public:

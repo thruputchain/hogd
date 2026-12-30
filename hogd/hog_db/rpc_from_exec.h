@@ -4,7 +4,6 @@
 #include <cassert>
 #include <cstddef>
 #include <cstring>
-#include <exception>
 #include <sys/socket.h>
 #include <type_traits>
 
@@ -55,14 +54,11 @@ public:
   BorrowedQueueEntryReply &operator=(BorrowedQueueEntryReply &&) = delete;
   BorrowedQueueEntryReply &operator=(const BorrowedQueueEntryReply &) = delete;
 
+  // NOLINTNEXTLINE(bugprone-exception-escape)
   ~BorrowedQueueEntryReply()
   {
-    try {
-      if (btx_ && btx_->release_reference()) {
-        ctx_->remove_shutdown_block_tx(block_);
-      }
-    } catch (...) {
-      std::terminate();
+    if (btx_ && btx_->release_reference()) {
+      ctx_->remove_shutdown_block_tx(block_);
     }
   }
 
@@ -135,9 +131,11 @@ public:
   RPCError commit_transaction(BlockID block, TransactionID tx,
                               NewContractBatch new_contracts);
   RPCError abort_transaction(BlockID block, TransactionID tx);
+  // [root] marks the root commit's push, the only one that may take the
+  // last savepoint.
   TryPushSubtransactionResult
   try_push_new_subtransaction(BlockID block, TransactionID tx,
-                              StorageDeltaBatch batch);
+                              StorageDeltaBatch batch, bool root);
   RPCError pop_subtransactions(BlockID block, TransactionID tx,
                                uint32_t popcount);
 

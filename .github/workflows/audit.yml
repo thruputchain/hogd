@@ -1,0 +1,29 @@
+# Catch advisories filed against dependencies since we last pushed.
+# Written by habitrail (`habitrail rust policy --fix`).
+name: Rust dependency audit
+
+on:
+  schedule:
+    - cron: '0 8 * * *' # daily at 08:00 UTC
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    name: Dependency audit
+    permissions:
+      contents: read
+      issues: write
+    uses: thruputchain/actions/.github/workflows/rust-audit.yml@334358a82e2460e601b6e2734b7f42dc55dbe482
+    with:
+      # hogd/rust's deny.toml applies to both workspaces, and each
+      # workspace's .cargo/cooldown*.toml to its own cooldown check.
+      working-directory: hogd/rust
+      manifest-paths: ../../built_contracts/Cargo.toml
+      # built_contracts' manifest uses cargo-features, so cargo must be
+      # nightly. Keep in sync with built_contracts/rust-toolchain.toml.
+      toolchain: nightly-2026-05-01
+      # built_contracts has workspace members in this submodule.
+      submodules: built_contracts/integration_test_contracts

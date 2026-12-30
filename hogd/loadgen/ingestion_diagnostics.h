@@ -82,9 +82,10 @@ public:
   }
   ~IngestionInterval()
   {
-    if (enabled_)
+    if (enabled_) {
       info("INGESTION_INTERVAL phase={} start_ns={} end_ns={} unix_start_ns={}",
            phase_, start_, now(), unix_start_);
+    }
   }
 
 private:

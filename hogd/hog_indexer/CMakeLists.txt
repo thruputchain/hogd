@@ -4,9 +4,14 @@ add_library(hog_indexer STATIC
     event_cursor.cc
     key_format.cc
     pull_controller.cc
+    rocks_db.cc
     status.cc
     topic_layout.cc
 )
+
+# These include rocksdb/db.h; see rocks_db.h.
+set_source_files_properties(rocks_db.cc rocks_db_test_support.cc
+    PROPERTIES COMPILE_OPTIONS -fexceptions)
 
 target_link_libraries(hog_indexer PUBLIC
     rocksdb
@@ -24,6 +29,7 @@ add_executable(hog_indexer_test
     event_cursor_test.cc
     key_format_test.cc
     pull_controller_test.cc
+    rocks_db_test_support.cc
     strict_ingest_test.cc
     topic_layout_test.cc
 )
@@ -53,6 +59,15 @@ if(BUILD_BENCHMARKS)
     )
 
     set_property(TARGET hog_indexer_bench PROPERTY INTERPROCEDURAL_OPTIMIZATION True)
+
+    add_executable(hog_indexer_strict_apply_bench
+        strict_apply_bench.cc
+    )
+
+    target_link_libraries(hog_indexer_strict_apply_bench
+        hog_indexer
+        hogd
+    )
 endif()
 
 add_executable(

@@ -14,8 +14,8 @@
 #include "built_contracts/tx_context_test.h"
 #include "hogd/base/network_config_params.h"
 #include "hogd/crypto/crypto.h"
+#include "hogd/hog_exec/components/contract_trait.h"
 #include "hogd/hog_exec/precompiles/context.h"
-#include "hogd/hog_exec/runtime/contract_trait.h"
 #include "hogd/hog_exec/runtime/contract_trait_client.h"
 #include "hogd/hog_exec/runtime/native_contract_test_framework.h"
 #include "hogd/hog_exec/runtime/runtime.h"
@@ -31,12 +31,6 @@ namespace hogd {
 // NOLINTNEXTLINE(misc-use-internal-linkage)
 class TxContextTests : public ::testing::Test,
                        public NativeContractTestFramework {
-public:
-  TxContextTests()
-    : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal)
-  {}
-
 protected:
   using tx_context_test_meta =
       ContractTraitMeta<tx_context_test::TxContextTest>;

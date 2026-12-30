@@ -6,8 +6,8 @@
 #include "hogd/base/network_config_params.h"
 #include "hogd/base/types.h"
 #include "hogd/hog_exec/common/status.h"
+#include "hogd/hog_exec/components/contract_trait.h"
 #include "hogd/hog_exec/components/execution_mode.h"
-#include "hogd/hog_exec/runtime/contract_trait.h"
 #include "hogd/hog_exec/runtime/gas_cost_table.h"
 #include "hogd/hog_exec/runtime/syscall_handler.h"
 #include "hogd/test_ffi/db_context_wrapper.h"
@@ -31,6 +31,22 @@
 #include <vector>
 
 namespace hogd {
+
+template<typename Items>
+std::expected<void, TestFFIErrorCode>
+SyscallHandlerContext::serialize_unless_empty(Items const &items,
+                                              FFIDataBuffer &out) noexcept
+{
+  if (items.empty()) {
+    return {};
+  }
+  auto s = serialize_to_ffi_data_buffer(items);
+  if (!s.has_value()) {
+    return std::unexpected(s.error());
+  }
+  out = s.value();
+  return {};
+}
 
 // One definition for the whole program; see the declaration for why it is not
 // inline in the header.
@@ -56,7 +72,8 @@ SyscallHandlerContext::SyscallHandlerContext(
     runtime_context_owner_(std::move(context)),
     handler_(*this, db.get_snapshot(), db.get_new_db_proxy(identifier_),
              db.get_new_event_server_proxy(identifier_), ProposalModeCtor{},
-             *runtime_context_owner_, auth_claim, source_tx_hash),
+             *runtime_context_owner_, auth_claim, source_tx_hash,
+             db.block_execution_context().block_timepoint),
     is_mocked_handler_(true)
 {}
 
@@ -79,11 +96,12 @@ SyscallHandlerContext::root_invoke(bool enable_tracing)
 
   // root_invoke() is one-shot: a successful first call consumes
   // root_invocation_ and finishes the root frame (last_frame_finished()). A
-  // first call that threw during pre-frame setup also consumes root_invocation_
-  // but leaves last_frame_finished() false, so root_invoke_attempted_ catches
-  // that retry too. Either way a second call would hit the internal
-  // CHECK(root_invocation_.has_value()) and abort the process, so reject it
-  // with a structured FFI error instead (issues #2435, #2643).
+  // first call that failed during pre-frame setup also consumes
+  // root_invocation_ but leaves last_frame_finished() false, so
+  // root_invoke_attempted_ catches that retry too. Either way a second call
+  // would hit the internal CHECK(root_invocation_.has_value()) and abort the
+  // process, so reject it with a structured FFI error instead (issues #2435,
+  // #2643).
   if (to_handler().last_frame_finished() || root_invoke_attempted_) {
     error("root_invoke called more than once on the same handler");
     return kMakeFFIError(kTestFFIErrorCodeUnrecoverableError);
@@ -106,16 +124,14 @@ SyscallHandlerContext::root_invoke(bool enable_tracing)
   // root_invoke() from a mock contract callback runs while the outer root frame
   // is still active, so applying tracing before push_context() would trip that
   // assert ahead of the structured reentry rejection that push_context() (and
-  // the root_invoke_attempted_ guard above) provide (issues #2601, #2705). The
-  // Defer above is already installed, so a throwing enable_tracing() still pops
-  // the context.
+  // the root_invoke_attempted_ guard above) provide (issues #2601, #2705).
   if (enable_tracing) {
     to_handler().enable_tracing();
   }
 
   // Mark the attempt before entering the core call: root_invocation_ is
   // consumed early in SystemCallHandler::root_invoke(), so even a pre-frame
-  // throw must block a later retry (issue #2643).
+  // error must block a later retry (issue #2643).
   root_invoke_attempted_ = true;
   auto res = to_handler().root_invoke()();
 
@@ -133,11 +149,8 @@ SyscallHandlerContext::root_invoke(bool enable_tracing)
     // If we then fail to hand the finalized result back to the caller, it was
     // never received; poison the handler so try_commit_transaction() refuses to
     // commit a hidden result (issue #2508), mirroring
-    // finish_mock_invocation_frame(). The poison runs through this scope-exit
-    // guard rather than only at the structured-error return sites so it also
-    // fires when a by-value copy throws -- get_most_recent_frame_output() (the
-    // root output) or copy_last_frame_events() (the root event vector, #2699)
-    // -- not just on serialize_to_ffi_data_buffer() errors. root_invoke()
+    // finish_mock_invocation_frame(). This scope-exit guard covers every
+    // structured-error return below. root_invoke()
     // always finalizes before returning (finalize_after_root_frame owns
     // last_frame_finished_), so a completed root_invoke() always leaves a
     // finalized result to hide -- no gate on last_frame_finished() is needed.
@@ -166,12 +179,14 @@ SyscallHandlerContext::root_invoke(bool enable_tracing)
     // free the already-allocated buffers on those error paths.
     FFIDataBuffer serialized_trace = kNullBuffer;
     FFIDataBuffer serialized_events = kNullBuffer;
+    FFIDataBuffer serialized_outbound_messages = kNullBuffer;
     bool buffers_handed_off = false;
     x23::Defer free_buffers_on_error([&]() {
       if (!buffers_handed_off) {
         hogd::free_ffi_data_buffer(*serialized_output);
         hogd::free_ffi_data_buffer(serialized_trace);
         hogd::free_ffi_data_buffer(serialized_events);
+        hogd::free_ffi_data_buffer(serialized_outbound_messages);
       }
     });
 
@@ -184,17 +199,19 @@ SyscallHandlerContext::root_invoke(bool enable_tracing)
       serialized_trace = s.value();
     }
 
-    // Only return events when the invocation succeeded and the root frame
+    // Only return emissions when the invocation succeeded and the root frame
     // returned normally (not aborted/faulted).
     if (res.result_.has_value() && root_invocation_output.status_code() ==
                                        InvocationFrameStatusCode::Return) {
-      auto frame_events = to_handler().copy_last_frame_events();
-      if (!frame_events.empty()) {
-        auto s = serialize_to_ffi_data_buffer(frame_events);
-        if (!s.has_value()) {
-          return serialization_handoff_failure(s.error());
-        }
-        serialized_events = s.value();
+      auto emissions = to_handler().copy_last_frame_emissions();
+      if (auto s = serialize_unless_empty(emissions.events, serialized_events);
+          !s.has_value()) {
+        return serialization_handoff_failure(s.error());
+      }
+      if (auto s = serialize_unless_empty(emissions.outbound_messages,
+                                          serialized_outbound_messages);
+          !s.has_value()) {
+        return serialization_handoff_failure(s.error());
       }
     }
 
@@ -205,6 +222,7 @@ SyscallHandlerContext::root_invoke(bool enable_tracing)
         .gas_consumed = res.gas_consumed_,
         .serialized_trace = serialized_trace,
         .serialized_events = serialized_events,
+        .serialized_outbound_messages = serialized_outbound_messages,
         .ffi_error_code = kTestFFIErrorCodeNone,
     };
   }
@@ -268,14 +286,12 @@ SyscallHandlerContext::start_mock_invocation_frame(Invocation const &invocation,
     current_gas = gas_runtime->gas_remaining();
   }
 
-  // Every exit owes the parent's synthetic kInvoke a finish_syscall_trace();
-  // throwing ones used to skip it, leaving the parent to serialize a child
-  // Invoke that never opened a frame (#2747). Self-disarming because finishing
-  // twice trips the sentinel CHECK and aborts (#2948).
+  // A refusal owes the parent's synthetic kInvoke a finish_syscall_trace();
+  // otherwise the parent serializes a child Invoke that never opened a frame
+  // (#2747).
   bool syscall_trace_pending = false;
   auto finish_pending_trace = [&](HostFnStatus<SyscallErrorCode> status) {
     if (syscall_trace_pending) {
-      syscall_trace_pending = false;
       // No child frame ran, but production still charges the crossing: a
       // refused Invoke reached the handler through syscall_entry() like any
       // other. A caller left short by that charge goes out of gas, which
@@ -294,16 +310,6 @@ SyscallHandlerContext::start_mock_invocation_frame(Invocation const &invocation,
       to_handler().finish_syscall_trace(status, gas_remaining);
     }
   };
-  // try/catch: this runs during unwinding, where an escaping throw terminates.
-  x23::Defer complete_trace_on_unwind([&]() {
-    try {
-      finish_pending_trace(HostFnError{HostFnErrorCode::Unrecoverable});
-    } catch (std::exception const &e) {
-      report_dropped_log(e.what());
-    } catch (...) {
-      report_dropped_log("non-std exception completing mock kInvoke trace");
-    }
-  });
 
   if (to_handler().is_running()) {
     to_handler().start_syscall_trace(SyscallNo::kInvoke, current_gas);
@@ -364,8 +370,7 @@ SyscallHandlerContext::start_mock_invocation_frame(Invocation const &invocation,
   // until the API below can pass tokens. Only locals have been computed by this
   // point, so a refusal pushes no frame and the caller owes no finish; the
   // caller's synthetic kInvoke is traced with production's syscall error and
-  // charged only the crossing, matching a refused kInvoke. Closed before the
-  // error() log, which can throw.
+  // charged only the crossing, matching a refused kInvoke.
   auto admitted =
       to_handler().validate_new_invocation(invocation.invoked_address,
                                            frame_flags, ValidatedAuthTokens{});
@@ -382,59 +387,19 @@ SyscallHandlerContext::start_mock_invocation_frame(Invocation const &invocation,
   // frames.
   //
   // start_frame() pushes a frame onto the handler's invocation stack. The
-  // trace-stack and mock-runtime bookkeeping that pairs with it must not be
-  // able to throw afterward, or the handler would be left with an active frame
-  // that has no backing mock runtime and can be neither finished nor closed
-  // (issue #2507). Perform the throwing allocations -- the clamped Invocation
-  // copy above, the EmptyRuntime, and the two stacks' capacity -- before
-  // start_frame() so the publish step below is non-throwing.
+  // trace stack and the mock-runtime stack each need the entry that pairs with
+  // it (issue #2507).
   auto mock_runtime = std::make_unique<EmptyRuntime>(frame_invocation);
-  invocation_frame_trace_stack_.reserve(invocation_frame_trace_stack_.size() +
-                                        1);
-  mock_runtime_stack_.reserve(mock_runtime_stack_.size() + 1);
-
-  // Moved, never copied: start_frame() takes the Invocation by value and the
-  // copy would allocate its Calldata again after the throwing-allocation window
-  // closed above.
   auto stashed_parent_trace =
       to_handler().start_frame(std::move(frame_invocation), frame_flags,
                                ValidatedAuthTokens{});
-  if (!stashed_parent_trace.has_value()) {
-    // Child frame admission failed under memory pressure. start_frame() rolled
-    // back, so the handler has no new frame; skip publishing the mock-runtime
-    // and trace bookkeeping (which would otherwise leave an active frame with
-    // no backing mock runtime, #2507) and surface an unrecoverable FFI error
-    // (#3058). The reserved capacity and unreleased mock_runtime above are
-    // harmless.
-    // The parent is still running; close its kInvoke the way production does,
-    // via to_host_fn_error() with no gas consumed.
-    finish_pending_trace(stashed_parent_trace.error().to_host_fn_error());
-    error("unrecoverable: frame admission allocation failed in "
-          "start_mock_invocation_frame");
-    return kMakeFrameOpenError(kTestFFIErrorCodeUnrecoverableError);
-  }
-
-  // finish_mock_invocation_frame() owns the record now. Must disarm: the
-  // child's trace is active from here, and finishing against its empty
-  // system_calls trips a CHECK.
-  syscall_trace_pending = false;
 
   // Push exactly one slot per mock frame so this stack stays in lockstep with
   // the handler's invocation-frame depth, and finish_mock_invocation_frame()
   // restores only the trace the finishing frame actually stashed. The slot may
-  // be null: the root frame has no parent trace to stash, and a best-effort
-  // trace drop (start_syscall_trace()/start_frame() clearing the active trace
-  // after an allocation failure, #2644/#2473) leaves start_frame() with nothing
-  // to hand back. Pushing conditionally would let a deeper untraced frame's
-  // finish pop and restore an ancestor's saved trace one frame too early, so a
-  // later finish re-finalizes the same Invoke syscall record and aborts on the
-  // gas_remaining_at_end guard in finish_syscall_trace() (#2948). The null
-  // placeholder is harmless — finish_frame() already tolerates a null stashed
-  // parent trace.
-  invocation_frame_trace_stack_.push_back(
-      std::move(stashed_parent_trace).value());
+  // be null when tracing is disabled or the frame has no parent.
+  invocation_frame_trace_stack_.push_back(std::move(stashed_parent_trace));
 
-  // Capacity was reserved above, so this push_back cannot reallocate or throw.
   push_mock_runtime(mock_runtime.release());
   return kMakeFrameOpenError(kTestFFIErrorCodeNone);
 }
@@ -483,17 +448,9 @@ SyscallHandlerContext::finish_mock_invocation_frame(
                                        ? InvokeStatus<void>{}
                                        : InvokeError{invoke_error_code};
 
-  // Snapshot events from the frame about to finish BEFORE mutating any wrapper
-  // state. copy_active_frame_events() returns the active frame's event vector
-  // by value and allocates when the frame has events, so it can throw on
-  // allocation failure. Taking the snapshot first keeps this finish
-  // failure-atomic: a throw here leaves the mock runtime stack and active
-  // invocation frame paired, so the caller can retry, instead of popping the
-  // mock runtime out from under a still-running handler frame (which left
-  // can_be_closed() lying about an empty stack while is_running() stayed true —
-  // issue #2658). finish_frame() below merges these into the parent (success)
-  // or discards them (failure).
-  auto frame_events = to_handler().copy_active_frame_events();
+  // Snapshot emissions from the frame about to finish. finish_frame() below
+  // merges these into the parent (success) or discards them (failure).
+  auto frame_emissions = to_handler().copy_active_frame_emissions();
 
   auto *runtime = pop_mock_runtime();
   CHECK(runtime != nullptr);
@@ -530,7 +487,7 @@ SyscallHandlerContext::finish_mock_invocation_frame(
   // start_mock_invocation_frame() pushes one slot per mock frame, so this stack
   // is in lockstep with the frames the harness still owes a finish (the same
   // frames mock_runtime_stack_ tracks, already checked non-empty above).
-  // Popping exactly one slot here restores the trace this frame stashed — never
+  // Popping exactly one slot here restores the trace this frame stashed, never
   // an ancestor's (#2948). The empty check stays as defensive
   // belt-and-suspenders.
   std::unique_ptr<InvocationFrameTrace> stashed_parent_trace = nullptr;
@@ -629,15 +586,11 @@ SyscallHandlerContext::finish_mock_invocation_frame(
   // The frame has been committed: finish_frame() merged a successful child into
   // its parent, and (for the root frame) finalize_after_root_frame() above made
   // the root result committable. From here until the result buffers are
-  // handed back to the caller, ANY failure -- a structured serialization error
-  // OR a thrown copy/allocation failure -- means the caller never received the
-  // result it was told to expect, so the handler must be poisoned and
-  // try_commit_transaction() must refuse to commit it.
+  // handed back to the caller, a serialization error means the caller never
+  // received the result it was told to expect, so the handler must be poisoned
+  // and try_commit_transaction() must refuse to commit it.
   //
-  // The poison runs through this scope-exit guard rather than only at the
-  // structured-error return sites so it also fires when a by-value copy throws,
-  // e.g. get_most_recent_frame_output() copying a nonempty ReturnBuffer
-  // (#2730). It is unconditional -- not gated on last_frame_finished() -- so it
+  // The poison is unconditional -- not gated on last_frame_finished() -- so it
   // also covers non-root frames, whose child output finish_frame() already
   // merged into the parent before this point; a non-root handoff failure must
   // block the later parent commit too (#2768), mirroring the root case (#2508).
@@ -666,12 +619,14 @@ SyscallHandlerContext::finish_mock_invocation_frame(
   // free the already-allocated buffers on those error paths.
   FFIDataBuffer serialized_trace = kNullBuffer;
   FFIDataBuffer serialized_events = kNullBuffer;
+  FFIDataBuffer serialized_outbound_messages = kNullBuffer;
   bool buffers_handed_off = false;
   x23::Defer free_buffers_on_error([&]() {
     if (!buffers_handed_off) {
       hogd::free_ffi_data_buffer(serialized_output.value());
       hogd::free_ffi_data_buffer(serialized_trace);
       hogd::free_ffi_data_buffer(serialized_events);
+      hogd::free_ffi_data_buffer(serialized_outbound_messages);
     }
   });
 
@@ -684,16 +639,20 @@ SyscallHandlerContext::finish_mock_invocation_frame(
     serialized_trace = s.value();
   }
 
-  // Only return events when the frame succeeded — failed or reverted
-  // frames discard their events.
-  bool frame_succeeded =
-      invoke_error_code == InvokeErrorCode::None && !manually_reverted;
-  if (frame_succeeded && !frame_events.empty()) {
-    auto s = serialize_to_ffi_data_buffer(frame_events);
-    if (!s.has_value()) {
+  // Only return emissions when the frame succeeded; failed or reverted
+  // frames discard them.
+  bool frame_succeeded = status_code.has_value() && !manually_reverted;
+  if (frame_succeeded) {
+    if (auto s =
+            serialize_unless_empty(frame_emissions.events, serialized_events);
+        !s.has_value()) {
       return serialization_handoff_failure(s.error());
     }
-    serialized_events = s.value();
+    if (auto s = serialize_unless_empty(frame_emissions.outbound_messages,
+                                        serialized_outbound_messages);
+        !s.has_value()) {
+      return serialization_handoff_failure(s.error());
+    }
   }
 
   buffers_handed_off = true;
@@ -703,6 +662,7 @@ SyscallHandlerContext::finish_mock_invocation_frame(
       .gas_consumed = total_gas_consumed,
       .serialized_trace = serialized_trace,
       .serialized_events = serialized_events,
+      .serialized_outbound_messages = serialized_outbound_messages,
       .ffi_error_code = kTestFFIErrorCodeNone,
   };
 }

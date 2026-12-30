@@ -59,29 +59,10 @@ Balance::narrow(const Balance &other)
   return true;
 }
 
-AuthDataItem
-AuthDataItem::for_missing_row()
-{
-  AuthDataItem item(AddressAuthData{
-      .required_weight = Weight{kDefaultNewAddressRequiredWeight}});
-  item.row_exists_ = false;
-  return item;
-}
-
-HogDbStatus<bool>
-AuthDataItem::narrow(const AuthDataItem &auth_data_item) const
-{
-  if (row_exists() != auth_data_item.row_exists() ||
-      base_auth_data() != auth_data_item.base_auth_data()) {
-    return HogDbError(HogDbCode::kStaleBlock);
-  }
-  return true;
-}
-
 bool
-AuthDataItem::writes_row() const
+AuthDataItem::writes_row(AddressAuthData const *committed_row) const
 {
-  if (row_exists() || required_weight_change_.has_value()) {
+  if (committed_row != nullptr || required_weight_change_.has_value()) {
     return true;
   }
   return std::ranges::any_of(pk_changes_, [](auto const &change) {
@@ -90,11 +71,14 @@ AuthDataItem::writes_row() const
 }
 
 size_t
-AuthDataItem::count_active_keys() const
+AuthDataItem::count_active_keys(AddressAuthData const *committed_row) const
 {
   size_t active_keys = 0;
   for (size_t i = 0; i < kMaxSigners; ++i) {
-    int base = (base_auth_data().public_keys[i] != nullptr) ? 1 : 0;
+    int base =
+        (committed_row != nullptr && committed_row->public_keys[i] != nullptr)
+            ? 1
+            : 0;
     if (pk_changes_[i].has_value()) {
       // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
       base = ((*pk_changes_[i]) != nullptr) ? 1 : 0;
@@ -105,7 +89,8 @@ AuthDataItem::count_active_keys() const
 }
 
 bool
-AuthDataItem::introduces_duplicate_signer() const
+AuthDataItem::introduces_duplicate_signer(
+    AddressAuthData const *committed_row) const
 {
   // The key a slot holds once this change is applied: its change where it
   // has one, the committed key otherwise. Null for an empty slot.
@@ -114,7 +99,8 @@ AuthDataItem::introduces_duplicate_signer() const
       // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
       return pk_changes_[slot].value().get();
     }
-    return base_auth_data_.public_keys[slot].get();
+    return committed_row != nullptr ? committed_row->public_keys[slot].get()
+                                    : nullptr;
   };
 
   for (size_t slot = 0; slot < kMaxSigners; ++slot) {
@@ -160,22 +146,44 @@ RetrocausalQueueIt::narrow(RetrocausalQueueIt const &earlier)
   // of the insert list, so the raw size can shrink. The max preserves the
   // peak for reservation accounting in RetrocausalQueueLock.
   max_insert_count_ = std::max(max_insert_count_, earlier.max_insert_count_);
+  holds_consumer_slot_ = holds_consumer_slot_ || earlier.holds_consumer_slot_;
 
-  // The cumulative delta's consume can only grow within a transaction:
-  // each frame inherits the prior frame's ItemView state (including consume),
-  // and the single-consumer constraint means only one tx per block can consume.
-  // An honest executor never drops or reduces consumes.
-  if (earlier.delta_.consume && !delta_.consume) {
+  // Once a transaction replaces the queue it stays replaced: a later delete
+  // and recreate replaces it again.
+  if (earlier.is_replace() && !is_replace()) {
     return std::unexpected(HogDbError{HogDbCode::kInvalidExecutorBehavior});
   }
 
-  if (earlier.delta_.consume && delta_.consume) {
-    auto const &ec = earlier.delta_.consume->past_block_consume;
-    auto const &nc = delta_.consume->past_block_consume;
+  if (is_replace()) {
+    // A replacement consumes the whole committed queue, which subsumes any
+    // earlier past-block position, and may leave that consume to HogDb
+    // (kRcqReplace), so an explicit consume may disappear. Concurrent entries
+    // already consumed are carried over and can only grow.
+    if (current_block_consumed().size() <
+        earlier.current_block_consumed().size()) {
+      return std::unexpected(HogDbError{HogDbCode::kInvalidExecutorBehavior});
+    }
+    return true;
+  }
+
+  // Deleting and reinserting the queue drops a consume unless it removed
+  // concurrent entries, which the recreated queue carries over.
+  auto const *earlier_consume = earlier.consume();
+  auto const *this_consume = consume();
+  if (earlier_consume && !this_consume) {
+    if (!earlier_consume->current_block_consumed.empty()) {
+      return std::unexpected(HogDbError{HogDbCode::kInvalidExecutorBehavior});
+    }
+    return true;
+  }
+
+  if (earlier_consume && this_consume) {
+    auto const &ec = earlier_consume->past_block_consume;
+    auto const &nc = this_consume->past_block_consume;
     bool monotonic =
         (ec < nc) ||
-        (ec == nc && earlier.delta_.consume->current_block_consumed.size() <=
-                         delta_.consume->current_block_consumed.size());
+        (ec == nc && earlier_consume->current_block_consumed.size() <=
+                         this_consume->current_block_consumed.size());
     if (!monotonic) {
       return std::unexpected(HogDbError{HogDbCode::kInvalidExecutorBehavior});
     }
@@ -200,9 +208,10 @@ ItemChange::narrow(const ItemChange &change)
 
   auto result = std::visit(
       [&change](auto &arg) -> HogDbStatus<bool> {
-        if constexpr (!is_monostate<decltype(arg)>)
+        if constexpr (!is_monostate<decltype(arg)>) {
           return arg.narrow(
               std::get<std::decay_t<decltype(arg)>>(change.type_));
+        }
         return true;
       },
       type_);
