@@ -54,6 +54,7 @@
 #include "sched_coord.hh"
 #include "sched_gateway.hh"
 #include "scheduler.h"
+#include "snapshot_auth.hh"
 #include "transaction.hh"
 #include "types.hh"
 #include "x23/async.h"
@@ -495,7 +496,7 @@ private:
   // Verify at a committed height or a closed snapshot ID in bounded batches,
   // all in flight at once and dealt round robin over [auth_clients_].
   x23::Async<AuthErrorCodeBatch>
-  verify_in_auth_rpcs(std::variant<BlockHeight, BlockID> parent,
+  verify_in_auth_rpcs(std::variant<BlockHeight, SnapshotAuthParent> parent,
                       const SignedTransactionBatch &txs);
 
   // Returns with [commit_guard] held, so results stay valid through admission.

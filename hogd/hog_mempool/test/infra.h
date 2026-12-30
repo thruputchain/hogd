@@ -98,7 +98,8 @@ public:
   }
 
   x23::Async<AuthErrorCodeBatch>
-  verify_snapshot_transactions(BlockID parent, SignedTransactionBatch txs)
+  verify_snapshot_transactions(SnapshotAuthParent parent,
+                               SignedTransactionBatch txs)
   {
     speculative.fetch_add(txs.size());
     return AuthMempoolRpc::verify_snapshot_transactions(parent, std::move(txs));
@@ -309,6 +310,8 @@ public:
   }
 
   RPCContext &db_context() { return *ctx_; }
+
+  AuthServer &auth_server() { return *auth_server_; }
 
   const CountingAuthMempoolRpc &auth_checks()
   {

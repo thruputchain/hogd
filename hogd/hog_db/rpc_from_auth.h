@@ -10,7 +10,6 @@
 #include "hogd/hog_db/rpc_context.h"
 #include "hogd/version.h"
 #include "rpc_types.hh"
-#include "snapshot_auth.hh"
 #include "types.hh"
 #include "x23/async.h"
 
@@ -19,10 +18,6 @@ namespace hogd {
 class HogDbAuthRpc {
 public:
   using rpc_service = DBAuth1;
-  using additional_rpc_service = SnapshotDBAuth1;
-
-  DBAuthResultBatch snapshot_auth_rows(BlockID parent,
-                                       const ContractAddressBatch &addresses);
   explicit HogDbAuthRpc(RPCContext &ctx) : ctx_(ctx) {}
 
   DBAuthResult authdb_get_auth_data(BlockHeight height,

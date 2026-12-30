@@ -5,6 +5,7 @@
 #include <type_traits>
 
 // generated x23 headers
+#include "auth_rpc.hh"
 #include "db_sched.hh"
 #include "genesis.hh"
 #include "hogd/base/compiler.h"
@@ -28,7 +29,7 @@ public:
   using rpc_service = DbSched1;
   using additional_rpc_service = SnapshotClose1;
 
-  SnapshotCloseResult close_snapshot_with_auth(BlockID id);
+  x23::Async<SnapshotCloseResult> close_snapshot_with_auth(BlockID id);
 
   // TODO(geoff): Some kind of check on ctx, to determine whether
   // the ledger has been initialized or do we have a truly empty database
@@ -61,7 +62,7 @@ public:
 
   x23::Async<DbBlockResult> dbsched_commit_snapshot(BlockID id,
                                                     ConsensusValue value);
-  DbSchedResult dbsched_abandon_snapshot(BlockID id);
+  x23::Async<DbSchedResult> dbsched_abandon_snapshot(BlockID id);
   DbBlockResult dbsched_close_snapshot(BlockID id);
 
   x23::Async<DbSchedResult>
@@ -82,7 +83,12 @@ public:
   }
 
 private:
-  DbBlockResult close_snapshot(BlockID id, ContractAddressBatch *accounts);
+  struct SnapshotUpdate {
+    BlockID parent;
+    BlockHeight height;
+    KeyChangeBatch changes;
+  };
+  DbBlockResult close_snapshot(BlockID id, SnapshotUpdate *update);
   RPCContext &ctx_;
 
   std::conditional_t<is_debug_build(), BlockIDStateManager,

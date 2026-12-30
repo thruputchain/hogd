@@ -244,7 +244,7 @@ struct CommitHarness {
     CHECK(itx->commit().has_value());
     ctx->close_invoke_tx(block1_id, 1, itx);
 
-    auto close_res = sched->close_snapshot_with_auth(block1_id);
+    auto close_res = sched->close_snapshot_with_auth(block1_id)();
     CHECK(close_res.closed.result() == DbSchedResult::DbSchedResultOK);
     EXPECT_EQ(close_res.accounts, ContractAddressBatch{addr});
     return block1_id;
@@ -272,7 +272,7 @@ TEST_P(CommitSyncBoundaryTest, SpeculativeReadsFollowParentAndSurvivePromotion)
   ASSERT_EQ(h.sched->dbsched_create_snapshot(100, 110, mode)(), ok);
   EXPECT_EQ(h.sched->dbsched_create_snapshot(110, 111, mode)(),
             DbSchedResult::DbSchedResultInvalidParentId);
-  auto sibling = h.sched->close_snapshot_with_auth(110);
+  auto sibling = h.sched->close_snapshot_with_auth(110)();
   ASSERT_EQ(sibling.closed.result(), ok);
   EXPECT_TRUE(sibling.accounts.empty());
   ASSERT_EQ(h.sched->dbsched_create_snapshot(110, 111, mode)(), ok);
@@ -290,15 +290,19 @@ TEST_P(CommitSyncBoundaryTest, SpeculativeReadsFollowParentAndSurvivePromotion)
   EXPECT_EQ(balance(111), int128_t{1000});
   EXPECT_EQ(balance(102), int128_t{2500});
   const ContractAddressBatch accounts{addr, make_addr(22)};
-  auto left = h.auth->snapshot_auth_rows(first, accounts);
-  auto right = h.auth->snapshot_auth_rows(110, accounts);
-  ASSERT_EQ(left.size(), 2U);
-  ASSERT_EQ(right.size(), 2U);
-  ASSERT_EQ(left[0].error(), DBAuthError::kDBAuthSuccess);
-  ASSERT_EQ(right[0].error(), DBAuthError::kDBAuthSuccess);
-  EXPECT_EQ(left[0].auth_data().last_written_height, 1);
-  EXPECT_EQ(right[0].auth_data().last_written_height, 0);
-  EXPECT_EQ(left[1].error(), DBAuthError::kDBAuthNotFound);
+  auto left = h.ctx->closed_view(first);
+  auto right = h.ctx->closed_view(110);
+  ASSERT_TRUE(left);
+  ASSERT_TRUE(right);
+  auto row = left->db->read_address_auth_data(addr);
+  auto sibling_row = right->db->read_address_auth_data(addr);
+  ASSERT_TRUE(row);
+  ASSERT_TRUE(sibling_row);
+  EXPECT_EQ(row->last_written_height, 1);
+  EXPECT_EQ(sibling_row->last_written_height, 0);
+  auto missing = left->db->read_address_auth_data(accounts[1]);
+  ASSERT_FALSE(missing);
+  EXPECT_EQ(missing.error(), HogDbCode::kNotFound);
   EXPECT_NE(h.sched->dbsched_get_address_auth_data(first, accounts).result(),
             ok);
   EXPECT_EQ(
@@ -317,7 +321,7 @@ TEST_P(CommitSyncBoundaryTest, SpeculativeReadsFollowParentAndSurvivePromotion)
   ASSERT_TRUE(tx->sync_balance_locks());
   ASSERT_TRUE(tx->commit());
   h.ctx->close_invoke_tx(102, 1, tx);
-  auto second = h.sched->close_snapshot_with_auth(102);
+  auto second = h.sched->close_snapshot_with_auth(102)();
   ASSERT_EQ(second.closed.result(), ok);
   EXPECT_TRUE(second.accounts.empty());
   ASSERT_EQ(h.sched->dbsched_create_snapshot(102, 103, mode)(), ok);
@@ -329,9 +333,9 @@ TEST_P(CommitSyncBoundaryTest, SpeculativeReadsFollowParentAndSurvivePromotion)
                 .result(),
             ok);
   EXPECT_TRUE(h.ctx->is_snapshot_read_stale(111));
-  EXPECT_TRUE(h.auth->snapshot_auth_rows(110, accounts).empty());
-  EXPECT_EQ(h.sched->dbsched_abandon_snapshot(111), ok);
-  EXPECT_EQ(h.sched->dbsched_abandon_snapshot(110), ok);
+  EXPECT_FALSE(h.ctx->closed_view(110));
+  EXPECT_EQ(h.sched->dbsched_abandon_snapshot(111)(), ok);
+  EXPECT_EQ(h.sched->dbsched_abandon_snapshot(110)(), ok);
   EXPECT_EQ(balance(103), int128_t{500});
   ASSERT_EQ(
       h.sched->dbsched_commit_snapshot(102, make_consensus_value(2))().result(),
@@ -340,7 +344,7 @@ TEST_P(CommitSyncBoundaryTest, SpeculativeReadsFollowParentAndSurvivePromotion)
   EXPECT_EQ(*h.ctx->get_db().read_address_balance(addr), int128_t{500});
   EXPECT_EQ(h.ctx->get_tip().storage_long_hash,
             second.closed.block().storage_long_hash);
-  EXPECT_EQ(h.sched->dbsched_abandon_snapshot(103), ok);
+  EXPECT_EQ(h.sched->dbsched_abandon_snapshot(103)(), ok);
 }
 
 TEST_P(CommitSyncBoundaryTest, PausedSyncServesPublishedHeightAndLiveRows)
@@ -469,7 +473,7 @@ TEST_P(CommitSyncBoundaryTest, PausedSyncServesPublishedHeightAndLiveRows)
         block1_id, block2_id,
         BlockExecutionMode::kBlockExecutionModeProposal)();
     EXPECT_EQ(create_b2, DbSchedResult::DbSchedResultOK);
-    EXPECT_EQ(h.sched->dbsched_abandon_snapshot(block2_id),
+    EXPECT_EQ(h.sched->dbsched_abandon_snapshot(block2_id)(),
               DbSchedResult::DbSchedResultOK);
 
     sync_released = true;

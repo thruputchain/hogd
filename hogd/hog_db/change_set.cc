@@ -33,16 +33,14 @@ ChangeSet::stage_auth(KeyChange change)
   key_changes_->push_back(std::move(change));
 }
 
-ContractAddressBatch
-ChangeSet::changed_auth_accounts()
+KeyChangeBatch
+ChangeSet::snapshot_key_changes()
 {
-  ContractAddressBatch accounts;
+  KeyChangeBatch changes;
   auto lock = key_changes_.lock_threads();
-  key_changes_.for_each(lock, [&](const KeyChangeBatch &batch) {
-    for (const auto &change : batch)
-      accounts.push_back(change.address);
-  });
-  return accounts;
+  key_changes_.for_each(lock,
+                        [&](const KeyChangeBatch &batch) { changes += batch; });
+  return changes;
 }
 
 void // NOLINTNEXTLINE(misc-include-cleaner)

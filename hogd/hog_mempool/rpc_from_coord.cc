@@ -342,12 +342,12 @@ namespace {
 // Each call writes one disjoint slice. Failed RPCs leave it at kAuthInternal.
 x23::Async<void>
 verify_auth_rpc(auth_sched_client_t &client,
-                std::variant<BlockHeight, BlockID> parent,
+                std::variant<BlockHeight, SnapshotAuthParent> parent,
                 x23::span<const SignedTransaction> part,
                 AuthErrorCodeBatch &results, size_t start)
 {
-  if (const auto *id = std::get_if<BlockID>(&parent)) {
-    SnapshotAuth1::try_client auth{client.__send_call};
+  if (const auto *id = std::get_if<SnapshotAuthParent>(&parent)) {
+    SnapshotAuth2::try_client auth{client.__send_call};
     auto verified = co_await auth.verify_snapshot_transactions(*id, part);
     if (verified && verified->size() == part.size())
       std::ranges::copy(*verified, results.begin() + start);
@@ -364,7 +364,7 @@ verify_auth_rpc(auth_sched_client_t &client,
 
 x23::Async<AuthErrorCodeBatch>
 MempoolCoordinatorRpc::verify_in_auth_rpcs(
-    std::variant<BlockHeight, BlockID> parent,
+    std::variant<BlockHeight, SnapshotAuthParent> parent,
     const SignedTransactionBatch &txs)
 {
   // Every call writes its slots; a slot left unwritten fails closed.
@@ -1222,24 +1222,40 @@ x23::Async<bool>
 MempoolCoordinatorRpc::check_parent_auth(PendingBlock &cache,
                                          const std::vector<size_t> &positions)
 {
-  SignedTransactionBatch batch;
-  batch.reserve(positions.size());
-  for (auto i : positions)
-    batch.push_back(cache.txs[i]);
+  SignedTransactionBatch committed;
+  SignedTransactionBatch speculative;
+  for (auto i : positions) {
+    const auto &tx = cache.txs[i];
+    if (pending_auth_.changed_accounts.contains(
+            tx.tx.invocation.invoked_address))
+      speculative.push_back(tx);
+    else
+      committed.push_back(tx);
+  }
+  AuthErrorCodeBatch pending_results;
+  AuthErrorCodeBatch committed_results;
+  if (!speculative.empty()) {
+    const SnapshotAuthParent parent{.tip = last_committed_block_.id,
+                                    .parent = cache.parent_id};
+    pending_results = co_await verify_in_auth_rpcs(parent, speculative);
+  }
+  if (!committed.empty())
+    committed_results =
+        co_await verify_in_auth_rpcs(scheduler_->current_block(), committed);
 
-  std::variant<BlockHeight, BlockID> parent = cache.parent_id;
-  if (cache.parent_id == last_committed_block_.id)
-    parent = scheduler_->current_block();
-  auto results = co_await verify_in_auth_rpcs(parent, batch);
   std::vector<size_t> rejected;
-  for (size_t i = 0; i < results.size(); ++i) {
-    if (results[i] == AuthErrorCode::kAuthFailed)
-      rejected.push_back(positions[i]);
-    else if (results[i] != AuthErrorCode::kAuthSuccess)
+  size_t pi = 0, ci = 0;
+  for (auto i : positions) {
+    const auto &address = cache.txs[i].tx.invocation.invoked_address;
+    const bool changed = pending_auth_.changed_accounts.contains(address);
+    const auto result =
+        changed ? pending_results[pi++] : committed_results[ci++];
+    if (result == AuthErrorCode::kAuthFailed)
+      rejected.push_back(i);
+    else if (result != AuthErrorCode::kAuthSuccess)
       co_return false;
-    else if (cache.parent_id == last_committed_block_.id)
-      scheduler_->confirm_committed_auth(batch[i].tx.invocation.invoked_address,
-                                         cache.signed_tx_hashes[positions[i]]);
+    else if (!changed)
+      scheduler_->confirm_committed_auth(address, cache.signed_tx_hashes[i]);
   }
   if (rejected.empty())
     co_return true;

@@ -6446,46 +6446,6 @@ TEST(Mempool, DiscardSuffixAndReplaceHeadRestoreReservations)
   EXPECT_EQ(nominated_hashes(next.proposed_block().proposal).size(), 2UL);
 }
 
-TEST(Mempool, FailedParentAuthLookupKeepsParentAndRestoresChild)
-{
-  MempoolTestInfra server;
-  auto &rpc = server.mempool_coord_rpc();
-  const auto base = rpc.schedcoord_get_tip()().db_tip();
-  auto root = propose_block(server, base);
-  ASSERT_EQ(root.outcome(), SchedulerProposalOutcome::SchedulerProposalOK);
-  const BlockID id = root.proposed_block().block_id;
-  const auto account = MempoolTestInfra::kAccountAddresses[0];
-  fib_client_t fib(account);
-  auto txs = generate_unsigned_txs(fib, 1);
-  rpc.schedulercoord_submit_unvetted(t_to_parallel_batch(txs)())();
-  ASSERT_EQ(rpc.scheduler()->size(), 1UL);
-
-  // Expire the admission proof, then simulate a row from beyond the
-  // snapshot. A lookup failure must never fall back to the committed cache.
-  TransactionHashBatch hashes;
-  SignedTransactionBatch queued;
-  SignedTransactionHashBatch signed_hashes;
-  rpc.scheduler()->invalidate_account_auth(account, hashes, signed_hashes,
-                                           queued);
-  ASSERT_EQ(queued.size(), 1UL);
-  auto original = server.read_address_auth_data(account);
-  ASSERT_TRUE(original.has_value());
-  auto future = *original;
-  future.last_written_height =
-      root.proposed_block().proposal.header.block_height + 1;
-  server.set_address_auth_data(account, future);
-  auto failed = rpc.schedulercoord_propose_block(id, {})();
-  server.set_address_auth_data(account, *original);
-  EXPECT_EQ(failed.outcome(), SchedulerProposalOutcome::SchedulerProposalError);
-  EXPECT_EQ(rpc.scheduler()->size(), 1UL);
-  EXPECT_EQ(server.db_context().get_tip().id, base.id);
-  auto retry = rpc.schedulercoord_propose_block(id, {})();
-  ASSERT_EQ(retry.outcome(), SchedulerProposalOutcome::SchedulerProposalOK);
-  EXPECT_EQ(nominated_hashes(retry.proposed_block().proposal),
-            SignedTransactionHashBatch{sha256(txs[0])});
-  rpc.schedulercoord_discard_block(id)();
-}
-
 namespace {
 SignedTransactionBatch
 threshold_change_txs(MempoolTestInfra &server)
@@ -6518,6 +6478,49 @@ threshold_change_txs(MempoolTestInfra &server)
   return txs;
 }
 } // namespace
+
+TEST(Mempool, FailedParentAuthLookupKeepsParentAndRestoresChild)
+{
+  MempoolTestInfra server;
+  auto &rpc = server.mempool_coord_rpc();
+  const auto txs = threshold_change_txs(server);
+  const auto base = rpc.schedcoord_get_tip()().db_tip();
+  rpc.schedulercoord_submit_unvetted(
+      t_to_parallel_batch(SignedTransactionBatch{txs[0]})())();
+  auto root = propose_block(server, base);
+  ASSERT_EQ(root.outcome(), SchedulerProposalOutcome::SchedulerProposalOK);
+  const BlockID id = root.proposed_block().block_id;
+  const auto account = MempoolTestInfra::kAccountAddresses[0];
+  rpc.schedulercoord_submit_unvetted(
+      t_to_parallel_batch(SignedTransactionBatch{txs[1], txs[2]})())();
+  ASSERT_EQ(rpc.scheduler()->size(), 2UL);
+
+  // Simulate loss of the tentative layer. The committed key would let
+  // both signings through, so even a partial proposal would be wrong.
+  server.auth_server().discard_snapshot_auth(id);
+  auto failed = rpc.schedulercoord_propose_block(id, {})();
+  EXPECT_EQ(failed.outcome(), SchedulerProposalOutcome::SchedulerProposalError);
+  EXPECT_EQ(rpc.scheduler()->size(), 2UL);
+  EXPECT_EQ(server.db_context().get_tip().id, base.id);
+
+  auto parent = server.db_context().closed_view(id);
+  ASSERT_TRUE(parent);
+  auto row = parent->db->read_address_auth_data(account);
+  ASSERT_TRUE(row);
+  ASSERT_TRUE(server.auth_server().stage_snapshot_auth(
+      id, base.id,
+      KeyChangeChunk{.height = parent->height,
+                     .chunk_count = 1,
+                     .changes = {{account, x23::Ptr<AddressAuthData>(*row)}}}));
+  auto retry = rpc.schedulercoord_propose_block(id, {})();
+  ASSERT_EQ(retry.outcome(), SchedulerProposalOutcome::SchedulerProposalOK);
+  EXPECT_EQ(nominated_hashes(retry.proposed_block().proposal),
+            SignedTransactionHashBatch{sha256(txs[2])});
+  rpc.schedulercoord_discard_block(id)();
+  const auto stale = server.auth_server().verify_snapshot_transactions(
+      {.tip = base.id, .parent = id}, std::span(&txs[2], 1))();
+  EXPECT_EQ(stale, AuthErrorCodeBatch{AuthErrorCode::kAuthInternal});
+}
 
 TEST(Mempool, SpeculativeAuthUsesClosedParentAndRollsBack)
 {

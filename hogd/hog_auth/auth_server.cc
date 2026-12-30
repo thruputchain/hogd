@@ -6,6 +6,7 @@
 #include <optional>
 #include <span>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -186,7 +187,13 @@ AuthServer::register_auth_data_updates(
         height, *key_change.auth_data);
     auth_data_cache_.put(key_change.address, entry);
   }
-  current_height_futex_.store(height);
+  {
+    auto snapshots = snapshots_.take();
+    std::erase_if(*snapshots, [height](const auto &entry) {
+      return entry.second->height <= height;
+    });
+    current_height_futex_.store(height);
+  }
   current_height_futex_.broadcast(&default_threadpool());
   co_await Health::instance().set_current_block_height(height);
 
@@ -510,47 +517,100 @@ AuthServer::verify_transactions(BlockHeight height,
   co_return results;
 }
 
+bool
+AuthServer::stage_snapshot_auth(BlockID id, BlockID parent,
+                                KeyChangeChunk chunk)
+{
+  auto snapshots = snapshots_.take();
+  if (id == parent || chunk.height <= current_height_futex_.load() ||
+      chunk.chunk_index >= chunk.chunk_count)
+    return false;
+
+  // The DB waits for each chunk's acknowledgment before sending the next.
+  if (chunk.chunk_index == 0) {
+    auto layer =
+        std::make_shared<Snapshot>(Snapshot{.parent = parent,
+                                            .height = chunk.height,
+                                            .chunks = chunk.chunk_count});
+    if (!snapshots->emplace(id, std::move(layer)).second)
+      return false;
+  }
+  const auto it = snapshots->find(id);
+  if (it == snapshots->end())
+    return false;
+  auto &layer = *it->second;
+  if (layer.parent != parent || layer.height != chunk.height ||
+      layer.chunks != chunk.chunk_count || layer.received != chunk.chunk_index)
+    return false;
+  for (auto &change : chunk.changes) {
+    if ((change.auth_data &&
+         change.auth_data->last_written_height != layer.height) ||
+        !layer.changes.emplace(change.address, std::move(change.auth_data))
+             .second) {
+      snapshots->erase(it);
+      return false;
+    }
+  }
+  ++layer.received;
+  return true;
+}
+
+void
+AuthServer::discard_snapshot_auth(BlockID id)
+{
+  auto snapshots = snapshots_.take();
+  std::unordered_set<BlockID> discarded{id};
+  size_t previous;
+  do {
+    previous = discarded.size();
+    for (const auto &[block, layer] : *snapshots)
+      if (discarded.contains(layer->parent))
+        discarded.insert(block);
+  } while (discarded.size() != previous);
+  for (BlockID block : discarded)
+    snapshots->erase(block);
+}
+
 x23::Async<AuthErrorCodeBatch>
-AuthServer::verify_snapshot_transactions(BlockID parent,
+AuthServer::verify_snapshot_transactions(SnapshotAuthParent parent,
                                          std::span<const SignedTransaction> txs)
 {
   co_await default_coropoll().pool_.bg();
   AuthErrorCodeBatch results(txs.size(), AuthErrorCode::kAuthInternal);
-  // A speculative row belongs only to this call. Never install it in
-  // the committed cache or wait for its height to commit.
-  std::unordered_map<ContractAddress, size_t, SipHash24Hasher> indices;
-  ContractAddressBatch accounts;
-  for (const auto &tx : txs) {
-    const auto &account = tx.tx.invocation.invoked_address;
-    if (indices.try_emplace(account, indices.size()).second)
-      accounts.push_back(account);
-  }
-  DBAuthResultBatch rows;
-  for (size_t start = 0; start < accounts.size();) {
-    const auto end = std::min(accounts.size(),
-                              start + dbauth_client_.max_lookup_batch_size());
-    ContractAddressBatch part;
-    part.append(accounts.begin() + start, accounts.begin() + end);
-    auto reply = co_await dbauth_client_.snapshot_auth_rows(parent, part);
-    if (reply.size() != part.size())
+  std::vector<std::shared_ptr<const Snapshot>> branch;
+  {
+    auto snapshots = snapshots_.take();
+    for (BlockID id = parent.parent; id != parent.tip;) {
+      auto it = snapshots->find(id);
+      if (it == snapshots->end())
+        co_return results;
+      const auto &layer = it->second;
+      if (layer->received != layer->chunks ||
+          (!branch.empty() && layer->height != branch.back()->height - 1))
+        co_return results;
+      branch.push_back(layer);
+      id = layer->parent;
+    }
+    if (branch.empty() ||
+        branch.back()->height - 1 != current_height_futex_.load())
       co_return results;
-    rows += std::move(reply);
-    start = end;
   }
-  co_await default_coropoll().pool_.bg();
+
+  // Every requested address must have a pending write. Only a tombstone
+  // proves absence for a standalone pubkey claim.
   x23::Buf preimage;
   for (size_t i = 0; i < txs.size(); ++i) {
     const auto &tx = txs[i];
-    const auto &row = rows[indices.at(tx.tx.invocation.invoked_address)];
-    const AddressAuthData *data = nullptr;
-    if (row.error() == DBAuthError::kDBAuthSuccess)
-      data = &row.auth_data();
-    else if (row.error() != DBAuthError::kDBAuthNotFound)
-      continue;
-    results[i] =
-        !wrapper_over_cap(tx) && verify_auth(tx, data, network_hash_, preimage)
-            ? AuthErrorCode::kAuthSuccess
-            : AuthErrorCode::kAuthFailed;
+    for (const auto &layer : branch) {
+      const auto it = layer->changes.find(tx.tx.invocation.invoked_address);
+      if (it == layer->changes.end())
+        continue;
+      results[i] = !wrapper_over_cap(tx) && verify_auth(tx, it->second.get(),
+                                                        network_hash_, preimage)
+                       ? AuthErrorCode::kAuthSuccess
+                       : AuthErrorCode::kAuthFailed;
+      break;
+    }
   }
   co_return results;
 }

@@ -12,7 +12,6 @@
 #include "hogd/base/types.h"
 #include "hogd/hog_auth/status.h"
 #include "rpc_types.hh"
-#include "snapshot_auth.hh"
 #include "types.hh"
 #include "x23/async.h"
 #include "x23/rpc.h"
@@ -90,18 +89,6 @@ DBAuthClient::lookup_auth_data_batch(BlockHeight height,
     result.push_back(decode_auth_data(std::move(reply)));
   }
   co_return result;
-}
-
-x23::Async<DBAuthResultBatch>
-DBAuthClient::snapshot_auth_rows(BlockID parent,
-                                 const ContractAddressBatch &addresses)
-{
-  CHECK_LE(addresses.size(), max_lookup_batch_size_);
-  SnapshotDBAuth1::try_client db{client_.__send_call};
-  auto reply = co_await db.snapshot_auth_rows(parent, addresses);
-  if (!reply || reply->size() != addresses.size())
-    co_return DBAuthResultBatch{};
-  co_return std::move(*reply);
 }
 
 x23::Async<BlockHeight>

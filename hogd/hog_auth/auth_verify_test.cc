@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include <span>
 #include <utility>
 
 #include "address_auth.hh"
@@ -12,6 +13,7 @@
 #include "hogd/crypto/domain_separators.h"
 #include "hogd/hog_auth/auth_server.h"
 #include "hogd/hog_auth/mock_dbauth_rpc.h"
+#include "snapshot_auth.hh"
 #include "transaction.hh"
 #include "types.hh"
 #include "x23/vec.h"
@@ -86,6 +88,105 @@ private:
 TEST_F(AuthVerifyTest, EmptyBatchDoesNotWaitForInitialization)
 {
   EXPECT_TRUE(auth_server().verify_transactions(0, {}, 4)().empty());
+}
+
+TEST_F(AuthVerifyTest, SnapshotForksUseOnlyTheirOwnChanges)
+{
+  const auto account = make_test_address(4);
+  auto [left_key, left_secret] = make_key_pair();
+  auto [right_key, right_secret] = make_key_pair();
+  auto change = [&](const PublicKey &key, BlockHeight height) {
+    AddressAuthData row{.required_weight = 1, .last_written_height = height};
+    add_pk_to_auth_data(row, 0, key);
+    return KeyChange{account, x23::Ptr<AddressAuthData>(std::move(row))};
+  };
+  auto signing = [&](const SecretKey &key) {
+    SignedTransaction tx{};
+    tx.tx.invocation.invoked_address = account;
+    tx.tx.auth_claim = make_self_individual_key_claim(0);
+    tx.signatures.push_back(make_signature(key, tx.tx, 0));
+    return tx;
+  };
+  const SignedTransactionBatch txs{signing(left_secret), signing(right_secret)};
+  const std::span<const SignedTransaction> batch(txs.data(), txs.size());
+  auto &auth = auth_server();
+  auth.register_auth_data_updates(1, KeyChangeBatch{change(right_key, 1)})();
+  const auto ok = AuthErrorCode::kAuthSuccess;
+  const auto bad = AuthErrorCode::kAuthFailed;
+  const auto error = AuthErrorCode::kAuthInternal;
+  const AuthErrorCodeBatch left{ok, bad}, right{bad, ok},
+      unavailable{error, error};
+  auto check = [&](BlockID tip, BlockID id) {
+    return auth.verify_snapshot_transactions({.tip = tip, .parent = id},
+                                             batch)();
+  };
+
+  ASSERT_TRUE(auth.stage_snapshot_auth(
+      20, 10,
+      {.height = 2, .chunk_count = 2, .changes = {change(left_key, 2)}}));
+  EXPECT_EQ(check(10, 20), unavailable);
+  ASSERT_TRUE(auth.stage_snapshot_auth(
+      20, 10, {.height = 2, .chunk_index = 1, .chunk_count = 2}));
+  ASSERT_TRUE(auth.stage_snapshot_auth(
+      21, 10,
+      {.height = 2, .chunk_count = 1, .changes = {change(right_key, 2)}}));
+  ASSERT_TRUE(
+      auth.stage_snapshot_auth(30, 20, {.height = 3, .chunk_count = 1}));
+  ASSERT_TRUE(
+      auth.stage_snapshot_auth(31, 21, {.height = 3, .chunk_count = 1}));
+  EXPECT_EQ(check(10, 30), left);
+  EXPECT_EQ(check(10, 31), right);
+  EXPECT_EQ(check(11, 30), unavailable);
+  EXPECT_EQ(auth.verify_transactions(1, batch)(), right);
+  auth.discard_snapshot_auth(21);
+  EXPECT_EQ(check(10, 31), unavailable);
+  EXPECT_EQ(check(10, 30), left);
+
+  ASSERT_TRUE(auth.stage_snapshot_auth(
+      40, 30,
+      {.height = 4, .chunk_count = 1, .changes = {change(right_key, 4)}}));
+  auth.register_auth_data_updates(2, KeyChangeBatch{change(left_key, 2)})();
+  EXPECT_EQ(auth.verify_transactions(2, batch)(), left);
+  EXPECT_EQ(check(10, 20), unavailable);
+  EXPECT_EQ(check(21, 40), unavailable);
+  EXPECT_EQ(check(20, 40), right);
+  EXPECT_EQ(mock_db().lookup_count(), 0UL);
+}
+
+TEST_F(AuthVerifyTest, SnapshotPubkeyClaimNeedsExplicitDeletion)
+{
+  auto [pk, sk] = make_key_pair();
+  const auto preimage = make_pubkey_account_preimage(pk, 42);
+  auto address = pubkey_auth_address(preimage);
+  ASSERT_TRUE(address);
+  SignedTransaction tx{};
+  tx.tx.invocation.invoked_address = *address;
+  tx.tx.auth_claim = make_pubkey_claim(preimage);
+  tx.pubkey_claim_key = pk;
+  tx.signatures.push_back(make_signature(sk, tx.tx, 0));
+
+  auto &auth = auth_server();
+  auth.register_auth_data_updates(0, KeyChangeBatch{})();
+  auto check = [&](BlockID id) {
+    return auth.verify_snapshot_transactions({.tip = 10, .parent = id},
+                                             std::span(&tx, 1))();
+  };
+  ASSERT_TRUE(
+      auth.stage_snapshot_auth(11, 10, {.height = 1, .chunk_count = 1}));
+  EXPECT_EQ(check(11), AuthErrorCodeBatch{AuthErrorCode::kAuthInternal});
+  ASSERT_TRUE(auth.stage_snapshot_auth(
+      12, 10,
+      {.height = 1, .chunk_count = 1, .changes = {{*address, nullptr}}}));
+  EXPECT_EQ(check(12), AuthErrorCodeBatch{AuthErrorCode::kAuthSuccess});
+  auto future = make_test_auth_data(0);
+  future.last_written_height = 3;
+  EXPECT_FALSE(auth.stage_snapshot_auth(
+      13, 10,
+      {.height = 1,
+       .chunk_count = 1,
+       .changes = {{*address, x23::Ptr<AddressAuthData>(future)}}}));
+  EXPECT_EQ(check(13), AuthErrorCodeBatch{AuthErrorCode::kAuthInternal});
+  EXPECT_EQ(mock_db().lookup_count(), 0UL);
 }
 
 TEST_F(AuthVerifyTest, VerifyTransaction)

@@ -29,6 +29,7 @@
 #include "types.hh"
 #include "x23/async.h"
 #include "x23/corosync.h"
+#include "x23/mvar.h"
 #include "x23/rpc.h"
 #include "x23/serialize.h"
 
@@ -67,8 +68,11 @@ public:
   verify_transactions(BlockHeight height,
                       std::span<const SignedTransaction> txs,
                       size_t max_parallelism = 1);
+  bool stage_snapshot_auth(BlockID id, BlockID parent, KeyChangeChunk chunk);
+  void discard_snapshot_auth(BlockID id);
+
   x23::Async<AuthErrorCodeBatch>
-  verify_snapshot_transactions(BlockID parent,
+  verify_snapshot_transactions(SnapshotAuthParent parent,
                                std::span<const SignedTransaction> txs);
   x23::Async<AuthErrorCode> verify_batch(BlockHeight height,
                                          SignedTransactionBatch txs);
@@ -158,6 +162,18 @@ private:
   AuthDataCache auth_data_cache_;
   DBAuthClient dbauth_client_;
 
+  struct Snapshot {
+    BlockID parent;
+    BlockHeight height;
+    uint32_t chunks;
+    uint32_t received = 0;
+    std::unordered_map<ContractAddress, x23::Ptr<AddressAuthData>,
+                       SipHash24Hasher>
+        changes;
+  };
+  // Complete layers are immutable. Verification pins them outside the lock.
+  x23::MVar<std::unordered_map<BlockID, std::shared_ptr<Snapshot>>> snapshots_;
+
   // When initializing from an empty cache: whichever register_auth_data_updates
   // call arrives first will swap the current height to kInitializing.  Any
   // other pending calls will wait before proceeding.
@@ -178,6 +194,21 @@ private:
 class AuthDBRpc {
 public:
   using rpc_service = AuthDB1;
+  using additional_rpc_service = SnapshotPush1;
+
+  x23::Async<bool> stage_snapshot_auth(BlockID id, BlockID parent,
+                                       KeyChangeChunk chunk)
+  {
+    CHECK_PTR(auth_server_);
+    co_return auth_server_->stage_snapshot_auth(id, parent, std::move(chunk));
+  }
+
+  x23::Async<void> discard_snapshot_auth(BlockID id)
+  {
+    CHECK_PTR(auth_server_);
+    auth_server_->discard_snapshot_auth(id);
+    co_return;
+  }
 
   AuthDBRpc() = default;
 
@@ -225,10 +256,11 @@ static_assert(is_AuthDB1<AuthDBRpc *, x23::Async>);
 class AuthMempoolRpc {
 public:
   using rpc_service = AuthMempool1;
-  using additional_rpc_service = SnapshotAuth1;
+  using additional_rpc_service = SnapshotAuth2;
 
   x23::Async<AuthErrorCodeBatch>
-  verify_snapshot_transactions(BlockID parent, SignedTransactionBatch txs)
+  verify_snapshot_transactions(SnapshotAuthParent parent,
+                               SignedTransactionBatch txs)
   {
     CHECK_PTR(auth_server_);
     co_return co_await auth_server_->verify_snapshot_transactions(

@@ -9,6 +9,7 @@
 #include <type_traits>
 #include <utility>
 
+#include "auth_rpc.hh"
 #include "db_conflict.hh"
 #include "hogd/base/network_config_params.h"
 #include "hogd/base/types.h"
@@ -25,7 +26,6 @@
 #include "hogd/hog_db/item_lock/concepts.h"
 #include "hogd/hog_db/status.h"
 #include "hogd/storage_cost/storage_cost_model.h"
-#include "rpc_types.hh"
 #include "types.hh"
 #include "x23/vec.h"
 
@@ -143,9 +143,9 @@ public:
   close(const StorageLongHash &base_hash,
         WorkerPool &pool = WorkerPool::get_default_pool());
 
-  ContractAddressBatch changed_auth_accounts()
+  KeyChangeBatch snapshot_key_changes()
   {
-    return changeset_->changed_auth_accounts();
+    return changeset_->snapshot_key_changes();
   }
 
   // Test/benchmark only: stage changes without computing the hash.

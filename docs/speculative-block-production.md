@@ -93,38 +93,59 @@ Suppose an account raises its signing threshold from one to two in block
 admission at height 40. It must stay out of 42. Transactions from accounts
 whose authorization has stayed the same can reuse their admission result.
 
-**Only `hog_auth` verifies transaction signatures.** It uses its existing
-committed cache for admission. For speculative checks, it reads from
-`hog_db` on demand. This gives the node one owner for speculative state
-and rollback. The auth server never promotes speculative rows into its
-committed cache or advances its watermark for an uncommitted block.
+**Only `hog_auth` verifies transaction signatures.** Admission uses the
+committed cache. Speculative verification uses a separate tree of sparse
+layers in the same service. Each layer holds the local block ID, parent ID,
+height and the auth rows or tombstones written by that block. Siblings at
+the same height can authorize different signers.
 
-1. At **close**, the DB stages each changed auth row or deletion alongside
-   its notification. The proposal close reply carries just the addresses
-   written in that block. The scheduler counts writes per account across
-   its pending deque. Committing the front or discarding a suffix removes
-   those blocks' contributions. A second pending write to the same account
-   keeps it marked. Starting a child requires no extra DB request.
-2. For each chunk the scheduler sends `hog_auth` only the exact signed
-   transactions from those accounts or whose committed check has expired.
-   If none qualify, there is no verification RPC.
-3. For a speculative parent, `hog_auth` groups the lookups by account and
-   asks the DB for rows at the **local parent block ID**. Siblings at the
-   same height can have different signers. Only an explicit
-   `kDBAuthNotFound` proves absence for a standalone pubkey claim. A stale
-   snapshot, malformed reply or RPC failure aborts the proposal. A bad
-   signature excludes that transaction before execution. The scheduler
-   requeues it because a different branch might accept it.
-4. At **commit**, the DB sends the already staged full changes through
-   the existing subscriber stream. Only then can admission use the new
-   keys. The scheduler waits for the committed auth and transfer callbacks
-   before selecting work. A committed change expires the account's
-   previous checks, including reserved bodies and alternate signings.
-   The existing committed callback rechecks queued transactions and drops
-   rejects. A success renews the check for that exact signed hash. A
-   reserved or displaced signing that missed the callback gets checked
-   on demand before proposal or validation. A speculative success never
-   renews a committed check.
+1. At **proposal close**, the DB sends the layer directly to each auth
+   subscriber in bounded chunks. An empty layer still records the parent
+   link. The DB waits for acknowledgments before returning the proposal
+   close result. The scheduler receives only the changed addresses and
+   counts pending writes to each address across its deque.
+2. Before execution the scheduler sends `hog_auth` only the signed
+   transactions affected by pending writes, along with the committed tip
+   ID and immediate parent ID. Expired checks on accounts with no pending
+   writes use the ordinary committed path. Unaffected transactions with
+   current checks need no verification RPC.
+3. `hog_auth` walks the parent links to the specified tip and checks the
+   heights against its committed watermark. It pins complete layers while
+   verifying and takes the newest write per account. Only a tombstone
+   proves absence for a standalone pubkey claim. A missing row, broken
+   chain, incomplete layer or failed RPC aborts the proposal. A bad
+   signature defers that transaction because a different branch may
+   accept it. Speculative checks issue **zero DB reads**.
+4. At **discard**, the DB tells auth to drop the named layer and its
+   descendants. The scheduler removes those blocks' address counts.
+   An earlier pending write to the same account keeps it marked.
+5. At **commit**, the normal subscriber stream delivers the winning rows
+   again. Only this stream advances admission. Auth releases layers at
+   or below that height. A surviving child now reaches the new committed
+   ID in one fewer step. The scheduler removes the front block's counts
+   and waits for the committed callbacks before selecting more work.
+   Changed accounts lose their cached checks, including reserved bodies
+   and alternate signings. The callback rechecks queued transactions.
+   Reserved or displaced signings get checked on demand. Only a committed
+   success renews the check for that exact signed hash.
+
+### Cost
+
+The scheduler stores no speculative key material or second fork tree.
+For W pending account writes across K blocks and U distinct affected
+accounts, the existing address lists and count index cost O(K + W + U).
+On the 64-bit libc++ build the lists use 24 bytes per block and 32 bytes
+per address slot. The shared index uses 56 bytes per distinct account
+plus 8 bytes per bucket. With 10,000 distinct addresses written once,
+the two containers use about 0.94 MiB before allocator overhead. This
+excludes temporary verification batches, scheduling scratch space and
+the transaction cache. Bucket capacity can outlive a burst of writes.
+
+Each auth subscriber retains one copy of each pending auth write plus
+the layer headers. A lookup can traverse K layers. The tradeoff for
+removing per-batch DB reads is an acknowledged push at proposal close,
+including a small metadata call on an unchanged block. The prototype
+sends the chunks in order and waits for each subscriber in turn.
 
 A transaction signed only by a newly installed key must still wait for that
 key to commit before admission. Letting it in earlier would require branch
@@ -147,8 +168,8 @@ extensions.
 | DB snapshot lifecycle | Open on a closed parent, commit direct children, invalidate losing subtrees | Specify snapshot leases and memory limits. Tie a closed parent to its full consensus value or digest. |
 | Executor `get_db_tip` | The child ID selects an execution view. For uncommitted parents only identity, height, long hash and immutable network fields are supplied. | Give execution a dedicated parent context or register the full value at close. Do not use the partial value for consensus hashing. |
 | Scheduler to DB | `close_snapshot_with_auth(id)` returns the normal close result and the addresses written by this block. An oversized reply fails the proposal. | Stream large change lists and negotiate limits. |
-| Scheduler to auth | `verify_snapshot_transactions(parent, txs)` checks the affected subset in batches. | Register the extension in the shared protocol and negotiate support. |
-| Auth to DB | `snapshot_auth_rows(parent, accounts)` returns a result per address, including explicit absence. | Define snapshot lifetime across batched reads. |
+| Scheduler to auth | `verify_snapshot_transactions({tip, parent}, txs)` checks the affected subset in batches. | Register the extension in the shared protocol and negotiate support. |
+| DB to auth | `stage_snapshot_auth(id, parent, chunk)` pushes tentative writes. `discard_snapshot_auth(id)` releases a subtree. | Replay pending layers after reconnect or discard and rebuild the branch. Bound the memory and latency of stalled subscribers. |
 | Peer validation | Peers replay once the parent commits | Carry a stable parent value hash across nodes, resolve it to a local snapshot and authenticate repair traffic against that branch before validating ahead. |
 
 The scheduler uses committed balances and age priorities to select work.
@@ -171,6 +192,8 @@ After the normal test build, run these filters from the repository root.
 ```sh
 build/hogd/hog_mempool/test/mempool_test \
   --gtest_filter='Mempool.ProducesThree*:Mempool.DiscardSuffix*:Mempool.*Speculative*:Mempool.FailedParent*:Mempool.CommittedChange*'
+build/hogd/hog_auth/hog_auth_test \
+  --gtest_filter='AuthVerifyTest.Snapshot*'
 build/hogd/hog_db/hog_db_test \
   --gtest_filter='*SpeculativeReadsFollowParentAndSurvivePromotion*'
 ```
@@ -182,5 +205,7 @@ and compares the **whole header**, including the storage hash. The tests count
 transactions sent to the auth service, including zero speculative checks
 on an unchanged chain. They also exercise a real threshold increase,
 rollback, stale reads and a weaker alternate signing of a reserved body.
+The auth tests exercise two sibling key rotations, incomplete transfers,
+explicit deletion, missing parents and promotion with zero DB lookups.
 The DB test forks two parents at the same height and compares their
 balances, changed addresses and authorization rows before promotion.

@@ -34,10 +34,9 @@ public:
            std::span<const std::byte> value);
   void remove(std::span<const std::byte> key);
 
-  // Stage the write and its notification together. Close exposes only the
-  // addresses. Commit hands the full changes to the auth subscribers.
+  // Both close and commit publish the changes staged with the writes.
   void stage_auth(KeyChange change);
-  ContractAddressBatch changed_auth_accounts();
+  KeyChangeBatch snapshot_key_changes();
   PerThread<KeyChangeBatch> take_key_changes()
   {
     return std::move(key_changes_);

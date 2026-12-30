@@ -16,16 +16,23 @@ program SnapshotClose {
   } = 1;
 } = 0x11117669;
 
-program SnapshotDBAuth {
-  version SnapshotDBAuth1 {
-    DBAuthResultBatch snapshot_auth_rows(BlockID, ContractAddressBatch) = 1;
+// Tentative changes travel from DB to auth on the subscription connection.
+program SnapshotPush {
+  version SnapshotPush1 {
+    bool stage_snapshot_auth(BlockID, BlockID, KeyChangeChunk) = 1;
+    void discard_snapshot_auth(BlockID) = 2;
   } = 1;
-} = 0x1111766a;
+} = 0x1111766c;
+
+struct SnapshotAuthParent {
+  BlockID tip;
+  BlockID parent;
+};
 
 program SnapshotAuth {
-  version SnapshotAuth1 {
-    AuthErrorCodeBatch verify_snapshot_transactions(BlockID, SignedTransactionBatch) = 1;
-  } = 1;
+  version SnapshotAuth2 {
+    AuthErrorCodeBatch verify_snapshot_transactions(SnapshotAuthParent, SignedTransactionBatch) = 1;
+  } = 2;
 } = 0x1111766b;
 
 } // namespace hogd
