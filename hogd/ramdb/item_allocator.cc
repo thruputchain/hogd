@@ -97,19 +97,26 @@ ItemAllocator::compact(float utilization_thresh)
     });
   }
 
+  // Hand each claimed loglet to a worker.
+  std::vector<std::shared_ptr<UniqueLoglet>> in_flight;
   std::vector<std::future<CompactionStats>> completions;
+  CompactionStats stats{};
+
+  in_flight.reserve(claimed.size());
   completions.reserve(claimed.size());
-  for (UniqueLoglet &ll : claimed) {
-    completions.emplace_back(pool_.submit([this, l = std::move(ll)]() mutable {
-      // Free the source on return; later loglets compact into its memory
-      // (#4891).
-      UniqueLoglet src = std::move(l);
-      return compact_one(std::move(src));
+
+  for (auto &ll : claimed) {
+    in_flight.push_back(std::make_shared<UniqueLoglet>(std::move(ll)));
+    completions.emplace_back(pool_.submit([this, l = in_flight.back()] {
+      CompactionStats s = compact_one(std::move(*l));
+      // Free the source now; later loglets compact into its memory
+      // (#4891). in_flight shares ownership, so dropping `l` would not.
+      (*l).reset();
+      return s;
     }));
   }
 
   // wait for the compactions to finish.
-  CompactionStats stats{};
   for (std::future<CompactionStats> &f : completions)
     stats += f.get();
 
